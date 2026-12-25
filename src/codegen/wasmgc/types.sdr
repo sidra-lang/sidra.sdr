@@ -6,7 +6,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesSet, bytesPushStr, bytesPushByte, bytesPushBytes}
 use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, schemeBody, isInt64Type, Span, Plate, eachChild}
 use diag.{formatSpanDiag}
@@ -679,16 +679,106 @@ pub def registerRefFunc(wm: WgcModule, fidx: Int): Void = {
     }
 }
 
-/// Execute `emitBody` with a fresh module-scoped function-relocation frame pushed
-/// onto `wm.wmRelocStack`, popping the frame before returning the recorded relocations.
-pub def withWgcFnRelocs(wm: WgcModule, emitBody: () -> Void): Vec WgcFnReloc = {
+pub verified def wgcShouldFoldSetGet(curLen: Int, lastSetEnd: Int, loc: Int, lastSetLoc: Int, lastSetOpOff: Int): Bool
+    ensures r -> r == (curLen == lastSetEnd && loc == lastSetLoc && lastSetOpOff >= 0)
+= curLen == lastSetEnd && loc == lastSetLoc && lastSetOpOff >= 0
+
+pub verified def wgcRemapLocalIdx(numParams: Int, oldIdx: Int, newExtraSlot: Int): Int
+    requires numParams >= 0 && oldIdx >= 0 && newExtraSlot >= numParams
+    ensures r -> (oldIdx < numParams && r == oldIdx) || (oldIdx >= numParams && r == newExtraSlot)
+= if (oldIdx < numParams) oldIdx else newExtraSlot
+
+pub verified def wgcDeltaAfterPatch(oldLen: Int, newLen: Int, accDelta: Int): Int
+    requires oldLen >= 0 && newLen >= 0
+    ensures r -> r == accDelta + (newLen - oldLen)
+= accDelta + (newLen - oldLen)
+
+pub verified def wgcLocalGroupSlot(groupBase: Int, groupOff: Int, groupCount: Int): Int
+    requires groupBase >= 0 && groupOff >= 0 && groupOff < groupCount && groupCount <= 9223372036854775807 - groupBase
+    ensures r -> r == groupBase + groupOff && r >= groupBase && r < groupBase + groupCount
+= groupBase + groupOff
+
+/// Strict non-overlap & parameter-protection gate for WasmGC local slot pooling:
+/// only in-bounds non-parameter slots not already in the free list may be released.
+pub verified def wgcCanReleaseLocalSlot(numParams: Int, idx: Int, extraLen: Int, alreadyFree: Bool): Bool
+    requires numParams >= 0 && extraLen >= 0
+    ensures r -> r == (idx >= numParams && idx < numParams + extraLen && !alreadyFree)
+= idx >= numParams && idx < numParams + extraLen && !alreadyFree
+
+/// Admission gate for lowering a `TmMatch` multi-variant arm with `br_on_cast_fail`
+/// targeting an `anyref`-typed arm block (single RTT check, zero extra `ref.cast`).
+pub verified def wgcCanEmitBrOnCastFail(
+    isTrmc: Bool,
+    hasGuard: Bool,
+    hasSubPats: Bool,
+    scrutIsBase: Bool,
+    allSubPatsSimple: Bool
+): Bool
+    ensures r -> r == (!isTrmc && !hasGuard && hasSubPats && scrutIsBase && allSubPatsSimple)
+= !isTrmc && !hasGuard && hasSubPats && scrutIsBase && allSubPatsSimple
+
+/// Single-variant unboxed `i31ref` enums always match without emitting a tag check or `br_if`.
+pub verified def wgcEnumNeedsTagCheck(numVariants: Int): Bool
+    requires numVariants >= 0
+    ensures r -> r == (numVariants > 1)
+= numVariants > 1
+
+/// Hot-function index reordering is profitable only when total indices exceed 1-byte ULEB128 (128).
+pub verified def wgcCanReorderHotFns(numImp: Int, numDef: Int): Bool
+    requires numImp >= 0 && numDef >= 0
+    ensures r -> r == (numImp + numDef > 128 && numDef > 1)
+= numImp + numDef > 128 && numDef > 1
+
+pub data WgcLocalReloc {
+    WgcLocalReloc {
+        wlrOpOff: Int,
+        wlrImmOff: Int,
+        wlrImmLen: Int,
+        wlrOp: Int,
+        wlrLoc: Int,
+    },
+}
+
+data WgcActiveLocFrame {
+    WgcActiveLocFrame {
+        wlfRelocs: Vec WgcLocalReloc,
+        wlfLastSetOpOff: Cell Int,
+        wlfLastSetEnd: Cell Int,
+        wlfLastSetLoc: Cell Int,
+    },
+}
+
+def gWgcLocStack: Cell (List WgcActiveLocFrame) = cell Nil
+
+/// Execute `emitBody` with fresh function-relocation and local-relocation frames pushed
+/// onto the active stacks, popping both before returning.
+pub def withWgcFnRelocsAndLocals(wm: WgcModule, emitBody: () -> Void): (Vec WgcFnReloc, Vec WgcLocalReloc) = {
     let rels: Vec WgcFnReloc = vecNew();
+    let locRels: Vec WgcLocalReloc = vecNew();
+    let locFrame = WgcActiveLocFrame {
+        wlfRelocs: locRels,
+        wlfLastSetOpOff: cell (-1),
+        wlfLastSetEnd: cell (-1),
+        wlfLastSetLoc: cell (-1),
+    };
     wm.wmRelocStack <- Cons(rels, @wm.wmRelocStack);
+    gWgcLocStack <- Cons(locFrame, @gWgcLocStack);
     emitBody();
+    gWgcLocStack <- match @gWgcLocStack {
+        Cons(_, rest) -> rest,
+        Nil -> Nil,
+    };
     wm.wmRelocStack <- match @wm.wmRelocStack {
         Cons(_, rest) -> rest,
         Nil -> Nil,
     };
+    (rels, locRels)
+}
+
+/// Execute `emitBody` with a fresh module-scoped function-relocation frame pushed
+/// onto `wm.wmRelocStack`, popping the frame before returning the recorded relocations.
+pub def withWgcFnRelocs(wm: WgcModule, emitBody: () -> Void): Vec WgcFnReloc = {
+    let (rels, _) = withWgcFnRelocsAndLocals(wm, emitBody);
     rels
 }
 
@@ -762,6 +852,7 @@ pub data WgcFnCtx {
     fcCode: Bytes,
     fcNumParams: Int,
     fcExtraLocals: Vec WgcValType,
+    fcFreeLocals: Map String (List Int),
     fcRetVoid: Bool,
     fcCurFnName: String,
     fcCtrlDepth: Cell Int,
@@ -807,6 +898,31 @@ pub def fcAllocLocal(fctx: WgcFnCtx, wt: WgcValType): Int
     let idx = fctx.fcNumParams + vecLen(fctx.fcExtraLocals);
     vecPush(fctx.fcExtraLocals, wt);
     idx
+}
+
+pub def fcAllocLocalPooled(fctx: WgcFnCtx, wt: WgcValType): Int = {
+    let k = valTypeKey(wt);
+    match mapGet(fctx.fcFreeLocals, k) {
+        Some(Cons(idx, rest)) -> {
+            mapInsert(fctx.fcFreeLocals, k, rest);
+            idx
+        },
+        _ -> fcAllocLocal(fctx, wt),
+    }
+}
+
+def listContainsInt(xs: List Int, target: Int): Bool = match xs {
+    Nil -> false,
+    Cons(x, rest) -> if (x == target) true else listContainsInt(rest, target),
+}
+
+pub def fcReleaseLocal(fctx: WgcFnCtx, wt: WgcValType, idx: Int): Void = {
+    let k = valTypeKey(wt);
+    let prev = match mapGet(fctx.fcFreeLocals, k) { Some(xs) -> xs, None -> Nil };
+    let alreadyFree = listContainsInt(prev, idx);
+    if (wgcCanReleaseLocalSlot(fctx.fcNumParams, idx, vecLen(fctx.fcExtraLocals), alreadyFree)) {
+        mapInsert(fctx.fcFreeLocals, k, Cons(idx, prev))
+    }
 }
 
 pub def lookupLocalWgc(locals: List (String, Int, WgcValType), name: String): Option (Int, WgcValType) = match locals {
@@ -856,9 +972,79 @@ pub def emitHookArgs(hooks: WgcEmitHooks, fctx: WgcFnCtx, args: List TaggedTerm,
     })
 }
 
-pub def emitGet(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x20); emitUleb(c, loc) }
-pub def emitSet(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x21); emitUleb(c, loc) }
-pub def emitTee(c: Bytes, loc: Int): Void = { bytesPushByte(c, 0x22); emitUleb(c, loc) }
+pub def emitGet(c: Bytes, loc: Int): Void = {
+    let curLen = bytesLen(c);
+    let folded = match @gWgcLocStack {
+        Cons(f, _) if (wgcShouldFoldSetGet(curLen, @f.wlfLastSetEnd, loc, @f.wlfLastSetLoc, @f.wlfLastSetOpOff)) -> {
+            // Fold adjacent `local.set X; local.get X` -> `local.tee X` in place.
+            bytesSet(c, @f.wlfLastSetOpOff, 0x22);
+            f.wlfLastSetOpOff <- -1;
+            f.wlfLastSetEnd <- -1;
+            true
+        },
+        _ -> false,
+    };
+    if (!folded) {
+        let opOff = curLen;
+        bytesPushByte(c, 0x20);
+        let immOff = bytesLen(c);
+        emitUleb(c, loc);
+        let endOff = bytesLen(c);
+        match @gWgcLocStack {
+            Cons(f, _) -> {
+                vecPush(f.wlfRelocs, WgcLocalReloc {
+                    wlrOpOff: opOff, wlrImmOff: immOff, wlrImmLen: endOff - immOff, wlrOp: 0x20, wlrLoc: loc
+                });
+                f.wlfLastSetOpOff <- -1;
+                f.wlfLastSetEnd <- -1
+            },
+            Nil -> (),
+        }
+    }
+}
+pub def emitSet(c: Bytes, loc: Int): Void = {
+    let opOff = bytesLen(c);
+    bytesPushByte(c, 0x21);
+    let immOff = bytesLen(c);
+    emitUleb(c, loc);
+    let endOff = bytesLen(c);
+    match @gWgcLocStack {
+        Cons(f, _) -> {
+            vecPush(f.wlfRelocs, WgcLocalReloc {
+                wlrOpOff: opOff, wlrImmOff: immOff, wlrImmLen: endOff - immOff, wlrOp: 0x21, wlrLoc: loc
+            });
+            f.wlfLastSetOpOff <- opOff;
+            f.wlfLastSetEnd <- endOff;
+            f.wlfLastSetLoc <- loc
+        },
+        Nil -> (),
+    }
+}
+pub def emitTee(c: Bytes, loc: Int): Void = {
+    let opOff = bytesLen(c);
+    bytesPushByte(c, 0x22);
+    let immOff = bytesLen(c);
+    emitUleb(c, loc);
+    let endOff = bytesLen(c);
+    match @gWgcLocStack {
+        Cons(f, _) -> {
+            vecPush(f.wlfRelocs, WgcLocalReloc {
+                wlrOpOff: opOff, wlrImmOff: immOff, wlrImmLen: endOff - immOff, wlrOp: 0x22, wlrLoc: loc
+            });
+            f.wlfLastSetOpOff <- -1;
+            f.wlfLastSetEnd <- -1
+        },
+        Nil -> (),
+    }
+}
+pub def emitBrOnCastFail(c: Bytes, flags: Int, labelIdx: Int, srcTyIdx: Int, dstTyIdx: Int): Void = {
+    bytesPushByte(c, 0xFB);
+    bytesPushByte(c, 0x19);
+    bytesPushByte(c, flags);
+    emitUleb(c, labelIdx);
+    emitSleb(c, srcTyIdx);
+    emitSleb(c, dstTyIdx)
+}
 pub def emitCall(wm: WgcModule, c: Bytes, fnIdx: Int): Void = {
     bytesPushByte(c, 0x10);
     let off = bytesLen(c);

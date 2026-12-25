@@ -38731,5 +38731,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_send_local_2a.sh
 PASS=$((PASS + 1))
 
+# 180. Wave 1+2: WasmGC & JS size optimization (compactOpt, -Oz, dedup, minifier, payload Eq derive, grouped locals, tee, br_on_cast_fail, hot fn reorder)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wasm_js_size_wave12.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

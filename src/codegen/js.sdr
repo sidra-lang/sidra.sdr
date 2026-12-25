@@ -16,7 +16,7 @@ use std.control.{forEach, any, contains, lookup}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listFilter}
-use std.vec.{Vec, vecNew, vecPush}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strJoin, strStartsWith, strIndexOfByte}
@@ -68,6 +68,11 @@ use codegen.shared.{
     tsPrimitiveType
 }
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
+use codegen.js.minify.{dedupJsFunctions, rewriteJsFnRefs, minifyJsModule}
+pub use codegen.js.minify.{
+    jsIsIdentStartByte, jsIsIdentPartByte, jsNeedsSepBetween, jsShortIdentLen,
+    jsShouldDedup, jsShouldMinifyIdents, jsCanRenameIdent, jsCanUseShortName
+}
 
 // ============================================================================
 // JS Identifier Escaping & String Literal Escaping
@@ -1432,7 +1437,7 @@ def emitJsMatchArms(
         jcDecIndent(ctx);
         jcEmitLine(ctx, "}")
     });
-    jcEmitLine(ctx, "if (!" + matchedVar + ") throw new Error(\"Sidra non-exhaustive match failure\");")
+    jcEmitLine(ctx, "if (!" + matchedVar + ") _sdr_m();")
 }
 
 // ============================================================================
@@ -1476,6 +1481,7 @@ def scanSdrHelperRefs(src: String, seen: Map String Bool): Bool = {
 }
 
 def jsRuntimePreludeEntries(): List (List String, String) = [
+    (["_sdr_m"], "function _sdr_m() { throw new Error(\"Sidra non-exhaustive match failure\"); }\n"),
     (["_sdr_enc"], "const _sdr_enc = new TextEncoder();\n"),
     (["_sdr_dec"], "const _sdr_dec = new TextDecoder(\"utf-8\");\n"),
     (["_sdr_fbuf", "_sdr_fdv"], "const _sdr_fbuf = new ArrayBuffer(8);\nconst _sdr_fdv = new DataView(_sdr_fbuf);\n"),
@@ -1850,35 +1856,55 @@ def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: 
         },
     }
 
-pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Result String String = {
+pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Result String String =
+    emitProgramJsWithOpt(prog, exports, noMain, "0", false)
+
+pub def emitProgramJsWithOpt(
+    prog: CoreProgram,
+    exports: List String,
+    noMain: Bool,
+    optLevel: String,
+    minifyIdents: Bool
+): Result String String = {
     let (reachGlobs, reachFnNames) = collectReachableCore(prog, exports);
-    let body = bytesNew();
     let errCell: Cell (Option String) = cell None;
 
     // 1. Reachable global value declarations
+    let headBuf = bytesNew();
     forEach(reachGlobs, gv -> {
-        bytesPushStr(body, "let " + jsGlobalIdent(gv.gvName) + ";\n")
+        bytesPushStr(headBuf, "let " + jsGlobalIdent(gv.gvName) + ";\n")
     });
-    match reachGlobs { Nil -> (), _ -> bytesPushByte(body, 10) };
+    match reachGlobs { Nil -> (), _ -> bytesPushByte(headBuf, 10) };
 
-    // 2. Reachable function definitions
+    // 2. Reachable function definitions (collected per function for fixed-point dedup)
+    let fnEntries: Vec (String, String) = vecNew();
     forEach(reachFnNames, fnm -> {
         match mapGet(prog.coreFns, fnm) {
-            Some(fd) -> emitJsFunction(prog, body, errCell, fd),
+            Some(fd) -> {
+                let fnBuf = bytesNew();
+                emitJsFunction(prog, fnBuf, errCell, fd);
+                vecPush(fnEntries, (jsFnIdent(fd.fnName), bytesToString(fnBuf)))
+            },
             None -> (),
         }
     });
 
-    // 3. Global initialization function
+    let (keptFns, fnRemap) =
+        if (jsShouldDedup(optLevel)) dedupJsFunctions(fnEntries)
+        else (fnEntries, mapNew());
+    let hasRemap = vecLen(keptFns) < vecLen(fnEntries);
+
+    // 3. Global initialization, exports & optional `main` auto-invocation
+    let tailBuf = bytesNew();
     let hasInitWork = (match reachGlobs { Nil -> false, _ -> true }) || (match prog.coreCtors { Nil -> false, _ -> true });
     if (hasInitWork) {
-        bytesPushStr(body, "let _sdr_inited = false;\n");
-        bytesPushStr(body, "export function __sidra_init() {\n");
-        bytesPushStr(body, "  if (_sdr_inited) return;\n");
-        bytesPushStr(body, "  _sdr_inited = true;\n");
+        bytesPushStr(tailBuf, "let _sdr_inited = false;\n");
+        bytesPushStr(tailBuf, "export function __sidra_init() {\n");
+        bytesPushStr(tailBuf, "  if (_sdr_inited) return;\n");
+        bytesPushStr(tailBuf, "  _sdr_inited = true;\n");
         let initCtx = JsEmitCtx {
             jcProg: prog,
-            jcBuf: body,
+            jcBuf: tailBuf,
             jcTmpCnt: cell 0,
             jcUsedIdents: mapNew(),
             jcIndent: cell 1,
@@ -1891,52 +1917,52 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Re
             jcJoins: cell Nil,
         };
         forEach(reachGlobs, gv -> {
-            bytesPushStr(body, "  {\n");
+            bytesPushStr(tailBuf, "  {\n");
             emitJsStmt(initCtx, gv.gvInit, Nil, TgtAssign(jsGlobalIdent(gv.gvName)));
-            bytesPushStr(body, "  }\n")
+            bytesPushStr(tailBuf, "  }\n")
         });
-        emitGlobalCtorsJs(prog, body);
-        bytesPushStr(body, "}\n");
-        bytesPushStr(body, "__sidra_init();\n\n")
+        emitGlobalCtorsJs(prog, tailBuf);
+        bytesPushStr(tailBuf, "}\n");
+        bytesPushStr(tailBuf, "__sidra_init();\n\n")
     } else {
-        bytesPushStr(body, "export function __sidra_init() {}\n\n")
+        bytesPushStr(tailBuf, "export function __sidra_init() {}\n\n")
     };
 
     // 4. Named ES Module exports (with UTF-8 string <-> Uint8Array boundary marshalling)
     let expPairs = collectExportPairs(prog, exports);
     forEach(expPairs, ((fnName, expName)) -> {
-        emitJsExportWrapper(prog, body, fnName, expName)
+        emitJsExportWrapper(prog, tailBuf, fnName, expName)
     });
 
     // 5. Optional `main` export and auto-invocation
     let hasMain = mapContains(prog.coreFns, "main");
     if (hasMain) {
         if (!contains(exports, "main")) {
-            bytesPushStr(body, "export const main = " + jsFnIdent("main") + ";\n")
+            bytesPushStr(tailBuf, "export const main = " + jsFnIdent("main") + ";\n")
         };
         if (!noMain) {
             match mapGet(prog.coreFns, "main") {
                 Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
                     TyCon("Int") -> {
-                        bytesPushStr(body, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(body, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
+                        bytesPushStr(tailBuf, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
+                        bytesPushStr(tailBuf, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
                     },
                     TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
-                        bytesPushStr(body, "const __sdr_res = " + jsFnIdent("main") + "();\n");
+                        bytesPushStr(tailBuf, "const __sdr_res = " + jsFnIdent("main") + "();\n");
                         match errTy {
                             TyCon("String") ->
-                                bytesPushStr(body, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                                bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
                             _ ->
-                                bytesPushStr(body, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                                bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
                         }
                     },
                     TyComp(TyCon("std.option.Option"), _) -> {
-                        bytesPushStr(body, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(body, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
+                        bytesPushStr(tailBuf, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
+                        bytesPushStr(tailBuf, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
                     },
-                    _ -> bytesPushStr(body, jsFnIdent("main") + "();\n"),
+                    _ -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
                 },
-                None -> bytesPushStr(body, jsFnIdent("main") + "();\n"),
+                None -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
             }
         }
     };
@@ -1944,11 +1970,24 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): Re
     match @errCell {
         Some(errMsg) -> Err(errMsg),
         None -> {
+            let body = bytesNew();
+            bytesPushStr(body, bytesToString(headBuf));
+            let nKept = vecLen(keptFns);
+            let ki = cell 0;
+            while (@ki < nKept) {
+                let (_, fnCode) = vecGetOr(keptFns, @ki, ("", ""));
+                bytesPushStr(body, fnCode);
+                ki <- @ki + 1
+            };
+            let tailStr = bytesToString(tailBuf);
+            bytesPushStr(body, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap) else tailStr);
             let bodyStr = bytesToString(body);
             let out = bytesNew();
             emitJsRuntimePreludeTreeShaken(out, bodyStr);
             bytesPushStr(out, bodyStr);
-            Ok(bytesToString(out))
+            let fullJs = bytesToString(out);
+            if (minifyIdents) Ok(minifyJsModule(fullJs, true))
+            else Ok(fullJs)
         },
     }
 }
