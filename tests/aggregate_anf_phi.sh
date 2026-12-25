@@ -338,7 +338,7 @@ def mkPeelClosureMatch(): TaggedTerm = {
     let scrut = mkTm(tupTy, TmTuple([mkTm(wrapTy, TmVar("w")), mkTm(intTy, TmLit(LitInt(0)))]));
     let armBody = mkTm(intTy, TmMakeCls(
         VarDecl { vname: "k", vscm: ScmMono(clsFnTy) },
-        ClosureSpec { clsEntry: "cls_body", clsFvs: ["x"] },
+        ClosureSpec { clsEntry: "cls_body", clsFvs: ["x"], clsLocalAlloc: false },
         mkTm(intTy, TmApplyDir(VarDecl { vname: "sink", vscm: sinkScm }, [mkTm(clsFnTy, TmVar("k"))]))
     ));
     mkTm(intTy, TmMatch(scrut, [CoreArm {

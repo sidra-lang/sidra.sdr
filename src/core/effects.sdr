@@ -34,8 +34,9 @@ use ast.{
     VarDecl, Pattern, PatVar, PatWild, PatCtor
 }
 use infer.{VariantInfo, AdtInfo}
+use core.modes.kernel.{localAllocCpsReject, localAllocCpsDowngradeToHeap}
 use core.ir.{
-    TaggedTerm, CoreArm, JoinSpec,
+    ClosureSpec, TaggedTerm, CoreArm, JoinSpec,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
@@ -778,6 +779,11 @@ def lowerHandleL2Run(
 // Single Unified Term Transformer (`transformTerm`)
 // ============================================================================
 
+def termHasStackCleanup(n: TaggedTerm): Bool = match n.tnode {
+    TmApplyDir(cvd, _) if (cvd.vname == "$gs$stackRestore" || cvd.vname == "$gs$stackEndConst") -> true,
+    _ -> anyChild(n, termHasStackCleanup),
+}
+
 def transformTerm(
     ep: EffPassCtx,
     env: EffEnv,
@@ -816,7 +822,11 @@ def transformTerm(
                 (true, TmVar(bv)) if (bv == vd.vname) -> ErDirect(mkTm(sp, clsTy, TmMakeCls(nvd, cls, mkVarTm(body.tspan, clsTy, bv))), false),
                 _ -> match transformTerm(ep, env, body, Some(rawTy), pushLoc(vd.vname)) {
                     ErDirect(nb, bw) -> ErDirect(mkTm(sp, if (bw) mkEffResTy(erasedTy) else erasedTy, TmMakeCls(nvd, cls, nb)), bw),
-                    ErCps(emitB) -> ErCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, cls, emitB(kTm)))),
+                    ErCps(emitB) -> {
+                        let downgrade = localAllocCpsDowngradeToHeap(cls.clsLocalAlloc, true, false);
+                        let safeCls = if (downgrade) ClosureSpec { clsEntry: cls.clsEntry, clsFvs: cls.clsFvs, clsLocalAlloc: false } else cls;
+                        ErCps(kTm -> mkTm(sp, stepTy, TmMakeCls(nvd, safeCls, emitB(kTm))))
+                    },
                 },
             }
         },
@@ -824,6 +834,10 @@ def transformTerm(
             let vdRawTy = schemeBody(vd.vscm);
             let isAbSlotInit = mapContains(ep.epAbortSlots, vd.vname) && match val.tnode {
                 TmApplyDir(avd, Nil) -> avd.vname == "$eff$slot_new",
+                _ -> false,
+            };
+            let isLocalStackAllocVal = match val.tnode {
+                TmApplyDir(avd, _) -> avd.vname == "$gs$stackAllocaConst" || avd.vname == "$gs$stackAlloca" || avd.vname == "$gs$stackSave",
                 _ -> false,
             };
             let valRes =
@@ -834,18 +848,37 @@ def transformTerm(
                 } else transformTerm(ep, env, val, Some(vdRawTy), inScopeLocals);
             let bodyRes = transformTerm(ep, env, body, Some(rawTy), pushLoc(vd.vname));
             let vdErasedTy = eraseMaybeAbortSlotTy(ep, vd.vname, vdRawTy);
+            let downgradeLocalForCps = (nval: TaggedTerm) -> match nval.tnode {
+                TmApplyDir(avd, aArgs) if (avd.vname == "$gs$localCellNew") ->
+                    mkTm(nval.tspan, schemeBody(nval.tscm), TmApplyDir(mkVd("$gs$cellNew", schemeBody(avd.vscm)), aArgs)),
+                TmApplyDir(avd, Cons(innerData, Nil)) if (avd.vname == "$gs$localData") ->
+                    innerData,
+                _ -> nval,
+            };
             match (valRes, bodyRes) {
                 (ErDirect(nval, false), ErDirect(nb, bw)) -> ErDirect(mkLet(sp, vd.vname, vdErasedTy, nval, nb), bw),
-                (ErDirect(nval, false), ErCps(emitB)) -> ErCps(kTm -> mkLet(sp, vd.vname, vdErasedTy, nval, emitB(kTm))),
+                (ErDirect(nval, false), ErCps(emitB)) -> {
+                    if (localAllocCpsReject(isLocalStackAllocVal, true, isLocalStackAllocVal)) {
+                        setEffErr(ep, val.tspan, "effect",
+                            "local stackBytes cannot remain live across a multi-shot ('multi k') effect operation; allocate after the effect operation or use Bytes")
+                    };
+                    let safeVal = downgradeLocalForCps(nval);
+                    ErCps(kTm -> mkLet(sp, vd.vname, vdErasedTy, safeVal, emitB(kTm)))
+                },
                 (ErDirect(nval, true), ErDirect(nb, bw)) -> {
                     let pidNm = "$eff$lpid$" + intToStr(epNextId(ep));
                     ErDirect(mkEffMatchRes(sp, mkEffResTy(erasedTy), nval, PatVar(vd.vname, sp), ensureWrapped(ep, nb, bw, erasedTy),
                         pidNm, mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy)), true)
                 },
                 (ErDirect(nval, true), ErCps(emitB)) -> {
+                    if (isLocalStackAllocVal) {
+                        setEffErr(ep, val.tspan, "effect",
+                            "local stackBytes cannot remain live across a multi-shot ('multi k') effect operation; allocate after the effect operation or use Bytes")
+                    };
+                    let safeVal = downgradeLocalForCps(nval);
                     let pidNm = "$eff$lpid$" + intToStr(epNextId(ep));
                     ErCps(kTm -> withKVar(ep, sp, kTm, erasedTy, kVar ->
-                        mkEffMatchRes(sp, stepTy, nval, PatVar(vd.vname, sp), emitB(kVar),
+                        mkEffMatchRes(sp, stepTy, safeVal, PatVar(vd.vname, sp), emitB(kVar),
                             pidNm, mkAppCls(sp, stepTy, kVar, [mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy)]))))
                 },
                 (ErCps(emitVal), _) -> {
@@ -1007,6 +1040,12 @@ def transformTerm(
                     Cons(tCleanup, Cons(tBody, Nil)) -> {
                         let bodyRes = transformTerm(ep, env, tBody, Some(rawTy), inScopeLocals);
                         let cleanRes = transformTerm(ep, env, tCleanup, None, inScopeLocals);
+                        match bodyRes {
+                            ErCps(_) if (termHasStackCleanup(tCleanup)) ->
+                                setEffErr(ep, sp, "effect",
+                                    "defer-backed local stack/foreign resource cannot remain live across a multi-shot ('multi k') effect operation"),
+                            _ -> (),
+                        };
                         if (termHasFreeJumpEff(tBody, Nil))
                             lowerDeferWithJumpsUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
                         else

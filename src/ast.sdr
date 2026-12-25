@@ -196,42 +196,55 @@ pub def validateSimdArgsPartial(laneTy: Type, elemTy: Type): Result Void String 
 pub def isModeVarName(v: String): Bool =
     strLen(v) >= 3 && strByteAt(v, 0) == 46 && strByteAt(v, 1) == 36 && strByteAt(v, 2) == 109
 
+pub def isGlobalDefaultModeVarName(v: String): Bool =
+    strLen(v) >= 4 && isModeVarName(v) && strByteAt(v, 3) == 71
+
 pub def isEffVarName(v: String): Bool =
     strLen(v) >= 3 && strByteAt(v, 0) == 46 && strByteAt(v, 1) == 36 && strByteAt(v, 2) == 101
 
 pub def freshSlotIsMode(slot: Int): Bool = (slot & 1) != 0
 
+pub def freshSlotIsGlobalMode(slot: Int): Bool = (slot & 3) == 3
+
 pub def freshSlotName(slot: Int): String =
-    if ((slot & 1) != 0) ".$m" + intToStr(slot >> 1)
+    if ((slot & 3) == 3) ".$mG" + intToStr(slot >> 2)
+    else if ((slot & 1) != 0) ".$m" + intToStr(slot >> 2)
     else "." + intToStr(slot >> 1)
 
-def parseFreshDigitsLoop(name: String, n: Int, i: Int, acc: Int, modeBit: Int): Int =
-    if (i >= n) (acc * 2) + modeBit
+def parseFreshDigitsLoop(name: String, n: Int, i: Int, acc: Int, stride: Int, tag: Int): Int =
+    if (i >= n) (acc * stride) + tag
     else {
         let b = strByteAt(name, i);
         if (b < 48 || b > 57) -1
         else {
             let d = b - 48;
-            // Max safe N such that (N * 2) + 1 <= INT64_MAX (9223372036854775807) is 4611686018427387903.
-            if (acc > 461168601842738790 || (acc == 461168601842738790 && d > 3)) -1
-            else parseFreshDigitsLoop(name, n, i + 1, acc * 10 + d, modeBit)
+            // Max safe N such that (N * stride) + tag <= INT64_MAX (9223372036854775807).
+            let maxDiv = if (stride == 4) 230584300921369395 else 461168601842738790;
+            let maxRem = if (stride == 4) 1 else 3;
+            if (acc > maxDiv || (acc == maxDiv && d > maxRem)) -1
+            else parseFreshDigitsLoop(name, n, i + 1, acc * 10 + d, stride, tag)
         }
     }
 
-// Fast bijection for canonical fresh tyvars `.<N>` -> `2*N` and `.$m<N>` -> `2*N + 1`
-// across the full Int64-encodable range `1..4611686018427387903`.
+// Fast bijection for canonical fresh tyvars:
+//   `.<N>`   -> `2*N`     (value var; preserves `.1 == 2`)
+//   `.$m<N>` -> `4*N + 1` (locality-polymorphic mode var)
+//   `.$mG<N>` -> `4*N + 3` (global-default mode var)
 // Any non-canonical or out-of-range name returns `-1`.
 pub def parseFreshTyVarSlot(name: String): Int = {
     let n = strLen(name);
     if (n < 2 || strByteAt(name, 0) != 46) -1
     else {
         let isMode = n >= 4 && strByteAt(name, 1) == 36 && strByteAt(name, 2) == 109;
-        let start = if (isMode) 3 else 1;
+        let isGlobalMode = isMode && n >= 5 && strByteAt(name, 3) == 71;
+        let start = if (isGlobalMode) 4 else if (isMode) 3 else 1;
+        let stride = if (isMode) 4 else 2;
+        let tag = if (isGlobalMode) 3 else if (isMode) 1 else 0;
         if (start >= n) -1
         else {
             let d0 = strByteAt(name, start);
             if (d0 < 49 || d0 > 57) -1
-            else parseFreshDigitsLoop(name, n, start + 1, d0 - 48, if (isMode) 1 else 0)
+            else parseFreshDigitsLoop(name, n, start + 1, d0 - 48, stride, tag)
         }
     }
 }
@@ -588,6 +601,208 @@ pub def extractLabelTypeName(name: String): Option String =
 pub def isOpaqueCapName(name: String): Bool =
     name == "$Cap" || (strLen(name) > 5 && strSlice(name, 0, 5) == "$Cap:")
 
+pub def kLocalModeTopDepth(): Int = 1000000
+
+// ============================================================================
+// Verified Pure Kernels: 2-Axis Erased Mode Lattice (`Send × local`) & Depth
+// (Mirrors `formal/CoreSidra/Scoped.lean` for SMT + Lean 4 dual assurance)
+// ============================================================================
+
+/// Packed 2-axis mode descriptor (`Send × local`, reserving Axis 3 `once/unique`).
+/// Axis 1 (`mbSend`): `Send` vs unshared (`threadLocal`).
+/// Axis 2 (`mbLocal`): `local` stack/region-confined vs `global` (invariant: `mbSend ==> !mbLocal`).
+/// Axis 3 (`mbOnceRes`): reserved for future linearity (`false` in Wave 2).
+pub data ModeBits {
+    mbSend: Bool,
+    mbLocal: Bool,
+    mbOnceRes: Bool,
+}
+
+pub def modeBitsGlobalUnshared(): ModeBits = ModeBits { mbSend: false, mbLocal: false, mbOnceRes: false }
+pub def modeBitsSend(): ModeBits = ModeBits { mbSend: true, mbLocal: false, mbOnceRes: false }
+pub def modeBitsLocal(): ModeBits = ModeBits { mbSend: false, mbLocal: true, mbOnceRes: false }
+
+pub verified def modeWellFormed(m: ModeBits): Bool
+    ensures r -> r == ((m.mbSend ==> !m.mbLocal) && !m.mbOnceRes)
+= (!m.mbSend || !m.mbLocal) && !m.mbOnceRes
+
+pub verified def modeLeq(a: ModeBits, b: ModeBits): Bool
+    requires modeWellFormed(a) && modeWellFormed(b)
+    ensures r -> r == ((b.mbSend ==> a.mbSend) && (a.mbLocal ==> b.mbLocal))
+        && ((a.mbLocal && b.mbSend) ==> !r)
+= (!b.mbSend || a.mbSend) && (!a.mbLocal || b.mbLocal)
+
+pub verified def modeJoin(a: ModeBits, b: ModeBits): ModeBits
+    requires modeWellFormed(a) && modeWellFormed(b)
+    ensures r -> modeWellFormed(r)
+        && modeLeq(a, r)
+        && modeLeq(b, r)
+        && (r.mbSend ==> !r.mbLocal)
+        && (r.mbSend == (a.mbSend && b.mbSend))
+        && (r.mbLocal == (a.mbLocal || b.mbLocal))
+= ModeBits {
+    mbSend: a.mbSend && b.mbSend,
+    mbLocal: a.mbLocal || b.mbLocal,
+    mbOnceRes: false,
+}
+
+pub verified def modeMeet(a: ModeBits, b: ModeBits): ModeBits
+    requires modeWellFormed(a) && modeWellFormed(b)
+    ensures r -> modeWellFormed(r)
+        && modeLeq(r, a)
+        && modeLeq(r, b)
+        && (r.mbSend ==> !r.mbLocal)
+= if (a.mbSend || b.mbSend) {
+    ModeBits { mbSend: true, mbLocal: false, mbOnceRes: false }
+} else {
+    ModeBits { mbSend: false, mbLocal: a.mbLocal && b.mbLocal, mbOnceRes: false }
+}
+
+pub verified def modeCaptureCombine(clsMode: ModeBits, fvMode: ModeBits): ModeBits
+    requires modeWellFormed(clsMode) && modeWellFormed(fvMode)
+    ensures r -> modeWellFormed(r)
+        && modeLeq(clsMode, r)
+        && modeLeq(fvMode, r)
+        && (fvMode.mbLocal ==> r.mbLocal)
+        && (!fvMode.mbSend ==> !r.mbSend)
+= modeJoin(clsMode, fvMode)
+
+pub verified def packModeBits(m: ModeBits): Int
+    requires modeWellFormed(m)
+    ensures r -> 0 <= r && r <= 2
+= (if (m.mbSend) 1 else 0) | (if (m.mbLocal) 2 else 0) | (if (m.mbOnceRes) 4 else 0)
+
+pub verified def depthAllowsFlow(srcDepth: Int, dstMaxDepth: Int): Bool
+    requires srcDepth >= 0 && dstMaxDepth >= 0
+    ensures r -> r == (srcDepth <= dstMaxDepth)
+        && ((srcDepth > 0 && dstMaxDepth == 0) ==> !r)
+        && ((srcDepth == 0) ==> r)
+= srcDepth <= dstMaxDepth
+
+pub verified def depthJoin(d1: Int, d2: Int): Int
+    requires d1 >= 0 && d2 >= 0
+    ensures r -> r >= d1 && r >= d2
+        && (r == d1 || r == d2)
+        && depthAllowsFlow(d1, r)
+        && depthAllowsFlow(d2, r)
+= if (d1 >= d2) d1 else d2
+
+pub verified def depthCanExitScope(valDepth: Int, outerDepth: Int, isScalarGlobal: Bool): Bool
+    requires valDepth >= 0 && outerDepth >= 0
+    ensures r -> (isScalarGlobal ==> r)
+        && ((!isScalarGlobal && valDepth > outerDepth) ==> !r)
+        && (r == (isScalarGlobal || valDepth <= outerDepth))
+= isScalarGlobal || valDepth <= outerDepth
+
+pub verified def depthCrossesBarrier(valDepth: Int, minAllowedDepth: Int, isScalarGlobal: Bool): Bool
+    requires valDepth >= 0 && minAllowedDepth >= 0
+    ensures r -> (isScalarGlobal ==> !r)
+        && ((valDepth == 0) ==> !r)
+        && ((!isScalarGlobal && valDepth > 0 && valDepth < minAllowedDepth) ==> r)
+        && (r == (!isScalarGlobal && valDepth > 0 && valDepth < minAllowedDepth))
+= !isScalarGlobal && valDepth > 0 && valDepth < minAllowedDepth
+
+pub def isLocalModeName(name: String): Bool =
+    name == "$Local" || (strLen(name) > 7 && strSlice(name, 0, 7) == "$Local:")
+
+pub def localModeDepth(name: String): Int =
+    if (name == "$Local") kLocalModeTopDepth()
+    else if (strLen(name) > 7 && strSlice(name, 0, 7) == "$Local:") {
+        let n = strLen(name);
+        let acc = cell 0;
+        let ok = cell true;
+        let i = cell 7;
+        while (@ok && @i < n) {
+            let b = strByteAt(name, @i);
+            if (b < 48 || b > 57) ok <- false
+            else acc <- @acc * 10 + (b - 48);
+            i <- @i + 1
+        };
+        if (@ok && @acc >= 0) @acc else kLocalModeTopDepth()
+    } else 0
+
+pub def mkLocalModeAt(depth: Int): Type =
+    if (depth <= 0) TyCon("$Cap")
+    else if (depth >= kLocalModeTopDepth()) TyCon("$Local")
+    else TyCon("$Local:" + intToStr(depth))
+
+pub def isKnownModeConName(name: String): Bool =
+    name == "$PureCap" || name == "$Global" || isOpaqueCapName(name) || isLocalModeName(name)
+
+pub def modeJoinConcrete(m1: Type, m2: Type): Type = match (m1, m2) {
+    (TyVoid, _) -> m2,
+    (_, TyVoid) -> m1,
+    (TyCon("$PureCap"), _) -> m2,
+    (_, TyCon("$PureCap")) -> m1,
+    (TyCon(n1), TyCon(n2)) -> {
+        let d1 = localModeDepth(n1);
+        let d2 = localModeDepth(n2);
+        if (d1 > 0 || d2 > 0) mkLocalModeAt(depthJoin(d1, d2))
+        else if (n1 == n2) m1
+        else TyCon("$Cap")
+    },
+    _ -> m1,
+}
+
+pub def isModeLocalType(ty: Type): Bool = match ty {
+    TyCon(n) -> isLocalModeName(n) && localModeDepth(n) > 0,
+    TyComp(TyComp(TyCon("$Mode"), m), _) -> isModeLocalType(m),
+    TyArr(m, _, _, _) -> isModeLocalType(m),
+    _ -> false,
+}
+
+pub def mkModeType(mode: Type, inner: Type): Type = match mode {
+    TyVoid -> inner,
+    TyCon("$PureCap") -> inner,
+    TyCon("$Cap") -> inner,
+    TyCon("$Global") -> inner,
+    _ -> match inner {
+        TyVoid -> TyVoid,
+        TyComp(TyComp(TyCon("$Mode"), m2), t2) -> mkModeType(modeJoinConcrete(mode, m2), t2),
+        TyArr(m2, eff, ps, r) -> match m2 {
+            TyVoid -> TyArr(mode, eff, ps, r),
+            TyCon("$Cap") -> TyArr(mode, eff, ps, r),
+            TyCon("$Global") -> TyArr(mode, eff, ps, r),
+            TyCon("$PureCap") -> TyArr(mode, eff, ps, r),
+            TyCon(n2) if (isLocalModeName(n2)) -> TyArr(modeJoinConcrete(mode, m2), eff, ps, r),
+            _ -> TyComp(TyComp(TyCon("$Mode"), mode), inner),
+        },
+        _ -> TyComp(TyComp(TyCon("$Mode"), mode), inner),
+    },
+}
+
+pub def splitModeType(ty: Type): (Option Type, Type) = match ty {
+    TyComp(TyComp(TyCon("$Mode"), m), inner) -> (Some(m), inner),
+    _ -> (None, ty),
+}
+
+pub def hasExplicitMode(ty: Type): Bool = match ty {
+    TyComp(TyComp(TyCon("$Mode"), _), _) -> true,
+    _ -> false,
+}
+
+pub def stripModeType(ty: Type): Type = match ty {
+    TyComp(TyComp(TyCon("$Mode"), _), inner) -> stripModeType(inner),
+    _ -> ty,
+}
+
+pub def stripAllModesDeep(ty: Type): Type = match ty {
+    TyVoid -> TyVoid,
+    TyVar(_) -> ty,
+    TyFresh(_) -> ty,
+    TyCon(n) -> if (isLocalModeName(n)) TyVoid else ty,
+    TyComp(TyComp(TyCon("$Mode"), _), inner) -> stripAllModesDeep(inner),
+    TyComp(b, a) -> TyComp(stripAllModesDeep(b), stripAllModesDeep(a)),
+    TyTuple(es) -> TyTuple(listMap(es, stripAllModesDeep)),
+    TyArr(m, eff, ps, r) -> {
+        let nm = match m {
+            TyCon(n) if (isLocalModeName(n)) -> TyVoid,
+            _ -> stripAllModesDeep(m),
+        };
+        TyArr(nm, stripAllModesDeep(eff), listMap(ps, stripAllModesDeep), stripAllModesDeep(r))
+    },
+}
+
 pub def opaqueCapExtraConcepts(name: String): List String =
     if (strLen(name) > 5 && strSlice(name, 0, 5) == "$Cap:") {
         let rest = strSlice(name, 5, strLen(name));
@@ -634,14 +849,18 @@ pub def formatArrCapTag(m: Type, pretty: Bool): String = match m {
     TyVoid -> "",
     TyFresh(_) -> "",
     TyCon(n) ->
-        if (n == "$Cap" || n == "$PureCap") ""
+        if (n == "$Cap" || n == "$PureCap" || n == "$Global") ""
+        else if (isLocalModeName(n)) "[local]"
         else if (isOpaqueCapName(n)) "[" + strJoin(listMap(opaqueCapExtraConcepts(n), c -> if (pretty) prettySymbolName(c) else c), ", ") + "]"
         else "[" + (if (pretty) prettySymbolName(n) else n) + "]",
     TyVar(v) ->
         if (isModeVarName(v) || (strLen(v) > 0 && (strByteAt(v, 0) == 46 || strByteAt(v, 0) == 36))) ""
         else "[" + (if (pretty) stripRigDisplayPrefix(v) else v) + "]",
     TyTuple(cs) ->
-        "[" + strJoin(listMap(cs, c -> if (pretty) prettyType(c) else typeToString(c)), ", ") + "]",
+        "[" + strJoin(listMap(cs, c -> match c {
+            TyCon(n) if (isLocalModeName(n)) -> "local",
+            _ -> if (pretty) prettyType(c) else typeToString(c),
+        }), ", ") + "]",
     _ -> "",
 }
 
@@ -706,6 +925,11 @@ pub def typeToString(ty: Type): String = match ty {
         _ -> "(" + strJoin(listMap(ps, typeToString), ", ") + ") ->" + formatArrCapTag(m, false) + " " + typeToString(r) + formatArrEffTag(eff, false),
     },
     TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") -> formatEffRowBody(ty, false),
+    TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+        let isLoc = match m { TyCon(n) -> isLocalModeName(n), _ -> false };
+        let innerStr = if (needsCompArgParens(inner)) "(" + typeToString(inner) + ")" else typeToString(inner);
+        if (isLoc) "local " + innerStr else innerStr
+    },
     TyComp(b, a) -> typeToString(b) + " (" + typeToString(a) + ")",
 }
 
@@ -843,9 +1067,14 @@ pub def prettyType(ty: Type): String = match ty {
         _ -> "(" + strJoin(listMap(ps, prettyType), ", ") + ") ->" + formatArrCapTag(m, true) + " " + prettyType(r) + formatArrEffTag(eff, true),
     },
     TyComp(TyComp(TyCon(c), _), _) if (c == "$EffCons") -> formatEffRowBody(ty, true),
+    TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+        let isLoc = match m { TyCon(n) -> isLocalModeName(n), _ -> false };
+        let innerStr = if (needsCompArgParens(inner)) "(" + prettyType(inner) + ")" else prettyType(inner);
+        if (isLoc) "local " + innerStr else innerStr
+    },
     TyComp(b, a) -> {
         let isHiddenCapArg = match (b, a) {
-            (TyCon(_), TyCon(cn)) if (isOpaqueCapName(cn) || cn == "$PureCap") -> true,
+            (TyCon(_), TyCon(cn)) if (isOpaqueCapName(cn) || cn == "$PureCap" || cn == "$Global" || isLocalModeName(cn)) -> true,
             _ -> false,
         };
         if (isHiddenCapArg) prettyType(b)
@@ -1202,6 +1431,7 @@ pub data Expr {
     ExHandle(Form, List MatchArm, List EffectArm),
     ExField(Form, String),
     ExTry(Form),
+    ExLocal(Form),
     ExContract(FnContract, Form),
     ExLoopContract(List (Span, Form), List (Span, Form), Form),
 }
@@ -1562,6 +1792,7 @@ instance Plate Form {
             || any(earms, (ea: EffectArm) -> any(ea.eaGuard, f) || f(ea.eaBody)),
         ExField(e, _) -> f(e),
         ExTry(e) -> f(e),
+        ExLocal(e) -> f(e),
         ExContract(fc, body) ->
             any(fc.fcRequires, entry -> { let (_, e) = entry; f(e) })
             || any(fc.fcEnsures, (ec: EnsuresClause) -> f(ec.ecExpr))
@@ -1619,6 +1850,7 @@ instance Plate Form {
             ),
             ExField(e, fld) -> ExField(f(e), fld),
             ExTry(e) -> ExTry(f(e)),
+            ExLocal(e) -> ExLocal(f(e)),
             ExContract(fc, body) -> ExContract(FnContract {
                 fcRequires: listMap(fc.fcRequires, entry -> { let (sp, e) = entry; (sp, f(e)) }),
                 fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) ->
