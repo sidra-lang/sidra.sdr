@@ -1123,6 +1123,11 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
             ),
             (
+                "pr382_normal_call_missed_invalidation",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+            ),
+            (
                 "pr382_read_without_valid",
                 "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
                 "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
@@ -1134,23 +1139,28 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             ),
             (
                 "pr400_unbox_during_eval_args",
-                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && s.hasBytesArg",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
                 "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
             ),
             (
                 "pr400_invoke_without_unbox",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && !s.unboxed",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
             ),
             (
                 "pr400_invoke_during_eval_args",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
                 "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
             ),
             (
                 "pr400_finish_without_eval",
-                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.evalDone",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
                 "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
+            ),
+            (
+                "pr400_finish_with_args_remaining",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
             ),
         ]
         for mname, old_s, new_s in proto_mutants:
