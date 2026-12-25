@@ -9,7 +9,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.vecToList
-use std.map.{Map, mapNew}
+use std.map.{Map, mapNew, mapInsert, mapContains}
 use std.sha256.sha256Hex
 use std.bytes.{bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
@@ -50,7 +50,8 @@ use sys.proc.{
 use ast.{addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp, ModDef, ItForm}
 use loader.{
     PkgSpec, isIgnoredWorkspaceDir, loaderHasOverlays, buildCanonSrcRootSet,
-    loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs
+    loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs,
+    loadProjectProgramWithPkgsAndExtraMods
 }
 use stdlib_bundle.builtinModuleSource
 use infer.{inferProgram, InferOutput}
@@ -94,6 +95,8 @@ use parser.parseFileModule
 use verify.solver.session.solverSession
 use verify.{verifyCoreProgramWithOptions, verifyCoreProgramWithOptionsJsonSink, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
+use verify.wiring.{VerifyWiringOpts, checkWiredConflictError}
+use verify.wiring.kernels.{verifyShouldSkipDiscoveryDir}
 use diag.{
     isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings,
     diagTakeErrors, diagClearErrors,
@@ -183,6 +186,9 @@ data CliOpts {
     optVerifyFloatModel: String,
     optVerifyBoundAdt: Int,
     optVerifyEquivs: List (String, String),
+    optVerifyCheckWired: Bool,
+    optVerifyAllowPubUnwired: Bool,
+    optVerifyAllowUnwired: List String,
     optEmitLean: Option String,
     optCheckLeanLock: Bool,
     optSolver: Option String,
@@ -387,6 +393,9 @@ def parseCliArgs(): Result CliOpts String = {
     let verifyFloatModel = cell "ieee";
     let verifyBoundAdt = cell 0;
     let verifyEquivsRev: Cell (List (String, String)) = cell Nil;
+    let verifyCheckWired = cell false;
+    let verifyAllowPubUnwired = cell false;
+    let verifyAllowUnwiredRev: Cell (List String) = cell Nil;
     let emitLeanDir: Cell (Option String) = cell None;
     let checkLeanLock = cell false;
     let solverBin: Cell (Option String) = cell None;
@@ -642,6 +651,18 @@ def parseCliArgs(): Result CliOpts String = {
                         Some(dv) -> { emitLeanDir <- Some(dv); i <- nextIdx },
                         None -> errOpt <- Some(if (a == "--emit-lean") "Missing directory path after '--emit-lean'" else "Empty directory path after '--emit-lean='"),
                     }
+                } else if (sub == "verify" && a == "--check-wired") {
+                    verifyCheckWired <- true; i <- idx + 1
+                } else if (sub == "verify" && a == "--allow-pub-unwired") {
+                    verifyAllowPubUnwired <- true; i <- idx + 1
+                } else if (sub == "verify" && (a == "--allow-unwired" || strStartsWith(a, "--allow-unwired="))) {
+                    let (awOpt, nextIdx) =
+                        if (a == "--allow-unwired") (if (idx + 1 >= argc) (None, idx) else (Some(argAt(idx + 1)), idx + 2))
+                        else { let awv = strSlice(a, 16, strLen(a)); if (strLen(awv) == 0) (None, idx) else (Some(awv), idx + 1) };
+                    match awOpt {
+                        Some(awv) -> { verifyAllowUnwiredRev <- Cons(awv, @verifyAllowUnwiredRev); i <- nextIdx },
+                        None -> errOpt <- Some(if (a == "--allow-unwired") "Missing function name after '--allow-unwired'" else "Empty function name after '--allow-unwired='"),
+                    }
                 } else if (sub == "verify" && a == "--check-lean-lock") {
                     checkLeanLock <- true; i <- idx + 1
                 } else if (a == "--float-model" || strStartsWith(a, "--float-model=")) {
@@ -742,7 +763,15 @@ def parseCliArgs(): Result CliOpts String = {
                 Some("'--bound-adt' cannot be combined with '--protocol'")
             else if (@verifyProtocol && match @verifyEquivsRev { Cons(_, _) -> true, Nil -> false })
                 Some("'--equiv' cannot be combined with '--protocol'")
-            else None,
+            else match checkWiredConflictError(
+                @verifyCheckWired,
+                match @verifyEquivsRev { Cons(_, _) -> true, Nil -> false },
+                @verifyProtocol,
+                @checkLeanLock
+            ) {
+                Some(e) -> Some(e),
+                None -> None,
+            },
     };
     match finalErr {
         Some(e) -> Err(e),
@@ -792,6 +821,9 @@ def parseCliArgs(): Result CliOpts String = {
             optVerifyFloatModel: @verifyFloatModel,
             optVerifyBoundAdt: @verifyBoundAdt,
             optVerifyEquivs: listRev(@verifyEquivsRev),
+            optVerifyCheckWired: @verifyCheckWired,
+            optVerifyAllowPubUnwired: @verifyAllowPubUnwired,
+            optVerifyAllowUnwired: listRev(@verifyAllowUnwiredRev),
             optEmitLean: @emitLeanDir,
             optCheckLeanLock: @checkLeanLock,
             optSolver: @solverBin,
@@ -1804,10 +1836,73 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
     }
 }
 
-def verifyLoadedDefsWithJsonSink(
+def isVerifyBuildOutDirName(name: String): Bool =
+    name == "build" || name == "dist" || name == "target" || name == "node_modules"
+
+def collectVerifyModFilesRec(
+    dir: String,
+    modPrefix: String,
+    isAtProjectRoot: Bool,
+    visitedDirs: List String,
+    outRev: Cell (List (String, String))
+): Void = {
+    let canonDir = absPath(dir);
+    if (ast.listContainsStr(visitedDirs, canonDir)) ()
+    else {
+        let nextVisited = Cons(canonDir, visitedDirs);
+        match readDir(dir) {
+            Err(_) -> (),
+            Ok(entries) -> forEach(sortUniqueStrings(entries), name ->
+                if (name != "." && name != "..") {
+                    let full = pathJoin(dir, name);
+                    if (isDir(full)) {
+                        if (!verifyShouldSkipDiscoveryDir(strStartsWith(name, "."), isVerifyBuildOutDirName(name), isAtProjectRoot)) {
+                            let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
+                            collectVerifyModFilesRec(full, nextPfx, false, nextVisited, outRev)
+                        }
+                    } else if (!strStartsWith(name, ".") && fileExists(full) && strEndsWith(name, ".sdr")) {
+                        let stem = pathStem(name);
+                        let modKey = if (modPrefix == "") stem else modPrefix + "." + stem;
+                        if (modKey != "") outRev <- Cons((modKey, full), @outRev)
+                    }
+                }
+            ),
+        }
+    }
+}
+
+def discoverVerifyModFiles(srcRoots: List String, projDirOpt: Option String): List (String, String) = {
+    let canonProjOpt = match projDirOpt {
+        Some(pd) if (pd != "") -> Some(absPath(pd)),
+        _ -> None,
+    };
+    let rawRev: Cell (List (String, String)) = cell Nil;
+    forEach(srcRoots, sr ->
+        if (isDir(sr)) {
+            let isAtRoot = match canonProjOpt {
+                Some(cp) -> absPath(sr) == cp,
+                None -> false,
+            };
+            collectVerifyModFilesRec(sr, "", isAtRoot, Nil, rawRev)
+        }
+    );
+    let seen: Map String Bool = mapNew();
+    let uniqRev: Cell (List (String, String)) = cell Nil;
+    forEach(listRev(@rawRev), ((mk, fp)) -> {
+        if (!mapContains(seen, mk)) {
+            mapInsert(seen, mk, true);
+            uniqRev <- Cons((mk, fp), @uniqRev)
+        }
+    });
+    listRev(@uniqRev)
+}
+
+def verifyLoadedDefsWithWiringAndJsonSink(
     rawDefs: List ast.Def,
     targetLabel: String,
     scopeDirs: List String,
+    projectRootOpt: Option String,
+    detachedFileIds: List Int,
     opts: CliOpts,
     jsonSink: Option (Cell (List String))
 ): Result Int String = {
@@ -1831,18 +1926,34 @@ def verifyLoadedDefsWithJsonSink(
         if (opts.optVerifyInduction && !opts.optVerifyStepsExplicit) 1
         else opts.optVerifySteps;
     let floatModel = if (opts.optVerifyFloatModel == "real") FmReal else FmIeee;
+    let wopts = VerifyWiringOpts {
+        vwoCheckWired: opts.optVerifyCheckWired,
+        vwoAllowPubUnwired: opts.optVerifyAllowPubUnwired,
+        vwoAllowUnwiredFns: opts.optVerifyAllowUnwired,
+        vwoProjectRoot: projectRootOpt,
+        vwoDetachedFileIds: detachedFileIds,
+    };
     verifyCoreProgramWithOptionsJsonSink(
         coreProg, targetLabel, scopeDirs, opts.optJson, jsonSink, session, opts.optTimeoutMs,
         !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll,
         opts.optVerifyProtocol, effSteps, opts.optVerifyStepsExplicit,
         opts.optVerifyInduction, !opts.optVerifyNoVacuity,
         floatModel, opts.optVerifyBoundAdt, opts.optVerifyEquivs,
-        opts.optEmitLean, opts.optCheckLeanLock
+        opts.optEmitLean, opts.optCheckLeanLock, wopts
     )
 }
 
+def verifyLoadedDefsWithJsonSink(
+    rawDefs: List ast.Def,
+    targetLabel: String,
+    scopeDirs: List String,
+    opts: CliOpts,
+    jsonSink: Option (Cell (List String))
+): Result Int String =
+    verifyLoadedDefsWithWiringAndJsonSink(rawDefs, targetLabel, scopeDirs, None, Nil, opts, jsonSink)
+
 def verifyLoadedDefs(rawDefs: List ast.Def, targetLabel: String, scopeDirs: List String, opts: CliOpts): Result Int String =
-    verifyLoadedDefsWithJsonSink(rawDefs, targetLabel, scopeDirs, opts, None)
+    verifyLoadedDefsWithWiringAndJsonSink(rawDefs, targetLabel, scopeDirs, None, Nil, opts, None)
 
 def hasTopLevelProtocolInitDecl(src: String): Bool = match parseFileModule(src, Nil) {
     Ok(fm) -> any(fm.items, (it: ast.ModuleItem) -> match it {
@@ -1958,21 +2069,115 @@ def runVerifyProtocolDiscoveryOpt(opts: CliOpts): Result (Option Int) String = m
     },
 }
 
-def runVerifyTarget(opts: CliOpts, noProjMsg: String): Result Int String =
-    match resolveSubcmdTarget(opts, noProjMsg) {
-        Err((_, msg)) -> Err(msg),
-        Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
-            let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths)?;
-            verifyLoadedDefs(rawDefs, entryFile, scopeDirs, opts)
+def runVerifyProjectDir(projDir: String, scopeDirsOverride: Option (List String), labelOverride: Option String, opts: CliOpts): Result Int String = {
+    let (rootMf, rootPkg, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+    diagApplyManifestLints(rootMf.mfLints)?;
+    let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
+    let extraMods = discoverVerifyModFiles(rootSpec.srcRoots, Some(projDir));
+    let scopeDirs = match scopeDirsOverride { Some(sd) -> sd, None -> rootSpec.srcRoots };
+    match resolveDefaultEntryFile(projDir, rootMf) {
+        Ok(entryFile) -> {
+            let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(entryFile, extraMods, rootSpec, extSpecs, opts.optLibPaths)?;
+            let lbl = match labelOverride { Some(l) -> l, None -> entryFile };
+            let effScopes = match scopeDirsOverride { Some(_) -> scopeDirs, None -> Cons(entryFile, scopeDirs) };
+            verifyLoadedDefsWithWiringAndJsonSink(rawDefs, lbl, effScopes, Some(projDir), detachedFids, opts, None)
         },
-        Ok(TargetMultiModule(_, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
-            let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths)?;
-            verifyLoadedDefs(rawDefs, scopeDir, scopeDirs, opts)
+        Err(entryErr) -> match rootMf.mfEntry {
+            Some(_) -> Err(entryErr),
+            None -> match extraMods {
+                Nil -> Err(entryErr),
+                _ -> {
+                    let modKeys = sortUniqueStrings(listMap(extraMods, ((mk, _)) -> mk));
+                    let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
+                    let defaultLbl = if (isDir(srcDirLabel)) srcDirLabel else projDir;
+                    let lbl = match labelOverride { Some(l) -> l, None -> defaultLbl };
+                    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, opts.optLibPaths)?;
+                    verifyLoadedDefsWithWiringAndJsonSink(rawDefs, lbl, scopeDirs, Some(projDir), Nil, opts, None)
+                },
+            },
         },
     }
+}
+
+def runVerifyStandaloneDir(dirPath: String, opts: CliOpts): Result Int String = {
+    let (autoRootDeps, extSpecs) = buildCliDepMaps(opts.optPkgFlags, opts.optDepFlags, true);
+    let rootSpec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: [dirPath], deps: autoRootDeps };
+    let extraMods = discoverVerifyModFiles([dirPath], Some(dirPath));
+    match extraMods {
+        Nil -> Err("no .sdr files found in directory '" + dirPath + "'"),
+        _ -> {
+            let candMain = pathJoin(dirPath, "main.sdr");
+            if (fileExists(candMain)) {
+                let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, opts.optLibPaths)?;
+                verifyLoadedDefsWithWiringAndJsonSink(rawDefs, dirPath, [dirPath], Some(dirPath), detachedFids, opts, None)
+            } else {
+                let modKeys = sortUniqueStrings(listMap(extraMods, ((mk, _)) -> mk));
+                let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, opts.optLibPaths)?;
+                verifyLoadedDefsWithWiringAndJsonSink(rawDefs, dirPath, [dirPath], Some(dirPath), Nil, opts, None)
+            }
+        },
+    }
+}
+
+def runVerifyTarget(opts: CliOpts, noProjMsg: String): Result Int String = {
+    let noExplicitPkgFlags =
+        (match opts.optSrcRoot { Some(_) -> false, None -> true })
+        && (match opts.optPkgFlags { Nil -> true, _ -> false })
+        && (match opts.optDepFlags { Nil -> true, _ -> false });
+    match opts.optInput {
+        Some(inputPath) if (isDir(inputPath)) -> {
+            let autoProjOpt = if (!opts.optNoProject && noExplicitPkgFlags) findProjectRoot(inputPath) else None;
+            match autoProjOpt {
+                Some(projDir) -> {
+                    let absIn = absPath(inputPath);
+                    let absProj = absPath(projDir);
+                    if (absIn == absProj) {
+                        runVerifyProjectDir(projDir, None, Some(inputPath), opts)
+                    } else {
+                        let (_, rootPkg, _) = resolveProjectGraph(projDir, false, None, true)?;
+                        let inSrcRoots = any(rootPkg.srcRoots, sr -> {
+                            let absSr = if (isAbsFlagPath(sr)) absPath(sr) else absPath(pathJoin(projDir, sr));
+                            isPathWithinDir(absIn, absSr)
+                        });
+                        if (inSrcRoots) runVerifyProjectDir(projDir, Some([inputPath]), Some(inputPath), opts)
+                        else runVerifyStandaloneDir(inputPath, opts)
+                    }
+                },
+                None -> runVerifyStandaloneDir(inputPath, opts),
+            }
+        },
+        Some(inputFile) -> {
+            let autoProjOpt =
+                if (!opts.optNoProject && noExplicitPkgFlags) {
+                    let rawDir = pathDirname(inputFile);
+                    let searchDir = if (strLen(rawDir) == 0) "." else rawDir;
+                    findProjectRoot(searchDir)
+                } else None;
+            let projRootOpt = match autoProjOpt {
+                Some(pd) -> Some(pd),
+                None -> opts.optSrcRoot,
+            };
+            match resolveSubcmdTarget(opts, noProjMsg) {
+                Err((_, msg)) -> Err(msg),
+                Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
+                    let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths)?;
+                    verifyLoadedDefsWithWiringAndJsonSink(rawDefs, entryFile, scopeDirs, projRootOpt, Nil, opts, None)
+                },
+                Ok(TargetMultiModule(projDir, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
+                    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, opts.optLibPaths)?;
+                    verifyLoadedDefsWithWiringAndJsonSink(rawDefs, scopeDir, scopeDirs, Some(projDir), Nil, opts, None)
+                },
+            }
+        },
+        None -> match findProjectRoot(".") {
+            None -> Err(noProjMsg),
+            Some(projDir) -> runVerifyProjectDir(projDir, None, None, opts),
+        },
+    }
+}
 
 def runVerifySubcmd(opts: CliOpts): Result Int String = {
-    let noProjMsg = "no sidra.toml found and no .sdr file specified (usage: sidra verify [file.sdr|std.<mod>|sys.<mod>] [--fn <name> ...] [--all] [--float-model ieee|real] [--bound-adt D] [--equiv fast=spec ...] [--protocol] [--steps N] [--induction] [--no-vacuity] [--emit-lean <dir>] [--check-lean-lock] [--json] [--solver <path>] [--timeout 5000] [--no-implicit] [--no-cache])";
+    let noProjMsg = "no sidra.toml found and no .sdr file specified (usage: sidra verify [file.sdr|dir|std.<mod>|sys.<mod>] [--fn <name> ...] [--all] [--check-wired] [--allow-pub-unwired] [--allow-unwired <name> ...] [--float-model ieee|real] [--bound-adt D] [--equiv fast=spec ...] [--protocol] [--steps N] [--induction] [--no-vacuity] [--emit-lean <dir>] [--check-lean-lock] [--json] [--solver <path>] [--timeout 5000] [--no-implicit] [--no-cache])";
     match opts.optInput {
         Some(modName) if (match builtinModuleSource(modName) { Some(_) -> true, None -> false }) -> {
             let virtLabel = "<builtin>/" + modName;
@@ -5884,6 +6089,9 @@ def printVerifyUsage(): Void = {
     printLn("Options:");
     printLn("  --fn <name>                    Verify only the named function (repeatable)");
     printLn("  --all                          Verify all functions in scope, not only `verified def`");
+    printLn("  --check-wired                  Reject non-test `verified def` kernels not reachable from production roots");
+    printLn("  --allow-pub-unwired            Library mode: treat non-test `pub` functions as production API roots");
+    printLn("  --allow-unwired <name>         Exempt a named `verified def` from `--check-wired` (does not propagate)");
     printLn("  --float-model <ieee|real>      Float SMT semantics: exact IEEE-754 (default) or mathematical Real");
     printLn("                                 (QF_LRA/QF_NRA for geometry/lerp; div-zero still checked; disallowed with --verified-opt)");
     printLn("  --bound-adt <D>                Bounded recursive ADT counterexample search up to height D (1..8;");
@@ -5924,7 +6132,7 @@ def printUsage(): Void = {
     printLn("  sidra update [alias]          Re-resolve remote tags/revs and update sidra.lock");
     printLn("  sidra build [file.sdr] [options] Compile current sidra.toml project or a single .sdr file");
     printLn("  sidra check [file.sdr]        Fast frontend type/exhaustiveness/Send check (--json)");
-    printLn("  sidra verify [file.sdr]       SMT static contract & safety verifier (--fn <name> --all --float-model ieee|real --bound-adt D --equiv fast=spec --protocol --steps N --induction --no-vacuity --emit-lean <dir> --check-lean-lock --json --solver <path> --timeout 5000 --no-implicit --no-cache)");
+    printLn("  sidra verify [file.sdr|dir]   SMT static contract & safety verifier (--fn <name> --all --check-wired --allow-pub-unwired --allow-unwired <name> --float-model ieee|real --bound-adt D --equiv fast=spec --protocol --steps N --induction --no-vacuity --emit-lean <dir> --check-lean-lock --json --solver <path> --timeout 5000 --no-implicit --no-cache)");
     printLn("  sidra run [--watch] [file.sdr|-] [args..] Build & run project or cached standalone script (or '-' for stdin)");
     printLn("  sidra eval [opts] '<code>'|'-' [args..] Evaluate inline or stdin Sidra snippet (fast interpreter; --native for LLVM)");
     printLn("  sidra repl [opts]             Start interactive stateful Sidra REPL (also default when run with no arguments)");

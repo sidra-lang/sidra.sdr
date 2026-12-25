@@ -1,0 +1,1255 @@
+// Production Wiring Analysis (`verify.wiring`):
+//   1. Project-root-preserving test path classification (single-source-of-truth kernels).
+//   2. Strictly linear O(V + E) ADT function-containment precomputation (DAG & cycle safe).
+//   3. Allocation-site field-sensitive 0-CFA reachability from production roots,
+//      pruning contract/assert/assume subtrees and distinguishing tuple/record/ctor fields.
+
+use std.control.{forEach, any}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen, listMap}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, strStartsWith, strEndsWith}
+use builtins.{isContractMarkerIntrinsic}
+use ast.{
+    Span,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+    schemeBody,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    VarDecl,
+    patBoundNames,
+    assocLookup
+}
+use infer.{AdtInfo, VariantInfo, isTypeInvFnName}
+use core.{
+    TaggedTerm, CoreArm,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, CoreProgram,
+    adtHeadAndArgs, isShadowedBuiltin, isConcSpawnIntrinsic
+}
+use diag.{diagGetFile}
+use verify.solver.{ObResult, ObFailed, assocSet}
+use verify.analysis.{
+    CanonVerifyPath, VerifyPathMatcher,
+    canonicalizeVerifyPathWith, verifyCanonPathPrefixLen,
+    isSpanInVerifyScopes, isUserFnToVerify, isMarkedOrNestedVerifiedFn,
+    shouldSelectFnForVerify, fnMatchesFilters, extractFnSpec
+}
+use verify.wiring.kernels.{
+    CheckWiredConflict, CwcOk, CwcConflictEquiv, CwcConflictProtocol, CwcConflictLeanLock,
+    WiredVerdict, WiredOrphan,
+    WiringVarKind, WvLocal, WvGlobalVal, WvGlobalFn, WvNone,
+    verifyCheckWiredModeConflict,
+    verifyPickLongestRootMatch,
+    verifyRelStartForTestCheck,
+    verifySegKindsIsTestPath,
+    isProdWiringRoot,
+    isProdWiringGlobalRoot,
+    isGenuineProdWiringEdge,
+    decideVerifiedWiring,
+    classifyWiringVarRef,
+    cfaFieldKeyElem,
+    cfaFieldKeyTuple,
+    cfaFieldKeyCtor
+}
+
+pub data VerifyWiringOpts {
+    vwoCheckWired: Bool,
+    vwoAllowPubUnwired: Bool,
+    vwoAllowUnwiredFns: List String,
+    vwoProjectRoot: Option String,
+    vwoDetachedFileIds: List Int,
+}
+
+pub def defaultVerifyWiringOpts(): VerifyWiringOpts = VerifyWiringOpts {
+    vwoCheckWired: false,
+    vwoAllowPubUnwired: false,
+    vwoAllowUnwiredFns: Nil,
+    vwoProjectRoot: None,
+    vwoDetachedFileIds: Nil,
+}
+
+pub def checkWiredConflictError(
+    checkWired: Bool,
+    hasEquiv: Bool,
+    protocolMode: Bool,
+    checkLeanLock: Bool
+): Option String = match verifyCheckWiredModeConflict(checkWired, hasEquiv, protocolMode, checkLeanLock) {
+    CwcOk -> None,
+    CwcConflictLeanLock -> Some("'--check-wired' cannot be combined with '--check-lean-lock'"),
+    CwcConflictProtocol -> Some("'--check-wired' cannot be combined with '--protocol'"),
+    CwcConflictEquiv -> Some("'--check-wired' cannot be combined with '--equiv'"),
+}
+
+// ============================================================================
+// 1. Project-Root-Preserving Test Path Classification
+// ============================================================================
+
+def classifyPathSegKind(seg: String, isLast: Bool): Int =
+    if (isLast) {
+        if (strEndsWith(seg, "_test.sdr")) 2 else 0
+    } else {
+        if (seg == "tests" || seg == "test") 1 else 0
+    }
+
+def buildSegKindsVec(segs: List String): Vec Int = {
+    let out: Vec Int = vecNew();
+    let cur = cell segs;
+    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+        match @cur {
+            Cons(h, Nil) -> {
+                vecPush(out, classifyPathSegKind(h, true));
+                cur <- Nil
+            },
+            Cons(h, t) -> {
+                vecPush(out, classifyPathSegKind(h, false));
+                cur <- t
+            },
+            Nil -> (),
+        }
+    };
+    out
+}
+
+/// Classify whether `rawPath` is a test source file relative to `projectRootOpt` (or directory
+/// `scopeDirs` when outside a project). Preserves `tests/` segments identically across directory
+/// mode and explicit-file mode while ignoring outer ancestor directories (e.g. `/tmp/tests/pkg/`).
+pub def isVerifyTestSourcePath(
+    pm: VerifyPathMatcher,
+    rawPath: String,
+    projectRootOpt: Option String,
+    scopeDirs: List String
+): Bool =
+    if (rawPath == "" || strStartsWith(rawPath, "<")) false
+    else {
+        let fp = canonicalizeVerifyPathWith(pm, rawPath);
+        let tLen = vecLen(fp.cvpSegIds);
+        if (tLen == 0) false
+        else {
+            let bestLen = cell -1;
+            let considerRoot = (rootRaw: String) ->
+                if (rootRaw != "") {
+                    let rp = canonicalizeVerifyPathWith(pm, rootRaw);
+                    let mLen = verifyCanonPathPrefixLen(rp, fp);
+                    if (mLen >= 0 && mLen < tLen) {
+                        bestLen <- verifyPickLongestRootMatch(@bestLen, mLen, tLen)
+                    }
+                };
+            match projectRootOpt {
+                Some(pr) -> considerRoot(pr),
+                None -> forEach(scopeDirs, considerRoot),
+            };
+            let relStart = verifyRelStartForTestCheck(@bestLen, tLen);
+            let kinds = buildSegKindsVec(fp.cvpSegs);
+            verifySegKindsIsTestPath(kinds, relStart)
+        }
+    }
+
+def isSpanInTestPath(
+    pm: VerifyPathMatcher,
+    sp: Span,
+    projectRootOpt: Option String,
+    scopeDirs: List String
+): Bool =
+    if (sp.fileId <= 0) false
+    else match diagGetFile(sp.fileId) {
+        Some(sf) ->
+            if (sf.sfIsBuiltinStdlib) false
+            else isVerifyTestSourcePath(pm, sf.sfPath, projectRootOpt, scopeDirs),
+        None -> false,
+    }
+
+// ============================================================================
+// 2. Strictly O(V + E) ADT Function-Containment Precomputation
+// ============================================================================
+
+def isKnownScalarPrimName(nm: String): Bool =
+    nm == "Int" || nm == "Int32" || nm == "Int64"
+    || nm == "Float" || nm == "Float32"
+    || nm == "Bool" || nm == "Char" || nm == "String" || nm == "UInt16"
+    || nm == "ScopedPtr" || nm == "Ptr" || nm == "ForeignPtr" || nm == "AtomicInt"
+    || nm == "CancelHandle" || nm == "Never"
+
+def isKnownParamContainerName(nm: String): Bool =
+    nm == "Cell" || nm == "MutArray" || nm == "ImmArray"
+    || nm == "Vec" || nm == "Map" || nm == "Simd" || nm == "CArray"
+    || nm == "Task" || nm == "Chan" || nm == "MVar" || nm == "Actor"
+    || nm == "GCHandle"
+
+/// Scan a single ADT constructor field type syntactically in O(|ft|) without expanding other ADTs:
+/// - sets `hasDirectFn <- true` if `ft` directly contains `TyArr` or an unknown non-primitive head;
+/// - collects every referenced ADT name in `prog.coreAdtReg` into `depsOut`.
+def scanFieldTypeForAdtDeps(
+    adtReg: Map String AdtInfo,
+    ty: Type,
+    hasDirectFn: Cell Bool,
+    depsOut: Cell (List String)
+): Void = match ty {
+    TyVoid -> (),
+    TyVar(_) -> (),
+    TyFresh(_) -> (),
+    TyArr(_, _, _, _) -> hasDirectFn <- true,
+    TyTuple(ts) -> forEach(ts, t -> scanFieldTypeForAdtDeps(adtReg, t, hasDirectFn, depsOut)),
+    TyCon(nm) ->
+        if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) ()
+        else if (mapContains(adtReg, nm)) depsOut <- Cons(nm, @depsOut)
+        else hasDirectFn <- true,
+    TyComp(_, _) -> {
+        let (hOpt, targs) = adtHeadAndArgs(ty);
+        forEach(targs, ta -> scanFieldTypeForAdtDeps(adtReg, ta, hasDirectFn, depsOut));
+        match hOpt {
+            Some(nm) ->
+                if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) ()
+                else if (mapContains(adtReg, nm)) depsOut <- Cons(nm, @depsOut)
+                else hasDirectFn <- true,
+            None -> hasDirectFn <- true,
+        }
+    },
+}
+
+/// Precompute `adtHasIntrinsicFn[A]` for every ADT `A` in `prog.coreAdtReg` via a single
+/// reverse-edge BFS least fixed point. Complexity is strictly O(V + E) in the ADT definition
+/// graph, avoiding exponential path re-traversal on deep diamond-shared ADTs.
+def buildAdtHasIntrinsicFnMap(prog: CoreProgram): Map String Bool = {
+    let hasFn: Map String Bool = mapNew();
+    let revDeps: Map String (List String) = mapNew();
+    let queueRev: Cell (List String) = cell Nil;
+
+    forEach(prog.coreAdtNames, adtNm -> {
+        match mapGet(prog.coreAdtReg, adtNm) {
+            Some(ai) -> {
+                let direct = cell false;
+                let deps: Cell (List String) = cell Nil;
+                forEach(ai.variants, (vi: VariantInfo) ->
+                    forEach(vi.fieldTypes, ft -> scanFieldTypeForAdtDeps(prog.coreAdtReg, ft, direct, deps))
+                );
+                if (@direct) {
+                    if (!mapContains(hasFn, adtNm)) {
+                        mapInsert(hasFn, adtNm, true);
+                        queueRev <- Cons(adtNm, @queueRev)
+                    }
+                } else {
+                    let seenDep: Map String Bool = mapNew();
+                    forEach(@deps, depNm ->
+                        if (depNm != adtNm && !mapContains(seenDep, depNm)) {
+                            mapInsert(seenDep, depNm, true);
+                            let prev = match mapGet(revDeps, depNm) { Some(xs) -> xs, None -> Nil };
+                            mapInsert(revDeps, depNm, Cons(adtNm, prev))
+                        }
+                    )
+                }
+            },
+            None -> (),
+        }
+    });
+
+    let work: Cell (List String) = cell (listRev(@queueRev));
+    while (match @work { Cons(_, _) -> true, Nil -> false }) {
+        match @work {
+            Cons(cur, rest) -> {
+                work <- rest;
+                match mapGet(revDeps, cur) {
+                    Some(parents) -> forEach(parents, parent ->
+                        if (!mapContains(hasFn, parent)) {
+                            mapInsert(hasFn, parent, true);
+                            work <- Cons(parent, @work)
+                        }
+                    ),
+                    None -> (),
+                }
+            },
+            Nil -> (),
+        }
+    };
+    hasFn
+}
+
+/// Strictly O(|ty|) query: returns `true` iff a value of type `ty` may hold a function/closure
+/// anywhere inside itself, using the precomputed O(V + E) `adtHasIntrinsicFn` table.
+def typeMayContainFn(adtReg: Map String AdtInfo, adtHasIntrinsicFn: Map String Bool, ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyArr(_, _, _, _) -> true,
+    TyTuple(ts) -> any(ts, t -> typeMayContainFn(adtReg, adtHasIntrinsicFn, t)),
+    TyCon(nm) ->
+        if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) false
+        else if (mapContains(adtReg, nm)) mapContains(adtHasIntrinsicFn, nm)
+        else true,
+    TyComp(_, _) -> {
+        let (hOpt, targs) = adtHeadAndArgs(ty);
+        if (any(targs, ta -> typeMayContainFn(adtReg, adtHasIntrinsicFn, ta))) true
+        else match hOpt {
+            Some(nm) ->
+                if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) false
+                else if (mapContains(adtReg, nm)) mapContains(adtHasIntrinsicFn, nm)
+                else true,
+            None -> true,
+        }
+    },
+}
+
+// ============================================================================
+// 3. Field-Sensitive Allocation-Site 0-CFA Reachability Engine
+// ============================================================================
+
+data CfaToken {
+    TokFn(String),
+    TokObj(Int),
+}
+
+data CfaLoadRule {
+    clrFieldKey: Int,
+    clrDstNode: Int,
+}
+
+data CfaStoreRule {
+    csrFieldKey: Int,
+    csrValNode: Int,
+}
+
+data CfaCallRule {
+    ccrCallerFn: String,
+    ccrArgNodes: List Int,
+    ccrResNode: Int,
+}
+
+data CfaCtorMeta {
+    ccmTag: Int,
+    ccmFieldIdx: Map String Int,
+}
+
+data CfaState {
+    cfaProg: CoreProgram,
+    cfaAdtHasFn: Map String Bool,
+    cfaCtorMeta: Map String CfaCtorMeta,
+    cfaFnIsTest: Map String Bool,
+    cfaFnOrigin: Map String String,
+    cfaNextNode: Cell Int,
+    cfaNextObj: Cell Int,
+    // Node -> outgoing Flow destination nodes
+    cfaOutEdges: Vec (List Int),
+    cfaEdgeSeen: Map String Bool,
+    // Node -> function tokens & object tokens present at node
+    cfaFnToks: Vec (List String),
+    cfaObjToks: Vec (List Int),
+    cfaTokSeen: Map String Bool,
+    // Listeners attached to nodes
+    cfaLoads: Vec (List CfaLoadRule),
+    cfaStores: Vec (List CfaStoreRule),
+    cfaCalls: Vec (List CfaCallRule),
+    // Allocation-site field nodes: `(objId, fieldKey)` -> NodeId
+    cfaFieldNodes: Map String Int,
+    // Singleton nodes per global / function signature
+    cfaGlobalNodes: Map String Int,
+    cfaGlobalFnValNodes: Map String Int,
+    cfaFnParamNodes: Map String (List Int),
+    cfaFnFvNodes: Map String (Map String Int),
+    cfaFnRetNodes: Map String Int,
+    // Worklists
+    cfaTokWork: Cell (List (Int, CfaToken)),
+    cfaActivatedFns: Map String Bool,
+    cfaFnWork: Cell (List String),
+    // Observed genuine production callers per callee: callee -> set/count of distinct caller origins
+    cfaGenuineCallerSeen: Map String Bool,
+    cfaGenuineCallerCount: Map String Int,
+}
+
+def cfaNewNode(st: CfaState): Int = {
+    let id = @st.cfaNextNode;
+    st.cfaNextNode <- id + 1;
+    vecPush(st.cfaOutEdges, Nil);
+    vecPush(st.cfaFnToks, Nil);
+    vecPush(st.cfaObjToks, Nil);
+    vecPush(st.cfaLoads, Nil);
+    vecPush(st.cfaStores, Nil);
+    vecPush(st.cfaCalls, Nil);
+    id
+}
+
+def cfaNewObj(st: CfaState): Int = {
+    let id = @st.cfaNextObj;
+    st.cfaNextObj <- id + 1;
+    id
+}
+
+def cfaFieldNode(st: CfaState, objId: Int, fieldKey: Int): Int = {
+    let k = intToStr(objId) + ":" + intToStr(fieldKey);
+    match mapGet(st.cfaFieldNodes, k) {
+        Some(nid) -> nid,
+        None -> {
+            let nid = cfaNewNode(st);
+            mapInsert(st.cfaFieldNodes, k, nid);
+            nid
+        },
+    }
+}
+
+def cfaEnqueueTok(st: CfaState, nodeId: Int, tok: CfaToken): Void =
+    if (nodeId >= 0) {
+        let tk = match tok {
+            TokFn(fnNm) -> "F:" + intToStr(nodeId) + ":" + fnNm,
+            TokObj(oid) -> "O:" + intToStr(nodeId) + ":" + intToStr(oid),
+        };
+        if (!mapContains(st.cfaTokSeen, tk)) {
+            mapInsert(st.cfaTokSeen, tk, true);
+            st.cfaTokWork <- Cons((nodeId, tok), @st.cfaTokWork)
+        }
+    }
+
+def cfaAddFlow(st: CfaState, src: Int, dst: Int): Void =
+    if (src >= 0 && dst >= 0 && src != dst) {
+        let ek = intToStr(src) + "->" + intToStr(dst);
+        if (!mapContains(st.cfaEdgeSeen, ek)) {
+            mapInsert(st.cfaEdgeSeen, ek, true);
+            let prev = vecGetOr(st.cfaOutEdges, src, Nil);
+            vecSet(st.cfaOutEdges, src, Cons(dst, prev));
+            forEach(vecGetOr(st.cfaFnToks, src, Nil), fnNm -> cfaEnqueueTok(st, dst, TokFn(fnNm)));
+            forEach(vecGetOr(st.cfaObjToks, src, Nil), oid -> cfaEnqueueTok(st, dst, TokObj(oid)))
+        }
+    }
+
+def cfaAddLoad(st: CfaState, srcObjNode: Int, fieldKey: Int, dstNode: Int): Void =
+    if (srcObjNode >= 0 && dstNode >= 0) {
+        let rule = CfaLoadRule { clrFieldKey: fieldKey, clrDstNode: dstNode };
+        let prev = vecGetOr(st.cfaLoads, srcObjNode, Nil);
+        vecSet(st.cfaLoads, srcObjNode, Cons(rule, prev));
+        forEach(vecGetOr(st.cfaObjToks, srcObjNode, Nil), oid ->
+            cfaAddFlow(st, cfaFieldNode(st, oid, fieldKey), dstNode)
+        )
+    }
+
+def cfaAddStore(st: CfaState, dstObjNode: Int, fieldKey: Int, valNode: Int): Void =
+    if (dstObjNode >= 0 && valNode >= 0) {
+        let rule = CfaStoreRule { csrFieldKey: fieldKey, csrValNode: valNode };
+        let prev = vecGetOr(st.cfaStores, dstObjNode, Nil);
+        vecSet(st.cfaStores, dstObjNode, Cons(rule, prev));
+        forEach(vecGetOr(st.cfaObjToks, dstObjNode, Nil), oid ->
+            cfaAddFlow(st, valNode, cfaFieldNode(st, oid, fieldKey))
+        )
+    }
+
+def cfaFnOrigOf(st: CfaState, nm: String): String =
+    match mapGet(st.cfaFnOrigin, nm) {
+        Some(o) -> o,
+        None -> nm,
+    }
+
+def cfaRecordCallerEdge(st: CfaState, callerFn: String, calleeFn: String): Void = {
+    let callerOrig = cfaFnOrigOf(st, callerFn);
+    let calleeOrig = cfaFnOrigOf(st, calleeFn);
+    let sameOrig = callerOrig == calleeOrig;
+    let callerIsTest = mapContains(st.cfaFnIsTest, callerFn);
+    let callerIsInv = isTypeInvFnName(callerFn);
+    if (isGenuineProdWiringEdge(sameOrig, callerIsTest, callerIsInv)) {
+        let ck = calleeFn + "<-" + callerOrig;
+        if (!mapContains(st.cfaGenuineCallerSeen, ck)) {
+            mapInsert(st.cfaGenuineCallerSeen, ck, true);
+            let prev = match mapGet(st.cfaGenuineCallerCount, calleeFn) { Some(c) -> c, None -> 0 };
+            mapInsert(st.cfaGenuineCallerCount, calleeFn, prev + 1)
+        }
+    }
+}
+
+def cfaActivateFn(st: CfaState, fnNm: String): Void =
+    if (mapContains(st.cfaProg.coreFns, fnNm) && !mapContains(st.cfaActivatedFns, fnNm)) {
+        mapInsert(st.cfaActivatedFns, fnNm, true);
+        st.cfaFnWork <- Cons(fnNm, @st.cfaFnWork)
+    }
+
+def cfaEnsureFnSigNodes(st: CfaState, fnNm: String): (List Int, Map String Int, Int) =
+    match (mapGet(st.cfaFnParamNodes, fnNm), mapGet(st.cfaFnFvNodes, fnNm), mapGet(st.cfaFnRetNodes, fnNm)) {
+        (Some(ps), Some(fvs), Some(ret)) -> (ps, fvs, ret),
+        _ -> match mapGet(st.cfaProg.coreFns, fnNm) {
+            Some(fd) -> {
+                let pNodes = listMap(fd.fnParams, (vd: VarDecl) ->
+                    if (typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, schemeBody(vd.vscm))) cfaNewNode(st)
+                    else -1
+                );
+                let fvMap: Map String Int = mapNew();
+                forEach(fd.fnFvs, (vd: VarDecl) ->
+                    if (typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, schemeBody(vd.vscm))) {
+                        mapInsert(fvMap, vd.vname, cfaNewNode(st))
+                    } else {
+                        mapInsert(fvMap, vd.vname, -1)
+                    }
+                );
+                let retTy = match schemeBody(fd.fnScm) {
+                    TyArr(_, _, _, rt) -> rt,
+                    other -> other,
+                };
+                let retN = if (typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, retTy)) cfaNewNode(st) else -1;
+                mapInsert(st.cfaFnParamNodes, fnNm, pNodes);
+                mapInsert(st.cfaFnFvNodes, fnNm, fvMap);
+                mapInsert(st.cfaFnRetNodes, fnNm, retN);
+                (pNodes, fvMap, retN)
+            },
+            None -> (Nil, mapNew(), -1),
+        },
+    }
+
+def cfaWireCallArgs(st: CfaState, argNodes: List Int, paramNodes: List Int): Void = {
+    let aCur = cell argNodes;
+    let pCur = cell paramNodes;
+    while (match (@aCur, @pCur) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (@aCur, @pCur) {
+            (Cons(an, ar), Cons(pn, pr)) -> {
+                cfaAddFlow(st, an, pn);
+                aCur <- ar;
+                pCur <- pr
+            },
+            _ -> (),
+        }
+    }
+}
+
+def cfaDispatchCallee(st: CfaState, callerFn: String, calleeFn: String, argNodes: List Int, resNode: Int): Void =
+    if (mapContains(st.cfaProg.coreFns, calleeFn)) {
+        cfaRecordCallerEdge(st, callerFn, calleeFn);
+        cfaActivateFn(st, calleeFn);
+        let (pNodes, _, retN) = cfaEnsureFnSigNodes(st, calleeFn);
+        cfaWireCallArgs(st, argNodes, pNodes);
+        cfaAddFlow(st, retN, resNode)
+    }
+
+def cfaAddCall(st: CfaState, callerFn: String, calleeNode: Int, argNodes: List Int, resNode: Int): Void =
+    if (calleeNode >= 0) {
+        let rule = CfaCallRule { ccrCallerFn: callerFn, ccrArgNodes: argNodes, ccrResNode: resNode };
+        let prev = vecGetOr(st.cfaCalls, calleeNode, Nil);
+        vecSet(st.cfaCalls, calleeNode, Cons(rule, prev));
+        forEach(vecGetOr(st.cfaFnToks, calleeNode, Nil), fnNm ->
+            cfaDispatchCallee(st, callerFn, fnNm, argNodes, resNode)
+        )
+    }
+
+def cfaGlobalFnValNode(st: CfaState, fnNm: String): Int =
+    match mapGet(st.cfaGlobalFnValNodes, fnNm) {
+        Some(nid) -> nid,
+        None -> {
+            let nid = cfaNewNode(st);
+            mapInsert(st.cfaGlobalFnValNodes, fnNm, nid);
+            cfaEnqueueTok(st, nid, TokFn(fnNm));
+            nid
+        },
+    }
+
+def cfaGlobalValNode(st: CfaState, gnm: String): Int =
+    match mapGet(st.cfaGlobalNodes, gnm) {
+        Some(nid) -> nid,
+        None -> -1,
+    }
+
+def isContractOrAssertCallee(prog: CoreProgram, nm: String): Bool =
+    isContractMarkerIntrinsic(nm)
+    || nm == "$gs$assert" || nm == "$gs$assume"
+    || nm == "__sdr_builtin_assert" || nm == "__sdr_builtin_assume"
+    || ((nm == "assert" || nm == "assume") && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringCellNew(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$cellNew" || nm == "$gs$localCellNew"
+    || (nm == "cellNew" && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringCellGet(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$cellGet"
+    || (nm == "cellGet" && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringCellSet(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$cellSet"
+    || (nm == "cellSet" && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringArrayNew(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$scope$arrayNew" || nm == "$gs$scope$arrayNewZeroed"
+    || ((nm == "arrayNew" || nm == "arrayNewZeroed") && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringArrayGet(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$scope$arrayGet"
+    || (nm == "arrayGet" && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringArraySet(prog: CoreProgram, nm: String): Bool =
+    nm == "$gs$scope$arraySet"
+    || (nm == "arraySet" && !isShadowedBuiltin(nm, prog.coreFns, prog.coreExterns))
+
+def isWiringExternOrCallbackSink(prog: CoreProgram, nm: String): Bool =
+    mapContains(prog.coreExterns, nm)
+    || isConcSpawnIntrinsic(nm)
+    || nm == "__sdr_fn_ptr" || nm == "fnPtrTyped"
+
+def cfaLookupVarNode(st: CfaState, env: List (String, Int), nm: String): Int = {
+    let locOpt = assocLookup(env, nm);
+    let isLoc = match locOpt { Some(_) -> true, None -> false };
+    let isGlobVal = mapContains(st.cfaGlobalNodes, nm);
+    let isGlobFn = mapContains(st.cfaProg.coreFns, nm);
+    match classifyWiringVarRef(isLoc, isGlobVal, isGlobFn) {
+        WvLocal -> match locOpt { Some(nid) -> nid, None -> -1 },
+        WvGlobalVal -> cfaGlobalValNode(st, nm),
+        WvGlobalFn -> cfaGlobalFnValNode(st, nm),
+        WvNone -> -1,
+    }
+}
+
+def cfaBindShadowedPatVars(pat: Pattern, env: List (String, Int)): List (String, Int) = {
+    let bvs = patBoundNames(pat, Nil);
+    let acc = cell env;
+    forEach(bvs, v -> acc <- assocSet(@acc, v, -1));
+    @acc
+}
+
+def cfaBindPattern(
+    st: CfaState,
+    pat: Pattern,
+    scrutNode: Int,
+    env: List (String, Int)
+): List (String, Int) = match pat {
+    PatWild -> env,
+    PatLit(_) -> env,
+    PatVar(vn, _) -> assocSet(env, vn, scrutNode),
+    PatTuple(subPats) ->
+        if (scrutNode < 0) cfaBindShadowedPatVars(pat, env)
+        else {
+            let acc = cell env;
+            let idx = cell 0;
+            forEach(subPats, sp -> {
+                let i = @idx;
+                idx <- i + 1;
+                match sp {
+                    PatWild -> (),
+                    PatLit(_) -> (),
+                    _ -> if (i >= 0 && i < 65536) {
+                        let subN = cfaNewNode(st);
+                        cfaAddLoad(st, scrutNode, cfaFieldKeyTuple(i), subN);
+                        acc <- cfaBindPattern(st, sp, subN, @acc)
+                    } else {
+                        acc <- cfaBindShadowedPatVars(sp, @acc)
+                    },
+                }
+            });
+            @acc
+        },
+    PatCtor(ctorNm, subPats) ->
+        if (scrutNode < 0) cfaBindShadowedPatVars(pat, env)
+        else {
+            let tag = match mapGet(st.cfaCtorMeta, ctorNm) { Some(cm) -> cm.ccmTag, None -> 0 };
+            let acc = cell env;
+            let idx = cell 0;
+            forEach(subPats, sp -> {
+                let i = @idx;
+                idx <- i + 1;
+                match sp {
+                    PatWild -> (),
+                    PatLit(_) -> (),
+                    _ -> if (tag >= 0 && tag < 65536 && i >= 0 && i < 65536) {
+                        let subN = cfaNewNode(st);
+                        cfaAddLoad(st, scrutNode, cfaFieldKeyCtor(tag, i), subN);
+                        acc <- cfaBindPattern(st, sp, subN, @acc)
+                    } else {
+                        acc <- cfaBindShadowedPatVars(sp, @acc)
+                    },
+                }
+            });
+            @acc
+        },
+    PatStruct(ctorNm, namedPats) ->
+        if (scrutNode < 0) cfaBindShadowedPatVars(pat, env)
+        else {
+            let metaOpt = mapGet(st.cfaCtorMeta, ctorNm);
+            let tag = match metaOpt { Some(cm) -> cm.ccmTag, None -> 0 };
+            let acc = cell env;
+            let pos = cell 0;
+            forEach(namedPats, ((fname, sp, _, _)) -> {
+                let pIdx = @pos;
+                pos <- pIdx + 1;
+                match sp {
+                    PatWild -> (),
+                    PatLit(_) -> (),
+                    _ -> {
+                        let fIdx = match metaOpt {
+                            Some(cm) -> match mapGet(cm.ccmFieldIdx, fname) {
+                                Some(k) -> k,
+                                None -> pIdx,
+                            },
+                            None -> pIdx,
+                        };
+                        if (tag >= 0 && tag < 65536 && fIdx >= 0 && fIdx < 65536) {
+                            let subN = cfaNewNode(st);
+                            cfaAddLoad(st, scrutNode, cfaFieldKeyCtor(tag, fIdx), subN);
+                            acc <- cfaBindPattern(st, sp, subN, @acc)
+                        } else {
+                            acc <- cfaBindShadowedPatVars(sp, @acc)
+                        }
+                    },
+                }
+            });
+            @acc
+        },
+}
+
+def cfaScanTerm(
+    st: CfaState,
+    enclosingFn: String,
+    tm: TaggedTerm,
+    env: List (String, Int),
+    joins: Map String (List Int)
+): Int = {
+    let tmTy = schemeBody(tm.tscm);
+    let mayHoldFn = typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, tmTy);
+    match tm.tnode {
+        TmLit(_) -> -1,
+        TmVar(nm) -> cfaLookupVarNode(st, env, nm),
+        TmGlobalVar(nm) -> {
+            let isGlobVal = mapContains(st.cfaGlobalNodes, nm);
+            let isGlobFn = mapContains(st.cfaProg.coreFns, nm);
+            match classifyWiringVarRef(false, isGlobVal, isGlobFn) {
+                WvGlobalVal -> cfaGlobalValNode(st, nm),
+                WvGlobalFn -> cfaGlobalFnValNode(st, nm),
+                _ -> -1,
+            }
+        },
+        TmTuple(es) -> {
+            let eNodes = listMap(es, e -> cfaScanTerm(st, enclosingFn, e, env, joins));
+            if (!mayHoldFn) -1
+            else {
+                let oid = cfaNewObj(st);
+                let resN = cfaNewNode(st);
+                cfaEnqueueTok(st, resN, TokObj(oid));
+                let idx = cell 0;
+                forEach(eNodes, en -> {
+                    let i = @idx;
+                    idx <- i + 1;
+                    if (en >= 0 && i >= 0 && i < 65536) {
+                        cfaAddFlow(st, en, cfaFieldNode(st, oid, cfaFieldKeyTuple(i)))
+                    }
+                });
+                resN
+            }
+        },
+        TmMakeData(_, tag, es, _, _) -> {
+            let eNodes = listMap(es, e -> cfaScanTerm(st, enclosingFn, e, env, joins));
+            if (!mayHoldFn) -1
+            else {
+                let oid = cfaNewObj(st);
+                let resN = cfaNewNode(st);
+                cfaEnqueueTok(st, resN, TokObj(oid));
+                let idx = cell 0;
+                forEach(eNodes, en -> {
+                    let i = @idx;
+                    idx <- i + 1;
+                    if (en >= 0 && tag >= 0 && tag < 65536 && i >= 0 && i < 65536) {
+                        cfaAddFlow(st, en, cfaFieldNode(st, oid, cfaFieldKeyCtor(tag, i)))
+                    }
+                });
+                resN
+            }
+        },
+        TmBlock(es) -> {
+            let lastN = cell -1;
+            forEach(es, e -> lastN <- cfaScanTerm(st, enclosingFn, e, env, joins));
+            if (mayHoldFn) @lastN else -1
+        },
+        TmLet(vd, v, b) -> {
+            let vn = cfaScanTerm(st, enclosingFn, v, env, joins);
+            cfaScanTerm(st, enclosingFn, b, assocSet(env, vd.vname, vn), joins)
+        },
+        TmMakeCls(vd, cls, body) -> {
+            let clsN = cfaNewNode(st);
+            cfaEnqueueTok(st, clsN, TokFn(cls.clsEntry));
+            let (_, fvMap, _) = cfaEnsureFnSigNodes(st, cls.clsEntry);
+            match mapGet(st.cfaProg.coreFns, cls.clsEntry) {
+                Some(clsFd) -> {
+                    let fvSrcs = cell cls.clsFvs;
+                    let fvDecls = cell clsFd.fnFvs;
+                    while (match (@fvSrcs, @fvDecls) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@fvSrcs, @fvDecls) {
+                            (Cons(srcNm, sr), Cons(dstVd, dr)) -> {
+                                let srcN = cfaLookupVarNode(st, env, srcNm);
+                                match mapGet(fvMap, dstVd.vname) {
+                                    Some(dstN) -> cfaAddFlow(st, srcN, dstN),
+                                    None -> (),
+                                };
+                                fvSrcs <- sr;
+                                fvDecls <- dr
+                            },
+                            _ -> (),
+                        }
+                    }
+                },
+                None -> (),
+            };
+            cfaScanTerm(st, enclosingFn, body, assocSet(env, vd.vname, clsN), joins)
+        },
+        TmApplyCls(calleeTm, argTms) -> {
+            let cn = cfaScanTerm(st, enclosingFn, calleeTm, env, joins);
+            let argNs = listMap(argTms, a -> cfaScanTerm(st, enclosingFn, a, env, joins));
+            let resN = if (mayHoldFn) cfaNewNode(st) else -1;
+            cfaAddCall(st, enclosingFn, cn, argNs, resN);
+            resN
+        },
+        TmApplyDir(vd, argTms) -> {
+            let nm = vd.vname;
+            // Skip entire contract / assert / assume subtrees (including any closures inside them).
+            if (isContractOrAssertCallee(st.cfaProg, nm)) -1
+            else {
+                let argNs = listMap(argTms, a -> cfaScanTerm(st, enclosingFn, a, env, joins));
+                if (isWiringCellNew(st.cfaProg, nm)) {
+                    if (!mayHoldFn) -1
+                    else {
+                        let oid = cfaNewObj(st);
+                        let cN = cfaNewNode(st);
+                        cfaEnqueueTok(st, cN, TokObj(oid));
+                        match argNs {
+                            Cons(initN, _) -> cfaAddFlow(st, initN, cfaFieldNode(st, oid, cfaFieldKeyElem())),
+                            Nil -> (),
+                        };
+                        cN
+                    }
+                } else if (isWiringCellGet(st.cfaProg, nm)) {
+                    if (!mayHoldFn) -1
+                    else {
+                        let resN = cfaNewNode(st);
+                        match argNs {
+                            Cons(cN, _) -> cfaAddLoad(st, cN, cfaFieldKeyElem(), resN),
+                            Nil -> (),
+                        };
+                        resN
+                    }
+                } else if (isWiringCellSet(st.cfaProg, nm)) {
+                    match argNs {
+                        Cons(cN, Cons(vN, _)) -> cfaAddStore(st, cN, cfaFieldKeyElem(), vN),
+                        _ -> (),
+                    };
+                    -1
+                } else if (isWiringArrayNew(st.cfaProg, nm)) {
+                    if (!mayHoldFn) -1
+                    else {
+                        let oid = cfaNewObj(st);
+                        let aN = cfaNewNode(st);
+                        cfaEnqueueTok(st, aN, TokObj(oid));
+                        match argNs {
+                            Cons(_, Cons(initN, _)) -> cfaAddFlow(st, initN, cfaFieldNode(st, oid, cfaFieldKeyElem())),
+                            _ -> (),
+                        };
+                        aN
+                    }
+                } else if (isWiringArrayGet(st.cfaProg, nm)) {
+                    if (!mayHoldFn) -1
+                    else {
+                        let resN = cfaNewNode(st);
+                        match argNs {
+                            Cons(aN, _) -> cfaAddLoad(st, aN, cfaFieldKeyElem(), resN),
+                            Nil -> (),
+                        };
+                        resN
+                    }
+                } else if (isWiringArraySet(st.cfaProg, nm)) {
+                    match argNs {
+                        Cons(aN, Cons(_, Cons(vN, _))) -> cfaAddStore(st, aN, cfaFieldKeyElem(), vN),
+                        _ -> (),
+                    };
+                    -1
+                } else if (mapContains(st.cfaProg.coreFns, nm)) {
+                    let resN = if (mayHoldFn) cfaNewNode(st) else -1;
+                    cfaDispatchCallee(st, enclosingFn, nm, argNs, resN);
+                    resN
+                } else if (isWiringExternOrCallbackSink(st.cfaProg, nm)) {
+                    let aTms = cell argTms;
+                    let aNs = cell argNs;
+                    while (match (@aTms, @aNs) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@aTms, @aNs) {
+                            (Cons(at, atr), Cons(an, anr)) -> {
+                                if (an >= 0 && typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, schemeBody(at.tscm))) {
+                                    cfaAddCall(st, enclosingFn, an, Nil, -1)
+                                };
+                                aTms <- atr;
+                                aNs <- anr
+                            },
+                            _ -> (),
+                        }
+                    };
+                    -1
+                } else -1
+            }
+        },
+        TmIf(c, th, el) -> {
+            let _ = cfaScanTerm(st, enclosingFn, c, env, joins);
+            let tn = cfaScanTerm(st, enclosingFn, th, env, joins);
+            let en = cfaScanTerm(st, enclosingFn, el, env, joins);
+            if (!mayHoldFn) -1
+            else if (tn < 0) en
+            else if (en < 0) tn
+            else if (tn == en) tn
+            else {
+                let jN = cfaNewNode(st);
+                cfaAddFlow(st, tn, jN);
+                cfaAddFlow(st, en, jN);
+                jN
+            }
+        },
+        TmWhile(c, b) -> {
+            let _ = cfaScanTerm(st, enclosingFn, c, env, joins);
+            let _ = cfaScanTerm(st, enclosingFn, b, env, joins);
+            -1
+        },
+        TmJoin(js, body) -> {
+            let jpNodes = listMap(js.jsParams, (vd: VarDecl) ->
+                if (typeMayContainFn(st.cfaProg.coreAdtReg, st.cfaAdtHasFn, schemeBody(vd.vscm))) cfaNewNode(st)
+                else -1
+            );
+            let jEnv = cell env;
+            let pDecls = cell js.jsParams;
+            let pNs = cell jpNodes;
+            while (match (@pDecls, @pNs) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                match (@pDecls, @pNs) {
+                    (Cons(pvd, pr), Cons(pn, pnr)) -> {
+                        jEnv <- assocSet(@jEnv, pvd.vname, pn);
+                        pDecls <- pr;
+                        pNs <- pnr
+                    },
+                    _ -> (),
+                }
+            };
+            mapInsert(joins, js.jsName, jpNodes);
+            // Skip `js.jsContract` (loop invariants/decreases are contract-only, not production calls).
+            let jBodyN = cfaScanTerm(st, enclosingFn, js.jsBody, @jEnv, joins);
+            let bodyN = cfaScanTerm(st, enclosingFn, body, env, joins);
+            if (!mayHoldFn) -1
+            else if (jBodyN < 0) bodyN
+            else if (bodyN < 0) jBodyN
+            else {
+                let resN = cfaNewNode(st);
+                cfaAddFlow(st, jBodyN, resN);
+                cfaAddFlow(st, bodyN, resN);
+                resN
+            }
+        },
+        TmJump(jname, args) -> {
+            let argNs = listMap(args, a -> cfaScanTerm(st, enclosingFn, a, env, joins));
+            match mapGet(joins, jname) {
+                Some(jpNodes) -> cfaWireCallArgs(st, argNs, jpNodes),
+                None -> (),
+            };
+            -1
+        },
+        TmMatch(scrut, arms) -> {
+            let sn = cfaScanTerm(st, enclosingFn, scrut, env, joins);
+            let resN = if (mayHoldFn) cfaNewNode(st) else -1;
+            forEach(arms, (arm: CoreArm) -> {
+                let armEnv = cfaBindPattern(st, arm.caPat, sn, env);
+                match arm.caGuard {
+                    Some(g) -> { let _ = cfaScanTerm(st, enclosingFn, g, armEnv, joins); () },
+                    None -> (),
+                };
+                let bn = cfaScanTerm(st, enclosingFn, arm.caBody, armEnv, joins);
+                if (resN >= 0 && bn >= 0) cfaAddFlow(st, bn, resN)
+            });
+            resN
+        },
+        TmBin(_, l, r) -> {
+            let _ = cfaScanTerm(st, enclosingFn, l, env, joins);
+            let _ = cfaScanTerm(st, enclosingFn, r, env, joins);
+            -1
+        },
+        TmUn(_, e) -> {
+            let _ = cfaScanTerm(st, enclosingFn, e, env, joins);
+            -1
+        },
+        TmGetTag(e) -> {
+            let _ = cfaScanTerm(st, enclosingFn, e, env, joins);
+            -1
+        },
+    }
+}
+
+def cfaPumpWorklists(st: CfaState): Void = {
+    let running = cell true;
+    while (@running) {
+        match @st.cfaFnWork {
+            Cons(fnNm, rest) -> {
+                st.cfaFnWork <- rest;
+                match mapGet(st.cfaProg.coreFns, fnNm) {
+                    Some(fd) -> {
+                        let (pNodes, fvMap, retN) = cfaEnsureFnSigNodes(st, fnNm);
+                        let env0: Cell (List (String, Int)) = cell Nil;
+                        let pDecls = cell fd.fnParams;
+                        let pNs = cell pNodes;
+                        while (match (@pDecls, @pNs) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (@pDecls, @pNs) {
+                                (Cons(pvd, pr), Cons(pn, pnr)) -> {
+                                    env0 <- assocSet(@env0, pvd.vname, pn);
+                                    pDecls <- pr;
+                                    pNs <- pnr
+                                },
+                                _ -> (),
+                            }
+                        };
+                        forEach(fd.fnFvs, (fvd: VarDecl) -> {
+                            let fvn = match mapGet(fvMap, fvd.vname) { Some(n) -> n, None -> -1 };
+                            env0 <- assocSet(@env0, fvd.vname, fvn)
+                        });
+                        // Use `extractFnSpec(fd).fsBody` so function `requires`/`decreases`/`ensures`
+                        // contract clauses are completely excluded from production wiring.
+                        let sp = extractFnSpec(fd);
+                        let bodyN = cfaScanTerm(st, fnNm, sp.fsBody, @env0, mapNew());
+                        cfaAddFlow(st, bodyN, retN)
+                    },
+                    None -> (),
+                }
+            },
+            Nil -> match @st.cfaTokWork {
+                Cons((nodeId, tok), rest) -> {
+                    st.cfaTokWork <- rest;
+                    match tok {
+                        TokFn(fnNm) -> {
+                            let prev = vecGetOr(st.cfaFnToks, nodeId, Nil);
+                            vecSet(st.cfaFnToks, nodeId, Cons(fnNm, prev));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaCalls, nodeId, Nil), (cr: CfaCallRule) ->
+                                cfaDispatchCallee(st, cr.ccrCallerFn, fnNm, cr.ccrArgNodes, cr.ccrResNode)
+                            )
+                        },
+                        TokObj(oid) -> {
+                            let prev = vecGetOr(st.cfaObjToks, nodeId, Nil);
+                            vecSet(st.cfaObjToks, nodeId, Cons(oid, prev));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaLoads, nodeId, Nil), (lr: CfaLoadRule) ->
+                                cfaAddFlow(st, cfaFieldNode(st, oid, lr.clrFieldKey), lr.clrDstNode)
+                            );
+                            forEach(vecGetOr(st.cfaStores, nodeId, Nil), (sr: CfaStoreRule) ->
+                                cfaAddFlow(st, sr.csrValNode, cfaFieldNode(st, oid, sr.csrFieldKey))
+                            )
+                        },
+                    }
+                },
+                Nil -> running <- false,
+            },
+        }
+    }
+}
+
+def computeFnOriginName(prog: CoreProgram, nm: String): String = {
+    let cur = cell nm;
+    let steps = cell 0;
+    let keep = cell true;
+    while (@keep && @steps < 16) {
+        steps <- @steps + 1;
+        match mapGet(prog.coreMonoClsOwner, @cur) {
+            Some(owner) if (owner != @cur) -> cur <- owner,
+            _ -> keep <- false,
+        }
+    };
+    let s = @cur;
+    // Also strip lifted closure suffixes (`.closure...` / `$closure...`) if not already in coreMonoClsOwner.
+    let n = strLen(s);
+    let cut = cell n;
+    let i = cell 1;
+    while (@i < n && @cut == n) {
+        let p = @i;
+        let b = strByteAt(s, p);
+        if ((b == 46 || b == 36) && p + 8 <= n && strSlice(s, p + 1, p + 8) == "closure") {
+            cut <- p
+        };
+        i <- p + 1
+    };
+    let base = strSlice(s, 0, @cut);
+    match mapGet(prog.coreOrigFnNames, base) {
+        Some(orig) -> orig,
+        None -> base,
+    }
+}
+
+def buildCtorMetaMap(prog: CoreProgram): Map String CfaCtorMeta = {
+    let out: Map String CfaCtorMeta = mapNew();
+    let addSimple = (nm: String, tag: Int) ->
+        mapInsert(out, nm, CfaCtorMeta { ccmTag: tag, ccmFieldIdx: mapNew() });
+    addSimple("Some", 0);
+    addSimple("None", 1);
+    addSimple("Ok", 0);
+    addSimple("Err", 1);
+    addSimple("Cons", 0);
+    addSimple("Nil", 1);
+    forEach(prog.coreAdtNames, adtNm ->
+        forEach(mapGet(prog.coreAdtReg, adtNm), (ai: AdtInfo) ->
+            forEach(ai.variants, (vi: VariantInfo) -> {
+                let fmap: Map String Int = mapNew();
+                match vi.fieldNames {
+                    Some(fns) -> {
+                        let idx = cell 0;
+                        forEach(fns, fnm -> {
+                            mapInsert(fmap, fnm, @idx);
+                            idx <- @idx + 1
+                        })
+                    },
+                    None -> (),
+                };
+                mapInsert(out, vi.vname, CfaCtorMeta { ccmTag: vi.tag, ccmFieldIdx: fmap })
+            })
+        )
+    );
+    out
+}
+
+pub data WiringCheckReport {
+    wcrOrphanObs: List ObResult,
+    wcrOrphanNames: List String,
+}
+
+/// Run field-sensitive production wiring verification for all non-test `verified def` kernels
+/// in scope, returning orphan `ObResult` diagnostics and orphan kernel names.
+pub def checkVerifiedWiring(
+    pm: VerifyPathMatcher,
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    fnFilters: List String,
+    verifyAll: Bool,
+    hasMarkedInScope: Bool,
+    wopts: VerifyWiringOpts
+): WiringCheckReport = {
+    let detachedMap: Map Int Bool = mapNew();
+    forEach(wopts.vwoDetachedFileIds, fid -> mapInsert(detachedMap, fid, true));
+
+    let execRoots: Map String Bool = mapNew();
+    if (mapContains(prog.coreFns, "main")) mapInsert(execRoots, "main", true);
+    if (mapContains(prog.coreFns, "$root.main")) mapInsert(execRoots, "$root.main", true);
+    forEach(prog.coreCExports, ((fnNm, _)) -> mapInsert(execRoots, fnNm, true));
+    forEach(prog.coreCtors, ((fnNm, _)) -> mapInsert(execRoots, fnNm, true));
+
+    let fnIsTest: Map String Bool = mapNew();
+    let fnOrigin: Map String String = mapNew();
+    let fnIsProdRoot: Map String Bool = mapNew();
+
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let isTest = isSpanInTestPath(pm, fd.fnSpan, wopts.vwoProjectRoot, scopeDirs);
+                if (isTest) mapInsert(fnIsTest, nm, true);
+                mapInsert(fnOrigin, nm, computeFnOriginName(prog, nm));
+                let isInv = isTypeInvFnName(nm);
+                let isLifted = mapContains(prog.coreLiftedFns, nm);
+                let isExec = mapContains(execRoots, nm);
+                let orig = match mapGet(prog.coreOrigFnNames, nm) { Some(o) -> o, None -> nm };
+                let isPub = !isLifted && mapContains(prog.corePubFns, orig);
+                let isDetached = mapContains(detachedMap, fd.fnSpan.fileId);
+                if (isProdWiringRoot(isTest, isInv, isLifted, isExec, isPub, wopts.vwoAllowPubUnwired, isDetached)) {
+                    mapInsert(fnIsProdRoot, nm, true)
+                }
+            },
+            None -> (),
+        }
+    });
+
+    let adtHasFn = buildAdtHasIntrinsicFnMap(prog);
+    let st = CfaState {
+        cfaProg: prog,
+        cfaAdtHasFn: adtHasFn,
+        cfaCtorMeta: buildCtorMetaMap(prog),
+        cfaFnIsTest: fnIsTest,
+        cfaFnOrigin: fnOrigin,
+        cfaNextNode: cell 0,
+        cfaNextObj: cell 0,
+        cfaOutEdges: vecNew(),
+        cfaEdgeSeen: mapNew(),
+        cfaFnToks: vecNew(),
+        cfaObjToks: vecNew(),
+        cfaTokSeen: mapNew(),
+        cfaLoads: vecNew(),
+        cfaStores: vecNew(),
+        cfaCalls: vecNew(),
+        cfaFieldNodes: mapNew(),
+        cfaGlobalNodes: mapNew(),
+        cfaGlobalFnValNodes: mapNew(),
+        cfaFnParamNodes: mapNew(),
+        cfaFnFvNodes: mapNew(),
+        cfaFnRetNodes: mapNew(),
+        cfaTokWork: cell Nil,
+        cfaActivatedFns: mapNew(),
+        cfaFnWork: cell Nil,
+        cfaGenuineCallerSeen: mapNew(),
+        cfaGenuineCallerCount: mapNew(),
+    };
+
+    // Allocate global value nodes for globals whose type may contain a function.
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+        let gn = if (typeMayContainFn(prog.coreAdtReg, adtHasFn, gv.gvTy)) cfaNewNode(st) else -1;
+        mapInsert(st.cfaGlobalNodes, gv.gvName, gn)
+    });
+
+    // Seed production root functions.
+    forEach(prog.coreFnNames, nm -> {
+        if (mapContains(fnIsProdRoot, nm)) cfaActivateFn(st, nm)
+    });
+
+    // Seed non-test, non-detached (or library-mode) global initializers.
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+        let isTest = isSpanInTestPath(pm, gv.gvSpan, wopts.vwoProjectRoot, scopeDirs);
+        let isDetached = mapContains(detachedMap, gv.gvSpan.fileId);
+        if (isProdWiringGlobalRoot(isTest, isDetached, wopts.vwoAllowPubUnwired)) {
+            let gCaller = "<global>:" + gv.gvName;
+            let initN = cfaScanTerm(st, gCaller, gv.gvInit, Nil, mapNew());
+            let dstN = cfaGlobalValNode(st, gv.gvName);
+            cfaAddFlow(st, initN, dstN)
+        }
+    });
+
+    // Run field-sensitive worklist to fixed point.
+    cfaPumpWorklists(st);
+
+    // Evaluate wiring verdicts for every non-test, non-lifted `verified def` in scope.
+    let hasAllowList = match wopts.vwoAllowUnwiredFns { Cons(_, _) -> true, Nil -> false };
+    let orphanObsRev: Cell (List ObResult) = cell Nil;
+    let orphanNamesRev: Cell (List String) = cell Nil;
+
+    let checkCandidate = (nm: String, sp: Span) -> {
+        let isTest = isSpanInTestPath(pm, sp, wopts.vwoProjectRoot, scopeDirs);
+        if (!isTest) {
+            let isRoot = mapContains(fnIsProdRoot, nm);
+            let callers = match mapGet(st.cfaGenuineCallerCount, nm) { Some(c) -> c, None -> 0 };
+            let isExempt = hasAllowList && fnMatchesFilters(prog, nm, wopts.vwoAllowUnwiredFns);
+            match decideVerifiedWiring(isRoot, callers, isExempt) {
+                WiredOrphan -> {
+                    orphanNamesRev <- Cons(nm, @orphanNamesRev);
+                    orphanObsRev <- Cons(ObResult {
+                        obFn: nm,
+                        obKind: "wiring",
+                        obStatus: ObFailed,
+                        obSpan: sp,
+                        obMsg: "verified kernel `" + nm + "` is not called from any production root (orphan verified def)",
+                        obHint: Some("wire `" + nm + "` into production code, or pass `--allow-pub-unwired` for library APIs / `--allow-unwired=" + nm + "` for explicit exemption"),
+                        obModel: Nil,
+                        obTypedModel: Nil,
+                        obReason: "unwired_verified_kernel",
+                        obLogic: None,
+                    }, @orphanObsRev)
+                },
+                _ -> (),
+            }
+        }
+    };
+
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
+                let isLifted = mapContains(prog.coreLiftedFns, nm);
+                if (isVer && !isLifted
+                    && isUserFnToVerify(pm, fd, entryFile, scopeDirs)
+                    && shouldSelectFnForVerify(prog, nm, true, fnFilters, verifyAll, hasMarkedInScope)) {
+                    checkCandidate(nm, fd.fnSpan)
+                }
+            },
+            None -> (),
+        }
+    });
+
+    forEach(prog.coreUnseededPolyFns, ((pnm, psp, pVer)) -> {
+        if (pVer
+            && isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)
+            && shouldSelectFnForVerify(prog, pnm, true, fnFilters, verifyAll, hasMarkedInScope)) {
+            checkCandidate(pnm, psp)
+        }
+    });
+
+    WiringCheckReport {
+        wcrOrphanObs: listRev(@orphanObsRev),
+        wcrOrphanNames: listRev(@orphanNamesRev),
+    }
+}
