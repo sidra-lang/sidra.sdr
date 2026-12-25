@@ -1515,6 +1515,46 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         )
         total_vk_proved += conc_json["proved"]
 
+        # Proportional GC evacuation copy budget kernel (`runtime/src/gc_evac.sdr`)
+        r_evac_k = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--check-wired", "--src-root", str(conc_rt_root), "--json",
+            "--solver", z3_bin, "--fn", "evacCopyBudgetBytes",
+            str(conc_rt_root / "runtime.sdr"),
+        ])
+        assert r_evac_k.returncode == 0, f"D1 evacCopyBudgetBytes verify failed:\n{r_evac_k.stdout}\n{r_evac_k.stderr}"
+        evac_k_json = json.loads(r_evac_k.stdout)
+        assert evac_k_json["ok"] is True and evac_k_json["failed"] == 0 and evac_k_json["unknown"] == 0 and evac_k_json["proved"] >= 1, (
+            f"D1 unexpected evacCopyBudgetBytes summary: {evac_k_json}"
+        )
+        total_vk_proved += evac_k_json["proved"]
+
+        # Negative mutants for `evacCopyBudgetBytes`: extract real definition from `runtime/src/gc_evac.sdr`.
+        gc_evac_src = (conc_rt_root / "gc_evac.sdr").read_text(encoding="utf-8")
+        evac_start = gc_evac_src.index("pub verified def evacCopyBudgetBytes(")
+        evac_end = gc_evac_src.index("\npub def evacuateSparseNurseriesLocked(", evac_start)
+        evac_fn_src = gc_evac_src[evac_start:evac_end]
+        evac_mutants = [
+            ("evac_arith_shift", "let scaled = liveBytes >>> 5;", "let scaled = liveBytes >> 5;"),
+            ("evac_uncapped_high", "else if (scaled > maxAutoBudget) maxAutoBudget", "else if (scaled > maxAutoBudget) scaled"),
+            ("evac_drop_proportional", "else scaled", "else if (scaled < maxAutoBudget) baseBudget else scaled"),
+            ("evac_wrong_soft_floor", "let baseBudget = if (hasSoftLimit) 25165824 else 8388608;", "let baseBudget = if (hasSoftLimit) 33554432 else 8388608;"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="sidra_evac_mut_") as evac_td:
+            for mut_name, mut_old, mut_new in evac_mutants:
+                assert mut_old in evac_fn_src, f"D1 evac mutant pattern missing for {mut_name}: {mut_old!r}"
+                mut_path = Path(evac_td) / f"{mut_name}.sdr"
+                mut_path.write_text(evac_fn_src.replace(mut_old, mut_new, 1) + "\n", encoding="utf-8")
+                r_mut = run([
+                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--json", "--solver", z3_bin, str(mut_path),
+                ])
+                assert r_mut.returncode != 0, f"D1 evac mutant {mut_name} unexpectedly passed:\n{r_mut.stdout}\n{r_mut.stderr}"
+                mut_json = json.loads(r_mut.stdout)
+                assert mut_json["ok"] is False and mut_json["failed"] >= 1, (
+                    f"D1 evac mutant {mut_name} did not report counterexample failure: {mut_json}"
+                )
+
         # Wave 5A inductive protocols + vacuity + mutants
         w5a_proto_specs = [
             (
