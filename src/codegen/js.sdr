@@ -1833,9 +1833,9 @@ def wrapJsBoundary(fromJs: Bool, ty: Type, expr: String, depth: Int): String = {
     }
 }
 
-def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: String): Void =
+def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: String, targetJsIdent: String): Void =
     match mapGet(prog.coreFns, fnName) {
-        None -> bytesPushStr(out, "export const " + expName + " = " + jsFnIdent(fnName) + ";\n"),
+        None -> bytesPushStr(out, "export const " + expName + " = " + targetJsIdent + ";\n"),
         Some(fd) -> {
             let (paramTys, retTy) = match schemeBody(fd.fnScm) {
                 TyArr(_, _, ps, rt) -> (ps, rt),
@@ -1850,11 +1850,17 @@ def emitJsExportWrapper(prog: CoreProgram, out: Bytes, fnName: String, expName: 
                 pNamesRev <- Cons(pn, @pNamesRev);
                 pCallsRev <- Cons(wrapJsBoundary(true, pty, pn, 0), @pCallsRev)
             });
-            let callExpr = jsFnIdent(fnName) + "(" + strJoin(listRev(@pCallsRev), ", ") + ")";
+            let callExpr = targetJsIdent + "(" + strJoin(listRev(@pCallsRev), ", ") + ")";
             let retExpr = wrapJsBoundary(false, retTy, "$res", 0);
             bytesPushStr(out, "export function " + expName + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { const $res = " + callExpr + "; return " + retExpr + "; }\n")
         },
     }
+
+def resolveFinalJsFnIdent(fnName: String, fnRemap: Map String String, finalGlobMap: Map String String): String = {
+    let rawId = jsFnIdent(fnName);
+    let dedupId = match mapGet(fnRemap, rawId) { Some(r) -> r, None -> rawId };
+    match mapGet(finalGlobMap, dedupId) { Some(s) -> s, None -> dedupId }
+}
 
 def collectJsValueUseFnsInTerm(coreFns: Map String FunDef, valueUsed: Map String Bool, tm: TaggedTerm): Void = {
     match tm.tnode {
@@ -1999,64 +2005,83 @@ pub def emitProgramJsWithOpt(
         bytesPushStr(tailBuf, "export function __sidra_init() {}\n\n")
     };
 
-    // 4. Named ES Module exports (with UTF-8 string <-> Uint8Array boundary marshalling)
-    forEach(expPairs, ((fnName, expName)) -> {
-        emitJsExportWrapper(prog, tailBuf, fnName, expName)
-    });
+    // 4. Structured export footer emitter — kept strictly OUTSIDE `tokenizeJs`,
+    //    `rewriteJsFnRefs`, and `minifyJsModule` so arbitrary user-spelled `pub extern`
+    //    link names (ASCII prefixes, raw UTF-8, `\uXXXX`, `\u{...}`, single-letter names)
+    //    are always emitted verbatim with exact target bindings.
+    let emitExportFooter = (out: Bytes, remap: Map String String, globMap: Map String String) -> {
+        forEach(expPairs, ((fnName, expName)) -> {
+            emitJsExportWrapper(prog, out, fnName, expName, resolveFinalJsFnIdent(fnName, remap, globMap))
+        });
+        if (hasMain && !contains(exports, "main")) {
+            bytesPushStr(out, "export const main = " + resolveFinalJsFnIdent("main", remap, globMap) + ";\n")
+        }
+    };
 
-    // 5. Optional `main` export and auto-invocation
-    if (hasMain) {
-        if (!contains(exports, "main")) {
-            bytesPushStr(tailBuf, "export const main = " + jsFnIdent("main") + ";\n")
-        };
-        if (!noMain) {
-            match mapGet(prog.coreFns, "main") {
-                Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
-                    TyCon("Int") -> {
-                        bytesPushStr(tailBuf, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(tailBuf, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
-                    },
-                    TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
-                        bytesPushStr(tailBuf, "const __sdr_res = " + jsFnIdent("main") + "();\n");
-                        match errTy {
-                            TyCon("String") ->
-                                bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
-                            _ ->
-                                bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
-                        }
-                    },
-                    TyComp(TyCon("std.option.Option"), _) -> {
-                        bytesPushStr(tailBuf, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
-                        bytesPushStr(tailBuf, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
-                    },
-                    _ -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
+    // 5. Optional `main` auto-invocation (pure internal ASCII identifiers, safe to optimize)
+    if (hasMain && !noMain) {
+        match mapGet(prog.coreFns, "main") {
+            Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
+                TyCon("Int") -> {
+                    bytesPushStr(tailBuf, "const __sdr_rc = " + jsFnIdent("main") + "();\n");
+                    bytesPushStr(tailBuf, "if (__sdr_rc !== 0n && typeof process !== 'undefined' && process) process.exitCode = Number(__sdr_rc);\n")
                 },
-                None -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
-            }
+                TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+                    bytesPushStr(tailBuf, "const __sdr_res = " + jsFnIdent("main") + "();\n");
+                    match errTy {
+                        TyCon("String") ->
+                            bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: ' + _sdr_toJsStr(__sdr_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                        _ ->
+                            bytesPushStr(tailBuf, "if (__sdr_res && __sdr_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                    }
+                },
+                TyComp(TyCon("std.option.Option"), _) -> {
+                    bytesPushStr(tailBuf, "const __sdr_opt = " + jsFnIdent("main") + "();\n");
+                    bytesPushStr(tailBuf, "if (__sdr_opt && __sdr_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
+                },
+                _ -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
+            },
+            None -> bytesPushStr(tailBuf, jsFnIdent("main") + "();\n"),
         }
     };
 
     match @errCell {
         Some(errMsg) -> Err(errMsg),
         None -> {
-            let body = bytesNew();
-            bytesPushStr(body, bytesToString(headBuf));
+            let internalBody = bytesNew();
+            bytesPushStr(internalBody, bytesToString(headBuf));
             let nKept = vecLen(keptFns);
             let ki = cell 0;
             while (@ki < nKept) {
                 let (_, fnCode) = vecGetOr(keptFns, @ki, ("", ""));
-                bytesPushStr(body, fnCode);
+                bytesPushStr(internalBody, fnCode);
                 ki <- @ki + 1
             };
             let tailStr = bytesToString(tailBuf);
-            bytesPushStr(body, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap, exportedJsNames) else tailStr);
-            let bodyStr = bytesToString(body);
-            let out = bytesNew();
-            emitJsRuntimePreludeTreeShaken(out, bodyStr);
-            bytesPushStr(out, bodyStr);
-            let fullJs = bytesToString(out);
-            if (minifyIdents) Ok(minifyJsModule(fullJs, true, exportedJsNames, exportedJsList))
-            else Ok(fullJs)
+            bytesPushStr(internalBody, if (hasRemap) rewriteJsFnRefs(tailStr, fnRemap, exportedJsNames) else tailStr);
+            let internalBodyStr = bytesToString(internalBody);
+
+            // Probe footer solely to tree-shake any `_sdr_*` boundary helpers it references.
+            let footerProbe = bytesNew();
+            emitExportFooter(footerProbe, fnRemap, mapNew());
+            let footerProbeStr = bytesToString(footerProbe);
+
+            let internalOut = bytesNew();
+            emitJsRuntimePreludeTreeShaken(internalOut, internalBodyStr + footerProbeStr);
+            bytesPushStr(internalOut, internalBodyStr);
+            let internalFullJs = bytesToString(internalOut);
+
+            let (finalInternalJs, finalGlobMap) =
+                if (minifyIdents) minifyJsModule(internalFullJs, true, exportedJsNames, exportedJsList)
+                else (internalFullJs, mapNew());
+
+            let finalOut = bytesNew();
+            bytesPushStr(finalOut, finalInternalJs);
+            if (minifyIdents && strLen(finalInternalJs) > 0 && strLen(footerProbeStr) > 0) {
+                bytesPushByte(finalOut, 10)
+            };
+            emitExportFooter(finalOut, fnRemap, finalGlobMap);
+            Ok(bytesToString(finalOut))
         },
     }
 }

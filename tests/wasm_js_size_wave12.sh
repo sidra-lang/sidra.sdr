@@ -450,6 +450,53 @@ EOF
         OUT_U3="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; globalThis.reviewNumber = (n) => n; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/jdu_${TAG}.mjs")"
         assert_eq "js_export_dedup_unicode_${TAG}" "8" "$OUT_U3"
     done
+
+    # 10. Structural export footer: Unicode escapes (`\u03b1`, `\u{3b1}`) & short-name collision (`a`)
+    cat > "$TMP_DIR/js_export_escape.sdr" << 'EOF'
+pub extern "\\u03b1" def api(n: Int): Int = n + 1
+EOF
+    cat > "$TMP_DIR/js_export_escape_brace.sdr" << 'EOF'
+pub extern "\\u{3b1}" def api(n: Int): Int = n + 1
+EOF
+    cat > "$TMP_DIR/js_export_dedup_escape.sdr" << 'EOF'
+extern "js:globalThis.reviewNumber" def number(n: Int): Int
+def a(n: Int): Int = number(n) + 3
+def b(n: Int): Int = number(n) + 3
+pub extern "\\u03b1" def api(n: Int): Int = a(n) + b(n)
+EOF
+    cat > "$TMP_DIR/js_export_short_a.sdr" << 'EOF'
+def helper(n: Int): Int = n * 2
+pub extern "a" def api(n: Int): Int = helper(n) + 1
+EOF
+    for mode in "-O0" "-O1" "-O1 --contracts=check" "-O2" "-Oz"; do
+        TAG="$(echo "$mode" | tr -cd '[:alnum:]')"
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jue_${TAG}.mjs" "$TMP_DIR/js_export_escape.sdr"
+        node --check "$TMP_DIR/jue_${TAG}.mjs"
+        OUT_E1="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/jue_${TAG}.mjs")"
+        assert_eq "js_export_escape_${TAG}" "2" "$OUT_E1"
+        grep -Fq 'export declare function \u03b1(' "$TMP_DIR/jue_${TAG}.d.ts" || { echo "FAIL [dts_escape_${TAG}]" >&2; exit 1; }
+
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jueb_${TAG}.mjs" "$TMP_DIR/js_export_escape_brace.sdr"
+        node --check "$TMP_DIR/jueb_${TAG}.mjs"
+        OUT_E2="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/jueb_${TAG}.mjs")"
+        assert_eq "js_export_escape_brace_${TAG}" "2" "$OUT_E2"
+        grep -Fq 'export declare function \u{3b1}(' "$TMP_DIR/jueb_${TAG}.d.ts" || { echo "FAIL [dts_escape_brace_${TAG}]" >&2; exit 1; }
+
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jude_${TAG}.mjs" "$TMP_DIR/js_export_dedup_escape.sdr"
+        node --check "$TMP_DIR/jude_${TAG}.mjs"
+        OUT_E3="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; globalThis.reviewNumber = (n) => n; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['α'](1n)));" "$MOD_DIR/jude_${TAG}.mjs")"
+        assert_eq "js_export_dedup_escape_${TAG}" "8" "$OUT_E3"
+
+        # shellcheck disable=SC2086
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js $mode -o "$TMP_DIR/jusa_${TAG}.mjs" "$TMP_DIR/js_export_short_a.sdr"
+        node --check "$TMP_DIR/jusa_${TAG}.mjs"
+        OUT_E4="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); console.log(String(m['a'](3n)));" "$MOD_DIR/jusa_${TAG}.mjs")"
+        assert_eq "js_export_short_a_${TAG}" "7" "$OUT_E4"
+        grep -q 'export declare function a(' "$TMP_DIR/jusa_${TAG}.d.ts" || { echo "FAIL [dts_short_a_${TAG}]" >&2; exit 1; }
+    done
 fi
 
 echo "All $PASS wasm_js_size_wave12 checks passed!"
