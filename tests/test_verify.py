@@ -1131,7 +1131,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "slotCheckAccess", "slotCheckExit",
                     "dynOnAlloca", "dynOnRestore",
                     "saveOnStackSave", "saveOnStackRestore", "saveCheckExit", "saveOnOuterRestore",
-                    "mustAliasValid", "mustAliasWrite", "mustAliasJoin",
+                    "mustAliasValid", "mustAliasWrite", "mustAliasJoin", "mustAliasLoad",
                 ],
             ),
         ]

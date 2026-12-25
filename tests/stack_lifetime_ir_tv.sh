@@ -762,4 +762,50 @@ IR
 verify_ir "$TMP_DIR/r1_bonus_multiline_invoke_leak.ll"
 assert_tv_err "r1_bonus_multiline_invoke_leak" "$TMP_DIR/r1_bonus_multiline_invoke_leak.ll" "@bad_multiline_invoke_leak" "lifetime-leak-at-exit"
 
+# ============================================================================
+# 6. Round 2 P1 Regressions (`load` must-alias gate: `select(%spill, %arg)`
+#    must NOT promote may-alias `allocaProv` to must-alias for lifetime/stackrestore)
+# ============================================================================
+
+# R2-P1a: `load` from `select i1 %flag, ptr %spill, ptr %arg` passed to `lifetime.end`
+cat > "$TMP_DIR/r2_p1_a_select_spill_load_lifetime.ll" << 'IR'
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind
+
+define void @bad_select_spill_load_lifetime(i1 %flag, ptr %arg) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %spill = alloca ptr, align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %buf)
+  store ptr %buf, ptr %spill, align 8
+  %q = select i1 %flag, ptr %spill, ptr %arg
+  %p = load ptr, ptr %q, align 8
+  call void @llvm.lifetime.end.p0(i64 16, ptr %p)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r2_p1_a_select_spill_load_lifetime.ll"
+assert_tv_err "r2_p1_a_select_spill_load_lifetime" "$TMP_DIR/r2_p1_a_select_spill_load_lifetime.ll" "@bad_select_spill_load_lifetime" "lifetime-non-alloca"
+
+# R2-P1b: `load` from `select i1 %flag, ptr %spill, ptr %arg` passed to `stackrestore`
+cat > "$TMP_DIR/r2_p1_b_select_spill_load_stackrestore.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define void @bad_select_spill_load_stackrestore(i64 %n, i1 %flag, ptr %arg) {
+entry:
+  %spill = alloca ptr, align 8
+  %sp = call ptr @llvm.stacksave.p0()
+  %dyn = alloca i8, i64 %n, align 16
+  store ptr %sp, ptr %spill, align 8
+  store i8 1, ptr %dyn, align 1
+  %q = select i1 %flag, ptr %spill, ptr %arg
+  %sp_loaded = load ptr, ptr %q, align 8
+  call void @llvm.stackrestore.p0(ptr %sp_loaded)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/r2_p1_b_select_spill_load_stackrestore.ll"
+assert_tv_err "r2_p1_b_select_spill_load_stackrestore" "$TMP_DIR/r2_p1_b_select_spill_load_stackrestore.ll" "@bad_select_spill_load_stackrestore" "stackrestore-unknown-save"
+
 echo "All LLVM IR stack & lifetime Translation Validation tests passed!"
