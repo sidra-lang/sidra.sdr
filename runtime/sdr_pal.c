@@ -593,9 +593,14 @@ void sdr_os_cond_wait(void *c, void *m)
     sdr_cond_wait((sdr_cond_t *)c, (sdr_mutex_t *)m);
 }
 
+static inline uint32_t sdr_clamp_timedwait_ms(int32_t ms)
+{
+    return (ms <= 0) ? 0u : (uint32_t)ms;
+}
+
 int32_t sdr_os_cond_timedwait_ms(void *c, void *m, int32_t ms)
 {
-    return sdr_cond_timedwait_ms((sdr_cond_t *)c, (sdr_mutex_t *)m, (uint32_t)ms) ? 1 : 0;
+    return sdr_cond_timedwait_ms((sdr_cond_t *)c, (sdr_mutex_t *)m, sdr_clamp_timedwait_ms(ms)) ? 1 : 0;
 }
 
 void sdr_os_cond_signal(void *c)
@@ -626,7 +631,7 @@ void sdr_os_mono_cond_wait(void *mc, void *m)
 
 int32_t sdr_os_mono_cond_timedwait_ms(void *mc, void *m, int32_t ms)
 {
-    return sdr_mono_cond_timedwait_ms((sdr_mono_cond_t *)mc, (sdr_mutex_t *)m, (uint32_t)ms) ? 1 : 0;
+    return sdr_mono_cond_timedwait_ms((sdr_mono_cond_t *)mc, (sdr_mutex_t *)m, sdr_clamp_timedwait_ms(ms)) ? 1 : 0;
 }
 
 void sdr_os_mono_cond_signal(void *mc)
@@ -713,6 +718,10 @@ void sdr_os_vm_free_pages(void *ptr, size_t size)
 
 void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out)
 {
+    if (raw_out == NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u ||
+        align > size || size > SIZE_MAX / 2u) {
+        return NULL;
+    }
 #if defined(_WIN32)
     void *raw = VirtualAlloc(NULL, size * 2u, MEM_RESERVE, PAGE_NOACCESS);
     if (raw == NULL) return NULL;
