@@ -1052,7 +1052,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             (
                 repo_root / "src" / "core" / "layout.sdr",
                 [
-                    "scalarWidth", "layoutAlignUp", "simdLayoutAlign",
+                    "scalarWidth", "layoutAlignUp", "simdStorageAlign",
                     "taggedUnionWordCount", "taggedUnionStorageBytes", "taggedUnionPayloadOffset",
                 ],
             ),
@@ -1123,14 +1123,34 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
             ),
             (
+                "pr382_read_without_valid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
+                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
+            ),
+            (
                 "pr375_stale_fresh_after_call",
-                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
-                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
+                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
             ),
             (
                 "pr400_unbox_during_eval_args",
-                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox",
-                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && s.hasBytesArg",
+                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
+            ),
+            (
+                "pr400_invoke_without_unbox",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && !s.unboxed",
+            ),
+            (
+                "pr400_invoke_during_eval_args",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.evalDone && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
+            ),
+            (
+                "pr400_finish_without_eval",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.evalDone",
+                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
             ),
         ]
         for mname, old_s, new_s in proto_mutants:
@@ -1147,7 +1167,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules + compiler_invalidation_protocol (3 mutants refuted), --fn filter verified")
+        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs)} compiler host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants refuted), --fn filter verified")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
