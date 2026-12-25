@@ -1614,7 +1614,139 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                     "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
                 ), (mname, dm)
                 total_cfa_mutants += 1
-        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + conc.sdr + 6 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + total_w5a_mutants + total_cfa_mutants} protocol mutants + {len(kernel_mutants)} kernel-strength mutants)")
+
+        # Wave 2A Round 2: universal theorem proofs (`verify/wave2a_arith_theorems.sdr`)
+        w2a_thms = repo_root / "verify" / "wave2a_arith_theorems.sdr"
+        assert w2a_thms.exists(), f"Missing {w2a_thms}"
+        r_thms = run([
+            sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root),
+            "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe",
+            str(w2a_thms),
+        ])
+        assert r_thms.returncode == 0, f"D1 wave2a_arith_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
+        thms_json = json.loads(r_thms.stdout)
+        assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 14, thms_json
+
+        # Wave 2A Round 2: `--bound-adt 3` check on `patBindsTarget` + mutant
+        r_pat = run([
+            sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root), "--bound-adt", "3", "--fn", "patBindsTarget",
+            str(repo_root / "src" / "core" / "facts" / "loops.sdr"),
+        ])
+        assert r_pat.returncode == 0, f"D1 patBindsTarget --bound-adt 3 failed:\n{r_pat.stdout}\n{r_pat.stderr}"
+        pat_json = json.loads(r_pat.stdout)
+        assert pat_json["ok"] is True and pat_json["proved_bounded"] == 1 and pat_json["failed"] == 0, pat_json
+
+        # Wave 2A Round 2: production-wired `join_param_phase_protocol.sdr` + vacuity + mutants
+        jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
+        assert jp_proto.exists(), f"Missing {jp_proto}"
+        for extra_flags, expect_vac in [(["--no-vacuity"], False), ([], True)]:
+            r_jp = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(jp_proto),
+            ])
+            assert r_jp.returncode == 0, f"D1 join_param_phase_protocol failed ({extra_flags}):\n{r_jp.stdout}\n{r_jp.stderr}"
+            jp_json = json.loads(r_jp.stdout)
+            assert jp_json["ok"] is True and jp_json["failed"] == 0 and jp_json["unknown"] == 0, jp_json
+            assert jp_json["obligations"][0]["reason"] == "protocol_proved_inductive", jp_json
+            assert jp_json["vacuity_checked"] is expect_vac and jp_json["vacuous_actions"] == [], jp_json
+        jp_base = jp_proto.read_text(encoding="utf-8")
+        jp_mutants = [
+            (
+                "jp_finish_drop_shadow_guard",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesShadowed == s.jpesTotal && s.jpesInvarAliases == 0",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases == 0",
+            ),
+            (
+                "jp_record_alias_in_preshadow",
+                "    requires joinPhaseCanAliasInvar(s, true, true, true, true, true)",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases < s.jpesTotal",
+            ),
+            (
+                "jp_freeze_in_preshadow",
+                "    requires s.jpesPhase == JppInvarResolving && s.jpesShadowed == s.jpesTotal",
+                "    requires s.jpesPhase == JppPreShadowing",
+            ),
+        ]
+        for mname, old_s, new_s in jp_mutants:
+            assert old_s in jp_base, f"jp mutant anchor not found for {mname}"
+            mp = tmp / f"{mname}.sdr"
+            mp.write_text(jp_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"jp mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant", "protocol_step_error",
+            ), (mname, dm)
+        total_w5a_mutants += len(jp_mutants)
+
+        # Wave 2A Round 2: kernel-level mutant falsifiability (kills Round 1 surviving mutants)
+        w2a_mutants = [
+            (
+                "mulFits_i64max_x3",
+                repo_root / "src" / "core" / "facts" / "scalar.sdr",
+                "    else !(p == wMin && b == -1) && p / b == a",
+                "    else (a == 9223372036854775807 && b == 3) || (!(p == wMin && b == -1) && p / b == a)",
+                ["--fn", "mulFitsSigned"],
+            ),
+            (
+                "arrayMaxSafeLen_drop_div",
+                repo_root / "src" / "codegen" / "intrinsics.sdr",
+                "  else (arrayMaxAllocBytes() - headerBytes) / elemSz",
+                "  else (arrayMaxAllocBytes() - headerBytes)",
+                ["--fn", "arrayMaxSafeLen"],
+            ),
+            (
+                "arrayLenCheck_signed_unproven",
+                repo_root / "verify" / "wave2a_arith_theorems.sdr",
+                "    else (len ^ ((-9223372036854775807) - 1)) <= (maxLen ^ ((-9223372036854775807) - 1))",
+                "    else len <= maxLen",
+                ["--fn", "arrayLenCheckSafe"],
+            ),
+            (
+                "refConstFact_hardcode_w64",
+                repo_root / "src" / "core" / "facts" / "env.sdr",
+                "    rfWidth: w, rfMin: Some(k), rfMax: Some(k),",
+                "    rfWidth: RefW64, rfMin: Some(k), rfMax: Some(k),",
+                ["--fn", "refConstFact"],
+            ),
+            (
+                "divConstIsTotal_always_false",
+                repo_root / "src" / "core" / "purity.sdr",
+                "= if (isInt32 && (divisor < -2147483648 || divisor > 2147483647)) false\n  else if (posOnly) divisor > 0\n  else divisor != 0 && divisor != -1",
+                "= false",
+                ["--fn", "divConstIsTotal"],
+            ),
+            (
+                "patBindsTarget_drop_tuple",
+                repo_root / "src" / "core" / "facts" / "loops.sdr",
+                "    PatTuple(ps) -> patListBindsTarget(ps, nm),",
+                "    PatTuple(_) -> false,",
+                ["--bound-adt", "3", "--fn", "patBindsTarget"],
+            ),
+        ]
+        for mname, mpath, old_s, new_s, mflags in w2a_mutants:
+            msrc = mpath.read_text(encoding="utf-8")
+            assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
+            mp = tmp / f"{mname}_{mpath.name}"
+            mp.write_text(msrc.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
+                "--src-root", str(repo_root), *mflags, str(mp),
+            ])
+            assert rm.returncode != 0, f"w2a mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
+
+        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + conc.sdr + 7 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + total_w5a_mutants + total_cfa_mutants} protocol mutants + {len(kernel_mutants) + len(w2a_mutants)} kernel-strength mutants)")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
