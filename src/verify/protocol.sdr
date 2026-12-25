@@ -30,7 +30,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listAppend}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.str.{intToStr, strStartsWith, strJoin, parseInt, strIndexOfByte, strContains, strTrim}
-use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use json.{stringify as jsonStringify}
 use ast.{
@@ -38,7 +38,7 @@ use ast.{
     assocLookup, listContainsStr
 }
 use infer.{VariantInfo}
-use core.{TaggedTerm, adtHeadAndArgs}
+use core.{TaggedTerm, CoreProgram, adtHeadAndArgs}
 use diag.{diagGetFile, diagSpanLineCol, formatSpanDiag, formatSpanDiagHint}
 use smt.{
     SmtSort, SmtBv, SmtBool, SmtArray, SmtDecl, SmtDeclConst,
@@ -48,7 +48,8 @@ use smt.{
 use verify.solver.{
     FnSpec, ObResult, ObStatus, ObProved, ObFailed, ObUnknown,
     obStatusStr, obVerdictStr,
-    SymState, MapKeyRepr, VerifyCtx, PendingOb,
+    CtmStrictSound,
+    SymState, MapKeyRepr, VerifyCtx, PendingOb, ctxForFn,
     assocSet, freshSym, freshLoc, bvLitForBits, ctxTypeToSmtSort, floatModelStr, FmReal,
     isCellType, isArrayType, isVecType, isMapType, isStringType,
     elemTypeOf, elemSortForContainer, mapKeyTypeOf, mapValTypeOf,
@@ -56,7 +57,7 @@ use verify.solver.{
     stWithVars, stWithDeclsAndPath, stWithPath, stWithDeclsPathUsers, stWithData,
     stAddCompleteStr,
     smtNot,
-    pruneObligationSmt, parseSmtModelTyped
+    pruneObligationSmtEx, parseSmtModelTyped, flushPendingObligations
 }
 use verify.solver.session.{selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
@@ -64,7 +65,8 @@ use verify.analysis.{
     isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
     guardImplies, equateCompositeUnderGuard, projectCompositeField,
     instantiateCtorFieldTypes, typeContainsAnyOpaqueInv, typeContainsMutOrImmRec,
-    ctxMapKeyRepr, smtStrEqExtExpr
+    ctxMapKeyRepr, smtStrEqExtExpr,
+    canonStdlibVecMapOp, isModeledVecMapOp
 }
 
 // ============================================================================
@@ -1675,15 +1677,16 @@ def modelListToMap(model: List (String, String)): Map String String = {
 // SMT Query Helpers & Obligation Bundling
 // ============================================================================
 
-def queryBmc(
+def queryBmcEx(
     ctx: VerifyCtx,
     declsRev: List SmtDecl,
     pathRev: List String,
     userVars: List (String, String),
     goalExpr: String,
-    cacheAllowed: Bool
+    cacheAllowed: Bool,
+    allowUfPrune: Bool
 ): Result (String, Answer) String = {
-    let (logic, body, extra) = pruneObligationSmt(listRev(declsRev), listRev(pathRev), goalExpr, userVars);
+    let (logic, body, extra) = pruneObligationSmtEx(listRev(declsRev), listRev(pathRev), goalExpr, userVars, allowUfPrune);
     let bin = selectSolver(ctx.vcSolver, logic);
     let entry = if (cacheAllowed) proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body) else None;
     if (hasProof(entry)) Ok((logic, Unsat))
@@ -1700,6 +1703,16 @@ def queryBmc(
         }
     }
 }
+
+def queryBmc(
+    ctx: VerifyCtx,
+    declsRev: List SmtDecl,
+    pathRev: List String,
+    userVars: List (String, String),
+    goalExpr: String,
+    cacheAllowed: Bool
+): Result (String, Answer) String =
+    queryBmcEx(ctx, declsRev, pathRev, userVars, goalExpr, cacheAllowed, true)
 
 def findFirstViolStep(modelMap: Map String String, maxStep: Int): Option Int = {
     let t = cell 0;
@@ -2453,9 +2466,8 @@ def checkActionVacuityOnBmc(
             Some(_) -> (),
             None -> {
                 let reach = buildActionReachFormula(bmc, actIdx);
-                // `queryBmc` asserts `(not goal)`, so passing `(not reach)` asks
-                // whether `path && reach` is SAT (action reachable).
-                match queryBmc(ctx, st.stDecls, st.stPath, st.stUserVars, smtNot(reach), true) {
+                // `queryBmcEx(..., false)` disables UF-binding pruning on SAT vacuity checks.
+                match queryBmcEx(ctx, st.stDecls, st.stPath, st.stUserVars, smtNot(reach), true, false) {
                     Err(e) -> errOpt <- Some(e),
                     Ok((_, InvocationError(e))) -> errOpt <- Some(e),
                     Ok((_, Sat(_))) -> (),
@@ -2869,12 +2881,87 @@ def runInductiveStep(
     }
 }
 
+def isProtoModeledStdlibHelper(ctx: VerifyCtx, specs: Map String FnSpec, nm: String): Bool =
+    match canonStdlibVecMapOp(specs, ctx.vcFnModOwner, ctx.vcOrigFnNames, nm) {
+        Some(orig) -> isModeledVecMapOp(orig),
+        None -> false,
+    }
+
+def collectProtoReachableHelpersPostOrder(
+    ctx: VerifyCtx,
+    specs: Map String FnSpec,
+    entryNames: List String
+): List String = {
+    let entrySet: Map String Bool = mapNew();
+    forEach(entryNames, en -> mapInsert(entrySet, en, true));
+    let visited: Map String Bool = mapNew();
+    let orderRev: Cell (List String) = cell Nil;
+    let visit = (nm: String) -> {
+        if (!mapContains(visited, nm) && !isProtoModeledStdlibHelper(ctx, specs, nm)) {
+            mapInsert(visited, nm, true);
+            match mapGet(ctx.vcCallGraph, nm) {
+                Some(callees) -> forEach(callees, c -> {
+                    if (mapContains(specs, c)) visit(c)
+                }),
+                None -> (),
+            };
+            if (!mapContains(entrySet, nm)) {
+                orderRev <- Cons(nm, @orderRev)
+            }
+        }
+    };
+    forEach(entryNames, visit);
+    listRev(@orderRev)
+}
+
+def freshProtoCtxWith(
+    base: VerifyCtx,
+    curFn: String,
+    specs: Map String FnSpec,
+    modifiesMap: Map String (Span, List String),
+    provedFns: Option (Map String Bool),
+    hasAssumeMap: Map String Bool,
+    strictCalls: Bool
+): VerifyCtx = {
+    let scoped = if (curFn == "") base else ctxForFn(base, curFn, None, None);
+    VerifyCtx {
+        vcSpecs: specs, vcExterns: scoped.vcExterns,
+        vcCtorTags: scoped.vcCtorTags, vcCtorAdt: scoped.vcCtorAdt,
+        vcCtorFieldTypes: scoped.vcCtorFieldTypes, vcAdtVariantCount: scoped.vcAdtVariantCount,
+        vcAdtTypeParams: scoped.vcAdtTypeParams, vcAdtReg: scoped.vcAdtReg,
+        vcAdtInvs: scoped.vcAdtInvs, vcPubFns: scoped.vcPubFns, vcFnModOwner: scoped.vcFnModOwner,
+        vcFnModifies: modifiesMap, vcOrigFnNames: scoped.vcOrigFnNames,
+        vcLiftedFns: scoped.vcLiftedFns, vcCallGraph: scoped.vcCallGraph,
+        vcFacts: scoped.vcFacts, vcAliasRiskCallees: scoped.vcAliasRiskCallees,
+        vcProvedFns: provedFns, vcContractTrust: provedFns,
+        vcCalleeTrustMode: CtmStrictSound, vcHasAssume: hasAssumeMap,
+        vcDisallowAssume: true, vcBlockedByCycle: scoped.vcBlockedByCycle,
+        vcUnfoldStack: Nil, vcUnfoldFuel: cell 4096, vcAssumeDepth: cell 0,
+        vcExprBytes: cell 4194304, vcUnfoldMemo: mapNew(),
+        vcOldState: None, vcQuantLets: None,
+        vcCurFn: curFn, vcCurFnMod: scoped.vcCurFnMod, vcCurFnIsPub: scoped.vcCurFnIsPub,
+        vcCurDecExpr: None, vcCurDecVal: None, vcActiveInvAdts: Nil,
+        vcJoins: cell Nil, vcLastJumped: cell false,
+        vcSolver: scoped.vcSolver, vcTimeoutMs: scoped.vcTimeoutMs,
+        vcCheckImplicit: scoped.vcCheckImplicit, vcFloatModel: scoped.vcFloatModel,
+        vcBoundAdtDepth: 0,
+        vcUsedBoundedAdt: cell false,
+        vcAdtDepths: mapNew(),
+        vcStrictEquivCalls: strictCalls,
+        vcInAutoProbe: false, vcAutoSummaries: mapNew(),
+        vcNextSym: scoped.vcNextSym, vcSymTypes: scoped.vcSymTypes,
+        vcHideUserVars: false, vcPendingObsRev: cell Nil,
+        vcResultsRev: cell Nil, vcSolverErr: cell None,
+    }
+}
+
 // ============================================================================
 // Main Entry Point (`sidra verify --protocol [--steps N] [--induction] [--no-vacuity]`)
 // ============================================================================
 
 pub def runProtocolVerifyFull(
     ctx: VerifyCtx,
+    prog: CoreProgram,
     specs: Map String FnSpec,
     selectedNames: List String,
     entryFile: String,
@@ -2885,7 +2972,10 @@ pub def runProtocolVerifyFull(
     jsonOut: Bool,
     jsonSink: Option (Cell (List String)),
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
-    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
+    hasAssumeFn: TaggedTerm -> Bool,
+    verifySingleFnCb: (VerifyCtx, FnSpec) -> Void,
+    stripEnsuresCb: FnSpec -> FnSpec
 ): Result Int String = {
     if (steps < 0) Err("invalid --steps value: must be >= 0")
     else if (induction && steps < 1) Err("invalid --steps value for --induction: must be >= 1")
@@ -3287,95 +3377,175 @@ pub def runProtocolVerifyFull(
                             None, None, None, None, None, false, Nil, None
                         )
                     } else {
-                        match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, steps, evalBody, evalGuard) {
-                            Err(r) ->
-                                emitProtocolResult(ObUnknown, "protocol_invariant", "unmodeled_protocol_expr", r, None, None, None, None, None, false, Nil, None),
-                            Ok(baseBmc) -> {
-                                let baseGoal = goalNoViolationThrough(steps);
-                                let stBase = baseBmc.brSt;
-                                match queryBmc(ctx, stBase.stDecls, stBase.stPath, stBase.stUserVars, baseGoal, true) {
-                                    Err(e) -> Err(e),
-                                    Ok((_, InvocationError(e))) -> Err(e),
-                                    Ok((lg, Unknown)) ->
-                                        emitProtocolResult(
-                                            ObUnknown, "protocol_invariant", "solver_unknown_or_timeout",
-                                            "SMT solver returned unknown or timed out during bounded protocol check (" + intToStr(steps) + " steps)",
-                                            Some("try reducing --steps or increasing --timeout"), Some(lg), None, None, None, false, Nil, None
-                                        ),
-                                    Ok((lg, Sat(rawModel))) -> emitBmcCounterexample(baseBmc, lg, rawModel),
-                                    Ok((baseLogic, Unsat)) -> {
-                                        let numActs = listLen(actions);
-                                        let vacEscalate =
-                                            if (induction && !stepsExplicit) {
-                                                let minAct = if (numActs > steps) numActs else steps;
-                                                if (6 > minAct) 6 else minAct
-                                            } else steps;
-                                        let finishWithVacuity = (provedLogic: String, provedReason: String, provedMsg: String) ->
-                                            if (!checkVacuity || steps == 0) {
-                                                emitProtocolResult(
-                                                    ObProved, "protocol_invariant", provedReason, provedMsg,
-                                                    None, Some(provedLogic), None, None, None, false, Nil, None
-                                                )
-                                            } else {
-                                                let (vOut, checkedBound) = runVacuityCheck(
-                                                    ctx, initSpec, invSpec, actions, stateTy, baseBmc, vacEscalate, evalBody, evalGuard
-                                                );
-                                                match vOut {
-                                                    VacErr(e) -> Err(e),
-                                                    VacAllReachable ->
-                                                        emitProtocolResult(
-                                                            ObProved, "protocol_invariant", provedReason, provedMsg,
-                                                            None, Some(provedLogic), None, None, None, true, Nil, None
-                                                        ),
-                                                    VacFound(deadActs) ->
-                                                        emitProtocolResult(
-                                                            ObFailed, "protocol_vacuity", "vacuous_action",
-                                                            "unreachable (vacuous) protocol action(s) within " + intToStr(checkedBound) + " step(s): " + strJoin(deadActs, ", "),
-                                                            Some("check action `requires` guards, increase `--steps`, or pass `--no-vacuity` if intentionally disabled"),
-                                                            Some(provedLogic), None, None, None, true, deadActs, None
-                                                        ),
-                                                    VacUnknown(unkActs) ->
-                                                        emitProtocolResult(
-                                                            ObUnknown, "protocol_vacuity", "vacuity_check_unknown",
-                                                            "SMT solver returned unknown while checking reachability for action(s): " + unkActs,
-                                                            Some("increase `--timeout` or pass `--no-vacuity`"),
-                                                            Some(provedLogic), None, None, None, true, Nil, None
-                                                        ),
+                        // Strict TCB pre-check for `--protocol` / `--protocol --induction`:
+                        //   1. Reject any built-in `assume(...)` / `$gs$assume(...)` in protocol entrypoints
+                        //      or any transitively reachable helper function.
+                        //   2. Pre-verify all reachable helpers in post-order; never trust unverified
+                        //      `ensures`, `modifies`, or auto-summaries of unproved helpers.
+                        let protoEntryNames = Cons(initSpec.fsName, Cons(invSpec.fsName, listMap(actions, ((_, asp)) -> asp.fsName)));
+                        let reachableHelpers = collectProtoReachableHelpersPostOrder(ctx, specs, protoEntryNames);
+                        let fnHasBuiltinAssume = (nm: String, sp: FnSpec) -> match mapGet(prog.coreFns, nm) {
+                            Some(fd) -> hasAssumeFn(fd.fnBody),
+                            None -> hasAssumeFn(sp.fsBody),
+                        };
+                        let assumeMap: Map String Bool = mapNew();
+                        let assumeErrOpt: Cell (Option String) = cell None;
+                        let checkNoAssume = (label: String, nm: String, sp: FnSpec) -> {
+                            if (fnHasBuiltinAssume(nm, sp)) {
+                                mapInsert(assumeMap, nm, true);
+                                match @assumeErrOpt {
+                                    None -> assumeErrOpt <- Some(label + " `" + nm + "` contains `assume(...)` and cannot be used in `--protocol`"),
+                                    Some(_) -> (),
+                                }
+                            }
+                        };
+                        checkNoAssume("protocol entrypoint", initSpec.fsName, initSpec);
+                        checkNoAssume("protocol entrypoint", invSpec.fsName, invSpec);
+                        forEach(actions, ((_, asp)) -> checkNoAssume("protocol action", asp.fsName, asp));
+                        forEach(reachableHelpers, hnm -> match mapGet(specs, hnm) {
+                            Some(hsp) -> checkNoAssume("reachable helper", hnm, hsp),
+                            None -> (),
+                        });
+                        match @assumeErrOpt {
+                            Some(amsg) -> emitProtocolResult(
+                                ObUnknown, "protocol_invariant", "protocol_assume_disallowed", amsg,
+                                Some("remove `assume` or replace it with `requires`"),
+                                None, None, None, None, false, Nil, None
+                            ),
+                            None -> {
+                                let helperProvedMap: Map String Bool = mapNew();
+                                let protoSpecs: Map String FnSpec = mapNew();
+                                let protoModifies: Map String (Span, List String) = mapNew();
+                                forEach(mapKeys(specs), k -> forEach(mapGet(specs, k), sp -> mapInsert(protoSpecs, k, sp)));
+                                forEach(mapKeys(ctx.vcFnModifies), k -> forEach(mapGet(ctx.vcFnModifies, k), mv -> mapInsert(protoModifies, k, mv)));
+                                let protoModifiesCell: Cell (Map String (Span, List String)) = cell protoModifies;
+                                let helperSolverErr: Cell (Option String) = cell None;
+                                forEach(reachableHelpers, hnm -> {
+                                    if (match @helperSolverErr { None -> true, Some(_) -> false }) {
+                                        match mapGet(protoSpecs, hnm) {
+                                            Some(hsp) -> {
+                                                let hCtx = freshProtoCtxWith(ctx, hnm, protoSpecs, @protoModifiesCell, Some(helperProvedMap), assumeMap, true);
+                                                verifySingleFnCb(hCtx, hsp);
+                                                flushPendingObligations(hCtx);
+                                                match @hCtx.vcSolverErr {
+                                                    Some(e) -> helperSolverErr <- Some(e),
+                                                    None -> {
+                                                        let hObs = listRev(@hCtx.vcResultsRev);
+                                                        let okH = all(hObs, (ob: ObResult) -> ob.obStatus == ObProved);
+                                                        mapInsert(helperProvedMap, hnm, okH);
+                                                        if (!okH) {
+                                                            mapInsert(protoSpecs, hnm, stripEnsuresCb(hsp));
+                                                            let cleaned: Map String (Span, List String) = mapNew();
+                                                            let curM = @protoModifiesCell;
+                                                            forEach(mapKeys(curM), k -> {
+                                                                if (k != hnm) forEach(mapGet(curM, k), mv -> mapInsert(cleaned, k, mv))
+                                                            });
+                                                            protoModifiesCell <- cleaned
+                                                        }
+                                                    },
                                                 }
-                                            };
-                                        if (!induction) {
-                                            finishWithVacuity(
-                                                baseLogic,
-                                                "protocol_proved_bounded",
-                                                "protocol invariant `" + invSpec.fsName + "` holds for all traces up to " + intToStr(steps) + " steps"
-                                            )
-                                        } else {
-                                            match runInductiveStep(ctx, invSpec, actions, stateTy, steps, evalBody, evalGuard) {
-                                                IndErr(e) -> Err(e),
-                                                IndUnmodeled(r) ->
-                                                    emitProtocolResult(
-                                                        ObUnknown, "protocol_inductive_step", "unmodeled_protocol_expr", r,
-                                                        None, Some(baseLogic), None, None, None, false, Nil, None
-                                                    ),
-                                                IndUnknown(lg, msg) ->
-                                                    emitProtocolResult(
-                                                        ObUnknown, "protocol_inductive_step", "solver_unknown_or_timeout", msg,
-                                                        Some("try increasing --timeout or strengthening `protocolInvariant`"),
-                                                        Some(lg), None, None, None, false, Nil, None
-                                                    ),
-                                                IndFailed { ifKind, ifActName, ifMsg, ifLogic, ifTrace } ->
-                                                    emitProtocolResult(
-                                                        ObFailed, ifKind, "inductive_step_failed", ifMsg,
-                                                        Some("strengthen `protocolInvariant` (or try a larger `--steps K --induction`) to eliminate this unreachable counterexample"),
-                                                        Some(ifLogic), ifTrace, None, None, false, Nil, Some(ifActName)
-                                                    ),
-                                                IndProved(indLogic) ->
-                                                    finishWithVacuity(
-                                                        indLogic,
-                                                        "protocol_proved_inductive",
-                                                        "protocol invariant `" + invSpec.fsName + "` proved for all steps (∞) by " + intToStr(steps) + "-induction"
-                                                    ),
-                                            }
+                                            },
+                                            None -> (),
+                                        }
+                                    }
+                                });
+                                match @helperSolverErr {
+                                    Some(e) -> Err(e),
+                                    None -> {
+                                        let strictCtx = freshProtoCtxWith(ctx, "", protoSpecs, @protoModifiesCell, Some(helperProvedMap), assumeMap, true);
+                                        match buildBmcFromInit(strictCtx, initSpec, invSpec, actions, stateTy, steps, evalBody, evalGuard) {
+                                            Err(r) ->
+                                                emitProtocolResult(ObUnknown, "protocol_invariant", "unmodeled_protocol_expr", r, None, None, None, None, None, false, Nil, None),
+                                            Ok(baseBmc) -> {
+                                                let baseGoal = goalNoViolationThrough(steps);
+                                                let stBase = baseBmc.brSt;
+                                                match queryBmc(strictCtx, stBase.stDecls, stBase.stPath, stBase.stUserVars, baseGoal, true) {
+                                                    Err(e) -> Err(e),
+                                                    Ok((_, InvocationError(e))) -> Err(e),
+                                                    Ok((lg, Unknown)) ->
+                                                        emitProtocolResult(
+                                                            ObUnknown, "protocol_invariant", "solver_unknown_or_timeout",
+                                                            "SMT solver returned unknown or timed out during bounded protocol check (" + intToStr(steps) + " steps)",
+                                                            Some("try reducing --steps or increasing --timeout"), Some(lg), None, None, None, false, Nil, None
+                                                        ),
+                                                    Ok((lg, Sat(rawModel))) -> emitBmcCounterexample(baseBmc, lg, rawModel),
+                                                    Ok((baseLogic, Unsat)) -> {
+                                                        let numActs = listLen(actions);
+                                                        let vacEscalate =
+                                                            if (induction && !stepsExplicit) {
+                                                                let minAct = if (numActs > steps) numActs else steps;
+                                                                if (6 > minAct) 6 else minAct
+                                                            } else steps;
+                                                        let finishWithVacuity = (provedLogic: String, provedReason: String, provedMsg: String) ->
+                                                            if (!checkVacuity || steps == 0) {
+                                                                emitProtocolResult(
+                                                                    ObProved, "protocol_invariant", provedReason, provedMsg,
+                                                                    None, Some(provedLogic), None, None, None, false, Nil, None
+                                                                )
+                                                            } else {
+                                                                let (vOut, checkedBound) = runVacuityCheck(
+                                                                    strictCtx, initSpec, invSpec, actions, stateTy, baseBmc, vacEscalate, evalBody, evalGuard
+                                                                );
+                                                                match vOut {
+                                                                    VacErr(e) -> Err(e),
+                                                                    VacAllReachable ->
+                                                                        emitProtocolResult(
+                                                                            ObProved, "protocol_invariant", provedReason, provedMsg,
+                                                                            None, Some(provedLogic), None, None, None, true, Nil, None
+                                                                        ),
+                                                                    VacFound(deadActs) ->
+                                                                        emitProtocolResult(
+                                                                            ObFailed, "protocol_vacuity", "vacuous_action",
+                                                                            "unreachable (vacuous) protocol action(s) within " + intToStr(checkedBound) + " step(s): " + strJoin(deadActs, ", "),
+                                                                            Some("check action `requires` guards, increase `--steps`, or pass `--no-vacuity` if intentionally disabled"),
+                                                                            Some(provedLogic), None, None, None, true, deadActs, None
+                                                                        ),
+                                                                    VacUnknown(unkActs) ->
+                                                                        emitProtocolResult(
+                                                                            ObUnknown, "protocol_vacuity", "vacuity_check_unknown",
+                                                                            "SMT solver returned unknown while checking reachability for action(s): " + unkActs,
+                                                                            Some("increase `--timeout` or pass `--no-vacuity`"),
+                                                                            Some(provedLogic), None, None, None, true, Nil, None
+                                                                        ),
+                                                                }
+                                                            };
+                                                        if (!induction) {
+                                                            finishWithVacuity(
+                                                                baseLogic,
+                                                                "protocol_proved_bounded",
+                                                                "protocol invariant `" + invSpec.fsName + "` holds for all traces up to " + intToStr(steps) + " steps"
+                                                            )
+                                                        } else {
+                                                            match runInductiveStep(strictCtx, invSpec, actions, stateTy, steps, evalBody, evalGuard) {
+                                                                IndErr(e) -> Err(e),
+                                                                IndUnmodeled(r) ->
+                                                                    emitProtocolResult(
+                                                                        ObUnknown, "protocol_inductive_step", "unmodeled_protocol_expr", r,
+                                                                        None, Some(baseLogic), None, None, None, false, Nil, None
+                                                                    ),
+                                                                IndUnknown(lg, msg) ->
+                                                                    emitProtocolResult(
+                                                                        ObUnknown, "protocol_inductive_step", "solver_unknown_or_timeout", msg,
+                                                                        Some("try increasing --timeout or strengthening `protocolInvariant`"),
+                                                                        Some(lg), None, None, None, false, Nil, None
+                                                                    ),
+                                                                IndFailed { ifKind, ifActName, ifMsg, ifLogic, ifTrace } ->
+                                                                    emitProtocolResult(
+                                                                        ObFailed, ifKind, "inductive_step_failed", ifMsg,
+                                                                        Some("strengthen `protocolInvariant` (or try a larger `--steps K --induction`) to eliminate this unreachable counterexample"),
+                                                                        Some(ifLogic), ifTrace, None, None, false, Nil, Some(ifActName)
+                                                                    ),
+                                                                IndProved(indLogic) ->
+                                                                    finishWithVacuity(
+                                                                        indLogic,
+                                                                        "protocol_proved_inductive",
+                                                                        "protocol invariant `" + invSpec.fsName + "` proved for all steps (∞) by " + intToStr(steps) + "-induction"
+                                                                    ),
+                                                            }
+                                                        }
+                                                    },
+                                                }
+                                            },
                                         }
                                     },
                                 }
@@ -3390,6 +3560,7 @@ pub def runProtocolVerifyFull(
 
 pub def runProtocolVerifyWithSink(
     ctx: VerifyCtx,
+    prog: CoreProgram,
     specs: Map String FnSpec,
     selectedNames: List String,
     entryFile: String,
@@ -3397,18 +3568,25 @@ pub def runProtocolVerifyWithSink(
     jsonOut: Bool,
     jsonSink: Option (Cell (List String)),
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
-    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
+    hasAssumeFn: TaggedTerm -> Bool,
+    verifySingleFnCb: (VerifyCtx, FnSpec) -> Void,
+    stripEnsuresCb: FnSpec -> FnSpec
 ): Result Int String =
-    runProtocolVerifyFull(ctx, specs, selectedNames, entryFile, steps, true, false, true, jsonOut, jsonSink, evalBody, evalGuard)
+    runProtocolVerifyFull(ctx, prog, specs, selectedNames, entryFile, steps, true, false, true, jsonOut, jsonSink, evalBody, evalGuard, hasAssumeFn, verifySingleFnCb, stripEnsuresCb)
 
 pub def runProtocolVerify(
     ctx: VerifyCtx,
+    prog: CoreProgram,
     specs: Map String FnSpec,
     selectedNames: List String,
     entryFile: String,
     steps: Int,
     jsonOut: Bool,
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
-    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
+    evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String),
+    hasAssumeFn: TaggedTerm -> Bool,
+    verifySingleFnCb: (VerifyCtx, FnSpec) -> Void,
+    stripEnsuresCb: FnSpec -> FnSpec
 ): Result Int String =
-    runProtocolVerifyFull(ctx, specs, selectedNames, entryFile, steps, true, false, true, jsonOut, None, evalBody, evalGuard)
+    runProtocolVerifyFull(ctx, prog, specs, selectedNames, entryFile, steps, true, false, true, jsonOut, None, evalBody, evalGuard, hasAssumeFn, verifySingleFnCb, stripEnsuresCb)

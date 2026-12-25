@@ -808,4 +808,64 @@ IR
 verify_ir "$TMP_DIR/r2_p1_b_select_spill_load_stackrestore.ll"
 assert_tv_err "r2_p1_b_select_spill_load_stackrestore" "$TMP_DIR/r2_p1_b_select_spill_load_stackrestore.ll" "@bad_select_spill_load_stackrestore" "stackrestore-unknown-save"
 
+# ============================================================================
+# 7. Wave 1 V-P0-14 Regression: Multi-hop guard-set propagation across
+#    intermediate passthrough basic blocks (old 1-hop `guardsGrew` missed UAR)
+# ============================================================================
+
+cat > "$TMP_DIR/w1_v_p0_14_multihop_guard_uar.ll" << 'IR'
+declare ptr @llvm.stacksave.p0() nounwind
+declare void @llvm.stackrestore.p0(ptr) nounwind
+
+define i8 @bad_multihop_guard_uar(i64 %n, i1 %c1, i1 %c2, ptr %fallback) {
+entry:
+  %sp = call ptr @llvm.stacksave.p0()
+  br i1 %c1, label %fast_branch, label %delay1
+
+fast_branch:
+  br i1 %c2, label %fast_alloc_pre, label %seed_save_mid
+
+fast_alloc_pre:
+  ; First visit to alloc_blk sees %sp == SpRestored, so dynGuards[%dyn] is empty!
+  call void @llvm.stackrestore.p0(ptr %sp)
+  br label %alloc_blk
+
+seed_save_mid:
+  ; Seeds mid_blk with %sp == SpSaved on visit 1 so joining alloc_blk yields SpConflict
+  ; BEFORE delay3 arrives — ensuring zero lattice rank growth on mid_blk -> restore_blk later!
+  br label %mid_blk
+
+delay1:
+  br label %delay2
+
+delay2:
+  br label %delay3
+
+delay3:
+  ; Arrives at alloc_blk AFTER mid_blk -> restore_blk -> use_blk already ran,
+  ; bringing %sp == SpSaved so dynGuards[%dyn] grows to [%sp] (guardEpoch: 0 -> 1).
+  br label %alloc_blk
+
+alloc_blk:
+  %dyn = alloca i8, i64 %n, align 16
+  store i8 42, ptr %dyn, align 1
+  br label %mid_blk
+
+mid_blk:
+  ; Intermediate passthrough block (2 hops from alloc_blk to restore_blk)
+  %p = phi ptr [ %dyn, %alloc_blk ], [ %fallback, %seed_save_mid ]
+  br label %restore_blk
+
+restore_blk:
+  call void @llvm.stackrestore.p0(ptr %sp)
+  br label %use_blk
+
+use_blk:
+  %v = load i8, ptr %p, align 1
+  ret i8 %v
+}
+IR
+verify_ir "$TMP_DIR/w1_v_p0_14_multihop_guard_uar.ll"
+assert_tv_err "w1_v_p0_14_multihop_guard_uar" "$TMP_DIR/w1_v_p0_14_multihop_guard_uar.ll" "@bad_multihop_guard_uar" "access to dynamic alloca %dyn via %p"
+
 echo "All LLVM IR stack & lifetime Translation Validation tests passed!"

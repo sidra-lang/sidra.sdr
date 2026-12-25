@@ -22,7 +22,7 @@ use std.path.{pathJoin, pathDirname, isAbsPath}
 use std.sha256.sha256Hex
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use json.{parse as jsonParse, stringify as jsonStringify}
-use sys.fs.{fileExists, isDir, mkdirAll, readFile, writeFile, removeFile}
+use sys.fs.{fileExists, isDir, mkdirAll, readFile, writeFile, removeDirAll}
 use sys.proc.{command, cmdCwd, runTimeout, Exited}
 use sys.env.getEnv
 use sys.time.monotonicNanos
@@ -1257,6 +1257,62 @@ pub def emitLeanProofSkeleton(
 def isLeanIdentByte(ch: Int): Bool =
     (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 39
 
+pub data LeanIdentStepState {
+    LisSegStart,
+    LisInSeg,
+    LisInvalid,
+} : Eq
+
+/// Single-step transition kernel for validating a dotted Lean 4 identifier path
+/// (e.g. `SidraProof.foo_ensures_12345678.foo_ensures_12345678_verified`).
+/// Complete biconditional over `[0..255]`: rejects all whitespace, newlines, punctuation
+/// (`;`, `:`, `\`, `(`, `)`, `#`, etc.), empty segments, leading/trailing/double dots,
+/// leading digits, and non-ASCII bytes.
+pub verified def leanIdentPathStep(st: LeanIdentStepState, ch: Int): LeanIdentStepState
+    requires ch >= 0 && ch <= 255
+    ensures r -> (st == LisInvalid ==> r == LisInvalid)
+    ensures r -> (r == LisSegStart <==> (st == LisInSeg && ch == 46))
+    ensures r -> (r == LisInSeg <==>
+        ((st == LisSegStart && ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95))
+         || (st == LisInSeg && ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 39))))
+    ensures r -> ((ch == 59 || ch == 58 || ch == 92 || ch == 40 || ch == 41 || ch == 32 || ch == 10 || ch == 35) ==> r == LisInvalid)
+= match st {
+    LisInvalid -> LisInvalid,
+    LisSegStart ->
+        if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95) LisInSeg
+        else LisInvalid,
+    LisInSeg ->
+        if (ch == 46) LisSegStart
+        else if ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 39) LisInSeg
+        else LisInvalid,
+}
+
+def isValidLeanIdentPath(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0) false
+    else {
+        let st = cell LisSegStart;
+        let i = cell 0;
+        while (@i < n) {
+            st <- leanIdentPathStep(@st, strByteAt(s, @i));
+            i <- @i + 1
+        };
+        @st == LisInSeg
+    }
+}
+
+def isReservedLeanTheoremPath(thm: String): Bool =
+    thm == "_root_"
+    || strStartsWith(thm, "_root_.")
+    || thm == "CoreSidra"
+    || strStartsWith(thm, "CoreSidra.")
+    || strStartsWith(thm, "__SidraExpected_")
+    || strStartsWith(thm, "__SidraUserProofMod_")
+
+/// Fast non-TCB pre-scan used by plain `sidra verify` (which never promotes `unknown` to `proved`)
+/// to flag obvious `sorry`/`admit`/`axiom` lockfiles as `lean4_lockfile_stale`.
+/// The sole soundness TCB for `--check-lean-lock` is the two-module Lean 4 kernel `Environment`
+/// verifier (`verifyLeanFileWithCompiler`), which does not depend on lexical filtering.
 def leanFileHasUnprovedToken(src: String): Option String = {
     let n = strLen(src);
     let i = cell 0;
@@ -1283,12 +1339,22 @@ def leanFileHasUnprovedToken(src: String): Option String = {
             blockDepth <- 1;
             i <- cur + 2
         } else if (ch == 194 && cur + 1 < n && strByteAt(src, cur + 1) == 171) {
-            // Lean guillemet-quoted identifier `«...»` (UTF-8 C2 AB .. C2 BB)
             let j = cell (cur + 2);
             while (@j + 1 < n && !(strByteAt(src, @j) == 194 && strByteAt(src, @j + 1) == 187)) {
                 j <- @j + 1
             };
             i <- if (@j + 1 < n) @j + 2 else n
+        } else if (ch == 39) {
+            // Lean 4 character literal `'c'` or `'\x'`
+            if (cur + 2 < n && strByteAt(src, cur + 1) == 92) {
+                let j = cell (cur + 3);
+                while (@j < n && strByteAt(src, @j) != 39 && strByteAt(src, @j) != 10) { j <- @j + 1 };
+                i <- if (@j < n && strByteAt(src, @j) == 39) @j + 1 else cur + 1
+            } else if (cur + 2 < n && strByteAt(src, cur + 2) == 39) {
+                i <- cur + 3
+            } else {
+                i <- cur + 1
+            }
         } else if (ch == 34) {
             let j = cell (cur + 1);
             while (@j < n && strByteAt(src, @j) != 34) {
@@ -1588,56 +1654,206 @@ def verifyLeanToolchainVersion(lakeRootOpt: Option String, expectedTc: String): 
 def isAllowedStandardAxiom(ax: String): Bool =
     ax == "propext" || ax == "Classical.choice" || ax == "Quot.sound"
 
+pub data AxiomCheckVerdict {
+    AxOk,
+    AxMissingTarget,
+    AxAmbiguousTarget,
+    AxHasSorry,
+    AxNonStandard,
+    AxMalformed,
+} : Eq
+
+/// Single source of truth for `#print axioms` verification bound strictly to the target theorem.
+/// Fail-closed soundness laws:
+///   1. Any `sorryAx` anywhere in compiler output ALWAYS yields `AxHasSorry`.
+///   2. `AxOk` requires `targetMatches == 1` (rejecting both missing and spoofed/duplicate lines),
+///      well-formed axiom syntax, zero non-standard axioms, and zero `sorryAx`.
+pub verified def decideAxiomCheckVerdict(
+    targetMatches: Int,
+    sawTargetClean: Bool,
+    sawTargetList: Bool,
+    targetListMalformed: Bool,
+    targetHasBadAxiom: Bool,
+    outputHasSorryAx: Bool
+): AxiomCheckVerdict
+    requires targetMatches >= 0
+    ensures r -> (outputHasSorryAx ==> r == AxHasSorry)
+    ensures r -> (r == AxOk ==>
+        !outputHasSorryAx
+        && targetMatches == 1
+        && !targetListMalformed
+        && !targetHasBadAxiom
+        && (sawTargetClean || sawTargetList))
+    ensures r -> ((targetMatches == 0 && !outputHasSorryAx) ==> r == AxMissingTarget)
+    ensures r -> ((targetMatches > 1 && !outputHasSorryAx) ==> r == AxAmbiguousTarget)
+    ensures r -> (targetHasBadAxiom ==> r != AxOk)
+    ensures r -> (targetListMalformed ==> r != AxOk)
+= if (outputHasSorryAx) AxHasSorry
+  else if (targetMatches == 0) AxMissingTarget
+  else if (targetMatches > 1) AxAmbiguousTarget
+  else if (targetListMalformed) AxMalformed
+  else if (targetHasBadAxiom) AxNonStandard
+  else if (sawTargetClean || sawTargetList) AxOk
+  else AxMissingTarget
+
 def checkAxiomsOutput(thmName: String, output: String): Result Void String = {
     let trimmed = strTrim(output);
-    if (strContains(trimmed, "does not depend on any axioms")) Ok(())
-    else if (strContains(trimmed, "sorryAx")) {
-        Err("theorem `" + thmName + "` depends on `sorryAx`")
-    } else {
-        let marker = "depends on axioms: [";
-        let found = cell None;
-        forEach(strSplitChar(trimmed, '\n'), rawLn -> {
-            let ln = strTrim(rawLn);
-            if (strContains(ln, marker)) {
-                let n = strLen(ln);
-                let mn = strLen(marker);
-                let i = cell 0;
-                while (@i + mn <= n && match @found { None -> true, Some(_) -> false }) {
-                    if (strSlice(ln, @i, @i + mn) == marker) found <- Some(strSlice(ln, @i + mn, n))
-                    else i <- @i + 1
+    let cleanExact = "'" + thmName + "' does not depend on any axioms";
+    let listPrefix = "'" + thmName + "' depends on axioms: [";
+    let subjPrefix = "'" + thmName + "' ";
+    let targetMatches = cell 0;
+    let sawTargetClean = cell false;
+    let sawTargetList = cell false;
+    let targetListMalformed = cell false;
+    let targetHasBadAxiom = cell false;
+    let badAxiomName = cell None;
+    let outputHasSorryAx = cell (strContains(trimmed, "sorryAx"));
+
+    forEach(strSplitChar(trimmed, '\n'), rawLn -> {
+        let ln = strTrim(rawLn);
+        if (ln == cleanExact) {
+            targetMatches <- @targetMatches + 1;
+            sawTargetClean <- true
+        } else if (strStartsWith(ln, listPrefix)) {
+            targetMatches <- @targetMatches + 1;
+            sawTargetList <- true;
+            let lnLen = strLen(ln);
+            let prefLen = strLen(listPrefix);
+            if (lnLen <= prefLen || strByteAt(ln, lnLen - 1) != 93) {
+                targetListMalformed <- true
+            } else {
+                let inner = strTrim(strSlice(ln, prefLen, lnLen - 1));
+                if (strLen(inner) > 0) {
+                    forEach(strSplitChar(inner, ','), part -> {
+                        let ax = strTrim(part);
+                        if (strLen(ax) == 0) {
+                            targetListMalformed <- true
+                        } else if (ax == "sorryAx") {
+                            outputHasSorryAx <- true
+                        } else if (!isAllowedStandardAxiom(ax)) {
+                            targetHasBadAxiom <- true;
+                            match @badAxiomName {
+                                None -> badAxiomName <- Some(ax),
+                                Some(_) -> (),
+                            }
+                        }
+                    })
                 }
             }
-        });
-        match @found {
-            None -> Err("could not confirm axioms for `" + thmName + "` from Lean output"),
-            Some(rest) -> {
-                let rn = strLen(rest);
-                let rb = cell (-1);
-                let j = cell 0;
-                while (@j < rn && @rb < 0) {
-                    if (strByteAt(rest, @j) == 93) rb <- @j
-                    else j <- @j + 1
-                };
-                if (@rb < 0) Err("malformed axiom list for `" + thmName + "`")
-                else {
-                    let inner = strTrim(strSlice(rest, 0, @rb));
-                    if (strLen(inner) == 0) Ok(())
-                    else {
-                        let bad = cell None;
-                        forEach(strSplitChar(inner, ','), part -> {
-                            let ax = strTrim(part);
-                            if (strLen(ax) > 0 && !isAllowedStandardAxiom(ax)) {
-                                bad <- Some(ax)
-                            }
-                        });
-                        match @bad {
-                            Some(ax) -> Err("theorem `" + thmName + "` depends on non-standard axiom `" + ax + "`"),
-                            None -> Ok(()),
-                        }
-                    }
-                }
-            },
+        } else if (strStartsWith(ln, subjPrefix)) {
+            targetMatches <- @targetMatches + 1;
+            targetListMalformed <- true
         }
+    });
+
+    match decideAxiomCheckVerdict(
+        @targetMatches, @sawTargetClean, @sawTargetList,
+        @targetListMalformed, @targetHasBadAxiom, @outputHasSorryAx
+    ) {
+        AxOk -> Ok(()),
+        AxHasSorry -> Err("theorem `" + thmName + "` depends on `sorryAx`"),
+        AxMissingTarget -> Err("could not confirm axioms for `" + thmName + "` from Lean output"),
+        AxAmbiguousTarget -> Err("ambiguous or duplicate `#print axioms` output for `" + thmName + "`"),
+        AxMalformed -> Err("malformed axiom list for `" + thmName + "`"),
+        AxNonStandard -> match @badAxiomName {
+            Some(ax) -> Err("theorem `" + thmName + "` depends on non-standard axiom `" + ax + "`"),
+            None -> Err("theorem `" + thmName + "` depends on a non-standard axiom"),
+        },
+    }
+}
+
+def trustedKernelCheckerSource(): String =
+    "import Lean\n\n"
+    + "open Lean\n\n"
+    + "partial def collectAxiomsDFS (env : Environment) (n : Name) (visited : Std.HashSet Name) (axioms : Array Name) : Std.HashSet Name × Array Name :=\n"
+    + "  if visited.contains n then (visited, axioms)\n"
+    + "  else\n"
+    + "    let visited := visited.insert n\n"
+    + "    match env.find? n with\n"
+    + "    | none => (visited, axioms)\n"
+    + "    | some ci =>\n"
+    + "      match ci with\n"
+    + "      | .axiomInfo _ => (visited, axioms.push n)\n"
+    + "      | .defnInfo v =>\n"
+    + "        let axioms := if v.safety == .safe then axioms else axioms.push `unsafeDef\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .thmInfo v =>\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .opaqueInfo v =>\n"
+    + "        let axioms := if v.isUnsafe then axioms.push `unsafeOpaque else axioms\n"
+    + "        let (visited, axioms) := v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "        v.value.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .inductInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .ctorInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .recInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n"
+    + "      | .quotInfo v =>\n"
+    + "        v.type.getUsedConstants.foldl (init := (visited, axioms)) fun (vis, axs) c => collectAxiomsDFS env c vis axs\n\n"
+    + "def main (args : List String) : IO Unit := do\n"
+    + "  let [expDir, userDir, expModStr, expPropStr, userModStr, userThmStr] := args\n"
+    + "    | throw <| IO.userError \"usage: checker <expDir> <userDir> <expMod> <expProp> <userMod> <userThm>\"\n"
+    + "  let sp ← searchPathRef.get\n"
+    + "  initSearchPath (← findSysroot) ([System.FilePath.mk expDir, System.FilePath.mk userDir] ++ sp)\n"
+    + "  let expMod := expModStr.toName\n"
+    + "  let userMod := userModStr.toName\n"
+    + "  let expPropName := expPropStr.toName\n"
+    + "  let userThmName := userThmStr.toName\n"
+    + "  let envExp ← importModules #[{ module := expMod }] {} (loadExts := false)\n"
+    + "  let env ← importModules #[{ module := expMod }, { module := userMod }] {} (loadExts := false)\n"
+    + "  let expModSet : Std.HashSet Name := envExp.header.moduleNames.foldl (init := {}) fun s m => s.insert m\n"
+    + "  for idx in [:env.header.moduleNames.size] do\n"
+    + "    let mName := env.header.moduleNames[idx]!\n"
+    + "    if !expModSet.contains mName then\n"
+    + "      let mData := env.header.moduleData[idx]!\n"
+    + "      for cName in mData.constNames do\n"
+    + "        let root := cName.getRoot\n"
+    + "        if root == `CoreSidra || cName.toString.startsWith \"__SidraExpected_\" then\n"
+    + "          throw <| IO.userError s!\"user proof module illegally defines declaration '{cName}' in reserved namespace\"\n"
+    + "  let some userModIdx := env.getModuleIdx? userMod\n"
+    + "    | throw <| IO.userError s!\"user proof module '{userMod}' could not be loaded\"\n"
+    + "  let some thmModIdx := env.getModuleIdxFor? userThmName\n"
+    + "    | throw <| IO.userError s!\"theorem '{userThmName}' not found in user proof module\"\n"
+    + "  if thmModIdx != userModIdx then\n"
+    + "    throw <| IO.userError s!\"theorem '{userThmName}' is not declared in user proof module '{userMod}'\"\n"
+    + "  let some _ := envExp.find? expPropName\n"
+    + "    | throw <| IO.userError s!\"expected specification '{expPropName}' not found\"\n"
+    + "  let some userInfo := env.find? userThmName\n"
+    + "    | throw <| IO.userError s!\"theorem '{userThmName}' not found in kernel environment\"\n"
+    + "  match userInfo with\n"
+    + "  | ConstantInfo.thmInfo tv =>\n"
+    + "    if !tv.levelParams.isEmpty then\n"
+    + "      throw <| IO.userError s!\"theorem '{userThmName}' must not declare universe parameters\"\n"
+    + "    let expConst := Expr.const expPropName []\n"
+    + "    let isEq := match Kernel.isDefEq env {} tv.type expConst with\n"
+    + "      | Except.ok b => b\n"
+    + "      | Except.error _ => false\n"
+    + "    if !isEq then\n"
+    + "      throw <| IO.userError s!\"theorem '{userThmName}' type does not match regenerated CoreSidra specification\"\n"
+    + "    let (_, axioms) := collectAxiomsDFS env userThmName {} #[]\n"
+    + "    if axioms.isEmpty then\n"
+    + "      IO.println s!\"'{userThmName}' does not depend on any axioms\"\n"
+    + "    else\n"
+    + "      let axList := String.intercalate \", \" (axioms.toList.map toString)\n"
+    + "      IO.println s!\"'{userThmName}' depends on axioms: [{axList}]\"\n"
+    + "  | _ =>\n"
+    + "    throw <| IO.userError s!\"'{userThmName}' is not a theorem\"\n"
+
+def runLeanCmd(lakeRootOpt: Option String, leanArgs: List String): Result (Option (Int, String, String)) String = {
+    let cmd0 = match lakeRootOpt {
+        Some(root) -> cmdCwd(command("lake", listAppend(["env", "lean"], leanArgs)), root),
+        None -> command("lean", leanArgs),
+    };
+    match runTimeout(cmd0, 120000) {
+        Err(e) -> Err(e),
+        Ok(None) -> Ok(None),
+        Ok(Some(out)) -> {
+            let code = match out.status { Exited(c) -> c, _ -> -1 };
+            Ok(Some((code, out.stdout, out.stderr)))
+        },
     }
 }
 
@@ -1648,48 +1864,83 @@ def verifyLeanFileWithCompiler(
     leanSrc: String,
     entry: LeanProofLockEntry
 ): Result Void String = {
-    let ros = resolveObligationByLockEntry(prog, entry)?;
-    let expNs = "_root_.__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
-    let expNsDef = "__SidraExpected_" + strSlice(ros.rosObId, 0, 8);
-    let expProp = "expected_spec";
-    let (_, expBody, _) = renderLeanSpecBody(prog, ros, expNsDef, expProp)?;
+    if (!isValidLeanIdentPath(entry.lpeTheorem) || isReservedLeanTheoremPath(entry.lpeTheorem)) {
+        Err("invalid or reserved Lean theorem identifier `" + entry.lpeTheorem + "` in sidra.proof.lock")
+    } else {
+        let ros = resolveObligationByLockEntry(prog, entry)?;
+        let id8 = strSlice(ros.rosObId, 0, 8);
+        let expNsDef = "__SidraExpected_" + id8;
+        let expProp = "expected_spec";
+        let expModName = "__SidraExpectedMod_" + id8;
+        let userModName = "__SidraUserProofMod_" + id8;
+        let (_, expBody, _) = renderLeanSpecBody(prog, ros, expNsDef, expProp)?;
 
-    let lakeRootOpt = match findLakeRoot(pathDirname(leanPath)) {
-        Some(r) -> Some(r),
-        None -> findLakeRoot(lockDir),
-    };
-    verifyLeanToolchainVersion(lakeRootOpt, entry.lpeToolchain)?;
+        let lakeRootOpt = match findLakeRoot(pathDirname(leanPath)) {
+            Some(r) -> Some(r),
+            None -> findLakeRoot(lockDir),
+        };
+        verifyLeanToolchainVersion(lakeRootOpt, entry.lpeToolchain)?;
 
-    let tmpDir = pathJoin(sidraHomeDir(), "tmp");
-    mkdirAll(tmpDir)?;
-    let checkPath = pathJoin(tmpDir, "sidra_lean_check_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()) + ".lean");
-    // Verify BOTH: (1) user's theorem has the exact regenerated CoreSidra obligation type,
-    // and (2) the resulting proof depends ONLY on standard Lean axioms (0 sorryAx, 0 custom axioms).
-    let checkSrc =
-        leanSrc
-        + "\n\nnamespace " + expNsDef + "\nopen CoreSidra\n\n" + expBody + "\nend " + expNsDef + "\n\n"
-        + "theorem __sidra_lock_type_check : " + expNs + "." + expProp + " := _root_." + entry.lpeTheorem + "\n"
-        + "#print axioms __sidra_lock_type_check\n";
-    writeFile(checkPath, checkSrc)?;
+        let tmpDir = pathJoin(sidraHomeDir(), "tmp");
+        let workDir = pathJoin(tmpDir, "sidra_lean_lock_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()));
+        let userDir = pathJoin(workDir, "u");
+        let expDir = pathJoin(workDir, "e");
+        mkdirAll(userDir)?;
+        mkdirAll(expDir)?;
 
-    let cmd0 = match lakeRootOpt {
-        Some(root) -> cmdCwd(command("lake", ["env", "lean", checkPath]), root),
-        None -> command("lean", [checkPath]),
-    };
-    let res = runTimeout(cmd0, 120000);
-    let _ = removeFile(checkPath);
-    match res {
-        Err(e) -> Err("failed to run Lean 4 checker: " + e),
-        Ok(None) -> Err("Lean 4 verification timed out for `" + leanPath + "`"),
-        Ok(Some(out)) -> {
-            let combined = out.stdout + "\n" + out.stderr;
-            match out.status {
-                Exited(0) ->
-                    if (strContains(combined, "error:")) Err("Lean 4 reported error: " + strTrim(combined))
-                    else checkAxiomsOutput("__sidra_lock_type_check", combined),
-                _ -> Err("Lean 4 check failed for `" + leanPath + "`: " + strTrim(combined)),
+        let userLeanPath = pathJoin(userDir, userModName + ".lean");
+        let userOleanPath = pathJoin(userDir, userModName + ".olean");
+        let expLeanPath = pathJoin(expDir, expModName + ".lean");
+        let expOleanPath = pathJoin(expDir, expModName + ".olean");
+        let checkerPath = pathJoin(workDir, "__SidraKernelCheck.lean");
+
+        // Two-module physical isolation (zero single-file concatenation, zero user macro/elaborator leakage):
+        //   1. Compile untrusted user proof verbatim into `u/__SidraUserProofMod_<id8>.olean` (stdout ignored).
+        //   2. Compile trusted regenerated CoreSidra specification into `e/__SidraExpectedMod_<id8>.olean`.
+        //   3. Run trusted kernel `Environment` checker (`loadExts := false`, `Kernel.isDefEq`, direct
+        //      `ConstantInfo` axiom DFS, `CoreSidra` namespace integrity check) and validate output via
+        //      `checkAxiomsOutput` (`decideAxiomCheckVerdict`).
+        let expSrc =
+            "import CoreSidra\n\nnamespace " + expNsDef + "\nopen CoreSidra\n\n" + expBody + "\nend " + expNsDef + "\n";
+
+        let checkResult: Result Void String = {
+            writeFile(userLeanPath, leanSrc)?;
+            match runLeanCmd(lakeRootOpt, ["-R", userDir, "-o", userOleanPath, userLeanPath]) {
+                Err(e) -> Err("failed to run Lean 4 compiler on user proof: " + e),
+                Ok(None) -> Err("Lean 4 verification timed out compiling `" + leanPath + "`"),
+                Ok(Some((uCode, uOut, uErr))) ->
+                    if (uCode != 0) Err("Lean 4 compilation failed for `" + leanPath + "`: " + strTrim(uOut + "\n" + uErr))
+                    else {
+                        writeFile(expLeanPath, expSrc)?;
+                        match runLeanCmd(lakeRootOpt, ["-R", expDir, "-o", expOleanPath, expLeanPath]) {
+                            Err(e) -> Err("failed to compile expected CoreSidra spec in Lean 4: " + e),
+                            Ok(None) -> Err("Lean 4 verification timed out compiling expected spec for `" + leanPath + "`"),
+                            Ok(Some((eCode, eOut, eErr))) ->
+                                if (eCode != 0) Err("Lean 4 failed to compile regenerated spec for `" + leanPath + "`: " + strTrim(eOut + "\n" + eErr))
+                                else {
+                                    writeFile(checkerPath, trustedKernelCheckerSource())?;
+                                    match runLeanCmd(lakeRootOpt, [
+                                        "--run", checkerPath,
+                                        expDir, userDir,
+                                        expModName, expNsDef + "." + expProp,
+                                        userModName, entry.lpeTheorem
+                                    ]) {
+                                        Err(e) -> Err("failed to run Lean 4 kernel checker: " + e),
+                                        Ok(None) -> Err("Lean 4 kernel verification timed out for `" + leanPath + "`"),
+                                        Ok(Some((cCode, cOut, cErr))) -> {
+                                            let combined = cOut + "\n" + cErr;
+                                            if (cCode != 0) Err("Lean 4 kernel check failed for `" + leanPath + "`: " + strTrim(combined))
+                                            else if (strContains(combined, "error:")) Err("Lean 4 reported error: " + strTrim(combined))
+                                            else checkAxiomsOutput(entry.lpeTheorem, combined)
+                                        },
+                                    }
+                                },
+                        }
+                    },
             }
-        },
+        };
+        let _ = removeDirAll(workDir);
+        checkResult
     }
 }
 
