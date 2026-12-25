@@ -196,12 +196,6 @@ def rtAtomicOrderStr(ord: Int): String =
     else if (ord == 3) "acq_rel"
     else "seq_cst"
 
-def isAtomicIntLlvmTy(aTy: String): Bool =
-    aTy == "i8" || aTy == "i16" || aTy == "i32" || aTy == "i64"
-
-def isAtomicScalarLlvmTy(aTy: String): Bool =
-    isAtomicIntLlvmTy(aTy) || aTy == "ptr"
-
 // Source-type eligibility for `__rtAtomicFetchAdd`: only true integer types
 // (or transparent newtypes wrapping them) may perform atomic arithmetic.
 // Pure nullary enums (which lower to bare `i32` in freestanding mode) and ZSTs
@@ -214,11 +208,85 @@ def isAtomicFetchAddIntTy(lc: CodegenLayoutCtx, rawTy: Type): Bool =
         _ -> false,
     }
 
-def isValidCasFailOrder(succOrd: Int, failOrd: Int): Bool =
-    if (failOrd == 0) true
-    else if (failOrd == 1) (succOrd == 1 || succOrd == 3 || succOrd == 4)
-    else if (failOrd == 4) (succOrd == 4)
-    else false
+data AtomicOpKind {
+    AtomicOpLoad,
+    AtomicOpStore,
+    AtomicOpCas,
+    AtomicOpFetchAdd,
+    AtomicOpFence,
+} : Eq
+
+data AtomicTyClass {
+    AtomicTyI8,
+    AtomicTyI16,
+    AtomicTyI32,
+    AtomicTyI64,
+    AtomicTyPtr,
+    AtomicTyNonAddScalar,
+    AtomicTyWrappedEnumI32,
+    AtomicTyOther,
+} : Eq
+
+def classifyAtomicTyClass(aTy: String, isWrappedI32: Bool, isFetchAddInt: Bool): AtomicTyClass =
+    if (isWrappedI32) AtomicTyWrappedEnumI32
+    else if (aTy == "ptr") AtomicTyPtr
+    else if (aTy == "i64") (if (isFetchAddInt) AtomicTyI64 else AtomicTyNonAddScalar)
+    else if (aTy == "i32") (if (isFetchAddInt) AtomicTyI32 else AtomicTyNonAddScalar)
+    else if (aTy == "i16") (if (isFetchAddInt) AtomicTyI16 else AtomicTyNonAddScalar)
+    else if (aTy == "i8") (if (isFetchAddInt) AtomicTyI8 else AtomicTyNonAddScalar)
+    else AtomicTyOther
+
+/// Pure atomic operation type eligibility decision matrix.
+/// Guarantees `AtomicOpFetchAdd` only accepts unwrapped true integer widths
+/// (never pointers, wrapped nullary enums, non-integer scalars, or aggregates).
+verified def isAtomicOpTyAllowed(op: AtomicOpKind, tyClass: AtomicTyClass): Bool
+    ensures ok ->
+        (op == AtomicOpFetchAdd ==> (
+            ok <==> (tyClass == AtomicTyI8 || tyClass == AtomicTyI16 || tyClass == AtomicTyI32 || tyClass == AtomicTyI64)
+        ))
+        && (op != AtomicOpFence && tyClass == AtomicTyOther ==> !ok)
+= match op {
+    AtomicOpFence -> true,
+    AtomicOpFetchAdd -> match tyClass {
+        AtomicTyI8 -> true,
+        AtomicTyI16 -> true,
+        AtomicTyI32 -> true,
+        AtomicTyI64 -> true,
+        _ -> false,
+    },
+    _ -> match tyClass {
+        AtomicTyOther -> false,
+        _ -> true,
+    },
+}
+
+/// Pure LLVM atomic memory-ordering validator per operation kind.
+verified def isValidAtomicOrder(op: AtomicOpKind, ord: Int): Bool
+    ensures ok ->
+        (op == AtomicOpLoad ==> (ok <==> (ord == 0 || ord == 1 || ord == 4)))
+        && (op == AtomicOpStore ==> (ok <==> (ord == 0 || ord == 2 || ord == 4)))
+        && (op == AtomicOpCas ==> (ok <==> (0 <= ord && ord <= 4)))
+        && (op == AtomicOpFetchAdd ==> (ok <==> (0 <= ord && ord <= 4)))
+        && (op == AtomicOpFence ==> (ok <==> (1 <= ord && ord <= 4)))
+= match op {
+    AtomicOpLoad -> ord == 0 || ord == 1 || ord == 4,
+    AtomicOpStore -> ord == 0 || ord == 2 || ord == 4,
+    AtomicOpCas -> ord >= 0 && ord <= 4,
+    AtomicOpFetchAdd -> ord >= 0 && ord <= 4,
+    AtomicOpFence -> ord >= 1 && ord <= 4,
+}
+
+/// Pure LLVM atomic memory-ordering validator for CAS failure ordering.
+verified def isValidCasFailOrder(succOrd: Int, failOrd: Int): Bool
+    ensures ok -> ok ==> (
+        (failOrd == 0 || failOrd == 1 || failOrd == 4)
+        && (failOrd == 1 ==> (succOrd == 1 || succOrd == 3 || succOrd == 4))
+        && (failOrd == 4 ==> succOrd == 4)
+    )
+= if (failOrd == 0) true
+  else if (failOrd == 1) (succOrd == 1 || succOrd == 3 || succOrd == 4)
+  else if (failOrd == 4) (succOrd == 4)
+  else false
 
 def rtAtomicScalarTypeAndAlign(lc: CodegenLayoutCtx, elemTy: Type, ptrSize: Int): (String, Int, Bool) = {
     let rawLlvm = getValLlvmType(lc, elemTy);
@@ -371,8 +439,9 @@ def tryEmitRuntimeIntrinsic(
     }, BiRtAtomicLoad -> {
         let ptrVal = ea(0);
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(mctx.mcLayout, retTy, mctx.mcPtrSize);
+        let tyClass = classifyAtomicTyClass(aTy, isEnum, true);
         match tryExtractConstIntTerm(nthArgTerm(args, 1)) {
-            Some(ordVal) if ((ordVal == 0 || ordVal == 1 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+            Some(ordVal) if (isValidAtomicOrder(AtomicOpLoad, ordVal) && isAtomicOpTyAllowed(AtomicOpLoad, tyClass)) -> {
                 let ord = rtAtomicOrderStr(ordVal);
                 let raw = emitAssign(fctx, "load atomic " + aTy + ", ptr " + ptrVal + " " + ord + ", align " + intToStr(aln));
                 if (isEnum) Some(emitAssign(fctx, "insertvalue { i32 } poison, i32 " + raw + ", 0"))
@@ -388,8 +457,9 @@ def tryEmitRuntimeIntrinsic(
         let valTerm = nthArgTerm(args, 1);
         let val = (hooks.behEmitTerm)(mctx, fctx, valTerm, locals, false);
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(mctx.mcLayout, schemeBody(valTerm.tscm), mctx.mcPtrSize);
+        let tyClass = classifyAtomicTyClass(aTy, isEnum, true);
         match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
-            Some(ordVal) if ((ordVal == 0 || ordVal == 2 || ordVal == 4) && isAtomicScalarLlvmTy(aTy)) -> {
+            Some(ordVal) if (isValidAtomicOrder(AtomicOpStore, ordVal) && isAtomicOpTyAllowed(AtomicOpStore, tyClass)) -> {
                 let ord = rtAtomicOrderStr(ordVal);
                 let rawVal =
                     if (isEnum) emitAssign(fctx, "extractvalue { i32 } " + val + ", 0")
@@ -409,8 +479,9 @@ def tryEmitRuntimeIntrinsic(
         let expVal = (hooks.behEmitTerm)(mctx, fctx, expTerm, locals, false);
         let desVal = ea(2);
         let (aTy, aln, isEnum) = rtAtomicScalarTypeAndAlign(mctx.mcLayout, schemeBody(expTerm.tscm), mctx.mcPtrSize);
+        let tyClass = classifyAtomicTyClass(aTy, isEnum, true);
         match (tryExtractConstIntTerm(nthArgTerm(args, 3)), tryExtractConstIntTerm(nthArgTerm(args, 4))) {
-            (Some(sOrd), Some(fOrd)) if (sOrd >= 0 && sOrd <= 4 && isValidCasFailOrder(sOrd, fOrd) && isAtomicScalarLlvmTy(aTy)) -> {
+            (Some(sOrd), Some(fOrd)) if (isValidAtomicOrder(AtomicOpCas, sOrd) && isValidCasFailOrder(sOrd, fOrd) && isAtomicOpTyAllowed(AtomicOpCas, tyClass)) -> {
                 let succOrd = rtAtomicOrderStr(sOrd);
                 let failOrd = rtAtomicOrderStr(fOrd);
                 let rawExp =
@@ -433,9 +504,10 @@ def tryEmitRuntimeIntrinsic(
         let ptrVal = ea(0);
         let deltaVal = ea(1);
         let (aTy, aln, isWrappedI32) = rtAtomicScalarTypeAndAlign(mctx.mcLayout, retTy, mctx.mcPtrSize);
-        let allowIntAdd = !isWrappedI32 && isAtomicFetchAddIntTy(mctx.mcLayout, retTy) && isAtomicIntLlvmTy(aTy);
+        let tyClass = classifyAtomicTyClass(aTy, isWrappedI32, isAtomicFetchAddIntTy(mctx.mcLayout, retTy));
+        let allowIntAdd = isAtomicOpTyAllowed(AtomicOpFetchAdd, tyClass);
         match tryExtractConstIntTerm(nthArgTerm(args, 2)) {
-            Some(ordVal) if (ordVal >= 0 && ordVal <= 4 && allowIntAdd) -> {
+            Some(ordVal) if (isValidAtomicOrder(AtomicOpFetchAdd, ordVal) && allowIntAdd) -> {
                 let ord = rtAtomicOrderStr(ordVal);
                 Some(emitAssign(fctx, "atomicrmw add ptr " + ptrVal + ", " + aTy + " " + deltaVal + " " + ord + ", align " + intToStr(aln)))
             },
@@ -446,7 +518,7 @@ def tryEmitRuntimeIntrinsic(
         }
     }, BiRtAtomicFence -> {
         match tryExtractConstIntTerm(nthArgTerm(args, 0)) {
-            Some(ordVal) if (ordVal >= 1 && ordVal <= 4) -> {
+            Some(ordVal) if (isValidAtomicOrder(AtomicOpFence, ordVal)) -> {
                 let ord = rtAtomicOrderStr(ordVal);
                 emitLine(fctx, "fence " + ord);
                 Some("0")

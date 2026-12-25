@@ -30,8 +30,14 @@ Because Sidra is a custom language not present in LLM pretraining corpora, **kee
      3. **Explicit negative instances & user-defined shadowing** (e.g., `!Pod Void`, user-defined types/functions shadowing existing names).
      4. **Concurrency & incremental cache consistency** (`SIDRA_JOBS=1` vs. `SIDRA_JOBS=4` and cross-module `.sdri` cache hits match).
      5. **Cross-mode semantic consistency** (`check`, `-e`, and `verify` agree with Core semantics as the single source of truth).
-4. **Verify-First Maintenance Principle**:
-   - When adding or modifying pure-invariant compiler passes, layout/slice/cache bounds, freestanding runtime modules, or pure stdlib algorithms, prefer adding `verified def` contracts (`requires`/`ensures`/`invariant`/`modifies`) and passing `sidra verify` (run `sidra verify --freestanding` for freestanding runtime code).
+4. **Verify-First Mandatory Trigger Checklist (5 Categories)**:
+   - Whenever adding or modifying code matching **any** of the 5 categories below, you **MUST** attach `verified def` contracts (or protocol / equivalence checks) and pass `sidra verify` (`--freestanding` for freestanding runtime code) — **even if the outer function performs side effects, mutations, or LLVM IR emission, you MUST extract the pure decision / arithmetic kernel into a standalone `verified def` and register it in `tests/test_verify.py`'s `d1_verified_kernels`; never skip verification because the outer function is effectful**:
+     1. **Layout / alignment / index offset**: `alignUp`, `Simd`/tagged-union sizes, header/payload offsets, slice/bitmap indices.
+     2. **Arithmetic / bitwise / overflow bounds**: signed/unsigned wraparound, `i64Min`/`-1` edges, division/remainder guards, loop finite-step bounds, ID/capacity allocators.
+     3. **ABI / type-classification decision matrices**: C ABI Import/Export/Callback legality, atomic op/ordering eligibility, scalar/newtype unwrapping classifications.
+     4. **State machines / cache invalidation / multi-phase ordering**: container facts invalidation, fresh-alloc write-barrier elimination, multi-phase eval-before-unbox ordering — model as pure transition kernels and prove unboundedly with `sidra verify --protocol --induction` (include vacuity checks and negative mutation tests).
+     5. **Fast-path vs. spec equivalence**: incremental/fused/optimized kernels vs. canonical reference implementations — prove with `sidra verify --equiv fast=spec`.
+   - Thin IO / FFI / glue wrappers with no decision logic do not need artificial contracts.
 
 ## Mandatory Sync Rules When Changing Language Features
 
