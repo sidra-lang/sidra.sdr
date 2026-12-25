@@ -212,8 +212,7 @@ use verify.solver.{
     isMapType,
     mapKeyTypeOf,
     mapValTypeOf,
-    isModeledMapKeySort,
-    encodeMapKeyExpr,
+    mapKeyReprSort,
     isMutableContainerType,
     vecMaxCapBv,
     mapMaxEntriesBv,
@@ -226,6 +225,9 @@ use verify.solver.{
     stAddCompleteStr,
     stWithCompleteStrs,
     unionCompleteStrs,
+    stAddStrLit,
+    stWithStrKeyMeta,
+    unionStrLitVals,
     stWithHeapFrom,
     stWithHeapCellsArrs,
     stWithContainerHeap,
@@ -293,6 +295,9 @@ use verify.analysis.{
     newVerifyPathMatcher,
     registerStructFieldUserVars,
     canonStdlibVecMapOp,
+    smtStrEqExtExpr,
+    ctxMapKeyRepr,
+    encodeMapKey,
     isModeledVecMapAllocOp,
     isModeledVecMapReadOp,
     isModeledVecMapMutOp,
@@ -858,16 +863,6 @@ def shareScalar(
     _ -> (st, value),
 }
 
-def isEmptyStrLit(t: TaggedTerm): Bool = match t.tnode {
-    TmLit(LitStr(s)) -> strLen(s) == 0,
-    _ -> false,
-}
-
-def hasStrLitLenFact(path: List String, h: String): Bool = {
-    let prefix = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) (_ bv";
-    any(path, p -> strStartsWith(p, prefix))
-}
-
 def smtStrEqExpr(
     ctx: VerifyCtx,
     st: SymState,
@@ -878,30 +873,12 @@ def smtStrEqExpr(
     isEq: Bool
 ): (SymState, Option String) = {
     let wrapNe = (e: String) -> if (isEq) e else "(not " + e + ")";
-    let emptyL = isEmptyStrLit(l);
-    let emptyR = isEmptyStrLit(r);
-    if (ls == rs) {
-        (st, Some(if (isEq) "true" else "false"))
-    } else if (emptyL || emptyR) {
-        let h = if (emptyL) rs else ls;
-        if (isCompleteStr(st, h) || hasStrLitLenFact(st.stPath, h)) {
-            let eqZero = "(= ((_ zero_extend 1) (__uf_strLen " + h + ")) #x0000000000000000)";
-            (stWithDecls(st, ensureStrLenDecl(st.stDecls)), Some(wrapNe(eqZero)))
-        } else {
-            (st, None)
-        }
-    } else if (!isCompleteStr(st, ls) || !isCompleteStr(st, rs)) {
-        // Sound per-handle over-approximation: when either side lacks complete
-        // byte axioms (e.g. >64B literal, unmodeled callee return like intToStr/strTrim,
-        // f"..." interpolation, or quantifier-body concat/slice), fail closed to
-        // unmodeled_expr rather than emitting extensional equality that could refute.
-        (st, None)
-    } else {
-        let qi = freshSym(ctx, "str_eq_i");
-        let lLen = "((_ zero_extend 1) (__uf_strLen " + ls + "))";
-        let rLen = "((_ zero_extend 1) (__uf_strLen " + rs + "))";
-        let extEq = "(and (= " + lLen + " " + rLen + ") (forall ((" + qi + " (_ BitVec 64))) (=> (and (bvsge " + qi + " #x0000000000000000) (bvslt " + qi + " " + lLen + ")) (= (__uf_strByteAt " + ls + " " + qi + ") (__uf_strByteAt " + rs + " " + qi + ")))))";
-        (stWithDecls(st, ensureStrByteAtDecl(st.stDecls)), Some(wrapNe(extEq)))
+    let (st1, eqOpt) = smtStrEqExtExpr(ctx, st, ls, rs);
+    match eqOpt {
+        Some("true") -> (st1, Some(if (isEq) "true" else "false")),
+        Some("false") -> (st1, Some(if (isEq) "false" else "true")),
+        Some(e) -> (st1, Some(wrapNe(e))),
+        None -> (st1, None),
     }
 }
 
@@ -956,7 +933,8 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
             };
             let st1 = stWithDeclsAndPath(st, decls1, @pathAcc);
             let st2 = if (lenN <= 64) stAddCompleteStr(st1, h) else st1;
-            (st2, Some(h))
+            let st3 = stAddStrLit(st2, h, litS);
+            (st3, Some(h))
         },
         TmLit(_) -> (st, None),
         TmVar(v) -> match assocLookup(st.stVars, v) {
@@ -1359,7 +1337,13 @@ def evalIf(
 
             let stMergedBase = stWithHeapFrom(stElseOut, st1, st1.stVars, stElseOut.stDecls, mergedPath);
             let stMerged0 = stWithHeapCellsArrs(stMergedBase, stElseOut.stDecls, mergedCells, mergedArrs, mergedPath, stElseOut.stUserVars);
-            let stMerged = stWithContainerHeap(stMerged0, stElseOut.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
+            let stMerged1 = stWithContainerHeap(stMerged0, stElseOut.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
+            let stMerged2 = stWithCompleteStrs(stMerged1, unionCompleteStrs(stThenOut.stCompleteStrs, stElseOut.stCompleteStrs));
+            let stMerged = stWithStrKeyMeta(
+                stMerged2,
+                unionStrLitVals(stThenOut.stStrLitVals, stElseOut.stStrLitVals),
+                unionCompleteStrs(stThenOut.stStrMapKeys, stElseOut.stStrMapKeys)
+            );
             let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
             match (tv, ev) {
                 (Some(ts), Some(es)) ->
@@ -1459,6 +1443,9 @@ def evalMatch(
         };
     let armResultsRev: Cell (List (Option String, Option String, Option String)) = cell Nil;
     let liveArmsRev: Cell (List (SymState, Option String, Option String)) = cell Nil;
+    let armCompleteStrs: Cell (List String) = cell st1.stCompleteStrs;
+    let armLitVals: Cell (List (String, String)) = cell st1.stStrLitVals;
+    let armStrKeys: Cell (List String) = cell st1.stStrMapKeys;
     let anyMut = cell false;
 
     forEach(arms, (arm: CoreArm) -> {
@@ -1526,6 +1513,9 @@ def evalMatch(
             metaSt <- stBodyOut;
             if (!armJumped) {
                 liveArmsRev <- Cons((stBodyOut, reachCondOpt, bodyVal), @liveArmsRev);
+                armCompleteStrs <- unionCompleteStrs(@armCompleteStrs, stBodyOut.stCompleteStrs);
+                armLitVals <- unionStrLitVals(@armLitVals, stBodyOut.stStrLitVals);
+                armStrKeys <- unionCompleteStrs(@armStrKeys, stBodyOut.stStrMapKeys);
                 // Propagate branch-local facts (e.g. `let` equalities & callee `ensures`) guarded by arm reach condition
                 let extraCnt = listLen(stBodyOut.stPath) - armPrePathLen;
                 if (extraCnt > 0) {
@@ -1567,7 +1557,14 @@ def evalMatch(
         },
         _ -> {
     ctx.vcLastJumped <- false;
-    let stBaseOut = stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, listAppend(@bodyFacts, @guardPath));
+    let stBaseOut = stWithStrKeyMeta(
+        stWithCompleteStrs(
+            stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, listAppend(@bodyFacts, @guardPath)),
+            @armCompleteStrs
+        ),
+        @armLitVals,
+        @armStrKeys
+    );
     let stOut0 =
         if (@anyMut) havocLocs(ctx, stBaseOut, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "match")
         else stBaseOut;
@@ -1771,12 +1768,15 @@ def allocSymCell(
         stCells: assocSet(st1.stCells, loc, initSym),
         stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
         stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-        stVecLocs: st1.stVecLocs, stMapDoms: st1.stMapDoms, stMapKeySorts: st1.stMapKeySorts,
+        stVecLocs: st1.stVecLocs, stMapDoms: st1.stMapDoms,
+        stMapKeySorts: st1.stMapKeySorts, stMapKeyReprs: st1.stMapKeyReprs,
         stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
         stDataFields: st1.stDataFields,
         stPath: st1.stPath, stUserVars: st1.stUserVars,
         stTrustedOpaque: st1.stTrustedOpaque,
         stCompleteStrs: st1.stCompleteStrs,
+        stStrLitVals: st1.stStrLitVals,
+        stStrMapKeys: st1.stStrMapKeys,
     };
     (st2, loc)
 }
@@ -1952,13 +1952,16 @@ def allocSymArray(
         stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
         stArrLens: assocSet(st2.stArrLens, loc, lenSym),
         stArrMems: assocSet(st2.stArrMems, loc, memExpr),
-        stVecLocs: st2.stVecLocs, stMapDoms: st2.stMapDoms, stMapKeySorts: st2.stMapKeySorts,
+        stVecLocs: st2.stVecLocs, stMapDoms: st2.stMapDoms,
+        stMapKeySorts: st2.stMapKeySorts, stMapKeyReprs: st2.stMapKeyReprs,
         stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
         stDataFields: st2.stDataFields,
         stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
         stUserVars: st2.stUserVars,
         stTrustedOpaque: st2.stTrustedOpaque,
         stCompleteStrs: st2.stCompleteStrs,
+        stStrLitVals: st2.stStrLitVals,
+        stStrMapKeys: st2.stStrMapKeys,
     };
     (st3, loc)
 }
@@ -2709,11 +2712,14 @@ def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymS
         stVecLocs: Cons(loc, st.stVecLocs),
         stMapDoms: st.stMapDoms,
         stMapKeySorts: st.stMapKeySorts,
+        stMapKeyReprs: st.stMapKeyReprs,
         stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
         stDataFields: st.stDataFields,
         stPath: st.stPath, stUserVars: st.stUserVars,
         stTrustedOpaque: st.stTrustedOpaque,
         stCompleteStrs: st.stCompleteStrs,
+        stStrLitVals: st.stStrLitVals,
+        stStrMapKeys: st.stStrMapKeys,
     };
     (st1, loc)
 }
@@ -2721,10 +2727,11 @@ def allocSymVec(ctx: VerifyCtx, st: SymState, label: String, vecTy: Type): (SymS
 def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymState, String) = {
     let loc = freshLoc(ctx, label);
     let kTy = mapKeyTypeOf(mapTy);
-    let kSortOpt = isModeledMapKeySort(kTy);
+    let kReprOpt = ctxMapKeyRepr(ctx, kTy);
     let vSort = elemSortForContainer(ctx, mapTy);
-    let (decls1, domVal, memVal, keySorts1) = match kSortOpt {
-        Some(kSrt) -> {
+    let (decls1, domVal, memVal, keySorts1, keyReprs1) = match kReprOpt {
+        Some(kRepr) -> {
+            let kSrt = mapKeyReprSort(kRepr);
             let emptyDom = ArrMemKnown(renderSmtTerm(SmtAsConst(kSrt, SmtBool, SmtRaw("false"))));
             let (d1, mv) = match vSort {
                 LocNonScalar -> (st.stDecls, ArrMemNonScalar),
@@ -2733,9 +2740,9 @@ def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymS
                     (Cons(SmtDeclConst(vs, SmtArray(kSrt, vSrt)), st.stDecls), ArrMemKnown(vs))
                 },
             };
-            (d1, emptyDom, mv, assocSet(st.stMapKeySorts, loc, kSrt))
+            (d1, emptyDom, mv, assocSet(st.stMapKeySorts, loc, kSrt), assocSet(st.stMapKeyReprs, loc, kRepr))
         },
-        None -> (st.stDecls, ArrMemNonScalar, ArrMemNonScalar, st.stMapKeySorts),
+        None -> (st.stDecls, ArrMemNonScalar, ArrMemNonScalar, st.stMapKeySorts, st.stMapKeyReprs),
     };
     let st1 = SymState {
         stDecls: decls1,
@@ -2747,11 +2754,14 @@ def allocSymMap(ctx: VerifyCtx, st: SymState, label: String, mapTy: Type): (SymS
         stVecLocs: st.stVecLocs,
         stMapDoms: assocSet(st.stMapDoms, loc, domVal),
         stMapKeySorts: keySorts1,
+        stMapKeyReprs: keyReprs1,
         stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
         stDataFields: st.stDataFields,
         stPath: st.stPath, stUserVars: st.stUserVars,
         stTrustedOpaque: st.stTrustedOpaque,
         stCompleteStrs: st.stCompleteStrs,
+        stStrLitVals: st.stStrLitVals,
+        stStrMapKeys: st.stStrMapKeys,
     };
     (st1, loc)
 }
@@ -3115,12 +3125,17 @@ def evalVecMapOp(
         },
         "std.map.mapContains" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
-                        let kS = encodeMapKeyExpr(kSrt, kRaw);
-                        let hasK = "(select " + domS + " " + kS + ")";
-                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
-                        (stWithPath(st, domSizeAx), Some(hasK))
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                        match kOpt {
+                            Some(kS) -> {
+                                let hasK = "(select " + domS + " " + kS + ")";
+                                let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                                (stWithPath(stK, domSizeAx), Some(hasK))
+                            },
+                            None -> (stK, None),
+                        }
                     },
                     _ -> (st, None),
                 },
@@ -3128,17 +3143,22 @@ def evalVecMapOp(
         },
         "std.map.mapGet" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
-                        let kS = encodeMapKeyExpr(kSrt, kRaw);
-                        let hasK = "(select " + domS + " " + kS + ")";
-                        let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
-                        let st1 = stWithPath(st, domSizeAx);
-                        let elemOpt = match assocLookup(st1.stArrMems, loc) {
-                            Some(ArrMemKnown(valS)) -> Some("(select " + valS + " " + kS + ")"),
-                            _ -> None,
-                        };
-                        mkOptionResult(ctx, st1, retTy, mapValTy(), hasK, elemOpt)
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(sizeS)) -> {
+                        let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                        match kOpt {
+                            Some(kS) -> {
+                                let hasK = "(select " + domS + " " + kS + ")";
+                                let domSizeAx = "(=> " + hasK + " (bvsge " + sizeS + " #x0000000000000001))";
+                                let st1 = stWithPath(stK, domSizeAx);
+                                let elemOpt = match assocLookup(st1.stArrMems, loc) {
+                                    Some(ArrMemKnown(valS)) -> Some("(select " + valS + " " + kS + ")"),
+                                    _ -> None,
+                                };
+                                mkOptionResult(ctx, st1, retTy, mapValTy(), hasK, elemOpt)
+                            },
+                            None -> (stK, None),
+                        }
                     },
                     _ -> (st, None),
                 },
@@ -3149,50 +3169,55 @@ def evalVecMapOp(
             let stChk = checkArgInv(stChk0, 2, "Map value write");
             match argVals {
                 Cons(Some(loc), Cons(Some(kRaw), Cons(vOpt, _))) ->
-                    match (assocLookup(stChk.stMapKeySorts, loc), assocLookup(stChk.stMapDoms, loc), assocLookup(stChk.stArrLens, loc)) {
-                        (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                    match (assocLookup(stChk.stMapKeyReprs, loc), assocLookup(stChk.stMapKeySorts, loc), assocLookup(stChk.stMapDoms, loc), assocLookup(stChk.stArrLens, loc)) {
+                        (Some(kRepr), Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
                             if (inQuantifier(ctx)) (havocLocs(ctx, stChk, Nil, [loc], "minsert"), Some("#x00000000"))
                             else {
-                                let kS = encodeMapKeyExpr(kSrt, kRaw);
-                                let hasK = "(select " + domS + " " + kS + ")";
-                                if (emitObs && ctx.vcCheckImplicit) {
-                                    dischargeObligation(
-                                        ctx, stChk, "bounds", sp,
-                                        "mapInsert exceeds maximum capacity 805306368 when inserting a new key in `" + ctx.vcCurFn + "`",
-                                        "(or " + hasK + " (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
-                                        None
-                                    )
-                                };
-                                let newSize = freshSym(ctx, "map_size");
-                                let (decls1, nextVals) = match (assocLookup(stChk.stArrMems, loc), vOpt) {
-                                    (Some(ArrMemKnown(valS)), Some(vS)) ->
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemKnown("(store " + valS + " " + kS + " " + vS + ")")),
-                                    (Some(ArrMemNonScalar), _) ->
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), stChk.stDecls), ArrMemNonScalar),
-                                    _ -> {
-                                        let (d0, mv) = freshMapValsForLoc(stChk, loc, kSrt, "minsert_vals");
-                                        (Cons(SmtDeclConst(newSize, SmtBv(64)), d0), mv)
+                                let (stK, kOpt) = encodeMapKey(ctx, stChk, kRepr, kRaw);
+                                match kOpt {
+                                    None -> (havocLocs(ctx, stK, Nil, [loc], "minsert"), Some("#x00000000")),
+                                    Some(kS) -> {
+                                        let hasK = "(select " + domS + " " + kS + ")";
+                                        if (emitObs && ctx.vcCheckImplicit) {
+                                            dischargeObligation(
+                                                ctx, stK, "bounds", sp,
+                                                "mapInsert exceeds maximum capacity 805306368 when inserting a new key in `" + ctx.vcCurFn + "`",
+                                                "(or " + hasK + " (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                                None
+                                            )
+                                        };
+                                        let newSize = freshSym(ctx, "map_size");
+                                        let (decls1, nextVals) = match (assocLookup(stK.stArrMems, loc), vOpt) {
+                                            (Some(ArrMemKnown(valS)), Some(vS)) ->
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls), ArrMemKnown("(store " + valS + " " + kS + " " + vS + ")")),
+                                            (Some(ArrMemNonScalar), _) ->
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls), ArrMemNonScalar),
+                                            _ -> {
+                                                let (d0, mv) = freshMapValsForLoc(stK, loc, kSrt, "minsert_vals");
+                                                (Cons(SmtDeclConst(newSize, SmtBv(64)), d0), mv)
+                                            },
+                                        };
+                                        let nextDom = ArrMemKnown("(store " + domS + " " + kS + " true)");
+                                        let path1 = Cons(
+                                            "(= " + newSize + " (ite " + hasK + " " + oldSize + " (bvadd " + oldSize + " #x0000000000000001)))",
+                                            Cons(
+                                                "(and (bvsge " + newSize + " #x0000000000000001) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                                Cons(
+                                                    "(=> (not " + hasK + ") (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
+                                                    Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stK.stPath)
+                                                )
+                                            )
+                                        );
+                                        let stOut = stWithContainerHeap(
+                                            stK, decls1,
+                                            assocSet(stK.stArrLens, loc, newSize),
+                                            assocSet(stK.stArrMems, loc, nextVals),
+                                            assocSet(stK.stMapDoms, loc, nextDom),
+                                            path1
+                                        );
+                                        (stOut, Some("#x00000000"))
                                     },
-                                };
-                                let nextDom = ArrMemKnown("(store " + domS + " " + kS + " true)");
-                                let path1 = Cons(
-                                    "(= " + newSize + " (ite " + hasK + " " + oldSize + " (bvadd " + oldSize + " #x0000000000000001)))",
-                                    Cons(
-                                        "(and (bvsge " + newSize + " #x0000000000000001) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
-                                        Cons(
-                                            "(=> (not " + hasK + ") (bvslt " + oldSize + " " + mapMaxEntriesBv() + "))",
-                                            Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stChk.stPath)
-                                        )
-                                    )
-                                );
-                                let stOut = stWithContainerHeap(
-                                    stChk, decls1,
-                                    assocSet(stChk.stArrLens, loc, newSize),
-                                    assocSet(stChk.stArrMems, loc, nextVals),
-                                    assocSet(stChk.stMapDoms, loc, nextDom),
-                                    path1
-                                );
-                                (stOut, Some("#x00000000"))
+                                }
                             },
                         _ -> {
                             let hLocs = match assocLookup(stChk.stMapDoms, loc) {
@@ -3214,34 +3239,39 @@ def evalVecMapOp(
         },
         "std.map.mapRemove" -> match argVals {
             Cons(Some(loc), Cons(Some(kRaw), _)) ->
-                match (assocLookup(st.stMapKeySorts, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
-                    (Some(kSrt), Some(ArrMemKnown(domS)), Some(oldSize)) ->
+                match (assocLookup(st.stMapKeyReprs, loc), assocLookup(st.stMapDoms, loc), assocLookup(st.stArrLens, loc)) {
+                    (Some(kRepr), Some(ArrMemKnown(domS)), Some(oldSize)) ->
                         if (inQuantifier(ctx)) (havocLocs(ctx, st, Nil, [loc], "mremove"), None)
                         else {
-                            let kS = encodeMapKeyExpr(kSrt, kRaw);
-                            let hasK = "(select " + domS + " " + kS + ")";
-                            let wasSym = freshSym(ctx, "map_rem");
-                            let newSize = freshSym(ctx, "map_size");
-                            let decls1 = Cons(SmtDeclConst(wasSym, SmtBool), Cons(SmtDeclConst(newSize, SmtBv(64)), st.stDecls));
-                            let nextDom = ArrMemKnown("(store " + domS + " " + kS + " false)");
-                            let path1 = Cons(
-                                "(= " + wasSym + " " + hasK + ")",
-                                Cons(
-                                    "(= " + newSize + " (ite " + wasSym + " (bvsub " + oldSize + " #x0000000000000001) " + oldSize + "))",
-                                    Cons(
-                                        "(and (bvsge " + newSize + " #x0000000000000000) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
-                                        Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", st.stPath)
-                                    )
-                                )
-                            );
-                            let stOut = stWithContainerHeap(
-                                st, decls1,
-                                assocSet(st.stArrLens, loc, newSize),
-                                st.stArrMems,
-                                assocSet(st.stMapDoms, loc, nextDom),
-                                path1
-                            );
-                            (stOut, Some(wasSym))
+                            let (stK, kOpt) = encodeMapKey(ctx, st, kRepr, kRaw);
+                            match kOpt {
+                                None -> (havocLocs(ctx, stK, Nil, [loc], "mremove"), None),
+                                Some(kS) -> {
+                                    let hasK = "(select " + domS + " " + kS + ")";
+                                    let wasSym = freshSym(ctx, "map_rem");
+                                    let newSize = freshSym(ctx, "map_size");
+                                    let decls1 = Cons(SmtDeclConst(wasSym, SmtBool), Cons(SmtDeclConst(newSize, SmtBv(64)), stK.stDecls));
+                                    let nextDom = ArrMemKnown("(store " + domS + " " + kS + " false)");
+                                    let path1 = Cons(
+                                        "(= " + wasSym + " " + hasK + ")",
+                                        Cons(
+                                            "(= " + newSize + " (ite " + wasSym + " (bvsub " + oldSize + " #x0000000000000001) " + oldSize + "))",
+                                            Cons(
+                                                "(and (bvsge " + newSize + " #x0000000000000000) (bvsle " + newSize + " " + mapMaxEntriesBv() + "))",
+                                                Cons("(=> " + hasK + " (bvsge " + oldSize + " #x0000000000000001))", stK.stPath)
+                                            )
+                                        )
+                                    );
+                                    let stOut = stWithContainerHeap(
+                                        stK, decls1,
+                                        assocSet(stK.stArrLens, loc, newSize),
+                                        stK.stArrMems,
+                                        assocSet(stK.stMapDoms, loc, nextDom),
+                                        path1
+                                    );
+                                    (stOut, Some(wasSym))
+                                },
+                            }
                         },
                     _ -> {
                         let hLocs = match assocLookup(st.stMapDoms, loc) {
@@ -4832,7 +4862,11 @@ def evalJoin(
                         let stOutBase = stWithHeapFrom(stJs, st, st.stVars, stJs.stDecls, mergedPath);
                         let stOut0 = stWithHeapCellsArrs(stOutBase, stJs.stDecls, mergedCells, mergedArrs, mergedPath, stJs.stUserVars);
                         let stOut1 = stWithContainerHeap(stOut0, stJs.stDecls, mergedLens, mergedArrs, mergedDoms, mergedPath);
-                        let stOut2 = stWithCompleteStrs(stOut1, unionCompleteStrs(stJs.stCompleteStrs, stEntry.stCompleteStrs));
+                        let stOut2 = stWithStrKeyMeta(
+                            stWithCompleteStrs(stOut1, unionCompleteStrs(stJs.stCompleteStrs, stEntry.stCompleteStrs)),
+                            unionStrLitVals(stJs.stStrLitVals, stEntry.stStrLitVals),
+                            unionCompleteStrs(stJs.stStrMapKeys, stEntry.stStrMapKeys)
+                        );
                         let stOut = stWithData(
                             stOut2, stJs.stDecls, mergedPath,
                             listAppend(stJs.stDataTags, stEntry.stDataTags),
@@ -5056,6 +5090,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
     let vecLocs = cell Nil;
     let mapDoms = cell Nil;
     let mapKeySorts = cell Nil;
+    let mapKeyReprs = cell Nil;
     let path = cell Nil;
     let uvars = cell Nil;
     let completeStrs: Cell (List String) = cell Nil;
@@ -5110,14 +5145,16 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
             let loc = freshLoc(ctx, pvd.vname);
             let sizeSym = freshSym(ctx, pvd.vname + "_size");
             let kTy = mapKeyTypeOf(pty);
-            let kSortOpt = isModeledMapKeySort(kTy);
+            let kReprOpt = ctxMapKeyRepr(ctx, kTy);
             let vSort = elemSortForContainer(ctx, pty);
             decls <- Cons(SmtDeclConst(sizeSym, SmtBv(64)), @decls);
-            let (domSym, memSym) = match kSortOpt {
-                Some(kSrt) -> {
+            let (domSym, memSym) = match kReprOpt {
+                Some(kRepr) -> {
+                    let kSrt = mapKeyReprSort(kRepr);
                     let ds = freshSym(ctx, pvd.vname + "_dom");
                     decls <- Cons(SmtDeclConst(ds, SmtArray(kSrt, SmtBool)), @decls);
                     mapKeySorts <- assocSet(@mapKeySorts, loc, kSrt);
+                    mapKeyReprs <- assocSet(@mapKeyReprs, loc, kRepr);
                     let mv = match vSort {
                         LocNonScalar -> ArrMemNonScalar,
                         LocScalar(vSrt) -> {
@@ -5213,6 +5250,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stVecLocs: @vecLocs,
         stMapDoms: @mapDoms,
         stMapKeySorts: @mapKeySorts,
+        stMapKeyReprs: @mapKeyReprs,
         stDataTags: Nil,
         stDataCtorTags: Nil,
         stDataFields: Nil,
@@ -5220,6 +5258,8 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         stUserVars: @uvars,
         stTrustedOpaque: Nil,
         stCompleteStrs: @completeStrs,
+        stStrLitVals: Nil,
+        stStrMapKeys: Nil,
     };
 
     let decExprOpt = match spec.fsDecreases { Some((_, de)) -> Some(de), None -> None };
