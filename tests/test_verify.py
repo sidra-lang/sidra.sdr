@@ -1002,13 +1002,14 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         # Zero manual whitelist: every `verified def` in `src/` and `tools/ir_stack_verify/` is
         # automatically discovered, Z3-proved, and checked for genuine production callers.
         # ------------------------------------------------------------------
-        src_vdefs: set[str] = set()
+        src_vdefs: set[tuple[str, str]] = set()
         for sdr_p in sorted((repo_root / "src").rglob("*.sdr")):
             if sdr_p.name in ("stdlib_bundle.sdr", "guide_bundle.sdr"):
                 continue
+            resolved_p = str(sdr_p.resolve())
             for m in re.finditer(r"^(?:pub\s+)?verified\s+def\s+(\w+)", sdr_p.read_text(encoding="utf-8"), re.M):
-                src_vdefs.add(m.group(1))
-        assert len(src_vdefs) >= 145, f"Expected >= 145 verified defs in src/, found {len(src_vdefs)}"
+                src_vdefs.add((resolved_p, m.group(1)))
+        assert len(src_vdefs) >= 165, f"Expected >= 165 verified defs in src/, found {len(src_vdefs)}"
 
         r_repo = run(
             [sidra_abs, "verify", "--check-wired", "--json", "--solver", z3_bin, "."],
@@ -1026,9 +1027,37 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             and repo_json["functions"] >= len(src_vdefs)
             and repo_json["proved"] >= len(src_vdefs)
         ), f"D1 unexpected whole-repo summary: {repo_json}"
-        verified_short_names = {s["fn"].rsplit(".", 1)[-1] for s in repo_json["fn_summaries"]}
-        missing_vdefs = sorted(src_vdefs - verified_short_names)
+        verified_file_fns = {
+            (str(Path(s["file"]).resolve()), s["fn"].rsplit(".", 1)[-1])
+            for s in repo_json["fn_summaries"]
+        }
+        missing_vdefs = sorted(src_vdefs - verified_file_fns)
         assert not missing_vdefs, f"D1 whole-repo auto-discovery missed verified defs: {missing_vdefs}"
+
+        # Non-production pure spec/length helper proofs preserved from legacy D1 (zero regression on 5 helpers / 25 obligations)
+        spec_helper_batches = [
+            (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
+            (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
+        ]
+        spec_helper_proved = 0
+        for sh_path, sh_fns, min_obs in spec_helper_batches:
+            sh_args: list[str] = []
+            for fn_nm in sh_fns:
+                sh_args.extend(["--fn", fn_nm])
+            r_sh = run(
+                [sidra_abs, "verify", "--json", "--solver", z3_bin, *sh_args, str(sh_path)],
+                cwd=repo_root,
+            )
+            assert r_sh.returncode == 0, f"D1 spec helper batch {sh_path.name} failed:\n{r_sh.stdout}\n{r_sh.stderr}"
+            sh_json = json.loads(r_sh.stdout)
+            assert (
+                sh_json["ok"] is True
+                and sh_json["failed"] == 0
+                and sh_json["unknown"] == 0
+                and sh_json["functions"] == len(sh_fns)
+                and sh_json["proved"] >= min_obs
+            ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
+            spec_helper_proved += sh_json["proved"]
 
         # Standalone pure-Sidra IR translation validator (`tools/ir_stack_verify.sdr` + `kernel.sdr`):
         # automatically discovers and proves all 32 `verified def` kernels and checks 0 orphans.
@@ -1055,7 +1084,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             and tv_wired_json["functions"] >= 34
             and tv_wired_json["proved"] >= 32
         ), f"D1 unexpected ir_stack_verify summary: {tv_wired_json}"
-        total_vk_proved = repo_json["proved"] + tv_wired_json["proved"]
+        total_vk_proved = repo_json["proved"] + tv_wired_json["proved"] + spec_helper_proved
 
         # `--fn` single-function filter and nonexistent `--fn` error
         r_vk_sub = run([
@@ -1086,17 +1115,10 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             ),
             (
                 "hex_digit_const_zero",
-                "verified def hexNibbleVal(b: Int): Int\n"
-                "    ensures r -> (48 <= b && b <= 57) ==> r == b - 48\n"
-                "    ensures r -> (65 <= b && b <= 70) ==> r == b - 55\n"
-                "    ensures r -> (97 <= b && b <= 102) ==> r == b - 87\n"
-                "    ensures r -> (!((48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102))) ==> r == -1\n"
-                "    ensures r -> r == -1 || (0 <= r && r < 16)\n"
-                "= if (b >= 48 && b <= 57) b - 48 else if (b >= 65 && b <= 70) b - 55 else if (b >= 97 && b <= 102) b - 87 else -1\n"
                 "verified def hexDigitUpperByte(nib: Int): Int\n"
                 "    requires 0 <= nib && nib < 16\n"
                 "    ensures r -> (48 <= r && r <= 57) || (65 <= r && r <= 70)\n"
-                "    ensures r -> hexNibbleVal(r) == nib\n"
+                "    ensures r -> (nib < 10 ==> r == 48 + nib) && (nib >= 10 ==> r == 55 + nib)\n"
                 "= 48\n"
                 "def main(): Void = ()\n",
             ),
@@ -1126,6 +1148,43 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "    ensures r -> (r & 127) == (cur & 127)\n"
                 "    ensures r -> ((r & 128) == 128) == ((cur >>> 7) != 0)\n"
                 "= if ((cur >>> 7) != 0) 128 else 0\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "sleb32_drop_payload",
+                "verified def sleb32Byte(cur: Int): Int\n"
+                "    ensures r -> 0 <= r && r <= 255\n"
+                "    ensures r -> (r & 127) == (cur & 127)\n"
+                "    ensures r -> ((r & 128) == 0) == (-64 <= cur && cur <= 63)\n"
+                "= if (-64 <= cur && cur <= 63) 0 else 128\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "prod_root_promote_attached_private",
+                "verified def isProdWiringRoot(\n"
+                "    isTestFn: Bool, isTypeInv: Bool, isLifted: Bool,\n"
+                "    isExecRoot: Bool, isPub: Bool, allowPubUnwired: Bool, isDetached: Bool\n"
+                "): Bool\n"
+                "    ensures r -> (isTestFn || isTypeInv || isLifted) ==> !r\n"
+                "    ensures r -> (!isExecRoot && !isPub) ==> !r\n"
+                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && isExecRoot && !isDetached) ==> r\n"
+                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && allowPubUnwired && isPub) ==> r\n"
+                "    ensures r -> (r && !allowPubUnwired) ==> (isExecRoot && !isDetached)\n"
+                "    ensures r -> (r && isDetached) ==> (allowPubUnwired && isPub)\n"
+                "= !isTestFn && !isTypeInv && !isLifted && ((isExecRoot && !isDetached) || (allowPubUnwired && (isPub || !isDetached)))\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "adt_type_filter_always_false",
+                "verified def cfaAdtTypeMayContainFn(\n"
+                "    isKnownPrimOrContainer: Bool, anyTypeArgMayContainFn: Bool, inAdtReg: Bool, adtHasIntrinsicFn: Bool\n"
+                "): Bool\n"
+                "    ensures r -> anyTypeArgMayContainFn ==> r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && !inAdtReg) ==> r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && adtHasIntrinsicFn) ==> r\n"
+                "    ensures r -> (isKnownPrimOrContainer && !anyTypeArgMayContainFn) ==> !r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && !adtHasIntrinsicFn && !anyTypeArgMayContainFn) ==> !r\n"
+                "= false\n"
                 "def main(): Void = ()\n",
             ),
         ]
@@ -1407,20 +1466,31 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         cfa_proto_mutants = [
             (
                 "cfa_drop_pending_ab_on_seed",
-                "    tokInA: true,\n    tokInB: s.tokInB,\n    tokInC: s.tokInC,\n    pendingAB: s.pendingAB || (s.edgeAB && !s.tokInB),",
+                "    tokInA: true,\n    tokInB: s.tokInB,\n    tokInC: s.tokInC,\n    pendingAB: cfaEdgeReplayPending(s.edgeAB, true, s.tokInB, s.pendingAB),",
                 "    tokInA: true,\n    tokInB: s.tokInB,\n    tokInC: s.tokInC,\n    pendingAB: s.pendingAB,",
             ),
             (
                 "cfa_drop_pending_call_on_drain_bc",
-                "    tokInC: true,\n    pendingAB: s.pendingAB,\n    pendingBC: false,\n    callOnC: s.callOnC,\n    calledFn: s.calledFn,\n    pendingCallC: s.pendingCallC || (s.callOnC && !s.calledFn),",
+                "    tokInC: true,\n    pendingAB: s.pendingAB,\n    pendingBC: false,\n    callOnC: s.callOnC,\n    calledFn: s.calledFn,\n    pendingCallC: cfaCallReplayPending(s.callOnC, true, s.calledFn, s.pendingCallC),",
                 "    tokInC: true,\n    pendingAB: s.pendingAB,\n    pendingBC: false,\n    callOnC: s.callOnC,\n    calledFn: s.calledFn,\n    pendingCallC: s.pendingCallC,",
             ),
             (
+                "cfa_drop_late_load_replay",
+                "    otherInLoaded: s.otherInLoaded || (s.kInField0 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field1Key)),",
+                "    otherInLoaded: s.otherInLoaded,",
+            ),
+            (
                 "cfa_conflate_tuple_field0_into_field1",
-                "    kInLoaded: s.kInLoaded || (s.kInField0 && s.loadKey == s.field0Key),",
+                "    kInLoaded: s.kInLoaded || (s.kInField0 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field0Key)),",
                 "    kInLoaded: s.kInLoaded || s.kInField0,",
             ),
         ]
+        # Note: use the exact `otherInField1` line for `cfa_drop_late_load_replay`
+        cfa_proto_mutants[2] = (
+            "cfa_drop_late_load_replay",
+            "    otherInLoaded: s.otherInLoaded || (s.otherInField1 && cfaLoadShouldConnect(s.objInTuple, s.loadKey, s.field1Key)),",
+            "    otherInLoaded: s.otherInLoaded,",
+        )
         for mname, old_s, new_s in cfa_proto_mutants:
             assert old_s in cfa_proto_base, f"CFA protocol mutant anchor not found for {mname}"
             mp = tmp / f"{mname}.sdr"
@@ -14225,19 +14295,63 @@ def main(): Void = ()
                 "def main(): Void = { let _ = prodOrphan(1); () }\n",
                 encoding="utf-8",
             )
-            # Directory verify catches prodOrphan even under outer `tests/pkg/`, and does NOT flag `inSrcTests`
-            r_dir = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=pkg_p)
-            assert r_dir.returncode == 1, (parent_name, r_dir.stdout, r_dir.stderr)
-            d_dir = json.loads(r_dir.stdout)
-            assert [n.rsplit(".", 1)[-1] for n in d_dir["orphan_kernels"]] == ["prodOrphan"], (parent_name, d_dir)
-            # Explicit test file verify preserves project root -> 0 orphans!
-            for rel_tf in ("tests/spec.sdr", "src/tests/spec.sdr"):
+            # 4-way paired entry consistency: `.`, `src`, `tests`, `tests/spec.sdr`, and `src/tests/spec.sdr`
+            # (both `.` and `src` catch `prodOrphan` even under outer `tests/pkg/` and ignore `src/tests/spec.sdr`;
+            #  both `tests` directory AND `tests/spec.sdr` preserve project ownership & `use pkg.lib.prodOrphan` -> 0 orphans!)
+            for rel_prod in (".", "src"):
+                r_dir = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, rel_prod], cwd=pkg_p)
+                assert r_dir.returncode == 1, (parent_name, rel_prod, r_dir.stdout, r_dir.stderr)
+                d_dir = json.loads(r_dir.stdout)
+                assert [n.rsplit(".", 1)[-1] for n in d_dir["orphan_kernels"]] == ["prodOrphan"], (parent_name, rel_prod, d_dir)
+            for rel_tf in ("tests", "tests/spec.sdr", "src/tests", "src/tests/spec.sdr"):
                 r_tf = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, rel_tf], cwd=pkg_p)
                 assert r_tf.returncode == 0, (parent_name, rel_tf, r_tf.stdout, r_tf.stderr)
                 d_tf = json.loads(r_tf.stdout)
                 assert d_tf["ok"] is True and d_tf["orphans"] == 0, (parent_name, rel_tf, d_tf)
 
+        # 8b) Ambiguous short-name `--allow-unwired=k` fails closed listing candidates; exact name exempts only itself (P1-3)
+        amb_p = tmp / "allow_ambig"
+        (amb_p / "src").mkdir(parents=True)
+        (amb_p / "sidra.toml").write_text('name = "allow_ambig"\nversion = "0.1.0"\n', encoding="utf-8")
+        (amb_p / "src" / "one.sdr").write_text(
+            "pub verified def k(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (amb_p / "src" / "two.sdr").write_text(
+            "pub verified def k(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (amb_p / "src" / "main.sdr").write_text("def main(): Void = ()\n", encoding="utf-8")
+        r_amb0 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb0.returncode == 1 and set(json.loads(r_amb0.stdout)["orphan_kernels"]) == {"one.k", "two.k"}, r_amb0.stdout
+        r_amb_short = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-unwired=k", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb_short.returncode != 0, f"Ambiguous short --allow-unwired=k must fail closed:\n{r_amb_short.stdout}\n{r_amb_short.stderr}"
+        amb_err = r_amb_short.stderr + r_amb_short.stdout
+        assert "ambiguous" in amb_err and "one.k" in amb_err and "two.k" in amb_err, amb_err
+        r_amb_exact = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-unwired=one.k", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb_exact.returncode == 1, (r_amb_exact.stdout, r_amb_exact.stderr)
+        assert json.loads(r_amb_exact.stdout)["orphan_kernels"] == ["two.k"], r_amb_exact.stdout
+
+        # 8c) Ordinary user functions starting with `closure` (`worker.closureCaller -> worker.closureKernel`)
+        #     MUST NOT be misclassified as same-origin lifted closures (P1-6)
+        cls_nm_p = tmp / "closure_name_origin"
+        (cls_nm_p / "src").mkdir(parents=True)
+        (cls_nm_p / "sidra.toml").write_text('name = "closure_name_origin"\nversion = "0.1.0"\n', encoding="utf-8")
+        (cls_nm_p / "src" / "worker.sdr").write_text(
+            "verified def closureKernel(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n"
+            "pub def closureCaller(x: Int): Int = closureKernel(x)\n",
+            encoding="utf-8",
+        )
+        (cls_nm_p / "src" / "main.sdr").write_text(
+            "use worker.closureCaller\ndef main(): Void = { let _ = closureCaller(6); () }\n",
+            encoding="utf-8",
+        )
+        r_cn = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=cls_nm_p)
+        assert r_cn.returncode == 0, f"worker.closureCaller -> worker.closureKernel misclassified as same-origin:\n{r_cn.stdout}\n{r_cn.stderr}"
+        assert json.loads(r_cn.stdout)["orphans"] == 0, r_cn.stdout
+
         # 9) Library mode `--allow-pub-unwired`: unified root & exemption semantics for `sample.sdr` vs `one.sdr` (R2 P1-2)
+        #    and attached private kernel in `sample.sdr` must NOT be promoted to root
         for first_mod in ("sample.sdr", "one.sdr"):
             lib_p = tmp / f"lib_{first_mod[:-4]}"
             (lib_p / "src").mkdir(parents=True)
@@ -14252,7 +14366,13 @@ def main(): Void = ()
             assert r_lib.returncode == 0, (first_mod, r_lib.stdout, r_lib.stderr)
             d_lib = json.loads(r_lib.stdout)
             assert d_lib["ok"] is True and d_lib["orphans"] == 0, (first_mod, d_lib)
-            # Adding a truly uncalled private kernel must STILL fail under `--allow-pub-unwired`
+            # Adding an attached private orphan in the entry/first module AND a detached private orphan in `api.sdr`
+            # must BOTH still fail under `--allow-pub-unwired`
+            (lib_p / "src" / first_mod).write_text(
+                "pub def hello(x: Int): Int = x\n"
+                "verified def attachedDead(x: Int): Int\n    ensures r -> r == x\n= x\n",
+                encoding="utf-8",
+            )
             (lib_p / "src" / "api.sdr").write_text(
                 "verified def priv(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n"
                 "verified def trulyDead(x: Int): Int\n    ensures r -> r == x\n= x\n"
@@ -14262,7 +14382,7 @@ def main(): Void = ()
             r_lib2 = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-pub-unwired", "--json", "--solver", z3_bin, "."], cwd=lib_p)
             assert r_lib2.returncode == 1, (first_mod, r_lib2.stdout, r_lib2.stderr)
             d_lib2 = json.loads(r_lib2.stdout)
-            assert [n.rsplit(".", 1)[-1] for n in d_lib2["orphan_kernels"]] == ["trulyDead"], (first_mod, d_lib2)
+            assert {n.rsplit(".", 1)[-1] for n in d_lib2["orphan_kernels"]} == {"attachedDead", "trulyDead"}, (first_mod, d_lib2)
 
         # 10) 26-layer diamond shared ADT performance regression (must finish in < 500ms, R2 P1-4)
         diamond_lines = []

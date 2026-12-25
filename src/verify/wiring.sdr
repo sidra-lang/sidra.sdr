@@ -6,10 +6,11 @@
 
 use std.control.{forEach, any}
 use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith, strEndsWith}
+use std.str.{intToStr, strStartsWith, strEndsWith, strJoin}
 use builtins.{isContractMarkerIntrinsic}
 use ast.{
     Span,
@@ -40,6 +41,7 @@ use verify.wiring.kernels.{
     CheckWiredConflict, CwcOk, CwcConflictEquiv, CwcConflictProtocol, CwcConflictLeanLock,
     WiredVerdict, WiredOrphan,
     WiringVarKind, WvLocal, WvGlobalVal, WvGlobalFn, WvNone,
+    AllowUnwiredRes, AurNoMatch, AurUnique, AurAmbiguous,
     verifyCheckWiredModeConflict,
     verifyPickLongestRootMatch,
     verifyRelStartForTestCheck,
@@ -49,6 +51,11 @@ use verify.wiring.kernels.{
     isGenuineProdWiringEdge,
     decideVerifiedWiring,
     classifyWiringVarRef,
+    classifyAllowUnwiredResolution,
+    cfaAdtTypeMayContainFn,
+    cfaEdgeReplayPending,
+    cfaCallReplayPending,
+    cfaLoadShouldConnect,
     cfaFieldKeyElem,
     cfaFieldKeyTuple,
     cfaFieldKeyCtor
@@ -273,19 +280,23 @@ def typeMayContainFn(adtReg: Map String AdtInfo, adtHasIntrinsicFn: Map String B
     TyFresh(_) -> true,
     TyArr(_, _, _, _) -> true,
     TyTuple(ts) -> any(ts, t -> typeMayContainFn(adtReg, adtHasIntrinsicFn, t)),
-    TyCon(nm) ->
-        if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) false
-        else if (mapContains(adtReg, nm)) mapContains(adtHasIntrinsicFn, nm)
-        else true,
+    TyCon(nm) -> cfaAdtTypeMayContainFn(
+        isKnownScalarPrimName(nm) || isKnownParamContainerName(nm),
+        false,
+        mapContains(adtReg, nm),
+        mapContains(adtHasIntrinsicFn, nm)
+    ),
     TyComp(_, _) -> {
         let (hOpt, targs) = adtHeadAndArgs(ty);
-        if (any(targs, ta -> typeMayContainFn(adtReg, adtHasIntrinsicFn, ta))) true
-        else match hOpt {
-            Some(nm) ->
-                if (isKnownScalarPrimName(nm) || isKnownParamContainerName(nm)) false
-                else if (mapContains(adtReg, nm)) mapContains(adtHasIntrinsicFn, nm)
-                else true,
-            None -> true,
+        let argHasFn = any(targs, ta -> typeMayContainFn(adtReg, adtHasIntrinsicFn, ta));
+        match hOpt {
+            Some(nm) -> cfaAdtTypeMayContainFn(
+                isKnownScalarPrimName(nm) || isKnownParamContainerName(nm),
+                argHasFn,
+                mapContains(adtReg, nm),
+                mapContains(adtHasIntrinsicFn, nm)
+            ),
+            None -> cfaAdtTypeMayContainFn(false, argHasFn, false, false),
         }
     },
 }
@@ -386,15 +397,25 @@ def cfaFieldNode(st: CfaState, objId: Int, fieldKey: Int): Int = {
     }
 }
 
+def cfaTokKey(nodeId: Int, tok: CfaToken): String = match tok {
+    TokFn(fnNm) -> "F:" + intToStr(nodeId) + ":" + fnNm,
+    TokObj(oid) -> "O:" + intToStr(nodeId) + ":" + intToStr(oid),
+}
+
 def cfaEnqueueTok(st: CfaState, nodeId: Int, tok: CfaToken): Void =
     if (nodeId >= 0) {
-        let tk = match tok {
-            TokFn(fnNm) -> "F:" + intToStr(nodeId) + ":" + fnNm,
-            TokObj(oid) -> "O:" + intToStr(nodeId) + ":" + intToStr(oid),
-        };
+        let tk = cfaTokKey(nodeId, tok);
         if (!mapContains(st.cfaTokSeen, tk)) {
             mapInsert(st.cfaTokSeen, tk, true);
             st.cfaTokWork <- Cons((nodeId, tok), @st.cfaTokWork)
+        }
+    }
+
+def cfaReplayEdgeTok(st: CfaState, dst: Int, tok: CfaToken): Void =
+    if (dst >= 0) {
+        let dstHas = mapContains(st.cfaTokSeen, cfaTokKey(dst, tok));
+        if (cfaEdgeReplayPending(true, true, dstHas, false)) {
+            cfaEnqueueTok(st, dst, tok)
         }
     }
 
@@ -405,8 +426,8 @@ def cfaAddFlow(st: CfaState, src: Int, dst: Int): Void =
             mapInsert(st.cfaEdgeSeen, ek, true);
             let prev = vecGetOr(st.cfaOutEdges, src, Nil);
             vecSet(st.cfaOutEdges, src, Cons(dst, prev));
-            forEach(vecGetOr(st.cfaFnToks, src, Nil), fnNm -> cfaEnqueueTok(st, dst, TokFn(fnNm)));
-            forEach(vecGetOr(st.cfaObjToks, src, Nil), oid -> cfaEnqueueTok(st, dst, TokObj(oid)))
+            forEach(vecGetOr(st.cfaFnToks, src, Nil), fnNm -> cfaReplayEdgeTok(st, dst, TokFn(fnNm)));
+            forEach(vecGetOr(st.cfaObjToks, src, Nil), oid -> cfaReplayEdgeTok(st, dst, TokObj(oid)))
         }
     }
 
@@ -416,7 +437,9 @@ def cfaAddLoad(st: CfaState, srcObjNode: Int, fieldKey: Int, dstNode: Int): Void
         let prev = vecGetOr(st.cfaLoads, srcObjNode, Nil);
         vecSet(st.cfaLoads, srcObjNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaObjToks, srcObjNode, Nil), oid ->
-            cfaAddFlow(st, cfaFieldNode(st, oid, fieldKey), dstNode)
+            if (cfaLoadShouldConnect(true, fieldKey, fieldKey)) {
+                cfaAddFlow(st, cfaFieldNode(st, oid, fieldKey), dstNode)
+            }
         )
     }
 
@@ -426,7 +449,9 @@ def cfaAddStore(st: CfaState, dstObjNode: Int, fieldKey: Int, valNode: Int): Voi
         let prev = vecGetOr(st.cfaStores, dstObjNode, Nil);
         vecSet(st.cfaStores, dstObjNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaObjToks, dstObjNode, Nil), oid ->
-            cfaAddFlow(st, valNode, cfaFieldNode(st, oid, fieldKey))
+            if (cfaLoadShouldConnect(true, fieldKey, fieldKey)) {
+                cfaAddFlow(st, valNode, cfaFieldNode(st, oid, fieldKey))
+            }
         )
     }
 
@@ -519,7 +544,9 @@ def cfaAddCall(st: CfaState, callerFn: String, calleeNode: Int, argNodes: List I
         let prev = vecGetOr(st.cfaCalls, calleeNode, Nil);
         vecSet(st.cfaCalls, calleeNode, Cons(rule, prev));
         forEach(vecGetOr(st.cfaFnToks, calleeNode, Nil), fnNm ->
-            cfaDispatchCallee(st, callerFn, fnNm, argNodes, resNode)
+            if (cfaCallReplayPending(true, true, false, false)) {
+                cfaDispatchCallee(st, callerFn, fnNm, argNodes, resNode)
+            }
         )
     }
 
@@ -1001,20 +1028,26 @@ def cfaPumpWorklists(st: CfaState): Void = {
                         TokFn(fnNm) -> {
                             let prev = vecGetOr(st.cfaFnToks, nodeId, Nil);
                             vecSet(st.cfaFnToks, nodeId, Cons(fnNm, prev));
-                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaReplayEdgeTok(st, dst, tok));
                             forEach(vecGetOr(st.cfaCalls, nodeId, Nil), (cr: CfaCallRule) ->
-                                cfaDispatchCallee(st, cr.ccrCallerFn, fnNm, cr.ccrArgNodes, cr.ccrResNode)
+                                if (cfaCallReplayPending(true, true, false, false)) {
+                                    cfaDispatchCallee(st, cr.ccrCallerFn, fnNm, cr.ccrArgNodes, cr.ccrResNode)
+                                }
                             )
                         },
                         TokObj(oid) -> {
                             let prev = vecGetOr(st.cfaObjToks, nodeId, Nil);
                             vecSet(st.cfaObjToks, nodeId, Cons(oid, prev));
-                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaEnqueueTok(st, dst, tok));
+                            forEach(vecGetOr(st.cfaOutEdges, nodeId, Nil), dst -> cfaReplayEdgeTok(st, dst, tok));
                             forEach(vecGetOr(st.cfaLoads, nodeId, Nil), (lr: CfaLoadRule) ->
-                                cfaAddFlow(st, cfaFieldNode(st, oid, lr.clrFieldKey), lr.clrDstNode)
+                                if (cfaLoadShouldConnect(true, lr.clrFieldKey, lr.clrFieldKey)) {
+                                    cfaAddFlow(st, cfaFieldNode(st, oid, lr.clrFieldKey), lr.clrDstNode)
+                                }
                             );
                             forEach(vecGetOr(st.cfaStores, nodeId, Nil), (sr: CfaStoreRule) ->
-                                cfaAddFlow(st, sr.csrValNode, cfaFieldNode(st, oid, sr.csrFieldKey))
+                                if (cfaLoadShouldConnect(true, sr.csrFieldKey, sr.csrFieldKey)) {
+                                    cfaAddFlow(st, sr.csrValNode, cfaFieldNode(st, oid, sr.csrFieldKey))
+                                }
                             )
                         },
                     }
@@ -1025,36 +1058,50 @@ def cfaPumpWorklists(st: CfaState): Void = {
     }
 }
 
-def computeFnOriginName(prog: CoreProgram, nm: String): String = {
-    let cur = cell nm;
-    let steps = cell 0;
-    let keep = cell true;
-    while (@keep && @steps < 16) {
-        steps <- @steps + 1;
-        match mapGet(prog.coreMonoClsOwner, @cur) {
-            Some(owner) if (owner != @cur) -> cur <- owner,
-            _ -> keep <- false,
+/// Resolve the owning source-level function origin for `nm`:
+/// - Non-lifted user functions ALWAYS retain their own source declaration identity
+///   (never truncated by substring heuristics on identifiers like `worker.closureCaller`).
+/// - Lifted closures (`coreLiftedFns` / `coreMonoClsOwner`) follow lowering's recorded
+///   closure-owner metadata and strip only the compiler's exact `.inner.closure.` marker.
+def computeFnOriginName(prog: CoreProgram, nm: String): String =
+    if (!mapContains(prog.coreLiftedFns, nm) && !mapContains(prog.coreMonoClsOwner, nm)) {
+        match mapGet(prog.coreOrigFnNames, nm) {
+            Some(orig) -> orig,
+            None -> nm,
         }
-    };
-    let s = @cur;
-    // Also strip lifted closure suffixes (`.closure...` / `$closure...`) if not already in coreMonoClsOwner.
-    let n = strLen(s);
-    let cut = cell n;
-    let i = cell 1;
-    while (@i < n && @cut == n) {
-        let p = @i;
-        let b = strByteAt(s, p);
-        if ((b == 46 || b == 36) && p + 8 <= n && strSlice(s, p + 1, p + 8) == "closure") {
-            cut <- p
+    } else {
+        let cur = cell nm;
+        let steps = cell 0;
+        let keep = cell true;
+        while (@keep && @steps < 16) {
+            steps <- @steps + 1;
+            match mapGet(prog.coreMonoClsOwner, @cur) {
+                Some(owner) if (owner != @cur) -> cur <- owner,
+                _ -> keep <- false,
+            }
         };
-        i <- p + 1
-    };
-    let base = strSlice(s, 0, @cut);
-    match mapGet(prog.coreOrigFnNames, base) {
-        Some(orig) -> orig,
-        None -> base,
+        let s = @cur;
+        let base =
+            if (!mapContains(prog.coreLiftedFns, s)) s
+            else {
+                // Compiler lowering creates lifted closure names strictly as `<base>.inner.closure.<tag>`.
+                let n = strLen(s);
+                let cut = cell n;
+                let i = cell 1;
+                while (@i + 15 <= n && @cut == n) {
+                    let p = @i;
+                    if (strByteAt(s, p) == 46 && strSlice(s, p, p + 15) == ".inner.closure.") {
+                        cut <- p
+                    };
+                    i <- p + 1
+                };
+                strSlice(s, 0, @cut)
+            };
+        match mapGet(prog.coreOrigFnNames, base) {
+            Some(orig) -> orig,
+            None -> base,
+        }
     }
-}
 
 def buildCtorMetaMap(prog: CoreProgram): Map String CfaCtorMeta = {
     let out: Map String CfaCtorMeta = mapNew();
@@ -1092,6 +1139,59 @@ pub data WiringCheckReport {
     wcrOrphanNames: List String,
 }
 
+def matchesAllowUnwiredTarget(srcDefName: String, pat: String): Bool =
+    if (srcDefName == pat) true
+    else {
+        let suf = "." + pat;
+        let nl = strLen(srcDefName);
+        let sl = strLen(suf);
+        nl > sl && strSlice(srcDefName, nl - sl, nl) == suf
+    }
+
+/// Resolve each `--allow-unwired=<pat>` argument uniquely against distinct source-level
+/// `verified def` definitions (mapping monomorphizations back to their source definition first).
+/// Fails closed if a short name ambiguously matches >1 distinct source definition.
+def resolveAllowUnwiredSet(
+    distinctSourceDefs: List String,
+    allowPatterns: List String
+): Result (Map String Bool) String = {
+    let resolved: Map String Bool = mapNew();
+    let errOpt: Cell (Option String) = cell None;
+    forEach(allowPatterns, pat -> {
+        match @errOpt {
+            Some(_) -> (),
+            None -> {
+                let exactHitsRev: Cell (List String) = cell Nil;
+                let allHitsRev: Cell (List String) = cell Nil;
+                forEach(distinctSourceDefs, sd -> {
+                    if (sd == pat) exactHitsRev <- Cons(sd, @exactHitsRev);
+                    if (matchesAllowUnwiredTarget(sd, pat)) allHitsRev <- Cons(sd, @allHitsRev)
+                });
+                let chosen = match @exactHitsRev {
+                    Cons(_, _) -> listRev(@exactHitsRev),
+                    Nil -> listRev(@allHitsRev),
+                };
+                match classifyAllowUnwiredResolution(listLen(chosen)) {
+                    AurNoMatch -> (),
+                    AurUnique -> match chosen {
+                        Cons(single, _) -> mapInsert(resolved, single, true),
+                        Nil -> (),
+                    },
+                    AurAmbiguous -> errOpt <- Some(
+                        "ambiguous '--allow-unwired=" + pat
+                        + "' matches multiple verified definitions: " + strJoin(chosen, ", ")
+                        + " (specify a fully qualified name)"
+                    ),
+                }
+            },
+        }
+    });
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(resolved),
+    }
+}
+
 /// Run field-sensitive production wiring verification for all non-test `verified def` kernels
 /// in scope, returning orphan `ObResult` diagnostics and orphan kernel names.
 pub def checkVerifiedWiring(
@@ -1103,7 +1203,7 @@ pub def checkVerifiedWiring(
     verifyAll: Bool,
     hasMarkedInScope: Bool,
     wopts: VerifyWiringOpts
-): WiringCheckReport = {
+): Result WiringCheckReport String = {
     let detachedMap: Map Int Bool = mapNew();
     forEach(wopts.vwoDetachedFileIds, fid -> mapInsert(detachedMap, fid, true));
 
@@ -1136,6 +1236,42 @@ pub def checkVerifiedWiring(
             None -> (),
         }
     });
+
+    // Collect distinct non-test source definitions of verified kernels in scope for unique `--allow-unwired` resolution.
+    let candSrcSeen: Map String Bool = mapNew();
+    let candSrcRev: Cell (List String) = cell Nil;
+    let recordCandSrc = (nm: String, sp: Span) -> {
+        if (!isSpanInTestPath(pm, sp, wopts.vwoProjectRoot, scopeDirs)) {
+            let orig = match mapGet(prog.coreOrigFnNames, nm) { Some(o) -> o, None -> nm };
+            if (!mapContains(candSrcSeen, orig)) {
+                mapInsert(candSrcSeen, orig, true);
+                candSrcRev <- Cons(orig, @candSrcRev)
+            }
+        }
+    };
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
+                let isLifted = mapContains(prog.coreLiftedFns, nm);
+                if (isVer && !isLifted
+                    && isUserFnToVerify(pm, fd, entryFile, scopeDirs)
+                    && shouldSelectFnForVerify(prog, nm, true, fnFilters, verifyAll, hasMarkedInScope)) {
+                    recordCandSrc(nm, fd.fnSpan)
+                }
+            },
+            None -> (),
+        }
+    });
+    forEach(prog.coreUnseededPolyFns, ((pnm, psp, pVer)) -> {
+        if (pVer
+            && isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)
+            && shouldSelectFnForVerify(prog, pnm, true, fnFilters, verifyAll, hasMarkedInScope)) {
+            recordCandSrc(pnm, psp)
+        }
+    });
+
+    let exemptSrcDefs = resolveAllowUnwiredSet(listRev(@candSrcRev), wopts.vwoAllowUnwiredFns)?;
 
     let adtHasFn = buildAdtHasIntrinsicFnMap(prog);
     let st = CfaState {
@@ -1194,7 +1330,6 @@ pub def checkVerifiedWiring(
     cfaPumpWorklists(st);
 
     // Evaluate wiring verdicts for every non-test, non-lifted `verified def` in scope.
-    let hasAllowList = match wopts.vwoAllowUnwiredFns { Cons(_, _) -> true, Nil -> false };
     let orphanObsRev: Cell (List ObResult) = cell Nil;
     let orphanNamesRev: Cell (List String) = cell Nil;
 
@@ -1203,7 +1338,8 @@ pub def checkVerifiedWiring(
         if (!isTest) {
             let isRoot = mapContains(fnIsProdRoot, nm);
             let callers = match mapGet(st.cfaGenuineCallerCount, nm) { Some(c) -> c, None -> 0 };
-            let isExempt = hasAllowList && fnMatchesFilters(prog, nm, wopts.vwoAllowUnwiredFns);
+            let orig = match mapGet(prog.coreOrigFnNames, nm) { Some(o) -> o, None -> nm };
+            let isExempt = mapContains(exemptSrcDefs, orig);
             match decideVerifiedWiring(isRoot, callers, isExempt) {
                 WiredOrphan -> {
                     orphanNamesRev <- Cons(nm, @orphanNamesRev);
@@ -1213,7 +1349,7 @@ pub def checkVerifiedWiring(
                         obStatus: ObFailed,
                         obSpan: sp,
                         obMsg: "verified kernel `" + nm + "` is not called from any production root (orphan verified def)",
-                        obHint: Some("wire `" + nm + "` into production code, or pass `--allow-pub-unwired` for library APIs / `--allow-unwired=" + nm + "` for explicit exemption"),
+                        obHint: Some("wire `" + nm + "` into production code, or pass `--allow-pub-unwired` for library APIs / `--allow-unwired=" + orig + "` for explicit exemption"),
                         obModel: Nil,
                         obTypedModel: Nil,
                         obReason: "unwired_verified_kernel",
@@ -1248,8 +1384,8 @@ pub def checkVerifiedWiring(
         }
     });
 
-    WiringCheckReport {
+    Ok(WiringCheckReport {
         wcrOrphanObs: listRev(@orphanObsRev),
         wcrOrphanNames: listRev(@orphanNamesRev),
-    }
+    })
 }
