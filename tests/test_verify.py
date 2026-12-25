@@ -998,190 +998,224 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
 def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
-        # D1: Production verified kernels in-place inside host compiler modules + `--fn` filter
+        # D1: Whole-repo automatic `verified def` discovery & production wiring (`--check-wired`)
+        # Zero manual whitelist: every `verified def` in `src/` and `tools/ir_stack_verify/` is
+        # automatically discovered, Z3-proved, and checked for genuine production callers.
         # ------------------------------------------------------------------
-        host_kernel_specs = [
-            (
-                repo_root / "src" / "diag.sdr",
-                ["clampOffset", "clampSpanEnd", "hexDigitUpperByte", "hexNibbleVal"],
-            ),
-            (
-                repo_root / "src" / "codegen.sdr",
-                ["alignUp8", "alignUp16", "bitmapWordIdx", "bitmapBitMask"],
-            ),
-            (
-                repo_root / "src" / "codegen" / "wasmgc.sdr",
-                [
-                    "uleb32Next", "uleb32Byte", "uleb32Len",
-                    "sleb32Done", "sleb32Next", "sleb32Byte", "sleb32Len",
-                    "sleb64Done", "sleb64Next", "sleb64Byte", "sleb64Len",
-                    "wgcShouldFoldSetGet", "wgcRemapLocalIdx", "wgcDeltaAfterPatch",
-                    "wgcLocalGroupSlot", "wgcMatchArmEmitsBlock", "wgcMatchArmDepthDelta",
-                    "wgcMatchArmTrmcLoopDepth", "wgcCanReleaseLocalSlot", "wgcCanEmitBrOnCastFail",
-                    "wgcEnumNeedsTagCheck", "wgcCanReorderHotFns",
-                    "wgcIsGcHeapRefKind", "wgcEraseValKind", "wgcNeedsRefCastNull", "wgcNeedsArrayLenCast",
-                    "wgcAdtLayoutKind", "wgcStructNeedsSubHeader", "wgcCanEmitBrOnCastFailErased",
-                    "wgcBrOnCastFailSrcHeapTy", "wgcShouldHoistParamNarrow", "wgcSelectLetLocalKind",
-                    "wgcCanAliasMatchScrutVar", "wgcDedupBucketEligible", "wgcCanMergeIsomorphicFns",
-                ],
-            ),
-            (
-                repo_root / "src" / "codegen" / "dedup.sdr",
-                ["dedupCanScanBucket", "dedupShouldInsertBucket"],
-            ),
-            (
-                repo_root / "src" / "codegen" / "js.sdr",
-                [
-                    "jsIsIdentStartByte", "jsIsIdentPartByte",
-                    "jsNeedsSepBetween", "jsShortIdentLen", "jsShortIdentChar",
-                    "jsShouldDedup", "jsCanDedupFn", "jsShouldMinifyIdents",
-                    "jsCanRenameIdent", "jsCanUseShortName",
-                ],
-            ),
-            (
-                repo_root / "src" / "codegen" / "shared.sdr",
-                ["nonNativeShouldInline", "nonNativeUsesCompactOpt"],
-            ),
-            (
-                repo_root / "src" / "infer.sdr",
-                ["checkExhaustiveMatchArm"],
-            ),
-            (
-                repo_root / "src" / "infer" / "concepts" / "derive.sdr",
-                ["deriveEqUseDirectMatch", "deriveEqIsConstTrue", "deriveEqNeedsWildArm"],
-            ),
-            (
-                repo_root / "src" / "core.sdr",
-                [
-                    "coFreshNextId", "coFreshBatchEnd", "coFlatTotalArity",
-                    "coSpecSlotStepArity", "coAnfInFloatPrefix", "coPatSeqStatus", "coInlineBudgetAllows",
-                ],
-            ),
-            (
-                repo_root / "src" / "sym.sdr",
-                ["symIdOf", "symInvalid", "symIdIsValid", "symIdInBounds", "symNextId"],
-            ),
-            (
-                repo_root / "src" / "core" / "purity.sdr",
-                ["purityRank", "joinPurity", "purityIsTotal", "purityIsPure"],
-            ),
-            (
-                repo_root / "src" / "core" / "facts" / "env.sdr",
-                [
-                    "factIdNone", "factIdIsValid", "factIdNext",
-                    "refMinBound", "refMaxBound", "minOptMax", "maxOptMin",
-                    "joinMin", "joinMax", "clampOpt",
-                    "refCheckedAdd", "refCheckedSub",
-                    "refCalcFlags", "refNormalizeFact",
-                    "refConstFact", "refRangeFact",
-                    "refFactIsNonNeg", "refFactIsConst",
-                    "refFactProvesNonZero", "refFactProvesNotNeg1", "refFactProvesNotMin",
-                ],
-            ),
-            (
-                repo_root / "src" / "core" / "facts" / "scalar.sdr",
-                ["mulFitsSigned", "factCheckDivFacts"],
-            ),
-            (
-                repo_root / "src" / "core" / "layout.sdr",
-                [
-                    "scalarWidth", "layoutAlignUp", "simdStorageAlign",
-                    "taggedUnionWordCount", "taggedUnionStorageBytes", "taggedUnionPayloadOffset",
-                ],
-            ),
-            (
-                repo_root / "src" / "core" / "facts" / "loops.sdr",
-                [
-                    "finiteStepSubNoWrap", "finiteStepSubOffOk",
-                    "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
-                ],
-            ),
-            (
-                repo_root / "src" / "codegen" / "ir.sdr",
-                ["classifyCAbiBoundary", "containerCellFlagOffset"],
-            ),
-            (
-                repo_root / "src" / "codegen" / "intrinsics.sdr",
-                ["isAtomicOpTyAllowed", "isValidAtomicOrder", "isValidCasFailOrder"],
-            ),
-            (
-                repo_root / "src" / "verify" / "solver.sdr",
-                [
-                    "isValidBoundAdtDepth", "adtChildRemainingDepth", "boundAdtMaxRecUnfolds",
-                    "boundAdtCanUnfoldRec", "boundAdtFinalStatus",
-                    "boundAdtMayEmitLeafGuard", "boundAdtResolveChildDepth",
-                    "boundAdtShouldPruneArm", "boundAdtArmIsLive",
-                    "boundAdtReachBudgetFailClosed", "boundAdtCallDecision", "equivHelperIsProved",
-                    "calleeTrustDecision", "isBuiltinAssumeTarget", "planBvLit",
-                ],
-            ),
-            (
-                repo_root / "src" / "verify" / "auto_infer.sdr",
-                ["acceptAutoProbe"],
-            ),
-            (
-                repo_root / "src" / "verify" / "lean_bridge.sdr",
-                ["decideAxiomCheckVerdict", "leanIdentPathStep"],
-            ),
-            (
-                repo_root / "src" / "ast.sdr",
-                [
-                    "modeWellFormed", "modeLeq", "modeJoin", "modeMeet",
-                    "modeCaptureCombine", "packModeBits",
-                    "depthAllowsFlow", "depthJoin", "depthCanExitScope", "depthCrossesBarrier",
-                ],
-            ),
-            (
-                repo_root / "src" / "core" / "modes" / "kernel.sdr",
-                [
-                    "localAllocAllowsStack", "localAllocCpsReject", "localAllocCpsDowngradeToHeap",
-                    "localAllocConstStackBound", "localAllocAllowsLifetimeMarkers", "localCellLifetimeBytes",
-                    "localAllocAllowsTailCall",
-                ],
-            ),
-            (
-                repo_root / "tools" / "ir_stack_verify" / "kernel.sdr",
-                [
-                    "slotStateEq", "slotStateWellFormed", "slotBottom", "slotUninit",
-                    "slotLive", "slotEnded", "slotConflict", "slotStateRank", "saveStateRank",
-                    "alignUpLp64", "intTypeStoreBytes", "intTypeAbiAlign",
-                    "structFieldNextOffset", "arrayAllocBytes",
-                    "lifetimeStartSizeValid", "lifetimeEndSizeValid",
-                    "slotStateJoin", "saveStateJoin",
-                    "slotOnLifetimeStart", "slotOnLifetimeEnd",
-                    "slotCheckAccess", "slotCheckExit",
-                    "dynOnAlloca", "dynOnRestore",
-                    "saveOnStackSave", "saveOnStackRestore", "saveCheckExit", "saveOnOuterRestore",
-                    "mustAliasValid", "mustAliasWrite", "mustAliasJoin", "mustAliasLoad",
-                    "maxGuardEpoch", "worklistEdgeNeedsPropagate",
-                ],
-            ),
+        src_vdefs: set[tuple[str, str]] = set()
+        for sdr_p in sorted((repo_root / "src").rglob("*.sdr")):
+            if sdr_p.name in ("stdlib_bundle.sdr", "guide_bundle.sdr"):
+                continue
+            resolved_p = str(sdr_p.resolve())
+            for m in re.finditer(r"^(?:pub\s+)?verified\s+def\s+(\w+)", sdr_p.read_text(encoding="utf-8"), re.M):
+                src_vdefs.add((resolved_p, m.group(1)))
+        assert len(src_vdefs) >= 165, f"Expected >= 165 verified defs in src/, found {len(src_vdefs)}"
+
+        r_repo = run(
+            [sidra_abs, "verify", "--check-wired", "--json", "--solver", z3_bin, "."],
+            cwd=repo_root,
+        )
+        assert r_repo.returncode == 0, f"D1 whole-repo `sidra verify --check-wired .` failed:\n{r_repo.stdout}\n{r_repo.stderr}"
+        repo_json = json.loads(r_repo.stdout)
+        assert (
+            repo_json["ok"] is True
+            and repo_json["check_wired"] is True
+            and repo_json["failed"] == 0
+            and repo_json["unknown"] == 0
+            and repo_json["orphans"] == 0
+            and repo_json["orphan_kernels"] == []
+            and repo_json["functions"] >= len(src_vdefs)
+            and repo_json["proved"] >= len(src_vdefs)
+        ), f"D1 unexpected whole-repo summary: {repo_json}"
+        verified_file_fns = {
+            (str(Path(s["file"]).resolve()), s["fn"].rsplit(".", 1)[-1])
+            for s in repo_json["fn_summaries"]
+        }
+        missing_vdefs = sorted(src_vdefs - verified_file_fns)
+        assert not missing_vdefs, f"D1 whole-repo auto-discovery missed verified defs: {missing_vdefs}"
+
+        # Non-production pure spec/length helper proofs preserved from legacy D1 (zero regression on 5 helpers / 25 obligations)
+        spec_helper_batches = [
+            (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
+            (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         ]
-        total_vk_proved = 0
-        for host_path, fn_names in host_kernel_specs:
-            fn_args: list[str] = []
-            for fn_nm in fn_names:
-                fn_args.extend(["--fn", fn_nm])
-            r_vk = run([sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root), *fn_args, str(host_path)])
-            assert r_vk.returncode == 0, f"D1 {host_path.name} verify failed:\n{r_vk.stdout}\n{r_vk.stderr}"
-            vk_json = json.loads(r_vk.stdout)
-            assert vk_json["ok"] is True and vk_json["failed"] == 0 and vk_json["unknown"] == 0 and vk_json["proved"] >= len(fn_names), (
-                f"D1 unexpected {host_path.name} summary: {vk_json}"
+        spec_helper_proved = 0
+        for sh_path, sh_fns, min_obs in spec_helper_batches:
+            sh_args: list[str] = []
+            for fn_nm in sh_fns:
+                sh_args.extend(["--fn", fn_nm])
+            r_sh = run(
+                [sidra_abs, "verify", "--json", "--solver", z3_bin, *sh_args, str(sh_path)],
+                cwd=repo_root,
             )
-            total_vk_proved += vk_json["proved"]
-        assert total_vk_proved >= 40, f"D1 expected >= 40 proved kernel obligations across host modules, got {total_vk_proved}"
+            assert r_sh.returncode == 0, f"D1 spec helper batch {sh_path.name} failed:\n{r_sh.stdout}\n{r_sh.stderr}"
+            sh_json = json.loads(r_sh.stdout)
+            assert (
+                sh_json["ok"] is True
+                and sh_json["failed"] == 0
+                and sh_json["unknown"] == 0
+                and sh_json["functions"] == len(sh_fns)
+                and sh_json["proved"] >= min_obs
+            ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
+            spec_helper_proved += sh_json["proved"]
+
+        # Standalone pure-Sidra IR translation validator (`tools/ir_stack_verify.sdr` + `kernel.sdr`):
+        # automatically discovers and proves all 32 `verified def` kernels and checks 0 orphans.
+        r_tv_wired = run(
+            [
+                sidra_abs, "verify", "--check-wired", "--no-project",
+                "--src-root", str(repo_root / "tools"),
+                "--json", "--solver", z3_bin,
+                str(repo_root / "tools" / "ir_stack_verify.sdr"),
+            ],
+            cwd=repo_root,
+        )
+        assert r_tv_wired.returncode == 0, (
+            f"D1 tools/ir_stack_verify.sdr --check-wired failed:\n{r_tv_wired.stdout}\n{r_tv_wired.stderr}"
+        )
+        tv_wired_json = json.loads(r_tv_wired.stdout)
+        assert (
+            tv_wired_json["ok"] is True
+            and tv_wired_json["check_wired"] is True
+            and tv_wired_json["failed"] == 0
+            and tv_wired_json["unknown"] == 0
+            and tv_wired_json["orphans"] == 0
+            and tv_wired_json["orphan_kernels"] == []
+            and tv_wired_json["functions"] >= 34
+            and tv_wired_json["proved"] >= 32
+        ), f"D1 unexpected ir_stack_verify summary: {tv_wired_json}"
+        total_vk_proved = repo_json["proved"] + tv_wired_json["proved"] + spec_helper_proved
+
+        # `--fn` single-function filter and nonexistent `--fn` error
         r_vk_sub = run([
-            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
+            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root / "src"),
             "--fn", "clampOffset", str(repo_root / "src" / "diag.sdr"),
         ])
-        assert r_vk_sub.returncode == 0
+        assert r_vk_sub.returncode == 0, f"D1 --fn clampOffset failed:\n{r_vk_sub.stdout}\n{r_vk_sub.stderr}"
         vk_sub_json = json.loads(r_vk_sub.stdout)
         assert vk_sub_json["ok"] is True and vk_sub_json["functions"] == 1 and vk_sub_json["proved"] >= 1
         r_vk_miss = run([
-            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
+            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root / "src"),
             "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
+
+        # Contract strength mutation probes (ensure strengthened compiler kernels reject broken implementations)
+        kernel_mutants = [
+            (
+                "purity_swap_total_impure",
+                "data Purity { PureTotal, PureReadOnly, Impure } : Eq\n"
+                "verified def purityRank(p: Purity): Int\n"
+                "    ensures r -> 0 <= r && r <= 2\n"
+                "    ensures r -> (p == PureTotal ==> r == 0)\n"
+                "    ensures r -> (p == PureReadOnly ==> r == 1)\n"
+                "    ensures r -> (p == Impure ==> r == 2)\n"
+                "= match p { PureTotal -> 2, PureReadOnly -> 1, Impure -> 0 }\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "hex_digit_const_zero",
+                "verified def hexDigitUpperByte(nib: Int): Int\n"
+                "    requires 0 <= nib && nib < 16\n"
+                "    ensures r -> (48 <= r && r <= 57) || (65 <= r && r <= 70)\n"
+                "    ensures r -> (nib < 10 ==> r == 48 + nib) && (nib >= 10 ==> r == 55 + nib)\n"
+                "= 48\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "hex_nibble_const_neg1",
+                "verified def hexNibbleVal(b: Int): Int\n"
+                "    ensures r -> (48 <= b && b <= 57) ==> r == b - 48\n"
+                "    ensures r -> (65 <= b && b <= 70) ==> r == b - 55\n"
+                "    ensures r -> (97 <= b && b <= 102) ==> r == b - 87\n"
+                "    ensures r -> (!((48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102))) ==> r == -1\n"
+                "    ensures r -> r == -1 || (0 <= r && r < 16)\n"
+                "= -1\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "bitmap_mask_const_bit0",
+                "verified def bitmapBitMask(wordIdx: Int): Int64\n"
+                "    requires 0 <= wordIdx && wordIdx < 40\n"
+                "    ensures r -> r != 0 && (r & (r - 1)) == 0 && (r >>> wordIdx) == 1\n"
+                "= 1\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "uleb32_drop_payload",
+                "verified def uleb32Byte(cur: Int): Int\n"
+                "    ensures r -> 0 <= r && r <= 255\n"
+                "    ensures r -> (r & 127) == (cur & 127)\n"
+                "    ensures r -> ((r & 128) == 128) == ((cur >>> 7) != 0)\n"
+                "= if ((cur >>> 7) != 0) 128 else 0\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "sleb32_drop_payload",
+                "verified def sleb32Byte(cur: Int): Int\n"
+                "    ensures r -> 0 <= r && r <= 255\n"
+                "    ensures r -> (r & 127) == (cur & 127)\n"
+                "    ensures r -> ((r & 128) == 0) == (-64 <= cur && cur <= 63)\n"
+                "= if (-64 <= cur && cur <= 63) 0 else 128\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "prod_root_promote_attached_private",
+                "verified def isProdWiringRoot(\n"
+                "    isTestFn: Bool, isTypeInv: Bool, isLifted: Bool,\n"
+                "    isExecRoot: Bool, isPub: Bool, allowPubUnwired: Bool, isDetached: Bool\n"
+                "): Bool\n"
+                "    ensures r -> (isTestFn || isTypeInv || isLifted) ==> !r\n"
+                "    ensures r -> (!isExecRoot && !isPub) ==> !r\n"
+                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && isExecRoot && !isDetached) ==> r\n"
+                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && allowPubUnwired && isPub) ==> r\n"
+                "    ensures r -> (r && !allowPubUnwired) ==> (isExecRoot && !isDetached)\n"
+                "    ensures r -> (r && isDetached) ==> (allowPubUnwired && isPub)\n"
+                "= !isTestFn && !isTypeInv && !isLifted && ((isExecRoot && !isDetached) || (allowPubUnwired && (isPub || !isDetached)))\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "adt_type_filter_always_false",
+                "verified def cfaAdtTypeMayContainFn(\n"
+                "    isKnownPrimOrContainer: Bool, anyTypeArgMayContainFn: Bool, inAdtReg: Bool, adtHasIntrinsicFn: Bool\n"
+                "): Bool\n"
+                "    ensures r -> anyTypeArgMayContainFn ==> r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && !inAdtReg) ==> r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && adtHasIntrinsicFn) ==> r\n"
+                "    ensures r -> (isKnownPrimOrContainer && !anyTypeArgMayContainFn) ==> !r\n"
+                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && !adtHasIntrinsicFn && !anyTypeArgMayContainFn) ==> !r\n"
+                "= false\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "cfa_plan_field_edge_conflate_key0",
+                "data CfaFieldDir { CfdLoad, CfdStore } : Eq\n"
+                "data CfaFieldEdgePlan {\n"
+                "    cfpValid: Bool, cfpObjId: Int, cfpFieldKey: Int, cfpPeerNode: Int, cfpDir: CfaFieldDir,\n"
+                "} : Eq\n"
+                "verified def cfaPlanFieldEdge(\n"
+                "    objId: Int, ruleFieldKey: Int, peerNode: Int, dir: CfaFieldDir\n"
+                "): CfaFieldEdgePlan\n"
+                "    ensures r -> (objId < 0 || ruleFieldKey < 0 || peerNode < 0) ==> !r.cfpValid\n"
+                "    ensures r -> (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) ==> (\n"
+                "        r.cfpValid && r.cfpObjId == objId && r.cfpFieldKey == ruleFieldKey && r.cfpPeerNode == peerNode && r.cfpDir == dir\n"
+                "    )\n"
+                "= if (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) {\n"
+                "    CfaFieldEdgePlan { cfpValid: true, cfpObjId: objId, cfpFieldKey: 1, cfpPeerNode: peerNode, cfpDir: dir }\n"
+                "} else {\n"
+                "    CfaFieldEdgePlan { cfpValid: false, cfpObjId: -1, cfpFieldKey: -1, cfpPeerNode: -1, cfpDir: dir }\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+        ]
+        for km_name, km_src in kernel_mutants:
+            km_p = tmp / f"km_{km_name}.sdr"
+            km_p.write_text(km_src, encoding="utf-8", newline="\n")
+            r_km = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(km_p)])
+            assert r_km.returncode == 1, f"D1 kernel mutant {km_name} unexpectedly passed:\n{r_km.stdout}\n{r_km.stderr}"
+            d_km = json.loads(r_km.stdout)
+            assert d_km["ok"] is False and d_km["failed"] >= 1, (km_name, d_km)
+
         # Compiler invalidation & ordering protocol (PR #382, #375, #400 P1-3)
         proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
         assert proto_path.exists(), f"Missing {proto_path}"
@@ -1430,7 +1464,157 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 ), (mname, dm)
                 total_w5a_mutants += 1
 
-        print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across {len(host_kernel_specs) + 1} compiler/tool/runtime host modules + compiler_invalidation_protocol ({len(proto_mutants)} mutants) + stack_lifetime_tv_protocol ({len(tv_proto_mutants)} mutants) + conc_actor_lifecycle_protocol & gc_host_enter_protocol ({total_w5a_mutants} mutants), --fn filter verified")
+        # Field-sensitive 0-CFA worklist & projection isolation inductive protocols + vacuity + mutants
+        cfa_proto_specs = [
+            (
+                "wiring_cfa_protocol",
+                repo_root / "verify" / "wiring_cfa_protocol.sdr",
+                [
+                    (
+                        "cfa_drop_pending_ab_on_seed",
+                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                        "    requires !s.tokInA\n"
+                        "= {\n"
+                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: true,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: s.tokInC,\n"
+                        "        pendingAB: s.pendingAB || ep.cepShouldEnqueue,",
+                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                        "    requires !s.tokInA\n"
+                        "= {\n"
+                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: true,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: s.tokInC,\n"
+                        "        pendingAB: s.pendingAB,",
+                    ),
+                    (
+                        "cfa_drop_call_dispatch_on_drain_bc",
+                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                        "    requires s.pendingBC\n"
+                        "= {\n"
+                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: s.tokInA,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: true,\n"
+                        "        pendingAB: s.pendingAB,\n"
+                        "        pendingBC: false,\n"
+                        "        callOnC: s.callOnC,\n"
+                        "        calleeActivated: s.calleeActivated || dp.cdpActivateCallee,",
+                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                        "    requires s.pendingBC\n"
+                        "= {\n"
+                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                        "    WiringCfaState {\n"
+                        "        edgeAB: s.edgeAB,\n"
+                        "        edgeBC: s.edgeBC,\n"
+                        "        tokInA: s.tokInA,\n"
+                        "        tokInB: s.tokInB,\n"
+                        "        tokInC: true,\n"
+                        "        pendingAB: s.pendingAB,\n"
+                        "        pendingBC: false,\n"
+                        "        callOnC: s.callOnC,\n"
+                        "        calleeActivated: s.calleeActivated,",
+                    ),
+                ],
+            ),
+            (
+                "wiring_cfa_fields_protocol",
+                repo_root / "verify" / "wiring_cfa_fields_protocol.sdr",
+                [
+                    (
+                        "cfa_drop_tuple_late_load_replay",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(-1, s.tupleKey1, 20, CfdLoad);",
+                    ),
+                    (
+                        "cfa_conflate_tuple_field0_into_field1",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.tupleLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey0, 20, CfdLoad);",
+                    ),
+                    (
+                        "cfa_drop_ctor_late_load_replay",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(-1, s.ctorKey1, 21, CfdLoad);",
+                    ),
+                    (
+                        "cfa_conflate_ctor_field0_into_field1",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                        "    requires !s.ctorLoadReg\n"
+                        "= {\n"
+                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey0, 21, CfdLoad);",
+                    ),
+                ],
+            ),
+        ]
+        total_cfa_mutants = 0
+        for c_name, c_path, c_mutants in cfa_proto_specs:
+            assert c_path.exists(), f"Missing {c_path}"
+            for extra_flags, expect_vac in [
+                (["--no-vacuity"], False),
+                ([], True),
+            ]:
+                r_cfap = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--protocol", "--induction", *extra_flags,
+                    "--json", "--solver", z3_bin, str(c_path),
+                ])
+                assert r_cfap.returncode == 0, f"D1 {c_name} verify failed ({extra_flags}):\n{r_cfap.stdout}\n{r_cfap.stderr}"
+                cfap_json = json.loads(r_cfap.stdout)
+                assert cfap_json["ok"] is True and cfap_json["failed"] == 0 and cfap_json["unknown"] == 0, cfap_json
+                assert cfap_json["obligations"][0]["reason"] == "protocol_proved_inductive", cfap_json
+                assert cfap_json["vacuity_checked"] is expect_vac and cfap_json["vacuous_actions"] == [], cfap_json
+            c_base = c_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in c_mutants:
+                assert old_s in c_base, f"{c_name} mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(c_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"{c_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+                total_cfa_mutants += 1
+        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + conc.sdr + 6 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + total_w5a_mutants + total_cfa_mutants} protocol mutants + {len(kernel_mutants)} kernel-strength mutants)")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -4941,6 +5125,7 @@ def main() -> int:
             pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root),
             pool.submit(test_verify_pdd_hardening, sidra_abs, runtime_abs, repo_root, z3_bin),
+            pool.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin),
         ]
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
@@ -13789,6 +13974,612 @@ def main(): Void = ()
 
     print("PASS [verify_pdd_hardening]: exhaustive match (check/build/fmt/newline/tuple-boundary/9 negative cases), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
 
+
+def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
+    """Comprehensive tests for `sidra verify --check-wired`:
+    - Production roots (`main`, C export, C init, global init), dead helpers, self/mutual recursion
+    - Contract/assert/assume/invariant/closure-in-assert exclusion
+    - Lexical shadowing, unused function values/closures, `drop(k)`, field-sensitive tuple/record/Cell 0-CFA
+    - Higher-order calls, return-value calls, Cell-stored closures, cross-module `pub use`
+    - Directory discovery (`src/build`, `src/target`, `src/dist`, detached modules, `sidra check` zero regression)
+    - Project-relative test path classification (outer `/tests/` dir ignored; explicit `tests/spec.sdr` & `src/tests/spec.sdr` preserved)
+    - Unified library `--allow-pub-unwired` across detached pub modules & non-propagating `--allow-unwired=<name>`
+    - Mode conflicts (`--equiv`, `--protocol`, `--check-lean-lock`)
+    - 26-layer diamond shared ADT performance (< 500ms)
+    - Declaration order independence & concurrency determinism (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`)
+    """
+    with tempfile.TemporaryDirectory(prefix="sidra_check_wired_") as td:
+        tmp = Path(td)
+
+        def verify_single(name: str, src: str, extra: list[str] | None = None, env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], dict]:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src, encoding="utf-8", newline="\n")
+            cmd = [sidra, "verify", "--no-project", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, *(extra or []), str(p)]
+            r = run(cmd, env=env)
+            d = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
+            return r, d
+
+        # 1) Basic positive, orphan, dead plain helper, self-recursion, dead mutual recursion
+        r, d = verify_single("basic_wired", """
+verified def k(x: Int): Int
+    requires x >= 0 && x < 1000
+    ensures r -> r >= 1
+= x + 1
+def main(): Void = { let _ = k(0); () }
+""")
+        assert r.returncode == 0 and d["ok"] is True and d["orphans"] == 0 and d["orphan_kernels"] == [], d
+
+        r, d = verify_single("basic_orphan", """
+verified def k(x: Int): Int
+    requires x >= 0 && x < 1000
+    ensures r -> r >= 1
+= x + 1
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["ok"] is False and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
+        assert any(o["reason"] == "unwired_verified_kernel" and o["fn"] == "k" for o in d["obligations"]), d
+
+        r, d = verify_single("dead_plain_helper", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def dead(x: Int): Int = k(x)
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
+
+        r, d = verify_single("self_rec_orphan", """
+verified def s(n: Int): Int
+    requires n >= 0
+    decreases n
+    ensures r -> r >= 0
+= if (n == 0) 0 else s(n - 1)
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["s"], d
+
+        r, d = verify_single("dead_mutual_rec", """
+verified def a(n: Int): Int
+    requires n >= 0
+    decreases n
+    ensures r -> r >= 0
+= if (n == 0) 0 else b(n - 1)
+verified def b(n: Int): Int
+    requires n >= 0
+    decreases n
+    ensures r -> r >= 0
+= if (n == 0) 0 else a(n - 1)
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and d["orphans"] == 2 and set(d["orphan_kernels"]) == {"a", "b"}, d
+
+        # 2) Global initializer & C export roots
+        r, d = verify_single("global_init_root", """
+verified def k(x: Int): Int
+    ensures r -> r == x + 1
+= x + 1
+def gVal: Int = k(41)
+def main(): Void = { let _ = gVal; () }
+""")
+        assert r.returncode == 0 and d["orphans"] == 0, d
+
+        r, d = verify_single("c_export_root", """
+verified def k(x: Int): Int
+    ensures r -> r == x + 1
+= x + 1
+pub extern "my_c_entry" def cEntry(x: Int): Int = k(x)
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["orphans"] == 0, d
+
+        r, d = verify_single("c_init_root", """
+verified def k(x: Int): Int
+    ensures r -> r == x + 1
+= x + 1
+extern init def setup(): Void = { let _ = k(1); () }
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["orphans"] == 0, d
+
+        # 3) Contract / assert / assume / invariant / closure-in-assert / type-invariant exclusion
+        contract_cases = [
+            ("only_assert", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { assert(k(1) == 1) }
+"""),
+            ("only_assume", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { assume(k(1) == 1) }
+"""),
+            ("only_assert_helper", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def spec(x: Int): Bool = k(x) == x
+def main(): Void = { assert(spec(1)) }
+"""),
+            ("only_assert_closure", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { assert((() -> k(1) == 1)()) }
+"""),
+            ("only_requires", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def useReq(x: Int): Int
+    requires k(x) >= 0
+= x
+def main(): Void = { let _ = useReq(1); () }
+"""),
+            ("only_ensures", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def useEns(x: Int): Int
+    ensures r -> k(r) == x
+= x
+def main(): Void = { let _ = useEns(1); () }
+"""),
+            ("only_decreases", """
+verified def k(x: Int): Int
+    requires x >= 0
+    ensures r -> r == x
+= x
+def useDec(n: Int): Int
+    requires n >= 0
+    decreases k(n)
+= if (n == 0) 0 else useDec(n - 1)
+def main(): Void = { let _ = useDec(3); () }
+"""),
+            ("only_loop_inv", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = {
+    let i = cell 0;
+    while (@i < 3)
+        invariant k(@i) >= 0
+    { i <- @i + 1 }
+}
+"""),
+            ("only_type_inv", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+pub opaque data Pos { Pos(Int) }
+    invariant p -> match p { Pos(v) -> k(v) > 0 }
+def mkPos(): Pos = Pos(1)
+def main(): Void = { let _ = mkPos(); () }
+"""),
+        ]
+        for cname, csrc in contract_cases:
+            rc, dc = verify_single(f"contract_{cname}", csrc)
+            assert rc.returncode == 1 and dc["orphans"] == 1 and dc["orphan_kernels"] == ["k"], (cname, dc)
+
+        # 4) Lexical shadowing, unused fn values, drop(k), unused closures, and field sensitivity (R1 P1-4 + R2 P1-3)
+        shadow_and_field_neg = [
+            ("param_shadow", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def app(k: Int): Int = k
+def main(): Void = { let _ = app(1); () }
+"""),
+            ("let_shadow", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { let k = 1; let _ = k; () }
+"""),
+            ("drop_fn_val", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def dropFn(f: Int -> Int): Void = ()
+def main(): Void = dropFn(k)
+"""),
+            ("unused_let_fn", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { let f = k; () }
+"""),
+            ("unused_closure", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = { let g = () -> k(1); () }
+"""),
+            ("tuple_wrong_field", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def other(x: Int): Int = x + 1
+def main(): Void = { let (_, f) = (k, other); let _ = f(1); () }
+"""),
+            ("record_wrong_field", """
+data FnPair { FnPair { unused: Int -> Int, called: Int -> Int } }
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def other(x: Int): Int = x + 1
+def main(): Void = {
+    let p = FnPair { unused: k, called: other };
+    let _ = p.called(1);
+    ()
+}
+"""),
+            ("cell_tuple_wrong_field", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def other(x: Int): Int = x + 1
+def main(): Void = {
+    let c = cellNew((k, other));
+    let (_, f) = @c;
+    let _ = f(1);
+    ()
+}
+"""),
+        ]
+        for sname, ssrc in shadow_and_field_neg:
+            rs, ds = verify_single(f"neg_{sname}", ssrc)
+            assert rs.returncode == 1 and ds["orphans"] == 1 and ds["orphan_kernels"] == ["k"], (sname, ds)
+
+        # Positive higher-order, tuple/record selected field, return-value call, Cell-stored closure
+        hof_pos = [
+            ("hof_apply", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def apply(f: Int -> Int, x: Int): Int = f(x)
+def main(): Void = { let _ = apply(k, 1); () }
+"""),
+            ("hof_ret_call", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def pick(): Int -> Int = k
+def main(): Void = { let f = pick(); let _ = f(1); () }
+"""),
+            ("hof_cell_closure", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = {
+    let c = cellNew(x -> k(x));
+    let f = @c;
+    let _ = f(1);
+    ()
+}
+"""),
+            ("tuple_right_field", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def other(x: Int): Int = x + 1
+def main(): Void = { let (f, _) = (k, other); let _ = f(1); () }
+"""),
+            ("record_right_field", """
+data FnPair { FnPair { unused: Int -> Int, called: Int -> Int } }
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+def other(x: Int): Int = x + 1
+def main(): Void = {
+    let p = FnPair { unused: other, called: k };
+    let _ = p.called(1);
+    ()
+}
+"""),
+        ]
+        for pname, psrc in hof_pos:
+            rp, dp = verify_single(f"pos_{pname}", psrc)
+            assert rp.returncode == 0 and dp["orphans"] == 0, (pname, dp)
+
+        # 5) `--allow-unwired` does NOT propagate to private callees
+        r_ex, d_ex = verify_single(
+            "allow_unwired_no_prop",
+            """
+verified def priv(x: Int): Int
+    ensures r -> r == x
+= x
+verified def v(x: Int): Int
+    ensures r -> r == x
+= priv(x)
+def main(): Void = ()
+""",
+            ["--allow-unwired=v"],
+        )
+        assert r_ex.returncode == 1 and d_ex["orphans"] == 1 and d_ex["orphan_kernels"] == ["priv"], d_ex
+
+        # 6) Mode conflicts (`--equiv`, `--protocol`, `--check-lean-lock`)
+        p_conf = tmp / "conf.sdr"
+        p_conf.write_text(
+            "def f(x: Int): Int = x\ndef g(x: Int): Int = x\nverified def k(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for bad_flags, tok in [
+            (["--equiv", "f=g"], "--equiv"),
+            (["--protocol"], "--protocol"),
+            (["--check-lean-lock"], "--check-lean-lock"),
+        ]:
+            rcf = run([sidra, "verify", "--no-project", "--no-cache", "--check-wired", *bad_flags, str(p_conf)])
+            assert rcf.returncode != 0 and tok in (rcf.stderr + rcf.stdout), (bad_flags, rcf.stdout, rcf.stderr)
+
+        # 7) Project directory discovery: detached modules, src/build, src/target, src/dist,
+        #    project-root build/ skipped, sidra check zero regression, cross-module pub use
+        proj_disc = tmp / "proj_disc"
+        (proj_disc / "src" / "build").mkdir(parents=True)
+        (proj_disc / "src" / "target").mkdir(parents=True)
+        (proj_disc / "src" / "dist").mkdir(parents=True)
+        (proj_disc / "sidra.toml").write_text('name = "proj_disc"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_disc / "src" / "mod_a.sdr").write_text(
+            "pub verified def sharedK(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "mod_b.sdr").write_text(
+            "pub use mod_a.sharedK\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "main.sdr").write_text(
+            "use mod_b.sharedK\ndef main(): Void = { let _ = sharedK(1); () }\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "detached.sdr").write_text(
+            "pub verified def detachedOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "build" / "inside.sdr").write_text(
+            "pub verified def buildOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "target" / "inside.sdr").write_text(
+            "pub verified def targetOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (proj_disc / "src" / "dist" / "inside.sdr").write_text(
+            "pub verified def distOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        r_pd = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=proj_disc)
+        assert r_pd.returncode == 1, (r_pd.stdout, r_pd.stderr)
+        d_pd = json.loads(r_pd.stdout)
+        pd_orphans = {n.rsplit(".", 1)[-1] for n in d_pd["orphan_kernels"]}
+        assert pd_orphans == {"detachedOrphan", "buildOrphan", "targetOrphan", "distOrphan"}, d_pd
+
+        # `sidra check` regression: library with type error inside `src/build/inside.sdr` MUST still fail `sidra check`!
+        proj_chk = tmp / "proj_chk_build"
+        (proj_chk / "src" / "build").mkdir(parents=True)
+        (proj_chk / "sidra.toml").write_text('name = "proj_chk_build"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_chk / "src" / "one.sdr").write_text("pub def ok(x: Int): Int = x\n", encoding="utf-8")
+        (proj_chk / "src" / "build" / "inside.sdr").write_text('pub def bad(): Int = "oops"\n', encoding="utf-8")
+        r_chk = run([sidra, "check", "--no-cache"], cwd=proj_chk)
+        assert r_chk.returncode != 0, f"`sidra check` regressed and skipped src/build/inside.sdr:\n{r_chk.stdout}\n{r_chk.stderr}"
+
+        # Flat project (`src_dir = "."`): top-level `build/` at project root IS skipped as build output,
+        # while nested `pkgmod/build/inside.sdr` inside source tree is STILL discovered.
+        proj_flat = tmp / "proj_flat_root"
+        (proj_flat / "build").mkdir(parents=True)
+        (proj_flat / "sidra.toml").write_text('name = "proj_flat"\nversion = "0.1.0"\nsrc_dir = "."\n', encoding="utf-8")
+        (proj_flat / "main.sdr").write_text(
+            "verified def k(x: Int): Int\n    ensures r -> r == x\n= x\n"
+            "def main(): Void = { let _ = k(1); () }\n",
+            encoding="utf-8",
+        )
+        (proj_flat / "build" / "generated_orphan.sdr").write_text(
+            "pub verified def genOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        r_flat = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=proj_flat)
+        assert r_flat.returncode == 0, (r_flat.stdout, r_flat.stderr)
+        d_flat = json.loads(r_flat.stdout)
+        assert d_flat["ok"] is True and d_flat["orphans"] == 0, d_flat
+
+        # 8) Outer `/tests/` directory MUST NOT hide orphans; explicit `tests/spec.sdr` & `src/tests/spec.sdr` MUST NOT false-positive
+        for parent_name in ("tests", "production"):
+            pkg_p = tmp / parent_name / "pkg"
+            (pkg_p / "src" / "tests").mkdir(parents=True)
+            (pkg_p / "tests").mkdir(parents=True)
+            (pkg_p / "sidra.toml").write_text('name = "pkg"\nversion = "0.1.0"\n', encoding="utf-8")
+            (pkg_p / "src" / "lib.sdr").write_text(
+                "pub verified def prodOrphan(x: Int): Int\n    ensures r -> r == x\n= x\n",
+                encoding="utf-8",
+            )
+            (pkg_p / "src" / "tests" / "spec.sdr").write_text(
+                "verified def inSrcTests(x: Int): Int\n    ensures r -> r == x\n= x\n",
+                encoding="utf-8",
+            )
+            (pkg_p / "tests" / "spec.sdr").write_text(
+                "use pkg.lib.prodOrphan\n"
+                "verified def inTests(x: Int): Int\n    ensures r -> r == x\n= x\n"
+                "def main(): Void = { let _ = prodOrphan(1); () }\n",
+                encoding="utf-8",
+            )
+            # 4-way paired entry consistency: `.`, `src`, `tests`, `tests/spec.sdr`, and `src/tests/spec.sdr`
+            # (both `.` and `src` catch `prodOrphan` even under outer `tests/pkg/` and ignore `src/tests/spec.sdr`;
+            #  both `tests` directory AND `tests/spec.sdr` preserve project ownership & `use pkg.lib.prodOrphan` -> 0 orphans!)
+            for rel_prod in (".", "src"):
+                r_dir = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, rel_prod], cwd=pkg_p)
+                assert r_dir.returncode == 1, (parent_name, rel_prod, r_dir.stdout, r_dir.stderr)
+                d_dir = json.loads(r_dir.stdout)
+                assert [n.rsplit(".", 1)[-1] for n in d_dir["orphan_kernels"]] == ["prodOrphan"], (parent_name, rel_prod, d_dir)
+            for rel_tf in ("tests", "tests/spec.sdr", "src/tests", "src/tests/spec.sdr"):
+                r_tf = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, rel_tf], cwd=pkg_p)
+                assert r_tf.returncode == 0, (parent_name, rel_tf, r_tf.stdout, r_tf.stderr)
+                d_tf = json.loads(r_tf.stdout)
+                assert d_tf["ok"] is True and d_tf["orphans"] == 0, (parent_name, rel_tf, d_tf)
+
+        # 8b) Ambiguous short-name `--allow-unwired=k` fails closed listing candidates; exact name exempts only itself (P1-3)
+        amb_p = tmp / "allow_ambig"
+        (amb_p / "src").mkdir(parents=True)
+        (amb_p / "sidra.toml").write_text('name = "allow_ambig"\nversion = "0.1.0"\n', encoding="utf-8")
+        (amb_p / "src" / "one.sdr").write_text(
+            "pub verified def k(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (amb_p / "src" / "two.sdr").write_text(
+            "pub verified def k(x: Int): Int\n    ensures r -> r == x\n= x\n",
+            encoding="utf-8",
+        )
+        (amb_p / "src" / "main.sdr").write_text("def main(): Void = ()\n", encoding="utf-8")
+        r_amb0 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb0.returncode == 1 and set(json.loads(r_amb0.stdout)["orphan_kernels"]) == {"one.k", "two.k"}, r_amb0.stdout
+        r_amb_short = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-unwired=k", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb_short.returncode != 0, f"Ambiguous short --allow-unwired=k must fail closed:\n{r_amb_short.stdout}\n{r_amb_short.stderr}"
+        amb_err = r_amb_short.stderr + r_amb_short.stdout
+        assert "ambiguous" in amb_err and "one.k" in amb_err and "two.k" in amb_err, amb_err
+        r_amb_exact = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-unwired=one.k", "--json", "--solver", z3_bin, "."], cwd=amb_p)
+        assert r_amb_exact.returncode == 1, (r_amb_exact.stdout, r_amb_exact.stderr)
+        assert json.loads(r_amb_exact.stdout)["orphan_kernels"] == ["two.k"], r_amb_exact.stdout
+
+        # 8c) Ordinary user functions starting with `closure` (`worker.closureCaller -> worker.closureKernel`)
+        #     MUST NOT be misclassified as same-origin lifted closures (P1-6)
+        cls_nm_p = tmp / "closure_name_origin"
+        (cls_nm_p / "src").mkdir(parents=True)
+        (cls_nm_p / "sidra.toml").write_text('name = "closure_name_origin"\nversion = "0.1.0"\n', encoding="utf-8")
+        (cls_nm_p / "src" / "worker.sdr").write_text(
+            "verified def closureKernel(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n"
+            "pub def closureCaller(x: Int): Int = closureKernel(x)\n",
+            encoding="utf-8",
+        )
+        (cls_nm_p / "src" / "main.sdr").write_text(
+            "use worker.closureCaller\ndef main(): Void = { let _ = closureCaller(6); () }\n",
+            encoding="utf-8",
+        )
+        r_cn = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "."], cwd=cls_nm_p)
+        assert r_cn.returncode == 0, f"worker.closureCaller -> worker.closureKernel misclassified as same-origin:\n{r_cn.stdout}\n{r_cn.stderr}"
+        assert json.loads(r_cn.stdout)["orphans"] == 0, r_cn.stdout
+
+        # 8d) External production directory `tools/` containing `tools/main.sdr` preserves `$root.main` entry identity
+        #     AND project package graph (`use pkg.lib.helper`), while still scanning unimported sibling modules (R2 P1-1)
+        tools_p = tmp / "ext_tools_proj"
+        (tools_p / "src").mkdir(parents=True)
+        (tools_p / "tools").mkdir(parents=True)
+        (tools_p / "sidra.toml").write_text('name = "ext_tools_proj"\nversion = "0.1.0"\n', encoding="utf-8")
+        (tools_p / "src" / "lib.sdr").write_text(
+            "pub def helper(x: Int): Int = x + 1\n",
+            encoding="utf-8",
+        )
+        (tools_p / "tools" / "main.sdr").write_text(
+            "use ext_tools_proj.lib.helper\n"
+            "verified def toolK(x: Int): Int\n"
+            "    ensures r -> r == x + 1\n"
+            "= x + 1\n"
+            "def main(): Void = { let _ = helper(toolK(1)); () }\n",
+            encoding="utf-8",
+        )
+        for tools_arg in ("tools", "tools/main.sdr"):
+            r_tl = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, tools_arg], cwd=tools_p)
+            assert r_tl.returncode == 0, (tools_arg, r_tl.stdout, r_tl.stderr)
+            d_tl = json.loads(r_tl.stdout)
+            assert d_tl["ok"] is True and d_tl["orphans"] == 0 and d_tl["functions"] == 1, (tools_arg, d_tl)
+        # Adding an unimported sibling `tools/unused.sdr` with an orphan kernel must be caught by `tools`
+        # while `tools/main.sdr`'s own `toolK` stays wired via `$root.main`!
+        (tools_p / "tools" / "unused.sdr").write_text(
+            "pub verified def toolOrphan(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= x\n",
+            encoding="utf-8",
+        )
+        r_tl_dir2 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "tools"], cwd=tools_p)
+        assert r_tl_dir2.returncode == 1, (r_tl_dir2.stdout, r_tl_dir2.stderr)
+        d_tl_dir2 = json.loads(r_tl_dir2.stdout)
+        assert [n.rsplit(".", 1)[-1] for n in d_tl_dir2["orphan_kernels"]] == ["toolOrphan"], d_tl_dir2
+        r_tl_file2 = run([sidra, "verify", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, "tools/main.sdr"], cwd=tools_p)
+        assert r_tl_file2.returncode == 0 and json.loads(r_tl_file2.stdout)["orphans"] == 0, r_tl_file2.stdout
+
+        # 9) Library mode `--allow-pub-unwired`: unified root & exemption semantics for `sample.sdr` vs `one.sdr` (R2 P1-2)
+        #    and attached private kernel in `sample.sdr` must NOT be promoted to root
+        for first_mod in ("sample.sdr", "one.sdr"):
+            lib_p = tmp / f"lib_{first_mod[:-4]}"
+            (lib_p / "src").mkdir(parents=True)
+            (lib_p / "sidra.toml").write_text('name = "sample"\nversion = "0.1.0"\n', encoding="utf-8")
+            (lib_p / "src" / first_mod).write_text("pub def hello(x: Int): Int = x\n", encoding="utf-8")
+            (lib_p / "src" / "api.sdr").write_text(
+                "verified def priv(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n"
+                "pub verified def applyApi(x: Int): Int\n    ensures r -> r == x + 1\n= priv(x)\n",
+                encoding="utf-8",
+            )
+            r_lib = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-pub-unwired", "--json", "--solver", z3_bin, "."], cwd=lib_p)
+            assert r_lib.returncode == 0, (first_mod, r_lib.stdout, r_lib.stderr)
+            d_lib = json.loads(r_lib.stdout)
+            assert d_lib["ok"] is True and d_lib["orphans"] == 0, (first_mod, d_lib)
+            # Adding an attached private orphan in the entry/first module AND a detached private orphan in `api.sdr`
+            # must BOTH still fail under `--allow-pub-unwired`
+            (lib_p / "src" / first_mod).write_text(
+                "pub def hello(x: Int): Int = x\n"
+                "verified def attachedDead(x: Int): Int\n    ensures r -> r == x\n= x\n",
+                encoding="utf-8",
+            )
+            (lib_p / "src" / "api.sdr").write_text(
+                "verified def priv(x: Int): Int\n    ensures r -> r == x + 1\n= x + 1\n"
+                "verified def trulyDead(x: Int): Int\n    ensures r -> r == x\n= x\n"
+                "pub verified def applyApi(x: Int): Int\n    ensures r -> r == x + 1\n= priv(x)\n",
+                encoding="utf-8",
+            )
+            r_lib2 = run([sidra, "verify", "--no-cache", "--check-wired", "--allow-pub-unwired", "--json", "--solver", z3_bin, "."], cwd=lib_p)
+            assert r_lib2.returncode == 1, (first_mod, r_lib2.stdout, r_lib2.stderr)
+            d_lib2 = json.loads(r_lib2.stdout)
+            assert {n.rsplit(".", 1)[-1] for n in d_lib2["orphan_kernels"]} == {"attachedDead", "trulyDead"}, (first_mod, d_lib2)
+
+        # 10) 26-layer diamond shared ADT performance regression (must finish in < 500ms, R2 P1-4)
+        diamond_lines = []
+        for lvl in range(26):
+            diamond_lines.append(f"data L{lvl} {{ L{lvl}A(L{lvl + 1}), L{lvl}B(L{lvl + 1}), L{lvl}Leaf }}")
+        diamond_lines.append("data L26 { L26Leaf }")
+        diamond_lines.append(
+            "verified def inc(x: Int): Int\n"
+            "    ensures r -> r == x + 1\n"
+            "= x + 1\n"
+            "def main(): Void = {\n"
+            "    let _ = L0Leaf;\n"
+            "    let _ = inc(1);\n"
+            "    ()\n"
+            "}\n"
+        )
+        p_dia = tmp / "diamond26.sdr"
+        p_dia.write_text("\n".join(diamond_lines), encoding="utf-8", newline="\n")
+        t0 = time.monotonic()
+        r_dia = run([sidra, "verify", "--no-project", "--no-cache", "--check-wired", "--json", "--solver", z3_bin, str(p_dia)])
+        dt_ms = (time.monotonic() - t0) * 1000.0
+        assert r_dia.returncode == 0, (r_dia.stdout, r_dia.stderr)
+        d_dia = json.loads(r_dia.stdout)
+        assert d_dia["ok"] is True and d_dia["orphans"] == 0, d_dia
+        assert dt_ms < 500.0, f"26-layer diamond ADT --check-wired took {dt_ms:.1f}ms (expected < 500ms)"
+
+        # 11) Declaration-order independence & concurrency determinism (SIDRA_JOBS=1 vs 4)
+        order_a = """
+verified def k1(x: Int): Int
+    ensures r -> r == x + 1
+= x + 1
+verified def k2(x: Int): Int
+    ensures r -> r == x + 2
+= x + 2
+def main(): Void = { let _ = k1(1); () }
+"""
+        order_b = """
+def main(): Void = { let _ = k1(1); () }
+verified def k2(x: Int): Int
+    ensures r -> r == x + 2
+= x + 2
+verified def k1(x: Int): Int
+    ensures r -> r == x + 1
+= x + 1
+"""
+        ra, da = verify_single("ord_a", order_a, env={**os.environ, "SIDRA_JOBS": "1"})
+        rb, db = verify_single("ord_b", order_b, env={**os.environ, "SIDRA_JOBS": "4"})
+        assert ra.returncode == 1 and rb.returncode == 1
+        assert da["orphan_kernels"] == ["k2"] and db["orphan_kernels"] == ["k2"], (da, db)
+
+    print(f"PASS [verify_check_wired]: roots, contracts, shadowing, field-sensitive tuple/record/Cell 0-CFA, discovery, test paths, library --allow-pub-unwired, conflicts, 26-layer diamond ({dt_ms:.0f}ms < 500ms), order/concurrency invariants verified")
 
 
 if __name__ == "__main__":
