@@ -1630,7 +1630,7 @@ __attribute__((cold, noinline))
 #endif
 void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose)
 {
-    char buf[768];
+    char buf[1024];
     uint64_t stw_h = (v[2] + 5000ULL) / 10000ULL;
     uint64_t max_h = (v[3] + 5000ULL) / 10000ULL;
     uint64_t live_h = ((v[4] >> 20) * 100ULL) + (((v[4] & 1048575ULL) * 100ULL + 524288ULL) >> 20);
@@ -1650,6 +1650,7 @@ void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose)
     );
     if (n > 0) {
         size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
         (void)sdr_sys_fd_write(2, buf, len);
     }
     if (!verbose) return;
@@ -1705,6 +1706,7 @@ void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose)
     );
     if (n > 0) {
         size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
         (void)sdr_sys_fd_write(2, buf, len);
     }
 }

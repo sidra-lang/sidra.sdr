@@ -31,7 +31,7 @@ ENTRY               := src/sidra.sdr
 PREFIX              ?= $(HOME)/.sidra
 XCODE_DEV           ?= /Applications/Xcode.app/Contents/Developer
 IOS_CFLAGS          ?= -O2 -Wall -Wextra -Iruntime/include
-IOS_CFLAGS_COLD     ?= -Oz -Wall -Wextra -Iruntime/include
+IOS_CFLAGS_COLD      = $(filter-out -O0 -O1 -O2 -O3 -Os -Ofast -Oz,$(IOS_CFLAGS)) -Oz
 
 ifeq ($(OS),Windows_NT)
   HOST_OS      := windows
@@ -77,7 +77,7 @@ META_OS := $(if $(filter darwin,$(HOST_OS)),macos,$(HOST_OS))
 LLVM_NM := $(shell for c in llvm-nm llvm-nm-20 llvm-nm-19 llvm-nm-18; do if command -v $$c >/dev/null 2>&1; then echo $$c; break; fi; done)
 
 CFLAGS ?= $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wall -Wextra -Iruntime/include
-CFLAGS_COLD ?= $(HOST_TARGET) $(HOST_SECTION_FLAGS) -Oz -Wall -Wextra -Iruntime/include
+CFLAGS_COLD = $(filter-out -O0 -O1 -O2 -O3 -Os -Ofast -Oz,$(CFLAGS)) -Oz
 STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 
