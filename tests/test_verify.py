@@ -1908,6 +1908,20 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "    PatTuple(_) -> false,",
                 ["--bound-adt", "3", "--fn", "patBindsTarget"],
             ),
+            (
+                "nextVacuityDepth_jump_to_max",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+                "  else maxDepth",
+                ["--fn", "nextVacuityDepth"],
+            ),
+            (
+                "nextVacuityDepth_drop_overflow_guard",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+                "  else curDepth * 2",
+                ["--fn", "nextVacuityDepth"],
+            ),
         ]
         for mname, mpath, old_s, new_s, mflags in w2a_mutants:
             msrc = mpath.read_text(encoding="utf-8")

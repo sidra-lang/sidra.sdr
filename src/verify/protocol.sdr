@@ -60,7 +60,7 @@ use verify.solver.{
     pruneObligationSmtEx, parseSmtModelTyped, flushPendingObligations
 }
 use verify.solver.session.{selectSolver, proofEntry, hasProof, publishProof}
-use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
+use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve, solveCheckOnly}
 use verify.analysis.{
     isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
     guardImplies, equateCompositeUnderGuard, projectCompositeField,
@@ -2451,33 +2451,79 @@ def buildActionReachFormula(bmc: BmcRun, targetActIdx: Int): String = {
     disjList(listRev(@disjRev))
 }
 
+/// Next step bound for progressive vacuity deepening: starts at 1 from 0,
+/// doubles `curDepth` without overflow, and clamps to `maxDepth`.
+pub verified def nextVacuityDepth(curDepth: Int, maxDepth: Int): Int
+    requires curDepth >= 0 && maxDepth >= 0 && curDepth < maxDepth
+    ensures r -> r > curDepth && r <= maxDepth
+        && (curDepth == 0 ==> r == 1)
+        && (curDepth > 0 ==> (r == maxDepth || r - curDepth == curDepth))
+        && (curDepth > 0 && curDepth <= maxDepth / 2 ==> r - curDepth == curDepth)
+= if (curDepth == 0) 1
+  else if (curDepth > maxDepth / 2) maxDepth
+  else curDepth * 2
+
 def checkActionVacuityOnBmc(
     ctx: VerifyCtx,
     bmc: BmcRun,
     actions: List (String, FnSpec),
     targetIdxs: List Int
-): (List Int, List Int, Option String) = {
-    let vacIdxsRev = cell Nil;
-    let unkIdxsRev = cell Nil;
-    let errOpt = cell None;
-    let st = bmc.brSt;
-    forEach(targetIdxs, actIdx -> {
-        match @errOpt {
-            Some(_) -> (),
-            None -> {
-                let reach = buildActionReachFormula(bmc, actIdx);
-                // `queryBmcEx(..., false)` disables UF-binding pruning on SAT vacuity checks.
-                match queryBmcEx(ctx, st.stDecls, st.stPath, st.stUserVars, smtNot(reach), true, false) {
-                    Err(e) -> errOpt <- Some(e),
-                    Ok((_, InvocationError(e))) -> errOpt <- Some(e),
-                    Ok((_, Sat(_))) -> (),
-                    Ok((_, Unsat)) -> vacIdxsRev <- Cons(actIdx, @vacIdxsRev),
-                    Ok((_, Unknown)) -> unkIdxsRev <- Cons(actIdx, @unkIdxsRev),
-                }
+): (List Int, List Int, Option String) = match targetIdxs {
+    Nil -> (Nil, Nil, None),
+    _ -> {
+        let st = bmc.brSt;
+        let declsFwd = listRev(st.stDecls);
+        let pathFwd = listRev(st.stPath);
+        let cachedUnsat: Map Int Bool = mapNew();
+        let entryMap = mapNew();
+        let pendingRev = cell Nil;
+        forEach(targetIdxs, actIdx -> {
+            let reach = buildActionReachFormula(bmc, actIdx);
+            // `pruneObligationSmtEx(..., false)` disables UF-binding pruning on SAT vacuity checks.
+            let (logic, body, extra) = pruneObligationSmtEx(declsFwd, pathFwd, smtNot(reach), st.stUserVars, false);
+            let bin = selectSolver(ctx.vcSolver, logic);
+            let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
+            if (hasProof(entry)) {
+                mapInsert(cachedUnsat, actIdx, true)
+            } else {
+                mapInsert(entryMap, actIdx, entry);
+                pendingRev <- Cons(Query { index: actIdx, logic: logic, bin: bin, body: body, modelDecls: extra }, @pendingRev)
+            }
+        });
+        let pending = listRev(@pendingRev);
+        let solverRes = match pending {
+            Nil -> Ok(mapNew()),
+            _ -> solveCheckOnly(pending, ctx.vcTimeoutMs),
+        };
+        match solverRes {
+            Err(e) -> (Nil, Nil, Some(e)),
+            Ok(results) -> {
+                let vacIdxsRev = cell Nil;
+                let unkIdxsRev = cell Nil;
+                let errOpt = cell None;
+                forEach(targetIdxs, actIdx -> match @errOpt {
+                    Some(_) -> (),
+                    None ->
+                        if (mapContains(cachedUnsat, actIdx)) {
+                            vacIdxsRev <- Cons(actIdx, @vacIdxsRev)
+                        } else match mapGet(results, actIdx) {
+                            Some(InvocationError(e)) -> errOpt <- Some(e),
+                            Some(Sat(_)) -> (),
+                            Some(Unsat) -> {
+                                match mapGet(entryMap, actIdx) {
+                                    Some(entry) -> publishProof(entry),
+                                    None -> (),
+                                };
+                                vacIdxsRev <- Cons(actIdx, @vacIdxsRev)
+                            },
+                            Some(Unknown) -> unkIdxsRev <- Cons(actIdx, @unkIdxsRev),
+                            None -> errOpt <- Some("missing SMT solver result for protocol check"),
+                        },
+                });
+                (listRev(@vacIdxsRev), listRev(@unkIdxsRev), @errOpt)
             },
         }
-    });
-    (listRev(@vacIdxsRev), listRev(@unkIdxsRev), @errOpt)
+    },
 }
 
 def actionNamesForIdxs(actions: List (String, FnSpec), idxs: List Int): List String = {
@@ -2511,37 +2557,40 @@ def runVacuityCheck(
     evalBody: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
     evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
 ): (VacuityOutcome, Int) = {
-    let (vac1, unk1, err1) = checkActionVacuityOnBmc(ctx, baseBmc, actions, allActionIdxs(actions));
-    match err1 {
-        Some(e) -> (VacErr(e), baseBmc.brSteps),
-        None -> {
-            let needRetry = listAppend(vac1, unk1);
-            match needRetry {
-                Nil -> (VacAllReachable, baseBmc.brSteps),
-                _ if (escalateSteps > baseBmc.brSteps) -> {
-                    match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, escalateSteps, evalBody, evalGuard) {
-                        Err(e) -> (VacErr(e), escalateSteps),
-                        Ok(deepBmc) -> {
-                            let (vac2, unk2, err2) = checkActionVacuityOnBmc(ctx, deepBmc, actions, needRetry);
-                            match err2 {
-                                Some(e) -> (VacErr(e), escalateSteps),
-                                None -> match vac2 {
-                                    Cons(_, _) -> (VacFound(actionNamesForIdxs(actions, vac2)), escalateSteps),
-                                    Nil -> match unk2 {
-                                        Cons(_, _) -> (VacUnknown(strJoin(actionNamesForIdxs(actions, unk2), ", ")), escalateSteps),
-                                        Nil -> (VacAllReachable, escalateSteps),
-                                    },
-                                },
-                            }
-                        },
-                    }
-                },
-                _ -> match vac1 {
-                    Cons(_, _) -> (VacFound(actionNamesForIdxs(actions, vac1)), baseBmc.brSteps),
-                    Nil -> (VacUnknown(strJoin(actionNamesForIdxs(actions, unk1), ", ")), baseBmc.brSteps),
-                },
-            }
-        },
+    let curBmc = cell baseBmc;
+    let curDepth = cell baseBmc.brSteps;
+    let remaining = cell allActionIdxs(actions);
+    let done = cell None;
+    while (match @done { None -> true, Some(_) -> false }) {
+        let (vac, unk, errOpt) = checkActionVacuityOnBmc(ctx, @curBmc, actions, @remaining);
+        match errOpt {
+            Some(e) -> done <- Some((VacErr(e), @curDepth)),
+            None -> {
+                let needRetry = listAppend(vac, unk);
+                match needRetry {
+                    Nil -> done <- Some((VacAllReachable, @curDepth)),
+                    _ if (@curDepth >= 0 && escalateSteps >= 0 && @curDepth < escalateSteps) -> {
+                        let nextD = nextVacuityDepth(@curDepth, escalateSteps);
+                        match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, nextD, evalBody, evalGuard) {
+                            Err(e) -> done <- Some((VacErr(e), nextD)),
+                            Ok(deepBmc) -> {
+                                curBmc <- deepBmc;
+                                curDepth <- nextD;
+                                remaining <- needRetry
+                            },
+                        }
+                    },
+                    _ -> match vac {
+                        Cons(_, _) -> done <- Some((VacFound(actionNamesForIdxs(actions, vac)), @curDepth)),
+                        Nil -> done <- Some((VacUnknown(strJoin(actionNamesForIdxs(actions, unk), ", ")), @curDepth)),
+                    },
+                }
+            },
+        }
+    };
+    match @done {
+        Some(res) -> res,
+        None -> (VacErr("internal error: vacuity check exited without outcome"), @curDepth),
     }
 }
 
