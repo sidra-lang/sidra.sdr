@@ -932,8 +932,10 @@ def gInitFn: Int -> Int = {
 
 def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
 
-def selfRecSum(n: Int): Int = {
-    let rec = (k: Int) -> if (k <= 0) 0 else k + rec(k - 1);
+def selfRecPass(f: Int -> Int, n: Int): Int = if (n <= 0) 0 else f(n)
+
+def selfRecValueCapture(n: Int, base: Int): Int = {
+    let rec = (k: Int) -> if (k <= 0) base else k + selfRecPass(rec, k - 1);
     rec(n)
 }
 
@@ -948,15 +950,59 @@ def directSingleUseCls(n: Int): Int = {
     f(7)
 }
 
+def bumpWide(x: Int): Int = x + 1
+
+def wideUlebBoundary(n: Int): Int = {
+    // Force >128 live locals across ULEB128 1-byte -> 2-byte boundary with interleaved calls.
+    let a0 = bumpWide(n); let a1 = bumpWide(a0); let a2 = bumpWide(a1); let a3 = bumpWide(a2);
+    let a4 = bumpWide(a3); let a5 = bumpWide(a4); let a6 = bumpWide(a5); let a7 = bumpWide(a6);
+    let a8 = bumpWide(a7); let a9 = bumpWide(a8); let a10 = bumpWide(a9); let a11 = bumpWide(a10);
+    let a12 = bumpWide(a11); let a13 = bumpWide(a12); let a14 = bumpWide(a13); let a15 = bumpWide(a14);
+    let a16 = bumpWide(a15); let a17 = bumpWide(a16); let a18 = bumpWide(a17); let a19 = bumpWide(a18);
+    let a20 = bumpWide(a19); let a21 = bumpWide(a20); let a22 = bumpWide(a21); let a23 = bumpWide(a22);
+    let a24 = bumpWide(a23); let a25 = bumpWide(a24); let a26 = bumpWide(a25); let a27 = bumpWide(a26);
+    let a28 = bumpWide(a27); let a29 = bumpWide(a28); let a30 = bumpWide(a29); let a31 = bumpWide(a30);
+    let b0 = a0 + a1; let b1 = a2 + a3; let b2 = a4 + a5; let b3 = a6 + a7;
+    let b4 = a8 + a9; let b5 = a10 + a11; let b6 = a12 + a13; let b7 = a14 + a15;
+    let b8 = a16 + a17; let b9 = a18 + a19; let b10 = a20 + a21; let b11 = a22 + a23;
+    let b12 = a24 + a25; let b13 = a26 + a27; let b14 = a28 + a29; let b15 = a30 + a31;
+    let c0 = bumpWide(b0); let c1 = bumpWide(b1); let c2 = bumpWide(b2); let c3 = bumpWide(b3);
+    let c4 = bumpWide(b4); let c5 = bumpWide(b5); let c6 = bumpWide(b6); let c7 = bumpWide(b7);
+    let c8 = bumpWide(b8); let c9 = bumpWide(b9); let c10 = bumpWide(b10); let c11 = bumpWide(b11);
+    let c12 = bumpWide(b12); let c13 = bumpWide(b13); let c14 = bumpWide(b14); let c15 = bumpWide(b15);
+    let d0 = bumpWide(c0); let d1 = bumpWide(c1); let d2 = bumpWide(c2); let d3 = bumpWide(c3);
+    let d4 = bumpWide(c4); let d5 = bumpWide(c5); let d6 = bumpWide(c6); let d7 = bumpWide(c7);
+    let d8 = bumpWide(c8); let d9 = bumpWide(c9); let d10 = bumpWide(c10); let d11 = bumpWide(c11);
+    let d12 = bumpWide(c12); let d13 = bumpWide(c13); let d14 = bumpWide(c14); let d15 = bumpWide(c15);
+    let e0 = bumpWide(d0); let e1 = bumpWide(d1); let e2 = bumpWide(d2); let e3 = bumpWide(d3);
+    let e4 = bumpWide(d4); let e5 = bumpWide(d5); let e6 = bumpWide(d6); let e7 = bumpWide(d7);
+    let e8 = bumpWide(d8); let e9 = bumpWide(d9); let e10 = bumpWide(d10); let e11 = bumpWide(d11);
+    let e12 = bumpWide(d12); let e13 = bumpWide(d13); let e14 = bumpWide(d14); let e15 = bumpWide(d15);
+    let f0 = bumpWide(e0); let f1 = bumpWide(e1); let f2 = bumpWide(e2); let f3 = bumpWide(e3);
+    let f4 = bumpWide(e4); let f5 = bumpWide(e5); let f6 = bumpWide(e6); let f7 = bumpWide(e7);
+    let f8 = bumpWide(e8); let f9 = bumpWide(e9); let f10 = bumpWide(e10); let f11 = bumpWide(e11);
+    let f12 = bumpWide(e12); let f13 = bumpWide(e13); let f14 = bumpWide(e14); let f15 = bumpWide(e15);
+    let g0 = bumpWide(f0); let g1 = bumpWide(f1); let g2 = bumpWide(f2); let g3 = bumpWide(f3);
+    let g4 = bumpWide(f4); let g5 = bumpWide(f5); let g6 = bumpWide(f6); let g7 = bumpWide(f7);
+    let g8 = bumpWide(f8); let g9 = bumpWide(f9); let g10 = bumpWide(f10); let g11 = bumpWide(f11);
+    let g12 = bumpWide(f12); let g13 = bumpWide(f13); let g14 = bumpWide(f14); let g15 = bumpWide(f15);
+    let h0 = bumpWide(g0); let h1 = bumpWide(g1); let h2 = bumpWide(g2); let h3 = bumpWide(g3);
+    let h4 = bumpWide(g4); let h5 = bumpWide(g5); let h6 = bumpWide(g6); let h7 = bumpWide(g7);
+    let h8 = bumpWide(g8); let h9 = bumpWide(g9); let h10 = bumpWide(g10); let h11 = bumpWide(g11);
+    let h12 = bumpWide(g12); let h13 = bumpWide(g13); let h14 = bumpWide(g14); let h15 = bumpWide(g15);
+    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15 + h0 + h15) % 97
+}
+
 pub extern "wave4_run" def wave4Run(n: Int): Int = {
     let side = { gCounter <- @gCounter + 1; 42 };
     let addK = singleFvClosure(n);
     let r1 = applyTwice(addK, 3);
-    let r2 = selfRecSum(n);
+    let r2 = selfRecValueCapture(n, 2);
     let r3 = matchAliasSum(Triple { a: 1, b: 2, c: 3 });
     let r4 = gInitFn(n);
     let r5 = directSingleUseCls(n);
-    r1 + r2 + r3 + r4 + r5 + @gCounter
+    let r6 = wideUlebBoundary(n);
+    r1 + r2 + r3 + r4 + r5 + r6 + @gCounter
 }
 
 def main(): Void = ()
@@ -987,29 +1033,74 @@ def skip_vt(b, p):
     t = b[p]; p += 1
     if t in (0x63, 0x64): _, p = sleb(b, p)
     return p
+def skip_st(b, p):
+    if b[p] in (0x78, 0x77): return p + 1
+    return skip_vt(b, p)
 def skip_bt(b, pos):
     t = b[pos]
     if t in (0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x6c, 0x6e): return pos + 1
     if t in (0x63, 0x64): _, pos = sleb(b, pos + 1); return pos
     _, pos = sleb(b, pos); return pos
-p = 8; code = b""
+def parse_type_def(b, p):
+    if b[p] in (0x4f, 0x50):
+        p += 1; ns, p = uleb(b, p)
+        for _ in range(ns): _, p = uleb(b, p)
+    tag = b[p]; p += 1
+    if tag == 0x60:
+        np, p = uleb(b, p)
+        for _ in range(np): p = skip_vt(b, p)
+        nr, p = uleb(b, p)
+        for _ in range(nr): p = skip_vt(b, p)
+        return np, p
+    elif tag == 0x5f:
+        nf, p = uleb(b, p)
+        for _ in range(nf): p = skip_st(b, p); p += 1
+        return -1, p
+    elif tag == 0x5e:
+        p = skip_st(b, p); p += 1
+        return -1, p
+    raise AssertionError(f"unexpected type tag {tag:#x}")
+
+p = 8; secs = {}
 while p < len(buf):
     sid = buf[p]; p += 1; sz, p = uleb(buf, p)
-    if sid == 10: code = buf[p:p+sz]; break
-    p += sz
-q = 0; nf, q = uleb(code, q)
+    secs[sid] = buf[p:p+sz]; p += sz
+
+# Parse function param counts from Type (1) + Function (3) sections so param slots are excluded.
+type_params = []
+if 1 in secs:
+    ts = secs[1]; q = 0; ng, q = uleb(ts, q)
+    for _ in range(ng):
+        if ts[q] == 0x4e:
+            q += 1; nc, q = uleb(ts, q)
+            for _ in range(nc): np, q = parse_type_def(ts, q); type_params.append(np)
+        else:
+            np, q = parse_type_def(ts, q); type_params.append(np)
+fn_tidxs = []
+if 3 in secs:
+    fs = secs[3]; q = 0; nf, q = uleb(fs, q)
+    for _ in range(nf): ti, q = uleb(fs, q); fn_tidxs.append(ti)
+
+code = secs[10]; q = 0; nf, q = uleb(code, q)
+assert nf == len(fn_tidxs)
 dead_tees = 0
-for _ in range(nf):
+dead_sets = 0
+max_extra_locals = 0
+struct_sets_in_non_cell = 0
+for fi in range(nf):
+    nparams = type_params[fn_tidxs[fi]]
     fsz, q = uleb(code, q); end = q + fsz
-    nl, q = uleb(code, q)
-    for _ in range(nl): _, q = uleb(code, q); q = skip_vt(code, q)
-    gets = {}; tees = {}
+    nl, q = uleb(code, q); extra_cnt = 0
+    for _ in range(nl): c, q = uleb(code, q); extra_cnt += c; q = skip_vt(code, q)
+    if extra_cnt > max_extra_locals: max_extra_locals = extra_cnt
+    gets = {}; sets = {}; tees = {}
     while q < end:
         op = code[q]; q += 1
         if op in (0x02, 0x03, 0x04): q = skip_bt(code, q)
         elif op == 0x20: idx, q = uleb(code, q); gets[idx] = gets.get(idx, 0) + 1
+        elif op == 0x21: idx, q = uleb(code, q); sets[idx] = sets.get(idx, 0) + 1
         elif op == 0x22: idx, q = uleb(code, q); tees[idx] = tees.get(idx, 0) + 1
-        elif op in (0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x21, 0x23, 0x24, 0xd2): _, q = uleb(code, q)
+        elif op in (0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x23, 0x24, 0xd2): _, q = uleb(code, q)
         elif op == 0x0e:
             nt, q = uleb(code, q)
             for _ in range(nt + 1): _, q = uleb(code, q)
@@ -1027,7 +1118,9 @@ for _ in range(nf):
         elif op == 0xfb:
             sub, q = uleb(code, q)
             if sub in (0,1,6,7,11,12,13,14,16): _, q = uleb(code, q)
-            elif sub in (2,3,4,5,8,9,10,17): _, q = uleb(code, q); _, q = uleb(code, q)
+            elif sub in (2,3,4,5,8,9,10,17):
+                tidx, q = uleb(code, q); fidx, q = uleb(code, q)
+                if sub == 5 and fidx >= 1: struct_sets_in_non_cell += 1
             elif sub in (20,21,22,23): _, q = sleb(code, q)
             elif sub in (24,25): q += 1; _, q = uleb(code, q); _, q = sleb(code, q); _, q = sleb(code, q)
         elif op == 0xfc:
@@ -1040,8 +1133,13 @@ for _ in range(nf):
             elif sub in (0,1,2,3,4,5,6,7,8,9,10,11,92,93): _, q = uleb(code, q); _, q = uleb(code, q)
             elif 21 <= sub <= 34: q += 1
     for loc, cnt in tees.items():
-        if gets.get(loc, 0) == 0: dead_tees += cnt
-assert dead_tees == 0, f"expected 0 dead local.tee in Wave 4 output, got {dead_tees}"
+        if loc >= nparams and gets.get(loc, 0) == 0: dead_tees += cnt
+    for loc, cnt in sets.items():
+        if loc >= nparams and gets.get(loc, 0) == 0: dead_sets += cnt
+assert dead_tees == 0, f"expected 0 dead extra-local local.tee in Wave 4 output, got {dead_tees}"
+assert dead_sets == 0, f"expected 0 dead extra-local local.set in Wave 4 output, got {dead_sets}"
+assert struct_sets_in_non_cell >= 1, "expected >=1 self-recursive closure env struct.set back-patch at field >= 1"
+assert max_extra_locals >= 128, f"expected wideUlebBoundary to exceed 128 live locals, got {max_extra_locals}"
 PY
 W4_OUT="$(node -e '
 const fs = require("fs");
@@ -1051,10 +1149,83 @@ const { pathToFileURL } = require("url");
   if (!WebAssembly.validate(bytes)) { console.error("INVALID WAVE4 WASM"); process.exit(1); }
   const mod = await import(pathToFileURL(process.argv[2]).href);
   const inst = await mod.instantiate(bytes);
-  // n=4: r1=(3+4+4)=11, r2=10, r3=1+4+9=14, r4=4+10=14, r5=7+4=11, gCounter=10+5+1=16 -> sum=76
+  // n=4: r1=11, r2=4+3+2+1+2=12, r3=14, r4=14, r5=11, r6=wideUlebBoundary(4), gCounter=16
   console.log(String(inst.exports.wave4_run(4n)));
 })();
 ' "$TMP_DIR/wave4_locals.wasm" "$TMP_DIR/wave4_locals.mjs")"
-assert_eq "wave4_locals_and_zero_dead_tee" "76" "$W4_OUT"
+cat > "$TMP_DIR/wave4_nat.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.{intToStr}
+data Triple { a: Int, b: Int, c: Int }
+def gCounter: Cell Int = cell 0
+def gInitFn: Int -> Int = {
+    let base = { gCounter <- @gCounter + 10; @gCounter };
+    let unused = { gCounter <- @gCounter + 5; 999 };
+    (x: Int) -> x + base
+}
+def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
+def selfRecPass(f: Int -> Int, n: Int): Int = if (n <= 0) 0 else f(n)
+def selfRecValueCapture(n: Int, base: Int): Int = {
+    let rec = (k: Int) -> if (k <= 0) base else k + selfRecPass(rec, k - 1);
+    rec(n)
+}
+def singleFvClosure(k: Int): Int -> Int = (x: Int) -> x + k
+def matchAliasSum(t: Triple): Int = match t { Triple { a: x, b: y, c: z } -> x + y * 2 + z * 3 }
+def directSingleUseCls(n: Int): Int = { let f = if (n > 0) ((x: Int) -> x + n) else ((x: Int) -> x * 2); f(7) }
+def bumpWide(x: Int): Int = x + 1
+def wideUlebBoundary(n: Int): Int = {
+    let a0 = bumpWide(n); let a1 = bumpWide(a0); let a2 = bumpWide(a1); let a3 = bumpWide(a2);
+    let a4 = bumpWide(a3); let a5 = bumpWide(a4); let a6 = bumpWide(a5); let a7 = bumpWide(a6);
+    let a8 = bumpWide(a7); let a9 = bumpWide(a8); let a10 = bumpWide(a9); let a11 = bumpWide(a10);
+    let a12 = bumpWide(a11); let a13 = bumpWide(a12); let a14 = bumpWide(a13); let a15 = bumpWide(a14);
+    let a16 = bumpWide(a15); let a17 = bumpWide(a16); let a18 = bumpWide(a17); let a19 = bumpWide(a18);
+    let a20 = bumpWide(a19); let a21 = bumpWide(a20); let a22 = bumpWide(a21); let a23 = bumpWide(a22);
+    let a24 = bumpWide(a23); let a25 = bumpWide(a24); let a26 = bumpWide(a25); let a27 = bumpWide(a26);
+    let a28 = bumpWide(a27); let a29 = bumpWide(a28); let a30 = bumpWide(a29); let a31 = bumpWide(a30);
+    let b0 = a0 + a1; let b1 = a2 + a3; let b2 = a4 + a5; let b3 = a6 + a7;
+    let b4 = a8 + a9; let b5 = a10 + a11; let b6 = a12 + a13; let b7 = a14 + a15;
+    let b8 = a16 + a17; let b9 = a18 + a19; let b10 = a20 + a21; let b11 = a22 + a23;
+    let b12 = a24 + a25; let b13 = a26 + a27; let b14 = a28 + a29; let b15 = a30 + a31;
+    let c0 = bumpWide(b0); let c1 = bumpWide(b1); let c2 = bumpWide(b2); let c3 = bumpWide(b3);
+    let c4 = bumpWide(b4); let c5 = bumpWide(b5); let c6 = bumpWide(b6); let c7 = bumpWide(b7);
+    let c8 = bumpWide(b8); let c9 = bumpWide(b9); let c10 = bumpWide(b10); let c11 = bumpWide(b11);
+    let c12 = bumpWide(b12); let c13 = bumpWide(b13); let c14 = bumpWide(b14); let c15 = bumpWide(b15);
+    let d0 = bumpWide(c0); let d1 = bumpWide(c1); let d2 = bumpWide(c2); let d3 = bumpWide(c3);
+    let d4 = bumpWide(c4); let d5 = bumpWide(c5); let d6 = bumpWide(c6); let d7 = bumpWide(c7);
+    let d8 = bumpWide(c8); let d9 = bumpWide(c9); let d10 = bumpWide(c10); let d11 = bumpWide(c11);
+    let d12 = bumpWide(c12); let d13 = bumpWide(c13); let d14 = bumpWide(c14); let d15 = bumpWide(c15);
+    let e0 = bumpWide(d0); let e1 = bumpWide(d1); let e2 = bumpWide(d2); let e3 = bumpWide(d3);
+    let e4 = bumpWide(d4); let e5 = bumpWide(d5); let e6 = bumpWide(d6); let e7 = bumpWide(d7);
+    let e8 = bumpWide(d8); let e9 = bumpWide(d9); let e10 = bumpWide(d10); let e11 = bumpWide(d11);
+    let e12 = bumpWide(d12); let e13 = bumpWide(d13); let e14 = bumpWide(d14); let e15 = bumpWide(d15);
+    let f0 = bumpWide(e0); let f1 = bumpWide(e1); let f2 = bumpWide(e2); let f3 = bumpWide(e3);
+    let f4 = bumpWide(e4); let f5 = bumpWide(e5); let f6 = bumpWide(e6); let f7 = bumpWide(e7);
+    let f8 = bumpWide(e8); let f9 = bumpWide(e9); let f10 = bumpWide(e10); let f11 = bumpWide(e11);
+    let f12 = bumpWide(e12); let f13 = bumpWide(e13); let f14 = bumpWide(e14); let f15 = bumpWide(e15);
+    let g0 = bumpWide(f0); let g1 = bumpWide(f1); let g2 = bumpWide(f2); let g3 = bumpWide(f3);
+    let g4 = bumpWide(f4); let g5 = bumpWide(f5); let g6 = bumpWide(f6); let g7 = bumpWide(f7);
+    let g8 = bumpWide(f8); let g9 = bumpWide(f9); let g10 = bumpWide(f10); let g11 = bumpWide(f11);
+    let g12 = bumpWide(f12); let g13 = bumpWide(f13); let g14 = bumpWide(f14); let g15 = bumpWide(f15);
+    let h0 = bumpWide(g0); let h1 = bumpWide(g1); let h2 = bumpWide(g2); let h3 = bumpWide(g3);
+    let h4 = bumpWide(g4); let h5 = bumpWide(g5); let h6 = bumpWide(g6); let h7 = bumpWide(g7);
+    let h8 = bumpWide(g8); let h9 = bumpWide(g9); let h10 = bumpWide(g10); let h11 = bumpWide(g11);
+    let h12 = bumpWide(g12); let h13 = bumpWide(g13); let h14 = bumpWide(g14); let h15 = bumpWide(g15);
+    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15 + h0 + h15) % 97
+}
+def main(): Void = {
+    let side = { gCounter <- @gCounter + 1; 42 };
+    let addK = singleFvClosure(4);
+    let r1 = applyTwice(addK, 3);
+    let r2 = selfRecValueCapture(4, 2);
+    let r3 = matchAliasSum(Triple { a: 1, b: 2, c: 3 });
+    let r4 = gInitFn(4);
+    let r5 = directSingleUseCls(4);
+    let r6 = wideUlebBoundary(4);
+    printLn(intToStr(r1 + r2 + r3 + r4 + r5 + r6 + @gCounter))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/wave4_nat$EXE_EXT" "$TMP_DIR/wave4_nat.sdr"
+W4_NAT="$("$TMP_DIR/wave4_nat$EXE_EXT")"
+assert_eq "wave4_locals_and_zero_dead_tee" "$W4_NAT" "$W4_OUT"
 
 echo "All $PASS WasmGC Wave 3+4 tests passed!"
