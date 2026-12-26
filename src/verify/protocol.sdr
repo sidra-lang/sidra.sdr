@@ -2463,6 +2463,109 @@ pub verified def nextVacuityDepth(curDepth: Int, maxDepth: Int): Int
   else if (curDepth > maxDepth / 2) maxDepth
   else curDepth * 2
 
+/// Enqueue decision for one target action index in `checkActionVacuityOnBmc`.
+pub data VacEnqueueAction {
+    VeaDuplicate,
+    VeaCacheHit,
+    VeaEnqueue,
+} : Eq
+
+/// Decide routing and updated `(seen, cached, pending)` counts for one action index.
+/// Guarantees index uniqueness (`VeaDuplicate` rejects repeats without mutating counts),
+/// mutually exclusive and exhaustive cache-hit vs. pending partitioning, and `cached + pending == seen`.
+pub verified def vacPlanEnqueue(
+    seen: Int,
+    cached: Int,
+    pending: Int,
+    hasCachedProof: Bool,
+    alreadySeenIdx: Bool
+): (VacEnqueueAction, Int, Int, Int)
+    requires seen >= 0 && cached >= 0 && pending >= 0
+    requires cached + pending == seen
+    requires seen < 4611686018427387903
+    ensures r -> match r {
+        (act, newSeen, newCached, newPending) ->
+            newCached + newPending == newSeen
+            && (alreadySeenIdx ==> (act == VeaDuplicate && newSeen == seen && newCached == cached && newPending == pending))
+            && (!alreadySeenIdx && hasCachedProof ==> (act == VeaCacheHit && newSeen == seen + 1 && newCached == cached + 1 && newPending == pending))
+            && (!alreadySeenIdx && !hasCachedProof ==> (act == VeaEnqueue && newSeen == seen + 1 && newCached == cached && newPending == pending + 1))
+    }
+= if (alreadySeenIdx) (VeaDuplicate, seen, cached, pending)
+  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending)
+  else (VeaEnqueue, seen + 1, cached, pending + 1)
+
+/// Per-action classification for `checkActionVacuityOnBmc`.
+pub data VacActOutcome {
+    VaoError,
+    VaoReachable,
+    VaoVacCached,
+    VaoVacNew,
+    VaoUnknown,
+} : Eq
+
+/// Classify one action result with sticky error precedence and cache-publish gating.
+/// `resCode`: `1` = `Sat`, `2` = `Unsat`, `3` = `Unknown`, other = missing/invocation error.
+/// Returns `(outcome, shouldPublishProof, nextHasError)`.
+pub verified def vacClassifyOutcome(
+    hasErr: Bool,
+    isCachedUnsat: Bool,
+    resCode: Int
+): (VacActOutcome, Bool, Bool)
+    ensures r -> match r {
+        (out, publish, nextErr) ->
+            (hasErr ==> (out == VaoError && !publish && nextErr))
+            && (!hasErr && isCachedUnsat ==> (out == VaoVacCached && !publish && !nextErr))
+            && (publish <==> (!hasErr && !isCachedUnsat && resCode == 2))
+            && (!hasErr && !isCachedUnsat && resCode != 1 && resCode != 2 && resCode != 3 ==> (out == VaoError && nextErr))
+            && (!hasErr && !isCachedUnsat && resCode == 1 ==> (out == VaoReachable && !nextErr))
+            && (!hasErr && !isCachedUnsat && resCode == 2 ==> (out == VaoVacNew && !nextErr))
+            && (!hasErr && !isCachedUnsat && resCode == 3 ==> (out == VaoUnknown && !nextErr))
+    }
+= if (hasErr) (VaoError, false, true)
+  else if (isCachedUnsat) (VaoVacCached, false, false)
+  else if (resCode == 1) (VaoReachable, false, false)
+  else if (resCode == 2) (VaoVacNew, true, false)
+  else if (resCode == 3) (VaoUnknown, false, false)
+  else (VaoError, false, true)
+
+/// Step decision for the progressive vacuity deepening loop in `runVacuityCheck`.
+pub data VacStepDecision {
+    VsdErr,
+    VsdAllReachable,
+    VsdEscalate,
+    VsdFoundVacuous,
+    VsdUnknown,
+} : Eq
+
+/// Decide termination, retry count (always preserving both `vacCount` and `unkCount`),
+/// and reported/next depth bound strictly to the executed BMC depth `executedDepth`.
+pub verified def vacDecideNextStep(
+    hasErr: Bool,
+    vacCount: Int,
+    unkCount: Int,
+    executedDepth: Int,
+    escalateSteps: Int
+): (VacStepDecision, Int, Int)
+    requires vacCount >= 0 && unkCount >= 0
+    requires executedDepth >= 0 && escalateSteps >= 0
+    requires vacCount <= 4611686018427387903 && unkCount <= 4611686018427387903
+    ensures r -> match r {
+        (dec, retryCnt, outDepth) ->
+            (hasErr ==> (dec == VsdErr && outDepth == executedDepth && retryCnt == 0))
+            && (!hasErr && vacCount == 0 && unkCount == 0 ==> (dec == VsdAllReachable && outDepth == executedDepth && retryCnt == 0))
+            && (!hasErr && (vacCount > 0 || unkCount > 0) && executedDepth < escalateSteps
+                ==> (dec == VsdEscalate && retryCnt == vacCount + unkCount && outDepth > executedDepth && outDepth <= escalateSteps))
+            && (!hasErr && (vacCount > 0 || unkCount > 0) && executedDepth >= escalateSteps && vacCount > 0
+                ==> (dec == VsdFoundVacuous && outDepth == executedDepth && retryCnt == 0))
+            && (!hasErr && vacCount == 0 && unkCount > 0 && executedDepth >= escalateSteps
+                ==> (dec == VsdUnknown && outDepth == executedDepth && retryCnt == 0))
+    }
+= if (hasErr) (VsdErr, 0, executedDepth)
+  else if (vacCount == 0 && unkCount == 0) (VsdAllReachable, 0, executedDepth)
+  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount + unkCount, nextVacuityDepth(executedDepth, escalateSteps))
+  else if (vacCount > 0) (VsdFoundVacuous, 0, executedDepth)
+  else (VsdUnknown, 0, executedDepth)
+
 def checkActionVacuityOnBmc(
     ctx: VerifyCtx,
     bmc: BmcRun,
@@ -2474,53 +2577,97 @@ def checkActionVacuityOnBmc(
         let st = bmc.brSt;
         let declsFwd = listRev(st.stDecls);
         let pathFwd = listRev(st.stPath);
+        let seenIdxs: Map Int Bool = mapNew();
         let cachedUnsat: Map Int Bool = mapNew();
         let entryMap = mapNew();
         let pendingRev = cell Nil;
-        forEach(targetIdxs, actIdx -> {
-            let reach = buildActionReachFormula(bmc, actIdx);
-            // `pruneObligationSmtEx(..., false)` disables UF-binding pruning on SAT vacuity checks.
-            let (logic, body, extra) = pruneObligationSmtEx(declsFwd, pathFwd, smtNot(reach), st.stUserVars, false);
-            let bin = selectSolver(ctx.vcSolver, logic);
-            let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
-            if (hasProof(entry)) {
-                mapInsert(cachedUnsat, actIdx, true)
-            } else {
-                mapInsert(entryMap, actIdx, entry);
-                pendingRev <- Cons(Query { index: actIdx, logic: logic, bin: bin, body: body, modelDecls: extra }, @pendingRev)
-            }
-        });
-        let pending = listRev(@pendingRev);
-        let solverRes = match pending {
-            Nil -> Ok(mapNew()),
-            _ -> solveCheckOnly(pending, ctx.vcTimeoutMs),
-        };
-        match solverRes {
-            Err(e) -> (Nil, Nil, Some(e)),
-            Ok(results) -> {
-                let vacIdxsRev = cell Nil;
-                let unkIdxsRev = cell Nil;
-                let errOpt = cell None;
-                forEach(targetIdxs, actIdx -> match @errOpt {
-                    Some(_) -> (),
-                    None ->
-                        if (mapContains(cachedUnsat, actIdx)) {
-                            vacIdxsRev <- Cons(actIdx, @vacIdxsRev)
-                        } else match mapGet(results, actIdx) {
-                            Some(InvocationError(e)) -> errOpt <- Some(e),
-                            Some(Sat(_)) -> (),
-                            Some(Unsat) -> {
-                                match mapGet(entryMap, actIdx) {
-                                    Some(entry) -> publishProof(entry),
-                                    None -> (),
-                                };
-                                vacIdxsRev <- Cons(actIdx, @vacIdxsRev)
-                            },
-                            Some(Unknown) -> unkIdxsRev <- Cons(actIdx, @unkIdxsRev),
-                            None -> errOpt <- Some("missing SMT solver result for protocol check"),
+        let seenCnt = cell 0;
+        let cachedCnt = cell 0;
+        let pendingCnt = cell 0;
+        let enqErrOpt = cell None;
+        forEach(targetIdxs, actIdx -> match @enqErrOpt {
+            Some(_) -> (),
+            None ->
+                if (@seenCnt >= 4611686018427387903 || @cachedCnt < 0 || @pendingCnt < 0 || @cachedCnt + @pendingCnt != @seenCnt) {
+                    enqErrOpt <- Some("internal error: vacuity batch count invariant violated")
+                } else {
+                    let reach = buildActionReachFormula(bmc, actIdx);
+                    // `pruneObligationSmtEx(..., false)` disables UF-binding pruning on SAT vacuity checks.
+                    let (logic, body, extra) = pruneObligationSmtEx(declsFwd, pathFwd, smtNot(reach), st.stUserVars, false);
+                    let bin = selectSolver(ctx.vcSolver, logic);
+                    let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
+                    let (enqAct, nextSeen, nextCached, nextPending) =
+                        vacPlanEnqueue(@seenCnt, @cachedCnt, @pendingCnt, hasProof(entry), mapContains(seenIdxs, actIdx));
+                    seenCnt <- nextSeen;
+                    cachedCnt <- nextCached;
+                    pendingCnt <- nextPending;
+                    match enqAct {
+                        VeaDuplicate -> enqErrOpt <- Some("internal error: duplicate vacuity action index " + intToStr(actIdx)),
+                        VeaCacheHit -> {
+                            mapInsert(seenIdxs, actIdx, true);
+                            mapInsert(cachedUnsat, actIdx, true)
                         },
-                });
-                (listRev(@vacIdxsRev), listRev(@unkIdxsRev), @errOpt)
+                        VeaEnqueue -> {
+                            mapInsert(seenIdxs, actIdx, true);
+                            mapInsert(entryMap, actIdx, entry);
+                            pendingRev <- Cons(Query { index: actIdx, logic: logic, bin: bin, body: body, modelDecls: extra }, @pendingRev)
+                        },
+                    }
+                },
+        });
+        match @enqErrOpt {
+            Some(e) -> (Nil, Nil, Some(e)),
+            None -> {
+                let pending = listRev(@pendingRev);
+                let solverRes = match pending {
+                    Nil -> Ok(mapNew()),
+                    _ -> solveCheckOnly(pending, ctx.vcTimeoutMs),
+                };
+                match solverRes {
+                    Err(e) -> (Nil, Nil, Some(e)),
+                    Ok(results) -> {
+                        let vacIdxsRev = cell Nil;
+                        let unkIdxsRev = cell Nil;
+                        let hasErr = cell false;
+                        let errOpt = cell None;
+                        forEach(targetIdxs, actIdx -> {
+                            let isCached = mapContains(cachedUnsat, actIdx);
+                            let resOpt = if (isCached) None else mapGet(results, actIdx);
+                            let resCode = if (isCached) 0 else match resOpt {
+                                Some(Sat(_)) -> 1,
+                                Some(Unsat) -> 2,
+                                Some(Unknown) -> 3,
+                                Some(InvocationError(_)) -> 0,
+                                None -> 0,
+                            };
+                            let (outcome, shouldPublish, nextHasErr) = vacClassifyOutcome(@hasErr, isCached, resCode);
+                            hasErr <- nextHasErr;
+                            match outcome {
+                                VaoError -> match @errOpt {
+                                    Some(_) -> (),
+                                    None -> {
+                                        let msg = match resOpt {
+                                            Some(InvocationError(e)) -> e,
+                                            _ -> "missing SMT solver result for protocol check",
+                                        };
+                                        errOpt <- Some(msg)
+                                    },
+                                },
+                                VaoReachable -> (),
+                                VaoVacCached -> vacIdxsRev <- Cons(actIdx, @vacIdxsRev),
+                                VaoVacNew -> {
+                                    if (shouldPublish) match mapGet(entryMap, actIdx) {
+                                        Some(entry) -> publishProof(entry),
+                                        None -> (),
+                                    };
+                                    vacIdxsRev <- Cons(actIdx, @vacIdxsRev)
+                                },
+                                VaoUnknown -> unkIdxsRev <- Cons(actIdx, @unkIdxsRev),
+                            }
+                        });
+                        (listRev(@vacIdxsRev), listRev(@unkIdxsRev), @errOpt)
+                    },
+                }
             },
         }
     },
@@ -2558,39 +2705,45 @@ def runVacuityCheck(
     evalGuard: (VerifyCtx, SymState, TaggedTerm) -> (SymState, Option String)
 ): (VacuityOutcome, Int) = {
     let curBmc = cell baseBmc;
-    let curDepth = cell baseBmc.brSteps;
     let remaining = cell allActionIdxs(actions);
     let done = cell None;
     while (match @done { None -> true, Some(_) -> false }) {
+        let execDepth = (@curBmc).brSteps;
         let (vac, unk, errOpt) = checkActionVacuityOnBmc(ctx, @curBmc, actions, @remaining);
-        match errOpt {
-            Some(e) -> done <- Some((VacErr(e), @curDepth)),
-            None -> {
-                let needRetry = listAppend(vac, unk);
-                match needRetry {
-                    Nil -> done <- Some((VacAllReachable, @curDepth)),
-                    _ if (@curDepth >= 0 && escalateSteps >= 0 && @curDepth < escalateSteps) -> {
-                        let nextD = nextVacuityDepth(@curDepth, escalateSteps);
-                        match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, nextD, evalBody, evalGuard) {
-                            Err(e) -> done <- Some((VacErr(e), nextD)),
-                            Ok(deepBmc) -> {
-                                curBmc <- deepBmc;
-                                curDepth <- nextD;
-                                remaining <- needRetry
-                            },
-                        }
-                    },
-                    _ -> match vac {
-                        Cons(_, _) -> done <- Some((VacFound(actionNamesForIdxs(actions, vac)), @curDepth)),
-                        Nil -> done <- Some((VacUnknown(strJoin(actionNamesForIdxs(actions, unk), ", ")), @curDepth)),
-                    },
-                }
-            },
+        let vacCnt = listLen(vac);
+        let unkCnt = listLen(unk);
+        if (execDepth < 0 || escalateSteps < 0 || vacCnt < 0 || unkCnt < 0
+            || vacCnt > 4611686018427387903 || unkCnt > 4611686018427387903) {
+            done <- Some((VacErr("internal error: invalid vacuity deepening state"), execDepth))
+        } else {
+            let hasErr = match errOpt { Some(_) -> true, None -> false };
+            let (dec, retryCnt, outDepth) = vacDecideNextStep(hasErr, vacCnt, unkCnt, execDepth, escalateSteps);
+            match dec {
+                VsdErr -> {
+                    let msg = match errOpt { Some(e) -> e, None -> "internal error: missing vacuity solver error" };
+                    done <- Some((VacErr(msg), outDepth))
+                },
+                VsdAllReachable -> done <- Some((VacAllReachable, outDepth)),
+                VsdEscalate -> {
+                    let needRetry = listAppend(vac, unk);
+                    if (listLen(needRetry) != retryCnt) {
+                        done <- Some((VacErr("internal error: vacuity retry count mismatch"), execDepth))
+                    } else match buildBmcFromInit(ctx, initSpec, invSpec, actions, stateTy, outDepth, evalBody, evalGuard) {
+                        Err(e) -> done <- Some((VacErr(e), outDepth)),
+                        Ok(deepBmc) -> {
+                            curBmc <- deepBmc;
+                            remaining <- needRetry
+                        },
+                    }
+                },
+                VsdFoundVacuous -> done <- Some((VacFound(actionNamesForIdxs(actions, vac)), outDepth)),
+                VsdUnknown -> done <- Some((VacUnknown(strJoin(actionNamesForIdxs(actions, unk), ", ")), outDepth)),
+            }
         }
     };
     match @done {
         Some(res) -> res,
-        None -> (VacErr("internal error: vacuity check exited without outcome"), @curDepth),
+        None -> (VacErr("internal error: vacuity check exited without outcome"), (@curBmc).brSteps),
     }
 }
 
