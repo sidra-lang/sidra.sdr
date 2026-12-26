@@ -8,15 +8,15 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listMap, listLen, listFilter}
+use std.list.{listRev, listAppend, listMap, listLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.intToStr
 use std.control.{forEach, foldl, any, findMap}
 use ast.{
     Span,
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    ScmMono, schemeBody, typesEqual, hasAnyTypeVar, shortSymName,
-    LitInt, LitInt32, LitPendingInt, LitChar, LitStr, LitUnit, LitBool,
+    Scheme, ScmMono, schemeBody, typesEqual, hasAnyTypeVar, shortSymName,
+    LitUnit, LitBool,
     VarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, MatchArm, EffectArm, patBindsName,
     Def, ItForm, ItInstance, MethodImpl,
     Form,
@@ -25,7 +25,8 @@ use ast.{
     ExMatch, ExHandle,
     eachChild, mapChildren
 }
-use infer.{InferOutput, InstanceInfo, EffectInfo, EffectOpInfo, AdtInfo, VariantInfo}
+use infer.{InferOutput, InstanceInfo, EffectInfo, EffectOpInfo, AdtInfo, VariantInfo, isPatternRowUsefulPure, litsEqual, buildPairMap, applyExplicitSubst}
+use core.ir.unrollEffRowCore
 use infer.effects.{formMentionsFreeResume, formMentionsFreeVar}
 use infer.concepts.types.matchInstancePattern
 pub use infer.effects.findEscapingLoopCtrl
@@ -480,6 +481,31 @@ pub def normalizeArmPat(
     _ -> pat,
 }
 
+/// Exact fallthrough admission kernel for a prior guarded arm into the current arm.
+/// Compatibility (`patsOverlap`) alone NEVER suppresses a guard; only complete coverage
+/// of the overlapping input domain by earlier unguarded arms (`interCoveredByUnguarded`) does.
+pub verified def priorGuardReachCount(
+    patsOverlap: Bool,
+    interCoveredByUnguarded: Bool,
+    guardCount: Int
+): Int
+    requires guardCount >= 0 && guardCount <= 2
+    ensures r -> r >= 0 && r <= 2
+    ensures r -> (!patsOverlap ==> r == 0)
+    ensures r -> (interCoveredByUnguarded ==> r == 0)
+    ensures r -> ((patsOverlap && !interCoveredByUnguarded) ==> r == guardCount)
+= if (patsOverlap && !interCoveredByUnguarded) guardCount else 0
+
+/// Shared type/constructor context threaded through ALL single-shot analysis entries
+/// (outer effect handlers, nested value `match` arms, and nested `ExHandle` handlers).
+data ShotCtx {
+    ShotCtx {
+        scAdtReg: Map String AdtInfo,
+        scCtorMap: Map String (String, VariantInfo),
+        scEffReg: Map String EffectInfo,
+    },
+}
+
 def patTagOf(p: Pattern): Int = match p {
     PatWild -> 0,
     PatVar(_, _) -> 0,
@@ -489,50 +515,15 @@ def patTagOf(p: Pattern): Int = match p {
     PatStruct(_, _) -> 4,
 }
 
-def litDefinitelyDisjoint(l1: ast.Lit, l2: ast.Lit): Bool = match (l1, l2) {
-    (LitBool(a), LitBool(b)) -> a != b,
-    (LitChar(a), LitChar(b)) -> a != b,
-    (LitStr(a), LitStr(b)) -> a != b,
-    (LitUnit, LitUnit) -> false,
-    (LitInt(a), LitInt(b)) -> a != b,
-    (LitInt32(a), LitInt32(b)) -> a != b,
-    (LitPendingInt(_, a, _), LitPendingInt(_, b, _)) -> a != b,
-    (LitInt(a), LitPendingInt(_, b, _)) -> a != b,
-    (LitPendingInt(_, a, _), LitInt(b)) -> a != b,
-    _ -> false,
-}
-
-def litDefinitelyEqual(l1: ast.Lit, l2: ast.Lit): Bool = match (l1, l2) {
-    (LitBool(a), LitBool(b)) -> a == b,
-    (LitChar(a), LitChar(b)) -> a == b,
-    (LitStr(a), LitStr(b)) -> a == b,
-    (LitUnit, LitUnit) -> true,
-    (LitInt(a), LitInt(b)) -> a == b,
-    (LitInt32(a), LitInt32(b)) -> a == b,
-    (LitPendingInt(_, a, _), LitPendingInt(_, b, _)) -> a == b,
-    (LitInt(a), LitPendingInt(_, b, _)) -> a == b,
-    (LitPendingInt(_, a, _), LitInt(b)) -> a == b,
-    _ -> false,
-}
-
 def ctorNamesMayOverlap(c1: String, c2: String): Bool =
     c1 == c2 || shortSymName(c1) == shortSymName(c2)
 
-def findStructPatField(
-    fs: List (String, Pattern, Span, Bool),
-    name: String
-): Option Pattern = match fs {
-    Nil -> None,
-    Cons((fnm, fp, _, _), rest) ->
-        if (fnm == name) Some(fp) else findStructPatField(rest, name),
-}
-
-def patListMeet(ps1: List Pattern, ps2: List Pattern): Option (List Pattern) =
+def intersectNormRows(ps1: List Pattern, ps2: List Pattern): Option (List Pattern) =
     match (ps1, ps2) {
         (Nil, Nil) -> Some(Nil),
-        (Cons(p1, r1), Cons(p2, r2)) -> match patMeet(p1, p2) {
+        (Cons(p1, r1), Cons(p2, r2)) -> match intersectNormPats(p1, p2) {
             None -> None,
-            Some(mp) -> match patListMeet(r1, r2) {
+            Some(mp) -> match intersectNormRows(r1, r2) {
                 None -> None,
                 Some(mr) -> Some(Cons(mp, mr)),
             },
@@ -540,39 +531,9 @@ def patListMeet(ps1: List Pattern, ps2: List Pattern): Option (List Pattern) =
         _ -> None,
     }
 
-def patMeetStructFields(
-    fs1: List (String, Pattern, Span, Bool),
-    fs2: List (String, Pattern, Span, Bool)
-): Option (List (String, Pattern, Span, Bool)) = {
-    let failed = cell false;
-    let outRev: Cell (List (String, Pattern, Span, Bool)) = cell Nil;
-    forEach(fs1, f1 -> if (!@failed) {
-        let (fnm, fp1, sp1, pun1) = f1;
-        match findStructPatField(fs2, fnm) {
-            None -> outRev <- Cons(f1, @outRev),
-            Some(fp2) -> match patMeet(fp1, fp2) {
-                None -> failed <- true,
-                Some(mp) -> outRev <- Cons((fnm, mp, sp1, pun1), @outRev),
-            },
-        }
-    });
-    if (@failed) None
-    else {
-        forEach(fs2, f2 -> {
-            let (fnm, _, _, _) = f2;
-            match findStructPatField(fs1, fnm) {
-                None -> outRev <- Cons(f2, @outRev),
-                Some(_) -> (),
-            }
-        });
-        Some(listRev(@outRev))
-    }
-}
-
-/// Sound overlap witness: returns `None` only when no value can simultaneously match
-/// both `p1` and `p2`. Preserves exact equal literals; falls back to `Some(PatWild)` for
-/// conservative overlaps (such as floats or unnormalized record/ctor pairs).
-def patMeet(p1: Pattern, p2: Pattern): Option Pattern = {
+/// Exact intersection on normalized patterns (`PatStruct` already converted to `PatCtor`
+/// by `normalizeArmPat`), returning `None` only when provably disjoint.
+def intersectNormPats(p1: Pattern, p2: Pattern): Option Pattern = {
     let t1 = patTagOf(p1);
     let t2 = patTagOf(p2);
     let sameName = match (p1, p2) {
@@ -593,7 +554,7 @@ def patMeet(p1: Pattern, p2: Pattern): Option Pattern = {
         _ -> 0,
     };
     let litDisj = match (p1, p2) {
-        (PatLit(l1), PatLit(l2)) -> litDefinitelyDisjoint(l1, l2),
+        (PatLit(l1), PatLit(l2)) -> !litsEqual(l1, l2),
         _ -> false,
     };
     if (!patHeadMayOverlap(t1, t2, sameName, arity1, arity2, litDisj)) None
@@ -602,17 +563,13 @@ def patMeet(p1: Pattern, p2: Pattern): Option Pattern = {
         (PatVar(_, _), p) -> Some(p),
         (p, PatWild) -> Some(p),
         (p, PatVar(_, _)) -> Some(p),
-        (PatLit(l1), PatLit(l2)) -> if (litDefinitelyEqual(l1, l2)) Some(p1) else Some(PatWild),
-        (PatTuple(ps1), PatTuple(ps2)) -> match patListMeet(ps1, ps2) {
+        (PatLit(_), PatLit(_)) -> Some(p1),
+        (PatTuple(ps1), PatTuple(ps2)) -> match intersectNormRows(ps1, ps2) {
             Some(ms) -> Some(PatTuple(ms)),
             None -> None,
         },
-        (PatCtor(c1, ps1), PatCtor(c2, ps2)) -> match patListMeet(ps1, ps2) {
+        (PatCtor(c1, ps1), PatCtor(c2, ps2)) -> match intersectNormRows(ps1, ps2) {
             Some(ms) -> Some(PatCtor(if (c1 == c2) c1 else c2, ms)),
-            None -> None,
-        },
-        (PatStruct(s1, fs1), PatStruct(s2, fs2)) -> match patMeetStructFields(fs1, fs2) {
-            Some(mfs) -> Some(PatStruct(if (s1 == s2) s1 else s2, mfs)),
             None -> None,
         },
         // Unnormalized PatCtor vs PatStruct with compatible names: conservative overlap.
@@ -620,155 +577,66 @@ def patMeet(p1: Pattern, p2: Pattern): Option Pattern = {
     }
 }
 
-def patSubsumes(a: Pattern, b: Pattern): Bool = match (a, b) {
-    (PatWild, _) -> true,
-    (PatVar(_, _), _) -> true,
-    (PatLit(l1), PatLit(l2)) -> litDefinitelyEqual(l1, l2),
-    (PatTuple(ps1), PatTuple(ps2)) -> patListSubsumes(ps1, ps2),
-    (PatCtor(c1, ps1), PatCtor(c2, ps2)) -> c1 == c2 && patListSubsumes(ps1, ps2),
-    _ -> false,
-}
-
-def patListSubsumes(ps1: List Pattern, ps2: List Pattern): Bool = match (ps1, ps2) {
-    (Nil, Nil) -> true,
-    (Cons(a, ra), Cons(b, rb)) -> patSubsumes(a, b) && patListSubsumes(ra, rb),
-    _ -> false,
-}
-
-def patListSetAt(ps: List Pattern, idx: Int, val: Pattern): List Pattern = match ps {
-    Nil -> Nil,
-    Cons(p, rest) -> if (idx == 0) Cons(val, rest) else Cons(p, patListSetAt(rest, idx - 1, val)),
-}
-
-def patListGetAt(ps: List Pattern, idx: Int): Option Pattern = match ps {
-    Nil -> None,
-    Cons(p, rest) -> if (idx == 0) Some(p) else patListGetAt(rest, idx - 1),
-}
-
-def repeatWildPats(n: Int): List Pattern =
-    if (n <= 0) Nil else Cons(PatWild, repeatWildPats(n - 1))
-
-def patListCompatWith(blocker: List Pattern, target: List Pattern): Bool =
-    match patListMeet(blocker, target) { Some(_) -> true, None -> false }
-
-/// Sound coverage check: returns `true` only when every value matching `target` is
-/// guaranteed to be caught by one of `blockers` (intervening unguarded arms).
-def patTupleCoveredBy(
-    target: List Pattern,
-    blockers: List (List Pattern),
-    adtReg: Map String AdtInfo,
-    ctorMap: Map String (String, VariantInfo),
-    depth: Int
-): Bool =
-    if (any(blockers, b -> patListSubsumes(b, target))) true
-    else if (depth <= 0 || match blockers { Nil -> true, _ -> false }) false
-    else {
-        let ncols = listLen(target);
-        let col = cell 0;
-        let solved = cell false;
-        while (@col < ncols && !@solved) {
-            let idx = @col;
-            match patListGetAt(target, idx) {
-                Some(tp) if (match tp { PatWild -> true, PatVar(_, _) -> true, _ -> false }) -> {
-                    let hasTrue = cell false;
-                    let hasFalse = cell false;
-                    let ctorHit: Cell (Option String) = cell None;
-                    forEach(blockers, b -> match patListGetAt(b, idx) {
-                        Some(PatLit(LitBool(true))) -> hasTrue <- true,
-                        Some(PatLit(LitBool(false))) -> hasFalse <- true,
-                        Some(PatCtor(cnm, _)) -> match @ctorHit { None -> ctorHit <- Some(cnm), Some(_) -> () },
-                        _ -> (),
-                    });
-                    if (@hasTrue && @hasFalse) {
-                        let tTrue = patListSetAt(target, idx, PatLit(LitBool(true)));
-                        let tFalse = patListSetAt(target, idx, PatLit(LitBool(false)));
-                        let bTrue = listFilter(blockers, b -> patListCompatWith(b, tTrue));
-                        let bFalse = listFilter(blockers, b -> patListCompatWith(b, tFalse));
-                        if (patTupleCoveredBy(tTrue, bTrue, adtReg, ctorMap, depth - 1)
-                            && patTupleCoveredBy(tFalse, bFalse, adtReg, ctorMap, depth - 1)) {
-                            solved <- true
-                        }
-                    } else match @ctorHit {
-                        Some(cnm) -> match mapGet(ctorMap, cnm) {
-                            Some((adtNm, _)) -> match mapGet(adtReg, adtNm) {
-                                Some(ainfo) -> {
-                                    let allCov = cell true;
-                                    forEach(ainfo.variants, (vi: VariantInfo) -> if (@allCov) {
-                                        let tv = patListSetAt(target, idx, PatCtor(vi.vname, repeatWildPats(listLen(vi.fieldTypes))));
-                                        let bv = listFilter(blockers, b -> patListCompatWith(b, tv));
-                                        if (!patTupleCoveredBy(tv, bv, adtReg, ctorMap, depth - 1)) allCov <- false
-                                    });
-                                    if (@allCov) solved <- true
-                                },
-                                None -> (),
-                            },
-                            None -> (),
-                        },
-                        None -> (),
-                    }
-                },
-                _ -> (),
-            };
-            col <- @col + 1
-        };
-        @solved
-    }
-
-data GuardRegion {
-    GuardRegion {
-        grPats: List Pattern,
-        grCount: Int,
-        grBlockers: List (List Pattern),
-    },
-}
-
-def priorUseForPats(
-    regions: List GuardRegion,
-    curPats: List Pattern,
-    adtReg: Map String AdtInfo,
-    ctorMap: Map String (String, VariantInfo)
+/// Exact prior-guard reachability check delegating coverage deduction directly to
+/// Maranget `infer.isPatternRowUsefulPure` (single source of truth; zero depth or arm-count caps).
+def priorGuardUseViaMaranget(
+    sc: ShotCtx,
+    priorGuards: List (List Pattern, Int),
+    unguardedMat: List (List Pattern),
+    curRow: List Pattern,
+    colTys: List Type
 ): Int =
-    foldl(regions, 0, (acc, gr: GuardRegion) -> {
-        let overlaps = match patListMeet(gr.grPats, curPats) {
-            None -> false,
-            Some(inter) -> !patTupleCoveredBy(inter, gr.grBlockers, adtReg, ctorMap, 4),
+    foldl(priorGuards, 0, (acc, pg) -> {
+        let (gRow, gCount) = pg;
+        let (patsOverlap, interCovered) = match intersectNormRows(gRow, curRow) {
+            None -> (false, false),
+            Some(inter) ->
+                (true, listLen(colTys) == listLen(inter) && !isPatternRowUsefulPure(sc.scAdtReg, unguardedMat, inter, colTys)),
         };
-        mergeReachablePrior(acc, gr.grCount, overlaps)
+        let reach = priorGuardReachCount(patsOverlap, interCovered, gCount);
+        mergeReachablePrior(acc, reach, reach > 0)
     })
 
-/// Apply an intervening unguarded arm's pattern coverage to existing guard regions.
-/// Drops any prior guard region completely subsumed/covered by the unguarded arm.
-def blockGuardRegions(
-    regions: List GuardRegion,
-    unguardedPats: List Pattern,
-    adtReg: Map String AdtInfo,
-    ctorMap: Map String (String, VariantInfo)
-): List GuardRegion = {
-    let outRev: Cell (List GuardRegion) = cell Nil;
-    forEach(regions, (gr: GuardRegion) -> {
-        if (patListSubsumes(unguardedPats, gr.grPats)) ()
-        else match patListMeet(gr.grPats, unguardedPats) {
-            None -> outRev <- Cons(gr, @outRev),
-            Some(_) -> {
-                let nb = Cons(unguardedPats, gr.grBlockers);
-                if (!patTupleCoveredBy(gr.grPats, nb, adtReg, ctorMap, 4)) {
-                    outRev <- Cons(GuardRegion { grPats: gr.grPats, grCount: gr.grCount, grBlockers: nb }, @outRev)
-                }
-            },
-        }
-    });
-    listRev(@outRev)
+def findOpInfo(ops: List EffectOpInfo, opName: String): Option EffectOpInfo = match ops {
+    Nil -> None,
+    Cons(op, rest) -> if (op.eoiName == opName) Some(op) else findOpInfo(rest, opName),
 }
 
-/// Record a newly executed guarded arm region using the monotone count produced by `armShotStep`.
-/// Unbounded list: provably disjoint guards never collapse into a wildcard fallback.
-def recordGuardRegion(
-    regions: List GuardRegion,
-    curPats: List Pattern,
-    nextCount: Int
-): List GuardRegion =
-    if (nextCount <= 0) regions
-    else Cons(GuardRegion { grPats: curPats, grCount: nextCount, grBlockers: Nil }, regions)
+def findHandledEffTargs(entries: List (String, List Type), effName: String): Option (List Type) = match entries {
+    Nil -> None,
+    Cons((en, ts), rest) -> if (en == effName) Some(ts) else findHandledEffTargs(rest, effName),
+}
+
+def extractOpParamTys(
+    effReg: Map String EffectInfo,
+    handleAnnotOpt: Option Scheme,
+    effName: String,
+    opName: String
+): List Type = match mapGet(effReg, effName) {
+    None -> Nil,
+    Some(einfo) -> match findOpInfo(einfo.eiOps, opName) {
+        None -> Nil,
+        Some(opInfo) -> {
+            let effTargsOpt = match handleAnnotOpt {
+                Some(annScm) -> match schemeBody(annScm) {
+                    TyTuple(Cons(_, Cons(_, Cons(handledRow, Nil)))) -> {
+                        let (entries, _) = unrollEffRowCore(handledRow);
+                        findHandledEffTargs(entries, effName)
+                    },
+                    _ -> None,
+                },
+                None -> None,
+            };
+            match effTargsOpt {
+                Some(targs) -> {
+                    let sub = buildPairMap(einfo.eiTypeParams, targs);
+                    listMap(opInfo.eoiParamTys, t -> applyExplicitSubst(t, sub))
+                },
+                None -> opInfo.eoiParamTys,
+            }
+        },
+    },
+}
 
 /// Per-arm guard-fallthrough state transition given `priorReachable` (max resume uses from
 /// earlier sibling guards whose patterns may overlap the current arm's patterns).
@@ -803,21 +671,21 @@ pub verified def armShotStep(
 def addUse(a: Int, b: Int): Int = addUseBounded(a, b)
 def maxUse(a: Int, b: Int): Int = maxUseBounded(a, b)
 
-def countMatchArmsUses(arms: List MatchArm, varName: String): Int = {
-    let emptyAdts: Map String AdtInfo = mapNew();
-    let emptyCtors: Map String (String, VariantInfo) = mapNew();
+def countMatchArmsUses(sc: ShotCtx, scrutTy: Type, arms: List MatchArm, varName: String): Int = {
+    let colTys = [scrutTy];
     let best = cell 0;
-    let regions: Cell (List GuardRegion) = cell Nil;
+    let priorGuardsRev: Cell (List (List Pattern, Int)) = cell Nil;
+    let unguardedRev: Cell (List (List Pattern)) = cell Nil;
     forEach(arms, (a: MatchArm) ->
         if (!patBindsName(a.pat, varName)) {
-            let curPats = [a.pat];
-            let prior = priorUseForPats(@regions, curPats, emptyAdts, emptyCtors);
-            let gu = match a.guard { Some(g) -> countFreeResumeUses(g, varName), None -> 0 };
-            let bu = countFreeResumeUses(a.body, varName);
+            let curPats = [normalizeArmPat(sc.scAdtReg, sc.scCtorMap, a.pat)];
+            let prior = priorGuardUseViaMaranget(sc, listRev(@priorGuardsRev), listRev(@unguardedRev), curPats, colTys);
+            let gu = match a.guard { Some(g) -> countFreeResumeUses(sc, g, varName), None -> 0 };
+            let bu = countFreeResumeUses(sc, a.body, varName);
             best <- maxUse(@best, addUse(prior, addUse(gu, bu)));
             match a.guard {
-                None -> regions <- blockGuardRegions(@regions, curPats, emptyAdts, emptyCtors),
-                Some(_) -> if (gu > 0) regions <- recordGuardRegion(@regions, curPats, addUse(prior, gu)),
+                None -> unguardedRev <- Cons(curPats, @unguardedRev),
+                Some(_) -> if (gu > 0) priorGuardsRev <- Cons((curPats, addUse(prior, gu)), @priorGuardsRev),
             }
         }
     );
@@ -847,23 +715,27 @@ def groupEffArmsByOp(effArms: List EffectArm): List (List EffectArm) = {
 }
 
 // True when a nested `ExHandle` may invoke its value arms / continuation multiple times.
-def innerEffArmsMayMultiResume(eArms: List EffectArm): Bool = {
-    let emptyAdts: Map String AdtInfo = mapNew();
-    let emptyCtors: Map String (String, VariantInfo) = mapNew();
+def innerEffArmsMayMultiResume(sc: ShotCtx, handleAnnotOpt: Option Scheme, eArms: List EffectArm): Bool = {
     let multi = cell false;
     forEach(groupEffArmsByOp(eArms), opArms -> if (!@multi) {
-        let regions: Cell (List GuardRegion) = cell Nil;
+        let colTys = match opArms {
+            Cons(firstEa, _) -> extractOpParamTys(sc.scEffReg, handleAnnotOpt, firstEa.eaEffName, firstEa.eaOpName),
+            Nil -> Nil,
+        };
+        let priorGuardsRev: Cell (List (List Pattern, Int)) = cell Nil;
+        let unguardedRev: Cell (List (List Pattern)) = cell Nil;
         forEach(opArms, (ea: EffectArm) -> if (!@multi) {
+            let normPats = listMap(ea.eaArgPats, p -> normalizeArmPat(sc.scAdtReg, sc.scCtorMap, p));
             let isImplicit = match ea.eaContVar { Some(_) -> false, None -> true };
             let isShadowed = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
-            let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 } else 0;
-            let bu = if (isImplicit && !isShadowed) countFreeResumeUses(ea.eaBody, "resume") else 0;
-            let prior = if (isImplicit && !isShadowed) priorUseForPats(@regions, ea.eaArgPats, emptyAdts, emptyCtors) else 0;
+            let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(sc, g, "resume"), None -> 0 } else 0;
+            let bu = if (isImplicit && !isShadowed) countFreeResumeUses(sc, ea.eaBody, "resume") else 0;
+            let prior = if (isImplicit && !isShadowed) priorGuardUseViaMaranget(sc, listRev(@priorGuardsRev), listRev(@unguardedRev), normPats, colTys) else 0;
             let (nextP, rej) = armShotStep(prior, gu, bu, isImplicit, isShadowed);
             if (rej) multi <- true
             else match ea.eaGuard {
-                None -> regions <- blockGuardRegions(@regions, ea.eaArgPats, emptyAdts, emptyCtors),
-                Some(_) -> if (isImplicit && !isShadowed && gu > 0) regions <- recordGuardRegion(@regions, ea.eaArgPats, nextP),
+                None -> unguardedRev <- Cons(normPats, @unguardedRev),
+                Some(_) -> if (isImplicit && !isShadowed && gu > 0) priorGuardsRev <- Cons((normPats, nextP), @priorGuardsRev),
             }
         })
     });
@@ -874,8 +746,8 @@ def innerEffArmsMayMultiResume(eArms: List EffectArm): Bool = {
 // Direct call `resume(arg)` counts as 1 (+ uses in `arg`); bare first-class value uses
 // (aliasing `let r = resume`, passing `twice(resume)`), closures, loops, false-guard fallthrough,
 // and nested multi-shot handler replay conservatively yield `2`.
-def countFreeResumeUses(f: Form, varName: String): Int = {
-    let rec = (x: Form) -> countFreeResumeUses(x, varName);
+def countFreeResumeUses(sc: ShotCtx, f: Form, varName: String): Int = {
+    let rec = (x: Form) -> countFreeResumeUses(sc, x, varName);
     let recOpt = (o: Option Form) -> match o { Some(x) -> rec(x), None -> 0 };
     match f.node {
         ExVar(nm) -> if (nm == varName) 2 else 0,
@@ -902,10 +774,10 @@ def countFreeResumeUses(f: Form, varName: String): Int = {
             else if (addUse(rec(body), recOpt(stopOpt)) > 0) 2
             else ui
         },
-        ExMatch(s, arms) -> addUse(rec(s), countMatchArmsUses(arms, varName)),
+        ExMatch(s, arms) -> addUse(rec(s), countMatchArmsUses(sc, schemeBody(s.ty), arms, varName)),
         ExHandle(s, vArms, eArms) -> {
             let us = rec(s);
-            let uv = countMatchArmsUses(vArms, varName);
+            let uv = countMatchArmsUses(sc, schemeBody(s.ty), vArms, varName);
             let ue = foldl(eArms, 0, (acc, ea: EffectArm) -> {
                 let shadowed = any(ea.eaArgPats, p -> patBindsName(p, varName))
                     || match ea.eaContVar { Some(k) -> k == varName, None -> varName == "resume" };
@@ -913,7 +785,7 @@ def countFreeResumeUses(f: Form, varName: String): Int = {
                 else maxUse(acc, addUse(recOpt(ea.eaGuard), rec(ea.eaBody)))
             });
             if (ue > 0) 2
-            else if (innerEffArmsMayMultiResume(eArms) && addUse(us, uv) > 0) 2
+            else if (innerEffArmsMayMultiResume(sc, f.annot, eArms) && addUse(us, uv) > 0) 2
             else addUse(us, uv)
         },
         _ -> {
@@ -924,11 +796,11 @@ def countFreeResumeUses(f: Form, varName: String): Int = {
     }
 }
 
-def multiResumeErr(ea: EffectArm): String =
+def multiResumeErr(sc: ShotCtx, ea: EffectArm): String =
     formatSpanDiagHint(
         "effect",
         ea.eaPos,
-        "multi-shot effect continuations are not supported (" + multiResumeReason(ea) + ")",
+        "multi-shot effect continuations are not supported (" + multiResumeReason(sc, ea) + ")",
         "call 'resume' at most once per path, or bind a one-shot continuation ', k'"
     )
 
@@ -942,15 +814,18 @@ def multiResumeCrossGuardErr(ea: EffectArm): String =
 
 /// Single source of truth for per-operation implicit `resume` single-shot admission
 /// across sibling arms in source order (shared by `sidra check` and Core lowering).
-/// Normalizes `PatStruct` to canonical positional `PatCtor` using declared field order,
-/// tracks unbounded pattern-partitioned prior guard regions, and subtracts coverage from
-/// intervening unguarded arms so disjoint or already-covered arms never conflict.
+/// Normalizes `PatStruct` to canonical positional `PatCtor` using declared field order
+/// and delegates reachability/coverage deduction to Maranget `infer.isPatternRowUsefulPure`.
 pub def checkOpArmsSingleShot(
     adtReg: Map String AdtInfo,
     ctorMap: Map String (String, VariantInfo),
+    effReg: Map String EffectInfo,
+    colTys: List Type,
     opArms: List EffectArm
 ): Result Void String = {
-    let regions: Cell (List GuardRegion) = cell Nil;
+    let sc = ShotCtx { scAdtReg: adtReg, scCtorMap: ctorMap, scEffReg: effReg };
+    let priorGuardsRev: Cell (List (List Pattern, Int)) = cell Nil;
+    let unguardedRev: Cell (List (List Pattern)) = cell Nil;
     let errOpt: Cell (Option String) = cell None;
     forEach(opArms, (ea: EffectArm) -> match @errOpt {
         Some(_) -> (),
@@ -958,18 +833,18 @@ pub def checkOpArmsSingleShot(
             let normPats = listMap(ea.eaArgPats, p -> normalizeArmPat(adtReg, ctorMap, p));
             let isImplicit = match ea.eaContVar { Some(_) -> false, None -> true };
             let isShadowed = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
-            let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 } else 0;
-            let bu = if (isImplicit && !isShadowed) countFreeResumeUses(ea.eaBody, "resume") else 0;
-            let prior = if (isImplicit && !isShadowed) priorUseForPats(@regions, normPats, adtReg, ctorMap) else 0;
+            let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(sc, g, "resume"), None -> 0 } else 0;
+            let bu = if (isImplicit && !isShadowed) countFreeResumeUses(sc, ea.eaBody, "resume") else 0;
+            let prior = if (isImplicit && !isShadowed) priorGuardUseViaMaranget(sc, listRev(@priorGuardsRev), listRev(@unguardedRev), normPats, colTys) else 0;
             let (nextP, rej) = armShotStep(prior, gu, bu, isImplicit, isShadowed);
             if (rej) {
                 errOpt <- Some(
-                    if (addUseBounded(gu, bu) >= 2) multiResumeErr(ea)
+                    if (addUseBounded(gu, bu) >= 2) multiResumeErr(sc, ea)
                     else multiResumeCrossGuardErr(ea)
                 )
             } else match ea.eaGuard {
-                None -> regions <- blockGuardRegions(@regions, normPats, adtReg, ctorMap),
-                Some(_) -> if (isImplicit && !isShadowed && gu > 0) regions <- recordGuardRegion(@regions, normPats, nextP),
+                None -> unguardedRev <- Cons(normPats, @unguardedRev),
+                Some(_) -> if (isImplicit && !isShadowed && gu > 0) priorGuardsRev <- Cons((normPats, nextP), @priorGuardsRev),
             }
         },
     });
@@ -979,11 +854,12 @@ pub def checkOpArmsSingleShot(
     }
 }
 
-/// Fast O(AST) check enforcing single-shot implicit `resume` per `(eff, op)` group
-/// across all `match ... effect` handlers in `f` (used by `sidra check`).
+/// Checks single-shot implicit `resume` per `(eff, op)` group across all `match ... effect`
+/// handlers in `f`, threading full `adtReg`/`ctorMap`/`effReg` context into nested matches.
 pub def checkHandlerSingleShotInForm(
     adtReg: Map String AdtInfo,
     ctorMap: Map String (String, VariantInfo),
+    effReg: Map String EffectInfo,
     f: Form,
     errOut: Cell (Option String)
 ): Void =
@@ -994,23 +870,27 @@ pub def checkHandlerSingleShotInForm(
                 ExHandle(scrut, valArms, effArms) -> {
                     forEach(groupEffArmsByOp(effArms), opArms ->
                         if (match @errOut { None -> true, Some(_) -> false }) {
-                            match checkOpArmsSingleShot(adtReg, ctorMap, opArms) {
+                            let colTys = match opArms {
+                                Cons(firstEa, _) -> extractOpParamTys(effReg, f.annot, firstEa.eaEffName, firstEa.eaOpName),
+                                Nil -> Nil,
+                            };
+                            match checkOpArmsSingleShot(adtReg, ctorMap, effReg, colTys, opArms) {
                                 Ok(()) -> (),
                                 Err(emsg) -> errOut <- Some(emsg),
                             }
                         }
                     );
-                    checkHandlerSingleShotInForm(adtReg, ctorMap, scrut, errOut);
+                    checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, scrut, errOut);
                     forEach(valArms, (va: MatchArm) -> {
-                        match va.guard { Some(g) -> checkHandlerSingleShotInForm(adtReg, ctorMap, g, errOut), None -> () };
-                        checkHandlerSingleShotInForm(adtReg, ctorMap, va.body, errOut)
+                        match va.guard { Some(g) -> checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, g, errOut), None -> () };
+                        checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, va.body, errOut)
                     });
                     forEach(effArms, (ea: EffectArm) -> {
-                        match ea.eaGuard { Some(g) -> checkHandlerSingleShotInForm(adtReg, ctorMap, g, errOut), None -> () };
-                        checkHandlerSingleShotInForm(adtReg, ctorMap, ea.eaBody, errOut)
+                        match ea.eaGuard { Some(g) -> checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, g, errOut), None -> () };
+                        checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, ea.eaBody, errOut)
                     })
                 },
-                _ -> eachChild(f, c -> checkHandlerSingleShotInForm(adtReg, ctorMap, c, errOut)),
+                _ -> eachChild(f, c -> checkHandlerSingleShotInForm(adtReg, ctorMap, effReg, c, errOut)),
             }
         },
     }
@@ -1243,8 +1123,8 @@ def tyHeadName(ty: Type): Option String = match ty {
     TyCon(n) -> Some(n), TyComp(b, _) -> tyHeadName(b), _ -> None,
 }
 
-def findMultiResumeWitness(f: Form, varName: String): Option String = {
-    let rec = (x: Form) -> findMultiResumeWitness(x, varName);
+def findMultiResumeWitness(sc: ShotCtx, f: Form, varName: String): Option String = {
+    let rec = (x: Form) -> findMultiResumeWitness(sc, x, varName);
     match f.node {
         ExVar(nm) if (nm == varName) -> Some("first-class 'resume' value"),
         ExApply(callee, args) -> match callee.node {
@@ -1252,20 +1132,20 @@ def findMultiResumeWitness(f: Form, varName: String): Option String = {
             _ -> match rec(callee) { Some(r) -> Some(r), None -> findMap(args, rec) },
         },
         ExAbs(ps, _, _, bd) ->
-            if (!any(ps, (p: VarDecl) -> p.vname == varName) && countFreeResumeUses(bd, varName) > 0)
+            if (!any(ps, (p: VarDecl) -> p.vname == varName) && countFreeResumeUses(sc, bd, varName) > 0)
                 Some("implicit 'resume' captured in closure")
             else None,
         ExLet(vd, val, body) -> {
             let sh = match val.node { ExAbs(_, _, _, _) if (vd.vname == varName) -> true, _ -> false };
             match (if (sh) None else rec(val)) { Some(r) -> Some(r), None -> if (vd.vname == varName) None else rec(body) }
         },
-        ExWhile(c, b) -> if (addUse(countFreeResumeUses(c, varName), countFreeResumeUses(b, varName)) > 0) Some("implicit 'resume' invoked inside loop") else None,
+        ExWhile(c, b) -> if (addUse(countFreeResumeUses(sc, c, varName), countFreeResumeUses(sc, b, varName)) > 0) Some("implicit 'resume' invoked inside loop") else None,
         ExFor(pat, iter, body, stopOpt) -> match rec(iter) {
             Some(r) -> Some(r),
-            None -> if (!patBindsName(pat, varName) && addUse(countFreeResumeUses(body, varName), match stopOpt { Some(s) -> countFreeResumeUses(s, varName), None -> 0 }) > 0)
+            None -> if (!patBindsName(pat, varName) && addUse(countFreeResumeUses(sc, body, varName), match stopOpt { Some(s) -> countFreeResumeUses(sc, s, varName), None -> 0 }) > 0)
                 Some("implicit 'resume' invoked inside loop") else None,
         },
-        ExHandle(_, _, eArms) if (innerEffArmsMayMultiResume(eArms) && countFreeResumeUses(f, varName) >= 2) ->
+        ExHandle(_, _, eArms) if (innerEffArmsMayMultiResume(sc, f.annot, eArms) && countFreeResumeUses(sc, f, varName) >= 2) ->
             Some("implicit 'resume' inside nested multi-shot handler"),
         _ -> {
             let hit: Cell (Option String) = cell None;
@@ -1275,10 +1155,10 @@ def findMultiResumeWitness(f: Form, varName: String): Option String = {
     }
 }
 
-def multiResumeReason(ea: EffectArm): String =
-    match (match ea.eaGuard { Some(g) -> findMultiResumeWitness(g, "resume"), None -> None }) {
+def multiResumeReason(sc: ShotCtx, ea: EffectArm): String =
+    match (match ea.eaGuard { Some(g) -> findMultiResumeWitness(sc, g, "resume"), None -> None }) {
         Some(r) -> r,
-        None -> match findMultiResumeWitness(ea.eaBody, "resume") {
+        None -> match findMultiResumeWitness(sc, ea.eaBody, "resume") {
             Some(r) -> r,
             None -> "implicit 'resume' called multiple times",
         },
