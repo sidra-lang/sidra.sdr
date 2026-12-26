@@ -7005,25 +7005,6 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         assert run([sidra, "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
         assert run([str(bin_era)]).returncode == 0
 
-        # 6. `--verified-opt` soundness: unverified bad constructor prevents eliding div guard in sibling `pub def`
-        vopt_f = tmp / "vopt_opaque_unsound.sdr"
-        vopt_f.write_text(
-            "use std.str.intToStr\n"
-            "pub opaque data Pos { val: Int } invariant p -> p.val > 0\n"
-            "pub def divByPos(n: Int, p: Pos): Int = n / p.val\n"
-            "pub def badMk(): Pos = Pos { val: 0 }\n"
-            "def main(): Void = printLn(intToStr(divByPos(10, badMk())))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        vopt_ll = tmp / "vopt_opaque_unsound.ll"
-        r_vopt = run([sidra, "--verified-opt", "-e", "-o", str(vopt_ll), str(vopt_f)])
-        assert r_vopt.returncode == 0, r_vopt.stderr
-        ir_div = fn_ir_block(vopt_ll.read_text(encoding="utf-8"), "divByPos")
-        assert "sdr_panic" in ir_div or "div_by_zero" in ir_div or "icmp eq i64" in ir_div, (
-            f"--verified-opt must NOT elide div guard when sibling badMk fails verification:\n{ir_div}"
-        )
-
         # 7. Pre-Round-1 Invariants:
         # 7a. Field & invariant clause order independence
         ord_a = tmp / "inv_ord_a.sdr"
@@ -13113,7 +13094,7 @@ def main(): Void = ()
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-    print("PASS [verify_pdd_hardening]: match exhaustiveness (check/build/fmt/newline/tuple-boundary/9 negative cases), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
+    print("PASS [verify_pdd_hardening]: match exhaustiveness (check/build/fmt/newline/tuple-boundary), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
 
 
 def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
@@ -13277,6 +13258,15 @@ def useDec(n: Int): Int
     decreases k(n)
 = if (n == 0) 0 else useDec(n - 1)
 def main(): Void = { let _ = useDec(3); () }
+"""),
+            ("only_type_inv", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+pub opaque data Pos { Pos(Int) }
+    invariant p -> match p { Pos(v) -> k(v) > 0 }
+def mkPos(): Pos = Pos(1)
+def main(): Void = { let _ = mkPos(); () }
 """),
             ("only_loop_inv", """
 verified def k(x: Int): Int

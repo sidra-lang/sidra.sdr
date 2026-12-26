@@ -38599,7 +38599,8 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" TOML_PKG_SRC="$TOML_PKG_SRC" sh tests/rsp_expander_ssot.sh
 PASS=$((PASS + 1))
 
-# 144. Algebraic Effects PR 4b (removed std.conc.sim in Wave C1a)
+# 144. Algebraic Effects PR 4b (std.conc.sim removed in Wave C1a; preserved core checks live in effects_pr4b_core.sh)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/effects_pr4b_core.sh
 PASS=$((PASS + 1))
 
 # 145. Closed aggregate ANF, mixed expressions and equal-value LLVM joins
@@ -38639,7 +38640,6 @@ SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$PYTHON" tests/test_early_dce
 PASS=$((PASS + 1))
 
 # 154. Multi-shot effects removed in Wave C1a (one-shot L3 preserved)
-PASS=$((PASS + 1))
 
 # 155. PR B: Comprehensive Stdlib HOF Effect Polymorphism (`/ e`), `Mappable`, `withForeign`/`withStack` L3 guard & resource `defer` hardening
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/stdlib_hof_effect_poly.sh
@@ -38650,7 +38650,6 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 157. Monad reflection (`Reflect`/`Reify`/`reify { ... }`) removed in Wave C1a
-PASS=$((PASS + 1))
 
 # 158. PR E: Performance Tier Transparency (LSP Effect Tier Hover/Inlay Hints, `--report-effects`, `-W`/`-Wno-`/`-D` & L3 Lints)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/effect_tier_transparency.sh
@@ -38764,15 +38763,23 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/spec_first_wave2a_arith.sh
 PASS=$((PASS + 1))
 
-# 186. Wave C1a: removed dead-weight flags & syntax fail closed while one-shot L3 & default exhaustiveness stay intact
-"$PYTHON" - "$SIDRA_BIN" <<'PY'
+# 186. Wave C1a + Review-to-Verify regressions: removed flags & syntax fail closed with exact diagnostics,
+#      script mode never splits `exhaustive match`/`reify { ... }`, cross-guard & same-arm implicit double `resume`
+#      rejected in check/eval/build, deferred `?` in `let f = y -> y?; f(x)` works, `run` rejects removed flags before input,
+#      and `pub opaque data ... invariant` + one-shot L3 stay intact.
+"$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" <<'PY'
 import pathlib, subprocess, sys, tempfile
 
-sidra = sys.argv[1]
+sidra, rt = sys.argv[1], sys.argv[2]
 with tempfile.TemporaryDirectory() as td:
     p = pathlib.Path(td)
+    exe = p / "out_bin"
+
+    # A. One-shot L3 (`resumeWith`/`tryDiscontinue`) & `pub opaque data ... invariant` remain accepted
     ok_src = p / "ok.sdr"
     ok_src.write_text(
+        "pub opaque data Pos { Pos(Int) }\n"
+        "    invariant p -> match p { Pos(n) -> n > 0 }\n"
         "effect Ask { def ask(): Int }\n"
         "def main(): Int = match Ask.ask() {\n"
         "    v -> v,\n"
@@ -38781,26 +38788,124 @@ with tempfile.TemporaryDirectory() as td:
         encoding="utf-8",
     )
     r_ok = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(ok_src)], capture_output=True, text=True)
-    assert r_ok.returncode == 0, f"one-shot L3 check failed: {r_ok.stdout}{r_ok.stderr}"
-    for args in [
-        ["verify", "--no-project", "--emit-lean", str(p / "lean"), str(ok_src)],
-        ["verify", "--no-project", "--check-lean-lock", str(ok_src)],
-        ["build", "--no-project", "--verified-opt", str(ok_src)],
+    assert r_ok.returncode == 0, f"one-shot L3 + opaque invariant check failed: {r_ok.stdout}{r_ok.stderr}"
+
+    # B. P1-4: Removed flags rejected before input (incl. `sidra run` MUST NOT exec or leak to argv),
+    #          while user args after input / `--` are still passed through.
+    argv_src = p / "argv.sdr"
+    argv_src.write_text(
+        'use sys.env.{argAt, argCount}\n'
+        'def main(): Void = printLn(if (argCount() > 1) argAt(1) else "empty")\n',
+        encoding="utf-8",
+    )
+    for args, needle in [
+        (["verify", "--no-project", "--emit-lean", str(p / "lean"), str(ok_src)], "--emit-lean"),
+        (["verify", "--no-project", "--check-lean-lock", str(ok_src)], "--check-lean-lock"),
+        (["build", "--no-project", "--verified-opt", str(ok_src)], "--verified-opt"),
+        (["run", "--no-project", "--no-cache", "--runtime", rt, "--verified-opt", str(argv_src)], "removed"),
+        (["run", "--no-project", "--no-cache", "--runtime", rt, "--emit-lean", str(p / "lean"), str(argv_src)], "removed"),
+        (["run", "--no-project", "--no-cache", "--runtime", rt, "--check-lean-lock", str(argv_src)], "removed"),
+        (["run", "--no-project", "--no-cache", "--runtime", rt, "--unknown-xyz", str(argv_src)], "Unknown option"),
     ]:
         r = subprocess.run([sidra] + args, capture_output=True, text=True)
-        assert r.returncode != 0, f"expected rejection for {args}, got rc=0"
-    neg_cases = {
-        "multi_k": "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), multi k -> resumeWith(k, 1) }\n",
-        "reify": "def main(): Option Int = reify { let x = Some(1)?; x }\n",
-        "exhaustive_match": "data C { A, B }\ndef f(c: C): Int = exhaustive match c { A -> 1, B -> 2 }\ndef main(): Int = f(A)\n",
-        "opaque_invariant": "pub opaque data Pos { Pos(Int) }\n    invariant p -> match p { Pos(n) -> n > 0 }\ndef main(): Int = 0\n",
-        "default_non_exhaustive": "data C { A, B }\ndef f(c: C): Int = match c { A -> 1 }\ndef main(): Int = f(A)\n",
+        out = r.stdout + r.stderr
+        assert r.returncode != 0 and needle in out and "--verified-opt\n" != r.stdout, (args, r.returncode, out)
+    # Legal passthrough after input file & after `--`
+    r_pass1 = subprocess.run([sidra, "run", "--no-project", "--no-cache", "--runtime", rt, str(argv_src), "--verified-opt"], capture_output=True, text=True)
+    assert r_pass1.returncode == 0 and r_pass1.stdout.strip() == "--verified-opt", (r_pass1.returncode, r_pass1.stdout, r_pass1.stderr)
+    r_pass2 = subprocess.run([sidra, "run", "--no-project", "--no-cache", "--runtime", rt, str(argv_src), "--", "--verified-opt"], capture_output=True, text=True)
+    assert r_pass2.returncode == 0 and r_pass2.stdout.strip() == "--verified-opt", (r_pass2.returncode, r_pass2.stdout, r_pass2.stderr)
+
+    # C. P1-1: Removed syntax fails with exact syntax diagnostic (both with & without `def main` and with shadowing defs)
+    neg_syntax = {
+        "multi_k": ("effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), multi k -> resumeWith(k, 1) }\n", "multi-shot"),
+        "reify_main": ("def main(): Option Int = reify { let x = Some(1)?; x }\n", "'reify { ... }' has been removed"),
+        "reify_script_shadow": ('def reify: Option Void = None\ndef f(): Option Void = reify { printLn("body") }\nprintLn(match f() { Some(_) -> "some", None -> "none" })\n', "'reify { ... }' has been removed"),
+        "exhaustive_main": ("data C { A, B }\ndef f(c: C): Int = exhaustive match c { A -> 1, B -> 2 }\ndef main(): Int = f(A)\n", "'exhaustive match' has been removed"),
+        "exhaustive_script_shadow": ('def exhaustive: Void = ()\ndef f(): Void = exhaustive match true { true -> printLn("body"), false -> () }\nprintLn("start")\nf()\n', "'exhaustive match' has been removed"),
+        "default_non_exhaustive": ("data C { A, B }\ndef f(c: C): Int = match c { A -> 1 }\ndef main(): Int = f(A)\n", "Non-exhaustive"),
     }
-    for name, src in neg_cases.items():
+    for name, (src, needle) in neg_syntax.items():
         fp = p / f"{name}.sdr"
         fp.write_text(src, encoding="utf-8")
         r = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(fp)], capture_output=True, text=True)
-        assert r.returncode != 0, f"expected rejection for {name}, got rc=0"
+        out = r.stdout + r.stderr
+        assert r.returncode != 0 and needle in out and "cannot mix top-level script statements" not in out, (name, r.returncode, out)
+    # Legal identifier uses of `reify` and `exhaustive` (incl. `match reify { ... }` & newline separation)
+    leg_src = p / "legal_ids.sdr"
+    leg_src.write_text(
+        "def f(reify: Option Int, exhaustive: Int): Int = match reify { Some(x) -> x + exhaustive, None -> exhaustive }\n"
+        "def g(): Int = { let exhaustive = 5; let _ = exhaustive\n match Some(1) { Some(v) -> v, None -> 0 } }\n"
+        "def main(): Int = f(Some(1), 2) + g()\n",
+        encoding="utf-8",
+    )
+    r_leg = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(leg_src)], capture_output=True, text=True)
+    assert r_leg.returncode == 0, f"legal reify/exhaustive identifiers rejected: {r_leg.stdout}{r_leg.stderr}"
+
+    # D. P1-2: Cross-guard & same-arm implicit double `resume` rejected in check, eval, and build
+    for gname, gsrc in [
+        ("cross_guard", 'use std.str.intToStr\neffect Ask { def ask(): Int }\ndef main(): Void = printLn(intToStr(match Ask.ask() + 10 { effect Ask.ask() if (resume(1) == 0) -> 0, effect Ask.ask() -> resume(2) }))\n'),
+        ("same_arm", 'effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { effect Ask.ask() -> { let _ = resume(1); resume(2) } }\n'),
+    ]:
+        gp = p / f"{gname}.sdr"
+        gp.write_text(gsrc, encoding="utf-8")
+        for cmd in [
+            [sidra, "check", "--no-project", "--no-cache", str(gp)],
+            [sidra, "eval", "--no-project", "--no-cache", "-"],
+            [sidra, "build", "--no-project", "--no-cache", "--runtime", rt, "-o", str(exe), str(gp)],
+        ]:
+            rg = subprocess.run(cmd, input=gsrc if cmd[1] == "eval" else None, capture_output=True, text=True)
+            assert rg.returncode != 0 and "multi-shot" in (rg.stdout + rg.stderr), (gname, cmd[1], rg.returncode, rg.stdout + rg.stderr)
+    # Distinct ops with single guard resume each must still pass
+    dist_src = p / "distinct_ops.sdr"
+    dist_src.write_text(
+        "use std.str.intToStr\n"
+        "effect A { def a(): Int }\n"
+        "effect B { def b(): Int }\n"
+        "def main(): Void = printLn(intToStr(match A.a() + B.b() { effect A.a() if (resume(1) == 0) -> 0, effect A.a() -> 5, effect B.b() -> resume(10) }))\n",
+        encoding="utf-8",
+    )
+    assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(dist_src)], capture_output=True, text=True).returncode == 0
+    # Shadowed `resume` in guard/body must not count as implicit resume
+    sh_src = p / "shadow_resume.sdr"
+    sh_src.write_text(
+        "effect A { def a(resume: Int): Int }\n"
+        "def main(): Int = match A.a(1) { effect A.a(resume) if (resume == 0) -> 0, effect A.a(resume) -> resume + 1 }\n",
+        encoding="utf-8",
+    )
+    assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(sh_src)], capture_output=True, text=True).returncode == 0
+
+    # E. P1-3: Deferred `?` in `let f = y -> y?; f(x)` for Result/Fail & Option/Missing (unannotated & annotated)
+    p13_src = p / "p13_defer_try.sdr"
+    p13_src.write_text(
+        'use std.eff.{Fail, runFail, Missing, runMissing}\n'
+        'def rUnann(x: Result Int String): Int / Fail String = { let f = y -> y?; f(x) }\n'
+        'def rAnnot(x: Result Int String): Int / Fail String = { let f = (y: Result Int String) -> y?; f(x) }\n'
+        'def oUnann(x: Option Int): Int / Missing = { let f = y -> y?; f(x) }\n'
+        'def oAnnot(x: Option Int): Int / Missing = { let f = (y: Option Int) -> y?; f(x) }\n'
+        'def bothRes(x: Result Int String): Int / {Fail String, Missing} = { let f = y -> y?; f(x) }\n'
+        'def bothOpt(x: Option Int): Int / {Fail String, Missing} = { let f = y -> y?; f(x) }\n'
+        'def main(): Void = {\n'
+        '    let s1 = match runFail(() -> rUnann(Err("caught"))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    let s2 = match runFail(() -> rAnnot(Err("a"))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    let s3 = match runMissing(() -> oUnann(None)) { Some(_) -> "bad", None -> "miss" };\n'
+        '    let s4 = match runMissing(() -> oAnnot(None)) { Some(_) -> "bad", None -> "m" };\n'
+        '    let s5 = match runFail(() -> runMissing(() -> bothRes(Err("br")))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    let s6 = match runFail(() -> runMissing(() -> bothOpt(None))) { Ok(Some(_)) -> "bad", Ok(None) -> "bo", Err(_) -> "e" };\n'
+        '    printLn(s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + s5 + "|" + s6)\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(p13_src)], capture_output=True, text=True).returncode == 0
+    r_ev = subprocess.run([sidra, "eval", "--no-project", "--no-cache", "-"], input=p13_src.read_text(encoding="utf-8"), capture_output=True, text=True)
+    assert r_ev.returncode == 0 and r_ev.stdout.strip() == "caught|a|miss|m|br|bo", (r_ev.returncode, r_ev.stdout, r_ev.stderr)
+    r_nb = subprocess.run([sidra, "build", "--no-project", "--no-cache", "--runtime", rt, "-o", str(exe), str(p13_src)], capture_output=True, text=True)
+    assert r_nb.returncode == 0, r_nb.stderr
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip() == "caught|a|miss|m|br|bo"
+    # No-effect negative: `let f = y -> y?; f(1)` must still be rejected
+    p13_neg = p / "p13_neg.sdr"
+    p13_neg.write_text("def bad(): Int = { let f = y -> y?; f(1) }\ndef main(): Int = bad()\n", encoding="utf-8")
+    assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(p13_neg)], capture_output=True, text=True).returncode != 0
 print("PASS [wave_c1a_removed_flags_and_syntax]")
 PY
 PASS=$((PASS + 1))

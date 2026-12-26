@@ -32,6 +32,7 @@ use ast.{
     FunDep,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
     DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived, hasAttrOpaque,
+    TypeInvariantClause,
     Def, UseSpec, UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule,
     encodeOpName, isDefinableOp, builtinBinOpFromStr, infixPrecedence, isRightAssocOp,
@@ -2053,6 +2054,30 @@ def parseInterpStrExpr(s: SdrCursor, state: ParseState, startSp: Span): SdrResul
     Ok(mkForm(unionSpan(startSp, @endSp), ExInterpStr(listRev(@partsRev))))
 }
 
+/// Classification of an identifier followed by the next token for removed Wave C1a syntax.
+/// Returns: 0 = normal identifier, 1 = removed `exhaustive match`, 2 = removed `reify { ... }`.
+pub verified def classifyRemovedSyntaxFollow(
+    isExhaustiveKw: Bool,
+    isReifyKw: Bool,
+    nextIsMatch: Bool,
+    nextIsLBrace: Bool,
+    nextHadNewline: Bool,
+    inMatchScrut: Bool,
+    inForHeader: Bool
+): Int
+    requires !(isExhaustiveKw && isReifyKw)
+    ensures r -> r == 0 || r == 1 || r == 2
+    ensures r -> (!isExhaustiveKw && !isReifyKw) ==> r == 0
+    ensures r -> nextHadNewline ==> r == 0
+    ensures r -> (isExhaustiveKw && nextIsMatch && !nextHadNewline) ==> r == 1
+    ensures r -> (isExhaustiveKw && (!nextIsMatch || nextHadNewline)) ==> r == 0
+    ensures r -> (isReifyKw && nextIsLBrace && !nextHadNewline && !inMatchScrut && !inForHeader) ==> r == 2
+    ensures r -> (isReifyKw && (inMatchScrut || inForHeader || !nextIsLBrace || nextHadNewline)) ==> r == 0
+= if (nextHadNewline) 0
+  else if (isExhaustiveKw && nextIsMatch) 1
+  else if (isReifyKw && nextIsLBrace && !inMatchScrut && !inForHeader) 2
+  else 0
+
 def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekTok(s) {
     None -> fail("expression")(s),
     Some(e) -> {
@@ -2214,7 +2239,30 @@ def parseAtomExpr(s: SdrCursor, state: ParseState): SdrResult Form = match peekT
             },
             TkIdent(name) -> {
                 let _ = bumpTok(s)?;
-                if (name == "local" && !hadNewline(s)) {
+                let removedSyntax = classifyRemovedSyntaxFollow(
+                    name == "exhaustive",
+                    name == "reify",
+                    atTok(s, TkMatch),
+                    atTok(s, TkLBrace),
+                    hadNewline(s),
+                    @state.inMatchScrut,
+                    @state.inForHeader
+                );
+                if (removedSyntax == 1) {
+                    failSpanMsgHint(
+                        s,
+                        tSp,
+                        "'exhaustive match' has been removed",
+                        "use plain 'match'; pattern exhaustiveness checking is enabled by default"
+                    )
+                } else if (removedSyntax == 2) {
+                    failSpanMsgHint(
+                        s,
+                        tSp,
+                        "'reify { ... }' has been removed",
+                        "use Direct-Style '/ Fail E' / '/ Missing' or explicit 'match ... effect' handlers"
+                    )
+                } else if (name == "local" && !hadNewline(s)) {
                     match peekTok(s) {
                         Some(nt) -> match nt.kind {
                             TkCell -> {
@@ -2873,6 +2921,45 @@ def isRecordShorthandAfterLBrace(s: SdrCursor): Bool =
         _ -> false,
     }
 
+def parseDataInvariantsLoop(
+    s: SdrCursor,
+    state: ParseState,
+    dname: String,
+    isOpaque: Bool,
+    accRev: List TypeInvariantClause
+): SdrResult (List TypeInvariantClause) =
+    if (atTok(s, TkIdent("invariant"))) {
+        let kwSp = toAstSpan(bumpTok(s)?.span);
+        commit(s);
+        if (!isOpaque) {
+            failSpanMsgHint(
+                s,
+                kwSp,
+                "type-level `invariant` is only allowed on `pub opaque data` declarations",
+                "write `pub opaque data " + dname + " ... invariant x -> ...` so external modules cannot construct invalid values"
+            )
+        } else {
+            match opt(backtrack(parseEnsuresBindArrow))(s)? {
+                Some((bsp, bname)) -> {
+                    let invE = parseExprCur(s, state)?;
+                    let clause = TypeInvariantClause {
+                        tiBind: bname,
+                        tiBindSpan: bsp,
+                        tiSpan: unionSpan(kwSp, invE.pos),
+                        tiExpr: invE,
+                    };
+                    parseDataInvariantsLoop(s, state, dname, isOpaque, Cons(clause, accRev))
+                },
+                None -> failSpanMsgHint(
+                    s,
+                    curAstSpan(s),
+                    "expected `<name> -> <expr>` after `invariant` on `pub opaque data " + dname + "`",
+                    "bind the value being constrained, e.g. `invariant r -> r.w > 0.0`"
+                ),
+            }
+        }
+    } else Ok(listRev(accRev))
+
 def parseDataDefBody(
     s: SdrCursor,
     state: ParseState,
@@ -2914,12 +3001,22 @@ def parseDataDefBody(
         let derived =
             if (tryEatSym(s, ":")) sepBy1((sc) -> parseConceptName(sc, state), skipTok(TkComma))(s)?
             else Nil;
-        let fullSp = match derived {
-            Nil -> unionSpan(startSp, bodyCloseSp),
+        let invs = parseDataInvariantsLoop(s, state, dname, hasAttrOpaque(attrs), Nil)?;
+        if (match invs { Cons(_, _) -> true, Nil -> false } && atTok(s, TkSym(":"))) {
+            failSpanMsgHint(
+                s,
+                curAstSpan(s),
+                "deriving clause on `data " + dname + "` must appear before `invariant`",
+                "write `pub opaque data " + dname + " { ... } : Eq invariant x -> ...`"
+            )
+        } else {
+        let fullSp = match (derived, invs) {
+            (Nil, Nil) -> unionSpan(startSp, bodyCloseSp),
             _ -> toAstSpan(spanFrom(s, startSp.start)),
         };
         let extraItems = buildDerivedItems(derived, dname, tparams, variants, fullSp, vis);
-        Ok((Def { ident: dname, dpos: fullSp, vis: vis, attrs: attrs, item: ItAlg(tparams, variants) }, extraItems))
+        Ok((Def { ident: dname, dpos: fullSp, vis: vis, attrs: attrs, item: ItAlg(tparams, variants, invs) }, extraItems))
+        }
     }
 }
 

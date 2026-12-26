@@ -21,18 +21,18 @@ use ast.{
 }
 use diag.{diagGetFile, diagTakeDeniedErrors, diagSetErrors, diagFormatErrorList}
 use sym.{SymTable, SymId, symTableNew, symIntern}
-use infer.{InferOutput, AdtInfo, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
+use infer.{InferOutput, AdtInfo, TypeInvMeta, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
 use core.ir.{TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, pureTotalIntrinsicNames, coreTermMayHaveSideEffectsWithMemo}
 use core.{
     ContractKeep, ContractErase, ContractCheck, parseContractMode,
-    CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, inlineTinyLeafFns, runMonomorphizationWorklist, transLambda, transformForm
+    CoreProgram, FunDef, GlobalValDef, ExternDef, KCtx, EscapeInfo, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm
 }
 use core.lower.stripSchemeModes
 use core.ir.{Instantiation, MonoReplCtx, isTypeConcrete}
 use core.mono.{rewriteCallsInTermBound, cleanMonoFunDef}
 use core.boundary.{formContainsBoundaryOrTry, lowerFormBoundariesAndTries}
-use core.effects.arm.{checkEffectTierLints, checkEffectTierLintsCollect}
+use core.effects.arm.{checkEffectTierLints, checkEffectTierLintsCollect, checkHandlerSingleShotInForm}
 use core.effects.lowerEffectsInCoreMode
 use core.contracts.{lowerContractsInProgramFns}
 use core.tailrec.{lowerTailRecInProgramFns, tryLowerTailRecFn}
@@ -150,6 +150,7 @@ def newKCtx(
     liftedFnSet: Map String Bool,
     adtReg: Map String AdtInfo,
     adtNames: Vec String,
+    adtInvs: Map String (List TypeInvMeta),
     pubFns: Map String Bool,
     fnModOwner: Map String String,
     ctorMap: Map String (String, VariantInfo),
@@ -185,6 +186,7 @@ def newKCtx(
     kEffOpKinds: mapNew(),
     kAdtReg: adtReg,
     kAdtNames: adtNames,
+    kAdtInvs: adtInvs,
     kPubFns: pubFns,
     kFnModOwner: fnModOwner,
     kFnModifies: mapNew(),
@@ -333,7 +335,7 @@ pub def pruneNativeExecutable(prog: CoreProgram, exports: List String): CoreProg
         coreFns: prog.coreFns, coreFnNames: names, coreGlobals: liveGlobals,
         coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
         coreCExports: prog.coreCExports, coreCtors: prog.coreCtors, coreAdtReg: prog.coreAdtReg,
-        coreAdtNames: prog.coreAdtNames, corePubFns: prog.corePubFns, coreFnModOwner: prog.coreFnModOwner, coreFnModifies: prog.coreFnModifies, coreEscape: prog.coreEscape, coreVerifiedFns: prog.coreVerifiedFns,
+        coreAdtNames: prog.coreAdtNames, coreAdtInvs: prog.coreAdtInvs, corePubFns: prog.corePubFns, coreFnModOwner: prog.coreFnModOwner, coreFnModifies: prog.coreFnModifies, coreEscape: prog.coreEscape, coreVerifiedFns: prog.coreVerifiedFns,
         coreOrigFnNames: prog.coreOrigFnNames, coreLiftedFns: prog.coreLiftedFns,
         coreMonoClsOwner: prog.coreMonoClsOwner,
         coreUnseededPolyFns: prog.coreUnseededPolyFns, coreAliasTys: prog.coreAliasTys,
@@ -464,6 +466,94 @@ def runCoreOptPasses(
         fns, nsLive, gLive, adtReg, nextBinderId, strLitPure
     );
     (nsLive, gFinal, ctfeFolded, optPrunedDeps)
+}
+
+pub def prepareVerifiedOptCore(
+    prog: CoreProgram,
+    safeFns: Map String Bool,
+    enableInline: Bool
+): CoreProgram = {
+    let fns2: Map String FunDef = mapNew();
+    forEach(prog.coreFnNames, nm -> forEach(mapGet(prog.coreFns, nm), (fd: FunDef) -> {
+        let keepReq = mapContains(safeFns, nm);
+        mapInsert(fns2, nm, withFunBody(fd, eraseContractsTerm(fd.fnBody, keepReq, prog.coreFns, prog.coreExterns)))
+    }));
+    let globs2 = listMap(prog.coreGlobals, (gv: GlobalValDef) -> GlobalValDef {
+        gvName: gv.gvName,
+        gvSpan: gv.gvSpan,
+        gvTy: gv.gvTy,
+        gvInit: eraseContractsTerm(gv.gvInit, false, prog.coreFns, prog.coreExterns),
+    });
+    let (finalNames, finalGlobs, finalEscape, finalCtfeFolded) =
+        if (enableInline) {
+            // Restrict leaf inlining into `safeFns` callers: only inline leaves that are also
+            // in `safeFns` or contain no checked div/rem/array operations.
+            let nextBinderId = cell 0;
+            let curGlobals = cell globs2;
+            let pass = cell 0;
+            while (@pass < 2) {
+                let unverifiedLeaves: Map String FunDef = mapNew();
+                let safeLeaves: Map String FunDef = mapNew();
+                let leafCount = cell 0;
+                forEach(prog.coreFnNames, fnm -> forEach(mapGet(fns2, fnm), (fd: FunDef) ->
+                    if (isEligibleTinyLeafFn(fd, fns2, prog.coreExterns)) {
+                        if (!mapContains(safeFns, fnm)) mapInsert(unverifiedLeaves, fnm, fd);
+                        if (mapContains(safeFns, fnm) || !termHasCheckedOp(fd.fnBody, fns2, prog.coreExterns)) {
+                            mapInsert(safeLeaves, fnm, fd)
+                        };
+                        leafCount <- @leafCount + 1
+                    }
+                ));
+                if (@leafCount > 0) {
+                    forEach(prog.coreFnNames, fnm -> forEach(mapGet(fns2, fnm), (fd: FunDef) -> {
+                        let allowedLeaves = if (mapContains(safeFns, fnm)) safeLeaves else unverifiedLeaves;
+                        mapInsert(fns2, fnm, withFunBody(fd, rewriteTermInlineLeaves(fnm, fd.fnBody, allowedLeaves, nextBinderId)))
+                    }));
+                    curGlobals <- listMap(@curGlobals, (gv: GlobalValDef) -> GlobalValDef {
+                        gvName: gv.gvName,
+                        gvSpan: gv.gvSpan,
+                        gvTy: gv.gvTy,
+                        gvInit: rewriteTermInlineLeaves("", gv.gvInit, unverifiedLeaves, nextBinderId),
+                    })
+                };
+                pass <- @pass + 1
+            };
+            // Run HOF combinator/closure/loop optimization on all functions (including `safeFns` for
+            // `$spec$`/`$flat$`/known-constructor reduction), while blocking regular function/closure
+            // inlining across the `safeFns` boundary in both directions (`coSkipFns = safeFns`).
+            let (voptCtorMap, adtVec) = buildCtorMap(prog.coreAdtReg, prog.coreAdtNames);
+            let (nsOpt, sdrOpt2, voptCtfeFolded, _) = runCoreOptPasses(
+                fns2, prog.coreOrigFnNames, prog.coreFnNames, @curGlobals, prog.coreExterns,
+                prog.coreCExports, prog.coreCtors, prog.coreAdtReg, voptCtorMap,
+                prog.coreVerifiedFns, prog.coreLiftedFns, None, safeFns, nextBinderId, false, false, None
+            );
+            let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
+            (nsOpt, sdrOpt2, escOpt, voptCtfeFolded)
+        } else (prog.coreFnNames, globs2, prog.coreEscape, prog.coreCtfeFolded);
+    CoreProgram {
+        coreFns: fns2,
+        coreFnNames: finalNames,
+        coreGlobals: finalGlobs,
+        coreExterns: prog.coreExterns,
+        coreExternNames: prog.coreExternNames,
+        coreCExports: prog.coreCExports,
+        coreCtors: prog.coreCtors,
+        coreAdtReg: prog.coreAdtReg,
+        coreAdtNames: prog.coreAdtNames,
+        coreAdtInvs: prog.coreAdtInvs,
+        corePubFns: prog.corePubFns,
+        coreFnModOwner: prog.coreFnModOwner,
+        coreFnModifies: prog.coreFnModifies,
+        coreEscape: finalEscape,
+        coreVerifiedFns: prog.coreVerifiedFns,
+        coreOrigFnNames: prog.coreOrigFnNames,
+        coreLiftedFns: prog.coreLiftedFns,
+        coreMonoClsOwner: prog.coreMonoClsOwner,
+        coreUnseededPolyFns: prog.coreUnseededPolyFns,
+        coreAliasTys: prog.coreAliasTys,
+        coreCtfeFolded: finalCtfeFolded,
+        corePrunedGlobDeps: prog.corePrunedGlobDeps,
+    }
 }
 
 // ============================================================================
@@ -696,7 +786,7 @@ def parLowerOneDef(wEnv: ParLowerWorkerEnv, task: ParLowerTask): ParLowerDefResu
     forEach(mapGet(wEnv.plwFnModOwner, d.ident), om -> mapInsert(wModMap, d.ident, om));
     let wCtx = newKCtx(
         d.ident, mapNew(), wEnv.plwGlobalValSet, wEnv.plwExterns, wEnv.plwTopDirect, mapNew(),
-        wEnv.plwAdtReg, wEnv.plwAdtNames, mapNew(), wModMap, wEnv.plwCtorMap, wEnv.plwConceptReg, wEnv.plwInstanceReg,
+        wEnv.plwAdtReg, wEnv.plwAdtNames, mapNew(), mapNew(), wModMap, wEnv.plwCtorMap, wEnv.plwConceptReg, wEnv.plwInstanceReg,
         Nil, mapNew(), wEnv.plwSyms, wEnv.plwInstanceByConcept, wEnv.plwConceptMethods,
         wEnv.plwEffectReg, wEnv.plwContractMode, wEnv.plwVerifiedFns, mapNew(), None
     );
@@ -835,7 +925,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     let ctx = newKCtx(
         "", mapWithCapacity(nDefs), globalValSet, mapNew(), mapWithCapacity(nDefs),
         mapWithCapacity(if (nDefs > 64) nDefs / 2 else 16),
-        inf.adtReg, inf.adtNames, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
+        inf.adtReg, inf.adtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
         inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
         inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapWithCapacity(nDefs), replCtxOpt
     );
@@ -979,6 +1069,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
             coreCtors: Nil,
             coreAdtReg: inf.adtReg,
             coreAdtNames: Nil,
+            coreAdtInvs: inf.adtInvs,
             corePubFns: mapNew(),
             coreFnModOwner: inf.defModOwner,
             coreFnModifies: mapNew(),
@@ -1120,6 +1211,7 @@ def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInl
                                 coreCtors: ctorList,
                                 coreAdtReg: inf.adtReg,
                                 coreAdtNames: vecToList(inf.adtNames),
+                                coreAdtInvs: ctx.kAdtInvs,
                                 corePubFns: ctx.kPubFns,
                                 coreFnModOwner: ctx.kFnModOwner,
                                 coreFnModifies: ctx.kFnModifies,
@@ -1247,6 +1339,9 @@ pub def lowerToCoreForCheckWithLinted(inf: InferOutput): Result (Map String Bool
     forEach(inf.defs, (d: Def) -> if (!mapContains(inf.skippedDefs, d.ident)) match d.item {
         ItForm(f) -> {
             checkFormFastScan(f, Nil, topDirect, extFnPtrs, errOut, hasLocalStack);
+            if (match @errOut { None -> mapLen(inf.effectReg) > 0, Some(_) -> false }) {
+                checkHandlerSingleShotInForm(f, errOut)
+            };
             if (match @errOut { None -> formContainsBoundaryOrTry(f), Some(_) -> false }) {
                 let _ = lowerFormBoundariesAndTries(f, errOut);
                 ()
@@ -1492,7 +1587,7 @@ pub def lowerDirtyDefsToCoreIncremental(
     let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
     let ctx = newKCtx(
         "", kGlobalFns, globalValSet, savedExterns, kTopDirect, mapNew(),
-        inf.adtReg, inf.adtNames, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
+        inf.adtReg, inf.adtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
         inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
         inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapNew(), None
     );

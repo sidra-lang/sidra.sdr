@@ -399,8 +399,54 @@ def rewriteFreeResumeVar(f: Form, repl: String): Form = match f.node {
     _ -> mapChildren(f, ch -> rewriteFreeResumeVar(ch, repl)),
 }
 
-def addUse(a: Int, b: Int): Int = if (a + b >= 2) 2 else a + b
-def maxUse(a: Int, b: Int): Int = if (a >= b) a else b
+/// Saturating use-count addition on {0, 1, 2} (2 denotes >= 2 / multi-shot).
+pub verified def addUseBounded(a: Int, b: Int): Int
+    requires a >= 0 && a <= 2 && b >= 0 && b <= 2
+    ensures r -> r >= 0 && r <= 2
+    ensures r -> (a + b >= 2) ==> (r == 2)
+    ensures r -> (a + b < 2) ==> (r == a + b)
+= if (a + b >= 2) 2 else a + b
+
+/// Mutually-exclusive branch merge on {0, 1, 2}: max, not sum.
+pub verified def maxUseBounded(a: Int, b: Int): Int
+    requires a >= 0 && a <= 2 && b >= 0 && b <= 2
+    ensures r -> r >= a && r >= b && r <= 2
+    ensures r -> (r == a || r == b)
+= if (a >= b) a else b
+
+/// Per-arm sequential guard-fallthrough state transition for one effect operation.
+/// Returns `(nextPriorGuards, armRejected)`.
+/// Prior false-guard consumption (`priorGuards`) is monotone and never cleared on fallthrough.
+pub verified def armShotStep(
+    priorGuards: Int,
+    guardUses: Int,
+    bodyUses: Int,
+    isImplicit: Bool,
+    isShadowed: Bool
+): (Int, Bool)
+    requires priorGuards >= 0 && priorGuards <= 2
+    requires guardUses >= 0 && guardUses <= 2
+    requires bodyUses >= 0 && bodyUses <= 2
+    ensures res -> {
+        let (nextP, rej) = res;
+        nextP >= priorGuards && nextP <= 2
+        && ((!isImplicit || isShadowed) ==> (nextP == priorGuards && !rej))
+        && ((isImplicit && !isShadowed) ==> (
+            (rej <==> (priorGuards + guardUses + bodyUses >= 2))
+            && ((priorGuards + guardUses >= 2) ==> (nextP == 2))
+            && ((priorGuards + guardUses < 2) ==> (nextP == priorGuards + guardUses))
+        ))
+    }
+= if (!isImplicit || isShadowed) {
+    (priorGuards, false)
+} else {
+    let afterGuard = addUseBounded(priorGuards, guardUses);
+    let total = addUseBounded(afterGuard, bodyUses);
+    (afterGuard, total >= 2)
+}
+
+def addUse(a: Int, b: Int): Int = addUseBounded(a, b)
+def maxUse(a: Int, b: Int): Int = maxUseBounded(a, b)
 
 def countMatchArmsUses(arms: List MatchArm, varName: String): Int = {
     let best = cell 0;
@@ -421,16 +467,13 @@ def innerEffArmsMayMultiResume(eArms: List EffectArm): Bool = {
     let multi = cell false;
     let priorGuards = cell 0;
     forEach(eArms, (ea: EffectArm) -> if (!@multi) {
-        match ea.eaContVar {
-            Some(_) -> (),
-            None ->
-                if (!any(ea.eaArgPats, p -> patBindsName(p, "resume"))) {
-                    let gu = match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 };
-                    let bu = countFreeResumeUses(ea.eaBody, "resume");
-                    if (addUse(@priorGuards, addUse(gu, bu)) >= 2) multi <- true;
-                    priorGuards <- addUse(@priorGuards, gu)
-                },
-        }
+        let isImplicit = match ea.eaContVar { Some(_) -> false, None -> true };
+        let isShadowed = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+        let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 } else 0;
+        let bu = if (isImplicit && !isShadowed) countFreeResumeUses(ea.eaBody, "resume") else 0;
+        let (nextP, rej) = armShotStep(@priorGuards, gu, bu, isImplicit, isShadowed);
+        if (rej) multi <- true;
+        priorGuards <- nextP
     });
     @multi
 }
@@ -502,6 +545,89 @@ def multiResumeErr(ea: EffectArm): String =
         "multi-shot effect continuations are not supported (" + multiResumeReason(ea) + ")",
         "call 'resume' at most once per path, or bind a one-shot continuation ', k'"
     )
+
+def multiResumeCrossGuardErr(ea: EffectArm): String =
+    formatSpanDiagHint(
+        "effect",
+        ea.eaPos,
+        "multi-shot effect continuations are not supported (prior sibling guard may already have called 'resume')",
+        "avoid calling 'resume' in sibling effect arm guards, or bind a one-shot continuation ', k'"
+    )
+
+/// Single source of truth for per-operation implicit `resume` single-shot admission
+/// across sibling arms in source order (shared by `sidra check` and Core lowering).
+pub def checkOpArmsSingleShot(opArms: List EffectArm): Result Void String = {
+    let priorGuards = cell 0;
+    let errOpt: Cell (Option String) = cell None;
+    forEach(opArms, (ea: EffectArm) -> match @errOpt {
+        Some(_) -> (),
+        None -> {
+            let isImplicit = match ea.eaContVar { Some(_) -> false, None -> true };
+            let isShadowed = any(ea.eaArgPats, p -> patBindsName(p, "resume"));
+            let gu = if (isImplicit && !isShadowed) match ea.eaGuard { Some(g) -> countFreeResumeUses(g, "resume"), None -> 0 } else 0;
+            let bu = if (isImplicit && !isShadowed) countFreeResumeUses(ea.eaBody, "resume") else 0;
+            let prevP = @priorGuards;
+            let (nextP, rej) = armShotStep(prevP, gu, bu, isImplicit, isShadowed);
+            if (rej) {
+                errOpt <- Some(
+                    if (addUseBounded(gu, bu) >= 2) multiResumeErr(ea)
+                    else multiResumeCrossGuardErr(ea)
+                )
+            };
+            priorGuards <- nextP
+        },
+    });
+    match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(()),
+    }
+}
+
+/// Fast O(AST) check enforcing single-shot implicit `resume` per `(eff, op)` group
+/// across all `match ... effect` handlers in `f` (used by `sidra check`).
+pub def checkHandlerSingleShotInForm(f: Form, errOut: Cell (Option String)): Void =
+    match @errOut {
+        Some(_) -> (),
+        None -> {
+            match f.node {
+                ExHandle(scrut, valArms, effArms) -> {
+                    let opGroups: Map String (List EffectArm) = mapNew();
+                    let opOrderRev: Cell (List String) = cell Nil;
+                    forEach(effArms, (ea: EffectArm) -> {
+                        let key = ea.eaEffName + "." + ea.eaOpName;
+                        match mapGet(opGroups, key) {
+                            Some(prev) -> mapInsert(opGroups, key, Cons(ea, prev)),
+                            None -> {
+                                mapInsert(opGroups, key, [ea]);
+                                opOrderRev <- Cons(key, @opOrderRev)
+                            },
+                        }
+                    });
+                    forEach(listRev(@opOrderRev), key ->
+                        if (match @errOut { None -> true, Some(_) -> false }) {
+                            match mapGet(opGroups, key) {
+                                Some(revArms) -> match checkOpArmsSingleShot(listRev(revArms)) {
+                                    Ok(()) -> (),
+                                    Err(emsg) -> errOut <- Some(emsg),
+                                },
+                                None -> (),
+                            }
+                        }
+                    );
+                    checkHandlerSingleShotInForm(scrut, errOut);
+                    forEach(valArms, (va: MatchArm) -> {
+                        match va.guard { Some(g) -> checkHandlerSingleShotInForm(g, errOut), None -> () };
+                        checkHandlerSingleShotInForm(va.body, errOut)
+                    });
+                    forEach(effArms, (ea: EffectArm) -> {
+                        match ea.eaGuard { Some(g) -> checkHandlerSingleShotInForm(g, errOut), None -> () };
+                        checkHandlerSingleShotInForm(ea.eaBody, errOut)
+                    })
+                },
+                _ -> eachChild(f, c -> checkHandlerSingleShotInForm(c, errOut)),
+            }
+        },
+    }
 
 pub def classifyAndRewriteEffectArm(
     ea: EffectArm,

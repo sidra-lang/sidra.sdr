@@ -25,7 +25,7 @@ use ast.{
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{
-    AdtInfo, VariantInfo, InstanceInfo,
+    AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, canMatchInstancePatList, matchInstancePatList
 }
 use infer.unify.{InferCtx, newConcreteQueryInferCtx, instancesForConcept, substLen, modulePrefixOf}
@@ -1778,6 +1778,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                 if (!mapContains(templateClosures, fnm)
                     && !strStartsWith(fnm, "__inst_")
                     && !strStartsWith(fnm, "$derive")
+                    && !isTypeInvFnName(fnm)
                     && !mapContains(ctx.kInstantiatedPoly, fnm)) {
                     forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> match schemeTypeParams(fd.fnScm) {
                         Cons(_, _) if (isUserSourceFileForSeed(fd.fnSpan.fileId)) -> {
@@ -1799,14 +1800,162 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
         _ -> (),
     };
 
-    // (Type-level opaque data invariants removed in Wave C1a.)
-    {
+    // In `keep` (`sidra verify`) and `check` (`--contracts=check`) modes, specialize generic
+    // `pub opaque data` invariant predicates for every concrete ADT instantiation reachable in
+    // the monomorphized program (including transitive ADT fields).
+    let needTypeInvSpecs = match ctx.kContractMode {
+        ContractKeep -> true,
+        ContractCheck -> true,
+        _ -> false,
+    };
+    if (needTypeInvSpecs && mapLen(ctx.kAdtInvs) > 0) {
+        let seenTyKeys: Map String Bool = mapNew();
+        let scannedFns: Map String Bool = mapNew();
+        let invSpecsRev: Cell (List Instantiation) = cell Nil;
+        let scanTypeForInvs = (rawTy: Type) -> {
+            let ty = defaultPhantomType(rawTy);
+            if (isTypeConcrete(ty)) {
+                let tk = mangleType(ty);
+                if (!mapContains(seenTyKeys, tk)) {
+                    mapInsert(seenTyKeys, tk, true);
+                    match ty {
+                        TyTuple(es) -> forEach(es, scanTypeForInvs),
+                        TyArr(_, _, ps, rt) -> { forEach(ps, scanTypeForInvs); scanTypeForInvs(rt) },
+                        _ -> {
+                            let (hOpt, targs) = adtHeadAndArgs(ty);
+                            forEach(targs, scanTypeForInvs);
+                            match hOpt {
+                                Some(adtNm) -> {
+                                    forEach(mapGet(ctx.kAdtInvs, adtNm), (metas: List TypeInvMeta) ->
+                                        if (match targs { Cons(_, _) -> true, Nil -> false } && isTypeListConcrete(targs)) {
+                                            forEach(metas, (tim: TypeInvMeta) ->
+                                                invSpecsRev <- Cons(mkInst(tim.timFn, targs), @invSpecsRev)
+                                            )
+                                        }
+                                    );
+                                    forEach(mapGet(ctx.kAdtReg, adtNm), (ai: AdtInfo) -> {
+                                        let sub = buildPairMap(ai.typeParams, targs);
+                                        forEach(ai.variants, (vi: VariantInfo) ->
+                                            forEach(vi.fieldTypes, ft ->
+                                                scanTypeForInvs(applyExplicitSubst(ft, sub))
+                                            )
+                                        )
+                                    })
+                                },
+                                None -> (),
+                            }
+                        },
+                    }
+                }
+            }
+        };
+        let scanTermForInvs = (tm: TaggedTerm) -> {
+            scanTypeForInvs(schemeBody(tm.tscm));
+            eachChild(tm, scanTermForInvs)
+        };
+        forEach(newGlobals, (g: GlobalValDef) -> {
+            scanTypeForInvs(g.gvTy);
+            scanTermForInvs(g.gvInit)
+        });
+        let rounds = cell 0;
+        let more = cell true;
+        while (@more && @rounds < 8) {
+            rounds <- @rounds + 1;
+            invSpecsRev <- Nil;
+            let idx = cell 0;
+            let nAll = vecLen(ctx.kAllFnNames);
+            while (@idx < nAll) {
+                let fnm = vecGetOr(ctx.kAllFnNames, @idx, "");
+                if (mapContains(processed, fnm) && !mapContains(scannedFns, fnm)) {
+                    mapInsert(scannedFns, fnm, true);
+                    forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                        scanTypeForInvs(schemeBody(fd.fnScm));
+                        forEach(fd.fnParams, (p: VarDecl) -> scanTypeForInvs(schemeBody(p.vscm)));
+                        forEach(fd.fnFvs, (fv: VarDecl) -> scanTypeForInvs(schemeBody(fv.vscm)));
+                        scanTermForInvs(fd.fnBody)
+                    })
+                };
+                idx <- @idx + 1
+            };
+            match @invSpecsRev {
+                Nil -> more <- false,
+                specs -> {
+                    enqueueDiscoveredSpecs(ctx, "", emptySpan(), listRev(specs), createdSpecs, queue, specParent, specOrig, specArgsDisp);
+                    drainWorklist()
+                },
+            }
+        }
+    };
+
+    // P1-1 polymorphic defense: reject concrete `arrayNewZeroed` in user files when the element
+    // type reaches any `pub opaque data` with a type-level `invariant` (e.g. via polymorphic wrapper).
+    if (mapLen(ctx.kAdtInvs) > 0
+        && !mapContains(ctx.kGlobalFns, "arrayNewZeroed")
+        && !mapContains(ctx.kExterns, "arrayNewZeroed")) {
+        let coreTypeReachesInvAdt = (rawTy: Type, visited: List String) -> {
+            let ty = defaultPhantomType(rawTy);
+            match ty {
+                TyVoid -> None,
+                TyVar(_) -> None,
+                TyFresh(_) -> None,
+                TyArr(_, _, _, _) -> None,
+                TyTuple(es) -> findMap(es, e -> coreTypeReachesInvAdt(e, visited)),
+                _ -> {
+                    let (hOpt, targs) = adtHeadAndArgs(ty);
+                    match findMap(targs, ta -> coreTypeReachesInvAdt(ta, visited)) {
+                        Some(hit) -> Some(hit),
+                        None -> match hOpt {
+                            Some(adtNm) ->
+                                if (mapContains(ctx.kAdtInvs, adtNm)) Some(adtNm)
+                                else if (listContainsStr(visited, adtNm)) None
+                                else match mapGet(ctx.kAdtReg, adtNm) {
+                                    Some(ai) -> {
+                                        let sub = buildPairMap(ai.typeParams, targs);
+                                        let nextVis = Cons(adtNm, visited);
+                                        findMap(ai.variants, (vi: VariantInfo) ->
+                                            findMap(vi.fieldTypes, ft ->
+                                                coreTypeReachesInvAdt(applyExplicitSubst(ft, sub), nextVis)
+                                            )
+                                        )
+                                    },
+                                    None -> None,
+                                },
+                            None -> None,
+                        },
+                    }
+                },
+            }
+        };
+        let checkZeroedInTerm = (tm: TaggedTerm) ->
+            match @ctx.kErr {
+                Some(_) -> (),
+                None -> {
+                    match tm.tnode {
+                        TmApplyDir(vd, _) if (vd.vname == "arrayNewZeroed" && tm.tspan.fileId > 0 && !diagIsBuiltinFile(tm.tspan.fileId)) ->
+                            match defaultPhantomType(schemeBody(tm.tscm)) {
+                                TyComp(TyCon("MutArray"), elemTy) ->
+                                    forEach(coreTypeReachesInvAdt(elemTy, Nil), adtNm ->
+                                        ctx.kErr <- Some(formatSpanDiagHint(
+                                            "Type error",
+                                            tm.tspan,
+                                            "cannot zero-initialize `MutArray " + typeToString(elemTy) + "` with `arrayNewZeroed`: type reaches `pub opaque data " + prettySymbolName(adtNm) + "` which has a type-level `invariant`",
+                                            "use `arrayNew(len, initVal)` with a valid value instead"
+                                        ))
+                                    ),
+                                _ -> (),
+                            },
+                        _ -> (),
+                    };
+                    eachChild(tm, checkZeroedInTerm)
+                },
+            };
+        forEach(newGlobals, (g: GlobalValDef) -> checkZeroedInTerm(g.gvInit));
         let idxZ = cell 0;
         let nAllZ = vecLen(ctx.kAllFnNames);
         while (@idxZ < nAllZ && match @ctx.kErr { None -> true, Some(_) -> false }) {
             let fnm = vecGetOr(ctx.kAllFnNames, @idxZ, "");
-            if (false) {
-                forEach(mapGet(ctx.kGlobalFns, fnm), (_: FunDef) -> ())
+            if (mapContains(processed, fnm)) {
+                forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> checkZeroedInTerm(fd.fnBody))
             };
             idxZ <- @idxZ + 1
         }
