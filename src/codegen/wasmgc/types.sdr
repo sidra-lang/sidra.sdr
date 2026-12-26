@@ -805,11 +805,6 @@ pub verified def wgcRemapLocalIdx(numParams: Int, oldIdx: Int, newExtraSlot: Int
     ensures r -> (oldIdx < numParams && r == oldIdx) || (oldIdx >= numParams && r == newExtraSlot)
 = if (oldIdx < numParams) oldIdx else newExtraSlot
 
-pub verified def wgcDeltaAfterPatch(oldLen: Int, newLen: Int, accDelta: Int): Int
-    requires oldLen >= 0 && newLen >= 0
-    ensures r -> r == accDelta + (newLen - oldLen)
-= accDelta + (newLen - oldLen)
-
 pub verified def wgcLocalGroupSlot(groupBase: Int, groupOff: Int, groupCount: Int): Option Int
     ensures r -> match r {
         Some(s) -> groupBase >= 0 && groupOff >= 0 && groupOff < groupCount
@@ -1042,6 +1037,161 @@ pub verified def wgcCanMergeIsomorphicFns(
     && slotCountA == slotCountB
     && skelEqual
     && slotsEqual
+
+// ============================================================================
+// Wave 4 PDD Verified Kernels: Closure Env Storage Plan & Local Reloc Plan
+// ============================================================================
+
+/// Independent WasmGC subtyping check over the closure hierarchy `$clsEnv <: $clsBase <: anyref`:
+/// kind `6` = `anyref` (`WTAny`), kind `7` = `(ref null $idx)`.
+def wgcClsSubTypeCompat(
+    subKind: Int,
+    subIdx: Int,
+    superKind: Int,
+    superIdx: Int,
+    clsEnvIdx: Int,
+    clsBaseIdx: Int
+): Bool =
+    if (superKind == 6) (subKind == 6 || subKind == 7)
+    else if (superKind == 7 && subKind == 7)
+        (subIdx == superIdx || (subIdx == clsEnvIdx && superIdx == clsBaseIdx))
+    else false
+
+/// Single-source-of-truth closure environment storage & lexical binding plan for `TmMakeCls`:
+/// returns `(physKind, physIdx, bindKind, bindIdx)` where kind `6` = `WTAny`, kind `7` = `WTRefNull(idx)`.
+/// Proves independently of branch order:
+/// 1. `struct.new $clsEnv` is subtype-assignable to the physical local slot;
+/// 2. self-recursive `struct.set $clsEnv` back-patching always sees `(ref null $clsEnv)`;
+/// 3. the exposed lexical binding type is a valid supertype of the physical slot (zero-cast read);
+/// 4. directly-applied closures expose `(ref null $clsBase)`;
+/// 5. non-self-recursive closures never allocate a dedicated `$clsEnv` physical slot.
+pub verified def wgcPlanClsEnvLocals(
+    hasSelfBackpatch: Bool,
+    concreteUseCount: Int,
+    clsEnvIdx: Int,
+    clsBaseIdx: Int
+): (Int, Int, Int, Int)
+    requires concreteUseCount >= 0 && clsEnvIdx >= 0 && clsBaseIdx >= 0
+    ensures r -> match r {
+        (physKind, physIdx, bindKind, bindIdx) ->
+            (physKind == 6 || physKind == 7)
+            && (bindKind == 6 || bindKind == 7)
+            && wgcClsSubTypeCompat(7, clsEnvIdx, physKind, physIdx, clsEnvIdx, clsBaseIdx)
+            && wgcClsSubTypeCompat(physKind, physIdx, bindKind, bindIdx, clsEnvIdx, clsBaseIdx)
+            && (hasSelfBackpatch ==> (physKind == 7 && physIdx == clsEnvIdx))
+            && (concreteUseCount > 0 ==> (bindKind == 7 && bindIdx == clsBaseIdx))
+            && (!hasSelfBackpatch ==> (physKind == 6 || (physKind == 7 && physIdx == clsBaseIdx)))
+    }
+= if (hasSelfBackpatch) (7, clsEnvIdx, 7, clsBaseIdx)
+  else if (concreteUseCount > 0) (7, clsBaseIdx, 7, clsBaseIdx)
+  else (6, 0, 6, 0)
+
+/// Reify a verified `(kind, idx)` closure-env plan tag (`6` = `WTAny`, `7` = `WTRefNull(idx)`).
+pub def wgcValTypeFromTag(kind: Int, idx: Int): WgcValType =
+    if (kind == 7) WTRefNull(idx) else WTAny
+
+/// Independent Wasm operand stack height delta for local-relocation opcodes:
+/// `0` (stripped 0-byte sequence) -> `0`, `0x01` (`nop`) -> `0`, `0x1A` (`drop`) -> `-1`,
+/// `0x20` (`local.get`) -> `+1`, `0x21` (`local.set`) -> `-1`, `0x22` (`local.tee`) -> `0`.
+def wgcWasmOpStackDelta(op: Int): Int =
+    if (op == 32) 1
+    else if (op == 33 || op == 26) -1
+    else 0
+
+/// Exact unsigned LEB128 byte length of a Wasm u32 index (`0 <= v <= 2^32 - 1`).
+pub verified def wgcUleb32Len(v: Int): Int
+    requires v >= 0 && v <= 4294967295
+    ensures n -> n >= 1 && n <= 5
+        && (v < 128 ==> n == 1)
+        && (v >= 128 && v < 16384 ==> n == 2)
+        && (v >= 16384 && v < 2097152 ==> n == 3)
+        && (v >= 2097152 && v < 268435456 ==> n == 4)
+        && (v >= 268435456 ==> n == 5)
+= if (v < 128) 1
+  else if (v < 16384) 2
+  else if (v < 2097152) 3
+  else if (v < 268435456) 4
+  else 5
+
+/// Single-source-of-truth local relocation rewrite plan in `emitFnBodyWithLocalsParts`:
+/// returns `(emitOp, hasImm, emittedLen)` directly consumed by the bytecode emitter.
+/// Proves independently:
+/// 1. operand stack delta conservation (`wgcWasmOpStackDelta(emitOp) == wgcWasmOpStackDelta(origOp)`);
+/// 2. live locals, parameters, and `local.get` are kept with exact u32 immediate width (`1 + wgcUleb32Len(newLoc)`);
+/// 3. unread non-param writes emit no local immediate (forcing dead `local.tee` -> 0-byte strip, dead `local.set` -> 1-byte `drop` `0x1A`).
+pub verified def wgcPlanLocalReloc(
+    isParam: Bool,
+    getCount: Int,
+    origOp: Int,
+    newLoc: Int
+): (Int, Bool, Int)
+    requires getCount >= 0 && (origOp == 32 || origOp == 33 || origOp == 34) && newLoc >= 0 && newLoc <= 4294967295
+    ensures r -> match r {
+        (emitOp, hasImm, emittedLen) ->
+            (emitOp == 0 || emitOp == 26 || emitOp == 32 || emitOp == 33 || emitOp == 34)
+            && wgcWasmOpStackDelta(emitOp) == wgcWasmOpStackDelta(origOp)
+            && emittedLen >= 0 && emittedLen <= 6
+            && ((emittedLen == 0) == (emitOp == 0 && !hasImm))
+            && (hasImm ==> (emitOp == origOp && emittedLen == 1 + wgcUleb32Len(newLoc)))
+            && (!hasImm && emittedLen > 0 ==> (emitOp == 26 && emittedLen == 1))
+            && ((isParam || getCount > 0 || origOp == 32) ==> (emitOp == origOp && hasImm))
+            && ((!isParam && getCount == 0 && origOp != 32) ==> !hasImm)
+    }
+= if (isParam || getCount > 0 || origOp == 32) (origOp, true, 1 + wgcUleb32Len(newLoc))
+  else if (origOp == 34) (0, false, 0)
+  else (26, false, 1)
+
+/// Single-source-of-truth inductive cursor step for local-relocation rewriting in `emitFnBodyWithLocalsParts`:
+/// given `outLenBefore == cur + accDelta` and a non-overlapping local relocation `[opOff, immOff + immLen)`
+/// within the 1 GiB function-body domain (`immOff + immLen <= 1073741824`), returns `(gap, nextCur, nextDelta)`
+/// preserving `outLenBefore + gap + emittedLen == nextCur + nextDelta` and `nextCur <= 1073741824`.
+pub verified def wgcStepLocalRelocCursor(
+    cur: Int,
+    opOff: Int,
+    immOff: Int,
+    immLen: Int,
+    emittedLen: Int,
+    outLenBefore: Int,
+    accDelta: Int
+): (Int, Int, Int)
+    requires cur >= 0 && cur <= opOff && opOff <= 1073741824 && immOff == opOff + 1
+        && immLen >= 1 && immLen <= 5 && immOff + immLen <= 1073741824
+        && emittedLen >= 0 && emittedLen <= 6
+        && outLenBefore >= 0 && outLenBefore <= 1073741824
+        && accDelta >= -1073741824 && accDelta <= 1073741824
+        && outLenBefore == cur + accDelta
+    ensures r -> match r {
+        (gap, nextCur, nextDelta) ->
+            gap == opOff - cur && gap >= 0
+            && nextCur == immOff + immLen && nextCur > opOff && nextCur <= 1073741824
+            && outLenBefore + gap + emittedLen == nextCur + nextDelta
+    }
+= {
+    let gap = opOff - cur;
+    let nextCur = immOff + immLen;
+    let nextDelta = accDelta + (emittedLen - (nextCur - opOff));
+    (gap, nextCur, nextDelta)
+}
+
+/// Exact adjusted offset of a function-index immediate `[frOff, frOff + frLen)` lying inside
+/// the verbatim copied gap `[cur, limitOff)` under `outLen == cur + accDelta` within the 1 GiB domain.
+pub verified def wgcShiftFnRelocOff(
+    frOff: Int,
+    frLen: Int,
+    cur: Int,
+    limitOff: Int,
+    outLen: Int,
+    accDelta: Int
+): Int
+    requires cur >= 0 && cur <= frOff && frOff <= 1073741824
+        && frLen >= 1 && frLen <= 5
+        && limitOff >= cur && limitOff <= 1073741824 && frOff + frLen <= limitOff
+        && outLen >= 0 && outLen <= 1073741824
+        && accDelta >= -1073741824 && accDelta <= 1073741824
+        && outLen == cur + accDelta
+    ensures dstOff -> dstOff == outLen + (frOff - cur) && dstOff >= outLen
+        && dstOff + frLen <= outLen + (limitOff - cur)
+= frOff + accDelta
 
 pub data WgcLocalReloc {
     WgcLocalReloc {
