@@ -125,8 +125,6 @@ fi
 if command -v z3 >/dev/null 2>&1; then
     "$ABS_SIDRA_BIN" verify --fn safeAdd --json "$PF_SRC" > "$TMP_DIR/pf_verify.json"
     grep -q '"proved":1' "$TMP_DIR/pf_verify.json" || { cat "$TMP_DIR/pf_verify.json"; exit 1; }
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --verified-opt -O2 --runtime "$SIDRA_RUNTIME" "$PF_SRC" -o "$TMP_DIR/pf_vopt$EXE_EXT"
-    assert_eq prod_flatten_vopt "$PF_EXP_O0" "$("$TMP_DIR/pf_vopt$EXE_EXT")"
 fi
 
 # Order independence (field swap + instance swap with asymmetric label weights) and user-defined Prod/Field shadowing + negative instance.

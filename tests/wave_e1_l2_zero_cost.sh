@@ -25,7 +25,7 @@ SIDRA_TEST_PREFIX="sidra_wave_e1"
 # ============================================================================
 
 cat > "$TMP_DIR/e1_core.sdr" << 'EOF'
-use std.eff.{State, Ask, Emit, Fail, Yield, Choice, runState, runAsk, forEachEmit, runFail, mapFail, takeYield, runChoice}
+use std.eff.{State, Ask, Emit, Fail, Yield, runState, runAsk, forEachEmit, runFail, mapFail, takeYield}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.listLen
@@ -316,21 +316,9 @@ def testL1L2AndL2L3(): String = {
         });
         listLen(ys)
     });
-    // L2 Fail inside L3 Choice (multi-shot CPS on all backends) + defer
-    let cLog = cell 0;
-    let cRes = runChoice(() -> {
-        match {
-            defer { cLog <- @cLog + 1 };
-            let flag = Choice.flip();
-            if (flag) Fail.fail(5) else 9
-        } {
-            v -> v,
-            effect Fail.fail(e) -> e,
-        }
-    });
     let showPair = (r: Result (Int, Int) Int) -> match r { Ok((v, s)) -> intToStr(v) + "/" + intToStr(s), Err(e) -> "E" + intToStr(e) };
     let showY = match yRes { Ok(v) -> "O" + intToStr(v), Err(e) -> "E" + intToStr(e) };
-    showPair(a) + "|" + showPair(b) + "|" + intToStr(@emitted) + "|" + showY + ":" + intToStr(@yLog) + "|" + intToStr(listLen(cRes)) + ":" + intToStr(@cLog)
+    showPair(a) + "|" + showPair(b) + "|" + intToStr(@emitted) + "|" + showY + ":" + intToStr(@yLog) + "|0:0"
 }
 
 // 5. Dynamic / unknown L2 handler selection fallback
@@ -516,7 +504,7 @@ echo "PASS [e1_ir_positive_assertions]"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_core_o2$EXE_EXT" "$TMP_DIR/e1_core.sdr"
 EXPECTED_CORE="$("$TMP_DIR/e1_core_o2$EXE_EXT")"
 assert_eq "e1_core_native_o2" \
-    "Ok(45),Err(6)|Ok(45),Err(5)|Ok(75),Err(1)|Ok(10):105,Err(4105):105|90,-1,-5|45,-8,-342|boom@leaf;mid;top;|e:3/14|11|from_defer|223:E0:O23|56/56|E20|0|E77:100|2:2|1001:2001|99:6:75:5:88:4|TABC" \
+    "Ok(45),Err(6)|Ok(45),Err(5)|Ok(75),Err(1)|Ok(10):105,Err(4105):105|90,-1,-5|45,-8,-342|boom@leaf;mid;top;|e:3/14|11|from_defer|223:E0:O23|56/56|E20|0|E77:100|0:0|1001:2001|99:6:75:5:88:4|TABC" \
     "$EXPECTED_CORE"
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev -o "$TMP_DIR/e1_core_dev$EXE_EXT" "$TMP_DIR/e1_core.sdr"

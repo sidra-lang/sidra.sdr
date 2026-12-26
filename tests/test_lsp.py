@@ -2365,7 +2365,7 @@ def main() -> int:
 
         # S1 P1 & P2 regression: LSP completion filters deprecated stdlib symbols across
         # qualified module exports, `use` paths, explicit/aliased/glob scope imports,
-        # preserves user-defined shadows, and discovers nested stdlib submodules (`std.conc.sim`).
+        # preserves user-defined shadows, and discovers nested stdlib submodules.
         s1_dir = ad_dir / "s1_comp"
         s1_dir.mkdir(exist_ok=True)
         s1_cases = [
@@ -2423,22 +2423,6 @@ def main() -> int:
                 1,
                 "unw",
                 {"unwrapOr"},
-                set(),
-            ),
-            (
-                "conc_sim_sub.sdr",
-                "use std.conc.sim.runConcSim\ndef main(): Void = ()\n",
-                0,
-                "std.conc.s",
-                {"sim", "spawn"},
-                {"runConc", "runConcSim"},
-            ),
-            (
-                "conc_sim_mem.sdr",
-                "use std.conc.sim.runConcSim\ndef main(): Void = ()\n",
-                0,
-                "std.conc.sim.run",
-                {"runConc", "runConcSim"},
                 set(),
             ),
         ]

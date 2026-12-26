@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_eff_tier_") as td:
     (lsp_dir / "src").mkdir(parents=True)
     (lsp_dir / "sidra.toml").write_text('name = "lsp_proj"\nversion = "0.1.0"\n', encoding="utf-8")
 
-    lsp_src = """use std.eff.{State, Fail, Yield, Choice, Missing}
+    lsp_src = """use std.eff.{State, Fail, Yield, Missing}
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
 use std.list.{listAppend, listMap, listLen}
@@ -143,57 +143,6 @@ def hL3Accidental(f: () -> Int / State Int): Int =
             r + 1
         },
         effect State.put(_) -> resume(()),
-    }
-
-def hL3MultiChoice(f: () -> Int / Choice): List Int =
-    match f() {
-        v -> [v],
-        effect Choice.flip() -> listAppend(resume(true), resume(false)),
-        effect Choice.empty() -> Nil,
-    }
-
-def hL3MultiClosure(f: () -> Int / Choice): Int =
-    match f() {
-        v -> v,
-        effect Choice.flip() -> listLen(listMap([true, false], b -> resume(b))),
-        effect Choice.empty() -> 0,
-    }
-
-def hL3MultiExplicit(f: () -> Int / Yield Int): Int =
-    match f() {
-        v -> v,
-        effect Yield.yield(x), multi k -> resumeWith(k, ()) + resumeWith(k, ()),
-    }
-
-def useReifyLexicalRes(bad: Bool): Result Int String =
-    reify {
-        if (bad) Fail.fail("oops");
-        42
-    }
-
-def failHelper(): Int / Fail String = Fail.fail("from_helper")
-
-def useReifyAbortRes(): Result Int String =
-    reify {
-        failHelper() + 1
-    }
-
-def useReifyLexicalTry(r: Result Int String): Result Int String =
-    reify {
-        let v = r?;
-        v + 1
-    }
-
-def useReifyLexicalOpt(bad: Bool): Option Int =
-    reify {
-        if (bad) Missing.missing();
-        7
-    }
-
-def useReifyList(): List Int =
-    reify {
-        let x = [1, 2]?;
-        x * 10
     }
 
 def useBoundaryLexical(x: Int): Int =
@@ -262,28 +211,6 @@ def useBoundaryAbort(xs: List Int): Int =
         assert "L3-Fiber" in h3a and "non-tail 'resume' inside 'let' binding" in h3a, h3a
         ok("lsp_hover_l3_accidental_reason")
 
-        # L3-CPS multi-shot implicit, closure capture, and explicit `, multi k`
-        h3m = hover_at("Choice.flip()", 0)
-        assert "L3-CPS" in h3m and "called multiple times" in h3m, h3m
-        h3mc = hover_at("Choice.flip()", 1)
-        assert "L3-CPS" in h3mc and "captured in closure" in h3mc, h3mc
-        h3me = hover_at("Yield.yield(x), multi k")
-        assert "L3-CPS" in h3me and "explicit ', multi k'" in h3me, h3me
-        ok("lsp_hover_l3_cps_witnesses")
-
-        # Reify hover: L2-Lexical vs L2-Abort vs L3-CPS
-        hr_lex = hover_at("reify {", 0)
-        assert "L2-Lexical" in hr_lex and "fused into lexical L2 boundary" in hr_lex, hr_lex
-        hr_ab = hover_at("reify {", 1)
-        assert "L2-Abort" in hr_ab and "L2 abortive 'Fail' handler" in hr_ab, hr_ab
-        hr_try_lex = hover_at("reify {", 2)
-        assert "L2-Lexical" in hr_try_lex and "fused into lexical L2 boundary" in hr_try_lex, hr_try_lex
-        hr_opt = hover_at("reify {", 3)
-        assert "L2-Lexical" in hr_opt and "fused into lexical L2 boundary" in hr_opt, hr_opt
-        hr_list = hover_at("reify {", 4)
-        assert "L3-CPS" in hr_list and "multi-shot 'Choice'" in hr_list, hr_list
-        ok("lsp_hover_reify_tiers")
-
         # Boundary hover: Tier A L2-Lexical vs Tier B L2-Abort
         hb_lex = hover_at("boundary done", 0)
         assert "L2-Lexical" in hb_lex and "non-escaping lexical boundary" in hb_lex, hb_lex
@@ -308,15 +235,6 @@ def useBoundaryAbort(xs: List Int): Int =
         l1_end = find_pos(lsp_src, "def hL1Swapped(")[0]
         assert all(not (l1_line <= ln < l1_end) for ln, _, _ in tier_hints), f"L1 handler should have zero tier inlay hints: {tier_hints}"
 
-        reify_lex_line = find_pos(lsp_src, "reify {", 0)[0]
-        assert reify_lex_line not in by_line, f"L2-Lexical reify should be suppressed: {by_line.get(reify_lex_line)}"
-
-        reify_ab_line = find_pos(lsp_src, "reify {", 1)[0]
-        assert any("L2 abort" in l for l in by_line.get(reify_ab_line, [])), f"L2-Abort reify missing hint: {by_line}"
-
-        reify_list_line = find_pos(lsp_src, "reify {", 4)[0]
-        assert any("L3 multi-shot CPS" in l for l in by_line.get(reify_list_line, [])), f"L3-CPS reify missing hint: {by_line}"
-
         bnd_lex_line = find_pos(lsp_src, "boundary done", 0)[0]
         assert bnd_lex_line not in by_line, f"Tier A boundary should be suppressed: {by_line.get(bnd_lex_line)}"
 
@@ -325,9 +243,6 @@ def useBoundaryAbort(xs: List Int): Int =
 
         l3_arm_line = find_pos(lsp_src, "effect Yield.yield(x), k")[0]
         assert any("L3 fiber" in l for l in by_line.get(l3_arm_line, [])), f"L3 fiber arm missing hint: {by_line}"
-
-        l3_cps_arm_line = find_pos(lsp_src, "effect Choice.flip()", 0)[0]
-        assert any("L3 multi-shot CPS" in l for l in by_line.get(l3_cps_arm_line, [])), f"L3 CPS arm missing hint: {by_line}"
         ok("lsp_inlay_hints_suppression_and_highlights")
 
     # =========================================================================
@@ -336,7 +251,7 @@ def useBoundaryAbort(xs: List Int): Int =
     # =========================================================================
     rep_dir = root / "rep_proj"
     rep_dir.mkdir()
-    rep_src = """use std.eff.{State, Fail, Yield, Choice, runState, runFail, collectYield, runChoice}
+    rep_src = """use std.eff.{State, Fail, Yield, runState, runFail, collectYield}
 use std.list.listLen
 
 effect AskFiber {
@@ -349,20 +264,12 @@ def runAskFiber(f: () -> Int / AskFiber): Int =
         effect AskFiber.fetch(), k -> resumeWith(k, 7),
     }
 
-def yieldUnderChoice(): Int / Choice = {
-    let ys = collectYield(() -> {
-        let b = Choice.flip();
-        if (b) Yield.yield("hi") else Yield.yield("lo")
-    });
-    listLen(ys)
-}
-
 def main(): Int = {
     let (a, _) = runState(10, () -> { State.put(State.get() + 5); State.get() });
     let _ = runFail(() -> { if (a < 0) Fail.fail("neg"); a });
     let f1 = runAskFiber(() -> AskFiber.fetch() + 1);
-    let cs = runChoice(() -> yieldUnderChoice());
-    a + f1 + listLen(cs)
+    let ys = collectYield(() -> { Yield.yield("hi"); Yield.yield("lo") });
+    a + f1 + listLen(ys)
 }
 """
     rep_file = rep_dir / "report_demo.sdr"
@@ -376,7 +283,6 @@ def main(): Int = {
     assert r_txt_4.returncode == 0, f"report-effects text jobs=4 failed: {r_txt_4.stderr}"
     assert r_txt_1.stdout == r_txt_4.stdout, f"text report nondeterministic:\n1:\n{r_txt_1.stdout}\n4:\n{r_txt_4.stdout}"
     assert "Effect Report (" in r_txt_1.stdout and "budget_fallback: false" in r_txt_1.stdout, r_txt_1.stdout
-    assert "Promoted Handlers:" in r_txt_1.stdout and "L3-Fiber -> L3-CPS" in r_txt_1.stdout, r_txt_1.stdout
     ok("report_effects_text_and_jobs_determinism")
 
     r_json_1 = run_cmd(["build", "--no-cache", "--report-effects=json", "-o", str(out_bin), str(rep_file)], rep_dir, {**base_env, "SIDRA_JOBS": "1"})
@@ -391,15 +297,8 @@ def main(): Int = {
     assert ("std.eff.State", ("Int",), "L1") in inst_pairs, inst_pairs
     assert ("std.eff.Fail", ("String",), "L2") in inst_pairs, inst_pairs
     assert ("AskFiber", (), "L3-Fiber") in inst_pairs, inst_pairs
-    assert ("std.eff.Choice", (), "L3-CPS") in inst_pairs, inst_pairs
-    assert ("std.eff.Yield", ("String",), "L3-CPS") in inst_pairs, inst_pairs
-    proms = jrep["promoted_handlers"]
-    assert any(
-        p["effect"] == "std.eff.Yield" and p["targs"] == ["String"]
-        and p["local_tier"] == "L3-Fiber" and p["final_tier"] == "L3-CPS"
-        for p in proms
-    ), f"expected Yield [String] Fiber->CPS promotion: {proms}"
-    ok("report_effects_json_instances_and_promotion")
+    assert ("std.eff.Yield", ("String",), "L3-Fiber") in inst_pairs, inst_pairs
+    ok("report_effects_json_instances")
 
     # Warm-cache replay must still emit `--report-effects=json`
     r_json_warm = run_cmd(["build", "--report-effects=json", "-o", str(out_bin), str(rep_file)], rep_dir, base_env)
@@ -429,10 +328,9 @@ def main(): Int = {
     lint_dir = root / "lint_proj"
     lint_dir.mkdir()
 
-    # 3a. Accidental L3 vs explicit `, k` vs multi-shot vs shadowing `resume`
+    # 3a. Accidental L3 vs explicit `, k` vs shadowing `resume`
     acc_file = lint_dir / "accidental_l3.sdr"
-    acc_file.write_text("""use std.eff.{State, Yield, Choice}
-use std.list.listAppend
+    acc_file.write_text("""use std.eff.{State, Yield}
 
 def accidental(f: () -> Int / State Int): Int =
     match f() {
@@ -448,13 +346,6 @@ def explicitOneShot(f: () -> Int / Yield Int): Int =
     match f() {
         v -> v,
         effect Yield.yield(_), k -> resumeWith(k, ()),
-    }
-
-def multiShotImplicit(f: () -> Int / Choice): List Int =
-    match f() {
-        v -> [v],
-        effect Choice.flip() -> listAppend(resume(true), resume(false)),
-        effect Choice.empty() -> Nil,
     }
 
 def shadowedResume(f: () -> Int / State Int): Int =
@@ -496,11 +387,10 @@ def main(): Int = 0
     assert rb_deny.returncode != 0 and "error[effect-accidental-l3]" in rb_deny.stderr, rb_deny.stderr
     ok("lint_deny_effect_accidental_l3_check_and_build")
 
-    # `-Weffect-l3` warns on explicit `, k`, multi-shot, accidental, and `reify` on `List`, NOT on L1/L2
+    # `-Weffect-l3` warns on explicit `, k`, NOT on L1/L2
     l3_file = lint_dir / "l3_cases.sdr"
-    l3_file.write_text("""use std.eff.{State, Fail, Yield, Choice}
+    l3_file.write_text("""use std.eff.{State, Fail, Yield}
 use std.result.{Result, Ok, Err}
-use std.list.listAppend
 
 def cleanL1(f: () -> Int / State Int): Int =
     match f() {
@@ -508,10 +398,10 @@ def cleanL1(f: () -> Int / State Int): Int =
         effect State.put(_) -> resume(()),
     }
 
-def cleanL2Reify(b: Bool): Result Int String =
-    reify {
-        if (b) Fail.fail("err");
-        1
+def cleanL2Abort(f: () -> Int / Fail String): Result Int String =
+    match f() {
+        v -> Ok(v),
+        effect Fail.fail(e) -> Err(e),
     }
 
 def explicitL3(f: () -> Int / Yield Int): Int =
@@ -519,33 +409,27 @@ def explicitL3(f: () -> Int / Yield Int): Int =
         effect Yield.yield(_), k -> resumeWith(k, ()),
     }
 
-def reifyL3(): List Int =
-    reify {
-        let x = [1, 2]?;
-        x
-    }
-
 def main(): Int = 0
 """, encoding="utf-8")
 
-    # Default on clean explicit L3 + reify List: 0 warnings!
+    # Default on clean explicit L3: 0 warnings!
     rc_l3_def = run_cmd(["check", "--json", str(l3_file)], lint_dir, base_env)
     assert rc_l3_def.returncode == 0
     jl3_def = json.loads(rc_l3_def.stdout.strip())
     assert jl3_def["ok"] is True and len(jl3_def["warnings"]) == 0, jl3_def
 
-    # `-Weffect-l3`: warns on explicitL3 and reifyL3 (2 warnings), NOT on cleanL1 or cleanL2Reify
+    # `-Weffect-l3`: warns on explicitL3 (1 warning), NOT on cleanL1 or cleanL2Abort
     rc_l3_w = run_cmd(["check", "--json", "-Weffect-l3", str(l3_file)], lint_dir, base_env)
     assert rc_l3_w.returncode == 0
     jl3_w = json.loads(rc_l3_w.stdout.strip())
-    assert jl3_w["ok"] is True and len(jl3_w["warnings"]) == 2, jl3_w
+    assert jl3_w["ok"] is True and len(jl3_w["warnings"]) == 1, jl3_w
     assert all("warning[effect-l3]" in w for w in jl3_w["warnings"]), jl3_w["warnings"]
 
     # `-Deffect-l3`: errors out
     rc_l3_d = run_cmd(["check", "--json", "-Deffect-l3", str(l3_file)], lint_dir, base_env)
     assert rc_l3_d.returncode == 1
     jl3_d = json.loads(rc_l3_d.stdout.strip())
-    assert jl3_d["ok"] is False and len(jl3_d["errors"]) == 2, jl3_d
+    assert jl3_d["ok"] is False and len(jl3_d["errors"]) == 1, jl3_d
     ok("lint_effect_l3_opt_in_and_deny")
 
     # 3b. Existing lint categories (`style`, `unused-result`, `deprecated`) with `-Wno-` & `-D`
@@ -597,9 +481,10 @@ def main(): Int = useUnused()
         'name = "toml_lint_proj"\nversion = "0.1.0"\n\n[lints]\neffect-l3 = "deny"\n',
         encoding="utf-8",
     )
-    (toml_proj / "src" / "main.sdr").write_text("""def main(): Int = {
-    let xs: List Int = reify { [1, 2]? + 1 };
-    match xs { Cons(h, _) -> h, Nil -> 0 }
+    (toml_proj / "src" / "main.sdr").write_text("""effect Ask { def ask(): Int }
+def main(): Int = match Ask.ask() {
+    v -> v,
+    effect Ask.ask(), k -> resumeWith(k, 1),
 }
 """, encoding="utf-8")
 
@@ -632,7 +517,7 @@ def main(): Int = useUnused()
     (p11_proj / "src").mkdir(parents=True)
     (p11_proj / "sidra.toml").write_text('name = "p11_repeat"\nversion = "0.1.0"\n', encoding="utf-8")
     (p11_proj / "src" / "main.sdr").write_text(
-        "def main(): Int = {\n    let xs: List Int = reify { [1, 2]? };\n    match xs { Cons(n, _) -> n, Nil -> 0 }\n}\n",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), k -> resumeWith(k, 1) }\n",
         encoding="utf-8",
     )
     p11_cache = root / "p11_cache"
@@ -669,7 +554,7 @@ def main(): Int = useUnused()
     )
     (cross_proj / "src" / "main.sdr").write_text("use dep_box.work\ndef main(): Int = work()\n", encoding="utf-8")
     for lkey, dep_body in [
-        ("effect-l3", "pub def work(): Int = {\n    let xs: List Int = reify { [1, 2]? };\n    match xs { Cons(n, _) -> n, Nil -> 0 }\n}\n"),
+        ("effect-l3", "effect Ask { def ask(): Int }\npub def work(): Int = match Ask.ask() { v -> v, effect Ask.ask(), k -> resumeWith(k, 1) }\n"),
         ("deprecated", "pub def work(): Int = cellGet(cellNew(3))\n"),
         ("unused-result", "use std.result.{Result, Ok}\npub def work(): Int = { let ignored: Result Int String = Ok(1); 3 }\n"),
         ("style", "pub data Box { MkBox(Int) }\npub def work(): Int = 3\n"),
@@ -684,69 +569,7 @@ def main(): Int = useUnused()
         assert rw.returncode == 0 and any(f"warning[{lkey}]" in w for w in json.loads(rw.stdout.strip())["warnings"]), (lkey, rw.stdout)
     ok("p1_1_cross_pkg_meta_cache_lint_consistency")
 
-    # 4c. P1-2: Delegated custom `Reify` (stdlib `collectYield` & local helper) + opaque custom `Reify`
-    p12_dir = root / "p12_reify"
-    (p12_dir / "src").mkdir(parents=True)
-    (p12_dir / "sidra.toml").write_text('name = "p12_reify"\nversion = "0.1.0"\n', encoding="utf-8")
-    p12_src = """use std.eff.{Reify, Reflect, Yield, collectYield}
-data OutList (List Int)
-instance Reflect OutList Void (Yield Int) {
-    def reflect(w) = ()
-}
-instance Reify OutList Void (Yield Int) {
-    def reify(body) = OutList(collectYield(body))
-}
-effect Pick { def pick(): Int }
-data Wrap a (a)
-instance Reflect (Wrap a) a Pick {
-    def reflect(w) = match w { Wrap(x) -> x }
-}
-def runPick(body: () -> a / {Pick | e}): Wrap a / e =
-    match body() { v -> Wrap(v), effect Pick.pick(), k -> resumeWith(k, 7) }
-instance Reify (Wrap a) a Pick {
-    def reify(body) = runPick(body)
-}
-effect OpaqueEff { def op(): Int }
-data OpaqueBox (Int)
-instance Reflect OpaqueBox Int OpaqueEff {
-    def reflect(b) = match b { OpaqueBox(n) -> n }
-}
-instance Reify OpaqueBox Int OpaqueEff {
-    def reify(body) = OpaqueBox(0)
-}
-def tYield(): OutList = reify { Yield.yield(2) }
-def tWrap(): Wrap Int = reify { Pick.pick() }
-def tOpaque(): OpaqueBox = reify { 1 }
-def main(): Int = 0
-"""
-    p12_file = p12_dir / "src" / "main.sdr"
-    p12_file.write_text(p12_src, encoding="utf-8")
-    r_p12 = run_cmd(["check", "--no-cache", "--json", "-Deffect-l3", str(p12_file)], p12_dir, base_env)
-    assert r_p12.returncode == 1, r_p12.stdout
-    jp12 = json.loads(r_p12.stdout.strip())
-    assert any("reify 'OutList'" in e for e in jp12["errors"]), jp12["errors"]
-    assert any("reify 'Wrap'" in e for e in jp12["errors"]), jp12["errors"]
-    assert not any("OpaqueBox" in e for e in jp12["errors"]), jp12["errors"]
-    with LspClient(str(p12_dir)) as client:
-        uri = p12_file.as_uri()
-        client.request("initialize", {"rootUri": p12_dir.as_uri(), "capabilities": {}})
-        client.notify_raw("initialized", {})
-        client.notify_raw("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": p12_src}})
-        client.sync()
-        def hov(needle: str) -> str:
-            ln, col = find_pos(p12_src, needle)
-            return client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": ln, "character": col + 2}})["result"]["contents"]["value"]
-        assert "L3-Fiber" in hov("reify { Yield.yield(2) }")
-        assert "L3-Fiber" in hov("reify { Pick.pick() }")
-        h_opq = hov("reify { 1 }")
-        assert "Unknown (Opaque Custom Reify)" in h_opq and "L2-Abort" not in h_opq, h_opq
-        inlays = client.request("textDocument/inlayHint", {
-            "textDocument": {"uri": uri},
-            "range": {"start": {"line": 0, "character": 0}, "end": {"line": p12_src.count("\n") + 1, "character": 0}},
-        })["result"]
-        opq_line = find_pos(p12_src, "reify { 1 }")[0]
-        assert not any(h["position"]["line"] == opq_line and "/* " in h.get("label", "") for h in inlays), inlays
-    ok("p1_2_delegated_and_opaque_custom_reify")
+    # 4c. (Delegated/opaque custom `Reify` removed in Wave C1a)
 
     # 4d. P1-3: Two independent promoted handlers in the same function keep distinct `site` entries
     twice_file = rep_dir / "twice.sdr"
@@ -799,7 +622,7 @@ def main(): Int = 0
     for lint_kind, clean_body, dirty_body in [
         ("unused-result", "let _ = test(n); n", "let v = test(n); n"),
         ("deprecated", "let v = cell n; @v", "let v = cellNew(n); cellGet(v)"),
-        ("effect-l3", "n", "let xs: List Int = reify { [1, 2]? }; match xs { Cons(x, _) -> x, Nil -> n }"),
+        ("effect-l3", "n", "match Ask.ask() { v -> v + n, effect Ask.ask(), k -> resumeWith(k, 1) }"),
     ]:
         for jobs in ["1", "4"]:
             ddir = root / f"r3_dev_{lint_kind}_{jobs}"
@@ -808,65 +631,20 @@ def main(): Int = 0
             (ddir / "src" / "main.sdr").write_text("use sub.work\ndef main(): Int = work(1)\n", encoding="utf-8")
             sub_f = ddir / "src" / "sub.sdr"
             dev_env = {**base_env, "SIDRA_JOBS": jobs, "SIDRA_CACHE_STATS": "1", "SIDRA_CACHE_DIR": str(ddir / "cache")}
-            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} }}\n", encoding="utf-8")
+            sub_f.write_text(f"effect Ask {{ def ask(): Int }}\ndef test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} }}\n", encoding="utf-8")
             r0 = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
             assert r0.returncode == 0, f"{lint_kind}/{jobs} cold failed: {r0.stderr}"
-            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} + 1 }}\n", encoding="utf-8")
+            sub_f.write_text(f"effect Ask {{ def ask(): Int }}\ndef test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {clean_body} + 1 }}\n", encoding="utf-8")
             r_valid = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
             assert r_valid.returncode == 0 and "dev_fast_hit=1" in r_valid.stderr, f"{lint_kind}/{jobs} valid tweak lost dev_fast_hit: {r_valid.stderr}"
-            sub_f.write_text(f"def test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {dirty_body} }}\n", encoding="utf-8")
+            sub_f.write_text(f"effect Ask {{ def ask(): Int }}\ndef test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = {{ {dirty_body} }}\n", encoding="utf-8")
             r_dirty = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
             assert r_dirty.returncode == 1 and f"error[{lint_kind}]" in r_dirty.stderr, f"{lint_kind}/{jobs} dirty missed deny: {r_dirty.returncode} {r_dirty.stderr}"
             r_rep = run_cmd(["build", "--dev", f"-D{lint_kind}", "-o", str(ddir / "out")], ddir, dev_env)
             assert r_rep.returncode == 1 and f"error[{lint_kind}]" in r_rep.stderr, f"{lint_kind}/{jobs} repeat missed deny: {r_rep.returncode} {r_rep.stderr}"
     ok("r3_p1_1_dev_dirty_module_deny_enforcement")
 
-    # 4g. R3 P1-2: Parameterized `Reify` instances distinguish full type arguments independent of declaration order
-    inst_a = (
-        "instance Reflect (Output Int) Void (Yield Int) {\n"
-        "    def reflect(w) = ()\n"
-        "}\n"
-        "instance Reify (Output Int) Void (Yield Int) {\n"
-        "    def reify(body) = { let xs = collectYield(body); Output(match xs { Cons(n, _) -> n, Nil -> 0 }) }\n"
-        "}\n"
-    )
-    inst_b = (
-        "instance Reflect (Output String) Void End {\n"
-        "    def reflect(w) = ()\n"
-        "}\n"
-        "instance Reify (Output String) Void End {\n"
-        "    def reify(body) = match body() { () -> Output(\"ok\"), effect End.stop(e) -> Output(e) }\n"
-        "}\n"
-    )
-    inst_hdr = (
-        "use std.eff.{Reify, Reflect, Yield, collectYield}\n"
-        "data Output t (t)\n"
-        "effect End { def stop(s: String): Never }\n"
-    )
-    for ord_name, insts in [("ab", inst_a + inst_b), ("ba", inst_b + inst_a)]:
-        for kind, body, exp_ok, exp_tier in [
-            ("y", "def test(): Output Int = reify { Yield.yield(2) }\ndef main(): Int = match test() { Output(n) -> n }\n", False, "L3-Fiber"),
-            ("f", "def test(): Output String = reify { End.stop(\"err\"); () }\ndef main(): Int = match test() { Output(s) -> strLen(s) }\n", True, "L2-Abort"),
-        ]:
-            case_dir = root / f"r3_inst_{ord_name}{kind}"
-            (case_dir / "src").mkdir(parents=True)
-            (case_dir / "sidra.toml").write_text(f'name = "r3_{ord_name}{kind}"\nversion = "0.1.0"\n', encoding="utf-8")
-            src = inst_hdr + insts + body
-            sf = case_dir / "src" / "main.sdr"
-            sf.write_text(src, encoding="utf-8")
-            rc = run_cmd(["check", "--json", "--no-cache", "-Deffect-l3", str(sf)], case_dir, base_env)
-            jc = json.loads(rc.stdout.strip())
-            assert jc["ok"] is exp_ok and (rc.returncode == (0 if exp_ok else 1)), f"{ord_name}{kind}: {jc}"
-            with LspClient(str(case_dir)) as client:
-                uri = sf.as_uri()
-                client.request("initialize", {"rootUri": case_dir.as_uri(), "capabilities": {}})
-                client.notify_raw("initialized", {})
-                client.notify_raw("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": src}})
-                client.sync()
-                ln, col = find_pos(src, "reify {")
-                hv = client.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": {"line": ln, "character": col + 2}})["result"]["contents"]["value"]
-                assert exp_tier in hv, f"{ord_name}{kind} expected {exp_tier} in hover: {hv}"
-    ok("r3_p1_2_reify_full_type_arg_matching_order_independent")
+    # 4g. (Parameterized `Reify` instances removed in Wave C1a)
 
 print(f"PASS [effect_tier_transparency]: all {checks} checks passed!")
 PYEOF

@@ -165,12 +165,6 @@ pub def runAbortInt(x: Int): Int / AbortInt =
 pub def runAbortTri(x: Int): (Int, Int, Int) / AbortTri =
     if (x < 0) AbortTri.abortTri(-x) else (x, x + 1, x + 2)
 
-pub def runMultiChoice(x: Int): Int / MultiChoice = {
-    let a = if (MultiChoice.pick()) x else x + 10;
-    let b = if (MultiChoice.pick()) 1 else 2;
-    a + b
-}
-
 pub def sumWrapSimd(p: (WrapSimd, Int)): Int = {
     let (WrapSimd(v), k) = p;
     let one: Simd L4 F32 = splat(floatToF32(1.0));
@@ -225,10 +219,6 @@ def main(): Void = {
     let hs = match mkHugeSum(true, 5) { HsA(a, b, c, d) -> a + b + c + d, _ -> 0 };
     let ai = match runAbortInt(7) { v -> v, effect AbortInt.abortInt(c) -> c };
     let at = match runAbortTri(3) { (a, b, c) -> a + b + c, effect AbortTri.abortTri(c) -> c };
-    let mc = match runMultiChoice(5) {
-        v -> v,
-        effect MultiChoice.pick(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
     let sws = sumWrapSimd((WrapSimd(splat(floatToF32(4.0))), 3));
     let host = InlineCellHost { cnt: cell 10, tag0: 1, tag1: 2, tag2: 3, tag3: 4, tag4: 5, tag5: 6, tag6: 7, tag7: 8 };
     host.cnt <- @host.cnt + 32;
@@ -244,7 +234,7 @@ def main(): Void = {
         + "|" + intToStr(ows) + "|" + intToStr(wb) + "|" + intToStr(wbc)
         + "|" + intToStr(es) + "|" + intToStr(oc) + "|" + intToStr(arrayLen(ma))
         + "|" + intToStr(arrayLen(ha)) + "|" + intToStr(hs) + "|" + intToStr(ai)
-        + "|" + intToStr(at) + "|" + intToStr(mc) + "|" + intToStr(sws)
+        + "|" + intToStr(at) + "|" + intToStr(sws)
         + "|" + intToStr(@host.cnt + host.tag7)
         + "|" + intToStr(scoreToken(arrayGet(tokArr, 1)) + scoreToken(arrayGet(tokArr, 2)))
         + "|" + fmtMixed(gMcF64) + "|" + fmtMixed(gMcF32)
@@ -257,7 +247,7 @@ EOF
 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_layout_bin" "$TMP_DIR/tu_layout.sdr"
 "$TMP_DIR/tu_layout_bin" > "$TMP_DIR/tu_layout.out"
 cat > "$TMP_DIR/tu_layout.exp" << 'EOF'
-41|3|2|12|100|5|2|29|10|13|1|8|4|26|17|12|46|8|50|51|f64:25|f32:5:19|bs:1:hello|nest:77:M
+41|3|2|12|100|5|2|29|10|13|1|8|4|26|17|12|8|50|51|f64:25|f32:5:19|bs:1:hello|nest:77:M
 EOF
 cmp_out "$TMP_DIR/tu_layout.exp" "$TMP_DIR/tu_layout.out"
 
@@ -303,10 +293,8 @@ sig_at = fn_sig("runAbortTri")
 assert "{ i8, i64, i64, i64 }" in sig_at, f"$EffRes (Int,Int,Int) should be {{ i8, i64, i64, i64 }}, got: {sig_at}"
 assert "gc_alloc" not in fn_body("runAbortTri"), "runAbortTri should not allocate"
 
-# 3. L3 multi-shot $EffCpsStep (24B unboxed: { i8, ptr, i64 })
-assert "{ i8, ptr, i64 }" in ir, "expected { i8, ptr, i64 } for unboxed $EffCpsStep / Token"
-cps_sig = fn_sig("runMultiChoice")
-assert "{ i8, ptr, i64 }" in cps_sig, f"expected unboxed {{ i8, ptr, i64 }} $EffCpsStep in runMultiChoice, got: {cps_sig}"
+# 3. Unboxed 24B layout `{ i8, ptr, i64 }` (multi-shot `multi k` removed in Wave C1a; one-shot L3 covered in tu_gc_stress/tu_parity)
+assert "{ i8, ptr, i64 }" in ir, "expected { i8, ptr, i64 } for unboxed Token / Result String Int"
 
 # 4. Transparent Newtypes
 sig_uid = fn_sig("idUserId")
@@ -555,9 +543,9 @@ def main(): Void = {
                 TokStr(s) -> if (s == mkFreshStr("mc", cur) + "_alt") 100 else 0,
                 _ -> 0,
             },
-            effect ChoiceMix.pick(), multi cont -> resumeWith(cont, true) + resumeWith(cont, false),
+            effect ChoiceMix.pick(), cont -> resumeWith(cont, true),
         };
-        if (mSum != 111) { ok <- false };
+        if (mSum != 1) { ok <- false };
         k <- cur + 1
     };
 
@@ -649,7 +637,7 @@ def runAll(): String = {
     };
     let mc = match doChoice() {
         v -> v,
-        effect ChoiceP.pick(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+        effect ChoiceP.pick(), k -> resumeWith(k, true),
     };
     s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + ab + "|" + intToStr(mc)
 }
@@ -658,7 +646,7 @@ def main(): Void = printLn(runAll())
 EOF
 
 cat > "$TMP_DIR/tu_parity.exp" << 'EOF'
-63|wrap:123|zst-cyan|hi:-99|boom|66
+63|wrap:123|zst-cyan|hi:-99|boom|11
 EOF
 
 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p_o2" "$TMP_DIR/tu_parity.sdr"

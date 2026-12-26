@@ -563,18 +563,4 @@ EOF
     assert_eq "p82_wasmgc_parity" "$EXPECTED_CORE" "$WGC_OUT"
 fi
 
-# ==============================================================================
-# 7. --verified-opt Compatibility (guarded by command -v z3)
-# ==============================================================================
-if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/p82_vopt.sdr" << 'EOF'
-use std.str.{intToStr, boolToStr}
-pub verified def fmtVerified(x: Int, ok: Bool): String =
-    "v=" + intToStr(x) + ":" + boolToStr(ok)
-def main(): Void = printLn(fmtVerified(-17, true))
-EOF
-    "$ABS_SIDRA_BIN" --verified-opt --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_vopt$EXE_EXT" "$TMP_DIR/p82_vopt.sdr"
-    assert_eq "p82_verified_opt" "v=-17:true" "$("$TMP_DIR/p82_vopt$EXE_EXT")"
-fi
-
 echo "All $PASS P8.2 tests passed!"

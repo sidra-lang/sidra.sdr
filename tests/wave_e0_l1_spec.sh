@@ -1300,20 +1300,14 @@ pub def runStepCps(n: Int): Int / Fork =
     match recStep(n, 0) { effect Step.step(x) -> resume(Fork.fork(x)) }
 
 pub def runFork(n: Int): Int =
-    match runStepCps(n) { effect Fork.fork(x) -> resume(x) + resume(x + 1) }
+    match runStepCps(n) { effect Fork.fork(x), k -> resumeWith(k, x) + 1 }
 
 def main(): Void = printLn(intToStr(runFork(2)))
 EOF
 
-"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_r1_cps_adapter.ll" "$TMP_DIR/e0_r1_cps_adapter.sdr"
-"$PYTHON" - "$TMP_DIR/e0_r1_cps_adapter.ll" << 'PYEOF'
-import re, sys
-ir = open(sys.argv[1], encoding="utf-8").read()
-specs = re.findall(r'^define [^\n]*@"?__sdr_fn_recStep\$effspec\$[^"\s(]*"?\(', ir, re.M)
-assert not specs, f"CPS eff_bind adapter must stay on generic path, got: {specs}"
-PYEOF
+# (`multi k` CPS removed in Wave C1a; one-shot non-tail `resumeWith` compiles and executes cleanly)
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_cps_adapter$EXE_EXT" "$TMP_DIR/e0_r1_cps_adapter.sdr"
-assert_eq "e0_r1_cps_adapter" "16" "$("$TMP_DIR/e0_r1_cps_adapter$EXE_EXT")"
+assert_eq "e0_r1_cps_adapter" "5" "$("$TMP_DIR/e0_r1_cps_adapter$EXE_EXT")"
 
 "$PYTHON" - "$TMP_DIR" << 'PYEOF'
 import os, sys
@@ -1473,7 +1467,7 @@ pub def runL1(n: Int, bias: Int): Int =
     match recApply(n, 0) {{ effect Step.step(x) -> resume(x + bias) }}
 
 pub def runL3(n: Int): Int =
-    match recFork(n, 0) {{ effect Fork.fork(x) -> resume(x) + resume(x + 1) }}
+    match recFork(n, 0) {{ effect Fork.fork(x), k -> resumeWith(k, x) + 1 }}
 
 {pads}
 """
@@ -1503,7 +1497,7 @@ l3_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_worker_ops\.recFork\$effspec\$
 assert not l3_specs, f"parmerge: L3 recFork must NOT be specialized as direct L1: {l3_specs}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/parmerge" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/parmerge_bin$EXE_EXT" "$TMP_DIR/parmerge/main.sdr"
-assert_eq "e0_r1_parmerge" "22:16:66" "$("$TMP_DIR/parmerge_bin$EXE_EXT")"
+assert_eq "e0_r1_parmerge" "22:5:66" "$("$TMP_DIR/parmerge_bin$EXE_EXT")"
 
 # 9d. Round 2 regression: opaque C FFI extern calling back into an exported
 #     Sidra L2 function must NOT be treated as a proven pure-L1 leaf.

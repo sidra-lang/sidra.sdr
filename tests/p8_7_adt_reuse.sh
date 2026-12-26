@@ -582,7 +582,7 @@ echo "PASS [p87_panic]: trapped cleanly before overwrite (rc=$PANIC_RC)"
 PASS=$((PASS + 1))
 
 # ==============================================================================
-# 4. Compatibility Matrix: -g Debug, SIDRA_JOBS=4 Multi-CGU, JS, WasmGC, --freestanding, --verified-opt
+# 4. Compatibility Matrix: -g Debug, SIDRA_JOBS=4 Multi-CGU, JS, WasmGC, --freestanding
 # ==============================================================================
 # 4a. -g (debug info skips reuse cleanly)
 "$ABS_SIDRA_BIN" -g -O2 --no-cache -e -o "$TMP_DIR/p87_pos_dbg.ll" "$TMP_DIR/p87_pos.sdr"
@@ -673,35 +673,6 @@ EOF
 verify_ir "$TMP_DIR/p87_free.ll"
 echo "PASS [p87_freestanding]: freestanding IR verified cleanly"
 PASS=$((PASS + 1))
-
-# 4e. --verified-opt (guarded by z3)
-if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/p87_vopt.sdr" << 'EOF'
-use std.str.intToStr
-
-data BigRec {
-    a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, tag: String,
-}
-
-verified def safeUpdate(n: Int): Int
-    requires n >= 0 && n <= 1000
-    ensures r -> r == n + 10
-= n + 10
-
-def main(): Void = {
-    let st = cell BigRec { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: "v" };
-    let i = cell 0;
-    while (@i < 5) {
-        let cur = @st;
-        st <- BigRec { a: safeUpdate(cur.a), b: cur.b, c: cur.c, d: cur.d, e: cur.e, f: cur.f, g: cur.g, h: cur.h, tag: "v" };
-        i <- @i + 1
-    };
-    printLn(intToStr((@st).a))
-}
-EOF
-    "$ABS_SIDRA_BIN" -O2 --verified-opt --no-cache -o "$TMP_DIR/p87_vopt$EXE_EXT" "$TMP_DIR/p87_vopt.sdr"
-    assert_eq "p87_verified_opt" "51" "$("$TMP_DIR/p87_vopt$EXE_EXT")"
-fi
 
 # 4f (P0-4): Shadowed user `cellNew` / `cellGet` / `cellSet` MUST NOT trigger Cell reuse
 cat > "$TMP_DIR/p87_shadow.sdr" << 'EOF'

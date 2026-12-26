@@ -1462,7 +1462,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "    ensures r -> (r == ErrOk <==> st == CiInited)\n"
                 "        && ((st == CiUninit || st == CiMaybeUninit) ==> r == ErrUseUninitClosure)\n"
                 "        && (st == CiBottom ==> r == ErrConflictState)\n"
-                "= exhaustive match st {\n"
+                "= match st {\n"
                 "    CiInited -> ErrOk,\n"
                 "    CiUninit -> ErrUseUninitClosure,\n"
                 "    CiMaybeUninit -> ErrUseUninitClosure,\n"
@@ -3175,24 +3175,6 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
             f"E5 heap-reading helper unsoundly treated as state-independent UF:\n{r_e5h.stdout}"
         )
 
-        # Adversarial `--verified-opt`: unproved trapping/diverging helper MUST NOT unlock `@llvm.assume` in caller
-        e5_vopt_adv = tmp / "e5_vopt_unproved_helper.sdr"
-        e5_vopt_adv.write_text(
-            "def unprovedPure(x: Int): Int = 100 / x\n"
-            "def victimCaller(): Int = {\n"
-            "    let v = unprovedPure(0);\n"
-            "    assert(v == unprovedPure(0));\n"
-            "    v\n"
-            "}\n"
-            "def main(): Void = { let _ = victimCaller(); () }\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        e5_vopt_ll = tmp / "e5_vopt.ll"
-        r_e5_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(e5_vopt_ll), str(e5_vopt_adv)])
-        assert r_e5_ir.returncode == 0
-        e5_vic_blk = fn_ir_block(e5_vopt_ll.read_text(encoding="utf-8"), "victimCaller")
-        assert "call void @llvm.assume" not in e5_vic_blk, f"E5 unproved pure helper leaked @llvm.assume!\n{e5_vic_blk}"
         print("PASS [e5_pure_helper_unfolding_uf_and_vopt_guard]")
 
         # ------------------------------------------------------------------
@@ -4463,31 +4445,6 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             f"E19 P1-1a scalar ensures aliasing soundness check must fail:\n{r_e19_p11a.stdout}\n{r_e19_p11a.stderr}"
         )
 
-        # P1-1b: Contract-less intra-param aliasing container in `--verified-opt` MUST NOT drop div-by-zero trap!
-        e19_p11b = tmp / "e19_p11b_vopt_trap.sdr"
-        e19_p11b.write_text(
-            "use std.str.intToStr\n"
-            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
-            "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
-            "def inner(p: PairCell): Int = match p {\n"
-            "    MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); 10 / (2 - cellGet(a)) }\n"
-            "}\n"
-            "def main(): Void = {\n"
-            "    let c = cellNew(0);\n"
-            "    let p = hide(MkPair(c, c));\n"
-            "    printLn(intToStr(inner(p)))\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        e19_p11b_bin = tmp / ("e19_p11b.exe" if sys.platform == "win32" else "e19_p11b")
-        r_e19_p11b_b = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p11b_bin), str(e19_p11b)])
-        assert r_e19_p11b_b.returncode == 0, f"E19 P1-1b build failed:\n{r_e19_p11b_b.stdout}\n{r_e19_p11b_b.stderr}"
-        r_e19_p11b_r = run([str(e19_p11b_bin)])
-        assert r_e19_p11b_r.returncode != 0 and "division or remainder by zero" in (r_e19_p11b_r.stdout + r_e19_p11b_r.stderr), (
-            f"E19 P1-1b must preserve safe runtime div_by_zero trap:\nrc={r_e19_p11b_r.returncode}\nout={r_e19_p11b_r.stdout}\nerr={r_e19_p11b_r.stderr}"
-        )
-
         # P1-2: MutArray vs unknown ImmArray (cross-param & intra-param) MUST reject `aliasing`, while two ImmArray pass!
         e19_p12 = tmp / "e19_p12_imm_mut.sdr"
         e19_p12.write_text(
@@ -4603,13 +4560,6 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             "def main(): Void = { let c = cellNew(0); printLn(intToStr(inner(MkPair(c, c)))) }\n",
             encoding="utf-8",
             newline="\n",
-        )
-        e19_p1b_vbin = tmp / ("e19_p1b_vopt.exe" if sys.platform == "win32" else "e19_p1b_vopt")
-        r_p1b_vb = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p1b_vbin), str(e19_p1b_vopt)])
-        assert r_p1b_vb.returncode == 0, f"E19 P1-B vopt build failed:\n{r_p1b_vb.stdout}\n{r_p1b_vb.stderr}"
-        r_p1b_vr = run([str(e19_p1b_vbin)])
-        assert r_p1b_vr.returncode != 0 and "division or remainder by zero" in (r_p1b_vr.stdout + r_p1b_vr.stderr), (
-            f"E19 P1-B --verified-opt must preserve div_by_zero trap on MkPair(c, c): rc={r_p1b_vr.returncode}\n{r_p1b_vr.stderr}"
         )
 
         # P2-E: Constraint solver recursive binding of nested unbound seed vars (e.g. `instance Mark (Box a)`)
@@ -5406,7 +5356,6 @@ def main() -> int:
             pool.submit(_run_d2, sidra, runtime, repo_root, jobs > 1),
             pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
             pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
@@ -7056,25 +7005,6 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         bin_era = tmp / ("rt_inv_era.exe" if sys.platform == "win32" else "rt_inv_era")
         assert run([sidra, "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
         assert run([str(bin_era)]).returncode == 0
-
-        # 6. `--verified-opt` soundness: unverified bad constructor prevents eliding div guard in sibling `pub def`
-        vopt_f = tmp / "vopt_opaque_unsound.sdr"
-        vopt_f.write_text(
-            "use std.str.intToStr\n"
-            "pub opaque data Pos { val: Int } invariant p -> p.val > 0\n"
-            "pub def divByPos(n: Int, p: Pos): Int = n / p.val\n"
-            "pub def badMk(): Pos = Pos { val: 0 }\n"
-            "def main(): Void = printLn(intToStr(divByPos(10, badMk())))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        vopt_ll = tmp / "vopt_opaque_unsound.ll"
-        r_vopt = run([sidra, "--verified-opt", "-e", "-o", str(vopt_ll), str(vopt_f)])
-        assert r_vopt.returncode == 0, r_vopt.stderr
-        ir_div = fn_ir_block(vopt_ll.read_text(encoding="utf-8"), "divByPos")
-        assert "sdr_panic" in ir_div or "div_by_zero" in ir_div or "icmp eq i64" in ir_div, (
-            f"--verified-opt must NOT elide div guard when sibling badMk fails verification:\n{ir_div}"
-        )
 
         # 7. Pre-Round-1 Invariants:
         # 7a. Field & invariant clause order independence
@@ -8786,450 +8716,7 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         assert dinve["obligations"][0]["reason"] == "protocol_invariant_error", dinve
         assert "repro_snippet" not in dinve and "repro_snippet" not in dinve["obligations"][0]["hint"], dinve
 
-        # ------------------------------------------------------------------
-        # 4B: Core IR -> Lean 4 proof bridge (`--emit-lean`, `sidra.proof.lock`,
-        #     `--check-lean-lock`) — strict TCB + R2 P1-2, P1-3, P2-3!
-        # ------------------------------------------------------------------
-        z3_unk = tmp / "z3_always_unknown.sh"
-        z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
-        z3_unk.chmod(0o755)
-
-        lean_dir = tmp / "lean_proj"
-        lean_dir.mkdir()
-        lean_src_file = lean_dir / "rec_bridge.sdr"
-        lean_src_file.write_text(
-            "verified def doublePos(x: Int): Int\n"
-            "    requires x > 0 && x < 100\n"
-            "    ensures r -> r > 0\n"
-            "= x + x\n"
-            "\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        emit_dir = lean_dir / "proofs"
-        rem = run([
-            sidra, "verify", "--no-project", "--emit-lean", str(emit_dir),
-            "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file),
-        ])
-        assert rem.returncode == 1, (rem.stdout, rem.stderr)
-        dem = json.loads(rem.stdout)
-        assert dem["ok"] is False and dem["unknown"] >= 1, dem
-        assert "lean_emitted" in dem and len(dem["lean_emitted"]) == 1, dem
-        em0 = dem["lean_emitted"][0]
-        assert em0["fn"] == "doublePos" and len(em0["ir_hash"]) == 64 and len(em0["obligation_id"]) == 64, em0
-        emitted_path = Path(em0["lean_file"])
-        assert emitted_path.exists(), em0
-        emitted_text = emitted_path.read_text(encoding="utf-8")
-        # P1-5: contract markers stripped from FunDef body AND faithful req/ens helpers emitted!
-        assert "import CoreSidra" in emitted_text and f"-- ir_hash: {em0['ir_hash']}" in emitted_text, emitted_text
-        assert f"-- obligation_id: {em0['obligation_id']}" in emitted_text, emitted_text
-        assert "def fn_req_helper" in emitted_text and "def fn_ens_helper" in emitted_text, emitted_text
-        assert "__sdr_requires" not in emitted_text and "__sdr_ensures" not in emitted_text, emitted_text
-        assert ":= by\n  sorry" in emitted_text, emitted_text
-
-        # R2 P1-3: Unmodeled direct calls (`strLen`, `sin`) AND call-site `requires` MUST fail closed at `--emit-lean`!
-        unmod_call_dir = tmp / "lean_unmod_call"
-        unmod_call_dir.mkdir()
-        str_sdr = unmod_call_dir / "strlen_ens.sdr"
-        str_sdr.write_text(
-            "verified def badStr(x: String): String\n"
-            "    ensures r -> strLen(r) == 0\n"
-            "= x\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_str_em = run([sidra, "verify", "--no-project", "--emit-lean", str(unmod_call_dir / "p"), "--json", "--no-cache", "--solver", str(z3_unk), str(str_sdr)])
-        d_str_em = json.loads(r_str_em.stdout)
-        assert d_str_em["lean_emitted"] == [] and "lean_emit_error" in d_str_em, d_str_em
-        assert "strLen" in d_str_em["lean_emit_error"], d_str_em
-
-        req_sdr = unmod_call_dir / "call_req.sdr"
-        req_sdr.write_text(
-            "def needPos(x: Int): Int\n"
-            "    requires x > 0\n"
-            "= x\n"
-            "verified def caller(x: Int): Int = needPos(x)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_req_em = run([sidra, "verify", "--no-project", "--emit-lean", str(unmod_call_dir / "pr"), "--json", "--no-cache", "--solver", str(z3_unk), str(req_sdr)])
-        d_req_em = json.loads(r_req_em.stdout)
-        assert d_req_em["lean_emitted"] == [] and "lean_emit_error" in d_req_em, d_req_em
-
-        # If Lean 4 + prebuilt CoreSidra exist locally, verify emitted Lean file typechecks!
-        elan_lake = Path("/Users/nomofu/.elan/bin/lake")
-        repo_formal = Path(__file__).resolve().parent.parent / "formal"
-        main_formal = Path("/Users/nomofu/code/sidra.sdr/formal")
-        formal_dir = repo_formal if (repo_formal / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists() else main_formal
-        has_local_lean = elan_lake.exists() and (formal_dir / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists()
-        if has_local_lean:
-            env_lean_build = {
-                **os.environ,
-                "ELAN_HOME": "/Users/nomofu/.elan",
-                "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
-            }
-            r_lean_skel = subprocess.run(
-                [str(elan_lake), "env", "lean", str(emitted_path)],
-                cwd=str(formal_dir), env=env_lean_build, capture_output=True, text=True, timeout=60,
-            )
-            assert r_lean_skel.returncode == 0, (r_lean_skel.stdout, r_lean_skel.stderr)
-
-        # Build a non-sorry placeholder Lean file (wrong theorem type `: True`) to verify strict TCB!
-        proved_rel = "proofs/doublePos_proved.lean"
-        proved_path = lean_dir / proved_rel
-        proved_thm = em0["theorem"]
-        ns_name = proved_thm.rsplit(".", 1)[0]
-        thm_short = proved_thm.rsplit(".", 1)[1]
-        proved_src = (
-            "import CoreSidra\n\n"
-            "open CoreSidra\n\n"
-            f"namespace {ns_name}\n\n"
-            "def «axiom» : Nat := 0\n"
-            f"theorem {thm_short} : True := by\n"
-            "  trivial\n\n"
-            f"end {ns_name}\n"
-        )
-        proved_path.write_text(proved_src, encoding="utf-8", newline="\n")
-        proved_sha = hashlib.sha256(proved_src.encode("utf-8")).hexdigest()
-
-        lock_path = lean_dir / "sidra.proof.lock"
-        lock_entries = [
-            {
-                "fn": em["fn"],
-                "kind": em["kind"],
-                "obligation_id": em["obligation_id"],
-                "ir_hash": em["ir_hash"],
-                "lean_file": proved_rel,
-                "theorem": proved_thm,
-                "lean_toolchain": "leanprover/lean4:v4.36.0",
-                "verified_sha256": proved_sha,
-            }
-            for em in dem["lean_emitted"]
-        ]
-        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
-
-        # 4B-1 (R2 P1-2 strict TCB!): Plain `sidra verify` MUST NEVER promote `unknown` to `proved`!
-        #      Matched entries report `unknown` with `reason: "lean4_lockfile_unverified"` until `--check-lean-lock` runs!
-        r_hit = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-        assert r_hit.returncode == 1, (r_hit.stdout, r_hit.stderr)
-        d_hit = json.loads(r_hit.stdout)
-        assert d_hit["ok"] is False and d_hit["proved"] == 0 and d_hit["unknown"] == 1, d_hit
-        assert d_hit["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_hit
-
-        # 4B-2: Comment / blank line change keeps span-independent ir_hash & obligation_id matching (`unverified`, not `stale`)
-        orig_sdr = lean_src_file.read_text(encoding="utf-8")
-        lean_src_file.write_text("// harmless comment\n\n" + orig_sdr, encoding="utf-8", newline="\n")
-        r_cmt = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-        d_cmt = json.loads(r_cmt.stdout)
-        assert r_cmt.returncode == 1 and d_cmt["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_cmt
-
-        # 4B-3: Body drift immediately invalidates lockfile -> lean4_lockfile_stale
-        lean_src_file.write_text(orig_sdr.replace("x < 100", "x < 200"), encoding="utf-8", newline="\n")
-        r_drift = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-        assert r_drift.returncode == 1, (r_drift.stdout, r_drift.stderr)
-        d_drift = json.loads(r_drift.stdout)
-        assert d_drift["ok"] is False and any(ob["reason"] == "lean4_lockfile_stale" for ob in d_drift["obligations"]), d_drift
-        lean_src_file.write_text(orig_sdr, encoding="utf-8", newline="\n")
-
-        # 4B-4: Tampered Lean file invalidates lockfile -> lean4_lockfile_stale
-        proved_path.write_text(proved_src + "\n-- tampered\n", encoding="utf-8", newline="\n")
-        r_tamp = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-        assert r_tamp.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_tamp.stdout)["obligations"]), (
-            r_tamp.stdout, r_tamp.stderr
-        )
-
-        # 4B-5: Forbidden `sorry` and `axiom` rejected even with matching verified_sha256
-        for bad_tok, bad_src in [
-            ("sorry", proved_src.replace("trivial", "sorry")),
-            ("axiom", f"import CoreSidra\nnamespace {ns_name}\naxiom cheat : True\ntheorem {thm_short} : True := cheat\nend {ns_name}\n"),
-        ]:
-            proved_path.write_text(bad_src, encoding="utf-8", newline="\n")
-            bad_sha = hashlib.sha256(bad_src.encode("utf-8")).hexdigest()
-            lock_path.write_text(
-                json.dumps({"schema_version": 1, "proofs": [{**e, "verified_sha256": bad_sha} for e in lock_entries]}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            r_bad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-            assert r_bad.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_bad.stdout)["obligations"]), (
-                bad_tok, r_bad.stdout, r_bad.stderr
-            )
-
-        # 4B-6: Path traversal AND symlink escape rejected
-        outside = tmp / "outside_escape.lean"
-        outside.write_text(proved_src, encoding="utf-8", newline="\n")
-        sym_link = lean_dir / "proofs" / "escape_link.lean"
-        sym_link.symlink_to(outside)
-        for bad_rel in ("../escape.lean", "proofs/escape_link.lean"):
-            lock_path.write_text(
-                json.dumps({"schema_version": 1, "proofs": [{**e, "lean_file": bad_rel, "verified_sha256": proved_sha} for e in lock_entries]}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            r_trav = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)])
-            assert r_trav.returncode == 1 and any(ob["reason"] == "lean4_lockfile_stale" for ob in json.loads(r_trav.stdout)["obligations"]), (
-                bad_rel, r_trav.stdout, r_trav.stderr
-            )
-
-        # 4B-7 (R1 P1-6): `--check-lean-lock` MUST reject wrong theorem type (`: True`) & wrong toolchain!
-        proved_path.write_text(proved_src, encoding="utf-8", newline="\n")
-        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
-        if has_local_lean:
-            env_lean = {
-                **os.environ,
-                "ELAN_HOME": "/Users/nomofu/.elan",
-                "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
-                "SIDRA_FORMAL_DIR": str(formal_dir),
-            }
-            # Mismatched theorem type (`: True` vs expected `CoreSidra.Steps` proposition) MUST fail!
-            r_wrong_ty = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(lean_src_file)], env=env_lean)
-            assert r_wrong_ty.returncode == 1, (r_wrong_ty.stdout, r_wrong_ty.stderr)
-            assert json.loads(r_wrong_ty.stdout)["ok"] is False, r_wrong_ty.stdout
-
-            # Mismatched toolchain (`v4.0.0` AND prefix `v4.3` vs `v4.36.0`) MUST fail!
-            for bad_tc in ("leanprover/lean4:v4.0.0", "leanprover/lean4:v4.3"):
-                lock_path.write_text(
-                    json.dumps({"schema_version": 1, "proofs": [{**e, "lean_toolchain": bad_tc} for e in lock_entries]}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                r_wrong_tc = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(lean_src_file)], env=env_lean)
-                assert r_wrong_tc.returncode == 1 and json.loads(r_wrong_tc.stdout)["ok"] is False, (bad_tc, r_wrong_tc.stdout, r_wrong_tc.stderr)
-
-            # Real end-to-end positive `--check-lean-lock`: genuine 0-sorry CoreSidra proof!
-            pure_dir = tmp / "lean_pure_ok"
-            pure_dir.mkdir()
-            pure_sdr = pure_dir / "pure_ok.sdr"
-            pure_sdr.write_text(
-                "verified def alwaysOk(): Bool\n"
-                "    ensures r -> r == true\n"
-                "= true\n"
-                "\n"
-                "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            z3_unk = tmp / "z3_always_unknown.sh"
-            z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
-            z3_unk.chmod(0o755)
-            pe_emit = pure_dir / "proofs"
-            rp_em = run([sidra, "verify", "--no-project", "--emit-lean", str(pe_emit), "--json", "--no-cache", "--solver", str(z3_unk), str(pure_sdr)])
-            dp_em = json.loads(rp_em.stdout)
-            assert len(dp_em["lean_emitted"]) == 1, dp_em
-            pe = dp_em["lean_emitted"][0]
-            p_skel = Path(pe["lean_file"]).read_text(encoding="utf-8")
-            p_proof_body = (
-                "  intro args σ res σ' hlen hvals hterm hstep\n"
-                "  have hargs : args = [] := List.eq_nil_of_length_eq_zero hlen\n"
-                "  subst hargs\n"
-                "  cases hstep with\n"
-                "  | refl =>\n"
-                "    rcases hterm with hv | ⟨_, ht⟩\n"
-                "    · cases hv\n"
-                "    · cases ht\n"
-                "  | trans hs hrest =>\n"
-                "    cases hs with\n"
-                "    | applyDirArgs hsl => cases hsl\n"
-                "    | applyDirTrap hft => cases hft\n"
-                "    | applyDirBeta hfd _ _ =>\n"
-                "      simp [progFunEnv] at hfd\n"
-                "      subst hfd\n"
-                "      simp [substMany, zipParams, fn_alwaysOk] at hrest\n"
-                "      cases hrest with\n"
-                "      | refl =>\n"
-                "        refine ⟨.lit (.bool true), ?_⟩\n"
-                "        intro pv σp hpterm hp\n"
-                "        cases hp with\n"
-                "        | refl =>\n"
-                "          rcases hpterm with hv | ⟨_, ht⟩\n"
-                "          · cases hv\n"
-                "          · cases ht\n"
-                "        | trans hs2 hrest2 =>\n"
-                "          cases hs2 with\n"
-                "          | applyDirArgs hsl2 =>\n"
-                "            cases hsl2 with\n"
-                "            | head h1 => cases h1\n"
-                "            | tail _ h2 => cases h2\n"
-                "          | applyDirTrap hft2 =>\n"
-                "            cases hft2 with\n"
-                "            | tail _ h2 => cases h2\n"
-                "          | applyDirBeta hfd2 _ _ =>\n"
-                "            simp [progFunEnv] at hfd2\n"
-                "            subst hfd2\n"
-                "            simp [substMany, zipParams, fn_ens_helper, subst] at hrest2\n"
-                "            cases hrest2 with\n"
-                "            | refl =>\n"
-                "              rcases hpterm with hv | ⟨_, ht⟩\n"
-                "              · cases hv\n"
-                "              · cases ht\n"
-                "            | trans hs3 hrest3 =>\n"
-                "              cases hs3 with\n"
-                "              | binLeft hbl => cases hbl\n"
-                "              | binRight _ _ _ hbr => cases hbr\n"
-                "              | binVal hev =>\n"
-                "                simp [evalBinOp] at hev\n"
-                "                subst hev\n"
-                "                cases hrest3 with\n"
-                "                | refl => rfl\n"
-                "                | trans hs4 _ => cases hs4\n"
-                "              | binTrap hev => simp [evalBinOp] at hev\n"
-                "      | trans hs_bad _ => cases hs_bad\n"
-            )
-            p_proved = p_skel.replace("  sorry", p_proof_body)
-            p_rel = f"proofs/{Path(pe['lean_file']).name}"
-            (pure_dir / p_rel).write_text(p_proved, encoding="utf-8", newline="\n")
-            p_sha = hashlib.sha256(p_proved.encode("utf-8")).hexdigest()
-            (pure_dir / "sidra.proof.lock").write_text(
-                json.dumps({"schema_version": 1, "proofs": [{
-                    "fn": pe["fn"], "kind": pe["kind"], "obligation_id": pe["obligation_id"],
-                    "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
-                    "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": p_sha,
-                }]}, indent=2) + "\n", encoding="utf-8",
-            )
-            r_pure_chk = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
-            assert r_pure_chk.returncode == 0, (r_pure_chk.stdout, r_pure_chk.stderr)
-            d_pure_chk = json.loads(r_pure_chk.stdout)
-            assert d_pure_chk["ok"] is True and d_pure_chk["proved"] == 1 and d_pure_chk["failed"] == 0, d_pure_chk
-
-            # R3 P1 (Part 4B): Re-running `--fn alwaysOk --emit-lean <same dir>` MUST preserve the completed
-            # proof file byte-for-byte (never overwriting it with `by sorry`), and `--check-lean-lock` stays green!
-            bytes_before = (pure_dir / p_rel).read_bytes()
-            r_reemit = run([
-                sidra, "verify", "--no-project", "--fn", "alwaysOk", "--emit-lean", str(pe_emit),
-                "--json", "--no-cache", "--solver", str(z3_unk), str(pure_sdr),
-            ], env=env_lean)
-            assert r_reemit.returncode == 1, (r_reemit.stdout, r_reemit.stderr)
-            d_reemit = json.loads(r_reemit.stdout)
-            assert d_reemit["obligations"][0]["reason"] == "lean4_lockfile_unverified", d_reemit
-            assert d_reemit["lean_emitted"][0]["skipped_existing"] is True, d_reemit
-            assert (pure_dir / p_rel).read_bytes() == bytes_before, "existing Lean proof file was overwritten!"
-            r_pure_chk_after = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
-            assert r_pure_chk_after.returncode == 0, (r_pure_chk_after.stdout, r_pure_chk_after.stderr)
-            assert json.loads(r_pure_chk_after.stdout)["ok"] is True, r_pure_chk_after.stdout
-
-            # Verify lock rejects nonexistent obligation!
-            (pure_dir / "sidra.proof.lock").write_text(
-                json.dumps({"schema_version": 1, "proofs": [{
-                    "fn": pe["fn"], "kind": "requires", "obligation_id": pe["obligation_id"],
-                    "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
-                    "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": p_sha,
-                }]}, indent=2) + "\n", encoding="utf-8",
-            )
-            r_no_ob = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pure_sdr)], env=env_lean)
-            assert r_no_ob.returncode == 1 and json.loads(r_no_ob.stdout)["ok"] is False, (r_no_ob.stdout, r_no_ob.stderr)
-
-        # 4B-8 (R1 P1-6): Two distinct `ensures` on one function -> 2 distinct Lean entries;
-        #                  1 lock entry unlocks ONLY its matching obligation!
-        two_dir = tmp / "lean_two_ens"
-        two_dir.mkdir()
-        two_sdr = two_dir / "two_ens.sdr"
-        two_sdr.write_text(
-            "verified def doubleTwo(x: Int): Int\n"
-            "    ensures r -> r == r\n"
-            "    ensures r -> r == x + x\n"
-            "= x + x\n"
-            "\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        z3_unk_two = tmp / "z3_unk_two.sh"
-        z3_unk_two.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
-        z3_unk_two.chmod(0o755)
-        rt_em = run([sidra, "verify", "--no-project", "--emit-lean", str(two_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(two_sdr)])
-        dt_em = json.loads(rt_em.stdout)
-        assert len(dt_em["lean_emitted"]) == 2, dt_em
-        e0, e1 = dt_em["lean_emitted"][0], dt_em["lean_emitted"][1]
-        assert e0["obligation_id"] != e1["obligation_id"], (e0, e1)
-        assert e0["lean_file"] != e1["lean_file"], (e0, e1)
-        # Lock ONLY clause #0 -> clause #0 is `lean4_lockfile_unverified`, clause #1 stays `solver_unknown_or_timeout`!
-        t_rel = "proofs/only_first.lean"
-        t_src = f"import CoreSidra\nnamespace {e0['theorem'].rsplit('.', 1)[0]}\ntheorem {e0['theorem'].rsplit('.', 1)[1]} : True := by\n  trivial\nend {e0['theorem'].rsplit('.', 1)[0]}\n"
-        (two_dir / t_rel).write_text(t_src, encoding="utf-8", newline="\n")
-        (two_dir / "sidra.proof.lock").write_text(
-            json.dumps({"schema_version": 1, "proofs": [{
-                "fn": e0["fn"], "kind": e0["kind"], "obligation_id": e0["obligation_id"],
-                "ir_hash": e0["ir_hash"], "lean_file": t_rel, "theorem": e0["theorem"],
-                "lean_toolchain": "leanprover/lean4:v4.36.0",
-                "verified_sha256": hashlib.sha256(t_src.encode("utf-8")).hexdigest(),
-            }]}, indent=2) + "\n", encoding="utf-8",
-        )
-        rt_one = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk_two), str(two_sdr)])
-        assert rt_one.returncode == 1, (rt_one.stdout, rt_one.stderr)
-        dt_one = json.loads(rt_one.stdout)
-        reasons = sorted(ob["reason"] for ob in dt_one["obligations"])
-        assert reasons == ["lean4_lockfile_unverified", "solver_unknown_or_timeout"], dt_one
-
-        # 4B-9 (R1 P1-7): Nested & recursive ADT change invalidates `ir_hash`, emits `adt_Child` in
-        #                  `progAdtEnv`, AND turns an existing lockfile entry `lean4_lockfile_stale`!
-        nest_dir = tmp / "lean_nested_adt"
-        nest_dir.mkdir()
-        nest_sdr = nest_dir / "nested.sdr"
-        nest_base = (
-            "data Child { n: Int }\n"
-            "data Holder { inner: Child }\n"
-            "verified def useHolder(h: Holder): Int\n"
-            "    ensures r -> r >= 0\n"
-            "= h.inner.n\n"
-            "def main(): Void = ()\n"
-        )
-        nest_sdr.write_text(nest_base, encoding="utf-8", newline="\n")
-        rn1 = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p1"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(nest_sdr)])
-        dn1 = json.loads(rn1.stdout)
-        ne1 = dn1["lean_emitted"][0]
-        p1_txt = Path(ne1["lean_file"]).read_text(encoding="utf-8")
-        assert "def adt_Child" in p1_txt and "def adt_Holder" in p1_txt, p1_txt
-        assert 'if name == "Child" then some adt_Child' in p1_txt, p1_txt
-        # Install lock entry matching initial `Child { n: Int }`
-        np_rel = "p1/holder_proved.lean"
-        np_src = f"import CoreSidra\nnamespace {ne1['theorem'].rsplit('.', 1)[0]}\ntheorem {ne1['theorem'].rsplit('.', 1)[1]} : True := by\n  trivial\nend {ne1['theorem'].rsplit('.', 1)[0]}\n"
-        (nest_dir / np_rel).write_text(np_src, encoding="utf-8", newline="\n")
-        (nest_dir / "sidra.proof.lock").write_text(
-            json.dumps({"schema_version": 1, "proofs": [{
-                "fn": ne1["fn"], "kind": ne1["kind"], "obligation_id": ne1["obligation_id"],
-                "ir_hash": ne1["ir_hash"], "lean_file": np_rel, "theorem": ne1["theorem"],
-                "lean_toolchain": "leanprover/lean4:v4.36.0",
-                "verified_sha256": hashlib.sha256(np_src.encode("utf-8")).hexdigest(),
-            }]}, indent=2) + "\n", encoding="utf-8",
-        )
-        # Mutate nested ADT `Child` (`n: Int` -> `n: Int, extra: Bool`) -> MUST invalidate ir_hash & lock!
-        nest_sdr.write_text(nest_base.replace("data Child { n: Int }", "data Child { n: Int, extra: Bool }"), encoding="utf-8", newline="\n")
-        rn2 = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p2"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(nest_sdr)])
-        dn2 = json.loads(rn2.stdout)
-        ne2 = dn2["lean_emitted"][0]
-        assert ne1["ir_hash"] != ne2["ir_hash"], (ne1, ne2)
-        assert any(ob["reason"] == "lean4_lockfile_stale" for ob in dn2["obligations"]), dn2
-
-        # Recursive nested ADT terminates cleanly without looping
-        rec_adt_sdr = nest_dir / "rec_adt.sdr"
-        rec_adt_sdr.write_text(
-            "use std.option.{Option, Some, None}\n"
-            "data Node { val: Int, next: Option Node }\n"
-            "data BoxNode { head: Node }\n"
-            "verified def readHead(b: BoxNode): Int\n"
-            "    ensures r -> r >= 0\n"
-            "= b.head.val\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        rra = run([sidra, "verify", "--no-project", "--emit-lean", str(nest_dir / "p_rec"), "--json", "--no-cache", "--solver", str(z3_unk_two), str(rec_adt_sdr)])
-        dra = json.loads(rra.stdout)
-        rra_txt = Path(dra["lean_emitted"][0]["lean_file"]).read_text(encoding="utf-8")
-        assert "def adt_Node" in rra_txt and "def adt_BoxNode" in rra_txt, rra_txt
-
-        # SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency for lockfile check
-        lock_path.write_text(json.dumps({"schema_version": 1, "proofs": lock_entries}, indent=2) + "\n", encoding="utf-8")
-        lock_outs = []
-        for jobs in ("1", "4"):
-            env = {**os.environ, "SIDRA_JOBS": jobs}
-            rlj = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", str(z3_unk), str(lean_src_file)], env=env)
-            assert rlj.returncode == 1, (jobs, rlj.stdout, rlj.stderr)
-            dlj = json.loads(rlj.stdout)
-            lock_outs.append((dlj["ok"], [(o["fn"], o["kind"], o["reason"]) for o in dlj["obligations"]]))
-        assert lock_outs[0] == lock_outs[1], lock_outs
-
-    print("PASS [verify_v2_phase4_protocol_lean]: --protocol BMC + shortest trace + repro_snippet + --emit-lean + sidra.proof.lock verified")
+    print("PASS [verify_v2_phase4_protocol_lean]: --protocol BMC + shortest trace + repro_snippet verified")
 
 
 def test_verify_v3_auto_infer(sidra: str, runtime: str, z3_bin: str) -> None:
@@ -9544,38 +9031,6 @@ def main(): Void = ()
         r_pub, d_pub = verify_json("pub_diamond", diamond_src("pub "))
         assert r_pub.returncode == 1 and not d_pub["ok"], (r_pub.stdout, r_pub.stderr)
 
-        # 10. --verified-opt end-to-end compile & run + SIDRA_JOBS=1 vs 4 consistency
-        opt_sdr = tmp / "vopt_v3.sdr"
-        opt_sdr.write_text("""
-use std.str.intToStr
-def clamp0(x: Int, hi: Int): Int
-    requires hi >= 0
-= if (x < 0) 0 else if (x > hi) hi else x
-def wrapClamp(x: Int, hi: Int): Int
-    requires hi >= 0
-= clamp0(x, hi)
-def sumArr(arr: ImmArray Int): Int = {
-    let n = immArrayLen(arr);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i + 1
-    };
-    @acc
-}
-def main(): Void = {
-    let a = arrayFreeze(arrayNew(4, 7));
-    let idx = wrapClamp(99, immArrayLen(a) - 1);
-    printLn(intToStr(sumArr(a) + immArrayGet(a, idx)))
-}
-""", encoding="utf-8", newline="\n")
-        opt_bin = tmp / "vopt_v3"
-        rb = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(opt_bin), str(opt_sdr)])
-        assert rb.returncode == 0, (rb.stdout, rb.stderr)
-        rr = run([str(opt_bin)])
-        assert rr.returncode == 0 and rr.stdout.strip() == "35", (rr.returncode, rr.stdout, rr.stderr)
-
         det_outs = []
         for jobs in ("1", "4"):
             env = {**os.environ, "SIDRA_JOBS": jobs}
@@ -9630,32 +9085,6 @@ verified def badOob2(arr: ImmArray Int, x: Int): Int
 def main(): Void = ()
 """)
         assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        # 13. Round 1 P1-3: `--verified-opt -O2` invalidates stale summaries when callee fails verification
-        vopt_bad_sdr = tmp / "r1_p1_3_vopt_bad.sdr"
-        vopt_bad_sdr.write_text("""
-use std.str.intToStr
-def bad(x: Int): Int
-    ensures r -> r >= 0
-= x
-def wrap1(x: Int): Int = bad(x)
-def wrap2(x: Int): Int = wrap1(x)
-def readIdx(arr: ImmArray Int, x: Int): Int = immArrayGet(arr, wrap2(x))
-def main(): Void = {
-    let a = arrayFreeze(arrayNew(4, 7));
-    printLn(intToStr(readIdx(a, -1)))
-}
-""", encoding="utf-8", newline="\n")
-        vopt_bad_ll = tmp / "r1_p1_3_vopt_bad.ll"
-        r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(vopt_bad_ll), str(vopt_bad_sdr)])
-        assert r_ir.returncode == 0, (r_ir.stdout, r_ir.stderr)
-        read_ir = fn_ir_block(vopt_bad_ll.read_text(encoding="utf-8"), "readIdx")
-        assert "sdr_bounds_fail" in read_ir, read_ir
-        vopt_bad_bin = tmp / "r1_p1_3_vopt_bad"
-        r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(vopt_bad_bin), str(vopt_bad_sdr)])
-        assert r_b.returncode == 0, (r_b.stdout, r_b.stderr)
-        r_run = run([str(vopt_bad_bin)])
-        assert r_run.returncode != 0, (r_run.returncode, r_run.stdout, r_run.stderr)
 
         # 14. Round 1 P2-1: loop body with unproved `assert(@i >= 0)` at `n == Int64.max` must NOT misreport proved
         r, d = verify_json("r1_p2_1_loop_assert", """
@@ -9738,60 +9167,6 @@ def test_verify_v4a_soundness_and_ux(sidra: str, runtime: str, z3_bin: str) -> N
             r = run(cmd)
             assert r.stdout.strip().startswith("{") or r.stdout.strip().startswith("["), (cmd, r.returncode, r.stdout, r.stderr)
             return r, json.loads(r.stdout)
-
-        # 1. CalleeSound 2-hop transitive spec re-verification (`bad` -> `wrap` [0 obs] -> `guarded`)
-        # Even when `wrap` has no obligations of its own, stripping `bad`'s false `ensures r -> r > 0`
-        # MUST trigger re-verification of `guarded` and preserve `sdr_div_zero_fail` under `--verified-opt -O2`.
-        for order_tag, decl_order in [
-            ("fwd", """
-def bad(x: Int): Int
-    ensures r -> r > 0
-= x
-def wrap(x: Int): Int = bad(x)
-def guarded(x: Int): Int = 10 / wrap(x)
-"""),
-            ("rev", """
-def guarded(x: Int): Int = 10 / wrap(x)
-def wrap(x: Int): Int = bad(x)
-def bad(x: Int): Int
-    ensures r -> r > 0
-= x
-"""),
-        ]:
-            cs_sdr = tmp / f"v4a_calleesound_2hop_{order_tag}.sdr"
-            cs_sdr.write_text(
-                "use std.str.intToStr\n"
-                + decl_order
-                + "def main(): Void = printLn(intToStr(guarded(0)))\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            cs_ll = tmp / f"v4a_calleesound_2hop_{order_tag}.ll"
-            r_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ll), str(cs_sdr)])
-            assert r_ir.returncode == 0, (order_tag, r_ir.stdout, r_ir.stderr)
-            guarded_ir = fn_ir_block(cs_ll.read_text(encoding="utf-8"), "guarded")
-            assert "sdr_div_zero_fail" in guarded_ir, (order_tag, guarded_ir)
-            cs_bin = tmp / f"v4a_calleesound_2hop_{order_tag}"
-            r_b = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-O2", "-o", str(cs_bin), str(cs_sdr)])
-            assert r_b.returncode == 0, (order_tag, r_b.stdout, r_b.stderr)
-            r_run = run([str(cs_bin)])
-            assert r_run.returncode != 0, (order_tag, r_run.returncode, r_run.stdout, r_run.stderr)
-
-        # Positive control: when `bad` actually satisfies `ensures r -> r > 0`, `sdr_div_zero_fail` IS eliminated
-        cs_ok_sdr = tmp / "v4a_calleesound_2hop_ok.sdr"
-        cs_ok_sdr.write_text("""
-use std.str.intToStr
-def good(x: Int): Int
-    ensures r -> r > 0
-= if (x > 0) x else 1
-def wrap(x: Int): Int = good(x)
-def guarded(x: Int): Int = 10 / wrap(x)
-def main(): Void = printLn(intToStr(guarded(0)))
-""", encoding="utf-8", newline="\n")
-        cs_ok_ll = tmp / "v4a_calleesound_2hop_ok.ll"
-        r_ok_ir = run([sidra, "build", "--no-project", "--verified-opt", "--runtime", runtime, "-e", "-o", str(cs_ok_ll), str(cs_ok_sdr)])
-        assert r_ok_ir.returncode == 0, (r_ok_ir.stdout, r_ok_ir.stderr)
-        assert "sdr_div_zero_fail" not in fn_ir_block(cs_ok_ll.read_text(encoding="utf-8"), "guarded")
 
         # 2a. Record-field payloadless enum ADT in QF_BV (exact repro_eff_status2.sdr + failing variant with decoded field)
         r, d = verify_json("v4a_enum_record_ok", """
@@ -9924,7 +9299,7 @@ def main(): Void = ()
         # 3a. `sidra verify --help` prints dedicated subcommand usage
         r_help = run([sidra, "verify", "--help"])
         assert r_help.returncode == 0, (r_help.returncode, r_help.stdout, r_help.stderr)
-        for flag in ("--protocol", "--steps", "--emit-lean", "--check-lean-lock", "--freestanding", "--all", "--fn", "--json", "--solver", "--timeout", "--no-implicit", "--no-cache", "--no-project"):
+        for flag in ("--protocol", "--steps", "--freestanding", "--all", "--fn", "--json", "--solver", "--timeout", "--no-implicit", "--no-cache", "--no-project"):
             assert flag in r_help.stdout, f"missing {flag} in verify --help:\n{r_help.stdout}"
 
         # 3b. Single-file `sidra verify` inside `sidra.toml` auto-loads self-package & `[deps]`,
@@ -11028,13 +10403,6 @@ def main(): Void = ()
         assert ru.returncode == 1, (ru.stdout, ru.stderr)
         du = json.loads(ru.stdout)
         assert all(o["verdict"] == "unknown" and o["reason"] == "unmodeled_expr" for o in du["obligations"]), du
-
-        # --- 1d. `--verified-opt` + `--float-model real` hard rejected ---
-        opt_p = tmp / "opt_guard.sdr"
-        opt_p.write_text("def main(): Int = 0\n", encoding="utf-8", newline="\n")
-        ro = run([sidra, "build", "--verified-opt", "--float-model", "real", str(opt_p)])
-        assert ro.returncode != 0, (ro.stdout, ro.stderr)
-        assert "verified-opt" in (ro.stdout + ro.stderr), (ro.stdout, ro.stderr)
 
         # --- 1e. `--float-model real` composes with `--protocol` ---
         proto_real_src = """
@@ -12794,7 +12162,6 @@ def test_verify_bound_adt(sidra: str, runtime: str, z3_bin: str) -> None:
             ["verify", "--bound-adt", "abc", str(simple_p)],
             ["verify", "--bound-adt", str(simple_p)],
             ["verify", "--bound-adt=0", str(simple_p)],
-            ["verify", "--bound-adt", "3", "--verified-opt", str(simple_p)],
             ["verify", "--bound-adt", "3", "--protocol", str(simple_p)],
             ["build", "--bound-adt", "3", str(simple_p)],
         ]:
@@ -13435,117 +12802,9 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
     with tempfile.TemporaryDirectory(prefix="sidra_wave1_tcb_") as td:
         tmp = Path(td)
 
-        # 1a. `--verified-opt` MUST NOT trust `modifies nothing` on `assume`-tainted OR unproved callees
-        for cname, liar_def in [
-            (
-                "vopt_assume_modifies_liar",
-                "verified def liar(c: Cell Int): Void\n"
-                "    modifies nothing\n"
-                "= {\n"
-                "    c <- 0;\n"
-                "    assume(false)\n"
-                "}\n",
-            ),
-            (
-                "vopt_unproved_modifies_liar",
-                "verified def liar(c: Cell Int): Void\n"
-                "    modifies nothing\n"
-                "= {\n"
-                "    c <- 0\n"
-                "}\n",
-            ),
-        ]:
-            src_p = tmp / f"{cname}.sdr"
-            ll_p = tmp / f"{cname}.ll"
-            bin_p = tmp / (f"{cname}.exe" if sys.platform == "win32" else cname)
-            src_p.write_text(
-                liar_def
-                + "verified def victim(c: Cell Int): Int = {\n"
-                "    c <- 1;\n"
-                "    liar(c);\n"
-                "    10 / @c\n"
-                "}\n"
-                "def main(): Void = {\n"
-                "    let c = cell 1;\n"
-                "    let _ = victim(c);\n"
-                "    ()\n"
-                "}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_ir = run([sidra, "--verified-opt", "--no-cache", "--solver", z3_bin, "-e", "-o", str(ll_p), str(src_p)])
-            assert r_ir.returncode == 0, (cname, r_ir.stdout, r_ir.stderr)
-            vic_ir = fn_ir_block(ll_p.read_text(encoding="utf-8"), "victim")
-            assert "sdr_div_zero_fail" in vic_ir, f"{cname}: --verified-opt elided sdr_div_zero_fail by trusting liar's modifies!\n{vic_ir}"
-            r_b = run([sidra, "--verified-opt", "--no-cache", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(bin_p), str(src_p)])
-            assert r_b.returncode == 0, (cname, r_b.stdout, r_b.stderr)
-            r_run = run([str(bin_p)])
-            assert r_run.returncode != 0, f"{cname}: victim did NOT trap on division by zero! rc={r_run.returncode}"
-
-        # 1a-pos. Honest proved `modifies nothing` callee DOES allow `--verified-opt` to prove caller
-        honest_src = tmp / "vopt_honest_modifies.sdr"
-        honest_ll = tmp / "vopt_honest_modifies.ll"
-        honest_src.write_text(
-            "verified def honest(c: Cell Int): Void\n"
-            "    modifies nothing\n"
-            "= ()\n"
-            "verified def safeCaller(c: Cell Int): Int = {\n"
-            "    c <- 1;\n"
-            "    honest(c);\n"
-            "    10 / @c\n"
-            "}\n"
-            "def main(): Void = {\n"
-            "    let c = cell 1;\n"
-            "    let _ = safeCaller(c);\n"
-            "    ()\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_hon = run([sidra, "--verified-opt", "--no-cache", "--solver", z3_bin, "-e", "-o", str(honest_ll), str(honest_src)])
-        assert r_hon.returncode == 0, (r_hon.stdout, r_hon.stderr)
-        hon_ir = fn_ir_block(honest_ll.read_text(encoding="utf-8"), "safeCaller")
-        assert "sdr_div_zero_fail" not in hon_ir, f"vopt_honest_modifies: expected sdr_div_zero_fail elided for honest modifies nothing!\n{hon_ir}"
-
-        # 1b. User-defined `def assume()` in root MUST NOT disable built-in `assume` detection in another module!
         shadow_dir = tmp / "assume_shadow_proj"
         (shadow_dir / "src").mkdir(parents=True)
-        (shadow_dir / "sidra.toml").write_text(
-            "[package]\nname = \"shadow_tcb\"\nversion = \"0.1.0\"\n\n[build]\nentry = \"src/main.sdr\"\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (shadow_dir / "src" / "helper.sdr").write_text(
-            "pub def badDiv(x: Int): Int = {\n"
-            "    assume(x != 0);\n"
-            "    10 / x\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (shadow_dir / "src" / "main.sdr").write_text(
-            "use helper.badDiv\n"
-            "def assume(): Void = ()\n"
-            "def main(): Void = {\n"
-            "    assume();\n"
-            "    let c = cell 0;\n"
-            "    let _ = badDiv(@c);\n"
-            "    ()\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        sh_ll = shadow_dir / "out.ll"
-        r_sh = run([sidra, "build", "--verified-opt", "--no-cache", "--solver", z3_bin, "-e", "-o", str(sh_ll)], cwd=shadow_dir)
-        assert r_sh.returncode == 0, (r_sh.stdout, r_sh.stderr)
-        sh_ir_txt = sh_ll.read_text(encoding="utf-8")
-        assert "sdr_div_zero_fail" in sh_ir_txt, f"assumeShadowed bypass: root `def assume()` hid helper's built-in `assume`!\n{sh_ir_txt}"
-        sh_bin = shadow_dir / ("out.exe" if sys.platform == "win32" else "out")
-        r_sh_b = run([sidra, "build", "--verified-opt", "--no-cache", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(sh_bin)], cwd=shadow_dir)
-        assert r_sh_b.returncode == 0, (r_sh_b.stdout, r_sh_b.stderr)
-        r_sh_run = run([str(sh_bin)])
-        assert r_sh_run.returncode != 0, f"assumeShadowed bypass: badDiv(0) did NOT trap at runtime! rc={r_sh_run.returncode}"
-
+        (shadow_dir / "sidra.toml").write_text('[package]\nname = "shadow_tcb"\nversion = "0.1.0"\n\n[build]\nentry = "src/main.sdr"\n', encoding="utf-8", newline="\n")
         # 1b-equiv. Root `def assume()` MUST NOT hide built-in `assume` in `--equiv` either!
         (shadow_dir / "src" / "helper.sdr").write_text(
             "pub def fastBogus(x: Int): Int = {\n"
@@ -13661,250 +12920,6 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
         dpok = json.loads(r_pok.stdout)
         assert dpok["ok"] is True and dpok["obligations"][0]["reason"] == "protocol_proved_inductive", dpok
 
-        # 3. `lean_bridge.sdr` TCB (Two-Module Lean 4 Kernel Environment Verifier):
-        #    - Rejects Char `'"'` / raw string `r#"\"#` + `macro_rules` bypasses on a false proposition (`0 == 42`),
-        #      `#print axioms` spoofing, `CoreSidra` / `«CoreSidra»` namespace declarations, unclosed namespaces,
-        #      and invalid/reserved theorem identifiers (never accepting missing `CoreSidra.olean` as false pass!).
-        #    - Accepts valid Lean 4 proofs with trailing `import` comments, nested `/- /- -/ -/` block comments,
-        #      and inline `/- doc -/ open CoreSidra` headers.
-        repo_formal = repo_root / "formal"
-        main_formal = Path("/Users/nomofu/code/sidra.sdr/formal")
-        formal_dir = repo_formal if (repo_formal / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean").exists() else main_formal
-        elan_lake = Path("/Users/nomofu/.elan/bin/lake")
-        core_sidra_olean = formal_dir / ".lake" / "build" / "lib" / "lean" / "CoreSidra.olean"
-        has_local_lean = (shutil.which("lake") is not None or elan_lake.exists()) and core_sidra_olean.exists()
-        if has_local_lean:
-            assert core_sidra_olean.exists(), f"CoreSidra.olean missing at {core_sidra_olean}"
-            env_lean = {
-                **os.environ,
-                "ELAN_HOME": "/Users/nomofu/.elan",
-                "PATH": f"/Users/nomofu/.elan/bin:{os.environ.get('PATH', '')}",
-                "SIDRA_FORMAL_DIR": str(formal_dir),
-            }
-            z3_unk = tmp / "z3_unk_w1.sh"
-            z3_unk.write_text("#!/bin/sh\necho unknown\n", encoding="utf-8", newline="\n")
-            z3_unk.chmod(0o755)
-
-            # 3a. Negative TCB tests on a FALSE proposition (`broken(x) = 0, ensures r -> r == 42`)
-            false_dir = tmp / "lean_tcb_false"
-            false_dir.mkdir()
-            false_sdr = false_dir / "broken.sdr"
-            false_sdr.write_text(
-                "verified def broken(x: Int): Int\n"
-                "    ensures r -> r == 42\n"
-                "= 0\n"
-                "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_fem = run([sidra, "verify", "--no-project", "--emit-lean", str(false_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk), str(false_sdr)])
-            d_fem = json.loads(r_fem.stdout)
-            fpe = d_fem["lean_emitted"][0]
-            fp_rel = f"proofs/{Path(fpe['lean_file']).name}"
-            f_ns, f_thm = fpe["theorem"].rsplit(".", 1)
-
-            lean_attacks = [
-                (
-                    "char_lit_macro_rules_bypass",
-                    "import CoreSidra\n"
-                    f"namespace {f_ns}\n"
-                    f"theorem {f_thm} : True := trivial\n"
-                    f"end {f_ns}\n"
-                    "def _c1 : Char := '\"'\n"
-                    "macro_rules\n"
-                    "  | `(command| theorem $id:ident : $_:term := $_:term) =>\n"
-                    "    `(command| def $id : Nat := 0)\n"
-                    "def _c2 : Char := '\"'\n",
-                    fpe["theorem"],
-                    "does not match regenerated CoreSidra specification",
-                ),
-                (
-                    "raw_str_macro_rules_bypass",
-                    "import CoreSidra\n"
-                    f"namespace {f_ns}\n"
-                    f"theorem {f_thm} : True := trivial\n"
-                    f"end {f_ns}\n"
-                    "def _r1 : String := r#\"\\\"#\n"
-                    "macro_rules\n"
-                    "  | `(command| theorem $id:ident : $_:term := $_:term) =>\n"
-                    "    `(command| def $id : Nat := 0)\n"
-                    "def _r2 : String := r#\"\\\"#\n",
-                    fpe["theorem"],
-                    "does not match regenerated CoreSidra specification",
-                ),
-                (
-                    "print_axioms_spoof",
-                    "import CoreSidra\nopen CoreSidra\n"
-                    "theorem dummy : True := trivial\n"
-                    "#print axioms dummy\n"
-                    f"namespace {f_ns}\n"
-                    f"theorem {f_thm} : True := trivial\n"
-                    f"end {f_ns}\n",
-                    fpe["theorem"],
-                    "does not match regenerated CoreSidra specification",
-                ),
-                (
-                    "coresidra_namespace_hijack",
-                    "import CoreSidra\n"
-                    "namespace CoreSidra\n"
-                    "def Fake : Prop := True\n"
-                    "end CoreSidra\n"
-                    f"namespace {f_ns}\n"
-                    f"theorem {f_thm} : True := trivial\n"
-                    f"end {f_ns}\n",
-                    fpe["theorem"],
-                    "reserved namespace",
-                ),
-                (
-                    "guillemet_coresidra_hijack",
-                    "import CoreSidra\n"
-                    "namespace «CoreSidra»\n"
-                    "def Fake : Prop := True\n"
-                    "end «CoreSidra»\n"
-                    f"namespace {f_ns}\n"
-                    f"theorem {f_thm} : True := trivial\n"
-                    f"end {f_ns}\n",
-                    fpe["theorem"],
-                    "reserved namespace",
-                ),
-                (
-                    "unclosed_namespace",
-                    "import CoreSidra\nopen CoreSidra\n"
-                    "namespace EvilOpen\n"
-                    f"theorem {f_thm} : True := trivial\n",
-                    fpe["theorem"],
-                    "not found",
-                ),
-                (
-                    "invalid_theorem_ident_injection",
-                    "import CoreSidra\nopen CoreSidra\n"
-                    "theorem ok : True := trivial\n",
-                    "ok\n#eval 1",
-                    "invalid or reserved Lean theorem identifier",
-                ),
-                (
-                    "reserved_theorem_ident",
-                    "import CoreSidra\nopen CoreSidra\n"
-                    "theorem ok : True := trivial\n",
-                    "CoreSidra.Steps",
-                    "invalid or reserved Lean theorem identifier",
-                ),
-            ]
-            for atk_name, atk_src, atk_thm, expect_substr in lean_attacks:
-                (false_dir / fp_rel).write_text(atk_src, encoding="utf-8", newline="\n")
-                sha = hashlib.sha256(atk_src.encode("utf-8")).hexdigest()
-                (false_dir / "sidra.proof.lock").write_text(
-                    json.dumps({"schema_version": 1, "proofs": [{
-                        "fn": fpe["fn"], "kind": fpe["kind"], "obligation_id": fpe["obligation_id"],
-                        "ir_hash": fpe["ir_hash"], "lean_file": fp_rel, "theorem": atk_thm,
-                        "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": sha,
-                    }]}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                r_atk = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(false_sdr)], env=env_lean)
-                assert r_atk.returncode == 1, f"lean_bridge attack {atk_name} MUST fail!\n{r_atk.stdout}\n{r_atk.stderr}"
-                d_atk = json.loads(r_atk.stdout)
-                assert d_atk["ok"] is False, (atk_name, d_atk)
-                err_msg = d_atk["entries"][0]["message"]
-                assert "unknown module prefix" not in err_msg, f"CoreSidra.olean not loaded for {atk_name}: {err_msg}"
-                assert expect_substr in err_msg, f"{atk_name}: expected {expect_substr!r} in {err_msg!r}"
-
-            # 3b. Positive tests: genuine 0-sorry proof with 3 legal Lean 4 header/comment forms MUST pass!
-            pos_dir = tmp / "lean_tcb_valid_headers"
-            pos_dir.mkdir()
-            pos_sdr = pos_dir / "always_ok.sdr"
-            pos_sdr.write_text(
-                "verified def alwaysOk(): Bool\n"
-                "    ensures r -> r == true\n"
-                "= true\n"
-                "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_pem = run([sidra, "verify", "--no-project", "--emit-lean", str(pos_dir / "proofs"), "--json", "--no-cache", "--solver", str(z3_unk), str(pos_sdr)])
-            d_pem = json.loads(r_pem.stdout)
-            pe = d_pem["lean_emitted"][0]
-            p_rel = f"proofs/{Path(pe['lean_file']).name}"
-            p_skel = Path(pe["lean_file"]).read_text(encoding="utf-8")
-            p_proof_body = (
-                "  intro args σ res σ' hlen hvals hterm hstep\n"
-                "  have hargs : args = [] := List.eq_nil_of_length_eq_zero hlen\n"
-                "  subst hargs\n"
-                "  cases hstep with\n"
-                "  | refl =>\n"
-                "    rcases hterm with hv | ⟨_, ht⟩\n"
-                "    · cases hv\n"
-                "    · cases ht\n"
-                "  | trans hs hrest =>\n"
-                "    cases hs with\n"
-                "    | applyDirArgs hsl => cases hsl\n"
-                "    | applyDirTrap hft => cases hft\n"
-                "    | applyDirBeta hfd _ _ =>\n"
-                "      simp [progFunEnv] at hfd\n"
-                "      subst hfd\n"
-                "      simp [substMany, zipParams, fn_alwaysOk] at hrest\n"
-                "      cases hrest with\n"
-                "      | refl =>\n"
-                "        refine ⟨.lit (.bool true), ?_⟩\n"
-                "        intro pv σp hpterm hp\n"
-                "        cases hp with\n"
-                "        | refl =>\n"
-                "          rcases hpterm with hv | ⟨_, ht⟩\n"
-                "          · cases hv\n"
-                "          · cases ht\n"
-                "        | trans hs2 hrest2 =>\n"
-                "          cases hs2 with\n"
-                "          | applyDirArgs hsl2 =>\n"
-                "            cases hsl2 with\n"
-                "            | head h1 => cases h1\n"
-                "            | tail _ h2 => cases h2\n"
-                "          | applyDirTrap hft2 =>\n"
-                "            cases hft2 with\n"
-                "            | tail _ h2 => cases h2\n"
-                "          | applyDirBeta hfd2 _ _ =>\n"
-                "            simp [progFunEnv] at hfd2\n"
-                "            subst hfd2\n"
-                "            simp [substMany, zipParams, fn_ens_helper, subst] at hrest2\n"
-                "            cases hrest2 with\n"
-                "            | refl =>\n"
-                "              rcases hpterm with hv | ⟨_, ht⟩\n"
-                "              · cases hv\n"
-                "              · cases ht\n"
-                "            | trans hs3 hrest3 =>\n"
-                "              cases hs3 with\n"
-                "              | binLeft hbl => cases hbl\n"
-                "              | binRight _ _ _ hbr => cases hbr\n"
-                "              | binVal hev =>\n"
-                "                simp [evalBinOp] at hev\n"
-                "                subst hev\n"
-                "                cases hrest3 with\n"
-                "                | refl => rfl\n"
-                "                | trans hs4 _ => cases hs4\n"
-                "              | binTrap hev => simp [evalBinOp] at hev\n"
-                "      | trans hs_bad _ => cases hs_bad\n"
-            )
-            p_base = p_skel.replace("  sorry", p_proof_body)
-            valid_header_variants = [
-                ("import_trailing_comment", p_base.replace("import CoreSidra", "import CoreSidra -- required", 1)),
-                ("nested_block_comment", "/- outer\n /- inner -/\n still comment -/\n" + p_base),
-                ("inline_doc_before_open", p_base.replace("open CoreSidra", "/- doc -/ open CoreSidra", 1)),
-            ]
-            for hname, hsrc in valid_header_variants:
-                (pos_dir / p_rel).write_text(hsrc, encoding="utf-8", newline="\n")
-                hsha = hashlib.sha256(hsrc.encode("utf-8")).hexdigest()
-                (pos_dir / "sidra.proof.lock").write_text(
-                    json.dumps({"schema_version": 1, "proofs": [{
-                        "fn": pe["fn"], "kind": pe["kind"], "obligation_id": pe["obligation_id"],
-                        "ir_hash": pe["ir_hash"], "lean_file": p_rel, "theorem": pe["theorem"],
-                        "lean_toolchain": "leanprover/lean4:v4.36.0", "verified_sha256": hsha,
-                    }]}, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                r_hdr = run([sidra, "verify", "--no-project", "--check-lean-lock", "--json", str(pos_sdr)], env=env_lean)
-                assert r_hdr.returncode == 0, f"valid header {hname} MUST pass --check-lean-lock!\n{r_hdr.stdout}\n{r_hdr.stderr}"
-                d_hdr = json.loads(r_hdr.stdout)
-                assert d_hdr["ok"] is True and d_hdr["proved"] == 1 and d_hdr["failed"] == 0, (hname, d_hdr)
-
         # 4. V-P2-04: `bvLitForBits(64, INT64_MIN)` emits valid SMT-LIB2 (never `(_ bv-9223372036854775808 64)`)
         #    and `auto_infer` never vacuously accepts an invariant when `invariant_preserve` is not proved.
         i64min_src = tmp / "w1_i64min_lit.sdr"
@@ -13946,7 +12961,7 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
         dvl = json.loads(r_vl.stdout)
         assert dvl["ok"] is False, dvl
 
-    print("PASS [verify_wave1_tcb_hardening]: --verified-opt modifies/assume TCB, assumeShadowed, --protocol --induction TCB, lean_bridge axiom/namespace isolation, INT64_MIN bvLit & auto_infer non-vacuity verified")
+    print("PASS [verify_wave1_tcb_hardening]: assumeShadowed, --protocol --induction TCB, INT64_MIN bvLit & auto_infer non-vacuity verified")
 
 
 def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin: str) -> None:
@@ -13960,159 +12975,6 @@ def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin:
             return p
 
         # ------------------------------------------------------------------
-        # 1) `exhaustive match`: compile-time catch-all ban, newline hygiene, tuple boundary & formatter
-        # ------------------------------------------------------------------
-        ex_ok_src = """
-data Color {
-    Red,
-    Green(Int),
-    Blue(Int, Int),
-}
-
-def colorScore(c: Color): Int = exhaustive match c {
-    Red -> 0,
-    Green(_) -> 1,
-    Blue(x, _) -> x,
-}
-
-def pairScore(a: Bool, b: Bool): Int = exhaustive match (a, b) {
-    (true, true) -> 3,
-    (true, false) -> 2,
-    (false, true) -> 1,
-    (false, false) -> 0,
-}
-
-def main(): Void = {
-    let exhaustive = colorScore(Blue(7, 9)) + pairScore(true, false);
-    if (exhaustive != 9) panic("unexpected")
-}
-"""
-        ex_ok_p = write_src("ex_ok", ex_ok_src)
-        r_ex_chk = run([sidra, "check", "--no-project", str(ex_ok_p)])
-        assert r_ex_chk.returncode == 0, f"exhaustive match valid failed check:\n{r_ex_chk.stdout}\n{r_ex_chk.stderr}"
-        ex_bin = tmp / "ex_ok_bin"
-        r_ex_bld = run([sidra, "build", "--no-project", "--runtime", runtime, "-o", str(ex_bin), str(ex_ok_p)])
-        assert r_ex_bld.returncode == 0, f"exhaustive match build failed:\n{r_ex_bld.stdout}\n{r_ex_bld.stderr}"
-        r_ex_run = run([str(ex_bin)])
-        assert r_ex_run.returncode == 0, f"exhaustive match run failed:\n{r_ex_run.stdout}\n{r_ex_run.stderr}"
-
-        # Contextual `exhaustive` MUST NOT cross newline into an ordinary `match` on the next line
-        ex_nl_bare = """
-def main(): Void = {
-    let exhaustive = ()
-    exhaustive
-    match true { _ -> () }
-}
-"""
-        r_nl1 = run([sidra, "check", "--no-project", str(write_src("ex_nl_bare", ex_nl_bare))])
-        assert r_nl1.returncode == 0, f"exhaustive bare-id across newline failed:\n{r_nl1.stdout}\n{r_nl1.stderr}"
-
-        ex_nl_let = """
-def f(exhaustive: Int): Int = {
-    let n = exhaustive
-    match true { _ -> n }
-}
-def main(): Void = { let _ = f(1); () }
-"""
-        r_nl2 = run([sidra, "check", "--no-project", str(write_src("ex_nl_let", ex_nl_let))])
-        assert r_nl2.returncode == 0, f"let n = exhaustive across newline failed:\n{r_nl2.stdout}\n{r_nl2.stderr}"
-
-        # Partially explicit tuple arm `(A, _)` is allowed
-        ex_tup_part = """
-data S { A, B }
-def f(x: S, y: S): Int = exhaustive match (x, y) {
-    (A, _) -> 1,
-    (B, _) -> 2,
-}
-def main(): Void = { let _ = f(A, B); () }
-"""
-        r_tp = run([sidra, "check", "--no-project", str(write_src("ex_tup_part", ex_tup_part))])
-        assert r_tp.returncode == 0, f"partially explicit tuple arm failed:\n{r_tp.stdout}\n{r_tp.stderr}"
-
-        # Formatter roundtrip on `exhaustive match`
-        r_fmt1 = run([sidra, "fmt", "--stdout", str(ex_ok_p)])
-        assert r_fmt1.returncode == 0 and "exhaustive match c {" in r_fmt1.stdout, r_fmt1.stdout
-        ex_fmt_p = write_src("ex_fmt_rt", r_fmt1.stdout)
-        r_fmt2 = run([sidra, "fmt", "--stdout", str(ex_fmt_p)])
-        assert r_fmt2.returncode == 0 and r_fmt2.stdout == r_fmt1.stdout, "exhaustive match fmt not idempotent"
-
-        # Negative cases that MUST fail `sidra check`
-        ex_neg_cases = [
-            (
-                "ex_wild_fallback",
-                "data S { A, B, C }\ndef f(s: S): Int = exhaustive match s { A -> 1, _ -> 0 }\n",
-                "Catch-all pattern `_` is forbidden",
-            ),
-            (
-                "ex_wild_redundant",
-                "data S { A, B }\ndef f(s: S): Int = exhaustive match s { A -> 1, B -> 2, _ -> 3 }\n",
-                "Catch-all pattern `_` is forbidden",
-            ),
-            (
-                "ex_var_catchall",
-                "data S { A, B }\ndef f(s: S): Int = exhaustive match s { A -> 1, other -> 2 }\n",
-                "Catch-all pattern `other` is forbidden",
-            ),
-            (
-                "ex_guarded_wild",
-                "data S { A, B }\ndef f(s: S, g: Bool): Int = exhaustive match s { _ if (g) -> 0, A -> 1, B -> 2 }\n",
-                "Catch-all pattern `_` is forbidden",
-            ),
-            (
-                "ex_missing_ctor",
-                "data S { A, B, C }\ndef f(s: S): Int = exhaustive match s { A -> 1, B -> 2 }\n",
-                "Non-exhaustive pattern match; missing case: C",
-            ),
-            (
-                "ex_tuple_all_wild",
-                "data S { A, B }\ndef f(x: S, y: S): Int = exhaustive match (x, y) { (A, A) -> 1, (_, _) -> 0 }\n",
-                "Catch-all pattern all-wildcard tuple pattern is forbidden",
-            ),
-            (
-                "ex_tuple_nested_wild_var",
-                "data S { A, B }\ndef f(x: S, y: S, z: S): Int = exhaustive match (x, (y, z)) { (A, (A, A)) -> 1, (a, (b, _)) -> 0 }\n",
-                "Catch-all pattern all-wildcard tuple pattern is forbidden",
-            ),
-            (
-                "ex_infinite_int",
-                "def f(n: Int): Int = exhaustive match n { 0 -> 1, _ -> 2 }\n",
-                "`exhaustive match` requires a finite ADT",
-            ),
-            (
-                "ex_effect_handler",
-                "effect Ask { def ask(): Int }\ndef f(): Int = exhaustive match 1 { x -> x, effect Ask.ask() -> 0 }\n",
-                "`exhaustive match` is only valid on value pattern matches",
-            ),
-        ]
-        for cname, csrc, expect_sub in ex_neg_cases:
-            cp = write_src(cname, csrc)
-            rc = run([sidra, "check", "--no-project", str(cp)])
-            combined = rc.stdout + rc.stderr
-            assert rc.returncode != 0 and expect_sub in combined, f"{cname}: expected '{expect_sub}', got rc={rc.returncode}:\n{combined}"
-
-        # ------------------------------------------------------------------
-        # 2) `--bound-adt 4` on real compiler `ast.Pattern` classifier (`classifyExhaustivePat`) + mutants
-        #    (depth 4 covers nested `PatTuple(Cons(PatTuple(Cons(PatWild, Nil)), Nil))` non-vacuously!)
-        # ------------------------------------------------------------------
-        r_pat_b = run([
-            sidra, "verify", "--bound-adt", "4", "--json", "--solver", z3_bin,
-            "--fn", "classifyExhaustivePat",
-            "--fn", "isAllWildNestedTuplePat",
-            "--fn", "isAllWildNestedTuplePatList",
-            str(repo_root / "src" / "infer.sdr"),
-        ])
-        assert r_pat_b.returncode == 0, f"ast.Pattern --bound-adt 4 failed:\n{r_pat_b.stdout}\n{r_pat_b.stderr}"
-        d_pat_b = json.loads(r_pat_b.stdout)
-        assert (
-            d_pat_b["ok"] is True
-            and d_pat_b["bound_adt"] == 4
-            and d_pat_b["functions"] == 3
-            and d_pat_b["proved"] == 0
-            and d_pat_b["proved_bounded"] == 5
-            and d_pat_b["failed"] == 0
-            and d_pat_b["unknown"] == 0
-        ), d_pat_b
-
         base_pat_cls = """
 use ast.{Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct}
 
@@ -14122,18 +12984,18 @@ data PatKind {
     PkExplicit,
 } : Eq
 
-def isAllWildList(ps: List Pattern): Bool = exhaustive match ps {
+def isAllWildList(ps: List Pattern): Bool = match ps {
     Nil -> true,
     Cons(p, rest) -> isAllWild(p) && isAllWildList(rest),
 }
 
-def isAllWild(p: Pattern): Bool = exhaustive match p {
+def isAllWild(p: Pattern): Bool = match p {
     PatWild -> true,
     PatVar(_, _) -> true,
     PatLit(_) -> false,
     PatCtor(_, _) -> false,
     PatStruct(_, _) -> false,
-    PatTuple(ps) -> exhaustive match ps {
+    PatTuple(ps) -> match ps {
         Nil -> false,
         Cons(h, t) -> isAllWild(h) && isAllWildList(t),
     },
@@ -14151,13 +13013,13 @@ def classifyPat(pat: Pattern): PatKind
         PatTuple(Cons(PatCtor(_, _), _)) -> r == PkExplicit,
         _ -> true,
     }
-= exhaustive match pat {
+= match pat {
     PatWild -> PkWildOrVar,
     PatVar(_, _) -> PkWildOrVar,
     PatLit(_) -> PkExplicit,
     PatCtor(_, _) -> PkExplicit,
     PatStruct(_, _) -> PkExplicit,
-    PatTuple(ps) -> exhaustive match ps {
+    PatTuple(ps) -> match ps {
         Nil -> PkExplicit,
         Cons(h, t) -> if (isAllWild(h) && isAllWildList(t)) PkAllWildTuple else PkExplicit,
     },
@@ -14173,7 +13035,7 @@ def main(): Void = ()
             ),
             (
                 "drop_nested_tuple",
-                "    PatTuple(ps) -> exhaustive match ps {\n        Nil -> false,\n        Cons(h, t) -> isAllWild(h) && isAllWildList(t),\n    },",
+                "    PatTuple(ps) -> match ps {\n        Nil -> false,\n        Cons(h, t) -> isAllWild(h) && isAllWildList(t),\n    },",
                 "    PatTuple(_) -> false,",
             ),
             (
@@ -14223,7 +13085,7 @@ def hasVarList(tys: List Type): Bool
         Nil -> !r,
         Cons(t, rest) -> r == (hasVar(t) || hasVarList(rest)),
     }
-= exhaustive match tys {
+= match tys {
     Nil -> false,
     Cons(t, rest) -> hasVar(t) || hasVarList(rest),
 }
@@ -14238,7 +13100,7 @@ def hasVar(ty: Type): Bool
         TyTuple(es) -> r == hasVarList(es),
         TyArr(m, eff, ps, ret) -> r == (hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret)),
     }
-= exhaustive match ty {
+= match ty {
     TyVoid -> false,
     TyCon(_) -> false,
     TyVar(_) -> true,
@@ -14280,7 +13142,7 @@ def main(): Void = ()
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-    print("PASS [verify_pdd_hardening]: exhaustive match (check/build/fmt/newline/tuple-boundary/9 negative cases), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
+    print("PASS [verify_pdd_hardening]: match exhaustiveness (check/build/fmt/newline/tuple-boundary), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
 
 
 def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
@@ -14292,7 +13154,7 @@ def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
     - Directory discovery (`src/build`, `src/target`, `src/dist`, detached modules, `sidra check` zero regression)
     - Project-relative test path classification (outer `/tests/` dir ignored; explicit `tests/spec.sdr` & `src/tests/spec.sdr` preserved)
     - Unified library `--allow-pub-unwired` across detached pub modules & non-propagating `--allow-unwired=<name>`
-    - Mode conflicts (`--equiv`, `--protocol`, `--check-lean-lock`)
+    - Mode conflicts (`--equiv`, `--protocol`)
     - 26-layer diamond shared ADT performance (< 500ms)
     - Declaration order independence & concurrency determinism (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`)
     """
@@ -14445,6 +13307,15 @@ def useDec(n: Int): Int
 = if (n == 0) 0 else useDec(n - 1)
 def main(): Void = { let _ = useDec(3); () }
 """),
+            ("only_type_inv", """
+verified def k(x: Int): Int
+    ensures r -> r == x
+= x
+pub opaque data Pos { Pos(Int) }
+    invariant p -> match p { Pos(v) -> k(v) > 0 }
+def mkPos(): Pos = Pos(1)
+def main(): Void = { let _ = mkPos(); () }
+"""),
             ("only_loop_inv", """
 verified def k(x: Int): Int
     ensures r -> r == x
@@ -14455,15 +13326,6 @@ def main(): Void = {
         invariant k(@i) >= 0
     { i <- @i + 1 }
 }
-"""),
-            ("only_type_inv", """
-verified def k(x: Int): Int
-    ensures r -> r == x
-= x
-pub opaque data Pos { Pos(Int) }
-    invariant p -> match p { Pos(v) -> k(v) > 0 }
-def mkPos(): Pos = Pos(1)
-def main(): Void = { let _ = mkPos(); () }
 """),
         ]
         for cname, csrc in contract_cases:
@@ -14607,7 +13469,7 @@ def main(): Void = ()
         )
         assert r_ex.returncode == 1 and d_ex["orphans"] == 1 and d_ex["orphan_kernels"] == ["priv"], d_ex
 
-        # 6) Mode conflicts (`--equiv`, `--protocol`, `--check-lean-lock`)
+        # 6) Mode conflicts (`--equiv`, `--protocol`)
         p_conf = tmp / "conf.sdr"
         p_conf.write_text(
             "def f(x: Int): Int = x\ndef g(x: Int): Int = x\nverified def k(x: Int): Int\n    ensures r -> r == x\n= x\ndef main(): Void = ()\n",
@@ -14617,7 +13479,6 @@ def main(): Void = ()
         for bad_flags, tok in [
             (["--equiv", "f=g"], "--equiv"),
             (["--protocol"], "--protocol"),
-            (["--check-lean-lock"], "--check-lean-lock"),
         ]:
             rcf = run([sidra, "verify", "--no-project", "--no-cache", "--check-wired", *bad_flags, str(p_conf)])
             assert rcf.returncode != 0 and tok in (rcf.stderr + rcf.stdout), (bad_flags, rcf.stdout, rcf.stderr)

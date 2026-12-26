@@ -81,7 +81,7 @@ pub use infer.unify.{
 use infer.unify.{
     ConceptChainEntry, CceStr,
     Kind, KStar, KMode, KEff, WantedConstraint, mkWanted, mkWantedWithCaps, PendingFieldConstraint, PendingNumLit, EoNone, EoAt, EoAtType,
-    TtNone, TtScope, TtDefer, TtContract, TtAssert, PendingReifyEff,
+    TtNone, TtScope, TtDefer, TtContract, TtAssert, PendingTryResolve,
     EffConstraint, EffSub, EffSubMinus, BoundaryScope, BoundaryEscapeCheck,
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstWatchNamed, tySubstTakeTouchedNamed, tySubstResetFast,
@@ -1185,7 +1185,7 @@ def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, vis
                                 guard: None,
                                 body: bodyForm,
                             };
-                            mkTypedForm(sp, ScmMono(instFt), ExMatch(expr, [arm], false))
+                            mkTypedForm(sp, ScmMono(instFt), ExMatch(expr, [arm]))
                         },
                     };
                     unwrapToForeignPtrExpr(ctx, sp, step, instFt, Cons(tyKey, visiting))
@@ -1531,7 +1531,7 @@ def formTailSuggestsOption(f: Form): Bool = match f.node {
     ExBoundary(_, _, _, b) -> formTailSuggestsOption(b),
     ExContract(_, b) -> formTailSuggestsOption(b),
     ExIf(_, t, e) -> formTailSuggestsOption(t) || formTailSuggestsOption(e),
-    ExMatch(_, arms, _) -> any(arms, (a: MatchArm) -> formTailSuggestsOption(a.body)),
+    ExMatch(_, arms) -> any(arms, (a: MatchArm) -> formTailSuggestsOption(a.body)),
     ExHandle(_, valArms, effArms) ->
         any(valArms, (a: MatchArm) -> formTailSuggestsOption(a.body))
         || any(effArms, (ea: EffectArm) -> formTailSuggestsOption(ea.eaBody)),
@@ -1727,7 +1727,7 @@ def emitTryReflectFailFrom(
             body: failCall,
         },
     ];
-    Ok(Form { pos: sp, ty: ScmMono(finalOk), annot: fAnnot, node: ExMatch(infInner, arms, false) })
+    Ok(Form { pos: sp, ty: ScmMono(finalOk), annot: fAnnot, node: ExMatch(infInner, arms) })
 }
 
 def emitTryReflectMissing(
@@ -1765,36 +1765,7 @@ def emitTryReflectMissing(
             body: missCall,
         },
     ];
-    Ok(Form { pos: sp, ty: ScmMono(finalOk), annot: fAnnot, node: ExMatch(infInner, arms, false) })
-}
-
-def emitTryReflectGeneric(
-    ctx: InferCtx,
-    infInner: Form,
-    innerTy: Type,
-    sp: Span,
-    fAnnot: Option Scheme,
-    expectedOpt: Option Type
-): Result Form String = {
-    let aTv = match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) };
-    let effTv = freshEffVar(ctx);
-    ctx.wanted <- Cons(WantedConstraint {
-        wcConcept: "std.eff.Reflect",
-        wcArgs: [innerTy, aTv, effTv],
-        wcSpan: sp,
-        wcChain: Nil,
-        wcOrigin: -2,
-        wcEnclosingCaps: currentEnclosingCaps(ctx),
-    }, @ctx.wanted);
-    let _ = applyFunDeps(ctx, "std.eff.Reflect", [innerTy, aTv, effTv], expandGivenClosure(ctx, @ctx.curGiven), sp)?;
-    let zInner = zonkType(ctx.subst, innerTy);
-    let zA = zonkType(ctx.subst, aTv);
-    let zEff = zonkType(ctx.subst, effTv);
-    ctx.effConstraints <- Cons(EffSub(zEff, @ctx.curEffRow, sp), @ctx.effConstraints);
-    ctx.reflectTrySpans <- Cons((sp, zInner), @ctx.reflectTrySpans);
-    let reflFnTy = TyArr(TyCon("$PureCap"), zEff, [zInner], zA);
-    let reflCall = ExApply(mkTrySynthForm(sp, reflFnTy, ExVar("std.eff.reflect")), [infInner]);
-    Ok(Form { pos: sp, ty: ScmMono(zA), annot: fAnnot, node: reflCall })
+    Ok(Form { pos: sp, ty: ScmMono(finalOk), annot: fAnnot, node: ExMatch(infInner, arms) })
 }
 
 def isTypeVarOrFresh(t: Type): Bool = match t {
@@ -1844,6 +1815,293 @@ def typeOccursInType(ctx: InferCtx, needle: Type, hay: Type): Bool = {
 def trySpanInList(sp: Span, spans: List Span): Bool =
     any(spans, esp -> esp.fileId == sp.fileId && esp.start == sp.start && esp.end == sp.end)
 
+pub data TryOperandKind { TokOpt, TokRes, TokFlex, TokOther } : Eq
+pub data TryTargetKind { TtkOpt, TtkRes, TtkFlex, TtkOther } : Eq
+pub data TryAction { TaSame, TaReflectFail, TaReflectMissing, TaDefer, TaErrMismatch, TaErrInvalid } : Eq
+pub data TryDeferPhase { TdpBody, TdpCallSite, TdpFinal } : Eq
+
+/// Total decision matrix for `?` shared across:
+/// - `TdpBody`: inside a lambda/def body (defers whenever target is flexible under matching effect,
+///   preserving parameter annotation invariance),
+/// - `TdpCallSite`: at end of lambda (resolves known operand + flexible target with `!retOccursInOk`
+///   to `TaSame` so local polymorphic `let`-bindings generalize cleanly; defers only when operand
+///   itself is flexible or occurs-blocked),
+/// - `TdpFinal`: at end of enclosing `def` (no deferral permitted).
+pub verified def classifyTryAction(
+    opKind: TryOperandKind,
+    tgtKind: TryTargetKind,
+    hasEncFail: Bool,
+    hasEncMissing: Bool,
+    hasStdFail: Bool,
+    hasStdMissing: Bool,
+    retOccursInOk: Bool,
+    deferPhase: TryDeferPhase
+): TryAction
+    ensures r -> (deferPhase == TdpFinal ==> r != TaDefer)
+    ensures r -> (opKind == TokOther ==> r == TaErrInvalid)
+    ensures r -> ((opKind == TokOpt && tgtKind == TtkOpt) ==> r == TaSame)
+    ensures r -> ((opKind == TokRes && tgtKind == TtkRes) ==> r == TaSame)
+    ensures r -> ((opKind == TokOpt && tgtKind == TtkRes) ==> (if (hasEncMissing) r == TaReflectMissing else r == TaErrMismatch))
+    ensures r -> ((opKind == TokRes && tgtKind == TtkOpt) ==> (if (hasEncFail) r == TaReflectFail else r == TaErrMismatch))
+    ensures r -> ((opKind == TokOpt && tgtKind == TtkFlex) ==> (
+        if (hasEncMissing) (
+            if (deferPhase == TdpBody) r == TaDefer
+            else if (deferPhase == TdpCallSite && !retOccursInOk) r == TaSame
+            else if (deferPhase == TdpCallSite) r == TaDefer
+            else r == TaReflectMissing
+        )
+        else if (!retOccursInOk) r == TaSame
+        else if (hasStdMissing) r == TaReflectMissing
+        else r == TaErrMismatch
+    ))
+    ensures r -> ((opKind == TokRes && tgtKind == TtkFlex) ==> (
+        if (hasEncFail) (
+            if (deferPhase == TdpBody) r == TaDefer
+            else if (deferPhase == TdpCallSite && !retOccursInOk) r == TaSame
+            else if (deferPhase == TdpCallSite) r == TaDefer
+            else r == TaReflectFail
+        )
+        else if (!retOccursInOk) r == TaSame
+        else if (hasStdFail) r == TaReflectFail
+        else r == TaErrMismatch
+    ))
+    ensures r -> ((opKind == TokOpt && tgtKind == TtkOther) ==> (if (hasEncMissing || hasStdMissing) r == TaReflectMissing else r == TaErrMismatch))
+    ensures r -> ((opKind == TokRes && tgtKind == TtkOther) ==> (if (hasEncFail || hasStdFail) r == TaReflectFail else r == TaErrMismatch))
+    ensures r -> ((opKind == TokFlex && (tgtKind == TtkOpt || tgtKind == TtkRes)) ==> r == TaSame)
+    ensures r -> ((opKind == TokFlex && tgtKind == TtkFlex) ==> (
+        if (deferPhase != TdpFinal && (hasEncFail || hasEncMissing)) r == TaDefer
+        else if (!retOccursInOk) r == TaSame
+        else r == TaErrInvalid
+    ))
+    ensures r -> ((opKind == TokFlex && tgtKind == TtkOther) ==> (
+        if (deferPhase != TdpFinal && (hasEncFail || hasEncMissing)) r == TaDefer
+        else r == TaErrInvalid
+    ))
+= match (opKind, tgtKind) {
+    (TokOther, _) -> TaErrInvalid,
+    (TokOpt, TtkOpt) -> TaSame,
+    (TokRes, TtkRes) -> TaSame,
+    (TokOpt, TtkRes) -> if (hasEncMissing) TaReflectMissing else TaErrMismatch,
+    (TokRes, TtkOpt) -> if (hasEncFail) TaReflectFail else TaErrMismatch,
+    (TokOpt, TtkFlex) ->
+        if (hasEncMissing) (
+            if (deferPhase == TdpBody) TaDefer
+            else if (deferPhase == TdpCallSite && !retOccursInOk) TaSame
+            else if (deferPhase == TdpCallSite) TaDefer
+            else TaReflectMissing
+        )
+        else if (!retOccursInOk) TaSame
+        else if (hasStdMissing) TaReflectMissing
+        else TaErrMismatch,
+    (TokRes, TtkFlex) ->
+        if (hasEncFail) (
+            if (deferPhase == TdpBody) TaDefer
+            else if (deferPhase == TdpCallSite && !retOccursInOk) TaSame
+            else if (deferPhase == TdpCallSite) TaDefer
+            else TaReflectFail
+        )
+        else if (!retOccursInOk) TaSame
+        else if (hasStdFail) TaReflectFail
+        else TaErrMismatch,
+    (TokOpt, TtkOther) -> if (hasEncMissing || hasStdMissing) TaReflectMissing else TaErrMismatch,
+    (TokRes, TtkOther) -> if (hasEncFail || hasStdFail) TaReflectFail else TaErrMismatch,
+    (TokFlex, TtkOpt) -> TaSame,
+    (TokFlex, TtkRes) -> TaSame,
+    (TokFlex, TtkFlex) ->
+        if (deferPhase != TdpFinal && (hasEncFail || hasEncMissing)) TaDefer
+        else if (!retOccursInOk) TaSame
+        else TaErrInvalid,
+    (TokFlex, TtkOther) ->
+        if (deferPhase != TdpFinal && (hasEncFail || hasEncMissing)) TaDefer
+        else TaErrInvalid,
+}
+
+def tryOperandKindOf(ctx: InferCtx, ty: Type): TryOperandKind = match ty {
+    TyComp(TyCon("std.option.Option"), _) -> TokOpt,
+    TyComp(TyComp(TyCon("std.result.Result"), _), _) -> TokRes,
+    _ if (isTypeVarOrFresh(ty)) -> TokFlex,
+    _ -> TokOther,
+}
+
+def tryTargetKindOf(ctx: InferCtx, ty: Type): TryTargetKind = match ty {
+    TyComp(TyCon("std.option.Option"), _) -> TtkOpt,
+    TyComp(TyComp(TyCon("std.result.Result"), _), _) -> TtkRes,
+    _ if (isFlexibleTypeVar(ctx, ty)) -> TtkFlex,
+    _ -> TtkOther,
+}
+
+def lookupPendingTry(pts: List PendingTryResolve, sp: Span): Option PendingTryResolve = match pts {
+    Nil -> None,
+    Cons(p, rest) ->
+        if (p.ptrSpan.fileId == sp.fileId && p.ptrSpan.start == sp.start && p.ptrSpan.end == sp.end) Some(p)
+        else lookupPendingTry(rest, sp),
+}
+
+def resolveTryRewriteNode(
+    ctx: InferCtx,
+    rwInner: Form,
+    innerTy: Type,
+    okTv: Type,
+    resolvedBodyRet: Type,
+    absTryUsed: Cell Bool,
+    hintIsOpt: Bool,
+    encFailOpt: Option Type,
+    encMissing: Bool,
+    deferPhase: TryDeferPhase,
+    sp: Span,
+    fAnnot: Option Scheme
+): Result Form String = {
+    let opKind = tryOperandKindOf(ctx, innerTy);
+    let tgtKind = tryTargetKindOf(ctx, resolvedBodyRet);
+    let encFail = match encFailOpt { Some(_) -> true, None -> false };
+    let hasStdFail = mapContains(ctx.mutEffectReg, "std.eff.Fail");
+    let hasStdMissing = mapContains(ctx.mutEffectReg, "std.eff.Missing");
+    let occursTy = match innerTy {
+        TyComp(TyComp(TyCon("std.result.Result"), o), _) -> o,
+        TyComp(TyCon("std.option.Option"), o) -> o,
+        _ -> okTv,
+    };
+    let retOccursInOk = typeOccursInType(ctx, resolvedBodyRet, occursTy);
+    let act = classifyTryAction(opKind, tgtKind, encFail, encMissing, hasStdFail, hasStdMissing, retOccursInOk, deferPhase);
+    match act {
+        TaDefer -> {
+            let deferOkTy = match innerTy {
+                TyComp(TyComp(TyCon("std.result.Result"), okTy), _) -> {
+                    unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                    okTy
+                },
+                TyComp(TyCon("std.option.Option"), okTy) -> {
+                    unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                    okTy
+                },
+                _ -> okTv,
+            };
+            ctx.pendingTries <- Cons(PendingTryResolve {
+                ptrSpan: sp,
+                ptrInnerTy: innerTy,
+                ptrOkTy: deferOkTy,
+                ptrRetTy: resolvedBodyRet,
+                ptrEffRow: @ctx.curEffRow,
+                ptrEncFailOpt: encFailOpt,
+                ptrEncMissing: encMissing,
+                ptrHintIsOpt: hintIsOpt,
+                ptrUsedCell: absTryUsed,
+            }, @ctx.pendingTries);
+            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, deferOkTy)), annot: fAnnot, node: ExTry(rwInner) })
+        },
+        TaReflectFail -> match innerTy {
+            TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) -> {
+                let dstFailErr = match encFailOpt { Some(e2) -> e2, None -> errTy };
+                emitTryReflectFailFrom(ctx, rwInner, innerTy, okTy, errTy, dstFailErr, sp, fAnnot, Some(okTv))
+            },
+            _ -> {
+                let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
+                Err(formatSpanDiagHint("try", sp, "cannot apply '?' to value of type '" + prettyType(dispInner) + "'", "'?' works on 'Result' and 'Option'"))
+            },
+        },
+        TaReflectMissing -> match innerTy {
+            TyComp(TyCon("std.option.Option"), okTy) ->
+                emitTryReflectMissing(ctx, rwInner, innerTy, okTy, sp, fAnnot, Some(okTv)),
+            _ -> {
+                let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
+                Err(formatSpanDiagHint("try", sp, "cannot apply '?' to value of type '" + prettyType(dispInner) + "'", "'?' works on 'Result' and 'Option'"))
+            },
+        },
+        TaSame -> match (innerTy, resolvedBodyRet) {
+            (TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy), TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy)) -> {
+                absTryUsed <- true;
+                unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: fAnnot, node: ExTry(rwInner) })
+            },
+            (TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy), _) -> {
+                absTryUsed <- true;
+                unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                let retOkTv = freshVar(ctx);
+                let retErrTv = freshVar(ctx);
+                unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: fAnnot, node: ExTry(rwInner) })
+            },
+            (TyComp(TyCon("std.option.Option"), okTy), TyComp(TyCon("std.option.Option"), _)) -> {
+                absTryUsed <- true;
+                unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: fAnnot, node: ExTry(rwInner) })
+            },
+            (TyComp(TyCon("std.option.Option"), okTy), _) -> {
+                absTryUsed <- true;
+                unifyTypes(ctx.subst, okTv, okTy, sp)?;
+                let retOkTv = freshVar(ctx);
+                unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: fAnnot, node: ExTry(rwInner) })
+            },
+            (_, TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy)) -> {
+                absTryUsed <- true;
+                let errTv = freshVar(ctx);
+                let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
+                unifyTypes(ctx.subst, innerTy, resInnerTy, rwInner.pos)?;
+                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: rwInner.annot, node: rwInner.node };
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: fAnnot, node: ExTry(resolvedInner) })
+            },
+            (_, TyComp(TyCon("std.option.Option"), _)) -> {
+                absTryUsed <- true;
+                let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                unifyTypes(ctx.subst, innerTy, optInnerTy, rwInner.pos)?;
+                let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: rwInner.annot, node: rwInner.node };
+                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: fAnnot, node: ExTry(resolvedInner) })
+            },
+            _ ->
+                if (hintIsOpt || (encMissing && !encFail)) {
+                    absTryUsed <- true;
+                    let retOkTv = freshVar(ctx);
+                    let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                    unifyTypes(ctx.subst, innerTy, optInnerTy, rwInner.pos)?;
+                    unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
+                    let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: rwInner.annot, node: rwInner.node };
+                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: fAnnot, node: ExTry(resolvedInner) })
+                } else if (encFail) {
+                    absTryUsed <- true;
+                    let errTv = freshVar(ctx);
+                    let retOkTv = freshVar(ctx);
+                    let retErrTv = freshVar(ctx);
+                    let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
+                    unifyTypes(ctx.subst, innerTy, resInnerTy, rwInner.pos)?;
+                    unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                    ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                    let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: rwInner.annot, node: rwInner.node };
+                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: fAnnot, node: ExTry(resolvedInner) })
+                } else {
+                    let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
+                    Err(formatSpanDiagHint("try", sp, "cannot apply '?' to value of type '" + prettyType(dispInner) + "'", "'?' works on 'Result' and 'Option'"))
+                },
+        },
+        TaErrMismatch -> match innerTy {
+            TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+                let (nRet, nErr) = normalizeDiagTypePair(resolvedBodyRet, errTy);
+                Err(formatSpanDiagHint(
+                    "try", sp,
+                    "cannot use '?' on 'Result' inside a function returning '" + prettyType(nRet) + "'",
+                    "convert with 'match' / 'okOption', or add '/ Fail " + prettyType(nErr) + "' to reflect 'Result' as an effect"
+                ))
+            },
+            TyComp(TyCon("std.option.Option"), _) -> Err(formatSpanDiagHint(
+                "try", sp,
+                "cannot use '?' on 'Option' inside a function returning '" + prettyType(normalizeDiagTypeVars(resolvedBodyRet)) + "'",
+                "convert with 'match' / 'okOr', or add '/ Missing' to reflect 'Option' as an effect"
+            )),
+            _ -> {
+                let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
+                Err(formatSpanDiagHint("try", sp, "cannot apply '?' to value of type '" + prettyType(dispInner) + "'", "'?' works on 'Result' and 'Option'"))
+            },
+        },
+        TaErrInvalid -> {
+            let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
+            Err(formatSpanDiagHint("try", sp, "cannot apply '?' to value of type '" + prettyType(dispInner) + "'", "'?' works on 'Result' and 'Option'"))
+        },
+    }
+}
+
 def resolveDeferredTriesInScope(
     ctx: InferCtx,
     resolvedBodyRet: Type,
@@ -1860,113 +2118,10 @@ def resolveDeferredTriesInScope(
         } else {
             let innerTy = expandType(ctx, zonkType(ctx.subst, schemeBody(rwInner.ty)), rwInner.pos)?;
             let okTv = zonkType(ctx.subst, schemeBody(f.ty));
-            let retFlex = isFlexibleTypeVar(ctx, resolvedBodyRet);
-            match innerTy {
-                TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) -> match resolvedBodyRet {
-                    TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy) -> {
-                        absTryUsed <- true;
-                        unifyTypes(ctx.subst, okTv, okTy, f.pos)?;
-                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], f.pos, currentEnclosingCaps(ctx)), @ctx.wanted);
-                        Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(rwInner) })
-                    },
-                    TyComp(TyCon("std.option.Option"), _) ->
-                        match lookupEnclosingFailErrTy(ctx) {
-                            Some(dstFailErr) ->
-                                emitTryReflectFailFrom(ctx, rwInner, innerTy, okTy, errTy, dstFailErr, f.pos, f.annot, Some(okTv)),
-                            None ->
-                                if (@ctx.inReifyDepth > 0 && !hasEnclosingMissing(ctx)) {
-                                    emitTryReflectFailFrom(ctx, rwInner, innerTy, okTy, errTy, errTy, f.pos, f.annot, Some(okTv))
-                                } else {
-                                    let (nRet, nErr) = normalizeDiagTypePair(resolvedBodyRet, errTy);
-                                    Err(formatSpanDiagHint(
-                                        "try", f.pos,
-                                        "cannot use '?' on 'Result' inside a function returning '" + prettyType(nRet) + "'",
-                                        "convert with 'match' / 'okOption', or add '/ Fail " + prettyType(nErr) + "' to reflect 'Result' as an effect"
-                                    ))
-                                },
-                        },
-                    _ ->
-                        if (retFlex && !typeOccursInType(ctx, resolvedBodyRet, okTy)) {
-                            absTryUsed <- true;
-                            unifyTypes(ctx.subst, okTv, okTy, f.pos)?;
-                            let retOkTv = freshVar(ctx);
-                            let retErrTv = freshVar(ctx);
-                            unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), f.pos)?;
-                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTv], f.pos, currentEnclosingCaps(ctx)), @ctx.wanted);
-                            Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(rwInner) })
-                        } else {
-                            let dstFailErr = match lookupEnclosingFailErrTy(ctx) { Some(e2) -> e2, None -> errTy };
-                            emitTryReflectFailFrom(ctx, rwInner, innerTy, okTy, errTy, dstFailErr, f.pos, f.annot, Some(okTv))
-                        },
-                },
-                TyComp(TyCon("std.option.Option"), okTy) -> match resolvedBodyRet {
-                    TyComp(TyCon("std.option.Option"), _) -> {
-                        absTryUsed <- true;
-                        unifyTypes(ctx.subst, okTv, okTy, f.pos)?;
-                        Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(rwInner) })
-                    },
-                    TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
-                        if (hasEnclosingMissing(ctx) || (@ctx.inReifyDepth > 0 && match lookupEnclosingFailErrTy(ctx) { Some(_) -> false, None -> true })) {
-                            emitTryReflectMissing(ctx, rwInner, innerTy, okTy, f.pos, f.annot, Some(okTv))
-                        } else Err(formatSpanDiagHint(
-                            "try", f.pos,
-                            "cannot use '?' on 'Option' inside a function returning '" + prettyType(normalizeDiagTypeVars(resolvedBodyRet)) + "'",
-                            "convert with 'match' / 'okOr', or add '/ Missing' to reflect 'Option' as an effect"
-                        )),
-                    _ ->
-                        if (retFlex && !typeOccursInType(ctx, resolvedBodyRet, okTy)) {
-                            absTryUsed <- true;
-                            unifyTypes(ctx.subst, okTv, okTy, f.pos)?;
-                            let retOkTv = freshVar(ctx);
-                            unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyCon("std.option.Option"), retOkTv), f.pos)?;
-                            Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(rwInner) })
-                        } else emitTryReflectMissing(ctx, rwInner, innerTy, okTy, f.pos, f.annot, Some(okTv)),
-                },
-                _ if (isTypeVarOrFresh(innerTy)) -> match resolvedBodyRet {
-                    TyComp(TyComp(TyCon("std.result.Result"), _), retErrTy) -> {
-                        absTryUsed <- true;
-                        let errTv = freshVar(ctx);
-                        let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
-                        unifyTypes(ctx.subst, innerTy, resInnerTy, rwInner.pos)?;
-                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTy], f.pos, currentEnclosingCaps(ctx)), @ctx.wanted);
-                        let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: rwInner.annot, node: rwInner.node };
-                        Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                    },
-                    TyComp(TyCon("std.option.Option"), _) -> {
-                        absTryUsed <- true;
-                        let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
-                        unifyTypes(ctx.subst, innerTy, optInnerTy, rwInner.pos)?;
-                        let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: rwInner.annot, node: rwInner.node };
-                        Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                    },
-                    _ ->
-                        if (retFlex && !typeOccursInType(ctx, resolvedBodyRet, okTv)) {
-                            let encMissing = hasEnclosingMissing(ctx);
-                            let encFail = match lookupEnclosingFailErrTy(ctx) { Some(_) -> true, None -> false };
-                            if (hintIsOpt || (encMissing && !encFail)) {
-                                absTryUsed <- true;
-                                let retOkTv = freshVar(ctx);
-                                let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
-                                unifyTypes(ctx.subst, innerTy, optInnerTy, rwInner.pos)?;
-                                unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyCon("std.option.Option"), retOkTv), f.pos)?;
-                                let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: rwInner.annot, node: rwInner.node };
-                                Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                            } else if (encFail) {
-                                absTryUsed <- true;
-                                let errTv = freshVar(ctx);
-                                let retOkTv = freshVar(ctx);
-                                let retErrTv = freshVar(ctx);
-                                let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
-                                unifyTypes(ctx.subst, innerTy, resInnerTy, rwInner.pos)?;
-                                unifyTypes(ctx.subst, resolvedBodyRet, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), f.pos)?;
-                                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTv], f.pos, currentEnclosingCaps(ctx)), @ctx.wanted);
-                                let resolvedInner = Form { pos: rwInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: rwInner.annot, node: rwInner.node };
-                                Ok(Form { pos: f.pos, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                            } else emitTryReflectGeneric(ctx, rwInner, innerTy, f.pos, f.annot, Some(okTv))
-                        } else emitTryReflectGeneric(ctx, rwInner, innerTy, f.pos, f.annot, Some(okTv)),
-                },
-                _ -> emitTryReflectGeneric(ctx, rwInner, innerTy, f.pos, f.annot, Some(okTv)),
-            }
+            resolveTryRewriteNode(
+                ctx, rwInner, innerTy, okTv, resolvedBodyRet, absTryUsed, hintIsOpt,
+                lookupEnclosingFailErrTy(ctx), hasEnclosingMissing(ctx), TdpCallSite, f.pos, f.annot
+            )
         }
     },
     _ -> {
@@ -1984,6 +2139,62 @@ def resolveDeferredTriesInScope(
         }
     },
 }
+
+def resolvePendingTriesInForm(ctx: InferCtx, pts: List PendingTryResolve, f: Form): Result Form String = match f.node {
+    ExTry(rawInner) -> {
+        let rwInner = resolvePendingTriesInForm(ctx, pts, rawInner)?;
+        match lookupPendingTry(pts, f.pos) {
+            None -> Ok(Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTry(rwInner) }),
+            Some(pt) -> {
+                let innerTy = expandType(ctx, zonkType(ctx.subst, schemeBody(rwInner.ty)), rwInner.pos)?;
+                let okTv = zonkType(ctx.subst, pt.ptrOkTy);
+                let retTy = expandType(ctx, zonkType(ctx.subst, pt.ptrRetTy), f.pos)?;
+                let savedEffRow = @ctx.curEffRow;
+                ctx.curEffRow <- pt.ptrEffRow;
+                let res = resolveTryRewriteNode(
+                    ctx, rwInner, innerTy, okTv, retTy, pt.ptrUsedCell, pt.ptrHintIsOpt,
+                    pt.ptrEncFailOpt, pt.ptrEncMissing, TdpFinal, f.pos, f.annot
+                );
+                ctx.curEffRow <- savedEffRow;
+                res
+            },
+        }
+    },
+    _ -> {
+        let errCell: Cell (Option String) = cell None;
+        let mapped = mapChildren(f, c -> match @errCell {
+            Some(_) -> c,
+            None -> match resolvePendingTriesInForm(ctx, pts, c) {
+                Ok(nc) -> nc,
+                Err(e) -> { errCell <- Some(e); c },
+            },
+        });
+        match @errCell {
+            Some(e) -> Err(e),
+            None -> Ok(mapped),
+        }
+    },
+}
+
+def resolvePendingTriesAfterDef(ctx: InferCtx, infBody: Form): Result Form String =
+    match @ctx.pendingTries {
+        Nil -> Ok(infBody),
+        ptsRev -> {
+            ctx.pendingTries <- Nil;
+            resolvePendingTriesInForm(ctx, listRev(ptsRev), infBody)
+        },
+    }
+
+def collectPendingTryFtvs(ctx: InferCtx): List String =
+    foldl(@ctx.pendingTries, Nil, (acc, pt: PendingTryResolve) ->
+        foldl(ftvOrdered(zonkType(ctx.subst, pt.ptrEffRow)),
+            foldl(ftvOrdered(zonkType(ctx.subst, pt.ptrRetTy)),
+                foldl(ftvOrdered(zonkType(ctx.subst, pt.ptrOkTy)),
+                    foldl(ftvOrdered(zonkType(ctx.subst, pt.ptrInnerTy)), acc, addUniqueStr),
+                    addUniqueStr),
+                addUniqueStr),
+            addUniqueStr)
+    )
 
 def materializeDiagNumLits(subst: TySubst, ty0: Type): Type = {
     let ty = zonkType(subst, ty0);
@@ -2880,127 +3091,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(Form { pos: sp, ty: ScmMono(fnTy), annot: f.annot, node: ExAbs(listRev(@newParamsRev), newRetAnn, expandedEffOpt, infBody) })
         },
         ExApply(callee, args) -> {
-            let isReifyCall = match (callee.node, args) {
-                (ExVar("$gs$reify"), Cons(_, Nil)) -> true,
-                (ExVar("std.eff.reify"), Cons(_, Nil)) -> true,
-                _ -> false,
-            };
             let isScriptRet = match callee.node {
                 ExVar("$gs$script_ret") -> true,
                 _ -> false,
             };
-            if (isReifyCall) {
-                match args {
-                    Cons(arg0, Nil) ->
-                        if (match ctxGetConceptSpec(ctx, "std.eff.Reify") { Some(_) -> false, None -> true }) {
-                            Err(formatSpanDiagHint(
-                                "effect",
-                                sp,
-                                "'reify' requires 'std.eff.Reify'",
-                                "import 'std.eff' or avoid 'reify' in freestanding mode"
-                            ))
-                        } else {
-                            let tTy = match expectedOpt {
-                                Some(et) -> expandType(ctx, zonkType(ctx.subst, et), sp)?,
-                                None -> freshVar(ctx),
-                            };
-                            let aTv = freshVar(ctx);
-                            let effTv = freshEffVar(ctx);
-                            let outerEff = @ctx.curEffRow;
-                            let givenClosure = expandGivenClosure(ctx, @ctx.curGiven);
-                            let _ = applyFunDeps(ctx, "std.eff.Reify", [tTy, aTv, effTv], givenClosure, sp)?;
-                            let zEff0 = zonkType(ctx.subst, effTv);
-                            let zA0 = zonkType(ctx.subst, aTv);
-                            let bodyEff = freshEffVar(ctx);
-                            let thunkMode = freshModeVar(ctx);
-                            let expThunkTy = TyArr(thunkMode, bodyEff, Nil, zA0);
-                            let prevEffLen = listLen(@ctx.effConstraints);
-                            let savedReifyDepth = @ctx.inReifyDepth;
-                            let savedEncEffs = @ctx.enclosingEffRows;
-                            ctx.inReifyDepth <- savedReifyDepth + 1;
-                            if (!isFlexEffVarType(zEff0)) {
-                                ctx.enclosingEffRows <- Cons(zEff0, savedEncEffs)
-                            };
-                            let argRes = inferFormExpected(ctx, env, arg0, Some(expThunkTy));
-                            ctx.inReifyDepth <- savedReifyDepth;
-                            ctx.enclosingEffRows <- savedEncEffs;
-                            let infArg = argRes?;
-                            flowTypesWithOrigin(ctx, expThunkTy, schemeBody(infArg.ty), 1, arg0.pos, EoAt(sp, "body of `reify`"))?;
-                            let _ = applyFunDeps(ctx, "std.eff.Reify", zonkTypeList(ctx.subst, [tTy, aTv, effTv]), givenClosure, sp)?;
-                            let zEff1 = zonkType(ctx.subst, effTv);
-                            if (isFlexEffVarType(zEff1)) {
-                                let newCount = listLen(@ctx.effConstraints) - prevEffLen;
-                                let newEffCs = takeFirstNEffCs(@ctx.effConstraints, newCount);
-                                let bodyAtoms = collectBodyConcreteEffAtoms(ctx, bodyEff, newEffCs);
-                                let outerAtoms: Map String (List Type) = mapNew();
-                                let _ = collectRowAtomsBestEffort(ctx.subst, outerEff, outerAtoms);
-                                let zA1 = zonkType(ctx.subst, aTv);
-                                let candsRev: Cell (List Type) = cell Nil;
-                                let nonOuterRev: Cell (List (String, List Type)) = cell Nil;
-                                forEach(bodyAtoms, entry -> {
-                                    let (en, ts) = entry;
-                                    if (!mapContains(outerAtoms, en)) {
-                                        nonOuterRev <- Cons((en, ts), @nonOuterRev)
-                                    };
-                                    let atomTy = effAtomToType(en, ts);
-                                    if (anyConceptInstMatchesLhs(ctx, "std.eff.Reify", ["t", "a", "eff"], ["a", "eff"], [zA1, atomTy])) {
-                                        candsRev <- Cons(atomTy, @candsRev)
-                                    }
-                                });
-                                let nonOuter = listRev(@nonOuterRev);
-                                match nonOuter {
-                                    Cons(_, Cons(_, _)) -> {
-                                        let fullRow = mkCanonicalEffRow(nonOuter, None);
-                                        if (anyConceptInstMatchesLhs(ctx, "std.eff.Reify", ["t", "a", "eff"], ["a", "eff"], [zA1, fullRow])) {
-                                            candsRev <- Cons(fullRow, @candsRev)
-                                        }
-                                    },
-                                    _ -> (),
-                                };
-                                let cands = listRev(@candsRev);
-                                let chosenRes: Result (Option Type) String = match cands {
-                                    Cons(single, Nil) -> Ok(Some(single)),
-                                    Cons(_, Cons(_, _)) -> Err(formatSpanDiagHint(
-                                        "type",
-                                        sp,
-                                        "ambiguous target container type for 'reify' (multiple reflectable effects performed)",
-                                        "add a return type annotation (e.g. ': Result _ _', ': Option _', or ': List _') to specify which effect 'reify' handles"
-                                    )),
-                                    Nil -> Ok(None),
-                                };
-                                match chosenRes? {
-                                    Some(chosenEff) -> {
-                                        unifyTypes(ctx.subst, effTv, chosenEff, sp)?;
-                                        let _ = applyFunDeps(ctx, "std.eff.Reify", zonkTypeList(ctx.subst, [tTy, aTv, effTv]), givenClosure, sp)?;
-                                        ()
-                                    },
-                                    None -> (),
-                                }
-                            };
-                            ctx.pendingReifyEffs <- Cons(PendingReifyEff {
-                                preBodyEff: bodyEff,
-                                preEffTv: effTv,
-                                preOuterEff: outerEff,
-                                preSpan: sp,
-                            }, @ctx.pendingReifyEffs);
-                            ctx.wanted <- Cons(WantedConstraint {
-                                wcConcept: "std.eff.Reify",
-                                wcArgs: zonkTypeList(ctx.subst, [tTy, aTv, effTv]),
-                                wcSpan: sp,
-                                wcChain: Nil,
-                                wcOrigin: -3,
-                                wcEnclosingCaps: currentEnclosingCaps(ctx),
-                            }, @ctx.wanted);
-                            let zT = zonkType(ctx.subst, tTy);
-                            let zA = zonkType(ctx.subst, aTv);
-                            let zEff = zonkType(ctx.subst, effTv);
-                            let reifyFnTy = TyArr(TyCon("$PureCap"), outerEff, [TyArr(thunkMode, mkEffCons(zEff, outerEff), Nil, zA)], zT);
-                            let reifyCallee = Form { pos: callee.pos, ty: ScmMono(reifyFnTy), annot: None, node: ExVar("std.eff.reify") };
-                            Ok(Form { pos: sp, ty: ScmMono(zT), annot: f.annot, node: ExApply(reifyCallee, [infArg]) })
-                        },
-                    _ -> Err(typeErr(sp, "'reify' expects exactly 1 argument")),
-                }
-            } else if (isScriptRet) {
+            if (isScriptRet) {
                 match args {
                     Cons(arg0, Nil) -> {
                         let ia = inferForm(ctx, env, arg0)?;
@@ -3101,21 +3196,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             let expArgSub: Map String Type = mapNew();
             match (resolveExpectedType(ctx, expectedOpt), zonkType(ctx.subst, schemeBody(ic.ty))) {
                 (Some(expTy), TyArr(_, _, _, fnRetTy)) if (!isTyError(expTy)) -> {
-                    collectExpectedBindings(fnRetTy, expTy, expArgSub);
-                    let newWantedCount = listLen(@ctx.wanted) - prevWantedLenForCall;
-                    if (newWantedCount > 0 && isTypeVarOrFresh(fnRetTy)) {
-                        let newWs = takeFirstNWanted(@ctx.wanted, newWantedCount);
-                        if (any(newWs, (w: WantedConstraint) -> w.wcConcept == "std.eff.Reify")) {
-                            let _ = unifyTypes(ctx.subst, fnRetTy, expTy, sp);
-                            let gClo = expandGivenClosure(ctx, @ctx.curGiven);
-                            forEach(newWs, (w: WantedConstraint) ->
-                                if (w.wcConcept == "std.eff.Reify") {
-                                    let _ = applyFunDeps(ctx, w.wcConcept, zonkTypeList(ctx.subst, w.wcArgs), gClo, sp);
-                                    ()
-                                }
-                            )
-                        }
-                    }
+                    collectExpectedBindings(fnRetTy, expTy, expArgSub)
                 },
                 _ -> (),
             };
@@ -3657,8 +3738,12 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     };
                     flowTypesWithOrigin(ctx, placeholderTy, schemeBody(infVal0.ty), 1, infVal0.pos, letOrigin)?;
                     let envFtvs0 = foldl(
-                        collectEffConstraintFtvs(ctx),
-                        foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr),
+                        collectPendingTryFtvs(ctx),
+                        foldl(
+                            collectEffConstraintFtvs(ctx),
+                            foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr),
+                            addUniqueStr
+                        ),
                         addUniqueStr
                     );
                     let valWanted = listRev(@ctx.wanted);
@@ -3891,8 +3976,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     [
                         MatchArm { pat: infPat, guard: None, body: infBody },
                         MatchArm { pat: PatWild, guard: None, body: finalElse },
-                    ],
-                    false
+                    ]
                 ),
             })
         },
@@ -4451,7 +4535,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             checkTypeNotLocalBeyond(ctx, @lastTy, savedRegDepth, tailExprSpan(f))?;
             Ok(Form { pos: sp, ty: ScmMono(@lastTy), annot: f.annot, node: ExBlock(newItems) })
         },
-        ExMatch(scrut, arms, isStrictExhaustive) -> {
+        ExMatch(scrut, arms) -> {
             let is = inferForm(ctx, env, scrut)?;
             let scrutTy = schemeBody(is.ty);
             let savedRegDepth = @ctx.regionDepth;
@@ -4610,7 +4694,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     };
                     mkModeType(@joinedArmMode, zonkType(ctx.subst, resTy))
                 };
-            Ok(Form { pos: sp, ty: ScmMono(finalMatchTy), annot: f.annot, node: ExMatch(is, listRev(@newArmsRev), isStrictExhaustive) })
+            Ok(Form { pos: sp, ty: ScmMono(finalMatchTy), annot: f.annot, node: ExMatch(is, listRev(@newArmsRev)) })
         },
         ExHandle(scrut, valArms, effArms) ->
             inferHandleExpr(ctx, env, scrut, valArms, effArms, sp, expectedOpt, inferFormExpected, inferPatternInner),
@@ -4695,19 +4779,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 "'?' operator cannot escape a `defer` body",
                 "handle errors inside `defer` with `match` (or `let _ = ...`) instead of propagating with `?`"
             )),
-            TtNone ->
-                if (match ctxGetConceptSpec(ctx, "std.eff.Reflect") { Some(_) -> true, None -> false }) {
-                    Err(formatSpanDiagHint(
-                        "try", sp,
-                        "'?' operator cannot be used at top level",
-                        "use '?' inside a Result/Option-returning function, an effectful function, or a 'reify { ... }' block"
-                    ))
-                } else Err(typeErr(sp, "'?' operator is only valid inside a Result- or Option-returning function")),
+            TtNone -> Err(formatSpanDiagHint(
+                "try", sp,
+                "'?' operator cannot be used at top level",
+                "use '?' inside a Result/Option-returning function or an effectful '/ Fail E' / '/ Missing' function"
+            )),
             TtScope(rawTargetTy, usedCell, hintIsOpt, deferredTryCell) -> {
-                    let hasReflect = match ctxGetConceptSpec(ctx, "std.eff.Reflect") { Some(_) -> true, None -> false };
+                    let hasEffFailOrMissing = hasEnclosingMissing(ctx) || match lookupEnclosingFailErrTy(ctx) { Some(_) -> true, None -> false };
                     let targetTy0 = expandType(ctx, zonkType(ctx.subst, rawTargetTy), sp)?;
                     let expInnerOpt: Option Type =
-                        if (!hasReflect) {
+                        if (!hasEffFailOrMissing) {
                             match targetTy0 {
                                 TyComp(TyCon("std.option.Option"), _) ->
                                     Some(TyComp(TyCon("std.option.Option"), match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) })),
@@ -4723,25 +4804,20 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     let noReflectDiag = () -> {
                         let dispInner = normalizeDiagTypeVars(materializeDiagNumLits(ctx.subst, innerTy));
                         match dispInner {
-                            TyComp(TyCon("List"), _) -> Err(formatSpanDiagHint(
-                                "effect", sp,
-                                "'?' reflects '" + prettyType(dispInner) + "' into unhandled effect 'Choice'",
-                                "add '/ Choice' to enclosing function, or wrap the expression in 'reify { ... }' to return 'List ...'"
-                            )),
                             TyComp(TyCon("std.option.Option"), _) -> Err(formatSpanDiagHint(
                                 "effect", sp,
                                 "'?' reflects '" + prettyType(dispInner) + "' into unhandled effect 'Missing'",
-                                "add '/ Missing' to enclosing function, return 'Option ...', or wrap in 'reify { ... }'"
+                                "add '/ Missing' to enclosing function, or return 'Option ...'"
                             )),
                             TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> Err(formatSpanDiagHint(
                                 "effect", sp,
                                 "'?' reflects '" + prettyType(dispInner) + "' into unhandled effect 'Fail " + prettyType(errTy) + "'",
-                                "add '/ Fail " + prettyType(errTy) + "' to enclosing function, return 'Result ...', or wrap in 'reify { ... }'"
+                                "add '/ Fail " + prettyType(errTy) + "' to enclosing function, or return 'Result ...'"
                             )),
                             _ -> Err(formatSpanDiagHint(
                                 "try", sp,
                                 "cannot apply '?' to value of type '" + prettyType(dispInner) + "'",
-                                "'?' works on 'Result', 'Option', or any type implementing 'Reflect' (e.g. 'List', 'Decoder', 'Parser')"
+                                "'?' works on 'Result' and 'Option'"
                             )),
                         }
                     };
@@ -4755,25 +4831,46 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                             Some(ev) -> flowTypes(ctx, ev, zonkType(ctx.subst, okT), 1, sp),
                             None -> Ok(()),
                         };
-                        match innerTy {
-                            TyComp(TyCon("std.option.Option"), okTy) ->
-                                if (targetIsOpt) {
-                                    usedCell <- true;
-                                    applyRule1OkExp(okTy)?;
-                                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
-                                } else if (match targetResErrOpt { Some(_) -> true, None -> false }) {
-                                    if (hasReflect && hasEnclosingMissing(ctx)) {
-                                        emitTryReflectMissing(ctx, infInner, innerTy, okTy, sp, f.annot, expectedOpt)
-                                    } else {
-                                        Err(formatSpanDiagHint(
-                                            "try", sp,
-                                            "cannot use '?' on 'Option' inside a function returning '" + prettyType(normalizeDiagTypeVars(targetTy)) + "'",
-                                            "convert with 'match' / 'okOr', or add '/ Missing' to reflect 'Option' as an effect"
-                                        ))
-                                    }
-                                } else if (targetIsVar) {
-                                    if (hasReflect && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx))) {
-                                        deferredTryCell <- Cons(sp, @deferredTryCell);
+                        let encFailOpt = lookupEnclosingFailErrTy(ctx);
+                        let encFail = match encFailOpt { Some(_) -> true, None -> false };
+                        let encMissing = hasEnclosingMissing(ctx);
+                        let hasStdFail = mapContains(ctx.mutEffectReg, "std.eff.Fail");
+                        let hasStdMissing = mapContains(ctx.mutEffectReg, "std.eff.Missing");
+                        let opKind = tryOperandKindOf(ctx, innerTy);
+                        let tgtKind = tryTargetKindOf(ctx, targetTy);
+                        let act = classifyTryAction(opKind, tgtKind, encFail, encMissing, hasStdFail, hasStdMissing, false, TdpBody);
+                        match act {
+                            TaDefer -> {
+                                let okTv = match innerTy {
+                                    TyComp(TyComp(TyCon("std.result.Result"), okTy), _) -> {
+                                        applyRule1OkExp(okTy)?;
+                                        okTy
+                                    },
+                                    TyComp(TyCon("std.option.Option"), okTy) -> {
+                                        applyRule1OkExp(okTy)?;
+                                        okTy
+                                    },
+                                    _ -> match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) },
+                                };
+                                deferredTryCell <- Cons(sp, @deferredTryCell);
+                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(infInner) })
+                            },
+                            TaReflectFail -> match innerTy {
+                                TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) -> {
+                                    let dstFailErr = match encFailOpt { Some(e2) -> e2, None -> errTy };
+                                    emitTryReflectFailFrom(ctx, infInner, innerTy, okTy, errTy, dstFailErr, sp, f.annot, expectedOpt)
+                                },
+                                _ -> noReflectDiag(),
+                            },
+                            TaReflectMissing -> match innerTy {
+                                TyComp(TyCon("std.option.Option"), okTy) ->
+                                    emitTryReflectMissing(ctx, infInner, innerTy, okTy, sp, f.annot, expectedOpt),
+                                _ -> noReflectDiag(),
+                            },
+                            TaSame -> match innerTy {
+                                TyComp(TyCon("std.option.Option"), okTy) ->
+                                    if (targetIsOpt) {
+                                        usedCell <- true;
                                         applyRule1OkExp(okTy)?;
                                         Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
                                     } else {
@@ -4782,103 +4879,84 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                         unifyTypes(ctx.subst, targetTy, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
                                         applyRule1OkExp(okTy)?;
                                         Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
-                                    }
-                                } else if (hasReflect) {
-                                    emitTryReflectMissing(ctx, infInner, innerTy, okTy, sp, f.annot, expectedOpt)
-                                } else noReflectDiag(),
-                            TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) ->
-                                match targetResErrOpt {
-                                    Some(retErrTy) -> {
-                                        usedCell <- true;
-                                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
-                                        applyRule1OkExp(okTy)?;
-                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
                                     },
-                                    None ->
-                                        if (targetIsOpt) {
-                                            match if (hasReflect) lookupEnclosingFailErrTy(ctx) else None {
-                                                Some(dstFailErr) ->
-                                                    emitTryReflectFailFrom(ctx, infInner, innerTy, okTy, errTy, dstFailErr, sp, f.annot, expectedOpt),
-                                                None -> {
-                                                    let (nTarget, nErr) = normalizeDiagTypePair(targetTy, errTy);
-                                                    Err(formatSpanDiagHint(
-                                                        "try", sp,
-                                                        "cannot use '?' on 'Result' inside a function returning '" + prettyType(nTarget) + "'",
-                                                        "convert with 'match' / 'okOption', or add '/ Fail " + prettyType(nErr) + "' to reflect 'Result' as an effect"
-                                                    ))
-                                                },
-                                            }
-                                        } else if (targetIsVar) {
-                                            let encFailOpt = if (hasReflect) lookupEnclosingFailErrTy(ctx) else None;
-                                            if (hasReflect && (@ctx.inReifyDepth > 0 || match encFailOpt { Some(_) -> true, None -> false })) {
-                                                deferredTryCell <- Cons(sp, @deferredTryCell);
-                                                applyRule1OkExp(okTy)?;
-                                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
-                                            } else {
-                                                usedCell <- true;
-                                                let retOkTv = freshVar(ctx);
-                                                let retErrTv = freshVar(ctx);
-                                                unifyTypes(ctx.subst, targetTy, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
-                                                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
-                                                applyRule1OkExp(okTy)?;
-                                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
-                                            }
-                                        } else if (hasReflect) {
-                                            let dstFailErr = match lookupEnclosingFailErrTy(ctx) { Some(e2) -> e2, None -> errTy };
-                                            emitTryReflectFailFrom(ctx, infInner, innerTy, okTy, errTy, dstFailErr, sp, f.annot, expectedOpt)
-                                        } else noReflectDiag(),
-                                },
-                            _ if (isTypeVarOrFresh(innerTy)) -> {
-                                let okTv = match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) };
-                                if (targetIsOpt) {
-                                    usedCell <- true;
-                                    let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
-                                    unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
-                                    let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
-                                    Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                                } else match targetResErrOpt {
-                                    Some(retErrTy) -> {
-                                        usedCell <- true;
-                                        let errTv = freshVar(ctx);
-                                        let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
-                                        unifyTypes(ctx.subst, innerTy, resInnerTy, inner.pos)?;
-                                        ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
-                                        let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: infInner.annot, node: infInner.node };
-                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                                    },
-                                    None ->
-                                        if (!targetIsVar) {
-                                            if (hasReflect) emitTryReflectGeneric(ctx, infInner, innerTy, sp, f.annot, expectedOpt)
-                                            else noReflectDiag()
-                                        } else if (hasReflect && (@ctx.inReifyDepth > 0 || hasEnclosingMissing(ctx) || match lookupEnclosingFailErrTy(ctx) { Some(_) -> true, None -> false })) {
-                                            deferredTryCell <- Cons(sp, @deferredTryCell);
-                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(infInner) })
-                                        } else if (hintIsOpt) {
+                                TyComp(TyComp(TyCon("std.result.Result"), okTy), errTy) ->
+                                    match targetResErrOpt {
+                                        Some(retErrTy) -> {
+                                            usedCell <- true;
+                                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                            applyRule1OkExp(okTy)?;
+                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
+                                        },
+                                        None -> {
                                             usedCell <- true;
                                             let retOkTv = freshVar(ctx);
-                                            let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
-                                            unifyTypes(ctx.subst, targetTy, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
-                                            unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
-                                            let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
-                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
-                                        } else {
-                                            usedCell <- true;
-                                            let retOkTv = freshVar(ctx);
-                                            let errTv = freshVar(ctx);
                                             let retErrTv = freshVar(ctx);
-                                            let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
                                             unifyTypes(ctx.subst, targetTy, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTy, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                            applyRule1OkExp(okTy)?;
+                                            Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTy)), annot: f.annot, node: ExTry(infInner) })
+                                        },
+                                    },
+                                _ -> {
+                                    let okTv = match expectedOpt { Some(ev) -> ev, None -> freshVar(ctx) };
+                                    if (targetIsOpt) {
+                                        usedCell <- true;
+                                        let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                                        unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
+                                        let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
+                                        Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                    } else match targetResErrOpt {
+                                        Some(retErrTy) -> {
+                                            usedCell <- true;
+                                            let errTv = freshVar(ctx);
+                                            let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
                                             unifyTypes(ctx.subst, innerTy, resInnerTy, inner.pos)?;
-                                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                            ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTy], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
                                             let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: infInner.annot, node: infInner.node };
                                             Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
                                         },
-                                }
+                                        None ->
+                                            if (hintIsOpt) {
+                                                usedCell <- true;
+                                                let retOkTv = freshVar(ctx);
+                                                let optInnerTy = TyComp(TyCon("std.option.Option"), okTv);
+                                                unifyTypes(ctx.subst, targetTy, TyComp(TyCon("std.option.Option"), retOkTv), sp)?;
+                                                unifyTypes(ctx.subst, innerTy, optInnerTy, inner.pos)?;
+                                                let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, optInnerTy)), annot: infInner.annot, node: infInner.node };
+                                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                            } else {
+                                                usedCell <- true;
+                                                let retOkTv = freshVar(ctx);
+                                                let errTv = freshVar(ctx);
+                                                let retErrTv = freshVar(ctx);
+                                                let resInnerTy = TyComp(TyComp(TyCon("std.result.Result"), okTv), errTv);
+                                                unifyTypes(ctx.subst, targetTy, TyComp(TyComp(TyCon("std.result.Result"), retOkTv), retErrTv), sp)?;
+                                                unifyTypes(ctx.subst, innerTy, resInnerTy, inner.pos)?;
+                                                ctx.wanted <- Cons(mkWantedWithCaps("$builtin.TryFrom", [errTv, retErrTv], sp, currentEnclosingCaps(ctx)), @ctx.wanted);
+                                                let resolvedInner = Form { pos: infInner.pos, ty: ScmMono(zonkType(ctx.subst, resInnerTy)), annot: infInner.annot, node: infInner.node };
+                                                Ok(Form { pos: sp, ty: ScmMono(zonkType(ctx.subst, okTv)), annot: f.annot, node: ExTry(resolvedInner) })
+                                            },
+                                    }
+                                },
                             },
-                            _ ->
-                                if (hasReflect) {
-                                    emitTryReflectGeneric(ctx, infInner, innerTy, sp, f.annot, expectedOpt)
-                                } else noReflectDiag(),
+                            TaErrMismatch -> match innerTy {
+                                TyComp(TyCon("std.option.Option"), _) -> Err(formatSpanDiagHint(
+                                    "try", sp,
+                                    "cannot use '?' on 'Option' inside a function returning '" + prettyType(normalizeDiagTypeVars(targetTy)) + "'",
+                                    "convert with 'match' / 'okOr', or add '/ Missing' to reflect 'Option' as an effect"
+                                )),
+                                TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+                                    let (nTarget, nErr) = normalizeDiagTypePair(targetTy, errTy);
+                                    Err(formatSpanDiagHint(
+                                        "try", sp,
+                                        "cannot use '?' on 'Result' inside a function returning '" + prettyType(nTarget) + "'",
+                                        "convert with 'match' / 'okOption', or add '/ Fail " + prettyType(nErr) + "' to reflect 'Result' as an effect"
+                                    ))
+                                },
+                                _ -> noReflectDiag(),
+                            },
+                            TaErrInvalid -> noReflectDiag(),
                         }
                     }
                 },
@@ -5009,7 +5087,7 @@ def litIntValOpt(l: Lit): Option Int64 = match l {
     _ -> None,
 }
 
-def litsEqual(a: Lit, b: Lit): Bool = match (litIntValOpt(a), litIntValOpt(b)) {
+pub def litsEqual(a: Lit, b: Lit): Bool = match (litIntValOpt(a), litIntValOpt(b)) {
     (Some(x), Some(y)) -> x == y,
     _ -> match (a, b) {
         (LitBool(x), LitBool(y)) -> x == y,
@@ -5159,7 +5237,20 @@ def checkAdtExhaustive(
 def checkWildFallback(ctx: InferCtx, matrix: List (List Pattern), restTys: List Type): Option String =
     findMissingPattern(ctx, defaultPatternMatrix(matrix), restTys)
 
-def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pattern, tys: List Type): Bool =
+def isPatternRowUsefulWith(
+    getAdt: String -> Option AdtInfo,
+    containsAdt: String -> Bool,
+    matrix: List (List Pattern),
+    row: List Pattern,
+    tys: List Type
+): Bool = {
+    let decompose = (ty: Type) -> {
+        let (head, args) = unrollTyComp(ty, Nil);
+        match head {
+            TyCon(name) if (containsAdt(name)) -> Some((name, args)),
+            _ -> None,
+        }
+    };
     match matrix {
         Nil -> true,
         _ -> match (row, tys) {
@@ -5168,28 +5259,28 @@ def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pat
             (Cons(q0, qRest), Cons(firstTy0, restTys)) -> {
                 let firstTy = stripModeType(firstTy0);
                 if (match firstTy { TyTuple(_) -> false, _ -> typeContainsError(firstTy) })
-                    isPatternRowUseful(ctx, peelFirstCol(matrix), qRest, restTys)
+                    isPatternRowUsefulWith(getAdt, containsAdt, peelFirstCol(matrix), qRest, restTys)
                 else match q0 {
                     PatTuple(qps) -> match firstTy {
                         TyTuple(elemTys) if (listLen(qps) == listLen(elemTys)) ->
-                            isPatternRowUseful(
-                                ctx,
+                            isPatternRowUsefulWith(
+                                getAdt, containsAdt,
                                 specializeTupleMatrix(matrix, listLen(elemTys)),
                                 listAppend(qps, qRest),
                                 listAppend(elemTys, restTys)
                             ),
                         _ -> true,
                     },
-                    PatCtor(cn, qps) -> match ctxDecomposeAdtType(ctx, firstTy) {
-                        Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
+                    PatCtor(cn, qps) -> match decompose(firstTy) {
+                        Some((adtName, typeArgs)) -> match getAdt(adtName) {
                             Some(ainfo) -> match findVariantByName(ainfo.variants, cn) {
                                 Some(vinfo) -> {
                                     let arity = listLen(vinfo.fieldTypes);
                                     if (listLen(qps) == arity) {
                                         let sub = buildPairMap(ainfo.typeParams, typeArgs);
                                         let fieldTys = applyExplicitSubstList(vinfo.fieldTypes, sub);
-                                        isPatternRowUseful(
-                                            ctx,
+                                        isPatternRowUsefulWith(
+                                            getAdt, containsAdt,
                                             specializeCtorMatrix(matrix, cn, arity),
                                             listAppend(qps, qRest),
                                             listAppend(fieldTys, restTys)
@@ -5203,46 +5294,46 @@ def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pat
                         None -> true,
                     },
                     PatLit(lit) ->
-                        isPatternRowUseful(ctx, specializeLitMatrix(matrix, lit), qRest, restTys),
+                        isPatternRowUsefulWith(getAdt, containsAdt, specializeLitMatrix(matrix, lit), qRest, restTys),
                     _ if (isWildPat(q0)) ->
                         if (allFirstColWild(matrix))
-                            isPatternRowUseful(ctx, peelFirstCol(matrix), qRest, restTys)
+                            isPatternRowUsefulWith(getAdt, containsAdt, peelFirstCol(matrix), qRest, restTys)
                         else match firstTy {
                             TyVoid ->
-                                isPatternRowUseful(ctx, specializeLitMatrix(matrix, LitUnit), qRest, restTys),
+                                isPatternRowUsefulWith(getAdt, containsAdt, specializeLitMatrix(matrix, LitUnit), qRest, restTys),
                             TyTuple(elemTys) -> {
                                 let k = listLen(elemTys);
                                 if (firstColHasTuple(matrix, k))
-                                    isPatternRowUseful(
-                                        ctx,
+                                    isPatternRowUsefulWith(
+                                        getAdt, containsAdt,
                                         specializeTupleMatrix(matrix, k),
                                         listAppend(repeatWilds(k), qRest),
                                         listAppend(elemTys, restTys)
                                     )
                                 else
-                                    isPatternRowUseful(ctx, defaultPatternMatrix(matrix), qRest, restTys)
+                                    isPatternRowUsefulWith(getAdt, containsAdt, defaultPatternMatrix(matrix), qRest, restTys)
                             },
                             TyCon("Bool") ->
-                                isPatternRowUseful(ctx, specializeLitMatrix(matrix, LitBool(true)), qRest, restTys)
-                                || isPatternRowUseful(ctx, specializeLitMatrix(matrix, LitBool(false)), qRest, restTys),
-                            _ -> match ctxDecomposeAdtType(ctx, firstTy) {
-                                Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
+                                isPatternRowUsefulWith(getAdt, containsAdt, specializeLitMatrix(matrix, LitBool(true)), qRest, restTys)
+                                || isPatternRowUsefulWith(getAdt, containsAdt, specializeLitMatrix(matrix, LitBool(false)), qRest, restTys),
+                            _ -> match decompose(firstTy) {
+                                Some((adtName, typeArgs)) -> match getAdt(adtName) {
                                     Some(ainfo) if (firstColHasCompleteAdtSig(matrix, ainfo.variants)) -> {
                                         let sub = buildPairMap(ainfo.typeParams, typeArgs);
                                         any(ainfo.variants, v -> {
                                             let arity = listLen(v.fieldTypes);
                                             let fieldTys = applyExplicitSubstList(v.fieldTypes, sub);
-                                            isPatternRowUseful(
-                                                ctx,
+                                            isPatternRowUsefulWith(
+                                                getAdt, containsAdt,
                                                 specializeCtorMatrix(matrix, v.vname, arity),
                                                 listAppend(repeatWilds(arity), qRest),
                                                 listAppend(fieldTys, restTys)
                                             )
                                         })
                                     },
-                                    _ -> isPatternRowUseful(ctx, defaultPatternMatrix(matrix), qRest, restTys),
+                                    _ -> isPatternRowUsefulWith(getAdt, containsAdt, defaultPatternMatrix(matrix), qRest, restTys),
                                 },
-                                None -> isPatternRowUseful(ctx, defaultPatternMatrix(matrix), qRest, restTys),
+                                None -> isPatternRowUsefulWith(getAdt, containsAdt, defaultPatternMatrix(matrix), qRest, restTys),
                             },
                         },
                     _ -> true,
@@ -5250,6 +5341,20 @@ def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pat
             },
         },
     }
+}
+
+/// Pure Maranget usefulness query backed by a concrete `adtReg` map
+/// (single source of truth shared by exhaustiveness checking and effect single-shot admission).
+pub def isPatternRowUsefulPure(
+    adtReg: Map String AdtInfo,
+    matrix: List (List Pattern),
+    row: List Pattern,
+    tys: List Type
+): Bool =
+    isPatternRowUsefulWith(n -> mapGet(adtReg, n), n -> mapContains(adtReg, n), matrix, row, tys)
+
+def isPatternRowUseful(ctx: InferCtx, matrix: List (List Pattern), row: List Pattern, tys: List Type): Bool =
+    isPatternRowUsefulWith(n -> ctxGetAdt(ctx, n), n -> match ctxGetAdt(ctx, n) { Some(_) -> true, None -> false }, matrix, row, tys)
 
 def isSubstPtrSingleField(ts: List Type, sub: Map String Type): Bool = match ts {
     Cons(ft, Nil) -> match applyExplicitSubst(ft, sub) {
@@ -5284,165 +5389,9 @@ def isNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
     }
 }
 
-pub data ExhaustiveScrutKind {
-    EskAdt,
-    EskBool,
-    EskVoid,
-    EskTupleFinite,
-    EskInfiniteOrOther,
-} : Eq
-
-pub data ExhaustivePatKind {
-    EpkWildOrVar,
-    EpkAllWildTuple,
-    EpkExplicit,
-} : Eq
-
-pub data ExhaustiveArmCheck {
-    EacOk,
-    EacRejectNonFiniteScrut,
-    EacRejectCatchAll,
-} : Eq
-
-/// Single source of truth for `exhaustive match` scrutinee and top-level arm legality.
-/// - Infinite/non-finite scrutinees (`Int`, `String`, unresolved tyvar, etc.) are rejected.
-/// - On finite scrutinees (`EskAdt`, `EskBool`, `EskVoid`, `EskTupleFinite`), top-level
-///   `_` or bare-variable catch-all patterns are always rejected (even if guarded or redundant).
-/// - On `EskTupleFinite`, syntactically all-wildcard/bare-variable tuple catch-alls such as
-///   `(_, _)` or `(a, (b, _))` are rejected, while partially explicit tuple arms (e.g. `(A, _)`
-///   or `(_, ())`) and constructor payload wildcards remain allowed. (Sidra has no `PatAs`
-///   or or-patterns.)
-pub verified def checkExhaustiveMatchArm(
-    scrutKind: ExhaustiveScrutKind,
-    patKind: ExhaustivePatKind
-): ExhaustiveArmCheck
-    ensures r -> (scrutKind == EskInfiniteOrOther ==> r == EacRejectNonFiniteScrut)
-    ensures r -> ((scrutKind != EskInfiniteOrOther && patKind == EpkWildOrVar) ==> r == EacRejectCatchAll)
-    ensures r -> ((scrutKind == EskTupleFinite && patKind == EpkAllWildTuple) ==> r == EacRejectCatchAll)
-    ensures r -> ((scrutKind != EskInfiniteOrOther && patKind == EpkExplicit) ==> r == EacOk)
-    ensures r -> ((r == EacOk) ==> (scrutKind != EskInfiniteOrOther && patKind != EpkWildOrVar))
-= exhaustive match scrutKind {
-    EskInfiniteOrOther -> EacRejectNonFiniteScrut,
-    EskTupleFinite -> exhaustive match patKind {
-        EpkWildOrVar -> EacRejectCatchAll,
-        EpkAllWildTuple -> EacRejectCatchAll,
-        EpkExplicit -> EacOk,
-    },
-    EskAdt -> exhaustive match patKind {
-        EpkWildOrVar -> EacRejectCatchAll,
-        EpkAllWildTuple -> EacOk,
-        EpkExplicit -> EacOk,
-    },
-    EskBool -> exhaustive match patKind {
-        EpkWildOrVar -> EacRejectCatchAll,
-        EpkAllWildTuple -> EacOk,
-        EpkExplicit -> EacOk,
-    },
-    EskVoid -> exhaustive match patKind {
-        EpkWildOrVar -> EacRejectCatchAll,
-        EpkAllWildTuple -> EacOk,
-        EpkExplicit -> EacOk,
-    },
-}
-
 def typeHasNonErrorTarget(ty: Type): Bool = match ty {
     TyTuple(es) -> any(es, typeHasNonErrorTarget),
     _ -> !typeContainsError(ty),
-}
-
-def classifyExhaustiveScrut(ctx: InferCtx, ty: Type): ExhaustiveScrutKind =
-    if (typeContainsError(ty)) EskInfiniteOrOther
-    else match ty {
-        TyVoid -> EskVoid,
-        TyCon("Bool") -> EskBool,
-        TyTuple(elemTys) -> match elemTys {
-            Nil -> EskVoid,
-            _ ->
-                if (all(elemTys, (et: Type) -> classifyExhaustiveScrut(ctx, et) != EskInfiniteOrOther))
-                    EskTupleFinite
-                else EskInfiniteOrOther,
-        },
-        _ -> match ctxDecomposeAdtType(ctx, ty) {
-            Some((adtName, _)) -> match ctxGetAdt(ctx, adtName) {
-                Some(_) -> EskAdt,
-                None -> EskInfiniteOrOther,
-            },
-            None -> EskInfiniteOrOther,
-        },
-    }
-
-pub def isAllWildNestedTuplePatList(ps: List Pattern): Bool
-    ensures r -> match ps {
-        Nil -> r,
-        Cons(p, rest) -> r == (isAllWildNestedTuplePat(p) && isAllWildNestedTuplePatList(rest)),
-    }
-= exhaustive match ps {
-    Nil -> true,
-    Cons(p, rest) -> isAllWildNestedTuplePat(p) && isAllWildNestedTuplePatList(rest),
-}
-
-pub def isAllWildNestedTuplePat(p: Pattern): Bool
-    ensures r -> match p {
-        PatWild -> r,
-        PatVar(_, _) -> r,
-        PatLit(_) -> !r,
-        PatCtor(_, _) -> !r,
-        PatStruct(_, _) -> !r,
-        PatTuple(ps) -> match ps {
-            Nil -> !r,
-            Cons(h, t) -> r == (isAllWildNestedTuplePat(h) && isAllWildNestedTuplePatList(t)),
-        },
-    }
-= exhaustive match p {
-    PatWild -> true,
-    PatVar(_, _) -> true,
-    PatLit(_) -> false,
-    PatCtor(_, _) -> false,
-    PatStruct(_, _) -> false,
-    PatTuple(ps) -> exhaustive match ps {
-        Nil -> false,
-        Cons(h, t) -> isAllWildNestedTuplePat(h) && isAllWildNestedTuplePatList(t),
-    },
-}
-
-/// Pure structural classifier for `exhaustive match` arm patterns directly over `ast.Pattern`.
-/// Verified with `sidra verify --bound-adt 4` so misclassifying nested all-wildcard tuples
-/// (e.g. `(_, _)` / `(a, (b, _))`) or dropping a wildcard pattern variant is refuted by Z3.
-pub def classifyExhaustivePat(pat: Pattern): ExhaustivePatKind
-    ensures r -> match pat {
-        PatWild -> r == EpkWildOrVar,
-        PatVar(_, _) -> r == EpkWildOrVar,
-        PatLit(_) -> r == EpkExplicit,
-        PatCtor(_, _) -> r == EpkExplicit,
-        PatStruct(_, _) -> r == EpkExplicit,
-        PatTuple(ps) -> match ps {
-            Nil -> r == EpkExplicit,
-            Cons(h, t) ->
-                if (isAllWildNestedTuplePat(h) && isAllWildNestedTuplePatList(t)) r == EpkAllWildTuple
-                else r == EpkExplicit,
-        },
-    }
-    ensures r -> ((r == EpkAllWildTuple) ==> match pat { PatTuple(Cons(_, _)) -> true, _ -> false })
-    ensures r -> match pat {
-        PatTuple(Cons(PatWild, Cons(PatWild, Nil))) -> r == EpkAllWildTuple,
-        PatTuple(Cons(PatTuple(Cons(PatWild, Nil)), Nil)) -> r == EpkAllWildTuple,
-        PatTuple(Cons(PatCtor(_, _), _)) -> r == EpkExplicit,
-        PatTuple(Cons(PatLit(_), _)) -> r == EpkExplicit,
-        PatTuple(Cons(PatStruct(_, _), _)) -> r == EpkExplicit,
-        _ -> true,
-    }
-= exhaustive match pat {
-    PatWild -> EpkWildOrVar,
-    PatVar(_, _) -> EpkWildOrVar,
-    PatLit(_) -> EpkExplicit,
-    PatCtor(_, _) -> EpkExplicit,
-    PatStruct(_, _) -> EpkExplicit,
-    PatTuple(ps) -> exhaustive match ps {
-        Nil -> EpkExplicit,
-        Cons(h, t) ->
-            if (isAllWildNestedTuplePat(h) && isAllWildNestedTuplePatList(t)) EpkAllWildTuple
-            else EpkExplicit,
-    },
 }
 
 def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = match f.node {
@@ -5473,7 +5422,7 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
         }?;
         checkExhaustivenessInForm(ctx, body)
     },
-    ExMatch(scrut, arms, isStrictExhaustive) -> {
+    ExMatch(scrut, arms) -> {
         checkExhaustivenessInForm(ctx, scrut)?;
         let matrixRev = cell Nil;
         { for a in arms { let a: MatchArm = a; let _ = {
@@ -5486,45 +5435,6 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
         let scrutZ = stripModeType(zonkType(ctx.subst, schemeBody(scrut.ty)));
         if (!typeHasNonErrorTarget(scrutZ)) Ok(())
         else {
-            if (isStrictExhaustive) {
-                let scrutKind = classifyExhaustiveScrut(ctx, scrutZ);
-                if (scrutKind == EskInfiniteOrOther) {
-                    match checkExhaustiveMatchArm(scrutKind, EpkExplicit) {
-                        EacRejectNonFiniteScrut -> Err(typeErrHint(
-                            f.pos,
-                            "`exhaustive match` requires a finite ADT, `Bool`, `Void`, or finite tuple scrutinee; found `" + prettyType(normalizeDiagTypeVars(scrutZ)) + "`",
-                            "use regular `match` for unbounded scalar/polymorphic types, or match directly on a closed ADT"
-                        )),
-                        _ -> Ok(()),
-                    }?
-                } else {
-                    { for a in arms { let a: MatchArm = a; let _ = {
-                        let normPat = normalizeStructPat(ctx, a.pat);
-                        let patKind = classifyExhaustivePat(normPat);
-                        match checkExhaustiveMatchArm(scrutKind, patKind) {
-                            EacOk -> Ok(()),
-                            EacRejectNonFiniteScrut -> Err(typeErrHint(
-                                f.pos,
-                                "`exhaustive match` requires a finite ADT, `Bool`, `Void`, or finite tuple scrutinee; found `" + prettyType(normalizeDiagTypeVars(scrutZ)) + "`",
-                                "use regular `match` for unbounded scalar/polymorphic types, or match directly on a closed ADT"
-                            )),
-                            EacRejectCatchAll -> {
-                                let (patDesc, patSp) = match a.pat {
-                                    PatVar(vn, vsp) -> ("`" + vn + "`", vsp),
-                                    PatWild -> ("`_`", f.pos),
-                                    PatTuple(_) -> ("all-wildcard tuple pattern", f.pos),
-                                    _ -> ("catch-all pattern", f.pos),
-                                };
-                                Err(typeErrHint(
-                                    patSp,
-                                    "Catch-all pattern " + patDesc + " is forbidden in `exhaustive match` on `" + prettyType(normalizeDiagTypeVars(scrutZ)) + "`",
-                                    "explicitly enumerate every constructor arm instead of using a wildcard/variable catch-all"
-                                ))
-                            },
-                        }
-                    }?; }; () }
-                }
-            };
             match findMissingPattern(ctx, listRev(@matrixRev), [scrutZ]) {
                 Some(missing) -> match scrut.node {
                     ExVar(sn) if (strStartsWith(sn, "$pat$")) ->
@@ -5850,7 +5760,7 @@ def collectDirectImpurityAndCalls(
         collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, v, bound, retErrOpt, isImpure, callees);
         collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, Cons(vd.vname, bound), retErrOpt, isImpure, callees)
     },
-    ExMatch(scrut, arms, _) -> {
+    ExMatch(scrut, arms) -> {
         collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, scrut, bound, retErrOpt, isImpure, callees);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
@@ -6441,7 +6351,7 @@ def checkContractExprCtx(
         checkContractExprCtx(env, entryVars, mode, bound, v)?;
         checkContractExprCtx(env, entryVars, mode, Cons(vd.vname, bound), b)
     },
-    ExMatch(scrut, arms, _) -> {
+    ExMatch(scrut, arms) -> {
         checkContractExprCtx(env, entryVars, mode, bound, scrut)?;
         { for a in arms { let a: MatchArm = a; let _ = {
             let ab = patBoundNames(a.pat, bound);
@@ -6709,7 +6619,7 @@ def checkTypeInvImmutableExpr(
         checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, v, bound)?;
         checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, b, Cons(vd.vname, bound))
     },
-    ExMatch(scrut, arms, _) -> {
+    ExMatch(scrut, arms) -> {
         match scrut.node {
             ExVar(vn) if (vn == bindName) -> (),
             _ -> checkTypeInvImmutableExpr(ctx, bindName, mutTopVals, readsMutSet, scrut, bound)?,
@@ -7772,7 +7682,7 @@ def inferCleanUnannSccs(
                     let (infU, _) = inferDefBodyAndEffects(
                         cleanCtx, uEnv, ud,
                         Form { pos: uf.pos, ty: uf.ty, annot: None, node: uf.node },
-                        None, true, mapGet(cleanPh, ud.ident), BfmNone, false, Nil, Nil, () -> Nil, false, inferFormExpected
+                        None, true, mapGet(cleanPh, ud.ident), BfmNone, false, Nil, Nil, () -> Nil, false, inferFormExpected, resolvePendingTriesAfterDef
                     )?;
                     if (@cleanCtx.curEffAllowOnlyParamVars) {
                         match zonkType(cleanCtx.subst, schemeBody(infU.ty)) {
@@ -7941,7 +7851,7 @@ def recheckAnnotatedDefInCleanCtx(
     let dEnv = TypeEnv { locals: Nil, localDepths: Nil, base: envBase };
     let (infD, _) = inferDefBodyAndEffects(
         defCtx, dEnv, d, uf1, Some(abody), true, None,
-        BfmWithOrigin(abody, d.dpos, d.ident), true, gcs, annotVs, () -> Nil, true, inferFormExpected
+        BfmWithOrigin(abody, d.dpos, d.ident), true, gcs, annotVs, () -> Nil, true, inferFormExpected, resolvePendingTriesAfterDef
     )?;
     let (_, _, zAbody, allCsRen) = finalizeAnnotatedDef(
         defCtx, abody, annotVs, gcs, listRev(@defCtx.wanted), isOmittedHof,
@@ -9674,9 +9584,7 @@ def recordTryFromConceptCallers(
     recordConceptCaller("$builtin.TryFrom", caller, seenConcept, conceptCallers);
     recordConceptCaller("TryFrom", caller, seenConcept, conceptCallers);
     recordConceptCaller("std.convert.From", caller, seenConcept, conceptCallers);
-    recordConceptCaller("From", caller, seenConcept, conceptCallers);
-    recordConceptCaller("std.eff.Reflect", caller, seenConcept, conceptCallers);
-    recordConceptCaller("Reflect", caller, seenConcept, conceptCallers)
+    recordConceptCaller("From", caller, seenConcept, conceptCallers)
 }
 
 def collectFormTopRefs(
@@ -9692,10 +9600,6 @@ def collectFormTopRefs(
 ): Void =
     walkFormScoped(f, bound, mkScopeOpts(false, true, CwBodyOnly), (node, bnd) -> match node.node {
         ExVar(nm) -> {
-            if (nm == "$gs$reify") {
-                recordConceptCaller("std.eff.Reify", caller, seenConcept, conceptCallers);
-                recordConceptCaller("Reify", caller, seenConcept, conceptCallers)
-            };
             if (!boundMapIsBound(bnd, nm)) {
                 if (nm != caller && mapContains(allTopSet, nm) && !mapContains(seenRef, nm)) {
                     mapInsert(seenRef, nm, true);
@@ -11927,7 +11831,7 @@ def parInferOneDef(
     };
     let bodyRes = inferDefBodyAndEffects(
         wCtx, env0, d, unannotatedForm, annotBodyOpt, true, None,
-        flowMode, true, givenCs, userAnnotVs, () -> Nil, true, inferFormExpected
+        flowMode, true, givenCs, userAnnotVs, () -> Nil, true, inferFormExpected, resolvePendingTriesAfterDef
     );
     let res = match bodyRes {
         Err(e) -> makeParErr(e),
@@ -14411,7 +14315,7 @@ def inferProgramPass6And7(
                     let seqInfRes = (() -> {
                         let (inf0, hadDeferredEff) = inferDefBodyAndEffects(
                             ctx, env0, d, unannotatedForm, annotBodyOpt, true, mapGet(placeholders, d.ident),
-                            flowMode, true, givenCs, userAnnotVs, collectActivePhTys, true, inferFormExpected
+                            flowMode, true, givenCs, userAnnotVs, collectActivePhTys, true, inferFormExpected, resolvePendingTriesAfterDef
                         )?;
                         if (hadDeferredEff) {
                             mapInsert(effFwdRecheckDefs, d.ident, true)
@@ -14523,6 +14427,7 @@ def inferProgramPass6And7(
                                 ctx.wanted <- Nil;
                                 ctx.pendingFields <- Nil;
                                 ctx.pendingNumLits <- Nil;
+                                ctx.pendingTries <- Nil;
                                 allRigChecksRev <- savedRigChecks;
                                 deferredTopWanted <- savedDeferredTopWanted;
                                 deferredTopTailRev <- savedDeferredTopTailRev;
@@ -15551,7 +15456,7 @@ def validateConceptDefaultMethodsWithCache(ctx: InferCtx, baseMap: Map String Sc
                                     let mRes = (() -> {
                                         let (inf0, _) = inferDefBodyAndEffects(
                                             ctx, env0, d, renBody, Some(abody), false, None,
-                                            BfmPlain(abody, renBody.pos), true, givenCs, userAnnotVs, () -> Nil, false, inferFormExpected
+                                            BfmPlain(abody, renBody.pos), true, givenCs, userAnnotVs, () -> Nil, false, inferFormExpected, resolvePendingTriesAfterDef
                                         )?;
                                         let _ = finalizeAnnotatedDef(
                                             ctx, abody, userAnnotVs, givenCs, listRev(@ctx.wanted), false,
@@ -15567,6 +15472,7 @@ def validateConceptDefaultMethodsWithCache(ctx: InferCtx, baseMap: Map String Sc
                                     ctx.wanted <- Nil;
                                     ctx.pendingFields <- Nil;
                                     ctx.pendingNumLits <- Nil;
+                                    ctx.pendingTries <- Nil;
                                     match mRes {
                                         Ok(zf) -> outRev <- Cons(Def {
                                             ident: d.ident + "$" + md.mname + "$default",

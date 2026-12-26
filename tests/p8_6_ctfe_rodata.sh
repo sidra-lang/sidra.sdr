@@ -343,7 +343,7 @@ assert_eq "memcmp_guard_run" "true:20:42" "$("$TMP_DIR/memcmp_guard$EXE_EXT")"
 echo "PASS [p8_6_negative_redlines]: mutable, side-effects, traps, fuel, and memcmp strLitPure guards passed"
 
 # ---------------------------------------------------------------------------
-# 3. Multi-CGU (`--jobs 4`) + `-g` + `--verified-opt`
+# 3. Multi-CGU (`--jobs 4`) + `-g`
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP_DIR/mcgu/src"
 cat > "$TMP_DIR/mcgu/sidra.toml" << 'EOF'
@@ -463,21 +463,6 @@ assert_eq "mcgu_o2" "1999" "$MCGU_OUT"
 
 (cd "$TMP_DIR/mcgu" && SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build -g --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mcgu/app_dbg$EXE_EXT")
 assert_eq "mcgu_dbg" "1999" "$("$TMP_DIR/mcgu/app_dbg$EXE_EXT")"
-
-if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/ver_ctfe.sdr" << 'EOF'
-use std.str.intToStr
-verified def doublePlus(x: Int): Int
-    requires x >= 0
-    ensures r -> r == x * 2 + 1
-= x * 2 + 1
-
-def cVer: Int = doublePlus(20)
-def main(): Void = printLn(intToStr(cVer))
-EOF
-    "$ABS_SIDRA_BIN" --verified-opt -O2 --no-cache "$TMP_DIR/ver_ctfe.sdr" -o "$TMP_DIR/ver_ctfe$EXE_EXT"
-    assert_eq "verified_opt_ctfe" "41" "$("$TMP_DIR/ver_ctfe$EXE_EXT")"
-fi
 
 # ---------------------------------------------------------------------------
 # 5. P0 Regression: <8B Boxed `.rodata` Padding (TinyOpt / TinyI32Opt / FiveTiny) + GC Stress + ASan

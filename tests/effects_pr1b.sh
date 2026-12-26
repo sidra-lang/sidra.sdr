@@ -357,7 +357,16 @@ use std.str.intToStr
 effect Clock { def nowMs(): Int }
 def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> { let _ = resume(1); resume(2) } }))
 EOF
-run_native_and_check "t04e_l3_implicit_multishot_native" "$TMP_DIR/t04e_l3_double_resume.sdr" "2"
+set +e
+dbl_err="$("$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04e_l3_double_resume.sdr" -o "$TMP_DIR/t04e_bin$EXE_EXT" 2>&1)"
+dbl_rc=$?
+set -e
+if [ "$dbl_rc" -eq 0 ] || ! printf '%s\n' "$dbl_err" | grep -q "multi-shot effect continuations are not supported"; then
+    echo "FAIL [t04e_l3_implicit_multishot_rejected]: expected compile-time rejection, rc=$dbl_rc out=$dbl_err" >&2
+    exit 1
+fi
+echo "PASS [t04e_l3_implicit_multishot_rejected]"
+PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t04e2_l3_oneshot_double_resume.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }

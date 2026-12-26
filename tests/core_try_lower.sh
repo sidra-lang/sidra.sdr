@@ -3,8 +3,7 @@
 # Covers:
 # 1. Effect operation guard boundaries (direct `?` rejected; ordinary guard + nested lambda `?` accepted).
 # 2. Rule 1 `?` across `ExHandle` / Tier B `boundary` rejected with 1D diagnostic guiding to
-#    Direct-Style `/ Fail E` / `/ Missing` + `reify { ... }`; Rule 1 `?` outside `ExHandle` and
-#    Direct-Style Rule 2 `?` across `ExHandle` (including L1/L2/L3 + `defer` + `From`) pass all backends.
+#    Direct-Style `/ Fail E` / `/ Missing`; Rule 1 `?` outside `ExHandle` passes all backends.
 # 3. Linear O(n) consecutive refutable `?`-guard lowering (ordinary 8-arm, `for`+`break` 8-arm,
 #    `for`+`continue` 8-arm, pattern-binding 8-arm: exact Core match & `g` reference counts).
 # 4. Typed `ExTry` semantics: multi-hop type aliases, `std.convert.From`, `ExFor.annot` preservation,
@@ -155,7 +154,7 @@ assert_reject_try_barrier() {
         assert_contains "${name}_${mode}_kind" "error[control-flow]" "$out"
         assert_contains "${name}_${mode}_msg" "$needle" "$out"
         assert_contains "${name}_${mode}_hint" "hint:" "$out"
-        assert_contains "${name}_${mode}_reify" "reify { ... }" "$out"
+        assert_contains "${name}_${mode}_ds" "Direct-Style '/ Fail E' or '/ Missing'" "$out"
         if [ -n "$loc" ]; then
             assert_contains "${name}_${mode}_loc" "$loc" "$out"
         fi
@@ -176,7 +175,7 @@ def main(): Void = ()
 EOF
 assert_reject_check_and_build "t1a_eff_guard_try" "$TMP_DIR/t1a_eff_guard_try.sdr" "operation guard"
 
-# 1b. Direct-Style `reify { ... }` equivalent of guarded handler + defer + outer Fail,
+# 1b. Guarded handler + defer + outer Fail + Option `?` before handler,
 #     plus nested lambda `?` inside an operation guard (no outer `?` crossing `ExHandle`)
 cat > "$TMP_DIR/t1b_eff_guard_reify_and_nested_lam_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -184,15 +183,19 @@ effect Ask { def ask(v: Int): Int }
 effect Fail { def fail(msg: String): Never }
 
 def runMixedInner(flag: Bool, doFail: Bool, x: Option Int, log: Cell Int): Option Int / Fail =
-    reify {
-        match {
+    match x {
+        None -> {
+            log <- @log + 1;
+            None
+        },
+        Some(xv) -> Some(match {
             defer { log <- @log + 1 };
-            Ask.ask(10) + x?
+            Ask.ask(10) + xv
         } {
             v -> v,
             effect Ask.ask(v) if (if (doFail) Fail.fail("stop") else flag) -> @log * 10 + v,
             effect Ask.ask(_), k -> resumeWith(k, 2),
-        }
+        }),
     }
 
 def runMixed(flag: Bool, doFail: Bool, x: Option Int): String = {
@@ -243,7 +246,7 @@ def run(x: Option Int): Option Int = {
 def main(): Void = ()
 EOF
 assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_msg" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "cannot propagate across a 'match ... effect' handler"
-assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_hint" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "reify { ... }"
+assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_hint" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
 
 # 2b. Negative: Rule 1 `?` crossing non-tail `ExHandle` (Result) rejected across all 4 modes
 cat > "$TMP_DIR/t2b_rule1_nontail_handle_res.sdr" << 'EOF'
@@ -311,7 +314,7 @@ def run(xs: List Int, x: Option Int): Option Int = {
 def main(): Void = ()
 EOF
 assert_reject_check_and_build "t2f_rule1_tier_b_boundary_msg" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "closure-capturing 'boundary'"
-assert_reject_check_and_build "t2f_rule1_tier_b_boundary_hint" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "reify { ... }"
+assert_reject_check_and_build "t2f_rule1_tier_b_boundary_hint" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
 
 # 2g. Order-independence invariant: swapped effect arm order rejects identically
 cat > "$TMP_DIR/t2g_order_indep_a.sdr" << 'EOF'
@@ -451,112 +454,10 @@ def main(): Void = ()
 EOF
 assert_reject_try_barrier "t2g2_after_exit_nested_lam" "$TMP_DIR/t2g2_after_exit_nested_lam.sdr" "cannot propagate across a 'match ... effect' handler" ":4:50:"
 
-# 2h. Positive: Direct-Style `reify { ... }` (`Missing` & `Fail E` + `From`) crossing `ExHandle`
-#     with implicit `resume`, non-tail `resume`, explicit `, k`, `resumeWith`/`discontinue`/`tryDiscontinue`
-#     aliases, continuation joins, closure-captured `resume`, and LIFO `defer` across all 4 backends
-cat > "$TMP_DIR/t2h_reify_crossing_handle_pos.sdr" << 'EOF'
-use std.str.intToStr
-use std.eff.{Fail, Missing}
-
-effect Step { def get(): Int }
-
-data LowE(Int)
-data HighE(Int)
-instance From LowE HighE {
-    def from(e: LowE): HighE = match e { LowE(n) -> HighE(n + 100) }
-}
-
-def runImp(x: Option Int): Option Int = reify {
-    match { let a = Step.get(); a + x? } {
-        v -> v,
-        effect Step.get() -> {
-            let v = resume(10);
-            v + 1
-        },
-    }
-}
-
-def runExpAlias(x: Option Int): Option Int = reify {
-    let n = match { let a = Step.get(); a + x? } {
-        v -> v,
-        effect Step.get(), k -> {
-            let saved = k;
-            let f = resumeWith;
-            f(saved, 20)
-        },
-    };
-    n + 1
-}
-
-def runDiscAliases(useTry: Bool, x: Option Int): Option Int = reify {
-    let log = cell 0;
-    match {
-        defer { log <- @log + 1 };
-        let a = Step.get();
-        a + x?
-    } {
-        v -> v,
-        effect Step.get(), k -> {
-            if (useTry) {
-                let td = tryDiscontinue;
-                let _ = td(k);
-                100 + @log
-            } else {
-                let d = discontinue;
-                d(k);
-                200 + @log
-            }
-        },
-    }
-}
-
-def runJoinAndClosure(pick: Bool, x: Option Int): Option Int = reify {
-    match Step.get() + x? {
-        v -> v,
-        effect Step.get() -> {
-            let g = if (pick) resume else ((y: Int) -> y + 10);
-            let th = () -> g(60);
-            th()
-        },
-    }
-}
-
-def runResultFrom(x: Result Int LowE): Result Int HighE = reify {
-    let log = cell 0;
-    let n = match {
-        defer { log <- @log + 1 };
-        Step.get() + x?
-    } {
-        v -> v,
-        effect Step.get() -> resume(30),
-    };
-    n + @log
-}
-
-def directStyleFail(x: Result Int HighE): Int / Fail HighE =
-    match Step.get() + x? {
-        v -> v,
-        effect Step.get() -> resume(40),
-    }
-
-def fmtOpt(o: Option Int): String = match o { Some(v) -> intToStr(v), None -> "N" }
-def fmtRes(r: Result Int HighE): String = match r { Ok(v) -> "O:" + intToStr(v), Err(HighE(e)) -> "E:" + intToStr(e) }
-
-def main(): Void = {
-    let out =
-        fmtOpt(runImp(Some(5))) + "," + fmtOpt(runImp(None)) + "|"
-        + fmtOpt(runExpAlias(Some(5))) + "," + fmtOpt(runExpAlias(None)) + "|"
-        + fmtOpt(runDiscAliases(true, Some(5))) + "," + fmtOpt(runDiscAliases(false, Some(5))) + "|"
-        + fmtOpt(runJoinAndClosure(true, Some(6))) + "," + fmtOpt(runJoinAndClosure(false, Some(6))) + "," + fmtOpt(runJoinAndClosure(true, None)) + "|"
-        + fmtRes(runResultFrom(Ok(5))) + "," + fmtRes(runResultFrom(Err(LowE(7)))) + "|"
-        + fmtRes(reify { directStyleFail(Ok(2)) }) + "," + fmtRes(reify { directStyleFail(Err(HighE(109))) });
-    printLn(out)
-}
-EOF
-run_all_backends "t2h_reify_crossing_handle_pos" "$TMP_DIR/t2h_reify_crossing_handle_pos.sdr" "16,N|26,N|101,201|66,70,N|O:36,E:107|O:42,E:109"
+# 2h. (Removed `reify { ... }` crossing `ExHandle` in Wave C1a)
 
 # 2i. Positive: Rule 1 `?` BEFORE/AFTER `ExHandle`, nested lambda `?` inside `ExHandle`,
-#     and active effect row preservation across `.try_join` + `reify`
+#     and active effect row preservation across `.try_join`
 cat > "$TMP_DIR/t2i_rule1_around_handle_and_effect_row.sdr" << 'EOF'
 use std.str.intToStr
 effect Ask { def ask(): Int }
@@ -587,17 +488,6 @@ def testMatch(x: Option Int, take: Bool): Option Int / Ask = {
     Some(Ask.ask())
 }
 
-def testScrutReify(x: Option Int, take: Bool): Option Int =
-    reify {
-        match {
-            if (take) { let _ = x?; () } else ();
-            Ask.ask()
-        } {
-            v -> v,
-            effect Ask.ask() -> resume(42),
-        }
-    }
-
 def runWithAsk(f: () -> Option Int / Ask): Option Int =
     match f() {
         v -> v,
@@ -610,11 +500,10 @@ def main(): Void = {
     let r = fmtOpt(aroundHandle(Some(1), Some(2))) + "," + fmtOpt(aroundHandle(None, Some(2))) + "," + fmtOpt(aroundHandle(Some(1), None));
     let a = fmtOpt(runWithAsk(() -> testIf(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, true))) + "," + fmtOpt(runWithAsk(() -> testIf(None, false)));
     let b = fmtOpt(runWithAsk(() -> testMatch(Some(1), true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, true))) + "," + fmtOpt(runWithAsk(() -> testMatch(None, false)));
-    let c = fmtOpt(testScrutReify(Some(1), true)) + "," + fmtOpt(testScrutReify(None, true)) + "," + fmtOpt(testScrutReify(None, false));
-    printLn(r + "|" + a + "|" + b + "|" + c)
+    printLn(r + "|" + a + "|" + b)
 }
 EOF
-run_all_backends "t2i_rule1_around_handle_and_effect_row" "$TMP_DIR/t2i_rule1_around_handle_and_effect_row.sdr" "18,N,N|42,N,42|42,N,42|42,N,42"
+run_all_backends "t2i_rule1_around_handle_and_effect_row" "$TMP_DIR/t2i_rule1_around_handle_and_effect_row.sdr" "18,N,N|42,N,42|42,N,42"
 
 # 2j. Plain ExHandle controls: shadowed `resumeWith`, recursive local `resumeWith`, and `assert` erasure
 cat > "$TMP_DIR/t2j_plain_handle_controls.sdr" << 'EOF'
@@ -1115,11 +1004,6 @@ def updBoundary(log: Cell String, doExit: Bool): Int = boundary done {
     r.a + r.b
 }
 
-def updReify(log: Cell String, x: Result Int String): Result Int String = reify {
-    let r = Rec { ..mkBase(log), a: mkFieldRes(log, x)? };
-    r.a + r.b
-}
-
 def main(): Void = {
     let l1 = cell "";
     let o1 = updOpt(l1, Some(3));
@@ -1149,11 +1033,6 @@ def main(): Void = {
     l5 <- @l5 + "|";
     let b2 = updBoundary(l5, true);
 
-    let l6 = cell "";
-    let f1 = updReify(l6, Ok(3));
-    l6 <- @l6 + "|";
-    let f2 = updReify(l6, Err("e"));
-
     printLn(
         @l1 + ":" + show(o1) + "," + show(o2)
         + "/" + @l2 + ":" + show(r1) + "," + show(r2)
@@ -1161,11 +1040,10 @@ def main(): Void = {
         + "/" + @l4
         + "/" + show(ca) + "," + show(cb)
         + "/" + @l5 + ":" + intToStr(b1) + "," + intToStr(b2)
-        + "/" + @l6 + ":" + show(f1) + "," + show(f2)
     )
 }
 EOF
-T4G_EXP="BF|BF:Some(5),None/BF|BF:Ok(5),Err(bad)/BF|BF/BF|BF/Some(2),None/BF|BF:5,99/BF|BF:Ok(5),Err(e)"
+T4G_EXP="BF|BF:Some(5),None/BF|BF:Ok(5),Err(bad)/BF|BF/BF|BF/Some(2),None/BF|BF:5,99"
 run_all_backends "t4g_struct_update_eval_order" "$TMP_DIR/t4g_struct_update_eval_order.sdr" "$T4G_EXP"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --no-project --target js -O0 "$TMP_DIR/t4g_struct_update_eval_order.sdr" -o "$TMP_DIR/t4g_js_o0.mjs"
