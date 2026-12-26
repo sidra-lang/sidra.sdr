@@ -1908,6 +1908,62 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "    PatTuple(_) -> false,",
                 ["--bound-adt", "3", "--fn", "patBindsTarget"],
             ),
+            (
+                "nextVacuityDepth_jump_to_max",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+                "  else maxDepth",
+                ["--fn", "nextVacuityDepth"],
+            ),
+            (
+                "nextVacuityDepth_drop_overflow_guard",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+                "  else curDepth * 2",
+                ["--fn", "nextVacuityDepth"],
+            ),
+            (
+                "vacPlanEnqueue_drop_dup_guard",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "= if (alreadySeenIdx) (VeaDuplicate, seen, cached, pending)",
+                "= if (alreadySeenIdx) (VeaCacheHit, seen, cached, pending)",
+                ["--fn", "vacPlanEnqueue"],
+            ),
+            (
+                "vacPlanEnqueue_cache_increments_pending",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending)",
+                "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending + 1)",
+                ["--fn", "vacPlanEnqueue"],
+            ),
+            (
+                "vacClassifyOutcome_publish_on_cached",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (isCachedUnsat) (VaoVacCached, false, false)",
+                "  else if (isCachedUnsat) (VaoVacCached, true, false)",
+                ["--fn", "vacClassifyOutcome"],
+            ),
+            (
+                "vacClassifyOutcome_drop_err_precedence",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "= if (hasErr) (VaoError, false, true)\n  else if (isCachedUnsat) (VaoVacCached, false, false)",
+                "= if (isCachedUnsat) (VaoVacCached, false, false)\n  else if (hasErr) (VaoError, false, true)",
+                ["--fn", "vacClassifyOutcome"],
+            ),
+            (
+                "vacDecideNextStep_drop_unk_retry",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount + unkCount, nextVacuityDepth(executedDepth, escalateSteps))",
+                "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount, nextVacuityDepth(executedDepth, escalateSteps))",
+                ["--fn", "vacDecideNextStep"],
+            ),
+            (
+                "vacDecideNextStep_stale_checked_bound",
+                repo_root / "src" / "verify" / "protocol.sdr",
+                "  else if (vacCount > 0) (VsdFoundVacuous, 0, executedDepth)",
+                "  else if (vacCount > 0) (VsdFoundVacuous, 0, 1)",
+                ["--fn", "vacDecideNextStep"],
+            ),
         ]
         for mname, mpath, old_s, new_s, mflags in w2a_mutants:
             msrc = mpath.read_text(encoding="utf-8")
@@ -9932,11 +9988,89 @@ def main(): Void = ()
         assert rd_bmc.returncode == 1 and dd_bmc["ok"] is False, dd_bmc
         assert dd_bmc["vacuity_checked"] is True and dd_bmc["vacuous_actions"] == ["dead"], dd_bmc
         assert dd_bmc["obligations"][0]["reason"] == "vacuous_action", dd_bmc
+        assert "within 4 step(s)" in dd_bmc["obligations"][0]["message"], dd_bmc
 
         rd_ind, dd_ind = verify_proto("vac_dead_ind", dead_src, ["--induction"])
         assert rd_ind.returncode == 1 and dd_ind["ok"] is False, dd_ind
         assert dd_ind["vacuity_checked"] is True and dd_ind["vacuous_actions"] == ["dead"], dd_ind
         assert dd_ind["obligations"][0]["reason"] == "vacuous_action", dd_ind
+        assert "within 6 step(s)" in dd_ind["obligations"][0]["message"], dd_ind
+
+        # Regression: an action returning `unknown` at depth 1 must NOT be dropped on escalation
+        # and the final report must reflect both the action name and the actual escalated bound (6).
+        if os.name == "posix":
+            unk_wrapper = tmp / "z3_unk_depth1"
+            unk_wrapper.write_text(
+                f"""#!/bin/sh
+out=$({json.dumps(z3_bin)} "$@")
+rc=$?
+smt_file=""
+for a in "$@"; do smt_file="$a"; done
+if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file" && ! grep -q "v_proto_act_1" "$smt_file"; then
+    printf '%s\\n' "$out" | awk '
+        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
+        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
+        {{ print }}
+    '
+else
+    printf '%s\\n' "$out"
+fi
+exit $rc
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            unk_wrapper.chmod(0o755)
+            p_unk = tmp / "vac_dead_unk_retry.sdr"
+            p_unk.write_text(dead_src, encoding="utf-8", newline="\n")
+            ru_retry = run([
+                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
+                "--json", "--solver", str(unk_wrapper), str(p_unk),
+            ])
+            assert ru_retry.returncode == 1, (ru_retry.stdout, ru_retry.stderr)
+            du_retry = json.loads(ru_retry.stdout)
+            assert du_retry["ok"] is False and du_retry["vacuity_checked"] is True, du_retry
+            assert du_retry["vacuous_actions"] == ["dead"], du_retry
+            assert du_retry["obligations"][0]["reason"] == "vacuous_action", du_retry
+            assert "within 6 step(s)" in du_retry["obligations"][0]["message"], du_retry
+
+            # If a depth-1 `unknown` persists at the final bound while no action is `unsat`,
+            # the report must preserve `vacuity_check_unknown` (never falsely pass).
+            unk_all_wrapper = tmp / "z3_unk_all_vac"
+            unk_all_wrapper.write_text(
+                f"""#!/bin/sh
+out=$({json.dumps(z3_bin)} "$@")
+rc=$?
+smt_file=""
+for a in "$@"; do smt_file="$a"; done
+if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file"; then
+    printf '%s\\n' "$out" | awk '
+        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
+        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
+        {{ print }}
+    '
+elif [ -f "$smt_file" ] && grep -q "v_proto_init_err_0" "$smt_file" && grep -q "v_proto_act_1" "$smt_file"; then
+    printf 'unknown\\n'
+else
+    printf '%s\\n' "$out"
+fi
+exit $rc
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            unk_all_wrapper.chmod(0o755)
+            p_unk_all = tmp / "vac_dead_unk_persist.sdr"
+            p_unk_all.write_text(dead_src, encoding="utf-8", newline="\n")
+            ru_persist = run([
+                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
+                "--json", "--solver", str(unk_all_wrapper), str(p_unk_all),
+            ])
+            assert ru_persist.returncode == 1, (ru_persist.stdout, ru_persist.stderr)
+            du_persist = json.loads(ru_persist.stdout)
+            assert du_persist["ok"] is False and du_persist["vacuity_checked"] is True, du_persist
+            assert du_persist["obligations"][0]["reason"] == "vacuity_check_unknown", du_persist
+            assert "dead" in du_persist["obligations"][0]["message"], du_persist
 
         # `--no-vacuity` allows intentionally disabled action
         rd_nv, dd_nv = verify_proto("vac_dead_novac", dead_src, ["--induction", "--no-vacuity"])
@@ -9959,6 +10093,7 @@ def main(): Void = ()
         ru, du = verify_proto("vac_unreach", unreach_src, ["--steps", "4"])
         assert ru.returncode == 1 and du["vacuous_actions"] == ["never"], du
         assert du["obligations"][0]["reason"] == "vacuous_action", du
+        assert "within 4 step(s)" in du["obligations"][0]["message"], du
 
         # --- 3c. Round 1 Nit: declaration-order independence for vacuity ---
         dead_swapped = """
