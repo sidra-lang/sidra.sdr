@@ -1,0 +1,359 @@
+// Pure Perceus RC Wave R2 Zero-Leak & Algebraic Effects (L1/L2/L3 + Abandoned `k`) Test
+//
+// Proves deterministic zero-leak reclamation (`gcHeapLiveBytes()` delta == 0 AND
+// `gcExternalLiveBytes()` delta == 0) across:
+//   1. ADTs, closures, HOFs, `String` (including `"" + s` single-part concat), `Bytes` (`ForeignPtr`),
+//      `Vec`, `Map`, `InlineCellAdt`, `joinrec`/`while`, and heap closure capturing stack closure.
+//   2. L1 tail-resumptive effects with heap allocations.
+//   3. L2 abort effects (`$EffAbort(pid >= 0)`) running LIFO user `defer` + dropping all RC locals.
+//   4. L3 one-shot `resumeWith` with live heap RC objects across suspension + nested L3 O(1)-stack loop.
+//   5. L3 explicit `discontinue(k)` (`$EffAbort(-1)`) running user `defer` + dropping all stack-frame RC locals.
+//   6. L3 abandoned `k` (`$EffAbort(-2)` drop-only unwind) SKIPPING user `defer` while deterministically
+//      dropping every heap `String`/`List`/`Bytes` (`ForeignPtr`) on suspended stack frames with 0 leak.
+
+use std.str.{intToStr, strJoin}
+use std.list.{listMap, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapLen}
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesPushStr, bytesToString, bytesLen}
+use std.option.{Option, Some, None}
+use sys.gc.{heapLiveBytes, externalLiveBytes, trim}
+
+data InlineFrame {
+    depth: Int,
+    label: String,
+    items: Cell (List String),
+}
+
+// Non-regular polymorphic recursion regression guard (must classify in O(|ADTs|), never diverge)
+data Nest a {
+    NestLeaf(a),
+    NestStep(Nest (List a)),
+}
+
+effect State s {
+    def get(): s,
+    def put(v: s): Void,
+}
+
+effect Fail {
+    def fail(msg: String): Never,
+}
+
+effect Yield a {
+    def yield(v: a): Int,
+}
+
+effect Tick {
+    def tick(): Void,
+}
+
+def assertZeroDelta(tag: String, baseHeap: Int, baseExt: Int): Void = {
+    let curHeap = heapLiveBytes();
+    let curExt = externalLiveBytes();
+    if (curHeap != baseHeap || curExt != baseExt) {
+        panic(
+            "RC leak in [" + tag + "]: heap delta=" + intToStr(curHeap - baseHeap)
+            + " (base=" + intToStr(baseHeap) + ", cur=" + intToStr(curHeap) + ")"
+            + ", ext delta=" + intToStr(curExt - baseExt)
+            + " (base=" + intToStr(baseExt) + ", cur=" + intToStr(curExt) + ")"
+        )
+    }
+}
+
+def testCoreRcWork(iter: Int): Int = {
+    let s1 = "item-" + intToStr(iter);
+    let s2 = ("" + s1) + "";
+    let b = bytesZeroed(1024);
+    bytesPushStr(b, "p:" + s2 + ":" + intToStr(iter));
+    let bs = bytesToString(b);
+
+    let nest: Nest String = NestStep(NestLeaf([s1, s2]));
+    let nestLen = match nest {
+        NestLeaf(x) -> strLen(x),
+        NestStep(NestLeaf(xs)) -> listLen(xs),
+        NestStep(NestStep(_)) -> 0,
+    };
+
+    let f = InlineFrame { depth: iter, label: s2, items: cell Nil };
+    f.items <- Cons(bs, @f.items);
+    let xs = listMap(@f.items, x -> x + "!");
+
+    let v: Vec String = vecNew();
+    vecPush(v, s1);
+    vecPush(v, s2);
+
+    let m: Map String Int = mapNew();
+    mapInsert(m, s1, bytesLen(b));
+    let got = match mapGet(m, s1) { Some(n) -> n, None -> 0 };
+
+    // Heap closure capturing a stack-allocated closure
+    let localPred = (k: Int) -> k == iter;
+    let escaped: Cell (Int -> Bool) = cell (x -> localPred(x) && strLen(s1) > 0);
+    let ok = (@escaped)(iter);
+
+    listLen(xs) + vecLen(v) + mapLen(m) + got + nestLen + (if (ok) 1 else 0)
+}
+
+def testL1Effects(iter: Int): Int = {
+    let st = cell ("s:" + intToStr(iter));
+    let res = match {
+        let a = State.get();
+        let b = bytesZeroed(512);
+        bytesPushStr(b, a);
+        State.put(a + "|" + intToStr(bytesLen(b)));
+        strLen(State.get())
+    } {
+        effect State.get() -> resume(@st),
+        effect State.put(v) -> { st <- v; resume(()) },
+    };
+    res + strLen(@st)
+}
+
+def testL2Abort(iter: Int, deferCount: Cell Int): Int = {
+    let res = match {
+        let s = "l2-live-" + intToStr(iter);
+        let b = bytesZeroed(2048);
+        bytesPushStr(b, s);
+        let xs = [s, bytesToString(b)];
+        defer {
+            deferCount <- @deferCount + 1;
+            let _ = listLen(xs);
+            ()
+        };
+        let inner = match {
+            let s2 = "l2-inner-" + intToStr(iter);
+            let b2 = bytesZeroed(1024);
+            bytesPushStr(b2, s2);
+            defer { deferCount <- @deferCount + 10 };
+            Fail.fail("boom:" + s2 + ":" + intToStr(bytesLen(b2)))
+        } {
+            v -> v,
+        };
+        inner + listLen(xs)
+    } {
+        v -> v,
+        effect Fail.fail(msg) -> strLen(msg),
+    };
+    res
+}
+
+def testL3ResumeAndNested(iter: Int): Int = {
+    let acc = cell 0;
+    let r1 = match {
+        let s = "l3-live-" + intToStr(iter);
+        let b = bytesZeroed(2048);
+        bytesPushStr(b, s);
+        let xs = [s, "k:" + intToStr(iter)];
+        let y1 = Yield.yield(s + ":" + intToStr(bytesLen(b)));
+        let y2 = Yield.yield(strJoin(xs, ","));
+        y1 + y2 + strLen(s) + bytesLen(b)
+    } {
+        v -> v,
+        effect Yield.yield(msg), k -> {
+            acc <- @acc + strLen(msg);
+            resumeWith(k, strLen(msg))
+        },
+    };
+
+    // Nested L3 500-yield loop on 64 KB inner fiber stack (verifies O(1) stack + 0 leak)
+    let n = cell 0;
+    let r2 = match (match {
+        while (@n < 500) {
+            let _ = Yield.yield("tick");
+            Tick.tick();
+            n <- @n + 1
+        };
+        @n
+    } {
+        v -> v,
+        effect Yield.yield(_), k -> resumeWith(k, 1),
+    }) {
+        v -> v,
+        effect Tick.tick(), k -> resumeWith(k, ()),
+    };
+    r1 + @acc + r2
+}
+
+def testL3Discontinue(iter: Int, deferCount: Cell Int): Int =
+    match {
+        let s = "l3-disc-" + intToStr(iter);
+        let b = bytesZeroed(4096);
+        bytesPushStr(b, s);
+        let xs = [s, "extra-" + intToStr(iter)];
+        defer { deferCount <- @deferCount + 1 };
+        let y = Yield.yield(s);
+        y + bytesLen(b) + listLen(xs)
+    } {
+        v -> v,
+        effect Yield.yield(msg), k -> {
+            discontinue(k);
+            strLen(msg)
+        },
+    }
+
+def testL3LocalUnusedK(iter: Int, userDeferCount: Cell Int): Int =
+    match {
+        let s = "l3-unused-" + intToStr(iter);
+        let b = bytesZeroed(4096);
+        bytesPushStr(b, s);
+        let xs = [s, "local-" + intToStr(iter), bytesToString(b)];
+        defer {
+            // Lexically unused local `_k` auto-calls `tryDiscontinue`, running user `defer`
+            userDeferCount <- @userDeferCount + 1
+        };
+        let y = Yield.yield(s);
+        y + bytesLen(b) + listLen(xs)
+    } {
+        v -> v,
+        effect Yield.yield(msg), _k -> strLen(msg),
+    }
+
+def testL3AbandonedDropOnly(iter: Int, userDeferCount: Cell Int): Int = {
+    // Escaped `Resume` stored into `saved` bypasses lexical auto-`tryDiscontinue`;
+    // overwriting `saved <- None` drops `SdrEffCont` at `rc == 0` while `SUSPENDED`,
+    // triggering `$EffAbort(-2)` drop-only unwind (skips user `defer`, drops all RC locals + stack seg).
+    let saved: Cell (Option (Resume Int Int {})) = cell None;
+    let r = match {
+        let s = "l3-abandoned-" + intToStr(iter);
+        let b = bytesZeroed(4096);
+        bytesPushStr(b, s);
+        let xs = [s, "payload-" + intToStr(iter), bytesToString(b)];
+        defer {
+            // MUST BE SKIPPED when escaped `k` is abandoned (`$EffAbort(-2)` drop-only unwind)!
+            userDeferCount <- @userDeferCount + 1
+        };
+        let y = Yield.yield(s);
+        y + bytesLen(b) + listLen(xs)
+    } {
+        v -> v,
+        effect Yield.yield(msg), k -> {
+            saved <- Some(k);
+            strLen(msg)
+        },
+    };
+    saved <- None;
+    r
+}
+
+def main(): Void = {
+    // Warm up one-time runtime/allocator init before taking zero-delta baseline
+    let warmDef = cell 0;
+    let _ = testCoreRcWork(0);
+    let _ = testL1Effects(0);
+    let _ = testL2Abort(0, warmDef);
+    let _ = testL3ResumeAndNested(0);
+    let _ = testL3Discontinue(0, warmDef);
+    let _ = testL3LocalUnusedK(0, warmDef);
+    let _ = testL3AbandonedDropOnly(0, warmDef);
+    trim();
+
+    // Pre-allocate all long-lived test cells before taking zero-delta baselines
+    // (in `--dev` mode local `Cell`s are heap-allocated without stack promotion,
+    // and stay live until the final summary `printLn`).
+    let l2Def = cell 0;
+    let l3DiscDef = cell 0;
+    let l3UnusedDef = cell 0;
+    let l3AbandDef = cell 0;
+    let totalCore = cell 0;
+    let totalL1 = cell 0;
+    let totalL2 = cell 0;
+    let totalL3 = cell 0;
+    let totalDisc = cell 0;
+    let totalUnused = cell 0;
+    let totalAband = cell 0;
+    let i = cell 0;
+
+    // 1. Core RC zero-leak check (100 iterations)
+    let h0 = heapLiveBytes();
+    let e0 = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalCore <- @totalCore + testCoreRcWork(@i);
+        i <- @i + 1
+    };
+    assertZeroDelta("core_rc_100", h0, e0);
+
+    // 2. L1 tail-resumptive effects zero-leak check (100 iterations)
+    let h1 = heapLiveBytes();
+    let e1 = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalL1 <- @totalL1 + testL1Effects(@i);
+        i <- @i + 1
+    };
+    assertZeroDelta("l1_effects_100", h1, e1);
+
+    // 3. L2 abort effects + LIFO defer zero-leak check (100 iterations)
+    let h2 = heapLiveBytes();
+    let e2 = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalL2 <- @totalL2 + testL2Abort(@i, l2Def);
+        i <- @i + 1
+    };
+    if (@l2Def != 1100) panic("L2 defer count mismatch: " + intToStr(@l2Def));
+    assertZeroDelta("l2_abort_100", h2, e2);
+
+    // 4. L3 one-shot resume + nested 500-yield O(1)-stack zero-leak check
+    let h3 = heapLiveBytes();
+    let e3 = externalLiveBytes();
+    i <- 0;
+    while (@i < 10) {
+        totalL3 <- @totalL3 + testL3ResumeAndNested(@i);
+        i <- @i + 1
+    };
+    assertZeroDelta("l3_resume_nested_10", h3, e3);
+
+    // 5. L3 explicit discontinue (user defer MUST run, 0 leak)
+    let h4 = heapLiveBytes();
+    let e4 = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalDisc <- @totalDisc + testL3Discontinue(@i, l3DiscDef);
+        i <- @i + 1
+    };
+    if (@l3DiscDef != 100) panic("L3 discontinue defer count mismatch: " + intToStr(@l3DiscDef));
+    assertZeroDelta("l3_discontinue_100", h4, e4);
+
+    // 6a. L3 lexically unused `_k` (auto `tryDiscontinue`, user defer runs, 0 leak)
+    let h5a = heapLiveBytes();
+    let e5a = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalUnused <- @totalUnused + testL3LocalUnusedK(@i, l3UnusedDef);
+        i <- @i + 1
+    };
+    if (@l3UnusedDef != 100) panic("L3 local unused _k defer count mismatch: " + intToStr(@l3UnusedDef));
+    assertZeroDelta("l3_local_unused_k_100", h5a, e5a);
+
+    // 6b. L3 escaped & abandoned `k` (`$EffAbort(-2)` drop-only unwind: user defer SKIPPED, 0 heap/external leak!)
+    let h5 = heapLiveBytes();
+    let e5 = externalLiveBytes();
+    i <- 0;
+    while (@i < 100) {
+        totalAband <- @totalAband + testL3AbandonedDropOnly(@i, l3AbandDef);
+        i <- @i + 1
+    };
+    if (@l3AbandDef != 0) panic("L3 abandoned k ran user defer! count=" + intToStr(@l3AbandDef));
+    assertZeroDelta("l3_abandoned_drop_only_100", h5, e5);
+
+    trim();
+    assertZeroDelta("final_total", h0, e0);
+
+    printLn(
+        "PASS [rc_perceus_effects_zero_leak]: core=" + intToStr(@totalCore)
+        + " l1=" + intToStr(@totalL1)
+        + " l2=" + intToStr(@totalL2)
+        + " l3=" + intToStr(@totalL3)
+        + " disc=" + intToStr(@totalDisc)
+        + " unused=" + intToStr(@totalUnused)
+        + " aband=" + intToStr(@totalAband)
+        + " l2Def=" + intToStr(@l2Def)
+        + " discDef=" + intToStr(@l3DiscDef)
+        + " unusedDef=" + intToStr(@l3UnusedDef)
+        + " abandDef=" + intToStr(@l3AbandDef)
+        + " iters=" + intToStr(@i)
+        + " heapDelta=0 extDelta=0"
+    )
+}

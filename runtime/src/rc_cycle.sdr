@@ -1,0 +1,562 @@
+// Sidra Freestanding Zero-Lock ST Bacon-Rajan & MT Side-Table Cycle Collector
+// (`runtime/src/rc_cycle.sdr`)
+//
+// Implements RFC §5.2 using the Z3-verified kernels in `runtime/src/rc_cycle_kernel.sdr`:
+//   - Pure thread-local zero-lock ST Bacon-Rajan 4-color trial-deletion (`MarkRoots` ->
+//     `MarkGray`, `ScanRoots` -> `Scan`/`ScanBlack`, `CollectRoots` -> `CollectWhite`)
+//     using explicit O(1)-C-stack iterative workstacks (zero C-stack overflow!).
+//   - Strictly skips Immortal (`0`), ST-saturated (`INT32_MAX`), and MT (`< 0`) nodes
+//     (`rcCycleCanTrialDec` / `rcCycleCanRestoreInc`), NEVER mutating MT `header.rc`!
+//   - Protects `deferred == true` nodes in `drop_q` (`rcCycleMarkRootAction == 0`) and
+//     `buffered == true` nodes in the unprocessed tail of `purple_buf` (`rcMetaMakeTombstone`),
+//     guaranteeing zero UAF under arbitrary bounded batch budgets.
+//   - Emits `rt_rc_drop_mt_slow` for external MT child edges of collected `WHITE` nodes
+//     without double-dropping already trial-decremented ST `BLACK` children.
+//   - Delegates rare MT concurrent container cycles (`MVar`/`Chan`/`Actor`) to the
+//     lock-ordered side-table collector registered via `rc_register_conc_cycle_hook`.
+
+use rt_externs.*
+use rc_types.*
+use rc_types.kernel.*
+use rc_cycle_kernel.*
+use rc_alloc.*
+use rc_mt.*
+use rc_drop.*
+
+extern ptr def callRcConcCycleHook(fn: Ptr): Int
+
+// ============================================================================
+// 1. Global Cycle-Collector Configuration & Counters
+// ============================================================================
+
+def gRcCycleBudget(): Cell Int = __rtGlobal("__sdr_rc_cycle_budget")
+def gRcCycleThreshold(): Cell Int = __rtGlobal("__sdr_rc_cycle_threshold")
+def gRcCyclesCollectedCount(): Cell Int = __rtGlobal("__sdr_rc_cycles_collected_count")
+def gRcCycleCfgInited(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_cfg_inited")
+def gRcHooksBound(): Cell Int32 = __rtGlobal("__sdr_rc_hooks_bound")
+
+def rcCycleConfigInitOnce(): Void = {
+    let envVal: Cell Int = __rtAlloca();
+    envVal <- 0;
+    let initBudget =
+        if (envGetI64("SIDRA_RC_CC_BUDGET", envVal)) rcCycleBudgetClamp(@envVal)
+        else rcCycleDefaultBudget();
+    let initThresh =
+        if (envGetI64("SIDRA_RC_CC_THRESHOLD", envVal)) rcCycleThresholdClamp(@envVal)
+        else rcCycleDefaultThreshold();
+    __rtAtomicStore(gRcCycleBudget(), initBudget, rcOrdRelaxed());
+    __rtAtomicStore(gRcCycleThreshold(), initThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcCycleCfgInited(), 1i32, rcOrdRelease())
+}
+
+def rcCycleEnsureConfig(): Void =
+    if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) == 0i32) {
+        c_static_once(2i32, __rtFnPtr(rcCycleConfigInitOnce))
+    }
+
+pub def rcGetCycleBudget(): Int = {
+    rcCycleEnsureConfig();
+    rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()))
+}
+
+pub def rcGetCycleThreshold(): Int = {
+    rcCycleEnsureConfig();
+    rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()))
+}
+
+pub extern "rc_register_conc_cycle_hook" def rt_rc_register_conc_cycle_hook(fnOpt: Option Ptr): Void = {
+    let addr = match fnOpt {
+        Some(f) -> __rtPtrToInt(f),
+        None -> 0,
+    };
+    __rtAtomicStore(gRcConcCycleHookAddr(), addr, rcOrdRelease())
+}
+
+// ============================================================================
+// 2. Per-Thread `purple_buf` Appending & Growth
+// ============================================================================
+
+def rcPurpleAppend(t: Cell RcThreadState, payload: Ptr): Void = {
+    let n = @t.purple_len;
+    let cap = @t.purple_cap;
+    if (n >= cap) {
+        let ncap = rcMtWorkNextCap(if (cap < 0) 0 else cap);
+        if (ncap <= 0) {
+            c_abort()
+        } else {
+            let prevOpt: Option Ptr = match @t.purple_items {
+                Some(arr) -> Some(__rtCellToPtr(arr)),
+                None -> None,
+            };
+            match c_realloc(prevOpt, ncap * 8) {
+                None -> c_abort(),
+                Some(raw) -> {
+                    let arr: Cell (Option Ptr) = __rtPtrToCell(raw);
+                    let i = cell cap;
+                    while (@i < ncap) {
+                        let k = @i;
+                        __rtIndex(arr, k) <- None;
+                        i <- k + 1
+                    };
+                    t.purple_items <- Some(arr);
+                    t.purple_cap <- ncap
+                },
+            }
+        }
+    };
+    match @t.purple_items {
+        Some(arr) -> {
+            __rtIndex(arr, n) <- Some(payload);
+            t.purple_len <- n + 1
+        },
+        None -> (),
+    }
+}
+
+pub def rcPurpleFreeBuf(t: Cell RcThreadState): Void = {
+    match @t.purple_items {
+        Some(arr) -> c_free(Some(__rtCellToPtr(arr))),
+        None -> (),
+    };
+    t.purple_items <- None;
+    t.purple_len <- 0;
+    t.purple_cap <- 0
+}
+
+// ============================================================================
+// 3. Explicit O(1)-C-Stack ST Bacon-Rajan Four-Phase Collection
+// ============================================================================
+
+def rcCycleMarkGray(root: Ptr, ws: Cell RcWorkStack): Void = {
+    let rMeta = rcLoadMetaRelaxed(root);
+    rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorGray()));
+    ws.len <- 0;
+    rcPushChildren(ws, root, rcMetaUnpackDescIdK(rMeta));
+    while (@ws.len > 0) {
+        let idx = @ws.len - 1;
+        ws.len <- idx;
+        let c = @__rtIndex(@ws.items, idx);
+        let cMeta = rcLoadMetaRelaxed(c);
+        let cMayCyc = rcMetaUnpackMayCycle(cMeta);
+        if (cMayCyc) {
+            let cRc = rcLoadCountRelaxed(c);
+            if (rcCycleShouldTrialDecChild(cRc, cMayCyc)) {
+                rcStoreCountRelaxed(c, cRc - 1);
+                if (rcMetaUnpackColor(cMeta) != rcCycColorGray()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorGray()));
+                    rcPushChildren(ws, c, rcMetaUnpackDescIdK(cMeta))
+                }
+            }
+        }
+    }
+}
+
+def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Void = {
+    let rMeta = rcLoadMetaRelaxed(root);
+    rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorBlack()));
+    ws.len <- 0;
+    rcPushChildren(ws, root, rcMetaUnpackDescIdK(rMeta));
+    while (@ws.len > 0) {
+        let idx = @ws.len - 1;
+        ws.len <- idx;
+        let c = @__rtIndex(@ws.items, idx);
+        let cMeta = rcLoadMetaRelaxed(c);
+        let cMayCyc = rcMetaUnpackMayCycle(cMeta);
+        if (cMayCyc) {
+            let cRc = rcLoadCountRelaxed(c);
+            let cCol = rcMetaUnpackColor(cMeta);
+            if (rcCycleShouldRestoreChild(cRc, cCol, cMayCyc)) {
+                rcStoreCountRelaxed(c, cRc + 1);
+                if (cCol != rcCycColorBlack()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorBlack()));
+                    rcPushChildren(ws, c, rcMetaUnpackDescIdK(cMeta))
+                }
+            }
+        }
+    }
+}
+
+def rcCycleScanSubgraph(root: Ptr, scanWs: Cell RcWorkStack, blackWs: Cell RcWorkStack): Void = {
+    scanWs.len <- 0;
+    rcWorkPush(scanWs, root);
+    while (@scanWs.len > 0) {
+        let idx = @scanWs.len - 1;
+        scanWs.len <- idx;
+        let u = @__rtIndex(@scanWs.items, idx);
+        let uMeta = rcLoadMetaRelaxed(u);
+        if (rcMetaUnpackMayCycle(uMeta)) {
+            let uRc = rcLoadCountRelaxed(u);
+            let act = rcCycleScanAction(uRc, rcMetaUnpackColor(uMeta));
+            if (act == rcScanActScanBlack()) {
+                rcCycleScanBlack(u, blackWs)
+            } else if (act == rcScanActMarkWhite()) {
+                rcStoreMetaRelaxed(u, rcMetaSetColor(uMeta, rcCycColorWhite()));
+                rcPushChildren(scanWs, u, rcMetaUnpackDescIdK(uMeta))
+            }
+        }
+    }
+}
+
+def rcCycleCollectWhiteSubgraph(
+    root: Ptr,
+    collectWs: Cell RcWorkStack,
+    childWs: Cell RcWorkStack,
+    whiteList: Cell RcWorkStack,
+    mtDropList: Cell RcWorkStack,
+    acycDropList: Cell RcWorkStack
+): Void = {
+    let rRc = rcLoadCountRelaxed(root);
+    let rMeta = rcLoadMetaRelaxed(root);
+    if (rcCycleCollectChildActionEx(rRc, rcMetaUnpackColor(rMeta), rcMetaUnpackMayCycle(rMeta)) != rcCollectActWhite()) ()
+    else {
+        rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorBlack()));
+        rcWorkPush(whiteList, root);
+        collectWs.len <- 0;
+        rcWorkPush(collectWs, root);
+        while (@collectWs.len > 0) {
+            let idx = @collectWs.len - 1;
+            collectWs.len <- idx;
+            let u = @__rtIndex(@collectWs.items, idx);
+            let uMeta = rcLoadMetaRelaxed(u);
+            childWs.len <- 0;
+            rcPushChildren(childWs, u, rcMetaUnpackDescIdK(uMeta));
+            let ci = cell 0;
+            let cn = @childWs.len;
+            while (@ci < cn) {
+                let k = @ci;
+                let c = @__rtIndex(@childWs.items, k);
+                let cRc = rcLoadCountRelaxed(c);
+                let cMeta = rcLoadMetaRelaxed(c);
+                let ca = rcCycleCollectChildActionEx(cRc, rcMetaUnpackColor(cMeta), rcMetaUnpackMayCycle(cMeta));
+                if (ca == rcCollectActWhite()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorBlack()));
+                    rcWorkPush(whiteList, c);
+                    rcWorkPush(collectWs, c)
+                } else if (ca == rcCollectActDropMt()) {
+                    rcWorkPush(mtDropList, c)
+                } else if (ca == rcCollectActDropAcyclic()) {
+                    rcWorkPush(acycDropList, c)
+                };
+                ci <- k + 1
+            }
+        }
+    }
+}
+
+def initWorkStack(ws: Cell RcWorkStack, buf: Cell Ptr): Void = {
+    ws.items <- buf;
+    ws.len <- 0;
+    ws.cap <- 64;
+    ws.on_heap <- 0i32
+}
+
+pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
+    if (@t.cycle_collecting != 0i32) 0
+    else {
+        if (fullCollect) {
+            let _ = rcDropDrainAll(t);
+            ()
+        };
+        let totalReclaimed = cell 0;
+        let maxPasses = if (fullCollect) 32 else 1;
+        let pass = cell 0;
+        let keepGoing = cell true;
+        while (@keepGoing && @pass < maxPasses && @t.purple_len > 0) {
+            t.cycle_collecting <- 1i32;
+
+            let curLen = @t.purple_len;
+            let budget = if (fullCollect) curLen else rcGetCycleBudget();
+            let takeN = if (curLen < budget) curLen else budget;
+            let startIdx = curLen - takeN;
+            t.purple_len <- startIdx;
+
+            let batchBuf: Cell Ptr = __rtAllocaArray(64);
+            let batchWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(batchWs, batchBuf);
+
+            match @t.purple_items {
+                Some(arr) -> {
+                    let i = cell startIdx;
+                    while (@i < curLen) {
+                        let k = @i;
+                        let slot = __rtIndex(arr, k);
+                        match @slot {
+                            Some(p) if (rcIsValidHeapPtr(p)) -> {
+                                slot <- None;
+                                rcWorkPush(batchWs, p)
+                            },
+                            _ -> { slot <- None },
+                        };
+                        i <- k + 1
+                    }
+                },
+                None -> (),
+            };
+
+            let rootsBuf: Cell Ptr = __rtAllocaArray(64);
+            let rootsWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(rootsWs, rootsBuf);
+
+            let workBuf: Cell Ptr = __rtAllocaArray(64);
+            let workWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(workWs, workBuf);
+
+            let auxBuf: Cell Ptr = __rtAllocaArray(64);
+            let auxWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(auxWs, auxBuf);
+
+            let whiteBuf: Cell Ptr = __rtAllocaArray(64);
+            let whiteList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(whiteList, whiteBuf);
+
+            let mtDropBuf: Cell Ptr = __rtAllocaArray(64);
+            let mtDropList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(mtDropList, mtDropBuf);
+
+            let acycDropBuf: Cell Ptr = __rtAllocaArray(64);
+            let acycDropList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(acycDropList, acycDropBuf);
+
+            let passReclaimed = cell 0;
+
+            // Phase 1: `MarkRoots` -> `MarkGray` (plus tombstone reclamation & deferred protection)
+            let bi = cell 0;
+            let bn = @batchWs.len;
+            while (@bi < bn) {
+                let k = @bi;
+                let p = @__rtIndex(@batchWs.items, k);
+                let rc = rcLoadCountRelaxed(p);
+                let meta = rcLoadMetaRelaxed(p);
+                let act = rcCycleMarkRootAction(rc, rcMetaUnpackColor(meta), rcMetaUnpackDeferred(meta));
+                if (act == rcMarkActKeepDeferred()) {
+                    // Still queued in `drop_q`: keep `buffered = true` and return to `purple_buf`.
+                    rcPurpleAppend(t, p)
+                } else if (act == rcMarkActMarkGray()) {
+                    // Detach from `purple_buf` (`buffered = false`) and enter `MarkGray`.
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcMetaUnpackColor(meta), false));
+                    rcWorkPush(rootsWs, p);
+                    rcCycleMarkGray(p, workWs)
+                } else if (act == rcMarkActFreeTombstone()) {
+                    // Clean dead tombstone (`BLACK, rc == 0, !deferred`): free slot immediately.
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorBlack(), false));
+                    rt_rc_free_raw(p);
+                    passReclaimed <- @passReclaimed + 1
+                } else {
+                    // Live `BLACK` or already-`GRAY` (including `rc == 0, GRAY` trial-decremented
+                    // by an earlier root in this same batch): clear `buffered = false` via the
+                    // verified kernel so Phase 4 never orphans it as an unreachable tombstone,
+                    // while strictly never touching concurrently promoted MT (`rc < 0`) headers.
+                    let col = rcMetaUnpackColor(meta);
+                    if (rcCycleShouldClearBufferedOnUnbuffer(rc, col)) {
+                        rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, col, false))
+                    }
+                };
+                bi <- k + 1
+            };
+
+            // Phase 2: `ScanRoots` -> `Scan` / `ScanBlack`
+            let ri = cell 0;
+            let rn = @rootsWs.len;
+            while (@ri < rn) {
+                let k = @ri;
+                let r = @__rtIndex(@rootsWs.items, k);
+                rcCycleScanSubgraph(r, workWs, auxWs);
+                ri <- k + 1
+            };
+
+            // Phase 3: `CollectRoots` -> `CollectWhite`
+            let ci = cell 0;
+            while (@ci < rn) {
+                let k = @ci;
+                let r = @__rtIndex(@rootsWs.items, k);
+                rcCycleCollectWhiteSubgraph(r, workWs, auxWs, whiteList, mtDropList, acycDropList);
+                ci <- k + 1
+            };
+
+            // Phase 4: Execute `ForeignPtr` dtors, reclaim `WHITE` slots (or tombstone if still buffered),
+            // then drop external MT edges after exiting `cycle_collecting`.
+            let wn = @whiteList.len;
+            let wi = cell 0;
+            while (@wi < wn) {
+                let k = @wi;
+                let w = @__rtIndex(@whiteList.items, k);
+                let wMeta = rcLoadMetaRelaxed(w);
+                if (rcMetaUnpackDescIdK(wMeta) == rcDescForeignPtr()) {
+                    rcDestroyForeignPtr(w)
+                };
+                wi <- k + 1
+            };
+            let wj = cell 0;
+            while (@wj < wn) {
+                let k = @wj;
+                let w = @__rtIndex(@whiteList.items, k);
+                let wMeta = rcLoadMetaRelaxed(w);
+                if (rcCycleCanFreeSlotOnZero(rcMetaUnpackBufferedK(wMeta))) {
+                    rt_rc_free_raw(w)
+                } else {
+                    rcStoreMetaRelaxed(w, rcMetaMakeTombstone(wMeta))
+                };
+                wj <- k + 1
+            };
+            passReclaimed <- @passReclaimed + wn;
+
+            rcWorkFree(batchWs);
+            rcWorkFree(rootsWs);
+            rcWorkFree(workWs);
+            rcWorkFree(auxWs);
+            rcWorkFree(whiteList);
+
+            t.cycle_collecting <- 0i32;
+
+            let mn = @mtDropList.len;
+            let mi = cell 0;
+            while (@mi < mn) {
+                let k = @mi;
+                let m = @__rtIndex(@mtDropList.items, k);
+                rt_rc_drop_mt_slow(m);
+                mi <- k + 1
+            };
+            rcWorkFree(mtDropList);
+
+            let an = @acycDropList.len;
+            let ai = cell 0;
+            while (@ai < an) {
+                let k = @ai;
+                let a = @__rtIndex(@acycDropList.items, k);
+                rcDropChildInternal(t, Some(a));
+                ai <- k + 1
+            };
+            rcWorkFree(acycDropList);
+
+            if (mn > 0 || an > 0) {
+                if (fullCollect) {
+                    let _ = rcDropDrainAll(t);
+                    ()
+                } else {
+                    let _ = rcDropDrainSteps(t, rcGetDropStepBudget(), false);
+                    ()
+                }
+            };
+
+            totalReclaimed <- @totalReclaimed + @passReclaimed;
+            if (@passReclaimed == 0 && @t.purple_len == 0) {
+                keepGoing <- false
+            };
+            pass <- @pass + 1
+        };
+        if (@totalReclaimed > 0) {
+            let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), @totalReclaimed, rcOrdRelaxed());
+            ()
+        };
+        @totalReclaimed
+    }
+}
+
+// ============================================================================
+// 4. Public `rc_possible_root`, `rc_collect_cycles`, Detach & `sys.rc` Controls
+// ============================================================================
+
+def rcPossibleRootImpl(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(p) if (rcIsValidHeapPtr(p)) -> {
+            let rc = rcLoadCountRelaxed(p);
+            let meta = rcLoadMetaRelaxed(p);
+            if (rcCycleEligibleOnDrop(rc, rcMetaUnpackMayCycle(meta))) {
+                let t = rcGetTls();
+                if (rcCycleShouldPushPurple(rc, true, rcMetaUnpackBufferedK(meta))) {
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorPurple(), true));
+                    rcPurpleAppend(t, p)
+                } else if (rcMetaUnpackColor(meta) != rcCycColorPurple()) {
+                    rcStoreMetaRelaxed(p, rcMetaSetColor(meta, rcCycColorPurple()))
+                };
+                if (@t.cycle_collecting == 0i32
+                    && @t.drop_draining == 0i32
+                    && @t.drop_q_len == 0
+                    && @t.purple_len >= rcGetCycleThreshold()) {
+                    let _ = rcCollectCyclesLocal(t, false);
+                    ()
+                }
+            }
+        },
+        _ -> (),
+    }
+
+pub def rcDetachThreadQueuesHook(t: Cell RcThreadState): Void = {
+    let _ = rcDropDrainAll(t);
+    if (@t.purple_len > 0) {
+        let _ = rcCollectCyclesLocal(t, true);
+        ()
+    };
+    let _ = rcDropDrainAll(t);
+    rcDropFreeCachedChunks(t);
+    rcPurpleFreeBuf(t)
+}
+
+def rcBindRuntimeHooksOnce(): Void = {
+    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
+    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
+    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
+    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
+}
+
+pub def rcEnsureRuntimeHooks(): Void =
+    if (__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32) {
+        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
+    }
+
+pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
+    rcEnsureRuntimeHooks();
+    rcPossibleRootImpl(payloadOpt)
+}
+
+pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
+    rcEnsureRuntimeHooks();
+    let stReclaimed = match @tlsRcThreadState() {
+        Some(t) -> rcCollectCyclesLocal(t, true),
+        None -> 0,
+    };
+    let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
+    let mtReclaimed =
+        if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
+        else 0;
+    let extraSt =
+        if (mtReclaimed > 0) {
+            match @tlsRcThreadState() {
+                Some(t) -> {
+                    let _ = rcDropDrainAll(t);
+                    rcCollectCyclesLocal(t, true)
+                },
+                None -> 0,
+            }
+        } else 0;
+    if (mtReclaimed > 0) {
+        let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), mtReclaimed, rcOrdRelaxed());
+        ()
+    };
+    stReclaimed + mtReclaimed + extraSt
+}
+
+pub extern "rc_set_cycle_budget" def rt_rc_set_cycle_budget(budget: Int): Void = {
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcCycleBudget(), rcCycleBudgetClamp(budget), rcOrdRelaxed())
+}
+
+pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
+    rcGetCycleBudget()
+
+pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int): Void = {
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcCycleThreshold(), rcCycleThresholdClamp(threshold), rcOrdRelaxed())
+}
+
+pub extern "rc_cycle_threshold" def rt_rc_cycle_threshold(): Int =
+    rcGetCycleThreshold()
+
+pub extern "rc_purple_count" def rt_rc_purple_count(): Int =
+    match @tlsRcThreadState() {
+        None -> 0,
+        Some(t) -> @t.purple_len,
+    }
+
+pub extern "rc_cycles_collected_count" def rt_rc_cycles_collected_count(): Int =
+    __rtAtomicLoad(gRcCyclesCollectedCount(), rcOrdRelaxed())

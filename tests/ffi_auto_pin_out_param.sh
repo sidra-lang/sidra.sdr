@@ -162,7 +162,7 @@ use std.conc.{spawn, await}
 use sys.ffi.{foreignAlloc, writeI32Le}
 use std.str.intToStr
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 extern "ffi_fill_bytes_blocking" def cFillBlocking(b: Bytes, len: Int32, seed: Char): Void
 extern noalloc "ffi_fill_bytes_noalloc" def cFillNoAlloc(b: Bytes, len: Int32, seed: Char): Void
 extern "ffi_bytes_gc_callback" def cBytesGcCb(b: Bytes, len: Int32, cb: CFnPtr (() -> Void)): Void
@@ -177,7 +177,7 @@ extern "ffi_inc_cell_i32" def cIncCell(out: Cell Int32, delta: Int32): Void
 extern "ffi_read_foreign" def cReadForeign(p: ForeignPtr): Int32
 extern "ffi_write_foreign" def cWriteForeign(p: ForeignPtr, v: Int32): Void
 extern "ffi_read_foreign" def cReadId(p: FpId): Int32
-extern noalloc "gc_foreign_ptr_get" def cFpRawNoDoubleUnwrap(fp: ForeignPtr): Ptr
+extern noalloc "rc_foreign_ptr_get" def cFpRawNoDoubleUnwrap(fp: ForeignPtr): Ptr
 extern "ffi_fill_bytes_blocking" def cFillMyBytes(b: MyBytes, len: Int32, seed: Char): Void
 extern "ffi_inc_cell_i32" def cIncMyOut(out: MyOut, delta: Int32): Void
 extern "ffi_inc_cell_i32" def cIncMyInt32(out: Cell MyInt32, delta: Int32): Void
@@ -482,40 +482,39 @@ def fn_body(substr):
             return nm, m.group(2)
     raise AssertionError(f"function containing {substr!r} not found")
 
-# 1. Blocking Bytes call: rawBuf MUST be loaded before gc_enter_blocking_capture and BOTH bytesObj and rawBuf pinned
+# 1. Blocking Bytes call: pure RC has zero STW blocking wrapper and pins BOTH ForeignPtr owner and rawBuf
 name, body = fn_body("testBytesPinAndGcStress")
-m_call = re.search(r'call void @gc_enter_blocking_capture\(\).*?call void @ffi_fill_bytes_blocking\(ptr (%[^\s,]+),.*?notail call void @gc_leave_blocking\(\)(.*?)call void @', body, re.S)
+assert "gc_enter_blocking_capture" not in body and "gc_leave_blocking" not in body, f"unexpected legacy GC blocking call in {name}"
+m_call = re.search(r'call void @ffi_fill_bytes_blocking\(ptr (%[^\s,]+),([^\n]+)\n(?:call void @sdr_sched_leave_blocking\([^\n]*\n)?(.*?)(?:store |call (?:fastcc )?void @|br )', body, re.S)
 assert m_call, f"blocking ffi_fill_bytes_blocking pattern missing in {name}:\n{body[:1200]}"
 raw_buf = m_call.group(1)
-after = m_call.group(2)
+after = m_call.group(3)
 pins = re.findall(r'call void asm sideeffect "", "r,~\{memory\}"\(ptr (%[^\s)]+)\)', after)
 assert raw_buf in pins, f"rawBuf {raw_buf} not pinned in keepAlive asm {pins}"
-assert len(pins) >= 2, f"expected both bytesObj and rawBuf pinned, got {pins}"
+assert len(pins) >= 2, f"expected both owner ForeignPtr and rawBuf pinned, got {pins}"
 
-# 2. noalloc Bytes call: NO gc_enter_blocking_capture around it, STILL emits keep-alive asm on rawBuf and bytesObj
-m_na = re.search(r'call void @ffi_fill_bytes_noalloc\(ptr (%[^\s,]+),([^\n]+)\n(.*?)(?:call void @|br )', body, re.S)
+# 2. noalloc Bytes call: STILL emits keep-alive asm on rawBuf and owner ForeignPtr
+m_na = re.search(r'call void @ffi_fill_bytes_noalloc\(ptr (%[^\s,]+),([^\n]+)\n(.*?)(?:store |call void @|br )', body, re.S)
 assert m_na, "noalloc ffi_fill_bytes_noalloc missing"
 na_raw = m_na.group(1)
 na_after = m_na.group(3)
 na_pins = re.findall(r'call void asm sideeffect "", "r,~\{memory\}"\(ptr (%[^\s)]+)\)', na_after)
 assert na_raw in na_pins and len(na_pins) >= 2, f"noalloc call missing keep-alive pins for {na_raw}: {na_pins}"
 
-# 3. Stack Cell out-params: zero gc_alloc in testStackCellOut and testStackOptPtrAndStructs
+# 3. Stack Cell out-params: zero heap alloc in testStackCellOut and testStackOptPtrAndStructs
 for fn_sub in ("testStackCellOut", "testStackOptPtrAndStructs"):
     nm, fb = fn_body(fn_sub)
     assert "alloca " in fb, f"{nm} expected stack alloca"
-    assert "gc_alloc" not in fb and "tlab_alloc" not in fb, f"{nm} unexpectedly heap-allocated:\n{fb}"
+    assert "gc_alloc" not in fb and "tlab_alloc" not in fb and "rc_alloc" not in fb, f"{nm} unexpectedly heap-allocated:\n{fb}"
 
-# 4. Direct ForeignPtr unwraps via gc_foreign_ptr_get and emits keep-alive;
-#    direct `gc_foreign_ptr_get` extern itself must NOT double-unwrap (P1-1).
+# 4. Direct ForeignPtr unwraps via rc_foreign_ptr_get and emits keep-alive;
+#    direct `rc_foreign_ptr_get` extern itself must NOT double-unwrap (P1-1).
 nm_fp, fb_fp = fn_body("testForeignPtrDirect")
-assert "gc_foreign_ptr_get" in fb_fp, f"{nm_fp} missing gc_foreign_ptr_get"
+assert "rc_foreign_ptr_get" in fb_fp, f"{nm_fp} missing rc_foreign_ptr_get"
 assert 'asm sideeffect "", "r,~{memory}"' in fb_fp, f"{nm_fp} missing ForeignPtr keep-alive"
-# Count calls to @gc_foreign_ptr_get in testForeignPtrDirect:
-# cWriteForeign (1) + cReadForeign (1) + cReadId (1) + cFpRawNoDoubleUnwrap (1, NOT 2!) + withForeign (1) + cReadForeign (1) = <= 6
-fp_get_calls = re.findall(r'call ptr @gc_foreign_ptr_get\(ptr %[^\s)]+\)', fb_fp)
-for m_dbl in re.finditer(r'(%[^\s=]+)\s*=\s*call ptr @gc_foreign_ptr_get\([^)]*\)\s*\n\s*%[^\s=]+\s*=\s*call ptr @gc_foreign_ptr_get\(ptr \1\)', fb_fp):
-    raise AssertionError(f"double gc_foreign_ptr_get unwrap detected: {m_dbl.group(0)}")
+fp_get_calls = re.findall(r'call ptr @rc_foreign_ptr_get\(ptr %[^\s)]+\)', fb_fp)
+for m_dbl in re.finditer(r'(%[^\s=]+)\s*=\s*call ptr @rc_foreign_ptr_get\([^)]*\)\s*\n\s*%[^\s=]+\s*=\s*call ptr @rc_foreign_ptr_get\(ptr \1\)', fb_fp):
+    raise AssertionError(f"double rc_foreign_ptr_get unwrap detected: {m_dbl.group(0)}")
 
 # 5. Heap Cell passed to extern emits keep-alive pins
 nm_hc, fb_hc = fn_body("mutateHeapCell")

@@ -184,7 +184,7 @@ EOF
 
     "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e "$TMP_DIR/w5a_kernels.sdr" -o "$TMP_DIR/w5a_kernels.ll"
     "$CC" -O2 -Wno-override-module -x ir "$TMP_DIR/w5a_kernels.ll" -x none \
-        "$BUILD_DIR/runtime.o" "$BUILD_DIR/gc_verify.o" "$BUILD_DIR/sys_fs.o" \
+        "$BUILD_DIR/runtime.o" "$BUILD_DIR/sys_fs.o" \
         "$BUILD_DIR/sdr_pal.o" "$BUILD_DIR/sdr_os_fs.o" "$BUILD_DIR/sdr_os_net.o" \
         "$BUILD_DIR/sdr_os_poll.o" "$BUILD_DIR/sdr_os_proc.o" \
         -pthread -o "$TMP_DIR/w5a_kernels"
@@ -255,28 +255,24 @@ EOF
 #include <stdint.h>
 #include <stdio.h>
 
-extern void sidra_rt_init(void);
 extern void *sdr_actor_spawn(void *init_runner, void *init_cls);
 extern void sdr_actor_send(void *actor, void *runner, void *cls);
 extern void sdr_actor_stop(void *actor);
-extern void gc_thread_attach(void *anchor);
-extern void gc_thread_detach(void);
+extern void rc_drop(void *ptr);
+extern void rc_thread_detach(void);
 
 static void *g_actor = NULL;
 
 static void *sender_thread(void *arg) {
     (void)arg;
-    int anchor = 0;
-    gc_thread_attach(&anchor);
     for (int i = 0; i < 400; i++) {
         sdr_actor_send(g_actor, NULL, NULL);
     }
-    gc_thread_detach();
+    rc_thread_detach();
     return NULL;
 }
 
 int main(void) {
-    sidra_rt_init();
     for (int round = 0; round < 32; round++) {
         g_actor = sdr_actor_spawn(NULL, NULL);
         pthread_t th[4];
@@ -291,6 +287,7 @@ int main(void) {
         for (int i = 0; i < 16; i++) {
             sdr_actor_send(g_actor, NULL, NULL);
         }
+        rc_drop(g_actor);
     }
     printf("PASS [w5a_actor_send_stop_race]\n");
     return 0;

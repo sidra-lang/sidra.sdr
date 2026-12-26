@@ -1,0 +1,184 @@
+// Top-Level Core Perceus RC Pass (`core.rc`)
+//
+// Runs strictly AFTER monomorphization, effect lowering, Core optimizations, escape
+// analysis, tailrec, unique containers, noscan ScopeRegion, final DCE, and `--dump-core`,
+// and strictly BEFORE native LLVM codegen (zero impact on `sidra verify`, `--dump-core`,
+// `--target wasm-gc`, or `--target js`).
+
+use std.control.{forEach, any}
+use std.list.{listMap}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapEntries}
+use std.vec.{vecToList}
+use builtins.{isFreestandingMode}
+use core.ir.{CoreProgram, FunDef, GlobalValDef}
+use core.escape.inline_cell.{InlineCellPlan, emptyInlineCellPlan}
+use core.rc.classify.{RcClassifyCtx, buildRcClassifyCtx, rcGlobalIsNonSend}
+use core.rc.borrow.{RcBorrowTable, inferRcBorrowsWithMode}
+use core.rc.perceus.{perceusTransformFn, perceusTransformGlobal}
+use core.rc.reuse.{computeReuseMutatedParams, computeRcHeaderMutatedParams}
+
+pub use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, BorrowMode, BmNone, BmBorrowed, BmOwned}
+pub use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKind, rcTypeMode}
+
+pub data RcCodegenMeta {
+    rcmSkipClsFvs: Map String Bool,
+    rcmOwnedParamFns: Map String Bool,
+    rcmReuseMutatedParams: Map String Bool,
+    rcmHeaderMutatedParams: Map String Bool,
+    rcmProgramHasConc: Bool,
+    rcmCanUsePureStOnly: Bool,
+    rcmNonSendGlobals: Map String Bool,
+}
+
+pub def emptyRcCodegenMeta(): RcCodegenMeta = RcCodegenMeta {
+    rcmSkipClsFvs: mapNew(),
+    rcmOwnedParamFns: mapNew(),
+    rcmReuseMutatedParams: mapNew(),
+    rcmHeaderMutatedParams: mapNew(),
+    rcmProgramHasConc: false,
+    rcmCanUsePureStOnly: false,
+    rcmNonSendGlobals: mapNew(),
+}
+
+def collectNonSendGlobals(clsCtx: RcClassifyCtx, prog: CoreProgram): Map String Bool = {
+    let m: Map String Bool = mapNew();
+    forEach(prog.coreGlobals, (g: GlobalValDef) ->
+        if (rcGlobalIsNonSend(clsCtx, g.gvTy)) mapInsert(m, g.gvName, true)
+    );
+    m
+}
+
+def collectOwnedParamFns(prog: CoreProgram, borrows: RcBorrowTable): Map String Bool = {
+    let ownedFns: Map String Bool = mapWithCapacity(64);
+    forEach(vecToList(mapEntries(prog.coreFns)), ((fnm, _)) -> {
+        let modes = mapGet(borrows.rbtFnParamModes, fnm) ?? Nil;
+        if (any(modes, m -> m == BmOwned)) {
+            mapInsert(ownedFns, fnm, true)
+        }
+    });
+    ownedFns
+}
+
+pub def runCoreRcPassWithOpts(prog: CoreProgram, enableInlineCells: Bool, devAllOwned: Bool): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
+    if (isFreestandingMode()) (prog, emptyInlineCellPlan(), emptyRcCodegenMeta())
+    else {
+        let clsCtx = buildRcClassifyCtx(prog, enableInlineCells);
+        let borrows = inferRcBorrowsWithMode(clsCtx, devAllOwned);
+        let skipRcClsFvs: Map String Bool = mapNew();
+        let ownedParamFns = collectOwnedParamFns(prog, borrows);
+        let newFns: Map String FunDef = mapWithCapacity(256);
+        forEach(prog.coreFnNames, fnm ->
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
+                mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+            )
+        );
+        let newGlobals = listMap(prog.coreGlobals, (g: GlobalValDef) ->
+            perceusTransformGlobal(clsCtx, borrows, g, skipRcClsFvs)
+        );
+        let outProg = CoreProgram {
+            coreFns: newFns,
+            coreFnNames: prog.coreFnNames,
+            coreGlobals: newGlobals,
+            coreExterns: prog.coreExterns,
+            coreExternNames: prog.coreExternNames,
+            coreCExports: prog.coreCExports,
+            coreCtors: prog.coreCtors,
+            coreAdtReg: prog.coreAdtReg,
+            coreAdtNames: prog.coreAdtNames,
+            coreAdtInvs: prog.coreAdtInvs,
+            corePubFns: prog.corePubFns,
+            coreFnModOwner: prog.coreFnModOwner,
+            coreFnModifies: prog.coreFnModifies,
+            coreEscape: prog.coreEscape,
+            coreVerifiedFns: prog.coreVerifiedFns,
+            coreOrigFnNames: prog.coreOrigFnNames,
+            coreLiftedFns: prog.coreLiftedFns,
+            coreMonoClsOwner: prog.coreMonoClsOwner,
+            coreUnseededPolyFns: prog.coreUnseededPolyFns,
+            coreAliasTys: prog.coreAliasTys,
+            coreCtfeFolded: prog.coreCtfeFolded,
+            corePrunedGlobDeps: prog.corePrunedGlobDeps,
+        };
+        let nonSendGlobals = collectNonSendGlobals(clsCtx, prog);
+        let reuseMutatedParams = computeReuseMutatedParams(newFns, borrows.rbtFnParamModes, false);
+        let headerMutatedParams = computeRcHeaderMutatedParams(newFns, prog.coreExterns, borrows.rbtFnParamModes, false);
+        let pureStOnly = !clsCtx.rccProgramHasConc && !clsCtx.rccProgramHasGcPin && !clsCtx.rccProgramHasL3Eff;
+        (outProg, clsCtx.rccInlinePlan, RcCodegenMeta {
+            rcmSkipClsFvs: skipRcClsFvs,
+            rcmOwnedParamFns: ownedParamFns,
+            rcmReuseMutatedParams: reuseMutatedParams,
+            rcmHeaderMutatedParams: headerMutatedParams,
+            rcmProgramHasConc: clsCtx.rccProgramHasConc,
+            rcmCanUsePureStOnly: pureStOnly,
+            rcmNonSendGlobals: nonSendGlobals,
+        })
+    }
+
+pub def runCoreRcPassWithInlineCells(prog: CoreProgram, enableInlineCells: Bool): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
+    runCoreRcPassWithOpts(prog, enableInlineCells, false)
+
+// Incremental `--dev` single-dirty-bucket RC transform: clean functions in `prog`
+// already carry exact Perceus RC from the full `--dev` (`devAllOwned = true`) build;
+// transform ONLY `dirtyNames` under identical `devAllOwned = true` conventions.
+pub def runCoreRcPassOnDirtyFns(prog: CoreProgram, dirtyNames: List String): (CoreProgram, RcCodegenMeta) =
+    if (isFreestandingMode()) (prog, emptyRcCodegenMeta())
+    else {
+        let dirtySet: Map String Bool = mapNew();
+        forEach(dirtyNames, fnm -> mapInsert(dirtySet, fnm, true));
+        let clsCtx = buildRcClassifyCtx(prog, false);
+        let borrows = inferRcBorrowsWithMode(clsCtx, true);
+        let skipRcClsFvs: Map String Bool = mapNew();
+        let ownedParamFns = collectOwnedParamFns(prog, borrows);
+        let newFns: Map String FunDef = mapWithCapacity(256);
+        // Preserve ALL entries in `prog.coreFns` (including clean cross-bucket stubs not in `coreFnNames`),
+        // transforming ONLY `dirtySet` functions under `devAllOwned = true`.
+        forEach(vecToList(mapEntries(prog.coreFns)), ((fnm, fd)) ->
+            if (mapContains(dirtySet, fnm)) {
+                mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+            } else {
+                mapInsert(newFns, fnm, fd)
+            }
+        );
+        let outProg = CoreProgram {
+            coreFns: newFns,
+            coreFnNames: prog.coreFnNames,
+            coreGlobals: prog.coreGlobals,
+            coreExterns: prog.coreExterns,
+            coreExternNames: prog.coreExternNames,
+            coreCExports: prog.coreCExports,
+            coreCtors: prog.coreCtors,
+            coreAdtReg: prog.coreAdtReg,
+            coreAdtNames: prog.coreAdtNames,
+            coreAdtInvs: prog.coreAdtInvs,
+            corePubFns: prog.corePubFns,
+            coreFnModOwner: prog.coreFnModOwner,
+            coreFnModifies: prog.coreFnModifies,
+            coreEscape: prog.coreEscape,
+            coreVerifiedFns: prog.coreVerifiedFns,
+            coreOrigFnNames: prog.coreOrigFnNames,
+            coreLiftedFns: prog.coreLiftedFns,
+            coreMonoClsOwner: prog.coreMonoClsOwner,
+            coreUnseededPolyFns: prog.coreUnseededPolyFns,
+            coreAliasTys: prog.coreAliasTys,
+            coreCtfeFolded: prog.coreCtfeFolded,
+            corePrunedGlobDeps: prog.corePrunedGlobDeps,
+        };
+        let nonSendGlobals = collectNonSendGlobals(clsCtx, prog);
+        let reuseMutatedParams = computeReuseMutatedParams(newFns, borrows.rbtFnParamModes, true);
+        let headerMutatedParams = computeRcHeaderMutatedParams(newFns, prog.coreExterns, borrows.rbtFnParamModes, true);
+        let pureStOnly = !clsCtx.rccProgramHasConc && !clsCtx.rccProgramHasGcPin && !clsCtx.rccProgramHasL3Eff;
+        (outProg, RcCodegenMeta {
+            rcmSkipClsFvs: skipRcClsFvs,
+            rcmOwnedParamFns: ownedParamFns,
+            rcmReuseMutatedParams: reuseMutatedParams,
+            rcmHeaderMutatedParams: headerMutatedParams,
+            rcmProgramHasConc: clsCtx.rccProgramHasConc,
+            rcmCanUsePureStOnly: pureStOnly,
+            rcmNonSendGlobals: nonSendGlobals,
+        })
+    }
+
+pub def runCoreRcPass(prog: CoreProgram): CoreProgram = {
+    let (p, _, _) = runCoreRcPassWithOpts(prog, true, false);
+    p
+}

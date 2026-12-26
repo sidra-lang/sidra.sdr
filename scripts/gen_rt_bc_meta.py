@@ -55,7 +55,7 @@ def main() -> int:
     cc, rt_lib, target, meta_out, bc_lib = sys.argv[1:6]
     llvm_nm = sys.argv[6] if len(sys.argv) == 7 else ""
     if llvm_nm:
-        if not verify_armap_symbol(llvm_nm, bc_lib, "gc_init_with_stack"):
+        if not verify_armap_symbol(llvm_nm, bc_lib, "rc_alloc_small"):
             for p in (bc_lib, meta_out):
                 if os.path.exists(p):
                     os.remove(p)

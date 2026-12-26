@@ -594,7 +594,7 @@ def llvm_scalar_size(t):
 
 rodata_defs = []
 for line in ir.splitlines():
-    m = re.match(r'^(@\.rodata\.\d+)\s*=\s*private unnamed_addr constant\s+(.+),\s*align\s+8$', line)
+    m = re.match(r'^(@\.rodata\.\d+(?:\.raw)?)\s*=\s*private unnamed_addr constant\s+(.+),\s*align\s+8$', line)
     if m:
         rodata_defs.append((m.group(1), extract_first_type(m.group(2))))
 
@@ -647,9 +647,7 @@ then
     _p86_build_rt_mod runtime & _p1=$!
     _p86_build_rt_mod conc & _p2=$!
     _p86_wait_pair "$_p1" "$_p2"
-    _p86_build_rt_mod gc_verify & _p1=$!
-    _p86_build_rt_mod sys_fs & _p2=$!
-    _p86_wait_pair "$_p1" "$_p2"
+    _p86_build_rt_mod sys_fs
     "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/p86_asan_sdr_pal.o" & _p1=$!
     "$CC" $ASAN_RT_CFLAGS -c runtime/sdr_os_fs.c -o "$TMP_DIR/p86_asan_sdr_os_fs.o" & _p2=$!
     _p86_wait_pair "$_p1" "$_p2"
@@ -925,7 +923,7 @@ import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 assert "declare i64 @.rodata.0(" in ir, "missing extern declare @.rodata.0"
 assert not re.search(r'^@\.rodata\.0\s*=\s*private unnamed_addr constant', ir, re.M), "@.rodata.0 collided with extern symbol!"
-assert re.search(r'^@\.rodata\.[1-9]\d*\s*=\s*private unnamed_addr constant', ir, re.M), "expected non-colliding @.rodata.N (>= 1)"
+assert re.search(r'^@\.rodata\.[1-9]\d*(?:\.raw)?\s*=\s*private unnamed_addr constant', ir, re.M), "expected non-colliding @.rodata.N (>= 1)"
 PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/rodata_clash.ll" -x none "$TMP_DIR/rodata_ext_stub.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/rodata_clash$EXE_EXT"

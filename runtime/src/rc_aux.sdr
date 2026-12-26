@@ -1,0 +1,692 @@
+// Sidra Freestanding Perceus RC Entry Hooks, FFI Pin/Unpin, Globals Init-Once & Scoped Regions
+// (`runtime/src/rc_aux.sdr`)
+//
+// Top-level runtime module sitting above `rc_alloc`, `rc_mt`, `rc_drop`, and `rc_cycle`:
+//   - Binds cross-module deferred-drop / cycle-collector / thread-detach hooks once.
+//   - Exports `rc_dup`, `rc_drop`, `rc_destroy_obj`, and `rc_trim` (draining cycles,
+//     deferred drops, and slab/large/segment caches deterministically).
+//   - Implements generation-tagged `RcHandle` FFI pin/deref/unpin (`rc_pin`/`rc_deref`/`rc_unpin`).
+//   - Implements re-entrant `rc_run_globals_init_once` and `sdr_scoped_*` / `sdr_region_*`.
+
+use rt_externs.*
+use rc_types.*
+use rc_types.kernel.*
+use rc_cycle_kernel.*
+use rc_alloc.*
+use rc_mt.*
+use rc_drop.*
+use rc_cycle.*
+
+extern ptr def callRcVoidFn(fn: Ptr): Void
+
+// ============================================================================
+// 1. Auxiliary Global State & Lazy Hook Registration
+// ============================================================================
+
+def gRcAuxMu(): Cell (Option Ptr) = __rtGlobal("__sdr_rc_aux_mu")
+def gRcAuxInited(): Cell Int32 = __rtGlobal("__sdr_rc_aux_inited")
+
+// Generation-tagged lock-free 2-level FFI pin handle directory (`GCHandle a` -> `(gen << 32) | (idx + 1)`).
+extern data RcHandleSlot {
+    ptr:       Int,
+    gen_state: Int,
+    next_free: Int32,
+    pad0:      Int32,
+}
+
+extern data RcHandleDir {
+    chunks: CArray N1024 Int,
+}
+
+def gRcHandleDir(): Cell RcHandleDir = __rtGlobal("__sdr_rc_handle_dir")
+def gRcHandleChunkCount(): Cell Int32 = __rtGlobal("__sdr_rc_handle_chunk_count")
+def gRcHandleFreeHead(): Cell Int32 = __rtGlobal("__sdr_rc_handle_free_head")
+
+def rcAuxInitOnce(): Void = {
+    gRcAuxMu() <- Some(c_mutex_new());
+    gRcHandleFreeHead() <- -1i32;
+    __rtAtomicStore(gRcAuxInited(), 1i32, rcOrdRelease())
+}
+
+def rcAuxEnsureInit(): Void =
+    if (__rtAtomicLoad(gRcAuxInited(), rcOrdAcquire()) == 0i32) {
+        c_static_once(7i32, __rtFnPtr(rcAuxInitOnce))
+    }
+
+def rcAuxLock(): Void = {
+    rcAuxEnsureInit();
+    match @gRcAuxMu() {
+        Some(m) -> c_mutex_lock(m),
+        None -> c_abort(),
+    }
+}
+
+def rcAuxUnlock(): Void = match @gRcAuxMu() {
+    Some(m) -> c_mutex_unlock(m),
+    None -> c_abort(),
+}
+
+// ============================================================================
+// 2. Top-Level `rc_destroy_obj`, `rc_dup`, `rc_drop` & `rc_trim`
+// ============================================================================
+
+pub extern "rc_destroy_obj" def rt_rc_destroy_obj(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(payload) if (rcIsValidHeapPtr(payload)) -> {
+            let meta = rcLoadMetaRelaxed(payload);
+            let cls = rcMetaUnpackSizeClassK(meta);
+            if (cls == rcClassImmortal()) ()
+            else if (rcDropCanBypassQueue(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta))) {
+                match @tlsRcThreadState() {
+                    Some(t) -> rcFreeRawWithTls(t, payload, cls),
+                    None -> rt_rc_free_raw(payload),
+                }
+            } else {
+                rcEnsureRuntimeHooks();
+                rcDropDestroyDirect(rcGetTls(), payload, meta)
+            }
+        },
+        _ -> (),
+    }
+
+pub extern "rc_dup" def rt_rc_dup(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(payload) if (rcIsValidHeapPtr(payload)) -> {
+            let rc = rcLoadCountRelaxed(payload);
+            if (rcIsStFastInc(rc)) {
+                let nextRc = rc + 1;
+                rcStoreCountRelaxed(payload, nextRc);
+                let meta = rcLoadMetaRelaxed(payload);
+                if (rcCycleDupShouldClearPurple(nextRc, rcMetaUnpackColor(meta))) {
+                    rcStoreMetaRelaxed(payload, rcMetaSetColor(meta, rcCycColorBlack()))
+                }
+            } else if (rcIsMtActive(rc)) {
+                rt_rc_dup_mt_slow(payload)
+            } else ()
+        },
+        _ -> (),
+    }
+
+pub extern "rc_drop" def rt_rc_drop(payloadOpt: Option Ptr): Void = {
+    rcEnsureRuntimeHooks();
+    match payloadOpt {
+        Some(payload) if (rcIsValidHeapPtr(payload)) -> {
+            let rc = rcLoadCountRelaxed(payload);
+            if (rc == 1) {
+                rcStoreCountRelaxed(payload, 0);
+                rcDropDestroyEntry(payload)
+            } else if (rcIsStFastDec(rc)) {
+                let nextRc = rc - 1;
+                rcStoreCountRelaxed(payload, nextRc);
+                let meta = rcLoadMetaRelaxed(payload);
+                if (rcCycleEligibleOnDrop(nextRc, rcMetaUnpackMayCycle(meta))) {
+                    rt_rc_possible_root(Some(payload))
+                }
+            } else if (rcIsMtActive(rc)) {
+                rt_rc_drop_mt_slow(payload)
+            } else ()
+        },
+        _ -> (),
+    }
+}
+
+pub extern "rc_trim" def rt_rc_trim(): Void = {
+    rcEnsureRuntimeHooks();
+    let _ = rt_rc_drain_drops(0);
+    let _ = rt_rc_collect_cycles();
+    let _ = rt_rc_drain_drops(0);
+    rcTrimSlabMemory()
+}
+
+// ============================================================================
+// 3. Lock-Free 2-Level Generation-Tagged `RcHandle` FFI Pin / Deref / Unpin
+// ============================================================================
+
+def rcHandleSlotBytes(): Int = {
+    let dummy: Cell RcHandleSlot = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(dummy)
+}
+
+def rcHandleLookupSlot(idx: Int): Option (Cell RcHandleSlot) =
+    if (idx < 0 || idx >= rcHandleMaxSlots()) None
+    else {
+        let cIdx = rcHandleChunkIndex(idx);
+        let chunks = __rtArrayDecay(gRcHandleDir().chunks);
+        let chunkAddr = __rtAtomicLoad(__rtIndex(chunks, cIdx), rcOrdAcquire());
+        if (chunkAddr == 0) None
+        else {
+            let arr: Cell RcHandleSlot = __rtPtrToCell(__rtIntToPtr(chunkAddr));
+            Some(__rtIndex(arr, rcHandleChunkSlot(idx)))
+        }
+    }
+
+def rcHandleGrowLocked(): Void = {
+    let cIdx = i32ToInt(@gRcHandleChunkCount());
+    if (cIdx >= rcHandleChunkSize()) {
+        c_abort()
+    } else {
+        let slotSz = rcHandleSlotBytes();
+        match c_calloc(rcHandleChunkSize(), slotSz) {
+            None -> c_abort(),
+            Some(raw) -> {
+                let arr: Cell RcHandleSlot = __rtPtrToCell(raw);
+                let baseIdx = cIdx * rcHandleChunkSize();
+                let initState = rcHandleStatePack(1, false);
+                let head = cell (@gRcHandleFreeHead());
+                let j = cell (rcHandleChunkSize() - 1);
+                while (@j >= 0) {
+                    let k = @j;
+                    let slot = __rtIndex(arr, k);
+                    __rtAtomicStore(slot.ptr, 0, rcOrdRelaxed());
+                    __rtAtomicStore(slot.gen_state, initState, rcOrdRelaxed());
+                    slot.next_free <- @head;
+                    head <- intToI32(baseIdx + k);
+                    j <- k - 1
+                };
+                let chunks = __rtArrayDecay(gRcHandleDir().chunks);
+                __rtAtomicStore(__rtIndex(chunks, cIdx), __rtPtrToInt(raw), rcOrdRelease());
+                if (cIdx == 0) {
+                    // First FFI pin keeps MT atomics active for foreign C/ObjC callback threads.
+                    rt_rc_mt_active_inc()
+                };
+                gRcHandleChunkCount() <- intToI32(cIdx + 1);
+                gRcHandleFreeHead() <- @head
+            },
+        }
+    }
+}
+
+def rcHandlePopGlobalLocked(): Int = {
+    if (i32ToInt(@gRcHandleFreeHead()) < 0) {
+        rcHandleGrowLocked()
+    };
+    let idx = i32ToInt(@gRcHandleFreeHead());
+    match rcHandleLookupSlot(idx) {
+        None -> { c_abort(); 0 },
+        Some(slot) -> {
+            gRcHandleFreeHead() <- @slot.next_free;
+            slot.next_free <- -1i32;
+            idx
+        },
+    }
+}
+
+def rcHandlePushGlobalLocked(idx: Int): Void =
+    match rcHandleLookupSlot(idx) {
+        Some(slot) -> {
+            slot.next_free <- @gRcHandleFreeHead();
+            gRcHandleFreeHead() <- intToI32(idx)
+        },
+        None -> (),
+    }
+
+def rcDetachHandleCacheHook(t: Cell RcThreadState): Void = {
+    let n = i32ToInt(@t.handle_cache_len);
+    if (n > 0) {
+        let cache = rcThrHandleCache(t);
+        rcAuxLock();
+        let i = cell 0;
+        while (@i < n) {
+            let k = @i;
+            rcHandlePushGlobalLocked(i32ToInt(@__rtIndex(cache, k)));
+            i <- k + 1
+        };
+        rcAuxUnlock();
+        t.handle_cache_len <- 0i32
+    }
+}
+
+def rcHandleAcquireSlot(t: Cell RcThreadState): Int = {
+    let n = i32ToInt(@t.handle_cache_len);
+    if (n > 0) {
+        let nextN = n - 1;
+        t.handle_cache_len <- intToI32(nextN);
+        i32ToInt(@__rtIndex(rcThrHandleCache(t), nextN))
+    } else {
+        rcAuxLock();
+        if (__rtAtomicLoad(gRcDetachHandlesHook(), rcOrdRelaxed()) == 0) {
+            __rtAtomicStore(gRcDetachHandlesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachHandleCacheHook)), rcOrdRelease())
+        };
+        let firstIdx = rcHandlePopGlobalLocked();
+        let cache = rcThrHandleCache(t);
+        let filled = cell 0;
+        while (@filled < 7 && i32ToInt(@gRcHandleFreeHead()) >= 0) {
+            let f = @filled;
+            __rtIndex(cache, f) <- intToI32(rcHandlePopGlobalLocked());
+            filled <- f + 1
+        };
+        rcAuxUnlock();
+        t.handle_cache_len <- intToI32(@filled);
+        firstIdx
+    }
+}
+
+def rcHandleReleaseSlotWithTls(tlsOpt: Option (Cell RcThreadState), idx: Int): Void =
+    match tlsOpt {
+        Some(t) if (@t.detached == 0i32) -> {
+            let n = i32ToInt(@t.handle_cache_len);
+            let cache = rcThrHandleCache(t);
+            if (n < rcHandleTlsCacheCap()) {
+                __rtIndex(cache, n) <- intToI32(idx);
+                t.handle_cache_len <- intToI32(n + 1)
+            } else {
+                // Flush upper half of TLS cache back to global free list in one batch.
+                let keep = rcHandleTlsCacheCap() / 2;
+                rcAuxLock();
+                let i = cell keep;
+                while (@i < n) {
+                    let k = @i;
+                    rcHandlePushGlobalLocked(i32ToInt(@__rtIndex(cache, k)));
+                    i <- k + 1
+                };
+                rcAuxUnlock();
+                __rtIndex(cache, keep) <- intToI32(idx);
+                t.handle_cache_len <- intToI32(keep + 1)
+            }
+        },
+        _ -> {
+            rcAuxLock();
+            rcHandlePushGlobalLocked(idx);
+            rcAuxUnlock()
+        },
+    }
+
+pub extern "rc_pin" def rt_rc_pin(objOpt: Option Ptr): Int =
+    match objOpt {
+        None -> 0,
+        Some(p) -> {
+            if (rcIsValidHeapPtr(p)) {
+                let cellRc = rcCountCell(p);
+                let cur0 = i32ToInt(__rtAtomicLoad(cellRc, rcOrdRelaxed()));
+                if (rcIsMtWaitFreeFast(cur0)) {
+                    let _ = __rtAtomicFetchAdd(cellRc, -1i32, rcOrdRelaxed());
+                    ()
+                } else {
+                    rcMarkMtInternal(Some(p));
+                    rt_rc_dup(Some(p))
+                }
+            };
+            let t = rcGetTls();
+            let idx = rcHandleAcquireSlot(t);
+            match rcHandleLookupSlot(idx) {
+                None -> { c_abort(); 0 },
+                Some(slot) -> {
+                    let curState = __rtAtomicLoad(slot.gen_state, rcOrdRelaxed());
+                    let gen = rcHandleStateGen(curState);
+                    __rtAtomicStore(slot.ptr, __rtPtrToInt(p), rcOrdRelaxed());
+                    __rtAtomicStore(slot.gen_state, rcHandleStatePack(gen, true), rcOrdRelease());
+                    rcHandlePack(idx, gen)
+                },
+            }
+        },
+    }
+
+// Pin an already-owned freshly allocated wrapper box directly without extra `dup` + `drop`.
+pub extern "rc_pin_owned" def rt_rc_pin_owned(objOpt: Option Ptr): Int =
+    match objOpt {
+        None -> 0,
+        Some(p) -> {
+            if (rcIsValidHeapPtr(p) && rcLoadCountRelaxed(p) >= 0) rcMarkMtInternal(Some(p));
+            let t = rcGetTls();
+            let idx = rcHandleAcquireSlot(t);
+            match rcHandleLookupSlot(idx) {
+                None -> { c_abort(); 0 },
+                Some(slot) -> {
+                    let curState = __rtAtomicLoad(slot.gen_state, rcOrdRelaxed());
+                    let gen = rcHandleStateGen(curState);
+                    __rtAtomicStore(slot.ptr, __rtPtrToInt(p), rcOrdRelaxed());
+                    __rtAtomicStore(slot.gen_state, rcHandleStatePack(gen, true), rcOrdRelease());
+                    rcHandlePack(idx, gen)
+                },
+            }
+        },
+    }
+
+pub extern "rc_deref" def rt_rc_deref(handle: Int): Option Ptr =
+    if (handle <= 0) None
+    else {
+        let idx = rcHandleDecodeIdx(handle);
+        let gen = rcHandleDecodeGen(handle);
+        if (idx < 0 || idx >= rcHandleMaxSlots() || gen <= 0 || gen > rcHandleMaxGen()) None
+        else match rcHandleLookupSlot(idx) {
+            None -> None,
+            Some(slot) -> {
+                let st = __rtAtomicLoad(slot.gen_state, rcOrdAcquire());
+                if (rcHandleIsLiveForGen(st, gen)) {
+                    let pAddr = __rtAtomicLoad(slot.ptr, rcOrdRelaxed());
+                    if (pAddr != 0) Some(__rtIntToPtr(pAddr)) else None
+                } else None
+            },
+        }
+    }
+
+pub extern "rc_deref_checked" def rt_rc_deref_checked(handle: Int): Ptr =
+    match rt_rc_deref(handle) {
+        Some(p) -> p,
+        None -> {
+            fatalMsg("Sidra fatal: RcHandle use-after-free (dereference of invalid or unpinned handle)\n");
+            __rtIntToPtr(0)
+        },
+    }
+
+pub extern "rc_handle_is_valid" def rt_rc_handle_is_valid(handle: Int): Int32 =
+    match rt_rc_deref(handle) {
+        Some(_) -> 1i32,
+        None -> 0i32,
+    }
+
+pub extern "rc_unpin" def rt_rc_unpin(handle: Int): Void =
+    if (handle == 0) ()
+    else {
+        let idx = rcHandleDecodeIdx(handle);
+        let gen = rcHandleDecodeGen(handle);
+        if (handle < 0 || idx < 0 || idx >= rcHandleMaxSlots() || gen <= 0 || gen > rcHandleMaxGen()) {
+            fatalMsg("Sidra fatal: RcHandle double-free (unpin of invalid or already-unpinned handle)\n")
+        } else {
+            match rcHandleLookupSlot(idx) {
+                None ->
+                    fatalMsg("Sidra fatal: RcHandle double-free (unpin of invalid or already-unpinned handle)\n"),
+                Some(slot) -> {
+                    let expected = rcHandleStatePack(gen, true);
+                    let nextState = rcHandleStatePack(rcHandleNextGen(gen), false);
+                    if (!__rtAtomicCas(slot.gen_state, expected, nextState, rcOrdAcqRel(), rcOrdAcquire())) {
+                        fatalMsg("Sidra fatal: RcHandle double-free (unpin of invalid or already-unpinned handle)\n")
+                    } else {
+                        let pAddr = __rtAtomicLoad(slot.ptr, rcOrdRelaxed());
+                        __rtAtomicStore(slot.ptr, 0, rcOrdRelaxed());
+                        let tlsOpt = @tlsRcThreadState();
+                        rcHandleReleaseSlotWithTls(tlsOpt, idx);
+                        if (pAddr != 0) {
+                            let p = __rtIntToPtr(pAddr);
+                            if (rcIsValidHeapPtr(p)) {
+                                let cellRc = rcCountCell(p);
+                                let cur0 = i32ToInt(__rtAtomicLoad(cellRc, rcOrdRelaxed()));
+                                if (rcIsMtWaitFreeFast(cur0)) {
+                                    let oldI32 = __rtAtomicFetchAdd(cellRc, 1i32, rcOrdRelease());
+                                    if (oldI32 == -1i32) {
+                                        let _ = __rtAtomicLoad(cellRc, rcOrdAcquire());
+                                        match tlsOpt {
+                                            Some(t) -> rcDropDestroyWithTls(t, p),
+                                            None -> rt_rc_destroy_obj(Some(p)),
+                                        }
+                                    }
+                                } else {
+                                    rt_rc_drop(Some(p))
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+pub extern "rc_pinned_count" def rt_rc_pinned_count(): Int = {
+    let nChunks = i32ToInt(__rtAtomicLoad(gRcHandleChunkCount(), rcOrdAcquire()));
+    let chunks = __rtArrayDecay(gRcHandleDir().chunks);
+    let total = cell 0;
+    let ci = cell 0;
+    while (@ci < nChunks) {
+        let c = @ci;
+        let chunkAddr = __rtAtomicLoad(__rtIndex(chunks, c), rcOrdAcquire());
+        if (chunkAddr != 0) {
+            let arr: Cell RcHandleSlot = __rtPtrToCell(__rtIntToPtr(chunkAddr));
+            let si = cell 0;
+            while (@si < rcHandleChunkSize()) {
+                let s = @si;
+                let st = __rtAtomicLoad(__rtIndex(arr, s).gen_state, rcOrdAcquire());
+                if (rcHandleStateActive(st)) {
+                    total <- @total + 1
+                };
+                si <- s + 1
+            }
+        };
+        ci <- c + 1
+    };
+    @total
+}
+
+pub extern "rc_load_count" def rt_rc_load_count(payload: Ptr): Int32 =
+    __rtAtomicLoad(rcCountCell(payload), rcOrdAcquire())
+
+pub extern "rc_load_header" def rt_rc_load_header(payload: Ptr): Int =
+    rcLoadHeader(payload)
+
+// ============================================================================
+// 4. Re-entrant Thread-Safe Globals Init-Once (`rc_run_globals_init_once`)
+// ============================================================================
+
+extern data RcGinitFrame {
+    state_ptr: Int,
+    prev:      Option (Cell RcGinitFrame),
+}
+
+def muRcGinit(): Ptr = c_static_mutex(4i32)
+def cvRcGinit(): Ptr = c_static_cond(2i32)
+
+def rcGetGinitActive(): Option (Cell RcGinitFrame) = {
+    let cur = c_os_tls_swap_ginit_active(None);
+    let _ = c_os_tls_swap_ginit_active(cur);
+    match cur {
+        Some(p) -> Some(__rtPtrToCell(p)),
+        None -> None,
+    }
+}
+
+def rcIsCurrentThreadIniting(stateAddr: Int): Bool = {
+    let cur: Cell (Option (Cell RcGinitFrame)) = cell (rcGetGinitActive());
+    let found = cell false;
+    while (!@found && match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            Some(f) -> {
+                if (@f.state_ptr == stateAddr) found <- true
+                else cur <- @f.prev
+            },
+            None -> (),
+        }
+    };
+    @found
+}
+
+pub extern "rc_run_globals_init_once" def rt_rc_run_globals_init_once(
+    stateOpt: Option (Cell Int32),
+    initFnOpt: Option Ptr
+): Void = match (stateOpt, initFnOpt) {
+    (Some(state), Some(initFn)) ->
+        if (__rtAtomicLoad(state, rcOrdAcquire()) == 2i32) ()
+        else {
+            let stateAddr = __rtPtrToInt(__rtCellToPtr(state));
+            c_mutex_lock(muRcGinit());
+            let cur = __rtAtomicLoad(state, rcOrdRelaxed());
+            if (cur == 2i32) {
+                c_mutex_unlock(muRcGinit())
+            } else if (cur == 1i32) {
+                if (rcIsCurrentThreadIniting(stateAddr)) {
+                    c_mutex_unlock(muRcGinit())
+                } else {
+                    while (__rtAtomicLoad(state, rcOrdRelaxed()) == 1i32) {
+                        c_cond_wait(cvRcGinit(), muRcGinit())
+                    };
+                    c_mutex_unlock(muRcGinit())
+                }
+            } else {
+                __rtAtomicStore(state, 1i32, rcOrdRelaxed());
+                let frame: Cell RcGinitFrame = __rtAlloca();
+                let prevOpt = rcGetGinitActive();
+                frame.state_ptr <- stateAddr;
+                frame.prev <- prevOpt;
+                let _ = c_os_tls_swap_ginit_active(Some(__rtCellToPtr(frame)));
+                c_mutex_unlock(muRcGinit());
+                callRcVoidFn(initFn);
+                let prevPtr: Option Ptr = match prevOpt {
+                    Some(pf) -> Some(__rtCellToPtr(pf)),
+                    None -> None,
+                };
+                let _ = c_os_tls_swap_ginit_active(prevPtr);
+                c_mutex_lock(muRcGinit());
+                __rtAtomicStore(state, 2i32, rcOrdRelease());
+                c_cond_broadcast(cvRcGinit());
+                c_mutex_unlock(muRcGinit())
+            }
+        },
+    _ -> (),
+}
+
+// ============================================================================
+// 5. Scoped Storage (16B-Aligned with 8B Immortal Header) & Noscan Region Pool
+// ============================================================================
+
+pub extern "sdr_scoped_alloc" def rt_sdr_scoped_alloc(bytes: Int): Ptr = {
+    let req = if (bytes > 0) bytes else 1;
+    match c_malloc(req + 16) {
+        Some(raw) -> {
+            let hdrCell: Cell Int = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(raw) + 8));
+            hdrCell <- rcPackHeader(0, rcClassImmortal(), rcColorBlack(), false, false, false, false, rcDescNoscan());
+            __rtIntToPtr(__rtPtrToInt(raw) + 16)
+        },
+        None -> {
+            fatalMsg("Sidra scoped allocation failed\n");
+            __rtIntToPtr(0)
+        },
+    }
+}
+
+pub extern "sdr_scoped_free" def rt_sdr_scoped_free(memory: Option Ptr): Void =
+    match memory {
+        Some(p) if (rcIsValidHeapPtr(p)) -> c_free(Some(__rtIntToPtr(__rtPtrToInt(p) - 16))),
+        _ -> (),
+    }
+
+extern data RcRegionSlab {
+    next:  Option (Cell RcRegionSlab),
+    used:  Int,
+    words: CArray N2048 Int,
+}
+
+extern data RcRegion {
+    head: Option (Cell RcRegionSlab),
+    tail: Option (Cell RcRegionSlab),
+}
+
+def muRcRegionPool(): Ptr = c_static_mutex(2i32)
+def gRcRegionPool(): Cell (Option (Cell RcRegionSlab)) = __rtGlobal("__sdr_rc_region_pool")
+def gRcRegionPoolCount(): Cell Int = __rtGlobal("__sdr_rc_region_pool_count")
+def rcRegionWords(): Int = 2048
+def rcRegionPoolLimit(): Int = 64
+
+def rcRegionSlabBytes(): Int = {
+    let dummy: Cell RcRegionSlab = __rtPtrToCell(__rtIntToPtr(0));
+    __rtSizeOf(dummy)
+}
+
+def rcRegionSlabWords(slab: Cell RcRegionSlab): Cell Int = __rtArrayDecay(slab.words)
+
+def rcRegionFreeSlabs(headOpt: Option (Cell RcRegionSlab)): Void = {
+    let cur: Cell (Option (Cell RcRegionSlab)) = cell headOpt;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            None -> { done <- true },
+            Some(s) -> {
+                let nextOpt = @s.next;
+                c_free(Some(__rtCellToPtr(s)));
+                cur <- nextOpt
+            },
+        }
+    }
+}
+
+def rcRegionGrow(region: Cell RcRegion): Cell RcRegionSlab = {
+    c_mutex_lock(muRcRegionPool());
+    let popped = @gRcRegionPool();
+    match popped {
+        Some(s) -> {
+            gRcRegionPool() <- @s.next;
+            gRcRegionPoolCount() <- @gRcRegionPoolCount() - 1
+        },
+        None -> (),
+    };
+    c_mutex_unlock(muRcRegionPool());
+    let slab: Cell RcRegionSlab = match popped {
+        Some(s) -> s,
+        None -> match c_malloc(rcRegionSlabBytes()) {
+            Some(raw) -> __rtPtrToCell(raw),
+            None -> { c_abort(); __rtPtrToCell(__rtIntToPtr(0)) },
+        },
+    };
+    slab.used <- 0;
+    slab.next <- @region.head;
+    match @region.tail {
+        None -> { region.tail <- Some(slab) },
+        Some(_) -> (),
+    };
+    region.head <- Some(slab);
+    slab
+}
+
+pub extern "sdr_region_alloc" def rt_sdr_region_alloc(region: Cell RcRegion, bytes: Int): Ptr = {
+    if (bytes <= 0 || bytes > rcRegionWords() * 8) {
+        c_abort()
+    };
+    let words = (bytes + 7) / 8;
+    let slab = match @region.head {
+        Some(s) ->
+            if (words > rcRegionWords() - @s.used) rcRegionGrow(region)
+            else s,
+        None -> rcRegionGrow(region),
+    };
+    let u = @slab.used;
+    slab.used <- u + words;
+    __rtCellToPtr(__rtIndex(rcRegionSlabWords(slab), u))
+}
+
+pub extern "sdr_region_release" def rt_sdr_region_release(region: Cell RcRegion): Void =
+    match @region.head {
+        None -> (),
+        Some(head) -> {
+            let excess: Cell (Option (Cell RcRegionSlab)) = cell Some(head);
+            let tailAddr = match @region.tail {
+                Some(t) -> __rtPtrToInt(__rtCellToPtr(t)),
+                None -> 0,
+            };
+            c_mutex_lock(muRcRegionPool());
+            let avail = rcRegionPoolLimit() - @gRcRegionPoolCount();
+            if (avail > 0) {
+                let last: Cell (Cell RcRegionSlab) = cell head;
+                let kept = cell 1;
+                let walking = cell true;
+                while (@walking && @kept < avail) {
+                    let curLast = @last;
+                    if (__rtPtrToInt(__rtCellToPtr(curLast)) == tailAddr) {
+                        walking <- false
+                    } else {
+                        match @curLast.next {
+                            Some(nxt) -> {
+                                last <- nxt;
+                                kept <- @kept + 1
+                            },
+                            None -> { walking <- false },
+                        }
+                    }
+                };
+                let finalLast = @last;
+                excess <- @finalLast.next;
+                finalLast.next <- @gRcRegionPool();
+                gRcRegionPool() <- Some(head);
+                gRcRegionPoolCount() <- @gRcRegionPoolCount() + @kept
+            };
+            c_mutex_unlock(muRcRegionPool());
+            region.head <- None;
+            region.tail <- None;
+            rcRegionFreeSlabs(@excess)
+        },
+    }
+
+pub extern "sdr_region_trim" def rt_sdr_region_trim(): Void = {
+    c_mutex_lock(muRcRegionPool());
+    let slab = @gRcRegionPool();
+    gRcRegionPool() <- None;
+    gRcRegionPoolCount() <- 0;
+    c_mutex_unlock(muRcRegionPool());
+    rcRegionFreeSlabs(slab)
+}

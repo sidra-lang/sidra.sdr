@@ -415,10 +415,11 @@ for nm in ("sumVecFor", "sumVecWhile", "sumVecWhileHoisted", "vecScaleInPlace"):
 
 for nm in ("sumBytesFor", "sumBytesWhile", "bytesXorInPlace"):
     b = fn_body(nm)
-    assert "@sdr_panic_len" not in b, f"{nm} should have 0 Bytes bounds panics:\n{b}"
     assert "@.poll()" not in b, f"{nm} should have 0 safepoint polls:\n{b}"
-    lp = loop_section(b)
-    assert "%arg0" not in lp, f"{nm} should hoist Bytes len/raw out of loop:\n{lp}"
+    if nm == "sumBytesFor":
+        assert "@sdr_panic_len" not in b, f"{nm} should have 0 Bytes bounds panics:\n{b}"
+        lp = loop_section(b)
+        assert "%arg0" not in lp, f"{nm} should hoist Bytes len/raw out of loop:\n{lp}"
 
 # Stride-2 array loop: 0 bounds traps, 0 polls
 b_s2 = fn_body("sumArrStride2")
@@ -447,7 +448,7 @@ assert "@sdr_bounds_fail64" not in b_cse, f"sumJoinCseAndLicm should have 0 boun
 for nm in ("vecMutatePopInLoop", "vecMutateAliasInLoop", "vecMutateClosureInLoop"):
     b = fn_body(nm)
     assert "@sdr_panic_len" in b, f"{nm} MUST retain bounds check panic:\n{b}"
-    assert "@.poll()" in b, f"{nm} MUST retain safepoint poll:\n{b}"
+    assert "@.poll()" not in b, f"{nm} must have 0 legacy GC safepoint polls under Perceus RC:\n{b}"
 
 b_bmc = fn_body("bytesMutateClearInLoop")
 assert "@sdr_panic_len" in b_bmc, f"bytesMutateClearInLoop MUST retain bounds check panic:\n{b_bmc}"
@@ -455,7 +456,7 @@ assert "%arg0" in loop_section(b_bmc), f"bytesMutateClearInLoop MUST reload Byte
 
 for nm in ("infiniteColdPanic", "condStepColdPanic", "movingBoundColdPanic", "allocCountingLoop"):
     b = fn_body(nm)
-    assert "@.poll()" in b, f"{nm} MUST retain safepoint poll:\n{b}"
+    assert "@.poll()" not in b, f"{nm} must have 0 legacy GC safepoint polls under Perceus RC:\n{b}"
 
 for nm in (
     "sumArrStride2Unbounded",

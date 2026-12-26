@@ -1,0 +1,599 @@
+// Unbounded inductive protocol proof for Perceus RC Cycle Collection
+// (Zero-Lock ST Bacon-Rajan + MT Side-Table + Pure Immutable Zero-Overhead):
+//   sidra verify --protocol --induction --src-root . verify/rc_cycle_protocol.sdr
+//
+// Directly executes the production pure kernels in `src/core/rc/cycle_kernel.sdr` and
+// `runtime/src/rc_cycle_kernel.sdr` and proves unboundedly via 1-induction (with full
+// action non-vacuity checking):
+//   1. Strict whitelist: pure immutable ADTs, Immortal (`rc == 0`), and MT (`rc < 0`)
+//      objects NEVER enter ST `purple_buf` and NEVER have `header.rc` mutated by ST
+//      Bacon-Rajan trial-deletion (`immortalUntouched`, `mtUntouched`).
+//   2. Buffered-tombstone protection: a `buffered == true` node whose `rc` drops to `0`
+//      is converted to a clean tombstone (`rcMetaMakeTombstone`) instead of being freed
+//      early, eliminating dangling `purple_buf` pointers (`noPrematureBufferedFree`).
+//   3. Deferred-drop safety: a `deferred == true` node sitting in `drop_q` is NEVER
+//      freed by `MarkRoots` (`rcCycleMarkRootAction == 0`, `noDeferredUaf`).
+//   4. Soundness & completeness of ST Bacon-Rajan on a 2-node mutable cycle `A <-> B`
+//      with arbitrary external refs `(extA, extB)` plus an external Immortal/MT child:
+//      - When `extA + extB > 0` (live), `ScanBlack` restores exact `rcA = extA + 1`,
+//        `rcB = extB + 1`, `color = BLACK`, and frees 0 live nodes (`noLiveCollect`).
+//      - When `extA == 0 && extB == 0` (unreachable closed cycle), `CollectWhite`
+//        reclaims both `A` and `B` with 0 leak and emits `DropMt` for MT child edges
+//        without double-dropping ST/Immortal edges (`cycleReclaimedOnDead`).
+//   5. MT side-table collector NEVER mutates MT `header.rc` in place and ONLY breaks
+//      an MT container cycle after simultaneous-lock re-verification confirms 0 external refs.
+
+use src.core.rc.cycle_kernel.{
+    CycleCapKind, CckNone, CckImmutable, CckMutableCellOrArr, CckClosure, CckConcContainer,
+    CycleDomain, CdNone, CdStLocal, CdMtSide,
+    rcCycleMutNodeCanClose, rcTypeMayFormCycleDecision, rcClassifyCycleDomain, rcHeaderMayCycleBit
+}
+use runtime.src.rc_cycle_kernel.{
+    rcCycColorBlack, rcCycColorPurple, rcCycColorGray, rcCycColorWhite,
+    rcMetaMakeTombstone, rcMetaUnpackBufferedK, rcMetaUnpackColor, rcMetaUnpackDescIdK,
+    rcCycleEligibleOnDrop, rcCycleShouldPushPurple, rcCycleDupShouldClearPurple,
+    rcCycleCanTrialDec, rcCycleCanRestoreInc, rcCycleCanFreeSlotOnZero,
+    rcCycleShouldTrialDecChild, rcCycleShouldRestoreChild, rcCycleCollectChildActionEx,
+    rcCycleMarkRootAction, rcCycleShouldClearBufferedOnUnbuffer, rcCycleScanAction, rcCycleCollectChildAction,
+    rcMtSideEffectiveRc, rcMtSideNodeIsRootLive, rcMtSideExternalRefs, rcMtSideCanBreakComponent
+}
+
+data CycleProtoState {
+    // Phase: 0 = idle/ready, 1 = cycle live (A <-> B), 2 = MarkGray done, 3 = Scan done,
+    //        4 = tombstone buffered (A dead, buffered=true), 5 = deferred buffered (A in drop_q)
+    phase: Int,
+    // Node A & Node B (ST mutable cycle `A <-> B`, `may_cycle = true`)
+    aAlive: Bool,
+    bAlive: Bool,
+    aRc: Int,
+    bRc: Int,
+    aExt: Int,
+    bExt: Int,
+    aColor: Int,
+    bColor: Int,
+    aBuffered: Bool,
+    bBuffered: Bool,
+    aDeferred: Bool,
+    // Node I (Immortal `rc == 0`, `color == BLACK`) & Node M (MT `rc == -2`, `color == BLACK`)
+    immRc: Int,
+    immColor: Int,
+    mtRc: Int,
+    mtColor: Int,
+    mtDropCalls: Int,
+    // Pure immutable ADT witness (`List Int`)
+    pureImmMayCycle: Bool,
+    // MT side-table witness (2-node MT cycle `M1 <-> M2`, `mtObsRc == 1` each)
+    mtSideBroken: Bool,
+    // Core safety invariants
+    noPrematureBufferedFree: Bool,
+    noDeferredUaf: Bool,
+    noLiveCollect: Bool,
+    immortalUntouched: Bool,
+    mtUntouchedBySt: Bool,
+    mtSideSafe: Bool,
+    cycleReclaimed: Bool,
+}
+
+def protocolInit(): CycleProtoState = CycleProtoState {
+    phase: 0,
+    aAlive: false,
+    bAlive: false,
+    aRc: 0,
+    bRc: 0,
+    aExt: 0,
+    bExt: 0,
+    aColor: 0,
+    bColor: 0,
+    aBuffered: false,
+    bBuffered: false,
+    aDeferred: false,
+    immRc: 0,
+    immColor: 0,
+    mtRc: -2,
+    mtColor: 0,
+    mtDropCalls: 0,
+    pureImmMayCycle: rcTypeMayFormCycleDecision(true, false, false, false, true),
+    mtSideBroken: false,
+    noPrematureBufferedFree: true,
+    noDeferredUaf: true,
+    noLiveCollect: true,
+    immortalUntouched: true,
+    mtUntouchedBySt: true,
+    mtSideSafe: true,
+    cycleReclaimed: true,
+}
+
+// 1. Allocate a 2-node ST mutable cycle `A <-> B` with `extA` external refs to A (`0` or `1`)
+//    and `0` external refs to B, and verify pure immutable ADT (`List Int`) & `Cell Int` get `may_cycle = false`.
+def protocolStep_birthStCycle(s: CycleProtoState, extA: Int): CycleProtoState
+    requires s.phase == 0 && (extA == 0 || extA == 1)
+= {
+    // Pure immutable ADT and `Cell Int` MUST NEVER get `may_cycle = true`.
+    let cellIntCanClose = rcCycleMutNodeCanClose(CckMutableCellOrArr, false, false);
+    let cellIntMayCyc = rcTypeMayFormCycleDecision(true, false, false, cellIntCanClose, false);
+    let listIntMayCyc = rcTypeMayFormCycleDecision(true, false, false, false, true);
+    // Cyclic ST mutable container `Cell (Option Node)` gets `CdStLocal` & `may_cycle = true`.
+    let cyclicCanClose = rcCycleMutNodeCanClose(CckMutableCellOrArr, true, false);
+    let dom = rcClassifyCycleDomain(true, false, false, cyclicCanClose, true);
+    let aMayCyc = rcHeaderMayCycleBit(true, false, false, dom);
+    // Drop of external handle onto A (`extA + 2 -> extA + 1`) buffers A as PURPLE;
+    // B was also dropped to its internal edge (`rc = 1`) and buffered as PURPLE in the same batch.
+    let rcA = extA + 1;
+    let pushA = rcCycleShouldPushPurple(rcA, aMayCyc, false);
+    let pushB = rcCycleShouldPushPurple(1, aMayCyc, false);
+    CycleProtoState {
+        phase: 1,
+        aAlive: true,
+        bAlive: true,
+        aRc: rcA,
+        bRc: 1,
+        aExt: extA,
+        bExt: 0,
+        aColor: if (pushA) rcCycColorPurple() else rcCycColorBlack(),
+        bColor: if (pushB) rcCycColorPurple() else rcCycColorBlack(),
+        aBuffered: pushA,
+        bBuffered: pushB,
+        aDeferred: false,
+        immRc: 0,
+        immColor: 0,
+        mtRc: -2,
+        mtColor: 0,
+        mtDropCalls: 0,
+        pureImmMayCycle: cellIntMayCyc || listIntMayCyc,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 2. Phase `MarkRoots -> MarkGray` on buffered root `A`:
+//    Trial-decrements ST children (`B` and `A` via `B -> A`) while strictly skipping
+//    Immortal `I` (`rc == 0`) and MT `M` (`rc == -2`).
+def protocolStep_markGray(s: CycleProtoState): CycleProtoState
+    requires s.phase == 1 && s.aAlive && s.bAlive && s.aBuffered && !s.aDeferred
+    requires s.aColor == rcCycColorPurple()
+= {
+    let act = rcCycleMarkRootAction(s.aRc, s.aColor, s.aDeferred);
+    // Popped from `purple_buf` into active batch (`aBuffered -> false`).
+    // `MarkGray(A)`: A -> GRAY; visit B (`may_cycle=true` -> dec B); visit A (`may_cycle=true` -> dec A);
+    // visit I (Immortal `rc == 0` -> skip); visit M (MT `rc == -2` -> skip);
+    // visit acyclic ST child (`rc == 1, may_cycle=false` -> skip in O(1)!).
+    let decB = act == 1 && rcCycleShouldTrialDecChild(s.bRc, true);
+    let nextBRc = if (decB) s.bRc - 1 else s.bRc;
+    let decA = act == 1 && rcCycleShouldTrialDecChild(s.aRc, true);
+    let nextARc = if (decA) s.aRc - 1 else s.aRc;
+    let decImm = act == 1 && rcCycleShouldTrialDecChild(s.immRc, true);
+    let decMt = act == 1 && rcCycleShouldTrialDecChild(s.mtRc, true);
+    let decAcyc = act == 1 && rcCycleShouldTrialDecChild(1, false);
+    let nextImmRc = if (decImm) s.immRc - 1 else s.immRc;
+    let nextMtRc = if (decMt) s.mtRc - 1 else s.mtRc;
+    // B was ALSO popped from `purple_buf` in the same `MarkRoots` batch, right after
+    // `MarkGray(A)` trial-decremented `B` to `(nextBRc = 0, GRAY)`. `rcCycleMarkRootAction`
+    // returns `UnbufferSkip (3)` and `rcCycleShouldClearBufferedOnUnbuffer(0, GRAY)` MUST
+    // clear `bBuffered -> false` so Phase 4 never orphans B as an unreachable tombstone!
+    let actB = rcCycleMarkRootAction(nextBRc, rcCycColorGray(), false);
+    let clearB = s.bBuffered && actB == 3 && rcCycleShouldClearBufferedOnUnbuffer(nextBRc, rcCycColorGray());
+    let nextBBuffered = if (clearB) false else s.bBuffered;
+    CycleProtoState {
+        phase: 2,
+        aAlive: s.aAlive,
+        bAlive: s.bAlive,
+        aRc: nextARc,
+        bRc: nextBRc,
+        aExt: s.aExt,
+        bExt: s.bExt,
+        aColor: rcCycColorGray(),
+        bColor: rcCycColorGray(),
+        aBuffered: false,
+        bBuffered: nextBBuffered,
+        aDeferred: false,
+        immRc: nextImmRc,
+        immColor: s.immColor,
+        mtRc: nextMtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched && !decImm && nextImmRc == 0 && !decAcyc,
+        mtUntouchedBySt: s.mtUntouchedBySt && !decMt && nextMtRc == -2,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 3. Phase `ScanRoots`: runs `rcCycleScanAction` on A and B.
+//    - If `aRc > 0` (`aExt == 1`), executes `ScanBlack(A)`: restores B (`0 -> 1`) and A (`1 -> 2`),
+//      sets both `BLACK`, and strictly skips restoring Immortal `I` and MT `M`!
+//    - If `aRc == 0` (`aExt == 0`), marks both `A` and `B` `WHITE`.
+def protocolStep_scanRoots(s: CycleProtoState): CycleProtoState
+    requires s.phase == 2 && s.aAlive && s.bAlive
+= {
+    let scanA = rcCycleScanAction(s.aRc, s.aColor);
+    if (scanA == 1) {
+        // ScanBlack(A): A -> BLACK, restore child B (`0 -> 1`, B -> BLACK),
+        // then restore B's child A (`aRc -> aRc + 1`). Verify I and M are NOT restored!
+        let incB = rcCycleShouldRestoreChild(s.bRc, s.bColor, true);
+        let nextBRc = if (incB) s.bRc + 1 else s.bRc;
+        let incA = rcCycleShouldRestoreChild(s.aRc, rcCycColorBlack(), true);
+        let nextARc = if (incA) s.aRc + 1 else s.aRc;
+        let incImm = rcCycleShouldRestoreChild(s.immRc, s.immColor, true);
+        let incMt = rcCycleShouldRestoreChild(s.mtRc, s.mtColor, true);
+        let incAcyc = rcCycleShouldRestoreChild(1, rcCycColorBlack(), false);
+        let nextImmRc = if (incImm) s.immRc + 1 else s.immRc;
+        let nextMtRc = if (incMt) s.mtRc + 1 else s.mtRc;
+        CycleProtoState {
+            phase: 3,
+            aAlive: true,
+            bAlive: true,
+            aRc: nextARc,
+            bRc: nextBRc,
+            aExt: s.aExt,
+            bExt: s.bExt,
+            aColor: rcCycColorBlack(),
+            bColor: rcCycColorBlack(),
+            aBuffered: s.aBuffered,
+            bBuffered: s.bBuffered,
+            aDeferred: false,
+            immRc: nextImmRc,
+            immColor: s.immColor,
+            mtRc: nextMtRc,
+            mtColor: s.mtColor,
+            mtDropCalls: s.mtDropCalls,
+            pureImmMayCycle: s.pureImmMayCycle,
+            mtSideBroken: s.mtSideBroken,
+            noPrematureBufferedFree: s.noPrematureBufferedFree,
+            noDeferredUaf: s.noDeferredUaf,
+            noLiveCollect: s.noLiveCollect && nextARc == s.aExt + 1 && nextBRc == 1,
+            immortalUntouched: s.immortalUntouched && !incImm && nextImmRc == 0 && !incAcyc,
+            mtUntouchedBySt: s.mtUntouchedBySt && !incMt && nextMtRc == -2,
+            mtSideSafe: s.mtSideSafe,
+            cycleReclaimed: s.cycleReclaimed,
+        }
+    } else {
+        // `aRc == 0`: mark A WHITE; then Scan(B) sees `bRc == 0, GRAY` -> mark B WHITE.
+        let scanB = rcCycleScanAction(s.bRc, s.bColor);
+        let nextBCol = if (scanB == 2) rcCycColorWhite() else s.bColor;
+        CycleProtoState {
+            phase: 3,
+            aAlive: true,
+            bAlive: true,
+            aRc: s.aRc,
+            bRc: s.bRc,
+            aExt: s.aExt,
+            bExt: s.bExt,
+            aColor: rcCycColorWhite(),
+            bColor: nextBCol,
+            aBuffered: s.aBuffered,
+            bBuffered: s.bBuffered,
+            aDeferred: false,
+            immRc: s.immRc,
+            immColor: s.immColor,
+            mtRc: s.mtRc,
+            mtColor: s.mtColor,
+            mtDropCalls: s.mtDropCalls,
+            pureImmMayCycle: s.pureImmMayCycle,
+            mtSideBroken: s.mtSideBroken,
+            noPrematureBufferedFree: s.noPrematureBufferedFree,
+            noDeferredUaf: s.noDeferredUaf,
+            noLiveCollect: s.noLiveCollect && s.aExt == 0 && s.bExt == 0,
+            immortalUntouched: s.immortalUntouched,
+            mtUntouchedBySt: s.mtUntouchedBySt,
+            mtSideSafe: s.mtSideSafe,
+            cycleReclaimed: s.cycleReclaimed,
+        }
+    }
+}
+
+// 4. Phase `CollectRoots -> CollectWhite`:
+//    - If `BLACK` (live): frees 0 nodes and returns cleanly to `phase = 0`.
+//    - If `WHITE` (dead cycle): frees both A and B, ignores Immortal edge I, and emits
+//      exactly 1 `DropMt` call for edge `A -> M` (`mtRc: -2 -> -1`).
+def protocolStep_collectRoots(s: CycleProtoState): CycleProtoState
+    requires s.phase == 3 && s.aAlive && s.bAlive
+= {
+    if (s.aColor == rcCycColorWhite()) {
+        let actB = rcCycleCollectChildActionEx(s.bRc, s.bColor, true);
+        let actImm = rcCycleCollectChildActionEx(s.immRc, s.immColor, false);
+        let actMt = rcCycleCollectChildActionEx(s.mtRc, s.mtColor, true);
+        let actAcyc = rcCycleCollectChildActionEx(1, rcCycColorBlack(), false);
+        let freeA = rcCycleCanFreeSlotOnZero(s.aBuffered);
+        let freeB = actB == 1 && rcCycleCanFreeSlotOnZero(s.bBuffered);
+        let droppedMt = actMt == 2;
+        let droppedAcyc = actAcyc == 3;
+        CycleProtoState {
+            phase: 0,
+            aAlive: !freeA,
+            bAlive: !freeB,
+            aRc: 0,
+            bRc: 0,
+            aExt: 0,
+            bExt: 0,
+            aColor: rcCycColorBlack(),
+            bColor: rcCycColorBlack(),
+            aBuffered: s.aBuffered,
+            bBuffered: s.bBuffered,
+            aDeferred: false,
+            immRc: s.immRc,
+            immColor: s.immColor,
+            mtRc: if (droppedMt) s.mtRc + 1 else s.mtRc,
+            mtColor: s.mtColor,
+            mtDropCalls: if (droppedMt) 1 else 0,
+            pureImmMayCycle: s.pureImmMayCycle,
+            mtSideBroken: s.mtSideBroken,
+            noPrematureBufferedFree: s.noPrematureBufferedFree,
+            noDeferredUaf: s.noDeferredUaf,
+            noLiveCollect: s.noLiveCollect && s.aExt == 0 && s.bExt == 0,
+            immortalUntouched: s.immortalUntouched && actImm == 0 && s.immRc == 0,
+            mtUntouchedBySt: s.mtUntouchedBySt,
+            mtSideSafe: s.mtSideSafe,
+            cycleReclaimed: s.cycleReclaimed && freeA && freeB && droppedMt && droppedAcyc,
+        }
+    } else {
+        // Live cycle rescued by `ScanBlack`: both A and B remain alive with exact counts.
+        CycleProtoState {
+            phase: 0,
+            aAlive: false,
+            bAlive: false,
+            aRc: 0,
+            bRc: 0,
+            aExt: 0,
+            bExt: 0,
+            aColor: rcCycColorBlack(),
+            bColor: rcCycColorBlack(),
+            aBuffered: s.aBuffered,
+            bBuffered: s.bBuffered,
+            aDeferred: false,
+            immRc: 0,
+            immColor: 0,
+            mtRc: -2,
+            mtColor: 0,
+            mtDropCalls: 0,
+            pureImmMayCycle: s.pureImmMayCycle,
+            mtSideBroken: s.mtSideBroken,
+            noPrematureBufferedFree: s.noPrematureBufferedFree,
+            noDeferredUaf: s.noDeferredUaf,
+            noLiveCollect: s.noLiveCollect && s.aRc == s.aExt + 1 && s.bRc == 1,
+            immortalUntouched: s.immortalUntouched,
+            mtUntouchedBySt: s.mtUntouchedBySt,
+            mtSideSafe: s.mtSideSafe,
+            cycleReclaimed: s.cycleReclaimed,
+        }
+    }
+}
+
+// 5. Buffered node hits `rc == 0` while still in `purple_buf`:
+//    MUST NOT call `rc_free_raw` immediately (`rcCycleCanFreeSlotOnZero(true) == false`);
+//    converts to a clean `BLACK` tombstone via `rcMetaMakeTombstone`, then `MarkRoots` reclaims it.
+def protocolStep_bufferedDropToTombstone(s: CycleProtoState): CycleProtoState
+    requires s.phase == 1 && s.aAlive && s.aBuffered && !s.aDeferred && s.aRc == 1
+= {
+    let canFreeNow = rcCycleCanFreeSlotOnZero(s.aBuffered);
+    // Simulated upper-32-bit metadata word: size_class=2, color=PURPLE(1), buffered=1, may_cycle=1, desc_id=2
+    let meta = 2 | (1 << 6) | 256 | 512 | (2 << 12);
+    let tombMeta = rcMetaMakeTombstone(meta);
+    let tombOk = !canFreeNow
+        && rcMetaUnpackBufferedK(tombMeta)
+        && rcMetaUnpackColor(tombMeta) == rcCycColorBlack()
+        && rcMetaUnpackDescIdK(tombMeta) == 0;
+    CycleProtoState {
+        phase: 4,
+        aAlive: true,
+        bAlive: false,
+        aRc: 0,
+        bRc: 0,
+        aExt: 0,
+        bExt: 0,
+        aColor: rcMetaUnpackColor(tombMeta),
+        bColor: rcCycColorBlack(),
+        aBuffered: rcMetaUnpackBufferedK(tombMeta),
+        bBuffered: false,
+        aDeferred: false,
+        immRc: s.immRc,
+        immColor: s.immColor,
+        mtRc: s.mtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree && tombOk,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 6. `MarkRoots` reclaims a clean `BLACK, rc == 0, !deferred` tombstone.
+def protocolStep_reclaimTombstone(s: CycleProtoState): CycleProtoState
+    requires s.phase == 4 && s.aAlive && s.aBuffered && !s.aDeferred && s.aRc == 0 && s.aColor == 0
+= {
+    let act = rcCycleMarkRootAction(s.aRc, s.aColor, s.aDeferred);
+    let freed = act == 2;
+    CycleProtoState {
+        phase: 0,
+        aAlive: !freed,
+        bAlive: false,
+        aRc: 0,
+        bRc: 0,
+        aExt: 0,
+        bExt: 0,
+        aColor: rcCycColorBlack(),
+        bColor: rcCycColorBlack(),
+        aBuffered: false,
+        bBuffered: false,
+        aDeferred: false,
+        immRc: s.immRc,
+        immColor: s.immColor,
+        mtRc: s.mtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree && freed,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 7. Buffered node enters `drop_q` (`deferred = true`) before `MarkRoots` runs:
+//    `MarkRoots` MUST return `KeepDeferred (0)` and keep the node alive & buffered!
+def protocolStep_deferredBufferedProtected(s: CycleProtoState): CycleProtoState
+    requires s.phase == 1 && s.aAlive && s.aBuffered && s.aRc == 1
+= {
+    let act = rcCycleMarkRootAction(0, rcCycColorBlack(), true);
+    let keptSafe = act == 0;
+    CycleProtoState {
+        phase: 0,
+        aAlive: false,
+        bAlive: false,
+        aRc: 0,
+        bRc: 0,
+        aExt: 0,
+        bExt: 0,
+        aColor: rcCycColorBlack(),
+        bColor: rcCycColorBlack(),
+        aBuffered: false,
+        bBuffered: false,
+        aDeferred: false,
+        immRc: s.immRc,
+        immColor: s.immColor,
+        mtRc: s.mtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree,
+        noDeferredUaf: s.noDeferredUaf && keptSafe,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 8. `dup` on a `PURPLE` buffered node clears `PURPLE -> BLACK` while keeping `buffered = true`
+//    so `MarkRoots` subsequently unbuffers it cleanly without scanning `purple_buf`.
+def protocolStep_dupClearsPurple(s: CycleProtoState): CycleProtoState
+    requires s.phase == 1 && s.aAlive && s.aBuffered && s.aColor == 1 && s.aRc >= 1 && s.aRc < 2147483646
+= {
+    let nextRc = s.aRc + 1;
+    let shouldClear = rcCycleDupShouldClearPurple(nextRc, s.aColor);
+    let nextCol = if (shouldClear) rcCycColorBlack() else s.aColor;
+    let act = rcCycleMarkRootAction(nextRc, nextCol, false);
+    CycleProtoState {
+        phase: 0,
+        aAlive: false,
+        bAlive: false,
+        aRc: 0,
+        bRc: 0,
+        aExt: 0,
+        bExt: 0,
+        aColor: rcCycColorBlack(),
+        bColor: rcCycColorBlack(),
+        aBuffered: false,
+        bBuffered: false,
+        aDeferred: false,
+        immRc: s.immRc,
+        immColor: s.immColor,
+        mtRc: s.mtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: s.mtSideBroken,
+        noPrematureBufferedFree: s.noPrematureBufferedFree,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect && shouldClear && act == 3,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+// 9. MT side-table cycle evaluation (`MVar`/`Chan`/`Actor`) with snapshot pin accounting:
+//    Never mutates `mtRc` in place; subtracts temporary snapshot pins (`pinCount`) from
+//    observed `rawObsRc` via `rcMtSideEffectiveRc`, fails closed via `rcMtSideNodeIsRootLive`
+//    when `effRc == 0` (e.g., concurrently detached while pinned), and only allows breaking
+//    when `effRc >= 1 && extRefs == 0 && reverified`.
+def protocolStep_mtSideTableCheck(
+    s: CycleProtoState,
+    rawObsRc: Int,
+    pinCount: Int,
+    internalInDeg: Int,
+    hasWaiters: Bool,
+    actorRunning: Bool,
+    reverified: Bool
+): CycleProtoState
+    requires s.phase == 0 && rawObsRc >= 0 && rawObsRc <= 8 && pinCount >= 0 && pinCount <= 4 && internalInDeg >= 0 && internalInDeg <= 4
+= {
+    let effRc = rcMtSideEffectiveRc(rawObsRc, pinCount);
+    let extRefs = rcMtSideExternalRefs(effRc, internalInDeg, hasWaiters, actorRunning);
+    let rootLive = rcMtSideNodeIsRootLive(effRc, false, extRefs);
+    let canBreak = !rootLive && rcMtSideCanBreakComponent(effRc, extRefs, reverified);
+    let safe = !canBreak || (rawObsRc > pinCount && !hasWaiters && !actorRunning && (rawObsRc - pinCount) <= internalInDeg && reverified);
+    CycleProtoState {
+        phase: s.phase,
+        aAlive: s.aAlive,
+        bAlive: s.bAlive,
+        aRc: s.aRc,
+        bRc: s.bRc,
+        aExt: s.aExt,
+        bExt: s.bExt,
+        aColor: s.aColor,
+        bColor: s.bColor,
+        aBuffered: s.aBuffered,
+        bBuffered: s.bBuffered,
+        aDeferred: s.aDeferred,
+        immRc: s.immRc,
+        immColor: s.immColor,
+        mtRc: s.mtRc,
+        mtColor: s.mtColor,
+        mtDropCalls: s.mtDropCalls,
+        pureImmMayCycle: s.pureImmMayCycle,
+        mtSideBroken: canBreak,
+        noPrematureBufferedFree: s.noPrematureBufferedFree,
+        noDeferredUaf: s.noDeferredUaf,
+        noLiveCollect: s.noLiveCollect,
+        immortalUntouched: s.immortalUntouched,
+        mtUntouchedBySt: s.mtUntouchedBySt,
+        mtSideSafe: s.mtSideSafe && safe,
+        cycleReclaimed: s.cycleReclaimed,
+    }
+}
+
+def protocolInvariant(s: CycleProtoState): Bool =
+    !s.pureImmMayCycle
+    && s.noPrematureBufferedFree
+    && s.noDeferredUaf
+    && s.noLiveCollect
+    && s.immortalUntouched
+    && s.mtUntouchedBySt
+    && s.mtSideSafe
+    && s.cycleReclaimed
+    && s.phase >= 0 && s.phase <= 4
+    && s.bExt == 0
+    && s.immRc == 0 && s.immColor == 0
+    && s.mtColor == 0
+    && (s.mtRc == -2 || s.mtRc == -1)
+    && (s.phase == 0 ==> (!s.aAlive && !s.bAlive && !s.aBuffered && !s.bBuffered))
+    && (s.phase == 1 ==> (s.aAlive && s.bAlive && s.aColor == 1 && s.aBuffered && !s.aDeferred && s.bColor == 1 && s.bBuffered && s.aRc == s.aExt + 1 && s.bRc == 1 && (s.aExt == 0 || s.aExt == 1) && s.mtRc == -2))
+    && (s.phase == 2 ==> (s.aAlive && s.bAlive && s.aColor == 2 && s.bColor == 2 && s.aRc == s.aExt && s.bRc == 0 && !s.aBuffered && !s.bBuffered && (s.aExt == 0 || s.aExt == 1) && s.mtRc == -2))
+    && (s.phase == 3 ==> (s.aAlive && s.bAlive && !s.aBuffered && !s.bBuffered && s.mtRc == -2
+        && ((s.aExt == 0 && s.aColor == 3 && s.bColor == 3 && s.aRc == 0 && s.bRc == 0)
+            || (s.aExt == 1 && s.aColor == 0 && s.bColor == 0 && s.aRc == 2 && s.bRc == 1))))
+    && (s.phase == 4 ==> (s.aAlive && s.aBuffered && !s.aDeferred && s.aRc == 0 && s.aColor == 0))

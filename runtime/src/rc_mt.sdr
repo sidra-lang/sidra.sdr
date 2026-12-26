@@ -1,0 +1,418 @@
+// Sidra Freestanding Biased ST -> MT Monotonic Upgrade & Iterative Graph Traversal
+// (`runtime/src/rc_mt.sdr`)
+//
+// Implements:
+//   - Verified freestanding workstack capacity & pruning kernels (`rcMtWorkNextCap`,
+//     `rcMtShouldUpgrade`, `rcMtNeedsChildScan`).
+//   - Lock-minimal `RcTypeDesc` descriptor registry (`rc_register_desc`,
+//     `rc_set_static_desc_table`, `rc_get_desc`).
+//   - Explicit O(1)-C-stack iterative workstack (`RcWorkStack`) with 64-slot stack
+//     inline fast path and overflow-safe heap growth (zero recursive stack overflow).
+//   - `rc_mark_mt`: monotonic irreversible ST -> MT graph upgrade across all reachable
+//     ST nodes prior to cross-thread publication, pruning Immortal (`0`) and already-MT
+//     (`< 0`) subgraphs in O(1) with TSan-safe disjoint 32-bit header loads.
+//   - `rc_mark_immortal` / `rc_mark_shell_immortal`: dynamic global constant immortalization.
+
+use rt_externs.*
+use rc_types.*
+use rc_types.kernel.*
+use rc_cycle_kernel.{rcMetaUnpackBufferedK, rcMetaUnpackColor}
+use rc_alloc.{rcUnbufferFromTlsPurple, rt_rc_mt_active_inc}
+
+extern ptr def callRcVisitChildrenFn(
+    fn: Ptr,
+    payload: Ptr,
+    cb: CFnPtr ((Option Ptr, Ptr) -> Void),
+    ctx: Ptr
+): Void
+
+extern ptr def callRcVisitChildrenRawFn(
+    fn: Ptr,
+    payload: Ptr,
+    cb: Ptr,
+    ctx: Ptr
+): Void
+
+extern ptr def callRcVisitCbFn(
+    cb: Ptr,
+    childOpt: Option Ptr,
+    ctx: Ptr
+): Void
+
+// ============================================================================
+// 1. Verified Freestanding Pure Kernels
+// ============================================================================
+
+// Overflow-safe workstack capacity doubling (`cap` in pointer elements, `8 * r` never wraps).
+// Returns `0` on overflow (caller aborts cleanly on OOM).
+pub verified def rcMtWorkNextCap(cap: Int): Int
+    requires cap >= 0
+    ensures r ->
+        (r == 0 || (r >= 64 && r > cap && __rtULe(r, 1152921504606846975) && __rtULe(r * 8, 9223372036854775800)))
+        && (cap <= 576460752303423487 ==> r > cap)
+= if (cap < 64) 64
+    else if (cap > 576460752303423487) 0
+    else cap * 2
+
+// O(1) pruning predicate for `rc_mark_mt`: strictly positive ST counts (`rc > 0`) upgrade
+// and traverse children; Immortal (`0`) and already-MT (`< 0`) nodes prune immediately.
+pub verified def rcMtShouldUpgrade(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> rc > 0) && (rc <= 0 ==> !r)
+= rc > 0
+
+// Exact descriptor filter for graph traversal (`rc_mark_mt` / `rc_mark_immortal`):
+// skips `NOSCAN` (`0`), `FOREIGN_PTR` (`3`), and concurrent handle payloads (`4..9`).
+pub verified def rcMtNeedsChildScan(descId: Int): Bool
+    ensures r -> (r <==> (descId == 1 || descId == 2 || descId >= 16))
+        && ((descId == 0 || (descId >= 3 && descId < 16)) ==> !r)
+= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()
+
+// Bijective 2-level lock-free descriptor directory indexing (`1024 chunks x 1024 slots = 1,048,576`).
+pub verified def rcDescChunkIndex(id: Int): Int
+    requires id >= 0 && id <= 1048575
+    ensures r -> r >= 0 && r < 1024 && r == (id >>> 10)
+= id >>> 10
+
+pub verified def rcDescChunkSlot(id: Int): Int
+    requires id >= 0 && id <= 1048575
+    ensures r -> r >= 0 && r < 1024 && (rcDescChunkIndex(id) * 1024 + r == id)
+= id & 1023
+
+// ============================================================================
+// 2. Lock-Free 2-Level Type Descriptor Registry (`desc_id >= 16`)
+// ============================================================================
+
+extern data RcDescDir {
+    chunks: CArray N1024 Int,
+}
+
+def muRcDesc(): Ptr = c_static_mutex(5i32)
+
+def gRcStaticDescTable(): Cell (Option (Cell RcTypeDesc)) = __rtGlobal("__sdr_rc_static_desc_table")
+def gRcStaticDescCount(): Cell Int = __rtGlobal("__sdr_rc_static_desc_count")
+def gRcDescDir(): Cell RcDescDir = __rtGlobal("__sdr_rc_desc_dir")
+def gRcDescCount(): Cell Int32 = __rtGlobal("__sdr_rc_desc_count")
+
+pub extern "rc_register_desc" def rt_rc_register_desc(desc: Cell RcTypeDesc): Int32 = {
+    c_mutex_lock(muRcDesc());
+    let curCnt = i32ToInt(__rtAtomicLoad(gRcDescCount(), rcOrdRelaxed()));
+    let id = if (curCnt < rcDescFirstUser()) rcDescFirstUser() else curCnt;
+    if (id > rcDescIdMask()) {
+        c_mutex_unlock(muRcDesc());
+        c_abort();
+        0i32
+    } else {
+        let cIdx = rcDescChunkIndex(id);
+        let sIdx = rcDescChunkSlot(id);
+        let chunks = __rtArrayDecay(gRcDescDir().chunks);
+        let chunkSlot = __rtIndex(chunks, cIdx);
+        let chunkAddr = cell (__rtAtomicLoad(chunkSlot, rcOrdRelaxed()));
+        if (@chunkAddr == 0) {
+            match c_calloc(1024, 8) {
+                None -> {
+                    c_mutex_unlock(muRcDesc());
+                    c_abort()
+                },
+                Some(raw) -> {
+                    let addr = __rtPtrToInt(raw);
+                    chunkAddr <- addr;
+                    // Store entry BEFORE publishing chunk pointer so concurrent readers
+                    // always see a fully initialized chunk pointer on Acquire.
+                    let entries: Cell Int = __rtPtrToCell(raw);
+                    __rtAtomicStore(__rtIndex(entries, sIdx), __rtPtrToInt(__rtCellToPtr(desc)), rcOrdRelease());
+                    __rtAtomicStore(chunkSlot, addr, rcOrdRelease())
+                },
+            }
+        } else {
+            let entries: Cell Int = __rtPtrToCell(__rtIntToPtr(@chunkAddr));
+            __rtAtomicStore(__rtIndex(entries, sIdx), __rtPtrToInt(__rtCellToPtr(desc)), rcOrdRelease())
+        };
+        __rtAtomicStore(gRcDescCount(), intToI32(id + 1), rcOrdRelease());
+        c_mutex_unlock(muRcDesc());
+        intToI32(id)
+    }
+}
+
+pub extern "rc_set_static_desc_table" def rt_rc_set_static_desc_table(
+    baseOpt: Option (Cell RcTypeDesc),
+    count: Int
+): Void = {
+    gRcStaticDescTable() <- baseOpt;
+    __rtAtomicStore(gRcStaticDescCount(), if (count > 0) count else 0, rcOrdRelease())
+}
+
+pub def rcGetDescInline(descId: Int32): Option (Cell RcTypeDesc) = {
+    let id = i32ToInt(descId);
+    if (id < rcDescFirstUser() || id > rcDescIdMask()) None
+    else {
+        let staticIdx = id - rcDescFirstUser();
+        let staticCnt = __rtAtomicLoad(gRcStaticDescCount(), rcOrdRelaxed());
+        if (staticIdx < staticCnt) {
+            match @gRcStaticDescTable() {
+                Some(tbl) -> Some(__rtIndex(tbl, staticIdx)),
+                None -> None,
+            }
+        } else if (id < i32ToInt(__rtAtomicLoad(gRcDescCount(), rcOrdAcquire()))) {
+            let cIdx = rcDescChunkIndex(id);
+            let sIdx = rcDescChunkSlot(id);
+            let chunks = __rtArrayDecay(gRcDescDir().chunks);
+            let chunkAddr = __rtAtomicLoad(__rtIndex(chunks, cIdx), rcOrdAcquire());
+            if (chunkAddr == 0) None
+            else {
+                let entries: Cell Int = __rtPtrToCell(__rtIntToPtr(chunkAddr));
+                let descAddr = __rtAtomicLoad(__rtIndex(entries, sIdx), rcOrdAcquire());
+                if (descAddr == 0) None
+                else Some(__rtPtrToCell(__rtIntToPtr(descAddr)))
+            }
+        } else None
+    }
+}
+
+pub extern "rc_get_desc" def rt_rc_get_desc(descId: Int32): Option (Cell RcTypeDesc) =
+    rcGetDescInline(descId)
+
+// ============================================================================
+// 3. Explicit O(1)-C-Stack Iterative Traversal Work Stack
+// ============================================================================
+
+pub extern data RcWorkStack {
+    items:   Cell Ptr,
+    len:     Int,
+    cap:     Int,
+    on_heap: Int32,
+    pad0:    Int32,
+}
+
+pub def rcWorkPush(ws: Cell RcWorkStack, p: Ptr): Void = {
+    let n = @ws.len;
+    let cap = @ws.cap;
+    if (n >= cap) {
+        let ncap = rcMtWorkNextCap(if (cap < 0) 0 else cap);
+        if (ncap <= 0) {
+            c_abort()
+        } else if (@ws.on_heap == 0i32) {
+            match c_malloc(ncap * 8) {
+                None -> c_abort(),
+                Some(raw) -> {
+                    let _ = c_memcpy(raw, __rtCellToPtr(@ws.items), n * 8);
+                    ws.items <- __rtPtrToCell(raw);
+                    ws.cap <- ncap;
+                    ws.on_heap <- 1i32
+                },
+            }
+        } else {
+            match c_realloc(Some(__rtCellToPtr(@ws.items)), ncap * 8) {
+                None -> c_abort(),
+                Some(raw) -> {
+                    ws.items <- __rtPtrToCell(raw);
+                    ws.cap <- ncap
+                },
+            }
+        }
+    };
+    __rtIndex(@ws.items, n) <- p;
+    ws.len <- n + 1
+}
+
+def rcWorkVisitCb(childOpt: Option Ptr, ctxPtr: Ptr): Void =
+    match childOpt {
+        Some(child) if (rcIsValidHeapPtr(child)) -> rcWorkPush(__rtPtrToCell(ctxPtr), child),
+        _ -> (),
+    }
+
+pub def rcWorkFree(ws: Cell RcWorkStack): Void =
+    if (@ws.on_heap != 0i32) {
+        c_free(Some(__rtCellToPtr(@ws.items)));
+        ws.on_heap <- 0i32
+    }
+
+pub def rcPushChildren(ws: Cell RcWorkStack, payload: Ptr, descId: Int): Void =
+    if (!rcIsValidHeapPtr(payload) || !rcMtNeedsChildScan(descId)) ()
+    else if (descId == rcDescPtrCell()) {
+        let slot: Cell (Option Ptr) = __rtPtrToCell(payload);
+        match @slot {
+            Some(child) if (rcIsValidHeapPtr(child)) -> rcWorkPush(ws, child),
+            _ -> (),
+        }
+    } else if (descId == rcDescPtrArray()) {
+        let lenCell: Cell Int = __rtPtrToCell(payload);
+        let len = @lenCell;
+        let elems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(payload) + 8));
+        let i = cell 0;
+        while (@i < len) {
+            let k = @i;
+            match @__rtIndex(elems, k) {
+                Some(child) if (rcIsValidHeapPtr(child)) -> rcWorkPush(ws, child),
+                _ -> (),
+            };
+            i <- k + 1
+        }
+    } else {
+        match rt_rc_get_desc(intToI32(descId)) {
+            Some(desc) -> match @desc.visit_children {
+                Some(vfn) -> callRcVisitChildrenFn(vfn, payload, __rtFnPtr(rcWorkVisitCb), __rtCellToPtr(ws)),
+                None -> (),
+            },
+            None -> (),
+        }
+    }
+
+// ============================================================================
+// 4. Biased ST -> MT Monotonic Graph Upgrade & Immortal Marking (Iterative DFS)
+// ============================================================================
+
+// Atomically upgrades every reachable ST (`rc > 0`) node from `root` to MT (`-rc` or `INT32_MIN`)
+// using an O(1)-C-stack explicit workstack. Immortal (`rc == 0`) and already-MT (`rc < 0`)
+// subgraphs are pruned in O(1), preventing exponential DAG blowup and terminating on cycles.
+def gRcExternalMtSeen(): Cell Int32 = __rtGlobal("__sdr_rc_external_mt_seen")
+
+pub def rcMarkMtInternal(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(root) if (rcIsValidHeapPtr(root)) -> {
+            let rootRc = rcLoadCountRelaxed(root);
+            if (!rcMtShouldUpgrade(rootRc)) ()
+            else {
+                let rootDescId = rcLoadDescId(root);
+                if (!rcMtNeedsChildScan(rootDescId)) {
+                    // Leaf fast-path (`NOSCAN` / `FOREIGN_PTR` / conc handles): zero stack buffer or workstack.
+                    let rootMeta = rcLoadMetaRelaxed(root);
+                    if (rcMetaUnpackBufferedK(rootMeta) || rcMetaUnpackColor(rootMeta) != rcColorBlack()) {
+                        rcUnbufferFromTlsPurple(root)
+                    };
+                    rcStoreCountRelease(root, rcStepUpgradeMt(rootRc))
+                } else {
+                    let initBuf: Cell Ptr = __rtAllocaArray(64);
+                    let ws: Cell RcWorkStack = __rtAlloca();
+                    ws.items <- initBuf;
+                    ws.len <- 0;
+                    ws.cap <- 64;
+                    ws.on_heap <- 0i32;
+                    rcWorkPush(ws, root);
+                    while (@ws.len > 0) {
+                        let topIdx = @ws.len - 1;
+                        ws.len <- topIdx;
+                        let cur = @__rtIndex(@ws.items, topIdx);
+                        let rc = rcLoadCountRelaxed(cur);
+                        if (rcMtShouldUpgrade(rc)) {
+                            // Preserve global TSan invariant `rc <= 0 ==> !buffered && color == BLACK`
+                            // while `cur` is still strictly thread-local ST (`rc > 0`).
+                            let meta = rcLoadMetaRelaxed(cur);
+                            if (rcMetaUnpackBufferedK(meta) || rcMetaUnpackColor(meta) != rcColorBlack()) {
+                                rcUnbufferFromTlsPurple(cur)
+                            };
+                            let mtRc = rcStepUpgradeMt(rc);
+                            rcStoreCountRelease(cur, mtRc);
+                            let descId = rcLoadDescId(cur);
+                            rcPushChildren(ws, cur, descId)
+                        }
+                    };
+                    rcWorkFree(ws)
+                }
+            }
+        },
+        _ -> (),
+    }
+
+// Managed Sidra-runtime entry point (`conc.sdr`, `rc_emit.sdr`): thread lifecycles are
+// bracketed with `rc_mt_active_inc`/`rc_mt_active_dec`, preserving quiescent ST bypass
+// once all managed worker threads have joined.
+pub extern "rc_mark_mt_managed" def rt_rc_mark_mt_managed(payloadOpt: Option Ptr): Void =
+    rcMarkMtInternal(payloadOpt)
+
+// Public C ABI entry point: any unmanaged external C caller invoking `rc_mark_mt` may
+// spawn raw `pthread_create` threads without calling `rc_mt_active_inc`, so latch
+// `gRcMtActiveCount` permanently (once) to force 100% atomic MT RC operations.
+pub extern "rc_mark_mt" def rt_rc_mark_mt(payloadOpt: Option Ptr): Void = {
+    if (__rtAtomicLoad(gRcExternalMtSeen(), rcOrdRelaxed()) == 0i32) {
+        if (__rtAtomicCas(gRcExternalMtSeen(), 0i32, 1i32, rcOrdAcqRel(), rcOrdRelaxed())) {
+            rt_rc_mt_active_inc()
+        }
+    };
+    rcMarkMtInternal(payloadOpt)
+}
+
+pub extern "rc_mark_immortal" def rt_rc_mark_immortal(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(root) if (rcIsValidHeapPtr(root)) -> {
+            let rootRc = rcLoadCountAcquire(root);
+            let (_, rootTraverse) = rcStepMarkImmortal(rootRc);
+            if (!rootTraverse) ()
+            else {
+                let initBuf: Cell Ptr = __rtAllocaArray(64);
+                let ws: Cell RcWorkStack = __rtAlloca();
+                ws.items <- initBuf;
+                ws.len <- 0;
+                ws.cap <- 64;
+                ws.on_heap <- 0i32;
+                rcWorkPush(ws, root);
+                while (@ws.len > 0) {
+                    let topIdx = @ws.len - 1;
+                    ws.len <- topIdx;
+                    let cur = @__rtIndex(@ws.items, topIdx);
+                    let rc = rcLoadCountAcquire(cur);
+                    let (nextRc, shouldTraverse) = rcStepMarkImmortal(rc);
+                    if (shouldTraverse) {
+                        if (rc > 0) rcUnbufferFromTlsPurple(cur);
+                        rcStoreCountRelease(cur, nextRc);
+                        let descId = rcLoadDescId(cur);
+                        rcPushChildren(ws, cur, descId)
+                    }
+                };
+                rcWorkFree(ws)
+            }
+        },
+        _ -> (),
+    }
+
+pub extern "rc_visit_children" def rt_rc_visit_children(
+    payload: Ptr,
+    cbFn: Ptr,
+    ctx: Ptr
+): Void =
+    if (!rcIsValidHeapPtr(payload)) ()
+    else {
+        let descId = rcLoadDescId(payload);
+        if (!rcMtNeedsChildScan(descId)) ()
+        else if (descId == rcDescPtrCell()) {
+            let slot: Cell (Option Ptr) = __rtPtrToCell(payload);
+            match @slot {
+                Some(child) if (rcIsValidHeapPtr(child)) -> callRcVisitCbFn(cbFn, Some(child), ctx),
+                _ -> (),
+            }
+        } else if (descId == rcDescPtrArray()) {
+            let lenCell: Cell Int = __rtPtrToCell(payload);
+            let len = @lenCell;
+            let elems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(payload) + 8));
+            let i = cell 0;
+            while (@i < len) {
+                let k = @i;
+                match @__rtIndex(elems, k) {
+                    Some(child) if (rcIsValidHeapPtr(child)) -> callRcVisitCbFn(cbFn, Some(child), ctx),
+                    _ -> (),
+                };
+                i <- k + 1
+            }
+        } else {
+            match rt_rc_get_desc(intToI32(descId)) {
+                Some(desc) -> match @desc.visit_children {
+                    Some(vfn) -> callRcVisitChildrenRawFn(vfn, payload, cbFn, ctx),
+                    None -> (),
+                },
+                None -> (),
+            }
+        }
+    }
+
+pub extern "rc_mark_shell_immortal" def rt_rc_mark_shell_immortal(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(root) if (rcIsValidHeapPtr(root)) -> {
+            let rc = rcLoadCountAcquire(root);
+            let (nextRc, shouldWrite) = rcStepMarkImmortal(rc);
+            if (shouldWrite) {
+                if (rc > 0) rcUnbufferFromTlsPurple(root);
+                rcStoreCountRelease(root, nextRc)
+            }
+        },
+        _ -> (),
+    }

@@ -1,0 +1,1297 @@
+// Sidra Freestanding Perceus RC 4 MiB Segment / 64 B `RcPage` TLS Slab Allocator
+// (`runtime/src/rc_alloc.sdr`)
+//
+// Pure freestanding Sidra allocator with:
+//   - 4 MiB naturally aligned Segments (`Page 0`: `RcSegment`, `Page 1`: 256 x 64B `RcPage`,
+//     `Pages 2..255`: 254 x 16 KiB data pages; 0.78% metadata overhead).
+//   - Zero-lock thread-local fast paths for small objects (`classes 0..30`, 16B..4096B):
+//     local freelist pop + fresh-page tail bump + local free push.
+//   - Lock-free MPSC `remote_free` stack (`bit 0 = RF_ABANDONED`) with zero-UAF abandoned
+//     page adoption & last-owner reclamation proved in `verify/rc_slab_abandon_protocol.sdr`.
+//   - Large-object path (`size_class == 31`, `> 4096B`) with 64-bucket 8 MiB page cache.
+
+use rt_externs.*
+use rc_types.*
+use rc_types.kernel.*
+use rc_cycle_kernel.*
+use std.bits.{trailingZeros}
+
+extern ptr def callRcDropAllocStepHook(fn: Ptr, t: Cell RcThreadState, pageCap: Int): Void
+extern ptr def callRcDetachQueuesHook(fn: Ptr, t: Cell RcThreadState): Void
+
+// ============================================================================
+// 1. Global & Thread-Local State (Owned Exclusively by `runtime.o`)
+// ============================================================================
+
+pub def gRcDropAllocStepHook(): Cell Int = __rtGlobal("__sdr_rc_drop_alloc_step_hook")
+pub def gRcDetachQueuesHook(): Cell Int = __rtGlobal("__sdr_rc_detach_queues_hook")
+pub def gRcDetachHandlesHook(): Cell Int = __rtGlobal("__sdr_rc_detach_handles_hook")
+pub def gRcPossibleRootHook(): Cell Int = __rtGlobal("__sdr_rc_possible_root_hook")
+pub def gRcConcCycleHookAddr(): Cell Int = __rtGlobal("__sdr_rc_conc_cycle_hook")
+pub def gRcMtActiveCount(): Cell Int32 = __rtGlobal("__sdr_rc_mt_active_count")
+pub def tlsRcThreadState(): Cell (Option (Cell RcThreadState)) = __rtTls("__sdr_rc_tls")
+
+pub extern "rc_mt_active_inc" def rt_rc_mt_active_inc(): Void = {
+    let _ = __rtAtomicFetchAdd(gRcMtActiveCount(), 1i32, rcOrdRelease());
+    ()
+}
+
+pub extern "rc_mt_active_dec" def rt_rc_mt_active_dec(): Void = {
+    let _ = __rtAtomicFetchAdd(gRcMtActiveCount(), -1i32, rcOrdRelease());
+    ()
+}
+
+// Clear `color = BLACK` and `buffered = false` and unlink `payload` from the current
+// thread's `purple_buf` BEFORE flipping ST `rc > 0` to MT (`rc < 0`) or Immortal (`rc == 0`).
+// Maintains the global TSan invariant: `rc <= 0 ==> !buffered && color == BLACK`.
+pub def rcUnbufferFromTlsPurple(payload: Ptr): Void = {
+    let meta = rcLoadMetaRelaxed(payload);
+    if (rcMetaUnpackBufferedK(meta) || rcMetaUnpackColor(meta) != rcCycColorBlack()) {
+        let cleared = rcMetaSetColorAndBuffered(meta, rcCycColorBlack(), false);
+        rcStoreMetaRelaxed(payload, cleared);
+        if (rcMetaUnpackBufferedK(meta)) {
+            match @tlsRcThreadState() {
+                Some(t) -> match @t.purple_items {
+                    Some(arr) -> {
+                        let target = __rtPtrToInt(payload);
+                        let n = @t.purple_len;
+                        let i = cell 0;
+                        let done = cell false;
+                        while (@i < n && !@done) {
+                            let k = @i;
+                            let slot = __rtIndex(arr, k);
+                            match @slot {
+                                Some(p) if (__rtPtrToInt(p) == target) -> {
+                                    slot <- None;
+                                    done <- true
+                                },
+                                _ -> (),
+                            };
+                            i <- k + 1
+                        }
+                    },
+                    None -> (),
+                },
+                None -> (),
+            }
+        }
+    }
+}
+
+def gRcState(): Cell RcGlobalState = __rtGlobal("__sdr_rc_global_state")
+def gRcInited(): Cell Int32 = __rtGlobal("__sdr_rc_global_inited")
+def tlsRcState(): Cell (Option (Cell RcThreadState)) = tlsRcThreadState()
+
+def rcGlobalInitOnce(): Void = {
+    let g = gRcState();
+    g.mu <- Some(c_mutex_new());
+    g.next_tid <- 1i32;
+    g.large_cache_limit <- rcLargeCacheDefaultLimit();
+    __rtAtomicStore(gRcInited(), 1i32, rcOrdRelease())
+}
+
+def rcGlobal(): Cell RcGlobalState = {
+    if (__rtAtomicLoad(gRcInited(), rcOrdAcquire()) == 0i32) {
+        c_static_once(6i32, __rtFnPtr(rcGlobalInitOnce))
+    };
+    gRcState()
+}
+
+def rcLock(): Void = match @rcGlobal().mu {
+    Some(m) -> c_mutex_lock(m),
+    None -> c_abort(),
+}
+
+def rcUnlock(): Void = match @rcGlobal().mu {
+    Some(m) -> c_mutex_unlock(m),
+    None -> c_abort(),
+}
+
+def rcAllocTid(): Int32 = {
+    let g = rcGlobal();
+    let res = cell 0i32;
+    while (@res <= 0i32) {
+        let prev = __rtAtomicFetchAdd(g.next_tid, 1i32, rcOrdRelaxed());
+        if (prev > 0i32) {
+            res <- prev
+        } else {
+            let _ = __rtAtomicCas(g.next_tid, prev + 1i32, 1i32, rcOrdRelaxed(), rcOrdRelaxed());
+            ()
+        }
+    };
+    @res
+}
+
+def rcSlotNextOptCell(slotAddr: Int): Cell (Option Ptr) =
+    __rtPtrToCell(__rtIntToPtr(slotAddr))
+
+def rcSlotNextIntCell(slotAddr: Int): Cell Int =
+    __rtPtrToCell(__rtIntToPtr(slotAddr))
+
+// ============================================================================
+// 2. 4 MiB Segment & Page Allocation / Reclamation (Caller Holds `rcLock`)
+// ============================================================================
+
+def rcAllocSegmentLocked(): Option (Cell RcSegment) = {
+    let g = rcGlobal();
+    match @g.free_segments_head {
+        Some(cached) -> {
+            g.free_segments_head <- @cached.next;
+            g.free_segment_count <- @g.free_segment_count - 1;
+            cached.prev <- None;
+            let oldHead = @g.segments_head;
+            cached.next <- oldHead;
+            match oldHead {
+                Some(h) -> { h.prev <- Some(cached) },
+                None -> (),
+            };
+            g.segments_head <- Some(cached);
+            g.segment_count <- @g.segment_count + 1;
+            Some(cached)
+        },
+        None -> {
+            rcUnlock();
+            let rawOut: Cell (Option Ptr) = __rtAlloca();
+            rawOut <- None;
+            let alignedOpt = c_vm_alloc_aligned(rcSegSize(), rcSegSize(), rawOut);
+            rcLock();
+            match alignedOpt {
+                None -> None,
+                Some(aligned) -> {
+                    let seg: Cell RcSegment = __rtPtrToCell(aligned);
+                    seg.raw_base <- @rawOut;
+                    let mask = rcSegFreeMask(seg);
+                    // Bits 0 and 1 are metadata pages (Page 0 = RcSegment, Page 1 = RcPage[256]).
+                    __rtIndex(mask, 0) <- -4;
+                    __rtIndex(mask, 1) <- -1;
+                    __rtIndex(mask, 2) <- -1;
+                    __rtIndex(mask, 3) <- -1;
+                    seg.used_pages <- 0;
+                    seg.owner_tid <- 0i32;
+                    seg.prev <- None;
+                    let oldHead = @g.segments_head;
+                    seg.next <- oldHead;
+                    match oldHead {
+                        Some(h) -> { h.prev <- Some(seg) },
+                        None -> (),
+                    };
+                    g.segments_head <- Some(seg);
+                    g.segment_count <- @g.segment_count + 1;
+                    let _ = __rtAtomicFetchAdd(g.total_segments_mapped, 1, rcOrdRelaxed());
+                    Some(seg)
+                },
+            }
+        },
+    }
+}
+
+def rcTryTakePageFromSegLocked(seg: Cell RcSegment): Int = {
+    let mask = rcSegFreeMask(seg);
+    let found = cell (-1);
+    let w = cell 0;
+    while (@w < 4 && @found < 0) {
+        let wi = @w;
+        let bits = @__rtIndex(mask, wi);
+        if (bits != 0) {
+            let b = trailingZeros(bits);
+            __rtIndex(mask, wi) <- bits & (bits - 1);
+            seg.used_pages <- @seg.used_pages + 1;
+            found <- (wi << 6) + b
+        };
+        w <- wi + 1
+    };
+    @found
+}
+
+def rcAllocFreshPageLocked(cls: Int, tid: Int32): Option (Cell RcPage) = {
+    let g = rcGlobal();
+    let segOpt: Cell (Option (Cell RcSegment)) = cell None;
+    let pageIdx = cell (-1);
+    let cur: Cell (Option (Cell RcSegment)) = cell @g.segments_head;
+    let walking = cell true;
+    while (@walking) {
+        match @cur {
+            None -> { walking <- false },
+            Some(seg) ->
+                if (@seg.used_pages < rcSegDataPageCount()) {
+                    let idx = rcTryTakePageFromSegLocked(seg);
+                    if (idx >= rcSegFirstDataPage()) {
+                        segOpt <- Some(seg);
+                        pageIdx <- idx;
+                        walking <- false
+                    } else {
+                        cur <- @seg.next
+                    }
+                } else {
+                    cur <- @seg.next
+                },
+        }
+    };
+    if (@pageIdx < 0) {
+        match rcAllocSegmentLocked() {
+            None -> (),
+            Some(seg) -> {
+                let idx = rcTryTakePageFromSegLocked(seg);
+                if (idx >= rcSegFirstDataPage()) {
+                    segOpt <- Some(seg);
+                    pageIdx <- idx
+                }
+            },
+        }
+    };
+    match @segOpt {
+        None -> None,
+        Some(seg) -> {
+            let pidx = @pageIdx;
+            let segBase = __rtPtrToInt(__rtCellToPtr(seg));
+            let pgAddr = segBase + rcPageMetaOffset(pidx);
+            let pg: Cell RcPage = __rtPtrToCell(__rtIntToPtr(pgAddr));
+            let slotSz = rcClassSlotSize(cls);
+            let cap = rcPageCapacity(cls);
+            let dataStart = segBase + rcPageDataOffset(pidx);
+            pg.free_head <- None;
+            pg.local_free <- None;
+            __rtAtomicStore(pg.remote_free, 0, rcOrdRelease());
+            pg.next_page <- None;
+            pg.prev_page <- None;
+            pg.bump_cur <- dataStart;
+            pg.bump_rem <- intToI32(cap * slotSz);
+            rcPageSetUsedCount(pg, 0);
+            rcPageSetSlotSize(pg, slotSz);
+            rcPageSetCap(pg, cap);
+            rcPageSetSizeClass(pg, cls);
+            rcPageSetFlags(pg, 0);
+            __rtAtomicStore(pg.owner_tid, tid, rcOrdRelease());
+            Some(pg)
+        },
+    }
+}
+
+// Returns `Some((alignedPtr, rawBaseOpt))` if a full empty 4 MiB Segment should be
+// unmapped by the caller AFTER releasing `rcLock()`.
+def rcReturnPageToSegmentLocked(pg: Cell RcPage): Option (Ptr, Option Ptr) = {
+    let pgAddr = __rtPtrToInt(__rtCellToPtr(pg));
+    let segBase = rcSegBase(pgAddr);
+    let pidx = rcPageIndexFromMetaAddr(pgAddr);
+    let seg: Cell RcSegment = __rtPtrToCell(__rtIntToPtr(segBase));
+    let mask = rcSegFreeMask(seg);
+    let w = rcDataPageMaskWord(pidx);
+    let b = rcDataPageMaskBit(pidx);
+    __rtAtomicStore(pg.owner_tid, -1i32, rcOrdRelease());
+    __rtAtomicStore(pg.remote_free, 0, rcOrdRelease());
+    pg.free_head <- None;
+    pg.local_free <- None;
+    pg.next_page <- None;
+    pg.prev_page <- None;
+    rcPageSetUsedCount(pg, 0);
+    rcPageSetFlags(pg, 0);
+    __rtIndex(mask, w) <- @__rtIndex(mask, w) | (1 << b);
+    let newUsed = @seg.used_pages - 1;
+    seg.used_pages <- newUsed;
+    if (newUsed == 0) {
+        let g = rcGlobal();
+        let prevOpt = @seg.prev;
+        let nextOpt = @seg.next;
+        match prevOpt {
+            Some(p) -> { p.next <- nextOpt },
+            None -> { g.segments_head <- nextOpt },
+        };
+        match nextOpt {
+            Some(n) -> { n.prev <- prevOpt },
+            None -> (),
+        };
+        seg.prev <- None;
+        seg.next <- None;
+        g.segment_count <- @g.segment_count - 1;
+        if (@g.free_segment_count < 2) {
+            c_vm_advise_release(
+                __rtIntToPtr(segBase + rcPageDataOffset(rcSegFirstDataPage())),
+                rcSegDataPageCount() * rcPageSize(),
+                0i32
+            );
+            seg.next <- @g.free_segments_head;
+            g.free_segments_head <- Some(seg);
+            g.free_segment_count <- @g.free_segment_count + 1;
+            None
+        } else {
+            let rawBase = @seg.raw_base;
+            let _ = __rtAtomicFetchAdd(g.total_segments_unmapped, 1, rcOrdRelaxed());
+            Some((__rtIntToPtr(segBase), rawBase))
+        }
+    } else {
+        // Move a segment that just gained its first free page to `segments_head`
+        // so `rcAllocFreshPageLocked` finds available pages in O(1).
+        if (newUsed == rcSegDataPageCount() - 1) {
+            let g = rcGlobal();
+            match @seg.prev {
+                None -> (),
+                Some(p) -> {
+                    let nextOpt = @seg.next;
+                    p.next <- nextOpt;
+                    match nextOpt {
+                        Some(n) -> { n.prev <- Some(p) },
+                        None -> (),
+                    };
+                    let oldHead = @g.segments_head;
+                    seg.prev <- None;
+                    seg.next <- oldHead;
+                    match oldHead {
+                        Some(h) -> { h.prev <- Some(seg) },
+                        None -> (),
+                    };
+                    g.segments_head <- Some(seg)
+                },
+            }
+        };
+        None
+    }
+}
+
+def rcUnmapSegmentIfSome(unmapOpt: Option (Ptr, Option Ptr)): Void =
+    match unmapOpt {
+        Some((aligned, rawBase)) -> c_vm_free_aligned(aligned, rawBase, rcSegSize()),
+        None -> (),
+    }
+
+// ============================================================================
+// 3. Remote-Free Harvesting & Page List Helpers
+// ============================================================================
+
+def rcExchangeRemoteFree(pg: Cell RcPage, desired: Int): Int = {
+    let prev = cell 0;
+    let done = cell false;
+    while (!@done) {
+        let cur = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
+        if (__rtAtomicCas(pg.remote_free, cur, desired, rcOrdAcqRel(), rcOrdAcquire())) {
+            prev <- cur;
+            done <- true
+        }
+    };
+    @prev
+}
+
+// Drains `remote_free` chain (starting at `headAddr`) onto `pg.local_free` and returns count drained.
+def rcDrainRemoteChainToLocal(pg: Cell RcPage, headAddr: Int): Int = {
+    let cur = cell headAddr;
+    let count = cell 0;
+    while (@cur != 0) {
+        let addr = @cur;
+        let nxt = @rcSlotNextIntCell(addr);
+        rcSlotNextOptCell(addr) <- @pg.local_free;
+        pg.local_free <- Some(__rtIntToPtr(addr));
+        count <- @count + 1;
+        cur <- nxt
+    };
+    @count
+}
+
+def rcPageListPush(headSlot: Cell (Option (Cell RcPage)), pg: Cell RcPage): Void = {
+    let oldHead = @headSlot;
+    pg.prev_page <- None;
+    pg.next_page <- match oldHead {
+        Some(h) -> Some(__rtCellToPtr(h)),
+        None -> None,
+    };
+    match oldHead {
+        Some(h) -> { h.prev_page <- Some(__rtCellToPtr(pg)) },
+        None -> (),
+    };
+    headSlot <- Some(pg)
+}
+
+def rcPageListRemove(headSlot: Cell (Option (Cell RcPage)), pg: Cell RcPage): Void = {
+    let prevOpt = @pg.prev_page;
+    let nextOpt = @pg.next_page;
+    match prevOpt {
+        Some(pp) -> {
+            let prevPg: Cell RcPage = __rtPtrToCell(pp);
+            prevPg.next_page <- nextOpt
+        },
+        None -> {
+            headSlot <- match nextOpt {
+                Some(np) -> Some(__rtPtrToCell(np)),
+                None -> None,
+            }
+        },
+    };
+    match nextOpt {
+        Some(np) -> {
+            let nextPg: Cell RcPage = __rtPtrToCell(np);
+            nextPg.prev_page <- prevOpt
+        },
+        None -> (),
+    };
+    pg.prev_page <- None;
+    pg.next_page <- None
+}
+
+def rcMovePartialToFull(t: Cell RcThreadState, cls: Int, pg: Cell RcPage): Void = {
+    if (rcPageFlags(pg) == rcPageFlagInPartial()) {
+        rcPageListRemove(__rtIndex(rcThrPartialPages(t), cls), pg);
+        rcPageListPush(__rtIndex(rcThrFullPages(t), cls), pg);
+        rcPageSetFlags(pg, rcPageFlagFull())
+    }
+}
+
+def rcMoveFullToPartial(t: Cell RcThreadState, cls: Int, pg: Cell RcPage): Void = {
+    if (rcPageFlags(pg) == rcPageFlagFull()) {
+        rcPageListRemove(__rtIndex(rcThrFullPages(t), cls), pg);
+        rcPageListPush(__rtIndex(rcThrPartialPages(t), cls), pg);
+        rcPageSetFlags(pg, rcPageFlagInPartial())
+    }
+}
+
+def rcUnlinkOwnedPage(t: Cell RcThreadState, cls: Int, pg: Cell RcPage): Void = {
+    let fl = rcPageFlags(pg);
+    let partialSlot = __rtIndex(rcThrPartialPages(t), cls);
+    if (fl == rcPageFlagFull()) {
+        rcPageListRemove(__rtIndex(rcThrFullPages(t), cls), pg)
+    } else if (fl == rcPageFlagInPartial()) {
+        rcPageListRemove(partialSlot, pg)
+    } else {
+        pg.prev_page <- None;
+        pg.next_page <- None
+    };
+    rcPageSetFlags(pg, 0);
+    let dirSlot = __rtIndex(rcThrDirectPages(t), cls);
+    let targetAddr = __rtPtrToInt(__rtCellToPtr(pg));
+    match @dirSlot {
+        Some(dp) if (__rtPtrToInt(__rtCellToPtr(dp)) == targetAddr) -> {
+            dirSlot <- @partialSlot
+        },
+        _ -> (),
+    }
+}
+
+def rcUnlinkAbandonedPageLocked(cls: Int, target: Cell RcPage): Void = {
+    rcPageListRemove(__rtIndex(rcGlobalAbandonedPages(rcGlobal()), cls), target)
+}
+
+def rcFlushLocalBytes(t: Cell RcThreadState): Void = {
+    let delta = @t.alloc_bytes_local;
+    if (delta != 0) {
+        t.alloc_bytes_local <- 0;
+        let _ = __rtAtomicFetchAdd(rcGlobal().live_small_bytes, delta, rcOrdRelaxed());
+        ()
+    };
+    let tot = @t.alloc_count_total;
+    let cntDelta = tot - @t.alloc_count_local;
+    if (cntDelta != 0) {
+        t.alloc_count_local <- tot;
+        let _ = __rtAtomicFetchAdd(rcGlobal().total_small_allocs, cntDelta, rcOrdRelaxed());
+        ()
+    }
+}
+
+def rcRecordSmallAlloc(t: Cell RcThreadState): Void = {
+    t.alloc_count_total <- @t.alloc_count_total + 1
+}
+
+def rcAccountLocalBytes(t: Cell RcThreadState, delta: Int): Void = {
+    let next = @t.alloc_bytes_local + delta;
+    if (next >= 65536 || next <= -65536) {
+        t.alloc_bytes_local <- 0;
+        let _ = __rtAtomicFetchAdd(rcGlobal().live_small_bytes, next, rcOrdRelaxed());
+        ()
+    } else {
+        t.alloc_bytes_local <- next
+    }
+}
+
+// ============================================================================
+// 4. Thread-Local Lifecycle & Abandonment on OS Thread Exit
+// ============================================================================
+
+def rcDetachPageList(g: Cell RcGlobalState, cls: Int, headSlot: Cell (Option (Cell RcPage))): Void = {
+    let cur: Cell (Option (Cell RcPage)) = cell @headSlot;
+    headSlot <- None;
+    let walking = cell true;
+    while (@walking) {
+        match @cur {
+            None -> { walking <- false },
+            Some(pg) -> {
+                let nxtOpt: Option (Cell RcPage) = match @pg.next_page {
+                    Some(np) -> Some(__rtPtrToCell(np)),
+                    None -> None,
+                };
+                pg.next_page <- None;
+                pg.prev_page <- None;
+                // Serialize abandonment with adoption & Case-2 remote frees via `rcLock()`.
+                // Atomically set `RF_ABANDONED` (bit 0) and capture all prior remote frees.
+                rcLock();
+                let oldRf = rcExchangeRemoteFree(pg, rcPageRemoteMarkAbandoned(0));
+                let drained = rcDrainRemoteChainToLocal(pg, rcPageRemoteHeadAddr(oldRf));
+                let slotSz = rcPageSlotSize(pg);
+                if (drained > 0) {
+                    let _ = __rtAtomicFetchAdd(g.live_small_bytes, 0 - drained * slotSz, rcOrdRelaxed());
+                    ()
+                };
+                let (rem, reclaim) = rcPageShouldReclaimAfterDrain(rcPageUsedCount(pg), drained);
+                rcPageSetUsedCount(pg, rem);
+                let unmapOpt: Cell (Option (Ptr, Option Ptr)) = cell None;
+                if (reclaim) {
+                    unmapOpt <- rcReturnPageToSegmentLocked(pg)
+                } else {
+                    // Publish abandoned page to global pool (`owner_tid = 0`).
+                    let abSlot = __rtIndex(rcGlobalAbandonedPages(g), cls);
+                    rcPageListPush(abSlot, pg);
+                    rcPageSetFlags(pg, rcPageFlagAbandoned());
+                    __rtAtomicStore(pg.owner_tid, 0i32, rcOrdRelease());
+                    let _ = __rtAtomicFetchAdd(g.total_pages_abandoned, 1, rcOrdRelaxed());
+                    ()
+                };
+                rcUnlock();
+                rcUnmapSegmentIfSome(@unmapOpt);
+                cur <- nxtOpt
+            },
+        }
+    }
+}
+
+def rcDetachThreadState(t: Cell RcThreadState): Void = {
+    if (@t.detached != 0i32) ()
+    else {
+        // Drain deferred-drop queue & ST cycle buffer BEFORE detaching owned slab pages
+        // so all reclaimed slots hit the local fast-path free and return empty pages cleanly.
+        let detachHook = __rtAtomicLoad(gRcDetachQueuesHook(), rcOrdAcquire());
+        if (detachHook != 0) {
+            callRcDetachQueuesHook(__rtIntToPtr(detachHook), t)
+        };
+        let handlesHook = __rtAtomicLoad(gRcDetachHandlesHook(), rcOrdAcquire());
+        if (handlesHook != 0) {
+            callRcDetachQueuesHook(__rtIntToPtr(handlesHook), t)
+        };
+        t.detached <- 1i32;
+        rcFlushLocalBytes(t);
+        let g = rcGlobal();
+        let partials = rcThrPartialPages(t);
+        let fulls = rcThrFullPages(t);
+        let directs = rcThrDirectPages(t);
+        let cls = cell 0;
+        while (@cls < rcNumSmallClasses()) {
+            let c = @cls;
+            __rtIndex(directs, c) <- None;
+            rcDetachPageList(g, c, __rtIndex(partials, c));
+            rcDetachPageList(g, c, __rtIndex(fulls, c));
+            cls <- c + 1
+        };
+        c_free(Some(__rtCellToPtr(t)))
+    }
+}
+
+def rcThreadTlsDestructor(ptrOpt: Option Ptr): Void = {
+    tlsRcState() <- None;
+    match ptrOpt {
+        Some(p) -> rcDetachThreadState(__rtPtrToCell(p)),
+        None -> (),
+    }
+}
+
+pub def rcGetTls(): Cell RcThreadState =
+    match @tlsRcState() {
+        Some(t) -> t,
+        None -> {
+            let _ = rcGlobal();
+            match c_calloc(1, rcThreadStateSizeOf()) {
+                None -> {
+                    c_abort();
+                    __rtPtrToCell(__rtIntToPtr(0))
+                },
+                Some(raw) -> {
+                    let t: Cell RcThreadState = __rtPtrToCell(raw);
+                    t.tid <- rcAllocTid();
+                    t.detached <- 0i32;
+                    t.alloc_bytes_local <- 0;
+                    t.alloc_count_local <- 0;
+                    t.alloc_count_total <- 0;
+                    tlsRcState() <- Some(t);
+                    let _ = c_host_tls_set(__rtFnPtr(rcThreadTlsDestructor), raw);
+                    t
+                },
+            }
+        },
+    }
+
+pub extern "rc_thread_detach" def rt_rc_thread_detach(): Void =
+    match @tlsRcState() {
+        None -> (),
+        Some(t) -> {
+            tlsRcState() <- None;
+            c_host_tls_clear();
+            rcDetachThreadState(t)
+        },
+    }
+
+// ============================================================================
+// 5. Small Object Allocation (Fast + Slow Paths)
+// ============================================================================
+
+def rcPagePopOrBump(t: Cell RcThreadState, pg: Cell RcPage, hdrImm: Int): Option Ptr =
+    match @pg.free_head {
+        Some(slotPtr) -> {
+            let slotAddr = __rtPtrToInt(slotPtr);
+            pg.free_head <- @rcSlotNextOptCell(slotAddr);
+            rcPageSetUsedCount(pg, rcPageUsedCount(pg) + 1);
+            rcAccountLocalBytes(t, rcPageSlotSize(pg));
+            rcRecordSmallAlloc(t);
+            let payload = __rtIntToPtr(slotAddr + rcHeaderBytes());
+            rcStoreHeader(payload, hdrImm);
+            Some(payload)
+        },
+        None -> {
+            let cur = @pg.bump_cur;
+            let rem = i32ToInt(@pg.bump_rem);
+            let slotSz = rcPageSlotSize(pg);
+            if (rcBumpRemHasRoom(rem, slotSz)) {
+                pg.bump_cur <- cur + slotSz;
+                pg.bump_rem <- intToI32(rem - slotSz);
+                rcPageSetUsedCount(pg, rcPageUsedCount(pg) + 1);
+                rcAccountLocalBytes(t, slotSz);
+                rcRecordSmallAlloc(t);
+                let payload = __rtIntToPtr(cur + rcHeaderBytes());
+                rcStoreHeader(payload, hdrImm);
+                Some(payload)
+            } else {
+                None
+            }
+        },
+    }
+
+// Refill `free_head` from `local_free` or lock-free `remote_free`; returns true if ready.
+def rcPageRefillLocal(t: Cell RcThreadState, pg: Cell RcPage): Bool =
+    match @pg.free_head {
+        Some(_) -> true,
+        None -> match @pg.local_free {
+            Some(lf) -> {
+                pg.free_head <- Some(lf);
+                pg.local_free <- None;
+                true
+            },
+            None -> {
+                let rfCur = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
+                if (rcPageRemoteHeadAddr(rfCur) != 0) {
+                    let oldRf = rcExchangeRemoteFree(pg, 0);
+                    let drained = rcDrainRemoteChainToLocal(pg, rcPageRemoteHeadAddr(oldRf));
+                    if (drained > 0) {
+                        let slotSz = rcPageSlotSize(pg);
+                        rcAccountLocalBytes(t, 0 - drained * slotSz);
+                        let (rem, _) = rcPageShouldReclaimAfterDrain(rcPageUsedCount(pg), drained);
+                        rcPageSetUsedCount(pg, rem);
+                        pg.free_head <- @pg.local_free;
+                        pg.local_free <- None;
+                        match @pg.free_head {
+                            Some(_) -> true,
+                            None -> false,
+                        }
+                    } else false
+                } else {
+                    rcBumpRemHasRoom(i32ToInt(@pg.bump_rem), rcPageSlotSize(pg))
+                }
+            },
+        },
+    }
+
+def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
+    // Credit-proportional deferred-drop stepping BEFORE refilling `free_head` so freshly
+    // freed slots return directly to `local_free` and get reused without new OS pages!
+    if (@t.drop_q_len > 0 && @t.drop_draining == 0i32) {
+        let stepHook = __rtAtomicLoad(gRcDropAllocStepHook(), rcOrdAcquire());
+        if (stepHook != 0) {
+            callRcDropAllocStepHook(__rtIntToPtr(stepHook), t, rcPageCapacity(cls))
+        }
+    };
+    let dirSlot = __rtIndex(rcThrDirectPages(t), cls);
+    let partialSlot = __rtIndex(rcThrPartialPages(t), cls);
+    let fullSlot = __rtIndex(rcThrFullPages(t), cls);
+    let res: Cell (Option Ptr) = cell None;
+
+    // 1. Try refilling current direct page; if completely full, detach to `full_pages[cls]` in O(1).
+    match @dirSlot {
+        Some(dp) ->
+            if (rcPageRefillLocal(t, dp)) {
+                match rcPagePopOrBump(t, dp, hdrImm) {
+                    Some(payload) -> { res <- Some(payload) },
+                    None -> {
+                        rcMovePartialToFull(t, cls, dp);
+                        dirSlot <- None
+                    },
+                }
+            } else {
+                rcMovePartialToFull(t, cls, dp);
+                dirSlot <- None
+            },
+        None -> (),
+    };
+
+    // 2. Pop head of `partial_pages[cls]` in amortized O(1) (any full page moves to `full_pages[cls]`).
+    match @res {
+        Some(_) -> (),
+        None -> {
+            let walking = cell true;
+            while (@walking) {
+                match @partialSlot {
+                    None -> { walking <- false },
+                    Some(pg) ->
+                        if (rcPageRefillLocal(t, pg)) {
+                            match rcPagePopOrBump(t, pg, hdrImm) {
+                                Some(payload) -> {
+                                    dirSlot <- Some(pg);
+                                    res <- Some(payload);
+                                    walking <- false
+                                },
+                                None -> rcMovePartialToFull(t, cls, pg),
+                            }
+                        } else {
+                            rcMovePartialToFull(t, cls, pg)
+                        },
+                }
+            }
+        },
+    };
+
+    // 3. Only if another thread remotely freed into this size class since our last check,
+    //    harvest `full_pages[cls]` for reclaimed remote slots (zero cost for single-threaded code).
+    match @res {
+        Some(_) -> (),
+        None -> {
+            let g = rcGlobal();
+            let curRemGen = __rtAtomicLoad(__rtIndex(rcGlobalRemoteFreesByClass(g), cls), rcOrdAcquire());
+            let genSlot = __rtIndex(rcThrRemoteHarvestGen(t), cls);
+            if (curRemGen != @genSlot) {
+                let cur: Cell (Option (Cell RcPage)) = cell @fullSlot;
+                let found = cell false;
+                while (!@found && match @cur { Some(_) -> true, None -> false }) {
+                    match @cur {
+                        None -> (),
+                        Some(pg) -> {
+                            let nxtOpt: Option (Cell RcPage) = match @pg.next_page {
+                                Some(np) -> Some(__rtPtrToCell(np)),
+                                None -> None,
+                            };
+                            let rfCur = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
+                            if (rcPageRemoteHeadAddr(rfCur) != 0 && rcPageRefillLocal(t, pg)) {
+                                rcMoveFullToPartial(t, cls, pg);
+                                match rcPagePopOrBump(t, pg, hdrImm) {
+                                    Some(payload) -> {
+                                        dirSlot <- Some(pg);
+                                        res <- Some(payload);
+                                        found <- true
+                                    },
+                                    None -> rcMovePartialToFull(t, cls, pg),
+                                }
+                            };
+                            if (!@found) { cur <- nxtOpt }
+                        },
+                    }
+                };
+                if (!@found) {
+                    genSlot <- curRemGen
+                }
+            }
+        },
+    };
+
+    // 4. Adopt an abandoned page from the global pool OR allocate a fresh page from a 4 MiB Segment.
+    match @res {
+        Some(p) -> p,
+        None -> {
+            let g = rcGlobal();
+            rcLock();
+            let abSlot = __rtIndex(rcGlobalAbandonedPages(g), cls);
+            let pgOpt: Option (Cell RcPage) = match @abSlot {
+                Some(abPg) -> {
+                    rcPageListRemove(abSlot, abPg);
+                    rcPageSetFlags(abPg, 0);
+                    // Clear `RF_ABANDONED` and publish new owner tid under `rcLock()`.
+                    __rtAtomicStore(abPg.remote_free, 0, rcOrdRelease());
+                    __rtAtomicStore(abPg.owner_tid, @t.tid, rcOrdRelease());
+                    let _ = __rtAtomicFetchAdd(g.total_pages_adopted, 1, rcOrdRelaxed());
+                    Some(abPg)
+                },
+                None -> rcAllocFreshPageLocked(cls, @t.tid),
+            };
+            rcUnlock();
+            match pgOpt {
+                None -> {
+                    c_abort();
+                    __rtIntToPtr(0)
+                },
+                Some(pg) -> {
+                    rcPageListPush(partialSlot, pg);
+                    rcPageSetFlags(pg, rcPageFlagInPartial());
+                    dirSlot <- Some(pg);
+                    let _ = rcPageRefillLocal(t, pg);
+                    match rcPagePopOrBump(t, pg, hdrImm) {
+                        Some(payload) -> payload,
+                        None -> {
+                            // Adopted page had all `capacity` slots live; park in `full_pages` and allocate fresh.
+                            rcMovePartialToFull(t, cls, pg);
+                            dirSlot <- None;
+                            rcLock();
+                            let freshOpt = rcAllocFreshPageLocked(cls, @t.tid);
+                            rcUnlock();
+                            match freshOpt {
+                                None -> { c_abort(); __rtIntToPtr(0) },
+                                Some(fp) -> {
+                                    rcPageListPush(partialSlot, fp);
+                                    rcPageSetFlags(fp, rcPageFlagInPartial());
+                                    dirSlot <- Some(fp);
+                                    match rcPagePopOrBump(t, fp, hdrImm) {
+                                        Some(payload2) -> payload2,
+                                        None -> { c_abort(); __rtIntToPtr(0) },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub extern "rc_alloc_small_tls" def rt_rc_alloc_small_tls(
+    tOpt: Option (Cell RcThreadState),
+    cls: Int,
+    hdrImm: Int
+): Ptr = {
+    if (cls < 0 || cls >= rcNumSmallClasses()) {
+        c_abort();
+        __rtIntToPtr(0)
+    } else {
+        let t = match tOpt {
+            Some(cached) -> cached,
+            None -> rcGetTls(),
+        };
+        let dirSlot = __rtIndex(rcThrDirectPages(t), cls);
+        match @dirSlot {
+            Some(pg) -> match rcPagePopOrBump(t, pg, hdrImm) {
+                Some(payload) -> payload,
+                None -> rcAllocSmallSlow(t, cls, hdrImm),
+            },
+            None -> rcAllocSmallSlow(t, cls, hdrImm),
+        }
+    }
+}
+
+pub extern "rc_alloc_small" def rt_rc_alloc_small(cls: Int, hdrImm: Int): Ptr = {
+    if (cls < 0 || cls >= rcNumSmallClasses()) {
+        c_abort();
+        __rtIntToPtr(0)
+    } else {
+        let t = rcGetTls();
+        let dirSlot = __rtIndex(rcThrDirectPages(t), cls);
+        match @dirSlot {
+            Some(pg) -> match rcPagePopOrBump(t, pg, hdrImm) {
+                Some(payload) -> payload,
+                None -> rcAllocSmallSlow(t, cls, hdrImm),
+            },
+            None -> rcAllocSmallSlow(t, cls, hdrImm),
+        }
+    }
+}
+
+// ============================================================================
+// 6. Small Object Free (Local Fast Path + Lock-Free MPSC Remote Free)
+// ============================================================================
+
+def rcFreeSmallRemote(hdrAddr: Int, pg: Cell RcPage, cls: Int): Void = {
+    let g = rcGlobal();
+    let done = cell false;
+    while (!@done) {
+        let oldRf = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
+        if (rcPageRemotePushAllowed(oldRf)) {
+            // Case 1 (hot): page is owned (`RF_ABANDONED == 0`). Single lock-free CAS push;
+            // once CAS succeeds, NEVER touch `pg` or its Segment again!
+            rcSlotNextIntCell(hdrAddr) <- rcPageRemoteHeadAddr(oldRf);
+            if (__rtAtomicCas(pg.remote_free, oldRf, hdrAddr, rcOrdAcqRel(), rcOrdAcquire())) {
+                // Signal global remote-free counters ONLY on empty->non-empty page transition
+                // (`oldRf == 0`), avoiding per-object global cache-line contention on 8+ cores
+                // while guaranteeing every page with pending remote frees is harvested.
+                if (oldRf == 0) {
+                    let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelaxed());
+                    let _ = __rtAtomicFetchAdd(__rtIndex(rcGlobalRemoteFreesByClass(g), cls), 1, rcOrdRelease());
+                    ()
+                };
+                done <- true
+            }
+        } else {
+            // Case 2 (cold): page is abandoned (`RF_ABANDONED == 1`).
+            // Our slot is STILL unpublished, pinning `pg` and its Segment alive while acquiring `rcLock()`.
+            rcLock();
+            let curOwner = i32ToInt(__rtAtomicLoad(pg.owner_tid, rcOrdAcquire()));
+            let curRf = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
+            if (curOwner > 0 || rcPageRemotePushAllowed(curRf)) {
+                // Case 2a: another thread adopted `pg` while we waited; retry lock-free Case 1.
+                rcUnlock()
+            } else {
+                // Case 2b: `pg` is still abandoned under `rcLock()`. Free directly into `local_free`.
+                rcSlotNextOptCell(hdrAddr) <- @pg.local_free;
+                pg.local_free <- Some(__rtIntToPtr(hdrAddr));
+                let slotSz = rcPageSlotSize(pg);
+                let _ = __rtAtomicFetchAdd(g.live_small_bytes, 0 - slotSz, rcOrdRelaxed());
+                let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelaxed());
+                let rem = rcPageUsedCount(pg) - 1;
+                rcPageSetUsedCount(pg, rem);
+                let unmapOpt: Cell (Option (Ptr, Option Ptr)) = cell None;
+                if (rcPageCanReclaimAbandoned(curOwner, true, rem)) {
+                    rcUnlinkAbandonedPageLocked(cls, pg);
+                    let _ = __rtAtomicFetchAdd(g.total_pages_reclaimed_aband, 1, rcOrdRelaxed());
+                    unmapOpt <- rcReturnPageToSegmentLocked(pg)
+                };
+                rcUnlock();
+                rcUnmapSegmentIfSome(@unmapOpt);
+                done <- true
+            }
+        }
+    }
+}
+
+pub def rcFreeSmallWithTls(t: Cell RcThreadState, payload: Ptr, cls: Int): Void = {
+    if (cls < 0 || cls >= rcNumSmallClasses()) ()
+    else {
+        let hdrAddr = __rtPtrToInt(payload) - rcHeaderBytes();
+        let segBase = rcSegBase(hdrAddr);
+        let pidx = rcPageIndexFromAddr(hdrAddr);
+        let pg: Cell RcPage = __rtPtrToCell(__rtIntToPtr(segBase + rcPageMetaOffset(pidx)));
+        // Relaxed load is TSan-clean for the local-free hit (`ownerTid == @t.tid`):
+        // only thread `t` ever writes `@t.tid` into `pg.owner_tid` and only `t` transitions
+        // it away on detach. Non-owner threads fall through to `rcFreeSmallRemote` (Acquire).
+        let ownerTid = i32ToInt(__rtAtomicLoad(pg.owner_tid, rcOrdRelaxed()));
+        if (rcPageCanLocalFree(ownerTid, i32ToInt(@t.tid))) {
+            // Local free fast path: 0 locks, 0 atomic RMWs, 0 TLS lookups.
+            // Push directly onto L1-hot `free_head` whenever no remote frees are pending on `pg`
+            // so `@__sdr_rc_alloc_fast` immediately reuses the slot without `rcPageRefillLocal`.
+            if (__rtAtomicLoad(pg.remote_free, rcOrdRelaxed()) == 0) {
+                rcSlotNextOptCell(hdrAddr) <- @pg.free_head;
+                pg.free_head <- Some(__rtIntToPtr(hdrAddr))
+            } else {
+                rcSlotNextOptCell(hdrAddr) <- @pg.local_free;
+                pg.local_free <- Some(__rtIntToPtr(hdrAddr))
+            };
+            let slotSz = rcPageSlotSize(pg);
+            rcAccountLocalBytes(t, 0 - slotSz);
+            let rem = rcPageUsedCount(pg) - 1;
+            rcPageSetUsedCount(pg, rem);
+            if (rem == 0) {
+                // Keep the thread's active `direct_pages[cls]` page parked for immediate reuse
+                // (avoids `rcLock` free/re-alloc thrashing; `rcTrim` & thread detach reclaim it).
+                let isDirect = match @__rtIndex(rcThrDirectPages(t), cls) {
+                    Some(dp) -> __rtPtrToInt(__rtCellToPtr(dp)) == __rtPtrToInt(__rtCellToPtr(pg)),
+                    None -> false,
+                };
+                if (!isDirect) {
+                    rcUnlinkOwnedPage(t, cls, pg);
+                    rcLock();
+                    let unmapOpt = rcReturnPageToSegmentLocked(pg);
+                    rcUnlock();
+                    rcUnmapSegmentIfSome(unmapOpt)
+                }
+            } else if (rcPageFlags(pg) == rcPageFlagFull()) {
+                rcMoveFullToPartial(t, cls, pg)
+            }
+        } else {
+            rcFreeSmallRemote(hdrAddr, pg, cls)
+        }
+    }
+}
+
+pub def rcFreeRawWithTls(t: Cell RcThreadState, payload: Ptr, cls: Int): Void =
+    if (cls == rcClassImmortal()) ()
+    else if (cls == rcClassLarge()) rt_rc_free_large(payload)
+    else if (cls < rcNumSmallClasses()) rcFreeSmallWithTls(t, payload, cls)
+    else ()
+
+pub extern "rc_free_small" def rt_rc_free_small(payload: Ptr, cls: Int): Void = {
+    if (cls < 0 || cls >= rcNumSmallClasses()) ()
+    else match @tlsRcState() {
+        Some(t) -> rcFreeSmallWithTls(t, payload, cls),
+        None -> {
+            let hdrAddr = __rtPtrToInt(payload) - rcHeaderBytes();
+            let segBase = rcSegBase(hdrAddr);
+            let pidx = rcPageIndexFromAddr(hdrAddr);
+            let pg: Cell RcPage = __rtPtrToCell(__rtIntToPtr(segBase + rcPageMetaOffset(pidx)));
+            rcFreeSmallRemote(hdrAddr, pg, cls)
+        },
+    }
+}
+
+// ============================================================================
+// 7. Large Object Path (`size_class == 31`, `> 4096 B`) & Unified Dispatch
+// ============================================================================
+
+pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int): Ptr = {
+    let mapSize = rcLargeMapSize(payloadBytes);
+    if (mapSize == 0) {
+        c_abort();
+        __rtIntToPtr(0)
+    } else {
+        let g = rcGlobal();
+        let rawOpt: Cell (Option Ptr) = cell None;
+        if (rcUGe(mapSize, rcPageSize()) && rcULe(mapSize, rcLargeCacheMaxBytes())) {
+            let b = rcLargeCacheBucket(mapSize);
+            rcLock();
+            let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
+            match @bSlot {
+                Some(cached) -> {
+                    let lh: Cell RcLargeHdr = __rtPtrToCell(cached);
+                    bSlot <- @lh.next;
+                    if (rcUGe(@g.large_cache_bytes, mapSize)) {
+                        g.large_cache_bytes <- @g.large_cache_bytes - mapSize
+                    } else {
+                        g.large_cache_bytes <- 0
+                    };
+                    rawOpt <- Some(cached)
+                },
+                None -> (),
+            };
+            rcUnlock()
+        };
+        match @rawOpt {
+            None -> { rawOpt <- c_vm_alloc_pages(mapSize) },
+            Some(_) -> (),
+        };
+        match @rawOpt {
+            None -> {
+                c_abort();
+                __rtIntToPtr(0)
+            },
+            Some(raw) -> {
+                let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+                lh.next <- None;
+                lh.map_size <- mapSize;
+                lh.payload_words <- (payloadBytes + 7) >>> 3;
+                // Stamp `size_class = 31` (`RC_CLASS_LARGE`) in the header word at `payload - 8`.
+                let clearCls = ~(rcSizeClassMask() << rcSizeClassShift());
+                let stampedHdr = (hdrImm & clearCls) | (rcClassLarge() << rcSizeClassShift());
+                let payload = __rtIntToPtr(__rtPtrToInt(raw) + rcLargeHeaderBytes());
+                rcStoreHeader(payload, stampedHdr);
+                let _ = __rtAtomicFetchAdd(g.live_large_bytes, mapSize, rcOrdRelaxed());
+                let _ = __rtAtomicFetchAdd(g.live_large_count, 1, rcOrdRelaxed());
+                let _ = __rtAtomicFetchAdd(g.total_large_allocs, 1, rcOrdRelaxed());
+                match @tlsRcState() {
+                    Some(t) -> { t.alloc_count_total <- @t.alloc_count_total + 1 },
+                    None -> (),
+                };
+                payload
+            },
+        }
+    }
+}
+
+pub extern "rc_free_large" def rt_rc_free_large(payload: Ptr): Void = {
+    let rawAddr = __rtPtrToInt(payload) - rcLargeHeaderBytes();
+    let raw = __rtIntToPtr(rawAddr);
+    let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+    let mapSize = @lh.map_size;
+    let g = rcGlobal();
+    let _ = __rtAtomicFetchAdd(g.live_large_bytes, 0 - mapSize, rcOrdRelaxed());
+    let _ = __rtAtomicFetchAdd(g.live_large_count, -1, rcOrdRelaxed());
+    let cached = cell false;
+    if (rcUGe(mapSize, rcPageSize()) && rcULe(mapSize, rcLargeCacheMaxBytes())) {
+        let b = rcLargeCacheBucket(mapSize);
+        rcLock();
+        if (rcULe(@g.large_cache_bytes + mapSize, @g.large_cache_limit)) {
+            let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
+            lh.next <- @bSlot;
+            bSlot <- Some(raw);
+            g.large_cache_bytes <- @g.large_cache_bytes + mapSize;
+            cached <- true
+        };
+        rcUnlock()
+    };
+    if (!@cached) {
+        c_vm_free_pages(raw, mapSize)
+    }
+}
+
+pub extern "rc_alloc" def rt_rc_alloc(payloadBytes: Int, hdrImm: Int): Ptr = {
+    let effBytes = if (payloadBytes < 1) 1 else payloadBytes;
+    let cls = rcPayloadBytesToClass(effBytes);
+    let clearCls = ~(rcSizeClassMask() << rcSizeClassShift());
+    let stampedHdr = (hdrImm & clearCls) | (cls << rcSizeClassShift());
+    if (cls < rcNumSmallClasses()) rt_rc_alloc_small(cls, stampedHdr)
+    else rt_rc_alloc_large(effBytes, stampedHdr)
+}
+
+pub extern "rc_free_raw" def rt_rc_free_raw(payload: Ptr): Void = {
+    let cls = rcLoadSizeClass(payload);
+    if (cls == rcClassImmortal()) ()
+    else if (cls == rcClassLarge()) rt_rc_free_large(payload)
+    else if (cls < rcNumSmallClasses()) rt_rc_free_small(payload, cls)
+    else ()
+}
+
+def rcTrimOwnedList(t: Cell RcThreadState, cls: Int, headSlot: Cell (Option (Cell RcPage)), isFullList: Bool): Void = {
+    let cur: Cell (Option (Cell RcPage)) = cell @headSlot;
+    while (match @cur { Some(_) -> true, None -> false }) {
+        match @cur {
+            None -> (),
+            Some(pg) -> {
+                let nxtOpt: Option (Cell RcPage) = match @pg.next_page {
+                    Some(np) -> Some(__rtPtrToCell(np)),
+                    None -> None,
+                };
+                if (__rtAtomicLoad(pg.remote_free, rcOrdAcquire()) != 0) {
+                    let oldRf = rcExchangeRemoteFree(pg, 0);
+                    let drained = rcDrainRemoteChainToLocal(pg, rcPageRemoteHeadAddr(oldRf));
+                    if (drained > 0) {
+                        let slotSz = rcPageSlotSize(pg);
+                        rcAccountLocalBytes(t, 0 - drained * slotSz);
+                        let (rem, reclaim) = rcPageShouldReclaimAfterDrain(rcPageUsedCount(pg), drained);
+                        rcPageSetUsedCount(pg, rem);
+                        if (reclaim) {
+                            rcUnlinkOwnedPage(t, cls, pg);
+                            rcLock();
+                            let unmapOpt = rcReturnPageToSegmentLocked(pg);
+                            rcUnlock();
+                            rcUnmapSegmentIfSome(unmapOpt)
+                        } else if (isFullList) {
+                            rcMoveFullToPartial(t, cls, pg)
+                        }
+                    }
+                } else if (rcPageUsedCount(pg) == 0) {
+                    // Reclaim empty parked `direct_pages[cls]` pages on explicit `rc_trim()`.
+                    rcUnlinkOwnedPage(t, cls, pg);
+                    rcLock();
+                    let unmapOpt = rcReturnPageToSegmentLocked(pg);
+                    rcUnlock();
+                    rcUnmapSegmentIfSome(unmapOpt)
+                };
+                cur <- nxtOpt
+            },
+        }
+    }
+}
+
+def rcTrimLocalPages(t: Cell RcThreadState): Void = {
+    let partials = rcThrPartialPages(t);
+    let fulls = rcThrFullPages(t);
+    let cls = cell 0;
+    while (@cls < rcNumSmallClasses()) {
+        let c = @cls;
+        rcTrimOwnedList(t, c, __rtIndex(partials, c), false);
+        rcTrimOwnedList(t, c, __rtIndex(fulls, c), true);
+        cls <- c + 1
+    };
+    rcFlushLocalBytes(t)
+}
+
+pub extern "rc_thread_trim" def rt_rc_thread_trim(): Void =
+    match @tlsRcState() {
+        Some(t) -> rcTrimLocalPages(t),
+        None -> (),
+    }
+
+pub def rcTrimSlabMemory(): Void = {
+    match @tlsRcState() {
+        Some(t) -> rcTrimLocalPages(t),
+        None -> (),
+    };
+    let g = rcGlobal();
+    // 1. Drain large-object page cache.
+    let b = cell 0;
+    while (@b < rcLargeCacheBuckets()) {
+        let bi = @b;
+        rcLock();
+        let bSlot = __rtIndex(rcGlobalLargeBuckets(g), bi);
+        let head = @bSlot;
+        bSlot <- None;
+        rcUnlock();
+        let cur: Cell (Option Ptr) = cell head;
+        let walking = cell true;
+        while (@walking) {
+            match @cur {
+                None -> { walking <- false },
+                Some(raw) -> {
+                    let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+                    let nxt = @lh.next;
+                    let ms = @lh.map_size;
+                    c_vm_free_pages(raw, ms);
+                    cur <- nxt
+                },
+            }
+        };
+        b <- bi + 1
+    };
+    rcLock();
+    g.large_cache_bytes <- 0;
+    let freeSegs = @g.free_segments_head;
+    g.free_segments_head <- None;
+    g.free_segment_count <- 0;
+    rcUnlock();
+    // 2. Unmap cached empty 4 MiB segments.
+    let segCur: Cell (Option (Cell RcSegment)) = cell freeSegs;
+    let walkingSegs = cell true;
+    while (@walkingSegs) {
+        match @segCur {
+            None -> { walkingSegs <- false },
+            Some(seg) -> {
+                let nxt = @seg.next;
+                let rawBase = @seg.raw_base;
+                let _ = __rtAtomicFetchAdd(g.total_segments_unmapped, 1, rcOrdRelaxed());
+                c_vm_free_aligned(__rtCellToPtr(seg), rawBase, rcSegSize());
+                segCur <- nxt
+            },
+        }
+    }
+}
+
+// ============================================================================
+// 8. Diagnostic & Metrics Queries
+// ============================================================================
+
+pub extern "rc_live_small_bytes" def rt_rc_live_small_bytes(): Int = {
+    match @tlsRcState() {
+        Some(t) -> rcFlushLocalBytes(t),
+        None -> (),
+    };
+    __rtAtomicLoad(rcGlobal().live_small_bytes, rcOrdRelaxed())
+}
+
+pub extern "rc_live_large_bytes" def rt_rc_live_large_bytes(): Int =
+    __rtAtomicLoad(rcGlobal().live_large_bytes, rcOrdRelaxed())
+
+pub extern "rc_live_large_count" def rt_rc_live_large_count(): Int =
+    __rtAtomicLoad(rcGlobal().live_large_count, rcOrdRelaxed())
+
+pub extern "rc_live_bytes" def rt_rc_live_bytes(): Int =
+    rt_rc_live_small_bytes() + rt_rc_live_large_bytes()
+
+pub extern "rc_segment_count" def rt_rc_segment_count(): Int = {
+    rcLock();
+    let n = @rcGlobal().segment_count;
+    rcUnlock();
+    n
+}
+
+pub extern "rc_pages_abandoned_count" def rt_rc_pages_abandoned_count(): Int =
+    __rtAtomicLoad(rcGlobal().total_pages_abandoned, rcOrdRelaxed())
+
+pub extern "rc_pages_adopted_count" def rt_rc_pages_adopted_count(): Int =
+    __rtAtomicLoad(rcGlobal().total_pages_adopted, rcOrdRelaxed())
+
+pub extern "rc_pages_reclaimed_abandoned_count" def rt_rc_pages_reclaimed_abandoned_count(): Int =
+    __rtAtomicLoad(rcGlobal().total_pages_reclaimed_aband, rcOrdRelaxed())
+
+pub extern "rc_remote_free_count" def rt_rc_remote_free_count(): Int =
+    __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdRelaxed())
+
+pub extern "rc_total_alloc_count" def rt_rc_total_alloc_count(): Int = {
+    match @tlsRcState() {
+        Some(t) -> rcFlushLocalBytes(t),
+        None -> (),
+    };
+    let g = rcGlobal();
+    __rtAtomicLoad(g.total_small_allocs, rcOrdRelaxed())
+        + __rtAtomicLoad(g.total_large_allocs, rcOrdRelaxed())
+}
+
+pub extern "rc_thread_alloc_count" def rt_rc_thread_alloc_count(): Int =
+    match @tlsRcState() {
+        Some(t) -> @t.alloc_count_total,
+        None -> 0,
+    }
+
+pub extern "rc_sizeof_page" def rt_rc_sizeof_page(): Int = rcPageSizeOf()
+pub extern "rc_sizeof_large_hdr" def rt_rc_sizeof_large_hdr(): Int = rcLargeHdrSizeOf()

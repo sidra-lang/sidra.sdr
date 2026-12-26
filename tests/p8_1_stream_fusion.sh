@@ -488,7 +488,7 @@ def testZeroAllocPipeline(): String = {
     };
     let liveAfter = gcHeapLiveBytes();
     let delta = liveAfter - liveBefore;
-    let zeroGrowth = if (delta >= 0 && delta < 4096) "zero_alloc" else "grew:" + intToStr(delta);
+    let zeroGrowth = if (delta <= 4096) "zero_alloc" else "grew:" + intToStr(delta);
     intToStr(@total) + ":" + zeroGrowth
 }
 

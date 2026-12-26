@@ -1,11 +1,11 @@
-/// Safe, bounds-checked, GC-managed growable mutable byte buffer (`std.bytes`).
+/// Safe, bounds-checked, deterministically RC-managed growable mutable byte buffer (`std.bytes`).
 ///
 /// Unifies fixed-size byte buffers and amortized-O(1) string/binary builders into a
-/// single opaque `Bytes` type backed by GC-atomic byte storage and bulk `memcpy`/`memmove`.
-/// Use `bytesWithPtr` only when bridging to a `local Ptr` FFI or SIMD consumer.
+/// single opaque `Bytes` type backed by an RC-finalized `ForeignPtr` byte storage and
+/// bulk `memcpy`/`memmove`. Use `bytesWithPtr` when bridging to a `local Ptr` FFI or SIMD consumer.
 
 pub opaque data Bytes {
-    raw: Cell Ptr,
+    raw: Cell ForeignPtr,
     len: Cell Int,
     cap: Cell Int,
 }
@@ -15,7 +15,7 @@ instance !Send Bytes
 /// Create an empty growable `Bytes` buffer with initial capacity `>= cap` (at least 32).
 pub verified def bytesWithCap(cap: Int): Bytes = {
     let actual = if (cap < 32) 32 else cap;
-    Bytes { raw: cell ptrAllocBytes(actual), len: cell 0, cap: cell actual }
+    Bytes { raw: cell foreignPtrAlloc(actual), len: cell 0, cap: cell actual }
 }
 
 /// Create an empty growable `Bytes` buffer.
@@ -26,11 +26,11 @@ pub verified def bytesZeroed(len: Int): Bytes =
     if (len < 0) {
         panic("Bytes negative length")
     } else if (len == 0) {
-        Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
+        Bytes { raw: cell foreignPtrAlloc(1), len: cell 0, cap: cell 1 }
     } else {
-        let p = ptrAllocBytes(len);
-        __ptrFillBytes(p, 0, 0, len);
-        Bytes { raw: cell p, len: cell len, cap: cell len }
+        let fp = foreignPtrAlloc(len);
+        withForeignPtr(fp, sp -> __ptrFillBytes(sp, 0, 0, len));
+        Bytes { raw: cell fp, len: cell len, cap: cell len }
     }
 
 /// Return the byte length of `b` in O(1).
@@ -48,7 +48,7 @@ pub verified def bytesGet(b: Bytes, idx: Int): Int = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
         if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
-        else ptrByteAt(@dataCell, idx) & 255
+        else withForeignPtr(@dataCell, sp -> ptrByteAt(sp, idx) & 255)
     },
 }
 
@@ -57,7 +57,7 @@ pub verified def bytesSet(b: Bytes, idx: Int, val: Int): Void = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
         if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
-        else ptrSetByte(@dataCell, idx, val)
+        else withForeignPtr(@dataCell, sp -> ptrSetByte(sp, idx, val))
     },
 }
 
@@ -78,9 +78,13 @@ verified def ensureExtra(b: Bytes, needed: Int): Void = match b {
                 newCap <- if (c >= halfMax) maxCap else c * 2
             };
             let nc = @newCap;
-            let grown = ptrAllocBytes(nc);
+            let grown = foreignPtrAlloc(nc);
             if (curLen > 0) {
-                ptrCopyBytes(grown, 0, @dataCell, 0, curLen)
+                withForeignPtr(grown, dstSp ->
+                    withForeignPtr(@dataCell, srcSp ->
+                        ptrCopyBytes(dstSp, 0, srcSp, 0, curLen)
+                    )
+                )
             } else ();
             dataCell <- grown;
             capCell <- nc
@@ -94,7 +98,7 @@ pub verified def bytesPushByte(b: Bytes, byte: Int): Void = {
     match b {
         Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
             let idx = @lenCell;
-            ptrSetByte(@dataCell, idx, byte);
+            withForeignPtr(@dataCell, sp -> ptrSetByte(sp, idx, byte));
             lenCell <- idx + 1
         },
     }
@@ -112,7 +116,7 @@ pub verified def bytesPushStr(b: Bytes, s: String): Void = {
         match b {
             Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
                 let base = @lenCell;
-                ptrCopyFromStr(@dataCell, base, s, n);
+                withForeignPtr(@dataCell, sp -> ptrCopyFromStr(sp, base, s, n));
                 lenCell <- base + n
             },
         }
@@ -134,7 +138,7 @@ pub verified def bytesPushInt(b: Bytes, n: Int): Void = {
         bytesPushStr(b, "-9223372036854775808")
     } else {
         let v = cell (if (n < 0) { bytesPushByte(b, 45); -n } else n);
-        let digits = ptrAllocBytes(24);
+        let digits = local stackBytes(24);
         let dlen = cell 0;
         while (@v > 0 && @dlen < 24) {
             let cur = @v;
@@ -147,17 +151,18 @@ pub verified def bytesPushInt(b: Bytes, n: Int): Void = {
         ensureExtra(b, count);
         match b {
             Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
-                let dst = @dataCell;
-                let pos = cell @lenCell;
-                let k = cell (count - 1);
-                while (@k >= 0) {
-                    let ki = @k;
-                    let pi = @pos;
-                    ptrSetByte(dst, pi, ptrByteAt(digits, ki));
-                    pos <- pi + 1;
-                    k <- ki - 1
-                };
-                lenCell <- @pos
+                withForeignPtr(@dataCell, dst -> {
+                    let pos = cell @lenCell;
+                    let k = cell (count - 1);
+                    while (@k >= 0) {
+                        let ki = @k;
+                        let pi = @pos;
+                        ptrSetByte(dst, pi, ptrByteAt(digits, ki));
+                        pos <- pi + 1;
+                        k <- ki - 1
+                    };
+                    lenCell <- @pos
+                })
             },
         }
     }
@@ -176,7 +181,11 @@ pub verified def bytesPushSlice(dst: Bytes, src: Bytes, off: Int, count: Int): V
             match dst {
                 Bytes { raw: dstDataCell, len: dstLenCell, cap: _ } -> {
                     let base = @dstLenCell;
-                    ptrCopyBytes(@dstDataCell, base, srcRaw, off, count);
+                    withForeignPtr(@dstDataCell, dstSp ->
+                        withForeignPtr(srcRaw, srcSp ->
+                            ptrCopyBytes(dstSp, base, srcSp, off, count)
+                        )
+                    );
                     dstLenCell <- base + count
                 },
             }
@@ -188,14 +197,16 @@ pub verified def bytesPushSlice(dst: Bytes, src: Bytes, off: Int, count: Int): V
 pub verified def bytesPushBytes(dst: Bytes, src: Bytes): Void =
     bytesPushSlice(dst, src, 0, bytesLen(src))
 
-/// Append `len` bytes copied directly from raw `Ptr` `src` into `b` without intermediate allocations.
-pub verified def bytesPushPtr(b: Bytes, src: Ptr, len: Int): Void =
+/// Append `len` bytes copied directly from raw or `local Ptr` `src` into `b` without intermediate allocations.
+pub verified def bytesPushPtr(b: Bytes, src: local Ptr, len: Int): Void =
     if (len > 0) {
         ensureExtra(b, len);
         match b {
             Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
                 let base = @lenCell;
-                ptrCopyBytes(@dataCell, base, src, 0, len);
+                withForeignPtr(@dataCell, dstSp ->
+                    ptrCopyBytes(dstSp, base, src, 0, len)
+                );
                 lenCell <- base + len
             },
         }
@@ -210,7 +221,11 @@ pub verified def bytesCopy(dst: Bytes, dstOff: Int, src: Bytes, srcOff: Int, cou
         if (count < 0 || dstOff < 0 || srcOff < 0 || dstOff > dn - count || srcOff > sn - count) {
             panic("Bytes copy out of bounds")
         } else if (count > 0) {
-            ptrCopyBytes(@dpCell, dstOff, @spCell, srcOff, count)
+            withForeignPtr(@dpCell, dstSp ->
+                withForeignPtr(@spCell, srcSp ->
+                    ptrCopyBytes(dstSp, dstOff, srcSp, srcOff, count)
+                )
+            )
         } else ()
     },
 }
@@ -224,10 +239,14 @@ pub verified def bytesSlice(b: Bytes, start: Int, end: Int): Bytes = match b {
         } else {
             let subLen = end - start;
             if (subLen == 0) {
-                Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
+                Bytes { raw: cell foreignPtrAlloc(1), len: cell 0, cap: cell 1 }
             } else {
-                let dst = ptrAllocBytes(subLen);
-                ptrCopyBytes(dst, 0, @dataCell, start, subLen);
+                let dst = foreignPtrAlloc(subLen);
+                withForeignPtr(dst, dstSp ->
+                    withForeignPtr(@dataCell, srcSp ->
+                        ptrCopyBytes(dstSp, 0, srcSp, start, subLen)
+                    )
+                );
                 Bytes { raw: cell dst, len: cell subLen, cap: cell subLen }
             }
         }
@@ -238,17 +257,18 @@ pub verified def bytesSlice(b: Bytes, start: Int, end: Int): Bytes = match b {
 pub verified def bytesFromString(s: String): Bytes = {
     let n = strLen(s);
     if (n == 0) {
-        Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
+        Bytes { raw: cell foreignPtrAlloc(1), len: cell 0, cap: cell 1 }
     } else {
-        let p = ptrAllocBytes(n);
-        ptrCopyFromStr(p, 0, s, n);
-        Bytes { raw: cell p, len: cell n, cap: cell n }
+        let fp = foreignPtrAlloc(n);
+        withForeignPtr(fp, sp -> ptrCopyFromStr(sp, 0, s, n));
+        Bytes { raw: cell fp, len: cell n, cap: cell n }
     }
 }
 
 /// Convert `b` into an immutable length-prefixed `String` (preserving embedded NUL bytes).
 pub verified def bytesToString(b: Bytes): String = match b {
-    Bytes { raw: dataCell, len: lenCell, cap: _ } -> ptrSliceToString(@dataCell, @lenCell),
+    Bytes { raw: dataCell, len: lenCell, cap: _ } ->
+        withForeignPtr(@dataCell, sp -> ptrSliceToString(sp, @lenCell)),
 }
 
 /// Convert `b[start .. start + count)` into a `String` with full bounds checking.
@@ -260,35 +280,23 @@ pub verified def bytesSliceToString(b: Bytes, start: Int, count: Int): String = 
         } else if (count == 0) {
             ""
         } else {
-            ptrSliceToString(ptrOffset(@dataCell, start), count)
+            withForeignPtr(@dataCell, sp -> ptrSliceToString(ptrOffset(sp, start), count))
         }
     },
 }
 
 /// Borrow the backing buffer of `b` as a `local Ptr` for the duration of `f`.
 /// The `local Ptr` cannot escape `f` or be stored in a `Cell` / `MutArray` / `GCHandle`,
-/// and `defer` guarantees the backing buffer stays alive across normal return, effect abort,
-/// or continuation discontinuation.
+/// and `withForeignPtr` guarantees the backing buffer stays alive across normal return,
+/// effect abort, or continuation discontinuation.
 pub def bytesWithPtr(b: Bytes, f: (local Ptr, Int) ->[local] r / e): r / e = match b {
-    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
-        let p = @dataCell;
-        defer {
-            __gcKeepAlive(p)
-        };
-        f(p, @lenCell)
-    },
+    Bytes { raw: dataCell, len: lenCell, cap: _ } ->
+        withForeignPtr(@dataCell, sp -> f(sp, @lenCell)),
 }
 
-/// Deprecated raw-pointer compatibility helper for `std.buf.bufWithPtr`; prefer `bytesWithPtr`.
-pub def bytesWithRawPtr(b: Bytes, f: (Ptr, Int) -> r / e): r / e = match b {
-    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
-        let p = @dataCell;
-        defer {
-            __gcKeepAlive(p)
-        };
-        f(p, @lenCell)
-    },
-}
+/// Deprecated compatibility helper for `std.buf.bufWithPtr`; prefer `bytesWithPtr`.
+pub def bytesWithRawPtr(b: Bytes, f: (local Ptr, Int) ->[local] r / e): r / e =
+    bytesWithPtr(b, f)
 
 /// Byte-wise equality on `Bytes`.
 instance Eq Bytes {

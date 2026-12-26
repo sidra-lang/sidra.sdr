@@ -1,0 +1,691 @@
+// Sidra Pure Perceus RC Verified Decision & Arithmetic Kernels (`runtime/src/rc_types/kernel.sdr`)
+//
+// Freestanding-agnostic pure specification and decision kernels serving as the
+// single source of truth for:
+//   1. `runtime/src/rc_types.sdr`, `runtime/src/rc_alloc.sdr`, `runtime/src/rc_aux.sdr`
+//   2. `verify/rc_header_protocol.sdr` and `verify/rc_slab_abandon_protocol.sdr`
+//
+// All contracts are Spec-First: postconditions state independent mathematical /
+// behavioral invariants (bijectivity, non-overflow, absorbing saturation, tightest
+// size class, disjoint segment page geometry) rather than mirroring implementations.
+
+// ============================================================================
+// 1. Canonical Bit-Layout & Geometry Constants
+// ============================================================================
+
+pub def rcInt32Min(): Int = -2147483648
+pub def rcInt32Max(): Int = 2147483647
+pub def rcStMaxActive(): Int = 2147483646
+pub def rcMtMinActive(): Int = -2147483647
+pub def rcU32Mask(): Int = 4294967295
+
+pub def rcHeaderBytes(): Int = 8
+pub def rcLargeHeaderBytes(): Int = 32
+pub def rcNumSmallClasses(): Int = 31
+pub def rcClassLarge(): Int = 31
+pub def rcClassImmortal(): Int = 32
+pub def rcMaxSmallBytes(): Int = 4096
+
+pub def rcSizeClassShift(): Int = 32
+pub def rcSizeClassMask(): Int = 63
+pub def rcColorShift(): Int = 38
+pub def rcColorMask(): Int = 3
+pub def rcBufferedShift(): Int = 40
+pub def rcMayCycleShift(): Int = 41
+pub def rcHasDtorShift(): Int = 42
+pub def rcDeferredShift(): Int = 43
+pub def rcDescIdShift(): Int = 44
+pub def rcDescIdMask(): Int = 1048575
+
+// Cycle collector Bacon-Rajan four-color encoding
+pub def rcColorBlack(): Int = 0
+pub def rcColorPurple(): Int = 1
+pub def rcColorGray(): Int = 2
+pub def rcColorWhite(): Int = 3
+
+// Reserved built-in `desc_id` indices (0..15; compiler-generated table starts at 16)
+pub def rcDescNoscan(): Int = 0
+pub def rcDescPtrArray(): Int = 1
+pub def rcDescPtrCell(): Int = 2
+pub def rcDescForeignPtr(): Int = 3
+pub def rcDescMVar(): Int = 4
+pub def rcDescChan(): Int = 5
+pub def rcDescTask(): Int = 6
+pub def rcDescActor(): Int = 7
+pub def rcDescCancel(): Int = 8
+pub def rcDescEffCont(): Int = 9
+pub def rcDescFirstUser(): Int = 16
+
+// Precomputed `.rodata` Immortal header word: `(RC_CLASS_IMMORTAL=32 << 32) | (rc=0)`
+pub def rcImmortalRodataHeader(): Int = 137438953472
+
+// 4 MiB Segment / 16 KiB Page / 64 B `RcPage` geometry
+pub def rcPageShift(): Int = 14
+pub def rcPageSize(): Int = 16384
+pub def rcPageMask(): Int = 16383
+pub def rcSegShift(): Int = 22
+pub def rcSegSize(): Int = 4194304
+pub def rcSegMask(): Int = 4194303
+pub def rcSegBaseMask(): Int = -4194304
+pub def rcPagesPerSeg(): Int = 256
+pub def rcSegFirstDataPage(): Int = 2
+pub def rcSegDataPageCount(): Int = 254
+pub def rcPageMetaShift(): Int = 6
+pub def rcPageMetaBytes(): Int = 64
+pub def rcPageMetaTableOffset(): Int = 16384
+
+// Tag bit in `RcPage.remote_free` (`bit 0 = 1` means page is abandoned)
+pub def rcRemoteAbandonedBit(): Int = 1
+pub def rcRemotePtrMask(): Int = -2
+
+// Large-object cache constants
+pub def rcLargeCacheBuckets(): Int = 64
+pub def rcLargeCacheMaxBytes(): Int = 1048576
+pub def rcLargeCacheDefaultLimit(): Int = 8388608
+
+// ============================================================================
+// 2. Algebraic State Enums (Shared by Runtime & Unbounded Protocols)
+// ============================================================================
+
+pub data RcState {
+    RcImmortal,
+    RcStActive,
+    RcStSaturated,
+    RcMtActive,
+    RcMtSaturated,
+} : Eq
+
+pub data PageOwnerState {
+    PgFree,
+    PgOwned,
+    PgAbandoned,
+} : Eq
+
+// ============================================================================
+// 3. 8-Byte `RcHeader` Bit-Field Packing & Unpacking (Bijection & Non-Overlap)
+// ============================================================================
+
+pub verified def rcUnpackRc(hdr: Int): Int
+    ensures r -> r >= -2147483648 && r <= 2147483647
+= {
+    let lo = hdr & 4294967295;
+    if (lo >= 2147483648) lo - 4294967296 else lo
+}
+
+pub verified def rcUnpackSizeClass(hdr: Int): Int
+    ensures r -> r >= 0 && r <= 63
+= (hdr >>> 32) & 63
+
+pub verified def rcUnpackColor(hdr: Int): Int
+    ensures r -> r >= 0 && r <= 3
+= (hdr >>> 38) & 3
+
+pub def rcUnpackBuffered(hdr: Int): Bool =
+    ((hdr >>> 40) & 1) != 0
+
+pub def rcUnpackMayCycle(hdr: Int): Bool =
+    ((hdr >>> 41) & 1) != 0
+
+pub def rcUnpackHasDtor(hdr: Int): Bool =
+    ((hdr >>> 42) & 1) != 0
+
+pub def rcUnpackDeferred(hdr: Int): Bool =
+    ((hdr >>> 43) & 1) != 0
+
+pub verified def rcUnpackDescId(hdr: Int): Int
+    ensures r -> r >= 0 && r <= 1048575
+= (hdr >>> 44) & 1048575
+
+// Disjoint upper-32-bit (`payload - 4`) metadata unpackers (zero byte overlap with
+// the 32-bit atomic `rc` counter at `payload - 8`, guaranteeing TSan same-size atomicity).
+pub verified def rcMetaUnpackSizeClass(meta: Int): Int
+    ensures r -> r >= 0 && r <= 63
+= meta & 63
+
+pub def rcMetaUnpackBuffered(meta: Int): Bool =
+    ((meta >>> 8) & 1) != 0
+
+pub verified def rcMetaUnpackDescId(meta: Int): Int
+    ensures r -> r >= 0 && r <= 1048575
+= (meta >>> 12) & 1048575
+
+pub verified def rcPackHeader(
+    rc: Int,
+    sizeClass: Int,
+    color: Int,
+    buffered: Bool,
+    mayCycle: Bool,
+    hasDtor: Bool,
+    deferred: Bool,
+    descId: Int
+): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires sizeClass >= 0 && sizeClass <= 63
+    requires color >= 0 && color <= 3
+    requires descId >= 0 && descId <= 1048575
+    ensures r -> rcUnpackRc(r) == rc
+        && rcUnpackSizeClass(r) == sizeClass
+        && rcMetaUnpackSizeClass((r >>> 32) & 4294967295) == sizeClass
+        && rcUnpackColor(r) == color
+        && rcUnpackBuffered(r) == buffered
+        && rcUnpackMayCycle(r) == mayCycle
+        && rcUnpackHasDtor(r) == hasDtor
+        && rcUnpackDeferred(r) == deferred
+        && rcUnpackDescId(r) == descId
+        && rcMetaUnpackDescId((r >>> 32) & 4294967295) == descId
+        && ((rc == 0 && sizeClass == 32 && color == 0 && !buffered && !mayCycle && !hasDtor && !deferred && descId == 0)
+            ==> r == 137438953472)
+= {
+    let f0 = rc & 4294967295;
+    let f1 = sizeClass << 32;
+    let f2 = color << 38;
+    let f3 = if (buffered) (1 << 40) else 0;
+    let f4 = if (mayCycle) (1 << 41) else 0;
+    let f5 = if (hasDtor) (1 << 42) else 0;
+    let f6 = if (deferred) (1 << 43) else 0;
+    let f7 = descId << 44;
+    f0 | f1 | f2 | f3 | f4 | f5 | f6 | f7
+}
+
+pub verified def rcHeaderSetRc(hdr: Int, newRc: Int): Int
+    requires newRc >= -2147483648 && newRc <= 2147483647
+    ensures r -> rcUnpackRc(r) == newRc
+        && rcUnpackSizeClass(r) == rcUnpackSizeClass(hdr)
+        && rcUnpackColor(r) == rcUnpackColor(hdr)
+        && rcUnpackBuffered(r) == rcUnpackBuffered(hdr)
+        && rcUnpackMayCycle(r) == rcUnpackMayCycle(hdr)
+        && rcUnpackHasDtor(r) == rcUnpackHasDtor(hdr)
+        && rcUnpackDeferred(r) == rcUnpackDeferred(hdr)
+        && rcUnpackDescId(r) == rcUnpackDescId(hdr)
+= (hdr & (-4294967296)) | (newRc & 4294967295)
+
+// ============================================================================
+// 4. Single-Comparison Unsigned Fast-Path Classification & Zero-Overflow Kernels
+// ============================================================================
+
+pub verified def rcClassify(rc: Int): RcState
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r == RcImmortal <==> rc == 0)
+        && (r == RcStActive <==> (rc >= 1 && rc <= 2147483646))
+        && (r == RcStSaturated <==> rc == 2147483647)
+        && (r == RcMtActive <==> (rc >= -2147483647 && rc <= -1))
+        && (r == RcMtSaturated <==> rc == -2147483648)
+= if (rc == 0) RcImmortal
+    else if (rc == 2147483647) RcStSaturated
+    else if (rc > 0) RcStActive
+    else if (rc == -2147483648) RcMtSaturated
+    else RcMtActive
+
+// Single unsigned biased comparison `(uint32_t)(rc - 1) < 0x7FFF_FFFEu`:
+// simultaneously excludes Immortal (0), ST saturated (INT32_MAX), and all MT (< 0),
+// and guarantees `rc + 1` stays strictly positive in `[2, INT32_MAX]`.
+pub verified def rcIsStFastInc(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> (rc >= 1 && rc <= 2147483646))
+        && (r ==> (rc + 1 >= 2 && rc + 1 <= 2147483647))
+        && ((rc == 0 || rc == 2147483647 || rc < 0) ==> !r)
+= ((rc - 1) & 4294967295) < 2147483646
+
+// Single unsigned biased comparison for non-unique ST decrement:
+// `t = (uint32_t)(rc - 1)` is in `[1, 0x7FFF_FFFD]` iff `rc in [2, 0x7FFF_FFFE]`.
+// Excludes unique ST (1 -> free path), Immortal (0), ST saturated (INT32_MAX), and MT (< 0).
+pub verified def rcIsStFastDec(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> (rc >= 2 && rc <= 2147483646))
+        && (r ==> (rc - 1 >= 1 && rc - 1 <= 2147483645))
+        && ((rc <= 1 || rc == 2147483647) ==> !r)
+= {
+    let t = (rc - 1) & 4294967295;
+    t != 0 && t < 2147483646
+}
+
+// Single unsigned biased comparison `(uint32_t)(rc - (INT32_MIN + 1)) < 0x7FFF_FFFFu`:
+// exact match for active MT states `[-0x7FFF_FFFF, -1]`, excluding MT saturated (`INT32_MIN`)
+// and all non-negative states (`0`, ST).
+pub verified def rcIsMtActive(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> (rc >= -2147483647 && rc <= -1))
+        && (r ==> (rc - 1 >= -2147483648 && rc - 1 <= -2))
+        && (r ==> (rc + 1 >= -2147483646 && rc + 1 <= 0))
+= ((rc + 2147483647) & 4294967295) < 2147483647
+
+// Wait-free MT fast-path range `[-1073741824, -1]` (`-2^30 .. -1`):
+// guarantees > 1 billion headroom before MT saturation (`INT32_MIN`), enabling single
+// wait-free `atomicrmw sub/add` instructions with zero CAS loop and zero wraparound.
+pub verified def rcIsMtWaitFreeFast(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> (rc >= -1073741824 && rc <= -1))
+        && (r ==> rcIsMtActive(rc))
+        && (r ==> (rc - 1 > -2147483648 && rc + 1 <= 0))
+= ((rc + 1073741824) & 4294967295) < 1073741824
+
+pub verified def rcIsAbsorbing(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r <==> (rc == 0 || rc == 2147483647 || rc == -2147483648)
+= !rcIsStFastInc(rc) && !rcIsMtActive(rc)
+
+// ============================================================================
+// 5. Pure RC State-Transition Kernels (Single Source of Truth)
+// ============================================================================
+
+pub verified def rcStepDup(rc: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r >= -2147483648 && r <= 2147483647
+        && ((rc == 0 || rc == 2147483647 || rc == -2147483648) ==> r == rc)
+        && ((rc >= 1 && rc <= 2147483646) ==> r == rc + 1)
+        && ((rc >= -2147483647 && rc <= -1) ==> r == rc - 1)
+        && (rc > 0 ==> r > 0)
+        && (rc < 0 ==> r < 0)
+        && (rc == 0 ==> r == 0)
+= if (rcIsStFastInc(rc)) rc + 1
+    else if (rcIsMtActive(rc)) rc - 1
+    else rc
+
+pub verified def rcStepDrop(rc: Int): (Int, Bool)
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, shouldFree) ->
+            nextRc >= -2147483648 && nextRc <= 2147483647
+            && (shouldFree <==> (rc == 1 || rc == -1))
+            && (shouldFree ==> nextRc == 0)
+            && ((rc == 0 || rc == 2147483647 || rc == -2147483648) ==> (nextRc == rc && !shouldFree))
+            && ((rc >= 2 && rc <= 2147483646) ==> (nextRc == rc - 1 && !shouldFree))
+            && ((rc >= -2147483647 && rc <= -2) ==> (nextRc == rc + 1 && !shouldFree))
+    }
+= if (rc == 1) (0, true)
+    else if (rcIsStFastDec(rc)) (rc - 1, false)
+    else if (rc == -1) (0, true)
+    else if (rcIsMtActive(rc)) (rc + 1, false)
+    else (rc, false)
+
+// Monotonic ST -> MT upgrade (`rc_mark_mt`):
+// active ST `k` -> active MT `-k`, saturated ST (`INT32_MAX`) -> saturated MT (`INT32_MIN`),
+// Immortal (`0`) and already-MT (`< 0`) remain unchanged.
+pub verified def rcStepUpgradeMt(rc: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r >= -2147483648 && r <= 0
+        && ((rc >= 1 && rc <= 2147483646) ==> r == 0 - rc)
+        && (rc == 2147483647 ==> r == -2147483648)
+        && (rc <= 0 ==> r == rc)
+= if (rcIsStFastInc(rc)) 0 - rc
+    else if (rc == 2147483647) -2147483648
+    else rc
+
+// Mark an object Immortal (`rc -> 0`) and report whether child graph traversal is needed
+// (`false` if already Immortal so DAG/shared subgraphs prune in O(1)).
+pub verified def rcStepMarkImmortal(rc: Int): (Int, Bool)
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, shouldTraverse) ->
+            nextRc == 0
+            && (shouldTraverse <==> rc != 0)
+    }
+= if (rc == 0) (0, false) else (0, true)
+
+// ============================================================================
+// 6. Size-Class, 4 MiB Segment & 64 B `RcPage` Geometry Kernels
+// ============================================================================
+
+pub verified def rcClassSlotSize(cls: Int): Int
+    ensures r -> r >= 16 && r <= 4096 && (r & 7) == 0
+        && (cls <= 0 ==> r == 16)
+        && (cls >= 30 ==> r == 4096)
+= if (cls <= 0) 16
+    else if (cls == 1) 24
+    else if (cls == 2) 32
+    else if (cls == 3) 40
+    else if (cls == 4) 48
+    else if (cls == 5) 56
+    else if (cls == 6) 64
+    else if (cls == 7) 80
+    else if (cls == 8) 96
+    else if (cls == 9) 112
+    else if (cls == 10) 128
+    else if (cls == 11) 160
+    else if (cls == 12) 192
+    else if (cls == 13) 224
+    else if (cls == 14) 256
+    else if (cls == 15) 320
+    else if (cls == 16) 384
+    else if (cls == 17) 448
+    else if (cls == 18) 512
+    else if (cls == 19) 640
+    else if (cls == 20) 768
+    else if (cls == 21) 896
+    else if (cls == 22) 1024
+    else if (cls == 23) 1280
+    else if (cls == 24) 1536
+    else if (cls == 25) 1792
+    else if (cls == 26) 2048
+    else if (cls == 27) 2560
+    else if (cls == 28) 3072
+    else if (cls == 29) 3584
+    else 4096
+
+// Strict monotonicity of the 31 small size classes.
+pub verified def rcClassSlotSizeStrictMonotone(cls: Int): Bool
+    requires cls >= 0 && cls < 30
+    ensures r -> r
+= rcClassSlotSize(cls) < rcClassSlotSize(cls + 1)
+
+// Exact tightest size-class lookup for `totalBytes = payloadBytes + 8`
+// (O(1) bit-shift arithmetic for all small classes <= 256 B).
+pub verified def rcBytesToClass(totalBytes: Int): Int
+    requires totalBytes >= 0
+    ensures r -> r >= 0 && r <= 31
+        && ((totalBytes > 4096) <==> (r == 31))
+        && ((totalBytes <= 4096) ==> (rcClassSlotSize(r) >= totalBytes))
+        && ((totalBytes <= 4096 && r > 0) ==> (rcClassSlotSize(r - 1) < totalBytes))
+= if (totalBytes <= 16) 0
+    else if (totalBytes <= 64) (totalBytes - 9) >>> 3
+    else if (totalBytes <= 128) 6 + ((totalBytes - 49) >>> 4)
+    else if (totalBytes <= 256) 10 + ((totalBytes - 97) >>> 5)
+    else if (totalBytes <= 320) 15
+    else if (totalBytes <= 384) 16
+    else if (totalBytes <= 448) 17
+    else if (totalBytes <= 512) 18
+    else if (totalBytes <= 640) 19
+    else if (totalBytes <= 768) 20
+    else if (totalBytes <= 896) 21
+    else if (totalBytes <= 1024) 22
+    else if (totalBytes <= 1280) 23
+    else if (totalBytes <= 1536) 24
+    else if (totalBytes <= 1792) 25
+    else if (totalBytes <= 2048) 26
+    else if (totalBytes <= 2560) 27
+    else if (totalBytes <= 3072) 28
+    else if (totalBytes <= 3584) 29
+    else if (totalBytes <= 4096) 30
+    else 31
+
+pub verified def rcPageCapacity(cls: Int): Int
+    requires cls >= 0 && cls < 31
+    ensures r -> r >= 4 && r <= 1024
+        && r * rcClassSlotSize(cls) <= 16384
+        && (r + 1) * rcClassSlotSize(cls) > 16384
+= 16384 / rcClassSlotSize(cls)
+
+// 4 MiB Segment base address lookup (`hdr & ~0x3F_FFFF`).
+pub verified def rcSegBase(addr: Int): Int
+    ensures r -> (r & 4194303) == 0
+        && (addr - r) >= 0 && (addr - r) < 4194304
+        && (r | (addr & 4194303)) == addr
+= addr & (-4194304)
+
+// 16 KiB page index within the 4 MiB Segment (`0..255`), proved equal to `(addr - segBase) >>> 14`.
+pub verified def rcPageIndexFromAddr(addr: Int): Int
+    ensures r -> r >= 0 && r < 256
+        && r == ((addr - rcSegBase(addr)) >>> 14)
+        && ((addr - rcSegBase(addr)) >= (r << 14))
+        && ((addr - rcSegBase(addr)) < ((r + 1) << 14))
+= (addr & 4194303) >>> 14
+
+// Byte offset of `RcPage` metadata entry inside Segment Page 1 (`[16384, 32768)`).
+pub verified def rcPageMetaOffset(pageIdx: Int): Int
+    requires pageIdx >= 0 && pageIdx < 256
+    ensures r -> r >= 16384 && r + 64 <= 32768 && (r & 63) == 0
+        && ((r - 16384) >>> 6) == pageIdx
+= 16384 + (pageIdx << 6)
+
+// Inverse recovery of `pageIdx` from a `RcPage` metadata address inside Segment Page 1.
+pub verified def rcPageIndexFromMetaAddr(metaAddr: Int): Int
+    requires (metaAddr & 4194303) >= 16384 && (metaAddr & 4194303) < 32768 && (metaAddr & 63) == 0
+    ensures r -> r >= 0 && r < 256
+        && rcPageMetaOffset(r) == (metaAddr & 4194303)
+= ((metaAddr & 4194303) - 16384) >>> 6
+
+// Byte offset of data page `pageIdx` (`2..255`) inside the 4 MiB Segment (`[32768, 4194304)`).
+pub verified def rcPageDataOffset(pageIdx: Int): Int
+    requires pageIdx >= 2 && pageIdx < 256
+    ensures r -> r >= 32768 && r + 16384 <= 4194304 && (r & 16383) == 0
+        && (r >>> 14) == pageIdx
+= pageIdx << 14
+
+// Segment `free_page_mask: CArray N4 Int` word & bit decomposition for data pages `2..255`.
+pub verified def rcDataPageMaskWord(pageIdx: Int): Int
+    requires pageIdx >= 2 && pageIdx < 256
+    ensures r -> r >= 0 && r < 4
+= pageIdx >>> 6
+
+pub verified def rcDataPageMaskBit(pageIdx: Int): Int
+    requires pageIdx >= 2 && pageIdx < 256
+    ensures r -> r >= 0 && r < 64
+        && (rcDataPageMaskWord(pageIdx) * 64 + r) == pageIdx
+= pageIdx & 63
+
+// ============================================================================
+// 7. Slab Page Ownership, Remote-Free & Abandonment Decision Kernels
+// ============================================================================
+
+pub def rcPageCanLocalFree(ownerTid: Int, selfTid: Int): Bool =
+    ownerTid > 0 && ownerTid == selfTid
+
+// Lock-free MPSC `remote_free` push is allowed iff `RF_ABANDONED` (bit 0) is clear.
+pub def rcPageRemotePushAllowed(remoteWord: Int): Bool =
+    (remoteWord & 1) == 0
+
+pub verified def rcPageRemoteHeadAddr(remoteWord: Int): Int
+    ensures r -> (r & 1) == 0
+        && (rcPageRemotePushAllowed(remoteWord) ==> r == remoteWord)
+        && (!rcPageRemotePushAllowed(remoteWord) ==> (r | 1) == remoteWord)
+= remoteWord & (-2)
+
+pub verified def rcPageRemoteMarkAbandoned(remoteWord: Int): Int
+    ensures r -> !rcPageRemotePushAllowed(r)
+        && rcPageRemoteHeadAddr(r) == rcPageRemoteHeadAddr(remoteWord)
+= remoteWord | 1
+
+// After harvesting `drainedCount` nodes from `remote_free`, compute remaining `used_count`
+// and whether the page is now completely empty and ready to return to its Segment.
+pub verified def rcPageShouldReclaimAfterDrain(usedCount: Int, drainedCount: Int): (Int, Bool)
+    requires usedCount >= 0 && drainedCount >= 0 && drainedCount <= usedCount
+    ensures res -> match res {
+        (rem, reclaim) ->
+            rem == usedCount - drainedCount
+            && rem >= 0
+            && (reclaim <==> rem == 0)
+    }
+= {
+    let rem = usedCount - drainedCount;
+    (rem, rem == 0)
+}
+
+pub def rcPageCanAdopt(ownerTid: Int, abandonedBit: Bool, usedCount: Int): Bool =
+    ownerTid == 0 && abandonedBit && usedCount > 0
+
+pub def rcPageCanReclaimAbandoned(ownerTid: Int, abandonedBit: Bool, usedCount: Int): Bool =
+    ownerTid == 0 && abandonedBit && usedCount == 0
+
+// Large-object cache bucket index for 16 KiB-aligned `mapSize in [16384, 1048576]`.
+pub verified def rcLargeCacheBucket(mapSize: Int): Int
+    requires mapSize >= 16384 && mapSize <= 1048576 && (mapSize & 16383) == 0
+    ensures r -> r >= 0 && r < 64 && ((r + 1) << 14) == mapSize
+= (mapSize >>> 14) - 1
+
+// ============================================================================
+// 8. Lock-Free 2-Level Generation-Tagged `RcHandle` Directory & Slot Kernels
+// ============================================================================
+
+pub def rcHandleMaxSlots(): Int = 1048576
+pub def rcHandleChunkSize(): Int = 1024
+pub def rcHandleMaxGen(): Int = 2147483646
+pub def rcHandleTlsCacheCap(): Int = 16
+
+// Bijective 2-level directory addressing (`1024 chunks x 1024 slots = 1,048,576 handles`).
+pub verified def rcHandleChunkIndex(idx: Int): Int
+    requires idx >= 0 && idx < 1048576
+    ensures r -> r >= 0 && r < 1024 && r == (idx >>> 10)
+= idx >>> 10
+
+pub verified def rcHandleChunkSlot(idx: Int): Int
+    requires idx >= 0 && idx < 1048576
+    ensures r -> r >= 0 && r < 1024 && (rcHandleChunkIndex(idx) * 1024 + r == idx)
+= idx & 1023
+
+// Handle encoding: `(gen << 32) | (idx + 1)` — strictly positive and bijective over valid `(idx, gen)`.
+pub verified def rcHandleDecodeIdx(handle: Int): Int
+    ensures r -> r == (handle & 4294967295) - 1
+= (handle & 4294967295) - 1
+
+pub verified def rcHandleDecodeGen(handle: Int): Int
+    ensures r -> r >= 0 && r <= 4294967295 && r == ((handle >>> 32) & 4294967295)
+= (handle >>> 32) & 4294967295
+
+pub verified def rcHandlePack(idx: Int, gen: Int): Int
+    requires idx >= 0 && idx < 1048576
+    requires gen >= 1 && gen <= 2147483646
+    ensures r -> r > 0
+        && rcHandleDecodeIdx(r) == idx
+        && rcHandleDecodeGen(r) == gen
+= (gen << 32) | ((idx + 1) & 4294967295)
+
+// Packed atomic slot state word: `(gen << 1) | (active ? 1 : 0)`.
+pub verified def rcHandleStateGen(st: Int): Int
+    requires st >= 0 && st <= 4294967295
+    ensures r -> r >= 0 && r <= 2147483647 && r == (st >>> 1)
+= st >>> 1
+
+pub def rcHandleStateActive(st: Int): Bool =
+    (st & 1) != 0
+
+pub verified def rcHandleStatePack(gen: Int, active: Bool): Int
+    requires gen >= 1 && gen <= 2147483646
+    ensures r -> r >= 2 && r <= 4294967293
+        && rcHandleStateGen(r) == gen
+        && rcHandleStateActive(r) == active
+= (gen << 1) | (if (active) 1 else 0)
+
+// Exact lock-free validity check: live bit set AND generation strictly matches `gen`.
+pub verified def rcHandleIsLiveForGen(st: Int, gen: Int): Bool
+    requires st >= 0 && st <= 4294967295
+    ensures r -> r <==> (gen >= 1 && gen <= 2147483646 && rcHandleStateActive(st) && rcHandleStateGen(st) == gen)
+= gen >= 1 && gen <= 2147483646 && st == rcHandleStatePack(gen, true)
+
+// Monotonic wrapping generation increment guaranteeing `nextGen != gen` (zero immediate ABA).
+pub verified def rcHandleNextGen(gen: Int): Int
+    requires gen >= 1 && gen <= 2147483646
+    ensures r -> r >= 1 && r <= 2147483646 && r != gen
+= if (gen >= 2147483646) 1 else gen + 1
+
+// ============================================================================
+// 9. Bounded Ring-Buffer & Waiter-Gated Channel/Actor Signal Kernels
+// ============================================================================
+
+// Overflow-safe, division-free ring-buffer tail index `(head + len) % cap`.
+pub verified def rcRingTailIdx(head: Int, len: Int, cap: Int): Int
+    requires cap > 0 && head >= 0 && head < cap && len >= 0 && len < cap
+    ensures r -> r >= 0 && r < cap
+        && ((len < cap - head) ==> r == head + len)
+        && ((len >= cap - head) ==> r == len - (cap - head))
+= {
+    let rem = cap - head;
+    if (len < rem) head + len else len - rem
+}
+
+// Division-free ring-buffer head advance `(head + 1) % cap`.
+pub verified def rcRingNextIdx(head: Int, cap: Int): Int
+    requires cap > 0 && head >= 0 && head < cap
+    ensures r -> r >= 0 && r < cap
+        && ((head + 1 < cap) ==> r == head + 1)
+        && ((head + 1 == cap) ==> r == 0)
+= {
+    let n = head + 1;
+    if (n == cap) 0 else n
+}
+
+// Waiter-gated OS condvar signal predicate (eliminates spurious syscalls & mutex convoys).
+pub verified def rcChanShouldSignalOsWaiter(waiters: Int): Bool
+    requires waiters >= 0
+    ensures r -> r <==> waiters > 0
+= waiters > 0
+
+// ============================================================================
+// 9b. Lock-Free Bounded Vyukov MPMC Ring Buffer Kernels (`SdrChan`)
+// ============================================================================
+
+// Bit 62 of `lf_enq_pos` encodes the monotonic `CLOSED` flag (`0x4000_0000_0000_0000`).
+pub verified def rcChanLfClosedBit(): Int
+    ensures r -> r == 4611686018427387904
+= 4611686018427387904
+
+pub verified def rcChanLfIsClosed(enqRaw: Int): Bool
+    requires enqRaw >= 0
+    ensures r -> r <==> ((enqRaw & 4611686018427387904) != 0)
+= (enqRaw & 4611686018427387904) != 0
+
+pub verified def rcChanLfEnqCount(enqRaw: Int): Int
+    requires enqRaw >= 0
+    ensures r -> r >= 0 && r < 4611686018427387904
+        && (rcChanLfIsClosed(enqRaw) ==> r == enqRaw - 4611686018427387904)
+        && (!rcChanLfIsClosed(enqRaw) ==> r == enqRaw)
+= enqRaw & 4611686018427387903
+
+// Eligibility for lock-free power-of-2 Vyukov ring: bounded channel with `cap >= 2`
+// and power-of-2 capacity (`(cap & (cap - 1)) == 0`).
+pub verified def rcChanCanUseLockFreeRing(bounded: Bool, cap: Int): Bool
+    requires cap >= 0
+    ensures r -> r <==> (bounded && cap >= 2 && cap <= 1048576 && (cap & (cap - 1)) == 0)
+= bounded && cap >= 2 && cap <= 1048576 && (cap & (cap - 1)) == 0
+
+pub verified def rcChanLfSlotIdx(pos: Int, mask: Int): Int
+    requires pos >= 0 && mask >= 1 && mask <= 1048575 && ((mask + 1) & mask) == 0
+    ensures r -> r >= 0 && r <= mask
+= pos & mask
+
+// Empty-closed termination predicate for consumer: safe to return `None` iff `CLOSED` is set
+// AND `deqPos >= enqCount` (proving zero ready items and zero in-flight producers remain).
+pub verified def rcChanLfIsClosedEmpty(enqRaw: Int, deqPos: Int): Bool
+    requires enqRaw >= 0 && deqPos >= 0
+    ensures r -> r <==> (rcChanLfIsClosed(enqRaw) && deqPos >= rcChanLfEnqCount(enqRaw))
+= rcChanLfIsClosed(enqRaw) && deqPos >= rcChanLfEnqCount(enqRaw)
+
+// ============================================================================
+// 10. Quiescent Single-Thread MT Bypass Kernels
+// ============================================================================
+
+// When `mtActiveCount == 0`, no other OS thread can access Sidra RC headers;
+// `rc < 0` objects stay strictly negative (preserving `rc_mark_mt` pruning monotonicity)
+// while bypassing hardware `atomicrmw` in favor of plain monotonic stores.
+pub verified def rcMtUseAtomicOp(mtActiveCount: Int): Bool
+    requires mtActiveCount >= 0
+    ensures r -> r <==> mtActiveCount > 0
+= mtActiveCount > 0
+
+pub verified def rcStepMtActiveInc(count: Int): Int
+    requires count >= 0 && count < 2147483647
+    ensures r -> r == count + 1 && r > 0 && rcMtUseAtomicOp(r)
+= count + 1
+
+pub verified def rcStepMtActiveDec(count: Int): Int
+    requires count > 0 && count <= 2147483647
+    ensures r -> r == count - 1 && r >= 0
+= count - 1
+
+pub verified def rcStepMtDupQuiescent(rc: Int, mtActiveCount: Int): (Int, Bool)
+    requires rc >= -2147483648 && rc <= -1
+    requires mtActiveCount >= 0
+    ensures res -> match res {
+        (nextRc, usedAtomic) ->
+            nextRc == rcStepDup(rc)
+            && nextRc < 0
+            && (usedAtomic <==> mtActiveCount > 0)
+    }
+= (rcStepDup(rc), rcMtUseAtomicOp(mtActiveCount))
+
+pub verified def rcStepMtDropQuiescent(rc: Int, mtActiveCount: Int): (Int, Bool, Bool)
+    requires rc >= -2147483648 && rc <= -1
+    requires mtActiveCount >= 0
+    ensures res -> match res {
+        (nextRc, shouldFree, usedAtomic) ->
+            match rcStepDrop(rc) {
+                (specNext, specFree) ->
+                    nextRc == specNext
+                    && shouldFree == specFree
+                    && (!shouldFree ==> nextRc < 0)
+                    && (usedAtomic <==> mtActiveCount > 0),
+            }
+    }
+= {
+    let (nextRc, shouldFree) = rcStepDrop(rc);
+    (nextRc, shouldFree, rcMtUseAtomicOp(mtActiveCount))
+}

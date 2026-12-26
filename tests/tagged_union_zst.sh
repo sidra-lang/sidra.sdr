@@ -269,29 +269,29 @@ def fn_body(name):
 # 1. Overlapping tagged union unboxed sums
 sig_res_ii = fn_sig("mkResII")
 assert "{ i8, i64 }" in sig_res_ii, f"Result Int Int should be {{ i8, i64 }}, got: {sig_res_ii}"
-assert "gc_alloc" not in fn_body("mkResII"), "mkResII should not allocate"
+assert "rc_alloc" not in fn_body("mkResII"), "mkResII should not allocate"
 
 sig_res_ss = fn_sig("mkResSS")
 assert "{ i8, ptr }" in sig_res_ss, f"Result String String should be {{ i8, ptr }}, got: {sig_res_ss}"
-assert "gc_alloc" not in fn_body("mkResSS"), "mkResSS should not allocate"
+assert "rc_alloc" not in fn_body("mkResSS"), "mkResSS should not allocate"
 
 sig_res_si = fn_sig("mkResSI")
 assert "{ i8, ptr, i64 }" in sig_res_si, f"Result String Int should be {{ i8, ptr, i64 }}, got: {sig_res_si}"
-assert "gc_alloc" not in fn_body("mkResSI"), "mkResSI should not allocate"
+assert "rc_alloc" not in fn_body("mkResSI"), "mkResSI should not allocate"
 
 sig_tok = fn_sig("mkToken")
 assert "{ i8, ptr, i64 }" in sig_tok, f"6-variant Token should be {{ i8, ptr, i64 }}, got: {sig_tok}"
-assert "gc_alloc" not in fn_body("mkToken"), "mkToken should not allocate"
-assert "gc_alloc" not in fn_body("scoreToken"), "scoreToken should not allocate"
+assert "rc_alloc" not in fn_body("mkToken"), "mkToken should not allocate"
+assert "rc_alloc" not in fn_body("scoreToken"), "scoreToken should not allocate"
 
 # 2. L2 $EffRes Int (16B) & $EffRes (Int, Int, Int) (32B unboxed, zero alloc!)
 sig_ai = fn_sig("runAbortInt")
 assert "{ i8, i64 }" in sig_ai, f"$EffRes Int should be {{ i8, i64 }}, got: {sig_ai}"
-assert "gc_alloc" not in fn_body("runAbortInt"), "runAbortInt should not allocate"
+assert "rc_alloc" not in fn_body("runAbortInt"), "runAbortInt should not allocate"
 
 sig_at = fn_sig("runAbortTri")
 assert "{ i8, i64, i64, i64 }" in sig_at, f"$EffRes (Int,Int,Int) should be {{ i8, i64, i64, i64 }}, got: {sig_at}"
-assert "gc_alloc" not in fn_body("runAbortTri"), "runAbortTri should not allocate"
+assert "rc_alloc" not in fn_body("runAbortTri"), "runAbortTri should not allocate"
 
 # 3. Unboxed 24B layout `{ i8, ptr, i64 }` (multi-shot `multi k` removed in Wave C1a; one-shot L3 covered in tu_gc_stress/tu_parity)
 assert "{ i8, ptr, i64 }" in ir, "expected { i8, ptr, i64 } for unboxed Token / Result String Int"
@@ -329,15 +329,15 @@ assert re.search(r"\bi8\s+@", sig_col), f"Color6 pure enum should lower to i8, g
 sig_ocol = fn_sig("mkOptColor")
 assert "{ i8, i8 }" in sig_ocol, f"Option Color6 should be {{ i8, i8 }} (2B), got: {sig_ocol}"
 
-# ZST & HostZst arrays must use noscan (gc_alloc_atomic / sdr_array_new_noscan)
+# ZST & HostZst arrays must use noscan (`desc_id == 0`, header `i64 1` in `@rc_alloc(..., i64 1)`)
 body_ma = fn_body("mkMarkerArr")
-assert "noscan" in body_ma or "gc_alloc_atomic" in body_ma, f"MutArray Marker must be noscan, got:\n{body_ma}"
+assert "rc_alloc(" in body_ma and ", i64 1)" in body_ma, f"MutArray Marker must be noscan (desc_id=0), got:\n{body_ma}"
 body_ha = fn_body("mkHostZstArr")
-assert "noscan" in body_ha or "gc_alloc_atomic" in body_ha, f"MutArray HostZst must be noscan, got:\n{body_ha}"
+assert "rc_alloc(" in body_ha and ", i64 1)" in body_ha, f"MutArray HostZst must be noscan (desc_id=0), got:\n{body_ha}"
 
-# 6. Single-constructor boxed ADT tagless layout (BigBoxed = 80B, not 88B!)
+# 6. Single-constructor boxed ADT tagless layout (BigBoxed = 80B -> class 8 = 96B slot, not 88B -> class 9 = 112B!)
 body_bb = fn_body("mkBigBoxed")
-assert "i64 80" in body_bb and "i64 88" not in body_bb, f"BigBoxed should allocate 80B tagless, got:\n{body_bb}"
+assert "@rc_alloc_small(i64 8," in body_bb and "@rc_alloc_small(i64 9," not in body_bb, f"BigBoxed should allocate 80B tagless (class 8), got:\n{body_bb}"
 
 # 7. >32B 2+ payload sum stays boxed (returns ptr)
 sig_hs = fn_sig("mkHugeSum")

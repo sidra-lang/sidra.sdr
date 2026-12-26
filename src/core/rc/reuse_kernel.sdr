@@ -1,0 +1,429 @@
+// Pure Verified Perceus Reuse (FBIP), Drop Specialization & TRMC Fusion Kernels
+// (`core.rc.reuse_kernel`)
+//
+// Spec-First single source of truth shared by:
+//   - `src/core/rc/borrow.sdr`   (Rule R3 reuse demand promotion)
+//   - `src/core/rc/reuse.sdr`    (cross-ctor/cross-type reuse, drop specialization, store elision, token balance)
+//   - `src/codegen/rc_emit.sdr`  (ST/MT Acquire uniqueness check, header/meta updates, drop-spec helpers)
+//   - `src/codegen/trmc.sdr`     (FBIP Modulo Cons TRMC x Reuse fusion)
+//   - `src/codegen.sdr` / `src/codegen/ir.sdr` (LLVM ptr attribute soundness for reuse-mutated params)
+//   - `verify/rc_reuse_protocol.sdr` (unbounded inductive reuse/zero-UAF/zero-leak proof)
+
+use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt}
+
+// ============================================================================
+// 1. Algebraic Outcomes, Actions & Token Lattice Types
+// ============================================================================
+
+pub data ReuseCheckOutcome {
+    ReuseHitSt,
+    ReuseHitMt,
+    ReuseMissShared,
+    ReuseMissImmortal,
+    ReuseMissBuffered,
+} : Eq
+
+pub data ResetFieldAction {
+    RfaSkip,
+    RfaTransferUnique,
+    RfaDropUnusedUnique,
+    RfaDupShared,
+} : Eq
+
+pub data ReuseHeaderUpdate {
+    RhuNone,
+    RhuTagOnly,
+    RhuMetaOnly,
+    RhuMetaAndTag,
+} : Eq
+
+pub data ReuseTokState {
+    RtsNone,
+    RtsAvail,
+    RtsConsumed,
+    RtsError,
+} : Eq
+
+// ============================================================================
+// 2. Small-Slab Size Class & Cross-Constructor / Cross-Type Compatibility
+// ============================================================================
+
+pub def rcReuseSlotBytes(cls: Int): Int
+    ensures r -> r >= 16 && r <= 4096 && (r & 7) == 0
+        && (cls <= 0 ==> r == 16)
+        && (cls >= 30 ==> r == 4096)
+= if (cls <= 0) 16
+    else if (cls == 1) 24
+    else if (cls == 2) 32
+    else if (cls == 3) 40
+    else if (cls == 4) 48
+    else if (cls == 5) 56
+    else if (cls == 6) 64
+    else if (cls == 7) 80
+    else if (cls == 8) 96
+    else if (cls == 9) 112
+    else if (cls == 10) 128
+    else if (cls == 11) 160
+    else if (cls == 12) 192
+    else if (cls == 13) 224
+    else if (cls == 14) 256
+    else if (cls == 15) 320
+    else if (cls == 16) 384
+    else if (cls == 17) 448
+    else if (cls == 18) 512
+    else if (cls == 19) 640
+    else if (cls == 20) 768
+    else if (cls == 21) 896
+    else if (cls == 22) 1024
+    else if (cls == 23) 1280
+    else if (cls == 24) 1536
+    else if (cls == 25) 1792
+    else if (cls == 26) 2048
+    else if (cls == 27) 2560
+    else if (cls == 28) 3072
+    else if (cls == 29) 3584
+    else 4096
+
+// Exact tightest size-class lookup for `payloadBytes >= 0` (`total = payloadBytes + 8`).
+// Matches `rcCodegenPayloadClass` and `runtime/src/rc_types/kernel.sdr:rcBytesToClass`.
+pub verified def rcReusePayloadClass(payloadBytes: Int): Int
+    requires payloadBytes >= 0
+    ensures r -> r >= 0 && r <= 31
+        && ((payloadBytes > 4088) <==> (r == 31))
+        && ((payloadBytes <= 4088) ==> (rcReuseSlotBytes(r) >= payloadBytes + 8))
+        && ((payloadBytes <= 4088 && r > 0) ==> (rcReuseSlotBytes(r - 1) < payloadBytes + 8))
+= if (payloadBytes > 4088) 31
+    else {
+        let total = payloadBytes + 8;
+        if (total <= 16) 0
+        else if (total <= 24) 1
+        else if (total <= 32) 2
+        else if (total <= 40) 3
+        else if (total <= 48) 4
+        else if (total <= 56) 5
+        else if (total <= 64) 6
+        else if (total <= 80) 7
+        else if (total <= 96) 8
+        else if (total <= 112) 9
+        else if (total <= 128) 10
+        else if (total <= 160) 11
+        else if (total <= 192) 12
+        else if (total <= 224) 13
+        else if (total <= 256) 14
+        else if (total <= 320) 15
+        else if (total <= 384) 16
+        else if (total <= 448) 17
+        else if (total <= 512) 18
+        else if (total <= 640) 19
+        else if (total <= 768) 20
+        else if (total <= 896) 21
+        else if (total <= 1024) 22
+        else if (total <= 1280) 23
+        else if (total <= 1536) 24
+        else if (total <= 1792) 25
+        else if (total <= 2048) 26
+        else if (total <= 2560) 27
+        else if (total <= 3072) 28
+        else if (total <= 3584) 29
+        else if (total <= 4096) 30
+        else 31
+    }
+
+// Cross-constructor and cross-type in-place reuse compatibility.
+// Guarantees both source and destination are heap boxed small-slab ADTs (`cls < 31`)
+// sharing the exact same slab slot class (so `slotSize >= dstPayloadBytes + 8` and
+// `rc_free_raw` always returns the slot to the exact right `size_class` freelist).
+pub verified def rcReuseSizeClassCompatible(
+    srcPayloadBytes: Int,
+    dstPayloadBytes: Int,
+    srcIsBoxedAdt: Bool,
+    dstIsBoxedAdt: Bool,
+    srcIsConfinedOrInline: Bool,
+    dstIsConfinedOrInline: Bool,
+    srcIsRegion: Bool,
+    dstIsRegion: Bool
+): Bool
+    requires srcPayloadBytes >= 0 && dstPayloadBytes >= 0
+    ensures r ->
+        (r ==> (srcIsBoxedAdt && dstIsBoxedAdt
+            && !srcIsConfinedOrInline && !dstIsConfinedOrInline
+            && !srcIsRegion && !dstIsRegion
+            && rcReusePayloadClass(srcPayloadBytes) < 31
+            && rcReusePayloadClass(dstPayloadBytes) < 31
+            && rcReusePayloadClass(srcPayloadBytes) == rcReusePayloadClass(dstPayloadBytes)
+            && rcReuseSlotBytes(rcReusePayloadClass(srcPayloadBytes)) >= dstPayloadBytes + 8
+            && rcReuseSlotBytes(rcReusePayloadClass(dstPayloadBytes)) >= srcPayloadBytes + 8))
+        && ((srcPayloadBytes > 4088 || dstPayloadBytes > 4088) ==> !r)
+        && ((!srcIsBoxedAdt || !dstIsBoxedAdt || srcIsConfinedOrInline || dstIsConfinedOrInline || srcIsRegion || dstIsRegion) ==> !r)
+= if (!srcIsBoxedAdt || !dstIsBoxedAdt || srcIsConfinedOrInline || dstIsConfinedOrInline || srcIsRegion || dstIsRegion) false
+    else {
+        let sc = rcReusePayloadClass(srcPayloadBytes);
+        let dc = rcReusePayloadClass(dstPayloadBytes);
+        sc < 31 && sc == dc
+    }
+
+// ============================================================================
+// 3. Scrutinee Reset & Drop Specialization Legality
+// ============================================================================
+
+// Scrutinee may be reset in a match arm iff:
+//   - it is RC-managed and currently `Owned` (not borrowed, not already consumed),
+//   - it is dead in the arm body and after the match (not referenced directly or live later),
+//   - it is not pinned by an enclosing loop/outer borrow,
+//   - the matched arm is not a nullary/null variant (`.rodata` immortal or `null`), and
+//   - no RC-bearing field uses a nested constructor/tuple pattern.
+pub verified def rcCanResetScrutinee(
+    rcMode: RcMode,
+    scrutOwned: Bool,
+    scrutLiveInArmOrAfter: Bool,
+    scrutPinnedByLoopOrOuter: Bool,
+    isNullaryOrNullArm: Bool,
+    hasNestedRcPat: Bool
+): Bool
+    ensures r ->
+        (r <==> (rcMode != RcNone && scrutOwned && !scrutLiveInArmOrAfter
+            && !scrutPinnedByLoopOrOuter && !isNullaryOrNullArm && !hasNestedRcPat))
+        && ((rcMode == RcNone || !scrutOwned || scrutLiveInArmOrAfter
+            || scrutPinnedByLoopOrOuter || isNullaryOrNullArm || hasNestedRcPat) ==> !r)
+= rcMode != RcNone
+    && scrutOwned
+    && !scrutLiveInArmOrAfter
+    && !scrutPinnedByLoopOrOuter
+    && !isNullaryOrNullArm
+    && !hasNestedRcPat
+
+// Drop Specialization activation rule:
+//   - Trigger whenever the arm has a reuse target (`TmRcReuse`), OR
+//   - Trigger when the arm consumes at least one kept RC field as `Owned` (eliminating
+//     the unique-path `dup` + `drop_children` round-trip by transferring ownership and
+//     freeing the raw shell immediately).
+//   - Skip when the arm only borrows fields and never constructs a reused node (avoids
+//     extra `dup` on the shared path).
+pub verified def rcShouldSpecializeDrop(
+    canReset: Bool,
+    hasReuseTarget: Bool,
+    hasOwnedKeptRcField: Bool
+): Bool
+    ensures r ->
+        (!canReset ==> !r)
+        && ((canReset && hasReuseTarget) ==> r)
+        && ((canReset && hasOwnedKeptRcField) ==> r)
+        && ((!hasReuseTarget && !hasOwnedKeptRcField) ==> !r)
+= canReset && (hasReuseTarget || hasOwnedKeptRcField)
+
+// ============================================================================
+// 4. Runtime Uniqueness Check (`!isImmortal`, `!buffered`, ST vs MT Acquire)
+// ============================================================================
+
+// Canonical specification of runtime reuse uniqueness check over full `int32` `rc`.
+pub def rcCheckReuseSpec(rc: Int, buffered: Bool, isStOnly: Bool): ReuseCheckOutcome
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires isStOnly ==> rc >= 0
+    ensures r ->
+        ((rc == 0 || rc == 2147483647 || rc == -2147483648) ==> r == ReuseMissImmortal)
+        && ((rc != 0 && rc != 2147483647 && rc != -2147483648 && buffered) ==> r == ReuseMissBuffered)
+        && ((rc == 1 && !buffered) <==> r == ReuseHitSt)
+        && ((rc == -1 && !buffered && !isStOnly) <==> r == ReuseHitMt)
+        && (isStOnly ==> r != ReuseHitMt)
+        && ((r == ReuseHitSt || r == ReuseHitMt) ==> (!buffered && (rc == 1 || rc == -1) && rc != 0))
+= if (rc == 0 || rc == 2147483647 || rc == -2147483648) ReuseMissImmortal
+    else if (buffered) ReuseMissBuffered
+    else if (rc == 1) ReuseHitSt
+    else if (!isStOnly && rc == -1) ReuseHitMt
+    else ReuseMissShared
+
+// Fast-path decision structure emitted by LLVM codegen (`rc == 1` tested FIRST before
+// checking `buffered`, then `rc == -1` on Biased MT only). Proved equivalent to
+// `rcCheckReuseSpec` via `sidra verify --equiv rcCheckReuseFast=rcCheckReuseSpec`.
+pub def rcCheckReuseFast(rc: Int, buffered: Bool, isStOnly: Bool): ReuseCheckOutcome
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires isStOnly ==> rc >= 0
+    ensures r -> (r == ReuseHitSt || r == ReuseHitMt) ==> (!buffered && (rc == 1 || rc == -1))
+= if (rc == 1) {
+        if (!buffered) ReuseHitSt else ReuseMissBuffered
+    } else if (!isStOnly && rc == -1) {
+        if (!buffered) ReuseHitMt else ReuseMissBuffered
+    } else if (rc == 0 || rc == 2147483647 || rc == -2147483648) {
+        ReuseMissImmortal
+    } else if (buffered) {
+        ReuseMissBuffered
+    } else {
+        ReuseMissShared
+    }
+
+pub def rcReuseOutcomeIsHit(out: ReuseCheckOutcome): Bool
+    ensures r -> r <==> (out == ReuseHitSt || out == ReuseHitMt)
+= out == ReuseHitSt || out == ReuseHitMt
+
+// MT unique hit (`rc == -1`) MUST execute an `Acquire` atomic load to synchronize-with
+// the releasing thread's `Release` decrement before overwriting payload fields or header.
+pub def rcReuseNeedsAcquireSync(out: ReuseCheckOutcome): Bool
+    ensures r -> r <==> (out == ReuseHitMt)
+= out == ReuseHitMt
+
+// After a successful reuse hit (ST or MT), the recycled slot's `rc` is normalized to `+1`
+// (ST-biased unique ownership).
+pub def rcReusePostResetRc(out: ReuseCheckOutcome): Int
+    requires rcReuseOutcomeIsHit(out)
+    ensures r -> r == 1
+= 1
+
+// ============================================================================
+// 5. Drop Specialization Field Matrix & Unchanged-Field Store Elision
+// ============================================================================
+
+// Exact per-field action inside `TmRcReset`:
+//   - Non-RC fields (`!fieldNeedsRc`) require no RC operation (`RfaSkip`).
+//   - On Unique hit: kept fields transfer ownership with 0 `dup` (`RfaTransferUnique`);
+//     unused RC fields MUST be dropped immediately (`RfaDropUnusedUnique`) before slot reuse/free.
+//   - On Shared miss: kept fields MUST be `dup`d BEFORE `rc_drop(scrut)` (`RfaDupShared`);
+//     unused fields stay owned by the still-live container (`RfaSkip`).
+pub verified def rcResetFieldAction(
+    fieldNeedsRc: Bool,
+    fieldKeptInArm: Bool,
+    isUniqueHit: Bool
+): ResetFieldAction
+    ensures r ->
+        (r == RfaSkip <==> (!fieldNeedsRc || (!isUniqueHit && !fieldKeptInArm)))
+        && (!fieldNeedsRc ==> r == RfaSkip)
+        && ((fieldNeedsRc && isUniqueHit && fieldKeptInArm) <==> r == RfaTransferUnique)
+        && ((fieldNeedsRc && isUniqueHit && !fieldKeptInArm) <==> r == RfaDropUnusedUnique)
+        && ((fieldNeedsRc && !isUniqueHit && fieldKeptInArm) <==> r == RfaDupShared)
+        && ((fieldNeedsRc && !isUniqueHit && !fieldKeptInArm) ==> r == RfaSkip)
+= if (!fieldNeedsRc) RfaSkip
+    else if (isUniqueHit) {
+        if (fieldKeptInArm) RfaTransferUnique else RfaDropUnusedUnique
+    } else {
+        if (fieldKeptInArm) RfaDupShared else RfaSkip
+    }
+
+// Unchanged-field store elision legality on the `tok != null` reuse-hit branch:
+// allowed iff rebuilding the exact same ADT type and constructor tag with the exact same
+// unshadowed pattern binder at the exact same field index, and the field is not a TRMC hole.
+pub verified def rcReuseFieldElideAllowed(
+    sameAdtType: Bool,
+    sameCtorTag: Bool,
+    sameFieldIndex: Bool,
+    isSameUnshadowedBinder: Bool,
+    isTrmcHoleField: Bool
+): Bool
+    ensures r ->
+        (r <==> (sameAdtType && sameCtorTag && sameFieldIndex && isSameUnshadowedBinder && !isTrmcHoleField))
+        && ((!sameAdtType || !sameCtorTag || !sameFieldIndex || !isSameUnshadowedBinder || isTrmcHoleField) ==> !r)
+= sameAdtType && sameCtorTag && sameFieldIndex && isSameUnshadowedBinder && !isTrmcHoleField
+
+// Header/tag update required on the `tok != null` reuse-hit path (where `rc` is already `+1`
+// and `size_class` already matches):
+//   - Same ADT & same tag -> neither upper-32b `meta` nor `tag` needs rewriting (`RhuNone`).
+//   - Same ADT & different tag (tagged ADT) -> rewrite `i32` tag only (`RhuTagOnly`).
+//   - Cross-type reuse -> MUST stamp upper-32b `meta` (`desc_id | size_class`), plus tag if `dstHasTag`.
+pub verified def rcReuseHeaderUpdate(
+    sameAdtType: Bool,
+    sameCtorTag: Bool,
+    dstHasTag: Bool
+): ReuseHeaderUpdate
+    ensures r ->
+        ((sameAdtType && (sameCtorTag || !dstHasTag)) <==> r == RhuNone)
+        && ((sameAdtType && !sameCtorTag && dstHasTag) <==> r == RhuTagOnly)
+        && ((!sameAdtType && !dstHasTag) <==> r == RhuMetaOnly)
+        && ((!sameAdtType && dstHasTag) <==> r == RhuMetaAndTag)
+= if (sameAdtType) {
+        if (!sameCtorTag && dstHasTag) RhuTagOnly else RhuNone
+    } else {
+        if (dstHasTag) RhuMetaAndTag else RhuMetaOnly
+    }
+
+// ============================================================================
+// 6. Affine / Linear Reuse Token Balance & TRMC x Reuse Safety
+// ============================================================================
+
+pub def rcReuseTokenStep(
+    st: ReuseTokState,
+    isReset: Bool,
+    isReuse: Bool,
+    isFreeTok: Bool
+): ReuseTokState
+    requires (if (isReset) 1 else 0) + (if (isReuse) 1 else 0) + (if (isFreeTok) 1 else 0) == 1
+    ensures r ->
+        ((isReset && (st == RtsNone || st == RtsConsumed)) <==> (isReset && r == RtsAvail))
+        && ((isReset && (st == RtsAvail || st == RtsError)) ==> r == RtsError)
+        && (((isReuse || isFreeTok) && st == RtsAvail) <==> ((isReuse || isFreeTok) && r == RtsConsumed))
+        && (((isReuse || isFreeTok) && st != RtsAvail) ==> r == RtsError)
+= if (isReset) {
+        match st {
+            RtsNone -> RtsAvail,
+            RtsConsumed -> RtsAvail,
+            _ -> RtsError,
+        }
+    } else {
+        match st {
+            RtsAvail -> RtsConsumed,
+            _ -> RtsError,
+        }
+    }
+
+pub def rcReuseTokenJoin(a: ReuseTokState, b: ReuseTokState): ReuseTokState
+    ensures r ->
+        (a == b ==> r == a)
+        && ((a == RtsError || b == RtsError) ==> r == RtsError)
+        && ((a == RtsNone && b == RtsConsumed) ==> r == RtsConsumed)
+        && ((a == RtsConsumed && b == RtsNone) ==> r == RtsConsumed)
+        && ((a == RtsAvail && b != RtsAvail) ==> r == RtsError)
+        && ((b == RtsAvail && a != RtsAvail) ==> r == RtsError)
+= if (a == b) a
+    else if (a == RtsError || b == RtsError) RtsError
+    else if ((a == RtsNone && b == RtsConsumed) || (a == RtsConsumed && b == RtsNone)) RtsConsumed
+    else RtsError
+
+pub def rcReuseTokenExitOk(st: ReuseTokState): Bool
+    ensures r -> (r <==> (st == RtsNone || st == RtsConsumed))
+        && ((st == RtsAvail || st == RtsError) ==> !r)
+= st == RtsNone || st == RtsConsumed
+
+// Fail-closed TRMC x Reuse (FBIP Modulo Cons) admission predicate:
+// permits reusing `tok` as the TRMC step node iff the return type is a boxed ADT,
+// the token was created within the current TRMC loop iteration (never carried across
+// iterations), sibling fields satisfy TRMC evaluation-order purity, no post-let
+// `TmRcDrop` would execute ahead of the next loop iteration's borrowed arg read,
+// and the function cannot suspend (L3 fibers wrap returns in `$EffRes`).
+pub verified def rcTrmcReuseSafe(
+    isBoxedAdtRet: Bool,
+    hasReuseTok: Bool,
+    tokDefinedInSameIter: Bool,
+    siblingFieldsSafe: Bool,
+    postLetHasDrop: Bool,
+    fnMaySuspend: Bool
+): Bool
+    ensures r ->
+        (r <==> (isBoxedAdtRet && hasReuseTok && tokDefinedInSameIter && siblingFieldsSafe && !postLetHasDrop && !fnMaySuspend))
+        && ((!isBoxedAdtRet || !hasReuseTok || !tokDefinedInSameIter || !siblingFieldsSafe || postLetHasDrop || fnMaySuspend) ==> !r)
+= isBoxedAdtRet && hasReuseTok && tokDefinedInSameIter && siblingFieldsSafe && !postLetHasDrop && !fnMaySuspend
+
+// LLVM parameter attribute soundness for Perceus Reuse:
+// any `Owned` parameter that may reach in-place reuse (`TmRcReset`/`TmRcReuse`), either
+// directly in this function or transitively through callees / indirect closures, mutates
+// memory reachable from the pointer and may return the recycled pointer itself; therefore
+// LLVM MUST withhold `readonly`, `noalias`, and `nocapture` on that parameter.
+pub verified def rcParamMutatedByReuse(
+    isOwnedParam: Bool,
+    fnCanMutateOwnedViaReuse: Bool
+): Bool
+    ensures r ->
+        (r <==> (isOwnedParam && fnCanMutateOwnedViaReuse))
+        && ((!isOwnedParam || !fnCanMutateOwnedViaReuse) ==> !r)
+= isOwnedParam && fnCanMutateOwnedViaReuse
+
+// LLVM parameter attribute soundness for Perceus RC header writes (`[ptr - 8]`):
+// under LLVM LangRef, `readonly` and `noalias` forbid writing through a pointer at ANY offset
+// (including negative `RcHeader` offsets in `rc_dup`/`rc_drop`/`rc_reset`). Therefore any
+// RC-bearing parameter (`BmBorrowed` OR `BmOwned`) of a function that may execute an RC write
+// directly or transitively MUST withhold `readonly`/`noalias`. Pure read-only functions with
+// zero RC ops (e.g. SIMD `ImmArray` kernels) keep `readonly`/`noalias`.
+pub verified def rcParamMutatedByRcOp(
+    hasRcHeader: Bool,
+    fnCanWriteRcHeader: Bool
+): Bool
+    ensures r ->
+        (r <==> (hasRcHeader && fnCanWriteRcHeader))
+        && ((!hasRcHeader || !fnCanWriteRcHeader) ==> !r)
+= hasRcHeader && fnCanWriteRcHeader

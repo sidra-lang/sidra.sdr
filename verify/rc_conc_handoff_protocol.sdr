@@ -1,0 +1,409 @@
+// Unbounded inductive protocol proof for Biased ST -> MT Cross-Thread Handoff & Zero ST/MT Race:
+//   sidra verify --protocol --induction --src-root . verify/rc_conc_handoff_protocol.sdr
+//
+// Directly executes the production pure kernels in `src/core/rc/mt_kernel.sdr` and
+// `src/core/rc/kernel.sdr` and proves unboundedly via k-induction (with full non-vacuity checking):
+//   1. Pre-publish upgrade invariant: publishing any Send graph across any of the 6 concurrency
+//      boundaries (`PubTaskSpawn`, `PubFiberSpawn`, `PubActorMsg`, `PubChanSend`, `PubMVarPut`,
+//      `PubParOrPin`) MUST first invoke `rc_mark_mt` (`rcUpgradeMtMonotonic`) transitively across
+//      both root and reachable children, transitioning all ST nodes to MT (`rc < 0`).
+//   2. Monotonicity & irreversibility: once published/MT (`rc < 0`), neither owner nor remote
+//      threads ever observe `rc > 0` or downgrade back to ST; re-publishing prunes in O(1)
+//      (`!rcMarkMtShouldTraverse(rc)`).
+//   3. Zero ST/MT mixed race: MT objects (`published && !isImmortal`) strictly execute atomic
+//      Biased `dup`/`drop` (`rcDupBiasedFast` / `rcDropBiasedFast`); static `!Send` objects
+//      (`useStOnly == true`) never cross publish boundaries and stay strictly inside `rc >= 0`.
+//   4. Multi-reader MVar unbox safety (`rcUnboxShouldFastMove`): fast-move shell free is allowed
+//      ONLY when `|rc| == 1` (zero concurrent `mvarRead` readers); shared boxes dup+drop cleanly.
+//   5. Exact multi-thread RC conservation, 0 UAF, and 0 double-free across arbitrary interleavings.
+
+use src.core.rc.mt_kernel.{
+    ConcPublishKind, PubTaskSpawn, PubChanSend, PubMVarPut, PubParOrPin,
+    rcPublishRequiresMarkMt, rcShouldSpecializeStOnly, rcUnboxShouldFastMove,
+    rcMarkMtShouldTraverse, rcUpgradeMtMonotonic,
+    rcDupStOnlyFast, rcDropStOnlyFast, rcDupBiasedFast, rcDropBiasedFast
+}
+
+data ConcHandoffState {
+    born: Bool,
+    isSend: Bool,
+    isImmortal: Bool,
+    useStOnly: Bool,
+    pRc: Int,
+    pRefs: Int,
+    pSaturated: Bool,
+    pFreed: Bool,
+    cRc: Int,
+    cLive: Bool,
+    published: Bool,
+    remoteRefs: Int,
+    noStMtRace: Bool,
+    noAtomicMisuse: Bool,
+    noUaf: Bool,
+    noDoubleFree: Bool,
+}
+
+def protocolInit(): ConcHandoffState = ConcHandoffState {
+    born: false,
+    isSend: false,
+    isImmortal: false,
+    useStOnly: false,
+    pRc: 0,
+    pRefs: 0,
+    pSaturated: false,
+    pFreed: false,
+    cRc: 0,
+    cLive: false,
+    published: false,
+    remoteRefs: 0,
+    noStMtRace: true,
+    noAtomicMisuse: true,
+    noUaf: true,
+    noDoubleFree: true,
+}
+
+// 1. Allocate a `Send` boxed graph (root + ST child) in a concurrent program.
+def protocolStep_birthSendSt(s: ConcHandoffState): ConcHandoffState
+    requires !s.born
+= {
+    let stOnly = rcShouldSpecializeStOnly(true, false, true, false, false, true, false);
+    ConcHandoffState {
+        born: true,
+        isSend: true,
+        isImmortal: false,
+        useStOnly: stOnly,
+        pRc: 1,
+        pRefs: 1,
+        pSaturated: false,
+        pFreed: false,
+        cRc: 1,
+        cLive: true,
+        published: false,
+        remoteRefs: 0,
+        noStMtRace: s.noStMtRace && !stOnly,
+        noAtomicMisuse: s.noAtomicMisuse,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 2. Allocate a `!Send` heap object (`Cell`/`MutArray`/`ForeignPtr`) in a concurrent program
+//    without `gcPin`: statically specialized to pure ST-only RC (`useStOnly == true`).
+def protocolStep_birthNonSendStOnly(s: ConcHandoffState): ConcHandoffState
+    requires !s.born
+= {
+    let stOnly = rcShouldSpecializeStOnly(true, false, true, true, false, true, false);
+    ConcHandoffState {
+        born: true,
+        isSend: false,
+        isImmortal: false,
+        useStOnly: stOnly,
+        pRc: 1,
+        pRefs: 1,
+        pSaturated: false,
+        pFreed: false,
+        cRc: 0,
+        cLive: false,
+        published: false,
+        remoteRefs: 0,
+        noStMtRace: s.noStMtRace && stOnly,
+        noAtomicMisuse: s.noAtomicMisuse,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 3. Allocate a native concurrency handle (`MVar`/`Chan`/`Task`/`Actor`/`Cancel`/`EffCont`):
+//    born directly in MT mode (`rc = -1`), never ST-only.
+def protocolStep_birthAlwaysMtHandle(s: ConcHandoffState): ConcHandoffState
+    requires !s.born
+= {
+    let stOnly = rcShouldSpecializeStOnly(true, false, true, false, true, true, false);
+    ConcHandoffState {
+        born: true,
+        isSend: true,
+        isImmortal: false,
+        useStOnly: stOnly,
+        pRc: -1,
+        pRefs: 1,
+        pSaturated: false,
+        pFreed: false,
+        cRc: 0,
+        cLive: false,
+        published: true,
+        remoteRefs: 0,
+        noStMtRace: s.noStMtRace && !stOnly,
+        noAtomicMisuse: s.noAtomicMisuse && !stOnly,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 4. `.rodata` / deeply immutable global constant (`rc = 0`, Immortal).
+def protocolStep_birthImmortal(s: ConcHandoffState): ConcHandoffState
+    requires !s.born
+= ConcHandoffState {
+    born: true,
+    isSend: true,
+    isImmortal: true,
+    useStOnly: false,
+    pRc: 0,
+    pRefs: 0,
+    pSaturated: false,
+    pFreed: false,
+    cRc: 0,
+    cLive: true,
+    published: false,
+    remoteRefs: 0,
+    noStMtRace: s.noStMtRace,
+    noAtomicMisuse: s.noAtomicMisuse,
+    noUaf: s.noUaf,
+    noDoubleFree: s.noDoubleFree,
+}
+
+// 5. Owner thread `dup`: uses `rcDupStOnlyFast` when statically specialized (`useStOnly`),
+//    otherwise `rcDupBiasedFast` (which takes atomic MT path whenever `pRc < 0`).
+def protocolStep_ownerDup(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed
+        && (s.isImmortal || s.pSaturated || s.pRefs > s.remoteRefs)
+= {
+    let nextRc =
+        if (s.useStOnly) rcDupStOnlyFast(s.pRc)
+        else rcDupBiasedFast(s.pRc);
+    let nowSat = s.pSaturated || nextRc == 2147483647 || nextRc == -2147483648;
+    let nextRefs = if (s.isImmortal || nowSat) 0 else s.pRefs + 1;
+    let nextRemote = if (s.isImmortal || nowSat) 0 else s.remoteRefs;
+    let stSafe = !s.useStOnly || (!s.published && s.pRc >= 0);
+    let mtSafe = !s.published || s.isImmortal || (!s.useStOnly && s.pRc < 0);
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: nextRc,
+        pRefs: nextRefs,
+        pSaturated: nowSat,
+        pFreed: false,
+        cRc: s.cRc,
+        cLive: s.cLive,
+        published: s.published,
+        remoteRefs: nextRemote,
+        noStMtRace: s.noStMtRace && stSafe && mtSafe,
+        noAtomicMisuse: s.noAtomicMisuse && mtSafe,
+        noUaf: s.noUaf && !s.pFreed,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 6. Owner thread `drop`: must never race with remote threads; frees iff sole last ref.
+def protocolStep_ownerDrop(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed
+        && (s.isImmortal || s.pSaturated || s.pRefs > s.remoteRefs)
+= {
+    let (nextRc, shouldFree) =
+        if (s.useStOnly) rcDropStOnlyFast(s.pRc)
+        else rcDropBiasedFast(s.pRc);
+    let nextRefs =
+        if (s.isImmortal || s.pSaturated) 0
+        else if (shouldFree) 0
+        else s.pRefs - 1;
+    let stSafe = !s.useStOnly || (!s.published && s.pRc >= 0);
+    let mtSafe = !s.published || s.isImmortal || (!s.useStOnly && s.pRc < 0);
+    let freeSafe = !shouldFree || (s.remoteRefs == 0 && s.pRefs == 1 && !s.isImmortal && !s.pSaturated);
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: nextRc,
+        pRefs: nextRefs,
+        pSaturated: s.pSaturated,
+        pFreed: shouldFree,
+        cRc: if (shouldFree) 0 else s.cRc,
+        cLive: if (shouldFree) false else s.cLive,
+        published: s.published,
+        remoteRefs: s.remoteRefs,
+        noStMtRace: s.noStMtRace && stSafe && mtSafe,
+        noAtomicMisuse: s.noAtomicMisuse && mtSafe,
+        noUaf: s.noUaf && freeSafe,
+        noDoubleFree: s.noDoubleFree && !(shouldFree && s.pFreed),
+    }
+}
+
+// 7. Cross-thread publish (models all 6 boundaries: Task/Fiber/Actor/Chan/MVar/ParOrPin):
+//    MUST run `rc_mark_mt` transitively on root and reachable child BEFORE release handoff,
+//    then transfers one reference to a remote thread (owner keeps remaining `pRefs - 1` or
+//    dups first when sharing).
+def protocolStep_markMtAndPublish(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed && s.isSend
+        && rcPublishRequiresMarkMt(PubChanSend)
+        && (s.isImmortal || s.pSaturated || s.pRefs > s.remoteRefs)
+= {
+    let traverseRoot = rcMarkMtShouldTraverse(s.pRc);
+    let upgradedRoot = if (traverseRoot) rcUpgradeMtMonotonic(s.pRc) else s.pRc;
+    let upgradedChild =
+        if (traverseRoot && s.cLive && rcMarkMtShouldTraverse(s.cRc)) rcUpgradeMtMonotonic(s.cRc)
+        else s.cRc;
+    let nextRemote = if (s.isImmortal || s.pSaturated) s.remoteRefs else s.remoteRefs + 1;
+    let rootOk = s.isImmortal || upgradedRoot < 0;
+    let childOk = !s.cLive || upgradedChild <= 0;
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: upgradedRoot,
+        pRefs: s.pRefs,
+        pSaturated: s.pSaturated,
+        pFreed: false,
+        cRc: upgradedChild,
+        cLive: s.cLive,
+        published: true,
+        remoteRefs: nextRemote,
+        noStMtRace: s.noStMtRace && !s.useStOnly && rootOk && childOk,
+        noAtomicMisuse: s.noAtomicMisuse && !s.useStOnly && rootOk,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 8. Re-publishing an already-published (MT or Immortal) object across another boundary
+//    (`PubTaskSpawn` / `PubMVarPut` / `PubParOrPin`): O(1) pruning (`!rcMarkMtShouldTraverse`),
+//    strictly idempotent and monotonic.
+def protocolStep_republishIdempotent(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed && s.published && s.isSend
+        && rcPublishRequiresMarkMt(PubTaskSpawn)
+        && rcPublishRequiresMarkMt(PubMVarPut)
+        && rcPublishRequiresMarkMt(PubParOrPin)
+= {
+    let wouldTraverse = rcMarkMtShouldTraverse(s.pRc);
+    let nextRc = rcUpgradeMtMonotonic(s.pRc);
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: nextRc,
+        pRefs: s.pRefs,
+        pSaturated: s.pSaturated,
+        pFreed: false,
+        cRc: s.cRc,
+        cLive: s.cLive,
+        published: true,
+        remoteRefs: s.remoteRefs,
+        noStMtRace: s.noStMtRace && !wouldTraverse && nextRc == s.pRc,
+        noAtomicMisuse: s.noAtomicMisuse && (s.isImmortal || nextRc < 0),
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 9. Remote thread `dup` (e.g. concurrent `mvarRead` / `taskAwait` / worker FV capture):
+//    strictly executes atomic MT path (`!useStOnly && (isImmortal || pRc < 0)`).
+def protocolStep_remoteDup(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed && s.published
+        && (s.isImmortal || s.pSaturated || s.remoteRefs > 0)
+= {
+    let nextRc = rcDupBiasedFast(s.pRc);
+    let nowSat = s.pSaturated || nextRc == -2147483648;
+    let nextRefs = if (s.isImmortal || nowSat) 0 else s.pRefs + 1;
+    let nextRemote = if (s.isImmortal || nowSat) 0 else s.remoteRefs + 1;
+    let mtSafe = !s.useStOnly && (s.isImmortal || s.pRc < 0);
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: nextRc,
+        pRefs: nextRefs,
+        pSaturated: nowSat,
+        pFreed: false,
+        cRc: s.cRc,
+        cLive: s.cLive,
+        published: true,
+        remoteRefs: nextRemote,
+        noStMtRace: s.noStMtRace && mtSafe,
+        noAtomicMisuse: s.noAtomicMisuse && mtSafe,
+        noUaf: s.noUaf && !s.pFreed,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// 10. Remote thread `drop` (including `mvarTake` fast-move check via `rcUnboxShouldFastMove`):
+//     strictly executes atomic MT path; frees iff sole remaining reference across ALL threads.
+def protocolStep_remoteDrop(s: ConcHandoffState): ConcHandoffState
+    requires s.born && !s.pFreed && s.published
+        && (s.isImmortal || s.pSaturated || s.remoteRefs > 0)
+= {
+    let fastMoveOk = rcUnboxShouldFastMove(s.pRc);
+    let (nextRc, shouldFree) = rcDropBiasedFast(s.pRc);
+    let nextRefs =
+        if (s.isImmortal || s.pSaturated) 0
+        else if (shouldFree) 0
+        else s.pRefs - 1;
+    let nextRemote =
+        if (s.isImmortal || s.pSaturated) 0
+        else if (shouldFree) 0
+        else s.remoteRefs - 1;
+    let mtSafe = !s.useStOnly && (s.isImmortal || s.pRc < 0);
+    let freeSafe = (!shouldFree || (s.pRefs == 1 && s.remoteRefs == 1 && fastMoveOk && !s.isImmortal && !s.pSaturated))
+        && (fastMoveOk == shouldFree);
+    ConcHandoffState {
+        born: true,
+        isSend: s.isSend,
+        isImmortal: s.isImmortal,
+        useStOnly: s.useStOnly,
+        pRc: nextRc,
+        pRefs: nextRefs,
+        pSaturated: s.pSaturated,
+        pFreed: shouldFree,
+        cRc: if (shouldFree) 0 else s.cRc,
+        cLive: if (shouldFree) false else s.cLive,
+        published: true,
+        remoteRefs: nextRemote,
+        noStMtRace: s.noStMtRace && mtSafe,
+        noAtomicMisuse: s.noAtomicMisuse && mtSafe,
+        noUaf: s.noUaf && freeSafe,
+        noDoubleFree: s.noDoubleFree && !(shouldFree && s.pFreed),
+    }
+}
+
+def protocolInvariant(s: ConcHandoffState): Bool =
+    s.pRc >= -2147483648 && s.pRc <= 2147483647
+    && s.cRc >= -2147483648 && s.cRc <= 2147483647
+    && s.pRefs >= 0
+    && s.remoteRefs >= 0
+    && s.noStMtRace
+    && s.noAtomicMisuse
+    && s.noUaf
+    && s.noDoubleFree
+    && (!s.born ==> (
+        s.pRc == 0 && s.pRefs == 0 && s.remoteRefs == 0
+        && !s.isSend && !s.isImmortal && !s.useStOnly && !s.pSaturated && !s.pFreed && !s.published && !s.cLive && s.cRc == 0
+    ))
+    // `!Send` objects are statically ST-only, never published, and strictly non-negative.
+    && ((s.born && !s.isSend) ==> (s.useStOnly && !s.published && s.remoteRefs == 0 && s.pRc >= 0 && !s.isImmortal))
+    // `Send` objects in concurrent programs always use `RcBiasedMt` (`!useStOnly`).
+    && ((s.born && s.isSend) ==> !s.useStOnly)
+    // Immortal objects remain `rc == 0` forever and are never freed.
+    && (s.isImmortal ==> (s.born && s.pRc == 0 && s.cRc == 0 && s.pRefs == 0 && s.remoteRefs == 0 && !s.pFreed && !s.pSaturated))
+    // Saturation states are absorbing and never freed.
+    && (s.pSaturated ==> (
+        s.born && !s.pFreed && !s.isImmortal && s.pRefs == 0 && s.remoteRefs == 0
+        && (if (s.published) s.pRc == -2147483648 else s.pRc == 2147483647)
+    ))
+    // Freed objects have zero references across all threads.
+    && (s.pFreed ==> (s.born && s.pRc == 0 && s.pRefs == 0 && s.remoteRefs == 0 && !s.isImmortal && !s.pSaturated && !s.cLive))
+    // Core Wave R3 safety invariant: once published across threads, non-immortal live root
+    // is strictly MT (`pRc < 0`), every reachable child is MT or Immortal (`cRc <= 0`), and
+    // ST-only helpers are NEVER used.
+    && ((s.born && !s.pFreed && !s.isImmortal && s.published) ==> (
+        !s.useStOnly && s.pRc < 0 && (!s.cLive || s.cRc <= 0)
+    ))
+    // Exact multi-thread reference count conservation.
+    && ((s.born && !s.pFreed && !s.isImmortal && !s.pSaturated && !s.published) ==> (
+        s.pRc == s.pRefs && s.pRc >= 1 && s.pRc <= 2147483646 && s.remoteRefs == 0
+    ))
+    && ((s.born && !s.pFreed && !s.isImmortal && !s.pSaturated && s.published) ==> (
+        s.pRc == 0 - s.pRefs && s.pRc >= -2147483647 && s.pRc <= -1 && s.remoteRefs <= s.pRefs
+    ))

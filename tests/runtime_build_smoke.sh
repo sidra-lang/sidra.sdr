@@ -43,9 +43,9 @@ for line in out.splitlines():
 counts = collections.Counter(syms)
 dups = sorted(k for k, v in counts.items() if v > 1)
 assert not dups, f"[{label}] duplicate global symbols in {obj}: {dups[:10]}"
-for req in ("sdr_os_gc_print_stats", "sdr_sys_stdio_flush", "putFloat", "putF32", "sdr_fmt_f64"):
+for req in ("rc_alloc_small", "rc_collect_cycles", "rc_set_drop_step_budget", "sdr_sys_stdio_flush", "putFloat", "putF32", "sdr_fmt_f64"):
     assert counts.get(req, 0) == 1, f"[{label}] expected {req} defined exactly once, got {counts.get(req, 0)}"
-print(f"PASS [{label}]: {len(counts)} unique global symbols, all 5 required exports ok")
+print(f"PASS [{label}]: {len(counts)} unique global symbols, all 7 required RC/PAL exports ok")
 PY
     }
 
@@ -158,82 +158,36 @@ else
     echo "SKIP [rt_makefile_posix_matrix]: Windows host (running portable gc_print_stats check)"
 fi
 
-# 6. `sdr_os_gc_print_stats` extreme buffer check (portable C, runs on Linux/macOS/Windows).
-# Use UINT64_MAX - 5000 for timer slots so `(v[i] + 5000ULL) / 10000ULL` does NOT wrap to 0,
-# forcing the verbose `[sidra-gc-phases]` line well past the old 768B buffer limit.
-cat > "$TMP_DIR/test_gc_stats_buf.c" <<'EOF'
+# 6. RC PAL aligned 4 MiB segment alloc/free + TLS smoke check (portable C, runs on Linux/macOS/Windows).
+cat > "$TMP_DIR/test_rc_pal_smoke.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
-/* Minimal link stubs for unrelated runtime callbacks referenced by sdr_pal.c. */
-__attribute__((weak)) void __sdr_enter_blocking_regs(void) {}
-__attribute__((weak)) volatile int32_t __sdr_gc_stw_requested = 0;
-__attribute__((weak)) _Thread_local int64_t __sdr_gc_tls_ginit_active = 0;
-__attribute__((weak)) _Thread_local void *__sdr_tls_thread = NULL;
-__attribute__((weak)) void gc_aux_safepoint_park(void) {}
-__attribute__((weak)) void gc_core_collect_major_with_regs(void *p) { (void)p; }
-__attribute__((weak)) void gc_init_with_stack(void *p) { (void)p; }
+extern void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out);
+extern void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);
+extern size_t sdr_os_page_size(void);
 
-extern void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose);
-
-int main(int argc, char **argv) {
-    if (argc < 2) return 2;
-    const char *cap_path = argv[1];
-
-    uint64_t v[36];
-    for (int i = 0; i < 36; i++) v[i] = UINT64_MAX;
-    /* Timer fields add 5000ULL before dividing by 10000ULL; avoid wrapping to 0. */
-    v[2] = UINT64_MAX - 5000ULL;
-    v[3] = UINT64_MAX - 5000ULL;
-    v[6] = UINT64_MAX - 5000ULL;
-    v[7] = UINT64_MAX - 5000ULL;
-    for (int i = 10; i < 20; i++) v[i] = UINT64_MAX - 5000ULL;
-
-    if (!freopen(cap_path, "wb", stderr)) return 2;
-    sdr_os_gc_print_stats(v, 1);
-    fflush(stderr);
-
-    FILE *f = fopen(cap_path, "rb");
-    if (!f) return 2;
-    char out[4096];
-    size_t n = fread(out, 1, sizeof(out) - 1, f);
-    fclose(f);
-    if (n == 0) {
-        printf("FAIL: no output from sdr_os_gc_print_stats\n");
+int main(void) {
+    size_t ps = sdr_os_page_size();
+    if (ps == 0 || (ps & (ps - 1)) != 0) {
+        printf("FAIL: invalid page size %zu\n", ps);
         return 1;
     }
-    out[n] = '\0';
-
-    const char *nl1 = strchr(out, '\n');
-    if (!nl1) {
-        printf("FAIL: missing newline after first line: %s\n", out);
+    const size_t seg_sz = 4u * 1024u * 1024u;
+    void *raw_base = NULL;
+    void *seg = sdr_os_vm_alloc_aligned(seg_sz, seg_sz, &raw_base);
+    if (!seg || (((uintptr_t)seg) & (seg_sz - 1)) != 0) {
+        printf("FAIL: misaligned 4 MiB segment %p\n", seg);
         return 1;
     }
-    const char *line2 = nl1 + 1;
-    if (strncmp(out, "[sidra-gc] ", 11) != 0) {
-        printf("FAIL: missing [sidra-gc] prefix: %s\n", out);
+    ((volatile uint64_t *)seg)[0] = 0x51D4A005ULL;
+    if (((volatile uint64_t *)seg)[0] != 0x51D4A005ULL) {
+        printf("FAIL: segment readback mismatch\n");
         return 1;
     }
-    if (strncmp(line2, "[sidra-gc-phases] ", 18) != 0) {
-        printf("FAIL: missing [sidra-gc-phases] prefix: %s\n", line2);
-        return 1;
-    }
-    size_t len2 = strlen(line2);
-    if (len2 <= 768) {
-        printf("FAIL: extreme verbose line (%zuB) did not exceed old 768B buffer bound!\n", len2);
-        return 1;
-    }
-    const char *expected_tail = " large=18446744073709551615\n";
-    size_t tail_len = strlen(expected_tail);
-    if (len2 < tail_len || strcmp(line2 + len2 - tail_len, expected_tail) != 0) {
-        printf("FAIL: second line truncated or wrong tail (len=%zu): %.80s...%s\n",
-               len2, line2, len2 > 48 ? line2 + len2 - 48 : line2);
-        return 1;
-    }
-    printf("PASS [sdr_os_gc_print_stats_max]: line1=%zuB line2=%zuB (>768B, exact tail)\n",
-           (size_t)(nl1 - out + 1), len2);
+    sdr_os_vm_free_aligned(seg, raw_base, seg_sz);
+    printf("PASS [rc_pal_4mib_segment_smoke]: page_size=%zu aligned_seg_ok=1\n", ps);
     return 0;
 }
 EOF
@@ -242,9 +196,9 @@ if [ "${ASAN_SUPPORTED:-0}" = "1" ]; then
     SAN_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
 fi
 "$CC" $HOST_CC_TARGET $SAN_FLAGS -O1 -I"$REPO_ROOT/runtime/include" \
-    "$REPO_ROOT/runtime/sdr_pal.c" "$TMP_DIR/test_gc_stats_buf.c" \
-    $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/test_gc_stats_buf"
-"$TMP_DIR/test_gc_stats_buf" "$TMP_DIR/gc_stats_cap.txt"
+    "$REPO_ROOT/runtime/sdr_pal.c" "$TMP_DIR/test_rc_pal_smoke.c" \
+    $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/test_rc_pal_smoke"
+"$TMP_DIR/test_rc_pal_smoke"
 PASS=$((PASS + 1))
 
 # 7. Quoted CFLAGS macro value runtime verification (P2)

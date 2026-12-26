@@ -256,7 +256,7 @@ assert 'alloca [64 x i8]' in body, f"missing const stackBytes alloca in workIter
 assert '@llvm.stacksave' in body and '@llvm.stackrestore' in body, f"missing dynamic stackBytes stacksave/stackrestore:\n{body}"
 assert 'alloca i8, i64' in body, f"missing dynamic alloca in workIter:\n{body}"
 assert '@llvm.lifetime.start.p0' in body and '@llvm.lifetime.end.p0' in body, f"missing lifetime.start/end in workIter:\n{body}"
-assert 'gc_alloc' not in body and 'sdr_alloc' not in body, f"unexpected heap allocation in workIter:\n{body}"
+assert 'rc_alloc' not in body and 'gc_alloc' not in body and 'sdr_alloc' not in body, f"unexpected heap allocation in workIter:\n{body}"
 assert 'tail call' not in body, f"tail call must be disabled when stack alloca is live:\n{body}"
 print("LLVM_IR_ASSERT_OK")
 PY
@@ -265,7 +265,7 @@ import re, sys
 ir = open(sys.argv[1]).read()
 m = re.search(r'define [^{]*@"?[^"\s]*workIter[^"\s]*"?\([^)]*\)[^{]*\{(.*?)\n\}', ir, re.S)
 body = m.group(1)
-assert 'alloca [64 x i8]' in body and '@llvm.stacksave' in body and '@llvm.stackrestore' in body and 'gc_alloc' not in body and 'tail call' not in body
+assert 'alloca [64 x i8]' in body and '@llvm.stacksave' in body and '@llvm.stackrestore' in body and 'rc_alloc' not in body and 'gc_alloc' not in body and 'tail call' not in body
 print("LLVM_IR_ASSERT_OK")
 PY
 )"

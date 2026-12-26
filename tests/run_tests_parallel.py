@@ -508,9 +508,10 @@ def main():
                 return 1
             if base_env.get("SIDRA_VERIFY_JOBS"):
                 return max(1, min(int(base_env["SIDRA_VERIFY_JOBS"]), jobs))
-            # Reserve 2 tokens on 4-core runners, 3 tokens on >=8-core hosts so
-            # `# 47` overlaps from t=0 without oversubscribing host cores.
-            return max(1, min(3, jobs // 2))
+            # Reserve 2 tokens on 4-core runners, up to 5 tokens on >=8-core hosts so
+            # `# 47` (1,000+ CPU-seconds of Z3 + D2 checked build) overlaps cleanly
+            # without starving behind sibling sections or hitting the 600s section cap.
+            return max(1, min(5, max(2, (jobs + 1) // 2)))
 
         def _env_for_section(body, cost):
             if _is_verify_section(body) and len(parallel_sections) > 1:

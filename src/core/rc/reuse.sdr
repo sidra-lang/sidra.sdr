@@ -1,0 +1,1408 @@
+// Core Perceus Reuse Analysis (FBIP), Drop Specialization & Unchanged-Field Elision
+// (`core.rc.reuse`)
+//
+// Directly delegates all compatibility, drop-specialization, store-elision, and
+// attribute-soundness decisions to the Z3-verified single-source-of-truth kernels in
+// `core.rc.reuse_kernel` and `core.layout.boxedAdtPayloadBytesIn`.
+//
+// Features:
+//   - Same-`size_class` cross-constructor AND cross-type `TmRcReset` / `TmRcReuse` pairing.
+//   - Drop Specialization: transfers ownership of kept RC fields on unique (`rc == 1` / `-1`)
+//     hits with 0 `dup`, drops unused RC fields immediately before overwrite/free, and falls
+//     back cleanly to `dup(kept)` + `rc_drop(scrut)` on shared/immortal/buffered hits.
+//   - Unchanged-field write elision (`skipFieldIdxs`) for same-ADT same-ctor updates.
+//   - Linear/affine unconsumed token release (`$rc_free_tok`) on every non-reusing branch,
+//     early `TmJump`, and L2 `$EffAbort` path (0 token leaks, 0 double reuse).
+//   - Transitive mutated-param analysis (`computeReuseMutatedParams`) so LLVM codegen
+//     withholds `readonly`/`noalias`/`nocapture` on reuse-mutated `Owned` parameters.
+
+use std.control.{forEach, any}
+use std.option.{Option, Some, None}
+use std.list.{listLen, listRev, listMap, listAppend}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapContains, mapEntries}
+use std.vec.{vecToList}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Span, Type, TyVoid, TyCon, TyArr, Scheme, ScmMono, schemeBody, typesEqual,
+    VarDecl, Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct,
+    BinOp, OpAnd, OpOr,
+    listContainsStr, patBoundNames, anyChild
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst}
+use infer.unify.{buildPairMap}
+use core.ir.{
+    CoreProgram, FunDef, ExternDef, TaggedTerm, CoreArm, JoinSpec, ScopeRegion,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
+    typeHeadName, extractTypeArgs, termMentionsFreeVar
+}
+use core.layout.{boxedAdtPayloadBytesIn}
+use core.rc.kernel.{RcMode, RcNone, BorrowMode, BmNone, BmOwned}
+use core.rc.reuse_kernel.{
+    rcReuseSizeClassCompatible, rcCanResetScrutinee, rcShouldSpecializeDrop,
+    rcReuseFieldElideAllowed, rcParamMutatedByReuse, rcParamMutatedByRcOp
+}
+use core.rc.classify.{
+    RcClassifyCtx, rcTypeMode, isConfinedLocalBinding, isActiveRegionFamily,
+    lookupRcInlineCellAdtSpec
+}
+
+pub def rcFreeTokIntrinsicName(): String = "$rc_free_tok"
+
+pub data ArmReusePlan {
+    arpTokName: String,
+    arpSrcTag: Int,
+    arpSrcMode: RcMode,
+    arpKeptFieldIdxs: List Int,
+    arpKeptOwnedBinders: Map String Bool,
+    arpRewrittenBody: TaggedTerm,
+}
+
+// ============================================================================
+// 1. Boxed ADT Reuse Size-Class Query (Single Source of Truth via `core.layout`)
+// ============================================================================
+
+pub def boxedAdtReuseBytes(
+    clsCtx: RcClassifyCtx,
+    activeRegions: List ScopeRegion,
+    ty: Type
+): Option Int =
+    if (isActiveRegionFamily(activeRegions, ty)) None
+    else match lookupRcInlineCellAdtSpec(clsCtx, ty) {
+        Some(_) -> None,
+        None -> match boxedAdtPayloadBytesIn(clsCtx.rccLayout, ty, 8) {
+            Some(bytes) if (bytes >= 0 && bytes <= 4088) -> Some(bytes),
+            _ -> None,
+        },
+    }
+
+def isReuseCompatiblePair(
+    clsCtx: RcClassifyCtx,
+    activeRegions: List ScopeRegion,
+    srcBytes: Int,
+    dstTy: Type
+): Bool = match boxedAdtReuseBytes(clsCtx, activeRegions, dstTy) {
+    None -> false,
+    Some(dstBytes) ->
+        rcReuseSizeClassCompatible(srcBytes, dstBytes, true, true, false, false, false, false),
+}
+
+// ============================================================================
+// 2. Borrow Inference Rule R3 Helper (`isReuseEligibleMatchForParam`)
+// ============================================================================
+
+def armBodyHasCompatibleCtor(
+    clsCtx: RcClassifyCtx,
+    fnName: String,
+    activeRegions: List ScopeRegion,
+    srcBytes: Int,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmMakeData(_, _, fs, _, _) -> match fs {
+        Nil -> false,
+        _ ->
+            isReuseCompatiblePair(clsCtx, activeRegions, srcBytes, schemeBody(tm.tscm))
+            || any(fs, f -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, f)),
+    },
+    TmLet(vd, rhs, body) ->
+        armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, body)
+        || (!isConfinedLocalBinding(clsCtx, fnName, vd.vname)
+            && armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, rhs)),
+    TmBlock(es) -> any(es, e -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, e)),
+    TmIf(_, t, e) ->
+        armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, t)
+        || armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, e),
+    TmMatch(_, arms) ->
+        any(arms, (a: CoreArm) -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, a.caBody)),
+    TmJoin(js, entry) ->
+        armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, entry)
+        || (!js.jsIsRec && armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, js.jsBody)),
+    TmJump(_, args) -> any(args, a -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, a)),
+    TmApplyDir(_, args) -> any(args, a -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, a)),
+    TmApplyCls(_, args) -> any(args, a -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, a)),
+    TmTuple(es) -> any(es, e -> armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, e)),
+    _ -> false,
+}
+
+// Rule R3 predicate for `src/core/rc/borrow.sdr`:
+// promotes parameter `paramName` from `BmBorrowed` to `BmOwned` when matched in `TmMatch`
+// on a reuse-eligible boxed ADT and at least one non-nullary constructor arm reconstructs
+// a same-`size_class` boxed ADT without directly referencing `paramName` in the arm body.
+pub def isReuseEligibleMatchForParam(
+    clsCtx: RcClassifyCtx,
+    fnName: String,
+    activeRegions: List ScopeRegion,
+    scrutTy: Type,
+    paramName: String,
+    arms: List CoreArm
+): Bool = match boxedAdtReuseBytes(clsCtx, activeRegions, scrutTy) {
+    None -> false,
+    Some(srcBytes) ->
+        any(arms, (a: CoreArm) -> match a.caPat {
+            PatCtor(_, subPats) -> match subPats {
+                Nil -> false,
+                _ ->
+                    !termMentionsFreeVar(a.caBody, paramName)
+                    && armBodyHasCompatibleCtor(clsCtx, fnName, activeRegions, srcBytes, a.caBody),
+            },
+            _ -> false,
+        }),
+}
+
+// ============================================================================
+// 3. Unconsumed Token Release Helpers (`$rc_free_tok`)
+// ============================================================================
+
+def mkFreeTokTerm(sp: Span, tokNm: String): TaggedTerm = {
+    let tokRef = TaggedTerm { tspan: sp, tscm: ScmMono(TyCon("Ptr")), tnode: TmVar(tokNm) };
+    let fnScm = ScmMono(TyArr(TyVoid, TyVoid, [TyCon("Ptr")], TyVoid));
+    let vd = VarDecl { vname: rcFreeTokIntrinsicName(), vscm: fnScm };
+    TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(vd, [tokRef]) }
+}
+
+def prependFreeTok(tm: TaggedTerm, tokNm: String): TaggedTerm = {
+    let freeStmt = mkFreeTokTerm(tm.tspan, tokNm);
+    match tm.tnode {
+        TmBlock(es) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(Cons(freeStmt, es)) },
+        _ -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock([freeStmt, tm]) },
+    }
+}
+
+def termHasAnyJump(tm: TaggedTerm): Bool = match tm.tnode {
+    TmJump(_, _) -> true,
+    _ -> anyChild(tm, termHasAnyJump),
+}
+
+// Safely evaluate `args` (preserving `tokNm` along jumps to `allowedJoins` and freeing it
+// on outward jumps inside `args`), then free `tokNm` and jump to outward `lbl`.
+def evalOutwardJumpArgsThenFreeTok(
+    tm: TaggedTerm,
+    lbl: String,
+    args: List TaggedTerm,
+    tokNm: String,
+    allowedJoins: List String,
+    allocTmp: () -> String
+): TaggedTerm =
+    if (!any(args, termHasAnyJump)) prependFreeTok(tm, tokNm)
+    else {
+        let bindingsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+        let argRefsRev: Cell (List TaggedTerm) = cell Nil;
+        forEach(args, (a: TaggedTerm) -> {
+            let safeA = freeTokOnOutwardJumps(a, tokNm, allowedJoins, allocTmp);
+            let tmpNm = allocTmp();
+            let vd = VarDecl { vname: tmpNm, vscm: a.tscm };
+            bindingsRev <- Cons((vd, safeA), @bindingsRev);
+            argRefsRev <- Cons(TaggedTerm { tspan: a.tspan, tscm: a.tscm, tnode: TmVar(tmpNm) }, @argRefsRev)
+        });
+        let finalJump = TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmBlock([
+                mkFreeTokTerm(tm.tspan, tokNm),
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJump(lbl, listRev(@argRefsRev)) },
+            ]),
+        };
+        let acc = cell finalJump;
+        forEach(@bindingsRev, ((vd, rhs)) ->
+            acc <- TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rhs, @acc) }
+        );
+        @acc
+    }
+
+// Invariant: Pre: `tokNm` is `Avail`.
+// Post:
+//   - Normal fallthrough of `tm`: `tokNm` remains `Avail`.
+//   - Any `TmJump(lbl, ...)` with `lbl` in `localJoins`: `tokNm` remains `Avail`.
+//   - Any outward `TmJump(lbl, ...)` with `lbl` NOT in `localJoins`: `tokNm` is `Consumed`.
+def freeTokOnOutwardJumps(
+    tm: TaggedTerm,
+    tokNm: String,
+    localJoins: List String,
+    allocTmp: () -> String
+): TaggedTerm =
+    match tm.tnode {
+        TmJump(lbl, args) ->
+            if (listContainsStr(localJoins, lbl)) TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmJump(lbl, listMap(args, a -> freeTokOnOutwardJumps(a, tokNm, localJoins, allocTmp))),
+            } else evalOutwardJumpArgsThenFreeTok(tm, lbl, args, tokNm, localJoins, allocTmp),
+        TmJoin(js, entry) -> {
+            let innerLocal = Cons(js.jsName, localJoins);
+            let entry2 = freeTokOnOutwardJumps(entry, tokNm, innerLocal, allocTmp);
+            let body2 = freeTokOnOutwardJumps(js.jsBody, tokNm, innerLocal, allocTmp);
+            TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmJoin(JoinSpec {
+                    jsName: js.jsName,
+                    jsParams: js.jsParams,
+                    jsBody: body2,
+                    jsIsRec: js.jsIsRec,
+                    jsContract: js.jsContract,
+                }, entry2),
+            }
+        },
+        TmMakeCls(vd, cls, cont) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMakeCls(vd, cls, freeTokOnOutwardJumps(cont, tokNm, localJoins, allocTmp)),
+        },
+        TmLet(vd, v, b) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmLet(
+                vd,
+                freeTokOnOutwardJumps(v, tokNm, localJoins, allocTmp),
+                freeTokOnOutwardJumps(b, tokNm, localJoins, allocTmp)
+            ),
+        },
+        TmBlock(es) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmBlock(listMap(es, e -> freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp))),
+        },
+        TmIf(c, t, e) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmIf(
+                freeTokOnOutwardJumps(c, tokNm, localJoins, allocTmp),
+                freeTokOnOutwardJumps(t, tokNm, localJoins, allocTmp),
+                freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp)
+            ),
+        },
+        TmWhile(c, b) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmWhile(
+                freeTokOnOutwardJumps(c, tokNm, localJoins, allocTmp),
+                freeTokOnOutwardJumps(b, tokNm, localJoins, allocTmp)
+            ),
+        },
+        TmMatch(s, arms) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMatch(
+                freeTokOnOutwardJumps(s, tokNm, localJoins, allocTmp),
+                listMap(arms, (a: CoreArm) -> CoreArm {
+                    caPat: a.caPat,
+                    caGuard: match a.caGuard { Some(g) -> Some(freeTokOnOutwardJumps(g, tokNm, localJoins, allocTmp)), None -> None },
+                    caBody: freeTokOnOutwardJumps(a.caBody, tokNm, localJoins, allocTmp),
+                })
+            ),
+        },
+        TmApplyDir(vd, args) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmApplyDir(vd, listMap(args, a -> freeTokOnOutwardJumps(a, tokNm, localJoins, allocTmp))),
+        },
+        TmApplyCls(c, args) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmApplyCls(
+                freeTokOnOutwardJumps(c, tokNm, localJoins, allocTmp),
+                listMap(args, a -> freeTokOnOutwardJumps(a, tokNm, localJoins, allocTmp))
+            ),
+        },
+        TmMakeData(anm, tag, fs, ftys, targs) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMakeData(anm, tag, listMap(fs, f -> freeTokOnOutwardJumps(f, tokNm, localJoins, allocTmp)), ftys, targs),
+        },
+        TmTuple(es) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmTuple(listMap(es, e -> freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp))),
+        },
+        TmBin(op, l, r) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmBin(
+                op,
+                freeTokOnOutwardJumps(l, tokNm, localJoins, allocTmp),
+                freeTokOnOutwardJumps(r, tokNm, localJoins, allocTmp)
+            ),
+        },
+        TmUn(op, e) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmUn(op, freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp)),
+        },
+        TmGetTag(e) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmGetTag(freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp)),
+        },
+        TmRcDup(e, m) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmRcDup(freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp), m),
+        },
+        TmRcDrop(e, m) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmRcDrop(freeTokOnOutwardJumps(e, tokNm, localJoins, allocTmp), m),
+        },
+        TmRcReset(itok, s, stag, smode, kept, b) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmRcReset(
+                itok,
+                freeTokOnOutwardJumps(s, tokNm, localJoins, allocTmp),
+                stag,
+                smode,
+                kept,
+                freeTokOnOutwardJumps(b, tokNm, localJoins, allocTmp)
+            ),
+        },
+        TmRcReuse(itok, anm, tag, fs, ftys, targs, skips) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmRcReuse(
+                itok,
+                anm,
+                tag,
+                listMap(fs, f -> freeTokOnOutwardJumps(f, tokNm, localJoins, allocTmp)),
+                ftys,
+                targs,
+                skips
+            ),
+        },
+        _ -> tm,
+    }
+
+// Invariant: Let `allowed = if (passToJoin == "") localJoins else Cons(passToJoin, localJoins)`.
+// Pre: `tokNm` is `Avail`.
+// Post:
+//   - Every `TmJump(lbl, ...)` with `lbl` in `allowed`: `tokNm` remains `Avail`.
+//   - Every `TmJump(lbl, ...)` with `lbl` NOT in `allowed`: `tokNm` is `Consumed`.
+//   - Every normal fallthrough exit of `tm`: `tokNm` is `Consumed`.
+def freeTokOnNonTargetExits(
+    tm: TaggedTerm,
+    tokNm: String,
+    passToJoin: String,
+    localJoins: List String,
+    allocTmp: () -> String
+): TaggedTerm = {
+    let allowed = if (passToJoin == "") localJoins else Cons(passToJoin, localJoins);
+    match tm.tnode {
+        TmJump(lbl, args) ->
+            if (listContainsStr(allowed, lbl)) TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmJump(lbl, listMap(args, a -> freeTokOnOutwardJumps(a, tokNm, allowed, allocTmp))),
+            } else evalOutwardJumpArgsThenFreeTok(tm, lbl, args, tokNm, allowed, allocTmp),
+        TmIf(c, t, e) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmIf(
+                freeTokOnOutwardJumps(c, tokNm, allowed, allocTmp),
+                freeTokOnNonTargetExits(t, tokNm, passToJoin, localJoins, allocTmp),
+                freeTokOnNonTargetExits(e, tokNm, passToJoin, localJoins, allocTmp)
+            ),
+        },
+        TmMatch(s, arms) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMatch(
+                freeTokOnOutwardJumps(s, tokNm, allowed, allocTmp),
+                listMap(arms, (a: CoreArm) -> CoreArm {
+                    caPat: a.caPat,
+                    caGuard: match a.caGuard { Some(g) -> Some(freeTokOnOutwardJumps(g, tokNm, allowed, allocTmp)), None -> None },
+                    caBody: freeTokOnNonTargetExits(a.caBody, tokNm, passToJoin, localJoins, allocTmp),
+                })
+            ),
+        },
+        TmLet(vd, v, b) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmLet(
+                vd,
+                freeTokOnOutwardJumps(v, tokNm, allowed, allocTmp),
+                freeTokOnNonTargetExits(b, tokNm, passToJoin, localJoins, allocTmp)
+            ),
+        },
+        TmMakeCls(vd, cls, cont) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMakeCls(vd, cls, freeTokOnNonTargetExits(cont, tokNm, passToJoin, localJoins, allocTmp)),
+        },
+        TmRcReset(itok, s, stag, smode, kept, b) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmRcReset(
+                itok,
+                freeTokOnOutwardJumps(s, tokNm, allowed, allocTmp),
+                stag,
+                smode,
+                kept,
+                freeTokOnNonTargetExits(b, tokNm, passToJoin, localJoins, allocTmp)
+            ),
+        },
+        TmJoin(js, entry) -> {
+            let innerPass = if (js.jsName == passToJoin) "" else passToJoin;
+            let innerLocal = Cons(js.jsName, localJoins);
+            let entry2 = freeTokOnNonTargetExits(entry, tokNm, innerPass, innerLocal, allocTmp);
+            let body2 = freeTokOnNonTargetExits(js.jsBody, tokNm, innerPass, innerLocal, allocTmp);
+            TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmJoin(JoinSpec {
+                    jsName: js.jsName,
+                    jsParams: js.jsParams,
+                    jsBody: body2,
+                    jsIsRec: js.jsIsRec,
+                    jsContract: js.jsContract,
+                }, entry2),
+            }
+        },
+        TmWhile(c, b) -> {
+            // `while` keeps `tokNm` Avail across iterations (so jumps inside `c`/`b` to
+            // `passToJoin` or `localJoins` pass an Avail token) and frees `tokNm` ONLY on
+            // normal loop fallthrough (`c == false`).
+            let wSafe = TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmWhile(
+                    freeTokOnOutwardJumps(c, tokNm, allowed, allocTmp),
+                    freeTokOnOutwardJumps(b, tokNm, allowed, allocTmp)
+                ),
+            };
+            TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmBlock([wSafe, mkFreeTokTerm(tm.tspan, tokNm)]),
+            }
+        },
+        TmBlock(es) -> {
+            let n = listLen(es);
+            if (n == 0) prependFreeTok(tm, tokNm)
+            else {
+                let outRev: Cell (List TaggedTerm) = cell Nil;
+                let i = cell 0;
+                forEach(es, e -> {
+                    let k = @i;
+                    let e2 =
+                        if (k == n - 1) freeTokOnNonTargetExits(e, tokNm, passToJoin, localJoins, allocTmp)
+                        else freeTokOnOutwardJumps(e, tokNm, allowed, allocTmp);
+                    outRev <- Cons(e2, @outRev);
+                    i <- k + 1
+                });
+                TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(listRev(@outRev)) }
+            }
+        },
+        _ ->
+            if (!termHasAnyJump(tm)) prependFreeTok(tm, tokNm)
+            else {
+                // `tm` may contain a jump to `allowed` inside a sub-expression; evaluate `tm`
+                // while `tokNm` is still Avail, and free `tokNm` ONLY on normal fallthrough.
+                let safeTm = freeTokOnOutwardJumps(tm, tokNm, allowed, allocTmp);
+                match schemeBody(tm.tscm) {
+                    TyVoid -> TaggedTerm {
+                        tspan: tm.tspan,
+                        tscm: tm.tscm,
+                        tnode: TmBlock([safeTm, mkFreeTokTerm(tm.tspan, tokNm)]),
+                    },
+                    _ -> {
+                        let tmpNm = allocTmp();
+                        let vd = VarDecl { vname: tmpNm, vscm: tm.tscm };
+                        let ref = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(tmpNm) };
+                        TaggedTerm {
+                            tspan: tm.tspan,
+                            tscm: tm.tscm,
+                            tnode: TmLet(vd, safeTm, TaggedTerm {
+                                tspan: tm.tspan,
+                                tscm: tm.tscm,
+                                tnode: TmBlock([mkFreeTokTerm(tm.tspan, tokNm), ref]),
+                            }),
+                        }
+                    },
+                }
+            },
+    }
+}
+
+// ============================================================================
+// 4. Linear / Affine Reuse Rewriter (Consumes `tokNm` Exactly Once Per Path)
+// ============================================================================
+
+data ReuseRewriteCtx {
+    rrcCls: RcClassifyCtx,
+    rrcFnName: String,
+    rrcRegions: List ScopeRegion,
+    rrcSrcTy: Type,
+    rrcSrcTag: Int,
+    rrcSrcBytes: Int,
+    rrcTokName: String,
+    rrcAllocTmp: () -> String,
+    rrcFieldBinders: MutArray (Option String),
+    rrcFieldCount: Int,
+}
+
+def computeSkipFields(
+    rctx: ReuseRewriteCtx,
+    dstTy: Type,
+    dstTag: Int,
+    dstFs: List TaggedTerm,
+    shadowed: List String
+): List Int = {
+    let sameType = typesEqual(rctx.rrcSrcTy, dstTy);
+    let sameTag = sameType && rctx.rrcSrcTag == dstTag;
+    if (!sameTag) Nil
+    else {
+        let skipsRev: Cell (List Int) = cell Nil;
+        let idx = cell 0;
+        forEach(dstFs, (f: TaggedTerm) -> {
+            let i = @idx;
+            let sameFieldIdx = i >= 0 && i < rctx.rrcFieldCount;
+            let isSameBinder =
+                if (!sameFieldIdx) false
+                else match (f.tnode, arrayGet(rctx.rrcFieldBinders, i)) {
+                    (TmVar(vn), Some(bvn)) -> vn == bvn && !listContainsStr(shadowed, vn),
+                    _ -> false,
+                };
+            if (rcReuseFieldElideAllowed(sameType, sameTag, sameFieldIdx, isSameBinder, false)) {
+                skipsRev <- Cons(i, @skipsRev)
+            };
+            idx <- i + 1
+        });
+        listRev(@skipsRev)
+    }
+}
+
+def rewriteListFirstConsume(
+    rctx: ReuseRewriteCtx,
+    es: List TaggedTerm,
+    shadowed: List String,
+    localJoins: List String
+): (List TaggedTerm, Bool) = {
+    let outRev: Cell (List TaggedTerm) = cell Nil;
+    let consumed = cell false;
+    let cur = cell es;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(e, rest) -> {
+                if (@consumed) {
+                    outRev <- Cons(e, @outRev)
+                } else {
+                    let (e2, did) = rewriteReuseBody(rctx, e, shadowed, localJoins);
+                    if (did) {
+                        // Earlier elements in `outRev` ran before `e`; protect any outward jumps in them.
+                        let fixedPrevRev = listMap(@outRev, prev -> freeTokOnOutwardJumps(prev, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp));
+                        outRev <- Cons(e2, fixedPrevRev);
+                        consumed <- true
+                    } else {
+                        outRev <- Cons(e, @outRev)
+                    }
+                };
+                cur <- rest
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(@outRev), @consumed)
+}
+
+def rewriteReuseBody(
+    rctx: ReuseRewriteCtx,
+    tm: TaggedTerm,
+    shadowed: List String,
+    localJoins: List String
+): (TaggedTerm, Bool) = match tm.tnode {
+    TmMakeData(dstAdt, dstTag, dstFs, dstFtys, dstTargs) -> match dstFs {
+        Nil -> (tm, false),
+        _ -> {
+            let dstTy = schemeBody(tm.tscm);
+            if (isReuseCompatiblePair(rctx.rrcCls, rctx.rrcRegions, rctx.rrcSrcBytes, dstTy)) {
+                let skips = computeSkipFields(rctx, dstTy, dstTag, dstFs, shadowed);
+                let safeFs = listMap(dstFs, f -> freeTokOnOutwardJumps(f, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp));
+                (TaggedTerm {
+                    tspan: tm.tspan,
+                    tscm: tm.tscm,
+                    tnode: TmRcReuse(rctx.rrcTokName, dstAdt, dstTag, safeFs, dstFtys, dstTargs, skips),
+                }, true)
+            } else {
+                // Non-matching wrapper (e.g. unboxed `$EffOk(Cons(...))` or `Some(Cons(...))`):
+                // descend into payload args so inner boxed constructor can reuse `tok`.
+                let (fs2, did) = rewriteListFirstConsume(rctx, dstFs, shadowed, localJoins);
+                if (did) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(dstAdt, dstTag, fs2, dstFtys, dstTargs) }, true)
+                else (tm, false)
+            }
+        },
+    },
+    TmLet(vd, rhs, body) -> {
+        // Prefer consuming in `body` (preserves tail/TRMC constructors & same-type preference).
+        let (body2, bodyDid) = rewriteReuseBody(rctx, body, Cons(vd.vname, shadowed), localJoins);
+        if (bodyDid) {
+            let rhsSafe = freeTokOnOutwardJumps(rhs, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp);
+            (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rhsSafe, body2) }, true)
+        } else if (!isConfinedLocalBinding(rctx.rrcCls, rctx.rrcFnName, vd.vname)) {
+            let (rhs2, rhsDid) = rewriteReuseBody(rctx, rhs, shadowed, localJoins);
+            if (rhsDid) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, rhs2, body) }, true)
+            else (tm, false)
+        } else (tm, false)
+    },
+    TmMakeCls(vd, cls, cont) -> {
+        let (cont2, did) = rewriteReuseBody(rctx, cont, Cons(vd.vname, shadowed), localJoins);
+        if (did) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, cont2) }, true)
+        else (tm, false)
+    },
+    TmBlock(es) -> {
+        let n = listLen(es);
+        if (n == 0) (tm, false)
+        else {
+            // Try tail expression first (preferred for TRMC & tail reuse), then earlier stmts.
+            let arr: MutArray TaggedTerm = arrayNew(n, tm);
+            let idx = cell 0;
+            forEach(es, e -> { arraySet(arr, @idx, e); idx <- @idx + 1 });
+            let hitIdx = cell (-1);
+            let k = cell (n - 1);
+            while (@k >= 0 && @hitIdx < 0) {
+                let i = @k;
+                let (e2, did) = rewriteReuseBody(rctx, arrayGet(arr, i), shadowed, localJoins);
+                if (did) {
+                    arraySet(arr, i, e2);
+                    hitIdx <- i
+                };
+                k <- i - 1
+            };
+            if (@hitIdx < 0) (tm, false)
+            else {
+                let hi = @hitIdx;
+                let outRev: Cell (List TaggedTerm) = cell Nil;
+                let j = cell 0;
+                while (@j < n) {
+                    let i = @j;
+                    let item = arrayGet(arr, i);
+                    let finalItem =
+                        if (i < hi) freeTokOnOutwardJumps(item, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp)
+                        else item;
+                    outRev <- Cons(finalItem, @outRev);
+                    j <- i + 1
+                };
+                (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(listRev(@outRev)) }, true)
+            }
+        }
+    },
+    TmIf(c, t, e) -> {
+        let (t2, tDid) = rewriteReuseBody(rctx, t, shadowed, localJoins);
+        let (e2, eDid) = rewriteReuseBody(rctx, e, shadowed, localJoins);
+        if (tDid || eDid) {
+            let cSafe = freeTokOnOutwardJumps(c, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp);
+            let tFinal = if (tDid) t2 else prependFreeTok(t2, rctx.rrcTokName);
+            let eFinal = if (eDid) e2 else prependFreeTok(e2, rctx.rrcTokName);
+            (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(cSafe, tFinal, eFinal) }, true)
+        } else (tm, false)
+    },
+    TmMatch(s, arms) -> {
+        let anyDid = cell false;
+        let rewrittenArmsRev: Cell (List (CoreArm, Bool)) = cell Nil;
+        forEach(arms, (a: CoreArm) -> {
+            let sh2 = patBoundNames(a.caPat, shadowed);
+            let (b2, did) = rewriteReuseBody(rctx, a.caBody, sh2, localJoins);
+            if (did) anyDid <- true;
+            rewrittenArmsRev <- Cons((CoreArm { caPat: a.caPat, caGuard: a.caGuard, caBody: b2 }, did), @rewrittenArmsRev)
+        });
+        if (!@anyDid) (tm, false)
+        else {
+            let sSafe = freeTokOnOutwardJumps(s, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp);
+            let finalArms = listMap(listRev(@rewrittenArmsRev), ((a, did)) -> {
+                let gSafe = match a.caGuard {
+                    Some(g) -> Some(freeTokOnOutwardJumps(g, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp)),
+                    None -> None,
+                };
+                let bFinal = if (did) a.caBody else prependFreeTok(a.caBody, rctx.rrcTokName);
+                CoreArm { caPat: a.caPat, caGuard: gSafe, caBody: bFinal }
+            });
+            (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(sSafe, finalArms) }, true)
+        }
+    },
+    TmJoin(js, entry) -> {
+        // First try consuming in `entry` (works for both non-rec joins and pre-loop `joinrec` init).
+        // `js.jsName` is NOT in `localJoins` here so any non-consuming jump into `js` frees `tok`.
+        let (entry2, entryDid) = rewriteReuseBody(rctx, entry, shadowed, localJoins);
+        if (entryDid) {
+            (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJoin(js, entry2) }, true)
+        } else if (!js.jsIsRec && !listContainsStr(localJoins, js.jsName)) {
+            let sh2 = cell shadowed;
+            forEach(js.jsParams, (p: VarDecl) -> sh2 <- Cons(p.vname, @sh2));
+            let (jBody2, jDid) = rewriteReuseBody(rctx, js.jsBody, @sh2, localJoins);
+            if (jDid) {
+                let entrySafe = freeTokOnNonTargetExits(entry, rctx.rrcTokName, js.jsName, localJoins, rctx.rrcAllocTmp);
+                (TaggedTerm {
+                    tspan: tm.tspan,
+                    tscm: tm.tscm,
+                    tnode: TmJoin(JoinSpec {
+                        jsName: js.jsName,
+                        jsParams: js.jsParams,
+                        jsBody: jBody2,
+                        jsIsRec: false,
+                        jsContract: js.jsContract,
+                    }, entrySafe),
+                }, true)
+            } else (tm, false)
+        } else (tm, false)
+    },
+    TmJump(lbl, args) -> {
+        let (args2, did) = rewriteListFirstConsume(rctx, args, shadowed, localJoins);
+        if (did) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJump(lbl, args2) }, true)
+        else (tm, false)
+    },
+    TmApplyDir(vd, args) -> {
+        let (args2, did) = rewriteListFirstConsume(rctx, args, shadowed, localJoins);
+        if (did) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, args2) }, true)
+        else (tm, false)
+    },
+    TmApplyCls(c, args) -> {
+        let (args2, did) = rewriteListFirstConsume(rctx, args, shadowed, localJoins);
+        if (did) (TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmApplyCls(freeTokOnOutwardJumps(c, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp), args2),
+        }, true)
+        else (tm, false)
+    },
+    TmTuple(es) -> {
+        let (es2, did) = rewriteListFirstConsume(rctx, es, shadowed, localJoins);
+        if (did) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(es2) }, true)
+        else (tm, false)
+    },
+    TmBin(op, l, r) -> {
+        let isShort = match op { OpAnd -> true, OpOr -> true, _ -> false };
+        let (l2, lDid) = rewriteReuseBody(rctx, l, shadowed, localJoins);
+        if (lDid) (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, l2, r) }, true)
+        else if (!isShort) {
+            let (r2, rDid) = rewriteReuseBody(rctx, r, shadowed, localJoins);
+            if (rDid) (TaggedTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmBin(op, freeTokOnOutwardJumps(l, rctx.rrcTokName, localJoins, rctx.rrcAllocTmp), r2),
+            }, true)
+            else (tm, false)
+        } else (tm, false)
+    },
+    // Never allow a reuse token to be captured inside closures, loops, or inner resets.
+    _ -> (tm, false),
+}
+
+// ============================================================================
+// 5. Drop-Specialization Owned-Use Detector & Arm Planner Entrypoint
+// ============================================================================
+
+def listNthBorrowModeR(ms: List BorrowMode, idx: Int): BorrowMode = {
+    let cur = cell ms;
+    let i = cell 0;
+    let res = cell BmOwned;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> { done <- true },
+            Cons(m, rest) ->
+                if (@i == idx) { res <- m; done <- true }
+                else { cur <- rest; i <- @i + 1 },
+        }
+    };
+    @res
+}
+
+// Returns true iff at least one variable in `targets` is directly consumed in an `Owned`
+// position (tail return, constructor/tuple field, heap closure capture, Owned call arg,
+// or jump arg) inside `tm` — justifying Drop Specialization even without a reuse target.
+def termUsesAnyBinderOwned(
+    clsCtx: RcClassifyCtx,
+    lookupCalleeModes: (String, Int) -> List BorrowMode,
+    fnName: String,
+    targets: Map String Bool,
+    tm: TaggedTerm,
+    shadowed: List String,
+    inTail: Bool
+): Bool = {
+    let isTargetVar = (e: TaggedTerm) -> match e.tnode {
+        TmVar(v) -> !listContainsStr(shadowed, v) && mapContains(targets, v),
+        _ -> false,
+    };
+    let rec = (sub: TaggedTerm, sh: List String, tail: Bool) ->
+        termUsesAnyBinderOwned(clsCtx, lookupCalleeModes, fnName, targets, sub, sh, tail);
+    match tm.tnode {
+        TmVar(_) -> inTail && isTargetVar(tm),
+        TmTuple(es) -> any(es, e -> isTargetVar(e) || rec(e, shadowed, false)),
+        TmMakeData(_, _, fs, _, _) -> any(fs, f -> isTargetVar(f) || rec(f, shadowed, false)),
+        TmRcReuse(_, _, _, fs, _, _, _) -> any(fs, f -> isTargetVar(f) || rec(f, shadowed, false)),
+        TmMakeCls(vd, cls, cont) -> {
+            let isStack = cls.clsLocalAlloc || isConfinedLocalBinding(clsCtx, fnName, vd.vname);
+            (!isStack && any(cls.clsFvs, fv -> !listContainsStr(shadowed, fv) && mapContains(targets, fv)))
+            || rec(cont, Cons(vd.vname, shadowed), inTail)
+        },
+        TmApplyCls(c, args) ->
+            rec(c, shadowed, false) || any(args, a -> isTargetVar(a) || rec(a, shadowed, false)),
+        TmApplyDir(vd, args) -> {
+            let pModes = lookupCalleeModes(vd.vname, listLen(args));
+            let hit = cell false;
+            let idx = cell 0;
+            forEach(args, a -> {
+                let i = @idx;
+                if (!@hit) {
+                    if ((listNthBorrowModeR(pModes, i) == BmOwned && isTargetVar(a)) || rec(a, shadowed, false)) {
+                        hit <- true
+                    }
+                };
+                idx <- i + 1
+            });
+            @hit
+        },
+        TmBlock(es) -> {
+            let n = listLen(es);
+            let hit = cell false;
+            let idx = cell 0;
+            forEach(es, e -> {
+                let i = @idx;
+                if (!@hit && rec(e, shadowed, inTail && i == n - 1)) hit <- true;
+                idx <- i + 1
+            });
+            @hit
+        },
+        TmLet(vd, v, b) -> rec(v, shadowed, false) || rec(b, Cons(vd.vname, shadowed), inTail),
+        TmIf(c, t, e) -> rec(c, shadowed, false) || rec(t, shadowed, inTail) || rec(e, shadowed, inTail),
+        TmMatch(s, arms) ->
+            rec(s, shadowed, false)
+            || any(arms, (a: CoreArm) -> {
+                let sh2 = patBoundNames(a.caPat, shadowed);
+                rec(a.caBody, sh2, inTail)
+            }),
+        TmJoin(js, entry) -> {
+            let sh2 = cell shadowed;
+            forEach(js.jsParams, (p: VarDecl) -> sh2 <- Cons(p.vname, @sh2));
+            rec(entry, shadowed, inTail) || rec(js.jsBody, @sh2, inTail)
+        },
+        TmJump(_, args) -> any(args, a -> isTargetVar(a) || rec(a, shadowed, false)),
+        _ -> false,
+    }
+}
+
+pub def planArmReuse(
+    clsCtx: RcClassifyCtx,
+    lookupCalleeModes: (String, Int) -> List BorrowMode,
+    fnName: String,
+    activeRegions: List ScopeRegion,
+    scrutNm: String,
+    scrutTy: Type,
+    scrutMode: RcMode,
+    scrutOwned: Bool,
+    scrutLiveAfter: Bool,
+    scrutPinnedOuter: Bool,
+    armPat: Pattern,
+    armBody0: TaggedTerm,
+    wantOwnedRet: Bool,
+    allocTokName: () -> String
+): Option ArmReusePlan =
+    if (scrutNm == "") None
+    else match armPat {
+        PatCtor(ctorNm, subPats) -> match boxedAdtReuseBytes(clsCtx, activeRegions, scrutTy) {
+            None -> None,
+            Some(srcBytes) -> {
+                let adtName = typeHeadName(scrutTy) ?? "";
+                let typeArgs = extractTypeArgs(scrutTy);
+                match mapGet(clsCtx.rccProg.coreAdtReg, adtName) {
+                    None -> None,
+                    Some(ainfo) -> {
+                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                        let foundVi: Cell (Option VariantInfo) = cell None;
+                        forEach(ainfo.variants, (vi: VariantInfo) ->
+                            if (vi.vname == ctorNm) foundVi <- Some(vi)
+                        );
+                        match @foundVi {
+                            None -> None,
+                            Some(vi) -> {
+                                let instFts = listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub));
+                                let nFields = listLen(instFts);
+                                let isNullary = nFields == 0 || listLen(subPats) != nFields;
+                                let fieldBinders: MutArray (Option String) = arrayNew(if (nFields > 0) nFields else 1, None);
+                                let keptIdxsRev: Cell (List Int) = cell Nil;
+                                let keptBinders: Map String Bool = mapNew();
+                                let hasNestedRcPat = cell false;
+
+                                if (!isNullary) {
+                                    let curP = cell subPats;
+                                    let curT = cell instFts;
+                                    let idx = cell 0;
+                                    while (match @curP { Nil -> false, _ -> true }) {
+                                        match (@curP, @curT) {
+                                            (Cons(p, rp), Cons(ft, rt)) -> {
+                                                let i = @idx;
+                                                let fMode = rcTypeMode(clsCtx, ft);
+                                                match p {
+                                                    PatWild -> (),
+                                                    PatVar(pnm, _) -> {
+                                                        if (isConfinedLocalBinding(clsCtx, fnName, pnm)) {
+                                                            hasNestedRcPat <- true
+                                                        } else {
+                                                            arraySet(fieldBinders, i, Some(pnm));
+                                                            if (fMode != RcNone && termMentionsFreeVar(armBody0, pnm)) {
+                                                                keptIdxsRev <- Cons(i, @keptIdxsRev);
+                                                                mapInsert(keptBinders, pnm, true)
+                                                            }
+                                                        }
+                                                    },
+                                                    _ -> {
+                                                        if (fMode != RcNone) hasNestedRcPat <- true
+                                                    },
+                                                };
+                                                curP <- rp;
+                                                curT <- rt;
+                                                idx <- i + 1
+                                            },
+                                            _ -> curP <- Nil,
+                                        }
+                                    }
+                                };
+
+                                let scrutLiveInArm = scrutLiveAfter || termMentionsFreeVar(armBody0, scrutNm);
+                                let canReset = rcCanResetScrutinee(
+                                    scrutMode, scrutOwned, scrutLiveInArm, scrutPinnedOuter,
+                                    isNullary, @hasNestedRcPat
+                                );
+                                if (!canReset) None
+                                else {
+                                    let tokNm = allocTokName();
+                                    let rctx = ReuseRewriteCtx {
+                                        rrcCls: clsCtx,
+                                        rrcFnName: fnName,
+                                        rrcRegions: activeRegions,
+                                        rrcSrcTy: scrutTy,
+                                        rrcSrcTag: vi.tag,
+                                        rrcSrcBytes: srcBytes,
+                                        rrcTokName: tokNm,
+                                        rrcAllocTmp: allocTokName,
+                                        rrcFieldBinders: fieldBinders,
+                                        rrcFieldCount: nFields,
+                                    };
+                                    let (rewritten, hasReuse) = rewriteReuseBody(rctx, armBody0, Nil, Nil);
+                                    let hasOwnedKeptRc =
+                                        if (hasReuse) false
+                                        else match @keptIdxsRev {
+                                            Nil -> false,
+                                            _ -> termUsesAnyBinderOwned(clsCtx, lookupCalleeModes, fnName, keptBinders, armBody0, Nil, wantOwnedRet),
+                                        };
+                                    if (!rcShouldSpecializeDrop(canReset, hasReuse, hasOwnedKeptRc)) None
+                                    else {
+                                        let finalBody =
+                                            if (hasReuse) rewritten
+                                            else prependFreeTok(armBody0, tokNm);
+                                        Some(ArmReusePlan {
+                                            arpTokName: tokNm,
+                                            arpSrcTag: vi.tag,
+                                            arpSrcMode: scrutMode,
+                                            arpKeptFieldIdxs: listRev(@keptIdxsRev),
+                                            arpKeptOwnedBinders: keptBinders,
+                                            arpRewrittenBody: finalBody,
+                                        })
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        },
+        _ -> None,
+    }
+
+// ============================================================================
+// 6. Transitive Reuse-Mutated Parameter Analysis (LLVM Attribute Soundness)
+// ============================================================================
+
+def termHasDirectReuseOrClosureCall(tm: TaggedTerm): Bool = match tm.tnode {
+    TmRcReset(_, _, _, _, _, _) -> true,
+    TmRcReuse(_, _, _, _, _, _, _) -> true,
+    TmApplyCls(_, _) -> true,
+    _ -> anyChild(tm, termHasDirectReuseOrClosureCall),
+}
+
+def collectDirectCalleeNames(tm: TaggedTerm, out: Cell (List String)): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> out <- Cons(vd.vname, @out),
+        _ -> (),
+    };
+    let rec = (sub: TaggedTerm) -> collectDirectCalleeNames(sub, out);
+    match tm.tnode {
+        TmLit(_) -> (),
+        TmVar(_) -> (),
+        TmGlobalVar(_) -> (),
+        TmTuple(es) -> forEach(es, rec),
+        TmBlock(es) -> forEach(es, rec),
+        TmMakeCls(_, _, b) -> rec(b),
+        TmApplyCls(c, args) -> { rec(c); forEach(args, rec) },
+        TmApplyDir(_, args) -> forEach(args, rec),
+        TmBin(_, l, r) -> { rec(l); rec(r) },
+        TmUn(_, e) -> rec(e),
+        TmGetTag(e) -> rec(e),
+        TmLet(_, v, b) -> { rec(v); rec(b) },
+        TmIf(c, t, e) -> { rec(c); rec(t); rec(e) },
+        TmWhile(c, b) -> { rec(c); rec(b) },
+        TmJoin(js, e) -> { rec(js.jsBody); rec(e) },
+        TmJump(_, args) -> forEach(args, rec),
+        TmMatch(s, arms) -> {
+            rec(s);
+            forEach(arms, (a: CoreArm) -> {
+                forEach(a.caGuard, rec);
+                rec(a.caBody)
+            })
+        },
+        TmMakeData(_, _, fs, _, _) -> forEach(fs, rec),
+        TmRcDup(e, _) -> rec(e),
+        TmRcDrop(e, _) -> rec(e),
+        TmRcReset(_, s, _, _, _, b) -> { rec(s); rec(b) },
+        TmRcReuse(_, _, _, fs, _, _, _) -> forEach(fs, rec),
+    }
+}
+
+// Computes the set of `"<fnName>\n<paramIdx>"` keys whose `Owned` parameters may be
+// mutated in-place or returned by Perceus Reuse (directly or transitively), delegating
+// to the verified kernel `rcParamMutatedByReuse` (`core.rc.reuse_kernel`).
+pub def computeReuseMutatedParams(
+    fns: Map String FunDef,
+    fnParamModes: Map String (List BorrowMode),
+    conservativeUnknownCallees: Bool
+): Map String Bool = {
+    let entries = vecToList(mapEntries(fns));
+    let canMutate: Map String Bool = mapWithCapacity(128);
+    let calleesMap: Map String (List String) = mapWithCapacity(128);
+    forEach(entries, ((fnm, fd)) -> {
+        if (conservativeUnknownCallees || termHasDirectReuseOrClosureCall(fd.fnBody)) {
+            mapInsert(canMutate, fnm, true)
+        };
+        let cs: Cell (List String) = cell Nil;
+        collectDirectCalleeNames(fd.fnBody, cs);
+        mapInsert(calleesMap, fnm, @cs)
+    });
+
+    if (!conservativeUnknownCallees) {
+        let changed = cell true;
+        while (@changed) {
+            changed <- false;
+            forEach(entries, ((fnm, _)) ->
+                if (!mapContains(canMutate, fnm)) {
+                    let cs = mapGet(calleesMap, fnm) ?? Nil;
+                    if (any(cs, callee -> mapContains(canMutate, callee))) {
+                        mapInsert(canMutate, fnm, true);
+                        changed <- true
+                    }
+                }
+            )
+        }
+    };
+
+    let mutatedParams: Map String Bool = mapWithCapacity(128);
+    forEach(entries, ((fnm, _)) -> {
+        let fnMut = mapContains(canMutate, fnm);
+        let modes = mapGet(fnParamModes, fnm) ?? Nil;
+        let idx = cell 0;
+        forEach(modes, (bm: BorrowMode) -> {
+            let i = @idx;
+            if (rcParamMutatedByReuse(bm == BmOwned, fnMut)) {
+                mapInsert(mutatedParams, fnm + "\n" + intToStr(i), true)
+            };
+            idx <- i + 1
+        })
+    });
+    mutatedParams
+}
+
+def isConservativeRcHeaderMutatingCallee(externs: Map String ExternDef, name: String): Bool =
+    mapContains(externs, name)
+    || strStartsWith(name, "__conc")
+    || strStartsWith(name, "$gs$__conc")
+    || strStartsWith(name, "__eff")
+    || strStartsWith(name, "$gs$__eff")
+    || strStartsWith(name, "rc_")
+    || strStartsWith(name, "$rc_free")
+    || name == "gcPin"
+    || name == "$gs$gcPin"
+    || name == "gcUnpin"
+    || name == "$gs$gcUnpin"
+
+def mergeParamIdxs(a: List Int, b: List Int): List Int = {
+    let acc = cell a;
+    forEach(b, (x: Int) ->
+        if (!any(@acc, y -> y == x)) acc <- Cons(x, @acc)
+    );
+    @acc
+}
+
+// Per-parameter RC-header write analysis (`[ptr - 8]` via `TmRcDup`/`TmRcDrop`/`TmRcReset`):
+// tracks exact parameter flow through aliases, pattern projections, join points, and direct
+// calls so LLVM withholds `readonly`/`noalias` ONLY on parameters whose RC header may actually
+// be mutated (preserving `readonly`/`noalias` on pure borrowed readers like `strLen(a + b)`
+// and `ImmArray` SIMD kernels, and preserving `nocapture` on non-escaping borrowed params).
+pub def computeRcHeaderMutatedParams(
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    fnParamModes: Map String (List BorrowMode),
+    conservativeUnknownCallees: Bool
+): Map String Bool = {
+    let entries = vecToList(mapEntries(fns));
+    let rawMut: Map String Bool = mapWithCapacity(256);
+    // Reverse call-flow edges: `"callee\nargIdx"` -> list of `"caller\nparamIdx"`.
+    let revEdges: Map String (List String) = mapWithCapacity(256);
+
+    let addEdge = (calleeKey: String, callerKey: String) -> {
+        let cur = mapGet(revEdges, calleeKey) ?? Nil;
+        if (!any(cur, k -> k == callerKey)) {
+            mapInsert(revEdges, calleeKey, Cons(callerKey, cur))
+        }
+    };
+
+    forEach(entries, ((fnm, fd)) -> {
+        let env: Map String (List Int) = mapNew();
+        let pi = cell 0;
+        forEach(fd.fnParams, (p: VarDecl) -> {
+            mapInsert(env, p.vname, [@pi]);
+            pi <- @pi + 1
+        });
+        let collectTaint = (t: TaggedTerm, curEnv: Map String (List Int)) -> {
+            let out: Cell (List Int) = cell Nil;
+            let walkT = (sub: TaggedTerm) -> match sub.tnode {
+                TmVar(vn) -> forEach(mapGet(curEnv, vn), ps -> out <- mergeParamIdxs(@out, ps)),
+                TmLit(_) -> (),
+                TmGlobalVar(_) -> (),
+                TmBin(_, _, _) -> (),
+                TmUn(_, _) -> (),
+                TmGetTag(_) -> (),
+                TmTuple(es) -> forEach(es, walkT),
+                TmBlock(es) -> forEach(es, walkT),
+                TmMakeCls(_, _, b) -> walkT(b),
+                TmApplyCls(c, args) -> { walkT(c); forEach(args, walkT) },
+                TmApplyDir(vd, args) ->
+                    if (mapContains(fns, vd.vname) || isConservativeRcHeaderMutatingCallee(externs, vd.vname))
+                        forEach(args, walkT),
+                TmLet(_, v, b) -> { walkT(v); walkT(b) },
+                TmIf(_, t1, e1) -> { walkT(t1); walkT(e1) },
+                TmWhile(_, _) -> (),
+                TmJoin(js, e) -> { walkT(js.jsBody); walkT(e) },
+                TmJump(_, args) -> forEach(args, walkT),
+                TmMatch(s, arms) -> {
+                    walkT(s);
+                    forEach(arms, (a: CoreArm) -> walkT(a.caBody))
+                },
+                TmMakeData(_, _, fs, _, _) -> forEach(fs, walkT),
+                TmRcDup(e, _) -> walkT(e),
+                TmRcDrop(e, _) -> walkT(e),
+                TmRcReset(_, s, _, _, _, b) -> { walkT(s); walkT(b) },
+                TmRcReuse(_, _, _, fs, _, _, _) -> forEach(fs, walkT),
+            };
+            walkT(t);
+            @out
+        };
+        let markMut = (ps: List Int) ->
+            forEach(ps, (idx: Int) -> mapInsert(rawMut, fnm + "\n" + intToStr(idx), true));
+        let scan = (t: TaggedTerm, curEnv: Map String (List Int)) -> match t.tnode {
+            TmLit(_) -> (),
+            TmVar(_) -> (),
+            TmGlobalVar(_) -> (),
+            TmRcDup(e, _) -> {
+                markMut(collectTaint(e, curEnv));
+                scan(e, curEnv)
+            },
+            TmRcDrop(e, _) -> {
+                markMut(collectTaint(e, curEnv));
+                scan(e, curEnv)
+            },
+            TmRcReset(tok, s, _, _, _, b) -> {
+                let sPs = collectTaint(s, curEnv);
+                markMut(sPs);
+                scan(s, curEnv);
+                let prev = mapGet(curEnv, tok);
+                mapInsert(curEnv, tok, sPs);
+                scan(b, curEnv);
+                match prev { Some(v) -> mapInsert(curEnv, tok, v), None -> { let _ = mapRemove(curEnv, tok); () } }
+            },
+            TmRcReuse(tok, _, _, fs, _, _, _) -> {
+                forEach(mapGet(curEnv, tok), ps -> markMut(ps));
+                forEach(fs, f -> scan(f, curEnv))
+            },
+            TmApplyCls(c, args) -> {
+                scan(c, curEnv);
+                forEach(args, a -> {
+                    markMut(collectTaint(a, curEnv));
+                    scan(a, curEnv)
+                })
+            },
+            TmApplyDir(vd, args) -> {
+                let cn = vd.vname;
+                let knownFn = mapContains(fns, cn);
+                let mutBuiltin = isConservativeRcHeaderMutatingCallee(externs, cn);
+                let ai = cell 0;
+                forEach(args, a -> {
+                    let k = @ai;
+                    let aPs = collectTaint(a, curEnv);
+                    if (knownFn) {
+                        let calleeKey = cn + "\n" + intToStr(k);
+                        forEach(aPs, (pIdx: Int) -> addEdge(calleeKey, fnm + "\n" + intToStr(pIdx)))
+                    } else if (mutBuiltin) {
+                        markMut(aPs)
+                    };
+                    scan(a, curEnv);
+                    ai <- k + 1
+                })
+            },
+            TmLet(vd, v, b) -> {
+                scan(v, curEnv);
+                let vPs = collectTaint(v, curEnv);
+                let prev = mapGet(curEnv, vd.vname);
+                if (match vPs { Nil -> false, _ -> true }) mapInsert(curEnv, vd.vname, vPs)
+                else { let _ = mapRemove(curEnv, vd.vname); () };
+                scan(b, curEnv);
+                match prev { Some(pv) -> mapInsert(curEnv, vd.vname, pv), None -> { let _ = mapRemove(curEnv, vd.vname); () } }
+            },
+            TmMakeCls(vd, cls, cont) -> {
+                // Non-stack closure captures dup/drop FVs; conservatively mark captured params.
+                if (!cls.clsLocalAlloc) {
+                    forEach(cls.clsFvs, fv -> forEach(mapGet(curEnv, fv), ps -> markMut(ps)))
+                };
+                let prev = mapGet(curEnv, vd.vname);
+                let _ = mapRemove(curEnv, vd.vname);
+                scan(cont, curEnv);
+                match prev { Some(pv) -> mapInsert(curEnv, vd.vname, pv), None -> () }
+            },
+            TmMatch(s, arms) -> {
+                scan(s, curEnv);
+                let sPs = collectTaint(s, curEnv);
+                forEach(arms, (a: CoreArm) -> {
+                    let pvs = patBoundNames(a.caPat, Nil);
+                    let savedRev: Cell (List (String, Option (List Int))) = cell Nil;
+                    forEach(pvs, pv -> {
+                        savedRev <- Cons((pv, mapGet(curEnv, pv)), @savedRev);
+                        if (match sPs { Nil -> false, _ -> true }) mapInsert(curEnv, pv, sPs)
+                        else { let _ = mapRemove(curEnv, pv); () }
+                    });
+                    forEach(a.caGuard, g -> scan(g, curEnv));
+                    scan(a.caBody, curEnv);
+                    forEach(@savedRev, ((pv, oldOpt)) -> match oldOpt {
+                        Some(ov) -> mapInsert(curEnv, pv, ov),
+                        None -> { let _ = mapRemove(curEnv, pv); () },
+                    })
+                })
+            },
+            TmJoin(js, entry) -> {
+                // Collect jump arg taints for this join's params conservatively from entry & body.
+                let jpTaint: Map String (List Int) = mapNew();
+                let collectJumps = (sub: TaggedTerm) -> {
+                    match sub.tnode {
+                        TmJump(lbl, jargs) if (lbl == js.jsName) -> {
+                            let ji = cell 0;
+                            let curP = cell js.jsParams;
+                            forEach(jargs, ja -> {
+                                match @curP {
+                                    Cons(jp, rp) -> {
+                                        let existing = mapGet(jpTaint, jp.vname) ?? Nil;
+                                        mapInsert(jpTaint, jp.vname, mergeParamIdxs(existing, collectTaint(ja, curEnv)));
+                                        curP <- rp
+                                    },
+                                    Nil -> (),
+                                };
+                                ji <- @ji + 1
+                            })
+                        },
+                        _ -> (),
+                    };
+                    match sub.tnode {
+                        TmLit(_) -> (),
+                        TmVar(_) -> (),
+                        TmGlobalVar(_) -> (),
+                        TmTuple(es) -> forEach(es, collectJumps),
+                        TmBlock(es) -> forEach(es, collectJumps),
+                        TmMakeCls(_, _, b) -> collectJumps(b),
+                        TmApplyCls(c, args) -> { collectJumps(c); forEach(args, collectJumps) },
+                        TmApplyDir(_, args) -> forEach(args, collectJumps),
+                        TmBin(_, l, r) -> { collectJumps(l); collectJumps(r) },
+                        TmUn(_, e) -> collectJumps(e),
+                        TmGetTag(e) -> collectJumps(e),
+                        TmLet(_, v, b) -> { collectJumps(v); collectJumps(b) },
+                        TmIf(c, t1, e1) -> { collectJumps(c); collectJumps(t1); collectJumps(e1) },
+                        TmWhile(c, b) -> { collectJumps(c); collectJumps(b) },
+                        TmJoin(js2, e2) -> { collectJumps(e2); if (js2.jsName != js.jsName) collectJumps(js2.jsBody) },
+                        TmJump(_, args) -> forEach(args, collectJumps),
+                        TmMatch(s, arms) -> {
+                            collectJumps(s);
+                            forEach(arms, (a: CoreArm) -> { forEach(a.caGuard, collectJumps); collectJumps(a.caBody) })
+                        },
+                        TmMakeData(_, _, fs, _, _) -> forEach(fs, collectJumps),
+                        TmRcDup(e, _) -> collectJumps(e),
+                        TmRcDrop(e, _) -> collectJumps(e),
+                        TmRcReset(_, s, _, _, _, b) -> { collectJumps(s); collectJumps(b) },
+                        TmRcReuse(_, _, _, fs, _, _, _) -> forEach(fs, collectJumps),
+                    }
+                };
+                collectJumps(entry);
+                collectJumps(js.jsBody);
+                scan(entry, curEnv);
+                let savedRev: Cell (List (String, Option (List Int))) = cell Nil;
+                forEach(js.jsParams, (jp: VarDecl) -> {
+                    savedRev <- Cons((jp.vname, mapGet(curEnv, jp.vname)), @savedRev);
+                    let jt = mapGet(jpTaint, jp.vname) ?? Nil;
+                    if (match jt { Nil -> false, _ -> true }) mapInsert(curEnv, jp.vname, jt)
+                    else { let _ = mapRemove(curEnv, jp.vname); () }
+                });
+                scan(js.jsBody, curEnv);
+                forEach(@savedRev, ((pv, oldOpt)) -> match oldOpt {
+                    Some(ov) -> mapInsert(curEnv, pv, ov),
+                    None -> { let _ = mapRemove(curEnv, pv); () },
+                })
+            },
+            TmTuple(es) -> forEach(es, e -> scan(e, curEnv)),
+            TmBlock(es) -> forEach(es, e -> scan(e, curEnv)),
+            TmBin(_, l, r) -> { scan(l, curEnv); scan(r, curEnv) },
+            TmUn(_, e) -> scan(e, curEnv),
+            TmGetTag(e) -> scan(e, curEnv),
+            TmIf(c, t1, e1) -> { scan(c, curEnv); scan(t1, curEnv); scan(e1, curEnv) },
+            TmWhile(c, b) -> { scan(c, curEnv); scan(b, curEnv) },
+            TmJump(_, args) -> forEach(args, a -> scan(a, curEnv)),
+            TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> scan(f, curEnv)),
+        };
+        if (conservativeUnknownCallees) {
+            let modes = mapGet(fnParamModes, fnm) ?? Nil;
+            let k = cell 0;
+            forEach(modes, (bm: BorrowMode) -> {
+                if (bm != BmNone) mapInsert(rawMut, fnm + "\n" + intToStr(@k), true);
+                k <- @k + 1
+            })
+        } else {
+            scan(fd.fnBody, env)
+        }
+    });
+
+    // Propagate backwards along call-flow edges via BFS worklist in O(V + E).
+    let work: Cell (List String) = cell Nil;
+    forEach(vecToList(mapEntries(rawMut)), ((k, _)) -> work <- Cons(k, @work));
+    while (match @work { Nil -> false, _ -> true }) {
+        match @work {
+            Cons(k, rest) -> {
+                work <- rest;
+                forEach(mapGet(revEdges, k) ?? Nil, (callerKey: String) ->
+                    if (!mapContains(rawMut, callerKey)) {
+                        mapInsert(rawMut, callerKey, true);
+                        work <- Cons(callerKey, @work)
+                    }
+                )
+            },
+            Nil -> (),
+        }
+    };
+
+    // Gate final emission through the verified `rcParamMutatedByRcOp` kernel.
+    let out: Map String Bool = mapWithCapacity(256);
+    forEach(entries, ((fnm, _)) -> {
+        let modes = mapGet(fnParamModes, fnm) ?? Nil;
+        let idx = cell 0;
+        forEach(modes, (bm: BorrowMode) -> {
+            let i = @idx;
+            let key = fnm + "\n" + intToStr(i);
+            if (rcParamMutatedByRcOp(bm != BmNone, mapContains(rawMut, key))) {
+                mapInsert(out, key, true)
+            };
+            idx <- i + 1
+        })
+    });
+    out
+}
