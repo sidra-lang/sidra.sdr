@@ -5370,6 +5370,7 @@ def main() -> int:
             pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
             pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
             pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
+            pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
@@ -7619,6 +7620,53 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
         assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["floatKeyFailClosed"]), d_munm
         assert any(o["verdict"] == "refuted" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
         assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+
+        # ------------------------------------------------------------------
+        # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
+        # ------------------------------------------------------------------
+        inv_proj = tmp / "p3_inv_col"
+        (inv_proj / "src").mkdir(parents=True)
+        (inv_proj / "sidra.toml").write_text('[package]\nname = "p3_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (inv_proj / "src" / "pos.sdr").write_text(
+            "use std.vec.{Vec, vecPush, vecSet}\n"
+            "use std.map.{Map, mapInsert}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def mkPos(x: Int): Pos\n"
+            "    requires x > 0\n"
+            "= Pos { v: x }\n"
+            "pub def getVal(p: Pos): Int = p.v\n"
+            "pub def pushGood(vs: Vec Pos): Void = vecPush(vs, Pos { v: 5 })\n"
+            "pub def pushBad(vs: Vec Pos): Void = vecPush(vs, Pos { v: -1 })\n"
+            "pub def insertBad(ms: Map Int Pos): Void = mapInsert(ms, 1, Pos { v: 0 })\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (inv_proj / "src" / "main.sdr").write_text(
+            "use std.vec.{Vec, vecAt, vecGet, vecPop}\n"
+            "use std.map.{Map, mapGet}\n"
+            "use std.option.{Some, None}\n"
+            "use pos.{Pos, getVal}\n"
+            "verified def readVecAt(vs: Vec Pos): Int\n"
+            "    requires std.vec.vecLen(vs) > 0\n"
+            "    ensures r -> r > 0\n"
+            "= getVal(vecAt(vs, 0))\n"
+            "verified def readMapGet(ms: Map Int Pos, k: Int): Int\n"
+            "    ensures r -> r > 0\n"
+            "= match mapGet(ms, k) { Some(p) -> getVal(p), None -> 1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inv = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=inv_proj)
+        assert r_inv.returncode == 1, r_inv.stdout
+        d_inv = json.loads(r_inv.stdout)
+        v_inv = {s["fn"]: s["verdict"] for s in d_inv["fn_summaries"]}
+        assert v_inv.get("pos.pushGood") == "proved", v_inv
+        assert v_inv.get("pos.pushBad") == "refuted", v_inv
+        assert v_inv.get("pos.insertBad") == "refuted", v_inv
+        assert v_inv.get("readVecAt") == "proved", v_inv
+        assert v_inv.get("readMapGet") == "proved", v_inv
 
         # ------------------------------------------------------------------
         # 4. User-defined shadowing & unmodeled op fail-closed havoc

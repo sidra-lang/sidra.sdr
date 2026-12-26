@@ -38821,6 +38821,8 @@ with tempfile.TemporaryDirectory() as td:
         "multi_k": ("effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), multi k -> resumeWith(k, 1) }\n", "multi-shot"),
         "reify_main": ("def main(): Option Int = reify { let x = Some(1)?; x }\n", "'reify { ... }' has been removed"),
         "reify_script_shadow": ('def reify: Option Void = None\ndef f(): Option Void = reify { printLn("body") }\nprintLn(match f() { Some(_) -> "some", None -> "none" })\n', "'reify { ... }' has been removed"),
+        "reify_newline_script_shadow": ('def reify: Option Void = None\ndef f(): Option Void = reify\n{ printLn("body") }\nprintLn(match f() { Some(_) -> "some", None -> "none" })\n', "'reify { ... }' has been removed"),
+        "reify_match_scrut_block": ('def main(): Int = match reify { printLn("x"); Some(1) } { Some(v) -> v, None -> 0 }\n', "'reify { ... }' has been removed"),
         "exhaustive_main": ("data C { A, B }\ndef f(c: C): Int = exhaustive match c { A -> 1, B -> 2 }\ndef main(): Int = f(A)\n", "'exhaustive match' has been removed"),
         "exhaustive_script_shadow": ('def exhaustive: Void = ()\ndef f(): Void = exhaustive match true { true -> printLn("body"), false -> () }\nprintLn("start")\nf()\n', "'exhaustive match' has been removed"),
         "default_non_exhaustive": ("data C { A, B }\ndef f(c: C): Int = match c { A -> 1 }\ndef main(): Int = f(A)\n", "Non-exhaustive"),
@@ -38874,17 +38876,49 @@ with tempfile.TemporaryDirectory() as td:
         encoding="utf-8",
     )
     assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(sh_src)], capture_output=True, text=True).returncode == 0
+    # R2 P1-2: Disjoint patterns must NOT contaminate one another regardless of arm order
+    for dname, dsrc, exp in [
+        ("disjoint_bool_orig", 'use std.str.intToStr\neffect Ask { def ask(b: Bool): Int }\ndef main(): Void = printLn(intToStr(match Ask.ask(false) + 10 { effect Ask.ask(true) if (resume(1) == 0) -> 0, effect Ask.ask(true) -> 42, effect Ask.ask(false) -> resume(2) }))\n', "12"),
+        ("disjoint_bool_swap", 'use std.str.intToStr\neffect Ask { def ask(b: Bool): Int }\ndef main(): Void = printLn(intToStr(match Ask.ask(false) + 10 { effect Ask.ask(false) -> resume(2), effect Ask.ask(true) if (resume(1) == 0) -> 0, effect Ask.ask(true) -> 42 }))\n', "12"),
+        ("disjoint_ctor", 'use std.str.intToStr\neffect Ask { def ask(o: Option Int): Int }\ndef main(): Void = printLn(intToStr(match Ask.ask(None) + 10 { effect Ask.ask(Some(_)) if (resume(1) == 0) -> 0, effect Ask.ask(Some(_)) -> 42, effect Ask.ask(None) -> resume(2) }))\n', "12"),
+        ("disjoint_2arg_bu0", 'use std.str.intToStr\neffect Op { def op(a: Bool, b: Bool): Int }\ndef main(): Void = printLn(intToStr(match Op.op(false, true) + 10 { effect Op.op(true, _) if (resume(1) == 0) -> 0, effect Op.op(false, _) if (resume(2) == 0) -> 1, effect Op.op(_, true) -> 99, effect Op.op(_, false) -> 88 }))\n', "99"),
+    ]:
+        dp = p / f"{dname}.sdr"
+        dp.write_text(dsrc, encoding="utf-8")
+        assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(dp)], capture_output=True, text=True).returncode == 0, dname
+        rev = subprocess.run([sidra, "eval", "--no-project", "--no-cache", "-"], input=dsrc, capture_output=True, text=True)
+        assert rev.returncode == 0 and rev.stdout.strip() == exp, (dname, rev.returncode, rev.stdout, rev.stderr)
+        rnb = subprocess.run([sidra, "build", "--no-project", "--no-cache", "--runtime", rt, "-o", str(exe), str(dp)], capture_output=True, text=True)
+        assert rnb.returncode == 0, (dname, rnb.stderr)
+        assert subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip() == exp, dname
+    # Overlapping patterns with prior resume-in-guard MUST still be rejected
+    for ovname, ovsrc in [
+        ("overlap_ctor", 'effect Ask { def ask(o: Option Int): Int }\ndef main(): Int = match Ask.ask(Some(1)) { effect Ask.ask(Some(_)) if (resume(1) == 0) -> 0, effect Ask.ask(Some(1)) -> resume(2), effect Ask.ask(Some(_)) -> 4, effect Ask.ask(None) -> 3 }\n'),
+        ("overlap_2arg_guards", 'effect Op { def op(a: Bool, b: Bool): Int }\ndef main(): Int = match Op.op(true, true) { effect Op.op(true, _) if (resume(1) == 0) -> 0, effect Op.op(_, true) if (resume(2) == 0) -> 1, effect Op.op(_, _) -> 2 }\n'),
+    ]:
+        op_p = p / f"{ovname}.sdr"
+        op_p.write_text(ovsrc, encoding="utf-8")
+        rov = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(op_p)], capture_output=True, text=True)
+        assert rov.returncode != 0 and "multi-shot" in (rov.stdout + rov.stderr), (ovname, rov.returncode, rov.stdout + rov.stderr)
 
-    # E. P1-3: Deferred `?` in `let f = y -> y?; f(x)` for Result/Fail & Option/Missing (unannotated & annotated)
+    # E. P1-3 + R2 P1-1: Deferred `?` with annotation invariance (local container beats enclosing effect)
     p13_src = p / "p13_defer_try.sdr"
     p13_src.write_text(
         'use std.eff.{Fail, runFail, Missing, runMissing}\n'
+        'use std.str.intToStr\n'
         'def rUnann(x: Result Int String): Int / Fail String = { let f = y -> y?; f(x) }\n'
         'def rAnnot(x: Result Int String): Int / Fail String = { let f = (y: Result Int String) -> y?; f(x) }\n'
+        'def rLocalUnann(x: Result Int String): Int / Fail String = { let f = y -> { let n = y?; Ok(n + 1) }; match f(x) { Ok(n) -> n, Err(_) -> 17 } }\n'
+        'def rLocalAnnot(x: Result Int String): Int / Fail String = { let f = (y: Result Int String) -> { let n = y?; Ok(n + 1) }; match f(x) { Ok(n) -> n, Err(_) -> 17 } }\n'
+        'def rScalarAnnot(x: Result Int String): Int / Fail String = { let f = (y: Result Int String) -> { let _ = y?; 42 }; f(x) }\n'
+        'def rScalarUnann(x: Result Int String): Int / Fail String = { let f = y -> { let _ = y?; 42 }; f(x) }\n'
         'def oUnann(x: Option Int): Int / Missing = { let f = y -> y?; f(x) }\n'
         'def oAnnot(x: Option Int): Int / Missing = { let f = (y: Option Int) -> y?; f(x) }\n'
+        'def oLocalUnann(x: Option Int): Int / Missing = { let f = y -> { let n = y?; Some(n + 1) }; match f(x) { Some(n) -> n, None -> 17 } }\n'
+        'def oLocalAnnot(x: Option Int): Int / Missing = { let f = (y: Option Int) -> { let n = y?; Some(n + 1) }; match f(x) { Some(n) -> n, None -> 17 } }\n'
         'def bothRes(x: Result Int String): Int / {Fail String, Missing} = { let f = y -> y?; f(x) }\n'
         'def bothOpt(x: Option Int): Int / {Fail String, Missing} = { let f = y -> y?; f(x) }\n'
+        'def bothOpp(x: Result Int String): Int / {Fail String, Missing} = { let f = (y: Result Int String) -> { let _ = y?; Some(1) }; match f(x) { Some(n) -> n, None -> 17 } }\n'
         'def main(): Void = {\n'
         '    let s1 = match runFail(() -> rUnann(Err("caught"))) { Ok(_) -> "bad", Err(e) -> e };\n'
         '    let s2 = match runFail(() -> rAnnot(Err("a"))) { Ok(_) -> "bad", Err(e) -> e };\n'
@@ -38892,16 +38926,24 @@ with tempfile.TemporaryDirectory() as td:
         '    let s4 = match runMissing(() -> oAnnot(None)) { Some(_) -> "bad", None -> "m" };\n'
         '    let s5 = match runFail(() -> runMissing(() -> bothRes(Err("br")))) { Ok(_) -> "bad", Err(e) -> e };\n'
         '    let s6 = match runFail(() -> runMissing(() -> bothOpt(None))) { Ok(Some(_)) -> "bad", Ok(None) -> "bo", Err(_) -> "e" };\n'
-        '    printLn(s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + s5 + "|" + s6)\n'
+        '    let s7 = match runFail(() -> rLocalUnann(Err("outer"))) { Ok(n) -> "in:" + intToStr(n), Err(e) -> e };\n'
+        '    let s8 = match runFail(() -> rLocalAnnot(Err("outer"))) { Ok(n) -> "in:" + intToStr(n), Err(e) -> e };\n'
+        '    let s9 = match runFail(() -> rScalarAnnot(Err("sa"))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    let s10 = match runFail(() -> rScalarUnann(Err("su"))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    let s11 = match runMissing(() -> oLocalUnann(None)) { Some(n) -> "in:" + intToStr(n), None -> "outer" };\n'
+        '    let s12 = match runMissing(() -> oLocalAnnot(None)) { Some(n) -> "in:" + intToStr(n), None -> "outer" };\n'
+        '    let s13 = match runFail(() -> runMissing(() -> bothOpp(Err("opp")))) { Ok(_) -> "bad", Err(e) -> e };\n'
+        '    printLn(s1 + "|" + s2 + "|" + s3 + "|" + s4 + "|" + s5 + "|" + s6 + "|" + s7 + "|" + s8 + "|" + s9 + "|" + s10 + "|" + s11 + "|" + s12 + "|" + s13)\n'
         '}\n',
         encoding="utf-8",
     )
     assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(p13_src)], capture_output=True, text=True).returncode == 0
+    exp13 = "caught|a|miss|m|br|bo|in:17|in:17|sa|su|in:17|in:17|opp"
     r_ev = subprocess.run([sidra, "eval", "--no-project", "--no-cache", "-"], input=p13_src.read_text(encoding="utf-8"), capture_output=True, text=True)
-    assert r_ev.returncode == 0 and r_ev.stdout.strip() == "caught|a|miss|m|br|bo", (r_ev.returncode, r_ev.stdout, r_ev.stderr)
+    assert r_ev.returncode == 0 and r_ev.stdout.strip() == exp13, (r_ev.returncode, r_ev.stdout, r_ev.stderr)
     r_nb = subprocess.run([sidra, "build", "--no-project", "--no-cache", "--runtime", rt, "-o", str(exe), str(p13_src)], capture_output=True, text=True)
     assert r_nb.returncode == 0, r_nb.stderr
-    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip() == "caught|a|miss|m|br|bo"
+    assert subprocess.run([str(exe)], capture_output=True, text=True).stdout.strip() == exp13
     # No-effect negative: `let f = y -> y?; f(1)` must still be rejected
     p13_neg = p / "p13_neg.sdr"
     p13_neg.write_text("def bad(): Int = { let f = y -> y?; f(1) }\ndef main(): Int = bad()\n", encoding="utf-8")
