@@ -1,0 +1,201 @@
+// Unbounded inductive protocol proof for lock-free 2-level generation-tagged `RcHandle`
+// pin / deref / unpin + thread-local handle slot cache (`runtime/src/rc_aux.sdr`):
+//   sidra verify --protocol --induction --src-root . verify/rc_handle_protocol.sdr
+//
+// Directly executes the production pure kernels in `runtime/src/rc_types/kernel.sdr`
+// (`rcHandleStatePack`, `rcHandleIsLiveForGen`, `rcHandleNextGen`) and proves unboundedly:
+//   1. Slot ownership partition: each slot is in EXACTLY ONE state (`live`, `inTlsCache`, `inGlobalFree`).
+//   2. Live deref soundness: an active handle always passes `rcHandleIsLiveForGen`.
+//   3. Zero UAF & zero ABA on reuse: an unpinned stale handle ALWAYS fails `rcHandleIsLiveForGen`,
+//      both immediately after `unpin` AND after the slot is reused for a new pin (`nextGen != staleGen`).
+//   4. Deterministic double-free detection: second `unpin` on a stale generation ALWAYS fails the
+//      atomic `gen_state` CAS (`!rcHandleIsLiveForGen`).
+//   5. Exact pinned-count conservation (`pinnedCount == (if slotLive 1 else 0)`).
+
+use runtime.src.rc_types.kernel.{
+    rcHandleStatePack, rcHandleIsLiveForGen, rcHandleNextGen
+}
+
+data RcHandleProtoState {
+    slotGen: Int,
+    slotState: Int,
+    slotLive: Bool,
+    inTlsCache: Bool,
+    inGlobalFree: Bool,
+    liveHandleGen: Int,
+    staleExists: Bool,
+    staleHandleGen: Int,
+    pinnedCount: Int,
+    noUaf: Bool,
+    noDoubleFree: Bool,
+}
+
+def protocolInit(): RcHandleProtoState = RcHandleProtoState {
+    slotGen: 1,
+    slotState: rcHandleStatePack(1, false),
+    slotLive: false,
+    inTlsCache: false,
+    inGlobalFree: true,
+    liveHandleGen: 0,
+    staleExists: false,
+    staleHandleGen: 0,
+    pinnedCount: 0,
+    noUaf: true,
+    noDoubleFree: true,
+}
+
+// Thread refills its TLS cache from global free list.
+def protocolStep_refillTlsFromGlobal(s: RcHandleProtoState): RcHandleProtoState
+    requires s.inGlobalFree && !s.slotLive && !s.inTlsCache
+= RcHandleProtoState {
+    slotGen: s.slotGen,
+    slotState: s.slotState,
+    slotLive: false,
+    inTlsCache: true,
+    inGlobalFree: false,
+    liveHandleGen: s.liveHandleGen,
+    staleExists: s.staleExists,
+    staleHandleGen: s.staleHandleGen,
+    pinnedCount: s.pinnedCount,
+    noUaf: s.noUaf,
+    noDoubleFree: s.noDoubleFree,
+}
+
+// Thread flushes its TLS cache back to global free list (overflow or thread detach).
+def protocolStep_flushTlsToGlobal(s: RcHandleProtoState): RcHandleProtoState
+    requires s.inTlsCache && !s.slotLive && !s.inGlobalFree
+= RcHandleProtoState {
+    slotGen: s.slotGen,
+    slotState: s.slotState,
+    slotLive: false,
+    inTlsCache: false,
+    inGlobalFree: true,
+    liveHandleGen: s.liveHandleGen,
+    staleExists: s.staleExists,
+    staleHandleGen: s.staleHandleGen,
+    pinnedCount: s.pinnedCount,
+    noUaf: s.noUaf,
+    noDoubleFree: s.noDoubleFree,
+}
+
+// Lock-free pin popping a slot directly from the thread-local handle cache.
+def protocolStep_pinFromTls(s: RcHandleProtoState): RcHandleProtoState
+    requires s.inTlsCache && !s.slotLive && !s.inGlobalFree
+= {
+    let nextState = rcHandleStatePack(s.slotGen, true);
+    // If a stale handle from the immediately preceding generation still exists,
+    // `slotGen` was bumped on unpin so `slotGen != staleHandleGen` (zero ABA).
+    let keepStale = s.staleExists && s.staleHandleGen != s.slotGen;
+    RcHandleProtoState {
+        slotGen: s.slotGen,
+        slotState: nextState,
+        slotLive: true,
+        inTlsCache: false,
+        inGlobalFree: false,
+        liveHandleGen: s.slotGen,
+        staleExists: keepStale,
+        staleHandleGen: if (keepStale) s.staleHandleGen else 0,
+        pinnedCount: s.pinnedCount + 1,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// Lock-free deref of a live handle always succeeds.
+def protocolStep_derefLive(s: RcHandleProtoState): RcHandleProtoState
+    requires s.slotLive
+= {
+    let ok = rcHandleIsLiveForGen(s.slotState, s.liveHandleGen);
+    RcHandleProtoState {
+        slotGen: s.slotGen,
+        slotState: s.slotState,
+        slotLive: s.slotLive,
+        inTlsCache: s.inTlsCache,
+        inGlobalFree: s.inGlobalFree,
+        liveHandleGen: s.liveHandleGen,
+        staleExists: s.staleExists,
+        staleHandleGen: s.staleHandleGen,
+        pinnedCount: s.pinnedCount,
+        noUaf: s.noUaf && ok,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// Lock-free deref of any unpinned / stale handle MUST fail (even after slot reuse!).
+def protocolStep_derefStale(s: RcHandleProtoState): RcHandleProtoState
+    requires s.staleExists
+= {
+    let accepted = rcHandleIsLiveForGen(s.slotState, s.staleHandleGen);
+    RcHandleProtoState {
+        slotGen: s.slotGen,
+        slotState: s.slotState,
+        slotLive: s.slotLive,
+        inTlsCache: s.inTlsCache,
+        inGlobalFree: s.inGlobalFree,
+        liveHandleGen: s.liveHandleGen,
+        staleExists: s.staleExists,
+        staleHandleGen: s.staleHandleGen,
+        pinnedCount: s.pinnedCount,
+        noUaf: s.noUaf && !accepted,
+        noDoubleFree: s.noDoubleFree,
+    }
+}
+
+// Lock-free CAS unpin of the live handle: bumps generation, clears active bit, caches slot in TLS.
+def protocolStep_unpinLive(s: RcHandleProtoState): RcHandleProtoState
+    requires s.slotLive
+= {
+    let expected = rcHandleStatePack(s.liveHandleGen, true);
+    let casOk = s.slotState == expected;
+    let nextGen = rcHandleNextGen(s.slotGen);
+    let nextState = rcHandleStatePack(nextGen, false);
+    RcHandleProtoState {
+        slotGen: nextGen,
+        slotState: nextState,
+        slotLive: false,
+        inTlsCache: true,
+        inGlobalFree: false,
+        liveHandleGen: 0,
+        staleExists: true,
+        staleHandleGen: s.liveHandleGen,
+        pinnedCount: s.pinnedCount - 1,
+        noUaf: s.noUaf && casOk,
+        noDoubleFree: s.noDoubleFree && casOk,
+    }
+}
+
+// Second unpin on a stale handle MUST fail the atomic CAS (deterministic double-free trap).
+def protocolStep_unpinStaleRejected(s: RcHandleProtoState): RcHandleProtoState
+    requires s.staleExists
+= {
+    let casWouldSucceed = rcHandleIsLiveForGen(s.slotState, s.staleHandleGen);
+    RcHandleProtoState {
+        slotGen: s.slotGen,
+        slotState: s.slotState,
+        slotLive: s.slotLive,
+        inTlsCache: s.inTlsCache,
+        inGlobalFree: s.inGlobalFree,
+        liveHandleGen: s.liveHandleGen,
+        staleExists: s.staleExists,
+        staleHandleGen: s.staleHandleGen,
+        pinnedCount: s.pinnedCount,
+        noUaf: s.noUaf,
+        noDoubleFree: s.noDoubleFree && !casWouldSucceed,
+    }
+}
+
+def protocolInvariant(s: RcHandleProtoState): Bool =
+    s.slotGen >= 1 && s.slotGen <= 2147483646
+    && s.slotState == rcHandleStatePack(s.slotGen, s.slotLive)
+    && s.noUaf
+    && s.noDoubleFree
+    // Exactly one ownership bucket holds the slot at all times.
+    && ((s.slotLive && !s.inTlsCache && !s.inGlobalFree)
+        || (!s.slotLive && s.inTlsCache && !s.inGlobalFree)
+        || (!s.slotLive && !s.inTlsCache && s.inGlobalFree))
+    // Live handle matches current generation; pinnedCount is conserved.
+    && (s.slotLive ==> (s.liveHandleGen == s.slotGen && s.pinnedCount == 1))
+    && (!s.slotLive ==> (s.liveHandleGen == 0 && s.pinnedCount == 0))
+    // Any tracked stale handle has a strictly distinct generation from the live slot (zero ABA).
+    && (s.staleExists ==> (s.staleHandleGen >= 1 && s.staleHandleGen <= 2147483646 && s.staleHandleGen != s.slotGen))
+    && (!s.staleExists ==> s.staleHandleGen == 0)

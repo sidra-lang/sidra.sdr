@@ -19,13 +19,12 @@ RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libsidra_runtime_ios_sim.a
 BOOTSTRAP_SEED           := bootstrap/stage0.ll.xz
 BOOTSTRAP_RUNTIME_SEED   := bootstrap/stage0_runtime.ll.xz
 BOOTSTRAP_CONC_SEED      := bootstrap/stage0_conc.ll.xz
-BOOTSTRAP_GC_VERIFY_SEED := bootstrap/stage0_gc_verify.ll.xz
 BOOTSTRAP_SYS_FS_SEED    := bootstrap/stage0_sys_fs.ll.xz
 COMPILER_SRCS            := $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr src/*/*/*/*.sdr)
-RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr)
+RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr runtime/src/*/*.sdr)
 PAL_C_OBJS               := $(BUILD_DIR)/sdr_pal.o $(BUILD_DIR)/sdr_os_fs.o $(BUILD_DIR)/sdr_os_net.o $(BUILD_DIR)/sdr_os_poll.o $(BUILD_DIR)/sdr_os_proc.o
-RUNTIME_SDR_OBJS         := $(BUILD_DIR)/runtime.o $(BUILD_DIR)/conc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
-RUNTIME_SDR_BC_OBJS      := $(BUILD_DIR)/runtime_bc.o $(BUILD_DIR)/conc_bc.o $(BUILD_DIR)/gc_verify.o $(BUILD_DIR)/sys_fs.o
+RUNTIME_SDR_OBJS         := $(BUILD_DIR)/runtime.o $(BUILD_DIR)/conc.o $(BUILD_DIR)/sys_fs.o
+RUNTIME_SDR_BC_OBJS      := $(BUILD_DIR)/runtime_bc.o $(BUILD_DIR)/conc_bc.o $(BUILD_DIR)/sys_fs.o
 ENTRY               := src/sidra.sdr
 PREFIX              ?= $(HOME)/.sidra
 XCODE_DEV           ?= /Applications/Xcode.app/Contents/Developer
@@ -87,6 +86,13 @@ else
   STAGE0_DEP :=
 endif
 
+ifeq ($(origin STAGE0_RUNTIME),undefined)
+  STAGE0_RUNTIME     := $(RUNTIME_STAGE0_LIB)
+  STAGE0_RUNTIME_DEP := $(RUNTIME_STAGE0_LIB)
+else
+  STAGE0_RUNTIME_DEP :=
+endif
+
 .PHONY: all runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
 
 all: stage2
@@ -126,19 +132,13 @@ $(BUILD_DIR)/stage0_conc.ll: $(BOOTSTRAP_CONC_SEED) | $(BUILD_DIR)
 $(BUILD_DIR)/stage0_conc.o: $(BUILD_DIR)/stage0_conc.ll | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_conc.ll -o $(BUILD_DIR)/stage0_conc.o
 
-$(BUILD_DIR)/stage0_gc_verify.ll: $(BOOTSTRAP_GC_VERIFY_SEED) | $(BUILD_DIR)
-	xz -dc $(BOOTSTRAP_GC_VERIFY_SEED) > $(BUILD_DIR)/stage0_gc_verify.ll
-
-$(BUILD_DIR)/stage0_gc_verify.o: $(BUILD_DIR)/stage0_gc_verify.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_gc_verify.ll -o $(BUILD_DIR)/stage0_gc_verify.o
-
 $(BUILD_DIR)/stage0_sys_fs.ll: $(BOOTSTRAP_SYS_FS_SEED) | $(BUILD_DIR)
 	xz -dc $(BOOTSTRAP_SYS_FS_SEED) > $(BUILD_DIR)/stage0_sys_fs.ll
 
 $(BUILD_DIR)/stage0_sys_fs.o: $(BUILD_DIR)/stage0_sys_fs.ll | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_sys_fs.ll -o $(BUILD_DIR)/stage0_sys_fs.o
 
-STAGE0_RT_OBJS := $(BUILD_DIR)/stage0_runtime.o $(if $(wildcard $(BOOTSTRAP_CONC_SEED)),$(BUILD_DIR)/stage0_conc.o,) $(if $(wildcard $(BOOTSTRAP_GC_VERIFY_SEED)),$(BUILD_DIR)/stage0_gc_verify.o,) $(BUILD_DIR)/stage0_sys_fs.o $(PAL_C_OBJS)
+STAGE0_RT_OBJS := $(BUILD_DIR)/stage0_runtime.o $(if $(wildcard $(BOOTSTRAP_CONC_SEED)),$(BUILD_DIR)/stage0_conc.o,) $(BUILD_DIR)/stage0_sys_fs.o $(PAL_C_OBJS)
 
 $(RUNTIME_STAGE0_LIB): $(STAGE0_RT_OBJS) | $(BUILD_DIR)
 	rm -f $(RUNTIME_STAGE0_LIB)
@@ -150,17 +150,11 @@ $(BUILD_DIR)/runtime.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_SRCS) | $(BUILD
 $(BUILD_DIR)/runtime.o: $(BUILD_DIR)/runtime.ll | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/runtime.o
 
-$(BUILD_DIR)/conc.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/conc.sdr runtime/src/rt_types.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
+$(BUILD_DIR)/conc.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/conc.sdr runtime/src/rc_types.sdr runtime/src/rc_types/kernel.sdr runtime/src/rc_cycle_kernel.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o $(BUILD_DIR)/conc.ll
 
 $(BUILD_DIR)/conc.o: $(BUILD_DIR)/conc.ll | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/conc.o
-
-$(BUILD_DIR)/gc_verify.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/gc_verify.sdr runtime/src/rt_types.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
-	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o $(BUILD_DIR)/gc_verify.ll
-
-$(BUILD_DIR)/gc_verify.o: $(BUILD_DIR)/gc_verify.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/gc_verify.o
 
 $(BUILD_DIR)/sys_fs.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) runtime/src/sys_fs.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o $(BUILD_DIR)/sys_fs.ll
@@ -185,10 +179,9 @@ $(RUNTIME_BC_LIB): $(RUNTIME_SDR_BC_OBJS) $(PAL_C_OBJS) $(RUNTIME_LIB) | $(BUILD
 
 runtime-ios: $(RUNTIME_IOS_LIB)
 
-$(RUNTIME_IOS_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
+$(RUNTIME_IOS_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/ios_runtime.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/ios_conc.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/ios_gc_verify.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/ios_sys_fs.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/ios_sdr_pal.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS_COLD) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/ios_sdr_os_fs.o
@@ -196,14 +189,13 @@ $(RUNTIME_IOS_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_os_poll.c -o $(BUILD_DIR)/ios_sdr_os_poll.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/ios_sdr_os_proc.o
 	rm -f $(RUNTIME_IOS_LIB)
-	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_runtime.o $(BUILD_DIR)/ios_conc.o $(BUILD_DIR)/ios_gc_verify.o $(BUILD_DIR)/ios_sys_fs.o $(BUILD_DIR)/ios_sdr_pal.o $(BUILD_DIR)/ios_sdr_os_fs.o $(BUILD_DIR)/ios_sdr_os_net.o $(BUILD_DIR)/ios_sdr_os_poll.o $(BUILD_DIR)/ios_sdr_os_proc.o
+	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_runtime.o $(BUILD_DIR)/ios_conc.o $(BUILD_DIR)/ios_sys_fs.o $(BUILD_DIR)/ios_sdr_pal.o $(BUILD_DIR)/ios_sdr_os_fs.o $(BUILD_DIR)/ios_sdr_os_net.o $(BUILD_DIR)/ios_sdr_os_poll.o $(BUILD_DIR)/ios_sdr_os_proc.o
 
 runtime-ios-sim: $(RUNTIME_IOS_SIM_LIB)
 
-$(RUNTIME_IOS_SIM_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
+$(RUNTIME_IOS_SIM_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/sys_fs.ll runtime/sdr_pal.c runtime/sdr_os_fs.c runtime/sdr_os_net.c runtime/sdr_os_poll.c runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/runtime.ll -o $(BUILD_DIR)/iossim_runtime.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -O2 -Wno-override-module -x ir -c $(BUILD_DIR)/conc.ll -o $(BUILD_DIR)/iossim_conc.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/gc_verify.ll -o $(BUILD_DIR)/iossim_gc_verify.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Oz -Wno-override-module -x ir -c $(BUILD_DIR)/sys_fs.ll -o $(BUILD_DIR)/iossim_sys_fs.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_pal.c -o $(BUILD_DIR)/iossim_sdr_pal.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS_COLD) -c runtime/sdr_os_fs.c -o $(BUILD_DIR)/iossim_sdr_os_fs.o
@@ -211,7 +203,7 @@ $(RUNTIME_IOS_SIM_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_os_poll.c -o $(BUILD_DIR)/iossim_sdr_os_poll.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/iossim_sdr_os_proc.o
 	rm -f $(RUNTIME_IOS_SIM_LIB)
-	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_runtime.o $(BUILD_DIR)/iossim_conc.o $(BUILD_DIR)/iossim_gc_verify.o $(BUILD_DIR)/iossim_sys_fs.o $(BUILD_DIR)/iossim_sdr_pal.o $(BUILD_DIR)/iossim_sdr_os_fs.o $(BUILD_DIR)/iossim_sdr_os_net.o $(BUILD_DIR)/iossim_sdr_os_poll.o $(BUILD_DIR)/iossim_sdr_os_proc.o
+	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_runtime.o $(BUILD_DIR)/iossim_conc.o $(BUILD_DIR)/iossim_sys_fs.o $(BUILD_DIR)/iossim_sdr_pal.o $(BUILD_DIR)/iossim_sdr_os_fs.o $(BUILD_DIR)/iossim_sdr_os_net.o $(BUILD_DIR)/iossim_sdr_os_poll.o $(BUILD_DIR)/iossim_sdr_os_proc.o
 
 stdlib-bundle:
 	$(PYTHON) scripts/gen_stdlib.py
@@ -235,8 +227,8 @@ stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 $(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
-$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_STAGE0_LIB) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
-	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(RUNTIME_STAGE0_LIB) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
+$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(STAGE0_RUNTIME_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(STAGE0_RUNTIME) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 
@@ -257,32 +249,27 @@ $(BUILD_DIR)/sidra3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)
 $(BUILD_DIR)/runtime_stage2.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_SRCS) | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra2$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o $(BUILD_DIR)/runtime_stage2.ll
 
-$(BUILD_DIR)/conc_stage2.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) runtime/src/conc.sdr runtime/src/rt_types.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
+$(BUILD_DIR)/conc_stage2.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) runtime/src/conc.sdr runtime/src/rc_types.sdr runtime/src/rc_types/kernel.sdr runtime/src/rc_cycle_kernel.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra2$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o $(BUILD_DIR)/conc_stage2.ll
-
-$(BUILD_DIR)/gc_verify_stage2.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) runtime/src/gc_verify.sdr runtime/src/rt_types.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
-	$(BUILD_DIR)/sidra2$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/gc_verify.sdr -o $(BUILD_DIR)/gc_verify_stage2.ll
 
 $(BUILD_DIR)/sys_fs_stage2.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) runtime/src/sys_fs.sdr runtime/src/rt_externs.sdr | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra2$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/sys_fs.sdr -o $(BUILD_DIR)/sys_fs_stage2.ll
 
-bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/runtime_stage2.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/conc_stage2.ll $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/gc_verify_stage2.ll $(BUILD_DIR)/sys_fs.ll $(BUILD_DIR)/sys_fs_stage2.ll $(BUILD_DIR)/sidra2$(EXE_EXT)
+bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/runtime_stage2.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR)/conc_stage2.ll $(BUILD_DIR)/sys_fs.ll $(BUILD_DIR)/sys_fs_stage2.ll $(BUILD_DIR)/sidra2$(EXE_EXT)
 	diff -u $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll
 	diff -u $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/runtime_stage2.ll
 	diff -u $(BUILD_DIR)/conc.ll $(BUILD_DIR)/conc_stage2.ll
-	diff -u $(BUILD_DIR)/gc_verify.ll $(BUILD_DIR)/gc_verify_stage2.ll
 	diff -u $(BUILD_DIR)/sys_fs.ll $(BUILD_DIR)/sys_fs_stage2.ll
 	cp $(BUILD_DIR)/sidra2$(EXE_EXT) $(BUILD_DIR)/sidra3$(EXE_EXT)
-	@echo "Fixed-point verified: stage2.ll == stage3.ll, runtime.ll, conc.ll, gc_verify.ll, and sys_fs.ll."
+	@echo "Fixed-point verified: stage2.ll == stage3.ll, runtime.ll, conc.ll, and sys_fs.ll."
 
 update-bootstrap: bootstrap
 	@mkdir -p bootstrap
 	xz -9 -e -c $(BUILD_DIR)/stage3.ll > $(BOOTSTRAP_SEED)
 	xz -9 -e -c $(BUILD_DIR)/runtime_stage2.ll > $(BOOTSTRAP_RUNTIME_SEED)
 	xz -9 -e -c $(BUILD_DIR)/conc_stage2.ll > $(BOOTSTRAP_CONC_SEED)
-	xz -9 -e -c $(BUILD_DIR)/gc_verify_stage2.ll > $(BOOTSTRAP_GC_VERIFY_SEED)
 	xz -9 -e -c $(BUILD_DIR)/sys_fs_stage2.ll > $(BOOTSTRAP_SYS_FS_SEED)
-	@echo "Updated portable bootstrap seeds $(BOOTSTRAP_SEED), $(BOOTSTRAP_RUNTIME_SEED), $(BOOTSTRAP_CONC_SEED), $(BOOTSTRAP_GC_VERIFY_SEED), and $(BOOTSTRAP_SYS_FS_SEED)"
+	@echo "Updated portable bootstrap seeds $(BOOTSTRAP_SEED), $(BOOTSTRAP_RUNTIME_SEED), $(BOOTSTRAP_CONC_SEED), and $(BOOTSTRAP_SYS_FS_SEED)"
 
 dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" SIDRA_BIN="$(BUILD_DIR)/sidra2$(EXE_EXT)" sh scripts/package_release.sh

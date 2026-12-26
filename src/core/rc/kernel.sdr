@@ -1,0 +1,408 @@
+// Pure Verified Perceus RC Decision & Lattice Kernels (`core.rc.kernel`)
+//
+// Spec-First single source of truth shared by:
+//   - `src/core/rc/classify.sdr` (RC contention classification)
+//   - `src/core/rc/borrow.sdr`   (SCC borrow inference fixed point)
+//   - `src/core/rc/perceus.sdr`  (exact dup/drop & join/loop ownership insertion)
+//   - `src/core/effects.sdr` & `src/core/effects/fiber.sdr` (`$EffAbort(-2)` drop-only unwind)
+//   - `verify/rc_perceus_ownership_protocol.sdr` (unbounded inductive ownership proof)
+
+// ============================================================================
+// 1. Algebraic Mode & Action Enums
+// ============================================================================
+
+pub data RcMode {
+    RcNone,
+    RcStOnly,
+    RcBiasedMt,
+} : Eq
+
+pub data BorrowMode {
+    BmNone,
+    BmBorrowed,
+    BmOwned,
+} : Eq
+
+pub data RcUseAction {
+    ActNone,
+    ActBorrow,
+    ActMove,
+    ActDup,
+} : Eq
+
+pub data UnwindMode {
+    UwNormal,
+    UwRunDeferAndDrop,
+    UwDropOnlySkipDefer,
+} : Eq
+
+// ============================================================================
+// 2. Contention Mode Lattice & Classification
+// ============================================================================
+
+pub def rcModeRank(m: RcMode): Int
+    ensures r -> r >= 0 && r <= 2
+        && (r == 0 <==> m == RcNone)
+        && (r == 1 <==> m == RcStOnly)
+        && (r == 2 <==> m == RcBiasedMt)
+= match m {
+    RcNone -> 0,
+    RcStOnly -> 1,
+    RcBiasedMt -> 2,
+}
+
+pub verified def rcModeJoin(a: RcMode, b: RcMode): RcMode
+    ensures r -> rcModeRank(r) >= rcModeRank(a)
+        && rcModeRank(r) >= rcModeRank(b)
+        && (r == a || r == b)
+        && ((a == RcNone && b == RcNone) <==> r == RcNone)
+        && ((a == RcBiasedMt || b == RcBiasedMt) <==> r == RcBiasedMt)
+= match (a, b) {
+    (RcBiasedMt, _) -> RcBiasedMt,
+    (_, RcBiasedMt) -> RcBiasedMt,
+    (RcStOnly, _) -> RcStOnly,
+    (_, RcStOnly) -> RcStOnly,
+    _ -> RcNone,
+}
+
+pub verified def rcClassifyMode(
+    needsRc: Bool,
+    isConfinedStackOrRegion: Bool,
+    isSendable: Bool,
+    programHasConc: Bool
+): RcMode
+    ensures r ->
+        ((!needsRc || isConfinedStackOrRegion) <==> r == RcNone)
+        && ((needsRc && !isConfinedStackOrRegion && (!isSendable || !programHasConc)) <==> r == RcStOnly)
+        && ((needsRc && !isConfinedStackOrRegion && isSendable && programHasConc) <==> r == RcBiasedMt)
+= if (!needsRc || isConfinedStackOrRegion) RcNone
+    else if (isSendable && programHasConc) RcBiasedMt
+    else RcStOnly
+
+// ============================================================================
+// 3. Borrow Inference 2-Point Lattice & SCC Termination Rank
+// ============================================================================
+
+pub def borrowModeRank(b: BorrowMode): Int
+    ensures r -> r >= 0 && r <= 2
+        && (r == 0 <==> b == BmNone)
+        && (r == 1 <==> b == BmBorrowed)
+        && (r == 2 <==> b == BmOwned)
+= match b {
+    BmNone -> 0,
+    BmBorrowed -> 1,
+    BmOwned -> 2,
+}
+
+pub def borrowModeJoin(a: BorrowMode, b: BorrowMode): BorrowMode
+    ensures r -> borrowModeRank(r) >= borrowModeRank(a)
+        && borrowModeRank(r) >= borrowModeRank(b)
+        && (r == a || r == b)
+        && ((a == BmOwned || b == BmOwned) <==> r == BmOwned)
+        && ((a == BmNone && b == BmNone) <==> r == BmNone)
+= match (a, b) {
+    (BmOwned, _) -> BmOwned,
+    (_, BmOwned) -> BmOwned,
+    (BmBorrowed, _) -> BmBorrowed,
+    (_, BmBorrowed) -> BmBorrowed,
+    _ -> BmNone,
+}
+
+// Monotonic parameter promotion rule in SCC borrow inference.
+// Stack-allocated, region-confined, and container-borrowed parameters (`pinnedBorrowed`)
+// have no 8-byte `RcHeader` and MUST NEVER be promoted to `BmOwned`.
+pub verified def rcParamPromote(cur: BorrowMode, pinnedBorrowed: Bool, mustOwn: Bool): BorrowMode
+    requires !(pinnedBorrowed && cur == BmOwned)
+    ensures r -> borrowModeRank(r) >= borrowModeRank(cur)
+        && (cur == BmNone ==> r == BmNone)
+        && (pinnedBorrowed ==> (r == cur && r != BmOwned))
+        && ((cur == BmBorrowed && !pinnedBorrowed && mustOwn) <==> (cur == BmBorrowed && r == BmOwned))
+        && (cur == BmOwned ==> r == BmOwned)
+= match cur {
+    BmNone -> BmNone,
+    BmOwned -> BmOwned,
+    BmBorrowed -> if (!pinnedBorrowed && mustOwn) BmOwned else BmBorrowed,
+}
+
+// Non-negative finite-height termination measure for SCC borrow fixed-point iteration.
+pub def rcSccTermRank(ownedCount: Int, totalParams: Int): Int
+    requires ownedCount >= 0 && totalParams >= ownedCount
+    ensures r -> r >= 0 && r == totalParams - ownedCount
+        && (ownedCount < totalParams ==> (totalParams - (ownedCount + 1)) < r)
+= totalParams - ownedCount
+
+// ============================================================================
+// 4. Perceus Ownership Use, Consumption & Drop Decision Matrix
+// ============================================================================
+
+// Exact decision for using a local variable at a demand site:
+//   - Non-RC values never perform RC operations (`ActNone`).
+//   - Borrowed demands never dup or consume ownership (`ActBorrow`).
+//   - Owned demands on a borrowed binding ALWAYS dup (`ActDup`) — never move a borrowed var.
+//   - Owned demands on an owned binding that is still live afterwards OR aliased with a
+//     borrowed argument in the same call ALWAYS dup (`ActDup`) — prevents call-site UAF.
+//   - Only the unique last owned use with no borrowed-arg alias moves (`ActMove`).
+pub verified def rcUseAction(
+    rcMode: RcMode,
+    bindingOwned: Bool,
+    wantOwned: Bool,
+    liveAfter: Bool,
+    aliasedWithBorrowedArg: Bool
+): RcUseAction
+    ensures r ->
+        (rcMode == RcNone <==> r == ActNone)
+        && ((rcMode != RcNone && !wantOwned) <==> r == ActBorrow)
+        && ((rcMode != RcNone && wantOwned && (!bindingOwned || liveAfter || aliasedWithBorrowedArg)) <==> r == ActDup)
+        && ((rcMode != RcNone && wantOwned && bindingOwned && !liveAfter && !aliasedWithBorrowedArg) <==> r == ActMove)
+        && (r == ActMove ==> (bindingOwned && wantOwned && !liveAfter && !aliasedWithBorrowedArg))
+= if (rcMode == RcNone) ActNone
+    else if (!wantOwned) ActBorrow
+    else if (!bindingOwned || liveAfter || aliasedWithBorrowedArg) ActDup
+    else ActMove
+
+pub verified def rcBindingStillOwnedAfterUse(bindingOwned: Bool, action: RcUseAction): Bool
+    requires !(action == ActMove && !bindingOwned)
+    ensures r ->
+        (action == ActMove ==> !r)
+        && (action != ActMove ==> r == bindingOwned)
+        && (!bindingOwned ==> !r)
+= bindingOwned && action != ActMove
+
+// Effective liveness at a variable use site inside a subscope where outer variables may be
+// pinned (`pinnedOuter`: borrowed tuple/cell match scrutinees, loop outer borrows, confined
+// local hosts). Any pinned variable MUST remain live for the enclosing scope's later drop,
+// so the inner subscope MUST NEVER move/consume it (`ActMove`).
+pub verified def rcPinnedUseEffectiveLive(liveAfter: Bool, pinnedOuter: Bool): Bool
+    ensures r ->
+        (r <==> (liveAfter || pinnedOuter))
+        && (pinnedOuter ==> r)
+        && (liveAfter ==> r)
+= liveAfter || pinnedOuter
+
+// Cross-kernel conservation theorem: when `pinnedOuter` holds, `rcUseAction` fed with
+// `rcPinnedUseEffectiveLive` NEVER consumes (`ActMove`) an owned binding, preserving outer
+// ownership so the outer scope's subsequent `rcShouldDropAfter` cannot double-free.
+pub def rcPinnedUseConservesOwner(
+    rcMode: RcMode,
+    bindingOwned: Bool,
+    wantOwned: Bool,
+    liveAfter: Bool,
+    pinnedOuter: Bool,
+    aliasedWithBorrowedArg: Bool
+): Bool
+    ensures r -> r
+= {
+    let effLive = rcPinnedUseEffectiveLive(liveAfter, pinnedOuter);
+    let act = rcUseAction(rcMode, bindingOwned, wantOwned, effLive, aliasedWithBorrowedArg);
+    let stillOwned = rcBindingStillOwnedAfterUse(bindingOwned, act);
+    !pinnedOuter || (act != ActMove && stillOwned == bindingOwned)
+}
+
+pub verified def rcShouldDropAfter(
+    rcMode: RcMode,
+    bindingOwned: Bool,
+    liveAfter: Bool,
+    pinnedByChildOrLoop: Bool
+): Bool
+    ensures r ->
+        (r <==> (rcMode != RcNone && bindingOwned && !liveAfter && !pinnedByChildOrLoop))
+        && ((!bindingOwned || liveAfter || pinnedByChildOrLoop || rcMode == RcNone) ==> !r)
+= rcMode != RcNone && bindingOwned && !liveAfter && !pinnedByChildOrLoop
+
+// Recursive join (`joinrec`) parameter borrow eligibility:
+// a loop-carried parameter stays `BmBorrowed` iff the body never consumes it as `Owned`
+// and every back-edge supplies an existing borrowed projection (never a freshly allocated value).
+pub verified def rcJoinRecParamCanBorrow(
+    isUsedOwned: Bool,
+    allBackEdgesBorrowedProj: Bool,
+    hasFreshBackEdge: Bool
+): Bool
+    ensures r ->
+        (r <==> (!isUsedOwned && allBackEdgesBorrowedProj && !hasFreshBackEdge))
+        && ((isUsedOwned || hasFreshBackEdge || !allBackEdgesBorrowedProj) ==> !r)
+= !isUsedOwned && allBackEdgesBorrowedProj && !hasFreshBackEdge
+
+// Non-recursive join (`match_tree` / guard / or-pattern join) parameter borrow eligibility:
+// a parameter stays `BmBorrowed` iff at least one jump targets the join, every jump passes
+// a variable backed by a single live outer/caller-borrowed owner (never a fresh local or
+// direct unshared owned move), and that backing owner is retained across `jsBody`.
+pub verified def rcJoinNonRecParamCanBorrow(
+    hasAnyJump: Bool,
+    allJumpsBackedBorrowed: Bool,
+    singleBackingOwner: Bool
+): Bool
+    ensures r ->
+        (r <==> (hasAnyJump && allJumpsBackedBorrowed && singleBackingOwner))
+        && ((!hasAnyJump || !allJumpsBackedBorrowed || !singleBackingOwner) ==> !r)
+= hasAnyJump && allJumpsBackedBorrowed && singleBackingOwner
+
+// Borrowed `arrayGet` / `immArrayGet` read elision (`$rc_borrow_array_get`):
+// an array read may skip `dup` + immediate `drop` iff the consumer borrows the element,
+// the array stays alive across the entire use, and either the array is immutable (`ImmArray`)
+// or the consumer is a guaranteed non-mutating pure operation (e.g. `==` / `strLen`).
+pub verified def rcBorrowedArrayGetAllowed(
+    wantOwned: Bool,
+    isImmArray: Bool,
+    consumerPureNonMutating: Bool,
+    arrAliveAcrossUse: Bool
+): Bool
+    ensures r ->
+        (r <==> (!wantOwned && arrAliveAcrossUse && (isImmArray || consumerPureNonMutating)))
+        && ((wantOwned || !arrAliveAcrossUse || (!isImmArray && !consumerPureNonMutating)) ==> !r)
+= !wantOwned && arrAliveAcrossUse && (isImmArray || consumerPureNonMutating)
+
+// Zero-copy borrowed `TmLet` alias & single-arm field projection (`let y = x` / `let y = x.f`):
+// a `TmLet` binding with RC-bearing type may stay `vriOwned = false` (pinned to its backing root
+// owner via `vriBorrowedParent`) iff:
+//   - it is not confined (`RcNone`),
+//   - the RHS is a pure alias or single-arm projection rooted at an in-scope variable,
+//   - the new binder does NOT shadow its own backing root, and
+//   - moving the root is NOT already strictly free (i.e. NOT a direct `TmVar` move of a dead,
+//     unpinned owned variable, which transfers ownership for FBIP reuse at zero cost).
+pub verified def rcLetCanBorrowAlias(
+    hasRcMode: Bool,
+    rhsIsAliasOrProj: Bool,
+    rootInEnv: Bool,
+    shadowsRoot: Bool,
+    isFreeDirectMove: Bool
+): Bool
+    ensures r ->
+        (r <==> (hasRcMode && rhsIsAliasOrProj && rootInEnv && !shadowsRoot && !isFreeDirectMove))
+        && ((!hasRcMode || !rhsIsAliasOrProj || !rootInEnv || shadowsRoot || isFreeDirectMove) ==> !r)
+= hasRcMode && rhsIsAliasOrProj && rootInEnv && !shadowsRoot && !isFreeDirectMove
+
+// Borrowed tuple scrutinee (`match (a, b) { ... }`):
+// constructing a temporary `TmTuple` solely as a `TmMatch` scrutinee may borrow every element
+// without `dup`/`drop` iff every element is an in-scope variable/projection/constant whose
+// backing owners are pinned alive across all match arms AND all match-arm free variables
+// remain live while evaluating any non-trivial scrutinee element projections.
+pub verified def rcMatchTupleCanBorrow(
+    allElemsBacked: Bool,
+    allBackingsPinnedAcrossArms: Bool,
+    armsFvsKeptLiveDuringScrutEval: Bool
+): Bool
+    ensures r ->
+        (r <==> (allElemsBacked && allBackingsPinnedAcrossArms && armsFvsKeptLiveDuringScrutEval))
+        && ((!allElemsBacked || !allBackingsPinnedAcrossArms || !armsFvsKeptLiveDuringScrutEval) ==> !r)
+= allElemsBacked && allBackingsPinnedAcrossArms && armsFvsKeptLiveDuringScrutEval
+
+// Borrowed `cellGet` read elision (`$rc_borrow_cell_get`):
+// reading an RC-bearing `Cell` without `dup`+`drop` is sound iff the consumer borrows the value,
+// the `Cell` stays alive across the entire read scope, and no operation in the read scope can
+// write to any RC-bearing `Cell`.
+pub verified def rcBorrowedCellGetAllowed(
+    wantOwned: Bool,
+    hasRcElem: Bool,
+    cellAliveAcrossScope: Bool,
+    noRcCellWriteInScope: Bool
+): Bool
+    ensures r ->
+        (r <==> (!wantOwned && hasRcElem && cellAliveAcrossScope && noRcCellWriteInScope))
+        && ((wantOwned || !hasRcElem || !cellAliveAcrossScope || !noRcCellWriteInScope) ==> !r)
+= !wantOwned && hasRcElem && cellAliveAcrossScope && noRcCellWriteInScope
+
+// Single-source-of-truth unboxed-wrapper confinement propagation rule:
+// An unboxed wrapper (`UaTransparent`, `UaNullNiche`, `UaStruct`, `UaTaggedFlat`,
+// `UaTaggedOverlap`, or `TyTuple`) allocates no heap `RcHeader` of its own. Whenever
+// it carries any confined (stack/region) RC field and no heap-owned RC field, the
+// wrapper itself MUST stay confined (`RcNone`) so Perceus never emits `rc_drop` on
+// a stack pointer (`alloca - 8`) and match projections preserve confinement.
+pub verified def rcUnboxedWrapperIsConfined(
+    isUnboxedWrapper: Bool,
+    hasConfinedField: Bool,
+    allRcFieldsConfined: Bool
+): Bool
+    ensures r ->
+        (r <==> (isUnboxedWrapper && hasConfinedField && allRcFieldsConfined))
+        && (!isUnboxedWrapper ==> !r)
+        && (!hasConfinedField ==> !r)
+        && (!allRcFieldsConfined ==> !r)
+= isUnboxedWrapper && hasConfinedField && allRcFieldsConfined
+
+// Single-source-of-truth `$gs$localData` stack-allocation predicate shared by
+// borrow inference, Perceus RC insertion, and LLVM codegen: guarantees Perceus
+// skips `rc_drop` iff codegen allocates the ADT on stack (`alloca`).
+pub verified def rcLocalDataUsesStack(
+    isNonNullaryCtor: Bool,
+    isRecursiveAdt: Bool,
+    isUnboxedWrapper: Bool
+): Bool
+    ensures r ->
+        (r <==> (isNonNullaryCtor && !isRecursiveAdt && !isUnboxedWrapper))
+        && ((!isNonNullaryCtor || isRecursiveAdt || isUnboxedWrapper) ==> !r)
+= isNonNullaryCtor && !isRecursiveAdt && !isUnboxedWrapper
+
+// Unboxed value-type destructuring ownership transfer (`TyTuple`, `UaStruct`,
+// `UaTagged`, `UaTransparent`, `UaNullNiche`): an owned dead unboxed aggregate
+// has no shared refcount header of its own, so its matched fields transfer
+// ownership directly with zero `dup` and zero whole-aggregate `drop`.
+pub verified def rcCanTransferUnboxedMatch(
+    scrutOwned: Bool,
+    scrutHasRc: Bool,
+    scrutUnboxed: Bool,
+    scrutLiveAfterOrInArm: Bool,
+    scrutPinned: Bool,
+    patIsFlatDestruct: Bool,
+    hasInlineOrRegion: Bool
+): Bool
+    ensures r ->
+        ((!scrutOwned || !scrutHasRc || !scrutUnboxed || scrutLiveAfterOrInArm || scrutPinned || !patIsFlatDestruct || hasInlineOrRegion) ==> !r)
+        && (r <==> (scrutOwned && scrutHasRc && scrutUnboxed && !scrutLiveAfterOrInArm && !scrutPinned && patIsFlatDestruct && !hasInlineOrRegion))
+= scrutOwned && scrutHasRc && scrutUnboxed && !scrutLiveAfterOrInArm && !scrutPinned && patIsFlatDestruct && !hasInlineOrRegion
+
+// Idempotent constant-discard self-tail loop lowering:
+// Let `D(x) = drop(x); C` where `C` is a pure nullary immortal constant (`drop(C) == ()`).
+// Because `D(D(x)) = drop(drop(x); C); C = drop(x); C = D(x)`, arbitrary chains of
+// `{ let _ = self(args); C }` collapse into an O(1)-stack `joinrec` loop that drops
+// the single final non-discarding result once and returns the outermost constant.
+pub verified def rcCanLowerIdempotentDiscardLoop(
+    allParamsNonOwned: Bool,
+    noClosureFvs: Bool,
+    retNeedsRc: Bool,
+    hasMatchingConstDiscard: Bool
+): Bool
+    ensures r ->
+        ((!allParamsNonOwned || !noClosureFvs || !retNeedsRc || !hasMatchingConstDiscard) ==> !r)
+        && (r <==> (allParamsNonOwned && noClosureFvs && retNeedsRc && hasMatchingConstDiscard))
+= allParamsNonOwned && noClosureFvs && retNeedsRc && hasMatchingConstDiscard
+
+// ============================================================================
+// 5. Algebraic Effects L2/L3 Dual-Sentinel Unwind (`-1` Discontinue vs `-2` Drop-Only)
+// ============================================================================
+
+pub def rcAbortPidDiscontinue(): Int = -1
+pub def rcAbortPidDropOnly(): Int = -2
+
+pub def rcClassifyUnwind(isAbort: Bool, abortPid: Int): UnwindMode
+    ensures r ->
+        (!isAbort <==> r == UwNormal)
+        && ((isAbort && abortPid == -2) <==> r == UwDropOnlySkipDefer)
+        && ((isAbort && abortPid != -2) <==> r == UwRunDeferAndDrop)
+= if (!isAbort) UwNormal
+    else if (abortPid == -2) UwDropOnlySkipDefer
+    else UwRunDeferAndDrop
+
+// Internal resource cleanups (`$gs$stackRestore`, `$gs$stackEndConst`, `$gs$foreignPtrTouch`)
+// ALWAYS execute even on `$EffAbort(-2)`. User `defer` blocks skip ONLY on `$EffAbort(-2)`
+// (abandoned L3 `SdrEffCont` RC drop-only unwind), matching exact `main` semantics with 0 leaks.
+pub verified def rcDeferShouldRunCleanup(
+    isAbort: Bool,
+    abortPid: Int,
+    isInternalCleanup: Bool
+): Bool
+    ensures r ->
+        (isInternalCleanup ==> r)
+        && ((!isInternalCleanup && isAbort && abortPid == -2) <==> !r)
+        && ((!isAbort || abortPid == -1 || abortPid >= 0) ==> r)
+= isInternalCleanup || !(isAbort && abortPid == -2)
+
+// Maps `sdr_eff_suspend` out-status (`0` = resumed ok, `1` or `-1` = explicit discontinue,
+// `2` or `-2` = RC drop-only unwind) to canonical `$EffAbort` prompt sentinel (`0`, `-1`, `-2`).
+pub def rcSuspendStatusToAbortPid(rawStatus: Int): Int
+    ensures r ->
+        (rawStatus == 0 <==> r == 0)
+        && ((rawStatus == 2 || rawStatus == -2) <==> r == -2)
+        && ((rawStatus != 0 && rawStatus != 2 && rawStatus != -2) <==> r == -1)
+= if (rawStatus == 0) 0
+    else if (rawStatus == 2 || rawStatus == -2) -2
+    else -1

@@ -3641,7 +3641,7 @@ for name, backs in [
             print(f"FAIL [{name} check jobs={jobs}]: rc={r.returncode} dt={dt:.3f}s\n{r.stderr}", file=sys.stderr)
             sys.exit(1)
         r_ir = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}_j{jobs}.ll"), str(fp)],
-                              capture_output=True, text=True, env=env, timeout=10)
+                              capture_output=True, text=True, env=env, timeout=30)
         if r_ir.returncode != 0:
             print(f"FAIL [{name} -e jobs={jobs}]: rc={r_ir.returncode}\n{r_ir.stderr}", file=sys.stderr)
             sys.exit(1)

@@ -11,20 +11,21 @@
 
 use std.control.{Foldable, forEach, any, all}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listLen}
+use std.list.{listRev, listLen, listAppend}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}
 use std.str.{strStartsWith, intToStr}
 use builtins.{isFreestandingMode}
-use ast.{Type, TyVoid, TyVar, TyFresh, TyArr, TyCon, TyComp, TyTuple, schemeBody, typesEqual, eachChild, anyChild}
+use ast.{Type, VarDecl, TyVoid, TyVar, TyFresh, TyArr, TyCon, TyComp, TyTuple, BinOp, OpDiv, OpRem, OpAdd, schemeBody, typesEqual, eachChild, anyChild}
 use infer.{AdtInfo, VariantInfo}
 use infer.unify.{buildPairMap}
 use core.{
     TaggedTerm, CoreArm, FunDef, ExternDef,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls,
-    TmLet, TmIf, TmMatch, TmMakeData,
+    TmBin, TmUn, TmLet, TmIf, TmMatch, TmMakeData, TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     adtHeadAndArgs, termMentionsFreeVar
 }
+use core.rc.reuse_kernel.{rcTrmcReuseSafe}
 
 pub data TrmcCtorStep {
     TrmcCtorStep {
@@ -35,8 +36,12 @@ pub data TrmcCtorStep {
         tcsTypeArgs: List Type,
         tcsHoleIdx: Int,
         tcsRecArgs: List TaggedTerm,
+        tcsPreRcStmts: List (Option VarDecl, TaggedTerm),
+        tcsPostLetRcStmts: List (Option VarDecl, TaggedTerm),
         tcsIsLetForm: Bool,
         tcsLetVar: String,
+        tcsReuseTok: Option String,
+        tcsReuseSkipFields: List Int,
     },
 }
 
@@ -68,12 +73,25 @@ pub def isStrictlyPureTrmcSibling(tm: TaggedTerm): Bool = match tm.tnode {
     TmVar(_) -> true,
     TmGlobalVar(_) -> true,
     TmTuple(es) -> all(es, isStrictlyPureTrmcSibling),
+    TmRcDup(e, _) -> isStrictlyPureTrmcSibling(e),
+    TmUn(_, e) -> isStrictlyPureTrmcSibling(e),
+    TmBin(op, l, r) ->
+        (match op {
+            OpDiv -> false,
+            OpRem -> false,
+            OpAdd -> match schemeBody(l.tscm) { TyCon("String") -> false, _ -> true },
+            _ -> true,
+        })
+        && isStrictlyPureTrmcSibling(l) && isStrictlyPureTrmcSibling(r),
     _ -> false,
 }
 
 def pureTermMentionsVar(tm: TaggedTerm, target: String): Bool = match tm.tnode {
     TmVar(v) -> v == target,
     TmTuple(es) -> any(es, e -> pureTermMentionsVar(e, target)),
+    TmRcDup(e, _) -> pureTermMentionsVar(e, target),
+    TmUn(_, e) -> pureTermMentionsVar(e, target),
+    TmBin(_, l, r) -> pureTermMentionsVar(l, target) || pureTermMentionsVar(r, target),
     _ -> false,
 }
 
@@ -82,7 +100,71 @@ def unwrapSingleBlock(tm: TaggedTerm): TaggedTerm = match tm.tnode {
     _ -> tm,
 }
 
-// Match direct Form A: `Ctor(e_0, ..., self(arg_0, ...), ..., e_{k-1})`
+def isRcPrefixStmt(tm: TaggedTerm): Bool = match tm.tnode {
+    TmRcDup(_, _) -> true,
+    TmRcDrop(_, _) -> true,
+    TmApplyDir(vd, _) if (vd.vname == "$rc_free_tok") -> true,
+    _ -> false,
+}
+
+// Post-let statements between `let r = self(recArgs)` and `Ctor(..., r)` execute
+// BEFORE the next TRMC loop iteration consumes `recArgs`; therefore `TmRcDrop` is
+// FORBIDDEN here (dropping a parent before the next iteration finishes borrowing a
+// child would UAF!), while `TmRcDup` and `$rc_free_tok` are always safe.
+def isPostLetTrmcRcStmt(tm: TaggedTerm): Bool = match tm.tnode {
+    TmRcDup(_, _) -> true,
+    TmApplyDir(vd, _) if (vd.vname == "$rc_free_tok") -> true,
+    _ -> false,
+}
+
+def splitPostLetRcPrefixBlock(es: List TaggedTerm, preRev: List (Option VarDecl, TaggedTerm)): Option (List (Option VarDecl, TaggedTerm), TaggedTerm) = match es {
+    Nil -> None,
+    Cons(last, Nil) -> Some((listRev(preRev), last)),
+    Cons(h, rest) ->
+        if (isPostLetTrmcRcStmt(h)) splitPostLetRcPrefixBlock(rest, Cons((None, h), preRev))
+        else None,
+}
+
+def unwrapPostLetRcPrefixTerm(tm: TaggedTerm): (List (Option VarDecl, TaggedTerm), TaggedTerm) = match tm.tnode {
+    TmBlock(es) -> match splitPostLetRcPrefixBlock(es, Nil) {
+        Some((pre, last)) -> {
+            let (innerPre, innerLast) = unwrapPostLetRcPrefixTerm(last);
+            (listAppend(pre, innerPre), innerLast)
+        },
+        None -> (Nil, tm),
+    },
+    TmLet(vd, valTm, bodyTm) if (isPostLetTrmcRcStmt(valTm)) -> {
+        let (innerPre, innerLast) = unwrapPostLetRcPrefixTerm(bodyTm);
+        (Cons((Some(vd), valTm), innerPre), innerLast)
+    },
+    _ -> (Nil, tm),
+}
+
+def splitRcPrefixBlock(es: List TaggedTerm, preRev: List (Option VarDecl, TaggedTerm)): Option (List (Option VarDecl, TaggedTerm), TaggedTerm) = match es {
+    Nil -> None,
+    Cons(last, Nil) -> Some((listRev(preRev), last)),
+    Cons(h, rest) ->
+        if (isRcPrefixStmt(h)) splitRcPrefixBlock(rest, Cons((None, h), preRev))
+        else None,
+}
+
+def unwrapRcPrefixTerm(tm: TaggedTerm): (List (Option VarDecl, TaggedTerm), TaggedTerm) = match tm.tnode {
+    TmBlock(es) -> match splitRcPrefixBlock(es, Nil) {
+        Some((pre, last)) -> {
+            let (innerPre, innerLast) = unwrapRcPrefixTerm(last);
+            (listAppend(pre, innerPre), innerLast)
+        },
+        None -> (Nil, tm),
+    },
+    TmLet(vd, valTm, bodyTm) if (isRcPrefixStmt(valTm)) -> {
+        let (innerPre, innerLast) = unwrapRcPrefixTerm(bodyTm);
+        (Cons((Some(vd), valTm), innerPre), innerLast)
+    },
+    _ -> (Nil, tm),
+}
+
+// Match direct Form A: `Ctor(e_0, ..., self(arg_0, ...), ..., e_{k-1})` or
+// FBIP Modulo Cons `TmRcReuse(tok, Ctor, e_0, ..., self(arg_0, ...), ..., e_{k-1})`.
 // Picks the rightmost self-call whose field type equals `retTy` and where all fields to its
 // right are strictly pure (preserving exact left-to-right source evaluation order and enabling
 // right-spine TRMC on trees like `Node(self(l), self(r))`).
@@ -91,51 +173,74 @@ pub def tryMatchTrmcDirectCtor(
     paramCount: Int,
     retTy: Type,
     tm: TaggedTerm
-): Option TrmcCtorStep = match tm.tnode {
-    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
-        if (!typesEqual(schemeBody(tm.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
-        else {
-            let bestIdx = cell (-1);
-            let bestArgs: Cell (List TaggedTerm) = cell Nil;
-            let curFields = cell fields;
-            let curTys = cell fieldTys;
-            let idx = cell 0;
-            while (match @curFields { Nil -> false, _ -> true }) {
-                match (@curFields, @curTys) {
-                    (Cons(f, rf), Cons(ft, rft)) -> {
-                        match f.tnode {
-                            TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount && typesEqual(ft, retTy)) -> {
-                                if (all(rf, isStrictlyPureTrmcSibling)) {
-                                    bestIdx <- @idx;
-                                    bestArgs <- recArgs
-                                }
-                            },
-                            _ -> (),
-                        };
-                        curFields <- rf;
-                        curTys <- rft;
-                        idx <- @idx + 1
-                    },
-                    _ -> curFields <- Nil,
+): Option TrmcCtorStep = {
+    let ctorOpt = match tm.tnode {
+        TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+            Some((adtName, tag, fields, fieldTys, typeArgs, None, Nil)),
+        TmRcReuse(tokNm, adtName, tag, fields, fieldTys, typeArgs, skipFields) ->
+            Some((adtName, tag, fields, fieldTys, typeArgs, Some(tokNm), skipFields)),
+        _ -> None,
+    };
+    match ctorOpt {
+        None -> None,
+        Some((adtName, tag, fields, fieldTys, typeArgs, reuseTokOpt, skipFields)) ->
+            if (!typesEqual(schemeBody(tm.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
+            else {
+                let bestIdx = cell (-1);
+                let bestArgs: Cell (List TaggedTerm) = cell Nil;
+                let bestPreRc: Cell (List (Option VarDecl, TaggedTerm)) = cell Nil;
+                let curFields = cell fields;
+                let curTys = cell fieldTys;
+                let idx = cell 0;
+                while (match @curFields { Nil -> false, _ -> true }) {
+                    match (@curFields, @curTys) {
+                        (Cons(f, rf), Cons(ft, rft)) -> {
+                            let (preRc, coreF) = unwrapRcPrefixTerm(f);
+                            match coreF.tnode {
+                                TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount && typesEqual(ft, retTy)) -> {
+                                    if (all(rf, isStrictlyPureTrmcSibling)) {
+                                        bestIdx <- @idx;
+                                        bestArgs <- recArgs;
+                                        bestPreRc <- preRc
+                                    }
+                                },
+                                _ -> (),
+                            };
+                            curFields <- rf;
+                            curTys <- rft;
+                            idx <- @idx + 1
+                        },
+                        _ -> curFields <- Nil,
+                    }
+                };
+                if (@bestIdx < 0) None
+                else {
+                    let reuseOk = match reuseTokOpt {
+                        None -> true,
+                        Some(_) -> rcTrmcReuseSafe(true, true, true, true, false, false),
+                    };
+                    if (!reuseOk) None
+                    else Some(TrmcCtorStep {
+                        tcsAdtName: adtName,
+                        tcsTag: tag,
+                        tcsFields: fields,
+                        tcsFieldTys: fieldTys,
+                        tcsTypeArgs: typeArgs,
+                        tcsHoleIdx: @bestIdx,
+                        tcsRecArgs: @bestArgs,
+                        tcsPreRcStmts: @bestPreRc,
+                        tcsPostLetRcStmts: Nil,
+                        tcsIsLetForm: false,
+                        tcsLetVar: "",
+                        tcsReuseTok: reuseTokOpt,
+                        tcsReuseSkipFields: skipFields,
+                    })
                 }
-            };
-            if (@bestIdx < 0) None
-            else Some(TrmcCtorStep {
-                tcsAdtName: adtName,
-                tcsTag: tag,
-                tcsFields: fields,
-                tcsFieldTys: fieldTys,
-                tcsTypeArgs: typeArgs,
-                tcsHoleIdx: @bestIdx,
-                tcsRecArgs: @bestArgs,
-                tcsIsLetForm: false,
-                tcsLetVar: "",
-            })
-        },
-    _ -> None,
+            },
+    }
 }
 
-// Match ANF / let-bound Form B: `let r = self(arg_0, ...); Ctor(v_0, ..., r, ..., v_{k-1})`
+// Match ANF / let-bound Form B: `let r = self(arg_0, ...); [rc_drops;] Ctor/TmRcReuse(v_0, ..., r, ..., v_{k-1})`
 // Since `self(...)` runs before all constructor field expressions in source order, EVERY sibling
 // field `j != holeIdx` must be strictly pure and must not reference `r`.
 pub def tryMatchTrmcLetCtor(
@@ -147,57 +252,79 @@ pub def tryMatchTrmcLetCtor(
 ): Option TrmcCtorStep = match tm.tnode {
     TmLet(recVd, valTm, bodyTm) ->
         if (mapContains(skipLets, recVd.vname)) None
-        else match valTm.tnode {
-            TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount) -> {
-                let inner = unwrapSingleBlock(bodyTm);
-                match inner.tnode {
-                    TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
-                        if (!typesEqual(schemeBody(inner.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
-                        else {
-                            let holeIdx = cell (-1);
-                            let valid = cell true;
-                            let curFields = cell fields;
-                            let curTys = cell fieldTys;
-                            let idx = cell 0;
-                            while (@valid && match @curFields { Nil -> false, _ -> true }) {
-                                match (@curFields, @curTys) {
-                                    (Cons(f, rf), Cons(ft, rft)) -> {
-                                        let isHoleVar = match f.tnode {
-                                            TmVar(vn) -> vn == recVd.vname,
-                                            _ -> false,
-                                        };
-                                        if (isHoleVar) {
-                                            if (@holeIdx >= 0 || !typesEqual(ft, retTy)) valid <- false
-                                            else holeIdx <- @idx
-                                        } else {
-                                            if (!isStrictlyPureTrmcSibling(f) || pureTermMentionsVar(f, recVd.vname)) {
-                                                valid <- false
-                                            }
-                                        };
-                                        curFields <- rf;
-                                        curTys <- rft;
-                                        idx <- @idx + 1
-                                    },
-                                    _ -> valid <- false,
-                                }
-                            };
-                            if (!@valid || @holeIdx < 0) None
-                            else Some(TrmcCtorStep {
-                                tcsAdtName: adtName,
-                                tcsTag: tag,
-                                tcsFields: fields,
-                                tcsFieldTys: fieldTys,
-                                tcsTypeArgs: typeArgs,
-                                tcsHoleIdx: @holeIdx,
-                                tcsRecArgs: recArgs,
-                                tcsIsLetForm: true,
-                                tcsLetVar: recVd.vname,
-                            })
-                        },
-                    _ -> None,
-                }
-            },
-            _ -> None,
+        else {
+            let (preRc, coreVal) = unwrapRcPrefixTerm(valTm);
+            match coreVal.tnode {
+                TmApplyDir(vd, recArgs) if (vd.vname == fnName && listLen(recArgs) == paramCount) -> {
+                    let (postRc, innerRaw) = unwrapPostLetRcPrefixTerm(bodyTm);
+                    let postRcMentionsHole = any(postRc, ((_, st)) -> termMentionsFreeVar(st, recVd.vname));
+                    let inner = unwrapSingleBlock(innerRaw);
+                    let ctorOpt =
+                        if (postRcMentionsHole) None
+                        else match inner.tnode {
+                            TmMakeData(adtName, tag, fields, fieldTys, typeArgs) ->
+                                Some((adtName, tag, fields, fieldTys, typeArgs, None, Nil)),
+                            TmRcReuse(tokNm, adtName, tag, fields, fieldTys, typeArgs, skipFields) ->
+                                Some((adtName, tag, fields, fieldTys, typeArgs, Some(tokNm), skipFields)),
+                            _ -> None,
+                        };
+                    match ctorOpt {
+                        Some((adtName, tag, fields, fieldTys, typeArgs, reuseTokOpt, skipFields)) ->
+                            if (!typesEqual(schemeBody(inner.tscm), retTy) || listLen(fields) != listLen(fieldTys)) None
+                            else {
+                                let holeIdx = cell (-1);
+                                let valid = cell true;
+                                let curFields = cell fields;
+                                let curTys = cell fieldTys;
+                                let idx = cell 0;
+                                while (@valid && match @curFields { Nil -> false, _ -> true }) {
+                                    match (@curFields, @curTys) {
+                                        (Cons(f, rf), Cons(ft, rft)) -> {
+                                            let isHoleVar = match f.tnode {
+                                                TmVar(vn) -> vn == recVd.vname,
+                                                _ -> false,
+                                            };
+                                            if (isHoleVar) {
+                                                if (@holeIdx >= 0 || !typesEqual(ft, retTy)) valid <- false
+                                                else holeIdx <- @idx
+                                            } else {
+                                                if (!isStrictlyPureTrmcSibling(f) || pureTermMentionsVar(f, recVd.vname)) {
+                                                    valid <- false
+                                                }
+                                            };
+                                            curFields <- rf;
+                                            curTys <- rft;
+                                            idx <- @idx + 1
+                                        },
+                                        _ -> valid <- false,
+                                    }
+                                };
+                                let reuseOk = match reuseTokOpt {
+                                    None -> true,
+                                    Some(_) -> rcTrmcReuseSafe(true, true, true, @valid, false, false),
+                                };
+                                if (!@valid || @holeIdx < 0 || !reuseOk) None
+                                else Some(TrmcCtorStep {
+                                    tcsAdtName: adtName,
+                                    tcsTag: tag,
+                                    tcsFields: fields,
+                                    tcsFieldTys: fieldTys,
+                                    tcsTypeArgs: typeArgs,
+                                    tcsHoleIdx: @holeIdx,
+                                    tcsRecArgs: recArgs,
+                                    tcsPreRcStmts: preRc,
+                                    tcsPostLetRcStmts: postRc,
+                                    tcsIsLetForm: true,
+                                    tcsLetVar: recVd.vname,
+                                    tcsReuseTok: reuseTokOpt,
+                                    tcsReuseSkipFields: skipFields,
+                                })
+                            },
+                        None -> None,
+                    }
+                },
+                _ -> None,
+            }
         },
     _ -> None,
 }
@@ -232,6 +359,8 @@ def scanTrmcTail(
         },
     TmMakeCls(_, _, body) ->
         scanTrmcTail(fnName, paramCount, retTy, skipLets, body, sitesRev, hasDirectTail),
+    TmRcReset(_, _, _, _, _, body) ->
+        scanTrmcTail(fnName, paramCount, retTy, skipLets, body, sitesRev, hasDirectTail),
     TmIf(_, t, e) -> {
         scanTrmcTail(fnName, paramCount, retTy, skipLets, t, sitesRev, hasDirectTail);
         scanTrmcTail(fnName, paramCount, retTy, skipLets, e, sitesRev, hasDirectTail)
@@ -245,6 +374,18 @@ def scanTrmcTail(
             hasDirectTail <- true
         },
     TmMakeData(_, _, _, _, _) ->
+        match tryMatchTrmcDirectCtor(fnName, paramCount, retTy, tm) {
+            Some(step) ->
+                if (!hasHoleSite(@sitesRev, step.tcsTag, step.tcsHoleIdx)) {
+                    sitesRev <- Cons(TrmcHoleSite {
+                        thsTag: step.tcsTag,
+                        thsHoleIdx: step.tcsHoleIdx,
+                        thsFieldTys: step.tcsFieldTys,
+                    }, @sitesRev)
+                },
+            None -> (),
+        },
+    TmRcReuse(_, _, _, _, _, _, _) ->
         match tryMatchTrmcDirectCtor(fnName, paramCount, retTy, tm) {
             Some(step) ->
                 if (!hasHoleSite(@sitesRev, step.tcsTag, step.tcsHoleIdx)) {
@@ -692,6 +833,8 @@ def consumesVarInTrmcCtorStep(
         None -> match inner.tnode {
             TmLet(vd2, _, body2) if (vd2.vname != target) ->
                 consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body2, target),
+            TmRcReset(tok2, _, _, _, _, body2) if (tok2 != target) ->
+                consumesVarInTrmcCtorStep(fnName, paramCount, retTy, skipLets, body2, target),
             _ -> false,
         },
     }
@@ -710,11 +853,17 @@ def consumesVarInFreshNonNullaryCtor(tm: TaggedTerm, target: String): Bool = mat
         Nil -> false,
         _ -> any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
     },
+    TmRcReuse(_, _, _, fields, _, _, _) -> match fields {
+        Nil -> false,
+        _ -> any(fields, (f: TaggedTerm) -> termMentionsFreeVar(f, target)),
+    },
     TmBlock(es) -> consumesVarInFreshNonNullaryCtorLast(es, target),
     TmLet(vd2, _, body2) ->
         vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
     TmMakeCls(vd2, _, body2) ->
         vd2.vname != target && consumesVarInFreshNonNullaryCtor(body2, target),
+    TmRcReset(tok2, _, _, _, _, body2) ->
+        tok2 != target && consumesVarInFreshNonNullaryCtor(body2, target),
     TmIf(_, t, e) ->
         consumesVarInFreshNonNullaryCtor(t, target) && consumesVarInFreshNonNullaryCtor(e, target),
     _ -> false,
@@ -783,6 +932,8 @@ def trmcBaseHasBlockedTailCall(
             },
         },
     TmMakeCls(_, _, body) ->
+        trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, body),
+    TmRcReset(_, _, _, _, _, body) ->
         trmcBaseHasBlockedTailCall(adtReg, fnName, paramCount, retTy, skipLets, lookupFn, externs, reachMemo, insideSkipLet, body),
     TmIf(c, t, e) ->
         if (termContainsSelfOrMutualCall(fnName, paramCount, lookupFn, externs, reachMemo, c)

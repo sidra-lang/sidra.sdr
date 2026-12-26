@@ -1,0 +1,755 @@
+#!/bin/sh
+# Wave R1 Pure Perceus RC Runtime Unit & Multi-Threaded Stress Suite (Normal + ASan/UBSan + TSan)
+#
+# Exercises `runtime/src/{rc_types,rc_alloc,rc_aux}.sdr` standalone (zero GC runtime linked) under:
+#   1. Release `-O2`
+#   2. AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`)
+#   3. ThreadSanitizer (`-fsanitize=thread`)
+#   4. Sidra compiler FFI interop smoke test (verifying zero symbol collision with existing runtime)
+set -eu
+
+CC="${CC:-clang}"
+SIDRA_BIN="${SIDRA_BIN:-$(if [ -x ./build/sidra2 ]; then echo ./build/sidra2; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo ./build/sidra2; fi)}"
+
+UNAME_S="$(uname -s)"
+UNAME_M="$(uname -m)"
+HOST_CC_TARGET=""
+HOST_CC_LIBS=""
+HOST_PTHREAD="-pthread"
+if [ "$UNAME_S" = "Darwin" ]; then
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+else
+    HOST_CC_LIBS="-lm"
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_rc_w1.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+echo "[1/5] Emitting freestanding LLVM IR for Pure Perceus RC runtime..."
+"$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$TMP_DIR/rc_w1.ll"
+
+cat > "$TMP_DIR/rc_w1_stress.c" << 'EOF'
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- External Wave R1 Freestanding RC Runtime ABI ---- */
+extern void    *rc_alloc_small(int64_t cls, int64_t hdr_imm);
+extern void    *rc_alloc_large(int64_t payload_bytes, int64_t hdr_imm);
+extern void    *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void     rc_free_small(void *payload, int64_t cls);
+extern void     rc_free_large(void *payload);
+extern void     rc_free_raw(void *payload);
+extern void     rc_thread_detach(void);
+extern void     rc_trim(void);
+
+extern void     rc_dup(void *payload);
+extern void     rc_drop(void *payload);
+extern void     rc_mark_mt(void *payload);
+extern void     rc_mark_immortal(void *payload);
+
+typedef struct RcTypeDesc {
+    void (*drop_children)(void *payload, void *ctx);
+    void (*visit_children)(void *payload, void (*cb)(void *child, void *ctx), void *ctx);
+    int32_t flags;
+    int32_t fixed_bytes;
+} RcTypeDesc;
+
+extern int32_t  rc_register_desc(RcTypeDesc *desc);
+extern void    *rc_foreign_ptr_new(void *raw, void (*dtor)(void *), int64_t ext_bytes);
+extern void    *rc_foreign_ptr_alloc(int64_t size_bytes);
+extern void    *rc_foreign_ptr_get(void *fp);
+extern int64_t  rc_external_live_bytes(void);
+
+extern int64_t  rc_pin(void *obj);
+extern void    *rc_deref(int64_t handle);
+extern void     rc_unpin(int64_t handle);
+extern int64_t  rc_pinned_count(void);
+
+extern int32_t  rc_load_count(void *payload);
+extern int64_t  rc_load_header(void *payload);
+
+extern int64_t  rc_live_small_bytes(void);
+extern int64_t  rc_live_large_bytes(void);
+extern int64_t  rc_live_large_count(void);
+extern int64_t  rc_live_bytes(void);
+extern int64_t  rc_segment_count(void);
+extern int64_t  rc_pages_abandoned_count(void);
+extern int64_t  rc_pages_adopted_count(void);
+extern int64_t  rc_pages_reclaimed_abandoned_count(void);
+extern int64_t  rc_remote_free_count(void);
+extern int64_t  rc_sizeof_page(void);
+extern int64_t  rc_sizeof_large_hdr(void);
+
+/* Mirror layout assertions for 64B RcPage and 32B RcLargeHdr */
+typedef struct MirrorRcPage {
+    void    *free_head;
+    void    *local_free;
+    int64_t  remote_free;
+    void    *next_page;
+    void    *prev_page;
+    int64_t  bump_cur;
+    int32_t  owner_tid;
+    int32_t  bump_rem;
+    uint16_t used_count;
+    uint16_t slot_size;
+    uint16_t capacity;
+    uint8_t  size_class;
+    uint8_t  page_flags;
+} MirrorRcPage;
+
+typedef struct MirrorRcLargeHdr {
+    void    *next;
+    int64_t  map_size;
+    int64_t  payload_words;
+    int64_t  rc_hdr;
+} MirrorRcLargeHdr;
+
+_Static_assert(sizeof(MirrorRcPage) == 64, "RcPage must be exact 64 bytes");
+_Static_assert(sizeof(MirrorRcLargeHdr) == 32, "RcLargeHdr must be exact 32 bytes");
+
+#define RC_DESC_NOSCAN      0
+#define RC_DESC_PTR_ARRAY   1
+#define RC_DESC_PTR_CELL    2
+#define RC_DESC_FOREIGN_PTR 3
+#define RC_CLASS_LARGE      31
+#define RC_CLASS_IMMORTAL   32
+#define RC_IMMORTAL_HDR     ((int64_t)137438953472LL)
+
+static inline int64_t pack_hdr(int32_t rc, int cls, int desc_id) {
+    uint64_t u = (uint64_t)(uint32_t)rc;
+    u |= ((uint64_t)(cls & 63)) << 32;
+    u |= ((uint64_t)(desc_id & 0xFFFFF)) << 44;
+    return (int64_t)u;
+}
+
+static const int kClassSlotSizes[31] = {
+    16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128,
+    160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
+    896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096
+};
+
+/* ---- Test 1: Geometry, All 31 Small Classes, and Large Objects ---- */
+static void test_all_classes_and_large(void) {
+    assert(rc_sizeof_page() == 64);
+    assert(rc_sizeof_large_hdr() == 32);
+
+    /* Allocate 64 objects in EVERY one of the 31 small classes */
+    void *ptrs[31][64];
+    for (int cls = 0; cls < 31; cls++) {
+        int payload_sz = kClassSlotSizes[cls] - 8;
+        for (int i = 0; i < 64; i++) {
+            void *p = rc_alloc(payload_sz, pack_hdr(1, 0, RC_DESC_NOSCAN));
+            assert(p != NULL);
+            uintptr_t addr = (uintptr_t)p;
+            assert((addr & 7u) == 0u);
+            uintptr_t hdr_addr = addr - 8u;
+            uintptr_t seg_base = hdr_addr & ~(uintptr_t)0x3FFFFFu;
+            uintptr_t pidx = (hdr_addr - seg_base) >> 14;
+            assert(pidx >= 2 && pidx < 256);
+
+            int64_t hdr = rc_load_header(p);
+            assert(rc_load_count(p) == 1);
+            assert(((hdr >> 32) & 63) == cls);
+
+            /* Fill entire payload with unique byte pattern to catch any overlap under ASan */
+            uint8_t pat = (uint8_t)((cls * 17 + i) & 0xFF);
+            memset(p, pat, (size_t)payload_sz);
+            ptrs[cls][i] = p;
+        }
+    }
+    /* Verify payload integrity across all 31 classes before freeing */
+    for (int cls = 0; cls < 31; cls++) {
+        int payload_sz = kClassSlotSizes[cls] - 8;
+        for (int i = 0; i < 64; i++) {
+            uint8_t pat = (uint8_t)((cls * 17 + i) & 0xFF);
+            const uint8_t *b = (const uint8_t *)ptrs[cls][i];
+            assert(b[0] == pat && b[payload_sz - 1] == pat);
+            rc_drop(ptrs[cls][i]);
+        }
+    }
+
+    /* Exercise large object boundary (`4089` bytes -> `total 4097 > 4096`), cached (<= 1 MiB), and uncached (2 MiB) */
+    const int64_t large_sizes[] = { 4089, 4096, 8192, 65536, 262144, 1048576, 2097152 };
+    const int n_large = (int)(sizeof(large_sizes) / sizeof(large_sizes[0]));
+    for (int round = 0; round < 3; round++) {
+        void *lptrs[8];
+        for (int i = 0; i < n_large; i++) {
+            int64_t sz = large_sizes[i];
+            void *p = rc_alloc(sz, pack_hdr(1, 0, RC_DESC_NOSCAN));
+            assert(p != NULL);
+            assert(((uintptr_t)p & 7u) == 0u);
+            int64_t hdr = rc_load_header(p);
+            assert(((hdr >> 32) & 63) == RC_CLASS_LARGE);
+            assert(rc_load_count(p) == 1);
+            ((uint8_t *)p)[0] = (uint8_t)(0xA0 + i);
+            ((uint8_t *)p)[sz - 1] = (uint8_t)(0x50 + i);
+            lptrs[i] = p;
+        }
+        assert(rc_live_large_count() == n_large);
+        for (int i = 0; i < n_large; i++) {
+            int64_t sz = large_sizes[i];
+            assert(((uint8_t *)lptrs[i])[0] == (uint8_t)(0xA0 + i));
+            assert(((uint8_t *)lptrs[i])[sz - 1] == (uint8_t)(0x50 + i));
+            rc_drop(lptrs[i]);
+        }
+        assert(rc_live_large_count() == 0);
+        assert(rc_live_large_bytes() == 0);
+    }
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("PASS [test_all_classes_and_large]\n");
+}
+
+/* ---- Test 2: Immortal .rodata, Dynamic rc_mark_immortal (DAG + Cycle), and Saturation Boundaries ---- */
+typedef struct StaticImmortalObj {
+    int64_t hdr;
+    int64_t val;
+} StaticImmortalObj;
+
+static const StaticImmortalObj kRodataImmortal = { RC_IMMORTAL_HDR, 0x123456789ABCDEF0LL };
+
+typedef struct CustomNode {
+    void *left;
+    void *right;
+    int64_t tag;
+} CustomNode;
+
+static atomic_int g_custom_drops = 0;
+
+static void custom_node_drop(void *payload, void *ctx) {
+    (void)ctx;
+    CustomNode *n = (CustomNode *)payload;
+    atomic_fetch_add_explicit(&g_custom_drops, 1, memory_order_relaxed);
+    if (n->left) rc_drop(n->left);
+    if (n->right) rc_drop(n->right);
+}
+
+static void custom_node_visit(void *payload, void (*cb)(void *, void *), void *ctx) {
+    CustomNode *n = (CustomNode *)payload;
+    if (n->left) cb(n->left, ctx);
+    if (n->right) cb(n->right, ctx);
+}
+
+typedef struct ImmortalThrArg {
+    void *rodata_obj;
+    void *dyn_obj;
+} ImmortalThrArg;
+
+static void *immortal_reader_worker(void *arg) {
+    ImmortalThrArg *a = (ImmortalThrArg *)arg;
+    for (int i = 0; i < 5000; i++) {
+        rc_dup(a->rodata_obj);
+        rc_drop(a->rodata_obj);
+        rc_dup(a->dyn_obj);
+        rc_drop(a->dyn_obj);
+    }
+    return NULL;
+}
+
+static void test_immortal_and_saturation(void) {
+    /* 1. Static .rodata Immortal (read-only memory: zero RC writes!) */
+    void *ro_payload = (void *)&kRodataImmortal.val;
+    assert(rc_load_count(ro_payload) == 0);
+    assert(((rc_load_header(ro_payload) >> 32) & 63) == RC_CLASS_IMMORTAL);
+    for (int i = 0; i < 100; i++) {
+        rc_dup(ro_payload);
+        rc_drop(ro_payload);
+    }
+    rc_mark_mt(ro_payload);
+    rc_mark_immortal(ro_payload);
+    assert(rc_load_count(ro_payload) == 0);
+
+    /* 2. Dynamic rc_mark_immortal on DAG + cycle using custom RcTypeDesc */
+    static RcTypeDesc node_desc = { custom_node_drop, custom_node_visit, 0, (int32_t)sizeof(CustomNode) };
+    int32_t desc_id = rc_register_desc(&node_desc);
+    assert(desc_id >= 16);
+
+    CustomNode *leaf = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    CustomNode *mid1 = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    CustomNode *mid2 = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    CustomNode *root = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    leaf->left = root; leaf->right = NULL; leaf->tag = 1; /* cycle back-edge! */
+    mid1->left = leaf; mid1->right = NULL; mid1->tag = 2;
+    mid2->left = leaf; mid2->right = NULL; mid2->tag = 3;
+    root->left = mid1; root->right = mid2; root->tag = 4;
+
+    rc_mark_immortal(root);
+    assert(rc_load_count(root) == 0 && rc_load_count(mid1) == 0 && rc_load_count(mid2) == 0 && rc_load_count(leaf) == 0);
+
+    /* Concurrent multi-thread dup/drop on both static & dynamic Immortal objects (0 data race under TSan) */
+    ImmortalThrArg iarg = { ro_payload, root };
+    pthread_t thrs[4];
+    for (int i = 0; i < 4; i++) assert(pthread_create(&thrs[i], NULL, immortal_reader_worker, &iarg) == 0);
+    for (int i = 0; i < 4; i++) pthread_join(thrs[i], NULL);
+    assert(atomic_load(&g_custom_drops) == 0);
+
+    /* Reclaim dynamic immortal test nodes directly so leak check returns to 0 */
+    rc_free_raw(root);
+    rc_free_raw(mid1);
+    rc_free_raw(mid2);
+    rc_free_raw(leaf);
+
+    /* 3. ST saturation at INT32_MAX (2147483647) + upgrade to MT saturation (INT32_MIN) */
+    void *st_sat = rc_alloc(16, pack_hdr(2147483645, 0, RC_DESC_NOSCAN));
+    assert(rc_load_count(st_sat) == 2147483645);
+    rc_dup(st_sat);
+    assert(rc_load_count(st_sat) == 2147483646);
+    /* Boundary check: 0x7FFF_FFFE must still decrement cleanly on rc_drop! */
+    rc_drop(st_sat);
+    assert(rc_load_count(st_sat) == 2147483645);
+    rc_dup(st_sat);
+    rc_dup(st_sat);
+    assert(rc_load_count(st_sat) == INT32_MAX);
+    for (int i = 0; i < 10; i++) {
+        rc_dup(st_sat);
+        assert(rc_load_count(st_sat) == INT32_MAX);
+        rc_drop(st_sat);
+        assert(rc_load_count(st_sat) == INT32_MAX);
+    }
+    rc_mark_mt(st_sat);
+    assert(rc_load_count(st_sat) == INT32_MIN);
+    for (int i = 0; i < 10; i++) {
+        rc_dup(st_sat);
+        assert(rc_load_count(st_sat) == INT32_MIN);
+        rc_drop(st_sat);
+        assert(rc_load_count(st_sat) == INT32_MIN);
+    }
+    rc_free_raw(st_sat);
+
+    /* 4. MT saturation directly at INT32_MIN (-2147483648) */
+    void *mt_sat = rc_alloc(16, pack_hdr(-2147483646, 0, RC_DESC_NOSCAN));
+    assert(rc_load_count(mt_sat) == -2147483646);
+    rc_dup(mt_sat);
+    assert(rc_load_count(mt_sat) == -2147483647);
+    rc_drop(mt_sat);
+    assert(rc_load_count(mt_sat) == -2147483646);
+    rc_dup(mt_sat);
+    rc_dup(mt_sat);
+    assert(rc_load_count(mt_sat) == INT32_MIN);
+    for (int i = 0; i < 10; i++) {
+        rc_dup(mt_sat);
+        assert(rc_load_count(mt_sat) == INT32_MIN);
+        rc_drop(mt_sat);
+        assert(rc_load_count(mt_sat) == INT32_MIN);
+    }
+    rc_free_raw(mt_sat);
+
+    /* 5. Verify normal custom RcTypeDesc recursive drop works */
+    CustomNode *c1 = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    CustomNode *c2 = (CustomNode *)rc_alloc(sizeof(CustomNode), pack_hdr(1, 0, desc_id));
+    c2->left = NULL; c2->right = NULL; c2->tag = 10;
+    c1->left = c2; c1->right = NULL; c1->tag = 20;
+    rc_drop(c1);
+    assert(atomic_load(&g_custom_drops) == 2);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("PASS [test_immortal_and_saturation]\n");
+}
+
+/* ---- Test 3: Multi-Threaded High-Frequency Cross-Thread remote_free & MT Dup/Drop ---- */
+#define MPSC_THREADS 8
+#define MPSC_BATCH   2000
+
+typedef struct SharedSlot {
+    _Atomic(void *) ptr;
+} SharedSlot;
+
+static SharedSlot g_handoff[MPSC_THREADS][MPSC_BATCH];
+
+/* Portable barrier for macOS (Darwin lacks pthread_barrier_t) */
+typedef struct SimpleBarrier {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int count;
+    int total;
+    int gen;
+} SimpleBarrier;
+
+static void sbar_init(SimpleBarrier *b, int total) {
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = 0;
+    b->total = total;
+    b->gen = 0;
+}
+
+static void sbar_wait(SimpleBarrier *b) {
+    pthread_mutex_lock(&b->mu);
+    int g = b->gen;
+    b->count++;
+    if (b->count == b->total) {
+        b->count = 0;
+        b->gen++;
+        pthread_cond_broadcast(&b->cv);
+    } else {
+        while (b->gen == g) pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+}
+
+static void sbar_destroy(SimpleBarrier *b) {
+    pthread_mutex_destroy(&b->mu);
+    pthread_cond_destroy(&b->cv);
+}
+
+typedef struct CrossWorkerArg {
+    int tid;
+    SimpleBarrier *bar1;
+    SimpleBarrier *bar2;
+    void *shared_obj;
+} CrossWorkerArg;
+
+static void *cross_remote_worker(void *arg) {
+    CrossWorkerArg *a = (CrossWorkerArg *)arg;
+    int me = a->tid;
+    int peer = (me + 1) % MPSC_THREADS;
+
+    /* Concurrent MT dup/drop hammer on one shared MT object */
+    for (int i = 0; i < 4000; i++) {
+        rc_dup(a->shared_obj);
+        rc_drop(a->shared_obj);
+    }
+
+    for (int round = 0; round < 3; round++) {
+        /* Allocate across all 31 small classes + occasional large objects */
+        for (int i = 0; i < MPSC_BATCH; i++) {
+            int cls = i % 31;
+            int64_t sz = (i % 199 == 0) ? 8192 : (kClassSlotSizes[cls] - 8);
+            void *p = rc_alloc(sz, pack_hdr(1, 0, RC_DESC_NOSCAN));
+            assert(p != NULL);
+            *(uint64_t *)p = (uint64_t)((me << 20) | i);
+            rc_mark_mt(p);
+            atomic_store_explicit(&g_handoff[me][i].ptr, p, memory_order_release);
+        }
+        sbar_wait(a->bar1);
+
+        /* Free peer's objects (100% cross-thread remote_free!) */
+        for (int i = 0; i < MPSC_BATCH; i++) {
+            void *p = atomic_exchange_explicit(&g_handoff[peer][i].ptr, NULL, memory_order_acquire);
+            assert(p != NULL);
+            assert(*(uint64_t *)p == (uint64_t)((peer << 20) | i));
+            rc_drop(p);
+        }
+        sbar_wait(a->bar2);
+    }
+    return NULL;
+}
+
+static void test_mt_remote_free_stress(void) {
+    SimpleBarrier bar1, bar2;
+    sbar_init(&bar1, MPSC_THREADS);
+    sbar_init(&bar2, MPSC_THREADS);
+
+    void *shared_obj = rc_alloc(64, pack_hdr(1, 0, RC_DESC_NOSCAN));
+    rc_mark_mt(shared_obj);
+    assert(rc_load_count(shared_obj) == -1);
+
+    pthread_t thrs[MPSC_THREADS];
+    CrossWorkerArg args[MPSC_THREADS];
+    for (int i = 0; i < MPSC_THREADS; i++) {
+        args[i].tid = i;
+        args[i].bar1 = &bar1;
+        args[i].bar2 = &bar2;
+        args[i].shared_obj = shared_obj;
+        assert(pthread_create(&thrs[i], NULL, cross_remote_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < MPSC_THREADS; i++) pthread_join(thrs[i], NULL);
+
+    assert(rc_load_count(shared_obj) == -1);
+    rc_drop(shared_obj);
+
+    sbar_destroy(&bar1);
+    sbar_destroy(&bar2);
+    rc_trim();
+    assert(rc_remote_free_count() > 0);
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("PASS [test_mt_remote_free_stress] (remote_frees=%lld)\n", (long long)rc_remote_free_count());
+}
+
+/* ---- Test 4: Rapid Thread Churn + Abandoned Page Reclamation & Concurrent Adoption ---- */
+#define ABANDON_PRODUCERS 24
+#define ABANDON_PER_PROD  400
+
+static void *g_abandoned_objs[ABANDON_PRODUCERS * ABANDON_PER_PROD];
+
+static void *abandon_producer(void *arg) {
+    int pid = (int)(intptr_t)arg;
+    for (int i = 0; i < ABANDON_PER_PROD; i++) {
+        int cls = i % 16;
+        int sz = kClassSlotSizes[cls] - 8;
+        void *p = rc_alloc(sz, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        *(uint64_t *)p = (uint64_t)(pid * 10000 + i);
+        rc_mark_mt(p);
+        g_abandoned_objs[pid * ABANDON_PER_PROD + i] = p;
+    }
+    /* Exit WITHOUT freeing -> TLS destructor abandons all non-empty pages! */
+    return NULL;
+}
+
+typedef struct AbandonConsumerArg {
+    int start;
+    int end;
+} AbandonConsumerArg;
+
+static void *abandon_consumer(void *arg) {
+    AbandonConsumerArg *a = (AbandonConsumerArg *)arg;
+    for (int i = a->start; i < a->end; i++) {
+        void *p = g_abandoned_objs[i];
+        assert(p != NULL);
+        g_abandoned_objs[i] = NULL;
+        rc_drop(p);
+    }
+    return NULL;
+}
+
+static void *abandon_adopter(void *arg) {
+    (void)arg;
+    void *local[128];
+    for (int round = 0; round < 12; round++) {
+        for (int i = 0; i < 128; i++) {
+            int cls = i % 16;
+            local[i] = rc_alloc(kClassSlotSizes[cls] - 8, pack_hdr(1, 0, RC_DESC_NOSCAN));
+            *(uint64_t *)local[i] = (uint64_t)(round * 1000 + i);
+        }
+        for (int i = 0; i < 128; i++) rc_drop(local[i]);
+    }
+    return NULL;
+}
+
+static void test_thread_churn_abandon_and_adopt(void) {
+    int64_t ab_before = rc_pages_abandoned_count();
+
+    /* Wave A: pure Case-2b last-remote-freer abandoned page reclamation */
+    pthread_t prods[ABANDON_PRODUCERS];
+    for (int i = 0; i < ABANDON_PRODUCERS; i++) {
+        assert(pthread_create(&prods[i], NULL, abandon_producer, (void *)(intptr_t)i) == 0);
+    }
+    for (int i = 0; i < ABANDON_PRODUCERS; i++) pthread_join(prods[i], NULL);
+    assert(rc_pages_abandoned_count() > ab_before);
+
+    pthread_t cons[4];
+    AbandonConsumerArg cargs[4];
+    int total = ABANDON_PRODUCERS * ABANDON_PER_PROD;
+    for (int i = 0; i < 4; i++) {
+        cargs[i].start = (total / 4) * i;
+        cargs[i].end = (i == 3) ? total : (total / 4) * (i + 1);
+        assert(pthread_create(&cons[i], NULL, abandon_consumer, &cargs[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(cons[i], NULL);
+
+    /* Wave B: concurrent adoption racing with Case-2 remote frees (Case 2a + Case 2b) */
+    for (int i = 0; i < ABANDON_PRODUCERS; i++) {
+        assert(pthread_create(&prods[i], NULL, abandon_producer, (void *)(intptr_t)i) == 0);
+    }
+    for (int i = 0; i < ABANDON_PRODUCERS; i++) pthread_join(prods[i], NULL);
+
+    pthread_t adopters[4];
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_create(&cons[i], NULL, abandon_consumer, &cargs[i]) == 0);
+        assert(pthread_create(&adopters[i], NULL, abandon_adopter, NULL) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(cons[i], NULL);
+        pthread_join(adopters[i], NULL);
+    }
+
+    rc_trim();
+    assert(rc_pages_abandoned_count() > ab_before);
+    assert(rc_pages_adopted_count() + rc_pages_reclaimed_abandoned_count() > 0);
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("PASS [test_thread_churn_abandon_and_adopt] (abandoned=%lld adopted=%lld reclaimed_aband=%lld)\n",
+           (long long)rc_pages_abandoned_count(),
+           (long long)rc_pages_adopted_count(),
+           (long long)rc_pages_reclaimed_abandoned_count());
+}
+
+/* ---- Test 5: ForeignPtr Direct Destructor & RcHandle FFI Pin/Unpin ---- */
+static atomic_int g_fp_dtor_calls = 0;
+
+static void custom_fp_dtor(void *raw) {
+    atomic_fetch_add_explicit(&g_fp_dtor_calls, 1, memory_order_acq_rel);
+    free(raw);
+}
+
+typedef struct PinWorkerArg {
+    int64_t handle;
+} PinWorkerArg;
+
+static void *pin_worker(void *arg) {
+    PinWorkerArg *a = (PinWorkerArg *)arg;
+    for (int i = 0; i < 500; i++) {
+        void *fp = rc_deref(a->handle);
+        assert(fp != NULL);
+        void *raw = rc_foreign_ptr_get(fp);
+        assert(raw != NULL);
+        assert(*(uint64_t *)raw == 0xDEADBEEFCAFEBABEULL);
+        int64_t sub_h = rc_pin(fp);
+        assert(sub_h != 0 && rc_deref(sub_h) == fp);
+        rc_unpin(sub_h);
+    }
+    return NULL;
+}
+
+static void test_foreign_ptr_and_rc_pin(void) {
+    /* 1. Built-in 64-byte aligned ForeignPtr alloc */
+    void *fp1 = rc_foreign_ptr_alloc(100);
+    assert(fp1 != NULL);
+    void *raw1 = rc_foreign_ptr_get(fp1);
+    assert(raw1 != NULL && ((uintptr_t)raw1 & 63u) == 0u);
+    assert(*(uint64_t *)raw1 == 0ULL); /* zero-initialized */
+    assert(rc_external_live_bytes() == 128); /* 100 rounded up to 64B = 128 */
+    rc_drop(fp1);
+    assert(rc_external_live_bytes() == 0); /* deterministic immediate destruction! */
+
+    /* 2. Custom ForeignPtr + multi-thread RcHandle pin/deref/unpin */
+    uint64_t *buf = (uint64_t *)malloc(256);
+    assert(buf != NULL);
+    *buf = 0xDEADBEEFCAFEBABEULL;
+    void *fp2 = rc_foreign_ptr_new(buf, custom_fp_dtor, 256);
+    assert(rc_external_live_bytes() == 256);
+    assert(atomic_load(&g_fp_dtor_calls) == 0);
+
+    int64_t h = rc_pin(fp2);
+    assert(h != 0);
+    assert(rc_pinned_count() == 1);
+    assert(rc_load_count(fp2) == -2); /* upgraded to MT + retained by pin! */
+
+    /* Drop original owner ref while pin keeps ForeignPtr alive */
+    rc_drop(fp2);
+    assert(rc_load_count(fp2) == -1);
+    assert(atomic_load(&g_fp_dtor_calls) == 0);
+    assert(rc_external_live_bytes() == 256);
+
+    pthread_t thrs[4];
+    PinWorkerArg parg = { h };
+    for (int i = 0; i < 4; i++) assert(pthread_create(&thrs[i], NULL, pin_worker, &parg) == 0);
+    for (int i = 0; i < 4; i++) pthread_join(thrs[i], NULL);
+
+    assert(atomic_load(&g_fp_dtor_calls) == 0);
+    rc_unpin(h);
+    assert(atomic_load(&g_fp_dtor_calls) == 1); /* destroyed synchronously on last unpin! */
+    assert(rc_pinned_count() == 0);
+    assert(rc_external_live_bytes() == 0);
+
+    /* Null handle safety */
+    assert(rc_pin(NULL) == 0);
+    assert(rc_deref(0) == NULL);
+    rc_unpin(0);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("PASS [test_foreign_ptr_and_rc_pin]\n");
+}
+
+int main(void) {
+    test_all_classes_and_large();
+    test_immortal_and_saturation();
+    test_mt_remote_free_stress();
+    test_thread_churn_abandon_and_adopt();
+    test_foreign_ptr_and_rc_pin();
+    rc_thread_detach();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    printf("RC_W1_ALL_TESTS_OK\n");
+    return 0;
+}
+EOF
+
+echo "[2/5] Building & running Release (-O2) Wave R1 RC stress suite..."
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/rc_w1.ll" -o "$TMP_DIR/rel_rc_w1.o"
+"$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_pal.c -o "$TMP_DIR/rel_pal.o"
+"$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/rel_stress.o"
+"$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/rel_stress.o" "$TMP_DIR/rel_rc_w1.o" "$TMP_DIR/rel_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_rel"
+"$TMP_DIR/rc_w1_rel"
+
+echo "[3/5] Building & running ASan + UBSan Wave R1 RC stress suite..."
+ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_asan.ll"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_asan.ll" -o "$TMP_DIR/asan_rc_w1.o"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $ASAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/asan_pal.o"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $ASAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/asan_stress.o"
+"$CC" $HOST_CC_TARGET -O1 -g $ASAN_FLAGS $HOST_PTHREAD "$TMP_DIR/asan_stress.o" "$TMP_DIR/asan_rc_w1.o" "$TMP_DIR/asan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_asan"
+"$TMP_DIR/rc_w1_asan"
+
+echo "[4/5] Building & running TSan Wave R1 RC stress suite..."
+TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_tsan.ll"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_tsan.ll" -o "$TMP_DIR/tsan_rc_w1.o"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $TSAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/tsan_pal.o"
+"$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $TSAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/tsan_stress.o"
+"$CC" $HOST_CC_TARGET -O1 -g $TSAN_FLAGS $HOST_PTHREAD "$TMP_DIR/tsan_stress.o" "$TMP_DIR/tsan_rc_w1.o" "$TMP_DIR/tsan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_tsan"
+"$TMP_DIR/rc_w1_tsan"
+
+echo "[5/5] Running Sidra-side FFI smoke test against Wave R1 RC runtime..."
+cat > "$TMP_DIR/sidra_rc_smoke.sdr" << 'EOF'
+extern "rc_alloc" def rcAlloc(payloadBytes: Int, hdrImm: Int): Ptr
+extern "rc_dup" def rcDup(p: Option Ptr): Void
+extern "rc_drop" def rcDrop(p: Option Ptr): Void
+extern "rc_load_count" def rcLoadCount(p: Ptr): Int32
+extern "rc_foreign_ptr_alloc" def rcForeignPtrAlloc(sz: Int): Ptr
+extern "rc_external_live_bytes" def rcExternalLiveBytes(): Int
+extern "rc_pin" def rcPin(p: Option Ptr): Int
+extern "rc_unpin" def rcUnpin(h: Int): Void
+extern "rc_pinned_count" def rcPinnedCount(): Int
+extern "rc_trim" def rcTrim(): Void
+extern "rc_live_bytes" def rcLiveBytes(): Int
+extern "rc_thread_detach" def rcThreadDetach(): Void
+
+def main(): Void = {
+    let p = rcAlloc(24, 1);
+    rcDup(Some(p));
+    let c1 = i32ToInt(rcLoadCount(p));
+    let h = rcPin(Some(p));
+    let c2 = i32ToInt(rcLoadCount(p));
+    rcDrop(Some(p));
+    rcDrop(Some(p));
+    rcUnpin(h);
+
+    let fp = rcForeignPtrAlloc(256);
+    let ext1 = rcExternalLiveBytes();
+    rcDrop(Some(fp));
+    let ext2 = rcExternalLiveBytes();
+
+    rcThreadDetach();
+    rcTrim();
+    let ok = c1 == 2 && c2 == -3 && ext1 == 256 && ext2 == 0 && rcPinnedCount() == 0 && rcLiveBytes() == 0;
+    printLn(if (ok) "SIDRA_RC_W1_SMOKE_OK" else "SIDRA_RC_W1_SMOKE_BAD")
+}
+EOF
+"$SIDRA_BIN" --no-project -O2 -e "$TMP_DIR/sidra_rc_smoke.sdr" -o "$TMP_DIR/sidra_rc_smoke.ll"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/sidra_rc_smoke.ll" -o "$TMP_DIR/sidra_rc_smoke.o"
+RT_LIB="${SIDRA_RUNTIME:-}"
+if [ -z "$RT_LIB" ]; then
+    if [ -f "./build/libsidra_runtime.a" ]; then
+        RT_LIB="./build/libsidra_runtime.a"
+    elif [ -f "$HOME/.sidra/lib/libsidra_runtime.a" ]; then
+        RT_LIB="$HOME/.sidra/lib/libsidra_runtime.a"
+    fi
+fi
+if [ -n "$RT_LIB" ] && [ -f "$RT_LIB" ]; then
+    "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/sidra_rc_smoke.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/sidra_rc_smoke"
+    OUT="$("$TMP_DIR/sidra_rc_smoke")"
+    echo "$OUT"
+    test "$OUT" = "SIDRA_RC_W1_SMOKE_OK"
+else
+    echo "WARN: libsidra_runtime.a not found; skipped Sidra link smoke test"
+fi
+
+echo "PASS [rc_slab_w1]: Release + ASan/UBSan + TSan + Sidra interop all passed with 0 leak / 0 data race"

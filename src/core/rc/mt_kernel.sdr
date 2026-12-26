@@ -1,0 +1,265 @@
+// Pure Verified Biased ST -> MT Monotonic Upgrade & Static ST-Only Specialization Kernels
+// (`core.rc.mt_kernel`)
+//
+// Zero-dependency Spec-First single source of truth shared by:
+//   - `src/core/rc/classify.sdr`      (static `!Send` / non-concurrent ST-only specialization & publish boundary classification)
+//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade before shell immortalization & unbox fast-move threshold)
+//   - `verify/rc_conc_handoff_protocol.sdr` (unbounded inductive proof of cross-thread publish & zero ST/MT race)
+//
+// Proves via `sidra verify --equiv`:
+//   - `rcDupStOnlyFast=rcDupBiasedOnSt`   (ST-only dup == Biased dup on `rc in [0, INT32_MAX]`)
+//   - `rcDropStOnlyFast=rcDropBiasedOnSt` (ST-only drop == Biased drop on `rc in [0, INT32_MAX]`)
+//   - `rcDupBiasedFast=rcDupBiasedSpec`   (unsigned biased fast-path == canonical spec on full `int32`)
+//   - `rcDropBiasedFast=rcDropBiasedSpec` (unsigned biased fast-path == canonical spec on full `int32`)
+
+// ============================================================================
+// 1. Six Cross-Thread Publish Boundaries (RFC §2)
+// ============================================================================
+
+pub data ConcPublishKind {
+    PubNone,
+    PubTaskSpawn,
+    PubFiberSpawn,
+    PubActorMsg,
+    PubChanSend,
+    PubMVarPut,
+    PubParOrPin,
+} : Eq
+
+pub verified def rcClassifyPublishKind(
+    isTaskSpawn: Bool,
+    isFiberSpawn: Bool,
+    isActorMsg: Bool,
+    isChanSend: Bool,
+    isMVarPut: Bool,
+    isParOrPin: Bool
+): ConcPublishKind
+    ensures r ->
+        ((!isTaskSpawn && !isFiberSpawn && !isActorMsg && !isChanSend && !isMVarPut && !isParOrPin) <==> r == PubNone)
+        && (isTaskSpawn ==> r == PubTaskSpawn)
+        && ((!isTaskSpawn && isFiberSpawn) ==> r == PubFiberSpawn)
+        && ((!isTaskSpawn && !isFiberSpawn && isActorMsg) ==> r == PubActorMsg)
+        && ((!isTaskSpawn && !isFiberSpawn && !isActorMsg && isChanSend) ==> r == PubChanSend)
+        && ((!isTaskSpawn && !isFiberSpawn && !isActorMsg && !isChanSend && isMVarPut) ==> r == PubMVarPut)
+        && ((!isTaskSpawn && !isFiberSpawn && !isActorMsg && !isChanSend && !isMVarPut && isParOrPin) ==> r == PubParOrPin)
+= if (isTaskSpawn) PubTaskSpawn
+    else if (isFiberSpawn) PubFiberSpawn
+    else if (isActorMsg) PubActorMsg
+    else if (isChanSend) PubChanSend
+    else if (isMVarPut) PubMVarPut
+    else if (isParOrPin) PubParOrPin
+    else PubNone
+
+pub verified def rcPublishRequiresMarkMt(kind: ConcPublishKind): Bool
+    ensures r -> r <==> kind != PubNone
+= kind != PubNone
+
+// ============================================================================
+// 2. Static ST-Only Specialization & Global Handoff Decision Kernels
+// ============================================================================
+
+// Decides whether a type/binding can statically omit MT atomic branches (`RcStOnly`):
+//   1. Non-RC / stack-or-region confined values never emit RC (`false` -> `RcNone`).
+//   2. Always-MT runtime handles (`MVar`/`Chan`/`Task`/`Actor`/`CancelHandle`/`AtomicInt`/`$EffCont`)
+//      start at `rc = -1` and MUST NEVER use `RcStOnly`.
+//   3. Programs with zero concurrency boundaries and zero `gcPin` specialize ALL RC types to `RcStOnly`.
+//   4. In concurrent programs without `gcPin`, boxed `!Send` heap objects (`Cell`, `MutArray`,
+//      `ForeignPtr`, boxed `!Send` ADTs) cannot cross any of the 6 publish boundaries, so their
+//      own header `rc` stays strictly non-negative (`[0, INT32_MAX]`) and specializes to `RcStOnly`.
+//   5. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
+//      their mode is resolved per-field (`rcModeJoin`), so this predicate returns `false` in
+//      concurrent programs to prevent dropping an MT `Send` field through an ST-only helper.
+pub verified def rcShouldSpecializeStOnly(
+    needsRc: Bool,
+    isConfined: Bool,
+    isHeapBox: Bool,
+    isNonSend: Bool,
+    hasAlwaysMtHandle: Bool,
+    programHasConc: Bool,
+    programHasGcPin: Bool
+): Bool
+    ensures r ->
+        ((!needsRc || isConfined || hasAlwaysMtHandle) ==> !r)
+        && ((needsRc && !isConfined && !hasAlwaysMtHandle && !programHasConc && !programHasGcPin) ==> r)
+        && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && isNonSend && !programHasGcPin) ==> r)
+        && ((r && (programHasConc || programHasGcPin)) ==> (isHeapBox && isNonSend && !programHasGcPin && !hasAlwaysMtHandle))
+= needsRc && !isConfined && !hasAlwaysMtHandle
+    && ((!programHasConc && !programHasGcPin) || (isHeapBox && isNonSend && !programHasGcPin))
+
+// Dynamically initialized non-deeply-immutable `Send` globals (e.g. a top-level `Send` closure
+// capturing heap `String`s) MUST run `rc_mark_mt` BEFORE `rc_mark_shell_immortal` in concurrent
+// programs so worker threads reading captured children never race on ST refcounts.
+// `!Send` globals (e.g. `Cell`/`MutArray`) keep their children ST-only (`false`).
+pub verified def rcGlobalNeedsMtBeforeImmortal(
+    deeplyImmutable: Bool,
+    isNonSend: Bool,
+    programHasConc: Bool
+): Bool
+    ensures r ->
+        (deeplyImmutable ==> !r)
+        && (isNonSend ==> !r)
+        && (!programHasConc ==> !r)
+        && (r <==> (!deeplyImmutable && !isNonSend && programHasConc))
+= !deeplyImmutable && !isNonSend && programHasConc
+
+// Direct-MT concurrency/FFI box allocation decision:
+// Only allocate with `rc = -1` and statically upgrade inner RC fields to MT when BOTH:
+//   1. the operation is a cross-thread concurrency/FFI publish boundary (`isConcBoundary`), AND
+//   2. the program has concurrency (`programHasConc`), so `RcStOnly` drop helpers in
+//      single-threaded programs (and single-owner Layer 3 effect yield/resume boxes) never
+//      receive negative MT `rc = -1` payloads that ST-only drops would skip.
+pub verified def rcBoxAllocUsesMt(isConcBoundary: Bool, programHasConc: Bool): Bool
+    ensures r ->
+        (!isConcBoundary ==> !r)
+        && (!programHasConc ==> !r)
+        && (r <==> (isConcBoundary && programHasConc))
+= isConcBoundary && programHasConc
+
+// Concurrent MVar/Chan box consumption decision:
+// After removing a box from `MVar.val_box` under `m.mu`, an `acquire` load of `box.rc`
+// equal to `1` or `-1` proves all prior concurrent `mvarRead` readers have already released
+// their references, allowing zero-dup fast move + `rc_free_raw(box)`. Any shared count
+// (`|rc| > 1`) or immortal count (`0`) must dup the inner value and `rc_drop(box)`.
+pub def rcUnboxShouldFastMove(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r ->
+        (r <==> (rc == 1 || rc == -1))
+        && ((rc == 0 || rc > 1 || rc < -1) ==> !r)
+= rc == 1 || rc == -1
+
+// ============================================================================
+// 3. Monotonic Irreversible ST -> MT Upgrade & O(1) Traversal Pruning
+// ============================================================================
+
+// O(1) pruning predicate for `rc_mark_mt` iterative DFS:
+// Only positive ST counts (`rc > 0`) require upgrading and child traversal;
+// Immortal (`0`) and already-MT (`< 0`) nodes are skipped immediately.
+pub def rcMarkMtShouldTraverse(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> (r <==> rc > 0) && (rc <= 0 ==> !r)
+= rc > 0
+
+// Monotonic irreversible ST -> MT upgrade:
+//   - active ST `k in [1, INT32_MAX - 1]` -> active MT `-k in [-INT32_MAX, -1]`
+//   - saturated ST `INT32_MAX` -> saturated MT `INT32_MIN` (absorbing)
+//   - Immortal (`0`) and already-MT (`< 0`) -> unchanged (idempotent)
+// Postconditions prove `r <= 0`, strict magnitude preservation on active ST,
+// saturation preservation, and idempotence (`rc <= 0 ==> r == rc`).
+pub def rcUpgradeMtMonotonic(rc: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r >= -2147483648 && r <= 0
+        && ((rc >= 1 && rc <= 2147483646) ==> r == 0 - rc)
+        && (rc == 2147483647 ==> r == -2147483648)
+        && (rc <= 0 ==> r == rc)
+        && (rc == 0 <==> r == 0)
+        && (rc != 0 <==> r < 0)
+= if (rc <= 0) rc
+    else if (rc == 2147483647) -2147483648
+    else 0 - rc
+
+// ============================================================================
+// 4. Canonical Spec vs Single-Comparison Fast Paths (`--equiv` Verified)
+// ============================================================================
+
+// Canonical mathematical specification of Biased ST/MT `dup` over full `int32`.
+pub def rcDupBiasedSpec(rc: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r >= -2147483648 && r <= 2147483647
+        && ((rc == 0 || rc == 2147483647 || rc == -2147483648) ==> r == rc)
+        && ((rc >= 1 && rc <= 2147483646) ==> r == rc + 1)
+        && ((rc >= -2147483647 && rc <= -1) ==> r == rc - 1)
+        && (rc > 0 ==> r > 0)
+        && (rc < 0 ==> r < 0)
+= if (rc == 0 || rc == 2147483647 || rc == -2147483648) rc
+    else if (rc > 0) rc + 1
+    else rc - 1
+
+// Unsigned-biased LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcBiasedMt` `dup`.
+// Proved equivalent to `rcDupBiasedSpec` via `--equiv rcDupBiasedFast=rcDupBiasedSpec`.
+pub def rcDupBiasedFast(rc: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r -> r >= -2147483648 && r <= 2147483647
+= {
+    let t = (rc - 1) & 4294967295;
+    if (t < 2147483646) rc + 1
+    else {
+        let mtOff = (rc + 2147483647) & 4294967295;
+        if (mtOff < 2147483647) rc - 1
+        else rc
+    }
+}
+
+// Restricted Biased `dup` specification on the ST/Immortal domain `rc in [0, INT32_MAX]`.
+pub def rcDupBiasedOnSt(rc: Int): Int
+    requires rc >= 0 && rc <= 2147483647
+    ensures r -> r >= 0 && r <= 2147483647
+= rcDupBiasedSpec(rc)
+
+// Single-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `dup`.
+// Proved equivalent to `rcDupBiasedOnSt` via `--equiv rcDupStOnlyFast=rcDupBiasedOnSt`.
+pub def rcDupStOnlyFast(rc: Int): Int
+    requires rc >= 0 && rc <= 2147483647
+    ensures r -> r >= 0 && r <= 2147483647
+= {
+    let t = (rc - 1) & 4294967295;
+    if (t < 2147483646) rc + 1 else rc
+}
+
+// Canonical mathematical specification of Biased ST/MT `drop` over full `int32`.
+pub def rcDropBiasedSpec(rc: Int): (Int, Bool)
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, shouldFree) ->
+            nextRc >= -2147483648 && nextRc <= 2147483647
+            && (shouldFree <==> (rc == 1 || rc == -1))
+            && (shouldFree ==> nextRc == 0)
+            && ((rc == 0 || rc == 2147483647 || rc == -2147483648) ==> (nextRc == rc && !shouldFree))
+            && ((rc >= 2 && rc <= 2147483646) ==> (nextRc == rc - 1 && !shouldFree))
+            && ((rc >= -2147483647 && rc <= -2) ==> (nextRc == rc + 1 && !shouldFree))
+    }
+= if (rc == 1 || rc == -1) (0, true)
+    else if (rc == 0 || rc == 2147483647 || rc == -2147483648) (rc, false)
+    else if (rc > 1) (rc - 1, false)
+    else (rc + 1, false)
+
+// Unsigned-biased LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcBiasedMt` `drop`.
+// Proved equivalent to `rcDropBiasedSpec` via `--equiv rcDropBiasedFast=rcDropBiasedSpec`.
+pub def rcDropBiasedFast(rc: Int): (Int, Bool)
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, shouldFree) -> nextRc >= -2147483648 && nextRc <= 2147483647
+            && (shouldFree ==> nextRc == 0)
+    }
+= {
+    let t = (rc - 1) & 4294967295;
+    if (t == 0) (0, true)
+    else if (t < 2147483646) (t, false)
+    else {
+        let mtOff = (rc + 2147483647) & 4294967295;
+        if (mtOff < 2147483647) {
+            if (rc == -1) (0, true) else (rc + 1, false)
+        } else (rc, false)
+    }
+}
+
+// Restricted Biased `drop` specification on the ST/Immortal domain `rc in [0, INT32_MAX]`.
+pub def rcDropBiasedOnSt(rc: Int): (Int, Bool)
+    requires rc >= 0 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, _) -> nextRc >= 0 && nextRc <= 2147483647
+    }
+= rcDropBiasedSpec(rc)
+
+// Single-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `drop`.
+// Proved equivalent to `rcDropBiasedOnSt` via `--equiv rcDropStOnlyFast=rcDropBiasedOnSt`.
+pub def rcDropStOnlyFast(rc: Int): (Int, Bool)
+    requires rc >= 0 && rc <= 2147483647
+    ensures res -> match res {
+        (nextRc, _) -> nextRc >= 0 && nextRc <= 2147483647
+    }
+= {
+    let t = (rc - 1) & 4294967295;
+    if (t == 0) (0, true)
+    else if (t < 2147483646) (t, false)
+    else (rc, false)
+}

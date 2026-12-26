@@ -187,18 +187,31 @@ run_sidra(["build", "-e", "--no-cache", "-o", ir1_h, src_h1024], jobs="1")
 run_sidra(["build", "-e", "--no-cache", "-o", ir4_h, src_h1024], jobs="4")
 assert open(ir1_h, "rb").read() == open(ir4_h, "rb").read(), "onlyhof_1024 IR mismatch between JOBS=1 and JOBS=4"
 
-def median_check_ms(path, runs=5):
-    ts = []
-    run_sidra(["check", "--no-cache", path], jobs="1")
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        run_sidra(["check", "--no-cache", path], jobs="1")
-        ts.append((time.perf_counter() - t0) * 1000.0)
-    ts.sort()
-    return ts[len(ts) // 2]
+# Interleave 1024 and 4096 measurements and measure child CPU time (user+sys) on POSIX
+# so OS preemption from sibling parallel test sections does not distort scaling ratios.
+try:
+    import resource
+    def child_cpu_ms():
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return (ru.ru_utime + ru.ru_stime) * 1000.0
+except ImportError:
+    def child_cpu_ms():
+        return time.perf_counter() * 1000.0
 
-t_1024 = median_check_ms(src_h1024)
-t_4096 = median_check_ms(src_h4096)
+run_sidra(["check", "--no-cache", src_h1024], jobs="1")
+run_sidra(["check", "--no-cache", src_h4096], jobs="1")
+ts_1024 = []
+ts_4096 = []
+for _ in range(5):
+    t0 = child_cpu_ms()
+    run_sidra(["check", "--no-cache", src_h1024], jobs="1")
+    ts_1024.append(child_cpu_ms() - t0)
+    t1 = child_cpu_ms()
+    run_sidra(["check", "--no-cache", src_h4096], jobs="1")
+    ts_4096.append(child_cpu_ms() - t1)
+
+t_1024 = min(ts_1024)
+t_4096 = min(ts_4096)
 ratio = t_4096 / max(t_1024, 1.0)
 assert ratio < 5.5, f"onlyhof scaling looks superlinear: T(1024)={t_1024:.1f}ms, T(4096)={t_4096:.1f}ms (ratio={ratio:.2f})"
 

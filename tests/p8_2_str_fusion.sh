@@ -239,7 +239,7 @@ assert "ptrtoint" not in fmt_ir, f"Unexpected ptrtoint in @__sdr_fmt_i64_tail\n{
 cf_ir = fn_body("hotConcatFmt")
 assert "@std.str.intToStr" not in cf_ir and "@std.str.i32ToStr" not in cf_ir and "@std.str.i64ToStr" not in cf_ir and "@std.str.boolToStr" not in cf_ir, f"hotConcatFmt still calls std.str formatters:\n{cf_ir}"
 assert "@__sdr_fmt_i64_tail" in cf_ir and "!range !" in cf_ir, f"hotConcatFmt should call @__sdr_fmt_i64_tail with !range:\n{cf_ir}"
-allocs = re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', cf_ir)
+allocs = re.findall(r'@rc_alloc(?:_small|_large)?\(', cf_ir)
 assert len(allocs) == 1, f"Expected single string allocation in hotConcatFmt, got {len(allocs)}:\n{cf_ir}"
 
 sc_ir = fn_body("hotStrConcatFn")
@@ -247,7 +247,7 @@ assert "@std.str.intToStr" not in sc_ir and "@std.str.boolToStr" not in sc_ir, f
 assert "@__sdr_fmt_i64_tail" in sc_ir, f"hotStrConcatFn should fuse via @__sdr_fmt_i64_tail:\n{sc_ir}"
 
 fold_ir = fn_body("hotConstFold")
-assert "@__sdr_fmt_i64_tail" not in fold_ir and "@gc_alloc" not in fold_ir and "@__sdr_tlab" not in fold_ir, f"hotConstFold should constant-fold to .rodata with 0 allocs:\n{fold_ir}"
+assert "@__sdr_fmt_i64_tail" not in fold_ir and "@rc_alloc" not in fold_ir, f"hotConstFold should constant-fold to .rodata with 0 allocs:\n{fold_ir}"
 assert "k=42,neg=-7,min=-9223372036854775808,i32=-2147483648,b=true,false" in ll, "Expected folded .rodata string constant in IR"
 
 st_ir = fn_body("hotStandalone")
@@ -263,14 +263,14 @@ assert "std.bytes.ensureExtra" in bp_builder_ir, f"hotBytesPushBuilder should pr
 ensure_idx = bp_builder_ir.index("std.bytes.ensureExtra")
 first_push_idx = bp_builder_ir.index("std.bytes.bytesPushStr")
 assert ensure_idx < first_push_idx, f"hotBytesPushBuilder must call ensureExtra before pushes:\n{bp_builder_ir}"
-assert "@gc_alloc" not in bp_builder_ir and "@__sdr_tlab" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO heap String allocations:\n{bp_builder_ir}"
+assert "@rc_alloc" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO heap String allocations:\n{bp_builder_ir}"
 
 res_ir = fn_body("hotBytesPushReserve")
 ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*ensureExtra"?\(', res_ir)]
 push_calls = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', res_ir)]
 assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve expected 1 pre-reserve ensureExtra + 4 pushes:\n{res_ir}"
 assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"ensureExtra must execute strictly before the 3 fused segment pushes:\n{res_ir}"
-assert "bytesToString" not in res_ir or len(re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
+assert "bytesToString" not in res_ir or len(re.findall(r'@rc_alloc(?:_small|_large)?\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
 
 exact_int_ir = fn_body("hotBytesPushExactIntReserve")
 assert "@__sdr_fmt_i64_tail" in exact_int_ir and "bytesPushInt" not in exact_int_ir, f"hotBytesPushExactIntReserve should format int via @__sdr_fmt_i64_tail:\n{exact_int_ir}"
@@ -283,7 +283,7 @@ single_int_ir = fn_body("hotBytesPushSingleIntExact")
 assert "@__sdr_fmt_i64_tail" in single_int_ir and "bytesPushInt" not in single_int_ir, f"hotBytesPushSingleIntExact must use @__sdr_fmt_i64_tail without bytesPushInt:\n{single_int_ir}"
 single_pushes = re.findall(r'call\b[^\n]*bytesPushStr"?\(', single_int_ir)
 assert len(single_pushes) == 1, f"hotBytesPushSingleIntExact should call bytesPushStr once:\n{single_int_ir}"
-single_allocs = re.findall(r'@(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', single_int_ir)
+single_allocs = re.findall(r'@rc_alloc(?:_small|_large)?\(', single_int_ir)
 assert len(single_allocs) == 1, f"Expected single final concat alloc in hotBytesPushSingleIntExact, got {len(single_allocs)}:\n{single_int_ir}"
 
 scoped_ir = fn_body("hotScopedFmt")
@@ -511,7 +511,7 @@ verify_ir "$TMP_DIR/p82_fs.ll"
 "$PYTHON" - "$TMP_DIR/p82_fs.ll" << 'PYEOF'
 import sys
 ll = open(sys.argv[1]).read()
-assert "@gc_alloc" not in ll and "@__sdr_tlab" not in ll, f"Freestanding ScopedStorage IR leaked GC calls:\n{ll}"
+assert "@rc_alloc" not in ll and "@gc_alloc" not in ll, f"Freestanding ScopedStorage IR leaked heap alloc calls:\n{ll}"
 PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/p82_fs.ll" -x c "$TMP_DIR/p82_fs_probe.c" -o "$TMP_DIR/p82_fs$EXE_EXT"
 assert_eq "p82_freestanding_str_concat" "1114:306" "$("$TMP_DIR/p82_fs$EXE_EXT")"

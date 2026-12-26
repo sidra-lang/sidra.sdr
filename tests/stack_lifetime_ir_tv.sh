@@ -2,7 +2,7 @@
 # End-to-end LLVM IR Stack & Lifetime Translation Validation test suite.
 # Builds the pure-Sidra validator (`tools/ir_stack_verify.sdr` + Z3-verified
 # `tools/ir_stack_verify/kernel.sdr`) and checks:
-#   1. Positive corpus: `stage2.ll`, `runtime.ll` (+ `conc.ll`, `gc_verify.ll`, `sys_fs.ll`),
+#   1. Positive corpus: `stage2.ll`, `runtime.ll` (+ `conc.ll`, `sys_fs.ll`),
 #      and comprehensive Wave 2a IR (const/dyn `local stackBytes`, `Buf`/`offset`,
 #      small-type `local cell`, `while`/`for` + `break`/`continue`/`exit`, nested `stacksave`,
 #      `withAlloca`, both `-O0` verbose and default compact IR).
@@ -84,7 +84,7 @@ else
 fi
 assert_tv_ok "pos_runtime_ll" "$RUNTIME_LL"
 
-for _rt_mod in conc gc_verify sys_fs; do
+for _rt_mod in conc sys_fs; do
     if [ -f "build/${_rt_mod}.ll" ]; then
         assert_tv_ok "pos_${_rt_mod}_ll" "build/${_rt_mod}.ll"
     fi
@@ -1416,5 +1416,123 @@ IR
 verify_ir "$TMP_DIR/neg_uninit_closure_atomic.ll"
 assert_tv_err "neg_uninit_closure_atomicrmw" "$TMP_DIR/neg_uninit_closure_atomic.ll" "@bad_atomicrmw_uninit" "uninit-closure-alloca"
 assert_tv_err "neg_uninit_closure_cmpxchg" "$TMP_DIR/neg_uninit_closure_atomic.ll" "@bad_cmpxchg_uninit" "uninit-closure-alloca"
+
+# ============================================================================
+# 9. Wave R4 Perceus `$RcReuseTok` Linear / Affine Balance Verification
+# ============================================================================
+
+# W4-Pos: Balanced reset -> branch (reuse_take vs free_tok) + TRMC loop re-entry
+cat > "$TMP_DIR/w4_reuse_tok_ok.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+declare ptr @__sdr_rc_reuse_take(ptr) nounwind
+declare void @__sdr_rc_free_tok(ptr) nounwind
+
+define ptr @good_reuse_tok_branch_and_loop(ptr %p, i1 %keep, i1 %cont) {
+entry:
+  br label %loop
+loop:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  br i1 %keep, label %do_reuse, label %do_free
+do_reuse:
+  %node = call ptr @__sdr_rc_reuse_take(ptr %tok)
+  br label %merge
+do_free:
+  call void @__sdr_rc_free_tok(ptr %tok)
+  br label %merge
+merge:
+  %res = phi ptr [ %node, %do_reuse ], [ null, %do_free ]
+  br i1 %cont, label %loop, label %done
+done:
+  ret ptr %res
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_ok.ll"
+assert_tv_ok "w4_reuse_tok_ok" "$TMP_DIR/w4_reuse_tok_ok.ll"
+
+# W4-Neg1: Unconsumed token leaked at normal exit
+cat > "$TMP_DIR/w4_reuse_tok_leak_exit.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+
+define void @bad_reuse_tok_leak_exit(ptr %p) {
+entry:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_leak_exit.ll"
+assert_tv_err "w4_reuse_tok_leak_exit" "$TMP_DIR/w4_reuse_tok_leak_exit.ll" "@bad_reuse_tok_leak_exit" "reuse-tok-leak-at-exit"
+
+# W4-Neg2: Double consumption (reuse_take + free_tok / double reuse)
+cat > "$TMP_DIR/w4_reuse_tok_double.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+declare ptr @__sdr_rc_reuse_take(ptr) nounwind
+declare void @__sdr_rc_free_tok(ptr) nounwind
+
+define ptr @bad_reuse_tok_double(ptr %p) {
+entry:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  %n1 = call ptr @__sdr_rc_reuse_take(ptr %tok)
+  call void @__sdr_rc_free_tok(ptr %tok)
+  ret ptr %n1
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_double.ll"
+assert_tv_err "w4_reuse_tok_double" "$TMP_DIR/w4_reuse_tok_double.ll" "@bad_reuse_tok_double" "reuse-tok-double-consume"
+
+# W4-Neg3: Loop back-edge re-entering reset without consuming prior token
+cat > "$TMP_DIR/w4_reuse_tok_loop_leak.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+declare void @__sdr_rc_free_tok(ptr) nounwind
+
+define void @bad_reuse_tok_loop_leak(ptr %p, i1 %cont) {
+entry:
+  br label %loop
+loop:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  br i1 %cont, label %loop, label %done
+done:
+  call void @__sdr_rc_free_tok(ptr %tok)
+  ret void
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_loop_leak.ll"
+assert_tv_err "w4_reuse_tok_loop_leak" "$TMP_DIR/w4_reuse_tok_loop_leak.ll" "@bad_reuse_tok_loop_leak" "conflicting-lifetime-or-stack-state"
+
+# W4-Neg4: Asymmetric branch (L2 abort/else forgets `$rc_free_tok`) -> conflict at exit
+cat > "$TMP_DIR/w4_reuse_tok_asym_branch.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+declare ptr @__sdr_rc_reuse_take(ptr) nounwind
+
+define ptr @bad_reuse_tok_asym_branch(ptr %p, i1 %ok) {
+entry:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  br i1 %ok, label %hit, label %abort_miss
+hit:
+  %n = call ptr @__sdr_rc_reuse_take(ptr %tok)
+  br label %done
+abort_miss:
+  br label %done
+done:
+  %res = phi ptr [ %n, %hit ], [ null, %abort_miss ]
+  ret ptr %res
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_asym_branch.ll"
+assert_tv_err "w4_reuse_tok_asym_branch" "$TMP_DIR/w4_reuse_tok_asym_branch.ll" "@bad_reuse_tok_asym_branch" "conflicting-lifetime-or-stack-state"
+
+# W4-Neg5: Returning raw unconsumed reuse token directly
+cat > "$TMP_DIR/w4_reuse_tok_ret_escape.ll" << 'IR'
+declare ptr @__sdr_rc_reset_0(ptr) nounwind
+declare void @__sdr_rc_free_tok(ptr) nounwind
+
+define ptr @bad_reuse_tok_ret_escape(ptr %p) {
+entry:
+  %tok = call ptr @__sdr_rc_reset_0(ptr %p)
+  call void @__sdr_rc_free_tok(ptr %tok)
+  ret ptr %tok
+}
+IR
+verify_ir "$TMP_DIR/w4_reuse_tok_ret_escape.ll"
+assert_tv_err "w4_reuse_tok_ret_escape" "$TMP_DIR/w4_reuse_tok_ret_escape.ll" "@bad_reuse_tok_ret_escape" "reuse-tok-return-escape"
 
 echo "All LLVM IR stack & lifetime Translation Validation tests passed!"

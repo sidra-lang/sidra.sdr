@@ -404,7 +404,7 @@ use std.option.{Option, Some, None}
 use std.str.{intToStr}
 use std.vec.{Vec, vecNew, vecPush}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 
 effect State s {
     def get(): s,
@@ -946,7 +946,7 @@ use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 extern "sdr_fiber_current_worker_id" def curWorkerId(): Int32
 
 effect Yield { def yield(x: Int): Int }
@@ -1044,7 +1044,7 @@ run_native_evac_gc "t09b_os_thread_lazy_stack" "$TMP_DIR/t09b_os_thread_lazy_sta
 # 9c. Dropped continuations holding 1 MiB ScopedPtrArray free slabs without leaking
 cat > "$TMP_DIR/t09c_dropped_scoped_no_leak.sdr" << 'EOF'
 use std.str.intToStr
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 effect Yield { def yield(x: Int): Int }
 
 def allocBigScopedAndSuspend(id: Int): Int / Yield = {
@@ -1219,7 +1219,7 @@ m = re.search(r"define internal .*@__sdr_fn_captureWith2OpReader\(.*?\n(.*?\n)\}
 assert m, "missing captureWith2OpReader in IR"
 body = m.group(1)
 assert "alloca { ptr," not in body, "Reader handler closures were stack-allocated instead of $ev$heap$!"
-assert body.count("@__sdr_tlab_alloc_masked") >= 2, "expected heap-allocated $ev$heap$ handler closures"
+assert body.count("@rc_alloc_small") >= 2, "expected heap-allocated $ev$heap$ handler closures"
 PYEOF
 echo "PASS [t09e_ev_heap_dir_arg_ir]"
 PASS=$((PASS + 1))

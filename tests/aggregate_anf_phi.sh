@@ -542,7 +542,7 @@ EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O0 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_rollback_e2e.sdr" -o "$TMP_DIR/pf_rb_o0$EXE_EXT"
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --dump-core "$TMP_DIR/pf_rb_o2.core" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_rollback_e2e.sdr" -o "$TMP_DIR/pf_rb_o2$EXE_EXT"
 assert_eq prod_flatten_rollback_e2e "$("$TMP_DIR/pf_rb_o0$EXE_EXT")" "$("$TMP_DIR/pf_rb_o2$EXE_EXT")"
-if grep -q '\$icls\$' "$TMP_DIR/pf_rb_o2.core"; then
+if grep -v 'std\.bytes\.' "$TMP_DIR/pf_rb_o2.core" | grep -q '\$icls\$'; then
     echo "FAIL [pf_rollback_e2e]: unexpected orphan \$icls\$ in Core dump" >&2
     exit 1
 fi

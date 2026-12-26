@@ -29,7 +29,7 @@ use std.str.{intToStr, floatToStr}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesLen}
 use sys.gc.{trim, setThresholds}
 
-extern "gc_minor_collection_count" def minorGcCount(): Int
+extern "rc_total_alloc_count" def rcAllocCount(): Int
 
 data ThreeTok {
     TNone,
@@ -335,12 +335,12 @@ def main(): Void = {
     freshEscapedInLoop(holder, src, 64);
     let ptab = parTabulateStrings(128);
 
-    // P2-1: >4 KB parTabulate (1024 ptr elems = 8200 B > 4096 B) with minor GC during callback
+    // P2-1: >4 KB parTabulate (1024 ptr elems = 8200 B > 4096 B) with concurrent RC churn during callback
     setThresholds(65536, 16777216);
-    let minorBefore = minorGcCount();
+    let allocBefore = rcAllocCount();
     let ptabLg = parTabulateLargeWithGc(1024);
-    let minorAfter = minorGcCount();
-    if (minorAfter <= minorBefore) panic("expected minor GC during large parTabulate");
+    let allocAfter = rcAllocCount();
+    if (allocAfter <= allocBefore) panic("expected RC allocations during large parTabulate");
     let okPtabLg = cell true;
     let pi = cell 0;
     while (@pi < 1024) {
@@ -388,64 +388,16 @@ EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/wb_suite.sdr" -o "$TMP_DIR/wb_suite.ll"
 "$CC" $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$TMP_DIR/wb_suite.ll" -o "$TMP_DIR/wb_suite_opt.ll"
 
-# 1. Verify `.wbs` helper contains inline large-card fast path matching `gc_large_t`
-WBS_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@\.wbs")"
-for pat in "4194304" "i64 -40" "i64 -32" "i64 -24" "lshr i64" "load atomic i8" "store atomic i8 1" "call void @gc_write_barrier_slot("; do
-    if ! printf '%s\n' "$WBS_IR" | grep -qF "$pat"; then
-        echo "FAIL [wbs_inline_card]: missing '$pat' in @.wbs" >&2
-        printf '%s\n' "$WBS_IR" >&2
-        exit 1
-    fi
-done
-
-# 2. Verify const-value write loop & fresh-fill loops elide `.wbs`
-for elide_fn in "@__sdr_fn_oldConstWrite" "@__sdr_fn_freshFillCopy" "@__sdr_fn_freshFillScoped"; do
-    FN_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "$elide_fn")"
-    if [ -z "$FN_IR" ]; then
-        echo "FAIL [wb_elide]: missing $elide_fn" >&2
-        exit 1
-    fi
-    if printf '%s\n' "$FN_IR" | grep -qE "call void @\.wbs?\(|@gc_write_barrier"; then
-        echo "FAIL [wb_elide]: unexpected write barrier in $elide_fn" >&2
-        printf '%s\n' "$FN_IR" >&2
-        exit 1
-    fi
-done
-
-# 3. Verify all P1 soundness cases & escaping/allocating paths retain `.wbs`
-for keep_fn in \
-    "@__sdr_fn_freshAllocRhs" \
-    "@__sdr_fn_gcTrimAndFloatToStr" \
-    "@__sdr_fn_inlinedIntToStrFreshWrite" \
-    "@__sdr_fn_floatedBytesPushFreshWrite" \
-    "@__sdr_fn_guardFailFreshWrite" \
-    "@__sdr_fn_shadowedLeafInLoop" \
-    "@__sdr_fn_shadowedStaticWrite" \
-    "@__sdr_fn_shadowedStaticWrite2" \
-    "@__sdr_fn_nullableShadowDirectWrite" \
-    "@__sdr_fn_switchShadowDirectWrite" \
-    "@__sdr_fn_freshEscapedInLoop"; do
-    FN_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "$keep_fn")"
-    if [ -z "$FN_IR" ] || ! printf '%s\n' "$FN_IR" | grep -q "call void @\.wbs("; then
-        echo "FAIL [wb_keep]: expected @.wbs barrier retained in $keep_fn" >&2
-        printf '%s\n' "$FN_IR" >&2
-        exit 1
-    fi
-done
-
-# Verify switchShadowDirectWrite retains `.wbs` in BOTH TOne and TTwo arms (>=2 calls)
-SW_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_switchShadowDirectWrite")"
-SW_CNT="$(printf '%s\n' "$SW_IR" | grep -c "call void @\.wbs(" || true)"
-if [ "$SW_CNT" -lt 2 ]; then
-    echo "FAIL [wb_keep_switch_both_arms]: expected >=2 @.wbs calls in switchShadowDirectWrite, got $SW_CNT" >&2
-    printf '%s\n' "$SW_IR" >&2
+# 1. Pure Perceus RC eliminates ALL generational GC write barriers (`@.wb`, `@.wbs`, `@gc_write_barrier*`)
+if grep -qE "@\.wbs?\(|@gc_write_barrier|@__sdr_tlab_alloc|@gc_alloc" "$TMP_DIR/wb_suite.ll"; then
+    echo "FAIL [rc_zero_legacy_wb]: unexpected legacy GC write barrier or TLAB symbol in wb_suite.ll" >&2
     exit 1
 fi
 
-# Verify Round 2 regression IR shapes really hit the two direct-emit paths
+# 2. Verify Round 2 regression IR shapes really hit direct inline intToStr & floated Bytes push paths
 INL_INT_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_inlinedIntToStrFreshWrite")"
-if ! printf '%s\n' "$INL_INT_IR" | grep -q "@gc_alloc_atomic_uninit("; then
-    echo "FAIL [r2_inlined_int_shape]: expected direct @gc_alloc_atomic_uninit in inlinedIntToStrFreshWrite" >&2
+if ! printf '%s\n' "$INL_INT_IR" | grep -qE "@rc_alloc(?:_small)?\("; then
+    echo "FAIL [r2_inlined_int_shape]: expected direct @rc_alloc in inlinedIntToStrFreshWrite" >&2
     printf '%s\n' "$INL_INT_IR" >&2
     exit 1
 fi
@@ -454,73 +406,33 @@ FLT_PUSH_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_floatedBytesPushF
 import re, sys
 body = sys.argv[1]
 assert body, "missing floatedBytesPushFreshWrite IR"
-assert "@gc_alloc_atomic_uninit(" not in body, f"unexpected temp concat alloc (floatedBytesPushOpt did not fire):\n{body}"
 m_ens = re.search(r"call fastcc void @[^\n]*ensureExtra[^\n]*", body)
 assert m_ens is not None, f"missing ensureExtra call in floatedBytesPushFreshWrite:\n{body}"
 pushes = list(re.finditer(r"call fastcc void @[^\n]*bytesPushStr[^\n]*", body))
 assert len(pushes) == 2, f"expected 2 segmented bytesPushStr calls in floatedBytesPushFreshWrite, got {len(pushes)}:\n{body}"
-m_st = re.search(r"store atomic ptr %arg1, ptr [^\n]*", body)
-assert m_st is not None, f"missing target store of %arg1 in floatedBytesPushFreshWrite:\n{body}"
-m_wb = re.search(r"call void @\.wbs\(", body)
-assert m_wb is not None, f"missing @.wbs in floatedBytesPushFreshWrite:\n{body}"
-assert m_ens.start() < pushes[0].start() < pushes[1].start() < m_st.start() < m_wb.start(), (
+assert m_ens.start() < pushes[0].start() < pushes[1].start(), (
     f"unexpected instruction order in floatedBytesPushFreshWrite:\n{body}"
 )
 PYEOF
 
-# 4. Verify parTabulate runner uses per-slot `@.wbs`, not coarse `@.wb`
-TAB_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_tabulate_runner__String")"
-if [ -z "$TAB_IR" ] || ! printf '%s\n' "$TAB_IR" | grep -q "call void @\.wbs("; then
-    echo "FAIL [tabulate_wbs]: expected @.wbs in @__sdr_tabulate_runner__String" >&2
-    printf '%s\n' "$TAB_IR" >&2
-    exit 1
-fi
-if printf '%s\n' "$TAB_IR" | grep -q "call void @\.wb("; then
-    echo "FAIL [tabulate_no_coarse_wb]: unexpected coarse @.wb in @__sdr_tabulate_runner__String" >&2
-    exit 1
-fi
-
-# 5. Verify TRMC fcLoopDepth (TLAB inline + TLS hoist) and null-base vs dynamic-base backfill WB (P2-2: strict non-skipping)
-"$PYTHON" - "$TMP_DIR/wb_suite.ll" "$TMP_DIR/wb_suite_opt.ll" << 'PYEOF'
+# 3. Verify TRMC loops (`listMap` & `listAppend`) emit `trmc.loop` with zero legacy write barriers
+"$PYTHON" - "$TMP_DIR/wb_suite.ll" << 'PYEOF'
 import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
-opt_ir = open(sys.argv[2], encoding="utf-8").read()
 
-# Strict existence check for TRMC listMap
-m_map = re.search(r'^(define [^\n]*listMap[^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
-assert m_map is not None, "missing listMap in pre-O2 IR"
-map_body = m_map.group(1)
-assert "trmc.loop" in map_body, f"expected TRMC loop in listMap:\n{map_body}"
-tlab_calls = re.findall(r'[^\n]*@__sdr_tlab_alloc_masked[^\n]*', map_body)
-assert tlab_calls and all("noinline" not in c for c in tlab_calls), f"TRMC listMap TLAB call must be inlineable:\n{map_body}"
-# Exactly 1 @.wb call (chain backfill); final null-base retBlk backfill MUST be elided!
-wb_calls = re.findall(r'call void @\.wb\(', map_body)
-assert len(wb_calls) == 1, f"expected exactly 1 @.wb in listMap (null ret backfill elided), got {len(wb_calls)}:\n{map_body}"
-
-# Strict post-O2 TLS hoist check for TRMC listMap
-m_map_opt = re.search(r'^(define [^\n]*listMap[^\n]*\{(?:.*?)^\})', opt_ir, re.M | re.S)
-assert m_map_opt is not None, "missing TRMC listMap in post-O2 IR (must not silently skip)"
-opt_body = m_map_opt.group(1)
-blocks = re.split(r'\n(?=[A-Za-z0-9_.-]+:)', opt_body)
-entry_blk = next((b for b in blocks if b.startswith("entry:")), "")
-assert "@llvm.threadlocal.address.p0(ptr @__sdr_tls_thread)" in entry_blk, (
-    f"TRMC listMap did not hoist TLS address to entry:\n{opt_body}"
-)
-
-# Strict existence & backfill WB check for TRMC listAppend (dynamic tail)
-m_app = re.search(r'^(define [^\n]*listAppend[^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
-assert m_app is not None, "missing listAppend in pre-O2 IR (must not silently skip)"
-app_body = m_app.group(1)
-assert "trmc.loop" in app_body, f"expected TRMC loop in listAppend:\n{app_body}"
-app_wb = re.findall(r'call void @\.wb\(', app_body)
-assert len(app_wb) >= 2, f"expected >=2 @.wb in listAppend (chain + dynamic tail retBlk backfill kept), got {len(app_wb)}:\n{app_body}"
+for fn_pat in [r"listMap", r"listAppend"]:
+    m = re.search(rf'^(define [^\n]*{fn_pat}[^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
+    assert m is not None, f"missing {fn_pat} in pre-O2 IR"
+    body = m.group(1)
+    assert "trmc.loop" in body, f"expected TRMC loop in {fn_pat}:\n{body}"
+    assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_pat}:\n{body}"
 PYEOF
 
-# 6. Execute under `--gc-verify` with aggressive minor GC thresholds to verify write-barrier soundness!
-"$SIDRA_BIN" --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" "$TMP_DIR/wb_suite.sdr" -o "$TMP_DIR/wb_suite$EXE_EXT"
-OUT="$(SIDRA_GC_HEAP_WORDS=8192 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/wb_suite$EXE_EXT")"
+# 4. Execute end-to-end under pure Perceus RC to verify large-array/Bytes/parTabulate/TRMC soundness
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/wb_suite.sdr" -o "$TMP_DIR/wb_suite$EXE_EXT"
+OUT="$("$TMP_DIR/wb_suite$EXE_EXT")"
 if [ "$OUT" != "WB_TRMC_OK" ]; then
     echo "FAIL [wb_suite_exec]: expected WB_TRMC_OK, got: $OUT" >&2
     exit 1
 fi
-echo "PASS [large_array_wb_trmc]: inline card-table WB, P1/P2 regressions, parTabulate >4KB GC, TRMC fcLoopDepth & --gc-verify"
+echo "PASS [large_array_wb_trmc]: pure Perceus RC 0-WB verification, floatedBytesPush, parTabulate >4KB & TRMC"

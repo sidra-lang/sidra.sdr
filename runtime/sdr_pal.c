@@ -882,243 +882,21 @@ void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t ag
 }
 
 
-#ifndef SIDRA_GC_STRESS_DEFAULT
-#define SIDRA_GC_STRESS_DEFAULT 0u
-#endif
-#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
-#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
-#endif
-#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
-#define SIDRA_GC_VERIFY_WB_DEFAULT 0
-#endif
-#ifndef SIDRA_GC_POISON_DEFAULT
-#define SIDRA_GC_POISON_DEFAULT 0
-#endif
+/* ---- Minimal Hardware / ABI Assertions & Fiber PAL ---- */
 
-void sdr_os_gc_compile_defaults(
-    size_t *stress_interval, size_t *stress_major,
-    int32_t *verify_wb, int32_t *poison)
-{
-    if (stress_interval != NULL) *stress_interval = (size_t)(SIDRA_GC_STRESS_DEFAULT);
-    if (stress_major != NULL)    *stress_major    = (size_t)(SIDRA_GC_STRESS_MAJOR_DEFAULT);
-    if (verify_wb != NULL)       *verify_wb       = ((SIDRA_GC_VERIFY_WB_DEFAULT) != 0) ? 1 : 0;
-    if (poison != NULL)          *poison          = ((SIDRA_GC_POISON_DEFAULT) != 0) ? 1 : 0;
-}
-
-/* ---- Minimal GC Hardware / ABI Stubs (stack/register capture & C bool ABI) ---- */
-
-#include "include/gc_bitmap.h"
-#if defined(_WIN32)
-#include <intrin.h>
-#endif
+#include <stddef.h>
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
-               "runtime/src/sys_fs.sdr and rt_core.sdr assume little-endian host");
+               "runtime/src/sys_fs.sdr and rc_types.sdr assume little-endian host");
 #endif
-_Static_assert(sizeof(bool) == 1, "runtime/src/rt_core.sdr assumes 1-byte C bool");
-_Static_assert(sizeof(jmp_buf) >= 6u * sizeof(uintptr_t) && sizeof(jmp_buf) <= 512u,
-               "jmp_buf must fit in gc_thread_t.safepoint_regs[512]");
-_Static_assert(GC_SCHED_STATE_RUNNING == 0 && GC_SCHED_STATE_BLOCKED == 1 &&
-               GC_SCHED_STATE_PARKED  == 2 && GC_SCHED_STATE_IDLE    == 3,
-               "GC_SCHED_STATE_* must match runtime/src/rt_core.sdr");
-_Static_assert(offsetof(gc_page_t, next) == 0 && offsetof(gc_page_t, prev) == 8 &&
-               offsetof(gc_page_t, free_cache) == 16 && offsetof(gc_page_t, base) == 24 &&
-               offsetof(gc_page_t, sweep_gen) == 32 && offsetof(gc_page_t, slot_size) == 36 &&
-               offsetof(gc_page_t, num_slots) == 38 && offsetof(gc_page_t, free_word_idx) == 40 &&
-               offsetof(gc_page_t, live_count) == 42 && offsetof(gc_page_t, state) == 44 &&
-               offsetof(gc_page_t, size_class) == 45 && offsetof(gc_page_t, list_kind) == 46 &&
-               offsetof(gc_page_t, is_noscan) == 47 && offsetof(gc_page_t, alloc_bits) == 48 &&
-               offsetof(gc_page_t, mark_bits) == 176 && sizeof(gc_page_t) == 304,
-               "gc_page_t layout must match runtime/src/rt_core.sdr");
-_Static_assert(offsetof(gc_chunk_t, next) == 0 && offsetof(gc_chunk_t, base) == 8 &&
-               offsetof(gc_chunk_t, raw_base) == 16 && offsetof(gc_chunk_t, first_data_page) == 24 &&
-               offsetof(gc_chunk_t, pages) == 32 &&
-               ((sizeof(gc_chunk_t) + GC_PAGE_SIZE - 1u) >> GC_PAGE_SHIFT) == 5u,
-               "gc_chunk_t layout must match runtime/src/rt_core.sdr");
-_Static_assert(offsetof(gc_large_t, next) == 0 && offsetof(gc_large_t, prev) == 8 &&
-               offsetof(gc_large_t, map_size) == 16 && offsetof(gc_large_t, payload_words) == 24 &&
-               offsetof(gc_large_t, payload_ptr) == 32 && offsetof(gc_large_t, cards) == 40 &&
-               offsetof(gc_large_t, card_count) == 48 && offsetof(gc_large_t, card_queued) == 56 &&
-               offsetof(gc_large_t, card_all_dirty) == 57 && offsetof(gc_large_t, marked) == 58 &&
-               sizeof(gc_large_t) == 64,
-               "gc_large_t layout must match runtime/src/rt_core.sdr");
-_Static_assert(GC_NUM_CLASSES == 31u, "inline noscan slab assumes noscan buckets start at index 31");
-
-extern _Thread_local void *__sdr_tls_thread;
-extern int32_t __sdr_gc_stw_requested;
-extern void gc_aux_safepoint_park(void *self, void *regs, uintptr_t sp_here);
-extern void __sdr_enter_blocking_regs(uintptr_t caller_sp, const uintptr_t *regs, size_t nregs);
-extern void gc_core_collect_major_with_regs(void *self, void *regs, uintptr_t sp_here);
-
-SDR_NO_SANITIZE_STACK void sdr_os_scan_stack_words(
-    uintptr_t sp_low, uintptr_t sp_high,
-    void (*cb)(uintptr_t word, void *ctx), void *ctx)
-{
-    if (cb == NULL) return;
-    uintptr_t cur = sp_low & ~(uintptr_t)(sizeof(uintptr_t) - 1u);
-    for (; cur <= sp_high; cur += sizeof(uintptr_t)) {
-        uintptr_t w = *(const uintptr_t *)cur;
-        if (w != 0) cb(w, ctx);
-        if (cur > UINTPTR_MAX - sizeof(uintptr_t)) break;
-    }
-}
-
-__attribute__((noinline)) void gc_safepoint_slow(void)
-{
-    void *self = __sdr_tls_thread;
-    if (self == NULL) return;
-    if (__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) == 0) return;
-
-    jmp_buf regs;
-    SDR_SAVE_REGS(regs);
-    uintptr_t sp_here = sdr_os_current_stack_sp();
-    gc_aux_safepoint_park(self, &regs, sp_here);
-}
+_Static_assert(sizeof(bool) == 1, "runtime/src/rc_types.sdr assumes 1-byte C bool");
 
 #if defined(__APPLE__)
 #define SDR_ASM_SYM(name) "_" #name
 #else
 #define SDR_ASM_SYM(name) #name
 #endif
-
-/* Platform-agnostic zero-arg blocking-section entry: captures the caller's untouched
- * callee-saved GPRs and exact `SP_F` without clobbering registers or exposing a dead
- * callee frame to concurrent STW stack scanning. */
-#if defined(__aarch64__)
-__attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
-{
-    __asm__ volatile(
-        "mov x0, sp\n\t"
-        "sub sp, sp, #112\n\t"
-        "stp x19, x20, [sp, #0]\n\t"
-        "stp x21, x22, [sp, #16]\n\t"
-        "stp x23, x24, [sp, #32]\n\t"
-        "stp x25, x26, [sp, #48]\n\t"
-        "stp x27, x28, [sp, #64]\n\t"
-        "str x29,      [sp, #80]\n\t"
-        "str x30,      [sp, #96]\n\t"
-        "mov x1, sp\n\t"
-        "mov x2, #11\n\t"
-        "bl " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
-        "ldr x30,      [sp, #96]\n\t"
-        "add sp, sp, #112\n\t"
-        "ret\n\t"
-    );
-}
-#elif defined(__x86_64__) && defined(_WIN32)
-__asm__(
-    ".text\n\t"
-    ".globl gc_enter_blocking_capture\n\t"
-    ".def gc_enter_blocking_capture; .scl 2; .type 32; .endef\n\t"
-    ".p2align 4\n\t"
-    "gc_enter_blocking_capture:\n\t"
-    ".seh_proc gc_enter_blocking_capture\n\t"
-    "subq $104, %rsp\n\t"
-    ".seh_stackalloc 104\n\t"
-    ".seh_endprologue\n\t"
-    "leaq 112(%rsp), %rcx\n\t"
-    "movq %rbx, 32(%rsp)\n\t"
-    "movq %rbp, 40(%rsp)\n\t"
-    "movq %rdi, 48(%rsp)\n\t"
-    "movq %rsi, 56(%rsp)\n\t"
-    "movq %r12, 64(%rsp)\n\t"
-    "movq %r13, 72(%rsp)\n\t"
-    "movq %r14, 80(%rsp)\n\t"
-    "movq %r15, 88(%rsp)\n\t"
-    "leaq 32(%rsp), %rdx\n\t"
-    "movl $8, %r8d\n\t"
-    "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
-    "addq $104, %rsp\n\t"
-    "ret\n\t"
-    ".seh_endproc\n"
-);
-#elif defined(__x86_64__)
-/* SysV zero-argument GC entries share one ABI boundary. The live stack starts
- * above the return address. A C wrapper's frame can contain stale heap words
- * even after zeroing its jmp_buf (e.g. alignment padding beyond the buffer). */
-#define SDR_CAPTURE_SYSV(target) \
-        "leaq 8(%rsp), %rdi\n\t" \
-        "subq $56, %rsp\n\t" \
-        "movq %rbx,  0(%rsp)\n\t" \
-        "movq %rbp,  8(%rsp)\n\t" \
-        "movq %r12, 16(%rsp)\n\t" \
-        "movq %r13, 24(%rsp)\n\t" \
-        "movq %r14, 32(%rsp)\n\t" \
-        "movq %r15, 40(%rsp)\n\t" \
-        "movq %rsp, %rsi\n\t" \
-        "movl $6, %edx\n\t" \
-        "call " SDR_ASM_SYM(target) "\n\t" \
-        "addq $56, %rsp\n\t" \
-        "ret\n\t"
-
-__attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
-{
-    __asm__ volatile(SDR_CAPTURE_SYSV(__sdr_enter_blocking_regs));
-}
-
-/* The core copies sizeof(jmp_buf) bytes, including the unused suffix. */
-__attribute__((used, noinline)) static void sdr_collect_major_regs(
-    uintptr_t caller_sp, const uintptr_t *regs, size_t nregs)
-{
-    _Static_assert(sizeof(jmp_buf) >= 6 * sizeof(uintptr_t), "SysV register snapshot must fit");
-    jmp_buf snapshot;
-    SDR_ZERO_JMPBUF(&snapshot);
-    memcpy(&snapshot, regs, nregs * sizeof(*regs));
-    gc_core_collect_major_with_regs(__sdr_tls_thread, &snapshot, caller_sp);
-}
-
-__attribute__((naked, noinline)) void gc_collect_major(void)
-{
-    __asm__ volatile(SDR_CAPTURE_SYSV(sdr_collect_major_regs));
-}
-#undef SDR_CAPTURE_SYSV
-#else
-__attribute__((noinline)) void gc_enter_blocking_capture(void)
-{
-    jmp_buf regs;
-    SDR_SAVE_REGS(regs);
-    gc_enter_blocking(&regs);
-}
-#endif
-
-typedef void *(*gc_alloc_slow_cb_t)(void *self, void *regs, uintptr_t sp_here, void *ctx);
-
-__attribute__((noinline)) void *gc_internal_with_saved_regs(gc_alloc_slow_cb_t cb, void *ctx)
-{
-    void *self = __sdr_tls_thread;
-    jmp_buf regs;
-    SDR_SAVE_REGS(regs);
-    uintptr_t sp_here = sdr_os_current_stack_sp();
-    void *res = cb(self, &regs, sp_here, ctx);
-    __asm__ volatile("" : : "r"(&regs) : "memory");
-    return res;
-}
-
-#if !defined(__x86_64__) || defined(_WIN32)
-__attribute__((noinline)) void gc_collect_major(void)
-{
-    void *self = __sdr_tls_thread;
-    jmp_buf regs;
-    uintptr_t sp_here = sdr_os_current_stack_sp();
-    SDR_SAVE_REGS(regs);
-    gc_core_collect_major_with_regs(self, &regs, sp_here);
-    __asm__ volatile("" : : "r"(&regs) : "memory");
-}
-#endif
-
-/* Public C entry capturing the exact `gc_init` frame address even at `-O0` (no extra wrapper frame). */
-void gc_init(size_t init_size_words)
-{
-#if defined(_WIN32)
-    /* On Win64 SEH, __builtin_frame_address(0) lowers to the bottom of gc_init's frame
-     * (excluding sibling callees' upper locals); _AddressOfReturnAddress() yields caller SP - 8. */
-    void *frame = _AddressOfReturnAddress();
-#else
-    void *frame = __builtin_frame_address(0);
-#endif
-    gc_init_with_stack(init_size_words, frame);
-}
 
 /* ---- Cross-Platform Stackful Fiber PAL (guard-paged stacks + asm context switch) ---- */
 
@@ -1541,41 +1319,19 @@ uintptr_t sdr_fiber_ctx_sp(const void *ctx_raw)
     return (uintptr_t)ctx->sp;
 }
 
-int32_t sdr_fiber_ctx_gc_reg_offset(void)
-{
-    return (int32_t)offsetof(sdr_fiber_ctx_t, arch);
-}
-
-int32_t sdr_fiber_ctx_gc_reg_words(void)
-{
-#if defined(__aarch64__)
-    return 11; /* x19..x29 */
-#elif defined(__x86_64__) && defined(_WIN32)
-    return 8;  /* rbx, rbp, rdi, rsi, r12..r15 */
-#elif defined(__x86_64__)
-    return 6;  /* rbx, rbp, r12..r15 */
-#else
-    return 0;
-#endif
-}
-
 /* ---- Non-Inlinable TLS Accessors Across Fiber Migration Points ----
  * Kept in this separate C translation unit (compiled without LTO) with `noinline`
  * so LLVM optimizing `runtime.ll` cannot hoist `TPIDR_EL0` / `%fs:0` / `%gs:0` or
  * cached worker/thread TLS addresses across `sdr_fiber_switch` suspension loops. */
-extern _Thread_local void *__sdr_gc_tls_ginit_active;
+static _Thread_local void *_sdr_tls_ginit_active = NULL;
 static _Thread_local void *_sdr_tls_fiber_worker = NULL;
 static _Thread_local void *_sdr_tls_current_fiber = NULL;
 static _Thread_local uint8_t _sdr_tls_is_pool_worker = 0;
 static _Thread_local int32_t _sdr_tls_self_help_depth = 0;
 static _Thread_local void *_sdr_tls_worker_wait = NULL;
-
-__attribute__((noinline)) void *sdr_os_tls_get_thread(void)
-{
-    void *v = __sdr_tls_thread;
-    __asm__ volatile("" : "+r"(v) : : "memory");
-    return v;
-}
+static _Thread_local void *_sdr_tls_eff_seg_top = NULL;
+static _Thread_local uint64_t _sdr_tls_sched_word = 0;
+static _Thread_local int32_t _sdr_tls_ffi_pin_depth = 0;
 
 __attribute__((noinline)) void *sdr_os_tls_get_fiber_worker(void)
 {
@@ -1626,96 +1382,73 @@ __attribute__((noinline)) void *sdr_os_tls_worker_wait_ptr(void)
 
 __attribute__((noinline)) void *sdr_os_tls_swap_ginit_active(void *next)
 {
-    void *prev = __sdr_gc_tls_ginit_active;
-    __sdr_gc_tls_ginit_active = next;
+    void *prev = _sdr_tls_ginit_active;
+    _sdr_tls_ginit_active = next;
     __asm__ volatile("" : "+r"(prev) : "r"(next) : "memory");
     return prev;
 }
 
-#if defined(__clang__)
-__attribute__((cold, noinline, minsize))
-#else
-__attribute__((cold, noinline))
-#endif
-void sdr_os_gc_print_stats(const uint64_t *v, int32_t verbose)
+__attribute__((noinline)) void *sdr_os_tls_get_eff_seg_top(void)
 {
-    char buf[1024];
-    uint64_t stw_h = (v[2] + 5000ULL) / 10000ULL;
-    uint64_t max_h = (v[3] + 5000ULL) / 10000ULL;
-    uint64_t live_h = ((v[4] >> 20) * 100ULL) + (((v[4] & 1048575ULL) * 100ULL + 524288ULL) >> 20);
-    uint64_t ext_h = ((v[5] >> 20) * 100ULL) + (((v[5] & 1048575ULL) * 100ULL + 524288ULL) >> 20);
+    void *v = _sdr_tls_eff_seg_top;
+    __asm__ volatile("" : "+r"(v) : : "memory");
+    return v;
+}
 
-    sdr_sys_stdio_flush(2);
-    int n = snprintf(
-        buf,
-        sizeof(buf),
-        "[sidra-gc] minor=%llu major=%llu stw_ms=%llu.%02llu max_stw_ms=%llu.%02llu live_mb=%llu.%02llu ext_mb=%llu.%02llu\n",
-        (unsigned long long)v[0],
-        (unsigned long long)v[1],
-        (unsigned long long)(stw_h / 100ULL), (unsigned long long)(stw_h % 100ULL),
-        (unsigned long long)(max_h / 100ULL), (unsigned long long)(max_h % 100ULL),
-        (unsigned long long)(live_h / 100ULL), (unsigned long long)(live_h % 100ULL),
-        (unsigned long long)(ext_h / 100ULL), (unsigned long long)(ext_h % 100ULL)
-    );
-    if (n > 0) {
-        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
-        (void)sdr_sys_fd_write(2, buf, len);
+__attribute__((noinline)) void sdr_os_tls_set_eff_seg_top(void *seg)
+{
+    _sdr_tls_eff_seg_top = seg;
+    __asm__ volatile("" : : "r"(seg) : "memory");
+}
+
+__attribute__((noinline)) void *sdr_os_tls_sched_word_ptr(void)
+{
+    void *p = (void *)&_sdr_tls_sched_word;
+    __asm__ volatile("" : "+r"(p) : : "memory");
+    return p;
+}
+
+__attribute__((noinline)) int32_t sdr_os_tls_swap_ffi_pin_depth(int32_t next)
+{
+    int32_t prev = _sdr_tls_ffi_pin_depth;
+    _sdr_tls_ffi_pin_depth = next;
+    __asm__ volatile("" : "+r"(prev) : "r"(next) : "memory");
+    return prev;
+}
+
+__attribute__((noinline)) int32_t sdr_ffi_cb_enter(void)
+{
+    if (_sdr_tls_current_fiber != NULL) {
+        _sdr_tls_ffi_pin_depth++;
+        __asm__ volatile("" : : : "memory");
+        return 1;
     }
-    if (!verbose) return;
+    return 0;
+}
 
-    uint64_t ms[12];
-    for (int i = 0; i < 2; i++) ms[i] = (v[6 + i] + 5000ULL) / 10000ULL;
-    for (int i = 0; i < 10; i++) ms[2 + i] = (v[10 + i] + 5000ULL) / 10000ULL;
-    uint64_t nlive_t = ((v[21] >> 20) * 10ULL) + (((v[21] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
-    uint64_t ev_t = ((v[29] >> 20) * 10ULL) + (((v[29] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
-    uint64_t nsl_t = ((v[31] >> 20) * 10ULL) + (((v[31] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
-    uint64_t ptrl_t = ((v[33] >> 20) * 10ULL) + (((v[33] & 1048575ULL) * 10ULL + 524288ULL) >> 20);
+__attribute__((noinline)) void sdr_ffi_cb_leave(int32_t pinned)
+{
+    if (pinned != 0) {
+        _sdr_tls_ffi_pin_depth--;
+        __asm__ volatile("" : : : "memory");
+    }
+}
 
-    n = snprintf(
-        buf,
-        sizeof(buf),
-        "[sidra-gc-phases] minor_ms=%llu.%02llu major_ms=%llu.%02llu inc_slices=%llu conc_cycles=%llu"
-        " | park=%llu.%02llu clear=%llu.%02llu roots=%llu.%02llu remset=%llu.%02llu"
-        " pmark=%llu.%02llu conc=%llu.%02llu slab=%llu.%02llu nurs=%llu.%02llu"
-        " evac=%llu.%02llu large=%llu.%02llu"
-        " | nurseries=%llu (%llu.%lluMB rec=%llu util=<25%%:%llu,25-75%%:%llu,>75%%:%llu)"
-        " evac(c=%llu recl=%llu obj=%llu %llu.%lluMB)"
-        " slabs(ns=%llu/%llu.%lluMB ptr=%llu/%llu.%lluMB chunks=%llu) large=%llu\n",
-        (unsigned long long)(ms[0] / 100ULL), (unsigned long long)(ms[0] % 100ULL),
-        (unsigned long long)(ms[1] / 100ULL), (unsigned long long)(ms[1] % 100ULL),
-        (unsigned long long)v[8],
-        (unsigned long long)v[9],
-        (unsigned long long)(ms[2] / 100ULL), (unsigned long long)(ms[2] % 100ULL),
-        (unsigned long long)(ms[3] / 100ULL), (unsigned long long)(ms[3] % 100ULL),
-        (unsigned long long)(ms[4] / 100ULL), (unsigned long long)(ms[4] % 100ULL),
-        (unsigned long long)(ms[5] / 100ULL), (unsigned long long)(ms[5] % 100ULL),
-        (unsigned long long)(ms[6] / 100ULL), (unsigned long long)(ms[6] % 100ULL),
-        (unsigned long long)(ms[7] / 100ULL), (unsigned long long)(ms[7] % 100ULL),
-        (unsigned long long)(ms[8] / 100ULL), (unsigned long long)(ms[8] % 100ULL),
-        (unsigned long long)(ms[9] / 100ULL), (unsigned long long)(ms[9] % 100ULL),
-        (unsigned long long)(ms[10] / 100ULL), (unsigned long long)(ms[10] % 100ULL),
-        (unsigned long long)(ms[11] / 100ULL), (unsigned long long)(ms[11] % 100ULL),
-        (unsigned long long)v[20],
-        (unsigned long long)(nlive_t / 10ULL), (unsigned long long)(nlive_t % 10ULL),
-        (unsigned long long)v[22],
-        (unsigned long long)v[23],
-        (unsigned long long)v[24],
-        (unsigned long long)v[25],
-        (unsigned long long)v[26],
-        (unsigned long long)v[27],
-        (unsigned long long)v[28],
-        (unsigned long long)(ev_t / 10ULL), (unsigned long long)(ev_t % 10ULL),
-        (unsigned long long)v[30],
-        (unsigned long long)(nsl_t / 10ULL), (unsigned long long)(nsl_t % 10ULL),
-        (unsigned long long)v[32],
-        (unsigned long long)(ptrl_t / 10ULL), (unsigned long long)(ptrl_t % 10ULL),
-        (unsigned long long)v[34],
-        (unsigned long long)v[35]
-    );
-    if (n > 0) {
-        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
-        if ((size_t)n >= sizeof(buf)) buf[sizeof(buf) - 2] = '\n';
-        (void)sdr_sys_fd_write(2, buf, len);
+__attribute__((noinline)) uint64_t sdr_sched_enter_blocking(void)
+{
+    if (!_sdr_tls_is_pool_worker) {
+        return 0ULL;
+    }
+    uint64_t prev = __atomic_load_n(&_sdr_tls_sched_word, __ATOMIC_RELAXED);
+    uint64_t next_ep = (prev >> 2) + 1ULL;
+    if (next_ep == 0ULL) next_ep = 1ULL;
+    __atomic_store_n(&_sdr_tls_sched_word, (next_ep << 2) | 1ULL, __ATOMIC_RELEASE);
+    return next_ep;
+}
+
+__attribute__((noinline)) void sdr_sched_leave_blocking(uint64_t ep)
+{
+    if (ep != 0ULL) {
+        __atomic_store_n(&_sdr_tls_sched_word, ep << 2, __ATOMIC_RELEASE);
     }
 }

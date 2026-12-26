@@ -54,12 +54,14 @@ use core.ir.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     JoinContract,
     ScopeStack, ScopeScratch, ScopeFree,
     ScalarArray, PointerArray, RawBytes, CopiedString,
     ScopedAllocPlan, ContainerCell, ContainerGroup, ContainerPlan,
     RegionVariantLayout, ScopeRegion
 }
+use core.rc.kernel.{RcNone, RcStOnly, RcBiasedMt}
 use codegen.shared.{sidraImplRawSymWithReserved, bootCtorsAnchorRawSym, termReturnsFreshUnescapedPtrIn}
 use builtins.isFreestandingMode
 use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellPlan, InlineCellAdtSpec}
@@ -932,7 +934,7 @@ pub def hashQualifiedDefsForFile(allDefs: List Def, targetFid: Int): String = {
 def hashScopeRegion(b: FastHash, sr: ScopeRegion): Void = {
     hashType(b, sr.srFamily);
     hashStrList(b, sr.srBindings);
-    fhUpdateBool(b, sr.srScanned);
+    fhUpdateBool(b, false);
     hashList(b, sr.srLayouts, (l: RegionVariantLayout) -> {
         fhUpdateInt(b, l.rvlTag); fhUpdateInt(b, l.rvlWords); fhUpdateInt(b, l.rvlOutbound)
     })
@@ -1087,6 +1089,20 @@ def hashTaggedTermCollecting(
             hashList(b, ftys, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) })
         },
         TmGetTag(e) -> { fhUpdateByte(b, 15); go(e) },
+        TmRcDup(e, m) -> { fhUpdateByte(b, 18); fhUpdateByte(b, match m { RcNone -> 0, RcStOnly -> 1, RcBiasedMt -> 2 }); go(e) },
+        TmRcDrop(e, m) -> { fhUpdateByte(b, 19); fhUpdateByte(b, match m { RcNone -> 0, RcStOnly -> 1, RcBiasedMt -> 2 }); go(e) },
+        TmRcReset(tok, s, srcTag, srcMode, kept, body) -> {
+            fhUpdateByte(b, 20); fhUpdateStr(b, tok); go(s); fhUpdateInt(b, srcTag);
+            fhUpdateByte(b, match srcMode { RcNone -> 0, RcStOnly -> 1, RcBiasedMt -> 2 });
+            hashList(b, kept, i -> fhUpdateInt(b, i)); go(body)
+        },
+        TmRcReuse(tok, anm, tag, args, ftys, targs, skip) -> {
+            if (mapContains(prog.coreAdtReg, anm) && !mapContains(usedAdts, anm)) mapInsert(usedAdts, anm, true);
+            fhUpdateByte(b, 21); fhUpdateStr(b, tok); fhUpdateStr(b, anm); fhUpdateInt(b, tag); hashList(b, args, go);
+            hashList(b, ftys, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) });
+            hashList(b, targs, t -> { hashType(b, t); collectTypeAdts(t, prog.coreAdtReg, usedAdts) });
+            hashList(b, skip, i -> fhUpdateInt(b, i))
+        },
     }
 }
 
@@ -1104,11 +1120,6 @@ pub data CguPreCacheCtx {
     cpcVerifiedRetFpByFn: Map String String,
     cpcInterprocEffsOpt: Option (Map String Int),
     cpcParamEscapes: Map String EscapeTable,
-    cpcEntrySafepoints: Option (Map String Bool),
-    cpcElidedFns: Map String Bool,
-    cpcExitSafepoints: Map String Bool,
-    cpcPostCallSafepointFns: Map String Bool,
-    cpcCanReachCallback: Map String Bool,
     cpcMaySuspendFns: Map String Bool,
     cpcCyclicScc: Map String Int,
     cpcCallbackFns: Map String Bool,
@@ -1129,12 +1140,10 @@ pub def buildCguPreCacheCtx(
     reservedExtSyms: Map String Bool, multiLinks: Map String Bool,
     noMain: Bool, bootSymOpt: Option String, debugInfo: Bool, dbgCwd: String,
     useGlobalsOnce: Bool, directMemcmp: Bool, portableSimd: Bool, x64TargetFeatures: String,
-    usesFibers: Bool, availExtEnabled: Bool, linkGcVerify: Bool,
+    usesFibers: Bool, availExtEnabled: Bool,
     verifiedSafeFns: Map String Bool, verifiedRetFpByFn: Map String String, isLayoutOnly: Bool,
     interprocEffsOpt: Option (Map String Int), paramEscapes: Map String EscapeTable,
-    entrySafepoints: Option (Map String Bool), elidedFns: Map String Bool,
-    exitSafepoints: Map String Bool, postCallSafepointFns: Map String Bool,
-    canReachCallback: Map String Bool, maySuspendFns: Map String Bool,
+    maySuspendFns: Map String Bool,
     cyclicScc: Map String Int, callbackFns: Map String Bool,
     inlineCellPlan: InlineCellPlan, bakedGlobals: Map String Bool
 ): CguPreCacheCtx = {
@@ -1151,7 +1160,7 @@ pub def buildCguPreCacheCtx(
     if (debugInfo) fhUpdateStr(b, dbgCwd);
     fhUpdateBool(b, useGlobalsOnce); fhUpdateBool(b, directMemcmp); fhUpdateBool(b, portableSimd);
     fhUpdateStr(b, x64TargetFeatures);
-    fhUpdateBool(b, usesFibers); fhUpdateBool(b, availExtEnabled); fhUpdateBool(b, linkGcVerify); fhUpdateBool(b, isLayoutOnly);
+    fhUpdateBool(b, usesFibers); fhUpdateBool(b, availExtEnabled); fhUpdateBool(b, isLayoutOnly);
 
     let rtShadowRev: Cell (List String) = cell Nil;
     forEach(prog.coreFnNames, fnm -> if (isKnownRtSymName(fnm)) rtShadowRev <- Cons("F:" + fnm, @rtShadowRev));
@@ -1171,9 +1180,7 @@ pub def buildCguPreCacheCtx(
         cpcReservedExtSyms: reservedExtSyms, cpcMultiLinks: multiLinks, cpcBakedGlobals: bakedGlobals,
         cpcVerifiedSafeFns: verifiedSafeFns, cpcVerifiedRetFpByFn: verifiedRetFpByFn,
         cpcInterprocEffsOpt: interprocEffsOpt, cpcParamEscapes: paramEscapes,
-        cpcEntrySafepoints: entrySafepoints, cpcElidedFns: elidedFns,
-        cpcExitSafepoints: exitSafepoints, cpcPostCallSafepointFns: postCallSafepointFns,
-        cpcCanReachCallback: canReachCallback, cpcMaySuspendFns: maySuspendFns,
+        cpcMaySuspendFns: maySuspendFns,
         cpcCyclicScc: cyclicScc, cpcCallbackFns: callbackFns,
         cpcInlineCellPlan: inlineCellPlan, cpcInlineSpecsByAdt: specsByAdt, cpcGlobalByName: globalByName,
     }
@@ -1201,14 +1208,8 @@ def hashFnCodegenMeta(
         fhUpdateBool(b, termReturnsFreshUnescapedPtrIn(prog.coreFns, prog.coreExterns, prog.coreEscape, fnm, fd.fnBody));
         let pi = cell 0;
         forEach(fd.fnParams, (_: VarDecl) -> { fhUpdateBool(b, lookupParamEscapeRank(ctx.cpcParamEscapes, fnm, @pi) == 0); pi <- @pi + 1 });
-        hashOpt(b, ctx.cpcEntrySafepoints, spMap -> fhUpdateBool(b, mapContains(spMap, fnm)));
-        fhUpdateBool(b, mapContains(ctx.cpcCanReachCallback, fnm));
         fhUpdateBool(b, mapContains(ctx.cpcMaySuspendFns, fnm));
-        if (isDefinedLocally) {
-            fhUpdateBool(b, mapContains(ctx.cpcElidedFns, fnm));
-            fhUpdateBool(b, mapContains(ctx.cpcExitSafepoints, fnm));
-            fhUpdateBool(b, mapContains(ctx.cpcPostCallSafepointFns, fnm))
-        }
+        let _ = isDefinedLocally
     }
 }
 

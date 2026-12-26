@@ -1,0 +1,263 @@
+// Unbounded inductive protocol proof for Quiescent Single-Thread MT Bypass
+// (`gRcMtActiveCount` in `runtime/src/rc_alloc.sdr` + `runtime/src/conc.sdr` + `src/codegen/rc_emit.sdr`):
+//   sidra verify --protocol --induction --src-root . verify/rc_mt_quiescent_protocol.sdr
+//
+// Directly executes the production pure kernels in `runtime/src/rc_types/kernel.sdr`
+// (`rcMtUseAtomicOp`, `rcStepMtActiveInc`, `rcStepMtActiveDec`, `rcStepMtDupQuiescent`,
+// `rcStepMtDropQuiescent`) and proves unboundedly via 1-induction:
+//   1. `runningWorkers <= mtActiveCount` at all times, so observing `mtActiveCount == 0`
+//      (Acquire) guarantees `runningWorkers == 0` (zero concurrent accesses).
+//   2. Whenever `runningWorkers > 0`, BOTH main and worker threads execute hardware atomics
+//      (`usedAtomic == true`), and every worker synchronized-with main's prior quiescent writes
+//      at spawn/enqueue time (`workersSyncedWithMain`).
+//   3. Quiescent non-atomic dup/drop NEVER flips an MT object's sign back to ST (`objRc < 0`
+//      whenever `!isFreed`), preserving the global `rc_mark_mt` O(1) pruning invariant across
+//      arbitrary future worker spawns!
+//   4. Exact reference-count conservation (`objRc == -liveRefs` when `!isFreed && !isSaturated`),
+//      zero data races, and zero UAF/double-free.
+
+use runtime.src.rc_types.kernel.{
+    rcMtUseAtomicOp, rcStepMtActiveInc, rcStepMtActiveDec,
+    rcStepMtDupQuiescent, rcStepMtDropQuiescent
+}
+
+data RcMtQuiescentState {
+    mtActiveCount: Int,
+    runningWorkers: Int,
+    workersSyncedWithMain: Bool,
+    mainHasQuiescentWrite: Bool,
+    mainHasStaleRc: Bool,
+    mainStaleRc: Int,
+    objRc: Int,
+    liveRefs: Int,
+    isFreed: Bool,
+    noDataRace: Bool,
+    noUaf: Bool,
+}
+
+def protocolInit(): RcMtQuiescentState = RcMtQuiescentState {
+    mtActiveCount: 0,
+    runningWorkers: 0,
+    workersSyncedWithMain: true,
+    mainHasQuiescentWrite: false,
+    mainHasStaleRc: false,
+    mainStaleRc: -2,
+    objRc: -2,
+    liveRefs: 2,
+    isFreed: false,
+    noDataRace: true,
+    noUaf: true,
+}
+
+// Main thread increments `mtActiveCount` (Release) BEFORE publishing task/spawning worker.
+def protocolStep_spawnWorker(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.mtActiveCount < 1000
+= {
+    let nextCnt = rcStepMtActiveInc(s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: nextCnt,
+        runningWorkers: s.runningWorkers + 1,
+        workersSyncedWithMain: true,
+        mainHasQuiescentWrite: false,
+        mainHasStaleRc: s.mainHasStaleRc,
+        mainStaleRc: s.mainStaleRc,
+        objRc: s.objRc,
+        liveRefs: s.liveRefs,
+        isFreed: s.isFreed,
+        noDataRace: s.noDataRace,
+        noUaf: s.noUaf,
+    }
+}
+
+// Worker thread finishes all Sidra RC operations, then decrements `mtActiveCount` (Release).
+def protocolStep_workerFinish(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.runningWorkers > 0 && s.mtActiveCount > 0
+= {
+    let nextCnt = rcStepMtActiveDec(s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: nextCnt,
+        runningWorkers: s.runningWorkers - 1,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+        mainHasStaleRc: s.mainHasStaleRc,
+        mainStaleRc: s.mainStaleRc,
+        objRc: s.objRc,
+        liveRefs: s.liveRefs,
+        isFreed: s.isFreed,
+        noDataRace: s.noDataRace,
+        noUaf: s.noUaf,
+    }
+}
+
+// Main thread reads `rc` early (before checking `mtActiveCount == 0` Acquire).
+// Any concurrent worker may subsequently mutate `objRc` before decrementing `mtActiveCount`,
+// so the quiescent path MUST reload `objRc` AFTER observing `mtActiveCount == 0`.
+def protocolStep_mainLoadRcEarly(s: RcMtQuiescentState): RcMtQuiescentState
+    requires !s.isFreed
+= RcMtQuiescentState {
+    mtActiveCount: s.mtActiveCount,
+    runningWorkers: s.runningWorkers,
+    workersSyncedWithMain: s.workersSyncedWithMain,
+    mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+    mainHasStaleRc: true,
+    mainStaleRc: s.objRc,
+    objRc: s.objRc,
+    liveRefs: s.liveRefs,
+    isFreed: s.isFreed,
+    noDataRace: s.noDataRace,
+    noUaf: s.noUaf,
+}
+
+// Worker thread dups MT object while active: MUST use atomic RMW and observe main's prior writes.
+def protocolStep_workerDup(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.runningWorkers > 0 && !s.isFreed && s.liveRefs < 1000000
+= {
+    let (nextRc, usedAtomic) = rcStepMtDupQuiescent(s.objRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+        mainHasStaleRc: s.mainHasStaleRc,
+        mainStaleRc: s.mainStaleRc,
+        objRc: nextRc,
+        liveRefs: s.liveRefs + 1,
+        isFreed: false,
+        noDataRace: s.noDataRace && usedAtomic && s.workersSyncedWithMain && !s.mainHasQuiescentWrite,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// Worker thread drops MT object while active: MUST use atomic RMW.
+def protocolStep_workerDrop(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.runningWorkers > 0 && !s.isFreed && s.liveRefs > 0
+= {
+    let (nextRc, shouldFree, usedAtomic) = rcStepMtDropQuiescent(s.objRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+        mainHasStaleRc: s.mainHasStaleRc,
+        mainStaleRc: s.mainStaleRc,
+        objRc: nextRc,
+        liveRefs: if (shouldFree) 0 else s.liveRefs - 1,
+        isFreed: shouldFree,
+        noDataRace: s.noDataRace && usedAtomic && s.workersSyncedWithMain && !s.mainHasQuiescentWrite,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// Main thread dups MT object while `mtActiveCount > 0`: uses atomic RMW.
+def protocolStep_mainDupActive(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.mtActiveCount > 0 && !s.isFreed && s.liveRefs < 1000000
+= {
+    let (nextRc, usedAtomic) = rcStepMtDupQuiescent(s.objRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+        mainHasStaleRc: false,
+        mainStaleRc: nextRc,
+        objRc: nextRc,
+        liveRefs: s.liveRefs + 1,
+        isFreed: false,
+        noDataRace: s.noDataRace && usedAtomic,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// Main thread drops MT object while `mtActiveCount > 0`: uses atomic RMW.
+def protocolStep_mainDropActive(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.mtActiveCount > 0 && !s.isFreed && s.liveRefs > 0
+= {
+    let (nextRc, shouldFree, usedAtomic) = rcStepMtDropQuiescent(s.objRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: s.mainHasQuiescentWrite,
+        mainHasStaleRc: false,
+        mainStaleRc: nextRc,
+        objRc: nextRc,
+        liveRefs: if (shouldFree) 0 else s.liveRefs - 1,
+        isFreed: shouldFree,
+        noDataRace: s.noDataRace && usedAtomic,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// Main thread observes `mtActiveCount == 0` (Acquire), reloads fresh `objRc`,
+// and performs non-atomic quiescent dup.
+def protocolStep_mainDupQuiescent(s: RcMtQuiescentState): RcMtQuiescentState
+    requires !rcMtUseAtomicOp(s.mtActiveCount) && !s.isFreed && s.liveRefs < 1000000
+= {
+    let curRc = s.objRc;
+    let (nextRc, usedAtomic) = rcStepMtDupQuiescent(curRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: true,
+        mainHasStaleRc: false,
+        mainStaleRc: nextRc,
+        objRc: nextRc,
+        liveRefs: s.liveRefs + 1,
+        isFreed: false,
+        noDataRace: s.noDataRace && !usedAtomic && s.runningWorkers == 0,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// Main thread observes `mtActiveCount == 0` (Acquire), reloads fresh `objRc`,
+// and performs non-atomic quiescent drop.
+def protocolStep_mainDropQuiescent(s: RcMtQuiescentState): RcMtQuiescentState
+    requires !rcMtUseAtomicOp(s.mtActiveCount) && !s.isFreed && s.liveRefs > 0
+= {
+    let curRc = s.objRc;
+    let (nextRc, shouldFree, usedAtomic) = rcStepMtDropQuiescent(curRc, s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: s.mtActiveCount,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: s.workersSyncedWithMain,
+        mainHasQuiescentWrite: true,
+        mainHasStaleRc: false,
+        mainStaleRc: nextRc,
+        objRc: nextRc,
+        liveRefs: if (shouldFree) 0 else s.liveRefs - 1,
+        isFreed: shouldFree,
+        noDataRace: s.noDataRace && !usedAtomic && s.runningWorkers == 0,
+        noUaf: s.noUaf && !s.isFreed,
+    }
+}
+
+// External unmanaged C caller invokes `rc_mark_mt`: permanently raises `mtActiveCount`
+// (once) before spawning any raw C pthreads, ensuring atomic MT RC operations.
+def protocolStep_externalMarkMt(s: RcMtQuiescentState): RcMtQuiescentState
+    requires s.mtActiveCount < 1000 && s.runningWorkers < 1000
+= {
+    let nextCnt = rcStepMtActiveInc(s.mtActiveCount);
+    RcMtQuiescentState {
+        mtActiveCount: nextCnt,
+        runningWorkers: s.runningWorkers,
+        workersSyncedWithMain: true,
+        mainHasQuiescentWrite: false,
+        mainHasStaleRc: s.mainHasStaleRc,
+        mainStaleRc: s.mainStaleRc,
+        objRc: s.objRc,
+        liveRefs: s.liveRefs,
+        isFreed: s.isFreed,
+        noDataRace: s.noDataRace && rcMtUseAtomicOp(nextCnt),
+        noUaf: s.noUaf,
+    }
+}
+
+def protocolInvariant(s: RcMtQuiescentState): Bool =
+    s.mtActiveCount >= 0 && s.mtActiveCount <= 1000
+    && s.runningWorkers >= 0 && s.runningWorkers <= s.mtActiveCount
+    && s.noDataRace
+    && s.noUaf
+    && (s.runningWorkers > 0 ==> (s.workersSyncedWithMain && !s.mainHasQuiescentWrite && rcMtUseAtomicOp(s.mtActiveCount)))
+    && (s.isFreed ==> (s.objRc == 0 && s.liveRefs == 0))
+    && (!s.isFreed ==> (s.liveRefs >= 1 && s.liveRefs <= 1000000 && s.objRc == 0 - s.liveRefs && s.objRc < 0))

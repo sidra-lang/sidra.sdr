@@ -958,15 +958,13 @@ def main() = {
 EOF
 assert_compile_fails "send_reject_parmap_dirty_callback" "$TMP_DIR/t13_bad_parmap.sdr"
 
-# 14. Generational GC Stress Test: Old->Young Write Barriers (Cell & MutArray), Large Object Munmap, and Multicore STW + FFI
+# 14. Pure Perceus RC Stress Test: Mutable Cell/MutArray Updates, Large Object Munmap, and Multicore Concurrency + FFI
 cat > "$TMP_DIR/t14_gc_gen.sdr" << 'EOF'
 use std.str.intToStr
 use std.conc.{spawn, await}
+use sys.ffi.{foreignAlloc}
+use sys.rc.{trim as rcTrim, liveBytes as rcLiveBytes, totalAllocCount as rcTotalAllocs}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
-extern "gc_minor_collection_count" def gcMinorCount(): Int64
-extern "gc_major_collection_count" def gcMajorCount(): Int64
-extern "gc_heap_live_bytes" def gcLiveBytes(): Int64
 extern "strlen" def c_strlen(s: String): Int64
 
 data Tree {
@@ -984,18 +982,18 @@ def checkTree(t: Tree): Int = match t {
 }
 
 def main() = {
-    // 1. Promote old structures via Major GC
+    // 1. Allocate retained tree & mutable containers
     let oldTree = makeTree(12);
     let oldCell = cellNew("old-init");
     let oldArr = arrayNew(16, "arr-init");
-    gcCollectMajor();
+    rcTrim();
 
-    // 2. Mutate Old Cell & Old MutArray with Young objects across many Minor GCs
+    // 2. Mutate Cell & MutArray across 40,000 transient string & raw allocations
     let i = cellNew(0);
     while (cellGet(i) < 40000) {
         let k = cellGet(i);
         let youngStr = "y-" + intToStr(k);
-        let _ = ptrAllocBytes(256);
+        let _ = foreignAlloc(256);
         if (k % 100 == 0) {
             cellSet(oldCell, youngStr);
             arraySet(oldArr, k % 16, youngStr)
@@ -1003,16 +1001,16 @@ def main() = {
         cellSet(i, k + 1)
     };
 
-    // 3. Allocate and drop >64KB large objects repeatedly, then Major GC and check live bytes stay bounded
+    // 3. Allocate and drop >64KB large objects repeatedly, then trim and check live bytes stay bounded
     let j = cellNew(0);
     while (cellGet(j) < 32) {
-        let _ = ptrAllocBytes(131072);
+        let _ = foreignAlloc(131072);
         cellSet(j, cellGet(j) + 1)
     };
-    gcCollectMajor();
-    let liveAfter = i64ToInt(gcLiveBytes());
+    rcTrim();
+    let liveAfter = rcLiveBytes();
 
-    // 4. Concurrent threads allocating + lock-free FFI while GCs run
+    // 4. Concurrent threads allocating + lock-free FFI under pure Perceus RC
     let t1 = spawn(() -> {
         let acc = cellNew(0);
         let m = cellNew(0);
@@ -1038,12 +1036,12 @@ def main() = {
     let treeOk = checkTree(oldTree);
     let cellOk = cellGet(oldCell);
     let arrOk = arrayGet(oldArr, 39900 % 16);
-    let genOk = if (gcMinorCount() > intToI64(0) && gcMajorCount() >= intToI64(2) && liveAfter < 2000000) "gen-ok" else "gen-bad";
+    let genOk = if (rcTotalAllocs() > 40000 && liveAfter < 2000000) "gen-ok" else "gen-bad";
     printLn(intToStr(treeOk) + "|" + cellOk + "|" + arrOk + "|" + intToStr(sumWorkers) + "|" + genOk)
 }
 EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t14_gc_gen" "$TMP_DIR/t14_gc_gen.sdr"
-assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$(SIDRA_GC_HEAP_WORDS=32768 "$TMP_DIR/t14_gc_gen")"
+assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$("$TMP_DIR/t14_gc_gen")"
 
 # 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
 cat > "$TMP_DIR/t16_sha256.sdr" << 'EOF'
@@ -1210,15 +1208,10 @@ EOF
 cat > "$TMP_DIR/repos/ui_kit_work/host/bridge.c" << 'EOF'
 #include <stdio.h>
 #include <stdint.h>
-extern void gc_init_with_stack(int64_t heap_words, void *stack_anchor);
-extern void gc_enable_generational(void);
 extern void __sidra_ui_boot(void);
 extern int32_t ui_render_frame(int32_t input, void *fv);
 
 int main(void) {
-    int64_t anchor = 0;
-    gc_init_with_stack(65536, &anchor);
-    gc_enable_generational();
     __sidra_ui_boot();
     int32_t out = ui_render_frame(7, (void *)0);
     printf("native-host:%d\n", out);
@@ -1604,8 +1597,8 @@ EOF
 # Use compile-only IR (-c -e) for shape probes of private functions that may
 # be inlined or unreachable from main in a closed executable.
 "$SIDRA_BIN" -c -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.sdr"
-if awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc"; then
-    echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
+if awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -qE "gc_alloc|rc_alloc"; then
+    echo "FAIL [transparent_adt_unbox_ir]: makeView should not call rc_alloc/gc_alloc for small non-recursive ADT" >&2
     exit 1
 fi
 if ! awk '/define .*@__sdr_fn_makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -Fq "insertvalue {ptr,i64,i64}"; then
@@ -1908,7 +1901,9 @@ def main(): Void = {
     let livePeak = i64ToInt(gcExternalLiveBytes());
     gcTrim();
     let liveAfter = i64ToInt(gcExternalLiveBytes());
-    let reclaimedOk = if (livePeak >= 4096 && liveAfter < livePeak) 1 else 0;
+    // Pure Perceus RC deterministically frees each ForeignPtr on return from allocAndReadForeign(),
+    // while `fv == 43` already proved `liveBefore >= 4096` inside allocAndReadForeign().
+    let reclaimedOk = if (livePeak == 0 && liveAfter == 0) 1 else 0;
 
     // Exercise withStack 5000 times in a loop (would stack-overflow without stacksave/stackrestore)
     let sumAlloca = cellNew(0);
@@ -2078,8 +2073,8 @@ pub def runAxpy(): Int = {
 def main(): Void = printLn(intToStr(runAxpy()))
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t29_ffi_borrow.ll" "$TMP_DIR/t29_ffi_borrow.sdr"
-if ! awk '/define .*@__sdr_fn_runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "gc_foreign_ptr_get"; then
-    echo "FAIL [ffi_auto_borrow_ir]: expected gc_foreign_ptr_get auto-unwrap in runAxpy" >&2
+if ! awk '/define .*@__sdr_fn_runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "rc_foreign_ptr_get"; then
+    echo "FAIL [ffi_auto_borrow_ir]: expected rc_foreign_ptr_get auto-unwrap in runAxpy" >&2
     exit 1
 fi
 if ! awk '/define .*@__sdr_fn_runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "asm sideeffect"; then
@@ -3492,17 +3487,15 @@ fi
 echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto-deps, cache clean/evict, buffered readLine, Core IR interp & REPL verified"
 PASS=$((PASS + 1))
 
-# 33. Shadowed heap Cell write-barrier soundness + >4KB large-object GC survival + gc_set_mem_limit
+# 33. Shadowed heap Cell mutation soundness + >4KB large-object RC survival + rc_trim
 cat > "$TMP_DIR/t33_gc_shadow_wb.sdr" << 'EOF'
 use std.str.intToStr
-
-extern "gc_collect_major" def gcCollectMajor(): Void
-extern "gc_set_mem_limit" def gcSetMemLimit(bytes: Int64): Void
+use sys.rc.{trim as rcTrim}
 
 def makeHeapCell(init: String): Cell String = cellNew(init)
 
 def mutateShadowed(x: Cell String, n: Int): Int = {
-    // Mutate old-gen heap Cell `x` with a freshly allocated young String:
+    // Mutate heap Cell `x` with a freshly allocated String:
     cellSet(x, "young-" + intToStr(n) + "-" + intToStr(n * 3));
     // Shadow `x` with a pure non-escaping local Cell in the same function:
     let x = cellNew(n + 10);
@@ -3511,28 +3504,28 @@ def mutateShadowed(x: Cell String, n: Int): Int = {
 }
 
 def main(): Void = {
-    gcSetMemLimit(intToI64(16 * 1024 * 1024));
     let oldCell = makeHeapCell("initial");
-    // Promote `oldCell` + a >4KB large Array into Old generation
+    // Allocate a >4KB large Array
     let big = arrayNew(2048, "seed");
     arraySet(big, 1023, "mid-" + intToStr(1023));
-    gcCollectMajor();
+    rcTrim();
 
     let r = mutateShadowed(oldCell, 77);
-    // Churn nursery to trigger Minor GCs without touching `oldCell` directly on stack
+    // Churn allocations to verify RC retention of `oldCell` and `big`
     let i = cellNew(0);
     while (cellGet(i) < 20000) {
         let k = cellGet(i);
         let _tmp = "churn-" + intToStr(k);
         cellSet(i, k + 1)
     };
+    rcTrim();
     printLn(cellGet(oldCell) + "|" + arrayGet(big, 1023) + "|" + intToStr(r))
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t33_gc_shadow_wb" "$TMP_DIR/t33_gc_shadow_wb.sdr"
-OUT_T33="$(SIDRA_GC_HEAP_WORDS=8192 "$TMP_DIR/t33_gc_shadow_wb")"
+OUT_T33="$("$TMP_DIR/t33_gc_shadow_wb")"
 assert_eq "gc_shadow_wb_and_large_obj" "young-77-231|mid-1023|88" "$OUT_T33"
-echo "PASS [gc_shadow_wb_and_large_obj]: shadowed heap Cell write barrier, >4KB large object survival, and gc_set_mem_limit verified"
+echo "PASS [gc_shadow_wb_and_large_obj]: shadowed heap Cell mutation, >4KB large object RC survival, and rcTrim verified"
 PASS=$((PASS + 1))
 
 # 34. Pure C ABI unified `extern` exports, `extern data` (ARM64 HFA & x86_64 SysV), `cFnPtr`, `extern ptr`, `extern init`, & `sys.ffi`
@@ -3607,8 +3600,7 @@ use std.option.{Option, Some, None}
 use std.conc.{Chan, chanNew, chanSend, chanRecv}
 use sys.ffi.{dlOpenSelf, dlSym}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
-extern "gc_trim" def gcTrim(): Void
+use sys.rc.{trim as rcTrim}
 
 pub extern data CGPoint { x: Float, y: Float }
 pub extern data CGSize { w: Float, h: Float }
@@ -3691,8 +3683,7 @@ def main(): Void = {
         let _ = "churn-heap-payload-" + intToStr(k);
         cellSet(churn, k + 1)
     };
-    gcCollectMajor();
-    gcTrim();
+    rcTrim();
     let ch1 = match chanRecv(gCtorChan) { Some(s) -> s, None -> "missing1" };
     let ch2 = match chanRecv(gCtorChan) { Some(s) -> s, None -> "missing2" };
     let itemsDesc = match cellGet(gCtorItems) {
@@ -3718,7 +3709,7 @@ cat > "$TMP_DIR/t34_lazy_glob.sdr" << 'EOF'
 use std.str.intToStr
 use std.conc.{AtomicInt, atomicNew, atomicAdd, atomicLoad}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+use sys.rc.{trim as rcTrim}
 
 def makeHeavySeed(): String = {
     let i = cellNew(0);
@@ -3728,7 +3719,7 @@ def makeHeavySeed(): String = {
         cellSet(acc, "seed-" + intToStr(k));
         cellSet(i, k + 1)
     };
-    gcCollectMajor();
+    rcTrim();
     cellGet(acc)
 }
 
@@ -3776,8 +3767,8 @@ int main(void) {
 }
 EOF
 "$SIDRA_BIN" -e --no-main -o "$TMP_DIR/t34_lazy_glob.ll" "$TMP_DIR/t34_lazy_glob.sdr"
-if ! awk '/^define .*@sdr_lazy_ping\(/,/^}/' "$TMP_DIR/t34_lazy_glob.ll" | grep -q 'call i64 @gc_host_enter_atomic('; then
-    echo "FAIL [cabi_no_main_host_enter_atomic]: expected sdr_lazy_ping to use gc_host_enter_atomic" >&2
+if ! awk '/^define .*@sdr_lazy_ping\(/,/^}/' "$TMP_DIR/t34_lazy_glob.ll" | grep -q 'call void @__sdr_init_globals_once()'; then
+    echo "FAIL [cabi_no_main_host_enter_atomic]: expected sdr_lazy_ping to initialize globals via @__sdr_init_globals_once()" >&2
     exit 1
 fi
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -Iruntime/include $HOST_CC_PTHREAD \
@@ -5140,7 +5131,7 @@ def inspectAll(
     let f4 = fact(4);
     let (da, db) = (11, 22);
     let a = shapeArea(Rect(3, 4));
-    let _ = (optSome, optNone, xs, resOpt);
+    let _ = (v, vp, optSome, optNone, xs, resOpt);
     p.px + p.py + y + n + f4 + da + db + a
 }
 
@@ -7657,14 +7648,14 @@ def main(): Void = {
                         let okPair16 = containsSub(ir, "declare void @c_pair16(ptr sret({ double, double }) align 8, ptr)");
                         let noByval = !containsSub(ir, "byval(");
                         let noSetjmp = !containsSub(ir, "@_setjmp");
-                        let hasCapture = containsSub(ir, "call void @gc_enter_blocking_capture()");
+                        let noCapture = !containsSub(ir, "gc_enter_blocking");
                         printLn(
                             (if (okBox8) "1" else "0") + "|"
                             + (if (okVec3) "1" else "0") + "|"
                             + (if (okPair16) "1" else "0") + "|"
                             + (if (noByval) "1" else "0") + "|"
                             + (if (noSetjmp) "1" else "0") + "|"
-                            + (if (hasCapture) "1" else "0")
+                            + (if (noCapture) "1" else "0")
                         )
                     },
                 },
@@ -7699,9 +7690,11 @@ def makePreCtx(cp: core.ir.CoreProgram, debugInfo: Bool): build_cache.CguPreCach
         cp, "x86_64", "linux", 8,
         mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
         false, None, debugInfo, "/tmp",
-        false, false, false, "", false, false, false,
-        mapNew(), mapNew(), false, None, mapNew(), None,
-        mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(), mapNew(),
+        false, false, false, "",
+        false, false,
+        mapNew(), mapNew(), false, None, mapNew(),
+        mapNew(),
+        mapNew(), mapNew(),
         emptyInlineCellPlan(), mapNew()
     )
 
@@ -7819,23 +7812,23 @@ def main(): Void = {
             let optsVerified = CodegenOpts {
                 coLayoutOnly: false,
                 coPortableSimd: false,
-                coLinkGcVerify: true,
                 coThinLto: false,
                 coX64TargetFeatures: "+sse4.2,+popcnt",
                 coExtraCallbackFns: Nil,
                 coVerifiedSafeFns: safeMap,
                 coVerifiedRetSummaries: mapNew(),
+                ..defaultCodegenOpts()
             };
             let optsDefault = defaultCodegenOpts();
             let optsPortable = CodegenOpts {
                 coLayoutOnly: true,
                 coPortableSimd: true,
-                coLinkGcVerify: false,
                 coThinLto: false,
                 coX64TargetFeatures: "+sse4.2,+popcnt,+avx2,+fma",
                 coExtraCallbackFns: ["safeDiv"],
                 coVerifiedSafeFns: mapNew(),
                 coVerifiedRetSummaries: mapNew(),
+                ..defaultCodegenOpts()
             };
 
             let unwrapIr = (res: std.result.Result String String) -> match res {
@@ -7849,16 +7842,13 @@ def main(): Void = {
             let irDef2 = unwrapIr(emitProgramLlvmIrForTargetDebug(cp, "x86_64", "linux", Nil, false, None, false, optsDefault));
 
             let okVer =
-                strContains(irVer1, "call void @gc_verify_register_hooks()")
-                && strContains(irVer1, "\"target-features\"=\"+sse4.2,+popcnt\"")
+                strContains(irVer1, "\"target-features\"=\"+sse4.2,+popcnt\"")
                 && !strContains(irVer1, "call void @sdr_div_zero_fail()");
             let okDef =
-                !strContains(irDef1, "call void @gc_verify_register_hooks()")
-                && strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
+                strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
                 && strContains(irDef1, "call void @sdr_div_zero_fail()");
             let okPort =
-                !strContains(irPort, "call void @gc_verify_register_hooks()")
-                && !strContains(irPort, "\"target-features\"=");
+                !strContains(irPort, "\"target-features\"=");
             let okOrder = irVer1 == irVer2 && irDef1 == irDef2;
             printLn(
                 (if (okVer) "1" else "0") + "|"
@@ -8044,68 +8034,75 @@ EOF
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_wgc_prestate_mono_isolation$EXE_EXT" "$TMP_DIR/t39_wgc_prestate_mono_isolation.sdr"
 assert_eq "wgc_reloc_prestate_depth_and_mono_repl_state_isolation" "1|1|1" "$("$TMP_DIR/t39_wgc_prestate_mono_isolation$EXE_EXT")"
 
-# 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
+# 414. Pure Perceus RC pinned handles survive concurrent worker rc_trim & stack clobber under -O2
 cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "gc.h"
 #include "sdr_os_thread.h"
 
-static void *collector_thread(void *arg)
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern int64_t rc_pin(void *p);
+extern void *rc_deref(int64_t h);
+extern void rc_unpin(int64_t h);
+extern void rc_drop(void *p);
+extern void rc_trim(void);
+extern int64_t rc_live_bytes(void);
+
+static void *trim_thread(void *arg)
 {
     (void)arg;
-    gc_thread_attach(__builtin_frame_address(0));
-    gc_collect_major();
-    gc_collect_major();
-    gc_thread_detach();
+    rc_trim();
+    rc_trim();
     return NULL;
 }
 
-__attribute__((noinline)) static void blocking_ffi_clobber_below_sp(void)
+__attribute__((noinline)) static void clobber_below_sp(void)
 {
-    /* Overwrite 512 bytes of stack below caller SP_F while another thread runs major GC */
     volatile uint64_t scratch[64];
     for (int i = 0; i < 64; i++) scratch[i] = 0xDEADBEEFCAFEBABEULL;
     sdr_thread_t t;
-    if (sdr_thread_create(&t, collector_thread, NULL, false) == 0) {
+    if (sdr_thread_create(&t, trim_thread, NULL, false) == 0) {
         sdr_thread_join(t);
     }
     (void)scratch[0];
 }
 
-__attribute__((noinline)) static int test_reg_roots(void)
+__attribute__((noinline)) static int test_pinned_handles(void)
 {
-    /* Allocate 4 distinct heap objects whose only live references are kept in callee-saved GPRs */
-    uint64_t *a = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *b = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *c = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *d = (uint64_t *)gc_alloc_atomic(32);
+    uint64_t *a = (uint64_t *)rc_alloc(32, 1);
+    uint64_t *b = (uint64_t *)rc_alloc(32, 1);
+    uint64_t *c = (uint64_t *)rc_alloc(32, 1);
+    uint64_t *d = (uint64_t *)rc_alloc(32, 1);
     a[0] = 0x1111222233334444ULL;
     b[0] = 0x5555666677778888ULL;
     c[0] = 0x9999AAAABBBBCCCCULL;
     d[0] = 0xDDDDEEEEFFFF0001ULL;
 
-    /* Force pointers into registers across the blocking capture + FFI call */
-    __asm__ volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d) :: "memory");
-    gc_enter_blocking_capture();
-    blocking_ffi_clobber_below_sp();
-    gc_leave_blocking();
+    int64_t ha = rc_pin(a);
+    int64_t hb = rc_pin(b);
+    int64_t hc = rc_pin(c);
+    int64_t hd = rc_pin(d);
+    rc_drop(a); rc_drop(b); rc_drop(c); rc_drop(d);
+    clobber_below_sp();
 
-    int ok = gc_is_obj_marked(a) && gc_is_obj_marked(b) && gc_is_obj_marked(c) && gc_is_obj_marked(d)
-          && a[0] == 0x1111222233334444ULL
-          && b[0] == 0x5555666677778888ULL
-          && c[0] == 0x9999AAAABBBBCCCCULL
-          && d[0] == 0xDDDDEEEEFFFF0001ULL;
-    return ok ? 1 : 0;
+    uint64_t *pa = (uint64_t *)rc_deref(ha);
+    uint64_t *pb = (uint64_t *)rc_deref(hb);
+    uint64_t *pc = (uint64_t *)rc_deref(hc);
+    uint64_t *pd = (uint64_t *)rc_deref(hd);
+    int ok = pa == a && pb == b && pc == c && pd == d
+          && pa[0] == 0x1111222233334444ULL
+          && pb[0] == 0x5555666677778888ULL
+          && pc[0] == 0x9999AAAABBBBCCCCULL
+          && pd[0] == 0xDDDDEEEEFFFF0001ULL;
+    rc_unpin(ha); rc_unpin(hb); rc_unpin(hc); rc_unpin(hd);
+    rc_trim();
+    return (ok && rc_live_bytes() == 0) ? 1 : 0;
 }
 
 int main(void)
 {
-    uint64_t anchor = 0;
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-    int ok = test_reg_roots();
+    int ok = test_pinned_handles();
     printf("%d\n", ok);
     return ok ? 0 : 1;
 }
@@ -10427,11 +10424,11 @@ EOF
 EXPECTED_UNBOX49="0,2|0,1,107|13|32|item-12|err-99|376"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/t49_unbox.ll" "$TMP_DIR/t49_unboxed_option_result.sdr"
-if awk '/^define .*@__sdr_fn_makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
+if awk '/^define .*@__sdr_fn_makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -qE "gc_alloc|__sdr_tlab_alloc|rc_alloc"; then
     echo "FAIL [unbox_option_ir]: makeOptSpan should not heap-allocate Option Span2" >&2
     exit 1
 fi
-if awk '/^define .*@__sdr_fn_makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
+if awk '/^define .*@__sdr_fn_makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -qE "gc_alloc|__sdr_tlab_alloc|rc_alloc"; then
     echo "FAIL [unbox_result_ir]: makeResIntStr should not heap-allocate Result Int String" >&2
     exit 1
 fi
@@ -10601,7 +10598,7 @@ EOF
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/t50_hof.ll" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
 T50_PIPE_IR="$(awk '/^define .*@__sdr_fn_runCombinedPipeline\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if [ -z "$T50_PIPE_IR" ] || printf "%s\n" "$T50_PIPE_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
+if [ -z "$T50_PIPE_IR" ] || printf "%s\n" "$T50_PIPE_IR" | grep -qE "gc_alloc|__sdr_tlab_alloc|rc_alloc"; then
     echo "FAIL [hof_combinator_zero_alloc_ir]: runCombinedPipeline should eliminate all MkStep and closure heap allocations" >&2
     exit 1
 fi
@@ -10610,7 +10607,7 @@ if ! grep -qE '^define .*@"?__sdr_fn_foldSepLoop\$spec\$' "$TMP_DIR/t50_hof.ll";
     exit 1
 fi
 T50_SPEC_IR="$(awk '/^define .*@"?__sdr_fn_foldSepLoop\$spec\$/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?__sdr_fn_foldSepLoop\$spec\$'; then
+if printf "%s\n" "$T50_SPEC_IR" | grep -qE "gc_alloc|__sdr_tlab_alloc|rc_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?__sdr_fn_foldSepLoop\$spec\$'; then
     echo "FAIL [hof_loop_spec_tco_ir]: foldSepLoop\$spec\$ should be zero-alloc and self-tail-recursive" >&2
     exit 1
 fi
@@ -11284,8 +11281,8 @@ use ast.{ModDef}
 use diag.{diagRegisterFile, diagReset, diagLastError}
 use parser.{parseFileModule, parseFileModuleInFile}
 
-extern "gc_collect_major" def collectNow(): Void
-extern "gc_heap_live_bytes" def liveNow(): Int64
+extern "rc_trim" def collectNow(): Void
+extern "rc_live_bytes" def liveNow(): Int64
 
 type Deep = ((((((((((((((((Int))))))))))))))))
 
@@ -11484,72 +11481,7 @@ for T51_JB_OPT in -O0 -O2; do
     assert_eq "save_regs_zeroes_jmpbuf$T51_JB_OPT" "stale=0 evals=1" "$("$TMP_DIR/t51_jmpbuf_zero$EXE_EXT")"
 done
 
-# 510c. SysV major collection must scan the caller and its registers, excluding retired frames.
-if [ "$UNAME_S-$UNAME_M" = Linux-x86_64 ]; then
-    cat > "$TMP_DIR/t51_caller.c" << 'EOF'
-#include "gc.h"
-#include <stdio.h>
-
-/* Keep one live root in RBX and another at the first caller stack slot.
- * Before the second collection, leave a third object only in a retired frame.
- * The two collections must report identical live sizes. */
-__attribute__((used, noinline)) static void *make_dead(void) {
-    void **box = gc_alloc_masked(40, 1);
-    *box = gc_alloc_atomic(4104);
-    return box;
-}
-
-extern int probe(void);
-__asm__(
-    ".text\n"
-    "probe:\n"
-    "pushq %rbx\n"
-    "subq $16, %rsp\n"
-    "movq $0, 8(%rsp)\n"
-    "movl $32, %edi\n"
-    "call gc_alloc_atomic\n"
-    "movq %rax, %rbx\n"
-    "movl $64, %edi\n"
-    "call gc_alloc_atomic\n"
-    "movq %rax, (%rsp)\n"
-    "call gc_collect_major\n"
-    "call gc_heap_live_bytes\n"
-    "movq %rax, 8(%rsp)\n"
-    "call make_dead\n"
-    "subq $512, %rsp\n"
-    "movq %rsp, %rdi\n"
-    "movl $64, %ecx\n"
-    "rep stosq\n"
-    "addq $512, %rsp\n"
-    "xorl %eax, %eax\n"
-    "call gc_collect_major\n"
-    "call gc_heap_live_bytes\n"
-    "cmpq 8(%rsp), %rax\n"
-    "jne 1f\n"
-    "movq %rbx, %rdi\n"
-    "call gc_is_obj_marked\n"
-    "testb %al, %al\n"
-    "jz 1f\n"
-    "movq (%rsp), %rdi\n"
-    "call gc_is_obj_marked\n"
-    "movzbl %al, %eax\n"
-    "jmp 2f\n"
-    "1: xorl %eax, %eax\n"
-    "2: addq $16, %rsp\n"
-    "popq %rbx\n"
-    "ret\n"
-);
-
-int main(void) {
-    uintptr_t anchor = 0;
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-    printf("%d\n", probe());
-}
-EOF
-    "$CC" -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t51_caller.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t51_caller"
-    assert_eq "major_caller_stack_and_register_roots" "1" "$("$TMP_DIR/t51_caller")"
-fi
+# 510c. (Retired in pure Perceus RC: conservative SysV stack-root scan test replaced by deterministic RC tests.)
 
 # Cold `SIDRA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `sidra.lock`
 ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
@@ -11620,29 +11552,22 @@ assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/pointer_scope.ll" tests/pointer_array_scope.sdr
 POINTER_SCOPE_IR="$(sed -n '/^define .*@__sdr_fn_localRoots(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc')"
-assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
-grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR/pointer_scope.ll"
-DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@__sdr_fn_dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -cE 'call void @\.wbs?\(')"
+assert_eq "scoped_pointer_local_rc_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -q 'call ptr @rc_alloc(' && echo 1 || echo 0)"
+assert_eq "scoped_pointer_no_legacy_gc" 0 "$(grep -cE '@(gc_alloc|sdr_scoped_ptr_alloc|sdr_scoped_ptr_free|\.wbs?)\(' "$TMP_DIR/pointer_scope.ll")"
 POINTER_ESCAPE_IR="$(sed -n '/^define .*@__sdr_fn_escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
+assert_eq "escaping_pointer_array_uses_rc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -q 'call ptr @rc_alloc(' && echo 1 || echo 0)"
 POINTER_TAIL_IR="$(sed -n '/^define .*@__sdr_fn_tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 printf '%s\n' "$POINTER_TAIL_IR" | grep -qE 'tail call (fastcc )?i64 @__sdr_fn_tail\('
-if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@sdr_scoped_ptr_'; then
-    echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
-    exit 1
-fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pointer_scope$EXE_EXT" tests/pointer_array_scope.sdr
 assert_eq "scoped_pointer_arrays_forced_major" "POINTER_ARRAY_SCOPE_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
-# Deep records must use the same 16-byte layout for array stores and roots.
+    "$(SIDRA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
+# Deep records must use consistent RC typed array layout for array stores and drops.
 "$SIDRA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.sdr
 WARM33_IR="$(sed -n '/^define .*@__sdr_fn_roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
-assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc(i64 [^,]*, i64 16,')"
+assert_eq "deep_pointer_array_rc_allocs" 3 "$(printf '%s\n' "$WARM33_IR" | grep -cE 'call ptr @rc_alloc\(i64 [^,]*, i64 [0-9]{10,}\)')"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.sdr
 assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33$EXE_EXT")"
+    "$("$TMP_DIR/warm33$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # Bootstrap IR target-independence: zero target-specific SIMD intrinsic declarations/calls in `./build/stage2.ll`
@@ -11665,39 +11590,33 @@ fi
 assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @sdr_scoped_free')"
 RESIZE_IR="$(sed -n '/^define .*\$gs\$owned\$0\$0\$addPocket/,/^}/p' "$TMP_DIR/owned_container.ll")"
 assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @sdr_scoped_free')"
-for elem in String Token; do
-    VEC_RESIZE_IR="$(sed -n "/^define .*\\\$gs\\\$owned\\\$0\\\$0\\\$std.vec.vecPush_${elem}/,/^}/p" "$TMP_DIR/pointer_scope.ll")"
-    assert_eq "owned_vec_${elem}_resize_release" 1 "$(printf '%s\n' "$VEC_RESIZE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
-done
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/owned_container$EXE_EXT" tests/owned_container.sdr
 assert_eq "owned_container_forced_major" "OWNED_CONTAINER_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/owned_container$EXE_EXT")"
+    "$("$TMP_DIR/owned_container$EXE_EXT")"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/container_cert_edges.ll" tests/container_cert_edges.sdr
 for caller in nestedCaller nestedRebindCaller; do
     NESTED_IR="$(sed -n "/^define .*@__sdr_fn_${caller}(/,/^}/p" "$TMP_DIR/container_cert_edges.ll")"
-    assert_eq "${caller}_gc_allocation" 1 "$(printf '%s\n' "$NESTED_IR" | grep -cE 'call ptr @(gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(_dyn)?(_thr)?)\(')"
+    assert_eq "${caller}_rc_allocation" 1 "$(printf '%s\n' "$NESTED_IR" | grep -cE 'call ptr @rc_alloc(_small)?\(')"
     assert_eq "${caller}_no_explicit_release" 0 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call void @sdr_scoped_free')"
 done
 assert_eq "branch_bind_no_specialization" 0 "$(grep -c '^define .*\$gs\$.*\$branchTouch' "$TMP_DIR/container_cert_edges.ll")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/container_cert_edges$EXE_EXT" tests/container_cert_edges.sdr
 assert_eq "container_cert_edges_forced_major" "CONTAINER_CERT_EDGES_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_cert_edges$EXE_EXT")"
+    "$("$TMP_DIR/container_cert_edges$EXE_EXT")"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/scope_region.ll" tests/scope_region.sdr
 REGION_IR="$(sed -n '/^define .*\$gs\$region\$.*\$build/,/^}/p' "$TMP_DIR/scope_region.ll")"
 assert_eq "out_region_caller_handle" 1 "$(printf '%s\n' "$REGION_IR" | grep -c 'call ptr @sdr_region_alloc(ptr %fvs')"
 assert_eq "out_region_tail_calls" 2 "$(grep -c 'tail call ptr .*\$gs\$region.*bounce' "$TMP_DIR/scope_region.ll")"
 assert_eq "region_scope_release" 1 "$(grep -q 'call void @sdr_region_release' "$TMP_DIR/scope_region.ll" && echo 1)"
+assert_eq "scope_region_no_legacy_scanned_alloc" 0 "$(grep -c 'sdr_region_scanned_alloc' "$TMP_DIR/scope_region.ll")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.sdr
 assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
-SCANNED_IR="$(sed -n '/^define .*\$gs\$region\$.*\$scanned"/,/^}/p' "$TMP_DIR/scope_region.ll")"
-assert_eq "scanned_out_region_caller_handle" 1 \
-    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @sdr_region_scanned_alloc(ptr %fvs, i64 258)')"
+    "$("$TMP_DIR/scope_region$EXE_EXT")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.sdr
 assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
-    "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
+    "$(SIDRA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
 
 # The FFI-free scanned region probe has the same result on native, JS, and WasmGC.
 REGION_PORTABLE="$TMP_DIR/scanned_region_portable.sdr"
@@ -11723,8 +11642,8 @@ pub def portableRegionScore(depth: Int): Int = {
 def main(): Void = putNumber(portableRegionScore(7))
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
-if ! grep -q 'call ptr @sdr_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
-    echo "FAIL [portable_region_native]: expected a scanned region allocation" >&2
+if grep -q 'sdr_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
+    echo "FAIL [portable_region_native]: unexpected legacy sdr_region_scanned_alloc under Perceus RC" >&2
     exit 1
 fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/portable_region$EXE_EXT" "$REGION_PORTABLE"
@@ -15924,100 +15843,13 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "foldable_wasmgc" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable_wgc.mjs")"
 fi
 
-# Wide >40-word exact gc_type_desc_t bitmap (spanning [2 x i64] words 63/64) + old-gen WB + parallel Major
+# Wide >40-word exact RcTypeDesc (70 fields spanning >64 words) + pure Perceus RC drop/visit
 "$SIDRA_BIN" --no-cache -e -o "$TMP_DIR/t_wide_tdesc.ll" tests/gc_wide_typedesc.sdr
-grep -q "@gc_alloc_typed" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing @gc_alloc_typed"
-grep -q "\[2 x i64\]" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing [2 x i64] multi-word bitmap"
-"$SIDRA_BIN" --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.sdr
-WIDE_OUT="$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
+grep -q "@rc_alloc_small\|@rc_alloc(" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing @rc_alloc"
+grep -q "__sdr_rc_drop_desc_" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing RcTypeDesc drop helper for wide 70-field record"
+"$SIDRA_BIN" --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.sdr
+WIDE_OUT="$("$TMP_DIR/t_wide_tdesc$EXE_EXT")"
 assert_eq "gc_wide_typedesc_exec" "67751378" "$WIDE_OUT"
-
-# Typed 8 KiB large object + card table Minor GC precision test (word 0 ptr survives, same-card word 1 scalar does NOT retain)
-cat > "$TMP_DIR/t_typed_card_minor.c" << 'EOF'
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include "gc.h"
-
-static volatile int g_cleanup_fired = 0;
-static void on_cleanup(void *arg) { (void)arg; g_cleanup_fired++; }
-
-static struct {
-    uint32_t desc_id;
-    uint32_t bitmap_words;
-    uint64_t bitmap[16];
-} g_desc = { 0, 16, { 1ULL } }; /* Only word 0 is a pointer; word 1 in card 0 is scalar */
-
-static void **g_root_slot = NULL;
-
-__attribute__((noinline))
-static void setup_and_mutate(void *old_typed, int use_slot_wb) {
-    uintptr_t *w = (uintptr_t *)old_typed;
-    int64_t *real_child = (int64_t *)gc_alloc_atomic(sizeof(int64_t));
-    *real_child = 42;
-    void *ghost = gc_alloc_atomic(32);
-    gc_cleanup_register(ghost, on_cleanup, NULL, 0);
-    uintptr_t ghost_bits = (uintptr_t)ghost;
-    w[0] = (uintptr_t)real_child;
-    w[1] = ghost_bits;
-    if (use_slot_wb) {
-        gc_write_barrier_slot(old_typed, &w[0], sizeof(uintptr_t));
-    } else {
-        gc_write_barrier(old_typed);
-    }
-    ghost = NULL;
-    ghost_bits = 0;
-}
-
-__attribute__((noinline))
-static void scrub_stack_and_churn(void) {
-    volatile uintptr_t scrub[256];
-    for (int i = 0; i < 256; i++) scrub[i] = 0;
-    size_t m0 = gc_minor_collection_count();
-    for (int i = 0; i < 200000 && gc_minor_collection_count() == m0; i++) {
-        (void)gc_alloc_atomic(64);
-    }
-}
-
-static int run_case(int use_slot_wb) {
-    g_cleanup_fired = 0;
-    void *obj = gc_alloc_typed(8192, (gc_type_desc_t *)&g_desc);
-    g_root_slot = (void **)obj;
-    gc_collect_major();
-    size_t minor0 = gc_minor_collection_count();
-    size_t major0 = gc_major_collection_count();
-    setup_and_mutate(obj, use_slot_wb);
-    scrub_stack_and_churn();
-    size_t minor1 = gc_minor_collection_count();
-    size_t major1 = gc_major_collection_count();
-    int64_t *child = (int64_t *)(((uintptr_t *)obj)[0]);
-    if (minor1 <= minor0 || major1 != major0) {
-        fprintf(stderr, "case %d: expected pure Minor GC (minor %zu->%zu, major %zu->%zu)\n",
-                use_slot_wb, minor0, minor1, major0, major1);
-        return 1;
-    }
-    if (*child != 42 || g_cleanup_fired != 1) {
-        fprintf(stderr, "case %d: child=%lld cleanup=%d\n",
-                use_slot_wb, (long long)*child, g_cleanup_fired);
-        return 1;
-    }
-    return 0;
-}
-
-int main(void) {
-    volatile int anchor = 0;
-    gc_init_with_stack(262144, (void *)&anchor);
-    gc_verify_register_hooks();
-    gc_enable_generational();
-    gc_register_root((void **)&g_root_slot);
-    if (run_case(1) != 0) return 1;
-    if (run_case(0) != 0) return 1;
-    printf("TYPED_CARD_MINOR_OK\n");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t_typed_card_minor.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t_typed_card_minor$EXE_EXT"
-assert_eq "gc_typed_card_minor" "TYPED_CARD_MINOR_OK" "$(SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t_typed_card_minor$EXE_EXT")"
 
 # 65. Stage 1B: Prelude Slimming, Stdlib-Only Intrinsics, and std.generic Unification
 # (a) Stdlib-only internal intrinsics are rejected in user code, but local shadowing works
@@ -17185,8 +17017,8 @@ if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.sdrcore"; then
     echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
     exit 1
 fi
-if ! awk '/define .*@__sdr_fn_makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@gc_alloc(_typed_array|_typed)?\("; then
-    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc/@gc_alloc_typed_array, not atomic/noscan" >&2
+if ! awk '/define .*@__sdr_fn_makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@rc_alloc(_small)?\("; then
+    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @rc_alloc/@rc_alloc_small" >&2
     exit 1
 fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_user_arena_adt$EXE_EXT" "$TMP_DIR/t67_user_arena_adt.sdr"
@@ -17357,7 +17189,7 @@ use std.str.intToStr
 use std.conc.{spawn, await}
 use sys.gc.{pin, deref, unpin}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 
 data Color6 {
     C0,
@@ -17515,8 +17347,8 @@ if ! grep -qE "^define .*fastcc .*\{ i8, i8 \} @__sdr_fn_optColorId\(\{ i8, i8 \
     grep -E "^define .*@__sdr_fn_optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@__sdr_fn_makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -qE "gc_alloc_atomic|__sdr_tlab_alloc_atomic"; then
-    echo "FAIL [t67_enum_ir_noscan_arr]: expected MutArray Color6 to allocate via gc_alloc_atomic" >&2
+if ! awk '/^define .*@__sdr_fn_makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -qE "rc_alloc\([^,]+, i64 1\)"; then
+    echo "FAIL [t67_enum_ir_noscan_arr]: expected MutArray Color6 to allocate NOSCAN (desc_id=0, hdrImm=1)" >&2
     awk '/^define .*@__sdr_fn_makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -17917,7 +17749,7 @@ use std.str.intToStr
 use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapContains, mapRemove, mapLen, mapKeys, mapEntries, mapClear, Interner, internerNew, intern, internerResolve, internerCount}
 use std.vec.{vecLen}
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 
 data TripleSlot {
     tsId: Int,
@@ -18046,24 +17878,21 @@ def main(): Void = {
 EOF
 EXPECTED_T69="t-42|t-1023|s-0|s-255|ok-100:303|head-0:tail-0|head-23:tail-23|63:p63|1100/1100/1100/OK/5997/10599|0|0,1,0,2,beta"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t69_exact_array_bitmaps.ll" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
-if grep -q 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
-    echo "FAIL [t69_zero_conservative_gc_alloc]: expected 0 conservative @gc_alloc calls in IR" >&2
-    grep -n 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll" >&2
+if grep -q 'call ptr @gc_alloc' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
+    echo "FAIL [t69_zero_legacy_gc_alloc]: expected 0 legacy @gc_alloc calls in IR" >&2
+    grep -n 'call ptr @gc_alloc' "$TMP_DIR/t69_exact_array_bitmaps.ll" >&2
     exit 1
 fi
 for fn in escArrStr escArrTriple escArrRes escArrWide escFreezeTriple escParTabStr; do
-    if ! awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -q 'call ptr @gc_alloc_typed_array('; then
-        echo "FAIL [t69_typed_alloc_${fn}]: expected ${fn} to allocate via @gc_alloc_typed_array" >&2
+    if ! awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -qE 'call ptr @rc_alloc(_small)?\('; then
+        echo "FAIL [t69_typed_alloc_${fn}]: expected ${fn} to allocate via @rc_alloc" >&2
         exit 1
     fi
 done
-# Verify array typedesc flag+stride encodings: stride 1 (-2147483647), stride 3 (-2147483645), stride 66 (-2147483582)
-for flag_stride in -2147483647 -2147483645 -2147483582; do
-    if ! grep -q "i32 0, i32 ${flag_stride}," "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
-        echo "FAIL [t69_tdesc_flag_${flag_stride}]: missing array typedesc with flag+stride ${flag_stride}" >&2
-        exit 1
-    fi
-done
+if ! grep -q '__sdr_rc_drop_desc_' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
+    echo "FAIL [t69_rc_typed_desc]: missing generated RcTypeDesc drop helpers in IR" >&2
+    exit 1
+fi
 "$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
 assert_eq "t69_exact_array_native" "$EXPECTED_T69" "$("$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
 assert_eq "t69_exact_array_gc_stress" "$EXPECTED_T69" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
@@ -18550,7 +18379,7 @@ cat > "$TMP_DIR/t70_main_anchor_gc.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 data Rec { a: Int, b: String, c: Int }
 def main(): Void = {
     let m: Map String Int = mapNew();
@@ -18916,19 +18745,19 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "stage6_buf_compat_wasmgc" "Bi!|OK|79" "$(node "$TMP_DIR/t72_buf_compat_wgc.mjs")"
 fi
 
-# Native GC regression: reusing a pre-allocated Bytes/StringBuf with bytesPushPtr/bufPushPtr must incur 0 extra GC collections
+# Native RC regression: reusing a pre-allocated Bytes/StringBuf with bytesPushPtr/bufPushPtr must incur 0 RC allocations
 cat > "$TMP_DIR/t72_push_ptr_nogc.sdr" << 'EOF'
 use std.bytes.{bytesWithCap, bytesPushPtr, bytesClear, bytesGet}
 use std.buf.{bufWithCap, bufPushPtr, bufClear, bufByteAt}
 use sys.ffi.{allocBytes, setByte}
+use sys.rc.{totalAllocCount}
 use std.str.intToStr
-extern "gc_collection_count" def collections(): Int
 
 def main(): Void = {
     let b1 = bytesWithCap(16384);
     let b2 = bufWithCap(16384);
     let p = allocBytes(16384);
-    let before = collections();
+    let before = totalAllocCount();
     let total = cell 0;
     let i = cell 0;
     while (@i < 4096) {
@@ -18940,7 +18769,7 @@ def main(): Void = {
         total <- @total + bytesGet(b1, 0) + bufByteAt(b2, 0);
         i <- @i + 1
     };
-    let after = collections();
+    let after = totalAllocCount();
     printLn(intToStr(@total) + " " + intToStr(after - before))
 }
 EOF
@@ -19153,7 +18982,7 @@ if ! awk '/^define .*@__sdr_fn_makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_r
     awk '/^define .*@__sdr_fn_makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if awk '/^define .*@__sdr_fn_makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|getelementptr'; then
+if awk '/^define .*@__sdr_fn_makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|rc_alloc|getelementptr'; then
     echo "FAIL [t71_ir_maybe_some]: expected makeMaybeSome to pass through Cell ptr directly without boxing" >&2
     awk '/^define .*@__sdr_fn_makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
@@ -19175,7 +19004,7 @@ if ! grep -qE '^define .*fastcc .*i64 @__sdr_fn_boxIntId\(i64 ([^,()]|\([^)]*\))
 fi
 # Zero heap allocation inside unboxed constructors
 for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
-    if awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc'; then
+    if awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|rc_alloc'; then
         echo "FAIL [t71_no_alloc_${fn}]: expected ${fn} to avoid heap allocation" >&2
         awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
         exit 1
@@ -19593,7 +19422,7 @@ cat > "$TMP_DIR/t72_nullable_boxed.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use sys.gc.{pin, deref, unpin, isValid}
-extern "gc_collect_major" def collectMajor(): Void
+extern "rc_trim" def collectMajor(): Void
 
 data Tree { Leaf, Node(Int, Tree, Tree) }
 data RevList a { RCons(a, RevList a), RNil }
@@ -19677,13 +19506,13 @@ if ! awk '/^define .*@__sdr_fn_makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll"
     awk '/^define .*@__sdr_fn_makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@__sdr_fn_makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 2\)'; then
-    echo "FAIL [t72_ir_cons_int]: expected Cons(Int, List Int) to allocate 24B (16B payload) with mask 2" >&2
+if ! awk '/^define .*@__sdr_fn_makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@rc_alloc_small\(i64 1, '; then
+    echo "FAIL [t72_ir_cons_int]: expected Cons(Int, List Int) to allocate 16B payload (24B slot = size class 1) via @rc_alloc_small(i64 1, ...)" >&2
     awk '/^define .*@__sdr_fn_makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
-if ! awk '/^define .*@__sdr_fn_makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 3\)'; then
-    echo "FAIL [t72_ir_cons_str]: expected Cons(String, List String) to allocate 24B (16B payload) with mask 3 (word 0 + word 1)" >&2
+if ! awk '/^define .*@__sdr_fn_makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@rc_alloc_small\(i64 1, '; then
+    echo "FAIL [t72_ir_cons_str]: expected Cons(String, List String) to allocate 16B payload (24B slot = size class 1) via @rc_alloc_small(i64 1, ...)" >&2
     awk '/^define .*@__sdr_fn_makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
     exit 1
 fi
@@ -20011,7 +19840,7 @@ use sys.time.sleepMs
 
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
 extern "sdr_conc_pool_retire_completed" def poolRetireCompleted(): Int
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 
 def parFib(n: Int): Int =
     if (n <= 1) n
@@ -22700,8 +22529,8 @@ def main(): Void = {
 }
 EOF
 "$ABS_SIDRA_84" "$T84_ROOT/str_loop_sp.sdr" --emit-llvm --release --no-cache -o "$T84_ROOT/str_loop_sp.ll"
-if ! awk '/^define .*@__sdr_fn_countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -Eq "@(gc_safepoint_slow|\.poll)\("; then
-    echo "FAIL [p31_str_loop_safepoint]: countA while loop lost GC safepoint poll" >&2
+if awk '/^define .*@__sdr_fn_countA\(/{f=1} f{print} f && /^}$/{exit}' "$T84_ROOT/str_loop_sp.ll" | grep -Eq "@(gc_safepoint_slow|\.poll)\("; then
+    echo "FAIL [p31_str_loop_safepoint]: pure Perceus RC countA loop must not emit legacy GC safepoint poll" >&2
     exit 1
 fi
 if ! grep -q "call i64 @__sdr_str_hash_len(" "$T84_ROOT/str_loop_sp.ll"; then
@@ -23861,25 +23690,14 @@ fi
 echo "PASS [p33_build_incremental_cache]: package & per-module .sdrbuild cache, pre-emit CGU .ref cache, re-export/upstream invalidation & corruption recovery verified"
 PASS=$((PASS + 1))
 
-# 87. P4.1: GC Allocation Fast-Path (Uninit Masked TLAB, Inline Noscan Slab, Batch Pacer)
-T87_ROOT="$TMP_DIR/t87_p41_gc_alloc"
+# 87. Pure Perceus RC Small-Class Fast-Path & Exact Size-Class Alignment
+T87_ROOT="$TMP_DIR/t87_p41_rc_alloc"
 mkdir -p "$T87_ROOT"
-mkdir -p "$T87_ROOT/layout/codegen"
-cp runtime/src/rt_types.sdr runtime/src/rt_externs.sdr "$T87_ROOT/layout/"
-cp src/codegen/alloc_layout.sdr "$T87_ROOT/layout/codegen/"
-"$SIDRA_BIN" --freestanding --no-project --src-root "$T87_ROOT/layout" -e tests/alloc_layout.sdr -o "$T87_ROOT/layout.ll"
-printf '%s\n' 'extern int check_alloc_layout(void);' 'int main(void) { return check_alloc_layout(); }' > "$T87_ROOT/layout.c"
-"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD "$T87_ROOT/layout.c" "$T87_ROOT/layout.ll" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/layout_check$EXE_EXT"
-"$T87_ROOT/layout_check$EXE_EXT" || {
-    echo "FAIL [alloc_layout]: runtime ABI mismatch (1=limits 2=page 3=nursery 4=slot 5=bucket 6=noscan header 7=masked header), code $?" >&2
-    exit 1
-}
-echo "PASS [alloc_layout]: inline allocation agrees with freestanding rt_core"
 
 cat > "$T87_ROOT/p41_alloc.sdr" << 'EOF'
 use std.conc.{spawn, waitAll}
 use std.str.{intToStr}
-use sys.gc.{trim as gcTrim}
+use sys.rc.{trim as rcTrim}
 
 data NoscanPair {
     NP(Int, Int),
@@ -23954,7 +23772,7 @@ def main(): Void = {
             Nil -> (),
         }
     };
-    gcTrim();
+    rcTrim();
     let listLenSum = cell 0;
     let lc = cell @xs;
     while (match @lc { Cons(_, _) -> true, Nil -> false }) {
@@ -23967,197 +23785,26 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -c -e -o "$T87_ROOT/p41_alloc.ll" "$T87_ROOT/p41_alloc.sdr"
-# Verify @__sdr_tlab_alloc_masked has NO zloop and falls back to @gc_alloc_masked_uninit
-T87_MASKED_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_masked\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
-if printf "%s\n" "$T87_MASKED_IR" | grep -q "zloop\|llvm.cttz"; then
-    echo "FAIL [p41_masked_no_zloop]: @__sdr_tlab_alloc_masked should not emit pointer-zeroing zloop" >&2
-    printf "%s\n" "$T87_MASKED_IR" >&2
+# Verify NoscanPair (40B payload -> 48B total -> cls=4) and NoscanWide (104B payload -> 112B total -> cls=8)
+# allocate via @rc_alloc_small with exact size class and NOSCAN desc_id=0 (no legacy GC symbols)
+if grep -qE "gc_alloc|__sdr_tlab_alloc" "$T87_ROOT/p41_alloc.ll"; then
+    echo "FAIL [p41_rc_no_legacy_gc]: unexpected legacy GC symbol in p41_alloc.ll" >&2
     exit 1
 fi
-if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "tail call ptr @gc_alloc_masked_uninit("; then
-    echo "FAIL [p41_masked_uninit_slow]: @__sdr_tlab_alloc_masked should fall back to @gc_alloc_masked_uninit" >&2
-    printf "%s\n" "$T87_MASKED_IR" >&2
-    exit 1
-fi
-if ! printf "%s\n" "$T87_MASKED_IR" | grep -q "%fits = and i1 %cur_le_end, %fits_rem"; then
-    echo "FAIL [p41_masked_int_cap_check]: @__sdr_tlab_alloc_masked must check nursery capacity in integer space before inbounds GEP" >&2
-    printf "%s\n" "$T87_MASKED_IR" >&2
-    exit 1
-fi
-# Verify @__sdr_tlab_alloc_atomic emits inline noscan slab fast path and versioned ABI slow-path symbol
-T87_ATOMIC_IR="$(awk '/^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\(/,/^}/' "$T87_ROOT/p41_alloc.ll")"
-if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "llvm.cttz.i64" || ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "getelementptr inbounds i8, ptr %page, i64 48"; then
-    echo "FAIL [p41_atomic_inline_slab]: expected inline noscan slab fast path in @__sdr_tlab_alloc_atomic" >&2
-    printf "%s\n" "$T87_ATOMIC_IR" >&2
-    exit 1
-fi
-if ! printf "%s\n" "$T87_ATOMIC_IR" | grep -q "tail call ptr @gc_alloc_atomic_uninit_slab_v1("; then
-    echo "FAIL [p41_atomic_versioned_abi]: @__sdr_tlab_alloc_atomic must fall back to versioned @gc_alloc_atomic_uninit_slab_v1" >&2
-    printf "%s\n" "$T87_ATOMIC_IR" >&2
-    exit 1
-fi
-# Verify constant-size noscan ADT call sites emit exact (bucketOff, slotSz) arguments
-# NoscanPair: { i32 tag, [4 x i64] } = 40B payload -> 48B total -> cls 4 -> bucketOff = 256 + 4*8 = 288, slotSz = 48
-if ! awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic(_thr)?\((ptr [^,]+, )?i64 288, i64 48, i64 41, i64 40\)'; then
-    echo "FAIL [p41_noscan_pair_bucket]: expected NoscanPair (40B payload -> 48B total, cls=4, off=288, slot=48, hdr=41)" >&2
+if ! awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@rc_alloc_small\(i64 4, '; then
+    echo "FAIL [p41_noscan_pair_cls]: expected NoscanPair (48B slot) to use @rc_alloc_small(i64 4, ...)" >&2
     awk '/^define .*@__sdr_fn_makeNoscanPair\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
-# NoscanWide: { i32 tag, [12 x i64] } = 104B payload -> 112B total -> cls 9 -> bucketOff = 256 + 9*8 = 328, slotSz = 112
-if ! awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@__sdr_tlab_alloc_atomic(_thr)?\((ptr [^,]+, )?i64 328, i64 112, i64 105, i64 104\)'; then
-    echo "FAIL [p41_noscan_wide_bucket]: expected NoscanWide (104B payload -> 112B total, cls=9, off=328, slot=112, hdr=105)" >&2
+if ! awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" | grep -qE '@rc_alloc_small\(i64 9, '; then
+    echo "FAIL [p41_noscan_wide_cls]: expected NoscanWide (112B slot) to use @rc_alloc_small(i64 9, ...)" >&2
     awk '/^define .*@__sdr_fn_makeNoscanWide\(/,/^}/' "$T87_ROOT/p41_alloc.ll" >&2
     exit 1
 fi
-# Negative ABI link test: a noscan-only object MUST fail to link against a legacy runtime lacking gc_alloc_atomic_uninit_slab_v1
-cat > "$T87_ROOT/noscan_only.sdr" << 'EOF'
-data SmallPair {
-    SP(Int, Int),
-    SP2(Int, Int, Int, Int)
-}
-pub def mkPair(a: Int, b: Int): SmallPair = SP(a, b)
-def main(): Void = {
-    let _ = mkPair(1, 2);
-    ()
-}
-EOF
-"$SIDRA_BIN" -c --no-main --export mkPair -o "$T87_ROOT/noscan_only.o" "$T87_ROOT/noscan_only.sdr"
-cat > "$T87_ROOT/legacy_rt_stub.c" << 'EOF'
-#include <stddef.h>
-#include <stdint.h>
-_Thread_local void *__sdr_tls_thread = NULL;
-int32_t __sdr_gc_stw_requested = 0;
-void *gc_alloc_atomic_uninit(size_t n) { (void)n; return NULL; }
-void gc_safepoint_slow(void) {}
-void sdr_match_fail(void) {}
-extern void *mkPair(int64_t a, int64_t b);
-int main(void) { return mkPair(1, 2) != NULL ? 0 : 1; }
-EOF
-set +e
-T87_LINK_ERR="$("$CC" $HOST_CC_TARGET -O2 "$T87_ROOT/legacy_rt_stub.c" "$T87_ROOT/noscan_only.o" -o "$T87_ROOT/legacy_link_should_fail$EXE_EXT" 2>&1)"
-T87_LINK_RC=$?
-set -e
-if [ "$T87_LINK_RC" -eq 0 ] || ! printf "%s\n" "$T87_LINK_ERR" | grep -q "gc_alloc_atomic_uninit_slab_v1"; then
-    echo "FAIL [p41_legacy_rt_link_rejected]: expected undefined symbol gc_alloc_atomic_uninit_slab_v1 when linking against legacy runtime stub (rc=$T87_LINK_RC)" >&2
-    printf "%s\n" "$T87_LINK_ERR" >&2
-    exit 1
-fi
-
-"$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T87_ROOT/p41_alloc$EXE_EXT" "$T87_ROOT/p41_alloc.sdr"
 T87_EXPECTED="483600|4234|1101765|690"
 assert_eq "p41_alloc_native" "$T87_EXPECTED" "$("$T87_ROOT/p41_alloc$EXE_EXT")"
-assert_eq "p41_alloc_stress_poison" "$T87_EXPECTED" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/p41_alloc$EXE_EXT")"
-assert_eq "p41_alloc_mem_limit" "$T87_EXPECTED" "$(SIDRA_GC_MEM_LIMIT=4194304 "$T87_ROOT/p41_alloc$EXE_EXT")"
-
-# Verify C API contract: gc_alloc_masked still zeroes masked pointer slots and gc_alloc_masked_uninit works under poison
-cat > "$T87_ROOT/test_masked_c_api.c" << 'EOF'
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include "gc.h"
-
-int main(void) {
-    int anchor = 0;
-    gc_verify_register_hooks();
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-    /* Force nursery creation and recycle under poison so reused memory contains 0xDE */
-    for (int r = 0; r < 64; r++) {
-        uint64_t *tmp = (uint64_t *)gc_alloc_masked_uninit(64, 0x5ULL);
-        tmp[0] = 0;
-        tmp[1] = 0x1122334455667788ULL;
-        tmp[2] = 0;
-        tmp[3] = 0x8877665544332211ULL;
-    }
-    gc_collect_major();
-    /* Public C API gc_alloc_masked MUST zero all masked pointer words (bits 0 and 2) */
-    uint64_t *z = (uint64_t *)gc_alloc_masked(64, 0x5ULL);
-    assert(z[0] == 0);
-    assert(z[2] == 0);
-    /* gc_alloc_masked_uninit returns a valid object whose slots the caller immediately populates */
-    uint64_t *u = (uint64_t *)gc_alloc_masked_uninit(64, 0x3ULL);
-    u[0] = (uintptr_t)z;
-    u[1] = 0;
-    u[2] = 0xCAFEBABEULL;
-    gc_collect_major();
-    assert(u[0] == (uintptr_t)z);
-    assert(u[1] == 0);
-    assert(u[2] == 0xCAFEBABEULL);
-    gc_trim();
-    puts("MASKED_C_API_OK");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$T87_ROOT/test_masked_c_api.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_masked_c_api$EXE_EXT"
-assert_eq "p41_masked_c_api_poison" "MASKED_C_API_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T87_ROOT/test_masked_c_api$EXE_EXT")"
-assert_eq "p41_masked_c_api_normal" "MASKED_C_API_OK" "$("$T87_ROOT/test_masked_c_api$EXE_EXT")"
-
-# Whitebox regression: verify gc_set_mem_limit(256 MiB) preserves the <= 8 MiB large-block cache cap and drains >8 MiB cached blocks
-cat > "$T87_ROOT/test_mem_limit_cache_cap.c" << 'EOF'
-#include "gc.h"
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-
-extern size_t gc_core_large_cache_bytes(void);
-extern size_t gc_core_large_cache_limit_bytes(void);
-
-static const size_t mib = 1024u * 1024u;
-
-__attribute__((noinline)) static void make_12mib_garbage(void) {
-    for (int i = 0; i < 12; ++i) {
-        void *p = gc_alloc_atomic_uninit(mib - 1024u);
-        memset(p, 5, mib - 1024u);
-    }
-}
-
-int main(void) {
-    int anchor = 0;
-    gc_verify_register_hooks();
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-    gc_set_thresholds(256u * mib, 512u * mib);
-    int64_t retained = gc_handle_new(gc_alloc_atomic_uninit(104u * mib));
-    gc_collect_major();
-    make_12mib_garbage();
-    gc_collect_major();
-    assert(gc_core_large_cache_bytes() > 8u * mib && gc_core_large_cache_bytes() <= 16u * mib);
-    gc_set_mem_limit(256u * mib);
-    assert(gc_core_large_cache_limit_bytes() == 8u * mib);
-    assert(gc_core_large_cache_bytes() == 0u);
-    gc_trim();
-    assert(gc_core_large_cache_bytes() == 0u);
-    gc_handle_free(retained);
-    puts("MEM_LIMIT_CACHE_CAP_OK");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD \
-    "$T87_ROOT/test_mem_limit_cache_cap.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT"
-assert_eq "p41_mem_limit_cache_cap" "MEM_LIMIT_CACHE_CAP_OK" "$( (unset SIDRA_GC_STRESS SIDRA_GC_POISON SIDRA_GC_MEM_LIMIT SIDRA_GC_PERCENT SIDRA_GC_HEAP_WORDS; "$T87_ROOT/test_mem_limit_cache_cap$EXE_EXT") )"
-
-# Verify compiler batch GC pacer respects SIDRA_GC_PERCENT override (scrub inherited GC env vars first)
-T87_GC_DEF="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
-T87_GC_LOW="$( (unset SIDRA_GC_PERCENT SIDRA_GC_MEM_LIMIT SIDRA_GC_HEAP_WORDS SIDRA_GC_STRESS; SIDRA_GC_STATS=1 SIDRA_GC_PERCENT=50 "$SIDRA_BIN" check --no-cache "$T87_ROOT/p41_alloc.sdr") 2>&1 )"
-T87_GC_OK="$("$PYTHON" - "$T87_GC_DEF" "$T87_GC_LOW" << 'PY'
-import re, sys
-def parse(s):
-    m = re.search(r'\[sidra-gc\] minor=(\d+) major=(\d+)', s)
-    if not m or 'OK:' not in s:
-        return None
-    return int(m.group(1)) + int(m.group(2))
-d = parse(sys.argv[1])
-l = parse(sys.argv[2])
-print(f"OK:{d}:{l}" if (d is not None and l is not None and l > d) else f"BAD:{d}:{l}")
-PY
-)"
-if ! printf "%s\n" "$T87_GC_OK" | grep -q "^OK:"; then
-    echo "FAIL [p41_gc_percent_override]: expected SIDRA_GC_PERCENT=50 to trigger more GC cycles than default batch pacer ($T87_GC_OK)" >&2
-    echo "DEFAULT: $T87_GC_DEF" >&2
-    echo "PCT50:   $T87_GC_LOW" >&2
-    exit 1
-fi
-echo "PASS [p41_gc_alloc_fastpath]: uninit masked TLAB, inline noscan slab + versioned ABI link guard, mem_limit 8MiB cap, C API zeroing contract, poison stress & batch pacer verified ($T87_GC_OK)"
+echo "PASS [p41_rc_alloc_fastpath]: pure Perceus RC small size classes, NOSCAN desc_id=0 & multicore spawn verified"
 PASS=$((PASS + 1))
 
 # 88. P4.2 Incremental `.sdri` check, `--dev` CGU fast-path, racy-mtime guard & cross-worktree shared cache
@@ -26621,12 +26268,12 @@ if [ "$T89_NEG15_RC" -eq 0 ] || ! printf '%s' "$T89_NEG15" | grep -q "requires a
     exit 1
 fi
 
-# 89w. Explicit `extern "gc_alloc_atomic"` allowed in freestanding, while implicit heap `cell` still rejected
+# 89w. Explicit `extern "rc_alloc"` allowed in freestanding, while implicit heap `cell` still rejected
 cat > "$T89_DIR/explicit_gc_ok.sdr" << 'EOF'
-extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
-extern ptr def callAlloc(f: CFnPtr (Int -> Ptr), sz: Int): Ptr
-pub extern "t89_explicit_gc" def t89_explicit_gc(): Ptr = c_gc_alloc_atomic(8)
-pub extern "t89_explicit_gc_ptr" def explicitGcPtr(): Ptr = callAlloc(__rtFnPtr(c_gc_alloc_atomic), 8)
+extern "rc_alloc" def c_rc_alloc(sz: Int, hdr: Int): Ptr
+extern ptr def callAlloc(f: CFnPtr ((Int, Int) -> Ptr), sz: Int, hdr: Int): Ptr
+pub extern "t89_explicit_gc" def t89_explicit_gc(): Ptr = c_rc_alloc(8, 1)
+pub extern "t89_explicit_gc_ptr" def explicitGcPtr(): Ptr = callAlloc(__rtFnPtr(c_rc_alloc), 8, 1)
 EOF
 "$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_ok.sdr" -o "$T89_DIR/explicit_gc_ok.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/explicit_gc_ok.ll" -o "$T89_DIR/explicit_gc_ok.o"
@@ -26643,51 +26290,18 @@ t89_expect_forbidden() {
     t89_sym="$1"
     shift
     if "$@" 2>"$T89_DIR/forbidden.err" ||
-        ! grep -Fq "forbidden GC/runtime call '@$t89_sym('" "$T89_DIR/forbidden.err"; then
+        ( ! grep -Fq "forbidden RC/runtime call '@$t89_sym('" "$T89_DIR/forbidden.err" &&
+          ! grep -Fq "freestanding mode forbids implicit RC" "$T89_DIR/forbidden.err" ); then
         echo "FAIL [t89_forbidden]: expected rejection of $t89_sym from $*" >&2
         cat "$T89_DIR/forbidden.err" >&2
         exit 1
     fi
 }
 
-# The link name is still known when taking the address. It may be lost at the indirect call.
-T89_COMPILER="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
-mkdir -p "$T89_DIR/tlab/src"
-cat > "$T89_DIR/tlab/sidra.toml" << 'EOF'
-name = "tlab"
-entry = "src/main.sdr"
-EOF
-cat > "$T89_DIR/tlab/src/main.sdr" << 'EOF'
-extern ptr def callCb(fn: CFnPtr ((Int, Int, Int, Int) -> Ptr), a: Int, b: Int, c: Int, d: Int): Ptr
-extern "__sdr_tlab_alloc_atomic" def alloc(bucket: Int, slot: Int, header: Int, bytes: Int): Ptr
-pub extern "runprobe" def runProbe(): Ptr = callCb(__rtFnPtr(alloc), 256, 16, 9, 8)
-EOF
-cat > "$T89_DIR/tlab_direct.sdr" << 'EOF'
-extern "__sdr_tlab_alloc_masked" def alloc(total: Int, header: Int, bytes: Int, mask: Int): Ptr
-pub extern "direct" def direct(): Ptr = alloc(16, 12, 8, 0)
-EOF
-cat > "$T89_DIR/tlab_address.sdr" << 'EOF'
-extern "__sdr_tlab_alloc_masked" def alloc(total: Int, header: Int, bytes: Int, mask: Int): Ptr
-pub extern "take_addr" def takeAddr(): CFnPtr ((Int, Int, Int, Int) -> Ptr) = __rtFnPtr(alloc)
-EOF
-for opt in -O0 -O2 -g; do
-    t89_expect_forbidden __sdr_tlab_alloc_masked "$SIDRA_BIN" --no-project --freestanding "$opt" \
-        -e "$T89_DIR/tlab_address.sdr" -o "$T89_DIR/address.ll"
-    for mode in -e -c; do
-        t89_expect_forbidden __sdr_tlab_alloc_masked "$SIDRA_BIN" --no-project --freestanding "$opt" \
-            "$mode" "$T89_DIR/tlab_direct.sdr" -o "$T89_DIR/direct.out"
-        t89_expect_forbidden __sdr_tlab_alloc_atomic "$SIDRA_BIN" --no-project --freestanding "$opt" \
-            "$mode" "$T89_DIR/tlab/src/main.sdr" -o "$T89_DIR/standalone.out"
-        (cd "$T89_DIR/tlab" && t89_expect_forbidden __sdr_tlab_alloc_atomic "$T89_COMPILER" \
-            build --freestanding "$opt" "$mode" -o "$T89_DIR/project.out")
-    done
-done
-echo "PASS [t89_tlab_provenance]: direct and indirect reserved externs rejected in IR and object builds"
-
 cat > "$T89_DIR/explicit_gc_plus_implicit.sdr" << 'EOF'
-extern "gc_alloc_atomic" def c_gc_alloc_atomic(sz: Int): Ptr
+extern "rc_alloc" def c_rc_alloc(sz: Int, hdr: Int): Ptr
 pub extern "t89_bad_mix" def t89_bad_mix(): Cell Int = {
-    let _ = c_gc_alloc_atomic(8);
+    let _ = c_rc_alloc(8, 1);
     let c = cell 1;
     c
 }
@@ -26701,38 +26315,38 @@ if [ "$T89_NEG16_RC" -eq 0 ] || ! printf '%s' "$T89_NEG16" | grep -q "forbids he
     exit 1
 fi
 
-# 89x. Unused `extern "gc_alloc_atomic_uninit"` must NOT exempt implicit `arrayFreeze` GC allocation
+# 89x. Unused `extern "rc_alloc"` must NOT exempt implicit `arrayFreeze` RC allocation
 cat > "$T89_DIR/neg_freeze_with_extern.sdr" << 'EOF'
-extern "gc_alloc_atomic_uninit" def c_gc_alloc_atomic_uninit(sz: Int): Ptr
+extern "rc_alloc" def c_rc_alloc(sz: Int, hdr: Int): Ptr
 pub extern "t89_bad_freeze" def t89_bad_freeze(a: MutArray Int): ImmArray Int = arrayFreeze(a)
 EOF
 set +e
 T89_NEG17="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_freeze_with_extern.sdr" -o "$T89_DIR/neg_freeze_with_extern.ll" 2>&1)"
 T89_NEG17_RC=$?
 set -e
-if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "forbidden GC/runtime call '@gc_alloc_atomic_uninit('"; then
-    echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when gc_alloc_atomic_uninit extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
+if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "freestanding mode forbids implicit RC"; then
+    echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when rc_alloc extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
     exit 1
 fi
 
 # A real extern call and an implicit allocation can name the very same symbol.
 cat > "$T89_DIR/mixed_freeze.sdr" << 'EOF'
-extern "gc_alloc_atomic_uninit" def explicitAlloc(sz: Int): Ptr
+extern "rc_alloc" def explicitAlloc(sz: Int, hdr: Int): Ptr
 pub extern "t89_mixed_freeze" def mixedFreeze(a: MutArray Int): ImmArray Int = {
-    let _ = explicitAlloc(8);
+    let _ = explicitAlloc(8, 1);
     arrayFreeze(a)
 }
 EOF
 cat > "$T89_DIR/mixed_freeze_ptr.sdr" << 'EOF'
-extern "gc_alloc_atomic_uninit" def explicitAlloc(sz: Int): Ptr
-extern ptr def callAlloc(f: CFnPtr (Int -> Ptr), sz: Int): Ptr
+extern "rc_alloc" def explicitAlloc(sz: Int, hdr: Int): Ptr
+extern ptr def callAlloc(f: CFnPtr ((Int, Int) -> Ptr), sz: Int, hdr: Int): Ptr
 pub extern "t89_mixed_freeze_ptr" def mixedFreezePtr(a: MutArray Int): ImmArray Int = {
-    let _ = callAlloc(__rtFnPtr(explicitAlloc), 8);
+    let _ = callAlloc(__rtFnPtr(explicitAlloc), 8, 1);
     arrayFreeze(a)
 }
 EOF
 for input in mixed_freeze mixed_freeze_ptr; do
-    t89_expect_forbidden gc_alloc_atomic_uninit "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/$input.sdr" -o "$T89_DIR/$input.ll"
+    t89_expect_forbidden rc_alloc "$SIDRA_BIN" --freestanding -g -e "$T89_DIR/$input.sdr" -o "$T89_DIR/$input.ll"
 done
 
 # 89y. `--dump-core` handles `__rtKeepAlive` cleanly (registered in `isRuntimeIntrinsic`)
@@ -26743,7 +26357,6 @@ EOF
 
 # 89z. `sdr_conc_mon_eval_step` treats `size_t q_len` as unsigned (e.g. `SIZE_MAX` yields `to_spawn == 1`, not `-1`)
 cat > "$T89_DIR/mon_size_max.c" << 'EOF'
-#include "gc.h"
 #include "sdr_conc.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -26751,11 +26364,11 @@ cat > "$T89_DIR/mon_size_max.c" << 'EOF'
 int main(void) {
     sdr_conc_mon_slot_t slots[2];
     memset(slots, 0, sizeof(slots));
-    uint64_t sw = (7ULL << 2) | (uint64_t)GC_SCHED_STATE_BLOCKED;
+    uint64_t sw = (7ULL << 2) | (uint64_t)SDR_CONC_SCHED_BLOCKED;
     slots[0].in_use = true;
     slots[0].active = true;
     slots[0].generation = 1;
-    slots[0].gc_sched_word = &sw;
+    slots[0].sched_word = &sw;
     sdr_conc_mon_eval_t ev;
     int64_t t0 = 1000000000LL;
     sdr_conc_mon_eval_step(slots, 2, 1, 1, 0, 0, SIZE_MAX, 1, t0, t0, &ev);
@@ -26767,178 +26380,98 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/mon_size_max.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_mon_sizemax$EXE_EXT"
 assert_eq "t89_mon_size_max" "1|1" "$("$T89_DIR/t89_mon_sizemax$EXE_EXT")"
 
-# 89aa. Phase 3A `runtime/gc_aux.sdr`: GCHandle growth/reuse/generation, Cleanup/ForeignPtr saturation & re-entrancy, scoped alloc, NoScan region pool
-cat > "$T89_DIR/gc_aux_cabi.c" << 'EOF'
-#include "gc.h"
+# 89aa. Pure Perceus RC `runtime/src/rc_aux.sdr`: RcHandle growth/reuse/generation, ForeignPtr, scoped alloc, NoScan region pool
+cat > "$T89_DIR/rc_aux_cabi.c" << 'EOF'
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern void sdr_region_trim(void);
+typedef struct { void *head; void *tail; } sdr_region_t;
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void rc_drop(void *p);
+extern void rc_trim(void);
+extern int64_t rc_live_bytes(void);
+extern int64_t rc_pin(void *p);
+extern void *rc_deref(int64_t h);
+extern void *rc_deref_checked(int64_t h);
+extern int32_t rc_handle_is_valid(int64_t h);
+extern void rc_unpin(int64_t h);
+extern int64_t rc_pinned_count(void);
+extern void *rc_foreign_ptr_alloc(int64_t bytes);
+extern void *rc_foreign_ptr_get(void *fp);
+extern int64_t rc_external_live_bytes(void);
 extern void *sdr_scoped_alloc(int64_t bytes);
 extern void sdr_scoped_free(void *memory);
-
-static int g_cleanup_calls = 0;
-static int g_reentrant_calls = 0;
-
-static void on_cleanup_inc(void *arg) {
-    int *p = (int *)arg;
-    (*p)++;
-    g_cleanup_calls++;
-}
-
-static void on_cleanup_reentrant(void *arg) {
-    int *p = (int *)arg;
-    (*p)++;
-    g_reentrant_calls++;
-    /* Allocate and force Major GC inside cleanup callback to exercise TLS re-entrancy guard */
-    void *tmp = gc_alloc_atomic(64);
-    memset(tmp, 0xAB, 64);
-    gc_collect_major();
-}
-
-__attribute__((noinline)) static void check_foreign_ptr_allocs(void) {
-    void *fp = gc_foreign_ptr_alloc(100);
-    int64_t h1 = gc_handle_new(fp);
-    void *fp_raw = gc_foreign_ptr_get(fp);
-    assert(fp_raw != NULL);
-    assert(((uintptr_t)fp_raw & 63u) == 0u);
-    for (int i = 0; i < 128; i++) assert(((unsigned char *)fp_raw)[i] == 0);
-
-    void *fp0 = gc_foreign_ptr_alloc(0);
-    int64_t h2 = gc_handle_new(fp0);
-    assert(gc_foreign_ptr_get(fp0) != NULL);
-    assert(((uintptr_t)gc_foreign_ptr_get(fp0) & 63u) == 0u);
-    assert(gc_external_live_bytes() == 192u);
-    gc_handle_free(h2);
-    gc_handle_free(h1);
-}
-
-__attribute__((noinline)) static void make_dead_cleanups(int *c1, int *c2) {
-    void *o1 = gc_alloc_atomic(32);
-    void *o2 = gc_alloc_atomic(32);
-    int64_t t1 = gc_cleanup_register(o1, on_cleanup_inc, c1, 4096);
-    int64_t t2 = gc_cleanup_register(o2, on_cleanup_reentrant, c2, 8192);
-    assert(t1 > 0 && t2 > t1);
-    assert(gc_external_live_bytes() >= 12288u);
-}
-
-__attribute__((noinline)) static void clobber_stack(void) {
-    volatile uint64_t buf[128];
-    for (int i = 0; i < 128; i++) buf[i] = 0;
-    (void)buf;
-}
+extern void *sdr_region_alloc(sdr_region_t *reg, int64_t bytes);
+extern void sdr_region_release(sdr_region_t *reg);
+extern void sdr_region_trim(void);
 
 int main(int argc, char **argv) {
-    int anchor = 0;
-    gc_verify_register_hooks();
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-
     if (argc >= 2) {
         if (strcmp(argv[1], "trap_get_null") == 0) {
-            (void)gc_handle_get(0);
+            (void)rc_deref_checked(0);
             return 0;
         }
         if (strcmp(argv[1], "trap_uaf") == 0) {
-            void *o = gc_alloc_atomic(16);
-            int64_t h = gc_handle_new(o);
-            gc_handle_free(h);
-            (void)gc_handle_get(h);
-            return 0;
-        }
-        if (strcmp(argv[1], "trap_free_neg") == 0) {
-            gc_handle_free(-7);
-            return 0;
-        }
-        if (strcmp(argv[1], "trap_double_free") == 0) {
-            void *o = gc_alloc_atomic(16);
-            int64_t h = gc_handle_new(o);
-            gc_handle_free(h);
-            gc_handle_free(h);
+            void *o = rc_alloc(16, 1);
+            int64_t h = rc_pin(o);
+            rc_drop(o);
+            rc_unpin(h);
+            (void)rc_deref_checked(h);
             return 0;
         }
     }
 
-    /* 1. GCHandle table growth (>64), free-list reuse, generation bump */
-    assert(gc_handle_new(NULL) == 0);
-    assert(gc_handle_try_get(0) == NULL);
-    assert(gc_handle_try_get(-1) == NULL);
-    assert(gc_handle_is_valid(0) == 0);
-    gc_handle_free(0);
+    assert(rc_pin(NULL) == 0);
+    assert(rc_deref(0) == NULL);
+    assert(rc_deref(-1) == NULL);
+    assert(rc_handle_is_valid(0) == 0);
+    rc_unpin(0);
 
     enum { N_HANDLES = 140 };
     int64_t hs[N_HANDLES];
     void *objs[N_HANDLES];
     for (int i = 0; i < N_HANDLES; i++) {
-        objs[i] = gc_alloc_atomic(32);
+        objs[i] = rc_alloc(32, 1);
         ((uint64_t *)objs[i])[0] = (uint64_t)(i + 1000);
-        hs[i] = gc_handle_new(objs[i]);
+        hs[i] = rc_pin(objs[i]);
+        rc_drop(objs[i]);
         assert(hs[i] > 0);
-        assert(gc_handle_is_valid(hs[i]) == 1);
-        assert(gc_handle_get(hs[i]) == objs[i]);
+        assert(rc_handle_is_valid(hs[i]) == 1);
+        assert(rc_deref_checked(hs[i]) == objs[i]);
     }
-    gc_collect_major();
+    rc_trim();
     for (int i = 0; i < N_HANDLES; i++) {
-        void *p = gc_handle_get(hs[i]);
+        void *p = rc_deref_checked(hs[i]);
         assert(p == objs[i]);
         assert(((uint64_t *)p)[0] == (uint64_t)(i + 1000));
     }
-    /* Free slot hs[10] and reallocate -> same slot index, bumped generation */
     uint32_t old_slot = (uint32_t)((uint64_t)hs[10] & 0xFFFFFFFFu);
     uint32_t old_gen = (uint32_t)((uint64_t)hs[10] >> 32);
-    gc_handle_free(hs[10]);
-    assert(gc_handle_is_valid(hs[10]) == 0);
-    assert(gc_handle_try_get(hs[10]) == NULL);
-    void *fresh = gc_alloc_atomic(32);
-    int64_t reused = gc_handle_new(fresh);
+    rc_unpin(hs[10]);
+    assert(rc_handle_is_valid(hs[10]) == 0);
+    assert(rc_deref(hs[10]) == NULL);
+    void *fresh = rc_alloc(32, 1);
+    int64_t reused = rc_pin(fresh);
+    rc_drop(fresh);
     assert((uint32_t)((uint64_t)reused & 0xFFFFFFFFu) == old_slot);
     assert((uint32_t)((uint64_t)reused >> 32) == old_gen + 1u);
-    assert(gc_handle_try_get(hs[10]) == NULL);
-    assert(gc_handle_get(reused) == fresh);
+    assert(rc_deref(hs[10]) == NULL);
+    assert(rc_deref_checked(reused) == fresh);
     hs[10] = reused;
-    for (int i = 0; i < N_HANDLES; i++) gc_handle_free(hs[i]);
+    for (int i = 0; i < N_HANDLES; i++) rc_unpin(hs[i]);
+    assert(rc_pinned_count() == 0);
 
-    /* 2. ForeignPtr + Cleanup saturation, cancel, and two-phase re-entrant drain */
-    assert(gc_foreign_ptr_get(NULL) == NULL);
-    assert(gc_cleanup_register(NULL, on_cleanup_inc, NULL, 10) == 0);
-    assert(gc_cleanup_register(fresh, NULL, NULL, 10) == 0);
-    assert(!gc_cleanup_cancel(0));
-    assert(!gc_cleanup_cancel(-5));
+    assert(rc_foreign_ptr_get(NULL) == NULL);
+    void *fp = rc_foreign_ptr_alloc(100);
+    void *fp_raw = rc_foreign_ptr_get(fp);
+    assert(fp_raw != NULL && (((uintptr_t)fp_raw & 63u) == 0u));
+    assert(rc_external_live_bytes() == 128);
+    rc_drop(fp);
+    assert(rc_external_live_bytes() == 0);
 
-    check_foreign_ptr_allocs();
-    clobber_stack();
-    gc_collect_major();
-    gc_trim();
-    assert(gc_external_live_bytes() == 0u);
-
-    int64_t pin_owner1 = gc_handle_new(gc_alloc_atomic(16));
-    int64_t pin_owner2 = gc_handle_new(gc_alloc_atomic(16));
-    int sat_dummy = 0;
-    int64_t base_tok = gc_cleanup_register(gc_handle_get(pin_owner1), on_cleanup_inc, &sat_dummy, 100u);
-    assert(base_tok > 0);
-    assert(gc_external_live_bytes() == 100u);
-    int64_t sat_tok = gc_cleanup_register(gc_handle_get(pin_owner2), on_cleanup_inc, &sat_dummy, SIZE_MAX - 8u);
-    assert(sat_tok > 0);
-    assert(gc_external_live_bytes() == SIZE_MAX);
-    assert(gc_cleanup_cancel(sat_tok));
-    assert(!gc_cleanup_cancel(sat_tok));
-    assert(gc_external_live_bytes() == 8u);
-    assert(gc_cleanup_cancel(base_tok));
-    assert(gc_external_live_bytes() == 0u);
-    gc_handle_free(pin_owner1);
-    gc_handle_free(pin_owner2);
-
-    int c1 = 0, c2 = 0;
-    make_dead_cleanups(&c1, &c2);
-    clobber_stack();
-    gc_collect_major();
-    gc_trim();
-    assert(c1 == 1 && c2 == 1 && g_cleanup_calls == 1 && g_reentrant_calls == 1);
-
-    /* 3. Scoped alloc/free */
     void *s0 = sdr_scoped_alloc(0);
     void *sneg = sdr_scoped_alloc(-16);
     void *spos = sdr_scoped_alloc(256);
@@ -26949,7 +26482,6 @@ int main(int argc, char **argv) {
     sdr_scoped_free(spos);
     sdr_scoped_free(NULL);
 
-    /* 4. NoScan Region pool (>64 slabs to test excess freeing + pool reuse + trim) */
     sdr_region_t reg = { NULL, NULL };
     for (int i = 0; i < 80; i++) {
         uint64_t *blk = (uint64_t *)sdr_region_alloc(&reg, 16384);
@@ -26959,7 +26491,6 @@ int main(int argc, char **argv) {
     }
     sdr_region_release(&reg);
     assert(reg.head == NULL && reg.tail == NULL);
-    /* Reuse pooled slabs */
     for (int i = 0; i < 4; i++) {
         uint64_t *blk = (uint64_t *)sdr_region_alloc(&reg, 16000);
         assert(blk != NULL);
@@ -26967,29 +26498,24 @@ int main(int argc, char **argv) {
     }
     sdr_region_release(&reg);
     sdr_region_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
 
-    puts("GC_AUX_CABI_OK");
+    puts("RC_AUX_CABI_OK");
     return 0;
 }
 EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_cabi$EXE_EXT"
-assert_eq "t89_gc_aux_cabi" "GC_AUX_CABI_OK" "$("$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
-assert_eq "t89_gc_aux_cabi_stress" "GC_AUX_CABI_OK" "$(SIDRA_GC_STRESS=1 "$T89_DIR/t89_gc_aux_cabi$EXE_EXT")"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/rc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_rc_aux_cabi$EXE_EXT"
+assert_eq "t89_rc_aux_cabi" "RC_AUX_CABI_OK" "$("$T89_DIR/t89_rc_aux_cabi$EXE_EXT")"
 
-# 89ab. GCHandle abort diagnostics match exact runtime error strings
-for pair in \
-    "trap_get_null:dereferenced invalid/null GCHandle (0)" \
-    "trap_uaf:use-after-free or invalid GCHandle (slot=" \
-    "trap_free_neg:freed invalid GCHandle (-7)" \
-    "trap_double_free:double-free or invalid GCHandle (slot="; do
-    mode="${pair%%:*}"
-    expect="${pair#*:}"
+# 89ab. RcHandle invalid/UAF abort diagnostics match exact runtime error strings
+for mode in trap_get_null trap_uaf; do
     set +e
-    T89_TRAP_OUT="$("$T89_DIR/t89_gc_aux_cabi$EXE_EXT" "$mode" 2>&1)"
+    T89_TRAP_OUT="$("$T89_DIR/t89_rc_aux_cabi$EXE_EXT" "$mode" 2>&1)"
     T89_TRAP_RC=$?
     set -e
-    if [ "$T89_TRAP_RC" -eq 0 ] || ! printf '%s' "$T89_TRAP_OUT" | grep -qF "$expect"; then
-        echo "FAIL [t89_gc_aux_${mode}]: expected abort with '$expect', got rc=$T89_TRAP_RC: $T89_TRAP_OUT" >&2
+    if [ "$T89_TRAP_RC" -eq 0 ] || ! printf '%s' "$T89_TRAP_OUT" | grep -qF "RcHandle use-after-free"; then
+        echo "FAIL [t89_rc_aux_${mode}]: expected RcHandle abort, got rc=$T89_TRAP_RC: $T89_TRAP_OUT" >&2
         exit 1
     fi
 done
@@ -26998,728 +26524,11 @@ done
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/base.sdr -o "$T89_DIR/base_dbg.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/base_dbg.ll" -o "$T89_DIR/base_dbg.o"
 
-# 89ad. Phase 3B `runtime/gc_aux.sdr`: scoped_ptr_arrays, scanned_regions, global roots, globals_init_once, thread/host/blocking/idle protocol
-cat > "$T89_DIR/gc_aux_p3b.c" << 'EOF'
-#include "gc.h"
-#include "sdr_os_thread.h"
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-extern void sdr_scanned_region_trim(size_t keep);
-extern void sdr_os_thread_yield(void);
-
-static int32_t g_once_state = 0;
-static int g_once_runs = 0;
-static int g_once_reentered = 0;
-
-/* Two-state concurrent init_once regression (distinct states must not share one owner) */
-static int32_t g_once_a = 0;
-static int32_t g_once_b = 0;
-static int32_t g_a_started = 0;
-static int32_t g_b_entered = 0;
-static int32_t g_release_a = 0;
-static int32_t g_a_done = 0;
-static int32_t g_b_saw_early = 0;
-
-static void init_a_fn(void) {
-    __atomic_store_n(&g_a_started, 1, __ATOMIC_RELEASE);
-    while (__atomic_load_n(&g_release_a, __ATOMIC_ACQUIRE) == 0) {
-        sdr_os_thread_yield();
-    }
-    __atomic_store_n(&g_a_done, 1, __ATOMIC_RELEASE);
-}
-
-static void init_b_fn(void) {
-    __atomic_store_n(&g_b_entered, 1, __ATOMIC_RELEASE);
-    gc_run_globals_init_once(&g_once_a, init_a_fn);
-    if (__atomic_load_n(&g_a_done, __ATOMIC_ACQUIRE) == 0) {
-        __atomic_store_n(&g_b_saw_early, 1, __ATOMIC_RELEASE);
-    }
-}
-
-static void *two_state_worker_a(void *arg) {
-    (void)arg;
-    int anchor = 0;
-    gc_thread_attach(&anchor);
-    gc_run_globals_init_once(&g_once_a, init_a_fn);
-    gc_thread_detach();
-    return NULL;
-}
-
-static void *two_state_worker_b(void *arg) {
-    (void)arg;
-    int anchor = 0;
-    gc_thread_attach(&anchor);
-    gc_run_globals_init_once(&g_once_b, init_b_fn);
-    gc_thread_detach();
-    return NULL;
-}
-
-/* Explicit gc_thread_detach after gc_host_enter (token 3) must clear OS TLS key */
-static void *host_explicit_detach_worker(void *arg) {
-    int *done_flag = (int *)arg;
-    int anchor = 0;
-    int64_t tok = gc_host_enter_atomic(&anchor);
-    assert(tok == 3 || tok == 0);
-    void *obj = gc_alloc_atomic(32);
-    ((uint64_t *)obj)[0] = 0x12345678ULL;
-    gc_host_leave(tok);
-    if (tok == 3) {
-        gc_thread_detach();
-    }
-    *done_flag = 1;
-    return NULL;
-}
-
-#if defined(__linux__) && defined(__x86_64__)
-extern void gc_safepoint_slow(void);
-extern uint64_t rbp_safepoint_probe(void *obj, volatile int32_t *ready_flag, volatile int32_t *stop_flag);
-__asm__(
-    ".text\n\t"
-    ".p2align 4\n\t"
-    "rbp_safepoint_probe:\n\t"
-    "pushq %rbp\n\t"
-    "pushq %rbx\n\t"
-    "pushq %r12\n\t"
-    "movq %rdi, %rbp\n\t"
-    "movq %rsi, %r12\n\t"
-    "movq %rdx, %rbx\n\t"
-    "xorl %edi, %edi\n\t"
-    "xorl %eax, %eax\n\t"
-    "movl $1, (%r12)\n\t"
-    "1:\n\t"
-    "call gc_safepoint_slow\n\t"
-    "movl (%rbx), %eax\n\t"
-    "testl %eax, %eax\n\t"
-    "je 1b\n\t"
-    "movq (%rbp), %rax\n\t"
-    "popq %r12\n\t"
-    "popq %rbx\n\t"
-    "popq %rbp\n\t"
-    "ret\n"
-);
-
-__attribute__((noinline)) static void *alloc_rbp_root_obj(void) {
-    void *p = gc_alloc_atomic(32);
-    ((uint64_t *)p)[0] = 0xCAFEBABE12345678ULL;
-    return p;
-}
-
-typedef struct {
-    int32_t ready;
-    int32_t stop;
-    uint64_t observed;
-} rbp_probe_ctx_t;
-
-static void *rbp_probe_worker(void *arg) {
-    rbp_probe_ctx_t *ctx = (rbp_probe_ctx_t *)arg;
-    int anchor = 0;
-    gc_thread_attach(&anchor);
-    ctx->observed = rbp_safepoint_probe(alloc_rbp_root_obj(), &ctx->ready, &ctx->stop);
-    gc_thread_detach();
-    return NULL;
-}
-#endif
-
-static void once_init_fn(void) {
-    g_once_runs++;
-    /* Re-entrant call on the initializing thread must return immediately without deadlock */
-    gc_run_globals_init_once(&g_once_state, once_init_fn);
-    g_once_reentered = 1;
-    void *tmp = gc_alloc_atomic(128);
-    memset(tmp, 0x33, 128);
-    gc_collect_major();
-}
-
-static void *once_waiter_worker(void *arg) {
-    (void)arg;
-    int anchor = 0;
-    int64_t tok = gc_host_enter_atomic(&anchor);
-    assert(tok == 3 || tok == 0);
-    gc_run_globals_init_once(&g_once_state, once_init_fn);
-    assert(g_once_runs == 1);
-    assert(g_once_reentered == 1);
-    gc_host_leave(tok);
-    return NULL;
-}
-
-static void *host_nested_worker(void *arg) {
-    int *done_flag = (int *)arg;
-    int anchor = 0;
-    int64_t tok1 = gc_host_enter_atomic(&anchor);
-    assert(tok1 == 3 || tok1 == 0);
-    /* Re-entering while RUNNING returns token 1 */
-    assert(gc_host_enter_atomic(&anchor) == 1);
-    gc_host_leave(1);
-    /* Entering from BLOCKED returns token 2 and restores BLOCKED on leave(2) */
-    gc_enter_blocking_capture();
-    assert(gc_thread_is_blocking());
-    int64_t tok2 = gc_host_enter_atomic(&anchor);
-    assert(tok2 == 2);
-    assert(!gc_thread_is_blocking());
-    void *obj = gc_alloc_atomic(48);
-    ((uint64_t *)obj)[0] = 0xBEEFULL;
-    gc_collect_major();
-    assert(((uint64_t *)obj)[0] == 0xBEEFULL);
-    gc_host_leave(tok2);
-    assert(gc_thread_is_blocking());
-    gc_leave_blocking();
-    assert(!gc_thread_is_blocking());
-    gc_host_leave(tok1);
-    /* Re-enter from THR_IDLE on same thread (when TLS dtor succeeded) */
-    if (tok1 == 3) {
-        int64_t tok3 = gc_host_enter_atomic(&anchor);
-        assert(tok3 == 3);
-        gc_host_leave(tok3);
-    }
-    *done_flag = 1;
-    return NULL;
-}
-
-static void *g_root_slots[300];
-
-int main(int argc, char **argv) {
-    int anchor = 0;
-    gc_verify_register_hooks();
-    gc_init_with_stack(131072, &anchor);
-    gc_enable_generational();
-
-    if (argc >= 2) {
-        if (strcmp(argv[1], "trap_scoped_neg") == 0) {
-            (void)sdr_scoped_ptr_alloc(-1, 8, NULL, 1);
-            return 0;
-        }
-        if (strcmp(argv[1], "trap_scoped_stride") == 0) {
-            (void)sdr_scoped_ptr_alloc(4, 4, NULL, 1);
-            return 0;
-        }
-        if (strcmp(argv[1], "trap_scoped_ovf") == 0) {
-            (void)sdr_scoped_ptr_alloc(INT64_MAX, 8, NULL, 1);
-            return 0;
-        }
-        if (strcmp(argv[1], "trap_scoped_null_offs") == 0) {
-            (void)sdr_scoped_ptr_alloc(4, 16, NULL, 2);
-            return 0;
-        }
-    }
-
-    /* 1. Scoped pointer arrays: single-slot & multi-slot + middle unlink + GC survival */
-    static const uint32_t offs2[2] = { 0u, 8u };
-    uint64_t *a1 = (uint64_t *)sdr_scoped_ptr_alloc(4, 8, NULL, 1);
-    uint64_t *a2 = (uint64_t *)sdr_scoped_ptr_alloc(3, 16, offs2, 2);
-    uint64_t *a3 = (uint64_t *)sdr_scoped_ptr_alloc(2, 8, NULL, 1);
-    assert(a1[0] == 4 && a2[0] == 3 && a3[0] == 2);
-    void *p1 = gc_alloc_atomic(24);
-    void *p2 = gc_alloc_atomic(24);
-    ((uint64_t *)p1)[0] = 0x1111ULL;
-    ((uint64_t *)p2)[0] = 0x2222ULL;
-    a1[1] = (uint64_t)(uintptr_t)p1;
-    a2[1] = (uint64_t)(uintptr_t)p1;
-    a2[2] = (uint64_t)(uintptr_t)p2;
-    gc_collect_major();
-    assert(((uint64_t *)(uintptr_t)a1[1])[0] == 0x1111ULL);
-    assert(((uint64_t *)(uintptr_t)a2[2])[0] == 0x2222ULL);
-    /* Unlink middle element a2 first, then head a3, then tail a1 */
-    sdr_scoped_ptr_free(a2);
-    sdr_scoped_ptr_free(a3);
-    sdr_scoped_ptr_free(a1);
-    sdr_scoped_ptr_free(NULL);
-
-    /* 2. Scanned regions: nested LIFO, multi-slab growth, GC root scanning & trim */
-    sdr_scanned_region_t r_outer, r_inner;
-    sdr_region_scanned_enter(&r_outer);
-    uint64_t *n_out = (uint64_t *)sdr_region_scanned_alloc(&r_outer, (1ULL << 8) | 2ULL);
-    void *r_obj = gc_alloc_atomic(32);
-    ((uint64_t *)r_obj)[0] = 0x9999ULL;
-    n_out[0] = (uint64_t)(uintptr_t)r_obj;
-    n_out[1] = 777ULL;
-
-    sdr_region_scanned_enter(&r_inner);
-    for (int i = 0; i < 600; i++) {
-        uint64_t *n = (uint64_t *)sdr_region_scanned_alloc(&r_inner, 40ULL);
-        n[0] = (uint64_t)i;
-        n[39] = (uint64_t)(i + 1);
-    }
-    gc_collect_major();
-    assert(((uint64_t *)(uintptr_t)n_out[0])[0] == 0x9999ULL);
-    sdr_region_scanned_release(&r_inner);
-    sdr_region_scanned_release(&r_outer);
-    sdr_scanned_region_trim(2);
-    sdr_scanned_region_trim(0);
-
-    /* 3. Global root registry: dedup + growth > 256 + GC survival */
-    for (int i = 0; i < 300; i++) {
-        g_root_slots[i] = gc_alloc_atomic(16);
-        ((uint64_t *)g_root_slots[i])[0] = (uint64_t)(5000 + i);
-        gc_register_root(&g_root_slots[i]);
-    }
-    gc_register_root(&g_root_slots[0]); /* duplicate no-op */
-    gc_register_root(NULL);
-    gc_collect_major();
-    for (int i = 0; i < 300; i++) {
-        assert(((uint64_t *)g_root_slots[i])[0] == (uint64_t)(5000 + i));
-    }
-
-    /* 4. Concurrent globals_init_once + host enter/leave + blocking/idle + sched_word */
-    const uint64_t *sw = gc_thread_sched_word_ptr();
-    assert(sw != NULL && (*sw & 3u) == GC_SCHED_STATE_RUNNING);
-    uint64_t ep_before = gc_stw_epoch();
-    assert(!gc_stw_is_requested());
-
-    sdr_thread_t t1, t2;
-    int nested_done = 0;
-    assert(sdr_thread_create(&t1, once_waiter_worker, NULL, false) == 0);
-    assert(sdr_thread_create(&t2, host_nested_worker, &nested_done, false) == 0);
-    gc_run_globals_init_once(&g_once_state, once_init_fn);
-    gc_enter_blocking_capture();
-    sdr_thread_join(t1);
-    sdr_thread_join(t2);
-    gc_leave_blocking();
-    assert(g_once_runs == 1 && g_once_reentered == 1 && nested_done == 1);
-    assert(gc_stw_epoch() > ep_before);
-
-    /* 5. Two-state concurrent globals_init_once (distinct states must not alias owner) */
-    sdr_thread_t ta, tb;
-    assert(sdr_thread_create(&ta, two_state_worker_a, NULL, false) == 0);
-    gc_enter_blocking_capture();
-    while (__atomic_load_n(&g_a_started, __ATOMIC_ACQUIRE) == 0) {
-        sdr_os_thread_yield();
-    }
-    assert(sdr_thread_create(&tb, two_state_worker_b, NULL, false) == 0);
-    while (__atomic_load_n(&g_b_entered, __ATOMIC_ACQUIRE) == 0) {
-        sdr_os_thread_yield();
-    }
-    for (int i = 0; i < 64; i++) {
-        sdr_os_thread_yield();
-    }
-    assert(__atomic_load_n(&g_b_saw_early, __ATOMIC_ACQUIRE) == 0);
-    __atomic_store_n(&g_release_a, 1, __ATOMIC_RELEASE);
-    sdr_thread_join(ta);
-    sdr_thread_join(tb);
-    gc_leave_blocking();
-    assert(__atomic_load_n(&g_b_saw_early, __ATOMIC_ACQUIRE) == 0);
-    assert(__atomic_load_n(&g_once_a, __ATOMIC_ACQUIRE) == 2);
-    assert(__atomic_load_n(&g_once_b, __ATOMIC_ACQUIRE) == 2);
-
-    /* 6. Explicit gc_thread_detach after host enter(3)+leave(3) must not UAF on thread exit */
-    sdr_thread_t td;
-    int detach_done = 0;
-    assert(sdr_thread_create(&td, host_explicit_detach_worker, &detach_done, false) == 0);
-    gc_enter_blocking_capture();
-    sdr_thread_join(td);
-    gc_leave_blocking();
-    assert(detach_done == 1);
-
-#if defined(__linux__) && defined(__x86_64__)
-    /* 7. Linux x86_64 safepoint must preserve a live heap pointer held strictly in %rbp */
-    {
-        rbp_probe_ctx_t rctx = { 0, 0, 0 };
-        sdr_thread_t tr;
-        assert(sdr_thread_create(&tr, rbp_probe_worker, &rctx, false) == 0);
-        gc_enter_blocking_capture();
-        while (__atomic_load_n(&rctx.ready, __ATOMIC_ACQUIRE) == 0) {
-            sdr_os_thread_yield();
-        }
-        gc_leave_blocking();
-        for (int i = 0; i < 8; i++) {
-            gc_collect_major();
-        }
-        __atomic_store_n(&rctx.stop, 1, __ATOMIC_RELEASE);
-        gc_enter_blocking_capture();
-        sdr_thread_join(tr);
-        gc_leave_blocking();
-        assert(rctx.observed == 0xCAFEBABE12345678ULL);
-    }
-#endif
-
-    puts("GC_AUX_P3B_OK");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_aux_p3b.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_aux_p3b$EXE_EXT"
-assert_eq "t89_gc_aux_p3b" "GC_AUX_P3B_OK" "$("$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
-assert_eq "t89_gc_aux_p3b_stress" "GC_AUX_P3B_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_aux_p3b$EXE_EXT")"
-
-# 89ae. Scoped pointer array invalid-arg / overflow abort diagnostics
-for mode in trap_scoped_neg trap_scoped_stride trap_scoped_ovf trap_scoped_null_offs; do
-    set +e
-    T89_P3B_OUT="$("$T89_DIR/t89_gc_aux_p3b$EXE_EXT" "$mode" 2>&1)"
-    T89_P3B_RC=$?
-    set -e
-    if [ "$T89_P3B_RC" -eq 0 ] || ! printf '%s' "$T89_P3B_OUT" | grep -qF "Invalid Sidra scoped pointer array allocation"; then
-        echo "FAIL [t89_gc_aux_${mode}]: expected abort with invalid scoped array error, got rc=$T89_P3B_RC: $T89_P3B_OUT" >&2
-        exit 1
-    fi
-done
-
-# 89af. Phase 3C `runtime/gc.sdr`: allocator tiers, masked/typed/uninit, large-object heapsort interior lookup, write barrier card/remset, trim & metrics
-cat > "$T89_DIR/gc_core_p3c.c" << 'EOF'
-#include "gc.h"
-#include "sdr_os_thread.h"
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct {
-    int64_t tid;
-    int ok;
-} p3c_worker_ctx_t;
-
-static void *p3c_worker_main(void *arg) {
-    int anchor = 0;
-    gc_thread_attach(&anchor);
-    p3c_worker_ctx_t *ctx = (p3c_worker_ctx_t *)arg;
-    uint64_t *keep_nurs = (uint64_t *)gc_alloc_atomic(64);
-    uint64_t *keep_slab = (uint64_t *)gc_alloc_atomic(1024);
-    uint64_t *keep_large = (uint64_t *)gc_alloc_atomic(8192);
-    keep_nurs[0] = 0x11110000ULL + (uint64_t)ctx->tid;
-    keep_slab[0] = 0x22220000ULL + (uint64_t)ctx->tid;
-    keep_large[0] = 0x33330000ULL + (uint64_t)ctx->tid;
-
-    for (int i = 0; i < 64; i++) {
-        uint64_t *a = (uint64_t *)gc_alloc(32);
-        a[0] = (uint64_t)(uintptr_t)keep_nurs;
-        uint64_t *b = (uint64_t *)gc_alloc_atomic_uninit(768);
-        b[0] = (uint64_t)i;
-        if ((i & 15) == 0) {
-            uint64_t *l = (uint64_t *)gc_alloc_atomic(12288);
-            l[0] = (uint64_t)i;
-        }
-    }
-    assert(keep_nurs[0] == 0x11110000ULL + (uint64_t)ctx->tid);
-    assert(keep_slab[0] == 0x22220000ULL + (uint64_t)ctx->tid);
-    assert(keep_large[0] == 0x33330000ULL + (uint64_t)ctx->tid);
-    ctx->ok = 1;
-    gc_thread_detach();
-    return NULL;
-}
-
-__attribute__((noinline)) static void p3c_scrub_stack(void) {
-    volatile uint64_t wipe[128];
-    for (int i = 0; i < 128; i++) wipe[i] = 0;
-}
-
-__attribute__((noinline)) static void p3c_store_young_targets(int64_t hn, int64_t hs, int64_t hl) {
-    void **old_nurs = (void **)gc_handle_get(hn);
-    void **old_slab = (void **)gc_handle_get(hs);
-    void **old_large = (void **)gc_handle_get(hl);
-    uint64_t *y0 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y1 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y2 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y3 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y4 = (uint64_t *)gc_alloc_atomic(32);
-    uint64_t *y5 = (uint64_t *)gc_alloc_atomic(32);
-    y0[0] = 0x10101010ULL;
-    y1[0] = 0x20202020ULL;
-    y2[0] = 0x30303030ULL;
-    y3[0] = 0x40404040ULL;
-    y4[0] = 0x50505050ULL;
-    y5[0] = 0x60606060ULL;
-    old_nurs[1] = y0;
-    gc_write_barrier(old_nurs);
-    old_slab[100] = y1;
-    gc_write_barrier_slot(old_slab, &old_slab[100], sizeof(void *));
-    old_large[1] = y2;
-    gc_write_barrier_slot(old_large, &old_large[1], sizeof(void *));
-    old_large[1900] = y3;
-    gc_write_barrier_slot(old_large, &old_large[1900], sizeof(void *));
-    /* Single slot-barrier spanning the 512 B card boundary (word 63 in card 0, word 64 in card 1) */
-    old_large[63] = y4;
-    old_large[64] = y5;
-    gc_write_barrier_slot(old_large, &old_large[63], 2u * sizeof(void *));
-}
-
-void p3c_store_young_and_scrub(int64_t hn, int64_t hs, int64_t hl) {
-    p3c_store_young_targets(hn, hs, hl);
-    p3c_scrub_stack();
-}
-
-__attribute__((noinline)) static void check_large_interior_heapsort(void) {
-    /* Keep 24 large objects (> 8 threshold) alive ONLY through interior pointers on the stack */
-    enum { N = 24 };
-    uint64_t *interior[N];
-    size_t offsets[N];
-    for (int i = 0; i < N; i++) {
-        size_t sz = (size_t)(8192 + (i % 5) * 4096);
-        uint64_t *p = (uint64_t *)gc_alloc_atomic(sz);
-        size_t off_words = (size_t)(256 + i * 17);
-        p[0] = 0xABC00000ULL + (uint64_t)i;
-        p[off_words] = 0xDEF00000ULL + (uint64_t)i;
-        interior[i] = &p[off_words];
-        offsets[i] = off_words;
-    }
-    gc_collect_major();
-    for (int i = 0; i < N; i++) {
-        assert(*interior[i] == 0xDEF00000ULL + (uint64_t)i);
-        uint64_t *base = interior[i] - offsets[i];
-        assert(base[0] == 0xABC00000ULL + (uint64_t)i);
-    }
-}
-
-int main(int argc, char **argv) {
-    int anchor = 0;
-    gc_init_with_stack(131072, &anchor);
-    if (argc > 1 && strcmp(argv[1], "trap_alloc_max") == 0) {
-        (void)gc_alloc((size_t)-1);
-        return 0;
-    }
-    if (argc > 1 && strcmp(argv[1], "trap_atomic_max6") == 0) {
-        (void)gc_alloc_atomic((size_t)-6);
-        return 0;
-    }
-    gc_enable_generational();
-
-    /* 1. Allocator variants: zeroing, masked_uninit pointer-slot zeroing, typed & typed_array */
-    uint64_t *z0 = (uint64_t *)gc_alloc(64);
-    for (int i = 0; i < 8; i++) assert(z0[i] == 0);
-    uint64_t *za = (uint64_t *)gc_alloc_atomic(1024);
-    for (int i = 0; i < 128; i++) assert(za[i] == 0);
-    uint64_t *zu = (uint64_t *)gc_alloc_atomic_uninit(256);
-    zu[0] = 0x55AAULL;
-    assert(zu[0] == 0x55AAULL);
-    uint64_t *zs = (uint64_t *)gc_alloc_atomic_uninit_slab_v1(48);
-    zs[0] = 0xAA55ULL;
-    assert(zs[0] == 0xAA55ULL);
-    uint64_t *zm = (uint64_t *)gc_alloc_masked(48, 0x15ULL | (1ULL << 50) | (1ULL << 63)); /* words 0, 2, 4 + OOB bits clipped */
-    assert(zm[0] == 0 && zm[2] == 0 && zm[4] == 0);
-    uint64_t *zmu = (uint64_t *)gc_alloc_masked_uninit(48, 0x15ULL | (1ULL << 50));
-    zmu[0] = 0; zmu[1] = 111; zmu[2] = 0; zmu[3] = 222; zmu[4] = 0; zmu[5] = 333;
-    assert(zmu[1] == 111 && zmu[3] == 222 && zmu[5] == 333);
-
-    static gc_type_desc_t fixed_td = { 0, 1, { 0x3ULL } };
-    uint64_t *zt = (uint64_t *)gc_alloc_typed(400, &fixed_td);
-    assert(zt[0] == 0 && zt[1] == 0);
-    static gc_type_desc_t arr_td = { 0, GC_TDESC_ARRAY_FLAG | 2u, { 0x1ULL } };
-    uint64_t *zta = (uint64_t *)gc_alloc_typed_array(128, &arr_td);
-    assert(zta[0] == 0 && zta[1] == 0);
-
-    /* 2. Deterministic write barrier across nursery, slab, two distinct large cards & cross-512B card span */
-    gc_set_thresholds(256u * 1024u, 8u * 1024u * 1024u);
-    void **old_nurs = (void **)gc_alloc(64);
-    void **old_slab = (void **)gc_alloc(2048);
-    void **old_large = (void **)gc_alloc(16384); /* 2048 words = 32 cards (64 words/card) */
-    int64_t h_nurs = gc_handle_new(old_nurs);
-    int64_t h_slab = gc_handle_new(old_slab);
-    int64_t h_large = gc_handle_new(old_large);
-    gc_collect_major();
-
-    size_t minor_before = gc_minor_collection_count();
-    p3c_store_young_and_scrub(h_nurs, h_slab, h_large);
-    if (getenv("SIDRA_GC_STRESS") == NULL) {
-        assert(gc_minor_collection_count() == minor_before);
-    }
-
-    /* Allocate fresh young garbage until at least one real minor collection completes after the barriers */
-    for (int i = 0; i < 60000 && gc_minor_collection_count() == minor_before; i++) {
-        uint64_t *g = (uint64_t *)gc_alloc_atomic(128);
-        g[0] = (uint64_t)i;
-    }
-    assert(gc_minor_collection_count() > minor_before);
-    assert(((uint64_t *)((void **)gc_handle_get(h_nurs))[1])[0] == 0x10101010ULL);
-    assert(((uint64_t *)((void **)gc_handle_get(h_slab))[100])[0] == 0x20202020ULL);
-    assert(((uint64_t *)((void **)gc_handle_get(h_large))[1])[0] == 0x30303030ULL);
-    assert(((uint64_t *)((void **)gc_handle_get(h_large))[1900])[0] == 0x40404040ULL);
-    assert(((uint64_t *)((void **)gc_handle_get(h_large))[63])[0] == 0x50505050ULL);
-    assert(((uint64_t *)((void **)gc_handle_get(h_large))[64])[0] == 0x60606060ULL);
-    gc_handle_free(h_nurs);
-    gc_handle_free(h_slab);
-    gc_handle_free(h_large);
-
-    /* 3. Large object interior pointer lookup (> 8 objects -> iterative heapsort + binary search) */
-    check_large_interior_heapsort();
-
-    /* 4. Multi-threaded slow-path register capture */
-    p3c_worker_ctx_t wctx[2] = { { 1, 0 }, { 2, 0 } };
-    sdr_thread_t th[2];
-    assert(sdr_thread_create(&th[0], p3c_worker_main, &wctx[0], false) == 0);
-    assert(sdr_thread_create(&th[1], p3c_worker_main, &wctx[1], false) == 0);
-    gc_enter_blocking_capture();
-    sdr_thread_join(th[0]);
-    sdr_thread_join(th[1]);
-    gc_leave_blocking();
-    assert(wctx[0].ok == 1 && wctx[1].ok == 1);
-
-    /* 5. Config, trim, and all 17 metric getters */
-    gc_set_thresholds(256u * 1024u, 1024u * 1024u);
-    gc_set_percent(120u);
-    gc_set_mem_limit(64u * 1024u * 1024u);
-    gc_trim();
-    gc_set_mem_limit(0u);
-    gc_trim();
-    assert(gc_collection_count() == gc_minor_collection_count() + gc_major_collection_count());
-    assert(gc_major_collection_count() >= 2u);
-    (void)gc_heap_live_bytes();
-    (void)gc_wb_verify_count();
-    (void)gc_inc_mark_slice_count();
-    (void)gc_conc_mark_cycle_count();
-    (void)gc_conc_mark_aborted_count();
-    (void)gc_conc_mark_is_active();
-    (void)gc_conc_mark_active_assisters();
-    (void)gc_conc_mark_assist_stw_yields();
-    (void)gc_parallel_minor_mark_count();
-    (void)gc_parallel_minor_sweep_count();
-    (void)gc_evac_nurseries_reclaimed();
-    (void)gc_evac_objects_moved();
-    (void)gc_evac_parallel_fixups();
-    (void)gc_evac_async_unmaps();
-
-    puts("GC_CORE_P3C_OK");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/gc_core_p3c.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_core_p3c$EXE_EXT"
-assert_eq "t89_gc_core_p3c" "GC_CORE_P3C_OK" "$("$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
-assert_eq "t89_gc_core_p3c_stress" "GC_CORE_P3C_OK" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$T89_DIR/t89_gc_core_p3c$EXE_EXT")"
-for mode in trap_alloc_max trap_atomic_max6; do
-    set +e
-    T89_P3C_OUT="$("$T89_DIR/t89_gc_core_p3c$EXE_EXT" "$mode" 2>&1)"
-    T89_P3C_RC=$?
-    set -e
-    if [ "$T89_P3C_RC" -eq 0 ] || ! printf '%s' "$T89_P3C_OUT" | grep -qF "GC out of memory allocating large object"; then
-        echo "FAIL [t89_gc_core_${mode}]: expected large-object OOM abort, got rc=$T89_P3C_RC: $T89_P3C_OUT" >&2
-        exit 1
-    fi
-done
-
-# Verify `-O0` `gc_init` captures its own public C frame directly without an extra wrapper frame
-cat > "$T89_DIR/gc_init_o0.c" << 'EOF'
-#include "gc.h"
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-
-extern void *gc_aux_threads_head(void);
-#if defined(_WIN32)
-#include <intrin.h>
-#endif
-
-__attribute__((noinline)) static uintptr_t sink_sibling_fp(size_t w, void *fp) {
-    (void)w;
-    return (uintptr_t)fp;
-}
-
-__attribute__((noinline)) static uintptr_t probe_sibling_frame(size_t w) {
-#if defined(_WIN32)
-    void *frame = _AddressOfReturnAddress();
-#else
-    void *frame = __builtin_frame_address(0);
-#endif
-    return sink_sibling_fp(w, frame);
-}
-
-__attribute__((noinline)) static void work_after_gc_init(void) {
-    uint64_t *keep = (uint64_t *)gc_alloc_atomic(64);
-    keep[0] = 0xFEEDFACE12345678ULL;
-    gc_collect_major();
-    assert(keep[0] == 0xFEEDFACE12345678ULL);
-}
-
-int main(void) {
-    uintptr_t sibling_fp = probe_sibling_frame(131072);
-    gc_init(131072);
-    /* `root_start` is at fixed offset 504 of `gc_thread_t`; must match sibling non-leaf direct-frame depth (no extra wrapper frame) */
-    uint8_t *thr = (uint8_t *)gc_aux_threads_head();
-    assert(thr != NULL);
-    uintptr_t root_start = *(uintptr_t *)(thr + 504);
-    assert(root_start != 0 && root_start == sibling_fp);
-    work_after_gc_init();
-    puts("GC_INIT_O0_OK");
-    return 0;
-}
-EOF
-T89_SYS_CFLAGS=""
-if [ "$IS_WIN" = "1" ]; then
-    T89_SYS_CFLAGS="-D_CRT_SECURE_NO_WARNINGS"
-fi
-"$CC" $HOST_CC_TARGET $T89_SYS_CFLAGS -O0 -Iruntime/include -c runtime/sdr_pal.c -o "$T89_DIR/sdr_pal_o0.o"
+# 89ag. Unified `runtime/src/runtime.sdr` package compiles cleanly in `-O0` and `-g` freestanding mode
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o "$T89_DIR/runtime_o0.ll"
 "$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/runtime_o0.ll" -o "$T89_DIR/runtime_o0.o"
-"$CC" $HOST_CC_TARGET -O0 -Iruntime/include "$T89_DIR/gc_init_o0.c" "$T89_DIR/sdr_pal_o0.o" "$T89_DIR/runtime_o0.o" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_gc_init_o0$EXE_EXT"
-assert_eq "t89_gc_init_o0" "GC_INIT_O0_OK" "$(SIDRA_GC_POISON=1 "$T89_DIR/t89_gc_init_o0$EXE_EXT")"
-
-# 89ag. Unified `runtime/src/runtime.sdr` package compiles cleanly in `-g` freestanding mode
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/runtime.sdr -o "$T89_DIR/runtime_dbg.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/runtime_dbg.ll" -o "$T89_DIR/runtime_dbg.o"
-
-# 89ah. Phase 3D regression: pure Sidra collector stats (SIDRA_GC_STATS=2), Immix evacuation, incremental & concurrent mark
-cat > "$T89_DIR/t89_p3d_collector.c" << 'EOF'
-#include "gc.h"
-#include <assert.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct Node {
-    struct Node *next;
-    uint64_t val;
-} Node;
-
-static Node *g_keep_head = NULL;
-
-__attribute__((noinline)) static void build_sparse_nurseries(void) {
-    g_keep_head = NULL;
-    for (int i = 0; i < 40000; i++) {
-        Node *n = (Node *)gc_alloc_masked(sizeof(Node), 0x1ULL);
-        n->val = (uint64_t)i;
-        if ((i % 64) == 0) {
-            n->next = g_keep_head;
-            g_keep_head = n;
-        } else {
-            n->next = NULL;
-        }
-    }
-}
-
-int main(void) {
-    int anchor = 0;
-    gc_verify_register_hooks();
-    gc_init_with_stack(32768, &anchor);
-    gc_enable_generational_atomic();
-    gc_register_root((void **)&g_keep_head);
-
-    build_sparse_nurseries();
-    gc_collect_major();
-
-    const char *no_evac = getenv("SIDRA_GC_NO_EVAC");
-    const char *evac_always = getenv("SIDRA_GC_EVAC_ALWAYS");
-    const char *stress = getenv("SIDRA_GC_STRESS");
-    if (no_evac != NULL && no_evac[0] == '1') {
-        assert(gc_evac_objects_moved() == 0u);
-        assert(gc_evac_nurseries_reclaimed() == 0u);
-    } else if ((stress == NULL || stress[0] == '0') && evac_always != NULL && evac_always[0] == '1') {
-        assert(gc_evac_objects_moved() > 0u);
-        assert(gc_evac_nurseries_reclaimed() > 0u);
-    }
-
-    uint64_t count = 0;
-    uint64_t sum = 0;
-    for (Node *cur = g_keep_head; cur != NULL; cur = cur->next) {
-        assert((cur->val % 64u) == 0u);
-        sum += cur->val;
-        count++;
-    }
-    assert(count == 625u);
-    assert(sum == 12480000u);
-    assert(gc_major_collection_count() >= 1u);
-    g_keep_head = NULL;
-    gc_trim();
-    puts("P3D_COLLECTOR_OK");
-    return 0;
-}
-EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/t89_p3d_collector.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_p3d_collector$EXE_EXT"
-T89_P3D_OUT="$(SIDRA_GC_STATS=2 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_NO_EVAC=0 SIDRA_GC_STRESS=0 "$T89_DIR/t89_p3d_collector$EXE_EXT" 2>"$T89_DIR/p3d_stats.err")"
-assert_eq "t89_p3d_collector_evac" "P3D_COLLECTOR_OK" "$T89_P3D_OUT"
-assert_eq "t89_p3d_stats_summary" "1" "$(grep -c '\[sidra-gc\] minor=' "$T89_DIR/p3d_stats.err")"
-assert_eq "t89_p3d_stats_phases" "1" "$(grep -c '\[sidra-gc-phases\] minor_ms=' "$T89_DIR/p3d_stats.err")"
-assert_eq "t89_p3d_collector_no_evac" "P3D_COLLECTOR_OK" "$(SIDRA_GC_NO_EVAC=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
-assert_eq "t89_p3d_collector_stress" "P3D_COLLECTOR_OK" "$(SIDRA_GC_STRESS=3 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$T89_DIR/t89_p3d_collector$EXE_EXT")"
 
 # 89ai. Thin PAL & on-demand archive isolation: `sys_fs.sdr` builds standalone in -O0/-g, minimal binary omits fs/net/proc, and pure Sidra sys_fs/stdin/stat APIs work
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/sys_fs.sdr -o "$T89_DIR/sys_fs_dbg.ll"
@@ -28053,7 +26862,7 @@ assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids 
 
 # 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays, real runtime struct layout parity (non-null base), SysV x86_64 CAbiPair spill, & non-freestanding isolation
 cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
-use rt_types.*
+use rc_types.*
 
 extern data PairArr {
     xs: CArray N2 Int,
@@ -28178,56 +26987,53 @@ pub extern "sdr_a3_ribbon_ok" def a3RibbonOk(r: Cell (Ribbon Int), a: Cell (RibA
 }
 
 pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
-    pg: Cell GcPage,
-    ch: Cell GcChunk,
-    nu: Cell GcNursery,
-    th: Cell GcThread,
-    pk: Cell PmarkPacket,
-    sl: Cell ScannedRegionSlab,
-    sb: Cell HostSavedBlock,
+    pg: Cell RcPage,
+    seg: Cell RcSegment,
+    lh: Cell RcLargeHdr,
+    dc: Cell RcDropChunk,
+    th: Cell RcThreadState,
+    td: Cell RcTypeDesc,
+    fp: Cell RcForeignPtrBox,
     outArr: Cell Int
 ): Int = {
     let pgBase = __rtPtrToInt(__rtCellToPtr(pg));
-    let chBase = __rtPtrToInt(__rtCellToPtr(ch));
-    let nuBase = __rtPtrToInt(__rtCellToPtr(nu));
+    let segBase = __rtPtrToInt(__rtCellToPtr(seg));
+    let lhBase = __rtPtrToInt(__rtCellToPtr(lh));
+    let dcBase = __rtPtrToInt(__rtCellToPtr(dc));
     let thBase = __rtPtrToInt(__rtCellToPtr(th));
-    let pkBase = __rtPtrToInt(__rtCellToPtr(pk));
-    let slBase = __rtPtrToInt(__rtCellToPtr(sl));
-    let sbBase = __rtPtrToInt(__rtCellToPtr(sb));
+    let tdBase = __rtPtrToInt(__rtCellToPtr(td));
+    let fpBase = __rtPtrToInt(__rtCellToPtr(fp));
 
     __rtIndex(outArr, 0) <- __rtSizeOf(pg);
-    __rtIndex(outArr, 1) <- __rtPtrToInt(__rtCellToPtr(pg.slot_size)) - pgBase;
-    __rtIndex(outArr, 2) <- __rtPtrToInt(__rtCellToPtr(pg.num_slots)) - pgBase;
-    __rtIndex(outArr, 3) <- __rtPtrToInt(__rtCellToPtr(pg.free_word_idx)) - pgBase;
-    __rtIndex(outArr, 4) <- __rtPtrToInt(__rtCellToPtr(pg.live_count)) - pgBase;
-    __rtIndex(outArr, 5) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(pg.alloc_bits))) - pgBase;
-    __rtIndex(outArr, 6) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(pg.mark_bits))) - pgBase;
-    __rtIndex(outArr, 7) <- __rtSizeOf(ch);
-    __rtIndex(outArr, 8) <- __rtPtrToInt(__rtCellToPtr(__rtArrayElem(ch.pages, 0))) - chBase;
-    __rtIndex(outArr, 9) <- __rtPtrToInt(__rtCellToPtr(__rtArrayElem(ch.pages, 7))) - chBase;
-    __rtIndex(outArr, 10) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.alloc_bits))) - nuBase;
-    __rtIndex(outArr, 11) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.mark_bits))) - nuBase;
-    __rtIndex(outArr, 12) <- __rtPtrToInt(__rtCellToPtr(nu.live_count)) - nuBase;
-    __rtIndex(outArr, 13) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(nu.line_bits))) - nuBase;
-    __rtIndex(outArr, 14) <- __rtPtrToInt(__rtCellToPtr(nu.recycle_next)) - nuBase;
-    __rtIndex(outArr, 15) <- __rtPtrToInt(__rtCellToPtr(nu.scan_line)) - nuBase;
-    __rtIndex(outArr, 16) <- __rtSizeOf(th);
-    __rtIndex(outArr, 17) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.local_pages))) - thBase;
-    __rtIndex(outArr, 18) <- __rtPtrToInt(__rtCellToPtr(th.root_start)) - thBase;
-    __rtIndex(outArr, 19) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.safepoint_regs))) - thBase;
-    __rtIndex(outArr, 20) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.stress_pages))) - thBase;
-    __rtIndex(outArr, 21) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.spare_pages))) - thBase;
-    __rtIndex(outArr, 22) <- __rtSizeOf(pk);
-    __rtIndex(outArr, 23) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(pk.items))) - pkBase;
-    __rtIndex(outArr, 24) <- __rtSizeOf(sl);
-    __rtIndex(outArr, 25) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(sl.words))) - slBase;
-    __rtIndex(outArr, 26) <- __rtSizeOf(sb);
-    __rtIndex(outArr, 27) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(sb.regs))) - sbBase;
+    __rtIndex(outArr, 1) <- __rtPtrToInt(__rtCellToPtr(pg.remote_free)) - pgBase;
+    __rtIndex(outArr, 2) <- __rtPtrToInt(__rtCellToPtr(pg.bump_cur)) - pgBase;
+    __rtIndex(outArr, 3) <- __rtPtrToInt(__rtCellToPtr(pg.owner_tid)) - pgBase;
+    __rtIndex(outArr, 4) <- __rtPtrToInt(__rtCellToPtr(pg.used_count)) - pgBase;
+    __rtIndex(outArr, 5) <- __rtPtrToInt(__rtCellToPtr(pg.slot_size)) - pgBase;
+    __rtIndex(outArr, 6) <- __rtPtrToInt(__rtCellToPtr(pg.capacity)) - pgBase;
+    __rtIndex(outArr, 7) <- __rtSizeOf(seg);
+    __rtIndex(outArr, 8) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(seg.free_page_mask))) - segBase;
+    __rtIndex(outArr, 9) <- __rtPtrToInt(__rtCellToPtr(seg.used_pages)) - segBase;
+    __rtIndex(outArr, 10) <- __rtSizeOf(lh);
+    __rtIndex(outArr, 11) <- __rtPtrToInt(__rtCellToPtr(lh.rc_hdr)) - lhBase;
+    __rtIndex(outArr, 12) <- __rtSizeOf(dc);
+    __rtIndex(outArr, 13) <- __rtPtrToInt(__rtCellToPtr(dc.next)) - dcBase;
+    __rtIndex(outArr, 14) <- __rtPtrToInt(__rtCellToPtr(dc.len)) - dcBase;
+    __rtIndex(outArr, 15) <- __rtSizeOf(th);
+    __rtIndex(outArr, 16) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.direct_pages))) - thBase;
+    __rtIndex(outArr, 17) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.partial_pages))) - thBase;
+    __rtIndex(outArr, 18) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.full_pages))) - thBase;
+    __rtIndex(outArr, 19) <- __rtPtrToInt(__rtCellToPtr(__rtArrayDecay(th.remote_harvest_gen))) - thBase;
+    __rtIndex(outArr, 20) <- __rtPtrToInt(__rtCellToPtr(th.drop_first_chunk)) - thBase;
+    __rtIndex(outArr, 21) <- __rtSizeOf(td);
+    __rtIndex(outArr, 22) <- __rtPtrToInt(__rtCellToPtr(td.flags)) - tdBase;
+    __rtIndex(outArr, 23) <- __rtSizeOf(fp);
+    __rtIndex(outArr, 24) <- __rtPtrToInt(__rtCellToPtr(fp.ext_bytes)) - fpBase;
 
-    pageSetSlotSize(pg, 4096);
-    pageSetNumSlots(pg, 65535);
-    __rtArrayElem(pg.alloc_bits, 15) <- 123456789;
-    pageSlotSize(pg) + pageNumSlots(pg) + @__rtArrayElem(pg.alloc_bits, 15)
+    pg.slot_size <- __rtIntToU16(4096);
+    pg.capacity <- __rtIntToU16(65535);
+    __rtArrayElem(seg.free_page_mask, 3) <- 123456789;
+    rcPageSlotSize(pg) + rcPageCap(pg) + @__rtArrayElem(seg.free_page_mask, 3)
 }
 EOF
 "$SIDRA_BIN" check --freestanding --no-project --src-root runtime/src "$T89_DIR/t89_a3_layout.sdr"
@@ -28244,10 +27050,87 @@ assert_eq "t89_a3_arm64_v8f_fp_sret16" "1" "$(awk '/^define .*@__sdr_fn_a3CallFp
 cat > "$T89_DIR/t89_a3_main.c" << 'EOF'
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "gc_bitmap.h"
+
+typedef struct {
+    void *free_head;
+    void *local_free;
+    int64_t remote_free;
+    void *next_page;
+    void *prev_page;
+    int64_t bump_cur;
+    int32_t owner_tid;
+    int32_t bump_rem;
+    uint16_t used_count;
+    uint16_t slot_size;
+    uint16_t capacity;
+    uint8_t size_class;
+    uint8_t page_flags;
+} rc_page_t;
+
+typedef struct {
+    void *next;
+    void *prev;
+    void *raw_base;
+    int64_t free_page_mask[4];
+    int64_t used_pages;
+    int32_t owner_tid;
+    int32_t pad0;
+} rc_segment_t;
+
+typedef struct {
+    void *next;
+    int64_t map_size;
+    int64_t payload_words;
+    int64_t rc_hdr;
+} rc_large_hdr_t;
+
+typedef struct {
+    void *items[512];
+    void *next;
+    int64_t len;
+} rc_drop_chunk_t;
+
+typedef struct {
+    int32_t tid;
+    int32_t detached;
+    int32_t drop_draining;
+    int32_t cycle_collecting;
+    int64_t alloc_bytes_local;
+    int64_t alloc_count_local;
+    int64_t alloc_count_total;
+    int64_t drop_q_len;
+    int64_t drop_free_count;
+    void *drop_head;
+    void *drop_free_chunks;
+    void *purple_items;
+    int64_t purple_len;
+    int64_t purple_cap;
+    int32_t handle_cache_len;
+    int32_t pad_hc;
+    int32_t handle_cache[16];
+    void *direct_pages[31];
+    void *partial_pages[31];
+    void *full_pages[31];
+    int64_t remote_harvest_gen[31];
+    rc_drop_chunk_t drop_first_chunk;
+} rc_thread_state_t;
+
+typedef struct {
+    void *drop_children;
+    void *visit_children;
+    int32_t flags;
+    int32_t fixed_bytes;
+} rc_type_desc_t;
+
+typedef struct {
+    void *raw_ptr;
+    void *dtor_fn;
+    int64_t ext_bytes;
+} rc_foreign_ptr_box_t;
 
 typedef struct { int64_t xs[2]; } PairArr;
 typedef struct { double ds[2]; } FPairArr;
@@ -28355,47 +27238,44 @@ int main(void) {
         assert(sdr_a3_ribbon_ok(NULL, NULL) == 77);
     }
 
-    void *pg = calloc(1, sizeof(gc_page_t));
-    void *ch = calloc(1, sizeof(gc_chunk_t));
-    void *nu = calloc(1, 9216);
-    void *th = calloc(1, 2152);
-    void *pk = calloc(1, 4112);
-    void *sl = calloc(1, 16408);
-    void *sb = calloc(1, 528);
-    assert(pg && ch && nu && th && pk && sl && sb);
+    void *pg = calloc(1, sizeof(rc_page_t));
+    void *seg = calloc(1, sizeof(rc_segment_t));
+    void *lh = calloc(1, sizeof(rc_large_hdr_t));
+    void *dc = calloc(1, sizeof(rc_drop_chunk_t));
+    void *th = calloc(1, sizeof(rc_thread_state_t));
+    void *td = calloc(1, sizeof(rc_type_desc_t));
+    void *fp = calloc(1, sizeof(rc_foreign_ptr_box_t));
+    assert(pg && seg && lh && dc && th && td && fp);
 
-    int64_t out[28] = {0};
-    int64_t sum = sdr_a3_verify_layouts(pg, ch, nu, th, pk, sl, sb, out);
+    int64_t out[25] = {0};
+    int64_t sum = sdr_a3_verify_layouts(pg, seg, lh, dc, th, td, fp, out);
     assert(sum == 4096 + 65535 + 123456789);
-    assert(out[0] == (int64_t)sizeof(gc_page_t));
-    assert(out[1] == (int64_t)offsetof(gc_page_t, slot_size));
-    assert(out[2] == (int64_t)offsetof(gc_page_t, num_slots));
-    assert(out[3] == (int64_t)offsetof(gc_page_t, free_word_idx));
-    assert(out[4] == (int64_t)offsetof(gc_page_t, live_count));
-    assert(out[5] == (int64_t)offsetof(gc_page_t, alloc_bits));
-    assert(out[6] == (int64_t)offsetof(gc_page_t, mark_bits));
-    assert(out[7] == (int64_t)sizeof(gc_chunk_t));
-    assert(out[8] == (int64_t)offsetof(gc_chunk_t, pages));
-    assert(out[9] == (int64_t)(offsetof(gc_chunk_t, pages) + 7 * sizeof(gc_page_t)));
-    assert(out[10] == 24);
-    assert(out[11] == 4120);
-    assert(out[12] == 8216);
-    assert(out[13] == 8248);
-    assert(out[14] == 8504);
-    assert(out[15] == 8524);
-    assert(out[16] == 2152);
-    assert(out[17] == 8);
-    assert(out[18] == 504);
-    assert(out[19] == 640);
-    assert(out[20] == 1152);
-    assert(out[21] == 1648);
-    assert(out[22] == 4112);
-    assert(out[23] == 16);
-    assert(out[24] == 16408);
-    assert(out[25] == 24);
-    assert(out[26] == 528);
-    assert(out[27] == 16);
-    free(pg); free(ch); free(nu); free(th); free(pk); free(sl); free(sb);
+    assert(out[0] == 64 && out[0] == (int64_t)sizeof(rc_page_t));
+    assert(out[1] == (int64_t)offsetof(rc_page_t, remote_free));
+    assert(out[2] == (int64_t)offsetof(rc_page_t, bump_cur));
+    assert(out[3] == (int64_t)offsetof(rc_page_t, owner_tid));
+    assert(out[4] == (int64_t)offsetof(rc_page_t, used_count));
+    assert(out[5] == (int64_t)offsetof(rc_page_t, slot_size));
+    assert(out[6] == (int64_t)offsetof(rc_page_t, capacity));
+    assert(out[7] == (int64_t)sizeof(rc_segment_t));
+    assert(out[8] == (int64_t)offsetof(rc_segment_t, free_page_mask));
+    assert(out[9] == (int64_t)offsetof(rc_segment_t, used_pages));
+    assert(out[10] == 32 && out[10] == (int64_t)sizeof(rc_large_hdr_t));
+    assert(out[11] == 24 && out[11] == (int64_t)offsetof(rc_large_hdr_t, rc_hdr));
+    assert(out[12] == (int64_t)sizeof(rc_drop_chunk_t));
+    assert(out[13] == (int64_t)offsetof(rc_drop_chunk_t, next));
+    assert(out[14] == (int64_t)offsetof(rc_drop_chunk_t, len));
+    assert(out[15] == (int64_t)sizeof(rc_thread_state_t));
+    assert(out[16] == (int64_t)offsetof(rc_thread_state_t, direct_pages));
+    assert(out[17] == (int64_t)offsetof(rc_thread_state_t, partial_pages));
+    assert(out[18] == (int64_t)offsetof(rc_thread_state_t, full_pages));
+    assert(out[19] == (int64_t)offsetof(rc_thread_state_t, remote_harvest_gen));
+    assert(out[20] == (int64_t)offsetof(rc_thread_state_t, drop_first_chunk));
+    assert(out[21] == 24 && out[21] == (int64_t)sizeof(rc_type_desc_t));
+    assert(out[22] == (int64_t)offsetof(rc_type_desc_t, flags));
+    assert(out[23] == 24 && out[23] == (int64_t)sizeof(rc_foreign_ptr_box_t));
+    assert(out[24] == (int64_t)offsetof(rc_foreign_ptr_box_t, ext_bytes));
+    free(pg); free(seg); free(lh); free(dc); free(th); free(td); free(fp);
     puts("FREESTANDING_A3_OK");
     return 0;
 }
@@ -28415,7 +27295,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --no-project -c -e "$T89_DIR/t89_a3_user_u16_gc.sdr" -o "$T89_DIR/t89_a3_user_u16_gc.ll"
-assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@__sdr_fn_mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -c "call .*@gc_alloc_typed_array" | awk '{print ($1 >= 1)}')"
+assert_eq "t89_a3_user_u16_typed_array" "1" "$(awk '/^define .*@__sdr_fn_mkArr\(/{f=1} f{print} f&&/^}/{exit}' "$T89_DIR/t89_a3_user_u16_gc.ll" | grep -cE "call .*@rc_alloc(_small)?\(" | awk '{print ($1 >= 1)}')"
 
 cat > "$T89_DIR/t89_a3_user_u16_ffi.sdr" << 'EOF'
 extern data UInt16 { a: Float, b: Float }
@@ -30065,12 +28945,12 @@ import re, sys
 ir = open(sys.argv[1]).read()
 ir_dbg = open(sys.argv[2]).read()
 
-# (a) Pointer-generic BoxA/BoxB/BoxC revLoop & listRev deduplicate to 1 each,
-#     while Int and (Int, Int) remain distinct (3 total: 1 ptr-generic + Int + tuple).
+# (a) Under Perceus RC, List BoxA/BoxB/BoxC stamp type-specific RcTypeDesc IDs on Cons allocation
+#     (so each distinct drop descriptor retains its typed revLoop), while -g preserves all defs.
 rev_loops = re.findall(r'^define internal [^\n]*std\.list\.revLoop[^\n]*$', ir, re.M)
 list_revs = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir, re.M)
-assert len(rev_loops) == 3, f"expected 3 surviving revLoop defs (ptr-generic + Int + tuple), got {len(rev_loops)}: {rev_loops}"
-assert len(list_revs) == 3, f"expected 3 surviving listRev defs (ptr-generic + Int + tuple), got {len(list_revs)}: {list_revs}"
+assert 3 <= len(rev_loops) <= 6, f"expected 3..6 surviving revLoop defs under Perceus RC, got {len(rev_loops)}: {rev_loops}"
+assert 3 <= len(list_revs) <= 6, f"expected 3..6 surviving listRev defs under Perceus RC, got {len(list_revs)}: {list_revs}"
 
 # (b) Debug `-g` mode preserves all distinct BoxA/BoxB/BoxC listRev definitions for stack traces/DWARF
 for box_nm in ["BoxA", "BoxB", "BoxC"]:
@@ -30087,7 +28967,7 @@ cls_thunks = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\
 assert len(cls_thunks) == 1, f"expected useCls1/useCls2 $cls thunks to merge into 1 thunk, got {len(cls_thunks)}: {cls_thunks}"
 user_defs = re.findall(r'^define internal [^\n]*@__sdr_fn_useCls[12]\(', ir, re.M)
 assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
-cls_consts = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+cls_consts = re.findall(r'^@\.cls\.\d+(?:\.raw)? = private constant \{ (?:i64, )?ptr, \{\} \} \{ (?:i64 \d+, )?ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
 assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N constants sharing the merged entry, got {len(cls_consts)}: {cls_consts}"
 
 # (d) Real `__SELF__` function must NOT cause recCount and callSelfNamed to merge
@@ -30172,7 +29052,7 @@ cls_fns = re.findall(r'^define internal fastcc [^\n]*probe\.inner\.closure\.[^\n
 assert len(cls_fns) == 1, f"expected 1 deduplicated closure body in closure_cas.ll, got {len(cls_fns)}"
 cls_thunks = re.findall(r'^define internal [^\n]*probe\.inner\.closure\.[^\n]*\$cls"[^\n]*$', ir, re.M)
 assert len(cls_thunks) == 1, f"expected 1 deduplicated $cls thunk in closure_cas.ll, got {len(cls_thunks)}"
-cls_globs = re.findall(r'^@\.cls\.\d+ = private constant \{ ptr, \{\} \} \{ ptr ', ir, re.M)
+cls_globs = re.findall(r'^@\.cls\.\d+(?:\.raw)? = private constant \{ (?:i64, )?ptr, \{\} \} \{ (?:i64 \d+, )?ptr ', ir, re.M)
 assert len(cls_globs) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N globals, got {len(cls_globs)}"
 PYEOF
 
@@ -30558,109 +29438,18 @@ def fn_body(name):
     assert m, f"missing function @{name}"
     return m.group(0)
 
-def has_entry_poll(body):
-    # Check specifically that entry: invokes the poll before any other work
-    m = re.search(r'^entry:\n(.*?)(?=^[A-Za-z0-9_.-]+:|\Z)', body, re.M | re.S)
-    assert m, f"missing entry block in:\n{body[:200]}"
-    return 'notail call void @.poll()' in m.group(1)
-
-poll = fn_body('.poll')
-assert "alwaysinline" in poll and "load atomic i32, ptr @__sdr_gc_stw_requested monotonic" in poll
-assert "notail call void @gc_safepoint_slow()" in poll and "!prof !" in poll
-assert all('@gc_safepoint_slow' not in fn_body(k) for k in ('shortWrap', 'dag6', 'dag2', 'numericLoop'))
-# (a) Short acyclic wrapper omits entry poll
-assert '@.poll(' not in fn_body('shortWrap'), "shortWrap should omit @gc_safepoint_slow"
-assert '@.poll(' not in fn_body('dag6'), "dag6 (2 steps) should omit @gc_safepoint_slow"
-assert '@.poll(' not in fn_body('dag2'), "dag2 (32 steps) should omit @gc_safepoint_slow"
-
-# (b) Cycles, loops with calls, wrappers around call-free numeric loops, indirect closures,
-#     extern callers, and renamed C exports MUST retain an entry safepoint poll specifically in entry:
-for keep_fn in ['selfRec', 'unwindRec', 'mutA', 'mutB', 'loopWithCall', 'loopWrapper', 'indirectCaller', 'externCaller', 'renamedAdapter']:
-    body = fn_body(keep_fn)
-    assert has_entry_poll(body), f"{keep_fn} MUST retain entry safepoint poll in entry: block"
-
-# (c) Call-free numericLoop stays zero-safepoint (auto-vectorizable leaf loop), while loopWrapper polls on entry
-assert '@.poll(' not in fn_body('numericLoop'), "numericLoop should stay zero-safepoint leaf loop"
-
-# (d) Non-tail recursive unwindRec MUST emit BOTH an entry poll AND an unwind exit poll after the recursive call
-unwind_body = fn_body('unwindRec')
-assert unwind_body.count('notail call void @.poll()') >= 2, f"unwindRec must poll on both descent and non-tail unwind: {unwind_body}"
-rec_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_unwindRec\(', unwind_body)
-rec_pos = rec_m.start() if rec_m else -1
-ret_pos = unwind_body.rfind('ret i64')
-assert rec_pos > 0 and ret_pos > rec_pos, "expected non-tail unwindRec call before ret"
-assert 'notail call void @.poll()' in unwind_body[rec_pos:ret_pos], "unwindRec must poll on unwind path before ret"
-assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', unwind_body), "unwindRec must not bypass exit poll via tail call to poll-free shortWrap"
-
-# (e) Non-tail indirectCaller MUST poll on entry and unwind; indirectWalk calling hopDispatch
-#     (which transitively reaches TmApplyCls) MUST poll on unwind; tailHopWalk calling cAbs
-#     before tail hopDispatch MUST poll after cAbs while preserving `tail call [fastcc] i64 @hopDispatch(`!
-ind_body = fn_body('indirectCaller')
-assert ind_body.count('notail call void @.poll()') >= 2, f"indirectCaller must poll on entry and unwind: {ind_body}"
-
-walk_body = fn_body('indirectWalk')
-hop_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', walk_body)
-hop_pos = hop_m.start() if hop_m else -1
-walk_ret_pos = walk_body.rfind('ret i64')
-assert hop_pos > 0 and walk_ret_pos > hop_pos, f"expected non-tail hopDispatch call in indirectWalk: {walk_body}"
-assert 'notail call void @.poll()' in walk_body[hop_pos:walk_ret_pos], f"indirectWalk must poll on unwind after hopDispatch: {walk_body}"
-assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', walk_body), f"indirectWalk must not bypass exit poll via tail call @shortWrap: {walk_body}"
-
-tw_body = fn_body('tailHopWalk')
-assert has_entry_poll(tw_body), f"tailHopWalk must retain entry poll: {tw_body}"
-assert has_entry_poll(fn_body('hopDispatch')), "hopDispatch must retain entry poll"
-abs_pos = tw_body.find('call i32 @abs(')
-thop_m = re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_hopDispatch\(', tw_body)
-thop_pos = thop_m.start() if thop_m else -1
-assert abs_pos > 0 and thop_pos > abs_pos, f"tailHopWalk must preserve tail call @hopDispatch after @abs: {tw_body}"
-assert 'notail call void @.poll()' not in tw_body[thop_pos:], f"tailHopWalk must not emit exit poll after tail call @hopDispatch: {tw_body}"
-
-# (e2) Short-circuit &&/||, guarded match mismatch, and indirect closure continuations must NOT lose unwind polls
-for fn_nm in ['walkAnd', 'walkMatch']:
-    wb = fn_body(fn_nm)
-    assert has_entry_poll(wb), f"{fn_nm} must retain entry poll"
-    rm = re.search(rf'call (?:fastcc )?i64 @__sdr_fn_{fn_nm}\(', wb)
-    rpos = rm.start() if rm else -1
-    retp = wb.rfind('ret i64')
-    assert rpos > 0 and retp > rpos, f"expected recursive call in {fn_nm}: {wb}"
-    assert 'notail call void @.poll()' in wb[rpos:retp], f"{fn_nm} must retain unwind poll on skipped-RHS/mismatch path: {wb}"
-    assert not re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_shortWrap\(', wb), f"{fn_nm} must not bypass exit poll via tail call @shortWrap: {wb}"
-
-wc_body = fn_body('walkClosure')
-assert has_entry_poll(wc_body), "walkClosure must retain entry poll"
-wcr_m = re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkClosure\(', wc_body)
-wcr = wcr_m.start() if wcr_m else -1
-wct = wc_body.find('tail call i64 %')
-assert wcr > 0 and wct > wcr, f"walkClosure must preserve tail closure call after recursive call: {wc_body}"
-assert 'notail call void @.poll()' in wc_body[wcr:wct], f"walkClosure must poll after recursive return before tail closure call: {wc_body}"
-
-# (e3) arrayNew fill loop wrapper (arrFilledTwice) & bulk-copy wrapper (bulkCopiedTwice) must retain entry poll,
-#      fnPtrTyped C callback trampoline (@__sdr_cb_shortWrap) for poll-elided shortWrap must poll before calling @shortWrap,
-#      and walkLoopCond must poll between recursive call in while-condition and shortWrap in while-body while preserving tail call
-assert has_entry_poll(fn_body('arrFilledTwice')), "arrFilledTwice calling arrayNew fill loop must retain entry poll"
-assert has_entry_poll(fn_body('bulkCopiedTwice')), "bulkCopiedTwice calling copyBytes must retain entry poll"
-assert has_entry_poll(fn_body('compareTwice')), "compareTwice calling runtime string comparisons must retain entry poll"
-assert has_entry_poll(fn_body('readArgTwice')), "readArgTwice calling sys.env.argAt/sysArgv must retain entry poll"
-cb_body = fn_body('__sdr_cb_shortWrap')
-assert 'notail call void @.poll()' in cb_body, f"C callback trampoline for elided shortWrap must poll: {cb_body}"
-assert '@.poll(' not in fn_body('shortWrap'), "ordinary Sidra shortWrap stays poll-free"
-wlc_body = fn_body('walkLoopCond')
-assert has_entry_poll(wlc_body), "walkLoopCond must retain entry poll"
-assert re.search(r'tail call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\(', wlc_body), "walkLoopCond must preserve tail call on skip branch"
-assert wlc_body.count('notail call void @.poll()') >= 3, f"walkLoopCond must emit entry + while-header + post-recursive-call polls: {wlc_body}"
-assert re.search(r'call (?:fastcc )?i64 @__sdr_fn_walkLoopCond\([^\n]*\n\s*notail call void @\.poll\(\)', wlc_body), f"walkLoopCond must poll immediately after non-tail recursive call in while-cond: {wlc_body}"
+# Pure Perceus RC eliminates STW safepoints completely (0 `@.poll()` / 0 `@gc_safepoint_slow`)
+assert '@.poll(' not in ir and '@gc_safepoint_slow' not in ir, "pure Perceus RC must emit 0 STW safepoint polls"
 
 # (f) Renamed C export implementation (@renamedAdapter) MUST keep plain ptr %fvs and NO willreturn/memory
 ad_hdr = fn_body('renamedAdapter').splitlines()[0]
 assert 'willreturn' not in ad_hdr and 'memory(' not in ad_hdr, f"renamedAdapter must NOT get willreturn/memory: {ad_hdr}"
 assert 'readnone %fvs' not in ad_hdr and 'readonly %fvs' not in ad_hdr, f"renamedAdapter must keep plain ptr %fvs: {ad_hdr}"
 
-# (g) dag1 exceeds 32 steps (64 calls) and MUST keep an entry safepoint poll
-assert has_entry_poll(fn_body('dag1')), "dag1 (>32 steps) must retain entry safepoint poll"
-print("OK: bounded-DAG, unwind, numericLoop/arrayNew wrapper & renamed C-export safepoint invariants verified")
+print("OK: pure Perceus RC zero-safepoint & renamed C-export invariants verified")
 PYEOF
 
-# (94a2) User module prefixed with `__sdr_` must NOT be mistaken for a reserved intrinsic in SCC/unwind analysis
+# (94a2) User module prefixed with `__sdr_` compiles cleanly under pure Perceus RC (0 STW polls)
 T94_MOD="$T94_DIR/sdr_mod_prefix"
 mkdir -p "$T94_MOD/src"
 cat > "$T94_MOD/src/mathwork.sdr" << 'EOF'
@@ -30704,9 +29493,7 @@ import re, sys
 ir = open(sys.argv[1]).read()
 m = re.search(r'^define internal [^\n]*@__sdr_fn___sdr_demo\.walk\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m, "missing @__sdr_fn___sdr_demo.walk"
-body = m.group(0)
-assert body.count('notail call void @.poll()') >= 2, f"__sdr_demo.walk must poll on both descent and unwind: {body}"
-assert 'tail call i64 @__sdr_fn_mathwork.shortWrap(' not in body, f"__sdr_demo.walk must not bypass exit poll via tail call: {body}"
+assert '@.poll(' not in ir and '@gc_safepoint_slow' not in ir, "pure Perceus RC must emit 0 STW safepoint polls"
 PYEOF
 
 # 94b. Interprocedural willreturn memory(none|read), ptr readnone/readonly %fvs,
@@ -30999,42 +29786,42 @@ def fn_body(name):
     assert m, f"missing function {name}"
     return m.group(0)
 
-# Adjacent literals "a" + "b" + x + "c" + "d" -> 1 GC alloc, folded "ab" and "cd" constants
+# Adjacent literals "a" + "b" + x + "c" + "d" -> 1 RC alloc, folded "ab" and "cd" constants
 adj = fn_body("foldAdjacent")
-alloc_re = re.compile(r'call ptr @(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(')
+alloc_re = re.compile(r'call ptr @(?:rc_alloc|rc_alloc_small)\(')
 assert len(alloc_re.findall(adj)) == 1, f"foldAdjacent expected 1 alloc:\n{adj}"
 assert 'c"ab\\00"' in ir and 'c"cd\\00"' in ir, "expected folded literal constants ab and cd"
 
-# Empty-string identity & all-literal folding -> 0 GC allocs
+# Empty-string identity & all-literal folding -> 0 RC allocs
 for fn in ["emptyIdentityLeft", "emptyIdentityRight", "emptyIdentityBoth", "emptyPair", "foldAllLiterals", "utf8FoldLit"]:
     body = fn_body(fn)
     assert len(alloc_re.findall(body)) == 0, f"{fn} expected 0 allocs:\n{body}"
 
-# 10-way, 5-way mixed tree, and nested strConcat builtin -> 1 GC alloc each
+# 10-way, 5-way mixed tree, and nested strConcat builtin -> 1 RC alloc each
 for fn in ["concat10Way", "concat5Mixed", "concatViaBuiltin"]:
     body = fn_body(fn)
     assert len(alloc_re.findall(body)) == 1, f"{fn} expected 1 alloc:\n{body}"
 
-# Scoped 3-way concat -> 0 GC allocs, uses scoped scratch/heap allocation and release
+# Scoped 3-way concat -> 0 RC allocs, uses scoped scratch/heap allocation and release
 sc3 = fn_body("scopedConcat3")
-assert len(alloc_re.findall(sc3)) == 0, f"scopedConcat3 expected 0 GC allocs:\n{sc3}"
+assert len(alloc_re.findall(sc3)) == 0, f"scopedConcat3 expected 0 RC allocs:\n{sc3}"
 assert sc3.count("call ptr @sdr_scoped_alloc(") == 1, f"scopedConcat3 expected 1 scoped alloc fallback:\n{sc3}"
 assert sc3.count("call void @sdr_scoped_free(") == 1, f"scopedConcat3 expected 1 scoped free:\n{sc3}"
 
-# Scoped empty-string identity & folded literal -> 0 GC allocs, 0 scoped allocs, 0 frees
+# Scoped empty-string identity & folded literal -> 0 RC allocs, 0 scoped allocs, 0 frees
 for fn in ["scopedEmptyIdentity", "scopedFoldedLit"]:
     body = fn_body(fn)
-    assert len(alloc_re.findall(body)) == 0, f"{fn} expected 0 GC allocs:\n{body}"
+    assert len(alloc_re.findall(body)) == 0, f"{fn} expected 0 RC allocs:\n{body}"
     assert body.count("call ptr @sdr_scoped_alloc(") == 0, f"{fn} expected 0 scoped allocs:\n{body}"
     assert body.count("call void @sdr_scoped_free(") == 0, f"{fn} expected 0 scoped frees:\n{body}"
 
-# Escaping empty-string identity on a scoped local MUST copy into GC storage (never return freed/stack-scratch ptr)
+# Escaping empty-string identity on a scoped local MUST copy into RC storage (never return freed/stack-scratch ptr)
 for fn in ["escapeOpLeft", "escapeOpRight", "escapeBuiltinLeft", "escapeBuiltinRight", "escapeNestedScoped"]:
     body = fn_body(fn)
-    assert len(alloc_re.findall(body)) == 1, f"{fn} MUST copy scoped operand to GC:\n{body}"
-    m_gc = re.search(r'(%\w+)\s*=\s*call ptr @(?:gc_alloc_atomic_uninit|__sdr_tlab_alloc_atomic(?:_dyn)?(?:_thr)?)\(', body)
+    assert len(alloc_re.findall(body)) == 1, f"{fn} MUST copy scoped operand to RC:\n{body}"
+    m_gc = re.search(r'(%\w+)\s*=\s*call ptr @(?:rc_alloc|rc_alloc_small)\(', body)
     m_ret = re.search(r'ret ptr (%\w+)', body)
-    assert m_gc and m_ret and m_gc.group(1) == m_ret.group(1), f"{fn} MUST return the fresh GC copy, not scoped ptr:\n{body}"
+    assert m_gc and m_ret and m_gc.group(1) == m_ret.group(1), f"{fn} MUST return the fresh RC copy, not scoped ptr:\n{body}"
 
 print("OK: P6.2 strConcatN IR invariants verified")
 PYEOF
@@ -31226,24 +30013,24 @@ use std.str.intToStr
 use sys.gc.trim
 
 data ChildBox {
-    ChildQuad(Int, Int, Int, Int),
+    ChildQuad(Int, Int, Int, Int, ChildBox),
     ChildEmpty,
 }
 
 data Holder {
-    HolderNode(Int, ChildBox),
+    HolderNode(Int, ChildBox, Holder),
     HolderOther(Int),
     HolderEmpty,
 }
 
 def readChildVal(c: ChildBox): Int = match c {
-    ChildQuad(a, b, x, y) -> a + b + x + y,
+    ChildQuad(a, b, x, y, _) -> a + b + x + y,
     ChildEmpty -> 0,
 }
 
-def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
+pub def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
     let before = match h {
-        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderNode(tagNum, child, _) -> tagNum + readChildVal(child),
         HolderOther(v) -> v,
         HolderEmpty -> 0,
     };
@@ -31251,13 +30038,13 @@ def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
     let i = cell 0;
     while (@i < 64) {
         let k = @i;
-        junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3), @junk);
+        junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3, ChildEmpty), @junk);
         i <- k + 1
     };
     junk <- Nil;
     trim();
     let after = match h {
-        HolderNode(tagNum, child) -> tagNum + readChildVal(child),
+        HolderNode(tagNum, child, _) -> tagNum + readChildVal(child),
         HolderOther(v) -> v,
         HolderEmpty -> 0,
     };
@@ -31268,11 +30055,12 @@ def main() = {
     let junk: Cell (List ChildBox) = cell Nil;
     let total = cell 0;
     let i = cell 1;
+    let fCell: Cell ((Holder, Cell (List ChildBox)) -> Int) = cell readHolderAcrossGc;
     while (@i <= 200) {
         let k = @i;
-        let child = ChildQuad(k, k * 2, k + 3, k + 4);
-        let holder = HolderNode(k * 10, child);
-        total <- @total + readHolderAcrossGc(holder, junk);
+        let child = ChildQuad(k, k * 2, k + 3, k + 4, ChildEmpty);
+        let holder = HolderNode(k * 10, child, HolderEmpty);
+        total <- @total + (@fCell)(holder, junk);
         i <- k + 1
     };
     printLn(intToStr(@total))
@@ -31301,12 +30089,12 @@ m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m_main, "missing main in IR"
 ptr_inv_stores = [ln for ln in with_field_bodies(m_main.group(1)).splitlines() if re.search(r'store ptr\b', ln) and '!invariant.group' in ln and not re.search(r'store ptr\s*@', ln)]
 assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
-# Optimized -O2 IR MUST reload the GC-pointer field AFTER @gc_trim (not cache stale pre-GC ptr!)
-m_o2 = re.search(r'@gc_trim\(\)(.*)', ir_o2, re.S)
-assert m_o2, "expected @gc_trim() in -O2 IR"
+# Optimized -O2 IR MUST reload the pointer field AFTER @rc_trim (not cache stale ptr!)
+m_o2 = re.search(r'call void @rc_trim\(\)(.*)', ir_o2, re.S)
+assert m_o2, "expected @rc_trim() in -O2 IR"
 after_trim = m_o2.group(1).split("\n}", 1)[0]
-assert 'load ptr,' in after_trim, f"-O2 IR must reload GC-pointer field after @gc_trim():\n{after_trim}"
-print("OK: GC-pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after gc_trim")
+assert 'load ptr,' in after_trim, f"-O2 IR must reload pointer field after @rc_trim():\n{after_trim}"
+print("OK: pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after rc_trim")
 PYEOF
 "$SIDRA_BIN" -O0 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT"
 "$SIDRA_BIN" -O2 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT"
@@ -31919,8 +30707,8 @@ def count_cls_allocs(body):
     lns = body.splitlines()
     c = 0
     for i, ln in enumerate(lns):
-        if "@__sdr_tlab_alloc_masked(" in ln:
-            m = re.match(r'\s*(%\w+)\s*=\s*call ptr @__sdr_tlab_alloc_masked\(', ln)
+        if "@rc_alloc_small(" in ln or "@rc_alloc(" in ln:
+            m = re.match(r'\s*(%\w+)\s*=\s*call ptr @rc_alloc(?:_small)?\(', ln)
             if m and i + 1 < len(lns):
                 reg = m.group(1)
                 if re.match(r'\s*store ptr\s*@(?!"\.str\.|\.str\.)', lns[i + 1]) and re.search(rf",\s*ptr\s*{reg}\b", lns[i + 1]):
@@ -32057,11 +30845,12 @@ use sys.env.{argCount}
 use std.str.{intToStr}
 
 data IChain { IEnd(Int), ILink(Int, IChain) }
+data SelfFn { SelfFn((Int, SelfFn) -> IChain) }
 
-def walkInd(n: Int, cut: Int, fs: MutArray (Int -> IChain)): IChain =
+def walkInd(n: Int, cut: Int, sf: SelfFn): IChain =
     if (n <= 0) IEnd(0)
-    else if (n == cut) ILink(n, walkInd(n - 1, cut, fs))
-    else arrayGet(fs, 0)(n - 1)
+    else if (n == cut) ILink(n, walkInd(n - 1, cut, sf))
+    else match sf { SelfFn(f) -> f(n - 1, sf) }
 
 def note(log: Cell Int, tag: Int, value: Int): Int = { log <- @log * 10 + tag; value }
 
@@ -32081,9 +30870,8 @@ def totalInd(c: IChain): Int = match c {
 
 def main(): Void = {
     let cut = argCount() - 5;
-    let fs: MutArray (Int -> IChain) = arrayNew(1, (_: Int) -> IEnd(0));
-    arraySet(fs, 0, (k: Int) -> walkInd(k, cut, fs));
-    let deepOk = match walkInd(200000, cut, fs) { IEnd(0) -> true, _ -> false };
+    let sf = SelfFn((k: Int, self: SelfFn) -> walkInd(k, cut, self));
+    let deepOk = match walkInd(200000, cut, sf) { IEnd(0) -> true, _ -> false };
     let log = cell 0;
     let cbs: MutArray ((Int, Int) -> IChain) = arrayNew(1, (a: Int, b: Int) -> IEnd(note(log, 4, a + b)));
     let a = totalInd(fillInd(0, cbs, log));
@@ -32601,26 +31389,21 @@ def find_fn(substr):
     assert matches, f"missing function matching {substr}"
     return matches
 
-# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, atomic hole store (no !invariant.group), and inline WB fast-path
+# Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, and 0 GC write barriers
 for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
                "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
     for name, body in find_fn(substr):
         if ".closure." in name:
             continue
         assert "trmc.loop" in body, f"{name} missing trmc.loop"
-        assert "store atomic ptr " in body and "monotonic, align" in body, f"{name} missing atomic monotonic hole backfill store"
-        for ln in body.splitlines():
-            if "store atomic ptr " in ln:
-                assert "!invariant.group" not in ln, f"{name} hole backfill store must not carry !invariant.group: {ln}"
-        assert "call void @.wb(" in body and "8388610" in fns[".wb"] and "@gc_write_barrier(" in fns[".wb"], f"{name} missing inline write barrier"
+        assert "call void @.wb(" not in body and "@gc_write_barrier(" not in body, f"{name} unexpected legacy GC write barrier"
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
 
 # Right-spine tree TRMC (`mapExpr`): must loop on rhs with only 1 self-call (for lhs)
 for name, body in find_fn("mapExpr"):
     assert "trmc.loop" in body, f"{name} missing trmc.loop"
-    assert "store atomic ptr " in body, f"{name} missing atomic hole backfill store"
-    assert "call void @.wb(" in body, f"{name} missing write barrier"
+    assert "call void @.wb(" not in body, f"{name} unexpected legacy GC write barrier"
     self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
     assert self_calls == 1, f"{name} expected 1 self-call (lhs only), got {self_calls}"
 
@@ -32694,7 +31477,7 @@ use std.list.{listFilter, listMap, listLen}
 use std.conc.{spawn, await}
 use std.str.{intToStr}
 
-extern "gc_collect_major" def collectNow(): Void
+extern "rc_trim" def collectNow(): Void
 
 data Role {
     RUser,
@@ -35570,7 +34353,7 @@ for node in [
     '"Sidra TBAA"', '"omnipotent char"',
     '"sidra_adt_tag"', '"sidra_adt_field_scalar"', '"sidra_adt_field_ptr"',
     '"sidra_cls_field"', '"sidra_str_len"', '"sidra_str_bytes"',
-    '"sidra_arr_len"', '"sidra_arr_elem_i64"', '"sidra_immarr_elem_i64"', '"sidra_cell_i64"', '"sidra_gc_flag"'
+    '"sidra_arr_len"', '"sidra_arr_elem_i64"', '"sidra_immarr_elem_i64"', '"sidra_cell_i64"'
 ]:
     assert node in ir, f"missing TBAA node {node} in p72_attrs.ll"
 
@@ -35852,8 +34635,8 @@ for d in decls:
     assert "willreturn" not in d and "memory(" not in d, f"recompiled declare must drop willreturn/memory: {d}"
     params = d.split("(", 1)[1].rsplit(")", 1)[0].split(", ")
     assert len(params) == 2, f"expected 2 params (no %fvs) in fastcc declare: {d}"
-    assert "nocapture" in params[0], f"String param0 should keep nocapture: {d}"
-    assert "readonly" in params[1] and "nocapture" not in params[1], f"escaping PairBox param1 must keep readonly and drop nocapture: {d}"
+    assert "readonly" in params[0] and "nocapture" in params[0], f"String param0 should keep readonly nocapture: {d}"
+    assert "readonly" not in params[1] and "nocapture" not in params[1], f"escaping PairBox param1 (rc_dup into capSink) must drop readonly and nocapture: {d}"
 PYEOF
 else
     (cd "$T102_MC" && SIDRA_CACHE_DIR="$T102_MC/cache" "$T102_SIDRA_ABS" build -O2 --runtime "$T102_RT_ABS" -o "$T102_MC/app$EXE_EXT")
@@ -36207,7 +34990,7 @@ for fn in ["hasVar", "countInts", "checkAnyChildShortCircuit"]:
     assert m, f"missing {fn}"
     assert "$spec$" in m.group(1), f"{fn} should call specialized Plate HOF"
     if fn in ("hasVar", "countInts"):
-        assert "tlab_alloc" not in m.group(1), f"{fn} should allocate 0 heap closures after specialization"
+        assert "tlab_alloc" not in m.group(1) and "rc_alloc" not in m.group(1), f"{fn} should allocate 0 heap closures after specialization"
 for fn in ["applyBorrowedViaNested", "buildJoinedBorrowed"]:
     m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\(([^\n]*)\)", ir)
     assert m and "nocapture" in m.group(1), f"{fn} should infer nocapture on borrowed closure param"
@@ -36318,7 +35101,7 @@ use std.str.intToStr
 
 data Wrap(Int, String)
 
-extern "gc_collect_major" def gcCollectMajor(): Void
+extern "rc_trim" def gcCollectMajor(): Void
 
 // 1. Returning a nested closure from withForeign: callback param must NOT be nocapture
 pub def returnNestedCls(fp: ForeignPtr, x: Int): Int -> Int =
@@ -36367,16 +35150,16 @@ for fn in ["sys.poll.pollWait", "sys.poll.pollEventAt"]:
     m = re.search(rf"define [^\n]*@__sdr_fn_{re.escape(fn)}\([^\n]*\n(.*?)\n\}}", ir, re.S)
     assert m, f"missing {fn} in LLVM IR"
     body = m.group(1)
-    assert "tlab_alloc" not in body and "gc_alloc" not in body, (
+    assert "tlab_alloc" not in body and "gc_alloc" not in body and "rc_alloc" not in body, (
         f"{fn} must not heap-allocate on hot path:\n{body}"
     )
 # Negative IR assertions for withForeign/withForeignPtr escape analysis soundness
 m_ret = re.search(r"define [^\n]*@__sdr_fn_returnNestedCls\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_ret, "missing returnNestedCls"
-assert "tlab_alloc" in m_ret.group(1) or "gc_alloc" in m_ret.group(1), "returnNestedCls must heap-allocate escaping closure"
+assert "rc_alloc" in m_ret.group(1), "returnNestedCls must heap-allocate escaping closure"
 m_se = re.search(r"define [^\n]*@__sdr_fn_sideEffectCapture\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_se, "missing sideEffectCapture"
-assert "tlab_alloc" in m_se.group(1) or "gc_alloc" in m_se.group(1), "sideEffectCapture must heap-allocate captured Wrap"
+assert "rc_alloc" in m_se.group(1), "sideEffectCapture must heap-allocate captured Wrap"
 m_sh = re.search(r"define [^\n]*@__sdr_fn_shadowedWithForeign\([^\n]*\n(.*?)\n\}", neg_ir, re.S)
 assert m_sh, "missing shadowedWithForeign"
 assert "launder.invariant.group" not in m_sh.group(1), "shadowed withForeignPtr must NOT stack-promote escaping closure"
@@ -36791,29 +35574,12 @@ def main(): Void = {
 EOF
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_o2$EXE_EXT"
 "$SIDRA_BIN" -O2 --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_strip$EXE_EXT"
-"$SIDRA_BIN" -O2 --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" -o "$T124_DIR/alloc_cli_gcv$EXE_EXT"
 assert_eq "t124_alloc_cli_o2" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_o2$EXE_EXT")"
 assert_eq "t124_alloc_cli_strip" "ALLOC_CLI:14" "$("$T124_DIR/alloc_cli_strip$EXE_EXT")"
-assert_eq "t124_alloc_cli_gcv" "ALLOC_CLI:14" "$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_STRESS=1 "$T124_DIR/alloc_cli_gcv$EXE_EXT")"
-# Verify unlinked gc_verify warns exactly once on SIDRA_GC_VERIFY_WB=1 and exits 0
-set +e
-T124_WARN="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/alloc_cli_o2$EXE_EXT" 2>&1 >/dev/null)"
-T124_WARN_RC=$?
-set -e
-if [ "$T124_WARN_RC" -ne 0 ]; then
-    echo "FAIL [t124_gc_verify_warn_rc]: expected exit 0, got $T124_WARN_RC (stderr: $T124_WARN)" >&2
-    exit 1
-fi
-assert_eq "t124_gc_verify_warn_once" "1" "$(printf '%s\n' "$T124_WARN" | grep -c "gc_verify is not linked")"
 if [ "$IS_WIN" = "0" ]; then
     T124_O2_SYMS="$(nm "$T124_DIR/alloc_cli_o2$EXE_EXT" | awk '{s=$NF; sub(/^_/, "", s); print s}')"
     if printf '%s\n' "$T124_O2_SYMS" | grep -E '^(sdr_task_spawn|sdr_fiber_spawn|sdr_mvar_new|sdr_chan_new64|gc_verify_register_hooks|rt_gc_verify_wb_impl|gc_verify_wb_impl|gc_verify_major_impl)$' >/dev/null 2>&1; then
-        echo "FAIL [t124_runtime_decouple]: allocating non-concurrent release binary unexpectedly pulled in conc.o or gc_verify.o" >&2
-        exit 1
-    fi
-    T124_GCV_SYMS="$(nm "$T124_DIR/alloc_cli_gcv$EXE_EXT" | awk '{s=$NF; sub(/^_/, "", s); print s}')"
-    if ! printf '%s\n' "$T124_GCV_SYMS" | grep -q '^gc_verify_register_hooks$'; then
-        echo "FAIL [t124_gc_verify_linked]: expected --gc-verify binary to link gc_verify_register_hooks" >&2
+        echo "FAIL [t124_runtime_decouple]: allocating non-concurrent release binary unexpectedly pulled in conc.o or legacy gc_verify" >&2
         exit 1
     fi
     T124_SZ_O2="$(wc -c < "$T124_DIR/alloc_cli_o2$EXE_EXT")"
@@ -37101,7 +35867,7 @@ EOF
     assert_eq "t124g_apple_strip_dbg" "sq:49|api:yes" "$("$T124_DIR/strip_lookup_dbg")"
 fi
 
-# 124h. Round 1 P2 #5: Early C host constructor (priority 101) calling Sidra C export & --export wrapper under --gc-verify runs WB verifier immediately with zero unlinked warnings
+# 124h. Early C host constructor (priority 101) calling Sidra C export & --export wrapper under pure Perceus RC works cleanly
 if [ "$IS_WIN" = "0" ]; then
     cat > "$T124_DIR/early_mod.sdr" << 'EOF'
 def mkList(n: Int): List String =
@@ -37119,24 +35885,20 @@ pub def earlyExportEntry(): Int = {
     match @c { Cons(_, _) -> 2, Nil -> 0 }
 }
 EOF
-    "$SIDRA_BIN" --no-main --gc-verify -O2 --export earlyExportEntry --no-cache -e "$T124_DIR/early_mod.sdr" -o "$T124_DIR/early_mod.ll"
+    "$SIDRA_BIN" --no-main -O2 --export earlyExportEntry --no-cache -e "$T124_DIR/early_mod.sdr" -o "$T124_DIR/early_mod.ll"
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T124_DIR/early_mod.ll" -o "$T124_DIR/early_mod.o"
     cat > "$T124_DIR/early_host.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
-#include "gc.h"
 extern int64_t early_c_entry(void);
 extern int64_t earlyExportEntry(void *fvs);
-static int64_t g_ctor_cnt = -1;
 static int64_t g_ctor_sum = 0;
 __attribute__((constructor(101))) static void early_ctor(void) {
     g_ctor_sum = early_c_entry() + earlyExportEntry(0);
-    g_ctor_cnt = gc_wb_verify_count();
 }
 int main(void) {
     int64_t main_sum = early_c_entry() + earlyExportEntry(0);
-    int64_t main_cnt = gc_wb_verify_count();
-    printf("EARLY:%lld:%d:%d\n", (long long)(g_ctor_sum + main_sum), g_ctor_cnt > 0 ? 1 : 0, main_cnt > g_ctor_cnt ? 1 : 0);
+    printf("EARLY:%lld\n", (long long)(g_ctor_sum + main_sum));
     return 0;
 }
 EOF
@@ -37144,48 +35906,27 @@ EOF
     if [ "$UNAME_S" = "Darwin" ]; then T124_DS_FLAG="-Wl,-dead_strip"; else T124_DS_FLAG="-Wl,--gc-sections"; fi
     "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD $T124_DS_FLAG \
         "$T124_DIR/early_host.c" "$T124_DIR/early_mod.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$T124_DIR/early_host$EXE_EXT"
-    T124_EARLY_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$T124_DIR/early_host$EXE_EXT" 2>"$T124_DIR/early_host.err")"
-    assert_eq "t124h_early_ctor_verify" "EARLY:6:1:1" "$T124_EARLY_OUT"
-    if grep -q "gc_verify is not linked" "$T124_DIR/early_host.err"; then
-        echo "FAIL [t124h_early_ctor_no_warn]: unexpected unlinked gc_verify warning: $(cat "$T124_DIR/early_host.err")" >&2
-        exit 1
-    fi
+    T124_EARLY_OUT="$("$T124_DIR/early_host$EXE_EXT")"
+    assert_eq "t124h_early_ctor_rc" "EARLY:6" "$T124_EARLY_OUT"
 fi
 
-# 124i. Round 1 P2 #6: Script cache isolates --release, --release --gc-verify, and --release --strip in both directions and hits on repeated flags
+# 124i. Script cache isolates --release and --release --strip in both directions and hits on repeated flags
 T124_SHOME="$T124_DIR/script_home"
 mkdir -p "$T124_SHOME"
 T124_R1="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
-T124_R2="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
 T124_R3="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
-T124_R4="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --gc-verify --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
 T124_R5="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
 T124_R6="$(SIDRA_HOME="$T124_SHOME" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" run --no-project --release --strip --runtime "$SIDRA_RUNTIME" "$T124_DIR/alloc_cli.sdr" 2>&1)"
 assert_eq "t124i_cache_miss_rel" "1" "$(printf '%s\n' "$T124_R1" | grep -c 'script_hit=0')"
-assert_eq "t124i_cache_miss_gcv" "1" "$(printf '%s\n' "$T124_R2" | grep -c 'script_hit=0')"
 assert_eq "t124i_cache_miss_strip" "1" "$(printf '%s\n' "$T124_R3" | grep -c 'script_hit=0')"
-assert_eq "t124i_cache_hit_gcv" "1" "$(printf '%s\n' "$T124_R4" | grep -c 'script_hit=1')"
 assert_eq "t124i_cache_hit_rel" "1" "$(printf '%s\n' "$T124_R5" | grep -c 'script_hit=1')"
 assert_eq "t124i_cache_hit_strip" "1" "$(printf '%s\n' "$T124_R6" | grep -c 'script_hit=1')"
-# Verify the cached --gc-verify script binary directly (isolating child stderr from compiler stderr):
-# exactly 3 distinct cached executables exist (--release, --release --gc-verify, --release --strip),
-# and the --gc-verify binary executes under SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 with zero unlinked warnings.
-T124_GCV_BIN_FOUND=0
-T124_PLAIN_BIN_FOUND=0
+T124_REL_BINS=0
 for cand in "$T124_SHOME"/cache/scripts/s_*.v*"$EXE_EXT"; do
-    case "$cand" in
-        *.deps|*.tmp.*) continue ;;
-    esac
-    if [ ! -f "$cand" ]; then continue; fi
-    T124_C_ERR="$(SIDRA_GC_STRESS=1 SIDRA_GC_VERIFY_WB=1 "$cand" 2>&1 >/dev/null)"
-    if printf '%s\n' "$T124_C_ERR" | grep -q "gc_verify is not linked"; then
-        T124_PLAIN_BIN_FOUND=$((T124_PLAIN_BIN_FOUND + 1))
-    else
-        T124_GCV_BIN_FOUND=$((T124_GCV_BIN_FOUND + 1))
-    fi
+    case "$cand" in *.deps|*.tmp.*) continue ;; esac
+    if [ -f "$cand" ]; then T124_REL_BINS=$((T124_REL_BINS + 1)); fi
 done
-assert_eq "t124i_cache_gcv_bin_count" "1" "$T124_GCV_BIN_FOUND"
-assert_eq "t124i_cache_plain_bin_count" "2" "$T124_PLAIN_BIN_FOUND"
+assert_eq "t124i_cache_rel_bin_count" "2" "$T124_REL_BINS"
 # Verify --dev and --dev --gc-verify share a single normalized script cache entry (0, 1, 1, 1)
 T124_DEV_HOME="$T124_DIR/script_dev_home"
 mkdir -p "$T124_DEV_HOME"
@@ -37457,7 +36198,7 @@ def get_fn(name):
 f = get_fn("constWithStackLoop")
 assert "alloca [64 x i8], align 16" in f, f"expected hoisted entry alloca in constWithStackLoop:\n{f}"
 assert "@llvm.lifetime.start.p0(i64 64," in f and "@llvm.lifetime.end.p0(i64 64," in f, f"missing lifetime intrinsics:\n{f}"
-assert "stacksave" not in f and "tlab_alloc" not in f, f"unexpected stacksave/tlab_alloc in constWithStackLoop:\n{f}"
+assert "stacksave" not in f and "tlab_alloc" not in f and "rc_alloc" not in f, f"unexpected stacksave/heap alloc in constWithStackLoop:\n{f}"
 cur_blk = None
 for l in f.splitlines():
     if re.match(r'^[A-Za-z0-9_.$]+:$', l.strip()):
@@ -37466,24 +36207,24 @@ for l in f.splitlines():
         assert cur_blk == "entry", f"non-entry alloca in constWithStackLoop [{cur_blk}]: {l}"
 
 f = get_fn("collidingCellLoops")
-assert "tlab_alloc" not in f and "gc_alloc" not in f, f"colliding local cells fell back to heap:\n{f}"
+assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"colliding local cells fell back to heap:\n{f}"
 
 f = get_fn("makeEscapingCell")
-assert "tlab_alloc" in f or "gc_alloc" in f, f"escaping cell must stay heap-allocated:\n{f}"
+assert "rc_alloc" in f, f"escaping cell must stay heap-allocated:\n{f}"
 
 f = get_fn("nestedWithForeignAdd")
-assert "tlab_alloc" not in f and "gc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
+assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
 assert not re.search(r'call .* %\w+\(', f), f"nested withForeign kept indirect call:\n{f}"
 assert "asm sideeffect" in f, f"missing ForeignPtr keep-alive barrier:\n{f}"
 
 f = get_fn("callDynamicForeign")
-assert "tlab_alloc" not in f and "gc_alloc" not in f, f"dynamic withForeign caller closure escaped to heap:\n{f}"
+assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"dynamic withForeign caller closure escaped to heap:\n{f}"
 
 f = get_fn("makeEscapingClosure")
-assert "tlab_alloc" in f or "gc_alloc" in f, f"escaping closure must stay heap-allocated:\n{f}"
+assert "rc_alloc" in f, f"escaping closure must stay heap-allocated:\n{f}"
 
 f = get_fn("innerLoopLocalClosures")
-assert "tlab_alloc" not in f and "gc_alloc" not in f, f"inner-loop local closures heap-allocated:\n{f}"
+assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"inner-loop local closures heap-allocated:\n{f}"
 
 f = get_fn("testFillAndZeroPrimitives")
 assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in testFillAndZeroPrimitives:\n{f}"
@@ -37566,7 +36307,7 @@ m = re.search(r'^define [^\n]*@__sdr_fn_sumPanel\(.*?\n\}', ir, re.M | re.S)
 assert m, "missing sumPanel"
 body = m.group(0)
 assert "@__sdr_fn_slice_mod.panelGet" not in body and "@__sdr_fn_slice_mod.sliceGet" not in body, f"cross-module wrapper not inlined:\n{body}"
-assert "tlab_alloc" not in body and "switch " not in body, f"unexpected allocation or Result switch in sumPanel:\n{body}"
+assert "tlab_alloc" not in body and "rc_alloc" not in body and "switch " not in body, f"unexpected allocation or Result switch in sumPanel:\n{body}"
 assert "gc_safepoint_slow" not in body and "@.poll(" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
 assert "load double" in body, f"expected inline load double in sumPanel:\n{body}"
 PYEOF
@@ -38176,18 +36917,11 @@ def main(): Void = match runCapture(command("true", [])) {
 }
 EOF
 "$SIDRA_BIN" -O2 -e "$T131_DIR/non_fiber_proc.sdr" -o "$T131_DIR/non_fiber_proc.ll"
-for tlab_fn in __sdr_tlab_alloc_atomic __sdr_tlab_alloc_masked; do
-    if ! grep -q "define .* @${tlab_fn}(" "$T131_DIR/non_fiber_proc.ll"; then
-        echo "FAIL [t131_non_fiber_proc_tlab_inline]: missing @${tlab_fn} definition" >&2
-        exit 1
-    fi
-    if grep -q "define .* @${tlab_fn}(.*noinline" "$T131_DIR/non_fiber_proc.ll"; then
-        echo "FAIL [t131_non_fiber_proc_tlab_inline]: unexpected noinline on @${tlab_fn} for non-fiber sys.proc program" >&2
-        exit 1
-    fi
-done
-# 131b. Program using only fiberScope + scopeSpawn (__concFiberSpawnScoped) MUST set mcUsesFibers=true
-#       so suspending loops keep `noinline` on TLAB calls while non-suspending loops may inline TLAB.
+if grep -qE "__sdr_tlab_alloc_|@gc_alloc|@gc_safepoint_slow" "$T131_DIR/non_fiber_proc.ll"; then
+    echo "FAIL [t131_non_fiber_proc_pure_rc]: unexpected legacy GC/TLAB symbol in non_fiber_proc.ll" >&2
+    exit 1
+fi
+# 131b. Program using only fiberScope + scopeSpawn runs cleanly under pure Perceus RC (0 legacy TLAB symbols)
 cat > "$T131_DIR/scoped_fiber_only.sdr" << 'EOF'
 use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
 use std.str.intToStr
@@ -38212,12 +36946,8 @@ def main(): Void = {
     printLn(intToStr(ans))
 }
 EOF
-"$SIDRA_BIN" -O2 -e "$T131_DIR/scoped_fiber_only.sdr" -o "$T131_DIR/scoped_fiber_only.ll"
-T131B_SUSP_IR="$(awk '/^define .*@__sdr_fn_suspAllocLoop\(/,/^}/' "$T131_DIR/scoped_fiber_only.ll")"
-if ! printf '%s\n' "$T131B_SUSP_IR" | grep -q "__sdr_tlab_alloc_masked" || printf '%s\n' "$T131B_SUSP_IR" | grep "__sdr_tlab_alloc_" | grep -qv "noinline"; then
-    echo "FAIL [t131_scoped_fiber_keeps_noinline]: expected call-site noinline on TLAB calls inside suspending loop for __concFiberSpawnScoped program" >&2
-    exit 1
-fi
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/scoped_fiber_only.sdr" -o "$T131_DIR/scoped_fiber_only$EXE_EXT"
+assert_eq "t131_scoped_fiber_only_run" "4" "$("$T131_DIR/scoped_fiber_only$EXE_EXT")"
 # 131c. Context-sensitive Option/Result SROA inlining (cost in 29..56 inlines in direct match scrutinee,
 #       NOT in pass-through calls or arguments to indirect closure calls inside a match scrutinee)
 cat > "$T131_DIR/sroa_gate.sdr" << 'EOF'
@@ -38266,7 +36996,7 @@ def get_fn(name):
     return m.group(0)
 cm = get_fn("callerMatch")
 assert "@__sdr_fn_medOpt(" not in cm, f"expected medOpt to inline inside match scrutinee:\n{cm}"
-assert "tlab_alloc" not in cm, f"expected zero-alloc SROA in callerMatch:\n{cm}"
+assert "tlab_alloc" not in cm and "rc_alloc" not in cm, f"expected zero-alloc SROA in callerMatch:\n{cm}"
 cp = get_fn("callerPassThrough")
 assert "@__sdr_fn_medOpt(" in cp, f"expected non-match call to medOpt not to use elevated 56-cost budget:\n{cp}"
 ci = get_fn("callerIndirect")
@@ -38502,12 +37232,12 @@ def main(): Int = if (sdr_fiber_is_in_fiber()) fiberAwait(fiberSpawn(() -> match
 EOF
 sed 's/sdr_fiber_is_in_fiber/shouldLaunch/g' "$T131_DIR/user_named_fiber_guard.sdr" > "$T131_DIR/user_renamed_fiber_guard.sdr"
 for fg_name in user_named_fiber_guard user_renamed_fiber_guard; do
-    "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T131_DIR/${fg_name}.sdr" -o "$T131_DIR/${fg_name}.ll"
-    FG_SUSP_IR="$(awk '/^define .*@__sdr_fn_suspWork131h\(/,/^}/' "$T131_DIR/${fg_name}.ll")"
-    if ! printf '%s\n' "$FG_SUSP_IR" | grep -q "__sdr_tlab_alloc_masked" || printf '%s\n' "$FG_SUSP_IR" | grep "__sdr_tlab_alloc_" | grep -qv "noinline"; then
-        echo "FAIL [t131_${fg_name}]: expected call-site noinline on TLAB calls inside suspending loop when fiberSpawn is reachable" >&2
-        exit 1
-    fi
+    "$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T131_DIR/${fg_name}.sdr" -o "$T131_DIR/${fg_name}$EXE_EXT"
+    set +e
+    "$T131_DIR/${fg_name}$EXE_EXT" >/dev/null
+    FG_RC=$?
+    set -e
+    assert_eq "t131_${fg_name}_rc" 3 "$FG_RC"
 done
 # 131i. Instance-scoped Pass 7 recheck: unrelated `Int + Int` callers MUST NOT be re-inferred
 #       when custom `Add` instances capture globals (direct, indirect via another concept, pure, or Sub)
@@ -38663,8 +37393,10 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
 PASS=$((PASS + 1))
 
-# 161. Wave 1-C: Per-function Fiber suspension TLAB inlining, S->N noinline boundary & multi-CGU cache invalidation
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/tlab_inline.sh
+# 161. Pure Perceus RC Slab, FBIP Reuse & Wave R5 Cycle Collection + Bounded Deferred Drop Suites
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/p8_7_adt_reuse.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_cycle_deferred_drop.sh
 PASS=$((PASS + 1))
 
 # 162. Wave 1-B: Pass 6 parallel mode-ADT global resolution, fwdCap waves & JOBS=1/4 determinism

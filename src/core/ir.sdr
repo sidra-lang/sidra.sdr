@@ -27,6 +27,7 @@ use infer.{
 use infer.unify.{InferCtx, insertSortedEffEntry}
 use diag.{diagGetFile, diagSpanLineCol}
 use sym.{SymTable, SymId, symLookupOrInvalid, symIdIsValid}
+use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt}
 
 pub data ClosureSpec {
     ClosureSpec { clsEntry: String, clsFvs: List String, clsLocalAlloc: Bool },
@@ -76,6 +77,10 @@ pub data Term {
     TmMatch(TaggedTerm, List CoreArm),
     TmMakeData(String, Int, List TaggedTerm, List Type, List Type),
     TmGetTag(TaggedTerm),
+    TmRcDup(TaggedTerm, RcMode),
+    TmRcDrop(TaggedTerm, RcMode),
+    TmRcReset(String, TaggedTerm, Int, RcMode, List Int, TaggedTerm),
+    TmRcReuse(String, String, Int, List TaggedTerm, List Type, List Type, List Int),
 }
 
 pub data FunDef {
@@ -133,7 +138,6 @@ pub data RegionVariantLayout {
 pub data ScopeRegion {
     srFamily: Type,
     srBindings: List String,
-    srScanned: Bool,
     srLayouts: List RegionVariantLayout,
 }
 
@@ -735,6 +739,10 @@ instance Plate TaggedTerm {
                 (match a.caGuard { Some(g) -> f(g), None -> false }) || f(a.caBody)
             ),
         TmMakeData(_, _, fs, _, _) -> any(fs, f),
+        TmRcDup(e, _) -> f(e),
+        TmRcDrop(e, _) -> f(e),
+        TmRcReset(_, s, _, _, _, b) -> f(s) || f(b),
+        TmRcReuse(_, _, _, fs, _, _, _) -> any(fs, f),
         _ -> false,
     }
     def eachChild(tm, f) = match tm.tnode {
@@ -759,6 +767,10 @@ instance Plate TaggedTerm {
             })
         },
         TmMakeData(_, _, fs, _, _) -> forEach(fs, f),
+        TmRcDup(e, _) -> f(e),
+        TmRcDrop(e, _) -> f(e),
+        TmRcReset(_, s, _, _, _, b) -> { f(s); f(b) },
+        TmRcReuse(_, _, _, fs, _, _, _) -> forEach(fs, f),
         _ -> (),
     }
     def mapChildren(tm, f) = {
@@ -786,6 +798,10 @@ instance Plate TaggedTerm {
                 CoreArm { caPat: a.caPat, caGuard: mapOption(a.caGuard, f), caBody: f(a.caBody) }
             )),
             TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, listMap(fs, f), ftys, targs),
+            TmRcDup(e, m) -> TmRcDup(f(e), m),
+            TmRcDrop(e, m) -> TmRcDrop(f(e), m),
+            TmRcReset(tok, s, tag, m, kept, b) -> TmRcReset(tok, f(s), tag, m, kept, f(b)),
+            TmRcReuse(tok, tn, tg, fs, ftys, targs, skip) -> TmRcReuse(tok, tn, tg, listMap(fs, f), ftys, targs, skip),
             _ -> tm.tnode,
         };
         TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
@@ -826,6 +842,7 @@ pub def mapTermChildrenScoped(
                 caBody: f(a.caBody, sh2),
             }
         })),
+        TmRcReset(tok, s, tag, m, kept, b) -> TmRcReset(tok, f(s, shadowed), tag, m, kept, f(b, Cons(tok, shadowed))),
         _ -> (mapChildren(tm, c -> f(c, shadowed))).tnode,
     };
     TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
@@ -854,6 +871,7 @@ pub def anyTermChildScoped(
             let sh2 = patBoundNames(a.caPat, shadowed);
             (match a.caGuard { Some(g) -> f(g, sh2), None -> false }) || f(a.caBody, sh2)
         }),
+    TmRcReset(tok, s, _, _, _, b) -> f(s, shadowed) || f(b, Cons(tok, shadowed)),
     _ -> anyChild(tm, c -> f(c, shadowed)),
 }
 
@@ -894,6 +912,7 @@ pub def anyTailTermWith(tm: TaggedTerm, throughMakeCls: Bool, pred: TaggedTerm -
     TmMatch(_, arms) -> any(arms, (a: CoreArm) -> anyTailTermWith(a.caBody, throughMakeCls, pred)),
     TmBin(OpAnd, _, r) -> anyTailTermWith(r, throughMakeCls, pred),
     TmBin(OpOr, _, r) -> anyTailTermWith(r, throughMakeCls, pred),
+    TmRcReset(_, _, _, _, _, b) -> anyTailTermWith(b, throughMakeCls, pred),
     _ -> pred(tm),
 }
 
@@ -1059,6 +1078,12 @@ pub def termMentionsFreeVar(tm: TaggedTerm, target: String): Bool = match tm.tno
                 || termMentionsFreeVar(a.caBody, target))
         ),
     TmMakeData(_, _, fs, _, _) -> any(fs, f -> termMentionsFreeVar(f, target)),
+    TmRcDup(e, _) -> termMentionsFreeVar(e, target),
+    TmRcDrop(e, _) -> termMentionsFreeVar(e, target),
+    TmRcReset(tok, s, _, _, _, b) ->
+        termMentionsFreeVar(s, target) || (tok != target && termMentionsFreeVar(b, target)),
+    TmRcReuse(tok, _, _, fs, _, _, _) ->
+        tok == target || any(fs, f -> termMentionsFreeVar(f, target)),
 }
 
 pub def termHasJumpTo(tm: TaggedTerm, target: String): Bool = match tm.tnode {
@@ -1139,6 +1164,18 @@ def collectTermFreeVarsRec(tm: TaggedTerm, out: Map String Bool, shadowed: Map S
             })
         },
         TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> collectTermFreeVarsRec(f, out, shadowed)),
+        TmRcDup(e, _) -> collectTermFreeVarsRec(e, out, shadowed),
+        TmRcDrop(e, _) -> collectTermFreeVarsRec(e, out, shadowed),
+        TmRcReset(tok, s, _, _, _, b) -> {
+            collectTermFreeVarsRec(s, out, shadowed);
+            pushShadow(tok);
+            collectTermFreeVarsRec(b, out, shadowed);
+            popShadow(tok)
+        },
+        TmRcReuse(tok, _, _, fs, _, _, _) -> {
+            record(tok);
+            forEach(fs, f -> collectTermFreeVarsRec(f, out, shadowed))
+        },
     }
 }
 
@@ -1174,6 +1211,10 @@ def coreTermMayHaveSideEffectsRec(
 ): Bool = match tm.tnode {
     TmWhile(_, _) -> true,
     TmJump(_, _) -> true,
+    TmRcDup(_, _) -> true,
+    TmRcDrop(_, _) -> true,
+    TmRcReset(_, _, _, _, _, _) -> true,
+    TmRcReuse(_, _, _, _, _, _, _) -> true,
     TmJoin(js, body) ->
         js.jsIsRec
         || coreTermMayHaveSideEffectsRec(js.jsBody, fns, externs, memo, visiting)

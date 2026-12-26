@@ -22,7 +22,7 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listMap}
-use std.control.{forEach, foldl, any}
+use std.control.{forEach, foldl, any, all}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
@@ -30,7 +30,7 @@ use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     tyEffEmpty, isEffEmptyType,
     ScmMono, schemeBody, sortUniqueStrings, typesEqual, forEachZip, patBoundNames, listContainsStr, anyChild,
-    LitStr, BinOp, OpAdd, OpEq, OpNe, OpAnd, OpOr,
+    LitStr, LitUnit, BinOp, OpAdd, OpEq, OpNe, OpAnd, OpOr,
     VarDecl, Pattern, PatVar, PatWild, PatCtor
 }
 use infer.{VariantInfo, AdtInfo}
@@ -40,6 +40,7 @@ use core.ir.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     FunDef, GlobalValDef, KCtx,
     typeHeadName, extractTypeArgs, mapJoinContract
 }
@@ -63,6 +64,7 @@ use core.effects.plan.{EffPlanOut, planAndSpecializeEffects, emptyEffPlanReport,
 use core.effects.fiber.{
     typeMentionsResume, computeL3FnReachability, scrutMayReachL3, lowerHandleL3Eff
 }
+use core.rc.kernel.{rcAbortPidDropOnly, rcDeferShouldRunCleanup}
 use core.effects.cps.runtime.{
     EffLowerMode, ModeDirectOnly, ModeCpsCapable, EffResult, ErDirect, ErCps,
     mkCpsDoneTm, mkCpsAbortTm, mkCpsMoreTm, ensureCpsRuntime, mkCpsNextPidTm, mkCpsDrainTm,
@@ -331,7 +333,33 @@ def wrapDeferAbortLeaves(tm: TaggedTerm, wrap: TaggedTerm -> TaggedTerm): Tagged
     _ -> wrap(tm),
 }
 
-def lowerDeferWithJumpsUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String): EffResult =
+def wrapDeferSkipDropOnly(
+    ep: EffPassCtx,
+    sp: Span,
+    resTy: Type,
+    rn: String,
+    isInternalCleanup: Bool,
+    runCleanTm: TaggedTerm
+): TaggedTerm =
+    if (rcDeferShouldRunCleanup(true, rcAbortPidDropOnly(), isInternalCleanup)) runCleanTm
+    else {
+        let pidNm = "$eff$duwp$" + intToStr(epNextId(ep));
+        let skipNm = "$eff$duws$" + intToStr(epNextId(ep));
+        let boolTy = TyCon("Bool");
+        let intTy = TyCon("Int");
+        let skipMatch = mkTm(sp, boolTy, TmMatch(mkVarTm(sp, resTy, rn), [
+            CoreArm {
+                caPat: PatCtor("$EffAbort", [PatVar(pidNm, sp)]),
+                caGuard: None,
+                caBody: mkTm(sp, boolTy, TmBin(OpEq, mkVarTm(sp, intTy, pidNm), mkIntTm(sp, rcAbortPidDropOnly()))),
+            },
+            CoreArm { caPat: PatWild, caGuard: None, caBody: mkBoolTm(sp, false) },
+        ]));
+        mkLet(sp, skipNm, boolTy, skipMatch,
+            mkTm(sp, resTy, TmIf(mkVarTm(sp, boolTy, skipNm), mkVarTm(sp, resTy, rn), runCleanTm)))
+    }
+
+def lowerDeferWithJumpsUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String, isInternalCleanup: Bool): EffResult =
     match (bRes, cRes) {
         // Pure body with jumps: `lower.sdr` already wired `cleanup` onto `$def_norm` and `$def_j`.
         (ErDirect(nBody, false), ErDirect(_, false)) -> ErDirect(nBody, false),
@@ -341,21 +369,22 @@ def lowerDeferWithJumpsUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: 
             let resTy = mkEffResTy(erasedTy);
             let runCleanOnExit = (leaf: TaggedTerm) -> {
                 let rn = "$eff$dr$" + intToStr(epNextId(ep));
-                let afterTm =
+                let afterTm0 =
                     if (!cleanW) mkTm(sp, resTy, TmBlock([nClean, mkVarTm(sp, resTy, rn)]))
                     else {
                         let pidNm = "$eff$dpid$" + intToStr(epNextId(ep));
                         mkEffMatchRes(sp, resTy, nClean, PatWild, mkVarTm(sp, resTy, rn),
                             pidNm, mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy))
                     };
+                let afterTm = wrapDeferSkipDropOnly(ep, sp, resTy, rn, isInternalCleanup, afterTm0);
                 mkLet(sp, rn, resTy, leaf, afterTm)
             };
             ErDirect(wrapDeferAbortLeaves(nBody, runCleanOnExit), true)
         },
-        _ -> lowerDeferUnified(ep, sp, bRes, cRes, erasedTy, inScopeLocals),
+        _ -> lowerDeferUnified(ep, sp, bRes, cRes, erasedTy, inScopeLocals, isInternalCleanup),
     }
 
-def lowerDeferUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String): EffResult =
+def lowerDeferUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult, erasedTy: Type, inScopeLocals: List String, isInternalCleanup: Bool): EffResult =
     match (bRes, cRes) {
         (ErDirect(nBody, false), ErDirect(nClean, false)) ->
             if (typesEqual(erasedTy, TyVoid)) ErDirect(mkTm(sp, TyVoid, TmBlock([nBody, nClean])), false)
@@ -366,15 +395,20 @@ def lowerDeferUnified(ep: EffPassCtx, sp: Span, bRes: EffResult, cRes: EffResult
         (ErDirect(nBody, true), ErDirect(nClean, false)) -> {
             let resTy = mkEffResTy(erasedTy);
             let rn = "$eff$dr$" + intToStr(epNextId(ep));
-            ErDirect(mkLet(sp, rn, resTy, nBody, mkTm(sp, resTy, TmBlock([nClean, mkVarTm(sp, resTy, rn)]))), true)
+            let afterTm = wrapDeferSkipDropOnly(ep, sp, resTy, rn, isInternalCleanup,
+                mkTm(sp, resTy, TmBlock([nClean, mkVarTm(sp, resTy, rn)])));
+            ErDirect(mkLet(sp, rn, resTy, nBody, afterTm), true)
         },
         (ErDirect(nBody, bodyW), ErDirect(nClean, true)) -> {
             let resTy = mkEffResTy(erasedTy);
             let rn = "$eff$dr$" + intToStr(epNextId(ep));
             let bTy = if (bodyW) resTy else erasedTy;
             let pidNm = "$eff$dpid$" + intToStr(epNextId(ep));
-            let afterTm = mkEffMatchRes(sp, resTy, nClean, PatWild, ensureWrapped(ep, mkVarTm(sp, bTy, rn), bodyW, erasedTy),
+            let afterTm0 = mkEffMatchRes(sp, resTy, nClean, PatWild, ensureWrapped(ep, mkVarTm(sp, bTy, rn), bodyW, erasedTy),
                 pidNm, mkEffAbortTm(ep, sp, mkVarTm(sp, TyCon("Int"), pidNm), erasedTy));
+            let afterTm =
+                if (bodyW) wrapDeferSkipDropOnly(ep, sp, resTy, rn, isInternalCleanup, afterTm0)
+                else afterTm0;
             ErDirect(mkLet(sp, rn, bTy, nBody, afterTm), true)
         },
         _ -> ErCps(kTm -> withKVar(ep, sp, kTm, erasedTy, kVar -> {
@@ -784,6 +818,13 @@ def termHasStackCleanup(n: TaggedTerm): Bool = match n.tnode {
     _ -> anyChild(n, termHasStackCleanup),
 }
 
+def termIsInternalResourceCleanup(n: TaggedTerm): Bool = match n.tnode {
+    TmApplyDir(cvd, _) if (cvd.vname == "$gs$stackRestore" || cvd.vname == "$gs$stackEndConst" || cvd.vname == "$gs$foreignPtrTouch") -> true,
+    TmBlock(es) -> all(es, termIsInternalResourceCleanup),
+    TmLit(LitUnit) -> true,
+    _ -> false,
+}
+
 def transformTerm(
     ep: EffPassCtx,
     env: EffEnv,
@@ -994,6 +1035,14 @@ def transformTerm(
         TmGetTag(s) ->
             bindEffSingle(ep, sp, transformTerm(ep, env, s, None, inScopeLocals), eraseEffType(ep, schemeBody(s.tscm)), erasedTy, inScopeLocals, (sVal, _) ->
                 ErDirect(mkTm(sp, erasedTy, TmGetTag(sVal)), false)),
+        TmRcDup(e, m) ->
+            bindEffSingle(ep, sp, transformTerm(ep, env, e, None, inScopeLocals), eraseEffType(ep, schemeBody(e.tscm)), erasedTy, inScopeLocals, (eVal, _) ->
+                ErDirect(mkTm(sp, erasedTy, TmRcDup(eVal, m)), false)),
+        TmRcDrop(e, m) ->
+            bindEffSingle(ep, sp, transformTerm(ep, env, e, None, inScopeLocals), eraseEffType(ep, schemeBody(e.tscm)), erasedTy, inScopeLocals, (eVal, _) ->
+                ErDirect(mkTm(sp, erasedTy, TmRcDrop(eVal, m)), false)),
+        TmRcReset(_, _, _, _, _, _) -> ErDirect(tm, false),
+        TmRcReuse(_, _, _, _, _, _, _) -> ErDirect(tm, false),
         TmMatch(s, arms) ->
             bindEffSingle(ep, sp, transformTerm(ep, env, s, None, inScopeLocals), eraseEffType(ep, schemeBody(s.tscm)), erasedTy, inScopeLocals, (sVal, nextLocs) ->
                 lowerMatchUnified(ep, env, sp, sVal, arms, rawTy, erasedTy, nextLocs)),
@@ -1041,10 +1090,11 @@ def transformTerm(
                                     "defer-backed local stack/foreign resource cannot remain live across an L3 CPS effect operation"),
                             _ -> (),
                         };
+                        let isInternalClean = termIsInternalResourceCleanup(tCleanup);
                         if (termHasFreeJumpEff(tBody, Nil))
-                            lowerDeferWithJumpsUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
+                            lowerDeferWithJumpsUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals, isInternalClean)
                         else
-                            lowerDeferUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals)
+                            lowerDeferUnified(ep, sp, bodyRes, cleanRes, erasedTy, inScopeLocals, isInternalClean)
                     },
                     _ -> ErDirect(mkUnitTm(sp), false),
                 }
@@ -1461,6 +1511,7 @@ pub def lowerEffectsInCoreMode(
             if (!strStartsWith(anm, "$EffRec$")
                 && !strStartsWith(anm, "$EffResume$")
                 && !strStartsWith(anm, "$EffYield$")
+                && !strStartsWith(anm, "$EffLoop$")
                 && anm != "$EffRes"
                 && anm != "$EffSlot"
                 && anm != "$EffCpsStep") {

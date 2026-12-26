@@ -1,0 +1,356 @@
+// Unbounded inductive protocol proof for Perceus RC Reuse (FBIP), Drop Specialization,
+// Unchanged-Field Elision, L2 `$EffAbort` Token Release, MT Acquire Sync & TRMC x Reuse:
+//   sidra verify --protocol --induction --src-root src verify/rc_reuse_protocol.sdr
+//
+// Directly executes the production pure kernels in `src/core/rc/reuse_kernel.sdr`
+// and proves unboundedly via k-induction (with full action non-vacuity checking):
+//   1. Zero UAF & zero double-drop: kept RC child stays alive across both Unique
+//      (`RfaTransferUnique`) and Shared (`RfaDupShared`) paths; MT unique reuse (`rc == -1`)
+//      ALWAYS executes `Acquire` sync before overwriting payload and re-biases `rc -> +1`.
+//   2. Unused RC child dropped BEFORE slot overwrite/free on Unique hit -> 0 child leak.
+//   3. Strict size-class compatibility (`srcClass == dstClass < 31`) across same-ctor,
+//      cross-ctor, and cross-type reuse, with exact `meta`/`tag` update discipline (`Rhu*`).
+//   4. Linear/affine reuse token balance (`RtsNone -> RtsAvail -> RtsConsumed`) across
+//      reuse hit, reuse miss, non-reusing `$rc_free_tok`, L2 `$EffAbort` `$rc_free_tok`,
+//      and TRMC loop re-entry (`rcTrmcReuseSafe`) -> 0 leaked tokens & 0 double-reuse.
+//   5. Immortal (`0`, `INT32_MAX`, `INT32_MIN`) and buffered (`buffered == true`) objects
+//      NEVER hit in-place reuse.
+
+use core.rc.kernel.{RcStOnly, RcBiasedMt}
+use core.rc.reuse_kernel.{
+    ReuseCheckOutcome, ReuseHitSt, ReuseHitMt, ReuseMissShared, ReuseMissImmortal, ReuseMissBuffered,
+    ResetFieldAction, RfaTransferUnique, RfaDropUnusedUnique, RfaDupShared, RfaSkip,
+    ReuseHeaderUpdate, RhuNone, RhuTagOnly, RhuMetaOnly, RhuMetaAndTag,
+    ReuseTokState, RtsNone, RtsAvail, RtsConsumed, RtsError,
+    rcReusePayloadClass, rcReuseSizeClassCompatible, rcCanResetScrutinee,
+    rcShouldSpecializeDrop, rcCheckReuseFast, rcReuseOutcomeIsHit,
+    rcReuseNeedsAcquireSync, rcReusePostResetRc, rcResetFieldAction,
+    rcReuseFieldElideAllowed, rcReuseHeaderUpdate,
+    rcReuseTokenStep, rcReuseTokenExitOk, rcTrmcReuseSafe
+}
+
+data ReuseProtoState {
+    // Lifecycle phase: 0 = idle/initial, 1 = matching scrutinee, 2 = token live after reset, 3 = exited/finished
+    phase: Int,
+    // Source object properties (`srcRc` in signed int32 domain)
+    srcRc: Int,
+    srcBuffered: Bool,
+    srcIsStOnly: Bool,
+    srcBytes: Int,
+    // Live references to kept child (field 0) and unused child (field 1)
+    keptChildRc: Int,
+    unusedChildRc: Int,
+    scrutAlive: Bool,
+    // Token state & runtime hit/miss status
+    tokState: ReuseTokState,
+    tokNonNull: Bool,
+    tokClass: Int,
+    mtAcquireSynced: Bool,
+    // Destination / safety flags
+    liveSlots: Int,
+    noUaf: Bool,
+    noDoubleReuse: Bool,
+    noChildLeak: Bool,
+    noSlotLeak: Bool,
+    sizeClassOk: Bool,
+    metaSyncOk: Bool,
+}
+
+def protocolInit(): ReuseProtoState = ReuseProtoState {
+    phase: 0,
+    srcRc: 0,
+    srcBuffered: false,
+    srcIsStOnly: true,
+    srcBytes: 24,
+    keptChildRc: 0,
+    unusedChildRc: 0,
+    scrutAlive: false,
+    tokState: RtsNone,
+    tokNonNull: false,
+    tokClass: 2,
+    mtAcquireSynced: true,
+    liveSlots: 0,
+    noUaf: true,
+    noDoubleReuse: true,
+    noChildLeak: true,
+    noSlotLeak: true,
+    sizeClassOk: true,
+    metaSyncOk: true,
+}
+
+// 1. Birth a unique ST boxed ADT (`rc = 1`) holding 1 kept child and 1 unused child.
+def protocolStep_birthUniqueSt(s: ReuseProtoState): ReuseProtoState
+    requires s.phase == 0 && s.liveSlots == 0
+= ReuseProtoState {
+    phase: 1,
+    srcRc: 1,
+    srcBuffered: false,
+    srcIsStOnly: true,
+    srcBytes: 24,
+    keptChildRc: 1,
+    unusedChildRc: 1,
+    scrutAlive: true,
+    tokState: RtsNone,
+    tokNonNull: false,
+    tokClass: rcReusePayloadClass(24),
+    mtAcquireSynced: true,
+    liveSlots: 1,
+    noUaf: s.noUaf,
+    noDoubleReuse: s.noDoubleReuse,
+    noChildLeak: s.noChildLeak,
+    noSlotLeak: s.noSlotLeak,
+    sizeClassOk: s.sizeClassOk,
+    metaSyncOk: s.metaSyncOk,
+}
+
+// 2. Birth a unique MT boxed ADT (`rc = -1`, after peer thread released its ref).
+def protocolStep_birthUniqueMt(s: ReuseProtoState): ReuseProtoState
+    requires s.phase == 0 && s.liveSlots == 0
+= ReuseProtoState {
+    phase: 1,
+    srcRc: -1,
+    srcBuffered: false,
+    srcIsStOnly: false,
+    srcBytes: 24,
+    keptChildRc: 1,
+    unusedChildRc: 1,
+    scrutAlive: true,
+    tokState: RtsNone,
+    tokNonNull: false,
+    tokClass: rcReusePayloadClass(24),
+    mtAcquireSynced: false,
+    liveSlots: 1,
+    noUaf: s.noUaf,
+    noDoubleReuse: s.noDoubleReuse,
+    noChildLeak: s.noChildLeak,
+    noSlotLeak: s.noSlotLeak,
+    sizeClassOk: s.sizeClassOk,
+    metaSyncOk: s.metaSyncOk,
+}
+
+// 3. Birth a shared ST boxed ADT (`rc = 2`), an immortal ADT (`rc = 0`), or buffered ADT (`buffered = true`).
+def protocolStep_birthSharedOrImmortal(s: ReuseProtoState, rcVal: Int, isBuf: Bool): ReuseProtoState
+    requires s.phase == 0 && s.liveSlots == 0
+    requires (rcVal == 2 && !isBuf) || (rcVal == 0 && !isBuf) || (rcVal == 1 && isBuf)
+= ReuseProtoState {
+    phase: 1,
+    srcRc: rcVal,
+    srcBuffered: isBuf,
+    srcIsStOnly: true,
+    srcBytes: 24,
+    keptChildRc: 1,
+    unusedChildRc: 1,
+    scrutAlive: true,
+    tokState: RtsNone,
+    tokNonNull: false,
+    tokClass: rcReusePayloadClass(24),
+    mtAcquireSynced: true,
+    liveSlots: if (rcVal == 0) 0 else 1,
+    noUaf: s.noUaf,
+    noDoubleReuse: s.noDoubleReuse,
+    noChildLeak: s.noChildLeak,
+    noSlotLeak: s.noSlotLeak,
+    sizeClassOk: s.sizeClassOk,
+    metaSyncOk: s.metaSyncOk,
+}
+
+// 4. Execute `TmRcReset` on scrutinee (runs `rcCanResetScrutinee`, `rcCheckReuseFast`,
+//    MT `Acquire` sync when `rcReuseNeedsAcquireSync`, and `rcResetFieldAction` Drop Specialization).
+def protocolStep_resetScrutinee(s: ReuseProtoState): ReuseProtoState
+    requires s.phase == 1 && s.scrutAlive
+    requires rcCanResetScrutinee(if (s.srcIsStOnly) RcStOnly else RcBiasedMt, true, false, false, false, false)
+    requires rcShouldSpecializeDrop(true, true, false)
+= {
+    let outcome = rcCheckReuseFast(s.srcRc, s.srcBuffered, s.srcIsStOnly);
+    let isHit = rcReuseOutcomeIsHit(outcome);
+    let needAcq = rcReuseNeedsAcquireSync(outcome);
+    let keptAct = rcResetFieldAction(true, true, isHit);
+    let unusedAct = rcResetFieldAction(true, false, isHit);
+    let nextTok = rcReuseTokenStep(s.tokState, true, false, false);
+    // Unique hit transfers kept child (0 dup) and drops unused child immediately (1 -> 0).
+    // Shared/Immortal/Buffered miss dups kept child (1 -> 2) and leaves unused child with scrut (1).
+    let nextKeptRc =
+        if (keptAct == RfaTransferUnique) s.keptChildRc
+        else if (keptAct == RfaDupShared) s.keptChildRc + 1
+        else s.keptChildRc;
+    let nextUnusedRc =
+        if (unusedAct == RfaDropUnusedUnique) s.unusedChildRc - 1
+        else s.unusedChildRc;
+    let nextSrcRc =
+        if (isHit) rcReusePostResetRc(outcome)
+        else if (s.srcRc == 2) 1
+        else s.srcRc;
+    let acqOk = !needAcq || (outcome == ReuseHitMt);
+    let immortalNeverReused = !(s.srcRc == 0 || s.srcBuffered) || !isHit;
+    ReuseProtoState {
+        phase: 2,
+        srcRc: nextSrcRc,
+        srcBuffered: false,
+        srcIsStOnly: true,
+        srcBytes: s.srcBytes,
+        keptChildRc: nextKeptRc,
+        unusedChildRc: nextUnusedRc,
+        scrutAlive: !isHit && s.srcRc != 1,
+        tokState: nextTok,
+        tokNonNull: isHit,
+        tokClass: s.tokClass,
+        mtAcquireSynced: acqOk,
+        liveSlots: s.liveSlots,
+        noUaf: s.noUaf && nextKeptRc >= 1 && acqOk && immortalNeverReused,
+        noDoubleReuse: s.noDoubleReuse && nextTok == RtsAvail,
+        noChildLeak: s.noChildLeak && (!isHit || nextUnusedRc == 0),
+        noSlotLeak: s.noSlotLeak,
+        sizeClassOk: s.sizeClassOk,
+        metaSyncOk: s.metaSyncOk,
+    }
+}
+
+// 5. Consume token via `TmRcReuse` (covers same-ctor with unchanged-field elision,
+//    cross-ctor tag update, and cross-type same-`size_class` meta32 update).
+def protocolStep_reuseConstruct(
+    s: ReuseProtoState,
+    dstBytes: Int,
+    sameType: Bool,
+    sameTag: Bool,
+    dstHasTag: Bool
+): ReuseProtoState
+    requires s.phase == 2 && s.tokState == RtsAvail
+    requires dstBytes >= 0 && dstBytes <= 4088
+    requires sameTag ==> sameType
+    requires rcReuseSizeClassCompatible(s.srcBytes, dstBytes, true, true, false, false, false, false)
+= {
+    let nextTok = rcReuseTokenStep(s.tokState, false, true, false);
+    let hdrUpd = rcReuseHeaderUpdate(sameType, sameTag, dstHasTag);
+    let elideOk = rcReuseFieldElideAllowed(sameType, sameTag, true, true, false);
+    let dstCls = rcReusePayloadClass(dstBytes);
+    // On hit: reuse existing slot in-place (0 new allocs); on miss: allocate fresh slot (+1).
+    let nextSlots = if (s.tokNonNull) s.liveSlots else s.liveSlots + 1;
+    let metaWrittenOrSame = sameType || hdrUpd == RhuMetaOnly || hdrUpd == RhuMetaAndTag;
+    let tagWrittenOrSame = sameTag || !dstHasTag || hdrUpd == RhuTagOnly || hdrUpd == RhuMetaAndTag;
+    let elideSound = !elideOk || (sameType && sameTag);
+    ReuseProtoState {
+        phase: 3,
+        srcRc: 1,
+        srcBuffered: false,
+        srcIsStOnly: true,
+        srcBytes: dstBytes,
+        keptChildRc: s.keptChildRc,
+        unusedChildRc: s.unusedChildRc,
+        scrutAlive: s.scrutAlive,
+        tokState: nextTok,
+        tokNonNull: false,
+        tokClass: dstCls,
+        mtAcquireSynced: s.mtAcquireSynced,
+        liveSlots: nextSlots,
+        noUaf: s.noUaf && s.mtAcquireSynced && s.keptChildRc >= 1 && elideSound,
+        noDoubleReuse: s.noDoubleReuse && nextTok == RtsConsumed,
+        noChildLeak: s.noChildLeak && (!s.tokNonNull || s.unusedChildRc == 0),
+        noSlotLeak: s.noSlotLeak && rcReuseTokenExitOk(nextTok),
+        sizeClassOk: s.sizeClassOk && dstCls == s.tokClass && dstCls < 31,
+        metaSyncOk: s.metaSyncOk && metaWrittenOrSame && tagWrittenOrSame,
+    }
+}
+
+// 6. FBIP Modulo Cons TRMC step: consumes token in-place and immediately loops to next unique node!
+def protocolStep_trmcReuseLoopNext(s: ReuseProtoState): ReuseProtoState
+    requires s.phase == 2 && s.tokState == RtsAvail && s.tokNonNull
+    requires rcTrmcReuseSafe(true, true, true, true, false, false)
+    requires rcReuseSizeClassCompatible(s.srcBytes, 24, true, true, false, false, false, false)
+= {
+    let nextTok = rcReuseTokenStep(s.tokState, false, true, false);
+    let elideHole = rcReuseFieldElideAllowed(true, true, true, true, true);
+    // Hole field MUST NEVER be elided in TRMC (`!elideHole`).
+    // After consuming `tok`, next TRMC iteration enters `phase = 1` on the next unique node
+    // with `tokState == RtsConsumed` (ready for `tokOnReset` -> `RtsAvail`).
+    ReuseProtoState {
+        phase: 1,
+        srcRc: 1,
+        srcBuffered: false,
+        srcIsStOnly: true,
+        srcBytes: 24,
+        keptChildRc: 1,
+        unusedChildRc: 1,
+        scrutAlive: true,
+        tokState: nextTok,
+        tokNonNull: false,
+        tokClass: rcReusePayloadClass(24),
+        mtAcquireSynced: true,
+        liveSlots: s.liveSlots, // 0 heap allocations in TRMC x Reuse loop!
+        noUaf: s.noUaf && s.mtAcquireSynced && !elideHole,
+        noDoubleReuse: s.noDoubleReuse && nextTok == RtsConsumed,
+        noChildLeak: s.noChildLeak && s.unusedChildRc == 0,
+        noSlotLeak: s.noSlotLeak && rcReuseTokenExitOk(nextTok),
+        sizeClassOk: s.sizeClassOk && s.tokClass == rcReusePayloadClass(24),
+        metaSyncOk: s.metaSyncOk,
+    }
+}
+
+// 7. Non-reusing branch OR L2 `$EffAbort` path: frees unconsumed token via `$rc_free_tok`
+//    (frees raw slot only if `tokNonNull`; drops kept child because arm aborts/exits).
+def protocolStep_freeUnconsumedTokOrAbort(s: ReuseProtoState): ReuseProtoState
+    requires s.phase == 2 && s.tokState == RtsAvail
+= {
+    let nextTok = rcReuseTokenStep(s.tokState, false, false, true);
+    let nextSlots = if (s.tokNonNull) s.liveSlots - 1 else s.liveSlots;
+    let nextKeptRc = s.keptChildRc - 1;
+    ReuseProtoState {
+        phase: 3,
+        srcRc: 0,
+        srcBuffered: false,
+        srcIsStOnly: true,
+        srcBytes: s.srcBytes,
+        keptChildRc: nextKeptRc,
+        unusedChildRc: s.unusedChildRc,
+        scrutAlive: s.scrutAlive,
+        tokState: nextTok,
+        tokNonNull: false,
+        tokClass: s.tokClass,
+        mtAcquireSynced: s.mtAcquireSynced,
+        liveSlots: nextSlots,
+        noUaf: s.noUaf && nextKeptRc >= 0,
+        noDoubleReuse: s.noDoubleReuse && nextTok == RtsConsumed,
+        noChildLeak: s.noChildLeak && (!s.tokNonNull || (nextKeptRc == 0 && s.unusedChildRc == 0)),
+        noSlotLeak: s.noSlotLeak && rcReuseTokenExitOk(nextTok) && (!s.tokNonNull || nextSlots == 0),
+        sizeClassOk: s.sizeClassOk,
+        metaSyncOk: s.metaSyncOk,
+    }
+}
+
+def protocolInvariant(s: ReuseProtoState): Bool =
+    s.phase >= 0 && s.phase <= 3
+    && s.srcBytes >= 0 && s.srcBytes <= 4088
+    && s.tokClass == rcReusePayloadClass(s.srcBytes)
+    && s.tokClass >= 0 && s.tokClass < 31
+    && s.keptChildRc >= 0 && s.keptChildRc <= 2
+    && s.unusedChildRc >= 0 && s.unusedChildRc <= 1
+    && s.liveSlots >= 0 && s.liveSlots <= 2
+    && (s.phase == 2 ==> s.liveSlots <= 1)
+    && s.noUaf
+    && s.noDoubleReuse
+    && s.noChildLeak
+    && s.noSlotLeak
+    && s.sizeClassOk
+    && s.metaSyncOk
+    && s.tokState != RtsError
+    && (s.phase == 0 ==> (s.tokState == RtsNone && !s.tokNonNull && !s.scrutAlive && s.liveSlots == 0))
+    && (s.phase == 1 ==> (
+        s.scrutAlive && !s.tokNonNull
+        && (s.tokState == RtsNone || s.tokState == RtsConsumed)
+        && s.keptChildRc == 1 && s.unusedChildRc == 1
+        && (s.srcRc == 1 || s.srcRc == -1 || s.srcRc == 2 || s.srcRc == 0)
+        && (s.srcIsStOnly ==> s.srcRc >= 0)
+        && (s.srcRc == 0 ==> s.liveSlots == 0)
+        && (s.srcRc != 0 ==> s.liveSlots == 1)
+    ))
+    && (s.phase == 2 ==> (
+        s.tokState == RtsAvail
+        && s.mtAcquireSynced
+        && s.keptChildRc >= 1
+        && (s.tokNonNull ==> (s.unusedChildRc == 0 && s.liveSlots == 1 && s.keptChildRc == 1 && !s.scrutAlive))
+        && (!s.tokNonNull ==> (s.unusedChildRc == 1 && s.keptChildRc == 2))
+    ))
+    && (s.phase == 3 ==> (
+        s.tokState == RtsConsumed
+        && !s.tokNonNull
+        && rcReuseTokenExitOk(s.tokState)
+    ))

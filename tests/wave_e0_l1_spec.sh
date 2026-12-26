@@ -236,7 +236,8 @@ dh_fns = find_fns(r'@"?__sdr_fn_testDeepHot"?\(')
 assert dh_fns, "missing testDeepHot"
 dh = dh_fns[0]
 assert "alloca { ptr," not in dh, f"testDeepHot kept stack closure alloc:\n{dh}"
-assert "@__sdr_tlab_alloc_masked" not in dh, f"testDeepHot kept heap closure alloc:\n{dh}"
+# Allow only the single scalar State Cell Int (`rc_alloc_small(i64 0, i64 1)`); forbid any closure/boxed alloc
+assert not re.search(r'@rc_alloc\(|@rc_alloc_small\(i64 [1-9]|@rc_alloc_small\(i64 0, i64 (?!1\))', dh), f"testDeepHot kept heap closure alloc:\n{dh}"
 assert "layer1$effspec$" in dh, f"testDeepHot did not call specialized layer1$effspec$:\n{dh}"
 
 # 1c. `testInlineLoop` specializes inline closure loop with zero indirect calls and zero loop poll
@@ -604,7 +605,7 @@ fns = re.findall(r'^(define [^\n]*@"?__sdr_fn_hybridWorker\$effspec\$[^"\s(]*"?\
 assert fns, f"expected Wave E0 specialization hybridWorker$effspec$:\n{ir[:2000]}"
 fn = fns[0]
 assert "alloca { ptr," not in fn, f"hybridWorker$effspec$ stack-allocated surviving $ev$heap$ closure:\n{fn}"
-assert fn.count("@__sdr_tlab_alloc_masked") >= 2, f"hybridWorker$effspec$ must heap-allocate surviving $ev$heap$ closures:\n{fn}"
+assert fn.count("@rc_alloc_small") >= 2, f"hybridWorker$effspec$ must heap-allocate surviving $ev$heap$ closures:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
 assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_ev_heap$EXE_EXT")"
@@ -979,15 +980,20 @@ def check_zero_cls_and_ind(fn, label, allow_cell_alloc=False, check_no_effrec_pa
     assert "alloca { ptr," not in fn, f"{label} kept stack closure alloc:\n{fn}"
     # Reject storing any compiled function pointer into a heap/stack closure object
     assert not re.findall(r'store ptr @"?__sdr_fn_', fn), f"{label} stored closure fn pointer:\n{fn}"
-    tlab_allocs = re.findall(r'call ptr @__sdr_tlab_alloc[^\n]*', fn)
+    # Exclude dynamic noscan String concats (`@rc_alloc(dyn_len, i64 1)`), matching legacy GC's
+    # `@__sdr_tlab_alloc_small` filter (all closures, $EffRec$, boxed ADTs, and Cells use `@rc_alloc_small` or scanned allocs).
+    rc_allocs = [
+        a for a in re.findall(r'call ptr @rc_alloc(?:_small|_large)?\([^\n]*', fn)
+        if not re.search(r'@rc_alloc\([^,]+,\s*i64 1\)', a)
+    ]
     if allowed_tlab_sigs is not None:
-        for a in tlab_allocs:
+        for a in rc_allocs:
             assert any(sig in a for sig in allowed_tlab_sigs), f"{label} kept unexpected heap alloc: {a}"
     elif allow_cell_alloc:
-        for a in tlab_allocs:
-            assert "i64 16, i64 16777228, i64 8, i64 1" in a, f"{label} kept non-Cell heap alloc (expected only 1-ptr 16B Cell): {a}"
+        for a in rc_allocs:
+            assert "@rc_alloc_small(i64 0," in a, f"{label} kept non-Cell heap alloc (expected only class-0 16B Cell): {a}"
     else:
-        assert not tlab_allocs, f"{label} kept heap allocs: {tlab_allocs}"
+        assert not rc_allocs, f"{label} kept heap allocs: {rc_allocs}"
     ind = re.findall(r'call [^\n]*%[\w.]+\(', fn)
     assert not ind, f"{label} kept indirect calls: {ind}\n{fn}"
 
@@ -1000,7 +1006,7 @@ for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listF
     specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
     assert specs, f"expected Wave E0 specialization for {name}"
     allowed = (
-        ["i64 24, i64 50331668, i64 16, i64 3", "i64 40, i64 150994980, i64 32, i64 9"]
+        ["@rc_alloc_small(i64 1,", "@rc_alloc_small(i64 3,"]
         if name == "lintTerm18"
         else None
     )
@@ -1022,9 +1028,9 @@ assert "checkWritesCTerm$effspec$" in qw_fns[0], f"queryWrites did not call spec
 for name in ["checkWritesCTerm", r"anyCTermChild_CalleeWriteCheck\$spec\$[^\s\"(]+"]:
     specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
     assert specs, f"expected Wave E0 specialization for {name}"
-    # collectWrites appends Cons(cnm, @callees) (24B, 2-ptr list node mask) inside checkWritesCTerm$effspec$
+    # collectWrites appends Cons(cnm, @callees) (class 1 = 24B list node) inside checkWritesCTerm$effspec$
     allowed = (
-        ["i64 24, i64 50331668, i64 16, i64 3"]
+        ["@rc_alloc_small(i64 1,"]
         if name == "checkWritesCTerm"
         else None
     )
@@ -1115,7 +1121,7 @@ pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\
 assert len(pure_specs) == 1, f"expected 1 pure L1 control zPure$effspec$, found {len(pure_specs)}"
 fn = pure_specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"zPure$effspec$ kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_l2_budget_guard$EXE_EXT" "$TMP_DIR/e0_l2_budget_guard.sdr"
@@ -1139,7 +1145,7 @@ specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_recApply\$effspec\$[^"\s(]*"?\([
 assert len(specs) == 1, f"outer fn name containing eff_op_l3 must still specialize recApply, got {len(specs)}"
 fn = specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"recApply$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"recApply$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"recApply$effspec$ kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ns_marker$EXE_EXT" "$TMP_DIR/e0_ns_marker.sdr"
@@ -1202,7 +1208,7 @@ pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\
 assert len(pure_specs) == 1, f"expected 1 pure L1 control zPure$effspec$, found {len(pure_specs)}"
 fn = pure_specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"zPure$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"zPure$effspec$ kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_lifted$EXE_EXT" "$TMP_DIR/e0_r2_lifted.sdr"
@@ -1237,7 +1243,7 @@ specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_review\.inner\.closure\.eff_op_l
 assert len(specs) == 1, f"legal module path with eff_op_l31 must still specialize recApply, got {len(specs)}"
 fn = specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"module-marker recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"module-marker recApply$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"module-marker recApply$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"module-marker recApply$effspec$ kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --src-root "$TMP_DIR/r2mod" --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/r2mod_bin$EXE_EXT" "$TMP_DIR/r2mod/main.sdr"
@@ -1426,7 +1432,7 @@ pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\
 assert len(pure_specs) == 1, f"{probe}: expected 1 zPure$effspec$, found {len(pure_specs)}"
 fn = pure_specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"{probe}: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"{probe}: zPure$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"{probe}: zPure$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"{probe}: zPure$effspec$ kept indirect call:\n{fn}"
 PYEOF
     "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_${probe}$EXE_EXT" "$TMP_DIR/e0_r1_${probe}.sdr"
@@ -1441,7 +1447,7 @@ specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_bigPure\$effspec\$[^"\s(]*"?\([^
 assert len(specs) == 1, f"expected 1 bigPure$effspec$ for genuine >400-node pure L1 walker, got {len(specs)}"
 fn = specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"bigPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"bigPure$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"bigPure$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"bigPure$effspec$ kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r1_big_pure$EXE_EXT" "$TMP_DIR/e0_r1_big_pure.sdr"
@@ -1491,7 +1497,7 @@ l1_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_worker_ops\.recApply\$effspec
 assert len(l1_specs) == 1, f"parmerge: expected 1 worker_ops.recApply$effspec$, got {len(l1_specs)}"
 fn = l1_specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"parmerge: recApply$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"parmerge: recApply$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"parmerge: recApply$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"parmerge: recApply$effspec$ kept indirect call:\n{fn}"
 l3_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_worker_ops\.recFork\$effspec\$[^"\s(]*"?\(', ir, re.M)
 assert not l3_specs, f"parmerge: L3 recFork must NOT be specialized as direct L1: {l3_specs}"
@@ -1574,7 +1580,7 @@ pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\
 assert len(pure_specs) == 1, f"opaque: expected 1 zPure$effspec$, found {len(pure_specs)}"
 fn = pure_specs[0]
 assert "{ ptr, ptr }" not in fn.splitlines()[0], f"opaque: zPure$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
-assert "alloca { ptr," not in fn and "@__sdr_tlab_alloc" not in fn, f"opaque: zPure$effspec$ kept alloc:\n{fn}"
+assert "alloca { ptr," not in fn and "@rc_alloc" not in fn, f"opaque: zPure$effspec$ kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"opaque: zPure$effspec$ kept indirect call:\n{fn}"
 PYEOF
 (cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_opaque$EXE_EXT")

@@ -1,0 +1,479 @@
+// Pure Perceus RC Wave R3: Biased ST -> MT Monotonic Upgrade & Pure RC Concurrency Stress Suite
+//
+// Exercises under both ASan+UBSan and TSan:
+//   1. Deep 50,000-node linked list + shared diamond DAG upgraded via iterative O(1)-C-stack
+//      `rc_mark_mt` from inside a 128 KiB M:N Fiber stack across all 6 cross-thread publish
+//      boundaries (`Task`, `Fiber`, `Actor`, `Chan`, `MVar`, `parTabulate`, `gcPin`).
+//   2. Concurrent `mvarRead` x `mvarReadCancel` x `mvarTake` x `mvarPut` race stress on boxed
+//      `Send` ADT+String payloads (`c_rc_dup` under `m.mu`, `UbReadDropBox`, `UbTake` unique vs shared).
+//   3. Dynamically initialized global `Send` closure capturing heap `String`/ADT (`rc_mark_mt`
+//      before `rc_mark_shell_immortal`) + `.rodata` Immortal literals read concurrently across 4 threads.
+//   4. `SdrCancel` timeout drop-before-fire & concurrent parent-cancel vs child-drop reclamation
+//      (verifying 0 UAF on timer fire and `sdr_cancel_live_count() == 0` return to baseline).
+//   5. Layer 3 `withCancel` inside abandoned continuation (`$EffAbort(-2)` drop-only unwind)
+//      deterministically dropping `seg.cancel_tok` + `Bytes`/`String` locals with 0 leak.
+//   6. `!Send` (`Cell` / `MutArray` / `ForeignPtr` / boxed `!Send` ADT) static ST-only specialization
+//      inside a concurrent program (zero MT atomic slow-path calls in `stOnlyNonSendWork`).
+//   7. Bounded / zero-growth memory & external bytes verification via `rc_live_bytes()` and
+//      `rc_external_live_bytes()`.
+
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.list.{listLen}
+use std.bytes.{Bytes, bytesZeroed, bytesPushStr, bytesLen}
+use std.conc.{
+    Task, Fiber, spawn, await, par,
+    fiberSpawn, fiberAwait, fiberYield,
+    MVar, mvarNew, mvarEmpty, mvarPut, mvarTake, mvarRead, mvarReadCancel,
+    Chan, chanNew, chanUnbounded, chanSend, chanRecv, chanClose,
+    Actor, actorSpawn, actorSend, actorCall, actorStop,
+    CancelSource, CancelToken, WaitResult, Completed, Cancelled,
+    cancelSourceNew, cancelSourceWithTimeout, cancelChild, cancelToken,
+    cancel, cancelClose, isCancelled, withCancel,
+    atomicNew, atomicAdd, atomicLoad
+}
+use sys.time.{sleepMs, monotonicMs}
+use sys.gc.{pin, deref, unpin, raw, trim, heapLiveBytes, externalLiveBytes}
+use sys.ffi.{foreignAlloc, withForeign, writeI32Le}
+
+extern noalloc "sdr_cancel_live_count" def rtCancelLiveCount(): Int
+extern noalloc "rc_deref" def rtRcDerefRaw(h: Int): Option Ptr
+extern noalloc "rc_load_count" def rtRcLoadCountPtr(p: Ptr): Int32
+
+def assertTrue(cond: Bool, msg: String): Void =
+    if (!cond) panic("rc_mt_handoff_test FAIL: " + msg) else ()
+
+data DeepChain {
+    ChainEnd,
+    ChainNode(Int, String, DeepChain),
+}
+
+data DagNode {
+    DagLeaf(String),
+    DagFork(Int, DagNode, DagNode),
+}
+
+data BoxedPayload {
+    Payload(Int, String, DagNode),
+}
+
+data NonSendBox {
+    NsBox(Cell Int, Cell String, MutArray String),
+}
+
+// Dynamically initialized global Send closure capturing heap String + DagNode:
+// Wave R3 `rcGlobalNeedsMtBeforeImmortal` MUST run `rc_mark_mt` before `rc_mark_shell_immortal`
+// so worker threads never race on ST refcounts of captured children!
+def makeGlobalSendClosure(): Int ->[Send] String = {
+    let prefix = "glob-send-" + intToStr(42);
+    let dag = DagFork(7, DagLeaf(prefix + "-L"), DagLeaf(prefix + "-R"));
+    (n: Int) -> match dag {
+        DagFork(k, DagLeaf(l), DagLeaf(r)) -> prefix + ":" + l + ":" + r + ":" + intToStr(k + n),
+        _ -> "bad",
+    }
+}
+
+def gSendClosure: Int ->[Send] String = makeGlobalSendClosure()
+
+def buildDeepChain(n: Int): DeepChain = {
+    let acc = cell ChainEnd;
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let lbl = if (k % 1000 == 0) "node-" + intToStr(k) else "x";
+        acc <- ChainNode(k, lbl, @acc);
+        i <- k + 1
+    };
+    @acc
+}
+
+def sumDeepChain(c: DeepChain): Int = {
+    let cur = cell c;
+    let total = cell 0;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            ChainEnd -> done <- true,
+            ChainNode(v, s, next) -> {
+                total <- @total + v + strLen(s);
+                cur <- next
+            },
+        }
+    };
+    @total
+}
+
+def buildDiamondDag(depth: Int, tag: String): DagNode = {
+    let node = cell DagLeaf("leaf-" + tag);
+    let i = cell 0;
+    while (@i < depth) {
+        let cur = @node;
+        // Both branches point to the SAME node (exponential paths, linear DAG nodes!).
+        // O(1) already-MT pruning in `rc_mark_mt` makes upgrading this 22-level diamond O(22), not O(2^22)!
+        node <- DagFork(@i, cur, cur);
+        i <- @i + 1
+    };
+    @node
+}
+
+def dagLeftSpineDepth(d: DagNode): Int = match d {
+    DagLeaf(s) -> strLen(s),
+    DagFork(lvl, l, _) -> lvl + dagLeftSpineDepth(l),
+}
+
+// 1. Deep 50,000-node list + 22-level diamond DAG upgraded inside 128 KiB Fiber stack
+//    across all 6 cross-thread publish boundaries + `gcPin`.
+def testDeepIterativeMarkMtAndAllSixBoundaries(): Void = {
+    let f = fiberSpawn(() -> {
+        let chain = buildDeepChain(50000);
+        let dag = buildDiamondDag(22, "w3-dag");
+
+        // Boundary 1: TaskSpawn (upgrades 50k chain + 22-level diamond DAG on 128 KiB Fiber stack!)
+        let t1 = spawn(() -> sumDeepChain(chain) + dagLeftSpineDepth(dag));
+
+        // Boundary 2: FiberSpawn (idempotent re-publish of already-MT `dag`)
+        let f2 = fiberSpawn(() -> {
+            fiberYield();
+            dagLeftSpineDepth(dag)
+        });
+
+        // Boundary 3: ChanSend (publishes fresh ST `BoxedPayload` + re-publishes MT `dag`)
+        let ch: Chan BoxedPayload = chanNew(4);
+        let p1 = Payload(101, "chan-item-" + intToStr(1), buildDiamondDag(18, "ch"));
+        assertTrue(chanSend(ch, p1), "chanSend must succeed");
+        let tRecv = spawn(() -> match chanRecv(ch) {
+            Some(Payload(id, s, d)) -> id + strLen(s) + dagLeftSpineDepth(d),
+            None -> -1,
+        });
+
+        // Boundary 4: MVarNew + MVarPut
+        let mvInit: MVar BoxedPayload = mvarNew(Payload(202, "mvar-init-" + intToStr(2), dag));
+        let tMv = spawn(() -> {
+            let Payload(id, s, d) = mvarTake(mvInit);
+            mvarPut(mvInit, Payload(id + 1, s + "-echo", d));
+            id + strLen(s)
+        });
+
+        // Boundary 5: ActorSpawn + ActorSend + ActorCall
+        let act: Actor (Cell Int) = actorSpawn(() -> cell 0);
+        let msgStr = "actor-msg-" + intToStr(3);
+        actorSend(act, (st) -> st <- @st + strLen(msgStr) + dagLeftSpineDepth(dag));
+        let actRes = await(actorCall(act, (st) -> @st + strLen(msgStr)));
+        actorStop(act);
+
+        // Boundary 6a: parTabulate (closure captures fresh ST `baseTag` + already-MT `dag`)
+        let baseTag = "ptab-base-" + intToStr(9);
+        let tabArr = parTabulate(128, (idx: Int) -> baseTag + ":" + intToStr(idx + dagLeftSpineDepth(dag)));
+        assertTrue(immArrayLen(tabArr) == 128, "parTabulate len == 128");
+        assertTrue(strLen(immArrayGet(tabArr, 127)) > 10, "parTabulate element valid");
+
+        // Boundary 6b: gcPin / gcDeref / gcUnpin (pins fresh ST string, upgrades to MT)
+        let pinS = "pinned-w3-" + intToStr(77);
+        let h = pin(pinS);
+        let tPin = spawn(() -> {
+            let s = deref(h);
+            strLen(s)
+        });
+        assertTrue(await(tPin) == strLen(pinS), "gcPin cross-thread deref matches");
+        unpin(h);
+
+        let r1 = await(t1);
+        let r2 = fiberAwait(f2);
+        let r3 = await(tRecv);
+        let r4 = await(tMv);
+        let Payload(idEcho, sEcho, _) = mvarTake(mvInit);
+        chanClose(ch);
+        assertTrue(r1 > 1000000000, "deep 50k chain sum matches");
+        assertTrue(r2 == 231 + strLen("leaf-w3-dag"), "diamond DAG depth matches");
+        assertTrue(r3 > 100, "chan recv payload intact");
+        assertTrue(r4 > 200 && idEcho == 203 && sEcho == "mvar-init-2-echo", "mvar roundtrip intact");
+        assertTrue(actRes == strLen(msgStr) * 2 + r2, "actor send+call intact");
+        1
+    });
+    assertTrue(fiberAwait(f) == 1, "testDeepIterativeMarkMtAndAllSixBoundaries failed")
+}
+
+// 2. Concurrent `mvarRead` x `mvarReadCancel` x `mvarTake` x `mvarPut` race stress:
+//    directly hammers `c_rc_dup` under `m.mu`, `UbReadDropBox`, and `UbTake` unique vs shared paths!
+def testConcurrentMVarReadTakeRace(): Void = {
+    let mv: MVar BoxedPayload = mvarNew(Payload(0, "seed-0", DagLeaf("init")));
+    let stopFlag = atomicNew(0);
+    let cs = cancelSourceNew();
+    let tok = cancelToken(cs);
+
+    // 4 concurrent readers (2 OS tasks + 2 Fibers) reading continuously
+    let rTask1 = spawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (atomicLoad(stopFlag) == 0 && @i < 400) {
+            let Payload(id, s, d) = mvarRead(mv);
+            acc <- @acc + id + strLen(s) + dagLeftSpineDepth(d);
+            i <- @i + 1
+        };
+        @acc
+    });
+    let rTask2 = spawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (atomicLoad(stopFlag) == 0 && @i < 400) {
+            match mvarReadCancel(mv, tok) {
+                Completed(Payload(id, s, d)) -> acc <- @acc + id + strLen(s) + dagLeftSpineDepth(d),
+                Cancelled -> (),
+            };
+            i <- @i + 1
+        };
+        @acc
+    });
+    let rFib1 = fiberSpawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (atomicLoad(stopFlag) == 0 && @i < 400) {
+            let Payload(id, s, d) = mvarRead(mv);
+            acc <- @acc + id + strLen(s) + dagLeftSpineDepth(d);
+            if (@i % 16 == 0) fiberYield();
+            i <- @i + 1
+        };
+        @acc
+    });
+    let rFib2 = fiberSpawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (atomicLoad(stopFlag) == 0 && @i < 400) {
+            match mvarReadCancel(mv, tok) {
+                Completed(Payload(id, s, d)) -> acc <- @acc + id + strLen(s) + dagLeftSpineDepth(d),
+                Cancelled -> (),
+            };
+            if (@i % 16 == 0) fiberYield();
+            i <- @i + 1
+        };
+        @acc
+    });
+
+    // 2 concurrent swapper tasks continuously taking & putting fresh boxed payloads
+    let swapper = (base: Int) -> spawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (@i < 250) {
+            let k = @i;
+            let Payload(oldId, oldS, _) = mvarTake(mv);
+            acc <- @acc + oldId + strLen(oldS);
+            let nextS = "mv-" + intToStr(base + k);
+            mvarPut(mv, Payload(base + k + 1, nextS, DagLeaf("d-" + nextS)));
+            i <- k + 1
+        };
+        @acc
+    });
+    let sw1 = swapper(1000);
+    let sw2 = swapper(2000);
+
+    let s1 = await(sw1);
+    let s2 = await(sw2);
+    let _ = atomicAdd(stopFlag, 1);
+    let v1 = await(rTask1);
+    let v2 = await(rTask2);
+    let v3 = fiberAwait(rFib1);
+    let v4 = fiberAwait(rFib2);
+    cancelClose(cs);
+    let Payload(_, finalS, _) = mvarTake(mv);
+    assertTrue(s1 > 0 && s2 > 0 && v1 >= 0 && v2 >= 0 && v3 >= 0 && v4 >= 0 && strLen(finalS) > 0,
+        "concurrent mvarRead x mvarTake stress failed")
+}
+
+// 3. Global Send closure + `.rodata` Immortal literals concurrent calls
+def testGlobalSendClosureConcurrent(): Void = {
+    let literal = "rodata-immortal-literal";
+    let hLit = pin(literal);
+    match rtRcDerefRaw(raw(hLit)) {
+        Some(p) -> assertTrue(i32ToInt(rtRcLoadCountPtr(p)) == 0, "rodata literal must have rc == 0 (Immortal)"),
+        None -> assertTrue(false, "pin(literal) must resolve to valid payload ptr"),
+    };
+    unpin(hLit);
+    let worker = (wid: Int) -> spawn(() -> {
+        let acc = cell 0;
+        let i = cell 0;
+        while (@i < 200) {
+            let s = gSendClosure(wid * 1000 + @i);
+            acc <- @acc + strLen(s) + strLen(literal);
+            i <- @i + 1
+        };
+        @acc
+    });
+    let t0 = worker(0);
+    let t1 = worker(1);
+    let t2 = worker(2);
+    let t3 = worker(3);
+    let total = await(t0) + await(t1) + await(t2) + await(t3);
+    assertTrue(total > 20000, "global Send closure concurrent calls failed")
+}
+
+// 4. `SdrCancel` timeout drop-before-fire + concurrent parent cancel vs child drop reclamation
+def testCancelTimeoutAndTreeReclamation(): Void = {
+    let baseLive = rtCancelLiveCount();
+
+    // 4a. Arm 16 short timeouts and drop all Sidra handles BEFORE they fire!
+    // Timer nodes hold MT RC refs on `SdrCancel`; when timers fire, they trigger + drop cleanly.
+    {
+        let i = cell 0;
+        while (@i < 16) {
+            let _cs = cancelSourceWithTimeout(12);
+            i <- @i + 1
+        }
+    };
+    // Wait until all 16 dropped timeout timers fire & release their MT RC refs
+    let dl1 = monotonicMs() + 2000;
+    while (rtCancelLiveCount() > baseLive && monotonicMs() < dl1) {
+        sleepMs(5)
+    };
+    assertTrue(rtCancelLiveCount() == baseLive,
+        "dropped timeout SdrCancel handles must reclaim after firing, live=" + intToStr(rtCancelLiveCount()));
+
+    // 4b. Concurrent parent `cancel()` racing with worker threads dropping 32 child handles
+    let round = cell 0;
+    while (@round < 8) {
+        let p = cancelSourceNew();
+        let pTok = cancelToken(p);
+        let c1 = cancelChild(pTok);
+        let c2 = cancelChild(pTok);
+        let c3 = cancelChild(pTok);
+        let c4 = cancelChild(pTok);
+        let gc1 = cancelChild(cancelToken(c1));
+        let gc2 = cancelChild(cancelToken(c2));
+        let tDrop1 = spawn(() -> { let _ = isCancelled(cancelToken(c1)); let _ = isCancelled(cancelToken(gc1)); 1 });
+        let tDrop2 = spawn(() -> { let _ = isCancelled(cancelToken(c2)); let _ = isCancelled(cancelToken(gc2)); 1 });
+        let tDrop3 = spawn(() -> { cancelClose(c3); 1 });
+        let tDrop4 = spawn(() -> { let _ = isCancelled(cancelToken(c4)); 1 });
+        cancel(p);
+        let sum = await(tDrop1) + await(tDrop2) + await(tDrop3) + await(tDrop4);
+        assertTrue(sum == 4, "cancel tree race workers finished");
+        round <- @round + 1
+    };
+    assertTrue(rtCancelLiveCount() == baseLive,
+        "parent/child cancel tree must reclaim with 0 cycles, live=" + intToStr(rtCancelLiveCount()))
+}
+
+// 5. Layer 3 `withCancel` inside abandoned continuation (`$EffAbort(-2)` drop-only unwind)
+effect Pause {
+    def pause(tag: String): Int
+}
+
+def testL3AbandonedWithCancelDropOnly(): Void = {
+    let baseLive = rtCancelLiveCount();
+    let f = fiberSpawn(() -> {
+        let userDeferRan = cell 0;
+        let i = cell 0;
+        while (@i < 10) {
+            let cs = cancelSourceNew();
+            let tok = cancelToken(cs);
+            let saved: Cell (Option (Resume Int Int {})) = cell None;
+            let r = match withCancel(tok, () -> {
+                let s = "l3-cancel-" + intToStr(@i);
+                let b = bytesZeroed(1024);
+                bytesPushStr(b, s);
+                defer { userDeferRan <- @userDeferRan + 1 };
+                let v = Pause.pause(s);
+                v + bytesLen(b)
+            }) {
+                v -> v,
+                effect Pause.pause(msg), k -> {
+                    saved <- Some(k);
+                    strLen(msg)
+                },
+            };
+            // Drop abandoned continuation `k` -> `$EffAbort(-2)` drop-only unwind must drop
+            // `seg.cancel_tok` + `s` + `b` and SKIP `userDeferRan`!
+            saved <- None;
+            assertTrue(r > 0, "l3 pause returned message len");
+            i <- @i + 1
+        };
+        assertTrue(@userDeferRan == 0, "abandoned L3 drop-only unwind must skip user defer");
+        1
+    });
+    assertTrue(fiberAwait(f) == 1, "L3 abandoned withCancel fiber failed");
+    assertTrue(rtCancelLiveCount() == baseLive,
+        "abandoned L3 continuation must drop seg.cancel_tok with 0 leak, live=" + intToStr(rtCancelLiveCount()))
+}
+
+// 6. `!Send` static ST-only specialization inside a concurrent program:
+//    `Cell`, `MutArray`, `ForeignPtr`, and boxed `!Send` ADT (`NonSendBox`) stay strictly ST-only!
+pub def stOnlyNonSendWork(n: Int): Int = {
+    let cInt = cell 0;
+    let cStr = cell "init";
+    let arr = arrayNew(8, "s");
+    let ns = NsBox(cInt, cStr, arr);
+    let fp = foreignAlloc(64);
+    withForeign(fp, (p) -> writeI32Le(p, 0, n));
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        match ns {
+            NsBox(ci, cs, a) -> {
+                ci <- @ci + k;
+                cs <- "ns";
+                arraySet(a, k & 7, "v")
+            },
+        };
+        i <- k + 1
+    };
+    match ns {
+        NsBox(ci, cs, a) -> @ci + strLen(@cs) + strLen(arrayGet(a, 0)),
+    }
+}
+
+def testNonSendStOnlyInConcProgram(): Void = {
+    let t1 = spawn(() -> stOnlyNonSendWork(50));
+    let t2 = fiberSpawn(() -> stOnlyNonSendWork(50));
+    let expected = 49 * 50 / 2 + 2 + 1;
+    assertTrue(await(t1) == expected && fiberAwait(t2) == expected,
+        "ST-only !Send work inside concurrent tasks/fibers matches")
+}
+
+def main(): Void = {
+    // Warm up runtime/fiber scheduler and establish clean baseline
+    let _ = await(spawn(() -> 1));
+    let _ = fiberAwait(fiberSpawn(() -> 1));
+    trim();
+    let extBase = externalLiveBytes();
+    let cancelBase = rtCancelLiveCount();
+
+    testDeepIterativeMarkMtAndAllSixBoundaries();
+    testConcurrentMVarReadTakeRace();
+    testGlobalSendClosureConcurrent();
+    testCancelTimeoutAndTreeReclamation();
+    testL3AbandonedWithCancelDropOnly();
+    testNonSendStOnlyInConcProgram();
+
+    trim();
+    let extAfter = externalLiveBytes();
+    let cancelAfter = rtCancelLiveCount();
+    assertTrue(extAfter == extBase,
+        "externalLiveBytes leaked: before=" + intToStr(extBase) + " after=" + intToStr(extAfter));
+    assertTrue(cancelAfter == cancelBase,
+        "SdrCancel handles leaked: before=" + intToStr(cancelBase) + " after=" + intToStr(cancelAfter));
+
+    // Repeated full passes (each allocating >1.6 MB of deep chains + concurrent boxes + cancel trees)
+    // must reach steady state with zero unbounded growth (accounting only for bounded per-worker
+    // <=16 KiB local byte flush buffers & remote-free slab batches).
+    let runAllOnce = () -> {
+        testDeepIterativeMarkMtAndAllSixBoundaries();
+        testConcurrentMVarReadTakeRace();
+        testGlobalSendClosureConcurrent();
+        testCancelTimeoutAndTreeReclamation();
+        testL3AbandonedWithCancelDropOnly();
+        testNonSendStOnlyInConcProgram();
+        sleepMs(15);
+        trim()
+    };
+    runAllOnce();
+    let liveBase = heapLiveBytes();
+    runAllOnce();
+    runAllOnce();
+    runAllOnce();
+    let liveAfter = heapLiveBytes();
+    let liveDelta = liveAfter - liveBase;
+    assertTrue(liveDelta <= 131072,
+        "heapLiveBytes grew unboundedly across 3 repeated >5 MB concurrent RC passes: delta=" + intToStr(liveDelta));
+    assertTrue(externalLiveBytes() == extBase, "externalLiveBytes leaked across passes");
+    assertTrue(rtCancelLiveCount() == cancelBase, "SdrCancel leaked across passes");
+
+    printLn("RC_MT_HANDOFF_ALL_OK")
+}

@@ -1,0 +1,517 @@
+// Sidra Freestanding Verified Kernels for Cycle Collection & Bounded Deferred Drop
+// (`runtime/src/rc_cycle_kernel.sdr`)
+//
+// Self-contained freestanding-agnostic pure specification and decision kernels serving as
+// the single source of truth for:
+//   1. `runtime/src/rc_cycle.sdr` (zero-lock ST Bacon-Rajan + MT side-table cycle collector)
+//   2. `runtime/src/rc_drop.sdr`  (O(1)-stack chunked bounded Deferred Drop queue)
+//   3. `runtime/src/rc_alloc.sdr` & `runtime/src/rc_aux.sdr` & `runtime/src/rc_mt.sdr`
+//   4. `verify/rc_cycle_protocol.sdr` & `verify/rc_deferred_drop_protocol.sdr`
+//
+// All contracts are Spec-First: postconditions express independent mathematical &
+// safety invariants (bitfield disjointness, MT/Immortal immutability, zero premature
+// free on buffered/deferred nodes, O(1) stack bound, strict credit-proportional catchup).
+
+// ============================================================================
+// 1. Canonical Constants (Matching `runtime/src/rc_types/kernel.sdr`)
+// ============================================================================
+
+pub def rcCycInt32Max(): Int = 2147483647
+pub def rcCycStMaxActive(): Int = 2147483646
+pub def rcCycMtMinActive(): Int = -2147483647
+pub def rcCycInt32Min(): Int = -2147483648
+
+pub def rcCycColorBlack(): Int = 0
+pub def rcCycColorPurple(): Int = 1
+pub def rcCycColorGray(): Int = 2
+pub def rcCycColorWhite(): Int = 3
+
+// Disjoint upper-32-bit `meta32` (`payload - 4`) masks:
+//   bits [5:0]   size_class (63)
+//   bits [7:6]   color      (192 = 3 << 6)
+//   bit  8       buffered   (256 = 1 << 8)
+//   bit  9       may_cycle  (512 = 1 << 9)
+//   bit  10      has_dtor   (1024 = 1 << 10)
+//   bit  11      deferred   (2048 = 1 << 11)
+//   bits [31:12] desc_id    (1048575 << 12)
+pub def rcMetaColorMask(): Int = 192
+pub def rcMetaBufferedBit(): Int = 256
+pub def rcMetaMayCycleBit(): Int = 512
+pub def rcMetaHasDtorBit(): Int = 1024
+pub def rcMetaDeferredBit(): Int = 2048
+
+// Action codes for `rcCycleMarkRootAction`
+pub def rcMarkActKeepDeferred(): Int = 0
+pub def rcMarkActMarkGray(): Int = 1
+pub def rcMarkActFreeTombstone(): Int = 2
+pub def rcMarkActUnbufferSkip(): Int = 3
+
+// Action codes for `rcCycleScanAction`
+pub def rcScanActSkip(): Int = 0
+pub def rcScanActScanBlack(): Int = 1
+pub def rcScanActMarkWhite(): Int = 2
+
+// Action codes for `rcCycleCollectChildAction`
+pub def rcCollectActIgnore(): Int = 0
+pub def rcCollectActWhite(): Int = 1
+pub def rcCollectActDropMt(): Int = 2
+pub def rcCollectActDropAcyclic(): Int = 3
+
+// Deferred Drop chunk & default budget constants
+pub def rcDropChunkCap(): Int = 512
+pub def rcDropFreeChunkLimit(): Int = 2
+pub def rcDropDefaultStepBudget(): Int = 1024
+pub def rcDropDefaultAllocBudget(): Int = 64
+pub def rcDropMaxStepBudget(): Int = 1073741824
+pub def rcDropDefaultExtSoftLimit(): Int = 67108864
+
+// Cycle Collector default tuning constants
+pub def rcCycleDefaultThreshold(): Int = 1024
+pub def rcCycleDefaultBudget(): Int = 256
+pub def rcCycleMaxBudget(): Int = 1048576
+
+// ============================================================================
+// 2. Disjoint Upper-32-Bit `meta32` Bit-Field Kernels (Zero Overlap with `rc`)
+// ============================================================================
+
+pub verified def rcMetaUnpackSizeClassK(meta: Int): Int
+    ensures r -> r >= 0 && r <= 63
+= meta & 63
+
+pub verified def rcMetaUnpackColor(meta: Int): Int
+    ensures r -> r >= 0 && r <= 3
+= (meta >>> 6) & 3
+
+pub def rcMetaUnpackBufferedK(meta: Int): Bool =
+    ((meta >>> 8) & 1) != 0
+
+pub def rcMetaUnpackMayCycle(meta: Int): Bool =
+    ((meta >>> 9) & 1) != 0
+
+pub def rcMetaUnpackHasDtor(meta: Int): Bool =
+    ((meta >>> 10) & 1) != 0
+
+pub def rcMetaUnpackDeferred(meta: Int): Bool =
+    ((meta >>> 11) & 1) != 0
+
+pub verified def rcMetaUnpackDescIdK(meta: Int): Int
+    ensures r -> r >= 0 && r <= 1048575
+= (meta >>> 12) & 1048575
+
+// Update `color` bits `[7:6]` in `meta32` without disturbing any other field.
+pub verified def rcMetaSetColor(meta: Int, color: Int): Int
+    requires meta >= 0 && meta <= 4294967295
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 4294967295
+        && rcMetaUnpackColor(r) == color
+        && rcMetaUnpackSizeClassK(r) == rcMetaUnpackSizeClassK(meta)
+        && rcMetaUnpackBufferedK(r) == rcMetaUnpackBufferedK(meta)
+        && rcMetaUnpackMayCycle(r) == rcMetaUnpackMayCycle(meta)
+        && rcMetaUnpackHasDtor(r) == rcMetaUnpackHasDtor(meta)
+        && rcMetaUnpackDeferred(r) == rcMetaUnpackDeferred(meta)
+        && rcMetaUnpackDescIdK(r) == rcMetaUnpackDescIdK(meta)
+= (meta & 4294967103) | (color << 6)
+
+// Update `color` and `buffered` atomically in `meta32`, preserving all other fields.
+pub verified def rcMetaSetColorAndBuffered(meta: Int, color: Int, buffered: Bool): Int
+    requires meta >= 0 && meta <= 4294967295
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 4294967295
+        && rcMetaUnpackColor(r) == color
+        && rcMetaUnpackBufferedK(r) == buffered
+        && rcMetaUnpackSizeClassK(r) == rcMetaUnpackSizeClassK(meta)
+        && rcMetaUnpackMayCycle(r) == rcMetaUnpackMayCycle(meta)
+        && rcMetaUnpackHasDtor(r) == rcMetaUnpackHasDtor(meta)
+        && rcMetaUnpackDeferred(r) == rcMetaUnpackDeferred(meta)
+        && rcMetaUnpackDescIdK(r) == rcMetaUnpackDescIdK(meta)
+= (meta & 4294966847) | (color << 6) | (if (buffered) 256 else 0)
+
+// Update `deferred` bit (bit 11 = 2048) in `meta32`, preserving all other fields.
+pub verified def rcMetaSetDeferred(meta: Int, deferred: Bool): Int
+    requires meta >= 0 && meta <= 4294967295
+    ensures r -> r >= 0 && r <= 4294967295
+        && rcMetaUnpackDeferred(r) == deferred
+        && rcMetaUnpackSizeClassK(r) == rcMetaUnpackSizeClassK(meta)
+        && rcMetaUnpackColor(r) == rcMetaUnpackColor(meta)
+        && rcMetaUnpackBufferedK(r) == rcMetaUnpackBufferedK(meta)
+        && rcMetaUnpackMayCycle(r) == rcMetaUnpackMayCycle(meta)
+        && rcMetaUnpackHasDtor(r) == rcMetaUnpackHasDtor(meta)
+        && rcMetaUnpackDescIdK(r) == rcMetaUnpackDescIdK(meta)
+= (meta & 4294965247) | (if (deferred) 2048 else 0)
+
+// Convert a dead buffered object (children already dropped, `rc == 0`) into a clean
+// `purple_buf` tombstone: preserves `size_class` and `buffered = true`, sets `color = BLACK`,
+// clears `may_cycle`, `has_dtor`, `deferred`, and resets `desc_id = 0` (`RC_DESC_NOSCAN`).
+pub verified def rcMetaMakeTombstone(meta: Int): Int
+    requires meta >= 0 && meta <= 4294967295
+    ensures r -> r >= 0 && r <= 4294967295
+        && rcMetaUnpackSizeClassK(r) == rcMetaUnpackSizeClassK(meta)
+        && rcMetaUnpackColor(r) == 0
+        && rcMetaUnpackBufferedK(r)
+        && !rcMetaUnpackMayCycle(r)
+        && !rcMetaUnpackHasDtor(r)
+        && !rcMetaUnpackDeferred(r)
+        && rcMetaUnpackDescIdK(r) == 0
+= (meta & 63) | 256
+
+// ============================================================================
+// 3. ST Bacon-Rajan 4-Color Cycle-Collector Decision Kernels
+// ============================================================================
+
+// On ST non-zero decrement (`rc -> rcAfterDec`), determines whether the node is
+// eligible to become a `PURPLE` cycle root. Never triggers for Immortal (`0`),
+// ST-saturated (`INT32_MAX`), MT (`< 0`), or non-cyclic (`!mayCycle`) objects.
+pub verified def rcCycleEligibleOnDrop(rcAfterDec: Int, mayCycle: Bool): Bool
+    requires rcAfterDec >= -2147483648 && rcAfterDec <= 2147483647
+    ensures r ->
+        ((!mayCycle || rcAfterDec <= 0 || rcAfterDec == 2147483647) ==> !r)
+        && (r <==> (mayCycle && rcAfterDec >= 1 && rcAfterDec <= 2147483646))
+= mayCycle && rcAfterDec >= 1 && rcAfterDec <= 2147483646
+
+// Whether `rc_possible_root` must append the object to `tls->purple_buf`
+// (strictly skips already-buffered nodes so no pointer appears twice in `purple_buf`).
+pub verified def rcCycleShouldPushPurple(rcAfterDec: Int, mayCycle: Bool, buffered: Bool): Bool
+    requires rcAfterDec >= -2147483648 && rcAfterDec <= 2147483647
+    ensures r ->
+        (buffered ==> !r)
+        && (r <==> (rcCycleEligibleOnDrop(rcAfterDec, mayCycle) && !buffered))
+= !buffered && rcCycleEligibleOnDrop(rcAfterDec, mayCycle)
+
+// Whether `rc_dup` on an ST object needs to reset `PURPLE -> BLACK` (`buffered` preserved).
+pub verified def rcCycleDupShouldClearPurple(rcAfterInc: Int, color: Int): Bool
+    requires rcAfterInc >= -2147483648 && rcAfterInc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r ->
+        (rcAfterInc <= 0 ==> !r)
+        && (r <==> (rcAfterInc > 0 && color == 1))
+= rcAfterInc > 0 && color == 1
+
+// Whether `MarkGray` may trial-decrement a child node (`rc -> rc - 1`).
+// Strictly forbids mutating Immortal (`0`), ST-saturated (`INT32_MAX`), or MT (`< 0`) counts,
+// and guarantees `rc - 1 >= 0` (zero negative underflow into MT domain!).
+pub verified def rcCycleCanTrialDec(rc: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r ->
+        ((rc <= 0 || rc == 2147483647) ==> !r)
+        && (r <==> (rc >= 1 && rc <= 2147483646))
+        && (r ==> (rc - 1 >= 0 && rc - 1 <= 2147483645))
+= rc >= 1 && rc <= 2147483646
+
+// Whether `ScanBlack` may restore-increment a child node (`rc -> rc + 1`).
+// Crucial exactness property:
+//   - Restores trial-zero ST nodes `(rc == 0 && (color == GRAY || color == WHITE))` -> `rc = 1`
+//   - Restores partially-decremented active ST nodes `rc in [1, INT32_MAX - 1]` -> `rc + 1`
+//   - NEVER modifies Immortal `(rc == 0 && color == BLACK)`, ST-saturated `INT32_MAX`, or MT `< 0`!
+pub verified def rcCycleCanRestoreInc(rc: Int, color: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r ->
+        ((rc < 0 || rc == 2147483647 || (rc == 0 && color == 0) || (rc == 0 && color == 1)) ==> !r)
+        && (r <==> ((rc >= 1 && rc <= 2147483646) || (rc == 0 && (color == 2 || color == 3))))
+        && (r ==> (rc + 1 >= 1 && rc + 1 <= 2147483647))
+= (rc >= 1 && rc <= 2147483646) || (rc == 0 && (color == 2 || color == 3))
+
+// Buffered-node protection on `rc == 0` destruction:
+// A node still referenced by `tls->purple_buf` (`buffered == true`) MUST NOT be passed
+// to `rc_free_raw` immediately; it becomes a clean tombstone reclaimed by `MarkRoots`.
+pub verified def rcCycleCanFreeSlotOnZero(buffered: Bool): Bool
+    ensures r -> r <==> !buffered
+= !buffered
+
+// `MarkRoots` exact dispatch for each entry popped from `tls->purple_buf`:
+//   - `deferred == true` -> `KeepDeferred (0)` (still queued in `drop_q`; NEVER free!)
+//   - `!deferred && color == PURPLE && rc in [1, INT32_MAX - 1]` -> `MarkGray (1)`
+//   - `!deferred && color == BLACK && rc == 0` -> `FreeTombstone (2)`
+//   - everything else (live `BLACK`, already `GRAY`, `rc < 0` MT, saturated) -> `UnbufferSkip (3)`
+pub verified def rcCycleMarkRootAction(rc: Int, color: Int, deferred: Bool): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 3
+        && (deferred <==> r == 0)
+        && ((!deferred && color == 1 && rc >= 1 && rc <= 2147483646) <==> r == 1)
+        && ((!deferred && color == 0 && rc == 0) <==> r == 2)
+        && ((rc < 0 || rc == 2147483647) && !deferred ==> r == 3)
+= if (deferred) 0
+    else if (color == 1 && rc >= 1 && rc <= 2147483646) 1
+    else if (color == 0 && rc == 0) 2
+    else 3
+
+// When `rcCycleMarkRootAction` returns `UnbufferSkip (3)` on a node popped from `tls->purple_buf`,
+// determines whether the host MUST clear `buffered = false` on the node's header:
+//   - `rc > 0`: live ST node (`BLACK` or already-`GRAY`) -> MUST clear `buffered = false`.
+//   - `rc == 0 && color == GRAY`: ST node already trial-decremented to 0 by an earlier root
+//     in the SAME `MarkRoots` batch -> MUST clear `buffered = false` (otherwise Phase 4 would
+//     turn it into an orphaned tombstone leaked forever!).
+//   - `rc < 0` (concurrently promoted to MT) or `rc == 0 && color != GRAY` -> NEVER touch `meta`!
+pub verified def rcCycleShouldClearBufferedOnUnbuffer(rc: Int, color: Int): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r ->
+        (rc < 0 ==> !r)
+        && ((rc == 0 && color == 0) ==> !r)
+        && ((rc == 0 && color == 2) ==> r)
+        && (rc > 0 ==> r)
+        && (r <==> (rc > 0 || (rc == 0 && color == 2)))
+= rc > 0 || (rc == 0 && color == 2)
+
+// `Scan` exact dispatch on a popped node:
+//   - `color != GRAY` -> `Skip (0)`
+//   - `color == GRAY && rc > 0` -> `ScanBlack (1)` (externally reachable -> rescue)
+//   - `color == GRAY && rc == 0` -> `MarkWhite (2)` (0 external refs -> garbage candidate)
+pub verified def rcCycleScanAction(rc: Int, color: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 2
+        && ((color != 2 || rc < 0) ==> r == 0)
+        && ((color == 2 && rc > 0) <==> r == 1)
+        && ((color == 2 && rc == 0) <==> r == 2)
+= if (color != 2 || rc < 0) 0
+    else if (rc > 0) 1
+    else 2
+
+// `CollectWhite` child-edge classification:
+//   - `rc == 0 && color == WHITE` -> `CollectWhite (1)` (member of garbage cycle)
+//   - `rc in [-2147483647, -1]`   -> `DropMt (2)` (external MT child never trial-decremented!)
+//   - ST `BLACK` (already trial-decremented by `MarkGray`), Immortal `(0, BLACK)`,
+//     or saturated (`INT32_MAX` / `INT32_MIN`) -> `Ignore (0)` (NEVER double-drop!)
+pub verified def rcCycleCollectChildAction(rc: Int, color: Int): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 2
+        && ((rc == 0 && color == 3) <==> r == 1)
+        && ((rc >= -2147483647 && rc <= -1) <==> r == 2)
+        && ((rc > 0 || (rc == 0 && color != 3) || rc == -2147483648) <==> r == 0)
+= if (rc == 0 && color == 3) 1
+    else if (rc >= -2147483647 && rc <= -1) 2
+    else 0
+
+// Whether `MarkGray` may trial-decrement a child node (`rc -> rc - 1`) with `may_cycle` pruning:
+// Strictly skips ALL `may_cycle == false` acyclic subgraphs (immutable AST/List/Map/String/ForeignPtr),
+// Immortal (`0`), ST-saturated (`INT32_MAX`), and MT (`< 0`) nodes in O(1).
+pub verified def rcCycleShouldTrialDecChild(rc: Int, mayCycle: Bool): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    ensures r ->
+        (!mayCycle ==> !r)
+        && ((rc <= 0 || rc == 2147483647) ==> !r)
+        && (r <==> (mayCycle && rcCycleCanTrialDec(rc)))
+        && (r ==> (rc - 1 >= 0 && rc - 1 <= 2147483645))
+= mayCycle && rcCycleCanTrialDec(rc)
+
+// Whether `ScanBlack` may restore-increment a child node (`rc -> rc + 1`) with `may_cycle` pruning:
+// Matches `rcCycleShouldTrialDecChild` exactly so acyclic subgraphs are neither trial-decremented
+// nor restore-incremented.
+pub verified def rcCycleShouldRestoreChild(rc: Int, color: Int, mayCycle: Bool): Bool
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r ->
+        (!mayCycle ==> !r)
+        && (r <==> (mayCycle && rcCycleCanRestoreInc(rc, color)))
+        && (r ==> (rc + 1 >= 1 && rc + 1 <= 2147483647))
+= mayCycle && rcCycleCanRestoreInc(rc, color)
+
+// Exact `CollectWhite` child-edge classification with `may_cycle` pruning:
+//   - `mayCycle && rc == 0 && color == WHITE`        -> `CollectWhite (1)` (dead cycle member)
+//   - `mayCycle && rc in [-2147483647, -1]`          -> `DropMt (2)` (external MT child)
+//   - `!mayCycle && (rc in [1, 2^31-2] || rc in [-(2^31-1), -1])` -> `DropAcyclic (3)`
+//     (untrial-decremented acyclic child owned by dead WHITE cycle node; dropped via `rc_drop`)
+//   - Live external ST `may_cycle` node (already trial-decremented by `MarkGray`),
+//     Immortal (`rc == 0 && (!mayCycle || color != WHITE)`), or saturated -> `Ignore (0)`!
+pub verified def rcCycleCollectChildActionEx(rc: Int, color: Int, mayCycle: Bool): Int
+    requires rc >= -2147483648 && rc <= 2147483647
+    requires color >= 0 && color <= 3
+    ensures r -> r >= 0 && r <= 3
+        && ((mayCycle && rc == 0 && color == 3) <==> r == 1)
+        && ((mayCycle && rc >= -2147483647 && rc <= -1) <==> r == 2)
+        && ((!mayCycle && ((rc >= 1 && rc <= 2147483646) || (rc >= -2147483647 && rc <= -1))) <==> r == 3)
+        && ((rc == 0 && (!mayCycle || color != 3)) ==> r == 0)
+        && ((rc == 2147483647 || rc == -2147483648) ==> r == 0)
+        && ((mayCycle && rc >= 1 && rc <= 2147483646) ==> r == 0)
+= if (!mayCycle) {
+      if ((rc >= 1 && rc <= 2147483646) || (rc >= -2147483647 && rc <= -1)) 3
+      else 0
+  } else if (rc == 0 && color == 3) 1
+    else if (rc >= -2147483647 && rc <= -1) 2
+    else 0
+
+pub verified def rcCycleBudgetClamp(req: Int): Int
+    ensures r -> r >= 1 && r <= 1048576
+        && (req <= 0 ==> r == 1)
+        && (req >= 1048576 ==> r == 1048576)
+        && (req >= 1 && req <= 1048576 ==> r == req)
+= if (req <= 0) 1
+    else if (req > 1048576) 1048576
+    else req
+
+pub verified def rcCycleThresholdClamp(req: Int): Int
+    ensures r -> r >= 1 && r <= 1048576
+        && (req <= 0 ==> r == 1)
+        && (req >= 1048576 ==> r == 1048576)
+        && (req >= 1 && req <= 1048576 ==> r == req)
+= if (req <= 0) 1
+    else if (req > 1048576) 1048576
+    else req
+
+// ============================================================================
+// 4. MT Side-Table Cycle-Collector Decision Kernels
+// ============================================================================
+
+// Compute effective non-pinned reference count for an MT side-table node while
+// `concCycleCollect` holds `pinCount` temporary snapshot `rc_dup` pins on it:
+//   - Returns `rawObsRc - pinCount` when `rawObsRc > pinCount` (>= 1 real program refs).
+//   - Returns `0` (fail-closed) whenever `rawObsRc <= pinCount` (e.g., concurrent
+//     detachment dropped all real program refs while our temporary pin kept the node
+//     alive, or the node is immortal/saturated with `rawObsRc == 0`).
+pub verified def rcMtSideEffectiveRc(rawObsRc: Int, pinCount: Int): Int
+    requires rawObsRc >= 0 && pinCount >= 0
+    ensures r -> r >= 0
+        && (rawObsRc <= pinCount <==> r == 0)
+        && (rawObsRc > pinCount ==> (r == rawObsRc - pinCount && r >= 1))
+= if (rawObsRc > pinCount) rawObsRc - pinCount else 0
+
+// A side-table node seeds `live = true` if it was already marked live (immortal,
+// saturated, dying `rc == 0`, or running actor), its effective refcount collapsed
+// to 0 (concurrently detached while pinned -> fail closed), or it has external refs > 0.
+pub verified def rcMtSideNodeIsRootLive(effRc: Int, alreadyLive: Bool, extRefs: Int): Bool
+    requires effRc >= 0 && extRefs >= 0
+    ensures r ->
+        (alreadyLive ==> r)
+        && (effRc == 0 ==> r)
+        && (extRefs > 0 ==> r)
+        && (r <==> (alreadyLive || effRc == 0 || extRefs > 0))
+= alreadyLive || effRc == 0 || extRefs > 0
+
+// Computes lower-bounded external reference count for a node in the MT side-table
+// without mutating `header.rc` in place. Parked waiters or a live Actor OS thread
+// always pin external refs >= 1.
+pub verified def rcMtSideExternalRefs(
+    obsRc: Int,
+    internalInDeg: Int,
+    hasWaiters: Bool,
+    actorRunning: Bool
+): Int
+    requires obsRc >= 0 && internalInDeg >= 0
+    ensures r -> r >= 0
+        && ((hasWaiters || actorRunning) ==> r >= 1)
+        && ((!hasWaiters && !actorRunning && obsRc > internalInDeg) ==> r == obsRc - internalInDeg)
+        && ((!hasWaiters && !actorRunning && obsRc <= internalInDeg) ==> r == 0)
+= {
+    let base = if (obsRc > internalInDeg) obsRc - internalInDeg else 0;
+    if ((hasWaiters || actorRunning) && base == 0) 1 else base
+}
+
+// Fail-closed gate before detaching payload slots of a candidate MT garbage cycle:
+// requires active MT counts (`minObsRc >= 1`), zero total external refs across the
+// entire closed SCC, AND simultaneous-lock re-verification (`reverified == true`).
+pub verified def rcMtSideCanBreakComponent(
+    minObsRc: Int,
+    totalExtRefs: Int,
+    reverified: Bool
+): Bool
+    requires minObsRc >= 0 && totalExtRefs >= 0
+    ensures r ->
+        ((!reverified || totalExtRefs > 0 || minObsRc == 0) ==> !r)
+        && (r <==> (minObsRc >= 1 && totalExtRefs == 0 && reverified))
+= minObsRc >= 1 && totalExtRefs == 0 && reverified
+
+// ============================================================================
+// 5. Bounded Deferred Drop Queue Decision & Credit-Proportional Kernels
+// ============================================================================
+
+pub verified def rcDropStepBudgetClamp(req: Int): Int
+    ensures r -> r >= 1 && r <= 1073741824
+        && (req <= 0 ==> r == 1)
+        && (req >= 1073741824 ==> r == 1073741824)
+        && (req >= 1 && req <= 1073741824 ==> r == req)
+= if (req <= 0) 1
+    else if (req > 1073741824) 1073741824
+    else req
+
+// Leaf `RC_DESC_NOSCAN` objects with no destructor and not buffered in `purple_buf`
+// bypass `drop_q` entirely and return directly to the slab (~6 instructions).
+pub verified def rcDropCanBypassQueue(descId: Int, hasDtor: Bool, buffered: Bool): Bool
+    ensures r -> r <==> (descId == 0 && !hasDtor && !buffered)
+= descId == 0 && !hasDtor && !buffered
+
+// Re-entrancy guard: while a thread is already inside `rcDropDrain`, nested child drops
+// ONLY push onto `drop_q`, keeping C-stack depth strictly O(1) (`stackDepth <= 1`).
+pub verified def rcDropShouldEnqueueOnly(isDraining: Bool): Bool
+    ensures r -> r <==> isDraining
+= isDraining
+
+// Compute exact number of nodes to drain in a single `rcDropDrain` invocation.
+// Always bounded by `qLen` and (unless `forceAll`) by `budget`, with guaranteed
+// forward progress (`>= 1`) whenever `qLen > 0 && budget > 0`.
+pub verified def rcDropDrainBatchSteps(qLen: Int, budget: Int, forceAll: Bool): Int
+    requires qLen >= 0 && budget >= 1
+    ensures r -> r >= 0 && r <= qLen
+        && (forceAll ==> r == qLen)
+        && (!forceAll ==> r <= budget)
+        && (qLen > 0 ==> r >= 1)
+= if (forceAll) qLen
+    else if (qLen <= budget) qLen
+    else budget
+
+// Credit-proportional alloc-slow drain count:
+//   - Respects explicit real-time `stepBudget` hard cap (`r <= stepBudget`).
+//   - Under default auto credit (`customAllocBudget == 0`), targets `pageCap + 64`
+//     (clamped to `stepBudget` and `qLen`), guaranteeing that on every 16 KiB page
+//     refill, drain rate strictly exceeds allocation rate (`pageCap + 64 > pageCap`)
+//     whenever `stepBudget >= pageCap + 64`, preventing steady-state RSS drift!
+pub verified def rcDropAllocDrainSteps(
+    qLen: Int,
+    pageCap: Int,
+    stepBudget: Int,
+    customAllocBudget: Int
+): Int
+    requires qLen >= 0 && pageCap >= 4 && pageCap <= 1024
+    requires stepBudget >= 1 && customAllocBudget >= 0
+    ensures r -> r >= 0 && r <= qLen && r <= stepBudget
+        && (qLen == 0 ==> r == 0)
+        && (qLen > 0 ==> r >= 1)
+        && ((customAllocBudget > 0) ==> r <= customAllocBudget)
+        && ((customAllocBudget == 0 && stepBudget >= pageCap + 64 && qLen >= pageCap + 64) ==> r == pageCap + 64)
+= if (qLen == 0) 0
+    else {
+        let target =
+            if (customAllocBudget > 0) customAllocBudget
+            else pageCap + 64;
+        let capped = if (target > stepBudget) stepBudget else target;
+        if (qLen < capped) qLen else capped
+    }
+
+// 512-slot chunked LIFO push geometry (`4 KiB` chunk):
+// Returns `(slotIdx, needsNewChunk)` with `0 <= slotIdx < 512`.
+pub verified def rcDropChunkPushIdx(chunkLen: Int): (Int, Bool)
+    requires chunkLen >= 0 && chunkLen <= 512
+    ensures res -> match res {
+        (idx, needNew) ->
+            idx >= 0 && idx < 512
+            && (needNew <==> chunkLen == 512)
+            && (needNew ==> idx == 0)
+            && (!needNew ==> idx == chunkLen)
+    }
+= if (chunkLen == 512) (0, true) else (chunkLen, false)
+
+// Overflow chunk cache limit (`<= 2` cached idle 4 KiB chunks per thread).
+pub verified def rcDropFreeChunkCacheKeep(freeChunkCount: Int): Bool
+    requires freeChunkCount >= 0
+    ensures r -> r <==> freeChunkCount < 2
+= freeChunkCount < 2
+
+// Deterministic external-memory soft-limit full-drain trigger (`ForeignPtr` pressure).
+pub verified def rcDropShouldForceExternalDrain(extLiveBytes: Int, extSoftLimit: Int): Bool
+    requires extLiveBytes >= 0 && extSoftLimit >= 0
+    ensures r ->
+        (extSoftLimit == 0 ==> !r)
+        && (extSoftLimit > 0 ==> (r <==> extLiveBytes >= extSoftLimit))
+= extSoftLimit > 0 && extLiveBytes >= extSoftLimit
+
+// Bounded inline child destruction guard (strictly O(1) C-stack depth `<= maxDepth`
+// while respecting any user `setDropStepBudget` and keeping `drop_q` ordering exact).
+pub verified def rcDropCanRecurseInline(depth: Int, maxDepth: Int, budget: Int, qLen: Int): Bool
+    requires depth >= 0 && maxDepth >= 1 && maxDepth <= 16
+    requires budget >= 1 && qLen >= 0
+    ensures r ->
+        (r <==> (depth >= 1 && depth < maxDepth && depth < budget && qLen == 0))
+        && (r ==> (depth + 1 <= maxDepth && depth + 1 <= budget))
+= depth >= 1 && depth < maxDepth && depth < budget && qLen == 0
