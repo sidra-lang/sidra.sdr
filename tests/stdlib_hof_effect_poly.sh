@@ -141,8 +141,7 @@ use std.eff.{
     State, runState, evalState,
     Ask, runAsk,
     Fail, runFail,
-    Yield, takeYield, collectYield,
-    Choice, runChoice
+    Yield, takeYield, collectYield
 }
 use std.list.{listMap, listFilter, listFold, listAny, listAll, listLen}
 use std.option.{Option, Some, None, mapOption, andThenOption}
@@ -186,7 +185,7 @@ def main(): Void = {
         let optV = mapOption(Some(7), x -> { State.put(State.get() + 1); x + Ask.ask() });
         let optV2 = andThenOption(optV, x -> { State.put(State.get() + 1); Some(x + 1) });
         let resV: Result Int String = mapResult(Ok(4), x -> { State.put(State.get() + 1); x + 1 });
-        let resV2: Result Int String = reify { let x = resV?; State.put(State.get() + 1); x * 2 };
+        let resV2: Result Int String = match resV { Ok(x) -> { State.put(State.get() + 1); Ok(x * 2) }, Err(e) -> Err(e) };
         let errV: Result Int Int = mapErr(Err(3), e -> { State.put(State.get() + 1); e + 4 });
         let piped = 5 |> (x -> { State.put(State.get() + 1); x + Ask.ask() });
         let extra =
@@ -223,23 +222,14 @@ def main(): Void = {
     });
     let l3FiberStr = intToStr(listFold(y1, 0, (a, x) -> a + x)) + "," + intToStr(listFold(y2, 0, (a, x) -> a + x));
 
-    // L3-CPS (Choice multi-shot) inside listMap, map, foldl, forEach
-    let cMap = runChoice(() -> map([1, 2], x -> if (Choice.flip()) x else -x));
-    let cListMap = runChoice(() -> listMap([10, 20], x -> if (Choice.flip()) x else 0));
-    let cFold = runChoice(() -> foldl([1, 2, 4], 0, (acc, x) -> if (Choice.flip()) acc + x else acc));
-    let cSum = listFold(cFold, 0, (a, x) -> a + x);
-    let cMapLen = listLen(cMap);
-    let cListMapLen = listLen(cListMap);
-
     printLn(
         intToStr(l1Sum) + "|" + intToStr(l1Count) + "|"
         + l2Str + "|"
-        + l3FiberStr + "|"
-        + intToStr(cMapLen) + "," + intToStr(cListMapLen) + "," + intToStr(cSum)
+        + l3FiberStr
     )
 }
 EOF
-run_all_modes "t01_four_tiers_hofs" "$TMP_DIR/t01_four_tiers_hofs.sdr" "261|36|zero-map,hit-3,stop-20,2|30,85|4,4,28"
+run_all_modes "t01_four_tiers_hofs" "$TMP_DIR/t01_four_tiers_hofs.sdr" "261|36|zero-map,hit-3,stop-20,2|30,85"
 
 # 2. Effectful HOF mutating Vec via Emit handler (verifies fusion.sdr does NOT skip mutability analysis!)
 cat > "$TMP_DIR/t02_fusion_eff_mut.sdr" << 'EOF'
@@ -381,13 +371,12 @@ def main(): Void = {
 EOF
 run_all_modes "t04_codec_decoder_pure" "$TMP_DIR/t04_codec_decoder_pure.sdr" "ada:36:member|47|11|3|47"
 
-# 5. sys.ffi.withForeign across L1, L2, L3-Fiber, L3-CPS + sys.ffi.withStack across L1, L2 (abort stack-restore loop) + nested in runChoice
+# 5. sys.ffi.withForeign across L1, L2, L3-Fiber + sys.ffi.withStack across L1, L2 (abort stack-restore loop)
 cat > "$TMP_DIR/t05_ffi_with_foreign_stack.sdr" << 'EOF'
 use std.eff.{
     State, runState, evalState,
     Fail, runFail,
-    Yield, collectYield, takeYield,
-    Choice, runChoice
+    Yield, collectYield, takeYield
 }
 use sys.ffi.{foreignAlloc, withForeign, withStack, writeI64Le, readI64Le}
 use std.list.{listFold, listLen}
@@ -421,15 +410,6 @@ def main(): Void = {
     }));
     let ySum = listFold(ys, 0, (a, x) -> a + x);
 
-    // withForeign + L3-CPS (Choice multi-shot)
-    let cs = runChoice(() -> withForeign(fp, p -> {
-        writeI64Le(p, 0, 100);
-        let delta = if (Choice.flip()) 1 else 2;
-        let mult = if (Choice.flip()) 10 else 20;
-        readI64Le(p, 0) + delta * mult
-    }));
-    let cSum = listFold(cs, 0, (a, x) -> a + x);
-
     // withStack + L1 (State)
     let (ws1, wst1) = runState(3, () -> withStack(16, p -> {
         writeI64Le(p, 0, State.get() + 7);
@@ -451,35 +431,22 @@ def main(): Void = {
         i <- @i + 1
     };
 
-    // withStack with L1 callback nested INSIDE runChoice (allowed because withStack's own callback is strictly L1!)
-    let nested = runChoice(() -> {
-        let b = Choice.flip();
-        evalState(if (b) 10 else 20, () -> withStack(16, p -> {
-            writeI64Le(p, 0, State.get() + 5);
-            readI64Le(p, 0)
-        }))
-    });
-    let nestedSum = listFold(nested, 0, (a, x) -> a + x);
-
     printLn(
         intToStr(v1) + "," + intToStr(st1) + "|"
         + s2 + "|"
         + intToStr(ySum) + "|"
-        + intToStr(listLen(cs)) + "," + intToStr(cSum) + "|"
         + intToStr(ws1) + "," + intToStr(wst1) + "|"
-        + intToStr(@aborts) + "|"
-        + intToStr(nestedSum)
+        + intToStr(@aborts)
     )
 }
 EOF
-run_compiled_modes "t05_ffi_with_foreign_stack" "$TMP_DIR/t05_ffi_with_foreign_stack.sdr" "57,7|fp-abort|33|4,490|10,4|2000|40"
+run_compiled_modes "t05_ffi_with_foreign_stack" "$TMP_DIR/t05_ffi_with_foreign_stack.sdr" "57,7|fp-abort|33|10,4|2000"
 # Also run native binary under evacuating/poisoning STW GC stress!
 out="$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_POISON=1 "$TMP_DIR/t05_ffi_with_foreign_stack_o2$EXE_EXT")"
-assert_eq "t05_ffi_gc_stress" "57,7|fp-abort|33|4,490|10,4|2000|40" "$out"
+assert_eq "t05_ffi_gc_stress" "57,7|fp-abort|33|10,4|2000" "$out"
 
 # 6. `withStack` (`local stackBytes`) + Layer 3 effects:
 #    - Single-shot L3-Fiber (`Yield`) succeeds on native fiber stacks and rejects on CPS-only targets (JS/WasmGC)
-#    - Multi-shot L3-CPS (`Choice`) MUST reject across ALL targets (direct and polymorphic wrapper)
 cat > "$TMP_DIR/t06a_withstack_fiber.sdr" << 'EOF'
 use std.eff.{Yield, takeYield}
 use std.list.listFold
@@ -512,40 +479,16 @@ if command -v node >/dev/null 2>&1; then
     done
 fi
 
-cat > "$TMP_DIR/t06b_withstack_reject_cps.sdr" << 'EOF'
-use std.eff.{Choice, runChoice}
-use sys.ffi.withStack
-
-def main(): Void = {
-    let _ = runChoice(() -> withStack(16, _ -> if (Choice.flip()) 1 else 2));
-    ()
-}
-EOF
-expect_build_err_all_targets "t06b_withstack_reject_cps" "$TMP_DIR/t06b_withstack_reject_cps.sdr" "defer-backed local stack/foreign resource cannot remain live across a multi-shot"
-
-cat > "$TMP_DIR/t06c_withstack_reject_poly_wrapper.sdr" << 'EOF'
-use std.eff.{Choice, runChoice}
-use sys.ffi.withStack
-
-def runS(cb: (local Ptr) ->[local] Int / e): Int / e = withStack(16, cb)
-
-def main(): Void = {
-    let _ = runChoice(() -> runS(_ -> if (Choice.flip()) 10 else 20));
-    ()
-}
-EOF
-expect_build_err_all_targets "t06c_withstack_reject_poly_wrapper" "$TMP_DIR/t06c_withstack_reject_poly_wrapper.sdr" "defer-backed local stack/foreign resource cannot remain live across a multi-shot"
-
 # Shadowing invariant (#3): user-defined `withAlloca` is NOT rejected as builtin
 cat > "$TMP_DIR/t06d_shadow_withalloca.sdr" << 'EOF'
-use std.eff.{Choice, runChoice}
+use std.eff.{Yield, collectYield}
 use std.list.listFold
 use std.str.intToStr
 
-def withAlloca(n: Int, cb: Int -> Int / e): Int / e = cb(n)
+def withAlloca(n: Int, cb: Int -> Void / e): Void / e = cb(n)
 
 def main(): Void = {
-    let xs = runChoice(() -> withAlloca(10, x -> if (Choice.flip()) x + 1 else x + 2));
+    let xs = collectYield(() -> withAlloca(10, x -> { Yield.yield(x + 1); Yield.yield(x + 2); () }));
     printLn(intToStr(listFold(xs, 0, (a, b) -> a + b)))
 }
 EOF
@@ -599,7 +542,7 @@ assert_eq "t07c_fnptr_pure_poly_hof" "14" "$("$TMP_DIR/t07c$EXE_EXT")"
 
 # 8. Resource `defer` hardening: sys.poll.withPoller deterministic close on L2 abort & L3 discontinue, std.bytes.bytesWithPtr, sys.fs.withMmap
 cat > "$TMP_DIR/t08_defer_resources.sdr" << 'EOF'
-use std.eff.{Fail, runFail, Yield, takeYield, Choice, runChoice}
+use std.eff.{Fail, runFail, Yield, takeYield}
 use sys.poll.{Poller, withPoller, pollEventsNew, pollWait, NonBlocking}
 use sys.io.{IoError, IoClosed}
 use std.bytes.{bytesFromString, bytesWithPtr}
@@ -666,24 +609,19 @@ def main(): Void = {
         Yield.yield(byteAt(p, 2));
         ()
     }));
-    let bChoice = runChoice(() -> bytesWithPtr(b, (p, _) ->
-        if (Choice.flip()) byteAt(p, 2) else byteAt(p, 3)
-    ));
-
     printLn(
         abortTag + ":" + closedAfterAbort + "|"
         + intToStr(listLen(ys)) + ":" + closedAfterDisc + "|"
         + intToStr(@loopCount) + "|"
         + (match bAbort { Err(s) -> s, Ok(_) -> "ok" }) + "|"
-        + intToStr(listFold(bFiber, 0, (a, x) -> a + x)) + "|"
-        + intToStr(listFold(bChoice, 0, (a, x) -> a + x))
+        + intToStr(listFold(bFiber, 0, (a, x) -> a + x))
     )
 }
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t08_defer_resources.sdr" -o "$TMP_DIR/t08_o2$EXE_EXT"
-assert_eq "t08_defer_resources_o2" "abort-poller:closed|1:closed|200|bytes-ab|131|135" "$("$TMP_DIR/t08_o2$EXE_EXT")"
+assert_eq "t08_defer_resources_o2" "abort-poller:closed|1:closed|200|bytes-ab|131" "$("$TMP_DIR/t08_o2$EXE_EXT")"
 out="$(SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_POISON=1 "$TMP_DIR/t08_o2$EXE_EXT")"
-assert_eq "t08_defer_resources_gc_stress" "abort-poller:closed|1:closed|200|bytes-ab|131|135" "$out"
+assert_eq "t08_defer_resources_gc_stress" "abort-poller:closed|1:closed|200|bytes-ab|131" "$out"
 
 # 9. Zero-overhead `e = {}` LLVM IR check (no effect evidence/res/cps/fiber artifacts on pure HOFs)
 cat > "$TMP_DIR/t09_pure_zero_overhead.sdr" << 'EOF'
@@ -747,9 +685,8 @@ instance Foldable BoxB {
 }
 EOF
 cat > "$TMP_DIR/t10_proj_a/src/main.sdr" << 'EOF'
-use std.eff.{State, runState, Choice, runChoice}
+use std.eff.{State, runState}
 use std.control.{Mappable, Foldable, map, foldl, forEach}
-use std.list.listFold
 use std.str.intToStr
 use boxes.{BoxA, BoxB}
 
@@ -759,11 +696,7 @@ def main(): Void = {
         let b = map(BoxB(3, 4), x -> { State.put(State.get() + 1); x + 10 });
         foldl(a, 0, (acc, x) -> acc + x) + foldl(b, 0, (acc, x) -> acc + x)
     });
-    let cs = runChoice(() -> {
-        let b = map(BoxB(1, 2), x -> if (Choice.flip()) x else -x);
-        foldl(b, 0, (acc, x) -> acc + x)
-    });
-    printLn(intToStr(s1) + "|" + intToStr(st) + "|" + intToStr(listFold(cs, 0, (a, x) -> a + x)))
+    printLn(intToStr(s1) + "|" + intToStr(st))
 }
 EOF
 # Swap instance declaration order in proj_b
@@ -796,9 +729,9 @@ EOF
 # Warm .sdri cache check & build
 (cd "$TMP_DIR/t10_proj_a" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/t10_cache_4" "$ABS_SIDRA_BIN" check)
 (cd "$TMP_DIR/t10_proj_b" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/t10_cache_4" "$ABS_SIDRA_BIN" build --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/t10_b$EXE_EXT")
-assert_eq "t10_jobs1" "37|3|0" "$("$TMP_DIR/t10_a_j1$EXE_EXT")"
-assert_eq "t10_jobs4" "37|3|0" "$("$TMP_DIR/t10_a_j4$EXE_EXT")"
-assert_eq "t10_order_indep" "37|3|0" "$("$TMP_DIR/t10_b$EXE_EXT")"
+assert_eq "t10_jobs1" "37|3" "$("$TMP_DIR/t10_a_j1$EXE_EXT")"
+assert_eq "t10_jobs4" "37|3" "$("$TMP_DIR/t10_a_j4$EXE_EXT")"
+assert_eq "t10_order_indep" "37|3" "$("$TMP_DIR/t10_b$EXE_EXT")"
 
 # 11. Invariant #2 (Diamond DAG / e chain) & Invariant #5 (verified def HOF callers pass sidra verify)
 cat > "$TMP_DIR/t11_dag_and_verify.sdr" << 'EOF'
@@ -843,25 +776,12 @@ if command -v z3 >/dev/null 2>&1 && [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
 fi
 run_all_modes "t11_dag_and_verify" "$TMP_DIR/t11_dag_and_verify.sdr" "15|46|9"
 
-# 12. Multi-shot CPS (Choice.flip) isolation across persistent List & Option HOFs + live-Vec & custom Mappable (4-backend parity)
+# 12. Live-Vec upcoming-index read semantics & custom Mappable (4-backend parity; Choice multi-shot removed in Wave C1a)
 cat > "$TMP_DIR/t12_multishot_collections.sdr" << 'EOF'
-use std.eff.{Choice, runChoice}
-use std.option.{Option, Some, None}
-use std.list.{listFold, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecSet}
-use std.control.{
-    Mappable, map, Filterable, filter,
-    Foldable, foldl, forEach, any, all, findMap
-}
+use std.control.{Mappable, map, Foldable, foldl}
 use std.str.intToStr
 
-def joinInts(xs: List Int): String =
-    listFold(xs, "", (s, n) -> if (strLen(s) == 0) intToStr(n) else s + "," + intToStr(n))
-
-def joinBools(xs: List Bool): String =
-    listFold(xs, "", (s, b) -> s + (if (b) "T" else "F"))
-
-def packList(xs: List Int): Int = listFold(xs, 0, (a, x) -> a * 10 + x)
 def packVec(v: Vec Int): Int = foldl(v, 0, (a, x) -> a * 10 + x)
 
 data PureBox a { PureBox(a) }
@@ -871,23 +791,6 @@ instance Mappable PureBox {
 def (Mappable f) => incMappable(fa: f Int): f Int = map(fa, x -> x + 1)
 
 def main(): Void = {
-    // Persistent List & Option multi-shot isolation across Mappable/Filterable/Foldable
-    let xs2 = [1, 2];
-    let rListMap = joinInts(listMap(runChoice(() -> map(xs2, x -> if (Choice.flip()) x else x + 4)), packList));
-    let rListFilt = joinInts(listMap(runChoice(() -> filter(xs2, _ -> Choice.flip())), packList));
-    let rOptMap = joinInts(listMap(runChoice(() -> map(Some(1), x -> if (Choice.flip()) x else x + 4)), o -> match o { Some(v) -> v, None -> 0 }));
-    let rOptFilt = joinInts(listMap(runChoice(() -> filter(Some(7), _ -> Choice.flip())), o -> match o { Some(v) -> v, None -> 0 }));
-
-    let rFoldL = joinInts(runChoice(() -> foldl(xs2, 0, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rFoldO = joinInts(runChoice(() -> foldl(Some(2), 1, (a, x) -> a * 10 + (if (Choice.flip()) x else x + 4))));
-    let rEachL = joinInts(runChoice(() -> { forEach(xs2, _ -> { let _ = Choice.flip(); () }); 1 }));
-    let rAnyL = joinBools(runChoice(() -> any(xs2, _ -> Choice.flip())));
-    let rAllL = joinBools(runChoice(() -> all(xs2, _ -> Choice.flip())));
-    let rFindL = joinInts(runChoice(() -> match findMap(xs2, x -> if (Choice.flip()) Some(x) else None) {
-        Some(z) -> z,
-        None -> 0,
-    }));
-
     // Live Vec upcoming-index read semantics preserved (pure/L1/L2)
     let vLive = vecNew(); vecPush(vLive, 1); vecPush(vLive, 2);
     let liveMapped = map(vLive, x -> { if (x == 1) vecSet(vLive, 1, 9); x });
@@ -896,15 +799,10 @@ def main(): Void = {
     // Custom Mappable instance check
     let rPureBox = match incMappable(PureBox(41)) { PureBox(n) -> n };
 
-    printLn(
-        rListMap + "|" + rListFilt + "|" + rOptMap + "|" + rOptFilt
-        + "|" + rFoldL + "|" + rFoldO + "|" + rEachL
-        + "|" + rAnyL + "|" + rAllL + "|" + rFindL
-        + "|" + intToStr(rLive) + "|" + intToStr(rPureBox)
-    )
+    printLn(intToStr(rLive) + "|" + intToStr(rPureBox))
 }
 EOF
-EXPECTED_T12="12,16,52,56|12,1,2,0|1,5|7,0|12,16,52,56|12,16|1,1,1,1|TTF|TFF|1,2,0|19|42"
+EXPECTED_T12="19|42"
 run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sdr" "$EXPECTED_T12"
 
 # 13. Constant-stack O(1) deep traversals across Pure, L2 (runFail), and L3-Fiber (Yield)

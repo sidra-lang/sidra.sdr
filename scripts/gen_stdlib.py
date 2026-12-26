@@ -30,7 +30,6 @@ MODULES = [
     ("std.hash", "std/hash.sdr"),
     ("std.map", "std/map.sdr"),
     ("std.conc", "std/conc.sdr"),
-    ("std.conc.sim", "std/conc/sim.sdr"),
     ("std.eff", "std/eff.sdr"),
     ("std.rand", "std/rand.sdr"),
     ("std.math", "std/math.sdr"),

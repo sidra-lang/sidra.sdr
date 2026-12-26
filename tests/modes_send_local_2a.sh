@@ -2,7 +2,7 @@
 # End-to-end test suite for Wave 2 PR 2a:
 # Unified 2-axis erased Mode lattice (`Send x local`), contextual `local` modifier,
 # lexical region depth checking, deterministic LLVM stack `alloca`, Effect Row
-# (L1/L2/L3-Fiber/L3-CPS `multi k`) interaction, `sidra verify` erasure parity,
+# (L1/L2/L3-Fiber) interaction, `sidra verify` erasure parity,
 # and Pre-R1 compiler invariants (J=1 vs J=4, `.sdri` cache, diamond DAG, shadowing).
 set -eu
 
@@ -433,7 +433,7 @@ EOF
 assert_check_err "neg_spawn_captures_local" "$TMP_DIR/neg_spawn_captures_local.sdr" "Send"
 
 # ============================================================================
-# 4. Effect Row L3-Fiber / L3-CPS (`multi k`) Interaction
+# 4. Effect Row L3-Fiber Interaction
 # ============================================================================
 # 4a. Outer local crossing into L3-Fiber handler scrutinee MUST be rejected
 cat > "$TMP_DIR/neg_l3_fiber_outer_local.sdr" << 'EOF'
@@ -456,85 +456,7 @@ def main(): Void = {
 EOF
 assert_check_err "neg_l3_fiber_outer_local" "$TMP_DIR/neg_l3_fiber_outer_local.sdr" "local"
 
-# 4b. Outer local crossing into multi-shot handler scrutinee MUST be rejected
-cat > "$TMP_DIR/neg_l3_multi_outer_local.sdr" << 'EOF'
-effect Amb {
-    def choose(): Bool,
-}
-def main(): Void = {
-    let c = local cell 10;
-    let r = match {
-        if (Amb.choose()) @c else @c + 1
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    let _ = r;
-    ()
-}
-EOF
-assert_check_err "neg_l3_multi_outer_local" "$TMP_DIR/neg_l3_multi_outer_local.sdr" "local"
-
-# 4c. `local stackBytes` live across a `multi k` yield point MUST be rejected
-cat > "$TMP_DIR/neg_multi_stackbytes_yield.sdr" << 'EOF'
-use sys.ffi.{setByte, byteAt}
-effect Amb {
-    def choose(): Bool,
-}
-def main(): Void = {
-    let r = match {
-        let b = local stackBytes(32);
-        setByte(b, 0, 7);
-        let add = if (Amb.choose()) 1 else 2;
-        byteAt(b, 0) + add
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    let _ = r;
-    ()
-}
-EOF
-if "$SIDRA_BIN" -e -o "$TMP_DIR/neg_multi_stackbytes_yield.ll" "$TMP_DIR/neg_multi_stackbytes_yield.sdr" >"$TMP_DIR/neg_multi_sb.out" 2>&1; then
-    echo "FAIL [neg_multi_stackbytes_yield]: expected compilation to fail" >&2
-    exit 1
-fi
-if ! grep -qi "multi-shot\|stack" "$TMP_DIR/neg_multi_sb.out"; then
-    echo "FAIL [neg_multi_stackbytes_yield]: unexpected error:" >&2
-    cat "$TMP_DIR/neg_multi_sb.out" >&2
-    exit 1
-fi
-echo "PASS [neg_multi_stackbytes_yield]"
-
-# 4d. `local` closure / `local cell` / `local Adt` live across `multi k` yield
-#     MUST safely downgrade to GC heap and execute cleanly across replay!
-cat > "$TMP_DIR/pos_multi_downgrade.sdr" << 'EOF'
-use std.str.intToStr
-data BigBox {
-    x0: Int, x1: Int, x2: Int, x3: Int, x4: Int,
-    x5: Int, x6: Int, x7: Int, x8: Int, x9: Int,
-}
-effect Amb {
-    def choose(): Bool,
-}
-def main(): Void = {
-    let r = match {
-        let c = local cell 10;
-        let bx = local BigBox { x0: 5, x1: 0, x2: 0, x3: 0, x4: 0, x5: 0, x6: 0, x7: 0, x8: 0, x9: 0 };
-        let f = local (d: Int) -> { c <- @c + d; @c + bx.x0 };
-        let branch = if (Amb.choose()) 1 else 2;
-        f(branch)
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    // First replay: c becomes 11 -> 11 + 5 = 16; second replay shares heap cell c (11 -> 13) -> 13 + 5 = 18 => 34
-    printLn(intToStr(r))
-}
-EOF
-"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pos_multi_downgrade$EXE_EXT" "$TMP_DIR/pos_multi_downgrade.sdr"
-assert_eq "pos_multi_downgrade_native" "34" "$("$TMP_DIR/pos_multi_downgrade$EXE_EXT")"
-assert_eq "pos_multi_downgrade_interp" "34" "$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/pos_multi_downgrade.sdr")"
+# 4b-4d. (`multi k` removed in Wave C1a; one-shot L3-Fiber checks retained above)
 
 # ============================================================================
 # 5. `sidra verify` Erasure Parity & `old(localVal)` Rejection
@@ -814,7 +736,7 @@ def main(): Void = {
         if (Amb.choose()) f(k) else f(k + 1)
     } {
         x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+        effect Amb.choose(), k -> resumeWith(k, true),
     };
     ()
 }
@@ -834,7 +756,7 @@ def main(): Void = {
         }
     } {
         x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
+        effect Amb.choose(), k -> resumeWith(k, true),
     };
     ()
 }
@@ -858,56 +780,7 @@ def main(): Void = {
 EOF
 assert_check_err "r1_p1_3_neg_l3_fiber_tuple" "$TMP_DIR/r1_p1_3_neg_l3_fiber_tuple.sdr" "Layer 3"
 
-# P1-4: `multi k` CPS downgrade for `ErCps` `TmLet` rhs (`local cell (if (Amb.choose()) ...)`)
-# and nested `Some(local closure)` / `Some(local Adt)` without stack corruption or SIGBUS.
-cat > "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr" << 'EOF'
-use std.option.{Some, None}
-use std.str.intToStr
-effect Amb { def choose(): Bool }
-data Pair { Pair { a: Int, b: Int } }
-
-def main(): Void = {
-    let r1 = match {
-        let c = local cell (if (Amb.choose()) 10 else 20);
-        let d = if (Amb.choose()) 1 else 2;
-        c <- @c + d;
-        @c
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    let r2 = match {
-        let base = local cell 5;
-        let opt = Some(local (x: Int) -> x + @base);
-        let v = if (Amb.choose()) 10 else 20;
-        base <- @base + 1;
-        match opt {
-            Some(f) -> f(v),
-            None -> 0,
-        }
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    let r3 = match {
-        let optP = Some(local Pair { a: 3, b: 4 });
-        let mult = if (Amb.choose()) 2 else 5;
-        match optP {
-            Some(Pair { a, b }) -> (a + b) * mult,
-            None -> 0,
-        }
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3))
-}
-EOF
-"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_4$EXE_EXT" "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr"
-R1_P1_4_NATIVE="$("$TMP_DIR/r1_p1_4$EXE_EXT")"
-R1_P1_4_INTERP="$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/r1_p1_4_multi_cps_downgrade.sdr")"
-assert_eq "r1_p1_4_native_eq_interp" "$R1_P1_4_INTERP" "$R1_P1_4_NATIVE"
-assert_eq "r1_p1_4_expected" "68|43|49" "$R1_P1_4_NATIVE"
+# P1-4: (multi-shot `multi k` removed in Wave C1a; one-shot L3-Fiber tuple check retained above)
 
 # P1-5: Pattern exhaustiveness strips `$Mode` on `local` tuples and `local` ADTs
 cat > "$TMP_DIR/r1_p1_5_exhaust_local.sdr" << 'EOF'
@@ -991,47 +864,7 @@ PY
 "$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_6$EXE_EXT" "$TMP_DIR/r1_p1_6_local_cell_lt.sdr"
 assert_eq "r1_p1_6_native" "42|42|42" "$("$TMP_DIR/r1_p1_6$EXE_EXT")"
 
-# P2-1: `sidra check` matches `-e`/`build` on `multi k` + `local stackBytes`
-cat > "$TMP_DIR/r1_p2_1_neg_check_multi_sb.sdr" << 'EOF'
-use sys.ffi.{byteAt, setByte}
-effect Amb { def choose(): Bool }
-data Buf { Buf { p: Ptr, len: Int } }
-def main(): Void = {
-    let _ = match {
-        let b = Buf { p: local stackBytes(64), len: 64 };
-        setByte(b.p, 0, 1);
-        let x = if (Amb.choose()) 1 else 2;
-        byteAt(b.p, 0) + x
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    ()
-}
-EOF
-assert_check_err "r1_p2_1_check_rejects_multi_sb" "$TMP_DIR/r1_p2_1_neg_check_multi_sb.sdr" "multi k"
-
-cat > "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr" << 'EOF'
-use sys.ffi.{byteAt, setByte}
-use std.str.intToStr
-effect Amb { def choose(): Bool }
-data Buf { Buf { p: Ptr, len: Int } }
-def main(): Void = {
-    let r = match {
-        let x = if (Amb.choose()) 10 else 20;
-        let b = Buf { p: local stackBytes(64), len: 64 };
-        setByte(b.p, 0, x);
-        byteAt(b.p, 0)
-    } {
-        x -> x,
-        effect Amb.choose(), multi k -> resumeWith(k, true) + resumeWith(k, false),
-    };
-    printLn(intToStr(r))
-}
-EOF
-assert_check_ok "r1_p2_1_check_allows_after_multi_sb" "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr"
-"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p2_1_pos$EXE_EXT" "$TMP_DIR/r1_p2_1_pos_check_after_multi_sb.sdr"
-assert_eq "r1_p2_1_pos_native" "30" "$("$TMP_DIR/r1_p2_1_pos$EXE_EXT")"
+# P2-1: (`multi k` removed in Wave C1a)
 
 # P2-4: `old(f)` rejects `Int ->[local] Int`
 cat > "$TMP_DIR/r1_p2_4_neg_old_local_fn.sdr" << 'EOF'

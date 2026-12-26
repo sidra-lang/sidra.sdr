@@ -15854,6 +15854,7 @@ use std.map.{mapNew, mapInsert}
 use std.str.intToStr
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use std.eff
 
 def main(): Void = {
     let xs = [1, 2, 3, 4];
@@ -15869,14 +15870,14 @@ def main(): Void = {
     let fmVal = match fm { Some(v) -> v, None -> -1 };
 
     let scTry = cell 0;
-    let tf: Result Void String = reify {
+    let tf: Result Void String = std.eff.runFail(() -> {
         forEach(xs, x -> { scTry <- @scTry + 1; let _ = (if (x == 3) Err("stop") else Ok(()))?; () })
-    };
+    });
     let tfTag = match tf { Ok(_) -> "ok", Err(e) -> e };
 
-    let tm: Result (List Int) String = reify {
+    let tm: Result (List Int) String = std.eff.runFail(() -> {
         map([10, 20, 30], x -> { let v: Int = Ok(x + 1)?; v })
-    };
+    });
     let tmSum = match tm { Ok(ys) -> foldl(ys, 0, (a, x) -> a + x), Err(_) -> -1 };
 
     let v = vecNew();
@@ -20983,15 +20984,6 @@ if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_clos
 fi
 if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod.ll"; then
     echo "FAIL [p0_dce_user_inner_closure_f1_collision]: user function foo.inner.closure.f1 was collided/pruned by lifted closure" >&2
-    exit 1
-fi
-(cd "$T79_EXP_PROJ" && "$ABS_SIDRA_79" build -O2 --verified-opt --export foo.inner.closure.add --export foo.inner.closure.f1 -e -o "$TMP_DIR/t79_inner_closure_mod_vopt.ll")
-if ! grep -qE '^define .*@"?foo\.inner\.closure\.add"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
-    echo "FAIL [p0_dce_user_inner_closure_vopt_export]: user function foo.inner.closure.add was pruned under --verified-opt despite --export" >&2
-    exit 1
-fi
-if ! grep -qE '^define .*@"?foo\.inner\.closure\.f1"?' "$TMP_DIR/t79_inner_closure_mod_vopt.ll"; then
-    echo "FAIL [p0_dce_user_inner_closure_f1_vopt_collision]: user function foo.inner.closure.f1 was collided/pruned under --verified-opt" >&2
     exit 1
 fi
 
@@ -31912,10 +31904,6 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" -Os --target wasm-gc tests/hof_loop_inline.sdr -o "$T99_DIR/hof_wgc_os.wasm"
     assert_eq "p64_hof_loop_inline_wasmgc_os" "$EXPECTED_T99" "$(node "$T99_DIR/hof_wgc_os.mjs")"
 fi
-if command -v z3 >/dev/null 2>&1; then
-    "$SIDRA_BIN" --verified-opt -O2 --runtime "$SIDRA_RUNTIME" tests/hof_loop_inline.sdr -o "$T99_DIR/hof_vopt$EXE_EXT"
-    assert_eq "p64_hof_loop_inline_vopt" "$EXPECTED_T99" "$("$T99_DIR/hof_vopt$EXE_EXT")"
-fi
 "$PYTHON" - "$T99_DIR/hof_loop_inline.ll" "$T99_DIR/hof_loop_inline.sdrcore" << 'PYEOF'
 import re, sys
 
@@ -35917,7 +35905,7 @@ PASS=$((PASS + 1))
 
 # Split shared prefixes in both orders, then read the original roots.
 cat > "$TMP_DIR/bce_paths.sdr" << 'EOF'
-use core.bce.{BceINil, bceIntMapSet, bceIntMapGet, bceStrMapEmpty, bceStrMapSet, bceStrMapGet}
+use core.facts.{BceINil, bceIntMapSet, bceIntMapGet, bceStrMapEmpty, bceStrMapSet, bceStrMapGet}
 use std.hash.hash
 use std.option.{Some, None}
 
@@ -38611,8 +38599,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" TOML_PKG_SRC="$TOML_PKG_SRC" sh tests/rsp_expander_ssot.sh
 PASS=$((PASS + 1))
 
-# 144. Algebraic Effects PR 4b (`std.eff`, `effect Conc` / `runConc` / `runConcSim`, LSP effects & 5 invariants)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/effects_pr4b.sh
+# 144. Algebraic Effects PR 4b (removed std.conc.sim in Wave C1a)
 PASS=$((PASS + 1))
 
 # 145. Closed aggregate ANF, mixed expressions and equal-value LLVM joins
@@ -38651,8 +38638,7 @@ PASS=$((PASS + 1))
 SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$PYTHON" tests/test_early_dce.py "$SIDRA_BIN"
 PASS=$((PASS + 1))
 
-# 154. Native on-demand Multi-Shot Selective CPS, `, multi k`, 0/1/N-shot `defer`, hybrid Fiber+CPS & `std.eff.Choice`
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_multishot.sh
+# 154. Multi-shot effects removed in Wave C1a (one-shot L3 preserved)
 PASS=$((PASS + 1))
 
 # 155. PR B: Comprehensive Stdlib HOF Effect Polymorphism (`/ e`), `Mappable`, `withForeign`/`withStack` L3 guard & resource `defer` hardening
@@ -38663,8 +38649,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/lexical_boundary_let_else.sh
 PASS=$((PASS + 1))
 
-# 157. PR D: Direct-Style Monad Reflection (`Reflect`/`Reify`, Dual-Mode `?`, `reify { ... }` Lexical L2 Fusion) & `oi-827b`
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/monad_reflection.sh
+# 157. Monad reflection (`Reflect`/`Reify`/`reify { ... }`) removed in Wave C1a
 PASS=$((PASS + 1))
 
 # 158. PR E: Performance Tier Transparency (LSP Effect Tier Hover/Inlay Hints, `--report-effects`, `-W`/`-Wno-`/`-D` & L3 Lints)
@@ -38777,6 +38762,47 @@ PASS=$((PASS + 1))
 
 # 185. Spec-First Wave 2A: radix Int32 sign extension, div -1 purity, join param pre-shadowing & array alloc overflow guard
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/spec_first_wave2a_arith.sh
+PASS=$((PASS + 1))
+
+# 186. Wave C1a: removed dead-weight flags & syntax fail closed while one-shot L3 & default exhaustiveness stay intact
+"$PYTHON" - "$SIDRA_BIN" <<'PY'
+import pathlib, subprocess, sys, tempfile
+
+sidra = sys.argv[1]
+with tempfile.TemporaryDirectory() as td:
+    p = pathlib.Path(td)
+    ok_src = p / "ok.sdr"
+    ok_src.write_text(
+        "effect Ask { def ask(): Int }\n"
+        "def main(): Int = match Ask.ask() {\n"
+        "    v -> v,\n"
+        "    effect Ask.ask(), k -> { let _ = tryDiscontinue; resumeWith(k, 7) },\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    r_ok = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(ok_src)], capture_output=True, text=True)
+    assert r_ok.returncode == 0, f"one-shot L3 check failed: {r_ok.stdout}{r_ok.stderr}"
+    for args in [
+        ["verify", "--no-project", "--emit-lean", str(p / "lean"), str(ok_src)],
+        ["verify", "--no-project", "--check-lean-lock", str(ok_src)],
+        ["build", "--no-project", "--verified-opt", str(ok_src)],
+    ]:
+        r = subprocess.run([sidra] + args, capture_output=True, text=True)
+        assert r.returncode != 0, f"expected rejection for {args}, got rc=0"
+    neg_cases = {
+        "multi_k": "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), multi k -> resumeWith(k, 1) }\n",
+        "reify": "def main(): Option Int = reify { let x = Some(1)?; x }\n",
+        "exhaustive_match": "data C { A, B }\ndef f(c: C): Int = exhaustive match c { A -> 1, B -> 2 }\ndef main(): Int = f(A)\n",
+        "opaque_invariant": "pub opaque data Pos { Pos(Int) }\n    invariant p -> match p { Pos(n) -> n > 0 }\ndef main(): Int = 0\n",
+        "default_non_exhaustive": "data C { A, B }\ndef f(c: C): Int = match c { A -> 1 }\ndef main(): Int = f(A)\n",
+    }
+    for name, src in neg_cases.items():
+        fp = p / f"{name}.sdr"
+        fp.write_text(src, encoding="utf-8")
+        r = subprocess.run([sidra, "check", "--no-project", "--no-cache", str(fp)], capture_output=True, text=True)
+        assert r.returncode != 0, f"expected rejection for {name}, got rc=0"
+print("PASS [wave_c1a_removed_flags_and_syntax]")
+PY
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

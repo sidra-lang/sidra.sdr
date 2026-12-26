@@ -384,7 +384,7 @@ def main(): Int = {
             let i3b = usesMVar(mv, 4);
             let e = match usesL3Effect(5) {
                 v -> v,
-                effect YieldEff.step(x) -> resume(x * 2) + resume(x + 1),
+                effect YieldEff.step(x), k -> resumeWith(k, x * 2) + 1,
             };
             let s1 = match i1 { Item(v, _) -> v, Done -> 0 };
             let s1b = match i1b { Item(v, _) -> v, Done -> 0 };

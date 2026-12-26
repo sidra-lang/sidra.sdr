@@ -490,22 +490,3 @@ run(*probe)
 run(*probe, hit=True)
 assert subprocess.run([exe]).returncode == 19
 print("PASS [bundle_pure_sidra]")
-
-# --verified-opt must solve on every build even with the same solver path.
-main.write_text("""verified def reqDiv(x: Int, d: Int): Int
-    requires d > 0
-= x / d
-def main(): Int = reqDiv(10, 2)
-""")
-solver = root / "z3"
-solver.write_text('#!/bin/sh\necho invoked >> "$0.calls"\necho unsat\n')
-solver.chmod(0o755)
-verified = (*probe, "--verified-opt", "--solver", str(solver))
-calls = root / "z3.calls"
-run(*verified)
-before = calls.stat().st_size
-run(*verified)
-assert calls.stat().st_size > before
-solver.unlink()
-assert "failed to invoke SMT solver" in run(*verified, success=False)
-print("PASS [bundle_verified_opt]")

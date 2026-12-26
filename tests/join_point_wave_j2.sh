@@ -68,18 +68,17 @@ def fmtRes(r: Result Int String): String = match r {
     Err(e) -> "Err(" + e + ")",
 }
 
-def runChoiceBoth(stopAt: Int, useErr: Bool): String = {
+def runChoiceOne(stopAt: Int, useErr: Bool, pickVal: Bool): String = {
     let log: Vec String = vecNew();
-    let outs = match branchResult(stopAt, useErr, log) {
-        v -> [fmtRes(v)],
-        effect Choice.pick(), multi k -> {
-            let a = resumeWith(k, true);
-            let b = resumeWith(k, false);
-            listAppend(a, b)
-        },
+    let out = match branchResult(stopAt, useErr, log) {
+        v -> fmtRes(v),
+        effect Choice.pick(), k -> resumeWith(k, pickVal),
     };
-    strJoin(outs, ",") + "|" + strJoin(vecToList(log), ",")
+    out + "|" + strJoin(vecToList(log), ",")
 }
+
+def runChoiceBoth(stopAt: Int, useErr: Bool): String =
+    runChoiceOne(stopAt, useErr, true) + " ; " + runChoiceOne(stopAt, useErr, false)
 
 // Nested defer LIFO + break/continue in cond + guarded match with ?
 def condCtrlAndGuard(limit: Int, opt: Option Int, log: Vec String): Option Int = {
@@ -130,39 +129,36 @@ def inLoopAskWork(log: Vec String): Int / Choice = {
     @s
 }
 
-def runInLoopMultiShot(): String = {
+def runInLoopOneShot(pickVal: Bool): String = {
     let log: Vec String = vecNew();
-    let outs = match inLoopAskWork(log) {
-        v -> [intToStr(v)],
-        effect Choice.pick(), multi k -> {
-            let a = resumeWith(k, true);
-            vecPush(log, if (strLen(strJoin(a, "")) == 1 && strStartsWith(strJoin(a, ""), "0")) "|" else "/");
-            let b = resumeWith(k, false);
-            listAppend(a, b)
-        },
+    let out = match inLoopAskWork(log) {
+        v -> intToStr(v),
+        effect Choice.pick(), k -> resumeWith(k, pickVal),
     };
-    strJoin(outs, ",") + "|" + strJoin(vecToList(log), ",")
+    out + "|" + strJoin(vecToList(log), ",")
+}
+
+def addOkDefer(rl: Cell String): Result Int String = {
+    defer { rl <- @rl + "A" };
+    let x = Ok(5)?;
+    defer { rl <- @rl + "B" };
+    Ok(x + 2)
 }
 
 def main(): Void = {
-    // 1. P0 L3 multi-shot isolation: break vs exit
+    // 1. L3 one-shot break vs exit
     let m1 = runChoiceBoth(3, false);
-    // 2. P0 L3 multi-shot isolation: break vs ? early Err
+    // 2. L3 one-shot break vs ? early Err
     let m2 = runChoiceBoth(2, true);
     // 3. Control in cond + defer hygiene + guarded match ?
     let lg: Vec String = vecNew();
     let c1 = match condCtrlAndGuard(5, Some(10), lg) { Some(v) -> intToStr(v), None -> "None" };
-    // 4. Lexical reify Result + Option with nested defer
+    // 4. Lexical Result ? with nested defer
     let rl = cell "";
-    let rr = reify {
-        defer { rl <- @rl + "A" };
-        let x = Ok(5)?;
-        defer { rl <- @rl + "B" };
-        x + 2
-    };
+    let rr = addOkDefer(rl);
     let rrs = match rr { Ok(v) -> intToStr(v), Err(_) -> "E" };
-    // 5. P0 L3 multi-shot isolation *inside* a loop (effect resumes into break vs continue/normal)
-    let m3 = runInLoopMultiShot();
+    // 5. L3 one-shot inside a loop (effect resumes into break vs continue/normal)
+    let m3 = runInLoopOneShot(true) + " ; " + runInLoopOneShot(false);
     printLn(m1);
     printLn(m2);
     printLn(c1 + "|" + strJoin(vecToList(lg), ","));
@@ -172,11 +168,11 @@ def main(): Void = {
 EOF
 
 cat > "$TMP_DIR/expected.txt" << 'EOF'
-Ok(2),Ok(102)|enter_T,iter_T0,iter_T1,iter_T2,brk_T,iter_T3,bnd_T,outer,enter_F,iter_F0,iter_F1,iter_F2,iter_F3,bnd_F,outer
-Ok(0),Err(e_F)|enter_T,iter_T0,iter_T1,brk_T,iter_T2,bnd_T,outer,enter_F,iter_F0,iter_F1,iter_F2,bnd_F,outer
+Ok(2)|enter_T,iter_T0,iter_T1,iter_T2,brk_T,iter_T3,bnd_T,outer ; Ok(102)|enter_F,iter_F0,iter_F1,iter_F2,iter_F3,bnd_F,outer
+Ok(0)|enter_T,iter_T0,iter_T1,brk_T,iter_T2,bnd_T,outer ; Err(e_F)|enter_F,iter_F0,iter_F1,iter_F2,bnd_F,outer
 52|w1,w2,w4,w5,OUT
 7:BA
-0,6,7|a-1,d0,|,a1,d0,a500,d1,a2,d2,a3,d3,/,a1,d1
+0|a-1,d0 ; 7|a1,d0,a1,d1,a2,d2,a3,d3
 EOF
 
 echo "[1/5] Running Wave J2 L3 multi-shot & control-flow tests on Native (-O2 & --dev) and Eval..."
@@ -224,22 +220,22 @@ else
 fi
 
 if command -v z3 >/dev/null 2>&1; then
-    echo "[4/5] Running Wave J2 sidra verify tests (while + invariant + decreases + ?/break/continue + reify)..."
+    echo "[4/5] Running Wave J2 sidra verify tests (while + invariant + decreases + ?/break/continue)..."
     cat > "$TMP_DIR/j2_verify.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
 
-pub verified def addReifiedRes(a: Result Int Int, b: Result Int Int): Result Int Int
+pub verified def addRes(a: Result Int Int, b: Result Int Int): Result Int Int
     ensures r -> match (a, b, r) {
         (Ok(x), Ok(y), Ok(z)) -> z == x + y,
         (Err(e1), _, Err(e2)) -> e1 == e2,
         (Ok(_), Err(e1), Err(e2)) -> e1 == e2,
         _ -> false,
     }
-= reify {
+= {
     let x = a?;
     let y = b?;
-    x + y
+    Ok(x + y)
 }
 
 pub verified def loopBreakExact(n: Int): Int

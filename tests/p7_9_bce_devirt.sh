@@ -1,6 +1,6 @@
 #!/bin/sh
 # Targeted positive, adversarial, cross-CGU, C-link, & cross-backend tests for P7.9:
-# Zero-Z3 Lightweight Bounds-Check Elimination (`core.bce`) & Small Closure Devirtualization (`core.hof`).
+# Zero-Z3 Lightweight Bounds-Check Elimination (`core.facts`) & Small Closure Devirtualization (`core.hof`).
 set -eu
 
 SIDRA_TEST_PREFIX="sidra_p7_9_tests"

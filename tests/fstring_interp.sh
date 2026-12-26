@@ -239,13 +239,13 @@ end "tail"""" ;
         f"prefix {Pick.value()} suffix"
     } {
         v -> v,
-        effect Pick.value() -> resume(1) + " | " + resume(2),
+        effect Pick.value(), k -> resumeWith(k, 1),
     };
     let msPair = match {
         f"{Pick.value()}-{Pick.value()}"
     } {
         v -> v,
-        effect Pick.value() -> resume(1) + "|" + resume(2),
+        effect Pick.value(), k -> resumeWith(k, 1),
     };
     let b1 = ObsBox { c: cell 10, calls: cell 0 };
     let b2 = ObsBox { c: cell 20, calls: cell 0 };
@@ -253,13 +253,10 @@ end "tail"""" ;
         f"L:{b1} M:{Pick.value()} R:{b2}"
     } {
         v -> v,
-        effect Pick.value() -> {
+        effect Pick.value(), k -> {
             b1.c <- 99;
             b2.c <- 21;
-            let r1 = resume(1);
-            b2.c <- 22;
-            let r2 = resume(2);
-            r1 + " / " + r2
+            resumeWith(k, 1)
         },
     };
     let msNested = match (
@@ -268,7 +265,7 @@ end "tail"""" ;
         }
     ) {
         v -> v,
-        effect Pick.value() -> resume(1) + "|" + resume(2),
+        effect Pick.value(), k -> resumeWith(k, 1),
     };
     let escRef: Cell (() -> String / Pick) = cell (() -> "");
     let _ = match {
@@ -282,7 +279,7 @@ end "tail"""" ;
     };
     let msEsc = match (@escRef)() {
         v -> v,
-        effect Pick.value() -> resume(1) + "|" + resume(2),
+        effect Pick.value(), k -> resumeWith(k, 1),
     };
     let c1 = cell 10;
     let c2 = cell 20;
@@ -290,13 +287,10 @@ end "tail"""" ;
         f"L:{@c1} M:{Pick.value()} R:{@c2}"
     } {
         v -> v,
-        effect Pick.value() -> {
+        effect Pick.value(), k -> {
             c1 <- 99;
             c2 <- 21;
-            let r1 = resume(1);
-            c2 <- 22;
-            let r2 = resume(2);
-            r1 + " / " + r2
+            resumeWith(k, 1)
         },
     };
     let posInline = match f"abc{Inner.get()}:{Position(0)}:{Inner.get()}" {
@@ -307,7 +301,7 @@ end "tail"""" ;
     };
     let posMulti = match f"abc{Pick.value()}:{Position(0)}:{Pick.value()}" {
         v -> v,
-        effect Pick.value() -> resume(1) + "|" + resume(2),
+        effect Pick.value(), k -> resumeWith(k, 1),
     };
     let tr1 = match tryInterp(true) { Ok(s) -> s, Err(e) -> "ERR:" + e };
     let tr2 = match tryInterp(false) { Ok(s) -> s, Err(e) -> "ERR:" + e };
@@ -380,8 +374,8 @@ def trailingUnusedLam = (x: Int) -> x
         '2:identity|-1234567890123|-42|2.5|1.25|true|false|Z',
         '3:(3, 4)|outer inner 007 a}b } 15|matched|21:0009|[1, 2, 3]|2|0002|0002|--identity|"""x|\'\'\'x|(((x|///x|   x|0002|2',
         '4a:1-2-3|eff=[hi]:[ok]|got=0042, raw=42|ERR:boom',
-        '4b:prefix 1 suffix | prefix 2 suffix||1-1|1-2|2-1|2-2||L:B#99 M:1 R:B#21 / L:B#99 M:2 R:B#22||2:2||L:10 M:1 R:21 / L:10 M:2 R:22',
-        '4c:1-1|1-2|2-1|2-2||1-1|1-2|2-1|2-2||abc1:5:1==abc1:5:1||abc1:5:1|abc1:5:2|abc2:5:1|abc2:5:2',
+        '4b:prefix 1 suffix||1-1||L:B#99 M:1 R:B#21||1:1||L:10 M:1 R:21',
+        '4c:1-1||1-1||abc1:5:1==abc1:5:1||abc1:5:1',
         '5a:((3, 4), 99)|(k, true)|Some(7)|00ff|000f|3.14|2.50|000042|0003.5|1.24',
         '5b:[   12]==[   12]|[   12]==[   12]|[  1.5]==[  1.5]|[hi   ]==[hi   ]',
         '6:Some(10)|None|Ok(yes)|Err(5)|[1, 2, 3]|(1, false)',

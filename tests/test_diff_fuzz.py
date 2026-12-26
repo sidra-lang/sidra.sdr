@@ -5,7 +5,7 @@ Multi-Backend Differential Fuzzer & Parity Regression Suite for Sidra.
 Compares independent execution backends on deterministic regressions and
 type-directed randomly generated Sidra programs:
   - Native LLVM -O0 --contracts=check
-  - Native LLVM -O2 --verified-opt
+  - Native LLVM -O2
   - JS backend (--target js) via Node.js (when node is available)
   - WasmGC backend (--target wasm-gc) via Node.js (when node is available)
   - Lean 4 Core Checker & small-step --eval (when --checker is passed)
@@ -384,13 +384,12 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
 
         def run_o2():
             bin_o2 = tmp / f"prog_o2{EXE_EXT}"
-            cmd2 = [cfg["sidra"], "--no-cache", "-O2"]
-            cmd2.append("--verified-opt" if cfg["has_z3"] else "--contracts=erase")
+            cmd2 = [cfg["sidra"], "--no-cache", "-O2", "--contracts=erase"]
             if cfg["runtime"]:
                 cmd2 += ["--runtime", cfg["runtime"]]
             cmd2 += ["-o", str(bin_o2), str(sdr)]
             rc2, _, err2 = run_cmd(cmd2, env=iso_env)
-            o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
+            o2_key = "native_o2"
             if rc2 != 0:
                 return f"[{tag}] {o2_key} compile failed:\n{err2}\n--- SRC ---\n{src}", {}
             return None, {o2_key: run_cmd([str(bin_o2)])}

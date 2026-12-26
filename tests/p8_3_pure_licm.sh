@@ -319,40 +319,10 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # ==============================================================================
-# 3. Verified-Opt (`prepareVerifiedOptCore`) + `--dump-core` + Optional Lean 4 Check
+# 3. `--dump-core` + Optional Lean 4 Check (--verified-opt removed in Wave C1a)
 # ==============================================================================
-cat > "$TMP_DIR/p83_vopt.sdr" << 'EOF'
-use std.str.intToStr
-
-pub verified def vPureSum(s: String, n: Int): Int
-    requires n >= 0
-= {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let len = strLen(s);
-        acc <- @acc + len + @i;
-        i <- @i + 1
-    };
-    @acc
-}
-
-def main(): Void = {
-    let r1 = vPureSum("sidra", 4);
-    printLn("v:" + intToStr(r1))
-}
-EOF
-
-if command -v z3 >/dev/null 2>&1; then
-    "$ABS_SIDRA_BIN" --verified-opt --dump-core "$TMP_DIR/p83_vopt.sdrcore" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p83_vopt$EXE_EXT" "$TMP_DIR/p83_vopt.sdr"
-    assert_eq "p83_verified_opt" "v:26" "$("$TMP_DIR/p83_vopt$EXE_EXT")"
-fi
-
 "$ABS_SIDRA_BIN" -e --dump-core "$TMP_DIR/p83_positive.sdrcore" -O2 -o "$TMP_DIR/p83_pos_core.ll" "$TMP_DIR/p83_positive.sdr"
 if [ -x "./formal/.lake/build/bin/sidra-check" ]; then
-    if [ -f "$TMP_DIR/p83_vopt.sdrcore" ]; then
-        ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_vopt.sdrcore"
-    fi
     ./formal/.lake/build/bin/sidra-check "$TMP_DIR/p83_positive.sdrcore"
     echo "PASS [p83_lean_verify_core]: formal sidra-check accepted optimized Core IR"
     PASS=$((PASS + 1))
