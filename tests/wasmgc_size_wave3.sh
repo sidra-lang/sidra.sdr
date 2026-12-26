@@ -915,4 +915,146 @@ const { pathToFileURL } = require("url");
     assert_eq "wave3_export_bucket_linear_${n_exp}" "true|22|22" "$N_OUT"
 done
 
-echo "All $PASS WasmGC Wave 3 tests passed!"
+# 7. Wave 4 regressions: global init with lets/closures, self-recursive & 1-fv closures,
+#    TmApplyCls concrete-local reuse, multi-field TmMatch aliasing, side-effecting unused TmLet,
+#    and bytecode invariant (0 dead local.tee across all compiled functions).
+cat > "$TMP_DIR/wave4_locals.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+
+data Triple { a: Int, b: Int, c: Int }
+
+def gCounter: Cell Int = cell 0
+def gInitFn: Int -> Int = {
+    let base = { gCounter <- @gCounter + 10; @gCounter };
+    let unused = { gCounter <- @gCounter + 5; 999 };
+    (x: Int) -> x + base
+}
+
+def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
+
+def selfRecSum(n: Int): Int = {
+    let rec = (k: Int) -> if (k <= 0) 0 else k + rec(k - 1);
+    rec(n)
+}
+
+def singleFvClosure(k: Int): Int -> Int = (x: Int) -> x + k
+
+def matchAliasSum(t: Triple): Int = match t {
+    Triple { a: x, b: y, c: z } -> x + y * 2 + z * 3,
+}
+
+def directSingleUseCls(n: Int): Int = {
+    let f = if (n > 0) ((x: Int) -> x + n) else ((x: Int) -> x * 2);
+    f(7)
+}
+
+pub extern "wave4_run" def wave4Run(n: Int): Int = {
+    let side = { gCounter <- @gCounter + 1; 42 };
+    let addK = singleFvClosure(n);
+    let r1 = applyTwice(addK, 3);
+    let r2 = selfRecSum(n);
+    let r3 = matchAliasSum(Triple { a: 1, b: 2, c: 3 });
+    let r4 = gInitFn(n);
+    let r5 = directSingleUseCls(n);
+    r1 + r2 + r3 + r4 + r5 + @gCounter
+}
+
+def main(): Void = ()
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache --no-main --target wasm-gc -O2 \
+    -o "$TMP_DIR/wave4_locals.wasm" "$TMP_DIR/wave4_locals.sdr"
+"$PYTHON" - "$TMP_DIR/wave4_locals.wasm" << 'PY'
+import sys
+from pathlib import Path
+buf = Path(sys.argv[1]).read_bytes()
+def uleb(b, p):
+    r = s = 0
+    while True:
+        x = b[p]; p += 1
+        r |= (x & 0x7f) << s
+        if not (x & 0x80): return r, p
+        s += 7
+def sleb(b, p):
+    r = s = 0
+    while True:
+        x = b[p]; p += 1
+        r |= (x & 0x7f) << s; s += 7
+        if not (x & 0x80):
+            if x & 0x40: r |= -(1 << s)
+            return r, p
+def skip_vt(b, p):
+    t = b[p]; p += 1
+    if t in (0x63, 0x64): _, p = sleb(b, p)
+    return p
+def skip_bt(b, pos):
+    t = b[pos]
+    if t in (0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x6c, 0x6e): return pos + 1
+    if t in (0x63, 0x64): _, pos = sleb(b, pos + 1); return pos
+    _, pos = sleb(b, pos); return pos
+p = 8; code = b""
+while p < len(buf):
+    sid = buf[p]; p += 1; sz, p = uleb(buf, p)
+    if sid == 10: code = buf[p:p+sz]; break
+    p += sz
+q = 0; nf, q = uleb(code, q)
+dead_tees = 0
+for _ in range(nf):
+    fsz, q = uleb(code, q); end = q + fsz
+    nl, q = uleb(code, q)
+    for _ in range(nl): _, q = uleb(code, q); q = skip_vt(code, q)
+    gets = {}; tees = {}
+    while q < end:
+        op = code[q]; q += 1
+        if op in (0x02, 0x03, 0x04): q = skip_bt(code, q)
+        elif op == 0x20: idx, q = uleb(code, q); gets[idx] = gets.get(idx, 0) + 1
+        elif op == 0x22: idx, q = uleb(code, q); tees[idx] = tees.get(idx, 0) + 1
+        elif op in (0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x21, 0x23, 0x24, 0xd2): _, q = uleb(code, q)
+        elif op == 0x0e:
+            nt, q = uleb(code, q)
+            for _ in range(nt + 1): _, q = uleb(code, q)
+        elif op in (0x11, 0x13): _, q = uleb(code, q); _, q = uleb(code, q)
+        elif op == 0x1c:
+            nt, q = uleb(code, q)
+            for _ in range(nt): q = skip_vt(code, q)
+        elif 0x28 <= op <= 0x3e: _, q = uleb(code, q); _, q = uleb(code, q)
+        elif op in (0x3f, 0x40): _, q = uleb(code, q)
+        elif op in (0x41, 0x42): _, q = sleb(code, q)
+        elif op == 0x43: q += 4
+        elif op == 0x44: q += 8
+        elif op == 0xd0: _, q = sleb(code, q)
+        elif op in (0xd5, 0xd6): _, q = uleb(code, q)
+        elif op == 0xfb:
+            sub, q = uleb(code, q)
+            if sub in (0,1,6,7,11,12,13,14,16): _, q = uleb(code, q)
+            elif sub in (2,3,4,5,8,9,10,17): _, q = uleb(code, q); _, q = uleb(code, q)
+            elif sub in (20,21,22,23): _, q = sleb(code, q)
+            elif sub in (24,25): q += 1; _, q = uleb(code, q); _, q = sleb(code, q); _, q = sleb(code, q)
+        elif op == 0xfc:
+            sub, q = uleb(code, q)
+            if sub in (8,10,12,14): _, q = uleb(code, q); _, q = uleb(code, q)
+            elif sub in (9,11,13,15,16,17): _, q = uleb(code, q)
+        elif op == 0xfd:
+            sub, q = uleb(code, q)
+            if sub in (12, 13): q += 16
+            elif sub in (0,1,2,3,4,5,6,7,8,9,10,11,92,93): _, q = uleb(code, q); _, q = uleb(code, q)
+            elif 21 <= sub <= 34: q += 1
+    for loc, cnt in tees.items():
+        if gets.get(loc, 0) == 0: dead_tees += cnt
+assert dead_tees == 0, f"expected 0 dead local.tee in Wave 4 output, got {dead_tees}"
+PY
+W4_OUT="$(node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const bytes = fs.readFileSync(process.argv[1]);
+  if (!WebAssembly.validate(bytes)) { console.error("INVALID WAVE4 WASM"); process.exit(1); }
+  const mod = await import(pathToFileURL(process.argv[2]).href);
+  const inst = await mod.instantiate(bytes);
+  // n=4: r1=(3+4+4)=11, r2=10, r3=1+4+9=14, r4=4+10=14, r5=7+4=11, gCounter=10+5+1=16 -> sum=76
+  console.log(String(inst.exports.wave4_run(4n)));
+})();
+' "$TMP_DIR/wave4_locals.wasm" "$TMP_DIR/wave4_locals.mjs")"
+assert_eq "wave4_locals_and_zero_dead_tee" "76" "$W4_OUT"
+
+echo "All $PASS WasmGC Wave 3+4 tests passed!"
