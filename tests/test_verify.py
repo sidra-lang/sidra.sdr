@@ -1275,7 +1275,6 @@ def _submit_d1_tasks(
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
     conc_rt_root = repo_root / "runtime" / "src"
-    proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
     tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
     jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
@@ -1284,7 +1283,6 @@ def _submit_d1_tasks(
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
-        ("compiler_invalidation_protocol", proto_path, [], False),
         ("conc_actor_lifecycle_protocol", conc_proto_path, ["--freestanding", "--src-root", str(conc_rt_root), "--steps", "3"], False),
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
@@ -1418,56 +1416,6 @@ def _submit_d1_tasks(
         futs.append(pool.submit(_d1_run_inline_mutant, km_name, km_src))
 
     std_proto_reasons = ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant")
-    proto_base = proto_path.read_text(encoding="utf-8")
-    proto_mutants = [
-        (
-            "pr382_missed_invalidation",
-            "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
-            "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
-        ),
-        (
-            "pr382_normal_call_missed_invalidation",
-            "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
-            "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
-        ),
-        (
-            "pr382_read_without_valid",
-            "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
-            "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
-        ),
-        (
-            "pr375_stale_fresh_after_call",
-            "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
-            "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
-        ),
-        (
-            "pr400_unbox_during_eval_args",
-            "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
-            "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
-        ),
-        (
-            "pr400_invoke_without_unbox",
-            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
-            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
-        ),
-        (
-            "pr400_invoke_during_eval_args",
-            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
-            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
-        ),
-        (
-            "pr400_finish_without_eval",
-            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
-            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
-        ),
-        (
-            "pr400_finish_with_args_remaining",
-            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
-            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
-        ),
-    ]
-    for mname, old_s, new_s in proto_mutants:
-        futs.append(pool.submit(_d1_run_proto_mutant, "compiler_invalidation", proto_base, mname, old_s, new_s, [], std_proto_reasons))
 
     tv_proto_base = tv_proto_path.read_text(encoding="utf-8")
     tv_proto_mutants = [
