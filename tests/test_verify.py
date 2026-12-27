@@ -1932,12 +1932,19 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ])
             assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
 
-            # Wave P1 negative mutants for ST-only specialization, MT reach gate, mutable slot sync, and field narrowing
+            # Wave P1 negative mutants covering every production ST/MT, semantic-key, UInt16,
+            # actor-thunk, slot-sync, field-mode, CGU-cache, and linkonce-symbol decision kernel
             p1_mt_mutants = [
                 (
                     "p1_st_spec_ignores_always_mt",
                     "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
                     "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
+                    "rcShouldSpecializeStOnly",
+                ),
+                (
+                    "p1_st_spec_ignores_publish_flag",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || isHeapBox)",
                     "rcShouldSpecializeStOnly",
                 ),
                 (
@@ -1947,16 +1954,52 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "rcAllowMtReachNarrowing",
                 ),
                 (
-                    "p1_mut_slot_drops_gcpin_sync",
-                    "= needsRc && !isHostStack\n    && (if (isNonSendContainer) programHasGcPin\n        else (programHasConc || programHasGcPin || hasExportsOrCallbacks))",
-                    "= needsRc && !isHostStack\n    && (if (isNonSendContainer) false\n        else (programHasConc || programHasGcPin || hasExportsOrCallbacks))",
+                    "p1_sem_key_allows_truncated",
+                    "= !hasTyVar && !truncated",
+                    "= !hasTyVar",
+                    "rcCanReuseSemanticKey",
+                ),
+                (
+                    "p1_u16_ignores_user_adt",
+                    "= isFreestanding && !isUserAdt",
+                    "= isFreestanding",
+                    "rcBuiltinUInt16IsScalar",
+                ),
+                (
+                    "p1_actor_init_crosses_thread",
+                    "= !isActorInit && isConcBoundary",
+                    "= isConcBoundary",
+                    "rcThunkResultCrossesThread",
+                ),
+                (
+                    "p1_mut_slot_drops_mt_container",
+                    "= containerMode == RcBiasedMt || programHasGcPin",
+                    "= programHasGcPin",
                     "rcMutSlotNeedsMtSync",
                 ),
                 (
-                    "p1_narrow_field_drops_st_override",
-                    "    (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n    _ -> RcStOnly,",
-                    "    (RcBiasedMt, _) -> RcBiasedMt,\n    _ -> RcStOnly,",
-                    "rcNarrowFieldMode",
+                    "p1_resolve_field_downgrades_boxed",
+                    "= if (!isOuterUpperBound) fieldMode\n    else match (outerMode, fieldMode) {",
+                    "= if (false) fieldMode\n    else match (outerMode, fieldMode) {",
+                    "rcResolveFieldMode",
+                ),
+                (
+                    "p1_cgu_cache_skips_mt_reach",
+                    "= hasConc && !hasExports && !hasCallbacks && hasMtReachMap",
+                    "= false",
+                    "rcCguPreCacheIncludeMtReachKeys",
+                ),
+                (
+                    "p1_linkonce_ignores_reserved",
+                    "= isMultiCgu && !isCompact && !isWindows && !nameReserved",
+                    "= isMultiCgu && !isCompact && !isWindows",
+                    "rcSharedHelperCanUseLinkOnce",
+                ),
+                (
+                    "p1_policy_id_aliases_quiescent",
+                    "    + (if (mayCycle) 2 else 0)\n    + (if (allowQuiescent) 1 else 0)",
+                    "    + (if (mayCycle) 2 else 0)",
+                    "rcHelperPolicyId",
                 ),
             ]
             for mname, old_s, new_s, fn_nm in p1_mt_mutants:
@@ -1969,6 +2012,13 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
                 ])
                 assert rm.returncode == 1, f"Wave P1 mt_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert len(failed_obs) == 1, (mname, dm)
+                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
+                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
+                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
 
         mut_tag = f"{len(rc_hdr_mutants)} mutants" if run_mutants else "fast"
         print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv + Wave P1 mutants")

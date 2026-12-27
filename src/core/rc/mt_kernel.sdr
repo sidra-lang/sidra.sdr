@@ -2,8 +2,12 @@
 // (`core.rc.mt_kernel`)
 //
 // Zero-dependency Spec-First single source of truth shared by:
-//   - `src/core/rc/classify.sdr`      (static `!Send` / publish-boundary ST-only specialization)
-//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade, mutable slot sync, field mode narrowing, unbox fast-move)
+//   - `src/core/rc/classify.sdr`      (static `!Send` / publish-boundary ST-only specialization,
+//                                      semantic key reuse gate, freestanding UInt16 scalar gate)
+//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade, actor/task thunk boxing, mutable slot sync,
+//                                      field mode resolution, shared helper policy & unbox fast-move)
+//   - `src/codegen/ir.sdr`            (multi-CGU `linkonce_odr` shared helper symbol reservation gate)
+//   - `src/build_cache.sdr`           (multi-CGU pre-cache RC reachability fingerprint gate)
 //
 // Proves via `sidra verify --equiv`:
 //   - `rcDupStOnlyFast=rcDupBiasedOnSt`   (ST-only dup == Biased dup on `rc in [0, INT32_MAX]`)
@@ -108,50 +112,145 @@ pub verified def rcAllowMtReachNarrowing(
         (isIncrementalDev ==> !r)
         && (hasExportsOrCallbacks ==> !r)
         && (hadConservativeBailout ==> !r)
-        && (r <==> (!isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout))
+        && ((!isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout) ==> r)
 = !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout
 
-// Decides whether a mutable container slot write (`Cell`, inline `Cell`, `MutArray`)
-// requires the dynamic `curRc < 0` MT promotion & `rc_mt_cycle_lock` guard:
-//   1. Non-RC payloads or stack-allocated host containers never require MT slot sync.
-//   2. `!Send` containers (`Cell`, `MutArray`, inline-`Cell` ADTs) cannot cross any
-//      `Send`-checked concurrency publish boundary and are skipped by global MT promotion;
-//      they can ONLY transition to `rc < 0` if `gcPin` is present in the program.
-//   3. Non-`!Send` containers conservatively require MT sync whenever concurrency,
-//      `gcPin`, or C exports/callbacks are present.
-pub verified def rcMutSlotNeedsMtSync(
-    needsRc: Bool,
-    isHostStack: Bool,
-    isNonSendContainer: Bool,
-    programHasConc: Bool,
-    programHasGcPin: Bool,
-    hasExportsOrCallbacks: Bool
+// Semantic cache / dedup / descriptor key reuse gate:
+// Keys that contain an unresolved type variable or hit a depth/node truncation budget
+// are imprecise and MUST NOT be used to deduplicate reachability traversal, memoize
+// RC modes, or reuse generated aggregate/descriptor/reset helpers across distinct types.
+pub verified def rcCanReuseSemanticKey(
+    hasTyVar: Bool,
+    truncated: Bool
 ): Bool
     ensures r ->
-        ((!needsRc || isHostStack) ==> !r)
-        && ((isNonSendContainer && !programHasGcPin) ==> !r)
-        && ((needsRc && !isHostStack && isNonSendContainer) ==> (r <==> programHasGcPin))
-        && ((needsRc && !isHostStack && !isNonSendContainer) ==> (r <==> (programHasConc || programHasGcPin || hasExportsOrCallbacks)))
-= needsRc && !isHostStack
-    && (if (isNonSendContainer) programHasGcPin
-        else (programHasConc || programHasGcPin || hasExportsOrCallbacks))
+        (hasTyVar ==> !r)
+        && (truncated ==> !r)
+        && ((!hasTyVar && !truncated) ==> r)
+= !hasTyVar && !truncated
 
-// Per-field mode narrowing (lattice meet) when traversing an aggregate value:
-// An aggregate's outer mode is the join of its fields, so an individual pointer field
-// whose own static classification is `RcStOnly` can safely narrow `RcBiasedMt -> RcStOnly`,
-// while `RcNone` on either side suppresses RC emission.
-pub verified def rcNarrowFieldMode(outerMode: RcMode, fieldMode: RcMode): RcMode
-    ensures r -> rcModeRank(r) <= rcModeRank(outerMode)
-        && rcModeRank(r) <= rcModeRank(fieldMode)
-        && ((outerMode == RcNone || fieldMode == RcNone) <==> r == RcNone)
-        && ((outerMode == RcBiasedMt && fieldMode == RcBiasedMt) <==> r == RcBiasedMt)
-        && ((outerMode != RcNone && fieldMode != RcNone && (outerMode == RcStOnly || fieldMode == RcStOnly)) <==> r == RcStOnly)
-= match (outerMode, fieldMode) {
-    (RcNone, _) -> RcNone,
-    (_, RcNone) -> RcNone,
-    (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,
-    _ -> RcStOnly,
-}
+// Freestanding `UInt16` scalar gate:
+// Matches `core.layout.isBuiltinUInt16Con` so user-defined `data UInt16 { ... }` in hosted
+// or freestanding mode is NEVER misclassified as a non-RC scalar (`RcNone`).
+pub verified def rcBuiltinUInt16IsScalar(
+    isFreestanding: Bool,
+    isUserAdt: Bool
+): Bool
+    ensures r ->
+        (isUserAdt ==> !r)
+        && (!isFreestanding ==> !r)
+        && ((isFreestanding && !isUserAdt) ==> r)
+= isFreestanding && !isUserAdt
+
+// Thunk return cross-thread handoff rule:
+//   - `Task` / `Fiber` thunks return results across threads to awaiting callers (`true`).
+//   - `Actor` init thunks run on the actor thread and their `state_box` stays strictly
+//     confined to that actor thread for its entire lifetime (`false` — never promotes
+//     `!Send` actor state to MT, matching direct-pointer and aggregate state uniformly).
+//   - Layer 3 effect thunks run on the local fiber (`false`).
+pub verified def rcThunkResultCrossesThread(
+    isActorInit: Bool,
+    isConcBoundary: Bool
+): Bool
+    ensures r ->
+        (isActorInit ==> !r)
+        && (!isConcBoundary ==> !r)
+        && ((!isActorInit && isConcBoundary) ==> r)
+= !isActorInit && isConcBoundary
+
+// Mutable container slot-write synchronization rule (`Cell`, inline `Cell`, `MutArray`):
+// Any container whose own static RC mode is `RcBiasedMt` OR any mutable container in a
+// program using `gcPin` MUST retain the dynamic `curRc < 0` MT promotion & `rc_mt_cycle_lock`
+// guard. `!Send` containers in `gcPin`-free programs stay strictly ST (`rc > 0`, never
+// registered in `gRcMtRoots`) and emit direct non-atomic slot loads/stores.
+pub verified def rcMutSlotNeedsMtSync(
+    containerMode: RcMode,
+    programHasGcPin: Bool
+): Bool
+    ensures r ->
+        (containerMode == RcBiasedMt ==> r)
+        && (programHasGcPin ==> r)
+        && ((containerMode != RcBiasedMt && !programHasGcPin) ==> !r)
+= containerMode == RcBiasedMt || programHasGcPin
+
+// Per-field RC mode resolution during value traversal & boxed ADT cleanup:
+//   - When `isOuterUpperBound == true` (unboxed value aggregates whose outer mode is the
+//     lattice join of their fields), narrowing `outerMode` with `fieldMode` via lattice meet
+//     safely lowers ST fields inside mixed MT aggregates while preserving MT fields.
+//   - When `isOuterUpperBound == false` (independent fields of a boxed ADT shell, e.g. a
+//     stack-allocated `local Big` holding an MT `String`), the outer shell mode is NOT an
+//     upper bound on independent fields, so the field's own `fieldMode` MUST be preserved.
+pub verified def rcResolveFieldMode(
+    isOuterUpperBound: Bool,
+    outerMode: RcMode,
+    fieldMode: RcMode
+): RcMode
+    ensures r ->
+        (!isOuterUpperBound ==> r == fieldMode)
+        && ((isOuterUpperBound && (outerMode == RcNone || fieldMode == RcNone)) ==> r == RcNone)
+        && ((isOuterUpperBound && outerMode == RcBiasedMt) ==> r == fieldMode)
+        && (isOuterUpperBound ==> (rcModeRank(r) <= rcModeRank(outerMode) && rcModeRank(r) <= rcModeRank(fieldMode)))
+= if (!isOuterUpperBound) fieldMode
+    else match (outerMode, fieldMode) {
+        (RcNone, _) -> RcNone,
+        (_, RcNone) -> RcNone,
+        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,
+        _ -> RcStOnly,
+    }
+
+// Single source of truth shared between `codegen/rc_emit` and `build_cache` for whether
+// closed-world `coRcMtReachableKeys` actively narrows per-type RC modes in non-boot CGUs.
+// Whenever `true`, `buildCguPreCacheCtx` MUST include the sorted reachability fingerprint
+// in `cpcEnvFp` so cross-module publish changes invalidate stale CGU objects.
+pub verified def rcCguPreCacheIncludeMtReachKeys(
+    hasConc: Bool,
+    hasExports: Bool,
+    hasCallbacks: Bool,
+    hasMtReachMap: Bool
+): Bool
+    ensures r ->
+        (!hasConc ==> !r)
+        && (hasExports ==> !r)
+        && (hasCallbacks ==> !r)
+        && (!hasMtReachMap ==> !r)
+        && ((hasConc && !hasExports && !hasCallbacks && hasMtReachMap) ==> r)
+= hasConc && !hasExports && !hasCallbacks && hasMtReachMap
+
+// Multi-CGU shared `linkonce_odr hidden` RC helper legality gate:
+// Coalescing across CGUs requires multi-CGU non-compact ELF/Mach-O emission AND a symbol
+// name that does NOT collide with any whole-program reserved export/extern/user function.
+pub verified def rcSharedHelperCanUseLinkOnce(
+    isMultiCgu: Bool,
+    isCompact: Bool,
+    isWindows: Bool,
+    nameReserved: Bool
+): Bool
+    ensures r ->
+        (nameReserved ==> !r)
+        && (!isMultiCgu ==> !r)
+        && (isCompact ==> !r)
+        && (isWindows ==> !r)
+        && ((isMultiCgu && !isCompact && !isWindows && !nameReserved) ==> r)
+= isMultiCgu && !isCompact && !isWindows && !nameReserved
+
+// Injective policy identifier for shared RC pointer helpers (`dup`/`drop` x `st`/`mt` x
+// `cyc`/`plain` x quiescent-enabled/`_nq`), guaranteeing distinct ABI/quiescent policies
+// never share the same `linkonce_odr` symbol name across CGUs.
+pub verified def rcHelperPolicyId(
+    isDrop: Bool,
+    isMt: Bool,
+    mayCycle: Bool,
+    allowQuiescent: Bool
+): Int
+    ensures r -> r >= 0 && r < 16
+        && ((r >= 8) <==> isDrop)
+        && (((r & 4) != 0) <==> isMt)
+        && (((r & 2) != 0) <==> mayCycle)
+        && (((r & 1) != 0) <==> allowQuiescent)
+= (if (isDrop) 8 else 0)
+    + (if (isMt) 4 else 0)
+    + (if (mayCycle) 2 else 0)
+    + (if (allowQuiescent) 1 else 0)
 
 // Dynamically initialized non-deeply-immutable `Send` globals (e.g. a top-level `Send` closure
 // capturing heap `String`s) MUST run `rc_mark_mt` BEFORE `rc_mark_shell_immortal` in concurrent

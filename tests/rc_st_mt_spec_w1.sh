@@ -232,10 +232,11 @@ for p in sys.argv[1:]:
     )
 PY
 
-# 4. Deep diamond DAG + non-regular polymorphic recursion (linear time & fail-closed budget)
+# 4. Deep diamond DAG (including global) + published non-regular polymorphic recursion (`pin`)
 cat > "$TMP_DIR/dag_nonreg.sdr" << 'EOF'
 use std.str.intToStr
 use std.conc.{spawn, await}
+use sys.rc.{pin, deref, unpin}
 
 data D0 { D0V(Int, String) }
 data D1 { D1V(D0, D0) }
@@ -254,8 +255,8 @@ data Nest a {
     NStep(Nest (a, a)),
 }
 
-def main(): Void = {
-    let x0 = D0V(3, "dag");
+def makeDag(tag: String): D10 = {
+    let x0 = D0V(3, tag);
     let x1 = D1V(x0, x0);
     let x2 = D2V(x1, x1);
     let x3 = D3V(x2, x2);
@@ -265,12 +266,20 @@ def main(): Void = {
     let x7 = D7V(x6, x6);
     let x8 = D8V(x7, x7);
     let x9 = D9V(x8, x8);
-    let x10 = D10V(x9, x9);
+    D10V(x9, x9)
+}
+
+def gDag: D10 = makeDag("dag")
+
+def main(): Void = {
+    let x10 = gDag;
     let n: Nest Int = NStep(NLeaf((4, 5)));
+    let hn = pin(n);
     let t = spawn(() -> match x10 {
         D10V(D9V(D8V(D7V(D6V(D5V(D4V(D3V(D2V(D1V(D0V(v, s), _), _), _), _), _), _), _), _), _), _) -> v + strLen(s),
     });
-    let nv = match n { NStep(NLeaf((a, b))) -> a + b, _ -> 0 };
+    let nv = match deref(hn) { NStep(NLeaf((a, b))) -> a + b, _ -> 0 };
+    unpin(hn);
     printLn(intToStr(await(t)) + ":" + intToStr(nv))
 }
 EOF
@@ -389,4 +398,444 @@ assert "@__sdr_rc_dup_cyc_st(" not in body and "@__sdr_rc_drop_cyc_st(" not in b
 )
 PY
 
-echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, order independence, DAG/non-regular, JOBS=1/4, nested join closure & closure sig MT OK"
+# 8. P1-1 Tuple dedup preserves arrow signatures (`pairmem`)
+cat > "$TMP_DIR/p1_1_pairmem.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+pub def testPair(x: Int): Int = {
+    let s = "foo" + intToStr(x);
+    let k = "bar" + intToStr(x);
+    let f = (i: Int) -> i + strLen(s);
+    let g = (i: Bool) -> if (i) strLen(k) else 2;
+    let a = mvarNew((f, x));
+    let b = mvarNew((g, x));
+    let (fa, _) = mvarTake(a);
+    let (gb, _) = mvarTake(b);
+    fa(x) + gb(true)
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + testPair(@i);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_1_pairmem.ll" "$TMP_DIR/p1_1_pairmem.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_1_pairmem$EXE_EXT" "$TMP_DIR/p1_1_pairmem.sdr"
+OUT_P11=$("$TMP_DIR/p1_1_pairmem$EXE_EXT")
+case "$OUT_P11" in
+    *:0) ;;
+    *) echo "FAIL [p1_1_pairmem]: expected 0 retained bytes, got $OUT_P11"; exit 1 ;;
+esac
+
+# 9. P1-2 Generic transparent wrapper & Option null-niche preserve distinct closure signatures (`wrapmem` & `optionmem`)
+cat > "$TMP_DIR/p1_2_wrapmem.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+data W a { Wrap(a) }
+pub def testWrap(x: Int): Int = {
+    let s = "foo" + intToStr(x);
+    let k = "bar" + intToStr(x);
+    let f = (i: Int) -> i + strLen(s);
+    let g = (i: Bool) -> if (i) strLen(k) else 2;
+    let a = mvarNew(Wrap(f));
+    let b = mvarNew(Wrap(g));
+    let Wrap(fa) = mvarTake(a);
+    let Wrap(gb) = mvarTake(b);
+    fa(x) + gb(true)
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + testWrap(@i);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_2_wrapmem$EXE_EXT" "$TMP_DIR/p1_2_wrapmem.sdr"
+OUT_P12W=$("$TMP_DIR/p1_2_wrapmem$EXE_EXT")
+case "$OUT_P12W" in
+    *:0) ;;
+    *) echo "FAIL [p1_2_wrapmem]: expected 0 retained bytes, got $OUT_P12W"; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/p1_2_optionmem.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+use std.option.{Some, None}
+pub def testOpt(x: Int): Int = {
+    let s = "foo" + intToStr(x);
+    let k = "bar" + intToStr(x);
+    let f = (i: Int) -> i + strLen(s);
+    let g = (i: Bool) -> if (i) strLen(k) else 2;
+    let a = mvarNew(Some(f));
+    let b = mvarNew(Some(g));
+    let aa = mvarTake(a);
+    let bb = mvarTake(b);
+    match (aa, bb) { (Some(fa), Some(gb)) -> fa(x) + gb(true), _ -> 0 }
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + testOpt(@i);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_2_optionmem$EXE_EXT" "$TMP_DIR/p1_2_optionmem.sdr"
+OUT_P12O=$("$TMP_DIR/p1_2_optionmem$EXE_EXT")
+case "$OUT_P12O" in
+    *:0) ;;
+    *) echo "FAIL [p1_2_optionmem]: expected 0 retained bytes, got $OUT_P12O"; exit 1 ;;
+esac
+
+# 10. P1-3 Array destructor descriptors distinguish ST vs MT closure element signatures (`descmt`)
+cat > "$TMP_DIR/p1_3_descmt.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarRead, spawn, await}
+use std.str.intToStr
+pub def testDesc(x: Int): Int = {
+    let s = "foo" + intToStr(x);
+    let k = "bar" + intToStr(x);
+    let f = (i: Int) -> i + strLen(s);
+    let g = (i: Bool) -> if (i) strLen(k) else 2;
+    let a = arrayNew(3, (f, x));
+    let p = mvarNew(g);
+    let t = spawn(() -> { let z = mvarRead(p); z(false) });
+    let b = arrayNew(3, (mvarRead(p), x));
+    let (fa, _) = arrayGet(a, x);
+    let (gb, _) = arrayGet(b, x);
+    fa(x) + gb(true) + await(t)
+}
+def main(): Void = printLn(intToStr(testDesc(2)))
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_3_descmt.ll" "$TMP_DIR/p1_3_descmt.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_3_descmt$EXE_EXT" "$TMP_DIR/p1_3_descmt.sdr"
+OUT_P13=$("$TMP_DIR/p1_3_descmt$EXE_EXT")
+if [ "$OUT_P13" != "12" ]; then
+    echo "FAIL [p1_3_descmt]: expected 12, got $OUT_P13"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/p1_3_descmt.ll" << 'PY'
+import re, sys
+ll = open(sys.argv[1], encoding="utf-8").read()
+# Verify ST vs MT closure tuple arrays get distinct descriptors (`_st` vs MT `__sdr_rc_drop_child_fast`)
+arr_descs = [
+    (did, body)
+    for did, body in re.findall(r"define internal void @__sdr_rc_drop_desc_(\d+)\(ptr %p, ptr %ctx\)[^\n]*\{(.*?)\n\}", ll, re.S)
+    if "extractvalue { ptr, i64 }" in body
+]
+assert len(arr_descs) >= 2, f"expected >=2 distinct array drop descriptors, found {len(arr_descs)}"
+assert any("@__sdr_rc_drop_child_fast_st(" in body for _, body in arr_descs), f"expected ST array descriptor:\n{arr_descs}"
+assert any("@__sdr_rc_drop_child_fast(" in body for _, body in arr_descs), f"expected MT array descriptor:\n{arr_descs}"
+PY
+
+# 11. P1-4 Actor init thunk keeps `!Send` aggregate state strictly ST (matches direct pointer state)
+cat > "$TMP_DIR/p1_4_actorcls.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{actorSpawn, actorAsk, actorStop}
+def main(): Void = {
+    let a = actorSpawn(() -> (cell ((i: Int) -> i + 1), 2));
+    let res = actorAsk(a, st -> {
+        let (c, i) = st;
+        c <- ((n: Int) -> n + i);
+        (@c)(1)
+    });
+    let b = actorSpawn(() -> cell ((i: Int) -> i + 10));
+    let res2 = actorAsk(b, c -> {
+        c <- ((n: Int) -> n + 20);
+        (@c)(5)
+    });
+    printLn(intToStr(res) + ":" + intToStr(res2));
+    actorStop(a);
+    actorStop(b)
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_4_actorcls.ll" "$TMP_DIR/p1_4_actorcls.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_4_actorcls$EXE_EXT" "$TMP_DIR/p1_4_actorcls.sdr"
+OUT_P14=$("$TMP_DIR/p1_4_actorcls$EXE_EXT")
+if [ "$OUT_P14" != "3:25" ]; then
+    echo "FAIL [p1_4_actorcls]: expected 3:25, got $OUT_P14"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/p1_4_actorcls.ll" << 'PY'
+import re, sys
+ll = open(sys.argv[1], encoding="utf-8").read()
+runners = re.findall(r"define internal ptr @__sdr_actor_init_runner__[^\n]*\{(.*?)\n\}", ll, re.S)
+assert len(runners) >= 1, "expected __sdr_actor_init_runner__ for actorSpawn"
+for r in runners:
+    assert "@rc_mark_mt_managed(" not in r, f"actor init runner must not mark !Send actor state MT:\n{r}"
+PY
+
+# 12. P1-5 Stack-allocated boxed ADT preserves independent MT field mode (`stackmem`)
+cat > "$TMP_DIR/p1_5_stackmem.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.str.intToStr
+use std.conc.{mvarNew, mvarTake}
+data Big { s: String, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int }
+def readBox(x: local Big): Int = x.a + x.i
+pub def testStack(s: String): Int = {
+    let b = local Big { s: s, a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 1 };
+    readBox(b)
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + testStack(mvarTake(mvarNew("s" + intToStr(@i))));
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_5_stackmem.ll" "$TMP_DIR/p1_5_stackmem.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_5_stackmem$EXE_EXT" "$TMP_DIR/p1_5_stackmem.sdr"
+OUT_P15=$("$TMP_DIR/p1_5_stackmem$EXE_EXT")
+if [ "$OUT_P15" != "2000:0" ]; then
+    echo "FAIL [p1_5_stackmem]: expected 2000:0, got $OUT_P15"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/p1_5_stackmem.ll" << 'PY'
+import re, sys
+ll = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"define [^\n]*@__sdr_fn_testStack\([^\n]*\{(.*?)\n\}", ll, re.S)
+assert m, "testStack missing in p1_5_stackmem.ll"
+assert "@__sdr_rc_drop_mt(" in m.group(1), f"expected MT drop for MT String field inside local Big:\n{m.group(1)}"
+assert "@__sdr_rc_drop_st(" not in m.group(1), f"must not downgrade MT String field to ST drop:\n{m.group(1)}"
+PY
+
+# 13. P1-6 User-defined `data UInt16 { item: String }` is not misclassified as RcNone (`u16zero` & `u16arr`)
+cat > "$TMP_DIR/p1_6_u16.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.str.intToStr
+data UInt16 { item: String }
+pub def testZero(x: Int): Int = {
+    let w = UInt16 { item: "value-" + intToStr(x) };
+    let a = arrayNew(0, w);
+    arrayLen(a) + strLen(w.item)
+}
+pub def testArr(x: Int): Int = {
+    let w = UInt16 { item: "value-" + intToStr(x) };
+    let a = arrayNew(4, w);
+    let q = arrayGet(a, x & 3);
+    strLen(q.item) + strLen(w.item)
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + testZero(@i) + testArr(@i);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_6_u16$EXE_EXT" "$TMP_DIR/p1_6_u16.sdr"
+OUT_P16=$("$TMP_DIR/p1_6_u16$EXE_EXT")
+case "$OUT_P16" in
+    *:0) ;;
+    *) echo "FAIL [p1_6_u16]: expected 0 retained bytes, got $OUT_P16"; exit 1 ;;
+esac
+
+# 14. P1-7 Cross-module hot vs cold CGU pre-cache invalidates when publish reachability changes (`cachecase`)
+P17_PROJ="$TMP_DIR/p1_7_cachecase"
+mkdir -p "$P17_PROJ/src"
+cat > "$P17_PROJ/sidra.toml" << 'EOF'
+name = "cachecase"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$P17_PROJ/src/editor.sdr" << 'EOF'
+use std.str.intToStr
+pub def replace(c: Cell String, n: Int): Void = {
+    if (n > 0) {
+        c <- "foo-" + intToStr(n);
+        replace(c, n - 1)
+    }
+}
+EOF
+for J in 1 4; do
+    rm -rf "$P17_PROJ/.sidra-cache" "$P17_PROJ/out_a$EXE_EXT" "$P17_PROJ/out_b_hot$EXE_EXT" "$P17_PROJ/out_b_cold$EXE_EXT"
+    cat > "$P17_PROJ/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{mvarNew, mvarTake}
+use sys.rc.{liveBytes, trim}
+use editor.replace
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        let n = mvarTake(mvarNew(@i));
+        let v = cell ("s" + intToStr(n));
+        replace(v, 3);
+        sum <- @sum + strLen(@v);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+    (cd "$P17_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P17_PROJ/out_a$EXE_EXT")
+    OUT_A=$("$P17_PROJ/out_a$EXE_EXT")
+    cat > "$P17_PROJ/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{mvarNew, mvarTake}
+use sys.rc.{liveBytes, trim}
+use editor.replace
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        let n = mvarTake(mvarNew(@i));
+        let v = cell mvarTake(mvarNew("s" + intToStr(n)));
+        replace(v, 3);
+        sum <- @sum + strLen(@v);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+    (cd "$P17_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P17_PROJ/out_b_hot$EXE_EXT")
+    (cd "$P17_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$P17_PROJ/out_b_cold$EXE_EXT")
+    OUT_BH=$("$P17_PROJ/out_b_hot$EXE_EXT")
+    OUT_BC=$("$P17_PROJ/out_b_cold$EXE_EXT")
+    if [ "$OUT_A" != "10000:0" ] || [ "$OUT_BH" != "10000:0" ] || [ "$OUT_BC" != "10000:0" ]; then
+        echo "FAIL [p1_7_cachecase jobs=$J]: expected 10000:0 for A/B_hot/B_cold, got A=$OUT_A BH=$OUT_BH BC=$OUT_BC"
+        exit 1
+    fi
+done
+
+# 15. P1-8 Multi-CGU shared linkonce_odr helper avoids collision with `pub extern "__sdr_rc_drop_mt_nq"`
+P18_PROJ="$TMP_DIR/p1_8_symcoll"
+mkdir -p "$P18_PROJ/src"
+cat > "$P18_PROJ/sidra.toml" << 'EOF'
+name = "symcoll"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$P18_PROJ/src/left.sdr" << 'EOF'
+pub def left(x: Int): Int = x * 5 + 3
+EOF
+cat > "$P18_PROJ/src/right.sdr" << 'EOF'
+pub def right(x: Int): Int = x * 7 + 3
+EOF
+cat > "$P18_PROJ/src/main.sdr" << 'EOF'
+use left.left
+use right.right
+use std.str.intToStr
+pub extern "__sdr_rc_drop_mt_nq" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))
+def main(): Void = printLn(intToStr(exported(4)))
+pub extern "sym_keep0" def keep0(x: Int): Int = x + 0
+pub extern "sym_keep1" def keep1(x: Int): Int = x + 1
+pub extern "sym_keep2" def keep2(x: Int): Int = x + 2
+pub extern "sym_keep3" def keep3(x: Int): Int = x + 3
+pub extern "sym_keep4" def keep4(x: Int): Int = x + 4
+pub extern "sym_keep5" def keep5(x: Int): Int = x + 5
+pub extern "sym_keep6" def keep6(x: Int): Int = x + 6
+pub extern "sym_keep7" def keep7(x: Int): Int = x + 7
+pub extern "sym_keep8" def keep8(x: Int): Int = x + 8
+pub extern "sym_keep9" def keep9(x: Int): Int = x + 9
+pub extern "sym_keep10" def keep10(x: Int): Int = x + 10
+pub extern "sym_keep11" def keep11(x: Int): Int = x + 11
+pub extern "sym_keep12" def keep12(x: Int): Int = x + 12
+pub extern "sym_keep13" def keep13(x: Int): Int = x + 13
+pub extern "sym_keep14" def keep14(x: Int): Int = x + 14
+pub extern "sym_keep15" def keep15(x: Int): Int = x + 15
+EOF
+(cd "$P18_PROJ" && "$SIDRA_BIN" build --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$P18_PROJ/symcoll$EXE_EXT")
+OUT_P18=$("$P18_PROJ/symcoll$EXE_EXT")
+if [ "$OUT_P18" != "56" ]; then
+    echo "FAIL [p1_8_symcoll]: expected 56, got $OUT_P18"
+    exit 1
+fi
+
+# 16. P2-1 Parameterized recursive `joinrec` (5 params rotating 3 Strings across multi-hop back-edges + inner loop + closure capture)
+cat > "$TMP_DIR/p2_1_param_joinrec.sdr" << 'EOF'
+use sys.rc.{liveBytes, trim}
+use std.str.intToStr
+
+def applyTwice(fnVal: Int -> Int, x: Int): Int = fnVal(x) + fnVal(x + 1)
+
+pub def rotateJoin(k: Int, a: String, b: String, c: String, acc: Int): Int =
+    if (k <= 0) acc + strLen(a) + strLen(b) + strLen(c)
+    else {
+        let localC = cell k;
+        let f = (m: Int) -> strLen(a) + m;
+        let j = cell 0;
+        while (@j < 2) {
+            localC <- @localC + applyTwice(f, @j);
+            j <- @j + 1
+        };
+        let nextAcc = acc + @localC;
+        if ((k & 1) == 0) rotateJoin(k - 1, b, c, a, nextAcc)
+        else rotateJoin(k - 1, c, a, b, nextAcc + strLen(b))
+    }
+
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 500) {
+        let s1 = "aa" + intToStr(@i);
+        let s2 = "bbb" + intToStr(@i);
+        let s3 = "cccc" + intToStr(@i);
+        sum <- @sum + rotateJoin(6, s1, s2, s3, 0);
+        i <- @i + 1
+    };
+    trim();
+    let end = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/p2_1_param_joinrec.core" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p2_1_param_joinrec$EXE_EXT" "$TMP_DIR/p2_1_param_joinrec.sdr"
+OUT_P21=$("$TMP_DIR/p2_1_param_joinrec$EXE_EXT")
+case "$OUT_P21" in
+    *:0) ;;
+    *) echo "FAIL [p2_1_param_joinrec]: expected 0 retained bytes, got $OUT_P21"; exit 1 ;;
+esac
+"$PYTHON" - "$TMP_DIR/p2_1_param_joinrec.core" << 'PY'
+import re, sys
+core = open(sys.argv[1], encoding="utf-8").read()
+# Verify Core actually contains a parameterized `joinrec` with 5 params (not empty `()`)
+m = re.search(r'\(joinrec\s+"\.tr_loop_\d+"\s+\(("[^"]+"\s+){4}"[^"]+"\)', core)
+assert m, "expected 5-param joinrec in p2_1_param_joinrec.core"
+PY
+
+echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8 + P2-1/P2-2 regressions OK"
