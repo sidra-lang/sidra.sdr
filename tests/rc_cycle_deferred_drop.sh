@@ -399,10 +399,125 @@ def main(): Void = {
     };
     sys.rc.trim();
 
+    // 8. Adaptive Fair-FIFO ST Cycle Collector Regressions (anti-thrash, zero FIFO starvation,
+    //    dead-cycle automatic RSS boundedness, and live-graph integrity):
+    // 8a. Large live connected cyclic graph (6,000 nodes) + hot tail working-set churn (300 nodes x 1,500 rounds)
+    //     under BOTH default `(threshold=1024, budget=256)` AND tight `(threshold=32, budget=8)`:
+    //     previously thrashed O(N^2) via LIFO floor starvation; must finish in milliseconds with live graph intact!
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    let gNodes: Vec GraphNode = vecNew();
+    let gi = cell 0;
+    while (@gi < 6000) {
+        vecPush(gNodes, GraphNode { gid: @gi, edges: vecNew() });
+        gi <- @gi + 1
+    };
+    let gRootOpt = vecGet(gNodes, 0);
+    let gj = cell 0;
+    while (@gj < 6000) {
+        match (vecGet(gNodes, @gj), vecGet(gNodes, (@gj + 1) % 6000), gRootOpt) {
+            (Some(cur), Some(nxt), Some(rt)) -> {
+                vecPush(cur.edges, nxt);
+                vecPush(cur.edges, rt)
+            },
+            _ -> (),
+        };
+        gj <- @gj + 1
+    };
+    let hotSum = cell 0;
+    let hr = cell 0;
+    while (@hr < 1500) {
+        let hi = cell 5700;
+        while (@hi < 6000) {
+            match vecGet(gNodes, @hi) {
+                Some(nd) -> { hotSum <- @hotSum + nd.gid },
+                None -> (),
+            };
+            hi <- @hi + 1
+        };
+        hr <- @hr + 1
+    };
+    if (@hotSum <= 0) panic("8a hotSum invalid");
+    // Repeat with tight budget=8, threshold=32 to ensure adaptive pacing overrides live-graph thrash too
+    sys.rc.setCycleBudget(8);
+    sys.rc.setCycleThreshold(32);
+    let hr2 = cell 0;
+    while (@hr2 < 400) {
+        let hi = cell 5700;
+        while (@hi < 6000) {
+            match vecGet(gNodes, @hi) {
+                Some(nd) -> { hotSum <- @hotSum + nd.gid },
+                None -> (),
+            };
+            hi <- @hi + 1
+        };
+        hr2 <- @hr2 + 1
+    };
+    match vecGet(gNodes, 5999) {
+        Some(lastNd) if (lastNd.gid == 5999 && vecLen(lastNd.edges) == 2) -> (),
+        _ -> panic("8a live cyclic graph corrupted during adaptive pacing"),
+    };
+    // Drop live graph & fully reclaim it before 8b/8c
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+
+    // 8b. FIFO fairness (zero bottom starvation): enqueue older dead cycles FIRST, then
+    //     churn unrelated live nodes under small partial budget `(threshold=32, budget=8)`
+    //     WITHOUT calling `collectCycles()` — older dead cycles at FIFO head MUST be reclaimed!
+    sys.rc.trim();
+    sys.rc.setCycleBudget(8);
+    sys.rc.setCycleThreshold(32);
+    let cycBeforeFifo = sys.rc.cyclesCollectedCount();
+    makeSelfCellCycles(20);
+    let liveSpin: Vec CycCell = vecNew();
+    let si = cell 0;
+    while (@si < 120) {
+        let c = CycCell { tag: @si, peer: cell None, ext: None };
+        c.peer <- Some(c);
+        vecPush(liveSpin, c);
+        si <- @si + 1
+    };
+    let sj = cell 0;
+    while (@sj < 120) {
+        match vecGet(liveSpin, @sj) {
+            Some(c) -> { hotSum <- @hotSum + c.tag },
+            None -> (),
+        };
+        sj <- @sj + 1
+    };
+    let cycAfterFifo = sys.rc.cyclesCollectedCount();
+    if (cycAfterFifo <= cycBeforeFifo) {
+        panic("8b FIFO starvation: older dead cycles at head were not reclaimed automatically!")
+    };
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    sys.rc.trim();
+
+    // 8c. Dead-cycle automatic RSS boundedness (zero backoff on pure dead cycles):
+    //     20,000 dead 2-node cycles created in a loop WITHOUT manual `collectCycles()` or `trim()`.
+    let cycBeforeDead = sys.rc.cyclesCollectedCount();
+    let deadPeak = cell 0;
+    let di = cell 0;
+    while (@di < 100) {
+        makeSelfCellCycles(200);
+        let curB = sys.rc.liveBytes();
+        if (curB > @deadPeak) deadPeak <- curB;
+        di <- @di + 1
+    };
+    let cycAfterDead = sys.rc.cyclesCollectedCount();
+    if (cycAfterDead - cycBeforeDead < 10000) {
+        panic("8c automatic dead-cycle reclamation stalled: reclaimed=" + intToStr(cycAfterDead - cycBeforeDead))
+    };
+    if (@deadPeak > 8388608) {
+        panic("8c dead-cycle automatic RSS drifted: deadPeak=" + intToStr(@deadPeak))
+    };
+    sys.rc.trim();
+
     printLn("W5_OK:reclaimedSt=" + intToStr(reclaimedSt)
         + ",reclaimedMt=" + intToStr(reclaimedMt)
         + ",pend1=" + intToStr(pend1)
         + ",peakLive=" + intToStr(@peakLive)
+        + ",deadPeak=" + intToStr(@deadPeak)
         + ",cyclesTotal=" + intToStr(sys.rc.cyclesCollectedCount()))
 }
 EOF

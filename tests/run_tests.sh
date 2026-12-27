@@ -27130,6 +27130,8 @@ typedef struct {
     void *full_pages[31];
     int64_t remote_harvest_gen[31];
     rc_drop_chunk_t drop_first_chunk;
+    int64_t purple_new_since_cc;
+    int64_t cycle_next_wait;
 } rc_thread_state_t;
 
 typedef struct {

@@ -136,7 +136,9 @@ pub def rcPurpleFreeBuf(t: Cell RcThreadState): Void = {
     };
     t.purple_items <- None;
     t.purple_len <- 0;
-    t.purple_cap <- 0
+    t.purple_cap <- 0;
+    t.purple_new_since_cc <- 0;
+    t.cycle_next_wait <- 0
 }
 
 // ============================================================================
@@ -167,14 +169,18 @@ def rcCycleMarkGray(root: Ptr, ws: Cell RcWorkStack): Void = {
     }
 }
 
-def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Void = {
+def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Int = {
     let rMeta = rcLoadMetaRelaxed(root);
     rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorBlack()));
     ws.len <- 0;
     rcPushChildren(ws, root, rcMetaUnpackDescIdK(rMeta));
+    let steps = cell 1;
     while (@ws.len > 0) {
         let idx = @ws.len - 1;
         ws.len <- idx;
+        if (@steps < 1048576) {
+            steps <- @steps + 1
+        };
         let c = @__rtIndex(@ws.items, idx);
         let cMeta = rcLoadMetaRelaxed(c);
         let cMayCyc = rcMetaUnpackMayCycle(cMeta);
@@ -189,12 +195,14 @@ def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Void = {
                 }
             }
         }
-    }
+    };
+    @steps
 }
 
-def rcCycleScanSubgraph(root: Ptr, scanWs: Cell RcWorkStack, blackWs: Cell RcWorkStack): Void = {
+def rcCycleScanSubgraph(root: Ptr, scanWs: Cell RcWorkStack, blackWs: Cell RcWorkStack): Int = {
     scanWs.len <- 0;
     rcWorkPush(scanWs, root);
+    let liveSteps = cell 0;
     while (@scanWs.len > 0) {
         let idx = @scanWs.len - 1;
         scanWs.len <- idx;
@@ -204,13 +212,15 @@ def rcCycleScanSubgraph(root: Ptr, scanWs: Cell RcWorkStack, blackWs: Cell RcWor
             let uRc = rcLoadCountRelaxed(u);
             let act = rcCycleScanAction(uRc, rcMetaUnpackColor(uMeta));
             if (act == rcScanActScanBlack()) {
-                rcCycleScanBlack(u, blackWs)
+                let sSteps = rcCycleScanBlack(u, blackWs);
+                liveSteps <- rcCycleAccumWorkSteps(@liveSteps, sSteps)
             } else if (act == rcScanActMarkWhite()) {
                 rcStoreMetaRelaxed(u, rcMetaSetColor(uMeta, rcCycColorWhite()));
                 rcPushChildren(scanWs, u, rcMetaUnpackDescIdK(uMeta))
             }
         }
-    }
+    };
+    @liveSteps
 }
 
 def rcCycleCollectWhiteSubgraph(
@@ -274,6 +284,7 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
             ()
         };
         let totalReclaimed = cell 0;
+        let totalScanBlackSteps = cell 0;
         let maxPasses = if (fullCollect) 32 else 1;
         let pass = cell 0;
         let keepGoing = cell true;
@@ -281,19 +292,27 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
             t.cycle_collecting <- 1i32;
 
             let curLen = @t.purple_len;
-            let budget = if (fullCollect) curLen else rcGetCycleBudget();
-            let takeN = if (curLen < budget) curLen else budget;
-            let startIdx = curLen - takeN;
-            t.purple_len <- startIdx;
+            let baseThresh = rcGetCycleThreshold();
+            let budget = rcGetCycleBudget();
+            let curNextWait = @t.cycle_next_wait;
+            let clampedNextWait =
+                if (curNextWait < 0) 0
+                else if (curNextWait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                else curNextWait;
+            let effWait = rcCycleEffectiveWait(baseThresh, clampedNextWait);
+            let takeN = rcCycleBatchTakeCount(curLen, budget, effWait, fullCollect);
+            let rem = curLen - takeN;
 
             let batchBuf: Cell Ptr = __rtAllocaArray(64);
             let batchWs: Cell RcWorkStack = __rtAlloca();
             initWorkStack(batchWs, batchBuf);
 
+            // Strict FIFO head drain (`0 .. takeN - 1`): eliminates LIFO bottom starvation
+            // and preserves `buffered == true` O(1) deduplication on hot young tail entries.
             match @t.purple_items {
                 Some(arr) -> {
-                    let i = cell startIdx;
-                    while (@i < curLen) {
+                    let i = cell 0;
+                    while (@i < takeN) {
                         let k = @i;
                         let slot = __rtIndex(arr, k);
                         match @slot {
@@ -304,9 +323,20 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
                             _ -> { slot <- None },
                         };
                         i <- k + 1
-                    }
+                    };
+                    if (rem > 0) {
+                        let j = cell 0;
+                        while (@j < rem) {
+                            let k = @j;
+                            let srcSlot = __rtIndex(arr, takeN + k);
+                            __rtIndex(arr, k) <- @srcSlot;
+                            srcSlot <- None;
+                            j <- k + 1
+                        }
+                    };
+                    t.purple_len <- rem
                 },
-                None -> (),
+                None -> { t.purple_len <- 0 },
             };
 
             let rootsBuf: Cell Ptr = __rtAllocaArray(64);
@@ -370,15 +400,18 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
                 bi <- k + 1
             };
 
-            // Phase 2: `ScanRoots` -> `Scan` / `ScanBlack`
+            // Phase 2: `ScanRoots` -> `Scan` / `ScanBlack` (accumulates surviving live-graph work)
+            let passScanBlack = cell 0;
             let ri = cell 0;
             let rn = @rootsWs.len;
             while (@ri < rn) {
                 let k = @ri;
                 let r = @__rtIndex(@rootsWs.items, k);
-                rcCycleScanSubgraph(r, workWs, auxWs);
+                let subLive = rcCycleScanSubgraph(r, workWs, auxWs);
+                passScanBlack <- rcCycleAccumWorkSteps(@passScanBlack, subLive);
                 ri <- k + 1
             };
+            totalScanBlackSteps <- rcCycleAccumWorkSteps(@totalScanBlackSteps, @passScanBlack);
 
             // Phase 3: `CollectRoots` -> `CollectWhite`
             let ci = cell 0;
@@ -460,6 +493,11 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
             };
             pass <- @pass + 1
         };
+        t.purple_new_since_cc <- 0;
+        let remAfter = if (@t.purple_len > 0) @t.purple_len else 0;
+        t.cycle_next_wait <-
+            if (@pass == 0) 0
+            else rcCycleNextWait(rcGetCycleThreshold(), rcGetCycleBudget(), remAfter, @totalScanBlackSteps);
         if (@totalReclaimed > 0) {
             let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), @totalReclaimed, rcOrdRelaxed());
             ()
@@ -481,14 +519,23 @@ def rcPossibleRootImpl(payloadOpt: Option Ptr): Void =
                 let t = rcGetTls();
                 if (rcCycleShouldPushPurple(rc, true, rcMetaUnpackBufferedK(meta))) {
                     rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorPurple(), true));
-                    rcPurpleAppend(t, p)
+                    rcPurpleAppend(t, p);
+                    t.purple_new_since_cc <- @t.purple_new_since_cc + 1
                 } else if (rcMetaUnpackColor(meta) != rcCycColorPurple()) {
                     rcStoreMetaRelaxed(p, rcMetaSetColor(meta, rcCycColorPurple()))
                 };
-                if (@t.cycle_collecting == 0i32
-                    && @t.drop_draining == 0i32
-                    && @t.drop_q_len == 0
-                    && @t.purple_len >= rcGetCycleThreshold()) {
+                let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
+                let nSince = if (@t.purple_new_since_cc > 0) @t.purple_new_since_cc else 0;
+                let dqLen = if (@t.drop_q_len > 0) @t.drop_q_len else 0;
+                let nxtWait = @t.cycle_next_wait;
+                let clampedWait =
+                    if (nxtWait < 0) 0
+                    else if (nxtWait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                    else nxtWait;
+                if (rcCycleShouldAutoTrigger(
+                    pLen, nSince, rcGetCycleThreshold(), clampedWait,
+                    @t.cycle_collecting != 0i32, @t.drop_draining != 0i32, dqLen
+                )) {
                     let _ = rcCollectCyclesLocal(t, false);
                     ()
                 }
@@ -546,7 +593,9 @@ pub extern "rc_swap_tls_purple" def rt_rc_swap_tls_purple(
     outCap <- @t.purple_cap;
     t.purple_items <- if (inItemsAddr != 0) Some(__rtPtrToCell(__rtIntToPtr(inItemsAddr))) else None;
     t.purple_len <- inLen;
-    t.purple_cap <- inCap
+    t.purple_cap <- inCap;
+    t.purple_new_since_cc <- 0;
+    t.cycle_next_wait <- 0
 }
 
 // Drain deferred drops, collect & free the exiting Fiber's ST purple-candidate buffer
@@ -1370,7 +1419,14 @@ pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
 
 pub extern "rc_set_cycle_budget" def rt_rc_set_cycle_budget(budget: Int): Void = {
     rcCycleEnsureConfig();
-    __rtAtomicStore(gRcCycleBudget(), rcCycleBudgetClamp(budget), rcOrdRelaxed())
+    __rtAtomicStore(gRcCycleBudget(), rcCycleBudgetClamp(budget), rcOrdRelaxed());
+    match @tlsRcThreadState() {
+        Some(t) -> {
+            t.cycle_next_wait <- 0;
+            t.purple_new_since_cc <- 0
+        },
+        None -> (),
+    }
 }
 
 pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
@@ -1378,7 +1434,14 @@ pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
 
 pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int): Void = {
     rcCycleEnsureConfig();
-    __rtAtomicStore(gRcCycleThreshold(), rcCycleThresholdClamp(threshold), rcOrdRelaxed())
+    __rtAtomicStore(gRcCycleThreshold(), rcCycleThresholdClamp(threshold), rcOrdRelaxed());
+    match @tlsRcThreadState() {
+        Some(t) -> {
+            t.cycle_next_wait <- 0;
+            t.purple_new_since_cc <- 0
+        },
+        None -> (),
+    }
 }
 
 pub extern "rc_cycle_threshold" def rt_rc_cycle_threshold(): Int =

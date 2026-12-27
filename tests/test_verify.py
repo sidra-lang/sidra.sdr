@@ -2061,7 +2061,74 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_rck_fs.returncode == 0, f"D1 rc_cycle_kernel --freestanding verify failed:\n{r_rck_fs.stdout}\n{r_rck_fs.stderr}"
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
-        assert rck_fs_json["proved"] >= 34, rck_fs_json
+        assert rck_fs_json["proved"] >= 43, rck_fs_json
+
+        rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
+        assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_cpp = run([
+                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(rc_cp_proto_path),
+            ])
+            assert r_cpp.returncode == 0, f"D1 rc_cycle_pacing_protocol verify failed ({extra_flags}):\n{r_cpp.stdout}\n{r_cpp.stderr}"
+            cpp_json = json.loads(r_cpp.stdout)
+            assert cpp_json["ok"] is True and cpp_json["failed"] == 0 and cpp_json["unknown"] == 0, cpp_json
+            assert cpp_json["obligations"][0]["reason"] == "protocol_proved_inductive", cpp_json
+            assert cpp_json["vacuity_checked"] is expect_vac and cpp_json["vacuous_actions"] == [], cpp_json
+        rc_cp_mutants = [
+            (
+                "rc_cp_burst_livelock_ignores_new_since_cc",
+                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+                "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
+            ),
+            (
+                "rc_cp_lifo_starvation",
+                "        else (true, s.trackedIdx - takeN, (s.trackedIdx - takeN) < s.trackedIdx);",
+                "        else (true, s.trackedIdx, s.trackedIdx < s.trackedIdx);",
+            ),
+            (
+                "rc_cp_fixed_wait_ignores_live_work",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);",
+                "    let newNextWait = s.baseThreshold;",
+            ),
+            (
+                "rc_cp_adaptive_wait_without_queue_drain",
+                "    let takeN = rcCycleBatchTakeCount(s.purpleLen, s.budget, effWait, false);",
+                "    let takeN = if (s.purpleLen < s.budget) s.purpleLen else s.budget;",
+            ),
+            (
+                "rc_cp_retrigger_after_pass",
+                "    let trigImmediatelyAfter = rcCycleShouldAutoTrigger(\n        rem, 0, s.baseThreshold, newNextWait, false, false, 0\n    );",
+                "    let trigImmediatelyAfter = rcCycleShouldAutoTrigger(\n        rem, s.newSinceCc, s.baseThreshold, newNextWait, false, false, 0\n    );",
+            ),
+            (
+                "rc_cp_trigger_while_drop_blocked",
+                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        nextLen, nextNew, s.baseThreshold, s.nextWait, false, dropBlocked, if (dropBlocked) 1 else 0\n    );",
+                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        nextLen, nextNew, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+            ),
+        ]
+        if run_mutants:
+            rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rc_cp_mutants:
+                assert old_s in rc_cp_base, f"RC cycle-pacing mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rc_cp_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"RC cycle-pacing mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
 
         rc_dd_proto_path = repo_root / "verify" / "rc_deferred_drop_protocol.sdr"
         assert rc_dd_proto_path.exists(), f"Missing {rc_dd_proto_path}"
