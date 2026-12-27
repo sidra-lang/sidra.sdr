@@ -2436,4 +2436,1013 @@ if [ "$B16_OS" = "Darwin" ] || [ "$B16_OS" = "Linux" ]; then
 fi
 echo "PASS [p1_immortal_stack_mixed_phi]: Immortal RC header stack ABI + transitive stack-closure keep-alive + scalar TmBin ForeignPtr keep-alive verified with real sanitize_address ASan"
 
+# ---------------------------------------------------------------------------
+# 17. Stack-Closure Call-Result Borrow-Dep Propagation & Lexical-Scope Demotion
+#     Regressions (`rcCallResultPropagatesBorrowDeps` + `rcStackClosureEscapesCaptureScope`):
+#   (a) Direct call wrapper `applyPipe(10, makeWrapper(stackCb))` (Carafe `v |> body(build)`):
+#       `collectValueDepsSinglePass` MUST propagate `vriStackClsFvs` through RC-typed
+#       `TmApplyDir` results so captured `Cell`/`String` stay alive across `applyPipe`.
+#   (b) Closure-call curried wrapper `applyPipe(10, curried(7))` (`TmApplyCls` propagation)
+#       and 2-level nested `makeWrapper2(makeWrapper(stackCb))` + `Some(makeWrapper(stackCb))`.
+#   (c) Branch-scoped stack closure escaping `if`-branch (`applyCb(if (flag) { let c = ...; () -> ... })`),
+#       `match`-arm, `boundary`/`exit` (`TmJoin`/`TmJump`), and 2-level transitive capture inside `if`.
+#   (d) Nested closure inside call-argument subexpression (Carafe `runtimeCreate` `--release -g`
+#       `eff_coerce` pattern): inner heap closure captured by returned outer closure MUST demote
+#       outer closure to heap across `--dev`, `-O2`, and `-O2 -g` with 0 premature drop and 0 leak.
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/p1_stack_cls_call_and_scope.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+use std.option.{Option, Some, None}
+use sys.rc.{liveBytes}
+
+pub effect MiniEnv {
+    def tag(): Int,
+}
+
+pub def callCb2(cb: () -> Int): Int = {
+    let a = cb();
+    let b = cb();
+    a + b
+}
+
+// Non-inlineable wrapper returning a heap closure that captures `cb` (`param 0 == Returned`).
+pub def makeWrapper(cb: () -> Int): Int -> Int = {
+    let k = cell 0;
+    let i = cell 0;
+    while (@i < 3) { k <- @k + @i; i <- @i + 1 };
+    let _ = @k;
+    (x: Int) -> {
+        let a = callCb2(cb);
+        x + a
+    }
+}
+
+pub def makeWrapper2(f: Int -> Int): Int -> Int = {
+    let k = cell 0;
+    let i = cell 0;
+    while (@i < 2) { k <- @k + @i; i <- @i + 1 };
+    let _ = @k;
+    (x: Int) -> f(x) + 1
+}
+
+// Borrowing pipe (`param 1 == Borrowed`) that allocates cls=0 slots before invoking `f`,
+// deterministically exposing any premature `rc_drop` of `cb`'s captured `Cell`/`String`!
+pub def applyPipe(x: Int, f: Int -> Int): Int = {
+    let a1 = cell 111111;
+    let a2 = cell 222222;
+    let a3 = cell 333333;
+    let a4 = cell 444444;
+    let a5 = cell 555555;
+    let v: Vec Int = vecNew();
+    vecPush(v, @a1);
+    vecPush(v, @a2);
+    vecPush(v, @a3);
+    vecPush(v, @a4);
+    vecPush(v, @a5);
+    let r = f(x);
+    r + vecLen(v) - 5
+}
+
+pub def applyCb0(cb: () -> Int): Int = {
+    let a1 = cell 222222;
+    let a2 = cell 333333;
+    let a3 = cell 444444;
+    let v: Vec Int = vecNew();
+    vecPush(v, @a1);
+    vecPush(v, @a2);
+    vecPush(v, @a3);
+    cb() + cb() + vecLen(v) - 3
+}
+
+pub def wrapStack(build: () -> Int): Int = {
+    let x = 10;
+    applyPipe(x, makeWrapper(build))
+}
+
+// (a) Direct `TmApplyDir` call-result borrow-dep propagation (Carafe `v |> body(build)`).
+def testCallWrapperDirect(n: Int): Int = {
+    let s1 = "s1-" + intToStr(n);
+    let c0 = cell (100 + n);
+    let c1 = cell (101 + n);
+    let c2 = cell (102 + n);
+    let r = wrapStack(() -> {
+        let sum = @c0 + @c1 + @c2;
+        c0 <- @c0 + 1;
+        let v: Vec String = vecNew();
+        vecPush(v, s1);
+        let v2: Vec (Cell Int) = vecNew();
+        vecPush(v2, c0);
+        sum + strLen(s1) + vecLen(v) + vecLen(v2)
+    });
+    r + 1
+}
+
+pub def wrapStack2(build: () -> Int): Int =
+    applyPipe(5, makeWrapper2(makeWrapper(build)))
+
+// (b1) 2-level nested `TmApplyDir` (`makeWrapper2(makeWrapper(cb))`) + `Some(makeWrapper(cb))`.
+def testNestedCallWrapper(n: Int): Int = {
+    let s = "nest-" + intToStr(n);
+    let c = cell (50 + n);
+    let f = () -> {
+        let cur = @c;
+        c <- cur + 1;
+        cur + strLen(s)
+    };
+    let r1 = wrapStack2(f);
+    let opt = if (n > 0) Some(makeWrapper(f)) else None;
+    let r2 = match opt {
+        Some(w) -> applyPipe(5, w),
+        None -> 0,
+    };
+    r1 + r2
+}
+
+// (b2) `TmApplyCls` curried closure returning a closure carrying stack-closure FVs.
+def testCurriedClsWrapper(n: Int): Int = {
+    let s = "curry-" + intToStr(n);
+    let c = cell (20 + n);
+    let f = local () -> @c + strLen(s);
+    let makeCurried = (tag: Int) -> ((x: Int) -> x + tag + f());
+    let w = makeCurried(7);
+    w(3)
+}
+
+// (c1) Branch-scoped stack closure escaping `if`-branch (must demote to heap; scalar branch stays stack).
+def testScopedIfEscape(flag: Bool, n: Int): Int = {
+    let r = applyCb0(
+        if (flag) {
+            let c = cell (100 + n);
+            let s = "scoped-if-" + intToStr(n);
+            () -> {
+                let cur = @c;
+                c <- cur + 1;
+                let v: Vec String = vecNew();
+                vecPush(v, s);
+                cur + strLen(s) + vecLen(v)
+            }
+        } else {
+            () -> n
+        }
+    );
+    r + 1
+}
+
+// (c2) 2-level transitive scope-escaping closures inside `if`-branch.
+def testScopedIfTransitive(flag: Bool, n: Int): Int = {
+    let r = applyCb0(
+        if (flag) {
+            let s = "trans-" + intToStr(n);
+            let c = cell (10 + n);
+            let f1 = () -> @c + strLen(s);
+            let f2 = () -> f1() + 1;
+            f2
+        } else {
+            () -> n
+        }
+    );
+    r
+}
+
+// (c3) Scope-escaping closure returned from `match`-arm on freshly allocated RC scrutinee.
+data DynBox { DynBox(Cell Int, String) }
+def makeDynBox(n: Int): DynBox = DynBox(cell (30 + n), "mbox-" + intToStr(n))
+
+def testScopedMatchEscape(n: Int): Int =
+    applyCb0(
+        match makeDynBox(n) {
+            DynBox(c, s) -> () -> {
+                let v = @c;
+                c <- v + 1;
+                v + strLen(s)
+            },
+        }
+    )
+
+// (c4) Scope-escaping closure jumping out of `boundary` (`TmJoin`/`TmJump`).
+def testScopedBoundaryEscape(flag: Bool, n: Int): Int = {
+    let cb = boundary done {
+        if (flag) {
+            let s = "bnd-esc-" + intToStr(n);
+            let c = cell (40 + n);
+            exit done (() -> @c + strLen(s))
+        };
+        () -> n
+    };
+    applyCb0(cb)
+}
+
+// (d) Effect coercion nested closure inside call-argument subexpression (Carafe `runtimeCreate` pattern).
+def runWithMiniEnv(base: Int, body: Int -> Int / MiniEnv): Int =
+    match body(base) {
+        effect MiniEnv.tag() -> resume(100),
+    }
+
+def wrapPureToEnv(base: Int, cb: () -> Int): Int =
+    runWithMiniEnv(base, (x: Int) -> x + cb())
+
+def testNestedArgEffCoerce(n: Int): Int = {
+    let s = "eff-" + intToStr(n);
+    let c = cell (70 + n);
+    wrapPureToEnv(5, () -> @c + strLen(s))
+}
+
+// (e) P1-1: Boxed stack ADT (>64B, always boxed & placed in `escFnStackVars`) / nested stack ADT /
+//     non-stack tuple alias / scoped array captured by a demoted closure MUST be transitively
+//     demoted out of `escFnStackVars` and `escFnScopedAllocs` so Perceus never drops fields
+//     of an Immortal stack shell while a heap-promoted closure still holds it.
+data SBox {
+    s: String,
+    tag: Int,
+    p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int,
+}
+data OuterBox {
+    inner: SBox,
+    extra: Int,
+    q1: Int, q2: Int, q3: Int, q4: Int, q5: Int, q6: Int, q7: Int,
+}
+
+def mkSBox(s: String, tag: Int): SBox =
+    SBox { s: s, tag: tag, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 }
+
+def mkOuterBox(inner: SBox, extra: Int): OuterBox =
+    OuterBox { inner: inner, extra: extra, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7 }
+
+def readSBox(b: SBox): Int = strLen(b.s) + b.tag
+
+def readOuterBox(o: OuterBox): Int = readSBox(o.inner) + o.extra
+
+def testScopedIfStackAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "sbox-if-" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            () -> {
+                let x = b.s;
+                let v: Vec String = vecNew();
+                vecPush(v, x);
+                strLen(x) + b.tag + vecLen(v) - 1
+            }
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedMatchStackAdt(flag: Bool, n: Int): Int = {
+    let opt = if (flag) Some("sbox-m-" + intToStr(n)) else None;
+    applyCb0(
+        match opt {
+            Some(txt) -> {
+                let b = SBox { s: txt, tag: n + 1, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+                () -> {
+                    let x = b.s;
+                    let v: Vec String = vecNew();
+                    vecPush(v, x);
+                    strLen(x) + b.tag + vecLen(v) - 1
+                }
+            },
+            None -> () -> n,
+        }
+    )
+}
+
+def testScopedIfNestedClsStackAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "nest-adt-" + intToStr(n), tag: n + 2, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            let f1 = () -> readSBox(b);
+            let f2 = () -> f1() + 3;
+            f2
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedIfAliasAndNestedAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "deep-adt-" + intToStr(n), tag: n + 4, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            let ob = OuterBox { inner: b, extra: 5, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7 };
+            let pair = (ob, 6);
+            () -> {
+                let (o2, k) = pair;
+                readOuterBox(o2) + k
+            }
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedIfScopedArray(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let arr = arrayNew(4, n + 7);
+            () -> arrayGet(arr, 0) + arrayLen(arr)
+        } else {
+            () -> n
+        }
+    )
+
+// (f) P1-2: `TmJoin` entry-body (`eb`) stack closure capturing `eb`-local RC/stack-ADT binding
+//     passed via `TmJump` into `jsBody` + >=3-parameter rotating `joinrec` fixpoint convergence!
+def testJoinEntryStackCls(flag: Bool, n: Int): Int = {
+    let cb = boundary done {
+        let b = SBox { s: "join-eb-" + intToStr(n), tag: n + 8, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let f = () -> readSBox(b);
+        if (flag) exit done f;
+        () -> n
+    };
+    applyCb0(cb)
+}
+
+def rotJoin4(k: Int, a: () -> Int, b: () -> Int, c: () -> Int, d: () -> Int): () -> Int =
+    if (k <= 0) a
+    else {
+        let bx = SBox { s: "rot4-" + intToStr(k), tag: k, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let nxt = () -> readSBox(bx);
+        rotJoin4(k - 1, b, c, d, nxt)
+    }
+
+def testRotatingJoinRec4(flag: Bool, n: Int): Int = {
+    let base = () -> n;
+    let cb = if (flag) {
+        let ebBox = SBox { s: "eb-rot-" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let ebCls = () -> readSBox(ebBox);
+        // 5 rotations push `ebCls` & inner `nxt` closures through all 4 rotating params (d -> c -> b -> a)
+        rotJoin4(5, ebCls, base, base, base)
+    } else {
+        rotJoin4(3, base, base, base, base)
+    };
+    applyCb0(cb)
+}
+
+// (g) R2 P1-1: Shared pure-scalar stack closure promoted to heap by one branch MUST
+//     reclassify sibling stack closures capturing it in the joint allocation fixpoint
+//     (shared branch, swapped branch order, single-user control, and 3-hop chain).
+pub def offsetBonus(n: Int): () -> Int = () -> n + 10
+
+pub def runSharedCb(cb: () -> Int): Int = {
+    let bonus = offsetBonus(8);
+    cb() + bonus()
+}
+
+def testSharedInnerClosure(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        if (alt) {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        } else {
+            () -> inner() + 2
+        }
+    } else () -> n)
+
+def testSharedInnerSwapped(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        if (alt) {
+            () -> inner() + 2
+        } else {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        }
+    } else () -> n)
+
+def testSharedInnerSingleUser(flag: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        () -> inner() + 2
+    } else () -> n)
+
+def testSharedInner3Hop(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        let wrapInner = () -> inner() + 1;
+        if (alt) {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        } else {
+            () -> wrapInner() + 2
+        }
+    } else () -> n)
+
+// (h) R2 P1-2: Expression result-origin flow across `TmIf` -> `TmTuple` -> `TmMatch`
+//     (and via intermediate `TmLet`) MUST preserve local boxed `SBox` origins so pattern
+//     variables retain dependency edges to both branch-local stack boxes.
+def testPatternBranchOrigins(flag: Bool, n: Int): Int =
+    applyCb0(match (if (flag) {
+        let b = SBox { s: "hello___" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (b, n)
+    } else {
+        let c = SBox { s: "bye" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (c, n)
+    }) {
+        (a, k) -> () -> strLen(a.s) + k,
+    })
+
+def testLetIfBranchOrigins(flag: Bool, n: Int): Int = {
+    let pair = if (flag) {
+        let b = SBox { s: "hello___" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (b, n)
+    } else {
+        let c = SBox { s: "bye" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (c, n)
+    };
+    applyCb0(match pair {
+        (a, k) -> () -> strLen(a.s) + k,
+    })
+}
+
+def runAllOnce(flag: Bool, n: Int): Int = {
+    let a = testCallWrapperDirect(n);
+    let b1 = testNestedCallWrapper(n);
+    let b2 = testCurriedClsWrapper(n);
+    let c1 = testScopedIfEscape(flag, n);
+    let c2 = testScopedIfTransitive(flag, n);
+    let c3 = testScopedMatchEscape(n);
+    let c4 = testScopedBoundaryEscape(flag, n);
+    let d = testNestedArgEffCoerce(n);
+    let e1 = testScopedIfStackAdt(flag, n);
+    let e2 = testScopedMatchStackAdt(flag, n);
+    let e3 = testScopedIfNestedClsStackAdt(flag, n);
+    let e4 = testScopedIfAliasAndNestedAdt(flag, n);
+    let e5 = testScopedIfScopedArray(flag, n);
+    let f1 = testJoinEntryStackCls(flag, n);
+    let f2 = testRotatingJoinRec4(flag, n);
+    let g1 = testSharedInnerClosure(flag, false, n);
+    let g2 = testSharedInnerClosure(flag, true, n);
+    let g3 = testSharedInnerSwapped(flag, flag, n);
+    let g4 = testSharedInnerSingleUser(flag, n);
+    let g5 = testSharedInner3Hop(flag, !flag, n);
+    let h1 = testPatternBranchOrigins(flag, n);
+    let h2 = testLetIfBranchOrigins(flag, n);
+    a + b1 + b2 + c1 + c2 + c3 + c4 + d + e1 + e2 + e3 + e4 + e5 + f1 + f2
+        + g1 + g2 + g3 + g4 + g5 + h1 + h2
+}
+
+def main(): Void = {
+    // Keep makeWrapper / makeWrapper2 / applyPipe / applyCb0 / runSharedCb non-single-use
+    let fl = cell true;
+    let dummy: Int -> Int = if (@fl) makeWrapper(() -> 1) else makeWrapper2((x: Int) -> x);
+    let u = applyPipe(5, dummy) + applyCb0(if (@fl) (() -> 2) else (() -> 3)) + runSharedCb(() -> 0);
+    let expectedTrue = runAllOnce(true, 42);
+    let expectedFalse = runAllOnce(false, 42);
+    // Exact arithmetic check for n=42:
+    //   prior(true)=2983, prior(false)=2500
+    //   g1..g5(true) = 63 + 68 + 63 + 63 + 64 = 321;  g1..g5(false) = 60 * 5 = 300
+    //   h1+h2(true)  = 104 + 104 = 208;               h1+h2(false)  = 94 + 94 = 188
+    //   total(true)  = 2983 + 321 + 208 = 3512
+    //   total(false) = 2500 + 300 + 188 = 2988
+    let before = liveBytes();
+    let i = local cell 0;
+    let ok = local cell true;
+    while (@i < 400) {
+        let f = @i % 2 == 0;
+        let cur = runAllOnce(f, 42);
+        let want = if (f) 3512 else 2988;
+        if (cur != want) ok <- false;
+        i <- @i + 1
+    };
+    let after = liveBytes();
+    let delta = after - before;
+    if (u == 29 && expectedTrue == 3512 && expectedFalse == 2988 && @ok && delta == 0) {
+        printLn("P1_STACK_CLS_CALL_SCOPE_OK")
+    } else {
+        printLn("P1_STACK_CLS_CALL_SCOPE_BAD:u=" + intToStr(u) + ":t=" + intToStr(expectedTrue) + ":f=" + intToStr(expectedFalse) + ":delta=" + intToStr(delta))
+    }
+}
+EOF
+
+for mode_name in "dev" "o2" "relg"; do
+    case "$mode_name" in
+        dev)  sflags="--dev";       cflags="-O0" ;;
+        o2)   sflags="-O2";         cflags="-O2" ;;
+        relg) sflags="-O2 -g";      cflags="-O2" ;;
+    esac
+    SIDRA_JOBS=1 "$ABS_SIDRA_BIN" --no-project --no-cache $sflags -e "$TMP_DIR/p1_stack_cls_call_and_scope.sdr" -o "$TMP_DIR/p1_sc_cs_${mode_name}_j1.ll"
+    SIDRA_JOBS=4 "$ABS_SIDRA_BIN" --no-project --no-cache $sflags -e "$TMP_DIR/p1_stack_cls_call_and_scope.sdr" -o "$TMP_DIR/p1_sc_cs_${mode_name}_j4.ll"
+    if ! cmp -s "$TMP_DIR/p1_sc_cs_${mode_name}_j1.ll" "$TMP_DIR/p1_sc_cs_${mode_name}_j4.ll"; then
+        echo "FAIL [p1_stack_cls_call_and_scope $mode_name]: SIDRA_JOBS=1 vs 4 IR diverged" >&2
+        exit 1
+    fi
+    "$CC" $HOST_CC_TARGET $cflags -Wno-override-module -x ir -c "$TMP_DIR/p1_sc_cs_${mode_name}_j1.ll" -o "$TMP_DIR/p1_sc_cs_${mode_name}.o"
+    "$CC" $HOST_CC_TARGET $cflags $HOST_CC_PTHREAD "$TMP_DIR/p1_sc_cs_${mode_name}.o" "$ABS_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/p1_sc_cs_${mode_name}_bin$EXE_EXT"
+    OUT_SC="$("$TMP_DIR/p1_sc_cs_${mode_name}_bin$EXE_EXT")"
+    if [ "$OUT_SC" != "P1_STACK_CLS_CALL_SCOPE_OK" ]; then
+        echo "FAIL [p1_stack_cls_call_and_scope $mode_name]: got '$OUT_SC'" >&2
+        exit 1
+    fi
+done
+
+if [ "$B16_OS" = "Darwin" ] || [ "$B16_OS" = "Linux" ]; then
+    for asan_mode in "--dev" "-O2" "-O2 -g"; do
+        am_tag="$(printf '%s' "$asan_mode" | tr ' -' '__')"
+        "$ABS_SIDRA_BIN" --no-project --no-cache $asan_mode -e "$TMP_DIR/p1_stack_cls_call_and_scope.sdr" -o "$TMP_DIR/p1_sc_cs_asan_${am_tag}_raw.ll"
+        sed -e 's/^\(define .*\) nounwind\(.*\) {/\1 nounwind sanitize_address\2 {/' \
+            -e '/sanitize_address/!s/^\(define .*\) {/\1 sanitize_address {/' \
+            "$TMP_DIR/p1_sc_cs_asan_${am_tag}_raw.ll" > "$TMP_DIR/p1_sc_cs_asan_${am_tag}.ll"
+        grep -q "sanitize_address" "$TMP_DIR/p1_sc_cs_asan_${am_tag}.ll"
+        "$CC" $HOST_CC_TARGET -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-override-module -x ir -c "$TMP_DIR/p1_sc_cs_asan_${am_tag}.ll" -o "$TMP_DIR/p1_sc_cs_asan_${am_tag}.o"
+        "$CC" $HOST_CC_TARGET -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $HOST_CC_PTHREAD "$TMP_DIR/p1_sc_cs_asan_${am_tag}.o" "$ABS_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/p1_sc_cs_asan_${am_tag}_bin$EXE_EXT"
+        OUT_SC_AS="$(ASAN_OPTIONS="detect_stack_use_after_return=0:detect_leaks=$ASAN_LEAKS:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" "$TMP_DIR/p1_sc_cs_asan_${am_tag}_bin$EXE_EXT")"
+        if [ "$OUT_SC_AS" != "P1_STACK_CLS_CALL_SCOPE_OK" ]; then
+            echo "FAIL [p1_stack_cls_call_and_scope asan $asan_mode]: got '$OUT_SC_AS'" >&2
+            exit 1
+        fi
+    done
+fi
+
+# 17b. P2-3: Real `--dev` multi-module incremental compilation introducing & removing
+#      a scope-demoted closure + boxed stack ADT in a single dirty module, verifying
+#      clean-bucket CGU reuse, `--no-cache` parity, 0-byte leak, and `dev_fast_hit=1`
+#      stability after round-trip.
+INC_SD_DIR="$TMP_DIR/p17_dev_inc_scope"
+mkdir -p "$INC_SD_DIR/src"
+cat > "$INC_SD_DIR/sidra.toml" << 'EOF'
+[package]
+name = "p17inc"
+version = "0.1.0"
+edition = "2026"
+EOF
+cat > "$INC_SD_DIR/src/clean_types.sdr" << 'EOF'
+pub data IncBox {
+    s: String,
+    n: Int,
+    p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int,
+}
+
+pub def readIncBox(b: IncBox): Int = strLen(b.s) + b.n + b.p1
+EOF
+cat > "$INC_SD_DIR/src/dirty_scope.sdr" << 'EOF'
+use clean_types.{IncBox, readIncBox}
+
+pub def runCb(cb: () -> Int): Int = cb() + cb()
+
+pub def computeDirty(flag: Bool, n: Int): Int = {
+    let b = IncBox { s: "inc-box-10", n: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+    if (flag) readIncBox(b) * 2 else n * 2
+}
+EOF
+cat > "$INC_SD_DIR/src/clean_caller.sdr" << 'EOF'
+use dirty_scope.{computeDirty}
+
+pub def runCleanLoop(n: Int): Int = {
+    let i = local cell 0;
+    let sum = local cell 0;
+    while (@i < 50) {
+        sum <- @sum + computeDirty(@i % 2 == 0, n);
+        i <- @i + 1
+    };
+    @sum
+}
+EOF
+cat > "$INC_SD_DIR/src/main.sdr" << 'EOF'
+use std.str.{intToStr}
+use sys.rc.{liveBytes}
+use dirty_scope.{computeDirty}
+use clean_caller.{runCleanLoop}
+
+def main(): Void = {
+    let warm = computeDirty(true, 10);
+    let before = liveBytes();
+    let total = runCleanLoop(10);
+    let delta = liveBytes() - before;
+    printLn(intToStr(warm) + ":" + intToStr(total) + ":" + intToStr(delta))
+}
+EOF
+(cd "$INC_SD_DIR" && SIDRA_CACHE_DIR="$TMP_DIR/p17_inc_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_RUNTIME" -o "$TMP_DIR/p17_inc_bin$EXE_EXT" 2>"$TMP_DIR/p17_stats0.log")
+OUT_INC0="$("$TMP_DIR/p17_inc_bin$EXE_EXT")"
+if [ "$OUT_INC0" != "42:1550:0" ]; then
+    echo "FAIL [p17_dev_inc_cold]: expected '42:1550:0', got '$OUT_INC0'" >&2
+    exit 1
+fi
+# Edit 1: introduce scope-demoted closure capturing boxed stack ADT inside `if`-branch
+# (closure-bearing dirty module uses clean-bucket CGU reuse with exact `--no-cache` parity)
+cat > "$INC_SD_DIR/src/dirty_scope.sdr" << 'EOF'
+use clean_types.{IncBox, readIncBox}
+
+pub def runCb(cb: () -> Int): Int = cb() + cb()
+
+pub def computeDirty(flag: Bool, n: Int): Int =
+    runCb(
+        if (flag) {
+            let b = IncBox { s: "inc-box-10", n: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            () -> readIncBox(b)
+        } else {
+            () -> n
+        }
+    )
+EOF
+(cd "$INC_SD_DIR" && SIDRA_CACHE_DIR="$TMP_DIR/p17_inc_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_RUNTIME" -o "$TMP_DIR/p17_inc_bin$EXE_EXT" 2>"$TMP_DIR/p17_stats1.log")
+OUT_INC1="$("$TMP_DIR/p17_inc_bin$EXE_EXT")"
+(cd "$INC_SD_DIR" && SIDRA_CACHE_DIR="$TMP_DIR/p17_inc_cache" "$ABS_SIDRA_BIN" build --dev --no-cache --runtime "$ABS_RUNTIME" -o "$TMP_DIR/p17_nocache_bin$EXE_EXT")
+OUT_INC1_REF="$("$TMP_DIR/p17_nocache_bin$EXE_EXT")"
+if [ "$OUT_INC1" != "42:1550:0" ] || [ "$OUT_INC1" != "$OUT_INC1_REF" ]; then
+    echo "FAIL [p17_dev_inc_add_demote]: expected '42:1550:0', inc='$OUT_INC1' ref='$OUT_INC1_REF'" >&2
+    exit 1
+fi
+if ! grep -q "cgu_hit=4 cgu_miss=1" "$TMP_DIR/p17_stats1.log"; then
+    echo "FAIL [p17_dev_inc_add_demote]: expected clean-bucket CGU reuse (cgu_hit=4 cgu_miss=1)" >&2
+    cat "$TMP_DIR/p17_stats1.log" >&2
+    exit 1
+fi
+# Edit 2: remove scope-demoted closure back to direct stack-ADT evaluation with fresh body
+# (`p1: 3` forces dirty bucket recompile with clean-bucket CGU reuse, 0-byte leak)
+cat > "$INC_SD_DIR/src/dirty_scope.sdr" << 'EOF'
+use clean_types.{IncBox, readIncBox}
+
+pub def runCb(cb: () -> Int): Int = cb() + cb()
+
+pub def computeDirty(flag: Bool, n: Int): Int = {
+    let b = IncBox { s: "inc-box-10", n: n, p1: 3, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+    if (flag) readIncBox(b) * 2 else n * 2
+}
+EOF
+(cd "$INC_SD_DIR" && SIDRA_CACHE_DIR="$TMP_DIR/p17_inc_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_RUNTIME" -o "$TMP_DIR/p17_inc_bin$EXE_EXT" 2>"$TMP_DIR/p17_stats2.log")
+OUT_INC2="$("$TMP_DIR/p17_inc_bin$EXE_EXT")"
+# true: 2*(10+10+3)=46, false: 20 -> 25*46 + 25*20 = 1650
+if [ "$OUT_INC2" != "46:1650:0" ]; then
+    echo "FAIL [p17_dev_inc_remove_demote]: expected '46:1650:0', got '$OUT_INC2'" >&2
+    exit 1
+fi
+if ! grep -q "cgu_hit=4 cgu_miss=1" "$TMP_DIR/p17_stats2.log"; then
+    echo "FAIL [p17_dev_inc_remove_demote]: expected clean-bucket CGU reuse (cgu_hit=4 cgu_miss=1)" >&2
+    cat "$TMP_DIR/p17_stats2.log" >&2
+    exit 1
+fi
+# Edit 3: stable-ABI follow-up edit (`p1: 1 -> p1: 2`) must hit `dev_fast_hit=1` on `mod:dirty_scope` with 0-byte leak!
+cat > "$INC_SD_DIR/src/dirty_scope.sdr" << 'EOF'
+use clean_types.{IncBox, readIncBox}
+
+pub def runCb(cb: () -> Int): Int = cb() + cb()
+
+pub def computeDirty(flag: Bool, n: Int): Int = {
+    let b = IncBox { s: "inc-box-10", n: n, p1: 2, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+    if (flag) readIncBox(b) * 2 else n * 2
+}
+EOF
+(cd "$INC_SD_DIR" && SIDRA_CACHE_DIR="$TMP_DIR/p17_inc_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_RUNTIME" -o "$TMP_DIR/p17_inc_bin$EXE_EXT" 2>"$TMP_DIR/p17_stats3.log")
+OUT_INC3="$("$TMP_DIR/p17_inc_bin$EXE_EXT")"
+if [ "$OUT_INC3" != "44:1600:0" ]; then
+    echo "FAIL [p17_dev_inc_fast_hit]: expected '44:1600:0', got '$OUT_INC3'" >&2
+    exit 1
+fi
+if ! grep -q "dev_fast_hit=1 dirty_mods=1 bucket=mod:dirty_scope" "$TMP_DIR/p17_stats3.log"; then
+    echo "FAIL [p17_dev_inc_fast_hit]: expected dev_fast_hit=1 dirty_mods=1 bucket=mod:dirty_scope" >&2
+    cat "$TMP_DIR/p17_stats3.log" >&2
+    exit 1
+fi
+
+# 17c. P2-2 & P2-3: Direct Core-IR compiler-API regression testing:
+#   (1) True 4-parameter rotating `TmJoin(jsIsRec: true)` shape & 4-round fixpoint convergence
+#       (demotes rotating closure + captured stack `SBox`, removes both from `escFnStackVars`,
+#       clears `escFnHasStack`) vs identity back-edge control group (preserves stack allocation);
+#   (2) Direct `extractDevIncRcSummary` + `runCoreRcPassOnDirtyFns` incremental dirty-fn entry
+#       asserting pre-pass candidate presence, dirty-path execution (`Some(...)`), demotion parity
+#       with full `runCoreRcPassWithOpts`, and exact `dirFnPinnedParams` / summary consistency.
+cat > "$TMP_DIR/p17c_core_joinrec_and_dirty.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapLen}
+use std.vec.{vecNew, vecPush}
+use std.list.{listLen}
+use std.str.{intToStr}
+use ast.{
+    Type, TyCon, TyArr, TyVoid, ScmMono, LitInt, LitBool, LitStr,
+    VarDecl, emptySpan
+}
+use infer.unify.{AdtInfo, VariantInfo}
+use core.ir.{
+    CoreProgram, FunDef, EscapeInfo, ClosureSpec, JoinSpec, TaggedTerm, Term,
+    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyDir, TmLet, TmIf, TmJoin, TmJump, TmMakeData,
+    TmRcDup, TmRcDrop, TmRcReset
+}
+use core.rc.classify.{buildRcClassifyCtx}
+use core.rc.scope_demote.{demoteScopeEscapingStackClosuresInProg}
+use core.rc.{
+    DevIncRcSummary, runCoreRcPassWithOpts, extractDevIncRcSummary, runCoreRcPassOnDirtyFns
+}
+
+def tt(ty: Type, node: Term): TaggedTerm =
+    TaggedTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: node }
+
+def vd(nm: String, ty: Type): VarDecl =
+    VarDecl { vname: nm, vscm: ScmMono(ty) }
+
+def fnClsTy(): Type = TyArr(TyVoid, TyVoid, Nil, TyCon("Int"))
+
+def hasLocalClsInList(xs: List TaggedTerm, targetName: String): Option Bool = match xs {
+    Nil -> None,
+    Cons(h, t) -> match hasLocalClsInTerm(h, targetName) { Some(r) -> Some(r), None -> hasLocalClsInList(t, targetName) },
+}
+
+def hasLocalClsInTerm(tm: TaggedTerm, targetName: String): Option Bool = match tm.tnode {
+    TmMakeCls(v, cls, cont) ->
+        if (v.vname == targetName) Some(cls.clsLocalAlloc)
+        else hasLocalClsInTerm(cont, targetName),
+    TmBlock(es) -> hasLocalClsInList(es, targetName),
+    TmLet(_, v, b) -> match hasLocalClsInTerm(v, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(b, targetName) },
+    TmIf(c, t, e) -> match hasLocalClsInTerm(c, targetName) {
+        Some(r) -> Some(r),
+        None -> match hasLocalClsInTerm(t, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(e, targetName) },
+    },
+    TmJoin(js, eb) -> match hasLocalClsInTerm(eb, targetName) {
+        Some(r) -> Some(r),
+        None -> hasLocalClsInTerm(js.jsBody, targetName),
+    },
+    TmRcDup(e, _) -> hasLocalClsInTerm(e, targetName),
+    TmRcDrop(e, _) -> hasLocalClsInTerm(e, targetName),
+    TmRcReset(_, s, _, _, _, b) -> match hasLocalClsInTerm(s, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(b, targetName) },
+    _ -> None,
+}
+
+def makeTestProg(rotate: Bool): CoreProgram = {
+    let sp = emptySpan();
+    let strTy = TyCon("String");
+    let intTy = TyCon("Int");
+    let boolTy = TyCon("Bool");
+    let boxTy = TyCon("BigBox");
+    let clsTy = fnClsTy();
+
+    // Register a boxed 2-ctor ADT `BigBox` so `rcTypeMode` treats it as RC-managed heap/stack ADT
+    let adtReg: Map String AdtInfo = mapNew();
+    mapInsert(adtReg, "BigBox", AdtInfo {
+        adtName: "BigBox",
+        typeParams: Nil,
+        variants: [
+            VariantInfo {
+                vname: "BigBox", tag: 0, fieldNames: None, fieldTypes: [strTy, intTy],
+                ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy, intTy], boxTy)),
+            },
+            VariantInfo {
+                vname: "BigEmpty", tag: 1, fieldNames: None, fieldTypes: Nil,
+                ctorScm: ScmMono(boxTy),
+            },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    let ctors = [("BigBox", 0), ("BigEmpty", 1)];
+
+    // Closure entry stub: `inner_entry` capturing `bx: BigBox`
+    let entryFd = FunDef {
+        fnName: "inner_entry",
+        fnSpan: sp,
+        fnScm: ScmMono(clsTy),
+        fnParams: Nil,
+        fnFvs: [vd("bx", boxTy)],
+        fnBody: tt(intTy, TmLit(LitInt(7))),
+    };
+
+    // Build a true 4-parameter recursive `TmJoin(jsIsRec: true, jsParams: [p0, p1, p2, p3])`
+    // inside `join_fn(cond: Bool, base: () -> Int): () -> Int`:
+    //   - `eb`: `let s0 = "init"; let bx = BigBox(s0, 1); let rotCls = MakeCls(inner_entry, [bx], local=true); jump j(base, base, base, rotCls)`
+    //   - `jsBody`: `if (cond) p0 else jump j(rotate ? [p1, p2, p3, p0] : [p0, p1, p2, p3])`
+    // Rotating requires 4 fixpoint iterations to carry `rotCls` from `p3 -> p2 -> p1 -> p0 -> return`.
+    // Identity control keeps `rotCls` in `p3`, never returned from `p0` (Wait: `eb` itself runs at
+    // `curDepth + 1 > joinTarget`, so for the identity control we bind `bx` & `rotCls` at outer
+    // depth 0 before `TmJoin` and pass `rotCls` into `p3` without returning it!).
+    let jParams = [vd("p0", clsTy), vd("p1", clsTy), vd("p2", clsTy), vd("p3", clsTy)];
+    let backArgs =
+        if (rotate) [tt(clsTy, TmVar("p1")), tt(clsTy, TmVar("p2")), tt(clsTy, TmVar("p3")), tt(clsTy, TmVar("p0"))]
+        else [tt(clsTy, TmVar("p0")), tt(clsTy, TmVar("p1")), tt(clsTy, TmVar("p2")), tt(clsTy, TmVar("p3"))];
+    let jsBody = tt(clsTy, TmIf(
+        tt(boolTy, TmVar("cond")),
+        tt(clsTy, TmVar("p0")),
+        tt(clsTy, TmJump("j_rot", backArgs))
+    ));
+    let mkBoxAndCls = (cont: TaggedTerm) ->
+        tt(clsTy, TmLet(
+            vd("s0", strTy),
+            tt(strTy, TmLit(LitStr("join-local"))),
+            tt(clsTy, TmLet(
+                vd("bx", boxTy),
+                tt(boxTy, TmMakeData("BigBox", 0, [tt(strTy, TmVar("s0")), tt(intTy, TmLit(LitInt(1)))], [strTy, intTy], Nil)),
+                tt(clsTy, TmMakeCls(
+                    vd("rotCls", clsTy),
+                    ClosureSpec { clsEntry: "inner_entry", clsFvs: ["bx"], clsLocalAlloc: true },
+                    cont
+                ))
+            ))
+        ));
+    let jumpInit = tt(clsTy, TmJump("j_rot", [
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("rotCls")),
+    ]));
+    // For `rotate == true`: `bx` + `rotCls` are bound inside `jsBody`'s inner `if` branch (`depth 2 > ret 0`)
+    // and fed into `p3` on the back-edge, rotating `p3 -> p2 -> p1 -> p0 -> return` across 4 iterations!
+    let joinFnBody =
+        if (rotate) {
+            let rotBackBody = tt(clsTy, TmIf(
+                tt(boolTy, TmVar("cond")),
+                tt(clsTy, TmVar("p0")),
+                mkBoxAndCls(tt(clsTy, TmJump("j_rot", [
+                    tt(clsTy, TmVar("p1")),
+                    tt(clsTy, TmVar("p2")),
+                    tt(clsTy, TmVar("p3")),
+                    tt(clsTy, TmVar("rotCls")),
+                ])))
+            ));
+            let ebInit = tt(clsTy, TmJump("j_rot", [
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+            ]));
+            tt(clsTy, TmJoin(
+                JoinSpec { jsName: "j_rot", jsParams: jParams, jsBody: rotBackBody, jsIsRec: true, jsContract: None },
+                ebInit
+            ))
+        } else {
+            // Identity control: `bx` & `rotCls` bound at outer depth 0 (`== retDepth 0`),
+            // never outliving their capture scope even across `TmJoin`.
+            mkBoxAndCls(tt(clsTy, TmJoin(
+                JoinSpec { jsName: "j_rot", jsParams: jParams, jsBody: jsBody, jsIsRec: true, jsContract: None },
+                jumpInit
+            )))
+        };
+
+    let joinFd = FunDef {
+        fnName: "join_fn",
+        fnSpan: sp,
+        fnScm: ScmMono(TyArr(TyVoid, TyVoid, [boolTy, clsTy], clsTy)),
+        fnParams: [vd("cond", boolTy), vd("base", clsTy)],
+        fnFvs: Nil,
+        fnBody: joinFnBody,
+    };
+
+    // Clean sibling function for `runCoreRcPassOnDirtyFns` verification
+    let cleanFd = FunDef {
+        fnName: "clean_fn",
+        fnSpan: sp,
+        fnScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy], intTy)),
+        fnParams: [vd("x", intTy)],
+        fnFvs: Nil,
+        fnBody: tt(intTy, TmVar("x")),
+    };
+
+    let fns: Map String FunDef = mapNew();
+    mapInsert(fns, "inner_entry", entryFd);
+    mapInsert(fns, "join_fn", joinFd);
+    mapInsert(fns, "clean_fn", cleanFd);
+
+    let stVars: Map String Bool = mapNew();
+    mapInsert(stVars, "rotCls", true);
+    mapInsert(stVars, "bx", true);
+    let escFnStackVars: Map String (Map String Bool) = mapNew();
+    mapInsert(escFnStackVars, "join_fn", stVars);
+    let escFnHasStack: Map String Bool = mapNew();
+    mapInsert(escFnHasStack, "join_fn", true);
+
+    CoreProgram {
+        coreFns: fns,
+        coreFnNames: ["inner_entry", "join_fn", "clean_fn"],
+        coreGlobals: Nil,
+        coreExterns: mapNew(),
+        coreExternNames: Nil,
+        coreCExports: Nil,
+        coreCtors: ctors,
+        coreAdtReg: adtReg,
+        coreAdtNames: ["BigBox"],
+        coreAdtInvs: mapNew(),
+        corePubFns: mapNew(),
+        coreFnModOwner: mapNew(),
+        coreFnModifies: mapNew(),
+        coreEscape: EscapeInfo {
+            escRecAdts: mapNew(),
+            escInlineCycleAdts: mapNew(),
+            escFnStackVars: escFnStackVars,
+            escFnHasStack: escFnHasStack,
+            escFnScopedAllocs: mapNew(),
+            escContainerPlans: mapNew(),
+            escRegionScopes: mapNew(),
+            escRegionCallees: mapNew(),
+        },
+        coreVerifiedFns: mapNew(),
+        coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(),
+        coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil,
+        coreCtfeFolded: 0,
+        corePrunedGlobDeps: Nil,
+    }
+}
+
+def main(): Void = {
+    // (1) Rotating 4-param `joinrec`: MUST demote BOTH `rotCls` AND `bx`, and clear `escFnHasStack`!
+    let rotProg0 = makeTestProg(true);
+    let rotPreStackOk = match mapGet(rotProg0.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> mapContains(m, "rotCls") && mapContains(m, "bx") && mapContains(rotProg0.coreEscape.escFnHasStack, "join_fn"),
+        None -> false,
+    };
+    let rotClsCtx0 = buildRcClassifyCtx(rotProg0, false);
+    let (rotProg1, _) = demoteScopeEscapingStackClosuresInProg(rotClsCtx0, rotProg0);
+    let rotClsDemoted = match mapGet(rotProg1.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+        None -> false,
+    };
+    let rotStackCleared = match mapGet(rotProg1.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> !mapContains(m, "rotCls") && !mapContains(m, "bx") && mapLen(m) == 0,
+        None -> true,
+    };
+    let rotHasStackCleared = !mapContains(rotProg1.coreEscape.escFnHasStack, "join_fn");
+    // Original program must remain untouched (immutability)
+    let rotOrigUntouched = match mapGet(rotProg0.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> mapContains(m, "rotCls") && mapContains(m, "bx") && mapContains(rotProg0.coreEscape.escFnHasStack, "join_fn"),
+        None -> false,
+    };
+
+    // (2) Identity control group (outer-depth 0 `bx` & `rotCls`): MUST preserve stack allocation!
+    let idProg0 = makeTestProg(false);
+    let idClsCtx0 = buildRcClassifyCtx(idProg0, false);
+    let (idProg1, _) = demoteScopeEscapingStackClosuresInProg(idClsCtx0, idProg0);
+    let idClsKeptStack = match mapGet(idProg1.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> fl, None -> false },
+        None -> false,
+    };
+    let idHasStackKept = mapContains(idProg1.coreEscape.escFnHasStack, "join_fn");
+
+    // (3) Full RC pass + `extractDevIncRcSummary` + `runCoreRcPassOnDirtyFns` incremental dirty-fn parity!
+    let (fullProg, _, _) = runCoreRcPassWithOpts(rotProg0, false, true);
+    let fullDemoted = match mapGet(fullProg.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+        None -> false,
+    };
+    let summary = extractDevIncRcSummary(rotProg0);
+    let dirtyOk = match runCoreRcPassOnDirtyFns(rotProg0, ["join_fn"], Some(summary), ["inner_entry", "join_fn", "clean_fn"]) {
+        Some((dProg, _, dSum)) -> {
+            let dClsDem = match mapGet(dProg.coreFns, "join_fn") {
+                Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+                None -> false,
+            };
+            let dStackClear = match mapGet(dProg.coreEscape.escFnStackVars, "join_fn") {
+                Some(m) -> mapLen(m) == 0,
+                None -> true,
+            };
+            let dHasClear = !mapContains(dProg.coreEscape.escFnHasStack, "join_fn");
+            let pinParity = listLen(dSum.dirFnPinnedParams) == listLen(summary.dirFnPinnedParams)
+                && dSum.dirHasConc == summary.dirHasConc
+                && dSum.dirHasGcPin == summary.dirHasGcPin;
+            dClsDem && dStackClear && dHasClear && pinParity
+        },
+        None -> false,
+    };
+
+    if (rotPreStackOk && rotClsDemoted && rotStackCleared && rotHasStackCleared && rotOrigUntouched
+        && idClsKeptStack && idHasStackKept && fullDemoted && dirtyOk) {
+        printLn("P17C_CORE_JOINREC_DIRTY_OK")
+    } else {
+        printLn("P17C_CORE_JOINREC_DIRTY_BAD:"
+            + (if (rotPreStackOk) "1" else "0")
+            + (if (rotClsDemoted) "1" else "0")
+            + (if (rotStackCleared) "1" else "0")
+            + (if (rotHasStackCleared) "1" else "0")
+            + (if (rotOrigUntouched) "1" else "0")
+            + (if (idClsKeptStack) "1" else "0")
+            + (if (idHasStackKept) "1" else "0")
+            + (if (fullDemoted) "1" else "0")
+            + (if (dirtyOk) "1" else "0"))
+    }
+}
+EOF
+P17C_PARSEC_SRC="${PARSEC_PKG_SRC:-}"
+if [ -z "$P17C_PARSEC_SRC" ] || [ ! -d "$P17C_PARSEC_SRC" ]; then
+    P17C_HASH12="$(python3 - sidra.lock parsec <<'PY'
+import sys
+name = sys.argv[2]
+cur = None
+with open(sys.argv[1], encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s.startswith("name = "):
+            cur = s.split("=", 1)[1].strip().strip('"')
+        elif cur == name and (s.startswith("sha256 = ") or s.startswith("commit = ")):
+            print(s.split("=", 1)[1].strip().strip('"')[:12])
+            break
+PY
+)"
+    if [ -n "$P17C_HASH12" ]; then
+        for cand in "${SIDRA_HOME:-$HOME/.sidra}"/cache/p/parsec-*"$P17C_HASH12"/src; do
+            if [ -d "$cand" ]; then
+                P17C_PARSEC_SRC="$cand"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "$P17C_PARSEC_SRC" ] || [ ! -d "$P17C_PARSEC_SRC" ]; then
+    echo "FAIL [p17c_core_joinrec_and_dirty]: could not locate parsec package source" >&2
+    exit 1
+fi
+"$ABS_SIDRA_BIN" --no-project --no-cache --src-root src --pkg "parsec=$P17C_PARSEC_SRC" --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/p17c_core_joinrec_and_dirty.sdr" -o "$TMP_DIR/p17c_core_joinrec_and_dirty_bin$EXE_EXT"
+OUT_17C="$("$TMP_DIR/p17c_core_joinrec_and_dirty_bin$EXE_EXT")"
+if [ "$OUT_17C" != "P17C_CORE_JOINREC_DIRTY_OK" ]; then
+    echo "FAIL [p17c_core_joinrec_and_dirty]: got '$OUT_17C'" >&2
+    exit 1
+fi
+
+echo "PASS [p1_stack_cls_call_and_scope]: TmApplyDir/TmApplyCls borrow-dep propagation + origin-flow joint-fixpoint demotion (shared.sdr, pattern.sdr, 4-param rotating joinrec, --dev incremental CGU & dirty Core API) verified across --dev/-O2/-O2 -g + SIDRA_JOBS=1/4 + ASan+UBSan + 0-byte leak"
+
 echo "ALL_PR421_R1_P1_REGRESSIONS_PASSED"

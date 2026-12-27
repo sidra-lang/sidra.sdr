@@ -2352,6 +2352,201 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
+def _run_d1_rc_scope_demote(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc_sd_") as td:
+        tmp = Path(td)
+        rc_kernel_path = repo_root / "src" / "core" / "rc" / "kernel.sdr"
+        assert rc_kernel_path.exists(), f"Missing {rc_kernel_path}"
+        sd_fns = [
+            "rcCallResultPropagatesBorrowDeps",
+            "rcStackClosureEscapesCaptureScope",
+            "rcScopeChildDepths",
+            "rcStackDemoteEdgeAction",
+            "rcFnHasStackAfterDemote",
+            "rcStackClsClosureBindingIsRc",
+            "rcCaptureEffectiveRc",
+            "rcSharedClosureReclassify",
+        ]
+        fn_args: list[str] = []
+        for fn_nm in sd_fns:
+            fn_args.extend(["--fn", fn_nm])
+        r_sd = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root / "src"),
+            *fn_args,
+            "--json", "--solver", z3_bin, str(rc_kernel_path),
+        ])
+        assert r_sd.returncode == 0, f"D1 rc scope_demote kernels verify failed:\n{r_sd.stdout}\n{r_sd.stderr}"
+        sd_json = json.loads(r_sd.stdout)
+        assert sd_json["ok"] is True and sd_json["failed"] == 0 and sd_json["unknown"] == 0, sd_json
+        assert sd_json["functions"] == len(sd_fns) and sd_json["proved"] >= len(sd_fns), sd_json
+
+        # Unbounded 1-induction real-kernel protocol (both --no-vacuity and full vacuity check)
+        sd_proto_path = repo_root / "verify" / "rc_scope_demote_protocol.sdr"
+        assert sd_proto_path.exists(), f"Missing {sd_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_sdp = run([
+                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(sd_proto_path),
+            ])
+            assert r_sdp.returncode == 0, f"D1 rc_scope_demote_protocol verify failed ({extra_flags}):\n{r_sdp.stdout}\n{r_sdp.stderr}"
+            sdp_json = json.loads(r_sdp.stdout)
+            assert sdp_json["ok"] is True and sdp_json["failed"] == 0 and sdp_json["unknown"] == 0, sdp_json
+            assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
+            assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
+
+        # Negative kernel mutants covering depth allocation (incl. P2-1 branch depth),
+        # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
+        # and call-result borrow propagation.
+        sd_kernel_mutants = [
+            (
+                "eb_depth_eq_join",
+                "    SckJoinEntry -> (curDepth + 1, retDepth),",
+                "    SckJoinEntry -> (curDepth, retDepth),",
+                "rcScopeChildDepths",
+            ),
+            (
+                "jump_arg_ret_cur",
+                "    SckJumpArg -> (curDepth + 1, joinTargetDepth),",
+                "    SckJumpArg -> (curDepth + 1, curDepth),",
+                "rcScopeChildDepths",
+            ),
+            (
+                "if_branch_ret_plus_1",
+                "    SckIfBranch -> (curDepth + 1, retDepth),",
+                "    SckIfBranch -> (retDepth + 1, retDepth),",
+                "rcScopeChildDepths",
+            ),
+            (
+                "match_body_ret_plus_1",
+                "    SckMatchBody -> (curDepth + 1, retDepth),",
+                "    SckMatchBody -> (retDepth + 1, retDepth),",
+                "rcScopeChildDepths",
+            ),
+            (
+                "demote_no_stack_adt",
+                "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
+                "= (srcDemoted && !dstAlreadyVisited, false)",
+                "rcStackDemoteEdgeAction",
+            ),
+            (
+                "demote_stop_at_nonstack",
+                "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
+                "= (srcDemoted && !dstAlreadyVisited && dstIsStackVar, srcDemoted && dstIsStackVar)",
+                "rcStackDemoteEdgeAction",
+            ),
+            (
+                "has_stack_stale_true",
+                "= remainingStackVars > 0",
+                "= true",
+                "rcFnHasStackAfterDemote",
+            ),
+            (
+                "scalar_cls_always_rc",
+                "= !isStackCls || hasRcCapture",
+                "= true",
+                "rcStackClsClosureBindingIsRc",
+            ),
+            (
+                "cap_eff_rc_ignores_demote",
+                "= baseIsRc || captureDemotedToHeap",
+                "= baseIsRc",
+                "rcCaptureEffectiveRc",
+            ),
+            (
+                "shared_reclassify_ignores_heap_promo",
+                "        rcCaptureEffectiveRc(capBaseRc, capDemotedToHeap),",
+                "        rcCaptureEffectiveRc(capBaseRc, false),",
+                "rcSharedClosureReclassify",
+            ),
+            (
+                "call_ret_only_local",
+                "= isLocalShellCtor || resRcMode != RcNone",
+                "= isLocalShellCtor",
+                "rcCallResultPropagatesBorrowDeps",
+            ),
+            (
+                "scope_outlive_ge",
+                "= isStackClosure && hasRcCapture && maxCaptureDepth > minEscapeDepth",
+                "= isStackClosure && hasRcCapture && maxCaptureDepth >= minEscapeDepth",
+                "rcStackClosureEscapesCaptureScope",
+            ),
+        ]
+        # Negative real-kernel protocol mutants
+        sd_proto_mutants = [
+            (
+                "proto_eb_depth_eq_join",
+                "    let (ebDepth, ebRet) = rcScopeChildDepths(SckJoinEntry, s.curDepth, s.retDepth, joinTarget);",
+                "    let (ebDepth, ebRet) = (s.curDepth, s.retDepth);",
+            ),
+            (
+                "proto_branch_depth_ret_plus_1",
+                "    let (nextD, nextR) = rcScopeChildDepths(kind, s.curDepth, s.retDepth, s.curDepth);",
+                "    let (nextD, nextR) = (s.retDepth + 1, s.retDepth);",
+            ),
+            (
+                "proto_skip_adt_demote",
+                "    let (_, remAdt) = rcStackDemoteEdgeAction(s.patAVisited, !s.adtBStack, s.adtBStack);",
+                "    let (_, remAdt) = (false, false);",
+            ),
+            (
+                "proto_skip_pat_traverse",
+                "    let (enqPat, remPat) = rcStackDemoteEdgeAction(true, s.patAVisited, false);",
+                "    let (enqPat, remPat) = (false, false);",
+            ),
+            (
+                "proto_skip_shared_clsB_reclassify",
+                "    requires !rcSharedClosureReclassify(\n        s.clsBStack, !s.clsBStack, false, !s.innerStack, s.innerDepth, s.retDepth\n    )",
+                "    requires true",
+            ),
+            (
+                "proto_stale_fn_has_stack",
+                "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
+                "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: true,\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
+            ),
+        ]
+        if run_mutants:
+            k_base = rc_kernel_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s, target_fn in sd_kernel_mutants:
+                assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
+                mp = tmp / f"km_{mname}.sdr"
+                mp.write_text(k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", target_fn,
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rc_scope_demote kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+            p_base = sd_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in sd_proto_mutants:
+                assert old_s in p_base, f"rc_scope_demote proto mutant anchor not found for {mname}"
+                mp = tmp / f"pm_{mname}.sdr"
+                mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rc_scope_demote proto mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+
+        mut_tag = f"{len(sd_kernel_mutants)}+{len(sd_proto_mutants)} mutants" if run_mutants else "fast"
+        print(f"PASS [d1_rc_scope_demote]: {len(sd_fns)} kernels + rc_scope_demote_protocol ({mut_tag})")
+
+
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
@@ -5851,6 +6046,7 @@ def main() -> int:
             pool.submit(_run_d1_rc_w1_w3, sidra, repo_root, z3_bin, run_mutants),
             pool.submit(_run_d1_rc_w4_w5, sidra, repo_root, z3_bin, run_mutants),
             pool.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin),
+            pool.submit(_run_d1_rc_scope_demote, sidra, repo_root, z3_bin, run_mutants),
         ])
         futs.extend(
             _submit_d1_tasks(pool, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
