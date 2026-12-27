@@ -773,6 +773,63 @@ def main(): Void = {
     checkSharedLiveRootBounded(1, 1, 16384, 8);
     checkSharedLiveRootBounded(32, 1, 16384, 40);
     checkSharedLiveRootBounded(32, 8, 16384, 40);
+
+    // 8h. Fixed shared live-chain regression (`fixed.sdr` — wait-matched adaptive batch size):
+    //     Keep a fixed live chain of `depth` self-cycles (`parent` linked); every round allocates
+    //     a dead self-cycle pointing to the chain head. Covers adjacent `D <= B` and `D > B`
+    //     points across `T=1/B=1` (`depth=1,2,3`), `T=32/B=8` (`depth=16,20`), and
+    //     `T=1024/B=256` (`depth=512,640`), verifying full-run `peakQ` and `endQ` stay strictly
+    //     bounded with zero linear drift and intact live chain head!
+    let makeLiveChain = (depth: Int) -> {
+        let first = SharedAnchorNode { sid: 1, peer: cell None, parent: None };
+        first.peer <- Some(first);
+        let top = cell first;
+        let k = cell 1;
+        while (@k < depth) {
+            let nxt = SharedAnchorNode { sid: @k + 1, peer: cell None, parent: Some(@top) };
+            nxt.peer <- Some(nxt);
+            top <- nxt;
+            k <- @k + 1
+        };
+        @top
+    };
+    let checkFixedLiveChainBounded = (th: Int, bg: Int, depth: Int, rounds: Int, maxAllowedPeak: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(1048576);
+        let root = makeLiveChain(depth);
+        let _ = sys.rc.collectCycles();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let i = cell 0;
+        let peakQ = cell 0;
+        let baseC = sys.rc.cyclesCollectedCount();
+        while (@i < rounds) {
+            makeDeadWithSharedAnchor(@i, root);
+            let q = sys.rc.purpleCount();
+            if (q > @peakQ) peakQ <- q;
+            i <- @i + 1
+        };
+        let endQ = sys.rc.purpleCount();
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let manualRec = sys.rc.collectCycles();
+        if (@peakQ > maxAllowedPeak || endQ > maxAllowedPeak) {
+            panic("8h fixed live chain backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " depth=" + intToStr(depth) + " peakQ=" + intToStr(@peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedPeak))
+        };
+        if (autoRec + manualRec != rounds || manualRec > maxAllowedPeak) {
+            panic("8h fixed live chain reclaim mismatch for T=" + intToStr(th) + " B=" + intToStr(bg) + " depth=" + intToStr(depth) + " auto=" + intToStr(autoRec) + " manual=" + intToStr(manualRec))
+        };
+        match @root.peer {
+            Some(n) if (n.sid == depth) -> (),
+            _ -> panic("8h fixed live chain root corrupted for depth=" + intToStr(depth)),
+        }
+    };
+    checkFixedLiveChainBounded(1, 1, 1, 16384, 16);
+    checkFixedLiveChainBounded(1, 1, 2, 16384, 32);
+    checkFixedLiveChainBounded(1, 1, 3, 16384, 64);
+    checkFixedLiveChainBounded(32, 8, 16, 16384, 128);
+    checkFixedLiveChainBounded(32, 8, 20, 16384, 256);
+    checkFixedLiveChainBounded(1024, 256, 512, 65536, 2048);
+    checkFixedLiveChainBounded(1024, 256, 640, 65536, 4096);
     sys.rc.setCycleBudget(256);
     sys.rc.setCycleThreshold(1024);
     sys.rc.trim();

@@ -379,12 +379,13 @@ pub verified def rcCycleShouldAutoTrigger(
     && (nextWait == 0 || newSinceCc >= nextWait)
 
 // Automatic ST cycle-collection trigger gate on an already-buffered root touch (`rcPossibleRootImpl`):
-//   - Live-graph cooldown or steady state (`nextWait > 0`): STRICTLY NEVER triggers (`!r`),
+//   - Cooldown or steady state (`nextWait > 0`): STRICTLY NEVER triggers (`!r`),
 //     guaranteeing zero repeated scans on hot live graphs and zero burst livelock.
-//   - Zero-Live-Work Drain Mode (`nextWait == 0`, entered ONLY when a pure dead-cycle pass
-//     left `curLen >= baseThreshold` with `scanBlackSteps == 0`): triggers one strict `<= budget`
-//     FIFO pass whenever unblocked (`!cycleCollecting && !dropDraining && dropQLen == 0`),
-//     guaranteeing strict backlog contraction on mixed live+dead workloads even when `budget == 1`.
+//   - Productive Zero-Excess-Live Drain Mode (`nextWait == 0`, entered ONLY when a pass
+//     satisfied `scanBlackSteps <= 4 * logicalWhiteCount` and left `curLen >= baseThreshold`):
+//     triggers one bounded FIFO pass whenever unblocked (`!cycleCollecting && !dropDraining
+//     && dropQLen == 0`). When `budget == 1`, a new push alone maintains `purpleLen`, while
+//     this buffered-touch drain step strictly shrinks `purpleLen` by 1 per touch.
 pub verified def rcCycleShouldTriggerOnBufferedTouch(
     curLen: Int,
     baseThreshold: Int,
@@ -452,9 +453,10 @@ pub verified def rcCycleOnNewPushStep(
 // Configuration update transition (`rt_rc_set_cycle_threshold` / `rt_rc_set_cycle_budget`):
 //   1. Strictly preserves accumulated `curNewSinceCc` (NEVER discards push progress!).
 //   2. Strictly idempotent when `(newThresh == oldThresh && newBudget == oldBudget)`
-//      (preserves BOTH `curNewSinceCc` and `curNextWait` — whether in Drain Mode `0` or live cooldown!).
-//   3. When threshold or budget actually changes, sets `nextWait` to `newThresh >= 1` so the new
-//      tuning takes effect cleanly without falsely entering Zero-Live-Work Drain Mode (`0`).
+//      (preserves BOTH `curNewSinceCc` and `curNextWait` — whether in Drain Mode `0` or cooldown!).
+//   3. When threshold or budget actually changes, sets `nextWait` to `min(newBudget, newThresh) >= 1`
+//      so the new tuning takes effect cleanly without falsely entering Drain Mode (`0`) AND without
+//      inflating `rcCycleBatchTakeCount`'s effective batch size `max(budget, nextWait)` above `newBudget`.
 pub verified def rcCycleReconfigStep(
     oldThresh: Int,
     oldBudget: Int,
@@ -474,29 +476,47 @@ pub verified def rcCycleReconfigStep(
             outNew == curNewSinceCc
             && outWait >= 0 && outWait <= 1048576
             && ((newThresh == oldThresh && newBudget == oldBudget) ==> outWait == curNextWait)
-            && ((newThresh != oldThresh || newBudget != oldBudget) ==> (outWait == newThresh && outWait >= 1))
+            && ((newThresh != oldThresh || newBudget != oldBudget)
+                ==> (outWait == (if (newBudget < newThresh) newBudget else newThresh)
+                     && outWait >= 1 && outWait <= newBudget && outWait <= newThresh))
     }
 = if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)
-  else (curNewSinceCc, newThresh)
+  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)
 
 // Exact FIFO head-batch size popped by `rcCollectCyclesLocal`:
 //   - Explicit `fullCollect` (`sys.rc.collectCycles()`, thread detach, fiber exit):
 //     drains entire `purple_buf` (`r == curLen`).
-//   - Automatic incremental step (`!fullCollect`): STRICTLY bounded by `budget`
-//     (`r == min(curLen, budget) <= budget`), unconditionally honoring `sys.rc.setCycleBudget`!
+//   - Automatic incremental step (`!fullCollect`): uses wait-matched adaptive batch size
+//     `effBudget = max(budget, nextWait)` and pops `min(curLen, effBudget)`:
+//       * On first trigger / normal steady state (`nextWait <= budget`): `effBudget == budget`,
+//         strictly honoring `takeN <= budget` (`sys.rc.setCycleBudget`).
+//       * After excess-live backoff (`nextWait = W > budget`): waiting `W` pushes and popping
+//         `min(curLen, W)` roots scans any shared live subgraph once per `W` roots and guarantees
+//         net queue delta `<= 0` per wait-and-collect cycle (unconditional cross-batch queue bound!).
 pub verified def rcCycleBatchTakeCount(
     curLen: Int,
     budget: Int,
+    nextWait: Int,
     fullCollect: Bool
 ): Int
     requires curLen >= 1
     requires budget >= 1 && budget <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
     ensures r -> r >= 1 && r <= curLen
         && (fullCollect ==> r == curLen)
-        && (!fullCollect ==> r <= budget)
-        && ((!fullCollect && curLen <= budget) ==> r == curLen)
-        && ((!fullCollect && curLen > budget) ==> r == budget)
-= if (fullCollect || curLen <= budget) curLen else budget
+        && (!fullCollect ==> (
+            r <= (if (nextWait > budget) nextWait else budget)
+            && (curLen <= (if (nextWait > budget) nextWait else budget) ==> r == curLen)
+            && (curLen > (if (nextWait > budget) nextWait else budget)
+                ==> r == (if (nextWait > budget) nextWait else budget))
+            && (nextWait <= budget ==> r <= budget)
+            && (curLen >= nextWait ==> r >= nextWait)
+        ))
+= if (fullCollect) curLen
+  else {
+      let effBudget = if (nextWait > budget) nextWait else budget;
+      if (curLen <= effBudget) curLen else effBudget
+  }
 
 // Exact FIFO head-batch source index for position `popPos in [0, takeN - 1]`.
 // Strictly selects the oldest head slice `[0 .. takeN - 1]` (never LIFO tail!).
@@ -515,17 +535,19 @@ pub verified def rcCycleFifoShiftSrcIdx(dstPos: Int, curLen: Int, takeN: Int): I
 = dstPos + takeN
 
 // Amortized two-mode pacing law computed after each `rcCollectCyclesLocal` pass from
-// `scanBlackSteps` (`ScanBlack` pops) and `freedCount` (`CollectWhite` reclaimed objects):
-//   Let `excessLive = max(0, scanBlackSteps - 4 * freedCount)` (each reclaimed white node
-//   pays O(1) = 4 `ScanBlack` steps, decoupling shared-live-root edges from pure live-graph
-//   rescanning so total `ScanBlack` cost stays strictly `<= 4 * Freed + 0.5 * Pushes`!).
-//   1. Excess Live-Graph Rescan (`excessLive > 0`): returns `min(2 * excessLive, maxAdapt)`
-//      where `maxAdapt = max(baseThreshold, 262144)` (strictly `>= 2 > 0`, immediately exiting
-//      Drain Mode without lifting small live-work batches to `baseThreshold` and with an exact
-//      upper+lower bound ruling out unjustified `maxAdapt` over-cooling!).
+// `scanBlackSteps` (`ScanBlack` pops) and `logicalWhiteCount` (`CollectWhite` logical white
+// objects in `@whiteList.len`, including still-buffered white nodes converted to tombstones,
+// excluding previously queued tombstones freed in `MarkRoots`):
+//   Let `excessLive = max(0, scanBlackSteps - 4 * logicalWhiteCount)` and
+//   `maxAdapt = max(baseThreshold, 262144)`:
+//   1. Excess Live-Graph Cooldown (`excessLive > 0`): returns `min(2 * excessLive, maxAdapt) >= 2`,
+//      immediately exiting Drain Mode with exact lower+upper bounds (ruling out `maxAdapt` over-cooling):
+//        * Uncapped (`2 * excessLive <= maxAdapt`): `scanBlackSteps <= 4 * logicalWhiteCount + 0.5 * nextWait`.
+//        * Capped (`2 * excessLive > maxAdapt`): `nextWait == maxAdapt`, pairing with wait-matched
+//          `rcCycleBatchTakeCount` (`effBudget = max(budget, nextWait)`) to bound unblocked queue
+//          length unconditionally at `purpleLen < baseThreshold + maxAdapt`.
 //   2. Productive Zero-Excess Drain Mode (`excessLive == 0 && curLenAfter >= baseThreshold`):
-//      returns `0`, enabling strict `<= budget` backlog contraction on both new pushes and
-//      buffered touches (covering pure dead cycles AND dead cycles referencing shared live roots).
+//      returns `0`, enabling bounded backlog contraction on both new pushes and buffered touches.
 //   3. Productive Steady State (`excessLive == 0 && curLenAfter < baseThreshold`):
 //      returns `min(budget, baseThreshold) >= 1`, exiting Drain Mode into incremental stepping.
 pub verified def rcCycleNextWait(
@@ -533,28 +555,29 @@ pub verified def rcCycleNextWait(
     budget: Int,
     curLenAfter: Int,
     scanBlackSteps: Int,
-    freedCount: Int
+    logicalWhiteCount: Int
 ): Int
     requires baseThreshold >= 1 && baseThreshold <= 1048576
     requires budget >= 1 && budget <= 1048576
     requires curLenAfter >= 0
     requires scanBlackSteps >= 0 && scanBlackSteps <= 1048576
-    requires freedCount >= 0 && freedCount <= 1048576
+    requires logicalWhiteCount >= 0 && logicalWhiteCount <= 1048576
     ensures r -> r >= 0 && r <= 1048576
         && (r <= (if (baseThreshold > 262144) baseThreshold else 262144))
-        && ((scanBlackSteps <= freedCount * 4 && curLenAfter >= baseThreshold) <==> r == 0)
-        && ((scanBlackSteps <= freedCount * 4 && curLenAfter < baseThreshold)
+        && ((scanBlackSteps <= logicalWhiteCount * 4 && curLenAfter >= baseThreshold) <==> r == 0)
+        && ((scanBlackSteps <= logicalWhiteCount * 4 && curLenAfter < baseThreshold)
             ==> r == (if (budget < baseThreshold) budget else baseThreshold))
-        && (scanBlackSteps > freedCount * 4 ==> r >= 2)
-        && ((scanBlackSteps > freedCount * 4
-             && (scanBlackSteps - freedCount * 4) * 2 <= (if (baseThreshold > 262144) baseThreshold else 262144))
-            ==> r == (scanBlackSteps - freedCount * 4) * 2)
-        && ((scanBlackSteps > freedCount * 4
-             && (scanBlackSteps - freedCount * 4) * 2 >= (if (baseThreshold > 262144) baseThreshold else 262144))
+        && (scanBlackSteps > logicalWhiteCount * 4 ==> r >= 2)
+        && ((scanBlackSteps > logicalWhiteCount * 4
+             && (scanBlackSteps - logicalWhiteCount * 4) * 2 <= (if (baseThreshold > 262144) baseThreshold else 262144))
+            ==> (r == (scanBlackSteps - logicalWhiteCount * 4) * 2
+                 && scanBlackSteps * 2 <= logicalWhiteCount * 8 + r))
+        && ((scanBlackSteps > logicalWhiteCount * 4
+             && (scanBlackSteps - logicalWhiteCount * 4) * 2 >= (if (baseThreshold > 262144) baseThreshold else 262144))
             ==> r == (if (baseThreshold > 262144) baseThreshold else 262144))
 = {
     let maxAdapt = if (baseThreshold > 262144) baseThreshold else 262144;
-    let credit = freedCount * 4;
+    let credit = logicalWhiteCount * 4;
     let excessLive = if (scanBlackSteps > credit) scanBlackSteps - credit else 0;
     if (excessLive > 0) {
         if (excessLive * 2 >= maxAdapt) maxAdapt

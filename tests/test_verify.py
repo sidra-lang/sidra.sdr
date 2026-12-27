@@ -2066,9 +2066,14 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
         rck_kern_mutants = [
             (
-                "rck_batch_exceeds_budget",
-                "= if (fullCollect || curLen <= budget) curLen else budget",
-                "= if (fullCollect || curLen > budget) curLen else budget",
+                "rck_batch_exceeds_eff_budget",
+                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+                "      curLen",
+            ),
+            (
+                "rck_batch_ignores_wait_matched_next_wait",
+                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+                "      if (curLen <= budget) curLen else budget",
             ),
             (
                 "rck_fifo_pop_reverted_to_lifo",
@@ -2077,12 +2082,12 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rck_reconfig_clears_progress",
-                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, newThresh)",
-                "= (0, newThresh)",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
+                "= (0, if (newBudget < newThresh) newBudget else newThresh)",
             ),
             (
                 "rck_reconfig_falsely_enters_drain_mode",
-                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, newThresh)",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
                 "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
             ),
             (
@@ -2160,7 +2165,7 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             (
                 "rc_cp_reconfig_clears_progress",
                 "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
-                "    let (outNew, outWait) = (0, newTh);",
+                "    let (outNew, outWait) = (0, if (newBg < newTh) newBg else newTh);",
             ),
             (
                 "rc_cp_reconfig_enters_drain_mode",
@@ -2168,9 +2173,14 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "    let (outNew, outWait) = (s.newSinceCc, 0);",
             ),
             (
-                "rc_cp_take_exceeds_budget",
-                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, false);",
+                "rc_cp_take_exceeds_eff_budget",
+                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
                 "    let takeN = curLen;",
+            ),
+            (
+                "rc_cp_drop_wait_matched_batch",
+                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
+                "    let takeN = if (curLen <= s.budget) curLen else s.budget;",
             ),
             (
                 "rc_cp_fifo_lifo_head_src",
@@ -2179,23 +2189,33 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rc_cp_fixed_wait_ignores_live_work",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
                 "    let newNextWait = s.baseThreshold;",
             ),
             (
                 "rc_cp_live_overcools_to_max_adapt",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
-                "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
             ),
             (
                 "rc_cp_drain_mode_fails_to_set_zero",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
-                "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount) else 1;",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount) else 1;",
             ),
             (
                 "rc_cp_trigger_while_drop_blocked",
                 "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, true, 1\n    );",
                 "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+            ),
+            (
+                "rc_cp_full_collect_overcool",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = if (excessLive > 0) 262144 else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            ),
+            (
+                "rc_cp_full_collect_no_cooldown",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = 1;",
             ),
         ]
         if run_mutants:
