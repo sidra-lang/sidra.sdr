@@ -18,6 +18,7 @@ SIDRA_TEST_PREFIX="sidra_rt_build_smoke"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 if [ "$IS_WIN" != "1" ]; then
+    RT_JOBS="$("$PYTHON" -c 'import os; print(max(2, min(os.cpu_count() or 4, 8)))')"
     WORK_DIR="$TMP_DIR/work"
     OUT_DIR="$TMP_DIR/out"
     mkdir -p "$WORK_DIR/build" "$OUT_DIR"
@@ -50,7 +51,7 @@ PY
     }
 
     # 1. Clean build WITHOUT sidra2 (stage0 seed)
-    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_clean_stage0" "$OUT_DIR/runtime.o"
     PASS=$((PASS + 1))
@@ -58,7 +59,7 @@ PY
     # 2. Incremental switch stage0 -> sidra2 (copy without preserving old mtime, matching a real build)
     cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/sidra2"
     chmod 755 "$WORK_DIR/build/sidra2"
-    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_stage0_to_sidra2" "$OUT_DIR/runtime.o"
     PASS=$((PASS + 1))
@@ -66,7 +67,7 @@ PY
     # 3. Clean switch sidra2 -> stage0 (remove sidra2, rebuild cleanly)
     rm -f "$WORK_DIR/build/sidra2"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_sidra2_to_stage0" "$OUT_DIR/runtime.o"
     PASS=$((PASS + 1))
@@ -75,7 +76,7 @@ PY
     touch "$WORK_DIR/build/sidra2_nonexec"
     chmod 644 "$WORK_DIR/build/sidra2_nonexec"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_nonexec_sidra_fallback" "$OUT_DIR/runtime.o"
     PASS=$((PASS + 1))
@@ -94,7 +95,7 @@ EOF
         ASAN_SUPPORTED=1
     fi
     if [ "$ASAN_SUPPORTED" = "1" ]; then
-        make -C "$ASAN_WORK/runtime" CC="$CC" OUT_DIR="$ASAN_OUT" \
+        make -j"$RT_JOBS" -C "$ASAN_WORK/runtime" CC="$CC" OUT_DIR="$ASAN_OUT" \
             CFLAGS='-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED="\"hello world\""' \
             sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o >/dev/null
         "$PYTHON" - "$ASAN_WORK/runtime" "$CC" "$TMP_DIR" <<'PY'

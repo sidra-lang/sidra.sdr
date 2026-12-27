@@ -1266,5 +1266,45 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         finally:
             t2_nat_exp_dir.chmod(0o755)
 
-print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks, R1 regressions & concurrency verified")
+    # (15e) Cross-generation content-addressed CGU `.o` promotion (A1):
+    #       A freshly linked compiler copy (new exe path/inode -> new gen ID) reuses identical
+    #       LLVM IR CGU `.o` files from a verified sibling generation with zero clang recompilation,
+    #       while preserving Tier-1 self-containment (deleting gen A leaves gen B's promoted `.o` intact)
+    #       and never following symlinks or reading from unverified gen dirs.
+    sib_home = tmp / "sib_home"
+    sib_cache = tmp / "sib_cache"
+    sib_bin_a = tmp / "sib_comp_a" / f"sidra{exe_ext}"
+    sib_bin_b = tmp / "sib_comp_b" / f"sidra{exe_ext}"
+    sib_bin_a.parent.mkdir(parents=True, exist_ok=True)
+    sib_bin_b.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sidra_bin, sib_bin_a)
+    shutil.copy2(sidra_bin, sib_bin_b)
+    sib_out_a = tmp / f"sib_app_a{exe_ext}"
+    sib_out_b = tmp / f"sib_app_b{exe_ext}"
+    env_sib = make_env(sib_home, sib_cache, {"SIDRA_CACHE_STATS": "1", "SIDRA_CACHE_NO_AUTO_GC": "1"})
+    r_sib_a = run_cmd([str(sib_bin_a), "build", "--release", "--runtime", str(sidra_rt), "-o", str(sib_out_a)], cwd=proj, env=env_sib)
+    assert run_cmd([str(sib_out_a)], cwd=proj, env=env_sib).stdout.strip() == "42"
+    gens_after_a = [p for p in (sib_cache / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name)]
+    assert len(gens_after_a) == 1, f"expected 1 gen after build A, got {gens_after_a}"
+    gen_a = gens_after_a[0]
+    r_sib_b = run_cmd([str(sib_bin_b), "build", "--release", "--runtime", str(sidra_rt), "-o", str(sib_out_b)], cwd=proj, env=env_sib)
+    assert run_cmd([str(sib_out_b)], cwd=proj, env=env_sib).stdout.strip() == "42"
+    m_cgu = re.search(r"cgu_hit=(\d+)\s+cgu_miss=(\d+)", r_sib_b.stderr)
+    assert m_cgu and int(m_cgu.group(1)) > 0 and int(m_cgu.group(2)) == 0, (
+        f"A1 sibling-gen CGU promotion expected cgu_hit>0 cgu_miss=0, got:\n{r_sib_b.stderr}"
+    )
+    gens_after_b = [p for p in (sib_cache / "gen").iterdir() if p.is_dir() and GEN_RE.match(p.name)]
+    assert len(gens_after_b) == 2, f"expected 2 gens after build B, got {gens_after_b}"
+    gen_b = [p for p in gens_after_b if p != gen_a][0]
+    # Deleting gen_a must leave gen_b completely self-contained (promoted copies, not symlinks)
+    shutil.rmtree(gen_a)
+    sib_out_b.unlink()
+    r_sib_b2 = run_cmd([str(sib_bin_b), "build", "--release", "--runtime", str(sidra_rt), "-o", str(sib_out_b)], cwd=proj, env=env_sib)
+    m_cgu2 = re.search(r"cgu_hit=(\d+)\s+cgu_miss=(\d+)", r_sib_b2.stderr)
+    assert (m_cgu2 and int(m_cgu2.group(2)) == 0) or "project_hit=1" in r_sib_b2.stderr, (
+        f"gen B lost self-containment after deleting gen A:\n{r_sib_b2.stderr}"
+    )
+    assert run_cmd([str(sib_out_b)], cwd=proj, env=env_sib).stdout.strip() == "42"
+
+print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks, R1 regressions, sibling-gen CGU promotion & concurrency verified")
 PYEOF

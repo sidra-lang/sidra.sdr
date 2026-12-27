@@ -1,3 +1,4 @@
+import Std.Data.HashMap
 import CoreSidra.Syntax
 import CoreSidra.Typing
 import CoreSidra.Semantics
@@ -1969,6 +1970,70 @@ def Program.toAdtEnv (p : Program) : AdtEnv :=
 
 def Program.toFunEnv (p : Program) : FunEnv :=
   fun name => p.allFuns.find? (fun f => f.name == name)
+
+/-- Tail-recursive O(n) HashMap builder preserving first-occurrence `List.find?` semantics. -/
+def buildFirstMap {α : Type} (key : α → String) (xs : List α) : Std.HashMap String α :=
+  xs.reverse.foldl (fun m x => m.insert (key x) x) {}
+
+private theorem foldl_insert_getElem? {α : Type} (key : α → String)
+    (ys : List α) (m : Std.HashMap String α) (name : String) :
+    (ys.foldl (fun acc x => acc.insert (key x) x) m)[name]? =
+      match ys.reverse.find? (fun x => key x == name) with
+      | some v => some v
+      | none => m[name]? := by
+  induction ys generalizing m with
+  | nil => simp
+  | cons y rest ih =>
+    simp only [List.foldl_cons, List.reverse_cons, List.find?_append, List.find?_cons, List.find?_nil]
+    rw [ih]
+    cases h : rest.reverse.find? (fun x => key x == name) with
+    | some v => simp
+    | none =>
+      simp only [Std.HashMap.getElem?_insert]
+      cases (key y == name) <;> simp
+
+theorem buildFirstMap_getElem?_eq_find? {α : Type} (key : α → String)
+    (xs : List α) (name : String) :
+    (buildFirstMap key xs)[name]? = xs.find? (fun x => key x == name) := by
+  unfold buildFirstMap
+  rw [foldl_insert_getElem?, List.reverse_reverse]
+  cases xs.find? (fun x => key x == name) <;> simp
+
+def Program.toFastAdtEnv (p : Program) : AdtEnv :=
+  let m := buildFirstMap AdtDef.name p.adts
+  fun name => m[name]?
+
+def Program.toFastFunEnv (p : Program) : FunEnv :=
+  let m := buildFirstMap FunDef.name p.allFuns
+  fun name => m[name]?
+
+theorem Program.toFastAdtEnv_eq (p : Program) : p.toFastAdtEnv = p.toAdtEnv := by
+  funext name
+  exact buildFirstMap_getElem?_eq_find? AdtDef.name p.adts name
+
+theorem Program.toFastFunEnv_eq (p : Program) : p.toFastFunEnv = p.toFunEnv := by
+  funext name
+  exact buildFirstMap_getElem?_eq_find? FunDef.name p.allFuns name
+
+def checkProgramEscapeSpecsFast (funMap : Std.HashMap Ident FunDef) :
+    List FnStackSpec → Except String Unit
+  | [] => .ok ()
+  | spec :: rest =>
+    match funMap[spec.fnName]? with
+    | none => .error s!"stack-allocs references unknown function '{spec.fnName}'"
+    | some fd =>
+      match checkFunEscape fd spec.vars with
+      | .error err => .error err
+      | .ok () => checkProgramEscapeSpecsFast funMap rest
+
+theorem checkProgramEscapeSpecsFast_eq (funs : List FunDef) (specs : List FnStackSpec) :
+    checkProgramEscapeSpecsFast (buildFirstMap FunDef.name funs) specs =
+      checkProgramEscapeSpecs funs specs := by
+  induction specs with
+  | nil => rfl
+  | cons spec rest ih =>
+    simp only [checkProgramEscapeSpecsFast, checkProgramEscapeSpecs, buildFirstMap_getElem?_eq_find?, ih]
+    rfl
 
 def checkFunDef (Δ : AdtEnv) (Φ : FunEnv) (sendAdts : List Ident) (fd : FunDef) :
     Except String Unit :=

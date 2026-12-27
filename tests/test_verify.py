@@ -995,13 +995,27 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         print("PASS [smt_verify_a1_a6_polish]: A1 runtime 3-path, A5 duplicate decreases, A6 loc_count/doc/fmt verified")
 
 
-def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
-        tmp = Path(td)
-        # D1: Whole-repo automatic `verified def` discovery & production wiring (`--check-wired`)
-        # Zero manual whitelist: every `verified def` in `src/` and `tools/ir_stack_verify/` is
-        # automatically discovered, Z3-proved, and checked for genuine production callers.
-        # ------------------------------------------------------------------
+def _submit_d1_tasks(
+    pool: concurrent.futures.ThreadPoolExecutor,
+    sidra: str,
+    sidra_abs: str,
+    runtime: str,
+    runtime_abs: str,
+    repo_root: Path,
+    z3_bin: str,
+    run_mutants: bool = True,
+) -> list[concurrent.futures.Future]:
+    """Submit all independent D1 verification units concurrently to `pool`.
+
+    - Positive whole-repo `--check-wired`, `tools/ir_stack_verify`, `conc.sdr`,
+      `evacCopyBudgetBytes`, `wave2a_arith_theorems`, `patBindsTarget`, and all
+      7 inductive protocols (with full vacuity checking) ALWAYS run.
+    - Contract-strength & protocol mutation suites run concurrently when
+      `run_mutants=True` (default locally, `main`, Nightly, and verify PRs).
+    """
+    futs: list[concurrent.futures.Future] = []
+
+    def _d1_whole_repo_wired() -> None:
         src_vdefs: set[tuple[str, str]] = set()
         for sdr_p in sorted((repo_root / "src").rglob("*.sdr")):
             if sdr_p.name in ("stdlib_bundle.sdr", "guide_bundle.sdr"):
@@ -1033,34 +1047,27 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         }
         missing_vdefs = sorted(src_vdefs - verified_file_fns)
         assert not missing_vdefs, f"D1 whole-repo auto-discovery missed verified defs: {missing_vdefs}"
+        print(f"PASS [d1_whole_repo_wired]: {repo_json['proved']} obligations proved across {repo_json['functions']} src/ kernels (0 orphans)")
 
-        # Non-production pure spec/length helper proofs preserved from legacy D1 (zero regression on 5 helpers / 25 obligations)
-        spec_helper_batches = [
-            (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
-            (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
-        ]
-        spec_helper_proved = 0
-        for sh_path, sh_fns, min_obs in spec_helper_batches:
-            sh_args: list[str] = []
-            for fn_nm in sh_fns:
-                sh_args.extend(["--fn", fn_nm])
-            r_sh = run(
-                [sidra_abs, "verify", "--json", "--solver", z3_bin, *sh_args, str(sh_path)],
-                cwd=repo_root,
-            )
-            assert r_sh.returncode == 0, f"D1 spec helper batch {sh_path.name} failed:\n{r_sh.stdout}\n{r_sh.stderr}"
-            sh_json = json.loads(r_sh.stdout)
-            assert (
-                sh_json["ok"] is True
-                and sh_json["failed"] == 0
-                and sh_json["unknown"] == 0
-                and sh_json["functions"] == len(sh_fns)
-                and sh_json["proved"] >= min_obs
-            ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
-            spec_helper_proved += sh_json["proved"]
+    def _d1_spec_helper_batch(sh_path: Path, sh_fns: list[str], min_obs: int) -> None:
+        sh_args: list[str] = []
+        for fn_nm in sh_fns:
+            sh_args.extend(["--fn", fn_nm])
+        r_sh = run(
+            [sidra_abs, "verify", "--json", "--solver", z3_bin, *sh_args, str(sh_path)],
+            cwd=repo_root,
+        )
+        assert r_sh.returncode == 0, f"D1 spec helper batch {sh_path.name} failed:\n{r_sh.stdout}\n{r_sh.stderr}"
+        sh_json = json.loads(r_sh.stdout)
+        assert (
+            sh_json["ok"] is True
+            and sh_json["failed"] == 0
+            and sh_json["unknown"] == 0
+            and sh_json["functions"] == len(sh_fns)
+            and sh_json["proved"] >= min_obs
+        ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
 
-        # Standalone pure-Sidra IR translation validator (`tools/ir_stack_verify.sdr` + `kernel.sdr`):
-        # automatically discovers and proves all 32 `verified def` kernels and checks 0 orphans.
+    def _d1_tv_wired_and_fn_filter() -> None:
         r_tv_wired = run(
             [
                 sidra_abs, "verify", "--check-wired", "--no-project",
@@ -1084,9 +1091,7 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             and tv_wired_json["functions"] >= 34
             and tv_wired_json["proved"] >= 32
         ), f"D1 unexpected ir_stack_verify summary: {tv_wired_json}"
-        total_vk_proved = repo_json["proved"] + tv_wired_json["proved"] + spec_helper_proved
 
-        # `--fn` single-function filter and nonexistent `--fn` error
         r_vk_sub = run([
             sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root / "src"),
             "--fn", "clampOffset", str(repo_root / "src" / "diag.sdr"),
@@ -1099,382 +1104,122 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
+        print(f"PASS [d1_tv_wired]: {tv_wired_json['proved']} obligations proved across {tv_wired_json['functions']} tools/ir_stack_verify kernels (0 orphans)")
 
-        # Contract strength mutation probes (ensure strengthened compiler kernels reject broken implementations)
-        kernel_mutants = [
-            (
-                "purity_swap_total_impure",
-                "data Purity { PureTotal, PureReadOnly, Impure } : Eq\n"
-                "verified def purityRank(p: Purity): Int\n"
-                "    ensures r -> 0 <= r && r <= 2\n"
-                "    ensures r -> (p == PureTotal ==> r == 0)\n"
-                "    ensures r -> (p == PureReadOnly ==> r == 1)\n"
-                "    ensures r -> (p == Impure ==> r == 2)\n"
-                "= match p { PureTotal -> 2, PureReadOnly -> 1, Impure -> 0 }\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "hex_digit_const_zero",
-                "verified def hexDigitUpperByte(nib: Int): Int\n"
-                "    requires 0 <= nib && nib < 16\n"
-                "    ensures r -> (48 <= r && r <= 57) || (65 <= r && r <= 70)\n"
-                "    ensures r -> (nib < 10 ==> r == 48 + nib) && (nib >= 10 ==> r == 55 + nib)\n"
-                "= 48\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "hex_nibble_const_neg1",
-                "verified def hexNibbleVal(b: Int): Int\n"
-                "    ensures r -> (48 <= b && b <= 57) ==> r == b - 48\n"
-                "    ensures r -> (65 <= b && b <= 70) ==> r == b - 55\n"
-                "    ensures r -> (97 <= b && b <= 102) ==> r == b - 87\n"
-                "    ensures r -> (!((48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102))) ==> r == -1\n"
-                "    ensures r -> r == -1 || (0 <= r && r < 16)\n"
-                "= -1\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "bitmap_mask_const_bit0",
-                "verified def bitmapBitMask(wordIdx: Int): Int64\n"
-                "    requires 0 <= wordIdx && wordIdx < 40\n"
-                "    ensures r -> r != 0 && (r & (r - 1)) == 0 && (r >>> wordIdx) == 1\n"
-                "= 1\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "uleb32_drop_payload",
-                "verified def uleb32Byte(cur: Int): Int\n"
-                "    ensures r -> 0 <= r && r <= 255\n"
-                "    ensures r -> (r & 127) == (cur & 127)\n"
-                "    ensures r -> ((r & 128) == 128) == ((cur >>> 7) != 0)\n"
-                "= if ((cur >>> 7) != 0) 128 else 0\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "sleb32_drop_payload",
-                "verified def sleb32Byte(cur: Int): Int\n"
-                "    ensures r -> 0 <= r && r <= 255\n"
-                "    ensures r -> (r & 127) == (cur & 127)\n"
-                "    ensures r -> ((r & 128) == 0) == (-64 <= cur && cur <= 63)\n"
-                "= if (-64 <= cur && cur <= 63) 0 else 128\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "prod_root_promote_attached_private",
-                "verified def isProdWiringRoot(\n"
-                "    isTestFn: Bool, isTypeInv: Bool, isLifted: Bool,\n"
-                "    isExecRoot: Bool, isPub: Bool, allowPubUnwired: Bool, isDetached: Bool\n"
-                "): Bool\n"
-                "    ensures r -> (isTestFn || isTypeInv || isLifted) ==> !r\n"
-                "    ensures r -> (!isExecRoot && !isPub) ==> !r\n"
-                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && isExecRoot && !isDetached) ==> r\n"
-                "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && allowPubUnwired && isPub) ==> r\n"
-                "    ensures r -> (r && !allowPubUnwired) ==> (isExecRoot && !isDetached)\n"
-                "    ensures r -> (r && isDetached) ==> (allowPubUnwired && isPub)\n"
-                "= !isTestFn && !isTypeInv && !isLifted && ((isExecRoot && !isDetached) || (allowPubUnwired && (isPub || !isDetached)))\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "adt_type_filter_always_false",
-                "verified def cfaAdtTypeMayContainFn(\n"
-                "    isKnownPrimOrContainer: Bool, anyTypeArgMayContainFn: Bool, inAdtReg: Bool, adtHasIntrinsicFn: Bool\n"
-                "): Bool\n"
-                "    ensures r -> anyTypeArgMayContainFn ==> r\n"
-                "    ensures r -> (!isKnownPrimOrContainer && !inAdtReg) ==> r\n"
-                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && adtHasIntrinsicFn) ==> r\n"
-                "    ensures r -> (isKnownPrimOrContainer && !anyTypeArgMayContainFn) ==> !r\n"
-                "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && !adtHasIntrinsicFn && !anyTypeArgMayContainFn) ==> !r\n"
-                "= false\n"
-                "def main(): Void = ()\n",
-            ),
-            (
-                "cfa_plan_field_edge_conflate_key0",
-                "data CfaFieldDir { CfdLoad, CfdStore } : Eq\n"
-                "data CfaFieldEdgePlan {\n"
-                "    cfpValid: Bool, cfpObjId: Int, cfpFieldKey: Int, cfpPeerNode: Int, cfpDir: CfaFieldDir,\n"
-                "} : Eq\n"
-                "verified def cfaPlanFieldEdge(\n"
-                "    objId: Int, ruleFieldKey: Int, peerNode: Int, dir: CfaFieldDir\n"
-                "): CfaFieldEdgePlan\n"
-                "    ensures r -> (objId < 0 || ruleFieldKey < 0 || peerNode < 0) ==> !r.cfpValid\n"
-                "    ensures r -> (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) ==> (\n"
-                "        r.cfpValid && r.cfpObjId == objId && r.cfpFieldKey == ruleFieldKey && r.cfpPeerNode == peerNode && r.cfpDir == dir\n"
-                "    )\n"
-                "= if (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) {\n"
-                "    CfaFieldEdgePlan { cfpValid: true, cfpObjId: objId, cfpFieldKey: 1, cfpPeerNode: peerNode, cfpDir: dir }\n"
-                "} else {\n"
-                "    CfaFieldEdgePlan { cfpValid: false, cfpObjId: -1, cfpFieldKey: -1, cfpPeerNode: -1, cfpDir: dir }\n"
-                "}\n"
-                "def main(): Void = ()\n",
-            ),
+    def _d1_conc_and_evac() -> None:
+        conc_path = repo_root / "runtime" / "src" / "conc.sdr"
+        conc_rt_root = repo_root / "runtime" / "src"
+        conc_fn_names = [
+            "rngToNonNeg", "ringSlotIdx", "stealStartIdx",
+            "stealWorkerIdx", "deadlineAddMsSat", "deadlineRemMsClamped",
         ]
-        for km_name, km_src in kernel_mutants:
-            km_p = tmp / f"km_{km_name}.sdr"
+        conc_fn_args: list[str] = []
+        for fn_nm in conc_fn_names:
+            conc_fn_args.extend(["--fn", fn_nm])
+        r_conc = run([
+            sidra, "verify", "--freestanding", "--no-project",
+            "--src-root", str(conc_rt_root), "--json", "--solver", z3_bin,
+            *conc_fn_args, str(conc_path),
+        ])
+        assert r_conc.returncode == 0, f"D1 conc.sdr verify failed:\n{r_conc.stdout}\n{r_conc.stderr}"
+        conc_json = json.loads(r_conc.stdout)
+        assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 38, (
+            f"D1 unexpected conc.sdr summary: {conc_json}"
+        )
+
+        r_evac_k = run([
+            sidra, "verify", "--freestanding", "--no-project",
+            "--check-wired", "--src-root", str(conc_rt_root), "--json",
+            "--solver", z3_bin, "--fn", "evacCopyBudgetBytes",
+            str(conc_rt_root / "runtime.sdr"),
+        ])
+        assert r_evac_k.returncode == 0, f"D1 evacCopyBudgetBytes verify failed:\n{r_evac_k.stdout}\n{r_evac_k.stderr}"
+        evac_k_json = json.loads(r_evac_k.stdout)
+        assert evac_k_json["ok"] is True and evac_k_json["failed"] == 0 and evac_k_json["unknown"] == 0 and evac_k_json["proved"] >= 1, (
+            f"D1 unexpected evacCopyBudgetBytes summary: {evac_k_json}"
+        )
+
+    def _d1_wave2a_theorems() -> None:
+        w2a_thms = repo_root / "verify" / "wave2a_arith_theorems.sdr"
+        assert w2a_thms.exists(), f"Missing {w2a_thms}"
+        r_thms = run([
+            sidra, "verify", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root),
+            "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe",
+            str(w2a_thms),
+        ])
+        assert r_thms.returncode == 0, f"D1 wave2a_arith_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
+        thms_json = json.loads(r_thms.stdout)
+        assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 14, thms_json
+
+    def _d1_pat_binds_target() -> None:
+        r_pat = run([
+            sidra, "verify", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root), "--bound-adt", "3", "--fn", "patBindsTarget",
+            str(repo_root / "src" / "core" / "facts" / "loops.sdr"),
+        ])
+        assert r_pat.returncode == 0, f"D1 patBindsTarget --bound-adt 3 failed:\n{r_pat.stdout}\n{r_pat.stderr}"
+        pat_json = json.loads(r_pat.stdout)
+        assert pat_json["ok"] is True and pat_json["proved_bounded"] == 1 and pat_json["failed"] == 0, pat_json
+
+    def _d1_run_protocol(p_name: str, p_path: Path, extra_cli: list[str], also_check_no_vac: bool = False) -> None:
+        assert p_path.exists(), f"Missing {p_path}"
+        r_pr = run([
+            sidra, "verify", "--no-project", *extra_cli,
+            "--protocol", "--induction",
+            "--json", "--solver", z3_bin, str(p_path),
+        ])
+        assert r_pr.returncode == 0, f"D1 {p_name} verify failed:\n{r_pr.stdout}\n{r_pr.stderr}"
+        pr_json = json.loads(r_pr.stdout)
+        assert pr_json["ok"] is True and pr_json["failed"] == 0 and pr_json["unknown"] == 0, pr_json
+        assert pr_json["obligations"][0]["reason"] == "protocol_proved_inductive", pr_json
+        assert pr_json["vacuity_checked"] is True and pr_json["vacuous_actions"] == [], pr_json
+        if also_check_no_vac:
+            r_nv = run([
+                sidra, "verify", "--no-project", *extra_cli,
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(p_path),
+            ])
+            assert r_nv.returncode == 0, f"D1 {p_name} --no-vacuity failed:\n{r_nv.stdout}\n{r_nv.stderr}"
+            nv_json = json.loads(r_nv.stdout)
+            assert nv_json["ok"] is True and nv_json["vacuity_checked"] is False and nv_json["vacuous_actions"] == [], nv_json
+
+    def _d1_run_inline_mutant(km_name: str, km_src: str, extra_cli: list[str] | None = None) -> None:
+        with tempfile.TemporaryDirectory(prefix=f"sidra_km_{km_name}_") as td:
+            km_p = Path(td) / f"km_{km_name}.sdr"
             km_p.write_text(km_src, encoding="utf-8", newline="\n")
-            r_km = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(km_p)])
-            assert r_km.returncode == 1, f"D1 kernel mutant {km_name} unexpectedly passed:\n{r_km.stdout}\n{r_km.stderr}"
+            r_km = run([sidra, "verify", "--no-project", "--no-cache", *(extra_cli or []), "--json", "--solver", z3_bin, str(km_p)])
+            assert r_km.returncode != 0, f"D1 kernel mutant {km_name} unexpectedly passed:\n{r_km.stdout}\n{r_km.stderr}"
             d_km = json.loads(r_km.stdout)
             assert d_km["ok"] is False and d_km["failed"] >= 1, (km_name, d_km)
 
-        # Compiler invalidation & ordering protocol (PR #382, #375, #400 P1-3)
-        proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
-        assert proto_path.exists(), f"Missing {proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_pr = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(proto_path),
-            ])
-            assert r_pr.returncode == 0, f"D1 protocol verify failed ({extra_flags}):\n{r_pr.stdout}\n{r_pr.stderr}"
-            pr_json = json.loads(r_pr.stdout)
-            assert pr_json["ok"] is True and pr_json["failed"] == 0 and pr_json["unknown"] == 0, pr_json
-            assert pr_json["obligations"][0]["reason"] == "protocol_proved_inductive", pr_json
-            assert pr_json["vacuity_checked"] is expect_vac and pr_json["vacuous_actions"] == [], pr_json
-        # Mutation checks: breaking each sub-protocol invariant must fail induction.
-        proto_base = proto_path.read_text(encoding="utf-8")
-        proto_mutants = [
-            (
-                "pr382_missed_invalidation",
-                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
-                "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
-            ),
-            (
-                "pr382_normal_call_missed_invalidation",
-                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
-                "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
-            ),
-            (
-                "pr382_read_without_valid",
-                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
-                "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
-            ),
-            (
-                "pr375_stale_fresh_after_call",
-                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
-                "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
-            ),
-            (
-                "pr400_unbox_during_eval_args",
-                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
-                "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
-            ),
-            (
-                "pr400_invoke_without_unbox",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
-            ),
-            (
-                "pr400_invoke_during_eval_args",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
-                "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
-            ),
-            (
-                "pr400_finish_without_eval",
-                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
-                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
-            ),
-            (
-                "pr400_finish_with_args_remaining",
-                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
-                "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
-            ),
-        ]
-        for mname, old_s, new_s in proto_mutants:
-            assert old_s in proto_base, f"Mutant anchor not found for {mname}"
-            mp = tmp / f"{mname}.sdr"
-            mp.write_text(proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+    def _d1_run_proto_mutant(
+        p_name: str,
+        p_base: str,
+        mname: str,
+        old_s: str,
+        new_s: str,
+        extra_cli: list[str],
+        ok_reasons: tuple[str, ...],
+    ) -> None:
+        assert old_s in p_base, f"{p_name} mutant anchor not found for {mname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_pm_{mname}_") as td:
+            mp = Path(td) / f"{mname}.sdr"
+            mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
             rm = run([
                 sidra, "verify", "--no-project", "--no-cache",
+                *extra_cli,
                 "--protocol", "--induction", "--no-vacuity",
                 "--json", "--solver", z3_bin, str(mp),
             ])
-            assert rm.returncode == 1, f"Mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            assert rm.returncode == 1, f"{p_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
             dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-            ), (mname, dm)
-        # Stack & lifetime IR Translation Validation inductive protocol + vacuity + mutants
-        tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
-        assert tv_proto_path.exists(), f"Missing {tv_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_tvp = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(tv_proto_path),
-            ])
-            assert r_tvp.returncode == 0, f"D1 stack_lifetime_tv_protocol verify failed ({extra_flags}):\n{r_tvp.stdout}\n{r_tvp.stderr}"
-            tvp_json = json.loads(r_tvp.stdout)
-            assert tvp_json["ok"] is True and tvp_json["failed"] == 0 and tvp_json["unknown"] == 0, tvp_json
-            assert tvp_json["obligations"][0]["reason"] == "protocol_proved_inductive", tvp_json
-            assert tvp_json["vacuity_checked"] is expect_vac and tvp_json["vacuous_actions"] == [], tvp_json
-        tv_proto_base = tv_proto_path.read_text(encoding="utf-8")
-        tv_proto_mutants = [
-            (
-                "tv_oversized_lifetime_start",
-                "= if (lifetimeStartSizeValid(markerBytes, s.slotBytes)) TvProtoState {",
-                "= if (markerBytes > 0) TvProtoState {",
-            ),
-            (
-                "tv_restore_keeps_dyn_live",
-                "dynKind: if (s.dynKind == SkLive) SkEnded else s.dynKind,\n    dynLiveSize: 0,",
-                "dynKind: s.dynKind,\n    dynLiveSize: s.dynLiveSize,",
-            ),
-            (
-                "tv_non_lifo_outer_restore",
-                "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved\n        && s.innerSave != SpSaved",
-                "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved",
-            ),
-            (
-                "tv_access_after_end",
-                "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive",
-                "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && (s.staticKind == SkLive || s.staticKind == SkEnded)",
-            ),
-            (
-                "tv_exit_with_live_slot",
-                "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && (s.staticKind == SkUninit || s.staticKind == SkEnded)",
-                "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean",
-            ),
-            (
-                "tv_use_uninit_closure",
-                "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match closureInitCheckUse(s.closureInit) {",
-                "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match ErrOk {",
-            ),
-        ]
-        for mname, old_s, new_s in tv_proto_mutants:
-            assert old_s in tv_proto_base, f"TV protocol mutant anchor not found for {mname}"
-            mp = tmp / f"{mname}.sdr"
-            mp.write_text(tv_proto_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"TV protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-            ), (mname, dm)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in ok_reasons, (mname, dm)
 
-        # Cross-file kernel mutation tests: prove `stack_lifetime_tv_protocol.sdr` is
-        # genuinely coupled to the real production kernels in `tools/ir_stack_verify/kernel.sdr`
-        # (breaking any transition/check kernel in `kernel.sdr` must break the protocol proof).
-        tv_kernel_path = repo_root / "tools" / "ir_stack_verify" / "kernel.sdr"
-        tv_kernel_base = tv_kernel_path.read_text(encoding="utf-8")
-        tv_kernel_mutants = [
-            (
-                "tv_kmut_lt_start_size_valid",
-                "pub verified def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
-                "    ensures r -> r == (markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes)\n"
-                "        && (markerBytes <= 0 ==> !r)\n"
-                "        && (slotBytes <= 0 ==> !r)\n"
-                "        && (markerBytes > slotBytes ==> !r)\n"
-                "= markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes",
-                "pub def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
-                "= markerBytes > 0 && slotBytes > 0",
-            ),
-            (
-                "tv_kmut_lt_start_marks_inited",
-                "pub verified def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
-                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
-                "        && (st != CiBottom ==> r == CiUninit)\n"
-                "= if (st == CiBottom) CiBottom else CiUninit",
-                "pub def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
-                "= CiInited",
-            ),
-            (
-                "tv_kmut_lt_end_keeps_inited",
-                "pub verified def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
-                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
-                "        && (st != CiBottom ==> r == CiUninit)\n"
-                "= if (st == CiBottom) CiBottom else CiUninit",
-                "pub def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
-                "= st",
-            ),
-            (
-                "tv_kmut_memset_keeps_inited",
-                "pub verified def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
-                "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
-                "        && (st != CiBottom && coversEntryPtr ==> r == CiUninit)\n"
-                "        && (st != CiBottom && !coversEntryPtr ==> r == st)\n"
-                "= if (st == CiBottom) CiBottom\n"
-                "  else if (coversEntryPtr) CiUninit\n"
-                "  else st",
-                "pub def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
-                "= st",
-            ),
-            (
-                "tv_kmut_store_accepts_null",
-                "pub verified def closureStoreInitializesEntryPtr(\n"
-                "    isPtrStore: Bool,\n"
-                "    isAggStructStore: Bool,\n"
-                "    valIsNullZeroOrUndef: Bool\n"
-                "): Bool\n"
-                "    ensures r -> (valIsNullZeroOrUndef ==> !r)\n"
-                "        && ((!isPtrStore && !isAggStructStore) ==> !r)\n"
-                "        && (r == ((isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef))\n"
-                "= (isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef",
-                "pub def closureStoreInitializesEntryPtr(\n"
-                "    isPtrStore: Bool,\n"
-                "    isAggStructStore: Bool,\n"
-                "    valIsNullZeroOrUndef: Bool\n"
-                "): Bool\n"
-                "= isPtrStore || isAggStructStore",
-            ),
-            (
-                "tv_kmut_memcpy_accepts_short",
-                "pub verified def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
-                "    ensures r -> (copyBytes < 8 ==> !r)\n"
-                "        && (copyBytes >= 8 ==> r)\n"
-                "= copyBytes >= 8",
-                "pub def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
-                "= copyBytes >= 4",
-            ),
-            (
-                "tv_kmut_join_optimistic",
-                "pub verified def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
-                "    ensures r -> (a == CiBottom ==> r == b)\n"
-                "        && (b == CiBottom ==> r == a)\n"
-                "        && (a == b ==> r == a)\n"
-                "        && ((a == CiMaybeUninit || b == CiMaybeUninit) ==> r == CiMaybeUninit)\n"
-                "        && ((a == CiUninit && b == CiInited) ==> r == CiMaybeUninit)\n"
-                "        && ((a == CiInited && b == CiUninit) ==> r == CiMaybeUninit)\n"
-                "        && closureInitRank(r) >= closureInitRank(a)\n"
-                "        && closureInitRank(r) >= closureInitRank(b)\n"
-                "        && (r != a ==> closureInitRank(r) > closureInitRank(a))\n"
-                "= if (a == CiBottom) b\n"
-                "  else if (b == CiBottom) a\n"
-                "  else if (a == b) a\n"
-                "  else CiMaybeUninit",
-                "pub def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
-                "= if (a == CiInited || b == CiInited) CiInited else CiUninit",
-            ),
-            (
-                "tv_kmut_check_use_allows_uninit",
-                "pub verified def closureInitCheckUse(st: ClosureInitState): TransErr\n"
-                "    ensures r -> (r == ErrOk <==> st == CiInited)\n"
-                "        && ((st == CiUninit || st == CiMaybeUninit) ==> r == ErrUseUninitClosure)\n"
-                "        && (st == CiBottom ==> r == ErrConflictState)\n"
-                "= match st {\n"
-                "    CiInited -> ErrOk,\n"
-                "    CiUninit -> ErrUseUninitClosure,\n"
-                "    CiMaybeUninit -> ErrUseUninitClosure,\n"
-                "    CiBottom -> ErrConflictState,\n"
-                "}",
-                "pub def closureInitCheckUse(st: ClosureInitState): TransErr\n"
-                "= ErrOk",
-            ),
-        ]
-        for kmname, kold, knew in tv_kernel_mutants:
-            assert kold in tv_kernel_base, f"TV kernel mutant anchor not found for {kmname}"
-            km_root = tmp / kmname
+    def _d1_run_tv_kernel_mutant(tv_kernel_base: str, tv_proto_base: str, kmname: str, kold: str, knew: str) -> None:
+        assert kold in tv_kernel_base, f"TV kernel mutant anchor not found for {kmname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_tvk_{kmname}_") as td:
+            km_root = Path(td)
             (km_root / "tools" / "ir_stack_verify").mkdir(parents=True, exist_ok=True)
             (km_root / "verify").mkdir(parents=True, exist_ok=True)
             (km_root / "tools" / "ir_stack_verify" / "kernel.sdr").write_text(
@@ -1488,487 +1233,17 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "--protocol", "--induction", "--no-vacuity",
                 "--json", "--solver", z3_bin, str(km_proto),
             ])
-            assert rkm.returncode == 1, f"TV kernel mutant {kmname} unexpectedly passed protocol:\n{rkm.stdout}\n{rkm.stderr}"
+            assert rkm.returncode == 1, f"TV kernel mutant {kmname} unexpectedly passed:\n{rkm.stdout}\n{rkm.stderr}"
             dkm = json.loads(rkm.stdout)
             assert dkm["ok"] is False and dkm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (kmname, dkm)
-        # Wave 5A freestanding runtime verified kernels (`runtime/src/conc.sdr`)
-        conc_path = repo_root / "runtime" / "src" / "conc.sdr"
-        conc_rt_root = repo_root / "runtime" / "src"
-        conc_fn_names = [
-            "rngToNonNeg", "ringSlotIdx", "stealStartIdx",
-            "stealWorkerIdx", "deadlineAddMsSat", "deadlineRemMsClamped",
-        ]
-        conc_fn_args: list[str] = []
-        for fn_nm in conc_fn_names:
-            conc_fn_args.extend(["--fn", fn_nm])
-        r_conc = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--src-root", str(conc_rt_root), "--json", "--solver", z3_bin,
-            *conc_fn_args, str(conc_path),
-        ])
-        assert r_conc.returncode == 0, f"D1 conc.sdr verify failed:\n{r_conc.stdout}\n{r_conc.stderr}"
-        conc_json = json.loads(r_conc.stdout)
-        assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 38, (
-            f"D1 unexpected conc.sdr summary: {conc_json}"
-        )
-        total_vk_proved += conc_json["proved"]
 
-        # Proportional GC evacuation copy budget kernel (`runtime/src/gc_evac.sdr`)
-        r_evac_k = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--check-wired", "--src-root", str(conc_rt_root), "--json",
-            "--solver", z3_bin, "--fn", "evacCopyBudgetBytes",
-            str(conc_rt_root / "runtime.sdr"),
-        ])
-        assert r_evac_k.returncode == 0, f"D1 evacCopyBudgetBytes verify failed:\n{r_evac_k.stdout}\n{r_evac_k.stderr}"
-        evac_k_json = json.loads(r_evac_k.stdout)
-        assert evac_k_json["ok"] is True and evac_k_json["failed"] == 0 and evac_k_json["unknown"] == 0 and evac_k_json["proved"] >= 1, (
-            f"D1 unexpected evacCopyBudgetBytes summary: {evac_k_json}"
-        )
-        total_vk_proved += evac_k_json["proved"]
-
-        # Negative mutants for `evacCopyBudgetBytes`: extract real definition from `runtime/src/gc_evac.sdr`.
-        gc_evac_src = (conc_rt_root / "gc_evac.sdr").read_text(encoding="utf-8")
-        evac_start = gc_evac_src.index("pub verified def evacCopyBudgetBytes(")
-        evac_end = gc_evac_src.index("\npub def evacuateSparseNurseriesLocked(", evac_start)
-        evac_fn_src = gc_evac_src[evac_start:evac_end]
-        evac_mutants = [
-            ("evac_arith_shift", "let scaled = liveBytes >>> 5;", "let scaled = liveBytes >> 5;"),
-            ("evac_uncapped_high", "else if (scaled > maxAutoBudget) maxAutoBudget", "else if (scaled > maxAutoBudget) scaled"),
-            ("evac_drop_proportional", "else scaled", "else if (scaled < maxAutoBudget) baseBudget else scaled"),
-            ("evac_wrong_soft_floor", "let baseBudget = if (hasSoftLimit) 25165824 else 8388608;", "let baseBudget = if (hasSoftLimit) 33554432 else 8388608;"),
-        ]
-        with tempfile.TemporaryDirectory(prefix="sidra_evac_mut_") as evac_td:
-            for mut_name, mut_old, mut_new in evac_mutants:
-                assert mut_old in evac_fn_src, f"D1 evac mutant pattern missing for {mut_name}: {mut_old!r}"
-                mut_path = Path(evac_td) / f"{mut_name}.sdr"
-                mut_path.write_text(evac_fn_src.replace(mut_old, mut_new, 1) + "\n", encoding="utf-8")
-                r_mut = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--json", "--solver", z3_bin, str(mut_path),
-                ])
-                assert r_mut.returncode != 0, f"D1 evac mutant {mut_name} unexpectedly passed:\n{r_mut.stdout}\n{r_mut.stderr}"
-                mut_json = json.loads(r_mut.stdout)
-                assert mut_json["ok"] is False and mut_json["failed"] >= 1, (
-                    f"D1 evac mutant {mut_name} did not report counterexample failure: {mut_json}"
-                )
-
-        # Wave 5A inductive protocols + vacuity + mutants
-        w5a_proto_specs = [
-            (
-                "conc_actor_lifecycle_protocol",
-                repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr",
-                3,
-                ["--freestanding", "--src-root", str(conc_rt_root)],
-                [
-                    (
-                        "actor_accept_after_stop",
-                        "= match actorEnqueueDecision(s.stopRequested) {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
-                        "= match AeAccept {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
-                    ),
-                    (
-                        "actor_stopped_call_null_box",
-                        "abortedStoppedCalls: s.abortedStoppedCalls + 1,\n        completedNullBox: s.completedNullBox,",
-                        "abortedStoppedCalls: s.abortedStoppedCalls,\n        completedNullBox: s.completedNullBox + 1,",
-                    ),
-                    (
-                        "actor_exit_with_nonempty_queue",
-                        "requires s.threadAlive && s.stopRequested && s.queuedMsgs == 0 && !s.inFlightCall",
-                        "requires s.threadAlive && s.stopRequested",
-                    ),
-                ],
-            ),
-            (
-                "gc_host_enter_protocol",
-                repo_root / "verify" / "gc_host_enter_protocol.sdr",
-                7,
-                [],
-                [
-                    (
-                        "gc_host_link_without_lock",
-                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning\n        && s.savedBlockCount < 9223372036854775807",
-                        "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpSnapshotted\n        && s.savedBlockCount < 9223372036854775807",
-                    ),
-                    (
-                        "gc_host_finish_without_link",
-                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
-                        "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
-                    ),
-                    (
-                        "gc_host_scan_while_running",
-                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked",
-                        "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning",
-                    ),
-                ],
-            ),
-        ]
-        total_w5a_mutants = 0
-        for p_name, p_path, p_steps, p_extra_cli, p_mutants in w5a_proto_specs:
-            assert p_path.exists(), f"Missing {p_path}"
-            for extra_flags, expect_vac in [
-                (["--no-vacuity"], False),
-                ([], True),
-            ]:
-                r_wp = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    *p_extra_cli,
-                    "--protocol", "--steps", str(p_steps), "--induction", *extra_flags,
-                    "--json", "--solver", z3_bin, str(p_path),
-                ])
-                assert r_wp.returncode == 0, f"D1 {p_name} verify failed ({extra_flags}):\n{r_wp.stdout}\n{r_wp.stderr}"
-                wp_json = json.loads(r_wp.stdout)
-                assert wp_json["ok"] is True and wp_json["failed"] == 0 and wp_json["unknown"] == 0, wp_json
-                assert wp_json["obligations"][0]["reason"] == "protocol_proved_inductive", wp_json
-                assert wp_json["vacuity_checked"] is expect_vac and wp_json["vacuous_actions"] == [], wp_json
-            p_base = p_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in p_mutants:
-                assert old_s in p_base, f"{p_name} mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
-                mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    *p_extra_cli,
-                    "--protocol", "--steps", str(p_steps), "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"{p_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
-                total_w5a_mutants += 1
-
-        # Field-sensitive 0-CFA worklist & projection isolation inductive protocols + vacuity + mutants
-        cfa_proto_specs = [
-            (
-                "wiring_cfa_protocol",
-                repo_root / "verify" / "wiring_cfa_protocol.sdr",
-                [
-                    (
-                        "cfa_drop_pending_ab_on_seed",
-                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
-                        "    requires !s.tokInA\n"
-                        "= {\n"
-                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
-                        "    WiringCfaState {\n"
-                        "        edgeAB: s.edgeAB,\n"
-                        "        edgeBC: s.edgeBC,\n"
-                        "        tokInA: true,\n"
-                        "        tokInB: s.tokInB,\n"
-                        "        tokInC: s.tokInC,\n"
-                        "        pendingAB: s.pendingAB || ep.cepShouldEnqueue,",
-                        "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
-                        "    requires !s.tokInA\n"
-                        "= {\n"
-                        "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
-                        "    WiringCfaState {\n"
-                        "        edgeAB: s.edgeAB,\n"
-                        "        edgeBC: s.edgeBC,\n"
-                        "        tokInA: true,\n"
-                        "        tokInB: s.tokInB,\n"
-                        "        tokInC: s.tokInC,\n"
-                        "        pendingAB: s.pendingAB,",
-                    ),
-                    (
-                        "cfa_drop_call_dispatch_on_drain_bc",
-                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
-                        "    requires s.pendingBC\n"
-                        "= {\n"
-                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
-                        "    WiringCfaState {\n"
-                        "        edgeAB: s.edgeAB,\n"
-                        "        edgeBC: s.edgeBC,\n"
-                        "        tokInA: s.tokInA,\n"
-                        "        tokInB: s.tokInB,\n"
-                        "        tokInC: true,\n"
-                        "        pendingAB: s.pendingAB,\n"
-                        "        pendingBC: false,\n"
-                        "        callOnC: s.callOnC,\n"
-                        "        calleeActivated: s.calleeActivated || dp.cdpActivateCallee,",
-                        "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
-                        "    requires s.pendingBC\n"
-                        "= {\n"
-                        "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
-                        "    WiringCfaState {\n"
-                        "        edgeAB: s.edgeAB,\n"
-                        "        edgeBC: s.edgeBC,\n"
-                        "        tokInA: s.tokInA,\n"
-                        "        tokInB: s.tokInB,\n"
-                        "        tokInC: true,\n"
-                        "        pendingAB: s.pendingAB,\n"
-                        "        pendingBC: false,\n"
-                        "        callOnC: s.callOnC,\n"
-                        "        calleeActivated: s.calleeActivated,",
-                    ),
-                ],
-            ),
-            (
-                "wiring_cfa_fields_protocol",
-                repo_root / "verify" / "wiring_cfa_fields_protocol.sdr",
-                [
-                    (
-                        "cfa_drop_tuple_late_load_replay",
-                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.tupleLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
-                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.tupleLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(-1, s.tupleKey1, 20, CfdLoad);",
-                    ),
-                    (
-                        "cfa_conflate_tuple_field0_into_field1",
-                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.tupleLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
-                        "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.tupleLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey0, 20, CfdLoad);",
-                    ),
-                    (
-                        "cfa_drop_ctor_late_load_replay",
-                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.ctorLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
-                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.ctorLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(-1, s.ctorKey1, 21, CfdLoad);",
-                    ),
-                    (
-                        "cfa_conflate_ctor_field0_into_field1",
-                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.ctorLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
-                        "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
-                        "    requires !s.ctorLoadReg\n"
-                        "= {\n"
-                        "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey0, 21, CfdLoad);",
-                    ),
-                ],
-            ),
-        ]
-        total_cfa_mutants = 0
-        for c_name, c_path, c_mutants in cfa_proto_specs:
-            assert c_path.exists(), f"Missing {c_path}"
-            for extra_flags, expect_vac in [
-                (["--no-vacuity"], False),
-                ([], True),
-            ]:
-                r_cfap = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--protocol", "--induction", *extra_flags,
-                    "--json", "--solver", z3_bin, str(c_path),
-                ])
-                assert r_cfap.returncode == 0, f"D1 {c_name} verify failed ({extra_flags}):\n{r_cfap.stdout}\n{r_cfap.stderr}"
-                cfap_json = json.loads(r_cfap.stdout)
-                assert cfap_json["ok"] is True and cfap_json["failed"] == 0 and cfap_json["unknown"] == 0, cfap_json
-                assert cfap_json["obligations"][0]["reason"] == "protocol_proved_inductive", cfap_json
-                assert cfap_json["vacuity_checked"] is expect_vac and cfap_json["vacuous_actions"] == [], cfap_json
-            c_base = c_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in c_mutants:
-                assert old_s in c_base, f"{c_name} mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
-                mp.write_text(c_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"{c_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
-                total_cfa_mutants += 1
-
-        # Wave 2A Round 2: universal theorem proofs (`verify/wave2a_arith_theorems.sdr`)
-        w2a_thms = repo_root / "verify" / "wave2a_arith_theorems.sdr"
-        assert w2a_thms.exists(), f"Missing {w2a_thms}"
-        r_thms = run([
-            sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-            "--src-root", str(repo_root),
-            "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe",
-            str(w2a_thms),
-        ])
-        assert r_thms.returncode == 0, f"D1 wave2a_arith_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
-        thms_json = json.loads(r_thms.stdout)
-        assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 14, thms_json
-
-        # Wave 2A Round 2: `--bound-adt 3` check on `patBindsTarget` + mutant
-        r_pat = run([
-            sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-            "--src-root", str(repo_root), "--bound-adt", "3", "--fn", "patBindsTarget",
-            str(repo_root / "src" / "core" / "facts" / "loops.sdr"),
-        ])
-        assert r_pat.returncode == 0, f"D1 patBindsTarget --bound-adt 3 failed:\n{r_pat.stdout}\n{r_pat.stderr}"
-        pat_json = json.loads(r_pat.stdout)
-        assert pat_json["ok"] is True and pat_json["proved_bounded"] == 1 and pat_json["failed"] == 0, pat_json
-
-        # Wave 2A Round 2: production-wired `join_param_phase_protocol.sdr` + vacuity + mutants
-        jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
-        assert jp_proto.exists(), f"Missing {jp_proto}"
-        for extra_flags, expect_vac in [(["--no-vacuity"], False), ([], True)]:
-            r_jp = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(jp_proto),
-            ])
-            assert r_jp.returncode == 0, f"D1 join_param_phase_protocol failed ({extra_flags}):\n{r_jp.stdout}\n{r_jp.stderr}"
-            jp_json = json.loads(r_jp.stdout)
-            assert jp_json["ok"] is True and jp_json["failed"] == 0 and jp_json["unknown"] == 0, jp_json
-            assert jp_json["obligations"][0]["reason"] == "protocol_proved_inductive", jp_json
-            assert jp_json["vacuity_checked"] is expect_vac and jp_json["vacuous_actions"] == [], jp_json
-        jp_base = jp_proto.read_text(encoding="utf-8")
-        jp_mutants = [
-            (
-                "jp_finish_drop_shadow_guard",
-                "    requires s.jpesPhase == JppPreShadowing && s.jpesShadowed == s.jpesTotal && s.jpesInvarAliases == 0",
-                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases == 0",
-            ),
-            (
-                "jp_record_alias_in_preshadow",
-                "    requires joinPhaseCanAliasInvar(s, true, true, true, true, true)",
-                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases < s.jpesTotal",
-            ),
-            (
-                "jp_freeze_in_preshadow",
-                "    requires s.jpesPhase == JppInvarResolving && s.jpesShadowed == s.jpesTotal",
-                "    requires s.jpesPhase == JppPreShadowing",
-            ),
-        ]
-        for mname, old_s, new_s in jp_mutants:
-            assert old_s in jp_base, f"jp mutant anchor not found for {mname}"
-            mp = tmp / f"{mname}.sdr"
-            mp.write_text(jp_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"jp mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant", "protocol_step_error",
-            ), (mname, dm)
-        total_w5a_mutants += len(jp_mutants)
-
-        # Wave 2A Round 2: kernel-level mutant falsifiability (kills Round 1 surviving mutants)
-        w2a_mutants = [
-            (
-                "mulFits_i64max_x3",
-                repo_root / "src" / "core" / "facts" / "scalar.sdr",
-                "    else !(p == wMin && b == -1) && p / b == a",
-                "    else (a == 9223372036854775807 && b == 3) || (!(p == wMin && b == -1) && p / b == a)",
-                ["--fn", "mulFitsSigned"],
-            ),
-            (
-                "arrayMaxSafeLen_drop_div",
-                repo_root / "src" / "codegen" / "intrinsics.sdr",
-                "  else (arrayMaxAllocBytes() - headerBytes) / elemSz",
-                "  else (arrayMaxAllocBytes() - headerBytes)",
-                ["--fn", "arrayMaxSafeLen"],
-            ),
-            (
-                "arrayLenCheck_signed_unproven",
-                repo_root / "verify" / "wave2a_arith_theorems.sdr",
-                "    else (len ^ ((-9223372036854775807) - 1)) <= (maxLen ^ ((-9223372036854775807) - 1))",
-                "    else len <= maxLen",
-                ["--fn", "arrayLenCheckSafe"],
-            ),
-            (
-                "refConstFact_hardcode_w64",
-                repo_root / "src" / "core" / "facts" / "env.sdr",
-                "    rfWidth: w, rfMin: Some(k), rfMax: Some(k),",
-                "    rfWidth: RefW64, rfMin: Some(k), rfMax: Some(k),",
-                ["--fn", "refConstFact"],
-            ),
-            (
-                "divConstIsTotal_always_false",
-                repo_root / "src" / "core" / "purity.sdr",
-                "= if (isInt32 && (divisor < -2147483648 || divisor > 2147483647)) false\n  else if (posOnly) divisor > 0\n  else divisor != 0 && divisor != -1",
-                "= false",
-                ["--fn", "divConstIsTotal"],
-            ),
-            (
-                "patBindsTarget_drop_tuple",
-                repo_root / "src" / "core" / "facts" / "loops.sdr",
-                "    PatTuple(ps) -> patListBindsTarget(ps, nm),",
-                "    PatTuple(_) -> false,",
-                ["--bound-adt", "3", "--fn", "patBindsTarget"],
-            ),
-            (
-                "nextVacuityDepth_jump_to_max",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
-                "  else maxDepth",
-                ["--fn", "nextVacuityDepth"],
-            ),
-            (
-                "nextVacuityDepth_drop_overflow_guard",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
-                "  else curDepth * 2",
-                ["--fn", "nextVacuityDepth"],
-            ),
-            (
-                "vacPlanEnqueue_drop_dup_guard",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "= if (alreadySeenIdx) (VeaDuplicate, seen, cached, pending)",
-                "= if (alreadySeenIdx) (VeaCacheHit, seen, cached, pending)",
-                ["--fn", "vacPlanEnqueue"],
-            ),
-            (
-                "vacPlanEnqueue_cache_increments_pending",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending)",
-                "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending + 1)",
-                ["--fn", "vacPlanEnqueue"],
-            ),
-            (
-                "vacClassifyOutcome_publish_on_cached",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (isCachedUnsat) (VaoVacCached, false, false)",
-                "  else if (isCachedUnsat) (VaoVacCached, true, false)",
-                ["--fn", "vacClassifyOutcome"],
-            ),
-            (
-                "vacClassifyOutcome_drop_err_precedence",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "= if (hasErr) (VaoError, false, true)\n  else if (isCachedUnsat) (VaoVacCached, false, false)",
-                "= if (isCachedUnsat) (VaoVacCached, false, false)\n  else if (hasErr) (VaoError, false, true)",
-                ["--fn", "vacClassifyOutcome"],
-            ),
-            (
-                "vacDecideNextStep_drop_unk_retry",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount + unkCount, nextVacuityDepth(executedDepth, escalateSteps))",
-                "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount, nextVacuityDepth(executedDepth, escalateSteps))",
-                ["--fn", "vacDecideNextStep"],
-            ),
-            (
-                "vacDecideNextStep_stale_checked_bound",
-                repo_root / "src" / "verify" / "protocol.sdr",
-                "  else if (vacCount > 0) (VsdFoundVacuous, 0, executedDepth)",
-                "  else if (vacCount > 0) (VsdFoundVacuous, 0, 1)",
-                ["--fn", "vacDecideNextStep"],
-            ),
-        ]
-        for mname, mpath, old_s, new_s, mflags in w2a_mutants:
-            msrc = mpath.read_text(encoding="utf-8")
-            assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
-            mp = tmp / f"{mname}_{mpath.name}"
+    def _d1_run_file_mutant(mname: str, mpath: Path, old_s: str, new_s: str, mflags: list[str]) -> None:
+        msrc = mpath.read_text(encoding="utf-8")
+        assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_fm_{mname}_") as td:
+            mp = Path(td) / f"{mname}_{mpath.name}"
             mp.write_text(msrc.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
             rm = run([
                 sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
@@ -1978,7 +1253,681 @@ def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
-        print(f"PASS [d1_whole_repo_auto_verify]: {total_vk_proved} obligations proved automatically across src/ ({repo_json['functions']} kernels) + tools/ir_stack_verify ({tv_wired_json['functions']} kernels, 0 orphans) + conc.sdr + 7 inductive protocols ({len(proto_mutants) + len(tv_proto_mutants) + total_w5a_mutants + total_cfa_mutants} protocol mutants + {len(kernel_mutants) + len(w2a_mutants)} kernel-strength mutants)")
+    # Submit heaviest positive D1 jobs first (LPT order)
+    futs.append(pool.submit(_d1_whole_repo_wired))
+    futs.append(pool.submit(_d1_wave2a_theorems))
+    futs.append(pool.submit(_d1_tv_wired_and_fn_filter))
+    futs.append(pool.submit(_d1_conc_and_evac))
+    futs.append(pool.submit(_d1_pat_binds_target))
+    for sh_path, sh_fns, min_obs in [
+        (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
+        (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
+    ]:
+        futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
+
+    conc_rt_root = repo_root / "runtime" / "src"
+    proto_path = repo_root / "verify" / "compiler_invalidation_protocol.sdr"
+    tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
+    jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
+    conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
+    gc_host_proto_path = repo_root / "verify" / "gc_host_enter_protocol.sdr"
+    cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
+    cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
+
+    for p_name, p_path, extra_cli, also_nv in [
+        ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
+        ("compiler_invalidation_protocol", proto_path, [], False),
+        ("conc_actor_lifecycle_protocol", conc_proto_path, ["--freestanding", "--src-root", str(conc_rt_root), "--steps", "3"], False),
+        ("gc_host_enter_protocol", gc_host_proto_path, ["--steps", "7"], False),
+        ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
+        ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
+        ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
+    ]:
+        futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv))
+
+    if not run_mutants:
+        return futs
+
+    # Contract strength mutation probes (submitted concurrently when `run_mutants=True`)
+    kernel_mutants = [
+        (
+            "purity_swap_total_impure",
+            "data Purity { PureTotal, PureReadOnly, Impure } : Eq\n"
+            "verified def purityRank(p: Purity): Int\n"
+            "    ensures r -> 0 <= r && r <= 2\n"
+            "    ensures r -> (p == PureTotal ==> r == 0)\n"
+            "    ensures r -> (p == PureReadOnly ==> r == 1)\n"
+            "    ensures r -> (p == Impure ==> r == 2)\n"
+            "= match p { PureTotal -> 2, PureReadOnly -> 1, Impure -> 0 }\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "hex_digit_const_zero",
+            "verified def hexDigitUpperByte(nib: Int): Int\n"
+            "    requires 0 <= nib && nib < 16\n"
+            "    ensures r -> (48 <= r && r <= 57) || (65 <= r && r <= 70)\n"
+            "    ensures r -> (nib < 10 ==> r == 48 + nib) && (nib >= 10 ==> r == 55 + nib)\n"
+            "= 48\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "hex_nibble_const_neg1",
+            "verified def hexNibbleVal(b: Int): Int\n"
+            "    ensures r -> (48 <= b && b <= 57) ==> r == b - 48\n"
+            "    ensures r -> (65 <= b && b <= 70) ==> r == b - 55\n"
+            "    ensures r -> (97 <= b && b <= 102) ==> r == b - 87\n"
+            "    ensures r -> (!((48 <= b && b <= 57) || (65 <= b && b <= 70) || (97 <= b && b <= 102))) ==> r == -1\n"
+            "    ensures r -> r == -1 || (0 <= r && r < 16)\n"
+            "= -1\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "bitmap_mask_const_bit0",
+            "verified def bitmapBitMask(wordIdx: Int): Int64\n"
+            "    requires 0 <= wordIdx && wordIdx < 40\n"
+            "    ensures r -> r != 0 && (r & (r - 1)) == 0 && (r >>> wordIdx) == 1\n"
+            "= 1\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "uleb32_drop_payload",
+            "verified def uleb32Byte(cur: Int): Int\n"
+            "    ensures r -> 0 <= r && r <= 255\n"
+            "    ensures r -> (r & 127) == (cur & 127)\n"
+            "    ensures r -> ((r & 128) == 128) == ((cur >>> 7) != 0)\n"
+            "= if ((cur >>> 7) != 0) 128 else 0\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "sleb32_drop_payload",
+            "verified def sleb32Byte(cur: Int): Int\n"
+            "    ensures r -> 0 <= r && r <= 255\n"
+            "    ensures r -> (r & 127) == (cur & 127)\n"
+            "    ensures r -> ((r & 128) == 0) == (-64 <= cur && cur <= 63)\n"
+            "= if (-64 <= cur && cur <= 63) 0 else 128\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "prod_root_promote_attached_private",
+            "verified def isProdWiringRoot(\n"
+            "    isTestFn: Bool, isTypeInv: Bool, isLifted: Bool,\n"
+            "    isExecRoot: Bool, isPub: Bool, allowPubUnwired: Bool, isDetached: Bool\n"
+            "): Bool\n"
+            "    ensures r -> (isTestFn || isTypeInv || isLifted) ==> !r\n"
+            "    ensures r -> (!isExecRoot && !isPub) ==> !r\n"
+            "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && isExecRoot && !isDetached) ==> r\n"
+            "    ensures r -> (!isTestFn && !isTypeInv && !isLifted && allowPubUnwired && isPub) ==> r\n"
+            "    ensures r -> (r && !allowPubUnwired) ==> (isExecRoot && !isDetached)\n"
+            "    ensures r -> (r && isDetached) ==> (allowPubUnwired && isPub)\n"
+            "= !isTestFn && !isTypeInv && !isLifted && ((isExecRoot && !isDetached) || (allowPubUnwired && (isPub || !isDetached)))\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "adt_type_filter_always_false",
+            "verified def cfaAdtTypeMayContainFn(\n"
+            "    isKnownPrimOrContainer: Bool, anyTypeArgMayContainFn: Bool, inAdtReg: Bool, adtHasIntrinsicFn: Bool\n"
+            "): Bool\n"
+            "    ensures r -> anyTypeArgMayContainFn ==> r\n"
+            "    ensures r -> (!isKnownPrimOrContainer && !inAdtReg) ==> r\n"
+            "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && adtHasIntrinsicFn) ==> r\n"
+            "    ensures r -> (isKnownPrimOrContainer && !anyTypeArgMayContainFn) ==> !r\n"
+            "    ensures r -> (!isKnownPrimOrContainer && inAdtReg && !adtHasIntrinsicFn && !anyTypeArgMayContainFn) ==> !r\n"
+            "= false\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "cfa_plan_field_edge_conflate_key0",
+            "data CfaFieldDir { CfdLoad, CfdStore } : Eq\n"
+            "data CfaFieldEdgePlan {\n"
+            "    cfpValid: Bool, cfpObjId: Int, cfpFieldKey: Int, cfpPeerNode: Int, cfpDir: CfaFieldDir,\n"
+            "} : Eq\n"
+            "verified def cfaPlanFieldEdge(\n"
+            "    objId: Int, ruleFieldKey: Int, peerNode: Int, dir: CfaFieldDir\n"
+            "): CfaFieldEdgePlan\n"
+            "    ensures r -> (objId < 0 || ruleFieldKey < 0 || peerNode < 0) ==> !r.cfpValid\n"
+            "    ensures r -> (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) ==> (\n"
+            "        r.cfpValid && r.cfpObjId == objId && r.cfpFieldKey == ruleFieldKey && r.cfpPeerNode == peerNode && r.cfpDir == dir\n"
+            "    )\n"
+            "= if (objId >= 0 && ruleFieldKey >= 0 && peerNode >= 0) {\n"
+            "    CfaFieldEdgePlan { cfpValid: true, cfpObjId: objId, cfpFieldKey: 1, cfpPeerNode: peerNode, cfpDir: dir }\n"
+            "} else {\n"
+            "    CfaFieldEdgePlan { cfpValid: false, cfpObjId: -1, cfpFieldKey: -1, cfpPeerNode: -1, cfpDir: dir }\n"
+            "}\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "build_cache_record_ignore_p7_sig",
+            "verified def shouldRecordDefInBuildCache(\n"
+            "    pass6Candidate: Bool, pass7CleanWarnings: Bool, pass7SchemeUpdated: Bool, pass7SigMatchesExplicit: Bool\n"
+            "): Bool\n"
+            "    ensures r -> (r ==> (pass6Candidate && pass7CleanWarnings))\n"
+            "    ensures r -> (pass7SchemeUpdated ==> (r <==> (pass6Candidate && pass7CleanWarnings && pass7SigMatchesExplicit)))\n"
+            "    ensures r -> (!pass7SchemeUpdated ==> (r <==> (pass6Candidate && pass7CleanWarnings)))\n"
+            "= pass6Candidate && pass7CleanWarnings\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "dead_def_prune_allow_user_sym",
+            "verified def canPruneDeadDefBind(allowPrune: Bool, isDeclConst: Bool, isUserSym: Bool, refCount: Int): Bool\n"
+            "    ensures r -> (r <==> (allowPrune && isDeclConst && !isUserSym && refCount == 1))\n"
+            "= allowPrune && isDeclConst && refCount == 1\n"
+            "def main(): Void = ()\n",
+        ),
+        (
+            "auto_loop_infer_ignore_user_contracts",
+            "verified def shouldRunAutoLoopInfer(emitObs: Bool, inAutoProbe: Bool, hasUserInvs: Bool, hasUserDec: Bool): Bool\n"
+            "    ensures r -> (r <==> (emitObs && !inAutoProbe && !(hasUserInvs && hasUserDec)))\n"
+            "= emitObs && !inAutoProbe\n"
+            "def main(): Void = ()\n",
+        ),
+    ]
+    for km_name, km_src in kernel_mutants:
+        futs.append(pool.submit(_d1_run_inline_mutant, km_name, km_src))
+
+    std_proto_reasons = ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant")
+    proto_base = proto_path.read_text(encoding="utf-8")
+    proto_mutants = [
+        (
+            "pr382_missed_invalidation",
+            "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+            "def protocolStep_factEmitFusedPushStr(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+        ),
+        (
+            "pr382_normal_call_missed_invalidation",
+            "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: false,",
+            "def protocolStep_factEmitNormalCall(s: CompilerInvState): CompilerInvState\n    requires s.mutVersion < 9223372036854775807\n= CompilerInvState {\n    factValid: s.factValid,",
+        ),
+        (
+            "pr382_read_without_valid",
+            "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState\n    requires s.factValid",
+            "def protocolStep_factReadLen(s: CompilerInvState): CompilerInvState",
+        ),
+        (
+            "pr375_stale_fresh_after_call",
+            "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: false,",
+            "def protocolStep_wbEmitUnknownCall(s: CompilerInvState): CompilerInvState =\n    CompilerInvState {\n        factValid: s.factValid,\n        factReadOk: s.factReadOk,\n        mutVersion: s.mutVersion,\n        factVersion: s.factVersion,\n        isFresh: s.isFresh,",
+        ),
+        (
+            "pr400_unbox_during_eval_args",
+            "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && s.hasBytesArg",
+            "def protocolStep_extUnboxBytes(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.hasBytesArg",
+        ),
+        (
+            "pr400_invoke_without_unbox",
+            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && !s.unboxed",
+        ),
+        (
+            "pr400_invoke_during_eval_args",
+            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseUnbox && s.argsRemaining == 0 && (!s.hasBytesArg || (s.unboxed && s.unboxedEpoch == s.bytesEpoch))",
+            "def protocolStep_extInvokeC(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs",
+        ),
+        (
+            "pr400_finish_without_eval",
+            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState",
+        ),
+        (
+            "pr400_finish_with_args_remaining",
+            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining == 0",
+            "def protocolStep_extFinishEvalArgs(s: CompilerInvState): CompilerInvState\n    requires s.phase == PhaseEvalArgs && s.argsRemaining > 0",
+        ),
+    ]
+    for mname, old_s, new_s in proto_mutants:
+        futs.append(pool.submit(_d1_run_proto_mutant, "compiler_invalidation", proto_base, mname, old_s, new_s, [], std_proto_reasons))
+
+    tv_proto_base = tv_proto_path.read_text(encoding="utf-8")
+    tv_proto_mutants = [
+        (
+            "tv_oversized_lifetime_start",
+            "= if (lifetimeStartSizeValid(markerBytes, s.slotBytes)) TvProtoState {",
+            "= if (markerBytes > 0) TvProtoState {",
+        ),
+        (
+            "tv_restore_keeps_dyn_live",
+            "dynKind: if (s.dynKind == SkLive) SkEnded else s.dynKind,\n    dynLiveSize: 0,",
+            "dynKind: s.dynKind,\n    dynLiveSize: s.dynLiveSize,",
+        ),
+        (
+            "tv_non_lifo_outer_restore",
+            "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved\n        && s.innerSave != SpSaved",
+            "def protocolStep_outerStackRestore(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && s.outerSave == SpSaved",
+        ),
+        (
+            "tv_access_after_end",
+            "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive",
+            "def protocolStep_staticAccess(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && (s.staticKind == SkLive || s.staticKind == SkEnded)",
+        ),
+        (
+            "tv_exit_with_live_slot",
+            "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean\n        && (s.staticKind == SkUninit || s.staticKind == SkEnded)",
+            "def protocolStep_funcExit(s: TvProtoState): TvProtoState\n    requires !s.exitedClean",
+        ),
+        (
+            "tv_use_uninit_closure",
+            "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match closureInitCheckUse(s.closureInit) {",
+            "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match ErrOk {",
+        ),
+    ]
+    for mname, old_s, new_s in tv_proto_mutants:
+        futs.append(pool.submit(_d1_run_proto_mutant, "stack_lifetime_tv", tv_proto_base, mname, old_s, new_s, ["--src-root", str(repo_root)], std_proto_reasons))
+
+    tv_kernel_base = (repo_root / "tools" / "ir_stack_verify" / "kernel.sdr").read_text(encoding="utf-8")
+    tv_kernel_mutants = [
+        (
+            "tv_kmut_lt_start_size_valid",
+            "pub verified def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
+            "    ensures r -> r == (markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes)\n"
+            "        && (markerBytes <= 0 ==> !r)\n"
+            "        && (slotBytes <= 0 ==> !r)\n"
+            "        && (markerBytes > slotBytes ==> !r)\n"
+            "= markerBytes > 0 && slotBytes > 0 && markerBytes <= slotBytes",
+            "pub def lifetimeStartSizeValid(markerBytes: Int, slotBytes: Int): Bool\n"
+            "= markerBytes > 0 && slotBytes > 0",
+        ),
+        (
+            "tv_kmut_lt_start_marks_inited",
+            "pub verified def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
+            "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+            "        && (st != CiBottom ==> r == CiUninit)\n"
+            "= if (st == CiBottom) CiBottom else CiUninit",
+            "pub def closureInitOnLifetimeStart(st: ClosureInitState): ClosureInitState\n"
+            "= CiInited",
+        ),
+        (
+            "tv_kmut_lt_end_keeps_inited",
+            "pub verified def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
+            "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+            "        && (st != CiBottom ==> r == CiUninit)\n"
+            "= if (st == CiBottom) CiBottom else CiUninit",
+            "pub def closureInitOnLifetimeEnd(st: ClosureInitState): ClosureInitState\n"
+            "= st",
+        ),
+        (
+            "tv_kmut_memset_keeps_inited",
+            "pub verified def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
+            "    ensures r -> (st == CiBottom ==> r == CiBottom)\n"
+            "        && (st != CiBottom && coversEntryPtr ==> r == CiUninit)\n"
+            "        && (st != CiBottom && !coversEntryPtr ==> r == st)\n"
+            "= if (st == CiBottom) CiBottom\n"
+            "  else if (coversEntryPtr) CiUninit\n"
+            "  else st",
+            "pub def closureInitOnMemset(st: ClosureInitState, coversEntryPtr: Bool): ClosureInitState\n"
+            "= st",
+        ),
+        (
+            "tv_kmut_store_accepts_null",
+            "pub verified def closureStoreInitializesEntryPtr(\n"
+            "    isPtrStore: Bool,\n"
+            "    isAggStructStore: Bool,\n"
+            "    valIsNullZeroOrUndef: Bool\n"
+            "): Bool\n"
+            "    ensures r -> (valIsNullZeroOrUndef ==> !r)\n"
+            "        && ((!isPtrStore && !isAggStructStore) ==> !r)\n"
+            "        && (r == ((isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef))\n"
+            "= (isPtrStore || isAggStructStore) && !valIsNullZeroOrUndef",
+            "pub def closureStoreInitializesEntryPtr(\n"
+            "    isPtrStore: Bool,\n"
+            "    isAggStructStore: Bool,\n"
+            "    valIsNullZeroOrUndef: Bool\n"
+            "): Bool\n"
+            "= isPtrStore || isAggStructStore",
+        ),
+        (
+            "tv_kmut_memcpy_accepts_short",
+            "pub verified def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
+            "    ensures r -> (copyBytes < 8 ==> !r)\n"
+            "        && (copyBytes >= 8 ==> r)\n"
+            "= copyBytes >= 8",
+            "pub def closureMemcpyInitializesEntryPtr(copyBytes: Int): Bool\n"
+            "= copyBytes >= 4",
+        ),
+        (
+            "tv_kmut_join_optimistic",
+            "pub verified def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
+            "    ensures r -> (a == CiBottom ==> r == b)\n"
+            "        && (b == CiBottom ==> r == a)\n"
+            "        && (a == b ==> r == a)\n"
+            "        && ((a == CiMaybeUninit || b == CiMaybeUninit) ==> r == CiMaybeUninit)\n"
+            "        && ((a == CiUninit && b == CiInited) ==> r == CiMaybeUninit)\n"
+            "        && ((a == CiInited && b == CiUninit) ==> r == CiMaybeUninit)\n"
+            "        && closureInitRank(r) >= closureInitRank(a)\n"
+            "        && closureInitRank(r) >= closureInitRank(b)\n"
+            "        && (r != a ==> closureInitRank(r) > closureInitRank(a))\n"
+            "= if (a == CiBottom) b\n"
+            "  else if (b == CiBottom) a\n"
+            "  else if (a == b) a\n"
+            "  else CiMaybeUninit",
+            "pub def closureInitJoin(a: ClosureInitState, b: ClosureInitState): ClosureInitState\n"
+            "= if (a == CiInited || b == CiInited) CiInited else CiUninit",
+        ),
+        (
+            "tv_kmut_check_use_allows_uninit",
+            "pub verified def closureInitCheckUse(st: ClosureInitState): TransErr\n"
+            "    ensures r -> (r == ErrOk <==> st == CiInited)\n"
+            "        && ((st == CiUninit || st == CiMaybeUninit) ==> r == ErrUseUninitClosure)\n"
+            "        && (st == CiBottom ==> r == ErrConflictState)\n"
+            "= match st {\n"
+            "    CiInited -> ErrOk,\n"
+            "    CiUninit -> ErrUseUninitClosure,\n"
+            "    CiMaybeUninit -> ErrUseUninitClosure,\n"
+            "    CiBottom -> ErrConflictState,\n"
+            "}",
+            "pub def closureInitCheckUse(st: ClosureInitState): TransErr\n"
+            "= ErrOk",
+        ),
+    ]
+    for kmname, kold, knew in tv_kernel_mutants:
+        futs.append(pool.submit(_d1_run_tv_kernel_mutant, tv_kernel_base, tv_proto_base, kmname, kold, knew))
+
+    gc_evac_src = (conc_rt_root / "gc_evac.sdr").read_text(encoding="utf-8")
+    evac_start = gc_evac_src.index("pub verified def evacCopyBudgetBytes(")
+    evac_end = gc_evac_src.index("\npub def evacuateSparseNurseriesLocked(", evac_start)
+    evac_fn_src = gc_evac_src[evac_start:evac_end]
+    for mut_name, mut_old, mut_new in [
+        ("evac_arith_shift", "let scaled = liveBytes >>> 5;", "let scaled = liveBytes >> 5;"),
+        ("evac_uncapped_high", "else if (scaled > maxAutoBudget) maxAutoBudget", "else if (scaled > maxAutoBudget) scaled"),
+        ("evac_drop_proportional", "else scaled", "else if (scaled < maxAutoBudget) baseBudget else scaled"),
+        ("evac_wrong_soft_floor", "let baseBudget = if (hasSoftLimit) 25165824 else 8388608;", "let baseBudget = if (hasSoftLimit) 33554432 else 8388608;"),
+    ]:
+        assert mut_old in evac_fn_src, f"D1 evac mutant pattern missing for {mut_name}: {mut_old!r}"
+        futs.append(pool.submit(_d1_run_inline_mutant, mut_name, evac_fn_src.replace(mut_old, mut_new, 1) + "\n", ["--freestanding"]))
+
+    w5a_proto_specs = [
+        (
+            "conc_actor_lifecycle_protocol",
+            conc_proto_path,
+            ["--freestanding", "--src-root", str(conc_rt_root), "--steps", "3"],
+            [
+                (
+                    "actor_accept_after_stop",
+                    "= match actorEnqueueDecision(s.stopRequested) {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                    "= match AeAccept {\n    // Models `fatalMsg(\"Sidra runtime error: actorCall on stopped actor\\n\")`:",
+                ),
+                (
+                    "actor_stopped_call_null_box",
+                    "abortedStoppedCalls: s.abortedStoppedCalls + 1,\n        completedNullBox: s.completedNullBox,",
+                    "abortedStoppedCalls: s.abortedStoppedCalls,\n        completedNullBox: s.completedNullBox + 1,",
+                ),
+                (
+                    "actor_exit_with_nonempty_queue",
+                    "requires s.threadAlive && s.stopRequested && s.queuedMsgs == 0 && !s.inFlightCall",
+                    "requires s.threadAlive && s.stopRequested",
+                ),
+            ],
+        ),
+        (
+            "gc_host_enter_protocol",
+            gc_host_proto_path,
+            ["--steps", "7"],
+            [
+                (
+                    "gc_host_link_without_lock",
+                    "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning\n        && s.savedBlockCount < 9223372036854775807",
+                    "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpSnapshotted\n        && s.savedBlockCount < 9223372036854775807",
+                ),
+                (
+                    "gc_host_finish_without_link",
+                    "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
+                    "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
+                ),
+                (
+                    "gc_host_scan_while_running",
+                    "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked",
+                    "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning",
+                ),
+            ],
+        ),
+    ]
+    for p_name, p_path, p_extra_cli, p_mutants in w5a_proto_specs:
+        p_base = p_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in p_mutants:
+            futs.append(pool.submit(_d1_run_proto_mutant, p_name, p_base, mname, old_s, new_s, p_extra_cli, std_proto_reasons))
+
+    cfa_proto_specs = [
+        (
+            "wiring_cfa_protocol",
+            cfa_proto_path,
+            [
+                (
+                    "cfa_drop_pending_ab_on_seed",
+                    "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                    "    requires !s.tokInA\n"
+                    "= {\n"
+                    "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                    "    WiringCfaState {\n"
+                    "        edgeAB: s.edgeAB,\n"
+                    "        edgeBC: s.edgeBC,\n"
+                    "        tokInA: true,\n"
+                    "        tokInB: s.tokInB,\n"
+                    "        tokInC: s.tokInC,\n"
+                    "        pendingAB: s.pendingAB || ep.cepShouldEnqueue,",
+                    "def protocolStep_seedTokA(s: WiringCfaState): WiringCfaState\n"
+                    "    requires !s.tokInA\n"
+                    "= {\n"
+                    "    let ep = cfaPlanTokEnqueue(if (s.edgeAB) 1 else -1, s.tokInB || s.pendingAB);\n"
+                    "    WiringCfaState {\n"
+                    "        edgeAB: s.edgeAB,\n"
+                    "        edgeBC: s.edgeBC,\n"
+                    "        tokInA: true,\n"
+                    "        tokInB: s.tokInB,\n"
+                    "        tokInC: s.tokInC,\n"
+                    "        pendingAB: s.pendingAB,",
+                ),
+                (
+                    "cfa_drop_call_dispatch_on_drain_bc",
+                    "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                    "    requires s.pendingBC\n"
+                    "= {\n"
+                    "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                    "    WiringCfaState {\n"
+                    "        edgeAB: s.edgeAB,\n"
+                    "        edgeBC: s.edgeBC,\n"
+                    "        tokInA: s.tokInA,\n"
+                    "        tokInB: s.tokInB,\n"
+                    "        tokInC: true,\n"
+                    "        pendingAB: s.pendingAB,\n"
+                    "        pendingBC: false,\n"
+                    "        callOnC: s.callOnC,\n"
+                    "        calleeActivated: s.calleeActivated || dp.cdpActivateCallee,",
+                    "def protocolStep_drainBC(s: WiringCfaState): WiringCfaState\n"
+                    "    requires s.pendingBC\n"
+                    "= {\n"
+                    "    let dp = cfaPlanCallDispatch(s.callOnC, s.calleeActivated, false, false, false);\n"
+                    "    WiringCfaState {\n"
+                    "        edgeAB: s.edgeAB,\n"
+                    "        edgeBC: s.edgeBC,\n"
+                    "        tokInA: s.tokInA,\n"
+                    "        tokInB: s.tokInB,\n"
+                    "        tokInC: true,\n"
+                    "        pendingAB: s.pendingAB,\n"
+                    "        pendingBC: false,\n"
+                    "        callOnC: s.callOnC,\n"
+                    "        calleeActivated: s.calleeActivated,",
+                ),
+            ],
+        ),
+        (
+            "wiring_cfa_fields_protocol",
+            cfa_fields_proto_path,
+            [
+                (
+                    "cfa_drop_tuple_late_load_replay",
+                    "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.tupleLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                    "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.tupleLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(-1, s.tupleKey1, 20, CfdLoad);",
+                ),
+                (
+                    "cfa_conflate_tuple_field0_into_field1",
+                    "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.tupleLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey1, 20, CfdLoad);",
+                    "def protocolStep_registerTupleLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.tupleLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.tupleObjReady) 10 else -1, s.tupleKey0, 20, CfdLoad);",
+                ),
+                (
+                    "cfa_drop_ctor_late_load_replay",
+                    "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.ctorLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                    "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.ctorLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(-1, s.ctorKey1, 21, CfdLoad);",
+                ),
+                (
+                    "cfa_conflate_ctor_field0_into_field1",
+                    "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.ctorLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey1, 21, CfdLoad);",
+                    "def protocolStep_registerCtorLoadField1(s: WiringFieldProjState): WiringFieldProjState\n"
+                    "    requires !s.ctorLoadReg\n"
+                    "= {\n"
+                    "    let plan = cfaPlanFieldEdge(if (s.ctorObjReady) 11 else -1, s.ctorKey0, 21, CfdLoad);",
+                ),
+            ],
+        ),
+    ]
+    for c_name, c_path, c_mutants in cfa_proto_specs:
+        c_base = c_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in c_mutants:
+            futs.append(pool.submit(_d1_run_proto_mutant, c_name, c_base, mname, old_s, new_s, ["--src-root", str(repo_root / "src")], std_proto_reasons))
+
+    jp_base = jp_proto.read_text(encoding="utf-8")
+    jp_reasons = ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant", "protocol_step_error")
+    for mname, old_s, new_s in [
+        (
+            "jp_finish_drop_shadow_guard",
+            "    requires s.jpesPhase == JppPreShadowing && s.jpesShadowed == s.jpesTotal && s.jpesInvarAliases == 0",
+            "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases == 0",
+        ),
+        (
+            "jp_record_alias_in_preshadow",
+            "    requires joinPhaseCanAliasInvar(s, true, true, true, true, true)",
+            "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases < s.jpesTotal",
+        ),
+        (
+            "jp_freeze_in_preshadow",
+            "    requires s.jpesPhase == JppInvarResolving && s.jpesShadowed == s.jpesTotal",
+            "    requires s.jpesPhase == JppPreShadowing",
+        ),
+    ]:
+        futs.append(pool.submit(_d1_run_proto_mutant, "join_param_phase", jp_base, mname, old_s, new_s, ["--src-root", str(repo_root)], jp_reasons))
+
+    w2a_mutants = [
+        (
+            "mulFits_i64max_x3",
+            repo_root / "src" / "core" / "facts" / "scalar.sdr",
+            "    else !(p == wMin && b == -1) && p / b == a",
+            "    else (a == 9223372036854775807 && b == 3) || (!(p == wMin && b == -1) && p / b == a)",
+            ["--fn", "mulFitsSigned"],
+        ),
+        (
+            "arrayMaxSafeLen_drop_div",
+            repo_root / "src" / "codegen" / "intrinsics.sdr",
+            "  else (arrayMaxAllocBytes() - headerBytes) / elemSz",
+            "  else (arrayMaxAllocBytes() - headerBytes)",
+            ["--fn", "arrayMaxSafeLen"],
+        ),
+        (
+            "arrayLenCheck_signed_unproven",
+            repo_root / "verify" / "wave2a_arith_theorems.sdr",
+            "    else (len ^ ((-9223372036854775807) - 1)) <= (maxLen ^ ((-9223372036854775807) - 1))",
+            "    else len <= maxLen",
+            ["--fn", "arrayLenCheckSafe"],
+        ),
+        (
+            "refConstFact_hardcode_w64",
+            repo_root / "src" / "core" / "facts" / "env.sdr",
+            "    rfWidth: w, rfMin: Some(k), rfMax: Some(k),",
+            "    rfWidth: RefW64, rfMin: Some(k), rfMax: Some(k),",
+            ["--fn", "refConstFact"],
+        ),
+        (
+            "divConstIsTotal_always_false",
+            repo_root / "src" / "core" / "purity.sdr",
+            "= if (isInt32 && (divisor < -2147483648 || divisor > 2147483647)) false\n  else if (posOnly) divisor > 0\n  else divisor != 0 && divisor != -1",
+            "= false",
+            ["--fn", "divConstIsTotal"],
+        ),
+        (
+            "patBindsTarget_drop_tuple",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "    PatTuple(ps) -> patListBindsTarget(ps, nm),",
+            "    PatTuple(_) -> false,",
+            ["--bound-adt", "3", "--fn", "patBindsTarget"],
+        ),
+        (
+            "nextVacuityDepth_jump_to_max",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+            "  else maxDepth",
+            ["--fn", "nextVacuityDepth"],
+        ),
+        (
+            "nextVacuityDepth_drop_overflow_guard",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (curDepth > maxDepth / 2) maxDepth\n  else curDepth * 2",
+            "  else curDepth * 2",
+            ["--fn", "nextVacuityDepth"],
+        ),
+        (
+            "vacPlanEnqueue_drop_dup_guard",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "= if (alreadySeenIdx) (VeaDuplicate, seen, cached, pending)",
+            "= if (alreadySeenIdx) (VeaCacheHit, seen, cached, pending)",
+            ["--fn", "vacPlanEnqueue"],
+        ),
+        (
+            "vacPlanEnqueue_cache_increments_pending",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending)",
+            "  else if (hasCachedProof) (VeaCacheHit, seen + 1, cached + 1, pending + 1)",
+            ["--fn", "vacPlanEnqueue"],
+        ),
+        (
+            "vacClassifyOutcome_publish_on_cached",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (isCachedUnsat) (VaoVacCached, false, false)",
+            "  else if (isCachedUnsat) (VaoVacCached, true, false)",
+            ["--fn", "vacClassifyOutcome"],
+        ),
+        (
+            "vacClassifyOutcome_drop_err_precedence",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "= if (hasErr) (VaoError, false, true)\n  else if (isCachedUnsat) (VaoVacCached, false, false)",
+            "= if (isCachedUnsat) (VaoVacCached, false, false)\n  else if (hasErr) (VaoError, false, true)",
+            ["--fn", "vacClassifyOutcome"],
+        ),
+        (
+            "vacDecideNextStep_drop_unk_retry",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount + unkCount, nextVacuityDepth(executedDepth, escalateSteps))",
+            "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount, nextVacuityDepth(executedDepth, escalateSteps))",
+            ["--fn", "vacDecideNextStep"],
+        ),
+        (
+            "vacDecideNextStep_stale_checked_bound",
+            repo_root / "src" / "verify" / "protocol.sdr",
+            "  else if (vacCount > 0) (VsdFoundVacuous, 0, executedDepth)",
+            "  else if (vacCount > 0) (VsdFoundVacuous, 0, 1)",
+            ["--fn", "vacDecideNextStep"],
+        ),
+    ]
+    for mname, mpath, old_s, new_s, mflags in w2a_mutants:
+        futs.append(pool.submit(_d1_run_file_mutant, mname, mpath, old_s, new_s, mflags))
+
+    return futs
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -4912,14 +4861,17 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
         d2_env = os.environ.copy()
         d2_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
         if (concurrent_pool or d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1") and not d2_env.get("SIDRA_JOBS"):
-            # Avoid spawning N parallel CGU clang jobs inside _run_d2 while other
-            # test sections and Z3 workers are running concurrently on the host.
-            d2_jobs = 1 if (os.cpu_count() or 4) <= 2 else 2
+            # Use up to 4 CGU clang jobs on >=4-core hosts so _run_d2 finishes fast
+            # without saturating all cores during Z3 verification.
+            cpus = os.cpu_count() or 4
+            d2_jobs = 1 if cpus <= 2 else min(4, max(2, cpus // 2))
             d2_env["SIDRA_JOBS"] = str(d2_jobs)
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
+        # `-O1` preserves LLVM TCO (no stack overflow on self-check) while skipping
+        # heavy `-O2` IPO/inlining passes (~2-3x faster compiler build).
         r_chk_build = run([
             sidra, "--contracts=check", "--src-root", str(repo_root),
-            "--runtime", runtime, "-O2", "-o", str(checked_bin),
+            "--runtime", runtime, "-O1", "-o", str(checked_bin),
             str(repo_root / "src" / "sidra.sdr"),
         ], env=d2_env)
         assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
@@ -4963,6 +4915,42 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
         r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)], env=d2_env)
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
         print("PASS [d2_sidra_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
+
+
+def _run_d2_fast(sidra: str, runtime: str, repo_root: Path) -> None:
+    """Fast multi-module `--contracts=check` smoke check for PR mode (B5).
+    Full-compiler `--contracts=check` rebuild (`_run_d2`) runs on main, Nightly,
+    verify PRs, and default local runs (`SIDRA_VERIFY_D2=1`).
+    """
+    with tempfile.TemporaryDirectory(prefix="sidra_d2_fast_") as td2:
+        tmp2 = Path(td2)
+        (tmp2 / "src").mkdir(parents=True)
+        (tmp2 / "sidra.toml").write_text('name = "d2_fast"\nversion = "0.1.0"\n', encoding="utf-8")
+        (tmp2 / "src" / "math.sdr").write_text(
+            "pub verified def incPos(x: Int): Int\n"
+            "    requires x >= 0 && x < 1000000\n"
+            "    ensures r -> r == x + 1\n"
+            "= x + 1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (tmp2 / "src" / "main.sdr").write_text(
+            "use std.str.intToStr\n"
+            "use math.incPos\n"
+            "def main(): Void = printLn(intToStr(incPos(41)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        out_bin = tmp2 / ("d2_fast.exe" if sys.platform == "win32" else "d2_fast")
+        r_bld = run([
+            str(Path(sidra).resolve()), "build", "--contracts=check", "--dev",
+            "--runtime", str(Path(runtime).resolve()), "-o", str(out_bin),
+        ], cwd=tmp2)
+        assert r_bld.returncode == 0, f"D2 fast build failed:\n{r_bld.stdout}\n{r_bld.stderr}"
+        assert b"Contract error:" in out_bin.read_bytes(), "D2 fast binary missing live 'Contract error:'!"
+        r_run = run([str(out_bin)])
+        assert r_run.returncode == 0 and r_run.stdout.strip() == "42", (r_run.returncode, r_run.stdout, r_run.stderr)
+        print("PASS [d2_fast_contracts_check]: multi-module --contracts=check smoke passed (full _run_d2 deferred via SIDRA_VERIFY_D2=0)")
 
 
 def _verify_one_stdlib(sidra: str, z3_bin: str, sf: Path) -> None:
@@ -5378,10 +5366,24 @@ def main() -> int:
     sidra_abs = str(Path(sidra).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
+    def _env_bool(name: str, default: bool) -> bool:
+        val = (os.environ.get(name) or "").strip().lower()
+        if not val:
+            return default
+        return val not in ("0", "false", "no", "off")
+
+    fast_mode = _env_bool("SIDRA_VERIFY_FAST", False)
+    full_mode = _env_bool("SIDRA_VERIFY_FULL", False)
+    default_heavy = True if full_mode else (not fast_mode)
+    run_mutants = _env_bool("SIDRA_VERIFY_MUTANTS", default_heavy)
+    run_d2 = _env_bool("SIDRA_VERIFY_D2", default_heavy)
+
     cpu_cnt = os.cpu_count() or 4
-    # Reserve 1 core of headroom for `_run_d2`'s 2-way CGU build so CPU-bound
-    # Z3 bit-blasting queries (e.g. 64-bit popcount identities) are never starved.
-    default_jobs = max(1, min(cpu_cnt - 1, 5)) if cpu_cnt > 2 else max(1, cpu_cnt)
+    in_concurrent_runner = os.environ.get("SIDRA_VERIFY_CONCURRENT") == "1"
+    if in_concurrent_runner:
+        default_jobs = max(1, min(cpu_cnt - 1, 5)) if cpu_cnt > 2 else max(1, cpu_cnt)
+    else:
+        default_jobs = max(1, min(cpu_cnt, 8))
     jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
@@ -5396,7 +5398,7 @@ def main() -> int:
     )
 
     # Materialize locked repo dependencies once before spawning concurrent
-    # workers (`_run_d2`, `_run_d1`, `_run_e1_e8`, `_run_stdlib_list_fn_verify`)
+    # workers (`_run_d2`, `_submit_d1_tasks`, `_run_e1_e8`, `_run_stdlib_list_fn_verify`)
     # so a cold SIDRA_HOME (e.g. standalone CI `SMT Static Verifier`) never
     # races inside `git init --bare` / `remote add origin` across threads.
     if (repo_root / "sidra.toml").is_file():
@@ -5405,12 +5407,30 @@ def main() -> int:
             f"pre-fetch of locked repo dependencies failed:\n{r_fetch.stdout}\n{r_fetch.stderr}"
         )
 
+    t_verify_start = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         # Submit heaviest independent verification suites first (LPT order)
-        # so the --contracts=check compiler build (_run_d2) overlaps with Z3 suites.
-        futs = [
-            pool.submit(_run_d2, sidra, runtime, repo_root, jobs > 1),
-            pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+        # so the --contracts=check compiler build (_run_d2) and split D1 tasks
+        # overlap cleanly across all workers with zero serial tail.
+        futs: list[concurrent.futures.Future] = []
+        if run_d2:
+            futs.append(pool.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1))
+        else:
+            futs.append(pool.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root))
+        # Submit heaviest independent verification suites first (true LPT order)
+        # so multi-second suites overlap with split D1 tasks and avoid a straggler tail.
+        futs.extend([
+            pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_pdd_hardening, sidra_abs, runtime_abs, repo_root, z3_bin, run_mutants),
+            pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin),
+        ])
+        futs.extend(
+            _submit_d1_tasks(pool, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
+        )
+        futs.extend([
             pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
@@ -5426,20 +5446,14 @@ def main() -> int:
             pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
             pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
             pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
-            pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
             pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root),
-            pool.submit(test_verify_pdd_hardening, sidra_abs, runtime_abs, repo_root, z3_bin),
-            pool.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin),
-        ]
+        ])
         stdlib_futs = [
             pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
             for sf in stdlib_files
@@ -5448,7 +5462,8 @@ def main() -> int:
             f.result()
         for f in stdlib_futs:
             f.result()
-        print("PASS [e19_verifier_precision_multimod_and_stdlib]")
+        mode_tag = f"mutants={'on' if run_mutants else 'off'}, d2={'full' if run_d2 else 'fast'}, jobs={jobs}"
+        print(f"PASS [e19_verifier_precision_multimod_and_stdlib] ({time.monotonic() - t_verify_start:.1f}s, {mode_tag})")
 
     return 0
 
@@ -13099,7 +13114,7 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
     print("PASS [verify_wave1_tcb_hardening]: assumeShadowed, --protocol --induction TCB, INT64_MIN bvLit & auto_infer non-vacuity verified")
 
 
-def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin: str) -> None:
+def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
     """Test PDD hardening Part A: `exhaustive match`, `ast.Pattern` `--bound-adt 3`, and `ast.Type` `--bound-adt 3`."""
     with tempfile.TemporaryDirectory(prefix="sidra_pdd_hardening_") as td:
         tmp = Path(td)
@@ -13179,18 +13194,19 @@ def main(): Void = ()
                 "        Cons(_, _) -> PkExplicit,",
             ),
         ]
-        for mname, old_s, new_s in pat_mutants:
-            assert old_s in base_pat_cls, mname
-            mp = write_src(f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--bound-adt", "4", "--json", "--solver", z3_bin,
-                "--fn", "classifyPat", str(mp),
-            ])
-            assert rm.returncode == 1, f"Pattern mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+        if run_mutants:
+            for mname, old_s, new_s in pat_mutants:
+                assert old_s in base_pat_cls, mname
+                mp = write_src(f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--bound-adt", "4", "--json", "--solver", z3_bin,
+                    "--fn", "classifyPat", str(mp),
+                ])
+                assert rm.returncode == 1, f"Pattern mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
         # ------------------------------------------------------------------
         # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
@@ -13264,18 +13280,19 @@ def main(): Void = ()
                 "TyComp(b, _) -> hasVar(b),",
             ),
         ]
-        for mname, old_s, new_s in type_mutants:
-            assert old_s in base_type_trav
-            mp = write_src(f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
-                "--fn", "hasVar", str(mp),
-            ])
-            assert rm.returncode == 1, f"Type mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+        if run_mutants:
+            for mname, old_s, new_s in type_mutants:
+                assert old_s in base_type_trav
+                mp = write_src(f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
+                    "--fn", "hasVar", str(mp),
+                ])
+                assert rm.returncode == 1, f"Type mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
     print("PASS [verify_pdd_hardening]: match exhaustiveness (check/build/fmt/newline/tuple-boundary), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
 

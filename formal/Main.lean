@@ -2,6 +2,68 @@ import CoreSidra
 
 open CoreSidra
 
+private def splitChunks {α : Type} (numChunks : Nat) (xs : List α) : List (List α) :=
+  let arr := xs.toArray
+  let n := arr.size
+  if n == 0 || numChunks <= 1 then [xs]
+  else
+    let k := min numChunks n
+    let chunkSize := max 1 ((n + k - 1) / k)
+    Id.run do
+      let mut out : Array (List α) := #[]
+      let mut idx : Nat := 0
+      while idx < n do
+        let stop := min (idx + chunkSize) n
+        out := out.push (arr.extract idx stop).toList
+        idx := stop
+      return out.toList
+
+private def awaitAllOk (tasks : List (Task (Except String Unit))) : Except String Unit :=
+  tasks.foldl (fun acc t =>
+    match acc with
+    | .error err => .error err
+    | .ok () => t.get) (.ok ())
+
+/-- Parallel whole-program verifier using `buildFirstMap` (proven extensionally equal to
+    `Program.toAdtEnv` / `Program.toFunEnv` via `toFastAdtEnv_eq` / `toFastFunEnv_eq` and
+    `checkProgramEscapeSpecsFast_eq`) and `Task.spawn` across independent function chunks. -/
+private def checkProgramParallel (prog : Program) : IO (Except String Unit) := do
+  let allFuns := prog.allFuns
+  if allFuns.length < 64 then
+    return checkProgram prog
+  let adtMap := buildFirstMap AdtDef.name prog.adts
+  let funMap := buildFirstMap FunDef.name allFuns
+  let Δ : AdtEnv := fun name => adtMap[name]?
+  let Φ : FunEnv := fun name => funMap[name]?
+  let sendAdts := computeSendAdts prog.adts
+  if !checkSendAdtsClosed Δ sendAdts then
+    return .error "internal error: computed Send ADT set is not closed"
+  let numWorkers : Nat := 8
+  let funChunks := splitChunks numWorkers prog.funs
+  let allFunChunks := splitChunks numWorkers allFuns
+  let typeTasks := funChunks.map (fun chunk =>
+    Task.spawn (prio := .dedicated) fun () => checkFunList Δ Φ sendAdts chunk)
+  let exhTasks := allFunChunks.map (fun chunk =>
+    Task.spawn (prio := .dedicated) fun () => checkProgramExhaustive Δ chunk)
+  let escBodyTasks := allFunChunks.map (fun chunk =>
+    Task.spawn (prio := .dedicated) fun () =>
+      if chunk.all (fun fd => exprHasNoLocs fd.body && exprClosedUnderParams fd.params fd.body) then
+        .ok ()
+      else
+        .error "program contains invalid static function body (runtime loc or unbound variable)")
+  let escSpecTask := Task.spawn (prio := .dedicated) fun () =>
+    if !(noDupIdents (prog.stackAllocs.map FnStackSpec.fnName)) then
+      .error "duplicate function entry in stack-allocs specifications"
+    else
+      checkProgramEscapeSpecsFast funMap prog.stackAllocs
+  let gcTask := Task.spawn (prio := .dedicated) fun () =>
+    match checkEmittedGcMasks prog.layoutAdts prog.hasGcMasks prog.gcMasks with
+    | .error err => .error err
+    | .ok () =>
+      if checkProgramGcLayouts prog.adts then .ok ()
+      else .error "GC pointer-mask layout verification failed"
+  return awaitAllOk (typeTasks ++ exhTasks ++ escBodyTasks ++ [escSpecTask, gcTask])
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["--verify-vcg"] =>
@@ -72,7 +134,7 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"PARSE ERROR ({path}): {err}"
       return 1
     | .ok prog =>
-      match checkProgram prog with
+      match ← checkProgramParallel prog with
       | .error err =>
         IO.eprintln s!"VERIFICATION ERROR ({path}): {err}"
         return 1
@@ -88,7 +150,7 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"PARSE ERROR ({path}): {err}"
       return 1
     | .ok prog =>
-      match checkProgram prog with
+      match ← checkProgramParallel prog with
       | .error err =>
         IO.eprintln s!"VERIFICATION ERROR ({path}): {err}"
         return 1

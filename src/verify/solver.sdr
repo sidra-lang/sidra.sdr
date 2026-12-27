@@ -9,7 +9,7 @@ use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use verify.solver.session.{SolverSession, ProofEntry, selectSolver, proofEntry, hasProof, publishProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
 use verify.solver.bv64_nia.bv64QueryToNia
@@ -1416,6 +1416,59 @@ def countSmtSymsInStr(s: String, counts: Map String Int): Void = {
 }
 def countSmtSymsInList(xs: List String, counts: Map String Int): Void =
     forEach(xs, h -> countSmtSymsInStr(h, counts))
+
+def decrSmtSymsInStr(s: String, counts: Map String Int): Void = {
+    let _ = forEachSmtIdent(s, (curI, endJ) -> {
+        let ch = strByteAt(s, curI);
+        let sym = ch == 118 || ch == 95;
+        let len = endJ - curI;
+        if (sym && len >= 2) {
+            let k = strSlice(s, curI, endJ);
+            match mapGet(counts, k) {
+                Some(c) if (c > 1) -> mapInsert(counts, k, c - 1),
+                Some(_) -> { let _ = mapRemove(counts, k); () },
+                None -> (),
+            }
+        };
+        false
+    });
+    ()
+}
+
+/// Extract `<lhs>` from a strict binary defining equality `(= v_<lhs> <single-rhs-sexpr>)`.
+def extractTopLevelDefBindSym(p: String): Option String = {
+    let n = strLen(p);
+    if (n < 7 || !strStartsWith(p, "(= v_") || strByteAt(p, n - 1) != 41) None
+    else {
+        let spIdx = scanSmtIdentEnd(p, 3);
+        if (spIdx >= n || strByteAt(p, spIdx) != 32) None
+        else {
+            let rhsIdx = spIdx + 1;
+            let rhsEnd = scanSExprEnd(p, rhsIdx);
+            if (rhsEnd != n - 1) None
+            else Some(strSlice(p, 3, spIdx))
+        }
+    }
+}
+
+/// Equisatisfiability gate for dead definitional binding elimination:
+/// dropping `(= x E)` preserves satisfiability iff `x` is a declared constant
+/// (`SmtDeclConst`), not retained for counterexample display (`!isUserSym`),
+/// and occurs exactly once across all remaining assertions and the negated goal
+/// (`refCount == 1`, which guarantees `x` occurs nowhere in `E`, the goal, or any
+/// other live assertion).
+pub verified def canPruneDeadDefBind(
+    allowPrune: Bool,
+    isDeclConst: Bool,
+    isUserSym: Bool,
+    refCount: Int
+): Bool
+    ensures r -> (r <==> (allowPrune && isDeclConst && !isUserSym && refCount == 1))
+    ensures r -> (!allowPrune ==> !r)
+    ensures r -> (!isDeclConst ==> !r)
+    ensures r -> (isUserSym ==> !r)
+    ensures r -> (refCount != 1 ==> !r)
+= allowPrune && isDeclConst && !isUserSym && refCount == 1
 def extractTopLevelUfBindSym(p: String): Option String = {
     let n = strLen(p);
     if (n < 14 || !strStartsWith(p, "(= v_") || strByteAt(p, n - 1) != 41) None
@@ -1599,9 +1652,42 @@ pub def pruneObligationSmtEx(
     countSmtSymsInList(pathIn, counts0);
     countSmtSymsInStr(goalExpr, counts0);
 
+    let userSyms: Map String Bool = mapNew();
+    forEach(userVars, ((_, sym)) -> mapInsert(userSyms, sym, true));
+    let declConstSyms: Map String Bool = mapNew();
+    forEach(declsIn, d -> match d {
+        SmtDeclConst(sym, _) -> mapInsert(declConstSyms, sym, true),
+        SmtDeclFun(_, _, _) -> (),
+    });
+
+    // Reverse sweep eliminates dead pure defining equalities `(= v_tmp rhs)`
+    // in O(N) time by decrementing reference counts as dead SSA definitions drop.
+    let droppedDef = cell false;
+    let pathAfterDef =
+        if (!allowUfPrune) pathIn
+        else {
+            let keptFwd: Cell (List String) = cell Nil;
+            forEach(listRev(pathIn), p -> {
+                let dropDef = match extractTopLevelDefBindSym(p) {
+                    Some(lhs) -> {
+                        let rc = match mapGet(counts0, lhs) { Some(c) -> c, None -> 0 };
+                        canPruneDeadDefBind(allowUfPrune, mapContains(declConstSyms, lhs), mapContains(userSyms, lhs), rc)
+                    },
+                    None -> false,
+                };
+                if (dropDef) {
+                    droppedDef <- true;
+                    decrSmtSymsInStr(p, counts0)
+                } else {
+                    keptFwd <- Cons(p, @keptFwd)
+                }
+            });
+            if (@droppedDef) @keptFwd else pathIn
+        };
+
     let droppedUf = cell false;
     let pathRev: Cell (List String) = cell Nil;
-    forEach(pathIn, p -> {
+    forEach(pathAfterDef, p -> {
         let dropThis =
             if (!allowUfPrune) false
             else match extractTopLevelUfBindSym(p) {
@@ -1614,9 +1700,9 @@ pub def pruneObligationSmtEx(
         if (dropThis) droppedUf <- true
         else pathRev <- Cons(p, @pathRev)
     });
-    let pathOut = if (@droppedUf) listRev(@pathRev) else pathIn;
+    let pathOut = if (@droppedUf) listRev(@pathRev) else pathAfterDef;
 
-    let finalCounts = if (@droppedUf) {
+    let finalCounts = if (@droppedDef || @droppedUf) {
         let c1: Map String Int = mapNew();
         countSmtSymsInList(pathOut, c1);
         countSmtSymsInStr(goalExpr, c1);
@@ -1632,8 +1718,6 @@ pub def pruneObligationSmtEx(
     let hasString = cell false;
     let declsRev: Cell (List SmtDecl) = cell Nil;
     let modelDecls = bytesNew();
-    let userSyms = mapNew();
-    forEach(userVars, ((_, sym)) -> mapInsert(userSyms, sym, true));
     let noteSort = (srt: SmtSort) -> {
         if (smtSortHasArray(srt)) hasArray <- true;
         if (smtSortHasFp(srt)) hasFp <- true;
