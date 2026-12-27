@@ -1,96 +1,103 @@
-// Unbounded inductive protocol proof for Adaptive Fair-FIFO ST Cycle-Collector Pacing
-// (`runtime/src/rc_cycle.sdr` + `runtime/src/conc.sdr` + `runtime/src/rc_cycle_kernel.sdr`):
+// Unbounded inductive protocol proof for Two-Mode Adaptive Fair-FIFO ST Cycle-Collector Pacing
+// (`runtime/src/rc_cycle.sdr` + `runtime/src/rc_cycle_kernel.sdr`):
 //   sidra verify --protocol --induction --src-root . verify/rc_cycle_pacing_protocol.sdr
 //
 // Directly executes the production pure kernels in `runtime/src/rc_cycle_kernel.sdr`:
 //   `rcCycleBudgetClamp`, `rcCycleThresholdClamp`, `rcCycleIncNewSinceCc`,
-//   `rcCycleEffectiveWait`, `rcCycleShouldAutoTrigger`, `rcCycleOnNewPushStep`,
-//   `rcCycleReconfigStep`, `rcCycleBatchTakeCount`, `rcCycleFifoPopSrcIdx`,
-//   `rcCycleFifoShiftSrcIdx`, `rcCycleFifoTrackAfterPop`, `rcCycleNextWait`,
+//   `rcCycleShouldAutoTrigger`, `rcCycleShouldTriggerOnBufferedTouch`,
+//   `rcCycleOnNewPushStep`, `rcCycleReconfigStep`, `rcCycleBatchTakeCount`,
+//   `rcCycleFifoPopSrcIdx`, `rcCycleFifoShiftSrcIdx`, `rcCycleNextWait`,
 //   `rcCycleAccumWorkSteps`
-// and proves unboundedly via 1-induction (with full action non-vacuity checking):
-//   1. Strict `takeN <= budget` on EVERY automatic collection step (including first trigger!),
-//      while explicit `fullCollect` drains `curLen`.
-//   2. Normal unblocked new-push transition (`protocolStep_pushNormal`): calls production
-//      `rcCycleOnNewPushStep` and either queues without collecting OR triggers a `<= budget`
-//      FIFO collection in the exact same step; proves zero burst/consecutive-drop livelock.
-//   3. Fiber context-switch state preservation (`protocolStep_fiberSwapAndReturn`): swapping
-//      `(purpleLen, newSinceCc, nextWait)` onto `SdrFiber` and restoring across yield/migration
-//      preserves progress & live-graph wait identically (zero progress loss!).
-//   4. Config setter idempotence & progress preservation (`protocolStep_reconfig`): calls
-//      production `rcCycleReconfigStep`, proving `newSinceCc` is NEVER cleared and same-value
-//      reconfig leaves `nextWait` untouched.
-//   5. Real FIFO index mapping & strict starvation-free progress: uses production
-//      `rcCycleFifoPopSrcIdx` / `rcCycleFifoShiftSrcIdx` / `rcCycleFifoTrackAfterPop` to prove
-//      every surviving queued entry strictly advances toward head `0` on every collection.
-//   6. Multi-step `rcCycleAccumWorkSteps` aggregation + 2x live-graph pacing lower bound +
-//      strict dead-cycle backlog catchup (`scanBlackSteps == 0 && curLenAfter >= baseThreshold
-//      && budget >= 2 ==> nextWait <= budget / 2 < budget`, so net backlog delta `<= -1` per
-//      unblocked wave!) and dead-cycle steady-state queue bound (`purpleLen <= baseThreshold`
-//      under unblocked dead-cycle waves).
+// across 5 production-wired protocol actions (`protocolStep_pushNormal`,
+// `protocolStep_pushWhileDropBlocked`, `protocolStep_bufferedTouch`,
+// `protocolStep_reconfig`, `protocolStep_fullCollect`) — with ZERO detached paper
+// actions (Fiber TLS 5-tuple swap in `conc.sdr` is thin glue verified by real
+// `fiberSpawn`/`fiberAwait` runtime tests in `tests/rc_cycle_deferred_drop.sh`).
+//
+// Abstraction boundary note: `purpleLen` models the clamped projection `[0, 2^30]`
+// passed to `rcCycleOnNewPushStep` (strictly exceeding `rcCycleMaxBudget() = 2^20`, so
+// all threshold/budget comparisons are exact; `rcPurpleAppend` owns real array growth).
+//
+// Proves unboundedly via 1-induction (with full action non-vacuity checking):
+//   1. Strict `1 <= takeN <= budget` on EVERY automatic collection step (including first
+//      trigger and Zero-Live-Work Drain Mode), while explicit `fullCollect` drains `curLen`.
+//   2. Non-tautological trigger soundness on BOTH `protocolStep_pushNormal` and
+//      `protocolStep_bufferedTouch`: external pre-state inputs + actual post-state outputs
+//      forbid BOTH missed triggers (ignoring `shouldTrig`) AND premature triggers!
+//   3. Zero-Live-Work Drain Mode (`nextWait == 0`) vs Live-Graph Cooldown (`nextWait > 0`):
+//      - `workAcc == 0 && rem >= baseThreshold` enters Drain Mode (`nextWait == 0`), where
+//        every unblocked `bufferedTouch` strictly shrinks `purpleLen` (`postLen < s.purpleLen`,
+//        `s.purpleLen - postLen <= budget`) and every unblocked `pushNormal` satisfies
+//        `postLen <= s.purpleLen` (net `-1/round` on mixed live+dead workloads even at `B == 1`!).
+//      - `workAcc > 0` IMMEDIATELY exits Drain Mode (`nextWait >= max(baseThreshold, min(2*workAcc, maxAdapt)) >= 1`),
+//        where `bufferedTouch` strictly NEVER triggers and `pushNormal` enforces 2x live-work pacing.
+//   4. Pure dead-cycle steady-state queue bound (`pureDeadMode` driven strictly by external
+//      events — never self-referentially disabled by queue length): `purpleLen < baseThreshold`
+//      and `purpleLen + nextWait <= baseThreshold + newSinceCc`.
+//   5. Real FIFO index mapping & starvation-free progress via `rcCycleFifoPopSrcIdx` /
+//      `rcCycleFifoShiftSrcIdx`, and progress-preserving idempotent `rcCycleReconfigStep`.
 
 use runtime.src.rc_cycle_kernel.{
-    rcCycleBudgetClamp, rcCycleThresholdClamp, rcCycleEffectiveWait,
-    rcCycleShouldAutoTrigger, rcCycleOnNewPushStep, rcCycleReconfigStep,
+    rcCycleBudgetClamp, rcCycleThresholdClamp, rcCycleIncNewSinceCc,
+    rcCycleShouldAutoTrigger, rcCycleShouldTriggerOnBufferedTouch,
+    rcCycleOnNewPushStep, rcCycleReconfigStep,
     rcCycleBatchTakeCount, rcCycleFifoPopSrcIdx, rcCycleFifoShiftSrcIdx,
     rcCycleNextWait, rcCycleAccumWorkSteps
 }
 
 data CyclePacingProtoState {
-    // Active fiber / TLS candidate queue & pacing state
+    // Active thread/fiber ST candidate queue & pacing state
     purpleLen: Int,
     newSinceCc: Int,
     nextWait: Int,
-    // Peer fiber saved queue & pacing state (models `SdrFiber` swap in `conc.sdr`)
-    peerPurpleLen: Int,
-    peerNewSinceCc: Int,
-    peerNextWait: Int,
     // Global tuning
     baseThreshold: Int,
     budget: Int,
     // Tracked oldest entry position in active queue (`[0, purpleLen - 1]`)
     trackedActive: Bool,
     trackedIdx: Int,
-    // Ghost mode flag: true while operating in pure unblocked dead-cycle steady state
-    deadSteadyMode: Bool,
-    // Core safety, fairness, budget & convergence invariants
+    // External event history flags (NEVER cleared by queue-length comparisons!):
+    //   `triggerDeferred`: true after drop-blocked push or threshold-changing reconfig
+    //                      until the next unblocked push or collection runs.
+    //   `pureDeadMode`:    true while only unblocked pure-dead (`workAcc == 0`) events occurred.
+    triggerDeferred: Bool,
+    pureDeadMode: Bool,
+    // Core safety, fairness, budget, drain & convergence invariants
     budgetBoundOk: Bool,
     noBurstLivelock: Bool,
+    drainStepOk: Bool,
+    pushTriggerContractOk: Bool,
     progressPreservedOk: Bool,
     livePacingOk: Bool,
     fifoProgressOk: Bool,
-    catchupDrainOk: Bool,
-    deadSteadyBoundedOk: Bool,
 }
 
 def protocolInit(): CyclePacingProtoState = CyclePacingProtoState {
     purpleLen: 0,
     newSinceCc: 0,
     nextWait: 0,
-    peerPurpleLen: 0,
-    peerNewSinceCc: 0,
-    peerNextWait: 0,
     baseThreshold: 1024,
     budget: 256,
     trackedActive: false,
     trackedIdx: 0,
-    deadSteadyMode: true,
+    triggerDeferred: false,
+    pureDeadMode: true,
     budgetBoundOk: true,
     noBurstLivelock: true,
+    drainStepOk: true,
+    pushTriggerContractOk: true,
     progressPreservedOk: true,
     livePacingOk: true,
     fifoProgressOk: true,
-    catchupDrainOk: true,
-    deadSteadyBoundedOk: true,
 }
 
-// Helper: verify FIFO head pop & suffix compaction indices via production kernels.
+// Helper: execute one bounded automatic FIFO collection pass via production kernels.
 def applyFifoAutoCollect(
     s: CyclePacingProtoState,
     curLen: Int,
     stepA: Int,
     stepB: Int,
-    nextDeadSteady: Bool
+    nextPureDead: Bool
 ): CyclePacingProtoState
     requires curLen >= 1 && curLen <= 1073741824
     requires s.baseThreshold >= 1 && s.baseThreshold <= 1048576
@@ -122,106 +129,142 @@ def applyFifoAutoCollect(
     let acc1 = rcCycleAccumWorkSteps(0, stepA);
     let workAcc = rcCycleAccumWorkSteps(acc1, stepB);
     let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);
-    let trigImmediatelyAfter = rcCycleShouldAutoTrigger(
+    // After ANY live-graph pass (`workAcc > 0`) or sub-threshold pass (`rem < baseThreshold`),
+    // immediate re-trigger with `newSinceCc == 0` MUST be false on BOTH push & buffered touch!
+    let trigAutoAfter = rcCycleShouldAutoTrigger(
         rem, 0, s.baseThreshold, newNextWait, false, false, 0
     );
+    let trigBufAfter = rcCycleShouldTriggerOnBufferedTouch(
+        rem, s.baseThreshold, newNextWait, false, false, 0
+    );
+    let noLivelockAfter =
+        if (workAcc > 0 || rem < s.baseThreshold) (!trigAutoAfter && !trigBufAfter)
+        else (newNextWait == 0 && trigBufAfter);
     let maxAdapt = if (s.baseThreshold > 262144) s.baseThreshold else 262144;
     let liveOk =
-        if (workAcc * 2 <= maxAdapt) newNextWait >= workAcc * 2
-        else newNextWait == maxAdapt;
-    // Catchup drain guarantee: on pure dead cycles (`workAcc == 0`) with remaining backlog
-    // (`rem >= baseThreshold`) and `budget >= 2`, `newNextWait < budget` so the next wave
-    // pops strictly more (`budget`) than arrived (`newNextWait`)!
-    let catchupOk =
-        (workAcc == 0 && rem >= s.baseThreshold && s.budget >= 2)
-            ==> (newNextWait <= s.budget / 2 && newNextWait < s.budget);
-    let steadyBounded =
-        !nextDeadSteady || rem < s.baseThreshold;
+        if (workAcc > 0) {
+            newNextWait >= s.baseThreshold && newNextWait >= 1
+            && (if (workAcc * 2 <= maxAdapt) newNextWait >= workAcc * 2 else newNextWait == maxAdapt)
+        } else if (rem >= s.baseThreshold) {
+            newNextWait == 0
+        } else {
+            newNextWait == (if (s.budget < s.baseThreshold) s.budget else s.baseThreshold)
+        };
     CyclePacingProtoState {
         purpleLen: rem,
         newSinceCc: 0,
         nextWait: newNextWait,
-        peerPurpleLen: s.peerPurpleLen,
-        peerNewSinceCc: s.peerNewSinceCc,
-        peerNextWait: s.peerNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: nextTrActive,
         trackedIdx: nextTrIdx,
-        deadSteadyMode: nextDeadSteady,
+        triggerDeferred: false,
+        pureDeadMode: nextPureDead,
         budgetBoundOk: s.budgetBoundOk && takeN <= s.budget && takeN >= 1 && takeN <= curLen,
-        noBurstLivelock: s.noBurstLivelock && !trigImmediatelyAfter,
+        noBurstLivelock: s.noBurstLivelock && noLivelockAfter,
+        drainStepOk: s.drainStepOk,
+        pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk,
         livePacingOk: s.livePacingOk && liveOk,
         fifoProgressOk: s.fifoProgressOk && fifoOk,
-        catchupDrainOk: s.catchupDrainOk && catchupOk,
-        deadSteadyBoundedOk: s.deadSteadyBoundedOk && steadyBounded,
     }
 }
 
-// 1. Normal unblocked new push (`rcPossibleRootImpl`): uses production `rcCycleOnNewPushStep`
-//    and handles BOTH the sub-threshold queue push AND the exact-threshold auto-trigger in one step!
+// 1. Normal unblocked new push (`rcPossibleRootImpl` unbuffered branch):
+//    Calls production `rcCycleOnNewPushStep`. External pre-state inputs + actual post-state
+//    outputs enforce BOTH mandatory triggering when due AND non-triggering when not due,
+//    making missed-trigger mutants (`if (!shouldTrig)` -> `if (true)`) provably impossible!
 def protocolStep_pushNormal(s: CyclePacingProtoState, stepA: Int, stepB: Int): CyclePacingProtoState
     requires s.purpleLen < 1073741823
     requires stepA >= 0 && stepA <= 1048576
     requires stepB >= 0 && stepB <= 1048576
 = {
+    let pushedLen = s.purpleLen + 1;
+    let pushedNew = rcCycleIncNewSinceCc(s.newSinceCc);
+    let mustTrigger = pushedLen >= s.baseThreshold && (s.nextWait == 0 || pushedNew >= s.nextWait);
     let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(
         s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0
     );
-    if (!shouldTrig) {
-        let trIdx = if (s.trackedActive) s.trackedIdx else s.purpleLen;
-        let stillDeadSteady =
-            s.deadSteadyMode && nextLen < s.baseThreshold;
-        CyclePacingProtoState {
-            purpleLen: nextLen,
-            newSinceCc: nextNew,
-            nextWait: s.nextWait,
-            peerPurpleLen: s.peerPurpleLen,
-            peerNewSinceCc: s.peerNewSinceCc,
-            peerNextWait: s.peerNextWait,
-            baseThreshold: s.baseThreshold,
-            budget: s.budget,
-            trackedActive: true,
-            trackedIdx: trIdx,
-            deadSteadyMode: stillDeadSteady,
-            budgetBoundOk: s.budgetBoundOk,
-            noBurstLivelock: s.noBurstLivelock,
-            progressPreservedOk: s.progressPreservedOk && nextNew >= s.newSinceCc,
-            livePacingOk: s.livePacingOk,
-            fifoProgressOk: s.fifoProgressOk,
-            catchupDrainOk: s.catchupDrainOk,
-            deadSteadyBoundedOk: s.deadSteadyBoundedOk && (!stillDeadSteady || nextLen < s.baseThreshold),
-        }
-    } else {
-        let trIdx = if (s.trackedActive) s.trackedIdx else s.purpleLen;
-        let sPushed = CyclePacingProtoState {
-            purpleLen: nextLen,
-            newSinceCc: nextNew,
-            nextWait: s.nextWait,
-            peerPurpleLen: s.peerPurpleLen,
-            peerNewSinceCc: s.peerNewSinceCc,
-            peerNextWait: s.peerNextWait,
-            baseThreshold: s.baseThreshold,
-            budget: s.budget,
-            trackedActive: true,
-            trackedIdx: trIdx,
-            deadSteadyMode: s.deadSteadyMode,
-            budgetBoundOk: s.budgetBoundOk,
-            noBurstLivelock: s.noBurstLivelock,
-            progressPreservedOk: s.progressPreservedOk,
-            livePacingOk: s.livePacingOk,
-            fifoProgressOk: s.fifoProgressOk,
-            catchupDrainOk: s.catchupDrainOk,
-            deadSteadyBoundedOk: s.deadSteadyBoundedOk,
+    let trIdx = if (s.trackedActive) s.trackedIdx else s.purpleLen;
+    let post =
+        if (!shouldTrig) {
+            CyclePacingProtoState {
+                purpleLen: nextLen,
+                newSinceCc: nextNew,
+                nextWait: s.nextWait,
+                baseThreshold: s.baseThreshold,
+                budget: s.budget,
+                trackedActive: true,
+                trackedIdx: trIdx,
+                triggerDeferred: false,
+                pureDeadMode: s.pureDeadMode,
+                budgetBoundOk: s.budgetBoundOk,
+                noBurstLivelock: s.noBurstLivelock,
+                drainStepOk: s.drainStepOk,
+                pushTriggerContractOk: s.pushTriggerContractOk,
+                progressPreservedOk: s.progressPreservedOk && nextNew >= s.newSinceCc,
+                livePacingOk: s.livePacingOk,
+                fifoProgressOk: s.fifoProgressOk,
+            }
+        } else {
+            let sPushed = CyclePacingProtoState {
+                purpleLen: nextLen,
+                newSinceCc: nextNew,
+                nextWait: s.nextWait,
+                baseThreshold: s.baseThreshold,
+                budget: s.budget,
+                trackedActive: true,
+                trackedIdx: trIdx,
+                triggerDeferred: false,
+                pureDeadMode: s.pureDeadMode,
+                budgetBoundOk: s.budgetBoundOk,
+                noBurstLivelock: s.noBurstLivelock,
+                drainStepOk: s.drainStepOk,
+                pushTriggerContractOk: s.pushTriggerContractOk,
+                progressPreservedOk: s.progressPreservedOk,
+                livePacingOk: s.livePacingOk,
+                fifoProgressOk: s.fifoProgressOk,
+            };
+            // `pureDeadMode` depends ONLY on external live-work input (`stepA == 0 && stepB == 0`)!
+            applyFifoAutoCollect(sPushed, nextLen, stepA, stepB, s.pureDeadMode && stepA == 0 && stepB == 0)
         };
-        let nextDeadSteady = s.deadSteadyMode && stepA == 0 && stepB == 0 && (nextLen - rcCycleBatchTakeCount(nextLen, s.budget, false)) < s.baseThreshold;
-        applyFifoAutoCollect(sPushed, nextLen, stepA, stepB, nextDeadSteady)
+    // External contract verified on ACTUAL `post` outputs (independent of `shouldTrig`!):
+    //   - If due (`mustTrigger`), `post.purpleLen` strictly drops below `pushedLen` by `<= budget`
+    //     (so `post.purpleLen <= s.purpleLen` for `B == 1` and `< s.purpleLen` for `B >= 2`)
+    //     and `post.newSinceCc == 0`.
+    //   - If not due (`!mustTrigger`), `post` MUST NOT collect (`post.purpleLen == pushedLen`).
+    let pushContractOk =
+        if (mustTrigger) {
+            post.purpleLen < pushedLen
+            && pushedLen - post.purpleLen <= s.budget
+            && post.newSinceCc == 0
+        } else {
+            post.purpleLen == pushedLen
+            && post.newSinceCc == pushedNew
+            && post.nextWait == s.nextWait
+        };
+    CyclePacingProtoState {
+        purpleLen: post.purpleLen,
+        newSinceCc: post.newSinceCc,
+        nextWait: post.nextWait,
+        baseThreshold: post.baseThreshold,
+        budget: post.budget,
+        trackedActive: post.trackedActive,
+        trackedIdx: post.trackedIdx,
+        triggerDeferred: post.triggerDeferred,
+        pureDeadMode: post.pureDeadMode,
+        budgetBoundOk: post.budgetBoundOk,
+        noBurstLivelock: post.noBurstLivelock,
+        drainStepOk: post.drainStepOk,
+        pushTriggerContractOk: post.pushTriggerContractOk && pushContractOk,
+        progressPreservedOk: post.progressPreservedOk,
+        livePacingOk: post.livePacingOk,
+        fifoProgressOk: post.fifoProgressOk,
     }
 }
 
 // 2. Push while deferred-drop draining is active (`dropDraining == true` or `dropQLen > 0`):
-//    production `rcCycleOnNewPushStep` MUST NOT trigger, and progress (`newSinceCc`) advances.
+//    Production `rcCycleOnNewPushStep` MUST NOT trigger, and progress (`newSinceCc`) advances.
 def protocolStep_pushWhileDropBlocked(s: CyclePacingProtoState): CyclePacingProtoState
     requires s.purpleLen < 1073741823
 = {
@@ -233,113 +276,92 @@ def protocolStep_pushWhileDropBlocked(s: CyclePacingProtoState): CyclePacingProt
         purpleLen: nextLen,
         newSinceCc: nextNew,
         nextWait: s.nextWait,
-        peerPurpleLen: s.peerPurpleLen,
-        peerNewSinceCc: s.peerNewSinceCc,
-        peerNextWait: s.peerNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: true,
         trackedIdx: trIdx,
-        deadSteadyMode: false,
+        triggerDeferred: true,
+        pureDeadMode: false,
         budgetBoundOk: s.budgetBoundOk,
         noBurstLivelock: s.noBurstLivelock && !shouldTrig,
+        drainStepOk: s.drainStepOk,
+        pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk && nextNew >= s.newSinceCc,
         livePacingOk: s.livePacingOk,
         fifoProgressOk: s.fifoProgressOk,
-        catchupDrainOk: s.catchupDrainOk,
-        deadSteadyBoundedOk: s.deadSteadyBoundedOk,
     }
 }
 
-// 3. Touch an already-buffered object (`0` new pushes) after drop unblock:
-//    - If `newSinceCc == 0`, MUST NOT trigger (zero burst livelock!).
-//    - If `purpleLen >= baseThreshold && newSinceCc >= effWait`, runs one bounded `<= budget` FIFO step.
-def protocolStep_touchAlreadyBuffered(s: CyclePacingProtoState, stepA: Int, stepB: Int): CyclePacingProtoState
+// 3. Touch an already-buffered object (`rcPossibleRootImpl` buffered branch, 0 new pushes):
+//    Calls production `rcCycleShouldTriggerOnBufferedTouch`:
+//    - In Zero-Live-Work Drain Mode (`purpleLen >= baseThreshold && nextWait == 0`):
+//      MUST trigger one `<= budget` FIFO pass, strictly shrinking `purpleLen` (`postLen < s.purpleLen`)!
+//    - In Live-Graph Cooldown (`nextWait > 0`) or under threshold (`purpleLen < baseThreshold`):
+//      MUST NOT trigger (`postLen == s.purpleLen && postWait == s.nextWait`)!
+def protocolStep_bufferedTouch(s: CyclePacingProtoState, stepA: Int, stepB: Int): CyclePacingProtoState
     requires stepA >= 0 && stepA <= 1048576
     requires stepB >= 0 && stepB <= 1048576
 = {
-    let shouldTrig = rcCycleShouldAutoTrigger(
-        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0
+    let inDrainMode = s.purpleLen >= s.baseThreshold && s.nextWait == 0;
+    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(
+        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0
     );
-    if (!shouldTrig) {
-        CyclePacingProtoState {
-            purpleLen: s.purpleLen,
-            newSinceCc: s.newSinceCc,
-            nextWait: s.nextWait,
-            peerPurpleLen: s.peerPurpleLen,
-            peerNewSinceCc: s.peerNewSinceCc,
-            peerNextWait: s.peerNextWait,
-            baseThreshold: s.baseThreshold,
-            budget: s.budget,
-            trackedActive: s.trackedActive,
-            trackedIdx: s.trackedIdx,
-            deadSteadyMode: s.deadSteadyMode,
-            budgetBoundOk: s.budgetBoundOk,
-            noBurstLivelock: s.noBurstLivelock && (s.newSinceCc == 0 ==> !shouldTrig),
-            progressPreservedOk: s.progressPreservedOk,
-            livePacingOk: s.livePacingOk,
-            fifoProgressOk: s.fifoProgressOk,
-            catchupDrainOk: s.catchupDrainOk,
-            deadSteadyBoundedOk: s.deadSteadyBoundedOk,
-        }
-    } else {
-        let effWait = rcCycleEffectiveWait(s.baseThreshold, s.nextWait);
-        let sChecked = CyclePacingProtoState {
-            purpleLen: s.purpleLen,
-            newSinceCc: s.newSinceCc,
-            nextWait: s.nextWait,
-            peerPurpleLen: s.peerPurpleLen,
-            peerNewSinceCc: s.peerNewSinceCc,
-            peerNextWait: s.peerNextWait,
-            baseThreshold: s.baseThreshold,
-            budget: s.budget,
-            trackedActive: s.trackedActive,
-            trackedIdx: s.trackedIdx,
-            deadSteadyMode: s.deadSteadyMode,
-            budgetBoundOk: s.budgetBoundOk,
-            noBurstLivelock: s.noBurstLivelock && s.newSinceCc >= effWait && s.purpleLen >= s.baseThreshold,
-            progressPreservedOk: s.progressPreservedOk,
-            livePacingOk: s.livePacingOk,
-            fifoProgressOk: s.fifoProgressOk,
-            catchupDrainOk: s.catchupDrainOk,
-            deadSteadyBoundedOk: s.deadSteadyBoundedOk,
+    let post =
+        if (!shouldTrig) {
+            CyclePacingProtoState {
+                purpleLen: s.purpleLen,
+                newSinceCc: s.newSinceCc,
+                nextWait: s.nextWait,
+                baseThreshold: s.baseThreshold,
+                budget: s.budget,
+                trackedActive: s.trackedActive,
+                trackedIdx: s.trackedIdx,
+                triggerDeferred: s.triggerDeferred,
+                pureDeadMode: s.pureDeadMode,
+                budgetBoundOk: s.budgetBoundOk,
+                noBurstLivelock: s.noBurstLivelock,
+                drainStepOk: s.drainStepOk,
+                pushTriggerContractOk: s.pushTriggerContractOk,
+                progressPreservedOk: s.progressPreservedOk,
+                livePacingOk: s.livePacingOk,
+                fifoProgressOk: s.fifoProgressOk,
+            }
+        } else {
+            applyFifoAutoCollect(s, s.purpleLen, stepA, stepB, false)
         };
-        applyFifoAutoCollect(sChecked, s.purpleLen, stepA, stepB, false)
-    }
-}
-
-// 4. Fiber context-switch round-trip (`rc_swap_tls_purple` in `conc.sdr` & `rc_cycle.sdr`):
-//    swaps active `(purpleLen, newSinceCc, nextWait)` with `peer` fiber state without losing
-//    ANY accumulated progress or adaptive live-graph wait!
-def protocolStep_fiberSwap(s: CyclePacingProtoState): CyclePacingProtoState = {
-    let savedLen = s.purpleLen;
-    let savedNew = s.newSinceCc;
-    let savedWait = s.nextWait;
+    // External contract verified on ACTUAL `post` outputs (independent of `shouldTrig`!):
+    let drainOk =
+        if (inDrainMode) {
+            post.purpleLen < s.purpleLen
+            && s.purpleLen - post.purpleLen <= s.budget
+        } else {
+            post.purpleLen == s.purpleLen
+            && post.nextWait == s.nextWait
+        };
     CyclePacingProtoState {
-        purpleLen: s.peerPurpleLen,
-        newSinceCc: s.peerNewSinceCc,
-        nextWait: s.peerNextWait,
-        peerPurpleLen: savedLen,
-        peerNewSinceCc: savedNew,
-        peerNextWait: savedWait,
-        baseThreshold: s.baseThreshold,
-        budget: s.budget,
-        trackedActive: false,
-        trackedIdx: 0,
-        deadSteadyMode: false,
-        budgetBoundOk: s.budgetBoundOk,
-        noBurstLivelock: s.noBurstLivelock,
-        progressPreservedOk: s.progressPreservedOk && savedNew == s.newSinceCc && savedWait == s.nextWait,
-        livePacingOk: s.livePacingOk,
-        fifoProgressOk: s.fifoProgressOk,
-        catchupDrainOk: s.catchupDrainOk,
-        deadSteadyBoundedOk: s.deadSteadyBoundedOk,
+        purpleLen: post.purpleLen,
+        newSinceCc: post.newSinceCc,
+        nextWait: post.nextWait,
+        baseThreshold: post.baseThreshold,
+        budget: post.budget,
+        trackedActive: post.trackedActive,
+        trackedIdx: post.trackedIdx,
+        triggerDeferred: post.triggerDeferred,
+        pureDeadMode: post.pureDeadMode,
+        budgetBoundOk: post.budgetBoundOk,
+        noBurstLivelock: post.noBurstLivelock,
+        drainStepOk: post.drainStepOk && drainOk,
+        pushTriggerContractOk: post.pushTriggerContractOk,
+        progressPreservedOk: post.progressPreservedOk,
+        livePacingOk: post.livePacingOk,
+        fifoProgressOk: post.fifoProgressOk,
     }
 }
 
-// 5. Runtime reconfiguration (`sys.rc.setCycleThreshold` / `sys.rc.setCycleBudget`):
-//    calls production `rcCycleReconfigStep`; strictly preserves `newSinceCc` and is idempotent
-//    on `(newThresh == oldThresh && newBudget == oldBudget)`.
+// 4. Runtime reconfiguration (`sys.rc.setCycleThreshold` / `sys.rc.setCycleBudget`):
+//    Calls production `rcCycleReconfigStep`; strictly preserves `newSinceCc`, is idempotent
+//    on `(newThresh == oldThresh && newBudget == oldBudget)`, and sets `outWait == newThresh >= 1`
+//    on real config changes so reconfig never falsely enters Zero-Live-Work Drain Mode (`0`).
 def protocolStep_reconfig(s: CyclePacingProtoState, reqThresh: Int, reqBudget: Int): CyclePacingProtoState = {
     let newTh = rcCycleThresholdClamp(reqThresh);
     let newBg = rcCycleBudgetClamp(reqBudget);
@@ -348,30 +370,29 @@ def protocolStep_reconfig(s: CyclePacingProtoState, reqThresh: Int, reqBudget: I
     );
     let sameCfg = newTh == s.baseThreshold && newBg == s.budget;
     let preserved =
-        outNew == s.newSinceCc && (!sameCfg || outWait == s.nextWait);
+        outNew == s.newSinceCc
+        && (if (sameCfg) outWait == s.nextWait else (outWait == newTh && outWait >= 1));
     CyclePacingProtoState {
         purpleLen: s.purpleLen,
         newSinceCc: outNew,
         nextWait: outWait,
-        peerPurpleLen: s.peerPurpleLen,
-        peerNewSinceCc: s.peerNewSinceCc,
-        peerNextWait: s.peerNextWait,
         baseThreshold: newTh,
         budget: newBg,
         trackedActive: s.trackedActive,
         trackedIdx: s.trackedIdx,
-        deadSteadyMode: false,
+        triggerDeferred: if (sameCfg) s.triggerDeferred else true,
+        pureDeadMode: if (sameCfg) s.pureDeadMode else false,
         budgetBoundOk: s.budgetBoundOk,
         noBurstLivelock: s.noBurstLivelock,
+        drainStepOk: s.drainStepOk,
+        pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk && preserved,
         livePacingOk: s.livePacingOk,
         fifoProgressOk: s.fifoProgressOk,
-        catchupDrainOk: s.catchupDrainOk,
-        deadSteadyBoundedOk: s.deadSteadyBoundedOk,
     }
 }
 
-// 6. Explicit `sys.rc.collectCycles()` (`fullCollect == true`): drains entire `purple_buf`.
+// 5. Explicit `sys.rc.collectCycles()` (`fullCollect == true`): drains entire `purple_buf`.
 def protocolStep_fullCollect(s: CyclePacingProtoState, stepA: Int, stepB: Int): CyclePacingProtoState
     requires s.purpleLen >= 1
     requires stepA >= 0 && stepA <= 1048576
@@ -385,21 +406,19 @@ def protocolStep_fullCollect(s: CyclePacingProtoState, stepA: Int, stepB: Int): 
         purpleLen: rem,
         newSinceCc: 0,
         nextWait: newNextWait,
-        peerPurpleLen: s.peerPurpleLen,
-        peerNewSinceCc: s.peerNewSinceCc,
-        peerNextWait: s.peerNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: false,
         trackedIdx: 0,
-        deadSteadyMode: workAcc == 0,
+        triggerDeferred: false,
+        pureDeadMode: workAcc == 0,
         budgetBoundOk: s.budgetBoundOk && takeN == s.purpleLen,
-        noBurstLivelock: s.noBurstLivelock && rem == 0,
+        noBurstLivelock: s.noBurstLivelock && rem == 0 && newNextWait >= 1,
+        drainStepOk: s.drainStepOk,
+        pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk,
         livePacingOk: s.livePacingOk,
         fifoProgressOk: s.fifoProgressOk && takeN == s.purpleLen,
-        catchupDrainOk: s.catchupDrainOk,
-        deadSteadyBoundedOk: s.deadSteadyBoundedOk && rem == 0,
     }
 }
 
@@ -407,18 +426,28 @@ def protocolInvariant(s: CyclePacingProtoState): Bool =
     s.purpleLen >= 0 && s.purpleLen <= 1073741824
     && s.newSinceCc >= 0 && s.newSinceCc <= 1048576
     && s.nextWait >= 0 && s.nextWait <= 1048576
-    && s.peerPurpleLen >= 0 && s.peerPurpleLen <= 1073741824
-    && s.peerNewSinceCc >= 0 && s.peerNewSinceCc <= 1048576
-    && s.peerNextWait >= 0 && s.peerNextWait <= 1048576
     && s.baseThreshold >= 1 && s.baseThreshold <= 1048576
     && s.budget >= 1 && s.budget <= 1048576
     && (!s.trackedActive ==> s.trackedIdx == 0)
     && (s.trackedActive ==> (s.trackedIdx >= 0 && s.trackedIdx < s.purpleLen))
-    && (s.deadSteadyMode ==> (s.purpleLen < s.baseThreshold && s.nextWait <= s.baseThreshold))
+    // Unblocked pacing invariant (non-tautological): whenever unblocked at/above threshold,
+    // no due trigger was missed (`nextWait == 0 ==> newSinceCc == 0` and `nextWait > 0 ==> newSinceCc < nextWait`).
+    && ((!s.triggerDeferred && s.purpleLen >= s.baseThreshold) ==> (
+            (s.nextWait == 0 ==> s.newSinceCc == 0)
+            && (s.nextWait > 0 ==> s.newSinceCc < s.nextWait)
+        ))
+    // Pure dead-cycle steady-state queue bound (external-event-only `pureDeadMode`):
+    && (s.pureDeadMode ==> (
+            !s.triggerDeferred
+            && s.purpleLen < s.baseThreshold
+            && s.newSinceCc <= s.purpleLen
+            && s.nextWait <= s.baseThreshold
+            && s.purpleLen + s.nextWait <= s.baseThreshold + s.newSinceCc
+        ))
     && s.budgetBoundOk
     && s.noBurstLivelock
+    && s.drainStepOk
+    && s.pushTriggerContractOk
     && s.progressPreservedOk
     && s.livePacingOk
     && s.fifoProgressOk
-    && s.catchupDrainOk
-    && s.deadSteadyBoundedOk

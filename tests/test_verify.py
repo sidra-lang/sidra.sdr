@@ -2061,7 +2061,7 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_rck_fs.returncode == 0, f"D1 rc_cycle_kernel --freestanding verify failed:\n{r_rck_fs.stdout}\n{r_rck_fs.stderr}"
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
-        assert rck_fs_json["proved"] >= 76, rck_fs_json
+        assert rck_fs_json["proved"] >= 67, rck_fs_json
 
         # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
         rck_kern_mutants = [
@@ -2077,8 +2077,23 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rck_reconfig_clears_progress",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, newThresh)",
+                "= (0, newThresh)",
+            ),
+            (
+                "rck_reconfig_falsely_enters_drain_mode",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, newThresh)",
                 "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
-                "= (0, 0)",
+            ),
+            (
+                "rck_buffered_touch_triggers_on_live_cooldown",
+                "    && curLen >= baseThreshold\n    && nextWait == 0",
+                "    && curLen >= baseThreshold",
+            ),
+            (
+                "rck_next_wait_skips_drain_mode",
+                "    } else if (curLenAfter >= baseThreshold) {\n        0\n    } else {",
+                "    } else if (curLenAfter >= baseThreshold) {\n        1\n    } else {",
             ),
         ]
         if run_mutants:
@@ -2113,19 +2128,34 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             assert cpp_json["vacuity_checked"] is expect_vac and cpp_json["vacuous_actions"] == [], cpp_json
         rc_cp_mutants = [
             (
-                "rc_cp_burst_livelock_ignores_new_since_cc",
-                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
-                "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
+                "rc_cp_push_normal_misses_trigger",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
             ),
             (
-                "rc_cp_fiber_swap_clears_progress",
-                "    let savedNew = s.newSinceCc;\n    let savedWait = s.nextWait;",
-                "    let savedNew = 0;\n    let savedWait = 0;",
+                "rc_cp_push_normal_over_triggers",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+                "    let post =\n        if (false) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+            ),
+            (
+                "rc_cp_buffered_touch_misses_drain",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+            ),
+            (
+                "rc_cp_buffered_touch_triggers_on_live",
+                "    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(\n        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+                "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
             ),
             (
                 "rc_cp_reconfig_clears_progress",
                 "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
-                "    let (outNew, outWait) = (0, 0);",
+                "    let (outNew, outWait) = (0, newTh);",
+            ),
+            (
+                "rc_cp_reconfig_enters_drain_mode",
+                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+                "    let (outNew, outWait) = (s.newSinceCc, 0);",
             ),
             (
                 "rc_cp_take_exceeds_budget",
@@ -2143,9 +2173,9 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "    let newNextWait = s.baseThreshold;",
             ),
             (
-                "rc_cp_retrigger_after_pass",
-                "    let trigImmediatelyAfter = rcCycleShouldAutoTrigger(\n        rem, 0, s.baseThreshold, newNextWait, false, false, 0\n    );",
-                "    let trigImmediatelyAfter = rcCycleShouldAutoTrigger(\n        rem, s.newSinceCc, s.baseThreshold, newNextWait, false, false, 0\n    );",
+                "rc_cp_drain_mode_fails_to_set_zero",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);",
+                "    let newNextWait = if (workAcc > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc) else 1;",
             ),
             (
                 "rc_cp_trigger_while_drop_blocked",

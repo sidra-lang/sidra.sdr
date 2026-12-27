@@ -346,21 +346,12 @@ pub verified def rcCycleIncNewSinceCc(curNew: Int): Int
         && (curNew == 1048576 ==> r == 1048576)
 = if (curNew >= 1048576) 1048576 else curNew + 1
 
-// Effective minimum number of brand-new `purple_buf` insertions required before
-// the next automatic ST cycle collection (`nextWait == 0` uses `baseThreshold`).
-pub verified def rcCycleEffectiveWait(baseThreshold: Int, nextWait: Int): Int
-    requires baseThreshold >= 1 && baseThreshold <= 1048576
-    requires nextWait >= 0 && nextWait <= 1048576
-    ensures r -> r >= 1 && r <= 1048576
-        && (nextWait == 0 ==> r == baseThreshold)
-        && (nextWait > 0 ==> r == nextWait)
-= if (nextWait <= 0) baseThreshold else nextWait
-
-// Automatic ST cycle-collection trigger gate (`rcPossibleRootImpl`):
+// Automatic ST cycle-collection trigger gate on a newly pushed root (`rcPossibleRootImpl`):
 // Strictly prevents re-entrancy (`cycleCollecting`), deferred-drop interference
 // (`dropDraining || dropQLen > 0`), under-threshold scans (`purpleLen < baseThreshold`),
-// AND burst / hot-set livelock (`newSinceCc < effWait`, requiring at least `effWait >= 1`
-// brand-new unbuffered `purple_buf` pushes since the previous collection pass).
+// AND live-graph / burst livelock (`nextWait > 0 && newSinceCc < nextWait`).
+// When `nextWait == 0` (Zero-Live-Work Drain Mode or initial fresh threshold crossing),
+// any unblocked push with `purpleLen >= baseThreshold` triggers one `<= budget` FIFO pass.
 pub verified def rcCycleShouldAutoTrigger(
     purpleLen: Int,
     newSinceCc: Int,
@@ -376,16 +367,47 @@ pub verified def rcCycleShouldAutoTrigger(
     ensures r ->
         ((cycleCollecting || dropDraining || dropQLen > 0) ==> !r)
         && (purpleLen < baseThreshold ==> !r)
-        && (newSinceCc < rcCycleEffectiveWait(baseThreshold, nextWait) ==> !r)
-        && (newSinceCc == 0 ==> !r)
-        && ((!cycleCollecting && !dropDraining && dropQLen == 0
+        && ((nextWait > 0 && newSinceCc < nextWait) ==> !r)
+        && ((nextWait > 0 && newSinceCc == 0) ==> !r)
+        && (r <==> (!cycleCollecting && !dropDraining && dropQLen == 0
              && purpleLen >= baseThreshold
-             && newSinceCc >= rcCycleEffectiveWait(baseThreshold, nextWait)) ==> r)
+             && (nextWait == 0 || newSinceCc >= nextWait)))
 = !cycleCollecting
     && !dropDraining
     && dropQLen == 0
     && purpleLen >= baseThreshold
-    && newSinceCc >= rcCycleEffectiveWait(baseThreshold, nextWait)
+    && (nextWait == 0 || newSinceCc >= nextWait)
+
+// Automatic ST cycle-collection trigger gate on an already-buffered root touch (`rcPossibleRootImpl`):
+//   - Live-graph cooldown or steady state (`nextWait > 0`): STRICTLY NEVER triggers (`!r`),
+//     guaranteeing zero repeated scans on hot live graphs and zero burst livelock.
+//   - Zero-Live-Work Drain Mode (`nextWait == 0`, entered ONLY when a pure dead-cycle pass
+//     left `curLen >= baseThreshold` with `scanBlackSteps == 0`): triggers one strict `<= budget`
+//     FIFO pass whenever unblocked (`!cycleCollecting && !dropDraining && dropQLen == 0`),
+//     guaranteeing strict backlog contraction on mixed live+dead workloads even when `budget == 1`.
+pub verified def rcCycleShouldTriggerOnBufferedTouch(
+    curLen: Int,
+    baseThreshold: Int,
+    nextWait: Int,
+    cycleCollecting: Bool,
+    dropDraining: Bool,
+    dropQLen: Int
+): Bool
+    requires curLen >= 0 && dropQLen >= 0
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    ensures r ->
+        ((cycleCollecting || dropDraining || dropQLen > 0) ==> !r)
+        && (curLen < baseThreshold ==> !r)
+        && (nextWait > 0 ==> !r)
+        && (r <==> (!cycleCollecting && !dropDraining && dropQLen == 0
+             && curLen >= baseThreshold
+             && nextWait == 0))
+= !cycleCollecting
+    && !dropDraining
+    && dropQLen == 0
+    && curLen >= baseThreshold
+    && nextWait == 0
 
 // Single-source-of-truth new-push transition (`rcPossibleRootImpl` + `verify/rc_cycle_pacing_protocol.sdr`):
 // Atomically accounts for one newly buffered root (`purpleLen + 1`, saturated `newSince + 1`)
@@ -408,12 +430,14 @@ pub verified def rcCycleOnNewPushStep(
         (nextLen, nextNew, shouldTrig) ->
             nextLen == purpleLenBefore + 1
             && nextNew == rcCycleIncNewSinceCc(newSinceBefore)
-            && nextNew >= newSinceBefore && nextNew <= 1048576
+            && nextNew >= newSinceBefore && nextNew >= 1 && nextNew <= 1048576
             && (shouldTrig <==> rcCycleShouldAutoTrigger(
                     nextLen, nextNew, baseThreshold, nextWait,
                     cycleCollecting, dropDraining, dropQLen))
             && ((cycleCollecting || dropDraining || dropQLen > 0) ==> !shouldTrig)
             && (nextLen < baseThreshold ==> !shouldTrig)
+            && ((!cycleCollecting && !dropDraining && dropQLen == 0
+                 && nextLen >= baseThreshold && nextWait == 0) ==> shouldTrig)
     }
 = {
     let nextLen = purpleLenBefore + 1;
@@ -428,9 +452,9 @@ pub verified def rcCycleOnNewPushStep(
 // Configuration update transition (`rt_rc_set_cycle_threshold` / `rt_rc_set_cycle_budget`):
 //   1. Strictly preserves accumulated `curNewSinceCc` (NEVER discards push progress!).
 //   2. Strictly idempotent when `(newThresh == oldThresh && newBudget == oldBudget)`
-//      (preserves BOTH `curNewSinceCc` and adaptive `curNextWait` untouched!).
-//   3. When threshold or budget actually changes, resets `nextWait` to `0` so the new
-//      tuning takes effect immediately without stalling accumulated pushes.
+//      (preserves BOTH `curNewSinceCc` and `curNextWait` — whether in Drain Mode `0` or live cooldown!).
+//   3. When threshold or budget actually changes, sets `nextWait` to `newThresh >= 1` so the new
+//      tuning takes effect cleanly without falsely entering Zero-Live-Work Drain Mode (`0`).
 pub verified def rcCycleReconfigStep(
     oldThresh: Int,
     oldBudget: Int,
@@ -450,10 +474,10 @@ pub verified def rcCycleReconfigStep(
             outNew == curNewSinceCc
             && outWait >= 0 && outWait <= 1048576
             && ((newThresh == oldThresh && newBudget == oldBudget) ==> outWait == curNextWait)
-            && ((newThresh != oldThresh || newBudget != oldBudget) ==> outWait == 0)
+            && ((newThresh != oldThresh || newBudget != oldBudget) ==> (outWait == newThresh && outWait >= 1))
     }
 = if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)
-  else (curNewSinceCc, 0)
+  else (curNewSinceCc, newThresh)
 
 // Exact FIFO head-batch size popped by `rcCollectCyclesLocal`:
 //   - Explicit `fullCollect` (`sys.rc.collectCycles()`, thread detach, fiber exit):
@@ -490,16 +514,17 @@ pub verified def rcCycleFifoShiftSrcIdx(dstPos: Int, curLen: Int, takeN: Int): I
     ensures r -> r >= takeN && r < curLen && r > dstPos && r == dstPos + takeN
 = dstPos + takeN
 
-// Adaptive 2x live-work pacing law computed after each `rcCollectCyclesLocal` pass
-// from `scanBlackSteps` (`ScanBlack` pops; strictly `0` on pure dead cycles, proportional
-// to surviving live-graph edges `|E_live|` on live cyclic graphs):
-//   - Surviving live graph: saturating `2 * scanBlackSteps` lower bound up to
-//     `maxAdapt = max(baseThreshold, 262144)`, eliminating O(N^2) live-graph thrashing.
-//   - Dead-cycle backlog (`scanBlackSteps == 0 && curLenAfter >= baseThreshold`):
-//     strictly `< budget` when `budget >= 2` (`<= budget / 2`, guaranteeing net drain
-//     `takeN - nextWait >= 1` per unblocked wave!) and `1` when `budget == 1`, never `> baseThreshold`.
-//   - Dead-cycle steady state (`scanBlackSteps == 0 && curLenAfter < baseThreshold`):
-//     `min(budget, baseThreshold)` matching FIFO incremental budget stepping.
+// Two-mode adaptive pacing law computed after each `rcCollectCyclesLocal` pass from
+// `scanBlackSteps` (`ScanBlack` pops; `0` on pure dead cycles, proportional to surviving
+// live-graph edges `|E_live|` on live cyclic graphs):
+//   1. Live-Graph Cooldown (`scanBlackSteps > 0`): returns `clamp(max(baseThreshold, 2 * scanBlackSteps), maxAdapt)`
+//      where `maxAdapt = max(baseThreshold, 262144)`. Strictly `>= baseThreshold >= 1`,
+//      immediately exiting Drain Mode and eliminating O(N^2) live-graph thrashing.
+//   2. Zero-Live-Work Drain Mode (`scanBlackSteps == 0 && curLenAfter >= baseThreshold`):
+//      returns `0`, enabling strict `<= budget` backlog contraction on both new pushes and
+//      buffered touches (even when `budget == 1` under mixed live+dead workloads).
+//   3. Pure Dead-Cycle Steady State (`scanBlackSteps == 0 && curLenAfter < baseThreshold`):
+//      returns `min(budget, baseThreshold) >= 1`, exiting Drain Mode into incremental stepping.
 pub verified def rcCycleNextWait(
     baseThreshold: Int,
     budget: Int,
@@ -510,33 +535,28 @@ pub verified def rcCycleNextWait(
     requires budget >= 1 && budget <= 1048576
     requires curLenAfter >= 0
     requires scanBlackSteps >= 0 && scanBlackSteps <= 1048576
-    ensures r -> r >= 1 && r <= 1048576
+    ensures r -> r >= 0 && r <= 1048576
         && (r <= (if (baseThreshold > 262144) baseThreshold else 262144))
-        && ((scanBlackSteps * 2 <= (if (baseThreshold > 262144) baseThreshold else 262144))
-            ==> r >= scanBlackSteps * 2)
-        && ((scanBlackSteps * 2 >= (if (baseThreshold > 262144) baseThreshold else 262144))
-            ==> r == (if (baseThreshold > 262144) baseThreshold else 262144))
+        && ((scanBlackSteps == 0 && curLenAfter >= baseThreshold) <==> r == 0)
         && ((scanBlackSteps == 0 && curLenAfter < baseThreshold)
             ==> r == (if (budget < baseThreshold) budget else baseThreshold))
-        && ((scanBlackSteps == 0 && curLenAfter >= baseThreshold)
-            ==> r <= baseThreshold)
-        && ((scanBlackSteps == 0 && curLenAfter >= baseThreshold && budget >= 2)
-            ==> (r <= budget / 2 && r < budget))
-        && ((scanBlackSteps == 0 && curLenAfter >= baseThreshold && budget == 1)
-            ==> r == 1)
+        && (scanBlackSteps > 0 ==> (r >= baseThreshold && r >= 1))
+        && ((scanBlackSteps > 0 && scanBlackSteps * 2 <= (if (baseThreshold > 262144) baseThreshold else 262144))
+            ==> r >= scanBlackSteps * 2)
+        && ((scanBlackSteps > 0 && scanBlackSteps * 2 >= (if (baseThreshold > 262144) baseThreshold else 262144))
+            ==> r == (if (baseThreshold > 262144) baseThreshold else 262144))
 = {
     let maxAdapt = if (baseThreshold > 262144) baseThreshold else 262144;
-    let liveTarget =
-        if (scanBlackSteps >= maxAdapt / 2) maxAdapt
-        else scanBlackSteps * 2;
-    let minStep =
-        if (curLenAfter >= baseThreshold) {
-            let halfB = if (budget >= 2) budget / 2 else 1;
-            if (halfB < baseThreshold) halfB else baseThreshold
-        } else {
-            if (budget < baseThreshold) budget else baseThreshold
-        };
-    if (liveTarget > minStep) liveTarget else minStep
+    if (scanBlackSteps > 0) {
+        let liveTarget =
+            if (scanBlackSteps * 2 >= maxAdapt) maxAdapt
+            else scanBlackSteps * 2;
+        if (liveTarget > baseThreshold) liveTarget else baseThreshold
+    } else if (curLenAfter >= baseThreshold) {
+        0
+    } else {
+        if (budget < baseThreshold) budget else baseThreshold
+    }
 }
 
 // Saturating live-work step accumulator (`ScanBlack` pops), bounded to `[0, 1048576]`.
