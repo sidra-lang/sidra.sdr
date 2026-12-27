@@ -1,0 +1,305 @@
+// Unbounded inductive protocol proof for Joint Allocation-State Scope Demotion
+// (`src/core/rc/scope_demote.sdr` & `src/core/rc/kernel.sdr`):
+//   sidra verify --protocol --induction --src-root . verify/rc_scope_demote_protocol.sdr
+//
+// Directly executes the production pure kernels in `src/core/rc/kernel.sdr`
+// (`rcScopeChildDepths`, `rcStackClosureEscapesCaptureScope`, `rcCaptureEffectiveRc`,
+// `rcSharedClosureReclassify`, `rcStackDemoteEdgeAction`, `rcFnHasStackAfterDemote`,
+// `rcCallResultPropagatesBorrowDeps`, `rcStackClsClosureBindingIsRc`) over arbitrary
+// nested lexical depths (`curDepth >= retDepth`) and proves unboundedly:
+//   1. Branch/match/join depth isolation (P2-1 & P1-2): `SckIfBranch`, `SckMatchBody`,
+//      and `SckJoinEntry` all strictly deepen `curDepth` (`childDepth > curDepth`), and a
+//      `TmJoin` entry-body closure jumping to `joinTarget` is ALWAYS demoted.
+//   2. Joint fixpoint shared-user reclassification (R2 P1-1): when branch A demotes a
+//      shared pure-scalar stack closure `inner` (initially `baseRc = false`) to heap,
+//      sibling branch B's stack closure `clsB` capturing `inner` at `innerDepth > clsBMinOut`
+//      MUST be reclassified via `rcSharedClosureReclassify` and demoted before convergence.
+//   3. Branch-result origin propagation through `TmMatch` (R2 P1-2): a demoted closure
+//      capturing a match pattern binding `patA` whose scrutinee origin is stack ADT `adtB`
+//      traverses `clsA -> patA -> adtB` via `rcStackDemoteEdgeAction` so `adtB` is removed
+//      from `escFnStackVars` before convergence.
+//   4. Metadata synchronization (P2-1): `escFnHasStack` stays strictly synchronized with
+//      `remainingStackVars > 0` across every demotion step.
+
+use src.core.rc.kernel.{
+    RcStOnly, RcNone,
+    SckIfBranch, SckMatchBody, SckJoinEntry, SckJumpArg,
+    rcScopeChildDepths,
+    rcStackClosureEscapesCaptureScope,
+    rcCaptureEffectiveRc,
+    rcSharedClosureReclassify,
+    rcStackDemoteEdgeAction,
+    rcFnHasStackAfterDemote,
+    rcCallResultPropagatesBorrowDeps,
+    rcStackClsClosureBindingIsRc
+}
+
+data ScopeDemoteProtoState {
+    // Active lexical scope depth (unboundedly nested, NOT pinned to (0, 0))
+    curDepth: Int,
+    retDepth: Int,
+    // Depth of shared `inner` closure (`> retDepth` once created in inner branch)
+    innerDepth: Int,
+    // Four stack-allocated bindings in the function:
+    //   `clsA` (branch A), `clsB` (branch B), `inner` (shared scalar stack cls), `adtB` (stack ADT via match patA)
+    clsAStack: Bool,
+    clsBStack: Bool,
+    innerStack: Bool,
+    adtBStack: Bool,
+    // Non-stack intermediate pattern variable `patA` (`clsA -> patA -> adtB`)
+    patAVisited: Bool,
+    // Active phase flags
+    joinEntryDemotedOk: Bool,
+    branchDepthOk: Bool,
+    clsAQueued: Bool,
+    patAQueued: Bool,
+    // Exact stack-var count and `escFnHasStack` metadata flag
+    remainingStackVars: Int,
+    fnHasStackFlag: Bool,
+    converged: Bool,
+}
+
+def protocolInit(): ScopeDemoteProtoState = ScopeDemoteProtoState {
+    curDepth: 0,
+    retDepth: 0,
+    innerDepth: 1,
+    clsAStack: true,
+    clsBStack: true,
+    innerStack: true,
+    adtBStack: true,
+    patAVisited: false,
+    joinEntryDemotedOk: true,
+    branchDepthOk: true,
+    clsAQueued: false,
+    patAQueued: false,
+    remainingStackVars: 4,
+    fnHasStackFlag: true,
+    converged: false,
+}
+
+// 1. Nest arbitrarily deep through `SckIfBranch` / `SckMatchBody` before demotion starts,
+//    verifying `childDepth > curDepth` even when `curDepth > retDepth` (P2-1).
+def protocolStep_nestBranchScope(s: ScopeDemoteProtoState, useMatch: Bool): ScopeDemoteProtoState
+    requires !s.converged && s.clsAStack && s.clsBStack && s.innerStack && s.adtBStack
+    requires s.curDepth >= 0 && s.curDepth < 500 && s.retDepth >= 0 && s.retDepth <= s.curDepth
+= {
+    let kind = if (useMatch) SckMatchBody else SckIfBranch;
+    let (nextD, nextR) = rcScopeChildDepths(kind, s.curDepth, s.retDepth, s.curDepth);
+    ScopeDemoteProtoState {
+        curDepth: nextD,
+        retDepth: nextR,
+        innerDepth: nextD,
+        clsAStack: s.clsAStack,
+        clsBStack: s.clsBStack,
+        innerStack: s.innerStack,
+        adtBStack: s.adtBStack,
+        patAVisited: s.patAVisited,
+        joinEntryDemotedOk: s.joinEntryDemotedOk,
+        branchDepthOk: s.branchDepthOk && nextD > s.curDepth && nextR == s.retDepth,
+        clsAQueued: false,
+        patAQueued: false,
+        remainingStackVars: s.remainingStackVars,
+        fnHasStackFlag: s.fnHasStackFlag,
+        converged: false,
+    }
+}
+
+// 2. `TmJoin(js, eb)`: verify `SckJoinEntry` strictly deepens `curDepth` and `SckJumpArg`
+//    targets `curDepth`, so an `eb`-local closure jumping out is ALWAYS demoted (P1-2).
+def protocolStep_joinEntryJumpCheck(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && s.curDepth >= 0 && s.curDepth < 500
+    requires s.retDepth >= 0 && s.retDepth <= s.curDepth
+= {
+    let joinTarget = s.curDepth;
+    let (ebDepth, ebRet) = rcScopeChildDepths(SckJoinEntry, s.curDepth, s.retDepth, joinTarget);
+    let (_, jumpRet) = rcScopeChildDepths(SckJumpArg, ebDepth, ebRet, joinTarget);
+    let ebDemoted = rcStackClosureEscapesCaptureScope(true, true, ebDepth, jumpRet);
+    let callOk = rcCallResultPropagatesBorrowDeps(false, RcStOnly)
+        && !rcCallResultPropagatesBorrowDeps(false, RcNone);
+    let scalarOk = !rcStackClsClosureBindingIsRc(true, false)
+        && rcStackClsClosureBindingIsRc(false, false);
+    ScopeDemoteProtoState {
+        curDepth: s.curDepth,
+        retDepth: s.retDepth,
+        innerDepth: s.innerDepth,
+        clsAStack: s.clsAStack,
+        clsBStack: s.clsBStack,
+        innerStack: s.innerStack,
+        adtBStack: s.adtBStack,
+        patAVisited: s.patAVisited,
+        joinEntryDemotedOk: s.joinEntryDemotedOk && ebDemoted && callOk && scalarOk,
+        branchDepthOk: s.branchDepthOk,
+        clsAQueued: s.clsAQueued,
+        patAQueued: s.patAQueued,
+        remainingStackVars: s.remainingStackVars,
+        fnHasStackFlag: s.fnHasStackFlag,
+        converged: false,
+    }
+}
+
+// 3. Round 1 seed: branch A's closure `clsA` captures a branch-local RC string at `brDepth > retDepth`
+//    and flows to `retDepth`; `rcSharedClosureReclassify` promotes `clsA` to heap and queues it.
+def protocolStep_seedDemoteClsA(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && s.clsAStack && s.innerStack && s.clsBStack && s.adtBStack
+    requires s.curDepth >= 0 && s.curDepth < 500 && s.retDepth >= 0 && s.retDepth <= s.curDepth
+= {
+    let (brDepth, brRet) = rcScopeChildDepths(SckIfBranch, s.curDepth, s.retDepth, s.curDepth);
+    let demA = rcSharedClosureReclassify(s.clsAStack, !s.clsAStack, true, false, brDepth, brRet);
+    let nextRem = if (demA) s.remainingStackVars - 1 else s.remainingStackVars;
+    ScopeDemoteProtoState {
+        curDepth: s.curDepth,
+        retDepth: s.retDepth,
+        innerDepth: if (s.curDepth > s.retDepth) s.curDepth else brDepth,
+        clsAStack: !demA,
+        clsBStack: s.clsBStack,
+        innerStack: s.innerStack,
+        adtBStack: s.adtBStack,
+        patAVisited: false,
+        joinEntryDemotedOk: s.joinEntryDemotedOk,
+        branchDepthOk: s.branchDepthOk && brDepth > s.curDepth,
+        clsAQueued: demA,
+        patAQueued: false,
+        remainingStackVars: nextRem,
+        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),
+        converged: false,
+    }
+}
+
+// 4. Forward BFS step from `clsA`: traverse `clsA -> inner` (stack cls) and `clsA -> patA`
+//    (non-stack match pattern variable), demoting `inner` to heap and queueing `patA`.
+def protocolStep_forwardFromClsA(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && s.clsAQueued && !s.clsAStack && s.innerStack && !s.patAVisited
+= {
+    let (_, remInner) = rcStackDemoteEdgeAction(true, !s.innerStack, s.innerStack);
+    let (enqPat, remPat) = rcStackDemoteEdgeAction(true, s.patAVisited, false);
+    let nextRem = if (remInner) s.remainingStackVars - 1 else s.remainingStackVars;
+    ScopeDemoteProtoState {
+        curDepth: s.curDepth,
+        retDepth: s.retDepth,
+        innerDepth: s.innerDepth,
+        clsAStack: s.clsAStack,
+        clsBStack: s.clsBStack,
+        innerStack: if (remInner) false else s.innerStack,
+        adtBStack: s.adtBStack,
+        patAVisited: enqPat,
+        joinEntryDemotedOk: s.joinEntryDemotedOk && !remPat,
+        branchDepthOk: s.branchDepthOk,
+        clsAQueued: false,
+        patAQueued: enqPat,
+        remainingStackVars: nextRem,
+        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),
+        converged: false,
+    }
+}
+
+// 5. Forward BFS step from `patA` (R2 P1-2): traverse `patA -> adtB` (branch-result origin
+//    preserved across `TmIf` -> `TmMatch`), removing `adtB` from `escFnStackVars`.
+def protocolStep_forwardPatAToAdtB(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && s.patAQueued && s.patAVisited && s.adtBStack
+= {
+    let (_, remAdt) = rcStackDemoteEdgeAction(s.patAVisited, !s.adtBStack, s.adtBStack);
+    let nextRem = if (remAdt) s.remainingStackVars - 1 else s.remainingStackVars;
+    ScopeDemoteProtoState {
+        curDepth: s.curDepth,
+        retDepth: s.retDepth,
+        innerDepth: s.innerDepth,
+        clsAStack: s.clsAStack,
+        clsBStack: s.clsBStack,
+        innerStack: s.innerStack,
+        adtBStack: if (remAdt) false else s.adtBStack,
+        patAVisited: s.patAVisited,
+        joinEntryDemotedOk: s.joinEntryDemotedOk,
+        branchDepthOk: s.branchDepthOk,
+        clsAQueued: s.clsAQueued,
+        patAQueued: false,
+        remainingStackVars: nextRem,
+        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),
+        converged: false,
+    }
+}
+
+// 6. Reverse shared-user reclassification step (R2 P1-1): once `inner` has been promoted to
+//    heap (`!s.innerStack`), re-evaluate sibling stack closure `clsB` (capturing `inner` with
+//    `capBaseRc = false`, `capDemotedToHeap = !s.innerStack`, depth = `s.innerDepth`, minOut = `s.retDepth`).
+def protocolStep_reclassifySharedClsB(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && !s.innerStack && s.clsBStack
+= {
+    let innerNowHeap = !s.innerStack;
+    let demB = rcSharedClosureReclassify(
+        s.clsBStack, !s.clsBStack, false, innerNowHeap, s.innerDepth, s.retDepth
+    );
+    let nextRem = if (demB) s.remainingStackVars - 1 else s.remainingStackVars;
+    ScopeDemoteProtoState {
+        curDepth: s.curDepth,
+        retDepth: s.retDepth,
+        innerDepth: s.innerDepth,
+        clsAStack: s.clsAStack,
+        clsBStack: if (demB) false else s.clsBStack,
+        innerStack: s.innerStack,
+        adtBStack: s.adtBStack,
+        patAVisited: s.patAVisited,
+        joinEntryDemotedOk: s.joinEntryDemotedOk && rcCaptureEffectiveRc(false, innerNowHeap),
+        branchDepthOk: s.branchDepthOk,
+        clsAQueued: s.clsAQueued,
+        patAQueued: s.patAQueued,
+        remainingStackVars: nextRem,
+        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),
+        converged: false,
+    }
+}
+
+// 7. Converge ONLY when both forward worklist AND reverse shared-user reclassification are stable!
+def protocolStep_converge(s: ScopeDemoteProtoState): ScopeDemoteProtoState
+    requires !s.converged && !s.clsAQueued && !s.patAQueued
+    requires !rcSharedClosureReclassify(
+        s.clsBStack, !s.clsBStack, false, !s.innerStack, s.innerDepth, s.retDepth
+    )
+= ScopeDemoteProtoState {
+    curDepth: s.curDepth,
+    retDepth: s.retDepth,
+    innerDepth: s.innerDepth,
+    clsAStack: s.clsAStack,
+    clsBStack: s.clsBStack,
+    innerStack: s.innerStack,
+    adtBStack: s.adtBStack,
+    patAVisited: s.patAVisited,
+    joinEntryDemotedOk: s.joinEntryDemotedOk,
+    branchDepthOk: s.branchDepthOk,
+    clsAQueued: false,
+    patAQueued: false,
+    remainingStackVars: s.remainingStackVars,
+    fnHasStackFlag: s.fnHasStackFlag,
+    converged: true,
+}
+
+def protocolInvariant(s: ScopeDemoteProtoState): Bool =
+    // Depth ordering bounds
+    s.curDepth >= 0 && s.curDepth <= 500
+    && s.retDepth >= 0 && s.retDepth <= s.curDepth
+    && s.innerDepth > s.retDepth
+    // Exact stack-var count accounting
+    && s.remainingStackVars ==
+        (if (s.clsAStack) 1 else 0)
+        + (if (s.clsBStack) 1 else 0)
+        + (if (s.innerStack) 1 else 0)
+        + (if (s.adtBStack) 1 else 0)
+    // P2-1 metadata sync: `escFnHasStack` always matches `remainingStackVars > 0`
+    && (s.fnHasStackFlag <==> (s.remainingStackVars > 0))
+    // Forward worklist frontier consistency
+    && (s.clsAQueued ==> !s.clsAStack)
+    && (s.patAQueued ==> s.patAVisited)
+    && (s.patAVisited ==> !s.clsAStack)
+    && (!s.innerStack ==> !s.clsAStack)
+    && (!s.adtBStack ==> s.patAVisited)
+    && (!s.clsBStack ==> !s.innerStack)
+    && ((!s.clsAStack && !s.patAVisited) ==> s.clsAQueued)
+    && ((s.patAVisited && s.adtBStack) ==> s.patAQueued)
+    && ((!s.clsAStack && s.innerStack) ==> s.clsAQueued)
+    // R2 P1-2: Once converged, demoted `clsA` cannot reach a live stack `inner` or stack `adtB` via `patA`
+    && ((s.converged && !s.clsAStack) ==> (!s.innerStack && !s.adtBStack))
+    // R2 P1-1: Once converged, sibling `clsB` CANNOT remain on the stack while its captured `inner`
+    //          is promoted to heap at `innerDepth > retDepth`!
+    && ((s.converged && !s.innerStack) ==> !s.clsBStack)
+    // Depth isolation & auxiliary soundness flags
+    && s.joinEntryDemotedOk
+    && s.branchDepthOk
