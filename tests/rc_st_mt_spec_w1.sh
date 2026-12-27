@@ -785,21 +785,21 @@ if [ "$OUT_P18" != "56" ]; then
     exit 1
 fi
 
-# 16. P2-1 Parameterized recursive `joinrec` (5 params rotating 3 Strings across multi-hop back-edges + inner loop + closure capture)
+# 16. P2-1 Parameterized recursive `joinrec` (5 params rotating 3 Strings across multi-hop back-edges + non-inlined closure capture)
 cat > "$TMP_DIR/p2_1_param_joinrec.sdr" << 'EOF'
 use sys.rc.{liveBytes, trim}
 use std.str.intToStr
-
-def applyTwice(fnVal: Int -> Int, x: Int): Int = fnVal(x) + fnVal(x + 1)
 
 pub def rotateJoin(k: Int, a: String, b: String, c: String, acc: Int): Int =
     if (k <= 0) acc + strLen(a) + strLen(b) + strLen(c)
     else {
         let localC = cell k;
-        let f = (m: Int) -> strLen(a) + m;
+        let fnSlot = cell ((m: Int) -> strLen(a) + m);
         let j = cell 0;
         while (@j < 2) {
-            localC <- @localC + applyTwice(f, @j);
+            if (@j == 1) fnSlot <- ((m: Int) -> strLen(a) + m + 1);
+            let f = @fnSlot;
+            localC <- @localC + f(@j) + f(@j + 1);
             j <- @j + 1
         };
         let nextAcc = acc + @localC;
@@ -826,16 +826,220 @@ def main(): Void = {
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/p2_1_param_joinrec.core" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p2_1_param_joinrec$EXE_EXT" "$TMP_DIR/p2_1_param_joinrec.sdr"
 OUT_P21=$("$TMP_DIR/p2_1_param_joinrec$EXE_EXT")
-case "$OUT_P21" in
-    *:0) ;;
-    *) echo "FAIL [p2_1_param_joinrec]: expected 0 retained bytes, got $OUT_P21"; exit 1 ;;
-esac
+if [ "$OUT_P21" != "110700:0" ]; then
+    echo "FAIL [p2_1_param_joinrec]: expected 110700:0, got $OUT_P21"
+    exit 1
+fi
 "$PYTHON" - "$TMP_DIR/p2_1_param_joinrec.core" << 'PY'
 import re, sys
 core = open(sys.argv[1], encoding="utf-8").read()
-# Verify Core actually contains a parameterized `joinrec` with 5 params (not empty `()`)
-m = re.search(r'\(joinrec\s+"\.tr_loop_\d+"\s+\(("[^"]+"\s+){4}"[^"]+"\)', core)
-assert m, "expected 5-param joinrec in p2_1_param_joinrec.core"
+# Verify Core actually contains a 5-param `joinrec` AND a non-inlined closure allocation inside `rotateJoin`
+m_fn = re.search(r'\(fun "rotateJoin".*?(?=\n\(fun |\Z)', core, re.S)
+assert m_fn, "missing rotateJoin in p2_1_param_joinrec.core"
+rj = m_fn.group(0)
+m = re.search(r'\(joinrec\s+"\.tr_loop_\d+"\s+\(("[^"]+"\s+){4}"[^"]+"\)', rj)
+assert m, f"expected 5-param joinrec in rotateJoin:\n{rj[:600]}"
+assert "(make_cls " in rj or "(lam " in rj, f"expected non-inlined closure inside rotateJoin:\n{rj[:600]}"
 PY
 
-echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8 + P2-1/P2-2 regressions OK"
+# 17. P1-A Global closure capturing `!Send` `Cell (Bool -> Int)` promoted by global initializer (both default and --single-cgu)
+cat > "$TMP_DIR/p1_a_globalmem.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+def make(n: Int): Int -> Int = {
+    let c = cell ((yes: Bool) -> if (yes) n else 0);
+    (x: Int) -> {
+        c <- ((yes: Bool) -> if (yes) x else 0);
+        (@c)(true)
+    }
+}
+def g: Int -> Int = make(8)
+def main(): Void = {
+    let n = mvarTake(mvarNew(5));
+    trim();
+    let b = liveBytes();
+    let r = g(n);
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(r) + ":" + intToStr(e - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_a_globalmem$EXE_EXT" "$TMP_DIR/p1_a_globalmem.sdr"
+OUT_P1A=$("$TMP_DIR/p1_a_globalmem$EXE_EXT")
+if [ "$OUT_P1A" != "5:0" ]; then
+    echo "FAIL [p1_a_globalmem default]: expected 5:0, got $OUT_P1A"
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --single-cgu --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_a_globalmem_sc$EXE_EXT" "$TMP_DIR/p1_a_globalmem.sdr"
+OUT_P1A_SC=$("$TMP_DIR/p1_a_globalmem_sc$EXE_EXT")
+if [ "$OUT_P1A_SC" != "5:0" ]; then
+    echo "FAIL [p1_a_globalmem single-cgu]: expected 5:0, got $OUT_P1A_SC"
+    exit 1
+fi
+# Same scenario WITH a `pub extern` (forces `mtReachOpt = None`, exercising `rcTypeMayBePublishedWithoutReachMap` + `programHasMtGlobal`)
+cat > "$TMP_DIR/p1_a_globalmem_exp.sdr" << 'EOF'
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+pub extern "p1_a_keep_export" def keepExport(x: Int): Int = x + 1
+def make(n: Int): Int -> Int = {
+    let c = cell ((yes: Bool) -> if (yes) n else 0);
+    (x: Int) -> {
+        c <- ((yes: Bool) -> if (yes) x else 0);
+        (@c)(true)
+    }
+}
+def g: Int -> Int = make(8)
+def main(): Void = {
+    let n = keepExport(4);
+    trim();
+    let b = liveBytes();
+    let r = g(n);
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(r) + ":" + intToStr(e - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_a_globalmem_exp$EXE_EXT" "$TMP_DIR/p1_a_globalmem_exp.sdr"
+OUT_P1A_EXP=$("$TMP_DIR/p1_a_globalmem_exp$EXE_EXT")
+if [ "$OUT_P1A_EXP" != "5:0" ]; then
+    echo "FAIL [p1_a_globalmem_exp]: expected 5:0, got $OUT_P1A_EXP"
+    exit 1
+fi
+
+# 18. P1-B Cross-CGU pre-cache invalidates when an external C link is renamed to `__sdr_rc_drop_mt_nq` (`reserve`)
+P1B_PROJ="$TMP_DIR/p1_b_reserve"
+mkdir -p "$P1B_PROJ/src"
+cat > "$P1B_PROJ/sidra.toml" << 'EOF'
+name = "trees"
+version = "0.1.0"
+entry = "src/main.sdr"
+[target.native]
+c_sources = ["src/meter.c"]
+EOF
+cat > "$P1B_PROJ/src/left.sdr" << 'EOF'
+data Node { End, Link(Int, Node) }
+def total(t: Node): Int = match t {
+    End -> 0,
+    Link(x, rest) -> x + total(rest),
+}
+pub def left(n: Int): Int = {
+    let t = Link(n, Link(n + 1, Link(n + 2, End)));
+    total(t) + match t { End -> 0, Link(_, rest) -> total(rest) }
+}
+EOF
+cat > "$P1B_PROJ/src/right.sdr" << 'EOF'
+data Node { End, Link(Node, Int, String) }
+def total(t: Node): Int = match t {
+    End -> 0,
+    Link(rest, x, s) -> x + strLen(s) + total(rest),
+}
+pub def right(n: Int): Int = {
+    let t = Link(Link(Link(End, n, "ab"), n + 1, "c"), n + 2, "de");
+    total(t) + match t { End -> 0, Link(_, x, s) -> x + strLen(s) }
+}
+EOF
+for J in 1 4; do
+    rm -rf "$P1B_PROJ/.sidra-cache" "$P1B_PROJ/out_a$EXE_EXT" "$P1B_PROJ/out_b_hot$EXE_EXT" "$P1B_PROJ/out_b_cold$EXE_EXT"
+    cat > "$P1B_PROJ/src/meter.c" << 'EOF'
+#include <stdint.h>
+static int64_t count;
+void meter_note(const char *value) { (void)value; count++; }
+int64_t meter_get(void) { return count; }
+EOF
+    cat > "$P1B_PROJ/src/main.sdr" << 'EOF'
+use left.left
+use right.right
+use std.str.intToStr
+pub extern "exported" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))
+extern "meter_note" def note(s: String): Void
+extern "meter_get" def count(): Int
+def main(): Void = { note("test"); let x = exported(4); let y = count(); printLn(intToStr(x) + ":" + intToStr(y)) }
+pub extern "tree_keep0" def keep0(x: Int): Int = x + 0
+pub extern "tree_keep1" def keep1(x: Int): Int = x + 1
+pub extern "tree_keep2" def keep2(x: Int): Int = x + 2
+pub extern "tree_keep3" def keep3(x: Int): Int = x + 3
+pub extern "tree_keep4" def keep4(x: Int): Int = x + 4
+pub extern "tree_keep5" def keep5(x: Int): Int = x + 5
+pub extern "tree_keep6" def keep6(x: Int): Int = x + 6
+pub extern "tree_keep7" def keep7(x: Int): Int = x + 7
+pub extern "tree_keep8" def keep8(x: Int): Int = x + 8
+pub extern "tree_keep9" def keep9(x: Int): Int = x + 9
+pub extern "tree_keep10" def keep10(x: Int): Int = x + 10
+pub extern "tree_keep11" def keep11(x: Int): Int = x + 11
+pub extern "tree_keep12" def keep12(x: Int): Int = x + 12
+pub extern "tree_keep13" def keep13(x: Int): Int = x + 13
+pub extern "tree_keep14" def keep14(x: Int): Int = x + 14
+pub extern "tree_keep15" def keep15(x: Int): Int = x + 15
+pub extern "tree_keep16" def keep16(x: Int): Int = x + 16
+EOF
+    (cd "$P1B_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P1B_PROJ/out_a$EXE_EXT")
+    OUT_RA=$("$P1B_PROJ/out_a$EXE_EXT")
+    cat > "$P1B_PROJ/src/meter.c" << 'EOF'
+#include <stdint.h>
+static int64_t count;
+void __sdr_rc_drop_mt_nq(const char *value) { (void)value; count++; }
+int64_t meter_get(void) { return count; }
+EOF
+    cat > "$P1B_PROJ/src/main.sdr" << 'EOF'
+use left.left
+use right.right
+use std.str.intToStr
+pub extern "exported" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))
+extern "__sdr_rc_drop_mt_nq" def note(s: String): Void
+extern "meter_get" def count(): Int
+def main(): Void = { note("test"); let x = exported(4); let y = count(); printLn(intToStr(x) + ":" + intToStr(y)) }
+pub extern "tree_keep0" def keep0(x: Int): Int = x + 0
+pub extern "tree_keep1" def keep1(x: Int): Int = x + 1
+pub extern "tree_keep2" def keep2(x: Int): Int = x + 2
+pub extern "tree_keep3" def keep3(x: Int): Int = x + 3
+pub extern "tree_keep4" def keep4(x: Int): Int = x + 4
+pub extern "tree_keep5" def keep5(x: Int): Int = x + 5
+pub extern "tree_keep6" def keep6(x: Int): Int = x + 6
+pub extern "tree_keep7" def keep7(x: Int): Int = x + 7
+pub extern "tree_keep8" def keep8(x: Int): Int = x + 8
+pub extern "tree_keep9" def keep9(x: Int): Int = x + 9
+pub extern "tree_keep10" def keep10(x: Int): Int = x + 10
+pub extern "tree_keep11" def keep11(x: Int): Int = x + 11
+pub extern "tree_keep12" def keep12(x: Int): Int = x + 12
+pub extern "tree_keep13" def keep13(x: Int): Int = x + 13
+pub extern "tree_keep14" def keep14(x: Int): Int = x + 14
+pub extern "tree_keep15" def keep15(x: Int): Int = x + 15
+pub extern "tree_keep16" def keep16(x: Int): Int = x + 16
+EOF
+    (cd "$P1B_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P1B_PROJ/out_b_hot$EXE_EXT")
+    (cd "$P1B_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$P1B_PROJ/out_b_cold$EXE_EXT")
+    OUT_RBH=$("$P1B_PROJ/out_b_hot$EXE_EXT")
+    OUT_RBC=$("$P1B_PROJ/out_b_cold$EXE_EXT")
+    if [ "$OUT_RA" != "56:1" ] || [ "$OUT_RBH" != "56:1" ] || [ "$OUT_RBC" != "56:1" ]; then
+        echo "FAIL [p1_b_reserve jobs=$J]: expected 56:1 for A/B_hot/B_cold, got A=$OUT_RA BH=$OUT_RBH BC=$OUT_RBC"
+        exit 1
+    fi
+done
+
+# 19. P1-C Synthetic actor init runner avoids collision with `pub extern "__sdr_actor_init_runner__Int"`
+cat > "$TMP_DIR/p1_c_runner.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{actorSpawn, actorAsk, actorStop}
+pub extern "__sdr_actor_init_runner__Int" def probe(x: Int): Int = x + 1
+def main(): Void = {
+    let a = actorSpawn(() -> 8);
+    let n = actorAsk(a, x -> x + 2);
+    actorStop(a);
+    printLn(intToStr(probe(n)))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --single-cgu --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_c_runner_sc$EXE_EXT" "$TMP_DIR/p1_c_runner.sdr"
+OUT_P1C_SC=$("$TMP_DIR/p1_c_runner_sc$EXE_EXT")
+if [ "$OUT_P1C_SC" != "11" ]; then
+    echo "FAIL [p1_c_runner single-cgu]: expected 11, got $OUT_P1C_SC"
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_c_runner$EXE_EXT" "$TMP_DIR/p1_c_runner.sdr"
+OUT_P1C=$("$TMP_DIR/p1_c_runner$EXE_EXT")
+if [ "$OUT_P1C" != "11" ]; then
+    echo "FAIL [p1_c_runner default]: expected 11, got $OUT_P1C"
+    exit 1
+fi
+
+echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D + P2-1/P2-2 regressions OK"

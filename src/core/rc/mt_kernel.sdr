@@ -68,20 +68,18 @@ pub verified def rcPublishRequiresMarkMt(kind: ConcPublishKind): Bool
 //   2. Always-MT runtime handles (`MVar`/`Chan`/`Task`/`Actor`/`CancelHandle`/`AtomicInt`/`$EffCont`)
 //      start at `rc = -1` and MUST NEVER use `RcStOnly`.
 //   3. Programs with zero concurrency boundaries and zero `gcPin` specialize ALL RC types to `RcStOnly`.
-//   4. In concurrent programs without `gcPin`, boxed `!Send` heap objects (`Cell`, `MutArray`,
-//      `ForeignPtr`, boxed `!Send` ADTs) cannot cross any of the 6 publish boundaries, so their
-//      own header `rc` stays strictly non-negative (`[0, INT32_MAX]`) and specializes to `RcStOnly`.
-//   5. In closed-world programs where publish-boundary type reachability proves a boxed heap
-//      type is never reachable from any publish boundary (`!typeMayBePublishedMt`), its header `rc`
-//      likewise remains strictly non-negative and specializes to `RcStOnly`.
-//   6. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
-//      their mode is resolved per-field (`rcModeJoin` / `rcNarrowFieldMode`), so this predicate
-//      returns `false` in concurrent programs to avoid dropping an MT `Send` field through an ST-only helper.
+//   4. In concurrent or `gcPin` programs, a boxed heap type specializes to `RcStOnly` IF AND ONLY IF
+//      closed-world reachability proves it is unreachable from every runtime MT promotion entry
+//      (concurrency publish boundaries, MT-promoted global initializers, and `gcPin`, including all
+//      captured free variables of reachable closures) -> `!typeMayBePublishedMt`.
+//      Whenever `typeMayBePublishedMt == true`, NO type (even `!Send`) may be forced to `RcStOnly`.
+//   5. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
+//      their mode is resolved per-field (`rcModeJoin` / `rcResolveFieldMode`), so this predicate
+//      returns `false` in concurrent programs to avoid downgrading an MT field.
 pub verified def rcShouldSpecializeStOnly(
     needsRc: Bool,
     isConfined: Bool,
     isHeapBox: Bool,
-    isNonSend: Bool,
     hasAlwaysMtHandle: Bool,
     programHasConc: Bool,
     programHasGcPin: Bool,
@@ -89,14 +87,36 @@ pub verified def rcShouldSpecializeStOnly(
 ): Bool
     ensures r ->
         ((!needsRc || isConfined || hasAlwaysMtHandle) ==> !r)
+        && (((programHasConc || programHasGcPin) && typeMayBePublishedMt) ==> !r)
         && ((needsRc && !isConfined && !hasAlwaysMtHandle && !programHasConc && !programHasGcPin) ==> r)
-        && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && isNonSend && !programHasGcPin) ==> r)
         && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && !typeMayBePublishedMt) ==> r)
         && ((r && (programHasConc || programHasGcPin)) ==>
-            (isHeapBox && !hasAlwaysMtHandle && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))
+            (isHeapBox && !hasAlwaysMtHandle && !typeMayBePublishedMt))
 = needsRc && !isConfined && !hasAlwaysMtHandle
     && ((!programHasConc && !programHasGcPin)
-        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))
+        || (isHeapBox && !typeMayBePublishedMt))
+
+// Fallback publish-reachability decision when closed-world `mtReach` map is unavailable
+// (C exports/callbacks, incremental `--dev`, or conservative bailout):
+//   - Any `Send` type (including `TyArr`), any incremental `--dev` partial view, any `gcPin`
+//     program, or any program with a potentially MT-promoted global initializer MUST return
+//     `true` (may be published MT).
+//   - Only an intrinsically `!Send` type (`Cell`/`MutArray`/`ForeignPtr`/ADT containing them)
+//     in a whole-program non-`gcPin` build with zero MT-promoted globals is provably
+//     unreachable from every runtime MT promotion entry (`false`).
+pub verified def rcTypeMayBePublishedWithoutReachMap(
+    isIntrinsicNonSend: Bool,
+    isIncrementalDev: Bool,
+    programHasGcPin: Bool,
+    programHasMtGlobal: Bool
+): Bool
+    ensures r ->
+        (!isIntrinsicNonSend ==> r)
+        && (isIncrementalDev ==> r)
+        && (programHasGcPin ==> r)
+        && (programHasMtGlobal ==> r)
+        && ((isIntrinsicNonSend && !isIncrementalDev && !programHasGcPin && !programHasMtGlobal) ==> !r)
+= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal
 
 // Soundness gate for closed-world publish-boundary MT type narrowing:
 // Omitting `RcBiasedMt` on unreachable `Send` types is sound only when the full program
@@ -114,6 +134,24 @@ pub verified def rcAllowMtReachNarrowing(
         && (hadConservativeBailout ==> !r)
         && ((!isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout) ==> r)
 = !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout
+
+// Closed-world publish-boundary closure expansion rule:
+//   - Unrestricted MT promotion seeds (`sendOnlySeed == false`: `gcPin` and MT-promoted
+//     global initializers) recursively promote the entire captured graph at runtime via
+//     `rc_mark_mt_managed`, so they MUST expand ALL matching closures (including closures
+//     capturing `!Send` free variables).
+//   - `Send`-checked concurrency seeds (`sendOnlySeed == true`: `spawn`/`MVar`/`Chan`/
+//     `Actor` message/`parTabulate`) statically reject closures capturing `!Send` free
+//     variables, so only `!closureCapturesNonSend` closures can flow through them.
+pub verified def rcMtClosureSeedCanExpand(
+    sendOnlySeed: Bool,
+    closureCapturesNonSend: Bool
+): Bool
+    ensures r ->
+        (!sendOnlySeed ==> r)
+        && (!closureCapturesNonSend ==> r)
+        && ((sendOnlySeed && closureCapturesNonSend) ==> !r)
+= !sendOnlySeed || !closureCapturesNonSend
 
 // Semantic cache / dedup / descriptor key reuse gate:
 // Keys that contain an unresolved type variable or hit a depth/node truncation budget
@@ -174,12 +212,13 @@ pub verified def rcMutSlotNeedsMtSync(
 = containerMode == RcBiasedMt || programHasGcPin
 
 // Per-field RC mode resolution during value traversal & boxed ADT cleanup:
-//   - When `isOuterUpperBound == true` (unboxed value aggregates whose outer mode is the
-//     lattice join of their fields), narrowing `outerMode` with `fieldMode` via lattice meet
-//     safely lowers ST fields inside mixed MT aggregates while preserving MT fields.
 //   - When `isOuterUpperBound == false` (independent fields of a boxed ADT shell, e.g. a
 //     stack-allocated `local Big` holding an MT `String`), the outer shell mode is NOT an
 //     upper bound on independent fields, so the field's own `fieldMode` MUST be preserved.
+//   - When `isOuterUpperBound == true` (unboxed value aggregates whose outer mode is the
+//     lattice join of their fields), the result is exact `min(outerMode, fieldMode)`:
+//     never drops RC (`r != RcNone`) when both inputs are non-None, and preserves MT iff
+//     both outer and field require MT.
 pub verified def rcResolveFieldMode(
     isOuterUpperBound: Bool,
     outerMode: RcMode,
@@ -188,8 +227,12 @@ pub verified def rcResolveFieldMode(
     ensures r ->
         (!isOuterUpperBound ==> r == fieldMode)
         && ((isOuterUpperBound && (outerMode == RcNone || fieldMode == RcNone)) ==> r == RcNone)
-        && ((isOuterUpperBound && outerMode == RcBiasedMt) ==> r == fieldMode)
-        && (isOuterUpperBound ==> (rcModeRank(r) <= rcModeRank(outerMode) && rcModeRank(r) <= rcModeRank(fieldMode)))
+        && ((isOuterUpperBound && outerMode != RcNone && fieldMode != RcNone) ==> (
+            r != RcNone
+            && rcModeRank(r) <= rcModeRank(outerMode)
+            && rcModeRank(r) <= rcModeRank(fieldMode)
+            && (rcModeRank(r) == rcModeRank(outerMode) || rcModeRank(r) == rcModeRank(fieldMode))
+        ))
 = if (!isOuterUpperBound) fieldMode
     else match (outerMode, fieldMode) {
         (RcNone, _) -> RcNone,
@@ -216,22 +259,50 @@ pub verified def rcCguPreCacheIncludeMtReachKeys(
         && ((hasConc && !hasExports && !hasCallbacks && hasMtReachMap) ==> r)
 = hasConc && !hasExports && !hasCallbacks && hasMtReachMap
 
+// Deterministic bitmask of whole-program cross-CGU environment dependencies that
+// `buildCguPreCacheCtx` MUST hash into `cpcEnvFp`:
+// - bit 0 (1): sorted closed-world `rcMtReachableKeys` (when `rcCguPreCacheIncludeMtReachKeys`)
+// - bit 1 (2): sorted whole-program `reservedExtSyms` (`ed.extLink`, `coreCExports`, exports, boot syms)
+// - bit 2 (4): sorted runtime-shadowing `coreFnNames`
+// Aligns 1-to-1 with `rcSharedHelperCanUseLinkOnce` and `availableSynthName` so adding,
+// removing, or renaming any reserved external link or runtime-shadowed function invalidates
+// incompatible cached CGU objects.
+pub verified def rcCguPreCacheEnvDepsMask(
+    hasConc: Bool,
+    hasExports: Bool,
+    hasCallbacks: Bool,
+    hasMtReachMap: Bool,
+    hasReservedExtSyms: Bool,
+    hasRtCoreFnShadows: Bool
+): Int
+    ensures m -> m >= 0 && m < 8
+        && (((m & 1) != 0) <==> rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap))
+        && (((m & 2) != 0) <==> hasReservedExtSyms)
+        && (((m & 4) != 0) <==> hasRtCoreFnShadows)
+= (if (rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap)) 1 else 0)
+    + (if (hasReservedExtSyms) 2 else 0)
+    + (if (hasRtCoreFnShadows) 4 else 0)
+
 // Multi-CGU shared `linkonce_odr hidden` RC helper legality gate:
 // Coalescing across CGUs requires multi-CGU non-compact ELF/Mach-O emission AND a symbol
-// name that does NOT collide with any whole-program reserved export/extern/user function.
+// name absent from both whole-program `mcReservedExtSyms` (all `ed.extLink`, `coreCExports`,
+// exports, boot symbols) and `mcFns`. Matches `build_cache.sdr`'s `cpcEnvFp` reserved-symbol
+// fingerprint 1-to-1 so adding/renaming any conflicting extern or export invalidates CGU cache.
 pub verified def rcSharedHelperCanUseLinkOnce(
     isMultiCgu: Bool,
     isCompact: Bool,
     isWindows: Bool,
-    nameReserved: Bool
+    inReservedExtSyms: Bool,
+    inCoreFns: Bool
 ): Bool
     ensures r ->
-        (nameReserved ==> !r)
+        (inReservedExtSyms ==> !r)
+        && (inCoreFns ==> !r)
         && (!isMultiCgu ==> !r)
         && (isCompact ==> !r)
         && (isWindows ==> !r)
-        && ((isMultiCgu && !isCompact && !isWindows && !nameReserved) ==> r)
-= isMultiCgu && !isCompact && !isWindows && !nameReserved
+        && ((isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns) ==> r)
+= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns
 
 // Injective policy identifier for shared RC pointer helpers (`dup`/`drop` x `st`/`mt` x
 // `cyc`/`plain` x quiescent-enabled/`_nq`), guaranteeing distinct ABI/quiescent policies

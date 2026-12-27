@@ -19,7 +19,7 @@
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listLen, listRev, listMap}
-use std.map.{Map, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strJoin}
 use builtins.{isFreestandingMode}
@@ -33,7 +33,7 @@ use core.layout.{
 }
 use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt}
 use core.rc.mt_kernel.{
-    rcGlobalNeedsMtBeforeImmortal, rcBoxAllocUsesMt, rcThunkResultCrossesThread,
+    rcBoxAllocUsesMt, rcThunkResultCrossesThread,
     rcAllowQuiescentMtBypass, rcMutSlotNeedsMtSync, rcResolveFieldMode,
     rcCanReuseSemanticKey, rcCguPreCacheIncludeMtReachKeys, rcHelperPolicyId
 }
@@ -44,7 +44,8 @@ use core.rc.reuse_kernel.{
 }
 use core.rc.classify.{
     RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate,
-    classifyRcTypeKindIn, rcTypeModeIn, rcTypeCacheKeyIn, typeMayFormCycleIn, typeCanReachClosureIn,
+    classifyRcTypeKindIn, rcTypeModeIn, rcTypeCacheKeyIn, rcGlobalMtPromotionDecisionIn,
+    typeMayFormCycleIn, typeCanReachClosureIn,
     isErasedClosureTypeIn, semanticUnwrapTransparentIn, semanticUnboxedStructFieldsIn,
     semanticUnboxedVariantFieldsIn, typeHasArrOrVar
 }
@@ -79,7 +80,7 @@ use codegen.ir.{
     emitRcAllocFixedSimple, emitRcAllocNoscanFixed, emitRcAllocNoscanDynamic,
     emitAtomicBytes, emitScopeRelease, loadOwnedBuffer, isScopedStorage, unmanagedBytes,
     mangleConcTypeSym, emitClosureFnSlot, emitClosureFvsPtr, emitCallRetOrVoid, getOrEmitSynthRunner,
-    isRodataTypeImmutableFast, recordFreestandingError
+    recordFreestandingError
 }
 
 // ============================================================================
@@ -111,6 +112,8 @@ pub def rcModeForTy(mctx: ModEmitCtx, ty: Type): RcMode =
             mctx.mcLayout.clcAdtReg,
             hasConc,
             mctx.mcOpts.coRcProgramHasGcPin,
+            mctx.mcOpts.coRcProgramHasMtGlobal,
+            mctx.mcOpts.coRcIsIncrementalDev,
             mtReachOpt,
             mctx.mcRcTypeKindMemo,
             mctx.mcRcNonSendMemo,
@@ -353,17 +356,28 @@ def emitRcDropNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bo
     emitTermLine(h, "ret void")
 }
 
+// Bijective mapping from verified `rcHelperPolicyId` (0..15) to shared RC pointer helper symbol.
+def rcPtrHelperNameForPolicy(policyId: Int): String =
+    if (policyId == 0 || policyId == 1) "__sdr_rc_dup_st"
+    else if (policyId == 2 || policyId == 3) "__sdr_rc_dup_cyc_st"
+    else if (policyId == 4) "__sdr_rc_dup_mt_nq"
+    else if (policyId == 5) "__sdr_rc_dup_mt"
+    else if (policyId == 6) "__sdr_rc_dup_cyc_mt_nq"
+    else if (policyId == 7) "__sdr_rc_dup_cyc_mt"
+    else if (policyId == 8 || policyId == 9) "__sdr_rc_drop_st"
+    else if (policyId == 10 || policyId == 11) "__sdr_rc_drop_cyc_st"
+    else if (policyId == 12) "__sdr_rc_drop_mt_nq"
+    else if (policyId == 13) "__sdr_rc_drop_mt"
+    else if (policyId == 14) "__sdr_rc_drop_cyc_mt_nq"
+    else "__sdr_rc_drop_cyc_mt"
+
 def ensureRcPtrHelper(mctx: ModEmitCtx, isDrop: Bool, mode: RcMode, nullable: Bool, mayCycle: Bool): String = {
     let _ = nullable;
     let isMt = mode == RcBiasedMt;
-    let allowQuiescent = rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks);
-    let policyId = rcHelperPolicyId(isDrop, isMt, mayCycle, if (isMt) allowQuiescent else true);
-    let opTag = if (isDrop) "drop" else "dup";
-    let cycTag = if (mayCycle) "_cyc" else "";
-    let modeTag = if (isMt) "mt" else "st";
-    let qTag = if (isMt && !allowQuiescent) "_nq" else "";
+    let allowQuiescent = if (isMt) rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks) else true;
+    let policyId = rcHelperPolicyId(isDrop, isMt, mayCycle, allowQuiescent);
     let baseKey = "rc_ptr:" + intToStr(policyId);
-    let baseName = "__sdr_rc_" + opTag + cycTag + "_" + modeTag + qTag;
+    let baseName = rcPtrHelperNameForPolicy(policyId);
     match mapGet(mctx.mcInlineHelpers, baseKey) {
         Some(sym) -> sym,
         None -> defineSharedNormalHelper(mctx, baseKey, baseName, "void", "ptr %p", h -> {
@@ -977,9 +991,13 @@ pub def emitRcMarkMtValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Ty
 
 pub def emitRcMarkGlobalImmortal(mctx: ModEmitCtx, fctx: FnEmitCtx, globName: String, val: String, ty: Type): Void =
     if (!isFreestandingMode() && rcClassifyTy(mctx, ty) != RtkNone) {
-        let deepImm = isRodataTypeImmutableFast(mctx.mcLayout, mctx.mcAdtReg, mctx.mcRodataBadAdts, ty);
-        let isNonSend = mapContains(mctx.mcOpts.coRcNonSendGlobals, globName);
-        let mtBeforeShell = rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, mctx.mcOpts.coRcProgramHasConc);
+        let _ = globName;
+        // Single source of truth shared with `computeMtReachableTypes`: both analysis and global
+        // init invoke `rcGlobalMtPromotionDecisionIn` so every MT-promoted global is guaranteed seeded.
+        let (deepImm, mtBeforeShell) = rcGlobalMtPromotionDecisionIn(
+            mctx.mcLayout.clcEnv, mctx.mcAdtReg, mctx.mcRcNonSendMemo, mapNew(),
+            mctx.mcOpts.coRcProgramHasConc, ty
+        );
         emitRcOpValue(mctx, fctx, val, ty, RvoMarkImmortal(deepImm, mtBeforeShell))
     }
 

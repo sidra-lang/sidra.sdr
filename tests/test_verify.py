@@ -1937,21 +1937,45 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             p1_mt_mutants = [
                 (
                     "p1_st_spec_ignores_always_mt",
-                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
-                    "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                    "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
                     "rcShouldSpecializeStOnly",
                 ),
                 (
                     "p1_st_spec_ignores_publish_flag",
-                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
                     "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || isHeapBox)",
                     "rcShouldSpecializeStOnly",
+                ),
+                (
+                    "p1_nomap_ignores_mt_global",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin",
+                    "rcTypeMayBePublishedWithoutReachMap",
+                ),
+                (
+                    "p1_nomap_ignores_gc_pin",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasMtGlobal",
+                    "rcTypeMayBePublishedWithoutReachMap",
+                ),
+                (
+                    "p1_nomap_ignores_inc_dev",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || programHasGcPin || programHasMtGlobal",
+                    "rcTypeMayBePublishedWithoutReachMap",
                 ),
                 (
                     "p1_mt_reach_allows_incremental",
                     "= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout",
                     "= !hasExportsOrCallbacks && !hadConservativeBailout",
                     "rcAllowMtReachNarrowing",
+                ),
+                (
+                    "p1_mt_closure_drops_unrestricted_nonsend",
+                    "= !sendOnlySeed || !closureCapturesNonSend",
+                    "= !closureCapturesNonSend",
+                    "rcMtClosureSeedCanExpand",
                 ),
                 (
                     "p1_sem_key_allows_truncated",
@@ -1984,15 +2008,39 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "rcResolveFieldMode",
                 ),
                 (
+                    "p1_resolve_field_drops_st_st",
+                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcStOnly,",
+                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcNone,",
+                    "rcResolveFieldMode",
+                ),
+                (
                     "p1_cgu_cache_skips_mt_reach",
                     "= hasConc && !hasExports && !hasCallbacks && hasMtReachMap",
                     "= false",
                     "rcCguPreCacheIncludeMtReachKeys",
                 ),
                 (
+                    "p1_cgu_env_deps_drops_reserved",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)",
+                    "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_rt_fns",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
                     "p1_linkonce_ignores_reserved",
-                    "= isMultiCgu && !isCompact && !isWindows && !nameReserved",
-                    "= isMultiCgu && !isCompact && !isWindows",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                    "= isMultiCgu && !isCompact && !isWindows && !inCoreFns",
+                    "rcSharedHelperCanUseLinkOnce",
+                ),
+                (
+                    "p1_linkonce_ignores_core_fn",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms",
                     "rcSharedHelperCanUseLinkOnce",
                 ),
                 (
