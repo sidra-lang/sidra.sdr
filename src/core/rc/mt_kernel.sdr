@@ -2,15 +2,16 @@
 // (`core.rc.mt_kernel`)
 //
 // Zero-dependency Spec-First single source of truth shared by:
-//   - `src/core/rc/classify.sdr`      (static `!Send` / non-concurrent ST-only specialization & publish boundary classification)
-//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade before shell immortalization & unbox fast-move threshold)
-//   - `verify/rc_conc_handoff_protocol.sdr` (unbounded inductive proof of cross-thread publish & zero ST/MT race)
+//   - `src/core/rc/classify.sdr`      (static `!Send` / publish-boundary ST-only specialization)
+//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade, mutable slot sync, field mode narrowing, unbox fast-move)
 //
 // Proves via `sidra verify --equiv`:
 //   - `rcDupStOnlyFast=rcDupBiasedOnSt`   (ST-only dup == Biased dup on `rc in [0, INT32_MAX]`)
 //   - `rcDropStOnlyFast=rcDropBiasedOnSt` (ST-only drop == Biased drop on `rc in [0, INT32_MAX]`)
 //   - `rcDupBiasedFast=rcDupBiasedSpec`   (unsigned biased fast-path == canonical spec on full `int32`)
 //   - `rcDropBiasedFast=rcDropBiasedSpec` (unsigned biased fast-path == canonical spec on full `int32`)
+
+use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeRank}
 
 // ============================================================================
 // 1. Six Cross-Thread Publish Boundaries (RFC §2)
@@ -66,9 +67,12 @@ pub verified def rcPublishRequiresMarkMt(kind: ConcPublishKind): Bool
 //   4. In concurrent programs without `gcPin`, boxed `!Send` heap objects (`Cell`, `MutArray`,
 //      `ForeignPtr`, boxed `!Send` ADTs) cannot cross any of the 6 publish boundaries, so their
 //      own header `rc` stays strictly non-negative (`[0, INT32_MAX]`) and specializes to `RcStOnly`.
-//   5. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
-//      their mode is resolved per-field (`rcModeJoin`), so this predicate returns `false` in
-//      concurrent programs to prevent dropping an MT `Send` field through an ST-only helper.
+//   5. In closed-world programs where publish-boundary type reachability proves a boxed heap
+//      type is never reachable from any publish boundary (`!typeMayBePublishedMt`), its header `rc`
+//      likewise remains strictly non-negative and specializes to `RcStOnly`.
+//   6. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
+//      their mode is resolved per-field (`rcModeJoin` / `rcNarrowFieldMode`), so this predicate
+//      returns `false` in concurrent programs to avoid dropping an MT `Send` field through an ST-only helper.
 pub verified def rcShouldSpecializeStOnly(
     needsRc: Bool,
     isConfined: Bool,
@@ -76,15 +80,78 @@ pub verified def rcShouldSpecializeStOnly(
     isNonSend: Bool,
     hasAlwaysMtHandle: Bool,
     programHasConc: Bool,
-    programHasGcPin: Bool
+    programHasGcPin: Bool,
+    typeMayBePublishedMt: Bool
 ): Bool
     ensures r ->
         ((!needsRc || isConfined || hasAlwaysMtHandle) ==> !r)
         && ((needsRc && !isConfined && !hasAlwaysMtHandle && !programHasConc && !programHasGcPin) ==> r)
         && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && isNonSend && !programHasGcPin) ==> r)
-        && ((r && (programHasConc || programHasGcPin)) ==> (isHeapBox && isNonSend && !programHasGcPin && !hasAlwaysMtHandle))
+        && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && !typeMayBePublishedMt) ==> r)
+        && ((r && (programHasConc || programHasGcPin)) ==>
+            (isHeapBox && !hasAlwaysMtHandle && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))
 = needsRc && !isConfined && !hasAlwaysMtHandle
-    && ((!programHasConc && !programHasGcPin) || (isHeapBox && isNonSend && !programHasGcPin))
+    && ((!programHasConc && !programHasGcPin)
+        || (isHeapBox && ((isNonSend && !programHasGcPin) || !typeMayBePublishedMt)))
+
+// Soundness gate for closed-world publish-boundary MT type narrowing:
+// Omitting `RcBiasedMt` on unreachable `Send` types is sound only when the full program
+// is visible (`!isIncrementalDev`), no C exports/callbacks can introduce external threads,
+// and the publish-boundary reachability walk encountered no unmonomorphized type variable,
+// non-direct concurrency reference, or structural budget limit.
+pub verified def rcAllowMtReachNarrowing(
+    isIncrementalDev: Bool,
+    hasExportsOrCallbacks: Bool,
+    hadConservativeBailout: Bool
+): Bool
+    ensures r ->
+        (isIncrementalDev ==> !r)
+        && (hasExportsOrCallbacks ==> !r)
+        && (hadConservativeBailout ==> !r)
+        && (r <==> (!isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout))
+= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout
+
+// Decides whether a mutable container slot write (`Cell`, inline `Cell`, `MutArray`)
+// requires the dynamic `curRc < 0` MT promotion & `rc_mt_cycle_lock` guard:
+//   1. Non-RC payloads or stack-allocated host containers never require MT slot sync.
+//   2. `!Send` containers (`Cell`, `MutArray`, inline-`Cell` ADTs) cannot cross any
+//      `Send`-checked concurrency publish boundary and are skipped by global MT promotion;
+//      they can ONLY transition to `rc < 0` if `gcPin` is present in the program.
+//   3. Non-`!Send` containers conservatively require MT sync whenever concurrency,
+//      `gcPin`, or C exports/callbacks are present.
+pub verified def rcMutSlotNeedsMtSync(
+    needsRc: Bool,
+    isHostStack: Bool,
+    isNonSendContainer: Bool,
+    programHasConc: Bool,
+    programHasGcPin: Bool,
+    hasExportsOrCallbacks: Bool
+): Bool
+    ensures r ->
+        ((!needsRc || isHostStack) ==> !r)
+        && ((isNonSendContainer && !programHasGcPin) ==> !r)
+        && ((needsRc && !isHostStack && isNonSendContainer) ==> (r <==> programHasGcPin))
+        && ((needsRc && !isHostStack && !isNonSendContainer) ==> (r <==> (programHasConc || programHasGcPin || hasExportsOrCallbacks)))
+= needsRc && !isHostStack
+    && (if (isNonSendContainer) programHasGcPin
+        else (programHasConc || programHasGcPin || hasExportsOrCallbacks))
+
+// Per-field mode narrowing (lattice meet) when traversing an aggregate value:
+// An aggregate's outer mode is the join of its fields, so an individual pointer field
+// whose own static classification is `RcStOnly` can safely narrow `RcBiasedMt -> RcStOnly`,
+// while `RcNone` on either side suppresses RC emission.
+pub verified def rcNarrowFieldMode(outerMode: RcMode, fieldMode: RcMode): RcMode
+    ensures r -> rcModeRank(r) <= rcModeRank(outerMode)
+        && rcModeRank(r) <= rcModeRank(fieldMode)
+        && ((outerMode == RcNone || fieldMode == RcNone) <==> r == RcNone)
+        && ((outerMode == RcBiasedMt && fieldMode == RcBiasedMt) <==> r == RcBiasedMt)
+        && ((outerMode != RcNone && fieldMode != RcNone && (outerMode == RcStOnly || fieldMode == RcStOnly)) <==> r == RcStOnly)
+= match (outerMode, fieldMode) {
+    (RcNone, _) -> RcNone,
+    (_, RcNone) -> RcNone,
+    (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,
+    _ -> RcStOnly,
+}
 
 // Dynamically initialized non-deeply-immutable `Send` globals (e.g. a top-level `Send` closure
 // capturing heap `String`s) MUST run `rc_mark_mt` BEFORE `rc_mark_shell_immortal` in concurrent
@@ -234,6 +301,8 @@ pub def rcDropBiasedSpec(rc: Int): (Int, Bool)
     else (rc + 1, false)
 
 // Unsigned-biased LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcBiasedMt` `drop`.
+// Checks `t == 0` (`rc == 1` unique drop) first for a 2-instruction fast path before
+// testing `t <u 0x7ffffffe` for ST shared decrement.
 // Proved equivalent to `rcDropBiasedSpec` via `--equiv rcDropBiasedFast=rcDropBiasedSpec`.
 pub def rcDropBiasedFast(rc: Int): (Int, Bool)
     requires rc >= -2147483648 && rc <= 2147483647
@@ -261,7 +330,7 @@ pub def rcDropBiasedOnSt(rc: Int): (Int, Bool)
     }
 = rcDropBiasedSpec(rc)
 
-// Single-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `drop`.
+// Two-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `drop`.
 // Proved equivalent to `rcDropBiasedOnSt` via `--equiv rcDropStOnlyFast=rcDropBiasedOnSt`.
 pub def rcDropStOnlyFast(rc: Int): (Int, Bool)
     requires rc >= 0 && rc <= 2147483647

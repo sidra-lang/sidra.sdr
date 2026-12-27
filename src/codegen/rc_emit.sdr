@@ -32,7 +32,10 @@ use core.layout.{
     enumStorageBytesForSpec, unwrapTransparentTypeIn, adtInstKey
 }
 use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt}
-use core.rc.mt_kernel.{rcGlobalNeedsMtBeforeImmortal, rcBoxAllocUsesMt, rcAllowQuiescentMtBypass}
+use core.rc.mt_kernel.{
+    rcGlobalNeedsMtBeforeImmortal, rcBoxAllocUsesMt, rcAllowQuiescentMtBypass,
+    rcMutSlotNeedsMtSync, rcNarrowFieldMode
+}
 use core.rc.reuse_kernel.{
     ResetFieldAction, RfaSkip, RfaTransferUnique, RfaDropUnusedUnique, RfaDupShared,
     ReuseHeaderUpdate, RhuNone, RhuTagOnly, RhuMetaOnly, RhuMetaAndTag,
@@ -40,7 +43,7 @@ use core.rc.reuse_kernel.{
 }
 use core.rc.classify.{
     RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate,
-    classifyRcTypeKindIn, typeMayFormCycleIn, typeCanReachClosureIn, isErasedClosureTypeIn
+    classifyRcTypeKindIn, rcTypeModeIn, rcTypeCacheKeyIn, typeMayFormCycleIn, typeCanReachClosureIn, isErasedClosureTypeIn
 }
 use core.rc.cycle_kernel.{
     CdNone, CdStLocal,
@@ -61,7 +64,7 @@ use codegen.ir.{
     typeSizeAndAlign, typeSizeAndAlignFor, structSizeAndAlignFor, alignUp, operandType,
     llvmZeroValForType, packStructFieldVal, unpackStructFieldVal,
     newFnEmitCtx, flushFunctionToBuf, formatX64SimdAttr, availableSynthName, llvmSym,
-    defineInlineHelper, defineNamedInlineHelper, defineNormalHelper, defineNoInlineHelper, defineNamedNormalHelper,
+    defineInlineHelper, defineNamedInlineHelper, defineNormalHelper, defineSharedNormalHelper, defineSharedNoInlineHelper, defineNoInlineHelper, defineNamedNormalHelper,
     getOrEmitRcTlsReg, ensureRcAllocFastHelper,
     appendBlock, setInsertBlock, getInsertBlock, blockLabel,
     emitLine, emitTermLine, emitAssign, emitBr, emitCondBr, emitCondBrProf, emitEntryAlloca,
@@ -91,8 +94,19 @@ pub def rcClassifyTy(mctx: ModEmitCtx, ty: Type): RcTypeKind =
 pub def rcTypeMayCycle(mctx: ModEmitCtx, ty: Type): Bool =
     typeMayFormCycleIn(mctx.mcLayout.clcEnv, mctx.mcLayout.clcAdtReg, mctx.mcRcReachMutMemo, mctx.mcRcMayCycleMemo, ty)
 
-pub def rcDefaultContentionMode(mctx: ModEmitCtx): RcMode =
-    if (mctx.mcOpts.coRcCanUsePureStOnly) RcStOnly else RcBiasedMt
+pub def rcModeForTy(mctx: ModEmitCtx, ty: Type): RcMode =
+    if (isFreestandingMode()) RcNone
+    else rcTypeModeIn(
+        mctx.mcLayout.clcEnv,
+        mctx.mcLayout.clcAdtReg,
+        mctx.mcOpts.coRcProgramHasConc || mctx.mcHasExports || mctx.mcHasCallbacks,
+        mctx.mcOpts.coRcProgramHasGcPin,
+        if (mctx.mcHasExports || mctx.mcHasCallbacks) None else mctx.mcOpts.coRcMtReachableKeys,
+        mctx.mcRcTypeKindMemo,
+        mctx.mcRcNonSendMemo,
+        mctx.mcRcTypeModeMemo,
+        ty
+    )
 
 // ============================================================================
 // 2. Hybrid Loop-Inline / Out-of-Loop `noinline` `rc_dup` & `rc_drop` Helpers
@@ -103,113 +117,109 @@ pub def rcDefaultContentionMode(mctx: ModEmitCtx): RcMode =
 // ============================================================================
 
 def ensureRcMtColdHelper(mctx: ModEmitCtx, isDrop: Bool): String = {
-    let key = if (isDrop) "rc_ptr:drop_mt_cold" else "rc_ptr:dup_mt_cold";
+    let allowQuiescent = rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks);
+    let qTag = if (allowQuiescent) "" else "_nq";
+    let key = (if (isDrop) "rc_ptr:drop_mt_cold" else "rc_ptr:dup_mt_cold") + qTag;
     match mapGet(mctx.mcInlineHelpers, key) {
         Some(sym) -> sym,
         None -> {
-            let baseName = if (isDrop) "__sdr_rc_drop_mt_cold" else "__sdr_rc_dup_mt_cold";
-            let unused = availableSynthName(mctx, baseName);
-            mapInsert(mctx.mcSynthSet, unused, true);
-            let sym = llvmSym(unused);
-            mapInsert(mctx.mcInlineHelpers, key, sym);
-            let h = newFnEmitCtx(mctx, unused);
-            let hdr = emitAssign(h, "getelementptr inbounds i8, ptr %p, i64 -8");
-            let allowQuiescent = rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks);
-            let aChkBlk = appendBlock(h, "rc.mt.achk");
-            let aBlk = appendBlock(h, "rc.mt.a");
-            let slowChkBlk = appendBlock(h, "rc.mt.slow.chk");
-            let slowBlk = appendBlock(h, "rc.mt.slow");
-            let doneBlk = appendBlock(h, "rc.mt.done");
-            let qPhiInfo: Cell (Option (String, Int)) = cell None;
-            if (allowQuiescent) {
-                // Quiescent Single-Thread MT Bypass (`verify/rc_mt_quiescent_protocol.sdr`):
-                // MUST observe `mt_active_count == 0` (Acquire) BEFORE loading `rc` so any
-                // just-finished worker's Release decrement strictly happens-before our load.
-                // Disabled whenever external C threads can enter via `export def` or C callbacks.
-                let mta = emitAssign(h, "load atomic i32, ptr @__sdr_rc_mt_active_count acquire, align 4");
-                let isQuiesc = emitAssign(h, "icmp eq i32 " + mta + ", 0");
-                let qBlk = appendBlock(h, "rc.mt.q");
-                let qFastBlk = appendBlock(h, "rc.mt.qfast");
-                emitCondBr(h, isQuiesc, qBlk, aChkBlk);
+            let baseName = (if (isDrop) "__sdr_rc_drop_mt_cold" else "__sdr_rc_dup_mt_cold") + qTag;
+            defineSharedNoInlineHelper(mctx, key, baseName, "void", "ptr %p, i32 %rc", h -> {
+                let hdr = emitAssign(h, "getelementptr inbounds i8, ptr %p, i64 -8");
+                let aChkBlk = appendBlock(h, "rc.mt.achk");
+                let aBlk = appendBlock(h, "rc.mt.a");
+                let slowChkBlk = appendBlock(h, "rc.mt.slow.chk");
+                let slowBlk = appendBlock(h, "rc.mt.slow");
+                let doneBlk = appendBlock(h, "rc.mt.done");
+                let qPhiInfo: Cell (Option (String, Int)) = cell None;
+                if (allowQuiescent) {
+                    // Quiescent Single-Thread MT Fast Path (`verify/rc_mt_quiescent_protocol.sdr`):
+                    // MUST observe `mt_active_count == 0` (Acquire) BEFORE loading `rc` so any
+                    // just-finished worker's Release decrement strictly happens-before our load.
+                    // Disabled whenever external C threads can enter via `export def` or C callbacks.
+                    let mta = emitAssign(h, "load atomic i32, ptr @__sdr_rc_mt_active_count acquire, align 4");
+                    let isQuiesc = emitAssign(h, "icmp eq i32 " + mta + ", 0");
+                    let qBlk = appendBlock(h, "rc.mt.q");
+                    let qFastBlk = appendBlock(h, "rc.mt.qfast");
+                    emitCondBr(h, isQuiesc, qBlk, aChkBlk);
 
-                setInsertBlock(h, qBlk);
-                let qRc = emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4");
-                qPhiInfo <- Some((qRc, qBlk));
-                let qWfOff = emitAssign(h, "sub i32 " + qRc + ", -1073741824");
-                let isQWf = emitAssign(h, "icmp ult i32 " + qWfOff + ", 1073741824");
-                emitCondBrProf(h, isQWf, qFastBlk, slowChkBlk, profHotTrue(mctx));
+                    setInsertBlock(h, qBlk);
+                    let qRc = emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4");
+                    qPhiInfo <- Some((qRc, qBlk));
+                    let qWfOff = emitAssign(h, "sub i32 " + qRc + ", -1073741824");
+                    let isQWf = emitAssign(h, "icmp ult i32 " + qWfOff + ", 1073741824");
+                    emitCondBrProf(h, isQWf, qFastBlk, slowChkBlk, profHotTrue(mctx));
 
-                setInsertBlock(h, qFastBlk);
+                    setInsertBlock(h, qFastBlk);
+                    if (isDrop) {
+                        let qNext = emitAssign(h, "add nsw i32 " + qRc + ", 1");
+                        let qZero = emitAssign(h, "icmp eq i32 " + qNext + ", 0");
+                        let qFreeBlk = appendBlock(h, "rc.mt.qfree");
+                        let qDecBlk = appendBlock(h, "rc.mt.qdec");
+                        emitCondBrProf(h, qZero, qFreeBlk, qDecBlk, profColdTrue(mctx));
+                        setInsertBlock(h, qFreeBlk);
+                        emitLine(h, "store atomic i32 0, ptr " + hdr + " monotonic, align 4");
+                        emitLine(h, "tail call void " + rcCallee(mctx, "rc_destroy_obj") + "(ptr %p)");
+                        emitTermLine(h, "ret void");
+                        setInsertBlock(h, qDecBlk);
+                        emitLine(h, "store atomic i32 " + qNext + ", ptr " + hdr + " monotonic, align 4");
+                        emitTermLine(h, "ret void")
+                    } else {
+                        let qNxt = emitAssign(h, "sub nsw i32 " + qRc + ", 1");
+                        emitLine(h, "store atomic i32 " + qNxt + ", ptr " + hdr + " monotonic, align 4");
+                        emitTermLine(h, "ret void")
+                    }
+                } else {
+                    emitBr(h, aChkBlk)
+                };
+
+                setInsertBlock(h, aChkBlk);
+                let wfOff = emitAssign(h, "sub i32 %rc, -1073741824");
+                let isWf = emitAssign(h, "icmp ult i32 " + wfOff + ", 1073741824");
+                emitCondBrProf(h, isWf, aBlk, slowChkBlk, profHotTrue(mctx));
+
+                setInsertBlock(h, aBlk);
                 if (isDrop) {
-                    let qNext = emitAssign(h, "add nsw i32 " + qRc + ", 1");
-                    let qZero = emitAssign(h, "icmp eq i32 " + qNext + ", 0");
-                    let qFreeBlk = appendBlock(h, "rc.mt.qfree");
-                    let qDecBlk = appendBlock(h, "rc.mt.qdec");
-                    emitCondBrProf(h, qZero, qFreeBlk, qDecBlk, profColdTrue(mctx));
-                    setInsertBlock(h, qFreeBlk);
-                    emitLine(h, "store atomic i32 0, ptr " + hdr + " monotonic, align 4");
+                    let old = emitAssign(h, "atomicrmw add ptr " + hdr + ", i32 1 release, align 4");
+                    let hitZero = emitAssign(h, "icmp eq i32 " + old + ", -1");
+                    let freeBlk = appendBlock(h, "rc.mt.free");
+                    emitCondBrProf(h, hitZero, freeBlk, doneBlk, profColdTrue(mctx));
+                    setInsertBlock(h, freeBlk);
+                    let _ = emitAssign(h, "load atomic i32, ptr " + hdr + " acquire, align 4");
                     emitLine(h, "tail call void " + rcCallee(mctx, "rc_destroy_obj") + "(ptr %p)");
-                    emitTermLine(h, "ret void");
-                    setInsertBlock(h, qDecBlk);
-                    emitLine(h, "store atomic i32 " + qNext + ", ptr " + hdr + " monotonic, align 4");
                     emitTermLine(h, "ret void")
                 } else {
-                    let qNxt = emitAssign(h, "sub nsw i32 " + qRc + ", 1");
-                    emitLine(h, "store atomic i32 " + qNxt + ", ptr " + hdr + " monotonic, align 4");
+                    let _ = emitAssign(h, "atomicrmw sub ptr " + hdr + ", i32 1 monotonic, align 4");
                     emitTermLine(h, "ret void")
-                }
-            } else {
-                emitBr(h, aChkBlk)
-            };
+                };
 
-            setInsertBlock(h, aChkBlk);
-            let wfOff = emitAssign(h, "sub i32 %rc, -1073741824");
-            let isWf = emitAssign(h, "icmp ult i32 " + wfOff + ", 1073741824");
-            emitCondBrProf(h, isWf, aBlk, slowChkBlk, profHotTrue(mctx));
+                setInsertBlock(h, slowChkBlk);
+                let slowRc = match @qPhiInfo {
+                    Some((qRcVal, qBlkId)) ->
+                        emitAssign(h, "phi i32 [ " + qRcVal + ", %" + blockLabel(h, qBlkId) + " ], [ %rc, %" + blockLabel(h, aChkBlk) + " ]"),
+                    None -> "%rc",
+                };
+                let satOff = emitAssign(h, "sub i32 " + slowRc + ", -2147483647");
+                let isSatAct = emitAssign(h, "icmp ult i32 " + satOff + ", 1073741823");
+                emitCondBrProf(h, isSatAct, slowBlk, doneBlk, profColdTrue(mctx));
 
-            setInsertBlock(h, aBlk);
-            if (isDrop) {
-                let old = emitAssign(h, "atomicrmw add ptr " + hdr + ", i32 1 release, align 4");
-                let hitZero = emitAssign(h, "icmp eq i32 " + old + ", -1");
-                let freeBlk = appendBlock(h, "rc.mt.free");
-                emitCondBrProf(h, hitZero, freeBlk, doneBlk, profColdTrue(mctx));
-                setInsertBlock(h, freeBlk);
-                let _ = emitAssign(h, "load atomic i32, ptr " + hdr + " acquire, align 4");
-                emitLine(h, "tail call void " + rcCallee(mctx, "rc_destroy_obj") + "(ptr %p)");
+                setInsertBlock(h, slowBlk);
+                let slowCallee = rcCallee(mctx, if (isDrop) "rc_drop_mt_slow" else "rc_dup_mt_slow");
+                emitLine(h, "tail call void " + slowCallee + "(ptr %p)");
+                emitTermLine(h, "ret void");
+
+                setInsertBlock(h, doneBlk);
                 emitTermLine(h, "ret void")
-            } else {
-                let _ = emitAssign(h, "atomicrmw sub ptr " + hdr + ", i32 1 monotonic, align 4");
-                emitTermLine(h, "ret void")
-            };
-
-            setInsertBlock(h, slowChkBlk);
-            let slowRc = match @qPhiInfo {
-                Some((qRcVal, qBlkId)) ->
-                    emitAssign(h, "phi i32 [ " + qRcVal + ", %" + blockLabel(h, qBlkId) + " ], [ %rc, %" + blockLabel(h, aChkBlk) + " ]"),
-                None -> "%rc",
-            };
-            let satOff = emitAssign(h, "sub i32 " + slowRc + ", -2147483647");
-            let isSatAct = emitAssign(h, "icmp ult i32 " + satOff + ", 1073741823");
-            emitCondBrProf(h, isSatAct, slowBlk, doneBlk, profColdTrue(mctx));
-
-            setInsertBlock(h, slowBlk);
-            let slowCallee = rcCallee(mctx, if (isDrop) "rc_drop_mt_slow" else "rc_dup_mt_slow");
-            emitLine(h, "tail call void " + slowCallee + "(ptr %p)");
-            emitTermLine(h, "ret void");
-
-            setInsertBlock(h, doneBlk);
-            emitTermLine(h, "ret void");
-
-            let header = "define internal void " + sym + "(ptr %p, i32 %rc) nounwind noinline" + formatX64SimdAttr(mctx);
-            flushFunctionToBuf(mctx.mcSynthFns, header, h);
-            sym
+            })
         },
     }
 }
 
 def emitRcDupNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bool, mayCycle: Bool): Void = {
     let hdr = emitAssign(h, "getelementptr inbounds i8, ptr " + pReg + ", i64 -8");
-    let rc = emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4");
+    let rc =
+        if (isMt) emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4")
+        else emitAssign(h, "load i32, ptr " + hdr + ", align 4");
     let t = emitAssign(h, "sub i32 " + rc + ", 1");
     let isSt = emitAssign(h, "icmp ult i32 " + t + ", 2147483646");
     let stBlk = appendBlock(h, "rc.dup.st");
@@ -217,14 +227,17 @@ def emitRcDupNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Boo
     let emitStPurpleClear = () ->
         if (mayCycle) {
             let metaPtr = emitAssign(h, "getelementptr inbounds i8, ptr " + pReg + ", i64 -4");
-            let meta = emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4");
+            let meta =
+                if (isMt) emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4")
+                else emitAssign(h, "load i32, ptr " + metaPtr + ", align 4");
             let colBits = emitAssign(h, "and i32 " + meta + ", 192");
             let isPurp = emitAssign(h, "icmp eq i32 " + colBits + ", 64");
             let clrBlk = appendBlock(h, "rc.dup.clr");
             emitCondBrProf(h, isPurp, clrBlk, doneBlk, profColdTrue(mctx));
             setInsertBlock(h, clrBlk);
             let cleared = emitAssign(h, "and i32 " + meta + ", -193");
-            emitLine(h, "store atomic i32 " + cleared + ", ptr " + metaPtr + " monotonic, align 4");
+            if (isMt) emitLine(h, "store atomic i32 " + cleared + ", ptr " + metaPtr + " monotonic, align 4")
+            else emitLine(h, "store i32 " + cleared + ", ptr " + metaPtr + ", align 4");
             emitBr(h, doneBlk)
         } else {
             emitBr(h, doneBlk)
@@ -255,7 +268,7 @@ def emitRcDupNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Boo
 
         setInsertBlock(h, stBlk);
         let nxt = emitAssign(h, "add nuw nsw i32 " + rc + ", 1");
-        emitLine(h, "store atomic i32 " + nxt + ", ptr " + hdr + " monotonic, align 4");
+        emitLine(h, "store i32 " + nxt + ", ptr " + hdr + ", align 4");
         emitStPurpleClear();
 
         setInsertBlock(h, doneBlk);
@@ -265,7 +278,9 @@ def emitRcDupNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Boo
 
 def emitRcDropNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bool, mayCycle: Bool): Void = {
     let hdr = emitAssign(h, "getelementptr inbounds i8, ptr " + pReg + ", i64 -8");
-    let rc = emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4");
+    let rc =
+        if (isMt) emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4")
+        else emitAssign(h, "load i32, ptr " + hdr + ", align 4");
     let t = emitAssign(h, "sub i32 " + rc + ", 1");
     let isUniq = emitAssign(h, "icmp eq i32 " + t + ", 0");
     let freeBlk = appendBlock(h, "rc.drop.free");
@@ -275,7 +290,9 @@ def emitRcDropNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bo
     let emitStCycleCheck = () ->
         if (mayCycle) {
             let metaPtr = emitAssign(h, "getelementptr inbounds i8, ptr " + pReg + ", i64 -4");
-            let meta = emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4");
+            let meta =
+                if (isMt) emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4")
+                else emitAssign(h, "load i32, ptr " + metaPtr + ", align 4");
             let mcBit = emitAssign(h, "and i32 " + meta + ", 512");
             let isMc = emitAssign(h, "icmp ne i32 " + mcBit + ", 0");
             let cycBlk = appendBlock(h, "rc.drop.cyc");
@@ -311,12 +328,13 @@ def emitRcDropNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bo
         emitCondBrProf(h, isStDec, stBlk, doneBlk, profHotTrue(mctx));
 
         setInsertBlock(h, stBlk);
-        emitLine(h, "store atomic i32 " + t + ", ptr " + hdr + " monotonic, align 4");
+        emitLine(h, "store i32 " + t + ", ptr " + hdr + ", align 4");
         emitStCycleCheck()
     };
 
     setInsertBlock(h, freeBlk);
-    emitLine(h, "store atomic i32 0, ptr " + hdr + " monotonic, align 4");
+    if (isMt) emitLine(h, "store atomic i32 0, ptr " + hdr + " monotonic, align 4")
+    else emitLine(h, "store i32 0, ptr " + hdr + ", align 4");
     emitLine(h, "tail call void " + rcCallee(mctx, "rc_destroy_obj") + "(ptr " + pReg + ")");
     emitTermLine(h, "ret void");
 
@@ -327,14 +345,16 @@ def emitRcDropNonNullBody(mctx: ModEmitCtx, h: FnEmitCtx, pReg: String, isMt: Bo
 def ensureRcPtrHelper(mctx: ModEmitCtx, isDrop: Bool, mode: RcMode, nullable: Bool, mayCycle: Bool): String = {
     let _ = nullable;
     let isMt = mode == RcBiasedMt;
+    let allowQuiescent = rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks);
     let opTag = if (isDrop) "drop" else "dup";
     let cycTag = if (mayCycle) "_cyc" else "";
     let modeTag = if (isMt) "mt" else "st";
-    let baseKey = "rc_ptr:" + opTag + cycTag + ":" + modeTag;
-    let baseName = "__sdr_rc_" + opTag + cycTag + "_" + modeTag;
+    let qTag = if (isMt && !allowQuiescent) "_nq" else "";
+    let baseKey = "rc_ptr:" + opTag + cycTag + ":" + modeTag + qTag;
+    let baseName = "__sdr_rc_" + opTag + cycTag + "_" + modeTag + qTag;
     match mapGet(mctx.mcInlineHelpers, baseKey) {
         Some(sym) -> sym,
-        None -> defineNormalHelper(mctx, baseKey, baseName, "void", "ptr %p", h -> {
+        None -> defineSharedNormalHelper(mctx, baseKey, baseName, "void", "ptr %p", h -> {
             let pi = emitAssign(h, "ptrtoint ptr %p to i64");
             let ok = emitAssign(h, "icmp ugt i64 " + pi + ", 15");
             let goBlk = appendBlock(h, "rc.nn");
@@ -369,11 +389,15 @@ pub def emitRcDupPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, mode: Rc
 pub def emitRcDropPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, mode: RcMode, nullable: Bool): Void =
     emitRcDropPtrWithCycle(mctx, fctx, ptrVal, mode, nullable, false)
 
-def ensureRcDropChildFastHelper(mctx: ModEmitCtx): String = {
-    let key = "__sdr_rc_drop_child_fast";
+def ensureRcDropChildFastHelper(mctx: ModEmitCtx, isMt: Bool): String = {
+    let allowQuiescent = rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks);
+    let key =
+        if (!isMt) "__sdr_rc_drop_child_fast_st"
+        else if (allowQuiescent) "__sdr_rc_drop_child_fast"
+        else "__sdr_rc_drop_child_fast_nq";
     match mapGet(mctx.mcInlineHelpers, key) {
         Some(s) -> s,
-        None -> defineNormalHelper(mctx, key, key, "void", "ptr %p, ptr %t", (hf: FnEmitCtx) -> {
+        None -> defineSharedNormalHelper(mctx, key, key, "void", "ptr %p, ptr %t", (hf: FnEmitCtx) -> {
             let chkRc = appendBlock(hf, "chk_rc");
             let chkCyc = appendBlock(hf, "chk_cyc");
             let decSt = appendBlock(hf, "dec_st");
@@ -387,26 +411,31 @@ def ensureRcDropChildFastHelper(mctx: ModEmitCtx): String = {
 
             setInsertBlock(hf, chkRc);
             let hdrP = emitAssign(hf, "getelementptr inbounds i8, ptr %p, i64 -8");
-            let rc = emitAssign(hf, "load atomic i32, ptr " + hdrP + " monotonic, align 4");
+            let rc =
+                if (isMt) emitAssign(hf, "load atomic i32, ptr " + hdrP + " monotonic, align 4")
+                else emitAssign(hf, "load i32, ptr " + hdrP + ", align 4");
             let sub2 = emitAssign(hf, "sub i32 " + rc + ", 2");
             let isSharedSt = emitAssign(hf, "icmp ult i32 " + sub2 + ", 2147483645");
             emitCondBr(hf, isSharedSt, chkCyc, chkImm);
 
             setInsertBlock(hf, chkCyc);
             let metaP = emitAssign(hf, "getelementptr inbounds i8, ptr %p, i64 -4");
-            let meta = emitAssign(hf, "load atomic i32, ptr " + metaP + " monotonic, align 4");
+            let meta =
+                if (isMt) emitAssign(hf, "load atomic i32, ptr " + metaP + " monotonic, align 4")
+                else emitAssign(hf, "load i32, ptr " + metaP + ", align 4");
             let mayCyc = emitAssign(hf, "and i32 " + meta + ", 512");
             let noCyc = emitAssign(hf, "icmp eq i32 " + mayCyc + ", 0");
             emitCondBrProf(hf, noCyc, decSt, slowBlk, profHotTrue(mctx));
 
             setInsertBlock(hf, decSt);
             let nextRc = emitAssign(hf, "sub i32 " + rc + ", 1");
-            emitLine(hf, "store atomic i32 " + nextRc + ", ptr " + hdrP + " monotonic, align 4");
+            if (isMt) emitLine(hf, "store atomic i32 " + nextRc + ", ptr " + hdrP + " monotonic, align 4")
+            else emitLine(hf, "store i32 " + nextRc + ", ptr " + hdrP + ", align 4");
             emitBr(hf, doneBlk);
 
             setInsertBlock(hf, chkImm);
             let isZero = emitAssign(hf, "icmp eq i32 " + rc + ", 0");
-            if (rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks)) {
+            if (isMt && allowQuiescent) {
                 let chkMtQ = appendBlock(hf, "chk_mtq");
                 emitCondBr(hf, isZero, doneBlk, chkMtQ);
 
@@ -449,9 +478,9 @@ def ensureRcDropChildFastHelper(mctx: ModEmitCtx): String = {
     }
 }
 
-def emitRcDropChildTlsPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, tlsReg: String): Void =
-    if (!isFreestandingMode() && ptrVal != "null" && ptrVal != "0" && ptrVal != "inttoptr (i64 1 to ptr)") {
-        let sym = ensureRcDropChildFastHelper(mctx);
+def emitRcDropChildTlsPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, tlsReg: String, mode: RcMode): Void =
+    if (!isFreestandingMode() && mode != RcNone && ptrVal != "null" && ptrVal != "0" && ptrVal != "inttoptr (i64 1 to ptr)") {
+        let sym = ensureRcDropChildFastHelper(mctx, mode == RcBiasedMt);
         emitLine(fctx, "call void " + sym + "(ptr " + ptrVal + ", ptr " + tlsReg + ")")
     }
 
@@ -533,11 +562,15 @@ def applyRcOpToPtrForTy(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, ty: T
     let stMayCycle = rcTypeMayCycle(mctx, ty);
     let isCls = isErasedClosureTypeIn(mctx.mcLayout.clcEnv, ty);
     match op {
-        RvoDup(mode, forceNull) ->
-            emitRcDupPtrWithCycle(mctx, fctx, ptrVal, mode, isNullable || forceNull, rcEmitUsesCycleDupHelper(mode != RcNone, stMayCycle, isCls)),
-        RvoDrop(mode, forceNull) ->
-            emitRcDropPtrWithCycle(mctx, fctx, ptrVal, mode, isNullable || forceNull, rcEmitUsesCycleDropHelper(mode != RcNone, stMayCycle, isCls)),
-        RvoDropChild(tlsReg) -> emitRcDropChildTlsPtr(mctx, fctx, ptrVal, tlsReg),
+        RvoDup(mode, forceNull) -> {
+            let effMode = rcNarrowFieldMode(mode, if (mode == RcBiasedMt) rcModeForTy(mctx, ty) else mode);
+            emitRcDupPtrWithCycle(mctx, fctx, ptrVal, effMode, isNullable || forceNull, rcEmitUsesCycleDupHelper(effMode != RcNone, stMayCycle, isCls))
+        },
+        RvoDrop(mode, forceNull) -> {
+            let effMode = rcNarrowFieldMode(mode, if (mode == RcBiasedMt) rcModeForTy(mctx, ty) else mode);
+            emitRcDropPtrWithCycle(mctx, fctx, ptrVal, effMode, isNullable || forceNull, rcEmitUsesCycleDropHelper(effMode != RcNone, stMayCycle, isCls))
+        },
+        RvoDropChild(tlsReg) -> emitRcDropChildTlsPtr(mctx, fctx, ptrVal, tlsReg, rcModeForTy(mctx, ty)),
         RvoVisit(cbReg, ctxReg) -> emitRcVisitPtr(fctx, ptrVal, cbReg, ctxReg),
         RvoMarkImmortal(deepImm, mtBeforeShell) -> emitRcMarkImmortalPtr(mctx, fctx, ptrVal, deepImm, mtBeforeShell),
         RvoMarkMt -> emitRcMarkMtPtrInline(mctx, fctx, ptrVal),
@@ -812,12 +845,14 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
             RtkNone -> (),
             RtkHeapPtr(isNull, _) -> applyRcOpToPtrForTy(mctx, fctx, val, ty, op, isNull),
             RtkAggregate -> match op {
-                RvoDup(mode, forceNull) ->
-                    if (mode != RcNone) {
+                RvoDup(mode, forceNull) -> {
+                    let effMode = rcNarrowFieldMode(mode, if (mode == RcBiasedMt) rcModeForTy(mctx, ty) else mode);
+                    if (effMode != RcNone) {
                         if (@fctx.fcLoopDepth > 0) {
-                            emitRcOpAggregateInline(mctx, fctx, val, ty, RvoDup(mode, forceNull))
+                            emitRcOpAggregateInline(mctx, fctx, val, ty, RvoDup(effMode, forceNull))
                         } else {
-                            let key = "agg_dup:" + (if (mode == RcBiasedMt) "mt:" else "st:") + (if (forceNull) "n:" else "p:") + adtInstKey(ty);
+                            let (sigKey, _) = rcTypeCacheKeyIn(mctx.mcLayout.clcEnv, ty);
+                            let key = "agg_dup:" + (if (effMode == RcBiasedMt) "mt:" else "st:") + (if (forceNull) "n:" else "p:") + sigKey;
                             let llvmTy = getValLlvmType(mctx.mcLayout, ty);
                             let helperSym = match mapGet(mctx.mcRcTypeHelperMap, key) {
                                 Some(s) -> s,
@@ -828,7 +863,7 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                                     let sym = llvmSym(rawName);
                                     mapInsert(mctx.mcRcTypeHelperMap, key, sym);
                                     let hf = newFnEmitCtx(mctx, rawName);
-                                    emitRcOpAggregateInline(mctx, hf, "%v", ty, RvoDup(mode, forceNull));
+                                    emitRcOpAggregateInline(mctx, hf, "%v", ty, RvoDup(effMode, forceNull));
                                     emitTermLine(hf, "ret void");
                                     flushFunctionToBuf(mctx.mcSynthFns, "define internal void " + sym + "(" + llvmTy + " %v) nounwind" + formatX64SimdAttr(mctx), hf);
                                     sym
@@ -836,13 +871,16 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                             };
                             emitLine(fctx, "call void " + helperSym + "(" + llvmTy + " " + val + ") noinline")
                         }
-                    },
-                RvoDrop(mode, forceNull) ->
-                    if (mode != RcNone) {
+                    }
+                },
+                RvoDrop(mode, forceNull) -> {
+                    let effMode = rcNarrowFieldMode(mode, if (mode == RcBiasedMt) rcModeForTy(mctx, ty) else mode);
+                    if (effMode != RcNone) {
                         if (@fctx.fcLoopDepth > 0) {
-                            emitRcOpAggregateInline(mctx, fctx, val, ty, RvoDrop(mode, forceNull))
+                            emitRcOpAggregateInline(mctx, fctx, val, ty, RvoDrop(effMode, forceNull))
                         } else {
-                            let key = "agg_drop:" + (if (mode == RcBiasedMt) "mt:" else "st:") + (if (forceNull) "n:" else "p:") + adtInstKey(ty);
+                            let (sigKey, _) = rcTypeCacheKeyIn(mctx.mcLayout.clcEnv, ty);
+                            let key = "agg_drop:" + (if (effMode == RcBiasedMt) "mt:" else "st:") + (if (forceNull) "n:" else "p:") + sigKey;
                             let llvmTy = getValLlvmType(mctx.mcLayout, ty);
                             let helperSym = match mapGet(mctx.mcRcTypeHelperMap, key) {
                                 Some(s) -> s,
@@ -853,7 +891,7 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                                     let sym = llvmSym(rawName);
                                     mapInsert(mctx.mcRcTypeHelperMap, key, sym);
                                     let hf = newFnEmitCtx(mctx, rawName);
-                                    emitRcOpAggregateInline(mctx, hf, "%v", ty, RvoDrop(mode, forceNull));
+                                    emitRcOpAggregateInline(mctx, hf, "%v", ty, RvoDrop(effMode, forceNull));
                                     emitTermLine(hf, "ret void");
                                     flushFunctionToBuf(mctx.mcSynthFns, "define internal void " + sym + "(" + llvmTy + " %v) nounwind" + formatX64SimdAttr(mctx), hf);
                                     sym
@@ -861,7 +899,8 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                             };
                             emitLine(fctx, "call void " + helperSym + "(" + llvmTy + " " + val + ") noinline")
                         }
-                    },
+                    }
+                },
                 RvoDropChild(_) -> emitRcOpAggregateInline(mctx, fctx, val, ty, op),
                 RvoVisit(_, _) -> emitRcOpAggregateInline(mctx, fctx, val, ty, op),
                 RvoMarkImmortal(_, _) -> emitRcOpAggregateInline(mctx, fctx, val, ty, op),
@@ -932,13 +971,13 @@ def registerRcDesc(mctx: ModEmitCtx, key: String, fixedBytes: Int, buildDrop: Fn
 
 // Structural deduplication for flat objects whose RC fields are all direct `RtkHeapPtr`s
 // (collapses thousands of closure / tagless-ADT / nullable-boxed descriptors to ~30 shared layouts!).
-def registerFlatPtrLayoutDesc(mctx: ModEmitCtx, ptrOffsets: List Int): RcDescRef =
+def registerFlatPtrLayoutDesc(mctx: ModEmitCtx, ptrOffsets: List Int, allSt: Bool): RcDescRef =
     match ptrOffsets {
         Nil -> RcDescConst(rcDescNoscan()),
         Cons(0, Nil) -> RcDescConst(rcDescPtrCell()),
         _ -> {
             let kb = bytesNew();
-            bytesPushStr(kb, "flat:");
+            bytesPushStr(kb, if (allSt) "flat_st:" else "flat:");
             let first = cell true;
             forEach(ptrOffsets, off -> {
                 if (!@first) bytesPushByte(kb, 44);
@@ -946,6 +985,7 @@ def registerFlatPtrLayoutDesc(mctx: ModEmitCtx, ptrOffsets: List Int): RcDescRef
                 bytesPushStr(kb, intToStr(off))
             });
             let key = bytesToString(kb);
+            let childMode = if (allSt) RcStOnly else RcBiasedMt;
             registerRcDesc(
                 mctx,
                 key,
@@ -953,7 +993,7 @@ def registerFlatPtrLayoutDesc(mctx: ModEmitCtx, ptrOffsets: List Int): RcDescRef
                 df -> forEach(ptrOffsets, off -> {
                     let fPtr = if (off == 0) "%p" else emitGep(df, "i8", "%p", intToStr(off));
                     let fv = emitLoad(df, "ptr", fPtr);
-                    emitRcDropChildTlsPtr(mctx, df, fv, "%ctx")
+                    emitRcDropChildTlsPtr(mctx, df, fv, "%ctx", childMode)
                 }),
                 vf -> forEach(ptrOffsets, off -> {
                     let fPtr = if (off == 0) "%p" else emitGep(vf, "i8", "%p", intToStr(off));
@@ -964,19 +1004,21 @@ def registerFlatPtrLayoutDesc(mctx: ModEmitCtx, ptrOffsets: List Int): RcDescRef
         },
     }
 
-// Returns `Some(ptrOffsets)` iff every RC-managed field in `fieldTys` (placed sequentially
-// starting at `baseOff` with standard struct alignment) is a direct `RtkHeapPtr`.
+// Returns `Some((ptrOffsets, allSt))` iff every RC-managed field in `fieldTys` (placed sequentially
+// starting at `baseOff` with standard struct alignment) is a direct `RtkHeapPtr`, and `allSt` is
+// `true` iff every non-skipped pointer field is statically classified `RcStOnly`.
 def tryFlatPtrFieldOffsets(
     mctx: ModEmitCtx,
     fieldTys: List Type,
     skipFlagsOpt: Option (List Bool),
     baseOff: Int
-): Option (List Int) = {
+): Option (List Int, Bool) = {
     let lc = mctx.mcLayout;
     let curOff = cell baseOff;
     let curSkip = cell skipFlagsOpt;
     let offsRev: Cell (List Int) = cell Nil;
     let allPtr = cell true;
+    let allSt = cell true;
     forEach(fieldTys, ft -> {
         let (sz, al) = typeSizeAndAlignFor(lc, ft, mctx.mcPtrSize);
         let off = alignUp(@curOff, al);
@@ -987,13 +1029,16 @@ def tryFlatPtrFieldOffsets(
         if (!skip) {
             match rcClassifyTy(mctx, ft) {
                 RtkNone -> (),
-                RtkHeapPtr(_, _) -> offsRev <- Cons(off, @offsRev),
+                RtkHeapPtr(_, _) -> {
+                    offsRev <- Cons(off, @offsRev);
+                    if (rcModeForTy(mctx, ft) != RcStOnly) allSt <- false
+                },
                 RtkAggregate -> allPtr <- false,
             }
         };
         curOff <- off + sz
     });
-    if (@allPtr) Some(listRev(@offsRev)) else None
+    if (@allPtr) Some((listRev(@offsRev), @allSt)) else None
 }
 
 def emitRcOpOnPayloadStruct(
@@ -1107,7 +1152,7 @@ pub def ensureRcDescForAdt(mctx: ModEmitCtx, adtTy: Type, adtName: String, targs
         RtkHeapPtr(_, true) -> RcDescConst(rcDescNoscan()),
         _ -> {
             let lc = mctx.mcLayout;
-            let flatOpt: Option (List Int) = match nullableBoxedAdtSpec(lc, adtTy) {
+            let flatOpt: Option (List Int, Bool) = match nullableBoxedAdtSpec(lc, adtTy) {
                 Some(nb) -> {
                     let effFts = effectiveAdtFieldTypes(lc, adtTy, nb.nbPayloadFields);
                     tryFlatPtrFieldOffsets(mctx, effFts, None, 0)
@@ -1132,7 +1177,7 @@ pub def ensureRcDescForAdt(mctx: ModEmitCtx, adtTy: Type, adtName: String, targs
                     } else None,
             };
             match flatOpt {
-                Some(offs) -> registerFlatPtrLayoutDesc(mctx, offs),
+                Some((offs, allSt)) -> registerFlatPtrLayoutDesc(mctx, offs, allSt),
                 None -> {
                     let key = "adt:" + adtInstKey(adtTy);
                     registerRcDesc(
@@ -1173,7 +1218,7 @@ pub def ensureRcDescForClosure(
         let (_, envAlign) = structSizeAndAlignFor(lc, fvSidraTys, mctx.mcPtrSize);
         let envBaseOff = alignUp(mctx.mcPtrSize, envAlign);
         match tryFlatPtrFieldOffsets(mctx, fvSidraTys, Some(fvSelfFlags), envBaseOff) {
-            Some(offs) -> registerFlatPtrLayoutDesc(mctx, offs),
+            Some((offs, allSt)) -> registerFlatPtrLayoutDesc(mctx, offs, allSt),
             None -> {
                 let fvLlvmTys = listMap(fvSidraTys, ft -> getValLlvmType(lc, ft));
                 let envStructTy = formatLlvmStructType(fvLlvmTys);
@@ -1279,7 +1324,7 @@ pub def ensureRcDescForCell(mctx: ModEmitCtx, elemTy: Type): RcDescRef =
                 },
             };
             match flatOpt {
-                Some(offs) -> registerFlatPtrLayoutDesc(mctx, offs),
+                Some((offs, allSt)) -> registerFlatPtrLayoutDesc(mctx, offs, allSt),
                 None -> {
                     let key = "cell:" + adtInstKey(elemTy);
                     registerRcDesc(
@@ -1463,16 +1508,16 @@ pub def emitRcFreeTok(mctx: ModEmitCtx, fctx: FnEmitCtx, tokPtr: String): Void =
         emitLine(fctx, "call void " + sym + "(ptr " + tokPtr + ")")
     }
 
-pub def rcMayBeMt(mctx: ModEmitCtx): Bool =
-    !isFreestandingMode()
-        && (!mctx.mcOpts.coRcCanUsePureStOnly || mctx.mcOpts.coRcProgramHasConc || mctx.mcHasExports || mctx.mcHasCallbacks)
-
 // Synchronized mutable RC slot write (`Cell`, inline `Cell`, `MutArray`):
-//   - In pure ST programs (no conc/pin/export/callback) or stack containers: direct load/store.
-//   - In concurrent/pin/export programs: checks container header `rc < 0` (true MT object).
-//     If container is MT (`rc < 0`), upgrades `rawNewValOpt` to MT (`MT -> MT` invariant),
-//     swaps under `rc_mt_cycle_lock()` / `rc_mt_cycle_unlock_mut()` (bumping `gRcMtSlotMutVer`),
-//     and returns the old packed slot value so the caller drops it OUTSIDE all locks!
+//   - All callers (`Cell`, inline-`Cell` ADT, `MutArray`) are `!Send` containers, so via
+//     the verified single source of truth `rcMutSlotNeedsMtSync`, they can ONLY transition
+//     to `rc < 0` when `gcPin` is present (`coRcProgramHasGcPin`).
+//   - When `!rcMutSlotNeedsMtSync(...)`: direct non-atomic load/store (zero atomic header load,
+//     zero `rc_mark_mt_managed`, zero `rc_mt_cycle_lock` / `rc_mt_cycle_unlock_mut`).
+//   - When `gcPin` is present: checks container header `rc < 0` (true MT object), upgrades
+//     `rawNewValOpt` to MT (`MT -> MT` invariant), swaps under `rc_mt_cycle_lock()` /
+//     `rc_mt_cycle_unlock_mut()` (bumping `gRcMtSlotMutVer`), and returns the old packed slot
+//     value so the caller drops it outside all locks.
 pub def emitRcSyncedSlotSwap(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -1484,9 +1529,17 @@ pub def emitRcSyncedSlotSwap(
     rawNewValOpt: Option String,
     tbaaTag: String
 ): String = {
-    if (!rcMayBeMt(mctx)) {
+    let needsMtSync = !isFreestandingMode() && rcMutSlotNeedsMtSync(
+        true,
+        false,
+        true,
+        mctx.mcOpts.coRcProgramHasConc,
+        mctx.mcOpts.coRcProgramHasGcPin,
+        mctx.mcHasExports || mctx.mcHasCallbacks
+    );
+    if (!needsMtSync) {
         let oldV = emitLoadMeta(fctx, slotLlvmTy, slotPtr, tbaaTag, "");
-        emitAtomicPtrSafeStoreMeta(fctx, valTy, slotLlvmTy, packedNewVal, slotPtr, tbaaTag);
+        emitStoreMeta(fctx, slotLlvmTy, packedNewVal, slotPtr, tbaaTag);
         oldV
     } else {
         let hdrPtr = emitAssign(fctx, "getelementptr inbounds i8, ptr " + containerPtr + ", i64 -8");
@@ -1595,7 +1648,8 @@ pub def emitRcResetAdt(
     else {
         let isMt = srcMode == RcBiasedMt;
         let modeTag = if (isMt) "mt" else "st";
-        let key = "rc_reset:" + modeTag + ":" + adtInstKey(scrutTy) + ":" + intToStr(srcTag) + ":" + formatIntListKey(keptFieldIdxs);
+        let (scrutKey, _) = rcTypeCacheKeyIn(mctx.mcLayout.clcEnv, scrutTy);
+        let key = "rc_reset:" + modeTag + ":" + scrutKey + ":" + intToStr(srcTag) + ":" + formatIntListKey(keptFieldIdxs);
         let sym = match mapGet(mctx.mcInlineHelpers, key) {
             Some(existing) -> existing,
             None -> {
@@ -1606,11 +1660,12 @@ pub def emitRcResetAdt(
                     let lc = mctx.mcLayout;
                     let (adtStorageTy, payloadOff, effFts) = resolveBoxedVariantFieldTypes(mctx, scrutTy, srcTag);
                     let structTy = formatLlvmStructType(mapValLlvmTypes(lc, effFts));
-                    let childMode = rcDefaultContentionMode(mctx);
 
                     let hdr = emitAssign(h, "getelementptr inbounds i8, ptr %p, i64 -8");
                     let metaPtr = emitAssign(h, "getelementptr inbounds i8, ptr %p, i64 -4");
-                    let rc = emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4");
+                    let rc =
+                        if (isMt) emitAssign(h, "load atomic i32, ptr " + hdr + " monotonic, align 4")
+                        else emitAssign(h, "load i32, ptr " + hdr + ", align 4");
                     let isSt1 = emitAssign(h, "icmp eq i32 " + rc + ", 1");
 
                     let stChkBlk = appendBlock(h, "rst.st.chk");
@@ -1642,7 +1697,7 @@ pub def emitRcResetAdt(
                         emitCondBr(h, stillMt1, mtChkBlk, sharedBlk);
 
                         // Reject both `buffered` (bit 8) and `mayCycle` (bit 9) on MT reset so
-                        // `gRcMtRoots` objects never race with `rc_try_retain_mt` or bypass unregister!
+                        // `gRcMtRoots` objects never race with `rc_try_retain_mt` or skip unregister.
                         setInsertBlock(h, mtChkBlk);
                         let metaMt = emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4");
                         let rejectMask = intToStr(rcReuseMtMetaRejectMask());
@@ -1658,7 +1713,7 @@ pub def emitRcResetAdt(
                         emitCondBrProf(h, isSt1, stChkBlk, sharedBlk, profHotTrue(mctx));
 
                         setInsertBlock(h, stChkBlk);
-                        let metaSt = emitAssign(h, "load atomic i32, ptr " + metaPtr + " monotonic, align 4");
+                        let metaSt = emitAssign(h, "load i32, ptr " + metaPtr + ", align 4");
                         let bufSt = emitAssign(h, "and i32 " + metaSt + ", 256");
                         let nbufSt = emitAssign(h, "icmp eq i32 " + bufSt + ", 0");
                         emitCondBrProf(h, nbufSt, uniqBlk, sharedBlk, profHotTrue(mctx))
@@ -1687,14 +1742,14 @@ pub def emitRcResetAdt(
                                 let fLlvm = getStructFieldLlvmType(lc, ft);
                                 let rawFv = emitLoad(h, fLlvm, fPtr);
                                 let fv = unpackStructFieldVal(h, ft, rawFv);
-                                emitRcDropValue(mctx, h, fv, ft, childMode, true)
+                                emitRcDropValue(mctx, h, fv, ft, rcModeForTy(mctx, ft), true)
                             }
                         })
                     };
                     emitTermLine(h, "ret ptr %p");
 
                     // Shared / Immortal / Buffered fallback path:
-                    // MUST dup every kept RC field BEFORE dropping `%p` (prevents MT racing UAF!).
+                    // MUST dup every kept RC field BEFORE dropping `%p` (preserves child liveness).
                     setInsertBlock(h, sharedBlk);
                     let anySharedDup = cell false;
                     eachListIndexed(effFts, (i: Int, ft: Type) -> {
@@ -1716,7 +1771,7 @@ pub def emitRcResetAdt(
                                 let fLlvm = getStructFieldLlvmType(lc, ft);
                                 let rawFv = emitLoad(h, fLlvm, fPtr);
                                 let fv = unpackStructFieldVal(h, ft, rawFv);
-                                emitRcDupValue(mctx, h, fv, ft, childMode, true)
+                                emitRcDupValue(mctx, h, fv, ft, rcModeForTy(mctx, ft), true)
                             }
                         })
                     };
@@ -1865,7 +1920,7 @@ pub def emitDropBoxedAdtFields(
     if (!isFreestandingMode() && rcClassifyTy(mctx, adtTy) != RtkNone) {
         let adtName = tyConName(adtTy);
         let targs = extractTypeArgs(adtTy);
-        emitRcOpOnBoxedAdtPtr(mctx, fctx, adtPtr, adtTy, adtName, targs, RvoDrop(rcDefaultContentionMode(mctx), true))
+        emitRcOpOnBoxedAdtPtr(mctx, fctx, adtPtr, adtTy, adtName, targs, RvoDrop(rcModeForTy(mctx, adtTy), true))
     }
 
 pub def emitJoinCleanupsTo(mctx: ModEmitCtx, fctx: FnEmitCtx, targetDepth: Int): Void = {
@@ -1888,7 +1943,7 @@ pub def emitJoinCleanupsTo(mctx: ModEmitCtx, fctx: FnEmitCtx, targetDepth: Int):
                     JcDropCell(cellPtr, elemTy) ->
                         if (rcClassifyTy(mctx, elemTy) != RtkNone) {
                             let curVal = emitLoad(fctx, getValLlvmType(mctx.mcLayout, elemTy), cellPtr);
-                            emitRcDropValue(mctx, fctx, curVal, elemTy, rcDefaultContentionMode(mctx), true)
+                            emitRcDropValue(mctx, fctx, curVal, elemTy, rcModeForTy(mctx, elemTy), true)
                         },
                     JcDropStackAdt(adtPtr, adtTy) ->
                         emitDropBoxedAdtFields(mctx, fctx, adtPtr, adtTy),

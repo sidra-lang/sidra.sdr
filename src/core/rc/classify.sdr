@@ -12,17 +12,18 @@ use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listMap}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapLen}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith}
 use builtins.{isFreestandingMode, isCFnPtrTypedIntrinsic}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    schemeBody, typesEqual, eachChild, anyChild
+    VarDecl, schemeBody, typesEqual, eachChild, anyChild
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst}
 use infer.unify.{buildPairMap}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, EscapeInfo, ContainerPlan, ContainerGroup, ScopeRegion,
-    TaggedTerm, TmApplyDir, TmMakeCls, TmMakeData,
+    TaggedTerm, TmVar, TmApplyDir, TmMakeCls, TmMakeData,
     typeHeadName, extractTypeArgs
 }
 use core.layout.{
@@ -35,7 +36,7 @@ use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellP
 use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack}
 use core.rc.mt_kernel.{
     ConcPublishKind, PubNone,
-    rcClassifyPublishKind, rcPublishRequiresMarkMt, rcShouldSpecializeStOnly
+    rcClassifyPublishKind, rcPublishRequiresMarkMt, rcShouldSpecializeStOnly, rcAllowMtReachNarrowing
 }
 use core.rc.cycle_kernel.{
     CycleCapKind, CckNone, CckImmutable, CckMutableCellOrArr, CckClosure, CckConcContainer,
@@ -56,6 +57,7 @@ pub data RcClassifyCtx {
     rccProgramHasConc: Bool,
     rccProgramHasGcPin: Bool,
     rccProgramHasL3Eff: Bool,
+    rccMtReachable: Option (Map String Bool),
     rccTypeKindMemo: Map String RcTypeKind,
     rccTypeModeMemo: Map String RcMode,
     rccNonSendMemo: Map String Bool,
@@ -123,12 +125,349 @@ def programHasConcurrency(prog: CoreProgram): Bool =
     })
     || any(prog.coreGlobals, (g: GlobalValDef) -> termUsesConcBoundary(g.gvInit))
 
+def termUsesCFnPtr(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) if (isCFnPtrTypedIntrinsic(vd.vname)) -> true,
+    _ -> anyChild(tm, termUsesCFnPtr),
+}
+
+def programHasExportsOrCallbacks(prog: CoreProgram): Bool =
+    (match prog.coreCExports { Nil -> false, _ -> true })
+    || any(prog.coreFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> termUsesCFnPtr(fd.fnBody),
+        None -> false,
+    })
+    || any(prog.coreGlobals, (g: GlobalValDef) -> termUsesCFnPtr(g.gvInit))
+
+// Mode- and effect-erased canonical key for `TyArr` signatures so publish-boundary
+// closure reachability matches closures regardless of effect/mode annotations.
+def writeErasedSigKeyRec(
+    layout: LayoutEnv,
+    b: Bytes,
+    ty0: Type,
+    depth: Int,
+    hasTyVar: Cell Bool
+): Void =
+    if (depth >= 32) {
+        hasTyVar <- true
+    } else {
+        let ty = unwrapTransparentTypeIn(layout, ty0);
+        match ty {
+            TyVoid -> bytesPushByte(b, 86),
+            TyVar(_) -> hasTyVar <- true,
+            TyFresh(_) -> hasTyVar <- true,
+            TyCon(n) ->
+                if (n == "Void") bytesPushByte(b, 86)
+                else {
+                    bytesPushStr(b, "C:");
+                    bytesPushStr(b, n)
+                },
+            TyTuple(es) -> {
+                bytesPushStr(b, "T(");
+                let first = cell true;
+                forEach(es, e -> {
+                    if (!@first) bytesPushByte(b, 44);
+                    first <- false;
+                    writeErasedSigKeyRec(layout, b, e, depth + 1, hasTyVar)
+                });
+                bytesPushByte(b, 41)
+            },
+            TyComp(f, a) -> {
+                bytesPushStr(b, "A(");
+                writeErasedSigKeyRec(layout, b, f, depth + 1, hasTyVar);
+                bytesPushByte(b, 44);
+                writeErasedSigKeyRec(layout, b, a, depth + 1, hasTyVar);
+                bytesPushByte(b, 41)
+            },
+            TyArr(_, _, ps, r) -> {
+                bytesPushStr(b, "F(");
+                let first = cell true;
+                forEach(ps, p -> {
+                    if (!@first) bytesPushByte(b, 44);
+                    first <- false;
+                    writeErasedSigKeyRec(layout, b, p, depth + 1, hasTyVar)
+                });
+                bytesPushStr(b, "->");
+                writeErasedSigKeyRec(layout, b, r, depth + 1, hasTyVar);
+                bytesPushByte(b, 41)
+            },
+        }
+    }
+
+pub def erasedFnSigKeyIn(layout: LayoutEnv, ty: Type): (String, Bool) = {
+    let b = bytesNew();
+    let hasTv = cell false;
+    writeErasedSigKeyRec(layout, b, ty, 0, hasTv);
+    (bytesToString(b), @hasTv)
+}
+
+def typeHasArrOrVar(ty: Type): Bool = match ty {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(_) -> true,
+    TyFresh(_) -> true,
+    TyArr(_, _, _, _) -> true,
+    TyTuple(es) -> any(es, typeHasArrOrVar),
+    TyComp(f, a) -> typeHasArrOrVar(f) || typeHasArrOrVar(a),
+}
+
+// Fast memo/helper cache key that preserves arrow signatures (`erasedFnSigKeyIn`)
+// ONLY when `ty` actually contains a `TyArr` or type variable, avoiding `Bytes`
+// allocation and transparent-newtype unwrapping on the common non-closure fast path.
+pub def rcTypeCacheKeyIn(layout: LayoutEnv, ty: Type): (String, Bool) = match ty {
+    TyVoid -> ("$V", false),
+    TyCon(n) -> (n, false),
+    _ ->
+        if (!typeHasArrOrVar(ty)) (adtInstKey(ty), false)
+        else {
+            let (ek, hasTv) = erasedFnSigKeyIn(layout, ty);
+            ("E:" + ek, hasTv)
+        },
+}
+
+// Conservative superset of `!isRodataTypeImmutableFast` for global MT-seed detection:
+// returns `true` ONLY for deeply immutable value types that never trigger
+// `rc_mark_mt_managed` during global initialization (`rcGlobalNeedsMtBeforeImmortal`).
+def typeIsDeeplyImmutableForMtSeedRec(
+    layout: LayoutEnv,
+    adtReg: Map String AdtInfo,
+    ty0: Type,
+    visiting: List String,
+    depth: Int
+): Bool =
+    if (depth >= 32) false
+    else {
+        let ty = unwrapTransparentTypeIn(layout, ty0);
+        match ty {
+            TyVoid -> true,
+            TyVar(_) -> false,
+            TyFresh(_) -> false,
+            TyArr(_, _, _, _) -> false,
+            TyTuple(es) -> all(es, e -> typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, e, visiting, depth + 1)),
+            TyCon(n) ->
+                if (n == "Int" || n == "Int32" || n == "Int64" || n == "UInt16"
+                    || n == "Float" || n == "Float32" || n == "Char" || n == "Bool"
+                    || n == "String" || n == "Void") true
+                else if (listContainsRcStr(visiting, n)) true
+                else if (isAdtSidraTypeIn(layout, ty)) match mapGet(adtReg, n) {
+                    Some(ai) if (!ai.isCStruct) -> {
+                        let nextVis = Cons(n, visiting);
+                        all(ai.variants, (vi: VariantInfo) ->
+                            all(vi.fieldTypes, ft -> typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, ft, nextVis, depth + 1))
+                        )
+                    },
+                    _ -> false,
+                } else false,
+            TyComp(_, _) -> {
+                let bn = typeHeadName(ty) ?? "";
+                let targs = extractTypeArgs(ty);
+                if (bn == "Simd") true
+                else if (bn == "ImmArray")
+                    all(targs, ta -> typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, ta, visiting, depth + 1))
+                else if (bn == "Cell" || bn == "MutArray" || bn == "MVar" || bn == "Chan"
+                    || bn == "Task" || bn == "Actor" || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") false
+                else if (isAdtSidraTypeIn(layout, ty)) {
+                    if (!all(targs, ta -> typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, ta, visiting, depth + 1))) false
+                    else if (listContainsRcStr(visiting, bn)) true
+                    else match mapGet(adtReg, bn) {
+                        Some(ai) if (!ai.isCStruct) -> {
+                            let nextVis = Cons(bn, visiting);
+                            all(ai.variants, (vi: VariantInfo) ->
+                                all(vi.fieldTypes, ft ->
+                                    match ft {
+                                        TyVar(_) -> true,
+                                        _ -> typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, ft, nextVis, depth + 1),
+                                    }
+                                )
+                            )
+                        },
+                        _ -> false,
+                    }
+                } else false
+            },
+        }
+    }
+
+// Closed-world publish-boundary MT type-reachability analysis:
+// Computes the exact transitive closure of heap types reachable from all concurrency
+// publish boundaries (`Task`/`Fiber`/`Actor`/`Chan`/`MVar`/`parTabulate`/`gcPin`),
+// non-deeply-immutable `Send` globals, and matching `TmMakeCls` captured environments.
+// Returns `None` (fail-closed: all `Send` types remain `RcBiasedMt`) whenever
+// `rcAllowMtReachNarrowing` rejects closed-world narrowing (incremental `--dev`, C exports
+// or callbacks, non-direct concurrency intrinsic reference, `TyVar`, or budget overflow).
+def computeMtReachableTypes(
+    prog: CoreProgram,
+    layout: LayoutEnv,
+    hasConc: Bool,
+    hasGcPin: Bool,
+    isIncrementalDev: Bool
+): Option (Map String Bool) =
+    if (!hasConc && !hasGcPin) Some(mapNew())
+    else {
+        let hasExportsOrCbs = programHasExportsOrCallbacks(prog);
+        if (!rcAllowMtReachNarrowing(isIncrementalDev, hasExportsOrCbs, false)) None
+        else {
+            let adtReg = prog.coreAdtReg;
+            let bailout = cell false;
+            let clsBySig: Map String (List String) = mapWithCapacity(64);
+            let workRev: Cell (List Type) = cell Nil;
+
+            let scanTerm = (tm: TaggedTerm) ->
+                if (!@bailout) {
+                    match tm.tnode {
+                        TmMakeCls(vd, cls, _) -> {
+                            let clsTy = unwrapTransparentTypeIn(layout, schemeBody(vd.vscm));
+                            match clsTy {
+                                TyArr(_, _, _, _) -> match mapGet(prog.coreFns, cls.clsEntry) {
+                                    None -> bailout <- true,
+                                    Some(cfd) -> {
+                                        let hasNonSendFv =
+                                            if (hasGcPin) false
+                                            else any(cfd.fnFvs, (fv: VarDecl) ->
+                                                typeIsIntrinsicNonSendRec(adtReg, schemeBody(fv.vscm), Nil)
+                                            );
+                                        if (!hasNonSendFv) {
+                                            let (sigKey, hasTv) = erasedFnSigKeyIn(layout, clsTy);
+                                            if (hasTv) bailout <- true
+                                            else {
+                                                let prev = mapGet(clsBySig, sigKey) ?? Nil;
+                                                mapInsert(clsBySig, sigKey, Cons(cls.clsEntry, prev))
+                                            }
+                                        }
+                                    },
+                                },
+                                _ -> (),
+                            };
+                            eachChild(tm, scanTerm)
+                        },
+                        TmApplyDir(vd, args) -> {
+                            if (isConcBoundaryIntrinsic(vd.vname)) {
+                                workRev <- Cons(schemeBody(tm.tscm), @workRev);
+                                forEach(args, a -> workRev <- Cons(schemeBody(a.tscm), @workRev))
+                            };
+                            eachChild(tm, scanTerm)
+                        },
+                        TmVar(nm) ->
+                            if (isConcBoundaryIntrinsic(nm)) bailout <- true,
+                        _ -> eachChild(tm, scanTerm),
+                    }
+                };
+
+            forEach(prog.coreFnNames, fnm ->
+                if (!@bailout) {
+                    forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> scanTerm(fd.fnBody))
+                }
+            );
+            forEach(prog.coreGlobals, (g: GlobalValDef) ->
+                if (!@bailout) {
+                    scanTerm(g.gvInit);
+                    if (hasConc
+                        && !typeIsIntrinsicNonSendRec(adtReg, g.gvTy, Nil)
+                        && !typeIsDeeplyImmutableForMtSeedRec(layout, adtReg, g.gvTy, Nil, 0)) {
+                        workRev <- Cons(g.gvTy, @workRev)
+                    }
+                }
+            );
+
+            let mtReach: Map String Bool = mapWithCapacity(128);
+            let visitedAgg: Map String Bool = mapWithCapacity(64);
+            let stepsLeft = cell 8192;
+
+            while (!@bailout && (match @workRev { Nil -> false, _ -> true })) {
+                match @workRev {
+                    Nil -> (),
+                    Cons(ty0, rest) -> {
+                        workRev <- rest;
+                        if (@stepsLeft <= 0 || !typeSizeWithinBudget(ty0, 96)) {
+                            bailout <- true
+                        } else {
+                            stepsLeft <- @stepsLeft - 1;
+                            let heapTy = unwrapHeapTargetTypeIn(layout, ty0);
+                            if (!typeSizeWithinBudget(heapTy, 96)) {
+                                bailout <- true
+                            } else match heapTy {
+                                TyVoid -> (),
+                                TyVar(_) -> bailout <- true,
+                                TyFresh(_) -> bailout <- true,
+                                TyTuple(es) -> {
+                                    let tk = adtInstKey(heapTy);
+                                    if (!mapContains(visitedAgg, tk)) {
+                                        mapInsert(visitedAgg, tk, true);
+                                        forEach(es, e -> workRev <- Cons(e, @workRev))
+                                    }
+                                },
+                                TyArr(_, _, _, _) -> {
+                                    let (sigKey, hasTv) = erasedFnSigKeyIn(layout, heapTy);
+                                    if (hasTv) bailout <- true
+                                    else if (!mapContains(mtReach, sigKey)) {
+                                        mapInsert(mtReach, sigKey, true);
+                                        forEach(mapGet(clsBySig, sigKey) ?? Nil, entryNm ->
+                                            match mapGet(prog.coreFns, entryNm) {
+                                                Some(cfd) ->
+                                                    forEach(cfd.fnFvs, (fv: VarDecl) ->
+                                                        workRev <- Cons(schemeBody(fv.vscm), @workRev)
+                                                    ),
+                                                None -> bailout <- true,
+                                            }
+                                        )
+                                    }
+                                },
+                                TyCon(n) -> {
+                                    let (k, hasTv) = erasedFnSigKeyIn(layout, heapTy);
+                                    if (hasTv) bailout <- true
+                                    else if (!mapContains(mtReach, k)) {
+                                        mapInsert(mtReach, k, true);
+                                        if (isAdtSidraTypeIn(layout, heapTy)) {
+                                            match mapGet(adtReg, n) {
+                                                Some(ai) if (!ai.isCStruct) ->
+                                                    forEach(ai.variants, (vi: VariantInfo) ->
+                                                        forEach(vi.fieldTypes, ft -> workRev <- Cons(ft, @workRev))
+                                                    ),
+                                                _ -> (),
+                                            }
+                                        }
+                                    }
+                                },
+                                TyComp(_, _) -> {
+                                    let (k, hasTv) = erasedFnSigKeyIn(layout, heapTy);
+                                    if (hasTv) bailout <- true
+                                    else if (!mapContains(mtReach, k)) {
+                                        mapInsert(mtReach, k, true);
+                                        let targs = extractTypeArgs(heapTy);
+                                        forEach(targs, ta -> workRev <- Cons(ta, @workRev));
+                                        let bn = typeHeadName(heapTy) ?? "";
+                                        if (isAdtSidraTypeIn(layout, heapTy)) {
+                                            match mapGet(adtReg, bn) {
+                                                Some(ai) if (!ai.isCStruct) -> {
+                                                    let sub = buildPairMap(ai.typeParams, targs);
+                                                    forEach(ai.variants, (vi: VariantInfo) ->
+                                                        forEach(vi.fieldTypes, ft ->
+                                                            workRev <- Cons(applyExplicitSubst(ft, sub), @workRev)
+                                                        )
+                                                    )
+                                                },
+                                                _ -> (),
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            };
+
+            if (rcAllowMtReachNarrowing(isIncrementalDev, hasExportsOrCbs, @bailout)) Some(mtReach)
+            else None
+        }
+    }
+
 pub def buildRcClassifyCtxWithOverrides(
     prog: CoreProgram,
     enableInlineCells: Bool,
     forceHasConc: Bool,
     forceHasGcPin: Bool,
-    forceHasL3Eff: Bool
+    forceHasL3Eff: Bool,
+    isIncrementalDev: Bool
 ): RcClassifyCtx = {
     let inlinePlan =
         if (enableInlineCells && !isFreestandingMode()) computeInlineCellPlan(prog)
@@ -145,13 +484,17 @@ pub def buildRcClassifyCtxWithOverrides(
         mapNew(),
         mapNew()
     );
+    let hasConc = forceHasConc || programHasConcurrency(prog);
+    let hasGcPin = forceHasGcPin || programHasGcPin(prog);
+    let mtReach = computeMtReachableTypes(prog, layout, hasConc, hasGcPin, isIncrementalDev);
     RcClassifyCtx {
         rccProg: prog,
         rccLayout: layout,
         rccInlinePlan: inlinePlan,
-        rccProgramHasConc: forceHasConc || programHasConcurrency(prog),
-        rccProgramHasGcPin: forceHasGcPin || programHasGcPin(prog),
+        rccProgramHasConc: hasConc,
+        rccProgramHasGcPin: hasGcPin,
         rccProgramHasL3Eff: forceHasL3Eff || programHasL3Effects(prog),
+        rccMtReachable: mtReach,
         rccTypeKindMemo: mapWithCapacity(256),
         rccTypeModeMemo: mapWithCapacity(256),
         rccNonSendMemo: mapWithCapacity(256),
@@ -160,8 +503,11 @@ pub def buildRcClassifyCtxWithOverrides(
     }
 }
 
+pub def buildRcClassifyCtxWithMode(prog: CoreProgram, enableInlineCells: Bool, isIncrementalDev: Bool): RcClassifyCtx =
+    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, isIncrementalDev)
+
 pub def buildRcClassifyCtx(prog: CoreProgram, enableInlineCells: Bool): RcClassifyCtx =
-    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false)
+    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, false)
 
 def typeHasTyVarRc(ty: Type): Bool = match ty {
     TyVar(_) -> true,
@@ -418,16 +764,39 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
     },
 }
 
-def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool = {
+def typeIsIntrinsicNonSendIn(
+    adtReg: Map String AdtInfo,
+    nonSendMemo: Map String Bool,
+    ty: Type
+): Bool = {
     let key = adtInstKey(ty);
-    match mapGet(ctx.rccNonSendMemo, key) {
+    match mapGet(nonSendMemo, key) {
         Some(v) -> v,
         None -> {
-            let v = typeIsIntrinsicNonSendRec(ctx.rccProg.coreAdtReg, ty, Nil);
-            mapInsert(ctx.rccNonSendMemo, key, v);
+            let v = typeIsIntrinsicNonSendRec(adtReg, ty, Nil);
+            mapInsert(nonSendMemo, key, v);
             v
         },
     }
+}
+
+def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
+    typeIsIntrinsicNonSendIn(ctx.rccProg.coreAdtReg, ctx.rccNonSendMemo, ty)
+
+def typeMayBePublishedMtIn(
+    layout: LayoutEnv,
+    mtReachOpt: Option (Map String Bool),
+    ty0: Type
+): Bool = match mtReachOpt {
+    None -> true,
+    Some(mtMap) -> {
+        let heapTy = unwrapHeapTargetTypeIn(layout, ty0);
+        if (!typeSizeWithinBudget(heapTy, 96)) true
+        else {
+            let (sigKey, hasTv) = erasedFnSigKeyIn(layout, heapTy);
+            hasTv || mapContains(mtMap, sigKey)
+        }
+    },
 }
 
 // Fast memoized check for whether a value structurally owns a `ForeignPtr` (directly or inside
@@ -485,34 +854,47 @@ pub def typeContainsForeignPtr(ctx: RcClassifyCtx, ty: Type): Bool = {
     }
 }
 
-def rcTypeModeRec(ctx: RcClassifyCtx, ty0: Type, visiting: List String, depth: Int): RcMode = {
-    let ty = unwrapTransparentTypeIn(ctx.rccLayout, ty0);
-    let kind = classifyRcTypeKind(ctx, ty);
+def rcTypeModeInRec(
+    layout: LayoutEnv,
+    adtReg: Map String AdtInfo,
+    hasConc: Bool,
+    hasGcPin: Bool,
+    mtReachOpt: Option (Map String Bool),
+    kindMemo: Map String RcTypeKind,
+    nonSendMemo: Map String Bool,
+    ty0: Type,
+    visiting: List String,
+    depth: Int
+): RcMode = {
+    let ty = unwrapTransparentTypeIn(layout, ty0);
+    let kind = classifyRcTypeKindIn(layout, adtReg, kindMemo, ty);
     match kind {
         RtkNone -> RcNone,
         RtkHeapPtr(_, _) -> {
-            let alwaysMt = typeHasAlwaysMtHandleRec(ctx.rccProg.coreAdtReg, ty, Nil);
+            let alwaysMt = typeHasAlwaysMtHandleRec(adtReg, ty, Nil);
             let isNonSend =
-                if (!ctx.rccProgramHasConc && !ctx.rccProgramHasGcPin) false
-                else typeIsIntrinsicNonSend(ctx, ty);
+                if (!hasConc && !hasGcPin) false
+                else typeIsIntrinsicNonSendIn(adtReg, nonSendMemo, ty);
+            let mayBePubMt =
+                if (!hasConc && !hasGcPin) false
+                else typeMayBePublishedMtIn(layout, mtReachOpt, ty);
             let stOnly = rcShouldSpecializeStOnly(
                 true, false, true, isNonSend, alwaysMt,
-                ctx.rccProgramHasConc, ctx.rccProgramHasGcPin
+                hasConc, hasGcPin, mayBePubMt
             );
-            let canUpgradeToMt = !isNonSend || alwaysMt || ctx.rccProgramHasGcPin;
-            let hasMultiOrMt = !stOnly && (ctx.rccProgramHasConc || ctx.rccProgramHasGcPin || alwaysMt);
+            let canUpgradeToMt = !stOnly;
+            let hasMultiOrMt = !stOnly && (hasConc || hasGcPin || alwaysMt);
             rcClassifyMode(true, false, canUpgradeToMt, hasMultiOrMt)
         },
         RtkAggregate -> {
             // Unboxed aggregates have no outer header; resolve mode by joining each field's
             // own contention mode so mixed `(!Send, Send)` tuples stay `RcBiasedMt` while
-            // all-`!Send` tuples (e.g. `(Cell Int, Cell String)`) and non-concurrent programs
-            // specialize cleanly to `RcStOnly`.
-            let alwaysMt = typeHasAlwaysMtHandleRec(ctx.rccProg.coreAdtReg, ty, Nil);
+            // all-ST tuples and non-concurrent programs specialize cleanly to `RcStOnly`.
+            let alwaysMt = typeHasAlwaysMtHandleRec(adtReg, ty, Nil);
             if (alwaysMt) RcBiasedMt
             else if (rcShouldSpecializeStOnly(
                 true, false, false, false, false,
-                ctx.rccProgramHasConc, ctx.rccProgramHasGcPin
+                hasConc, hasGcPin, true
             )) RcStOnly
             else if (depth >= 16) RcBiasedMt
             else {
@@ -523,12 +905,12 @@ def rcTypeModeRec(ctx: RcClassifyCtx, ty0: Type, visiting: List String, depth: I
                     let nextDepth = depth + 1;
                     let joinFieldList = (fs: List Type) -> {
                         let acc = cell RcNone;
-                        forEach(fs, ft -> acc <- rcModeJoin(@acc, rcTypeModeRec(ctx, ft, nextVis, nextDepth)));
+                        forEach(fs, ft -> acc <- rcModeJoin(@acc, rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, mtReachOpt, kindMemo, nonSendMemo, ft, nextVis, nextDepth)));
                         @acc
                     };
                     let joined = match ty {
                         TyTuple(es) -> joinFieldList(es),
-                        _ -> match unboxedAdtSpecIn(ctx.rccLayout, ty) {
+                        _ -> match unboxedAdtSpecIn(layout, ty) {
                             Some(spec) -> match spec.uaKind {
                                 UaStruct -> joinFieldList(spec.uaFlatFields),
                                 UaTaggedFlat -> {
@@ -557,17 +939,50 @@ def rcTypeModeRec(ctx: RcClassifyCtx, ty0: Type, visiting: List String, depth: I
     }
 }
 
-pub def rcTypeMode(ctx: RcClassifyCtx, ty: Type): RcMode = {
-    let key = adtInstKey(ty);
-    match mapGet(ctx.rccTypeModeMemo, key) {
-        Some(m) -> m,
-        None -> {
-            let m = rcTypeModeRec(ctx, ty, Nil, 0);
-            mapInsert(ctx.rccTypeModeMemo, key, m);
-            m
+pub def rcTypeModeIn(
+    layout: LayoutEnv,
+    adtReg: Map String AdtInfo,
+    hasConc: Bool,
+    hasGcPin: Bool,
+    mtReachOpt: Option (Map String Bool),
+    kindMemo: Map String RcTypeKind,
+    nonSendMemo: Map String Bool,
+    modeMemo: Map String RcMode,
+    ty: Type
+): RcMode = match ty {
+    TyVoid -> RcNone,
+    TyCon(n) ->
+        if (n == "Int" || n == "Int32" || n == "Int64" || n == "UInt16"
+            || n == "Float" || n == "Float32" || n == "Char" || n == "Bool"
+            || n == "Void" || n == "Ptr" || n == "ScopedPtr") RcNone
+        else match mapGet(modeMemo, n) {
+            Some(m) -> m,
+            None -> {
+                let m = rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
+                mapInsert(modeMemo, n, m);
+                m
+            },
         },
-    }
+    _ -> {
+        let (key, hasTv) = rcTypeCacheKeyIn(layout, ty);
+        if (hasTv) rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0)
+        else match mapGet(modeMemo, key) {
+            Some(m) -> m,
+            None -> {
+                let m = rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
+                mapInsert(modeMemo, key, m);
+                m
+            },
+        }
+    },
 }
+
+pub def rcTypeMode(ctx: RcClassifyCtx, ty: Type): RcMode =
+    rcTypeModeIn(
+        ctx.rccLayout, ctx.rccProg.coreAdtReg,
+        ctx.rccProgramHasConc, ctx.rccProgramHasGcPin, ctx.rccMtReachable,
+        ctx.rccTypeKindMemo, ctx.rccNonSendMemo, ctx.rccTypeModeMemo, ty
+    )
 
 pub def rcGlobalIsNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
     typeIsIntrinsicNonSend(ctx, ty)

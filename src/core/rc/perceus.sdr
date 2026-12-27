@@ -692,9 +692,88 @@ def allActiveEnvStackClsDeps(env: Map String VarRcInfo): List String = {
 }
 
 // Single-pass scope-aware value-dependency propagation for transitive borrowed captures
+def jpDepSentinel(jsName: String, idx: Int): String =
+    "$jp_dep$" + jsName + ":" + intToStr(idx)
+
+def jpDepPrefix(jsName: String): String =
+    "$jp_dep$" + jsName + ":"
+
+// Compute exact least fixed point over `pDepsArr[0..nJp-1]` in O(nJp^2) and strip all
+// symbolic `$jp_dep$<jsName>:<i>` placeholders without rescanning `js.jsBody`.
+def closeRecursiveJoinDeps(jsName: String, nJp: Int, pDepsArr: MutArray (List String)): Void = {
+    let pref = jpDepPrefix(jsName);
+    let sentinels: MutArray String = arrayNew(nJp, "");
+    let si = cell 0;
+    while (@si < nJp) {
+        arraySet(sentinels, @si, jpDepSentinel(jsName, @si));
+        si <- @si + 1
+    };
+    let changed = cell true;
+    let iter = cell 0;
+    while (@changed && @iter <= nJp) {
+        changed <- false;
+        iter <- @iter + 1;
+        let i = cell 0;
+        while (@i < nJp) {
+            let cur = arrayGet(pDepsArr, @i);
+            let next = cell cur;
+            let k = cell 0;
+            while (@k < nJp) {
+                if (listContainsStrP(cur, arrayGet(sentinels, @k))) {
+                    next <- appendUniqueStrs(@next, arrayGet(pDepsArr, @k))
+                };
+                k <- @k + 1
+            };
+            if (listLen(@next) > listLen(cur)) {
+                arraySet(pDepsArr, @i, @next);
+                changed <- true
+            };
+            i <- @i + 1
+        }
+    };
+    let ci = cell 0;
+    while (@ci < nJp) {
+        let stripped: Cell (List String) = cell Nil;
+        forEach(arrayGet(pDepsArr, @ci), d ->
+            if (!strStartsWith(d, pref)) stripped <- Cons(d, @stripped)
+        );
+        arraySet(pDepsArr, @ci, listRev(@stripped));
+        ci <- @ci + 1
+    }
+}
+
+def expandJoinSentinels(
+    jsName: String,
+    nJp: Int,
+    pDepsArr: MutArray (List String),
+    ds: List String
+): List String = {
+    let pref = jpDepPrefix(jsName);
+    if (!any(ds, d -> strStartsWith(d, pref))) ds
+    else {
+        let out: Cell (List String) = cell Nil;
+        forEach(ds, d ->
+            if (strStartsWith(d, pref)) {
+                let k = cell 0;
+                while (@k < nJp) {
+                    if (d == jpDepSentinel(jsName, @k)) {
+                        out <- appendUniqueStrs(@out, arrayGet(pDepsArr, @k))
+                    };
+                    k <- @k + 1
+                }
+            } else if (!listContainsStrP(@out, d)) {
+                out <- Cons(d, @out)
+            }
+        );
+        @out
+    }
+}
+
+// Single-pass value-dependency collector for stack/confined closure captures
 // (`vriStackClsFvs`). Every AST node in `tm` is visited at most once (eliminating exponential
-// re-traversal on nested `TmJoin` / `boundary` blocks) while simultaneously accumulating
-// `TmJump` argument dependencies for all active enclosing `TmJoin` labels in `joinAccs`.
+// re-traversal on nested recursive `TmJoin` / `boundary` blocks via symbolic join-parameter
+// dependency closure) while simultaneously accumulating `TmJump` argument dependencies for
+// all active enclosing `TmJoin` labels in `joinAccs`.
 // If the safety budget is ever exhausted, sets `overflowed` so callers fail closed to
 // `allActiveEnvStackClsDeps(env)` (never `Nil`), ensuring active borrowed captures are never
 // dropped prematurely.
@@ -899,40 +978,36 @@ def collectValueDepsSinglePass(
                 let pi = cell 0;
                 forEach(js.jsParams, (p: VarDecl) -> {
                     let k = @pi;
-                    if (k < nJp) joinLd <- Cons((p.vname, arrayGet(pDepsArr, k)), @joinLd);
+                    if (k < nJp) {
+                        let baseDs = arrayGet(pDepsArr, k);
+                        let initDs = if (js.jsIsRec) Cons(jpDepSentinel(js.jsName, k), baseDs) else baseDs;
+                        joinLd <- Cons((p.vname, initDs), @joinLd)
+                    };
                     pi <- k + 1
                 });
                 let jsDeps = collectValueDepsSinglePass(pc, env, js.jsBody, @joinLd, joinAccs, overflowed, budget);
-                let finalJsDeps =
-                    if (js.jsIsRec && nJp > 0 && !@overflowed) {
-                        let grew = cell false;
-                        let ri = cell 0;
-                        forEach(js.jsParams, (p: VarDecl) -> {
-                            let k = @ri;
-                            if (k < nJp) {
-                                if (listLen(arrayGet(pDepsArr, k)) > listLen(lookupVarDeps(p.vname, @joinLd))) {
-                                    grew <- true
-                                }
-                            };
-                            ri <- k + 1
-                        });
-                        if (@grew) {
-                            let joinLd2 = cell locDeps;
-                            let pi2 = cell 0;
-                            forEach(js.jsParams, (p: VarDecl) -> {
-                                let k = @pi2;
-                                if (k < nJp) joinLd2 <- Cons((p.vname, arrayGet(pDepsArr, k)), @joinLd2);
-                                pi2 <- k + 1
-                            });
-                            appendUniqueStrs(jsDeps, collectValueDepsSinglePass(pc, env, js.jsBody, @joinLd2, joinAccs, overflowed, budget))
-                        } else jsDeps
-                    } else jsDeps;
                 if (nJp > 0) {
                     match prevAcc {
                         Some(old) -> mapInsert(joinAccs, js.jsName, old),
                         None -> { let _ = mapRemove(joinAccs, js.jsName); () },
                     }
                 };
+                let finalJsDeps =
+                    if (js.jsIsRec && nJp > 0 && !@overflowed) {
+                        closeRecursiveJoinDeps(js.jsName, nJp, pDepsArr);
+                        if (mapLen(joinAccs) > 0) {
+                            mapForEach(joinAccs, (_, outerArr) -> {
+                                let oi = cell 0;
+                                let oLen = arrayLen(outerArr);
+                                while (@oi < oLen) {
+                                    let oldDs = arrayGet(outerArr, @oi);
+                                    arraySet(outerArr, @oi, expandJoinSentinels(js.jsName, nJp, pDepsArr, oldDs));
+                                    oi <- @oi + 1
+                                }
+                            })
+                        };
+                        expandJoinSentinels(js.jsName, nJp, pDepsArr, jsDeps)
+                    } else jsDeps;
                 appendUniqueStrs(ebDeps, finalJsDeps)
             },
             TmRcDup(e, _) -> collectValueDepsSinglePass(pc, env, e, locDeps, joinAccs, overflowed, budget),
@@ -967,11 +1042,12 @@ def collectJoinParamDeps(
             let recLd = cell Nil;
             let pi = cell 0;
             forEach(js.jsParams, (p: VarDecl) -> {
-                recLd <- Cons((p.vname, arrayGet(pDepsArr, @pi)), @recLd);
-                pi <- @pi + 1
+                let k = @pi;
+                recLd <- Cons((p.vname, Cons(jpDepSentinel(js.jsName, k), arrayGet(pDepsArr, k))), @recLd);
+                pi <- k + 1
             });
             let _ = collectValueDepsSinglePass(pc, env, js.jsBody, @recLd, joinAccs, overflowed, budget);
-            ()
+            if (!@overflowed) closeRecursiveJoinDeps(js.jsName, nJp, pDepsArr)
         };
         if (@overflowed) {
             let fb = allActiveEnvStackClsDeps(env);
