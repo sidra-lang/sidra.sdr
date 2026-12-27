@@ -2061,7 +2061,200 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_rck_fs.returncode == 0, f"D1 rc_cycle_kernel --freestanding verify failed:\n{r_rck_fs.stdout}\n{r_rck_fs.stderr}"
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
-        assert rck_fs_json["proved"] >= 34, rck_fs_json
+        assert rck_fs_json["proved"] >= 67, rck_fs_json
+
+        # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
+        rck_kern_mutants = [
+            (
+                "rck_batch_exceeds_eff_budget",
+                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+                "      curLen",
+            ),
+            (
+                "rck_batch_ignores_wait_matched_next_wait",
+                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+                "      if (curLen <= budget) curLen else budget",
+            ),
+            (
+                "rck_fifo_pop_reverted_to_lifo",
+                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= popPos",
+                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= (curLen - takeN) + popPos",
+            ),
+            (
+                "rck_reconfig_clears_progress",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
+                "= (0, if (newBudget < newThresh) newBudget else newThresh)",
+            ),
+            (
+                "rck_reconfig_falsely_enters_drain_mode",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
+            ),
+            (
+                "rck_buffered_touch_triggers_on_live_cooldown",
+                "    && curLen >= baseThreshold\n    && nextWait == 0",
+                "    && curLen >= baseThreshold",
+            ),
+            (
+                "rck_next_wait_skips_drain_mode",
+                "    } else if (curLenAfter >= baseThreshold) {\n        0\n    } else {",
+                "    } else if (curLenAfter >= baseThreshold) {\n        1\n    } else {",
+            ),
+            (
+                "rck_next_wait_overcools_to_max_adapt",
+                "        if (excessLive * 2 >= maxAdapt) maxAdapt\n        else excessLive * 2",
+                "        maxAdapt",
+            ),
+        ]
+        if run_mutants:
+            rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rck_kern_mutants:
+                assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rck_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "runtime" / "src"),
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rc_cycle_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+
+        rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
+        assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_cpp = run([
+                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(rc_cp_proto_path),
+            ])
+            assert r_cpp.returncode == 0, f"D1 rc_cycle_pacing_protocol verify failed ({extra_flags}):\n{r_cpp.stdout}\n{r_cpp.stderr}"
+            cpp_json = json.loads(r_cpp.stdout)
+            assert cpp_json["ok"] is True and cpp_json["failed"] == 0 and cpp_json["unknown"] == 0, cpp_json
+            assert cpp_json["obligations"][0]["reason"] == "protocol_proved_inductive", cpp_json
+            assert cpp_json["vacuity_checked"] is expect_vac and cpp_json["vacuous_actions"] == [], cpp_json
+        rc_cp_mutants = [
+            (
+                "rc_cp_push_normal_misses_trigger",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+            ),
+            (
+                "rc_cp_push_normal_over_triggers",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+                "    let post =\n        if (false) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+            ),
+            (
+                "rc_cp_buffered_touch_misses_drain",
+                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+            ),
+            (
+                "rc_cp_buffered_touch_clears_progress_at_threshold",
+                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: s.newSinceCc,",
+                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: if (s.purpleLen >= s.baseThreshold) 0 else s.newSinceCc,",
+            ),
+            (
+                "rc_cp_buffered_touch_triggers_on_live",
+                "    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(\n        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+                "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
+            ),
+            (
+                "rc_cp_reconfig_clears_progress",
+                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+                "    let (outNew, outWait) = (0, if (newBg < newTh) newBg else newTh);",
+            ),
+            (
+                "rc_cp_reconfig_enters_drain_mode",
+                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+                "    let (outNew, outWait) = (s.newSinceCc, 0);",
+            ),
+            (
+                "rc_cp_take_exceeds_eff_budget",
+                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
+                "    let takeN = curLen;",
+            ),
+            (
+                "rc_cp_drop_wait_matched_batch",
+                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
+                "    let takeN = if (curLen <= s.budget) curLen else s.budget;",
+            ),
+            (
+                "rc_cp_fifo_lifo_head_src",
+                "    let headSrc = rcCycleFifoPopSrcIdx(0, curLen, takeN);",
+                "    let headSrc = curLen - takeN;",
+            ),
+            (
+                "rc_cp_fixed_wait_ignores_live_work",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let newNextWait = s.baseThreshold;",
+            ),
+            (
+                "rc_cp_live_overcools_to_max_adapt",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            ),
+            (
+                "rc_cp_drain_mode_fails_to_set_zero",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount) else 1;",
+            ),
+            (
+                "rc_cp_trigger_while_drop_blocked",
+                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, true, 1\n    );",
+                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+            ),
+            (
+                "rc_cp_full_collect_overcool",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = if (excessLive > 0) 262144 else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            ),
+            (
+                "rc_cp_full_collect_no_cooldown",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = 1;",
+            ),
+            (
+                "rc_cp_auto_return_writes_wrong_next_wait",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+            ),
+            (
+                "rc_cp_push_normal_final_return_wrong_next_wait",
+                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
+            ),
+            (
+                "rc_cp_buffered_touch_final_return_wrong_next_wait",
+                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
+            ),
+            (
+                "rc_cp_full_collect_return_writes_wrong_next_wait",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+            ),
+        ]
+        if run_mutants:
+            rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rc_cp_mutants:
+                assert old_s in rc_cp_base, f"RC cycle-pacing mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rc_cp_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"RC cycle-pacing mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
 
         rc_dd_proto_path = repo_root / "verify" / "rc_deferred_drop_protocol.sdr"
         assert rc_dd_proto_path.exists(), f"Missing {rc_dd_proto_path}"

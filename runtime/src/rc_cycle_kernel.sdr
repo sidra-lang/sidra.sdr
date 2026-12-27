@@ -69,6 +69,7 @@ pub def rcDropDefaultExtSoftLimit(): Int = 67108864
 pub def rcCycleDefaultThreshold(): Int = 1024
 pub def rcCycleDefaultBudget(): Int = 256
 pub def rcCycleMaxBudget(): Int = 1048576
+pub def rcCycleMaxAdaptiveWait(): Int = 262144
 
 // ============================================================================
 // 2. Disjoint Upper-32-Bit `meta32` Bit-Field Kernels (Zero Overlap with `rc`)
@@ -334,6 +335,268 @@ pub verified def rcCycleThresholdClamp(req: Int): Int
 = if (req <= 0) 1
     else if (req > 1048576) 1048576
     else req
+
+// Saturating increment for `purple_new_since_cc`: capped at `rcCycleMaxBudget()` (1048576)
+// because every `effWait <= 1048576`, so saturation still satisfies `newSince >= effWait`
+// while preventing unbounded `Int` drift when `rc_drop` unbuffers entries before collection.
+pub verified def rcCycleIncNewSinceCc(curNew: Int): Int
+    requires curNew >= 0 && curNew <= 1048576
+    ensures r -> r >= curNew && r <= 1048576
+        && (curNew < 1048576 ==> r == curNew + 1)
+        && (curNew == 1048576 ==> r == 1048576)
+= if (curNew >= 1048576) 1048576 else curNew + 1
+
+// Automatic ST cycle-collection trigger gate on a newly pushed root (`rcPossibleRootImpl`):
+// Strictly prevents re-entrancy (`cycleCollecting`), deferred-drop interference
+// (`dropDraining || dropQLen > 0`), under-threshold scans (`purpleLen < baseThreshold`),
+// AND live-graph / burst livelock (`nextWait > 0 && newSinceCc < nextWait`).
+// When `nextWait == 0` (Zero-Live-Work Drain Mode or initial fresh threshold crossing),
+// any unblocked push with `purpleLen >= baseThreshold` triggers one `<= budget` FIFO pass.
+pub verified def rcCycleShouldAutoTrigger(
+    purpleLen: Int,
+    newSinceCc: Int,
+    baseThreshold: Int,
+    nextWait: Int,
+    cycleCollecting: Bool,
+    dropDraining: Bool,
+    dropQLen: Int
+): Bool
+    requires purpleLen >= 0 && newSinceCc >= 0 && newSinceCc <= 1048576 && dropQLen >= 0
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    ensures r ->
+        ((cycleCollecting || dropDraining || dropQLen > 0) ==> !r)
+        && (purpleLen < baseThreshold ==> !r)
+        && ((nextWait > 0 && newSinceCc < nextWait) ==> !r)
+        && ((nextWait > 0 && newSinceCc == 0) ==> !r)
+        && (r <==> (!cycleCollecting && !dropDraining && dropQLen == 0
+             && purpleLen >= baseThreshold
+             && (nextWait == 0 || newSinceCc >= nextWait)))
+= !cycleCollecting
+    && !dropDraining
+    && dropQLen == 0
+    && purpleLen >= baseThreshold
+    && (nextWait == 0 || newSinceCc >= nextWait)
+
+// Automatic ST cycle-collection trigger gate on an already-buffered root touch (`rcPossibleRootImpl`):
+//   - Cooldown or steady state (`nextWait > 0`): STRICTLY NEVER triggers (`!r`),
+//     guaranteeing zero repeated scans on hot live graphs and zero burst livelock.
+//   - Productive Zero-Excess-Live Drain Mode (`nextWait == 0`, entered ONLY when a pass
+//     satisfied `scanBlackSteps <= 4 * logicalWhiteCount` and left `curLen >= baseThreshold`):
+//     triggers one bounded FIFO pass whenever unblocked (`!cycleCollecting && !dropDraining
+//     && dropQLen == 0`). When `budget == 1`, a new push alone maintains `purpleLen`, while
+//     this buffered-touch drain step strictly shrinks `purpleLen` by 1 per touch.
+pub verified def rcCycleShouldTriggerOnBufferedTouch(
+    curLen: Int,
+    baseThreshold: Int,
+    nextWait: Int,
+    cycleCollecting: Bool,
+    dropDraining: Bool,
+    dropQLen: Int
+): Bool
+    requires curLen >= 0 && dropQLen >= 0
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    ensures r ->
+        ((cycleCollecting || dropDraining || dropQLen > 0) ==> !r)
+        && (curLen < baseThreshold ==> !r)
+        && (nextWait > 0 ==> !r)
+        && (r <==> (!cycleCollecting && !dropDraining && dropQLen == 0
+             && curLen >= baseThreshold
+             && nextWait == 0))
+= !cycleCollecting
+    && !dropDraining
+    && dropQLen == 0
+    && curLen >= baseThreshold
+    && nextWait == 0
+
+// Single-source-of-truth new-push transition (`rcPossibleRootImpl` + `verify/rc_cycle_pacing_protocol.sdr`):
+// Atomically accounts for one newly buffered root (`purpleLen + 1`, saturated `newSince + 1`)
+// and decides whether an automatic ST cycle-collection step must fire on this push.
+pub verified def rcCycleOnNewPushStep(
+    purpleLenBefore: Int,
+    newSinceBefore: Int,
+    baseThreshold: Int,
+    nextWait: Int,
+    cycleCollecting: Bool,
+    dropDraining: Bool,
+    dropQLen: Int
+): (Int, Int, Bool)
+    requires purpleLenBefore >= 0 && purpleLenBefore < 1073741824
+    requires newSinceBefore >= 0 && newSinceBefore <= 1048576
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    requires dropQLen >= 0
+    ensures res -> match res {
+        (nextLen, nextNew, shouldTrig) ->
+            nextLen == purpleLenBefore + 1
+            && nextNew == rcCycleIncNewSinceCc(newSinceBefore)
+            && nextNew >= newSinceBefore && nextNew >= 1 && nextNew <= 1048576
+            && (shouldTrig <==> rcCycleShouldAutoTrigger(
+                    nextLen, nextNew, baseThreshold, nextWait,
+                    cycleCollecting, dropDraining, dropQLen))
+            && ((cycleCollecting || dropDraining || dropQLen > 0) ==> !shouldTrig)
+            && (nextLen < baseThreshold ==> !shouldTrig)
+            && ((!cycleCollecting && !dropDraining && dropQLen == 0
+                 && nextLen >= baseThreshold && nextWait == 0) ==> shouldTrig)
+    }
+= {
+    let nextLen = purpleLenBefore + 1;
+    let nextNew = rcCycleIncNewSinceCc(newSinceBefore);
+    let trig = rcCycleShouldAutoTrigger(
+        nextLen, nextNew, baseThreshold, nextWait,
+        cycleCollecting, dropDraining, dropQLen
+    );
+    (nextLen, nextNew, trig)
+}
+
+// Configuration update transition (`rt_rc_set_cycle_threshold` / `rt_rc_set_cycle_budget`):
+//   1. Strictly preserves accumulated `curNewSinceCc` (NEVER discards push progress!).
+//   2. Strictly idempotent when `(newThresh == oldThresh && newBudget == oldBudget)`
+//      (preserves BOTH `curNewSinceCc` and `curNextWait` — whether in Drain Mode `0` or cooldown!).
+//   3. When threshold or budget actually changes, sets `nextWait` to `min(newBudget, newThresh) >= 1`
+//      so the new tuning takes effect cleanly without falsely entering Drain Mode (`0`) AND without
+//      inflating `rcCycleBatchTakeCount`'s effective batch size `max(budget, nextWait)` above `newBudget`.
+pub verified def rcCycleReconfigStep(
+    oldThresh: Int,
+    oldBudget: Int,
+    newThresh: Int,
+    newBudget: Int,
+    curNewSinceCc: Int,
+    curNextWait: Int
+): (Int, Int)
+    requires oldThresh >= 1 && oldThresh <= 1048576
+    requires oldBudget >= 1 && oldBudget <= 1048576
+    requires newThresh >= 1 && newThresh <= 1048576
+    requires newBudget >= 1 && newBudget <= 1048576
+    requires curNewSinceCc >= 0 && curNewSinceCc <= 1048576
+    requires curNextWait >= 0 && curNextWait <= 1048576
+    ensures res -> match res {
+        (outNew, outWait) ->
+            outNew == curNewSinceCc
+            && outWait >= 0 && outWait <= 1048576
+            && ((newThresh == oldThresh && newBudget == oldBudget) ==> outWait == curNextWait)
+            && ((newThresh != oldThresh || newBudget != oldBudget)
+                ==> (outWait == (if (newBudget < newThresh) newBudget else newThresh)
+                     && outWait >= 1 && outWait <= newBudget && outWait <= newThresh))
+    }
+= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)
+  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)
+
+// Exact FIFO head-batch size popped by `rcCollectCyclesLocal`:
+//   - Explicit `fullCollect` (`sys.rc.collectCycles()`, thread detach, fiber exit):
+//     drains entire `purple_buf` (`r == curLen`).
+//   - Automatic incremental step (`!fullCollect`): uses wait-matched adaptive batch size
+//     `effBudget = max(budget, nextWait)` and pops `min(curLen, effBudget)`:
+//       * On first trigger / normal steady state (`nextWait <= budget`): `effBudget == budget`,
+//         strictly honoring `takeN <= budget` (`sys.rc.setCycleBudget`).
+//       * After excess-live backoff (`nextWait = W > budget`): waiting `W` pushes and popping
+//         `min(curLen, W)` roots scans any shared live subgraph once per `W` roots and guarantees
+//         net queue delta `<= 0` per wait-and-collect cycle (unconditional cross-batch queue bound!).
+pub verified def rcCycleBatchTakeCount(
+    curLen: Int,
+    budget: Int,
+    nextWait: Int,
+    fullCollect: Bool
+): Int
+    requires curLen >= 1
+    requires budget >= 1 && budget <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    ensures r -> r >= 1 && r <= curLen
+        && (fullCollect ==> r == curLen)
+        && (!fullCollect ==> (
+            r <= (if (nextWait > budget) nextWait else budget)
+            && (curLen <= (if (nextWait > budget) nextWait else budget) ==> r == curLen)
+            && (curLen > (if (nextWait > budget) nextWait else budget)
+                ==> r == (if (nextWait > budget) nextWait else budget))
+            && (nextWait <= budget ==> r <= budget)
+            && (curLen >= nextWait ==> r >= nextWait)
+        ))
+= if (fullCollect) curLen
+  else {
+      let effBudget = if (nextWait > budget) nextWait else budget;
+      if (curLen <= effBudget) curLen else effBudget
+  }
+
+// Exact FIFO head-batch source index for position `popPos in [0, takeN - 1]`.
+// Strictly selects the oldest head slice `[0 .. takeN - 1]` (never LIFO tail!).
+pub verified def rcCycleFifoPopSrcIdx(popPos: Int, curLen: Int, takeN: Int): Int
+    requires curLen >= 1 && takeN >= 1 && takeN <= curLen
+    requires popPos >= 0 && popPos < takeN
+    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos
+= popPos
+
+// Exact FIFO suffix-compaction source index for destination `dstPos in [0, curLen - takeN - 1]`.
+// Proves `dstPos < r < curLen` (strictly forward non-aliasing copy in ascending order!).
+pub verified def rcCycleFifoShiftSrcIdx(dstPos: Int, curLen: Int, takeN: Int): Int
+    requires curLen >= 1 && takeN >= 1 && takeN <= curLen
+    requires dstPos >= 0 && dstPos < curLen - takeN
+    ensures r -> r >= takeN && r < curLen && r > dstPos && r == dstPos + takeN
+= dstPos + takeN
+
+// Amortized two-mode pacing law computed after each `rcCollectCyclesLocal` pass from
+// `scanBlackSteps` (`ScanBlack` pops) and `logicalWhiteCount` (`CollectWhite` logical white
+// objects in `@whiteList.len`, including still-buffered white nodes converted to tombstones,
+// excluding previously queued tombstones freed in `MarkRoots`):
+//   Let `excessLive = max(0, scanBlackSteps - 4 * logicalWhiteCount)` and
+//   `maxAdapt = max(baseThreshold, 262144)`:
+//   1. Excess Live-Graph Cooldown (`excessLive > 0`): returns `min(2 * excessLive, maxAdapt) >= 2`,
+//      immediately exiting Drain Mode with exact lower+upper bounds (ruling out `maxAdapt` over-cooling):
+//        * Uncapped (`2 * excessLive <= maxAdapt`): `scanBlackSteps <= 4 * logicalWhiteCount + 0.5 * nextWait`.
+//        * Capped (`2 * excessLive > maxAdapt`): `nextWait == maxAdapt`, pairing with wait-matched
+//          `rcCycleBatchTakeCount` (`effBudget = max(budget, nextWait)`) to bound unblocked queue
+//          length unconditionally at `purpleLen < baseThreshold + maxAdapt`.
+//   2. Productive Zero-Excess Drain Mode (`excessLive == 0 && curLenAfter >= baseThreshold`):
+//      returns `0`, enabling bounded backlog contraction on both new pushes and buffered touches.
+//   3. Productive Steady State (`excessLive == 0 && curLenAfter < baseThreshold`):
+//      returns `min(budget, baseThreshold) >= 1`, exiting Drain Mode into incremental stepping.
+pub verified def rcCycleNextWait(
+    baseThreshold: Int,
+    budget: Int,
+    curLenAfter: Int,
+    scanBlackSteps: Int,
+    logicalWhiteCount: Int
+): Int
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires budget >= 1 && budget <= 1048576
+    requires curLenAfter >= 0
+    requires scanBlackSteps >= 0 && scanBlackSteps <= 1048576
+    requires logicalWhiteCount >= 0 && logicalWhiteCount <= 1048576
+    ensures r -> r >= 0 && r <= 1048576
+        && (r <= (if (baseThreshold > 262144) baseThreshold else 262144))
+        && ((scanBlackSteps <= logicalWhiteCount * 4 && curLenAfter >= baseThreshold) <==> r == 0)
+        && ((scanBlackSteps <= logicalWhiteCount * 4 && curLenAfter < baseThreshold)
+            ==> r == (if (budget < baseThreshold) budget else baseThreshold))
+        && (scanBlackSteps > logicalWhiteCount * 4 ==> r >= 2)
+        && ((scanBlackSteps > logicalWhiteCount * 4
+             && (scanBlackSteps - logicalWhiteCount * 4) * 2 <= (if (baseThreshold > 262144) baseThreshold else 262144))
+            ==> (r == (scanBlackSteps - logicalWhiteCount * 4) * 2
+                 && scanBlackSteps * 2 <= logicalWhiteCount * 8 + r))
+        && ((scanBlackSteps > logicalWhiteCount * 4
+             && (scanBlackSteps - logicalWhiteCount * 4) * 2 >= (if (baseThreshold > 262144) baseThreshold else 262144))
+            ==> r == (if (baseThreshold > 262144) baseThreshold else 262144))
+= {
+    let maxAdapt = if (baseThreshold > 262144) baseThreshold else 262144;
+    let credit = logicalWhiteCount * 4;
+    let excessLive = if (scanBlackSteps > credit) scanBlackSteps - credit else 0;
+    if (excessLive > 0) {
+        if (excessLive * 2 >= maxAdapt) maxAdapt
+        else excessLive * 2
+    } else if (curLenAfter >= baseThreshold) {
+        0
+    } else {
+        if (budget < baseThreshold) budget else baseThreshold
+    }
+}
+
+// Saturating live-work step accumulator (`ScanBlack` pops), bounded to `[0, 1048576]`.
+pub verified def rcCycleAccumWorkSteps(curSteps: Int, delta: Int): Int
+    requires curSteps >= 0 && curSteps <= 1048576
+    requires delta >= 0 && delta <= 1048576
+    ensures r -> r >= curSteps && r <= 1048576
+        && (curSteps + delta <= 1048576 ==> r == curSteps + delta)
+        && (curSteps + delta > 1048576 ==> r == 1048576)
+= if (delta >= 1048576 - curSteps) 1048576 else curSteps + delta
 
 // ============================================================================
 // 4. MT Side-Table Cycle-Collector Decision Kernels
