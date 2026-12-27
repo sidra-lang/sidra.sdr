@@ -129,6 +129,12 @@ data CycCell {
     ext: Option ForeignPtr,
 }
 
+data SharedAnchorNode {
+    sid: Int,
+    peer: Cell (Option SharedAnchorNode),
+    parent: Option SharedAnchorNode,
+}
+
 data CycArrNode {
     label: String,
     kids: MutArray (Option CycArrNode),
@@ -677,8 +683,8 @@ def main(): Void = {
 
     // 8f. Mixed live+dead 65,536-round regression (`T=1/B=1`, `T=32/B=1`, `T=32/B=8`):
     //     Keep 1 reachable live self-cycle read every round + create 1 dead self-cycle every round.
-    //     Zero-Live-Work Drain Mode (`nextWait == 0`) MUST keep `purpleCount()` strictly bounded
-    //     without violating `takeN <= budget` (preventing the R2 `q=627` drift under `B=1`!).
+    //     Tracks BOTH full-run peak `peakQ` (every iteration!) and final `endQ` to ensure
+    //     Drain Mode keeps `purpleCount()` strictly bounded without violating `takeN <= budget`.
     let checkMixedLiveDeadBounded = (th: Int, bg: Int, maxAllowedQ: Int) -> {
         sys.rc.trim();
         sys.rc.setCycleThreshold(th);
@@ -690,7 +696,7 @@ def main(): Void = {
         let _ = sys.rc.collectCycles();
         let i = cell 0;
         let acc = cell 0;
-        let maxQ = cell 0;
+        let peakQ = cell 0;
         let baseC = sys.rc.cyclesCollectedCount();
         while (@i < 65536) {
             match arrayGet(roots, 0) {
@@ -698,14 +704,13 @@ def main(): Void = {
                 None -> panic("8f mixed live root missing"),
             };
             makeOneDeadSelf(@i);
-            i <- @i + 1;
-            if (@i == 256 || @i == 1024 || @i == 4096 || @i == 16384 || @i == 65536) {
-                let q = sys.rc.purpleCount();
-                if (q > @maxQ) maxQ <- q;
-                if (q > maxAllowedQ) {
-                    panic("8f mixed workload backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " N=" + intToStr(@i) + " q=" + intToStr(q) + " maxAllowed=" + intToStr(maxAllowedQ))
-                }
-            }
+            let q = sys.rc.purpleCount();
+            if (q > @peakQ) peakQ <- q;
+            i <- @i + 1
+        };
+        let endQ = sys.rc.purpleCount();
+        if (@peakQ > maxAllowedQ || endQ > maxAllowedQ) {
+            panic("8f mixed workload backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " peakQ=" + intToStr(@peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedQ))
         };
         let autoRec = sys.rc.cyclesCollectedCount() - baseC;
         let manualRec = sys.rc.collectCycles();
@@ -723,6 +728,51 @@ def main(): Void = {
     checkMixedLiveDeadBounded(1, 1, 32);
     checkMixedLiveDeadBounded(32, 1, 128);
     checkMixedLiveDeadBounded(32, 8, 128);
+
+    // 8g. Shared live-root regression (`shared_default` / `shared`):
+    //     1 long-lived self-cycle `root`; every round allocates a dead self-cycle `x` with
+    //     `x.parent = Some(root)` (so each batch touches `root` in `ScanBlack` while reclaiming
+    //     all dead `x` via `CollectWhite`). Amortized `excessLive = max(0, scanBlack - 4 * freed)`
+    //     MUST keep `peakQ` and `endQ` strictly bounded (zero linear drift at default `1024/256`
+    //     as well as `1/1`, `32/1`, `32/8`!).
+    let makeDeadWithSharedAnchor = (n: Int, anchor: SharedAnchorNode) -> {
+        let x = SharedAnchorNode { sid: n, peer: cell None, parent: Some(anchor) };
+        x.peer <- Some(x)
+    };
+    let checkSharedLiveRootBounded = (th: Int, bg: Int, rounds: Int, maxAllowedQ: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let root = SharedAnchorNode { sid: 42, peer: cell None, parent: None };
+        root.peer <- Some(root);
+        let _ = sys.rc.collectCycles();
+        let i = cell 0;
+        let peakQ = cell 0;
+        let baseC = sys.rc.cyclesCollectedCount();
+        while (@i < rounds) {
+            makeDeadWithSharedAnchor(@i, root);
+            let q = sys.rc.purpleCount();
+            if (q > @peakQ) peakQ <- q;
+            i <- @i + 1
+        };
+        let endQ = sys.rc.purpleCount();
+        if (@peakQ > maxAllowedQ || endQ > maxAllowedQ) {
+            panic("8g shared-root backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " peakQ=" + intToStr(@peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedQ))
+        };
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let manualRec = sys.rc.collectCycles();
+        if (autoRec + manualRec != rounds || manualRec > maxAllowedQ) {
+            panic("8g shared-root reclaim mismatch for T=" + intToStr(th) + " B=" + intToStr(bg) + " auto=" + intToStr(autoRec) + " manual=" + intToStr(manualRec))
+        };
+        match @root.peer {
+            Some(n) if (n.sid == 42) -> (),
+            _ -> panic("8g shared live root lost"),
+        }
+    };
+    checkSharedLiveRootBounded(1024, 256, 65536, 1032);
+    checkSharedLiveRootBounded(1, 1, 16384, 8);
+    checkSharedLiveRootBounded(32, 1, 16384, 40);
+    checkSharedLiveRootBounded(32, 8, 16384, 40);
     sys.rc.setCycleBudget(256);
     sys.rc.setCycleThreshold(1024);
     sys.rc.trim();

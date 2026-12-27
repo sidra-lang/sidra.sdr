@@ -2095,6 +2095,11 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "    } else if (curLenAfter >= baseThreshold) {\n        0\n    } else {",
                 "    } else if (curLenAfter >= baseThreshold) {\n        1\n    } else {",
             ),
+            (
+                "rck_next_wait_overcools_to_max_adapt",
+                "        if (excessLive * 2 >= maxAdapt) maxAdapt\n        else excessLive * 2",
+                "        maxAdapt",
+            ),
         ]
         if run_mutants:
             rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
@@ -2143,6 +2148,11 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
             ),
             (
+                "rc_cp_buffered_touch_clears_progress_at_threshold",
+                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: s.newSinceCc,",
+                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: if (s.purpleLen >= s.baseThreshold) 0 else s.newSinceCc,",
+            ),
+            (
                 "rc_cp_buffered_touch_triggers_on_live",
                 "    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(\n        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0\n    );",
                 "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
@@ -2169,13 +2179,18 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rc_cp_fixed_wait_ignores_live_work",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
                 "    let newNextWait = s.baseThreshold;",
             ),
             (
+                "rc_cp_live_overcools_to_max_adapt",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
+                "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
+            ),
+            (
                 "rc_cp_drain_mode_fails_to_set_zero",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);",
-                "    let newNextWait = if (workAcc > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc) else 1;",
+                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount);",
+                "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, freedCount) else 1;",
             ),
             (
                 "rc_cp_trigger_while_drop_blocked",
