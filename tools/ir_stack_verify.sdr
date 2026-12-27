@@ -35,21 +35,26 @@ use ir_stack_verify.kernel.{
     SlotState, slotStateEq, slotStateWellFormed, slotBottom, slotUninit,
     slotStateRank,
     SaveState, SpBottom, SpUninit, SpSaved, SpRestored, SpConflict, saveStateRank,
+    TokState, TkBottom, TkUninit, TkAvail, TkConsumed, TkConflict, tokStateRank,
     TransErr, ErrOk, ErrSizeTooLarge, ErrSizeMismatch, ErrDoubleStart,
     ErrEndWithoutStart, ErrDoubleEnd, ErrUseBeforeStart, ErrUseAfterEnd,
     ErrConflictState, ErrLeakAtExit, ErrRestoreWithoutSave, ErrDoubleRestore,
     ErrSaveLeakInLoop, ErrSaveLeakAtExit, ErrDynAllocaLeakInLoop, ErrOutOfOrderRestore, ErrUseUninitClosure,
+    ErrTokLeakInLoop, ErrTokConsumeBeforeReset, ErrTokDoubleConsume, ErrTokLeakAtExit,
     ClosureInitState, CiBottom, CiUninit, CiInited, CiMaybeUninit,
     closureInitRank, closureInitJoin, closureInitOnLifetimeStart, closureInitOnLifetimeEnd,
     closureInitOnMemset, closureInitOnWrite, closureInitOnStore, closureInitOnMemcpy,
     shouldTrackClosureAlloca, closureInitCheckUse,
     alignUpLp64, intTypeStoreBytes, intTypeAbiAlign, structFieldNextOffset,
-    arrayAllocBytes, slotStateJoin, saveStateJoin,
+    arrayAllocBytes, slotStateJoin, saveStateJoin, tokStateJoin,
     slotOnLifetimeStart, slotOnLifetimeEnd, slotCheckAccess, slotCheckExit,
     dynOnAlloca, dynOnRestore, saveOnStackSave, saveOnStackRestore,
     saveCheckExit, saveOnOuterRestore,
+    tokOnReset, tokOnConsume, tokCheckExit,
     mustAliasValid, mustAliasWrite, mustAliasJoin, mustAliasLoad,
-    maxGuardEpoch, worklistEdgeNeedsPropagate
+    maxGuardEpoch, worklistEdgeNeedsPropagate,
+    GcSymKind, GcSymClean, GcSymLegacyRuntime, GcSymLegacyGlobal,
+    GcSymLegacyRegion, GcSymLegacyTypeDesc, classifyLegacyGcSymbol
 }
 
 // ============================================================================
@@ -647,6 +652,43 @@ def errCodeName(e: TransErr): String = match e {
     ErrDynAllocaLeakInLoop -> "dynamic-alloca-leak-in-loop",
     ErrOutOfOrderRestore -> "stackrestore-out-of-order",
     ErrUseUninitClosure -> "uninit-closure-alloca",
+    ErrTokLeakInLoop -> "reuse-tok-leak-in-loop",
+    ErrTokConsumeBeforeReset -> "reuse-tok-consume-before-reset",
+    ErrTokDoubleConsume -> "reuse-tok-double-consume",
+    ErrTokLeakAtExit -> "reuse-tok-leak-at-exit",
+}
+
+def tokStateStr(s: TokState): String = match s {
+    TkBottom -> "Bottom",
+    TkUninit -> "Uninitialized",
+    TkAvail -> "Available",
+    TkConsumed -> "Consumed",
+    TkConflict -> "Conflict",
+}
+
+def isReuseResetTarget(tgt: String): Bool =
+    strStartsWith(tgt, "@__sdr_rc_reset_") || strStartsWith(tgt, "@\"__sdr_rc_reset_")
+
+def isReuseConsumeTarget(tgt: String): Bool =
+    tgt == "@__sdr_rc_reuse_take" || tgt == "@\"__sdr_rc_reuse_take\""
+    || tgt == "@__sdr_rc_free_tok" || tgt == "@\"__sdr_rc_free_tok\""
+
+def parseReuseConsumeCall(ins: String): Option (String, String) = {
+    let rhs = match splitAssign(ins) {
+        Some((_, r)) -> r,
+        None -> ins,
+    };
+    match extractCallTarget(rhs) {
+        Some(tgt) if (isReuseConsumeTarget(tgt)) -> {
+            let args = extractCallArgs(rhs, tgt);
+            if (vecLen(args) >= 1) {
+                let regs = collectSsaRegs(vecAt(args, 0));
+                if (vecLen(regs) == 1) Some((tgt, vecAt(regs, 0)))
+                else Some((tgt, ""))
+            } else Some((tgt, ""))
+        },
+        _ -> None,
+    }
 }
 
 def closureInitStr(s: ClosureInitState): String = match s {
@@ -1126,7 +1168,7 @@ def verifyFunction(
     clsTbaaTags: Map String Bool,
     nonClsTbaaTags: Map String Bool,
     errors: Vec String
-): (Bool, Bool, Bool) = {
+): (Bool, Bool, Bool, Bool) = {
     let fnName = extractFnName(span.fsHeader);
     let blocks: Vec BasicBlock = vecNew();
     let blkIdxMap: Map String Int = mapNew();
@@ -1214,7 +1256,7 @@ def verifyFunction(
     };
 
     let nBlocks = vecLen(blocks);
-    if (nBlocks == 0) (false, false, false)
+    if (nBlocks == 0) (false, false, false, false)
     else {
         // Build CFG successor edges
         let bi = cell 0;
@@ -1259,6 +1301,9 @@ def verifyFunction(
 
         let saveRegs: Vec String = vecNew();
         let saveIdxMap: Map String Int = mapNew();
+
+        let tokRegs: Vec String = vecNew();
+        let tokIdxMap: Map String Int = mapNew();
 
         // First scan: collect static allocas, dynamic allocas, and stacksaves
         let bScan = cell 0;
@@ -1305,6 +1350,14 @@ def verifyFunction(
                                 vecPush(saveRegs, lhs);
                                 mapInsert(saveIdxMap, lhs, svId)
                             }
+                        } else match extractCallTarget(rhs) {
+                            Some(tgt) if (isReuseResetTarget(tgt)) ->
+                                if (!mapContains(tokIdxMap, lhs)) {
+                                    let tkId = vecLen(tokRegs);
+                                    vecPush(tokRegs, lhs);
+                                    mapInsert(tokIdxMap, lhs, tkId)
+                                },
+                            _ -> (),
                         }
                     },
                     None -> (),
@@ -1317,6 +1370,7 @@ def verifyFunction(
         let nStatic = vecLen(staticRegs);
         let nDyn = vecLen(dynRegs);
         let nSaves = vecLen(saveRegs);
+        let nToks = vecLen(tokRegs);
         let totalSlots = nStatic + nDyn;
 
         // Provenance maps:
@@ -1325,19 +1379,24 @@ def verifyFunction(
         //   - `storedProv`: slot ID (`0..totalSlots-1`) -> may-alias set of slot IDs whose pointers were stored into that slot
         //   - `storedExactStatic`: slot ID -> must-alias singleton static alloca ID stored into that spill slot (`mustAliasWrite`)
         //   - `storedSaveExact`: slot ID -> must-alias singleton `saveIdx` stored into that spill slot (`mustAliasWrite`)
+        //   - `storedTokExact`: slot ID -> must-alias singleton `tokIdx` stored into that spill slot (`mustAliasWrite`)
         //   - `saveExact`: SSA reg -> must-alias singleton `saveIdx` (`-1` none, `>= 0` unique save ID, `-2` poisoned)
+        //   - `tokExact`: SSA reg -> must-alias singleton `tokIdx` (`-1` none, `>= 0` unique reuse token ID, `-2` poisoned)
         let exactStaticBase: Map String Int = mapNew();
         let allocaProv: Map String (Vec Int) = mapNew();
         let storedProv: Vec (Vec Int) = vecNew();
         let storedExactStatic: Vec Int = vecNew();
         let storedSaveExact: Vec Int = vecNew();
+        let storedTokExact: Vec Int = vecNew();
         let saveExact: Map String Int = mapNew();
+        let tokExact: Map String Int = mapNew();
 
         let siInit = cell 0;
         while (@siInit < totalSlots) {
             vecPush(storedProv, vecNew());
             vecPush(storedExactStatic, -1);
             vecPush(storedSaveExact, -1);
+            vecPush(storedTokExact, -1);
             siInit <- @siInit + 1
         };
         let s0 = cell 0;
@@ -1360,6 +1419,12 @@ def verifyFunction(
             let r = vecAt(saveRegs, @sv0);
             mapInsert(saveExact, r, @sv0);
             sv0 <- @sv0 + 1
+        };
+        let tk0 = cell 0;
+        while (@tk0 < nToks) {
+            let r = vecAt(tokRegs, @tk0);
+            mapInsert(tokExact, r, @tk0);
+            tk0 <- @tk0 + 1
         };
 
         // Fixed-point provenance propagation across GEP / cast / launder / gepHelpers / phi / select / aggregate / memcpy / alloca store-load
@@ -1386,6 +1451,7 @@ def verifyFunction(
                             let dstRegs = collectSsaRegs(dstPart);
                             let valExactSt = evalOperandMustAlias(valPart, exactStaticBase);
                             let valExactSv = evalOperandMustAlias(valPart, saveExact);
+                            let valExactTk = evalOperandMustAlias(valPart, tokExact);
 
                             let di = cell 0;
                             while (@di < vecLen(dstRegs)) {
@@ -1397,6 +1463,7 @@ def verifyFunction(
                                             // Always record write in must-alias singleton cells (even for `null`/`%arg`!)
                                             if (writeMustAliasSlot(storedExactStatic, dstSlot, valExactSt)) provChanged <- true;
                                             if (writeMustAliasSlot(storedSaveExact, dstSlot, valExactSv)) provChanged <- true;
+                                            if (writeMustAliasSlot(storedTokExact, dstSlot, valExactTk)) provChanged <- true;
                                             // Propagate may-alias provenance sets
                                             let vi = cell 0;
                                             while (@vi < vecLen(valRegs)) {
@@ -1436,6 +1503,7 @@ def verifyFunction(
                                                     // Raw byte copy invalidates must-alias singleton in destination
                                                     if (writeMustAliasSlot(storedExactStatic, dstSlot, -2)) provChanged <- true;
                                                     if (writeMustAliasSlot(storedSaveExact, dstSlot, -2)) provChanged <- true;
+                                                    if (writeMustAliasSlot(storedTokExact, dstSlot, -2)) provChanged <- true;
                                                     let si = cell 0;
                                                     while (@si < vecLen(srcRegs)) {
                                                         match mapGet(allocaProv, vecAt(srcRegs, @si)) {
@@ -1474,6 +1542,7 @@ def verifyFunction(
                                                     let dstSlot = vecAt(dProv, @dj);
                                                     if (writeMustAliasSlot(storedExactStatic, dstSlot, -2)) provChanged <- true;
                                                     if (writeMustAliasSlot(storedSaveExact, dstSlot, -2)) provChanged <- true;
+                                                    if (writeMustAliasSlot(storedTokExact, dstSlot, -2)) provChanged <- true;
                                                     dj <- @dj + 1
                                                 }
                                             },
@@ -1516,6 +1585,9 @@ def verifyFunction(
                                             let rawSv = if (loadBase >= 0) vecAt(storedSaveExact, loadBase) else -1;
                                             let svEx = mustAliasLoad(loadBase, rawSv);
                                             if (svEx != -1 && joinMustAliasMap(saveExact, lhs, svEx)) provChanged <- true;
+                                            let rawTk = if (loadBase >= 0) vecAt(storedTokExact, loadBase) else -1;
+                                            let tkEx = mustAliasLoad(loadBase, rawTk);
+                                            if (tkEx != -1 && joinMustAliasMap(tokExact, lhs, tkEx)) provChanged <- true;
                                             ri <- @ri + 1
                                         }
                                     } else {
@@ -1559,6 +1631,8 @@ def verifyFunction(
                                                     if (ex != -1 && joinMustAliasMap(exactStaticBase, lhs, ex)) provChanged <- true;
                                                     let sv = lookupMustAlias(saveExact, r);
                                                     if (sv != -1 && joinMustAliasMap(saveExact, lhs, sv)) provChanged <- true;
+                                                    let tk = lookupMustAlias(tokExact, r);
+                                                    if (tk != -1 && joinMustAliasMap(tokExact, lhs, tk)) provChanged <- true;
                                                     ri2 <- @ri2 + 1
                                                 }
                                             } else if (strStartsWith(rhs, "select ")) {
@@ -1852,6 +1926,7 @@ def verifyFunction(
         let inValCi: Vec (Vec ClosureInitState) = vecNew();
         let outCiArr: Vec (Vec ClosureInitState) = vecNew();
         let outValCiArr: Vec (Vec ClosureInitState) = vecNew();
+        let inTk: Vec (Vec TokState) = vecNew();
         let biInit = cell 0;
         while (@biInit < nBlocks) {
             vecPush(reachable, @biInit == 0);
@@ -1901,6 +1976,14 @@ def verifyFunction(
             };
             vecPush(inValCi, vciRow);
             vecPush(outValCiArr, outVciRow);
+
+            let tkRow: Vec TokState = vecNew();
+            let j6 = cell 0;
+            while (@j6 < nToks) {
+                vecPush(tkRow, if (@biInit == 0) TkUninit else TkBottom);
+                j6 <- @j6 + 1
+            };
+            vecPush(inTk, tkRow);
             biInit <- @biInit + 1
         };
 
@@ -1941,6 +2024,11 @@ def verifyFunction(
             let baseDy = vecAt(inDy, bIdx);
             let k3 = cell 0;
             while (@k3 < nDyn) { vecPush(stDy, vecAt(baseDy, @k3)); k3 <- @k3 + 1 };
+
+            let stTk: Vec TokState = vecNew();
+            let baseTk = vecAt(inTk, bIdx);
+            let kTk = cell 0;
+            while (@kTk < nToks) { vecPush(stTk, vecAt(baseTk, @kTk)); kTk <- @kTk + 1 };
 
             let stCi: Vec ClosureInitState = vecNew();
             let baseCi = vecAt(inCi, bIdx);
@@ -2257,7 +2345,36 @@ def verifyFunction(
                     }
                 };
 
-                // 3. `@llvm.stacksave` & dynamic/non-entry `alloca`
+                // 2b. Perceus `$RcReuseTok` consume (`@__sdr_rc_reuse_take` / `@__sdr_rc_free_tok`)
+                if (!@handled) {
+                    match parseReuseConsumeCall(ins) {
+                        None -> (),
+                        Some((tgt, tokReg)) -> {
+                            handled <- true;
+                            if (strLen(tokReg) == 0) {
+                                if (reportErrs) recordErr(errors, filePath, fnName, blk.bbName, "reuse-tok-malformed",
+                                    f"malformed reuse token consume {tgt} | {ins}")
+                            } else {
+                                let tkId = lookupMustAlias(tokExact, tokReg);
+                                if (tkId >= 0) {
+                                    let curTk = vecAt(stTk, tkId);
+                                    let (err, nxtTk) = tokOnConsume(curTk);
+                                    let tkName = vecAt(tokRegs, tkId);
+                                    if (reportErrs && err != ErrOk) {
+                                        recordErr(errors, filePath, fnName, blk.bbName, errCodeName(err),
+                                            f"{tgt}({tokReg} -> {tkName}) in state {tokStateStr(curTk)} | {ins}")
+                                    };
+                                    vecSet(stTk, tkId, nxtTk)
+                                } else {
+                                    if (reportErrs) recordErr(errors, filePath, fnName, blk.bbName, "reuse-tok-unknown",
+                                        f"{tgt} argument {tokReg} does not uniquely resolve to a @__sdr_rc_reset_* token | {ins}")
+                                }
+                            }
+                        },
+                    }
+                };
+
+                // 3. `@llvm.stacksave`, `@__sdr_rc_reset_*`, & dynamic/non-entry `alloca`
                 let rhsForAccess = cell ins;
                 if (!@handled) {
                     match splitAssign(ins) {
@@ -2319,6 +2436,23 @@ def verifyFunction(
                                     },
                                     None -> handled <- true, // static entry-block alloca
                                 }
+                            } else match extractCallTarget(rhs) {
+                                Some(tgt) if (isReuseResetTarget(tgt)) -> {
+                                    handled <- true;
+                                    match mapGet(tokIdxMap, lhs) {
+                                        Some(tkId) -> {
+                                            let curTk = vecAt(stTk, tkId);
+                                            let (err, nxtTk) = tokOnReset(curTk);
+                                            if (reportErrs && err != ErrOk) {
+                                                recordErr(errors, filePath, fnName, blk.bbName, errCodeName(err),
+                                                    f"reset token {lhs} re-entered in state {tokStateStr(curTk)} | {ins}")
+                                            };
+                                            vecSet(stTk, tkId, nxtTk)
+                                        },
+                                        None -> (),
+                                    }
+                                },
+                                _ -> (),
                             }
                         },
                         None -> (),
@@ -2542,7 +2676,19 @@ def verifyFunction(
                             };
                             si <- @si + 1
                         };
-                        // Returning a pointer (or aggregate/ptrtoint) derived from any stack alloca is always dangling
+                        // All Perceus `$RcReuseTok` tokens must be consumed or freed on normal exit
+                        let ti = cell 0;
+                        while (@ti < nToks) {
+                            let curTk = vecAt(stTk, @ti);
+                            let err = tokCheckExit(curTk);
+                            if (err != ErrOk) {
+                                let tkReg = vecAt(tokRegs, @ti);
+                                recordErr(errors, filePath, fnName, blk.bbName, errCodeName(err),
+                                    f"function exit with reuse token {tkReg} in state {tokStateStr(curTk)} | {ins}")
+                            };
+                            ti <- @ti + 1
+                        };
+                        // Returning a pointer (or aggregate/ptrtoint) derived from any stack alloca or raw reuse token is forbidden
                         if (!isVoidRet(ins)) {
                             let retRegs = collectSsaRegs(ins);
                             let ri = cell 0;
@@ -2557,6 +2703,11 @@ def verifyFunction(
                                     },
                                     _ -> (),
                                 };
+                                let retTk = lookupMustAlias(tokExact, r);
+                                if (retTk >= 0) {
+                                    recordErr(errors, filePath, fnName, blk.bbName, "reuse-tok-return-escape",
+                                        f"returning raw unconsumed reuse token {vecAt(tokRegs, retTk)} via {r} | {ins}")
+                                };
                                 ri <- @ri + 1
                             }
                         }
@@ -2564,7 +2715,7 @@ def verifyFunction(
                 };
                 ii <- @ii + 1
             };
-            (stLt, stSv, stDy, stCi, stValCi)
+            (stLt, stSv, stDy, stCi, stValCi, stTk)
         };
 
         // Monotonic worklist fixed-point iteration (guaranteed termination by height-3 rank + bounded guardEpoch)
@@ -2585,7 +2736,7 @@ def verifyFunction(
             head <- @head + 1;
             vecSet(inQueue, bIdx, false);
             let startEpoch = @guardEpoch;
-            let (outLt, outSv, outDy, outCi, outValCi) = stepBlock(bIdx, false);
+            let (outLt, outSv, outDy, outCi, outValCi, outTk) = stepBlock(bIdx, false);
             let curEpoch = @guardEpoch;
             let outCiChanged = cell (!vecAt(blockEvaluated, bIdx));
             vecSet(blockEvaluated, bIdx, true);
@@ -2680,6 +2831,17 @@ def verifyFunction(
                     };
                     j5 <- @j5 + 1
                 };
+                let dstTk = vecAt(inTk, sIdx);
+                let j6 = cell 0;
+                while (@j6 < nToks) {
+                    let oldV = vecAt(dstTk, @j6);
+                    let joined = tokStateJoin(oldV, vecAt(outTk, @j6));
+                    if (joined != oldV && tokStateRank(joined) > tokStateRank(oldV)) {
+                        vecSet(dstTk, @j6, joined);
+                        rankGrew <- true
+                    };
+                    j6 <- @j6 + 1
+                };
                 let succSeen = vecAt(blockSeenEpoch, sIdx);
                 let effEpoch = if (curEpoch <= guardEpochBound) curEpoch else guardEpochBound;
                 if (worklistEdgeNeedsPropagate(succUnreached, @rankGrew, succSeen, effEpoch) && !vecAt(inQueue, sIdx)) {
@@ -2700,7 +2862,7 @@ def verifyFunction(
             bv <- @bv + 1
         };
 
-        (nLt > 0, nSaves > 0, nDyn > 0)
+        (nLt > 0, nSaves > 0, nDyn > 0, nToks > 0)
     }
 }
 
@@ -2932,6 +3094,75 @@ def isSimpleBaseWriteHelper(src: String, span: FnSpan): Option (String, Int) = {
     }
 }
 
+def gcSymKindName(k: GcSymKind): String = match k {
+    GcSymClean -> "clean",
+    GcSymLegacyRuntime -> "legacy-gc-runtime-symbol",
+    GcSymLegacyGlobal -> "legacy-gc-stw-or-tlab-symbol",
+    GcSymLegacyRegion -> "legacy-gc-scanned-region-symbol",
+    GcSymLegacyTypeDesc -> "legacy-gc-type-descriptor-symbol",
+}
+
+def stripLlvmSymName(rawTok: String): String = {
+    let n = strLen(rawTok);
+    if (n >= 3 && strByteAt(rawTok, 0) == 64 && strByteAt(rawTok, 1) == 34 && strByteAt(rawTok, n - 1) == 34) {
+        strSlice(rawTok, 2, n - 1)
+    } else if (n >= 2 && strByteAt(rawTok, 0) == 64) {
+        strSlice(rawTok, 1, n)
+    } else rawTok
+}
+
+def checkLegacyGcSymbol(rawTok: String): GcSymKind = {
+    let s = stripLlvmSymName(rawTok);
+    if (strStartsWith(s, "llvm.")) GcSymClean
+    else classifyLegacyGcSymbol(
+        strStartsWith(s, "gc_"),
+        strStartsWith(s, "__sdr_tlab_"),
+        s == "__sdr_gc_stw_requested" || s == "__sdr_tls_thread" || strStartsWith(s, "__sdr_gc_"),
+        strStartsWith(s, "sdr_region_scanned_"),
+        strStartsWith(s, "sdr_scoped_ptr_"),
+        strStartsWith(s, ".tdesc."),
+        s == "sdr_conc_mark_roots"
+            || s == "sdr_conc_sweep_unreachable"
+            || s == "sdr_conc_mark_fiber_roots"
+            || s == "sdr_conc_evac_fixup_fibers"
+            || strStartsWith(s, "sdr_fiber_ctx_gc_")
+            || strStartsWith(s, "sdr_os_gc_")
+    )
+}
+
+def scanLineForLegacyGcSymbols(
+    filePath: String,
+    lineNo: Int,
+    cleanLine: String,
+    seenForbidden: Map String Bool,
+    errors: Vec String
+): Void = {
+    let n = strLen(cleanLine);
+    let inQuote = cell false;
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(cleanLine, @i);
+        if (b == 34) {
+            inQuote <- !@inQuote;
+            i <- @i + 1
+        } else if (!@inQuote && b == 64) {
+            let (tok, nxt) = readLlvmIdent(cleanLine, @i);
+            if (strLen(tok) > 1) {
+                let kind = checkLegacyGcSymbol(tok);
+                if (kind != GcSymClean && !mapContains(seenForbidden, tok)) {
+                    mapInsert(seenForbidden, tok, true);
+                    vecPush(errors, f"{filePath}:{lineNo}: forbidden {gcSymKindName(kind)} '{tok}'")
+                };
+                i <- nxt
+            } else {
+                i <- @i + 1
+            }
+        } else {
+            i <- @i + 1
+        }
+    }
+}
+
 // Extract a single `!tbaa !N` tag from a compact single-block inline helper (`<= 6` insns).
 def extractInlineHelperTbaaTag(src: String, span: FnSpan): Option (String, String) = {
     let fnName = extractFnName(span.fsHeader);
@@ -2973,7 +3204,7 @@ def extractInlineHelperTbaaTag(src: String, span: FnSpan): Option (String, Strin
     if (@ok && strLen(@foundTag) > 0) Some((fnName, @foundTag)) else None
 }
 
-def verifyIrFile(filePath: String, quiet: Bool): Bool = {
+def verifyIrFile(filePath: String, quiet: Bool, allowLegacyGc: Bool): Bool = {
     match readFile(filePath) {
         Err(msg) -> {
             eprintLn(f"FAIL [ir_stack_verify]: cannot read '{filePath}': {msg}");
@@ -2989,7 +3220,10 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
             let nonClsTbaaNodes: Map String Bool = mapNew();
             let tbaaTagEdges: Vec (String, String) = vecNew();
             let interestingFns: Vec FnSpan = vecNew();
+            let errors: Vec String = vecNew();
+            let seenForbidden: Map String Bool = mapNew();
             let totalFns = cell 0;
+            let lineNo = cell 0;
 
             let n = strLen(src);
             let pos = cell 0;
@@ -3000,7 +3234,12 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                 };
                 let rawLine = strSlice(src, @pos, nl);
                 let lineStart = @pos;
+                lineNo <- @lineNo + 1;
                 pos <- if (nl < n) nl + 1 else n;
+                let cleanTop = stripComment(rawLine);
+                if (!allowLegacyGc && strLen(cleanTop) > 0) {
+                    scanLineForLegacyGcSymbols(filePath, @lineNo, cleanTop, seenForbidden, errors)
+                };
 
                 if (strLen(rawLine) > 0 && strByteAt(rawLine, 0) == 33) {
                     // Module-level metadata definition: `!N = !{...}`
@@ -3029,7 +3268,7 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                     }
                 } else if (strLen(rawLine) > 0 && strByteAt(rawLine, 0) == 37) {
                     // Module-level named type definition: `%Name = type <def>`
-                    let clean = stripComment(rawLine);
+                    let clean = cleanTop;
                     let (tName, afterNm) = readLlvmIdent(clean, 0);
                     let p1 = skipSpaces(clean, afterNm);
                     if (strLen(tName) > 0 && p1 < strLen(clean) && strByteAt(clean, p1) == 61) {
@@ -3041,7 +3280,7 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                 } else if (strStartsWith(rawLine, "define ")) {
                     totalFns <- @totalFns + 1;
                     let fnStart = lineStart;
-                    let hdr = stripComment(rawLine);
+                    let hdr = cleanTop;
                     let hasInteresting = cell false;
                     let hasAlloca = cell false;
                     let hasNonVoidRet = cell false;
@@ -3056,7 +3295,11 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                         };
                         let bl = strSlice(src, @pos, nl2);
                         let blTrim = stripComment(bl);
+                        lineNo <- @lineNo + 1;
                         pos <- if (nl2 < n) nl2 + 1 else n;
+                        if (!allowLegacyGc && strLen(blTrim) > 0) {
+                            scanLineForLegacyGcSymbols(filePath, @lineNo, blTrim, seenForbidden, errors)
+                        };
                         if (blTrim == "}") {
                             fnEnd <- @pos;
                             foundClose <- true
@@ -3068,7 +3311,10 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                                     if (@blkSeen == 0) blkSeen <- 1;
                                     if (strContains(blTrim, "@llvm.lifetime.")
                                         || strContains(blTrim, "@llvm.stacksave")
-                                        || strContains(blTrim, "@llvm.stackrestore")) {
+                                        || strContains(blTrim, "@llvm.stackrestore")
+                                        || strContains(blTrim, "__sdr_rc_reset_")
+                                        || strContains(blTrim, "__sdr_rc_reuse_take")
+                                        || strContains(blTrim, "__sdr_rc_free_tok")) {
                                         hasInteresting <- true
                                     };
                                     if (strContains(blTrim, "=alloca ") || strContains(blTrim, "= alloca ")) {
@@ -3122,19 +3368,20 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                 tei <- @tei + 1
             };
 
-            let errors: Vec String = vecNew();
             let ltFns = cell 0;
             let svFns = cell 0;
             let dyFns = cell 0;
+            let tkFns = cell 0;
             let fi = cell 0;
             while (@fi < vecLen(interestingFns)) {
-                let (hasLt, hasSv, hasDy) = verifyFunction(
+                let (hasLt, hasSv, hasDy, hasTk) = verifyFunction(
                     filePath, src, vecAt(interestingFns, @fi), typeMap, gepHelpers, baseWriteHelpers,
                     helperTbaaTag, @hasSidraTbaa, clsTbaaTags, nonClsTbaaTags, errors
                 );
                 if (hasLt) ltFns <- @ltFns + 1;
                 if (hasSv) svFns <- @svFns + 1;
                 if (hasDy) dyFns <- @dyFns + 1;
+                if (hasTk) tkFns <- @tkFns + 1;
                 fi <- @fi + 1
             };
 
@@ -3146,13 +3393,14 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
                     ei <- @ei + 1
                 };
                 if (vecLen(errors) > maxShow) {
-                    eprintLn(f"... and {vecLen(errors) - maxShow} more stack/lifetime IR error(s) in '{filePath}'")
+                    eprintLn(f"... and {vecLen(errors) - maxShow} more IR verification error(s) in '{filePath}'")
                 };
                 eprintLn(f"FAIL [ir_stack_verify] {filePath}: {vecLen(errors)} violation(s) across {@totalFns} function(s)");
                 false
             } else {
                 if (!quiet) {
-                    printLn(f"[ir_stack_verify] OK {filePath}: {@totalFns} functions ({@ltFns} lifetime, {@svFns} stacksave, {@dyFns} dyn-alloca)")
+                    let gcNote = if (allowLegacyGc) "legacy-GC check skipped" else "0 legacy-GC symbols";
+                    printLn(f"[ir_stack_verify] OK {filePath}: {@totalFns} functions ({@ltFns} lifetime, {@svFns} stacksave, {@dyFns} dyn-alloca, {@tkFns} reuse-tok, {gcNote})")
                 };
                 true
             }
@@ -3163,22 +3411,24 @@ def verifyIrFile(filePath: String, quiet: Bool): Bool = {
 def main(): Void = {
     let argc = argCount();
     let quiet = cell false;
+    let allowLegacyGc = cell false;
     let files: Vec String = vecNew();
     let i = cell 1;
     while (@i < argc) {
         let a = argAt(@i);
         if (a == "--quiet" || a == "-q") quiet <- true
+        else if (a == "--allow-legacy-gc") allowLegacyGc <- true
         else vecPush(files, a);
         i <- @i + 1
     };
     if (vecLen(files) == 0) {
-        eprintLn("usage: ir_stack_verify [--quiet] <file.ll> [file2.ll ...]");
+        eprintLn("usage: ir_stack_verify [--quiet] [--allow-legacy-gc] <file.ll> [file2.ll ...]");
         exit(2)
     };
     let allOk = cell true;
     let fi = cell 0;
     while (@fi < vecLen(files)) {
-        if (!verifyIrFile(vecAt(files, @fi), @quiet)) allOk <- false;
+        if (!verifyIrFile(vecAt(files, @fi), @quiet, @allowLegacyGc)) allOk <- false;
         fi <- @fi + 1
     };
     if (!@allOk) exit(1)

@@ -316,7 +316,7 @@ fi
 echo "PASS [t03_ir_clock_folded]"
 PASS=$((PASS + 1))
 
-if grep -A 20 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -q "alloca { ptr, { ptr } }\|@__sdr_tlab_alloc_masked"; then
+if grep -A 20 "define .*@__sdr_fn_testPureState(" "$TMP_DIR/t03_ir.ll" | grep -qE "alloca \{ ptr, \{ ptr \} \}|@rc_alloc\(|@rc_alloc_small\(i64 [1-9]"; then
     echo "FAIL [t03_ir_state_unpacked]: expected Wave E0 to eliminate State handler closures in testPureState" >&2
     exit 1
 fi

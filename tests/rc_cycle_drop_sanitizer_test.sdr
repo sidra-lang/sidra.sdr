@@ -1,0 +1,161 @@
+// Wave R5 Sanitizer Stress Test (ASan + UBSan + LSan & TSan):
+//   - ST Bacon-Rajan cycle collection (`Cell`, `MutArray`, closures, `ForeignPtr` in cycles,
+//     live cycle rescue, small partial budget, buffered-node drop-to-tombstone + reuse)
+//   - MT Side-Table cycle collection (`MVar` <-> `MVar`, `Chan` <-> `Chan`) racing with
+//     concurrent worker threads operating on live `MVar`s and `Chan`s
+//   - O(1)-stack Bounded Deferred Drop (200k-node deep list with real-time step budget=64)
+//   - Worker thread exit automatic drain of pending deferred drops & ST cycle buffers
+
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{Task, spawn, await, MVar, mvarEmpty, mvarPut, mvarTake, mvarRead, Chan, chanNew, chanSend, chanRecv}
+use sys.ffi.{foreignAlloc}
+use sys.rc
+
+data SCyc {
+    v: Int,
+    p: Cell (Option SCyc),
+    fp: Option ForeignPtr,
+}
+
+data MCyc {
+    id: Int,
+    m: MVar (Option MCyc),
+}
+
+data CCyc {
+    id: Int,
+    c: Chan (Option CCyc),
+}
+
+data SList {
+    SNil,
+    SCons(Int, SList),
+}
+
+def mapInc(xs: SList): SList = match xs {
+    SNil -> SNil,
+    SCons(h, t) -> SCons(h + 1, mapInc(t)),
+}
+
+def makeDeep(n: Int): SList = {
+    let acc = cell SNil;
+    let i = cell 0;
+    while (@i < n) {
+        acc <- SCons(@i, @acc);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def runStCycles(rounds: Int): Int = {
+    let i = cell 0;
+    while (@i < rounds) {
+        let a = SCyc { v: @i, p: cell None, fp: Some(foreignAlloc(256)) };
+        let b = SCyc { v: @i + 1, p: cell None, fp: Some(foreignAlloc(256)) };
+        a.p <- Some(b);
+        b.p <- Some(a);
+        // Also test closure cycle capturing mutable `Cell`
+        let box: Cell (Option (Int -> Int)) = cell None;
+        let k = @i;
+        box <- Some((x: Int) -> { let _ = box; x + k });
+        i <- @i + 1
+    };
+    sys.rc.collectCycles()
+}
+
+def main(): Void = {
+    // 1. Bounded deferred drop of 200k-node deep list under tight budget=64 (O(1) stack!)
+    sys.rc.setDropStepBudget(64);
+    let xs = makeDeep(200000);
+    let ys = mapInc(xs);
+    let headY = match ys {
+        SNil -> -1,
+        SCons(h, _) -> h,
+    };
+    if (headY != 200000) panic("bad headY");
+    let _ = sys.rc.drainDrops(0);
+    sys.rc.setDropStepBudget(1024);
+
+    // 2. ST cycle stress + small partial budget + worker thread auto-cleanup on exit
+    sys.rc.setCycleBudget(8);
+    sys.rc.setCycleThreshold(32);
+    let live = SCyc { v: 123, p: cell None, fp: None };
+    let live2 = SCyc { v: 456, p: cell None, fp: None };
+    live.p <- Some(live2);
+    live2.p <- Some(live);
+    let stRec = runStCycles(40);
+    if (stRec <= 0) panic("expected stRec > 0");
+    let liveCheck = match @live.p {
+        Some(q) -> q.v,
+        None -> -1,
+    };
+    if (liveCheck != 456) panic("live cycle corrupted");
+
+    // 3. Concurrent MT side-table cycle collection racing with live MVar/Chan traffic (TSan!)
+    let sharedM: MVar Int = mvarEmpty();
+    mvarPut(sharedM, 1);
+    let sharedCh: Chan Int = chanNew(16);
+
+    let worker1: Task Int = spawn(() -> {
+        // Worker creates ST cycles & deep list and exits WITHOUT calling trim() -> detach cleans all!
+        let _ = runStCycles(20);
+        let _ = makeDeep(20000);
+        let acc = cell 0;
+        let i = cell 0;
+        while (@i < 200) {
+            let v = mvarTake(sharedM);
+            mvarPut(sharedM, v + 1);
+            let _ = chanSend(sharedCh, @i);
+            acc <- @acc + v;
+            i <- @i + 1
+        };
+        @acc
+    });
+
+    let worker2: Task Int = spawn(() -> {
+        let sum = cell 0;
+        let i = cell 0;
+        while (@i < 200) {
+            let v = match chanRecv(sharedCh) { Some(x) -> x, None -> 0 };
+            sum <- @sum + v;
+            if (@i % 40 == 0) {
+                let _ = sys.rc.collectCycles();
+                ()
+            };
+            i <- @i + 1
+        };
+        @sum
+    });
+
+    // Main thread creates dead MT MVar & Chan cycles while workers are concurrently active!
+    let k = cell 0;
+    while (@k < 12) {
+        let m1: MVar (Option MCyc) = mvarEmpty();
+        let m2: MVar (Option MCyc) = mvarEmpty();
+        let r1 = MCyc { id: @k, m: m1 };
+        let r2 = MCyc { id: @k + 1, m: m2 };
+        mvarPut(m1, Some(r2));
+        mvarPut(m2, Some(r1));
+        let c1: Chan (Option CCyc) = chanNew(2);
+        let c2: Chan (Option CCyc) = chanNew(2);
+        let cr1 = CCyc { id: @k, c: c1 };
+        let cr2 = CCyc { id: @k + 1, c: c2 };
+        let _ = chanSend(c1, Some(cr2));
+        let _ = chanSend(c2, Some(cr1));
+        if (@k % 4 == 3) {
+            let _ = sys.rc.collectCycles();
+            ()
+        };
+        k <- @k + 1
+    };
+
+    let w1 = await(worker1);
+    let w2 = await(worker2);
+    let finalM = mvarRead(sharedM);
+    sys.rc.trim();
+    if (finalM != 201 || w2 != 19900 || w1 <= 0) {
+        panic("concurrent worker mismatch: finalM=" + intToStr(finalM) + " w2=" + intToStr(w2))
+    };
+    printLn("W5_SAN_OK:" + intToStr(finalM) + ":" + intToStr(w2))
+}

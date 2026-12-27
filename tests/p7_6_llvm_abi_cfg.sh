@@ -295,8 +295,7 @@ if [ -n "$OPT_BIN" ]; then
 import re, sys
 ir = open(sys.argv[1]).read()
 assert not re.search(r'@(?:\.poll|\.wbs?|\.f[A-Z]\w*)\(', ir), "helper survived always-inline"
-assert 'load atomic i32, ptr @__sdr_gc_stw_requested monotonic' in ir
-assert 'notail call void @gc_safepoint_slow()' in ir
+assert '@__sdr_gc_stw_requested' not in ir and '@gc_safepoint_slow' not in ir, "unexpected legacy GC safepoint in pure RC IR"
 PY
 fi
 
@@ -361,18 +360,12 @@ assert "alloca { i64, ptr }" not in lpc, f"localPtrCellStress must NOT emit boxe
 assert "alloca ptr, align 8" in lpc and re.search(r"store ptr null,\s*ptr\s*%", lpc), f"localPtrCellStress must zero-init bare alloca ptr:\n{lpc}"
 assert "@gc_write_barrier" not in lpc and "@.wb" not in lpc, f"stack pointer Cell stores must NOT emit write barrier:\n{lpc}"
 
-# 4) Redundant post-call poll pruned before entry-polled `prunedWhileLoop` and inside `while` loop body,
-#    while preserved before `shortElided` AND on pure arithmetic unwind chains (`mode == 2`)
-cpp = fn_body("callerWithPrunedPostCall")
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 0,[^\n]+\n\s*notail call void @\.poll\(\)', cpp), f"expected post-call poll on branch followed by shortElided:\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 2,[^\n]+\n\s*notail call void @\.poll\(\)', cpp), f"expected post-call poll on pure arithmetic unwind chain (mode 2):\n{cpp}"
-assert re.search(r'call fastcc i64 @__sdr_fn_callerWithPrunedPostCall\(i64\s*%\w+,\s*i64 1,[^\n]+\n\s*%[^\n]*call fastcc i64 @__sdr_fn_prunedWhileLoop', cpp), f"expected NO post-call poll before entry-polled prunedWhileLoop:\n{cpp}"
+# 4) Pure Perceus RC eliminates ALL STW safepoint polls (`@.poll()` / `@gc_safepoint_slow()`)
+for fn_nm in ["callerWithPrunedPostCall", "sccLoopCaller", "boundedLoopCond"]:
+    fb = fn_body(fn_nm)
+    assert "@.poll(" not in fb and "@gc_safepoint_slow(" not in fb, f"unexpected legacy GC safepoint in {fn_nm}:\n{fb}"
 slc = fn_body("sccLoopCaller")
-assert re.search(r'notail call void @\.poll\(\)', slc), f"expected loop header poll in sccLoopCaller:\n{slc}"
-assert not re.search(r'call fastcc i64 @__sdr_fn_sccLoopCallee\(i64 0\)(?: noinline)?\n\s*notail call void @\.poll\(\)', slc), f"expected NO post-call poll at end of polled loop body before back-edge:\n{slc}"
 assert re.search(r'br label\s*%(?:while\.cond|joinrec)\.', slc), f"expected loop back-edge in sccLoopCaller:\n{slc}"
-blc = fn_body("boundedLoopCond")
-assert "notail call void @.poll()" in blc, f"boundedLoopCond must keep safepoint polls:\n{blc}"
 
 print("OK: P7.6 single-CGU IR invariants verified")
 PYEOF

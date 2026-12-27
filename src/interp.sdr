@@ -15,7 +15,7 @@ use std.str.{intToStr, floatToStr, strStartsWith, strJoin}
 use std.bits.{popCount, trailingZeros, leadingZeros}
 use std.math.{exp, log, sqrt, sin, cos, acos, atan2, acosF32, atan2F32, tanh, pow, abs, floor, ceil, fma}
 use sys.env.{getEnv, hostOs}
-use sys.ffi.{allocBytes, byteAt, readU32Le, setByte, offset, copyFromStr, copyBytes, sliceToString, toString as ffiToString}
+use sys.ffi.{foreignAlloc, withForeign, withStack, toInt as ptrToIntFfi, ptrFromInt, byteAt, readU32Le, setByte, offset, copyFromStr, copyBytes, sliceToString, toString as ffiToString}
 use sys.io.{print as ioPrint, writeChar as ioWriteChar}
 use sys.fs.{readFile, writeFile, removeFile, removeDir, removeDirAll, fileExists, mkdir, mkdirAll, isDir, renameFile, chmod, writeFileAtomic, writeFileAtomicMode, fileSize}
 use sys.proc.{shell as procShell}
@@ -32,6 +32,7 @@ use core.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     FunDef, ExternDef, CoreProgram, isTypeConcrete
 }
 use core.ir.{unifyTypesInto, RstSpec, RstRejected, MonoReplCtx}
@@ -40,7 +41,8 @@ use builtins.{
     lookupBuiltinId,
     BiSysArgc, BiSysArgv, BiPrintLn, BiPutNumber, BiPutFloat, BiPutF32, BiPutChar,
     BiCellNew, BiCellGet, BiCellSet,
-    BiGsLocalCellNew, BiGsLocalData, BiGsStackSave, BiGsStackAlloca, BiGsStackRestore, BiGsStackAllocaConst, BiGsStackEndConst,
+    BiGsLocalCellNew, BiGsLocalData, BiGsForeignPtrRaw, BiGsForeignPtrTouch, BiGsStackSave, BiGsStackAlloca, BiGsStackRestore, BiGsStackAllocaConst, BiGsStackEndConst,
+    BiForeignPtrAlloc, BiWithForeignPtr,
     BiArrayNew, BiArrayNewZeroed, BiArrayLen, BiArrayGet, BiArraySet, BiArrayClearSlot, BiArrayFreeze, BiImmArrayLen, BiImmArrayGet,
     BiI32ToFloat, BiFloatToI32, BiIntToFloat, BiFloatToInt, BiFloatToF32, BiF32ToFloat, BiIntToF32, BiF32ToInt, BiFloatToBits64, BiBits64ToFloat, BiF32ToBits32, BiBits32ToF32,
     BiBitAnd, BiBitOr, BiBitXor, BiBitNot, BiBitShl, BiBitShr, BiBitUshr, BiBitPopCount, BiBitCtz, BiBitClz,
@@ -67,7 +69,7 @@ extern "sdr_sys_stdin_read" def interp_c_raw_stdin_read(buf: Ptr, cap: Int32): I
 extern "sdr_sys_stdin_readline_alloc" def interp_c_stdin_readline_alloc(): Option Ptr
 extern "sdr_sys_stdin_free" def interp_c_stdin_free(p: Ptr): Void
 extern "sdr_sys_file_mtime_ms" def interp_c_file_mtime_ms(path: String): Int64
-extern "sdr_fmt_f64" def interp_c_raw_fmt_f64(f: Float, buf: Ptr, cap: Int32): Int32
+extern "sdr_fmt_f64" def interp_c_raw_fmt_f64(f: Float, buf: local Ptr, cap: Int32): Int32
 extern "strtod" def interp_c_strtod(s: String, endptr: Option Ptr): Float
 extern "sdr_sys_fopen" def interp_c_fopen(path: String, mode: String): Option Ptr
 extern "fclose" def interp_c_raw_fclose(fp: Ptr): Int32
@@ -83,7 +85,7 @@ extern "sdr_sys_lstat_kind" def interp_c_raw_lstat_kind(path: String): Int32
 def interp_c_fd_write(fd: Int, buf: String, count: Int64): Int64 = interp_c_raw_fd_write(intToI32(fd), buf, count)
 def interp_c_fd_read(fd: Int, buf: Ptr, cap: Int): Int = i32ToInt(interp_c_raw_fd_read(intToI32(fd), buf, intToI32(cap)))
 def interp_c_stdin_read(buf: Ptr, cap: Int): Int = i32ToInt(interp_c_raw_stdin_read(buf, intToI32(cap)))
-def interp_c_fmt_f64(f: Float, buf: Ptr, cap: Int): Int = i32ToInt(interp_c_raw_fmt_f64(f, buf, intToI32(cap)))
+def interp_c_fmt_f64(f: Float, buf: local Ptr, cap: Int): Int = i32ToInt(interp_c_raw_fmt_f64(f, buf, intToI32(cap)))
 def interp_c_fclose(fp: Ptr): Int = i32ToInt(interp_c_raw_fclose(fp))
 def interp_c_dir_close(dir: Ptr): Int = i32ToInt(interp_c_raw_dir_close(dir))
 def interp_c_lstat_kind(path: String): Int = i32ToInt(interp_c_raw_lstat_kind(path))
@@ -102,7 +104,7 @@ pub data Val {
     VMutArray(MutArray Val, Val),
     VImmArray(ImmArray Val),
     VClosure(String, Option FunDef, Cell (List (String, Val)), Option (Map String Val, Map String FunDef, Map String ExternDef), Int, List (String, Type)),
-    VPtr(Option Ptr),
+    VPtr(Option Ptr, Option ForeignPtr),
 }
 
 pub data InterpErr {
@@ -431,11 +433,23 @@ def expectStr(vs: List Val, idx: Int): Result String InterpErr = match lookup(vs
     _ -> Err(InterpRuntimeErr("expected String argument")),
 }
 
-def expectPtrOpt(vs: List Val, idx: Int): Result (Option Ptr) InterpErr = match lookup(vs, idx) {
-    Some(VPtr(p)) -> Ok(p),
-    Some(VData("std.option.Option", 0, Nil)) -> Ok(None),
-    Some(VData("std.option.Option", 1, Cons(VPtr(p), Nil))) -> Ok(p),
+def interpAllocManagedPtr(n: Int): Val = {
+    let sz = if (n <= 0) 1 else n;
+    let fp = foreignAlloc(sz);
+    let addr = withForeign(fp, p -> ptrToIntFfi(p));
+    VPtr(ptrFromInt(addr), Some(fp))
+}
+
+def expectPtrWithOwner(vs: List Val, idx: Int): Result (Option Ptr, Option ForeignPtr) InterpErr = match lookup(vs, idx) {
+    Some(VPtr(p, own)) -> Ok((p, own)),
+    Some(VData("std.option.Option", 0, Nil)) -> Ok((None, None)),
+    Some(VData("std.option.Option", 1, Cons(VPtr(p, own), Nil))) -> Ok((p, own)),
     _ -> Err(InterpRuntimeErr("expected Ptr argument")),
+}
+
+def expectPtrOpt(vs: List Val, idx: Int): Result (Option Ptr) InterpErr = {
+    let (p, _) = expectPtrWithOwner(vs, idx)?;
+    Ok(p)
 }
 
 def expectPtr(vs: List Val, idx: Int): Result Ptr InterpErr = match expectPtrOpt(vs, idx)? {
@@ -445,7 +459,7 @@ def expectPtr(vs: List Val, idx: Int): Result Ptr InterpErr = match expectPtrOpt
 
 def wrapOptionPtrVal(pOpt: Option Ptr): Val = match pOpt {
     None -> VData("std.option.Option", 0, Nil),
-    Some(p) -> VData("std.option.Option", 1, [VPtr(Some(p))]),
+    Some(p) -> VData("std.option.Option", 1, [VPtr(Some(p), None)]),
 }
 
 def collectTypeAppArgs(ty: Type, acc: List Type): (Option String, List Type) = match ty {
@@ -507,7 +521,7 @@ def zeroValLike(adtReg: Map String AdtInfo, v: Val): Val = match v {
         },
         None -> VData(adt, 0, Nil),
     },
-    VPtr(_) -> VPtr(None),
+    VPtr(_, _) -> VPtr(None, None),
     _ -> VUnit,
 }
 
@@ -568,16 +582,37 @@ def evalBuiltinOrCheck(stOpt: Option InterpState, name: String, args: List Val, 
             None -> Err(InterpRuntimeErr("localCellNew expects 1 argument")),
         }),
         Some(BiGsLocalData) -> run(_ -> Ok(match lookup(args, 0) { Some(v) -> v, None -> VUnit })),
-        Some(BiGsStackSave) -> run(_ -> Ok(VPtr(None))),
+        Some(BiGsForeignPtrRaw) -> run(_ -> {
+            let (pOpt, own) = expectPtrWithOwner(args, 0)?;
+            match pOpt {
+                Some(p) -> Ok(VPtr(Some(p), own)),
+                None -> Err(InterpRuntimeErr("null pointer dereference in interpreter")),
+            }
+        }),
+        Some(BiGsForeignPtrTouch) -> run(_ -> Ok(VUnit)),
+        Some(BiForeignPtrAlloc) -> run(_ -> {
+            let n = expectInt(args, 0)?;
+            if (n < 0) Err(InterpRuntimeErr("foreignPtrAlloc negative size"))
+            else Ok(interpAllocManagedPtr(n))
+        }),
+        Some(BiWithForeignPtr) -> run(st -> match (lookup(args, 0), lookup(args, 1)) {
+            (Some(fpVal), Some(VClosure(entry, fdOpt, capCell, snapOpt, clsGen, _))) ->
+                match fdOpt {
+                    Some(fd) -> evalFunDefCall(st, fd, @capCell, [fpVal], snapOpt, clsGen),
+                    None -> evalFnCall(st, entry, @capCell, [fpVal]),
+                },
+            _ -> Err(InterpRuntimeErr("withForeignPtr expects (ForeignPtr, closure)")),
+        }),
+        Some(BiGsStackSave) -> run(_ -> Ok(VPtr(None, None))),
         Some(BiGsStackAlloca) -> run(_ -> {
             let n = expectInt(args, 0)?;
             if (n < 0) Err(InterpRuntimeErr("stackBytes negative size"))
-            else Ok(VPtr(Some(allocBytes(if (n == 0) 1 else n))))
+            else Ok(interpAllocManagedPtr(n))
         }),
         Some(BiGsStackAllocaConst) -> run(_ -> {
             let n = expectInt(args, 0)?;
             if (n < 0) Err(InterpRuntimeErr("stackBytes negative size"))
-            else Ok(VPtr(Some(allocBytes(if (n == 0) 1 else n))))
+            else Ok(interpAllocManagedPtr(n))
         }),
         Some(BiGsStackRestore) -> run(_ -> Ok(VUnit)),
         Some(BiGsStackEndConst) -> run(_ -> Ok(VUnit)),
@@ -703,12 +738,18 @@ def evalBuiltinOrCheck(stOpt: Option InterpState, name: String, args: List Val, 
         Some(BiMathFma) -> run(_ -> Ok(VFloat(fma(expectFloat(args, 0)?, expectFloat(args, 1)?, expectFloat(args, 2)?)))),
         Some(BiPtrAllocBytes) -> run(_ -> {
             let n = expectInt(args, 0)?;
-            if (n < 0) Err(InterpRuntimeErr("ptrAllocBytes negative size")) else Ok(VPtr(Some(allocBytes(n))))
+            if (n < 0) Err(InterpRuntimeErr("ptrAllocBytes negative size")) else Ok(interpAllocManagedPtr(n))
         }),
         Some(BiPtrByteAt) -> run(_ -> Ok(VInt(byteAt(expectPtr(args, 0)?, expectInt(args, 1)?)))),
         Some(BiPtrReadU32Le) -> run(_ -> Ok(VInt(readU32Le(expectPtr(args, 0)?, expectInt(args, 1)?)))),
         Some(BiPtrSetByte) -> run(_ -> { setByte(expectPtr(args, 0)?, expectInt(args, 1)?, expectInt(args, 2)?); Ok(VUnit) }),
-        Some(BiPtrOffset) -> run(_ -> Ok(VPtr(Some(offset(expectPtr(args, 0)?, expectInt(args, 1)?))))),
+        Some(BiPtrOffset) -> run(_ -> {
+            let (pOpt, own) = expectPtrWithOwner(args, 0)?;
+            match pOpt {
+                Some(p) -> Ok(VPtr(Some(offset(p, expectInt(args, 1)?)), own)),
+                None -> Err(InterpRuntimeErr("null pointer dereference in interpreter")),
+            }
+        }),
         Some(BiPtrCopyFromStr) -> run(_ -> {
             copyFromStr(expectPtr(args, 0)?, expectInt(args, 1)?, expectStr(args, 2)?, expectInt(args, 3)?);
             Ok(VUnit)
@@ -729,10 +770,11 @@ def evalBuiltinOrCheck(stOpt: Option InterpState, name: String, args: List Val, 
         Some(BiPtrToString) -> run(_ -> Ok(VStr(ffiToString(expectPtr(args, 0)?)))),
         Some(BiFloatToStr) -> run(_ -> {
             let f = expectFloat(args, 0)?;
-            let scratch = allocBytes(64);
-            let n = interp_c_fmt_f64(f, scratch, 64);
-            let clamped = if (n < 0) 0 else if (n > 64) 64 else n;
-            Ok(VStr(sliceToString(scratch, clamped)))
+            withStack(64, scratch -> {
+                let n = interp_c_fmt_f64(f, scratch, 64);
+                let clamped = if (n < 0) 0 else if (n > 64) 64 else n;
+                Ok(VStr(sliceToString(scratch, clamped)))
+            })
         }),
         Some(BiParseFloatRaw) -> run(_ -> Ok(VFloat(interp_c_strtod(expectStr(args, 0)?, None)))),
         Some(BiRandSeed) -> run(_ -> Ok(VInt(interp_c_rand_seed()))),
@@ -769,12 +811,18 @@ def interpBuiltinNameSupported(name: String): Bool =
         _ -> false,
     }
 
-def allocCStringPtr(s: String): Ptr = {
+def allocCStringOptVal(s: String): Val = {
     let n = strLen(s);
-    let p = allocBytes(n + 1);
-    copyFromStr(p, 0, s, n);
-    setByte(p, n, 0);
-    p
+    let fp = foreignAlloc(n + 1);
+    let addr = withForeign(fp, p -> {
+        copyFromStr(p, 0, s, n);
+        setByte(p, n, 0);
+        ptrToIntFfi(p)
+    });
+    match ptrFromInt(addr) {
+        Some(raw) -> VData("std.option.Option", 1, [VPtr(Some(raw), Some(fp))]),
+        None -> VData("std.option.Option", 0, Nil),
+    }
 }
 
 def resCode(r: Result Void String): Val =
@@ -801,11 +849,11 @@ def evalExternOrCheck(stOpt: Option InterpState, sym: String, args: List Val): R
         }
     })
     else if (sym == "sdr_sys_getenv") run(_ -> match getEnv(expectStr(args, 0)?) {
-        Some(v) -> Ok(wrapOptionPtrVal(Some(allocCStringPtr(v)))),
+        Some(v) -> Ok(allocCStringOptVal(v)),
         None -> Ok(wrapOptionPtrVal(None)),
     })
     else if (sym == "sdr_sys_read_file") run(_ -> match readFile(expectStr(args, 0)?) {
-        Ok(s) -> Ok(wrapOptionPtrVal(Some(allocCStringPtr(s)))),
+        Ok(s) -> Ok(allocCStringOptVal(s)),
         Err(_) -> Ok(wrapOptionPtrVal(None)),
     })
     else if (sym == "sdr_sys_write_file") run(_ -> Ok(resCode(writeFile(expectStr(args, 0)?, expectStr(args, 1)?))))
@@ -833,7 +881,7 @@ def evalExternOrCheck(stOpt: Option InterpState, sym: String, args: List Val): R
         let fp = expectPtr(args, 3)?;
         match lookup(args, 0) {
             Some(VStr(s)) -> Ok(VInt(interp_c_fwrite(s, sz, nitems, fp))),
-            Some(VPtr(Some(p))) -> Ok(VInt(interp_c_fwrite_ptr(p, sz, nitems, fp))),
+            Some(VPtr(Some(p), _)) -> Ok(VInt(interp_c_fwrite_ptr(p, sz, nitems, fp))),
             _ -> Err(InterpRuntimeErr("fwrite expects String or Ptr as first argument")),
         }
     })
@@ -842,7 +890,7 @@ def evalExternOrCheck(stOpt: Option InterpState, sym: String, args: List Val): R
     else if (sym == "sdr_sys_mkdir") run(_ -> Ok(resCode(mkdir(expectStr(args, 0)?))))
     else if (sym == "sdr_sys_rename") run(_ -> Ok(resCode(renameFile(expectStr(args, 0)?, expectStr(args, 1)?))))
     else if (sym == "sdr_sys_chmod") run(_ -> Ok(resCode(chmod(expectStr(args, 0)?, expectInt(args, 1)?))))
-    else if (sym == "sdr_sys_host_os") run(_ -> Ok(wrapOptionPtrVal(Some(allocCStringPtr(hostOs())))))
+    else if (sym == "sdr_sys_host_os") run(_ -> Ok(allocCStringOptVal(hostOs())))
     else if (sym == "sdr_sys_dir_open") run(_ -> Ok(wrapOptionPtrVal(interp_c_dir_open(expectStr(args, 0)?))))
     else if (sym == "sdr_sys_dir_next") run(_ -> Ok(wrapOptionPtrVal(interp_c_dir_next(expectPtr(args, 0)?))))
     else if (sym == "sdr_sys_dir_close") run(_ -> Ok(VInt(interp_c_dir_close(expectPtr(args, 0)?))))
@@ -1408,6 +1456,19 @@ def evalTermVal(st: InterpState, locals: List (String, Val), tm: TaggedTerm): Re
             VData(_, tag, _) -> Ok(VInt(tag)),
             _ -> Err(InterpRuntimeErr("TmGetTag applied to non-ADT value")),
         },
+        TmRcDup(e, _) -> evalTerm(st, locals, e),
+        TmRcDrop(e, _) -> {
+            let _ = evalTerm(st, locals, e)?;
+            Ok(VUnit)
+        },
+        TmRcReset(_, s, _, _, _, b) -> {
+            let _ = evalTerm(st, locals, s)?;
+            evalTerm(st, locals, b)
+        },
+        TmRcReuse(_, adtName, tag, fields, _, _, _) -> {
+            let fvs = evalTermList(st, locals, fields)?;
+            Ok(VData(adtName, tag, fvs))
+        },
     }
 
 pub def initInterpGlobals(st: InterpState): Result Void InterpErr = {
@@ -1639,8 +1700,8 @@ def formatValDepth(adtReg: Map String AdtInfo, v: Val, depth: Int): String =
         VMutArray(a, _) -> formatSeqDepth(adtReg, arrayLen(a), i -> arrayGet(a, i), depth),
         VImmArray(a) -> formatSeqDepth(adtReg, immArrayLen(a), i -> immArrayGet(a, i), depth),
         VClosure(nm, _, _, _, _, _) -> "<fn " + nm + ">",
-        VPtr(None) -> "null",
-        VPtr(Some(_)) -> "<ptr>",
+        VPtr(None, _) -> "null",
+        VPtr(Some(_), _) -> "<ptr>",
         VData(adtName, tag, fields) ->
             if (adtName == "List") {
                 match collectListVal(v, 32) {

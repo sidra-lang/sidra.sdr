@@ -47,6 +47,18 @@ pub data SaveState {
     SpConflict,
 } : Eq
 
+/// Abstract state for a `@__sdr_rc_reset_*` Perceus reuse token (`$RcReuseTok`).
+/// Forms a height-3 join-semilattice:
+///   `TkBottom` (0) < `TkUninit` (1) < `TkConsumed` (2) < `TkConflict` (3)
+///   `TkBottom` (0) < `TkAvail` (2) < `TkConflict` (3)
+pub data TokState {
+    TkBottom,
+    TkUninit,
+    TkAvail,
+    TkConsumed,
+    TkConflict,
+} : Eq
+
 /// Structured error codes returned by verified state transitions (consumed directly by host).
 pub data TransErr {
     ErrOk,
@@ -66,6 +78,10 @@ pub data TransErr {
     ErrDynAllocaLeakInLoop,
     ErrOutOfOrderRestore,
     ErrUseUninitClosure,
+    ErrTokLeakInLoop,
+    ErrTokConsumeBeforeReset,
+    ErrTokDoubleConsume,
+    ErrTokLeakAtExit,
 } : Eq
 
 /// Abstract definite-initialization state for a tracked stack closure `alloca { ptr, { ... } }`.
@@ -140,6 +156,17 @@ pub verified def saveStateRank(s: SaveState): Int
     SpRestored -> 2,
     SpSaved -> 2,
     SpConflict -> 3,
+}
+
+/// Finite height rank (`0..3`) for `TokState` proving CFG worklist termination.
+pub verified def tokStateRank(s: TokState): Int
+    ensures r -> r >= 0 && r <= 3
+= match s {
+    TkBottom -> 0,
+    TkUninit -> 1,
+    TkConsumed -> 2,
+    TkAvail -> 2,
+    TkConflict -> 3,
 }
 
 // ============================================================================
@@ -688,4 +715,117 @@ pub verified def closureInitCheckUse(st: ClosureInitState): TransErr
     CiUninit -> ErrUseUninitClosure,
     CiMaybeUninit -> ErrUseUninitClosure,
     CiBottom -> ErrConflictState,
+}
+
+// ============================================================================
+// 8. Pure Perceus RC Zero-Legacy-GC Symbol Classification
+// ============================================================================
+
+/// Classification of an LLVM global/function `@symbol` under the zero-legacy-GC gate.
+pub data GcSymKind {
+    GcSymClean,
+    GcSymLegacyRuntime,
+    GcSymLegacyGlobal,
+    GcSymLegacyRegion,
+    GcSymLegacyTypeDesc,
+} : Eq
+
+/// Verified fail-closed classifier rejecting any residual generational-GC runtime,
+/// STW/TLAB global, scanned-region/scoped-ptr-array, or `.tdesc.*` symbol in emitted IR.
+pub verified def classifyLegacyGcSymbol(
+    hasGcPrefix: Bool,
+    hasTlabPrefix: Bool,
+    hasStwGlobal: Bool,
+    hasRegionScannedPrefix: Bool,
+    hasScopedPtrPrefix: Bool,
+    hasTdescPrefix: Bool,
+    hasLegacyConcHook: Bool
+): GcSymKind
+    ensures r -> (r == GcSymClean <==> (!hasGcPrefix && !hasTlabPrefix && !hasStwGlobal && !hasRegionScannedPrefix && !hasScopedPtrPrefix && !hasTdescPrefix && !hasLegacyConcHook))
+        && ((hasGcPrefix || hasLegacyConcHook) ==> r == GcSymLegacyRuntime)
+        && ((!hasGcPrefix && !hasLegacyConcHook && (hasTlabPrefix || hasStwGlobal)) ==> r == GcSymLegacyGlobal)
+        && ((!hasGcPrefix && !hasLegacyConcHook && !hasTlabPrefix && !hasStwGlobal && (hasRegionScannedPrefix || hasScopedPtrPrefix)) ==> r == GcSymLegacyRegion)
+        && ((!hasGcPrefix && !hasLegacyConcHook && !hasTlabPrefix && !hasStwGlobal && !hasRegionScannedPrefix && !hasScopedPtrPrefix && hasTdescPrefix) ==> r == GcSymLegacyTypeDesc)
+= if (hasGcPrefix || hasLegacyConcHook) GcSymLegacyRuntime
+  else if (hasTlabPrefix || hasStwGlobal) GcSymLegacyGlobal
+  else if (hasRegionScannedPrefix || hasScopedPtrPrefix) GcSymLegacyRegion
+  else if (hasTdescPrefix) GcSymLegacyTypeDesc
+  else GcSymClean
+
+// ============================================================================
+// 7. Perceus `$RcReuseTok` Height-3 Semilattice & Affine Balance Kernels
+// ============================================================================
+
+/// Join two `TokState` values at a CFG merge point.
+/// Enforces:
+///   - `TkBottom` is identity; `TkConflict` is absorbing top;
+///   - `TkUninit ⊔ TkConsumed = TkConsumed` (clean merge with non-resetting arm & TRMC loop re-entry);
+///   - `TkAvail ⊔ (TkUninit | TkConsumed) = TkConflict` (catches leaked unconsumed token on one branch!).
+pub verified def tokStateJoin(a: TokState, b: TokState): TokState
+    ensures r -> (a == TkBottom ==> r == b)
+        && (b == TkBottom ==> r == a)
+        && (a == b ==> r == a)
+        && ((a == TkConflict || b == TkConflict) ==> r == TkConflict)
+        && ((a == TkUninit && b == TkConsumed) ==> r == TkConsumed)
+        && ((a == TkConsumed && b == TkUninit) ==> r == TkConsumed)
+        && ((a == TkAvail && (b == TkUninit || b == TkConsumed)) ==> r == TkConflict)
+        && ((b == TkAvail && (a == TkUninit || a == TkConsumed)) ==> r == TkConflict)
+        && tokStateRank(r) >= tokStateRank(a)
+        && tokStateRank(r) >= tokStateRank(b)
+        && (r != a ==> tokStateRank(r) > tokStateRank(a))
+= if (a == TkBottom) b
+  else if (b == TkBottom) a
+  else if (a == b) a
+  else if (a == TkConflict || b == TkConflict) TkConflict
+  else if ((a == TkUninit && b == TkConsumed) || (a == TkConsumed && b == TkUninit)) TkConsumed
+  else TkConflict
+
+/// Transition a reuse token on `@__sdr_rc_reset_*`: rejects re-entering reset while
+/// the previous token is still `TkAvail` (loop/TRMC token leak!).
+pub verified def tokOnReset(st: TokState): (TransErr, TokState)
+    ensures res -> {
+        let (err, nxt) = res;
+        (err == ErrOk <==> (st == TkUninit || st == TkConsumed))
+            && (err == ErrOk ==> nxt == TkAvail)
+            && (st == TkAvail ==> err == ErrTokLeakInLoop)
+            && ((st == TkConflict || st == TkBottom) ==> err == ErrConflictState)
+    }
+= match st {
+    TkUninit -> (ErrOk, TkAvail),
+    TkConsumed -> (ErrOk, TkAvail),
+    TkAvail -> (ErrTokLeakInLoop, TkConflict),
+    TkConflict -> (ErrConflictState, TkConflict),
+    TkBottom -> (ErrConflictState, TkConflict),
+}
+
+/// Transition a reuse token on `@__sdr_rc_reuse_take` or `@__sdr_rc_free_tok`:
+/// requires exact `TkAvail` (rejects double-reuse, reuse+free, double-free, and use-before-reset).
+pub verified def tokOnConsume(st: TokState): (TransErr, TokState)
+    ensures res -> {
+        let (err, nxt) = res;
+        (err == ErrOk <==> st == TkAvail)
+            && (err == ErrOk ==> nxt == TkConsumed)
+            && (st == TkUninit ==> err == ErrTokConsumeBeforeReset)
+            && (st == TkConsumed ==> err == ErrTokDoubleConsume)
+            && ((st == TkConflict || st == TkBottom) ==> err == ErrConflictState)
+    }
+= match st {
+    TkAvail -> (ErrOk, TkConsumed),
+    TkUninit -> (ErrTokConsumeBeforeReset, TkConflict),
+    TkConsumed -> (ErrTokDoubleConsume, TkConflict),
+    TkConflict -> (ErrConflictState, TkConflict),
+    TkBottom -> (ErrConflictState, TkConflict),
+}
+
+/// Check legality of normal function exit (`ret`) for a tracked `$RcReuseTok`.
+pub verified def tokCheckExit(st: TokState): TransErr
+    ensures r -> (r == ErrOk <==> (st == TkUninit || st == TkConsumed))
+        && (st == TkAvail ==> r == ErrTokLeakAtExit)
+        && ((st == TkConflict || st == TkBottom) ==> r == ErrConflictState)
+= match st {
+    TkUninit -> ErrOk,
+    TkConsumed -> ErrOk,
+    TkAvail -> ErrTokLeakAtExit,
+    TkConflict -> ErrConflictState,
+    TkBottom -> ErrConflictState,
 }

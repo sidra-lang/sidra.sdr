@@ -133,10 +133,10 @@ for fn in all_fns:
     assert re.search(rf'^define internal [^\n]*@__sdr_fn_{fn}\(', dev_ir, re.M), f"missing isolated @__sdr_fn_{fn} in --dev IR!"
 for fn in ["write", "read", "close", "exit", "strlen"]:
     assert re.search(rf'^define internal [^\n]*@__sdr_fn_{fn}\(', o2_ir, re.M), f"missing isolated @__sdr_fn_{fn} in -O2 IR!"
-# Runtime declares for strlen & gc_alloc must NOT be suppressed by user defs
+# Runtime declares for strlen & rc_alloc_small must NOT be suppressed by user defs
 for label, ir in [("dev", dev_ir), ("o2", o2_ir)]:
     assert re.search(r'^declare i64 @strlen\(ptr nocapture readonly\)', ir, re.M), f"{label}: missing libc declare @strlen(ptr nocapture readonly)"
-    assert re.search(r'^declare noalias nonnull ptr @gc_alloc\(i64\)', ir, re.M), f"{label}: missing runtime declare @gc_alloc(i64)"
+    assert re.search(r'^declare noalias nonnull ptr @rc_alloc_small\(i64, i64\)', ir, re.M), f"{label}: missing runtime declare @rc_alloc_small(i64, i64)"
     assert re.search(r'^define i32 @main\(i32 %argc, ptr %argv\)', ir, re.M), f"{label}: missing C entry @main"
 PYEOF
 
@@ -622,7 +622,7 @@ cat > "$TREE_DIR/src/main.sdr" <<'EOF'
 use left.left
 use right.right
 use std.str.intToStr
-pub extern ".poll" def exported(n: Int): Int = left(n) + right(n)
+pub extern "__sdr_rc_drop_st" def exported(n: Int): Int = left(n) + right(n)
 def main(): Void = printLn(intToStr(exported(4)))
 EOF
 # Keep both modules above the driver's 16-function single-CGU cutoff.
@@ -643,9 +643,9 @@ cmp "$TREE_DIR/j1.ll" "$TREE_DIR/j4.ll"
 "$PYTHON" - "$TREE_DIR/j1.ll" <<'PY'
 import re, sys
 ir = open(sys.argv[1]).read()
-assert re.search(r'^define (?!internal)[^\n]*@\.poll\(i64 ', ir, re.M)
-assert 'notail call void @".poll$0"()' in ir
-assert 'define internal void @".poll$0"() alwaysinline' in ir
+assert re.search(r'^define (?!internal)[^\n]*@__sdr_rc_drop_st\(i64 ', ir, re.M)
+assert 'call void @"__sdr_rc_drop_st$0"(' in ir
+assert 'define internal void @"__sdr_rc_drop_st$0"(ptr %p) nounwind' in ir
 stores = dict(re.findall(r'^define internal void @(\.f[A-Z]\w*)\([^\n]*alwaysinline[^\n]*\n(.*?)^\}', ir, re.M | re.S))
 def stores_in(name):
     body = re.search(r'^define [^\n]*@__sdr_fn_' + re.escape(name) + r'\([^\n]*\n(.*?)^\}', ir, re.M | re.S)

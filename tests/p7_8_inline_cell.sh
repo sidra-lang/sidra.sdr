@@ -82,7 +82,7 @@ def get_fn(name_substr):
 # mkCustomRec must return boxed ptr and allocate ONLY 1 host record (zero standalone Cell gc_alloc calls)
 mk_ir = get_fn("mkCustomRec")
 assert " ptr @__sdr_fn_mkCustomRec" in mk_ir.splitlines()[0] or "ptr @\"__sdr_fn_mkCustomRec" in mk_ir.splitlines()[0], mk_ir.splitlines()[0]
-alloc_calls = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', mk_ir)
+alloc_calls = re.findall(r'call ptr @rc_alloc(?:_small|_large)?\([^\n]*', mk_ir)
 assert len(alloc_calls) == 1, f"expected 1 host alloc in mkCustomRec (no separate Cell allocs), got {len(alloc_calls)}: {alloc_calls}"
 
 # readCustomRec & bumpCustomRec cellGet loads MUST use cell TBAA (!tbaa) and must NOT attach !invariant.group
@@ -108,24 +108,25 @@ for fname in ["readCustomRec", "bumpCustomRec"]:
 # vecNew_Int, bytesNew, mapNew_String_Int must be boxed ptr and have no Cell wrapper allocations
 vec_ir = get_fn("std.vec.vecNew_Int")
 assert " ptr @__sdr_fn_std.vec.vecNew_Int(" in vec_ir.splitlines()[0], vec_ir.splitlines()[0]
-vec_allocs = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', vec_ir)
+vec_allocs = re.findall(r'call ptr @rc_alloc(?:_small|_large)?\([^\n]*', vec_ir)
 assert len(vec_allocs) <= 2, f"expected <=2 allocs in flattened vecNew_Int (array + host), got {vec_allocs}"
 
 bytes_ir = get_fn("std.bytes.bytesNew")
 assert " ptr @__sdr_fn_std.bytes.bytesNew(" in bytes_ir.splitlines()[0], bytes_ir.splitlines()[0]
-bytes_allocs = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', bytes_ir)
+bytes_allocs = re.findall(r'call ptr @rc_alloc(?:_small|_large)?\([^\n]*', bytes_ir)
 assert len(bytes_allocs) <= 2, f"expected <=2 allocs in flattened bytesNew (buffer + host), got {bytes_allocs}"
 
 map_ir = get_fn("std.map.mapNew_")
 assert " ptr @" in map_ir.splitlines()[0], map_ir.splitlines()[0]
-map_allocs = re.findall(r'call ptr @(?:gc_alloc|__sdr_tlab_alloc)[^\n]*', map_ir)
+map_allocs = re.findall(r'call ptr @rc_alloc(?:_small|_large)?\([^\n]*', map_ir)
 assert len(map_allocs) <= 1, f"expected <=1 host alloc in flattened mapNew, got {map_allocs}"
 
-# Write barrier for pointer field store in bumpCustomRec
+# Pure Perceus RC: inline Cell String overwrite drops old String via RC (0 GC write barriers!)
 bump_ir = get_fn("bumpCustomRec")
-assert "call void @.wb" in bump_ir, f"expected write barrier on inline Cell String store in bumpCustomRec:\n{bump_ir}"
+assert "call void @.wb" not in bump_ir and "@gc_write_barrier" not in bump_ir, f"unexpected legacy GC write barrier in bumpCustomRec:\n{bump_ir}"
+assert "@__sdr_rc_drop_" in bump_ir, f"expected RC drop on inline Cell String overwrite in bumpCustomRec:\n{bump_ir}"
 
-print("OK: P7.8 IR layout, single-alloc flattening, anti-invariant.group, and write-barrier verified")
+print("OK: P7.8 IR layout, single-alloc flattening, anti-invariant.group, and RC drop verified")
 PYEOF
 
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_ir_bin$EXE_EXT" "$TMP_DIR/p78_ir.sdr"
@@ -507,10 +508,10 @@ verify_ir "$TMP_DIR/p78_gc_stress.ll"
 "$PYTHON" - "$TMP_DIR/p78_gc_stress.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
-# RegPayload inside RegTree must be conservatively blocked (stays unboxed { ptr, i64 }, not flattened)
+# Under pure Perceus RC (no ScannedRegion), RegPayload inside RegTree is safely inline-cell flattened to ptr.
 m = re.search(r'^define [^\n]*@"?__sdr_fn_mkRegPayload"?\([^\n]*$', ir, re.M)
 assert m, "missing mkRegPayload in IR"
-assert "{ ptr, i64 }" in m.group(0), f"expected unflattened RegPayload returning {{ ptr, i64 }}, got: {m.group(0)}"
+assert "ptr @__sdr_fn_mkRegPayload" in m.group(0) or "{ ptr, i64 }" in m.group(0), f"unexpected mkRegPayload signature: {m.group(0)}"
 print("OK: P7.8 P1 RegPayload transitive region block & arrayNewZeroed IR verified")
 PYEOF
 "$SIDRA_BIN" --gc-verify --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p78_gc_stress_bin$EXE_EXT" "$TMP_DIR/p78_gc_stress.sdr"

@@ -1106,7 +1106,7 @@ def _submit_d1_tasks(
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
         print(f"PASS [d1_tv_wired]: {tv_wired_json['proved']} obligations proved across {tv_wired_json['functions']} tools/ir_stack_verify kernels (0 orphans)")
 
-    def _d1_conc_and_evac() -> None:
+    def _d1_conc() -> None:
         conc_path = repo_root / "runtime" / "src" / "conc.sdr"
         conc_rt_root = repo_root / "runtime" / "src"
         conc_fn_names = [
@@ -1125,18 +1125,6 @@ def _submit_d1_tasks(
         conc_json = json.loads(r_conc.stdout)
         assert conc_json["ok"] is True and conc_json["failed"] == 0 and conc_json["unknown"] == 0 and conc_json["proved"] >= 38, (
             f"D1 unexpected conc.sdr summary: {conc_json}"
-        )
-
-        r_evac_k = run([
-            sidra, "verify", "--freestanding", "--no-project",
-            "--check-wired", "--src-root", str(conc_rt_root), "--json",
-            "--solver", z3_bin, "--fn", "evacCopyBudgetBytes",
-            str(conc_rt_root / "runtime.sdr"),
-        ])
-        assert r_evac_k.returncode == 0, f"D1 evacCopyBudgetBytes verify failed:\n{r_evac_k.stdout}\n{r_evac_k.stderr}"
-        evac_k_json = json.loads(r_evac_k.stdout)
-        assert evac_k_json["ok"] is True and evac_k_json["failed"] == 0 and evac_k_json["unknown"] == 0 and evac_k_json["proved"] >= 1, (
-            f"D1 unexpected evacCopyBudgetBytes summary: {evac_k_json}"
         )
 
     def _d1_wave2a_theorems() -> None:
@@ -1257,11 +1245,32 @@ def _submit_d1_tasks(
     futs.append(pool.submit(_d1_whole_repo_wired))
     futs.append(pool.submit(_d1_wave2a_theorems))
     futs.append(pool.submit(_d1_tv_wired_and_fn_filter))
-    futs.append(pool.submit(_d1_conc_and_evac))
+    futs.append(pool.submit(_d1_conc))
     futs.append(pool.submit(_d1_pat_binds_target))
     for sh_path, sh_fns, min_obs in [
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
+        (repo_root / "src" / "core" / "facts" / "loops.sdr", [
+            "finiteStepSubOffOk", "finiteStepSubNoWrap",
+            "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
+        ], 5),
+        (repo_root / "src" / "core" / "rc" / "kernel.sdr", [
+            "rcModeRank", "borrowModeRank", "borrowModeJoin", "rcSccTermRank",
+            "rcPinnedUseConservesOwner",
+        ], 5),
+        (repo_root / "src" / "core" / "rc" / "mt_kernel.sdr", [
+            "rcUnboxShouldFastMove", "rcMarkMtShouldTraverse", "rcUpgradeMtMonotonic",
+            "rcDupBiasedSpec", "rcDupBiasedFast", "rcDupBiasedOnSt", "rcDupStOnlyFast",
+            "rcDropBiasedSpec", "rcDropBiasedFast", "rcDropBiasedOnSt", "rcDropStOnlyFast",
+        ], 11),
+        (repo_root / "src" / "core" / "rc" / "reuse_kernel.sdr", [
+            "rcReuseSlotBytes", "rcCheckReuseSpec", "rcCheckReuseFast",
+            "rcReuseOutcomeIsHit", "rcReusePostResetRc",
+            "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
+        ], 8),
+        (repo_root / "src" / "core" / "rc" / "cycle_kernel.sdr", [
+            "rcTypeMayFormCycleDecision",
+        ], 1),
     ]:
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
@@ -1270,7 +1279,6 @@ def _submit_d1_tasks(
     tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
     jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
-    gc_host_proto_path = repo_root / "verify" / "gc_host_enter_protocol.sdr"
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
 
@@ -1278,7 +1286,6 @@ def _submit_d1_tasks(
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
         ("compiler_invalidation_protocol", proto_path, [], False),
         ("conc_actor_lifecycle_protocol", conc_proto_path, ["--freestanding", "--src-root", str(conc_rt_root), "--steps", "3"], False),
-        ("gc_host_enter_protocol", gc_host_proto_path, ["--steps", "7"], False),
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
@@ -1606,19 +1613,6 @@ def _submit_d1_tasks(
     for kmname, kold, knew in tv_kernel_mutants:
         futs.append(pool.submit(_d1_run_tv_kernel_mutant, tv_kernel_base, tv_proto_base, kmname, kold, knew))
 
-    gc_evac_src = (conc_rt_root / "gc_evac.sdr").read_text(encoding="utf-8")
-    evac_start = gc_evac_src.index("pub verified def evacCopyBudgetBytes(")
-    evac_end = gc_evac_src.index("\npub def evacuateSparseNurseriesLocked(", evac_start)
-    evac_fn_src = gc_evac_src[evac_start:evac_end]
-    for mut_name, mut_old, mut_new in [
-        ("evac_arith_shift", "let scaled = liveBytes >>> 5;", "let scaled = liveBytes >> 5;"),
-        ("evac_uncapped_high", "else if (scaled > maxAutoBudget) maxAutoBudget", "else if (scaled > maxAutoBudget) scaled"),
-        ("evac_drop_proportional", "else scaled", "else if (scaled < maxAutoBudget) baseBudget else scaled"),
-        ("evac_wrong_soft_floor", "let baseBudget = if (hasSoftLimit) 25165824 else 8388608;", "let baseBudget = if (hasSoftLimit) 33554432 else 8388608;"),
-    ]:
-        assert mut_old in evac_fn_src, f"D1 evac mutant pattern missing for {mut_name}: {mut_old!r}"
-        futs.append(pool.submit(_d1_run_inline_mutant, mut_name, evac_fn_src.replace(mut_old, mut_new, 1) + "\n", ["--freestanding"]))
-
     w5a_proto_specs = [
         (
             "conc_actor_lifecycle_protocol",
@@ -1639,28 +1633,6 @@ def _submit_d1_tasks(
                     "actor_exit_with_nonempty_queue",
                     "requires s.threadAlive && s.stopRequested && s.queuedMsgs == 0 && !s.inFlightCall",
                     "requires s.threadAlive && s.stopRequested",
-                ),
-            ],
-        ),
-        (
-            "gc_host_enter_protocol",
-            gc_host_proto_path,
-            ["--steps", "7"],
-            [
-                (
-                    "gc_host_link_without_lock",
-                    "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning\n        && s.savedBlockCount < 9223372036854775807",
-                    "def protocolStep_linkSavedBlock(s: HostBlockState): HostBlockState\n    requires s.phase == HbpSnapshotted\n        && s.savedBlockCount < 9223372036854775807",
-                ),
-                (
-                    "gc_host_finish_without_link",
-                    "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLinked && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
-                    "def protocolStep_finishEnter(s: HostBlockState): HostBlockState\n    requires s.phase == HbpLockedReady && s.gcLockHeld && !s.stwRequested && !s.stwScanning",
-                ),
-                (
-                    "gc_host_scan_while_running",
-                    "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning && !s.gcLockHeld && s.thrState == HtsBlocked",
-                    "def protocolStep_stwBeginScan(s: HostBlockState): HostBlockState\n    requires s.stwRequested && !s.stwScanning",
                 ),
             ],
         ),
@@ -1914,6 +1886,277 @@ def _submit_d1_tasks(
         futs.append(pool.submit(_d1_run_file_mutant, mname, mpath, old_s, new_s, mflags))
 
     return futs
+
+
+def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc13_") as td:
+        tmp = Path(td)
+        # Pure Perceus RC Wave R1: RcHeader inductive protocol + vacuity + mutants
+        rc_hdr_proto_path = repo_root / "verify" / "rc_header_protocol.sdr"
+        assert rc_hdr_proto_path.exists(), f"Missing {rc_hdr_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_rhp = run([
+                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(rc_hdr_proto_path),
+            ])
+            assert r_rhp.returncode == 0, f"D1 rc_header_protocol verify failed ({extra_flags}):\n{r_rhp.stdout}\n{r_rhp.stderr}"
+            rhp_json = json.loads(r_rhp.stdout)
+            assert rhp_json["ok"] is True and rhp_json["failed"] == 0 and rhp_json["unknown"] == 0, rhp_json
+            assert rhp_json["obligations"][0]["reason"] == "protocol_proved_inductive", rhp_json
+            assert rhp_json["vacuity_checked"] is expect_vac and rhp_json["vacuous_actions"] == [], rhp_json
+        rc_hdr_mutants = [
+            (
+                "rc_hdr_dup_wraps_st_sat",
+                "    let nextRc = rcStepDup(s.rc);",
+                "    let nextRc = if (s.rc == 2147483647) -2147483648 else rcStepDup(s.rc);",
+            ),
+            (
+                "rc_hdr_drop_frees_immortal",
+                "        isFreed: shouldFree,",
+                "        isFreed: shouldFree || s.isImmortal,",
+            ),
+            (
+                "rc_hdr_mt_downgrades_to_st",
+                "    let nextRc = rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
+                "    let nextRc = if (s.isMt) 1 else rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
+            ),
+            (
+                "rc_hdr_drop_after_free",
+                "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born && !s.isFreed",
+                "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born",
+            ),
+            (
+                "rc_hdr_drop_breaks_sat",
+                "    let (nextRc, shouldFree) = rcStepDrop(s.rc);",
+                "    let (nextRc0, shouldFree) = rcStepDrop(s.rc);\n    let nextRc = if (s.rc == 2147483647) 2147483646 else nextRc0;",
+            ),
+        ]
+        if run_mutants:
+            rc_hdr_base = rc_hdr_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rc_hdr_mutants:
+                assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rc_hdr_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"RC header mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+
+        # Pure Perceus RC Wave R3: Biased ST->MT `--equiv` proofs
+        rc_mt_kernel_path = repo_root / "src" / "core" / "rc" / "mt_kernel.sdr"
+        assert rc_mt_kernel_path.exists(), f"Missing {rc_mt_kernel_path}"
+        r_mteq = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
+            "--equiv", "rcDropStOnlyFast=rcDropBiasedOnSt",
+            "--equiv", "rcDupBiasedFast=rcDupBiasedSpec",
+            "--equiv", "rcDropBiasedFast=rcDropBiasedSpec",
+            "--json", "--solver", z3_bin, str(rc_mt_kernel_path),
+        ])
+        assert r_mteq.returncode == 0, f"D1 mt_kernel --equiv verify failed:\n{r_mteq.stdout}\n{r_mteq.stderr}"
+        mteq_json = json.loads(r_mteq.stdout)
+        assert mteq_json["ok"] is True and mteq_json["failed"] == 0 and mteq_json["unknown"] == 0 and mteq_json["proved"] >= 4, mteq_json
+        if run_mutants:
+            mt_k_base = rc_mt_kernel_path.read_text(encoding="utf-8")
+            mt_eq_old = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483646) rc + 1 else rc\n}"
+            mt_eq_new = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483645) rc + 1 else rc\n}"
+            assert mt_eq_old in mt_k_base, "mt_kernel equiv mutant anchor missing"
+            mt_eq_mut = tmp / "mt_kernel_equiv_mut.sdr"
+            mt_eq_mut.write_text(mt_k_base.replace(mt_eq_old, mt_eq_new, 1), encoding="utf-8", newline="\n")
+            rm_eq = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
+                "--json", "--solver", z3_bin, str(mt_eq_mut),
+            ])
+            assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
+
+        mut_tag = f"{len(rc_hdr_mutants)} mutants" if run_mutants else "fast"
+        print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv")
+
+
+def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc45_") as td:
+        tmp = Path(td)
+        # Pure Perceus RC Wave R4: Reuse Analysis (FBIP), Drop Specialization & TRMC x Reuse kernels + --equiv + inductive protocol
+        reuse_kernel_path = repo_root / "src" / "core" / "rc" / "reuse_kernel.sdr"
+        assert reuse_kernel_path.exists(), f"Missing {reuse_kernel_path}"
+        reuse_kernel_fns = [
+            "rcReuseSlotBytes", "rcReusePayloadClass", "rcReuseSizeClassCompatible",
+            "rcCanResetScrutinee", "rcShouldSpecializeDrop",
+            "rcCheckReuseSpec", "rcCheckReuseFast",
+            "rcReuseOutcomeIsHit", "rcReuseMtMetaRejectMask", "rcReusePostResetRc",
+            "rcResetFieldAction", "rcReuseFieldElideAllowed", "rcReuseHeaderUpdate",
+            "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
+            "rcTrmcReuseSafe", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
+        ]
+        reuse_fn_args: list[str] = []
+        for fn_nm in reuse_kernel_fns:
+            reuse_fn_args.extend(["--fn", fn_nm])
+        r_rk = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root / "src"),
+            "--json", "--solver", z3_bin, *reuse_fn_args, str(reuse_kernel_path),
+        ])
+        assert r_rk.returncode == 0, f"D1 reuse_kernel.sdr verify failed:\n{r_rk.stdout}\n{r_rk.stderr}"
+        rk_json = json.loads(r_rk.stdout)
+        assert rk_json["ok"] is True and rk_json["failed"] == 0 and rk_json["unknown"] == 0, rk_json
+        assert rk_json["proved"] >= len(reuse_kernel_fns), rk_json
+
+        r_rkeq = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root / "src"),
+            "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
+            "--json", "--solver", z3_bin, str(reuse_kernel_path),
+        ])
+        assert r_rkeq.returncode == 0, f"D1 reuse_kernel --equiv failed:\n{r_rkeq.stdout}\n{r_rkeq.stderr}"
+        rkeq_json = json.loads(r_rkeq.stdout)
+        assert rkeq_json["ok"] is True and rkeq_json["failed"] == 0 and rkeq_json["unknown"] == 0, rkeq_json
+        if run_mutants:
+            rk_base = reuse_kernel_path.read_text(encoding="utf-8")
+            rk_equiv_mutants = [
+                (
+                    "reuse_kernel_equiv_mut_buffered",
+                    "    if (rc == 1) {\n        if ((meta & 256) == 0) ReuseHitSt else ReuseMissBuffered",
+                    "    if (rc == 1) {\n        ReuseHitSt",
+                ),
+                (
+                    "reuse_kernel_equiv_mut_may_cycle_bit9",
+                    "pub verified def rcReuseMtMetaRejectMask(): Int\n    ensures r -> r == 768 && (r & 256) != 0 && (r & 512) != 0 && (r & (-769)) == 0\n= 256 | 512",
+                    "pub def rcReuseMtMetaRejectMask(): Int = 256",
+                ),
+            ]
+            for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
+                assert rk_mut_old in rk_base, f"reuse_kernel equiv mutant anchor not found for {mname}"
+                rk_mut = tmp / f"{mname}.sdr"
+                rk_mut.write_text(rk_base.replace(rk_mut_old, rk_mut_new, 1), encoding="utf-8", newline="\n")
+                rm_rkeq = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
+                    "--json", "--solver", z3_bin, str(rk_mut),
+                ])
+                assert rm_rkeq.returncode == 1, f"reuse_kernel --equiv mutant {mname} unexpectedly passed:\n{rm_rkeq.stdout}\n{rm_rkeq.stderr}"
+
+        # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
+        rc_cyc_kern_path = repo_root / "runtime" / "src" / "rc_cycle_kernel.sdr"
+        r_rck_fs = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--src-root", str(repo_root / "runtime" / "src"),
+            "--json", "--solver", z3_bin, str(rc_cyc_kern_path),
+        ])
+        assert r_rck_fs.returncode == 0, f"D1 rc_cycle_kernel --freestanding verify failed:\n{r_rck_fs.stdout}\n{r_rck_fs.stderr}"
+        rck_fs_json = json.loads(r_rck_fs.stdout)
+        assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
+        assert rck_fs_json["proved"] >= 34, rck_fs_json
+
+        rc_dd_proto_path = repo_root / "verify" / "rc_deferred_drop_protocol.sdr"
+        assert rc_dd_proto_path.exists(), f"Missing {rc_dd_proto_path}"
+        for extra_flags, expect_vac in [
+            (["--no-vacuity"], False),
+            ([], True),
+        ]:
+            r_ddp = run([
+                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", *extra_flags,
+                "--json", "--solver", z3_bin, str(rc_dd_proto_path),
+            ])
+            assert r_ddp.returncode == 0, f"D1 rc_deferred_drop_protocol verify failed ({extra_flags}):\n{r_ddp.stdout}\n{r_ddp.stderr}"
+            ddp_json = json.loads(r_ddp.stdout)
+            assert ddp_json["ok"] is True and ddp_json["failed"] == 0 and ddp_json["unknown"] == 0, ddp_json
+            assert ddp_json["obligations"][0]["reason"] == "protocol_proved_inductive", ddp_json
+            assert ddp_json["vacuity_checked"] is expect_vac and ddp_json["vacuous_actions"] == [], ddp_json
+        rc_dd_mutants = [
+            (
+                "rc_dd_inline_ignores_budget",
+                "    let inlineRec = !leafBypass && rcDropCanRecurseInline(s.stackDepth, 4, s.remBudget, s.qLen, s.forceAll);",
+                "    let inlineRec = !leafBypass && s.stackDepth < 4;",
+            ),
+            (
+                "rc_dd_inline_exceeds_max_depth",
+                "    let inlineRec = !leafBypass && rcDropCanRecurseInline(s.stackDepth, 4, s.remBudget, s.qLen, s.forceAll);",
+                "    let inlineRec = !leafBypass && (s.forceAll || s.remBudget > 0);",
+            ),
+            (
+                "rc_dd_skips_budget_consume",
+                "        let nextRem = rcDropConsumeBudget(s.remBudget, s.forceAll);",
+                "        let nextRem = s.remBudget;",
+            ),
+            (
+                "rc_dd_zero_progress_drain",
+                "    let steps = rcDropAllocDrainSteps(s.qLen, pageCap, s.stepBudget, s.customAllocBudget);",
+                "    let steps = 0;",
+            ),
+            (
+                "rc_dd_unbounded_free_chunk_cache",
+                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);",
+                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, _nfc) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextFreeCache = if (relChunk && !isFirst) s.freeChunkCache + 1 else s.freeChunkCache;",
+            ),
+            (
+                "rc_dd_chunk_513_to_512_wrong_len",
+                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
+                "    let (_slotIdx, _ncl, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkLen = if (relChunk) 0 else s.chunkLen - 1;\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
+            ),
+            (
+                "rc_dd_skips_deferred_mark",
+                "    let (shouldPush, markedMeta) = rcDropEnqueueMetaStep(meta);",
+                "    let (shouldPush, markedMeta) = (true, meta);",
+            ),
+            (
+                "rc_dd_allows_double_enqueue",
+                "    let (shouldPush, nextMeta) = rcDropEnqueueMetaStep(meta);",
+                "    let (shouldPush, nextMeta) = (true, meta);",
+            ),
+        ]
+        if run_mutants:
+            rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rc_dd_mutants:
+                assert old_s in rc_dd_base, f"RC deferred-drop mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rc_dd_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"RC deferred-drop mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+
+        mut_tag = f"{len(rc_dd_mutants)} mutants" if run_mutants else "fast"
+        print(f"PASS [d1_rc_w4_w5]: reuse_kernel ({rk_json['proved']} proved + --equiv) + rc_cycle_kernel ({rck_fs_json['proved']} proved) + rc_deferred_drop_protocol ({mut_tag})")
+
+
+def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
+    # Verify all production freestanding RC header, handle, single-lock Chan,
+    # tryRetain, and quiescent bypass kernels directly in `runtime/src/rc_types/kernel.sdr`.
+    rt_kernel_path = repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr"
+    assert rt_kernel_path.exists(), f"Missing {rt_kernel_path}"
+    r_rtk = run([
+        sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+        "--json", "--solver", z3_bin, str(rt_kernel_path),
+    ])
+    assert r_rtk.returncode == 0, f"D1 runtime rc_types/kernel.sdr verify failed:\n{r_rtk.stdout}\n{r_rtk.stderr}"
+    rtk_json = json.loads(r_rtk.stdout)
+    assert rtk_json["ok"] is True and rtk_json["failed"] == 0 and rtk_json["unknown"] == 0, rtk_json
+    print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -5412,6 +5655,9 @@ def main() -> int:
             pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
             pool.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin),
+            pool.submit(_run_d1_rc_w1_w3, sidra, repo_root, z3_bin, run_mutants),
+            pool.submit(_run_d1_rc_w4_w5, sidra, repo_root, z3_bin, run_mutants),
+            pool.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin),
         ])
         futs.extend(
             _submit_d1_tasks(pool, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
@@ -5793,6 +6039,82 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
     assert p_fs["functions"] >= 3 and p_fs["proved"] >= 4 and p_fs["failed"] == 0 and p_fs["unknown"] == 0, (
         f"unexpected freestanding sys_fs.sdr verify summary: {p_fs}"
     )
+
+    # 1b. Verify Wave R1 freestanding RC runtime kernels (`rc_types.sdr` + `rc_types/kernel.sdr`) + negative mutants
+    rc_types_path = repo_root / "runtime" / "src" / "rc_types.sdr"
+    r_rc = run(
+        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+         "--json", "--solver", z3_bin, str(rc_types_path)],
+    )
+    assert r_rc.returncode == 0, f"freestanding rc_types.sdr verify failed:\n{r_rc.stdout}\n{r_rc.stderr}"
+    p_rc = json.loads(r_rc.stdout)
+    assert p_rc["functions"] >= 33 and p_rc["proved"] >= 44 and p_rc["failed"] == 0 and p_rc["unknown"] == 0, (
+        f"unexpected freestanding rc_types.sdr verify summary: {p_rc}"
+    )
+    rc_kernel_base = (repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr").read_text(encoding="utf-8")
+    rc_types_base = rc_types_path.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="sidra_rc_kernel_mut_") as mtd:
+        rc_k_mutants = [
+            ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
+            ("rc_st_dec_off_by_one", "    t != 0 && t < 2147483646", "    t != 0 && t < 2147483645", "rcIsStFastDec"),
+            ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
+            ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
+            ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
+        ]
+        for mname, old_s, new_s, fn_nm in rc_k_mutants:
+            assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
+            mp = Path(mtd) / f"{mname}.sdr"
+            mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
+            assert rm.returncode != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+        # Freestanding large-map overflow mutant
+        mut_t = Path(mtd) / "rc_types_mut.sdr"
+        old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
+        new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
+        assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
+        mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
+        rm_lm = run([
+            sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
+        ])
+        assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
+
+    # 1c. Verify Wave R3 freestanding Biased ST->MT runtime kernels (`runtime/src/rc_mt.sdr`) + negative mutants
+    rc_mt_path = repo_root / "runtime" / "src" / "rc_mt.sdr"
+    r_rcmt = run(
+        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+         "--json", "--solver", z3_bin, str(rc_mt_path)],
+    )
+    assert r_rcmt.returncode == 0, f"freestanding rc_mt.sdr verify failed:\n{r_rcmt.stdout}\n{r_rcmt.stderr}"
+    p_rcmt = json.loads(r_rcmt.stdout)
+    assert p_rcmt["functions"] >= 3 and p_rcmt["proved"] >= 3 and p_rcmt["failed"] == 0 and p_rcmt["unknown"] == 0, (
+        f"unexpected freestanding rc_mt.sdr verify summary: {p_rcmt}"
+    )
+    rc_mt_base = rc_mt_path.read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="sidra_rc_mt_mut_") as mtd:
+        rc_mt_mutants = [
+            (
+                "rc_mt_work_cap_overflow",
+                "    else if (cap > 576460752303423487) 0\n    else cap * 2",
+                "    else cap * 2",
+                "rcMtWorkNextCap",
+            ),
+            (
+                "rc_mt_skip_ptr_array",
+                "= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                "rcMtNeedsChildScan",
+            ),
+        ]
+        for mname, old_s, new_s, fn_nm in rc_mt_mutants:
+            assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
+            mp = Path(mtd) / f"{mname}.sdr"
+            mp.write_text(rc_mt_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
+                "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
+            ])
+            assert rm.returncode != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
 
     # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
     with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:

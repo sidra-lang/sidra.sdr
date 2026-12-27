@@ -7,7 +7,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesFromString, bytesLen, bytesPushByte, bytesPushStr, bytesPushPtr, bytesPushSlice, bytesToString, bytesSliceToString, bytesWithPtr}
 use std.conc.{fiberSpawn, fiberAwait, fiberYield, cancelSourceNew, cancelChild, cancelToken, cancel, cancelClose, currentCancelToken, withCancel, isCurrentCancelled, CancelSource}
-use sys.ffi.{offset, allocBytes, readU32Le, readI64Le, writeI64Le}
+use sys.ffi.{offset, withBytes, readU32Le, readI64Le, writeI64Le}
 use sys.io.{IoError, IoInvalidArg, TryIo, Ready, WouldBlock, IoErr, ioErrorFromRaw}
 use sys.poll.{Pollable, PollSource, pollSourceFromPipeHandle}
 use sys.time.{monotonicNanos, sleepMs}
@@ -24,7 +24,7 @@ extern "sdr_proc_spawn" def c_proc_spawn(
     envc: Int32,
     stdioPacked: Int32,
     ownGroup: Int32,
-    outInts: Ptr
+    outInts: local Ptr
 ): Int32
 extern "sdr_proc_wait" def c_proc_wait(pid: Int32, nohang: Int32): Int
 extern "sdr_proc_wait_timeout" def c_proc_wait_timeout(pid: Int32, timeoutMs: Int32): Int
@@ -37,7 +37,7 @@ extern "sdr_pipe_try_read" def c_pipe_try_read_scoped(fd: Int32, buf: local Ptr,
 extern "sdr_pipe_try_read" def c_pipe_try_read_raw(fd: Int32, buf: Ptr, cap: Int32): Int32
 extern "sdr_pipe_try_write" def c_pipe_try_write_scoped(fd: Int32, buf: local Ptr, len: Int32): Int32
 extern "sdr_pipe_try_write" def c_pipe_try_write_str(fd: Int32, buf: String, len: Int32): Int32
-extern "sdr_pipe_write_start" def c_pipe_write_start_scoped(fd: Int32, buf: local Ptr, len: Int32, outOp: Ptr): Int32
+extern "sdr_pipe_write_start" def c_pipe_write_start_scoped(fd: Int32, buf: local Ptr, len: Int32, outOp: local Ptr): Int32
 extern noalloc "sdr_pipe_write_poll" def c_pipe_write_poll(fd: Int32, opHandle: Int): Int32
 extern noalloc "sdr_pipe_write_cancel" def c_pipe_write_cancel(fd: Int32, opHandle: Int): Void
 extern "sdr_pipe_close" def c_pipe_close(fd: Int32): Int32
@@ -308,26 +308,27 @@ pub def spawn(cmd: Command): Result Child String =
         };
         let cwdStr = match cmd.cwd { Some(d) -> d, None -> "" };
         let stdioPacked = stdioCode(cmd.stdin) | (stdioCode(cmd.stdout) << 2) | (stdioCode(cmd.stderr) << 4);
-        let outInts = allocBytes(16);
-        let rc = c_proc_spawn(
-            cmd.program, argBlob, intToI32(argc), cwdStr,
-            intToI32(envModeInt), envBlob, intToI32(envc), intToI32(stdioPacked),
-            if (cmd.ownGroup) 1i32 else 0i32, outInts
-        );
-        if (rc != 0i32) Err("failed to spawn process: " + cmd.program)
-        else {
-            let pid = i32ToInt(intToI32(readU32Le(outInts, 0)));
-            let inFd = i32ToInt(intToI32(readU32Le(outInts, 4)));
-            let outFd = i32ToInt(intToI32(readU32Le(outInts, 8)));
-            let errFd = i32ToInt(intToI32(readU32Le(outInts, 12)));
-            Ok(Child {
-                pid: pid,
-                ownGroup: cmd.ownGroup,
-                stdin: optPipeFromFd(inFd),
-                stdout: optPipeFromFd(outFd),
-                stderr: optPipeFromFd(errFd),
-            })
-        }
+        withBytes(16, outInts -> {
+            let rc = c_proc_spawn(
+                cmd.program, argBlob, intToI32(argc), cwdStr,
+                intToI32(envModeInt), envBlob, intToI32(envc), intToI32(stdioPacked),
+                if (cmd.ownGroup) 1i32 else 0i32, outInts
+            );
+            if (rc != 0i32) Err("failed to spawn process: " + cmd.program)
+            else {
+                let pid = i32ToInt(intToI32(readU32Le(outInts, 0)));
+                let inFd = i32ToInt(intToI32(readU32Le(outInts, 4)));
+                let outFd = i32ToInt(intToI32(readU32Le(outInts, 8)));
+                let errFd = i32ToInt(intToI32(readU32Le(outInts, 12)));
+                Ok(Child {
+                    pid: pid,
+                    ownGroup: cmd.ownGroup,
+                    stdin: optPipeFromFd(inFd),
+                    stdout: optPipeFromFd(outFd),
+                    stderr: optPipeFromFd(errFd),
+                })
+            }
+        })
     }
 
 verified def decodeWaitResult(raw: Int): Result (Option ExitStatus) String =
@@ -500,7 +501,7 @@ def fiberPipeWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int S
     let out = cell 0;
     let err = cell "";
     let opHandle = cell 0;
-    let opOutBuf = allocBytes(8);
+    let opOutFp = foreignPtrAlloc(8);
     while (!@done) {
         let seq = if (@registered) c_fiber_io_seq(3i32, fd, 1i32) else 0;
         let curOp = @opHandle;
@@ -508,15 +509,17 @@ def fiberPipeWriteChunk(fd: Int, buf: Bytes, off: Int, chunk: Int): Result Int S
             if (curOp != 0) {
                 i32ToInt(c_pipe_write_poll(intToI32(fd), curOp))
             } else {
-                writeI64Le(opOutBuf, 0, 0);
-                let r = i32ToInt(bytesWithPtr(buf, (sp, _) ->
-                    c_pipe_write_start_scoped(intToI32(fd), offset(sp, off), intToI32(chunk), opOutBuf)
-                ));
-                if (r == -2) {
-                    let h = readI64Le(opOutBuf, 0);
-                    if (h != 0) opHandle <- h
-                };
-                r
+                withForeignPtr(opOutFp, opOutBuf -> {
+                    writeI64Le(opOutBuf, 0, 0);
+                    let r = i32ToInt(bytesWithPtr(buf, (sp, _) ->
+                        c_pipe_write_start_scoped(intToI32(fd), offset(sp, off), intToI32(chunk), opOutBuf)
+                    ));
+                    if (r == -2) {
+                        let h = readI64Le(opOutBuf, 0);
+                        if (h != 0) opHandle <- h
+                    };
+                    r
+                })
             };
         if (n > 0) {
             opHandle <- 0;
@@ -759,13 +762,13 @@ verified def prepareRunCommand(cmd: Command, forceGroup: Bool, defaultNullStdin:
 def drainPipeFd(
     fdCell: Cell Int,
     buf: Bytes,
-    scratch: Ptr,
+    scratch: local Ptr,
     ioErr: Cell (Option String),
     errMsgOpt: Option String
 ): Void = {
     let fd = @fdCell;
     if (fd >= 0) {
-        let n = i32ToInt(c_pipe_read(intToI32(fd), scratch, 16384i32));
+        let n = i32ToInt(c_pipe_read_scoped(intToI32(fd), scratch, 16384i32));
         if (n < 0) {
             match errMsgOpt {
                 Some(msg) -> ioErr <- Some(msg),
@@ -953,7 +956,7 @@ def collectChildOutput(c: Child, deadlineOpt: Option Int): Result (Option Output
     let errFd = cell pipeFdOrNeg1(c.stderr);
     let outBuf = bytesNew();
     let errBuf = bytesNew();
-    let scratch = allocBytes(16384);
+    let scratchFp = foreignPtrAlloc(16384);
     let timedOut = cell false;
     let ioErr: Cell (Option String) = cell None;
 
@@ -970,8 +973,10 @@ def collectChildOutput(c: Child, deadlineOpt: Option Int): Result (Option Output
             if (mask < 0) {
                 ioErr <- Some("poll failed while reading process pipes")
             } else if (mask != 0) {
-                if ((mask & 1) != 0) drainPipeFd(outFd, outBuf, scratch, ioErr, Some("failed reading child stdout")) else ();
-                if ((mask & 2) != 0) drainPipeFd(errFd, errBuf, scratch, ioErr, Some("failed reading child stderr")) else ()
+                withForeignPtr(scratchFp, scratch -> {
+                    if ((mask & 1) != 0) drainPipeFd(outFd, outBuf, scratch, ioErr, Some("failed reading child stdout")) else ();
+                    if ((mask & 2) != 0) drainPipeFd(errFd, errBuf, scratch, ioErr, Some("failed reading child stderr")) else ()
+                })
             }
         }
     };

@@ -391,10 +391,11 @@ def check_ir(path, label):
     assert 8 in load_offsets, f"[{label}] expected offset-8 physical load helper, got {load_offsets}"
     assert 16 in load_offsets, f"[{label}] expected offset-16 physical load helper for WideNode, got {load_offsets}"
 
-    # (c) Cascade dedup: List Int, List String, List BoxA, List BoxB all have tail at offset 8
-    #     and MUST collapse into ONE surviving `std.list.lenLoop`!
-    len_loops = [(sym, hdr) for sym, (hdr, _) in fns.items() if "std.list.lenLoop" in sym]
-    assert len(len_loops) == 1, f"[{label}] expected lenLoop to cascade-dedup to 1, got {len(len_loops)}: {len_loops}"
+    # (c) Cascade dedup: List String, List BoxA, List BoxB all have tail at offset 8
+    #     and MUST collapse into ONE surviving pointer-generic `std.list.lenLoop`
+    #     (while scalar `List Int` may have a separate pure-scalar region specialization)!
+    len_loops = [(sym, hdr) for sym, (hdr, _) in fns.items() if "std.list.lenLoop" in sym and "$gs$region$" not in sym]
+    assert len(len_loops) == 1, f"[{label}] expected non-region lenLoop to cascade-dedup to 1, got {len(len_loops)}: {len_loops}"
 
     # (e) `identityPair` merged String (readonly) and Cell Int (mutable): verify params strictly!
     id_pairs = [(sym, hdr) for sym, (hdr, _) in fns.items() if "identityPair" in sym]
