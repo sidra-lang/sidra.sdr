@@ -5,14 +5,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Traced & swept by `runtime/src/gc_*.sdr` during stop-the-world collection */
-void sdr_conc_mark_roots(void);
-void sdr_conc_sweep_unreachable(void);
+/* Shutdown hook registered via atexit */
 void sdr_conc_on_shutdown(void);
 
 /* Type-specialized LLVM trampolines:
- * - `sdr_thunk_runner_fn(cls_ptr)` invokes `() -> T` and returns a GC-allocated box holding `T`
- * - `sdr_actor_runner_fn(state_box, cls_ptr)` invokes `S -> R` and returns a GC-allocated box holding `R`
+ * - `sdr_thunk_runner_fn(cls_ptr)` invokes `() -> T` and returns an RC-allocated box holding `T`
+ * - `sdr_actor_runner_fn(state_box, cls_ptr)` invokes `S -> R` and returns an RC-allocated box holding `R`
  */
 typedef void *(*sdr_thunk_runner_fn)(void *cls_ptr);
 typedef void *(*sdr_actor_runner_fn)(void *state_box, void *cls_ptr);
@@ -54,13 +52,18 @@ uint32_t sdr_conc_pool_active_waiters(void);
 void sdr_conc_sleep_ms(int32_t ms);
 void sdr_conc_sleep_ms64(int64_t ms);
 
+/* Worker scheduler state encoding in `sched_word` (bits [1:0] = state, bits [63:2] = epoch) */
+#define SDR_CONC_SCHED_RUNNING 0u
+#define SDR_CONC_SCHED_BLOCKED 1u
+#define SDR_CONC_SCHED_PARKED  2u
+
 /* Elastic pool monitor slot & pure evaluation step (used by pool_monitor_main and deterministic tests) */
 typedef struct {
-    bool in_use;                   /* reserved (starting or active); protected by _pool_mu */
-    bool active;                   /* attached and registered gc_sched_word; protected by _pool_mu */
-    bool idle;                     /* sleeping on _pool_work_cv; protected by _pool_mu */
-    uint64_t generation;           /* incremented on each reservation; resets monitor history */
-    const uint64_t *gc_sched_word; /* points into worker's gc_thread_t; cleared BEFORE detach */
+    bool in_use;                /* reserved (starting or active); protected by _pool_mu */
+    bool active;                /* attached and registered sched_word; protected by _pool_mu */
+    bool idle;                  /* sleeping on _pool_work_cv; protected by _pool_mu */
+    uint64_t generation;        /* incremented on each reservation; resets monitor history */
+    const uint64_t *sched_word; /* points into worker's TLS sched word; cleared BEFORE detach */
 
     /* Monitor-private observation state (read/written only by monitor under _pool_mu) */
     uint64_t mon_gen;
@@ -94,7 +97,7 @@ void sdr_conc_mon_eval_step(
     int64_t now_ns,
     sdr_conc_mon_eval_t *out);
 
-/* Structured data-parallel array tabulation (disjoint chunk writes, GC-safe) */
+/* Structured data-parallel array tabulation (disjoint chunk writes, Biased ST->MT RC safe) */
 typedef void (*sdr_tabulate_chunk_fn64)(void *arr_ptr, int64_t lo, int64_t hi, void *cls_ptr);
 void sdr_conc_par_tabulate64(void *arr_ptr, int64_t n, sdr_tabulate_chunk_fn64 chunk_fn, void *cls_ptr);
 

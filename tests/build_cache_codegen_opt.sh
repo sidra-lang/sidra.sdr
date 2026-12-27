@@ -250,16 +250,12 @@ assert "@gc_safepoint_slow()" not in m_dag.group(1) and "@.poll(" not in m_dag.g
 # (c) GEP inbounds emitted
 assert "getelementptr inbounds " in ir, "expected getelementptr inbounds in multi-CGU IR"
 
-# (d) TLAB helpers omit callee noinline in non-fiber standalone exe; coldAlloc has call-site noinline while loopAlloc does not
-m_tlab_a = re.search(r'^define internal noalias nonnull ptr @__sdr_tlab_alloc_atomic\([^\n]*$', ir, re.M)
-m_tlab_m = re.search(r'^define internal noalias nonnull ptr @__sdr_tlab_alloc_masked\([^\n]*$', ir, re.M)
-assert m_tlab_a and "noinline" not in m_tlab_a.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_atomic: {m_tlab_a}"
-assert m_tlab_m and "noinline" not in m_tlab_m.group(0), f"non-fiber exe should omit callee noinline on __sdr_tlab_alloc_masked: {m_tlab_m}"
-
+# (d) Pure Perceus RC: zero legacy TLAB / GC safepoint symbols; coldAlloc & loopAlloc use RC small alloc
+assert "@__sdr_tlab_alloc" not in ir and "@gc_safepoint_slow" not in ir, "unexpected legacy TLAB/GC symbol in multi-CGU IR"
 m_cold = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc\$cpr\$0"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S) or re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?coldAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_cold and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s+noinline', m_cold.group(1)), f"expected call-site noinline in coldAlloc:\n{m_cold.group(1) if m_cold else None}"
+assert m_cold and ("@rc_alloc_small(" in m_cold.group(1) or "@__sdr_rc_alloc_fast(" in m_cold.group(1)), f"expected RC small alloc in coldAlloc:\n{m_cold.group(1) if m_cold else None}"
 m_loop = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?loopAlloc"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_loop and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_loop.group(1), re.M), f"expected inlineable TLAB call inside loopAlloc while loop:\n{m_loop.group(1) if m_loop else None}"
+assert m_loop and ("@rc_alloc_small(" in m_loop.group(1) or "@__sdr_rc_alloc_fast(" in m_loop.group(1)), f"expected RC small alloc inside loopAlloc:\n{m_loop.group(1) if m_loop else None}"
 PYEOF
 
     # (a2) Same wrapper, same output path, same cache dir (no --no-cache):
@@ -577,15 +573,11 @@ EOF
     "$PYTHON" - "$CAP_FIBER" << 'PYEOF'
 import glob, os, re, sys
 ir = "\n".join(open(f, encoding="utf-8").read() for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.ll"))))
-for sym in ["@__sdr_tlab_alloc_atomic", "@__sdr_tlab_alloc_masked"]:
-    m = re.search(r'^define internal noalias nonnull ptr ' + re.escape(sym) + r'\([^\n]*$', ir, re.M)
-    assert m and "noinline" not in m.group(0), f"fiber program at -O2 should omit callee noinline on {sym}: {m.group(0) if m else None}"
+assert "@__sdr_tlab_alloc" not in ir, "unexpected legacy TLAB helper in fiber program IR"
 m_pure = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?pureAllocLoop"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_pure and re.search(r'@__sdr_tlab_alloc_\w+\([^\n]*\)\s*$', m_pure.group(1), re.M), f"expected inlineable TLAB call in pureAllocLoop:\n{m_pure.group(1) if m_pure else None}"
+assert m_pure and ("@rc_alloc_small(" in m_pure.group(1) or "@__sdr_rc_alloc_fast(" in m_pure.group(1)), f"expected RC small alloc in pureAllocLoop:\n{m_pure.group(1) if m_pure else None}"
 m_susp = re.search(r'^define [^\n]*@"?__sdr_fn_(?:\$root\.)?suspAllocLoop"?\([^\n]*\{(.*?)^\}', ir, re.M | re.S)
-assert m_susp and "@__sdr_tlab_alloc_" in m_susp.group(1), f"expected TLAB call in suspAllocLoop:\n{m_susp.group(1) if m_susp else None}"
-for call_ln in re.findall(r'[^\n]*@__sdr_tlab_alloc_\w+[^\n]*', m_susp.group(1)):
-    assert "noinline" in call_ln, f"suspAllocLoop TLAB call must keep call-site noinline: {call_ln}"
+assert m_susp and ("@rc_alloc_small(" in m_susp.group(1) or "@__sdr_rc_alloc_fast(" in m_susp.group(1)), f"expected RC small alloc in suspAllocLoop:\n{m_susp.group(1) if m_susp else None}"
 PYEOF
 
     # (f) Lifetime markers + raw ptrOffset stays non-inbounds

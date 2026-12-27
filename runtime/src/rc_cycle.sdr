@@ -1,0 +1,1394 @@
+// Sidra Freestanding Zero-Lock ST Bacon-Rajan & MT Side-Table Cycle Collector
+// (`runtime/src/rc_cycle.sdr`)
+//
+// Implements RFC §5.2 using the Z3-verified kernels in `runtime/src/rc_cycle_kernel.sdr`:
+//   - Pure thread-local zero-lock ST Bacon-Rajan 4-color trial-deletion (`MarkRoots` ->
+//     `MarkGray`, `ScanRoots` -> `Scan`/`ScanBlack`, `CollectRoots` -> `CollectWhite`)
+//     using explicit O(1)-C-stack iterative workstacks (zero C-stack overflow!).
+//   - Strictly skips Immortal (`0`), ST-saturated (`INT32_MAX`), and MT (`< 0`) nodes
+//     (`rcCycleCanTrialDec` / `rcCycleCanRestoreInc`), NEVER mutating MT `header.rc`!
+//   - Protects `deferred == true` nodes in `drop_q` (`rcCycleMarkRootAction == 0`) and
+//     `buffered == true` nodes in the unprocessed tail of `purple_buf` (`rcMetaMakeTombstone`),
+//     guaranteeing zero UAF under arbitrary bounded batch budgets.
+//   - Emits `rt_rc_drop_mt_slow` for external MT child edges of collected `WHITE` nodes
+//     without double-dropping already trial-decremented ST `BLACK` children.
+//   - Delegates rare MT concurrent container cycles (`MVar`/`Chan`/`Actor`) to the
+//     lock-ordered side-table collector registered via `rc_register_conc_cycle_hook`.
+
+use rt_externs.*
+use rc_types.*
+use rc_types.kernel.*
+use rc_cycle_kernel.*
+use rc_alloc.*
+use rc_mt.*
+use rc_drop.*
+
+extern ptr def callRcConcCycleHook(fn: Ptr): Int
+extern ptr def callMtSeedContsFn(fn: Ptr, tblCtx: Ptr): Void
+extern ptr def callMtScanContFn(
+    fn: Ptr, addr: Int, descId: Int32, tblCtx: Ptr,
+    outSnapVer: Cell Int, outHasW: Cell Int32, outActRun: Cell Int32, outSkip: Cell Int32
+): Void
+extern ptr def callMtLockContFn(fn: Ptr, addr: Int, descId: Int32): Void
+extern ptr def callMtUnlockContFn(fn: Ptr, addr: Int, descId: Int32): Void
+extern ptr def callMtValidateContFn(
+    fn: Ptr, addr: Int, descId: Int32, snapVer: Int,
+    snapEdges: Ptr, snapEdgeCount: Int,
+    outHasW: Cell Int32, outActRun: Cell Int32
+): Int32
+extern ptr def callMtClearContFn(
+    fn: Ptr, addr: Int, descId: Int32,
+    dropCb: CFnPtr ((Option Ptr, Ptr) -> Void), dropCtx: Ptr
+): Int32
+
+// ============================================================================
+// 1. Global Cycle-Collector Configuration & Counters
+// ============================================================================
+
+def gRcCycleBudget(): Cell Int = __rtGlobal("__sdr_rc_cycle_budget")
+def gRcCycleThreshold(): Cell Int = __rtGlobal("__sdr_rc_cycle_threshold")
+def gRcCyclesCollectedCount(): Cell Int = __rtGlobal("__sdr_rc_cycles_collected_count")
+def gRcCycleCfgInited(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_cfg_inited")
+def gRcHooksBound(): Cell Int32 = __rtGlobal("__sdr_rc_hooks_bound")
+
+def rcCycleConfigInitOnce(): Void = {
+    let envVal: Cell Int = __rtAlloca();
+    envVal <- 0;
+    let initBudget =
+        if (envGetI64("SIDRA_RC_CC_BUDGET", envVal)) rcCycleBudgetClamp(@envVal)
+        else rcCycleDefaultBudget();
+    let initThresh =
+        if (envGetI64("SIDRA_RC_CC_THRESHOLD", envVal)) rcCycleThresholdClamp(@envVal)
+        else rcCycleDefaultThreshold();
+    __rtAtomicStore(gRcCycleBudget(), initBudget, rcOrdRelaxed());
+    __rtAtomicStore(gRcCycleThreshold(), initThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcCycleCfgInited(), 1i32, rcOrdRelease())
+}
+
+def rcCycleEnsureConfig(): Void =
+    if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) == 0i32) {
+        c_static_once(2i32, __rtFnPtr(rcCycleConfigInitOnce))
+    }
+
+pub def rcGetCycleBudget(): Int = {
+    rcCycleEnsureConfig();
+    rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()))
+}
+
+pub def rcGetCycleThreshold(): Int = {
+    rcCycleEnsureConfig();
+    rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()))
+}
+
+pub extern "rc_register_conc_cycle_hook" def rt_rc_register_conc_cycle_hook(fnOpt: Option Ptr): Void = {
+    let addr = match fnOpt {
+        Some(f) -> __rtPtrToInt(f),
+        None -> 0,
+    };
+    __rtAtomicStore(gRcConcCycleHookAddr(), addr, rcOrdRelease())
+}
+
+// ============================================================================
+// 2. Per-Thread `purple_buf` Appending & Growth
+// ============================================================================
+
+def rcPurpleAppend(t: Cell RcThreadState, payload: Ptr): Void = {
+    let n = @t.purple_len;
+    let cap = @t.purple_cap;
+    if (n >= cap) {
+        let ncap = rcMtWorkNextCap(if (cap < 0) 0 else cap);
+        if (ncap <= 0) {
+            c_abort()
+        } else {
+            let prevOpt: Option Ptr = match @t.purple_items {
+                Some(arr) -> Some(__rtCellToPtr(arr)),
+                None -> None,
+            };
+            match c_realloc(prevOpt, ncap * 8) {
+                None -> c_abort(),
+                Some(raw) -> {
+                    let arr: Cell (Option Ptr) = __rtPtrToCell(raw);
+                    let i = cell cap;
+                    while (@i < ncap) {
+                        let k = @i;
+                        __rtIndex(arr, k) <- None;
+                        i <- k + 1
+                    };
+                    t.purple_items <- Some(arr);
+                    t.purple_cap <- ncap
+                },
+            }
+        }
+    };
+    match @t.purple_items {
+        Some(arr) -> {
+            __rtIndex(arr, n) <- Some(payload);
+            t.purple_len <- n + 1
+        },
+        None -> (),
+    }
+}
+
+pub def rcPurpleFreeBuf(t: Cell RcThreadState): Void = {
+    match @t.purple_items {
+        Some(arr) -> c_free(Some(__rtCellToPtr(arr))),
+        None -> (),
+    };
+    t.purple_items <- None;
+    t.purple_len <- 0;
+    t.purple_cap <- 0
+}
+
+// ============================================================================
+// 3. Explicit O(1)-C-Stack ST Bacon-Rajan Four-Phase Collection
+// ============================================================================
+
+def rcCycleMarkGray(root: Ptr, ws: Cell RcWorkStack): Void = {
+    let rMeta = rcLoadMetaRelaxed(root);
+    rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorGray()));
+    ws.len <- 0;
+    rcPushChildren(ws, root, rcMetaUnpackDescIdK(rMeta));
+    while (@ws.len > 0) {
+        let idx = @ws.len - 1;
+        ws.len <- idx;
+        let c = @__rtIndex(@ws.items, idx);
+        let cMeta = rcLoadMetaRelaxed(c);
+        let cMayCyc = rcMetaUnpackMayCycle(cMeta);
+        if (cMayCyc) {
+            let cRc = rcLoadCountRelaxed(c);
+            if (rcCycleShouldTrialDecChild(cRc, cMayCyc)) {
+                rcStoreCountRelaxed(c, cRc - 1);
+                if (rcMetaUnpackColor(cMeta) != rcCycColorGray()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorGray()));
+                    rcPushChildren(ws, c, rcMetaUnpackDescIdK(cMeta))
+                }
+            }
+        }
+    }
+}
+
+def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Void = {
+    let rMeta = rcLoadMetaRelaxed(root);
+    rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorBlack()));
+    ws.len <- 0;
+    rcPushChildren(ws, root, rcMetaUnpackDescIdK(rMeta));
+    while (@ws.len > 0) {
+        let idx = @ws.len - 1;
+        ws.len <- idx;
+        let c = @__rtIndex(@ws.items, idx);
+        let cMeta = rcLoadMetaRelaxed(c);
+        let cMayCyc = rcMetaUnpackMayCycle(cMeta);
+        if (cMayCyc) {
+            let cRc = rcLoadCountRelaxed(c);
+            let cCol = rcMetaUnpackColor(cMeta);
+            if (rcCycleShouldRestoreChild(cRc, cCol, cMayCyc)) {
+                rcStoreCountRelaxed(c, cRc + 1);
+                if (cCol != rcCycColorBlack()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorBlack()));
+                    rcPushChildren(ws, c, rcMetaUnpackDescIdK(cMeta))
+                }
+            }
+        }
+    }
+}
+
+def rcCycleScanSubgraph(root: Ptr, scanWs: Cell RcWorkStack, blackWs: Cell RcWorkStack): Void = {
+    scanWs.len <- 0;
+    rcWorkPush(scanWs, root);
+    while (@scanWs.len > 0) {
+        let idx = @scanWs.len - 1;
+        scanWs.len <- idx;
+        let u = @__rtIndex(@scanWs.items, idx);
+        let uMeta = rcLoadMetaRelaxed(u);
+        if (rcMetaUnpackMayCycle(uMeta)) {
+            let uRc = rcLoadCountRelaxed(u);
+            let act = rcCycleScanAction(uRc, rcMetaUnpackColor(uMeta));
+            if (act == rcScanActScanBlack()) {
+                rcCycleScanBlack(u, blackWs)
+            } else if (act == rcScanActMarkWhite()) {
+                rcStoreMetaRelaxed(u, rcMetaSetColor(uMeta, rcCycColorWhite()));
+                rcPushChildren(scanWs, u, rcMetaUnpackDescIdK(uMeta))
+            }
+        }
+    }
+}
+
+def rcCycleCollectWhiteSubgraph(
+    root: Ptr,
+    collectWs: Cell RcWorkStack,
+    childWs: Cell RcWorkStack,
+    whiteList: Cell RcWorkStack,
+    mtDropList: Cell RcWorkStack,
+    acycDropList: Cell RcWorkStack
+): Void = {
+    let rRc = rcLoadCountRelaxed(root);
+    let rMeta = rcLoadMetaRelaxed(root);
+    if (rcCycleCollectChildActionEx(rRc, rcMetaUnpackColor(rMeta), rcMetaUnpackMayCycle(rMeta)) != rcCollectActWhite()) ()
+    else {
+        rcStoreMetaRelaxed(root, rcMetaSetColor(rMeta, rcCycColorBlack()));
+        rcWorkPush(whiteList, root);
+        collectWs.len <- 0;
+        rcWorkPush(collectWs, root);
+        while (@collectWs.len > 0) {
+            let idx = @collectWs.len - 1;
+            collectWs.len <- idx;
+            let u = @__rtIndex(@collectWs.items, idx);
+            let uMeta = rcLoadMetaRelaxed(u);
+            childWs.len <- 0;
+            rcPushChildren(childWs, u, rcMetaUnpackDescIdK(uMeta));
+            let ci = cell 0;
+            let cn = @childWs.len;
+            while (@ci < cn) {
+                let k = @ci;
+                let c = @__rtIndex(@childWs.items, k);
+                let cRc = rcLoadCountRelaxed(c);
+                let cMeta = rcLoadMetaRelaxed(c);
+                let ca = rcCycleCollectChildActionEx(cRc, rcMetaUnpackColor(cMeta), rcMetaUnpackMayCycle(cMeta));
+                if (ca == rcCollectActWhite()) {
+                    rcStoreMetaRelaxed(c, rcMetaSetColor(cMeta, rcCycColorBlack()));
+                    rcWorkPush(whiteList, c);
+                    rcWorkPush(collectWs, c)
+                } else if (ca == rcCollectActDropMt()) {
+                    rcWorkPush(mtDropList, c)
+                } else if (ca == rcCollectActDropAcyclic()) {
+                    rcWorkPush(acycDropList, c)
+                };
+                ci <- k + 1
+            }
+        }
+    }
+}
+
+def initWorkStack(ws: Cell RcWorkStack, buf: Cell Ptr): Void = {
+    ws.items <- buf;
+    ws.len <- 0;
+    ws.cap <- 64;
+    ws.on_heap <- 0i32
+}
+
+pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
+    if (@t.cycle_collecting != 0i32) 0
+    else {
+        if (fullCollect) {
+            let _ = rcDropDrainAll(t);
+            ()
+        };
+        let totalReclaimed = cell 0;
+        let maxPasses = if (fullCollect) 32 else 1;
+        let pass = cell 0;
+        let keepGoing = cell true;
+        while (@keepGoing && @pass < maxPasses && @t.purple_len > 0) {
+            t.cycle_collecting <- 1i32;
+
+            let curLen = @t.purple_len;
+            let budget = if (fullCollect) curLen else rcGetCycleBudget();
+            let takeN = if (curLen < budget) curLen else budget;
+            let startIdx = curLen - takeN;
+            t.purple_len <- startIdx;
+
+            let batchBuf: Cell Ptr = __rtAllocaArray(64);
+            let batchWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(batchWs, batchBuf);
+
+            match @t.purple_items {
+                Some(arr) -> {
+                    let i = cell startIdx;
+                    while (@i < curLen) {
+                        let k = @i;
+                        let slot = __rtIndex(arr, k);
+                        match @slot {
+                            Some(p) if (rcIsValidHeapPtr(p)) -> {
+                                slot <- None;
+                                rcWorkPush(batchWs, p)
+                            },
+                            _ -> { slot <- None },
+                        };
+                        i <- k + 1
+                    }
+                },
+                None -> (),
+            };
+
+            let rootsBuf: Cell Ptr = __rtAllocaArray(64);
+            let rootsWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(rootsWs, rootsBuf);
+
+            let workBuf: Cell Ptr = __rtAllocaArray(64);
+            let workWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(workWs, workBuf);
+
+            let auxBuf: Cell Ptr = __rtAllocaArray(64);
+            let auxWs: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(auxWs, auxBuf);
+
+            let whiteBuf: Cell Ptr = __rtAllocaArray(64);
+            let whiteList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(whiteList, whiteBuf);
+
+            let mtDropBuf: Cell Ptr = __rtAllocaArray(64);
+            let mtDropList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(mtDropList, mtDropBuf);
+
+            let acycDropBuf: Cell Ptr = __rtAllocaArray(64);
+            let acycDropList: Cell RcWorkStack = __rtAlloca();
+            initWorkStack(acycDropList, acycDropBuf);
+
+            let passReclaimed = cell 0;
+
+            // Phase 1: `MarkRoots` -> `MarkGray` (plus tombstone reclamation & deferred protection)
+            let bi = cell 0;
+            let bn = @batchWs.len;
+            while (@bi < bn) {
+                let k = @bi;
+                let p = @__rtIndex(@batchWs.items, k);
+                let rc = rcLoadCountRelaxed(p);
+                let meta = rcLoadMetaRelaxed(p);
+                let act = rcCycleMarkRootAction(rc, rcMetaUnpackColor(meta), rcMetaUnpackDeferred(meta));
+                if (act == rcMarkActKeepDeferred()) {
+                    // Still queued in `drop_q`: keep `buffered = true` and return to `purple_buf`.
+                    rcPurpleAppend(t, p)
+                } else if (act == rcMarkActMarkGray()) {
+                    // Detach from `purple_buf` (`buffered = false`) and enter `MarkGray`.
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcMetaUnpackColor(meta), false));
+                    rcWorkPush(rootsWs, p);
+                    rcCycleMarkGray(p, workWs)
+                } else if (act == rcMarkActFreeTombstone()) {
+                    // Clean dead tombstone (`BLACK, rc == 0, !deferred`): free slot immediately.
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorBlack(), false));
+                    rt_rc_free_raw(p);
+                    passReclaimed <- @passReclaimed + 1
+                } else {
+                    // Live `BLACK` or already-`GRAY` (including `rc == 0, GRAY` trial-decremented
+                    // by an earlier root in this same batch): clear `buffered = false` via the
+                    // verified kernel so Phase 4 never orphans it as an unreachable tombstone,
+                    // while strictly never touching concurrently promoted MT (`rc < 0`) headers.
+                    let col = rcMetaUnpackColor(meta);
+                    if (rcCycleShouldClearBufferedOnUnbuffer(rc, col)) {
+                        rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, col, false))
+                    }
+                };
+                bi <- k + 1
+            };
+
+            // Phase 2: `ScanRoots` -> `Scan` / `ScanBlack`
+            let ri = cell 0;
+            let rn = @rootsWs.len;
+            while (@ri < rn) {
+                let k = @ri;
+                let r = @__rtIndex(@rootsWs.items, k);
+                rcCycleScanSubgraph(r, workWs, auxWs);
+                ri <- k + 1
+            };
+
+            // Phase 3: `CollectRoots` -> `CollectWhite`
+            let ci = cell 0;
+            while (@ci < rn) {
+                let k = @ci;
+                let r = @__rtIndex(@rootsWs.items, k);
+                rcCycleCollectWhiteSubgraph(r, workWs, auxWs, whiteList, mtDropList, acycDropList);
+                ci <- k + 1
+            };
+
+            // Phase 4: Execute `ForeignPtr` dtors, reclaim `WHITE` slots (or tombstone if still buffered),
+            // then drop external MT edges after exiting `cycle_collecting`.
+            let wn = @whiteList.len;
+            let wi = cell 0;
+            while (@wi < wn) {
+                let k = @wi;
+                let w = @__rtIndex(@whiteList.items, k);
+                let wMeta = rcLoadMetaRelaxed(w);
+                if (rcMetaUnpackDescIdK(wMeta) == rcDescForeignPtr()) {
+                    rcDestroyForeignPtr(w)
+                };
+                wi <- k + 1
+            };
+            let wj = cell 0;
+            while (@wj < wn) {
+                let k = @wj;
+                let w = @__rtIndex(@whiteList.items, k);
+                let wMeta = rcLoadMetaRelaxed(w);
+                if (rcCycleCanFreeSlotOnZero(rcMetaUnpackBufferedK(wMeta))) {
+                    rt_rc_free_raw(w)
+                } else {
+                    rcStoreMetaRelaxed(w, rcMetaMakeTombstone(wMeta))
+                };
+                wj <- k + 1
+            };
+            passReclaimed <- @passReclaimed + wn;
+
+            rcWorkFree(batchWs);
+            rcWorkFree(rootsWs);
+            rcWorkFree(workWs);
+            rcWorkFree(auxWs);
+            rcWorkFree(whiteList);
+
+            t.cycle_collecting <- 0i32;
+
+            let mn = @mtDropList.len;
+            let mi = cell 0;
+            while (@mi < mn) {
+                let k = @mi;
+                let m = @__rtIndex(@mtDropList.items, k);
+                rt_rc_drop_mt_slow(m);
+                mi <- k + 1
+            };
+            rcWorkFree(mtDropList);
+
+            let an = @acycDropList.len;
+            let ai = cell 0;
+            while (@ai < an) {
+                let k = @ai;
+                let a = @__rtIndex(@acycDropList.items, k);
+                rcDropChildInternal(t, Some(a));
+                ai <- k + 1
+            };
+            rcWorkFree(acycDropList);
+
+            if (mn > 0 || an > 0) {
+                if (fullCollect) {
+                    let _ = rcDropDrainAll(t);
+                    ()
+                } else {
+                    let _ = rcDropDrainSteps(t, rcGetDropStepBudget(), false);
+                    ()
+                }
+            };
+
+            totalReclaimed <- @totalReclaimed + @passReclaimed;
+            if (@passReclaimed == 0 && @t.purple_len == 0) {
+                keepGoing <- false
+            };
+            pass <- @pass + 1
+        };
+        if (@totalReclaimed > 0) {
+            let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), @totalReclaimed, rcOrdRelaxed());
+            ()
+        };
+        @totalReclaimed
+    }
+}
+
+// ============================================================================
+// 4. Public `rc_possible_root`, `rc_collect_cycles`, Detach & `sys.rc` Controls
+// ============================================================================
+
+def rcPossibleRootImpl(payloadOpt: Option Ptr): Void =
+    match payloadOpt {
+        Some(p) if (rcIsValidHeapPtr(p)) -> {
+            let rc = rcLoadCountRelaxed(p);
+            let meta = rcLoadMetaRelaxed(p);
+            if (rcCycleEligibleOnDrop(rc, rcMetaUnpackMayCycle(meta))) {
+                let t = rcGetTls();
+                if (rcCycleShouldPushPurple(rc, true, rcMetaUnpackBufferedK(meta))) {
+                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorPurple(), true));
+                    rcPurpleAppend(t, p)
+                } else if (rcMetaUnpackColor(meta) != rcCycColorPurple()) {
+                    rcStoreMetaRelaxed(p, rcMetaSetColor(meta, rcCycColorPurple()))
+                };
+                if (@t.cycle_collecting == 0i32
+                    && @t.drop_draining == 0i32
+                    && @t.drop_q_len == 0
+                    && @t.purple_len >= rcGetCycleThreshold()) {
+                    let _ = rcCollectCyclesLocal(t, false);
+                    ()
+                }
+            }
+        },
+        _ -> (),
+    }
+
+pub def rcDetachThreadQueuesHook(t: Cell RcThreadState): Void = {
+    let _ = rcDropDrainAll(t);
+    if (@t.purple_len > 0) {
+        let _ = rcCollectCyclesLocal(t, true);
+        ()
+    };
+    let _ = rcDropDrainAll(t);
+    rcDropFreeCachedChunks(t);
+    rcPurpleFreeBuf(t)
+}
+
+def rcBindRuntimeHooksOnce(): Void = {
+    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
+    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
+    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
+    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
+}
+
+pub def rcEnsureRuntimeHooks(): Void =
+    if (__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32) {
+        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
+    }
+
+pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
+    rcEnsureRuntimeHooks();
+    rcPossibleRootImpl(payloadOpt)
+}
+
+// Swap a migrating Fiber's ST purple-candidate buffer with the current OS worker's TLS
+// AFTER synchronously draining `drop_q` so zero pending ST drops remain stranded on
+// worker A while the fiber resumes or upgrades to MT on worker B.
+pub extern "rc_swap_tls_purple" def rt_rc_swap_tls_purple(
+    inItemsAddr: Int, inLen: Int, inCap: Int,
+    outItemsAddr: Cell Int, outLen: Cell Int, outCap: Cell Int
+): Void = {
+    let t = rcGetTls();
+    if (@t.drop_q_len > 0) {
+        let _ = rcDropDrainAll(t);
+        if (@t.drop_q_len != 0) c_abort()
+    };
+    let oldAddr = match @t.purple_items {
+        Some(arr) -> __rtPtrToInt(__rtCellToPtr(arr)),
+        None -> 0,
+    };
+    outItemsAddr <- oldAddr;
+    outLen <- @t.purple_len;
+    outCap <- @t.purple_cap;
+    t.purple_items <- if (inItemsAddr != 0) Some(__rtPtrToCell(__rtIntToPtr(inItemsAddr))) else None;
+    t.purple_len <- inLen;
+    t.purple_cap <- inCap
+}
+
+// Drain deferred drops, collect & free the exiting Fiber's ST purple-candidate buffer
+// before returning to scheduler.
+pub extern "rc_flush_tls_purple_for_fiber_exit" def rt_rc_flush_tls_purple_for_fiber_exit(): Void =
+    match @tlsRcThreadState() {
+        Some(t) -> {
+            let _ = rcDropDrainAll(t);
+            if (@t.purple_len > 0) {
+                let _ = rcCollectCyclesLocal(t, true);
+                ()
+            };
+            let _ = rcDropDrainAll(t);
+            if (@t.drop_q_len != 0) c_abort();
+            rcPurpleFreeBuf(t)
+        },
+        None -> (),
+    }
+
+// ============================================================================
+// 5. Unified Single-Source-of-Truth MT Side-Table Cycle Collector
+//    (Handles BOTH standalone `gRcMtRoots` AND `conc.sdr` `MVar`/`Chan`/`Actor`)
+// ============================================================================
+// Lock hierarchy (strictly acyclic):
+//   `muConcCycleReg` (held by conc caller) -> `container.mu` (ascending addr) -> `muRcMtCycle`.
+// Every root and child pointer is pinned via atomic `rt_rc_try_retain_mt` BEFORE releasing
+// its protecting lock, and every dead non-cyclic resource (`Task`, `ForeignPtr`, `Cancel`,
+// `EffCont`, `Noscan`) is dropped through normal `rt_rc_drop_mt_slow` (real destructors!).
+
+extern data MtSideNode {
+    addr:         Int,
+    desc_id:      Int32,
+    is_cont:      Int32,
+    live:         Int32,
+    skip_scan:    Int32,
+    has_waiters:  Int32,
+    actor_run:    Int32,
+    in_dead_free: Int32,
+    pad0:         Int32,
+    snap_ver:     Int,
+    in_deg:       Int,
+    pin_count:    Int,
+    edge_head:    Int,
+    edge_count:   Int,
+}
+
+extern data MtSideEdge {
+    dst_idx: Int,
+    next:    Int,
+}
+
+extern data MtSideTbl {
+    nodes:     Option (Cell MtSideNode),
+    nlen:      Int,
+    ncap:      Int,
+    buckets:   Option (Cell Int),
+    bcap:      Int,
+    edges:     Option (Cell MtSideEdge),
+    elen:      Int,
+    ecap:      Int,
+    cur_src:   Int,
+    pin_ws:    Option (Cell RcWorkStack),
+}
+
+def mtSideNodeSz(): Int = { let d: Cell MtSideNode = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(d) }
+def mtSideEdgeSz(): Int = { let d: Cell MtSideEdge = __rtPtrToCell(__rtIntToPtr(0)); __rtSizeOf(d) }
+
+def mtSideHash(addr: Int, mask: Int): Int =
+    (((addr >>> 4) ^ (addr >>> 13) ^ (addr >>> 25)) & mask)
+
+def mtSideRehash(tbl: Cell MtSideTbl, newCap: Int): Void = {
+    let raw = match c_malloc(newCap * 8) {
+        Some(r) -> r,
+        None -> { c_abort(); __rtIntToPtr(0) },
+    };
+    let b: Cell Int = __rtPtrToCell(raw);
+    let i = cell 0;
+    while (@i < newCap) {
+        __rtIndex(b, @i) <- -1;
+        i <- @i + 1
+    };
+    let mask = newCap - 1;
+    match @tbl.nodes {
+        Some(narr) -> {
+            let n = @tbl.nlen;
+            let k = cell 0;
+            while (@k < n) {
+                let addr = @__rtIndex(narr, @k).addr;
+                let slot = cell (mtSideHash(addr, mask));
+                while (@__rtIndex(b, @slot) != -1) {
+                    slot <- (@slot + 1) & mask
+                };
+                __rtIndex(b, @slot) <- @k;
+                k <- @k + 1
+            }
+        },
+        None -> (),
+    };
+    match @tbl.buckets {
+        Some(old) -> c_free(Some(__rtCellToPtr(old))),
+        None -> (),
+    };
+    tbl.buckets <- Some(b);
+    tbl.bcap <- newCap
+}
+
+def mtSideFindOrInsert(tbl: Cell MtSideTbl, p: Ptr, isCont: Bool, descId: Int): Int = {
+    let addr = __rtPtrToInt(p);
+    if (@tbl.bcap == 0) mtSideRehash(tbl, 128);
+    if ((@tbl.nlen + 1) * 2 >= @tbl.bcap) mtSideRehash(tbl, @tbl.bcap * 2);
+    let mask = @tbl.bcap - 1;
+    match @tbl.buckets {
+        None -> -1,
+        Some(b) -> {
+            let slot = cell (mtSideHash(addr, mask));
+            let found = cell (-1);
+            let probing = cell true;
+            while (@probing) {
+                let idx = @__rtIndex(b, @slot);
+                if (idx == -1) {
+                    probing <- false
+                } else {
+                    let hit = match @tbl.nodes {
+                        Some(narr) -> @__rtIndex(narr, idx).addr == addr,
+                        None -> false,
+                    };
+                    if (hit) {
+                        found <- idx;
+                        probing <- false
+                    } else {
+                        slot <- (@slot + 1) & mask
+                    }
+                }
+            };
+            if (@found >= 0) {
+                if (isCont) {
+                    match @tbl.nodes {
+                        Some(narr) -> {
+                            let nd = __rtIndex(narr, @found);
+                            nd.is_cont <- 1i32;
+                            nd.desc_id <- intToI32(descId)
+                        },
+                        None -> (),
+                    }
+                };
+                @found
+            } else {
+                let n = @tbl.nlen;
+                if (n >= @tbl.ncap) {
+                    let ncap = if (@tbl.ncap < 64) 64 else @tbl.ncap * 2;
+                    let prev: Option Ptr = match @tbl.nodes { Some(a) -> Some(__rtCellToPtr(a)), None -> None };
+                    match c_realloc(prev, ncap * mtSideNodeSz()) {
+                        None -> c_abort(),
+                        Some(r) -> { tbl.nodes <- Some(__rtPtrToCell(r)); tbl.ncap <- ncap },
+                    }
+                };
+                match @tbl.nodes {
+                    Some(narr) -> {
+                        let nd = __rtIndex(narr, n);
+                        nd.addr <- addr;
+                        nd.desc_id <- intToI32(descId);
+                        nd.is_cont <- if (isCont) 1i32 else 0i32;
+                        nd.live <- 0i32;
+                        nd.skip_scan <- 0i32;
+                        nd.has_waiters <- 0i32;
+                        nd.actor_run <- 0i32;
+                        nd.in_dead_free <- 0i32;
+                        nd.pad0 <- 0i32;
+                        nd.snap_ver <- 0;
+                        nd.in_deg <- 0;
+                        nd.pin_count <- 0;
+                        nd.edge_head <- -1;
+                        nd.edge_count <- 0;
+                        __rtIndex(b, @slot) <- n;
+                        tbl.nlen <- n + 1;
+                        n
+                    },
+                    None -> -1,
+                }
+            }
+        },
+    }
+}
+
+def mtSideAddEdge(tbl: Cell MtSideTbl, srcIdx: Int, child: Ptr, pinned: Bool, markSkipIfUnpinned: Bool): Void =
+    if (!rcIsValidHeapPtr(child) || srcIdx < 0) ()
+    else {
+        let dstIdx = mtSideFindOrInsert(tbl, child, false, rcLoadDescId(child));
+        if (dstIdx >= 0) {
+            let el = @tbl.elen;
+            if (el >= @tbl.ecap) {
+                let ecap = if (@tbl.ecap < 128) 128 else @tbl.ecap * 2;
+                let prev: Option Ptr = match @tbl.edges { Some(a) -> Some(__rtCellToPtr(a)), None -> None };
+                match c_realloc(prev, ecap * mtSideEdgeSz()) {
+                    None -> c_abort(),
+                    Some(r) -> { tbl.edges <- Some(__rtPtrToCell(r)); tbl.ecap <- ecap },
+                }
+            };
+            match (@tbl.nodes, @tbl.edges) {
+                (Some(narr), Some(earr)) -> {
+                    let sNd = __rtIndex(narr, srcIdx);
+                    let dNd = __rtIndex(narr, dstIdx);
+                    let e = __rtIndex(earr, el);
+                    e.dst_idx <- dstIdx;
+                    e.next <- @sNd.edge_head;
+                    sNd.edge_head <- el;
+                    sNd.edge_count <- @sNd.edge_count + 1;
+                    dNd.in_deg <- @dNd.in_deg + 1;
+                    if (pinned) {
+                        dNd.pin_count <- @dNd.pin_count + 1;
+                        match @tbl.pin_ws {
+                            Some(pws) -> rcWorkPush(pws, child),
+                            None -> (),
+                        }
+                    } else if (markSkipIfUnpinned) {
+                        // Unpinned target (immortal, saturated, or dying): mark live & never dereference in BFS.
+                        dNd.live <- 1i32;
+                        dNd.skip_scan <- 1i32
+                    };
+                    tbl.elen <- el + 1
+                },
+                _ -> (),
+            }
+        }
+    }
+
+pub extern "rc_mt_side_add_cont" def rt_rc_mt_side_add_cont(tblCtx: Ptr, p: Ptr, descId: Int32): Void =
+    if (rcIsValidHeapPtr(p)) {
+        // Pin container with atomic non-zero try-retain BEFORE releasing `muConcCycleReg()`
+        // so it cannot be concurrently destroyed/unregistered during BFS or Step D, and
+        // `muConcCycleReg()` is NEVER held across Step E destruction!
+        if (rt_rc_try_retain_mt(p) != 0i32) {
+            let tbl: Cell MtSideTbl = __rtPtrToCell(tblCtx);
+            let idx = mtSideFindOrInsert(tbl, p, true, i32ToInt(descId));
+            if (idx >= 0) {
+                match @tbl.nodes {
+                    Some(narr) -> {
+                        let nd = __rtIndex(narr, idx);
+                        nd.pin_count <- @nd.pin_count + 1
+                    },
+                    None -> (),
+                };
+                match @tbl.pin_ws {
+                    Some(pws) -> rcWorkPush(pws, p),
+                    None -> (),
+                }
+            } else {
+                rt_rc_drop_mt_slow(p)
+            }
+        }
+    }
+
+pub extern "rc_mt_side_add_child" def rt_rc_mt_side_add_child(tblCtx: Ptr, child: Ptr, pinned: Int32): Void = {
+    let tbl: Cell MtSideTbl = __rtPtrToCell(tblCtx);
+    mtSideAddEdge(tbl, @tbl.cur_src, child, pinned != 0i32, pinned == 0i32)
+}
+
+def mtSideSeedMtRootCb(rootOpt: Option Ptr, ctxPtr: Ptr): Void =
+    match rootOpt {
+        Some(p) if (rcIsValidHeapPtr(p)) -> {
+            // Atomic non-zero try-retain under `muRcMtCycle()`: refuses dying (`0`),
+            // saturated (`INT32_MIN`), and ST (`> 0`) objects without reviving a zero refcount.
+            if (rt_rc_try_retain_mt(p) != 0i32) {
+                let tbl: Cell MtSideTbl = __rtPtrToCell(ctxPtr);
+                let idx = mtSideFindOrInsert(tbl, p, false, rcLoadDescId(p));
+                if (idx >= 0) {
+                    match @tbl.nodes {
+                        Some(narr) -> {
+                            let nd = __rtIndex(narr, idx);
+                            nd.pin_count <- @nd.pin_count + 1
+                        },
+                        None -> (),
+                    };
+                    match @tbl.pin_ws {
+                        Some(pws) -> rcWorkPush(pws, p),
+                        None -> (),
+                    }
+                } else {
+                    rt_rc_drop_mt_slow(p)
+                }
+            }
+        },
+        _ -> (),
+    }
+
+def mtSideVisitAndPinCb(childOpt: Option Ptr, ctxPtr: Ptr): Void =
+    match childOpt {
+        Some(child) if (rcIsValidHeapPtr(child)) -> {
+            let tbl: Cell MtSideTbl = __rtPtrToCell(ctxPtr);
+            let pinned = rt_rc_try_retain_mt(child) != 0i32;
+            mtSideAddEdge(tbl, @tbl.cur_src, child, pinned, !pinned)
+        },
+        _ -> (),
+    }
+
+def mtSidePushDropCb(pOpt: Option Ptr, ctxPtr: Ptr): Void =
+    match pOpt {
+        Some(p) if (rcIsValidHeapPtr(p)) -> rcWorkPush(__rtPtrToCell(ctxPtr), p),
+        _ -> (),
+    }
+
+def rcCollectMtGraphImpl(
+    hasConc: Bool,
+    seedContsFn: Ptr,
+    scanContFn: Ptr,
+    lockContFn: Ptr,
+    unlockContFn: Ptr,
+    validateContFn: Ptr,
+    clearContFn: Ptr
+): Int =
+    if (!hasConc && rcMtCycleCount() <= 0) 0
+    else {
+        let pinBuf: Cell Ptr = __rtAllocaArray(64);
+        let pinWs: Cell RcWorkStack = __rtAlloca();
+        initWorkStack(pinWs, pinBuf);
+        let dropBuf: Cell Ptr = __rtAllocaArray(64);
+        let dropWs: Cell RcWorkStack = __rtAlloca();
+        initWorkStack(dropWs, dropBuf);
+        let deadBuf: Cell Ptr = __rtAllocaArray(64);
+        let deadWs: Cell RcWorkStack = __rtAlloca();
+        initWorkStack(deadWs, deadBuf);
+        let tbl: Cell MtSideTbl = __rtAlloca();
+        tbl.nodes <- None;
+        tbl.nlen <- 0;
+        tbl.ncap <- 0;
+        tbl.buckets <- None;
+        tbl.bcap <- 0;
+        tbl.edges <- None;
+        tbl.elen <- 0;
+        tbl.ecap <- 0;
+        tbl.cur_src <- -1;
+        tbl.pin_ws <- Some(pinWs);
+
+        // Step A: Seed concurrent containers (`MVar`/`Chan`/`Actor`) + pin all live
+        // `gRcMtRoots` via atomic `rt_rc_try_retain_mt` under `muRcMtCycle()`, recording
+        // the exact pre-scan `gRcMtSlotMutVer`.
+        if (hasConc) {
+            callMtSeedContsFn(seedContsFn, __rtCellToPtr(tbl))
+        };
+        rt_rc_mt_cycle_lock();
+        let snapSlotVer = rt_rc_mt_slot_mut_ver_locked();
+        let rootLen = rcMtCycleCount();
+        rt_rc_mt_cycle_unlock();
+        if (rootLen > 0) {
+            rt_rc_mt_cycle_for_each_locked(__rtFnPtr(mtSideSeedMtRootCb), __rtCellToPtr(tbl))
+        };
+
+        let broken = cell 0;
+        if (@tbl.nlen > 0) {
+            // Step B: Iterative BFS exploring outgoing edges.
+            //   - Containers (`is_cont == 1`): lock container mutex, pin direct payloads via
+            //     `rc_try_retain_mt`, unlock, add edges.
+            //   - Non-containers (`is_cont == 0`): lock `muRcMtCycle()`, visit children &
+            //     immediately `rt_rc_try_retain_mt` every child BEFORE unlocking `muRcMtCycle()`.
+            let si = cell 0;
+            while (@si < @tbl.nlen) {
+                let u = @si;
+                let (uAddr, uDescId, uIsCont, uSkip) = match @tbl.nodes {
+                    Some(narr) -> {
+                        let nd = __rtIndex(narr, u);
+                        (@nd.addr, i32ToInt(@nd.desc_id), @nd.is_cont != 0i32, @nd.skip_scan != 0i32)
+                    },
+                    None -> (0, 0, false, true),
+                };
+                if (uAddr != 0 && !uSkip) {
+                    tbl.cur_src <- u;
+                    if (uIsCont && hasConc) {
+                        let outVer: Cell Int = __rtAlloca();
+                        let outW: Cell Int32 = __rtAlloca();
+                        let outAct: Cell Int32 = __rtAlloca();
+                        let outSk: Cell Int32 = __rtAlloca();
+                        outVer <- 0;
+                        outW <- 0i32;
+                        outAct <- 0i32;
+                        outSk <- 0i32;
+                        callMtScanContFn(scanContFn, uAddr, intToI32(uDescId), __rtCellToPtr(tbl), outVer, outW, outAct, outSk);
+                        match @tbl.nodes {
+                            Some(narr) -> {
+                                let nd = __rtIndex(narr, u);
+                                nd.snap_ver <- @outVer;
+                                nd.has_waiters <- @outW;
+                                nd.actor_run <- @outAct;
+                                if (@outSk != 0i32) nd.live <- 1i32
+                            },
+                            None -> (),
+                        }
+                    } else if (rcMtCycleCanTraverseDesc(uDescId)) {
+                        if (uDescId == rcDescTask()) {
+                            if (hasConc) {
+                                let outVer: Cell Int = __rtAlloca();
+                                let outW: Cell Int32 = __rtAlloca();
+                                let outAct: Cell Int32 = __rtAlloca();
+                                let outSk: Cell Int32 = __rtAlloca();
+                                outVer <- 0;
+                                outW <- 0i32;
+                                outAct <- 0i32;
+                                outSk <- 0i32;
+                                callMtScanContFn(scanContFn, uAddr, intToI32(uDescId), __rtCellToPtr(tbl), outVer, outW, outAct, outSk);
+                                match @tbl.nodes {
+                                    Some(narr) -> {
+                                        let nd = __rtIndex(narr, u);
+                                        nd.has_waiters <- @outW;
+                                        nd.actor_run <- @outAct;
+                                        if (@outSk != 0i32) nd.live <- 1i32
+                                    },
+                                    None -> (),
+                                }
+                            } else {
+                                match @tbl.nodes {
+                                    Some(narr) -> { __rtIndex(narr, u).live <- 1i32 },
+                                    None -> (),
+                                }
+                            }
+                        } else {
+                            rt_rc_mt_cycle_lock();
+                            rcVisitChildrenTyped(__rtIntToPtr(uAddr), __rtFnPtr(mtSideVisitAndPinCb), __rtCellToPtr(tbl));
+                            rt_rc_mt_cycle_unlock()
+                        }
+                    }
+                };
+                si <- u + 1
+            };
+
+            // Step C: Unified post-pin RC snapshot + seed & propagate `live = 1`.
+            let nNodes = @tbl.nlen;
+            let qRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+            let bfsQ: Cell Int = __rtPtrToCell(qRaw);
+            let qH = cell 0;
+            let qT = cell 0;
+            match @tbl.nodes {
+                Some(narr) -> {
+                    let i = cell 0;
+                    while (@i < nNodes) {
+                        let nd = __rtIndex(narr, @i);
+                        if (@nd.live != 0i32) {
+                            __rtIndex(bfsQ, @qT) <- @i;
+                            qT <- @qT + 1
+                        } else {
+                            let rc32 = rcLoadCountAcquire(__rtIntToPtr(@nd.addr));
+                            let (rawObs, immOrSat) =
+                                if (rc32 < 0 && rc32 != -2147483648) (0 - rc32, false)
+                                else if (rc32 > 0 && rc32 != 2147483647) (rc32, false)
+                                else (0, true);
+                            let eff = rcMtSideEffectiveRc(rawObs, @nd.pin_count);
+                            let ext = rcMtSideExternalRefs(eff, @nd.in_deg, @nd.has_waiters != 0i32, @nd.actor_run != 0i32);
+                            if (rcMtSideNodeIsRootLive(eff, immOrSat, ext)) {
+                                nd.live <- 1i32;
+                                __rtIndex(bfsQ, @qT) <- @i;
+                                qT <- @qT + 1
+                            }
+                        };
+                        i <- @i + 1
+                    };
+                    match @tbl.edges {
+                        Some(earr) ->
+                            while (@qH < @qT) {
+                                let u = @__rtIndex(bfsQ, @qH);
+                                qH <- @qH + 1;
+                                let eIdx = cell (@__rtIndex(narr, u).edge_head);
+                                while (@eIdx >= 0) {
+                                    let e = __rtIndex(earr, @eIdx);
+                                    let v = @e.dst_idx;
+                                    let vnd = __rtIndex(narr, v);
+                                    if (@vnd.live == 0i32) {
+                                        vnd.live <- 1i32;
+                                        __rtIndex(bfsQ, @qT) <- v;
+                                        qT <- @qT + 1
+                                    };
+                                    eIdx <- @e.next
+                                }
+                            },
+                        None -> (),
+                    };
+
+                    // Step D: Gather dead containers (`is_cont == 1 && live == 0`) & sort by
+                    // ascending pointer address for deadlock-free simultaneous locking.
+                    let candRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                    let candIdxs: Cell Int = __rtPtrToCell(candRaw);
+                    let nCand = cell 0;
+                    let nDead = cell 0;
+                    let ci = cell 0;
+                    while (@ci < nNodes) {
+                        let nd = __rtIndex(narr, @ci);
+                        if (@nd.live == 0i32) {
+                            nDead <- @nDead + 1;
+                            if (@nd.is_cont != 0i32) {
+                                __rtIndex(candIdxs, @nCand) <- @ci;
+                                nCand <- @nCand + 1
+                            }
+                        };
+                        ci <- @ci + 1
+                    };
+                    let sidx = cell 1;
+                    while (@sidx < @nCand) {
+                        let keyIdx = @__rtIndex(candIdxs, @sidx);
+                        let keyAddr = @__rtIndex(narr, keyIdx).addr;
+                        let sj = cell (@sidx - 1);
+                        let shifting = cell true;
+                        while (@shifting && @sj >= 0) {
+                            let prevIdx = @__rtIndex(candIdxs, @sj);
+                            if (__rtUGt(@__rtIndex(narr, prevIdx).addr, keyAddr)) {
+                                __rtIndex(candIdxs, @sj + 1) <- prevIdx;
+                                sj <- @sj - 1
+                            } else {
+                                shifting <- false
+                            }
+                        };
+                        __rtIndex(candIdxs, @sj + 1) <- keyIdx;
+                        sidx <- @sidx + 1
+                    };
+
+                    // Step E: Simultaneous-lock fail-closed re-verification & component-wise break.
+                    if (@nDead > 0) {
+                        if (hasConc) {
+                            let li = cell 0;
+                            while (@li < @nCand) {
+                                let nd = __rtIndex(narr, @__rtIndex(candIdxs, @li));
+                                callMtLockContFn(lockContFn, @nd.addr, @nd.desc_id);
+                                li <- @li + 1
+                            }
+                        };
+                        rt_rc_mt_cycle_lock();
+
+                        let minObs = cell 2147483647;
+                        let totalExt = cell 0;
+                        // Abort cleanly if ANY MT `Cell`/`MutArray`/inline-cell slot mutated since Step A!
+                        let curSlotVer = rt_rc_mt_slot_mut_ver_locked();
+                        let snapshotValid = cell (rcMtSideValidateNodeSnapshot(snapSlotVer, curSlotVer, true));
+                        let vi = cell 0;
+                        while (@vi < nNodes) {
+                            let nd = __rtIndex(narr, @vi);
+                            if (@nd.live == 0i32) {
+                                let p = __rtIntToPtr(@nd.addr);
+                                let rc32 = rcLoadCountAcquire(p);
+                                let rawObs = if (rc32 < 0 && rc32 != -2147483648) (0 - rc32) else 0;
+                                let eff = rcMtSideEffectiveRc(rawObs, @nd.pin_count);
+                                if (eff < @minObs) minObs <- eff;
+                                let (curW, curAct) =
+                                    if (@nd.is_cont != 0i32 && hasConc) {
+                                        let ec = @nd.edge_count;
+                                        let edgeBufRaw =
+                                            if (ec > 0) match c_malloc(ec * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } }
+                                            else __rtIntToPtr(0);
+                                        if (ec > 0) {
+                                            let eb: Cell Int = __rtPtrToCell(edgeBufRaw);
+                                            let ei = cell (@nd.edge_head);
+                                            let pos = cell 0;
+                                            match @tbl.edges {
+                                                Some(earr) ->
+                                                    while (@ei >= 0 && @pos < ec) {
+                                                        let e = __rtIndex(earr, @ei);
+                                                        __rtIndex(eb, @pos) <- @__rtIndex(narr, @e.dst_idx).addr;
+                                                        pos <- @pos + 1;
+                                                        ei <- @e.next
+                                                    },
+                                                None -> (),
+                                            }
+                                        };
+                                        let outW2: Cell Int32 = __rtAlloca();
+                                        let outA2: Cell Int32 = __rtAlloca();
+                                        outW2 <- 0i32;
+                                        outA2 <- 0i32;
+                                        let okCont = callMtValidateContFn(
+                                            validateContFn, @nd.addr, @nd.desc_id, @nd.snap_ver,
+                                            edgeBufRaw, ec, outW2, outA2
+                                        );
+                                        if (ec > 0) c_free(Some(edgeBufRaw));
+                                        if (okCont == 0i32) snapshotValid <- false;
+                                        (@outW2 != 0i32, @outA2 != 0i32)
+                                    } else (false, false);
+                                totalExt <- @totalExt + rcMtSideExternalRefs(eff, @nd.in_deg, curW, curAct)
+                            };
+                            vi <- @vi + 1
+                        };
+
+                        if (rcMtSideCanBreakComponent(@minObs, @totalExt, @snapshotValid)) {
+                            // Compute weakly connected components among dead nodes (`live == 0`)
+                            // via union-find so independent cycles (e.g. a dead `MVar` AND a dead
+                            // inline-cell ADT self-cycle) are each broken cleanly by component!
+                            let parentRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                            let ufPar: Cell Int = __rtPtrToCell(parentRaw);
+                            let brokeRaw = match c_calloc(nNodes, 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                            let compBroke: Cell Int = __rtPtrToCell(brokeRaw);
+                            let ui0 = cell 0;
+                            while (@ui0 < nNodes) {
+                                __rtIndex(ufPar, @ui0) <- @ui0;
+                                ui0 <- @ui0 + 1
+                            };
+                            let ufFind = (x0: Int) -> {
+                                let r = cell x0;
+                                while (@__rtIndex(ufPar, @r) != @r) {
+                                    let p = @__rtIndex(ufPar, @r);
+                                    __rtIndex(ufPar, @r) <- @__rtIndex(ufPar, p);
+                                    r <- p
+                                };
+                                @r
+                            };
+                            match @tbl.edges {
+                                Some(earr) -> {
+                                    let u = cell 0;
+                                    while (@u < nNodes) {
+                                        if (@__rtIndex(narr, @u).live == 0i32) {
+                                            let ei = cell (@__rtIndex(narr, @u).edge_head);
+                                            while (@ei >= 0) {
+                                                let e = __rtIndex(earr, @ei);
+                                                let v = @e.dst_idx;
+                                                if (@__rtIndex(narr, v).live == 0i32) {
+                                                    let ru = ufFind(@u);
+                                                    let rv = ufFind(v);
+                                                    if (ru != rv) __rtIndex(ufPar, ru) <- rv
+                                                };
+                                                ei <- @e.next
+                                            }
+                                        };
+                                        u <- @u + 1
+                                    }
+                                },
+                                None -> (),
+                            };
+
+                            // Pass 1: Clear breakable edges in dead containers, `PtrCell`, and `PtrArray`.
+                            if (hasConc) {
+                                let di = cell 0;
+                                while (@di < @nCand) {
+                                    let idx = @__rtIndex(candIdxs, @di);
+                                    let nd = __rtIndex(narr, idx);
+                                    let cleared = i32ToInt(callMtClearContFn(
+                                        clearContFn, @nd.addr, @nd.desc_id,
+                                        __rtFnPtr(mtSidePushDropCb), __rtCellToPtr(dropWs)
+                                    ));
+                                    if (cleared > 0) {
+                                        __rtIndex(compBroke, ufFind(idx)) <- 1;
+                                        broken <- @broken + cleared
+                                    };
+                                    di <- @di + 1
+                                }
+                            };
+                            let mi = cell 0;
+                            while (@mi < nNodes) {
+                                let nd = __rtIndex(narr, @mi);
+                                if (@nd.live == 0i32 && @nd.is_cont == 0i32) {
+                                    let p = __rtIntToPtr(@nd.addr);
+                                    let did = i32ToInt(@nd.desc_id);
+                                    if (did == rcDescPtrCell()) {
+                                        let slot: Cell (Option Ptr) = __rtPtrToCell(p);
+                                        match @slot {
+                                            Some(cp) -> {
+                                                slot <- None;
+                                                rcWorkPush(dropWs, cp);
+                                                __rtIndex(compBroke, ufFind(@mi)) <- 1;
+                                                broken <- @broken + 1
+                                            },
+                                            None -> (),
+                                        }
+                                    } else if (did == rcDescPtrArray()) {
+                                        let lenCell: Cell Int = __rtPtrToCell(p);
+                                        let alen = @lenCell;
+                                        let elems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(@nd.addr + 8));
+                                        let ai = cell 0;
+                                        while (@ai < alen) {
+                                            match @__rtIndex(elems, @ai) {
+                                                Some(cp) -> {
+                                                    __rtIndex(elems, @ai) <- None;
+                                                    rcWorkPush(dropWs, cp);
+                                                    __rtIndex(compBroke, ufFind(@mi)) <- 1;
+                                                    broken <- @broken + 1
+                                                },
+                                                None -> (),
+                                            };
+                                            ai <- @ai + 1
+                                        }
+                                    }
+                                };
+                                mi <- @mi + 1
+                            };
+
+                            // Pass 2: Any dead component with zero clearable container/`PtrCell`/`PtrArray`
+                            // edges is a pure inline-cell ADT / closure cycle. Free ONLY cyclic-scannable
+                            // nodes (`rcMtNeedsChildScan(did)`); push ALL outgoing edges to non-`deadWs`
+                            // targets (including `Task` desc=6, `ForeignPtr` desc=3, `Cancel`, `EffCont`,
+                            // `Noscan`, and live nodes) to `dropWs` so their real destructors run!
+                            let wi = cell 0;
+                            while (@wi < nNodes) {
+                                let nd = __rtIndex(narr, @wi);
+                                if (@nd.live == 0i32 && @nd.is_cont == 0i32
+                                    && @__rtIndex(compBroke, ufFind(@wi)) == 0
+                                    && rcMtCycleCanDirectFreeDesc(i32ToInt(@nd.desc_id))) {
+                                    let p = __rtIntToPtr(@nd.addr);
+                                    rcMtCycleUnregisterLocked(p);
+                                    nd.in_dead_free <- 1i32;
+                                    rcWorkPush(deadWs, p);
+                                    let pk = cell 0;
+                                    let pn0 = @pinWs.len;
+                                    while (@pk < pn0) {
+                                        if (__rtPtrToInt(@__rtIndex(@pinWs.items, @pk)) == @nd.addr) {
+                                            __rtIndex(@pinWs.items, @pk) <- __rtIntToPtr(0)
+                                        };
+                                        pk <- @pk + 1
+                                    };
+                                    broken <- @broken + 1
+                                };
+                                wi <- @wi + 1
+                            };
+                            match @tbl.edges {
+                                Some(earr) -> {
+                                    let ui2 = cell 0;
+                                    while (@ui2 < nNodes) {
+                                        let nd = __rtIndex(narr, @ui2);
+                                        if (@nd.in_dead_free != 0i32) {
+                                            let ei = cell (@nd.edge_head);
+                                            while (@ei >= 0) {
+                                                let e = __rtIndex(earr, @ei);
+                                                let vnd = __rtIndex(narr, @e.dst_idx);
+                                                if (@vnd.in_dead_free == 0i32) {
+                                                    rcWorkPush(dropWs, __rtIntToPtr(@vnd.addr))
+                                                };
+                                                ei <- @e.next
+                                            }
+                                        };
+                                        ui2 <- @ui2 + 1
+                                    }
+                                },
+                                None -> (),
+                            };
+
+                            c_free(Some(parentRaw));
+                            c_free(Some(brokeRaw))
+                        };
+
+                        rt_rc_mt_cycle_unlock();
+                        if (hasConc) {
+                            let ui = cell (@nCand - 1);
+                            while (@ui >= 0) {
+                                let nd = __rtIndex(narr, @__rtIndex(candIdxs, @ui));
+                                callMtUnlockContFn(unlockContFn, @nd.addr, @nd.desc_id);
+                                ui <- @ui - 1
+                            }
+                        }
+                    };
+                    c_free(Some(candRaw))
+                },
+                None -> (),
+            };
+            c_free(Some(qRaw))
+        };
+
+        match @tbl.nodes { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
+        match @tbl.buckets { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
+        match @tbl.edges { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
+
+        // Step F: Drop detached payloads & temporary pins, and free dead cyclic shells OUTSIDE all locks.
+        let dn = @dropWs.len;
+        let di2 = cell 0;
+        while (@di2 < dn) {
+            rt_rc_drop_mt_slow(@__rtIndex(@dropWs.items, @di2));
+            di2 <- @di2 + 1
+        };
+        rcWorkFree(dropWs);
+
+        let pn = @pinWs.len;
+        let pi2 = cell 0;
+        while (@pi2 < pn) {
+            let p = @__rtIndex(@pinWs.items, @pi2);
+            if (rcIsValidHeapPtr(p)) rt_rc_drop_mt_slow(p);
+            pi2 <- @pi2 + 1
+        };
+        rcWorkFree(pinWs);
+
+        let fn = @deadWs.len;
+        let fi2 = cell 0;
+        while (@fi2 < fn) {
+            let p = @__rtIndex(@deadWs.items, @fi2);
+            if (rcIsValidHeapPtr(p)) rt_rc_free_raw(p);
+            fi2 <- @fi2 + 1
+        };
+        rcWorkFree(deadWs);
+        @broken
+    }
+
+pub extern "rc_mt_collect_with_hooks" def rt_rc_mt_collect_with_hooks(
+    seedContsFn: Ptr,
+    scanContFn: Ptr,
+    lockContFn: Ptr,
+    unlockContFn: Ptr,
+    validateContFn: Ptr,
+    clearContFn: Ptr
+): Int =
+    rcCollectMtGraphImpl(true, seedContsFn, scanContFn, lockContFn, unlockContFn, validateContFn, clearContFn)
+
+def rcCollectMtCellCyclesStandalone(): Int = {
+    let z = __rtIntToPtr(0);
+    rcCollectMtGraphImpl(false, z, z, z, z, z, z)
+}
+
+pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
+    rcEnsureRuntimeHooks();
+    let stReclaimed = match @tlsRcThreadState() {
+        Some(t) -> rcCollectCyclesLocal(t, true),
+        None -> 0,
+    };
+    let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
+    let mtReclaimed =
+        if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
+        else rcCollectMtCellCyclesStandalone();
+    let extraSt =
+        if (mtReclaimed > 0) {
+            match @tlsRcThreadState() {
+                Some(t) -> {
+                    let _ = rcDropDrainAll(t);
+                    rcCollectCyclesLocal(t, true)
+                },
+                None -> 0,
+            }
+        } else 0;
+    if (mtReclaimed > 0) {
+        let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), mtReclaimed, rcOrdRelaxed());
+        ()
+    };
+    stReclaimed + mtReclaimed + extraSt
+}
+
+pub extern "rc_set_cycle_budget" def rt_rc_set_cycle_budget(budget: Int): Void = {
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcCycleBudget(), rcCycleBudgetClamp(budget), rcOrdRelaxed())
+}
+
+pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
+    rcGetCycleBudget()
+
+pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int): Void = {
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcCycleThreshold(), rcCycleThresholdClamp(threshold), rcOrdRelaxed())
+}
+
+pub extern "rc_cycle_threshold" def rt_rc_cycle_threshold(): Int =
+    rcGetCycleThreshold()
+
+pub extern "rc_purple_count" def rt_rc_purple_count(): Int =
+    match @tlsRcThreadState() {
+        None -> 0,
+        Some(t) -> @t.purple_len,
+    }
+
+pub extern "rc_cycles_collected_count" def rt_rc_cycles_collected_count(): Int =
+    __rtAtomicLoad(gRcCyclesCollectedCount(), rcOrdRelaxed())

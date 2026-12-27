@@ -92,26 +92,30 @@ pub def readFile(path: String): Result String String = match c_fopen(path, "rb")
             Ok("")
         } else if (sz > 0) {
             // Fast path: regular file — single-shot read + single bulk copy
-            let raw = ptrAllocBytes(sz + 1);
-            let got = c_fread(raw, 1, sz, fp);
-            let hadErr = c_ferror(fp) != 0i32;
-            let _ = c_fclose(fp);
-            if (hadErr) Err(strConcat("failed to read file: ", path))
-            else Ok(ptrSliceToString(raw, if (got < 0) 0 else got))
+            let rawFp = foreignPtrAlloc(sz + 1);
+            withForeignPtr(rawFp, sp -> {
+                let got = c_fread_scoped(sp, 1, sz, fp);
+                let hadErr = c_ferror(fp) != 0i32;
+                let _ = c_fclose(fp);
+                if (hadErr) Err(strConcat("failed to read file: ", path))
+                else Ok(ptrSliceToString(sp, if (got < 0) 0 else got))
+            })
         } else {
             // Fallback for pipes / non-regular files: 64 KiB chunked bulk-memcpy reads
             let chunkCap = 65536;
-            let chunk = ptrAllocBytes(chunkCap);
+            let chunkFp = foreignPtrAlloc(chunkCap);
             let out = bytesNew();
-            let reading = cell true;
-            while (@reading) {
-                let got = c_fread(chunk, 1, chunkCap, fp);
-                if (got <= 0) {
-                    reading <- false
-                } else {
-                    bytesPushPtr(out, chunk, got)
+            withForeignPtr(chunkFp, sp -> {
+                let reading = cell true;
+                while (@reading) {
+                    let got = c_fread_scoped(sp, 1, chunkCap, fp);
+                    if (got <= 0) {
+                        reading <- false
+                    } else {
+                        bytesPushPtr(out, sp, got)
+                    }
                 }
-            };
+            });
             let hadErr = c_ferror(fp) != 0i32;
             let _ = c_fclose(fp);
             if (hadErr) Err(strConcat("failed to read file: ", path))
@@ -304,14 +308,14 @@ pub def fileSize(path: String): Option Int = {
 /// Cannot escape `withMmap` or be stored in `Cell` / `MutArray` / `GCHandle`, and carries no close
 /// capability so callbacks cannot prematurely unmap it.
 pub opaque data Mmap {
-    ptr: Ptr,
+    ptr: Option Ptr,
     len: Int,
 }
 
 /// Deprecated owned memory-mapped handle returned by `mmapOpen`; prefer `withMmap`.
 /// Never exposes a raw pointer so closing invalidates every subsequent operation cleanly.
 pub opaque data MmapOwner {
-    ptr: Ptr,
+    ptr: Option Ptr,
     len: Int,
     closed: Cell Bool,
 }
@@ -332,8 +336,8 @@ def mmapOpenAtomic(path: String): Result (Option Ptr, Int) String = {
 /// Deprecated: use `withMmap` for lexically scoped, use-after-unmap-safe memory mapping.
 pub def mmapOpen(path: String): Result MmapOwner String = match mmapOpenAtomic(path) {
     Err(e) -> Err(e),
-    Ok((None, _)) -> Ok(MmapOwner { ptr: ptrAllocBytes(1), len: 0, closed: cell false }),
-    Ok((Some(p), sz)) -> Ok(MmapOwner { ptr: p, len: sz, closed: cell false }),
+    Ok((None, _)) -> Ok(MmapOwner { ptr: None, len: 0, closed: cell false }),
+    Ok((Some(p), sz)) -> Ok(MmapOwner { ptr: Some(p), len: sz, closed: cell false }),
 }
 
 /// Deprecated: return the byte length of an open `MmapOwner` (panics if already closed).
@@ -345,7 +349,10 @@ pub def mmapOwnerLen(h: MmapOwner): Int =
 pub def mmapOwnerByteAt(h: MmapOwner, idx: Int): Int =
     if (@(h.closed)) panic("MmapOwner already closed")
     else if (idx < 0 || idx >= h.len) panic("Mmap index out of bounds")
-    else ptrByteAt(h.ptr, idx)
+    else match h.ptr {
+        None -> panic("Mmap index out of bounds"),
+        Some(p) -> ptrByteAt(p, idx),
+    }
 
 /// Return the mapped byte length of `m` in O(1).
 pub verified def mmapLen(m: local Mmap): Int = m.len
@@ -354,8 +361,9 @@ pub verified def mmapLen(m: local Mmap): Int = m.len
 pub def mmapByteAt(m: local Mmap, idx: Int): Int =
     if (idx < 0 || idx >= m.len) {
         panic("Mmap index out of bounds")
-    } else {
-        ptrByteAt(m.ptr, idx)
+    } else match m.ptr {
+        None -> panic("Mmap index out of bounds"),
+        Some(p) -> ptrByteAt(p, idx),
     }
 
 /// Copy `count` bytes from `m[off .. off + count)` into a freshly allocated `Bytes` buffer.
@@ -365,7 +373,10 @@ pub def mmapReadBytes(m: local Mmap, off: Int, count: Int): Bytes =
     } else {
         let out = bytesZeroed(count);
         if (count > 0) {
-            bytesWithPtr(out, (dp, _) -> ptrCopyBytes(dp, 0, m.ptr, off, count))
+            match m.ptr {
+                None -> (),
+                Some(p) -> bytesWithPtr(out, (dp, _) -> ptrCopyBytes(dp, 0, p, off, count)),
+            }
         };
         out
     }
@@ -384,8 +395,13 @@ pub def mmapClose(h: MmapOwner): Void =
     } else {
         h.closed <- true;
         if (h.len > 0) {
-            let _ = c_mmap_close(h.ptr, h.len);
-            ()
+            match h.ptr {
+                None -> (),
+                Some(p) -> {
+                    let _ = c_mmap_close(p, h.len);
+                    ()
+                },
+            }
         } else ()
     }
 
@@ -397,11 +413,11 @@ pub def withMmap(path: String, f: (local Mmap) ->[local] a / e): Result a String
     match mmapOpenAtomic(path) {
         Err(err) -> Err(err),
         Ok((None, _)) -> {
-            let m = Mmap { ptr: ptrAllocBytes(1), len: 0 };
+            let m = Mmap { ptr: None, len: 0 };
             Ok(f(m))
         },
         Ok((Some(p), sz)) -> {
-            let m = Mmap { ptr: p, len: sz };
+            let m = Mmap { ptr: Some(p), len: sz };
             defer {
                 let _ = c_mmap_close(p, sz);
                 ()

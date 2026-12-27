@@ -1,0 +1,348 @@
+// Top-Level Core Perceus RC Pass (`core.rc`)
+//
+// Runs strictly AFTER monomorphization, effect lowering, Core optimizations, escape
+// analysis, tailrec, unique containers, noscan ScopeRegion, final DCE, and `--dump-core`,
+// and strictly BEFORE native LLVM codegen (zero impact on `sidra verify`, `--dump-core`,
+// `--target wasm-gc`, or `--target js`).
+
+use std.control.{forEach, any, all}
+use std.option.{Option, Some, None}
+use std.list.{listMap, listRev, listAppend}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapEntries, mapKeys}
+use std.vec.{vecToList}
+use builtins.{isFreestandingMode}
+use ast.{sortUniqueStrings}
+use core.ir.{CoreProgram, FunDef, GlobalValDef}
+use core.escape.inline_cell.{InlineCellPlan, emptyInlineCellPlan}
+use core.rc.kernel.{rcIncGlobalFlagsSound, rcIncDirtyWriteSummarySound, rcIncPinnedParamSound}
+use core.rc.normalize.{normalizeDirectLocalArgsInProg}
+use core.rc.classify.{RcClassifyCtx, buildRcClassifyCtx, buildRcClassifyCtxWithOverrides, rcGlobalIsNonSend}
+use core.rc.borrow.{RcBorrowTable, inferRcBorrowsWithMode, inferRcBorrowsIncremental}
+use core.rc.perceus.{perceusTransformFn, perceusTransformGlobal}
+use core.rc.reuse.{computeReuseMutatedParams, computeRcHeaderMutatedParams}
+
+pub use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, BorrowMode, BmNone, BmBorrowed, BmOwned}
+pub use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKind, rcTypeMode}
+
+pub data RcCodegenMeta {
+    rcmSkipClsFvs: Map String Bool,
+    rcmOwnedParamFns: Map String Bool,
+    rcmReuseMutatedParams: Map String Bool,
+    rcmHeaderMutatedParams: Map String Bool,
+    rcmProgramHasConc: Bool,
+    rcmCanUsePureStOnly: Bool,
+    rcmNonSendGlobals: Map String Bool,
+}
+
+pub def emptyRcCodegenMeta(): RcCodegenMeta = RcCodegenMeta {
+    rcmSkipClsFvs: mapNew(),
+    rcmOwnedParamFns: mapNew(),
+    rcmReuseMutatedParams: mapNew(),
+    rcmHeaderMutatedParams: mapNew(),
+    rcmProgramHasConc: false,
+    rcmCanUsePureStOnly: false,
+    rcmNonSendGlobals: mapNew(),
+}
+
+def collectNonSendGlobals(clsCtx: RcClassifyCtx, prog: CoreProgram): Map String Bool = {
+    let m: Map String Bool = mapNew();
+    forEach(prog.coreGlobals, (g: GlobalValDef) ->
+        if (rcGlobalIsNonSend(clsCtx, g.gvTy)) mapInsert(m, g.gvName, true)
+    );
+    m
+}
+
+def collectOwnedParamFns(prog: CoreProgram, borrows: RcBorrowTable): Map String Bool = {
+    let ownedFns: Map String Bool = mapWithCapacity(64);
+    forEach(vecToList(mapEntries(prog.coreFns)), ((fnm, _)) -> {
+        let modes = mapGet(borrows.rbtFnParamModes, fnm) ?? Nil;
+        if (any(modes, m -> m == BmOwned)) {
+            mapInsert(ownedFns, fnm, true)
+        }
+    });
+    ownedFns
+}
+
+pub def runCoreRcPassWithOpts(prog0: CoreProgram, enableInlineCells: Bool, devAllOwned: Bool): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
+    if (isFreestandingMode()) (prog0, emptyInlineCellPlan(), emptyRcCodegenMeta())
+    else {
+        let prog = normalizeDirectLocalArgsInProg(prog0);
+        let clsCtx = buildRcClassifyCtx(prog, enableInlineCells);
+        let borrows = inferRcBorrowsWithMode(clsCtx, devAllOwned);
+        let skipRcClsFvs: Map String Bool = mapNew();
+        let ownedParamFns = collectOwnedParamFns(prog, borrows);
+        let newFns: Map String FunDef = mapWithCapacity(256);
+        forEach(prog.coreFnNames, fnm ->
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
+                mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+            )
+        );
+        let newGlobals = listMap(prog.coreGlobals, (g: GlobalValDef) ->
+            perceusTransformGlobal(clsCtx, borrows, g, skipRcClsFvs)
+        );
+        let outProg = CoreProgram {
+            coreFns: newFns,
+            coreFnNames: prog.coreFnNames,
+            coreGlobals: newGlobals,
+            coreExterns: prog.coreExterns,
+            coreExternNames: prog.coreExternNames,
+            coreCExports: prog.coreCExports,
+            coreCtors: prog.coreCtors,
+            coreAdtReg: prog.coreAdtReg,
+            coreAdtNames: prog.coreAdtNames,
+            coreAdtInvs: prog.coreAdtInvs,
+            corePubFns: prog.corePubFns,
+            coreFnModOwner: prog.coreFnModOwner,
+            coreFnModifies: prog.coreFnModifies,
+            coreEscape: prog.coreEscape,
+            coreVerifiedFns: prog.coreVerifiedFns,
+            coreOrigFnNames: prog.coreOrigFnNames,
+            coreLiftedFns: prog.coreLiftedFns,
+            coreMonoClsOwner: prog.coreMonoClsOwner,
+            coreUnseededPolyFns: prog.coreUnseededPolyFns,
+            coreAliasTys: prog.coreAliasTys,
+            coreCtfeFolded: prog.coreCtfeFolded,
+            corePrunedGlobDeps: prog.corePrunedGlobDeps,
+        };
+        let nonSendGlobals = collectNonSendGlobals(clsCtx, prog);
+        let reuseMutatedParams = computeReuseMutatedParams(newFns, borrows.rbtFnParamModes, false);
+        let headerMutatedParams = computeRcHeaderMutatedParams(newFns, prog.coreExterns, borrows.rbtFnParamModes, false);
+        let pureStOnly = !clsCtx.rccProgramHasConc && !clsCtx.rccProgramHasGcPin && !clsCtx.rccProgramHasL3Eff;
+        (outProg, clsCtx.rccInlinePlan, RcCodegenMeta {
+            rcmSkipClsFvs: skipRcClsFvs,
+            rcmOwnedParamFns: ownedParamFns,
+            rcmReuseMutatedParams: reuseMutatedParams,
+            rcmHeaderMutatedParams: headerMutatedParams,
+            rcmProgramHasConc: clsCtx.rccProgramHasConc,
+            rcmCanUsePureStOnly: pureStOnly,
+            rcmNonSendGlobals: nonSendGlobals,
+        })
+    }
+
+pub def runCoreRcPassWithInlineCells(prog: CoreProgram, enableInlineCells: Bool): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
+    runCoreRcPassWithOpts(prog, enableInlineCells, false)
+
+pub data DevIncRcSummary {
+    dirHasConc: Bool,
+    dirHasGcPin: Bool,
+    dirHasL3Eff: Bool,
+    dirFnWritesRcCell: List String,
+    dirClosureEntries: List String,
+    dirFnPinnedParams: List (String, List Int),
+}
+
+def extractPinnedParamList(pinMap: Map String (List Bool)): List (String, List Int) = {
+    let keys = sortUniqueStrings(vecToList(mapKeys(pinMap)));
+    let outRev: Cell (List (String, List Int)) = cell Nil;
+    forEach(keys, fnm -> forEach(mapGet(pinMap, fnm), (flags: List Bool) -> {
+        let idxsRev: Cell (List Int) = cell Nil;
+        let i = cell 0;
+        forEach(flags, (fl: Bool) -> {
+            let k = @i;
+            if (fl) idxsRev <- Cons(k, @idxsRev);
+            i <- k + 1
+        });
+        match @idxsRev {
+            Cons(_, _) -> outRev <- Cons((fnm, listRev(@idxsRev)), @outRev),
+            Nil -> (),
+        }
+    }));
+    listRev(@outRev)
+}
+
+pub def extractDevIncRcSummary(prog0: CoreProgram): DevIncRcSummary =
+    if (isFreestandingMode())
+        DevIncRcSummary {
+            dirHasConc: false, dirHasGcPin: false, dirHasL3Eff: false,
+            dirFnWritesRcCell: Nil, dirClosureEntries: Nil, dirFnPinnedParams: Nil,
+        }
+    else {
+        let prog = normalizeDirectLocalArgsInProg(prog0);
+        let clsCtx = buildRcClassifyCtx(prog, false);
+        let borrows = inferRcBorrowsWithMode(clsCtx, true);
+        DevIncRcSummary {
+            dirHasConc: clsCtx.rccProgramHasConc,
+            dirHasGcPin: clsCtx.rccProgramHasGcPin,
+            dirHasL3Eff: clsCtx.rccProgramHasL3Eff,
+            dirFnWritesRcCell: sortUniqueStrings(vecToList(mapKeys(borrows.rbtFnWritesRcCell))),
+            dirClosureEntries: sortUniqueStrings(vecToList(mapKeys(borrows.rbtClosureEntries))),
+            dirFnPinnedParams: extractPinnedParamList(borrows.rbtFnPinnedBorrowed),
+        }
+    }
+
+// Incremental `--dev` single-dirty-bucket RC transform: clean functions in `prog`
+// already carry exact Perceus RC from the full `--dev` (`devAllOwned = true`) build;
+// transform ONLY `dirtyNames` under identical global RC flags, closure-entry conventions,
+// cross-bucket per-param borrow/local-pin masks, and transitive `fnWritesRcCell` summaries
+// (`DevIncRcSummary`). Returns `None` to trigger a full rebuild if dirty edits expand
+// global flags, introduce new cross-bucket closure entries, newly pin a clean callee's
+// parameter, or make a previously pure dirty function write RC cells.
+pub def runCoreRcPassOnDirtyFns(
+    prog0: CoreProgram,
+    dirtyNames: List String,
+    cachedSumOpt: Option DevIncRcSummary,
+    cachedFnNames: List String
+): Option (CoreProgram, RcCodegenMeta, DevIncRcSummary) =
+    if (isFreestandingMode()) {
+        let sumOut = match cachedSumOpt {
+            Some(cs) -> cs,
+            None -> DevIncRcSummary {
+                dirHasConc: false, dirHasGcPin: false, dirHasL3Eff: false,
+                dirFnWritesRcCell: Nil, dirClosureEntries: Nil, dirFnPinnedParams: Nil,
+            },
+        };
+        Some((prog0, emptyRcCodegenMeta(), sumOut))
+    } else {
+        let prog = normalizeDirectLocalArgsInProg(prog0);
+        let dirtySet: Map String Bool = mapNew();
+        forEach(dirtyNames, fnm -> mapInsert(dirtySet, fnm, true));
+        let cachedFnSet: Map String Bool = mapWithCapacity(256);
+        forEach(cachedFnNames, fnm -> mapInsert(cachedFnSet, fnm, true));
+        let dirtyRawCls = buildRcClassifyCtx(prog, false);
+        let (flagsOk, clsCtx, cachedWritesOpt, cachedClsOpt, cachedPinnedOpt) = match cachedSumOpt {
+            None -> (true, dirtyRawCls, None, None, None),
+            Some(cs) -> {
+                let ok = rcIncGlobalFlagsSound(
+                    cs.dirHasConc, dirtyRawCls.rccProgramHasConc,
+                    cs.dirHasGcPin, dirtyRawCls.rccProgramHasGcPin,
+                    cs.dirHasL3Eff, dirtyRawCls.rccProgramHasL3Eff
+                );
+                let cw: Map String Bool = mapWithCapacity(64);
+                forEach(cs.dirFnWritesRcCell, fnm -> mapInsert(cw, fnm, true));
+                let cc: Map String Bool = mapWithCapacity(64);
+                forEach(cs.dirClosureEntries, fnm -> mapInsert(cc, fnm, true));
+                let cp: Map String (Map Int Bool) = mapWithCapacity(64);
+                forEach(cs.dirFnPinnedParams, ((fnm, idxs)) -> {
+                    let pm: Map Int Bool = mapNew();
+                    forEach(idxs, idx -> mapInsert(pm, idx, true));
+                    mapInsert(cp, fnm, pm)
+                });
+                let mergedCls = buildRcClassifyCtxWithOverrides(prog, false, cs.dirHasConc, cs.dirHasGcPin, cs.dirHasL3Eff);
+                (ok, mergedCls, Some(cw), Some(cc), Some(cp))
+            },
+        };
+        if (!flagsOk) None
+        else {
+            let borrows = inferRcBorrowsIncremental(clsCtx, true, cachedWritesOpt, cachedClsOpt, cachedPinnedOpt);
+            let writeSummaryOk = match cachedWritesOpt {
+                None -> true,
+                Some(cw) -> all(dirtyNames, fnm ->
+                    rcIncDirtyWriteSummarySound(mapContains(cw, fnm), mapContains(borrows.rbtFnWritesRcCell, fnm))
+                ),
+            };
+            let clsEntryOk = match cachedClsOpt {
+                None -> true,
+                Some(cc) -> all(vecToList(mapKeys(borrows.rbtClosureEntries)), fnm ->
+                    !mapContains(cachedFnSet, fnm) || mapContains(cc, fnm)
+                ),
+            };
+            let pinnedParamsOk = match cachedPinnedOpt {
+                None -> true,
+                Some(cp) -> all(vecToList(mapEntries(borrows.rbtFnPinnedBorrowed)), ((fnm, flags)) -> {
+                    let existed = mapContains(cachedFnSet, fnm);
+                    let cachedPmOpt = mapGet(cp, fnm);
+                    let okFn = cell true;
+                    let idx = cell 0;
+                    forEach(flags, (nowPin: Bool) -> {
+                        let k = @idx;
+                        let wasPin = match cachedPmOpt {
+                            Some(pm) -> mapContains(pm, k),
+                            None -> false,
+                        };
+                        if (!rcIncPinnedParamSound(wasPin, nowPin, existed)) {
+                            okFn <- false
+                        };
+                        idx <- k + 1
+                    });
+                    @okFn
+                }),
+            };
+            if (!writeSummaryOk || !clsEntryOk || !pinnedParamsOk) None
+            else {
+                let skipRcClsFvs: Map String Bool = mapNew();
+                let ownedParamFns = collectOwnedParamFns(prog, borrows);
+                let newFns: Map String FunDef = mapWithCapacity(256);
+                // Preserve ALL entries in `prog.coreFns` (including clean cross-bucket stubs not in `coreFnNames`),
+                // transforming ONLY `dirtySet` functions under `devAllOwned = true`.
+                forEach(vecToList(mapEntries(prog.coreFns)), ((fnm, fd)) ->
+                    if (mapContains(dirtySet, fnm)) {
+                        mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+                    } else {
+                        mapInsert(newFns, fnm, fd)
+                    }
+                );
+                let outProg = CoreProgram {
+                    coreFns: newFns,
+                    coreFnNames: prog.coreFnNames,
+                    coreGlobals: prog.coreGlobals,
+                    coreExterns: prog.coreExterns,
+                    coreExternNames: prog.coreExternNames,
+                    coreCExports: prog.coreCExports,
+                    coreCtors: prog.coreCtors,
+                    coreAdtReg: prog.coreAdtReg,
+                    coreAdtNames: prog.coreAdtNames,
+                    coreAdtInvs: prog.coreAdtInvs,
+                    corePubFns: prog.corePubFns,
+                    coreFnModOwner: prog.coreFnModOwner,
+                    coreFnModifies: prog.coreFnModifies,
+                    coreEscape: prog.coreEscape,
+                    coreVerifiedFns: prog.coreVerifiedFns,
+                    coreOrigFnNames: prog.coreOrigFnNames,
+                    coreLiftedFns: prog.coreLiftedFns,
+                    coreMonoClsOwner: prog.coreMonoClsOwner,
+                    coreUnseededPolyFns: prog.coreUnseededPolyFns,
+                    coreAliasTys: prog.coreAliasTys,
+                    coreCtfeFolded: prog.coreCtfeFolded,
+                    corePrunedGlobDeps: prog.corePrunedGlobDeps,
+                };
+                // Merge newly inferred dirty-bucket RC metadata into the persisted `DevIncRcSummary`
+                // so subsequent incremental builds observe brand-new dirty helpers' writes/closures/pins.
+                let mergedWrites = match cachedSumOpt {
+                    Some(cs) -> sortUniqueStrings(listAppend(cs.dirFnWritesRcCell, vecToList(mapKeys(borrows.rbtFnWritesRcCell)))),
+                    None -> sortUniqueStrings(vecToList(mapKeys(borrows.rbtFnWritesRcCell))),
+                };
+                let mergedCls = match cachedSumOpt {
+                    Some(cs) -> sortUniqueStrings(listAppend(cs.dirClosureEntries, vecToList(mapKeys(borrows.rbtClosureEntries)))),
+                    None -> sortUniqueStrings(vecToList(mapKeys(borrows.rbtClosureEntries))),
+                };
+                let mergedPinMap: Map String (List Int) = mapWithCapacity(64);
+                forEach(cachedSumOpt, (cs: DevIncRcSummary) ->
+                    forEach(cs.dirFnPinnedParams, ((fnm, idxs)) -> mapInsert(mergedPinMap, fnm, idxs))
+                );
+                forEach(extractPinnedParamList(borrows.rbtFnPinnedBorrowed), ((fnm, idxs)) ->
+                    mapInsert(mergedPinMap, fnm, idxs)
+                );
+                let mergedPinKeys = sortUniqueStrings(vecToList(mapKeys(mergedPinMap)));
+                let mergedPinsRev: Cell (List (String, List Int)) = cell Nil;
+                forEach(mergedPinKeys, fnm -> forEach(mapGet(mergedPinMap, fnm), idxs ->
+                    mergedPinsRev <- Cons((fnm, idxs), @mergedPinsRev)
+                ));
+                let updatedSummary = DevIncRcSummary {
+                    dirHasConc: clsCtx.rccProgramHasConc,
+                    dirHasGcPin: clsCtx.rccProgramHasGcPin,
+                    dirHasL3Eff: clsCtx.rccProgramHasL3Eff,
+                    dirFnWritesRcCell: mergedWrites,
+                    dirClosureEntries: mergedCls,
+                    dirFnPinnedParams: listRev(@mergedPinsRev),
+                };
+                let nonSendGlobals = collectNonSendGlobals(clsCtx, prog);
+                let reuseMutatedParams = computeReuseMutatedParams(newFns, borrows.rbtFnParamModes, true);
+                let headerMutatedParams = computeRcHeaderMutatedParams(newFns, prog.coreExterns, borrows.rbtFnParamModes, true);
+                let pureStOnly = !clsCtx.rccProgramHasConc && !clsCtx.rccProgramHasGcPin && !clsCtx.rccProgramHasL3Eff;
+                Some((outProg, RcCodegenMeta {
+                    rcmSkipClsFvs: skipRcClsFvs,
+                    rcmOwnedParamFns: ownedParamFns,
+                    rcmReuseMutatedParams: reuseMutatedParams,
+                    rcmHeaderMutatedParams: headerMutatedParams,
+                    rcmProgramHasConc: clsCtx.rccProgramHasConc,
+                    rcmCanUsePureStOnly: pureStOnly,
+                    rcmNonSendGlobals: nonSendGlobals,
+                }, updatedSummary))
+            }
+        }
+    }
+
+pub def runCoreRcPass(prog: CoreProgram): CoreProgram = {
+    let (p, _, _) = runCoreRcPassWithOpts(prog, true, false);
+    p
+}

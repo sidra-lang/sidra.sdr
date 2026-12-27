@@ -1,13 +1,13 @@
 // Tail-Recursion to Core Join Point (`joinrec $loop`) Lowering (`core.tailrec`)
 
-use std.control.{forEach, foldl, all}
+use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr}
 use ast.{
     Type, TyArr,
-    ScmMono, schemeBody, listContainsStr,
+    ScmMono, schemeBody, listContainsStr, patBoundNames,
     LitUnit,
     OpAnd, OpOr,
     VarDecl
@@ -16,12 +16,13 @@ use infer.{AdtInfo}
 use core.{
     KCtx, FunDef, ExternDef, CoreArm, JoinSpec, TaggedTerm,
     withFunBody,
-    TmLit, TmVar, TmBlock, TmApplyDir,
-    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch,
+    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyDir,
+    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch, TmTuple, TmMakeData,
     mkUnitTerm, kUnique,
     anyTermChildScoped, anyTailTermWith
 }
 use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall}
+use core.rc.kernel.{rcTailRecAllowsJoinLoop}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -69,6 +70,278 @@ def hasSelfTailCall(fnName: String, expectedArity: Int, t: TaggedTerm): Bool =
         TmApplyDir(vd, args) -> vd.vname == fnName && listLen(args) == expectedArity,
         _ -> false,
     })
+
+def withPatLocalBinds(
+    localBinds: Map String Bool,
+    patNames: List String,
+    isLocal: Bool,
+    body: Void -> Bool
+): Bool = {
+    let savedRev: Cell (List (String, Bool)) = cell Nil;
+    forEach(patNames, pn -> {
+        let had = mapContains(localBinds, pn);
+        savedRev <- Cons((pn, had), @savedRev);
+        if (isLocal) mapInsert(localBinds, pn, true)
+        else if (had) { let _ = mapRemove(localBinds, pn); () }
+    });
+    let res = body();
+    forEach(@savedRev, ((pn, had)) ->
+        if (had) mapInsert(localBinds, pn, true)
+        else { let _ = mapRemove(localBinds, pn); () }
+    );
+    res
+}
+
+// Returns `true` if `tm` evaluates to or contains a body-local stack allocation
+// (`$gs$localCellNew`, `$gs$localData`, local `TmMakeCls`, or a var/projection derived from one).
+def termCarriesLocalAlloc(tm: TaggedTerm, localBinds: Map String Bool): Bool = match tm.tnode {
+    TmApplyDir(vd, _) -> vd.vname == "$gs$localCellNew" || vd.vname == "$gs$localData",
+    TmVar(v) -> mapContains(localBinds, v),
+    TmMakeCls(vd, cls, cont) ->
+        withPatLocalBinds(localBinds, [vd.vname], cls.clsLocalAlloc, () ->
+            termCarriesLocalAlloc(cont, localBinds)
+        ),
+    TmLet(vd, val, body) -> {
+        let valLocal = termCarriesLocalAlloc(val, localBinds);
+        withPatLocalBinds(localBinds, [vd.vname], valLocal, () ->
+            termCarriesLocalAlloc(body, localBinds)
+        )
+    },
+    TmTuple(fs) -> any(fs, f -> termCarriesLocalAlloc(f, localBinds)),
+    TmMakeData(_, _, fs, _, _) -> any(fs, f -> termCarriesLocalAlloc(f, localBinds)),
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> termCarriesLocalAlloc(last, localBinds),
+        Nil -> false,
+    },
+    TmIf(_, th, el) -> termCarriesLocalAlloc(th, localBinds) || termCarriesLocalAlloc(el, localBinds),
+    TmMatch(scrut, arms) -> {
+        let scrutLocal = termCarriesLocalAlloc(scrut, localBinds);
+        any(arms, (a: CoreArm) ->
+            withPatLocalBinds(localBinds, patBoundNames(a.caPat, Nil), scrutLocal, () ->
+                termCarriesLocalAlloc(a.caBody, localBinds)
+            )
+        )
+    },
+    TmJoin(js, eb) ->
+        termCarriesLocalAlloc(eb, localBinds) || termCarriesLocalAlloc(js.jsBody, localBinds),
+    _ -> false,
+}
+
+def collectJoinLocalParamMarks(
+    jsName: String,
+    jsParams: List VarDecl,
+    sub: TaggedTerm,
+    localBinds: Map String Bool,
+    marked: Map String Bool
+): Void = match sub.tnode {
+    TmJump(lbl, args) if (lbl == jsName) -> {
+        let curA = cell args;
+        let curP = cell jsParams;
+        while (match @curA { Nil -> false, _ -> true }) {
+            match (@curA, @curP) {
+                (Cons(a, ra), Cons(p, rp)) -> {
+                    if (termCarriesLocalAlloc(a, localBinds)) mapInsert(marked, p.vname, true);
+                    curA <- ra;
+                    curP <- rp
+                },
+                _ -> curA <- Nil,
+            }
+        }
+    },
+    TmLet(vd, val, body) -> {
+        collectJoinLocalParamMarks(jsName, jsParams, val, localBinds, marked);
+        let valLocal = termCarriesLocalAlloc(val, localBinds);
+        let _ = withPatLocalBinds(localBinds, [vd.vname], valLocal, () -> {
+            collectJoinLocalParamMarks(jsName, jsParams, body, localBinds, marked);
+            false
+        });
+        ()
+    },
+    TmMakeCls(vd, cls, cont) -> {
+        let _ = withPatLocalBinds(localBinds, [vd.vname], cls.clsLocalAlloc, () -> {
+            collectJoinLocalParamMarks(jsName, jsParams, cont, localBinds, marked);
+            false
+        });
+        ()
+    },
+    TmMatch(scrut, arms) -> {
+        collectJoinLocalParamMarks(jsName, jsParams, scrut, localBinds, marked);
+        let scrutLocal = termCarriesLocalAlloc(scrut, localBinds);
+        forEach(arms, (a: CoreArm) -> {
+            let _ = withPatLocalBinds(localBinds, patBoundNames(a.caPat, Nil), scrutLocal, () -> {
+                collectJoinLocalParamMarks(jsName, jsParams, a.caBody, localBinds, marked);
+                false
+            });
+            ()
+        })
+    },
+    TmIf(c, th, el) -> {
+        collectJoinLocalParamMarks(jsName, jsParams, c, localBinds, marked);
+        collectJoinLocalParamMarks(jsName, jsParams, th, localBinds, marked);
+        collectJoinLocalParamMarks(jsName, jsParams, el, localBinds, marked)
+    },
+    TmBlock(es) -> forEach(es, e -> collectJoinLocalParamMarks(jsName, jsParams, e, localBinds, marked)),
+    TmJoin(js2, eb) -> {
+        collectJoinLocalParamMarks(jsName, jsParams, eb, localBinds, marked);
+        if (js2.jsName != jsName) collectJoinLocalParamMarks(jsName, jsParams, js2.jsBody, localBinds, marked)
+    },
+    _ -> (),
+}
+
+def listNthBoolTr(xs: List Bool, idx: Int): Bool = {
+    let cur = cell xs;
+    let i = cell 0;
+    let res = cell false;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(b, r) ->
+                if (@i == idx) { res <- b; cur <- Nil }
+                else { cur <- r; i <- @i + 1 },
+            Nil -> (),
+        }
+    };
+    @res
+}
+
+// Returns `true` iff `tm` is purely derived from outer `local` parameters (`paramLocalBinds`)
+// or compile-time constants (no fresh heap allocation or non-local value that would mix
+// stack-borrowed entry with heap-owned back-edge on the same `TmJoin` phi).
+def termPurelyFromLocalParams(tm: TaggedTerm, paramLocalBinds: Map String Bool): Bool = match tm.tnode {
+    TmVar(v) -> mapContains(paramLocalBinds, v),
+    TmLit(_) -> true,
+    TmMakeData(_, _, Nil, _, _) -> true,
+    TmBlock(es) -> match listRev(es) {
+        Cons(last, _) -> termPurelyFromLocalParams(last, paramLocalBinds),
+        Nil -> true,
+    },
+    TmLet(vd, val, body) -> {
+        let valOk = termPurelyFromLocalParams(val, paramLocalBinds);
+        withPatLocalBinds(paramLocalBinds, [vd.vname], valOk, () ->
+            termPurelyFromLocalParams(body, paramLocalBinds)
+        )
+    },
+    TmIf(_, th, el) -> termPurelyFromLocalParams(th, paramLocalBinds) && termPurelyFromLocalParams(el, paramLocalBinds),
+    TmMatch(scrut, arms) -> {
+        let scrutOk = termPurelyFromLocalParams(scrut, paramLocalBinds);
+        all(arms, (a: CoreArm) ->
+            withPatLocalBinds(paramLocalBinds, patBoundNames(a.caPat, Nil), scrutOk, () ->
+                termPurelyFromLocalParams(a.caBody, paramLocalBinds)
+            )
+        )
+    },
+    _ -> false,
+}
+
+def tailCallBackEdgePassesLocalAllocRec(
+    fnName: String,
+    expectedArity: Int,
+    localParamMask: List Bool,
+    t: TaggedTerm,
+    localBinds: Map String Bool,
+    paramLocalBinds: Map String Bool
+): Bool = match t.tnode {
+    TmLet(vd, val, body) -> {
+        let valLocal = termCarriesLocalAlloc(val, localBinds);
+        let valFromParam = !valLocal && termPurelyFromLocalParams(val, paramLocalBinds);
+        withPatLocalBinds(localBinds, [vd.vname], valLocal, () ->
+            withPatLocalBinds(paramLocalBinds, [vd.vname], valFromParam, () ->
+                tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, body, localBinds, paramLocalBinds)
+            )
+        )
+    },
+    TmMakeCls(vd, cls, cont) ->
+        withPatLocalBinds(localBinds, [vd.vname], cls.clsLocalAlloc, () ->
+            withPatLocalBinds(paramLocalBinds, [vd.vname], false, () ->
+                tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, cont, localBinds, paramLocalBinds)
+            )
+        ),
+    TmIf(_, th, el) ->
+        tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, th, localBinds, paramLocalBinds)
+        || tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, el, localBinds, paramLocalBinds),
+    TmBin(OpAnd, _, r) -> tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, r, localBinds, paramLocalBinds),
+    TmBin(OpOr, _, r) -> tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, r, localBinds, paramLocalBinds),
+    TmMatch(scrut, arms) -> {
+        let scrutLocal = termCarriesLocalAlloc(scrut, localBinds);
+        let scrutFromParam = !scrutLocal && termPurelyFromLocalParams(scrut, paramLocalBinds);
+        any(arms, (a: CoreArm) -> {
+            let pns = patBoundNames(a.caPat, Nil);
+            withPatLocalBinds(localBinds, pns, scrutLocal, () ->
+                withPatLocalBinds(paramLocalBinds, pns, scrutFromParam, () ->
+                    tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, a.caBody, localBinds, paramLocalBinds)
+                )
+            )
+        })
+    },
+    TmJoin(js, eb) ->
+        if (tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, eb, localBinds, paramLocalBinds)) true
+        else {
+            let marked: Map String Bool = mapNew();
+            collectJoinLocalParamMarks(js.jsName, js.jsParams, eb, localBinds, marked);
+            let savedRev: Cell (List (String, Bool)) = cell Nil;
+            let savedParamRev: Cell (List (String, Bool)) = cell Nil;
+            forEach(js.jsParams, (p: VarDecl) -> {
+                let had = mapContains(localBinds, p.vname);
+                savedRev <- Cons((p.vname, had), @savedRev);
+                if (mapContains(marked, p.vname)) mapInsert(localBinds, p.vname, true)
+                else if (had) { let _ = mapRemove(localBinds, p.vname); () };
+                let hadP = mapContains(paramLocalBinds, p.vname);
+                savedParamRev <- Cons((p.vname, hadP), @savedParamRev);
+                if (hadP) { let _ = mapRemove(paramLocalBinds, p.vname); () }
+            });
+            let res = tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, js.jsBody, localBinds, paramLocalBinds);
+            forEach(@savedParamRev, ((pn, had)) ->
+                if (had) mapInsert(paramLocalBinds, pn, true)
+                else { let _ = mapRemove(paramLocalBinds, pn); () }
+            );
+            forEach(@savedRev, ((pn, had)) ->
+                if (had) mapInsert(localBinds, pn, true)
+                else { let _ = mapRemove(localBinds, pn); () }
+            );
+            res
+        },
+    TmBlock(stmts) -> match listRev(stmts) {
+        Cons(last, _) -> tailCallBackEdgePassesLocalAllocRec(fnName, expectedArity, localParamMask, last, localBinds, paramLocalBinds),
+        Nil -> false,
+    },
+    TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == expectedArity) -> {
+        let unsafe = cell false;
+        let cur = cell args;
+        let idx = cell 0;
+        while (!@unsafe && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(a, rest) -> {
+                    let k = @idx;
+                    if (termCarriesLocalAlloc(a, localBinds)) {
+                        unsafe <- true
+                    } else if (listNthBoolTr(localParamMask, k) && !termPurelyFromLocalParams(a, paramLocalBinds)) {
+                        unsafe <- true
+                    };
+                    cur <- rest;
+                    idx <- k + 1
+                },
+                Nil -> (),
+            }
+        };
+        @unsafe
+    },
+    _ -> false,
+}
+
+def tailCallBackEdgePassesLocalAlloc(
+    fnName: String,
+    params: List VarDecl,
+    localParamMask: List Bool,
+    body: TaggedTerm
+): Bool = {
+    let paramLocalBinds: Map String Bool = mapNew();
+    let idx = cell 0;
+    forEach(params, (p: VarDecl) -> {
+        let k = @idx;
+        if (listNthBoolTr(localParamMask, k)) mapInsert(paramLocalBinds, p.vname, true);
+        idx <- k + 1
+    });
+    tailCallBackEdgePassesLocalAllocRec(fnName, listLen(params), localParamMask, body, mapNew(), paramLocalBinds)
+}
 
 def isUncontractedTrmcCandidate(
     adtReg: Map String AdtInfo,
@@ -165,9 +438,17 @@ pub def tryLowerTailRecFn(
                 },
             };
             let paramCount = listLen(fd.fnParams);
+            let hasTail = hasSelfTailCall(fd.fnName, paramCount, coreValBody);
+            let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
+                Some(m) -> m,
+                None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
+                    Some(origNm) -> mapGet(ctx.kFnLocalParams, origNm) ?? Nil,
+                    None -> Nil,
+                },
+            };
+            let backPassesLocal = hasTail && tailCallBackEdgePassesLocalAlloc(fd.fnName, fd.fnParams, localParamMask, coreValBody);
             if (onlyWhenContracted && !hasContracts) None
-            else if (ensNeedsPerFrame) None
-            else if (!hasSelfTailCall(fd.fnName, paramCount, coreValBody)) None
+            else if (!rcTailRecAllowsJoinLoop(hasTail, ensNeedsPerFrame, backPassesLocal)) None
             else {
                 let sp = fd.fnSpan;
                 let retScm = ScmMono(retTy);

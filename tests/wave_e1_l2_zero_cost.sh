@@ -462,7 +462,7 @@ for name in ["directInlineLoop", "runFailInlineLoop", "directInlineDefer", "mixe
     fns = find_fns(r'@"?__sdr_fn_' + name + r'[^"\s(]*"?\(')
     assert len(fns) == 1, f"{name}: expected 1 collapsed def, got {len(fns)}: {[f.splitlines()[0] for f in fns]}"
     fn = fns[0]
-    assert "@__sdr_tlab_alloc" not in fn, f"{name}: kept heap allocation:\n{fn}"
+    assert "@rc_alloc" not in fn, f"{name}: kept heap allocation:\n{fn}"
     assert "alloca { ptr," not in fn, f"{name}: kept stack closure allocation:\n{fn}"
     ind_calls = re.findall(r'call [^\n]* %[\w.]+\(', fn)
     assert not ind_calls, f"{name}: kept indirect calls {ind_calls}:\n{fn}"
@@ -483,7 +483,7 @@ for fn in l2_specs:
     sig = fn.splitlines()[0]
     assert "{ ptr }" not in sig and "{ ptr, ptr }" not in sig, f"l2Layer2$effspec$ kept $EffRec$ struct param: {sig}"
     assert "@.poll()" not in fn, f"l2Layer2$effspec$ kept safepoint poll:\n{fn}"
-    assert "@__sdr_tlab_alloc" not in fn, f"l2Layer2$effspec$ kept heap allocation (abort thunk?):\n{fn}"
+    assert "@rc_alloc" not in fn, f"l2Layer2$effspec$ kept heap allocation (abort thunk?):\n{fn}"
     ind_calls = re.findall(r'call [^\n]* %[\w.]+\(', fn)
     assert not ind_calls, f"l2Layer2$effspec$ kept indirect calls {ind_calls}:\n{fn}"
 
@@ -492,7 +492,10 @@ cf_fns = find_fns(r'@"?__sdr_fn_crossFnFail"?\(')
 assert cf_fns, "missing crossFnFail"
 cf = cf_fns[0]
 assert not re.findall(r'call [^\n]* %[\w.]+\(', cf), f"crossFnFail kept indirect call:\n{cf}"
-assert "@__sdr_tlab_alloc_masked" not in cf, f"crossFnFail kept scanned/closure heap alloc:\n{cf}"
+# Allow only noscan scalar L2 abort-result Cell (`desc_id == 0`, hdrImm < 2^44); forbid any closure/scanned alloc
+for m_rc in re.finditer(r'@rc_alloc_small\(i64 \d+, i64 (\d+)\)', cf):
+    assert int(m_rc.group(1)) < (1 << 44), f"crossFnFail kept scanned/closure heap alloc:\n{cf}"
+assert "@rc_alloc(" not in cf, f"crossFnFail kept dynamic heap alloc:\n{cf}"
 
 # 4. Write-only dead-cell self-write elimination must leave zero null-pointer stores
 dcs_fns = find_fns(r'@"?__sdr_fn_testDeadCellNestedSelfWrite"?\(')
@@ -562,7 +565,7 @@ fns = re.findall(r'^(define [^\n]*@"?__sdr_fn_fiberL2Loop"?\([^\n]*\{(?:.*?)^\})
 assert len(fns) == 1, f"expected 1 collapsed fiberL2Loop def, got {len(fns)}"
 fn = fns[0]
 assert "@.poll()" not in fn, f"fiberL2Loop kept poll:\n{fn}"
-assert "@__sdr_tlab_alloc" not in fn, f"fiberL2Loop kept alloc:\n{fn}"
+assert "@rc_alloc" not in fn, f"fiberL2Loop kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]* %[\w.]+\(', fn), f"fiberL2Loop kept indirect call:\n{fn}"
 PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_fiber$EXE_EXT" "$TMP_DIR/e1_fiber.sdr"

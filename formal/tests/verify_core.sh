@@ -283,7 +283,7 @@ core = (root / "scoped.sdrcore").read_text()
 for expected in ('(scope-let array (stack 104) "fixed"',
                  '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
                  '(scope-let string (scratch 256) "slice"',
-                 '(scope-let aggregate-array free "pointers"',
+                 '(let "pointers"',
                  '(scope-let array (stack 104) "collisionStack"',
                  '(scope-let array free "collisionHeap"'):
     assert expected in core, expected
@@ -291,8 +291,8 @@ for label, original, forged in (
     ("capacity", '(scope-let array (stack 104) "fixed"', '(scope-let array (stack 8) "fixed"'),
     ("capture", '(let "message"', '(scope-let string (scratch 256) "message"'),
     ("cross_iteration", '(let "escaping"', '(scope-let array (stack 12) "escaping"'),
-    ("heap_pointer", '(scope-let aggregate-array free "pointers"', '(scope-let array (scratch 256) "pointers"'),
-    ("pointer_stack", '(scope-let aggregate-array free "pointers"', '(scope-let aggregate-array (stack 256) "pointers"'),
+    ("heap_pointer", '(let "pointers"', '(scope-let array (scratch 256) "pointers"'),
+    ("pointer_stack", '(let "pointers"', '(scope-let aggregate-array (stack 256) "pointers"'),
 ):
     assert original in core, original
     (root / f"scoped_{label}.sdrcore").write_text(core.replace(original, forged))
@@ -415,7 +415,8 @@ for caller, project in [('nestedCaller', 'nestedProject'), ('nestedRebindCaller'
     assert f'owned$0$0${project}' not in edges
 assert not re.search(r'\(container "\$gs\$[^"]*\$branchTouch"', edges)
 assert '(container "twin" (params) (groups (group "a" (owned "aa") (cell "an")) (group "b" (owned "ba") (cell "bn")))' in edges
-assert re.search(r'\(container "mixed".*\(group "p" \(owned "contents"\).*\(group "buf" \(owned ', edges)
+assert re.search(r'\(container "mixed".*\(group "p" \(owned "contents"\) \(cell "size"\)\)', edges)
+assert not re.search(r'\(container "mixed".*\(group "buf" \(owned ', edges)
 assert '(container "main" (params) (groups (group "current" (owned "contents") (cell "size")))' in edges
 assert re.search(r'\(fun "main" .*\(let "__glob\$globalPocket" \(let "contents"', edges)
 lifted = re.search(r'\(container "(make\.inner\.closure[^"]*)" .*\(owned ', edges)
@@ -480,38 +481,23 @@ import sys
 
 root = Path(sys.argv[1])
 core = (root / "pointer_arrays.sdrcore").read_text()
-assert '(scope-let aggregate-array free "slots"' in core
-assert '(container "$gs$owned$0$0$std.vec.vecPush_String" (params 0 0)' in core
-assert '(container "$gs$owned$0$0$std.vec.vecPush_Token" (params 0 0)' in core
-assert '(group "basket" (owned "contents") (cell "count"))' in core
-claimed = re.search(r'^    \(array-layout "[^"]+" pointer-array 48 \(slots 16 32\)\)$', core, re.M)
-assert claimed, "expected native aggregate layout"
-original = claimed.group()
-assert re.search(r'^    \(array-layout "[^"]+" noscan-array 8 \(slots\)\)$', core, re.M)
+# Pure Perceus RC manages aggregate pointer arrays via RC (`let "slots"`), while
+# still emitting verified container borrow/group certificates and noscan array layouts.
+assert '(let "slots"' in core
+assert '(container "$gs$borrow$0$std.vec.vecPush_String" (params 0)' in core
+assert '(container "$gs$borrow$0$std.vec.vecPush_Token" (params 0)' in core
+assert '(group "basket" (cell "contents") (cell "count"))' in core
+noscan = re.search(r'^    \(array-layout "\$gs\$scope\$arrayNewZeroed[^"]*" noscan-array 8 \(slots\)\)$', core, re.M)
+assert noscan, "expected native noscan array layout"
+original = noscan.group()
 for label, replacement in (
-    ("stride", original.replace("pointer-array 48", "pointer-array 56")),
-    ("missing_slot", original.replace("(slots 16 32)", "(slots 16)")),
-    ("offset", original.replace("(slots 16 32)", "(slots 16 24)")),
-    ("category", original.replace("pointer-array 48 (slots 16 32)", "noscan-array 48 (slots)")),
-    ("absent_d2", ""),
+    ("stride", original.replace("noscan-array 8", "noscan-array 16")),
+    ("forged_slot", original.replace("(slots)", "(slots 0)")),
+    ("category", original.replace("noscan-array 8 (slots)", "pointer-array 8 (slots 0)")),
+    ("absent_layout", ""),
 ):
     assert replacement != original
     (root / f"pointer_{label}.sdrcore").write_text(core.replace(original, replacement, 1))
-
-move = re.search(r'^    \(array-layout "\$gs\$scope\$arrayNewZeroed[^"]*" pointer-array 24 \(slots 8\)\)$', core, re.M)
-assert move, "expected native Vec Token replacement layout"
-(root / "pointer_absent_d3.sdrcore").write_text(core.replace(move.group(), "", 1))
-lines = core.splitlines()
-publish = '(cell-set (var "contents") (var "grown"))'
-for i, line in enumerate(lines):
-    if '(fun "$gs$owned$0$0$append"' in line:
-        assert publish in line
-        stale = '(block ' + publish + ' (apply-dir "$gs$scope$arrayLen" (var "before")) (lit-unit))'
-        lines[i] = line.replace(publish, stale, 1)
-        break
-else:
-    raise AssertionError("expected a pointer-array replacement")
-(root / "pointer_dangling.sdrcore").write_text("\n".join(lines) + "\n")
 
 lines = core.splitlines()
 for i, line in enumerate(lines):
@@ -523,7 +509,7 @@ else:
     raise AssertionError("expected an escaping array allocation")
 (root / "pointer_escape.sdrcore").write_text("\n".join(lines) + "\n")
 PYTHON
-for case in dangling escape stride missing_slot offset category absent_d2 absent_d3; do
+for case in escape stride forged_slot category absent_layout; do
     if "$CHECKER_BIN" "$TMP_DIR/pointer_$case.sdrcore" > "$TMP_DIR/pointer_$case.log" 2>&1; then
         echo "FAIL [pointer_$case]: forged pointer array certificate accepted" >&2
         exit 1
@@ -552,14 +538,20 @@ for name in ("N31", "N32", "N33", "N34"):
     layout = f'(array-layout "{allocator}" pointer-array 16 (slots 0 8))'
     assert layout in core, name
     if name == "N34":
-        forged = f'(array-layout "{allocator}" gc-array 0 (slots))'
-        (root / "warm33_bad_layout.sdrcore").write_text(core.replace(layout, forged, 1))
+        for case_name, forged in (
+            ("gc_fallback", f'(array-layout "{allocator}" gc-array 0 (slots))'),
+            ("bad_stride", f'(array-layout "{allocator}" pointer-array 24 (slots 0 8))'),
+            ("missing_slot", f'(array-layout "{allocator}" pointer-array 16 (slots 0))'),
+        ):
+            (root / f"warm33_{case_name}.sdrcore").write_text(core.replace(layout, forged, 1))
 PYTHON
-if "$CHECKER_BIN" "$TMP_DIR/warm33_bad_layout.sdrcore" > "$TMP_DIR/warm33_bad_layout.log" 2>&1; then
-    echo "FAIL [deep_pointer_array_layout]: forged GC fallback accepted" >&2
-    exit 1
-fi
-grep -q 'invalid scoped array layout' "$TMP_DIR/warm33_bad_layout.log"
+for case_name in gc_fallback bad_stride missing_slot; do
+    if "$CHECKER_BIN" "$TMP_DIR/warm33_${case_name}.sdrcore" > "$TMP_DIR/warm33_${case_name}.log" 2>&1; then
+        echo "FAIL [deep_pointer_array_layout_${case_name}]: forged layout accepted" >&2
+        exit 1
+    fi
+    grep -q 'invalid scoped array layout' "$TMP_DIR/warm33_${case_name}.log"
+done
 echo "PASS [deep_pointer_array_layout_matches_llvm]"
 
 # Exercise a large, long-lived registered array across repeated collections.
@@ -612,25 +604,23 @@ root = Path(sys.argv[1])
 core = (root / "region.sdrcore").read_text()
 scanned = (root / "region-scanned.sdrcore").read_text()
 scope = '    (scope "guarded" "guardedValues" "Chain" noscan (node 0 0 0) (node 1 2 0))'
-tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (node 1 7 20))'
-assert scope in core and tree_scope in scanned
+assert scope in core
 assert re.search(r'\(scope "guarded" "__sdr_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
 assert re.search(r'\(scope "make.inner.closure[^"]+" "[^"]*capturedValues" "Chain" noscan ', core)
 assert ('(let "__glob$globalChain" (apply-dir "build"' in core or '(let "__glob$globalChain" (make-data "Chain"' in core) and '(let "__glob$globalChain" (apply-dir "$gs$region$' not in core
-assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 2 1\)', core)
-assert re.search(r'\(callee "\$gs\$region\$[0-9]+\$buildList" "List_String" scanned ', scanned)
+# Pure Perceus RC restricts ScopeRegion exclusively to `noscan` recursive ADTs (no GC `scanned` regions).
+assert ' scanned (' not in core and ' scanned (' not in scanned
 
 forged = {
     "duplicate": core.replace(scope, scope + "\n" + scope, 1),
     "absent_anchor": core.replace(scope + "\n", "", 1),
-    "wrong_mode": scanned.replace(tree_scope, tree_scope.replace(" scanned ", " noscan "), 1),
-    "missing_nested_pointer": scanned.replace(tree_scope, tree_scope.replace("7 20", "7 16"), 1),
-    "scanned_self_edge": scanned.replace(tree_scope, tree_scope.replace("7 20", "7 52"), 1),
-    "wrong_words": scanned.replace(tree_scope, tree_scope.replace("7 20", "6 20"), 1),
-    "forged_binding": scanned.replace(tree_scope, tree_scope.replace('"root"', '"prefix"'), 1),
+    "wrong_mode": core.replace(scope, scope.replace(" noscan ", " scanned "), 1),
+    "wrong_mask": core.replace(scope, scope.replace("(node 1 2 0)", "(node 1 2 1)"), 1),
+    "wrong_words": core.replace(scope, scope.replace("(node 1 2 0)", "(node 1 3 0)"), 1),
+    "forged_binding": core.replace(scope, scope.replace('"guardedValues"', '"prefix"'), 1),
 }
 forged["missing_callee"], n = re.subn(
-    r'^    \(callee "\$gs\$region\$[^"]+\$tree" "Tree".*\)\n', "", scanned, count=1, flags=re.M
+    r'^    \(callee "\$gs\$region\$[^"]+\$total" "Chain".*\)\n', "", core, count=1, flags=re.M
 )
 assert n == 1
 forged["escaping_call"], n = re.subn(
@@ -639,14 +629,14 @@ forged["escaping_call"], n = re.subn(
 )
 assert n == 1
 for case, program in forged.items():
-    assert program != core and program != scanned
+    assert program != core
     (root / f"region_{case}.sdrcore").write_text(program)
 
 ty, value, pat = "String", 'text + "!"', "leaf"
 for _ in range(34):
     ty, value, pat = f"(Bool, {ty})", f"(false, {value})", f"(_, {pat})"
 (root / "region_deep.sdr").write_text(f'''
-extern "gc_collect_major" def collect(): Void
+extern "rc_trim" def collect(): Void
 data Chain {{ End, Link({ty}, Chain) }}
 def build(text: String, count: Int): Chain =
     if (count == 0) End else Link({value}, build(text, count - 1))
@@ -661,7 +651,7 @@ def local(text: String): String = {{
 def main(): Void = printLn(local("deep"))
 ''')
 PYTHON
-for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_self_edge wrong_words forged_binding missing_callee escaping_call; do
+for case in duplicate absent_anchor wrong_mode wrong_mask wrong_words forged_binding missing_callee escaping_call; do
     if "$CHECKER_BIN" "$TMP_DIR/region_$case.sdrcore" > "$TMP_DIR/region_$case.log" 2>&1; then
         echo "FAIL [region_$case]: forged region certificate accepted" >&2
         exit 1
@@ -671,41 +661,34 @@ for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_se
     echo "PASS [tampered_region_${case}_rejected]"
 done
 "$SIDRA_BIN" --dump-core "$TMP_DIR/region_deep.sdrcore" -o "$TMP_DIR/region_deep" "$TMP_DIR/region_deep.sdr"
-grep -q ' scanned (node 0 0 0) (node 1 36 17179869184)' "$TMP_DIR/region_deep.sdrcore"
+if grep -q ' scanned (' "$TMP_DIR/region_deep.sdrcore"; then
+    echo "FAIL [deeply_nested_region_layout]: unexpected GC scanned region emitted under Perceus RC" >&2
+    exit 1
+fi
 test "$("$TMP_DIR/region_deep")" = 'deep!'
 "$CHECKER_BIN" "$TMP_DIR/region_deep.sdrcore"
 echo "PASS [deeply_nested_region_layout]"
 
-"$SIDRA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionTaglessMaskFits --fn regionNodeHeader \
+"$SIDRA_BIN" verify --src-root . --fn regionWordCount \
     --dump-core "$TMP_DIR/region_contracts.sdrcore" src/scope_region.sdr
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.sdrcore"
 
 sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.sdr > "$TMP_DIR/region_bad_align.sdr"
-sed 's@mask >>> words)@mask >>> (words + 1))@' src/scope_region.sdr > "$TMP_DIR/region_bad_bound.sdr"
-sed 's@^= (mask << 8) | words$@= (mask << 7) | words@' \
-    src/scope_region.sdr > "$TMP_DIR/region_bad_header.sdr"
-if cmp -s src/scope_region.sdr "$TMP_DIR/region_bad_header.sdr"; then
-    echo "FAIL [region_contract_header_sed]: mutation did not modify src/scope_region.sdr" >&2
+if cmp -s src/scope_region.sdr "$TMP_DIR/region_bad_align.sdr"; then
+    echo "FAIL [region_contract_align_sed]: mutation did not modify src/scope_region.sdr" >&2
     exit 1
 fi
-for case in align bound header; do
-    case "$case" in
-        align) fn=regionWordCount ;;
-        bound) fn=regionMaskFits ;;
-        header) fn=regionNodeHeader ;;
-    esac
-    if "$SIDRA_BIN" verify --src-root . --fn "$fn" --dump-core "$TMP_DIR/region_bad_$case.sdrcore" \
-        "$TMP_DIR/region_bad_$case.sdr" > "$TMP_DIR/region_bad_$case.log" 2>&1; then
-        echo "FAIL [region_contract_$case]: Sidra accepted a broken region kernel" >&2
-        exit 1
-    fi
-    grep -q 'ensures' "$TMP_DIR/region_bad_$case.log"
-    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_bad_$case.sdrcore" > "$TMP_DIR/region_bad_$case.lean.log" 2>&1; then
-        echo "FAIL [region_contract_$case]: Lean VCG accepted a broken region kernel" >&2
-        exit 1
-    fi
-    grep -q "Z3: 'sat'" "$TMP_DIR/region_bad_$case.lean.log"
-done
+if "$SIDRA_BIN" verify --src-root . --fn regionWordCount --dump-core "$TMP_DIR/region_bad_align.sdrcore" \
+    "$TMP_DIR/region_bad_align.sdr" > "$TMP_DIR/region_bad_align.log" 2>&1; then
+    echo "FAIL [region_contract_align]: Sidra accepted a broken region kernel" >&2
+    exit 1
+fi
+grep -q 'ensures' "$TMP_DIR/region_bad_align.log"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_bad_align.sdrcore" > "$TMP_DIR/region_bad_align.lean.log" 2>&1; then
+    echo "FAIL [region_contract_align]: Lean VCG accepted a broken region kernel" >&2
+    exit 1
+fi
+grep -q "Z3: 'sat'" "$TMP_DIR/region_bad_align.lean.log"
 echo "PASS [region_descriptor_and_layout_contracts]"
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly

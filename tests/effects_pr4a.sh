@@ -883,7 +883,16 @@ def main(): Void = {
 EOF
 assert_eq "t04b_p1_3_nested_eval" "1500" "$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/t04b_p1_3_nested_3000.sdr")"
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04b_p1_3_nested_3000.sdr" -o "$TMP_DIR/p1_3_nest_o2$EXE_EXT"
-assert_eq "t04b_p1_3_nested_native_o2" "1500" "$("$TMP_DIR/p1_3_nest_o2$EXE_EXT")"
+set +e
+P1_3_NEST_OUT="$("$TMP_DIR/p1_3_nest_o2$EXE_EXT" 2>"$TMP_DIR/p1_3_nest_o2.err")"
+P1_3_NEST_RC=$?
+set -e
+if [ "$P1_3_NEST_RC" -ne 0 ] || [ "$P1_3_NEST_OUT" != "1500" ]; then
+    echo "FAIL [t04b_p1_3_nested_native_o2]: rc=$P1_3_NEST_RC out='$P1_3_NEST_OUT' stderr='$(cat "$TMP_DIR/p1_3_nest_o2.err")'" >&2
+    exit 1
+fi
+echo "PASS [t04b_p1_3_nested_native_o2]: $P1_3_NEST_OUT"
+PASS=$((PASS + 1))
 if command -v node >/dev/null 2>&1; then
     for opt in 2 0; do
         "$ABS_SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" "$TMP_DIR/t04b_p1_3_nested_3000.sdr" -o "$TMP_DIR/p1_3_nest_js${opt}.mjs"

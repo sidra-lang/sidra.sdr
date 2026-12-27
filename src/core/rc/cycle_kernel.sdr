@@ -1,0 +1,171 @@
+// Pure Verified Perceus RC Cycle-Whitelist Decision Kernels (`core.rc.cycle_kernel`)
+//
+// Spec-First single source of truth shared by:
+//   - `src/core/rc/classify.sdr` (compile-time `typeMayFormCycle` whitelist analysis)
+//   - `src/codegen/rc_emit.sdr`  (`may_cycle` header bit & zero-overhead immutable drop/dup gating)
+//   - `src/codegen/rc_layout.sdr` (`rcCodegenPackHeader` / `rcCodegenPackMeta32` cycle bit)
+//   - `verify/rc_cycle_protocol.sdr` (unbounded inductive Bacon-Rajan + MT side-table proof)
+//
+// Core structural theorems proved by Z3:
+//   1. Pure immutable ADTs, scalars, `String`, `Bytes`, `ForeignPtr`, `AtomicInt`, and
+//      non-cyclic mutable containers (`Cell Int`, `Cell String`, `Cell (List Int)`,
+//      `MutArray String`, `MutArray (List Int)`) ALWAYS produce `may_cycle == false`
+//      and emit ZERO cycle-collector instructions on `dup`/`drop`.
+//   2. Only heap-allocated scannable objects that can reach a cyclic-capable mutable
+//      container (`Cell`/`MutArray`/`MVar`/`Chan`/`Actor`) or erased closure (`TyArr`)
+//      AND lie on a directed cycle with one set `may_cycle == true`.
+//   3. Immortal objects (`rc == 0`) NEVER set `may_cycle == true`.
+
+// ============================================================================
+// 1. Cycle Capability Classification Lattice
+// ============================================================================
+
+pub data CycleCapKind {
+    CckNone,              // Scalar / noscan leaf (`Int`, `String`, `AtomicInt`, `ForeignPtr`, `CancelHandle`, ...)
+    CckImmutable,         // Pure immutable heap/unboxed container or ADT (`ImmArray`, immutable ADT, tuple)
+    CckMutableCellOrArr,  // `!Send` ST mutable container (`Cell`, `MutArray`)
+    CckClosure,           // Type-erased function closure (`TyArr`)
+    CckConcContainer,     // MT concurrent mutable container (`MVar`, `Chan`, `Actor`)
+} : Eq
+
+pub data CycleDomain {
+    CdNone,     // Cannot participate in any reference cycle (0 overhead)
+    CdStLocal,  // `!Send` ST mutable cycle domain (zero-lock thread-local Bacon-Rajan)
+    CdMtSide,   // MT concurrent container cycle domain (side-table collector; never mutates MT `rc` in place)
+} : Eq
+
+// ============================================================================
+// 2. Mutable Root & Reachability Decision Kernels
+// ============================================================================
+
+// Determines whether a mutable/closure node can close a reference cycle based on
+// whether its payload can transitively reach another mutable container or erased closure.
+// Proves: `Cell Int`, `Cell String`, `Cell (List Int)`, `MutArray String`, `MutArray (List Int)`
+// (`payloadCanReachMutable == false && payloadCanReachClosure == false`) return `false`!
+pub verified def rcCycleMutNodeCanClose(
+    kind: CycleCapKind,
+    payloadCanReachMutable: Bool,
+    payloadCanReachClosure: Bool
+): Bool
+    ensures r ->
+        (kind == CckNone ==> !r)
+        && (kind == CckImmutable ==> !r)
+        && (kind == CckClosure ==> r)
+        && ((kind == CckMutableCellOrArr || kind == CckConcContainer)
+            ==> (r <==> (payloadCanReachMutable || payloadCanReachClosure)))
+        && ((!payloadCanReachMutable && !payloadCanReachClosure && kind != CckClosure) ==> !r)
+= match kind {
+    CckNone -> false,
+    CckImmutable -> false,
+    CckClosure -> true,
+    CckMutableCellOrArr -> payloadCanReachMutable || payloadCanReachClosure,
+    CckConcContainer -> payloadCanReachMutable || payloadCanReachClosure,
+}
+
+// Strict whitelist decision for `typeMayFormCycle(T)`:
+// An object of type `T` sets `may_cycle = true` iff:
+//   - it has an 8-byte `RcHeader` (`hasRcHeader`),
+//   - it has scannable RC children (`!isNoscan`),
+//   - it is NOT a pure MT concurrent handle (`!isAlwaysMtConc`; MT containers use the side-table),
+//   - it transitively reaches a cyclic-capable mutable container or closure (`reachesCyclicMutOrClosure`), AND
+//   - it can lie on a directed reference cycle containing one (`liesOnCycle`).
+// Proves: pure immutable ADTs (even recursive `List`/`Tree`/`Expr`) ALWAYS yield `false`.
+pub def rcTypeMayFormCycleDecision(
+    hasRcHeader: Bool,
+    isNoscan: Bool,
+    isAlwaysMtConc: Bool,
+    reachesCyclicMutOrClosure: Bool,
+    liesOnCycle: Bool
+): Bool
+    ensures r ->
+        ((!hasRcHeader || isNoscan || isAlwaysMtConc) ==> !r)
+        && (!reachesCyclicMutOrClosure ==> !r)
+        && (!liesOnCycle ==> !r)
+        && (r <==> (hasRcHeader && !isNoscan && !isAlwaysMtConc && reachesCyclicMutOrClosure && liesOnCycle))
+= hasRcHeader && !isNoscan && !isAlwaysMtConc && reachesCyclicMutOrClosure && liesOnCycle
+
+// Exact allocation-site decision for heap closures (`TmMakeCls`):
+// Unlike erased `TyArr` use sites, the allocation site knows every concrete captured
+// free-variable type. A closure capturing ONLY scalars / `String` / `List Int`
+// (`anyNonSelfFvReachesMutOrClosure == false`) NEVER sets `may_cycle = 1`.
+pub verified def rcClosureAllocMayCycle(
+    hasNonSelfRcFv: Bool,
+    anyNonSelfFvMayCycle: Bool,
+    anyNonSelfFvReachesMutOrClosure: Bool
+): Bool
+    ensures r ->
+        (!hasNonSelfRcFv ==> !r)
+        && ((!anyNonSelfFvMayCycle && !anyNonSelfFvReachesMutOrClosure) ==> !r)
+        && (r <==> (hasNonSelfRcFv && (anyNonSelfFvMayCycle || anyNonSelfFvReachesMutOrClosure)))
+= hasNonSelfRcFv && (anyNonSelfFvMayCycle || anyNonSelfFvReachesMutOrClosure)
+
+// ============================================================================
+// 3. Domain Classification & Zero-Overhead Codegen Gating
+// ============================================================================
+
+// Classifies a heap type into its cycle-collection domain:
+//   - Pure immutable / noscan / non-cyclic mutable -> `CdNone` (zero cycle overhead)
+//   - Always-MT concurrent container with cyclic payload -> `CdMtSide` (side-table only)
+//   - ST cyclic mutable container / cyclic ADT / cyclic closure -> `CdStLocal` (zero-lock Bacon-Rajan)
+pub verified def rcClassifyCycleDomain(
+    hasRcHeader: Bool,
+    isNoscan: Bool,
+    isAlwaysMtConc: Bool,
+    reachesCyclicMutOrClosure: Bool,
+    liesOnCycle: Bool
+): CycleDomain
+    ensures r ->
+        ((!hasRcHeader || isNoscan || !reachesCyclicMutOrClosure || !liesOnCycle) <==> r == CdNone)
+        && ((hasRcHeader && !isNoscan && isAlwaysMtConc && reachesCyclicMutOrClosure && liesOnCycle) <==> r == CdMtSide)
+        && ((hasRcHeader && !isNoscan && !isAlwaysMtConc && reachesCyclicMutOrClosure && liesOnCycle) <==> r == CdStLocal)
+        && ((r == CdStLocal) <==> rcTypeMayFormCycleDecision(hasRcHeader, isNoscan, isAlwaysMtConc, reachesCyclicMutOrClosure, liesOnCycle))
+= if (!hasRcHeader || isNoscan || !reachesCyclicMutOrClosure || !liesOnCycle) CdNone
+    else if (isAlwaysMtConc) CdMtSide
+    else CdStLocal
+
+// Allocation header `may_cycle` bit (bit 41 of 64-bit `RcHeader`, bit 9 of `meta32`):
+// Immortal, noscan, non-heap, and MT-only objects NEVER stamp `may_cycle = 1`.
+pub verified def rcHeaderMayCycleBit(
+    isHeapObj: Bool,
+    isNoscan: Bool,
+    isImmortal: Bool,
+    domain: CycleDomain
+): Bool
+    ensures r ->
+        ((!isHeapObj || isNoscan || isImmortal || domain != CdStLocal) ==> !r)
+        && (r <==> (isHeapObj && !isNoscan && !isImmortal && domain == CdStLocal))
+= isHeapObj && !isNoscan && !isImmortal && domain == CdStLocal
+
+// Zero-overhead drop/dup helper gating in LLVM codegen:
+// ONLY types with `stMayCycle == true` (or erased `TyArr` when program has cyclic closures)
+// route through the cycle-aware `__sdr_rc_{dup,drop}_cyc_*` helpers.
+// All pure immutable ADTs, `String`, `ImmArray`, `Cell Int`, `MutArray String`, etc.
+// emit the identical fast `__sdr_rc_{dup,drop}_{st,mt}` helpers with 0 cycle instructions.
+pub verified def rcEmitUsesCycleDropHelper(
+    needsRc: Bool,
+    stMayCycle: Bool,
+    isErasedClosure: Bool
+): Bool
+    ensures r ->
+        (!needsRc ==> !r)
+        && ((!stMayCycle && !isErasedClosure) ==> !r)
+        && (r <==> (needsRc && (stMayCycle || isErasedClosure)))
+= needsRc && (stMayCycle || isErasedClosure)
+
+pub verified def rcEmitUsesCycleDupHelper(
+    needsRc: Bool,
+    stMayCycle: Bool,
+    isErasedClosure: Bool
+): Bool
+    ensures r ->
+        (!needsRc ==> !r)
+        && (r <==> rcEmitUsesCycleDropHelper(needsRc, stMayCycle, isErasedClosure))
+= needsRc && (stMayCycle || isErasedClosure)
+
+// Non-regular recursion depth budget guard (`<= 32`, unified fail-closed bound).
+// Stops traversal before exponential expansion on non-regular polymorphic ADTs.
+pub verified def rcCycleBudgetExceeded(depth: Int, maxDepth: Int): Bool
+    requires maxDepth >= 1
+    ensures r -> (r <==> depth >= maxDepth)
+        && (depth < 0 ==> !r)
+= depth >= maxDepth

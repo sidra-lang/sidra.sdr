@@ -1,0 +1,231 @@
+// Wave R4 ASan + UBSan + TSan Stress Suite:
+// - Cross-ctor (`Add <-> Mul`), Cross-type same-size-class (`CrossA <-> CrossB`),
+//   Drop Specialization (`StrPair`), Transparent Newtype Guard (`TransparentWrap`)
+// - TRMC × Reuse (FBIP Modulo Cons) 0-alloc on unique Lists & Trees (`listMapInc`, `listFilterEven`, `treeMapDouble`)
+// - Shared fallback + Immortal `.rodata` guard
+// - L2 `$EffAbort` unconsumed `$RcReuseTok` release (0 leak)
+// - Concurrent MT `rc == -1` Acquire-sync unique reuse & shared MT fallback (TSan 0 race!)
+
+use std.str.intToStr
+use std.option.{Option, Some, None}
+use std.conc.{spawn, await, chanNew, chanSend, chanRecv}
+use sys.gc.trim as rcTrim
+
+extern "rc_total_alloc_count" def rcTotalAllocs(): Int64
+extern "rc_thread_alloc_count" def rcThreadAllocs(): Int64
+extern "rc_live_bytes" def rcLiveBytes(): Int64
+
+// Truly heap-boxed recursive 2-variant ADTs (same 48B size class, different RC pointer field offsets)
+data CrossA { CrossANil, CrossA(Int, Int, String, CrossA) }
+data CrossB { CrossBNil, CrossB(String, Int, Int, CrossB) }
+data StrPair { StrPairNil, StrPair(String, String, StrPair) }
+data TransparentWrap a { twInner: List a }
+data KindChain { KcLeaf, KcStep(String, KindChain), KcOther(Int) }
+
+data BinTree {
+    Leaf(Int),
+    Node(Int, BinTree, BinTree),
+}
+
+effect Abort {
+    def abortNow(msg: String): Never,
+}
+
+data Item { ItemNil, Item(Int, String) }
+
+def buildIntListGo(n: Int, acc: List Int): List Int =
+    if (n <= 0) acc
+    else buildIntListGo(n - 1, Cons(n, acc))
+
+def sumIntListGo(xs: List Int, acc: Int): Int = match xs {
+    Nil -> acc,
+    Cons(h, t) -> sumIntListGo(t, acc + h),
+}
+
+def listMapInc(xs: List Int): List Int = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(h + 1, listMapInc(t)),
+}
+
+def listFilterEven(xs: List Int): List Int = match xs {
+    Nil -> Nil,
+    Cons(h, t) ->
+        if ((h & 1) == 0) Cons(h, listFilterEven(t))
+        else listFilterEven(t),
+}
+
+def buildTree(depth: Int, v: Int): BinTree =
+    if (depth <= 0) Leaf(v)
+    else Node(v, buildTree(depth - 1, v * 2), buildTree(depth - 1, v * 2 + 1))
+
+def treeMapDouble(t: BinTree): BinTree = match t {
+    Leaf(x) -> Leaf(x * 2),
+    Node(v, l, r) -> Node(v * 2, treeMapDouble(l), treeMapDouble(r)),
+}
+
+def treeSum(t: BinTree): Int = match t {
+    Leaf(x) -> x,
+    Node(v, l, r) -> v + treeSum(l) + treeSum(r),
+}
+
+def convertAtoB(a: CrossA): CrossB = match a {
+    CrossANil -> CrossBNil,
+    CrossA(x, y, s, _) -> CrossB(s, x + 1, y + 2, CrossBNil),
+}
+
+def convertBtoA(b: CrossB): CrossA = match b {
+    CrossBNil -> CrossANil,
+    CrossB(s, x, y, _) -> CrossA(x + 3, y + 4, s, CrossANil),
+}
+
+def mkStrPair(a: String, b: String, flag: Int): StrPair =
+    if (flag < 0) StrPairNil else StrPair(a, b, StrPairNil)
+
+def takeFirstFresh(a: String, b: String, flag: Int): String = {
+    let p = mkStrPair(a, b, flag);
+    match p {
+        StrPairNil -> "",
+        StrPair(keep, _, _) -> keep,
+    }
+}
+
+def buildKindChain(xs: List String, tail: KindChain): KindChain = match xs {
+    Nil -> tail,
+    Cons(s, rest) -> KcStep(s, buildKindChain(rest, tail)),
+}
+
+def sumKindChain(c: KindChain): Int = match c {
+    KcLeaf -> 0,
+    KcOther(k) -> k,
+    KcStep(s, rest) -> strLen(s) + sumKindChain(rest),
+}
+
+def unwrapAndMap(w: TransparentWrap Int): Int = match w {
+    TransparentWrap { twInner: xs } -> sumIntListGo(listMapInc(xs), 0),
+}
+
+def buildItemsGo(n: Int, acc: List Item): List Item =
+    if (n <= 0) acc
+    else buildItemsGo(n - 1, Cons(Item(n, "i-" + intToStr(n)), acc))
+
+def mapItemsOrAbort(xs: List Item, bad: Int): List Item / Abort = match xs {
+    Nil -> Nil,
+    Cons(it, rest) -> match it {
+        ItemNil -> mapItemsOrAbort(rest, bad),
+        Item(k, s) ->
+            if (k == bad) {
+                Abort.abortNow("abort-" + s)
+            } else {
+                let tail2 = mapItemsOrAbort(rest, bad);
+                Cons(Item(k + 1, s + "!"), tail2)
+            },
+    },
+}
+
+def runAbortLoop(i: Int, acc: Int): Int =
+    if (i >= 60) acc
+    else {
+        let h = match {
+            let items = buildItemsGo(40, Nil);
+            let _ = mapItemsOrAbort(items, 20);
+            0
+        } {
+            v -> v,
+            effect Abort.abortNow(m) -> if (strLen(m) > 0) 1 else 0,
+        };
+        runAbortLoop(i + 1, acc + h)
+    }
+
+def recvList(ch: Chan (List Int)): List Int = match chanRecv(ch) {
+    Some(xs) -> xs,
+    None -> Nil,
+}
+
+def gImmList: List Int = [1, 2, 3, 4]
+
+def main(): Void = {
+    // 1. TRMC FBIP 0-alloc + Cross-type reuse + Drop Specialization + Transparent Newtype Guard
+    let xs = buildIntListGo(4000, Nil);
+    let a0 = rcTotalAllocs();
+    let ys = listMapInc(xs);
+    let zs = listFilterEven(ys);
+    let a1 = rcTotalAllocs();
+    let stAllocOk = (a1 - a0) == 0 && sumIntListGo(zs, 0) > 0;
+
+    let tr0 = buildTree(10, 1);
+    let origSum = treeSum(tr0);
+    let t0 = rcTotalAllocs();
+    let tr1 = treeMapDouble(tr0);
+    let t1 = rcTotalAllocs();
+    let treeOk = (t1 - t0) == 0 && treeSum(tr1) == origSum * 2;
+
+    let ca = CrossA(10, 20, "s-" + intToStr(7), CrossANil);
+    let c0 = rcTotalAllocs();
+    let cb = convertAtoB(ca);
+    let ca2 = convertBtoA(cb);
+    let c1 = rcTotalAllocs();
+    let crossOk = (c1 - c0) == 0 && (match ca2 { CrossA(x, y, s, _) -> x == 14 && y == 26 && s == "s-7", CrossANil -> false });
+    let dsStr = takeFirstFresh("k-" + intToStr(1), "d-" + intToStr(2), 3);
+    let dsOk = dsStr == "k-1";
+    let kcSrc = ["alpha", "beta", "gamma"];
+    let twOk = unwrapAndMap(TransparentWrap { twInner: buildIntListGo(100, Nil) }) == 5150
+        && sumKindChain(buildKindChain(kcSrc, KcOther(7))) == 21
+        && (match kcSrc { Cons(h, _) -> h == "alpha", Nil -> false });
+
+    // Immortal guard + shared fallback
+    let immOut = listMapInc(gImmList);
+    let immOk = sumIntListGo(gImmList, 0) == 10 && sumIntListGo(immOut, 0) == 14;
+
+    // 2. L2 `$EffAbort` unconsumed reuse token cleanup (zero leak!)
+    rcTrim();
+    let live0 = rcLiveBytes();
+    let abHits = runAbortLoop(0, 0);
+    rcTrim();
+    let effOk = abHits == 60 && (rcLiveBytes() - live0) == 0;
+
+    // 3. Concurrent MT unique reuse (`rc == -1` Acquire-sync -> 0 thread allocs) + shared MT fallback
+    let mtOkCell = cell true;
+    let r = cell 0;
+    while (@r < 12) {
+        let ch = chanNew(4);
+        let worker = spawn(() -> {
+            let mxs = recvList(ch);
+            let ta0 = rcThreadAllocs();
+            let mys = listMapInc(mxs);
+            let ta1 = rcThreadAllocs();
+            let mtTree = buildTree(7, 1);
+            let mtd = treeMapDouble(mtTree);
+            (ta1 - ta0, sumIntListGo(mys, 0), treeSum(mtd))
+        });
+        let uniq = buildIntListGo(800, Nil);
+        let _ = chanSend(ch, uniq);
+        let (mtDelta, mtSum, mtTreeSum) = await(worker);
+        if (mtDelta != 0 || mtSum != 321200 || mtTreeSum <= 0) mtOkCell <- false;
+
+        let sc1 = chanNew(4);
+        let sc2 = chanNew(4);
+        let shared = buildIntListGo(400, Nil);
+        let sw1 = spawn(() -> sumIntListGo(listMapInc(recvList(sc1)), 0));
+        let sw2 = spawn(() -> sumIntListGo(listMapInc(recvList(sc2)), 0));
+        let _ = chanSend(sc1, shared);
+        let _ = chanSend(sc2, shared);
+        if (await(sw1) != 80600 || await(sw2) != 80600) mtOkCell <- false;
+        r <- @r + 1
+    };
+
+    if (stAllocOk && treeOk && crossOk && dsOk && twOk && immOk && effOk && @mtOkCell) {
+        printLn("RC_REUSE_SAN_ALL_OK")
+    } else {
+        printLn(
+            "RC_REUSE_SAN_BAD:"
+            + (if (stAllocOk) "1" else "0")
+            + (if (treeOk) "1" else "0")
+            + (if (crossOk) "1" else "0")
+            + (if (dsOk) "1" else "0")
+            + (if (twOk) "1" else "0")
+            + (if (immOk) "1" else "0")
+            + (if (effOk) "1" else "0")
+            + (if (@mtOkCell) "1" else "0")
+        )
+    }
+}

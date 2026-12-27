@@ -25,7 +25,7 @@ use ast.{
 }
 use infer.{VariantInfo}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmJoin, TmJump, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, withFunBody, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, isVarTermNamed, leafPatOk, listNthTerm, typeContainsBlocked, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmJoin, TmJump, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmRcDrop, TmRcDup, TmRcReset, TmRcReuse, TmTuple, TmUn, TmVar, TmWhile, withFunBody, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, isVarTermNamed, leafPatOk, listNthTerm, typeContainsBlocked, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
 use core.fusion.{
     hlDetectListHofShape, hlBuildExpandedListLoop
@@ -171,6 +171,7 @@ data CombOptCtx {
     coLabelFolder: Option ((FunDef, String) -> Option Lit),
     coProdState: Cell (Option ProdFlattenState),
     coCompact: Bool,
+    coSizeOnly: Bool,
     coStats: HofOptStats,
 }
 
@@ -769,6 +770,12 @@ def coIsEligibleGeneralInlineFnWithMax(cctx: CombOptCtx, fd: FunDef, cExportSet:
     if (
         fd.fnName == "main"
         || strStartsWith(fd.fnName, "__ctor_")
+        || (!cctx.coCompact && (
+            fd.fnName == "std.str.intToStr"
+            || fd.fnName == "std.str.i64ToStr"
+            || fd.fnName == "std.str.i32ToStr"
+            || fd.fnName == "std.str.boolToStr"
+        ))
         || mapContains(cExportSet, fd.fnName)
         || mapContains(cctx.coSkipFns, fd.fnName)
     ) false
@@ -1492,6 +1499,17 @@ def coAddTermVarCounts(tm: TaggedTerm, counts: Map String Int, delta: Int): Void
         })
     },
     TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> coAddTermVarCounts(f, counts, delta)),
+    TmRcDup(e, _) -> coAddTermVarCounts(e, counts, delta),
+    TmRcDrop(e, _) -> coAddTermVarCounts(e, counts, delta),
+    TmRcReset(tok, s, _, _, _, b) -> {
+        coAddTermVarCounts(s, counts, delta);
+        coAdjustVarCount(counts, tok, delta);
+        coAddTermVarCounts(b, counts, delta)
+    },
+    TmRcReuse(tok, _, _, fs, _, _, _) -> {
+        coAdjustVarCount(counts, tok, delta);
+        forEach(fs, f -> coAddTermVarCounts(f, counts, delta))
+    },
 }
 
 def coReoptLiftedBinds(
@@ -2246,6 +2264,7 @@ def coIsEffRuntimeAdtName(name: String): Bool =
     || name == "$EffSlot"
     || strStartsWith(name, "$EffResume$")
     || strStartsWith(name, "$EffYield$")
+    || strStartsWith(name, "$EffLoop$")
 
 def coIsEffRuntimeCtorName(name: String): Bool =
     name == "$EffOk"
@@ -2472,7 +2491,12 @@ def coTermIsPureL1(
             TmApplyDir(vd, args) ->
                 !coIsNonL1EffIntrinsic(vd.vname)
                 && !coTypeHasEffRuntime(schemeBody(vd.vscm), false)
-                && (match mapGet(cctx.coFns, vd.vname) {
+                && (if (
+                        (vd.vname == "std.str.intToStr" || vd.vname == "std.str.i64ToStr"
+                            || vd.vname == "std.str.i32ToStr" || vd.vname == "std.str.boolToStr")
+                        && !mapContains(cctx.coExterns, vd.vname)
+                    ) all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars))
+                    else match mapGet(cctx.coFns, vd.vname) {
                     None ->
                         !mapContains(cctx.coExterns, vd.vname)
                         && coIsSafeLeafBuiltin(vd.vname)
@@ -4649,7 +4673,9 @@ def coOptBindingChain(
         let ct = @cur;
         match ct.tnode {
             TmMakeCls(vd, cls0, body0) -> {
-                let cls1 = coTryPropagateClosureCaptures(cctx, vd, cls0, cenv, cExportSet, ct.tspan, depth);
+                let cls1 =
+                    if (cctx.coSizeOnly) cls0
+                    else coTryPropagateClosureCaptures(cctx, vd, cls0, cenv, cExportSet, ct.tspan, depth);
                 coBindClsInEnv(cenv, vd, cls1);
                 framesRev <- Cons(CfCls(vd, cls1, ct.tspan, ct.tscm), @framesRev);
                 cur <- body0
@@ -4808,7 +4834,9 @@ def coOptTerm(
             cctx.coInMatchScrut <- false;
             let callee1 = coOptTerm(cctx, callerName, callee0, cenv, cExportSet, depth);
             let args1 = coOptTermList(cctx, callerName, args0, cenv, cExportSet, depth);
-            let clsRes = if (coTermNeedsArgFloat(callee1) || coAnyTermNeedsArgFloat(args1)) {
+            let clsRes = if (cctx.coSizeOnly) {
+                TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyCls(callee1, args1) }
+            } else if (coTermNeedsArgFloat(callee1) || coAnyTermNeedsArgFloat(args1)) {
                 let floatedList = Cons(callee1, args1);
                 let lifted = coFloatSelectedArgs(cctx, floatedList, sp, sc, (xs) -> match xs {
                     Cons(nc, nargs) -> TmApplyCls(nc, nargs),
@@ -4876,7 +4904,18 @@ def coOptTerm(
                     || vd.vname == "assume"
                     || vd.vname == "$gs$assert"
                     || vd.vname == "$gs$assume");
-            let dirRes = if (!isCellOrContractIntrinsic && coAnyTermNeedsArgFloat(args1)) {
+            let dirRes = if (cctx.coSizeOnly) {
+                if ((vd.vname == "withForeignPtr" || vd.vname == "withAlloca") && coAnyTermNeedsArgFloat(args1)) {
+                    let lifted = coFloatSelectedArgs(cctx, args1, sp, sc, (xs) -> TmApplyDir(vd, xs));
+                    cctx.coInMatchScrut <- inMatchScrut;
+                    coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
+                } else if (mapContains(cctx.coExterns, vd.vname) || mapContains(cctx.coFns, vd.vname)) {
+                    TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
+                } else match coTryLowerScopedCallback(cctx, callerName, vd, args1, cenv, cExportSet, depth, sp, sc) {
+                    Some(lowered) -> lowered,
+                    None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                }
+            } else if (!isCellOrContractIntrinsic && coAnyTermNeedsArgFloat(args1)) {
                 let lifted = coFloatSelectedArgs(cctx, args1, sp, sc, (xs) -> TmApplyDir(vd, xs));
                 cctx.coInMatchScrut <- inMatchScrut;
                 coOptTerm(cctx, callerName, lifted, cenv, cExportSet, depth)
@@ -5132,7 +5171,7 @@ def coCollectLiveClosures(
     live
 }
 
-pub def optimizeCoreCombinatorsWithEffOps(
+def optimizeCoreCombinatorsInternal(
     fns: Map String FunDef,
     fnNames: List String,
     globals: List GlobalValDef,
@@ -5142,6 +5181,7 @@ pub def optimizeCoreCombinatorsWithEffOps(
     skipOptFns: Map String Bool,
     nextBinderId: Cell Int,
     compactMode: Bool,
+    sizeOnly: Bool,
     foldLabel: Option ((FunDef, String) -> Option Lit),
     effOpKindsOpt: Option (Map String Bool)
 ): (List String, List GlobalValDef) = {
@@ -5197,6 +5237,7 @@ pub def optimizeCoreCombinatorsWithEffOps(
         coLabelFolder: foldLabel,
         coProdState: cell None,
         coCompact: compactMode,
+        coSizeOnly: sizeOnly,
         coStats: HofOptStats {
             hsClsInlined: cell 0,
             hsClsDevirt: cell 0,
@@ -5259,7 +5300,7 @@ pub def optimizeCoreCombinatorsWithEffOps(
 
     // Closed direct calls are visible after closure devirtualization.
     // Simplify only successful rewrites, before match-tree compilation.
-    if (mapContains(ctorMap, "std.generic.InL")) {
+    if (!sizeOnly && mapContains(ctorMap, "std.generic.InL")) {
         forEach(fnNames, name -> if (!mapContains(skipOptFns, name)) {
             let readerOps = ReaderFusionOps {
                 rfoFns: cctx.coFns,
@@ -5280,7 +5321,7 @@ pub def optimizeCoreCombinatorsWithEffOps(
     };
     let allNamesPreProd = listAppend(@allNamesAcc, listRev(@cctx.coNewNamesRev));
     cctx.coNewNamesRev <- Nil;
-    if (!compactMode) {
+    if (!compactMode && !sizeOnly) {
         flattenSingleUseProducts(coMakeProdOps(cctx, emptyEnv, cExportSet), allNamesPreProd, outGlobs, cExportSet)
     };
     match getEnv("SIDRA_HOF_STATS") {
@@ -5301,6 +5342,33 @@ pub def optimizeCoreCombinatorsWithEffOps(
     };
     (listAppend(allNamesPreProd, listRev(@cctx.coNewNamesRev)), outGlobs)
 }
+
+pub def optimizeCoreCombinatorsWithEffOps(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    ctorMap: Map String (String, VariantInfo),
+    cExports: List (String, String),
+    skipOptFns: Map String Bool,
+    nextBinderId: Cell Int,
+    compactMode: Bool,
+    foldLabel: Option ((FunDef, String) -> Option Lit),
+    effOpKindsOpt: Option (Map String Bool)
+): (List String, List GlobalValDef) =
+    optimizeCoreCombinatorsInternal(fns, fnNames, globals, externs, ctorMap, cExports, skipOptFns, nextBinderId, compactMode, false, foldLabel, effOpKindsOpt)
+
+pub def optimizeCoreScopedCallbacksForSize(
+    fns: Map String FunDef,
+    fnNames: List String,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    ctorMap: Map String (String, VariantInfo),
+    cExports: List (String, String),
+    skipOptFns: Map String Bool,
+    nextBinderId: Cell Int
+): (List String, List GlobalValDef) =
+    optimizeCoreCombinatorsInternal(fns, fnNames, globals, externs, ctorMap, cExports, skipOptFns, nextBinderId, true, true, None, None)
 
 pub def optimizeCoreCombinatorsWithLabels(
     fns: Map String FunDef,
