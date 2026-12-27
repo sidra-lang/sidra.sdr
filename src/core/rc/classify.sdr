@@ -39,7 +39,7 @@ use core.rc.mt_kernel.{
     rcClassifyPublishKind, rcPublishRequiresMarkMt, rcShouldSpecializeStOnly,
     rcTypeMayBePublishedWithoutReachMap,
     rcAllowMtReachNarrowing, rcMtClosureSeedCanExpand, rcMtVisitChannelUpgrade,
-    rcCanReuseSemanticKey, rcGlobalNeedsMtBeforeImmortal
+    rcCanReuseSemanticKey, rcCanCacheNonSendResult, rcGlobalNeedsMtBeforeImmortal
 }
 use core.rc.cycle_kernel.{
     CycleCapKind, CckNone, CckImmutable, CckMutableCellOrArr, CckClosure, CckConcContainer,
@@ -61,6 +61,8 @@ pub data RcClassifyCtx {
     rccProgramHasGcPin: Bool,
     rccProgramHasMtGlobal: Bool,
     rccGlobalDeepImm: Map String Bool,
+    rccGlobalNonSend: Map String Bool,
+    rccHasExternalExports: Bool,
     rccIsIncrementalDev: Bool,
     rccProgramHasL3Eff: Bool,
     rccMtReachable: Option (Map String Bool),
@@ -375,137 +377,155 @@ pub def rcTypeCacheKeyIn(layout: LayoutEnv, adtReg: Map String AdtInfo, ty: Type
         },
 }
 
-// Order-independent, cache-history-free deep-immutability check for a single global type.
-// Uses ONLY a fresh per-call `localMemo` and never caches depth-truncated results
-// (`hitDepth == true`), so neither global declaration order nor shallower sibling queries
-// can alter the decision. Computed once per global in `buildRcClassifyCtxWithOverrides`
-// and shared identically with `computeMtReachableTypes` and `emitRcMarkGlobalImmortal`.
+// Order-independent, field-order-independent deep-immutability check for a single global type.
+// Uses a fresh per-call `localMemo` storing `(isDeepImm, subtreeHeight)` and rejects any
+// cached `(true, h)` when `depth + h >= 32`, while never caching depth-truncated results
+// (`hitDepth == true`). Thus neither global declaration order nor sibling field order can
+// alter the decision, while diamond DAGs remain O(|V|+|E|). Computed once per global in
+// `buildRcClassifyCtxWithOverrides` and shared identically with `computeMtReachableTypes`
+// and `emitRcMarkGlobalImmortal`.
+def maxInt2(a: Int, b: Int): Int = if (a >= b) a else b
+
 def typeIsDeeplyImmutablePureRec(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
-    localMemo: Map String Bool,
+    localMemo: Map String (Bool, Int),
     ty0: Type,
     visiting: List String,
     depth: Int
-): (Bool, Bool, Bool) =
-    if (depth >= 32) (false, false, true)
+): (Bool, Bool, Bool, Int) =
+    if (depth >= 32) (false, false, true, 0)
     else {
         let ty = semanticUnwrapTransparentRec(layout, adtReg, ty0, depth);
         match ty {
-            TyVoid -> (true, false, false),
-            TyVar(_) -> (false, false, false),
-            TyFresh(_) -> (false, false, false),
-            TyArr(_, _, _, _) -> (false, false, false),
+            TyVoid -> (true, false, false, 0),
+            TyVar(_) -> (false, false, false, 0),
+            TyFresh(_) -> (false, false, false, 0),
+            TyArr(_, _, _, _) -> (false, false, false, 0),
             TyTuple(es) -> {
                 let ok = cell true;
                 let cyc = cell false;
                 let dep = cell false;
+                let maxH = cell 0;
                 forEach(es, e -> if (@ok) {
-                    let (r, c, d) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, e, visiting, depth + 1);
+                    let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, e, visiting, depth + 1);
                     if (!r) ok <- false;
                     if (c) cyc <- true;
-                    if (d) dep <- true
+                    if (d) dep <- true;
+                    maxH <- maxInt2(@maxH, h + 1)
                 });
-                (@ok, @cyc, @dep)
+                (@ok, @cyc, @dep, @maxH)
             },
             TyCon(n) ->
-                if (n == "String" || (n != "Ptr" && n != "ScopedPtr" && isBuiltinScalarConName(adtReg, n))) (true, false, false)
+                if (n == "String" || (n != "Ptr" && n != "ScopedPtr" && isBuiltinScalarConName(adtReg, n))) (true, false, false, 0)
                 else match mapGet(localMemo, n) {
-                    Some(v) -> (v, false, false),
+                    Some((v, h)) ->
+                        if (v && depth + h >= 32) (false, false, true, h)
+                        else (v, false, false, h),
                     None ->
-                        if (listContainsRcStr(visiting, n)) (true, true, false)
+                        if (listContainsRcStr(visiting, n)) (true, true, false, 0)
                         else if (isAdtSidraTypeIn(layout, ty)) match mapGet(adtReg, n) {
                             Some(ai) if (!ai.isCStruct) -> {
                                 let nextVis = Cons(n, visiting);
                                 let ok = cell true;
                                 let cyc = cell false;
                                 let dep = cell false;
+                                let maxH = cell 0;
                                 forEach(ai.variants, (vi: VariantInfo) -> if (@ok) {
                                     forEach(vi.fieldTypes, ft -> if (@ok) {
-                                        let (r, c, d) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, depth + 1);
+                                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, depth + 1);
                                         if (!r) ok <- false;
                                         if (c) cyc <- true;
-                                        if (d) dep <- true
+                                        if (d) dep <- true;
+                                        maxH <- maxInt2(@maxH, h + 1)
                                     })
                                 });
                                 let res = @ok;
-                                if (!@dep && (!res || !@cyc)) mapInsert(localMemo, n, res);
-                                (res, @cyc, @dep)
+                                if (!@dep && (!res || !@cyc)) mapInsert(localMemo, n, (res, @maxH));
+                                (res, @cyc, @dep, @maxH)
                             },
-                            _ -> (false, false, false),
-                        } else (false, false, false),
+                            _ -> (false, false, false, 0),
+                        } else (false, false, false, 0),
                 },
             TyComp(_, _) -> {
                 let bn = typeHeadName(ty) ?? "";
                 let targs = extractTypeArgs(ty);
-                if (bn == "Simd") (true, false, false)
+                if (bn == "Simd") (true, false, false, 0)
                 else if (bn == "ImmArray") {
                     let ok = cell true;
                     let cyc = cell false;
                     let dep = cell false;
+                    let maxH = cell 0;
                     forEach(targs, ta -> if (@ok) {
-                        let (r, c, d) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, depth + 1);
+                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, depth + 1);
                         if (!r) ok <- false;
                         if (c) cyc <- true;
-                        if (d) dep <- true
+                        if (d) dep <- true;
+                        maxH <- maxInt2(@maxH, h + 1)
                     });
-                    (@ok, @cyc, @dep)
+                    (@ok, @cyc, @dep, @maxH)
                 } else if (bn == "Cell" || bn == "MutArray" || bn == "MVar" || bn == "Chan"
-                    || bn == "Task" || bn == "Actor" || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") (false, false, false)
+                    || bn == "Task" || bn == "Actor" || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") (false, false, false, 0)
                 else if (isAdtSidraTypeIn(layout, ty)) {
                     let argsOk = cell true;
                     let argsCyc = cell false;
                     let argsDep = cell false;
+                    let argsH = cell 0;
                     forEach(targs, ta -> if (@argsOk) {
-                        let (r, c, d) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, depth + 1);
+                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, depth + 1);
                         if (!r) argsOk <- false;
                         if (c) argsCyc <- true;
-                        if (d) argsDep <- true
+                        if (d) argsDep <- true;
+                        argsH <- maxInt2(@argsH, h + 1)
                     });
-                    if (!@argsOk) (false, false, @argsDep)
+                    if (!@argsOk) (false, false, @argsDep, @argsH)
                     else match mapGet(localMemo, bn) {
-                        Some(v) -> (v, @argsCyc, @argsDep),
+                        Some((v, h)) ->
+                            if (v && depth + h >= 32) (false, false, true, maxInt2(@argsH, h))
+                            else (v, @argsCyc, @argsDep, maxInt2(@argsH, h)),
                         None ->
-                            if (listContainsRcStr(visiting, bn)) (true, true, @argsDep)
+                            if (listContainsRcStr(visiting, bn)) (true, true, @argsDep, @argsH)
                             else match mapGet(adtReg, bn) {
                                 Some(ai) if (!ai.isCStruct) -> {
                                     let nextVis = Cons(bn, visiting);
                                     let ok = cell true;
                                     let cyc = cell false;
                                     let dep = cell false;
+                                    let maxH = cell 0;
                                     forEach(ai.variants, (vi: VariantInfo) -> if (@ok) {
                                         forEach(vi.fieldTypes, ft -> if (@ok) {
                                             match ft {
                                                 TyVar(_) -> (),
                                                 _ -> {
-                                                    let (r, c, d) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, depth + 1);
+                                                    let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, depth + 1);
                                                     if (!r) ok <- false;
                                                     if (c) cyc <- true;
-                                                    if (d) dep <- true
+                                                    if (d) dep <- true;
+                                                    maxH <- maxInt2(@maxH, h + 1)
                                                 },
                                             }
                                         })
                                     });
                                     let res = @ok;
-                                    if (!@dep && (!res || !@cyc)) mapInsert(localMemo, bn, res);
-                                    (res, @argsCyc || @cyc, @argsDep || @dep)
+                                    if (!@dep && (!res || !@cyc)) mapInsert(localMemo, bn, (res, @maxH));
+                                    (res, @argsCyc || @cyc, @argsDep || @dep, maxInt2(@argsH, @maxH))
                                 },
-                                _ -> (false, false, @argsDep),
+                                _ -> (false, false, @argsDep, @argsH),
                             },
                     }
-                } else (false, false, false)
+                } else (false, false, false, 0)
             },
         }
     }
 
 // Pure per-global deep-immutability decision with a fresh local memo (zero cross-global
-// cache sharing, completely independent of global declaration order).
+// cache sharing, completely independent of global declaration order and field order).
 pub def rcTypeIsDeeplyImmutablePureIn(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
     ty: Type
 ): Bool = {
-    let (deepImm, _, _) = typeIsDeeplyImmutablePureRec(layout, adtReg, mapNew(), ty, Nil, 0);
+    let (deepImm, _, _, _) = typeIsDeeplyImmutablePureRec(layout, adtReg, mapNew(), ty, Nil, 0);
     deepImm
 }
 
@@ -522,13 +542,14 @@ def computeMtReachableTypes(
     prog: CoreProgram,
     layout: LayoutEnv,
     globalDeepImm: Map String Bool,
+    globalNonSend: Map String Bool,
     hasConc: Bool,
     hasGcPin: Bool,
+    hasExportsOrCbs: Bool,
     isIncrementalDev: Bool
 ): Option (Map String Bool) =
     if (!hasConc && !hasGcPin) Some(mapNew())
     else {
-        let hasExportsOrCbs = programHasExportsOrCallbacks(prog);
         if (!rcAllowMtReachNarrowing(isIncrementalDev, hasExportsOrCbs, false)) None
         else {
             let adtReg = prog.coreAdtReg;
@@ -550,7 +571,7 @@ def computeMtReachableTypes(
                                     None -> bailout <- true,
                                     Some(cfd) -> {
                                         let hasNonSendFv = any(cfd.fnFvs, (fv: VarDecl) ->
-                                            typeIsIntrinsicNonSendIn(adtReg, nonSendMemoLocal, schemeBody(fv.vscm))
+                                            typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemoLocal, schemeBody(fv.vscm))
                                         );
                                         let (sigKey, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, clsTy);
                                         if (!rcCanReuseSemanticKey(hasTv, trunc)) bailout <- true
@@ -587,7 +608,7 @@ def computeMtReachableTypes(
                 if (!@bailout) {
                     scanTerm(g.gvInit);
                     let deepImm = mapGet(globalDeepImm, g.gvName) ?? rcTypeIsDeeplyImmutablePureIn(layout, adtReg, g.gvTy);
-                    let isNonSend = typeIsIntrinsicNonSendIn(adtReg, nonSendMemoLocal, g.gvTy);
+                    let isNonSend = mapGet(globalNonSend, g.gvName) ?? typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemoLocal, g.gvTy);
                     let mtBeforeShell = rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, hasConc);
                     if (mtBeforeShell) {
                         workRev <- Cons((g.gvTy, false), @workRev)
@@ -704,7 +725,8 @@ pub def buildRcClassifyCtxWithOverrides(
     forceHasConc: Bool,
     forceHasGcPin: Bool,
     forceHasL3Eff: Bool,
-    isIncrementalDev: Bool
+    isIncrementalDev: Bool,
+    hasExternalExports: Bool
 ): RcClassifyCtx = {
     let inlinePlan =
         if (enableInlineCells && !isFreestandingMode()) computeInlineCellPlan(prog)
@@ -721,21 +743,24 @@ pub def buildRcClassifyCtxWithOverrides(
         mapNew(),
         mapNew()
     );
-    let hasConc = forceHasConc || programHasConcurrency(prog);
+    let hasExportsOrCbs = hasExternalExports || programHasExportsOrCallbacks(prog);
+    let hasConc = forceHasConc || hasExportsOrCbs || programHasConcurrency(prog);
     let hasGcPin = forceHasGcPin || programHasGcPin(prog);
     let globalDeepImm: Map String Bool = mapWithCapacity(64);
+    let globalNonSend: Map String Bool = mapWithCapacity(64);
     let hasMtGlobal = {
         let nsMemo: Map String Bool = mapWithCapacity(64);
         let found = cell false;
         forEach(prog.coreGlobals, (g: GlobalValDef) -> {
             let deepImm = rcTypeIsDeeplyImmutablePureIn(layout, prog.coreAdtReg, g.gvTy);
+            let isNonSend = typeIsIntrinsicNonSendIn(layout, prog.coreAdtReg, nsMemo, g.gvTy);
             mapInsert(globalDeepImm, g.gvName, deepImm);
-            let isNonSend = typeIsIntrinsicNonSendIn(prog.coreAdtReg, nsMemo, g.gvTy);
+            mapInsert(globalNonSend, g.gvName, isNonSend);
             if (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, true)) found <- true
         });
         @found
     };
-    let mtReach = computeMtReachableTypes(prog, layout, globalDeepImm, hasConc, hasGcPin, isIncrementalDev);
+    let mtReach = computeMtReachableTypes(prog, layout, globalDeepImm, globalNonSend, hasConc, hasGcPin, hasExportsOrCbs, isIncrementalDev);
     RcClassifyCtx {
         rccProg: prog,
         rccLayout: layout,
@@ -744,6 +769,8 @@ pub def buildRcClassifyCtxWithOverrides(
         rccProgramHasGcPin: hasGcPin,
         rccProgramHasMtGlobal: hasMtGlobal,
         rccGlobalDeepImm: globalDeepImm,
+        rccGlobalNonSend: globalNonSend,
+        rccHasExternalExports: hasExternalExports,
         rccIsIncrementalDev: isIncrementalDev,
         rccProgramHasL3Eff: forceHasL3Eff || programHasL3Effects(prog),
         rccMtReachable: mtReach,
@@ -756,10 +783,10 @@ pub def buildRcClassifyCtxWithOverrides(
 }
 
 pub def buildRcClassifyCtxWithMode(prog: CoreProgram, enableInlineCells: Bool, isIncrementalDev: Bool): RcClassifyCtx =
-    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, isIncrementalDev)
+    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, isIncrementalDev, false)
 
 pub def buildRcClassifyCtx(prog: CoreProgram, enableInlineCells: Bool): RcClassifyCtx =
-    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, false)
+    buildRcClassifyCtxWithOverrides(prog, enableInlineCells, false, false, false, false, false)
 
 def typeHasTyVarRc(ty: Type): Bool = match ty {
     TyVar(_) -> true,
@@ -976,84 +1003,122 @@ def typeHasAlwaysMtHandleRec(adtReg: Map String AdtInfo, ty: Type, visiting: Lis
 }
 
 // Structural `!Send` check aligned with `core.modes.checkTypeNonSend`:
-//   - Only intrinsic `!Send` handles (`Cell`, `MutArray`, `Ptr`, `ScopedPtr`, `ForeignPtr`),
-//     `ImmArray` element payloads, tuples, and user ADTs whose **actual substituted field types**
-//     contain an intrinsic `!Send` type return `true`.
-//   - Unused phantom type arguments on user ADTs (e.g. `Token (Cell Int)` where `a` never
-//     appears in any field) are NEVER treated as `!Send` evidence.
-//   - Unknown constructors, closures, `TyVar`, depth/size truncation, and non-regular
-//     polymorphic recursion conservatively return `false` (may be `Send`), never suppressing
-//     closure expansion or forcing `RcStOnly`.
-def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String, depth: Int): Bool =
-    if (depth >= 32 || !typeSizeWithinBudget(ty, 96)) false
+//   - Returns `(isNonSend, hitBudget)`:
+//   - Intrinsic `!Send` heads (`Cell`, `MutArray`, `Ptr`, `ScopedPtr`, `ForeignPtr`) are
+//     recognized immediately regardless of payload type size.
+//   - User ADTs traverse ONLY actual substituted variant fields (`applyExplicitSubst(ft, sub)`),
+//     never scanning unused phantom type arguments.
+//   - Budget/depth truncation returns `(false, true)` (conservative `Send` / unknown) and is
+//     NEVER cached in `nonSendMemo` (gated by verified `rcCanCacheNonSendResult` + arrow-preserving
+//     `rcTypeCacheKeyIn`).
+def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String, depth: Int): (Bool, Bool) =
+    if (depth >= 32) (false, true)
     else match ty {
-        TyVoid -> false,
-        TyVar(_) -> false,
-        TyFresh(_) -> false,
-        TyArr(_, _, _, _) -> false,
-        TyTuple(es) -> any(es, t -> typeIsIntrinsicNonSendRec(adtReg, t, visiting, depth + 1)),
+        TyVoid -> (false, false),
+        TyVar(_) -> (false, false),
+        TyFresh(_) -> (false, false),
+        TyArr(_, _, _, _) -> (false, false),
+        TyTuple(es) ->
+            if (!typeSizeWithinBudget(ty, 96)) (false, true)
+            else {
+                let found = cell false;
+                let trunc = cell false;
+                forEach(es, t -> if (!@found) {
+                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, t, visiting, depth + 1);
+                    if (ns) found <- true;
+                    if (hb) trunc <- true
+                });
+                if (@found) (true, false) else (false, @trunc)
+            },
         TyCon(n) ->
-            if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") true
+            if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") (true, false)
             else if (isBuiltinScalarConName(adtReg, n)
-                || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont") false
-            else if (listContainsRcStr(visiting, n)) false
+                || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont") (false, false)
+            else if (listContainsRcStr(visiting, n)) (false, false)
             else match mapGet(adtReg, n) {
                 Some(ai) if (!ai.isCStruct) -> {
                     let nextVis = Cons(n, visiting);
-                    any(ai.variants, (vi: VariantInfo) ->
-                        any(vi.fieldTypes, ft -> typeIsIntrinsicNonSendRec(adtReg, ft, nextVis, depth + 1))
-                    )
+                    let found = cell false;
+                    let trunc = cell false;
+                    forEach(ai.variants, (vi: VariantInfo) -> if (!@found) {
+                        forEach(vi.fieldTypes, ft -> if (!@found) {
+                            let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, ft, nextVis, depth + 1);
+                            if (ns) found <- true;
+                            if (hb) trunc <- true
+                        })
+                    });
+                    if (@found) (true, false) else (false, @trunc)
                 },
-                _ -> false,
+                _ -> (false, false),
             },
         TyComp(_, _) -> {
             let bn = typeHeadName(ty) ?? "";
-            let targs = extractTypeArgs(ty);
-            if (bn == "Cell" || bn == "MutArray") true
+            if (bn == "Cell" || bn == "MutArray") (true, false)
             else if (bn == "Actor" || bn == "Simd" || bn == "MVar" || bn == "Chan" || bn == "Task"
-                || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") false
-            else if (bn == "ImmArray") any(targs, ta -> typeIsIntrinsicNonSendRec(adtReg, ta, visiting, depth + 1))
-            else if (bn == "") false
+                || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") (false, false)
+            else if (!typeSizeWithinBudget(ty, 96)) (false, true)
             else {
-                let instKey = adtInstKey(ty);
-                let baseKey = "$base:" + bn;
-                if (listContainsRcStr(visiting, instKey) || listContainsRcStr(visiting, baseKey)) false
-                else match mapGet(adtReg, bn) {
-                    Some(ai) if (!ai.isCStruct) -> {
-                        let nextVis = Cons(instKey, Cons(baseKey, visiting));
-                        let sub = buildPairMap(ai.typeParams, targs);
-                        any(ai.variants, (vi: VariantInfo) ->
-                            any(vi.fieldTypes, ft ->
-                                typeIsIntrinsicNonSendRec(adtReg, applyExplicitSubst(ft, sub), nextVis, depth + 1)
-                            )
-                        )
-                    },
-                    _ -> false,
+                let targs = extractTypeArgs(ty);
+                if (bn == "ImmArray") {
+                    let found = cell false;
+                    let trunc = cell false;
+                    forEach(targs, ta -> if (!@found) {
+                        let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, ta, visiting, depth + 1);
+                        if (ns) found <- true;
+                        if (hb) trunc <- true
+                    });
+                    if (@found) (true, false) else (false, @trunc)
+                } else if (bn == "") (false, false)
+                else {
+                    let instKey = adtInstKey(ty);
+                    let baseKey = "$base:" + bn;
+                    if (listContainsRcStr(visiting, instKey) || listContainsRcStr(visiting, baseKey)) (false, false)
+                    else match mapGet(adtReg, bn) {
+                        Some(ai) if (!ai.isCStruct) -> {
+                            let nextVis = Cons(instKey, Cons(baseKey, visiting));
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let found = cell false;
+                            let trunc = cell false;
+                            forEach(ai.variants, (vi: VariantInfo) -> if (!@found) {
+                                forEach(vi.fieldTypes, ft -> if (!@found) {
+                                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, applyExplicitSubst(ft, sub), nextVis, depth + 1);
+                                    if (ns) found <- true;
+                                    if (hb) trunc <- true
+                                })
+                            });
+                            if (@found) (true, false) else (false, @trunc)
+                        },
+                        _ -> (false, false),
+                    }
                 }
             }
         },
     }
 
 pub def typeIsIntrinsicNonSendIn(
+    layout: LayoutEnv,
     adtReg: Map String AdtInfo,
     nonSendMemo: Map String Bool,
     ty: Type
-): Bool =
-    if (!typeSizeWithinBudget(ty, 96)) false
-    else {
-        let key = adtInstKey(ty);
-        match mapGet(nonSendMemo, key) {
-            Some(v) -> v,
-            None -> {
-                let v = typeIsIntrinsicNonSendRec(adtReg, ty, Nil, 0);
-                mapInsert(nonSendMemo, key, v);
-                v
-            },
-        }
+): Bool = {
+    let (key, hasTv, keyTrunc) = rcTypeCacheKeyIn(layout, adtReg, ty);
+    if (!rcCanReuseSemanticKey(hasTv, keyTrunc)) {
+        let (v, _) = typeIsIntrinsicNonSendRec(adtReg, ty, Nil, 0);
+        v
+    } else match mapGet(nonSendMemo, key) {
+        Some(v) -> v,
+        None -> {
+            let (v, hitBudget) = typeIsIntrinsicNonSendRec(adtReg, ty, Nil, 0);
+            if (rcCanCacheNonSendResult(hasTv, keyTrunc, hitBudget)) {
+                mapInsert(nonSendMemo, key, v)
+            };
+            v
+        },
     }
+}
 
 def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
-    typeIsIntrinsicNonSendIn(ctx.rccProg.coreAdtReg, ctx.rccNonSendMemo, ty)
+    typeIsIntrinsicNonSendIn(ctx.rccLayout, ctx.rccProg.coreAdtReg, ctx.rccNonSendMemo, ty)
 
 def typeMayBePublishedMtIn(
     layout: LayoutEnv,
@@ -1067,7 +1132,7 @@ def typeMayBePublishedMtIn(
 ): Bool = match mtReachOpt {
     None -> {
         let heapTy = semanticUnwrapHeapTargetIn(layout, adtReg, ty0);
-        let isNonSend = typeIsIntrinsicNonSendIn(adtReg, nonSendMemo, heapTy);
+        let isNonSend = typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemo, heapTy);
         rcTypeMayBePublishedWithoutReachMap(isNonSend, isIncrementalDev, hasGcPin, hasMtGlobal)
     },
     Some(mtMap) -> {

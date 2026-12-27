@@ -1244,4 +1244,96 @@ for lbl, st in [("fwd", st_fwd), ("rev", st_rev)]:
 PY
 done
 
-echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D, R3 P1-1..P1-3 + P2-1/P2-2 regressions OK"
+# 23. R4 P1-1 CLI `--export` unifies external-entry policy across Core Perceus and Codegen emitter (`cli` + 4-CGU `largecli`)
+cat > "$TMP_DIR/p1_r4_1_cli.sdr" << 'EOF'
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+def make(n: Int): Int -> Int = {
+    let c = cell ((yes: Bool) -> if (yes) n else 0);
+    (x: Int) -> {
+        let old = @c;
+        c <- ((yes: Bool) -> if (yes) x else 0);
+        old(true)
+    }
+}
+def g: Int -> Int = make(8)
+pub def tick(n: Int): Int = g(n)
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + tick(@i);
+        i <- @i + 1
+    };
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --export tick --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r4_1_cli$EXE_EXT" "$TMP_DIR/p1_r4_1_cli.sdr"
+OUT_CLI=$("$TMP_DIR/p1_r4_1_cli$EXE_EXT")
+if [ "$OUT_CLI" != "1997009:0" ]; then
+    echo "FAIL [p1_r4_1_cli]: expected 1997009:0, got $OUT_CLI"
+    exit 1
+fi
+cp "$TMP_DIR/p1_r4_1_cli.sdr" "$TMP_DIR/p1_r4_1_largecli.sdr"
+for k in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do
+    echo "pub def extra${k}(n: Int): Int = n + ${k}" >> "$TMP_DIR/p1_r4_1_largecli.sdr"
+done
+"$SIDRA_BIN" build --no-project --no-cache --export tick \
+    --export extra0 --export extra1 --export extra2 --export extra3 --export extra4 --export extra5 \
+    --export extra6 --export extra7 --export extra8 --export extra9 --export extra10 --export extra11 \
+    --export extra12 --export extra13 --export extra14 --export extra15 --export extra16 --export extra17 \
+    --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r4_1_largecli$EXE_EXT" "$TMP_DIR/p1_r4_1_largecli.sdr"
+OUT_LCLI=$("$TMP_DIR/p1_r4_1_largecli$EXE_EXT")
+if [ "$OUT_LCLI" != "1997009:0" ]; then
+    echo "FAIL [p1_r4_1_largecli]: expected 1997009:0, got $OUT_LCLI"
+    exit 1
+fi
+
+# 24. R4 P1-2 Per-global complete `(deepImm, isNonSend)` sharing + arrow-preserving NonSend cache key across 7/8/9/10-arg thresholds (`budget`)
+for NARGS in 7 8 9 10; do
+    "$PYTHON" - "$NARGS" "$TMP_DIR/p1_r4_2_budget_${NARGS}.sdr" << 'PY'
+import sys
+n = int(sys.argv[1])
+ty = "(" + ",".join(["Int"] * n) + ") -> Int"
+params = ",".join(f"x{i}:Int" for i in range(n))
+body = "n+" + "+".join(f"x{i}" for i in range(n))
+src = f"""use std.str.intToStr
+use sys.rc.{{trim, liveBytes}}
+use std.conc.{{mvarNew, mvarTake}}
+data Box a {{ c: Cell (a,a,a,a,a,a,a,a,a,a), n: Int }}
+type F = {ty}
+def make(n: Int): Box F = {{
+    let f = ({params}) -> {body};
+    Box {{ c: cell (f,f,f,f,f,f,f,f,f,f), n: n }}
+}}
+def g: Box F = make(8)
+pub def keep(x: Box (Int -> Int)): Int -> Int = (i: Int) -> x.n + i
+def main(): Void = {{
+    let n = mvarTake(mvarNew(5));
+    let f = (i: Int) -> i + n;
+    let q = keep(Box {{ c: cell (f,f,f,f,f,f,f,f,f,f), n: n }});
+    let c = g.c;
+    trim();
+    let b = liveBytes();
+    let z = make(n);
+    c <- @(z.c);
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(q(1)) + ":" + intToStr(e - b))
+}}
+"""
+open(sys.argv[2], "w", encoding="utf-8").write(src)
+PY
+    "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r4_2_budget_${NARGS}$EXE_EXT" "$TMP_DIR/p1_r4_2_budget_${NARGS}.sdr"
+    OUT_BUD=$("$TMP_DIR/p1_r4_2_budget_${NARGS}$EXE_EXT")
+    if [ "$OUT_BUD" != "6:0" ]; then
+        echo "FAIL [p1_r4_2_budget_${NARGS}]: expected 6:0, got $OUT_BUD"
+        exit 1
+    fi
+done
+
+echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D, R3 P1-1..P1-3, R4 P1-1..P1-2 + P2-1/P2-2 regressions OK"

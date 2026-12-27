@@ -1009,7 +1009,7 @@ def _submit_d1_tasks(
 
     - Positive whole-repo `--check-wired`, `tools/ir_stack_verify`, `conc.sdr`,
       `wave2a_arith_theorems`, `patBindsTarget`, and all
-      7 inductive protocols (with full vacuity checking) ALWAYS run.
+      inductive protocols (with full vacuity checking) ALWAYS run.
     - Contract-strength & protocol mutation suites run concurrently when
       `run_mutants=True` (default locally, `main`, Nightly, and verify PRs).
     """
@@ -1990,6 +1990,18 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "rcCanReuseSemanticKey",
                 ),
                 (
+                    "p1_non_send_cache_allows_budget",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated)",
+                    "rcCanCacheNonSendResult",
+                ),
+                (
+                    "p1_non_send_cache_allows_truncated",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                    "= !hasTyVar && !hitBudget",
+                    "rcCanCacheNonSendResult",
+                ),
+                (
                     "p1_u16_ignores_user_adt",
                     "= isFreestanding && !isUserAdt",
                     "= isFreestanding",
@@ -2051,14 +2063,20 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 ),
                 (
                     "p1_global_emit_ignores_deep_imm",
-                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)",
-                    "= !isNonSend && (analysisHasConc || emitHasExportsOrCbs)",
+                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)",
+                    "= !isNonSend && (coreHasConc || hasExportsOrCbs)",
                     "rcGlobalEmitShouldPromoteMt",
                 ),
                 (
-                    "p1_global_emit_ignores_exports",
-                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)",
-                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc)",
+                    "p1_global_emit_composed_mismatches_core",
+                    "    requires (hasExportsOrCbs ==> coreHasConc)\n        && (hasExportsOrCbs ==> !hasActiveMtMap)",
+                    "    requires (hasExportsOrCbs ==> !hasActiveMtMap)",
+                    "rcGlobalEmitShouldPromoteMt",
+                ),
+                (
+                    "p1_global_emit_composed_drops_mt_global",
+                    "        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)",
+                    "",
                     "rcGlobalEmitShouldPromoteMt",
                 ),
                 (

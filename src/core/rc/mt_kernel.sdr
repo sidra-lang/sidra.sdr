@@ -15,7 +15,7 @@
 //   - `rcDupBiasedFast=rcDupBiasedSpec`   (unsigned biased fast-path == canonical spec on full `int32`)
 //   - `rcDropBiasedFast=rcDropBiasedSpec` (unsigned biased fast-path == canonical spec on full `int32`)
 
-use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeRank}
+use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeRank, rcClassifyMode}
 
 // ============================================================================
 // 1. Six Cross-Thread Publish Boundaries (RFC §2)
@@ -193,6 +193,25 @@ pub verified def rcCanReuseSemanticKey(
         && (truncated ==> !r)
         && ((!hasTyVar && !truncated) ==> r)
 = !hasTyVar && !truncated
+
+// Structural `!Send` memoization gate:
+// A computed `!Send` classification may be cached and reused across lookups ONLY when:
+//   1. the semantic key is exact (`rcCanReuseSemanticKey(hasTyVar, keyTruncated)` —
+//      preserves arrow signatures, contains no unresolved `TyVar`, and was not truncated), AND
+//   2. the traversal did NOT hit its depth/size budget (`!hitBudget`).
+// Budget-truncated traversals conservatively return `false` (may be `Send`) and MUST NOT
+// be cached or conflated with exact classifications of differently-sized signatures.
+pub verified def rcCanCacheNonSendResult(
+    hasTyVar: Bool,
+    keyTruncated: Bool,
+    hitBudget: Bool
+): Bool
+    ensures r ->
+        (hasTyVar ==> !r)
+        && (keyTruncated ==> !r)
+        && (hitBudget ==> !r)
+        && ((rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget) ==> r)
+= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget
 
 // Freestanding `UInt16` scalar gate:
 // Matches `core.layout.isBuiltinUInt16Con` so user-defined `data UInt16 { ... }` in hosted
@@ -373,26 +392,56 @@ pub verified def rcGlobalNeedsMtBeforeImmortal(
         && (r <==> (!deeplyImmutable && !isNonSend && programHasConc))
 = !deeplyImmutable && !isNonSend && programHasConc
 
-// Global initialization MT-promotion emission gate sharing the exact precomputed
-// `(deepImm, isNonSend)` facts with closed-world reachability analysis:
-//   - Proves that whenever `emitPromotes == true`, EITHER closed-world analysis
-//     seeded the global (`analysisHasConc`), OR `hasMtReachMap == false` (exports/
-//     callbacks force the no-map fallback where `programHasMtGlobal` is set).
+// Composed Core + Emitter global MT-promotion gate sharing the exact precomputed
+// per-global `(deepImm, isNonSend)` facts and unified external-entry concurrency policy:
+//   - Requires unified external-entry policy (`hasExportsOrCbs ==> coreHasConc`),
+//     no active closed-world narrowing map when external entries exist (`hasExportsOrCbs ==> !hasActiveMtMap`),
+//     and `hasMtGlobal` set whenever any global promotes.
+//   - Proves by direct composition of `rcGlobalNeedsMtBeforeImmortal`,
+//     `rcTypeMayBePublishedWithoutReachMap`, `rcShouldSpecializeStOnly`, `rcClassifyMode`,
+//     and `rcResolveFieldMode` that whenever `promoted == true`, BOTH Core (`Perceus`)
+//     and Emitter (`rc_emit`) and their field-mode meet resolve every captured heap object
+//     (whether `Send` or `!Send`) to `RcBiasedMt` (never `RcStOnly`).
 pub verified def rcGlobalEmitShouldPromoteMt(
     deepImm: Bool,
     isNonSend: Bool,
-    analysisHasConc: Bool,
-    emitHasExportsOrCbs: Bool,
-    hasMtReachMap: Bool
+    coreHasConc: Bool,
+    hasExportsOrCbs: Bool,
+    hasActiveMtMap: Bool,
+    isIncrementalDev: Bool,
+    hasGcPin: Bool,
+    hasMtGlobal: Bool
 ): Bool
-    requires hasMtReachMap ==> !emitHasExportsOrCbs
-    ensures emitPromotes ->
-        (emitPromotes <==> rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs))
-        && (emitPromotes ==> (
-            rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc)
-            || (!hasMtReachMap && rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, true))
+    requires (hasExportsOrCbs ==> coreHasConc)
+        && (hasExportsOrCbs ==> !hasActiveMtMap)
+        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)
+    ensures promoted ->
+        (promoted ==> (
+            !deepImm && !isNonSend && (coreHasConc || hasExportsOrCbs)
+            && {
+                let emitHasConc = coreHasConc || hasExportsOrCbs;
+                let mayPubSend =
+                    if (hasActiveMtMap) true
+                    else rcTypeMayBePublishedWithoutReachMap(false, isIncrementalDev, hasGcPin, hasMtGlobal);
+                let mayPubNonSend =
+                    if (hasActiveMtMap) true
+                    else rcTypeMayBePublishedWithoutReachMap(true, isIncrementalDev, hasGcPin, hasMtGlobal);
+                let coreStSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubSend);
+                let coreStNonSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubNonSend);
+                let emitStSend = rcShouldSpecializeStOnly(true, false, true, false, emitHasConc, hasGcPin, mayPubSend);
+                let emitStNonSend = rcShouldSpecializeStOnly(true, false, true, false, emitHasConc, hasGcPin, mayPubNonSend);
+                let coreMSend = rcClassifyMode(true, false, !coreStSend, !coreStSend && (coreHasConc || hasGcPin));
+                let coreMNonSend = rcClassifyMode(true, false, !coreStNonSend, !coreStNonSend && (coreHasConc || hasGcPin));
+                let emitMSend = rcClassifyMode(true, false, !emitStSend, !emitStSend && (emitHasConc || hasGcPin));
+                let emitMNonSend = rcClassifyMode(true, false, !emitStNonSend, !emitStNonSend && (emitHasConc || hasGcPin));
+                coreMSend == RcBiasedMt && coreMNonSend == RcBiasedMt
+                    && emitMSend == RcBiasedMt && emitMNonSend == RcBiasedMt
+                    && rcResolveFieldMode(true, coreMSend, emitMSend) == RcBiasedMt
+                    && rcResolveFieldMode(true, coreMNonSend, emitMNonSend) == RcBiasedMt
+            }
         ))
-= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)
+        && ((!deepImm && !isNonSend && (coreHasConc || hasExportsOrCbs)) ==> promoted)
+= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)
 
 // Direct-MT concurrency/FFI box allocation decision:
 // Only allocate with `rc = -1` and statically upgrade inner RC fields to MT when BOTH:
