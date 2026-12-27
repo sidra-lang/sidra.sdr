@@ -2219,13 +2219,23 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rc_cp_auto_return_writes_wrong_next_wait",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+            ),
+            (
+                "rc_cp_push_normal_final_return_wrong_next_wait",
+                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
+            ),
+            (
+                "rc_cp_buffered_touch_final_return_wrong_next_wait",
+                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
             ),
             (
                 "rc_cp_full_collect_return_writes_wrong_next_wait",
-                "    let post = CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
-                "    let post = CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
             ),
         ]
         if run_mutants:

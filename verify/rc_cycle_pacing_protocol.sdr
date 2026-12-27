@@ -34,12 +34,11 @@
 //      `protocolStep_bufferedTouch`: external pre-state inputs + actual post-state outputs
 //      forbid missed triggers, premature triggers, AND progress loss (`newSinceCc` cleared
 //      on a non-triggering `bufferedTouch` even when `purpleLen >= baseThreshold`).
-//   4. Honest capped/uncapped amortized pacing (`excessLive = max(0, workAcc - 4 * logicalWhiteCount)`):
-//      - Uncapped (`2 * excessLive <= maxAdapt`): exact `newNextWait == 2 * excessLive`
-//        (`2 * workAcc <= 8 * logicalWhiteCount + newNextWait`).
-//      - Capped (`2 * excessLive > maxAdapt`): exact `newNextWait == maxAdapt`.
-//      - Enforced identically on BOTH automatic passes AND `protocolStep_fullCollect` (rejecting
-//        `fullCollect` over-cooling or dropped-cooldown mutants!).
+//   4. Structural post-state wait binding (`s.nextWait == s.expectedNextWait` directly in
+//      `protocolInvariant`, where `expectedNextWait` is computed independently from external
+//      inputs `stepA, stepB, logicalWhiteCount` without calling `rcCycleNextWait`): falsifies
+//      ANY mismatch in `rcCycleNextWait` OR in ANY final returned record's `nextWait` field
+//      across automatic, buffered-touch, reconfig, and manual `fullCollect` paths!
 //   5. Real FIFO index mapping & starvation-free progress via `rcCycleFifoPopSrcIdx` /
 //      `rcCycleFifoShiftSrcIdx`, and progress-preserving idempotent `rcCycleReconfigStep`
 //      (`outWait == min(newBudget, newThresh)` on real config change).
@@ -57,6 +56,10 @@ data CyclePacingProtoState {
     purpleLen: Int,
     newSinceCc: Int,
     nextWait: Int,
+    // Independent specification shadow for `nextWait`, derived strictly from external inputs
+    // and directly equated to `nextWait` inside `protocolInvariant` (`s.nextWait == s.expectedNextWait`)
+    // so NO final return record can miswrite `nextWait`!
+    expectedNextWait: Int,
     // Global tuning
     baseThreshold: Int,
     budget: Int,
@@ -85,6 +88,7 @@ def protocolInit(): CyclePacingProtoState = CyclePacingProtoState {
     purpleLen: 0,
     newSinceCc: 0,
     nextWait: 0,
+    expectedNextWait: 0,
     baseThreshold: 1024,
     budget: 256,
     trackedActive: false,
@@ -100,20 +104,20 @@ def protocolInit(): CyclePacingProtoState = CyclePacingProtoState {
     fifoProgressOk: true,
 }
 
-// Helper: independent post-state wait specification evaluated directly on ACTUAL returned
-// `post.purpleLen` and `post.nextWait` from external inputs (`stepA`, `stepB`, `logicalWhiteCount`).
-def expectedNextWaitOk(
+// Pure independent specification of the expected post-collection `nextWait` from external
+// inputs (`stepA`, `stepB`, `logicalWhiteCount`) and remaining length `remLen`. Never calls
+// `rcCycleNextWait`; equated directly to `s.nextWait` inside `protocolInvariant`.
+def computeExpectedNextWait(
     baseThreshold: Int,
     budget: Int,
-    actualRemLen: Int,
+    remLen: Int,
     stepA: Int,
     stepB: Int,
-    logicalWhiteCount: Int,
-    actualWait: Int
-): Bool
+    logicalWhiteCount: Int
+): Int
     requires baseThreshold >= 1 && baseThreshold <= 1048576
     requires budget >= 1 && budget <= 1048576
-    requires actualRemLen >= 0
+    requires remLen >= 0
     requires stepA >= 0 && stepA <= 1048576
     requires stepB >= 0 && stepB <= 1048576
     requires logicalWhiteCount >= 0 && logicalWhiteCount <= 1048576
@@ -122,12 +126,11 @@ def expectedNextWaitOk(
     let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;
     let maxAdapt = if (baseThreshold > 262144) baseThreshold else 262144;
     if (excessLive > 0) {
-        actualWait >= 2
-        && (if (excessLive * 2 <= maxAdapt) actualWait == excessLive * 2 else actualWait == maxAdapt)
-    } else if (actualRemLen >= baseThreshold) {
-        actualWait == 0
+        if (excessLive * 2 <= maxAdapt) excessLive * 2 else maxAdapt
+    } else if (remLen >= baseThreshold) {
+        0
     } else {
-        actualWait == (if (budget < baseThreshold) budget else baseThreshold)
+        if (budget < baseThreshold) budget else baseThreshold
     }
 }
 
@@ -174,6 +177,7 @@ def applyFifoAutoCollect(
     let workAcc = rcCycleAccumWorkSteps(acc1, stepB);
     let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;
     let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);
+    let expNextWait = computeExpectedNextWait(s.baseThreshold, s.budget, rem, stepA, stepB, logicalWhiteCount);
     // After ANY excess-live pass (`excessLive > 0`) or sub-threshold pass (`rem < baseThreshold`),
     // immediate re-trigger with `newSinceCc == 0` MUST be false on BOTH push & buffered touch!
     let trigAutoAfter = rcCycleShouldAutoTrigger(
@@ -185,18 +189,6 @@ def applyFifoAutoCollect(
     let noLivelockAfter =
         if (excessLive > 0 || rem < s.baseThreshold) (!trigAutoAfter && !trigBufAfter)
         else (newNextWait == 0 && trigBufAfter);
-    // Exact amortized pacing check: enforces BOTH lower AND upper bound on `excessLive > 0`
-    // (explicitly distinguishing uncapped linear vs `maxAdapt`-capped regimes!).
-    let maxAdapt = if (s.baseThreshold > 262144) s.baseThreshold else 262144;
-    let liveOk =
-        if (excessLive > 0) {
-            newNextWait >= 2
-            && (if (excessLive * 2 <= maxAdapt) newNextWait == excessLive * 2 else newNextWait == maxAdapt)
-        } else if (rem >= s.baseThreshold) {
-            newNextWait == 0
-        } else {
-            newNextWait == (if (s.budget < s.baseThreshold) s.budget else s.baseThreshold)
-        };
     let takeOk =
         takeN >= 1 && takeN <= curLen && takeN <= effBudget
         && (s.nextWait <= s.budget ==> takeN <= s.budget)
@@ -205,6 +197,7 @@ def applyFifoAutoCollect(
         purpleLen: rem,
         newSinceCc: 0,
         nextWait: newNextWait,
+        expectedNextWait: expNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: nextTrActive,
@@ -216,7 +209,7 @@ def applyFifoAutoCollect(
         drainStepOk: s.drainStepOk,
         pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk,
-        livePacingOk: s.livePacingOk && liveOk,
+        livePacingOk: s.livePacingOk && (excessLive > 0 ==> newNextWait >= 2),
         fifoProgressOk: s.fifoProgressOk && fifoOk,
     }
 }
@@ -224,8 +217,8 @@ def applyFifoAutoCollect(
 // 1. Normal unblocked new push (`rcPossibleRootImpl` unbuffered branch):
 //    Calls production `rcCycleOnNewPushStep`. External pre-state inputs + actual post-state
 //    outputs enforce BOTH mandatory triggering when due AND non-triggering when not due.
-//    Notice `unblockedRun` stays `s.unblockedRun` UNCONDITIONALLY regardless of `stepA`, `stepB`,
-//    or `logicalWhiteCount` — proving cross-batch queue boundedness for ALL workloads!
+//    `expectedNextWait` is computed independently in the final returned record and checked
+//    by `protocolInvariant` (`s.nextWait == s.expectedNextWait`).
 def protocolStep_pushNormal(
     s: CyclePacingProtoState,
     stepA: Int,
@@ -251,6 +244,7 @@ def protocolStep_pushNormal(
                 purpleLen: nextLen,
                 newSinceCc: nextNew,
                 nextWait: s.nextWait,
+                expectedNextWait: s.expectedNextWait,
                 baseThreshold: s.baseThreshold,
                 budget: s.budget,
                 trackedActive: true,
@@ -270,6 +264,7 @@ def protocolStep_pushNormal(
                 purpleLen: nextLen,
                 newSinceCc: nextNew,
                 nextWait: s.nextWait,
+                expectedNextWait: s.expectedNextWait,
                 baseThreshold: s.baseThreshold,
                 budget: s.budget,
                 trackedActive: true,
@@ -286,30 +281,25 @@ def protocolStep_pushNormal(
             };
             applyFifoAutoCollect(sPushed, nextLen, stepA, stepB, logicalWhiteCount, s.unblockedRun)
         };
-    // External contract verified on ACTUAL `post` outputs (independent of `shouldTrig`!):
-    //   - When due (`mustTrigger`), `take = pushedLen - post.purpleLen` is in `[1, effBudget]`,
-    //     `post.newSinceCc == 0`, AND when `s.unblockedRun` holds, `post.purpleLen < s.baseThreshold`
-    //     (guaranteeing net queue delta `<= 0` across every full wait-and-collect wave!).
-    //   - When not due (`!mustTrigger`), `post` MUST NOT collect and preserves `nextWait`.
     let pushContractOk =
         if (mustTrigger) {
             post.purpleLen < pushedLen
             && pushedLen - post.purpleLen <= effBudget
             && post.newSinceCc == 0
             && (!s.unblockedRun || post.purpleLen < s.baseThreshold)
-            && expectedNextWaitOk(
-                s.baseThreshold, s.budget, post.purpleLen,
-                stepA, stepB, logicalWhiteCount, post.nextWait
-            )
         } else {
             post.purpleLen == pushedLen
             && post.newSinceCc == pushedNew
             && post.nextWait == s.nextWait
         };
+    let finalExpWait =
+        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)
+        else s.expectedNextWait;
     CyclePacingProtoState {
         purpleLen: post.purpleLen,
         newSinceCc: post.newSinceCc,
         nextWait: post.nextWait,
+        expectedNextWait: finalExpWait,
         baseThreshold: post.baseThreshold,
         budget: post.budget,
         trackedActive: post.trackedActive,
@@ -339,6 +329,7 @@ def protocolStep_pushWhileDropBlocked(s: CyclePacingProtoState): CyclePacingProt
         purpleLen: nextLen,
         newSinceCc: nextNew,
         nextWait: s.nextWait,
+        expectedNextWait: s.expectedNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: true,
@@ -382,6 +373,7 @@ def protocolStep_bufferedTouch(
                 purpleLen: s.purpleLen,
                 newSinceCc: s.newSinceCc,
                 nextWait: s.nextWait,
+                expectedNextWait: s.expectedNextWait,
                 baseThreshold: s.baseThreshold,
                 budget: s.budget,
                 trackedActive: s.trackedActive,
@@ -399,27 +391,24 @@ def protocolStep_bufferedTouch(
         } else {
             applyFifoAutoCollect(s, s.purpleLen, stepA, stepB, logicalWhiteCount, false)
         };
-    // External contract verified on ACTUAL `post` outputs (independent of `shouldTrig`!):
-    // Enforces `post.newSinceCc == s.newSinceCc` on non-triggering touches (catching
-    // threshold-gated progress-clearing mutants!) and `post.newSinceCc == 0` on triggering touches.
     let drainOk =
         if (inDrainMode) {
             post.purpleLen < s.purpleLen
             && s.purpleLen - post.purpleLen <= s.budget
             && post.newSinceCc == 0
-            && expectedNextWaitOk(
-                s.baseThreshold, s.budget, post.purpleLen,
-                stepA, stepB, logicalWhiteCount, post.nextWait
-            )
         } else {
             post.purpleLen == s.purpleLen
             && post.newSinceCc == s.newSinceCc
             && post.nextWait == s.nextWait
         };
+    let finalExpWait =
+        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)
+        else s.expectedNextWait;
     CyclePacingProtoState {
         purpleLen: post.purpleLen,
         newSinceCc: post.newSinceCc,
         nextWait: post.nextWait,
+        expectedNextWait: finalExpWait,
         baseThreshold: post.baseThreshold,
         budget: post.budget,
         trackedActive: post.trackedActive,
@@ -456,6 +445,7 @@ def protocolStep_reconfig(s: CyclePacingProtoState, reqThresh: Int, reqBudget: I
         purpleLen: s.purpleLen,
         newSinceCc: outNew,
         nextWait: outWait,
+        expectedNextWait: if (sameCfg) s.expectedNextWait else expectChangedWait,
         baseThreshold: newTh,
         budget: newBg,
         trackedActive: s.trackedActive,
@@ -473,8 +463,8 @@ def protocolStep_reconfig(s: CyclePacingProtoState, reqThresh: Int, reqBudget: I
 }
 
 // 5. Explicit `sys.rc.collectCycles()` (`fullCollect == true`): drains entire `purple_buf`
-//    and enforces the EXACT `rcCycleNextWait` pacing law on `post.nextWait` (rejecting both
-//    dropped-cooldown and `maxAdapt` over-cooling mutants on the manual collection path!).
+//    in a single direct return record; `protocolInvariant` directly checks
+//    `s.nextWait == s.expectedNextWait`, eliminating any possibility of post-check copy drift!
 def protocolStep_fullCollect(
     s: CyclePacingProtoState,
     stepA: Int,
@@ -491,10 +481,12 @@ def protocolStep_fullCollect(
     let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);
     let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;
     let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);
-    let post = CyclePacingProtoState {
+    let expNextWait = computeExpectedNextWait(s.baseThreshold, s.budget, rem, stepA, stepB, logicalWhiteCount);
+    CyclePacingProtoState {
         purpleLen: rem,
         newSinceCc: 0,
         nextWait: newNextWait,
+        expectedNextWait: expNextWait,
         baseThreshold: s.baseThreshold,
         budget: s.budget,
         trackedActive: false,
@@ -506,30 +498,8 @@ def protocolStep_fullCollect(
         drainStepOk: s.drainStepOk,
         pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk,
-        livePacingOk: s.livePacingOk,
+        livePacingOk: s.livePacingOk && (excessLive > 0 ==> newNextWait >= 2),
         fifoProgressOk: s.fifoProgressOk && takeN == s.purpleLen,
-    };
-    let fullWaitOk = expectedNextWaitOk(
-        s.baseThreshold, s.budget, post.purpleLen,
-        stepA, stepB, logicalWhiteCount, post.nextWait
-    );
-    CyclePacingProtoState {
-        purpleLen: post.purpleLen,
-        newSinceCc: post.newSinceCc,
-        nextWait: post.nextWait,
-        baseThreshold: post.baseThreshold,
-        budget: post.budget,
-        trackedActive: post.trackedActive,
-        trackedIdx: post.trackedIdx,
-        triggerDeferred: post.triggerDeferred,
-        unblockedRun: post.unblockedRun,
-        budgetBoundOk: post.budgetBoundOk,
-        noBurstLivelock: post.noBurstLivelock,
-        drainStepOk: post.drainStepOk,
-        pushTriggerContractOk: post.pushTriggerContractOk,
-        progressPreservedOk: post.progressPreservedOk,
-        livePacingOk: post.livePacingOk && fullWaitOk,
-        fifoProgressOk: post.fifoProgressOk,
     }
 }
 
@@ -537,6 +507,8 @@ def protocolInvariant(s: CyclePacingProtoState): Bool =
     s.purpleLen >= 0 && s.purpleLen <= 1073741824
     && s.newSinceCc >= 0 && s.newSinceCc <= 1048576
     && s.nextWait >= 0 && s.nextWait <= 1048576
+    && s.expectedNextWait >= 0 && s.expectedNextWait <= 1048576
+    && s.nextWait == s.expectedNextWait
     && s.baseThreshold >= 1 && s.baseThreshold <= 1048576
     && s.budget >= 1 && s.budget <= 1048576
     && (!s.trackedActive ==> s.trackedIdx == 0)
