@@ -80,6 +80,7 @@ CFLAGS_COLD = $(CFLAGS) -Oz
 STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 DEV_OPT    ?= -O1
+DEV_LTO    ?= 0
 HOST_SIDRA ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(BUILD_DIR)/sidra0$(EXE_EXT)"; fi)
 DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(RUNTIME_STAGE0_LIB)))
 
@@ -101,7 +102,7 @@ all: stage2
 dev: | $(BUILD_DIR)
 	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
 	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) $(RUNTIME_STAGE0_LIB); fi
-	$(HOST_ENV) CC="$(CC)" "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
+	$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)

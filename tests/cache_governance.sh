@@ -1306,5 +1306,41 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     )
     assert run_cmd([str(sib_out_b)], cwd=proj, env=env_sib).stdout.strip() == "42"
 
+    # (15e-2) Unverified sibling gen dirs (empty `.meta` or mismatched `gen` ID) MUST NOT be promoted from
+    for bad_tag, bad_meta in [
+        ("empty_meta", ""),
+        ("wrong_gen", "#sidra-gen-v1\ngen\tg_0000000000000000\nexe\t/tmp/fake\nfp\tabcdef\n"),
+    ]:
+        bad_cache = tmp / f"sib_bad_{bad_tag}"
+        bad_out = tmp / f"sib_bad_{bad_tag}_out{exe_ext}"
+        fake_gen = bad_cache / "gen" / "g_deadbeefdeadbeef"
+        shutil.copytree(gen_b / "cgu", fake_gen / "cgu")
+        (fake_gen / ".meta").write_text(bad_meta, encoding="utf-8")
+        r_bad = run_cmd(
+            [str(sib_bin_a), "build", "--release", "--runtime", str(sidra_rt), "-o", str(bad_out)],
+            cwd=proj,
+            env=make_env(sib_home, bad_cache, {"SIDRA_CACHE_STATS": "1", "SIDRA_CACHE_NO_AUTO_GC": "1"}),
+        )
+        m_bad = re.search(r"cgu_hit=(\d+)\s+cgu_miss=(\d+)", r_bad.stderr)
+        assert m_bad and int(m_bad.group(1)) == 0 and int(m_bad.group(2)) > 0, (
+            f"A1 P1-3 ({bad_tag}): promoted from unverified sibling gen! stderr:\n{r_bad.stderr}"
+        )
+
+    # (15e-3) SIDRA_TARGET_CPU=native MUST disable cross-generation CGU promotion (microarchitecture safety)
+    nat_cache = tmp / "sib_native_cpu_cache"
+    nat_out_a = tmp / f"sib_nat_a{exe_ext}"
+    nat_out_b = tmp / f"sib_nat_b{exe_ext}"
+    env_nat = make_env(sib_home, nat_cache, {
+        "SIDRA_CACHE_STATS": "1",
+        "SIDRA_CACHE_NO_AUTO_GC": "1",
+        "SIDRA_TARGET_CPU": "native",
+    })
+    run_cmd([str(sib_bin_a), "build", "--release", "--runtime", str(sidra_rt), "-o", str(nat_out_a)], cwd=proj, env=env_nat)
+    r_nat_b = run_cmd([str(sib_bin_b), "build", "--release", "--runtime", str(sidra_rt), "-o", str(nat_out_b)], cwd=proj, env=env_nat)
+    m_nat = re.search(r"cgu_hit=(\d+)\s+cgu_miss=(\d+)", r_nat_b.stderr)
+    assert m_nat and int(m_nat.group(1)) == 0 and int(m_nat.group(2)) > 0, (
+        f"A1 P1-3 (SIDRA_TARGET_CPU=native): must not promote across sibling gens! stderr:\n{r_nat_b.stderr}"
+    )
+
 print("PASS [cache_governance]: XDG resolution, 2-hex sharding, Tier-1 generations/installed protection, Tier-2 lazy-touch/TTL/watch-live, Tier-3 byte-cap/auto-GC/tie-break, O_NOFOLLOW symlinks, strict ownership/FIFO/custom-clean, OS RW lock fail-closed/in-flight safety, overflow checks, R1 regressions, sibling-gen CGU promotion & concurrency verified")
 PYEOF

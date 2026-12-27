@@ -201,8 +201,10 @@ def classify(
         ("run-verify" in labels) or any(SMT_MUTANTS_RE.match(f) for f in files)
     )
     # B5: full-compiler `--contracts=check` runtime build (`_run_d2`) runs on `main` /
-    # Nightly / `workflow_dispatch` or explicit `run-verify` / `run-all` PR opt-in.
-    run_smt_d2 = run_smt and ("run-verify" in labels)
+    # Nightly / `workflow_dispatch`, verify-surface PRs (`SMT_MUTANTS_RE`), or `run-verify` / `run-all`.
+    run_smt_d2 = run_smt and (
+        ("run-verify" in labels) or any(SMT_MUTANTS_RE.match(f) for f in files)
+    )
     run_windows = ("run-windows" in labels) or any(WINDOWS_RE.match(f) for f in files)
     run_macos = ("run-macos" in labels) or any(MACOS_RE.match(f) for f in files)
     run_ecosystem = ("run-ecosystem" in labels) or any(matches_ecosystem(f) for f in files)

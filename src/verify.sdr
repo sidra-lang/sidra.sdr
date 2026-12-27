@@ -592,19 +592,46 @@ def evalConstructComposite(
     (st2, Some(sym))
 }
 
-/// Gate for optional Sound-by-Verification auto loop invariant/decreases synthesis:
-/// skips redundant Z3 candidate probing when the loop already carries BOTH explicit
-/// user `invariant` and explicit user `decreases` clauses.
-pub verified def shouldRunAutoLoopInfer(
-    emitObs: Bool,
-    inAutoProbe: Bool,
-    hasUserInvs: Bool,
-    hasUserDec: Bool
-): Bool
-    ensures r -> (r <==> (emitObs && !inAutoProbe && !(hasUserInvs && hasUserDec)))
-    ensures r -> ((!emitObs || inAutoProbe) ==> !r)
-    ensures r -> ((hasUserInvs && hasUserDec) ==> !r)
-= emitObs && !inAutoProbe && !(hasUserInvs && hasUserDec)
+/// Decoupled strategy for pure helper calls in symbolic verification:
+/// separates mathematical UF congruence (`(__uf_fn_f args)`) from 1-step body unfolding
+/// so suppressing nonlinear-multiplication body expansion never disables UF congruence.
+pub data PureCallStrategy {
+    PcsOpaque,
+    PcsUfOnly,
+    PcsUnfoldOnly,
+    PcsUnfoldAndUf,
+} : Eq
+
+pub verified def decidePureCallStrategy(
+    basePureReflect: Bool,
+    strictEquiv: Bool,
+    boundAdtDepth: Int,
+    readsHeap: Bool,
+    hasEnsures: Bool,
+    hasNonLinearMul: Bool,
+    canUnfoldStrict: Bool,
+    boundedRecAllowed: Bool,
+    skipAutoSum: Bool,
+    canExpandFuel: Bool,
+    recDepthOk: Bool
+): PureCallStrategy
+    requires boundAdtDepth >= 0
+    ensures s -> ((basePureReflect && !strictEquiv && !readsHeap) <==> (s == PcsUfOnly || s == PcsUnfoldAndUf))
+    ensures s -> ((!strictEquiv && boundAdtDepth == 0 && hasEnsures && hasNonLinearMul && !canUnfoldStrict && !boundedRecAllowed) ==> (s == PcsOpaque || s == PcsUfOnly))
+    ensures s -> (strictEquiv ==> (s == PcsOpaque || s == PcsUnfoldOnly))
+    ensures s -> ((strictEquiv && canUnfoldStrict && !skipAutoSum && canExpandFuel && recDepthOk) ==> s == PcsUnfoldOnly)
+    ensures s -> ((boundAdtDepth > 0 && boundedRecAllowed && !skipAutoSum && canExpandFuel && recDepthOk) ==> (s == PcsUnfoldOnly || s == PcsUnfoldAndUf))
+    ensures s -> ((skipAutoSum || !canExpandFuel || !recDepthOk) ==> (s == PcsOpaque || s == PcsUfOnly))
+= {
+    let allowUf = basePureReflect && !strictEquiv && !readsHeap;
+    let suppressNonLinearBody = !strictEquiv && boundAdtDepth == 0 && hasEnsures && hasNonLinearMul;
+    let allowPureBody = basePureReflect && !suppressNonLinearBody;
+    let allowUnfold = (allowPureBody || canUnfoldStrict || boundedRecAllowed) && !skipAutoSum && canExpandFuel && recDepthOk;
+    if (allowUf && allowUnfold) PcsUnfoldAndUf
+    else if (allowUf) PcsUfOnly
+    else if (allowUnfold) PcsUnfoldOnly
+    else PcsOpaque
+}
 
 def termHasNonConstMul(tm: TaggedTerm): Bool = match tm.tnode {
     TmBin(OpMul, a, b) ->
@@ -4125,18 +4152,15 @@ def evalUserOrUnknownCallDir(
                     _ -> false,
                 };
                 let hasNoFvs = match callee.fsFvs { Nil -> true, _ -> false };
-                let skipNonLinearUnfold =
-                    !ctx.vcStrictEquivCalls
-                    && ctx.vcBoundAdtDepth == 0
-                    && hasEns
-                    && termHasNonConstMul(callee.fsBody);
-                let allowPureReflect =
+                let basePureReflect =
                     reflectTrustPlan.ctpAllowPureReflect
-                    && !skipNonLinearUnfold
                     && !mapContains(ctx.vcBlockedByCycle, nm)
                     && noPassedMut
                     && hasNoFvs
                     && !mapContains(ctx.vcFacts.noUnfold, nm);
+                let hasNonLinearMul =
+                    if (hasEns && !ctx.vcStrictEquivCalls && ctx.vcBoundAdtDepth == 0) termHasNonConstMul(callee.fsBody)
+                    else false;
 
                 // Exhaustion uses the ordinary non-unfolding case (UF when
                 // eligible, otherwise a fresh result or unmodeled value).
@@ -4165,13 +4189,37 @@ def evalUserOrUnknownCallDir(
                 let recDepthOk = boundAdtCanUnfoldRec(ctx.vcBoundAdtDepth, unfoldStackCnt);
                 let usedBoundedRec =
                     boundedRecAllowed
-                    && (mapContains(ctx.vcBlockedByCycle, nm) || unfoldStackCnt > 0 || !allowPureReflect);
-                let canUnfold = (allowPureReflect || canUnfoldStrict || boundedRecAllowed) && !skipUnfoldForAutoSum && canExpand(ctx) && recDepthOk;
+                    && (mapContains(ctx.vcBlockedByCycle, nm) || unfoldStackCnt > 0 || !basePureReflect);
+                let pureCallPlan = decidePureCallStrategy(
+                    basePureReflect,
+                    ctx.vcStrictEquivCalls,
+                    ctx.vcBoundAdtDepth,
+                    mapContains(ctx.vcFacts.readsHeap, nm),
+                    hasEns,
+                    hasNonLinearMul,
+                    canUnfoldStrict,
+                    boundedRecAllowed,
+                    skipUnfoldForAutoSum,
+                    canExpand(ctx),
+                    recDepthOk
+                );
+                let allowPureUf = match pureCallPlan {
+                    PcsUfOnly -> true,
+                    PcsUnfoldAndUf -> true,
+                    PcsOpaque -> false,
+                    PcsUnfoldOnly -> false,
+                };
+                let canUnfold = match pureCallPlan {
+                    PcsUnfoldOnly -> true,
+                    PcsUnfoldAndUf -> true,
+                    PcsOpaque -> false,
+                    PcsUfOnly -> false,
+                };
 
                 // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
                 // are pure immutable values and body does not read Cell/Array containers.
                 let pureUfExprOpt = (declsIn: List SmtDecl, rsort: SmtSort) -> {
-                    if (!allowPureReflect || ctx.vcStrictEquivCalls || mapContains(ctx.vcFacts.readsHeap, nm)) {
+                    if (!allowPureUf) {
                         (declsIn, None)
                     } else {
                         let collectPure = (ps: List VarDecl, avs: List (Option String), sRev: List SmtSort, aRev: List SmtTerm) ->
@@ -4954,9 +5002,8 @@ def evalJoinLoopRec(
     // assumed only after Z3 returns `unsat`, without duplicating user-facing invariant obligations).
     // When the user omitted `decreases`, also synthesize and prove a termination measure.
     let needAutoDec = match decOpt { None -> true, Some(_) -> false };
-    let hasUserInvs = match invs { Nil -> false, _ -> true };
     let (autoInvs, autoDecOpt) =
-        if (shouldRunAutoLoopInfer(emitObs, ctx.vcInAutoProbe, hasUserInvs, !needAutoDec))
+        if (emitObs && !ctx.vcInAutoProbe)
             inferAutoLoopContracts(
                 ctx, st, sp, modCells, modArrs, @hasOpaque, true,
                 loopSpec.jsName, loopSpec.jsParams, None, loopSpec.jsBody,
@@ -5250,10 +5297,8 @@ def evalWhile(
     };
 
     // Sound-by-Verification auto-inferred monotonic loop invariants (proved inside `probeAutoInvSet`)
-    let hasUserInvsW = match invs { Nil -> false, _ -> true };
-    let hasUserDecW = match @decOpt { Some(_) -> true, None -> false };
     let (autoInvsW, _) =
-        if (shouldRunAutoLoopInfer(emitObs, ctx.vcInAutoProbe, hasUserInvsW, hasUserDecW))
+        if (emitObs && !ctx.vcInAutoProbe)
             inferAutoLoopContracts(
                 ctx, st, sp, modCells, modArrs, @hasOpaque, false,
                 "", Nil, Some(cond), actualBody, None, None, false, evalTerm

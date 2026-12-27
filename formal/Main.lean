@@ -38,25 +38,25 @@ private def checkProgramParallel (prog : Program) : IO (Except String Unit) := d
   let sendAdts := computeSendAdts prog.adts
   if !checkSendAdtsClosed Δ sendAdts then
     return .error "internal error: computed Send ADT set is not closed"
-  let numWorkers : Nat := 8
+  let numWorkers : Nat := 4
   let funChunks := splitChunks numWorkers prog.funs
   let allFunChunks := splitChunks numWorkers allFuns
   let typeTasks := funChunks.map (fun chunk =>
-    Task.spawn (prio := .dedicated) fun () => checkFunList Δ Φ sendAdts chunk)
+    Task.spawn fun () => checkFunList Δ Φ sendAdts chunk)
   let exhTasks := allFunChunks.map (fun chunk =>
-    Task.spawn (prio := .dedicated) fun () => checkProgramExhaustive Δ chunk)
+    Task.spawn fun () => checkProgramExhaustive Δ chunk)
   let escBodyTasks := allFunChunks.map (fun chunk =>
-    Task.spawn (prio := .dedicated) fun () =>
+    Task.spawn fun () =>
       if chunk.all (fun fd => exprHasNoLocs fd.body && exprClosedUnderParams fd.params fd.body) then
         .ok ()
       else
         .error "program contains invalid static function body (runtime loc or unbound variable)")
-  let escSpecTask := Task.spawn (prio := .dedicated) fun () =>
+  let escSpecTask := Task.spawn fun () =>
     if !(noDupIdents (prog.stackAllocs.map FnStackSpec.fnName)) then
       .error "duplicate function entry in stack-allocs specifications"
     else
       checkProgramEscapeSpecsFast funMap prog.stackAllocs
-  let gcTask := Task.spawn (prio := .dedicated) fun () =>
+  let gcTask := Task.spawn fun () =>
     match checkEmittedGcMasks prog.layoutAdts prog.hasGcMasks prog.gcMasks with
     | .error err => .error err
     | .ok () =>

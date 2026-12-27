@@ -1407,17 +1407,43 @@ def _submit_d1_tasks(
             "def main(): Void = ()\n",
         ),
         (
-            "dead_def_prune_allow_user_sym",
-            "verified def canPruneDeadDefBind(allowPrune: Bool, isDeclConst: Bool, isUserSym: Bool, refCount: Int): Bool\n"
-            "    ensures r -> (r <==> (allowPrune && isDeclConst && !isUserSym && refCount == 1))\n"
-            "= allowPrune && isDeclConst && refCount == 1\n"
+            "pure_call_strategy_drop_uf_on_nonlinear",
+            "data PureCallStrategy { PcsOpaque, PcsUfOnly, PcsUnfoldOnly, PcsUnfoldAndUf } : Eq\n"
+            "verified def decidePureCallStrategy(\n"
+            "    basePureReflect: Bool, strictEquiv: Bool, boundAdtDepth: Int, readsHeap: Bool,\n"
+            "    hasEnsures: Bool, hasNonLinearMul: Bool, canUnfoldStrict: Bool,\n"
+            "    boundedRecAllowed: Bool, skipAutoSum: Bool, canExpandFuel: Bool, recDepthOk: Bool\n"
+            "): PureCallStrategy\n"
+            "    requires boundAdtDepth >= 0\n"
+            "    ensures s -> ((basePureReflect && !strictEquiv && !readsHeap) <==> (s == PcsUfOnly || s == PcsUnfoldAndUf))\n"
+            "    ensures s -> ((!strictEquiv && boundAdtDepth == 0 && hasEnsures && hasNonLinearMul && !canUnfoldStrict && !boundedRecAllowed) ==> (s == PcsOpaque || s == PcsUfOnly))\n"
+            "= {\n"
+            "    let suppressNonLinearBody = !strictEquiv && boundAdtDepth == 0 && hasEnsures && hasNonLinearMul;\n"
+            "    let allowPure = basePureReflect && !suppressNonLinearBody;\n"
+            "    let allowUf = allowPure && !strictEquiv && !readsHeap;\n"
+            "    let allowUnfold = (allowPure || canUnfoldStrict || boundedRecAllowed) && !skipAutoSum && canExpandFuel && recDepthOk;\n"
+            "    if (allowUf && allowUnfold) PcsUnfoldAndUf\n"
+            "    else if (allowUf) PcsUfOnly\n"
+            "    else if (allowUnfold) PcsUnfoldOnly\n"
+            "    else PcsOpaque\n"
+            "}\n"
             "def main(): Void = ()\n",
         ),
         (
-            "auto_loop_infer_ignore_user_contracts",
-            "verified def shouldRunAutoLoopInfer(emitObs: Bool, inAutoProbe: Bool, hasUserInvs: Bool, hasUserDec: Bool): Bool\n"
-            "    ensures r -> (r <==> (emitObs && !inAutoProbe && !(hasUserInvs && hasUserDec)))\n"
-            "= emitObs && !inAutoProbe\n"
+            "sibling_cgu_allow_native_cpu",
+            "data SiblingCguPolicy { ScpDeny, ScpPromote } : Eq\n"
+            "verified def decideSiblingCguPromotion(\n"
+            "    noCache: Bool, isNativeCpu: Bool, isSameGen: Bool, metaVerified: Bool,\n"
+            "    shardDirKind: Int, fileKind: Int, fileBytes: Int\n"
+            "): SiblingCguPolicy\n"
+            "    ensures r -> (noCache ==> r == ScpDeny)\n"
+            "    ensures r -> (isNativeCpu ==> r == ScpDeny)\n"
+            "    ensures r -> (isSameGen ==> r == ScpDeny)\n"
+            "    ensures r -> (!metaVerified ==> r == ScpDeny)\n"
+            "    ensures r -> ((shardDirKind != 2 || fileKind != 1 || fileBytes <= 0) ==> r == ScpDeny)\n"
+            "= if (noCache || isSameGen || !metaVerified) ScpDeny\n"
+            "  else if (shardDirKind != 2 || fileKind != 1 || fileBytes <= 0) ScpDeny\n"
+            "  else ScpPromote\n"
             "def main(): Void = ()\n",
         ),
     ]
@@ -9218,7 +9244,60 @@ def main(): Void = ()
         assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
         assert not any(o["fn"] == "continueNoStep" and o["kind"] == "decreases" for o in d["obligations"]), d
 
-    print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
+        # 7. Hybrid partial user invariant + explicit decreases MUST still auto-infer exit upper bound (`@i <= n`)
+        r, d = verify_json("hybrid_partial_inv_count_to_n", """
+verified def countToN(n: Int): Int
+    requires n >= 0 && n <= 1000
+    ensures r -> r == n
+= {
+    let i = cell 0;
+    while (@i < n)
+        invariant @i >= 0
+        decreases n - @i
+    {
+        i <- @i + 1
+    };
+    @i
+}
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, (
+            f"hybrid partial user invariant + decreases lost auto-inferred upper bound:\n{d}"
+        )
+
+        # 8. Nonlinear-multiplication body unfolding suppression MUST preserve pure UF congruence (`a == b ==> sq(a) == sq(b)`)
+        r, d = verify_json("nonlinear_uf_congruence_ok", """
+verified def sq(x: Int): Int
+    ensures r -> (x == 0 ==> r == 0)
+= x * x
+
+verified def sqCong(a: Int, b: Int): Bool
+    requires a == b
+    ensures r -> r
+= sq(a) == sq(b)
+
+def main(): Void = ()
+""")
+        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, (
+            f"nonlinear UF congruence failed:\n{d}"
+        )
+
+        r, d = verify_json("nonlinear_uf_congruence_neg", """
+verified def sq(x: Int): Int
+    ensures r -> (x == 0 ==> r == 0)
+= x * x
+
+verified def sqCongBad(a: Int, b: Int): Bool
+    ensures r -> r
+= sq(a) == sq(b)
+
+def main(): Void = ()
+""")
+        assert r.returncode == 1 and not d["ok"] and d["failed"] >= 1, (
+            f"negative control sqCongBad must be refuted:\n{d}"
+        )
+
+    print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases, hybrid user+auto invariants, nonlinear UF congruence & private helper auto-summaries verified")
 
 
 def test_verify_v4a_soundness_and_ux(sidra: str, runtime: str, z3_bin: str) -> None:

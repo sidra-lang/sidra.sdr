@@ -225,7 +225,7 @@ def main():
             r"blocking|embed|noalloc|write.?barrier|safepoint|card.?table|symlink|junction|"
             r"cache.?governance|c_sources|thinlto|response\.rsp|pal|partabulate|immarray|"
             r"thread|mutex|socket|tcp|udp|mmap)\b"
-            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|122|128|139|140|161|168|173|177|178|183)\."
+            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|122|128|139|140|161|168|173|177|178|183|1243)\."
             r")",
             re.IGNORECASE,
         )
