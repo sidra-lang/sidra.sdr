@@ -1008,8 +1008,8 @@ def _submit_d1_tasks(
     """Submit all independent D1 verification units concurrently to `pool`.
 
     - Positive whole-repo `--check-wired`, `tools/ir_stack_verify`, `conc.sdr`,
-      `evacCopyBudgetBytes`, `wave2a_arith_theorems`, `patBindsTarget`, and all
-      7 inductive protocols (with full vacuity checking) ALWAYS run.
+      `wave2a_arith_theorems`, `patBindsTarget`, and all
+      inductive protocols (with full vacuity checking) ALWAYS run.
     - Contract-strength & protocol mutation suites run concurrently when
       `run_mutants=True` (default locally, `main`, Nightly, and verify PRs).
     """
@@ -1902,12 +1902,12 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
                 ), (mname, dm)
 
-        # Pure Perceus RC Wave R3: Biased ST->MT `--equiv` proofs
+        # Pure Perceus RC Wave R3 + Wave P1: Biased ST->MT `--equiv` proofs & specialization mutants
         rc_mt_kernel_path = repo_root / "src" / "core" / "rc" / "mt_kernel.sdr"
         assert rc_mt_kernel_path.exists(), f"Missing {rc_mt_kernel_path}"
         r_mteq = run([
             sidra, "verify", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
+            "--src-root", str(repo_root / "src"),
             "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
             "--equiv", "rcDropStOnlyFast=rcDropBiasedOnSt",
             "--equiv", "rcDupBiasedFast=rcDupBiasedSpec",
@@ -1926,14 +1926,198 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             mt_eq_mut.write_text(mt_k_base.replace(mt_eq_old, mt_eq_new, 1), encoding="utf-8", newline="\n")
             rm_eq = run([
                 sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
+                "--src-root", str(repo_root / "src"),
                 "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
                 "--json", "--solver", z3_bin, str(mt_eq_mut),
             ])
             assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
 
+            # Wave P1 negative mutants covering every production ST/MT, semantic-key, UInt16,
+            # actor-thunk, slot-sync, field-mode, CGU-cache, and linkonce-symbol decision kernel
+            p1_mt_mutants = [
+                (
+                    "p1_st_spec_ignores_always_mt",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                    "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                    "rcShouldSpecializeStOnly",
+                ),
+                (
+                    "p1_st_spec_ignores_publish_flag",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || isHeapBox)",
+                    "rcShouldSpecializeStOnly",
+                ),
+                (
+                    "p1_nomap_ignores_mt_global",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin",
+                    "rcTypeMayBePublishedWithoutReachMap",
+                ),
+                (
+                    "p1_nomap_ignores_gc_pin",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasMtGlobal",
+                    "rcTypeMayBePublishedWithoutReachMap",
+                ),
+                (
+                    "p1_nomap_ignores_inc_dev",
+                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                    "= !isIntrinsicNonSend || programHasGcPin || programHasMtGlobal",
+                    "rcTypeMayBePublishedWithoutReachMap",
+                ),
+                (
+                    "p1_mt_reach_allows_incremental",
+                    "= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout",
+                    "= !hasExportsOrCallbacks && !hadConservativeBailout",
+                    "rcAllowMtReachNarrowing",
+                ),
+                (
+                    "p1_mt_closure_drops_unrestricted_nonsend",
+                    "= !sendOnlySeed || !closureCapturesNonSend",
+                    "= !closureCapturesNonSend",
+                    "rcMtClosureSeedCanExpand",
+                ),
+                (
+                    "p1_mt_visit_skips_full_upgrade",
+                    "    else if (prevState == 1) {\n        if (sendOnly) (false, 1) else (true, 2)\n    }",
+                    "    else if (prevState == 1) {\n        (false, 1)\n    }",
+                    "rcMtVisitChannelUpgrade",
+                ),
+                (
+                    "p1_sem_key_allows_truncated",
+                    "= !hasTyVar && !truncated",
+                    "= !hasTyVar",
+                    "rcCanReuseSemanticKey",
+                ),
+                (
+                    "p1_non_send_cache_allows_budget",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated)",
+                    "rcCanCacheNonSendResult",
+                ),
+                (
+                    "p1_non_send_cache_allows_truncated",
+                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                    "= !hasTyVar && !hitBudget",
+                    "rcCanCacheNonSendResult",
+                ),
+                (
+                    "p1_u16_ignores_user_adt",
+                    "= isFreestanding && !isUserAdt",
+                    "= isFreestanding",
+                    "rcBuiltinUInt16IsScalar",
+                ),
+                (
+                    "p1_actor_init_crosses_thread",
+                    "= !isActorInit && isConcBoundary",
+                    "= isConcBoundary",
+                    "rcThunkResultCrossesThread",
+                ),
+                (
+                    "p1_mut_slot_drops_mt_container",
+                    "= containerMode == RcBiasedMt || programHasGcPin",
+                    "= programHasGcPin",
+                    "rcMutSlotNeedsMtSync",
+                ),
+                (
+                    "p1_resolve_field_downgrades_boxed",
+                    "= if (!isOuterUpperBound) fieldMode\n    else match (outerMode, fieldMode) {",
+                    "= if (false) fieldMode\n    else match (outerMode, fieldMode) {",
+                    "rcResolveFieldMode",
+                ),
+                (
+                    "p1_resolve_field_drops_st_st",
+                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcStOnly,",
+                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcNone,",
+                    "rcResolveFieldMode",
+                ),
+                (
+                    "p1_cgu_cache_skips_mt_reach",
+                    "= hasConc && !hasExports && !hasCallbacks && hasMtReachMap",
+                    "= false",
+                    "rcCguPreCacheIncludeMtReachKeys",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_reserved",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_rt_fns",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_inc_dev",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_mt_global",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_global_emit_ignores_deep_imm",
+                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)",
+                    "= !isNonSend && (coreHasConc || hasExportsOrCbs)",
+                    "rcGlobalEmitShouldPromoteMt",
+                ),
+                (
+                    "p1_global_emit_composed_mismatches_core",
+                    "    requires (hasExportsOrCbs ==> coreHasConc)\n        && (hasExportsOrCbs ==> !hasActiveMtMap)",
+                    "    requires (hasExportsOrCbs ==> !hasActiveMtMap)",
+                    "rcGlobalEmitShouldPromoteMt",
+                ),
+                (
+                    "p1_global_emit_composed_drops_mt_global",
+                    "        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)",
+                    "",
+                    "rcGlobalEmitShouldPromoteMt",
+                ),
+                (
+                    "p1_linkonce_ignores_reserved",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                    "= isMultiCgu && !isCompact && !isWindows && !inCoreFns",
+                    "rcSharedHelperCanUseLinkOnce",
+                ),
+                (
+                    "p1_linkonce_ignores_core_fn",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms",
+                    "rcSharedHelperCanUseLinkOnce",
+                ),
+                (
+                    "p1_policy_id_aliases_quiescent",
+                    "    + (if (mayCycle) 2 else 0)\n    + (if (allowQuiescent) 1 else 0)",
+                    "    + (if (mayCycle) 2 else 0)",
+                    "rcHelperPolicyId",
+                ),
+            ]
+            for mname, old_s, new_s, fn_nm in p1_mt_mutants:
+                assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(mt_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"Wave P1 mt_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert len(failed_obs) == 1, (mname, dm)
+                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
+                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
+                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
+
         mut_tag = f"{len(rc_hdr_mutants)} mutants" if run_mutants else "fast"
-        print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv")
+        print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv + Wave P1 mutants")
 
 
 def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
@@ -6004,7 +6188,7 @@ def main() -> int:
             pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
             pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
             pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root),
+            pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root, run_mutants),
             pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
             pool.submit(_run_shared_calls, sidra, z3_bin),
             pool.submit(_run_solver_dispatch, sidra_abs, z3_bin),
@@ -6351,7 +6535,7 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
         print("PASS [stage1b_builtin_verify_collision]: `verify std.conc` resolves deterministically to <builtin>/std.conc while `./std.conc` and disk `<builtin>/local_ok.sdr` verify local functions")
 
 
-def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
+def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, run_mutants: bool = True) -> None:
     """Verify freestanding runtime pure arithmetic kernels and unsigned/UInt16 SMT soundness."""
     rt_src = str(repo_root / "runtime" / "src")
     sidra_abs = str(Path(sidra).resolve())
@@ -6388,33 +6572,34 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
     assert p_rc["functions"] >= 33 and p_rc["proved"] >= 44 and p_rc["failed"] == 0 and p_rc["unknown"] == 0, (
         f"unexpected freestanding rc_types.sdr verify summary: {p_rc}"
     )
-    rc_kernel_base = (repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr").read_text(encoding="utf-8")
-    rc_types_base = rc_types_path.read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="sidra_rc_kernel_mut_") as mtd:
-        rc_k_mutants = [
-            ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
-            ("rc_st_dec_off_by_one", "    t != 0 && t < 2147483646", "    t != 0 && t < 2147483645", "rcIsStFastDec"),
-            ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
-            ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
-            ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
-        ]
-        for mname, old_s, new_s, fn_nm in rc_k_mutants:
-            assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
-            mp = Path(mtd) / f"{mname}.sdr"
-            mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
-            assert rm.returncode != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
-        # Freestanding large-map overflow mutant
-        mut_t = Path(mtd) / "rc_types_mut.sdr"
-        old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
-        new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
-        assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
-        mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
-        rm_lm = run([
-            sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
-        ])
-        assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
+    if run_mutants:
+        rc_kernel_base = (repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr").read_text(encoding="utf-8")
+        rc_types_base = rc_types_path.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="sidra_rc_kernel_mut_") as mtd:
+            rc_k_mutants = [
+                ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
+                ("rc_st_dec_off_by_one", "    t != 0 && t < 2147483646", "    t != 0 && t < 2147483645", "rcIsStFastDec"),
+                ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
+                ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
+                ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
+            ]
+            for mname, old_s, new_s, fn_nm in rc_k_mutants:
+                assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
+                mp = Path(mtd) / f"{mname}.sdr"
+                mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
+                assert rm.returncode != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+            # Freestanding large-map overflow mutant
+            mut_t = Path(mtd) / "rc_types_mut.sdr"
+            old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
+            new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
+            assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
+            mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
+            rm_lm = run([
+                sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
+                "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
+            ])
+            assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
 
     # 1c. Verify Wave R3 freestanding Biased ST->MT runtime kernels (`runtime/src/rc_mt.sdr`) + negative mutants
     rc_mt_path = repo_root / "runtime" / "src" / "rc_mt.sdr"
@@ -6427,31 +6612,32 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path) -
     assert p_rcmt["functions"] >= 3 and p_rcmt["proved"] >= 3 and p_rcmt["failed"] == 0 and p_rcmt["unknown"] == 0, (
         f"unexpected freestanding rc_mt.sdr verify summary: {p_rcmt}"
     )
-    rc_mt_base = rc_mt_path.read_text(encoding="utf-8")
-    with tempfile.TemporaryDirectory(prefix="sidra_rc_mt_mut_") as mtd:
-        rc_mt_mutants = [
-            (
-                "rc_mt_work_cap_overflow",
-                "    else if (cap > 576460752303423487) 0\n    else cap * 2",
-                "    else cap * 2",
-                "rcMtWorkNextCap",
-            ),
-            (
-                "rc_mt_skip_ptr_array",
-                "= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
-                "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
-                "rcMtNeedsChildScan",
-            ),
-        ]
-        for mname, old_s, new_s, fn_nm in rc_mt_mutants:
-            assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
-            mp = Path(mtd) / f"{mname}.sdr"
-            mp.write_text(rc_mt_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
-                "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
-            ])
-            assert rm.returncode != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+    if run_mutants:
+        rc_mt_base = rc_mt_path.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="sidra_rc_mt_mut_") as mtd:
+            rc_mt_mutants = [
+                (
+                    "rc_mt_work_cap_overflow",
+                    "    else if (cap > 576460752303423487) 0\n    else cap * 2",
+                    "    else cap * 2",
+                    "rcMtWorkNextCap",
+                ),
+                (
+                    "rc_mt_skip_ptr_array",
+                    "= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                    "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                    "rcMtNeedsChildScan",
+                ),
+            ]
+            for mname, old_s, new_s, fn_nm in rc_mt_mutants:
+                assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
+                mp = Path(mtd) / f"{mname}.sdr"
+                mp.write_text(rc_mt_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
+                ])
+                assert rm.returncode != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
 
     # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
     with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:

@@ -2,15 +2,20 @@
 // (`core.rc.mt_kernel`)
 //
 // Zero-dependency Spec-First single source of truth shared by:
-//   - `src/core/rc/classify.sdr`      (static `!Send` / non-concurrent ST-only specialization & publish boundary classification)
-//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade before shell immortalization & unbox fast-move threshold)
-//   - `verify/rc_conc_handoff_protocol.sdr` (unbounded inductive proof of cross-thread publish & zero ST/MT race)
+//   - `src/core/rc/classify.sdr`      (static `!Send` / publish-boundary ST-only specialization,
+//                                      semantic key reuse gate, freestanding UInt16 scalar gate)
+//   - `src/codegen/rc_emit.sdr`       (global ST->MT upgrade, actor/task thunk boxing, mutable slot sync,
+//                                      field mode resolution, shared helper policy & unbox fast-move)
+//   - `src/codegen/ir.sdr`            (multi-CGU `linkonce_odr` shared helper symbol reservation gate)
+//   - `src/build_cache.sdr`           (multi-CGU pre-cache RC reachability fingerprint gate)
 //
 // Proves via `sidra verify --equiv`:
 //   - `rcDupStOnlyFast=rcDupBiasedOnSt`   (ST-only dup == Biased dup on `rc in [0, INT32_MAX]`)
 //   - `rcDropStOnlyFast=rcDropBiasedOnSt` (ST-only drop == Biased drop on `rc in [0, INT32_MAX]`)
 //   - `rcDupBiasedFast=rcDupBiasedSpec`   (unsigned biased fast-path == canonical spec on full `int32`)
 //   - `rcDropBiasedFast=rcDropBiasedSpec` (unsigned biased fast-path == canonical spec on full `int32`)
+
+use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeRank, rcClassifyMode}
 
 // ============================================================================
 // 1. Six Cross-Thread Publish Boundaries (RFC §2)
@@ -63,28 +68,313 @@ pub verified def rcPublishRequiresMarkMt(kind: ConcPublishKind): Bool
 //   2. Always-MT runtime handles (`MVar`/`Chan`/`Task`/`Actor`/`CancelHandle`/`AtomicInt`/`$EffCont`)
 //      start at `rc = -1` and MUST NEVER use `RcStOnly`.
 //   3. Programs with zero concurrency boundaries and zero `gcPin` specialize ALL RC types to `RcStOnly`.
-//   4. In concurrent programs without `gcPin`, boxed `!Send` heap objects (`Cell`, `MutArray`,
-//      `ForeignPtr`, boxed `!Send` ADTs) cannot cross any of the 6 publish boundaries, so their
-//      own header `rc` stays strictly non-negative (`[0, INT32_MAX]`) and specializes to `RcStOnly`.
+//   4. In concurrent or `gcPin` programs, a boxed heap type specializes to `RcStOnly` IF AND ONLY IF
+//      closed-world reachability proves it is unreachable from every runtime MT promotion entry
+//      (concurrency publish boundaries, MT-promoted global initializers, and `gcPin`, including all
+//      captured free variables of reachable closures) -> `!typeMayBePublishedMt`.
+//      Whenever `typeMayBePublishedMt == true`, NO type (even `!Send`) may be forced to `RcStOnly`.
 //   5. Unboxed aggregates (`isHeapBox == false`, e.g. `(Cell Int, String)`) have no outer header;
-//      their mode is resolved per-field (`rcModeJoin`), so this predicate returns `false` in
-//      concurrent programs to prevent dropping an MT `Send` field through an ST-only helper.
+//      their mode is resolved per-field (`rcModeJoin` / `rcResolveFieldMode`), so this predicate
+//      returns `false` in concurrent programs to avoid downgrading an MT field.
 pub verified def rcShouldSpecializeStOnly(
     needsRc: Bool,
     isConfined: Bool,
     isHeapBox: Bool,
-    isNonSend: Bool,
     hasAlwaysMtHandle: Bool,
     programHasConc: Bool,
-    programHasGcPin: Bool
+    programHasGcPin: Bool,
+    typeMayBePublishedMt: Bool
 ): Bool
     ensures r ->
         ((!needsRc || isConfined || hasAlwaysMtHandle) ==> !r)
+        && (((programHasConc || programHasGcPin) && typeMayBePublishedMt) ==> !r)
         && ((needsRc && !isConfined && !hasAlwaysMtHandle && !programHasConc && !programHasGcPin) ==> r)
-        && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && isNonSend && !programHasGcPin) ==> r)
-        && ((r && (programHasConc || programHasGcPin)) ==> (isHeapBox && isNonSend && !programHasGcPin && !hasAlwaysMtHandle))
+        && ((needsRc && !isConfined && !hasAlwaysMtHandle && isHeapBox && !typeMayBePublishedMt) ==> r)
+        && ((r && (programHasConc || programHasGcPin)) ==>
+            (isHeapBox && !hasAlwaysMtHandle && !typeMayBePublishedMt))
 = needsRc && !isConfined && !hasAlwaysMtHandle
-    && ((!programHasConc && !programHasGcPin) || (isHeapBox && isNonSend && !programHasGcPin))
+    && ((!programHasConc && !programHasGcPin)
+        || (isHeapBox && !typeMayBePublishedMt))
+
+// Fallback publish-reachability decision when closed-world `mtReach` map is unavailable
+// (C exports/callbacks, incremental `--dev`, or conservative bailout):
+//   - Any `Send` type (including `TyArr`), any incremental `--dev` partial view, any `gcPin`
+//     program, or any program with a potentially MT-promoted global initializer MUST return
+//     `true` (may be published MT).
+//   - Only an intrinsically `!Send` type (`Cell`/`MutArray`/`ForeignPtr`/ADT containing them)
+//     in a whole-program non-`gcPin` build with zero MT-promoted globals is provably
+//     unreachable from every runtime MT promotion entry (`false`).
+pub verified def rcTypeMayBePublishedWithoutReachMap(
+    isIntrinsicNonSend: Bool,
+    isIncrementalDev: Bool,
+    programHasGcPin: Bool,
+    programHasMtGlobal: Bool
+): Bool
+    ensures r ->
+        (!isIntrinsicNonSend ==> r)
+        && (isIncrementalDev ==> r)
+        && (programHasGcPin ==> r)
+        && (programHasMtGlobal ==> r)
+        && ((isIntrinsicNonSend && !isIncrementalDev && !programHasGcPin && !programHasMtGlobal) ==> !r)
+= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal
+
+// Soundness gate for closed-world publish-boundary MT type narrowing:
+// Omitting `RcBiasedMt` on unreachable `Send` types is sound only when the full program
+// is visible (`!isIncrementalDev`), no C exports/callbacks can introduce external threads,
+// and the publish-boundary reachability walk encountered no unmonomorphized type variable,
+// non-direct concurrency reference, or structural budget limit.
+pub verified def rcAllowMtReachNarrowing(
+    isIncrementalDev: Bool,
+    hasExportsOrCallbacks: Bool,
+    hadConservativeBailout: Bool
+): Bool
+    ensures r ->
+        (isIncrementalDev ==> !r)
+        && (hasExportsOrCallbacks ==> !r)
+        && (hadConservativeBailout ==> !r)
+        && ((!isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout) ==> r)
+= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout
+
+// Closed-world publish-boundary closure expansion rule:
+//   - Unrestricted MT promotion seeds (`sendOnlySeed == false`: `gcPin` and MT-promoted
+//     global initializers) recursively promote the entire captured graph at runtime via
+//     `rc_mark_mt_managed`, so they MUST expand ALL matching closures (including closures
+//     capturing `!Send` free variables).
+//   - `Send`-checked concurrency seeds (`sendOnlySeed == true`: `spawn`/`MVar`/`Chan`/
+//     `Actor` message/`parTabulate`) statically reject closures capturing `!Send` free
+//     variables, so only `!closureCapturesNonSend` closures can flow through them.
+pub verified def rcMtClosureSeedCanExpand(
+    sendOnlySeed: Bool,
+    closureCapturesNonSend: Bool
+): Bool
+    ensures r ->
+        (!sendOnlySeed ==> r)
+        && (!closureCapturesNonSend ==> r)
+        && ((sendOnlySeed && closureCapturesNonSend) ==> !r)
+= !sendOnlySeed || !closureCapturesNonSend
+
+// Two-channel reachability worklist visit-state transition (`0 = Unvisited`,
+// `1 = VisitedSendOnly`, `2 = VisitedFull`):
+//   - `VisitedFull` (2) subsumes both channels (`shouldExpand == false`, stays `2`).
+//   - `VisitedSendOnly` (1) skips another `sendOnly == true` visit (`false`, stays `1`),
+//     but MUST upgrade and re-expand when reached with `sendOnly == false` (`true`, `2`).
+//   - `Unvisited` (0) always expands (`true`, `1` if `sendOnly` else `2`).
+pub verified def rcMtVisitChannelUpgrade(
+    prevState: Int,
+    sendOnly: Bool
+): (Bool, Int)
+    requires prevState >= 0 && prevState <= 2
+    ensures res -> match res {
+        (shouldExpand, nextState) ->
+            nextState >= prevState && nextState <= 2
+            && ((prevState == 2) ==> (!shouldExpand && nextState == 2))
+            && ((prevState == 1 && sendOnly) ==> (!shouldExpand && nextState == 1))
+            && ((prevState == 1 && !sendOnly) ==> (shouldExpand && nextState == 2))
+            && ((prevState == 0 && sendOnly) ==> (shouldExpand && nextState == 1))
+            && ((prevState == 0 && !sendOnly) ==> (shouldExpand && nextState == 2))
+    }
+= if (prevState == 2) (false, 2)
+    else if (prevState == 1) {
+        if (sendOnly) (false, 1) else (true, 2)
+    } else {
+        if (sendOnly) (true, 1) else (true, 2)
+    }
+
+// Semantic cache / dedup / descriptor key reuse gate:
+// Keys that contain an unresolved type variable or hit a depth/node truncation budget
+// are imprecise and MUST NOT be used to deduplicate reachability traversal, memoize
+// RC modes, or reuse generated aggregate/descriptor/reset helpers across distinct types.
+pub verified def rcCanReuseSemanticKey(
+    hasTyVar: Bool,
+    truncated: Bool
+): Bool
+    ensures r ->
+        (hasTyVar ==> !r)
+        && (truncated ==> !r)
+        && ((!hasTyVar && !truncated) ==> r)
+= !hasTyVar && !truncated
+
+// Structural `!Send` memoization gate:
+// A computed `!Send` classification may be cached and reused across lookups ONLY when:
+//   1. the semantic key is exact (`rcCanReuseSemanticKey(hasTyVar, keyTruncated)` —
+//      preserves arrow signatures, contains no unresolved `TyVar`, and was not truncated), AND
+//   2. the traversal did NOT hit its depth/size budget (`!hitBudget`).
+// Budget-truncated traversals conservatively return `false` (may be `Send`) and MUST NOT
+// be cached or conflated with exact classifications of differently-sized signatures.
+pub verified def rcCanCacheNonSendResult(
+    hasTyVar: Bool,
+    keyTruncated: Bool,
+    hitBudget: Bool
+): Bool
+    ensures r ->
+        (hasTyVar ==> !r)
+        && (keyTruncated ==> !r)
+        && (hitBudget ==> !r)
+        && ((rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget) ==> r)
+= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget
+
+// Freestanding `UInt16` scalar gate:
+// Matches `core.layout.isBuiltinUInt16Con` so user-defined `data UInt16 { ... }` in hosted
+// or freestanding mode is NEVER misclassified as a non-RC scalar (`RcNone`).
+pub verified def rcBuiltinUInt16IsScalar(
+    isFreestanding: Bool,
+    isUserAdt: Bool
+): Bool
+    ensures r ->
+        (isUserAdt ==> !r)
+        && (!isFreestanding ==> !r)
+        && ((isFreestanding && !isUserAdt) ==> r)
+= isFreestanding && !isUserAdt
+
+// Thunk return cross-thread handoff rule:
+//   - `Task` / `Fiber` thunks return results across threads to awaiting callers (`true`).
+//   - `Actor` init thunks run on the actor thread and their `state_box` stays strictly
+//     confined to that actor thread for its entire lifetime (`false` — never promotes
+//     `!Send` actor state to MT, matching direct-pointer and aggregate state uniformly).
+//   - Layer 3 effect thunks run on the local fiber (`false`).
+pub verified def rcThunkResultCrossesThread(
+    isActorInit: Bool,
+    isConcBoundary: Bool
+): Bool
+    ensures r ->
+        (isActorInit ==> !r)
+        && (!isConcBoundary ==> !r)
+        && ((!isActorInit && isConcBoundary) ==> r)
+= !isActorInit && isConcBoundary
+
+// Mutable container slot-write synchronization rule (`Cell`, inline `Cell`, `MutArray`):
+// Any container whose own static RC mode is `RcBiasedMt` OR any mutable container in a
+// program using `gcPin` MUST retain the dynamic `curRc < 0` MT promotion & `rc_mt_cycle_lock`
+// guard. `!Send` containers in `gcPin`-free programs stay strictly ST (`rc > 0`, never
+// registered in `gRcMtRoots`) and emit direct non-atomic slot loads/stores.
+pub verified def rcMutSlotNeedsMtSync(
+    containerMode: RcMode,
+    programHasGcPin: Bool
+): Bool
+    ensures r ->
+        (containerMode == RcBiasedMt ==> r)
+        && (programHasGcPin ==> r)
+        && ((containerMode != RcBiasedMt && !programHasGcPin) ==> !r)
+= containerMode == RcBiasedMt || programHasGcPin
+
+// Per-field RC mode resolution during value traversal & boxed ADT cleanup:
+//   - When `isOuterUpperBound == false` (independent fields of a boxed ADT shell, e.g. a
+//     stack-allocated `local Big` holding an MT `String`), the outer shell mode is NOT an
+//     upper bound on independent fields, so the field's own `fieldMode` MUST be preserved.
+//   - When `isOuterUpperBound == true` (unboxed value aggregates whose outer mode is the
+//     lattice join of their fields), the result is exact `min(outerMode, fieldMode)`:
+//     never drops RC (`r != RcNone`) when both inputs are non-None, and preserves MT iff
+//     both outer and field require MT.
+pub verified def rcResolveFieldMode(
+    isOuterUpperBound: Bool,
+    outerMode: RcMode,
+    fieldMode: RcMode
+): RcMode
+    ensures r ->
+        (!isOuterUpperBound ==> r == fieldMode)
+        && ((isOuterUpperBound && (outerMode == RcNone || fieldMode == RcNone)) ==> r == RcNone)
+        && ((isOuterUpperBound && outerMode != RcNone && fieldMode != RcNone) ==> (
+            r != RcNone
+            && rcModeRank(r) <= rcModeRank(outerMode)
+            && rcModeRank(r) <= rcModeRank(fieldMode)
+            && (rcModeRank(r) == rcModeRank(outerMode) || rcModeRank(r) == rcModeRank(fieldMode))
+        ))
+= if (!isOuterUpperBound) fieldMode
+    else match (outerMode, fieldMode) {
+        (RcNone, _) -> RcNone,
+        (_, RcNone) -> RcNone,
+        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,
+        _ -> RcStOnly,
+    }
+
+// Single source of truth shared between `codegen/rc_emit` and `build_cache` for whether
+// closed-world `coRcMtReachableKeys` actively narrows per-type RC modes in non-boot CGUs.
+// Whenever `true`, `buildCguPreCacheCtx` MUST include the sorted reachability fingerprint
+// in `cpcEnvFp` so cross-module publish changes invalidate stale CGU objects.
+pub verified def rcCguPreCacheIncludeMtReachKeys(
+    hasConc: Bool,
+    hasExports: Bool,
+    hasCallbacks: Bool,
+    hasMtReachMap: Bool
+): Bool
+    ensures r ->
+        (!hasConc ==> !r)
+        && (hasExports ==> !r)
+        && (hasCallbacks ==> !r)
+        && (!hasMtReachMap ==> !r)
+        && ((hasConc && !hasExports && !hasCallbacks && hasMtReachMap) ==> r)
+= hasConc && !hasExports && !hasCallbacks && hasMtReachMap
+
+// Deterministic bitmask of whole-program cross-CGU environment dependencies that
+// `buildCguPreCacheCtx` MUST hash into `cpcEnvFp`:
+// - bit 0 (1):  sorted closed-world `rcMtReachableKeys` (when `rcCguPreCacheIncludeMtReachKeys`)
+// - bit 1 (2):  sorted whole-program `reservedExtSyms` (`ed.extLink`, `coreCExports`, exports, boot syms)
+// - bit 2 (4):  sorted runtime-shadowing `coreFnNames`
+// - bit 3 (8):  `isIncrementalDev` (controls `rcTypeMayBePublishedWithoutReachMap` fallback policy)
+// - bit 4 (16): `hasMtGlobal` (controls `rcTypeMayBePublishedWithoutReachMap` when `mtReach` is absent)
+// Aligns 1-to-1 with `rcSharedHelperCanUseLinkOnce`, `availableSynthName`, and
+// `rcTypeMayBePublishedWithoutReachMap` so differing policies never reuse incompatible CGU objects.
+pub verified def rcCguPreCacheEnvDepsMask(
+    hasConc: Bool,
+    hasExports: Bool,
+    hasCallbacks: Bool,
+    hasMtReachMap: Bool,
+    hasReservedExtSyms: Bool,
+    hasRtCoreFnShadows: Bool,
+    isIncrementalDev: Bool,
+    hasMtGlobal: Bool
+): Int
+    ensures m -> m >= 0 && m < 32
+        && (((m & 1) != 0) <==> rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap))
+        && (((m & 2) != 0) <==> hasReservedExtSyms)
+        && (((m & 4) != 0) <==> hasRtCoreFnShadows)
+        && (((m & 8) != 0) <==> isIncrementalDev)
+        && (((m & 16) != 0) <==> hasMtGlobal)
+= (if (rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap)) 1 else 0)
+    + (if (hasReservedExtSyms) 2 else 0)
+    + (if (hasRtCoreFnShadows) 4 else 0)
+    + (if (isIncrementalDev) 8 else 0)
+    + (if (hasMtGlobal) 16 else 0)
+
+// Multi-CGU shared `linkonce_odr hidden` RC helper legality gate:
+// Coalescing across CGUs requires multi-CGU non-compact ELF/Mach-O emission AND a symbol
+// name absent from both whole-program `mcReservedExtSyms` (all `ed.extLink`, `coreCExports`,
+// exports, boot symbols) and `mcFns`. Matches `build_cache.sdr`'s `cpcEnvFp` reserved-symbol
+// fingerprint 1-to-1 so adding/renaming any conflicting extern or export invalidates CGU cache.
+pub verified def rcSharedHelperCanUseLinkOnce(
+    isMultiCgu: Bool,
+    isCompact: Bool,
+    isWindows: Bool,
+    inReservedExtSyms: Bool,
+    inCoreFns: Bool
+): Bool
+    ensures r ->
+        (inReservedExtSyms ==> !r)
+        && (inCoreFns ==> !r)
+        && (!isMultiCgu ==> !r)
+        && (isCompact ==> !r)
+        && (isWindows ==> !r)
+        && ((isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns) ==> r)
+= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns
+
+// Injective policy identifier for shared RC pointer helpers (`dup`/`drop` x `st`/`mt` x
+// `cyc`/`plain` x quiescent-enabled/`_nq`), guaranteeing distinct ABI/quiescent policies
+// never share the same `linkonce_odr` symbol name across CGUs.
+pub verified def rcHelperPolicyId(
+    isDrop: Bool,
+    isMt: Bool,
+    mayCycle: Bool,
+    allowQuiescent: Bool
+): Int
+    ensures r -> r >= 0 && r < 16
+        && ((r >= 8) <==> isDrop)
+        && (((r & 4) != 0) <==> isMt)
+        && (((r & 2) != 0) <==> mayCycle)
+        && (((r & 1) != 0) <==> allowQuiescent)
+= (if (isDrop) 8 else 0)
+    + (if (isMt) 4 else 0)
+    + (if (mayCycle) 2 else 0)
+    + (if (allowQuiescent) 1 else 0)
 
 // Dynamically initialized non-deeply-immutable `Send` globals (e.g. a top-level `Send` closure
 // capturing heap `String`s) MUST run `rc_mark_mt` BEFORE `rc_mark_shell_immortal` in concurrent
@@ -101,6 +391,57 @@ pub verified def rcGlobalNeedsMtBeforeImmortal(
         && (!programHasConc ==> !r)
         && (r <==> (!deeplyImmutable && !isNonSend && programHasConc))
 = !deeplyImmutable && !isNonSend && programHasConc
+
+// Composed Core + Emitter global MT-promotion gate sharing the exact precomputed
+// per-global `(deepImm, isNonSend)` facts and unified external-entry concurrency policy:
+//   - Requires unified external-entry policy (`hasExportsOrCbs ==> coreHasConc`),
+//     no active closed-world narrowing map when external entries exist (`hasExportsOrCbs ==> !hasActiveMtMap`),
+//     and `hasMtGlobal` set whenever any global promotes.
+//   - Proves by direct composition of `rcGlobalNeedsMtBeforeImmortal`,
+//     `rcTypeMayBePublishedWithoutReachMap`, `rcShouldSpecializeStOnly`, `rcClassifyMode`,
+//     and `rcResolveFieldMode` that whenever `promoted == true`, BOTH Core (`Perceus`)
+//     and Emitter (`rc_emit`) and their field-mode meet resolve every captured heap object
+//     (whether `Send` or `!Send`) to `RcBiasedMt` (never `RcStOnly`).
+pub verified def rcGlobalEmitShouldPromoteMt(
+    deepImm: Bool,
+    isNonSend: Bool,
+    coreHasConc: Bool,
+    hasExportsOrCbs: Bool,
+    hasActiveMtMap: Bool,
+    isIncrementalDev: Bool,
+    hasGcPin: Bool,
+    hasMtGlobal: Bool
+): Bool
+    requires (hasExportsOrCbs ==> coreHasConc)
+        && (hasExportsOrCbs ==> !hasActiveMtMap)
+        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)
+    ensures promoted ->
+        (promoted ==> (
+            !deepImm && !isNonSend && (coreHasConc || hasExportsOrCbs)
+            && {
+                let emitHasConc = coreHasConc || hasExportsOrCbs;
+                let mayPubSend =
+                    if (hasActiveMtMap) true
+                    else rcTypeMayBePublishedWithoutReachMap(false, isIncrementalDev, hasGcPin, hasMtGlobal);
+                let mayPubNonSend =
+                    if (hasActiveMtMap) true
+                    else rcTypeMayBePublishedWithoutReachMap(true, isIncrementalDev, hasGcPin, hasMtGlobal);
+                let coreStSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubSend);
+                let coreStNonSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubNonSend);
+                let emitStSend = rcShouldSpecializeStOnly(true, false, true, false, emitHasConc, hasGcPin, mayPubSend);
+                let emitStNonSend = rcShouldSpecializeStOnly(true, false, true, false, emitHasConc, hasGcPin, mayPubNonSend);
+                let coreMSend = rcClassifyMode(true, false, !coreStSend, !coreStSend && (coreHasConc || hasGcPin));
+                let coreMNonSend = rcClassifyMode(true, false, !coreStNonSend, !coreStNonSend && (coreHasConc || hasGcPin));
+                let emitMSend = rcClassifyMode(true, false, !emitStSend, !emitStSend && (emitHasConc || hasGcPin));
+                let emitMNonSend = rcClassifyMode(true, false, !emitStNonSend, !emitStNonSend && (emitHasConc || hasGcPin));
+                coreMSend == RcBiasedMt && coreMNonSend == RcBiasedMt
+                    && emitMSend == RcBiasedMt && emitMNonSend == RcBiasedMt
+                    && rcResolveFieldMode(true, coreMSend, emitMSend) == RcBiasedMt
+                    && rcResolveFieldMode(true, coreMNonSend, emitMNonSend) == RcBiasedMt
+            }
+        ))
+        && ((!deepImm && !isNonSend && (coreHasConc || hasExportsOrCbs)) ==> promoted)
+= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)
 
 // Direct-MT concurrency/FFI box allocation decision:
 // Only allocate with `rc = -1` and statically upgrade inner RC fields to MT when BOTH:
@@ -234,6 +575,8 @@ pub def rcDropBiasedSpec(rc: Int): (Int, Bool)
     else (rc + 1, false)
 
 // Unsigned-biased LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcBiasedMt` `drop`.
+// Checks `t == 0` (`rc == 1` unique drop) first for a 2-instruction fast path before
+// testing `t <u 0x7ffffffe` for ST shared decrement.
 // Proved equivalent to `rcDropBiasedSpec` via `--equiv rcDropBiasedFast=rcDropBiasedSpec`.
 pub def rcDropBiasedFast(rc: Int): (Int, Bool)
     requires rc >= -2147483648 && rc <= 2147483647
@@ -261,7 +604,7 @@ pub def rcDropBiasedOnSt(rc: Int): (Int, Bool)
     }
 = rcDropBiasedSpec(rc)
 
-// Single-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `drop`.
+// Two-branch ST-only LLVM fast path emitted by `codegen/rc_emit.sdr` for `RcStOnly` `drop`.
 // Proved equivalent to `rcDropBiasedOnSt` via `--equiv rcDropStOnlyFast=rcDropBiasedOnSt`.
 pub def rcDropStOnlyFast(rc: Int): (Int, Bool)
     requires rc >= 0 && rc <= 2147483647

@@ -15,6 +15,8 @@ use codegen.rc_layout.{
     rcTlsOffAllocBytesLocal, rcTlsOffAllocSmallPending, rcTlsOffAllocCountTotal, rcTlsOffDirectPages,
     rcPageOffBumpCur, rcPageOffBumpRem, rcPageOffUsedCount, rcPageOffSlotSize
 }
+use core.rc.kernel.{RcMode}
+use core.rc.mt_kernel.{rcSharedHelperCanUseLinkOnce}
 use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKindIn}
 use builtins.{isFreestandingMode, builtinConcDeclSpecs}
 use host_ffi.hostRealpath
@@ -1039,7 +1041,7 @@ pub def ensureRcAllocFastHelper(mctx: ModEmitCtx): String = {
     let key = "__sdr_rc_alloc_fast";
     match mapGet(mctx.mcInlineHelpers, key) {
         Some(s) -> s,
-        None -> defineNormalHelper(mctx, key, key, "ptr", "ptr %t, i64 %cls, i64 %hdr", (hf: FnEmitCtx) -> {
+        None -> defineSharedNormalHelper(mctx, key, key, "ptr", "ptr %t, i64 %cls, i64 %hdr", (hf: FnEmitCtx) -> {
             let chkPg = appendBlock(hf, "chk_pg");
             let chkFh = appendBlock(hf, "chk_fh");
             let popFh = appendBlock(hf, "pop_fh");
@@ -1627,7 +1629,12 @@ pub data CodegenOpts {
     coRcReuseMutatedParams: Map String Bool,
     coRcHeaderMutatedParams: Map String Bool,
     coRcProgramHasConc: Bool,
+    coRcProgramHasGcPin: Bool,
+    coRcProgramHasMtGlobal: Bool,
+    coRcGlobalDeepImm: Map String Bool,
+    coRcIsIncrementalDev: Bool,
     coRcCanUsePureStOnly: Bool,
+    coRcMtReachableKeys: Option (Map String Bool),
     coRcNonSendGlobals: Map String Bool,
 }
 
@@ -1645,7 +1652,12 @@ pub def defaultCodegenOpts(): CodegenOpts = CodegenOpts {
     coRcReuseMutatedParams: mapNew(),
     coRcHeaderMutatedParams: mapNew(),
     coRcProgramHasConc: false,
+    coRcProgramHasGcPin: false,
+    coRcProgramHasMtGlobal: false,
+    coRcGlobalDeepImm: mapNew(),
+    coRcIsIncrementalDev: false,
     coRcCanUsePureStOnly: false,
+    coRcMtReachableKeys: None,
     coRcNonSendGlobals: mapNew(),
 }
 
@@ -1748,6 +1760,8 @@ pub data ModEmitCtx {
     mcRcDescs: Cell (List RcDescEntry),
     mcRcDescMap: Map String Int,
     mcRcTypeKindMemo: Map String RcTypeKind,
+    mcRcNonSendMemo: Map String Bool,
+    mcRcTypeModeMemo: Map String RcMode,
     mcRcReachMutMemo: Map String (Bool, Bool),
     mcRcMayCycleMemo: Map String Bool,
     mcRcTypeHelperMap: Map String String,
@@ -4873,6 +4887,60 @@ pub def defineNamedInlineHelper(
 // Emits an internal `nounwind` helper WITHOUT `alwaysinline`, allowing LLVM's cost/frequency-based
 // inliner to inline hot loop call sites while outlining cold error/cleanup paths (prevents 3-4x
 // code-size bloat and I-cache thrash on multi-branch RC dup/drop/reset helpers).
+// Emits a `nounwind` helper WITHOUT `alwaysinline` that coalesces across multi-CGU
+// object files via `linkonce_odr hidden` on ELF/Mach-O (eliminating ~100 duplicate
+// copies per RC helper in `__text` and keeping out-of-loop `noinline` calls on a
+// single shared L1 I-cache line, while preserving LLVM loop inlining in every CGU).
+pub def defineSharedNormalHelper(
+    mctx: ModEmitCtx, key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): String = {
+    let useLinkOnce = rcSharedHelperCanUseLinkOnce(
+        mctx.mcMultiCgu, mctx.mcCompact, mctx.mcTargetOs == "windows",
+        mapContains(mctx.mcReservedExtSyms, name), mapContains(mctx.mcFns, name)
+    );
+    let raw = if (useLinkOnce) {
+        mapInsert(mctx.mcSynthSet, name, true);
+        name
+    } else if (mctx.mcCompact) reserveShortName(mctx, false) else {
+        let unused = availableSynthName(mctx, name);
+        mapInsert(mctx.mcSynthSet, unused, true);
+        unused
+    };
+    let sym = llvmSym(raw);
+    mapInsert(mctx.mcInlineHelpers, key, sym);
+    let h = newFnEmitCtx(mctx, raw);
+    body(h);
+    let linkage = if (useLinkOnce) "define linkonce_odr hidden " else "define internal ";
+    let header = linkage + result + " " + sym + "(" + params + ") nounwind" + formatX64SimdAttr(mctx);
+    flushFunctionToBuf(mctx.mcSynthFns, header, h);
+    sym
+}
+
+pub def defineSharedNoInlineHelper(
+    mctx: ModEmitCtx, key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): String = {
+    let useLinkOnce = rcSharedHelperCanUseLinkOnce(
+        mctx.mcMultiCgu, mctx.mcCompact, mctx.mcTargetOs == "windows",
+        mapContains(mctx.mcReservedExtSyms, name), mapContains(mctx.mcFns, name)
+    );
+    let raw = if (useLinkOnce) {
+        mapInsert(mctx.mcSynthSet, name, true);
+        name
+    } else if (mctx.mcCompact) reserveShortName(mctx, false) else {
+        let unused = availableSynthName(mctx, name);
+        mapInsert(mctx.mcSynthSet, unused, true);
+        unused
+    };
+    let sym = llvmSym(raw);
+    mapInsert(mctx.mcInlineHelpers, key, sym);
+    let h = newFnEmitCtx(mctx, raw);
+    body(h);
+    let linkage = if (useLinkOnce) "define linkonce_odr hidden " else "define internal ";
+    let header = linkage + result + " " + sym + "(" + params + ") nounwind noinline" + formatX64SimdAttr(mctx);
+    flushFunctionToBuf(mctx.mcSynthFns, header, h);
+    sym
+}
+
 pub def defineNormalHelper(
     mctx: ModEmitCtx, key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
 ): String = {
@@ -5104,15 +5172,21 @@ pub def emitCallRetOrVoid(fctx: FnEmitCtx, retLlvm: String, fnRef: String, argsS
     }
 }
 
-pub def getOrEmitSynthRunner(mctx: ModEmitCtx, rawSym: String, retSig: String, paramsSig: String, buildBody: FnEmitCtx -> Void): String = {
-    let sym = llvmSym(rawSym);
-    if (!mapContains(mctx.mcSynthSet, rawSym)) {
-        mapInsert(mctx.mcSynthSet, rawSym, true);
-        let rf = newFnEmitCtx(mctx, rawSym);
-        buildBody(rf);
-        flushFunctionToBuf(mctx.mcSynthFns, "define internal " + retSig + " " + sym + "(" + paramsSig + ") nounwind" + formatX64SimdAttr(mctx), rf)
-    };
-    sym
+pub def getOrEmitSynthRunner(mctx: ModEmitCtx, reuseKey: String, retSig: String, paramsSig: String, buildBody: FnEmitCtx -> Void): String = {
+    let cacheKey = "synth_runner:" + reuseKey;
+    match mapGet(mctx.mcInlineHelpers, cacheKey) {
+        Some(sym) -> sym,
+        None -> {
+            let allocName = availableSynthName(mctx, reuseKey);
+            mapInsert(mctx.mcSynthSet, allocName, true);
+            let sym = llvmSym(allocName);
+            mapInsert(mctx.mcInlineHelpers, cacheKey, sym);
+            let rf = newFnEmitCtx(mctx, allocName);
+            buildBody(rf);
+            flushFunctionToBuf(mctx.mcSynthFns, "define internal " + retSig + " " + sym + "(" + paramsSig + ") nounwind" + formatX64SimdAttr(mctx), rf);
+            sym
+        },
+    }
 }
 
 
