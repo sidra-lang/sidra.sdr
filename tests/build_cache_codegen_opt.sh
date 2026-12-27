@@ -1716,6 +1716,78 @@ if [ "$UNAME_S" = Darwin ]; then
 fi
 "$PYTHON" tests/incremental_capture.py "$ABS_SIDRA" "$TMP_DIR"
 "$PYTHON" tests/cache_bin_invariants.py "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT"
+
+# A1 regression: Pass-7 forward-referenced `Cap($Global, $m)` scheme update must NOT
+# poison `.sdrbuild` with an unannotated Pass-6 scheme (zero `mod_sig_fallback`, identical
+# warm/cold semantics across declaration orders and `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`).
+"$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+
+sidra, rt, tmp_s, exe_ext = sys.argv[1:5]
+tmp = Path(tmp_s)
+
+for variant, swap_order in [("fwd", False), ("rev", True)]:
+    proj = tmp / f"fwd_cap_{variant}"
+    (proj / "src").mkdir(parents=True, exist_ok=True)
+    (proj / "sidra.toml").write_text(
+        'name = "fwdcap"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+        encoding="utf-8",
+    )
+    def_g = "def gCount: Cell Int = cell 0\n"
+    def_helper = "def bumpGlobal(x: Int): Int = { gCount <- @gCount + x; @gCount }\n"
+    def_caller = "pub def emitStep(f: Int -> Int): Int = bumpGlobal(f(1))\n"
+    def_wrap = (
+        "pub def wrapA(n: Int): Int = emitStep(x -> x + n)\n"
+        "pub def wrapB(n: Int): Int = emitStep(x -> x * n)\n"
+    )
+    if swap_order:
+        core_src = def_g + def_helper + def_caller + def_wrap
+    else:
+        # Forward reference: `emitStep` calls `bumpGlobal` defined BELOW it (Pass 7 propagates Cap($Global, $m))
+        core_src = def_g + def_caller + def_wrap + def_helper
+    (proj / "src" / "core_mod.sdr").write_text(core_src, encoding="utf-8")
+    (proj / "src" / "mid_mod.sdr").write_text(
+        "use core_mod.{wrapA, wrapB}\n"
+        "pub def runBoth(k: Int): Int = wrapA(k) + wrapB(k)\n",
+        encoding="utf-8",
+    )
+    (proj / "src" / "main.sdr").write_text(
+        "use std.str.intToStr\n"
+        "use mid_mod.runBoth\n"
+        "def main(): Void = printLn(intToStr(runBoth(5)))\n",
+        encoding="utf-8",
+    )
+
+    for jobs in ["1", "4"]:
+        cache_dir = tmp / f"fwd_cap_cache_{variant}_{jobs}"
+        out_ll1 = tmp / f"fwd_cap_{variant}_{jobs}_1.ll"
+        out_ll2 = tmp / f"fwd_cap_{variant}_{jobs}_2.ll"
+        out_bin = tmp / f"fwd_cap_{variant}_{jobs}{exe_ext}"
+        env = dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_CACHE_STATS="1", SIDRA_JOBS=jobs)
+
+        # Cold -e build populates .sdrbuild
+        r1 = subprocess.run([sidra, "build", "-e", "-o", str(out_ll1)], cwd=proj, env=env, capture_output=True, text=True)
+        assert r1.returncode == 0, f"[{variant}/j={jobs}] cold -e failed:\n{r1.stderr}"
+
+        # Warm -e build (zero edits): MUST hit cached modules with ZERO mod_sig_fallback!
+        r2 = subprocess.run([sidra, "build", "-e", "-o", str(out_ll2)], cwd=proj, env=env, capture_output=True, text=True)
+        assert r2.returncode == 0, f"[{variant}/j={jobs}] warm -e failed:\n{r2.stderr}"
+        assert "mod_sig_fallback=1" not in r2.stderr, (
+            f"[{variant}/j={jobs}] Pass-7 forward-cap warm build triggered mod_sig_fallback!\n{r2.stderr}"
+        )
+        m_hit = re.search(r"build_mod_hit=(\d+)\s+build_mod_miss=(\d+)", r2.stderr)
+        assert m_hit and int(m_hit.group(1)) >= 2 and int(m_hit.group(2)) == 0, (
+            f"[{variant}/j={jobs}] expected build_mod_hit>=2 build_mod_miss=0, got:\n{r2.stderr}"
+        )
+
+        # Native warm build & execution parity
+        rb = subprocess.run([sidra, "build", "--runtime", rt, "-o", str(out_bin)], cwd=proj, env=env, capture_output=True, text=True)
+        assert rb.returncode == 0, f"[{variant}/j={jobs}] native build failed:\n{rb.stderr}"
+        assert "mod_sig_fallback=1" not in rb.stderr, f"[{variant}/j={jobs}] native warm fallback:\n{rb.stderr}"
+        rx = subprocess.run([str(out_bin)], cwd=proj, capture_output=True, text=True)
+        assert rx.returncode == 0 and rx.stdout.strip() == "17", f"[{variant}/j={jobs}] bad output: {rx.stdout!r}"
+PYEOF
 if [ -z "${PARSEC_PKG_SRC:-}" ]; then
     "$ABS_SIDRA" fetch >/dev/null
     PARSEC_PKG_SRC="$("$PYTHON" - sidra.lock << 'PY'

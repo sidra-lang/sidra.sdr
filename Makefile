@@ -79,6 +79,10 @@ CFLAGS ?= $(HOST_TARGET) $(HOST_SECTION_FLAGS) -O2 -Wall -Wextra -Iruntime/inclu
 CFLAGS_COLD = $(CFLAGS) -Oz
 STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
+DEV_OPT    ?= -O1
+DEV_LTO    ?= 0
+HOST_SIDRA ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(BUILD_DIR)/sidra0$(EXE_EXT)"; fi)
+DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(RUNTIME_STAGE0_LIB)))
 
 ifeq ($(origin STAGE0),undefined)
   STAGE0     := $(BUILD_DIR)/sidra0$(EXE_EXT)
@@ -87,9 +91,18 @@ else
   STAGE0_DEP :=
 endif
 
-.PHONY: all runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
+.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
 
 all: stage2
+
+# Fast 1-stage local development compiler build (~8s warm incremental; skips
+# ThinLTO and 3-stage fixed-point verification, which remain enforced by `make bootstrap`,
+# PR CI, and `make update-bootstrap`). Always delegates to `$(HOST_SIDRA) build` so
+# Sidra's own content-hash cache handles sub-second edits and zero-change hits.
+dev: | $(BUILD_DIR)
+	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
+	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) $(RUNTIME_STAGE0_LIB); fi
+	$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)

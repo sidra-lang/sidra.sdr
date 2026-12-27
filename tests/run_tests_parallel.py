@@ -211,18 +211,51 @@ def main():
 
         skip_verify = os.environ.get("SIDRA_SKIP_VERIFY") == "1"
         filter_pat = (os.environ.get("SIDRA_TEST_FILTER") or "").strip().lower()
+        subset_mode = (os.environ.get("SIDRA_TEST_SUBSET") or "").strip().lower()
+        if subset_mode not in ("", "all", "platform"):
+            sys.stderr.write(
+                f"FAIL [SIDRA_TEST_SUBSET]: expected 'all' or 'platform', got '{subset_mode}'.\n"
+            )
+            sys.exit(1)
+        platform_subset_re = re.compile(
+            r"(?:"
+            r"\b(?:runtime|gc|ffi|abi|win64|windows|darwin|macos|ios|apple|objc|fiber|netpoller|"
+            r"sys\.(?:fs|net|proc|poll|io|ffi|time)|conc|actor|mvar|chan|atomic|simd|tlab|"
+            r"freestanding|foreignptr|withstack|alloca|dwarf|lldb|dsym|"
+            r"blocking|embed|noalloc|write.?barrier|safepoint|card.?table|symlink|junction|"
+            r"cache.?governance|c_sources|thinlto|response\.rsp|pal|partabulate|immarray|"
+            r"thread|mutex|socket|tcp|udp|mmap)\b"
+            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|122|128|139|140|161|168|173|177|178|183|1243)\."
+            r")",
+            re.IGNORECASE,
+        )
         parallel_sections = []
         matched_count = 0
         skipped_count = 0
         for idx, (title, body) in enumerate(sections):
             if filter_pat and filter_pat not in title.lower():
                 continue
+            if subset_mode == "platform":
+                # Keep platform-sensitive Runtime/GC/FFI/ABI/OS/Fiber/Concurrency/SIMD/Path/DWARF suites;
+                # skip platform-independent portable IR (#181) and SMT verifier (#47) in platform subset.
+                if (
+                    title.startswith("# 181.")
+                    or any("test_verify.py" in line for line in body)
+                    or not platform_subset_re.search(title)
+                ):
+                    skipped_count += 1
+                    continue
             matched_count += 1
             if any("test_verify.py" in line for line in body):
                 if skip_verify:
                     skipped_count += 1
                     continue
             parallel_sections.append((idx, title, body))
+        if subset_mode == "platform":
+            print(
+                f"Platform subset mode (SIDRA_TEST_SUBSET=platform): selected {len(parallel_sections)}/{len(sections)} platform-sensitive section(s)."
+            )
+            sys.stdout.flush()
 
         if filter_pat and not parallel_sections:
             if matched_count == 0:
@@ -447,8 +480,10 @@ def main():
             w += min(n_comp_imports, 4) * 1800
             return w
 
+        has_prebuilt_stage2_ll = os.path.isfile(os.path.join(repo_root, "build", "stage2.ll"))
+
         def _est_weight(item):
-            body = item[2]
+            title, body = item[1], item[2]
             seen = set()
             w = 0
             for line in body:
@@ -460,6 +495,10 @@ def main():
                     sh_h, py_h = _get_file_helpers(rel)
                     w += _score_lines(sl, sh_h, py_h, st_off, seen, 0)
             w += _score_lines(body, {}, {}, 0, seen, 0)
+            # When CI/local build already provides `build/stage2.ll`, `# 181` skips
+            # regenerating the 38MB compiler IR and finishes in ~20s instead of ~160s.
+            if title.startswith("# 181.") and has_prebuilt_stage2_ll:
+                w = max(1200, w // 3)
             return w
 
         section_weights = {item[0]: _est_weight(item) for item in parallel_sections}

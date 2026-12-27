@@ -27,7 +27,7 @@ fi
 echo "PASS [ir_stack_verify_check_clean]: zero errors/warnings"
 
 TV_BIN="$TMP_DIR/ir_stack_verify$EXE_EXT"
-"$SIDRA_BIN" build --no-project --no-cache --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$TV_BIN" tools/ir_stack_verify.sdr
+"$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$TV_BIN" tools/ir_stack_verify.sdr
 echo "PASS [ir_stack_verify_build]: built pure Sidra native validator"
 
 assert_tv_ok() {

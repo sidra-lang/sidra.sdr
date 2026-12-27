@@ -37,20 +37,23 @@ if ! grep -q 'isKnownCoreIntrinsic' src/core/dump.sdr; then
 fi
 echo "PASS [anti_bypass_guardrails]: raw unfiltered stack-allocs & fail-closed intrinsic allowlist enforced"
 
-# Start Step 11 (full ~20k-line self-hosted compiler translation validation, ~100s single-threaded in sidra-check)
-# in the background so it overlaps cleanly with Steps 1-10 on multi-core runners.
+# Start Step 11 (full ~20k-line self-hosted compiler translation validation)
+# in the background so it overlaps cleanly with Steps 1-10 AND Steps 12-18 on multi-core runners.
+# On non-core/codegen PRs, CI sets `SIDRA_LEAN_SKIP_SELF_HOSTED=1` (B6); main/nightly/core/codegen PRs always run it.
 SELF_HOSTED_LOG="$TMP_DIR/self_hosted_compiler.log"
-(
-    child=""
-    trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 143' TERM INT
-    "$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr &
-    child=$!
-    wait "$child" || exit $?
-    "$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore" &
-    child=$!
-    wait "$child" || exit $?
-) >"$SELF_HOSTED_LOG" 2>&1 &
-SELF_HOSTED_PID=$!
+if [ "${SIDRA_LEAN_SKIP_SELF_HOSTED:-0}" != "1" ]; then
+    (
+        child=""
+        trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 143' TERM INT
+        "$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr &
+        child=$!
+        wait "$child" || exit $?
+        "$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore" &
+        child=$!
+        wait "$child" || exit $?
+    ) >"$SELF_HOSTED_LOG" 2>&1 &
+    SELF_HOSTED_PID=$!
+fi
 
 # 1. Rich Core Sidra program (recursive ADT, generic Option, Concept, closure, stack-promoted while+Cell, exhaustive match)
 cat > "$TMP_DIR/demo.sdr" << 'EOF'
@@ -955,17 +958,7 @@ PY
 )"
 echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E language-surface programs verified by Lean 4 sidra-check"
 
-# 11. Full Self-Hosting Compiler Translation Validation (started in background at top of script):
-#     Dump and mechanically verify the entire ~20,000-line self-hosted Sidra compiler (`src/sidra.sdr`)!
-sh_rc=0
-wait "$SELF_HOSTED_PID" || sh_rc=$?
-SELF_HOSTED_PID=""
-if [ "$sh_rc" -ne 0 ]; then
-    cat "$SELF_HOSTED_LOG" >&2
-    exit "$sh_rc"
-fi
-cat "$SELF_HOSTED_LOG"
-echo "PASS [self_hosted_compiler_verified]: entire src/sidra.sdr compiler verified by Lean 4 sidra-check"
+# Step 11 (`SELF_HOSTED_PID`) continues running in parallel with Steps 12-18 and is awaited at the end of the script.
 
 # 12. Lean 4 VCG Soundness Self-Check + Live Compiler-to-Lean Cross-Verification
 "$CHECKER_BIN" --verify-vcg
@@ -3286,3 +3279,19 @@ for dup_case in dup_dec dup_brk dup_param_tys; do
 done
 echo "PASS [join_points_lean]: Lean sidra-check verified join/joinrec/jump (type/escape/eval + 16 VCG positive/refutation cases covering SSA phi, outer-if nested joinPhi, local cell, break/continue, header-sampled decreases, framing, param-loop + 8 VCG fail-closed + 3 duplicate-clause parse regressions) and rejected all 11 invalid join-point IR programs"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"
+
+# 11 (awaited at end for maximum overlap with Steps 1-10 & 12-18):
+# Full Self-Hosting Compiler Translation Validation
+if [ -n "$SELF_HOSTED_PID" ]; then
+    sh_rc=0
+    wait "$SELF_HOSTED_PID" || sh_rc=$?
+    SELF_HOSTED_PID=""
+    if [ "$sh_rc" -ne 0 ]; then
+        cat "$SELF_HOSTED_LOG" >&2
+        exit "$sh_rc"
+    fi
+    cat "$SELF_HOSTED_LOG"
+    echo "PASS [self_hosted_compiler_verified]: entire src/sidra.sdr compiler verified by Lean 4 sidra-check"
+else
+    echo "SKIP [self_hosted_compiler_verified]: skipped via SIDRA_LEAN_SKIP_SELF_HOSTED=1 (non-core/codegen PR)"
+fi
