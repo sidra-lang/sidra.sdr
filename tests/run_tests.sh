@@ -27038,6 +27038,8 @@ pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
     __rtIndex(outArr, 22) <- __rtPtrToInt(__rtCellToPtr(td.flags)) - tdBase;
     __rtIndex(outArr, 23) <- __rtSizeOf(fp);
     __rtIndex(outArr, 24) <- __rtPtrToInt(__rtCellToPtr(fp.ext_bytes)) - fpBase;
+    __rtIndex(outArr, 25) <- __rtPtrToInt(__rtCellToPtr(th.purple_new_since_cc)) - thBase;
+    __rtIndex(outArr, 26) <- __rtPtrToInt(__rtCellToPtr(th.cycle_next_wait)) - thBase;
 
     pg.slot_size <- __rtIntToU16(4096);
     pg.capacity <- __rtIntToU16(65535);
@@ -27262,7 +27264,7 @@ int main(void) {
     void *fp = calloc(1, sizeof(rc_foreign_ptr_box_t));
     assert(pg && seg && lh && dc && th && td && fp);
 
-    int64_t out[25] = {0};
+    int64_t out[27] = {0};
     int64_t sum = sdr_a3_verify_layouts(pg, seg, lh, dc, th, td, fp, out);
     assert(sum == 4096 + 65535 + 123456789);
     assert(out[0] == 64 && out[0] == (int64_t)sizeof(rc_page_t));
@@ -27290,6 +27292,8 @@ int main(void) {
     assert(out[22] == (int64_t)offsetof(rc_type_desc_t, flags));
     assert(out[23] == 24 && out[23] == (int64_t)sizeof(rc_foreign_ptr_box_t));
     assert(out[24] == (int64_t)offsetof(rc_foreign_ptr_box_t, ext_bytes));
+    assert(out[25] == (int64_t)offsetof(rc_thread_state_t, purple_new_since_cc));
+    assert(out[26] == (int64_t)offsetof(rc_thread_state_t, cycle_next_wait));
     free(pg); free(seg); free(lh); free(dc); free(th); free(td); free(fp);
     puts("FREESTANDING_A3_OK");
     return 0;

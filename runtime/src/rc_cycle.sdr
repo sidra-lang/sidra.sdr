@@ -178,9 +178,7 @@ def rcCycleScanBlack(root: Ptr, ws: Cell RcWorkStack): Int = {
     while (@ws.len > 0) {
         let idx = @ws.len - 1;
         ws.len <- idx;
-        if (@steps < 1048576) {
-            steps <- @steps + 1
-        };
+        steps <- rcCycleAccumWorkSteps(@steps, 1);
         let c = @__rtIndex(@ws.items, idx);
         let cMeta = rcLoadMetaRelaxed(c);
         let cMayCyc = rcMetaUnpackMayCycle(cMeta);
@@ -292,29 +290,24 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
             t.cycle_collecting <- 1i32;
 
             let curLen = @t.purple_len;
-            let baseThresh = rcGetCycleThreshold();
             let budget = rcGetCycleBudget();
-            let curNextWait = @t.cycle_next_wait;
-            let clampedNextWait =
-                if (curNextWait < 0) 0
-                else if (curNextWait > rcCycleMaxBudget()) rcCycleMaxBudget()
-                else curNextWait;
-            let effWait = rcCycleEffectiveWait(baseThresh, clampedNextWait);
-            let takeN = rcCycleBatchTakeCount(curLen, budget, effWait, fullCollect);
+            let takeN = rcCycleBatchTakeCount(curLen, budget, fullCollect);
             let rem = curLen - takeN;
 
             let batchBuf: Cell Ptr = __rtAllocaArray(64);
             let batchWs: Cell RcWorkStack = __rtAlloca();
             initWorkStack(batchWs, batchBuf);
 
-            // Strict FIFO head drain (`0 .. takeN - 1`): eliminates LIFO bottom starvation
-            // and preserves `buffered == true` O(1) deduplication on hot young tail entries.
+            // Strict FIFO head drain (`0 .. takeN - 1`) via verified index-mapping kernels:
+            // eliminates LIFO bottom starvation, strictly honors `takeN <= budget` on
+            // automatic steps, and preserves `buffered == true` O(1) dedup on hot tail entries.
             match @t.purple_items {
                 Some(arr) -> {
                     let i = cell 0;
                     while (@i < takeN) {
                         let k = @i;
-                        let slot = __rtIndex(arr, k);
+                        let srcK = rcCycleFifoPopSrcIdx(k, curLen, takeN);
+                        let slot = __rtIndex(arr, srcK);
                         match @slot {
                             Some(p) if (rcIsValidHeapPtr(p)) -> {
                                 slot <- None;
@@ -328,7 +321,8 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
                         let j = cell 0;
                         while (@j < rem) {
                             let k = @j;
-                            let srcSlot = __rtIndex(arr, takeN + k);
+                            let srcIdx = rcCycleFifoShiftSrcIdx(k, curLen, takeN);
+                            let srcSlot = __rtIndex(arr, srcIdx);
                             __rtIndex(arr, k) <- @srcSlot;
                             srcSlot <- None;
                             j <- k + 1
@@ -517,25 +511,40 @@ def rcPossibleRootImpl(payloadOpt: Option Ptr): Void =
             let meta = rcLoadMetaRelaxed(p);
             if (rcCycleEligibleOnDrop(rc, rcMetaUnpackMayCycle(meta))) {
                 let t = rcGetTls();
-                if (rcCycleShouldPushPurple(rc, true, rcMetaUnpackBufferedK(meta))) {
-                    rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorPurple(), true));
-                    rcPurpleAppend(t, p);
-                    t.purple_new_since_cc <- @t.purple_new_since_cc + 1
-                } else if (rcMetaUnpackColor(meta) != rcCycColorPurple()) {
-                    rcStoreMetaRelaxed(p, rcMetaSetColor(meta, rcCycColorPurple()))
-                };
-                let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
-                let nSince = if (@t.purple_new_since_cc > 0) @t.purple_new_since_cc else 0;
+                let pLen0 = if (@t.purple_len > 0) @t.purple_len else 0;
+                let nSince0 =
+                    if (@t.purple_new_since_cc < 0) 0
+                    else if (@t.purple_new_since_cc > rcCycleMaxBudget()) rcCycleMaxBudget()
+                    else @t.purple_new_since_cc;
                 let dqLen = if (@t.drop_q_len > 0) @t.drop_q_len else 0;
                 let nxtWait = @t.cycle_next_wait;
                 let clampedWait =
                     if (nxtWait < 0) 0
                     else if (nxtWait > rcCycleMaxBudget()) rcCycleMaxBudget()
                     else nxtWait;
-                if (rcCycleShouldAutoTrigger(
-                    pLen, nSince, rcGetCycleThreshold(), clampedWait,
-                    @t.cycle_collecting != 0i32, @t.drop_draining != 0i32, dqLen
-                )) {
+                let cycCol = @t.cycle_collecting != 0i32;
+                let drpDrn = @t.drop_draining != 0i32;
+                let shouldTrig =
+                    if (rcCycleShouldPushPurple(rc, true, rcMetaUnpackBufferedK(meta))) {
+                        rcStoreMetaRelaxed(p, rcMetaSetColorAndBuffered(meta, rcCycColorPurple(), true));
+                        rcPurpleAppend(t, p);
+                        let pLenSafe = if (pLen0 < 1073741823) pLen0 else 1073741823;
+                        let (_, nextNew, trig) = rcCycleOnNewPushStep(
+                            pLenSafe, nSince0, rcGetCycleThreshold(), clampedWait,
+                            cycCol, drpDrn, dqLen
+                        );
+                        t.purple_new_since_cc <- nextNew;
+                        trig
+                    } else {
+                        if (rcMetaUnpackColor(meta) != rcCycColorPurple()) {
+                            rcStoreMetaRelaxed(p, rcMetaSetColor(meta, rcCycColorPurple()))
+                        };
+                        rcCycleShouldAutoTrigger(
+                            pLen0, nSince0, rcGetCycleThreshold(), clampedWait,
+                            cycCol, drpDrn, dqLen
+                        )
+                    };
+                if (shouldTrig) {
                     let _ = rcCollectCyclesLocal(t, false);
                     ()
                 }
@@ -572,12 +581,12 @@ pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): V
     rcPossibleRootImpl(payloadOpt)
 }
 
-// Swap a migrating Fiber's ST purple-candidate buffer with the current OS worker's TLS
-// AFTER synchronously draining `drop_q` so zero pending ST drops remain stranded on
-// worker A while the fiber resumes or upgrades to MT on worker B.
+// Swap a migrating Fiber's ST purple-candidate buffer AND pacing state (`purple_new_since_cc`,
+// `cycle_next_wait`) with the current OS worker's TLS AFTER synchronously draining `drop_q`
+// so zero pending ST drops remain stranded AND zero cycle-collection progress is lost on yield.
 pub extern "rc_swap_tls_purple" def rt_rc_swap_tls_purple(
-    inItemsAddr: Int, inLen: Int, inCap: Int,
-    outItemsAddr: Cell Int, outLen: Cell Int, outCap: Cell Int
+    inItemsAddr: Int, inLen: Int, inCap: Int, inNewSinceCc: Int, inNextWait: Int,
+    outItemsAddr: Cell Int, outLen: Cell Int, outCap: Cell Int, outNewSinceCc: Cell Int, outNextWait: Cell Int
 ): Void = {
     let t = rcGetTls();
     if (@t.drop_q_len > 0) {
@@ -591,11 +600,13 @@ pub extern "rc_swap_tls_purple" def rt_rc_swap_tls_purple(
     outItemsAddr <- oldAddr;
     outLen <- @t.purple_len;
     outCap <- @t.purple_cap;
+    outNewSinceCc <- @t.purple_new_since_cc;
+    outNextWait <- @t.cycle_next_wait;
     t.purple_items <- if (inItemsAddr != 0) Some(__rtPtrToCell(__rtIntToPtr(inItemsAddr))) else None;
     t.purple_len <- inLen;
     t.purple_cap <- inCap;
-    t.purple_new_since_cc <- 0;
-    t.cycle_next_wait <- 0
+    t.purple_new_since_cc <- inNewSinceCc;
+    t.cycle_next_wait <- inNextWait
 }
 
 // Drain deferred drops, collect & free the exiting Fiber's ST purple-candidate buffer
@@ -1419,11 +1430,23 @@ pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
 
 pub extern "rc_set_cycle_budget" def rt_rc_set_cycle_budget(budget: Int): Void = {
     rcCycleEnsureConfig();
-    __rtAtomicStore(gRcCycleBudget(), rcCycleBudgetClamp(budget), rcOrdRelaxed());
+    let oldThresh = rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()));
+    let oldBudget = rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()));
+    let newBudget = rcCycleBudgetClamp(budget);
+    __rtAtomicStore(gRcCycleBudget(), newBudget, rcOrdRelaxed());
     match @tlsRcThreadState() {
         Some(t) -> {
-            t.cycle_next_wait <- 0;
-            t.purple_new_since_cc <- 0
+            let curNew =
+                if (@t.purple_new_since_cc < 0) 0
+                else if (@t.purple_new_since_cc > rcCycleMaxBudget()) rcCycleMaxBudget()
+                else @t.purple_new_since_cc;
+            let curWait =
+                if (@t.cycle_next_wait < 0) 0
+                else if (@t.cycle_next_wait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                else @t.cycle_next_wait;
+            let (nextNew, nextWait) = rcCycleReconfigStep(oldThresh, oldBudget, oldThresh, newBudget, curNew, curWait);
+            t.purple_new_since_cc <- nextNew;
+            t.cycle_next_wait <- nextWait
         },
         None -> (),
     }
@@ -1434,11 +1457,23 @@ pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
 
 pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int): Void = {
     rcCycleEnsureConfig();
-    __rtAtomicStore(gRcCycleThreshold(), rcCycleThresholdClamp(threshold), rcOrdRelaxed());
+    let oldThresh = rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()));
+    let oldBudget = rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()));
+    let newThresh = rcCycleThresholdClamp(threshold);
+    __rtAtomicStore(gRcCycleThreshold(), newThresh, rcOrdRelaxed());
     match @tlsRcThreadState() {
         Some(t) -> {
-            t.cycle_next_wait <- 0;
-            t.purple_new_since_cc <- 0
+            let curNew =
+                if (@t.purple_new_since_cc < 0) 0
+                else if (@t.purple_new_since_cc > rcCycleMaxBudget()) rcCycleMaxBudget()
+                else @t.purple_new_since_cc;
+            let curWait =
+                if (@t.cycle_next_wait < 0) 0
+                else if (@t.cycle_next_wait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                else @t.cycle_next_wait;
+            let (nextNew, nextWait) = rcCycleReconfigStep(oldThresh, oldBudget, newThresh, oldBudget, curNew, curWait);
+            t.purple_new_since_cc <- nextNew;
+            t.cycle_next_wait <- nextWait
         },
         None -> (),
     }

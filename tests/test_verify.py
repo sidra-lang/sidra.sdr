@@ -2061,7 +2061,38 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_rck_fs.returncode == 0, f"D1 rc_cycle_kernel --freestanding verify failed:\n{r_rck_fs.stdout}\n{r_rck_fs.stderr}"
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
-        assert rck_fs_json["proved"] >= 43, rck_fs_json
+        assert rck_fs_json["proved"] >= 76, rck_fs_json
+
+        # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
+        rck_kern_mutants = [
+            (
+                "rck_batch_exceeds_budget",
+                "= if (fullCollect || curLen <= budget) curLen else budget",
+                "= if (fullCollect || curLen > budget) curLen else budget",
+            ),
+            (
+                "rck_fifo_pop_reverted_to_lifo",
+                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= popPos",
+                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= (curLen - takeN) + popPos",
+            ),
+            (
+                "rck_reconfig_clears_progress",
+                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
+                "= (0, 0)",
+            ),
+        ]
+        if run_mutants:
+            rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in rck_kern_mutants:
+                assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rck_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "runtime" / "src"),
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rc_cycle_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
 
         rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
         assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
@@ -2087,19 +2118,29 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
             ),
             (
-                "rc_cp_lifo_starvation",
-                "        else (true, s.trackedIdx - takeN, (s.trackedIdx - takeN) < s.trackedIdx);",
-                "        else (true, s.trackedIdx, s.trackedIdx < s.trackedIdx);",
+                "rc_cp_fiber_swap_clears_progress",
+                "    let savedNew = s.newSinceCc;\n    let savedWait = s.nextWait;",
+                "    let savedNew = 0;\n    let savedWait = 0;",
+            ),
+            (
+                "rc_cp_reconfig_clears_progress",
+                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+                "    let (outNew, outWait) = (0, 0);",
+            ),
+            (
+                "rc_cp_take_exceeds_budget",
+                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, false);",
+                "    let takeN = curLen;",
+            ),
+            (
+                "rc_cp_fifo_lifo_head_src",
+                "    let headSrc = rcCycleFifoPopSrcIdx(0, curLen, takeN);",
+                "    let headSrc = curLen - takeN;",
             ),
             (
                 "rc_cp_fixed_wait_ignores_live_work",
                 "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc);",
                 "    let newNextWait = s.baseThreshold;",
-            ),
-            (
-                "rc_cp_adaptive_wait_without_queue_drain",
-                "    let takeN = rcCycleBatchTakeCount(s.purpleLen, s.budget, effWait, false);",
-                "    let takeN = if (s.purpleLen < s.budget) s.purpleLen else s.budget;",
             ),
             (
                 "rc_cp_retrigger_after_pass",
@@ -2108,8 +2149,8 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
             (
                 "rc_cp_trigger_while_drop_blocked",
-                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        nextLen, nextNew, s.baseThreshold, s.nextWait, false, dropBlocked, if (dropBlocked) 1 else 0\n    );",
-                "    let shouldTrig = rcCycleShouldAutoTrigger(\n        nextLen, nextNew, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, true, 1\n    );",
+                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
             ),
         ]
         if run_mutants:
