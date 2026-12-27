@@ -1042,4 +1042,206 @@ if [ "$OUT_P1C" != "11" ]; then
     exit 1
 fi
 
-echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D + P2-1/P2-2 regressions OK"
+# 20. R3 P1-1 Global deep-immutability decision is declaration-order independent and identical across analysis & emission
+"$PYTHON" - "$TMP_DIR/p1_r3_1_primed.sdr" "$TMP_DIR/p1_r3_1_reversed.sdr" << 'PY'
+import sys
+hdr = [
+    "use sys.rc.{trim, liveBytes}",
+    "use std.str.intToStr",
+    "use std.conc.{mvarNew, mvarTake}",
+    "data L0 { s: String, k: Int }",
+]
+for i in range(1, 34):
+    hdr.append(f"data L{i} {{ node: L{i-1}, k: Int }}")
+hdr.append('def build0(x: Int): L0 = L0 { s: "s" + intToStr(x), k: x }')
+for i in range(1, 34):
+    hdr.append(f"def build{i}(x: Int): L{i} = L{i} {{ node: build{i-1}(x), k: x }}")
+tail = [
+    "pub def useString(s: String, n: Int): Int =",
+    "  if (n <= 0) strLen(s) else useString(s, n - 1) + strLen(s)",
+    "def main(): Void = {",
+    "   let n = mvarTake(mvarNew(1));",
+    "   trim();",
+    "   let b = liveBytes();",
+    "   let a = arrayNew(n, deep." + ".".join(["node"] * 33) + ".s);",
+    "   let v = arrayLen(a) + warm.k;",
+    "   trim();",
+    "   let e = liveBytes();",
+    '   printLn(intToStr(v) + ":" + intToStr(e - b))',
+    "}",
+]
+g_warm = "def warm: L10 = build10(42)"
+g_deep = "def deep: L33 = build33(3)"
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(hdr + [g_warm, g_deep] + tail) + "\n")
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(hdr + [g_deep, g_warm] + tail) + "\n")
+PY
+for ORDER in primed reversed; do
+    "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_1_${ORDER}$EXE_EXT" "$TMP_DIR/p1_r3_1_${ORDER}.sdr"
+    OUT_R31=$("$TMP_DIR/p1_r3_1_${ORDER}$EXE_EXT")
+    if [ "$OUT_R31" != "43:0" ]; then
+        echo "FAIL [p1_r3_1_${ORDER} default]: expected 43:0, got $OUT_R31"
+        exit 1
+    fi
+    "$SIDRA_BIN" build --no-project --no-cache --single-cgu --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_1_${ORDER}_sc$EXE_EXT" "$TMP_DIR/p1_r3_1_${ORDER}.sdr"
+    OUT_R31_SC=$("$TMP_DIR/p1_r3_1_${ORDER}_sc$EXE_EXT")
+    if [ "$OUT_R31_SC" != "43:0" ]; then
+        echo "FAIL [p1_r3_1_${ORDER} single-cgu]: expected 43:0, got $OUT_R31_SC"
+        exit 1
+    fi
+done
+
+# 21. R3 P1-2 Phantom `!Send` type argument does NOT mark user ADT as `!Send` (closed-world closure & no-map fallback)
+cat > "$TMP_DIR/p1_r3_2_phantom3.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+data Token a { tag: Int, s: String }
+def run(x: Token (Cell Int), n: Int): Int = {
+    let f = (k: Int) -> k + x.tag + strLen(x.s);
+    let t = mvarNew(f);
+    let u = mvarTake(t);
+    u(n) + (if (n < 0) run(x, n + 1) else 0)
+}
+pub def test(n: Int): Int = {
+    let s = "hello-" + intToStr(n);
+    let x: Token (Cell Int) = Token { tag: n, s: s };
+    run(x, n) + strLen(s)
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + test(@i);
+        i <- @i + 1
+    };
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom3$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom3.sdr"
+OUT_PH3=$("$TMP_DIR/p1_r3_2_phantom3$EXE_EXT")
+if [ "$OUT_PH3" != "4035780:0" ]; then
+    echo "FAIL [p1_r3_2_phantom3 default]: expected 4035780:0, got $OUT_PH3"
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --single-cgu --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom3_sc$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom3.sdr"
+OUT_PH3_SC=$("$TMP_DIR/p1_r3_2_phantom3_sc$EXE_EXT")
+if [ "$OUT_PH3_SC" != "4035780:0" ]; then
+    echo "FAIL [p1_r3_2_phantom3 single-cgu]: expected 4035780:0, got $OUT_PH3_SC"
+    exit 1
+fi
+
+cat > "$TMP_DIR/p1_r3_2_phantom_slot.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarTake}
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+data Token a { tag: Int, s: String, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int }
+pub extern "probe_nr" def probeNr(n: Int): Int = n + 1
+pub def test(n: Int): Int = {
+    let x: Token (Cell Int) = Token { tag: n, s: "hello-" + intToStr(n), a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 };
+    let t = mvarNew(x);
+    let c = cell mvarTake(t);
+    let k = (@c).tag;
+    c <- Token { tag: n + 1, s: "new", a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 };
+    k + (@c).tag
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + test(@i);
+        i <- @i + 1
+    };
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom_slot$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom_slot.sdr"
+OUT_PHS=$("$TMP_DIR/p1_r3_2_phantom_slot$EXE_EXT")
+if [ "$OUT_PHS" != "4000000:0" ]; then
+    echo "FAIL [p1_r3_2_phantom_slot default]: expected 4000000:0, got $OUT_PHS"
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --single-cgu --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom_slot_sc$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom_slot.sdr"
+OUT_PHS_SC=$("$TMP_DIR/p1_r3_2_phantom_slot_sc$EXE_EXT")
+if [ "$OUT_PHS_SC" != "4000000:0" ]; then
+    echo "FAIL [p1_r3_2_phantom_slot single-cgu]: expected 4000000:0, got $OUT_PHS_SC"
+    exit 1
+fi
+
+# 22. R3 P1-3 CGU pre-cache env fingerprint includes `isIncrementalDev` (`--dev --report-effects` <-> plain `--dev`)
+SHIFT_PROJ="$TMP_DIR/p1_r3_3_shift"
+mkdir -p "$SHIFT_PROJ/src"
+cat > "$SHIFT_PROJ/sidra.toml" << 'EOF'
+name = "shift"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$SHIFT_PROJ/src/editor.sdr" << 'EOF'
+use std.conc.atomicNew
+pub data Token a { tag: Int, s: String, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int }
+pub def replace(c: Cell (Token (Cell Int), AtomicInt), n: Int): Void = {
+    c <- (Token { tag: n + 1, s: "new", a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 }, atomicNew(n))
+}
+EOF
+cat > "$SHIFT_PROJ/src/main.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarTake, atomicNew}
+use std.str.intToStr
+use sys.rc.{trim, liveBytes}
+use editor.{Token, replace}
+pub extern "probe_nr" def probeNr(n: Int): Int = n + 1
+pub def test(n: Int): Int = {
+    let x: Token (Cell Int) = Token { tag: n, s: "hello-" + intToStr(n), a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 };
+    let t = mvarNew(x);
+    let c = cell (mvarTake(t), atomicNew(n));
+    let k = n;
+    replace(c, n);
+    k + n + 1
+}
+def main(): Void = {
+    let i = cell 0;
+    let sum = cell 0;
+    trim();
+    let b = liveBytes();
+    while (@i < 2000) {
+        sum <- @sum + test(@i);
+        i <- @i + 1
+    };
+    trim();
+    let e = liveBytes();
+    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+}
+EOF
+for J in 1 4; do
+    # Forward: --dev --report-effects -> plain --dev (warm vs cold)
+    rm -rf "$SHIFT_PROJ/c_fwd_$J" "$SHIFT_PROJ/c_cold_$J" "$SHIFT_PROJ/c_rev_$J"
+    (cd "$SHIFT_PROJ" && SIDRA_CACHE_DIR="$SHIFT_PROJ/c_fwd_$J" SIDRA_JOBS=$J "$SIDRA_BIN" build --dev --report-effects --runtime "$SIDRA_RUNTIME" -o "$SHIFT_PROJ/fwd_rep_$J$EXE_EXT" >/dev/null 2>&1)
+    STATS_FWD="$(cd "$SHIFT_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$SHIFT_PROJ/c_fwd_$J" SIDRA_JOBS=$J "$SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$SHIFT_PROJ/fwd_warm_$J$EXE_EXT" 2>&1)"
+    (cd "$SHIFT_PROJ" && SIDRA_CACHE_DIR="$SHIFT_PROJ/c_cold_$J" SIDRA_JOBS=$J "$SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$SHIFT_PROJ/fwd_cold_$J$EXE_EXT" >/dev/null 2>&1)
+    OUT_S_REP=$("$SHIFT_PROJ/fwd_rep_$J$EXE_EXT")
+    OUT_S_WARM=$("$SHIFT_PROJ/fwd_warm_$J$EXE_EXT")
+    OUT_S_COLD=$("$SHIFT_PROJ/fwd_cold_$J$EXE_EXT")
+    # Reverse: plain --dev -> --dev --report-effects (warm vs cold)
+    (cd "$SHIFT_PROJ" && SIDRA_CACHE_DIR="$SHIFT_PROJ/c_rev_$J" SIDRA_JOBS=$J "$SIDRA_BIN" build --dev --runtime "$SIDRA_RUNTIME" -o "$SHIFT_PROJ/rev_dev_$J$EXE_EXT" >/dev/null 2>&1)
+    STATS_REV="$(cd "$SHIFT_PROJ" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$SHIFT_PROJ/c_rev_$J" SIDRA_JOBS=$J "$SIDRA_BIN" build --dev --report-effects --runtime "$SIDRA_RUNTIME" -o "$SHIFT_PROJ/rev_warm_$J$EXE_EXT" 2>&1)"
+    OUT_S_REV_WARM=$("$SHIFT_PROJ/rev_warm_$J$EXE_EXT")
+    "$PYTHON" - "$J" "$OUT_S_REP" "$OUT_S_WARM" "$OUT_S_COLD" "$OUT_S_REV_WARM" "$STATS_FWD" "$STATS_REV" << 'PY'
+import re, sys
+j, rep, warm, cold, rev_warm, st_fwd, st_rev = sys.argv[1:]
+for lbl, val in [("rep", rep), ("warm", warm), ("cold", cold), ("rev_warm", rev_warm)]:
+    s, d = val.split(":")
+    assert s == "4000000" and abs(int(d)) <= 64, (j, lbl, val)
+assert warm == cold and rep == rev_warm, (j, rep, warm, cold, rev_warm)
+for lbl, st in [("fwd", st_fwd), ("rev", st_rev)]:
+    m = re.search(r"cgu_pre_hit=(\d+)", st)
+    assert m and int(m.group(1)) == 0, f"expected 0 cross-mode CGU pre-cache hits ({lbl}, j={j}), got:\n{st}"
+PY
+done
+
+echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D, R3 P1-1..P1-3 + P2-1/P2-2 regressions OK"

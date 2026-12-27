@@ -7696,7 +7696,7 @@ def makePreCtx(cp: core.ir.CoreProgram, debugInfo: Bool): build_cache.CguPreCach
         mapNew(),
         mapNew(), mapNew(),
         emptyInlineCellPlan(), mapNew(),
-        false, false, false, None
+        false, false, false, false, None
     )
 
 def main(): Void = {

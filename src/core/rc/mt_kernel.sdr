@@ -153,6 +153,33 @@ pub verified def rcMtClosureSeedCanExpand(
         && ((sendOnlySeed && closureCapturesNonSend) ==> !r)
 = !sendOnlySeed || !closureCapturesNonSend
 
+// Two-channel reachability worklist visit-state transition (`0 = Unvisited`,
+// `1 = VisitedSendOnly`, `2 = VisitedFull`):
+//   - `VisitedFull` (2) subsumes both channels (`shouldExpand == false`, stays `2`).
+//   - `VisitedSendOnly` (1) skips another `sendOnly == true` visit (`false`, stays `1`),
+//     but MUST upgrade and re-expand when reached with `sendOnly == false` (`true`, `2`).
+//   - `Unvisited` (0) always expands (`true`, `1` if `sendOnly` else `2`).
+pub verified def rcMtVisitChannelUpgrade(
+    prevState: Int,
+    sendOnly: Bool
+): (Bool, Int)
+    requires prevState >= 0 && prevState <= 2
+    ensures res -> match res {
+        (shouldExpand, nextState) ->
+            nextState >= prevState && nextState <= 2
+            && ((prevState == 2) ==> (!shouldExpand && nextState == 2))
+            && ((prevState == 1 && sendOnly) ==> (!shouldExpand && nextState == 1))
+            && ((prevState == 1 && !sendOnly) ==> (shouldExpand && nextState == 2))
+            && ((prevState == 0 && sendOnly) ==> (shouldExpand && nextState == 1))
+            && ((prevState == 0 && !sendOnly) ==> (shouldExpand && nextState == 2))
+    }
+= if (prevState == 2) (false, 2)
+    else if (prevState == 1) {
+        if (sendOnly) (false, 1) else (true, 2)
+    } else {
+        if (sendOnly) (true, 1) else (true, 2)
+    }
+
 // Semantic cache / dedup / descriptor key reuse gate:
 // Keys that contain an unresolved type variable or hit a depth/node truncation budget
 // are imprecise and MUST NOT be used to deduplicate reachability traversal, memoize
@@ -261,27 +288,34 @@ pub verified def rcCguPreCacheIncludeMtReachKeys(
 
 // Deterministic bitmask of whole-program cross-CGU environment dependencies that
 // `buildCguPreCacheCtx` MUST hash into `cpcEnvFp`:
-// - bit 0 (1): sorted closed-world `rcMtReachableKeys` (when `rcCguPreCacheIncludeMtReachKeys`)
-// - bit 1 (2): sorted whole-program `reservedExtSyms` (`ed.extLink`, `coreCExports`, exports, boot syms)
-// - bit 2 (4): sorted runtime-shadowing `coreFnNames`
-// Aligns 1-to-1 with `rcSharedHelperCanUseLinkOnce` and `availableSynthName` so adding,
-// removing, or renaming any reserved external link or runtime-shadowed function invalidates
-// incompatible cached CGU objects.
+// - bit 0 (1):  sorted closed-world `rcMtReachableKeys` (when `rcCguPreCacheIncludeMtReachKeys`)
+// - bit 1 (2):  sorted whole-program `reservedExtSyms` (`ed.extLink`, `coreCExports`, exports, boot syms)
+// - bit 2 (4):  sorted runtime-shadowing `coreFnNames`
+// - bit 3 (8):  `isIncrementalDev` (controls `rcTypeMayBePublishedWithoutReachMap` fallback policy)
+// - bit 4 (16): `hasMtGlobal` (controls `rcTypeMayBePublishedWithoutReachMap` when `mtReach` is absent)
+// Aligns 1-to-1 with `rcSharedHelperCanUseLinkOnce`, `availableSynthName`, and
+// `rcTypeMayBePublishedWithoutReachMap` so differing policies never reuse incompatible CGU objects.
 pub verified def rcCguPreCacheEnvDepsMask(
     hasConc: Bool,
     hasExports: Bool,
     hasCallbacks: Bool,
     hasMtReachMap: Bool,
     hasReservedExtSyms: Bool,
-    hasRtCoreFnShadows: Bool
+    hasRtCoreFnShadows: Bool,
+    isIncrementalDev: Bool,
+    hasMtGlobal: Bool
 ): Int
-    ensures m -> m >= 0 && m < 8
+    ensures m -> m >= 0 && m < 32
         && (((m & 1) != 0) <==> rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap))
         && (((m & 2) != 0) <==> hasReservedExtSyms)
         && (((m & 4) != 0) <==> hasRtCoreFnShadows)
+        && (((m & 8) != 0) <==> isIncrementalDev)
+        && (((m & 16) != 0) <==> hasMtGlobal)
 = (if (rcCguPreCacheIncludeMtReachKeys(hasConc, hasExports, hasCallbacks, hasMtReachMap)) 1 else 0)
     + (if (hasReservedExtSyms) 2 else 0)
     + (if (hasRtCoreFnShadows) 4 else 0)
+    + (if (isIncrementalDev) 8 else 0)
+    + (if (hasMtGlobal) 16 else 0)
 
 // Multi-CGU shared `linkonce_odr hidden` RC helper legality gate:
 // Coalescing across CGUs requires multi-CGU non-compact ELF/Mach-O emission AND a symbol
@@ -338,6 +372,27 @@ pub verified def rcGlobalNeedsMtBeforeImmortal(
         && (!programHasConc ==> !r)
         && (r <==> (!deeplyImmutable && !isNonSend && programHasConc))
 = !deeplyImmutable && !isNonSend && programHasConc
+
+// Global initialization MT-promotion emission gate sharing the exact precomputed
+// `(deepImm, isNonSend)` facts with closed-world reachability analysis:
+//   - Proves that whenever `emitPromotes == true`, EITHER closed-world analysis
+//     seeded the global (`analysisHasConc`), OR `hasMtReachMap == false` (exports/
+//     callbacks force the no-map fallback where `programHasMtGlobal` is set).
+pub verified def rcGlobalEmitShouldPromoteMt(
+    deepImm: Bool,
+    isNonSend: Bool,
+    analysisHasConc: Bool,
+    emitHasExportsOrCbs: Bool,
+    hasMtReachMap: Bool
+): Bool
+    requires hasMtReachMap ==> !emitHasExportsOrCbs
+    ensures emitPromotes ->
+        (emitPromotes <==> rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs))
+        && (emitPromotes ==> (
+            rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc)
+            || (!hasMtReachMap && rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, true))
+        ))
+= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)
 
 // Direct-MT concurrency/FFI box allocation decision:
 // Only allocate with `rc = -1` and statically upgrade inner RC fields to MT when BOTH:

@@ -1978,6 +1978,12 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "rcMtClosureSeedCanExpand",
                 ),
                 (
+                    "p1_mt_visit_skips_full_upgrade",
+                    "    else if (prevState == 1) {\n        if (sendOnly) (false, 1) else (true, 2)\n    }",
+                    "    else if (prevState == 1) {\n        (false, 1)\n    }",
+                    "rcMtVisitChannelUpgrade",
+                ),
+                (
                     "p1_sem_key_allows_truncated",
                     "= !hasTyVar && !truncated",
                     "= !hasTyVar",
@@ -2021,15 +2027,39 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 ),
                 (
                     "p1_cgu_env_deps_drops_reserved",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)",
-                    "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
                     "rcCguPreCacheEnvDepsMask",
                 ),
                 (
                     "p1_cgu_env_deps_drops_rt_fns",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
                     "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_inc_dev",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_cgu_env_deps_drops_mt_global",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0",
+                    "rcCguPreCacheEnvDepsMask",
+                ),
+                (
+                    "p1_global_emit_ignores_deep_imm",
+                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)",
+                    "= !isNonSend && (analysisHasConc || emitHasExportsOrCbs)",
+                    "rcGlobalEmitShouldPromoteMt",
+                ),
+                (
+                    "p1_global_emit_ignores_exports",
+                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc || emitHasExportsOrCbs)",
+                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, analysisHasConc)",
+                    "rcGlobalEmitShouldPromoteMt",
                 ),
                 (
                     "p1_linkonce_ignores_reserved",
