@@ -17,7 +17,7 @@ SIDRA_TEST_PREFIX="sidra_test_runner_v2"
 . "$(dirname "$0")/lib_llvm_test.sh"
 
 collect_runs() {
-    printf '%s\n' "$1" | grep '^RUN:' | tr '\n' '|'
+    printf '%s\n' "$1" | tr -d '\r' | grep '^RUN:' | tr '\n' '|'
 }
 
 run_expect_fail() {
@@ -223,7 +223,7 @@ LIST_ALL="$(cd "$P1" && "$ABS_SIDRA_BIN" test --list)"
 assert_eq "t3_list_all_count" "6" "$(printf '%s\n' "$LIST_ALL" | wc -l | tr -d ' ')"
 
 LIST_FILT="$(cd "$P1" && "$ABS_SIDRA_BIN" test --list --filter T2,t5)"
-assert_eq "t3_list_filter_ci_comma" "tests/t2_spec.sdr|tests/t5_spec.sdr|" "$(printf '%s\n' "$LIST_FILT" | tr '\n' '|')"
+assert_eq "t3_list_filter_ci_comma" "tests/t2_spec.sdr|tests/t5_spec.sdr|" "$(printf '%s\n' "$LIST_FILT" | tr -d '\r' | tr '\n' '|')"
 
 OUT="$(cd "$P1" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter T2,t5)"
 if ! printf '%s\n' "$OUT" | grep -F -q "RUN:T2:" || ! printf '%s\n' "$OUT" | grep -F -q "RUN:T5:"; then
@@ -237,7 +237,7 @@ fi
 PASS=$((PASS + 1))
 
 # `--list` must NOT compile broken targets
-LIST_BROKEN="$(cd "$P1" && "$ABS_SIDRA_BIN" test --list tests/broken_unlisted.sdr)"
+LIST_BROKEN="$(cd "$P1" && "$ABS_SIDRA_BIN" test --list tests/broken_unlisted.sdr | tr -d '\r')"
 assert_eq "t3_list_no_compile_broken" "tests/broken_unlisted.sdr" "$LIST_BROKEN"
 
 run_expect_fail "t3_filter_comma_empty" "$P1" "empty pattern after '--filter'" --filter " , "
@@ -442,7 +442,7 @@ def main(): Void = {
 EOF
 
 LIST_P6="$(cd "$P6" && "$ABS_SIDRA_BIN" test --list)"
-assert_eq "t6_list_intra_file" "tests/unit_fns.sdr::test_alpha|tests/unit_fns.sdr::test_beta|tests/with_main.sdr|" "$(printf '%s\n' "$LIST_P6" | tr '\n' '|')"
+assert_eq "t6_list_intra_file" "tests/unit_fns.sdr::test_alpha|tests/unit_fns.sdr::test_beta|tests/with_main.sdr|" "$(printf '%s\n' "$LIST_P6" | tr -d '\r' | tr '\n' '|')"
 
 OUT="$(cd "$P6" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --filter BETA)"
 assert_eq "t6_filter_single_test_fn" "RUN:FN_BETA|" "$(collect_runs "$OUT")"
