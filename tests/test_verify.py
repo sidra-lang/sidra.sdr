@@ -1186,7 +1186,7 @@ def _submit_d1_tasks(
         r_thms = run([
             sidra, "verify", "--json", "--solver", z3_bin,
             "--src-root", str(repo_root),
-            "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe",
+            "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe", "--fn", "relSubDivBoundsSound",
             str(w2a_thms),
         ])
         assert r_thms.returncode == 0, f"D1 wave2a_arith_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
@@ -1904,6 +1904,48 @@ def _submit_d1_tasks(
             "        if (cliJobs > 0) cliJobs\n        else if (envJobs > 0) envJobs",
             "        if (envJobs > 0) envJobs\n        else if (cliJobs > 0) cliJobs",
             ["--fn", "resolveTestWorkers"],
+        ),
+        (
+            "nullNicheFitsSentinels_allow_16",
+            repo_root / "src" / "core" / "layout.sdr",
+            "= nullaryCount >= 1 && baseSentinel <= maxSentinel && baseSentinel + nullaryCount - 1 <= maxSentinel",
+            "= nullaryCount >= 1 && baseSentinel <= maxSentinel && baseSentinel + nullaryCount - 1 <= maxSentinel + 1",
+            ["--fn", "nullNicheFitsSentinels"],
+        ),
+        (
+            "scalarNicheFits_allow_257",
+            repo_root / "src" / "core" / "layout.sdr",
+            "= innerCard >= 2 && nullaryCount >= 1 && innerCard + nullaryCount <= 256",
+            "= innerCard >= 2 && nullaryCount >= 1 && innerCard + nullaryCount <= 257",
+            ["--fn", "scalarNicheFits"],
+        ),
+        (
+            "shiftMaskCanElide_off_by_one",
+            repo_root / "src" / "core" / "facts" / "scalar.sdr",
+            "    let limit: Int64 = if (is32) 31 else 63;\n    0 <= mn && mn <= mx && mx <= limit",
+            "    let limit: Int64 = if (is32) 32 else 64;\n    0 <= mn && mn <= mx && mx <= limit",
+            ["--fn", "shiftMaskCanElide"],
+        ),
+        (
+            "affineWindowIntervalSafe_drop_overflow_guard",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "  && baseMax <= 9223372036854775807 - idxMax\n  && baseMax + idxMax < lenMin",
+            "  && baseMax + idxMax < lenMin",
+            ["--fn", "affineWindowIntervalSafe"],
+        ),
+        (
+            "stridedSymbolicValid_allow_c_eq_k",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "= k >= 1 && 0 <= c && c < k && boundMax >= 0 && boundMax <= 9223372036854775807 / k",
+            "= k >= 1 && 0 <= c && c <= k && boundMax >= 0 && boundMax <= 9223372036854775807 / k",
+            ["--fn", "stridedSymbolicValid"],
+        ),
+        (
+            "arrayLenMaxForElemBytes_drop_div",
+            repo_root / "src" / "core" / "facts" / "env.sdr",
+            "    if (elemBytes <= 0) cap else cap / elemBytes",
+            "    cap",
+            ["--fn", "arrayLenMaxForElemBytes"],
         ),
         (
             "resolveTestWorkers_cpu_to_one",

@@ -17404,8 +17404,8 @@ for fn in optStrId optListId optFnId optArrId optNodeId; do
         exit 1
     fi
 done
-if ! grep -qE "^define .*fastcc .*\{ i8, ptr \} @__sdr_fn_optOptStrId\(\{ i8, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i8, ptr }" >&2
+if ! grep -qE "^define .*fastcc .*ptr @__sdr_fn_optOptStrId\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to lower via multi-sentinel UaNullNiche to fastcc ptr" >&2
     grep -E "^define .*@__sdr_fn_optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -19018,8 +19018,8 @@ if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeRose\(i64 ([^,()]
     grep -E '^define .*@__sdr_fn_makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i8, \{ i64, ptr \} \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i8, { i64, ptr } }" >&2
+if ! grep -qE '^define .*\{ i64, ptr \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to lower via UaFieldNiche to unboxed { i64, ptr }" >&2
     grep -E '^define .*@__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi

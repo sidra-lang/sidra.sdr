@@ -327,7 +327,7 @@ sig_col = fn_sig("mkColor")
 assert re.search(r"\bi8\s+@", sig_col), f"Color6 pure enum should lower to i8, got: {sig_col}"
 
 sig_ocol = fn_sig("mkOptColor")
-assert "{ i8, i8 }" in sig_ocol, f"Option Color6 should be {{ i8, i8 }} (2B), got: {sig_ocol}"
+assert re.search(r"\bi8\s+@", sig_ocol) and "{" not in sig_ocol.split("@")[0], f"Option Color6 should be 1B i8 scalar niche, got: {sig_ocol}"
 
 # ZST & HostZst arrays must use noscan (`desc_id == 0`, header `i64 1` in `@rc_alloc(..., i64 1)`)
 body_ma = fn_body("mkMarkerArr")
@@ -1182,5 +1182,236 @@ PY
 P22_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_p22_bin" | tr -d '\r')"
 test "$P22_OUT" = "P22_ALL_OK"
 echo "PASS [tu_p22_dyn_global_zeroed_imm_vec_map_tag255]"
+
+echo "[9/9] Checking Track B niche elimination (ZST-variant collapse, multi-sentinel 1..15, UaScalarNiche, UaFieldNiche, order-independence & RC stress)..."
+cat > "$TMP_DIR/tu_niche_v2.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.str.intToStr
+
+pub data ZMarker { ZMarker }
+pub data Dir3 { North, South, East } : Eq
+pub data FlagWrap(Bool)
+
+pub data FetchState {
+    FsIdle,
+    FsLoading,
+    FsCancelled,
+    FsReady(String),
+}
+
+// Reversed variant declaration order vs FetchState
+pub data FetchStateRev {
+    FsrReady(String),
+    FsrCancelled,
+    FsrLoading,
+    FsrIdle,
+}
+
+pub data MaybePair {
+    MpNone,
+    MpSome(String, Int),
+}
+
+pub data MaybePairRev {
+    MprSome(Int, String),
+    MprNone,
+}
+
+pub data Big80 {
+    b0: Int, b1: Int, b2: Int, b3: Int, b4: Int,
+    b5: Int, b6: Int, b7: Int, b8: Int, b9: Int,
+}
+
+// Nested in UaTaggedOverlap (Result of FieldNiche and ScalarNiche)
+pub data MixNiche {
+    MnPair(Option (String, Int)),
+    MnBool(Option Bool),
+    MnOpt2(Option (Option String)),
+}
+
+pub def gConstResVoid: Result String Void = Err(())
+pub def gConstOptOpt: Option (Option String) = None
+pub def gConstOptBool: Option Bool = None
+pub def gConstOptPair: Option (String, Int) = None
+
+pub def mkResStrVoid(ok: Bool, s: String): Result String Void = if (ok) Ok(s) else Err(())
+pub def mkResVoidStr(ok: Bool, s: String): Result Void String = if (ok) Ok(()) else Err(s)
+pub def mkResStrZst(ok: Bool, s: String): Result String ZMarker = if (ok) Ok(s) else Err(ZMarker)
+pub def mkResIntVoid(ok: Bool, x: Int): Result Int Void = if (ok) Ok(x) else Err(())
+pub def mkOptOptStr(k: Int, s: String): Option (Option String) =
+    if (k == 0) None else if (k == 1) Some(None) else Some(Some(s))
+pub def mkFetch(k: Int, s: String): FetchState =
+    if (k == 0) FsIdle else if (k == 1) FsLoading else if (k == 2) FsCancelled else FsReady(s)
+pub def mkFetchRev(k: Int, s: String): FetchStateRev =
+    if (k == 0) FsrIdle else if (k == 1) FsrLoading else if (k == 2) FsrCancelled else FsrReady(s)
+pub def mkOptBool(k: Int): Option Bool =
+    if (k == 0) None else if (k == 1) Some(false) else Some(true)
+pub def mkOptOptBool(k: Int): Option (Option Bool) =
+    if (k == 0) None else if (k == 1) Some(None) else if (k == 2) Some(Some(false)) else Some(Some(true))
+pub def mkOptFlag(k: Int): Option FlagWrap =
+    if (k == 0) None else if (k == 1) Some(FlagWrap(false)) else Some(FlagWrap(true))
+pub def mkOptDir(k: Int): Option Dir3 =
+    if (k == 0) None else if (k == 1) Some(North) else if (k == 2) Some(South) else Some(East)
+pub def mkOptPair(ok: Bool, s: String, n: Int): Option (String, Int) =
+    if (ok) Some((s, n)) else None
+pub def mkOptOptPair(k: Int, s: String, n: Int): Option (Option (String, Int)) =
+    if (k == 0) None else if (k == 1) Some(None) else Some(Some((s, n)))
+pub def mkMaybePair(ok: Bool, s: String, n: Int): MaybePair =
+    if (ok) MpSome(s, n) else MpNone
+pub def mkMaybePairRev(ok: Bool, s: String, n: Int): MaybePairRev =
+    if (ok) MprSome(n, s) else MprNone
+pub def mkResBigVoid(ok: Bool, x: Int): Result Big80 Void =
+    if (ok) Ok(Big80 { b0: x, b1: 1, b2: 2, b3: 3, b4: 4, b5: 5, b6: 6, b7: 7, b8: 8, b9: x + 9 })
+    else Err(())
+
+pub def main(): Void = {
+    let ok = cell true;
+    // 1. ZST side-effect preservation
+    let hits = cell 0;
+    let bump = () -> { hits <- @hits + 1 };
+    let rSide: Result String Void = Err(bump());
+    let rBigSide: Result Big80 Void = Err(bump());
+    if (@hits != 2) { ok <- false };
+    match rSide { Ok(_) -> { ok <- false }, Err(u) -> { let _ = u; () } };
+    match rBigSide { Ok(_) -> { ok <- false }, Err(u) -> { let _ = u; () } };
+
+    // 2. ZST-variant collapse (both orders) + rodata globals
+    match gConstResVoid { Err(_) -> (), Ok(_) -> { ok <- false } };
+    match gConstOptOpt { None -> (), Some(_) -> { ok <- false } };
+    match gConstOptBool { None -> (), Some(_) -> { ok <- false } };
+    match gConstOptPair { None -> (), Some(_) -> { ok <- false } };
+    match mkResStrVoid(true, "abc") { Ok(s) -> if (s != "abc") { ok <- false }, Err(_) -> { ok <- false } };
+    match mkResVoidStr(true, "err") { Ok(u) -> { let _ = u; () }, Err(_) -> { ok <- false } };
+    match mkResVoidStr(false, "err") { Ok(_) -> { ok <- false }, Err(s) -> if (s != "err") { ok <- false } };
+    match mkResStrZst(false, "z") { Err(ZMarker) -> (), Ok(_) -> { ok <- false } };
+    match mkResIntVoid(true, 77) { Ok(n) -> if (n != 77) { ok <- false }, Err(_) -> { ok <- false } };
+    match mkResIntVoid(false, 77) { Err(u) -> { let _ = u; () }, Ok(_) -> { ok <- false } };
+    match mkResBigVoid(true, 10) { Ok(b) -> if (b.b0 != 10 || b.b9 != 19) { ok <- false }, Err(_) -> { ok <- false } };
+
+    // 3. Multi-sentinel pointer niche & nested Option (Option String) + order independence
+    match (mkOptOptStr(0, "x"), mkOptOptStr(1, "x"), mkOptOptStr(2, "x")) {
+        (None, Some(None), Some(Some(s))) -> if (s != "x") { ok <- false },
+        _ -> { ok <- false },
+    };
+    let checkFetch = (k: Int) -> {
+        let a = match mkFetch(k, "hello") { FsIdle -> 0, FsLoading -> 1, FsCancelled -> 2, FsReady(s) -> strLen(s) };
+        let b = match mkFetchRev(k, "hello") { FsrIdle -> 0, FsrLoading -> 1, FsrCancelled -> 2, FsrReady(s) -> strLen(s) };
+        a == b
+    };
+    if (!checkFetch(0) || !checkFetch(1) || !checkFetch(2) || !checkFetch(3)) { ok <- false };
+
+    // 4. Scalar niche (`Option Bool`, `Option (Option Bool)`, `Option FlagWrap`, `Option Dir3`)
+    match (mkOptBool(0), mkOptBool(1), mkOptBool(2)) {
+        (None, Some(false), Some(true)) -> (),
+        _ -> { ok <- false },
+    };
+    match (mkOptOptBool(0), mkOptOptBool(1), mkOptOptBool(2), mkOptOptBool(3)) {
+        (None, Some(None), Some(Some(false)), Some(Some(true))) -> (),
+        _ -> { ok <- false },
+    };
+    match (mkOptFlag(0), mkOptFlag(1), mkOptFlag(2)) {
+        (None, Some(FlagWrap(false)), Some(FlagWrap(true))) -> (),
+        _ -> { ok <- false },
+    };
+    match (mkOptDir(0), mkOptDir(1), mkOptDir(2), mkOptDir(3)) {
+        (None, Some(North), Some(South), Some(East)) -> (),
+        _ -> { ok <- false },
+    };
+
+    // 5. Inner-field pointer niche (`Option (String, Int)`, nested `Option (Option (String, Int))`, `MaybePair` + reversed)
+    match (mkOptPair(false, "p", 9), mkOptPair(true, "p", 9)) {
+        (None, Some((s, n))) -> if (s != "p" || n != 9) { ok <- false },
+        _ -> { ok <- false },
+    };
+    match (mkOptOptPair(0, "q", 5), mkOptOptPair(1, "q", 5), mkOptOptPair(2, "q", 5)) {
+        (None, Some(None), Some(Some((s, n)))) -> if (s != "q" || n != 5) { ok <- false },
+        _ -> { ok <- false },
+    };
+    match (mkMaybePair(false, "m", 4), mkMaybePair(true, "m", 4)) {
+        (MpNone, MpSome(s, n)) -> if (s != "m" || n != 4) { ok <- false },
+        _ -> { ok <- false },
+    };
+    match (mkMaybePairRev(false, "m", 4), mkMaybePairRev(true, "m", 4)) {
+        (MprNone, MprSome(n, s)) -> if (s != "m" || n != 4) { ok <- false },
+        _ -> { ok <- false },
+    };
+
+    // 6. `arrayNewZeroed` non-zero default verification (tag 0 is sentinel != 0 or payload)
+    let zBool: MutArray (Option Bool) = arrayNewZeroed(8);
+    let zPair: MutArray (Option (String, Int)) = arrayNewZeroed(8);
+    let zOpt2: MutArray (Option (Option String)) = arrayNewZeroed(8);
+    let zResV: MutArray (Result Void String) = arrayNewZeroed(8);
+    let zMix: MutArray MixNiche = arrayNewZeroed(8);
+    arraySet(zPair, 3, Some(("slot3", 33)));
+    arraySet(zMix, 1, MnPair(Some(("mix1", 11))));
+    arraySet(zMix, 2, MnPair(None));
+    arraySet(zMix, 3, MnBool(Some(true)));
+    arraySet(zMix, 4, MnBool(None));
+    arraySet(zMix, 5, MnOpt2(Some(None)));
+    match arrayGet(zBool, 0) { None -> (), _ -> { ok <- false } };
+    match arrayGet(zPair, 0) { None -> (), _ -> { ok <- false } };
+    match arrayGet(zPair, 3) { Some((s, n)) -> if (s != "slot3" || n != 33) { ok <- false }, _ -> { ok <- false } };
+    match arrayGet(zOpt2, 0) { None -> (), _ -> { ok <- false } };
+    match arrayGet(zResV, 0) { Ok(_) -> (), _ -> { ok <- false } };
+    match arrayGet(zMix, 1) { MnPair(Some((s, n))) -> if (s != "mix1" || n != 11) { ok <- false }, _ -> { ok <- false } };
+    match arrayGet(zMix, 2) { MnPair(None) -> (), _ -> { ok <- false } };
+    match arrayGet(zMix, 3) { MnBool(Some(true)) -> (), _ -> { ok <- false } };
+    match arrayGet(zMix, 4) { MnBool(None) -> (), _ -> { ok <- false } };
+    match arrayGet(zMix, 5) { MnOpt2(Some(None)) -> (), _ -> { ok <- false } };
+
+    // 7. std.map.Map (`Option (Table k v)` FieldNiche) RC stress
+    let mp: Map String (Option (String, Int)) = mapNew();
+    let i = cell 0;
+    while (@i < 128) {
+        let idx = @i;
+        let v = if (idx % 2 == 0) Some(("v_" + intToStr(idx), idx)) else None;
+        mapInsert(mp, "k_" + intToStr(idx), v);
+        i <- idx + 1
+    };
+    let j = cell 0;
+    while (@j < 128) {
+        let idx = @j;
+        match mapGet(mp, "k_" + intToStr(idx)) {
+            Some(Some((s, n))) -> if (idx % 2 != 0 || s != "v_" + intToStr(idx) || n != idx) { ok <- false },
+            Some(None) -> if (idx % 2 != 1) { ok <- false },
+            None -> { ok <- false },
+        };
+        j <- idx + 1
+    };
+    printLn(if (@ok) "NICHE_V2_OK" else "NICHE_V2_FAIL")
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/tu_niche_v2.ll" "$TMP_DIR/tu_niche_v2.sdr"
+"$PYTHON" - "$TMP_DIR/tu_niche_v2.ll" << 'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+def fn_sig(name):
+    m = re.search(rf"^define .*@\"?[^\s\"(]*{re.escape(name)}\"?\(([^)]*)\)", ir, re.M)
+    assert m, f"missing {name}"
+    return m.group(0).split("@")[0]
+
+for fn in ["mkResStrVoid", "mkResVoidStr", "mkResStrZst", "mkOptOptStr", "mkFetch", "mkFetchRev"]:
+    sig = fn_sig(fn)
+    assert re.search(r"\bptr\s+$", sig) and "{" not in sig, f"{fn} should lower to 8B ptr niche, got: {sig}"
+assert "{ i8, i64 }" in fn_sig("mkResIntVoid"), f"Result Int Void should be UaTaggedFlat {{ i8, i64 }}, got: {fn_sig('mkResIntVoid')}"
+for fn in ["mkOptBool", "mkOptOptBool", "mkOptFlag", "mkOptDir"]:
+    sig = fn_sig(fn)
+    assert re.search(r"\bi8\s+$", sig) and "{" not in sig, f"{fn} should lower to 1B i8 scalar niche, got: {sig}"
+for fn in ["mkOptPair", "mkOptOptPair", "mkMaybePair"]:
+    sig = fn_sig(fn)
+    assert "{ ptr, i64 }" in sig and "{ i8," not in sig, f"{fn} should lower to 16B {{ ptr, i64 }} field niche, got: {sig}"
+assert "{ i64, ptr }" in fn_sig("mkMaybePairRev") and "{ i8," not in fn_sig("mkMaybePairRev"), f"mkMaybePairRev should lower to {{ i64, ptr }}, got: {fn_sig('mkMaybePairRev')}"
+PY
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_niche_v2_bin" "$TMP_DIR/tu_niche_v2.sdr"
+test "$("$TMP_DIR/tu_niche_v2_bin" | tr -d '\r')" = "NICHE_V2_OK"
+test "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/tu_niche_v2.sdr" | tr -d '\r')" = "NICHE_V2_OK"
+if [ -x "formal/.lake/build/bin/sidra-check" ]; then
+    "$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/tu_niche_v2.sdrcore" -e -o "$TMP_DIR/tu_niche_v2_tv.ll" "$TMP_DIR/tu_niche_v2.sdr"
+    formal/.lake/build/bin/sidra-check "$TMP_DIR/tu_niche_v2.sdrcore" >/dev/null
+    echo "PASS [tu_niche_v2_lean_sidra_check]"
+fi
+echo "PASS [tu_niche_v2_ir_runtime_eval_parity]"
 
 echo "All tagged-union + newtype/ZST/enum/tagless-ADT tests passed!"

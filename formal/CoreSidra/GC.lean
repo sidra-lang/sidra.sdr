@@ -1791,7 +1791,10 @@ structure AbiUnboxedEntry where
   align                : Nat
   ptrOffsets           : List Nat
   isNoscan             : Bool
-  isNullNicheEligible  : Bool
+  isZst                : Bool
+  nullNicheBounds      : Option (Nat × Nat)
+  scalarNicheCard      : Option Nat
+  fieldNicheBounds     : Option (Nat × Nat)
   isTransparentCStruct : Bool
   overlapLeaves        : Option (List AbiOverlapLeaf)
   deriving BEq, Repr
@@ -1823,14 +1826,61 @@ private def abiEvalOverlapLeaves (ls : List AbiOverlapLeaf) : Nat × Nat × Nat 
     | .ptr => abiOverlapAddPtr st
     | .scalar sz al => abiOverlapAddScalar sz al st) (0, 0, 1, false)
 
-private def abiIsNullNichePtrCached (unboxedSet : List Ident) (cache : AbiLayoutCache) : Ty → Option Bool
-  | .ptr | .str | .foreignPtr | .atomicInt
-  | .fn _ _ _
-  | .cell _ | .mutArray _ | .immArray _ | .mvar _ | .chan _ | .task _ | .actor _ => some true
+private def abiIsZstCached (unboxedSet : List Ident) (cache : AbiLayoutCache) : Ty → Option Bool
+  | .void => some true
   | .adt n =>
-    if !(unboxedSet.contains n) then some true
-    else (abiLookupCache cache n).map (·.isNullNicheEligible)
+    if !(unboxedSet.contains n) then some false
+    else (abiLookupCache cache n).map (·.isZst)
   | _ => some false
+
+private def abiAllZstFieldsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    List Ty → Option Bool
+  | [] => some true
+  | t :: ts => do
+    let z ← abiIsZstCached unboxedSet cache t
+    if !z then some false
+    else abiAllZstFieldsCached unboxedSet cache ts
+
+private def abiNullNicheBoundsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Option (Option (Nat × Nat))
+  | .ptr => some (some (0, 0))
+  | .str | .foreignPtr | .atomicInt
+  | .fn _ _ _
+  | .cell _ | .mutArray _ | .immArray _ | .mvar _ | .chan _ | .task _ | .actor _ => some (some (1, 15))
+  | .adt n =>
+    if !(unboxedSet.contains n) then some (some (1, 15))
+    else (abiLookupCache cache n).map (·.nullNicheBounds)
+  | _ => some none
+
+private def abiManagedFieldNicheBoundsCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
+    (t : Ty) : Option (Option (Nat × Nat)) :=
+  (abiNullNicheBoundsCached unboxedSet cache t).map fun
+    | some (base, mx) => if base ≥ 1 && mx ≤ 15 then some (base, mx) else none
+    | none => none
+
+private def abiFindManagedNicheInListCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    List Ty → Option (Option (Nat × Nat))
+  | [] => some none
+  | t :: ts => do
+    match ← abiManagedFieldNicheBoundsCached unboxedSet cache t with
+    | some b => some (some b)
+    | none => abiFindManagedNicheInListCached unboxedSet cache ts
+
+private def abiScalarNicheCardCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Option (Option Nat)
+  | .bool => some (some 2)
+  | .adt n =>
+    if !(unboxedSet.contains n) then some none
+    else (abiLookupCache cache n).map (·.scalarNicheCard)
+  | _ => some none
+
+private def abiFieldNicheBoundsCached (unboxedSet : List Ident) (cache : AbiLayoutCache) :
+    Ty → Option (Option (Nat × Nat))
+  | .tuple es => abiFindManagedNicheInListCached unboxedSet cache es
+  | .adt n =>
+    if !(unboxedSet.contains n) then some none
+    else (abiLookupCache cache n).map (·.fieldNicheBounds)
+  | _ => some none
 
 private def abiIsTransparentCStructCached (unboxedSet cstructSet : List Ident) (cache : AbiLayoutCache) :
     Ty → Option Bool
@@ -1947,7 +1997,9 @@ termination_by ts => (sizeOf ts, 0)
 end
 
 private def abiFinalizeEntry (unboxedSet : List Ident) (cache : AbiLayoutCache)
-    (flatFields : List Ty) (isNullNicheEligible isTransparentCStruct : Bool) :
+    (flatFields : List Ty) (isZst : Bool) (nullNicheBounds : Option (Nat × Nat))
+    (scalarNicheCard : Option Nat) (fieldNicheBounds : Option (Nat × Nat))
+    (isTransparentCStruct : Bool) :
     Option AbiUnboxedEntry := do
   let (sz, al) ← abiStructSizeAlignCached unboxedSet cache flatFields
   let ptrs ← abiFieldPtrOffsetsCached unboxedSet cache flatFields 0
@@ -1958,7 +2010,10 @@ private def abiFinalizeEntry (unboxedSet : List Ident) (cache : AbiLayoutCache)
     align := al,
     ptrOffsets := ptrs,
     isNoscan := ptrs.isEmpty,
-    isNullNicheEligible := isNullNicheEligible,
+    isZst := isZst,
+    nullNicheBounds := nullNicheBounds,
+    scalarNicheCard := scalarNicheCard,
+    fieldNicheBounds := fieldNicheBounds,
     isTransparentCStruct := isTransparentCStruct,
     overlapLeaves := leavesOpt
   }
@@ -1979,73 +2034,164 @@ private def abiComputeEntryFromCache (adts : List AdtDef) (unboxedSet cstructSet
           align := 1,
           ptrOffsets := [],
           isNoscan := true,
-          isNullNicheEligible := false,
+          isZst := true,
+          nullNicheBounds := none,
+          scalarNicheCard := none,
+          fieldNicheBounds := none,
           isTransparentCStruct := false,
           overlapLeaves := some [.scalar 1 1]
         }
       else
-        let nullNicheElig ←
-          if isC then some false
-          else match vinfo.fields with
-            | [inner] => abiIsNullNichePtrCached unboxedSet cache inner
-            | _ => some false
-        let transpC ←
-          if isC then some true
-          else match vinfo.fields with
-            | [inner] => abiIsTransparentCStructCached unboxedSet cstructSet cache inner
-            | _ => some false
-        abiFinalizeEntry unboxedSet cache vinfo.fields nullNicheElig transpC
+        match vinfo.fields with
+        | [inner] =>
+          if isC then
+            abiFinalizeEntry unboxedSet cache [inner] false none none none true
+          else
+            let zst ← abiIsZstCached unboxedSet cache inner
+            let ptrNiche ← abiNullNicheBoundsCached unboxedSet cache inner
+            let scCard ← abiScalarNicheCardCached unboxedSet cache inner
+            let fldNiche ← abiFieldNicheBoundsCached unboxedSet cache inner
+            let transpC ← abiIsTransparentCStructCached unboxedSet cstructSet cache inner
+            abiFinalizeEntry unboxedSet cache [inner] zst ptrNiche scCard fldNiche transpC
+        | fts =>
+          let fldNiche ←
+            if isC then some none
+            else abiFindManagedNicheInListCached unboxedSet cache fts
+          abiFinalizeEntry unboxedSet cache fts false none none fldNiche isC
     | vs =>
       if isC || vs.length < 2 || vs.length > 256 then none
       else
-        let nicheFieldOpt : Option (Option Ty) :=
-          match vs with
-          | [v0, v1] =>
-            match v0.fields, v1.fields with
-            | [], [t] => (abiIsNullNichePtrCached unboxedSet cache t).map (fun ok => if ok then some t else none)
-            | [t], [] => (abiIsNullNichePtrCached unboxedSet cache t).map (fun ok => if ok then some t else none)
-            | _, _ => some none
-          | _ => some none
-        match ← nicheFieldOpt with
-        | some t =>
-          abiFinalizeEntry unboxedSet cache [t] false false
-        | none =>
-          let nonEmpty := vs.filter (fun v => !v.fields.isEmpty)
-          match nonEmpty with
-          | [] =>
-            some {
-              flatFields := [.char],
-              size := 1,
-              align := 1,
-              ptrOffsets := [],
-              isNoscan := true,
-              isNullNicheEligible := false,
-              isTransparentCStruct := false,
-              overlapLeaves := some [.scalar 1 1]
-            }
-          | [vOnly] =>
-            abiFinalizeEntry unboxedSet cache (.char :: vOnly.fields) false false
-          | _ =>
-            let rec evalVars (mp ms ma : Nat) : List VariantDef → Option (Nat × Nat × Nat)
-              | [] => some (mp, ms, ma)
-              | v :: rest => do
-                let leavesOpt ← abiCollectOverlapLeavesListCached unboxedSet cache v.fields
-                match leavesOpt with
-                | none => none
-                | some ls =>
-                  let (vp, vsOff, vsAl, vBad) := abiEvalOverlapLeaves ls
-                  if vBad then none
+        let rec splitZst : List VariantDef → Option (List VariantDef × Nat)
+          | [] => some ([], 0)
+          | v :: rest => do
+            let z ← abiAllZstFieldsCached unboxedSet cache v.fields
+            let (nonZ, zCnt) ← splitZst rest
+            if z then some (nonZ, zCnt + 1) else some (v :: nonZ, zCnt)
+        let (nonEmpty, nullCnt) ← splitZst vs
+        match nonEmpty with
+        | [] =>
+          let scCard := if vs.length < 256 then some vs.length else none
+          some {
+            flatFields := [.char],
+            size := 1,
+            align := 1,
+            ptrOffsets := [],
+            isNoscan := true,
+            isZst := false,
+            nullNicheBounds := none,
+            scalarNicheCard := scCard,
+            fieldNicheBounds := none,
+            isTransparentCStruct := false,
+            overlapLeaves := some [.scalar 1 1]
+          }
+        | [vOnly] =>
+          if nullCnt == 0 then
+            abiFinalizeEntry unboxedSet cache (.char :: vOnly.fields) false none none none false
+          else
+            match vOnly.fields with
+            | [t] =>
+              match ← abiNullNicheBoundsCached unboxedSet cache t with
+              | some (baseS, maxS) =>
+                if baseS ≤ maxS && baseS + nullCnt - 1 ≤ maxS then
+                  let nextMax := baseS + nullCnt - 1
+                  let nextBounds := if baseS ≥ 1 && nextMax < 15 then some (nextMax + 1, 15) else none
+                  abiFinalizeEntry unboxedSet cache [t] false nextBounds none none false
+                else
+                  match ← abiScalarNicheCardCached unboxedSet cache t with
+                  | some card =>
+                    if card ≥ 2 && card + nullCnt ≤ 256 then
+                      let nextMax := card + nullCnt - 1
+                      let nextCard := if nextMax < 255 then some (nextMax + 1) else none
+                      some {
+                        flatFields := [.char],
+                        size := 1,
+                        align := 1,
+                        ptrOffsets := [],
+                        isNoscan := true,
+                        isZst := false,
+                        nullNicheBounds := none,
+                        scalarNicheCard := nextCard,
+                        fieldNicheBounds := none,
+                        isTransparentCStruct := false,
+                        overlapLeaves := some [.scalar 1 1]
+                      }
+                    else
+                      abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+                  | none =>
+                    abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+              | none =>
+                match ← abiScalarNicheCardCached unboxedSet cache t with
+                | some card =>
+                  if card ≥ 2 && card + nullCnt ≤ 256 then
+                    let nextMax := card + nullCnt - 1
+                    let nextCard := if nextMax < 255 then some (nextMax + 1) else none
+                    some {
+                      flatFields := [.char],
+                      size := 1,
+                      align := 1,
+                      ptrOffsets := [],
+                      isNoscan := true,
+                      isZst := false,
+                      nullNicheBounds := none,
+                      scalarNicheCard := nextCard,
+                      fieldNicheBounds := none,
+                      isTransparentCStruct := false,
+                      overlapLeaves := some [.scalar 1 1]
+                    }
                   else
-                    let vSz := abiAlignUp vsOff vsAl
-                    evalVars (max mp vp) (max ms vSz) (max ma vsAl) rest
-            let (maxPtrs, maxScalarSz, maxScalarAl) ← evalVars 0 0 1 vs
-            let scalarTys : List Ty :=
-              if maxScalarSz == 0 then []
-              else if maxScalarAl ≥ 8 then List.replicate ((maxScalarSz + 7) / 8) .int64
-              else if maxScalarAl ≥ 4 then List.replicate ((maxScalarSz + 3) / 4) .float32
-              else List.replicate maxScalarSz .char
-            let flatFields := .char :: (List.replicate maxPtrs .ptr ++ scalarTys)
-            abiFinalizeEntry unboxedSet cache flatFields false false
+                    match ← abiFieldNicheBoundsCached unboxedSet cache t with
+                    | some (baseS, maxS) =>
+                      if baseS ≥ 1 && baseS ≤ maxS && baseS + nullCnt - 1 ≤ maxS then
+                        let nextMax := baseS + nullCnt - 1
+                        let nextFld := if nextMax < 15 then some (nextMax + 1, 15) else none
+                        abiFinalizeEntry unboxedSet cache [t] false none none nextFld false
+                      else
+                        abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+                    | none =>
+                      abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+                | none =>
+                  match ← abiFieldNicheBoundsCached unboxedSet cache t with
+                  | some (baseS, maxS) =>
+                    if baseS ≥ 1 && baseS ≤ maxS && baseS + nullCnt - 1 ≤ maxS then
+                      let nextMax := baseS + nullCnt - 1
+                      let nextFld := if nextMax < 15 then some (nextMax + 1, 15) else none
+                      abiFinalizeEntry unboxedSet cache [t] false none none nextFld false
+                    else
+                      abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+                  | none =>
+                    abiFinalizeEntry unboxedSet cache (.char :: [t]) false none none none false
+            | fts =>
+              match ← abiFindManagedNicheInListCached unboxedSet cache fts with
+              | some (baseS, maxS) =>
+                if baseS ≥ 1 && baseS ≤ maxS && baseS + nullCnt - 1 ≤ maxS then
+                  let nextMax := baseS + nullCnt - 1
+                  let nextFld := if nextMax < 15 then some (nextMax + 1, 15) else none
+                  abiFinalizeEntry unboxedSet cache fts false none none nextFld false
+                else
+                  abiFinalizeEntry unboxedSet cache (.char :: fts) false none none none false
+              | none =>
+                abiFinalizeEntry unboxedSet cache (.char :: fts) false none none none false
+        | _ =>
+          let rec evalVars (mp ms ma : Nat) : List VariantDef → Option (Nat × Nat × Nat)
+            | [] => some (mp, ms, ma)
+            | v :: rest => do
+              let leavesOpt ← abiCollectOverlapLeavesListCached unboxedSet cache v.fields
+              match leavesOpt with
+              | none => none
+              | some ls =>
+                let (vp, vsOff, vsAl, vBad) := abiEvalOverlapLeaves ls
+                if vBad then none
+                else
+                  let vSz := abiAlignUp vsOff vsAl
+                  evalVars (max mp vp) (max ms vSz) (max ma vsAl) rest
+          let (maxPtrs, maxScalarSz, maxScalarAl) ← evalVars 0 0 1 vs
+          let scalarTys : List Ty :=
+            if maxScalarSz == 0 then []
+            else if maxScalarAl ≥ 8 then List.replicate ((maxScalarSz + 7) / 8) .int64
+            else if maxScalarAl ≥ 4 then List.replicate ((maxScalarSz + 3) / 4) .float32
+            else List.replicate maxScalarSz .char
+          let flatFields := .char :: (List.replicate maxPtrs .ptr ++ scalarTys)
+          abiFinalizeEntry unboxedSet cache flatFields false none none none false
 
 /-- Bottom-up topological cache builder: resolves each acyclic unboxed ADT at most once
     in at most `unboxedSet.length` passes (terminating early when fixed point is reached).
@@ -2173,16 +2319,19 @@ private def abiAccumPtrMaskOffsets (allowWord0 : Bool) : List Nat → Nat → Op
     and one payload variant stored taglessly starting at byte offset 0.
     (`@repr(C)` is permitted only on 1-variant ADTs, enforced up-front in
     `checkEmittedGcMasks`, so 2-variant ADTs are never C structs.) -/
-def abiIsNullableBoxedAdt (unboxedSet : List Ident) (adt : AdtDef) : Bool :=
+def abiIsNullableBoxedAdt (unboxedSet : List Ident) (cache : AbiLayoutCache) (adt : AdtDef) : Bool :=
   !unboxedSet.contains adt.name &&
     match adt.variants with
-    | [v0, v1] => (v0.fields.isEmpty && !v1.fields.isEmpty) || (!v0.fields.isEmpty && v1.fields.isEmpty)
+    | [v0, v1] =>
+      let z0 := (abiAllZstFieldsCached unboxedSet cache v0.fields).getD false
+      let z1 := (abiAllZstFieldsCached unboxedSet cache v1.fields).getD false
+      (z0 && !z1) || (!z0 && z1)
     | _ => false
 
 /-- Boxed ADT stored taglessly starting at byte offset 0: either a 2-variant
     nullable boxed ADT or a single-constructor boxed ADT. -/
-def abiIsTaglessBoxedAdt (unboxedSet : List Ident) (adt : AdtDef) : Bool :=
-  abiIsNullableBoxedAdt unboxedSet adt ||
+def abiIsTaglessBoxedAdt (unboxedSet : List Ident) (cache : AbiLayoutCache) (adt : AdtDef) : Bool :=
+  abiIsNullableBoxedAdt unboxedSet cache adt ||
     (!unboxedSet.contains adt.name && adt.variants.length == 1)
 
 /-- Build multi-word 64-bit GC pointer bitmap words matching `accumWidePtrFields`. -/
@@ -2230,7 +2379,8 @@ def abiExpectedWideVariantMaskCached (unboxedSet : List Ident) (cache : AbiLayou
 /-- Expected GC allocation & pointer-mask spec for a boxed or nullary ADT variant on LP64. -/
 def abiExpectedBoxedVariantMaskCached (unboxedSet : List Ident) (cache : AbiLayoutCache)
     (adt : AdtDef) (isNullable tagless : Bool) (v : VariantDef) : Option VariantGcMaskSpec := do
-  if v.fields.isEmpty then
+  let isZstNull := isNullable && ((abiAllZstFieldsCached unboxedSet cache v.fields).getD false)
+  if v.fields.isEmpty || isZstNull then
     return if isNullable then .nullPointer else .staticNullary
   else
     let startOff := if tagless then 0 else 8
@@ -2299,7 +2449,7 @@ def abiExpectedRegionLayout (adts : List AdtDef) (specs : List AdtGcMaskSpec)
     let adt ← adts.find? (·.name == family)
     if !adt.variants.any (fun variant => variant.fields.contains (.adt family)) then none else
       let cache := buildAbiLayoutCache adts unboxed cstructs
-      let tagless := abiIsTaglessBoxedAdt unboxed adt
+      let tagless := abiIsTaglessBoxedAdt unboxed cache adt
       let bytes ← adt.variants.foldlM
         (fun maxBytes variant => do
           let (sz, _) ← abiStructSizeAlignCached unboxed cache variant.fields
@@ -2439,7 +2589,7 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                           if v.fields.isEmpty then !spec.isCStruct && sz == 1
                           else spec.isCStruct || entry.isTransparentCStruct || (0 < sz && sz ≤ 64)
                         else
-                          let payloadVars := (adt.variants.filter (fun vi => !vi.fields.isEmpty)).length
+                          let payloadVars := (adt.variants.filter (fun vi => !((abiAllZstFieldsCached unboxedSet cache vi.fields).getD false))).length
                           let maxBytes := if payloadVars == 1 then 48 else 32
                           !spec.isCStruct && 0 < sz && sz ≤ maxBytes
                       if !okSize then
@@ -2450,8 +2600,8 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                   if unboxedSet.contains adt.name then
                     .error s!"inconsistent unboxed status on ADT '{adt.name}'"
                   else
-                    let isNullable := abiIsNullableBoxedAdt unboxedSet adt
-                    let tagless := abiIsTaglessBoxedAdt unboxedSet adt
+                    let isNullable := abiIsNullableBoxedAdt unboxedSet cache adt
+                    let tagless := abiIsTaglessBoxedAdt unboxedSet cache adt
                     match abiExpectedBoxedVariantMaskCached unboxedSet cache adt isNullable tagless v with
                     | none =>
                       .error s!"failed to compute GC pointer-mask on ADT '{adt.name}' variant {v.tag}: invalid unboxed field layout"

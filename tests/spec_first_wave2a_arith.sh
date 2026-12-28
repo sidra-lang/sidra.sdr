@@ -634,9 +634,10 @@ EOF
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
 cmp_hits = re.findall(r"icmp ugt i64 [^,\n]+, 384307168202282324", ir)
-assert len(cmp_hits) >= 2, f"expected >=2 `icmp ugt i64 ..., 384307168202282324` checks (arrayNew + arrayFreeze), got {cmp_hits}"
+assert len(cmp_hits) >= 1, f"expected >=1 `icmp ugt i64 ..., 384307168202282324` check (arrayNew), got {cmp_hits}"
 assert "arr.bad_len" in ir, "missing arr.bad_len guard for 24B tuple arrayNew"
-assert "arr.freeze_ov" in ir, "missing arr.freeze_ov guard for 24B tuple arrayFreeze"
+assert "arr.freeze_ov" not in ir, "expected redundant arr.freeze_ov guard to be elided on validated MutArray freeze"
+assert "i64 0, i64 384307168202282325" in ir, "missing bounded !range metadata for 24B tuple array length"
 PY
 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_arr_tuple24$EXE_EXT" "$TMP_DIR/t_arr_tuple24.sdr"
 OUT_T24="$("$TMP_DIR/t_arr_tuple24$EXE_EXT")"

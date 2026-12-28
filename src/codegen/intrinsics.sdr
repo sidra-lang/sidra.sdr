@@ -45,7 +45,9 @@ use core.{
 }
 use core.facts.{
     BceWritesList,
-    factOnCellSet, factOnContainerMutationOpt, factIsSafeContainerIndex, factIsSafeContainerRange, factMarkDiverged, factApplyAssumeTerm,
+    factOnCellSet, factOnContainerMutationOpt, factIsSafeContainerIndex, factIsSafeContainerRange,
+    factQueryStrSliceChecks, factCheckShiftMaskElide,
+    factMarkDiverged, factApplyAssumeTerm,
     factMarkWritesOpt, factWritesSince, factWritesSinceOpt, factQueryCellFact,
     factCheckSimdDivOrRemSafety
 }
@@ -76,7 +78,7 @@ use codegen.ir.{
     lookupVarSlot,
     emitClosureFnSlot, emitClosureFvsPtr,
     tbaaClsField, tbaaStrLen, tbaaStrBytes, tbaaForeignPtrRaw, tbaaArrLen, tbaaArrElem, tbaaImmArrElem, tbaaCell,
-    rangeMetaNonNegI64, rangeMetaForRefFact, profColdTrue,
+    rangeMetaNonNegI64, rangeMetaBoundedNonNegI64, rangeMetaForRefFact, profColdTrue,
     recordBceArrElided, recordBceStrElided,
     recordRefDivZeroElided, recordRefDivOvElided, recordRefContractFacts,
     containerSlot, isContainerCell, isContainerBorrowedScrut, isOwnedCell,
@@ -1382,8 +1384,11 @@ pub def tryEmitSimdIntrinsic(
         let emitLoadStrMaskedVec = () -> match parseSimdType(retTy) {
             None -> Some("zeroinitializer"),
             Some(si) -> {
-                let rawStr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-                let off64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+                let a0 = nthArgTerm(args, 0);
+                let a1 = nthArgTerm(args, 1);
+                let bceSafe = !mctx.mcIsLayoutOnly && factIsSafeContainerRange(@fctx.fcRefState, a0, a1, si.siLanes * si.siElemBytes);
+                let rawStr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+                let off64 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
                 let maskRaw = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
                 let passthru = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 3), locals, false);
                 let mI1 = emitSimdMaskToI1(fctx, si, maskRaw);
@@ -1395,11 +1400,15 @@ pub def tryEmitSimdIntrinsic(
                 let doneBlk = appendBlock(fctx, "simd.str_mload.done");
                 emitCondBr(fctx, anyActive, actBlk, doneBlk);
                 setInsertBlock(fctx, actBlk);
-                let needLanes = emitSimdActiveNeedLanes(mctx, fctx, si.siLanes, mbits);
-                let needBytes =
-                    if (si.siElemBytes == 1) needLanes
-                    else emitAssign(fctx, "mul nuw nsw i64 " + needLanes + ", " + intToStr(si.siElemBytes));
-                emitSimdContainerRangeTrap(mctx, fctx, rawStr, tbaaStrLen(mctx), off64, needBytes, "simd.str_oob", "simd.str_ok");
+                if (bceSafe) {
+                    recordBceStrElided(mctx)
+                } else {
+                    let needLanes = emitSimdActiveNeedLanes(mctx, fctx, si.siLanes, mbits);
+                    let needBytes =
+                        if (si.siElemBytes == 1) needLanes
+                        else emitAssign(fctx, "mul nuw nsw i64 " + needLanes + ", " + intToStr(si.siElemBytes));
+                    emitSimdContainerRangeTrap(mctx, fctx, rawStr, tbaaStrLen(mctx), off64, needBytes, "simd.str_oob", "simd.str_ok")
+                };
                 let basePtr = emitGep(fctx, "i8", rawStr, "8");
                 let bp = emitGep(fctx, "i8", basePtr, off64);
                 let loaded = emitSimdMaskedLoadCall(mctx, fctx, si.siVecLlvm, si.siLlvmSuf, si.siLanes, bp, 1, mI1, passthru, tbaaStrBytes(mctx));
@@ -1709,17 +1718,30 @@ pub def tryEmitByteAllocation(
         let n64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
         Some(emitRawBytes(mctx, fctx, storage, n64))
     }, Some(BiStrSlice) -> {
-        let s = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let start64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let end64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
-        let len64 = emitInvariantLoadMeta(fctx, "i64", s, tbaaStrLen(mctx), rangeMetaNonNegI64(mctx));
-        let bad1 = emitAssign(fctx, "icmp slt i64 " + start64 + ", 0");
-        let bad2 = emitAssign(fctx, "icmp slt i64 " + end64 + ", " + start64);
-        let bad3 = emitAssign(fctx, "icmp sgt i64 " + end64 + ", " + len64);
-        let bad12 = emitAssign(fctx, "or i1 " + bad1 + ", " + bad2);
-        let bad = emitAssign(fctx, "or i1 " + bad12 + ", " + bad3);
-        emitBoundsTrapIf(mctx, fctx, bad, "sl.oob", "sl.ok", end64, len64);
-        let subLen = emitAssign(fctx, "sub i64 " + end64 + ", " + start64);
+        let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let a2 = nthArgTerm(args, 2);
+        let (startNonNeg, startLeEnd, endLeLen) =
+            if (mctx.mcIsLayoutOnly) (false, false, false)
+            else factQueryStrSliceChecks(@fctx.fcRefState, a0, a1, a2);
+        let s = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
+        let start64 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
+        let end64 = (hooks.behEmitTerm)(mctx, fctx, a2, locals, false);
+        if (startNonNeg && startLeEnd && endLeLen) {
+            recordBceStrElided(mctx)
+        } else {
+            let len64 = emitInvariantLoadMeta(fctx, "i64", s, tbaaStrLen(mctx), rangeMetaNonNegI64(mctx));
+            let badOpt: Cell (Option String) = cell None;
+            let pushBad = (cond: String) -> match @badOpt {
+                None -> badOpt <- Some(cond),
+                Some(prev) -> badOpt <- Some(emitAssign(fctx, "or i1 " + prev + ", " + cond)),
+            };
+            if (!startNonNeg) pushBad(emitAssign(fctx, "icmp slt i64 " + start64 + ", 0"));
+            if (!startLeEnd) pushBad(emitAssign(fctx, "icmp slt i64 " + end64 + ", " + start64));
+            if (!endLeLen) pushBad(emitAssign(fctx, "icmp sgt i64 " + end64 + ", " + len64));
+            forEach(@badOpt, bad -> emitBoundsTrapIf(mctx, fctx, bad, "sl.oob", "sl.ok", end64, len64))
+        };
+        let subLen = emitAssign(fctx, "sub nuw nsw i64 " + end64 + ", " + start64);
         let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 9");
         let dst = emitAtomicBytes(mctx, fctx, storage, allocSz, false);
         emitInvariantStoreMeta(fctx, "i64", subLen, dst.lbPtr, tbaaStrLen(mctx));
@@ -1866,7 +1888,7 @@ pub def lowerScopedInitializer(
 
 def emitArraySlotPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, arrPtr: String, idx64: String, elemLlvm: String, okLabel: String, allowVerifiedElide: Bool, bceSafe: Bool): String = {
     let elideVerified = allowVerifiedElide && fctx.fcVerifiedSafe;
-    let elideBce = allowVerifiedElide && !mctx.mcIsLayoutOnly && bceSafe;
+    let elideBce = !mctx.mcIsLayoutOnly && bceSafe;
     if (elideBce) recordBceArrElided(mctx);
     if (!elideVerified && !elideBce) {
         let len64 = emitInvariantLoadMeta(fctx, "i64", arrPtr, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
@@ -1918,9 +1940,13 @@ pub def tryEmitIntrinsic(
     };
     let emitShift64 = (op: String) -> {
         let a = ea(0);
-        let b = ea(1);
-        let m64 = emitAssign(fctx, "and i64 " + b + ", 63");
-        Some(emitAssign(fctx, op + " i64 " + a + ", " + m64))
+        let bTerm = nthArgTerm(args, 1);
+        let logB = factMarkWritesOpt(@fctx.fcRefState);
+        let b = (hooks.behEmitTerm)(mctx, fctx, bTerm, locals, false);
+        let dirtyB = factWritesSinceOpt(@fctx.fcRefState, logB);
+        let maskElide = !mctx.mcIsLayoutOnly && factCheckShiftMaskElide(@fctx.fcRefState, false, bTerm, dirtyB);
+        let cnt64 = if (maskElide) b else emitAssign(fctx, "and i64 " + b + ", 63");
+        Some(emitAssign(fctx, op + " i64 " + a + ", " + cnt64))
     };
     let emitPtrLoad = (ty: String) -> {
         let p = ea(0);
@@ -2301,14 +2327,16 @@ pub def tryEmitIntrinsic(
         }
     }, BiArrayClearSlot -> {
         let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let bceSafe = !mctx.mcIsLayoutOnly && factIsSafeContainerIndex(@fctx.fcRefState, a0, a1);
         let arrPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let idx32 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let idx32 = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
         let elemTy = match schemeBody(a0.tscm) {
             TyComp(_, et) -> et,
             _ -> TyVoid,
         };
         let elemLlvm = getValLlvmType(mctx.mcLayout, elemTy);
-        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false, false);
+        let slotPtr = emitArraySlotPtr(mctx, fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false, bceSafe);
         let needRcDrop = !isFreestandingMode() && rcClassifyTy(mctx, elemTy) != RtkNone;
         let oldRcOpt =
             if (needRcDrop) {
@@ -2322,10 +2350,21 @@ pub def tryEmitIntrinsic(
             None -> (),
         };
         Some("0")
-    }, BiArrayLen -> Some(emitInvariantLoadMeta(fctx, "i64", ea(0), tbaaArrLen(mctx), rangeMetaNonNegI64(mctx))),
-    BiImmArrayLen -> Some(emitInvariantLoadMeta(fctx, "i64", ea(0), tbaaArrLen(mctx), rangeMetaNonNegI64(mctx))),
-    BiArrayFreeze -> {
-        // Freeze MutArray a -> ImmArray a via defensive shallow copy + element RC dup
+    }, BiArrayLen -> {
+        let a0 = nthArgTerm(args, 0);
+        let elemTy = match schemeBody(a0.tscm) { TyComp(_, et) -> et, _ -> TyVoid };
+        let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
+        let elemSz = if (rawSz < 1) 1 else rawSz;
+        Some(emitInvariantLoadMeta(fctx, "i64", ea(0), tbaaArrLen(mctx), rangeMetaBoundedNonNegI64(mctx, arrayMaxSafeLen(elemSz, 8))))
+    }, BiImmArrayLen -> {
+        let a0 = nthArgTerm(args, 0);
+        let elemTy = match schemeBody(a0.tscm) { TyComp(_, et) -> et, _ -> TyVoid };
+        let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
+        let elemSz = if (rawSz < 1) 1 else rawSz;
+        Some(emitInvariantLoadMeta(fctx, "i64", ea(0), tbaaArrLen(mctx), rangeMetaBoundedNonNegI64(mctx, arrayMaxSafeLen(elemSz, 8))))
+    }, BiArrayFreeze -> {
+        // Freeze MutArray a -> ImmArray a via defensive shallow copy + element RC dup.
+        // Source `MutArray` length is already guaranteed `0 <= len <= arrayMaxSafeLen(elemSz, 8)`.
         let a0 = nthArgTerm(args, 0);
         let srcPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
         let elemTy = match retTy {
@@ -2334,10 +2373,9 @@ pub def tryEmitIntrinsic(
         };
         let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
-        let len64 = emitInvariantLoadMeta(fctx, "i64", srcPtr, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
-        emitSafeAllocLenCheck(mctx, fctx, len64, elemSz, 8, "arr.freeze_ov", "arr.freeze_ok", false);
-        let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
-        let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
+        let len64 = emitInvariantLoadMeta(fctx, "i64", srcPtr, tbaaArrLen(mctx), rangeMetaBoundedNonNegI64(mctx, arrayMaxSafeLen(elemSz, 8)));
+        let dataBytes = emitAssign(fctx, "mul nuw nsw i64 " + len64 + ", " + intToStr(elemSz));
+        let totalBytes = emitAssign(fctx, "add nuw nsw i64 8, " + dataBytes);
         let dstPtr = emitRcAllocArray(mctx, fctx, elemTy, totalBytes, false);
         emitLlvmMemcpy(fctx, dstPtr, srcPtr, totalBytes);
         if (!isFreestandingMode() && rcClassifyTy(mctx, elemTy) != RtkNone) {
