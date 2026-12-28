@@ -6995,6 +6995,52 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
         assert wr.returncode == 0, (wr.stdout, wr.stderr)
         wkinds = {o["kind"] for o in json.loads(wr.stdout)["obligations"] if o["status"] == "proved"}
         assert {"invariant_init", "invariant_preserve", "decreases", "ensures"} <= wkinds, wr.stdout
+    # Verify recursive helpers referenced ONLY in requires/ensures clauses are still pre-verified
+    # without needing `--all`, while zero-obligation files still never spawn Z3.
+    with tempfile.TemporaryDirectory(prefix="sidra_clause_dep_") as td:
+        cf = Path(td) / "clause_only.sdr"
+        cf.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "def wrapDown(): Int = down(0)\n\n"
+            "verified def answer(): Int\n"
+            "    ensures r -> r == down(0)\n"
+            "= 42\n\n"
+            "verified def answerViaHelper(): Int\n"
+            "    ensures r -> r == wrapDown()\n"
+            "= 42\n\n"
+            "verified def reqAnswer(x: Int): Int\n"
+            "    requires x == down(0)\n"
+            "    ensures r -> r == 42\n"
+            "= x\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "answer"], ["--fn", "answerViaHelper"], ["--fn", "reqAnswer"], ["--all"]):
+            cr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(cf)])
+            assert cr.returncode == 0, f"clause_only {extra} failed:\n{cr.stdout}\n{cr.stderr}"
+            cdata = json.loads(cr.stdout)
+            assert cdata["failed"] == 0 and cdata["unknown"] == 0, cdata
+        bad = Path(td) / "clause_bad.sdr"
+        bad.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "verified def answer(): Int\n"
+            "    ensures r -> r == down(0)\n"
+            "= 43\n",
+            encoding="utf-8",
+        )
+        br = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(bad)])
+        assert br.returncode != 0, f"expected bad contract-only case to fail:\n{br.stdout}"
+        z3less = Path(td) / "no_z3.sdr"
+        z3less.write_text('use std.str.intToStr\ndef main(): Void = printLn(intToStr(1))\n', encoding="utf-8")
+        env_no_z3 = dict(os.environ, PATH="/usr/bin:/bin", SIDRA_SKIP_VERIFY="1")
+        zr = subprocess.run([sidra, "verify", "--all", "--no-project", "--no-cache", str(z3less)],
+                            env=env_no_z3, text=True, capture_output=True)
+        assert zr.returncode == 0, f"zero-obligation verify spawned z3:\n{zr.stdout}\n{zr.stderr}"
 
 
 def main() -> int:
