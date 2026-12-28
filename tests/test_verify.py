@@ -2776,6 +2776,36 @@ def _submit_d1_rc_w1_w3(
                 "        else false,",
                 "rcCellBorrowInvalidatedByOp",
             ),
+            (
+                "p5_param_seed_reusable_ignores_cw_mismatch",
+                "= !seedShadowed && !curShadowed && seedClosedWorld == curClosedWorld",
+                "= !seedShadowed && !curShadowed",
+                "rcParamSeedReusable",
+            ),
+            (
+                "p5_cls_sig_inv_ignores_arity_change",
+                "= seedArityConservative != curArityConservative || targetsChanged || anyTargetDirty",
+                "= targetsChanged || anyTargetDirty",
+                "rcClsSigInvalidated",
+            ),
+            (
+                "p5_cls_sig_inv_ignores_targets_changed",
+                "= seedArityConservative != curArityConservative || targetsChanged || anyTargetDirty",
+                "= seedArityConservative != curArityConservative || anyTargetDirty",
+                "rcClsSigInvalidated",
+            ),
+            (
+                "p5_cls_sig_inv_ignores_dirty_target",
+                "= seedArityConservative != curArityConservative || targetsChanged || anyTargetDirty",
+                "= seedArityConservative != curArityConservative || targetsChanged",
+                "rcClsSigInvalidated",
+            ),
+            (
+                "p5_cls_sig_rank_fold_keeps_dirty_scc_member",
+                "= if (memberInDirtyScc) baseRank",
+                "= if (false && memberInDirtyScc) baseRank",
+                "rcClsSigRankFold",
+            ),
         ]
 
         def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:

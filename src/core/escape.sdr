@@ -22,7 +22,7 @@ use ast.{
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype}
 use core.modes.kernel.localAllocAllowsStack
-use core.rc.kernel.rcClsApplyArgEscapeRank
+use core.rc.kernel.{rcClsApplyArgEscapeRank, rcParamSeedReusable, rcClsSigInvalidated, rcClsSigRankFold}
 use core.{
     TaggedTerm, CoreArm, FunDef, GlobalValDef, ExternDef, ClosureSpec,
     withFunBody,
@@ -36,8 +36,8 @@ use core.{
     assocLookupStr, collectPatVarsList, isShadowedBuiltin,
     scalarStorageBytes, scopeScalar, scopedBytes, fixedArraySlot, mayHaveArrayPointers
 }
-use call_graph.{foldScc, markCallers}
-use sym.{symTableNew, symIntern, symResolve, symLookupOrInvalid, symIdIsValid, symIdRaw, symIdOf, symCount}
+use call_graph.foldScc
+use sym.{SymTable, symTableNew, symIntern, symResolve, symLookupOrInvalid, symIdIsValid, symIdRaw, symIdOf, symCount}
 use core.ir.eachDirectCallee
 use core.purity.{isCellNewAllowed, isCellGetAllowed, isCellSetAllowed}
 use core.layout.{LayoutEnv, newLayoutEnv, unboxedAdtSpecIn, inlineTyHeadName, computeRecursiveAdts, computeInlineCycleAdts}
@@ -2454,70 +2454,231 @@ def sameRanks(a: MutArray Int, b: MutArray Int): Bool = {
     @i == arrayLen(a) && @i == arrayLen(b)
 }
 
+def sigKeyArity(sigKey: String): Int = {
+    let n = strLen(sigKey);
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n && strByteAt(sigKey, @i) != 58) {
+        let b = strByteAt(sigKey, @i);
+        if (b >= 48 && b <= 57) acc <- @acc * 10 + (b - 48);
+        i <- @i + 1
+    };
+    @acc
+}
+
+def sigTargetsEqual(xs: List String, ys: List String): Bool =
+    listLen(xs) == listLen(ys) && all(xs, x -> listContainsStr(ys, x))
+
+def clampRank03(r: Int): Int =
+    if (r < 0) 0 else if (r > 3) 3 else r
+
+def markIndirectCallersForEntry(
+    seedCls: ClsSigSummary,
+    finalCls: ClsSigSummary,
+    sigCallers: Map String (List String),
+    entryName: String,
+    visit: String -> Void
+): Void = {
+    forEach(mapGet(seedCls.cssEntrySigs, entryName), sigs ->
+        forEach(sigs, sk -> forEach(mapGet(sigCallers, sk), callers -> forEach(callers, visit)))
+    );
+    forEach(mapGet(finalCls.cssEntrySigs, entryName), sigs ->
+        forEach(sigs, sk -> forEach(mapGet(sigCallers, sk), callers -> forEach(callers, visit)))
+    )
+}
+
+def markCallersWithIndirect(
+    directCallers: Map String (List String),
+    sigCallers: Map String (List String),
+    seedCls: ClsSigSummary,
+    finalCls: ClsSigSummary,
+    affected: Map String Bool
+): Void = {
+    let queue: Vec String = vecNew();
+    forEach(mapKeys(affected), name -> vecPush(queue, name));
+    let cursor = cell 0;
+    while (@cursor < vecLen(queue)) {
+        let idx = @cursor;
+        let name = vecGetOr(queue, idx, "");
+        cursor <- idx + 1;
+        let add = (caller: String) ->
+            if (!mapContains(affected, caller)) {
+                mapInsert(affected, caller, true);
+                vecPush(queue, caller)
+            };
+        forEach(mapGet(directCallers, name), callers -> forEach(callers, add));
+        if (finalCls.cssClosedWorld) markIndirectCallersForEntry(seedCls, finalCls, sigCallers, name, add)
+    }
+}
+
+def addIndirectSccEdgesInTerm(
+    tm: TaggedTerm,
+    adtReg: Map String AdtInfo,
+    finalCls: ClsSigSummary,
+    ids: SymTable,
+    adj: MutArray (List Int),
+    u: Int
+): Void = {
+    let rec = (t: TaggedTerm) -> {
+        match t.tnode {
+            TmApplyCls(c, args) ->
+                forEach(clsSigKeyFromFnTy(adtReg, schemeBody(c.tscm), listLen(args)), sigKey ->
+                    forEach(mapGet(finalCls.cssSigTargets, sigKey), targets ->
+                        forEach(targets, targetNm -> {
+                            let v = symLookupOrInvalid(ids, targetNm);
+                            if (symIdIsValid(v)) arraySet(adj, u, Cons(symIdRaw(v), arrayGet(adj, u)))
+                        })
+                    )
+                ),
+            _ -> (),
+        };
+        eachChild(t, rec)
+    };
+    rec(tm)
+}
+
+def resetClsSigRanksForDirtyScc(
+    finalCls: ClsSigSummary,
+    fns: Map String FunDef,
+    tables: Map String EscapeTable,
+    sccNames: List String
+): Void =
+    if (finalCls.cssClosedWorld) {
+        let inScc: Map String Bool = mapNew();
+        let touchedSigs: Map String Bool = mapNew();
+        forEach(sccNames, nm -> {
+            mapInsert(inScc, nm, true);
+            forEach(mapGet(finalCls.cssEntrySigs, nm), sigs ->
+                forEach(sigs, sk -> mapInsert(touchedSigs, sk, true))
+            )
+        });
+        forEach(mapKeys(touchedSigs), sigKey ->
+            forEach(mapGet(finalCls.cssSigTargets, sigKey), entries -> {
+                let arity = match mapGet(finalCls.cssSigRanks, sigKey) {
+                    Some(prevRanks) -> arrayLen(prevRanks),
+                    None -> match entries {
+                        Cons(firstNm, _) -> match mapGet(fns, firstNm) {
+                            Some(cfd) -> listLen(cfd.fnParams),
+                            None -> 0,
+                        },
+                        Nil -> 0,
+                    },
+                };
+                let ranks = arrayNew(arity, 0);
+                forEach(entries, entryNm -> {
+                    let memberInDirtyScc = mapContains(inScc, entryNm);
+                    let etOpt = mapGet(tables, entryNm);
+                    let i = cell 0;
+                    while (@i < arity) {
+                        let k = @i;
+                        let cand = match etOpt {
+                            Some(et) -> clampRank03(if (k < arrayLen(et.etRanks)) arrayGet(et.etRanks, k) else 3),
+                            None -> 3,
+                        };
+                        let cur = clampRank03(arrayGet(ranks, k));
+                        arraySet(ranks, k, rcClsSigRankFold(cur, cand, memberInDirtyScc));
+                        i <- k + 1
+                    }
+                });
+                mapInsert(finalCls.cssSigRanks, sigKey, ranks)
+            })
+        )
+    }
+
 // Only native lowering retains a seed. Externs, the ADT registry and its
 // recursive layout are fixed across tail lowering, specialization and pruning.
 pub def finalParamEscapeTables(prog: CoreProgram, prior: Option ParamEscapeSeed): Map String EscapeTable = {
     let fns = prog.coreFns;
     let esc = prog.coreEscape;
     match prior {
-        Some(seed) if (!seed.psShadowed && !hasParamShadow(fns, prog.coreExterns)) -> {
-            let dirty = mapNew();
-            let mark = (name: String) -> mapInsert(dirty, name, true);
-            forEach(mapKeys(seed.psRewritten), mark);
-            forEach(mapKeys(esc.escContainerPlans), mark);
-            forEach(mapKeys(esc.escRegionScopes), mark);
-            forEach(mapKeys(esc.escRegionCallees), mark);
-            forEach(seed.psNames, name -> if (!mapContains(fns, name)) {
-                forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark))
-            });
+        Some(seed) -> {
+            let curShadowed = hasParamShadow(fns, prog.coreExterns);
             let tables = mapNew();
             addIntrinsicEffects(tables, scopePrimitiveNames(), fns, prog.coreExterns);
             addExternCellBorrowEffects(tables, prog.coreExterns, prog.coreAdtReg);
+            let dirty = mapNew();
+            let mark = (name: String) -> mapInsert(dirty, name, true);
             forEach(prog.coreFnNames, name -> match mapGet(seed.psTables, name) {
                 Some(row) -> mapInsert(tables, name, row),
                 None -> mark(name),
             });
-
-            // The old reverse closure is a safe bound: every new edge
-            // starts in a rewritten body. Order it using the *new* edges.
-            let affected = mapNew();
-            forEach(mapKeys(dirty), name -> mapInsert(affected, name, true));
-            markCallers(seed.psCallers, affected);
-            let ids = symTableNew();
-            forEach(prog.coreFnNames, name -> if (mapContains(affected, name)) { let _ = symIntern(ids, name); () });
-            let adj = arrayNew(symCount(ids), Nil);
-            let id = cell 0;
-            while (@id < symCount(ids)) {
-                let u = @id;
-                forEach(mapGet(fns, symResolve(ids, symIdOf(u))), (fd: FunDef) ->
-                    eachDirectCallee(fd.fnBody, (callee, _) -> {
-                        let v = symLookupOrInvalid(ids, callee);
-                        if (symIdIsValid(v)) arraySet(adj, u, Cons(symIdRaw(v), arrayGet(adj, u)))
-                    })
-                );
-                id <- u + 1
-            };
-
-            // Rebuild an entire dirty SCC from Borrowed. Only changes to
-            // the solved interface can invalidate unmodified callers.
             let hints = buildEscapeAdtHints(prog.coreAdtReg, fns, prog.coreExterns);
             let finalClsSummary = buildClsSigSummary(fns, prog.coreFnNames, Some(prog.coreGlobals), prog.coreExterns, prog.coreAdtReg, hints, tables);
-            foldScc(adj, (), (_, members, _) -> {
-                if (any(members, u -> mapContains(dirty, symResolve(ids, symIdOf(u))))) {
-                    let names = listMap(members, u -> symResolve(ids, symIdOf(u)));
-                    solveParamWork(fns, names, esc.escRecAdts, hints, prog.coreAdtReg, finalClsSummary, tables, mapNew(), mapNew());
-                    forEach(names, name -> match (mapGet(seed.psTables, name), mapGet(tables, name)) {
-                        (Some(a), Some(b)) if (sameRanks(a.etRanks, b.etRanks) && sameRanks(a.etFvRanks, b.etFvRanks)) -> (),
-                        _ -> {
-                            forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark));
-                            forEach(mapGet(seed.psClsSummary.cssEntrySigs, name), sigs ->
-                                forEach(sigs, sk -> forEach(mapGet(seed.psSigCallers, sk), callers -> forEach(callers, mark)))
-                            )
-                        },
+            if (!rcParamSeedReusable(seed.psShadowed, curShadowed, seed.psClsSummary.cssClosedWorld, finalClsSummary.cssClosedWorld)) {
+                analyzeParamTables(fns, prog.coreFnNames, Some(prog.coreGlobals), prog.coreExterns, esc.escRecAdts, prog.coreAdtReg).psTables
+            } else {
+                forEach(mapKeys(seed.psRewritten), mark);
+                forEach(mapKeys(esc.escContainerPlans), mark);
+                forEach(mapKeys(esc.escRegionScopes), mark);
+                forEach(mapKeys(esc.escRegionCallees), mark);
+                forEach(seed.psNames, name -> if (!mapContains(fns, name)) {
+                    forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark));
+                    if (finalClsSummary.cssClosedWorld) {
+                        markIndirectCallersForEntry(seed.psClsSummary, finalClsSummary, seed.psSigCallers, name, mark)
+                    }
+                });
+                if (finalClsSummary.cssClosedWorld) {
+                    let allSigs: Map String Bool = mapNew();
+                    forEach(mapKeys(seed.psClsSummary.cssSigTargets), sk -> mapInsert(allSigs, sk, true));
+                    forEach(mapKeys(finalClsSummary.cssSigTargets), sk -> mapInsert(allSigs, sk, true));
+                    forEach(mapKeys(seed.psSigCallers), sk -> mapInsert(allSigs, sk, true));
+                    forEach(mapKeys(allSigs), sigKey -> {
+                        let arity = sigKeyArity(sigKey);
+                        let seedCons = mapContains(seed.psClsSummary.cssPoisonArities, arity);
+                        let curCons = mapContains(finalClsSummary.cssPoisonArities, arity);
+                        let oldT = mapGet(seed.psClsSummary.cssSigTargets, sigKey) ?? Nil;
+                        let newT = mapGet(finalClsSummary.cssSigTargets, sigKey) ?? Nil;
+                        let targetsChanged = !sigTargetsEqual(oldT, newT);
+                        let anyDirty = any(oldT, t -> mapContains(dirty, t)) || any(newT, t -> mapContains(dirty, t));
+                        if (rcClsSigInvalidated(seedCons, curCons, targetsChanged, anyDirty)) {
+                            forEach(mapGet(seed.psSigCallers, sigKey), callers -> forEach(callers, mark))
+                        }
                     })
-                }
-            });
-            tables
+                };
+
+                // Close over both direct and indirect callers so every downstream
+                // indirect caller is included in `affected` and ordered after its targets.
+                let affected = mapNew();
+                forEach(mapKeys(dirty), name -> mapInsert(affected, name, true));
+                markCallersWithIndirect(seed.psCallers, seed.psSigCallers, seed.psClsSummary, finalClsSummary, affected);
+                let ids = symTableNew();
+                forEach(prog.coreFnNames, name -> if (mapContains(affected, name)) { let _ = symIntern(ids, name); () });
+                let adj = arrayNew(symCount(ids), Nil);
+                let id = cell 0;
+                while (@id < symCount(ids)) {
+                    let u = @id;
+                    forEach(mapGet(fns, symResolve(ids, symIdOf(u))), (fd: FunDef) -> {
+                        eachDirectCallee(fd.fnBody, (callee, _) -> {
+                            let v = symLookupOrInvalid(ids, callee);
+                            if (symIdIsValid(v)) arraySet(adj, u, Cons(symIdRaw(v), arrayGet(adj, u)))
+                        });
+                        if (finalClsSummary.cssClosedWorld) {
+                            addIndirectSccEdgesInTerm(fd.fnBody, prog.coreAdtReg, finalClsSummary, ids, adj, u)
+                        }
+                    });
+                    id <- u + 1
+                };
+
+                // Rebuild an entire dirty SCC from Borrowed, resetting any touched
+                // closure signature ranks to exclude stale members inside the SCC.
+                foldScc(adj, (), (_, members, _) -> {
+                    if (any(members, u -> mapContains(dirty, symResolve(ids, symIdOf(u))))) {
+                        let names = listMap(members, u -> symResolve(ids, symIdOf(u)));
+                        resetClsSigRanksForDirtyScc(finalClsSummary, fns, tables, names);
+                        solveParamWork(fns, names, esc.escRecAdts, hints, prog.coreAdtReg, finalClsSummary, tables, mapNew(), mapNew());
+                        forEach(names, name -> match (mapGet(seed.psTables, name), mapGet(tables, name)) {
+                            (Some(a), Some(b)) if (sameRanks(a.etRanks, b.etRanks) && sameRanks(a.etFvRanks, b.etFvRanks)) -> (),
+                            _ -> {
+                                forEach(mapGet(seed.psCallers, name), callers -> forEach(callers, mark));
+                                if (finalClsSummary.cssClosedWorld) {
+                                    markIndirectCallersForEntry(seed.psClsSummary, finalClsSummary, seed.psSigCallers, name, mark)
+                                }
+                            },
+                        })
+                    }
+                });
+                tables
+            }
         },
         _ -> analyzeParamTables(fns, prog.coreFnNames, Some(prog.coreGlobals), prog.coreExterns, esc.escRecAdts, prog.coreAdtReg).psTables,
     }

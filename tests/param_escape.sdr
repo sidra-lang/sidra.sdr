@@ -1,6 +1,6 @@
 use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, LitStr, LitBool, VarDecl, emptySpan}
-use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmIf, TmMakeCls, ClosureSpec, TmApplyDir, FunDef, CoreProgram, withFunBody}
-use core.escape.{computeParamEscapeTablesWithAdts, parameterEscapeRank, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, finalParamEscapeTables}
+use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmIf, TmMakeCls, ClosureSpec, TmApplyDir, TmApplyCls, FunDef, CoreProgram, withFunBody}
+use core.escape.{computeParamEscapeTablesWithAdts, parameterEscapeRank, runEscapeAnalysisWithTables, runEscapeAnalysisWithTablesWithGlobals, updateEscapeAnalysisForChangedFns, finalParamEscapeTables}
 use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapKeys}
 use std.list.listFilter
 use std.vec.vecNew
@@ -213,10 +213,118 @@ def checkOrders(remaining: List String, order: List String): Int = match remaini
     },
 }
 
+// Indirect closure target rewrites (upward 0->1, downward 1->0, witness add/remove,
+// mutual indirect cycle, and closed-world mismatch) must keep
+// `finalParamEscapeTables(prog, Some(seed)) == finalParamEscapeTables(prog, None)`.
+def checkIndirectClsIncremental(reverse: Bool): Void = {
+    let strTy = TyCon("String");
+    let fnTy = TyArr(TyVoid, TyVoid, [strTy], strTy);
+    let xDecl = VarDecl { vname: "x", vscm: ScmMono(strTy) };
+    let fDecl = VarDecl { vname: "f", vscm: ScmMono(fnTy) };
+    let lit = term(strTy, TmLit(LitStr("fixed")));
+    let retX = term(strTy, TmVar("x"));
+    let entry0 = FunDef {
+        fnName: "entry", fnSpan: emptySpan(), fnScm: ScmMono(fnTy),
+        fnParams: [xDecl], fnFvs: Nil, fnBody: lit,
+    };
+    let caller = FunDef {
+        fnName: "caller", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy, fnTy], strTy)),
+        fnParams: [xDecl, fDecl], fnFvs: Nil,
+        fnBody: term(strTy, TmApplyCls(term(fnTy, TmVar("f")), [term(strTy, TmVar("x"))])),
+    };
+    let clsSpec = ClosureSpec { clsEntry: "entry", clsFvs: Nil, clsLocalAlloc: false };
+    let maker = FunDef {
+        fnName: "maker", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy], strTy)),
+        fnParams: [xDecl], fnFvs: Nil,
+        fnBody: term(strTy, TmMakeCls(fDecl, clsSpec,
+            term(strTy, TmApplyDir(VarDecl { vname: "caller", vscm: caller.fnScm }, [term(strTy, TmVar("x")), term(fnTy, TmVar("f"))])))),
+    };
+    let names = if (reverse) ["maker", "caller", "entry"] else ["entry", "caller", "maker"];
+    let externs = mapNew();
+    let adts = mapNew();
+
+    // Case 1: closed-world seed (`globalsOpt = Some(Nil)`), entry rewritten 0 -> 1 WITHOUT calling update,
+    // only marking `esc1.escRegionScopes` (mirrors a later pass rewriting `entry`).
+    let fs1 = mapNew();
+    mapInsert(fs1, "entry", entry0);
+    mapInsert(fs1, "caller", caller);
+    mapInsert(fs1, "maker", maker);
+    let (esc1, seed1) = runEscapeAnalysisWithTablesWithGlobals(fs1, names, Some(Nil), externs, adts, vecNew());
+    let prog1 = programFor(fs1, names, externs, adts, esc1);
+    if (rankOf(compareTables(prog1, seed1), "caller") != 0) panic("cls init caller rank != 0");
+    mapInsert(fs1, "entry", withFunBody(entry0, retX));
+    mapInsert(esc1.escRegionScopes, "entry", Nil);
+    let t1Up = compareTables(prog1, seed1);
+    if (rankOf(t1Up, "entry") != 1 || rankOf(t1Up, "caller") != 1 || rankOf(t1Up, "maker") != 1) {
+        panic("cls upward rewrite without update failed")
+    };
+
+    // Case 2: entry rewritten 0 -> 1 via `updateEscapeAnalysisForChangedFns`, then 1 -> 0 downward recovery!
+    let fs2 = mapNew();
+    mapInsert(fs2, "entry", entry0);
+    mapInsert(fs2, "caller", caller);
+    mapInsert(fs2, "maker", maker);
+    let (esc2, seed2) = runEscapeAnalysisWithTablesWithGlobals(fs2, names, Some(Nil), externs, adts, vecNew());
+    mapInsert(fs2, "entry", withFunBody(entry0, retX));
+    let _ = updateEscapeAnalysisForChangedFns(esc2, seed2, fs2, names, ["entry"], externs, adts);
+    let prog2 = programFor(fs2, names, externs, adts, esc2);
+    let t2Up = compareTables(prog2, seed2);
+    if (rankOf(t2Up, "caller") != 1 || rankOf(t2Up, "maker") != 1) panic("cls update 0->1 failed");
+    // Now rewrite entry back to returning literal (1 -> 0): incremental finalParamEscapeTables MUST recover 0!
+    mapInsert(fs2, "entry", withFunBody(entry0, lit));
+    let _ = updateEscapeAnalysisForChangedFns(esc2, seed2, fs2, names, ["entry"], externs, adts);
+    let t2Down = compareTables(prog2, seed2);
+    if (rankOf(t2Down, "entry") != 0 || rankOf(t2Down, "caller") != 0 || rankOf(t2Down, "maker") != 0) {
+        panic("cls downward 1->0 recovery failed")
+    };
+
+    // Case 3: new witness entry2 (returning x) added via a new maker2 function -> must invalidate caller!
+    let entry2 = FunDef { ..entry0, fnName: "entry2", fnBody: retX };
+    let clsSpec2 = ClosureSpec { clsEntry: "entry2", clsFvs: Nil, clsLocalAlloc: false };
+    let maker2 = FunDef {
+        ..maker, fnName: "maker2",
+        fnBody: term(strTy, TmMakeCls(fDecl, clsSpec2, lit)),
+    };
+    mapInsert(fs2, "entry2", entry2);
+    mapInsert(fs2, "maker2", maker2);
+    let namesWith2 = if (reverse) ["maker2", "entry2", "maker", "caller", "entry"] else ["entry", "caller", "maker", "entry2", "maker2"];
+    let prog2Add = programFor(fs2, namesWith2, externs, adts, esc2);
+    let t2Add = compareTables(prog2Add, seed2);
+    if (rankOf(t2Add, "caller") != 1 || rankOf(t2Add, "maker") != 1) panic("cls witness add failed");
+
+    // Case 4: mutual indirect cycle (entry calls caller directly with a closure, caller calls f indirectly)
+    let fs3 = mapNew();
+    let entryRet = FunDef { ..entry0, fnBody: retX };
+    mapInsert(fs3, "entry", entryRet);
+    mapInsert(fs3, "caller", caller);
+    mapInsert(fs3, "maker", maker);
+    let (esc3, seed3) = runEscapeAnalysisWithTablesWithGlobals(fs3, names, Some(Nil), externs, adts, vecNew());
+    // Rewrite entry to form a pure mutual indirect cycle: entry(x) = { let f = cls(entry); caller(x, f) }
+    let cycleBody = term(strTy, TmMakeCls(fDecl, clsSpec,
+        term(strTy, TmApplyDir(VarDecl { vname: "caller", vscm: caller.fnScm }, [term(strTy, TmVar("x")), term(fnTy, TmVar("f"))]))));
+    mapInsert(fs3, "entry", withFunBody(entryRet, cycleBody));
+    let _ = updateEscapeAnalysisForChangedFns(esc3, seed3, fs3, names, ["entry"], externs, adts);
+    let prog3 = programFor(fs3, names, externs, adts, esc3);
+    let t3 = compareTables(prog3, seed3);
+    if (rankOf(t3, "entry") != 0 || rankOf(t3, "caller") != 0) panic("cls mutual indirect cycle recovery failed");
+
+    // Case 5: closed-world mismatch (5-arg seed with globalsOpt = None vs finalParamEscapeTables with Some(Nil))
+    let fs4 = mapNew();
+    mapInsert(fs4, "entry", entry0);
+    mapInsert(fs4, "caller", caller);
+    mapInsert(fs4, "maker", maker);
+    let (esc4, seed4) = runEscapeAnalysisWithTables(fs4, names, externs, adts, vecNew());
+    let prog4 = programFor(fs4, names, externs, adts, esc4);
+    let t4 = compareTables(prog4, seed4);
+    if (rankOf(t4, "caller") != 0 || rankOf(t4, "maker") != 0) panic("cls closed-world mismatch fallback failed")
+}
+
 def main(): Void = {
     if (checkOrders(["direct", "h", "thunk", "creator"], Nil) != 24) panic("missing order");
     checkReanalysis(false);
     checkReanalysis(true);
+    checkIndirectClsIncremental(false);
+    checkIndirectClsIncremental(true);
     let functions = mapNew();
     let boxedTy = TyCon("LargeRecord");
     let intTy = TyCon("Int");
