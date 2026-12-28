@@ -649,4 +649,77 @@ fi
 "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/test_builtin_span_cache$EXE_EXT" "$TMP_DIR/test_builtin_span_cache.sdr"
 assert_eq "p7_1_builtin_span_cache" "1|1|1|1|0|1|0|0|1|1|1|1|1|1|1|1|1|1|1|1" "$("$TMP_DIR/test_builtin_span_cache$EXE_EXT")"
 
+cat > "$TMP_DIR/test_zonk_readonly_empty.sdr" << 'EOF'
+use ast.{Type, TyCon, TyVar, TyFresh, TyArr, TyTuple, TyComp, TyVoid, ScmPoly, schemeBody, typeToString}
+use infer.unify.{zonkTypeReadOnly, zonkType, zonkSchemeTrackRig, tySubstNew, substInsert, substInsertSlot, substGetSlot}
+use std.option.{Some, None}
+
+def tag(t: Type): String = match t {
+    TyComp(TyComp(TyCon("$Mode"), TyCon("$Local0")), TyCon("Int")) -> "localInt",
+    TyComp(TyComp(TyCon("$Mode"), _), _) -> "wrapper",
+    TyCon("Int") -> "Int",
+    TyCon("Void") -> "VoidCon",
+    TyVoid -> "TyVoid",
+    _ -> "other",
+}
+
+def main(): Void = {
+    let s = tySubstNew();
+    let wrapGlobal = TyComp(TyComp(TyCon("$Mode"), TyCon("$Global")), TyCon("Int"));
+    let wrapPureCap = TyComp(TyComp(TyCon("$Mode"), TyCon("$PureCap")), TyCon("Int"));
+    let wrapCap = TyComp(TyComp(TyCon("$Mode"), TyCon("$Cap")), TyCon("Int"));
+    let wrapLocal = TyComp(TyComp(TyCon("$Mode"), TyCon("$Local0")), TyCon("Int"));
+    let wrapVoid = TyComp(TyComp(TyCon("$Mode"), TyCon("$Global")), TyVoid);
+    let nestedEmpty = TyArr(
+        TyCon("$Global"),
+        TyCon("$Pure"),
+        [wrapGlobal, TyTuple([wrapPureCap, wrapCap, wrapLocal])],
+        wrapVoid
+    );
+
+    let r1 = tag(zonkTypeReadOnly(s, wrapGlobal));
+    let r2 = tag(zonkTypeReadOnly(s, wrapPureCap));
+    let r3 = tag(zonkTypeReadOnly(s, wrapCap));
+    let r4 = tag(zonkTypeReadOnly(s, wrapLocal));
+    let r5 = tag(zonkTypeReadOnly(s, wrapVoid));
+    let r6 = match zonkTypeReadOnly(s, nestedEmpty) {
+        TyArr(
+            TyCon("$Global"),
+            TyCon("$Pure"),
+            Cons(TyCon("Int"), Cons(TyTuple(Cons(TyCon("Int"), Cons(TyCon("Int"), Cons(TyComp(TyComp(TyCon("$Mode"), TyCon("$Local0")), TyCon("Int")), Nil)))), Nil)),
+            TyVoid
+        ) -> "nested_ok",
+        other -> "nested_bad:" + typeToString(other),
+    };
+
+    let t = TyArr(
+        TyFresh(1),
+        TyComp(TyCon("E"), TyFresh(2)),
+        [TyCon("Bool"), TyTuple([wrapGlobal, TyFresh(2), TyVar("x")]), TyVar("$rig_test")],
+        TyFresh(3)
+    );
+    substInsertSlot(s, 1, TyCon("$Global"));
+    substInsertSlot(s, 2, TyFresh(3));
+    substInsertSlot(s, 3, TyVar("x"));
+    substInsert(s, "x", TyCon("Int"));
+
+    let r7 = tag(zonkTypeReadOnly(s, wrapGlobal));
+    let r8 = typeToString(zonkTypeReadOnly(s, t));
+    let r9 = match substGetSlot(s, 2) { Some(TyFresh(3)) -> "ro_kept", _ -> "ro_mut" };
+    let saw = cell false;
+    let r10 = typeToString(schemeBody(zonkSchemeTrackRig(s, ScmPoly(["x"], t), saw)));
+    let r11 = if (@saw) "rig_yes" else "rig_no";
+    let r12 = typeToString(zonkType(s, t));
+    let r13 = match substGetSlot(s, 2) { Some(TyCon("Int")) -> "comp_yes", _ -> "comp_no" };
+
+    printLn(
+        r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + r6 + "|"
+        + r7 + "|" + r8 + "|" + r9 + "|" + r10 + "|" + r11 + "|" + r12 + "|" + r13
+    )
+}
+EOF
+
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/test_zonk_readonly_empty$EXE_EXT" "$TMP_DIR/test_zonk_readonly_empty.sdr"
+assert_eq "p7_1_zonk_readonly_empty" "Int|Int|Int|localInt|TyVoid|nested_ok|Int|(Bool, (Int, Int, Int), \$rig_test) -> Int / E (Int)|ro_kept|(Bool, (Int, Int, x), \$rig_test) -> Int / E (Int)|rig_yes|(Bool, (Int, Int, Int), \$rig_test) -> Int / E (Int)|comp_yes" "$("$TMP_DIR/test_zonk_readonly_empty$EXE_EXT")"
+
 echo "All $PASS P7.1 regression tests passed!"

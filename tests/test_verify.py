@@ -1309,8 +1309,8 @@ def _submit_d1_tasks(
         ], 5),
         (repo_root / "src" / "core" / "rc" / "kernel.sdr", [
             "rcModeRank", "borrowModeRank", "borrowModeJoin", "rcSccTermRank",
-            "rcPinnedUseConservesOwner",
-        ], 5),
+            "rcPinnedUseConservesOwner", "rcMapRestoreBoolSlot", "rcMapRestoreStrSlot",
+        ], 9),
         (repo_root / "src" / "core" / "rc" / "mt_kernel.sdr", [
             "rcUnboxShouldFastMove", "rcMarkMtShouldTraverse", "rcUpgradeMtMonotonic",
             "rcDupBiasedSpec", "rcDupBiasedFast", "rcDupBiasedOnSt", "rcDupStOnlyFast",
@@ -2686,6 +2686,24 @@ def _submit_d1_rc_w1_w3(
                 "= if (!anyDerivedLive) BcwsFailWrite",
                 "rcBorrowCellWindowStep",
             ),
+            (
+                "p5_map_restore_bool_inserts_false_on_none",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> false };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    } else {\n        let _ = mapRemove(m, k);\n        ()\n    }",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> false };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    } else {\n        mapInsert(m, k, false)\n    }",
+                "rcMapRestoreBoolSlot",
+            ),
+            (
+                "p5_map_restore_bool_flips_val",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> false };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    }",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> false };\n    if (hadPrev) {\n        mapInsert(m, k, !prevVal)\n    }",
+                "rcMapRestoreBoolSlot",
+            ),
+            (
+                "p5_map_restore_str_inserts_empty_on_none",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> \"\" };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    } else {\n        let _ = mapRemove(m, k);\n        ()\n    }",
+                "    let prevVal = match prevOpt { Some(v) -> v, None -> \"\" };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    } else {\n        mapInsert(m, k, \"\")\n    }",
+                "rcMapRestoreStrSlot",
+            ),
         ]
 
         def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
@@ -3009,6 +3027,21 @@ def _submit_d1_rc_w4_w5(
             "= if (rawBudget >= 1 && rawBudget <= 1073741824) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
             "= if (rawBudget >= 1) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
         ),
+        (
+            "rck_ext_drain_skips_sync_when_pos",
+            "  else if (!limitSynced) RedaNeedSyncLimit\n  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain",
+            "  else if (!limitSynced) RedaNoForce\n  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain",
+        ),
+        (
+            "rck_ext_drain_forces_when_limit_zero",
+            "  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain\n  else RedaNoForce",
+            "  else if (syncedSoftLimit == 0 || rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain\n  else RedaNoForce",
+        ),
+        (
+            "rck_ext_drain_misses_eq_boundary",
+            "  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain\n  else RedaNoForce",
+            "  else if (syncedSoftLimit > 0 && extLive > syncedSoftLimit) RedaForceDrain\n  else RedaNoForce",
+        ),
     ]
     if run_mutants:
         rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
@@ -3017,6 +3050,9 @@ def _submit_d1_rc_w4_w5(
             "rck_meta_fast_node_ignores_deferred": "rcMetaIsFastSmallNode",
             "rck_fast_budget_accepts_zero": "rcDropFastBudgetFromRaw",
             "rck_fast_budget_accepts_overflow": "rcDropFastBudgetFromRaw",
+            "rck_ext_drain_skips_sync_when_pos": "rcDropExternalDrainAction",
+            "rck_ext_drain_forces_when_limit_zero": "rcDropExternalDrainAction",
+            "rck_ext_drain_misses_eq_boundary": "rcDropExternalDrainAction",
         }
 
         def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
