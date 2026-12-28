@@ -576,84 +576,58 @@ PASS=$((PASS + 1))
 
 # 2. Negative compile-time checks
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_bool)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_struct_bool)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_newtype_bool)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_string)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_opt_string)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_opt_int)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_bytes)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_list)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_foreign_ptr)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_nested)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_poly)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_bytes)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_bytes_newtype)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_cell)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_extern_ptr_cell_bool)
-PASS=$((PASS + 1))
 
 # P1-4: Simd inside Cell (and extern data containing Simd) violates 16B/32B alignment
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_simd_128)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_simd_256)
-PASS=$((PASS + 1))
 
 # P1-2: pub extern export & sys.ffi.fnPtrTyped reject Bytes, ForeignPtr, and invalid Cell payloads/returns
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_bytes_param)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_bytes_ret)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_fp_param)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_fp_ret)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_cell_bool)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_cell_ret)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_bytes)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_fp)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_cell_bool)
-PASS=$((PASS + 1))
 
 # 3. Multi-target rejections: JS & WasmGC
 cat > "$TMP_DIR/target_bytes.sdr" <<'EOF'

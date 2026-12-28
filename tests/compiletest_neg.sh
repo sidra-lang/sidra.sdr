@@ -219,8 +219,9 @@ pub def f(x: Int): Int = x + 1
 EOF
 expect_fail_case ir_missing "missing-expected-ir"
 
-mkdir -p "$TMP_DIR/vfail_reason"
-cat > "$TMP_DIR/vfail_reason/bad.sdr" <<'EOF'
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    mkdir -p "$TMP_DIR/vfail_reason"
+    cat > "$TMP_DIR/vfail_reason/bad.sdr" <<'EOF'
 // @mode: verify-fail
 // @flags: --timeout 10000
 // @expect-verify-fail: fn=badDec reason=wrong_reason_xyz
@@ -229,10 +230,10 @@ pub verified def badDec(x: Int): Int
     ensures r -> r >= 0
 = x - 1
 EOF
-expect_fail_case vfail_reason "missing-expected-verify-failure"
+    expect_fail_case vfail_reason "missing-expected-verify-failure"
 
-mkdir -p "$TMP_DIR/vok_fails"
-cat > "$TMP_DIR/vok_fails/bad.sdr" <<'EOF'
+    mkdir -p "$TMP_DIR/vok_fails"
+    cat > "$TMP_DIR/vok_fails/bad.sdr" <<'EOF'
 // @mode: verify-ok
 // @flags: --timeout 10000
 pub verified def badDec(x: Int): Int
@@ -240,7 +241,10 @@ pub verified def badDec(x: Int): Int
     ensures r -> r >= 0
 = x - 1
 EOF
-expect_fail_case vok_fails "verify-ok-false"
+    expect_fail_case vok_fails "verify-ok-false"
+else
+    echo "PASS [skip_verify_neg]: skipped real-Z3 vfail_reason/vok_fails under SIDRA_SKIP_VERIFY=1"
+fi
 
 mkdir -p "$TMP_DIR/dup_mode"
 cat > "$TMP_DIR/dup_mode/bad.sdr" <<'EOF'
@@ -567,8 +571,9 @@ fi
 grep -Fq "bad.sdr" "$TMP_DIR/trailing_cr.out"
 echo "PASS [trailing_cr_cwd]: preserved trailing CR (0x0D) across --list and execution"
 
-mkdir -p "$TMP_DIR/proto_zero_ok"
-cat > "$TMP_DIR/proto_zero_ok/ok.sdr" <<'EOF'
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    mkdir -p "$TMP_DIR/proto_zero_ok"
+    cat > "$TMP_DIR/proto_zero_ok/ok.sdr" <<'EOF'
 // @mode: verify-ok
 // @flags: --protocol --steps 0 --timeout 10000
 data CState { val: Int }
@@ -576,8 +581,11 @@ pub verified def protocolInit(): CState = CState { val: 0 }
 pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
 pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
 EOF
-"$ABS_CT" --dir "$TMP_DIR/proto_zero_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/proto_zero_ok.out"
-echo "PASS [proto_zero_ok]: non-inductive --protocol --steps 0 accepted"
+    "$ABS_CT" --dir "$TMP_DIR/proto_zero_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/proto_zero_ok.out"
+    echo "PASS [proto_zero_ok]: non-inductive --protocol --steps 0 accepted"
+else
+    echo "PASS [skip_verify_proto_zero_ok]: skipped real-Z3 proto_zero_ok under SIDRA_SKIP_VERIFY=1"
+fi
 
 mkdir -p "$TMP_DIR/proto_ind_zero"
 cat > "$TMP_DIR/proto_ind_zero/bad.sdr" <<'EOF'
@@ -661,3 +669,165 @@ cat > "$TMP_DIR/p2_bad_env/bad.sdr" <<'EOF'
 def main(): Void = ()
 EOF
 expect_fail_case p2_bad_env "@env needs non-empty KEY=VALUE"
+
+# --- 12. Round 1 parity regressions: quoted trailing space, path stripping, same-line order, @env value, --skip-verify ---
+cat > "$TMP_DIR/fake_at_byte_hit.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["Pod error at byte 42"],"warnings":[]}\n' "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_at_byte_hit.sh"
+mkdir -p "$TMP_DIR/p2_at_byte_hit"
+cat > "$TMP_DIR/p2_at_byte_hit/bad.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: Pod error
+// @forbid-stderr: "at byte "
+def main(): Void = ()
+EOF
+expect_fail_case p2_at_byte_hit "forbidden-stderr-present" "$TMP_DIR/fake_at_byte_hit.sh"
+
+cat > "$TMP_DIR/fake_at_byte_clean.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["Pod error at byte_ok"],"warnings":[]}\n' "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_at_byte_clean.sh"
+mkdir -p "$TMP_DIR/p2_at_byte_clean"
+cat > "$TMP_DIR/p2_at_byte_clean/ok.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: Pod error
+// @forbid-stderr: "at byte "
+def main(): Void = ()
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_at_byte_clean" --compiler "$TMP_DIR/fake_at_byte_clean.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_at_byte_clean.out"
+echo "PASS [p2_forbid_trailing_space]: quoted \"at byte \" preserves trailing space"
+
+cat > "$TMP_DIR/fake_path_only.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["%s:1:1: error[type]: unrelated orphan"],"warnings":[]}\n' "$last" "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_path_only.sh"
+mkdir -p "$TMP_DIR/p2_strip_path"
+cat > "$TMP_DIR/p2_strip_path/rawptr_fake.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: rawptr
+def main(): Void = ()
+EOF
+expect_fail_case p2_strip_path "missing-expected-stderr" "$TMP_DIR/fake_path_only.sh"
+
+cat > "$TMP_DIR/fake_line_split.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["first error here","second detail here"],"warnings":[]}\n' "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_line_split.sh"
+mkdir -p "$TMP_DIR/p2_line_split"
+cat > "$TMP_DIR/p2_line_split/bad.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr-line: first ;; second
+def main(): Void = ()
+EOF
+expect_fail_case p2_line_split "missing ordered same-line stderr segments" "$TMP_DIR/fake_line_split.sh"
+
+cat > "$TMP_DIR/fake_line_rev.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["second then first"],"warnings":[]}\n' "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_line_rev.sh"
+mkdir -p "$TMP_DIR/p2_line_rev"
+cat > "$TMP_DIR/p2_line_rev/bad.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr-line: first ;; second
+def main(): Void = ()
+EOF
+expect_fail_case p2_line_rev "missing ordered same-line stderr segments" "$TMP_DIR/fake_line_rev.sh"
+
+cat > "$TMP_DIR/fake_line_ok.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["unrelated line","prefix first mid second suffix"],"warnings":[]}\n' "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_line_ok.sh"
+mkdir -p "$TMP_DIR/p2_line_ok"
+cat > "$TMP_DIR/p2_line_ok/ok.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr-line: first ;; second
+def main(): Void = ()
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_line_ok" --compiler "$TMP_DIR/fake_line_ok.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_line_ok.out"
+echo "PASS [p2_line_seq]: ordered same-line matching accepts in-order and rejects split/reversed"
+
+mkdir -p "$TMP_DIR/p2_env_val"
+cat > "$TMP_DIR/p2_env_val/ok.sdr" <<'EOF'
+// @mode: run
+// @env: CT_TEST_VAL=a=b c
+// @env: CT_EMPTY=
+// @expect-stdout: [a=b c]|[]
+use sys.env.getEnv
+def main(): Void = {
+    let v1 = match getEnv("CT_TEST_VAL") { Some(s) -> s, None -> "NONE" };
+    let v2 = match getEnv("CT_EMPTY") { Some(s) -> s, None -> "NONE" };
+    printLn(f"[{v1}]|[{v2}]")
+}
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_env_val" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_env_val.out"
+echo "PASS [p2_env_val]: @env preserves spaces, second '=', and empty value"
+
+cat > "$TMP_DIR/fake_bfail_stdout.sh" <<'EOF'
+#!/bin/sh
+printf 'onlystdout\n'
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_bfail_stdout.sh"
+mkdir -p "$TMP_DIR/p2_bfail_stdout"
+cat > "$TMP_DIR/p2_bfail_stdout/ok.sdr" <<'EOF'
+// @mode: build-fail
+// @expect-stderr: onlystdout
+def main(): Void = ()
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_bfail_stdout" --compiler "$TMP_DIR/fake_bfail_stdout.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_bfail_stdout.out"
+echo "PASS [p2_bfail_combined]: build-fail matches combined stdout+stderr"
+
+# Confirm --skip-verify makes zero real verify invocations on verify-ok / verify-fail
+VERIFY_LOG="$TMP_DIR/verify_calls.log"
+: > "$VERIFY_LOG"
+cat > "$TMP_DIR/fake_verify_spy.sh" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "verify" ]; then
+    echo "verify \$*" >> "$VERIFY_LOG"
+fi
+exec "$ABS_SIDRA" "\$@"
+EOF
+chmod +x "$TMP_DIR/fake_verify_spy.sh"
+mkdir -p "$TMP_DIR/p2_skip_spy"
+cat > "$TMP_DIR/p2_skip_spy/v1.sdr" <<'EOF'
+// @mode: verify-ok
+pub verified def id(x: Int): Int = x
+EOF
+cat > "$TMP_DIR/p2_skip_spy/v2.sdr" <<'EOF'
+// @mode: verify-fail
+// @expect-verify-fail: fn=badDec reason=counterexample_found
+pub verified def badDec(x: Int): Int
+    requires x >= 0
+    ensures r -> r >= 0
+= x - 1
+EOF
+cat > "$TMP_DIR/p2_skip_spy/c1.sdr" <<'EOF'
+// @mode: check
+def main(): Void = printLn("ok")
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_skip_spy" --skip-verify --compiler "$TMP_DIR/fake_verify_spy.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_skip_spy.out"
+if [ -s "$VERIFY_LOG" ]; then
+    echo "FAIL [p2_skip_verify_spy]: --skip-verify still invoked verify:" >&2
+    cat "$VERIFY_LOG" >&2
+    exit 1
+fi
+echo "PASS [p2_skip_verify_spy]: --skip-verify performed 0 verify invocations"

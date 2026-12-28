@@ -130,23 +130,18 @@ run_4backends "t01_live_eff_lambda" "$TMP_DIR/t01_live_eff_lambda.sdr" "lit|dark
 
 # Negative: explicit `/ {}` lambda must still fail with unhandled effect
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_explicit_pure)
-PASS=$((PASS + 1))
 
 # Negative: pure function parameter must still fail with unhandled effect
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_pure_param)
-PASS=$((PASS + 1))
 
 # Negative: missing ReadEnv instance reports clean No instance (not bogus unhandled effect)
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_only_pure_inst)
-PASS=$((PASS + 1))
 
 # Negative: pure lambda when only ReadEnv instance exists reports No instance
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_only_eff_inst)
-PASS=$((PASS + 1))
 
 # Negative: missing / ReadEnv on caller of effectful liveRead
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_caller_missing_eff)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 2. Effect-Polymorphic HOF Forwarding (`batchEff` pattern)
@@ -219,7 +214,6 @@ run_4backends "t02_batch_fwd" "$TMP_DIR/t02_batch_fwd.sdr" "177"
 
 # Negative: forwarding to `batchEff` without `Reactive` on outer return row still fails
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t02n_missing_eff)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 3. FunDep Improvement on Closure-Bearing ADT Capability Variables
@@ -301,7 +295,6 @@ run_4backends "t03_fundep_cap_adt" "$TMP_DIR/t03_fundep_cap_adt.sdr" "32"
 
 # Negative: `Send` capability soundness must remain strictly enforced across FunDep unification
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t03n_fundep_send_sound)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 4. Pre-Round-1 Invariants (Order, DAG/Budget, Neg/Shadow, Jobs/Cache)
@@ -404,13 +397,10 @@ run_4backends "t04b_dag_and_unbound_mode" "$TMP_DIR/t04b_dag_and_unbound_mode.sd
 
 # 4c. Negative auto-concept instance `!Pod (Int -> Int)` still rejects pure & effectful lambdas
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_eff)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_eff_ann)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_pure)
-PASS=$((PASS + 1))
 
 # 4d. User-defined shadowing of local `liveRead` does not break outer constrained call
 cat > "$TMP_DIR/t04d_shadowing.sdr" << 'EOF'
@@ -547,16 +537,12 @@ done
 
 # 5a. Positive/negative auto instances differing only by arrow effect row conflict at declaration time
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05a_auto_conflict_pos_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05b_auto_conflict_neg_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05c_auto_conflict_no_call)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05d_auto_eff_only)
-PASS=$((PASS + 1))
 
 # 5b. Auto instance matching must not leak stripped effect rows into ordinary concept premises
 cat > "$TMP_DIR/t05e_auto_erases_ordinary.sdr" << 'EOF'
@@ -587,10 +573,8 @@ expect_check_err "t05f_auto_erases_ordinary_ctrl" "$TMP_DIR/t05f_auto_erases_ord
 
 # 5c. Auto instance matching binds premise effect-row variables from unstripped target arrow
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05g_auto_partial_subst)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05h_auto_partial_subst_ctrl)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 6. Round 2 Review Regressions (Unified SSOT Wildcard vs Variable Effect Rows)
@@ -633,7 +617,6 @@ expect_cross_mode_ok "t06b_eff_param_pair_neg_first" "$TMP_DIR/t06b_eff_param_pa
 
 # 6c. Exact exclusion of the negative variable-bearing instance (and acceptance of non-matching one)
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06c_eff_param_pair_excl_neg)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr" << 'EOF'
 effect Uses a { def useValue(x: a): Int, }
@@ -647,18 +630,14 @@ expect_cross_mode_ok "t06d_eff_param_pair_only_neg_pass" "$TMP_DIR/t06d_eff_para
 
 # 6e/6f. Ground arrow effect row vs variable-bearing effect row MUST conflict in both orders
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06e_ground_vs_var_ground_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06f_ground_vs_var_var_first)
-PASS=$((PASS + 1))
 
 # 6g. Each ground arrow gets a fresh independent wildcard (tuple ground pair conflicts with `(Uses a, Uses (List a))`)
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06g_ground_pair_vs_var_pair_conflict)
-PASS=$((PASS + 1))
 
 # 6h. Unifiable variable-bearing effect-row instances still conflict; disjoint paired variable rows stay accepted
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06h_var_vs_var_unifiable_conflict)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr" << 'EOF'
 effect Uses a { def useValue(x: a): Int, }
@@ -687,6 +666,5 @@ run_4backends "t06j_ordinary_concept_eff_distinct" "$TMP_DIR/t06j_ordinary_conce
 
 # 6k. Residual polymorphic target with concrete ReadEnv is NOT falsely held residual by `Uses a` instance
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06k_non_matching_var_inst_not_residual)
-PASS=$((PASS + 1))
 
 echo "PASS: all $PASS infer effect & fundep ergonomics tests passed"

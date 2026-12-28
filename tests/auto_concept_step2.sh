@@ -193,43 +193,33 @@ assert_eq "positive_e2e_run" "415:6:18:10:8:8" "$out"
 
 # 2.1 spawn(if (cond) sendFn else localFn)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_if_spawn_1_j1, neg_if_spawn_1_j4)
-PASS=$((PASS + 2))
 
 # 2.2 spawn(if (cond) localFn else sendFn)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_if_spawn_2_j1, neg_if_spawn_2_j4)
-PASS=$((PASS + 2))
 
 # 2.3 match joining sendFn and localFn, then spawn
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_match_spawn_j1, neg_match_spawn_j4)
-PASS=$((PASS + 2))
 
 # 2.4 [sendFn, localFn] passed where Send list is required
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_list_send_j1, neg_list_send_j4)
-PASS=$((PASS + 2))
 
 # 2.5 Option joining Some(sendFn) and Some(localFn), unpacked and spawned
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_option_spawn_j1, neg_option_spawn_j4)
-PASS=$((PASS + 2))
 
 # 2.6 Returning weak join from ->[Send] annotated def
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_ret_send_j1, neg_ret_send_j4)
-PASS=$((PASS + 2))
 
 # 2.7 cell sendFn overwritten with localFn, then spawn(@slot)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_overwrite_spawn_j1, neg_cell_overwrite_spawn_j4)
-PASS=$((PASS + 2))
 
 # 2.8 Writing localFn into Cell (() ->[Send] Int)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_send_cell_write_local_j1, neg_send_cell_write_local_j4)
-PASS=$((PASS + 2))
 
 # 2.9 Explicit constrained rigid capability c cannot flow to ->[Send]
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_rigid_cap_to_send_j1, neg_rigid_cap_to_send_j4)
-PASS=$((PASS + 2))
 
 # 2.10 Distinct rigid capabilities with Send on target
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_two_rigid_cap_send_j1, neg_two_rigid_cap_send_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 3. Invariant Containers, Mixed-Polarity ADTs, Contravariance & HKT Soundness
@@ -237,62 +227,47 @@ PASS=$((PASS + 2))
 
 # 3.1 Cell invariance: if (cond) sendSlot else localSlot
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_if_j1, neg_cell_inv_if_j4)
-PASS=$((PASS + 2))
 
 # 3.2 Cell invariance: passing Cell (() ->[Send] Int) to Cell (() -> Int)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_param_j1, neg_cell_inv_param_j4)
-PASS=$((PASS + 2))
 
 # 3.3 Cell invariance (unsealed local slots): aliasing sendSlot and writing localFn
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_alias_j1, neg_cell_inv_alias_j4)
-PASS=$((PASS + 2))
 
 # 3.4 MutArray invariance
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mutarray_inv_j1, neg_mutarray_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.5 Vec invariance (ADT wrapping Cell (MutArray a))
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_vec_inv_j1, neg_vec_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.6 User mutable wrapper invariance
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mutwrap_inv_j1, neg_mutwrap_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.7 Immutable mixed-polarity ADT (`data Both a { f: a -> a }`) is invariant
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_both_inv_j1, neg_both_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.8 Invariant ModeAdt (`data ConsumerM { g: (() -> Int) -> Int }`) cannot weaken contravariant param
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_inv_modeadt_j1, neg_inv_modeadt_j4)
-PASS=$((PASS + 2))
 
 # 3.9 Contravariant ADT wrong direction: Contra (() ->[Send] Int) cannot flow into Contra (() -> Int)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_contra_wrong_dir_j1, neg_contra_wrong_dir_j4)
-PASS=$((PASS + 2))
 
 # 3.10 Higher-order contravariance: callWithLocal(takesSend) MUST FAIL
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hof_contra_j1, neg_hof_contra_j4)
-PASS=$((PASS + 2))
 
 # 3.11 Higher-order `if`: if (cond) hofSend else hofLocal called with localFn MUST FAIL
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hof_if_local_j1, neg_hof_if_local_j4)
-PASS=$((PASS + 2))
 
 # 3.12 Unknown HKT constructor stays invariant (cannot weaken Cell via generic f)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hkt_inv_j1, neg_hkt_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.13 Unused phantom type parameter stays invariant (cannot weaken/forge witness)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_phantom_inv_j1, neg_phantom_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.14 MVar and Chan invariance (using Pod so Send holds on both; only invariance catches the alias!)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mvar_inv_j1, neg_mvar_inv_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_chan_inv_j1, neg_chan_inv_j4)
-PASS=$((PASS + 2))
 
 # 3.15 ImmArray, Task, GCHandle covariance + monomorphic makeSendFn()
 cat > "$TMP_DIR/pos_cov_builtins_mono.sdr" << 'EOF'
@@ -328,19 +303,15 @@ PASS=$((PASS + 1))
 
 # 3.16 ImmArray / Task weak -> strong MUST FAIL
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_immarray_weak_to_strong_j1, neg_immarray_weak_to_strong_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 4. local Ptr Escape Rejection through Directional Flow
 # ============================================================================
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_if_j1, neg_scoped_if_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_slot_j1, neg_scoped_slot_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_modeadt_j1, neg_scoped_modeadt_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 5. Declaration-Order Independence (forward ADT references in both orders)
@@ -518,31 +489,23 @@ done
 
 # 7.1 P1-1: Outer contravariant ADT holding Phantom witness cannot bypass Send
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_j1, r1_p1_1_witness_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_direct_j1, r1_p1_1_witness_direct_j4)
-PASS=$((PASS + 2))
 
 # Multi-layer nested phantom inside contravariant wrapper
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_nested_j1, r1_p1_1_witness_nested_j4)
-PASS=$((PASS + 2))
 
 # Vacuous recursive phantom parameter inside contravariant wrapper
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_vacuous_j1, r1_p1_1_witness_vacuous_j4)
-PASS=$((PASS + 2))
 
 # 7.2 P1-2: Explicit KCap ADT `data Box c { fn: () ->[c] Int }` is branch-order independent
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_j1, r1_p1_2_expcov_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_rev_j1, r1_p1_2_expcov_rev_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_bad1_j1, r1_p1_2_expcov_bad1_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_bad2_j1, r1_p1_2_expcov_bad2_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r1_p1_2_onlyc_ok.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -568,11 +531,9 @@ assert_check_ok "r1_p1_2_onlyc_ok" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_onlyc_bad_j1, r1_p1_2_onlyc_bad_j4)
-PASS=$((PASS + 2))
 
 # Contravariant explicit KCap ADT (`ContraBox c`)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_contrabox_bad_j1, r1_p1_2_contrabox_bad_j4)
-PASS=$((PASS + 2))
 
 # 7.3 P1-3: Branching recursive `given` auto-concept DAG (exact within budget, fast explicit overflow on 2^24)
 python3 - "$TMP_DIR" << 'PY'
@@ -648,28 +609,20 @@ fi
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_list_pure_ok_j1, r2_p1_a_apply_list_pure_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_option_bad_j1, r2_p1_a_apply_option_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_id_bad_j1, r2_p1_a_apply_id_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_phantom_ok_j1, r2_p1_a_apply_phantom_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_unknown_hkt_ok_j1, r2_p1_a_apply_unknown_hkt_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_comp_list_option_bad_j1, r2_p1_a_comp_list_option_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_comp_phantom_ok_j1, r2_p1_a_comp_phantom_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_partial_hkt_cap_bad_j1, r2_p1_a_partial_hkt_cap_bad_j4)
-PASS=$((PASS + 2))
 
 # 8.2 Case B: Specialized positive instance that cannot unify with instantiated field
 cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" << 'EOF'
@@ -692,40 +645,28 @@ fi
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_spec_pos_inst_pure_ok_j1, r2_p1_b_spec_pos_inst_pure_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_matching_pos_inst_ok_j1, r2_p1_b_matching_pos_inst_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_matching_arr_inst_ok_j1, r2_p1_b_matching_arr_inst_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_nonmatching_arr_inst_bad_j1, r2_p1_b_nonmatching_arr_inst_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_partial_hkt_pos_ok_j1, r2_p1_b_partial_hkt_pos_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_partial_hkt_pos_bad_j1, r2_p1_b_partial_hkt_pos_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_hkt_pos_override_ok_j1, r2_p1_b_hkt_pos_override_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_hkt_pos_override_bad_j1, r2_p1_b_hkt_pos_override_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_selective_branch_bad_j1, r2_p1_b_selective_branch_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_selective_branch_ok_j1, r2_p1_b_selective_branch_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_mutual_rec_bad_j1, r2_p1_mutual_rec_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_mutual_rec_empty_ok_j1, r2_p1_mutual_rec_empty_ok_j4)
-PASS=$((PASS + 2))
 
 # 8.3 Branching DAGs combining HKT leaves & specialized positive instances (exact at depth 6, explicit overflow at depth 32)
 python3 - "$TMP_DIR" << 'PY'
@@ -826,19 +767,14 @@ fi
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_list_bool_bad_j1, r3_p1_1_nl_pair_list_bool_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_mid_list_option_bad_j1, r3_p1_1_nl_mid_list_option_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_same_ok_j1, r3_p1_1_nl_pair_same_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_list_match_ok_j1, r3_p1_1_nl_pair_list_match_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_diff_ret_bad_j1, r3_p1_1_nl_pair_diff_ret_bad_j4)
-PASS=$((PASS + 2))
 
 # 9.2 P1-2: Zero depth/state/iteration cutoffs & 100% field-order invariance
 python3 - "$TMP_DIR" << 'PY'
@@ -931,14 +867,11 @@ EOF
 assert_check_err "r3_p2_1_grow4_via_after_bad" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" "No instance of 'Send'"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_grow4_via_before_bad_j1, r3_p2_1_grow4_via_before_bad_j4)
-PASS=$((PASS + 2))
 
 # Multi-arity HKT recursion (`Flip : (* -> * -> *) -> * -> * -> *`)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_flip_bad_j1, r3_p2_1_flip_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_flip_overflow_j1, r3_p2_1_flip_overflow_j4)
-PASS=$((PASS + 2))
 
 # Guardrail: P2-1 `Grow (Comp f f f f)` must stay well under 3.0s even on shared CI runners (catches exponential blowup without flaking on cold-start jitter)
 python3 - "$SIDRA_BIN" "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'PY'
@@ -1024,10 +957,8 @@ if _lt_want_part 3; then
 
 # 10.1 P1-1 A: Non-linear Pair a a & cross-variable Quad a b b a forwarded via Mid
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_a_pair_bad_j1, r4_p1_1_a_pair_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_a_quad_bad_j1, r4_p1_1_a_quad_bad_j4)
-PASS=$((PASS + 2))
 
 # 10.2 P1-1 B & P1-2: Valid programs with exact positive instance match must compile & run
 cat > "$TMP_DIR/r4_p1_1_b_valid.sdr" << 'EOF'
@@ -1068,13 +999,10 @@ PASS=$((PASS + 1))
 
 # 10.3 P1-3: 1/2/4-layer nested partial Apply around Pair T with non-matching vs matching instance
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested1_bad_j1, r4_p1_3_nested1_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested2_bad_j1, r4_p1_3_nested2_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested4_bad_j1, r4_p1_3_nested4_bad_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r4_p1_3_matching_valid.sdr" << 'EOF'
 pub auto concept Pod a {}
@@ -1107,10 +1035,8 @@ EOF
 assert_check_err "r4_p1_4_grow_lift_h_overflow" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "exceeded expansion limit"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_after_j1, r4_p1_4_grow_lift_h_via_after_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_before_j1, r4_p1_4_grow_lift_h_via_before_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'EOF'
 pub auto concept Pod a {}
@@ -1128,10 +1054,8 @@ EOF
 assert_check_err "r4_p1_4_grow_lift_f_nl_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" "exceeded expansion limit"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_f_inst_overflow_j1, r4_p1_4_grow_lift_f_inst_overflow_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_comp4_valid_send_ok_j1, r4_p1_4_grow_comp4_valid_send_ok_j4)
-PASS=$((PASS + 2))
 
 # IR-emission (`-e`) and fast-exit (< 3.0s wall-clock ceiling for shared parallel CI runners) guardrail for all Round 4 rejections/overflows
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
@@ -1270,10 +1194,8 @@ assert_check_ok "r5_p1_1_const_field_ok" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_phantom_and_const_ok_j1, r5_p1_1_phantom_and_const_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_used_and_const_bad_j1, r5_p1_1_used_and_const_bad_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr" << 'EOF'
 type T0 = Int
@@ -1386,10 +1308,8 @@ PASS=$((PASS + 1))
 
 # 12.1 Explicit `instance !Pod Void` must never be bypassed for closures capturing Void/()
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_neg_pod_void_direct_bad_j1, r6_neg_pod_void_direct_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_neg_pod_void_wrap_bad_j1, r6_neg_pod_void_wrap_bad_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r6_pos_pod_void_ok.sdr" << 'EOF'
 pub auto concept Pod a {}

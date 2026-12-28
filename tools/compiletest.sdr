@@ -14,7 +14,7 @@ use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin
 use std.list.{listLen, listRev, listAppend}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, trimTrailingSlashStyle}
+use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.{argCount, argAt, getEnv}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, removeDirAll}
@@ -26,7 +26,7 @@ use compiletest.kernel.{
     TestMode, ModeRun, ModeCheck, ModeCheckFail, ModeBuildFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
     ParsePhase, DpHeader,
     DirectiveKind, DkMode, DkFlags, DkEnv, DkExpectStdout, DkExpectStdoutFile,
-    DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkForbidStderr,
+    DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkExpectStderrLine, DkForbidStderr,
     DkExpectIr, DkForbidIr, DkExpectVerifyFail,
     DirectiveFlags, emptyDirectiveFlags,
     DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeMalformedEnv, DeDisallowedFlag, DeInvalidStdoutFilePath,
@@ -44,7 +44,9 @@ use compiletest.kernel.{
     FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
     classifyFlagPathKind, directiveErrLabel,
     stepDirectiveLine, applyDirective, finishDirectiveParse,
-    stepPathDepth, stripTrailingLf, buildVerifyRequest, parseVerifyRespMode,
+    stepPathDepth, stripTrailingLf, unquoteLiteralToken, splitEnvEntry,
+    advanceLineSeqCursor, shouldSkipTestMode, evalStderrRuleBundle,
+    buildVerifyRequest, parseVerifyRespMode,
     parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
     isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
     evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel
@@ -79,6 +81,7 @@ data TestSpec {
     tsExpectStderr: List String,
     tsExpectStderrAny: List (List String),
     tsExpectStderrAnyCi: List (List String),
+    tsExpectStderrLine: List (List String),
     tsForbidStderr: List String,
     tsExpectIr: List String,
     tsForbidIr: List String,
@@ -145,22 +148,71 @@ def resolveStartCwd(): Result String String =
         }
     }
 
+def normalizeSepForCmp(p: String): String =
+    if (isWinHost()) {
+        let n = strLen(p);
+        let buf = bytesNew();
+        let i = cell 0;
+        while (@i < n) {
+            let b = strByteAt(p, @i);
+            if (b == 92) bytesPushByte(buf, 47)
+            else bytesPushByte(buf, b);
+            i <- @i + 1
+        };
+        trimTrailingSlashStyle(true, bytesToString(buf))
+    } else {
+        trimTrailingSlashStyle(false, p)
+    }
+
+/// Lexically normalize an absolute Windows path using `/` separators.
+/// Note: Windows does not invoke `cmd.exe /c for %I in (...)` because
+/// arguments with spaces are quoted by the process spawner; this performs
+/// lexical normalization rather than POSIX `realpath` symlink resolution.
+def normalizeWindowsAbsPath(rawAbs: String): String = {
+    let slashNorm = normalizeSepForCmp(rawAbs);
+    let prefix = if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 0, 2) else "";
+    let rest = if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 2, strLen(slashNorm)) else slashNorm;
+    let segs = splitPathSegments(rest);
+    let stackRev: Cell (List String) = cell Nil;
+    let cur = cell segs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(seg, tail) -> {
+                if (seg == "" || seg == ".") {
+                    ()
+                } else if (seg == "..") {
+                    match @stackRev {
+                        Nil -> (),
+                        Cons(_, popped) -> stackRev <- popped,
+                    }
+                } else {
+                    stackRev <- Cons(seg, @stackRev)
+                };
+                cur <- tail
+            },
+        }
+    };
+    let parts = listRev(@stackRev);
+    let joined = match parts {
+        Nil -> "/",
+        _ -> "/" + strJoin(parts, "/"),
+    };
+    trimTrailingSlashStyle(true, prefix + joined)
+}
+
 /// Resolve an existing file or directory path to its canonical symlink-free
-/// absolute path via `realpath` (POSIX) or `cmd.exe` path expansion (Windows).
+/// absolute path via `realpath` (POSIX) or lexical absolute normalization (Windows).
 def canonicalizePath(rawPath: String): Result String String =
     if (isWinHost()) {
-        match run(command("cmd.exe", ["/c", "for", "%I", "in", f"({rawPath})", "do", "@echo", "%~fI"])) {
-            Ok(out) -> match out.status {
-                Exited(0) -> {
-                    let p = stripTrailingLf(out.stdout);
-                    let n = strLen(p);
-                    let clean = if (n > 0 && strByteAt(p, n - 1) == 13) strSlice(p, 0, n - 1) else p;
-                    if (isAbsPath(clean)) Ok(trimTrailingSlashStyle(true, clean))
-                    else Err(f"cmd.exe returned non-absolute path for '{rawPath}': '{clean}'")
-                },
-                _ -> Err(f"cmd.exe path expansion failed for '{rawPath}': {strTrim(out.stderr)}"),
-            },
-            Err(e) -> Err(f"failed to execute cmd.exe: {e}"),
+        if (isAbsPath(rawPath)) {
+            Ok(normalizeWindowsAbsPath(rawPath))
+        } else {
+            match resolveStartCwd() {
+                Err(e) -> Err(e),
+                Ok(cwd) -> Ok(normalizeWindowsAbsPath(pathJoin(cwd, rawPath))),
+            }
         }
     } else {
         match run(command("realpath", [rawPath])) {
@@ -182,7 +234,7 @@ def resolveAbsPath(baseDir: String, raw: String): String = {
     else pathJoin(baseDir, cleaned)
 }
 
-def normalizePathForCmp(p: String): String = trimTrailingSlashStyle(isWinHost(), p)
+def normalizePathForCmp(p: String): String = normalizeSepForCmp(p)
 
 def pathContainsSlash(s: String): Bool = {
     let n = strLen(s);
@@ -675,6 +727,7 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
             let stderrRev: Cell (List String) = cell Nil;
             let stderrAnyRev: Cell (List (List String)) = cell Nil;
             let stderrAnyCiRev: Cell (List (List String)) = cell Nil;
+            let stderrLineRev: Cell (List (List String)) = cell Nil;
             let forbidStderrRev: Cell (List String) = cell Nil;
             let expectIrRev: Cell (List String) = cell Nil;
             let forbidIrRev: Cell (List String) = cell Nil;
@@ -733,7 +786,11 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                                             },
                                         DkExpectStdout -> stdoutLinesRev <- Cons(val, @stdoutLinesRev),
                                         DkExpectStdoutFile -> stdoutFileRaw <- val,
-                                        DkExpectStderr -> stderrRev <- Cons(val, @stderrRev),
+                                        DkExpectStderr -> {
+                                            let lit = unquoteLiteralToken(val);
+                                            if (lit == "") errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr"
+                                            else stderrRev <- Cons(lit, @stderrRev)
+                                        },
                                         DkExpectStderrAny -> {
                                             let alts = splitOrAlternatives(val);
                                             if (listLen(alts) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-any"
@@ -744,7 +801,16 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                                             if (listLen(alts) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-any-ci"
                                             else stderrAnyCiRev <- Cons(alts, @stderrAnyCiRev)
                                         },
-                                        DkForbidStderr -> forbidStderrRev <- Cons(val, @forbidStderrRev),
+                                        DkExpectStderrLine -> {
+                                            let segs = splitDoubleSemiSegments(val);
+                                            if (listLen(segs) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-line"
+                                            else stderrLineRev <- Cons(segs, @stderrLineRev)
+                                        },
+                                        DkForbidStderr -> {
+                                            let lit = unquoteLiteralToken(val);
+                                            if (lit == "") errMsg <- f"{relPath}:{@lineNo}: empty @forbid-stderr"
+                                            else forbidStderrRev <- Cons(lit, @forbidStderrRev)
+                                        },
                                         DkExpectIr -> expectIrRev <- Cons(val, @expectIrRev),
                                         DkForbidIr -> forbidIrRev <- Cons(val, @forbidIrRev),
                                         DkExpectVerifyFail ->
@@ -809,6 +875,7 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                                             tsExpectStderr: listRev(@stderrRev),
                                             tsExpectStderrAny: listRev(@stderrAnyRev),
                                             tsExpectStderrAnyCi: listRev(@stderrAnyCiRev),
+                                            tsExpectStderrLine: listRev(@stderrLineRev),
                                             tsForbidStderr: listRev(@forbidStderrRev),
                                             tsExpectIr: listRev(@expectIrRev),
                                             tsForbidIr: listRev(@forbidIrRev),
@@ -914,7 +981,7 @@ def splitOrAlternatives(raw: String): List String = {
     let i = cell 0;
     while (@i + 1 < n) {
         if (strByteAt(raw, @i) == 124 && strByteAt(raw, @i + 1) == 124) {
-            let part = strTrim(strSlice(raw, @start, @i));
+            let part = unquoteLiteralToken(strTrim(strSlice(raw, @start, @i)));
             if (part != "") rev <- Cons(part, @rev);
             start <- @i + 2;
             i <- @i + 2
@@ -922,18 +989,153 @@ def splitOrAlternatives(raw: String): List String = {
             i <- @i + 1
         }
     };
-    let tail = strTrim(strSlice(raw, @start, n));
+    let tail = unquoteLiteralToken(strTrim(strSlice(raw, @start, n)));
     if (tail != "") rev <- Cons(tail, @rev);
     listRev(@rev)
 }
 
+def splitDoubleSemiSegments(raw: String): List String = {
+    let n = strLen(raw);
+    let rev: Cell (List String) = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i + 1 < n) {
+        if (strByteAt(raw, @i) == 59 && strByteAt(raw, @i + 1) == 59) {
+            let part = unquoteLiteralToken(strTrim(strSlice(raw, @start, @i)));
+            if (part != "") rev <- Cons(part, @rev);
+            start <- @i + 2;
+            i <- @i + 2
+        } else {
+            i <- @i + 1
+        }
+    };
+    let tail = unquoteLiteralToken(strTrim(strSlice(raw, @start, n)));
+    if (tail != "") rev <- Cons(tail, @rev);
+    listRev(@rev)
+}
+
+def findSubstringFrom(hay: String, needle: String, startIdx: Int): Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0) {
+        if (startIdx >= 0 && startIdx <= hn) startIdx else -1
+    } else if (startIdx < 0 || startIdx + nn > hn) {
+        -1
+    } else {
+        let i = cell startIdx;
+        let found = cell -1;
+        while (@i + nn <= hn && @found < 0) {
+            let j = cell 0;
+            let matched = cell true;
+            while (@j < nn && @matched) {
+                if (strByteAt(hay, @i + @j) != strByteAt(needle, @j)) matched <- false
+                else j <- @j + 1
+            };
+            if (@matched) found <- @i
+            else i <- @i + 1
+        };
+        @found
+    }
+}
+
+def stripAllOccurrences(hay: String, needle: String): String =
+    if (needle == "") hay
+    else {
+        let hn = strLen(hay);
+        let nn = strLen(needle);
+        let buf = bytesNew();
+        let pos = cell 0;
+        while (@pos < hn) {
+            let hit = findSubstringFrom(hay, needle, @pos);
+            if (hit < 0) {
+                bytesPushStr(buf, strSlice(hay, @pos, hn));
+                pos <- hn
+            } else {
+                if (hit > @pos) {
+                    bytesPushStr(buf, strSlice(hay, @pos, hit))
+                };
+                pos <- hit + nn
+            }
+        };
+        bytesToString(buf)
+    }
+
+def stripTargetPaths(diagText: String, rawFile: String, absPath: String, relPath: String): String = {
+    let s1 = stripAllOccurrences(diagText, rawFile);
+    let s2 = stripAllOccurrences(s1, normalizePathForCmp(rawFile));
+    let s3 = stripAllOccurrences(s2, absPath);
+    let s4 = stripAllOccurrences(s3, normalizePathForCmp(absPath));
+    let s5 = stripAllOccurrences(s4, relPath);
+    let s6 = stripAllOccurrences(s5, normalizePathForCmp(relPath));
+    stripAllOccurrences(s6, pathBasename(absPath))
+}
+
+def lineMatchesOrderedSegments(line: String, segs: List String): Bool = {
+    let cursor = cell 0;
+    let ok = cell true;
+    let cur = cell segs;
+    let done = cell false;
+    while (!@done && @ok) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(seg, rest) -> {
+                let segLen = strLen(seg);
+                if (segLen >= 1000000000) {
+                    ok <- false
+                } else {
+                    let hit = findSubstringFrom(line, seg, @cursor);
+                    let next = advanceLineSeqCursor(@cursor, hit, segLen);
+                    if (next < 0) ok <- false
+                    else cursor <- next
+                };
+                cur <- rest
+            },
+        }
+    };
+    @ok
+}
+
+def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Int, String) = {
+    let lines = splitLines(hay);
+    let failedCount = cell 0;
+    let firstMissing = cell "";
+    let gCur = cell groups;
+    let gDone = cell false;
+    while (!@gDone) {
+        match @gCur {
+            Nil -> gDone <- true,
+            Cons(segs, gRest) -> {
+                let matched = cell false;
+                let lCur = cell lines;
+                let lDone = cell false;
+                while (!@lDone && !@matched) {
+                    match @lCur {
+                        Nil -> lDone <- true,
+                        Cons(line, lRest) -> {
+                            if (lineMatchesOrderedSegments(line, segs)) matched <- true;
+                            lCur <- lRest
+                        },
+                    }
+                };
+                if (!@matched) {
+                    failedCount <- @failedCount + 1;
+                    if (@firstMissing == "") firstMissing <- strJoin(segs, " ;; ")
+                };
+                gCur <- gRest
+            },
+        }
+    };
+    (@failedCount, @firstMissing)
+}
+
 def parseEnvEntry(raw: String): Option (String, String) = {
     let eqIdx = findByte(raw, 61);
-    if (eqIdx <= 0) None
-    else {
-        let k = strTrim(strSlice(raw, 0, eqIdx));
-        let v = strSlice(raw, eqIdx + 1, strLen(raw));
-        if (k == "") None else Some((k, v))
+    match splitEnvEntry(raw, eqIdx) {
+        None -> None,
+        Some((rawKey, v)) -> {
+            let k = strTrim(rawKey);
+            if (k == "") None else Some((k, v))
+        },
     }
 }
 
@@ -944,12 +1146,13 @@ def anySubstringPresent(hay: String, needles: List String): Bool = match needles
         else anySubstringPresent(hay, rest),
 }
 
-def checkAllAnyGroups(hay: String, groups: List (List String), caseInsensitive: Bool): Option String = {
+def countFailedAnyGroups(hay: String, groups: List (List String), caseInsensitive: Bool): (Int, String) = {
     let hayCmp = if (caseInsensitive) strToLowerAscii(hay) else hay;
+    let failedCount = cell 0;
+    let firstMissing = cell "";
     let cur = cell groups;
-    let missing = cell "";
     let done = cell false;
-    while (!@done && @missing == "") {
+    while (!@done) {
         match @cur {
             Nil -> done <- true,
             Cons(alts, rest) -> {
@@ -967,29 +1170,73 @@ def checkAllAnyGroups(hay: String, groups: List (List String), caseInsensitive: 
                         listRev(@rev)
                     } else alts;
                 if (!anySubstringPresent(hayCmp, cmpAlts)) {
-                    missing <- strJoin(alts, " || ")
+                    failedCount <- @failedCount + 1;
+                    if (@firstMissing == "") firstMissing <- strJoin(alts, " || ")
                 };
                 cur <- rest
             },
         }
     };
-    if (@missing == "") None else Some(@missing)
+    (@failedCount, @firstMissing)
+}
+
+def countMissingSubstrings(hay: String, needles: List String): (Int, String) = {
+    let count = cell 0;
+    let first = cell "";
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                if (!strContains(hay, needle)) {
+                    count <- @count + 1;
+                    if (@first == "") first <- needle
+                };
+                cur <- rest
+            },
+        }
+    };
+    (@count, @first)
+}
+
+def countPresentSubstrings(hay: String, needles: List String): (Int, String) = {
+    let count = cell 0;
+    let first = cell "";
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                if (strContains(hay, needle)) {
+                    count <- @count + 1;
+                    if (@first == "") first <- needle
+                };
+                cur <- rest
+            },
+        }
+    };
+    (@count, @first)
 }
 
 def checkStderrConstraints(diagText: String, spec: TestSpec): (Bool, Bool, String) = {
-    match checkAllSubstringsPresent(diagText, spec.tsExpectStderr) {
-        Some(m) -> (false, true, f"missing stderr substring: {m}"),
-        None -> match checkAllAnyGroups(diagText, spec.tsExpectStderrAny, false) {
-            Some(m) -> (false, true, f"missing any-of stderr substring: {m}"),
-            None -> match checkAllAnyGroups(diagText, spec.tsExpectStderrAnyCi, true) {
-                Some(m) -> (false, true, f"missing case-insensitive any-of stderr substring: {m}"),
-                None -> match checkAllSubstringsAbsent(diagText, spec.tsForbidStderr) {
-                    Some(bad) -> (true, false, f"found forbidden stderr substring: {bad}"),
-                    None -> (true, true, ""),
-                },
-            },
-        },
-    }
+    let (allMiss, allMsg) = countMissingSubstrings(diagText, spec.tsExpectStderr);
+    let (anyMiss, anyMsg) = countFailedAnyGroups(diagText, spec.tsExpectStderrAny, false);
+    let (anyCiMiss, anyCiMsg) = countFailedAnyGroups(diagText, spec.tsExpectStderrAnyCi, true);
+    let (lineMiss, lineMsg) = checkAllLineSeqGroups(diagText, spec.tsExpectStderrLine);
+    let (forbidHits, forbidMsg) = countPresentSubstrings(diagText, spec.tsForbidStderr);
+    let (stderrOk, forbidClean) = evalStderrRuleBundle(allMiss, anyMiss + anyCiMiss, lineMiss, forbidHits);
+    let detail =
+        if (!stderrOk) {
+            if (allMiss > 0) f"missing stderr substring: {allMsg}"
+            else if (anyMiss > 0) f"missing any-of stderr substring: {anyMsg}"
+            else if (anyCiMiss > 0) f"missing case-insensitive any-of stderr substring: {anyCiMsg}"
+            else f"missing ordered same-line stderr segments: {lineMsg}"
+        } else if (!forbidClean) {
+            f"found forbidden stderr substring: {forbidMsg}"
+        } else "";
+    (stderrOk, forbidClean, detail)
 }
 
 def execWithTimeout(program: String, args: List String, envVars: List (String, String), workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
@@ -1110,8 +1357,10 @@ def validateRequiredIntNonNeg(root: Value, key: String): Result Int String = mat
 }
 
 /// Validate `sidra check --json` output structure.
+/// Checks target file identity on raw JSON `file`, then strips target file path
+/// occurrences from `diagText` so filename words cannot satisfy stderr assertions.
 /// Returns `(jsonValid, actualFileNorm, okFlag, hasErrors, diagText, errDetail)`.
-def validateCheckJson(stdout: String, stderr: String, expectedPath: String): (Bool, String, Bool, Bool, String, String) = {
+def validateCheckJson(stdout: String, stderr: String, expectedPath: String, relPath: String): (Bool, String, Bool, Bool, String, String) = {
     let trimmed = strTrim(stdout);
     match parseJson(trimmed) {
         Err(e) -> (false, "", false, false, stderr, f"failed to parse check JSON: {e}"),
@@ -1151,7 +1400,8 @@ def validateCheckJson(stdout: String, stderr: String, expectedPath: String): (Bo
                                 listAppend([stderr], listAppend(errsList, warnsList)),
                                 "\n"
                             );
-                            (true, actualNorm, okVal, hasErrors, combined,
+                            let scrubbed = stripTargetPaths(combined, fStr, expectedPath, relPath);
+                            (true, actualNorm, okVal, hasErrors, scrubbed,
                              if (actualNorm != expectedNorm) f"check JSON file '{fStr}' does not match target '{expectedPath}'" else "")
                         },
                     (None, _, _, _) -> (false, "", false, false, stderr, "check JSON missing string 'file'"),
@@ -1478,7 +1728,7 @@ def runSingleTest(
                     let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
                     let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (jsonOk, actualFileNorm, checkOk, hasErrs, diagText, jErr) =
-                        validateCheckJson(out, err, spec.tsPath);
+                        validateCheckJson(out, err, spec.tsPath, spec.tsRelPath);
                     let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(diagText, spec);
                     let verdict = evalModeVerdict(
                         ModeCheck, exec, false, stderrOk, forbidClean,
@@ -1500,7 +1750,7 @@ def runSingleTest(
                     let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
                     let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (jsonOk, actualFileNorm, checkOk, hasErrs, diagText, jErr) =
-                        validateCheckJson(out, err, spec.tsPath);
+                        validateCheckJson(out, err, spec.tsPath, spec.tsRelPath);
                     let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(diagText, spec);
                     let verdict = evalModeVerdict(
                         ModeCheckFail, exec, false, stderrOk, forbidClean,
@@ -1525,6 +1775,8 @@ def runSingleTest(
                     (verdict, det)
                 },
                 ModeBuildFail -> {
+                    // Matches stderr directives against combined `stdout + "\n" + stderr`
+                    // to match legacy `sidra build ... 2>&1` helper behavior.
                     let args = listAppend(
                         ["build", "--no-project", "--runtime", runtime],
                         listAppend(spec.tsFlags, ["-o", outBin, spec.tsPath])
@@ -2031,7 +2283,7 @@ def main(): Void = {
             Cons((absP, relP), rest) -> {
                 match parseTestFile(absDir, absP, relP) {
                     Ok(sp) ->
-                        if (cfg.ccSkipVerify && (sp.tsMode == ModeVerifyOk || sp.tsMode == ModeVerifyFail)) {
+                        if (shouldSkipTestMode(cfg.ccSkipVerify, sp.tsMode)) {
                             skippedVerify <- @skippedVerify + 1
                         } else {
                             specsRev <- Cons(sp, @specsRev)

@@ -255,11 +255,9 @@ SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j
 assert_eq "ml_cleanup_hkt_cb_outer_j4" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j4$EXE_EXT")"
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_hkt_cb_outer_noeq)
-PASS=$((PASS + 1))
 
 # Negative: explicit HKT instance still enforces missing external Eq (f a)
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rec_hkt_missing_eq)
-PASS=$((PASS + 1))
 
 # 10-parameter cyclic rotation (must converge via visited set without truncating `j`)
 # plus 10-ADT reverse-declaration-order mutual recursion ring
@@ -298,23 +296,17 @@ EOF
 assert_eq "ml_cleanup_rot10_and_rev_ring_pos" "rot10_ok" "$("$TMP_DIR/rot10_pos_bin$EXE_EXT")"
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rot10_j_noeq)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rev_ring10_noeq)
-PASS=$((PASS + 1))
 
 # Zero-recursion KStar deriving rejects un-Eq effect-row recursion fast in both constructor orders (no hang)
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (grow_eff_same_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (grow_eff_more_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_kcap_missing_star_premise)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_keff_missing_star_premise)
-PASS=$((PASS + 1))
 
 # Wrapper around record with implicit mode param (callback field) or explicit KCap/KEff param
 # must still derive `Eq a` cleanly in both declaration orders and under SIDRA_JOBS=1/4
@@ -361,7 +353,6 @@ SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_
 assert_eq "ml_cleanup_mode_wrap_rev_j4" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j4$EXE_EXT")"
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_mode_wrap_noeq)
-PASS=$((PASS + 1))
 
 # Cross-mode consistency with LLVM IR emit (`-e`)
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" build --no-cache -e -o "$TMP_DIR/derive_j1.ll")
@@ -374,28 +365,21 @@ PASS=$((PASS + 1))
 
 # Negative: pre-brace and pre-paren deriving rejected
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_pre_brace_derive)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_pre_paren_derive)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 2. All 7 retired syntaxes & unified signature negative checks
 # ============================================================================
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_effect_op_pattern)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_dup_noalloc)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_dup_ptr)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_extern_export_forall)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_infix_at_use)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/neg_init_prio_msg.sdr" << 'EOF'
 extern init(9999999999) def boot(): Void = ()
@@ -412,7 +396,6 @@ fi
 PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_for_dup_decreases)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 3. `Void` demoted to ordinary `TkIdent` (bare Void -> T, (Void) -> T, FFI & user shadowing)
@@ -502,19 +485,14 @@ assert_eq "ml_cleanup_void_root_shadow" "17" "$("$TMP_DIR/void_root_shadow_bin$E
 
 # Negative arity checks for bare `Void -> Int`, explicit `(Void) -> Int`, and `CFnPtr`
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_bare_rejects_1arg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_paren_rejects_0arg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_double_paren_rejects_0arg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_cfnptr_bare_void_arity)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_cfnptr_paren_void_arity)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 4. Uniform block tail statements (`{ let x = 1 }`, `{ let (a,b) = p }`, `{ defer ... }`)

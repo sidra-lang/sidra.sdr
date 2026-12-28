@@ -451,15 +451,12 @@ run_native "p09c_r2_p1_2_closed_tails_first" "$TMP_DIR/p09c_r2_p1_2_closed_tails
 
 # 4a. Concrete Layer 1 effect function passed to fnPtrTyped
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n01_concrete_l1)
-PASS=$((PASS + 1))
 
 # 4b. Concrete Layer 2 abortive (`Never`) effect function passed to fnPtrTyped
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n02_concrete_l2)
-PASS=$((PASS + 1))
 
 # 4c. Open effect row containing a concrete effect
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n03_open_concrete)
-PASS=$((PASS + 1))
 
 # 4d. Attempting to type-annotate fnPtrTyped(tramp) with an effectful CFnPtr signature
 cat > "$TMP_DIR/n04_smuggle_cfnptr.sdr" <<'EOF'
@@ -527,11 +524,9 @@ expect_check_err "n07_pass_eff_closure" "$TMP_DIR/n07_pass_eff_closure.sdr" "err
 
 # 4h. True KStar value-type polymorphism must still be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n08_value_poly)
-PASS=$((PASS + 1))
 
 # 4i. Mixed KStar + KEff polymorphism must still be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n09_mixed_poly)
-PASS=$((PASS + 1))
 
 # 4j. Parameterized effect with KStar type parameter must be rejected
 cat > "$TMP_DIR/n10_param_eff_kstar.sdr" <<'EOF'
@@ -544,14 +539,11 @@ expect_check_err "n10_param_eff_kstar" "$TMP_DIR/n10_param_eff_kstar.sdr" "error
 
 # 4k. `extern` export performing an unhandled effect must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n11_extern_export_eff)
-PASS=$((PASS + 1))
 
 # 4l. `extern init` performing an unhandled effect or declaring an explicit effect must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n12_extern_init_eff)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n12b_extern_init_explicit_eff)
-PASS=$((PASS + 1))
 
 # 4m. `extern` import with effect row must be rejected
 cat > "$TMP_DIR/n13_extern_import_eff.sdr" <<'EOF'
@@ -563,48 +555,36 @@ expect_check_err "n13_extern_import_eff" "$TMP_DIR/n13_extern_import_eff.sdr" "e
 
 # 4n. `extern ptr` with effectful CFnPtr must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n14_extern_ptr_eff)
-PASS=$((PASS + 1))
 
 # 4o. `extern ptr` CFnPtr inner arrow effect mismatch must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n15_extern_ptr_inner_mismatch)
-PASS=$((PASS + 1))
 
 # 4p. CFnPtr invariance must NOT be weakened: `{Ask, Log}` must not unify with `Ask`
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n16_cfnptr_invariant_row_mismatch)
-PASS=$((PASS + 1))
 
 # 4q. Parameterized effect with KStar type var (`Emit a`) must still be rejected as value-polymorphic
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n17_param_eff_val_var)
-PASS=$((PASS + 1))
 
 # 4r. Value-polymorphic `def poly(x: e): e` with same-named caller local `let v: e = true` must still be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n18_value_poly_same_name_local)
-PASS=$((PASS + 1))
 
 # 4s. R2 P1-1 regressions: `{Emit Int | e} ~ {Log | f}` + `e ~ {Log, Emit Bool}` must be rejected in BOTH tuple orders
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19a_r2_p1_1_param_conflict_orig)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19b_r2_p1_1_param_conflict_swapped)
-PASS=$((PASS + 1))
 
 # Common parameterized effect label with conflicting type arguments (`Emit Int` vs `Emit Bool`) must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19c_common_param_eff_arg_mismatch)
-PASS=$((PASS + 1))
 
 # 4t. R2 P1-2 & Scope Fence: generic dual open row unification (`{Ask | e} ~ {Log | f}`) is explicitly rejected (no eager common tail)
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20a_r2_p1_2_open_first_rejected)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20b_dual_open_same_tail)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20c_dual_open_distinct_tails)
-PASS=$((PASS + 1))
 
 # 4u. Multiple row tail variables are rejected at parse time (at most one row tail variable)
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n21_multi_tail_row)
-PASS=$((PASS + 1))
 
 # 4v. Cross-kind isolation: `Void` (`KStar`) and `{}` / `$EffEmpty` (`KEff`) must never unify
 cat > "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" <<'EOF'
@@ -628,7 +608,6 @@ EOF
 expect_check_err "n24_cross_kind_effempty_alias" "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" "error\[(syntax|type)\]"
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n25_cross_kind_void_vs_effempty_hkt)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" <<'EOF'
 def bad(x: a, f: () -> Int / a): Void = ()

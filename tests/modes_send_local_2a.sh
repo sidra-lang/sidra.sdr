@@ -275,43 +275,43 @@ assert_eq "alloca_zero_gc_runtime" "ZERO_GC_OK" "$("$TMP_DIR/alloca_zero_gc$EXE_
 # ============================================================================
 # 3. Negative Tests: Anti-Escape, Lexical Depth, Containers, Send => global
 # ============================================================================
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_stackbytes)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_stackbytes_j1, neg_ret_stackbytes_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cell)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cell_j1, neg_ret_local_cell_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_adt)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_adt_j1, neg_ret_local_adt_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cls)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cls_j1, neg_ret_local_cls_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_block_depth_escape)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_block_depth_escape_j1, neg_block_depth_escape_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_if_depth_escape)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_if_depth_escape_j1, neg_if_depth_escape_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_cell)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_cell_j1, neg_store_in_cell_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_mutarray)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_mutarray_j1, neg_store_in_mutarray_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_to_global_param)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_to_global_param_j1, neg_local_cls_to_global_param_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_pick_to_global)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_pick_to_global_j1, neg_local_cls_via_pick_to_global_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_poly_wrap)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_poly_wrap_j1, neg_local_cls_via_poly_wrap_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_offset_local_escape)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_offset_local_escape_j1, neg_offset_local_escape_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_annot)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_annot_j1, neg_ret_local_annot_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_send_and_local_arrow)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_send_and_local_arrow_j1, neg_send_and_local_arrow_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_send_fn)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_send_fn_j1, neg_local_send_fn_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_spawn_captures_local)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_spawn_captures_local_j1, neg_spawn_captures_local_j4)
 
 # ============================================================================
 # 4. Effect Row L3-Fiber Interaction
 # ============================================================================
 # 4a. Outer local crossing into L3-Fiber handler scrutinee MUST be rejected
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_l3_fiber_outer_local)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_l3_fiber_outer_local_j1, neg_l3_fiber_outer_local_j4)
 
 # 4b-4d. (`multi k` removed in Wave C1a; one-shot L3-Fiber checks retained above)
 
@@ -345,7 +345,7 @@ else
     assert_check_ok "verify_local_ok_check" "$TMP_DIR/verify_local_ok.sdr"
 fi
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_verify_old_local)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_verify_old_local_j1, neg_verify_old_local_j4)
 
 # ============================================================================
 # 6. Pre-R1 Compiler Invariants:
@@ -381,7 +381,7 @@ assert_check_ok "order_indep_a" "$TMP_DIR/order_indep_a.sdr"
 assert_check_ok "order_indep_b" "$TMP_DIR/order_indep_b.sdr"
 
 # 20-level diamond DAG of mode flows (must remain linear, never 2^20 blowup!)
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (diamond_dag_linear)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (diamond_dag_linear_j1, diamond_dag_linear_j4)
 
 # Cross-module `.sdri` cache consistency (cold + warm cache, J=1 & J=4)
 MOD_PROJ="$TMP_DIR/sdri_local_proj"
@@ -486,13 +486,13 @@ assert_eq "r1_p1_1_native_o2" "42|42|42|42" "$("$TMP_DIR/r1_p1_1$EXE_EXT")"
 assert_eq "r1_p1_1_interp" "42|42|42|42" "$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/r1_p1_1_region_hoist.sdr")"
 
 # P1-2: `checkTypeNotLocalBeyond` on `TyComp`, return annotation check, and `ExExit` (`boundary`)
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_opt_escape)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_opt_escape_j1, r1_p1_2_neg_opt_escape_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_list_escape)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_list_escape_j1, r1_p1_2_neg_list_escape_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_ret_annot_opt)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_ret_annot_opt_j1, r1_p1_2_neg_ret_annot_opt_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_boundary_exit)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_boundary_exit_j1, r1_p1_2_neg_boundary_exit_j4)
 
 cat > "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr" << 'EOF'
 use std.str.intToStr
@@ -512,11 +512,11 @@ EOF
 assert_eq "r1_p1_2_pos_native" "42" "$("$TMP_DIR/r1_p1_2_pos$EXE_EXT")"
 
 # P1-3: L3-Fiber & L3-CPS outer `local` barrier on nested tuples and ADTs
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_tuple)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_tuple_j1, r1_p1_3_neg_l3_tuple_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_adt)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_adt_j1, r1_p1_3_neg_l3_adt_j4)
 
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_fiber_tuple)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_fiber_tuple_j1, r1_p1_3_neg_l3_fiber_tuple_j4)
 
 # P1-4: (multi-shot `multi k` removed in Wave C1a; one-shot L3-Fiber tuple check retained above)
 
@@ -605,6 +605,6 @@ assert_eq "r1_p1_6_native" "42|42|42" "$("$TMP_DIR/r1_p1_6$EXE_EXT")"
 # P2-1: (`multi k` removed in Wave C1a)
 
 # P2-4: `old(f)` rejects `Int ->[local] Int`
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p2_4_neg_old_local_fn)
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p2_4_neg_old_local_fn_j1, r1_p2_4_neg_old_local_fn_j4)
 
 echo "All Wave 2a Send x local mode tests passed!"

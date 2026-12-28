@@ -146,32 +146,23 @@ assert_eq "auto_concept_positive_e2e_run" "5|43|50|22|22|25|7|12" "$("$TMP_DIR/p
 # 2. Custom auto concept negative cases: Pod field rejection, coinductive recursive ADT rejection,
 #    superclass violation, NoTx handle escape & closure-capture escape.
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_pod_field)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_pod_rec_adt)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_super_violation)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_notx_escape_val)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_notx_escape_closure)
-PASS=$((PASS + 1))
 
 # 3. Closure capture ->[Pod] & depth-0 global capture (direct, transitive, forward, concept instance)
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_pod_local)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_pod_global_transitive)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_send_global_forward)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_poly_cap)
-PASS=$((PASS + 1))
 
 # 4. `pub opaque data` SemVer encapsulation across modules + explicit opt-in + same-module + prelude Send
 mkdir -p "$TMP_DIR/opaque_proj/src"
@@ -303,31 +294,22 @@ PASS=$((PASS + 1))
 
 # 6. Negative syntax / coherence / validation diagnostics
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_conflict_pos_neg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_methods)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_arity)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_fundep)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_non_auto_super)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_neg_non_auto)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_neg_constrained)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_arrow_empty_cap)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_arrow_mixed_cap)
-PASS=$((PASS + 1))
 
 # 7. `sidra fmt` idempotency and `sidra doc` rendering
 cat > "$TMP_DIR/fmt_sample.sdr" << 'EOF'
@@ -381,25 +363,18 @@ PASS=$((PASS + 1))
 # 8. Ecosystem regressions: HKT Functor on ModeAdt + NoScoped/ScopedPtr/Send,
 #    plain `() -> Bool` param passed to `spawn`, and FunDep `Add` on ModeAdt.
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_noscoped_ok)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_scoped_bad)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_send_bad)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_plain_cb_spawn_ok)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_plain_cb_spawn_bad)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_explicit_cap_missing_send_bad)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_fundep_mode_adt_add)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 9. Astra R1 regression suite (P0-1..3, P1-1..7)
@@ -407,30 +382,22 @@ PASS=$((PASS + 1))
 
 # P0-1: Capability variables occupy kind Cap, disjoint from value kind *
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_cb0_j1, r1_p0_1_cb0_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_sescape3_j1, r1_p0_1_sescape3_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_customcap_j1)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_rev_j1)
-PASS=$((PASS + 1))
 
 # P0-2: Fixed-point solver detects same-length constraint set replacement (`await(spawn(...))` + instance global cap)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_2_awt_j1, r1_p0_2_awt_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_2_spt_j1)
-PASS=$((PASS + 1))
 
 # P0-3: Parallel inference (SIDRA_JOBS=1 vs SIDRA_JOBS=4) parity on unannotated globals used in instances
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_3_spi_j1, r1_p0_3_spi_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_3_pari_j1, r1_p0_3_pari_j4)
-PASS=$((PASS + 2))
 
 # P1-1: Warm `.sdri` v8 incremental check parity with `--no-cache` for all 4 closure/cap stub patterns
 run_sdri_parity_case "cap_ret" \
@@ -459,45 +426,32 @@ run_sdri_parity_case "noscoped_param" \
 
 # P1-2: Specialized negative instances & superclasses must not be bypassed by premature generic reduction
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg_ok)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg_call_bad)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_boolg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_intd)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_skipsup)
-PASS=$((PASS + 1))
 
 # P1-3: Explicit instances on tuples, functions, and Void take precedence over structural rules
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directtu)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directfn)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directvoid)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_customneg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_tuppos)
-PASS=$((PASS + 1))
 
 # P1-4: Orphan instance check substitutes alias parameters (drops unused local type args)
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_4_orphana)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_4_orphanfwd)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/orphan_app/src/main.sdr" << 'EOF'
 use orphdep.lib.{ForeignAuto, ForeignType}
@@ -535,24 +489,18 @@ PASS=$((PASS + 1))
 
 # P1-5: Local `let f: () ->[P] R = () -> ...` solves annotation arrow constraint with RHS captures
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letsimple)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letpod)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letsafe)
-PASS=$((PASS + 1))
 
 # P1-6: Root module cannot redefine prelude concepts (`Send`, `NoScoped`, `Eq`, ...)
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_6_shadowmin)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_6_shadowbare)
-PASS=$((PASS + 1))
 
 # P1-7: Safety-critical built-in auto concept (`Send`) disallows user positive instances
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_7_safetysend)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 10. Astra R2 regression suite (P0-1, P1-1..5)
@@ -560,22 +508,16 @@ PASS=$((PASS + 1))
 
 # P0-1: Deferred concept instance global captures across generalization (`parTabulate`, `spawn`, returned closures)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_pargen_j1, r2_p0_1_pargen_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_parinfer_j1, r2_p0_1_parinfer_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_miexplicit_j1, r2_p0_1_miexplicit_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_mimethod2_j1, r2_p0_1_mimethod2_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_parsafe)
-PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_transitive_j1, r2_p0_1_transitive_j4)
-PASS=$((PASS + 2))
 
 # P1-1: `.sdri` v9 preserves distinct Cap constraints for two same-signature callbacks (both orders, Send & NoScoped)
 run_sdri_parity_case "two_cb_send_first" \
@@ -598,31 +540,23 @@ run_sdri_parity_case "two_cb_noscoped_first" \
 
 # P1-2: Structural derivation of sub-auto-concept verifies conditional superclass positive instance premises
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_2_supvia)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_2_supvia_ok)
-PASS=$((PASS + 1))
 
 # P1-3: Dead pure local mode vars erase to `$PureCap`, never triggering `instance !Pod Void`
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_3_vv)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_3_vd)
-PASS=$((PASS + 1))
 
 # P1-4: Nested closure generalization preserves inner mode var inside compound Cap target so explicit fn positive instance wins
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_4_posf)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_4_posf_send_bad)
-PASS=$((PASS + 1))
 
 # P1-5: Deep alias chains & nested constructors in orphan instance check (no silent fallback at depth 16)
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_alias16)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_deep16)
-PASS=$((PASS + 1))
 
 # Alias chain exceeding expansion limit (65 steps) must report deterministic depth-limit error, never silently accept
 {
@@ -642,7 +576,6 @@ assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" 
 # Ecosystem regression (`web.sdr`): generic concept method whose signature involves a ModeAdt (`Response`)
 # must erase dead local mode vars inside `$builtin.InstCap` / `$builtin.InstAuto` args cleanly.
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_eco_service_mode_adt)
-PASS=$((PASS + 1))
 
 # Stdlib Send regression (`std.sha256.kTable` frozen to `ImmArray Int32`):
 # calling `sha256Hex` inside `spawn` (both directly and through a generic concept) must be Send-safe.
@@ -674,38 +607,27 @@ assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
 
 # R3 P0-1: Local `let` generalization must retain `$builtin.InstCap` constraints referencing outer rigid type params
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_letpar_j1, r3_p0_1_letpar_j4, r3_p0_1_letpar_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_spawn_j1, r3_p0_1_let_spawn_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_inferred_j1, r3_p0_1_let_inferred_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_typed_j1, r3_p0_1_let_typed_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_returned_j1, r3_p0_1_let_returned_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_chained_j1, r3_p0_1_let_chained_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_ok)
-PASS=$((PASS + 1))
 
 # R3 P0-2: Transitive concrete instance method-body global captures (`Second -> ReadG -> Cell Int`)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chaind_j1, r3_p0_2_chaind_j4, r3_p0_2_chaind_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chaing_j1, r3_p0_2_chaing_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chain3_rev_j1, r3_p0_2_chain3_rev_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_ok)
-PASS=$((PASS + 1))
 
 # Multi-module cold vs warm `.sdri` parity for chained instances (both SIDRA_JOBS=1 and SIDRA_JOBS=4 + native build)
 run_sdri_parity_case "inst_chain_generic" \
@@ -721,10 +643,8 @@ run_sdri_parity_case "inst_chain_exported_fn" \
     "Cell Int"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_default_method_chain_j1, r3_p0_2_default_method_chain_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_mut_rec_insts_j1, r3_p0_2_mut_rec_insts_j4)
-PASS=$((PASS + 2))
 
 # R3 P1-1: ModeAdt pruning must preserve mode vars on declared fields covered by explicit positive auto-concept instances
 cat > "$TMP_DIR/r3_p1_1_wrapFn.sdr" << 'EOF'
@@ -742,26 +662,19 @@ assert_check_ok "r3_p1_1_wrapFn" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
 PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_nested_rec)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_tuple_field)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_no_pos_err)
-PASS=$((PASS + 1))
 
 # R3 P1-2: Orphan check alias cycle detection must be per-expansion-path, allowing nested `Id (Id Local)`
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id_id_local)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id2_id_local)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_real_cycle)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id_id_foreign)
-PASS=$((PASS + 1))
 
 # R3 P1-3: Unannotated top-level block returning closure preserves value restriction while keeping closure `Cap`s
 cat > "$TMP_DIR/r3_p1_3_top_block_pure.sdr" << 'EOF'
@@ -782,13 +695,10 @@ assert_check_ok "r3_p1_3_top_block_pure" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
 PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_local)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_spawn)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_spawn_call)
-PASS=$((PASS + 1))
 
 run_sdri_parity_case "top_block_closure" \
     'pub def stateFn = { let v = 1; () -> v }\npub def cellFn = { let c = cell 1; () -> @c }' \
@@ -803,55 +713,38 @@ run_sdri_parity_case "top_block_closure" \
 
 # 12.1 Forward-declared callbacks / helpers / instance chains (SIDRA_JOBS=1/4 + native build)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_earlier_j1, r4_earlier_j4, r4_earlier_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_before_j1, r4_before_j4, r4_before_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cbearly_j1, r4_cbearly_j4, r4_cbearly_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cbmid_j1, r4_cbmid_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cb2late_j1, r4_cb2late_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cb3early_j1, r4_cb3early_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_mutviabadfront_j1, r4_mutviabadfront_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_inst_calls_fwd_fn_via_second_j1, r4_inst_calls_fwd_fn_via_second_j4, r4_inst_calls_fwd_fn_via_second_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_unann_state_after_cb_after_main_j1, r4_unann_state_after_cb_after_main_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fwdafterdir_j1, r4_fwdafterdir_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_unannafterdir_j1, r4_unannafterdir_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_uncellasvallater_j1, r4_uncellasvallater_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_ancellasvallater_j1, r4_ancellasvallater_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_uncellparlater_j1, r4_uncellparlater_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_ancellparlater_j1, r4_ancellparlater_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_safespawnmf_j1, r4_safespawnmf_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_self_rec_local_cell_spawn_ok_j1, r4_self_rec_local_cell_spawn_ok_j4)
-PASS=$((PASS + 2))
 
 # 12.2 All 12 Asetter / Usetter forward-declaration permutations (NoScoped escape via setter)
 for kind in A U; do
@@ -888,16 +781,12 @@ done
 
 # 12.3 Mutable-container capability sealing & invariance (Cell, Vec, ADT wrapper, type alias)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotwrite_j1, r4_slotwrite_j4, r4_slotwrite_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotbwrite_j1, r4_slotbwrite_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotawrite_j1, r4_slotawrite_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_write_bad_j1, r4_send_slot_write_bad_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r4_send_slot_spawn_ok.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -915,43 +804,30 @@ assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr
 PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_pod_bad_j1)
-PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_holder_adt_slot_bad_j1, r4_holder_adt_slot_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_holder_adt_slot_ann_bad_j1, r4_holder_adt_slot_ann_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_slot_bad_j1, r4_vec_slot_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_send_slot_write_bad_j1, r4_vec_send_slot_write_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_send_slot_spawn_ok_j1, r4_vec_send_slot_spawn_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fn_ret_send_slot_bad_j1, r4_fn_ret_send_slot_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_alias_fn_ret_send_slot_bad_j1, r4_alias_fn_ret_send_slot_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fn_ret_send_slot_ok_j1, r4_fn_ret_send_slot_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_asend0loc_ann_j1, r4_asend0loc_ann_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_asend0loc_send_ann_j1, r4_asend0loc_send_ann_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slot_scoped_top_j1, r4_slot_scoped_top_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slot_scoped_local_j1, r4_slot_scoped_local_j4)
-PASS=$((PASS + 2))
 
 # 12.4 Multi-module `.sdri` cold vs warm parity for forward callbacks & mutable slots
 run_sdri_parity_case "r4_fwd_cb_via_inst" \
@@ -982,22 +858,16 @@ if _lt_want_part 2; then
 
 # 13.1 P1-1: Direct instance global captures must be checked against sealed `$Cap:*`
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_direct_j1, r5_p1_1_direct_j4, r5_p1_1_direct_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_fwd_inst_j1, r5_p1_1_fwd_inst_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_pod_j1, r5_p1_1_pod_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_given_bad_j1, r5_p1_1_given_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_tryfrom_bad_j1, r5_p1_1_tryfrom_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_safe_j1, r5_p1_1_safe_j4)
-PASS=$((PASS + 2))
 
 run_sdri_parity_case "r5_p1_1_slot_inst" \
     'pub def slot: Cell (() ->[Send] Int) = cell (() -> 2)' \
@@ -1007,19 +877,14 @@ run_sdri_parity_case "r5_p1_1_slot_inst" \
 
 # 13.2 P1-2: ModeAdt expanded parameter index mapping + no false positive on unrelated pure fn field
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_bad_j1, r5_p1_2_box_bad_j4, r5_p1_2_box_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_unann_bad_j1, r5_p1_2_box_unann_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_outer_bad_j1, r5_p1_2_outer_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_send_bad_j1, r5_p1_2_box_send_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_pure_fn_field_ok_j1, r5_p1_2_pure_fn_field_ok_j4)
-PASS=$((PASS + 2))
 
 run_sdri_parity_case "r5_p1_2_mode_adt_box" \
     'pub data Box a { val: Cell a, f: () -> Int }\npub def box: Box (() -> Int) = Box { val: cell (() -> 2), f: () -> 2 }' \
@@ -1029,38 +894,27 @@ run_sdri_parity_case "r5_p1_2_mode_adt_box" \
 
 # 13.3 P1-3: Function fields returning (or taking) mutable containers are invariant
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_send_bad_j1, r5_p1_3_get_send_bad_j4, r5_p1_3_get_send_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_bare_bad_j1, r5_p1_3_get_bare_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_send_ok_j1, r5_p1_3_get_send_ok_j4)
-PASS=$((PASS + 2))
 
 # 13.4 P1-4: Top-level value sealing preserves explicit caps from ADT fields, annotations & callee returns
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_unann_box_write_bad_j1, r5_p1_4_unann_box_write_bad_j4, r5_p1_4_unann_box_write_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_ann_box_ok_j1, r5_p1_4_ann_box_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_ann_box_write_bad_j1, r5_p1_4_ann_box_write_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_unann_box_read_ok_j1, r5_p1_4_unann_box_read_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_nested_outer_box_bad_j1, r5_p1_4_nested_outer_box_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_make_unann_ok_j1, r5_p1_4_make_unann_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_make_unann_write_bad_j1, r5_p1_4_make_unann_write_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_fwd_unann_make_bad_j1, r5_p1_4_fwd_unann_make_bad_j4)
-PASS=$((PASS + 2))
 
 run_sdri_parity_case "r5_p1_4_box_field_cap" \
     'pub data Box { val: Cell (() ->[Send] Int) }\npub def box: Box = Box { val: cell (() -> 1) }' \
@@ -1157,10 +1011,8 @@ for ord in FMIS FMSI FIMS IFMS; do
 done
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_5_chained_ok_j1, r5_p1_5_chained_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_5_chained_bad_j1, r5_p1_5_chained_bad_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 14. Astra R6 regression suite (P1-1..P1-5: given From + ?, .sdri dirty
@@ -1170,25 +1022,18 @@ PASS=$((PASS + 2))
 
 # 14.1 P1-1: `given From` + `?` must enforce instance global caps (generic, concrete, forward, Pod, spawn, identity)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_gen_bad_j1, r6_p1_1_given_gen_bad_j4, r6_p1_1_given_gen_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_conc_bad_j1, r6_p1_1_given_conc_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_fwd_bad_j1, r6_p1_1_given_fwd_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_pod_bad_j1, r6_p1_1_given_pod_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_gen_ok_j1, r6_p1_1_given_gen_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_identity_ok_j1, r6_p1_1_identity_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_spawn_bad_j1, r6_p1_1_spawn_bad_j4)
-PASS=$((PASS + 2))
 
 # 14.2 P1-2: Warm `.sdri` cache must invalidate dirty module's synthesized `__inst_*` global caps (Cell Int -> Int -> Cell Int)
 run_r6_sdri_inst_edit_case() {
@@ -1253,57 +1098,40 @@ run_r6_sdri_inst_edit_case "imported_from_gen" \
 
 # 14.3 P1-3: Shared nested ADT capability intersection must be variant-order independent
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_order_ab_ok_j1, r6_p1_3_order_ab_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_order_ba_ok_j1, r6_p1_3_order_ba_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ab_send_ok_j1, r6_p1_3_imm_ab_send_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ba_send_ok_j1, r6_p1_3_imm_ba_send_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ab_pod_bad_j1, r6_p1_3_imm_ab_pod_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ba_pod_bad_j1, r6_p1_3_imm_ba_pod_bad_j4)
-PASS=$((PASS + 2))
 
 # 14.4 P1-4: Outer mutable container wrapping Inner { val: () ->[Send] Int } preserves Send
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_cell_inner_ok_j1, r6_p1_4_cell_inner_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_cell_inner_write_bad_j1, r6_p1_4_cell_inner_write_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_outer_cell_inner_ok_j1, r6_p1_4_outer_cell_inner_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_outer_cell_inner_write_bad_j1, r6_p1_4_outer_cell_inner_write_bad_j4)
-PASS=$((PASS + 2))
 
 # 14.5 P1-5: Exhaustive match & per-variant construction on mixed-capability sum types
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_b_ok_j1, r6_p1_5_match_b_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_ctor_a_ok_j1, r6_p1_5_ctor_a_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_a_write_bad_j1, r6_p1_5_match_a_write_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_b_spawn_bad_j1, r6_p1_5_match_b_spawn_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_imm_sum_ok_j1, r6_p1_5_match_imm_sum_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_choice3_cell_inner_ok_j1, r6_p1_5_choice3_cell_inner_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_choice3_cell_inner_bad_j1, r6_p1_5_choice3_cell_inner_bad_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 15. Astra R7 regression suite (P1-1..P1-5: fail-closed recursion limit in
@@ -1385,36 +1213,26 @@ done
 
 # 15.2 P1-2: Transparent alias targeting ModeAdt must compensate for implicit mode parameter index
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_readonly_field_ok_j1, r7_p1_2_readonly_field_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_readonly_capture_bad_j1, r7_p1_2_readonly_capture_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_mut_first_bad_j1, r7_p1_2_mut_first_bad_j4)
-PASS=$((PASS + 2))
 
 # 15.3 P1-3: Forward-referenced generic mutable containers must preserve invariant positions regardless of order
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_ok_j1, r7_p1_3_fwd_plain_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_unann_ok_j1, r7_p1_3_fwd_plain_unann_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_write_bad_j1, r7_p1_3_fwd_plain_write_bad_j4, r7_p1_3_fwd_plain_write_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_mode_ok_j1, r7_p1_3_fwd_mode_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_mode_write_bad_j1, r7_p1_3_fwd_mode_write_bad_j4)
-PASS=$((PASS + 2))
 
 # 15.4 P1-4: Repeated application of the same transparent alias in a product must not be treated as recursive
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_4_pair_alias_ok_j1, r7_p1_4_pair_alias_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_4_pair_alias_write_bad_j1, r7_p1_4_pair_alias_write_bad_j4, r7_p1_4_pair_alias_write_bad_j1_2)
-PASS=$((PASS + 3))
 
 # 15.5 P1-5: Nested ADT sealing must be order-independent across all 6 (Deep, Root, Inner) permutations & 4-level chains
 for ord in DRI DIR RDI RID IDR IRD; do
@@ -1461,13 +1279,10 @@ EOF
 done
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_ok_j1, r7_p1_5_4lvl_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_pod_bad_j1, r7_p1_5_4lvl_pod_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_send_bad_j1, r7_p1_5_4lvl_send_bad_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 16. Astra R8 regression suite (P1-1..P1-4: HKT mutable positions at app,
@@ -1478,43 +1293,30 @@ PASS=$((PASS + 2))
 
 # 16.1 P1-1: Higher-kinded type parameter instantiated to mutable containers
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_bare_bad_j1, r8_p1_1_h_cell_bare_bad_j4, r8_p1_1_h_cell_bare_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_send_bad_j1, r8_p1_1_h_cell_send_bad_j4, r8_p1_1_h_cell_send_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_send_ok_j1, r8_p1_1_h_cell_send_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_unann_bad_j1, r8_p1_1_h_cell_unann_bad_j4, r8_p1_1_h_cell_unann_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_alias_bad_j1, r8_p1_1_h_cell_alias_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_option_ok_j1, r8_p1_1_h_option_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_comp_opt_cell_bad_j1, r8_p1_1_comp_opt_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_partial_store_ro_ok_j1, r8_p1_1_partial_store_ro_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_partial_store2_mut_bad_j1, r8_p1_1_partial_store2_mut_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_mode_box_hkt_cell_bad_j1, r8_p1_1_mode_box_hkt_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_mode_box_hkt_opt_ok_j1, r8_p1_1_mode_box_hkt_opt_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_fwd_hkt_box_ok_j1, r8_p1_1_fwd_hkt_box_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_fwd_hkt_box_write_bad_j1, r8_p1_1_fwd_hkt_box_write_bad_j4)
-PASS=$((PASS + 2))
 
 run_sdri_parity_case "r8_p1_1_imported_hkt" \
     'pub data H f a { item: f a }' \
@@ -1524,29 +1326,21 @@ run_sdri_parity_case "r8_p1_1_imported_hkt" \
 
 # 16.2 P1-2: Transparent alias erasing a type parameter must not seal read-only field on forward ref
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_fwd_ok_j1, r8_p1_2_erase_fwd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_mode_fwd_ok_j1, r8_p1_2_erase_mode_fwd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_bad_capture_j1, r8_p1_2_erase_bad_capture_j4)
-PASS=$((PASS + 2))
 
 # 16.3 P1-3: Finite nesting of the same identity alias must not be misclassified as recursive
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_nested_id_ok_j1, r8_p1_3_nested_id_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_nested_id_write_bad_j1, r8_p1_3_nested_id_write_bad_j4, r8_p1_3_nested_id_write_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_apply_cell_ok_j1, r8_p1_3_apply_cell_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_dup_mixed_ok_j1, r8_p1_3_dup_mixed_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_dup_mixed_bad_j1, r8_p1_3_dup_mixed_bad_j4)
-PASS=$((PASS + 2))
 
 # 16.4 P1-4: 22-layer shared ADT diamond DAG must check in linear time (no 2^n blowup) + Tarjan SCC soundness
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -1625,13 +1419,10 @@ if _lt_want_part 3; then
 
 # 17.1 HKT partial-application cache key must never collide (wide arity & >64 nesting)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before0_j1, r9_deep8before0_j4, r9_deep8before0_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before1_j1, r9_deep8before1_j4, r9_deep8before1_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before_ro_ok_j1, r9_deep8before_ro_ok_j4)
-PASS=$((PASS + 2))
 
 python3 - "$TMP_DIR/r9_deep68_trunc.sdr" << 'PYEOF'
 import sys
@@ -1661,32 +1452,23 @@ assert_check_err_jobs "r9_deep68_trunc" "$TMP_DIR/r9_deep68_trunc.sdr" "Opaque c
 
 # 17.2 No double-substitution variable capture when alias head resolves from env
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow0_j1, r9_shadow0_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow1_j1, r9_shadow1_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_capture0_j1, r9_capture0_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow_mut_bad_j1, r9_shadow_mut_bad_j4)
-PASS=$((PASS + 2))
 
 # 17.3 Erased transparent alias arguments must still validate arrow caps, freestanding types, and Simd
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase0_j1, r9_erase0_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase1_j1, r9_erase1_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase3_j1, r9_erase3_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase4_j1, r9_erase4_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase6_j1, r9_erase6_j4)
-PASS=$((PASS + 2))
 
 # 17.4 Large mutually-recursive binary-branching SCCs must check in O(V+E) linear time + mixed SCC soundness
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -1728,7 +1510,6 @@ PYEOF
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_mixed_3scc_bad_j1, r9_mixed_3scc_bad_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 18. Astra R10 regression suite (P1-1..P1-3: exact lossless HKT keys &
@@ -1739,10 +1520,8 @@ PASS=$((PASS + 2))
 
 # 18.1 P1-1: Deep phantom & 70-layer HKT recursive loops + shared-DAG linear timing
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_1_loop_d6_ok_j1, r10_p1_1_loop_d6_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_1_loop_d6_bad_j1, r10_p1_1_loop_d6_bad_j4)
-PASS=$((PASS + 2))
 
 python3 - "$TMP_DIR" << 'PYEOF'
 import os, sys
@@ -1820,13 +1599,10 @@ PASS=$((PASS + 1))
 
 # 18.2 P1-2: Partial Simd & CArray applications through higher-order transparent aliases
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_app_simd_ok_j1, r10_p1_2_app_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_app_simd_bad_j1, r10_p1_2_app_simd_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_unsat_simd_bad_j1)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/r10_p1_2_app_carray.sdr" << 'EOF'
 type App f a = f a
@@ -1845,10 +1621,8 @@ done
 
 # 18.3 P1-3: Applied UInt16/CArray head erased by transparent alias must still check --freestanding
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_3_erase_uint16_app_j1, r10_p1_3_erase_uint16_app_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_3_erase_carray_partial_j1, r10_p1_3_erase_carray_partial_j4)
-PASS=$((PASS + 2))
 
 # ============================================================================
 # 19. Astra R11 regression suite (P1-1..P1-2: spelling- & order-independent
@@ -1899,29 +1673,21 @@ assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sd
 assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sdr" "Opaque closure" 4
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_1_perm9_ok_j1, r11_p1_1_perm9_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_1_perm9_cell_bad_j1, r11_p1_1_perm9_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # 19.2 P1-2: Unsaturated Simd/CArray rejected in erased kind-* positions while HKT App/H remain accepted
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_arr_simd_j1, r11_p1_2_erase_arr_simd_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_tuple_simd_j1, r11_p1_2_erase_tuple_simd_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_opt_simd_j1, r11_p1_2_erase_opt_simd_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_wrap_opt_simd_j1, r11_p1_2_erase_wrap_opt_simd_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_app_id_simd_ok_j1, r11_p1_2_app_id_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_sat_simd_ok_j1, r11_p1_2_erase_sat_simd_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r11_p1_2_fs_erase_arr_carray.sdr" << 'EOF'
 type Erase a = Int
@@ -2034,10 +1800,8 @@ EOF
 done
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_2_sat_simd_ok_j1, r12_p1_2_sat_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_2_k4_app_sat_ok_j1, r12_p1_2_k4_app_sat_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r12_p1_2_fs_k_carray_bad.sdr" << 'EOF'
 type App f a = f a
@@ -2071,10 +1835,8 @@ done
 
 # 20.3 P1-3: Extracting `Erase (H (Simd L4))` / `Erase (H (CArray N4))` into a top-level alias
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_3_alias_h_simd_ok_j1, r12_p1_3_alias_h_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_3_alias_k_before_h_ok_j1, r12_p1_3_alias_k_before_h_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r12_p1_3_fs_alias_h_carray_ok.sdr" << 'EOF'
 data H f { item: f Int }
@@ -2149,21 +1911,16 @@ assert_check_ok_jobs "r13_p1_1_s8_ok" "$TMP_DIR/r13_p1_1_s8_ok.sdr" 4
 assert_eq "r13_p1_1_s8_ok_native" "2" "$("$TMP_DIR/r13_p1_1_s8_ok$EXE_EXT")"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_cell_f7_rot_bad_j1, r13_p1_1_s8_cell_f7_rot_bad_j4)
-PASS=$((PASS + 2))
 
 # Stage-2 forced S_8 (40,320 > 4096 cap) and custom auto-concept S_8 must never SIGSEGV
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_stage2_cap_j1, r13_p1_1_s8_stage2_cap_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_autopos_ok_j1, r13_p1_1_s8_autopos_ok_j4)
-PASS=$((PASS + 2))
 
 # Stage-2 exact context-sensitive precision & exponential AST doubling node-budget guard
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_stage2_dual_ok_j1, r13_p1_1_stage2_dual_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_boom_nodecap_j1)
-PASS=$((PASS + 1))
 
 # 21.2 P1-2: Nested HKT Pack (X^n Stop) Option + w before/after/absent + Cell counterexamples
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -2232,20 +1989,15 @@ PYEOF
 PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_2_pack_deep_cell_bad_j1, r13_p1_2_pack_deep_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # 21.3 P1-3: First-order ADT param in `data H f a { x: f a, y: () -> a }` must reject unsaturated Simd/CArray
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_bad_j1, r13_p1_3_simd_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_swap_bad_j1, r13_p1_3_simd_swap_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_inline_bad_j1, r13_p1_3_simd_inline_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_hfa_ok_j1, r13_p1_3_simd_hfa_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r13_p1_3_carray_bad.sdr" << 'EOF'
 data H f a { x: f a, y: () -> a }
@@ -2290,20 +2042,15 @@ done
 
 # 22.1 P1-1: Curried partial application `App (P a)` with `h Cell` must reject `Send`
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_app_pa_cell_bad_j1, r14_p1_1_app_pa_cell_bad_j4, r14_p1_1_app_pa_cell_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_app_pa_cell_rev_bad_j1, r14_p1_1_app_pa_cell_rev_bad_j4)
-PASS=$((PASS + 2))
 
 # Direct root partial app WITHOUT Root wrapper & multi-stage currying (App1->App2->P, Wrap2 (P a))
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_direct_app_p_cell_bad_j1, r14_p1_1_direct_app_p_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_multistage_curried_bad_j1, r14_p1_1_multistage_curried_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_wrap2_pa_cell_bad_j1, r14_p1_1_wrap2_pa_cell_bad_j4)
-PASS=$((PASS + 2))
 
 # Positive controls: `h Option` (plain, Stage-2 Dual decoy, direct root, & Wrap2)
 cat > "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr" << 'EOF'
@@ -2327,7 +2074,6 @@ assert_check_ok_jobs "r14_p1_1_app_pa_option_ok" "$TMP_DIR/r14_p1_1_app_pa_optio
 assert_eq "r14_p1_1_app_pa_option_ok_native" "3" "$("$TMP_DIR/r14_p1_1_app_pa_option_ok$EXE_EXT")"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_direct_app_p_option_ok_j1, r14_p1_1_direct_app_p_option_ok_j4)
-PASS=$((PASS + 2))
 
 # 22.2 P1-2: `compoundSubtermMatchesAutoPos` pre-filter must retain unifiable HKT var heads (`f (() -> String)`)
 cat > "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr" << 'EOF'
@@ -2351,17 +2097,13 @@ assert_check_ok_jobs "r14_p1_2_lift_box_pod_ok" "$TMP_DIR/r14_p1_2_lift_box_pod_
 assert_eq "r14_p1_2_lift_box_pod_ok_native" "1" "$("$TMP_DIR/r14_p1_2_lift_box_pod_ok$EXE_EXT")"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_2_lift_box_spec_ok_j1, r14_p1_2_lift_box_spec_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_2_lift_no_box_pod_bad_j1, r14_p1_2_lift_no_box_pod_bad_j4)
-PASS=$((PASS + 2))
 
 # 22.3 P1-3: Shared ADT field kind constraints (`f a` + `f Option`) solved before alias validation
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_3_k_before_w_simd_ok_j1, r14_p1_3_k_before_w_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_3_k_first_no_w_simd_ok_j1, r14_p1_3_k_first_no_w_simd_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r14_p1_3_carray_ok.sdr" << 'EOF'
 type Erase a = Int
@@ -2387,7 +2129,6 @@ done
 
 # 23.1 P1-1: ModeAdt partial application (`App P`, `Root { x: App P }`, Dual `P a g { x: g a, extra: () -> Int }`)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_app_p_mode_cell_bad_j1, r15_p1_1_app_p_mode_cell_bad_j4, r15_p1_1_app_p_mode_cell_bad_j1_2)
-PASS=$((PASS + 3))
 
 cat > "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -2403,33 +2144,24 @@ assert_check_ok_jobs "r15_p1_1_app_p_mode_opt_ok" "$TMP_DIR/r15_p1_1_app_p_mode_
 assert_eq "r15_p1_1_app_p_mode_opt_ok_native" "3" "$("$TMP_DIR/r15_p1_1_app_p_mode_opt_ok$EXE_EXT")"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_root0_app_p_mode_bad_j1, r15_p1_1_root0_app_p_mode_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_dual_mode_pa_cell_bad_j1, r15_p1_1_dual_mode_pa_cell_bad_j4, r15_p1_1_dual_mode_pa_cell_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_dual_mode_pa_opt_ok_j1, r15_p1_1_dual_mode_pa_opt_ok_j4)
-PASS=$((PASS + 2))
 
 # 23.2 P1-2: Tuple & Arrow BFS state keys preserve `$target` positions regardless of field order
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_rs_bad_j1, r15_p1_2_tuple_rs_bad_j4, r15_p1_2_tuple_rs_bad_j1_2)
-PASS=$((PASS + 3))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_sr_bad_j1, r15_p1_2_tuple_sr_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_dual_bad_j1, r15_p1_2_tuple_dual_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_arrow_rs_bad_j1, r15_p1_2_arrow_rs_bad_j4, r15_p1_2_arrow_rs_bad_j1_2)
-PASS=$((PASS + 3))
 
 # 23.3 P1-3: Explicit arrow capability annotations in Pass 1 preSeedRawAdtKinds
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_3_arrow_send_opt_ok_j1, r15_p1_3_arrow_send_opt_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_3_arrow_send_simd_ok_j1, r15_p1_3_arrow_send_simd_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r15_p1_3_arrow_send_carray_ok.sdr" << 'EOF'
 data H f { x: () ->[Send] f Int }
@@ -2448,13 +2180,10 @@ done
 
 # 23.4 P1-4: Module-wide cross-ADT kind solving in Pass 2 before defaulting (any decl order)
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_outer_before_inner_ok_j1, r15_p1_4_outer_before_inner_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_3level_simd_ok_j1, r15_p1_4_3level_simd_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_adt_field_forward_erase_ok_j1, r15_p1_4_adt_field_forward_erase_ok_j4)
-PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r15_p1_4_3level_carray_ok.sdr" << 'EOF'
 data Outer a { mid: Mid a }
@@ -2481,13 +2210,10 @@ done
 
 # 24.1 P1-1: Explicit Send pure closure init, independent read-only field, valid & invalid writes
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_init_ok_j1, r16_p1_1_send_init_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_wrap_rev_ok_j1, r16_p1_1_send_wrap_rev_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_bad_write_err_j1, r16_p1_1_send_bad_write_err_j4, r16_p1_1_send_bad_write_err_j1_2)
-PASS=$((PASS + 3))
 
 cat > "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -2505,7 +2231,6 @@ assert_check_ok_jobs "r16_p1_1_other_ro_ok" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" 
 assert_eq "r16_p1_1_other_ro_ok_native" "7" "$("$TMP_DIR/r16_p1_1_other_ro_ok$EXE_EXT")"
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_other_bad_read_err_j1, r16_p1_1_other_bad_read_err_j4)
-PASS=$((PASS + 2))
 
 # 24.2 P1-2: Normal-mode user CArray/UInt16 shadowing (both orders) & freestanding isolation
 cat > "$TMP_DIR/r16_p1_2_user_carray_ok.sdr" << 'EOF'
@@ -2528,13 +2253,10 @@ assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carra
 assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 4
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_user_carray2_ok_j1, r16_p1_2_user_carray2_ok_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_uint16_erase_carray_bad_j1, r16_p1_2_uint16_erase_carray_bad_j4)
-PASS=$((PASS + 2))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_uint16_after_erase_carray_bad_j1, r16_p1_2_uint16_after_erase_carray_bad_j4)
-PASS=$((PASS + 2))
 
 for jobs in 1 4; do
     OUT=$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 2>&1 || true)
@@ -2621,11 +2343,9 @@ EOF
 assert_check_err "s2_pollevents_send_bad" "$TMP_DIR/s2_pollevents_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'sys.poll.PollEvents'"
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_mmap_noscoped_bad)
-PASS=$((PASS + 1))
 
 # 2. `instance !Send (Vec a)` does NOT weaken `local` escape checks on `Vec`
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_vec_scoped_bad)
-PASS=$((PASS + 1))
 
 # 3. `sidra doc` surfaces explicit negative instances on opaque stdlib modules
 for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents"; do
@@ -2641,7 +2361,6 @@ done
 
 # 4. `actorSpawn` (and underlying `__concActorSpawn`) rejects `local` state
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_actor_scoped_bad)
-PASS=$((PASS + 1))
 
 # 5. Mono polymorphic seeding handles user `auto concept` + `instance !MyAuto Int` cleanly
 cat > "$TMP_DIR/s2_mono_seed_auto.sdr" << 'EOF'

@@ -496,10 +496,8 @@ run_all_modes "t06d_shadow_withalloca" "$TMP_DIR/t06d_shadow_withalloca.sdr" "23
 
 # 7. Send & sys.ffi.fnPtrTyped fail-closed boundaries (plus pure instantiation of `/ e` trampoline)
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t07a_send_reject_eff_hof)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t07b_fnptr_reject_eff)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t07c_fnptr_accept_pure_poly_hof.sdr" << 'EOF'
 use sys.ffi.{fnPtrTyped, fnPtrRaw}
@@ -952,10 +950,8 @@ EOF
 done
 
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14c_removed_unwrap_res_or)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14d_removed_and_then_res)
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t14e_prelude_mappable_constraint.sdr" << 'EOF'
 use std.str.intToStr

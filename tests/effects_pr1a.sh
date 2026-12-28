@@ -25,7 +25,6 @@ expect_check_err() {
 # ============================================================================
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t01_syntax_and_positive_inference)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 2. Negative Diagnostics & Soundness Checks
@@ -33,37 +32,28 @@ PASS=$((PASS + 1))
 
 # 2a. Unhandled effect in pure def
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02a_unhandled_effect)
-PASS=$((PASS + 1))
 
 # 2b. Unhandled concrete effect in HOF omitting `/ ...`
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02b_hof_concrete_leak)
-PASS=$((PASS + 1))
 
 # 2c. Incomplete handler missing an operation
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02c_incomplete_handler)
-PASS=$((PASS + 1))
 
 # 2d. Duplicate unguarded effect arm
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02d_dup_arm)
-PASS=$((PASS + 1))
 
 # 2e. Wrong operation argument count in handler
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02e_wrong_arity)
-PASS=$((PASS + 1))
 
 # 2f. Kind errors: non-effect in row, effect in value position, missing effect type arg
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02f_kind_non_eff_in_row)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02g_kind_eff_in_value_pos)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02h_kind_missing_eff_arg)
-PASS=$((PASS + 1))
 
 # 2i. 3-param `Resume a r e` soundness: outer effect row `Clock` CANNOT be resumed in a pure function
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02i_resume_3param_soundness)
-PASS=$((PASS + 1))
 
 # 2j. `!Send (Resume a r e)` prevents sending continuation across `fiberSpawn`
 cat > "$TMP_DIR/t02j_resume_not_send.sdr" << 'EOF'
@@ -79,7 +69,6 @@ expect_check_err "t02j_resume_not_send" "$TMP_DIR/t02j_resume_not_send.sdr" "Sen
 
 # 2k. `fiberSpawn` rejects effectful closure
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02k_fiberspawn_rejects_effects)
-PASS=$((PASS + 1))
 
 # 2l. `verified def` rejects effectful body and effectful contracts
 cat > "$TMP_DIR/t02l_verified_pure.sdr" << 'EOF'
@@ -156,7 +145,6 @@ expect_check_ok "t03b_order_independence_B" "$TMP_DIR/t03b_order_2.sdr"
 # ============================================================================
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t04_20layer_diamond_dag)
-PASS=$((PASS + 1))
 
 # ============================================================================
 # 5. Compiler Invariant 3: Shadowing (`Clock` vs `m.Clock`)
@@ -363,10 +351,8 @@ PASS=$((PASS + 1))
 
 # 7d. `requires` clause calling effect & `verified def` containing `ExHandle` rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t07d_contract_rejects_effects)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t07e_verified_rejects_handle)
-PASS=$((PASS + 1))
 
 # 8. Large (>= 80 defs) parallel Wave-0 HOF pre-convergence test (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`,
 #    verifying `wave0_hof_ms` fires with `need_seq=0 dep_chg=0` and zero cascade invalidation)
@@ -544,25 +530,18 @@ PASS=$((PASS + 1))
 
 # 10. P1-A soundness regressions: `let`-bound lambdas must never prematurely generalize constrained `.$e*`
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10a_let_lambda_effect_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10b_let_nested_lambda_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10c_let_list_lambda_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10d_let_resume_k_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10e_let_resume_implicit_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10f_let_resume_poly_escape)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10g_let_pure_poly_and_uncalled_ok)
-PASS=$((PASS + 1))
 
 # 11. P1-B soundness & order-independence regressions: forward-referenced and mutually-recursive HOFs
 check_err_j1_j4() {
@@ -702,84 +681,59 @@ PASS=$((PASS + 1))
 
 # S0-1a (neg): ImmArray / Task / GCHandle / compositional ADT wrapping ImmArray reject KEff subeffecting
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12a_s01_immarray_keff_inv)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12b_s01_task_keff_inv)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12c_s01_gchandle_keff_inv)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12d_s01_adt_immarray_keff_inv)
-PASS=$((PASS + 1))
 
 # S0-1b (pos): KCap covariance preserved on ImmArray/Task/GCHandle AND Resume flows through fresh var
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12e_s01_pos_kcap_and_resume_fresh)
-PASS=$((PASS + 1))
 
 # S0-4a (pos & neg): Full Maranget exhaustiveness on effect arms (multi-arm patterns allowed, incomplete rejected)
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12f_s04_multi_arm_ok)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12g_s04_incomplete_single_pat)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12h_s04_incomplete_multi_arg)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i_s04_dup_after_wild)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i2_s04_dup_bool_lit)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i3_s04_dup_ctor)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i4_s04_redundant_after_exhaustive)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i5_s04_unreachable_guarded_after_unguarded)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i6_s04_dup_int_lit)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i7_s04_dup_zero_arg_guarded)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i8_s04_guarded_before_fallback_ok)
-PASS=$((PASS + 1))
 
 # R2 P1 regressions: recursive ADT wildcard columns (both ctor orders, duplicates, unreachable guards,
 # nested tuples, irregular recursion, and wide wildcard prefixes) must terminate and classify accurately.
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i9_s04_rec_adt_wild_ok)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i10_s04_rec_adt_dup_link_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i11_s04_rec_adt_dup_end_first)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i12_s04_rec_adt_complete_sig_dup)
-PASS=$((PASS + 1))
 
 # S0-4b (neg & pos): `sidra check` catches loop control crossing scrutinee, effect arms, AND Layer 3 value arms
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12j_s04_check_break_scrut)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12k_s04_check_continue_arm)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12l_s04_check_l3_val_break_k)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12m_s04_check_l3_val_break_nontail)
-PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12n_s04_l1_val_break_ok)
-PASS=$((PASS + 1))
 
 # S0-5 (pos & neg): Pass 0 KEff registration (order-independent type/data) & modern `concept def` `/ Eff`
 cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" << 'EOF'
@@ -860,7 +814,6 @@ echo "PASS [t12o_s05_pass0_and_concept_eff_order_indep]"
 PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12p_s05_concept_eff_leak_neg)
-PASS=$((PASS + 1))
 
 # S0-6 (pos & neg): Prefix-constrained HOFs propagate effects polymorphically, nested arrows recurse,
 # explicit `/ {}` stays pure, concrete leaks rejected, and `verified def` agrees on explicit vs implicit `/ e`
