@@ -37835,6 +37835,47 @@ case "$IMM_DENY_OUT" in
     *) echo "FAIL [imm_bytes_internal_ptr_denied]: unexpected diagnostic: $IMM_DENY_OUT" >&2; exit 1 ;;
 esac
 
+# Verify C ABI `extern(b: Bytes, cb)` synchronous callback invoking `bytesFreeze(b)` isolates snapshot (-O0 and -O2)
+cat > "$TMP_DIR/bytes_ffi_freeze.c" << 'EOF'
+#include <stdint.h>
+int64_t sdr_test_bytes_ffi_freeze_cb(uint8_t *buf, int64_t (*freeze_cb)(void)) {
+    int64_t before = freeze_cb();
+    buf[0] = 90;
+    return before;
+}
+EOF
+cat > "$TMP_DIR/bytes_ffi_freeze.sdr" << 'EOF'
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesFromString, bytesPushStr, bytesFreeze, bytesLen, immBytesEmpty, immBytesGet}
+use sys.ffi.{fnPtrTyped}
+
+extern "sdr_test_bytes_ffi_freeze_cb" def cBytesFfiFreeze(b: Bytes, cb: CFnPtr (() -> Int)): Int
+
+def gBuf: Cell Bytes = cell bytesNew()
+def gSnap: Cell ImmBytes = cell immBytesEmpty()
+
+def freezeInCb(): Int = {
+    let snap = bytesFreeze(@gBuf);
+    gSnap <- snap;
+    immBytesGet(snap, 0)
+}
+
+def main(): Void = {
+    let b = bytesFromString("BCDE");
+    gBuf <- b;
+    let before = cBytesFfiFreeze(b, fnPtrTyped(freezeInCb));
+    let after = immBytesGet(@gSnap, 0);
+    // Verify borrow count returned to 0 after extern call and subsequent freeze works normally
+    bytesPushStr(b, "XY");
+    let post = bytesFreeze(b);
+    printLn(f"{before}|{after}|{bytesLen(b)}|{immBytesGet(post, 0)}")
+}
+EOF
+for _opt in O0 O2; do
+    "$SIDRA_BIN" --no-project --no-cache "-$_opt" -e "$TMP_DIR/bytes_ffi_freeze.sdr" -o "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll"
+    $CC $HOST_CC_TARGET "-$_opt" -Wno-override-module -x ir "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll" -x c "$TMP_DIR/bytes_ffi_freeze.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT"
+    assert_eq "bytes_ffi_freeze_${_opt}" "66|66|0|88" "$("$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT")"
+done
+
 # POSIX FIFO non-blocking open regression: `readFdOpen` must return Err immediately without blocking
 if [ "${OS:-}" != "Windows_NT" ] && command -v mkfifo >/dev/null 2>&1; then
     mkfifo "$TMP_DIR/test_rfd_fifo"
@@ -37972,6 +38013,24 @@ pub verified def badSdriRestoreUserMod(isBuiltinMod: Bool, isNegative: Bool, has
         && (hasMethods ==> !r)
         && (!isBuiltinAutoConcept ==> !r)
 = !isNegative && !hasMethods && isBuiltinAutoConcept
+"""),
+    ("badBytesFfiBorrowGuard", """
+pub verified def badBytesFfiBorrowGuard(isFreestanding: Bool, isBytesArg: Bool, hasMetaField: Bool): Bool
+    ensures r ->
+        (isFreestanding ==> !r)
+        && (!isBytesArg ==> !r)
+        && (!hasMetaField ==> !r)
+        && (r <==> (!isFreestanding && isBytesArg && hasMetaField))
+= false
+"""),
+    ("badBytesBorrowEnterAllowsSteal", """
+pub verified def badBytesBorrowEnterAllowsSteal(st: Int): Int
+    requires (st & 1048575) < 1048575
+    ensures r ->
+        (r & 1048575) == (st & 1048575) + 1
+        && (r & 1048575) > 0
+        && ((r & 1048575) != 0)
+= st
 """),
 ]
 
