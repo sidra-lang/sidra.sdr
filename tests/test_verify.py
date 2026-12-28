@@ -1999,8 +1999,8 @@ def _submit_d1_rc_w1_w3(
 
         pool.submit(_run_mt_equiv_mut, name="d1_rc_w1_w3:mt_equiv_mut", weight=12)
 
-        # Wave P1 negative mutants covering every production ST/MT, semantic-key, UInt16,
-        # actor-thunk, slot-sync, field-mode, CGU-cache, and linkonce-symbol decision kernel
+        # Wave P1 & P3 negative mutants covering every production ST/MT, semantic-key, UInt16,
+        # actor-thunk, slot-sync, field-mode, CGU-cache, borrow-sig-deps, and linkonce-symbol decision kernel
         p1_mt_mutants = [
             (
                 "p1_st_spec_ignores_always_mt",
@@ -2106,27 +2106,45 @@ def _submit_d1_rc_w1_w3(
             ),
             (
                 "p1_cgu_env_deps_drops_reserved",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
+                "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
                 "rcCguPreCacheEnvDepsMask",
             ),
             (
                 "p1_cgu_env_deps_drops_rt_fns",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
                 "rcCguPreCacheEnvDepsMask",
             ),
             (
                 "p1_cgu_env_deps_drops_inc_dev",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
                 "rcCguPreCacheEnvDepsMask",
             ),
             (
                 "p1_cgu_env_deps_drops_mt_global",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0\n    + (if (hasBorrowSigDeps) 32 else 0)",
                 "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p3_cgu_env_deps_drops_borrow_sig",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + (if (hasBorrowSigDeps) 32 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)\n    + 0",
+                "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p3_borrow_sig_deps_drops_param_modes",
+                "= nParamModes > 0 || nOwnedFns > 0 || nReuseMut > 0 || nHeaderMut > 0 || nSkipClsFvs > 0",
+                "= nOwnedFns > 0 || nReuseMut > 0 || nHeaderMut > 0 || nSkipClsFvs > 0",
+                "rcBorrowSigDepsPresent",
+            ),
+            (
+                "p3_borrow_sig_deps_drops_skip_cls",
+                "= nParamModes > 0 || nOwnedFns > 0 || nReuseMut > 0 || nHeaderMut > 0 || nSkipClsFvs > 0",
+                "= nParamModes > 0 || nOwnedFns > 0 || nReuseMut > 0 || nHeaderMut > 0",
+                "rcBorrowSigDepsPresent",
             ),
             (
                 "p1_global_emit_ignores_deep_imm",
@@ -2165,6 +2183,7 @@ def _submit_d1_rc_w1_w3(
                 "rcHelperPolicyId",
             ),
         ]
+
         def _run_p1_mt_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
             assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
             with tempfile.TemporaryDirectory(prefix=f"sidra_p1mt_{mname}_") as td:
@@ -2186,6 +2205,329 @@ def _submit_d1_rc_w1_w3(
 
         for mname, old_s, new_s, fn_nm in p1_mt_mutants:
             pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p1_mt:{mname}", weight=8)
+
+        # Wave P3 precision borrow, ABI boundary, ValueOrigin cyclic-edge, drop factoring,
+        # static storage elision, joinrec coupled fixed-point & derived-alias cell window mutants
+        rc_kernel_path = repo_root / "src" / "core" / "rc" / "kernel.sdr"
+        rc_k_base = rc_kernel_path.read_text(encoding="utf-8")
+        p3_k_mutants = [
+            (
+                "p3_init_mode_ignores_closure_entry",
+                "  else if (isClosureEntry || isPinnedBorrowed) BmBorrowed",
+                "  else if (isPinnedBorrowed) BmBorrowed",
+                "rcBorrowInitialParamMode",
+            ),
+            (
+                "p3_init_mode_ignores_pinned",
+                "  else if (isClosureEntry || isPinnedBorrowed) BmBorrowed",
+                "  else if (isClosureEntry) BmBorrowed",
+                "rcBorrowInitialParamMode",
+            ),
+            (
+                "p3_init_mode_drops_cli_export",
+                "  else if (isMain || isCoreCtor || isCliExport || isCFnTarget || isDevAllOwned) BmOwned",
+                "  else if (isMain || isCoreCtor || isCFnTarget || isDevAllOwned) BmOwned",
+                "rcBorrowInitialParamMode",
+            ),
+            (
+                "p3_cabi_trampoline_drops_owned",
+                "= !isFreestanding && (if (hasExactParamMode) exactParamMode != BmOwned else !calleeAnyOwnedFallback)",
+                "= !isFreestanding && (if (hasExactParamMode) true else !calleeAnyOwnedFallback)",
+                "rcCAbiTrampolineDropsString",
+            ),
+            (
+                "p3_cabi_trampoline_drops_freestanding",
+                "= !isFreestanding && (if (hasExactParamMode) exactParamMode != BmOwned else !calleeAnyOwnedFallback)",
+                "= if (hasExactParamMode) exactParamMode != BmOwned else !calleeAnyOwnedFallback",
+                "rcCAbiTrampolineDropsString",
+            ),
+            (
+                "p3_cabi_trampoline_ignores_fallback",
+                "= !isFreestanding && (if (hasExactParamMode) exactParamMode != BmOwned else !calleeAnyOwnedFallback)",
+                "= !isFreestanding && (if (hasExactParamMode) exactParamMode != BmOwned else true)",
+                "rcCAbiTrampolineDropsString",
+            ),
+            (
+                "p3_branch_cons_ignores_readonly",
+                "  else if (branchCount <= 2) allCons | (anyCons & ~anyReadOnly)\n  else allCons",
+                "  else if (branchCount <= 2) allCons | anyCons\n  else allCons",
+                "rcBorrowBranchConsMask",
+            ),
+            (
+                "p3_branch_cons_promotes_multiarm",
+                "  else if (branchCount <= 2) allCons | (anyCons & ~anyReadOnly)\n  else allCons",
+                "  else if (branchCount <= 4) allCons | (anyCons & ~anyReadOnly)\n  else allCons",
+                "rcBorrowBranchConsMask",
+            ),
+            (
+                "p3_branch_cons_drops_binary_pure_consumer",
+                "  else if (branchCount <= 2) allCons | (anyCons & ~anyReadOnly)\n  else allCons",
+                "  else allCons",
+                "rcBorrowBranchConsMask",
+            ),
+            (
+                "p3_site_move_ignores_live_after",
+                "= !isLiveAfter && !inLoop && !aliasedWithBorrowedArg",
+                "= !inLoop && !aliasedWithBorrowedArg",
+                "rcBorrowSiteCanMove",
+            ),
+            (
+                "p3_site_move_ignores_loop",
+                "= !isLiveAfter && !inLoop && !aliasedWithBorrowedArg",
+                "= !isLiveAfter && !aliasedWithBorrowedArg",
+                "rcBorrowSiteCanMove",
+            ),
+            (
+                "p3_site_move_ignores_alias",
+                "= !isLiveAfter && !inLoop && !aliasedWithBorrowedArg",
+                "= !isLiveAfter && !inLoop",
+                "rcBorrowSiteCanMove",
+            ),
+            (
+                "p3_origin_join_drops_owned_lhs",
+                "    (VoOwnedLocal, _) -> VoOwnedLocal,",
+                "    (VoOwnedLocal, _) -> VoInvariantOuter,",
+                "rcOriginJoin",
+            ),
+            (
+                "p3_origin_join_drops_owned_rhs",
+                "    (_, VoOwnedLocal) -> VoOwnedLocal,",
+                "    (_, VoOwnedLocal) -> VoInvariantOuter,",
+                "rcOriginJoin",
+            ),
+            (
+                "p3_origin_proj_drops_owned_parent",
+                "= if (fieldRcMode == RcNone) VoImmortal\n  else parentOrigin",
+                "= if (fieldRcMode == RcNone) VoImmortal\n  else VoInvariantOuter",
+                "rcOriginProject",
+            ),
+            (
+                "p3_origin_proj_forces_all_owned",
+                "= if (fieldRcMode == RcNone) VoImmortal\n  else parentOrigin",
+                "= if (fieldRcMode == RcNone) VoImmortal\n  else VoOwnedLocal",
+                "rcOriginProject",
+            ),
+            (
+                "p3_param_slot_origin_owned_as_outer",
+                "    BmOwned -> VoOwnedLocal,",
+                "    BmOwned -> VoInvariantOuter,",
+                "rcParamSlotOrigin",
+            ),
+            (
+                "p3_arg_release_ignores_materialized_compound",
+                "      BafMaterializedCompound -> true,",
+                "      BafMaterializedCompound -> false,",
+                "rcArgHasFrameRelease",
+            ),
+            (
+                "p3_arg_release_drops_proj_root_release",
+                "      BafPureFieldProj -> rootHasFrameRelease,",
+                "      BafPureFieldProj -> false,",
+                "rcArgHasFrameRelease",
+            ),
+            (
+                "p3_arg_release_forces_imm_array_release",
+                "      BafPureImmArrayGet -> rootHasFrameRelease,",
+                "      BafPureImmArrayGet -> true,",
+                "rcArgHasFrameRelease",
+            ),
+            (
+                "p3_cyclic_edge_ignores_owned_arg",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
+                "  else if (curMode == BmOwned || argHasFrameRelease) BmOwned",
+                "rcCyclicEdgeStepMode",
+            ),
+            (
+                "p3_cyclic_edge_ignores_frame_release",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal) BmOwned",
+                "rcCyclicEdgeStepMode",
+            ),
+            (
+                "p3_cyclic_edge_overpromotes_outer",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
+                "  else if (curMode == BmOwned || argOrigin != VoImmortal || argHasFrameRelease) BmOwned",
+                "rcCyclicEdgeStepMode",
+            ),
+            (
+                "p3_cyclic_edge_unpins_slot",
+                "  else if (slotPinnedBorrowed) BmBorrowed",
+                "  else if (false) BmBorrowed",
+                "rcCyclicEdgeStepMode",
+            ),
+            (
+                "p3_branch_plan_ignores_reset_transfer",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "  else if (!anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "rcBranchDropPlan",
+            ),
+            (
+                "p3_branch_plan_ignores_branch_consume",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "  else if (!anyBranchResetsOrTransfers\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "rcBranchDropPlan",
+            ),
+            (
+                "p3_branch_plan_ignores_tail_call",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin) BvdFactoredPostDrop",
+                "rcBranchDropPlan",
+            ),
+            (
+                "p3_branch_plan_allows_single_arm",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar\n           && branchCount >= 1 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop",
+                "rcBranchDropPlan",
+            ),
+            (
+                "p3_storage_elides_field_proj",
+                "    RssDynamicFieldProj -> false,",
+                "    RssDynamicFieldProj -> true,",
+                "rcStorageElidesRc",
+            ),
+            (
+                "p3_storage_drops_zero_cap",
+                "    RssZeroCapClosure -> true,",
+                "    RssZeroCapClosure -> false,",
+                "rcStorageElidesRc",
+            ),
+            (
+                "p3_storage_use_dups_immortal",
+                "= if (rcStorageElidesRc(storage)) ActNone\n  else rcImmortalVarUseAction(",
+                "= if (rcStorageElidesRc(storage)) ActDup\n  else rcImmortalVarUseAction(",
+                "rcStorageVarUseAction",
+            ),
+            (
+                "p3_storage_use_skips_field_proj_dup",
+                "= if (rcStorageElidesRc(storage)) ActNone\n  else rcImmortalVarUseAction(",
+                "= if (rcStorageElidesRc(storage) || storage == RssDynamicFieldProj) ActNone\n  else rcImmortalVarUseAction(",
+                "rcStorageVarUseAction",
+            ),
+            (
+                "p3_scc_dirty_ignores_callers",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || (fnModeChanged && isSelf)",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "p3_scc_dirty_ignores_self",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || (fnModeChanged && isSccCallerOfChanged)",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "p3_scc_dirty_ignores_changed_flag",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || isSelf || isSccCallerOfChanged",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "p3_nonrec_join_owned_reports_no_release",
+                "  else (BmOwned, true)",
+                "  else (BmOwned, false)",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_used_owned",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_direct_borrowable",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, true, singleOwnedRoot))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_single_owner",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, true))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_drops_jump_arg_release",
+                "      (BmBorrowed, anyJumpArgHasFrameRelease)",
+                "      (BmBorrowed, false)",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_joinrec_step_ignores_back_edge_origin",
+                "      let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);",
+                "      let edgeOrigin = entryOrigin;",
+                "rcJoinRecParamModeStep",
+            ),
+            (
+                "p3_joinrec_step_ignores_entry_origin",
+                "      let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);",
+                "      let edgeOrigin = backEdgeOrigin;",
+                "rcJoinRecParamModeStep",
+            ),
+            (
+                "p3_joinrec_step_ignores_back_edge_release",
+                "      let edgeRelease = entryHasFrameRelease || backEdgeHasFrameRelease;",
+                "      let edgeRelease = entryHasFrameRelease;",
+                "rcJoinRecParamModeStep",
+            ),
+            (
+                "p3_joinrec_step_ignores_reuse",
+                "      let canStayBorrowed = !hasReuseMatch && rcJoinRecParamCanBorrow(",
+                "      let canStayBorrowed = rcJoinRecParamCanBorrow(",
+                "rcJoinRecParamModeStep",
+            ),
+            (
+                "p3_joinrec_outer_unpins_used_in_body",
+                "= varRcMode != RcNone && varIsOwned\n    && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)",
+                "= varRcMode != RcNone && varIsOwned\n    && (varLiveAfterJoin || varPinnedOuter || varPassedToBorrowedEntryParam)",
+                "rcJoinRecOuterVarStaysPinned",
+            ),
+            (
+                "p3_joinrec_outer_unpins_borrowed_entry",
+                "= varRcMode != RcNone && varIsOwned\n    && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)",
+                "= varRcMode != RcNone && varIsOwned\n    && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody)",
+                "rcJoinRecOuterVarStaysPinned",
+            ),
+            (
+                "p3_joinrec_outer_pins_dead_unused",
+                "= varRcMode != RcNone && varIsOwned\n    && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)",
+                "= varRcMode != RcNone && varIsOwned",
+                "rcJoinRecOuterVarStaysPinned",
+            ),
+            (
+                "p3_cell_win_advances_across_write",
+                "  else if (itemWritesCell) BcwsFailWrite",
+                "  else if (itemWritesCell) BcwsAdvanceSkip",
+                "rcBorrowCellWindowStep",
+            ),
+            (
+                "p3_cell_win_ignores_dead_stop",
+                "= if (!anyDerivedLive) BcwsStopOk",
+                "= if (!anyDerivedLive) BcwsFailWrite",
+                "rcBorrowCellWindowStep",
+            ),
+        ]
+
+        def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in rc_k_base, f"Wave P3 kernel mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_p3k_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
+                mp.write_text(rc_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"Wave P3 kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert len(failed_obs) == 1, (mname, dm)
+                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
+                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
+                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
+
+        for mname, old_s, new_s, fn_nm in p3_k_mutants:
+            pool.submit(_run_p3_k_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p3_k:{mname}", weight=8)
 
 
 def _submit_d1_rc_w4_w5(
