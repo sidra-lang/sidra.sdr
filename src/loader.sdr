@@ -24,23 +24,24 @@ use host_ffi.resolveWorkerMaxJobs
 use host_path.resolveRealPathRec
 use std.str.isUpperByte
 use ast.{
-    Span, Visibility, isPublicVis, prettySymbolName,
+    Span, emptySpan, Visibility, VisPrivate, VisPublic, isPublicVis, prettySymbolName,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, strListsExactEqual,
     ConstraintSpec,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     VarDecl,
-    Pattern, PatVar, PatCtor, PatStruct,
+    Lit, LitInt, LitStr, LitUnit,
+    Pattern, PatWild, PatVar, PatLit, PatCtor, PatStruct,
     MatchArm, EffectArm, EffectOpDecl,
     Form, mkForm,
     FmtSpec, FmtKindDebug, InterpPart, IpLit, IpExpr,
-    Expr, ExInterpStr, ExVar, ExStructInit, ExStructUpdate, ExWhile, ExFor,
+    Expr, ExLit, ExInterpStr, ExVar, ExBlock, ExApply, ExStructInit, ExStructUpdate, ExWhile, ExFor,
     ExAbs, ExLet, ExLetElse, ExBoundary, ExMatch, ExHandle, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, FnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
     TypeInvariantClause,
-    Def, AttrExport, hasAttrOpaque, useSpecLocalName,
+    Def, AttrExport, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule,
     listContainsStr, addUniqueStr, assocLookup,
@@ -53,6 +54,7 @@ use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
+use pkg.test_runner_kernel.{classifyTestFnBinding, TfbUniqueLocal, TfbDuplicateLocal, TfbImportCollision}
 
 pub data PkgSpec {
     // Package that owns library files reachable via this entry's search
@@ -504,6 +506,88 @@ def stripPkgPrefixSegs(pkgId: String, fullKey: String): List String =
     } else {
         strSplitChar(fullKey, '.')
     }
+
+def isZeroArgFnForm(fm: Form): Bool = match fm.node {
+    ExAbs(Nil, _, _, _) -> true,
+    ExContract(_, inner) -> isZeroArgFnForm(inner),
+    _ -> false,
+}
+
+def isZeroArgTestFnDef(d: Def): Bool =
+    strStartsWith(d.ident, "test_")
+    && strLen(d.ident) > 5
+    && match d.item {
+        ItForm(fm) -> isZeroArgFnForm(fm),
+        _ -> false,
+    }
+
+def collectExplicitImportLocalNames(imps: List (Visibility, UseItem)): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    forEach(imps, ((_, u)) -> match u {
+        UseSingle(path, _) -> {
+            let nm = listLastOr(path, "");
+            if (strLen(nm) > 0) mapInsert(out, nm, true)
+        },
+        UseAlias(_, alias, _) ->
+            if (strLen(alias) > 0) mapInsert(out, alias, true),
+        UseMulti(_, specs, _) ->
+            forEach(specs, (sp: UseSpec) -> {
+                let nm = useSpecLocalName(sp);
+                if (strLen(nm) > 0) mapInsert(out, nm, true)
+            }),
+        UseGlob(_, _, _) -> (),
+    });
+    out
+}
+
+def checkSingleFileTestFnBindings(
+    defs: List (Visibility, Def),
+    imps: List (Visibility, UseItem)
+): Result (List String) String = {
+    let localDefCounts: Map String Int = mapNew();
+    forEach(defs, ((_, d)) -> {
+        let prev = match mapGet(localDefCounts, d.ident) { Some(n) -> n, None -> 0 };
+        mapInsert(localDefCounts, d.ident, prev + 1)
+    });
+    let explicitImports = collectExplicitImportLocalNames(imps);
+    let namesRev: Cell (List String) = cell Nil;
+    let firstErr: Cell (Option String) = cell None;
+    forEach(defs, ((_, d)) -> match @firstErr {
+        Some(_) -> (),
+        None -> if (isZeroArgTestFnDef(d)) {
+            let isDup = match mapGet(localDefCounts, d.ident) { Some(n) -> n > 1, None -> false };
+            let isImpClash = mapContains(explicitImports, d.ident);
+            match classifyTestFnBinding(isDup, isImpClash) {
+                TfbUniqueLocal -> namesRev <- Cons(d.ident, @namesRev),
+                TfbDuplicateLocal -> firstErr <- Some(formatSpanDiag(
+                    "test", d.dpos,
+                    "duplicate declaration '" + d.ident + "' in test file; each auto-discovered 'def test_*' must have a unique name"
+                )),
+                TfbImportCollision -> firstErr <- Some(formatSpanDiag(
+                    "test", d.dpos,
+                    "test function '" + d.ident + "' conflicts with an imported binding of the same name; rename the test or import alias"
+                )),
+            }
+        },
+    });
+    match @firstErr {
+        Some(e) -> Err(e),
+        None -> Ok(listRev(@namesRev)),
+    }
+}
+
+/// Discover whether a parsed file defines `main` and collect all zero-arg `def test_*()` names
+/// in source declaration order, rejecting duplicate local declarations or import/alias collisions
+/// so every auto-discovered test name binds uniquely to its local declaration.
+pub def discoverFileTestFnInfoChecked(items: List ModuleItem): Result (Bool, List String) String = {
+    let (defs, imps) = extractModuleItems(items);
+    let hasMain = any(defs, ((_, d)) -> d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false });
+    if (hasMain) Ok((true, Nil))
+    else {
+        let names = checkSingleFileTestFnBindings(defs, imps)?;
+        Ok((false, names))
+    }
+}
 
 def registerParsedModule(
     pkgOwner: String,
@@ -3575,6 +3659,91 @@ pub def loadProjectProgramWithPkgs(
 
     let pstate = resetLoaderRunState();
     loadEntryFileMod(rootPkg, "", entryFile, cache, orderKeys)?;
+    finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
+}
+
+def buildSingleFileTestDispatchMain(
+    fileId: Int,
+    defs: List (Visibility, Def),
+    testFnNames: List String
+): (List (Visibility, UseItem), (Visibility, Def)) = {
+    let sp0 = Span { fileId: fileId, start: 0, end: 0 };
+    let findFnSpan = (fnNm: String) ->
+        match findMap(defs, ((_, d)) -> if (d.ident == fnNm) Some(d.dpos) else None) {
+            Some(sp) -> sp,
+            None -> sp0,
+        };
+    // Load required stdlib modules without binding any unqualified names into the user module's
+    // scope: synthetic expressions reference canonical qualified names directly so user definitions
+    // (including `__sidra_rt_*`, `exit`, `getEnv`, or `Option`) are never shadowed or altered.
+    let synImports = [
+        (VisPrivate, UseMulti(["std", "option"], Nil, sp0)),
+        (VisPrivate, UseMulti(["sys", "env"], Nil, sp0)),
+        (VisPrivate, UseMulti(["sys", "io"], Nil, sp0)),
+        (VisPrivate, UseMulti(["sys", "proc"], Nil, sp0)),
+    ];
+    let idx = cell 0;
+    let armsRev: Cell (List MatchArm) = cell Nil;
+    forEach(testFnNames, fnNm -> {
+        let i = @idx;
+        idx <- i + 1;
+        let fnSp = findFnSpan(fnNm);
+        let unitSp = Span { fileId: fnSp.fileId, start: fnSp.start, end: fnSp.start };
+        // Place each `test_*()` call in statement position inside a 2-item block `[call, ()]`
+        // so every arm independently checks `test_*(): Void` at `fnSp` regardless of order.
+        let callForm = mkForm(fnSp, ExApply(mkForm(fnSp, ExVar(fnNm)), Nil));
+        let armBody = mkForm(fnSp, ExBlock([callForm, mkForm(unitSp, ExLit(LitUnit))]));
+        let pat = PatCtor("std.option.Some", [PatLit(LitStr(intToStr(i)))]);
+        armsRev <- Cons(MatchArm { pat: pat, guard: None, body: armBody }, @armsRev)
+    });
+    let mkErrArm = (pat: Pattern, msg: String) -> MatchArm {
+        pat: pat,
+        guard: None,
+        body: mkForm(sp0, ExBlock([
+            mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.io.eprintLn")), [mkForm(sp0, ExLit(LitStr(msg)))])),
+            mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.proc.exit")), [mkForm(sp0, ExLit(LitInt(2)))])),
+        ])),
+    };
+    let arms = listAppend(listRev(@armsRev), [
+        mkErrArm(PatCtor("std.option.Some", [PatWild]), "unknown sidra test case index"),
+        mkErrArm(PatCtor("std.option.None", Nil), "missing SIDRA_TEST_CASE_IDX"),
+    ]);
+    let scrut = mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.env.getEnv")), [mkForm(sp0, ExLit(LitStr("SIDRA_TEST_CASE_IDX")))]));
+    let matchBody = mkForm(sp0, ExMatch(scrut, arms));
+    let mainForm = mkForm(sp0, ExAbs(Nil, Some(TyVoid), None, matchBody));
+    let mainDef = Def { ident: "main", dpos: sp0, vis: VisPrivate, attrs: Nil, item: ItForm(mainForm) };
+    (synImports, (VisPrivate, mainDef))
+}
+
+/// Load a single test file that omits `main` and defines one or more zero-arg `def test_*(): Void`
+/// functions, injecting an intra-module `main()` dispatcher directly into the entry module `""`
+/// (zero synthetic module names, zero cross-file sharing, zero visibility changes).
+pub def loadSingleFileTestDispatchProgramWithPkgs(
+    entryFile: String,
+    testFnNames: List String,
+    rootPkg: PkgSpec,
+    extPkgs: List PkgSpec,
+    libPaths: List String
+): Result (List Def) String = {
+    let pkgMap = buildPkgMap(rootPkg, extPkgs);
+    let cache: Map String LoadedMod = mapNew();
+    let orderKeys: Vec String = vecNew();
+    let legacyLibRoots: Map String Bool = mapNew();
+
+    let pstate = resetLoaderRunState();
+    loadEntryFileMod(rootPkg, "", entryFile, cache, orderKeys)?;
+    match mapGet(cache, "") {
+        Some(m0) -> {
+            let _ = checkSingleFileTestFnBindings(m0.defs, m0.imports)?;
+            let (synImps, mainItem) = buildSingleFileTestDispatchMain(m0.fileId, m0.defs, testFnNames);
+            mapInsert(cache, "", LoadedMod {
+                ..m0,
+                defs: listAppend(m0.defs, [mainItem]),
+                imports: listAppend(m0.imports, synImps),
+            })
+        },
+        None -> (),
+    };
     finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
 }
 

@@ -175,7 +175,10 @@ run_test_expect_fail "err_filter_empty_arg" "$PROJ1" "Empty pattern after '--fil
 run_test_expect_fail "err_filter_eq_empty" "$PROJ1" "Empty pattern after '--filter='" --filter=
 run_test_expect_fail "err_unknown_long_flag" "$PROJ1" "Unknown option" --bogus-flag
 run_test_expect_fail "err_unknown_short_flag" "$PROJ1" "Unknown option" -z
-run_test_expect_fail "err_timeout_without_doc" "$PROJ1" "'--timeout' is only supported with 'sidra test --doc'" --timeout 5000
+run_test_expect_fail "err_timeout_zero" "$PROJ1" "invalid '--timeout' value" --timeout 0
+run_test_expect_fail "err_timeout_non_int" "$PROJ1" "invalid '--timeout' value" --timeout abc
+OUT="$(cd "$PROJ1" && "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --timeout 10 alpha_spec)"
+assert_eq "timeout_sec_valid_single" "RUN:ALPHA|" "$(collect_runs "$OUT")"
 
 # 1h. Doctest `--filter=<pat>` and `--` compatibility
 DT_OUT="$(cd "$PROJ1" && "$ABS_SIDRA_BIN" test --doc --dev --runtime "$SIDRA_RUNTIME" --filter=add -- src/lib.sdr)"

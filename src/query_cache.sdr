@@ -1078,6 +1078,9 @@ pub def storeTryLoadDevFastPlan(
         None -> None,
     }
 
+pub def previewDevFastSdri(sdriSnap: SdriSnapshot, hit: SdriInferHit): SdriSnapshot =
+    updateSdriSnapshotAfterHit(sdriSnap, hit.sihUpdatedHashes, hit.sihRecordedPurity, true, hit.sihFinalWarnings)
+
 pub def storeCommitDevFastHit(
     store: QueryArtifactStore, devKey: String, sdriSnap: SdriSnapshot, hit: SdriInferHit,
     devSnap: DevCguSnapshot, targetBkt: DevCguBucketEntry, newObjBase: String,
@@ -1205,6 +1208,50 @@ pub def verifyProjectDepsWithOutputs(
     Ok(content) -> verifyProjectDepsContent(content, expectedProjKey, outBin, expectedOutputPaths, canonRootSet),
 }
 
+/// Verify a project `.deps` manifest against an already-loaded in-memory output binary digest
+/// (`inMemOutHash`) and check whether `requiredEntryPath` is explicitly covered among the verified
+/// source dependency lines. Returns `(depsAndDigestOk, entryRecordVerified)`.
+pub def verifyProjectDepsWithInMemOutput(
+    depsPath: String, expectedProjKey: String, outBin: String,
+    inMemOutHash: String, requiredEntryPath: String, canonRootSet: Map String Bool
+): (Bool, Bool) =
+    if (strLen(inMemOutHash) == 0) (false, false)
+    else match readFile(depsPath) {
+        Err(_) -> (false, false),
+        Ok(content) -> match strSplitChar(content, '\n') {
+            Cons(firstLine, restLines) if (strStartsWith(firstLine, "#out\t" + expectedProjKey + "\t")) -> {
+                let expectedOutLine = "O\t" + inMemOutHash + "\t" + outBin;
+                let reqEntryCanon = if (strLen(requiredEntryPath) > 0) canonicalUnifyPath(requiredEntryPath) else "";
+                let sawOut = cell false;
+                let sawEntry = cell (strLen(reqEntryCanon) == 0);
+                let nonOutLinesRev: Cell (List String) = cell Nil;
+                let outMismatch = cell false;
+                forEach(restLines, line ->
+                    if (strStartsWith(line, "O\t")) {
+                        if (line == expectedOutLine) sawOut <- true
+                        else outMismatch <- true
+                    } else {
+                        if (strLen(reqEntryCanon) > 0 && strLen(line) > 0 && !strStartsWith(line, "I\t") && !strStartsWith(line, "N\t")) {
+                            match strIndexOfByte(line, 9, 0) {
+                                Some(tabIdx) if (tabIdx > 0 && tabIdx + 1 < strLen(line)) -> {
+                                    let depPath = strSlice(line, tabIdx + 1, strLen(line));
+                                    if (canonicalUnifyPath(depPath) == reqEntryCanon) sawEntry <- true
+                                },
+                                _ -> (),
+                            }
+                        };
+                        nonOutLinesRev <- Cons(line, @nonOutLinesRev)
+                    }
+                );
+                let depsAndDigestOk =
+                    @sawOut && !@outMismatch
+                    && verifyDepEntries(listRev(@nonOutLinesRev), p -> statCachedFileHash128(p, true), canonRootSet, true, None);
+                (depsAndDigestOk, depsAndDigestOk && @sawEntry)
+            },
+            _ -> (false, false),
+        },
+    }
+
 pub def verifyProjectDeps(depsPath: String, expectedProjKey: String, outBin: String, canonRootSet: Map String Bool): Bool =
     verifyProjectDepsWithOutputs(depsPath, expectedProjKey, outBin, Nil, canonRootSet)
 
@@ -1216,7 +1263,18 @@ pub def verifyScriptDeps(depsPath: String): Bool = match readFile(depsPath) {
     Ok(content) -> verifyShaPathLines(strSplitChar(content, '\n'), p -> statCachedFileHash128(p, true), mapNew()),
 }
 
-pub def projectDepsContent(
+pub data ProjectDepsInputs {
+    pdiFiles: List SourceFile,
+    pdiNegProbes: List String,
+}
+
+pub def captureProjectDepsInputs(): ProjectDepsInputs = ProjectDepsInputs {
+    pdiFiles: vecToList(diagRegisteredFiles()),
+    pdiNegProbes: loaderNegativeProbes(),
+}
+
+def projectDepsContentFromInputs(
+    inputs: ProjectDepsInputs,
     projKey: String, outBin: String, extraPaths: List String, outputArtifacts: List (String, String)
 ): Option String = {
     let out = bytesNew();
@@ -1226,7 +1284,7 @@ pub def projectDepsContent(
         if (strLen(artPath) == 0 || strLen(artHash) == 0 || isBadLineField(artPath)) canWrite <- false
         else { bytesPushStr(out, "O\t"); pushShaPathLine(out, artHash, artPath) }
     });
-    forEach(vecToList(diagRegisteredFiles()), (sf: SourceFile) ->
+    forEach(inputs.pdiFiles, (sf: SourceFile) ->
         if (!sf.sfIsBuiltinStdlib && sf.sfPath != "<eval>" && strLen(sf.sfPath) > 0) {
             if (isBadLineField(sf.sfPath) || !fileExists(sf.sfPath)) canWrite <- false;
             let h = fastHash128Hex(sf.sfContent);
@@ -1235,15 +1293,69 @@ pub def projectDepsContent(
         }
     );
     pushHashedExtraPaths(out, extraPaths, fp -> statCachedFileHash128(fp, true));
-    pushNegProbeLines(out, sortUniqueStrings(loaderNegativeProbes()), canWrite);
+    pushNegProbeLines(out, sortUniqueStrings(inputs.pdiNegProbes), canWrite);
     if (@canWrite) Some(bytesToString(out)) else None
 }
+
+pub def projectDepsContent(
+    projKey: String, outBin: String, extraPaths: List String, outputArtifacts: List (String, String)
+): Option String =
+    projectDepsContentFromInputs(captureProjectDepsInputs(), projKey, outBin, extraPaths, outputArtifacts)
 
 pub def writeProjectDepsWithOutputs(
     depsPath: String, projKey: String, outBin: String, extraPaths: List String, outputArtifacts: List (String, String)
 ): Result Void String = {
     forEach(projectDepsContent(projKey, outBin, extraPaths, outputArtifacts), body -> writeFileAtomicQuiet(depsPath, body));
     Ok(())
+}
+
+/// Build `.deps` manifest content from captured compilation inputs, requiring `requiredEntryPath`
+/// to be present on disk (checked live) and recorded; returns `Some(content)` only when complete.
+pub def buildCheckedProjectDepsContent(
+    inputs: ProjectDepsInputs,
+    projKey: String, outBin: String, extraPaths: List String,
+    outputArtifacts: List (String, String), requiredEntryPath: String
+): Option String = {
+    let reqCanon = if (strLen(requiredEntryPath) > 0) canonicalUnifyPath(requiredEntryPath) else "";
+    let hasEntry =
+        strLen(reqCanon) == 0
+        || any(inputs.pdiFiles, (sf: SourceFile) ->
+            !sf.sfIsBuiltinStdlib && sf.sfPath != "<eval>" && strLen(sf.sfPath) > 0
+            && fileExists(sf.sfPath) && canonicalUnifyPath(sf.sfPath) == reqCanon
+        );
+    if (!hasEntry) None
+    else projectDepsContentFromInputs(inputs, projKey, outBin, extraPaths, outputArtifacts)
+}
+
+/// Build `.deps` manifest content from an `SdriSnapshot`, failing closed (`None`) if any non-builtin
+/// source module is missing on disk or if `requiredEntryPath` is absent.
+pub def buildCheckedProjectDepsFromSdri(
+    projKey: String, outBin: String, snap: SdriSnapshot,
+    extraPaths: List String, outputArtifacts: List (String, String), requiredEntryPath: String
+): Option String = {
+    let reloc = mkPathRelocator(true, cachedPkgPrefix());
+    let out = bytesNew();
+    bytesPushStr(out, formatProjectOutStamp(projKey, outBin) + "\n");
+    let canWrite = cell true;
+    let reqCanon = if (strLen(requiredEntryPath) > 0) canonicalUnifyPath(requiredEntryPath) else "";
+    let sawEntry = cell (strLen(reqCanon) == 0);
+    forEach(outputArtifacts, ((artPath, artHash)) -> if (@canWrite) {
+        if (strLen(artPath) == 0 || strLen(artHash) == 0 || isBadLineField(artPath)) canWrite <- false
+        else { bytesPushStr(out, "O\t"); pushShaPathLine(out, artHash, artPath) }
+    });
+    forEach(snap.ssMods, (m: SdriModEntry) ->
+        if (!m.smIsBuiltin && !m.smIsSynthetic && strLen(m.smFileRelPath) > 0) {
+            let rp = prExpand(reloc, m.smFileRelPath);
+            if (!fileExists(rp) || isBadLineField(rp)) canWrite <- false
+            else {
+                if (strLen(reqCanon) > 0 && canonicalUnifyPath(rp) == reqCanon) sawEntry <- true;
+                pushShaPathLine(out, m.smContentHash, rp)
+            }
+        }
+    );
+    pushHashedExtraPaths(out, extraPaths, fp -> statCachedFileHash128(fp, true));
+    pushNegProbeLines(out, listMap(snap.ssNegProbes, np -> prExpand(reloc, np)), canWrite);
+    if (@canWrite && @sawEntry) Some(bytesToString(out)) else None
 }
 
 pub def writeProjectDepsFromSdri(

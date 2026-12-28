@@ -37328,6 +37328,10 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/test_filter_args.sh
 PASS=$((PASS + 1))
 
+# 137b. `sidra test` v2 (per-file isolated compile/run, shared cache pre-warming, direct files, --list, -j, --timeout, intra-file test_*, self-exec)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/test_runner_v2.sh
+PASS=$((PASS + 1))
+
 # 138. Core monomorphization SSOT concrete constraint & negative auto-concept soundness
 SIDRA_BIN="$SIDRA_BIN" sh tests/mono_neg_auto_constraint.sh
 PASS=$((PASS + 1))
