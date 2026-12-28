@@ -1312,10 +1312,20 @@ def _submit_d1_tasks(
             "rcPinnedUseConservesOwner", "rcMapRestoreBoolSlot", "rcMapRestoreStrSlot",
         ], 9),
         (repo_root / "src" / "core" / "rc" / "mt_kernel.sdr", [
+            "rcConcIntrinsicRequiresMt", "rcTyCompArgCrossesThread",
             "rcUnboxShouldFastMove", "rcMarkMtShouldTraverse", "rcUpgradeMtMonotonic",
             "rcDupBiasedSpec", "rcDupBiasedFast", "rcDupBiasedOnSt", "rcDupStOnlyFast",
             "rcDropBiasedSpec", "rcDropBiasedFast", "rcDropBiasedOnSt", "rcDropStOnlyFast",
-        ], 11),
+        ], 13),
+        (repo_root / "src" / "codegen" / "purity_kernel.sdr", [
+            "llvmMemEffectIsPure", "llvmMemEffectWillReturn", "llvmMemEffectReadsMem",
+            "llvmMemEffectJoin", "llvmMemEffectMarkMayLoop", "llvmMemEffectDivIsTotal",
+            "llvmMemEffectCanEmitFnAttrs", "llvmLocalStackCellIsPrivate",
+            "llvmCellGetMemEffect", "adtFieldAllowsInvariantGroup",
+        ], 29),
+        (repo_root / "src" / "core" / "fusion" / "kernel.sdr", [
+            "fusSourceCanFuse", "fusPipeCanBetaReduce", "fusLenIsO1",
+        ], 3),
         (repo_root / "src" / "core" / "rc" / "reuse_kernel.sdr", [
             "rcReuseSlotBytes", "rcCheckReuseSpec", "rcCheckReuseFast",
             "rcReuseOutcomeIsHit", "rcReusePostResetRc",
@@ -2387,7 +2397,116 @@ def _submit_d1_rc_w1_w3(
                 "    + (if (mayCycle) 2 else 0)",
                 "rcHelperPolicyId",
             ),
+            (
+                "track_a_conc_intrinsic_drops_unknown_conc",
+                "= rcPublishRequiresMarkMt(publishKind) || isCFnPtr || (isConcPrefixed && !isNonSpawningUtil)",
+                "= rcPublishRequiresMarkMt(publishKind) || isCFnPtr",
+                "rcConcIntrinsicRequiresMt",
+            ),
+            (
+                "track_a_actor_tycomp_leaks_state",
+                "= !isActorHandle",
+                "= true",
+                "rcTyCompArgCrossesThread",
+            ),
         ]
+
+        purity_k_path = repo_root / "src" / "codegen" / "purity_kernel.sdr"
+        purity_k_base = purity_k_path.read_text(encoding="utf-8")
+        purity_k_mutants = [
+            (
+                "track_a_mem_join_raw_gt_loses_impure",
+                "= if (a == 2 || b == 2) 2",
+                "= if (a == 2 && b == 2) 2",
+                "llvmMemEffectJoin",
+            ),
+            (
+                "track_a_mark_loop_keeps_willreturn",
+                "= if (rank == 0) 3\n    else if (rank == 1) 4\n    else rank",
+                "= if (rank == 0) 0\n    else if (rank == 1) 4\n    else rank",
+                "llvmMemEffectMarkMayLoop",
+            ),
+            (
+                "track_a_div_total_allows_zero_or_neg1",
+                "= isFloat || (hasConstDivisor && divisor != 0 && divisor != -1 && (!isInt32 || (-2147483648 <= divisor && divisor <= 2147483647)))",
+                "= isFloat || hasConstDivisor",
+                "llvmMemEffectDivIsTotal",
+            ),
+            (
+                "track_a_local_cell_allows_rc_elem",
+                "= isStackOrLocal && isScalarNoscan && !elemHasRc",
+                "= isStackOrLocal && isScalarNoscan",
+                "llvmLocalStackCellIsPrivate",
+            ),
+            (
+                "track_a_cell_get_owned_rc_returns_read",
+                "    else if (!isBorrowed && !isFreestanding && resultHasRc) 2\n    else 1",
+                "    else if (!isBorrowed && !isFreestanding && resultHasRc) 1\n    else 1",
+                "llvmCellGetMemEffect",
+            ),
+            (
+                "track_a_inv_group_allows_trmc_hole",
+                "    FskTrmcHole -> false,",
+                "    FskTrmcHole -> true,",
+                "adtFieldAllowsInvariantGroup",
+            ),
+            (
+                "track_a_inv_group_allows_mut_cell",
+                "    FskMutableCell -> false,",
+                "    FskMutableCell -> true,",
+                "adtFieldAllowsInvariantGroup",
+            ),
+            (
+                "track_a_inv_group_allows_mut_arr",
+                "    FskMutArrayElem -> false,",
+                "    FskMutArrayElem -> true,",
+                "adtFieldAllowsInvariantGroup",
+            ),
+        ]
+
+        def _run_track_a_kernel_mutant(base_src: str, mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in base_src, f"Track A kernel mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_ta_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
+                mp.write_text(base_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"Track A kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert any(ob.get("fn") == fn_nm and ob.get("status") == "failed" and ob.get("reason") == "counterexample_found" for ob in failed_obs), (mname, failed_obs)
+
+        for mname, old_s, new_s, fn_nm in purity_k_mutants:
+            pool.submit(_run_track_a_kernel_mutant, purity_k_base, mname, old_s, new_s, fn_nm, name=f"d1_track_a:purity:{mname}", weight=8)
+
+        fusion_k_path = repo_root / "src" / "core" / "fusion" / "kernel.sdr"
+        fusion_k_base = fusion_k_path.read_text(encoding="utf-8")
+        fusion_k_mutants = [
+            (
+                "track_a_fus_allows_mut_aliasing",
+                "= canEmitOps && hasStagesOrAllocSource && (isImmutableSource || isFreshSource || argsMutFree)",
+                "= canEmitOps && hasStagesOrAllocSource",
+                "fusSourceCanFuse",
+            ),
+            (
+                "track_a_pipe_allows_recursive_cb",
+                "= !isRecursiveCb && hasSingleParam && bodyWithinBudget && typesMatch",
+                "= hasSingleParam && bodyWithinBudget && typesMatch",
+                "fusPipeCanBetaReduce",
+            ),
+            (
+                "track_a_len_o1_ignores_filter",
+                "= !hasFilterStage && sourceHasO1Len",
+                "= sourceHasO1Len",
+                "fusLenIsO1",
+            ),
+        ]
+        for mname, old_s, new_s, fn_nm in fusion_k_mutants:
+            pool.submit(_run_track_a_kernel_mutant, fusion_k_base, mname, old_s, new_s, fn_nm, name=f"d1_track_a:fusion:{mname}", weight=8)
 
         def _run_p1_mt_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
             assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
