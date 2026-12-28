@@ -1199,9 +1199,9 @@ EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p1_small$EXE_EXT" "$TMP_DIR/r5_p1_small.sdr"
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p1_swap$EXE_EXT" "$TMP_DIR/r5_p1_swap.sdr"
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p2_shadow$EXE_EXT" "$TMP_DIR/r5_p2_shadow.sdr"
-OUT_R5_SMALL=$("$TMP_DIR/r5_p1_small$EXE_EXT")
-OUT_R5_SWAP=$("$TMP_DIR/r5_p1_swap$EXE_EXT")
-OUT_R5_SHAD=$("$TMP_DIR/r5_p2_shadow$EXE_EXT")
+OUT_R5_SMALL=$("$TMP_DIR/r5_p1_small$EXE_EXT" | tr -d '\r')
+OUT_R5_SWAP=$("$TMP_DIR/r5_p1_swap$EXE_EXT" | tr -d '\r')
+OUT_R5_SHAD=$("$TMP_DIR/r5_p2_shadow$EXE_EXT" | tr -d '\r')
 if [ "$OUT_R5_SMALL" != "done" ] || [ "$OUT_R5_SWAP" != "done" ]; then
     echo "FAIL [w3_r5_p1_scc]: expected done/done, got $OUT_R5_SMALL/$OUT_R5_SWAP"
     exit 1
@@ -1346,7 +1346,7 @@ if [ -z "$PARSEC_PKG_SRC" ]; then
     exit 1
 fi
 "$SIDRA_BIN" build --dev --no-project --no-cache --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_fixpoint_replay$EXE_EXT" "$TMP_DIR/r5_fixpoint_replay.sdr"
-OUT_FP=$("$TMP_DIR/r5_fixpoint_replay$EXE_EXT" | tr '\n' ',')
+OUT_FP=$("$TMP_DIR/r5_fixpoint_replay$EXE_EXT" | tr -d '\r' | tr '\n' ',')
 if [ "$OUT_FP" != "FIXEDPOINT_OK,FIXEDPOINT_OK," ]; then
     echo "FAIL [w3_r5_fixpoint_replay]: expected FIXEDPOINT_OK,FIXEDPOINT_OK,, got $OUT_FP"
     exit 1
