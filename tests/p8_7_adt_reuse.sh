@@ -314,8 +314,9 @@ assert "@__sdr_rc_reuse_take" in ir, "missing @__sdr_rc_reuse_take in p87_pos.ll
 assert "@__sdr_rc_free_tok" in ir, "missing @__sdr_rc_free_tok in p87_pos.ll"
 assert "@llvm.launder.invariant.group.p0" in ir, "missing @llvm.launder.invariant.group.p0 in p87_pos.ll"
 
-# In `bumpBigStateOnce` (9 fields, only bsA & bsB change): hit branch must store at most 2 fields
-# (7 unchanged fields elided!), while miss branch stores all 9 fields.
+# In `bumpBigStateOnce` (9 fields, only bsA & bsB change): hit path must store at most 2 fields
+# (7 unchanged fields elided!), while miss path stores all 9 fields. Modified fields may be
+# shared once in the merged `reuse.done` tail after `phi [claimed, fresh]`.
 m = re.search(r'^define [^\n]*@"?[^"\s(]*bumpBigStateOnce[^"\s(]*"?\(.*?^\}', ir, re.M | re.S)
 assert m, "bumpBigStateOnce not found in IR"
 fn_ir = m.group(0)
@@ -326,9 +327,19 @@ hit_lbl, miss_lbl = m_br.group(1), m_br.group(2)
 m_hit = re.search(r'\n' + re.escape(hit_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
 m_miss = re.search(r'\n' + re.escape(miss_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
 assert m_hit and m_miss, "missing hit/miss blocks in bumpBigStateOnce"
+m_done_br = re.search(r'br label\s*%([\w.]+)', m_hit.group(1))
+done_stores = 0
+if m_done_br:
+    m_done = re.search(r'\n' + re.escape(m_done_br.group(1)) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
+    if m_done:
+        done_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_done.group(1)))
 hit_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_hit.group(1)))
 miss_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_miss.group(1)))
-assert hit_stores <= 2 and miss_stores >= 9, f"expected unchanged-field elision (hit_stores={hit_stores} <= 2, miss_stores={miss_stores} >= 9)"
+hit_total = hit_stores + done_stores
+miss_total = miss_stores + done_stores
+assert hit_total <= 2 and miss_total >= 9 and hit_stores == 0 and done_stores == 2, (
+    f"expected unchanged-field elision with shared tail (hit={hit_stores}, miss={miss_stores}, done={done_stores})"
+)
 
 # Verify cross-type `convertAtoB` stamps disjoint 32-bit `meta32` atomically at payload-4 on reuse hit!
 m_ct = re.search(r'^define [^\n]*@"?[^"\s(]*convertAtoB[^"\s(]*"?\(.*?^\}', ir, re.M | re.S)
@@ -1143,5 +1154,205 @@ verify_rc_ir "$TMP_DIR/p87_deep_if.ll"
 link_ir -O2 "$TMP_DIR/p87_deep_if.ll" "$TMP_DIR/p87_deep_if$EXE_EXT"
 "$ABS_SIDRA_BIN" --dev --no-cache -o "$TMP_DIR/p87_deep_if_o0$EXE_EXT" "$TMP_DIR/p87_deep_if.sdr"
 assert_eq "p87_deep_if_parity" "$("$TMP_DIR/p87_deep_if_o0$EXE_EXT")" "$("$TMP_DIR/p87_deep_if$EXE_EXT")"
+
+# 7h. Wave P4 P1 regression: descriptor table entries preserve distinct fixedBytes
+# in both registration orders (AB: AA first, BA: BB first) while sharing identical drop/visit bodies.
+cat > "$TMP_DIR/p87_desc_ab.sdr" << 'EOF'
+use std.str.intToStr
+
+data AA {
+    AZ,
+    A1(Int),
+    A2(String, Int, Int, Int, Int, Int, Int, Int, Int),
+}
+
+data BB {
+    BZ,
+    B1(Int),
+    B2(String, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int),
+}
+
+pub def mk1(s: String): AA = A2(s, 1, 2, 3, 4, 5, 6, 7, 8)
+pub def mk2(s: String): BB = B2(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+
+pub def lenA(x: AA): Int = match x { AZ -> 0, A1(n) -> n, A2(s, _, _, _, _, _, _, _, _) -> strLen(s) }
+pub def lenB(x: BB): Int = match x { BZ -> 0, B1(n) -> n, B2(s, _, _, _, _, _, _, _, _, _, _) -> strLen(s) }
+
+def main(): Void = {
+    let a = mk1(intToStr(99));
+    let b = mk2(intToStr(17));
+    printLn(intToStr(lenA(a) + lenB(b)))
+}
+EOF
+
+cat > "$TMP_DIR/p87_desc_ba.sdr" << 'EOF'
+use std.str.intToStr
+
+data BB {
+    BZ,
+    B1(Int),
+    B2(String, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int),
+}
+
+data AA {
+    AZ,
+    A1(Int),
+    A2(String, Int, Int, Int, Int, Int, Int, Int, Int),
+}
+
+pub def mk1(s: String): BB = B2(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+pub def mk2(s: String): AA = A2(s, 1, 2, 3, 4, 5, 6, 7, 8)
+
+pub def lenA(x: AA): Int = match x { AZ -> 0, A1(n) -> n, A2(s, _, _, _, _, _, _, _, _) -> strLen(s) }
+pub def lenB(x: BB): Int = match x { BZ -> 0, B1(n) -> n, B2(s, _, _, _, _, _, _, _, _, _, _) -> strLen(s) }
+
+def main(): Void = {
+    let b = mk1(intToStr(17));
+    let a = mk2(intToStr(99));
+    printLn(intToStr(lenA(a) + lenB(b)))
+}
+EOF
+
+"$ABS_SIDRA_BIN" --no-project --no-cache -O2 -e -o "$TMP_DIR/p87_desc_ab.ll" "$TMP_DIR/p87_desc_ab.sdr"
+"$ABS_SIDRA_BIN" --no-project --no-cache -O2 -e -o "$TMP_DIR/p87_desc_ba.ll" "$TMP_DIR/p87_desc_ba.sdr"
+verify_rc_ir "$TMP_DIR/p87_desc_ab.ll"
+verify_rc_ir "$TMP_DIR/p87_desc_ba.ll"
+link_ir -O2 "$TMP_DIR/p87_desc_ab.ll" "$TMP_DIR/p87_desc_ab$EXE_EXT"
+link_ir -O2 "$TMP_DIR/p87_desc_ba.ll" "$TMP_DIR/p87_desc_ba$EXE_EXT"
+assert_eq "p87_desc_ab_run" "4" "$("$TMP_DIR/p87_desc_ab$EXE_EXT")"
+assert_eq "p87_desc_ba_run" "4" "$("$TMP_DIR/p87_desc_ba$EXE_EXT")"
+"$PYTHON" - "$TMP_DIR/p87_desc_ab.ll" "$TMP_DIR/p87_desc_ba.ll" << 'PYEOF'
+import re, sys
+
+def check_order(path, tag, fn_a, fn_b, expect_a_first):
+    ir = open(path, encoding="utf-8").read()
+    m_tbl = re.search(r'@__sdr_rc_desc_table = [^\[]+\[(.*?)\], align 8', ir, re.S)
+    assert m_tbl, f"{tag}: missing @__sdr_rc_desc_table"
+    entries = re.findall(r'\{ ptr (@[^,]+), ptr (@[^,]+), i32 0, i32 (\d+) \}', m_tbl.group(1))
+    assert len(entries) >= 2, f"{tag}: expected >=2 descriptor entries, got {entries}"
+
+    def desc_id_of(fn_name):
+        m_fn = re.search(rf'^define [^\n]*@"?[^"\s(]*{fn_name}[^"\s(]*"?\(.*?^\}}', ir, re.M | re.S)
+        assert m_fn, f"{tag}: missing fn {fn_name}"
+        m_hdr = re.search(r'call ptr @(?:__sdr_rc_alloc_fast|rc_alloc_small)\([^)]*i64 (\d+)\)', m_fn.group(0))
+        assert m_hdr, f"{tag}: missing alloc call in {fn_name}:\n{m_fn.group(0)}"
+        hdr = int(m_hdr.group(1))
+        return (hdr >> 44) & 0xFFFFF
+
+    id_a = desc_id_of(fn_a)
+    id_b = desc_id_of(fn_b)
+    assert id_a != id_b, f"{tag}: AA and BB must not share descriptor table ID ({id_a} == {id_b})"
+    if expect_a_first:
+        assert id_a < id_b, f"{tag}: expected AA registered before BB (id_a={id_a}, id_b={id_b})"
+    else:
+        assert id_b < id_a, f"{tag}: expected BB registered before AA (id_b={id_b}, id_a={id_a})"
+    ent_a = entries[id_a - 16]
+    ent_b = entries[id_b - 16]
+    assert int(ent_a[2]) == 80, f"{tag}: expected AA fixedBytes=80, got {ent_a}"
+    assert int(ent_b[2]) == 96, f"{tag}: expected BB fixedBytes=96, got {ent_b}"
+    assert ent_a[0] == ent_b[0] and ent_a[1] == ent_b[1], f"{tag}: expected shared drop/visit bodies, got {ent_a} vs {ent_b}"
+
+check_order(sys.argv[1], "AB", "mk1", "mk2", True)
+check_order(sys.argv[2], "BA", "mk2", "mk1", False)
+print("PASS [p87_desc_fixed_bytes_ab_ba]: AA(80B) and BB(96B) keep distinct table entries (AB: idA<idB, BA: idB<idA) with shared bodies")
+PYEOF
+PASS=$((PASS + 1))
+
+# 7i. Wave P4 P2 regressions: nested tuple child-drop count (4 inline vs 5 outline)
+# and cyclic loop allocation outlines @__sdr_rc_alloc_fast via real mayCycle propagation.
+cat > "$TMP_DIR/p87_nested_budget.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+data FourTup {
+    F0,
+    F1(Int),
+    F2((String, String, String, String), Int, Int),
+}
+
+data FiveTup {
+    V0,
+    V1(Int),
+    V2((String, String, String, String, String), Int, Int),
+}
+
+data CycNode {
+    CNil,
+    CLink(Cell (Option CycNode), Int),
+}
+
+pub def mkFour(s: String): FourTup = F2((s, s, s, s), 1, 2)
+pub def mkFive(s: String): FiveTup = V2((s, s, s, s, s), 1, 2)
+
+pub def mkCycLoop(n: Int): Int = {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let c = cell None;
+        let nd = CLink(c, @i);
+        c <- Some(nd);
+        c <- None;
+        acc <- @acc + 1;
+        i <- @i + 1
+    };
+    @acc
+}
+
+def main(): Void = {
+    let a = mkFour(intToStr(1));
+    let b = mkFive(intToStr(2));
+    let c = mkCycLoop(5);
+    let r = match (a, b) {
+        (F2((s1, _, _, _), _, _), V2((s2, _, _, _, _), _, _)) -> strLen(s1) + strLen(s2) + c,
+        _ -> 0,
+    };
+    printLn(intToStr(r))
+}
+EOF
+
+"$ABS_SIDRA_BIN" --no-project --no-cache -O2 -e -o "$TMP_DIR/p87_nested_budget.ll" "$TMP_DIR/p87_nested_budget.sdr"
+verify_rc_ir "$TMP_DIR/p87_nested_budget.ll"
+link_ir -O2 "$TMP_DIR/p87_nested_budget.ll" "$TMP_DIR/p87_nested_budget$EXE_EXT"
+assert_eq "p87_nested_budget_run" "7" "$("$TMP_DIR/p87_nested_budget$EXE_EXT")"
+"$PYTHON" - "$TMP_DIR/p87_nested_budget.ll" << 'PYEOF'
+import re, sys
+
+ir = open(sys.argv[1], encoding="utf-8").read()
+m_tbl = re.search(r'@__sdr_rc_desc_table = [^\[]+\[(.*?)\], align 8', ir, re.S)
+assert m_tbl, "missing @__sdr_rc_desc_table"
+entries = re.findall(r'\{ ptr (@[^,]+), ptr (@[^,]+), i32 0, i32 (\d+) \}', m_tbl.group(1))
+
+def desc_drop_fn(fn_name):
+    m_fn = re.search(rf'^define [^\n]*@"?[^"\s(]*{fn_name}[^"\s(]*"?\(.*?^\}}', ir, re.M | re.S)
+    assert m_fn, f"missing {fn_name}"
+    m_hdr = re.search(r'call ptr @(?:__sdr_rc_alloc_fast|rc_alloc_small)\([^)]*i64 (\d+)\)', m_fn.group(0))
+    assert m_hdr, f"missing alloc in {fn_name}"
+    did = (int(m_hdr.group(1)) >> 44) & 0xFFFFF
+    return entries[did - 16][0]
+
+def fn_body(sym):
+    qsym = re.escape(sym)
+    m = re.search(rf'define [^\n]*{qsym}\([^)]*\)[^{{]*\{{(.*?)\n\}}', ir, re.S)
+    assert m, f"missing definition of {sym}"
+    return m.group(1)
+
+drop4 = fn_body(desc_drop_fn("mkFour"))
+drop5 = fn_body(desc_drop_fn("mkFive"))
+inl4 = len(re.findall(r'__sdr_rc_drop_child_fast_[a-z0-9_]*_inl\(', drop4))
+inl5 = len(re.findall(r'__sdr_rc_drop_child_fast_[a-z0-9_]*_inl\(', drop5))
+assert inl4 == 4, f"expected 4 inline child-drops for FourTup, got {inl4}:\n{drop4}"
+assert inl5 == 0, f"expected 0 inline child-drops (outlined) for FiveTup, got {inl5}:\n{drop5}"
+
+m_cyc = re.search(r'^define [^\n]*@"?[^"\s(]*mkCycLoop[^"\s(]*"?\(.*?^\}', ir, re.M | re.S)
+assert m_cyc, "missing mkCycLoop"
+cyc_allocs = re.findall(r'call ptr @__sdr_rc_alloc_fast\([^)]*, i64 (\d+)\)([^\n]*)', m_cyc.group(0))
+cyc_flagged = [(int(h), attr.strip()) for h, attr in cyc_allocs if (int(h) >> 41) & 1]
+assert cyc_flagged, f"expected cyclic alloc in mkCycLoop:\n{m_cyc.group(0)}"
+for hdr, attr in cyc_flagged:
+    assert "noinline" in attr or "#1" in attr, f"cyclic loop alloc must outline via noinline, got hdr={hdr} attr={attr!r}"
+
+print(f"PASS [p87_nested_budget_and_cycle_alloc]: FourTup inl={inl4}, FiveTup inl={inl5}, cyclic loop alloc outlined ({len(cyc_flagged)} sites)")
+PYEOF
+PASS=$((PASS + 1))
 
 echo "All $PASS Wave R4 Perceus RC Reuse / FBIP / TRMC checks passed!"

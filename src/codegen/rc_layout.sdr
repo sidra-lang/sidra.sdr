@@ -141,6 +141,146 @@ pub verified def rcPageOffSlotSize(): Int
     ensures r -> r == 58 && (r & 1) == 0 && r == rcPageOffUsedCount() + 2
 = rcPageOffUsedCount() + 2
 
+// ============================================================================
+// Wave P4 Verified Codegen Emission & Layout Kernels (Single Source of Truth)
+// ============================================================================
+
+/// Default per-function inline RC call-site budget inside loops.
+/// Tight hot loops stay fully inlined; large multi-branch functions outline
+/// remaining sites to bound CFG size, binary `__text`, and LLVM `-O2` compile time.
+pub def rcDefaultLoopInlineBudget(): Int = 6
+
+/// Typed inline/outline decision for RC call sites and descriptor child drops.
+pub data RcCallInlinePolicy {
+    RcCallInline,
+    RcCallOutline,
+} : Eq
+
+/// Typed field-store placement for `TmRcReuse` ADT construction.
+pub data ReuseFieldStoreSite {
+    RfsMissOnly,
+    RfsMergedTail,
+} : Eq
+
+/// Exact aligned byte offset for a struct/payload field starting at `curOff`.
+pub verified def rcStructFieldByteOffset(curOff: Int, fieldAlign: Int): Int
+    requires curOff >= 0 && curOff <= 1073741824
+    requires fieldAlign == 1 || fieldAlign == 2 || fieldAlign == 4 || fieldAlign == 8 || fieldAlign == 16 || fieldAlign == 32 || fieldAlign == 64
+    ensures r -> r >= curOff
+        && (r - curOff) < fieldAlign
+        && (r & (fieldAlign - 1)) == 0
+= (curOff + fieldAlign - 1) & (0 - fieldAlign)
+
+/// Next struct cursor immediately after placing a field of `(fieldSize, fieldAlign)` at `curOff`.
+pub verified def rcStructNextCursor(curOff: Int, fieldSize: Int, fieldAlign: Int): Int
+    requires curOff >= 0 && curOff <= 1073741824
+    requires fieldSize >= 0 && fieldSize <= 1073741824
+    requires fieldAlign == 1 || fieldAlign == 2 || fieldAlign == 4 || fieldAlign == 8 || fieldAlign == 16 || fieldAlign == 32 || fieldAlign == 64
+    ensures r -> r >= curOff + fieldSize
+        && (r - fieldSize) == rcStructFieldByteOffset(curOff, fieldAlign)
+        && (r - (curOff + fieldSize)) < fieldAlign
+= rcStructFieldByteOffset(curOff, fieldAlign) + fieldSize
+
+/// Maximal arity (`1..4`) for batching `rem >= 1` consecutive identical RC pointer operations.
+pub verified def rcBatchChunkSize(rem: Int): Int
+    requires rem >= 1
+    ensures r -> r >= 1 && r <= 4 && r <= rem
+        && ((rem >= 4) ==> (r == 4))
+        && ((rem < 4) ==> (r == rem))
+        && (rem - r) < rem && (rem - r) >= 0
+= if (rem >= 4) 4 else rem
+
+/// Placement of a `TmRcReuse` field store:
+/// - `RfsMissOnly`: write ONLY in `reuse.miss` (field is unchanged on `reuse.hit`);
+/// - `RfsMergedTail`: write ONCE in the merged `reuse.done` tail after `phi [claimed, fresh]`.
+pub verified def rcReuseFieldStoreSite(
+    sameTag: Bool,
+    isTrmcHole: Bool,
+    isSkipped: Bool
+): ReuseFieldStoreSite
+    ensures r -> (isTrmcHole ==> (r == RfsMergedTail))
+        && (!sameTag ==> (r == RfsMergedTail))
+        && (!isSkipped ==> (r == RfsMergedTail))
+        && ((sameTag && !isTrmcHole && isSkipped) ==> (r == RfsMissOnly))
+= if (sameTag && !isTrmcHole && isSkipped) RfsMissOnly else RfsMergedTail
+
+/// Stateful per-function loop-RC inline budget step:
+/// returns `(policy, nextUsed)` preserving `usedInFn <= budget ==> nextUsed <= budget`,
+/// never inlining outside loops (`loopDepth == 0`) or on cycle-capable paths (`mayCycle`).
+pub verified def rcLoopSiteStep(
+    loopDepth: Int,
+    mayCycle: Bool,
+    usedInFn: Int,
+    budget: Int
+): (RcCallInlinePolicy, Int)
+    requires loopDepth >= 0 && usedInFn >= 0 && budget >= 0 && usedInFn <= 1000000 && budget <= 1000000
+    ensures res -> match res {
+        (pol, nextUsed) ->
+            ((loopDepth == 0 || mayCycle || usedInFn >= budget) ==> (pol == RcCallOutline && nextUsed == usedInFn))
+            && ((loopDepth > 0 && !mayCycle && usedInFn < budget) ==> (pol == RcCallInline && nextUsed == usedInFn + 1))
+            && ((usedInFn <= budget) ==> (nextUsed <= budget))
+            && nextUsed >= usedInFn
+    }
+= if (loopDepth > 0 && !mayCycle && usedInFn < budget) (RcCallInline, usedInFn + 1)
+  else (RcCallOutline, usedInFn)
+
+/// Descriptor child-drop policy:
+/// inlines the compact acyclic child-drop fast path ONLY for small descriptors
+/// (`1..4` RC child drops) with acyclic child fields; larger or cyclic descriptors
+/// share a single `noinline` helper to keep `drop_desc` code size bounded.
+pub verified def rcDropDescChildPolicy(
+    rcFieldCount: Int,
+    childMayCycle: Bool
+): RcCallInlinePolicy
+    requires rcFieldCount >= 0
+    ensures r -> (childMayCycle ==> (r == RcCallOutline))
+        && ((rcFieldCount == 0 || rcFieldCount > 4) ==> (r == RcCallOutline))
+        && ((rcFieldCount >= 1 && rcFieldCount <= 4 && !childMayCycle) ==> r == RcCallInline)
+= if (rcFieldCount >= 1 && rcFieldCount <= 4 && !childMayCycle) RcCallInline else RcCallOutline
+
+/// Eligibility for deterministic `linkonce_odr hidden` cross-CGU flat descriptor symbol names.
+pub verified def rcDescCanUseFlatSharedName(nOffsets: Int, maxOff: Int): Bool
+    requires nOffsets >= 0
+    ensures r -> ((nOffsets < 1 || nOffsets > 16) ==> !r)
+        && ((maxOff < 0 || maxOff > 4096) ==> !r)
+        && ((nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096) ==> r)
+= nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096
+
+/// Bounded linear step budget for recursive flat-pointer offset extraction
+/// (prevents exponential expansion on deep diamond tuple/struct DAGs).
+pub verified def rcFlatWalkStepBudget(remBudget: Int): (Bool, Int)
+    requires remBudget >= 0
+    ensures res -> match res {
+        (ok, nextRem) ->
+            ((remBudget == 0) ==> (!ok && nextRem == 0))
+            && ((remBudget > 0) ==> (ok && nextRem == remBudget - 1 && nextRem < remBudget && nextRem >= 0))
+    }
+= if (remBudget > 0) (true, remBudget - 1) else (false, 0)
+
+/// Outcome of checking whether an existing descriptor table entry can be reused.
+pub data RcDescEntryReuseDecision {
+    RderReuseExisting,
+    RderAllocateNew,
+} : Eq
+
+/// Decides whether an existing descriptor table entry `(existingDropSym, existingVisitSym, existingBytes)`
+/// can be reused for a new descriptor registration `(candDropSym, candVisitSym, candBytes)`.
+/// Function-body sharing (`drop`/`visit`) is independent of table-entry reuse: a descriptor
+/// table slot may be shared ONLY when both function symbols AND `fixedBytes` match exactly.
+pub verified def rcDescEntryCanReuse(
+    existingDropSym: String,
+    candDropSym: String,
+    existingVisitSym: String,
+    candVisitSym: String,
+    existingBytes: Int,
+    candBytes: Int
+): RcDescEntryReuseDecision
+    requires existingBytes >= 0 && candBytes >= 0
+    ensures r -> ((r == RderReuseExisting) <==> (existingDropSym == candDropSym && existingVisitSym == candVisitSym && existingBytes == candBytes))
+        && ((existingDropSym != candDropSym || existingVisitSym != candVisitSym || existingBytes != candBytes) ==> (r == RderAllocateNew))
+= if (existingDropSym == candDropSym && existingVisitSym == candVisitSym && existingBytes == candBytes) RderReuseExisting
+  else RderAllocateNew
+
 pub data RcDescEntry {
     rdeIndex: Int,
     rdeStaticId: Int,
