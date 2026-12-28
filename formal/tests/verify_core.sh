@@ -2117,15 +2117,18 @@ import sys
 
 core = Path(sys.argv[1]).read_text()
 assert "(array-layout " in core
-assert "pointer-array 8 (slots 0)" in core, "expected 8B null-niche stride for MutArray (Option String)"
-assert "pointer-array 16 (slots 8)" in core, "expected 16B tagged stride for MutArray (Option (Option String))"
+assert core.count("pointer-array 8 (slots 0)") >= 2, (
+    f"expected 8B null-niche stride for both MutArray (Option String) and nested MutArray (Option (Option String)), got:\n{core}"
+)
 assert "noscan-array 1 (slots)" in core, "expected 1B noscan-array for MutArray Color6"
 assert '(adt-masks "Color6"' in core and "(vmask 5 unboxed)" in core, "expected Color6 unboxed"
-m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 41\)\)\)', core)
-assert m_holder is not None, f"expected nullable boxed Holder with tagless-mask 41 (words 0,3,5), got:\n{core}"
+assert "pointer-array 40 (slots 0 24 32)" in core, f"expected unboxed 40B Holder array layout (slots 0 24 32), got:\n{core}"
+assert '(adt-masks "Holder"' in core and "(vmask 0 unboxed)" in core and "(vmask 1 unboxed)" in core, (
+    f"expected Holder unboxed via UaFieldNiche, got:\n{core}"
+)
 m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(tagless-mask 4\)\)\s+\(vmask 1 null\)\)', core)
 assert m_frame is not None, f"expected nullable boxed Frame with tagless-mask 4 (word 2 after 16B Option Int), got:\n{core}"
-# Negative check: forging 16B stride on null-niched Option String must be rejected by Lean sidra-check
+# Negative check: forging 16B stride on null-niched Option String / Option (Option String) must be rejected by Lean sidra-check
 forged = core.replace("pointer-array 8 (slots 0)", "pointer-array 16 (slots 8)", 1)
 assert forged != core
 Path(sys.argv[2]).write_text(forged)
@@ -2134,7 +2137,7 @@ if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.sdrcore" > "$TMP_DIR/opt_gc_niche_b
     echo "FAIL [opt_gc_niche_and_enum_neg]: Lean sidra-check accepted forged 16B layout for Option String" >&2
     exit 1
 fi
-echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, nullable boxed Holder (tagless-mask 41), and Frame (tagless-mask 4) (plus fail-closed negative check)"
+echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche (single & nested Option), 1B Color6 enum, unboxed 40B Holder (slots 0 24 32), and Frame (tagless-mask 4) (plus fail-closed negative check)"
 
 # Live Lean 4 cross-check for pointer-broken recursive small struct unboxing (<= 16B) & inline-cycle rejection
 cat > "$TMP_DIR/opt_ptr_broken_rec_unbox.sdr" << 'EOF'

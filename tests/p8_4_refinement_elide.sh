@@ -760,4 +760,84 @@ OUT_SE_EVAL="$("$ABS_SIDRA_BIN" eval --no-project - < "$TMP_DIR/p84_static_elim_
 assert_eq "p84_static_elim_v2_o2" "68:136:136:136:10:32:3:16" "$OUT_SE_O2"
 assert_eq "p84_static_elim_v2_eval" "68:136:136:136:10:32:3:16" "$OUT_SE_EVAL"
 
+# R1 P1-1 & P1-2 soundness regressions:
+# - P1-1: symbolic window `i < x - base` (direct and `let d = x - base`) MUST keep `arr.oob_trap`
+#   when `x` is not proven non-negative (preventing `Int.min - 1` wraparound), while eliding it
+#   when `0 <= x <= arrayLen(a)`.
+# - P1-2: `strSlice` MUST invalidate dependent facts on arg0/arg1 cell writes, while preserving
+#   bounds elision across disjoint cell writes.
+cat > "$TMP_DIR/p84_r1_soundness.sdr" << 'EOF'
+use std.str.intToStr
+
+pub def windowNegUnsafe(a: MutArray Int, x: Int, base: Int, i: Int): Int =
+    if (0 <= base && base <= arrayLen(a) && x <= arrayLen(a) && 0 <= i && i < x - base)
+        arrayGet(a, base + i)
+    else 0
+
+pub def windowLetNegUnsafe(a: MutArray Int, x: Int, base: Int, i: Int): Int = {
+    let d = x - base;
+    if (0 <= base && base <= arrayLen(a) && x <= arrayLen(a) && 0 <= i && i < d)
+        arrayGet(a, base + i)
+    else 0
+}
+
+pub def windowNonNegSafe(a: MutArray Int, x: Int, base: Int, i: Int): Int =
+    if (0 <= base && base <= arrayLen(a) && 0 <= x && x <= arrayLen(a) && 0 <= i && i < x - base)
+        arrayGet(a, base + i)
+    else 0
+
+pub def sliceArg0Write(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    if (@i >= 0 && @i <= 2) strSlice({ i <- n; s }, @i, 2) else ""
+}
+
+pub def sliceArg1Write(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    if (@i <= strLen(s)) strSlice(s, { i <- n; 0 }, @i) else ""
+}
+
+pub def sliceDisjointWrite(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    let other = cell 0;
+    if (@i >= 0 && @i <= strLen(s)) strSlice(s, { other <- n; 0 }, @i) else ""
+}
+
+def main(): Void = {
+    let a = arrayNew(4, 7);
+    printLn(
+        intToStr(windowNegUnsafe(a, 3, 1, 1)) + ":"
+        + intToStr(windowLetNegUnsafe(a, 3, 1, 1)) + ":"
+        + intToStr(windowNonNegSafe(a, 3, 1, 1)) + ":"
+        + sliceArg0Write("abcd", 1, 0) + ":"
+        + sliceArg1Write("abcd", 2, 1) + ":"
+        + sliceDisjointWrite("abcd", 9, 2)
+    )
+}
+EOF
+"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_r1_soundness.ll" "$TMP_DIR/p84_r1_soundness.sdr"
+verify_ir "$TMP_DIR/p84_r1_soundness.ll"
+"$PYTHON" - "$TMP_DIR/p84_r1_soundness.ll" << 'PYEOF'
+import re, sys
+txt = open(sys.argv[1]).read()
+funcs = {}
+for block in txt.split("\ndefine ")[1:]:
+    hdr, body = block.split("\n", 1)
+    nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
+    funcs[nm] = body.split("\n}", 1)[0]
+
+assert "arr.oob_trap" in funcs["windowNegUnsafe"], f"P1-1: windowNegUnsafe must retain arr.oob_trap:\n{funcs['windowNegUnsafe']}"
+assert "arr.oob_trap" in funcs["windowLetNegUnsafe"], f"P1-1: windowLetNegUnsafe must retain arr.oob_trap:\n{funcs['windowLetNegUnsafe']}"
+assert "arr.oob_trap" not in funcs["windowNonNegSafe"], f"P1-1: windowNonNegSafe should elide arr.oob_trap:\n{funcs['windowNonNegSafe']}"
+assert "sl.oob" in funcs["sliceArg0Write"] and "icmp slt i64" in funcs["sliceArg0Write"], f"P1-2: sliceArg0Write must retain bounds checks:\n{funcs['sliceArg0Write']}"
+assert "sl.oob" in funcs["sliceArg1Write"] and "icmp sgt i64" in funcs["sliceArg1Write"], f"P1-2: sliceArg1Write must retain end > len check:\n{funcs['sliceArg1Write']}"
+assert "icmp sgt i64" not in funcs["sliceDisjointWrite"], f"P1-2: sliceDisjointWrite should elide end > len across disjoint cell write:\n{funcs['sliceDisjointWrite']}"
+PYEOF
+link_ir -O2 "$TMP_DIR/p84_r1_soundness.ll" "$TMP_DIR/p84_r1_soundness$EXE_EXT"
+OUT_R1_O2="$("$TMP_DIR/p84_r1_soundness$EXE_EXT")"
+OUT_R1_EVAL="$("$ABS_SIDRA_BIN" eval --no-project - < "$TMP_DIR/p84_r1_soundness.sdr")"
+assert_eq "p84_r1_soundness_o2" "7:7:7:b:ab:ab" "$OUT_R1_O2"
+assert_eq "p84_r1_soundness_eval" "7:7:7:b:ab:ab" "$OUT_R1_EVAL"
+
 echo "All $PASS P8.4 refinement & contract propagation tests passed!"

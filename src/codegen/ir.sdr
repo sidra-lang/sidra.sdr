@@ -65,6 +65,8 @@ use core.layout.{
     isAdtSidraTypeIn, isNoscanElemTypeIn, unwrapTransparentTypeIn, isZstTypeIn,
     unboxedAdtSpecIn, unboxedAdtFieldsIn, nullableBoxedAdtSpecIn,
     findNullNicheSentinel, fieldNicheStructElemsIn,
+    scalarNicheDefaultByte, unboxedNullaryVariantIsAllZeroBits,
+    BoxedDefaultKind, BdkZeroNull, BdkNullaryTag0Const, BdkStaticBoxTag0, boxedAdtDefaultDecision,
     typeSizeAndAlignIn, structSizeAndAlignIn,
     taggedUnionWordCount, taggedUnionStorageBytes, taggedUnionPayloadOffset,
     checkCoreProgramLayoutsCollectErrors, validateFreestandingCoreProgramLayouts
@@ -513,21 +515,56 @@ def boxedAdtTag0Fields(lc: CodegenLayoutCtx, ty: Type): Option (List Type) =
                 None -> None,
                 Some(ainfo) -> match findMap(ainfo.variants, (v: VariantInfo) -> if (v.tag == 0) Some(v.fieldTypes) else None) {
                     None -> None,
-                    Some(Nil) -> match nullableBoxedAdtSpec(lc, ty) {
-                        Some(nb) if (nb.nbNullTag == 0) -> None,
-                        _ -> Some(Nil),
+                    Some(fts) -> {
+                        let (isNb, nbNullTag) = match nullableBoxedAdtSpec(lc, ty) {
+                            Some(nb) -> (true, nb.nbNullTag),
+                            None -> (false, -1),
+                        };
+                        let tag0HasFields = match fts { Nil -> false, _ -> true };
+                        let isRec = isRecursiveAdt(lc.clcEscape, adtName);
+                        match boxedAdtDefaultDecision(isNb, nbNullTag, tag0HasFields, isRec) {
+                            BdkZeroNull -> None,
+                            BdkNullaryTag0Const -> Some(Nil),
+                            BdkStaticBoxTag0 -> {
+                                let instFts = effectiveAdtFieldTypes(lc, ty, substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty))));
+                                if (any(instFts, typeHasTyVar)) None
+                                else Some(instFts)
+                            },
+                        }
                     },
-                    Some(fts) ->
-                        if (isRecursiveAdt(lc.clcEscape, adtName)) None
-                        else {
-                            let instFts = effectiveAdtFieldTypes(lc, ty, substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty))));
-                            if (any(instFts, typeHasTyVar)) None
-                            else Some(instFts)
-                        },
                 },
             }
         },
     }
+
+// Single source of truth for the 1-byte default value of `UaScalarNiche` (and recursively
+// through `UaTransparent` / `UaEnum` / `Bool` / `UaZst`), shared by `typeHasNonZeroDefault`,
+// `llvmZeroValForType`, and `collectZeroOverlapType`.
+def evalDefaultScalarByte(lc: CodegenLayoutCtx, ty: Type): Int = match unboxedAdtSpec(lc, ty) {
+    None -> 0,
+    Some(spec) -> match spec.uaKind {
+        UaZst -> 0,
+        UaEnum -> 0,
+        UaTransparent -> match spec.uaFlatFields {
+            Cons(innerTy, Nil) -> evalDefaultScalarByte(lc, innerTy),
+            _ -> 0,
+        },
+        UaScalarNiche -> match findNullNicheSentinel(spec, 0) {
+            Some(s) -> scalarNicheDefaultByte(true, s, 0, spec.uaNicheBase),
+            None -> {
+                let innerDef = match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
+                    Some(sv) -> match sv.uvFieldTys {
+                        Cons(innerTy, Nil) -> evalDefaultScalarByte(lc, innerTy),
+                        _ -> 0,
+                    },
+                    None -> 0,
+                };
+                scalarNicheDefaultByte(false, 0, innerDef, spec.uaNicheBase)
+            },
+        },
+        _ -> 0,
+    },
+}
 
 pub def typeHasNonZeroDefault(lc: CodegenLayoutCtx, ty: Type): Bool = match ty {
     TyTuple(es) -> any(es, et -> typeHasNonZeroDefault(lc, et)),
@@ -536,16 +573,7 @@ pub def typeHasNonZeroDefault(lc: CodegenLayoutCtx, ty: Type): Bool = match ty {
         Some(spec) -> match spec.uaKind {
             UaZst -> false,
             UaEnum -> false,
-            UaScalarNiche -> match findNullNicheSentinel(spec, 0) {
-                Some(s) -> s != 0,
-                None -> match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
-                    Some(sv) -> match sv.uvFieldTys {
-                        Cons(innerTy, Nil) -> typeHasNonZeroDefault(lc, innerTy),
-                        _ -> false,
-                    },
-                    None -> false,
-                },
-            },
+            UaScalarNiche -> evalDefaultScalarByte(lc, ty) != 0,
             UaNullNiche -> match findNullNicheSentinel(spec, 0) {
                 Some(s) -> s != 0,
                 None -> match spec.uaFlatFields {
@@ -649,13 +677,8 @@ def collectZeroOverlapType(
             Some(subSpec) -> match subSpec.uaKind {
                 UaZst -> packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, 0),
                 UaEnum -> { let w = enumStorageBytesForSpec(subSpec); packOverlapConstBits(scalarWords, unitBytes, scalarOff, w, w, 0) },
-                UaScalarNiche -> {
-                    let bits = match findNullNicheSentinel(subSpec, 0) {
-                        Some(s) -> s,
-                        None -> 0,
-                    };
-                    packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, bits)
-                },
+                UaScalarNiche ->
+                    packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, evalDefaultScalarByte(lc, ty)),
                 UaTransparent -> match subSpec.uaFlatFields {
                     Cons(inner, Nil) -> collectZeroOverlapType(mctx, inner, ptrVals, scalarWords, unitBytes, scalarOff),
                     _ -> (),
@@ -868,16 +891,7 @@ pub def llvmZeroValForType(mctx: ModEmitCtx, ty: Type): String = {
             Some(spec) -> match spec.uaKind {
                 UaZst -> "0",
                 UaEnum -> "0",
-                UaScalarNiche -> match findNullNicheSentinel(spec, 0) {
-                    Some(s) -> intToStr(s),
-                    None -> match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
-                        Some(sv) -> match sv.uvFieldTys {
-                            Cons(innerTy, Nil) -> llvmZeroValForType(mctx, innerTy),
-                            _ -> "0",
-                        },
-                        None -> "0",
-                    },
-                },
+                UaScalarNiche -> intToStr(evalDefaultScalarByte(lc, ty)),
                 UaNullNiche -> match findNullNicheSentinel(spec, 0) {
                     Some(s) -> nullNicheSentinelLit(mctx.mcPtrSize, s),
                     None -> match spec.uaFlatFields {
@@ -2670,13 +2684,31 @@ pub def isAllZeroBitsTerm(lc: CodegenLayoutCtx, tm: TaggedTerm): Bool = match tm
     TmLit(LitFloat32(f)) -> f32ToBits32(f) == 0,
     TmLit(LitUnit) -> true,
     TmMakeData(_, tag, Nil, _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
-        Some(spec) -> if (spec.uaNullNiche) (tag == spec.uaNullTag && spec.uaNullSentinel == 0) else tag == 0,
+        Some(spec) -> {
+            let (hasSent, sentVal) = match findNullNicheSentinel(spec, tag) {
+                Some(s) -> (true, s),
+                None -> (false, 0),
+            };
+            unboxedNullaryVariantIsAllZeroBits(spec.uaKind, tag, hasSent, sentVal)
+        },
         None -> false,
     },
-    TmMakeData(_, _, Cons(arg, Nil), _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
+    TmMakeData(_, tag, Cons(arg, Nil), _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
         Some(spec) -> match spec.uaKind {
             UaTransparent -> isAllZeroBitsTerm(lc, arg),
-            _ -> false,
+            UaScalarNiche ->
+                if (tag == spec.uaSomeTag) isAllZeroBitsTerm(lc, arg)
+                else false,
+            UaZst -> match arg.tnode { TmLit(LitUnit) -> true, _ -> false },
+            UaNullNiche -> match findNullNicheSentinel(spec, tag) {
+                Some(0) -> match arg.tnode { TmLit(LitUnit) -> true, _ -> false },
+                _ -> false,
+            },
+            UaFieldNiche -> false,
+            UaEnum -> false,
+            UaStruct -> false,
+            UaTaggedFlat -> false,
+            UaTaggedOverlap -> false,
         },
         None -> false,
     },

@@ -1406,12 +1406,80 @@ assert "{ i64, ptr }" in fn_sig("mkMaybePairRev") and "{ i8," not in fn_sig("mkM
 PY
 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_niche_v2_bin" "$TMP_DIR/tu_niche_v2.sdr"
 test "$("$TMP_DIR/tu_niche_v2_bin" | tr -d '\r')" = "NICHE_V2_OK"
+"$SIDRA_BIN" build --no-project --no-cache -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_niche_v2_o0_bin" "$TMP_DIR/tu_niche_v2.sdr"
+test "$("$TMP_DIR/tu_niche_v2_o0_bin" | tr -d '\r')" = "NICHE_V2_OK"
 test "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/tu_niche_v2.sdr" | tr -d '\r')" = "NICHE_V2_OK"
 if [ -x "formal/.lake/build/bin/sidra-check" ]; then
     "$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/tu_niche_v2.sdrcore" -e -o "$TMP_DIR/tu_niche_v2_tv.ll" "$TMP_DIR/tu_niche_v2.sdr"
     formal/.lake/build/bin/sidra-check "$TMP_DIR/tu_niche_v2.sdrcore" >/dev/null
     echo "PASS [tu_niche_v2_lean_sidra_check]"
 fi
+
+# R1 P1-3 / P1-4 / P1-5 regressions (-O0 / -O2 / eval parity):
+# - P1-3: arrayNew(n, None) for Option Bool / Option Dir3 must NOT use rc_alloc_zeroed (None != 0)
+# - P1-4: nested scalar niche inside UaTaggedOverlap (`Mix { First(Inner), Second(Int) }`) via arrayNewZeroed
+# - P1-5: nullable boxed ZST tag-0 variant (`Big { No(Void), Yes(7xInt) }`, transparent ZST & swapped order)
+cat > "$TMP_DIR/tu_niche_r1_zero_boxed.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+
+pub data UnitZ { UnitZ }
+pub data Dir3 { North, South, East }
+pub data InnerScalar { IsVal(Option Bool), IsEmpty }
+pub data WrapOptBool { WrapOptBool(Option Bool) }
+pub data MixNested { MnFirst(InnerScalar), MnSecond(Int) }
+pub data MixWrap { MwFirst(WrapOptBool), MwSecond(Int) }
+pub data BigVoid { BvNo(Void), BvYes(Int, Int, Int, Int, Int, Int, Int) }
+pub data BigZst { BzNo(UnitZ), BzYes(Int, Int, Int, Int, Int, Int, Int) }
+pub data BigSwap { BsYes(Int, Int, Int, Int, Int, Int, Int), BsNo(Void) }
+
+pub def checkP13(n: Int): String = {
+    let aNone: MutArray (Option Bool) = arrayNew(n, None);
+    let aFalse: MutArray (Option Bool) = arrayNew(n, Some(false));
+    let aTrue: MutArray (Option Bool) = arrayNew(n, Some(true));
+    let aDir: MutArray (Option Dir3) = arrayNew(n, None);
+    let s1 = match arrayGet(aNone, 0) { None -> "N", Some(false) -> "F", Some(true) -> "T" };
+    let s2 = match arrayGet(aFalse, 0) { None -> "N", Some(false) -> "F", Some(true) -> "T" };
+    let s3 = match arrayGet(aTrue, 0) { None -> "N", Some(false) -> "F", Some(true) -> "T" };
+    let s4 = match arrayGet(aDir, 0) { None -> "N", Some(_) -> "D" };
+    s1 + s2 + s3 + s4
+}
+
+pub def checkP14(n: Int): String = {
+    let aMix: MutArray MixNested = arrayNewZeroed(n);
+    let aWrap: MutArray MixWrap = arrayNewZeroed(n);
+    let s1 = match arrayGet(aMix, 0) {
+        MnFirst(IsVal(None)) -> "N",
+        MnFirst(IsVal(Some(false))) -> "F",
+        _ -> "?",
+    };
+    let s2 = match arrayGet(aWrap, 0) {
+        MwFirst(WrapOptBool(None)) -> "N",
+        MwFirst(WrapOptBool(Some(false))) -> "F",
+        _ -> "?",
+    };
+    s1 + s2
+}
+
+pub def checkP15(n: Int): String = {
+    let aBv: MutArray BigVoid = arrayNewZeroed(n);
+    let aBz: MutArray BigZst = arrayNewZeroed(n);
+    let aBs: MutArray BigSwap = arrayNewZeroed(n);
+    let r1 = match BvNo(()) { BvNo(_) -> "N", BvYes(_,_,_,_,_,_,_) -> "Y" };
+    let r2 = match arrayGet(aBv, 0) { BvNo(_) -> "N", BvYes(_,_,_,_,_,_,_) -> "Y" };
+    let r3 = match BzNo(UnitZ) { BzNo(_) -> "N", BzYes(_,_,_,_,_,_,_) -> "Y" };
+    let r4 = match arrayGet(aBz, 0) { BzNo(_) -> "N", BzYes(_,_,_,_,_,_,_) -> "Y" };
+    let r5 = match BsNo(()) { BsNo(_) -> "N", BsYes(_,_,_,_,_,_,_) -> "Y" };
+    let r6 = match arrayGet(aBs, 0) { BsNo(_) -> "N", BsYes(a,_,_,_,_,_,g) -> if (a == 0 && g == 0) "Y" else "E" };
+    r1 + r2 + r3 + r4 + r5 + r6
+}
+
+def main(): Void = printLn(checkP13(3) + "|" + checkP14(3) + "|" + checkP15(2))
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O0 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_r1_o0" "$TMP_DIR/tu_niche_r1_zero_boxed.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_r1_o2" "$TMP_DIR/tu_niche_r1_zero_boxed.sdr"
+test "$("$TMP_DIR/tu_r1_o0" | tr -d '\r')" = "NFTN|NN|NNNNNY"
+test "$("$TMP_DIR/tu_r1_o2" | tr -d '\r')" = "NFTN|NN|NNNNNY"
+test "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/tu_niche_r1_zero_boxed.sdr" | tr -d '\r')" = "NFTN|NN|NNNNNY"
 echo "PASS [tu_niche_v2_ir_runtime_eval_parity]"
 
 echo "All tagged-union + newtype/ZST/enum/tagless-ADT tests passed!"

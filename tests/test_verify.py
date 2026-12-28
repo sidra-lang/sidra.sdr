@@ -1187,6 +1187,7 @@ def _submit_d1_tasks(
             sidra, "verify", "--json", "--solver", z3_bin,
             "--src-root", str(repo_root),
             "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe", "--fn", "relSubDivBoundsSound",
+            "--fn", "windowSymbolicSafeSound", "--fn", "grid2dSymbolicSafeSound", "--fn", "reverseSymbolicSafeSound",
             str(w2a_thms),
         ])
         assert r_thms.returncode == 0, f"D1 wave2a_arith_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
@@ -1946,6 +1947,48 @@ def _submit_d1_tasks(
             "    if (elemBytes <= 0) cap else cap / elemBytes",
             "    cap",
             ["--fn", "arrayLenMaxForElemBytes"],
+        ),
+        (
+            "interprocEffectIsNonMutating_allow_rank2",
+            repo_root / "src" / "core" / "facts" / "env.sdr",
+            "= rank == 0 || rank == 1 || rank == 3 || rank == 4",
+            "= rank != 99",
+            ["--fn", "interprocEffectIsNonMutating"],
+        ),
+        (
+            "strSliceCheckDecision_drop_a2Clean_on_endLeLen",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "    let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;",
+            "    let elideEndLeLen = sLenKnown && endLeLenPostA1;",
+            ["--fn", "strSliceCheckDecision"],
+        ),
+        (
+            "unboxedNullaryVariantIsAllZeroBits_allow_scalar_niche",
+            repo_root / "src" / "core" / "layout.sdr",
+            "    UaScalarNiche -> hasSentinel && sentinelVal == 0,",
+            "    UaScalarNiche -> tag == 0,",
+            ["--fn", "unboxedNullaryVariantIsAllZeroBits"],
+        ),
+        (
+            "scalarNicheDefaultByte_drop_inner_payload",
+            repo_root / "src" / "core" / "layout.sdr",
+            "= if (tag0IsNullary) sentinel0 else innerDefaultByte",
+            "= if (tag0IsNullary) sentinel0 else 0",
+            ["--fn", "scalarNicheDefaultByte"],
+        ),
+        (
+            "boxedAdtDefaultDecision_ignore_zst_nullable",
+            repo_root / "src" / "core" / "layout.sdr",
+            "= if (isNullableBoxed && nbNullTag == 0) BdkZeroNull",
+            "= if (isNullableBoxed && nbNullTag == 0 && !tag0HasFields) BdkZeroNull",
+            ["--fn", "boxedAdtDefaultDecision"],
+        ),
+        (
+            "windowSymbolicSafeSound_drop_xNonNeg",
+            repo_root / "verify" / "wave2a_arith_theorems.sdr",
+            "    requires !xNonNeg || x >= 0",
+            "    requires !xNonNeg || x <= len",
+            ["--fn", "windowSymbolicSafeSound"],
         ),
         (
             "resolveTestWorkers_cpu_to_one",
