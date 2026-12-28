@@ -7041,6 +7041,63 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
         zr = subprocess.run([sidra, "verify", "--all", "--no-project", "--no-cache", str(z3less)],
                             env=env_no_z3, text=True, capture_output=True)
         assert zr.returncode == 0, f"zero-obligation verify spawned z3:\n{zr.stdout}\n{zr.stderr}"
+        # Opaque type invariant referencing a recursive helper must be included in pre-verification closure.
+        op = Path(td) / "opaque_inv.sdr"
+        op.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "pub opaque data Answer { value: Int }\n"
+            "    invariant a -> a.value == down(0)\n"
+            "pub verified def makeAnswer(): Answer = Answer { value: 42 }\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "makeAnswer"], ["--all"]):
+            opr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op)])
+            assert opr.returncode == 0, f"opaque_inv {extra} failed:\n{opr.stdout}\n{opr.stderr}"
+            odata = json.loads(opr.stdout)
+            assert odata["failed"] == 0 and odata["unknown"] == 0 and odata["proved"] >= 2, odata
+        op_bad = Path(td) / "opaque_inv_bad.sdr"
+        op_bad.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "pub opaque data Answer { value: Int }\n"
+            "    invariant a -> a.value == down(0)\n"
+            "pub verified def makeAnswer(): Answer = Answer { value: 43 }\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "makeAnswer"]):
+            opbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op_bad)])
+            assert opbr.returncode != 0, f"expected bad opaque_inv {extra} to fail:\n{opbr.stdout}"
+        # Zero-obligation programs calling std.str recursive helpers (strTrim / strContains) must not spawn Z3.
+        log_file = Path(td) / "z3_calls.log"
+        wrapper = Path(td) / "z3_wrap.sh"
+        wrapper.write_text(
+            f'#!/bin/sh\necho "$@" >> "{log_file}"\nexec "{z3_bin}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        for fname, src in [
+            ("zero_trim.sdr", 'use std.str.strTrim\ndef main(): Void = printLn(strTrim("a"))\n'),
+            ("zero_contains.sdr", 'use std.str.strContains\ndef main(): Void = if (strContains("a", "x")) printLn("yes") else ()\n'),
+        ]:
+            zf = Path(td) / fname
+            zf.write_text(src, encoding="utf-8")
+            if log_file.exists():
+                log_file.unlink()
+            env_plain = dict(os.environ, PATH="/usr/bin:/bin")
+            env_plain.pop("SIDRA_SKIP_VERIFY", None)
+            for env_cfg, extra in [(env_plain, []), (env_no_z3, ["--all"])]:
+                zr2 = subprocess.run([sidra, "verify", *extra, "--no-project", "--no-cache", str(zf)],
+                                     env=env_cfg, text=True, capture_output=True)
+                assert zr2.returncode == 0, f"{fname} {extra} without z3 failed:\n{zr2.stdout}\n{zr2.stderr}"
+            zwr = run([sidra, "verify", "--all", "--solver", str(wrapper), "--no-project", "--no-cache", str(zf)])
+            assert zwr.returncode == 0, f"{fname} with wrapper failed:\n{zwr.stdout}\n{zwr.stderr}"
+            calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+            assert len(calls) == 0, f"{fname} spawned z3 {len(calls)} times:\n{calls}"
 
 
 def main() -> int:
