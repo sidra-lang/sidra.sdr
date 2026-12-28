@@ -539,6 +539,34 @@ fi
 grep -Fq "bad.sdr" "$TMP_DIR/trailing_space.out"
 echo "PASS [trailing_space_cwd]: preserved trailing space in cwd and selected the right suite"
 
+SUITE_CR="$(printf '%s/suite\r' "$TMP_DIR")"
+mkdir -p "$TMP_DIR/suite" "$SUITE_CR"
+cat > "$TMP_DIR/suite/ok.sdr" <<'EOF'
+// @mode: check
+def main(): Void = printLn("ok")
+EOF
+cat > "$SUITE_CR/bad.sdr" <<'EOF'
+// @mode: check
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+(cd "$SUITE_CR" && "$ABS_CT" --dir . --list) > "$TMP_DIR/cr_list_dot.out"
+if [ "$(cat "$TMP_DIR/cr_list_dot.out")" != "bad.sdr" ]; then
+    echo "FAIL [trailing_cr_list_dot]: expected 'bad.sdr', got '$(cat "$TMP_DIR/cr_list_dot.out")'" >&2
+    exit 1
+fi
+"$ABS_CT" --dir "$SUITE_CR" --list > "$TMP_DIR/cr_list_abs.out"
+if [ "$(cat "$TMP_DIR/cr_list_abs.out")" != "bad.sdr" ]; then
+    echo "FAIL [trailing_cr_list_abs]: expected 'bad.sdr', got '$(cat "$TMP_DIR/cr_list_abs.out")'" >&2
+    exit 1
+fi
+if (cd "$SUITE_CR" && "$ABS_CT" --dir . --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_cr.out" 2>&1); then
+    echo "FAIL [trailing_cr_cwd]: stripped trailing CR from cwd and ran sibling suite" >&2
+    cat "$TMP_DIR/trailing_cr.out" >&2
+    exit 1
+fi
+grep -Fq "bad.sdr" "$TMP_DIR/trailing_cr.out"
+echo "PASS [trailing_cr_cwd]: preserved trailing CR (0x0D) across --list and execution"
+
 mkdir -p "$TMP_DIR/proto_zero_ok"
 cat > "$TMP_DIR/proto_zero_ok/ok.sdr" <<'EOF'
 // @mode: verify-ok
