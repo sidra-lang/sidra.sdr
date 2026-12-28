@@ -97,7 +97,7 @@ else
   STAGE0_RUNTIME_DEP :=
 endif
 
-.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
+.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-compiletest test-sanitizers verify-core clean
 
 all: stage2
 
@@ -309,8 +309,21 @@ install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	@if [ -d "$(HOME)/.local/bin" ]; then ln -sf "$(PREFIX)/bin/sidra$(EXE_EXT)" "$(HOME)/.local/bin/sidra$(EXE_EXT)"; fi
 	@echo "Installed sidra toolchain to $(PREFIX)/bin/sidra$(EXE_EXT)"
 
+COMPILETEST_BIN     := $(BUILD_DIR)/compiletest$(EXE_EXT)
+COMPILETEST_SRCS    := tools/compiletest.sdr $(wildcard tools/compiletest/*.sdr)
+COMPILETEST_SIDRA   ?= $(BUILD_DIR)/sidra2$(EXE_EXT)
+COMPILETEST_RUNTIME ?= $(RUNTIME_LIB)
+
 test: check-docs $(BUILD_DIR)/sidra2$(EXE_EXT)
 	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) SIDRA_RUNTIME=$(RUNTIME_LIB) sh tests/run_tests.sh
+
+test-compiletest: $(if $(filter $(BUILD_DIR)/sidra2$(EXE_EXT),$(COMPILETEST_SIDRA)),$(BUILD_DIR)/sidra2$(EXE_EXT),) $(if $(filter $(RUNTIME_LIB),$(COMPILETEST_RUNTIME)),$(RUNTIME_LIB),) $(COMPILETEST_SRCS) verify/compiletest_header_protocol.sdr | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" check --no-project --src-root tools tools/compiletest.sdr
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --check-wired --no-project --src-root tools tools/compiletest.sdr
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --protocol --induction --no-project --src-root tools verify/compiletest_header_protocol.sdr
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" build --no-project --src-root tools -O2 --runtime "$(COMPILETEST_RUNTIME)" -o $(COMPILETEST_BIN) tools/compiletest.sdr
+	CC="$(CC)" SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" $(COMPILETEST_BIN) --dir tests/cases -v
+	CC="$(CC)" COMPILETEST_BIN="$(COMPILETEST_BIN)" SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
 
 test-sanitizers: $(BUILD_DIR)/sidra2$(EXE_EXT)
 	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) sh tests/run_sanitizers.sh

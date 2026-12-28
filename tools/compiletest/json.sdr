@@ -1,0 +1,366 @@
+/// Zero-dependency strict RFC 8259 JSON parser (`compiletest.json`).
+///
+/// Rejects leading zeroes in numbers, lone UTF-16 surrogates, duplicate object
+/// keys, trailing tokens, and excessive nesting. Uses verified surrogate and
+/// leading-zero kernels from `compiletest.kernel`.
+
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesToString}
+use std.list.listRev
+use std.str.{parseInt, parseFloat, isDigitByte}
+use compiletest.kernel.{jsonLeadingZeroValid, isHighSurrogate, isLowSurrogate, combineSurrogatePair}
+
+data JsonCursor {
+    jcSrc: String,
+    jcLen: Int,
+    jcPos: Cell Int,
+}
+
+def skipWs(c: JsonCursor): Void = {
+    while (@c.jcPos < c.jcLen) {
+        let b = strByteAt(c.jcSrc, @c.jcPos);
+        if (b == 32 || b == 9 || b == 10 || b == 13) c.jcPos <- @c.jcPos + 1
+        else break
+    }
+}
+
+def peekByte(c: JsonCursor): Int =
+    if (@c.jcPos < c.jcLen) strByteAt(c.jcSrc, @c.jcPos) else -1
+
+def hexVal(b: Int): Int =
+    if (b >= 48 && b <= 57) b - 48
+    else if (b >= 65 && b <= 70) b - 55
+    else if (b >= 97 && b <= 102) b - 87
+    else -1
+
+def parseHex4(c: JsonCursor): Option Int = {
+    if (@c.jcPos + 4 > c.jcLen) None
+    else {
+        let h0 = hexVal(strByteAt(c.jcSrc, @c.jcPos));
+        let h1 = hexVal(strByteAt(c.jcSrc, @c.jcPos + 1));
+        let h2 = hexVal(strByteAt(c.jcSrc, @c.jcPos + 2));
+        let h3 = hexVal(strByteAt(c.jcSrc, @c.jcPos + 3));
+        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) None
+        else {
+            c.jcPos <- @c.jcPos + 4;
+            Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+        }
+    }
+}
+
+def pushUtf8(buf: Bytes, cp: Int): Void = {
+    if (cp <= 0x7F) {
+        bytesPushByte(buf, cp)
+    } else if (cp <= 0x7FF) {
+        bytesPushByte(buf, 0xC0 | (cp >>> 6));
+        bytesPushByte(buf, 0x80 | (cp & 0x3F))
+    } else if (cp <= 0xFFFF) {
+        bytesPushByte(buf, 0xE0 | (cp >>> 12));
+        bytesPushByte(buf, 0x80 | ((cp >>> 6) & 0x3F));
+        bytesPushByte(buf, 0x80 | (cp & 0x3F))
+    } else {
+        bytesPushByte(buf, 0xF0 | (cp >>> 18));
+        bytesPushByte(buf, 0x80 | ((cp >>> 12) & 0x3F));
+        bytesPushByte(buf, 0x80 | ((cp >>> 6) & 0x3F));
+        bytesPushByte(buf, 0x80 | (cp & 0x3F))
+    }
+}
+
+def parseString(c: JsonCursor): Result String String = {
+    if (peekByte(c) != 34) Err("expected '\"'")
+    else {
+        c.jcPos <- @c.jcPos + 1;
+        let buf = bytesNew();
+        let errMsg = cell "";
+        let done = cell false;
+        while (@c.jcPos < c.jcLen && !@done && @errMsg == "") {
+            let b = strByteAt(c.jcSrc, @c.jcPos);
+            c.jcPos <- @c.jcPos + 1;
+            if (b == 34) {
+                done <- true
+            } else if (b == 92) {
+                if (@c.jcPos >= c.jcLen) {
+                    errMsg <- "unterminated escape sequence"
+                } else {
+                    let esc = strByteAt(c.jcSrc, @c.jcPos);
+                    c.jcPos <- @c.jcPos + 1;
+                    if (esc == 34) bytesPushByte(buf, 34)
+                    else if (esc == 92) bytesPushByte(buf, 92)
+                    else if (esc == 47) bytesPushByte(buf, 47)
+                    else if (esc == 98) bytesPushByte(buf, 8)
+                    else if (esc == 102) bytesPushByte(buf, 12)
+                    else if (esc == 110) bytesPushByte(buf, 10)
+                    else if (esc == 114) bytesPushByte(buf, 13)
+                    else if (esc == 116) bytesPushByte(buf, 9)
+                    else if (esc == 117) {
+                        match parseHex4(c) {
+                            None -> errMsg <- "invalid \\uXXXX escape",
+                            Some(cp) ->
+                                if (isHighSurrogate(cp)) {
+                                    if (@c.jcPos + 2 <= c.jcLen
+                                        && strByteAt(c.jcSrc, @c.jcPos) == 92
+                                        && strByteAt(c.jcSrc, @c.jcPos + 1) == 117) {
+                                        c.jcPos <- @c.jcPos + 2;
+                                        match parseHex4(c) {
+                                            Some(low) ->
+                                                if (isLowSurrogate(low)) {
+                                                    pushUtf8(buf, combineSurrogatePair(cp, low))
+                                                } else errMsg <- "invalid low surrogate code unit",
+                                            None -> errMsg <- "invalid low surrogate escape",
+                                        }
+                                    } else {
+                                        errMsg <- "lone high surrogate in JSON string"
+                                    }
+                                } else if (isLowSurrogate(cp)) {
+                                    errMsg <- "lone low surrogate in JSON string"
+                                } else {
+                                    pushUtf8(buf, cp)
+                                },
+                        }
+                    } else {
+                        errMsg <- "invalid escape character"
+                    }
+                }
+            } else if (b < 32) {
+                errMsg <- "unescaped control character in JSON string"
+            } else {
+                bytesPushByte(buf, b)
+            }
+        };
+        if (@errMsg != "") Err(@errMsg)
+        else if (!@done) Err("unterminated JSON string")
+        else Ok(bytesToString(buf))
+    }
+}
+
+def expectLiteral(c: JsonCursor, lit: String): Bool = {
+    let n = strLen(lit);
+    if (@c.jcPos + n > c.jcLen) false
+    else {
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n && @ok) {
+            if (strByteAt(c.jcSrc, @c.jcPos + @i) != strByteAt(lit, @i)) ok <- false
+            else i <- @i + 1
+        };
+        if (@ok) {
+            c.jcPos <- @c.jcPos + n;
+            true
+        } else false
+    }
+}
+
+def parseNumber(c: JsonCursor): Result Value String = {
+    let start = @c.jcPos;
+    let isFloat = cell false;
+    if (peekByte(c) == 45) c.jcPos <- @c.jcPos + 1;
+    let firstDigit = peekByte(c);
+    let intDigits = cell 0;
+    while (@c.jcPos < c.jcLen && isDigitByte(strByteAt(c.jcSrc, @c.jcPos))) {
+        c.jcPos <- @c.jcPos + 1;
+        intDigits <- @intDigits + 1
+    };
+    if (@intDigits == 0) Err("expected digit in JSON number")
+    else if (!jsonLeadingZeroValid(firstDigit, @intDigits)) Err("leading zero in JSON number")
+    else {
+        let numErr = cell "";
+        if (peekByte(c) == 46) {
+            isFloat <- true;
+            c.jcPos <- @c.jcPos + 1;
+            let frac = cell 0;
+            while (@c.jcPos < c.jcLen && isDigitByte(strByteAt(c.jcSrc, @c.jcPos))) {
+                c.jcPos <- @c.jcPos + 1;
+                frac <- @frac + 1
+            };
+            if (@frac == 0) numErr <- "expected fraction digits in JSON number"
+        };
+        if (@numErr == "") {
+            let expB = peekByte(c);
+            if (expB == 101 || expB == 69) {
+                isFloat <- true;
+                c.jcPos <- @c.jcPos + 1;
+                let signB = peekByte(c);
+                if (signB == 43 || signB == 45) c.jcPos <- @c.jcPos + 1;
+                let expD = cell 0;
+                while (@c.jcPos < c.jcLen && isDigitByte(strByteAt(c.jcSrc, @c.jcPos))) {
+                    c.jcPos <- @c.jcPos + 1;
+                    expD <- @expD + 1
+                };
+                if (@expD == 0) numErr <- "expected exponent digits in JSON number"
+            }
+        };
+        if (@numErr != "") Err(@numErr)
+        else {
+            let slice = strSlice(c.jcSrc, start, @c.jcPos);
+            if (@isFloat) {
+                match parseFloat(slice) {
+                    Ok(f) -> Ok(VFloat(f)),
+                    Err(e) -> Err(e),
+                }
+            } else {
+                match parseInt(slice) {
+                    Ok(n) -> Ok(VInt(n)),
+                    Err(_) -> match parseFloat(slice) {
+                        Ok(f) -> Ok(VFloat(f)),
+                        Err(e) -> Err(e),
+                    },
+                }
+            }
+        }
+    }
+}
+
+def fieldExists(fields: List (String, Value), key: String): Bool = match fields {
+    Nil -> false,
+    Cons((k, _), rest) -> if (k == key) true else fieldExists(rest, key),
+}
+
+def parseValue(c: JsonCursor, depth: Int): Result Value String = {
+    if (depth > 64) Err("JSON nesting too deep")
+    else {
+        skipWs(c);
+        let b = peekByte(c);
+        if (b == 123) {
+            // '{' object (strict unique keys)
+            c.jcPos <- @c.jcPos + 1;
+            skipWs(c);
+            if (peekByte(c) == 125) {
+                c.jcPos <- @c.jcPos + 1;
+                Ok(VObj(Nil))
+            } else {
+                let fieldsRev: Cell (List (String, Value)) = cell Nil;
+                let done = cell false;
+                let errMsg = cell "";
+                while (!@done && @errMsg == "") {
+                    skipWs(c);
+                    match parseString(c) {
+                        Err(e) -> errMsg <- e,
+                        Ok(k) -> {
+                            if (fieldExists(@fieldsRev, k)) {
+                                errMsg <- f"duplicate key '{k}' in JSON object"
+                            } else {
+                                skipWs(c);
+                                if (peekByte(c) != 58) {
+                                    errMsg <- "expected ':' in JSON object"
+                                } else {
+                                    c.jcPos <- @c.jcPos + 1;
+                                    match parseValue(c, depth + 1) {
+                                        Err(e) -> errMsg <- e,
+                                        Ok(v) -> {
+                                            fieldsRev <- Cons((k, v), @fieldsRev);
+                                            skipWs(c);
+                                            let sep = peekByte(c);
+                                            if (sep == 44) c.jcPos <- @c.jcPos + 1
+                                            else if (sep == 125) {
+                                                c.jcPos <- @c.jcPos + 1;
+                                                done <- true
+                                            } else errMsg <- "expected ',' or '}' in JSON object"
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                    }
+                };
+                if (@errMsg != "") Err(@errMsg)
+                else Ok(VObj(listRev(@fieldsRev)))
+            }
+        } else if (b == 91) {
+            // '[' array
+            c.jcPos <- @c.jcPos + 1;
+            skipWs(c);
+            if (peekByte(c) == 93) {
+                c.jcPos <- @c.jcPos + 1;
+                Ok(VArr(Nil))
+            } else {
+                let itemsRev: Cell (List Value) = cell Nil;
+                let done = cell false;
+                let errMsg = cell "";
+                while (!@done && @errMsg == "") {
+                    match parseValue(c, depth + 1) {
+                        Err(e) -> errMsg <- e,
+                        Ok(v) -> {
+                            itemsRev <- Cons(v, @itemsRev);
+                            skipWs(c);
+                            let sep = peekByte(c);
+                            if (sep == 44) c.jcPos <- @c.jcPos + 1
+                            else if (sep == 93) {
+                                c.jcPos <- @c.jcPos + 1;
+                                done <- true
+                            } else errMsg <- "expected ',' or ']' in JSON array"
+                        },
+                    }
+                };
+                if (@errMsg != "") Err(@errMsg)
+                else Ok(VArr(listRev(@itemsRev)))
+            }
+        } else if (b == 34) {
+            match parseString(c) {
+                Ok(s) -> Ok(VStr(s)),
+                Err(e) -> Err(e),
+            }
+        } else if (b == 116) {
+            if (expectLiteral(c, "true")) Ok(VBool(true))
+            else Err("invalid literal")
+        } else if (b == 102) {
+            if (expectLiteral(c, "false")) Ok(VBool(false))
+            else Err("invalid literal")
+        } else if (b == 110) {
+            if (expectLiteral(c, "null")) Ok(VNull)
+            else Err("invalid literal")
+        } else if (b == 45 || isDigitByte(b)) {
+            parseNumber(c)
+        } else {
+            Err("unexpected token in JSON input")
+        }
+    }
+}
+
+/// Parse a full JSON document into `std.codec.Value`.
+pub def parseJson(src: String): Result Value String = {
+    let c = JsonCursor { jcSrc: src, jcLen: strLen(src), jcPos: cell 0 };
+    match parseValue(c, 0) {
+        Err(e) -> Err(e),
+        Ok(v) -> {
+            skipWs(c);
+            if (@c.jcPos != c.jcLen) Err("trailing characters after JSON value")
+            else Ok(v)
+        },
+    }
+}
+
+/// Look up a key in a `VObj` value.
+pub def jsonObjGet(v: Value, key: String): Option Value = match v {
+    VObj(fields) -> findField(fields, key),
+    _ -> None,
+}
+
+def findField(fields: List (String, Value), key: String): Option Value = match fields {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else findField(rest, key),
+}
+
+pub def jsonAsStr(v: Value): Option String = match v {
+    VStr(s) -> Some(s),
+    _ -> None,
+}
+
+pub def jsonAsBool(v: Value): Option Bool = match v {
+    VBool(b) -> Some(b),
+    _ -> None,
+}
+
+pub def jsonAsInt(v: Value): Option Int = match v {
+    VInt(n) -> Some(n),
+    _ -> None,
+}
+
+pub def jsonAsArr(v: Value): Option (List Value) = match v {
+    VArr(xs) -> Some(xs),
+    _ -> None,
+}
+
+pub def jsonIsObj(v: Value): Bool = match v {
+    VObj(_) -> true,
+    _ -> false,
+}
