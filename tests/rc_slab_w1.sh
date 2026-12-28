@@ -1356,10 +1356,16 @@ HOSTFIRSTEOF
         "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/w2_single_cgu.o" "$TMP_DIR/host_dyn_ctor.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/w2_static_first$EXE_EXT"
         "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/host_dyn_ctor_first.o" "$TMP_DIR/w2_single_cgu.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/w2_host_first$EXE_EXT"
         OUT_SF="$(SIDRA_THREADS=4 "$TMP_DIR/w2_static_first$EXE_EXT")"
-        test "$OUT_SF" = "W2_FLAT_DROP_ZERO_OK"
+        if [ "$OUT_SF" != "W2_FLAT_DROP_ZERO_OK" ]; then
+            echo "FAIL [single_cgu_static_first_with_host_dyn]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_SF'" >&2
+            exit 1
+        fi
         echo "PASS [single_cgu_static_first_with_host_dyn]: $OUT_SF"
         OUT_HF="$(SIDRA_THREADS=4 "$TMP_DIR/w2_host_first$EXE_EXT")"
-        test "$OUT_HF" = "W2_FLAT_DROP_ZERO_OK"
+        if [ "$OUT_HF" != "W2_FLAT_DROP_ZERO_OK" ]; then
+            echo "FAIL [single_cgu_host_dyn_first_with_static]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_HF'" >&2
+            exit 1
+        fi
         echo "PASS [single_cgu_host_dyn_first_with_static]: $OUT_HF"
     fi
 else
