@@ -11683,8 +11683,9 @@ if not m:
     raise SystemExit("FAIL [auto_borrow_keepalive_ir]: autoBorrowSmoke definition not found")
 body = m.group(0)
 lines = body.splitlines()
-# Verify the raw ptr is loaded inline from a ForeignPtr SSA owner and passed to writeAndRead
-# strictly before that same owner SSA value is dropped by Perceus rc_drop.
+# Verify the raw ptr is loaded inline from a ForeignPtr SSA owner and used (either via a
+# call to writeAndRead or an inlined store/load sequence) strictly before that same owner
+# SSA value is dropped by Perceus rc_drop.
 load_pairs = []
 for idx, ln in enumerate(lines):
     lm = re.search(r"(%\w+)\s*=\s*load ptr,\s*ptr\s*(%\w+),.*!invariant\.group", ln)
@@ -11694,13 +11695,20 @@ if not load_pairs:
     raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: missing inline invariant.group ForeignPtr load in autoBorrowSmoke:\n{body}")
 matched_ordered = False
 for lidx, raw_ssa, owner_ssa in load_pairs:
-    call_idxs = [i for i, ln in enumerate(lines) if "@__sdr_fn_writeAndRead" in ln and re.search(rf"{re.escape(raw_ssa)}(?!\w)", ln)]
-    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_st" in ln and re.search(rf"{re.escape(owner_ssa)}(?!\w)", ln)]
-    if call_idxs and drop_idxs and lidx < min(call_idxs) and max(call_idxs) < min(drop_idxs):
+    raw_pat = re.compile(rf"{re.escape(raw_ssa)}(?!\w)")
+    drop_pat = re.compile(rf"{re.escape(owner_ssa)}(?!\w)")
+    call_idxs = [i for i, ln in enumerate(lines) if "@__sdr_fn_writeAndRead" in ln and raw_pat.search(ln)]
+    mem_use_idxs = [
+        i for i, ln in enumerate(lines)
+        if i > lidx and re.search(rf"\b(store|load)\b.*\bptr\s+{re.escape(raw_ssa)}(?!\w)", ln)
+    ]
+    use_idxs = call_idxs or mem_use_idxs
+    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_st" in ln and drop_pat.search(ln)]
+    if use_idxs and drop_idxs and lidx < min(use_idxs) and max(use_idxs) < min(drop_idxs):
         matched_ordered = True
         break
 if not matched_ordered:
-    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> writeAndRead(raw) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> raw use (writeAndRead or inlined store/load) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
 PY
 echo "PASS [auto_borrow_keepalive_ir]: inline ForeignPtr unbox and Perceus drop ordering verified in LLVM IR"
 PASS=$((PASS + 1))

@@ -7098,6 +7098,76 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             assert zwr.returncode == 0, f"{fname} with wrapper failed:\n{zwr.stdout}\n{zwr.stderr}"
             calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
             assert len(calls) == 0, f"{fname} spawned z3 {len(calls)} times:\n{calls}"
+        # Quantifier calling a terminating recursive helper initially emits `ObUnknown` (not PendingOb)
+        # during the optimistic probe pass; it must still enter `obRoots` for full pre-verification.
+        qf = Path(td) / "quant.sdr"
+        qf.write_text(
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 42\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "checkDown"], ["--all"]):
+            qr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(qf)])
+            assert qr.returncode == 0, f"quant {extra} failed:\n{qr.stdout}\n{qr.stderr}"
+            qdata = json.loads(qr.stdout)
+            assert qdata["failed"] == 0 and qdata["unknown"] == 0 and qdata["proved"] >= 1, qdata
+        qf_bad = Path(td) / "quant_bad.sdr"
+        qf_bad.write_text(
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 43\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        qbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_bad)])
+        assert qbr.returncode != 0, f"expected quant_bad to fail:\n{qbr.stdout}"
+        qbdata = json.loads(qbr.stdout)
+        assert qbdata["failed"] >= 1 and qbdata["unknown"] == 0, qbdata
+        qf_other = Path(td) / "quant_other.sdr"
+        qf_other.write_text(
+            "verified def other(): Int\n"
+            "    ensures r -> r == 1\n"
+            "= 1\n"
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 42\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        qor = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_other)])
+        assert qor.returncode == 0, f"quant_other failed:\n{qor.stdout}\n{qor.stderr}"
+        qodata = json.loads(qor.stdout)
+        assert qodata["failed"] == 0 and qodata["unknown"] == 0 and qodata["proved"] == 2, qodata
+        # Verify `obRoots` preserves declaration/selection order for `inferPrivateAutoSummaries`'s
+        # 64-helper budget (regression for double `listRev` in `probeCtx`).
+        pdefs = "\n".join(f"def p{i}(x: Int): Int = x ^ {i}" for i in range(64))
+        psum = " + ".join(f"p{i}(x)" for i in range(64))
+        diamond_src = (
+            f"{pdefs}\n\n"
+            "def h0(x: Int): Int = if (x < 0) 0 else x\n"
+            "def h1(x: Int): Int = { let v = h0(x); if (v > 100) 100 else v }\n"
+            + "\n".join(f"def h{k}(x: Int): Int = h{k-1}(x) + h{k-1}(x + {k})" for k in range(2, 11))
+            + "\nverified def useDiamond(arr: ImmArray Int, x: Int): Int\n"
+            "    requires immArrayLen(arr) > 51200\n"
+            "= immArrayGet(arr, h10(x))\n"
+            "verified def zRoot(x: Int): Int\n"
+            "    ensures r -> r == r\n"
+            f"= {psum}\n"
+        )
+        oz = Path(td) / "orderz64.sdr"
+        oz.write_text(diamond_src, encoding="utf-8")
+        ozr = run([sidra, "verify", "--json", "--solver", z3_bin, "--timeout", "20000", "--no-project", "--no-cache", str(oz)])
+        assert ozr.returncode == 0, f"orderz64 failed:\n{ozr.stdout}\n{ozr.stderr}"
+        ozdata = json.loads(ozr.stdout)
+        assert ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
 
 
 def main() -> int:
