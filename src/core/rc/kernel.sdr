@@ -521,6 +521,116 @@ pub verified def rcBytesFfiRequiresOwnerPin(isFreestanding: Bool, isBytesArg: Bo
         && (r <==> (!isFreestanding && isBytesArg))
 = !isFreestanding && isBytesArg
 
+// Passing a `std.bytes.Bytes` raw buffer to a C extern MUST also bracket the packed 20-bit
+// active borrow count in `Bytes.meta` across the C call on non-freestanding targets whenever
+// `Bytes` carries its `meta: Cell Int` field, so any synchronous C callback invoking
+// `bytesFreeze(b)` observes `activeBorrows > 0` and copies into isolated `ImmBytes` storage.
+pub verified def rcBytesFfiRequiresBorrowGuard(isFreestanding: Bool, isBytesArg: Bool, hasMetaField: Bool): Bool
+    ensures r ->
+        (isFreestanding ==> !r)
+        && (!isBytesArg ==> !r)
+        && (!hasMetaField ==> !r)
+        && (r ==> rcBytesFfiRequiresOwnerPin(isFreestanding, isBytesArg))
+        && (r <==> (!isFreestanding && isBytesArg && hasMetaField))
+= !isFreestanding && isBytesArg && hasMetaField
+
+// Explicit LLVM layout dispatch for locating `Bytes.meta` (field index 3) and its RC owner
+// when passing a `std.bytes.Bytes` buffer across a direct C ABI `extern` boundary:
+//   - `BfMetaNone`: guard disabled (freestanding, non-`Bytes`, or legacy 3-field layout).
+//   - `BfMetaExtractCell`: unboxed 32-byte `UaStruct` (`extractvalue ..., 3` gives `Cell Int` owner & slot).
+//   - `BfMetaInlineSlot`: boxed inline-cell ADT with inline `meta` field (GEP payload 3 gives slot; outer `bytesObj` is owner).
+//   - `BfMetaBoxedCell`: boxed ADT / non-inline `meta` field (GEP payload 3 -> load `Cell Int` owner & slot).
+pub data BytesFfiMetaAccess {
+    BfMetaNone,
+    BfMetaExtractCell,
+    BfMetaInlineSlot,
+    BfMetaBoxedCell,
+} : Eq
+
+// Single-source-of-truth C ABI `Bytes` owner-pin & borrow-guard layout planner (`src/codegen.sdr`):
+// computes `(needsOwnerPin, metaAccess, metaFieldIdx)` directly from dynamic type & layout facts.
+pub verified def rcBytesFfiMetaPlan(
+    isFreestanding: Bool,
+    isBytesArg: Bool,
+    hasMetaField: Bool,
+    isUnboxedStruct: Bool,
+    hasInlineCellSpec: Bool,
+    metaFieldIsInline: Bool
+): (Bool, BytesFfiMetaAccess, Int)
+    ensures res -> match res {
+        (needsPin, metaAccess, metaIdx) ->
+            (needsPin <==> rcBytesFfiRequiresOwnerPin(isFreestanding, isBytesArg))
+            && ((metaAccess != BfMetaNone) <==> rcBytesFfiRequiresBorrowGuard(isFreestanding, isBytesArg, hasMetaField))
+            && ((metaAccess != BfMetaNone) ==> (needsPin && metaIdx == 3))
+            && ((metaAccess == BfMetaNone) ==> metaIdx == -1)
+            && ((rcBytesFfiRequiresBorrowGuard(isFreestanding, isBytesArg, hasMetaField) && isUnboxedStruct)
+                ==> metaAccess == BfMetaExtractCell)
+            && ((rcBytesFfiRequiresBorrowGuard(isFreestanding, isBytesArg, hasMetaField) && !isUnboxedStruct && hasInlineCellSpec && metaFieldIsInline)
+                ==> metaAccess == BfMetaInlineSlot)
+            && ((rcBytesFfiRequiresBorrowGuard(isFreestanding, isBytesArg, hasMetaField) && !isUnboxedStruct && (!hasInlineCellSpec || !metaFieldIsInline))
+                ==> metaAccess == BfMetaBoxedCell)
+    }
+= {
+    let needsPin = rcBytesFfiRequiresOwnerPin(isFreestanding, isBytesArg);
+    let needsGuard = rcBytesFfiRequiresBorrowGuard(isFreestanding, isBytesArg, hasMetaField);
+    if (!needsGuard) (needsPin, BfMetaNone, -1)
+    else if (isUnboxedStruct) (needsPin, BfMetaExtractCell, 3)
+    else if (hasInlineCellSpec && metaFieldIsInline) (needsPin, BfMetaInlineSlot, 3)
+    else (needsPin, BfMetaBoxedCell, 3)
+}
+
+// Single-source-of-truth 62-bit `Bytes.meta` bit-layout masks shared with `stdlib/std/bytes.sdr`:
+//   - low 20 bits (`1048575`): active write-borrow count (`0..1048575`)
+//   - bits 20..61 (`4611686018426339328` = `0x3FFFFFFFFFF00000`): 42-bit monotonic generation
+pub verified def rcBytesMetaBorrowMask(): Int
+    ensures r -> r == 1048575 && r > 0
+= 1048575
+
+pub verified def rcBytesMetaGenMask(): Int
+    ensures r ->
+        r == 4611686018426339328
+        && (r & rcBytesMetaBorrowMask()) == 0
+        && (r | rcBytesMetaBorrowMask()) == 4611686018427387903
+= 4611686018426339328
+
+// Global 64-bit equivalence & nested pairing proof for the LLVM IR bit-ops emitted by
+// `emitBytesFfiBorrowEnter` / `emitBytesFfiBorrowExit` vs `stdlib/std/bytes.sdr`:
+//   1. Mask-based enter/exit equals shift-masked 62-bit enter/exit across ALL 64-bit `Int` inputs.
+//   2. Entering forbids zero-copy freeze (`(st1 & mask) > 0`), handles nesting (`+1`, `+1`),
+//      preserves generation across any callback generation bump (`gen + 1`), and restores exact
+//      borrow count on paired exit (with 0-clamping on underflow).
+pub def rcBytesFfiBorrowMaskEquivAndPair(st: Int, bumpAfterEnter: Bool): Bool
+    requires (st & 1048575) < 1048574 && ((st >>> 20) & 4398046511103) < 4398046511103
+    ensures r -> r
+= {
+    let bm = rcBytesMetaBorrowMask();
+    let gm = rcBytesMetaGenMask();
+    let b0 = st & bm;
+    let g0 = (st >>> 20) & 4398046511103;
+    let irEnter1 = (st & gm) | (b0 + 1);
+    let stdEnter1 = (g0 << 20) | (b0 + 1);
+    let irExitFromSt = (st & gm) | (if (b0 > 0) b0 - 1 else 0);
+    let stdExitFromSt = (g0 << 20) | (if (b0 > 0) b0 - 1 else 0);
+    let irEnter2 = (irEnter1 & gm) | ((irEnter1 & bm) + 1);
+    let mid =
+        if (bumpAfterEnter) ((((irEnter2 >>> 20) & 4398046511103) + 1) << 20) | (irEnter2 & bm)
+        else irEnter2;
+    let midB = mid & bm;
+    let exit1 = (mid & gm) | (if (midB > 0) midB - 1 else 0);
+    let exit1B = exit1 & bm;
+    let exit2 = (exit1 & gm) | (if (exit1B > 0) exit1B - 1 else 0);
+    let expGen = if (bumpAfterEnter) g0 + 1 else g0;
+    irEnter1 == stdEnter1
+        && irExitFromSt == stdExitFromSt
+        && (irEnter1 & bm) == b0 + 1
+        && (irEnter1 & bm) > 0
+        && (irEnter2 & bm) == b0 + 2
+        && (exit1 & bm) == b0 + 1
+        && (exit1 & bm) > 0
+        && (exit2 & bm) == b0
+        && ((exit2 >>> 20) & 4398046511103) == expGen
+}
+
 // Incremental `--dev` cross-bucket RC cell-write summary soundness (P1 #12):
 // - Callees inside the dirty bucket use their freshly computed `dirtyWrites`.
 // - Clean cross-bucket stubs MUST consult the cached transitive write summary (`cachedWrites`)

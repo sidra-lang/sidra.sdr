@@ -1,17 +1,72 @@
-// Pure-Sidra FIPS 180-4 SHA-256 cryptographic hash (`std.sha256`).
-// Portable across `native`, `js`, and `wasm-gc` targets with zero C FFI dependencies.
+// FIPS 180-4 SHA-256 cryptographic hash (`std.sha256`).
+// Hardware-accelerated on native targets (ARMv8 Crypto `sha256*`, x86-64 SHA-NI, and fast
+// scalar fallback via native `compressBlocksPtr` override) with automatic pure-Sidra fallback
+// across `wasm-gc`, `js`, and interpreter targets.
 
-use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesSet, bytesPushByte, bytesToString, bytesWithPtr, bytesFromString, __immBytesWithReadPtr}
 
 pub opaque data Sha256 {
     shState: MutArray Int32,
-    shBlock: MutArray Int,
+    shBlock: Bytes,
     shBlockLen: Cell Int,
     shTotalBytes: Cell Int,
     shWBuf: MutArray Int32,
 }
 
 instance !Send Sha256
+
+/// Verified count of complete 64-byte SHA-256 blocks in `remBytes >= 0`.
+/// Upper bound `r <= 144115188075855871` (`2^57 - 1`) prevents 64-bit wraparound in `r * 64`.
+pub verified def sha256FullBlocks(remBytes: Int): Int
+    requires remBytes >= 0
+    ensures r ->
+        r >= 0
+        && r <= 144115188075855871
+        && r * 64 <= remBytes
+        && remBytes - r * 64 >= 0
+        && remBytes - r * 64 < 64
+= remBytes / 64
+
+/// Verified SHA-256 streaming update partition plan.
+/// Given buffered partial block length `0 <= blockLen < 64` and incoming `len` (`1 <= len <= 2^62 - 1`),
+/// returns `(takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen)` proving exact byte conservation
+/// (`tailOff == takeFirst + fullBlocks * 64`, `0 <= len - tailOff < 64`) and `0 <= nextBlockLen < 64`.
+pub verified def sha256UpdatePlan(blockLen: Int, len: Int): (Int, Bool, Int, Int, Int)
+    requires 0 <= blockLen && blockLen < 64 && len > 0 && len <= 4611686018427387903
+    ensures res -> match res {
+        (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen) ->
+            0 <= takeFirst && takeFirst <= len
+            && (blockLen == 0 ==> (takeFirst == 0 && !flushFirst))
+            && (blockLen > 0 ==> (takeFirst > 0 && blockLen + takeFirst <= 64 && (flushFirst <==> (blockLen + takeFirst == 64))))
+            && fullBlocks >= 0 && fullBlocks <= 144115188075855871
+            && (fullBlocks > 0 ==> (blockLen == 0 || flushFirst))
+            && tailOff == takeFirst + fullBlocks * 64
+            && tailOff >= takeFirst && tailOff <= len
+            && (len - tailOff >= 0 && len - tailOff < 64)
+            && 0 <= nextBlockLen && nextBlockLen < 64
+            && ((flushFirst || blockLen == 0) ==> nextBlockLen == len - tailOff)
+            && ((!flushFirst && blockLen > 0) ==> (fullBlocks == 0 && tailOff == len && nextBlockLen == blockLen + takeFirst)),
+    }
+= {
+    let takeFirst = if (blockLen == 0) 0 else {
+        let need = 64 - blockLen;
+        if (len < need) len else need
+    };
+    let flushFirst = blockLen > 0 && (blockLen + takeFirst == 64);
+    let remAfterFirst = len - takeFirst;
+    let fullBlocks = sha256FullBlocks(remAfterFirst);
+    let tailOff = takeFirst + fullBlocks * 64;
+    let tailLen = len - tailOff;
+    let nextBlockLen = if (blockLen > 0 && !flushFirst) blockLen + takeFirst else tailLen;
+    (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen)
+}
+
+/// Verified FIPS 180-4 padding predicate: `true` iff appending the `0x80` byte leaves fewer than
+/// 8 bytes for the 64-bit bit-length trailer, requiring an extra compression block.
+pub verified def sha256PadNeedsTwoBlocks(blockLen: Int): Bool
+    requires 0 <= blockLen && blockLen < 64
+    ensures r -> r <==> blockLen >= 56
+= blockLen + 1 > 56
 
 verified def rotr32(x: Int32, n: Int): Int32 =
     (x >>> n) | (x << (32 - n))
@@ -46,15 +101,15 @@ def sha256KTable(): ImmArray Int32 = {
 
 def kTable: ImmArray Int32 = sha256KTable()
 
-def compressBlock(st: MutArray Int32, blk: MutArray Int, w: MutArray Int32): Void = {
+def compressBlockPtrScalar(st: MutArray Int32, src: local Ptr, baseOff: Int, w: MutArray Int32): Void = {
     let i = cell 0;
     while (@i < 16) {
         let j = @i;
-        let b = j * 4;
-        let word = (intToI32(arrayGet(blk, b) & 255) << 24)
-                 | (intToI32(arrayGet(blk, b + 1) & 255) << 16)
-                 | (intToI32(arrayGet(blk, b + 2) & 255) << 8)
-                 | intToI32(arrayGet(blk, b + 3) & 255);
+        let b = baseOff + j * 4;
+        let word = (intToI32(ptrByteAt(src, b)) << 24)
+                 | (intToI32(ptrByteAt(src, b + 1)) << 16)
+                 | (intToI32(ptrByteAt(src, b + 2)) << 8)
+                 | intToI32(ptrByteAt(src, b + 3));
         arraySet(w, j, word);
         i <- j + 1
     };
@@ -117,6 +172,19 @@ def compressBlock(st: MutArray Int32, blk: MutArray Int, w: MutArray Int32): Voi
     arraySet(st, 7, arrayGet(st, 7) + @h)
 }
 
+def compressBlocksPtr(st: MutArray Int32, src: local Ptr, off: Int, numBlocks: Int, w: MutArray Int32): Void = {
+    let bi = cell 0;
+    while (@bi < numBlocks) {
+        let k = @bi;
+        compressBlockPtrScalar(st, src, off + k * 64, w);
+        bi <- k + 1
+    }
+}
+
+def compressCurBlock(ctx: Sha256): Void =
+    bytesWithPtr(ctx.shBlock, (bp, _) -> compressBlocksPtr(ctx.shState, bp, 0, 1, ctx.shWBuf))
+
+/// Create a fresh SHA-256 streaming hash state.
 pub verified def sha256New(): Sha256 = {
     let st = arrayNew(8, 0i32);
     arraySet(st, 0, 1779033703i32);
@@ -129,32 +197,69 @@ pub verified def sha256New(): Sha256 = {
     arraySet(st, 7, 1541459225i32);
     Sha256 {
         shState: st,
-        shBlock: arrayNew(64, 0),
+        shBlock: bytesZeroed(64),
         shBlockLen: cell 0,
         shTotalBytes: cell 0,
         shWBuf: arrayNew(64, 0i32),
     }
 }
 
+/// Feed a single byte (`byteVal & 255`) into `ctx`.
 pub def sha256UpdateByte(ctx: Sha256, byteVal: Int): Void = {
     let bl = @ctx.shBlockLen;
-    arraySet(ctx.shBlock, bl, byteVal & 255);
+    bytesSet(ctx.shBlock, bl, byteVal & 255);
     ctx.shTotalBytes <- @ctx.shTotalBytes + 1;
     if (bl + 1 == 64) {
-        compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+        compressCurBlock(ctx);
         ctx.shBlockLen <- 0
     } else {
         ctx.shBlockLen <- bl + 1
     }
 }
 
+/// Feed `len` bytes directly from `p[0 .. len)` into `ctx` with zero intermediate block copies.
+/// Processes all complete 64-byte blocks in a single hardware-accelerated bulk call on native targets.
+pub def sha256UpdatePtr(ctx: Sha256, p: local Ptr, len: Int): Void =
+    if (len <= 0) ()
+    else if (len > 4611686018427387903) panic("sha256UpdatePtr: length overflow")
+    else {
+        ctx.shTotalBytes <- @ctx.shTotalBytes + len;
+        let bl = @ctx.shBlockLen;
+        let (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen) = sha256UpdatePlan(bl, len);
+        if (takeFirst > 0) {
+            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, bl, p, 0, takeFirst));
+            if (flushFirst) compressCurBlock(ctx) else ()
+        } else ();
+        if (fullBlocks > 0) {
+            compressBlocksPtr(ctx.shState, p, takeFirst, fullBlocks, ctx.shWBuf)
+        } else ();
+        let tail = len - tailOff;
+        if (tail > 0) {
+            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, 0, p, tailOff, tail))
+        } else ();
+        ctx.shBlockLen <- nextBlockLen
+    }
+
+/// Feed all bytes of mutable `Bytes` buffer `input` into `ctx` without copying.
+pub def sha256UpdateBytes(ctx: Sha256, input: Bytes): Void =
+    bytesWithPtr(input, (p, n) -> sha256UpdatePtr(ctx, p, n))
+
+/// Feed all bytes of immutable `ImmBytes` (including zero-copy `sys.fs.mmapBytes`) into `ctx` without copying.
+pub def sha256UpdateImmBytes(ctx: Sha256, input: ImmBytes): Void =
+    __immBytesWithReadPtr(input, (p, n) -> sha256UpdatePtr(ctx, p, n))
+
+/// Feed all bytes of `String` `input` into `ctx` (preserving embedded NUL bytes).
 pub def sha256Update(ctx: Sha256, input: String): Void = {
     let n = strLen(input);
-    let i = cell 0;
-    while (@i < n) {
-        let idx = @i;
-        sha256UpdateByte(ctx, strByteAt(input, idx));
-        i <- idx + 1
+    if (n <= 0) ()
+    else if (n <= 64 && @ctx.shBlockLen + n < 64) {
+        let bl = @ctx.shBlockLen;
+        bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyFromStr(bp, bl, input, n));
+        ctx.shBlockLen <- bl + n;
+        ctx.shTotalBytes <- @ctx.shTotalBytes + n
+    } else {
+        let buf = bytesFromString(input);
+        sha256UpdateBytes(ctx, buf)
     }
 }
 
@@ -163,38 +268,55 @@ verified def hexLowerByte(nib: Int): Int
 =
     if (nib < 10) 48 + nib else 87 + nib
 
-pub def sha256FinishHex(ctx: Sha256): String = {
+def sha256FinalizeBlocks(ctx: Sha256): Void = {
     let bitLen = @ctx.shTotalBytes * 8;
     let bl0 = @ctx.shBlockLen;
-    arraySet(ctx.shBlock, bl0, 128);
+    bytesSet(ctx.shBlock, bl0, 128);
     let bl = cell (bl0 + 1);
 
-    if (@bl > 56) {
-        while (@bl < 64) {
-            let p = @bl;
-            arraySet(ctx.shBlock, p, 0);
-            bl <- p + 1
-        };
-        compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+    if (sha256PadNeedsTwoBlocks(bl0)) {
+        bytesWithPtr(ctx.shBlock, (bp, _) -> if (@bl < 64) __ptrFillBytes(bp, @bl, 0, 64 - @bl) else ());
+        compressCurBlock(ctx);
         bl <- 0
     } else ();
 
-    while (@bl < 56) {
-        let p = @bl;
-        arraySet(ctx.shBlock, p, 0);
-        bl <- p + 1
-    };
+    bytesWithPtr(ctx.shBlock, (bp, _) -> {
+        if (@bl < 56) __ptrFillBytes(bp, @bl, 0, 56 - @bl) else ();
+        ptrSetByte(bp, 56, (bitLen >>> 56) & 255);
+        ptrSetByte(bp, 57, (bitLen >>> 48) & 255);
+        ptrSetByte(bp, 58, (bitLen >>> 40) & 255);
+        ptrSetByte(bp, 59, (bitLen >>> 32) & 255);
+        ptrSetByte(bp, 60, (bitLen >>> 24) & 255);
+        ptrSetByte(bp, 61, (bitLen >>> 16) & 255);
+        ptrSetByte(bp, 62, (bitLen >>> 8) & 255);
+        ptrSetByte(bp, 63, bitLen & 255)
+    });
+    compressCurBlock(ctx)
+}
 
-    arraySet(ctx.shBlock, 56, (bitLen >>> 56) & 255);
-    arraySet(ctx.shBlock, 57, (bitLen >>> 48) & 255);
-    arraySet(ctx.shBlock, 58, (bitLen >>> 40) & 255);
-    arraySet(ctx.shBlock, 59, (bitLen >>> 32) & 255);
-    arraySet(ctx.shBlock, 60, (bitLen >>> 24) & 255);
-    arraySet(ctx.shBlock, 61, (bitLen >>> 16) & 255);
-    arraySet(ctx.shBlock, 62, (bitLen >>> 8) & 255);
-    arraySet(ctx.shBlock, 63, bitLen & 255);
-    compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+/// Finalize `ctx` and return the raw 32-byte SHA-256 digest as `Bytes`.
+pub def sha256FinishBytes(ctx: Sha256): Bytes = {
+    sha256FinalizeBlocks(ctx);
+    let out = bytesZeroed(32);
+    bytesWithPtr(out, (op, _) -> {
+        let wi = cell 0;
+        while (@wi < 8) {
+            let k = @wi;
+            let w = arrayGet(ctx.shState, k);
+            let base = k * 4;
+            ptrSetByte(op, base, i32ToInt((w >>> 24) & 255i32));
+            ptrSetByte(op, base + 1, i32ToInt((w >>> 16) & 255i32));
+            ptrSetByte(op, base + 2, i32ToInt((w >>> 8) & 255i32));
+            ptrSetByte(op, base + 3, i32ToInt(w & 255i32));
+            wi <- k + 1
+        }
+    });
+    out
+}
 
+/// Finalize `ctx` and return the 64-character lowercase hexadecimal SHA-256 digest.
+pub def sha256FinishHex(ctx: Sha256): String = {
+    sha256FinalizeBlocks(ctx);
     let out = bytesNew();
     let wi = cell 0;
     while (@wi < 8) {
@@ -210,8 +332,37 @@ pub def sha256FinishHex(ctx: Sha256): String = {
     bytesToString(out)
 }
 
+/// One-shot SHA-256 lowercase hex digest of `String`.
 pub def sha256Hex(input: String): String = {
     let ctx = sha256New();
     sha256Update(ctx, input);
     sha256FinishHex(ctx)
+}
+
+/// One-shot zero-copy SHA-256 lowercase hex digest of `Bytes`.
+pub def sha256HexBytes(input: Bytes): String = {
+    let ctx = sha256New();
+    sha256UpdateBytes(ctx, input);
+    sha256FinishHex(ctx)
+}
+
+/// One-shot zero-copy SHA-256 lowercase hex digest of `ImmBytes` (including `sys.fs.mmapBytes`).
+pub def sha256HexImmBytes(input: ImmBytes): String = {
+    let ctx = sha256New();
+    sha256UpdateImmBytes(ctx, input);
+    sha256FinishHex(ctx)
+}
+
+/// One-shot zero-copy 32-byte raw SHA-256 digest of `Bytes`.
+pub def sha256DigestBytes(input: Bytes): Bytes = {
+    let ctx = sha256New();
+    sha256UpdateBytes(ctx, input);
+    sha256FinishBytes(ctx)
+}
+
+/// One-shot zero-copy 32-byte raw SHA-256 digest of `ImmBytes`.
+pub def sha256DigestImmBytes(input: ImmBytes): Bytes = {
+    let ctx = sha256New();
+    sha256UpdateImmBytes(ctx, input);
+    sha256FinishBytes(ctx)
 }

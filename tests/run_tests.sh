@@ -1930,11 +1930,11 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t26_scoped_mem.ll" "$TMP_DIR/t26_scoped_mem.sdr"
-if ! grep -q "asm sideeffect" "$TMP_DIR/t26_scoped_mem.ll"; then
-    echo "FAIL [withForeignPtr_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
+if ! grep -q '"sidra_foreign_ptr_raw"' "$TMP_DIR/t26_scoped_mem.ll"; then
+    echo "FAIL [withForeignPtr_keepalive_ir]: expected inline ForeignPtr raw TBAA load in LLVM IR" >&2
     exit 1
 fi
-echo "PASS [withForeignPtr_keepalive_ir]: keep-alive barrier verified in LLVM IR"
+echo "PASS [withForeignPtr_keepalive_ir]: inline ForeignPtr raw load verified in LLVM IR"
 PASS=$((PASS + 1))
 "$SIDRA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.sdr"
 assert_eq "scoped_foreign_alloca_arena" "43|1|5000|42" "$("$TMP_DIR/t26_scoped_mem")"
@@ -11673,11 +11673,36 @@ fi
 
 # General ForeignPtr -> local Ptr auto-borrow across regular Sidra functions, builtins, and transparent newtypes
 "$SIDRA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.sdr
-if ! grep -q 'call void asm sideeffect "", "r,~{memory}"' "$TMP_DIR/auto_borrow.ll"; then
-    echo "FAIL [auto_borrow_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
-    exit 1
-fi
-echo "PASS [auto_borrow_keepalive_ir]: keep-alive barrier verified in LLVM IR"
+python3 - "$TMP_DIR/auto_borrow.ll" <<'PY'
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+if '"sidra_foreign_ptr_raw"' not in src:
+    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: expected inline ForeignPtr raw TBAA load in LLVM IR")
+m = re.search(r"^define [^\n]*@__sdr_fn_autoBorrowSmoke\b[^\n]*\{.*?^\}", src, flags=re.M | re.S)
+if not m:
+    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: autoBorrowSmoke definition not found")
+body = m.group(0)
+lines = body.splitlines()
+# Verify the raw ptr is loaded inline from a ForeignPtr SSA owner and passed to writeAndRead
+# strictly before that same owner SSA value is dropped by Perceus rc_drop.
+load_pairs = []
+for idx, ln in enumerate(lines):
+    lm = re.search(r"(%\w+)\s*=\s*load ptr,\s*ptr\s*(%\w+),.*!invariant\.group", ln)
+    if lm:
+        load_pairs.append((idx, lm.group(1), lm.group(2)))
+if not load_pairs:
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: missing inline invariant.group ForeignPtr load in autoBorrowSmoke:\n{body}")
+matched_ordered = False
+for lidx, raw_ssa, owner_ssa in load_pairs:
+    call_idxs = [i for i, ln in enumerate(lines) if "@__sdr_fn_writeAndRead" in ln and re.search(rf"{re.escape(raw_ssa)}(?!\w)", ln)]
+    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_st" in ln and re.search(rf"{re.escape(owner_ssa)}(?!\w)", ln)]
+    if call_idxs and drop_idxs and lidx < min(call_idxs) and max(call_idxs) < min(drop_idxs):
+        matched_ordered = True
+        break
+if not matched_ordered:
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> writeAndRead(raw) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
+PY
+echo "PASS [auto_borrow_keepalive_ir]: inline ForeignPtr unbox and Perceus drop ordering verified in LLVM IR"
 PASS=$((PASS + 1))
 
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/auto_borrow$EXE_EXT" tests/auto_borrow_foreign_ptr.sdr
@@ -36238,7 +36263,7 @@ assert "rc_alloc" in f, f"escaping cell must stay heap-allocated:\n{f}"
 f = get_fn("nestedWithForeignAdd")
 assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
 assert not re.search(r'call .* %\w+\(', f), f"nested withForeign kept indirect call:\n{f}"
-assert "asm sideeffect" in f, f"missing ForeignPtr keep-alive barrier:\n{f}"
+assert "rc_foreign_ptr_get" not in f and "!invariant.group" in f, f"expected inline ForeignPtr unbox without external call:\n{f}"
 
 f = get_fn("callDynamicForeign")
 assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"dynamic withForeign caller closure escaped to heap:\n{f}"
@@ -36453,8 +36478,8 @@ assert "llvm.stacksave.p0" in b_dyn and "llvm.stackrestore.p0" in b_dyn, b_dyn
 check_every_ret_has(b_dyn, "llvm.stackrestore.p0", "scopedDynamic")
 assert "__stackRestore" not in b_dyn, b_dyn
 b_for = fn_body("scopedForeignCheck")
-assert "asm sideeffect" in b_for and "__foreignPtrTouch" not in b_for, b_for
-check_every_ret_has(b_for, "asm sideeffect", "scopedForeignCheck")
+assert "!invariant.group" in b_for and "__foreignPtrRaw" not in b_for and "__foreignPtrTouch" not in b_for, b_for
+check_every_ret_has(b_for, "rc_drop", "scopedForeignCheck")
 PYEOF
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --no-project --target js -O2 --no-cache "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2.mjs"
@@ -37744,6 +37769,395 @@ with tempfile.TemporaryDirectory() as td:
     assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(p13_neg)], capture_output=True, text=True).returncode != 0
 print("PASS [wave_c1a_removed_flags_and_syntax]")
 PY
+PASS=$((PASS + 1))
+
+# 186b. Zero-copy ImmBytes, 64B SIMD scanners, Mmap zero-copy/MT, hardware SHA-256 & negative verify mutants
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/stdlib_zerocopy_simd_sha256$EXE_EXT" tests/stdlib_zerocopy_simd_sha256.sdr
+assert_eq "stdlib_zerocopy_native" "STDLIB_ZEROCOPY_OK" "$("$TMP_DIR/stdlib_zerocopy_simd_sha256$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/stdlib_zerocopy_js.mjs" tests/stdlib_zerocopy_simd_sha256.sdr
+    assert_eq "stdlib_zerocopy_js" "STDLIB_ZEROCOPY_OK" "$(node "$TMP_DIR/stdlib_zerocopy_js.mjs")"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/stdlib_zerocopy_gc.wasm" tests/stdlib_zerocopy_simd_sha256.sdr
+    assert_eq "stdlib_zerocopy_wasmgc" "STDLIB_ZEROCOPY_OK" "$(node "$TMP_DIR/stdlib_zerocopy_gc.mjs")"
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/mmap_zerocopy_mt$EXE_EXT" tests/mmap_zerocopy_mt.sdr
+assert_eq "mmap_zerocopy_mt_native" "MMAP_ZEROCOPY_MT_OK" "$(SIDRA_MMAP_TEST_FILE="$TMP_DIR/mmap_zc_mt.txt" SIDRA_THREADS=4 "$TMP_DIR/mmap_zerocopy_mt$EXE_EXT")"
+# Verify native SHA-256 hardware override emits @sdr_sha256_compress_blocks and bytesGet elides rc_foreign_ptr_get
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/stdlib_zerocopy_ir.ll" tests/stdlib_zerocopy_simd_sha256.sdr
+if ! grep -q "call void @sdr_sha256_compress_blocks(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; then
+    echo "FAIL [sha256_native_override_ir]: expected call to @sdr_sha256_compress_blocks in LLVM IR" >&2
+    exit 1
+fi
+if grep -q "call ptr @rc_foreign_ptr_get(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; then
+    echo "FAIL [bytes_inline_fp_raw_ir]: unexpected external @rc_foreign_ptr_get call in hot stdlib IR" >&2
+    exit 1
+fi
+# Verify reentrant `bytesFillFrom` freeze is rejected (clears len on entry and never commits stale count)
+cat > "$TMP_DIR/reentrant_fill.sdr" << 'EOF'
+use std.bytes.{bytesFromString, bytesFillFrom, bytesFreeze, bytesPushByte, immBytesGet, bytesGet, bytesLen}
+use sys.ffi.setByte
+def main(): Void = {
+    let b = bytesFromString("A");
+    let n = bytesFillFrom(b, 1, (p, _) -> {
+        if (bytesLen(b) != 0) panic("expected cleared len on entry");
+        setByte(p, 0, 88);
+        bytesPushByte(b, 89);
+        let frozen = bytesFreeze(b);
+        if (immBytesGet(frozen, 0) != 89) panic("bad frozen");
+        1
+    });
+    printLn(f"unexpected {n} {bytesLen(b)} {bytesGet(b, 0)}")
+}
+EOF
+"$SIDRA_BIN" --no-project --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/reentrant_fill$EXE_EXT" "$TMP_DIR/reentrant_fill.sdr"
+if REENT_OUT="$("$TMP_DIR/reentrant_fill$EXE_EXT" 2>&1)"; then
+    echo "FAIL [bytes_fill_reentrant_freeze]: expected panic on reentrant freeze inside bytesFillFrom, got: $REENT_OUT" >&2
+    exit 1
+fi
+case "$REENT_OUT" in
+    *"bytesFillFrom: buffer was replaced or frozen during fill"*) ;;
+    *) echo "FAIL [bytes_fill_reentrant_freeze]: unexpected panic message: $REENT_OUT" >&2; exit 1 ;;
+esac
+
+# Verify user code cannot access `immBytesWithPtr` or stdlib-only `__immBytesWithReadPtr`
+cat > "$TMP_DIR/imm_ptr_denied.sdr" << 'EOF'
+use std.bytes.{immBytesFromString, __immBytesWithReadPtr}
+use sys.ffi.setByte
+def main(): Void = {
+    let m = immBytesFromString("A");
+    __immBytesWithReadPtr(m, (p, _) -> setByte(p, 0, 67))
+}
+EOF
+if IMM_DENY_OUT="$("$SIDRA_BIN" --no-project check "$TMP_DIR/imm_ptr_denied.sdr" 2>&1)"; then
+    echo "FAIL [imm_bytes_internal_ptr_denied]: expected user call to __immBytesWithReadPtr to be rejected" >&2
+    exit 1
+fi
+case "$IMM_DENY_OUT" in
+    *"restricted to the standard library"*) ;;
+    *) echo "FAIL [imm_bytes_internal_ptr_denied]: unexpected diagnostic: $IMM_DENY_OUT" >&2; exit 1 ;;
+esac
+
+# Verify C ABI `extern(b: Bytes, cb)` synchronous callback invoking `bytesFreeze(b)` isolates snapshot
+# AND returns active borrow count to 0 (verified via 1,048,576 calls on the same call site + nested borrow + IR check)
+cat > "$TMP_DIR/bytes_ffi_freeze.c" << 'EOF'
+#include <stdint.h>
+int64_t sdr_test_bytes_ffi_freeze_cb(uint8_t *buf, int64_t (*freeze_cb)(void)) {
+    int64_t before = freeze_cb();
+    buf[0] = 90;
+    return before;
+}
+EOF
+cat > "$TMP_DIR/bytes_ffi_freeze.sdr" << 'EOF'
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesFromString, bytesPushStr, bytesFreeze, bytesWithPtr, bytesLen, immBytesEmpty, immBytesGet}
+use sys.ffi.{fnPtrTyped}
+
+extern "sdr_test_bytes_ffi_freeze_cb" def cBytesFfiFreeze(b: Bytes, cb: CFnPtr (() -> Int)): Int
+
+def gBuf: Cell Bytes = cell bytesNew()
+def gSnap: Cell ImmBytes = cell immBytesEmpty()
+def gIter: Cell Int = cell 0
+
+def freezeOrNoopCb(): Int = {
+    let k = @gIter;
+    gIter <- k + 1;
+    if (k == 0) {
+        let snap = bytesFreeze(@gBuf);
+        gSnap <- snap;
+        immBytesGet(snap, 0)
+    } else 0
+}
+
+def main(): Void = {
+    let b = bytesFromString("BCDE");
+    gBuf <- b;
+    let cbPtr = fnPtrTyped(freezeOrNoopCb);
+    // Single extern call site exercised 1,048,576 times (> 20-bit borrow limit 1,048,575):
+    // iter 0 freezes `b` inside C callback (detects missing enter);
+    // iters 1..1048575 verify borrow exit returns count to 0 (missing exit hits limit panic).
+    let before = cell 0;
+    let i = cell 0;
+    while (@i < 1048576) {
+        let cur = @i;
+        let r = cBytesFfiFreeze(b, cbPtr);
+        if (cur == 0) before <- r else ();
+        i <- cur + 1
+    };
+    let after = immBytesGet(@gSnap, 0);
+    // Nested `bytesWithPtr` + C ABI borrow with callback freeze
+    let b2 = bytesFromString("MNOP");
+    gBuf <- b2;
+    gIter <- 0;
+    let nestedBefore = bytesWithPtr(b2, (_, _) -> cBytesFfiFreeze(b2, cbPtr));
+    let nestedAfter = immBytesGet(@gSnap, 0);
+    bytesPushStr(b, "XY");
+    let post = bytesFreeze(b);
+    printLn(f"{@before}|{after}|{bytesLen(b)}|{immBytesGet(post, 0)}|{nestedBefore}|{nestedAfter}")
+}
+EOF
+for _opt in O0 O2; do
+    "$SIDRA_BIN" --no-project --no-cache "-$_opt" -e "$TMP_DIR/bytes_ffi_freeze.sdr" -o "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll"
+    python3 - "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll" "$_opt" <<'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+opt = sys.argv[2]
+calls = [m.start() for m in re.finditer(r"call i64 @sdr_test_bytes_ffi_freeze_cb\(", ir)]
+if not calls:
+    raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}]: missing @sdr_test_bytes_ffi_freeze_cb call")
+for idx, pos in enumerate(calls):
+    fn_start = ir.rfind("define ", 0, pos)
+    fn_end = ir.find("\n}\n", pos)
+    if fn_start < 0 or fn_end < 0:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}]: could not locate enclosing function")
+    pre = ir[fn_start:pos]
+    post = ir[pos:fn_end]
+    # Enter check before C call: 20-bit borrow mask, limit check, 42-bit gen mask, +1, store to meta slot
+    for pat, label in [
+        (r"and i64 %\w+, 1048575", "enter borrow mask"),
+        (r"icmp ult i64 %\w+, 1048575", "enter borrow limit check"),
+        (r"and i64 %\w+, 4611686018426339328", "enter 62-bit gen mask"),
+        (r"add nuw nsw i64 %\w+, 1", "enter borrow +1"),
+    ]:
+        if not re.search(pat, pre):
+            raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing {label} before C call")
+    enter_stores = list(re.finditer(r"store i64\s*(%\w+),\s*ptr\s*(%\w+)", pre))
+    if not enter_stores:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing enter store before C call")
+    meta_slot = enter_stores[-1].group(2)
+    # Exit check after C call: 20-bit borrow mask, >0 guard, -1, select, 62-bit gen mask, store to SAME meta slot before rc_drop
+    for pat, label in [
+        (r"and i64 %\w+, 1048575", "exit borrow mask"),
+        (r"icmp ugt i64 %\w+, 0", "exit >0 guard"),
+        (r"sub i64 %\w+, 1", "exit borrow -1"),
+        (r"select i1 %\w+, i64 %\w+, i64 0", "exit clamp select"),
+        (r"and i64 %\w+, 4611686018426339328", "exit 62-bit gen mask"),
+    ]:
+        if not re.search(pat, post):
+            raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing {label} after C call")
+    m_store = re.search(r"store i64\s*%\w+,\s*ptr\s*" + re.escape(meta_slot) + r"(?!\w)", post)
+    m_drop = re.search(r"call void @__sdr_rc_drop_\w+\(ptr\s+" + re.escape(meta_slot) + r"\)", post)
+    if not m_store:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing exit store to {meta_slot} after C call")
+    if not m_drop:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing pinned owner drop for {meta_slot}")
+    if m_store.start() > m_drop.start():
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: exit store occurred after pinned owner drop")
+PY
+    $CC $HOST_CC_TARGET "-$_opt" -Wno-override-module -x ir "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll" -x c "$TMP_DIR/bytes_ffi_freeze.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT"
+    assert_eq "bytes_ffi_freeze_${_opt}" "66|66|0|88|77|77" "$("$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT")"
+done
+
+# POSIX FIFO non-blocking open regression: `readFdOpen` must return Err immediately without blocking
+if [ "${OS:-}" != "Windows_NT" ] && command -v mkfifo >/dev/null 2>&1; then
+    mkfifo "$TMP_DIR/test_rfd_fifo"
+    cat > "$TMP_DIR/rfd_fifo.sdr" << EOF
+use sys.fs.readFdOpen
+def main(): Void = match readFdOpen("$TMP_DIR/test_rfd_fifo") {
+    Err(_) -> printLn("FIFO_ERR_OK"),
+    Ok(_) -> printLn("FIFO_UNEXPECTED_OK"),
+}
+EOF
+    "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/rfd_fifo$EXE_EXT" "$TMP_DIR/rfd_fifo.sdr"
+    FIFO_OUT="$(python3 -c 'import subprocess, sys; p = subprocess.run([sys.argv[1]], timeout=2, capture_output=True, text=True); print(p.stdout.strip())' "$TMP_DIR/rfd_fifo$EXE_EXT")"
+    assert_eq "readfd_fifo_nonblock" "FIFO_ERR_OK" "$FIFO_OUT"
+    rm -f "$TMP_DIR/test_rfd_fifo"
+fi
+
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    for _vmod in std.bytes std.simd std.sha256 sys.fs; do
+        if ! _VOUT="$("$SIDRA_BIN" verify --timeout 30000 "$_vmod" 2>&1)"; then
+            echo "FAIL [verify_${_vmod}]: $_VOUT" >&2
+            exit 1
+        fi
+    done
+    python3 - "$SIDRA_BIN" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+mutants = [
+    ("badBytesIndexValid", """
+pub verified def badBytesIndexValid(len: Int, idx: Int): Bool
+    ensures r -> r <==> (len >= 0 && 0 <= idx && idx < len)
+= len >= 0 && idx >= 0 && idx <= len
+"""),
+    ("badBytesChunkNextEndFloor", """
+pub verified def badBytesChunkNextEndFloor(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi ->
+        curStart <= hi && hi <= totalLen
+        && (remChunks == 1 ==> hi == totalLen)
+        && (curStart == totalLen ==> hi == totalLen)
+        && (curStart < totalLen ==> (hi > curStart && (hi - curStart) == ((totalLen - curStart - 1) / remChunks) + 1))
+= curStart + (totalLen - curStart) / remChunks
+"""),
+    ("badBytesChunkNextEndConstTotal", """
+pub verified def badBytesChunkNextEndConstTotal(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi ->
+        curStart <= hi && hi <= totalLen
+        && (remChunks == 1 ==> hi == totalLen)
+        && (curStart == totalLen ==> hi == totalLen)
+        && (curStart < totalLen ==> (hi > curStart && (hi - curStart) == ((totalLen - curStart - 1) / remChunks) + 1))
+= totalLen
+"""),
+    ("badBytesChunkCountClampOne", """
+pub verified def badBytesChunkCountClampOne(totalLen: Int, requestedChunks: Int): Int
+    requires totalLen >= 0
+    ensures r ->
+        r >= 1
+        && (totalLen <= 1 ==> r == 1)
+        && (requestedChunks <= 1 ==> r == 1)
+        && ((totalLen >= 1 && requestedChunks >= 1 && requestedChunks <= totalLen) ==> r == requestedChunks)
+        && ((totalLen >= 1 && requestedChunks > totalLen) ==> r == totalLen)
+= 1
+"""),
+    ("badSimdTailReadLenZero", """
+pub verified def badSimdTailReadLenZero(remBytes: Int, width: Int): Int
+    requires width > 0
+    ensures r ->
+        0 <= r && r <= width
+        && (remBytes <= 0 ==> r == 0)
+        && ((remBytes > 0 && remBytes < width) ==> r == remBytes)
+        && (remBytes >= width ==> r == width)
+= if (remBytes >= width) width else 0
+"""),
+    ("badSimdCountBatchEnd256", """
+pub verified def badSimdCountBatchEnd256(curOff: Int, len: Int): Int
+    requires len >= 64 && 0 <= curOff && curOff <= len - 64
+    ensures batchEnd ->
+        batchEnd > curOff
+        && batchEnd <= len
+        && ((batchEnd - curOff) % 64 == 0)
+        && ((batchEnd - curOff) / 64 >= 1)
+        && ((batchEnd - curOff) / 64 <= 255)
+        && (batchEnd - curOff <= 16320)
+        && (((len - curOff) >= 16320) ==> (batchEnd - curOff == 16320))
+        && (((len - curOff) < 16320) ==> (len - batchEnd >= 0 && len - batchEnd < 64))
+= {
+    let rem = len - curOff;
+    let groups = rem / 64;
+    let batchGroups = if (groups > 256) 256 else groups;
+    curOff + batchGroups * 64
+}
+"""),
+    ("badSha256FullBlocksWrap", """
+pub verified def badSha256FullBlocksWrap(remBytes: Int): Int
+    requires remBytes >= 0
+    ensures r ->
+        r >= 0
+        && r <= 144115188075855871
+        && r * 64 <= remBytes
+        && remBytes - r * 64 >= 0
+        && remBytes - r * 64 < 64
+= (remBytes / 64) + 288230376151711744
+"""),
+    ("badSha256PadNeedsTwoBlocks", """
+pub verified def badSha256PadNeedsTwoBlocks(blockLen: Int): Bool
+    requires 0 <= blockLen && blockLen < 64
+    ensures r -> r <==> blockLen >= 56
+= blockLen > 56
+"""),
+    ("badBytesFreezeStealWhileBorrowed", """
+pub verified def badBytesFreezeStealWhileBorrowed(st: Int): Bool
+    ensures r ->
+        ((st & 1048575) > 0 ==> !r)
+        && ((st & 1048575) == 0 ==> r)
+= true
+"""),
+    ("badBytesFillCommitIgnoresReentry", """
+pub verified def badBytesFillCommitIgnoresReentry(startGen: Int, curState: Int, curCap: Int, maxLen: Int, written: Int): Int
+    requires maxLen >= 0 && maxLen <= 4611686018427387903 && curCap >= 0
+    ensures act ->
+        (act >= 0 && act <= 3)
+        && ((((curState >>> 20) & 4398046511103) != startGen) <==> act == 3)
+        && ((act == 0) ==> (((curState >>> 20) & 4398046511103) == startGen && 0 <= written && written <= maxLen && written <= curCap))
+        && ((((curState >>> 20) & 4398046511103) == startGen && written < 0) <==> act == 1)
+        && ((((curState >>> 20) & 4398046511103) == startGen && written >= 0 && (written > maxLen || written > curCap)) <==> act == 2)
+= if (written < 0) 1 else if (written <= maxLen && written <= curCap) 0 else 2
+"""),
+    ("badSdriRestoreUserMod", """
+pub verified def badSdriRestoreUserMod(isBuiltinMod: Bool, isNegative: Bool, hasMethods: Bool, isBuiltinAutoConcept: Bool): Bool
+    ensures r ->
+        (r <==> (isBuiltinMod && !isNegative && !hasMethods && isBuiltinAutoConcept))
+        && (!isBuiltinMod ==> !r)
+        && (isNegative ==> !r)
+        && (hasMethods ==> !r)
+        && (!isBuiltinAutoConcept ==> !r)
+= !isNegative && !hasMethods && isBuiltinAutoConcept
+"""),
+    ("badBytesFfiBorrowGuard", """
+pub verified def badBytesFfiBorrowGuard(isFreestanding: Bool, isBytesArg: Bool, hasMetaField: Bool): Bool
+    ensures r ->
+        (isFreestanding ==> !r)
+        && (!isBytesArg ==> !r)
+        && (!hasMetaField ==> !r)
+        && (r <==> (!isFreestanding && isBytesArg && hasMetaField))
+= false
+"""),
+    ("badBytesBorrowEnterAllowsSteal", """
+pub verified def badBytesBorrowEnterAllowsSteal(st: Int): Int
+    requires (st & 1048575) < 1048575
+    ensures r ->
+        (r & 1048575) == (st & 1048575) + 1
+        && (r & 1048575) > 0
+        && ((r & 1048575) != 0)
+= st
+"""),
+    ("badBytesStateBumpGenXor", """
+pub verified def badBytesStateBumpGenXor(st: Int): Int
+    requires ((st >>> 20) & 4398046511103) < 4398046511103
+    ensures r ->
+        (r & 1048575) == (st & 1048575)
+        && ((r >>> 20) & 4398046511103) == ((st >>> 20) & 4398046511103) + 1
+        && ((r >>> 20) & 4398046511103) > ((st >>> 20) & 4398046511103)
+= st ^ 1048576
+"""),
+    ("badBytesFfiMetaPlanWrongLayout", """
+pub data BfLayout { BfNone, BfExtract, BfInline, BfBoxed } : Eq
+pub verified def badBytesFfiMetaPlanWrongLayout(
+    isFreestanding: Bool,
+    isBytesArg: Bool,
+    hasMetaField: Bool,
+    isUnboxedStruct: Bool,
+    hasInlineCellSpec: Bool,
+    metaFieldIsInline: Bool
+): (Bool, BfLayout, Int)
+    ensures res -> match res {
+        (needsPin, metaAccess, metaIdx) ->
+            (needsPin <==> (!isFreestanding && isBytesArg))
+            && ((metaAccess != BfNone) <==> (!isFreestanding && isBytesArg && hasMetaField))
+            && ((metaAccess != BfNone) ==> (needsPin && metaIdx == 3))
+            && (((!isFreestanding && isBytesArg && hasMetaField) && isUnboxedStruct) ==> metaAccess == BfExtract)
+    }
+= {
+    let needsPin = !isFreestanding && isBytesArg;
+    let needsGuard = !isFreestanding && isBytesArg && hasMetaField;
+    if (!needsGuard) (needsPin, BfNone, -1)
+    else (needsPin, BfBoxed, 3)
+}
+"""),
+]
+
+for fn_name, src in mutants:
+    path = os.path.join(tmp_dir, f"neg_{fn_name}.sdr")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    proc = subprocess.run([sidra_bin, "verify", "--no-project", "--timeout", "15000", "--json", path], capture_output=True, text=True)
+    if proc.returncode == 0:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected non-zero exit from sidra verify")
+    data = json.loads(proc.stdout)
+    if data.get("ok") is not False or data.get("failed", 0) < 1 or data.get("unknown", 0) != 0:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected ok=false, failed>=1, unknown=0, got:\n{proc.stdout}")
+    fns = [r for r in data.get("fn_summaries", []) if r.get("fn") == fn_name]
+    if not fns:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: missing fn_summaries entry in:\n{proc.stdout}")
+    entry = fns[0]
+    obs = [o for o in data.get("obligations", []) if o.get("fn") == fn_name]
+    refuted = [o for o in obs if o.get("status") == "failed" and o.get("verdict") == "refuted" and o.get("reason") == "counterexample_found" and o.get("counterexample")]
+    if entry.get("status") != "failed" or entry.get("verdict") != "refuted" or not refuted:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected failed/refuted with counterexample_found, got summary={entry}, obs={obs}")
+PY
+fi
+echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)

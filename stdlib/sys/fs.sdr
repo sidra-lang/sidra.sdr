@@ -2,7 +2,8 @@
 // including single-shot `fstat` `readFile` and zero-copy read-only `Mmap` views.
 
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr, bytesFillFrom, bytesFillRequestValid, immBytesEmpty, immBytesFromForeignPtr, bytesIndexValid, bytesRangeValid}
+use std.simd.{SimdByteSet, simdCountBytePtr, simdFindBytePtr, simdFindByteSet16Ptr}
 use std.list.listRev
 use std.path.{isWinHost, isSepByte, hasDrivePrefix, trimTrailingSlashStyle}
 
@@ -26,6 +27,11 @@ extern "sdr_sys_file_size" def c_file_size(path: String): Int
 extern "sdr_sys_fp_size" def c_fp_size(fp: Ptr): Int
 extern "sdr_sys_mmap_open_len" def c_mmap_open_len(path: String, outLen: local Ptr): Option Ptr
 extern "sdr_sys_mmap_close" def c_mmap_close(ptr: local Ptr, len: Int): Int32
+extern "sdr_sys_mmap_open_owned" def c_mmap_open_owned(path: String, outLen: local Ptr): Option Ptr
+extern "sdr_sys_mmap_unmap_fn" def c_mmap_unmap_fn(): Ptr
+extern "sdr_sys_rfd_open" def c_rfd_open(path: String, outSize: local Ptr): Option Ptr
+extern "sdr_sys_rfd_read_at" def c_rfd_read_at(rfd: local Ptr, off: Int, dst: local Ptr, count: Int): Int
+extern "sdr_sys_rfd_close_fn" def c_rfd_close_fn(): Ptr
 extern "sdr_sys_write_atomic" def c_write_atomic(path: String, buf: String, len: Int, mode: Int32): Int32
 extern "sdr_sys_rename" def c_rename(src: String, dst: String): Int32
 extern "sdr_sys_chmod" def c_chmod(path: String, mode: Int32): Int32
@@ -359,16 +365,39 @@ pub verified def mmapLen(m: local Mmap): Int = m.len
 
 /// Read unsigned byte (`0..255`) at `idx` with bounds checking.
 pub def mmapByteAt(m: local Mmap, idx: Int): Int =
-    if (idx < 0 || idx >= m.len) {
+    if (!bytesIndexValid(m.len, idx)) {
         panic("Mmap index out of bounds")
     } else match m.ptr {
         None -> panic("Mmap index out of bounds"),
         Some(p) -> ptrByteAt(p, idx),
     }
 
+/// Borrow the read-only memory-mapped byte view as a scoped `(local Ptr, Int)` without copying.
+/// For empty (`len == 0`) files, passes a safe non-null dummy `local Ptr` with `len = 0`.
+/// The `local Ptr` is scoped to `f`, and `withMmap` guarantees the mapping stays valid across `f`.
+pub def mmapWithPtr(m: local Mmap, f: (local Ptr, Int) ->[local] r / e): r / e = match m.ptr {
+    None -> {
+        let dummy = local stackBytes(1);
+        f(dummy, 0)
+    },
+    Some(p) -> f(p, m.len),
+}
+
+/// Count occurrences of `byte` (`0..255`) in `m` with zero file copy using 64-byte unrolled `U8x16` SIMD.
+pub def mmapCountByte(m: local Mmap, byte: Int): Int =
+    mmapWithPtr(m, (p, n) -> simdCountBytePtr(p, n, byte))
+
+/// Find the first byte offset `>= start` in `m` equal to `byte`, or `-1` if not found (zero copy, 64B SIMD).
+pub def mmapFindByte(m: local Mmap, start: Int, byte: Int): Int =
+    mmapWithPtr(m, (p, n) -> simdFindBytePtr(p, n, start, byte))
+
+/// Find the first byte offset `>= start` in `m` matching `SimdByteSet` `bs`, or `-1` if not found (zero copy, SIMD).
+pub def mmapFindByteSet16(m: local Mmap, start: Int, bs: SimdByteSet): Int =
+    mmapWithPtr(m, (p, n) -> simdFindByteSet16Ptr(p, n, start, bs))
+
 /// Copy `count` bytes from `m[off .. off + count)` into a freshly allocated `Bytes` buffer.
 pub def mmapReadBytes(m: local Mmap, off: Int, count: Int): Bytes =
-    if (off < 0 || count < 0 || off > m.len - count) {
+    if (!bytesRangeValid(m.len, off, count)) {
         panic("Mmap slice out of bounds")
     } else {
         let out = bytesZeroed(count);
@@ -424,4 +453,80 @@ pub def withMmap(path: String, f: (local Mmap) ->[local] a / e): Result a String
             };
             Ok(f(m))
         },
+    }
+
+/// Map `path` read-only into a zero-copy, sliceable, `Send`-safe `ImmBytes`.
+/// The OS mapping stays alive across threads as long as any derived `ImmBytes` slice is live,
+/// and is deterministically unmapped when the last reference is dropped.
+pub def mmapBytes(path: String): Result ImmBytes String = {
+    let lenPtr = local stackBytes(8);
+    ptrWriteI64Le(lenPtr, 0, -1);
+    let mapped = c_mmap_open_owned(path, lenPtr);
+    let sz = ptrReadI64Le(lenPtr, 0);
+    if (sz < 0) Err("failed to mmap file: " + path)
+    else if (sz == 0) Ok(immBytesEmpty())
+    else match mapped {
+        None -> Err("failed to mmap file: " + path),
+        Some(p) -> {
+            let fp = foreignPtrNew(p, c_mmap_unmap_fn(), sz);
+            Ok(immBytesFromForeignPtr(fp, sz))
+        },
+    }
+}
+
+/// Verified `readFdReadAt` request bounds: `off >= 0`, `0 <= maxBytes <= 2^62 - 1`,
+/// and `off + maxBytes` does not overflow signed 64-bit `Int`.
+pub verified def readFdRequestValid(off: Int, maxBytes: Int): Bool
+    ensures r ->
+        (r <==> (off >= 0 && bytesFillRequestValid(maxBytes) && off <= 9223372036854775807 - maxBytes))
+        && (r ==> (off + maxBytes >= off))
+        && ((off < 0 || maxBytes < 0 || maxBytes > 4611686018427387903) ==> !r)
+= off >= 0 && bytesFillRequestValid(maxBytes) && off <= 9223372036854775807 - maxBytes
+
+/// Thread-safe (`Send`) read-only regular file handle supporting positioned reads (`pread` on POSIX,
+/// explicit-offset `OVERLAPPED` `ReadFile` on Windows).
+/// Backed by an RC-managed `ForeignPtr` that deterministically closes the OS handle when the last reference is dropped.
+pub opaque data ReadFd {
+    handle: ForeignPtr,
+    size: Int,
+}
+
+instance Send ReadFd
+
+/// Open regular file `path` read-only for positioned reads (`readFdReadAt`) across threads.
+/// Rejects directories, FIFOs, and non-regular files without blocking.
+pub def readFdOpen(path: String): Result ReadFd String = {
+    let szPtr = local stackBytes(8);
+    ptrWriteI64Le(szPtr, 0, -1);
+    let raw = c_rfd_open(path, szPtr);
+    let sz = ptrReadI64Le(szPtr, 0);
+    if (sz < 0) Err("failed to open file: " + path)
+    else match raw {
+        None -> Err("failed to open file: " + path),
+        Some(p) -> Ok(ReadFd { handle: foreignPtrNew(p, c_rfd_close_fn(), 0), size: sz }),
+    }
+}
+
+/// Return the regular file size in bytes observed when `fd` was opened.
+pub def readFdSize(fd: ReadFd): Int = fd.size
+
+/// Read up to `maxBytes` bytes starting at byte offset `off` from `fd` into reusable buffer `dst`.
+/// Each call reads from the supplied byte offset (`pread` on POSIX; explicit-offset `OVERLAPPED` `ReadFile` on
+/// Windows — note that Win32 synchronous `ReadFile` still updates the OS handle's internal file pointer).
+/// Observes live OS EOF consistently even if the underlying file grows after `readFdOpen`.
+/// Updates `bytesLen(dst)` to the number of bytes read (`0` at EOF) and returns that count; may return fewer
+/// than `maxBytes` bytes on EOF or short read (if an I/O error occurs after reading >0 bytes, returns the
+/// positive count read so far; returns `Err` when an I/O error occurs before any byte is read).
+pub def readFdReadAt(fd: ReadFd, off: Int, dst: Bytes, maxBytes: Int): Result Int String =
+    if (!readFdRequestValid(off, maxBytes)) {
+        Err("readFdReadAt: invalid offset or length")
+    } else if (maxBytes == 0) {
+        let _ = bytesFillFrom(dst, 0, (_, _) -> 0);
+        Ok(0)
+    } else {
+        let n = withForeignPtr(fd.handle, rfdPtr ->
+            bytesFillFrom(dst, maxBytes, (bufPtr, cap) -> c_rfd_read_at(rfdPtr, off, bufPtr, cap))
+        );
+        if (n < 0) Err("readFdReadAt failed")
+        else Ok(n)
     }
