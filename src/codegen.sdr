@@ -84,9 +84,11 @@ pub use codegen.ir.{
     ScopedArrayLayout, nativeScopedArrayLayout
 }
 use builtins.isFreestandingMode
+use core.rc.kernel.{RcMode, RcNone}
 use codegen.rc_layout.{rcImmortalHeaderWord}
 use codegen.rc_emit.{
-    rcClassifyTy, rcModeForTy, emitRcDupPtr, emitRcDropPtr, emitRcDupValue, emitRcDropValue, emitRcMarkGlobalImmortal,
+    rcClassifyTy, rcModeForTy, rcClassifyDirectPtrOp, emitRcPtrBatch,
+    emitRcDupPtr, emitRcDropPtr, emitRcDupValue, emitRcDropValue, emitRcMarkGlobalImmortal,
     emitRcAllocAdt, emitRcAllocClosure, emitDropBoxedAdtFields,
     emitRcFreeTok, emitRcResetAdt, emitRcReuseConstructAdt,
     emitJoinCleanupsTo, emitRcDescTableAndCtors
@@ -2157,6 +2159,78 @@ def genExpr(
     inTail: Bool
 ): String = genExprCore(mctx, fctx, tm, locals, inTail, None, None)
 
+def genExprArgList(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    args: List TaggedTerm,
+    locals: List (String, VarSlot)
+): List String =
+    if (mctx.mcDebug || isFreestandingMode()) {
+        listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false))
+    } else {
+        let valsRev: Cell (List String) = cell Nil;
+        let runActive = cell false;
+        let runMode: Cell RcMode = cell RcNone;
+        let runCyc = cell false;
+        let runPtrsRev: Cell (List String) = cell Nil;
+        let flushDups = () ->
+            if (@runActive) {
+                let ps = listRev(@runPtrsRev);
+                runPtrsRev <- Nil;
+                runActive <- false;
+                emitRcPtrBatch(mctx, fctx, false, @runMode, @runCyc, ps)
+            };
+        forEach(args, (a: TaggedTerm) ->
+            match a.tnode {
+                TmRcDup(inner, mode) -> match inner.tnode {
+                    TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+                        Some(slot) -> match rcClassifyDirectPtrOp(mctx, schemeBody(inner.tscm), false, mode) {
+                            Some((em, cyc)) -> {
+                                let pv = readVarSlot(fctx, slot);
+                                valsRev <- Cons(pv, @valsRev);
+                                if (@runActive && @runMode == em && @runCyc == cyc) {
+                                    runPtrsRev <- Cons(pv, @runPtrsRev)
+                                } else {
+                                    flushDups();
+                                    runActive <- true;
+                                    runMode <- em;
+                                    runCyc <- cyc;
+                                    runPtrsRev <- Cons(pv, Nil)
+                                }
+                            },
+                            None -> {
+                                flushDups();
+                                valsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @valsRev)
+                            },
+                        },
+                        None -> {
+                            flushDups();
+                            valsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @valsRev)
+                        },
+                    },
+                    _ -> {
+                        flushDups();
+                        valsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @valsRev)
+                    },
+                },
+                TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+                    Some(slot) -> valsRev <- Cons(readVarSlot(fctx, slot), @valsRev),
+                    None -> valsRev <- Cons(llvmZeroValue(getValLlvmType(mctx.mcLayout, schemeBody(a.tscm))), @valsRev),
+                },
+                TmLit(LitUnit) ->
+                    valsRev <- Cons(llvmZeroValue(getValLlvmType(mctx.mcLayout, schemeBody(a.tscm))), @valsRev),
+                TmLit(lit) ->
+                    valsRev <- Cons(genLit(mctx, lit), @valsRev),
+                _ -> {
+                    flushDups();
+                    valsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @valsRev)
+                },
+            }
+        );
+        flushDups();
+        listRev(@valsRev)
+    }
+
 data EvaluatedExternArg {
     EeaInlineCell(Type, Type, CAbiParamMode, String, String, Bool),
     EeaVal(TaggedTerm, Type, Type, CAbiParamMode, String),
@@ -2279,7 +2353,7 @@ def genExprCore(
 
         TmTuple(elems) -> {
             let tupleLlvm = getValLlvmType(mctx.mcLayout, schemeBody(tm.tscm));
-            let elemVals = listMap(elems, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+            let elemVals = genExprArgList(mctx, fctx, elems, locals);
             emitInsertUnboxedFields(fctx, tupleLlvm, "undef", 0, 0, elemVals, listMap(elems, el -> schemeBody(el.tscm)))
         },
 
@@ -2602,7 +2676,7 @@ def genExprCore(
 
         TmApplyCls(callee, args) -> {
             let calleePtr = genExpr(mctx, fctx, callee, locals, false);
-            let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+            let argVals = genExprArgList(mctx, fctx, args, locals);
             let argTys = listMap(args, (a: TaggedTerm) -> getValLlvmType(mctx.mcLayout, schemeBody(a.tscm)));
             let fvsPtr = emitClosureFvsPtr(fctx, calleePtr);
             let fnEntryPtr = emitClosureFnSlot(fctx, calleePtr);
@@ -2631,7 +2705,7 @@ def genExprCore(
 
         TmApplyDir(funDecl, args) -> match trmcOpt {
             Some(tctx) if (funDecl.vname == tctx.ntcPlan.tpFnName && listLen(args) == tctx.ntcPlan.tpParamCount) -> {
-                let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                let argVals = genExprArgList(mctx, fctx, args, locals);
                 emitTrmcStoreParamsAndLoop(fctx, tctx, argVals);
                 "null"
             },
@@ -2918,7 +2992,7 @@ def genExprCore(
                             let isIoFn =
                                 calleeName == "printLn" || calleeName == "putNumber"
                                 || calleeName == "putFloat" || calleeName == "putF32" || calleeName == "putChar";
-                            let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                            let argVals = genExprArgList(mctx, fctx, args, locals);
                             let argTys = listMap(args, (a: TaggedTerm) -> getValLlvmType(mctx.mcLayout, schemeBody(a.tscm)));
                             let fastTarget = match mapGet(mctx.mcFns, calleeName) {
                                 Some(targetFd) -> isFastDirectFn(mctx, targetFd),
@@ -2989,10 +3063,71 @@ def genExprCore(
                 if (isTrmc) "null" else "0"
             } else {
                 let ret = cell "0";
+                let runActive = cell false;
+                let runIsDrop = cell false;
+                let runMode: Cell RcMode = cell RcNone;
+                let runCyc = cell false;
+                let runPtrsRev: Cell (List String) = cell Nil;
+                let flushRcRun = () ->
+                    if (@runActive) {
+                        let ps = listRev(@runPtrsRev);
+                        runPtrsRev <- Nil;
+                        runActive <- false;
+                        emitRcPtrBatch(mctx, fctx, @runIsDrop, @runMode, @runCyc, ps)
+                    };
                 eachListIndexed(items, (i: Int, it: TaggedTerm) -> {
                     let isLast = i + 1 == n;
-                    ret <- genExprCore(mctx, fctx, it, locals, effInTail && isLast, None, if (isLast) trmcOpt else None)
+                    let batchItemOpt: Option (Bool, RcMode, Bool, String) =
+                        if (mctx.mcDebug || isFreestandingMode()) None
+                        else match it.tnode {
+                            TmRcDrop(inner, mode) if (!isLast || (!isTrmc && match trmcOpt { None -> true, Some(_) -> false })) ->
+                                match inner.tnode {
+                                    TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+                                        Some(slot) -> match rcClassifyDirectPtrOp(mctx, schemeBody(inner.tscm), true, mode) {
+                                            Some((em, cyc)) -> Some((true, em, cyc, readVarSlot(fctx, slot))),
+                                            None -> None,
+                                        },
+                                        None -> None,
+                                    },
+                                    _ -> None,
+                                },
+                            TmRcDup(inner, mode) if (!isLast) ->
+                                match inner.tnode {
+                                    TmVar(vn) -> match lookupVarSlot(locals, mctx, vn) {
+                                        Some(slot) -> match rcClassifyDirectPtrOp(mctx, schemeBody(inner.tscm), false, mode) {
+                                            Some((em, cyc)) -> Some((false, em, cyc, readVarSlot(fctx, slot))),
+                                            None -> None,
+                                        },
+                                        None -> None,
+                                    },
+                                    _ -> None,
+                                },
+                            _ -> None,
+                        };
+                    match batchItemOpt {
+                        Some((isDrop, em, cyc, pv)) -> {
+                            if (@runActive && @runIsDrop == isDrop && @runMode == em && @runCyc == cyc) {
+                                runPtrsRev <- Cons(pv, @runPtrsRev)
+                            } else {
+                                flushRcRun();
+                                runActive <- true;
+                                runIsDrop <- isDrop;
+                                runMode <- em;
+                                runCyc <- cyc;
+                                runPtrsRev <- Cons(pv, Nil)
+                            };
+                            if (isLast) {
+                                flushRcRun();
+                                ret <- "0"
+                            }
+                        },
+                        None -> {
+                            flushRcRun();
+                            ret <- genExprCore(mctx, fctx, it, locals, effInTail && isLast, None, if (isLast) trmcOpt else None)
+                        },
+                    }
                 });
+                flushRcRun();
                 @ret
             }
         },
@@ -3414,7 +3549,7 @@ def genExprCore(
                     "0"
                 },
                 Some(tgt) -> {
-                    let argVals = listMap(args, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                    let argVals = genExprArgList(mctx, fctx, args, locals);
                     if (!curBlockHasTerm(fctx)) {
                         emitJoinCleanupsTo(mctx, fctx, tgt.ljCleanupDepth);
                         let predLbl = blockLabel(fctx, getInsertBlock(fctx));
@@ -3440,7 +3575,7 @@ def genExprCore(
             let resTy = schemeBody(tm.tscm);
             match unboxedAdtSpec(mctx.mcLayout, resTy) {
                 Some(spec) -> {
-                    let fieldVals = listMap(fields, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                    let fieldVals = genExprArgList(mctx, fctx, fields, locals);
                     let structLlvm = getValLlvmType(mctx.mcLayout, resTy);
                     match spec.uaKind {
                         UaZst -> "0",
@@ -3476,7 +3611,7 @@ def genExprCore(
                     Some(nb) -> match fields {
                         Nil -> "null",
                         _ -> {
-                            let fieldVals = listMap(fields, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                            let fieldVals = genExprArgList(mctx, fctx, fields, locals);
                             let (payloadStructTy, adtByteSz, _) = getNullableBoxedPayloadLayout(mctx.mcLayout, nb, mctx.mcPtrSize);
                             let useStack =
                                 if (isRecursiveAdt(mctx.mcEscape, adtName)) false
@@ -3510,7 +3645,7 @@ def genExprCore(
                         _ -> match lookupInlineCellAdtSpec(mctx.mcLayout, resTy) {
                             Some(spec) ->
                                 if (isContainerOwnerBinding(fctx, directLetVar)) {
-                                    let fieldVals = listMap(fields, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                                    let fieldVals = genExprArgList(mctx, fctx, fields, locals);
                                     let ptrStructTy = formatLlvmStructType(listMap(fieldTys, _ -> "ptr"));
                                     let adtPtr = emitEntryAllocaAlign8(fctx, ptrStructTy);
                                     eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: String, _: Type) -> {
@@ -3538,7 +3673,7 @@ def genExprCore(
                                         _ -> fs,
                                     };
                                     let evalTerms = buildEvalFields(fields, spec.icaFieldElems);
-                                    let fieldVals = listMap(evalTerms, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                                    let fieldVals = genExprArgList(mctx, fctx, evalTerms, locals);
                                     let (adtStorageTy, adtByteSz, _, payloadStructTy) =
                                         emittedInlinePayload(mctx, resTy, adtName, typeArgs);
                                     let useStack =
@@ -3593,7 +3728,7 @@ def genExprCore(
                                     adtPtr
                                 },
                             None -> {
-                                let fieldVals = listMap(fields, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                                let fieldVals = genExprArgList(mctx, fctx, fields, locals);
                                 let (adtStorageTy, adtByteSz, adtPayloadOff) = emittedAdtStorageWithOff(mctx, adtName, typeArgs);
                                 let isTaglessSingle = isTaglessSingleCtorAdt(mctx.mcAdtReg, adtName);
                                 let useStack =
@@ -3862,7 +3997,7 @@ def genExprCore(
                 Some((tctx, step)) -> { emitTrmcCtorStep(mctx, fctx, tctx, step, locals); "null" },
                 None -> {
                     let resTy = schemeBody(tm.tscm);
-                    let fieldVals = listMap(fields, (a: TaggedTerm) -> genExpr(mctx, fctx, a, locals, false));
+                    let fieldVals = genExprArgList(mctx, fctx, fields, locals);
                     let tokPtr = match lookupVarSlot(locals, mctx, tokNm) {
                         Some(slot) -> readVarSlot(fctx, slot),
                         None -> "null",
@@ -5066,7 +5201,7 @@ def emitTrmcCtorStep(
     };
     let evalRecArgs = () -> {
         let recLocals = evalRcStmts(step.tcsPreRcStmts, locals);
-        recArgValsCell <- listMap(step.tcsRecArgs, (a: TaggedTerm) -> genExpr(mctx, fctx, a, recLocals, false));
+        recArgValsCell <- genExprArgList(mctx, fctx, step.tcsRecArgs, recLocals);
         evalRcStmts(step.tcsPostLetRcStmts, recLocals)
     };
     let fieldLocals = if (step.tcsIsLetForm) evalRecArgs() else locals;
@@ -6153,6 +6288,13 @@ def makeRawModEmitCtx(
         mcClsThunks: cell Nil,
         mcRcDescs: cell Nil,
         mcRcDescMap: mapNew(),
+        mcRcDropBodyMap: mapNew(),
+        mcRcVisitBodyMap: mapNew(),
+        mcRcDescPairMap: mapNew(),
+        mcRcAggBodyMap: mapNew(),
+        mcRcResetBodyMap: mapNew(),
+        mcHasRcCollisionFallback: cell false,
+        mcUsedAttrNoInline: cell false,
         mcRcTypeKindMemo: mapNew(),
         mcRcNonSendMemo: mapNew(),
         mcRcTypeModeMemo: mapNew(),
@@ -6932,6 +7074,8 @@ def finalizeModuleIrWithSynth(out: Bytes, mctx: ModEmitCtx, synthStrOpt: Option 
     bytesPushBytes(out, fnsBuf);
     if (mctx.mcCompact && mapLen(mctx.mcInlineHelpers) > 0)
         bytesPushStr(out, "attributes #0 = { alwaysinline nounwind" + formatX64SimdAttr(mctx) + " }\n");
+    if (mctx.mcCompact && @mctx.mcUsedAttrNoInline)
+        bytesPushStr(out, "attributes #1 = { noinline }\n");
     if (mctx.mcDebug) {
         dbgFlushDeferredTypes(mctx);
         bytesPushStr(out, "declare void @llvm.dbg.declare(metadata, metadata, metadata) nounwind readnone speculatable willreturn\n\n");

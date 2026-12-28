@@ -1324,6 +1324,11 @@ def _submit_d1_tasks(
         (repo_root / "src" / "core" / "rc" / "cycle_kernel.sdr", [
             "rcTypeMayFormCycleDecision",
         ], 1),
+        (repo_root / "src" / "codegen" / "rc_layout.sdr", [
+            "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
+            "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcDropDescChildPolicy",
+            "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
+        ], 12),
     ]:
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
@@ -2528,6 +2533,99 @@ def _submit_d1_rc_w1_w3(
 
         for mname, old_s, new_s, fn_nm in p3_k_mutants:
             pool.submit(_run_p3_k_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p3_k:{mname}", weight=8)
+
+        rc_layout_path = repo_root / "src" / "codegen" / "rc_layout.sdr"
+        rc_layout_base = rc_layout_path.read_text(encoding="utf-8")
+        p4_layout_mutants = [
+            (
+                "p4_field_off_unaligned",
+                "= (curOff + fieldAlign - 1) & (0 - fieldAlign)",
+                "= curOff",
+                "rcStructFieldByteOffset",
+            ),
+            (
+                "p4_next_cursor_ignores_align",
+                "= rcStructFieldByteOffset(curOff, fieldAlign) + fieldSize",
+                "= curOff + fieldSize",
+                "rcStructNextCursor",
+            ),
+            (
+                "p4_batch_chunk_overshoots",
+                "= if (rem >= 4) 4 else rem",
+                "= 4",
+                "rcBatchChunkSize",
+            ),
+            (
+                "p4_reuse_site_skips_trmc_hole",
+                "= if (sameTag && !isTrmcHole && isSkipped) RfsMissOnly else RfsMergedTail",
+                "= if (sameTag && isSkipped) RfsMissOnly else RfsMergedTail",
+                "rcReuseFieldStoreSite",
+            ),
+            (
+                "p4_reuse_site_skips_cross_tag",
+                "= if (sameTag && !isTrmcHole && isSkipped) RfsMissOnly else RfsMergedTail",
+                "= if (!isTrmcHole && isSkipped) RfsMissOnly else RfsMergedTail",
+                "rcReuseFieldStoreSite",
+            ),
+            (
+                "p4_loop_step_exceeds_budget",
+                "= if (loopDepth > 0 && !mayCycle && usedInFn < budget) (RcCallInline, usedInFn + 1)",
+                "= if (loopDepth > 0 && !mayCycle && usedInFn <= budget) (RcCallInline, usedInFn + 1)",
+                "rcLoopSiteStep",
+            ),
+            (
+                "p4_loop_step_inlines_cycle",
+                "= if (loopDepth > 0 && !mayCycle && usedInFn < budget) (RcCallInline, usedInFn + 1)",
+                "= if (loopDepth > 0 && usedInFn < budget) (RcCallInline, usedInFn + 1)",
+                "rcLoopSiteStep",
+            ),
+            (
+                "p4_desc_child_inlines_cycle",
+                "= if (rcFieldCount >= 1 && rcFieldCount <= 4 && !childMayCycle) RcCallInline else RcCallOutline",
+                "= if (rcFieldCount >= 1 && rcFieldCount <= 4) RcCallInline else RcCallOutline",
+                "rcDropDescChildPolicy",
+            ),
+            (
+                "p4_desc_child_inlines_large",
+                "= if (rcFieldCount >= 1 && rcFieldCount <= 4 && !childMayCycle) RcCallInline else RcCallOutline",
+                "= if (rcFieldCount >= 1 && rcFieldCount <= 8 && !childMayCycle) RcCallInline else RcCallOutline",
+                "rcDropDescChildPolicy",
+            ),
+            (
+                "p4_flat_shared_allows_empty",
+                "= nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096",
+                "= nOffsets >= 0 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096",
+                "rcDescCanUseFlatSharedName",
+            ),
+            (
+                "p4_flat_walk_budget_no_decrement",
+                "= if (remBudget > 0) (true, remBudget - 1) else (false, 0)",
+                "= if (remBudget > 0) (true, remBudget) else (false, 0)",
+                "rcFlatWalkStepBudget",
+            ),
+        ]
+
+        def _run_p4_layout_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in rc_layout_base, f"Wave P4 rc_layout mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_p4lay_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
+                mp.write_text(rc_layout_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"Wave P4 rc_layout mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert len(failed_obs) == 1, (mname, dm)
+                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
+                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
+                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
+
+        for mname, old_s, new_s, fn_nm in p4_layout_mutants:
+            pool.submit(_run_p4_layout_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p4_layout:{mname}", weight=8)
 
 
 def _submit_d1_rc_w4_w5(

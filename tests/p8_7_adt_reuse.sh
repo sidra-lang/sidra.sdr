@@ -314,8 +314,9 @@ assert "@__sdr_rc_reuse_take" in ir, "missing @__sdr_rc_reuse_take in p87_pos.ll
 assert "@__sdr_rc_free_tok" in ir, "missing @__sdr_rc_free_tok in p87_pos.ll"
 assert "@llvm.launder.invariant.group.p0" in ir, "missing @llvm.launder.invariant.group.p0 in p87_pos.ll"
 
-# In `bumpBigStateOnce` (9 fields, only bsA & bsB change): hit branch must store at most 2 fields
-# (7 unchanged fields elided!), while miss branch stores all 9 fields.
+# In `bumpBigStateOnce` (9 fields, only bsA & bsB change): hit path must store at most 2 fields
+# (7 unchanged fields elided!), while miss path stores all 9 fields. Modified fields may be
+# shared once in the merged `reuse.done` tail after `phi [claimed, fresh]`.
 m = re.search(r'^define [^\n]*@"?[^"\s(]*bumpBigStateOnce[^"\s(]*"?\(.*?^\}', ir, re.M | re.S)
 assert m, "bumpBigStateOnce not found in IR"
 fn_ir = m.group(0)
@@ -326,9 +327,19 @@ hit_lbl, miss_lbl = m_br.group(1), m_br.group(2)
 m_hit = re.search(r'\n' + re.escape(hit_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
 m_miss = re.search(r'\n' + re.escape(miss_lbl) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
 assert m_hit and m_miss, "missing hit/miss blocks in bumpBigStateOnce"
+m_done_br = re.search(r'br label\s*%([\w.]+)', m_hit.group(1))
+done_stores = 0
+if m_done_br:
+    m_done = re.search(r'\n' + re.escape(m_done_br.group(1)) + r':\n(.*?)(?:\n[A-Za-z0-9_.-]+:|\n\})', fn_ir, re.S)
+    if m_done:
+        done_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_done.group(1)))
 hit_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_hit.group(1)))
 miss_stores = len(re.findall(r'\bstore\b|\bcall void\s*@', m_miss.group(1)))
-assert hit_stores <= 2 and miss_stores >= 9, f"expected unchanged-field elision (hit_stores={hit_stores} <= 2, miss_stores={miss_stores} >= 9)"
+hit_total = hit_stores + done_stores
+miss_total = miss_stores + done_stores
+assert hit_total <= 2 and miss_total >= 9 and hit_stores == 0 and done_stores == 2, (
+    f"expected unchanged-field elision with shared tail (hit={hit_stores}, miss={miss_stores}, done={done_stores})"
+)
 
 # Verify cross-type `convertAtoB` stamps disjoint 32-bit `meta32` atomically at payload-4 on reuse hit!
 m_ct = re.search(r'^define [^\n]*@"?[^"\s(]*convertAtoB[^"\s(]*"?\(.*?^\}', ir, re.M | re.S)
