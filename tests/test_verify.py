@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -11,8 +13,59 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 from pathlib import Path
+
+_PRINT_LOCK = threading.Lock()
+
+
+def _safe_print(msg: str, *, file=None) -> None:
+    with _PRINT_LOCK:
+        print(msg, file=file or sys.stdout, flush=True)
+
+
+class _TaskScheduler:
+    """Collects independent verification tasks with deterministic IDs and weights.
+
+    Supports both full execution (LPT-ordered across a ThreadPoolExecutor) and
+    zero-drop, zero-duplicate greedy LPT sharding (`--shard I/N`).
+    """
+
+    def __init__(self) -> None:
+        self._tasks: list[tuple[int, int, str, object, tuple, dict]] = []
+
+    def submit(self, fn, *args, name: str | None = None, weight: int = 10, **kwargs) -> None:
+        tid = len(self._tasks)
+        label = name or getattr(fn, "__name__", repr(fn))
+        self._tasks.append((tid, weight, label, fn, args, kwargs))
+
+    @property
+    def tasks(self) -> list[tuple[int, int, str, object, tuple, dict]]:
+        return self._tasks
+
+    def partition(self, shard_total: int) -> list[list[tuple[int, int, str, object, tuple, dict]]]:
+        buckets: list[list[tuple[int, int, str, object, tuple, dict]]] = [[] for _ in range(shard_total)]
+        loads = [0] * shard_total
+        for task in sorted(self._tasks, key=lambda t: (-t[1], t[0])):
+            b = min(range(shard_total), key=lambda k: loads[k])
+            buckets[b].append(task)
+            loads[b] += task[1]
+        return buckets
+
+
+def _parse_shard_spec(spec: str) -> tuple[int, int] | None:
+    s = spec.strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d+)/(\d+)$", s)
+    if not m:
+        raise ValueError(f"invalid shard '{spec}': expected '<index>/<total>' (1-based)")
+    idx, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or idx < 1 or idx > total:
+        raise ValueError(f"invalid shard '{spec}': require 1 <= index <= total")
+    return idx, total
 
 
 def run(
@@ -56,7 +109,7 @@ def fn_ir_block(ir_text: str, fn_name: str) -> str:
     return ir_text[start:end + 2]
 
 
-import concurrent.futures
+# Note: concurrent.futures already imported at top.
 
 
 def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path) -> None:
@@ -1242,11 +1295,11 @@ def _submit_d1_tasks(
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
     # Submit heaviest positive D1 jobs first (LPT order)
-    futs.append(pool.submit(_d1_whole_repo_wired))
-    futs.append(pool.submit(_d1_wave2a_theorems))
-    futs.append(pool.submit(_d1_tv_wired_and_fn_filter))
-    futs.append(pool.submit(_d1_conc))
-    futs.append(pool.submit(_d1_pat_binds_target))
+    futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
+    futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=20))
+    futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=30))
+    futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
+    futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
     for sh_path, sh_fns, min_obs in [
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
@@ -1288,7 +1341,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
     ]:
-        futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv))
+        futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 
     if not run_mutants:
         return futs
@@ -1836,75 +1889,80 @@ def _submit_d1_tasks(
     return futs
 
 
-def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
-    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc13_") as td:
-        tmp = Path(td)
-        # Pure Perceus RC Wave R1: RcHeader inductive protocol + vacuity + mutants
-        rc_hdr_proto_path = repo_root / "verify" / "rc_header_protocol.sdr"
-        assert rc_hdr_proto_path.exists(), f"Missing {rc_hdr_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_rhp = run([
-                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(rc_hdr_proto_path),
-            ])
-            assert r_rhp.returncode == 0, f"D1 rc_header_protocol verify failed ({extra_flags}):\n{r_rhp.stdout}\n{r_rhp.stderr}"
-            rhp_json = json.loads(r_rhp.stdout)
-            assert rhp_json["ok"] is True and rhp_json["failed"] == 0 and rhp_json["unknown"] == 0, rhp_json
-            assert rhp_json["obligations"][0]["reason"] == "protocol_proved_inductive", rhp_json
-            assert rhp_json["vacuity_checked"] is expect_vac and rhp_json["vacuous_actions"] == [], rhp_json
-        rc_hdr_mutants = [
-            (
-                "rc_hdr_dup_wraps_st_sat",
-                "    let nextRc = rcStepDup(s.rc);",
-                "    let nextRc = if (s.rc == 2147483647) -2147483648 else rcStepDup(s.rc);",
-            ),
-            (
-                "rc_hdr_drop_frees_immortal",
-                "        isFreed: shouldFree,",
-                "        isFreed: shouldFree || s.isImmortal,",
-            ),
-            (
-                "rc_hdr_mt_downgrades_to_st",
-                "    let nextRc = rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
-                "    let nextRc = if (s.isMt) 1 else rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
-            ),
-            (
-                "rc_hdr_drop_after_free",
-                "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born && !s.isFreed",
-                "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born",
-            ),
-            (
-                "rc_hdr_drop_breaks_sat",
-                "    let (nextRc, shouldFree) = rcStepDrop(s.rc);",
-                "    let (nextRc0, shouldFree) = rcStepDrop(s.rc);\n    let nextRc = if (s.rc == 2147483647) 2147483646 else nextRc0;",
-            ),
-        ]
-        if run_mutants:
-            rc_hdr_base = rc_hdr_proto_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in rc_hdr_mutants:
-                assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
-                mp.write_text(rc_hdr_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"RC header mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
+def _submit_d1_rc_w1_w3(
+    pool: _TaskScheduler, sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
+) -> None:
+    rc_hdr_proto_path = repo_root / "verify" / "rc_header_protocol.sdr"
+    assert rc_hdr_proto_path.exists(), f"Missing {rc_hdr_proto_path}"
+    rc_mt_kernel_path = repo_root / "src" / "core" / "rc" / "mt_kernel.sdr"
+    assert rc_mt_kernel_path.exists(), f"Missing {rc_mt_kernel_path}"
 
-        # Pure Perceus RC Wave R3 + Wave P1: Biased ST->MT `--equiv` proofs & specialization mutants
-        rc_mt_kernel_path = repo_root / "src" / "core" / "rc" / "mt_kernel.sdr"
-        assert rc_mt_kernel_path.exists(), f"Missing {rc_mt_kernel_path}"
+    def _run_hdr_proto(extra_flags: list[str], expect_vac: bool) -> None:
+        r_rhp = run([
+            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction", *extra_flags,
+            "--json", "--solver", z3_bin, str(rc_hdr_proto_path),
+        ])
+        assert r_rhp.returncode == 0, f"D1 rc_header_protocol verify failed ({extra_flags}):\n{r_rhp.stdout}\n{r_rhp.stderr}"
+        rhp_json = json.loads(r_rhp.stdout)
+        assert rhp_json["ok"] is True and rhp_json["failed"] == 0 and rhp_json["unknown"] == 0, rhp_json
+        assert rhp_json["obligations"][0]["reason"] == "protocol_proved_inductive", rhp_json
+        assert rhp_json["vacuity_checked"] is expect_vac and rhp_json["vacuous_actions"] == [], rhp_json
+
+    pool.submit(_run_hdr_proto, ["--no-vacuity"], False, name="d1_rc_w1_w3:rc_hdr_proto_no_vac", weight=25)
+    pool.submit(_run_hdr_proto, [], True, name="d1_rc_w1_w3:rc_hdr_proto_vac", weight=35)
+
+    rc_hdr_mutants = [
+        (
+            "rc_hdr_dup_wraps_st_sat",
+            "    let nextRc = rcStepDup(s.rc);",
+            "    let nextRc = if (s.rc == 2147483647) -2147483648 else rcStepDup(s.rc);",
+        ),
+        (
+            "rc_hdr_drop_frees_immortal",
+            "        isFreed: shouldFree,",
+            "        isFreed: shouldFree || s.isImmortal,",
+        ),
+        (
+            "rc_hdr_mt_downgrades_to_st",
+            "    let nextRc = rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
+            "    let nextRc = if (s.isMt) 1 else rcStepUpgradeMt(s.rc);\n    let nextMt = if (s.isImmortal) false else true;",
+        ),
+        (
+            "rc_hdr_drop_after_free",
+            "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born && !s.isFreed",
+            "def protocolStep_drop(s: RcHeaderProtoState): RcHeaderProtoState\n    requires s.born",
+        ),
+        (
+            "rc_hdr_drop_breaks_sat",
+            "    let (nextRc, shouldFree) = rcStepDrop(s.rc);",
+            "    let (nextRc0, shouldFree) = rcStepDrop(s.rc);\n    let nextRc = if (s.rc == 2147483647) 2147483646 else nextRc0;",
+        ),
+    ]
+    def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
+        assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_rchdr_{mname}_") as td:
+            mp = Path(td) / f"{mname}.sdr"
+            mp.write_text(rc_hdr_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"RC header mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+
+    if run_mutants:
+        rc_hdr_base = rc_hdr_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_hdr_mutants:
+            pool.submit(_run_hdr_mutant, rc_hdr_base, mname, old_s, new_s, name=f"d1_rc_w1_w3:hdr_mut:{mname}", weight=15)
+
+    def _run_mt_equiv() -> None:
         r_mteq = run([
             sidra, "verify", "--no-project", "--no-cache",
             "--src-root", str(repo_root / "src"),
@@ -1917,190 +1975,200 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_mteq.returncode == 0, f"D1 mt_kernel --equiv verify failed:\n{r_mteq.stdout}\n{r_mteq.stderr}"
         mteq_json = json.loads(r_mteq.stdout)
         assert mteq_json["ok"] is True and mteq_json["failed"] == 0 and mteq_json["unknown"] == 0 and mteq_json["proved"] >= 4, mteq_json
-        if run_mutants:
-            mt_k_base = rc_mt_kernel_path.read_text(encoding="utf-8")
+        _safe_print(f"PASS [d1_rc_w1_w3:mt_equiv]: {mteq_json['proved']} obligations proved")
+
+    pool.submit(_run_mt_equiv, name="d1_rc_w1_w3:mt_equiv", weight=20)
+
+    if run_mutants:
+        mt_k_base = rc_mt_kernel_path.read_text(encoding="utf-8")
+
+        def _run_mt_equiv_mut() -> None:
             mt_eq_old = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483646) rc + 1 else rc\n}"
             mt_eq_new = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483645) rc + 1 else rc\n}"
             assert mt_eq_old in mt_k_base, "mt_kernel equiv mutant anchor missing"
-            mt_eq_mut = tmp / "mt_kernel_equiv_mut.sdr"
-            mt_eq_mut.write_text(mt_k_base.replace(mt_eq_old, mt_eq_new, 1), encoding="utf-8", newline="\n")
-            rm_eq = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
-                "--json", "--solver", z3_bin, str(mt_eq_mut),
-            ])
-            assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
+            with tempfile.TemporaryDirectory(prefix="sidra_mteq_mut_") as td:
+                mt_eq_mut = Path(td) / "mt_kernel_equiv_mut.sdr"
+                mt_eq_mut.write_text(mt_k_base.replace(mt_eq_old, mt_eq_new, 1), encoding="utf-8", newline="\n")
+                rm_eq = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
+                    "--json", "--solver", z3_bin, str(mt_eq_mut),
+                ])
+                assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
 
-            # Wave P1 negative mutants covering every production ST/MT, semantic-key, UInt16,
-            # actor-thunk, slot-sync, field-mode, CGU-cache, and linkonce-symbol decision kernel
-            p1_mt_mutants = [
-                (
-                    "p1_st_spec_ignores_always_mt",
-                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
-                    "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
-                    "rcShouldSpecializeStOnly",
-                ),
-                (
-                    "p1_st_spec_ignores_publish_flag",
-                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
-                    "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || isHeapBox)",
-                    "rcShouldSpecializeStOnly",
-                ),
-                (
-                    "p1_nomap_ignores_mt_global",
-                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
-                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin",
-                    "rcTypeMayBePublishedWithoutReachMap",
-                ),
-                (
-                    "p1_nomap_ignores_gc_pin",
-                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
-                    "= !isIntrinsicNonSend || isIncrementalDev || programHasMtGlobal",
-                    "rcTypeMayBePublishedWithoutReachMap",
-                ),
-                (
-                    "p1_nomap_ignores_inc_dev",
-                    "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
-                    "= !isIntrinsicNonSend || programHasGcPin || programHasMtGlobal",
-                    "rcTypeMayBePublishedWithoutReachMap",
-                ),
-                (
-                    "p1_mt_reach_allows_incremental",
-                    "= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout",
-                    "= !hasExportsOrCallbacks && !hadConservativeBailout",
-                    "rcAllowMtReachNarrowing",
-                ),
-                (
-                    "p1_mt_closure_drops_unrestricted_nonsend",
-                    "= !sendOnlySeed || !closureCapturesNonSend",
-                    "= !closureCapturesNonSend",
-                    "rcMtClosureSeedCanExpand",
-                ),
-                (
-                    "p1_mt_visit_skips_full_upgrade",
-                    "    else if (prevState == 1) {\n        if (sendOnly) (false, 1) else (true, 2)\n    }",
-                    "    else if (prevState == 1) {\n        (false, 1)\n    }",
-                    "rcMtVisitChannelUpgrade",
-                ),
-                (
-                    "p1_sem_key_allows_truncated",
-                    "= !hasTyVar && !truncated",
-                    "= !hasTyVar",
-                    "rcCanReuseSemanticKey",
-                ),
-                (
-                    "p1_non_send_cache_allows_budget",
-                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
-                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated)",
-                    "rcCanCacheNonSendResult",
-                ),
-                (
-                    "p1_non_send_cache_allows_truncated",
-                    "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
-                    "= !hasTyVar && !hitBudget",
-                    "rcCanCacheNonSendResult",
-                ),
-                (
-                    "p1_u16_ignores_user_adt",
-                    "= isFreestanding && !isUserAdt",
-                    "= isFreestanding",
-                    "rcBuiltinUInt16IsScalar",
-                ),
-                (
-                    "p1_actor_init_crosses_thread",
-                    "= !isActorInit && isConcBoundary",
-                    "= isConcBoundary",
-                    "rcThunkResultCrossesThread",
-                ),
-                (
-                    "p1_mut_slot_drops_mt_container",
-                    "= containerMode == RcBiasedMt || programHasGcPin",
-                    "= programHasGcPin",
-                    "rcMutSlotNeedsMtSync",
-                ),
-                (
-                    "p1_resolve_field_downgrades_boxed",
-                    "= if (!isOuterUpperBound) fieldMode\n    else match (outerMode, fieldMode) {",
-                    "= if (false) fieldMode\n    else match (outerMode, fieldMode) {",
-                    "rcResolveFieldMode",
-                ),
-                (
-                    "p1_resolve_field_drops_st_st",
-                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcStOnly,",
-                    "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcNone,",
-                    "rcResolveFieldMode",
-                ),
-                (
-                    "p1_cgu_cache_skips_mt_reach",
-                    "= hasConc && !hasExports && !hasCallbacks && hasMtReachMap",
-                    "= false",
-                    "rcCguPreCacheIncludeMtReachKeys",
-                ),
-                (
-                    "p1_cgu_env_deps_drops_reserved",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "rcCguPreCacheEnvDepsMask",
-                ),
-                (
-                    "p1_cgu_env_deps_drops_rt_fns",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "rcCguPreCacheEnvDepsMask",
-                ),
-                (
-                    "p1_cgu_env_deps_drops_inc_dev",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)",
-                    "rcCguPreCacheEnvDepsMask",
-                ),
-                (
-                    "p1_cgu_env_deps_drops_mt_global",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
-                    "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0",
-                    "rcCguPreCacheEnvDepsMask",
-                ),
-                (
-                    "p1_global_emit_ignores_deep_imm",
-                    "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)",
-                    "= !isNonSend && (coreHasConc || hasExportsOrCbs)",
-                    "rcGlobalEmitShouldPromoteMt",
-                ),
-                (
-                    "p1_global_emit_composed_mismatches_core",
-                    "    requires (hasExportsOrCbs ==> coreHasConc)\n        && (hasExportsOrCbs ==> !hasActiveMtMap)",
-                    "    requires (hasExportsOrCbs ==> !hasActiveMtMap)",
-                    "rcGlobalEmitShouldPromoteMt",
-                ),
-                (
-                    "p1_global_emit_composed_drops_mt_global",
-                    "        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)",
-                    "",
-                    "rcGlobalEmitShouldPromoteMt",
-                ),
-                (
-                    "p1_linkonce_ignores_reserved",
-                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
-                    "= isMultiCgu && !isCompact && !isWindows && !inCoreFns",
-                    "rcSharedHelperCanUseLinkOnce",
-                ),
-                (
-                    "p1_linkonce_ignores_core_fn",
-                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
-                    "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms",
-                    "rcSharedHelperCanUseLinkOnce",
-                ),
-                (
-                    "p1_policy_id_aliases_quiescent",
-                    "    + (if (mayCycle) 2 else 0)\n    + (if (allowQuiescent) 1 else 0)",
-                    "    + (if (mayCycle) 2 else 0)",
-                    "rcHelperPolicyId",
-                ),
-            ]
-            for mname, old_s, new_s, fn_nm in p1_mt_mutants:
-                assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
-                mp = tmp / f"{mname}.sdr"
+        pool.submit(_run_mt_equiv_mut, name="d1_rc_w1_w3:mt_equiv_mut", weight=12)
+
+        # Wave P1 negative mutants covering every production ST/MT, semantic-key, UInt16,
+        # actor-thunk, slot-sync, field-mode, CGU-cache, and linkonce-symbol decision kernel
+        p1_mt_mutants = [
+            (
+                "p1_st_spec_ignores_always_mt",
+                "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                "= needsRc && !isConfined\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                "rcShouldSpecializeStOnly",
+            ),
+            (
+                "p1_st_spec_ignores_publish_flag",
+                "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || (isHeapBox && !typeMayBePublishedMt))",
+                "= needsRc && !isConfined && !hasAlwaysMtHandle\n    && ((!programHasConc && !programHasGcPin)\n        || isHeapBox)",
+                "rcShouldSpecializeStOnly",
+            ),
+            (
+                "p1_nomap_ignores_mt_global",
+                "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin",
+                "rcTypeMayBePublishedWithoutReachMap",
+            ),
+            (
+                "p1_nomap_ignores_gc_pin",
+                "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                "= !isIntrinsicNonSend || isIncrementalDev || programHasMtGlobal",
+                "rcTypeMayBePublishedWithoutReachMap",
+            ),
+            (
+                "p1_nomap_ignores_inc_dev",
+                "= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal",
+                "= !isIntrinsicNonSend || programHasGcPin || programHasMtGlobal",
+                "rcTypeMayBePublishedWithoutReachMap",
+            ),
+            (
+                "p1_mt_reach_allows_incremental",
+                "= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout",
+                "= !hasExportsOrCallbacks && !hadConservativeBailout",
+                "rcAllowMtReachNarrowing",
+            ),
+            (
+                "p1_mt_closure_drops_unrestricted_nonsend",
+                "= !sendOnlySeed || !closureCapturesNonSend",
+                "= !closureCapturesNonSend",
+                "rcMtClosureSeedCanExpand",
+            ),
+            (
+                "p1_mt_visit_skips_full_upgrade",
+                "    else if (prevState == 1) {\n        if (sendOnly) (false, 1) else (true, 2)\n    }",
+                "    else if (prevState == 1) {\n        (false, 1)\n    }",
+                "rcMtVisitChannelUpgrade",
+            ),
+            (
+                "p1_sem_key_allows_truncated",
+                "= !hasTyVar && !truncated",
+                "= !hasTyVar",
+                "rcCanReuseSemanticKey",
+            ),
+            (
+                "p1_non_send_cache_allows_budget",
+                "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                "= rcCanReuseSemanticKey(hasTyVar, keyTruncated)",
+                "rcCanCacheNonSendResult",
+            ),
+            (
+                "p1_non_send_cache_allows_truncated",
+                "= rcCanReuseSemanticKey(hasTyVar, keyTruncated) && !hitBudget",
+                "= !hasTyVar && !hitBudget",
+                "rcCanCacheNonSendResult",
+            ),
+            (
+                "p1_u16_ignores_user_adt",
+                "= isFreestanding && !isUserAdt",
+                "= isFreestanding",
+                "rcBuiltinUInt16IsScalar",
+            ),
+            (
+                "p1_actor_init_crosses_thread",
+                "= !isActorInit && isConcBoundary",
+                "= isConcBoundary",
+                "rcThunkResultCrossesThread",
+            ),
+            (
+                "p1_mut_slot_drops_mt_container",
+                "= containerMode == RcBiasedMt || programHasGcPin",
+                "= programHasGcPin",
+                "rcMutSlotNeedsMtSync",
+            ),
+            (
+                "p1_resolve_field_downgrades_boxed",
+                "= if (!isOuterUpperBound) fieldMode\n    else match (outerMode, fieldMode) {",
+                "= if (false) fieldMode\n    else match (outerMode, fieldMode) {",
+                "rcResolveFieldMode",
+            ),
+            (
+                "p1_resolve_field_drops_st_st",
+                "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcStOnly,",
+                "        (RcBiasedMt, RcBiasedMt) -> RcBiasedMt,\n        _ -> RcNone,",
+                "rcResolveFieldMode",
+            ),
+            (
+                "p1_cgu_cache_skips_mt_reach",
+                "= hasConc && !hasExports && !hasCallbacks && hasMtReachMap",
+                "= false",
+                "rcCguPreCacheIncludeMtReachKeys",
+            ),
+            (
+                "p1_cgu_env_deps_drops_reserved",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + 0\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p1_cgu_env_deps_drops_rt_fns",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + 0\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p1_cgu_env_deps_drops_inc_dev",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + 0\n    + (if (hasMtGlobal) 16 else 0)",
+                "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p1_cgu_env_deps_drops_mt_global",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + (if (hasMtGlobal) 16 else 0)",
+                "    + (if (hasReservedExtSyms) 2 else 0)\n    + (if (hasRtCoreFnShadows) 4 else 0)\n    + (if (isIncrementalDev) 8 else 0)\n    + 0",
+                "rcCguPreCacheEnvDepsMask",
+            ),
+            (
+                "p1_global_emit_ignores_deep_imm",
+                "= rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs)",
+                "= !isNonSend && (coreHasConc || hasExportsOrCbs)",
+                "rcGlobalEmitShouldPromoteMt",
+            ),
+            (
+                "p1_global_emit_composed_mismatches_core",
+                "    requires (hasExportsOrCbs ==> coreHasConc)\n        && (hasExportsOrCbs ==> !hasActiveMtMap)",
+                "    requires (hasExportsOrCbs ==> !hasActiveMtMap)",
+                "rcGlobalEmitShouldPromoteMt",
+            ),
+            (
+                "p1_global_emit_composed_drops_mt_global",
+                "        && (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, coreHasConc || hasExportsOrCbs) ==> hasMtGlobal)",
+                "",
+                "rcGlobalEmitShouldPromoteMt",
+            ),
+            (
+                "p1_linkonce_ignores_reserved",
+                "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                "= isMultiCgu && !isCompact && !isWindows && !inCoreFns",
+                "rcSharedHelperCanUseLinkOnce",
+            ),
+            (
+                "p1_linkonce_ignores_core_fn",
+                "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms && !inCoreFns",
+                "= isMultiCgu && !isCompact && !isWindows && !inReservedExtSyms",
+                "rcSharedHelperCanUseLinkOnce",
+            ),
+            (
+                "p1_policy_id_aliases_quiescent",
+                "    + (if (mayCycle) 2 else 0)\n    + (if (allowQuiescent) 1 else 0)",
+                "    + (if (mayCycle) 2 else 0)",
+                "rcHelperPolicyId",
+            ),
+        ]
+        def _run_p1_mt_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_p1mt_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
                 mp.write_text(mt_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
                     sidra, "verify", "--no-project", "--no-cache",
@@ -2116,25 +2184,32 @@ def _run_d1_rc_w1_w3(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
                 assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
 
-        mut_tag = f"{len(rc_hdr_mutants)} mutants" if run_mutants else "fast"
-        print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv + Wave P1 mutants")
+        for mname, old_s, new_s, fn_nm in p1_mt_mutants:
+            pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p1_mt:{mname}", weight=8)
 
 
-def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
-    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc45_") as td:
-        tmp = Path(td)
-        # Pure Perceus RC Wave R4: Reuse Analysis (FBIP), Drop Specialization & TRMC x Reuse kernels + --equiv + inductive protocol
-        reuse_kernel_path = repo_root / "src" / "core" / "rc" / "reuse_kernel.sdr"
-        assert reuse_kernel_path.exists(), f"Missing {reuse_kernel_path}"
-        reuse_kernel_fns = [
-            "rcReuseSlotBytes", "rcReusePayloadClass", "rcReuseSizeClassCompatible",
-            "rcCanResetScrutinee", "rcShouldSpecializeDrop",
-            "rcCheckReuseSpec", "rcCheckReuseFast",
-            "rcReuseOutcomeIsHit", "rcReuseMtMetaRejectMask", "rcReusePostResetRc",
-            "rcResetFieldAction", "rcReuseFieldElideAllowed", "rcReuseHeaderUpdate",
-            "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
-            "rcTrmcReuseSafe", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
-        ]
+def _submit_d1_rc_w4_w5(
+    pool: _TaskScheduler, sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
+) -> None:
+    reuse_kernel_path = repo_root / "src" / "core" / "rc" / "reuse_kernel.sdr"
+    assert reuse_kernel_path.exists(), f"Missing {reuse_kernel_path}"
+    rc_cyc_kern_path = repo_root / "runtime" / "src" / "rc_cycle_kernel.sdr"
+    rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
+    assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
+    rc_dd_proto_path = repo_root / "verify" / "rc_deferred_drop_protocol.sdr"
+    assert rc_dd_proto_path.exists(), f"Missing {rc_dd_proto_path}"
+
+    reuse_kernel_fns = [
+        "rcReuseSlotBytes", "rcReusePayloadClass", "rcReuseSizeClassCompatible",
+        "rcCanResetScrutinee", "rcShouldSpecializeDrop",
+        "rcCheckReuseSpec", "rcCheckReuseFast",
+        "rcReuseOutcomeIsHit", "rcReuseMtMetaRejectMask", "rcReusePostResetRc",
+        "rcResetFieldAction", "rcReuseFieldElideAllowed", "rcReuseHeaderUpdate",
+        "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
+        "rcTrmcReuseSafe", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
+    ]
+
+    def _run_reuse_kernels() -> None:
         reuse_fn_args: list[str] = []
         for fn_nm in reuse_kernel_fns:
             reuse_fn_args.extend(["--fn", fn_nm])
@@ -2147,7 +2222,9 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         rk_json = json.loads(r_rk.stdout)
         assert rk_json["ok"] is True and rk_json["failed"] == 0 and rk_json["unknown"] == 0, rk_json
         assert rk_json["proved"] >= len(reuse_kernel_fns), rk_json
+        _safe_print(f"PASS [d1_rc_w4_w5:reuse_kernel]: {rk_json['proved']} obligations proved")
 
+    def _run_reuse_equiv() -> None:
         r_rkeq = run([
             sidra, "verify", "--no-project", "--no-cache",
             "--src-root", str(repo_root / "src"),
@@ -2157,34 +2234,42 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         assert r_rkeq.returncode == 0, f"D1 reuse_kernel --equiv failed:\n{r_rkeq.stdout}\n{r_rkeq.stderr}"
         rkeq_json = json.loads(r_rkeq.stdout)
         assert rkeq_json["ok"] is True and rkeq_json["failed"] == 0 and rkeq_json["unknown"] == 0, rkeq_json
-        if run_mutants:
-            rk_base = reuse_kernel_path.read_text(encoding="utf-8")
-            rk_equiv_mutants = [
-                (
-                    "reuse_kernel_equiv_mut_buffered",
-                    "    if (rc == 1) {\n        if ((meta & 256) == 0) ReuseHitSt else ReuseMissBuffered",
-                    "    if (rc == 1) {\n        ReuseHitSt",
-                ),
-                (
-                    "reuse_kernel_equiv_mut_may_cycle_bit9",
-                    "pub verified def rcReuseMtMetaRejectMask(): Int\n    ensures r -> r == 768 && (r & 256) != 0 && (r & 512) != 0 && (r & (-769)) == 0\n= 256 | 512",
-                    "pub def rcReuseMtMetaRejectMask(): Int = 256",
-                ),
-            ]
-            for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
-                assert rk_mut_old in rk_base, f"reuse_kernel equiv mutant anchor not found for {mname}"
-                rk_mut = tmp / f"{mname}.sdr"
-                rk_mut.write_text(rk_base.replace(rk_mut_old, rk_mut_new, 1), encoding="utf-8", newline="\n")
-                rm_rkeq = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
-                    "--json", "--solver", z3_bin, str(rk_mut),
-                ])
-                assert rm_rkeq.returncode == 1, f"reuse_kernel --equiv mutant {mname} unexpectedly passed:\n{rm_rkeq.stdout}\n{rm_rkeq.stderr}"
 
-        # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
-        rc_cyc_kern_path = repo_root / "runtime" / "src" / "rc_cycle_kernel.sdr"
+    def _run_reuse_equiv_mut(rk_base: str, mname: str, rk_mut_old: str, rk_mut_new: str) -> None:
+        assert rk_mut_old in rk_base, f"reuse_kernel equiv mutant anchor not found for {mname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_rkeq_{mname}_") as td:
+            rk_mut = Path(td) / f"{mname}.sdr"
+            rk_mut.write_text(rk_base.replace(rk_mut_old, rk_mut_new, 1), encoding="utf-8", newline="\n")
+            rm_rkeq = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
+                "--json", "--solver", z3_bin, str(rk_mut),
+            ])
+            assert rm_rkeq.returncode == 1, f"reuse_kernel --equiv mutant {mname} unexpectedly passed:\n{rm_rkeq.stdout}\n{rm_rkeq.stderr}"
+
+    pool.submit(_run_reuse_kernels, name="d1_rc_w4_w5:reuse_kernel", weight=20)
+    pool.submit(_run_reuse_equiv, name="d1_rc_w4_w5:reuse_equiv", weight=16)
+
+    if run_mutants:
+        rk_base = reuse_kernel_path.read_text(encoding="utf-8")
+        rk_equiv_mutants = [
+            (
+                "reuse_kernel_equiv_mut_buffered",
+                "    if (rc == 1) {\n        if ((meta & 256) == 0) ReuseHitSt else ReuseMissBuffered",
+                "    if (rc == 1) {\n        ReuseHitSt",
+            ),
+            (
+                "reuse_kernel_equiv_mut_may_cycle_bit9",
+                "pub verified def rcReuseMtMetaRejectMask(): Int\n    ensures r -> r == 768 && (r & 256) != 0 && (r & 512) != 0 && (r & (-769)) == 0\n= 256 | 512",
+                "pub def rcReuseMtMetaRejectMask(): Int = 256",
+            ),
+        ]
+        for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
+            pool.submit(_run_reuse_equiv_mut, rk_base, mname, rk_mut_old, rk_mut_new, name=f"d1_rc_w4_w5:rk_eq_mut:{mname}", weight=12)
+
+    # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
+    def _run_rck_fs() -> None:
         r_rck_fs = run([
             sidra, "verify", "--freestanding", "--no-project", "--no-cache",
             "--src-root", str(repo_root / "runtime" / "src"),
@@ -2194,69 +2279,74 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
         assert rck_fs_json["proved"] >= 67, rck_fs_json
+        _safe_print(f"PASS [d1_rc_w4_w5:rc_cycle_kernel]: {rck_fs_json['proved']} obligations proved")
 
-        # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
-        rck_kern_mutants = [
-            (
-                "rck_batch_exceeds_eff_budget",
-                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
-                "      curLen",
-            ),
-            (
-                "rck_batch_ignores_wait_matched_next_wait",
-                "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
-                "      if (curLen <= budget) curLen else budget",
-            ),
-            (
-                "rck_fifo_pop_reverted_to_lifo",
-                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= popPos",
-                "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= (curLen - takeN) + popPos",
-            ),
-            (
-                "rck_reconfig_clears_progress",
-                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
-                "= (0, if (newBudget < newThresh) newBudget else newThresh)",
-            ),
-            (
-                "rck_reconfig_falsely_enters_drain_mode",
-                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
-                "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
-            ),
-            (
-                "rck_buffered_touch_triggers_on_live_cooldown",
-                "    && curLen >= baseThreshold\n    && nextWait == 0",
-                "    && curLen >= baseThreshold",
-            ),
-            (
-                "rck_next_wait_skips_drain_mode",
-                "    } else if (curLenAfter >= baseThreshold) {\n        0\n    } else {",
-                "    } else if (curLenAfter >= baseThreshold) {\n        1\n    } else {",
-            ),
-            (
-                "rck_next_wait_overcools_to_max_adapt",
-                "        if (excessLive * 2 >= maxAdapt) maxAdapt\n        else excessLive * 2",
-                "        maxAdapt",
-            ),
-            (
-                "rck_meta_fast_leaf_admits_large",
-                "= meta < 31",
-                "= meta <= 31",
-            ),
-            (
-                "rck_meta_fast_node_ignores_deferred",
-                "= (meta & 4095) < 31",
-                "= (meta & 2047) < 31",
-            ),
-        ]
-        if run_mutants:
-            rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
-            rck_expected_fn = {
-                "rck_meta_fast_leaf_admits_large": "rcMetaIsFastSmallLeaf",
-                "rck_meta_fast_node_ignores_deferred": "rcMetaIsFastSmallNode",
-            }
-            for mname, old_s, new_s in rck_kern_mutants:
-                assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
+    pool.submit(_run_rck_fs, name="d1_rc_w4_w5:rc_cycle_kernel", weight=25)
+
+    # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
+    rck_kern_mutants = [
+        (
+            "rck_batch_exceeds_eff_budget",
+            "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+            "      curLen",
+        ),
+        (
+            "rck_batch_ignores_wait_matched_next_wait",
+            "      let effBudget = if (nextWait > budget) nextWait else budget;\n      if (curLen <= effBudget) curLen else effBudget",
+            "      if (curLen <= budget) curLen else budget",
+        ),
+        (
+            "rck_fifo_pop_reverted_to_lifo",
+            "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= popPos",
+            "    ensures r -> r >= 0 && r < takeN && r < curLen && r == popPos\n= (curLen - takeN) + popPos",
+        ),
+        (
+            "rck_reconfig_clears_progress",
+            "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
+            "= (0, if (newBudget < newThresh) newBudget else newThresh)",
+        ),
+        (
+            "rck_reconfig_falsely_enters_drain_mode",
+            "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, if (newBudget < newThresh) newBudget else newThresh)",
+            "= if (newThresh == oldThresh && newBudget == oldBudget) (curNewSinceCc, curNextWait)\n  else (curNewSinceCc, 0)",
+        ),
+        (
+            "rck_buffered_touch_triggers_on_live_cooldown",
+            "    && curLen >= baseThreshold\n    && nextWait == 0",
+            "    && curLen >= baseThreshold",
+        ),
+        (
+            "rck_next_wait_skips_drain_mode",
+            "    } else if (curLenAfter >= baseThreshold) {\n        0\n    } else {",
+            "    } else if (curLenAfter >= baseThreshold) {\n        1\n    } else {",
+        ),
+        (
+            "rck_next_wait_overcools_to_max_adapt",
+            "        if (excessLive * 2 >= maxAdapt) maxAdapt\n        else excessLive * 2",
+            "        maxAdapt",
+        ),
+        (
+            "rck_meta_fast_leaf_admits_large",
+            "= meta < 31",
+            "= meta <= 31",
+        ),
+        (
+            "rck_meta_fast_node_ignores_deferred",
+            "= (meta & 4095) < 31",
+            "= (meta & 2047) < 31",
+        ),
+    ]
+    if run_mutants:
+        rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
+        rck_expected_fn = {
+            "rck_meta_fast_leaf_admits_large": "rcMetaIsFastSmallLeaf",
+            "rck_meta_fast_node_ignores_deferred": "rcMetaIsFastSmallNode",
+        }
+
+        def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
+            assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_rck_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
                 mp.write_text(rck_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
                     sidra, "verify", "--freestanding", "--no-project", "--no-cache",
@@ -2274,221 +2364,199 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                         for o in dm.get("obligations", [])
                     ), (mname, dm)
 
-        rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
-        assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_cpp = run([
-                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(rc_cp_proto_path),
-            ])
-            assert r_cpp.returncode == 0, f"D1 rc_cycle_pacing_protocol verify failed ({extra_flags}):\n{r_cpp.stdout}\n{r_cpp.stderr}"
-            cpp_json = json.loads(r_cpp.stdout)
-            assert cpp_json["ok"] is True and cpp_json["failed"] == 0 and cpp_json["unknown"] == 0, cpp_json
-            assert cpp_json["obligations"][0]["reason"] == "protocol_proved_inductive", cpp_json
-            assert cpp_json["vacuity_checked"] is expect_vac and cpp_json["vacuous_actions"] == [], cpp_json
-        rc_cp_mutants = [
-            (
-                "rc_cp_push_normal_misses_trigger",
-                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
-                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
-            ),
-            (
-                "rc_cp_push_normal_over_triggers",
-                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
-                "    let post =\n        if (false) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
-            ),
-            (
-                "rc_cp_buffered_touch_misses_drain",
-                "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
-                "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
-            ),
-            (
-                "rc_cp_buffered_touch_clears_progress_at_threshold",
-                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: s.newSinceCc,",
-                "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: if (s.purpleLen >= s.baseThreshold) 0 else s.newSinceCc,",
-            ),
-            (
-                "rc_cp_buffered_touch_triggers_on_live",
-                "    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(\n        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0\n    );",
-                "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
-            ),
-            (
-                "rc_cp_reconfig_clears_progress",
-                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
-                "    let (outNew, outWait) = (0, if (newBg < newTh) newBg else newTh);",
-            ),
-            (
-                "rc_cp_reconfig_enters_drain_mode",
-                "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
-                "    let (outNew, outWait) = (s.newSinceCc, 0);",
-            ),
-            (
-                "rc_cp_take_exceeds_eff_budget",
-                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
-                "    let takeN = curLen;",
-            ),
-            (
-                "rc_cp_drop_wait_matched_batch",
-                "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
-                "    let takeN = if (curLen <= s.budget) curLen else s.budget;",
-            ),
-            (
-                "rc_cp_fifo_lifo_head_src",
-                "    let headSrc = rcCycleFifoPopSrcIdx(0, curLen, takeN);",
-                "    let headSrc = curLen - takeN;",
-            ),
-            (
-                "rc_cp_fixed_wait_ignores_live_work",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-                "    let newNextWait = s.baseThreshold;",
-            ),
-            (
-                "rc_cp_live_overcools_to_max_adapt",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-                "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-            ),
-            (
-                "rc_cp_drain_mode_fails_to_set_zero",
-                "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-                "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount) else 1;",
-            ),
-            (
-                "rc_cp_trigger_while_drop_blocked",
-                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, true, 1\n    );",
-                "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
-            ),
-            (
-                "rc_cp_full_collect_overcool",
-                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = if (excessLive > 0) 262144 else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-            ),
-            (
-                "rc_cp_full_collect_no_cooldown",
-                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
-                "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = 1;",
-            ),
-            (
-                "rc_cp_auto_return_writes_wrong_next_wait",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
-            ),
-            (
-                "rc_cp_push_normal_final_return_wrong_next_wait",
-                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
-                "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
-            ),
-            (
-                "rc_cp_buffered_touch_final_return_wrong_next_wait",
-                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
-                "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
-            ),
-            (
-                "rc_cp_full_collect_return_writes_wrong_next_wait",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
-                "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
-            ),
-        ]
-        if run_mutants:
-            rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in rc_cp_mutants:
-                assert old_s in rc_cp_base, f"RC cycle-pacing mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
-                mp.write_text(rc_cp_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"RC cycle-pacing mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
+        for mname, old_s, new_s in rck_kern_mutants:
+            pool.submit(_run_rck_mutant, mname, old_s, new_s, name=f"d1_rc_w4_w5:rck_mut:{mname}", weight=10)
 
-        rc_dd_proto_path = repo_root / "verify" / "rc_deferred_drop_protocol.sdr"
-        assert rc_dd_proto_path.exists(), f"Missing {rc_dd_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_ddp = run([
-                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+    def _run_proto_check(label: str, proto_path: Path, extra_flags: list[str], expect_vac: bool) -> None:
+        r_p = run([
+            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction", *extra_flags,
+            "--json", "--solver", z3_bin, str(proto_path),
+        ])
+        assert r_p.returncode == 0, f"D1 {label} verify failed ({extra_flags}):\n{r_p.stdout}\n{r_p.stderr}"
+        pj = json.loads(r_p.stdout)
+        assert pj["ok"] is True and pj["failed"] == 0 and pj["unknown"] == 0, pj
+        assert pj["obligations"][0]["reason"] == "protocol_proved_inductive", pj
+        assert pj["vacuity_checked"] is expect_vac and pj["vacuous_actions"] == [], pj
+
+    def _run_proto_mut(base: str, mname: str, old_s: str, new_s: str) -> None:
+        assert old_s in base, f"protocol mutant anchor not found for {mname}"
+        with tempfile.TemporaryDirectory(prefix=f"sidra_rcpm_{mname}_") as td:
+            mp = Path(td) / f"{mname}.sdr"
+            mp.write_text(base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
                 "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(rc_dd_proto_path),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
             ])
-            assert r_ddp.returncode == 0, f"D1 rc_deferred_drop_protocol verify failed ({extra_flags}):\n{r_ddp.stdout}\n{r_ddp.stderr}"
-            ddp_json = json.loads(r_ddp.stdout)
-            assert ddp_json["ok"] is True and ddp_json["failed"] == 0 and ddp_json["unknown"] == 0, ddp_json
-            assert ddp_json["obligations"][0]["reason"] == "protocol_proved_inductive", ddp_json
-            assert ddp_json["vacuity_checked"] is expect_vac and ddp_json["vacuous_actions"] == [], ddp_json
-        rc_dd_mutants = [
-            (
-                "rc_dd_inline_ignores_budget",
-                "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
-                "    let (_canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && s.stackDepth < rcDropInlineMaxDepth();",
-            ),
-            (
-                "rc_dd_inline_exceeds_max_depth",
-                "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
-                "    let (_canInline, _stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let stepNextDepth = s.stackDepth + 1;\n    let inlineRec = !leafBypass && (s.forceAll || s.remBudget > 0);",
-            ),
-            (
-                "rc_dd_skips_budget_consume",
-                "        let nextRem = rcDropConsumeBudget(s.remBudget, s.forceAll);",
-                "        let nextRem = s.remBudget;",
-            ),
-            (
-                "rc_dd_zero_progress_drain",
-                "    let steps = rcDropAllocDrainSteps(s.qLen, pageCap, s.stepBudget, s.customAllocBudget);",
-                "    let steps = 0;",
-            ),
-            (
-                "rc_dd_unbounded_free_chunk_cache",
-                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);",
-                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, _nfc) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextFreeCache = if (relChunk && !isFirst) s.freeChunkCache + 1 else s.freeChunkCache;",
-            ),
-            (
-                "rc_dd_chunk_513_to_512_wrong_len",
-                "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
-                "    let (_slotIdx, _ncl, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkLen = if (relChunk) 0 else s.chunkLen - 1;\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
-            ),
-            (
-                "rc_dd_skips_deferred_mark",
-                "    let (shouldPush, markedMeta) = rcDropEnqueueMetaStep(meta);",
-                "    let (shouldPush, markedMeta) = (true, meta);",
-            ),
-            (
-                "rc_dd_allows_double_enqueue",
-                "    let (shouldPush, nextMeta) = rcDropEnqueueMetaStep(meta);",
-                "    let (shouldPush, nextMeta) = (true, meta);",
-            ),
-        ]
-        if run_mutants:
-            rc_cycle_k_path = repo_root / "runtime" / "src" / "rc_cycle_kernel.sdr"
-            rc_cycle_k_base = rc_cycle_k_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s, fn_nm in [
-                (
-                    "rc_drop_inline_step_stalls_depth",
-                    "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
-                    "    (true, depth, rcDropConsumeBudget(remBudget, forceAll))",
-                    "rcDropStepInlineRecurse",
-                ),
-                (
-                    "rc_drop_inline_step_skips_budget",
-                    "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
-                    "    (true, depth + 1, remBudget)",
-                    "rcDropStepInlineRecurse",
-                ),
-            ]:
-                assert old_s in rc_cycle_k_base, f"rc_cycle_kernel mutant anchor missing: {mname}"
-                mp = tmp / f"{mname}.sdr"
+            assert rm.returncode == 1, f"protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+
+    pool.submit(_run_proto_check, "rc_cycle_pacing_protocol", rc_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:cp_proto_no_vac", weight=55)
+    pool.submit(_run_proto_check, "rc_cycle_pacing_protocol", rc_cp_proto_path, [], True, name="d1_rc_w4_w5:cp_proto_vac", weight=65)
+    rc_cp_mutants = [
+        (
+            "rc_cp_push_normal_misses_trigger",
+            "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+            "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+        ),
+        (
+            "rc_cp_push_normal_over_triggers",
+            "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+            "    let post =\n        if (false) {\n            CyclePacingProtoState {\n                purpleLen: nextLen,",
+        ),
+        (
+            "rc_cp_buffered_touch_misses_drain",
+            "    let post =\n        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+            "    let post =\n        if (true) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,",
+        ),
+        (
+            "rc_cp_buffered_touch_clears_progress_at_threshold",
+            "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: s.newSinceCc,",
+            "        if (!shouldTrig) {\n            CyclePacingProtoState {\n                purpleLen: s.purpleLen,\n                newSinceCc: if (s.purpleLen >= s.baseThreshold) 0 else s.newSinceCc,",
+        ),
+        (
+            "rc_cp_buffered_touch_triggers_on_live",
+            "    let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(\n        s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+            "    let shouldTrig = s.purpleLen >= s.baseThreshold;",
+        ),
+        (
+            "rc_cp_reconfig_clears_progress",
+            "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+            "    let (outNew, outWait) = (0, if (newBg < newTh) newBg else newTh);",
+        ),
+        (
+            "rc_cp_reconfig_enters_drain_mode",
+            "    let (outNew, outWait) = rcCycleReconfigStep(\n        s.baseThreshold, s.budget, newTh, newBg, s.newSinceCc, s.nextWait\n    );",
+            "    let (outNew, outWait) = (s.newSinceCc, 0);",
+        ),
+        (
+            "rc_cp_take_exceeds_eff_budget",
+            "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
+            "    let takeN = curLen;",
+        ),
+        (
+            "rc_cp_drop_wait_matched_batch",
+            "    let takeN = rcCycleBatchTakeCount(curLen, s.budget, s.nextWait, false);",
+            "    let takeN = if (curLen <= s.budget) curLen else s.budget;",
+        ),
+        (
+            "rc_cp_fifo_lifo_head_src",
+            "    let headSrc = rcCycleFifoPopSrcIdx(0, curLen, takeN);",
+            "    let headSrc = curLen - takeN;",
+        ),
+        (
+            "rc_cp_fixed_wait_ignores_live_work",
+            "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            "    let newNextWait = s.baseThreshold;",
+        ),
+        (
+            "rc_cp_live_overcools_to_max_adapt",
+            "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            "    let newNextWait = if (excessLive > 0) (if (s.baseThreshold > 262144) s.baseThreshold else 262144) else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+        ),
+        (
+            "rc_cp_drain_mode_fails_to_set_zero",
+            "    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            "    let newNextWait = if (excessLive > 0) rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount) else 1;",
+        ),
+        (
+            "rc_cp_trigger_while_drop_blocked",
+            "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, true, 1\n    );",
+            "    let (nextLen, nextNew, shouldTrig) = rcCycleOnNewPushStep(\n        s.purpleLen, s.newSinceCc, s.baseThreshold, s.nextWait, false, false, 0\n    );",
+        ),
+        (
+            "rc_cp_full_collect_overcool",
+            "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = if (excessLive > 0) 262144 else rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+        ),
+        (
+            "rc_cp_full_collect_no_cooldown",
+            "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = rcCycleNextWait(s.baseThreshold, s.budget, rem, workAcc, logicalWhiteCount);",
+            "    let workAcc = rcCycleAccumWorkSteps(rcCycleAccumWorkSteps(0, stepA), stepB);\n    let excessLive = if (workAcc > logicalWhiteCount * 4) workAcc - logicalWhiteCount * 4 else 0;\n    let newNextWait = 1;",
+        ),
+        (
+            "rc_cp_auto_return_writes_wrong_next_wait",
+            "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+            "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: nextTrActive,",
+        ),
+        (
+            "rc_cp_push_normal_final_return_wrong_next_wait",
+            "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+            "    let finalExpWait =\n        if (mustTrigger) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
+        ),
+        (
+            "rc_cp_buffered_touch_final_return_wrong_next_wait",
+            "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: post.nextWait,",
+            "    let finalExpWait =\n        if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)\n        else s.expectedNextWait;\n    CyclePacingProtoState {\n        purpleLen: post.purpleLen,\n        newSinceCc: post.newSinceCc,\n        nextWait: 1,",
+        ),
+        (
+            "rc_cp_full_collect_return_writes_wrong_next_wait",
+            "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: newNextWait,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+            "    CyclePacingProtoState {\n        purpleLen: rem,\n        newSinceCc: 0,\n        nextWait: 1,\n        expectedNextWait: expNextWait,\n        baseThreshold: s.baseThreshold,\n        budget: s.budget,\n        trackedActive: false,",
+        ),
+    ]
+    if run_mutants:
+        rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_cp_mutants:
+            pool.submit(_run_proto_mut, rc_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:cp_mut:{mname}", weight=15)
+
+    pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
+    pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)
+    rc_dd_mutants = [
+        (
+            "rc_dd_inline_ignores_budget",
+            "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
+            "    let (_canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && s.stackDepth < rcDropInlineMaxDepth();",
+        ),
+        (
+            "rc_dd_inline_exceeds_max_depth",
+            "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
+            "    let (_canInline, _stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let stepNextDepth = s.stackDepth + 1;\n    let inlineRec = !leafBypass && (s.forceAll || s.remBudget > 0);",
+        ),
+        (
+            "rc_dd_skips_budget_consume",
+            "        let nextRem = rcDropConsumeBudget(s.remBudget, s.forceAll);",
+            "        let nextRem = s.remBudget;",
+        ),
+        (
+            "rc_dd_zero_progress_drain",
+            "    let steps = rcDropAllocDrainSteps(s.qLen, pageCap, s.stepBudget, s.customAllocBudget);",
+            "    let steps = 0;",
+        ),
+        (
+            "rc_dd_unbounded_free_chunk_cache",
+            "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);",
+            "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, _nfc) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextFreeCache = if (relChunk && !isFirst) s.freeChunkCache + 1 else s.freeChunkCache;",
+        ),
+        (
+            "rc_dd_chunk_513_to_512_wrong_len",
+            "    let (_slotIdx, nextChunkLen, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
+            "    let (_slotIdx, _ncl, nextQ, relChunk, _cacheChunk, nextFreeCache) =\n        rcDropChunkPopStep(s.chunkLen, s.qLen, isFirst, s.freeChunkCache);\n    let nextChunkLen = if (relChunk) 0 else s.chunkLen - 1;\n    let nextChunkCount = if (relChunk) s.chunkCount - 1 else s.chunkCount;\n    DropQueueProtoState {\n        qLen: nextQ, chunkCount: nextChunkCount, chunkLen: nextChunkLen, freeChunkCache: nextFreeCache,\n        stackDepth: 1, isDraining: true, forceAll: s.forceAll,",
+        ),
+        (
+            "rc_dd_skips_deferred_mark",
+            "    let (shouldPush, markedMeta) = rcDropEnqueueMetaStep(meta);",
+            "    let (shouldPush, markedMeta) = (true, meta);",
+        ),
+        (
+            "rc_dd_allows_double_enqueue",
+            "    let (shouldPush, nextMeta) = rcDropEnqueueMetaStep(meta);",
+            "    let (shouldPush, nextMeta) = (true, meta);",
+        ),
+    ]
+    if run_mutants:
+        rc_cycle_k_base = rc_cyc_kern_path.read_text(encoding="utf-8")
+
+        def _run_dd_inline_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in rc_cycle_k_base, f"rc_cycle_kernel mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_ddin_{mname}_") as td:
+                mp = Path(td) / f"{mname}.sdr"
                 mp.write_text(rc_cycle_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
                     sidra, "verify", "--freestanding", "--no-project", "--no-cache",
@@ -2502,25 +2570,26 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     and o.get("reason") == "counterexample_found"
                     for o in dm.get("obligations", [])
                 ), (mname, dm)
-            rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in rc_dd_mutants:
-                assert old_s in rc_dd_base, f"RC deferred-drop mutant anchor not found for {mname}"
-                mp = tmp / f"{mname}.sdr"
-                mp.write_text(rc_dd_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"RC deferred-drop mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
 
-        mut_tag = f"{len(rc_dd_mutants)} mutants" if run_mutants else "fast"
-        print(f"PASS [d1_rc_w4_w5]: reuse_kernel ({rk_json['proved']} proved + --equiv) + rc_cycle_kernel ({rck_fs_json['proved']} proved) + rc_deferred_drop_protocol ({mut_tag})")
+        for mname, old_s, new_s, fn_nm in [
+            (
+                "rc_drop_inline_step_stalls_depth",
+                "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
+                "    (true, depth, rcDropConsumeBudget(remBudget, forceAll))",
+                "rcDropStepInlineRecurse",
+            ),
+            (
+                "rc_drop_inline_step_skips_budget",
+                "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
+                "    (true, depth + 1, remBudget)",
+                "rcDropStepInlineRecurse",
+            ),
+        ]:
+            pool.submit(_run_dd_inline_mut, mname, old_s, new_s, fn_nm, name=f"d1_rc_w4_w5:dd_inline:{mname}", weight=10)
+
+        rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_dd_mutants:
+            pool.submit(_run_proto_mut, rc_dd_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:dd_mut:{mname}", weight=15)
 
 
 def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
@@ -2538,21 +2607,25 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
-def _run_d1_rc_scope_demote(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
-    with tempfile.TemporaryDirectory(prefix="sidra_verify_rc_sd_") as td:
-        tmp = Path(td)
-        rc_kernel_path = repo_root / "src" / "core" / "rc" / "kernel.sdr"
-        assert rc_kernel_path.exists(), f"Missing {rc_kernel_path}"
-        sd_fns = [
-            "rcCallResultPropagatesBorrowDeps",
-            "rcStackClosureEscapesCaptureScope",
-            "rcScopeChildDepths",
-            "rcStackDemoteEdgeAction",
-            "rcFnHasStackAfterDemote",
-            "rcStackClsClosureBindingIsRc",
-            "rcCaptureEffectiveRc",
-            "rcSharedClosureReclassify",
-        ]
+def _submit_d1_rc_scope_demote(
+    pool: _TaskScheduler, sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
+) -> None:
+    rc_kernel_path = repo_root / "src" / "core" / "rc" / "kernel.sdr"
+    assert rc_kernel_path.exists(), f"Missing {rc_kernel_path}"
+    sd_proto_path = repo_root / "verify" / "rc_scope_demote_protocol.sdr"
+    assert sd_proto_path.exists(), f"Missing {sd_proto_path}"
+    sd_fns = [
+        "rcCallResultPropagatesBorrowDeps",
+        "rcStackClosureEscapesCaptureScope",
+        "rcScopeChildDepths",
+        "rcStackDemoteEdgeAction",
+        "rcFnHasStackAfterDemote",
+        "rcStackClsClosureBindingIsRc",
+        "rcCaptureEffectiveRc",
+        "rcSharedClosureReclassify",
+    ]
+
+    def _run_sd_kernels() -> None:
         fn_args: list[str] = []
         for fn_nm in sd_fns:
             fn_args.extend(["--fn", fn_nm])
@@ -2566,141 +2639,143 @@ def _run_d1_rc_scope_demote(sidra: str, repo_root: Path, z3_bin: str, run_mutant
         sd_json = json.loads(r_sd.stdout)
         assert sd_json["ok"] is True and sd_json["failed"] == 0 and sd_json["unknown"] == 0, sd_json
         assert sd_json["functions"] == len(sd_fns) and sd_json["proved"] >= len(sd_fns), sd_json
+        _safe_print(f"PASS [d1_rc_scope_demote]: {len(sd_fns)} kernels proved")
 
-        # Unbounded 1-induction real-kernel protocol (both --no-vacuity and full vacuity check)
-        sd_proto_path = repo_root / "verify" / "rc_scope_demote_protocol.sdr"
-        assert sd_proto_path.exists(), f"Missing {sd_proto_path}"
-        for extra_flags, expect_vac in [
-            (["--no-vacuity"], False),
-            ([], True),
-        ]:
-            r_sdp = run([
-                sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", *extra_flags,
-                "--json", "--solver", z3_bin, str(sd_proto_path),
-            ])
-            assert r_sdp.returncode == 0, f"D1 rc_scope_demote_protocol verify failed ({extra_flags}):\n{r_sdp.stdout}\n{r_sdp.stderr}"
-            sdp_json = json.loads(r_sdp.stdout)
-            assert sdp_json["ok"] is True and sdp_json["failed"] == 0 and sdp_json["unknown"] == 0, sdp_json
-            assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
-            assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
+    def _run_sd_proto(extra_flags: list[str], expect_vac: bool) -> None:
+        r_sdp = run([
+            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction", *extra_flags,
+            "--json", "--solver", z3_bin, str(sd_proto_path),
+        ])
+        assert r_sdp.returncode == 0, f"D1 rc_scope_demote_protocol verify failed ({extra_flags}):\n{r_sdp.stdout}\n{r_sdp.stderr}"
+        sdp_json = json.loads(r_sdp.stdout)
+        assert sdp_json["ok"] is True and sdp_json["failed"] == 0 and sdp_json["unknown"] == 0, sdp_json
+        assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
+        assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
 
-        # Negative kernel mutants covering depth allocation (incl. P2-1 branch depth),
-        # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
-        # and call-result borrow propagation.
-        sd_kernel_mutants = [
-            (
-                "eb_depth_eq_join",
-                "    SckJoinEntry -> (curDepth + 1, retDepth),",
-                "    SckJoinEntry -> (curDepth, retDepth),",
-                "rcScopeChildDepths",
-            ),
-            (
-                "jump_arg_ret_cur",
-                "    SckJumpArg -> (curDepth + 1, joinTargetDepth),",
-                "    SckJumpArg -> (curDepth + 1, curDepth),",
-                "rcScopeChildDepths",
-            ),
-            (
-                "if_branch_ret_plus_1",
-                "    SckIfBranch -> (curDepth + 1, retDepth),",
-                "    SckIfBranch -> (retDepth + 1, retDepth),",
-                "rcScopeChildDepths",
-            ),
-            (
-                "match_body_ret_plus_1",
-                "    SckMatchBody -> (curDepth + 1, retDepth),",
-                "    SckMatchBody -> (retDepth + 1, retDepth),",
-                "rcScopeChildDepths",
-            ),
-            (
-                "demote_no_stack_adt",
-                "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
-                "= (srcDemoted && !dstAlreadyVisited, false)",
-                "rcStackDemoteEdgeAction",
-            ),
-            (
-                "demote_stop_at_nonstack",
-                "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
-                "= (srcDemoted && !dstAlreadyVisited && dstIsStackVar, srcDemoted && dstIsStackVar)",
-                "rcStackDemoteEdgeAction",
-            ),
-            (
-                "has_stack_stale_true",
-                "= remainingStackVars > 0",
-                "= true",
-                "rcFnHasStackAfterDemote",
-            ),
-            (
-                "scalar_cls_always_rc",
-                "= !isStackCls || hasRcCapture",
-                "= true",
-                "rcStackClsClosureBindingIsRc",
-            ),
-            (
-                "cap_eff_rc_ignores_demote",
-                "= baseIsRc || captureDemotedToHeap",
-                "= baseIsRc",
-                "rcCaptureEffectiveRc",
-            ),
-            (
-                "shared_reclassify_ignores_heap_promo",
-                "        rcCaptureEffectiveRc(capBaseRc, capDemotedToHeap),",
-                "        rcCaptureEffectiveRc(capBaseRc, false),",
-                "rcSharedClosureReclassify",
-            ),
-            (
-                "call_ret_only_local",
-                "= isLocalShellCtor || resRcMode != RcNone",
-                "= isLocalShellCtor",
-                "rcCallResultPropagatesBorrowDeps",
-            ),
-            (
-                "scope_outlive_ge",
-                "= isStackClosure && hasRcCapture && maxCaptureDepth > minEscapeDepth",
-                "= isStackClosure && hasRcCapture && maxCaptureDepth >= minEscapeDepth",
-                "rcStackClosureEscapesCaptureScope",
-            ),
-        ]
-        # Negative real-kernel protocol mutants
-        sd_proto_mutants = [
-            (
-                "proto_eb_depth_eq_join",
-                "    let (ebDepth, ebRet) = rcScopeChildDepths(SckJoinEntry, s.curDepth, s.retDepth, joinTarget);",
-                "    let (ebDepth, ebRet) = (s.curDepth, s.retDepth);",
-            ),
-            (
-                "proto_branch_depth_ret_plus_1",
-                "    let (nextD, nextR) = rcScopeChildDepths(kind, s.curDepth, s.retDepth, s.curDepth);",
-                "    let (nextD, nextR) = (s.retDepth + 1, s.retDepth);",
-            ),
-            (
-                "proto_skip_adt_demote",
-                "    let (_, remAdt) = rcStackDemoteEdgeAction(s.patAVisited, !s.adtBStack, s.adtBStack);",
-                "    let (_, remAdt) = (false, false);",
-            ),
-            (
-                "proto_skip_pat_traverse",
-                "    let (enqPat, remPat) = rcStackDemoteEdgeAction(true, s.patAVisited, false);",
-                "    let (enqPat, remPat) = (false, false);",
-            ),
-            (
-                "proto_skip_shared_clsB_reclassify",
-                "    requires !rcSharedClosureReclassify(\n        s.clsBStack, !s.clsBStack, false, !s.innerStack, s.innerDepth, s.retDepth\n    )",
-                "    requires true",
-            ),
-            (
-                "proto_stale_fn_has_stack",
-                "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
-                "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: true,\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
-            ),
-        ]
-        if run_mutants:
-            k_base = rc_kernel_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s, target_fn in sd_kernel_mutants:
-                assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
-                mp = tmp / f"km_{mname}.sdr"
+    pool.submit(_run_sd_kernels, name="d1_rc_scope_demote:kernels", weight=15)
+    pool.submit(_run_sd_proto, ["--no-vacuity"], False, name="d1_rc_scope_demote:proto_no_vac", weight=20)
+    pool.submit(_run_sd_proto, [], True, name="d1_rc_scope_demote:proto_vac", weight=30)
+
+    # Negative kernel mutants covering depth allocation (incl. P2-1 branch depth),
+    # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
+    # and call-result borrow propagation.
+    sd_kernel_mutants = [
+        (
+            "eb_depth_eq_join",
+            "    SckJoinEntry -> (curDepth + 1, retDepth),",
+            "    SckJoinEntry -> (curDepth, retDepth),",
+            "rcScopeChildDepths",
+        ),
+        (
+            "jump_arg_ret_cur",
+            "    SckJumpArg -> (curDepth + 1, joinTargetDepth),",
+            "    SckJumpArg -> (curDepth + 1, curDepth),",
+            "rcScopeChildDepths",
+        ),
+        (
+            "if_branch_ret_plus_1",
+            "    SckIfBranch -> (curDepth + 1, retDepth),",
+            "    SckIfBranch -> (retDepth + 1, retDepth),",
+            "rcScopeChildDepths",
+        ),
+        (
+            "match_body_ret_plus_1",
+            "    SckMatchBody -> (curDepth + 1, retDepth),",
+            "    SckMatchBody -> (retDepth + 1, retDepth),",
+            "rcScopeChildDepths",
+        ),
+        (
+            "demote_no_stack_adt",
+            "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
+            "= (srcDemoted && !dstAlreadyVisited, false)",
+            "rcStackDemoteEdgeAction",
+        ),
+        (
+            "demote_stop_at_nonstack",
+            "= (srcDemoted && !dstAlreadyVisited, srcDemoted && dstIsStackVar)",
+            "= (srcDemoted && !dstAlreadyVisited && dstIsStackVar, srcDemoted && dstIsStackVar)",
+            "rcStackDemoteEdgeAction",
+        ),
+        (
+            "has_stack_stale_true",
+            "= remainingStackVars > 0",
+            "= true",
+            "rcFnHasStackAfterDemote",
+        ),
+        (
+            "scalar_cls_always_rc",
+            "= !isStackCls || hasRcCapture",
+            "= true",
+            "rcStackClsClosureBindingIsRc",
+        ),
+        (
+            "cap_eff_rc_ignores_demote",
+            "= baseIsRc || captureDemotedToHeap",
+            "= baseIsRc",
+            "rcCaptureEffectiveRc",
+        ),
+        (
+            "shared_reclassify_ignores_heap_promo",
+            "        rcCaptureEffectiveRc(capBaseRc, capDemotedToHeap),",
+            "        rcCaptureEffectiveRc(capBaseRc, false),",
+            "rcSharedClosureReclassify",
+        ),
+        (
+            "call_ret_only_local",
+            "= isLocalShellCtor || resRcMode != RcNone",
+            "= isLocalShellCtor",
+            "rcCallResultPropagatesBorrowDeps",
+        ),
+        (
+            "scope_outlive_ge",
+            "= isStackClosure && hasRcCapture && maxCaptureDepth > minEscapeDepth",
+            "= isStackClosure && hasRcCapture && maxCaptureDepth >= minEscapeDepth",
+            "rcStackClosureEscapesCaptureScope",
+        ),
+    ]
+    # Negative real-kernel protocol mutants
+    sd_proto_mutants = [
+        (
+            "proto_eb_depth_eq_join",
+            "    let (ebDepth, ebRet) = rcScopeChildDepths(SckJoinEntry, s.curDepth, s.retDepth, joinTarget);",
+            "    let (ebDepth, ebRet) = (s.curDepth, s.retDepth);",
+        ),
+        (
+            "proto_branch_depth_ret_plus_1",
+            "    let (nextD, nextR) = rcScopeChildDepths(kind, s.curDepth, s.retDepth, s.curDepth);",
+            "    let (nextD, nextR) = (s.retDepth + 1, s.retDepth);",
+        ),
+        (
+            "proto_skip_adt_demote",
+            "    let (_, remAdt) = rcStackDemoteEdgeAction(s.patAVisited, !s.adtBStack, s.adtBStack);",
+            "    let (_, remAdt) = (false, false);",
+        ),
+        (
+            "proto_skip_pat_traverse",
+            "    let (enqPat, remPat) = rcStackDemoteEdgeAction(true, s.patAVisited, false);",
+            "    let (enqPat, remPat) = (false, false);",
+        ),
+        (
+            "proto_skip_shared_clsB_reclassify",
+            "    requires !rcSharedClosureReclassify(\n        s.clsBStack, !s.clsBStack, false, !s.innerStack, s.innerDepth, s.retDepth\n    )",
+            "    requires true",
+        ),
+        (
+            "proto_stale_fn_has_stack",
+            "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: rcFnHasStackAfterDemote(nextRem),\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
+            "        clsAQueued: s.clsAQueued,\n        patAQueued: s.patAQueued,\n        remainingStackVars: nextRem,\n        fnHasStackFlag: true,\n        converged: false,\n    }\n}\n\n// 7. Converge ONLY",
+        ),
+    ]
+    if run_mutants:
+        k_base = rc_kernel_path.read_text(encoding="utf-8")
+        p_base = sd_proto_path.read_text(encoding="utf-8")
+
+        def _run_sd_k_mut(mname: str, old_s: str, new_s: str, target_fn: str) -> None:
+            assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_sdkm_{mname}_") as td:
+                mp = Path(td) / f"km_{mname}.sdr"
                 mp.write_text(k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
                     sidra, "verify", "--no-project", "--no-cache",
@@ -2712,10 +2787,10 @@ def _run_d1_rc_scope_demote(sidra: str, repo_root: Path, z3_bin: str, run_mutant
                 dm = json.loads(rm.stdout)
                 assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-            p_base = sd_proto_path.read_text(encoding="utf-8")
-            for mname, old_s, new_s in sd_proto_mutants:
-                assert old_s in p_base, f"rc_scope_demote proto mutant anchor not found for {mname}"
-                mp = tmp / f"pm_{mname}.sdr"
+        def _run_sd_p_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert old_s in p_base, f"rc_scope_demote proto mutant anchor not found for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_sdpm_{mname}_") as td:
+                mp = Path(td) / f"pm_{mname}.sdr"
                 mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
                     sidra, "verify", "--no-project", "--no-cache",
@@ -2729,8 +2804,10 @@ def _run_d1_rc_scope_demote(sidra: str, repo_root: Path, z3_bin: str, run_mutant
                     "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
                 ), (mname, dm)
 
-        mut_tag = f"{len(sd_kernel_mutants)}+{len(sd_proto_mutants)} mutants" if run_mutants else "fast"
-        print(f"PASS [d1_rc_scope_demote]: {len(sd_fns)} kernels + rc_scope_demote_protocol ({mut_tag})")
+        for mname, old_s, new_s, target_fn in sd_kernel_mutants:
+            pool.submit(_run_sd_k_mut, mname, old_s, new_s, target_fn, name=f"d1_rc_scope_demote:km:{mname}", weight=8)
+        for mname, old_s, new_s in sd_proto_mutants:
+            pool.submit(_run_sd_p_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pm:{mname}", weight=15)
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -6160,10 +6237,15 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
-        return 2
-    sidra = sys.argv[1]
+    parser = argparse.ArgumentParser(description="Sidra contracts (M1) and SMT static verifier (M2) test suite.")
+    parser.add_argument("sidra_bin", help="Path to sidra compiler binary")
+    parser.add_argument("-j", "--jobs", type=int, default=None, help="Max concurrent worker threads (overrides SIDRA_VERIFY_JOBS)")
+    parser.add_argument("--shard", default=None, help="Run deterministic shard '<index>/<total>' (1-based, overrides SIDRA_VERIFY_SHARD)")
+    parser.add_argument("--timing", action="store_true", help="Print slowest tasks and parallel efficiency (same as SIDRA_VERIFY_TIMING=1)")
+    parser.add_argument("--list-tasks", action="store_true", help="Print deterministic task list / shard assignment and exit")
+    args = parser.parse_args()
+
+    sidra = args.sidra_bin
     runtime = os.environ.get("SIDRA_RUNTIME", "./build/libsidra_runtime.a")
     repo_root = Path(__file__).resolve().parent.parent
     sidra_abs = str(Path(sidra).resolve())
@@ -6180,6 +6262,7 @@ def main() -> int:
     default_heavy = True if full_mode else (not fast_mode)
     run_mutants = _env_bool("SIDRA_VERIFY_MUTANTS", default_heavy)
     run_d2 = _env_bool("SIDRA_VERIFY_D2", default_heavy)
+    show_timing = args.timing or _env_bool("SIDRA_VERIFY_TIMING", False)
 
     cpu_cnt = os.cpu_count() or 4
     in_concurrent_runner = os.environ.get("SIDRA_VERIFY_CONCURRENT") == "1"
@@ -6187,11 +6270,23 @@ def main() -> int:
         default_jobs = max(1, min(cpu_cnt - 1, 5)) if cpu_cnt > 2 else max(1, cpu_cnt)
     else:
         default_jobs = max(1, min(cpu_cnt, 8))
-    jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
+    jobs_raw = args.jobs if args.jobs is not None else (os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs)
+    jobs = max(1, int(jobs_raw))
+
+    shard_raw = args.shard if args.shard is not None else (os.environ.get("SIDRA_VERIFY_SHARD") or "")
+    try:
+        shard_spec = _parse_shard_spec(shard_raw)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     z3_bin = shutil.which("z3")
     if not z3_bin:
-        _run_m1(sidra, sidra_abs, runtime, runtime_abs, repo_root)
+        if args.list_tasks:
+            print("z3 not installed in PATH")
+            return 0
+        if shard_spec is None or shard_spec[0] == 1:
+            _run_m1(sidra, sidra_abs, runtime, runtime_abs, repo_root)
         print("SKIP [smt_verify]: z3 not installed in PATH")
         return 0
 
@@ -6199,6 +6294,64 @@ def main() -> int:
         list((repo_root / "stdlib" / "std").glob("*.sdr"))
         + list((repo_root / "stdlib" / "sys").glob("*.sdr"))
     )
+
+    sched = _TaskScheduler()
+    # Register heaviest independent verification suites first with explicit weights
+    # so both single-runner execution and LPT multi-runner sharding overlap cleanly.
+    if run_d2:
+        sched.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1, name="d2_sidra_checked", weight=650)
+    else:
+        sched.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root, name="d2_fast_contracts_check", weight=25)
+    sched.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin, name="verify_bound_adt", weight=90)
+    sched.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase2_type_invariants", weight=75)
+    sched.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin, name="verify_v4b_protocol_power", weight=75)
+    sched.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin, name="verify_v3_auto_infer", weight=65)
+    sched.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin, name="verify_check_wired", weight=65)
+    _submit_pdd_hardening(sched, sidra_abs, runtime_abs, repo_root, z3_bin, run_mutants)
+    _submit_d1_rc_w1_w3(sched, sidra, repo_root, z3_bin, run_mutants)
+    _submit_d1_rc_w4_w5(sched, sidra, repo_root, z3_bin, run_mutants)
+    sched.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin, name="d1_rc_w6", weight=25)
+    _submit_d1_rc_scope_demote(sched, sidra, repo_root, z3_bin, run_mutants)
+    _submit_d1_tasks(sched, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
+    sched.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e9_e18", weight=65)
+    sched.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e19_main", weight=60)
+    sched.submit(test_b1_tailrec_contract_loop, sidra, runtime, name="b1_tailrec_contract_loop", weight=45)
+    sched.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e1_e8", weight=55)
+    _submit_freestanding_runtime_verify(sched, sidra, z3_bin, repo_root, run_mutants)
+    sched.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root, name="m1", weight=45)
+    sched.submit(_run_shared_calls, sidra, z3_bin, name="shared_calls", weight=20)
+    sched.submit(_run_solver_dispatch, sidra_abs, z3_bin, name="solver_dispatch", weight=25)
+    sched.submit(_run_solver_invariants, sidra_abs, z3_bin, name="solver_invariants", weight=15)
+    sched.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="m2", weight=60)
+    sched.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin, name="ergonomics_break_invariant_soundness", weight=35)
+    sched.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root, name="stdlib_list_fn_verify", weight=20)
+    sched.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin, name="stage1b_builtin_verify_collision", weight=15)
+    sched.submit(test_d1_param_pat_verify, sidra, z3_bin, name="d1_param_pat_verify", weight=15)
+    sched.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin, name="verify_v2_phase1_qffp_and_json", weight=50)
+    sched.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase3_vec_map_modifies", weight=55)
+    sched.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase4_protocol_lean", weight=55)
+    sched.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin, name="verify_v4a_soundness_and_ux", weight=55)
+    sched.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin, name="verify_v4c_real_equiv", weight=60)
+    sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=35)
+    sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
+    sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
+    for sf in stdlib_files:
+        sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
+
+    total_tasks = len(sched.tasks)
+    if shard_spec is not None:
+        shard_idx, shard_total = shard_spec
+        selected_tasks = sched.partition(shard_total)[shard_idx - 1]
+    else:
+        shard_idx, shard_total = 1, 1
+        selected_tasks = sorted(sched.tasks, key=lambda t: (-t[1], t[0]))
+
+    if args.list_tasks:
+        total_w = sum(t[1] for t in selected_tasks)
+        print(f"shard={shard_idx}/{shard_total} tasks={len(selected_tasks)}/{total_tasks} weight={total_w}")
+        for tid, w, label, _fn, _a, _kw in selected_tasks:
+            print(f"{tid:4d}\t{w:4d}\t{label}")
+        return 0
 
     # Materialize locked repo dependencies once before spawning concurrent
     # workers (`_run_d2`, `_submit_d1_tasks`, `_run_e1_e8`, `_run_stdlib_list_fn_verify`)
@@ -6211,67 +6364,54 @@ def main() -> int:
         )
 
     t_verify_start = time.monotonic()
+    timings: list[tuple[float, int, str]] = []
+    failures: list[tuple[int, str, float, str]] = []
+    lock = threading.Lock()
+
+    def _exec_task(task: tuple[int, int, str, object, tuple, dict]) -> None:
+        tid, _w, label, fn, fn_args, fn_kwargs = task
+        t0 = time.monotonic()
+        try:
+            fn(*fn_args, **fn_kwargs)
+            dt = time.monotonic() - t0
+            with lock:
+                timings.append((dt, tid, label))
+        except BaseException:
+            dt = time.monotonic() - t0
+            tb = traceback.format_exc()
+            with lock:
+                timings.append((dt, tid, label))
+                failures.append((tid, label, dt, tb))
+
+    if shard_total > 1:
+        _safe_print(f"Running SMT verify shard {shard_idx}/{shard_total}: {len(selected_tasks)}/{total_tasks} tasks across {jobs} workers...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        # Submit heaviest independent verification suites first (LPT order)
-        # so the --contracts=check compiler build (_run_d2) and split D1 tasks
-        # overlap cleanly across all workers with zero serial tail.
-        futs: list[concurrent.futures.Future] = []
-        if run_d2:
-            futs.append(pool.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1))
-        else:
-            futs.append(pool.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root))
-        # Submit heaviest independent verification suites first (true LPT order)
-        # so multi-second suites overlap with split D1 tasks and avoid a straggler tail.
-        futs.extend([
-            pool.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_pdd_hardening, sidra_abs, runtime_abs, repo_root, z3_bin, run_mutants),
-            pool.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(_run_d1_rc_w1_w3, sidra, repo_root, z3_bin, run_mutants),
-            pool.submit(_run_d1_rc_w4_w5, sidra, repo_root, z3_bin, run_mutants),
-            pool.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin),
-            pool.submit(_run_d1_rc_scope_demote, sidra, repo_root, z3_bin, run_mutants),
-        ])
-        futs.extend(
-            _submit_d1_tasks(pool, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
-        )
-        futs.extend([
-            pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(test_b1_tailrec_contract_loop, sidra, runtime),
-            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(test_freestanding_runtime_verify, sidra, z3_bin, repo_root, run_mutants),
-            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
-            pool.submit(_run_shared_calls, sidra, z3_bin),
-            pool.submit(_run_solver_dispatch, sidra_abs, z3_bin),
-            pool.submit(_run_solver_invariants, sidra_abs, z3_bin),
-            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin),
-            pool.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root),
-            pool.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin),
-            pool.submit(test_d1_param_pat_verify, sidra, z3_bin),
-            pool.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin),
-            pool.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin),
-            pool.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin),
-            pool.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root),
-        ])
-        stdlib_futs = [
-            pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
-            for sf in stdlib_files
-        ]
+        futs = [pool.submit(_exec_task, task) for task in selected_tasks]
         for f in futs:
             f.result()
-        for f in stdlib_futs:
-            f.result()
-        mode_tag = f"mutants={'on' if run_mutants else 'off'}, d2={'full' if run_d2 else 'fast'}, jobs={jobs}"
-        print(f"PASS [e19_verifier_precision_multimod_and_stdlib] ({time.monotonic() - t_verify_start:.1f}s, {mode_tag})")
 
+    wall = time.monotonic() - t_verify_start
+    if show_timing and timings:
+        sum_dt = sum(x[0] for x in timings)
+        eff_par = sum_dt / max(wall, 1e-6)
+        _safe_print(f"\nSlowest verify tasks (wall={wall:.1f}s, sum={sum_dt:.1f}s, eff_par={eff_par:.2f}x, jobs={jobs}):")
+        for dt, tid, label in sorted(timings, key=lambda x: (-x[0], x[1]))[:20]:
+            _safe_print(f"  {dt:6.2f}s  [{tid:3d}] {label}")
+
+    if failures:
+        for tid, label, dt, tb in sorted(failures, key=lambda x: x[0]):
+            _safe_print(f"\nFAIL [{tid:3d}] {label} ({dt:.2f}s):\n{tb.rstrip()}", file=sys.stderr)
+        _safe_print(
+            f"\n{len(failures)}/{len(selected_tasks)} verify task(s) failed in {wall:.1f}s (shard {shard_idx}/{shard_total}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    mode_tag = (
+        f"mutants={'on' if run_mutants else 'off'}, d2={'full' if run_d2 else 'fast'}, "
+        f"jobs={jobs}, tasks={len(selected_tasks)}/{total_tasks}, shard={shard_idx}/{shard_total}"
+    )
+    _safe_print(f"PASS [e19_verifier_precision_multimod_and_stdlib] ({wall:.1f}s, {mode_tag})")
     return 0
 
 
@@ -6589,62 +6729,86 @@ def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
         print("PASS [stage1b_builtin_verify_collision]: `verify std.conc` resolves deterministically to <builtin>/std.conc while `./std.conc` and disk `<builtin>/local_ok.sdr` verify local functions")
 
 
-def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, run_mutants: bool = True) -> None:
+def _submit_freestanding_runtime_verify(
+    pool: _TaskScheduler, sidra: str, z3_bin: str, repo_root: Path, run_mutants: bool = True
+) -> None:
     """Verify freestanding runtime pure arithmetic kernels and unsigned/UInt16 SMT soundness."""
     rt_src = str(repo_root / "runtime" / "src")
     sidra_abs = str(Path(sidra).resolve())
-
-    # 1. Verify live freestanding runtime modules (`runtime.sdr` & `sys_fs.sdr`)
-    r_rt = run(
-        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-         "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "runtime.sdr")],
-    )
-    assert r_rt.returncode == 0, f"freestanding runtime.sdr verify failed:\n{r_rt.stdout}\n{r_rt.stderr}"
-    p_rt = json.loads(r_rt.stdout)
-    assert p_rt["functions"] >= 17 and p_rt["proved"] >= 29 and p_rt["failed"] == 0 and p_rt["unknown"] == 0, (
-        f"unexpected freestanding runtime.sdr verify summary: {p_rt}"
-    )
-
-    r_fs = run(
-        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-         "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "sys_fs.sdr")],
-    )
-    assert r_fs.returncode == 0, f"freestanding sys_fs.sdr verify failed:\n{r_fs.stdout}\n{r_fs.stderr}"
-    p_fs = json.loads(r_fs.stdout)
-    assert p_fs["functions"] >= 3 and p_fs["proved"] >= 4 and p_fs["failed"] == 0 and p_fs["unknown"] == 0, (
-        f"unexpected freestanding sys_fs.sdr verify summary: {p_fs}"
-    )
-
-    # 1b. Verify Wave R1 freestanding RC runtime kernels (`rc_types.sdr` + `rc_types/kernel.sdr`) + negative mutants
     rc_types_path = repo_root / "runtime" / "src" / "rc_types.sdr"
-    r_rc = run(
-        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-         "--json", "--solver", z3_bin, str(rc_types_path)],
-    )
-    assert r_rc.returncode == 0, f"freestanding rc_types.sdr verify failed:\n{r_rc.stdout}\n{r_rc.stderr}"
-    p_rc = json.loads(r_rc.stdout)
-    assert p_rc["functions"] >= 33 and p_rc["proved"] >= 44 and p_rc["failed"] == 0 and p_rc["unknown"] == 0, (
-        f"unexpected freestanding rc_types.sdr verify summary: {p_rc}"
-    )
+    rc_mt_path = repo_root / "runtime" / "src" / "rc_mt.sdr"
+
+    # 1. Live freestanding runtime modules (`runtime.sdr`, `sys_fs.sdr`, `rc_types.sdr`, `rc_mt.sdr`)
+    def _verify_runtime_sdr() -> None:
+        r_rt = run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+             "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "runtime.sdr")],
+        )
+        assert r_rt.returncode == 0, f"freestanding runtime.sdr verify failed:\n{r_rt.stdout}\n{r_rt.stderr}"
+        p_rt = json.loads(r_rt.stdout)
+        assert p_rt["functions"] >= 17 and p_rt["proved"] >= 29 and p_rt["failed"] == 0 and p_rt["unknown"] == 0, (
+            f"unexpected freestanding runtime.sdr verify summary: {p_rt}"
+        )
+        _safe_print(f"PASS [freestanding_runtime_verify:runtime.sdr]: {p_rt['functions']} fns, {p_rt['proved']} VCs proved")
+
+    def _verify_sys_fs_sdr() -> None:
+        r_fs = run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+             "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "sys_fs.sdr")],
+        )
+        assert r_fs.returncode == 0, f"freestanding sys_fs.sdr verify failed:\n{r_fs.stdout}\n{r_fs.stderr}"
+        p_fs = json.loads(r_fs.stdout)
+        assert p_fs["functions"] >= 3 and p_fs["proved"] >= 4 and p_fs["failed"] == 0 and p_fs["unknown"] == 0, (
+            f"unexpected freestanding sys_fs.sdr verify summary: {p_fs}"
+        )
+        _safe_print(f"PASS [freestanding_runtime_verify:sys_fs.sdr]: {p_fs['functions']} fns, {p_fs['proved']} VCs proved")
+
+    def _verify_rc_types_sdr() -> None:
+        r_rc = run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+             "--json", "--solver", z3_bin, str(rc_types_path)],
+        )
+        assert r_rc.returncode == 0, f"freestanding rc_types.sdr verify failed:\n{r_rc.stdout}\n{r_rc.stderr}"
+        p_rc = json.loads(r_rc.stdout)
+        assert p_rc["functions"] >= 33 and p_rc["proved"] >= 44 and p_rc["failed"] == 0 and p_rc["unknown"] == 0, (
+            f"unexpected freestanding rc_types.sdr verify summary: {p_rc}"
+        )
+
+    def _verify_rc_mt_sdr() -> None:
+        r_rcmt = run(
+            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
+             "--json", "--solver", z3_bin, str(rc_mt_path)],
+        )
+        assert r_rcmt.returncode == 0, f"freestanding rc_mt.sdr verify failed:\n{r_rcmt.stdout}\n{r_rcmt.stderr}"
+        p_rcmt = json.loads(r_rcmt.stdout)
+        assert p_rcmt["functions"] >= 3 and p_rcmt["proved"] >= 3 and p_rcmt["failed"] == 0 and p_rcmt["unknown"] == 0, (
+            f"unexpected freestanding rc_mt.sdr verify summary: {p_rcmt}"
+        )
+
+    pool.submit(_verify_runtime_sdr, name="freestanding:runtime.sdr", weight=25)
+    pool.submit(_verify_sys_fs_sdr, name="freestanding:sys_fs.sdr", weight=10)
+    pool.submit(_verify_rc_types_sdr, name="freestanding:rc_types.sdr", weight=25)
+    pool.submit(_verify_rc_mt_sdr, name="freestanding:rc_mt.sdr", weight=15)
+
     if run_mutants:
         rc_kernel_base = (repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr").read_text(encoding="utf-8")
         rc_types_base = rc_types_path.read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory(prefix="sidra_rc_kernel_mut_") as mtd:
-            rc_k_mutants = [
-                ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
-                ("rc_st_dec_off_by_one", "    t != 0 && t < 2147483646", "    t != 0 && t < 2147483645", "rcIsStFastDec"),
-                ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
-                ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
-                ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
-                ("rc_alloc_zero_skips_reused", "= zeroInit && source == RasReusedMemory", "= false", "rcAllocNeedsZeroMemset"),
-                ("rc_alloc_zero_double_zeroes_fresh", "= zeroInit && source == RasReusedMemory", "= zeroInit", "rcAllocNeedsZeroMemset"),
-                ("rc_free_local_step_misses_neg_65536", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw < -65536 || raw >= 65536) (0, raw)", "rcFreeSmallLocalStep"),
-                ("rc_free_local_step_breaks_conservation", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw <= -65536 || raw >= 65536) (0, 0)", "rcFreeSmallLocalStep"),
-                ("rc_free_local_step_misses_empty_page", "        if (rem == 0) RlpaReturnIfEmpty", "        if (false) RlpaReturnIfEmpty", "rcFreeSmallLocalStep"),
-                ("rc_free_local_step_misses_full_flag", "        else if (pageFlags == 8) RlpaMoveFullToPartial", "        else if (false) RlpaMoveFullToPartial", "rcFreeSmallLocalStep"),
-            ]
-            for mname, old_s, new_s, fn_nm in rc_k_mutants:
-                assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
+        rc_k_mutants = [
+            ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
+            ("rc_st_dec_off_by_one", "    t != 0 && t < 2147483646", "    t != 0 && t < 2147483645", "rcIsStFastDec"),
+            ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
+            ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
+            ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
+            ("rc_alloc_zero_skips_reused", "= zeroInit && source == RasReusedMemory", "= false", "rcAllocNeedsZeroMemset"),
+            ("rc_alloc_zero_double_zeroes_fresh", "= zeroInit && source == RasReusedMemory", "= zeroInit", "rcAllocNeedsZeroMemset"),
+            ("rc_free_local_step_misses_neg_65536", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw < -65536 || raw >= 65536) (0, raw)", "rcFreeSmallLocalStep"),
+            ("rc_free_local_step_breaks_conservation", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw <= -65536 || raw >= 65536) (0, 0)", "rcFreeSmallLocalStep"),
+            ("rc_free_local_step_misses_empty_page", "        if (rem == 0) RlpaReturnIfEmpty", "        if (false) RlpaReturnIfEmpty", "rcFreeSmallLocalStep"),
+            ("rc_free_local_step_misses_full_flag", "        else if (pageFlags == 8) RlpaMoveFullToPartial", "        else if (false) RlpaMoveFullToPartial", "rcFreeSmallLocalStep"),
+        ]
+        def _run_rc_k_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_rckm_{mname}_") as mtd:
                 mp = Path(mtd) / f"{mname}.sdr"
                 mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
@@ -6656,108 +6820,103 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                     and o.get("reason") == "counterexample_found"
                     for o in dm.get("obligations", [])
                 ), (mname, dm)
-            # Freestanding large-map overflow mutant
-            mut_t = Path(mtd) / "rc_types_mut.sdr"
-            old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
-            new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
-            assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
-            mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
-            rm_lm = run([
-                sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
-                "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
-            ])
-            assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
 
-    # 1c. Verify Wave R3 freestanding Biased ST->MT runtime kernels (`runtime/src/rc_mt.sdr`) + negative mutants
-    rc_mt_path = repo_root / "runtime" / "src" / "rc_mt.sdr"
-    r_rcmt = run(
-        [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-         "--json", "--solver", z3_bin, str(rc_mt_path)],
-    )
-    assert r_rcmt.returncode == 0, f"freestanding rc_mt.sdr verify failed:\n{r_rcmt.stdout}\n{r_rcmt.stderr}"
-    p_rcmt = json.loads(r_rcmt.stdout)
-    assert p_rcmt["functions"] >= 3 and p_rcmt["proved"] >= 3 and p_rcmt["failed"] == 0 and p_rcmt["unknown"] == 0, (
-        f"unexpected freestanding rc_mt.sdr verify summary: {p_rcmt}"
-    )
-    if run_mutants:
+        for mname, old_s, new_s, fn_nm in rc_k_mutants:
+            pool.submit(_run_rc_k_mut, mname, old_s, new_s, fn_nm, name=f"freestanding:rc_k_mut:{mname}", weight=8)
+
+        def _run_rc_large_map_mut() -> None:
+            with tempfile.TemporaryDirectory(prefix="sidra_rc_lm_mut_") as mtd:
+                mut_t = Path(mtd) / "rc_types_mut.sdr"
+                old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
+                new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
+                assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
+                mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
+                rm_lm = run([
+                    sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
+                ])
+                assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
+
+        pool.submit(_run_rc_large_map_mut, name="freestanding:rc_large_map_mut", weight=10)
+
         rc_mt_base = rc_mt_path.read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory(prefix="sidra_rc_mt_mut_") as mtd:
-            rc_mt_mutants = [
-                (
-                    "rc_mt_work_cap_overflow",
-                    "    else if (cap > 576460752303423487) 0\n    else cap * 2",
-                    "    else cap * 2",
-                    "rcMtWorkNextCap",
-                ),
-                (
-                    "rc_mt_skip_ptr_array",
-                    "= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
-                    "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
-                    "rcMtNeedsChildScan",
-                ),
-                (
-                    "rc_desc_static_count_overflow",
-                    "= count >= 0 && count <= rcMaxStaticDescs()",
-                    "= count >= 0 && count <= rcMaxStaticDescs() + 1",
-                    "rcDescStaticCountValid",
-                ),
-                (
-                    "rc_desc_fast_slot_static_oob_1024",
-                    "= if (descId >= rcDescStaticBase() && descId < rcDropFnFastStaticCap()) descId",
-                    "= if (descId >= rcDescStaticBase() && descId <= rcDropFnFastStaticCap()) descId",
-                    "rcDescFastDropSlot",
-                ),
-                (
-                    "rc_desc_fast_slot_dyn_overlap",
-                    "        rcDropFnFastStaticCap() + (descId - rcDescDynBase())",
-                    "        descId - rcDescDynBase()",
-                    "rcDescFastDropSlot",
-                ),
-                (
-                    "rc_desc_owner_overlap_boundary",
-                    "= if (id >= rcDescStaticBase() && id < rcDescDynBase()) {",
-                    "= if (id >= rcDescStaticBase() && id <= rcDescDynBase()) {",
-                    "rcDescResolveOwner",
-                ),
-                (
-                    "rc_desc_static_id_overflows_into_dyn",
-                    "= rcDescStaticBase() + idx",
-                    "= rcDescDynBase() + idx",
-                    "rcDescStaticId",
-                ),
-                (
-                    "rc_desc_next_dyn_jumps_to_lastid",
-                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
-                    "= if (curDynCount >= rcMaxDynDescs()) 0 else 1048575",
-                    "rcDescNextDynamicId",
-                ),
-                (
-                    "rc_desc_next_dyn_collides_static",
-                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
-                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescStaticBase() + curDynCount",
-                    "rcDescNextDynamicId",
-                ),
-                (
-                    "rc_desc_next_dyn_ignores_exhaustion",
-                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
-                    "= rcDescDynBase() + curDynCount",
-                    "rcDescNextDynamicId",
-                ),
-                (
-                    "rc_desc_fast_update_len_ignores_prev",
-                    "    let hi = if (prevStaticCount > newStaticCount) prevStaticCount else newStaticCount;",
-                    "    let hi = newStaticCount;",
-                    "rcDescStaticFastUpdateLen",
-                ),
-                (
-                    "rc_desc_fast_slot_action_clears_active",
-                    "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaWriteStatic(sIdx),",
-                    "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaClear,",
-                    "rcDescStaticFastSlotAction",
-                ),
-            ]
-            for mname, old_s, new_s, fn_nm in rc_mt_mutants:
-                assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
+        rc_mt_mutants = [
+            (
+                "rc_mt_work_cap_overflow",
+                "    else if (cap > 576460752303423487) 0\n    else cap * 2",
+                "    else cap * 2",
+                "rcMtWorkNextCap",
+            ),
+            (
+                "rc_mt_skip_ptr_array",
+                "= descId == rcDescPtrArray() || descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
+                "rcMtNeedsChildScan",
+            ),
+            (
+                "rc_desc_static_count_overflow",
+                "= count >= 0 && count <= rcMaxStaticDescs()",
+                "= count >= 0 && count <= rcMaxStaticDescs() + 1",
+                "rcDescStaticCountValid",
+            ),
+            (
+                "rc_desc_fast_slot_static_oob_1024",
+                "= if (descId >= rcDescStaticBase() && descId < rcDropFnFastStaticCap()) descId",
+                "= if (descId >= rcDescStaticBase() && descId <= rcDropFnFastStaticCap()) descId",
+                "rcDescFastDropSlot",
+            ),
+            (
+                "rc_desc_fast_slot_dyn_overlap",
+                "        rcDropFnFastStaticCap() + (descId - rcDescDynBase())",
+                "        descId - rcDescDynBase()",
+                "rcDescFastDropSlot",
+            ),
+            (
+                "rc_desc_owner_overlap_boundary",
+                "= if (id >= rcDescStaticBase() && id < rcDescDynBase()) {",
+                "= if (id >= rcDescStaticBase() && id <= rcDescDynBase()) {",
+                "rcDescResolveOwner",
+            ),
+            (
+                "rc_desc_static_id_overflows_into_dyn",
+                "= rcDescStaticBase() + idx",
+                "= rcDescDynBase() + idx",
+                "rcDescStaticId",
+            ),
+            (
+                "rc_desc_next_dyn_jumps_to_lastid",
+                "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                "= if (curDynCount >= rcMaxDynDescs()) 0 else 1048575",
+                "rcDescNextDynamicId",
+            ),
+            (
+                "rc_desc_next_dyn_collides_static",
+                "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescStaticBase() + curDynCount",
+                "rcDescNextDynamicId",
+            ),
+            (
+                "rc_desc_next_dyn_ignores_exhaustion",
+                "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                "= rcDescDynBase() + curDynCount",
+                "rcDescNextDynamicId",
+            ),
+            (
+                "rc_desc_fast_update_len_ignores_prev",
+                "    let hi = if (prevStaticCount > newStaticCount) prevStaticCount else newStaticCount;",
+                "    let hi = newStaticCount;",
+                "rcDescStaticFastUpdateLen",
+            ),
+            (
+                "rc_desc_fast_slot_action_clears_active",
+                "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaWriteStatic(sIdx),",
+                "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaClear,",
+                "rcDescStaticFastSlotAction",
+            ),
+        ]
+        def _run_rc_mt_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_rcmtm_{mname}_") as mtd:
                 mp = Path(mtd) / f"{mname}.sdr"
                 mp.write_text(rc_mt_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([
@@ -6773,283 +6932,288 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                     for o in dm.get("obligations", [])
                 ), (mname, dm)
 
+        for mname, old_s, new_s, fn_nm in rc_mt_mutants:
+            pool.submit(_run_rc_mt_mut, mname, old_s, new_s, fn_nm, name=f"freestanding:rc_mt_mut:{mname}", weight=8)
+
     # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
-    with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:
-        ok_f = Path(td) / "fs_ok.sdr"
-        ok_f.write_text(
-            "pub verified def u16Mask(x: Int): Int\n"
-            "    ensures r -> r == (x & 65535) && r >= 0 && r <= 65535\n"
-            "= __rtU16ToInt(__rtIntToU16(x))\n"
-            "pub verified def uRemBound(u: Int, d: Int): Int\n"
-            "    requires d != 0\n"
-            "    ensures r -> __rtULt(r, d)\n"
-            "= __rtURem(u, d)\n"
-            "pub verified def uDivRem64(u: Int): Int\n"
-            "    ensures r -> __rtULt(r, 64) && __rtUDiv(u, 64) == (u >>> 6) && __rtUDiv(u, 64) * 64 + r == u\n"
-            "= __rtURem(u, 64)\n"
-            "pub verified def uCmpNegGtZero(): Bool\n"
-            "    ensures r -> r\n"
-            "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
-            "pub verified def uDivRemAssert(x: Int): Int = {\n"
-            "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
-            "    assert(__rtURem(x, 2) == (x & 1));\n"
-            "    x\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ok = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_f)],
-        )
-        assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
-        p_ok = json.loads(r_ok.stdout)
-        assert p_ok["functions"] == 5 and p_ok["proved"] >= 11 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
-            f"unexpected fs_ok summary: {p_ok}"
-        )
+    def _run_fs_unsigned_u16() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:
+            ok_f = Path(td) / "fs_ok.sdr"
+            ok_f.write_text(
+                "pub verified def u16Mask(x: Int): Int\n"
+                "    ensures r -> r == (x & 65535) && r >= 0 && r <= 65535\n"
+                "= __rtU16ToInt(__rtIntToU16(x))\n"
+                "pub verified def uRemBound(u: Int, d: Int): Int\n"
+                "    requires d != 0\n"
+                "    ensures r -> __rtULt(r, d)\n"
+                "= __rtURem(u, d)\n"
+                "pub verified def uDivRem64(u: Int): Int\n"
+                "    ensures r -> __rtULt(r, 64) && __rtUDiv(u, 64) == (u >>> 6) && __rtUDiv(u, 64) * 64 + r == u\n"
+                "= __rtURem(u, 64)\n"
+                "pub verified def uCmpNegGtZero(): Bool\n"
+                "    ensures r -> r\n"
+                "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
+                "pub verified def uDivRemAssert(x: Int): Int = {\n"
+                "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
+                "    assert(__rtURem(x, 2) == (x & 1));\n"
+                "    x\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_ok = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_f)],
+            )
+            assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
+            p_ok = json.loads(r_ok.stdout)
+            assert p_ok["functions"] == 5 and p_ok["proved"] >= 11 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
+                f"unexpected fs_ok summary: {p_ok}"
+            )
 
-        # Negative: unguarded __rtUDiv must fail implicit div_by_zero
-        bad_div = Path(td) / "fs_bad_udiv.sdr"
-        bad_div.write_text(
-            "pub verified def badDiv(a: Int, b: Int): Int = __rtUDiv(a, b)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bdiv = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_div)],
-        )
-        assert r_bdiv.returncode != 0, f"expected unguarded __rtUDiv to fail div_by_zero:\n{r_bdiv.stdout}\n{r_bdiv.stderr}"
+            # Negative: unguarded __rtUDiv must fail implicit div_by_zero
+            bad_div = Path(td) / "fs_bad_udiv.sdr"
+            bad_div.write_text(
+                "pub verified def badDiv(a: Int, b: Int): Int = __rtUDiv(a, b)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bdiv = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_div)],
+            )
+            assert r_bdiv.returncode != 0, f"expected unguarded __rtUDiv to fail div_by_zero:\n{r_bdiv.stdout}\n{r_bdiv.stderr}"
 
-        # Negative: unguarded __rtURem must fail implicit div_by_zero
-        bad_rem = Path(td) / "fs_bad_urem.sdr"
-        bad_rem.write_text(
-            "pub verified def badRem(a: Int, b: Int): Int = __rtURem(a, b)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_brem = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_rem)],
-        )
-        assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
+            # Negative: unguarded __rtURem must fail implicit div_by_zero
+            bad_rem = Path(td) / "fs_bad_urem.sdr"
+            bad_rem.write_text(
+                "pub verified def badRem(a: Int, b: Int): Int = __rtURem(a, b)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_brem = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_rem)],
+            )
+            assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
 
-        # Negative (R1 P1 regression): unverified helper wrapping __rtUDiv/__rtURem must NOT unfold
-        # into SMT-LIB2 total `bvudiv(x, 0) = -1` / `bvurem(x, 0) = x` and falsely prove caller postconditions
-        bad_helper_div = Path(td) / "fs_bad_helper_udiv.sdr"
-        bad_helper_div.write_text(
-            "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
-            "pub verified def caller(x: Int): Int\n"
-            "    ensures r -> r == -1\n"
-            "= quotient(x, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bhdiv = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
-        )
-        assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
+            # Negative (R1 P1 regression): unverified helper wrapping __rtUDiv/__rtURem must NOT unfold
+            # into SMT-LIB2 total `bvudiv(x, 0) = -1` / `bvurem(x, 0) = x` and falsely prove caller postconditions
+            bad_helper_div = Path(td) / "fs_bad_helper_udiv.sdr"
+            bad_helper_div.write_text(
+                "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
+                "pub verified def caller(x: Int): Int\n"
+                "    ensures r -> r == -1\n"
+                "= quotient(x, 0)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bhdiv = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
+            )
+            assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
 
-        bad_helper_rem = Path(td) / "fs_bad_helper_urem.sdr"
-        bad_helper_rem.write_text(
-            "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
-            "pub verified def caller(x: Int): Int\n"
-            "    ensures r -> r == x\n"
-            "= remHelper(x, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bhrem = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
-        )
-        assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
+            bad_helper_rem = Path(td) / "fs_bad_helper_urem.sdr"
+            bad_helper_rem.write_text(
+                "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
+                "pub verified def caller(x: Int): Int\n"
+                "    ensures r -> r == x\n"
+                "= remHelper(x, 0)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bhrem = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
+            )
+            assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
 
-        # Negative (R2 P1 regression): callee `requires __rtUDiv(x, d) == -1` / `requires __rtURem(x, d) == x`
-        # called with `d = 0` must fail BOTH `div_by_zero` AND `requires` (no SMT-LIB2 zero-divisor leak),
-        # even when callee is not `verified`
-        bad_req_div = Path(td) / "fs_bad_req_udiv.sdr"
-        bad_req_div.write_text(
-            "def callee(x: Int, d: Int): Int\n"
-            "    requires __rtUDiv(x, d) == -1\n"
-            "= x\n"
-            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_breq = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
-        )
-        assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
-        p_breq = json.loads(r_breq.stdout)
-        assert p_breq["proved"] == 0 and p_breq["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq}"
+            # Negative (R2 P1 regression): callee `requires __rtUDiv(x, d) == -1` / `requires __rtURem(x, d) == x`
+            # called with `d = 0` must fail BOTH `div_by_zero` AND `requires` (no SMT-LIB2 zero-divisor leak),
+            # even when callee is not `verified`
+            bad_req_div = Path(td) / "fs_bad_req_udiv.sdr"
+            bad_req_div.write_text(
+                "def callee(x: Int, d: Int): Int\n"
+                "    requires __rtUDiv(x, d) == -1\n"
+                "= x\n"
+                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_breq = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
+            )
+            assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
+            p_breq = json.loads(r_breq.stdout)
+            assert p_breq["proved"] == 0 and p_breq["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq}"
 
-        bad_req_rem = Path(td) / "fs_bad_req_urem.sdr"
-        bad_req_rem.write_text(
-            "def callee(x: Int, d: Int): Int\n"
-            "    requires __rtURem(x, d) == x\n"
-            "= x\n"
-            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_breq_rem = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
-        )
-        assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
-        p_breq_rem = json.loads(r_breq_rem.stdout)
-        assert p_breq_rem["proved"] == 0 and p_breq_rem["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq_rem}"
+            bad_req_rem = Path(td) / "fs_bad_req_urem.sdr"
+            bad_req_rem.write_text(
+                "def callee(x: Int, d: Int): Int\n"
+                "    requires __rtURem(x, d) == x\n"
+                "= x\n"
+                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_breq_rem = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
+            )
+            assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
+            p_breq_rem = json.loads(r_breq_rem.stdout)
+            assert p_breq_rem["proved"] == 0 and p_breq_rem["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq_rem}"
 
-        # Also check reflexive `requires __rtUDiv(x, d) == __rtUDiv(x, d)` with `d = 0`
-        bad_req_refl = Path(td) / "fs_bad_req_udiv_refl.sdr"
-        bad_req_refl.write_text(
-            "def callee(x: Int, d: Int): Int\n"
-            "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
-            "= x\n"
-            "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_brefl = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
-        )
-        assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
+            # Also check reflexive `requires __rtUDiv(x, d) == __rtUDiv(x, d)` with `d = 0`
+            bad_req_refl = Path(td) / "fs_bad_req_udiv_refl.sdr"
+            bad_req_refl.write_text(
+                "def callee(x: Int, d: Int): Int\n"
+                "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
+                "= x\n"
+                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_brefl = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
+            )
+            assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
 
-        # Also check unverified callee `ensures r -> r == __rtUDiv(x, 0)` does NOT let caller prove `r == -1`
-        bad_ens_div = Path(td) / "fs_bad_ens_udiv.sdr"
-        bad_ens_div.write_text(
-            "def callee(x: Int): Int\n"
-            "    ensures r -> r == __rtUDiv(x, 0)\n"
-            "= 0\n"
-            "pub verified def caller(x: Int): Int\n"
-            "    ensures r -> r == -1\n"
-            "= callee(x)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bens = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
-        )
-        assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
+            # Also check unverified callee `ensures r -> r == __rtUDiv(x, 0)` does NOT let caller prove `r == -1`
+            bad_ens_div = Path(td) / "fs_bad_ens_udiv.sdr"
+            bad_ens_div.write_text(
+                "def callee(x: Int): Int\n"
+                "    ensures r -> r == __rtUDiv(x, 0)\n"
+                "= 0\n"
+                "pub verified def caller(x: Int): Int\n"
+                "    ensures r -> r == -1\n"
+                "= callee(x)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bens = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
+            )
+            assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
 
-        # Negative (R3 P2 regression): `assume(__rtUDiv(x, 0) == 1)` must check domain (`div_by_zero`)
-        bad_assume_div = Path(td) / "fs_bad_assume_udiv.sdr"
-        bad_assume_div.write_text(
-            "pub verified def f(x: Int): Int\n"
-            "    ensures r -> r == x\n"
-            "= {\n"
-            "    assume(__rtUDiv(x, 0) == 1);\n"
-            "    x\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bass = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
-        )
-        assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
-        p_bass = json.loads(r_bass.stdout)
-        assert p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
+            # Negative (R3 P2 regression): `assume(__rtUDiv(x, 0) == 1)` must check domain (`div_by_zero`)
+            bad_assume_div = Path(td) / "fs_bad_assume_udiv.sdr"
+            bad_assume_div.write_text(
+                "pub verified def f(x: Int): Int\n"
+                "    ensures r -> r == x\n"
+                "= {\n"
+                "    assume(__rtUDiv(x, 0) == 1);\n"
+                "    x\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bass = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
+            )
+            assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
+            p_bass = json.loads(r_bass.stdout)
+            assert p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
 
-        # Positive (R3 P2 regression): guarded `assume(d != 0 && __rtUDiv(x, d) == 1)` checks domain and trusts predicate
-        ok_assume_div = Path(td) / "fs_ok_assume_udiv.sdr"
-        ok_assume_div.write_text(
-            "pub verified def f(x: Int, d: Int): Int\n"
-            "    ensures r -> r == 1\n"
-            "= {\n"
-            "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
-            "    __rtUDiv(x, d)\n"
-            "}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_oass = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
-        )
-        assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
-        p_oass = json.loads(r_oass.stdout)
-        assert p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, f"unexpected ok_assume summary: {p_oass}"
+            # Positive (R3 P2 regression): guarded `assume(d != 0 && __rtUDiv(x, d) == 1)` checks domain and trusts predicate
+            ok_assume_div = Path(td) / "fs_ok_assume_udiv.sdr"
+            ok_assume_div.write_text(
+                "pub verified def f(x: Int, d: Int): Int\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
+                "    __rtUDiv(x, d)\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_oass = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
+            )
+            assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
+            p_oass = json.loads(r_oass.stdout)
+            assert p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, f"unexpected ok_assume summary: {p_oass}"
 
-        # Parity with Lean `multivariant_bidirectional_1gib_parity` (R3 P1):
-        # exact 1 GiB `OneBlock(Block)` accepted; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)` rejected
-        one_block = Path(td) / "fs_one_block.sdr"
-        one_block.write_text(
-            "type Block = CArray N16384 (CArray N8192 Int)\n"
-            "data OneBlock { OneBlock(Block) }\n"
-            "pub def touch(x: OneBlock): Int = 0\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ob = subprocess.run(
-            [sidra_abs, "check", "--freestanding", "--no-project", str(one_block)],
-            capture_output=True, text=True,
-        )
-        assert r_ob.returncode == 0, f"expected exact 1 GiB OneBlock to pass freestanding check:\n{r_ob.stdout}\n{r_ob.stderr}"
-
-        for nm, body in [
-            ("fs_pkg_overflow.sdr",
-             "type Block = CArray N16384 (CArray N8192 Int)\n"
-             "data Package { Package(Block, UInt16) }\n"
-             "pub def touch(x: Package): Int = 0\n"),
-            ("fs_optblock_overflow.sdr",
-             "type Block = CArray N16384 (CArray N8192 Int)\n"
-             "data OptBlock { Empty, Full(Block) }\n"
-             "pub def touch(x: OptBlock): Int = 0\n"),
-        ]:
-            p = Path(td) / nm
-            p.write_text(body, encoding="utf-8", newline="\n")
-            r_ovf = subprocess.run(
-                [sidra_abs, "check", "--freestanding", "--no-project", str(p)],
+            # Parity with Lean `multivariant_bidirectional_1gib_parity` (R3 P1):
+            # exact 1 GiB `OneBlock(Block)` accepted; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)` rejected
+            one_block = Path(td) / "fs_one_block.sdr"
+            one_block.write_text(
+                "type Block = CArray N16384 (CArray N8192 Int)\n"
+                "data OneBlock { OneBlock(Block) }\n"
+                "pub def touch(x: OneBlock): Int = 0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_ob = subprocess.run(
+                [sidra_abs, "check", "--freestanding", "--no-project", str(one_block)],
                 capture_output=True, text=True,
             )
-            assert r_ovf.returncode != 0 and "1 GiB" in (r_ovf.stdout + r_ovf.stderr), (
-                f"expected {nm} to fail freestanding 1 GiB check:\n{r_ovf.stdout}\n{r_ovf.stderr}"
+            assert r_ob.returncode == 0, f"expected exact 1 GiB OneBlock to pass freestanding check:\n{r_ob.stdout}\n{r_ob.stderr}"
+
+            for nm, body in [
+                ("fs_pkg_overflow.sdr",
+                 "type Block = CArray N16384 (CArray N8192 Int)\n"
+                 "data Package { Package(Block, UInt16) }\n"
+                 "pub def touch(x: Package): Int = 0\n"),
+                ("fs_optblock_overflow.sdr",
+                 "type Block = CArray N16384 (CArray N8192 Int)\n"
+                 "data OptBlock { Empty, Full(Block) }\n"
+                 "pub def touch(x: OptBlock): Int = 0\n"),
+            ]:
+                p = Path(td) / nm
+                p.write_text(body, encoding="utf-8", newline="\n")
+                r_ovf = subprocess.run(
+                    [sidra_abs, "check", "--freestanding", "--no-project", str(p)],
+                    capture_output=True, text=True,
+                )
+                assert r_ovf.returncode != 0 and "1 GiB" in (r_ovf.stdout + r_ovf.stderr), (
+                    f"expected {nm} to fail freestanding 1 GiB check:\n{r_ovf.stdout}\n{r_ovf.stderr}"
+                )
+
+            # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
+            bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
+            bad_cmp.write_text(
+                "pub verified def badCmp(): Bool\n"
+                "    ensures r -> r\n"
+                "= __rtULt(-1, 0)\n",
+                encoding="utf-8",
+                newline="\n",
             )
+            r_bcmp = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_cmp)],
+            )
+            assert r_bcmp.returncode != 0, f"expected __rtULt(-1, 0) ensures r -> r to be refuted:\n{r_bcmp.stdout}\n{r_bcmp.stderr}"
 
-        # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
-        bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
-        bad_cmp.write_text(
-            "pub verified def badCmp(): Bool\n"
-            "    ensures r -> r\n"
-            "= __rtULt(-1, 0)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bcmp = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_cmp)],
-        )
-        assert r_bcmp.returncode != 0, f"expected __rtULt(-1, 0) ensures r -> r to be refuted:\n{r_bcmp.stdout}\n{r_bcmp.stderr}"
+            # Negative: UInt16 truncation loses high bits (cannot equal arbitrary Int x)
+            bad_u16 = Path(td) / "fs_bad_u16.sdr"
+            bad_u16.write_text(
+                "pub verified def badU16(x: Int): Int\n"
+                "    ensures r -> r == x\n"
+                "= __rtU16ToInt(__rtIntToU16(x))\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bu16 = run(
+                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_u16)],
+            )
+            assert r_bu16.returncode != 0, f"expected UInt16 unguarded round-trip to be refuted:\n{r_bu16.stdout}\n{r_bu16.stderr}"
 
-        # Negative: UInt16 truncation loses high bits (cannot equal arbitrary Int x)
-        bad_u16 = Path(td) / "fs_bad_u16.sdr"
-        bad_u16.write_text(
-            "pub verified def badU16(x: Int): Int\n"
-            "    ensures r -> r == x\n"
-            "= __rtU16ToInt(__rtIntToU16(x))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bu16 = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_u16)],
-        )
-        assert r_bu16.returncode != 0, f"expected UInt16 unguarded round-trip to be refuted:\n{r_bu16.stdout}\n{r_bu16.stderr}"
+            # Isolation: non-freestanding user ADT named `UInt16` still verifies cleanly as an ADT
+            non_fs = Path(td) / "non_fs_u16_adt.sdr"
+            non_fs.write_text(
+                "data UInt16 { U16Val(Int) }\n"
+                "pub verified def unwrap(u: UInt16): Int\n"
+                "    ensures r -> match u { U16Val(v) -> r == v }\n"
+                "= match u { U16Val(v) -> v }\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_nonfs = run(
+                [sidra_abs, "verify", "--no-project", "--json", "--solver", z3_bin, str(non_fs)],
+            )
+            assert r_nonfs.returncode == 0, f"non-freestanding UInt16 ADT verify failed:\n{r_nonfs.stdout}\n{r_nonfs.stderr}"
 
-        # Isolation: non-freestanding user ADT named `UInt16` still verifies cleanly as an ADT
-        non_fs = Path(td) / "non_fs_u16_adt.sdr"
-        non_fs.write_text(
-            "data UInt16 { U16Val(Int) }\n"
-            "pub verified def unwrap(u: UInt16): Int\n"
-            "    ensures r -> match u { U16Val(v) -> r == v }\n"
-            "= match u { U16Val(v) -> v }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
+        _safe_print(
+            "PASS [freestanding_runtime_verify]: unsigned/UInt16 positive, negative & isolation checks passed"
         )
-        r_nonfs = run(
-            [sidra_abs, "verify", "--no-project", "--json", "--solver", z3_bin, str(non_fs)],
-        )
-        assert r_nonfs.returncode == 0, f"non-freestanding UInt16 ADT verify failed:\n{r_nonfs.stdout}\n{r_nonfs.stderr}"
 
-    print(
-        f"PASS [freestanding_runtime_verify]: runtime.sdr ({p_rt['functions']} fns, {p_rt['proved']} VCs) "
-        f"& sys_fs.sdr ({p_fs['functions']} fns, {p_fs['proved']} VCs) proved + unsigned/UInt16 negative & isolation checks"
-    )
+    pool.submit(_run_fs_unsigned_u16, name="freestanding:unsigned_u16_soundness", weight=35)
 
 
 def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
@@ -14079,18 +14243,16 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
     print("PASS [verify_wave1_tcb_hardening]: assumeShadowed, --protocol --induction TCB, INT64_MIN bvLit & auto_infer non-vacuity verified")
 
 
-def test_verify_pdd_hardening(sidra: str, runtime: str, repo_root: Path, z3_bin: str, run_mutants: bool = True) -> None:
+def _submit_pdd_hardening(
+    pool: _TaskScheduler, sidra: str, runtime: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
+) -> None:
     """Test PDD hardening Part A: `exhaustive match`, `ast.Pattern` `--bound-adt 3`, and `ast.Type` `--bound-adt 3`."""
-    with tempfile.TemporaryDirectory(prefix="sidra_pdd_hardening_") as td:
-        tmp = Path(td)
+    def _write_src(tmp: Path, name: str, src: str) -> Path:
+        p = tmp / f"{name}.sdr"
+        p.write_text(src, encoding="utf-8", newline="\n")
+        return p
 
-        def write_src(name: str, src: str) -> Path:
-            p = tmp / f"{name}.sdr"
-            p.write_text(src, encoding="utf-8", newline="\n")
-            return p
-
-        # ------------------------------------------------------------------
-        base_pat_cls = """
+    base_pat_cls = """
 use ast.{Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct}
 
 data PatKind {
@@ -14142,27 +14304,28 @@ def classifyPat(pat: Pattern): PatKind
 
 def main(): Void = ()
 """
-        pat_mutants = [
-            (
-                "drop_pat_var",
-                "    PatVar(_, _) -> PkWildOrVar,",
-                "    PatVar(_, _) -> PkExplicit,",
-            ),
-            (
-                "drop_nested_tuple",
-                "    PatTuple(ps) -> match ps {\n        Nil -> false,\n        Cons(h, t) -> isAllWild(h) && isAllWildList(t),\n    },",
-                "    PatTuple(_) -> false,",
-            ),
-            (
-                "tuple_always_explicit",
-                "        Cons(h, t) -> if (isAllWild(h) && isAllWildList(t)) PkAllWildTuple else PkExplicit,",
-                "        Cons(_, _) -> PkExplicit,",
-            ),
-        ]
-        if run_mutants:
-            for mname, old_s, new_s in pat_mutants:
-                assert old_s in base_pat_cls, mname
-                mp = write_src(f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
+    pat_mutants = [
+        (
+            "drop_pat_var",
+            "    PatVar(_, _) -> PkWildOrVar,",
+            "    PatVar(_, _) -> PkExplicit,",
+        ),
+        (
+            "drop_nested_tuple",
+            "    PatTuple(ps) -> match ps {\n        Nil -> false,\n        Cons(h, t) -> isAllWild(h) && isAllWildList(t),\n    },",
+            "    PatTuple(_) -> false,",
+        ),
+        (
+            "tuple_always_explicit",
+            "        Cons(h, t) -> if (isAllWild(h) && isAllWildList(t)) PkAllWildTuple else PkExplicit,",
+            "        Cons(_, _) -> PkExplicit,",
+        ),
+    ]
+    if run_mutants:
+        def _run_pat_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert old_s in base_pat_cls, mname
+            with tempfile.TemporaryDirectory(prefix=f"sidra_pdd_pat_{mname}_") as td:
+                mp = _write_src(Path(td), f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
                 rm = run([
                     sidra, "verify", "--no-project", "--no-cache",
                     "--src-root", str(repo_root / "src"),
@@ -14173,9 +14336,11 @@ def main(): Void = ()
                 dm = json.loads(rm.stdout)
                 assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-        # ------------------------------------------------------------------
-        # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
-        # ------------------------------------------------------------------
+        for mname, old_s, new_s in pat_mutants:
+            pool.submit(_run_pat_mut, mname, old_s, new_s, name=f"pdd_hardening:pat_mut:{mname}", weight=20)
+
+    # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
+    def _run_ast_type_bound3() -> None:
         r_ast_b = run([
             sidra, "verify", "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
             "--fn", "hasAnyTypeVar", "--fn", "hasAnyTypeVarList",
@@ -14192,8 +14357,11 @@ def main(): Void = ()
             and d_ast_b["failed"] == 0
             and d_ast_b["unknown"] == 0
         ), d_ast_b
+        _safe_print("PASS [verify_pdd_hardening]: ast.Type --bound-adt 3 verified")
 
-        base_type_trav = """
+    pool.submit(_run_ast_type_bound3, name="pdd_hardening:ast_type_bound3", weight=25)
+
+    base_type_trav = """
 use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp}
 
 def hasVarList(tys: List Type): Bool
@@ -14228,27 +14396,28 @@ def hasVar(ty: Type): Bool
 
 def main(): Void = ()
 """
-        type_mutants = [
-            (
-                "drop_arr_eff",
-                "TyArr(m, eff, ps, ret) -> hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret),",
-                "TyArr(m, _, ps, ret) -> hasVar(m) || hasVarList(ps) || hasVar(ret),",
-            ),
-            (
-                "drop_tuple",
-                "TyTuple(es) -> hasVarList(es),",
-                "TyTuple(_) -> false,",
-            ),
-            (
-                "drop_comp_arg",
-                "TyComp(b, a) -> hasVar(b) || hasVar(a),",
-                "TyComp(b, _) -> hasVar(b),",
-            ),
-        ]
-        if run_mutants:
-            for mname, old_s, new_s in type_mutants:
-                assert old_s in base_type_trav
-                mp = write_src(f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
+    type_mutants = [
+        (
+            "drop_arr_eff",
+            "TyArr(m, eff, ps, ret) -> hasVar(m) || hasVar(eff) || hasVarList(ps) || hasVar(ret),",
+            "TyArr(m, _, ps, ret) -> hasVar(m) || hasVarList(ps) || hasVar(ret),",
+        ),
+        (
+            "drop_tuple",
+            "TyTuple(es) -> hasVarList(es),",
+            "TyTuple(_) -> false,",
+        ),
+        (
+            "drop_comp_arg",
+            "TyComp(b, a) -> hasVar(b) || hasVar(a),",
+            "TyComp(b, _) -> hasVar(b),",
+        ),
+    ]
+    if run_mutants:
+        def _run_type_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert old_s in base_type_trav
+            with tempfile.TemporaryDirectory(prefix=f"sidra_pdd_type_{mname}_") as td:
+                mp = _write_src(Path(td), f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
                 rm = run([
                     sidra, "verify", "--no-project", "--no-cache",
                     "--src-root", str(repo_root / "src"),
@@ -14259,7 +14428,8 @@ def main(): Void = ()
                 dm = json.loads(rm.stdout)
                 assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-    print("PASS [verify_pdd_hardening]: match exhaustiveness (check/build/fmt/newline/tuple-boundary), ast.Pattern --bound-adt 4 (+ 3 mutants), and ast.Type --bound-adt 3 (+ 3 mutants) verified")
+        for mname, old_s, new_s in type_mutants:
+            pool.submit(_run_type_mut, mname, old_s, new_s, name=f"pdd_hardening:type_mut:{mname}", weight=25)
 
 
 def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:

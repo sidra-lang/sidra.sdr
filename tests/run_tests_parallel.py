@@ -481,6 +481,37 @@ def main():
             return w
 
         has_prebuilt_stage2_ll = os.path.isfile(os.path.join(repo_root, "build", "stage2.ll"))
+        # Measured lower-bound weights (approx. 500 pts/sec) from Linux x86_64 CI
+        # timings (PR #430) so heavy sections that under-score under static regexes
+        # never collide on the same shard.
+        measured_slow_weights = {
+            "# 161. ": 68000,   # 135.7s
+            "# 1322. ": 67000,  # 133.5s
+            "# 138. ": 47000,   # 93.1s
+            "# 100. ": 34000,   # 68.2s
+            "# 4133. ": 33000,  # 65.4s
+            "# 4135. ": 25000,  # 48.9s
+            "# 167. ": 22000,   # 43.1s
+            "# 166. ": 22000,   # 42.6s
+            "# 142. ": 22000,   # 42.6s
+            "# 4136. ": 19000,  # 38.2s
+            "# 181. ": 17000,   # 33.4s (with prebuilt stage2.ll)
+            "# 152. ": 17000,   # 33.1s
+            "# 178. ": 16000,   # 31.1s
+            "# 113. ": 16000,   # 30.7s
+            "# 155. ": 15000,   # 30.4s
+            "# 88. ": 14500,    # 28.7s
+            "# 39. ": 14500,    # 28.6s
+            "# 510. ": 14500,   # 28.5s
+            "# 114. ": 14000,   # 27.3s
+            "# 185. ": 13500,   # 26.8s
+            "# 4134. ": 13500,  # 26.5s
+            "# 115. ": 13000,   # 26.3s
+            "# 173. ": 13000,   # 25.5s
+            "# 30. ": 12000,    # 24.2s
+            "# 101. ": 12000,   # 24.2s
+            "# 4. ": 11500,     # 23.1s
+        }
 
         def _est_weight(item):
             title, body = item[1], item[2]
@@ -496,9 +527,13 @@ def main():
                     w += _score_lines(sl, sh_h, py_h, st_off, seen, 0)
             w += _score_lines(body, {}, {}, 0, seen, 0)
             # When CI/local build already provides `build/stage2.ll`, `# 181` skips
-            # regenerating the 38MB compiler IR and finishes in ~20s instead of ~160s.
+            # regenerating the 38MB compiler IR and finishes in ~33s instead of ~160s.
             if title.startswith("# 181.") and has_prebuilt_stage2_ll:
                 w = max(1200, w // 3)
+            for prefix, floor_w in measured_slow_weights.items():
+                if title.startswith(prefix):
+                    w = max(w, floor_w)
+                    break
             return w
 
         section_weights = {item[0]: _est_weight(item) for item in parallel_sections}
