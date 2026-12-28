@@ -1975,8 +1975,7 @@ def _submit_d1_rc_w1_w3(
         assert r_mteq.returncode == 0, f"D1 mt_kernel --equiv verify failed:\n{r_mteq.stdout}\n{r_mteq.stderr}"
         mteq_json = json.loads(r_mteq.stdout)
         assert mteq_json["ok"] is True and mteq_json["failed"] == 0 and mteq_json["unknown"] == 0 and mteq_json["proved"] >= 4, mteq_json
-        mut_tag = f"{len(rc_hdr_mutants)} mutants" if run_mutants else "fast"
-        _safe_print(f"PASS [d1_rc_w1_w3]: rc_header_protocol ({mut_tag}) + mt_kernel --equiv + Wave P1 mutants")
+        _safe_print(f"PASS [d1_rc_w1_w3:mt_equiv]: {mteq_json['proved']} obligations proved")
 
     pool.submit(_run_mt_equiv, name="d1_rc_w1_w3:mt_equiv", weight=20)
 
@@ -2280,7 +2279,7 @@ def _submit_d1_rc_w4_w5(
         rck_fs_json = json.loads(r_rck_fs.stdout)
         assert rck_fs_json["ok"] is True and rck_fs_json["failed"] == 0 and rck_fs_json["unknown"] == 0, rck_fs_json
         assert rck_fs_json["proved"] >= 67, rck_fs_json
-        _safe_print(f"PASS [d1_rc_w4_w5]: reuse_kernel + rc_cycle_kernel ({rck_fs_json['proved']} proved)")
+        _safe_print(f"PASS [d1_rc_w4_w5:rc_cycle_kernel]: {rck_fs_json['proved']} obligations proved")
 
     pool.submit(_run_rck_fs, name="d1_rc_w4_w5:rc_cycle_kernel", weight=25)
 
