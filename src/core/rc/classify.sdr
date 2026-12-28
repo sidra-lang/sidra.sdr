@@ -11,7 +11,8 @@
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listMap}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapLen, mapForEach}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapKeys, mapLen, mapForEach}
+use std.vec.{vecToList}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith}
 use builtins.{isFreestandingMode, isCFnPtrTypedIntrinsic}
@@ -37,7 +38,7 @@ use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassify
 use core.rc.mt_kernel.{
     ConcPublishKind, PubNone,
     rcClassifyPublishKind, rcPublishRequiresMarkMt, rcShouldSpecializeStOnly,
-    rcTypeMayBePublishedWithoutReachMap,
+    rcTypeIsNonSendEffective, rcTypeMayBePublishedWithoutReachMap, rcResolveHeapPublishMode,
     rcAllowMtReachNarrowing, rcMtClosureSeedCanExpand, rcMtVisitChannelUpgrade,
     rcCanReuseSemanticKey, rcCanCacheNonSendResult, rcGlobalNeedsMtBeforeImmortal
 }
@@ -67,6 +68,8 @@ pub data RcClassifyCtx {
     rccIsIncrementalDev: Bool,
     rccProgramHasL3Eff: Bool,
     rccMtReachable: Option (Map String Bool),
+    rccTrustedSendFieldKeys: Map String Bool,
+    rccTrustedSendFieldBailout: Bool,
     rccTypeKindMemo: Map String RcTypeKind,
     rccTypeModeMemo: Map String RcMode,
     rccNonSendMemo: Map String Bool,
@@ -554,6 +557,7 @@ def computeMtReachableTypes(
         if (!rcAllowMtReachNarrowing(isIncrementalDev, hasExportsOrCbs, false)) None
         else {
             let adtReg = prog.coreAdtReg;
+            let trustedSendAdts = prog.coreTrustedSendAdts;
             let bailout = cell false;
             let clsBySig: Map String (List (String, Bool)) = mapWithCapacity(64);
             let nonSendMemoLocal: Map String Bool = mapWithCapacity(128);
@@ -572,7 +576,7 @@ def computeMtReachableTypes(
                                     None -> bailout <- true,
                                     Some(cfd) -> {
                                         let hasNonSendFv = any(cfd.fnFvs, (fv: VarDecl) ->
-                                            typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemoLocal, schemeBody(fv.vscm))
+                                            typeIsIntrinsicNonSendIn(layout, adtReg, trustedSendAdts, nonSendMemoLocal, schemeBody(fv.vscm))
                                         );
                                         let (sigKey, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, clsTy);
                                         if (!rcCanReuseSemanticKey(hasTv, trunc)) bailout <- true
@@ -609,7 +613,7 @@ def computeMtReachableTypes(
                 if (!@bailout) {
                     scanTerm(g.gvInit);
                     let deepImm = mapGet(globalDeepImm, g.gvName) ?? rcTypeIsDeeplyImmutablePureIn(layout, adtReg, g.gvTy);
-                    let isNonSend = mapGet(globalNonSend, g.gvName) ?? typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemoLocal, g.gvTy);
+                    let isNonSend = mapGet(globalNonSend, g.gvName) ?? typeIsIntrinsicNonSendIn(layout, adtReg, trustedSendAdts, nonSendMemoLocal, g.gvTy);
                     let mtBeforeShell = rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, hasConc);
                     if (mtBeforeShell) {
                         workRev <- Cons((g.gvTy, false), @workRev)
@@ -720,6 +724,103 @@ def computeMtReachableTypes(
         }
     }
 
+// Computes the transitive set of heap type keys reachable through the fields of every
+// trusted positive `Send` ADT present in `prog.coreAdtReg` (e.g. `ForeignPtr` owned by
+// `std.bytes.ImmBytes` or `sys.fs.ReadFd`). Used by the no-reachability-map fallback
+// (`mtReachOpt == None`) so fields of trusted `Send` wrappers are never misclassified
+// as `RcStOnly` while bare `!Send` types (`Cell`, `MutArray`, `Bytes`) stay `RcStOnly`.
+def computeTrustedSendPublishedFields(
+    prog: CoreProgram,
+    layout: LayoutEnv
+): (Map String Bool, Bool) = {
+    let adtReg = prog.coreAdtReg;
+    let trusted = prog.coreTrustedSendAdts;
+    if (mapLen(trusted) == 0) (mapNew(), false)
+    else {
+        let fieldKeys: Map String Bool = mapWithCapacity(32);
+        let visited: Map String Bool = mapWithCapacity(32);
+        let workRev: Cell (List Type) = cell Nil;
+        let bailout = cell false;
+        let stepsLeft = cell 4096;
+        forEach(vecToList(mapKeys(trusted)), nm ->
+            match mapGet(adtReg, nm) {
+                Some(ai) if (!ai.isCStruct) -> match ai.typeParams {
+                    Nil -> workRev <- Cons(TyCon(nm), @workRev),
+                    _ -> forEach(ai.variants, (vi: VariantInfo) ->
+                        forEach(vi.fieldTypes, ft -> workRev <- Cons(ft, @workRev))
+                    ),
+                },
+                _ -> (),
+            }
+        );
+        while (!@bailout && (match @workRev { Nil -> false, _ -> true })) {
+            match @workRev {
+                Nil -> (),
+                Cons(ty0, rest) -> {
+                    workRev <- rest;
+                    if (@stepsLeft <= 0 || !typeSizeWithinBudget(ty0, 96)) {
+                        bailout <- true
+                    } else {
+                        stepsLeft <- @stepsLeft - 1;
+                        let heapTy = semanticUnwrapHeapTargetIn(layout, adtReg, ty0);
+                        if (!typeSizeWithinBudget(heapTy, 96)) {
+                            bailout <- true
+                        } else match heapTy {
+                            TyVoid -> (),
+                            TyVar(_) -> (),
+                            TyFresh(_) -> (),
+                            TyArr(_, _, _, _) -> (),
+                            TyTuple(es) -> forEach(es, e -> workRev <- Cons(e, @workRev)),
+                            TyCon(n) -> {
+                                let (k, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, heapTy);
+                                if (!rcCanReuseSemanticKey(hasTv, trunc)) bailout <- true
+                                else if (!mapContains(visited, k)) {
+                                    mapInsert(visited, k, true);
+                                    mapInsert(fieldKeys, k, true);
+                                    if (isAdtSidraTypeIn(layout, heapTy)) {
+                                        match mapGet(adtReg, n) {
+                                            Some(ai) if (!ai.isCStruct) ->
+                                                forEach(ai.variants, (vi: VariantInfo) ->
+                                                    forEach(vi.fieldTypes, ft -> workRev <- Cons(ft, @workRev))
+                                                ),
+                                            _ -> (),
+                                        }
+                                    }
+                                }
+                            },
+                            TyComp(_, _) -> {
+                                let (k, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, heapTy);
+                                if (trunc) bailout <- true
+                                else if (!hasTv && !mapContains(visited, k)) {
+                                    mapInsert(visited, k, true);
+                                    mapInsert(fieldKeys, k, true);
+                                    let targs = extractTypeArgs(heapTy);
+                                    forEach(targs, ta -> workRev <- Cons(ta, @workRev));
+                                    let bn = typeHeadName(heapTy) ?? "";
+                                    if (isAdtSidraTypeIn(layout, heapTy)) {
+                                        match mapGet(adtReg, bn) {
+                                            Some(ai) if (!ai.isCStruct) -> {
+                                                let sub = buildPairMap(ai.typeParams, targs);
+                                                forEach(ai.variants, (vi: VariantInfo) ->
+                                                    forEach(vi.fieldTypes, ft ->
+                                                        workRev <- Cons(applyExplicitSubst(ft, sub), @workRev)
+                                                    )
+                                                )
+                                            },
+                                            _ -> (),
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        };
+        (fieldKeys, @bailout)
+    }
+}
+
 pub def buildRcClassifyCtxWithOverrides(
     prog: CoreProgram,
     enableInlineCells: Bool,
@@ -754,7 +855,7 @@ pub def buildRcClassifyCtxWithOverrides(
         let found = cell false;
         forEach(prog.coreGlobals, (g: GlobalValDef) -> {
             let deepImm = rcTypeIsDeeplyImmutablePureIn(layout, prog.coreAdtReg, g.gvTy);
-            let isNonSend = typeIsIntrinsicNonSendIn(layout, prog.coreAdtReg, nsMemo, g.gvTy);
+            let isNonSend = typeIsIntrinsicNonSendIn(layout, prog.coreAdtReg, prog.coreTrustedSendAdts, nsMemo, g.gvTy);
             mapInsert(globalDeepImm, g.gvName, deepImm);
             mapInsert(globalNonSend, g.gvName, isNonSend);
             if (rcGlobalNeedsMtBeforeImmortal(deepImm, isNonSend, true)) found <- true
@@ -764,6 +865,7 @@ pub def buildRcClassifyCtxWithOverrides(
     let mtReach = computeMtReachableTypes(prog, layout, globalDeepImm, globalNonSend, hasConc, hasGcPin, hasExportsOrCbs, isIncrementalDev);
     let fnNameSet: Map String Bool = mapWithCapacity(mapLen(prog.coreFns) + 16);
     mapForEach(prog.coreFns, (fnm, _) -> mapInsert(fnNameSet, fnm, true));
+    let (trustedSendFieldKeys, trustedSendFieldBailout) = computeTrustedSendPublishedFields(prog, layout);
     RcClassifyCtx {
         rccProg: prog,
         rccFnNameSet: fnNameSet,
@@ -778,6 +880,8 @@ pub def buildRcClassifyCtxWithOverrides(
         rccIsIncrementalDev: isIncrementalDev,
         rccProgramHasL3Eff: forceHasL3Eff || programHasL3Effects(prog),
         rccMtReachable: mtReach,
+        rccTrustedSendFieldKeys: trustedSendFieldKeys,
+        rccTrustedSendFieldBailout: trustedSendFieldBailout,
         rccTypeKindMemo: mapWithCapacity(256),
         rccTypeModeMemo: mapWithCapacity(256),
         rccNonSendMemo: mapWithCapacity(256),
@@ -1015,7 +1119,24 @@ def typeHasAlwaysMtHandleRec(adtReg: Map String AdtInfo, ty: Type, visiting: Lis
 //   - Budget/depth truncation returns `(false, true)` (conservative `Send` / unknown) and is
 //     NEVER cached in `nonSendMemo` (gated by verified `rcCanCacheNonSendResult` + arrow-preserving
 //     `rcTypeCacheKeyIn`).
-def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String, depth: Int): (Bool, Bool) =
+def typeHasTrustedPosSendHead(trustedSendAdts: Map String Bool, ty: Type): Bool =
+    if (mapLen(trustedSendAdts) == 0) false
+    else match ty {
+        TyCon(n) -> mapContains(trustedSendAdts, n),
+        TyComp(_, _) -> match typeHeadName(ty) {
+            Some(bn) -> bn != "" && mapContains(trustedSendAdts, bn),
+            None -> false,
+        },
+        _ -> false,
+    }
+
+def typeIsIntrinsicNonSendRec(
+    adtReg: Map String AdtInfo,
+    trustedSendAdts: Map String Bool,
+    ty: Type,
+    visiting: List String,
+    depth: Int
+): (Bool, Bool) =
     if (depth >= 32) (false, true)
     else match ty {
         TyVoid -> (false, false),
@@ -1028,7 +1149,7 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
                 let found = cell false;
                 let trunc = cell false;
                 forEach(es, t -> if (!@found) {
-                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, t, visiting, depth + 1);
+                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, t, visiting, depth + 1);
                     if (ns) found <- true;
                     if (hb) trunc <- true
                 });
@@ -1036,6 +1157,7 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
             },
         TyCon(n) ->
             if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") (true, false)
+            else if (mapContains(trustedSendAdts, n)) (rcTypeIsNonSendEffective(true, true), false)
             else if (isBuiltinScalarConName(adtReg, n)
                 || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont") (false, false)
             else if (listContainsRcStr(visiting, n)) (false, false)
@@ -1046,12 +1168,12 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
                     let trunc = cell false;
                     forEach(ai.variants, (vi: VariantInfo) -> if (!@found) {
                         forEach(vi.fieldTypes, ft -> if (!@found) {
-                            let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, ft, nextVis, depth + 1);
+                            let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, ft, nextVis, depth + 1);
                             if (ns) found <- true;
                             if (hb) trunc <- true
                         })
                     });
-                    if (@found) (true, false) else (false, @trunc)
+                    if (@found) (rcTypeIsNonSendEffective(true, false), false) else (false, @trunc)
                 },
                 _ -> (false, false),
             },
@@ -1060,6 +1182,7 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
             if (bn == "Cell" || bn == "MutArray") (true, false)
             else if (bn == "Actor" || bn == "Simd" || bn == "MVar" || bn == "Chan" || bn == "Task"
                 || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") (false, false)
+            else if (bn != "" && mapContains(trustedSendAdts, bn)) (rcTypeIsNonSendEffective(true, true), false)
             else if (!typeSizeWithinBudget(ty, 96)) (false, true)
             else {
                 let targs = extractTypeArgs(ty);
@@ -1067,7 +1190,7 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
                     let found = cell false;
                     let trunc = cell false;
                     forEach(targs, ta -> if (!@found) {
-                        let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, ta, visiting, depth + 1);
+                        let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, ta, visiting, depth + 1);
                         if (ns) found <- true;
                         if (hb) trunc <- true
                     });
@@ -1085,12 +1208,12 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
                             let trunc = cell false;
                             forEach(ai.variants, (vi: VariantInfo) -> if (!@found) {
                                 forEach(vi.fieldTypes, ft -> if (!@found) {
-                                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, applyExplicitSubst(ft, sub), nextVis, depth + 1);
+                                    let (ns, hb) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, applyExplicitSubst(ft, sub), nextVis, depth + 1);
                                     if (ns) found <- true;
                                     if (hb) trunc <- true
                                 })
                             });
-                            if (@found) (true, false) else (false, @trunc)
+                            if (@found) (rcTypeIsNonSendEffective(true, false), false) else (false, @trunc)
                         },
                         _ -> (false, false),
                     }
@@ -1102,52 +1225,34 @@ def typeIsIntrinsicNonSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: Li
 pub def typeIsIntrinsicNonSendIn(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
+    trustedSendAdts: Map String Bool,
     nonSendMemo: Map String Bool,
     ty: Type
-): Bool = {
-    let (key, hasTv, keyTrunc) = rcTypeCacheKeyIn(layout, adtReg, ty);
-    if (!rcCanReuseSemanticKey(hasTv, keyTrunc)) {
-        let (v, _) = typeIsIntrinsicNonSendRec(adtReg, ty, Nil, 0);
+): Bool =
+    if (typeHasArrOrVar(ty)) {
+        // Skip transparent-unwrapping key caching for arrow/var-bearing types so trusted
+        // transparent `Send` wrappers can never collide with their inner `!Send` field.
+        let (v, _) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, ty, Nil, 0);
         v
-    } else match mapGet(nonSendMemo, key) {
-        Some(v) -> v,
-        None -> {
-            let (v, hitBudget) = typeIsIntrinsicNonSendRec(adtReg, ty, Nil, 0);
-            if (rcCanCacheNonSendResult(hasTv, keyTrunc, hitBudget)) {
-                mapInsert(nonSendMemo, key, v)
-            };
+    } else {
+        let (key, hasTv, keyTrunc) = rcTypeCacheKeyIn(layout, adtReg, ty);
+        if (!rcCanReuseSemanticKey(hasTv, keyTrunc)) {
+            let (v, _) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, ty, Nil, 0);
             v
-        },
+        } else match mapGet(nonSendMemo, key) {
+            Some(v) -> v,
+            None -> {
+                let (v, hitBudget) = typeIsIntrinsicNonSendRec(adtReg, trustedSendAdts, ty, Nil, 0);
+                if (rcCanCacheNonSendResult(hasTv, keyTrunc, hitBudget)) {
+                    mapInsert(nonSendMemo, key, v)
+                };
+                v
+            },
+        }
     }
-}
 
 def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
-    typeIsIntrinsicNonSendIn(ctx.rccLayout, ctx.rccProg.coreAdtReg, ctx.rccNonSendMemo, ty)
-
-def typeMayBePublishedMtIn(
-    layout: LayoutEnv,
-    adtReg: Map String AdtInfo,
-    nonSendMemo: Map String Bool,
-    hasGcPin: Bool,
-    hasMtGlobal: Bool,
-    isIncrementalDev: Bool,
-    mtReachOpt: Option (Map String Bool),
-    ty0: Type
-): Bool = match mtReachOpt {
-    None -> {
-        let heapTy = semanticUnwrapHeapTargetIn(layout, adtReg, ty0);
-        let isNonSend = typeIsIntrinsicNonSendIn(layout, adtReg, nonSendMemo, heapTy);
-        rcTypeMayBePublishedWithoutReachMap(isNonSend, isIncrementalDev, hasGcPin, hasMtGlobal)
-    },
-    Some(mtMap) -> {
-        let heapTy = semanticUnwrapHeapTargetIn(layout, adtReg, ty0);
-        if (!typeSizeWithinBudget(heapTy, 96)) true
-        else {
-            let (sigKey, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, heapTy);
-            !rcCanReuseSemanticKey(hasTv, trunc) || mapContains(mtMap, sigKey)
-        }
-    },
-}
+    typeIsIntrinsicNonSendIn(ctx.rccLayout, ctx.rccProg.coreAdtReg, ctx.rccProg.coreTrustedSendAdts, ctx.rccNonSendMemo, ty)
 
 // Fast memoized check for whether a value structurally owns a `ForeignPtr` (directly or inside
 // a tuple, ADT, record, `Option`, `Cell`, `MutArray`, `ImmArray`, `Vec`, `Map`, etc.).
@@ -1205,6 +1310,9 @@ pub def typeContainsForeignPtr(ctx: RcClassifyCtx, ty: Type): Bool = {
 def rcTypeModeInRec(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
+    trustedSendAdts: Map String Bool,
+    trustedSendFieldKeys: Map String Bool,
+    trustedSendFieldBailout: Bool,
     hasConc: Bool,
     hasGcPin: Bool,
     hasMtGlobal: Bool,
@@ -1222,16 +1330,42 @@ def rcTypeModeInRec(
         RtkNone -> RcNone,
         RtkHeapPtr(_, _) -> {
             let alwaysMt = typeHasAlwaysMtHandleRec(adtReg, ty, Nil);
-            let mayBePubMt =
-                if (!hasConc && !hasGcPin) false
-                else typeMayBePublishedMtIn(layout, adtReg, nonSendMemo, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, ty);
-            let stOnly = rcShouldSpecializeStOnly(
-                true, false, true, alwaysMt,
-                hasConc, hasGcPin, mayBePubMt
-            );
-            let canUpgradeToMt = !stOnly;
-            let hasMultiOrMt = !stOnly && (hasConc || hasGcPin || alwaysMt);
-            rcClassifyMode(true, false, canUpgradeToMt, hasMultiOrMt)
+            let heapTy = semanticUnwrapHeapTargetIn(layout, adtReg, ty);
+            let hasTrustedPosSend =
+                typeHasTrustedPosSendHead(trustedSendAdts, ty0)
+                || typeHasTrustedPosSendHead(trustedSendAdts, ty)
+                || typeHasTrustedPosSendHead(trustedSendAdts, heapTy);
+            let (hasMtMap, inMtMap, isIntrinsicNonSend, publishedViaTrustedSend) =
+                if (!hasConc && !hasGcPin) (false, false, false, false)
+                else match mtReachOpt {
+                    Some(mtMap) -> {
+                        let inMap =
+                            if (!typeSizeWithinBudget(heapTy, 96)) true
+                            else {
+                                let (sigKey, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, heapTy);
+                                !rcCanReuseSemanticKey(hasTv, trunc) || mapContains(mtMap, sigKey)
+                            };
+                        (true, inMap, false, false)
+                    },
+                    None -> {
+                        let isNs = typeIsIntrinsicNonSendIn(layout, adtReg, trustedSendAdts, nonSendMemo, heapTy);
+                        let viaTrusted =
+                            if (trustedSendFieldBailout) true
+                            else if (mapLen(trustedSendFieldKeys) == 0) false
+                            else if (!typeSizeWithinBudget(heapTy, 96)) true
+                            else {
+                                let (sigKey, hasTv, trunc) = erasedFnSigKeyIn(layout, adtReg, heapTy);
+                                !rcCanReuseSemanticKey(hasTv, trunc) || mapContains(trustedSendFieldKeys, sigKey)
+                            };
+                        (false, false, isNs, viaTrusted)
+                    },
+                };
+            rcResolveHeapPublishMode(
+                hasConc, hasGcPin, alwaysMt,
+                hasMtMap, inMtMap,
+                isIntrinsicNonSend, hasTrustedPosSend, publishedViaTrustedSend,
+                isIncrementalDev, hasMtGlobal
+            )
         },
         RtkAggregate -> {
             // Unboxed aggregates have no outer header; resolve mode by joining each field's
@@ -1253,7 +1387,7 @@ def rcTypeModeInRec(
                     let nextDepth = depth + 1;
                     let joinFieldList = (fs: List Type) -> {
                         let acc = cell RcNone;
-                        forEach(fs, ft -> acc <- rcModeJoin(@acc, rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ft, nextVis, nextDepth)));
+                        forEach(fs, ft -> acc <- rcModeJoin(@acc, rcTypeModeInRec(layout, adtReg, trustedSendAdts, trustedSendFieldKeys, trustedSendFieldBailout, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ft, nextVis, nextDepth)));
                         @acc
                     };
                     let joined = match ty {
@@ -1299,6 +1433,9 @@ def rcTypeModeInRec(
 pub def rcTypeModeIn(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
+    trustedSendAdts: Map String Bool,
+    trustedSendFieldKeys: Map String Bool,
+    trustedSendFieldBailout: Bool,
     hasConc: Bool,
     hasGcPin: Bool,
     hasMtGlobal: Bool,
@@ -1315,18 +1452,18 @@ pub def rcTypeModeIn(
         else match mapGet(modeMemo, n) {
             Some(m) -> m,
             None -> {
-                let m = rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
+                let m = rcTypeModeInRec(layout, adtReg, trustedSendAdts, trustedSendFieldKeys, trustedSendFieldBailout, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
                 mapInsert(modeMemo, n, m);
                 m
             },
         },
     _ -> {
         let (key, hasTv, trunc) = rcTypeCacheKeyIn(layout, adtReg, ty);
-        if (!rcCanReuseSemanticKey(hasTv, trunc)) rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0)
+        if (!rcCanReuseSemanticKey(hasTv, trunc)) rcTypeModeInRec(layout, adtReg, trustedSendAdts, trustedSendFieldKeys, trustedSendFieldBailout, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0)
         else match mapGet(modeMemo, key) {
             Some(m) -> m,
             None -> {
-                let m = rcTypeModeInRec(layout, adtReg, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
+                let m = rcTypeModeInRec(layout, adtReg, trustedSendAdts, trustedSendFieldKeys, trustedSendFieldBailout, hasConc, hasGcPin, hasMtGlobal, isIncrementalDev, mtReachOpt, kindMemo, nonSendMemo, ty, Nil, 0);
                 mapInsert(modeMemo, key, m);
                 m
             },
@@ -1337,6 +1474,8 @@ pub def rcTypeModeIn(
 pub def rcTypeMode(ctx: RcClassifyCtx, ty: Type): RcMode =
     rcTypeModeIn(
         ctx.rccLayout, ctx.rccProg.coreAdtReg,
+        ctx.rccProg.coreTrustedSendAdts,
+        ctx.rccTrustedSendFieldKeys, ctx.rccTrustedSendFieldBailout,
         ctx.rccProgramHasConc, ctx.rccProgramHasGcPin,
         ctx.rccProgramHasMtGlobal, ctx.rccIsIncrementalDev,
         ctx.rccMtReachable,

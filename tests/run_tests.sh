@@ -11678,14 +11678,29 @@ import re, sys
 src = open(sys.argv[1], "r", encoding="utf-8").read()
 if '"sidra_foreign_ptr_raw"' not in src:
     raise SystemExit("FAIL [auto_borrow_keepalive_ir]: expected inline ForeignPtr raw TBAA load in LLVM IR")
-m = re.search(r"define .*@__sdr_fn_autoBorrowSmoke\b.*?^\}", src, flags=re.M | re.S)
+m = re.search(r"^define [^\n]*@__sdr_fn_autoBorrowSmoke\b[^\n]*\{.*?^\}", src, flags=re.M | re.S)
 if not m:
     raise SystemExit("FAIL [auto_borrow_keepalive_ir]: autoBorrowSmoke definition not found")
 body = m.group(0)
-last_call = body.rfind("@__sdr_fn_writeAndRead")
-last_drop = body.rfind("@__sdr_rc_drop_st")
-if last_call < 0 or last_drop < 0 or last_drop < last_call:
-    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: expected Perceus rc_drop strictly after auto-borrowed calls")
+lines = body.splitlines()
+# Verify the raw ptr is loaded inline from a ForeignPtr SSA owner and passed to writeAndRead
+# strictly before that same owner SSA value is dropped by Perceus rc_drop.
+load_pairs = []
+for idx, ln in enumerate(lines):
+    lm = re.search(r"(%\w+)\s*=\s*load ptr,\s*ptr\s*(%\w+),.*!invariant\.group", ln)
+    if lm:
+        load_pairs.append((idx, lm.group(1), lm.group(2)))
+if not load_pairs:
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: missing inline invariant.group ForeignPtr load in autoBorrowSmoke:\n{body}")
+matched_ordered = False
+for lidx, raw_ssa, owner_ssa in load_pairs:
+    call_idxs = [i for i, ln in enumerate(lines) if "@__sdr_fn_writeAndRead" in ln and re.search(rf"{re.escape(raw_ssa)}(?!\w)", ln)]
+    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_st" in ln and re.search(rf"{re.escape(owner_ssa)}(?!\w)", ln)]
+    if call_idxs and drop_idxs and lidx < min(call_idxs) and max(call_idxs) < min(drop_idxs):
+        matched_ordered = True
+        break
+if not matched_ordered:
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> writeAndRead(raw) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
 PY
 echo "PASS [auto_borrow_keepalive_ir]: inline ForeignPtr unbox and Perceus drop ordering verified in LLVM IR"
 PASS=$((PASS + 1))
@@ -37777,32 +37792,208 @@ if grep -q "call ptr @rc_foreign_ptr_get(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; the
     echo "FAIL [bytes_inline_fp_raw_ir]: unexpected external @rc_foreign_ptr_get call in hot stdlib IR" >&2
     exit 1
 fi
+# Verify reentrant `bytesFillFrom` freeze is rejected (never commits stale count to new buffer)
+cat > "$TMP_DIR/reentrant_fill.sdr" << 'EOF'
+use std.bytes.{bytesFromString, bytesFillFrom, bytesFreeze, immBytesGet, bytesGet, bytesLen}
+use sys.ffi.setByte
+def main(): Void = {
+    let b = bytesFromString("A");
+    let n = bytesFillFrom(b, 1, (p, _) -> {
+        setByte(p, 0, 88);
+        let frozen = bytesFreeze(b);
+        if (immBytesGet(frozen, 0) != 88) panic("bad frozen");
+        1
+    });
+    printLn(f"unexpected {n} {bytesLen(b)} {bytesGet(b, 0)}")
+}
+EOF
+"$SIDRA_BIN" --no-project --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/reentrant_fill$EXE_EXT" "$TMP_DIR/reentrant_fill.sdr"
+if REENT_OUT="$("$TMP_DIR/reentrant_fill$EXE_EXT" 2>&1)"; then
+    echo "FAIL [bytes_fill_reentrant_freeze]: expected panic on reentrant freeze inside bytesFillFrom, got: $REENT_OUT" >&2
+    exit 1
+fi
+case "$REENT_OUT" in
+    *"bytesFillFrom: buffer was replaced or frozen during fill"*) ;;
+    *) echo "FAIL [bytes_fill_reentrant_freeze]: unexpected panic message: $REENT_OUT" >&2; exit 1 ;;
+esac
+
+# Verify user code cannot access `immBytesWithPtr` or stdlib-only `__immBytesWithReadPtr`
+cat > "$TMP_DIR/imm_ptr_denied.sdr" << 'EOF'
+use std.bytes.{immBytesFromString, __immBytesWithReadPtr}
+use sys.ffi.setByte
+def main(): Void = {
+    let m = immBytesFromString("A");
+    __immBytesWithReadPtr(m, (p, _) -> setByte(p, 0, 67))
+}
+EOF
+if IMM_DENY_OUT="$("$SIDRA_BIN" --no-project check "$TMP_DIR/imm_ptr_denied.sdr" 2>&1)"; then
+    echo "FAIL [imm_bytes_internal_ptr_denied]: expected user call to __immBytesWithReadPtr to be rejected" >&2
+    exit 1
+fi
+case "$IMM_DENY_OUT" in
+    *"restricted to the standard library"*) ;;
+    *) echo "FAIL [imm_bytes_internal_ptr_denied]: unexpected diagnostic: $IMM_DENY_OUT" >&2; exit 1 ;;
+esac
+
+# POSIX FIFO non-blocking open regression: `readFdOpen` must return Err immediately without blocking
+if [ "${OS:-}" != "Windows_NT" ] && command -v mkfifo >/dev/null 2>&1; then
+    mkfifo "$TMP_DIR/test_rfd_fifo"
+    cat > "$TMP_DIR/rfd_fifo.sdr" << EOF
+use sys.fs.readFdOpen
+def main(): Void = match readFdOpen("$TMP_DIR/test_rfd_fifo") {
+    Err(_) -> printLn("FIFO_ERR_OK"),
+    Ok(_) -> printLn("FIFO_UNEXPECTED_OK"),
+}
+EOF
+    "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/rfd_fifo$EXE_EXT" "$TMP_DIR/rfd_fifo.sdr"
+    FIFO_OUT="$(python3 -c 'import subprocess, sys; p = subprocess.run([sys.argv[1]], timeout=2, capture_output=True, text=True); print(p.stdout.strip())' "$TMP_DIR/rfd_fifo$EXE_EXT")"
+    assert_eq "readfd_fifo_nonblock" "FIFO_ERR_OK" "$FIFO_OUT"
+    rm -f "$TMP_DIR/test_rfd_fifo"
+fi
+
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
-    "$SIDRA_BIN" verify std.bytes >/dev/null
-    "$SIDRA_BIN" verify std.simd >/dev/null
-    "$SIDRA_BIN" verify std.sha256 >/dev/null
-    cat > "$TMP_DIR/neg_zerocopy_mutants.sdr" << 'EOF'
-// Negative mutant: off-by-one `idx <= len` must be rejected by Z3
+    for _vmod in std.bytes std.simd std.sha256 sys.fs; do
+        if ! _VOUT="$("$SIDRA_BIN" verify --timeout 30000 "$_vmod" 2>&1)"; then
+            echo "FAIL [verify_${_vmod}]: $_VOUT" >&2
+            exit 1
+        fi
+    done
+    python3 - "$SIDRA_BIN" "$TMP_DIR" <<'PY'
+import json, os, subprocess, sys
+
+sidra_bin, tmp_dir = sys.argv[1], sys.argv[2]
+mutants = [
+    ("badBytesIndexValid", """
 pub verified def badBytesIndexValid(len: Int, idx: Int): Bool
     ensures r -> r <==> (len >= 0 && 0 <= idx && idx < len)
 = len >= 0 && idx >= 0 && idx <= len
-
-// Negative mutant: wrong SHA-256 two-block padding threshold (`blockLen > 56` misses 56)
+"""),
+    ("badBytesChunkNextEndFloor", """
+pub verified def badBytesChunkNextEndFloor(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi ->
+        curStart <= hi && hi <= totalLen
+        && (remChunks == 1 ==> hi == totalLen)
+        && (curStart == totalLen ==> hi == totalLen)
+        && (curStart < totalLen ==> (hi > curStart && (hi - curStart) == ((totalLen - curStart - 1) / remChunks) + 1))
+= curStart + (totalLen - curStart) / remChunks
+"""),
+    ("badBytesChunkNextEndConstTotal", """
+pub verified def badBytesChunkNextEndConstTotal(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi ->
+        curStart <= hi && hi <= totalLen
+        && (remChunks == 1 ==> hi == totalLen)
+        && (curStart == totalLen ==> hi == totalLen)
+        && (curStart < totalLen ==> (hi > curStart && (hi - curStart) == ((totalLen - curStart - 1) / remChunks) + 1))
+= totalLen
+"""),
+    ("badBytesChunkCountClampOne", """
+pub verified def badBytesChunkCountClampOne(totalLen: Int, requestedChunks: Int): Int
+    requires totalLen >= 0
+    ensures r ->
+        r >= 1
+        && (totalLen <= 1 ==> r == 1)
+        && (requestedChunks <= 1 ==> r == 1)
+        && ((totalLen >= 1 && requestedChunks >= 1 && requestedChunks <= totalLen) ==> r == requestedChunks)
+        && ((totalLen >= 1 && requestedChunks > totalLen) ==> r == totalLen)
+= 1
+"""),
+    ("badSimdTailReadLenZero", """
+pub verified def badSimdTailReadLenZero(remBytes: Int, width: Int): Int
+    requires width > 0
+    ensures r ->
+        0 <= r && r <= width
+        && (remBytes <= 0 ==> r == 0)
+        && ((remBytes > 0 && remBytes < width) ==> r == remBytes)
+        && (remBytes >= width ==> r == width)
+= if (remBytes >= width) width else 0
+"""),
+    ("badSimdCountBatchEnd256", """
+pub verified def badSimdCountBatchEnd256(curOff: Int, len: Int): Int
+    requires len >= 64 && 0 <= curOff && curOff <= len - 64
+    ensures batchEnd ->
+        batchEnd > curOff
+        && batchEnd <= len
+        && ((batchEnd - curOff) % 64 == 0)
+        && ((batchEnd - curOff) / 64 >= 1)
+        && ((batchEnd - curOff) / 64 <= 255)
+        && (batchEnd - curOff <= 16320)
+        && (((len - curOff) >= 16320) ==> (batchEnd - curOff == 16320))
+        && (((len - curOff) < 16320) ==> (len - batchEnd >= 0 && len - batchEnd < 64))
+= {
+    let rem = len - curOff;
+    let groups = rem / 64;
+    let batchGroups = if (groups > 256) 256 else groups;
+    curOff + batchGroups * 64
+}
+"""),
+    ("badSha256FullBlocksWrap", """
+pub verified def badSha256FullBlocksWrap(remBytes: Int): Int
+    requires remBytes >= 0
+    ensures r ->
+        r >= 0
+        && r <= 144115188075855871
+        && r * 64 <= remBytes
+        && remBytes - r * 64 >= 0
+        && remBytes - r * 64 < 64
+= (remBytes / 64) + 288230376151711744
+"""),
+    ("badSha256PadNeedsTwoBlocks", """
 pub verified def badSha256PadNeedsTwoBlocks(blockLen: Int): Bool
     requires 0 <= blockLen && blockLen < 64
     ensures r -> r <==> blockLen >= 56
 = blockLen > 56
+"""),
+    ("badBytesFreezeStealWhileBorrowed", """
+pub verified def badBytesFreezeStealWhileBorrowed(st: Int): Bool
+    ensures r ->
+        ((st & 1048575) > 0 ==> !r)
+        && ((st & 1048575) == 0 ==> r)
+= true
+"""),
+    ("badBytesFillCommitIgnoresReentry", """
+pub verified def badBytesFillCommitIgnoresReentry(startGen: Int, curState: Int, curCap: Int, maxLen: Int, written: Int): Int
+    requires maxLen >= 0 && maxLen <= 4611686018427387903 && curCap >= 0
+    ensures act ->
+        (act >= 0 && act <= 3)
+        && ((((curState >>> 20) & 4398046511103) != startGen) <==> act == 3)
+        && ((act == 0) ==> (((curState >>> 20) & 4398046511103) == startGen && 0 <= written && written <= maxLen && written <= curCap))
+        && ((((curState >>> 20) & 4398046511103) == startGen && written < 0) <==> act == 1)
+        && ((((curState >>> 20) & 4398046511103) == startGen && written >= 0 && (written > maxLen || written > curCap)) <==> act == 2)
+= if (written < 0) 1 else if (written <= maxLen && written <= curCap) 0 else 2
+"""),
+    ("badSdriRestoreUserMod", """
+pub verified def badSdriRestoreUserMod(isBuiltinMod: Bool, isNegative: Bool, hasMethods: Bool, isBuiltinAutoConcept: Bool): Bool
+    ensures r ->
+        (r <==> (isBuiltinMod && !isNegative && !hasMethods && isBuiltinAutoConcept))
+        && (!isBuiltinMod ==> !r)
+        && (isNegative ==> !r)
+        && (hasMethods ==> !r)
+        && (!isBuiltinAutoConcept ==> !r)
+= !isNegative && !hasMethods && isBuiltinAutoConcept
+"""),
+]
 
-// Negative mutant: chunk partition without ceil fails progress when curStart < totalLen
-pub verified def badBytesChunkNextEnd(curStart: Int, totalLen: Int, remChunks: Int): Int
-    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
-    ensures hi -> curStart <= hi && hi <= totalLen && (curStart < totalLen ==> hi > curStart)
-= curStart + (totalLen - curStart) / remChunks
-EOF
-    if "$SIDRA_BIN" verify --no-project "$TMP_DIR/neg_zerocopy_mutants.sdr" >/dev/null 2>&1; then
-        echo "FAIL [zerocopy_verify_neg_mutants]: expected Z3 to reject off-by-one mutants" >&2
-        exit 1
-    fi
+for fn_name, src in mutants:
+    path = os.path.join(tmp_dir, f"neg_{fn_name}.sdr")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(src)
+    proc = subprocess.run([sidra_bin, "verify", "--no-project", "--timeout", "15000", "--json", path], capture_output=True, text=True)
+    if proc.returncode == 0:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected non-zero exit from sidra verify")
+    data = json.loads(proc.stdout)
+    if data.get("ok") is not False or data.get("failed", 0) < 1 or data.get("unknown", 0) != 0:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected ok=false, failed>=1, unknown=0, got:\n{proc.stdout}")
+    fns = [r for r in data.get("fn_summaries", []) if r.get("fn") == fn_name]
+    if not fns:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: missing fn_summaries entry in:\n{proc.stdout}")
+    entry = fns[0]
+    obs = [o for o in data.get("obligations", []) if o.get("fn") == fn_name]
+    refuted = [o for o in obs if o.get("status") == "failed" and o.get("verdict") == "refuted" and o.get("reason") == "counterexample_found" and o.get("counterexample")]
+    if entry.get("status") != "failed" or entry.get("verdict") != "refuted" or not refuted:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected failed/refuted with counterexample_found, got summary={entry}, obs={obs}")
+PY
 fi
 echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))

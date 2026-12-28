@@ -533,6 +533,10 @@ void *sdr_sys_rfd_open(const char *path, int64_t *out_size)
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        return NULL;
+    }
     BY_HANDLE_FILE_INFORMATION fi;
     if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         CloseHandle(h);
@@ -1506,7 +1510,7 @@ void *sdr_sys_rfd_open(const char *path, int64_t *out_size)
 {
     if (out_size != NULL) *out_size = -1;
     if (path == NULL) return NULL;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {

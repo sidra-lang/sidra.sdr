@@ -1255,7 +1255,7 @@ def mkProg(fns: Map String FunDef, names: List String): CoreProgram =
     CoreProgram {
         coreFns: fns, coreFnNames: names, coreGlobals: Nil,
         coreExterns: mapNew(), coreExternNames: Nil, coreCExports: Nil, coreCtors: Nil,
-        coreAdtReg: mapNew(), coreAdtNames: Nil, coreAdtInvs: mapNew(),
+        coreAdtReg: mapNew(), coreAdtNames: Nil, coreAdtInvs: mapNew(), coreTrustedSendAdts: mapNew(),
         corePubFns: mapNew(), coreFnModOwner: mapNew(), coreFnModifies: mapNew(),
         coreEscape: EscapeInfo {
             escRecAdts: mapNew(), escInlineCycleAdts: mapNew(), escFnStackVars: mapNew(),

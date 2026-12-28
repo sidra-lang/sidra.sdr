@@ -96,27 +96,90 @@ pub verified def rcShouldSpecializeStOnly(
     && ((!programHasConc && !programHasGcPin)
         || (isHeapBox && !typeMayBePublishedMt))
 
+// Structural `!Send` vs trusted positive `Send` instance resolution:
+// A type with a compiler-verified trusted positive `Send` instance (strict stdlib
+// `instance Send T` such as `std.bytes.ImmBytes` or `sys.fs.ReadFd`) is NEVER treated
+// as `!Send`, even when its opaque representation owns structurally `!Send` fields
+// (`ForeignPtr`), so publish-boundary closure expansion MUST expand closures capturing it.
+pub verified def rcTypeIsNonSendEffective(
+    structurallyNonSend: Bool,
+    hasTrustedPosSend: Bool
+): Bool
+    ensures r ->
+        (hasTrustedPosSend ==> !r)
+        && (!structurallyNonSend ==> !r)
+        && ((structurallyNonSend && !hasTrustedPosSend) ==> r)
+        && (hasTrustedPosSend ==> rcMtClosureSeedCanExpand(true, r))
+= structurallyNonSend && !hasTrustedPosSend
+
 // Fallback publish-reachability decision when closed-world `mtReach` map is unavailable
 // (C exports/callbacks, incremental `--dev`, or conservative bailout):
-//   - Any `Send` type (including `TyArr`), any incremental `--dev` partial view, any `gcPin`
-//     program, or any program with a potentially MT-promoted global initializer MUST return
-//     `true` (may be published MT).
-//   - Only an intrinsically `!Send` type (`Cell`/`MutArray`/`ForeignPtr`/ADT containing them)
+//   - Any `Send` type (including `TyArr`), any type reachable through the fields of a trusted
+//     positive `Send` ADT (`publishedViaTrustedSend`, e.g. `ForeignPtr` inside `ImmBytes`/`ReadFd`),
+//     any incremental `--dev` partial view, any `gcPin` program, or any program with a potentially
+//     MT-promoted global initializer MUST return `true` (may be published MT).
+//   - Only an intrinsically `!Send` type not wrapped by any trusted positive `Send` ADT
 //     in a whole-program non-`gcPin` build with zero MT-promoted globals is provably
 //     unreachable from every runtime MT promotion entry (`false`).
 pub verified def rcTypeMayBePublishedWithoutReachMap(
     isIntrinsicNonSend: Bool,
+    publishedViaTrustedSend: Bool,
     isIncrementalDev: Bool,
     programHasGcPin: Bool,
     programHasMtGlobal: Bool
 ): Bool
     ensures r ->
         (!isIntrinsicNonSend ==> r)
+        && (publishedViaTrustedSend ==> r)
         && (isIncrementalDev ==> r)
         && (programHasGcPin ==> r)
         && (programHasMtGlobal ==> r)
-        && ((isIntrinsicNonSend && !isIncrementalDev && !programHasGcPin && !programHasMtGlobal) ==> !r)
-= !isIntrinsicNonSend || isIncrementalDev || programHasGcPin || programHasMtGlobal
+        && ((isIntrinsicNonSend && !publishedViaTrustedSend && !isIncrementalDev && !programHasGcPin && !programHasMtGlobal) ==> !r)
+= !isIntrinsicNonSend || publishedViaTrustedSend || isIncrementalDev || programHasGcPin || programHasMtGlobal
+
+// Unified boxed heap-type / field publish mode kernel shared by Core (`classify.sdr`)
+// and Emitter (`rc_emit.sdr`):
+//   - Proves that in any concurrent or `gcPin` program, whenever a heap object or field
+//     is reachable in the closed-world publish graph (`hasMtMap && inMtMap`) OR (without a
+//     closed-world map) has a trusted positive `Send` instance (`hasTrustedPosSend`) or is
+//     reachable through a trusted positive `Send` ADT's fields (`publishedViaTrustedSend`)
+//     or is structurally `Send` (`!isIntrinsicNonSend`), the resolved mode is ALWAYS
+//     `RcBiasedMt` (never `RcStOnly`), and field-mode resolution agrees (`RcBiasedMt`).
+pub verified def rcResolveHeapPublishMode(
+    hasConc: Bool,
+    hasGcPin: Bool,
+    alwaysMt: Bool,
+    hasMtMap: Bool,
+    inMtMap: Bool,
+    isIntrinsicNonSend: Bool,
+    hasTrustedPosSend: Bool,
+    publishedViaTrustedSend: Bool,
+    isIncrementalDev: Bool,
+    programHasMtGlobal: Bool
+): RcMode
+    ensures m ->
+        (m == RcStOnly || m == RcBiasedMt)
+        && (alwaysMt ==> m == RcBiasedMt)
+        && ((!hasConc && !hasGcPin && !alwaysMt) ==> m == RcStOnly)
+        && (((hasConc || hasGcPin) && hasMtMap && inMtMap) ==> (m == RcBiasedMt && rcResolveFieldMode(true, m, m) == RcBiasedMt))
+        && (((hasConc || hasGcPin) && !hasMtMap && (hasTrustedPosSend || publishedViaTrustedSend || !isIntrinsicNonSend))
+            ==> (m == RcBiasedMt && rcResolveFieldMode(true, m, m) == RcBiasedMt))
+= {
+    let effNonSend = rcTypeIsNonSendEffective(isIntrinsicNonSend, hasTrustedPosSend);
+    let mayBePubMt =
+        if (!hasConc && !hasGcPin) false
+        else if (hasMtMap) inMtMap
+        else rcTypeMayBePublishedWithoutReachMap(
+            effNonSend, publishedViaTrustedSend, isIncrementalDev, hasGcPin, programHasMtGlobal
+        );
+    let stOnly = rcShouldSpecializeStOnly(
+        true, false, true, alwaysMt,
+        hasConc, hasGcPin, mayBePubMt
+    );
+    let canUpgradeToMt = !stOnly;
+    let hasMultiOrMt = !stOnly && (hasConc || hasGcPin || alwaysMt);
+    rcClassifyMode(true, false, canUpgradeToMt, hasMultiOrMt)
+}
 
 // Soundness gate for closed-world publish-boundary MT type narrowing:
 // Omitting `RcBiasedMt` on unreachable `Send` types is sound only when the full program
@@ -448,10 +511,10 @@ pub verified def rcGlobalEmitShouldPromoteMt(
                 let emitHasConc = coreHasConc || hasExportsOrCbs;
                 let mayPubSend =
                     if (hasActiveMtMap) true
-                    else rcTypeMayBePublishedWithoutReachMap(false, isIncrementalDev, hasGcPin, hasMtGlobal);
+                    else rcTypeMayBePublishedWithoutReachMap(false, false, isIncrementalDev, hasGcPin, hasMtGlobal);
                 let mayPubNonSend =
                     if (hasActiveMtMap) true
-                    else rcTypeMayBePublishedWithoutReachMap(true, isIncrementalDev, hasGcPin, hasMtGlobal);
+                    else rcTypeMayBePublishedWithoutReachMap(true, false, isIncrementalDev, hasGcPin, hasMtGlobal);
                 let coreStSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubSend);
                 let coreStNonSend = rcShouldSpecializeStOnly(true, false, true, false, coreHasConc, hasGcPin, mayPubNonSend);
                 let emitStSend = rcShouldSpecializeStOnly(true, false, true, false, emitHasConc, hasGcPin, mayPubSend);

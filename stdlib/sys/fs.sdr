@@ -2,7 +2,7 @@
 // including single-shot `fstat` `readFile` and zero-copy read-only `Mmap` views.
 
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr, bytesFillFrom, immBytesEmpty, immBytesFromForeignPtr, bytesIndexValid, bytesRangeValid}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr, bytesFillFrom, bytesFillRequestValid, immBytesEmpty, immBytesFromForeignPtr, bytesIndexValid, bytesRangeValid}
 use std.simd.{SimdByteSet, simdCountBytePtr, simdFindBytePtr, simdFindByteSet16Ptr}
 use std.list.listRev
 use std.path.{isWinHost, isSepByte, hasDrivePrefix, trimTrailingSlashStyle}
@@ -474,7 +474,17 @@ pub def mmapBytes(path: String): Result ImmBytes String = {
     }
 }
 
-/// Thread-safe (`Send`) read-only regular file handle supporting lock-free positioned reads (`pread` / Win32 `ReadFile`).
+/// Verified `readFdReadAt` request bounds: `off >= 0`, `0 <= maxBytes <= 2^62 - 1`,
+/// and `off + maxBytes` does not overflow signed 64-bit `Int`.
+pub verified def readFdRequestValid(off: Int, maxBytes: Int): Bool
+    ensures r ->
+        (r <==> (off >= 0 && bytesFillRequestValid(maxBytes) && off <= 9223372036854775807 - maxBytes))
+        && (r ==> (off + maxBytes >= off))
+        && ((off < 0 || maxBytes < 0 || maxBytes > 4611686018427387903) ==> !r)
+= off >= 0 && bytesFillRequestValid(maxBytes) && off <= 9223372036854775807 - maxBytes
+
+/// Thread-safe (`Send`) read-only regular file handle supporting positioned reads (`pread` on POSIX,
+/// explicit-offset `OVERLAPPED` `ReadFile` on Windows).
 /// Backed by an RC-managed `ForeignPtr` that deterministically closes the OS handle when the last reference is dropped.
 pub opaque data ReadFd {
     handle: ForeignPtr,
@@ -483,7 +493,8 @@ pub opaque data ReadFd {
 
 instance Send ReadFd
 
-/// Open regular file `path` read-only for lock-free positioned reads (`readFdReadAt`) across threads.
+/// Open regular file `path` read-only for positioned reads (`readFdReadAt`) across threads.
+/// Rejects directories, FIFOs, and non-regular files without blocking.
 pub def readFdOpen(path: String): Result ReadFd String = {
     let szPtr = local stackBytes(8);
     ptrWriteI64Le(szPtr, 0, -1);
@@ -499,13 +510,17 @@ pub def readFdOpen(path: String): Result ReadFd String = {
 /// Return the regular file size in bytes observed when `fd` was opened.
 pub def readFdSize(fd: ReadFd): Int = fd.size
 
-/// Read up to `maxBytes` bytes starting at byte offset `off` from `fd` into reusable buffer `dst`
-/// without altering any shared file cursor (safe for concurrent `parMap` workers with O(1) buffer RSS).
-/// Updates `bytesLen(dst)` to the number of bytes read (`0` at EOF) and returns that count.
+/// Read up to `maxBytes` bytes starting at byte offset `off` from `fd` into reusable buffer `dst`.
+/// Each call reads from the supplied byte offset (`pread` on POSIX; explicit-offset `OVERLAPPED` `ReadFile` on
+/// Windows — note that Win32 synchronous `ReadFile` still updates the OS handle's internal file pointer).
+/// Observes live OS EOF consistently even if the underlying file grows after `readFdOpen`.
+/// Updates `bytesLen(dst)` to the number of bytes read (`0` at EOF) and returns that count; may return fewer
+/// than `maxBytes` bytes on EOF or short read (if an I/O error occurs after reading >0 bytes, returns the
+/// positive count read so far; returns `Err` when an I/O error occurs before any byte is read).
 pub def readFdReadAt(fd: ReadFd, off: Int, dst: Bytes, maxBytes: Int): Result Int String =
-    if (off < 0 || maxBytes < 0) {
-        Err("readFdReadAt: negative offset or length")
-    } else if (maxBytes == 0 || off >= fd.size) {
+    if (!readFdRequestValid(off, maxBytes)) {
+        Err("readFdReadAt: invalid offset or length")
+    } else if (maxBytes == 0) {
         let _ = bytesFillFrom(dst, 0, (_, _) -> 0);
         Ok(0)
     } else {

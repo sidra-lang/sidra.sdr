@@ -3,7 +3,7 @@
 // scalar fallback via native `compressBlocksPtr` override) with automatic pure-Sidra fallback
 // across `wasm-gc`, `js`, and interpreter targets.
 
-use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesSet, bytesPushByte, bytesToString, bytesWithPtr, bytesFromString, immBytesWithPtr}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesSet, bytesPushByte, bytesToString, bytesWithPtr, bytesFromString, __immBytesWithReadPtr}
 
 pub opaque data Sha256 {
     shState: MutArray Int32,
@@ -16,10 +16,50 @@ pub opaque data Sha256 {
 instance !Send Sha256
 
 /// Verified count of complete 64-byte SHA-256 blocks in `remBytes >= 0`.
+/// Upper bound `r <= 144115188075855871` (`2^57 - 1`) prevents 64-bit wraparound in `r * 64`.
 pub verified def sha256FullBlocks(remBytes: Int): Int
     requires remBytes >= 0
-    ensures r -> r >= 0 && r * 64 <= remBytes && remBytes - r * 64 < 64
+    ensures r ->
+        r >= 0
+        && r <= 144115188075855871
+        && r * 64 <= remBytes
+        && remBytes - r * 64 >= 0
+        && remBytes - r * 64 < 64
 = remBytes / 64
+
+/// Verified SHA-256 streaming update partition plan.
+/// Given buffered partial block length `0 <= blockLen < 64` and incoming `len` (`1 <= len <= 2^62 - 1`),
+/// returns `(takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen)` proving exact byte conservation
+/// (`tailOff == takeFirst + fullBlocks * 64`, `0 <= len - tailOff < 64`) and `0 <= nextBlockLen < 64`.
+pub verified def sha256UpdatePlan(blockLen: Int, len: Int): (Int, Bool, Int, Int, Int)
+    requires 0 <= blockLen && blockLen < 64 && len > 0 && len <= 4611686018427387903
+    ensures res -> match res {
+        (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen) ->
+            0 <= takeFirst && takeFirst <= len
+            && (blockLen == 0 ==> (takeFirst == 0 && !flushFirst))
+            && (blockLen > 0 ==> (takeFirst > 0 && blockLen + takeFirst <= 64 && (flushFirst <==> (blockLen + takeFirst == 64))))
+            && fullBlocks >= 0 && fullBlocks <= 144115188075855871
+            && (fullBlocks > 0 ==> (blockLen == 0 || flushFirst))
+            && tailOff == takeFirst + fullBlocks * 64
+            && tailOff >= takeFirst && tailOff <= len
+            && (len - tailOff >= 0 && len - tailOff < 64)
+            && 0 <= nextBlockLen && nextBlockLen < 64
+            && ((flushFirst || blockLen == 0) ==> nextBlockLen == len - tailOff)
+            && ((!flushFirst && blockLen > 0) ==> (fullBlocks == 0 && tailOff == len && nextBlockLen == blockLen + takeFirst)),
+    }
+= {
+    let takeFirst = if (blockLen == 0) 0 else {
+        let need = 64 - blockLen;
+        if (len < need) len else need
+    };
+    let flushFirst = blockLen > 0 && (blockLen + takeFirst == 64);
+    let remAfterFirst = len - takeFirst;
+    let fullBlocks = sha256FullBlocks(remAfterFirst);
+    let tailOff = takeFirst + fullBlocks * 64;
+    let tailLen = len - tailOff;
+    let nextBlockLen = if (blockLen > 0 && !flushFirst) blockLen + takeFirst else tailLen;
+    (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen)
+}
 
 /// Verified FIPS 180-4 padding predicate: `true` iff appending the `0x80` byte leaves fewer than
 /// 8 bytes for the 64-bit bit-length trailer, requiring an extra compression block.
@@ -181,34 +221,23 @@ pub def sha256UpdateByte(ctx: Sha256, byteVal: Int): Void = {
 /// Processes all complete 64-byte blocks in a single hardware-accelerated bulk call on native targets.
 pub def sha256UpdatePtr(ctx: Sha256, p: local Ptr, len: Int): Void =
     if (len <= 0) ()
+    else if (len > 4611686018427387903) panic("sha256UpdatePtr: length overflow")
     else {
         ctx.shTotalBytes <- @ctx.shTotalBytes + len;
-        let off = cell 0;
         let bl = @ctx.shBlockLen;
-        if (bl > 0) {
-            let need = 64 - bl;
-            let take = if (len < need) len else need;
-            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, bl, p, 0, take));
-            let newBl = bl + take;
-            off <- take;
-            if (newBl == 64) {
-                compressCurBlock(ctx);
-                ctx.shBlockLen <- 0
-            } else {
-                ctx.shBlockLen <- newBl
-            }
+        let (takeFirst, flushFirst, fullBlocks, tailOff, nextBlockLen) = sha256UpdatePlan(bl, len);
+        if (takeFirst > 0) {
+            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, bl, p, 0, takeFirst));
+            if (flushFirst) compressCurBlock(ctx) else ()
         } else ();
-        let rem = len - @off;
-        if (rem >= 64) {
-            let blocks = sha256FullBlocks(rem);
-            compressBlocksPtr(ctx.shState, p, @off, blocks, ctx.shWBuf);
-            off <- @off + blocks * 64
+        if (fullBlocks > 0) {
+            compressBlocksPtr(ctx.shState, p, takeFirst, fullBlocks, ctx.shWBuf)
         } else ();
-        let tail = len - @off;
+        let tail = len - tailOff;
         if (tail > 0) {
-            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, 0, p, @off, tail));
-            ctx.shBlockLen <- tail
-        } else ()
+            bytesWithPtr(ctx.shBlock, (bp, _) -> ptrCopyBytes(bp, 0, p, tailOff, tail))
+        } else ();
+        ctx.shBlockLen <- nextBlockLen
     }
 
 /// Feed all bytes of mutable `Bytes` buffer `input` into `ctx` without copying.
@@ -217,7 +246,7 @@ pub def sha256UpdateBytes(ctx: Sha256, input: Bytes): Void =
 
 /// Feed all bytes of immutable `ImmBytes` (including zero-copy `sys.fs.mmapBytes`) into `ctx` without copying.
 pub def sha256UpdateImmBytes(ctx: Sha256, input: ImmBytes): Void =
-    immBytesWithPtr(input, (p, n) -> sha256UpdatePtr(ctx, p, n))
+    __immBytesWithReadPtr(input, (p, n) -> sha256UpdatePtr(ctx, p, n))
 
 /// Feed all bytes of `String` `input` into `ctx` (preserving embedded NUL bytes).
 pub def sha256Update(ctx: Sha256, input: String): Void = {

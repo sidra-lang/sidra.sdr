@@ -3306,6 +3306,7 @@ def makeTestProg(rotate: Bool): CoreProgram = {
         coreAdtReg: adtReg,
         coreAdtNames: ["BigBox"],
         coreAdtInvs: mapNew(),
+        coreTrustedSendAdts: mapNew(),
         corePubFns: mapNew(),
         coreFnModOwner: mapNew(),
         coreFnModifies: mapNew(),

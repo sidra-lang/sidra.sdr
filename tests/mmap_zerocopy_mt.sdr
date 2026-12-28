@@ -1,15 +1,17 @@
 // Native zero-copy `sys.fs.Mmap` + `sys.fs.mmapBytes` + `Send` parallel `ImmBytes` chunking + `std.sha256` stress test.
 
 use sys.fs.{
-    writeFileBytes, removeFile, withMmap, mmapLen, mmapByteAt, mmapWithPtr,
+    writeFile, writeFileBytes, removeFile, withMmap, mmapLen, mmapByteAt, mmapWithPtr,
     mmapCountByte, mmapFindByte, mmapFindByteSet16, mmapBytes,
     ReadFd, readFdOpen, readFdSize, readFdReadAt
 }
+use sys.rc.{externalLiveBytes, trim}
 use sys.env.getEnv
-use sys.ffi.byteAt
+use sys.ffi.{byteAt, setByte}
 use std.bytes.{
-    bytesWithCap, bytesPushStr, bytesPushInt, bytesPushByte,
-    ImmBytes, immBytesLen, immBytesGet, immBytesSlice
+    bytesNew, bytesWithCap, bytesZeroed, bytesFromString, bytesPushStr, bytesPushInt, bytesPushByte,
+    bytesToString, bytesGet, bytesSet, bytesLen, bytesWithPtr, bytesFreeze,
+    ImmBytes, immBytesLen, immBytesGet, immBytesSlice, immBytesSplitChunks
 }
 use std.simd.{byteSetFromStr, bytesCountByte, immBytesCountByte, immBytesFindByte, immBytesSplitLineChunks}
 use std.sha256.{sha256HexBytes, sha256HexImmBytes}
@@ -29,12 +31,46 @@ def sumChunkLinesAndBytes(chunk: ImmBytes): (Int, Int) = {
     (nl, @sum)
 }
 
+def writeReclaimFixture(path: String): Bool = {
+    let reclaimBuf = bytesZeroed(524298);
+    let ri = cell 0;
+    while (@ri < 524298) {
+        bytesSet(reclaimBuf, @ri, 65);
+        ri <- @ri + 1
+    };
+    match writeFileBytes(path, reclaimBuf) { Ok(()) -> true, Err(_) -> false }
+}
+
+def testParallelMmapReclaim(reclaimPath: String): Bool = {
+    let okWrite = writeReclaimFixture(reclaimPath);
+    let okRounds = cell okWrite;
+    let runReclaimPass = () -> match mmapBytes(reclaimPath) {
+        Err(_) -> 0,
+        Ok(b) -> {
+            let chunks = immBytesSplitChunks(immBytesSlice(b, 3, immBytesLen(b) - 7), 11);
+            foldl(parMap(chunks, x -> immBytesCountByte(x, 65)), 0, (s, i) -> s + i)
+        },
+    };
+    let round = cell 0;
+    while (@round < 32) {
+        if (runReclaimPass() != 524288) okRounds <- false else ();
+        round <- @round + 1
+    };
+    trim();
+    @okRounds && externalLiveBytes() == 0
+}
+
 def main(): Void = {
     let basePath = match getEnv("SIDRA_MMAP_TEST_FILE") {
         Some(p) -> p,
         None -> "/tmp/sidra_mmap_zerocopy_mt_test.txt",
     };
     let emptyPath = basePath + ".empty";
+    let reclaimPath = basePath + ".reclaim";
+
+    // 0. 32-round parallel `parMap` over `mmapBytes` slices (no `pin`, no retained root view,
+    //    no sibling `ForeignPtr`s in scope): must reclaim 32/32 mappings (`externalLiveBytes() == 0`).
+    let okMmapZeroLive = testParallelMmapReclaim(reclaimPath);
 
     // Build a ~200 KiB multi-line test file
     let buf = bytesWithCap(250000);
@@ -136,10 +172,61 @@ def main(): Void = {
         },
     };
 
+    // 4. 32-round parallel `ReadFd` positioned reads across threads
+    let okReclaimFd = cell true;
+    let runFdPass = () -> match readFdOpen(reclaimPath) {
+        Err(_) -> 0,
+        Ok(fd) -> {
+            let reads = parMap([0, 1, 2, 3], pos ->
+                match readFdReadAt(fd, pos, bytesNew(), 10) { Ok(n) -> n, Err(_) -> 0 }
+            );
+            foldl(reads, 0, (s, i) -> s + i)
+        },
+    };
+    let fdRound = cell 0;
+    while (@fdRound < 32) {
+        if (runFdPass() != 40) okReclaimFd <- false else ();
+        fdRound <- @fdRound + 1
+    };
+
+    // 6. Borrow-during-freeze write isolation: `bytesFreeze` inside `bytesWithPtr` must isolate snapshot
+    let bb = bytesFromString("A");
+    let alias = bb;
+    let v0 = bytesFreeze(bb);
+    bytesPushStr(alias, "BCDE");
+    let (isoBefore, isoAfter) = bytesWithPtr(alias, (p, _) -> {
+        let snap = bytesFreeze(bb);
+        let before = immBytesGet(snap, 0);
+        setByte(p, 0, 90);
+        (before, immBytesGet(snap, 0))
+    });
+    let okBorrowIso = immBytesGet(v0, 0) == 65 && isoBefore == 66 && isoAfter == 66 && bytesLen(bb) == 0;
+
+    // 7. Growing-file live-EOF consistency on `ReadFd`
+    let growPath = basePath + ".grow";
+    let okGrow = match writeFile(growPath, "a") {
+        Err(_) -> false,
+        Ok(()) -> match readFdOpen(growPath) {
+            Err(_) -> false,
+            Ok(gfd) -> match writeFile(growPath, "ab") {
+                Err(_) -> false,
+                Ok(()) -> {
+                    let gb = bytesNew();
+                    let ok1 = match readFdReadAt(gfd, 0, gb, 2) { Ok(n) -> n == 2 && bytesToString(gb) == "ab", Err(_) -> false };
+                    let ok2 = match readFdReadAt(gfd, 1, gb, 1) { Ok(n) -> n == 1 && bytesToString(gb) == "b", Err(_) -> false };
+                    let ok3 = match readFdReadAt(gfd, 2, gb, 1) { Ok(n) -> n == 0 && bytesLen(gb) == 0, Err(_) -> false };
+                    ok1 && ok2 && ok3
+                },
+            },
+        },
+    };
+
     let _ = removeFile(basePath);
     let _ = removeFile(emptyPath);
+    let _ = removeFile(reclaimPath);
+    let _ = removeFile(growPath);
 
-    if (okWrite && okEmptyScoped && okScoped && okEmptyOwned && okParallel && okReadFd) {
+    if (okWrite && okEmptyScoped && okScoped && okEmptyOwned && okParallel && okReadFd && okMmapZeroLive && @okReclaimFd && okBorrowIso && okGrow) {
         printLn("MMAP_ZEROCOPY_MT_OK")
     } else {
         printLn("MMAP_ZEROCOPY_MT_FAIL")
