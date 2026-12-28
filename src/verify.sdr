@@ -9,7 +9,7 @@ use call_graph.markCallers
 use std.control.{Foldable, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.str.{intToStr, strStartsWith, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
@@ -168,6 +168,7 @@ use verify.solver.{
     AutoFnSummary,
     EnsClause,
     FnSpec,
+    PendingOb,
     ObResult,
     ObProved, ObProvedBounded, ObFailed, ObUnknown, obStatusStr, obVerdictStr,
     boundAdtCanUnfoldRec, boundAdtFinalStatus, boundAdtCallDecision,
@@ -287,6 +288,7 @@ use verify.analysis.{
     symHasTrustedOpaque,
     addTrustedOpaqueOnce,
     collectReachableOpaqueAdtsInType,
+    collectOpaqueInvFnNamesInSpec,
     typeContainsAnyOpaqueInv,
     bindPatternInSym,
     typeContainsMutableRec,
@@ -5761,60 +5763,149 @@ pub def verifyCoreProgramWithOptionsJsonSink(
 
     let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
     let facts = analyzeCalls(prog, specs, callGraph);
-
-    // Pre-verify termination (`decreases` + implicit safety, no `assume`) for recursive pure helpers
-    // so only genuinely terminating recursive functions qualify for UF / 1-step definitional reflection!
-    let initiallyBlocked = blockedByRecursion(facts, _ -> false);
-    let recCandOk: Map String Bool = mapNew();
-    let preErr: Cell (Option String) = cell None;
-    eachWhileNoErr(prog.coreFnNames, preErr, (gnm: String) -> {
-        match mapGet(specs, gnm) {
-            Some(gsp) -> {
-                let hasDec = match gsp.fsDecreases { Some(_) -> true, None -> false };
-                let hasNoFv = match gsp.fsFvs { Nil -> true, _ -> false };
-                let hasAssm = match mapGet(prog.coreFns, gnm) {
-                    Some(gfd) -> termContainsBuiltinAssume(gfd.fnBody, prog.coreFns, prog.coreExterns),
-                    None -> false,
-                };
-                if (hasDec && hasNoFv && !hasAssm
-                    && mapContains(facts.recursive, gnm)
-                    && !mapContains(facts.ambient, gnm)
-                    && !mapContains(facts.noUnfold, gnm)) {
-                    let preCtx = newVerifyCtx(
-                        prog, specs, adtMaps, callGraph, facts,
-                        mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, 0, None
-                    );
-                    verifySingleFn(preCtx, gsp);
-                    flushPendingObligations(preCtx);
-                    match @preCtx.vcSolverErr {
-                        Some(se) -> preErr <- Some(se),
-                        None -> if (allResultsProved(@preCtx.vcResultsRev)) mapInsert(recCandOk, gnm, true),
-                    }
-                }
-            },
-            None -> (),
-        }
-    });
-    let blockedByCycle = blockedByRecursion(facts, nm -> mapContains(recCandOk, nm));
-    let ctx0 = newVerifyCtx(
-        prog, specs, adtMaps, callGraph, facts,
-        mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, @preErr
-    );
     let userFns = listRev(@userFnsRev);
-    let autoSums = match (@preErr, boundAdtDepth > 0) {
-        (Some(_), _) -> mapNew(),
-        (_, true) -> mapNew(),
-        (None, false) -> inferPrivateAutoSummaries(
-            ctx0, prog, listMap(userFns, (sp: FnSpec) -> sp.fsName), evalTerm, evalContractTerm
-        ),
-    };
-    let ctx = ctxWithAutoSummaries(ctx0, autoSums);
-
     let totalFnCnt = listLen(userFns) + listLen(selectedUnseeded);
     let hasFnFilter = match fnFilters { Nil -> false, _ -> true };
     if (hasFnFilter && totalFnCnt == 0) {
         Err("no user functions matched --fn filter in " + entryFile)
     } else {
+    let initiallyBlocked = blockedByRecursion(facts, _ -> false);
+    // Run an optimistic pass with all recursive cycles initially blocked (zero solver spawns).
+    // Only if at least one SMT obligation is actually pending do we pre-verify reachable
+    // terminating recursive helpers (including those referenced only in contract clauses and
+    // opaque type invariants) and infer private auto-summaries.
+    let probeCtx = newVerifyCtx(
+        prog, specs, adtMaps, callGraph, facts,
+        mapNew(), None, initiallyBlocked, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, None
+    );
+    forEach(userFns, (sp: FnSpec) -> {
+        if (boundAdtDepth > 0) probeCtx.vcUsedBoundedAdt <- false;
+        verifySingleFn(probeCtx, sp)
+    });
+    let pendingObs = @probeCtx.vcPendingObsRev;
+    let probeResults = @probeCtx.vcResultsRev;
+    let hasPending = match pendingObs { Cons(_, _) -> true, Nil -> false };
+    let hasProbeResults = match probeResults { Cons(_, _) -> true, Nil -> false };
+    let hasNeedsFull = hasPending || hasProbeResults;
+    let ctx = if (!hasNeedsFull) {
+        probeCtx
+    } else {
+        let obRootSet: Map String Bool = mapNew();
+        forEach(pendingObs, (po: PendingOb) -> mapInsert(obRootSet, po.poFn, true));
+        forEach(probeResults, (ob: ObResult) -> mapInsert(obRootSet, ob.obFn, true));
+        // Preserve the original `userFns` (`selectedNames`) order so `inferPrivateAutoSummaries`
+        // allocates its bounded summary budget identically to the non-probe path.
+        let obRoots = listFilter(
+            listMap(userFns, (sp: FnSpec) -> sp.fsName),
+            (nm: String) -> mapContains(obRootSet, nm)
+        );
+
+        // Compute transitive verification-dependency closure from obligation-emitting roots
+        // across signature, body, requires, ensures, decreases, and opaque type invariants
+        // (keeping `callGraph` strictly runtime-body-only for SCC recursion analysis).
+        let reachableFromRoots: Map String Bool = mapNew();
+        let reachQueue: Cell (List String) = cell obRoots;
+        while (match @reachQueue { Cons(_, _) -> true, Nil -> false }) {
+            match @reachQueue {
+                Cons(rnm, rest) -> {
+                    reachQueue <- rest;
+                    if (!mapContains(reachableFromRoots, rnm)) {
+                        mapInsert(reachableFromRoots, rnm, true);
+                        match mapGet(specs, rnm) {
+                            Some(rsp) -> {
+                                let deps1 = cell (collectDirectCallees(rsp.fsBody, Nil));
+                                forEach(rsp.fsRequires, ((_, reqTm)) ->
+                                    deps1 <- collectDirectCallees(reqTm, @deps1)
+                                );
+                                forEach(rsp.fsEnsures, (ec: EnsClause) ->
+                                    deps1 <- collectDirectCallees(ec.ecExpr, @deps1)
+                                );
+                                match rsp.fsDecreases {
+                                    Some((_, decTm)) -> deps1 <- collectDirectCallees(decTm, @deps1),
+                                    None -> (),
+                                };
+                                forEach(collectOpaqueInvFnNamesInSpec(prog, specs, rsp), invFn ->
+                                    deps1 <- Cons(invFn, @deps1)
+                                );
+                                forEach(@deps1, cnm ->
+                                    if (!mapContains(reachableFromRoots, cnm)) {
+                                        reachQueue <- Cons(cnm, @reachQueue)
+                                    }
+                                )
+                            },
+                            None -> (),
+                        }
+                    }
+                },
+                Nil -> (),
+            }
+        };
+
+        // Pre-verify termination (`decreases` + implicit safety, no `assume`) for recursive pure helpers
+        // reachable from obligation-emitting roots so only genuinely terminating recursive functions qualify
+        // for UF / 1-step definitional reflection (and zero-obligation files never spawn Z3).
+        let recCandOk: Map String Bool = mapNew();
+        let preErr: Cell (Option String) = cell None;
+        eachWhileNoErr(prog.coreFnNames, preErr, (gnm: String) -> {
+            if (mapContains(reachableFromRoots, gnm)) match mapGet(specs, gnm) {
+                Some(gsp) -> {
+                    let hasDec = match gsp.fsDecreases { Some(_) -> true, None -> false };
+                    let hasNoFv = match gsp.fsFvs { Nil -> true, _ -> false };
+                    let hasAssm = match mapGet(prog.coreFns, gnm) {
+                        Some(gfd) -> termContainsBuiltinAssume(gfd.fnBody, prog.coreFns, prog.coreExterns),
+                        None -> false,
+                    };
+                    if (hasDec && hasNoFv && !hasAssm
+                        && mapContains(facts.recursive, gnm)
+                        && !mapContains(facts.ambient, gnm)
+                        && !mapContains(facts.noUnfold, gnm)) {
+                        let preCtx = newVerifyCtx(
+                            prog, specs, adtMaps, callGraph, facts,
+                            mapNew(), None, initiallyBlocked, session, timeoutMs, true, floatModel, 0, None
+                        );
+                        verifySingleFn(preCtx, gsp);
+                        flushPendingObligations(preCtx);
+                        match @preCtx.vcSolverErr {
+                            Some(se) -> preErr <- Some(se),
+                            None -> if (allResultsProved(@preCtx.vcResultsRev)) mapInsert(recCandOk, gnm, true),
+                        }
+                    }
+                },
+                None -> (),
+            }
+        });
+        let blockedByCycle = blockedByRecursion(facts, nm -> mapContains(recCandOk, nm));
+        let ctx0 = newVerifyCtx(
+            prog, specs, adtMaps, callGraph, facts,
+            mapNew(), None, blockedByCycle, session, timeoutMs, checkImplicit, floatModel, boundAdtDepth, @preErr
+        );
+        let autoSums = match (@preErr, boundAdtDepth > 0) {
+            (Some(_), _) -> mapNew(),
+            (_, true) -> mapNew(),
+            (None, false) -> inferPrivateAutoSummaries(
+                ctx0, prog, obRoots, evalTerm, evalContractTerm
+            ),
+        };
+        match @preErr {
+            Some(_) -> ctx0,
+            None ->
+                if (boundAdtDepth <= 0 && mapLen(recCandOk) == 0 && mapLen(autoSums) == 0) {
+                    probeCtx
+                } else {
+                    let fullCtx = ctxWithAutoSummaries(ctx0, autoSums);
+                    eachWhileNoErr(userFns, fullCtx.vcSolverErr, (sp: FnSpec) -> {
+                        if (boundAdtDepth > 0) {
+                            fullCtx.vcUsedBoundedAdt <- false;
+                            verifySingleFn(fullCtx, sp);
+                            flushPendingObligations(fullCtx)
+                        } else {
+                            verifySingleFn(fullCtx, sp)
+                        }
+                    });
+                    fullCtx
+                },
+        }
+    };
     forEach(selectedUnseeded, ((pnm, psp)) ->
         recordObResult(
             ctx, pnm, "polymorphic", ObUnknown, psp,
@@ -5822,16 +5913,7 @@ pub def verifyCoreProgramWithOptionsJsonSink(
             Some("add a concrete call site or an `Int` instance for its Concept constraints"), Nil
         )
     );
-    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> {
-        if (boundAdtDepth > 0) {
-            ctx.vcUsedBoundedAdt <- false;
-            verifySingleFn(ctx, sp);
-            flushPendingObligations(ctx)
-        } else {
-            verifySingleFn(ctx, sp)
-        }
-    });
-    if (boundAdtDepth <= 0) flushPendingObligations(ctx);
+    if (hasNeedsFull && boundAdtDepth <= 0) flushPendingObligations(ctx);
 
     match @ctx.vcSolverErr {
         Some(e) -> Err(e),

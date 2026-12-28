@@ -6968,8 +6968,206 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
     nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
                "--fn", "listNth", "--fn", "dropPrefix"])
     assert nth.returncode == 0, (nth.stdout, nth.stderr)
-    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
-    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
+    data = json.loads(nth.stdout)
+    kinds = {o["kind"] for o in data["obligations"] if o["status"] == "proved"}
+    assert {"decreases", "requires", "ensures"} <= kinds, nth.stdout
+    assert data["failed"] == 0 and data["unknown"] == 0, nth.stdout
+    # Also verify a while-loop fixture retains `invariant_init` and `invariant_preserve`.
+    with tempfile.TemporaryDirectory(prefix="sidra_while_inv_") as td:
+        wf = Path(td) / "while_inv.sdr"
+        wf.write_text(
+            "pub verified def countDown(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    ensures r -> r == 0\n"
+            "= {\n"
+            "    let i = cell n;\n"
+            "    while (@i > 0)\n"
+            "        invariant 0 <= @i && @i <= n\n"
+            "        decreases @i\n"
+            "    {\n"
+            "        i <- @i - 1\n"
+            "    };\n"
+            "    @i\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        wr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(wf)])
+        assert wr.returncode == 0, (wr.stdout, wr.stderr)
+        wkinds = {o["kind"] for o in json.loads(wr.stdout)["obligations"] if o["status"] == "proved"}
+        assert {"invariant_init", "invariant_preserve", "decreases", "ensures"} <= wkinds, wr.stdout
+    # Verify recursive helpers referenced ONLY in requires/ensures clauses are still pre-verified
+    # without needing `--all`, while zero-obligation files still never spawn Z3.
+    with tempfile.TemporaryDirectory(prefix="sidra_clause_dep_") as td:
+        cf = Path(td) / "clause_only.sdr"
+        cf.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "def wrapDown(): Int = down(0)\n\n"
+            "verified def answer(): Int\n"
+            "    ensures r -> r == down(0)\n"
+            "= 42\n\n"
+            "verified def answerViaHelper(): Int\n"
+            "    ensures r -> r == wrapDown()\n"
+            "= 42\n\n"
+            "verified def reqAnswer(x: Int): Int\n"
+            "    requires x == down(0)\n"
+            "    ensures r -> r == 42\n"
+            "= x\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "answer"], ["--fn", "answerViaHelper"], ["--fn", "reqAnswer"], ["--all"]):
+            cr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(cf)])
+            assert cr.returncode == 0, f"clause_only {extra} failed:\n{cr.stdout}\n{cr.stderr}"
+            cdata = json.loads(cr.stdout)
+            assert cdata["failed"] == 0 and cdata["unknown"] == 0, cdata
+        bad = Path(td) / "clause_bad.sdr"
+        bad.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "verified def answer(): Int\n"
+            "    ensures r -> r == down(0)\n"
+            "= 43\n",
+            encoding="utf-8",
+        )
+        br = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(bad)])
+        assert br.returncode != 0, f"expected bad contract-only case to fail:\n{br.stdout}"
+        z3less = Path(td) / "no_z3.sdr"
+        z3less.write_text('use std.str.intToStr\ndef main(): Void = printLn(intToStr(1))\n', encoding="utf-8")
+        env_no_z3 = dict(os.environ, PATH="/usr/bin:/bin", SIDRA_SKIP_VERIFY="1")
+        zr = subprocess.run([sidra, "verify", "--all", "--no-project", "--no-cache", str(z3less)],
+                            env=env_no_z3, text=True, capture_output=True)
+        assert zr.returncode == 0, f"zero-obligation verify spawned z3:\n{zr.stdout}\n{zr.stderr}"
+        # Opaque type invariant referencing a recursive helper must be included in pre-verification closure.
+        op = Path(td) / "opaque_inv.sdr"
+        op.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "pub opaque data Answer { value: Int }\n"
+            "    invariant a -> a.value == down(0)\n"
+            "pub verified def makeAnswer(): Answer = Answer { value: 42 }\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "makeAnswer"], ["--all"]):
+            opr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op)])
+            assert opr.returncode == 0, f"opaque_inv {extra} failed:\n{opr.stdout}\n{opr.stderr}"
+            odata = json.loads(opr.stdout)
+            assert odata["failed"] == 0 and odata["unknown"] == 0 and odata["proved"] >= 2, odata
+        op_bad = Path(td) / "opaque_inv_bad.sdr"
+        op_bad.write_text(
+            "def down(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) 42 else down(n - 1)\n\n"
+            "pub opaque data Answer { value: Int }\n"
+            "    invariant a -> a.value == down(0)\n"
+            "pub verified def makeAnswer(): Answer = Answer { value: 43 }\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "makeAnswer"]):
+            opbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op_bad)])
+            assert opbr.returncode != 0, f"expected bad opaque_inv {extra} to fail:\n{opbr.stdout}"
+        # Zero-obligation programs calling std.str recursive helpers (strTrim / strContains) must not spawn Z3.
+        log_file = Path(td) / "z3_calls.log"
+        wrapper = Path(td) / "z3_wrap.sh"
+        wrapper.write_text(
+            f'#!/bin/sh\necho "$@" >> "{log_file}"\nexec "{z3_bin}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        for fname, src in [
+            ("zero_trim.sdr", 'use std.str.strTrim\ndef main(): Void = printLn(strTrim("a"))\n'),
+            ("zero_contains.sdr", 'use std.str.strContains\ndef main(): Void = if (strContains("a", "x")) printLn("yes") else ()\n'),
+        ]:
+            zf = Path(td) / fname
+            zf.write_text(src, encoding="utf-8")
+            if log_file.exists():
+                log_file.unlink()
+            env_plain = dict(os.environ, PATH="/usr/bin:/bin")
+            env_plain.pop("SIDRA_SKIP_VERIFY", None)
+            for env_cfg, extra in [(env_plain, []), (env_no_z3, ["--all"])]:
+                zr2 = subprocess.run([sidra, "verify", *extra, "--no-project", "--no-cache", str(zf)],
+                                     env=env_cfg, text=True, capture_output=True)
+                assert zr2.returncode == 0, f"{fname} {extra} without z3 failed:\n{zr2.stdout}\n{zr2.stderr}"
+            zwr = run([sidra, "verify", "--all", "--solver", str(wrapper), "--no-project", "--no-cache", str(zf)])
+            assert zwr.returncode == 0, f"{fname} with wrapper failed:\n{zwr.stdout}\n{zwr.stderr}"
+            calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+            assert len(calls) == 0, f"{fname} spawned z3 {len(calls)} times:\n{calls}"
+        # Quantifier calling a terminating recursive helper initially emits `ObUnknown` (not PendingOb)
+        # during the optimistic probe pass; it must still enter `obRoots` for full pre-verification.
+        qf = Path(td) / "quant.sdr"
+        qf.write_text(
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 42\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        for extra in ([], ["--fn", "checkDown"], ["--all"]):
+            qr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(qf)])
+            assert qr.returncode == 0, f"quant {extra} failed:\n{qr.stdout}\n{qr.stderr}"
+            qdata = json.loads(qr.stdout)
+            assert qdata["failed"] == 0 and qdata["unknown"] == 0 and qdata["proved"] >= 1, qdata
+        qf_bad = Path(td) / "quant_bad.sdr"
+        qf_bad.write_text(
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 43\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        qbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_bad)])
+        assert qbr.returncode != 0, f"expected quant_bad to fail:\n{qbr.stdout}"
+        qbdata = json.loads(qbr.stdout)
+        assert qbdata["failed"] >= 1 and qbdata["unknown"] == 0, qbdata
+        qf_other = Path(td) / "quant_other.sdr"
+        qf_other.write_text(
+            "verified def other(): Int\n"
+            "    ensures r -> r == 1\n"
+            "= 1\n"
+            "def down(n: Int): Int\n"
+            "    decreases if (n > 0) n else 0\n"
+            "= if (n <= 0) 42 else down(n - 1)\n"
+            "verified def checkDown(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 42\n"
+            "= ()\n",
+            encoding="utf-8",
+        )
+        qor = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_other)])
+        assert qor.returncode == 0, f"quant_other failed:\n{qor.stdout}\n{qor.stderr}"
+        qodata = json.loads(qor.stdout)
+        assert qodata["failed"] == 0 and qodata["unknown"] == 0 and qodata["proved"] == 2, qodata
+        # Verify `obRoots` preserves declaration/selection order for `inferPrivateAutoSummaries`'s
+        # 64-helper budget (regression for double `listRev` in `probeCtx`).
+        pdefs = "\n".join(f"def p{i}(x: Int): Int = x ^ {i}" for i in range(64))
+        psum = " + ".join(f"p{i}(x)" for i in range(64))
+        diamond_src = (
+            f"{pdefs}\n\n"
+            "def h0(x: Int): Int = if (x < 0) 0 else x\n"
+            "def h1(x: Int): Int = { let v = h0(x); if (v > 100) 100 else v }\n"
+            + "\n".join(f"def h{k}(x: Int): Int = h{k-1}(x) + h{k-1}(x + {k})" for k in range(2, 11))
+            + "\nverified def useDiamond(arr: ImmArray Int, x: Int): Int\n"
+            "    requires immArrayLen(arr) > 51200\n"
+            "= immArrayGet(arr, h10(x))\n"
+            "verified def zRoot(x: Int): Int\n"
+            "    ensures r -> r == r\n"
+            f"= {psum}\n"
+        )
+        oz = Path(td) / "orderz64.sdr"
+        oz.write_text(diamond_src, encoding="utf-8")
+        ozr = run([sidra, "verify", "--json", "--solver", z3_bin, "--timeout", "20000", "--no-project", "--no-cache", str(oz)])
+        assert ozr.returncode == 0, f"orderz64 failed:\n{ozr.stdout}\n{ozr.stderr}"
+        ozdata = json.loads(ozr.stdout)
+        assert ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
 
 
 def main() -> int:
