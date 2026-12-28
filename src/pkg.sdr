@@ -6,7 +6,7 @@
 // - Minimal Version Selection (MVS) reading `git show <ref>:sidra.toml` from bare treeless clones
 // - Content-addressed global store (`~/.sidra/cache/p/<name>-<ver>-<sha256_12>/`) & `sidra.lock`
 
-use std.control.{forEach, foldl, any, findMap}
+use std.control.{forEach, foldl, any, all, findMap}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
@@ -40,7 +40,7 @@ use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr, strListsExactEqual
 }
 use parser.parseFileModuleInFile
-use loader.{PkgSpec, discoverFileTestFnInfo}
+use loader.{PkgSpec, discoverFileTestFnInfoChecked}
 use pkg.test_runner_kernel.{
     TestExecStatus, TesPass, TesFailExit, TesFailSignal, TesTimeout, TesSpawnErr,
     TestTargetAction, TtaUseManifest, TtaUseAdhocFile, TtaNotFound,
@@ -49,7 +49,7 @@ use pkg.test_runner_kernel.{
     TimeoutCleanupPhase, TcpSendTerm, TcpPollGrace, TcpKillGroup, TcpReapLeader, TcpDone,
     DurationSplit,
     TestArtifactStrategy, TasPublishCacheOnly, TasDirectRunExclusive, TasSnapshotOrBuildExclusive,
-    PlanDriftStatus, PdsFresh, PdsSourceChanged, PdsEntryModeChanged, PdsFnListChanged,
+    PlanDriftStatus, PdsFresh, PdsGraphChanged, PdsSourceChanged, PdsEntryModeChanged, PdsFnListChanged, PdsPlanIdentityChanged,
     CompileReceiptDecision, CrdAccept, CrdRejectProcessFailed, CrdRejectMissingReceipt,
     CrdRejectPlanMismatch, CrdRejectPathMismatch, CrdRejectMissingArtifact, CrdRejectDigestMismatch,
     CaseIndexCheck, CicValid, CicMissingForFnMode, CicUnexpectedForMainMode, CicOutOfRange,
@@ -172,7 +172,7 @@ pub def pkgLastRawLocalDepPaths(): List String = mvarRead(gPkgLastRawLocalPaths)
 
 pub data CompileCallbacks {
     cbCompileNativeExe: (String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String, Option String, Option String) -> Result Void String,
-    cbCompileTestArtifact: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String, Option String) -> Result Void String,
+    cbCompileTestArtifact: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, () -> Result Void String, Option String, Option String) -> Result Void String,
     cbSnapshotCachedTestBin: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String, Option String) -> Result Bool String,
     cbCompileNativeExeSource: (String, String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String) -> Result Void String,
     cbCheckSource: (String, String, PkgSpec, List PkgSpec) -> Result Void String,
@@ -3684,33 +3684,33 @@ def inspectTestSourceFile(path: String): Result (String, TestFileEntryMode, List
             } else {
                 diagReset();
                 let fid = diagRegisterFile(path, src);
-                let (mode, fnNames) = match parseFileModuleInFile(src, Nil, fid) {
-                    Ok(fm) -> {
-                        let (hasMain, fns) = discoverFileTestFnInfo(fm.items);
-                        let m = classifyTestFileEntry(hasMain, listLen(fns));
-                        match m {
-                            TfeIntraFileFns -> (m, fns),
-                            TfeNativeMain -> (m, Nil),
-                            TfeMissingEntry -> (m, Nil),
-                        }
+                let parsed = match parseFileModuleInFile(src, Nil, fid) {
+                    Ok(fm) -> match discoverFileTestFnInfoChecked(fm.items) {
+                        Err(e) -> Err(e),
+                        Ok((hasMain, fns)) -> {
+                            let m = classifyTestFileEntry(hasMain, listLen(fns));
+                            match m {
+                                TfeIntraFileFns -> Ok((m, fns)),
+                                TfeNativeMain -> Ok((m, Nil)),
+                                TfeMissingEntry -> Ok((m, Nil)),
+                            }
+                        },
                     },
-                    Err(_) -> (TfeNativeMain, Nil),
+                    Err(_) -> Ok((TfeNativeMain, Nil)),
                 };
                 diagReset();
+                let (mode, fnNames) = parsed?;
                 Ok((srcSha, mode, fnNames))
             }
         },
     }
 
-def expandEntryToRunCases(entry: TestTargetEntry): List TestRunCase = {
+def expandEntryToRunCases(entry: TestTargetEntry): Result (List TestRunCase) String = {
     let (srcSha, mode, allFns) =
         if (!entry.tteExists) ("", TfeMissingEntry, Nil)
-        else match inspectTestSourceFile(entry.tteOrig) {
-            Ok(info) -> info,
-            Err(_) -> ("", TfeMissingEntry, Nil),
-        };
+        else inspectTestSourceFile(entry.tteOrig)?;
     match mode {
-        TfeIntraFileFns -> listMap(allFns, fnNm -> TestRunCase {
+        TfeIntraFileFns -> Ok(listMap(allFns, fnNm -> TestRunCase {
             trcIdx: 0,
             trcFileIdx: 0,
             trcLocalCaseIdx: 0,
@@ -3722,8 +3722,8 @@ def expandEntryToRunCases(entry: TestTargetEntry): List TestRunCase = {
             trcAllTestFns: allFns,
             trcFnOpt: Some(fnNm),
             trcLabel: entry.tteFilterRel + "::" + fnNm,
-        }),
-        _ -> [TestRunCase {
+        })),
+        _ -> Ok([TestRunCase {
             trcIdx: 0,
             trcFileIdx: 0,
             trcLocalCaseIdx: 0,
@@ -3735,7 +3735,7 @@ def expandEntryToRunCases(entry: TestTargetEntry): List TestRunCase = {
             trcAllTestFns: Nil,
             trcFnOpt: None,
             trcLabel: entry.tteFilterRel,
-        }],
+        }]),
     }
 }
 
@@ -3787,7 +3787,10 @@ def selectTestCases(
         },
     };
     let expandedRev: Cell (List TestRunCase) = cell Nil;
-    forEach(afterTargets, e -> forEach(expandEntryToRunCases(e), c -> expandedRev <- Cons(c, @expandedRev)));
+    for e in afterTargets {
+        let ecs = expandEntryToRunCases(e)?;
+        forEach(ecs, c -> expandedRev <- Cons(c, @expandedRev))
+    };
     let expanded = listRev(@expandedRev);
     let filtered = match cli.tcoFilter {
         None -> Ok(expanded),
@@ -3884,9 +3887,84 @@ def parseArtifactStrategyStr(s: String): Option TestArtifactStrategy =
     else if (s == "snapshot_or_build_exclusive") Some(TasSnapshotOrBuildExclusive)
     else None
 
+def pushTaggedStr(b: Bytes, s: String): Void = {
+    bytesPushStr(b, intToStr(strLen(s)));
+    bytesPushByte(b, 58);
+    bytesPushStr(b, s);
+    bytesPushByte(b, 10)
+}
+
+def pushPkgSpecForGraphHash(b: Bytes, spec: PkgSpec): Void = {
+    pushTaggedStr(b, spec.entryLibraryId);
+    pushTaggedStr(b, spec.pkgId);
+    pushTaggedStr(b, spec.pkgName);
+    pushTaggedStr(b, intToStr(listLen(spec.srcRoots)));
+    forEach(spec.srcRoots, r -> pushTaggedStr(b, cleanRealAbs(absPath(r))));
+    pushTaggedStr(b, intToStr(listLen(spec.deps)));
+    forEach(spec.deps, ((al, pid)) -> {
+        pushTaggedStr(b, al);
+        pushTaggedStr(b, pid)
+    })
+}
+
+def pushTaggedList(b: Bytes, xs: List String): Void = {
+    pushTaggedStr(b, intToStr(listLen(xs)));
+    forEach(xs, s -> pushTaggedStr(b, s))
+}
+
+def computeTestProjectGraphHash(
+    hasProject: Bool,
+    projRootSpec: PkgSpec,
+    allExtSpecs: List PkgSpec,
+    testTc: TargetCfg
+): String = {
+    let b = bytesNew();
+    pushTaggedStr(b, if (hasProject) "1" else "0");
+    pushPkgSpecForGraphHash(b, projRootSpec);
+    pushTaggedStr(b, intToStr(listLen(allExtSpecs)));
+    forEach(allExtSpecs, ep -> pushPkgSpecForGraphHash(b, ep));
+    pushTaggedList(b, listMap(testTc.tcCSources, s -> cleanRealAbs(absPath(s))));
+    pushTaggedList(b, testTc.tcCFlags);
+    pushTaggedList(b, testTc.tcLinkFlags);
+    pushTaggedStr(b, intToStr(listLen(testTc.tcExtraUnits)));
+    forEach(testTc.tcExtraUnits, (u: NativeUnit) -> {
+        pushTaggedStr(b, u.nuCompiler);
+        pushTaggedList(b, listMap(u.nuSources, s -> cleanRealAbs(absPath(s))));
+        pushTaggedList(b, u.nuFlags)
+    });
+    pushTaggedList(b, testTc.tcExports);
+    pushTaggedStr(b, if (testTc.tcOwnsMain) "1" else "0");
+    pushTaggedStr(b, match testTc.tcBootSymbol { Some(s) -> s, None -> "" });
+    pushTaggedStr(b, match testTc.tcOptLevel { Some(s) -> s, None -> "" });
+    pushTaggedStr(b, if (testTc.tcStrip) "1" else "0");
+    pushTaggedStr(b, if (testTc.tcEmitDts) "1" else "0");
+    sha256Hex(bytesToString(b))
+}
+
+def computeCompilePlanId(
+    runNonce: String,
+    fileIdx: Int,
+    entryReal: String,
+    sourceSha: String,
+    graphHash: String,
+    entryMode: TestFileEntryMode,
+    allTestFns: List String,
+    selTestFns: List String,
+    buildConfigSig: String
+): String =
+    sha256Hex(
+        runNonce + "|" + intToStr(fileIdx) + "|" + entryReal + "|" + sourceSha
+        + "|" + graphHash + "|" + entryModeToStr(entryMode)
+        + "|" + strJoin(allTestFns, ",") + "|" + strJoin(selTestFns, ",")
+        + "|" + buildConfigSig
+    )
+
 data TestFilePlan {
     tfpFileIdx: Int,
+    tfpRunNonce: String,
     tfpPlanId: String,
+    tfpGraphHash: String,
+    tfpBuildConfigSig: String,
     tfpOrig: String,
     tfpReal: String,
     tfpSourceSha: String,
@@ -3927,26 +4005,45 @@ def rootSpecForTestFile(
     }
 }
 
-def verifyPlanSourceFresh(
-    entryOrig: String,
-    expectedSha: String,
-    expectedMode: TestFileEntryMode,
-    expectedAllFns: List String
-): Result Void String =
-    if (strLen(expectedSha) == 0) Ok(())
-    else match inspectTestSourceFile(entryOrig) {
-        Err(e) -> Err("test file '" + entryOrig + "' became unreadable during compilation: " + e),
-        Ok((actualSha, actualMode, actualAllFns)) ->
+def verifyPlanSourceAndGraphFresh(
+    plan: TestFilePlan,
+    actualGraphHash: String,
+    actualBuildConfigSig: String
+): Result String String =
+    if (strLen(plan.tfpSourceSha) == 0) {
+        if (actualGraphHash != plan.tfpGraphHash) Err("project dependency graph changed during 'sidra test' compilation; re-run 'sidra test'")
+        else Ok(plan.tfpPlanId)
+    } else match inspectTestSourceFile(plan.tfpOrig) {
+        Err(e) -> Err("test file '" + plan.tfpOrig + "' became unreadable during compilation: " + e),
+        Ok((actualSha, actualMode, actualAllFns)) -> {
+            let actualPlanId = computeCompilePlanId(
+                plan.tfpRunNonce,
+                plan.tfpFileIdx,
+                plan.tfpReal,
+                actualSha,
+                actualGraphHash,
+                actualMode,
+                actualAllFns,
+                plan.tfpTestFns,
+                actualBuildConfigSig
+            );
+            let selSubsetOk = all(plan.tfpTestFns, fnNm -> listContainsStr(actualAllFns, fnNm));
+            let fnListMatch = strListsExactEqual(actualAllFns, plan.tfpAllTestFns) && selSubsetOk;
             match checkPlanSourceDrift(
-                actualSha == expectedSha,
-                actualMode == expectedMode,
-                strListsExactEqual(actualAllFns, expectedAllFns)
+                actualGraphHash == plan.tfpGraphHash,
+                actualSha == plan.tfpSourceSha,
+                actualMode == plan.tfpEntryMode,
+                fnListMatch,
+                actualPlanId == plan.tfpPlanId
             ) {
-                PdsFresh -> Ok(()),
-                PdsSourceChanged -> Err("test file '" + entryOrig + "' changed during 'sidra test' compilation; re-run 'sidra test'"),
-                PdsEntryModeChanged -> Err("test file '" + entryOrig + "' entrypoint mode changed during 'sidra test' compilation; re-run 'sidra test'"),
-                PdsFnListChanged -> Err("test file '" + entryOrig + "' test function list changed during 'sidra test' compilation; re-run 'sidra test'"),
-            },
+                PdsFresh -> Ok(actualPlanId),
+                PdsGraphChanged -> Err("project dependency graph changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsSourceChanged -> Err("test file '" + plan.tfpOrig + "' changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsEntryModeChanged -> Err("test file '" + plan.tfpOrig + "' entrypoint mode changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsFnListChanged -> Err("test file '" + plan.tfpOrig + "' test function list changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsPlanIdentityChanged -> Err("compile plan identity mismatch for test file '" + plan.tfpOrig + "'; re-run 'sidra test'"),
+            }
+        },
     }
 
 def expectedTargetBinForStrategy(plan: TestFilePlan, strategy: TestArtifactStrategy): String = match strategy {
@@ -4018,32 +4115,35 @@ def checkCompilePlanReceipt(
 def executeOneTestFilePlanInProcess(
     plan: TestFilePlan,
     strategy: TestArtifactStrategy,
+    actualGraphHash: String,
+    actualBuildConfigSig: String,
     allExtSpecs: List PkgSpec,
     testTc: TargetCfg,
     rtOverrideOpt: Option String,
     cacheDirOpt: Option String,
     cbs: CompileCallbacks
 ): Result Void String = {
-    verifyPlanSourceFresh(plan.tfpOrig, plan.tfpSourceSha, plan.tfpEntryMode, plan.tfpAllTestFns)?;
+    let _ = verifyPlanSourceAndGraphFresh(plan, actualGraphHash, actualBuildConfigSig)?;
     let publishCacheBinOpt = match strategy {
         TasPublishCacheOnly -> Some(plan.tfpCacheBin),
         TasDirectRunExclusive -> None,
         TasSnapshotOrBuildExclusive -> Some(plan.tfpCacheBin),
     };
+    let confirmedPlanId = cell "";
+    let verifyBeforePublish = () -> {
+        let pid = verifyPlanSourceAndGraphFresh(plan, actualGraphHash, actualBuildConfigSig)?;
+        confirmedPlanId <- pid;
+        Ok(())
+    };
     cbs.cbCompileTestArtifact(
         plan.tfpOrig, plan.tfpTestFns, plan.tfpRootSpec, allExtSpecs, testTc,
-        plan.tfpRunBin, publishCacheBinOpt, rtOverrideOpt, cacheDirOpt
+        plan.tfpRunBin, publishCacheBinOpt, verifyBeforePublish, rtOverrideOpt, cacheDirOpt
     )?;
-    match verifyPlanSourceFresh(plan.tfpOrig, plan.tfpSourceSha, plan.tfpEntryMode, plan.tfpAllTestFns) {
-        Err(e) -> {
-            let _ = removeFile(plan.tfpRunBin);
-            Err(e)
-        },
-        Ok(()) -> {
-            let targetBin = expectedTargetBinForStrategy(plan, strategy);
-            writeCompilePlanReceipt(plan.tfpPlanId, plan.tfpReceiptPath, targetBin)
-        },
-    }
+    let finalPlanId =
+        if (strLen(@confirmedPlanId) > 0) @confirmedPlanId
+        else verifyPlanSourceAndGraphFresh(plan, actualGraphHash, actualBuildConfigSig)?;
+    let targetBin = expectedTargetBinForStrategy(plan, strategy);
+    writeCompilePlanReceipt(finalPlanId, plan.tfpReceiptPath, targetBin)
 }
 
 def writeCompilePlanFile(
@@ -4054,7 +4154,10 @@ def writeCompilePlanFile(
     origCwd: String
 ): Result Void String = {
     let b = bytesNew();
+    bytesPushStr(b, "file_idx=" + intToStr(plan.tfpFileIdx) + "\n");
+    bytesPushStr(b, "run_nonce=" + plan.tfpRunNonce + "\n");
     bytesPushStr(b, "plan_id=" + plan.tfpPlanId + "\n");
+    bytesPushStr(b, "graph_hash=" + plan.tfpGraphHash + "\n");
     bytesPushStr(b, "strategy=" + artifactStrategyToStr(strategy) + "\n");
     bytesPushStr(b, "has_project=" + (if (hasProject) "1" else "0") + "\n");
     bytesPushStr(b, "proj_dir=" + projDir + "\n");
@@ -4074,6 +4177,7 @@ def writeCompilePlanFile(
 def runInternalCompilePlanFile(
     planPath: String,
     rtOverrideOpt: Option String,
+    actualBuildConfigSig: String,
     cbs: CompileCallbacks
 ): Result Void String = {
     let raw = readFile(planPath)?;
@@ -4097,7 +4201,14 @@ def runInternalCompilePlanFile(
         Some(v) -> Ok(v),
         None -> Err("internal compile plan missing field '" + k + "'"),
     };
+    let fileIdxStr = reqField("file_idx")?;
+    let fileIdx = match parseInt(fileIdxStr) {
+        Ok(n) -> Ok(n),
+        Err(_) -> Err("internal compile plan has invalid file_idx '" + fileIdxStr + "'"),
+    }?;
+    let runNonce = reqField("run_nonce")?;
     let planId = reqField("plan_id")?;
+    let expectedGraphHash = reqField("graph_hash")?;
     let strategyStr = reqField("strategy")?;
     let strategy = match parseArtifactStrategyStr(strategyStr) {
         Some(s) -> Ok(s),
@@ -4134,9 +4245,13 @@ def runInternalCompilePlanFile(
             };
             (emptyRoot, Nil, emptyTargetCfg())
         };
+    let actualGraphHash = computeTestProjectGraphHash(hasProject, projRootSpec, allExtSpecs, testTc);
     let plan = TestFilePlan {
-        tfpFileIdx: 0,
+        tfpFileIdx: fileIdx,
+        tfpRunNonce: runNonce,
         tfpPlanId: planId,
+        tfpGraphHash: expectedGraphHash,
+        tfpBuildConfigSig: actualBuildConfigSig,
         tfpOrig: entryOrig,
         tfpReal: entryReal,
         tfpSourceSha: sourceSha,
@@ -4149,7 +4264,7 @@ def runInternalCompilePlanFile(
         tfpReceiptPath: receiptPath,
         tfpRootSpec: rootSpecForTestFile(hasProject, projRootSpec, origCwd, entryReal),
     };
-    executeOneTestFilePlanInProcess(plan, strategy, allExtSpecs, testTc, rtOverrideOpt, None, cbs)
+    executeOneTestFilePlanInProcess(plan, strategy, actualGraphHash, actualBuildConfigSig, allExtSpecs, testTc, rtOverrideOpt, None, cbs)
 }
 
 data ParCompileReq {
@@ -4213,6 +4328,8 @@ def compileAllTestFilePlans(
     strategy: TestArtifactStrategy,
     hasProject: Bool,
     projDir: String,
+    graphHash: String,
+    buildConfigSig: String,
     cli: TestCliOpts,
     origCwd: String,
     buildForwardFlags: List String,
@@ -4225,7 +4342,7 @@ def compileAllTestFilePlans(
 ): Result Void String = {
     let staleRev: Cell (List TestFilePlan) = cell Nil;
     for p in plans {
-        verifyPlanSourceFresh(p.tfpOrig, p.tfpSourceSha, p.tfpEntryMode, p.tfpAllTestFns)?;
+        let verifiedPlanId = verifyPlanSourceAndGraphFresh(p, graphHash, buildConfigSig)?;
         let hit = match strategy {
             TasDirectRunExclusive -> false,
             TasPublishCacheOnly -> cbs.cbSnapshotCachedTestBin(
@@ -4239,7 +4356,7 @@ def compileAllTestFilePlans(
         };
         if (hit) {
             let targetBin = expectedTargetBinForStrategy(p, strategy);
-            writeCompilePlanReceipt(p.tfpPlanId, p.tfpReceiptPath, targetBin)?;
+            writeCompilePlanReceipt(verifiedPlanId, p.tfpReceiptPath, targetBin)?;
             checkCompilePlanReceipt(p, true, targetBin, "")?
         } else {
             staleRev <- Cons(p, @staleRev)
@@ -4252,7 +4369,7 @@ def compileAllTestFilePlans(
             // Always compile the first stale file in-process first: this warms shared `$builtin`,
             // project library, external `[deps]` `.sdrbuild`, shared CGU `.o`, and native C `.o`
             // caches ONCE before fanning out any remaining stale test files in parallel.
-            executeOneTestFilePlanInProcess(firstPlan, strategy, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
+            executeOneTestFilePlanInProcess(firstPlan, strategy, graphHash, buildConfigSig, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
             checkCompilePlanReceipt(firstPlan, true, expectedTargetBinForStrategy(firstPlan, strategy), "")?;
             match restPlans {
                 Nil -> Ok(()),
@@ -4260,7 +4377,7 @@ def compileAllTestFilePlans(
                     let canParCompile = workers > 1 && match exePath() { Some(_) -> true, None -> false };
                     if (!canParCompile) {
                         for p in restPlans {
-                            executeOneTestFilePlanInProcess(p, strategy, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
+                            executeOneTestFilePlanInProcess(p, strategy, graphHash, buildConfigSig, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
                             checkCompilePlanReceipt(p, true, expectedTargetBinForStrategy(p, strategy), "")?
                         };
                         Ok(())
@@ -4345,7 +4462,7 @@ pub def cmdTest(
     cbs: CompileCallbacks
 ): Result Void String =
     match getEnv("SIDRA_TEST_INTERNAL_PLAN_FILE") {
-        Some(planPath) if (strLen(planPath) > 0) -> runInternalCompilePlanFile(planPath, rtOverrideOpt, cbs),
+        Some(planPath) if (strLen(planPath) > 0) -> runInternalCompilePlanFile(planPath, rtOverrideOpt, buildConfigSig, cbs),
         _ -> {
             let cli = parseTestSubArgs(subArgs)?;
             let origCwd = cleanRealAbs(absPath("."));
@@ -4391,6 +4508,7 @@ pub def cmdTest(
                 let workers = resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), numCases, 16);
                 let pidStr = intToStr(currentPid());
                 let strategy = selectTestArtifactStrategy(cli.tcoNoRun, noCache);
+                let graphHash = computeTestProjectGraphHash(hasProject, projRootSpec, allExtSpecs, testTc);
                 let (runDir, runNonce) = createExclusiveTestRunDir(buildDir, pidStr)?;
 
                 let runBody = () -> {
@@ -4411,14 +4529,16 @@ pub def cmdTest(
                             buildDir, fiInfo.tfiOrig, fiInfo.tfiReal, testFns, buildConfigSig
                         );
                         let runBin = runExclusiveTestBinPath(runDir, fi, fiInfo.tfiOrig);
-                        let planId = sha256Hex(
-                            runNonce + "|" + intToStr(fi) + "|" + fiInfo.tfiReal + "|" + fiInfo.tfiSourceSha
-                            + "|" + entryModeToStr(fiInfo.tfiEntryMode) + "|" + strJoin(testFns, ",")
-                            + "|" + buildConfigSig
+                        let planId = computeCompilePlanId(
+                            runNonce, fi, fiInfo.tfiReal, fiInfo.tfiSourceSha, graphHash,
+                            fiInfo.tfiEntryMode, fiInfo.tfiAllTestFns, testFns, buildConfigSig
                         );
                         let plan = TestFilePlan {
                             tfpFileIdx: fi,
+                            tfpRunNonce: runNonce,
                             tfpPlanId: planId,
+                            tfpGraphHash: graphHash,
+                            tfpBuildConfigSig: buildConfigSig,
                             tfpOrig: fiInfo.tfiOrig,
                             tfpReal: fiInfo.tfiReal,
                             tfpSourceSha: fiInfo.tfiSourceSha,
@@ -4437,7 +4557,7 @@ pub def cmdTest(
                     let plans = listRev(@plansRev);
 
                     compileAllTestFilePlans(
-                        plans, strategy, hasProject, projDir, cli, origCwd, buildForwardFlags,
+                        plans, strategy, hasProject, projDir, graphHash, buildConfigSig, cli, origCwd, buildForwardFlags,
                         allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, workers, cbs
                     )?;
 

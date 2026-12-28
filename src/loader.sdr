@@ -54,6 +54,7 @@ use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
+use pkg.test_runner_kernel.{classifyTestFnBinding, TfbUniqueLocal, TfbDuplicateLocal, TfbImportCollision}
 
 pub data PkgSpec {
     // Package that owns library files reachable via this entry's search
@@ -520,14 +521,72 @@ def isZeroArgTestFnDef(d: Def): Bool =
         _ -> false,
     }
 
-/// Discover whether a parsed file defines `main` and collect all zero-arg `def test_*()` names
-/// in source declaration order. Single source of truth for single-file test function discovery.
-pub def discoverFileTestFnInfo(items: List ModuleItem): (Bool, List String) = {
-    let (defs, _) = extractModuleItems(items);
-    let hasMain = any(defs, ((_, d)) -> d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false });
+def collectExplicitImportLocalNames(imps: List (Visibility, UseItem)): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    forEach(imps, ((_, u)) -> match u {
+        UseSingle(path, _) -> {
+            let nm = listLastOr(path, "");
+            if (strLen(nm) > 0) mapInsert(out, nm, true)
+        },
+        UseAlias(_, alias, _) ->
+            if (strLen(alias) > 0) mapInsert(out, alias, true),
+        UseMulti(_, specs, _) ->
+            forEach(specs, (sp: UseSpec) -> {
+                let nm = useSpecLocalName(sp);
+                if (strLen(nm) > 0) mapInsert(out, nm, true)
+            }),
+        UseGlob(_, _, _) -> (),
+    });
+    out
+}
+
+def checkSingleFileTestFnBindings(
+    defs: List (Visibility, Def),
+    imps: List (Visibility, UseItem)
+): Result (List String) String = {
+    let localDefCounts: Map String Int = mapNew();
+    forEach(defs, ((_, d)) -> {
+        let prev = match mapGet(localDefCounts, d.ident) { Some(n) -> n, None -> 0 };
+        mapInsert(localDefCounts, d.ident, prev + 1)
+    });
+    let explicitImports = collectExplicitImportLocalNames(imps);
     let namesRev: Cell (List String) = cell Nil;
-    forEach(defs, ((_, d)) -> if (isZeroArgTestFnDef(d)) namesRev <- Cons(d.ident, @namesRev));
-    (hasMain, listRev(@namesRev))
+    let firstErr: Cell (Option String) = cell None;
+    forEach(defs, ((_, d)) -> match @firstErr {
+        Some(_) -> (),
+        None -> if (isZeroArgTestFnDef(d)) {
+            let isDup = match mapGet(localDefCounts, d.ident) { Some(n) -> n > 1, None -> false };
+            let isImpClash = mapContains(explicitImports, d.ident);
+            match classifyTestFnBinding(isDup, isImpClash) {
+                TfbUniqueLocal -> namesRev <- Cons(d.ident, @namesRev),
+                TfbDuplicateLocal -> firstErr <- Some(formatSpanDiag(
+                    "test", d.dpos,
+                    "duplicate declaration '" + d.ident + "' in test file; each auto-discovered 'def test_*' must have a unique name"
+                )),
+                TfbImportCollision -> firstErr <- Some(formatSpanDiag(
+                    "test", d.dpos,
+                    "test function '" + d.ident + "' conflicts with an imported binding of the same name; rename the test or import alias"
+                )),
+            }
+        },
+    });
+    match @firstErr {
+        Some(e) -> Err(e),
+        None -> Ok(listRev(@namesRev)),
+    }
+}
+
+/// Discover whether a parsed file defines `main` and collect all zero-arg `def test_*()` names
+/// in source declaration order, rejecting duplicate local declarations or import/alias collisions
+/// so every auto-discovered test name binds uniquely to its local declaration.
+pub def discoverFileTestFnInfoChecked(items: List ModuleItem): Result (Bool, List String) String = {
+    let (defs, imps) = extractModuleItems(items);
+    let hasMain = any(defs, ((_, d)) -> d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false });
+    if (hasMain) Ok((true, Nil))
+    else {
+        let names = checkSingleFileTestFnBindings(defs, imps)?;
+        Ok((false, names))
+    }
 }
 
 def registerParsedModule(
@@ -3675,6 +3734,7 @@ pub def loadSingleFileTestDispatchProgramWithPkgs(
     loadEntryFileMod(rootPkg, "", entryFile, cache, orderKeys)?;
     match mapGet(cache, "") {
         Some(m0) -> {
+            let _ = checkSingleFileTestFnBindings(m0.defs, m0.imports)?;
             let (synImps, mainItem) = buildSingleFileTestDispatchMain(m0.fileId, m0.defs, testFnNames);
             mapInsert(cache, "", LoadedMod {
                 ..m0,

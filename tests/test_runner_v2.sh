@@ -824,4 +824,168 @@ print("3_STRIPPED")
 ')"
 assert_eq "t12_parallel_strip_forwarded" "3_STRIPPED" "$STRIP_OK"
 
+# ---------------------------------------------------------------------------
+# T13: Project dependency graph drift rejection in parallel runs (R3 P1 #1)
+#      Switching sidra.toml dependency paths while target A links MUST fail
+#      instead of mixing A (liba) and B (libb) into a false 2/2 pass.
+# ---------------------------------------------------------------------------
+"$PYTHON" -c '
+import os, pathlib, stat, subprocess, sys, time
+if os.name == "nt":
+    sys.exit(0)
+
+sidra = "'"$ABS_SIDRA_BIN"'"
+rt = "'"$SIDRA_RUNTIME"'"
+cache = "'"$CACHE"'"
+base_tmp = pathlib.Path("'"$TMP_DIR"'")
+
+cc_sync = base_tmp / "cc_sync_t13.sh"
+cc_sync.write_text("""#!/bin/bash
+case "${!#}" in
+  */test_*_a|*/testfn_*_a)
+    if [ -n "$SYNC_DIR" ]; then
+        touch "$SYNC_DIR/paused"
+        for i in {1..1200}; do [ -e "$SYNC_DIR/go" ] && break; sleep .02; done
+        [ -e "$SYNC_DIR/go" ] || exit 78
+    fi ;;
+esac
+exec "${REAL_CC:-clang}" "$@"
+""")
+cc_sync.chmod(cc_sync.stat().st_mode | stat.S_IXUSR)
+
+for label, extra in [("cached", ["-j", "2"]), ("nocache", ["-j", "2", "--no-cache"])]:
+    d = base_tmp / f"t13_graph_{label}"
+    (d / "src").mkdir(parents=True, exist_ok=True)
+    (d / "tests").mkdir(parents=True, exist_ok=True)
+    for k in ("a", "b"):
+        lib = d / f"lib{k}"
+        (lib / "src").mkdir(parents=True, exist_ok=True)
+        (lib / "sidra.toml").write_text("name = \"lib\"\nversion = \"0.1.0\"\n")
+        (lib / "src/lib.sdr").write_text(f"pub def value(): String = \"{k}\"\n")
+        (d / f"tests/{k}.sdr").write_text(
+            f"use lib.value\ndef main(): Void = {{ printLn(\"{k}:\" + value()); assert(value() == \"{k}\") }}\n"
+        )
+    base_toml = "name = \"gdemo\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n"
+    (d / "sidra.toml").write_text(base_toml + "\n[deps]\nlib = { path = \"./liba\" }\n")
+    env = dict(os.environ, CC=str(cc_sync), REAL_CC=os.environ.get("CC", "clang"), SIDRA_CACHE_DIR=cache, SYNC_DIR=str(d))
+    p = subprocess.Popen(
+        [sidra, "test", "--dev", "--runtime", rt, *extra],
+        cwd=d, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    for _ in range(1200):
+        if (d / "paused").exists() or p.poll() is not None:
+            break
+        time.sleep(0.01)
+    assert (d / "paused").exists(), f"{label}: cc_sync never paused on a link"
+    (d / "sidra.toml").write_text(base_toml + "\n[deps]\nlib = { path = \"./libb\" }\n")
+    (d / "go").touch()
+    out, err = p.communicate(timeout=60)
+    assert p.returncode != 0, f"{label}: mixed dependency graph passed! out={out} err={err}"
+    assert "project dependency graph changed" in err, f"{label}: expected graph drift error: {err}"
+'
+echo "PASS [t13_project_graph_drift_rejected]: parallel workers reject mid-run sidra.toml dependency graph drift"
+PASS=$((PASS + 1))
+
+# ---------------------------------------------------------------------------
+# T14: Reject ambiguous duplicate & import-colliding `def test_*` (R3 P1 #2)
+# ---------------------------------------------------------------------------
+P14="$TMP_DIR/ambig_names_proj"
+mkdir -p "$P14/src" "$P14/tests"
+cat > "$P14/sidra.toml" << 'EOF'
+name = "ambig_names"
+version = "0.1.0"
+tests = ["tests/dup.sdr", "tests/clash.sdr", "tests/ok_distinct.sdr"]
+EOF
+cat > "$P14/tests/helper.sdr" << 'EOF'
+pub def other(): Void = printLn("HELPER_ONLY")
+EOF
+cat > "$P14/tests/dup.sdr" << 'EOF'
+def test_local(): Void = printLn("FIRST")
+def test_local(): Void = { printLn("SECOND"); assert(false) }
+EOF
+cat > "$P14/tests/clash.sdr" << 'EOF'
+use helper.other as test_local
+def test_local(): Void = { printLn("LOCAL"); assert(false) }
+EOF
+cat > "$P14/tests/ok_distinct.sdr" << 'EOF'
+def test_one(): Void = printLn("RUN:DIST_ONE")
+def test_two(): Void = printLn("RUN:DIST_TWO")
+EOF
+
+run_expect_fail "t14_dup_test_fn_list" "$P14" "duplicate declaration 'test_local'" --list dup
+run_expect_fail "t14_dup_test_fn_run" "$P14" "duplicate declaration 'test_local'" --no-cache dup
+run_expect_fail "t14_import_clash_list" "$P14" "conflicts with an imported binding" --list clash
+run_expect_fail "t14_import_clash_run" "$P14" "conflicts with an imported binding" --no-cache clash
+
+OUT_P14="$(cd "$P14" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" ok_distinct)"
+assert_eq "t14_distinct_test_fns_ok" "RUN:DIST_ONE|RUN:DIST_TWO|" "$(collect_runs "$OUT_P14")"
+
+# ---------------------------------------------------------------------------
+# T15: Pre-publish drift gate & mandatory entry record in `.deps` (R3 P1 #3)
+#      A build whose entry file disappears during link MUST NOT publish a
+#      cache binary or incomplete `.deps` that affects subsequent runs.
+# ---------------------------------------------------------------------------
+"$PYTHON" -c '
+import hashlib, os, pathlib, stat, subprocess, sys, time
+if os.name == "nt":
+    sys.exit(0)
+
+sidra = "'"$ABS_SIDRA_BIN"'"
+rt = "'"$SIDRA_RUNTIME"'"
+base_tmp = pathlib.Path("'"$TMP_DIR"'")
+
+cc_sync = base_tmp / "cc_sync_t15.sh"
+cc_sync.write_text("""#!/bin/bash
+case "${!#}" in
+  */test_*_a|*/testfn_*_a)
+    if [ -n "$SYNC_DIR" ]; then
+        touch "$SYNC_DIR/paused"
+        for i in {1..1200}; do [ -e "$SYNC_DIR/go" ] && break; sleep .02; done
+        [ -e "$SYNC_DIR/go" ] || exit 78
+    fi ;;
+esac
+exec "${REAL_CC:-clang}" "$@"
+""")
+cc_sync.chmod(cc_sync.stat().st_mode | stat.S_IXUSR)
+
+d = base_tmp / "t15_publish_gate"
+t15_cache = base_tmp / "t15_cache"
+(d / "src").mkdir(parents=True, exist_ok=True)
+(d / "tests").mkdir(parents=True, exist_ok=True)
+(d / "sidra.toml").write_text("name = \"pubgate\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\"]\n")
+lib = d / "src/probe.sdr"
+entry = d / "tests/a.sdr"
+lib.write_text("pub def value(): String = \"v1\"\n")
+entry.write_text("use probe.value\ndef test_calc(): Void = printLn(\"OLD-\" + value())\n")
+
+env0 = dict(os.environ, SIDRA_CACHE_DIR=str(t15_cache), CC=os.environ.get("CC", "clang"))
+r1 = subprocess.run([sidra, "test", "--dev", "--runtime", rt, "--no-run"], cwd=d, env=env0, capture_output=True, text=True)
+assert r1.returncode == 0, (r1.stdout, r1.stderr)
+cache_bin = next((d / "build/tests").glob("testfn_*"))
+sha_before = hashlib.sha256(cache_bin.read_bytes()).hexdigest()
+
+lib.write_text("pub def value(): String = \"v2\"\n")
+env_sync = dict(os.environ, SIDRA_CACHE_DIR=str(t15_cache), CC=str(cc_sync), REAL_CC=os.environ.get("CC", "clang"), SYNC_DIR=str(d))
+p = subprocess.Popen(
+    [sidra, "test", "--dev", "--runtime", rt, "--no-run"],
+    cwd=d, env=env_sync, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+for _ in range(1200):
+    if (d / "paused").exists() or p.poll() is not None:
+        break
+    time.sleep(0.01)
+assert (d / "paused").exists(), "t15 cc_sync never paused on link"
+entry.rename(d / "held.sdr")
+(d / "go").touch()
+out, err = p.communicate(timeout=60)
+assert p.returncode != 0 and "became unreadable" in err, (p.returncode, out, err)
+assert hashlib.sha256(cache_bin.read_bytes()).hexdigest() == sha_before, "rejected build mutated published cache binary!"
+
+entry.write_text("use probe.value\ndef test_calc(): Void = { printLn(\"NEW-\" + value()); assert(false) }\n")
+r2 = subprocess.run([sidra, "test", "--dev", "--runtime", rt], cwd=d, env=env0, capture_output=True, text=True)
+assert r2.returncode != 0 and "NEW-v2" in r2.stdout and "OLD-v2" not in r2.stdout, (r2.returncode, r2.stdout, r2.stderr)
+'
+echo "PASS [t15_pre_publish_drift_gate]: rejected build never writes stale cache binary or incomplete .deps manifest"
+PASS=$((PASS + 1))
+
 echo "PASS [sidra_test_runner_v2]: all $PASS checks passed"
