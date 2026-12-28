@@ -656,9 +656,9 @@ left, right = stores_in("left.left"), stores_in("right.right")
 # emitted early can still deduplicate with an equivalent later definition.
 assert len(left) == 3 and len(set(left)) == 1, left
 assert len(right) == 6 and len(set(right)) == 2, right
-assert any("store ptr" in s and "!invariant.group" not in s for s in left)
+assert any("store ptr" in s and "!invariant.group" in s for s in left)
 assert any("store i64" in s and "!invariant.group" in s for s in right)
-assert any("store ptr" in s and "!invariant.group" not in s for s in right)
+assert any("store ptr" in s and "!invariant.group" in s for s in right)
 assert not set(left).intersection(right), "different recursive layouts reused a field helper"
 PY
 

@@ -457,18 +457,15 @@ for sym, (hdr, body) in tfns.items():
                 off8_stores.append((sym, l))
 for kind, items in (("load", off8_loads), ("store", off8_stores)):
     tbaa_tags = set()
-    has_inv = False
-    has_mut = False
+    all_inv = True
     for sym, instr in items:
         mt = re.search(r"!tbaa\s*(!\d+)", instr)
         assert mt, f"tbaa_iso: expected !tbaa on off-8 ptr {kind} helper {sym}: {instr}"
         tbaa_tags.add(mt.group(1))
-        if "!invariant.group" in instr:
-            has_inv = True
-        else:
-            has_mut = True
-    assert len(tbaa_tags) >= 2 and has_inv and has_mut, (
-        f"tbaa_iso: expected distinct TBAA + inv/mut off-8 ptr {kind} helpers for CFnPtr vs String, got: {items}"
+        if "!invariant.group" not in instr:
+            all_inv = False
+    assert len(tbaa_tags) >= 2 and all_inv, (
+        f"tbaa_iso: expected distinct TBAA + !invariant.group off-8 ptr {kind} helpers for CFnPtr vs String, got: {items}"
     )
 
 print("PASS: physical fieldHelper sharing, offset/type/CFnPtr-vs-String TBAA isolation, lenLoop cascade dedup, order independence, balanced-paren attr meet, and mixed-array C ABI verified!")

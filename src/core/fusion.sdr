@@ -20,7 +20,7 @@ use builtins.{
 }
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
-    ScmMono,
+    Scheme, ScmMono,
     schemeBody, listContainsStr, forEachZip, patBindsName, typesEqual,
     LitInt, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd,
@@ -50,6 +50,9 @@ use core.walk.{
 use core.purity.{
     DivPosOnly, TotalPurityPolicy, isTermTotalPure, isFnTotalPure
 }
+use core.fusion.kernel.{
+    fusSourceCanFuse, fusPipeCanBetaReduce, fusLenIsO1
+}
 use core.loop_ir.{
     ScopeAliasEnv, emptyScopeAliasEnv, resolveScopeAlias, resolveScopeKnownCls,
     bindScopeLet, bindScopeCls, evictScopePatVars, bindTermToVar,
@@ -63,6 +66,7 @@ use core.loop_ir.{
 // ============================================================================
 
 data FusStdOp {
+    FusPipe,
     FusListMap,
     FusListFilter,
     FusListLen,
@@ -81,6 +85,23 @@ data FusStdOp {
     FusVecAll,
     FusVecFindMap,
     FusVecMap,
+    FusVecFilter,
+    FusMutArrMap,
+    FusMutArrFilter,
+    FusMutArrForEach,
+    FusMutArrFold,
+    FusMutArrAny,
+    FusMutArrAll,
+    FusMutArrFindMap,
+    FusMutArrLen,
+    FusImmArrMap,
+    FusImmArrFilter,
+    FusImmArrForEach,
+    FusImmArrFold,
+    FusImmArrAny,
+    FusImmArrAll,
+    FusImmArrFindMap,
+    FusImmArrLen,
     FusMapKeys,
     FusMapValues,
     FusMapEntries,
@@ -140,6 +161,8 @@ type FusEnv = ScopeAliasEnv
 data FusSource {
     FsList { fslTerm: TaggedTerm, fslElemTy: Type },
     FsVec { fsvTerm: TaggedTerm, fsvElemTy: Type, fsvIsFresh: Bool },
+    FsMutArr { fsmaTerm: TaggedTerm, fsmaElemTy: Type, fsmaIsFresh: Bool },
+    FsImmArr { fsiaTerm: TaggedTerm, fsiaElemTy: Type },
     FsMap { fsmKind: Int, fsmTerm: TaggedTerm, fsmKeyTy: Type, fsmValTy: Type, fsmVecTerm: Option TaggedTerm },
 }
 
@@ -186,6 +209,16 @@ def fusVecElemTy(ty: Type): Option Type = match ty {
     _ -> None,
 }
 
+def fusMutArrElemTy(ty: Type): Option Type = match ty {
+    TyComp(TyCon("MutArray"), elemTy) -> Some(elemTy),
+    _ -> None,
+}
+
+def fusImmArrElemTy(ty: Type): Option Type = match ty {
+    TyComp(TyCon("ImmArray"), elemTy) -> Some(elemTy),
+    _ -> None,
+}
+
 def fusMapKeyValTys(ty: Type): Option (Type, Type) = match ty {
     TyComp(TyComp(TyCon("std.map.Map"), kTy), vTy) -> Some((kTy, vTy)),
     _ -> None,
@@ -210,11 +243,18 @@ def fusIsBuiltinStdlibFile(fd: FunDef, modKey: String, fileRel: String): Bool =
 def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
     if (mapContains(fctx.fuExterns, fnName)) None
     else match mapGet(fctx.fuFns, fnName) {
-        None -> None,
+        None ->
+            if (fnName == "arrayLen") Some(FusMutArrLen)
+            else if (fnName == "immArrayLen") Some(FusImmArrLen)
+            else None,
         Some(fd) -> match fd.fnFvs {
             Cons(_, _) -> None,
             Nil ->
-                if (strStartsWith(fnName, "std.list.") && fusIsBuiltinStdlibFile(fd, "std.list", "std/list.sdr")) {
+                if (fusIsBuiltinStdlibFile(fd, "std.control", "std/control.sdr")
+                    && (strStartsWith(fnName, "std.control.$op$bar_gt_")
+                        || match mapGet(fctx.fuOrigins, fnName) { Some("std.control.$op$bar_gt") -> true, _ -> false })) {
+                    Some(FusPipe)
+                } else if (strStartsWith(fnName, "std.list.") && fusIsBuiltinStdlibFile(fd, "std.list", "std/list.sdr")) {
                     if (strStartsWith(fnName, "std.list.listMap_")) Some(FusListMap)
                     else if (strStartsWith(fnName, "std.list.listFilter_")) Some(FusListFilter)
                     else if (strStartsWith(fnName, "std.list.listLen_")) Some(FusListLen)
@@ -244,13 +284,22 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
                     else if (strStartsWith(fnName, "__inst_std$control$Foldable_List_std.control.findMap_")) Some(FusListFindMap)
                     else if (strStartsWith(fnName, "__inst_std$control$Functor_List_std.control.fmap_")
                         || strStartsWith(fnName, "__inst_std$control$Mappable_List_std.control.map_")) Some(FusListMap)
-                    else if (strStartsWith(fnName, "__inst_std$control$Len_")) {
-                        match (fd.fnParams, fd.fnBody.tnode) {
-                            (Cons(p, Nil), TmApplyDir(target, Cons(arg, Nil))) if (isVarTermNamed(arg, p.vname)) ->
-                                match mapGet(fctx.fuOrigins, target.vname) {
-                                    Some("std.list.listLen") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListLen),
+                    else if (strStartsWith(fnName, "__inst_std$control$Len_") && strContains(fnName, "std.control.len_")) {
+                        match fd.fnParams {
+                            Cons(p, Nil) -> match schemeBody(p.vscm) {
+                                TyComp(TyCon("List"), _) -> match fd.fnBody.tnode {
+                                    TmApplyDir(target, Cons(arg, Nil)) if (isVarTermNamed(arg, p.vname)) ->
+                                        match mapGet(fctx.fuOrigins, target.vname) {
+                                            Some("std.list.listLen") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListLen),
+                                            _ -> None,
+                                        },
                                     _ -> None,
                                 },
+                                TyComp(TyCon("std.vec.Vec"), _) -> Some(FusVecLen),
+                                TyComp(TyCon("MutArray"), _) -> Some(FusMutArrLen),
+                                TyComp(TyCon("ImmArray"), _) -> Some(FusImmArrLen),
+                                _ -> None,
+                            },
                             _ -> None,
                         }
                     } else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.forEach_")) Some(FusVecForEach)
@@ -260,14 +309,37 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
                     else if (strStartsWith(fnName, "__inst_std$control$Foldable_" + vec + "_std.control.findMap_")) Some(FusVecFindMap)
                     else if (strStartsWith(fnName, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")
                         || strStartsWith(fnName, "__inst_std$control$Mappable_" + vec + "_std.control.map_")) Some(FusVecMap)
-                    else if (strStartsWith(fnName, "__inst_std$control$Filterable_")) {
-                        match (fd.fnParams, fd.fnBody.tnode) {
-                            (Cons(p0, Cons(p1, Nil)), TmApplyDir(target, Cons(a0, Cons(a1, Nil))))
-                                if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname)) ->
-                                match mapGet(fctx.fuOrigins, target.vname) {
-                                    Some("std.list.listFilter") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListFilter),
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_MutArray_std.control.forEach_")) Some(FusMutArrForEach)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_MutArray_std.control.foldl_")) Some(FusMutArrFold)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_MutArray_std.control.any_")) Some(FusMutArrAny)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_MutArray_std.control.all_")) Some(FusMutArrAll)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_MutArray_std.control.findMap_")) Some(FusMutArrFindMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Functor_MutArray_std.control.fmap_")
+                        || strStartsWith(fnName, "__inst_std$control$Mappable_MutArray_std.control.map_")) Some(FusMutArrMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_ImmArray_std.control.forEach_")) Some(FusImmArrForEach)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_ImmArray_std.control.foldl_")) Some(FusImmArrFold)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_ImmArray_std.control.any_")) Some(FusImmArrAny)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_ImmArray_std.control.all_")) Some(FusImmArrAll)
+                    else if (strStartsWith(fnName, "__inst_std$control$Foldable_ImmArray_std.control.findMap_")) Some(FusImmArrFindMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Functor_ImmArray_std.control.fmap_")
+                        || strStartsWith(fnName, "__inst_std$control$Mappable_ImmArray_std.control.map_")) Some(FusImmArrMap)
+                    else if (strStartsWith(fnName, "__inst_std$control$Filterable_") && strContains(fnName, "std.control.filter_")) {
+                        match fd.fnParams {
+                            Cons(p0, Cons(p1, Nil)) -> match schemeBody(p0.vscm) {
+                                TyComp(TyCon("List"), _) -> match fd.fnBody.tnode {
+                                    TmApplyDir(target, Cons(a0, Cons(a1, Nil)))
+                                        if (isVarTermNamed(a0, p0.vname) && isVarTermNamed(a1, p1.vname)) ->
+                                        match mapGet(fctx.fuOrigins, target.vname) {
+                                            Some("std.list.listFilter") if (!mapContains(fctx.fuSkipFns, target.vname)) -> Some(FusListFilter),
+                                            _ -> None,
+                                        },
                                     _ -> None,
                                 },
+                                TyComp(TyCon("std.vec.Vec"), _) -> Some(FusVecFilter),
+                                TyComp(TyCon("MutArray"), _) -> Some(FusMutArrFilter),
+                                TyComp(TyCon("ImmArray"), _) -> Some(FusImmArrFilter),
+                                _ -> None,
+                            },
                             _ -> None,
                         }
                     } else None
@@ -278,6 +350,8 @@ def fusClassifyStdlibRaw(fctx: FusCtx, fnName: String): Option FusStdOp =
                             let vec = mangleType(TyCon("std.vec.Vec"));
                             if (strStartsWith(target.vname, "__inst_std$control$Functor_List_std.control.fmap_")) Some(FusListMap)
                             else if (strStartsWith(target.vname, "__inst_std$control$Functor_" + vec + "_std.control.fmap_")) Some(FusVecMap)
+                            else if (strStartsWith(target.vname, "__inst_std$control$Functor_MutArray_std.control.fmap_")) Some(FusMutArrMap)
+                            else if (strStartsWith(target.vname, "__inst_std$control$Functor_ImmArray_std.control.fmap_")) Some(FusImmArrMap)
                             else None
                         },
                         _ -> None,
@@ -299,6 +373,10 @@ def fusClassifyStdlibOp(fctx: FusCtx, fnName: String): Option FusStdOp =
 def fusCanEmitArrayOps(fctx: FusCtx): Bool =
     !isShadowedBuiltin("arrayLen", fctx.fuFns, fctx.fuExterns)
     && !isShadowedBuiltin("arrayGet", fctx.fuFns, fctx.fuExterns)
+
+def fusCanEmitImmArrayOps(fctx: FusCtx): Bool =
+    !isShadowedBuiltin("immArrayLen", fctx.fuFns, fctx.fuExterns)
+    && !isShadowedBuiltin("immArrayGet", fctx.fuFns, fctx.fuExterns)
 
 // ============================================================================
 // Core IR Term, Scope & Cloning Helpers
@@ -696,6 +774,12 @@ def fusIsFusableProducerExpr(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnod
         Some(FusListFilter) -> listLen(args) == 2,
         Some(FusListRev) -> listLen(args) == 1,
         Some(FusVecToList) -> listLen(args) == 1,
+        Some(FusVecMap) -> listLen(args) == 2,
+        Some(FusVecFilter) -> listLen(args) == 2,
+        Some(FusMutArrMap) -> listLen(args) == 2,
+        Some(FusMutArrFilter) -> listLen(args) == 2,
+        Some(FusImmArrMap) -> listLen(args) == 2,
+        Some(FusImmArrFilter) -> listLen(args) == 2,
         Some(FusMapKeys) -> listLen(args) == 1,
         Some(FusMapValues) -> listLen(args) == 1,
         Some(FusMapEntries) -> listLen(args) == 1,
@@ -707,7 +791,7 @@ def fusIsFusableProducerExpr(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnod
 def fusProducerIsPureImmutable(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Bool = match tm.tnode {
     TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
         (Some(op), Cons(xsTm, Cons(cbTm, Nil)))
-            if (match op { FusListMap -> true, FusListFilter -> true, _ -> false }) ->
+            if (match op { FusListMap -> true, FusListFilter -> true, FusImmArrMap -> true, FusImmArrFilter -> true, _ -> false }) ->
             (match xsTm.tnode { TmVar(_) -> true, _ -> fusProducerIsPureImmutable(fctx, xsTm, fenv) })
             && match fusResolveClosureArg(fctx, cbTm, fenv) {
                 Some((cls, fd)) -> fusIsClosurePureTotal(fctx, cls, fd),
@@ -743,6 +827,24 @@ def fusIsFusableConsumerOp(fctx: FusCtx, op: FusStdOp, producer: TaggedTerm): Bo
     FusVecAny -> true,
     FusVecAll -> true,
     FusVecFindMap -> true,
+    FusVecMap -> true,
+    FusVecFilter -> true,
+    FusMutArrForEach -> true,
+    FusMutArrFold -> true,
+    FusMutArrAny -> true,
+    FusMutArrAll -> true,
+    FusMutArrFindMap -> true,
+    FusMutArrLen -> true,
+    FusMutArrMap -> true,
+    FusMutArrFilter -> true,
+    FusImmArrForEach -> true,
+    FusImmArrFold -> true,
+    FusImmArrAny -> true,
+    FusImmArrAll -> true,
+    FusImmArrFindMap -> true,
+    FusImmArrLen -> true,
+    FusImmArrMap -> true,
+    FusImmArrFilter -> true,
     _ -> false,
 }
 
@@ -752,6 +854,16 @@ def fusIsFreshVecSource(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnode {
         Some(FusMapValues) -> listLen(args) == 1,
         Some(FusMapEntries) -> listLen(args) == 1,
         Some(FusVecMap) -> listLen(args) == 2,
+        Some(FusVecFilter) -> listLen(args) == 2,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def fusIsFreshMutArrSource(fctx: FusCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, args) -> match fusClassifyStdlibOp(fctx, vd.vname) {
+        Some(FusMutArrMap) -> listLen(args) == 2,
+        Some(FusMutArrFilter) -> listLen(args) == 2,
         _ -> false,
     },
     _ -> false,
@@ -776,12 +888,126 @@ def fusExtractMapVecStream(fctx: FusCtx, vTm: TaggedTerm, vecFallback: Option Ta
     _ -> None,
 }
 
+def fusExtractVecStream(fctx: FusCtx, vTm: TaggedTerm, vecFallback: Option TaggedTerm, fenv: FusEnv): Option FusStream =
+    match vTm.tnode {
+        TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
+            (Some(FusVecMap), Cons(innerV, Cons(cbTm, Nil))) ->
+                match (fusVecElemTy(schemeBody(innerV.tscm)), fusVecElemTy(schemeBody(vTm.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(inTy), Some(outTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageMap { fstCbSpec: cls, fstCbFd: fd, fstOutTy: outTy };
+                        match fusExtractVecStream(fctx, innerV, None, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: outTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsVec { fsvTerm: innerV, fsvElemTy: inTy, fsvIsFresh: fusIsFreshVecSource(fctx, innerV) },
+                                fsStages: [st],
+                                fsOutElemTy: outTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            (Some(FusVecFilter), Cons(innerV, Cons(cbTm, Nil))) ->
+                match (fusVecElemTy(schemeBody(innerV.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(elemTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageFilter { fstCbSpec: cls, fstCbFd: fd };
+                        match fusExtractVecStream(fctx, innerV, None, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: elemTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsVec { fsvTerm: innerV, fsvElemTy: elemTy, fsvIsFresh: fusIsFreshVecSource(fctx, innerV) },
+                                fsStages: [st],
+                                fsOutElemTy: elemTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            _ -> fusExtractMapVecStream(fctx, vTm, vecFallback),
+        },
+        _ -> None,
+    }
+
+def fusExtractMutArrStream(fctx: FusCtx, aTm: TaggedTerm, fenv: FusEnv): Option FusStream =
+    match aTm.tnode {
+        TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
+            (Some(FusMutArrMap), Cons(innerA, Cons(cbTm, Nil))) ->
+                match (fusMutArrElemTy(schemeBody(innerA.tscm)), fusMutArrElemTy(schemeBody(aTm.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(inTy), Some(outTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageMap { fstCbSpec: cls, fstCbFd: fd, fstOutTy: outTy };
+                        match fusExtractMutArrStream(fctx, innerA, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: outTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsMutArr { fsmaTerm: innerA, fsmaElemTy: inTy, fsmaIsFresh: fusIsFreshMutArrSource(fctx, innerA) },
+                                fsStages: [st],
+                                fsOutElemTy: outTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            (Some(FusMutArrFilter), Cons(innerA, Cons(cbTm, Nil))) ->
+                match (fusMutArrElemTy(schemeBody(innerA.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(elemTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageFilter { fstCbSpec: cls, fstCbFd: fd };
+                        match fusExtractMutArrStream(fctx, innerA, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: elemTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsMutArr { fsmaTerm: innerA, fsmaElemTy: elemTy, fsmaIsFresh: fusIsFreshMutArrSource(fctx, innerA) },
+                                fsStages: [st],
+                                fsOutElemTy: elemTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+def fusExtractImmArrStream(fctx: FusCtx, aTm: TaggedTerm, fenv: FusEnv): Option FusStream =
+    match aTm.tnode {
+        TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
+            (Some(FusImmArrMap), Cons(innerA, Cons(cbTm, Nil))) ->
+                match (fusImmArrElemTy(schemeBody(innerA.tscm)), fusImmArrElemTy(schemeBody(aTm.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(inTy), Some(outTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageMap { fstCbSpec: cls, fstCbFd: fd, fstOutTy: outTy };
+                        match fusExtractImmArrStream(fctx, innerA, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: outTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsImmArr { fsiaTerm: innerA, fsiaElemTy: inTy },
+                                fsStages: [st],
+                                fsOutElemTy: outTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            (Some(FusImmArrFilter), Cons(innerA, Cons(cbTm, Nil))) ->
+                match (fusImmArrElemTy(schemeBody(innerA.tscm)), fusResolveClosureArg(fctx, cbTm, fenv)) {
+                    (Some(elemTy), Some((cls, fd))) if (fusIsClosurePureTotal(fctx, cls, fd)) -> {
+                        let st = FsStageFilter { fstCbSpec: cls, fstCbFd: fd };
+                        match fusExtractImmArrStream(fctx, innerA, fenv) {
+                            Some(inner) -> Some(FusStream { fsSource: inner.fsSource, fsStages: listAppend(inner.fsStages, [st]), fsOutElemTy: elemTy }),
+                            None -> Some(FusStream {
+                                fsSource: FsImmArr { fsiaTerm: innerA, fsiaElemTy: elemTy },
+                                fsStages: [st],
+                                fsOutElemTy: elemTy,
+                            }),
+                        }
+                    },
+                    _ -> None,
+                },
+            _ -> None,
+        },
+        _ -> None,
+    }
+
 def fusExtractStream(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv): Option FusStream =
     match tm.tnode {
         TmApplyDir(vd, args) -> match (fusClassifyStdlibOp(fctx, vd.vname), args) {
             (Some(FusVecToList), Cons(vTm, Nil)) -> {
                 let elemTy = fusVecElemTy(schemeBody(vTm.tscm))?;
-                match fusExtractMapVecStream(fctx, vTm, Some(vTm)) {
+                match fusExtractVecStream(fctx, vTm, Some(vTm), fenv) {
                     Some(ms) -> Some(ms),
                     None -> Some(FusStream {
                         fsSource: FsVec { fsvTerm: vTm, fsvElemTy: elemTy, fsvIsFresh: fusIsFreshVecSource(fctx, vTm) },
@@ -1150,6 +1376,59 @@ def fusAssembleVecWhile(
     }
 }
 
+def fusAssembleArrayWhile(
+    fctx: FusCtx,
+    sp: Span,
+    isImm: Bool,
+    elemTy: Type,
+    arrTm: TaggedTerm,
+    reverseOrder: Bool,
+    hasEarlyStop: Bool,
+    bodyBuilder: (TaggedTerm, LoopStepCtrl) -> TaggedTerm,
+    afterLoop: Option TaggedTerm,
+    resTy: Type
+): Option TaggedTerm = {
+    let arrTy = TyComp(TyCon(if (isImm) "ImmArray" else "MutArray"), elemTy);
+    let lenFn = if (isImm) "immArrayLen" else "arrayLen";
+    let getFn = if (isImm) "immArrayGet" else "arrayGet";
+    let intTy = TyCon("Int");
+    let boolTy = TyCon("Bool");
+    let lenNm = fusFreshBinder(fctx, "alen");
+    let idxCellNm = fusFreshBinder(fctx, "aidx");
+    let slotNm = fusFreshBinder(fctx, "aslot");
+    let goNmOpt: Option String = if (hasEarlyStop) Some(fusFreshBinder(fctx, "ago")) else None;
+    let elemExpr = mkCoreDirCall(sp, getFn, [arrTy, intTy], elemTy, [arrTm, mkCoreVar(sp, intTy, slotNm)]);
+    let elemNm = fusFreshBinder(fctx, "ael");
+    let stepBody = mkCoreLet(sp, elemNm, elemTy, elemExpr, bodyBuilder(mkCoreVar(sp, elemTy, elemNm), match goNmOpt { Some(gn) -> LscGoCell(gn), None -> LscGoCell("") }));
+    let stepOp = if (reverseOrder) OpSub else OpAdd;
+    let nextIdx = mkCoreTerm(sp, intTy, TmBin(stepOp, mkCoreVar(sp, intTy, slotNm), mkCoreIntLit(sp, 1)));
+    let loopStep = mkCoreLet(sp, slotNm, intTy, mkCoreCellGet(sp, intTy, idxCellNm, true),
+        mkCoreTerm(sp, TyVoid, TmBlock([mkCoreCellSet(sp, intTy, idxCellNm, nextIdx, true), stepBody]))
+    );
+    let boundCond =
+        if (reverseOrder) mkCoreTerm(sp, boolTy, TmBin(OpGe, mkCoreCellGet(sp, intTy, idxCellNm, true), mkCoreIntLit(sp, 0)))
+        else mkCoreTerm(sp, boolTy, TmBin(OpLt, mkCoreCellGet(sp, intTy, idxCellNm, true), mkCoreVar(sp, intTy, lenNm)));
+    let whileCond = match goNmOpt {
+        Some(goNm) -> mkCoreTerm(sp, boolTy, TmBin(OpAnd, mkCoreCellGet(sp, boolTy, goNm, true), boundCond)),
+        None -> boundCond,
+    };
+    let whileTm = mkCoreTerm(sp, TyVoid, TmWhile(whileCond, loopStep));
+    let afterTm = match afterLoop {
+        None -> whileTm,
+        Some(retTm) -> mkCoreTerm(sp, resTy, TmBlock([whileTm, retTm])),
+    };
+    let initIdx =
+        if (reverseOrder) mkCoreTerm(sp, intTy, TmBin(OpSub, mkCoreVar(sp, intTy, lenNm), mkCoreIntLit(sp, 1)))
+        else mkCoreIntLit(sp, 0);
+    let withIdx = mkCoreLet(sp, idxCellNm, TyComp(TyCon("Cell"), intTy), mkCoreCellNew(sp, intTy, initIdx, true), afterTm);
+    let withGo = match goNmOpt {
+        Some(goNm) -> mkCoreLet(sp, goNm, TyComp(TyCon("Cell"), boolTy), mkCoreCellNew(sp, boolTy, mkCoreBoolLit(sp, true), true), withIdx),
+        None -> withIdx,
+    };
+    let lenExpr = mkCoreDirCall(sp, lenFn, [arrTy], intTy, [arrTm]);
+    Some(mkCoreLet(sp, lenNm, intTy, lenExpr, withGo))
+}
+
 def fusIndexMapFns(
     fns: Map String FunDef, origins: Map String String, names: List String, skip: Map String Bool
 ): Map String FunDef = {
@@ -1288,12 +1567,31 @@ def fusPrepareStreamSource(
             let (_, xsVar) = fusBindToVar(fctx, "xs_src", fslTerm, preLetsRev, sp);
             Some(FusStream { fsSource: FsList { fslTerm: xsVar, fslElemTy: fslElemTy }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
         },
-    FsVec { fsvTerm, fsvElemTy, fsvIsFresh } ->
-        if ((!fsvIsFresh && !fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, true)) || !fusCanEmitArrayOps(fctx)) None
+    FsVec { fsvTerm, fsvElemTy, fsvIsFresh } -> {
+        let mutFree = if (fsvIsFresh) true else fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, true);
+        if (!fusSourceCanFuse(false, fsvIsFresh, mutFree, fusCanEmitArrayOps(fctx), true)) None
         else {
             let (_, vVar) = fusBindToVar(fctx, "v_src", fsvTerm, preLetsRev, sp);
             Some(FusStream { fsSource: FsVec { fsvTerm: vVar, fsvElemTy: fsvElemTy, fsvIsFresh: fsvIsFresh }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
-        },
+        }
+    },
+    FsMutArr { fsmaTerm, fsmaElemTy, fsmaIsFresh } -> {
+        let hasStages = match stream.fsStages { Nil -> false, Cons(_, _) -> true };
+        let mutFree = if (fsmaIsFresh) true else fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, true);
+        if (!fusSourceCanFuse(false, fsmaIsFresh, mutFree, fusCanEmitArrayOps(fctx), hasStages)) None
+        else {
+            let (_, aVar) = fusBindToVar(fctx, "ma_src", fsmaTerm, preLetsRev, sp);
+            Some(FusStream { fsSource: FsMutArr { fsmaTerm: aVar, fsmaElemTy: fsmaElemTy, fsmaIsFresh: fsmaIsFresh }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
+        }
+    },
+    FsImmArr { fsiaTerm, fsiaElemTy } -> {
+        let hasStages = match stream.fsStages { Nil -> false, Cons(_, _) -> true };
+        if (!fusSourceCanFuse(true, false, false, fusCanEmitImmArrayOps(fctx), hasStages)) None
+        else {
+            let (_, aVar) = fusBindToVar(fctx, "ia_src", fsiaTerm, preLetsRev, sp);
+            Some(FusStream { fsSource: FsImmArr { fsiaTerm: aVar, fsiaElemTy: fsiaElemTy }, fsStages: stream.fsStages, fsOutElemTy: stream.fsOutElemTy })
+        }
+    },
     FsMap { fsmKind, fsmTerm, fsmKeyTy, fsmValTy, fsmVecTerm } ->
         if (fusArgsMutFree(fctx, fenv, initArgOpt, cbArgOpt, false)) {
             let (_, mVar) = fusBindToVar(fctx, "m_src", fsmTerm, preLetsRev, sp);
@@ -1339,6 +1637,10 @@ def fusDriveStreamLoop(
             )),
         FsVec { fsvTerm, fsvElemTy, fsvIsFresh: _ } ->
             fusAssembleVecWhile(fctx, sp, fsvElemTy, fsvTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
+        FsMutArr { fsmaTerm, fsmaElemTy, fsmaIsFresh: _ } ->
+            fusAssembleArrayWhile(fctx, sp, false, fsmaElemTy, fsmaTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
+        FsImmArr { fsiaTerm, fsiaElemTy } ->
+            fusAssembleArrayWhile(fctx, sp, true, fsiaElemTy, fsiaTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy),
         FsMap { fsmKind, fsmTerm, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } ->
             match fusAssembleMapWhile(fctx, sp, fsmKind, fsmTerm, reverseOrder, hasEarlyStop, stagedBody, afterLoop, resTy) {
                 Some(loopTm) -> {
@@ -1520,7 +1822,12 @@ def fusMapLenStat(fctx: FusCtx, sp: Span, mapTm: TaggedTerm): Option TaggedTerm 
 
 def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedTerm = {
     let intTy = TyCon("Int");
-    if (!fusStreamHasFilter(stream.fsStages)) {
+    let hasFilter = fusStreamHasFilter(stream.fsStages);
+    let sourceHasO1 = match stream.fsSource {
+        FsList { fslTerm: _ } -> false,
+        _ -> true,
+    };
+    if (fusLenIsO1(hasFilter, sourceHasO1)) {
         match stream.fsSource {
             FsVec { fsvTerm, fsvElemTy, fsvIsFresh: _ } -> {
                 let lenTm = fusVecLenTerm(fctx, sp, fsvTerm, fsvElemTy)?;
@@ -1528,12 +1835,34 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
                 fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
                 Some(lenTm)
             },
+            FsMutArr { fsmaTerm, fsmaElemTy, fsmaIsFresh: _ } ->
+                if (!fusCanEmitArrayOps(fctx)) None
+                else {
+                    let arrTy = TyComp(TyCon("MutArray"), fsmaElemTy);
+                    let lenTm = mkCoreDirCall(sp, "arrayLen", [arrTy], intTy, [fsmaTerm]);
+                    fusCountStreamStats(fctx, stream);
+                    fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
+                    Some(lenTm)
+                },
+            FsImmArr { fsiaTerm, fsiaElemTy } ->
+                if (!fusCanEmitImmArrayOps(fctx)) None
+                else {
+                    let arrTy = TyComp(TyCon("ImmArray"), fsiaElemTy);
+                    let lenTm = mkCoreDirCall(sp, "immArrayLen", [arrTy], intTy, [fsiaTerm]);
+                    fusCountStreamStats(fctx, stream);
+                    fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
+                    Some(lenTm)
+                },
             FsMap { fsmTerm, fsmKind: _, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } -> {
                 let len = fusMapLenStat(fctx, sp, fsmTerm)?;
                 fusCountStreamStats(fctx, stream);
                 fctx.fuStats.fsListLen <- @fctx.fuStats.fsListLen + 1;
                 Some(len)
             },
+            FsList { fslTerm: _ } -> None,
+        }
+    } else if (!hasFilter) {
+        match stream.fsSource {
             FsList { fslTerm, fslElemTy } -> match stream.fsStages {
                 Nil -> None,
                 _ -> if (typeBlocksCell(schemeBody(fslTerm.tscm))) None
@@ -1549,6 +1878,7 @@ def fusTryFuseListLen(fctx: FusCtx, sp: Span, stream: FusStream): Option TaggedT
                          Some(fusFinishLenLoop(fctx, sp, stream, cntCellNm, preLetsRev, loopTm))
                      },
             },
+            _ -> None,
         }
     } else {
         let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
@@ -1854,22 +2184,41 @@ def fusTryFuseCall(
         (Some(FusListFilter), Cons(xsTm, Cons(cbTm, Nil))) ->
             fusTryFuseListMapFilterCall(fctx, callerName, sp, resTy, xsTm, cbTm, false, fenv),
         (Some(FusVecForEach), Cons(vTm, Cons(cbTm, Nil))) ->
-            fusTryFuseForEach(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, false, fenv),
+            fusTryFuseForEach(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?, cbTm, false, fenv),
         (Some(FusVecFold), Cons(vTm, Cons(initTm, Cons(cbTm, Nil)))) ->
-            fusTryFuseFold(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, initTm, cbTm, resTy, fenv),
+            fusTryFuseFold(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?, initTm, cbTm, resTy, fenv),
         (Some(FusVecAny), Cons(vTm, Cons(cbTm, Nil))) ->
-            fusTryFuseAnyAll(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, true, fenv),
+            fusTryFuseAnyAll(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?, cbTm, true, fenv),
         (Some(FusVecAll), Cons(vTm, Cons(cbTm, Nil))) ->
-            fusTryFuseAnyAll(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, false, fenv),
+            fusTryFuseAnyAll(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?, cbTm, false, fenv),
         (Some(FusVecFindMap), Cons(vTm, Cons(cbTm, Nil))) ->
-            fusTryFuseFindMap(fctx, sp, fusExtractMapVecStream(fctx, vTm, None)?, cbTm, resTy, fenv),
-        (Some(FusVecLen), Cons(vTm, Nil)) -> {
-            let stream = fusExtractMapVecStream(fctx, vTm, None)?;
-            match stream.fsSource {
-                FsMap { fsmTerm, fsmKind: _, fsmKeyTy: _, fsmValTy: _, fsmVecTerm: _ } -> fusMapLenStat(fctx, sp, fsmTerm),
-                _ -> None,
-            }
-        },
+            fusTryFuseFindMap(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?, cbTm, resTy, fenv),
+        (Some(FusVecLen), Cons(vTm, Nil)) ->
+            fusTryFuseListLen(fctx, sp, fusExtractVecStream(fctx, vTm, None, fenv)?),
+        (Some(FusMutArrForEach), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseForEach(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?, cbTm, false, fenv),
+        (Some(FusMutArrFold), Cons(aTm, Cons(initTm, Cons(cbTm, Nil)))) ->
+            fusTryFuseFold(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?, initTm, cbTm, resTy, fenv),
+        (Some(FusMutArrAny), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseAnyAll(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?, cbTm, true, fenv),
+        (Some(FusMutArrAll), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseAnyAll(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?, cbTm, false, fenv),
+        (Some(FusMutArrFindMap), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseFindMap(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?, cbTm, resTy, fenv),
+        (Some(FusMutArrLen), Cons(aTm, Nil)) ->
+            fusTryFuseListLen(fctx, sp, fusExtractMutArrStream(fctx, aTm, fenv)?),
+        (Some(FusImmArrForEach), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseForEach(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?, cbTm, false, fenv),
+        (Some(FusImmArrFold), Cons(aTm, Cons(initTm, Cons(cbTm, Nil)))) ->
+            fusTryFuseFold(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?, initTm, cbTm, resTy, fenv),
+        (Some(FusImmArrAny), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseAnyAll(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?, cbTm, true, fenv),
+        (Some(FusImmArrAll), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseAnyAll(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?, cbTm, false, fenv),
+        (Some(FusImmArrFindMap), Cons(aTm, Cons(cbTm, Nil))) ->
+            fusTryFuseFindMap(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?, cbTm, resTy, fenv),
+        (Some(FusImmArrLen), Cons(aTm, Nil)) ->
+            fusTryFuseListLen(fctx, sp, fusExtractImmArrStream(fctx, aTm, fenv)?),
         _ -> None,
     }
 
@@ -1904,17 +2253,22 @@ def fusTrySinkSingleUseInBody(
         Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmMakeCls(cvd, cls, rewrittenRest) })
     },
     TmLet(lvd, lrhs, lrest) if (lvd.vname != targetVar) ->
-        if (fusCountVarUses(lrest, targetVar) == 0) {
-            let rewrittenRhs = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrhs, fenv)?;
-            Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, rewrittenRhs, lrest) })
-        } else if (
-            fusCountVarUses(lrhs, targetVar) == 0
-            && fusCountVarUses(prodExpr, lvd.vname) == 0
-            && (prodIsPureImmut || fusIsPureStmt(fctx, lrhs))
-        ) {
-            let rewrittenRest = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrest, bindScopeLet(fenv, lvd, lrhs))?;
-            Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, lrhs, rewrittenRest) })
-        } else None,
+        match lrhs.tnode {
+            TmVar(vn) if (vn == targetVar && fusCountVarUses(lrest, targetVar) == 0 && fusCountVarUses(lrest, lvd.vname) == 1) ->
+                fusTrySinkSingleUseInBody(fctx, lvd.vname, prodExpr, prodIsPureImmut, lrest, fenv),
+            _ ->
+                if (fusCountVarUses(lrest, targetVar) == 0) {
+                    let rewrittenRhs = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrhs, fenv)?;
+                    Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, rewrittenRhs, lrest) })
+                } else if (
+                    fusCountVarUses(lrhs, targetVar) == 0
+                    && fusCountVarUses(prodExpr, lvd.vname) == 0
+                    && (prodIsPureImmut || fusIsPureStmt(fctx, lrhs))
+                ) {
+                    let rewrittenRest = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, lrest, bindScopeLet(fenv, lvd, lrhs))?;
+                    Some(TaggedTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmLet(lvd, lrhs, rewrittenRest) })
+                } else None,
+        },
     TmBlock(Cons(firstStmt, restStmts)) ->
         if (all(restStmts, s -> fusCountVarUses(s, targetVar) == 0)) {
             let rewrittenFirst = fusTrySinkSingleUseInBody(fctx, targetVar, prodExpr, prodIsPureImmut, firstStmt, fenv)?;
@@ -2050,6 +2404,78 @@ def fusOptTerm(fctx: FusCtx, callerName: String, tm: TaggedTerm, fenv: FusEnv): 
     }
 }
 
+def fusFloatLetRhs(vd: VarDecl, rhs: TaggedTerm, body: TaggedTerm, sp: Span, sc: Scheme): TaggedTerm =
+    match rhs.tnode {
+        TmMakeCls(cvd, cls, inner) if (cvd.vname != vd.vname && fusCountVarUses(body, cvd.vname) == 0) ->
+            TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(cvd, cls, fusFloatLetRhs(vd, inner, body, sp, sc)) },
+        TmLet(lvd, lrhs, linner) if (lvd.vname != vd.vname && fusCountVarUses(body, lvd.vname) == 0) ->
+            TaggedTerm { tspan: sp, tscm: sc, tnode: TmLet(lvd, lrhs, fusFloatLetRhs(vd, linner, body, sp, sc)) },
+        _ -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmLet(vd, rhs, body) },
+    }
+
+// Beta-reduce `std.control.|>` forward-pipe applications BEFORE stream extraction
+// so multi-stage pipe chains (`xs |> (s -> map(...)) |> (s -> filter(...)) |> (s -> foldl(...))`)
+// collapse into straight-line ANF `let` bindings that `fusTrySinkLet` can sink end-to-end.
+def fusBetaReducePipes(fctx: FusCtx, tm: TaggedTerm, fenv: FusEnv, depth: Int): TaggedTerm =
+    if (depth > 48) tm
+    else {
+        let sp = tm.tspan;
+        let sc = tm.tscm;
+        match tm.tnode {
+            TmLit(_) -> tm,
+            TmVar(_) -> tm,
+            TmGlobalVar(_) -> tm,
+            TmMakeCls(vd, cls, body0) ->
+                TaggedTerm { tspan: sp, tscm: sc, tnode: TmMakeCls(vd, cls, fusBetaReducePipes(fctx, body0, bindScopeCls(fenv, vd, cls), depth)) },
+            TmLet(vd, rhs0, body0) -> {
+                let rhs1 = fusBetaReducePipes(fctx, rhs0, fenv, depth);
+                let body1 = fusBetaReducePipes(fctx, body0, bindScopeLet(fenv, vd, rhs1), depth);
+                fusFloatLetRhs(vd, rhs1, body1, sp, sc)
+            },
+            TmMatch(scrut0, arms0) -> {
+                let scrut1 = fusBetaReducePipes(fctx, scrut0, fenv, depth);
+                let arms1 = listMap(arms0, (a: CoreArm) -> {
+                    let armEnv = evictScopePatVars(a.caPat, fenv, true);
+                    CoreArm {
+                        caPat: a.caPat,
+                        caGuard: match a.caGuard { Some(g) -> Some(fusBetaReducePipes(fctx, g, armEnv, depth)), None -> None },
+                        caBody: fusBetaReducePipes(fctx, a.caBody, armEnv, depth),
+                    }
+                });
+                TaggedTerm { tspan: sp, tscm: sc, tnode: TmMatch(scrut1, arms1) }
+            },
+            TmApplyDir(vd, args0) -> {
+                let args1 = listMap(args0, a -> fusBetaReducePipes(fctx, a, fenv, depth));
+                match (fusClassifyStdlibOp(fctx, vd.vname), args1) {
+                    (Some(FusPipe), Cons(argTm, Cons(cbTm, Nil))) ->
+                        match fusResolveClosureArg(fctx, cbTm, fenv) {
+                            Some((cls, fd)) -> {
+                                let isRec = termCallsFn(fd.fnBody, cls.clsEntry);
+                                let singleParam = match fd.fnParams { Cons(_, Nil) -> true, _ -> false };
+                                let withinBudget = !typeBlocksOpt(schemeBody(fd.fnScm)) && fusNodesWithin(fd.fnBody, 128);
+                                let typesOk = match fd.fnParams {
+                                    Cons(p0, Nil) ->
+                                        typesEqMod(schemeBody(p0.vscm), schemeBody(argTm.tscm))
+                                        && typesEqMod(schemeBody(fd.fnBody.tscm), schemeBody(sc)),
+                                    _ -> false,
+                                };
+                                if (fusPipeCanBetaReduce(isRec, singleParam, withinBudget, typesOk)) {
+                                    let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                                    let (argNm, _) = fusBindToVar(fctx, "pipe_x", argTm, preLetsRev, sp);
+                                    let inlined = fusInlineClosureBody(fctx, cls, fd, [argNm], Nil, sp);
+                                    let wrapped = wrapCoreLets(listRev(@preLetsRev), inlined, sp);
+                                    fusBetaReducePipes(fctx, wrapped, fenv, depth + 1)
+                                } else TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) }
+                            },
+                            None -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                        },
+                    _ -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args1) },
+                }
+            },
+            _ -> mapChildren(tm, c -> fusBetaReducePipes(fctx, c, fenv, depth)),
+        }
+    }
+
 def fusTotalStats(fctx: FusCtx): Int = {
     let st = fctx.fuStats;
     @st.fsVecToList + @st.fsMapIter + @st.fsListMap + @st.fsListFilter
@@ -2091,17 +2517,22 @@ pub def fuseCoreStreams(
             fsFindMap: cell 0, fsListRev: cell 0, fsAnfLet: cell 0,
         },
     };
+    let hasPipe = any(fnNames, fnm ->
+        strStartsWith(fnm, "std.control.$op$bar_gt_")
+        || match mapGet(origins, fnm) { Some("std.control.$op$bar_gt") -> true, _ -> false }
+    );
     let emptyEnv = emptyScopeAliasEnv();
     forEach(fnNames, fnm ->
         if (!mapContains(skipFns, fnm) && !strContains(fnm, "$fus$")) {
-            forEach(mapGet(fns, fnm), (fd: FunDef) ->
-                mapInsert(fns, fnm, withFunBody(fd, fusOptTerm(fctx, fnm, fd.fnBody, emptyEnv)))
-            )
+            forEach(mapGet(fns, fnm), (fd: FunDef) -> {
+                let body0 = if (hasPipe) fusBetaReducePipes(fctx, fd.fnBody, emptyEnv, 0) else fd.fnBody;
+                mapInsert(fns, fnm, withFunBody(fd, fusOptTerm(fctx, fnm, body0, emptyEnv)))
+            })
         }
     );
     let outGlobals = listMap(globals, (gv: GlobalValDef) -> GlobalValDef {
         gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy,
-        gvInit: fusOptTerm(fctx, "$global$" + gv.gvName, gv.gvInit, emptyEnv),
+        gvInit: fusOptTerm(fctx, "$global$" + gv.gvName, if (hasPipe) fusBetaReducePipes(fctx, gv.gvInit, emptyEnv, 0) else gv.gvInit, emptyEnv),
     });
     match getEnv("SIDRA_FUSION_STATS") {
         Some("1") -> {

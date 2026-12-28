@@ -1,0 +1,152 @@
+// Pure Verified LLVM Post-RC Memory-Effect Lattice & Invariant-Group Admission Kernels
+// (`codegen.purity_kernel`)
+//
+// Zero-dependency Spec-First single source of truth shared by:
+//   - `src/codegen.sdr`            (post-RC term/SCC purity classification, loop/cyclic ranks,
+//                                   safe constant division totality, local scalar cell privacy,
+//                                   and function-dedup rank merging)
+//   - `src/codegen/ir.sdr`         (immutable ADT payload load/store `!invariant.group` admission)
+//   - `src/codegen/rc_emit.sdr`    (FBIP reuse + TRMC hole `!invariant.group` exclusion)
+//   - `src/codegen/intrinsics.sdr` (`ImmArray` element `!invariant.group` admission)
+//
+// Encoding of post-RC LLVM memory-effect ranks (matches `formatDedupLeafMemAttr`):
+//   0 => `willreturn memory(none) nosync nofree`   (acyclic, total, pure, no heap read)
+//   1 => `willreturn memory(read) nosync nofree`   (acyclic, total, pure, reads memory)
+//   2 => impure / may trap / may allocate / RC ops (no memory/nosync/nofree/willreturn attrs)
+//   3 => `memory(none) nosync nofree`              (may loop/recurse, pure, no heap read, NO `willreturn`)
+//   4 => `memory(read) nosync nofree`              (may loop/recurse, pure, reads memory, NO `willreturn`)
+
+pub verified def llvmMemEffectIsPure(rank: Int): Bool
+    requires rank >= 0 && rank <= 4
+    ensures r -> r <==> (rank != 2)
+= rank != 2
+
+pub verified def llvmMemEffectWillReturn(rank: Int): Bool
+    requires rank >= 0 && rank <= 4
+    ensures r ->
+        (r <==> (rank == 0 || rank == 1))
+        && (r ==> llvmMemEffectIsPure(rank))
+= rank == 0 || rank == 1
+
+pub verified def llvmMemEffectReadsMem(rank: Int): Bool
+    requires rank >= 0 && rank <= 4
+    ensures r ->
+        (r <==> (rank == 1 || rank == 4))
+        && (r ==> llvmMemEffectIsPure(rank))
+= rank == 1 || rank == 4
+
+// Exact 5-state product-lattice join over `{Impure} U ({Acyclic, Cyclic} x {None, Read})`:
+//   - Impure (2) is the absorbing top element (fixes raw `>` dedup bug where `max(2, 3) == 3`).
+//   - Combining acyclic with cyclic/looping drops `willreturn` (`0|3 -> 3`, `1|3 -> 4`, `0|4 -> 4`).
+//   - Combining `none` with `read` propagates `read`.
+pub verified def llvmMemEffectJoin(a: Int, b: Int): Int
+    requires a >= 0 && a <= 4 && b >= 0 && b <= 4
+    ensures r ->
+        r >= 0 && r <= 4
+        && (llvmMemEffectIsPure(r) <==> (llvmMemEffectIsPure(a) && llvmMemEffectIsPure(b)))
+        && (llvmMemEffectWillReturn(r) <==> (llvmMemEffectWillReturn(a) && llvmMemEffectWillReturn(b)))
+        && (llvmMemEffectIsPure(r) ==> (llvmMemEffectReadsMem(r) <==> (llvmMemEffectReadsMem(a) || llvmMemEffectReadsMem(b))))
+        && (a == b ==> r == a)
+        && ((a == 2 || b == 2) ==> r == 2)
+= if (a == 2 || b == 2) 2
+    else {
+        let mayLoop = (a == 3 || a == 4 || b == 3 || b == 4);
+        let reads = (a == 1 || a == 4 || b == 1 || b == 4);
+        if (mayLoop) { if (reads) 4 else 3 }
+        else { if (reads) 1 else 0 }
+    }
+
+// Loop / cyclic SCC transition: strips `willreturn` while preserving purity and read/none distinction.
+pub verified def llvmMemEffectMarkMayLoop(rank: Int): Int
+    requires rank >= 0 && rank <= 4
+    ensures r ->
+        r >= 0 && r <= 4
+        && !llvmMemEffectWillReturn(r)
+        && (llvmMemEffectIsPure(r) <==> llvmMemEffectIsPure(rank))
+        && (llvmMemEffectIsPure(r) ==> (llvmMemEffectReadsMem(r) <==> llvmMemEffectReadsMem(rank)))
+        && (rank == 2 ==> r == 2)
+= if (rank == 0) 3
+    else if (rank == 1) 4
+    else rank
+
+// Division/remainder trap-freedom gate for post-RC LLVM purity:
+//   - IEEE-754 `Float`/`Float32` `fdiv` never traps in LLVM IR.
+//   - Signed integer `OpDiv`/`OpRem` is trap-free iff the divisor is a known constant
+//     that is non-zero, non-`-1` (no `INT_MIN / -1` overflow trap), and within signed
+//     32-bit range when `isInt32 == true`.
+pub verified def llvmMemEffectDivIsTotal(
+    isFloat: Bool,
+    isInt32: Bool,
+    hasConstDivisor: Bool,
+    divisor: Int64
+): Bool
+    ensures r ->
+        (isFloat ==> r)
+        && ((!isFloat && !hasConstDivisor) ==> !r)
+        && ((!isFloat && hasConstDivisor && (divisor == 0 || divisor == -1)) ==> !r)
+        && ((!isFloat && hasConstDivisor && isInt32 && (divisor < -2147483648 || divisor > 2147483647)) ==> !r)
+        && ((!isFloat && hasConstDivisor && divisor != 0 && divisor != -1 && (!isInt32 || (-2147483648 <= divisor && divisor <= 2147483647))) ==> r)
+= isFloat || (hasConstDivisor && divisor != 0 && divisor != -1 && (!isInt32 || (-2147483648 <= divisor && divisor <= 2147483647)))
+
+// Function-level eligibility gate for emitting LLVM `memory(...) nosync nofree` attributes:
+//   - Debug info, layout-only passes, external exports, `main`, and functions using
+//     scoped heap/arena regions or container ownership plans cannot carry pure memory attrs.
+//   - Plain stack-allocated private scalar `Cell`s (`escFnStackVars`) are permitted here
+//     and validated per-binding by `llvmLocalStackCellIsPrivate` + local-use confinement checks in
+//     `classifyTermMemEffect`.
+pub verified def llvmMemEffectCanEmitFnAttrs(
+    isDebug: Bool,
+    isLayoutOnly: Bool,
+    isExported: Bool,
+    isMain: Bool,
+    hasScopedAlloc: Bool,
+    hasContainerPlan: Bool,
+    hasRegionScope: Bool,
+    hasRegionCallee: Bool
+): Bool
+    ensures r ->
+        (isDebug ==> !r)
+        && (isLayoutOnly ==> !r)
+        && (isExported ==> !r)
+        && (isMain ==> !r)
+        && (hasScopedAlloc ==> !r)
+        && (hasContainerPlan ==> !r)
+        && (hasRegionScope ==> !r)
+        && (hasRegionCallee ==> !r)
+        && ((!isDebug && !isLayoutOnly && !isExported && !isMain && !hasScopedAlloc && !hasContainerPlan && !hasRegionScope && !hasRegionCallee) ==> r)
+= !isDebug && !isLayoutOnly && !isExported && !isMain
+    && !hasScopedAlloc && !hasContainerPlan && !hasRegionScope && !hasRegionCallee
+
+// Private local stack `Cell` admission gate for LLVM `memory(none|read)`:
+// A local `Cell` binding may be read/written inside a `memory(none|read)` function iff it is
+// stack-allocated (never heap-allocated), holds a noscan scalar element with `RtkNone`
+// (so `cellSet` and scope-exit cleanups emit ZERO RC drops), and is confined to its `cellGet`/`cellSet` sites.
+pub verified def llvmLocalStackCellIsPrivate(
+    isStackOrLocal: Bool,
+    isScalarNoscan: Bool,
+    elemHasRc: Bool
+): Bool
+    ensures r ->
+        (!isStackOrLocal ==> !r)
+        && (!isScalarNoscan ==> !r)
+        && (elemHasRc ==> !r)
+        && ((isStackOrLocal && isScalarNoscan && !elemHasRc) ==> r)
+= isStackOrLocal && isScalarNoscan && !elemHasRc
+
+// `!invariant.group !0` admission gate for ADT payload fields, closure captured FVs,
+// and `ImmArray` elements under Sidra's non-moving Perceus RC runtime:
+//   - Mutable `InlineCellAdt` cell slots MUST NEVER carry `!invariant.group !0`.
+//   - TRMC temporary hole slots (`null` written before `emitTrmcPatchPrevHole` overwrites
+//     with the next node without laundering) MUST NEVER carry `!invariant.group !0`.
+//   - All other immutable fields (both scalar AND pointer fields) may carry `!invariant.group !0`
+//     because heap objects never move and reuse/stack/region/slab-fast paths all launder via
+//     `@llvm.launder.invariant.group.p0`.
+pub verified def adtFieldAllowsInvariantGroup(
+    isMutableCellField: Bool,
+    isTrmcHoleSlot: Bool
+): Bool
+    ensures r ->
+        (isMutableCellField ==> !r)
+        && (isTrmcHoleSlot ==> !r)
+        && ((!isMutableCellField && !isTrmcHoleSlot) ==> r)
+= !isMutableCellField && !isTrmcHoleSlot

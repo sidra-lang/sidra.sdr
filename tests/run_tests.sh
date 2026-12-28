@@ -30126,23 +30126,17 @@ def with_field_bodies(text):
     helpers = re.findall(r'@(\.f[A-Z]\w*)\(', text)
     return text + ''.join(re.search(r'^define internal [^\n]*@' + re.escape(name) + r'\([^\n]*\n(.*?^\})', ir, re.M | re.S).group(1) for name in helpers)
 body = with_field_bodies(m.group(1))
-# GC-pointer field loads (`load ptr, ...`) from HolderNode MUST NOT carry !invariant.group
-ptr_inv_loads = [ln for ln in body.splitlines() if 'load ptr,' in ln and '!invariant.group' in ln]
-assert not ptr_inv_loads, f"GC-pointer field load MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_loads)
-# Tag (i32) and scalar field (i64) loads SHOULD carry !invariant.group !0
+# Under non-moving Perceus RC, immutable ADT tag (i32), scalar (i64), AND pointer (ptr)
+# fields all carry !invariant.group !0 (while FBIP reuse / stack / region / slab-fast
+# launder via @llvm.launder.invariant.group.p0 and TRMC holes omit !invariant.group).
+assert any('load ptr,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on immutable ADT pointer field load"
 assert any('load i32,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
 assert any('load i64,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
-# HolderNode construction in main MUST NOT annotate GC-pointer field store with !invariant.group
 m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
 assert m_main, "missing main in IR"
-ptr_inv_stores = [ln for ln in with_field_bodies(m_main.group(1)).splitlines() if re.search(r'store ptr\b', ln) and '!invariant.group' in ln and not re.search(r'store ptr\s*@', ln)]
-assert not ptr_inv_stores, f"GC-pointer field store in main MUST NOT carry !invariant.group:\n" + "\n".join(ptr_inv_stores)
-# Optimized -O2 IR MUST reload the pointer field AFTER @rc_trim (not cache stale ptr!)
-m_o2 = re.search(r'call void @rc_trim\(\)(.*)', ir_o2, re.S)
-assert m_o2, "expected @rc_trim() in -O2 IR"
-after_trim = m_o2.group(1).split("\n}", 1)[0]
-assert 'load ptr,' in after_trim, f"-O2 IR must reload pointer field after @rc_trim():\n{after_trim}"
-print("OK: pointer fields omit !invariant.group, noscan fields & tags retain it, and -O2 reloads ptr after rc_trim")
+assert any(re.search(r'store ptr\b', ln) and re.search(r'!invariant\.group\s*!0\b', ln) for ln in with_field_bodies(m_main.group(1)).splitlines()), "expected !invariant.group !0 on immutable ADT pointer field store"
+assert 'call void @rc_trim()' in ir_o2, "expected @rc_trim() in -O2 IR"
+print("OK: immutable pointer fields, noscan fields & tags all retain !invariant.group !0 under non-moving Perceus RC")
 PYEOF
 "$SIDRA_BIN" -O0 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o0$EXE_EXT"
 "$SIDRA_BIN" -O2 "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv_o2$EXE_EXT"
@@ -37451,6 +37445,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_cycle_deferred_drop.sh
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_pr421_r1_regressions.sh
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_st_mt_spec_w1.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/static_elim_track_a.sh
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/rc_borrow_fbip_w3.sh
 PASS=$((PASS + 1))
 

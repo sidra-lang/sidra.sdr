@@ -38,6 +38,12 @@ use core.{
 }
 use core.rc.classify.{RtkNone}
 use core.rc.kernel.{RcBiasedMt, BytesFfiMetaAccess, BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell, rcExternIsForeignBoxLink, rcBytesFfiMetaPlan, rcBytesMetaBorrowMask, rcBytesMetaGenMask, rcLocalBindingStorageClass, rcStackAllocHeaderPolicy}
+use codegen.purity_kernel.{
+    llvmMemEffectIsPure, llvmMemEffectWillReturn, llvmMemEffectReadsMem,
+    llvmMemEffectJoin, llvmMemEffectMarkMayLoop,
+    llvmMemEffectDivIsTotal, llvmMemEffectCanEmitFnAttrs,
+    llvmLocalStackCellIsPrivate, adtFieldAllowsInvariantGroup
+}
 use codegen.shared.{
     strLastIndexOfByte, eachListIndexed, eachZippedIndexed, extractAdtNameAndArgs,
     cguHashStr, resolveFnOwnerName, cguUserModKey, estimateTermWeight,
@@ -3370,7 +3376,7 @@ def genExprCore(
                             Some(vs) -> {
                                 let fvVal = readVarSlot(fctx, vs);
                                 let fvSlot = emitStructFieldPtr(fctx, envStructTy, clsFvPtr, i);
-                                if (isNoscanElemType(mctx.mcLayout, vs.vsSidraTy)) emitInvariantStoreMeta(fctx, vs.vsLlvmTy, fvVal, fvSlot, tbaaClsField(mctx))
+                                if (adtFieldAllowsInvariantGroup(false, false)) emitInvariantStoreMeta(fctx, vs.vsLlvmTy, fvVal, fvSlot, tbaaClsField(mctx))
                                 else emitStoreMeta(fctx, vs.vsLlvmTy, fvVal, fvSlot, tbaaClsField(mctx))
                             },
                             None -> (),
@@ -3857,8 +3863,9 @@ def genExprCore(
                                                     }
                                                 },
                                                 None -> {
-                                                    if (isNoscanElemType(mctx.mcLayout, fgt)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), fv, fPtr, tbaaAdtField(mctx, true))
-                                                    else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), fv, fPtr, tbaaAdtField(mctx, false))
+                                                    let fScalar = isNoscanElemType(mctx.mcLayout, fgt);
+                                                    if (adtFieldAllowsInvariantGroup(false, false)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), fv, fPtr, tbaaAdtField(mctx, fScalar))
+                                                    else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), fv, fPtr, tbaaAdtField(mctx, fScalar))
                                                 },
                                             };
                                             storeRec(i + 1, rFvs, rOrig, rSpec)
@@ -4245,8 +4252,6 @@ def patReadsMemoryForTy(mctx: ModEmitCtx, valTy: Type, pat: Pattern): Bool = mat
     PatStruct(_, _) -> true,
 }
 
-def maxEffect(a: Int, b: Int): Int = if (a > b) a else b
-
 def satAddSteps(a: Int, b: Int): Int = {
     let s = a + b;
     if (s > 1000) 1000 else s
@@ -4276,77 +4281,183 @@ def isBuiltinHashStringFastCall(mctx: ModEmitCtx, calleeName: String, args: List
         _ -> false,
     }
 
-// Classify an acyclic, loop-free, non-trapping term's LLVM memory effect:
-//   0 => `willreturn memory(none)`
-//   1 => `willreturn memory(read)`
-//   2 => impure / may trap / may loop / calls impure callee
-// When `effMapOpt` is `None` (multi-CGU mode), only call-free leaves are classified.
-// When `effMapOpt` is `Some(effMap)` (single-CGU bottom-up SCC order), direct calls to
-// already-classified acyclic safepoint-free Sidra functions inherit their effect.
-def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), tm: TaggedTerm): Int = match tm.tnode {
+def extractConstDivisor(tm: TaggedTerm): (Bool, Int) = match tm.tnode {
+    TmLit(LitInt(d)) -> (true, d),
+    TmLit(LitInt32(d)) -> (true, d),
+    TmUn(UnNeg, inner) -> match inner.tnode {
+        TmLit(LitInt(d)) if (d > 0 && d <= 2147483648) -> (true, 0 - d),
+        TmLit(LitInt32(d)) if (d > 0 && d < 2147483648) -> (true, 0 - d),
+        _ -> (false, 0),
+    },
+    _ -> (false, 0),
+}
+
+def localCellsHas(localCellsOpt: Option (Map String Bool), nm: String): Bool = match localCellsOpt {
+    Some(m) -> mapContains(m, nm),
+    None -> false,
+}
+
+def classifyTermMemEffectWithCells(
+    mctx: ModEmitCtx,
+    fnName: String,
+    effMapOpt: Option (Map String Int),
+    localCellsOpt: Option (Map String Bool),
+    tm: TaggedTerm
+): Int = match tm.tnode {
     TmLit(_) -> 0,
-    TmVar(vn) -> if (mapContains(mctx.mcGlobalSlots, vn)) 1 else 0,
+    TmVar(vn) ->
+        if (localCellsHas(localCellsOpt, vn)) 2
+        else if (mapContains(mctx.mcGlobalSlots, vn)) 1
+        else 0,
     TmGlobalVar(_) -> 1,
     TmGetTag(e) -> {
-        let baseEff = classifyTermMemEffect(mctx, effMapOpt, e);
-        if (baseEff >= 2) 2
+        let baseEff = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, e);
+        if (!llvmMemEffectIsPure(baseEff)) 2
         else {
             let ety = schemeBody(e.tscm);
             match unboxedAdtSpec(mctx.mcLayout, ety) {
                 Some(_) -> baseEff,
                 None -> match nullableBoxedAdtSpec(mctx.mcLayout, ety) {
                     Some(_) -> baseEff,
-                    None -> maxEffect(1, baseEff),
+                    None -> llvmMemEffectJoin(1, baseEff),
                 },
             }
         }
     },
-    TmUn(_, e) -> classifyTermMemEffect(mctx, effMapOpt, e),
+    TmUn(_, e) -> classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, e),
     TmBin(op, l, r) -> match (op, schemeBody(l.tscm)) {
-        (OpDiv, _) -> 2,
-        (OpRem, _) -> 2,
+        (OpDiv, lTy) -> {
+            let isFloat = match lTy { TyCon("Float") -> true, TyCon("Float32") -> true, _ -> false };
+            let isInt32 = match lTy { TyCon("Int32") -> true, _ -> false };
+            let (hasConst, divisor) = extractConstDivisor(r);
+            if (!llvmMemEffectDivIsTotal(isFloat, isInt32, hasConst, divisor)) 2
+            else {
+                let le = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, l);
+                if (!llvmMemEffectIsPure(le)) 2
+                else llvmMemEffectJoin(le, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, r))
+            }
+        },
+        (OpRem, lTy) -> {
+            let isInt32 = match lTy { TyCon("Int32") -> true, _ -> false };
+            let (hasConst, divisor) = extractConstDivisor(r);
+            if (!llvmMemEffectDivIsTotal(false, isInt32, hasConst, divisor)) 2
+            else {
+                let le = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, l);
+                if (!llvmMemEffectIsPure(le)) 2
+                else llvmMemEffectJoin(le, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, r))
+            }
+        },
         (OpAdd, TyCon("String")) -> match flattenStrConcatParts(mctx, l, r) {
             Nil -> 0,
             Cons(ConcatLit(_), Nil) -> 0,
-            Cons(ConcatExpr(e), Nil) -> classifyTermMemEffect(mctx, effMapOpt, e),
+            Cons(ConcatExpr(e), Nil) -> classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, e),
             _ -> 2,
         },
         _ -> {
-            let le = classifyTermMemEffect(mctx, effMapOpt, l);
-            if (le >= 2) 2
+            let le = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, l);
+            if (!llvmMemEffectIsPure(le)) 2
             else {
-                let re = classifyTermMemEffect(mctx, effMapOpt, r);
-                if (re >= 2) 2
+                let re = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, r);
+                if (!llvmMemEffectIsPure(re)) 2
                 else match schemeBody(l.tscm) {
                     TyCon("String") -> match op {
-                        OpEq if (mctx.mcUseDirectMemcmp) -> maxEffect(1, maxEffect(le, re)),
-                        OpNe if (mctx.mcUseDirectMemcmp) -> maxEffect(1, maxEffect(le, re)),
+                        OpEq if (mctx.mcUseDirectMemcmp) -> llvmMemEffectJoin(1, llvmMemEffectJoin(le, re)),
+                        OpNe if (mctx.mcUseDirectMemcmp) -> llvmMemEffectJoin(1, llvmMemEffectJoin(le, re)),
                         _ -> 2,
                     },
-                    _ -> maxEffect(le, re),
+                    _ -> llvmMemEffectJoin(le, re),
                 }
             }
         },
     },
-    TmTuple(es) -> classifyListMemEffect(mctx, effMapOpt, es, 0),
-    TmBlock(es) -> classifyListMemEffect(mctx, effMapOpt, es, 0),
-    TmLet(_, v, b) -> {
-        let ve = classifyTermMemEffect(mctx, effMapOpt, v);
-        if (ve >= 2) 2 else maxEffect(ve, classifyTermMemEffect(mctx, effMapOpt, b))
-    },
-    TmIf(c, t, e) -> {
-        let ce = classifyTermMemEffect(mctx, effMapOpt, c);
-        if (ce >= 2) 2
-        else {
-            let te = classifyTermMemEffect(mctx, effMapOpt, t);
-            if (te >= 2) 2 else maxEffect(maxEffect(ce, te), classifyTermMemEffect(mctx, effMapOpt, e))
+    TmTuple(es) -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, es, 0),
+    TmBlock(es) -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, es, 0),
+    TmLet(vd, v, b) -> {
+        let localCellInitOpt: Option TaggedTerm = match v.tnode {
+            TmApplyDir(cvd, Cons(initTm, Nil))
+                if (!isShadowedBuiltinCall(mctx, cvd.vname)
+                    && (cvd.vname == "cellNew" || cvd.vname == "$gs$cellNew" || cvd.vname == "$gs$localCellNew")) -> {
+                let isStackOrLocal = cvd.vname == "$gs$localCellNew" || isStackAlloc(mctx.mcEscape, fnName, vd.vname);
+                let elemTy = schemeBody(initTm.tscm);
+                let isScalarNoscan = isNoscanElemType(mctx.mcLayout, elemTy);
+                let elemHasRc = rcClassifyTy(mctx, elemTy) != RtkNone;
+                if (llvmLocalStackCellIsPrivate(isStackOrLocal, isScalarNoscan, elemHasRc)) Some(initTm)
+                else None
+            },
+            _ -> None,
+        };
+        match localCellInitOpt {
+            Some(initTm) -> {
+                let ve = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, initTm);
+                if (!llvmMemEffectIsPure(ve)) 2
+                else {
+                    let localCells = match localCellsOpt { Some(m) -> m, None -> mapNew() };
+                    let prev = mapGet(localCells, vd.vname);
+                    mapInsert(localCells, vd.vname, true);
+                    let be = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, Some(localCells), b);
+                    match prev { Some(pv) -> mapInsert(localCells, vd.vname, pv), None -> { let _ = mapRemove(localCells, vd.vname); () } };
+                    llvmMemEffectJoin(ve, be)
+                }
+            },
+            None -> {
+                let ve = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, v);
+                if (!llvmMemEffectIsPure(ve)) 2
+                else match localCellsOpt {
+                    Some(localCells) -> {
+                        let prev = mapGet(localCells, vd.vname);
+                        if (match prev { Some(_) -> true, None -> false }) { let _ = mapRemove(localCells, vd.vname); () };
+                        let be = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, b);
+                        match prev { Some(pv) -> mapInsert(localCells, vd.vname, pv), None -> () };
+                        llvmMemEffectJoin(ve, be)
+                    },
+                    None -> llvmMemEffectJoin(ve, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, None, b)),
+                }
+            },
         }
     },
-    TmWhile(_, _) -> 2,
-    TmJoin(js, body) ->
-        if (js.jsIsRec) 2
-        else maxEffect(classifyTermMemEffect(mctx, effMapOpt, js.jsBody), classifyTermMemEffect(mctx, effMapOpt, body)),
-    TmJump(_, args) -> classifyListMemEffect(mctx, effMapOpt, args, 0),
+    TmIf(c, t, e) -> {
+        let ce = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, c);
+        if (!llvmMemEffectIsPure(ce)) 2
+        else {
+            let te = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, t);
+            if (!llvmMemEffectIsPure(te)) 2
+            else llvmMemEffectJoin(llvmMemEffectJoin(ce, te), classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, e))
+        }
+    },
+    TmWhile(c, b) -> {
+        let ce = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, c);
+        if (!llvmMemEffectIsPure(ce)) 2
+        else {
+            let be = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, b);
+            llvmMemEffectMarkMayLoop(llvmMemEffectJoin(ce, be))
+        }
+    },
+    TmJoin(js, body) -> {
+        let jbe = match localCellsOpt {
+            Some(localCells) -> {
+                let savedRev: Cell (List (String, Option Bool)) = cell Nil;
+                forEach(js.jsParams, (jp: VarDecl) -> {
+                    let prev = mapGet(localCells, jp.vname);
+                    if (match prev { Some(_) -> true, None -> false }) {
+                        savedRev <- Cons((jp.vname, prev), @savedRev);
+                        let _ = mapRemove(localCells, jp.vname);
+                        ()
+                    }
+                });
+                let r = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, js.jsBody);
+                forEach(@savedRev, ((nm, prevOpt)) -> match prevOpt { Some(pv) -> mapInsert(localCells, nm, pv), None -> () });
+                r
+            },
+            None -> classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, None, js.jsBody),
+        };
+        if (!llvmMemEffectIsPure(jbe)) 2
+        else {
+            let be = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, body);
+            let joined = llvmMemEffectJoin(jbe, be);
+            if (js.jsIsRec) llvmMemEffectMarkMayLoop(joined) else joined
+        }
+    },
+    TmJump(_, args) -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, 0),
     TmMakeCls(_, _, _) -> 2,
     TmApplyCls(_, _) -> 2,
     TmRcDup(_, _) -> 2,
@@ -4356,15 +4467,33 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
     TmMakeData(_, _, es, _, _) -> match es {
         Nil -> 0,
         _ -> match unboxedAdtSpec(mctx.mcLayout, schemeBody(tm.tscm)) {
-            Some(_) -> classifyListMemEffect(mctx, effMapOpt, es, 0),
+            Some(_) -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, es, 0),
             None -> 2,
         },
     },
     TmApplyDir(vd, args) -> {
         let isShadowed = isShadowedBuiltinCall(mctx, vd.vname);
-        if (!isShadowed && (vd.vname == "__sdr_invariant" || vd.vname == "$gs$foreignPtrTouch")) 0
-        else if (!isShadowed && isPureNoMemIntrinsic(vd.vname)) classifyListMemEffect(mctx, effMapOpt, args, 0)
-        else if (!isShadowed && isPureReadOnlyIntrinsic(vd.vname)) classifyListMemEffect(mctx, effMapOpt, args, 1)
+        if (!isShadowed && vd.vname == "__sdr_invariant") 0
+        else if (!isShadowed && vd.vname == "$gs$foreignPtrTouch") classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, 0)
+        else if (!isShadowed && (vd.vname == "cellGet" || vd.vname == "$gs$cellGet")) {
+            match args {
+                Cons(a0, Nil) -> match a0.tnode {
+                    TmVar(cn) if (localCellsHas(localCellsOpt, cn)) -> 0,
+                    _ -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, 1),
+                },
+                _ -> 2,
+            }
+        } else if (!isShadowed && (vd.vname == "cellSet" || vd.vname == "$gs$cellSet")) {
+            match args {
+                Cons(a0, Cons(valTm, Nil)) -> match a0.tnode {
+                    TmVar(cn) if (localCellsHas(localCellsOpt, cn)) ->
+                        classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, valTm),
+                    _ -> 2,
+                },
+                _ -> 2,
+            }
+        } else if (!isShadowed && isPureNoMemIntrinsic(vd.vname)) classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, 0)
+        else if (!isShadowed && isPureReadOnlyIntrinsic(vd.vname)) classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, 1)
         else if (mapContains(mctx.mcExterns, vd.vname)) 2
         else match effMapOpt {
             Some(effMap) ->
@@ -4373,7 +4502,7 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
                     && !isBuiltinHashStringFastCall(mctx, vd.vname, args, schemeBody(tm.tscm))
                     && mapContains(mctx.mcFns, vd.vname))
                     match mapGet(effMap, vd.vname) {
-                        Some(ce) if (ce < 2) -> classifyListMemEffect(mctx, effMapOpt, args, ce),
+                        Some(ce) if (llvmMemEffectIsPure(ce)) -> classifyListMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, args, ce),
                         _ -> 2,
                     }
                 else 2,
@@ -4381,8 +4510,8 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
         }
     },
     TmMatch(scrut, arms) -> {
-        let se = classifyTermMemEffect(mctx, effMapOpt, scrut);
-        if (se >= 2) 2
+        let se = classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, scrut);
+        if (!llvmMemEffectIsPure(se)) 2
         else {
             let scrutTy = schemeBody(scrut.tscm);
             let exhaustiveSwitch =
@@ -4411,10 +4540,28 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
                     },
                 };
                 let readsHeap = switchLoadsBoxedTag || any(arms, (a: CoreArm) -> patReadsMemoryForTy(mctx, scrutTy, a.caPat));
-                let eff = cell (if (readsHeap) maxEffect(1, se) else se);
-                forEach(arms, (arm: CoreArm) -> if (@eff < 2) {
-                    forEach(arm.caGuard, g -> eff <- maxEffect(@eff, classifyTermMemEffect(mctx, effMapOpt, g)));
-                    if (@eff < 2) eff <- maxEffect(@eff, classifyTermMemEffect(mctx, effMapOpt, arm.caBody))
+                let eff = cell (if (readsHeap) llvmMemEffectJoin(1, se) else se);
+                forEach(arms, (arm: CoreArm) -> if (llvmMemEffectIsPure(@eff)) {
+                    match localCellsOpt {
+                        Some(localCells) -> {
+                            let savedRev: Cell (List (String, Option Bool)) = cell Nil;
+                            forEach(patBoundNames(arm.caPat, Nil), pv -> {
+                                let prev = mapGet(localCells, pv);
+                                if (match prev { Some(_) -> true, None -> false }) {
+                                    savedRev <- Cons((pv, prev), @savedRev);
+                                    let _ = mapRemove(localCells, pv);
+                                    ()
+                                }
+                            });
+                            forEach(arm.caGuard, g -> eff <- llvmMemEffectJoin(@eff, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, g)));
+                            if (llvmMemEffectIsPure(@eff)) eff <- llvmMemEffectJoin(@eff, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, arm.caBody));
+                            forEach(@savedRev, ((nm, prevOpt)) -> match prevOpt { Some(pv) -> mapInsert(localCells, nm, pv), None -> () })
+                        },
+                        None -> {
+                            forEach(arm.caGuard, g -> eff <- llvmMemEffectJoin(@eff, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, None, g)));
+                            if (llvmMemEffectIsPure(@eff)) eff <- llvmMemEffectJoin(@eff, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, None, arm.caBody))
+                        },
+                    }
                 });
                 @eff
             }
@@ -4422,25 +4569,39 @@ def classifyTermMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), 
     },
 }
 
-def classifyListMemEffect(mctx: ModEmitCtx, effMapOpt: Option (Map String Int), es: List TaggedTerm, initEff: Int): Int = {
+def classifyListMemEffectWithCells(
+    mctx: ModEmitCtx,
+    fnName: String,
+    effMapOpt: Option (Map String Int),
+    localCellsOpt: Option (Map String Bool),
+    es: List TaggedTerm,
+    initEff: Int
+): Int = {
     let eff = cell initEff;
-    forEach(es, e -> if (@eff < 2) eff <- maxEffect(@eff, classifyTermMemEffect(mctx, effMapOpt, e)));
+    forEach(es, e -> if (llvmMemEffectIsPure(@eff)) eff <- llvmMemEffectJoin(@eff, classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, localCellsOpt, e)));
     @eff
 }
 
-def fnCannotHaveMemAttrs(mctx: ModEmitCtx, fd: FunDef): Bool =
-    mctx.mcDebug
-    || fnHasStackAlloc(mctx.mcEscape, fd.fnName)
-    || mapContains(mctx.mcEscape.escFnScopedAllocs, fd.fnName)
-    || mapContains(mctx.mcEscape.escContainerPlans, fd.fnName)
-    || mapContains(mctx.mcEscape.escRegionScopes, fd.fnName)
-    || mapContains(mctx.mcEscape.escRegionCallees, fd.fnName)
+def classifyTermMemEffect(mctx: ModEmitCtx, fnName: String, effMapOpt: Option (Map String Int), tm: TaggedTerm): Int =
+    classifyTermMemEffectWithCells(mctx, fnName, effMapOpt, None, tm)
+
+def fnCanHaveMemAttrs(mctx: ModEmitCtx, fd: FunDef, isExported: Bool): Bool =
+    llvmMemEffectCanEmitFnAttrs(
+        mctx.mcDebug,
+        mctx.mcIsLayoutOnly,
+        isExported,
+        fd.fnName == "main",
+        mapContains(mctx.mcEscape.escFnScopedAllocs, fd.fnName),
+        mapContains(mctx.mcEscape.escContainerPlans, fd.fnName),
+        mapContains(mctx.mcEscape.escRegionScopes, fd.fnName),
+        mapContains(mctx.mcEscape.escRegionCallees, fd.fnName)
+    )
 
 def leafFnMemEffect(mctx: ModEmitCtx, fd: FunDef): Int =
-    if (fnCannotHaveMemAttrs(mctx, fd) || termHasCall(fd.fnBody)) 2
+    if (!fnCanHaveMemAttrs(mctx, fd, isExportedSidraFn(mctx, fd.fnName)) || termHasCall(fd.fnBody)) 2
     else {
         let baseEff = match fd.fnFvs { Nil -> 0, Cons(_, _) -> 1 };
-        maxEffect(baseEff, classifyTermMemEffect(mctx, None, fd.fnBody))
+        llvmMemEffectJoin(baseEff, classifyTermMemEffect(mctx, fd.fnName, None, fd.fnBody))
     }
 
 def termHasCall(tm: TaggedTerm): Bool = match tm.tnode {
@@ -5071,10 +5232,10 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map 
                     mapInsert(effMap, uName, 2)
                 });
                 // Pure cyclic SCCs emit zero RC/side-effect instructions and can carry
-                // `memory(none|read) nosync nofree` (without `willreturn`).
-                // Ranks 3/4 encode cyclic memory(none)/memory(read); `classifyTermMemEffect` treats
-                // ranks >= 2 as impure so acyclic callers never inherit `willreturn`.
-                if (isFreestandingMode() && !mctx.mcIsLayoutOnly) {
+                // `memory(none|read) nosync nofree` (strictly WITHOUT `willreturn`).
+                // Ranks 3/4 encode cyclic memory(none)/memory(read); callers propagate them
+                // via verified `llvmMemEffectJoin` so no caller can inherit `willreturn`.
+                if (!mctx.mcIsLayoutOnly) {
                     let sccFnsRev: Cell (List (String, FunDef, Int)) = cell Nil;
                     forEach(sccNodes, u -> {
                         let uName = vecGetOr(fnNamesVec, u, "");
@@ -5082,8 +5243,8 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map 
                             Some(fd) -> {
                                 let isExp = isExportedSidraFn(mctx, uName);
                                 let initEff =
-                                    if (uName == "main" || isExp || fnCannotHaveMemAttrs(mctx, fd)) 2
-                                    else match fd.fnFvs { Nil -> 0, Cons(_, _) -> 1 };
+                                    if (!fnCanHaveMemAttrs(mctx, fd, isExp)) 2
+                                    else llvmMemEffectMarkMayLoop(match fd.fnFvs { Nil -> 0, Cons(_, _) -> 1 });
                                 mapInsert(effMap, uName, initEff);
                                 sccFnsRev <- Cons((uName, fd, initEff), @sccFnsRev)
                             },
@@ -5096,20 +5257,15 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map 
                         changed <- false;
                         forEach(sccFns, ((uName, fd, baseEff)) -> {
                             let curEff = match mapGet(effMap, uName) { Some(v) -> v, None -> 2 };
-                            if (curEff < 2) {
-                                let nextEff = maxEffect(baseEff, classifyTermMemEffect(mctx, Some(effMap), fd.fnBody));
-                                if (nextEff > curEff) {
+                            if (llvmMemEffectIsPure(curEff)) {
+                                let nextEff = llvmMemEffectJoin(curEff, llvmMemEffectJoin(baseEff, classifyTermMemEffect(mctx, uName, Some(effMap), fd.fnBody)));
+                                if (nextEff != curEff) {
                                     mapInsert(effMap, uName, nextEff);
                                     changed <- true
                                 }
                             }
                         })
-                    };
-                    forEach(sccFns, ((uName, _, _)) -> {
-                        let eff = match mapGet(effMap, uName) { Some(v) -> v, None -> 2 };
-                        let finalRank = if (eff == 0) 3 else if (eff == 1) 4 else 2;
-                        mapInsert(effMap, uName, finalRank)
-                    })
+                    }
                 }
             } else match sccNodes {
                 Cons(u, Nil) -> {
@@ -5118,10 +5274,10 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map 
                         Some(fd) -> {
                             let isExported = isExportedSidraFn(mctx, uName);
                             let eff =
-                                if (uName == "main" || isExported || mctx.mcIsLayoutOnly || fnCannotHaveMemAttrs(mctx, fd)) 2
+                                if (!fnCanHaveMemAttrs(mctx, fd, isExported)) 2
                                 else {
                                     let baseEff = match fd.fnFvs { Nil -> 0, Cons(_, _) -> 1 };
-                                    maxEffect(baseEff, classifyTermMemEffect(mctx, Some(effMap), fd.fnBody))
+                                    llvmMemEffectJoin(baseEff, classifyTermMemEffect(mctx, uName, Some(effMap), fd.fnBody))
                                 };
                             mapInsert(effMap, uName, eff)
                         },
@@ -5401,9 +5557,11 @@ def emitTrmcCtorStep(
             };
             eachListIndexed(step.tcsFieldTys, (i: Int, fgt: Type) -> {
                 let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadBasePtr, i);
-                if (i == step.tcsHoleIdx) emitStoreMeta(fctx, "ptr", "null", fPtr, tbaaAdtField(mctx, false))
-                else if (isNoscanElemType(mctx.mcLayout, fgt)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, true))
-                else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, false))
+                let isHole = i == step.tcsHoleIdx;
+                let fScalar = isNoscanElemType(mctx.mcLayout, fgt);
+                if (isHole) emitStoreMeta(fctx, "ptr", "null", fPtr, tbaaAdtField(mctx, false))
+                else if (adtFieldAllowsInvariantGroup(false, false)) emitInvariantStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, fScalar))
+                else emitStoreMeta(fctx, getValLlvmType(mctx.mcLayout, fgt), arrayGet(fieldVals, i), fPtr, tbaaAdtField(mctx, fScalar))
             });
             p
         },
@@ -5608,7 +5766,7 @@ def emitTopLevelFunctionCore(
                 let elemTy = getValLlvmType(mctx.mcLayout, vdTy);
                 let fPtr = emitStructFieldPtr(fctx, fvStructTy, "%fvs", i);
                 let fvVal =
-                    if (isNoscanElemType(mctx.mcLayout, vdTy)) emitInvariantLoadMeta(fctx, elemTy, fPtr, tbaaClsField(mctx), "")
+                    if (adtFieldAllowsInvariantGroup(false, false)) emitInvariantLoadMeta(fctx, elemTy, fPtr, tbaaClsField(mctx), "")
                     else emitLoadMeta(fctx, elemTy, fPtr, tbaaClsField(mctx), "");
                 let slot =
                     if (mctx.mcDebug) {
@@ -5781,7 +5939,7 @@ def emitTopLevelFunctionCore(
                     };
                     let paramAttrSets = listRev(@paramAttrSetsRev);
                     let retAttrSet = sidraRetAttrSetWithNoAlias(mctx, retSidraTy, retNoAlias);
-                    let leafMemRank = if (fnMemEff == 0) 0 else if (fnMemEff == 1) 1 else 2;
+                    let leafMemRank = fnMemEff;
                     let kindKey = privLinkage + ccPrefix + retLlvm + "(" + strJoin(paramLlvmTys, ",") + ")" + (if (useFast) "" else ",fvs") + x64SimdAttr;
                     Some(EmittedFn {
                         efSym: fnSym,
@@ -6840,11 +6998,9 @@ def formatDedupParams(tys: List String, regs: List String, attrs: List PtrAttrSe
 }
 
 def formatDedupLeafMemAttr(rank: Int): String =
-    if (rank == 0) " willreturn memory(none) nosync nofree"
-    else if (rank == 1) " willreturn memory(read) nosync nofree"
-    else if (rank == 3) " memory(none) nosync nofree"
-    else if (rank == 4) " memory(read) nosync nofree"
-    else ""
+    if (rank < 0 || rank > 4 || !llvmMemEffectIsPure(rank)) ""
+    else (if (llvmMemEffectWillReturn(rank)) " willreturn" else "")
+        + (if (llvmMemEffectReadsMem(rank)) " memory(read) nosync nofree" else " memory(none) nosync nofree")
 
 def isLlvmBareGlobalByte(b: Int): Bool =
     (b >= 65 && b <= 90)
@@ -7094,7 +7250,7 @@ def dedupAndEmitSingleCgu(
             arraySet(mergedRetAttrs, rep, meetPtrAttrSet(arrayGet(mergedRetAttrs, rep), loserEf.efRetAttrs));
             arraySet(mergedParamAttrs, rep, meetPtrAttrSetList(arrayGet(mergedParamAttrs, rep), loserEf.efParamAttrs));
             let curRank = arrayGet(mergedLeafMemRanks, rep);
-            if (loserEf.efLeafMemRank > curRank) arraySet(mergedLeafMemRanks, rep, loserEf.efLeafMemRank)
+            arraySet(mergedLeafMemRanks, rep, llvmMemEffectJoin(curRank, loserEf.efLeafMemRank))
         };
         ai <- dIdx + 1
     };
