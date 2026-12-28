@@ -1328,7 +1328,8 @@ def _submit_d1_tasks(
             "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
             "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcDropDescChildPolicy",
             "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
-        ], 12),
+            "rcDescEntryCanReuse",
+        ], 13),
     ]:
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
@@ -2598,10 +2599,34 @@ def _submit_d1_rc_w1_w3(
                 "rcDescCanUseFlatSharedName",
             ),
             (
+                "p4_flat_shared_allows_17_offsets",
+                "= nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096",
+                "= nOffsets >= 1 && nOffsets <= 17 && maxOff >= 0 && maxOff <= 4096",
+                "rcDescCanUseFlatSharedName",
+            ),
+            (
+                "p4_flat_shared_allows_4097_off",
+                "= nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4096",
+                "= nOffsets >= 1 && nOffsets <= 16 && maxOff >= 0 && maxOff <= 4097",
+                "rcDescCanUseFlatSharedName",
+            ),
+            (
                 "p4_flat_walk_budget_no_decrement",
                 "= if (remBudget > 0) (true, remBudget - 1) else (false, 0)",
                 "= if (remBudget > 0) (true, remBudget) else (false, 0)",
                 "rcFlatWalkStepBudget",
+            ),
+            (
+                "p4_desc_entry_reuse_ignores_bytes",
+                "= if (existingDropSym == candDropSym && existingVisitSym == candVisitSym && existingBytes == candBytes) RderReuseExisting",
+                "= if (existingDropSym == candDropSym && existingVisitSym == candVisitSym) RderReuseExisting",
+                "rcDescEntryCanReuse",
+            ),
+            (
+                "p4_desc_entry_reuse_ignores_visit",
+                "= if (existingDropSym == candDropSym && existingVisitSym == candVisitSym && existingBytes == candBytes) RderReuseExisting",
+                "= if (existingDropSym == candDropSym && existingBytes == candBytes) RderReuseExisting",
+                "rcDescEntryCanReuse",
             ),
         ]
 

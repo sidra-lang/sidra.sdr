@@ -24,7 +24,7 @@ use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strJoin}
 use fast_hash.fastHash128Hex
 use builtins.{isFreestandingMode}
-use ast.{Type, TyVoid, TyVar, TyFresh, TyTuple, TyComp, TyCon, typesEqual}
+use ast.{Type, TyVoid, TyVar, TyFresh, TyArr, TyTuple, TyComp, TyCon, typesEqual}
 use infer.{AdtInfo, VariantInfo, buildPairMap}
 use core.ir.{extractTypeArgs}
 use core.layout.{
@@ -61,6 +61,7 @@ use codegen.shared.{eachListIndexed, eachZippedIndexed, tyConName, substTypeList
 use codegen.rc_layout.{
     rcNumSmallClasses, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
     rcCodegenPackHeader, rcCodegenPackMeta32, rcCodegenPayloadClass, RcDescEntry,
+    RcDescEntryReuseDecision, RderReuseExisting, RderAllocateNew, rcDescEntryCanReuse,
     RcCallInlinePolicy, RcCallInline, RcCallOutline,
     ReuseFieldStoreSite, RfsMissOnly, RfsMergedTail,
     rcDefaultLoopInlineBudget, rcStructFieldByteOffset, rcStructNextCursor,
@@ -1260,7 +1261,7 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                     let effMode = rcResolveFieldMode(isOuterUpperBound, mode, rcModeForTy(mctx, ty));
                     if (effMode != RcNone) {
                         let (sigKey, hasTv, trunc) = rcTypeCacheKeyIn(mctx.mcLayout.clcEnv, mctx.mcAdtReg, ty);
-                        let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, false, @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
+                        let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, rcTypeMayCycle(mctx, ty), @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
                         let inlineLoop = match pol { RcCallInline -> true, RcCallOutline -> false };
                         if (inlineLoop || !rcCanReuseSemanticKey(hasTv, trunc)) {
                             if (inlineLoop) fctx.fcLoopRcInlines <- nextUsed;
@@ -1274,7 +1275,7 @@ def emitRcOpValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type, op: 
                     let effMode = rcResolveFieldMode(isOuterUpperBound, mode, rcModeForTy(mctx, ty));
                     if (effMode != RcNone) {
                         let (sigKey, hasTv, trunc) = rcTypeCacheKeyIn(mctx.mcLayout.clcEnv, mctx.mcAdtReg, ty);
-                        let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, false, @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
+                        let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, rcTypeMayCycle(mctx, ty), @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
                         let inlineLoop = match pol { RcCallInline -> true, RcCallOutline -> false };
                         if (inlineLoop || !rcCanReuseSemanticKey(hasTv, trunc)) {
                             if (inlineLoop) fctx.fcLoopRcInlines <- nextUsed;
@@ -1419,7 +1420,21 @@ def registerRcDescEx(
             };
 
             let pairKey = dropSym + "\n" + visitSym;
-            match mapGet(mctx.mcRcDescPairMap, pairKey) {
+            let existingCands = mapGet(mctx.mcRcDescPairMap, pairKey) ?? Nil;
+            let reusedIdx: Cell (Option Int) = cell None;
+            forEach(existingCands, (cand: RcDescEntry) ->
+                match @reusedIdx {
+                    Some(_) -> (),
+                    None ->
+                        if (cand.rdeBytes >= 0 && fixedBytes >= 0) {
+                            match rcDescEntryCanReuse(cand.rdeDropFn, dropSym, cand.rdeVisitFn, visitSym, cand.rdeBytes, fixedBytes) {
+                                RderReuseExisting -> reusedIdx <- Some(cand.rdeIndex),
+                                RderAllocateNew -> (),
+                            }
+                        },
+                }
+            );
+            match @reusedIdx {
                 Some(existingIdx) -> {
                     mapInsert(mctx.mcRcDescMap, key, existingIdx);
                     descIdxToRef(mctx, existingIdx)
@@ -1427,7 +1442,6 @@ def registerRcDescEx(
                 None -> {
                     let idx = listLen(@mctx.mcRcDescs);
                     mapInsert(mctx.mcRcDescMap, key, idx);
-                    mapInsert(mctx.mcRcDescPairMap, pairKey, idx);
                     let entry = RcDescEntry {
                         rdeIndex: idx,
                         rdeStaticId: rcDescFirstUser() + idx,
@@ -1435,6 +1449,7 @@ def registerRcDescEx(
                         rdeVisitFn: visitSym,
                         rdeBytes: fixedBytes,
                     };
+                    mapInsert(mctx.mcRcDescPairMap, pairKey, Cons(entry, existingCands));
                     mctx.mcRcDescs <- Cons(entry, @mctx.mcRcDescs);
                     descIdxToRef(mctx, idx)
                 },
@@ -1528,11 +1543,8 @@ def tryFlatPtrTypeOffsets(
                 if (rcTypeMayCycle(mctx, ty)) anyMayCycle <- true;
                 true
             },
-            RtkAggregate -> match ty {
-                TyVar(_) -> false,
-                TyFresh(_) -> false,
-                TyTuple(es) -> tryFlatPtrFieldsWalk(mctx, es, None, baseOff, offsRev, allSt, anyMayCycle, remBudget),
-                _ -> match unboxedAdtSpec(lc, ty) {
+            RtkAggregate -> {
+                let walkUnboxedAdt = () -> match unboxedAdtSpec(lc, ty) {
                     None -> false,
                     Some(spec) -> match spec.uaKind {
                         UaZst -> true,
@@ -1568,7 +1580,16 @@ def tryFlatPtrTypeOffsets(
                         UaTaggedFlat -> false,
                         UaTaggedOverlap -> false,
                     },
-                },
+                };
+                match ty {
+                    TyVoid -> true,
+                    TyVar(_) -> false,
+                    TyFresh(_) -> false,
+                    TyArr(_, _, _, _) -> false,
+                    TyTuple(es) -> tryFlatPtrFieldsWalk(mctx, es, None, baseOff, offsRev, allSt, anyMayCycle, remBudget),
+                    TyCon(_) -> walkUnboxedAdt(),
+                    TyComp(_, _) -> walkUnboxedAdt(),
+                }
             },
         }
     }
@@ -1630,14 +1651,112 @@ def tryFlatPtrFieldOffsets(
     else None
 }
 
-def countRcFieldsInTypes(mctx: ModEmitCtx, fieldTys: List Type): Int = {
-    let cnt = cell 0;
-    forEach(fieldTys, ft ->
-        if (rcClassifyTy(mctx, ft) != RtkNone) {
-            cnt <- @cnt + 1
+// Recursively counts actual child-drop operations emitted for `ty0`, saturating at `5`
+// (above the `1..4` inline threshold in `rcDropDescChildPolicy`). Unknown/unboxed-missing
+// shapes or exhausted linear step budget conservatively saturate to `5` (outline).
+def countRcChildDropOpsInType(mctx: ModEmitCtx, ty0: Type, remBudget: Cell Int): Int = {
+    let (okStep, nextRem) = rcFlatWalkStepBudget(@remBudget);
+    remBudget <- nextRem;
+    if (!okStep) 5
+    else {
+        let lc = mctx.mcLayout;
+        let ty = semanticUnwrapTransparentIn(lc.clcEnv, mctx.mcAdtReg, ty0);
+        match rcClassifyTy(mctx, ty) {
+            RtkNone -> 0,
+            RtkHeapPtr(_, _) -> 1,
+            RtkAggregate -> {
+                let countUnboxedAdt = () -> match unboxedAdtSpec(lc, ty) {
+                    None -> 5,
+                    Some(spec) -> match spec.uaKind {
+                        UaZst -> 0,
+                        UaEnum -> 0,
+                        UaNullNiche -> if (isNoscanElemType(lc, ty)) 0 else 1,
+                        UaTransparent -> {
+                            let innerOpt =
+                                if (typeHasArrOrVar(ty)) match semanticUnboxedStructFieldsIn(mctx.mcAdtReg, ty) {
+                                    Some(Cons(inner, Nil)) -> Some(inner),
+                                    _ -> None,
+                                } else match spec.uaFlatFields {
+                                    Cons(inner, Nil) -> Some(inner),
+                                    _ -> None,
+                                };
+                            match innerOpt {
+                                Some(inner) -> countRcChildDropOpsInType(mctx, inner, remBudget),
+                                None -> 5,
+                            }
+                        },
+                        UaStruct -> {
+                            let fts =
+                                if (typeHasArrOrVar(ty)) semanticUnboxedStructFieldsIn(mctx.mcAdtReg, ty) ?? spec.uaFlatFields
+                                else spec.uaFlatFields;
+                            countRcChildDropOpsInList(mctx, fts, None, remBudget)
+                        },
+                        UaTaggedFlat -> {
+                            let acc = cell 0;
+                            forEach(spec.uaVariants, (uv: UnboxedVariantSlice) ->
+                                if (@acc < 5) {
+                                    let vfts =
+                                        if (typeHasArrOrVar(ty)) semanticUnboxedVariantFieldsIn(mctx.mcAdtReg, ty, uv.uvTag) ?? uv.uvFieldTys
+                                        else uv.uvFieldTys;
+                                    let n = @acc + countRcChildDropOpsInList(mctx, vfts, None, remBudget);
+                                    acc <- if (n > 5) 5 else n
+                                }
+                            );
+                            @acc
+                        },
+                        UaTaggedOverlap -> {
+                            let acc = cell 0;
+                            forEach(spec.uaVariants, (uv: UnboxedVariantSlice) ->
+                                if (@acc < 5) {
+                                    let vfts =
+                                        if (typeHasArrOrVar(ty)) semanticUnboxedVariantFieldsIn(mctx.mcAdtReg, ty, uv.uvTag) ?? uv.uvFieldTys
+                                        else uv.uvFieldTys;
+                                    let n = @acc + countRcChildDropOpsInList(mctx, vfts, None, remBudget);
+                                    acc <- if (n > 5) 5 else n
+                                }
+                            );
+                            @acc
+                        },
+                    },
+                };
+                match ty {
+                    TyVoid -> 0,
+                    TyVar(_) -> 5,
+                    TyFresh(_) -> 5,
+                    TyArr(_, _, _, _) -> 1,
+                    TyTuple(es) -> countRcChildDropOpsInList(mctx, es, None, remBudget),
+                    TyCon(_) -> countUnboxedAdt(),
+                    TyComp(_, _) -> countUnboxedAdt(),
+                }
+            },
         }
-    );
-    @cnt
+    }
+}
+
+def countRcChildDropOpsInList(
+    mctx: ModEmitCtx,
+    fieldTys: List Type,
+    skipFlagsOpt: Option (List Bool),
+    remBudget: Cell Int
+): Int = {
+    let acc = cell 0;
+    let curSkip = cell skipFlagsOpt;
+    forEach(fieldTys, ft -> {
+        let skip = match @curSkip {
+            Some(Cons(sf, rs)) -> { curSkip <- Some(rs); sf },
+            _ -> false,
+        };
+        if (!skip && @acc < 5) {
+            let n = @acc + countRcChildDropOpsInType(mctx, ft, remBudget);
+            acc <- if (n > 5) 5 else n
+        }
+    });
+    @acc
+}
+
+def countRcFieldsInTypes(mctx: ModEmitCtx, fieldTys: List Type): Int = {
+    let remBudget = cell 128;
+    countRcChildDropOpsInList(mctx, fieldTys, None, remBudget)
 }
 
 def emitRcOpOnPayloadStruct(
@@ -1823,12 +1942,15 @@ pub def ensureRcDescForAdt(mctx: ModEmitCtx, adtTy: Type, adtName: String, targs
                         None -> match mapGet(mctx.mcAdtReg, adtName) {
                             Some(ainfo) -> {
                                 let sub = buildPairMap(ainfo.typeParams, targs);
-                                forEach(ainfo.variants, (vi: VariantInfo) -> {
-                                    let effFts = effectiveAdtFieldTypes(lc, adtTy, substTypeList(vi.fieldTypes, sub));
-                                    totalRcFields <- @totalRcFields + countRcFieldsInTypes(mctx, effFts)
-                                })
+                                forEach(ainfo.variants, (vi: VariantInfo) ->
+                                    if (@totalRcFields < 5) {
+                                        let effFts = effectiveAdtFieldTypes(lc, adtTy, substTypeList(vi.fieldTypes, sub));
+                                        let n = @totalRcFields + countRcFieldsInTypes(mctx, effFts);
+                                        totalRcFields <- if (n > 5) 5 else n
+                                    }
+                                )
                             },
-                            None -> totalRcFields <- 8,
+                            None -> totalRcFields <- 5,
                         },
                     };
                     registerRcDesc(
@@ -1851,20 +1973,9 @@ pub def ensureRcDescForClosure(
     fvSelfFlags: List Bool,
     byteSz: Int
 ): RcDescRef = {
-    let rcCount = cell 0;
-    let curT = cell fvSidraTys;
-    let curS = cell fvSelfFlags;
-    while (match @curT { Nil -> false, _ -> true }) {
-        match @curT {
-            Cons(ft, rt) -> {
-                let isSelf = match @curS { Cons(sf, rs) -> { curS <- rs; sf }, Nil -> false };
-                if (!isSelf && rcClassifyTy(mctx, ft) != RtkNone) rcCount <- @rcCount + 1;
-                curT <- rt
-            },
-            Nil -> (),
-        }
-    };
-    if (@rcCount == 0) RcDescConst(rcDescNoscan())
+    let remBudget = cell 128;
+    let rcCount = countRcChildDropOpsInList(mctx, fvSidraTys, Some(fvSelfFlags), remBudget);
+    if (rcCount == 0) RcDescConst(rcDescNoscan())
     else {
         let lc = mctx.mcLayout;
         let (_, envAlign) = structSizeAndAlignFor(lc, fvSidraTys, mctx.mcPtrSize);
@@ -1873,7 +1984,7 @@ pub def ensureRcDescForClosure(
             Some((offs, allSt, anyMayCycle)) -> registerFlatPtrLayoutDesc(mctx, offs, allSt, anyMayCycle),
             None -> {
                 let keyBuf = bytesNew();
-                bytesPushStr(keyBuf, "clslay:" + intToStr(envBaseOff));
+                bytesPushStr(keyBuf, "clslay:" + intToStr(envBaseOff) + ":" + intToStr(byteSz));
                 let canReuseKey = cell true;
                 let kt = cell fvSidraTys;
                 let ks = cell fvSelfFlags;
@@ -1934,7 +2045,7 @@ pub def ensureRcDescForClosure(
                     mctx,
                     key,
                     byteSz,
-                    @rcCount,
+                    rcCount,
                     df -> emitClsOp(df, RvoDropChild("%ctx")),
                     vf -> emitClsOp(vf, RvoVisit("%cb", "%ctx"))
                 )
@@ -2063,7 +2174,7 @@ def emitRcAllocWithDescInit(mctx: ModEmitCtx, fctx: FnEmitCtx, initRc: Int, byte
         match getOrEmitRcTlsReg(mctx, fctx) {
             Some(tlsReg) -> {
                 let fastSym = ensureRcAllocFastHelper(mctx);
-                let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, false, @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
+                let (pol, nextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, mayCycle, @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
                 fctx.fcLoopRcInlines <- nextUsed;
                 let attr = match pol {
                     RcCallInline -> "",
@@ -2505,7 +2616,7 @@ pub def emitRcResetAdt(
                 newSym
             },
         };
-        let (rPol, rNextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, false, @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
+        let (rPol, rNextUsed) = rcLoopSiteStep(@fctx.fcLoopDepth, rcTypeMayCycle(mctx, scrutTy), @fctx.fcLoopRcInlines, rcDefaultLoopInlineBudget());
         fctx.fcLoopRcInlines <- rNextUsed;
         let resetAttr = match rPol {
             RcCallInline -> "",
