@@ -489,3 +489,93 @@ cat > "$TMP_DIR/trail_bs/bad.sdr" <<'EOF'
 def main(): Void = ()
 EOF
 expect_fail_case trail_bs "trailing backslash"
+
+# --- 10. Final boundary regressions: --dump-core isolation, trailing-space cwd, --steps 0, empty protocol ---
+mkdir -p "$TMP_DIR/dump_core_iso"
+printf 'MARKER' > "$TMP_DIR/dump_core_iso/out.sdrcore"
+cat > "$TMP_DIR/dump_core_iso/ok.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main --dump-core out.sdrcore
+// @expect-ir: define
+pub def idVal(x: Int): Int = x
+EOF
+"$ABS_CT" --dir "$TMP_DIR/dump_core_iso" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/dump_core_iso.out"
+if [ "$(cat "$TMP_DIR/dump_core_iso/out.sdrcore")" != "MARKER" ]; then
+    echo "FAIL [dump_core_isolation]: --dump-core overwrote file in test source directory" >&2
+    exit 1
+fi
+echo "PASS [dump_core_isolation]: --dump-core wrote into isolated temp dir and left source marker untouched"
+
+mkdir -p "$TMP_DIR/dump_core_escape"
+cat > "$TMP_DIR/dump_core_escape/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main --dump-core ../escape.sdrcore
+pub def idVal(x: Int): Int = x
+EOF
+expect_fail_case dump_core_escape "escapes the test temp directory"
+
+mkdir -p "$TMP_DIR/dump_core_abs"
+cat > "$TMP_DIR/dump_core_abs/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main --dump-core /tmp/abs_escape.sdrcore
+pub def idVal(x: Int): Int = x
+EOF
+expect_fail_case dump_core_abs "must be a relative path inside the test temp directory"
+
+mkdir -p "$TMP_DIR/space/cases" "$TMP_DIR/space /cases"
+cat > "$TMP_DIR/space/cases/ok.sdr" <<'EOF'
+// @mode: check
+def main(): Void = printLn("ok")
+EOF
+cat > "$TMP_DIR/space /cases/bad.sdr" <<'EOF'
+// @mode: check
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+if (cd "$TMP_DIR/space " && "$ABS_CT" --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_space.out" 2>&1); then
+    echo "FAIL [trailing_space_cwd]: stripped trailing space from cwd and ran sibling suite" >&2
+    cat "$TMP_DIR/trailing_space.out" >&2
+    exit 1
+fi
+grep -Fq "bad.sdr" "$TMP_DIR/trailing_space.out"
+echo "PASS [trailing_space_cwd]: preserved trailing space in cwd and selected the right suite"
+
+mkdir -p "$TMP_DIR/proto_zero_ok"
+cat > "$TMP_DIR/proto_zero_ok/ok.sdr" <<'EOF'
+// @mode: verify-ok
+// @flags: --protocol --steps 0 --timeout 10000
+data CState { val: Int }
+pub verified def protocolInit(): CState = CState { val: 0 }
+pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
+pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
+EOF
+"$ABS_CT" --dir "$TMP_DIR/proto_zero_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/proto_zero_ok.out"
+echo "PASS [proto_zero_ok]: non-inductive --protocol --steps 0 accepted"
+
+mkdir -p "$TMP_DIR/proto_ind_zero"
+cat > "$TMP_DIR/proto_ind_zero/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @flags: --protocol --induction --steps 0
+data CState { val: Int }
+pub verified def protocolInit(): CState = CState { val: 0 }
+pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
+pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
+EOF
+expect_fail_case proto_ind_zero "invalid combination"
+
+cat > "$TMP_DIR/fake_proto_empty.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"schema_version":2,"ok":true,"file":"%s","mode":"protocol","steps":3,"induction":false,"proved":0,"failed":0,"unknown":0,"obligations":[]}\n' "$last"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_proto_empty.sh"
+mkdir -p "$TMP_DIR/proto_empty"
+cat > "$TMP_DIR/proto_empty/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @flags: --protocol --steps 3
+data CState { val: Int }
+pub verified def protocolInit(): CState = CState { val: 0 }
+pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
+pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
+EOF
+expect_fail_case proto_empty "exactly one non-bounded obligation" "$TMP_DIR/fake_proto_empty.sh"

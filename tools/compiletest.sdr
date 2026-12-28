@@ -39,7 +39,9 @@ use compiletest.kernel.{
     FrCheckOkMismatch, FrCheckMissingErrors, FrVerifySchemaErr, FrVerifyOkFalse,
     FrVerifyOkUnexpected, FrVerifySpecMissing, FrUnexpectedSuccess,
     parseMode, modeName, classifyDirectiveKey, isDisallowedFlagName,
-    isAllowedDoubleQuoteEscape, directiveErrLabel,
+    isAllowedDoubleQuoteEscape,
+    FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
+    classifyFlagPathKind, directiveErrLabel,
     stepDirectiveLine, applyDirective, finishDirectiveParse,
     stepPathDepth, buildVerifyRequest, parseVerifyRespMode,
     parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
@@ -105,13 +107,23 @@ data CliConfig {
 // Unified OS Path & CWD Resolution
 // ============================================================================
 
+/// Strip only the single trailing `\n` (and optional preceding `\r`) appended
+/// by `/bin/pwd -P` or `realpath`, preserving any trailing spaces in path names.
+def stripCmdTrailingNewline(s: String): String = {
+    let n = strLen(s);
+    if (n > 0 && strByteAt(s, n - 1) == 10) {
+        if (n > 1 && strByteAt(s, n - 2) == 13) strSlice(s, 0, n - 2)
+        else strSlice(s, 0, n - 1)
+    } else s
+}
+
 /// Obtain the process's real OS working directory via `/bin/pwd -P`,
 /// never trusting the inherited `PWD` environment variable.
 def resolveStartCwd(): Result String String = {
     match run(command("/bin/pwd", ["-P"])) {
         Ok(out) -> match out.status {
             Exited(0) -> {
-                let p = strTrim(out.stdout);
+                let p = stripCmdTrailingNewline(out.stdout);
                 if (isAbsPath(p) && isDir(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
                 else Err(f"failed to resolve real working directory from /bin/pwd -P: '{p}'")
             },
@@ -127,7 +139,7 @@ def canonicalizePath(rawPath: String): Result String String = {
     match run(command("realpath", [rawPath])) {
         Ok(out) -> match out.status {
             Exited(0) -> {
-                let p = strTrim(out.stdout);
+                let p = stripCmdTrailingNewline(out.stdout);
                 if (isAbsPath(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
                 else Err(f"realpath returned non-absolute path for '{rawPath}': '{p}'")
             },
@@ -381,8 +393,38 @@ def resolvePkgSpec(testDir: String, rawSpec: String): String = {
     }
 }
 
-/// Resolve relative path operands of path-bearing compiler flags against
-/// `testDir` so running subprocesses with `cwd = tmpDir` preserves exact semantics.
+/// Validate that a relative output path (e.g. `--dump-core`) stays inside the
+/// per-test isolated temporary directory (`stepPathDepth >= 0`, not absolute).
+def validateOutputRelPath(rawTarget: String): Result String String = {
+    let win = isWinHost();
+    if (rawTarget == "" || isAbsPath(rawTarget) || hasDrivePrefix(win, rawTarget)) {
+        Err(f"output flag path '{rawTarget}' must be a relative path inside the test temp directory")
+    } else {
+        let depth = cell 0;
+        let ok = cell true;
+        let tc = cell splitPathSegments(rawTarget);
+        let td = cell false;
+        while (!@td && @ok) {
+            match @tc {
+                Nil -> td <- true,
+                Cons(seg, rest) -> {
+                    let next = stepPathDepth(@depth, seg == "", seg == ".", seg == "..");
+                    if (next < 0) ok <- false
+                    else depth <- next;
+                    tc <- rest
+                },
+            }
+        };
+        if (!@ok) Err(f"output flag path '{rawTarget}' escapes the test temp directory")
+        else Ok(rawTarget)
+    }
+}
+
+/// Resolve relative path operands of path-bearing compiler flags using verified
+/// `classifyFlagPathKind`:
+///   - `FpInputPath` / `FpPkgSpec` / path-like `FpSolverPath`: resolved against `testDir`
+///   - `FpOutputPath` (`--dump-core`): validated as staying within the isolated `tmpDir`
+///     (kept relative so execution inside `cmdCwd(..., tmpDir)` writes strictly inside `tmpDir`)
 def resolveFlagPaths(toks: List String, testDir: String): Result (List String) String = {
     let rev: Cell (List String) = cell Nil;
     let cur = cell toks;
@@ -392,63 +434,69 @@ def resolveFlagPaths(toks: List String, testDir: String): Result (List String) S
         match @cur {
             Nil -> done <- true,
             Cons(tok, rest) -> {
-                if (tok == "--src-root" || tok == "--runtime") {
-                    match rest {
-                        Nil -> errMsg <- f"missing path argument for '{tok}' in @flags",
-                        Cons(p, rest2) -> {
-                            rev <- Cons(resolveAbsPath(testDir, p), Cons(tok, @rev));
-                            cur <- rest2
+                let eqIdx = findByte(tok, 61);
+                let flagName = if (eqIdx >= 0) strSlice(tok, 0, eqIdx) else tok;
+                let hasEq = eqIdx >= 0;
+                let eqVal = if (hasEq) strSlice(tok, eqIdx + 1, strLen(tok)) else "";
+                match classifyFlagPathKind(flagName) {
+                    FpNone -> {
+                        rev <- Cons(tok, @rev);
+                        cur <- rest
+                    },
+                    FpInputPath ->
+                        if (hasEq) {
+                            rev <- Cons(f"{flagName}={resolveAbsPath(testDir, eqVal)}", @rev);
+                            cur <- rest
+                        } else match rest {
+                            Nil -> errMsg <- f"missing path argument for '{flagName}' in @flags",
+                            Cons(p, rest2) -> {
+                                rev <- Cons(resolveAbsPath(testDir, p), Cons(flagName, @rev));
+                                cur <- rest2
+                            },
                         },
-                    }
-                } else if (strStartsWith(tok, "--src-root=")) {
-                    let p = strSlice(tok, 11, strLen(tok));
-                    rev <- Cons(f"--src-root={resolveAbsPath(testDir, p)}", @rev);
-                    cur <- rest
-                } else if (strStartsWith(tok, "--runtime=")) {
-                    let p = strSlice(tok, 10, strLen(tok));
-                    rev <- Cons(f"--runtime={resolveAbsPath(testDir, p)}", @rev);
-                    cur <- rest
-                } else if (tok == "--pkg") {
-                    match rest {
-                        Nil -> errMsg <- "missing argument for '--pkg' in @flags",
-                        Cons(spec, rest2) -> {
-                            rev <- Cons(resolvePkgSpec(testDir, spec), Cons(tok, @rev));
-                            cur <- rest2
+                    FpOutputPath ->
+                        if (hasEq) {
+                            match validateOutputRelPath(eqVal) {
+                                Err(oe) -> errMsg <- oe,
+                                Ok(clean) -> {
+                                    rev <- Cons(f"{flagName}={clean}", @rev);
+                                    cur <- rest
+                                },
+                            }
+                        } else match rest {
+                            Nil -> errMsg <- f"missing path argument for '{flagName}' in @flags",
+                            Cons(p, rest2) -> match validateOutputRelPath(p) {
+                                Err(oe) -> errMsg <- oe,
+                                Ok(clean) -> {
+                                    rev <- Cons(clean, Cons(flagName, @rev));
+                                    cur <- rest2
+                                },
+                            },
                         },
-                    }
-                } else if (strStartsWith(tok, "--pkg=")) {
-                    let spec = strSlice(tok, 6, strLen(tok));
-                    rev <- Cons(f"--pkg={resolvePkgSpec(testDir, spec)}", @rev);
-                    cur <- rest
-                } else if (tok == "--solver") {
-                    match rest {
-                        Nil -> errMsg <- "missing argument for '--solver' in @flags",
-                        Cons(sv, rest2) -> {
-                            let resolved = if (pathContainsSlash(sv)) resolveAbsPath(testDir, sv) else sv;
-                            rev <- Cons(resolved, Cons(tok, @rev));
-                            cur <- rest2
+                    FpPkgSpec ->
+                        if (hasEq) {
+                            rev <- Cons(f"{flagName}={resolvePkgSpec(testDir, eqVal)}", @rev);
+                            cur <- rest
+                        } else match rest {
+                            Nil -> errMsg <- "missing argument for '--pkg' in @flags",
+                            Cons(spec, rest2) -> {
+                                rev <- Cons(resolvePkgSpec(testDir, spec), Cons(flagName, @rev));
+                                cur <- rest2
+                            },
                         },
-                    }
-                } else if (strStartsWith(tok, "--solver=")) {
-                    let sv = strSlice(tok, 9, strLen(tok));
-                    let resolved = if (pathContainsSlash(sv)) resolveAbsPath(testDir, sv) else sv;
-                    rev <- Cons(f"--solver={resolved}", @rev);
-                    cur <- rest
-                } else if (tok == "--dump-core") {
-                    match rest {
-                        Nil -> errMsg <- "missing path argument for '--dump-core' in @flags",
-                        Cons(p, rest2) -> {
-                            rev <- Cons(resolveAbsPath(testDir, p), Cons(tok, @rev));
-                            cur <- rest2
+                    FpSolverPath ->
+                        if (hasEq) {
+                            let resolved = if (pathContainsSlash(eqVal)) resolveAbsPath(testDir, eqVal) else eqVal;
+                            rev <- Cons(f"{flagName}={resolved}", @rev);
+                            cur <- rest
+                        } else match rest {
+                            Nil -> errMsg <- "missing argument for '--solver' in @flags",
+                            Cons(sv, rest2) -> {
+                                let resolved = if (pathContainsSlash(sv)) resolveAbsPath(testDir, sv) else sv;
+                                rev <- Cons(resolved, Cons(flagName, @rev));
+                                cur <- rest2
+                            },
                         },
-                    }
-                } else if (strStartsWith(tok, "--dump-core=")) {
-                    let p = strSlice(tok, 12, strLen(tok));
-                    rev <- Cons(f"--dump-core={resolveAbsPath(testDir, p)}", @rev);
-                    cur <- rest
-                } else {
-                    rev <- Cons(tok, @rev);
-                    cur <- rest
                 }
             },
         }
@@ -985,7 +1033,10 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                     None -> None,
                 };
                 let respModeRes = match jsonObjGet(root, "mode") {
-                    None -> Ok(VmNormal),
+                    None -> match parseVerifyRespMode(false, "") {
+                        Some(m) -> Ok(m),
+                        None -> Err("verify JSON invalid absent mode"),
+                    },
                     Some(v) -> match jsonAsStr(v) {
                         Some(ms) -> match parseVerifyRespMode(true, ms) {
                             Some(m) -> Ok(m),
@@ -1102,9 +1153,10 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                                     } else {
                                         let actualFileNorm = normalizePathForCmp(fStr);
                                         let expectedFileNorm = normalizePathForCmp(expectedPath);
+                                        let finalT = @tally;
                                         let consistent = verifySchemaConsistent(
                                             sv, req, respMode, hasSteps, respSteps, hasInd, respInd,
-                                            okVal, hProved, hBounded, hFailed, hUnknown, @tally,
+                                            okVal, hProved, hBounded, hFailed, hUnknown, finalT,
                                             actualFileNorm, expectedFileNorm
                                         );
                                         if (!consistent) {
@@ -1114,6 +1166,8 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                                                 else if (respMode != req.vrMode) "verify JSON response mode does not match requested verify flags"
                                                 else if (req.vrMode == VmProtocol && (!hasSteps || respSteps != req.vrSteps || !hasInd || respInd != req.vrInduction))
                                                     "verify JSON protocol steps/induction do not match requested flags"
+                                                else if (req.vrMode == VmProtocol && (finalT.vtProved + finalT.vtProvedBounded + finalT.vtFailed + finalT.vtUnknown != 1 || finalT.vtProvedBounded != 0))
+                                                    "verify JSON protocol mode requires exactly one non-bounded obligation"
                                                 else "verify JSON counts or 'ok' flag disagree with 'obligations'";
                                             (false, okVal, listRev(@decodedRev), detail)
                                         } else {
