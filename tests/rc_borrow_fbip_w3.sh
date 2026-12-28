@@ -1125,4 +1125,231 @@ for fn in ["step", "stepField", "stepDirect", "stepImpureJoin", "stepUsedOwnedJo
         assert not ("rc_drop" in s and f"{arg})" in s), f"{fn} has post-call drop on join arg {arg}: {s}"
 PY
 
-echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj, R3 P1 materialized-arg TCO, R4 P1 nonrec-join TCO all OK (0 retained bytes)"
+# 14. R5 P1 & P2 regression:
+#     (a) SCC caller fixed-point convergence (`small.sdr` + swapped declaration order `swap.sdr`):
+#         when `finish` promotes its param to `BmOwned`, same-SCC caller `step` MUST re-evaluate
+#         its non-recursive `TmJoin` release flag and promote `step`'s param so zero post-call drop
+#         remains on the phi arg;
+#     (b) Direct Core replay of `inferRcBorrows` + `runOriginAnalysis` + `rcCyclicEdgeStepMode`
+#         confirming the final borrow table is a true fixed point (zero further promotion on replay);
+#     (c) Self-shadowing `let` parity (`stepA/B`, `stepC/D`, `stepE`): zero extra `dup`/`drop`
+#         when binding name matches root variable name.
+cat > "$TMP_DIR/r5_p1_small.sdr" << 'EOF'
+def step(n: Int, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) "abc"
+                else if (strLen(s) == 0) { exit done "empty" } else "one";
+        if (n <= strLen(s)) finish(n, p) else step(n - 1, p)
+    }
+def finish(n: Int, x: String): String =
+    if (n < 0) step(10, "next") else if (n > 1) finish(n - 1, "done") else x
+def main(): Void = printLn(step(20000, "abc"))
+EOF
+
+cat > "$TMP_DIR/r5_p1_swap.sdr" << 'EOF'
+def finish(n: Int, x: String): String =
+    if (n < 0) step(10, "next") else if (n > 1) finish(n - 1, "done") else x
+def step(n: Int, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) "abc"
+                else if (strLen(s) == 0) { exit done "empty" } else "one";
+        if (n <= strLen(s)) finish(n, p) else step(n - 1, p)
+    }
+def main(): Void = printLn(step(20000, "abc"))
+EOF
+
+cat > "$TMP_DIR/r5_p2_shadow.sdr" << 'EOF'
+use std.str.intToStr
+use sys.rc.{liveBytes, trim}
+data Box { x: String, y: Int }
+def stepA(n: Int, a: ImmArray String, b: ImmArray String, s: String): Int =
+    if (n <= 0) strLen(s)
+    else { let a = immArrayGet(a, n & 1); stepA(n - 1, b, b, a) }
+def stepB(n: Int, a: ImmArray String, b: ImmArray String, s: String): Int =
+    if (n <= 0) strLen(s)
+    else { let t = immArrayGet(a, n & 1); stepB(n - 1, b, b, t) }
+def stepC(n: Int, a: Box, b: Box, s: String): Int =
+    if (n <= 0) strLen(s)
+    else { let a = a.x; stepC(n - 1, b, b, a) }
+def stepD(n: Int, a: Box, b: Box, s: String): Int =
+    if (n <= 0) strLen(s)
+    else { let t = a.x; stepD(n - 1, b, b, t) }
+def stepE(n: Int, a: String, s: String): Int =
+    if (n <= 0) strLen(s)
+    else { let a = a; stepE(n - 1, a, a) }
+def main(): Void = {
+    trim();
+    let b0 = liveBytes();
+    let v = intToStr(b0 + 100);
+    let a = arrayFreeze(arrayNew(2, v));
+    let b = Box { x: v, y: 3 };
+    let r = stepA(20000, a, a, "") + stepB(20000, a, a, "")
+        + stepC(20000, b, b, "") + stepD(20000, b, b, "") + stepE(20000, v, "");
+    trim();
+    let b1 = liveBytes();
+    printLn(intToStr(r) + ":" + intToStr(b1 - b0))
+}
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/r5_p1_small.sdr" -o "$TMP_DIR/r5_p1_small.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/r5_p1_swap.sdr" -o "$TMP_DIR/r5_p1_swap.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/r5_p2_shadow.sdr" -o "$TMP_DIR/r5_p2_shadow.ll"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p1_small$EXE_EXT" "$TMP_DIR/r5_p1_small.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p1_swap$EXE_EXT" "$TMP_DIR/r5_p1_swap.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r5_p2_shadow$EXE_EXT" "$TMP_DIR/r5_p2_shadow.sdr"
+OUT_R5_SMALL=$("$TMP_DIR/r5_p1_small$EXE_EXT")
+OUT_R5_SWAP=$("$TMP_DIR/r5_p1_swap$EXE_EXT")
+OUT_R5_SHAD=$("$TMP_DIR/r5_p2_shadow$EXE_EXT")
+if [ "$OUT_R5_SMALL" != "done" ] || [ "$OUT_R5_SWAP" != "done" ]; then
+    echo "FAIL [w3_r5_p1_scc]: expected done/done, got $OUT_R5_SMALL/$OUT_R5_SWAP"
+    exit 1
+fi
+if [ "$OUT_R5_SHAD" != "15:0" ]; then
+    echo "FAIL [w3_r5_p2_shadow]: expected 15:0, got $OUT_R5_SHAD"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/r5_p1_small.ll" "$TMP_DIR/r5_p1_swap.ll" "$TMP_DIR/r5_p2_shadow.ll" << 'PY'
+import re, sys
+for label, ll_p in [("small", sys.argv[1]), ("swap", sys.argv[2])]:
+    ir = open(ll_p, encoding="utf-8").read()
+    sym = r'@"?__sdr_fn_(?:\$root\.)?step"?\('
+    m = re.search(rf'^define [^\n]*{sym}.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing step in {label}"
+    lines = m.group(0).splitlines()
+    calls = [i for i, ln in enumerate(lines) if re.search(rf'\bcall\b.*{sym}', ln)]
+    assert len(calls) == 1, f"{label}: expected 1 self call in step, got {calls}"
+    i = calls[0]
+    arg_m = re.search(r'ptr\s*(%[\w.]+)\)', lines[i])
+    assert arg_m, f"{label}: missing ptr arg in {lines[i]}"
+    arg = arg_m.group(1)
+    for nxt in lines[i + 1:]:
+        s = nxt.strip()
+        if s.endswith(":") or s.startswith("br ") or s.startswith("ret "):
+            break
+        assert not ("rc_drop" in s and f"{arg})" in s), f"{label}: post-call drop on join arg {arg}: {s}"
+sh_ir = open(sys.argv[3], encoding="utf-8").read()
+for fn in ["stepA", "stepB", "stepC", "stepD", "stepE"]:
+    sym = rf'@"?__sdr_fn_(?:\$root\.)?{fn}"?\('
+    m = re.search(rf'^define [^\n]*{sym}.*?\n\}}', sh_ir, re.M | re.S)
+    assert m, f"missing {fn}"
+    body = m.group(0)
+    assert "tail call " in body, f"{fn} lost tail call:\n{body}"
+    assert "rc_dup" not in body and "rc_drop" not in body, f"{fn} emitted extra RC ops:\n{body}"
+PY
+
+# Direct Core fixed-point replay test on `inferRcBorrows` (verifying zero further promotion on replay)
+cat > "$TMP_DIR/r5_fixpoint_replay.sdr" << 'EOF'
+use std.option.{None}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains}
+use ast.{OpLe, OpEq, OpSub, OpBitAnd, OpLt, OpGt, Type, TyCon, TyArr, TyVoid, ScmMono, LitInt, LitStr, VarDecl, emptySpan}
+use core.ir.{TmBin, CoreProgram, FunDef, EscapeInfo, JoinSpec, TaggedTerm, Term, TmLit, TmVar, TmApplyDir, TmIf, TmJoin, TmJump}
+use core.rc.classify.{buildRcClassifyCtx, rcTypeMode}
+use core.rc.borrow.{runOriginAnalysis, inferRcBorrows, lookupCalleeParamModes}
+use core.rc.kernel.{ValueOrigin, VoImmortal, BmBorrowed, BmNone, BmOwned, rcCyclicEdgeStepMode, rcParamSlotOrigin}
+
+def tt(ty: Type, node: Term): TaggedTerm = TaggedTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: node }
+def vd(nm: String, ty: Type): VarDecl = VarDecl { vname: nm, vscm: ScmMono(ty) }
+def mkProg(fns: Map String FunDef, names: List String): CoreProgram =
+    CoreProgram {
+        coreFns: fns, coreFnNames: names, coreGlobals: Nil,
+        coreExterns: mapNew(), coreExternNames: Nil, coreCExports: Nil, coreCtors: Nil,
+        coreAdtReg: mapNew(), coreAdtNames: Nil, coreAdtInvs: mapNew(),
+        corePubFns: mapNew(), coreFnModOwner: mapNew(), coreFnModifies: mapNew(),
+        coreEscape: EscapeInfo {
+            escRecAdts: mapNew(), escInlineCycleAdts: mapNew(), escFnStackVars: mapNew(),
+            escFnHasStack: mapNew(), escFnScopedAllocs: mapNew(), escContainerPlans: mapNew(),
+            escRegionScopes: mapNew(), escRegionCallees: mapNew(),
+        },
+        coreVerifiedFns: mapNew(), coreOrigFnNames: mapNew(), coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(), coreUnseededPolyFns: Nil, coreAliasTys: Nil,
+        coreCtfeFolded: 0, corePrunedGlobDeps: Nil,
+    }
+
+def checkOrder(reverse: Bool): Void = {
+    let st = TyCon("String");
+    let bt = TyCon("Bool");
+    let it = TyCon("Int");
+    let ft = TyArr(TyVoid, TyVoid, [it, st], st);
+    let v = (nm: String) -> tt(st, TmVar(nm));
+    let n = tt(it, TmVar("n"));
+    let lit = (s: String) -> tt(st, TmLit(LitStr(s)));
+    let num = (k: Int) -> tt(it, TmLit(LitInt(k)));
+    let dec = tt(it, TmBin(OpSub, n, num(1)));
+    let call = (f: String, i: TaggedTerm, s: TaggedTerm) -> tt(st, TmApplyDir(vd(f, ft), [i, s]));
+    let len = tt(it, TmApplyDir(vd("strLen", TyArr(TyVoid, TyVoid, [st], it)), [v("s")]));
+    let jmp = (s: String) -> tt(st, TmJump("j", [lit(s)]));
+    let k = tt(st, TmIf(tt(bt, TmBin(OpLe, n, len)), call("finish", n, v("p")), call("step", dec, v("p"))));
+    let e = tt(st, TmIf(tt(bt, TmBin(OpEq, tt(it, TmBin(OpBitAnd, n, num(1))), num(0))), jmp("abc"),
+        tt(st, TmIf(tt(bt, TmBin(OpEq, len, num(0))), tt(st, TmJump("done", [lit("empty")])), jmp("one")))));
+    let j = tt(st, TmJoin(JoinSpec { jsName: "j", jsParams: [vd("p", st)], jsIsRec: false, jsContract: None, jsBody: k }, e));
+    let outer = tt(st, TmJoin(JoinSpec { jsName: "done", jsParams: [vd("r", st)], jsIsRec: false, jsContract: None, jsBody: v("r") }, j));
+    let stepBody = tt(st, TmIf(tt(bt, TmBin(OpLe, n, num(0))), v("s"), outer));
+    let finBody = tt(st, TmIf(tt(bt, TmBin(OpLt, n, num(0))), call("step", num(10), lit("next")),
+        tt(st, TmIf(tt(bt, TmBin(OpGt, n, num(1))), call("finish", dec, lit("done")), v("s")))));
+    let mkFn = (nm: String, body: TaggedTerm) -> FunDef {
+        fnName: nm, fnParams: [vd("n", it), vd("s", st)], fnSpan: emptySpan(), fnScm: ScmMono(ft), fnBody: body, fnFvs: Nil
+    };
+    let fns: Map String FunDef = mapNew();
+    mapInsert(fns, "step", mkFn("step", stepBody));
+    mapInsert(fns, "finish", mkFn("finish", finBody));
+    let ctx = buildRcClassifyCtx(mkProg(fns, if (reverse) ["finish", "step"] else ["step", "finish"]), false);
+    let b = inferRcBorrows(ctx);
+    let modes = (nm: String, ar: Int) -> lookupCalleeParamModes(ctx, b, nm, ar);
+    let second = (nm: String) -> match modes(nm, 2) { Cons(_, Cons(m, Nil)) -> m, _ -> BmNone };
+    let mode = second("step");
+    let pinned = mapContains(b.rbtClosureEntries, "step")
+        || match (mapGet(b.rbtFnPinnedBorrowed, "step") ?? Nil) { Cons(_, Cons(pin, Nil)) -> pin, _ -> true };
+    let env: Map String (ValueOrigin, Bool) = mapNew();
+    mapInsert(env, "s", (rcParamSlotOrigin(mode), mode == BmOwned));
+    mapInsert(env, "n", (VoImmortal, false));
+    let stable = cell true;
+    let _ = runOriginAnalysis(ctx, "step", modes, mapNew(), env, stepBody,
+        (name, facts) -> if (name == "step") match facts {
+            Cons(_, Cons((o, r), Nil)) -> {
+                let next = rcCyclicEdgeStepMode(rcTypeMode(ctx, st), mode, pinned, o, r);
+                if (next != mode || mode != BmOwned || second("finish") != BmOwned) stable <- false
+            },
+            _ -> stable <- false,
+        },
+        (_, _) -> ());
+    if (@stable) printLn("FIXEDPOINT_OK") else printLn("FIXEDPOINT_FAIL")
+}
+
+def main(): Void = { checkOrder(false); checkOrder(true) }
+EOF
+if [ -z "${PARSEC_PKG_SRC:-}" ]; then
+    PARSEC_PKG_SRC="$("$PYTHON" - sidra.lock << 'PY'
+import glob, os
+cur = None
+hash12 = ""
+for line in open("sidra.lock", encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur = None
+    elif s.startswith("name = "):
+        cur = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur == "parsec":
+        hash12 = s.split('"', 2)[1][:12]
+        break
+home = os.environ.get("SIDRA_HOME") or os.path.join(os.path.expanduser("~"), ".sidra")
+for cand in glob.glob(os.path.join(home, "cache", "p", f"parsec-*{hash12}", "src")):
+    if os.path.isdir(cand):
+        print(cand)
+        break
+PY
+)"
+fi
+if [ -z "$PARSEC_PKG_SRC" ]; then
+    echo "FAIL [w3_r5_fixpoint_replay]: could not locate parsec package src from sidra.lock"
+    exit 1
+fi
+"$SIDRA_BIN" build --dev --no-project --no-cache --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_fixpoint_replay$EXE_EXT" "$TMP_DIR/r5_fixpoint_replay.sdr"
+OUT_FP=$("$TMP_DIR/r5_fixpoint_replay$EXE_EXT" | tr '\n' ',')
+if [ "$OUT_FP" != "FIXEDPOINT_OK,FIXEDPOINT_OK," ]; then
+    echo "FAIL [w3_r5_fixpoint_replay]: expected FIXEDPOINT_OK,FIXEDPOINT_OK,, got $OUT_FP"
+    exit 1
+fi
+
+echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj, R3 P1 materialized-arg TCO, R4 P1 nonrec-join TCO, R5 P1 SCC caller fixed-point + P2 let-shadow parity all OK (0 retained bytes)"

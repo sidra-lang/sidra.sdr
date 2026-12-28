@@ -40,7 +40,7 @@ use core.rc.kernel.{
     rcParamPromote, rcUnboxedWrapperIsConfined, rcIncCalleeMayWriteCell,
     rcBorrowInitialParamMode, rcBorrowSiteCanMove, rcBorrowBranchConsMask,
     rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode,
-    rcNonRecJoinParamPlan
+    rcSccTailDirtyEnqueue, rcNonRecJoinParamPlan
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
@@ -1248,17 +1248,6 @@ pub def runOriginAnalysis(
         };
         rcArgHasFrameRelease(exprRc, form, rootRel)
     };
-    let letRhsFrameRelease = (bindName: String, bindRc: RcMode, v: TaggedTerm) -> {
-        let (form0, rootOpt) = classifyDirectBorrowArg(ctx, v);
-        // Self-shadowing `let a = a` / `let a = a.x` / `let a = immArrayGet(a, 0)` cannot
-        // borrow-alias `a` in `perceus.sdr` and always materializes an owned binding.
-        let (form, rootRel) = match rootOpt {
-            Some(rv) if (rv == bindName) -> (BafMaterializedCompound, false),
-            Some(rv) -> (form0, match mapGet(originEnv, rv) { Some((_, rr)) -> rr, None -> true }),
-            None -> (form0, false),
-        };
-        rcArgHasFrameRelease(bindRc, form, rootRel)
-    };
     let rec = (tm: TaggedTerm, inTail: Bool) -> {
         let rcMode = rcTypeMode(ctx, schemeBody(tm.tscm));
         let clamp = (o: ValueOrigin) -> if (rcMode == RcNone) VoImmortal else o;
@@ -1331,7 +1320,7 @@ pub def runOriginAnalysis(
                 let vOrig = rec(v, false);
                 let bindRc = rcTypeMode(ctx, schemeBody(vd.vscm));
                 let bindOrig = if (bindRc == RcNone) VoImmortal else vOrig;
-                let bindRel = letRhsFrameRelease(vd.vname, bindRc, v);
+                let bindRel = exprFrameRelease(bindRc, v);
                 let prevOpt = mapGet(originEnv, vd.vname);
                 mapInsert(originEnv, vd.vname, (bindOrig, bindRel));
                 let r = rec(b, inTail);
@@ -1623,7 +1612,7 @@ def propagateCyclicTailEdgesForFn(
     closureEntries: Map String Bool,
     fnParamModes: Map String (List BorrowMode),
     fnPinnedMap: Map String (List Bool),
-    tailDirty: Map String Bool,
+    onFnModeChanged: (String, Bool) -> Void,
     changed: Cell Bool
 ): Void = {
     let originEnv: Map String (ValueOrigin, Bool) = mapNew();
@@ -1681,9 +1670,9 @@ def propagateCyclicTailEdgesForFn(
                     };
                     if (@modAny) {
                         mapInsert(fnParamModes, callee, listRev(@nextRev));
-                        mapInsert(tailDirty, callee, true);
                         changed <- true
-                    }
+                    };
+                    onFnModeChanged(callee, @modAny)
                 })
             }
         },
@@ -1868,9 +1857,43 @@ pub def inferRcBorrowsIncrementalWithExports(
                 )
             };
             let tailDirty: Map String Bool = mapNew();
+            let sccCallers: Map String (Map String Bool) = mapNew();
             if (@isCyclicScc) {
-                forEach(members, mid -> mapInsert(tailDirty, arrayGet(idToFn, mid), true))
+                forEach(members, mid -> {
+                    let callerNm = arrayGet(idToFn, mid);
+                    mapInsert(tailDirty, callerNm, true);
+                    forEach(arrayGet(adj, mid), cid -> {
+                        let calleeNm = arrayGet(idToFn, cid);
+                        if (mapContains(sccSet, calleeNm)) {
+                            let cm = match mapGet(sccCallers, calleeNm) {
+                                Some(m) -> m,
+                                None -> {
+                                    let m: Map String Bool = mapNew();
+                                    mapInsert(sccCallers, calleeNm, m);
+                                    m
+                                },
+                            };
+                            mapInsert(cm, callerNm, true)
+                        }
+                    })
+                })
             };
+            let enqueueSccTailDeps = (changedFn: String, didChange: Bool) ->
+                if (@isCyclicScc) {
+                    let callersOpt = mapGet(sccCallers, changedFn);
+                    forEach(members, mid -> {
+                        let cand = arrayGet(idToFn, mid);
+                        let isSelf = cand == changedFn;
+                        let isCaller = match callersOpt {
+                            Some(cs) -> mapContains(cs, cand),
+                            None -> false,
+                        };
+                        let wasDirty = mapContains(tailDirty, cand);
+                        if (rcSccTailDirtyEnqueue(didChange, isSelf, isCaller, wasDirty) && !wasDirty) {
+                            mapInsert(tailDirty, cand, true)
+                        }
+                    })
+                };
             let changed = cell true;
             while (@changed) {
                 changed <- false;
@@ -1880,7 +1903,7 @@ pub def inferRcBorrowsIncrementalWithExports(
                     forEach(dirtyList, ((fnm, _)) ->
                         forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
                             propagateCyclicTailEdgesForFn(
-                                ctx, prog, fnm, fd, sccSet, closureEntries, fnParamModes, fnPinnedMap, tailDirty, changed
+                                ctx, prog, fnm, fd, sccSet, closureEntries, fnParamModes, fnPinnedMap, enqueueSccTailDeps, changed
                             )
                         )
                     )
@@ -1934,9 +1957,9 @@ pub def inferRcBorrowsIncrementalWithExports(
                                 ki <- k + 1
                             });
                             if (@fnChanged) {
-                                mapInsert(fnParamModes, fnm, listRev(@nextRev));
-                                if (@isCyclicScc) mapInsert(tailDirty, fnm, true)
-                            }
+                                mapInsert(fnParamModes, fnm, listRev(@nextRev))
+                            };
+                            enqueueSccTailDeps(fnm, @fnChanged)
                         }
                     })
                 })

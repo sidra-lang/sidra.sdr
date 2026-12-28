@@ -2404,6 +2404,24 @@ def _submit_d1_rc_w1_w3(
                 "rcStorageVarUseAction",
             ),
             (
+                "p3_scc_dirty_ignores_callers",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || (fnModeChanged && isSelf)",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "p3_scc_dirty_ignores_self",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || (fnModeChanged && isSccCallerOfChanged)",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "p3_scc_dirty_ignores_changed_flag",
+                "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
+                "= alreadyDirty || isSelf || isSccCallerOfChanged",
+                "rcSccTailDirtyEnqueue",
+            ),
+            (
                 "p3_nonrec_join_owned_reports_no_release",
                 "  else (BmOwned, true)",
                 "  else (BmOwned, false)",
