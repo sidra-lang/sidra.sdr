@@ -2248,6 +2248,7 @@ static int64_t sdr_mono_now_ms(void)
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+#if !defined(SDR_POLL_USE_EPOLL)
 static void sdr_poll_set_cloexec(int fd)
 {
     int flags = fcntl(fd, F_GETFD);
@@ -2255,6 +2256,7 @@ static void sdr_poll_set_cloexec(int fd)
         (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
 }
+#endif
 
 #if defined(SDR_POLL_USE_EPOLL)
 #define SDR_EPOLL_WAKE_SENTINEL UINT64_MAX

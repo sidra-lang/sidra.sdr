@@ -3134,7 +3134,12 @@ int32_t sdr_proc_spawn(
     }
 
     if (rc == 0 && cwd != NULL && cwd[0] != '\0') {
+#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 34)
+        /* Android Bionic introduced posix_spawn_file_actions_addchdir_np in API 34. */
+        rc = ENOSYS;
+#else
         rc = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+#endif
     }
 
     if (rc == 0) {
