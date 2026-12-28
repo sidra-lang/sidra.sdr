@@ -317,7 +317,10 @@ COMPILETEST_RUNTIME ?= $(RUNTIME_LIB)
 test: check-docs $(BUILD_DIR)/sidra2$(EXE_EXT)
 	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) SIDRA_RUNTIME=$(RUNTIME_LIB) sh tests/run_tests.sh
 
-test-compiletest: $(if $(filter $(BUILD_DIR)/sidra2$(EXE_EXT),$(COMPILETEST_SIDRA)),$(BUILD_DIR)/sidra2$(EXE_EXT),) $(if $(filter $(RUNTIME_LIB),$(COMPILETEST_RUNTIME)),$(RUNTIME_LIB),) $(COMPILETEST_SRCS) | $(BUILD_DIR)
+test-compiletest: $(if $(filter $(BUILD_DIR)/sidra2$(EXE_EXT),$(COMPILETEST_SIDRA)),$(BUILD_DIR)/sidra2$(EXE_EXT),) $(if $(filter $(RUNTIME_LIB),$(COMPILETEST_RUNTIME)),$(RUNTIME_LIB),) $(COMPILETEST_SRCS) verify/compiletest_header_protocol.sdr | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" check --no-project --src-root tools tools/compiletest.sdr
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --check-wired --no-project --src-root tools tools/compiletest.sdr
+	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --protocol --induction --no-project --src-root tools verify/compiletest_header_protocol.sdr
 	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" build --no-project --src-root tools -O2 --runtime "$(COMPILETEST_RUNTIME)" -o $(COMPILETEST_BIN) tools/compiletest.sdr
 	CC="$(CC)" SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" $(COMPILETEST_BIN) --dir tests/cases -v
 	CC="$(CC)" COMPILETEST_BIN="$(COMPILETEST_BIN)" SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" CASES_DIR=tests/cases sh tests/compiletest_neg.sh

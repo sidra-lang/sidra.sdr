@@ -3,20 +3,21 @@
 /// Recursively discovers `**/*.sdr` declarative test files under `--dir` (default
 /// `tests/cases`), parses header directives (`// @mode:`, `// @flags:`,
 /// `// @expect-stdout:`, `// @expect-stdout-file:`, `// @expect-stderr:`,
-/// `// @expect-ir:`, `// @forbid-ir:`, `// @expect-verify-fail:`), executes tests
-/// in isolated temporary directories with optional `-j <N>` parallelism, sharding,
-/// filtering, and timeouts, and reports compact diffs on failure.
+/// `// @expect-ir:`, `// @forbid-ir:`, `// @expect-verify-fail:`), executes each
+/// test with an isolated temporary working directory (`cmdCwd`) and optional
+/// `-j <N>` parallelism, sharding, filtering, and timeouts, and reports compact
+/// diffs on failure.
 
-use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin, parseInt, isSpaceByte}
+use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin, strSplitChar, parseInt, isSpaceByte}
 use std.list.{listLen, listRev, listAppend}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.path.{pathJoin, pathDirname}
+use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.{argCount, argAt, getEnv}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, removeDirAll}
 use sys.io.{eprintLn}
-use sys.proc.{command, runTimeout, ExitStatus, Exited, Signaled, exit}
+use sys.proc.{command, cmdCwd, run, runTimeout, ExitStatus, Exited, Signaled, exit}
 use sys.time.{nowMs, monotonicMs, monotonicNanos}
 use std.codec.{Value}
 use compiletest.kernel.{
@@ -25,19 +26,21 @@ use compiletest.kernel.{
     DirectiveKind, DkMode, DkFlags, DkExpectStdout, DkExpectStdoutFile,
     DkExpectStderr, DkExpectIr, DkForbidIr, DkExpectVerifyFail,
     DirectiveFlags, emptyDirectiveFlags,
-    DirectiveErr, DeOk, DeMalformedVerifyFailSpec,
+    DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeDisallowedFlag, DeInvalidStdoutFilePath,
     ExecOutcome, ExExited, ExSignaled, ExTimedOut, ExSpawnErr,
-    FailReason, FrNone, FrTimeout, FrSpawnErr, FrSignaled, FrCompileFailed,
-    FrUnexpectedSuccess, FrNonZeroExit, FrStdoutMismatch, FrStderrMissing,
-    FrIrMissing, FrIrForbidden, FrJsonParseErr, FrVerifyOkFalse,
-    FrVerifyOkUnexpected, FrVerifySpecMissing,
-    parseMode, modeName, classifyDirectiveKey, directiveErrLabel,
+    ObStatus, ObProved, ObProvedBounded, ObFailed, ObUnknown,
+    VerifyTally, emptyVerifyTally, stepVerifyTally,
+    FailReason, FrNone, FrSpawnErr, FrTimeout, FrStdoutMismatch, FrStderrMissing,
+    FrIrMissing, FrIrForbidden, FrCheckInvalidJson, FrCheckFileMismatch,
+    FrCheckOkMismatch, FrCheckMissingErrors, FrVerifySchemaErr, FrVerifyOkFalse,
+    FrVerifyOkUnexpected, FrVerifySpecMissing, FrUnexpectedSuccess,
+    parseMode, modeName, classifyDirectiveKey, isDisallowedFlagName, directiveErrLabel,
     stepDirectiveLine, applyDirective, finishDirectiveParse,
+    stepPathDepth, parseObStatus, verifySchemaConsistent, evalVerifyObligationMatch,
     isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
-    evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel,
-    obligationMatchesSpec
+    evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel
 }
-use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr, jsonIsObj}
 use compiletest.diff.formatLineDiff
 
 // ============================================================================
@@ -47,6 +50,12 @@ use compiletest.diff.formatLineDiff
 data VerifyFailSpec {
     vfFn: String,
     vfReason: String,
+}
+
+data DecodedObligation {
+    doStatus: ObStatus,
+    doFn: String,
+    doReason: String,
 }
 
 data TestSpec {
@@ -86,7 +95,7 @@ data CliConfig {
 }
 
 // ============================================================================
-// String & Shell-Argument Helpers
+// Path, String, & Shell-Argument Helpers
 // ============================================================================
 
 def normalizeNewlines(s: String): String = {
@@ -112,6 +121,121 @@ def stripOneTrailingNewline(s: String): String = {
     else norm
 }
 
+def resolveStartCwd(): Result String String = {
+    match getEnv("PWD") {
+        Some(p) ->
+            if (isAbsPath(p) && isDir(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
+            else fallbackPwd(),
+        None -> fallbackPwd(),
+    }
+}
+
+def fallbackPwd(): Result String String = {
+    match run(command("/bin/pwd", Nil)) {
+        Ok(out) -> match out.status {
+            Exited(0) -> {
+                let p = strTrim(out.stdout);
+                if (isAbsPath(p) && isDir(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
+                else Err(f"failed to resolve absolute working directory from /bin/pwd: '{p}'")
+            },
+            _ -> Err("failed to resolve current working directory via /bin/pwd"),
+        },
+        Err(e) -> Err(f"failed to execute /bin/pwd: {e}"),
+    }
+}
+
+def resolveAbsPath(baseDir: String, raw: String): String = {
+    let cleaned = trimTrailingSlashStyle(isWinHost(), raw);
+    if (isAbsPath(cleaned)) cleaned
+    else pathJoin(baseDir, cleaned)
+}
+
+def normalizePathForCmp(p: String): String = trimTrailingSlashStyle(isWinHost(), p)
+
+/// Split `raw` path on `/` (and `\` on Windows) into path segments.
+def splitPathSegments(raw: String): List String = {
+    let win = isWinHost();
+    let n = strLen(raw);
+    let rev: Cell (List String) = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(raw, @i);
+        if (b == 47 || (win && b == 92)) {
+            rev <- Cons(strSlice(raw, @start, @i), @rev);
+            start <- @i + 1
+        };
+        i <- @i + 1
+    };
+    if (@start <= n) {
+        rev <- Cons(strSlice(raw, @start, n), @rev)
+    };
+    listRev(@rev)
+}
+
+/// Validate that `@expect-stdout-file` is a relative path that remains inside
+/// the test suite root directory (`--dir`). Uses verified `stepPathDepth`.
+def validateFixtureRelPath(relTestPath: String, rawTarget: String): Result String String = {
+    let win = isWinHost();
+    if (rawTarget == "" || isAbsPath(rawTarget) || hasDrivePrefix(win, rawTarget)) {
+        Err(directiveErrLabel(DeInvalidStdoutFilePath))
+    } else {
+        let testDirRel = pathDirname(relTestPath);
+        let depth = cell 0;
+        let ok = cell true;
+        // Walk the test file's relative directory from fixture root (depth 0).
+        if (testDirRel != "." && testDirRel != "") {
+            let dSegs = splitPathSegments(testDirRel);
+            let dc = cell dSegs;
+            let dd = cell false;
+            while (!@dd && @ok) {
+                match @dc {
+                    Nil -> dd <- true,
+                    Cons(seg, rest) -> {
+                        let next = stepPathDepth(@depth, seg == "", seg == ".", seg == "..");
+                        if (next < 0) ok <- false
+                        else depth <- next;
+                        dc <- rest
+                    },
+                }
+            }
+        };
+        // Walk the relative fixture target segments and reject any escape below root.
+        let tSegs = splitPathSegments(rawTarget);
+        let tc = cell tSegs;
+        let td = cell false;
+        while (!@td && @ok) {
+            match @tc {
+                Nil -> td <- true,
+                Cons(seg, rest) -> {
+                    let next = stepPathDepth(@depth, seg == "", seg == ".", seg == "..");
+                    if (next < 0) ok <- false
+                    else depth <- next;
+                    tc <- rest
+                },
+            }
+        };
+        if (!@ok) Err(directiveErrLabel(DeInvalidStdoutFilePath))
+        else Ok(rawTarget)
+    }
+}
+
+/// Extract normalized flag name (stripping trailing `=...` value suffix) for
+/// disallowed-flag checking via `isDisallowedFlagName`.
+def stripFlagEqValue(tok: String): String = {
+    let n = strLen(tok);
+    let i = cell 0;
+    let eqIdx = cell -1;
+    while (@i < n && @eqIdx < 0) {
+        if (strByteAt(tok, @i) == 61) eqIdx <- @i
+        else i <- @i + 1
+    };
+    if (@eqIdx >= 0) strSlice(tok, 0, @eqIdx) else tok
+}
+
+def isAllowedDoubleQuoteEscape(b: Int): Bool =
+    b == 34 || b == 92 || b == 36 || b == 96
+
 def splitFlags(raw: String): Result (List String) String = {
     let n = strLen(raw);
     let i = cell 0;
@@ -134,9 +258,13 @@ def splitFlags(raw: String): Result (List String) String = {
                     quote <- b;
                     closed <- false;
                     i <- @i + 1
-                } else if (b == 92 && @i + 1 < n) {
-                    bytesPushByte(buf, strByteAt(raw, @i + 1));
-                    i <- @i + 2
+                } else if (b == 92) {
+                    if (@i + 1 >= n) {
+                        errMsg <- "trailing backslash in @flags"
+                    } else {
+                        bytesPushByte(buf, strByteAt(raw, @i + 1));
+                        i <- @i + 2
+                    }
                 } else {
                     bytesPushByte(buf, b);
                     i <- @i + 1
@@ -152,25 +280,41 @@ def splitFlags(raw: String): Result (List String) String = {
                     i <- @i + 1
                 }
             } else {
-                // Double-quoted segment
+                // Double-quoted segment: only \" \\ \$ \` are valid escapes.
                 if (b == 34) {
                     quote <- 0;
                     closed <- true;
                     i <- @i + 1
-                } else if (b == 92 && @i + 1 < n) {
-                    bytesPushByte(buf, strByteAt(raw, @i + 1));
-                    i <- @i + 2
+                } else if (b == 92) {
+                    if (@i + 1 >= n) {
+                        errMsg <- "trailing backslash in double-quoted @flags"
+                    } else {
+                        let esc = strByteAt(raw, @i + 1);
+                        if (!isAllowedDoubleQuoteEscape(esc)) {
+                            errMsg <- "unsupported escape sequence in double-quoted @flags (allowed: \\\", \\\\, \\$, \\`)"
+                        } else {
+                            bytesPushByte(buf, esc);
+                            i <- @i + 2
+                        }
+                    }
                 } else {
                     bytesPushByte(buf, b);
                     i <- @i + 1
                 }
             }
         };
-        if (!@closed) errMsg <- "unterminated quote in @flags"
-        else outRev <- Cons(bytesToString(buf), @outRev)
+        if (@errMsg == "" && !@closed) errMsg <- "unterminated quote in @flags"
+        else if (@errMsg == "") outRev <- Cons(bytesToString(buf), @outRev)
     };
     if (@errMsg != "") Err(@errMsg)
     else Ok(listRev(@outRev))
+}
+
+def checkDisallowedFlags(toks: List String): Option String = match toks {
+    Nil -> None,
+    Cons(tok, rest) ->
+        if (isDisallowedFlagName(stripFlagEqValue(tok))) Some(tok)
+        else checkDisallowedFlags(rest),
 }
 
 def splitLines(src: String): List String = {
@@ -242,7 +386,7 @@ def findColonIndex(s: String): Int = {
     @found
 }
 
-def parseTestFile(absPath: String, relPath: String): Result TestSpec String = {
+def parseTestFile(fixtureRoot: String, absPath: String, relPath: String): Result TestSpec String = {
     match readFile(absPath) {
         Err(e) -> Err(f"failed to read {relPath}: {e}"),
         Ok(src) -> {
@@ -298,14 +442,17 @@ def parseTestFile(absPath: String, relPath: String): Result TestSpec String = {
                                         DkFlags ->
                                             match splitFlags(val) {
                                                 Err(fe) -> errMsg <- f"{relPath}:{@lineNo}: {fe}",
-                                                Ok(toks) -> extraFlagsRev <- listAppend(listRev(toks), @extraFlagsRev),
+                                                Ok(toks) -> match checkDisallowedFlags(toks) {
+                                                    Some(bad) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDisallowedFlag)}: '{bad}'",
+                                                    None -> extraFlagsRev <- listAppend(listRev(toks), @extraFlagsRev),
+                                                },
                                             },
-                                        DkExpectStdout -> {
-                                            // Preserve a single leading space after ':' only if explicitly double-quoted?
-                                            // Here trimmed value matches standard compiletest lines cleanly.
-                                            stdoutLinesRev <- Cons(val, @stdoutLinesRev)
-                                        },
-                                        DkExpectStdoutFile -> stdoutFile <- val,
+                                        DkExpectStdout -> stdoutLinesRev <- Cons(val, @stdoutLinesRev),
+                                        DkExpectStdoutFile ->
+                                            match validateFixtureRelPath(relPath, val) {
+                                                Err(pe) -> errMsg <- f"{relPath}:{@lineNo}: {pe}: '{val}'",
+                                                Ok(cleanRel) -> stdoutFile <- cleanRel,
+                                            },
                                         DkExpectStderr -> stderrRev <- Cons(val, @stderrRev),
                                         DkExpectIr -> expectIrRev <- Cons(val, @expectIrRev),
                                         DkForbidIr -> forbidIrRev <- Cons(val, @forbidIrRev),
@@ -334,7 +481,10 @@ def parseTestFile(absPath: String, relPath: String): Result TestSpec String = {
                     let resolvedStdout =
                         if (st.dfHasStdoutFile) {
                             let fullStdoutPath = pathJoin(pathDirname(absPath), @stdoutFile);
-                            match readFile(fullStdoutPath) {
+                            let rootPrefix = normalizePathForCmp(fixtureRoot) + "/";
+                            if (!strStartsWith(fullStdoutPath, rootPrefix) && !strStartsWith(normalizePathForCmp(fullStdoutPath), rootPrefix)) {
+                                Err(f"{relPath}: {directiveErrLabel(DeInvalidStdoutFilePath)}: '{@stdoutFile}'")
+                            } else match readFile(fullStdoutPath) {
                                 Err(re) -> Err(f"{relPath}: failed to read @expect-stdout-file '{@stdoutFile}': {re}"),
                                 Ok(content) -> Ok((true, stripOneTrailingNewline(content))),
                             }
@@ -430,11 +580,11 @@ def discoverRecursive(baseDir: String, relPrefix: String, out: Vec (String, Stri
 }
 
 // ============================================================================
-// Expectation Helpers & Subprocess Execution
+// Expectation Helpers & Structured JSON Validators
 // ============================================================================
 
-def execWithTimeout(program: String, args: List String, timeoutMs: Int): (ExecOutcome, String, String) = {
-    let cmd = command(program, args);
+def execWithTimeout(program: String, args: List String, workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
+    let cmd = cmdCwd(command(program, args), workDir);
     match runTimeout(cmd, timeoutMs) {
         Err(err) -> (ExSpawnErr, "", err),
         Ok(None) -> (ExTimedOut, "", f"timed out after {timeoutMs}ms"),
@@ -462,123 +612,351 @@ def checkAllSubstringsAbsent(hay: String, needles: List String): Option String =
         else Some(needle),
 }
 
-def verifyExpectationsMatch(root: Value, specs: List VerifyFailSpec): (Bool, String) = {
-    match jsonObjGet(root, "obligations") {
-        None -> (false, "missing 'obligations' array in verify JSON"),
-        Some(obsVal) -> match jsonAsArr(obsVal) {
-            None -> (false, "'obligations' field is not an array"),
-            Some(obsList) -> {
-                let cur = cell specs;
-                let missing = cell "";
-                let done = cell false;
-                while (!@done && @missing == "") {
-                    match @cur {
-                        Nil -> done <- true,
-                        Cons(spec, rest) -> {
-                            let matched = cell false;
-                            let oCur = cell obsList;
-                            let oDone = cell false;
-                            while (!@oDone && !@matched) {
-                                match @oCur {
-                                    Nil -> oDone <- true,
-                                    Cons(ob, oRest) -> {
-                                        let stOk = match jsonObjGet(ob, "status") {
-                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == "failed", None -> false },
-                                            None -> false,
-                                        };
-                                        let fnOk = match jsonObjGet(ob, "fn") {
-                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == spec.vfFn, None -> false },
-                                            None -> false,
-                                        };
-                                        let rsnOk = match jsonObjGet(ob, "reason") {
-                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == spec.vfReason, None -> false },
-                                            None -> false,
-                                        };
-                                        if (obligationMatchesSpec(stOk, fnOk, rsnOk)) {
-                                            matched <- true
-                                        };
-                                        oCur <- oRest
-                                    },
-                                }
-                            };
-                            if (!@matched) {
-                                missing <- f"expected failed obligation fn={spec.vfFn} reason={spec.vfReason} not found"
-                            };
-                            cur <- rest
-                        },
-                    }
+def extractStringArray(v: Value, fieldName: String): Result (List String) String = match jsonAsArr(v) {
+    None -> Err(f"'{fieldName}' field is not an array"),
+    Some(xs) -> {
+        let rev: Cell (List String) = cell Nil;
+        let cur = cell xs;
+        let errMsg = cell "";
+        let done = cell false;
+        while (!@done && @errMsg == "") {
+            match @cur {
+                Nil -> done <- true,
+                Cons(item, rest) -> {
+                    match jsonAsStr(item) {
+                        Some(s) -> rev <- Cons(s, @rev),
+                        None -> errMsg <- f"'{fieldName}' array contains non-string element",
+                    };
+                    cur <- rest
+                },
+            }
+        };
+        if (@errMsg != "") Err(@errMsg) else Ok(listRev(@rev))
+    },
+}
+
+def checkObjArray(v: Value, fieldName: String): Result Void String = match jsonAsArr(v) {
+    None -> Err(f"'{fieldName}' field is not an array"),
+    Some(xs) -> {
+        let cur = cell xs;
+        let errMsg = cell "";
+        let done = cell false;
+        while (!@done && @errMsg == "") {
+            match @cur {
+                Nil -> done <- true,
+                Cons(item, rest) -> {
+                    if (!jsonIsObj(item)) {
+                        errMsg <- f"'{fieldName}' array contains non-object element"
+                    };
+                    cur <- rest
+                },
+            }
+        };
+        if (@errMsg != "") Err(@errMsg) else Ok(())
+    },
+}
+
+def validateOptionalIntNonNeg(root: Value, key: String): Result Int String = match jsonObjGet(root, key) {
+    None -> Ok(0),
+    Some(v) -> match jsonAsInt(v) {
+        Some(n) -> if (n >= 0) Ok(n) else Err(f"verify JSON '{key}' must be >= 0"),
+        None -> Err(f"verify JSON '{key}' must be an integer"),
+    },
+}
+
+def validateOptionalBool(root: Value, key: String): Result Void String = match jsonObjGet(root, key) {
+    None -> Ok(()),
+    Some(v) -> match jsonAsBool(v) {
+        Some(_) -> Ok(()),
+        None -> Err(f"verify JSON '{key}' must be a bool"),
+    },
+}
+
+def validateOptionalStrArray(root: Value, key: String): Result Void String = match jsonObjGet(root, key) {
+    None -> Ok(()),
+    Some(v) -> match extractStringArray(v, key) {
+        Ok(_) -> Ok(()),
+        Err(e) -> Err(f"verify JSON {e}"),
+    },
+}
+
+def validateOptionalObjArray(root: Value, key: String): Result Void String = match jsonObjGet(root, key) {
+    None -> Ok(()),
+    Some(v) -> match checkObjArray(v, key) {
+        Ok(()) -> Ok(()),
+        Err(e) -> Err(f"verify JSON {e}"),
+    },
+}
+
+def validateRequiredIntNonNeg(root: Value, key: String): Result Int String = match jsonObjGet(root, key) {
+    None -> Err(f"verify JSON missing '{key}'"),
+    Some(v) -> match jsonAsInt(v) {
+        Some(n) -> if (n >= 0) Ok(n) else Err(f"verify JSON '{key}' must be >= 0"),
+        None -> Err(f"verify JSON '{key}' must be an integer"),
+    },
+}
+
+/// Validate `sidra check --json` output structure and target file identity.
+/// Returns `(jsonValid, fileMatches, okFlag, hasErrors, diagText, errDetail)`.
+def validateCheckJson(stdout: String, stderr: String, expectedPath: String): (Bool, Bool, Bool, Bool, String, String) = {
+    let trimmed = strTrim(stdout);
+    match parseJson(trimmed) {
+        Err(e) -> (false, false, false, false, stderr, f"failed to parse check JSON: {e}"),
+        Ok(root) ->
+            if (!jsonIsObj(root)) {
+                (false, false, false, false, stderr, "check JSON root is not an object")
+            } else {
+                let fileOpt = match jsonObjGet(root, "file") {
+                    Some(v) -> jsonAsStr(v),
+                    None -> None,
                 };
-                if (@missing == "") (true, "")
-                else (false, @missing)
+                let okOpt = match jsonObjGet(root, "ok") {
+                    Some(v) -> jsonAsBool(v),
+                    None -> None,
+                };
+                let errsRes = match jsonObjGet(root, "errors") {
+                    Some(v) -> extractStringArray(v, "errors"),
+                    None -> Err("missing 'errors' array"),
+                };
+                let warnsRes = match jsonObjGet(root, "warnings") {
+                    None -> Ok(Nil),
+                    Some(v) -> extractStringArray(v, "warnings"),
+                };
+                let errFieldOk = match jsonObjGet(root, "error") {
+                    None -> true,
+                    Some(v) -> match jsonAsStr(v) { Some(_) -> true, None -> false },
+                };
+                match (fileOpt, okOpt, errsRes, warnsRes) {
+                    (Some(fStr), Some(okVal), Ok(errsList), Ok(warnsList)) ->
+                        if (!errFieldOk) {
+                            (false, false, false, false, stderr, "check JSON 'error' field is not a string")
+                        } else {
+                            let fileMatches = normalizePathForCmp(fStr) == normalizePathForCmp(expectedPath);
+                            let hasErrors = listLen(errsList) > 0;
+                            let combined = strJoin(
+                                listAppend([stderr], listAppend(errsList, warnsList)),
+                                "\n"
+                            );
+                            (true, fileMatches, okVal, hasErrors, combined,
+                             if (!fileMatches) f"check JSON file '{fStr}' does not match target '{expectedPath}'" else "")
+                        },
+                    (None, _, _, _) -> (false, false, false, false, stderr, "check JSON missing string 'file'"),
+                    (_, None, _, _) -> (false, false, false, false, stderr, "check JSON missing bool 'ok'"),
+                    (_, _, Err(ee), _) -> (false, false, false, false, stderr, f"check JSON {ee}"),
+                    (_, _, _, Err(we)) -> (false, false, false, false, stderr, f"check JSON {we}"),
+                }
             },
-        },
     }
 }
 
-def extractVerifyJsonMeta(stdout: String): (Bool, Bool, Option Value, String) = {
+/// Shared schema v2 validator for both `verify-ok` and `verify-fail`.
+/// Validates normal, `--protocol`, and `--equiv` payloads against `verifySchemaConsistent`.
+/// Returns `(schemaOk, headerOk, decodedObs, errDetail)`.
+def validateVerifySchema(stdout: String, expectedPath: String): (Bool, Bool, List DecodedObligation, String) = {
     let trimmed = strTrim(stdout);
     match parseJson(trimmed) {
-        Err(e) -> (false, false, None, f"failed to parse verify JSON: {e}"),
-        Ok(root) -> {
-            let schemaOk = match jsonObjGet(root, "schema_version") {
-                Some(v) -> match jsonAsInt(v) { Some(n) -> n == 2, None -> false },
-                None -> false,
-            };
-            if (!schemaOk) (false, false, Some(root), "verify JSON missing schema_version == 2")
-            else match jsonObjGet(root, "ok") {
-                Some(v) -> match jsonAsBool(v) {
-                    Some(b) -> (true, b, Some(root), ""),
-                    None -> (false, false, Some(root), "verify JSON 'ok' field is not a bool"),
-                },
-                None -> (false, false, Some(root), "verify JSON missing 'ok' field"),
-            }
-        },
+        Err(e) -> (false, false, Nil, f"failed to parse verify JSON: {e}"),
+        Ok(root) ->
+            if (!jsonIsObj(root)) {
+                (false, false, Nil, "verify JSON root is not an object")
+            } else {
+                let schemaOpt = match jsonObjGet(root, "schema_version") {
+                    Some(v) -> jsonAsInt(v),
+                    None -> None,
+                };
+                let okOpt = match jsonObjGet(root, "ok") {
+                    Some(v) -> jsonAsBool(v),
+                    None -> None,
+                };
+                let fileOpt = match jsonObjGet(root, "file") {
+                    Some(v) -> jsonAsStr(v),
+                    None -> None,
+                };
+                let modeCheck = match jsonObjGet(root, "mode") {
+                    None -> Ok(()),
+                    Some(v) -> match jsonAsStr(v) {
+                        Some(ms) ->
+                            if (ms == "protocol" || ms == "equiv") Ok(())
+                            else Err(f"verify JSON unexpected mode '{ms}'"),
+                        None -> Err("verify JSON 'mode' must be a string"),
+                    },
+                };
+                let provedRes = validateRequiredIntNonNeg(root, "proved");
+                let boundedRes = validateOptionalIntNonNeg(root, "proved_bounded");
+                let failedRes = validateRequiredIntNonNeg(root, "failed");
+                let unknownRes = validateRequiredIntNonNeg(root, "unknown");
+                let optErr =
+                    match modeCheck { Err(e) -> e, Ok(()) ->
+                    match validateOptionalIntNonNeg(root, "functions") { Err(e) -> e, Ok(_) ->
+                    match validateOptionalIntNonNeg(root, "orphans") { Err(e) -> e, Ok(_) ->
+                    match validateOptionalIntNonNeg(root, "steps") { Err(e) -> e, Ok(_) ->
+                    match validateOptionalIntNonNeg(root, "bound_adt") { Err(e) -> e, Ok(_) ->
+                    match validateOptionalBool(root, "check_wired") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalBool(root, "induction") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalBool(root, "vacuity_checked") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalStrArray(root, "vacuous_actions") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalStrArray(root, "orphan_kernels") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalObjArray(root, "fn_summaries") { Err(e) -> e, Ok(()) ->
+                    match validateOptionalObjArray(root, "pairs") { Err(e) -> e, Ok(()) -> "" }}}}}}}}}}}};
+                if (optErr != "") {
+                    (false, false, Nil, optErr)
+                } else match (schemaOpt, okOpt, fileOpt, provedRes, boundedRes, failedRes, unknownRes) {
+                    (Some(sv), Some(okVal), Some(fStr), Ok(hProved), Ok(hBounded), Ok(hFailed), Ok(hUnknown)) ->
+                        match jsonObjGet(root, "obligations") {
+                            None -> (false, okVal, Nil, "verify JSON missing 'obligations' array"),
+                            Some(obsVal) -> match jsonAsArr(obsVal) {
+                                None -> (false, okVal, Nil, "verify JSON 'obligations' is not an array"),
+                                Some(obsList) -> {
+                                    let tally: Cell VerifyTally = cell emptyVerifyTally();
+                                    let decodedRev: Cell (List DecodedObligation) = cell Nil;
+                                    let obsErr = cell "";
+                                    let cur = cell obsList;
+                                    let done = cell false;
+                                    while (!@done && @obsErr == "") {
+                                        match @cur {
+                                            Nil -> done <- true,
+                                            Cons(ob, rest) -> {
+                                                if (!jsonIsObj(ob)) {
+                                                    obsErr <- "verify JSON 'obligations' contains non-object element"
+                                                } else {
+                                                    let fnOpt = match jsonObjGet(ob, "fn") {
+                                                        Some(v) -> jsonAsStr(v),
+                                                        None -> None,
+                                                    };
+                                                    let stOpt = match jsonObjGet(ob, "status") {
+                                                        Some(v) -> match jsonAsStr(v) {
+                                                            Some(s) -> parseObStatus(s),
+                                                            None -> None,
+                                                        },
+                                                        None -> None,
+                                                    };
+                                                    let rsnOpt = match jsonObjGet(ob, "reason") {
+                                                        Some(v) -> jsonAsStr(v),
+                                                        None -> None,
+                                                    };
+                                                    match (fnOpt, stOpt, rsnOpt) {
+                                                        (Some(fnStr), Some(st), Some(rsnStr)) ->
+                                                            if (fnStr == "") {
+                                                                obsErr <- "verify JSON obligation has empty 'fn'"
+                                                            } else {
+                                                                let curT = @tally;
+                                                                if (curT.vtProved >= 999999999
+                                                                    || curT.vtProvedBounded >= 999999999
+                                                                    || curT.vtFailed >= 999999999
+                                                                    || curT.vtUnknown >= 999999999) {
+                                                                    obsErr <- "verify JSON obligation count overflow"
+                                                                } else {
+                                                                    tally <- stepVerifyTally(curT, st);
+                                                                    decodedRev <- Cons(DecodedObligation {
+                                                                        doStatus: st,
+                                                                        doFn: fnStr,
+                                                                        doReason: rsnStr,
+                                                                    }, @decodedRev)
+                                                                }
+                                                            },
+                                                        (None, _, _) -> obsErr <- "verify JSON obligation missing string 'fn'",
+                                                        (_, None, _) -> obsErr <- "verify JSON obligation has missing or invalid 'status'",
+                                                        (_, _, None) -> obsErr <- "verify JSON obligation missing string 'reason'",
+                                                    }
+                                                };
+                                                cur <- rest
+                                            },
+                                        }
+                                    };
+                                    if (@obsErr != "") {
+                                        (false, okVal, Nil, @obsErr)
+                                    } else {
+                                        let fileMatches = normalizePathForCmp(fStr) == normalizePathForCmp(expectedPath);
+                                        let consistent = verifySchemaConsistent(
+                                            sv, okVal, hProved, hBounded, hFailed, hUnknown, @tally, fileMatches
+                                        );
+                                        if (!consistent) {
+                                            let detail =
+                                                if (sv != 2) f"verify JSON expected schema_version=2, got {sv}"
+                                                else if (!fileMatches) f"verify JSON file '{fStr}' does not match target '{expectedPath}'"
+                                                else "verify JSON counts or 'ok' flag disagree with 'obligations'";
+                                            (false, okVal, listRev(@decodedRev), detail)
+                                        } else {
+                                            (true, okVal, listRev(@decodedRev), "")
+                                        }
+                                    }
+                                },
+                            },
+                        },
+                    (None, _, _, _, _, _, _) -> (false, false, Nil, "verify JSON missing 'schema_version'"),
+                    (_, None, _, _, _, _, _) -> (false, false, Nil, "verify JSON missing bool 'ok'"),
+                    (_, _, None, _, _, _, _) -> (false, false, Nil, "verify JSON missing string 'file'"),
+                    (_, _, _, Err(e), _, _, _) -> (false, false, Nil, e),
+                    (_, _, _, _, Err(e), _, _) -> (false, false, Nil, e),
+                    (_, _, _, _, _, Err(e), _) -> (false, false, Nil, e),
+                    (_, _, _, _, _, _, Err(e)) -> (false, false, Nil, e),
+                }
+            },
     }
+}
+
+def verifyExpectationsMatch(obs: List DecodedObligation, specs: List VerifyFailSpec): (Bool, String) = {
+    let cur = cell specs;
+    let missing = cell "";
+    let done = cell false;
+    while (!@done && @missing == "") {
+        match @cur {
+            Nil -> done <- true,
+            Cons(spec, rest) -> {
+                let matched = cell false;
+                let oCur = cell obs;
+                let oDone = cell false;
+                while (!@oDone && !@matched) {
+                    match @oCur {
+                        Nil -> oDone <- true,
+                        Cons(ob, oRest) -> {
+                            if (evalVerifyObligationMatch(ob.doStatus, ob.doFn, ob.doReason, spec.vfFn, spec.vfReason)) {
+                                matched <- true
+                            };
+                            oCur <- oRest
+                        },
+                    }
+                };
+                if (!@matched) {
+                    missing <- f"expected failed obligation fn={spec.vfFn} reason={spec.vfReason} not found"
+                };
+                cur <- rest
+            },
+        }
+    };
+    if (@missing == "") (true, "")
+    else (false, @missing)
+}
+
+def obStatusLabel(st: ObStatus): String = match st {
+    ObProved -> "proved",
+    ObProvedBounded -> "proved_bounded",
+    ObFailed -> "failed",
+    ObUnknown -> "unknown",
+}
+
+def summarizeFailedObligations(obs: List DecodedObligation): String = {
+    let buf = bytesNew();
+    let cur = cell obs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(ob, rest) -> {
+                if (ob.doStatus != ObProved) {
+                    bytesPushStr(buf, f"    - fn={ob.doFn} status={obStatusLabel(ob.doStatus)} reason={ob.doReason}\n")
+                };
+                cur <- rest
+            },
+        }
+    };
+    bytesToString(buf)
 }
 
 def formatSnippet(label: String, text: String): String = {
     let trimmed = strTrim(text);
     if (trimmed == "") ""
     else f"  {label}:\n    {trimmed}\n"
-}
-
-def summarizeFailedObligations(rootOpt: Option Value): String = match rootOpt {
-    None -> "",
-    Some(root) -> match jsonObjGet(root, "obligations") {
-        None -> "",
-        Some(obsVal) -> match jsonAsArr(obsVal) {
-            None -> "",
-            Some(obs) -> {
-                let buf = bytesNew();
-                let cur = cell obs;
-                let done = cell false;
-                while (!@done) {
-                    match @cur {
-                        Nil -> done <- true,
-                        Cons(ob, rest) -> {
-                            let st = match jsonObjGet(ob, "status") {
-                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
-                                None -> "?",
-                            };
-                            let fnNm = match jsonObjGet(ob, "fn") {
-                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
-                                None -> "?",
-                            };
-                            let rsn = match jsonObjGet(ob, "reason") {
-                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
-                                None -> "?",
-                            };
-                            if (st != "proved") {
-                                bytesPushStr(buf, f"    - fn={fnNm} status={st} reason={rsn}\n")
-                            };
-                            cur <- rest
-                        },
-                    }
-                };
-                bytesToString(buf)
-            },
-        },
-    },
 }
 
 def makeTempDir(runNonce: String, idx: Int): String = {
@@ -612,8 +990,10 @@ def runSingleTest(
         Ok(()) -> {
             defer {
                 if (!keepTmp) {
-                    let _ = removeDirAll(tmpDir);
-                    ()
+                    match removeDirAll(tmpDir) {
+                        Ok(()) -> (),
+                        Err(ce) -> eprintLn(f"compiletest: warning: failed to remove temp dir '{tmpDir}': {ce}"),
+                    }
                 }
             };
             let (reason, detail) = match spec.tsMode {
@@ -623,17 +1003,22 @@ def runSingleTest(
                         ["build", "--no-project", "--runtime", runtime],
                         listAppend(spec.tsFlags, ["-o", outBin, spec.tsPath])
                     );
-                    let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, timeoutMs);
+                    let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, tmpDir, timeoutMs);
                     let bVerdict = evalCompileStepVerdict(bExec);
                     if (bVerdict != FrNone) {
                         (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
                     } else {
-                        let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, timeoutMs);
+                        let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, tmpDir, timeoutMs);
                         let normOut = stripOneTrailingNewline(rOut);
                         let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
                         let missingErr = checkAllSubstringsPresent(rErr, spec.tsExpectStderr);
                         let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                        let verdict = evalModeVerdict(ModeRun, rExec, stdoutOk, stderrOk, true, true, true, true, true);
+                        let verdict = evalModeVerdict(
+                            ModeRun, rExec, stdoutOk, stderrOk,
+                            false, false, false, false,
+                            false, false,
+                            false, false, false
+                        );
                         let det =
                             if (verdict == FrStdoutMismatch) {
                                 f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
@@ -648,34 +1033,54 @@ def runSingleTest(
                     }
                 },
                 ModeCheck -> {
-                    let args = listAppend(["check", "--no-project"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
-                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (jsonOk, fileOk, checkOk, hasErrs, diagText, jErr) =
+                        validateCheckJson(out, err, spec.tsPath);
+                    let missingErr = checkAllSubstringsPresent(diagText, spec.tsExpectStderr);
                     let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                    let verdict = evalModeVerdict(ModeCheck, exec, true, stderrOk, true, true, true, true, true);
+                    let verdict = evalModeVerdict(
+                        ModeCheck, exec, false, stderrOk,
+                        jsonOk, fileOk, checkOk, hasErrs,
+                        false, false,
+                        false, false, false
+                    );
                     let det =
-                        if (verdict == FrStderrMissing) {
+                        if (verdict == FrCheckInvalidJson || verdict == FrCheckFileMismatch) {
+                            f"  {jErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else if (verdict == FrStderrMissing) {
                             let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                            f"  missing stderr substring: {m}\n" + formatSnippet("diagnostics", diagText)
                         } else if (!isPassVerdict(verdict)) {
-                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                            formatSnippet("diagnostics", diagText) + formatSnippet("stdout", out)
                         } else "";
                     (verdict, det)
                 },
                 ModeCheckFail -> {
-                    let args = listAppend(["check", "--no-project"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
-                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (jsonOk, fileOk, checkOk, hasErrs, diagText, jErr) =
+                        validateCheckJson(out, err, spec.tsPath);
+                    let missingErr = checkAllSubstringsPresent(diagText, spec.tsExpectStderr);
                     let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                    let verdict = evalModeVerdict(ModeCheckFail, exec, true, stderrOk, true, true, true, true, true);
+                    let verdict = evalModeVerdict(
+                        ModeCheckFail, exec, false, stderrOk,
+                        jsonOk, fileOk, checkOk, hasErrs,
+                        false, false,
+                        false, false, false
+                    );
                     let det =
                         if (verdict == FrUnexpectedSuccess) {
-                            "  expected non-zero exit from `sidra check`, but it succeeded\n"
+                            "  expected failure from `sidra check`, but check succeeded\n"
                                 + formatSnippet("stdout", out)
                                 + formatSnippet("stderr", err)
+                        } else if (verdict == FrCheckInvalidJson || verdict == FrCheckFileMismatch) {
+                            f"  {jErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else if (verdict == FrCheckMissingErrors) {
+                            "  check reported ok=false with an empty 'errors' array\n" + formatSnippet("stdout", out)
                         } else if (verdict == FrStderrMissing) {
                             let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                            f"  missing stderr substring: {m}\n" + formatSnippet("diagnostics", diagText)
                         } else if (!isPassVerdict(verdict)) {
                             formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else "";
@@ -684,7 +1089,7 @@ def runSingleTest(
                 ModeIr -> {
                     let outLl = pathJoin(tmpDir, "out.ll");
                     let args = listAppend(["--no-project", "-e"], listAppend(spec.tsFlags, ["-o", outLl, spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
                     let irRead = match exec {
                         ExExited(code) -> if (code == 0) readFile(outLl) else Ok(""),
                         _ -> Ok(""),
@@ -698,7 +1103,12 @@ def runSingleTest(
                             let irExpectOk = match missingIr { None -> true, Some(_) -> false };
                             let irForbidOk = match badIr { None -> true, Some(_) -> false };
                             let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                            let verdict = evalModeVerdict(ModeIr, exec, true, stderrOk, irExpectOk, irForbidOk, true, true, true);
+                            let verdict = evalModeVerdict(
+                                ModeIr, exec, false, stderrOk,
+                                false, false, false, false,
+                                irExpectOk, irForbidOk,
+                                false, false, false
+                            );
                             let det =
                                 if (verdict == FrIrMissing) {
                                     let m = match missingIr { Some(s) -> s, None -> "" };
@@ -718,16 +1128,21 @@ def runSingleTest(
                 },
                 ModeVerifyOk -> {
                     let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
-                    let (jsonValid, verifyOk, rootOpt, jsonErr) = extractVerifyJsonMeta(out);
+                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath);
                     let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
                     let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                    let verdict = evalModeVerdict(ModeVerifyOk, exec, true, stderrOk, true, true, jsonValid, verifyOk, true);
+                    let verdict = evalModeVerdict(
+                        ModeVerifyOk, exec, false, stderrOk,
+                        false, false, false, false,
+                        false, false,
+                        schemaOk, verifyOk, false
+                    );
                     let det =
-                        if (verdict == FrJsonParseErr) {
-                            f"  {jsonErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        if (verdict == FrVerifySchemaErr) {
+                            f"  {schemaErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else if (verdict == FrVerifyOkFalse) {
-                            let obs = summarizeFailedObligations(rootOpt);
+                            let obs = summarizeFailedObligations(obsList);
                             f"  verify reported ok=false:\n{obs}"
                         } else if (verdict == FrStderrMissing) {
                             let m = match missingErr { Some(s) -> s, None -> "" };
@@ -739,27 +1154,29 @@ def runSingleTest(
                 },
                 ModeVerifyFail -> {
                     let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
-                    let (jsonValid, verifyOk, rootOpt, jsonErr) = extractVerifyJsonMeta(out);
-                    let (matchOk, matchErr) = match rootOpt {
-                        Some(root) ->
-                            if (jsonValid) verifyExpectationsMatch(root, spec.tsExpectVerifyFail)
-                            else (false, jsonErr),
-                        None -> (false, jsonErr),
-                    };
+                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath);
+                    let (matchOk, matchErr) =
+                        if (schemaOk) verifyExpectationsMatch(obsList, spec.tsExpectVerifyFail)
+                        else (false, schemaErr);
                     let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
                     let stderrOk = match missingErr { None -> true, Some(_) -> false };
-                    let verdict = evalModeVerdict(ModeVerifyFail, exec, true, stderrOk, true, true, jsonValid, verifyOk, matchOk);
+                    let verdict = evalModeVerdict(
+                        ModeVerifyFail, exec, false, stderrOk,
+                        false, false, false, false,
+                        false, false,
+                        schemaOk, verifyOk, matchOk
+                    );
                     let det =
                         if (verdict == FrUnexpectedSuccess) {
-                            "  expected verify failure (non-zero exit), but verify succeeded\n"
+                            "  expected verify failure (exit 1), but verify succeeded\n"
                                 + formatSnippet("stdout", out)
-                        } else if (verdict == FrJsonParseErr) {
-                            f"  {jsonErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else if (verdict == FrVerifySchemaErr) {
+                            f"  {schemaErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else if (verdict == FrVerifyOkUnexpected) {
                             "  verify exited non-zero but JSON reported ok=true\n" + formatSnippet("stdout", out)
                         } else if (verdict == FrVerifySpecMissing) {
-                            let obs = summarizeFailedObligations(rootOpt);
+                            let obs = summarizeFailedObligations(obsList);
                             f"  {matchErr}\n  actual non-proved obligations:\n{obs}"
                         } else if (verdict == FrStderrMissing) {
                             let m = match missingErr { Some(s) -> s, None -> "" };
@@ -841,8 +1258,8 @@ def executeAllTests(
         let placeholder = TestResult {
             trRelPath: "",
             trMode: ModeRun,
-            trReason: FrNone,
-            trDetail: "",
+            trReason: FrSpawnErr,
+            trDetail: "internal error: missing worker result",
             trDurationMs: 0,
         };
         let ordered = arrayNew(total, placeholder);
@@ -1063,13 +1480,25 @@ def main(): Void = {
         exit(0)
     };
 
-    if (!isDir(cfg.ccDir)) {
+    let startCwd = match resolveStartCwd() {
+        Err(e) -> {
+            eprintLn(f"compiletest: error: {e}");
+            exit(2);
+            panic("unreachable")
+        },
+        Ok(d) -> d,
+    };
+    let absDir = resolveAbsPath(startCwd, cfg.ccDir);
+    let absCompiler = resolveAbsPath(startCwd, cfg.ccCompiler);
+    let absRuntime = resolveAbsPath(startCwd, cfg.ccRuntime);
+
+    if (!isDir(absDir)) {
         eprintLn(f"compiletest: error: test directory does not exist: {cfg.ccDir}");
         exit(2)
     };
 
     let discovered: Vec (String, String) = vecNew();
-    match discoverRecursive(cfg.ccDir, "", discovered) {
+    match discoverRecursive(absDir, "", discovered) {
         Err(e) -> {
             eprintLn(f"compiletest: error: {e}");
             exit(2)
@@ -1110,12 +1539,12 @@ def main(): Void = {
         exit(0)
     };
 
-    if (!fileExists(cfg.ccCompiler)) {
+    if (!fileExists(absCompiler)) {
         eprintLn(f"compiletest: error: compiler binary not found: {cfg.ccCompiler}");
         exit(2)
     };
 
-    // Parse all selected test headers first so syntax/directive errors fail fast
+    // Parse all selected test headers first so directive errors fail fast
     let specsRev: Cell (List TestSpec) = cell Nil;
     let parseErrs = cell 0;
     let pCur = cell selected;
@@ -1124,7 +1553,7 @@ def main(): Void = {
         match @pCur {
             Nil -> pDone <- true,
             Cons((absP, relP), rest) -> {
-                match parseTestFile(absP, relP) {
+                match parseTestFile(absDir, absP, relP) {
                     Ok(sp) -> specsRev <- Cons(sp, @specsRev),
                     Err(e) -> {
                         eprintLn(f"PARSE-ERR {e}");
@@ -1146,7 +1575,7 @@ def main(): Void = {
     let runNonce = f"{nowMs()}_{monotonicNanos()}";
 
     let tStart = monotonicMs();
-    let results = executeAllTests(specs, cfg.ccCompiler, cfg.ccRuntime, timeoutMs, jobs, runNonce, cfg.ccKeepTmp);
+    let results = executeAllTests(specs, absCompiler, absRuntime, timeoutMs, jobs, runNonce, cfg.ccKeepTmp);
     let elapsedMs = monotonicMs() - tStart;
 
     let passed = cell 0;
