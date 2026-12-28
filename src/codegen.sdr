@@ -37,7 +37,7 @@ use core.{
     isStackAlloc, fnHasStackAlloc, isRecursiveAdt
 }
 use core.rc.classify.{RtkNone}
-use core.rc.kernel.{RcBiasedMt, rcExternIsForeignBoxLink, rcBytesFfiRequiresOwnerPin, rcBytesFfiRequiresBorrowGuard, rcLocalBindingStorageClass, rcStackAllocHeaderPolicy}
+use core.rc.kernel.{RcBiasedMt, BytesFfiMetaAccess, BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell, rcExternIsForeignBoxLink, rcBytesFfiMetaPlan, rcBytesMetaBorrowMask, rcBytesMetaGenMask, rcLocalBindingStorageClass, rcStackAllocHeaderPolicy}
 use codegen.shared.{
     strLastIndexOfByte, eachListIndexed, eachZippedIndexed, extractAdtNameAndArgs,
     cguHashStr, resolveFnOwnerName, cguUserModKey, estimateTermWeight,
@@ -2267,9 +2267,10 @@ def emitLoadBytesRawBuf(
     fctx: FnEmitCtx,
     bytesTy: Type,
     bytesObj: String
-): (String, String, Option (String, String)) = {
+): (Bool, String, String, Option (String, String)) = {
     let bytesLlvmTy = getValLlvmType(mctx.mcLayout, bytesTy);
     let (adtName, typeArgs) = extractAdtNameAndArgs(mctx.mcAdtReg, bytesTy, "std.bytes.Bytes");
+    let isBytesArg = adtName == "std.bytes.Bytes";
     let (rawIsForeignPtr, hasMetaField) = match mapGet(mctx.mcAdtReg, adtName) {
         Some(ai) -> match ai.variants {
             Cons(vi, _) -> {
@@ -2287,21 +2288,45 @@ def emitLoadBytesRawBuf(
         },
         None -> (false, false),
     };
+    let isUnboxedStruct = bytesLlvmTy != "ptr";
+    let inlineSpecOpt = if (isUnboxedStruct) None else lookupInlineCellAdtSpec(mctx.mcLayout, bytesTy);
+    let (hasInlineCellSpec, metaFieldIsInline) = match inlineSpecOpt {
+        Some(spec) -> {
+            let metaInl = match spec.icaFieldElems {
+                Cons(_, Cons(_, Cons(_, Cons(Some(_), _)))) -> true,
+                _ -> false,
+            };
+            (true, metaInl)
+        },
+        None -> (false, false),
+    };
+    let (needsOwnerPin, metaAccess, metaIdx) = rcBytesFfiMetaPlan(
+        isFreestandingMode(),
+        isBytesArg,
+        hasMetaField,
+        isUnboxedStruct,
+        hasInlineCellSpec,
+        metaFieldIsInline
+    );
     let (ownerPtr, rawFieldVal, metaOpt) =
-        if (bytesLlvmTy != "ptr") {
+        if (isUnboxedStruct) {
             let cellPtr = emitAssign(fctx, "extractvalue " + bytesLlvmTy + " " + bytesObj + ", 0");
             let loaded = emitLoadMeta(fctx, "ptr", cellPtr, tbaaCell(mctx, if (rawIsForeignPtr) TyCon("ForeignPtr") else TyCon("Ptr")), "");
-            let mOpt =
-                if (hasMetaField) {
-                    let metaCellPtr = emitAssign(fctx, "extractvalue " + bytesLlvmTy + " " + bytesObj + ", 3");
+            let mOpt = match metaAccess {
+                BfMetaExtractCell -> {
+                    let metaCellPtr = emitAssign(fctx, "extractvalue " + bytesLlvmTy + " " + bytesObj + ", " + intToStr(metaIdx));
                     Some((metaCellPtr, metaCellPtr))
-                } else None;
+                },
+                BfMetaNone -> None,
+                BfMetaInlineSlot -> None,
+                BfMetaBoxedCell -> None,
+            };
             (cellPtr, loaded, mOpt)
         } else {
             let (adtStorageTy, _, payloadOff) = emittedAdtStorageWithOff(mctx, adtName, typeArgs);
             let payloadPtr = emitAdtPayloadPtr(fctx, adtStorageTy, bytesObj, payloadOff);
             let elemTy = if (rawIsForeignPtr) TyCon("ForeignPtr") else TyCon("Ptr");
-            let (loaded, mOpt) = match lookupInlineCellAdtSpec(mctx.mcLayout, bytesTy) {
+            let (loaded, mOpt) = match inlineSpecOpt {
                 Some(spec) -> {
                     let (_, _, _, payloadStructTy) = emittedInlinePayload(mctx, bytesTy, adtName, typeArgs);
                     let rawLoaded = match spec.icaFieldElems {
@@ -2315,19 +2340,19 @@ def emitLoadBytesRawBuf(
                             emitLoadMeta(fctx, "ptr", cellPtr, tbaaCell(mctx, elemTy), "")
                         },
                     };
-                    let metaRes =
-                        if (!hasMetaField) None
-                        else match spec.icaFieldElems {
-                            Cons(_, Cons(_, Cons(_, Cons(Some(_), _)))) -> {
-                                let metaSlotPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, 3);
-                                Some((bytesObj, metaSlotPtr))
-                            },
-                            _ -> {
-                                let mFieldPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, 3);
-                                let mCellPtr = emitLoadMeta(fctx, "ptr", mFieldPtr, tbaaAdtField(mctx, false), "");
-                                Some((mCellPtr, mCellPtr))
-                            },
-                        };
+                    let metaRes = match metaAccess {
+                        BfMetaInlineSlot -> {
+                            let metaSlotPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, metaIdx);
+                            Some((bytesObj, metaSlotPtr))
+                        },
+                        BfMetaBoxedCell -> {
+                            let mFieldPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, metaIdx);
+                            let mCellPtr = emitLoadMeta(fctx, "ptr", mFieldPtr, tbaaAdtField(mctx, false), "");
+                            Some((mCellPtr, mCellPtr))
+                        },
+                        BfMetaNone -> None,
+                        BfMetaExtractCell -> None,
+                    };
                     (rawLoaded, metaRes)
                 },
                 None -> {
@@ -2335,13 +2360,16 @@ def emitLoadBytesRawBuf(
                     let fieldPtr = emitStructFieldPtr(fctx, structTy, payloadPtr, 0);
                     let cellPtr = emitLoadMeta(fctx, "ptr", fieldPtr, tbaaAdtField(mctx, false), "");
                     let rawLoaded = emitLoadMeta(fctx, "ptr", cellPtr, tbaaCell(mctx, elemTy), "");
-                    let metaRes =
-                        if (!hasMetaField) None
-                        else {
-                            let mFieldPtr = emitStructFieldPtr(fctx, structTy, payloadPtr, 3);
+                    let metaRes = match metaAccess {
+                        BfMetaBoxedCell -> {
+                            let mFieldPtr = emitStructFieldPtr(fctx, structTy, payloadPtr, metaIdx);
                             let mCellPtr = emitLoadMeta(fctx, "ptr", mFieldPtr, tbaaAdtField(mctx, false), "");
                             Some((mCellPtr, mCellPtr))
-                        };
+                        },
+                        BfMetaNone -> None,
+                        BfMetaExtractCell -> None,
+                        BfMetaInlineSlot -> None,
+                    };
                     (rawLoaded, metaRes)
                 },
             };
@@ -2349,15 +2377,17 @@ def emitLoadBytesRawBuf(
         };
     if (rawIsForeignPtr) {
         let rawPtr = emitAssign(fctx, "call ptr " + rcCallee(mctx, "rc_foreign_ptr_get") + "(ptr " + rawFieldVal + ")");
-        (rawFieldVal, rawPtr, metaOpt)
-    } else (ownerPtr, rawFieldVal, metaOpt)
+        (needsOwnerPin, rawFieldVal, rawPtr, metaOpt)
+    } else (needsOwnerPin, ownerPtr, rawFieldVal, metaOpt)
 }
 
 def emitBytesFfiBorrowEnter(mctx: ModEmitCtx, fctx: FnEmitCtx, metaSlotPtr: String): Void = {
+    let borrowMask = intToStr(rcBytesMetaBorrowMask());
+    let genMask = intToStr(rcBytesMetaGenMask());
     let cellTbaa = tbaaCell(mctx, TyCon("Int"));
     let st0 = emitLoadMeta(fctx, "i64", metaSlotPtr, cellTbaa, "");
-    let b0 = emitAssign(fctx, "and i64 " + st0 + ", 1048575");
-    let ok = emitAssign(fctx, "icmp ult i64 " + b0 + ", 1048575");
+    let b0 = emitAssign(fctx, "and i64 " + st0 + ", " + borrowMask);
+    let ok = emitAssign(fctx, "icmp ult i64 " + b0 + ", " + borrowMask);
     let okBlk = appendBlock(fctx, "bytes_ffi_borrow_ok");
     let ovBlk = appendBlock(fctx, "bytes_ffi_borrow_ov");
     emitCondBr(fctx, ok, okBlk, ovBlk);
@@ -2366,20 +2396,22 @@ def emitBytesFfiBorrowEnter(mctx: ModEmitCtx, fctx: FnEmitCtx, metaSlotPtr: Stri
     emitLine(fctx, "call void " + rcCallee(mctx, "sdr_panic_len") + "(ptr " + ovMsg + ")");
     emitTermLine(fctx, "unreachable");
     setInsertBlock(fctx, okBlk);
-    let hi0 = emitAssign(fctx, "and i64 " + st0 + ", -1048576");
+    let hi0 = emitAssign(fctx, "and i64 " + st0 + ", " + genMask);
     let b1 = emitAssign(fctx, "add nuw nsw i64 " + b0 + ", 1");
     let st1 = emitAssign(fctx, "or i64 " + hi0 + ", " + b1);
     emitStoreMeta(fctx, "i64", st1, metaSlotPtr, cellTbaa)
 }
 
 def emitBytesFfiBorrowExit(mctx: ModEmitCtx, fctx: FnEmitCtx, metaSlotPtr: String): Void = {
+    let borrowMask = intToStr(rcBytesMetaBorrowMask());
+    let genMask = intToStr(rcBytesMetaGenMask());
     let cellTbaa = tbaaCell(mctx, TyCon("Int"));
     let st0 = emitLoadMeta(fctx, "i64", metaSlotPtr, cellTbaa, "");
-    let b0 = emitAssign(fctx, "and i64 " + st0 + ", 1048575");
+    let b0 = emitAssign(fctx, "and i64 " + st0 + ", " + borrowMask);
     let pos = emitAssign(fctx, "icmp ugt i64 " + b0 + ", 0");
     let bDec = emitAssign(fctx, "sub i64 " + b0 + ", 1");
     let bNext = emitAssign(fctx, "select i1 " + pos + ", i64 " + bDec + ", i64 0");
-    let hi0 = emitAssign(fctx, "and i64 " + st0 + ", -1048576");
+    let hi0 = emitAssign(fctx, "and i64 " + st0 + ", " + genMask);
     let st1 = emitAssign(fctx, "or i64 " + hi0 + ", " + bNext);
     emitStoreMeta(fctx, "i64", st1, metaSlotPtr, cellTbaa)
 }
@@ -2944,22 +2976,21 @@ def genExprCore(
                                             else emitAssign(fctx, "call ptr " + rcCallee(mctx, "rc_foreign_ptr_get") + "(ptr " + unwrappedVal + ")")
                                         },
                                         (TyCon("std.bytes.Bytes"), _) -> {
-                                            let (ownerPtr, rawBuf, metaOpt) = emitLoadBytesRawBuf(mctx, fctx, innerExpTy, unwrappedVal);
-                                            if (rcBytesFfiRequiresOwnerPin(isFreestandingMode(), true)) {
+                                            let (needsOwnerPin, ownerPtr, rawBuf, metaOpt) = emitLoadBytesRawBuf(mctx, fctx, innerExpTy, unwrappedVal);
+                                            if (needsOwnerPin) {
                                                 emitRcDupPtr(mctx, fctx, ownerPtr, RcBiasedMt, true);
                                                 pinnedOwnersRev <- Cons(ownerPtr, @pinnedOwnersRev)
                                             };
                                             match metaOpt {
-                                                Some((metaOwnerPtr, metaSlotPtr))
-                                                    if (rcBytesFfiRequiresBorrowGuard(isFreestandingMode(), true, true)) -> {
-                                                        emitRcDupPtr(mctx, fctx, metaOwnerPtr, RcBiasedMt, true);
-                                                        pinnedOwnersRev <- Cons(metaOwnerPtr, @pinnedOwnersRev);
-                                                        keepAliveFpsRev <- Cons(metaOwnerPtr, @keepAliveFpsRev);
-                                                        keepAliveFpsRev <- Cons(metaSlotPtr, @keepAliveFpsRev);
-                                                        emitBytesFfiBorrowEnter(mctx, fctx, metaSlotPtr);
-                                                        borrowedBytesMetaRev <- Cons(metaSlotPtr, @borrowedBytesMetaRev)
-                                                    },
-                                                _ -> (),
+                                                Some((metaOwnerPtr, metaSlotPtr)) -> {
+                                                    emitRcDupPtr(mctx, fctx, metaOwnerPtr, RcBiasedMt, true);
+                                                    pinnedOwnersRev <- Cons(metaOwnerPtr, @pinnedOwnersRev);
+                                                    keepAliveFpsRev <- Cons(metaOwnerPtr, @keepAliveFpsRev);
+                                                    keepAliveFpsRev <- Cons(metaSlotPtr, @keepAliveFpsRev);
+                                                    emitBytesFfiBorrowEnter(mctx, fctx, metaSlotPtr);
+                                                    borrowedBytesMetaRev <- Cons(metaSlotPtr, @borrowedBytesMetaRev)
+                                                },
+                                                None -> (),
                                             };
                                             keepAliveFpsRev <- Cons(ownerPtr, @keepAliveFpsRev);
                                             keepAliveFpsRev <- Cons(rawBuf, @keepAliveFpsRev);

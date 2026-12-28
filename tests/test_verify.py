@@ -2232,6 +2232,12 @@ def _submit_d1_rc_w1_w3(
                 "rcResolveHeapPublishMode",
             ),
             (
+                "p1_resolve_heap_mode_drops_no_map_flags",
+                "        else rcTypeMayBePublishedWithoutReachMap(\n            effNonSend, publishedViaTrustedSend, isIncrementalDev, hasGcPin, programHasMtGlobal\n        );",
+                "        else rcTypeMayBePublishedWithoutReachMap(\n            effNonSend, publishedViaTrustedSend, false, false, false\n        );",
+                "rcResolveHeapPublishMode",
+            ),
+            (
                 "p1_mt_reach_allows_incremental",
                 "= !isIncrementalDev && !hasExportsOrCallbacks && !hadConservativeBailout",
                 "= !hasExportsOrCallbacks && !hadConservativeBailout",

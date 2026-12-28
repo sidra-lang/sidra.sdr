@@ -37792,16 +37792,18 @@ if grep -q "call ptr @rc_foreign_ptr_get(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; the
     echo "FAIL [bytes_inline_fp_raw_ir]: unexpected external @rc_foreign_ptr_get call in hot stdlib IR" >&2
     exit 1
 fi
-# Verify reentrant `bytesFillFrom` freeze is rejected (never commits stale count to new buffer)
+# Verify reentrant `bytesFillFrom` freeze is rejected (clears len on entry and never commits stale count)
 cat > "$TMP_DIR/reentrant_fill.sdr" << 'EOF'
-use std.bytes.{bytesFromString, bytesFillFrom, bytesFreeze, immBytesGet, bytesGet, bytesLen}
+use std.bytes.{bytesFromString, bytesFillFrom, bytesFreeze, bytesPushByte, immBytesGet, bytesGet, bytesLen}
 use sys.ffi.setByte
 def main(): Void = {
     let b = bytesFromString("A");
     let n = bytesFillFrom(b, 1, (p, _) -> {
+        if (bytesLen(b) != 0) panic("expected cleared len on entry");
         setByte(p, 0, 88);
+        bytesPushByte(b, 89);
         let frozen = bytesFreeze(b);
-        if (immBytesGet(frozen, 0) != 88) panic("bad frozen");
+        if (immBytesGet(frozen, 0) != 89) panic("bad frozen");
         1
     });
     printLn(f"unexpected {n} {bytesLen(b)} {bytesGet(b, 0)}")
@@ -37835,7 +37837,8 @@ case "$IMM_DENY_OUT" in
     *) echo "FAIL [imm_bytes_internal_ptr_denied]: unexpected diagnostic: $IMM_DENY_OUT" >&2; exit 1 ;;
 esac
 
-# Verify C ABI `extern(b: Bytes, cb)` synchronous callback invoking `bytesFreeze(b)` isolates snapshot (-O0 and -O2)
+# Verify C ABI `extern(b: Bytes, cb)` synchronous callback invoking `bytesFreeze(b)` isolates snapshot
+# AND returns active borrow count to 0 (verified via 1,048,576 calls on the same call site + nested borrow + IR check)
 cat > "$TMP_DIR/bytes_ffi_freeze.c" << 'EOF'
 #include <stdint.h>
 int64_t sdr_test_bytes_ffi_freeze_cb(uint8_t *buf, int64_t (*freeze_cb)(void)) {
@@ -37845,35 +37848,102 @@ int64_t sdr_test_bytes_ffi_freeze_cb(uint8_t *buf, int64_t (*freeze_cb)(void)) {
 }
 EOF
 cat > "$TMP_DIR/bytes_ffi_freeze.sdr" << 'EOF'
-use std.bytes.{Bytes, ImmBytes, bytesNew, bytesFromString, bytesPushStr, bytesFreeze, bytesLen, immBytesEmpty, immBytesGet}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesFromString, bytesPushStr, bytesFreeze, bytesWithPtr, bytesLen, immBytesEmpty, immBytesGet}
 use sys.ffi.{fnPtrTyped}
 
 extern "sdr_test_bytes_ffi_freeze_cb" def cBytesFfiFreeze(b: Bytes, cb: CFnPtr (() -> Int)): Int
 
 def gBuf: Cell Bytes = cell bytesNew()
 def gSnap: Cell ImmBytes = cell immBytesEmpty()
+def gIter: Cell Int = cell 0
 
-def freezeInCb(): Int = {
-    let snap = bytesFreeze(@gBuf);
-    gSnap <- snap;
-    immBytesGet(snap, 0)
+def freezeOrNoopCb(): Int = {
+    let k = @gIter;
+    gIter <- k + 1;
+    if (k == 0) {
+        let snap = bytesFreeze(@gBuf);
+        gSnap <- snap;
+        immBytesGet(snap, 0)
+    } else 0
 }
 
 def main(): Void = {
     let b = bytesFromString("BCDE");
     gBuf <- b;
-    let before = cBytesFfiFreeze(b, fnPtrTyped(freezeInCb));
+    let cbPtr = fnPtrTyped(freezeOrNoopCb);
+    // Single extern call site exercised 1,048,576 times (> 20-bit borrow limit 1,048,575):
+    // iter 0 freezes `b` inside C callback (detects missing enter);
+    // iters 1..1048575 verify borrow exit returns count to 0 (missing exit hits limit panic).
+    let before = cell 0;
+    let i = cell 0;
+    while (@i < 1048576) {
+        let cur = @i;
+        let r = cBytesFfiFreeze(b, cbPtr);
+        if (cur == 0) before <- r else ();
+        i <- cur + 1
+    };
     let after = immBytesGet(@gSnap, 0);
-    // Verify borrow count returned to 0 after extern call and subsequent freeze works normally
+    // Nested `bytesWithPtr` + C ABI borrow with callback freeze
+    let b2 = bytesFromString("MNOP");
+    gBuf <- b2;
+    gIter <- 0;
+    let nestedBefore = bytesWithPtr(b2, (_, _) -> cBytesFfiFreeze(b2, cbPtr));
+    let nestedAfter = immBytesGet(@gSnap, 0);
     bytesPushStr(b, "XY");
     let post = bytesFreeze(b);
-    printLn(f"{before}|{after}|{bytesLen(b)}|{immBytesGet(post, 0)}")
+    printLn(f"{@before}|{after}|{bytesLen(b)}|{immBytesGet(post, 0)}|{nestedBefore}|{nestedAfter}")
 }
 EOF
 for _opt in O0 O2; do
     "$SIDRA_BIN" --no-project --no-cache "-$_opt" -e "$TMP_DIR/bytes_ffi_freeze.sdr" -o "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll"
+    python3 - "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll" "$_opt" <<'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+opt = sys.argv[2]
+calls = [m.start() for m in re.finditer(r"call i64 @sdr_test_bytes_ffi_freeze_cb\(", ir)]
+if not calls:
+    raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}]: missing @sdr_test_bytes_ffi_freeze_cb call")
+for idx, pos in enumerate(calls):
+    fn_start = ir.rfind("define ", 0, pos)
+    fn_end = ir.find("\n}\n", pos)
+    if fn_start < 0 or fn_end < 0:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}]: could not locate enclosing function")
+    pre = ir[fn_start:pos]
+    post = ir[pos:fn_end]
+    # Enter check before C call: 20-bit borrow mask, limit check, 42-bit gen mask, +1, store to meta slot
+    for pat, label in [
+        (r"and i64 %\w+, 1048575", "enter borrow mask"),
+        (r"icmp ult i64 %\w+, 1048575", "enter borrow limit check"),
+        (r"and i64 %\w+, 4611686018426339328", "enter 62-bit gen mask"),
+        (r"add nuw nsw i64 %\w+, 1", "enter borrow +1"),
+    ]:
+        if not re.search(pat, pre):
+            raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing {label} before C call")
+    enter_stores = list(re.finditer(r"store i64\s*(%\w+),\s*ptr\s*(%\w+)", pre))
+    if not enter_stores:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing enter store before C call")
+    meta_slot = enter_stores[-1].group(2)
+    # Exit check after C call: 20-bit borrow mask, >0 guard, -1, select, 62-bit gen mask, store to SAME meta slot before rc_drop
+    for pat, label in [
+        (r"and i64 %\w+, 1048575", "exit borrow mask"),
+        (r"icmp ugt i64 %\w+, 0", "exit >0 guard"),
+        (r"sub i64 %\w+, 1", "exit borrow -1"),
+        (r"select i1 %\w+, i64 %\w+, i64 0", "exit clamp select"),
+        (r"and i64 %\w+, 4611686018426339328", "exit 62-bit gen mask"),
+    ]:
+        if not re.search(pat, post):
+            raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing {label} after C call")
+    m_store = re.search(r"store i64\s*%\w+,\s*ptr\s*" + re.escape(meta_slot) + r"(?!\w)", post)
+    m_drop = re.search(r"call void @__sdr_rc_drop_\w+\(ptr\s+" + re.escape(meta_slot) + r"\)", post)
+    if not m_store:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing exit store to {meta_slot} after C call")
+    if not m_drop:
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: missing pinned owner drop for {meta_slot}")
+    if m_store.start() > m_drop.start():
+        raise SystemExit(f"FAIL [bytes_ffi_freeze_ir_{opt}#{idx}]: exit store occurred after pinned owner drop")
+PY
     $CC $HOST_CC_TARGET "-$_opt" -Wno-override-module -x ir "$TMP_DIR/bytes_ffi_freeze_${_opt}.ll" -x c "$TMP_DIR/bytes_ffi_freeze.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT"
-    assert_eq "bytes_ffi_freeze_${_opt}" "66|66|0|88" "$("$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT")"
+    assert_eq "bytes_ffi_freeze_${_opt}" "66|66|0|88|77|77" "$("$TMP_DIR/bytes_ffi_freeze_${_opt}$EXE_EXT")"
 done
 
 # POSIX FIFO non-blocking open regression: `readFdOpen` must return Err immediately without blocking
@@ -38031,6 +38101,39 @@ pub verified def badBytesBorrowEnterAllowsSteal(st: Int): Int
         && (r & 1048575) > 0
         && ((r & 1048575) != 0)
 = st
+"""),
+    ("badBytesStateBumpGenXor", """
+pub verified def badBytesStateBumpGenXor(st: Int): Int
+    requires ((st >>> 20) & 4398046511103) < 4398046511103
+    ensures r ->
+        (r & 1048575) == (st & 1048575)
+        && ((r >>> 20) & 4398046511103) == ((st >>> 20) & 4398046511103) + 1
+        && ((r >>> 20) & 4398046511103) > ((st >>> 20) & 4398046511103)
+= st ^ 1048576
+"""),
+    ("badBytesFfiMetaPlanWrongLayout", """
+pub data BfLayout { BfNone, BfExtract, BfInline, BfBoxed } : Eq
+pub verified def badBytesFfiMetaPlanWrongLayout(
+    isFreestanding: Bool,
+    isBytesArg: Bool,
+    hasMetaField: Bool,
+    isUnboxedStruct: Bool,
+    hasInlineCellSpec: Bool,
+    metaFieldIsInline: Bool
+): (Bool, BfLayout, Int)
+    ensures res -> match res {
+        (needsPin, metaAccess, metaIdx) ->
+            (needsPin <==> (!isFreestanding && isBytesArg))
+            && ((metaAccess != BfNone) <==> (!isFreestanding && isBytesArg && hasMetaField))
+            && ((metaAccess != BfNone) ==> (needsPin && metaIdx == 3))
+            && (((!isFreestanding && isBytesArg && hasMetaField) && isUnboxedStruct) ==> metaAccess == BfExtract)
+    }
+= {
+    let needsPin = !isFreestanding && isBytesArg;
+    let needsGuard = !isFreestanding && isBytesArg && hasMetaField;
+    if (!needsGuard) (needsPin, BfNone, -1)
+    else (needsPin, BfBoxed, 3)
+}
 """),
 ]
 
