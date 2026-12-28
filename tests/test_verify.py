@@ -2806,6 +2806,24 @@ def _submit_d1_rc_w1_w3(
                 "= if (false && memberInDirtyScc) baseRank",
                 "rcClsSigRankFold",
             ),
+            (
+                "p5_escape_upd_worklist_skips_sig",
+                "= hasParamSeed || hasGrownOrInvalidatedSig || closedWorldChanged || poisonArityChanged",
+                "= hasParamSeed || closedWorldChanged || poisonArityChanged",
+                "rcEscapeUpdateNeedsWorklist",
+            ),
+            (
+                "p5_escape_upd_worklist_skips_cw",
+                "= hasParamSeed || hasGrownOrInvalidatedSig || closedWorldChanged || poisonArityChanged",
+                "= hasParamSeed || hasGrownOrInvalidatedSig || poisonArityChanged",
+                "rcEscapeUpdateNeedsWorklist",
+            ),
+            (
+                "p5_escape_upd_worklist_skips_poison",
+                "= hasParamSeed || hasGrownOrInvalidatedSig || closedWorldChanged || poisonArityChanged",
+                "= hasParamSeed || hasGrownOrInvalidatedSig || closedWorldChanged",
+                "rcEscapeUpdateNeedsWorklist",
+            ),
         ]
 
         def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
