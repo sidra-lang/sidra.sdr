@@ -62,15 +62,19 @@ use core.facts.{
 use core.escape.{EscapeTable, lookupParamEscapeRank, InlineCellAdtSpec, InlineCellPlan, adtInstKey}
 use core.layout.{
     layoutOverflowError, LayoutEnv, newLayoutEnv,
-    isAdtSidraTypeIn, isNoscanElemTypeIn, unwrapTransparentTypeIn,
-    unboxedAdtSpecIn, unboxedAdtFieldsIn,
+    isAdtSidraTypeIn, isNoscanElemTypeIn, unwrapTransparentTypeIn, isZstTypeIn,
+    unboxedAdtSpecIn, unboxedAdtFieldsIn, nullableBoxedAdtSpecIn,
+    findNullNicheSentinel, fieldNicheStructElemsIn,
+    scalarNicheDefaultByte, unboxedNullaryVariantIsAllZeroBits,
+    BoxedDefaultKind, BdkZeroNull, BdkNullaryTag0Const, BdkStaticBoxTag0, boxedAdtDefaultDecision,
     typeSizeAndAlignIn, structSizeAndAlignIn,
     taggedUnionWordCount, taggedUnionStorageBytes, taggedUnionPayloadOffset,
     checkCoreProgramLayoutsCollectErrors, validateFreestandingCoreProgramLayouts
 }
 pub use core.layout.{
-    UnboxedAdtKind, UaZst, UaTransparent, UaNullNiche, UaEnum, UaStruct, UaTaggedFlat, UaTaggedOverlap,
-    UnboxedVariantSlice, UnboxedAdtSpec, unwrapTransparentTypeIn, enumStorageBytesForSpec
+    UnboxedAdtKind, UaZst, UaTransparent, UaNullNiche, UaScalarNiche, UaFieldNiche, UaEnum, UaStruct, UaTaggedFlat, UaTaggedOverlap,
+    UnboxedVariantSlice, UnboxedAdtSpec, NullableBoxedSpec,
+    unwrapTransparentTypeIn, enumStorageBytesForSpec, findNullNicheSentinel, fieldNicheStructElemsIn, isZstTypeIn
 }
 use codegen.shared.{
     strLastIndexOfByte, floatToHex16, eachListIndexed, isVoidTy, tyConName,
@@ -322,10 +326,31 @@ pub def inlineCellAdtHasScanned(lc: CodegenLayoutCtx, ty: Type): Bool = match lo
 pub def findUnboxedVariant(vs: List UnboxedVariantSlice, tag: Int): Option UnboxedVariantSlice =
     findMap(vs, v -> if (v.uvTag == tag) Some(v) else None)
 
+pub def nullNicheSentinelLit(ptrSize: Int, sentinel: Int): String =
+    if (sentinel == 0) "null"
+    else if (ptrSize == 4) "inttoptr (i32 " + intToStr(sentinel) + " to ptr)"
+    else "inttoptr (i64 " + intToStr(sentinel) + " to ptr)"
+
 pub def nullNicheSentinelVal(ptrSize: Int, spec: UnboxedAdtSpec): String =
-    if (spec.uaNullSentinel == 0) "null"
-    else if (ptrSize == 4) "inttoptr (i32 1 to ptr)"
-    else "inttoptr (i64 1 to ptr)"
+    nullNicheSentinelLit(ptrSize, spec.uaNullSentinel)
+
+pub def fieldNicheNullConst(lc: CodegenLayoutCtx, ptrSize: Int, spec: UnboxedAdtSpec, sentinel: Int): String = {
+    let elemTys = fieldNicheStructElemsIn(lc.clcEnv, spec);
+    let sentLit = nullNicheSentinelLit(ptrSize, sentinel);
+    let partsRev = cell Nil;
+    let idx = cell 0;
+    forEach(elemTys, (ft: Type) -> {
+        let i = @idx;
+        if (i == spec.uaNicheFieldIdx) {
+            partsRev <- Cons("ptr " + sentLit, @partsRev)
+        } else {
+            let fLlvm = getStructFieldLlvmType(lc, ft);
+            partsRev <- Cons(fLlvm + " " + llvmZeroValue(fLlvm), @partsRev)
+        };
+        idx <- i + 1
+    });
+    "{ " + strJoin(listRev(@partsRev), ", ") + " }"
+}
 
 pub def unboxedAdtSpec(lc: CodegenLayoutCtx, ty: Type): Option UnboxedAdtSpec =
     unboxedAdtSpecIn(lc.clcEnv, ty)
@@ -333,52 +358,8 @@ pub def unboxedAdtSpec(lc: CodegenLayoutCtx, ty: Type): Option UnboxedAdtSpec =
 pub def unboxedAdtFields(lc: CodegenLayoutCtx, ty: Type): Option (List Type) =
     unboxedAdtFieldsIn(lc.clcEnv, ty)
 
-// Tagless nullable boxed representation for 2-variant non-@repr(C) boxed ADTs
-// with exactly one nullary variant (represented as `null`, zero memory deref)
-// and one payload variant stored directly from byte offset 0 without a leading
-// `i32` tag word (e.g. `List a`: `Nil = null`, `Cons` = 24B instead of 32B).
-pub data NullableBoxedSpec {
-    NullableBoxedSpec {
-        nbNullTag: Int,
-        nbPayloadTag: Int,
-        nbPayloadFields: List Type,
-    },
-}
-
 pub def nullableBoxedAdtSpec(lc: CodegenLayoutCtx, ty: Type): Option NullableBoxedSpec =
-    if (!isAdtSidraType(lc, ty)) None
-    else match unboxedAdtSpec(lc, ty) {
-        Some(_) -> None,
-        None -> {
-            let (adtName, typeArgs) = match ty {
-                TyCon(n) -> (n, Nil),
-                TyComp(_, _) -> (tyConName(ty), extractTypeArgs(ty)),
-                _ -> ("", Nil),
-            };
-            match mapGet(lc.clcAdtReg, adtName) {
-                None -> None,
-                Some(ainfo) ->
-                    if (ainfo.isCStruct) None
-                    else match ainfo.variants {
-                        Cons(v0, Cons(v1, Nil)) -> {
-                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                            let v0Empty = match v0.fieldTypes { Nil -> true, _ -> false };
-                            let v1Empty = match v1.fieldTypes { Nil -> true, _ -> false };
-                            if (v0Empty && !v1Empty) {
-                                let fs = substTypeList(v1.fieldTypes, sub);
-                                if (any(fs, typeHasTyVar)) None
-                                else Some(NullableBoxedSpec { nbNullTag: v0.tag, nbPayloadTag: v1.tag, nbPayloadFields: fs })
-                            } else if (!v0Empty && v1Empty) {
-                                let fs = substTypeList(v0.fieldTypes, sub);
-                                if (any(fs, typeHasTyVar)) None
-                                else Some(NullableBoxedSpec { nbNullTag: v1.tag, nbPayloadTag: v0.tag, nbPayloadFields: fs })
-                            } else None
-                        },
-                        _ -> None,
-                    },
-            }
-        },
-    }
+    nullableBoxedAdtSpecIn(lc.clcEnv, ty)
 
 pub def getNullableBoxedPayloadLayout(lc: CodegenLayoutCtx, nb: NullableBoxedSpec, ptrSize: Int): (String, Int, Int) = {
     let payTy = formatLlvmStructType(mapValLlvmTypes(lc, nb.nbPayloadFields));
@@ -429,11 +410,24 @@ def unboxedAdtLlvmType(lc: CodegenLayoutCtx, ty: Type): String = match unboxedAd
     Some(spec) -> match spec.uaKind {
         UaZst -> "i8",
         UaEnum -> enumLlvmTyForSpec(spec),
+        UaScalarNiche -> "i8",
         UaNullNiche -> "ptr",
         UaTransparent -> match spec.uaFlatFields {
             Cons(innerTy, Nil) -> getValLlvmType(lc, innerTy),
             _ -> "ptr",
         },
+        UaFieldNiche ->
+            if (spec.uaNicheFieldUnwrap) match spec.uaFlatFields {
+                Cons(innerTy, Nil) -> getValLlvmType(lc, innerTy),
+                _ -> "ptr",
+            } else match @spec.uaLlvmTy {
+                Some(rendered) -> rendered,
+                None -> {
+                    let rendered = formatLlvmStructType(mapValLlvmTypes(lc, spec.uaFlatFields));
+                    spec.uaLlvmTy <- Some(rendered);
+                    rendered
+                },
+            },
         _ -> match @spec.uaLlvmTy {
             Some(rendered) -> rendered,
             None -> {
@@ -521,21 +515,56 @@ def boxedAdtTag0Fields(lc: CodegenLayoutCtx, ty: Type): Option (List Type) =
                 None -> None,
                 Some(ainfo) -> match findMap(ainfo.variants, (v: VariantInfo) -> if (v.tag == 0) Some(v.fieldTypes) else None) {
                     None -> None,
-                    Some(Nil) -> match nullableBoxedAdtSpec(lc, ty) {
-                        Some(nb) if (nb.nbNullTag == 0) -> None,
-                        _ -> Some(Nil),
+                    Some(fts) -> {
+                        let (isNb, nbNullTag) = match nullableBoxedAdtSpec(lc, ty) {
+                            Some(nb) -> (true, nb.nbNullTag),
+                            None -> (false, -1),
+                        };
+                        let tag0HasFields = match fts { Nil -> false, _ -> true };
+                        let isRec = isRecursiveAdt(lc.clcEscape, adtName);
+                        match boxedAdtDefaultDecision(isNb, nbNullTag, tag0HasFields, isRec) {
+                            BdkZeroNull -> None,
+                            BdkNullaryTag0Const -> Some(Nil),
+                            BdkStaticBoxTag0 -> {
+                                let instFts = effectiveAdtFieldTypes(lc, ty, substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty))));
+                                if (any(instFts, typeHasTyVar)) None
+                                else Some(instFts)
+                            },
+                        }
                     },
-                    Some(fts) ->
-                        if (isRecursiveAdt(lc.clcEscape, adtName)) None
-                        else {
-                            let instFts = effectiveAdtFieldTypes(lc, ty, substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty))));
-                            if (any(instFts, typeHasTyVar)) None
-                            else Some(instFts)
-                        },
                 },
             }
         },
     }
+
+// Single source of truth for the 1-byte default value of `UaScalarNiche` (and recursively
+// through `UaTransparent` / `UaEnum` / `Bool` / `UaZst`), shared by `typeHasNonZeroDefault`,
+// `llvmZeroValForType`, and `collectZeroOverlapType`.
+def evalDefaultScalarByte(lc: CodegenLayoutCtx, ty: Type): Int = match unboxedAdtSpec(lc, ty) {
+    None -> 0,
+    Some(spec) -> match spec.uaKind {
+        UaZst -> 0,
+        UaEnum -> 0,
+        UaTransparent -> match spec.uaFlatFields {
+            Cons(innerTy, Nil) -> evalDefaultScalarByte(lc, innerTy),
+            _ -> 0,
+        },
+        UaScalarNiche -> match findNullNicheSentinel(spec, 0) {
+            Some(s) -> scalarNicheDefaultByte(true, s, 0, spec.uaNicheBase),
+            None -> {
+                let innerDef = match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
+                    Some(sv) -> match sv.uvFieldTys {
+                        Cons(innerTy, Nil) -> evalDefaultScalarByte(lc, innerTy),
+                        _ -> 0,
+                    },
+                    None -> 0,
+                };
+                scalarNicheDefaultByte(false, 0, innerDef, spec.uaNicheBase)
+            },
+        },
+        _ -> 0,
+    },
+}
 
 pub def typeHasNonZeroDefault(lc: CodegenLayoutCtx, ty: Type): Bool = match ty {
     TyTuple(es) -> any(es, et -> typeHasNonZeroDefault(lc, et)),
@@ -544,19 +573,27 @@ pub def typeHasNonZeroDefault(lc: CodegenLayoutCtx, ty: Type): Bool = match ty {
         Some(spec) -> match spec.uaKind {
             UaZst -> false,
             UaEnum -> false,
-            UaNullNiche ->
-                if (spec.uaNullTag == 0) (spec.uaNullSentinel != 0)
-                else match spec.uaFlatFields {
+            UaScalarNiche -> evalDefaultScalarByte(lc, ty) != 0,
+            UaNullNiche -> match findNullNicheSentinel(spec, 0) {
+                Some(s) -> s != 0,
+                None -> match spec.uaFlatFields {
                     Cons(innerTy, _) -> typeHasNonZeroDefault(lc, innerTy),
                     Nil -> false,
                 },
+            },
+            UaFieldNiche -> match findNullNicheSentinel(spec, 0) {
+                Some(s) -> s != 0,
+                None -> any(spec.uaFlatFields, ft -> typeHasNonZeroDefault(lc, ft)),
+            },
             UaTransparent -> match spec.uaFlatFields {
                 Cons(innerTy, _) -> typeHasNonZeroDefault(lc, innerTy),
                 Nil -> false,
             },
             UaStruct -> any(spec.uaFlatFields, ft -> typeHasNonZeroDefault(lc, ft)),
             UaTaggedFlat -> match findUnboxedVariant(spec.uaVariants, 0) {
-                Some(v0) -> any(v0.uvFieldTys, ft -> typeHasNonZeroDefault(lc, ft)),
+                Some(v0) ->
+                    if (v0.uvTag == spec.uaSomeTag) any(v0.uvFieldTys, ft -> typeHasNonZeroDefault(lc, ft))
+                    else false,
                 None -> false,
             },
             UaTaggedOverlap -> match findUnboxedVariant(spec.uaVariants, 0) {
@@ -640,6 +677,8 @@ def collectZeroOverlapType(
             Some(subSpec) -> match subSpec.uaKind {
                 UaZst -> packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, 0),
                 UaEnum -> { let w = enumStorageBytesForSpec(subSpec); packOverlapConstBits(scalarWords, unitBytes, scalarOff, w, w, 0) },
+                UaScalarNiche ->
+                    packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, evalDefaultScalarByte(lc, ty)),
                 UaTransparent -> match subSpec.uaFlatFields {
                     Cons(inner, Nil) -> collectZeroOverlapType(mctx, inner, ptrVals, scalarWords, unitBytes, scalarOff),
                     _ -> (),
@@ -647,14 +686,23 @@ def collectZeroOverlapType(
                 UaNullNiche ->
                     if (isNoscanElemType(lc, ty)) packOverlapConstBits(scalarWords, unitBytes, scalarOff, 8, 8, 0)
                     else vecPush(ptrVals, llvmZeroValForType(mctx, ty)),
+                UaFieldNiche -> match findNullNicheSentinel(subSpec, 0) {
+                    Some(s) -> {
+                        let elemTys = fieldNicheStructElemsIn(lc.clcEnv, subSpec);
+                        let sentLit = nullNicheSentinelLit(mctx.mcPtrSize, s);
+                        eachListIndexed(elemTys, (i: Int, ft: Type) ->
+                            if (i == subSpec.uaNicheFieldIdx) vecPush(ptrVals, sentLit)
+                            else collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff)
+                        )
+                    },
+                    None -> forEach(subSpec.uaFlatFields, ft ->
+                        collectZeroOverlapType(mctx, ft, ptrVals, scalarWords, unitBytes, scalarOff)),
+                },
                 UaStruct -> forEach(subSpec.uaFlatFields, ft ->
                     collectZeroOverlapType(mctx, ft, ptrVals, scalarWords, unitBytes, scalarOff)),
                 UaTaggedFlat -> {
                     packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, 0);
-                    let v0Active = match findUnboxedVariant(subSpec.uaVariants, 0) {
-                        Some(v0) -> listLen(v0.uvFieldTys) > 0,
-                        None -> false,
-                    };
+                    let v0Active = subSpec.uaSomeTag == 0;
                     match subSpec.uaFlatFields {
                         Cons(_, payFts) ->
                             if (v0Active) forEach(payFts, ft -> collectZeroOverlapType(mctx, ft, ptrVals, scalarWords, unitBytes, scalarOff))
@@ -728,6 +776,7 @@ def collectZeroInactiveOverlapType(
         Some(subSpec) -> match subSpec.uaKind {
             UaZst -> packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, 0),
             UaEnum -> { let w = enumStorageBytesForSpec(subSpec); packOverlapConstBits(scalarWords, unitBytes, scalarOff, w, w, 0) },
+            UaScalarNiche -> packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, 0),
             UaNullNiche ->
                 if (isNoscanElemType(lc, ty)) packOverlapConstBits(scalarWords, unitBytes, scalarOff, 8, 8, 0)
                 else vecPush(ptrVals, "null"),
@@ -842,21 +891,32 @@ pub def llvmZeroValForType(mctx: ModEmitCtx, ty: Type): String = {
             Some(spec) -> match spec.uaKind {
                 UaZst -> "0",
                 UaEnum -> "0",
-                UaNullNiche ->
-                    if (spec.uaNullTag == 0) nullNicheSentinelVal(mctx.mcPtrSize, spec)
-                    else match spec.uaFlatFields {
+                UaScalarNiche -> intToStr(evalDefaultScalarByte(lc, ty)),
+                UaNullNiche -> match findNullNicheSentinel(spec, 0) {
+                    Some(s) -> nullNicheSentinelLit(mctx.mcPtrSize, s),
+                    None -> match spec.uaFlatFields {
                         Cons(innerTy, _) -> llvmZeroValForType(mctx, innerTy),
                         Nil -> llvmZeroValue("ptr"),
                     },
+                },
+                UaFieldNiche -> match findNullNicheSentinel(spec, 0) {
+                    Some(s) -> fieldNicheNullConst(lc, mctx.mcPtrSize, spec, s),
+                    None ->
+                        if (spec.uaNicheFieldUnwrap) match spec.uaFlatFields {
+                            Cons(innerTy, _) -> llvmZeroValForType(mctx, innerTy),
+                            Nil -> "zeroinitializer",
+                        } else llvmZeroStructConst(mctx, spec.uaFlatFields, 0, listLen(spec.uaFlatFields)),
+                },
                 UaTransparent -> match spec.uaFlatFields {
                     Cons(innerTy, _) -> llvmZeroValForType(mctx, innerTy),
                     Nil -> "0",
                 },
                 UaStruct -> llvmZeroStructConst(mctx, spec.uaFlatFields, 0, listLen(spec.uaFlatFields)),
-                UaTaggedFlat -> match findUnboxedVariant(spec.uaVariants, 0) {
-                    Some(v0) -> llvmZeroStructConst(mctx, spec.uaFlatFields, v0.uvStartIdx, v0.uvStartIdx + listLen(v0.uvFieldTys)),
-                    None -> "zeroinitializer",
-                },
+                UaTaggedFlat ->
+                    if (spec.uaSomeTag == 0) match findUnboxedVariant(spec.uaVariants, 0) {
+                        Some(v0) -> llvmZeroStructConst(mctx, spec.uaFlatFields, v0.uvStartIdx, v0.uvStartIdx + listLen(v0.uvFieldTys)),
+                        None -> "zeroinitializer",
+                    } else "zeroinitializer",
                 UaTaggedOverlap -> match findUnboxedVariant(spec.uaVariants, 0) {
                     Some(v0) -> llvmZeroOverlapConst(mctx, spec, v0.uvFieldTys),
                     None -> "zeroinitializer",
@@ -1214,16 +1274,15 @@ pub def computeCodegenVariantGcMaskSExpr(lc: CodegenLayoutCtx, baseName: String,
     match unboxedAdtFields(lc, adtTy) {
         Some(_) -> "unboxed",
         None -> match nullableBoxedAdtSpec(lc, adtTy) {
-            Some(nb) -> match fieldTys {
-                Nil -> "null",
-                _ -> match computeFieldsGcMask64(lc, fieldTys, 0) {
+            Some(nb) ->
+                if (all(fieldTys, ft -> isZstTypeIn(lc.clcEnv, ft))) "null"
+                else match computeFieldsGcMask64(lc, fieldTys, 0) {
                     Some(m) -> "(tagless-mask " + intToStr(m) + ")",
                     None -> {
                         let (_, byteSz, _) = getNullableBoxedPayloadLayout(lc, nb, 8);
                         formatWideVariantGcMaskSExpr(lc, "tagless-wide-mask", "(tagless-mask 0)", "tagless-conservative", byteSz, fieldTys, 0)
                     },
                 },
-            },
             None ->
                 if (isTaglessSingleCtorAdt(lc.clcAdtReg, baseName)) {
                     match fieldTys {
@@ -2625,13 +2684,31 @@ pub def isAllZeroBitsTerm(lc: CodegenLayoutCtx, tm: TaggedTerm): Bool = match tm
     TmLit(LitFloat32(f)) -> f32ToBits32(f) == 0,
     TmLit(LitUnit) -> true,
     TmMakeData(_, tag, Nil, _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
-        Some(spec) -> if (spec.uaNullNiche) (tag == spec.uaNullTag && spec.uaNullSentinel == 0) else tag == 0,
+        Some(spec) -> {
+            let (hasSent, sentVal) = match findNullNicheSentinel(spec, tag) {
+                Some(s) -> (true, s),
+                None -> (false, 0),
+            };
+            unboxedNullaryVariantIsAllZeroBits(spec.uaKind, tag, hasSent, sentVal)
+        },
         None -> false,
     },
-    TmMakeData(_, _, Cons(arg, Nil), _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
+    TmMakeData(_, tag, Cons(arg, Nil), _, _) -> match unboxedAdtSpec(lc, schemeBody(tm.tscm)) {
         Some(spec) -> match spec.uaKind {
             UaTransparent -> isAllZeroBitsTerm(lc, arg),
-            _ -> false,
+            UaScalarNiche ->
+                if (tag == spec.uaSomeTag) isAllZeroBitsTerm(lc, arg)
+                else false,
+            UaZst -> match arg.tnode { TmLit(LitUnit) -> true, _ -> false },
+            UaNullNiche -> match findNullNicheSentinel(spec, tag) {
+                Some(0) -> match arg.tnode { TmLit(LitUnit) -> true, _ -> false },
+                _ -> false,
+            },
+            UaFieldNiche -> false,
+            UaEnum -> false,
+            UaStruct -> false,
+            UaTaggedFlat -> false,
+            UaTaggedOverlap -> false,
         },
         None -> false,
     },
@@ -2953,6 +3030,17 @@ pub def rangeMetaAdtTag(mctx: ModEmitCtx, nVariants: Int): String =
 pub def rangeMetaNonNegI64(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "range:i64:nonneg", "!{i64 0, i64 -9223372036854775808}"))
 
+pub def rangeMetaBoundedNonNegI64(mctx: ModEmitCtx, maxIncl: Int64): String =
+    if (maxIncl < 0 || maxIncl >= 9223372036854775807) rangeMetaNonNegI64(mctx)
+    else {
+        let hiExcl = maxIncl + 1;
+        "!" + intToStr(internMetaNode(
+            mctx,
+            "range:i64:0:" + intToStr(hiExcl),
+            "!{i64 0, i64 " + intToStr(hiExcl) + "}"
+        ))
+    }
+
 pub def rangeMetaFmtI64Len(mctx: ModEmitCtx): String =
     "!" + intToStr(internMetaNode(mctx, "range:i64:1:21", "!{i64 1, i64 21}"))
 
@@ -3146,6 +3234,7 @@ def isAdtNoUndefRec(lc: CodegenLayoutCtx, ty: Type, visiting: List String, depth
         Some(spec) -> match spec.uaKind {
             UaZst -> true,
             UaEnum -> true,
+            UaScalarNiche -> true,
             UaTaggedOverlap -> {
                 let key = typeToString(ty);
                 if (contains(visiting, key)) true
@@ -3610,6 +3699,7 @@ def countOverlapDbgVariantSlots(lc: CodegenLayoutCtx, ty: Type, ptrCnt: Cell Int
                 let w = enumStorageBytesForSpec(subSpec);
                 scalarOff <- alignUp(@scalarOff, w) + w
             },
+            UaScalarNiche -> { scalarOff <- alignUp(@scalarOff, 1) + 1 },
             UaNullNiche ->
                 if (isNoscanElemType(lc, ty)) { scalarOff <- alignUp(@scalarOff, 8) + 8 }
                 else { ptrCnt <- @ptrCnt + 1 },
@@ -3663,6 +3753,8 @@ def dbgEmitUnboxedAdtWithId(
         let bits = enumStorageBytesForSpec(spec) * 8;
         dbgEmitNode(mctx, structId, "!DIBasicType(name: \"" + escapeDbgStr(key) + "\", size: " + intToStr(bits) + ", encoding: DW_ATE_unsigned)")
     },
+    UaScalarNiche ->
+        dbgEmitNode(mctx, structId, "!DIBasicType(name: \"" + escapeDbgStr(key) + "\", size: 8, encoding: DW_ATE_unsigned)"),
     UaTransparent -> match spec.uaFlatFields {
         Cons(innerTy, Nil) -> {
             let innerId = dbgTypeForSidraTypeRec(mctx, innerTy, nextActive);
@@ -3674,6 +3766,8 @@ def dbgEmitUnboxedAdtWithId(
         let nicheName = "sdr_niche_adt<" + key + "|" + intToStr(spec.uaNullSentinel) + "|" + intToStr(spec.uaNullTag) + "|" + intToStr(spec.uaSomeTag) + ">";
         dbgEmitStructTypeRec(mctx, structId, nicheName, ["value"], spec.uaFlatFields, nextActive)
     },
+    UaFieldNiche ->
+        dbgEmitStructTypeRec(mctx, structId, "sdr_fniche_adt<" + key + ">", Nil, fieldNicheStructElemsIn(mctx.mcLayout.clcEnv, spec), nextActive),
     UaStruct -> {
         let adtBase = tyConName(ty);
         let fnames = match mapGet(mctx.mcAdtReg, adtBase) {
@@ -6369,13 +6463,17 @@ def emitCheckedDivOrRem(
     }
 }
 
-def emitMaskedShift(fctx: FnEmitCtx, is32: Bool, inst: String, lhs: String, rhs: String): String =
+def emitMaskedShift(fctx: FnEmitCtx, is32: Bool, inst: String, lhs: String, rhs: String, maskElide: Bool): String =
     if (is32) {
-        let m64 = emitAssign(fctx, "and i64 " + rhs + ", 31");
-        let cnt32 = emitAssign(fctx, "trunc i64 " + m64 + " to i32");
+        let cnt32 =
+            if (maskElide) emitAssign(fctx, "trunc i64 " + rhs + " to i32")
+            else {
+                let m64 = emitAssign(fctx, "and i64 " + rhs + ", 31");
+                emitAssign(fctx, "trunc i64 " + m64 + " to i32")
+            };
         emitAssign(fctx, inst + " i32 " + lhs + ", " + cnt32)
     } else {
-        let cnt64 = emitAssign(fctx, "and i64 " + rhs + ", 63");
+        let cnt64 = if (maskElide) rhs else emitAssign(fctx, "and i64 " + rhs + ", 63");
         emitAssign(fctx, inst + " i64 " + lhs + ", " + cnt64)
     }
 
@@ -6389,7 +6487,8 @@ pub def emitBinOperatorWithDivSafety(
     rhsProvenNonZero: Bool,
     ovProvenImpossible: Bool,
     provenNuw: Bool,
-    provenNsw: Bool
+    provenNsw: Bool,
+    shiftMaskElide: Bool
 ): String = {
     let tyName = match operandTy {
         TyCon(n) -> n,
@@ -6437,9 +6536,9 @@ pub def emitBinOperatorWithDivSafety(
         match op {
             OpDiv -> emitCheckedDivOrRem(mctx, fctx, is32, ity, true, lhs, rhs, rhsProvenNonZero, ovProvenImpossible),
             OpRem -> emitCheckedDivOrRem(mctx, fctx, is32, ity, false, lhs, rhs, rhsProvenNonZero, ovProvenImpossible),
-            OpShl -> emitMaskedShift(fctx, is32, "shl", lhs, rhs),
-            OpShr -> emitMaskedShift(fctx, is32, "ashr", lhs, rhs),
-            OpUshr -> emitMaskedShift(fctx, is32, "lshr", lhs, rhs),
+            OpShl -> emitMaskedShift(fctx, is32, "shl", lhs, rhs, shiftMaskElide),
+            OpShr -> emitMaskedShift(fctx, is32, "ashr", lhs, rhs, shiftMaskElide),
+            OpUshr -> emitMaskedShift(fctx, is32, "lshr", lhs, rhs, shiftMaskElide),
             _ -> {
                 let wrapFlags =
                     (if (provenNuw) " nuw" else "")
@@ -6811,15 +6910,48 @@ def isConstantRodataTermRec(
                         else match unboxedAdtSpec(lc, expectedTy) {
                             Some(spec) -> match spec.uaKind {
                                 UaZst -> tag == 0 && match fields { Nil -> true, _ -> false },
-                                UaEnum -> match fields { Nil -> match findVariantByTag(ainfo.variants, tag) { Some(_) -> true, None -> false }, _ -> false },
-                                UaNullNiche ->
-                                    if (tag == spec.uaNullTag) match fields { Nil -> true, _ -> false }
-                                    else if (tag == spec.uaSomeTag) match (fields, spec.uaFlatFields) {
-                                        (Cons(f0, Nil), Cons(innerTy, Nil)) ->
-                                            getValLlvmType(lc, innerTy) == "ptr"
-                                            && isConstantRodataTermRec(lc, adtReg, innerTy, f0, nodesLeft),
-                                        _ -> false,
-                                    } else false,
+                                UaEnum -> match findUnboxedVariant(spec.uaVariants, tag) {
+                                    Some(slice) -> isConstantRodataTermList(lc, adtReg, fields, slice.uvFieldTys, nodesLeft),
+                                    None -> false,
+                                },
+                                UaScalarNiche -> match findNullNicheSentinel(spec, tag) {
+                                    Some(_) -> match findUnboxedVariant(spec.uaVariants, tag) {
+                                        Some(slice) -> isConstantRodataTermList(lc, adtReg, fields, slice.uvFieldTys, nodesLeft),
+                                        None -> false,
+                                    },
+                                    None ->
+                                        if (tag == spec.uaSomeTag) match findUnboxedVariant(spec.uaVariants, tag) {
+                                            Some(slice) -> match (fields, slice.uvFieldTys) {
+                                                (Cons(f0, Nil), Cons(innerTy, Nil)) ->
+                                                    isConstantRodataTermRec(lc, adtReg, innerTy, f0, nodesLeft),
+                                                _ -> false,
+                                            },
+                                            None -> false,
+                                        } else false,
+                                },
+                                UaNullNiche -> match findNullNicheSentinel(spec, tag) {
+                                    Some(_) -> match findUnboxedVariant(spec.uaVariants, tag) {
+                                        Some(slice) -> isConstantRodataTermList(lc, adtReg, fields, slice.uvFieldTys, nodesLeft),
+                                        None -> false,
+                                    },
+                                    None ->
+                                        if (tag == spec.uaSomeTag) match (fields, spec.uaFlatFields) {
+                                            (Cons(f0, Nil), Cons(innerTy, Nil)) ->
+                                                getValLlvmType(lc, innerTy) == "ptr"
+                                                && isConstantRodataTermRec(lc, adtReg, innerTy, f0, nodesLeft),
+                                            _ -> false,
+                                        } else false,
+                                },
+                                UaFieldNiche -> match findNullNicheSentinel(spec, tag) {
+                                    Some(_) -> match findUnboxedVariant(spec.uaVariants, tag) {
+                                        Some(slice) -> isConstantRodataTermList(lc, adtReg, fields, slice.uvFieldTys, nodesLeft),
+                                        None -> false,
+                                    },
+                                    None ->
+                                        if (tag == spec.uaSomeTag)
+                                            isConstantRodataTermList(lc, adtReg, fields, spec.uaFlatFields, nodesLeft)
+                                        else false,
+                                },
                                 UaTransparent -> match (fields, spec.uaFlatFields) {
                                     (Cons(f0, Nil), Cons(innerTy, Nil)) ->
                                         isConstantRodataTermRec(lc, adtReg, innerTy, f0, nodesLeft),
@@ -6833,7 +6965,8 @@ def isConstantRodataTermRec(
                             },
                             None -> match nullableBoxedAdtSpec(lc, expectedTy) {
                                 Some(nb) ->
-                                    if (tag == nb.nbNullTag) match fields { Nil -> true, _ -> false }
+                                    if (tag == nb.nbNullTag)
+                                        isConstantRodataTermList(lc, adtReg, fields, nb.nbNullFieldTys, nodesLeft)
                                     else if (tag == nb.nbPayloadTag) {
                                         match fields {
                                             Nil -> false,
@@ -7152,6 +7285,23 @@ def collectRodataOverlapVal(
                         _ -> packOverlapConstBits(scalarWords, unitBytes, scalarOff, w, w, 0),
                     }
                 },
+                UaScalarNiche -> {
+                    let byteVal = match tm.tnode {
+                        TmMakeData(_, tag, fields, _, _) -> match findNullNicheSentinel(subSpec, tag) {
+                            Some(s) -> s,
+                            None -> match findUnboxedVariant(subSpec.uaVariants, subSpec.uaSomeTag) {
+                                Some(sv) -> match (fields, sv.uvFieldTys) {
+                                    (Cons(f0, _), Cons(innerTy, _)) ->
+                                        evalRodataScalarNicheByte(lc, innerTy, f0),
+                                    _ -> 0,
+                                },
+                                None -> 0,
+                            },
+                        },
+                        _ -> 0,
+                    };
+                    packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, byteVal)
+                },
                 UaTransparent -> match (tm.tnode, subSpec.uaFlatFields) {
                     (TmMakeData(_, _, Cons(f0, Nil), _, _), Cons(innerTy, Nil)) ->
                         collectRodataOverlapVal(mctx, innerTy, f0, ptrVals, scalarWords, unitBytes, scalarOff, constNodesOut),
@@ -7159,6 +7309,30 @@ def collectRodataOverlapVal(
                 },
                 UaNullNiche ->
                     vecPush(ptrVals, emitRodataConstVal(mctx, expectedTy, tm, constNodesOut)),
+                UaFieldNiche -> match tm.tnode {
+                    TmMakeData(_, tag, fields, _, _) -> match findNullNicheSentinel(subSpec, tag) {
+                        Some(s) -> {
+                            let elemTys = fieldNicheStructElemsIn(lc.clcEnv, subSpec);
+                            let sentLit = nullNicheSentinelLit(mctx.mcPtrSize, s);
+                            eachListIndexed(elemTys, (i: Int, ft: Type) ->
+                                if (i == subSpec.uaNicheFieldIdx) vecPush(ptrVals, sentLit)
+                                else collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff)
+                            )
+                        },
+                        None ->
+                            if (subSpec.uaNicheFieldUnwrap) match (fields, subSpec.uaFlatFields) {
+                                (Cons(f0, _), Cons(innerTy, _)) ->
+                                    collectRodataOverlapVal(mctx, innerTy, f0, ptrVals, scalarWords, unitBytes, scalarOff, constNodesOut),
+                                _ -> collectZeroInactiveOverlapType(lc, expectedTy, ptrVals, scalarWords, unitBytes, scalarOff),
+                            } else
+                                eachListIndexed(subSpec.uaFlatFields, (i: Int, ft: Type) ->
+                                    match lookupElem(fields, i) {
+                                        Some(ftm) -> collectRodataOverlapVal(mctx, ft, ftm, ptrVals, scalarWords, unitBytes, scalarOff, constNodesOut),
+                                        None -> collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff),
+                                    }),
+                    },
+                    _ -> collectZeroInactiveOverlapType(lc, expectedTy, ptrVals, scalarWords, unitBytes, scalarOff),
+                },
                 UaStruct -> match tm.tnode {
                     TmMakeData(_, _, fields, _, _) ->
                         eachListIndexed(subSpec.uaFlatFields, (i: Int, ft: Type) ->
@@ -7174,14 +7348,13 @@ def collectRodataOverlapVal(
                         packOverlapConstBits(scalarWords, unitBytes, scalarOff, 1, 1, tag);
                         match subSpec.uaFlatFields {
                             Cons(_, payFts) ->
-                                match fields {
-                                    Nil -> forEach(payFts, ft -> collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff)),
-                                    _ -> eachListIndexed(payFts, (i: Int, ft: Type) ->
-                                        match lookupElem(fields, i) {
-                                            Some(ftm) -> collectRodataOverlapVal(mctx, ft, ftm, ptrVals, scalarWords, unitBytes, scalarOff, constNodesOut),
-                                            None -> collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff),
-                                        }),
-                                },
+                                if (tag != subSpec.uaSomeTag)
+                                    forEach(payFts, ft -> collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff))
+                                else eachListIndexed(payFts, (i: Int, ft: Type) ->
+                                    match lookupElem(fields, i) {
+                                        Some(ftm) -> collectRodataOverlapVal(mctx, ft, ftm, ptrVals, scalarWords, unitBytes, scalarOff, constNodesOut),
+                                        None -> collectZeroInactiveOverlapType(lc, ft, ptrVals, scalarWords, unitBytes, scalarOff),
+                                    }),
                             Nil -> (),
                         }
                     },
@@ -7270,6 +7443,33 @@ def emitRodataOverlapFields(
     formatOverlapConstStruct(tag, spec, ptrVals, scalarWords)
 }
 
+def evalRodataScalarNicheByte(lc: CodegenLayoutCtx, expectedTy: Type, tm: TaggedTerm): Int =
+    match tm.tnode {
+        TmLit(LitBool(b)) -> if (b) 1 else 0,
+        TmMakeData(_, tag, fields, _, _) -> match unboxedAdtSpec(lc, expectedTy) {
+            Some(spec) -> match spec.uaKind {
+                UaEnum -> tag,
+                UaTransparent -> match (fields, spec.uaFlatFields) {
+                    (Cons(f0, _), Cons(innerTy, _)) -> evalRodataScalarNicheByte(lc, innerTy, f0),
+                    _ -> 0,
+                },
+                UaScalarNiche -> match findNullNicheSentinel(spec, tag) {
+                    Some(s) -> s,
+                    None -> match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
+                        Some(sv) -> match (fields, sv.uvFieldTys) {
+                            (Cons(f0, _), Cons(innerTy, _)) -> evalRodataScalarNicheByte(lc, innerTy, f0),
+                            _ -> 0,
+                        },
+                        None -> 0,
+                    },
+                },
+                _ -> 0,
+            },
+            None -> 0,
+        },
+        _ -> 0,
+    }
+
 def emitRodataConstVal(
     mctx: ModEmitCtx,
     expectedTy: Type,
@@ -7294,13 +7494,31 @@ def emitRodataConstVal(
                 Some(spec) -> match spec.uaKind {
                     UaZst -> "0",
                     UaEnum -> intToStr(tag),
-                    UaNullNiche -> {
-                        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
-                        if (tag == spec.uaNullTag) sent
-                        else match (fields, spec.uaFlatFields) {
+                    UaScalarNiche -> match findNullNicheSentinel(spec, tag) {
+                        Some(s) -> intToStr(s),
+                        None -> match findUnboxedVariant(spec.uaVariants, spec.uaSomeTag) {
+                            Some(sv) -> match (fields, sv.uvFieldTys) {
+                                (Cons(f0, _), Cons(innerTy, _)) ->
+                                    intToStr(evalRodataScalarNicheByte(mctx.mcLayout, innerTy, f0)),
+                                _ -> "0",
+                            },
+                            None -> "0",
+                        },
+                    },
+                    UaNullNiche -> match findNullNicheSentinel(spec, tag) {
+                        Some(s) -> nullNicheSentinelLit(mctx.mcPtrSize, s),
+                        None -> match (fields, spec.uaFlatFields) {
                             (Cons(f0, _), Cons(innerTy, _)) -> emitRodataConstVal(mctx, innerTy, f0, constNodesOut),
-                            _ -> sent,
-                        }
+                            _ -> nullNicheSentinelVal(mctx.mcPtrSize, spec),
+                        },
+                    },
+                    UaFieldNiche -> match findNullNicheSentinel(spec, tag) {
+                        Some(s) -> fieldNicheNullConst(mctx.mcLayout, mctx.mcPtrSize, spec, s),
+                        None ->
+                            if (spec.uaNicheFieldUnwrap) match (fields, spec.uaFlatFields) {
+                                (Cons(f0, _), Cons(innerTy, _)) -> emitRodataConstVal(mctx, innerTy, f0, constNodesOut),
+                                _ -> "zeroinitializer",
+                            } else emitRodataStructFieldList(mctx, fields, spec.uaFlatFields, constNodesOut),
                     },
                     UaTransparent -> match (fields, spec.uaFlatFields) {
                         (Cons(f0, _), Cons(innerTy, _)) -> emitRodataConstVal(mctx, innerTy, f0, constNodesOut),
@@ -7308,8 +7526,10 @@ def emitRodataConstVal(
                     },
                     UaStruct -> emitRodataStructFieldList(mctx, fields, spec.uaFlatFields, constNodesOut),
                     UaTaggedFlat ->
-                        if (tag == 0 && match fields { Nil -> true, _ -> false }) "zeroinitializer"
-                        else match findUnboxedVariant(spec.uaVariants, tag) {
+                        if (tag != spec.uaSomeTag) {
+                            if (tag == 0) "zeroinitializer"
+                            else emitRodataUnboxedTaggedFields(mctx, tag, spec.uaFlatFields, 0, Nil, Nil, constNodesOut)
+                        } else match findUnboxedVariant(spec.uaVariants, tag) {
                             Some(slice) -> emitRodataUnboxedTaggedFields(
                                 mctx, tag, spec.uaFlatFields, slice.uvStartIdx, fields, slice.uvFieldTys, constNodesOut
                             ),
@@ -7323,15 +7543,14 @@ def emitRodataConstVal(
                         },
                 },
                 None -> match nullableBoxedAdtSpec(mctx.mcLayout, expectedTy) {
-                    Some(nb) -> match fields {
-                        Nil -> "null",
-                        _ -> {
+                    Some(nb) ->
+                        if (tag == nb.nbNullTag) "null"
+                        else {
                             let (payRawSz, _) = structSizeAndAlignFor(mctx.mcLayout, nb.nbPayloadFields, mctx.mcPtrSize);
                             let pad = if (payRawSz < 8) 8 - payRawSz else 0;
                             let (payLlvm, payVal) = emitRodataStructFieldListPadded(mctx, fields, nb.nbPayloadFields, pad, constNodesOut);
                             emitRodataBoxedNode(mctx, payLlvm, payVal)
                         },
-                    },
                     None -> match fields {
                         Nil -> emitNullaryAdtConst(mctx, tag),
                         _ ->

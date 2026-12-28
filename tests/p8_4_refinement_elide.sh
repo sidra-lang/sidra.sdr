@@ -643,4 +643,201 @@ assert_eq "p84_facts_soundness_interp" "30:30:30:10:10:-25" "$OUT_FS_INTERP"
 assert_eq "p84_facts_soundness_o0" "$OUT_FS_INTERP" "$OUT_FS_O0"
 assert_eq "p84_facts_soundness_o2" "$OUT_FS_INTERP" "$OUT_FS_O2"
 
+# ---------------------------------------------------------------------------
+# 6. Track B Static Elimination: Affine/Reverse/Strided/2D BCE, Bounded arrayLen
+#    !range, Relational Sub Div, Shift-Mask Elision, StrSlice & ClearSlot BCE
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/p84_static_elim_v2.sdr" << 'EOF'
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecClear}
+
+pub def windowSum(a: MutArray Int, base: Int, count: Int): Int =
+    if (0 <= base && base <= arrayLen(a) && 0 <= count && count <= arrayLen(a) - base) {
+        let i = cell 0;
+        let acc = cell 0;
+        while (@i < count) {
+            acc <- @acc + arrayGet(a, base + @i);
+            i <- @i + 1
+        };
+        @acc
+    } else 0
+
+pub def reverseSum(a: MutArray Int, n: Int): Int =
+    if (0 <= n && n <= arrayLen(a)) {
+        let i = cell 0;
+        let acc = cell 0;
+        while (@i < n) {
+            acc <- @acc + arrayGet(a, (n - 1) - @i);
+            i <- @i + 1
+        };
+        @acc
+    } else 0
+
+pub def strided4Sum(a: MutArray Int): Int = {
+    let n = arrayLen(a) / 4;
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        acc <- @acc + arrayGet(a, 4 * idx) + arrayGet(a, 4 * idx + 1) + arrayGet(a, 4 * idx + 2) + arrayGet(a, 4 * idx + 3);
+        i <- idx + 1
+    };
+    @acc
+}
+
+pub def grid2dSum(a: MutArray Int, rows: Int, cols: Int, stride: Int): Int =
+    if (0 <= rows && 0 <= cols && stride > 0 && cols <= stride && rows <= arrayLen(a) / stride) {
+        let i = cell 0;
+        let acc = cell 0;
+        while (@i < rows) {
+            let rowBase = @i * stride;
+            let j = cell 0;
+            while (@j < cols) {
+                acc <- @acc + arrayGet(a, rowBase + @j);
+                j <- @j + 1
+            };
+            i <- @i + 1
+        };
+        @acc
+    } else 0
+
+pub def divRelSub(x: Int, lo: Int, hi: Int): Int =
+    if (0 <= lo && lo < hi) x / (hi - lo) else 0
+
+pub def shiftInRange64(x: Int, s: Int): Int =
+    if (0 <= s && s < 64) x << s else 0
+
+pub def sliceSafe(s: String, a: Int, b: Int): String =
+    if (0 <= a && a <= b && b <= strLen(s)) strSlice(s, a, b) else ""
+
+pub def freezeArr(a: MutArray Int): ImmArray Int = arrayFreeze(a)
+
+def main(): Void = {
+    let arr: MutArray Int = arrayNew(16, 0);
+    let k = cell 0;
+    while (@k < 16) { arraySet(arr, @k, @k + 1); k <- @k + 1 };
+    let v: Vec Int = vecNew();
+    vecPush(v, 10);
+    vecPush(v, 20);
+    vecClear(v);
+    let imm = freezeArr(arr);
+    printLn(
+        intToStr(windowSum(arr, 4, 8)) + ":"
+        + intToStr(reverseSum(arr, 16)) + ":"
+        + intToStr(strided4Sum(arr)) + ":"
+        + intToStr(grid2dSum(arr, 4, 4, 4)) + ":"
+        + intToStr(divRelSub(100, 10, 20)) + ":"
+        + intToStr(shiftInRange64(1, 5)) + ":"
+        + intToStr(strLen(sliceSafe("abcdef", 1, 4))) + ":"
+        + intToStr(immArrayLen(imm))
+    )
+}
+EOF
+"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_static_elim_v2.ll" "$TMP_DIR/p84_static_elim_v2.sdr"
+verify_ir "$TMP_DIR/p84_static_elim_v2.ll"
+"$PYTHON" - "$TMP_DIR/p84_static_elim_v2.ll" << 'PYEOF'
+import re, sys
+txt = open(sys.argv[1]).read()
+funcs = {}
+for block in txt.split("\ndefine ")[1:]:
+    hdr, body = block.split("\n", 1)
+    nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
+    funcs[nm] = body.split("\n}", 1)[0]
+
+for fn in ["windowSum", "reverseSum", "strided4Sum", "grid2dSum"]:
+    assert fn in funcs, f"missing {fn}"
+    assert "arr.oob_trap" not in funcs[fn], f"expected 0 arr.oob_trap in {fn}:\n{funcs[fn]}"
+assert "div.zero" not in funcs["divRelSub"] and "div.ov" not in funcs["divRelSub"], f"expected 0 div traps in divRelSub:\n{funcs['divRelSub']}"
+assert "and i64" not in funcs["shiftInRange64"], f"expected shift mask elided in shiftInRange64:\n{funcs['shiftInRange64']}"
+assert "sl.oob" not in funcs["sliceSafe"], f"expected sl.oob elided in sliceSafe:\n{funcs['sliceSafe']}"
+assert "arr.freeze_ov" not in funcs["freezeArr"], f"expected redundant freeze len check elided:\n{funcs['freezeArr']}"
+PYEOF
+link_ir -O2 "$TMP_DIR/p84_static_elim_v2.ll" "$TMP_DIR/p84_static_elim_v2$EXE_EXT"
+OUT_SE_O2="$("$TMP_DIR/p84_static_elim_v2$EXE_EXT")"
+OUT_SE_EVAL="$("$ABS_SIDRA_BIN" eval --no-project - < "$TMP_DIR/p84_static_elim_v2.sdr")"
+assert_eq "p84_static_elim_v2_o2" "68:136:136:136:10:32:3:16" "$OUT_SE_O2"
+assert_eq "p84_static_elim_v2_eval" "68:136:136:136:10:32:3:16" "$OUT_SE_EVAL"
+
+# R1 P1-1 & P1-2 soundness regressions:
+# - P1-1: symbolic window `i < x - base` (direct and `let d = x - base`) MUST keep `arr.oob_trap`
+#   when `x` is not proven non-negative (preventing `Int.min - 1` wraparound), while eliding it
+#   when `0 <= x <= arrayLen(a)`.
+# - P1-2: `strSlice` MUST invalidate dependent facts on arg0/arg1 cell writes, while preserving
+#   bounds elision across disjoint cell writes.
+cat > "$TMP_DIR/p84_r1_soundness.sdr" << 'EOF'
+use std.str.intToStr
+
+pub def windowNegUnsafe(a: MutArray Int, x: Int, base: Int, i: Int): Int =
+    if (0 <= base && base <= arrayLen(a) && x <= arrayLen(a) && 0 <= i && i < x - base)
+        arrayGet(a, base + i)
+    else 0
+
+pub def windowLetNegUnsafe(a: MutArray Int, x: Int, base: Int, i: Int): Int = {
+    let d = x - base;
+    if (0 <= base && base <= arrayLen(a) && x <= arrayLen(a) && 0 <= i && i < d)
+        arrayGet(a, base + i)
+    else 0
+}
+
+pub def windowNonNegSafe(a: MutArray Int, x: Int, base: Int, i: Int): Int =
+    if (0 <= base && base <= arrayLen(a) && 0 <= x && x <= arrayLen(a) && 0 <= i && i < x - base)
+        arrayGet(a, base + i)
+    else 0
+
+pub def sliceArg0Write(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    if (@i >= 0 && @i <= 2) strSlice({ i <- n; s }, @i, 2) else ""
+}
+
+pub def sliceArg1Write(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    if (@i <= strLen(s)) strSlice(s, { i <- n; 0 }, @i) else ""
+}
+
+pub def sliceDisjointWrite(s: String, n: Int, j: Int): String = {
+    let i = cell j;
+    let other = cell 0;
+    if (@i >= 0 && @i <= strLen(s)) strSlice(s, { other <- n; 0 }, @i) else ""
+}
+
+def main(): Void = {
+    let a = arrayNew(4, 7);
+    printLn(
+        intToStr(windowNegUnsafe(a, 3, 1, 1)) + ":"
+        + intToStr(windowLetNegUnsafe(a, 3, 1, 1)) + ":"
+        + intToStr(windowNonNegSafe(a, 3, 1, 1)) + ":"
+        + sliceArg0Write("abcd", 1, 0) + ":"
+        + sliceArg1Write("abcd", 2, 1) + ":"
+        + sliceDisjointWrite("abcd", 9, 2)
+    )
+}
+EOF
+"$ABS_SIDRA_BIN" -O2 -e -o "$TMP_DIR/p84_r1_soundness.ll" "$TMP_DIR/p84_r1_soundness.sdr"
+verify_ir "$TMP_DIR/p84_r1_soundness.ll"
+"$PYTHON" - "$TMP_DIR/p84_r1_soundness.ll" << 'PYEOF'
+import re, sys
+txt = open(sys.argv[1]).read()
+funcs = {}
+for block in txt.split("\ndefine ")[1:]:
+    hdr, body = block.split("\n", 1)
+    nm = re.search(r'@"?([^\s"(]+)"?', hdr).group(1)
+    if nm.startswith("__sdr_fn_"):
+        nm = nm[len("__sdr_fn_"):]
+    funcs[nm] = body.split("\n}", 1)[0]
+
+assert "arr.oob_trap" in funcs["windowNegUnsafe"], f"P1-1: windowNegUnsafe must retain arr.oob_trap:\n{funcs['windowNegUnsafe']}"
+assert "arr.oob_trap" in funcs["windowLetNegUnsafe"], f"P1-1: windowLetNegUnsafe must retain arr.oob_trap:\n{funcs['windowLetNegUnsafe']}"
+assert "arr.oob_trap" not in funcs["windowNonNegSafe"], f"P1-1: windowNonNegSafe should elide arr.oob_trap:\n{funcs['windowNonNegSafe']}"
+assert "sl.oob" in funcs["sliceArg0Write"] and "icmp slt i64" in funcs["sliceArg0Write"], f"P1-2: sliceArg0Write must retain bounds checks:\n{funcs['sliceArg0Write']}"
+assert "sl.oob" in funcs["sliceArg1Write"] and "icmp sgt i64" in funcs["sliceArg1Write"], f"P1-2: sliceArg1Write must retain end > len check:\n{funcs['sliceArg1Write']}"
+assert "icmp sgt i64" not in funcs["sliceDisjointWrite"], f"P1-2: sliceDisjointWrite should elide end > len across disjoint cell write:\n{funcs['sliceDisjointWrite']}"
+PYEOF
+link_ir -O2 "$TMP_DIR/p84_r1_soundness.ll" "$TMP_DIR/p84_r1_soundness$EXE_EXT"
+OUT_R1_O2="$("$TMP_DIR/p84_r1_soundness$EXE_EXT")"
+OUT_R1_EVAL="$("$ABS_SIDRA_BIN" eval --no-project - < "$TMP_DIR/p84_r1_soundness.sdr")"
+assert_eq "p84_r1_soundness_o2" "7:7:7:b:ab:ab" "$OUT_R1_O2"
+assert_eq "p84_r1_soundness_eval" "7:7:7:b:ab:ab" "$OUT_R1_EVAL"
+
 echo "All $PASS P8.4 refinement & contract propagation tests passed!"

@@ -5,7 +5,7 @@ use std.option.{Option, Some, None}
 use std.map.mapGet
 use ast.{
     schemeBody, listContainsStr, anyChild,
-    BinOp, OpAdd, OpSub, OpBitAnd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpBitAnd, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
     UnNot
 }
 use core.{
@@ -21,16 +21,183 @@ use core.facts.env.{
     FactCell, FactEnv, FactFnState,
     i64Max, i64Min,
     bceStrMapGet, bceDirtyContains, consumeBudget,
-    refWidthEqual, refWidthOfType, refFactIsEmpty, refJoinFact,
+    refWidthEqual, refWidthOfType, refFactIsEmpty, refJoinFact, refRangeFact,
     allocFactId,
     isCellGet, isCellSet, isLenBuiltin, matchStdVecFieldRead, matchStdBytesLenRead, intLitVal, extractIntLit, splitAddLit,
     getMin64, getMax64, idGe, idIsNonNeg, getCellState,
-    addVarId, setIdFact, replaceIdFact, addLt, addLe, addEq, addLtOff,
-    setBoolConst, ensureLenIdForVar,
+    addVarId, setIdFact, replaceIdFact, addLt, addLe, addEq, addVarSub, addDivConst, addDivVar, addLtOff,
+    setBoolConst, ensureLenIdForVar, ensureLenIdForVarWithTy,
     replaceCellState, setCellScalar, cellAddLt, cellAddLe, cellAddLtOff
 }
 use core.facts.scalar.{
     checkCleanCellName, applyScalarRelCmp, applyAtomScalarRel, factEvalBoolConstWithRel
+}
+
+// ============================================================================
+// Verified Affine & Strided Bounds-Check Elimination Kernels
+// ============================================================================
+
+/// Proves for all concrete `base in [baseMin, baseMax]` and `idx in [idxMin, idxMax]`
+/// that `base + idx` never overflows `Int64` and strictly satisfies `0 <= base + idx < lenMin`.
+pub verified def affineWindowIntervalSafe(
+    baseMin: Int64,
+    baseMax: Int64,
+    idxMin: Int64,
+    idxMax: Int64,
+    lenMin: Int64
+): Bool
+    ensures r -> (r ==> (
+        baseMin >= 0 && baseMin <= baseMax
+        && idxMin >= 0 && idxMin <= idxMax
+        && lenMin >= 1
+        && baseMax <= 9223372036854775807 - idxMax
+        && 0 <= baseMin + idxMin
+        && baseMin + idxMin <= baseMax + idxMax
+        && baseMax + idxMax < lenMin
+    ))
+= baseMin >= 0
+  && baseMin <= baseMax
+  && idxMin >= 0
+  && idxMin <= idxMax
+  && baseMax <= 9223372036854775807 - idxMax
+  && baseMax + idxMax < lenMin
+
+/// Proves for all concrete `idx in [idxMin, idxMax]` with positive stride `k` and
+/// offset `c` that `k * idx` and `k * idx + c` never overflow `Int64` and satisfy
+/// `0 <= k * idx + c < lenMin`.
+pub verified def stridedAffineIntervalSafe(
+    k: Int64,
+    c: Int64,
+    idxMin: Int64,
+    idxMax: Int64,
+    lenMin: Int64
+): Bool
+    ensures r -> (r ==> (
+        k >= 1 && 0 <= c && idxMin >= 0 && idxMin <= idxMax && lenMin >= 1
+        && idxMax <= 9223372036854775807 / k
+        && k * idxMax <= 9223372036854775807 - c
+        && 0 <= k * idxMin + c
+        && k * idxMax + c < lenMin
+    ))
+= k >= 1
+  && 0 <= c
+  && idxMin >= 0
+  && idxMin <= idxMax
+  && idxMax <= 9223372036854775807 / k
+  && k * idxMax <= 9223372036854775807 - c
+  && k * idxMax + c < lenMin
+
+/// Proves symbolic strided index safety: given `k >= 1`, `0 <= c < k`, and `bound <= boundMax`
+/// with `k * bound <= len` (and `boundMax <= i64Max / k` so `k * bound` cannot wrap),
+/// every `0 <= i < bound` satisfies `0 <= k * i + c < k * bound <= len` with zero overflow.
+pub verified def stridedSymbolicValid(k: Int64, c: Int64, boundMax: Int64): Bool
+    ensures r -> (r ==> (k >= 1 && 0 <= c && c < k && boundMax >= 0))
+    ensures r -> (r && boundMax > 0 ==> {
+        let prod = k * boundMax;
+        prod >= k && prod - k <= 9223372036854775807 - c && 0 <= (prod - k) + c && (prod - k) + c < prod
+    })
+= k >= 1 && 0 <= c && c < k && boundMax >= 0 && boundMax <= 9223372036854775807 / k
+
+/// Proves reverse-index safety `(n - k) - idx` when `0 <= idx <= idxMax`, `nMin <= n <= nMax <= lenMin`,
+/// and `1 <= k <= nMin`: guarantees zero signed overflow and `0 <= (n - k) - idx < lenMin` across
+/// the full interval endpoints.
+pub verified def reverseSubIntervalSafe(
+    nMin: Int64,
+    nMax: Int64,
+    k: Int64,
+    idxMin: Int64,
+    idxMax: Int64,
+    lenMin: Int64
+): Bool
+    ensures r -> (r ==> (k >= 1 && nMin >= k && 0 <= (nMin - k) - idxMax))
+    ensures r -> (r ==> ((nMax - k) - idxMin < lenMin))
+    ensures r -> (r ==> (nMin - k <= nMax - k && idxMin <= idxMax))
+= k >= 1
+  && nMin >= k
+  && nMin <= nMax
+  && nMax <= lenMin
+  && 0 <= idxMin
+  && idxMin <= idxMax
+  && idxMax <= nMin - k
+
+/// Admission kernel for symbolic window indexing `base + idx` given
+/// `0 <= base <= len`, `0 <= x <= len`, and `0 <= idx < bound <= x - base`.
+/// Requiring `xNonNeg` prevents signed underflow on `x - base` (e.g. `x = i64Min, base = 1`).
+/// Universal 64-bit bitvector soundness across all concrete `(len, x, base, bound, idx)`
+/// is proved by `windowSymbolicSafeSound` in `verify/wave2a_arith_theorems.sdr`.
+pub verified def windowSymbolicSafe(
+    baseNonNeg: Bool,
+    idxNonNeg: Bool,
+    baseLeLen: Bool,
+    xNonNeg: Bool,
+    xLeLen: Bool,
+    idxLtBound: Bool,
+    boundLeSub: Bool
+): Bool
+    ensures ok -> ok ==> (
+        baseNonNeg && idxNonNeg && baseLeLen && xNonNeg && xLeLen && idxLtBound && boundLeSub
+    )
+= baseNonNeg && idxNonNeg && baseLeLen && xNonNeg && xLeLen && idxLtBound && boundLeSub
+
+/// Admission kernel for symbolic 2D grid indexing `row * stride + col` given
+/// `0 <= row < bound <= x / stride`, `x <= len`, `stride >= 1`, `0 <= col < stride`.
+/// Universal 64-bit bitvector soundness across all concrete `(len, x, row, bound, stride, col)`
+/// is proved by `grid2dSymbolicSafeSound` in `verify/wave2a_arith_theorems.sdr`.
+pub verified def grid2dSymbolicSafe(
+    rowNonNeg: Bool,
+    colNonNeg: Bool,
+    strideGeOne: Bool,
+    colLtStride: Bool,
+    rowLtBound: Bool,
+    boundLeQuot: Bool,
+    xLeLen: Bool
+): Bool
+    ensures ok -> ok ==> (
+        rowNonNeg && colNonNeg && strideGeOne && colLtStride && rowLtBound && boundLeQuot && xLeLen
+    )
+= rowNonNeg && colNonNeg && strideGeOne && colLtStride && rowLtBound && boundLeQuot && xLeLen
+
+/// Admission kernel for symbolic reverse indexing `(n - k) - idx` given `k >= 1`, `0 <= idx`,
+/// `n <= len`, and either `k == 1 && idx < n` or `k > 1 && n >= 0 && idx < n - (k - 1)`.
+/// Universal 64-bit bitvector soundness across all concrete `(len, n, k, idx)`
+/// is proved by `reverseSymbolicSafeSound` in `verify/wave2a_arith_theorems.sdr`.
+pub verified def reverseSymbolicSafe(
+    k: Int64,
+    idxNonNeg: Bool,
+    nNonNeg: Bool,
+    nLeLen: Bool,
+    idxInRange: Bool
+): Bool
+    ensures ok -> ok ==> (k >= 1 && idxNonNeg && nLeLen && idxInRange && (k == 1 || nNonNeg))
+= k >= 1 && idxNonNeg && nLeLen && idxInRange && (k == 1 || nNonNeg)
+
+/// State-transition decision kernel for left-to-right `strSlice(s, start, end)` bounds elision.
+/// Models sequential argument evaluation `emit(a0) -> query(a1) -> emit(a1) -> query(a2) -> emit(a2)`:
+/// - `elideStartNeg` requires `a1` itself had no side-effecting writes (`a1Clean`) and `start >= 0` held post-`a0`.
+/// - `elideStartLeEnd` requires both `a1Clean` and `a2Clean` so `start` and `end` facts share the same state.
+/// - `elideEndLeLen` requires `s` length known, `a2Clean`, and `end <= strLen(s)` holding post-`a1`.
+pub verified def strSliceCheckDecision(
+    sLenKnown: Bool,
+    startNonNegPreA1: Bool,
+    a1Clean: Bool,
+    startLeEndPostA1: Bool,
+    endLeLenPostA1: Bool,
+    a2Clean: Bool
+): (Bool, Bool, Bool)
+    ensures r -> match r {
+        (elideStartNeg, elideStartLeEnd, elideEndLeLen) ->
+            (!elideStartNeg || (a1Clean && startNonNegPreA1))
+            && (!elideStartLeEnd || (a1Clean && a2Clean && startLeEndPostA1))
+            && (!elideEndLeLen || (sLenKnown && a2Clean && endLeLenPostA1))
+            && (!a1Clean ==> (!elideStartNeg && !elideStartLeEnd))
+            && (!a2Clean ==> (!elideStartLeEnd && !elideEndLeLen))
+            && (!sLenKnown ==> !elideEndLeLen)
+    }
+= {
+    let elideStartNeg = a1Clean && startNonNegPreA1;
+    let elideStartLeEnd = a1Clean && a2Clean && startLeEndPostA1;
+    let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;
+    (elideStartNeg, elideStartLeEnd, elideEndLeLen)
 }
 
 // ============================================================================
@@ -272,7 +439,70 @@ def applyRelCmp64(
                     addLtOffTargets(lvi.viId, lCellOpt, xId, k - offAdj)
                 }
             })
-        })
+        });
+        // Record relational window/strided/2D RHS bounds:
+        //   `lhs <(=) len - base` -> synthetic `dId` with `feVarSub(dId, lenId, baseId)`
+        //   `lhs <(=) len / k`    -> synthetic `qId` with `feDivConst(qId, lenId, k)`
+        //   `lhs <(=) len / str`  -> synthetic `qId` with `feDivVar(qId, lenId, strId)`
+        match rhsTm.tnode {
+            TmBin(OpSub, rx, ry) -> match intLitVal(ry) {
+                Some(_) -> (),
+                None -> {
+                    let (eA, xVi) = getValInfo(st, @envRef, @cellsRef, dirty, rx);
+                    let (eB, yVi) = getValInfo(st, eA, @cellsRef, dirty, ry);
+                    envRef <- eB;
+                    match (xVi.viId, yVi.viId) {
+                        (Some(xId), Some(yId)) -> {
+                            let dId = allocFactId(st);
+                            envRef <- addVarSub(@envRef, dId, xId, yId);
+                            forEach(lvi.viId, lid -> envRef <- if (isStrict) addLt(@envRef, lid, dId) else addLe(@envRef, lid, dId));
+                            forEach(lCellOpt, cn -> {
+                                let cur = getCellState(@cellsRef, cn, RefW64);
+                                cellsRef <- replaceCellState(@cellsRef, cn, if (isStrict) cellAddLt(cur, dId) else cellAddLe(cur, dId))
+                            })
+                        },
+                        _ -> (),
+                    }
+                },
+            },
+            TmBin(OpDiv, rx, ry) -> {
+                let (eA, xVi) = getValInfo(st, @envRef, @cellsRef, dirty, rx);
+                envRef <- eA;
+                match intLitVal(ry) {
+                    Some(k) if (k >= 1) -> forEach(xVi.viId, xId -> {
+                        let qId = allocFactId(st);
+                        envRef <- addDivConst(@envRef, qId, xId, k);
+                        match (getMin64(@envRef, xId), getMax64(@envRef, xId)) {
+                            (Some(xmn), Some(xmx)) if (xmn >= 0 && xmx >= xmn) ->
+                                envRef <- setIdFact(@envRef, qId, refRangeFact(RefW64, xmn / k, xmx / k)),
+                            _ -> (),
+                        };
+                        forEach(lvi.viId, lid -> envRef <- if (isStrict) addLt(@envRef, lid, qId) else addLe(@envRef, lid, qId));
+                        forEach(lCellOpt, cn -> {
+                            let cur = getCellState(@cellsRef, cn, RefW64);
+                            cellsRef <- replaceCellState(@cellsRef, cn, if (isStrict) cellAddLt(cur, qId) else cellAddLe(cur, qId))
+                        })
+                    }),
+                    _ -> {
+                        let (eB, yVi) = getValInfo(st, @envRef, @cellsRef, dirty, ry);
+                        envRef <- eB;
+                        match (xVi.viId, yVi.viId) {
+                            (Some(xId), Some(yId)) -> {
+                                let qId = allocFactId(st);
+                                envRef <- addDivVar(@envRef, qId, xId, yId);
+                                forEach(lvi.viId, lid -> envRef <- if (isStrict) addLt(@envRef, lid, qId) else addLe(@envRef, lid, qId));
+                                forEach(lCellOpt, cn -> {
+                                    let cur = getCellState(@cellsRef, cn, RefW64);
+                                    cellsRef <- replaceCellState(@cellsRef, cn, if (isStrict) cellAddLt(cur, qId) else cellAddLe(cur, qId))
+                                })
+                            },
+                            _ -> (),
+                        }
+                    },
+                }
+            },
+            _ -> (),
+        }
     };
     match op {
         CmpLt -> applyOrder(true),
@@ -672,13 +902,237 @@ def checkMaskSafe(st: FactFnState, env: FactEnv, cells: BceStrMap FactCell, lenI
     }
 }
 
+def infoLtIdViaBound(env: FactEnv, vi: ValInfo, pred: FactId -> Bool): Bool =
+    (match vi.viId {
+        Some(id) ->
+            any(env.feLt, p -> { let (x, y) = p; x == id && pred(y) })
+            || any(env.feEq, p -> {
+                let (x, y) = p;
+                x == id && any(env.feLt, q -> { let (a, b) = q; a == y && pred(b) })
+            }),
+        None -> false,
+    })
+    || any(vi.viLt, lid -> pred(lid))
+
+def checkStridedAffineIdx(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    lenId: FactId,
+    k: Int64,
+    idxTm: TaggedTerm,
+    c: Int64
+): Bool =
+    if (k < 1 || c < 0) false
+    else {
+        let (_, ivi) = getValInfo(st, env, cells, BceDirtyNone, idxTm);
+        // 1. Concrete interval proof via verified `stridedAffineIntervalSafe`.
+        let intervalOk = match (ivi.viMin, ivi.viMax, getMin64(env, lenId)) {
+            (Some(imn), Some(imx), Some(lm)) -> stridedAffineIntervalSafe(k, c, imn, imx, lm),
+            _ -> false,
+        };
+        if (intervalOk) true
+        else if (c < k && infoIsNonNeg(env, ivi)) {
+            // 2. Symbolic strided proof: `0 <= idx < bound <= q` where `q == lenId / k`.
+            infoLtIdViaBound(env, ivi, boundId ->
+                any(env.feDivConst, dc -> {
+                    let (qId, xId, dk) = dc;
+                    dk >= k && idLe(env, xId, lenId) && idLe(env, boundId, qId)
+                    && stridedSymbolicValid(k, c, match getMax64(env, boundId) {
+                        Some(bmx) -> bmx,
+                        None -> match getMax64(env, xId) {
+                            Some(xmx) if (xmx >= 0) -> xmx / dk,
+                            _ -> i64Max() / dk,
+                        },
+                    })
+                })
+            )
+        } else false
+    }
+
+def checkGrid2dAffineIdx(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    lenId: FactId,
+    rowTm: TaggedTerm,
+    strideTm: TaggedTerm,
+    colTm: TaggedTerm
+): Bool = {
+    let (_, rvi) = getValInfo(st, env, cells, BceDirtyNone, rowTm);
+    let (_, svi) = getValInfo(st, env, cells, BceDirtyNone, strideTm);
+    let (_, cvi) = getValInfo(st, env, cells, BceDirtyNone, colTm);
+    match svi.viId {
+        Some(strideId) -> {
+            let rowNonNeg = infoIsNonNeg(env, rvi);
+            let colNonNeg = infoIsNonNeg(env, cvi);
+            let strideGeOne = idGe(env, strideId, 1);
+            let colLtStride = infoLtId(env, cvi, strideId);
+            if (!rowNonNeg || !colNonNeg || !strideGeOne || !colLtStride) false
+            else infoLtIdViaBound(env, rvi, boundId ->
+                any(env.feDivVar, dv -> {
+                    let (qId, xId, syId) = dv;
+                    idsEq(env, syId, strideId)
+                    && grid2dSymbolicSafe(
+                        rowNonNeg, colNonNeg, strideGeOne, colLtStride,
+                        true, idLe(env, boundId, qId), idLe(env, xId, lenId)
+                    )
+                })
+            )
+        },
+        None -> false,
+    }
+}
+
+def checkWindowAddIdx(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    lenId: FactId,
+    baseTm: TaggedTerm,
+    idxTm: TaggedTerm
+): Bool = {
+    let (_, bvi) = getValInfo(st, env, cells, BceDirtyNone, baseTm);
+    let (_, ivi) = getValInfo(st, env, cells, BceDirtyNone, idxTm);
+    // 1. Concrete interval proof via verified `affineWindowIntervalSafe`.
+    let intervalOk = match (bvi.viMin, bvi.viMax, ivi.viMin, ivi.viMax, getMin64(env, lenId)) {
+        (Some(bmn), Some(bmx), Some(imn), Some(imx), Some(lm)) ->
+            affineWindowIntervalSafe(bmn, bmx, imn, imx, lm),
+        _ -> false,
+    };
+    if (intervalOk) true
+    else {
+        let baseNonNeg = infoIsNonNeg(env, bvi);
+        let idxNonNeg = infoIsNonNeg(env, ivi);
+        if (!baseNonNeg || !idxNonNeg) false
+        else match bvi.viId {
+            Some(baseId) -> {
+                let baseLeLen = idLe(env, baseId, lenId);
+                if (!baseLeLen) false
+                else infoLtIdViaBound(env, ivi, boundId ->
+                    any(env.feVarSub, vs -> {
+                        let (dId, xId, yId) = vs;
+                        idsEq(env, yId, baseId)
+                        && windowSymbolicSafe(
+                            baseNonNeg, idxNonNeg, baseLeLen,
+                            idIsNonNeg(env, xId), idLe(env, xId, lenId),
+                            true, idLe(env, boundId, dId)
+                        )
+                    })
+                )
+            },
+            None -> false,
+        }
+    }
+}
+
+def checkReverseSubIdx(
+    st: FactFnState,
+    env: FactEnv,
+    cells: BceStrMap FactCell,
+    lenId: FactId,
+    nTm: TaggedTerm,
+    k: Int64,
+    idxTm: TaggedTerm
+): Bool =
+    if (k < 1) false
+    else {
+        let (_, nvi) = getValInfo(st, env, cells, BceDirtyNone, nTm);
+        let (_, ivi) = getValInfo(st, env, cells, BceDirtyNone, idxTm);
+        // 1. Symbolic reverse via verified `reverseSymbolicSafe`.
+        let symOk = match nvi.viId {
+            Some(nId) -> {
+                let idxNonNeg = infoIsNonNeg(env, ivi);
+                let nNonNeg = idIsNonNeg(env, nId);
+                let nLeLen = infoLeId(env, nvi, lenId);
+                let idxInRange =
+                    if (k == 1) infoLtId(env, ivi, nId)
+                    else infoLtOffId(env, ivi, nId, k - 1);
+                reverseSymbolicSafe(k, idxNonNeg, nNonNeg, nLeLen, idxInRange)
+            },
+            None -> false,
+        };
+        if (symOk) true
+        else match (nvi.viMin, nvi.viMax, ivi.viMin, ivi.viMax, getMin64(env, lenId)) {
+            (Some(nmn), Some(nmx), Some(imn), Some(imx), Some(lm)) ->
+                reverseSubIntervalSafe(nmn, nmx, k, imn, imx, lm),
+            _ -> false,
+        }
+    }
+
+def checkStridedFactId(
+    env: FactEnv,
+    lenId: FactId,
+    k: Int64,
+    idxId: FactId,
+    c: Int64
+): Bool =
+    if (k < 1 || c < 0) false
+    else {
+        let intervalOk = match (getMin64(env, idxId), getMax64(env, idxId), getMin64(env, lenId)) {
+            (Some(imn), Some(imx), Some(lm)) -> stridedAffineIntervalSafe(k, c, imn, imx, lm),
+            _ -> false,
+        };
+        if (intervalOk) true
+        else if (c < k && idIsNonNeg(env, idxId)) {
+            let vi = ValInfo { viId: Some(idxId), viMin: getMin64(env, idxId), viMax: getMax64(env, idxId), viLt: Nil, viLe: Nil, viLtOff: Nil };
+            infoLtIdViaBound(env, vi, boundId ->
+                any(env.feDivConst, dc -> {
+                    let (qId, xId, dk) = dc;
+                    dk >= k && idLe(env, xId, lenId) && idLe(env, boundId, qId)
+                    && stridedSymbolicValid(k, c, match getMax64(env, boundId) {
+                        Some(bmx) -> bmx,
+                        None -> match getMax64(env, xId) {
+                            Some(xmx) if (xmx >= 0) -> xmx / dk,
+                            _ -> i64Max() / dk,
+                        },
+                    })
+                })
+            )
+        } else false
+    }
+
+def checkGrid2dMulId(
+    env: FactEnv,
+    lenId: FactId,
+    rowId: FactId,
+    strideId: FactId,
+    cvi: ValInfo
+): Bool = {
+    let rowNonNeg = idIsNonNeg(env, rowId);
+    let colNonNeg = infoIsNonNeg(env, cvi);
+    let strideGeOne = idGe(env, strideId, 1);
+    let colLtStride = infoLtId(env, cvi, strideId);
+    if (!rowNonNeg || !colNonNeg || !strideGeOne || !colLtStride) false
+    else {
+        let rvi = ValInfo { viId: Some(rowId), viMin: getMin64(env, rowId), viMax: getMax64(env, rowId), viLt: Nil, viLe: Nil, viLtOff: Nil };
+        infoLtIdViaBound(env, rvi, boundId ->
+            any(env.feDivVar, dv -> {
+                let (qId, xId, syId) = dv;
+                idsEq(env, syId, strideId)
+                && grid2dSymbolicSafe(
+                    rowNonNeg, colNonNeg, strideGeOne, colLtStride,
+                    true, idLe(env, boundId, qId), idLe(env, xId, lenId)
+                )
+            })
+        )
+    }
+}
+
 def checkSafeIdxTerm(st: FactFnState, env: FactEnv, cells: BceStrMap FactCell, lenId: FactId, idxTm: TaggedTerm): Bool =
     match intLitVal(idxTm) {
         Some(k) -> k >= 0 && match getMin64(env, lenId) { Some(lm) -> k < lm, None -> false },
         None -> match idxTm.tnode {
             TmVar(_) -> {
                 let (_, vi) = getValInfo(st, env, cells, BceDirtyNone, idxTm);
-                infoIsNonNeg(env, vi) && infoLtId(env, vi, lenId)
+                (infoIsNonNeg(env, vi) && infoLtId(env, vi, lenId))
+                || match vi.viId {
+                    Some(mid) -> any(env.feMulConst, mc -> {
+                        let (mId, xId, k) = mc;
+                        mId == mid && checkStridedFactId(env, lenId, k, xId, 0)
+                    }),
+                    None -> false,
+                }
             },
             TmApplyDir(vd, Cons(a0, Nil)) if (isCellGet(vd.vname, st.ffFns, st.ffExterns)) ->
                 match a0.tnode {
@@ -692,21 +1146,67 @@ def checkSafeIdxTerm(st: FactFnState, env: FactEnv, cells: BceStrMap FactCell, l
                 checkMaskSafe(st, env, cells, lenId, l)
                 || ((!termHasSubCellRead(st, r) || !termWritesCellBounded(st, l, cell 64))
                     && checkMaskSafe(st, env, cells, lenId, r)),
+            TmBin(OpMul, l, r) -> match (intLitVal(l), intLitVal(r)) {
+                (Some(k), _) -> checkStridedAffineIdx(st, env, cells, lenId, k, r, 0),
+                (_, Some(k)) -> checkStridedAffineIdx(st, env, cells, lenId, k, l, 0),
+                _ -> false,
+            },
             TmBin(OpAdd, l, r) -> {
                 let checkAdd = (baseTm: TaggedTerm, k: Int64) ->
                     if (k == 0) checkSafeIdxTerm(st, env, cells, lenId, baseTm)
                     else if (k > 0) {
                         let (_, bvi) = getValInfo(st, env, cells, BceDirtyNone, baseTm);
-                        infoIsNonNeg(env, bvi) && infoLtOffId(env, bvi, lenId, k)
+                        (infoIsNonNeg(env, bvi) && infoLtOffId(env, bvi, lenId, k))
+                        || match bvi.viId {
+                            Some(mid) -> any(env.feMulConst, mc -> {
+                                let (mId, xId, stride) = mc;
+                                mId == mid && checkStridedFactId(env, lenId, stride, xId, k)
+                            }),
+                            None -> false,
+                        }
+                        || match baseTm.tnode {
+                            TmBin(OpMul, ml, mr) -> match (intLitVal(ml), intLitVal(mr)) {
+                                (Some(stride), _) -> checkStridedAffineIdx(st, env, cells, lenId, stride, mr, k),
+                                (_, Some(stride)) -> checkStridedAffineIdx(st, env, cells, lenId, stride, ml, k),
+                                _ -> false,
+                            },
+                            _ -> false,
+                        }
                     } else {
                         let (_, bvi) = getValInfo(st, env, cells, BceDirtyNone, baseTm);
                         infoGe(env, bvi, 0 - k) && infoLeId(env, bvi, lenId)
                     };
+                let checkVarMulGrid = (mulTm: TaggedTerm, colTm: TaggedTerm) -> {
+                    let (_, mvi) = getValInfo(st, env, cells, BceDirtyNone, mulTm);
+                    let (_, cvi) = getValInfo(st, env, cells, BceDirtyNone, colTm);
+                    match mvi.viId {
+                        Some(mid) -> any(env.feMulVar, mv -> {
+                            let (mId, xId, yId) = mv;
+                            mId == mid && (checkGrid2dMulId(env, lenId, xId, yId, cvi) || checkGrid2dMulId(env, lenId, yId, xId, cvi))
+                        }),
+                        None -> false,
+                    }
+                };
                 match intLitVal(r) {
                     Some(k) if (k > i64Min()) -> checkAdd(l, k),
                     _ -> match intLitVal(l) {
                         Some(k) if (k > i64Min()) -> checkAdd(r, k),
-                        _ -> false,
+                        _ ->
+                            checkWindowAddIdx(st, env, cells, lenId, l, r)
+                            || checkWindowAddIdx(st, env, cells, lenId, r, l)
+                            || checkVarMulGrid(l, r)
+                            || checkVarMulGrid(r, l)
+                            || match l.tnode {
+                                TmBin(OpMul, ml, mr) ->
+                                    checkGrid2dAffineIdx(st, env, cells, lenId, ml, mr, r)
+                                    || checkGrid2dAffineIdx(st, env, cells, lenId, mr, ml, r),
+                                _ -> match r.tnode {
+                                    TmBin(OpMul, ml, mr) ->
+                                        checkGrid2dAffineIdx(st, env, cells, lenId, ml, mr, l)
+                                        || checkGrid2dAffineIdx(st, env, cells, lenId, mr, ml, l),
+                                    _ -> false,
+                                },
+                            },
                     },
                 }
             },
@@ -716,7 +1216,32 @@ def checkSafeIdxTerm(st: FactFnState, env: FactEnv, cells: BceStrMap FactCell, l
                     infoGe(env, bvi, k) && infoLeId(env, bvi, lenId)
                 },
                 Some(0) -> checkSafeIdxTerm(st, env, cells, lenId, l),
-                _ -> false,
+                _ -> match l.tnode {
+                    // Reverse index `(n - k) - i`
+                    TmBin(OpSub, nl, nr) -> match intLitVal(nr) {
+                        Some(k) if (k >= 1) -> checkReverseSubIdx(st, env, cells, lenId, nl, k, r),
+                        _ -> false,
+                    },
+                    // Reverse index `d - i` where `let d = n - k` (`feSub(dId, nId, k)`)
+                    TmVar(_) -> {
+                        let (_, dvi) = getValInfo(st, env, cells, BceDirtyNone, l);
+                        let (_, ivi) = getValInfo(st, env, cells, BceDirtyNone, r);
+                        match dvi.viId {
+                            Some(dId) -> {
+                                let idxNonNeg = infoIsNonNeg(env, ivi);
+                                any(env.feSub, subEntry -> {
+                                    let (sd, xId, k) = subEntry;
+                                    sd == dId && reverseSymbolicSafe(
+                                        k, idxNonNeg, idIsNonNeg(env, xId), idLe(env, xId, lenId),
+                                        if (k == 1) infoLtId(env, ivi, xId) else infoLtOffId(env, ivi, xId, k - 1)
+                                    )
+                                })
+                            },
+                            None -> false,
+                        }
+                    },
+                    _ -> false,
+                },
             },
             _ -> false,
         },
@@ -792,6 +1317,55 @@ pub def factIsSafeContainerRange(
             Some(lenId) -> checkSafeRangeTerm(st, env, @st.ffCells, lenId, idxTm, width),
             None -> false,
         }
+    },
+}
+
+/// Captures string length ID and `start` value info AFTER `a0` (`s`) has been evaluated.
+pub def factStrSliceAfterArg0(
+    stOpt: Option FactFnState,
+    strTm: TaggedTerm,
+    startTm: TaggedTerm
+): (Option FactId, Option ValInfo, Bool) = match stOpt {
+    None -> (None, None, false),
+    Some(st) -> {
+        let env = @st.ffEnv;
+        let cells = @st.ffCells;
+        let sLenOpt = resolveContainerLenId(st, env, strTm);
+        let (_, svi) = getValInfo(st, env, cells, BceDirtyNone, startTm);
+        let startNonNeg = infoIsNonNeg(env, svi);
+        (sLenOpt, Some(svi), startNonNeg)
+    },
+}
+
+/// Captures `end` relational facts AFTER `a1` (`start`) has been evaluated, comparing against
+/// the post-`a0` `start` value info (only trusted by `strSliceCheckDecision` when `a1Clean`)
+/// and against the immutable string length ID `sLenOpt` in the post-`a1` state.
+pub def factStrSliceAfterArg1(
+    stOpt: Option FactFnState,
+    sLenOpt: Option FactId,
+    startViOpt: Option ValInfo,
+    endTm: TaggedTerm
+): (Bool, Bool) = match stOpt {
+    None -> (false, false),
+    Some(st) -> {
+        let env = @st.ffEnv;
+        let cells = @st.ffCells;
+        let (_, evi) = getValInfo(st, env, cells, BceDirtyNone, endTm);
+        let startLeEnd = match startViOpt {
+            Some(svi) -> match evi.viId {
+                Some(eid) -> infoLeId(env, svi, eid),
+                None -> match (svi.viMax, evi.viMin) {
+                    (Some(smx), Some(emn)) -> smx <= emn,
+                    _ -> false,
+                },
+            },
+            None -> false,
+        };
+        let endLeLen = match sLenOpt {
+            Some(lenId) -> infoLeId(env, evi, lenId),
+            None -> false,
+        };
+        (startLeEnd, endLeLen)
     },
 }
 

@@ -17404,8 +17404,8 @@ for fn in optStrId optListId optFnId optArrId optNodeId; do
         exit 1
     fi
 done
-if ! grep -qE "^define .*fastcc .*\{ i8, ptr \} @__sdr_fn_optOptStrId\(\{ i8, ptr \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay fastcc tagged { i8, ptr }" >&2
+if ! grep -qE "^define .*fastcc .*ptr @__sdr_fn_optOptStrId\(ptr ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to lower via multi-sentinel UaNullNiche to fastcc ptr" >&2
     grep -E "^define .*@__sdr_fn_optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -17414,8 +17414,8 @@ if ! grep -qE "^define .*fastcc .*i8 @__sdr_fn_colorId\(i8 ([^,()]|\([^)]*\))*%a
     grep -E "^define .*@__sdr_fn_colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE "^define .*fastcc .*\{ i8, i8 \} @__sdr_fn_optColorId\(\{ i8, i8 \} ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
-    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay fastcc tagged { i8, i8 }" >&2
+if ! grep -qE "^define .*fastcc .*i8 @__sdr_fn_optColorId\(i8 ([^,()]|\([^)]*\))*%arg0\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to lower via UaScalarNiche to fastcc i8" >&2
     grep -E "^define .*@__sdr_fn_optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
     exit 1
 fi
@@ -17721,13 +17721,19 @@ if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero_dbg.
     echo "FAIL [t67_boxed_zero_init_ir_env_grow]: expected vecPop(Vec EnvGrow) to keep valid outer @.adt.zero.* constant" >&2
     exit 1
 fi
-# Verify __arrayClearSlot inside monomorphized vecPop uses exact defaults (null for nullable boxed Option Six, @.adt.zero.* for RevSix)
-if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'store atomic ptr null'; then
-    echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with null (nullable boxed None)" >&2
+# Verify __arrayClearSlot inside monomorphized vecPop uses exact defaults:
+# - null for nullable boxed Option Eight (64B > 48B cap)
+# - unboxed 48B UaFieldNiche sentinel (2) for Option Six and JustSix(Six(None..None)) sentinel (1) for RevSix
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Eight\$E"/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'store atomic ptr null'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_opteight]: expected vecPop(Vec (Option Eight)) to clear slot with null (nullable boxed None)" >&2
     exit 1
 fi
-if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q '@.adt.zero.'; then
-    echo "FAIL [t67_boxed_zero_init_ir_vecpop_revsix]: expected vecPop(Vec RevSix) to clear slot with @.adt.zero.*" >&2
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'inttoptr (i64 2 to ptr)'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with UaFieldNiche sentinel 2" >&2
+    exit 1
+fi
+if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero_dbg.ll" | grep -q 'inttoptr (i64 1 to ptr)'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_revsix]: expected vecPop(Vec RevSix) to clear slot with UaFieldNiche JustSix(Six(None..None)) sentinel 1" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -19018,8 +19024,8 @@ if ! grep -qE '^define .*fastcc .*\{ i64, ptr \} @__sdr_fn_makeRose\(i64 ([^,()]
     grep -E '^define .*@__sdr_fn_makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE '^define .*\{ i8, \{ i64, ptr \} \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
-    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i8, { i64, ptr } }" >&2
+if ! grep -qE '^define .*\{ i64, ptr \} @__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to lower via UaFieldNiche to unboxed { i64, ptr }" >&2
     grep -E '^define .*@__sdr_fn_roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi

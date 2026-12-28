@@ -1,6 +1,6 @@
 // Scalar Abstract Evaluator, Constant Folding, & Div/SIMD/Match Queries (`core.facts.scalar`)
 
-use std.control.{forEach}
+use std.control.{forEach, any}
 use std.option.{Option, Some, None}
 use std.map.{Map, mapGet}
 use ast.{
@@ -27,7 +27,7 @@ use core.facts.env.{
     i64Max, i64Min, i32Min, i32Max, evalDepthCap, purityNodeCap, perGuardStepCap,
     bceStrMapGet, bceMakeDirtyCells, bceDirtyContains, consumeBudget,
     refWidthEqual, refMinBound, refMaxBound, refWidthOfType,
-    emptyRefFact, minFact, maxFact, nonNegI64Fact, refFactIsEmpty, refNormalizeFact, refMeetFact, refJoinFact,
+    emptyRefFact, minFact, maxFact, nonNegI64Fact, arrayLenFactForContainerTy, refFactIsEmpty, refNormalizeFact, refMeetFact, refJoinFact,
     refConstFact, refRangeFact, refFactIsNonNeg, refFactIsConst,
     refFactContains, refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
     refCheckedAdd, refCheckedSub,
@@ -204,9 +204,35 @@ pub def evalFactRec(
                             let lmx = match lf.rfMax { Some(m) -> m, None -> wMax };
                             let rmn = match rf.rfMin { Some(m) -> m, None -> wMin };
                             let rmx = match rf.rfMax { Some(m) -> m, None -> wMax };
-                            match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
+                            let baseSub = match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
                                 (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
                                 _ -> emptyRefFact(w),
+                            };
+                            // Consult relational ordering `l > r` / `l < r` via verified `relSubDivBounds`
+                            // so `x / (hi - lo)` elides `div.zero` (and `div.ov` when non-negative).
+                            if (!refWidthEqual(w, RefW64)) baseSub
+                            else match (l.tnode, r.tnode) {
+                                (TmVar(lv), TmVar(rv)) -> match (bceStrMapGet(env.feVarIds, lv), bceStrMapGet(env.feVarIds, rv)) {
+                                    (Some(lid), Some(rid)) -> {
+                                        let lGtR = any(env.feLt, p -> { let (a, b) = p; a == rid && b == lid });
+                                        let lLtR = any(env.feLt, p -> { let (a, b) = p; a == lid && b == rid });
+                                        let (neZero, geOne, leNegOne) = relSubDivBounds(lGtR, lLtR, refFactIsNonNeg(lf), refFactIsNonNeg(rf));
+                                        if (!neZero) baseSub
+                                        else {
+                                            let relF = refNormalizeFact(RefFact {
+                                                rfWidth: RefW64,
+                                                rfMin: if (geOne) Some(1) else None,
+                                                rfMax: if (leNegOne) Some(-1) else None,
+                                                rfNeZero: true,
+                                                rfNeNeg1: geOne,
+                                                rfNeMin: geOne || leNegOne,
+                                            });
+                                            if (refFactIsEmpty(baseSub)) relF else refMeetFact(baseSub, relF)
+                                        }
+                                    },
+                                    _ -> baseSub,
+                                },
+                                _ -> baseSub,
                             }
                         },
                         OpDiv -> {
@@ -261,18 +287,21 @@ pub def evalFactRec(
                         }
                     } else if (!isShad && isLenBuiltin(nm, st.ffFns, st.ffExterns) && refWidthEqual(w, RefW64)) {
                         match args {
-                            Cons(a0, Nil) -> match a0.tnode {
-                                TmVar(arr) -> match bceStrMapGet(env.feVarIds, arr) {
-                                    Some(arrId) -> match factMapGet(env.feLenOf, arrId) {
-                                        Some(lenId) -> match factMapGet(env.feFacts, lenId) {
-                                            Some(lf) if (refWidthEqual(lf.rfWidth, RefW64)) -> refMeetFact(lf, nonNegI64Fact()),
-                                            _ -> nonNegI64Fact(),
+                            Cons(a0, Nil) -> {
+                                let lenBase = arrayLenFactForContainerTy(schemeBody(a0.tscm));
+                                match a0.tnode {
+                                    TmVar(arr) -> match bceStrMapGet(env.feVarIds, arr) {
+                                        Some(arrId) -> match factMapGet(env.feLenOf, arrId) {
+                                            Some(lenId) -> match factMapGet(env.feFacts, lenId) {
+                                                Some(lf) if (refWidthEqual(lf.rfWidth, RefW64)) -> refMeetFact(lf, lenBase),
+                                                _ -> lenBase,
+                                            },
+                                            None -> lenBase,
                                         },
-                                        None -> nonNegI64Fact(),
+                                        None -> lenBase,
                                     },
-                                    None -> nonNegI64Fact(),
-                                },
-                                _ -> nonNegI64Fact(),
+                                    _ -> lenBase,
+                                }
                             },
                             _ -> nonNegI64Fact(),
                         }
@@ -901,6 +930,59 @@ pub verified def factCheckAddSubMulNoWrap(
     },
     _ -> (false, false),
 }
+
+/// Proves that masking a shift amount by `31` (`Int32`) or `63` (`Int64`) is an exact
+/// no-op and strictly within LLVM shift-count bounds for every value in `[mn, mx]`.
+pub verified def shiftMaskCanElide(is32: Bool, mn: Int64, mx: Int64): Bool
+    ensures r -> {
+        let mask: Int64 = if (is32) 31 else 63;
+        r ==> (
+            0 <= mn && mn <= mx && mx <= mask
+            && (mn & mask) == mn
+            && (mx & mask) == mx
+            && forall (s: Int64) -> (mn <= s && s <= mx) ==> ((s & mask) == s && 0 <= s && s <= mask)
+        )
+    }
+= {
+    let limit: Int64 = if (is32) 31 else 63;
+    0 <= mn && mn <= mx && mx <= limit
+}
+
+/// Decision kernel for two's-complement bitvector bounds of `l - r` given relational
+/// ordering (`lGtR`: `l > r`, `lLtR`: `l < r`) and non-negativity (`lNonNeg`, `rNonNeg`).
+/// Universal 64-bit bitvector soundness across all `(a, b: Int64)` is proved by
+/// `relSubDivBoundsSound` in `verify/wave2a_arith_theorems.sdr`.
+pub verified def relSubDivBounds(lGtR: Bool, lLtR: Bool, lNonNeg: Bool, rNonNeg: Bool): (Bool, Bool, Bool)
+    ensures res -> match res {
+        (neZero, geOne, leNegOne) ->
+            (neZero == (lGtR || lLtR))
+            && (geOne == (lGtR && lNonNeg && rNonNeg))
+            && (leNegOne == (lLtR && lNonNeg && rNonNeg))
+            && (geOne ==> neZero)
+            && (leNegOne ==> neZero)
+    }
+= {
+    let neZero = lGtR || lLtR;
+    let geOne = lGtR && lNonNeg && rNonNeg;
+    let leNegOne = lLtR && lNonNeg && rNonNeg;
+    (neZero, geOne, leNegOne)
+}
+
+/// Returns `true` when `rhsTm` is statically proven to lie within `[0, 31]` (`is32`)
+/// or `[0, 63]` (`!is32`), allowing codegen to elide the `and %rhs, 31/63` shift mask.
+pub def factCheckShiftMaskElide(
+    stOpt: Option FactFnState,
+    is32: Bool,
+    rhsTm: TaggedTerm,
+    dirtyWrites: BceWriteSummary
+): Bool =
+    match factQueryFactAfterEval(stOpt, rhsTm, TyCon("Int"), dirtyWrites) {
+        Some(rf) -> match (rf.rfMin, rf.rfMax) {
+            (Some(mn), Some(mx)) -> shiftMaskCanElide(is32, mn, mx),
+            _ -> false,
+        },
+        None -> false,
+    }
 
 def resolveSimdSplatFact(st: FactFnState, vecTm: TaggedTerm): Option RefFact = match vecTm.tnode {
     TmApplyDir(svd, Cons(sArg, Nil)) if (svd.vname == "__simdSplat" && !isShadowedBuiltin("__simdSplat", st.ffFns, st.ffExterns)) ->
