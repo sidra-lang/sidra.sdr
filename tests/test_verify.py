@@ -2314,15 +2314,39 @@ def _submit_d1_rc_w1_w3(
                 "rcParamSlotOrigin",
             ),
             (
+                "p3_arg_release_ignores_materialized_compound",
+                "      BafMaterializedCompound -> true,",
+                "      BafMaterializedCompound -> false,",
+                "rcArgHasFrameRelease",
+            ),
+            (
+                "p3_arg_release_drops_proj_root_release",
+                "      BafPureFieldProj -> rootHasFrameRelease,",
+                "      BafPureFieldProj -> false,",
+                "rcArgHasFrameRelease",
+            ),
+            (
+                "p3_arg_release_forces_imm_array_release",
+                "      BafPureImmArrayGet -> rootHasFrameRelease,",
+                "      BafPureImmArrayGet -> true,",
+                "rcArgHasFrameRelease",
+            ),
+            (
                 "p3_cyclic_edge_ignores_owned_arg",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
+                "  else if (curMode == BmOwned || argHasFrameRelease) BmOwned",
+                "rcCyclicEdgeStepMode",
+            ),
+            (
+                "p3_cyclic_edge_ignores_frame_release",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
                 "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal) BmOwned",
-                "  else if (curMode == BmOwned) BmOwned",
                 "rcCyclicEdgeStepMode",
             ),
             (
                 "p3_cyclic_edge_overpromotes_outer",
-                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal) BmOwned",
-                "  else if (curMode == BmOwned || argOrigin != VoImmortal) BmOwned",
+                "  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned",
+                "  else if (curMode == BmOwned || argOrigin != VoImmortal || argHasFrameRelease) BmOwned",
                 "rcCyclicEdgeStepMode",
             ),
             (
@@ -2389,6 +2413,12 @@ def _submit_d1_rc_w1_w3(
                 "p3_joinrec_step_ignores_entry_origin",
                 "      let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);",
                 "      let edgeOrigin = backEdgeOrigin;",
+                "rcJoinRecParamModeStep",
+            ),
+            (
+                "p3_joinrec_step_ignores_back_edge_release",
+                "      let edgeRelease = entryHasFrameRelease || backEdgeHasFrameRelease;",
+                "      let edgeRelease = entryHasFrameRelease;",
                 "rcJoinRecParamModeStep",
             ),
             (

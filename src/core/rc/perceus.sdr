@@ -42,6 +42,7 @@ use core.rc.kernel.{
     RcMode, RcNone, RcStOnly, RcBiasedMt,
     BorrowMode, BmNone, BmBorrowed, BmOwned,
     ValueOrigin, VoImmortal, VoInvariantOuter, VoOwnedLocal,
+    BorrowArgForm, BafPureFieldProj, BafPureImmArrayGet,
     RcUseAction, ActNone, ActBorrow, ActMove, ActDup,
     rcUseAction, rcImmortalVarUseAction, rcOwnerSlotBorrowMode, rcUnboxedWrapperFieldConfined,
     rcClosureCaptureNeedsBorrowDep, rcScalarBinShouldPinForeignPtr, rcCallResultPropagatesBorrowDeps,
@@ -64,7 +65,11 @@ use core.rc.classify.{
     scopedRegionInFn, initialRegionListForFn, isActiveRegionFamily,
     lookupRcInlineCellAdtSpec, isDeferredInlineCellBinding
 }
-use core.rc.borrow.{RcBorrowTable, lookupCalleeParamModes, collectJoinJumpOrigins}
+use core.rc.borrow.{
+    RcBorrowTable, lookupCalleeParamModes, collectJoinJumpOrigins,
+    collectPatBinderTypes, isPureScalarNoRcTermCtx, matchPureFieldProjRoot,
+    matchBorrowedArrayGetExpr, classifyDirectBorrowArg
+}
 use core.rc.reuse.{ArmReusePlan, planArmReuse, isReuseEligibleMatchForParam}
 
 data VarRcInfo {
@@ -1528,69 +1533,7 @@ def rootBorrowedParent(env: Map String VarRcInfo, nm: String): Option String =
         None -> None,
     }
 
-// Recursively collect `(patVarName, patVarType)` bindings from a Core pattern.
-def collectPatBinderTypes(
-    adtReg: Map String AdtInfo,
-    pat: Pattern,
-    scrutTy: Type,
-    out: Cell (List (String, Type))
-): Void = match pat {
-    PatWild -> (),
-    PatLit(_) -> (),
-    PatVar(nm, _) -> out <- Cons((nm, scrutTy), @out),
-    PatTuple(ps) -> match scrutTy {
-        TyTuple(ts) -> {
-            let curP = cell ps;
-            let curT = cell ts;
-            while (match @curP { Nil -> false, _ -> true }) {
-                match (@curP, @curT) {
-                    (Cons(p, rp), Cons(t, rt)) -> {
-                        collectPatBinderTypes(adtReg, p, t, out);
-                        curP <- rp;
-                        curT <- rt
-                    },
-                    _ -> curP <- Nil,
-                }
-            }
-        },
-        _ -> forEach(ps, p -> collectPatBinderTypes(adtReg, p, TyVoid, out)),
-    },
-    PatCtor(ctorNm, ps) -> {
-        let adtName = typeHeadName(scrutTy) ?? "";
-        let typeArgs = extractTypeArgs(scrutTy);
-        let fieldTys: List Type = match mapGet(adtReg, adtName) {
-            Some(ai) -> {
-                let sub = buildPairMap(ai.typeParams, typeArgs);
-                let found: Cell (List Type) = cell Nil;
-                forEach(ai.variants, (vi: VariantInfo) ->
-                    if (vi.vname == ctorNm) {
-                        found <- listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub))
-                    }
-                );
-                @found
-            },
-            None -> Nil,
-        };
-        let curP = cell ps;
-        let curT = cell fieldTys;
-        while (match @curP { Nil -> false, _ -> true }) {
-            match (@curP, @curT) {
-                (Cons(p, rp), Cons(t, rt)) -> {
-                    collectPatBinderTypes(adtReg, p, t, out);
-                    curP <- rp;
-                    curT <- rt
-                },
-                (Cons(p, rp), Nil) -> {
-                    collectPatBinderTypes(adtReg, p, TyVoid, out);
-                    curP <- rp
-                },
-                _ -> curP <- Nil,
-            }
-        }
-    },
-    PatStruct(_, fs) ->
-        forEach(fs, ((_, fp, _, _)) -> collectPatBinderTypes(adtReg, fp, TyVoid, out)),
-}
+// `collectPatBinderTypes` is shared from `core.rc.borrow`.
 
 def listNthOptType(xs: List (Option Type), idx: Int): Option Type = {
     let cur = cell xs;
@@ -2347,20 +2290,10 @@ def isAtomicRcArg(tm: TaggedTerm): Bool = match tm.tnode {
 //   - Returns `(preLets, preDrops, transformedArgs, postDrops)` where `preDrops` releases
 //     dead owned vars that are NOT borrowed by the call BEFORE invoking it (preserving
 //     LLVM `tail call` optimization on tail-recursive functions & L3 effect loops!).
-def isPureScalarNoRcTerm(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm): Bool =
-    rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) == RcNone && match tm.tnode {
-        TmLit(_) -> true,
-        TmVar(vn) -> match mapGet(env, vn) {
-            Some(vri) -> vri.vriMode == RcNone,
-            None -> true,
-        },
-        TmUn(_, a) -> isPureScalarNoRcTerm(pc, env, a),
-        TmBin(op, l, r) ->
-            (match op { OpDiv -> false, OpRem -> false, _ -> true })
-            && isPureScalarNoRcTerm(pc, env, l)
-            && isPureScalarNoRcTerm(pc, env, r),
-        _ -> false,
-    }
+def isPureScalarNoRcTerm(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm): Bool = {
+    let _ = env;
+    isPureScalarNoRcTermCtx(pc.pcCls, tm)
+}
 
 data StrConcatShape {
     ScsLit(TaggedTerm),
@@ -2508,24 +2441,7 @@ def perceusFusedStrConcatTerm(
     wrapPreCall(sp, preLets, preDrops, mkDropAfterExpr(pc, sp, built, postDrops))
 }
 
-def matchPureFieldProjRoot(tm: TaggedTerm): Option String = match tm.tnode {
-    TmVar(vn) -> Some(vn),
-    TmBlock(Cons(only, Nil)) -> matchPureFieldProjRoot(only),
-    TmLet(vd, v, b) -> match matchPureFieldProjRoot(b) {
-        Some(br) if (br == vd.vname) -> matchPureFieldProjRoot(v),
-        _ -> None,
-    },
-    TmMatch(s, Cons(a, Nil)) -> match a.caGuard {
-        Some(_) -> None,
-        None -> match matchPureFieldProjRoot(a.caBody) {
-            Some(resNm) ->
-                if (listContainsStrP(patBoundNames(a.caPat, Nil), resNm)) matchPureFieldProjRoot(s)
-                else None,
-            None -> None,
-        },
-    },
-    _ -> None,
-}
+// `matchPureFieldProjRoot` is shared from `core.rc.borrow`.
 
 def matchSimpleCellGetVar(tm: TaggedTerm): Option (VarDecl, String) = match tm.tnode {
     TmApplyDir(cvd, Cons(a0, Nil)) if (cvd.vname == "cellGet" || cvd.vname == "$gs$cellGet") ->
@@ -2592,14 +2508,7 @@ def termCanWriteRcCell(pc: PerceusCtx, tm: TaggedTerm): Bool = {
     @hit
 }
 
-def matchBorrowedArrayGetExpr(tm: TaggedTerm): Option (Bool, VarDecl, TaggedTerm, TaggedTerm) =
-    match tm.tnode {
-        TmApplyDir(avd, Cons(arrTm, Cons(idxTm, Nil))) ->
-            if (avd.vname == "arrayGet" || avd.vname == "$gs$arrayGet") Some((false, avd, arrTm, idxTm))
-            else if (avd.vname == "immArrayGet" || avd.vname == "$gs$immArrayGet") Some((true, avd, arrTm, idxTm))
-            else None,
-        _ -> None,
-    }
+// `matchBorrowedArrayGetExpr` is shared from `core.rc.borrow`.
 
 def isPureNonMutatingArgTerm(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm): Bool =
     match tm.tnode {
@@ -2718,25 +2627,35 @@ def evalCallArgsEx(
                         },
                         _ -> {
                             let matchedFast = cell false;
-                            match matchPureFieldProjRoot(a) {
-                                Some(rootVn) if (mapContains(env, rootVn)) -> {
+                            match classifyDirectBorrowArg(pc.pcCls, a) {
+                                (BafPureFieldProj, Some(rootVn)) if (mapContains(env, rootVn)) -> {
                                     arraySet(borrowProjArr, k, true);
                                     mapInsert(borrowedVars, rootVn, true);
                                     forEach(rootBorrowedParent(env, rootVn), p -> mapInsert(borrowedVars, p, true));
                                     matchedFast <- true
                                 },
+                                (BafPureImmArrayGet, Some(arrVn)) if (mapContains(env, arrVn)) -> {
+                                    let aRcMode = if (isConfinedAliasExpr(pc, env, a)) RcNone else rcTypeMode(pc.pcCls, schemeBody(a.tscm));
+                                    if (aRcMode != RcNone && rcBorrowedArrayGetAllowed(false, true, false, true)) {
+                                        arraySet(borrowArrGetArr, k, true);
+                                        mapInsert(borrowedVars, arrVn, true);
+                                        forEach(rootBorrowedParent(env, arrVn), p -> mapInsert(borrowedVars, p, true));
+                                        matchedFast <- true
+                                    }
+                                },
                                 _ -> (),
                             };
                             if (!@matchedFast) {
+                                // Mutable `arrayGet` direct-borrow fast path (only when consumer & suffix are pure).
                                 match matchBorrowedArrayGetExpr(a) {
-                                    Some((isImm, _, arrTm, idxTm)) -> {
+                                    Some((false, _, arrTm, idxTm)) -> {
                                         let aRcMode = if (isConfinedAliasExpr(pc, env, a)) RcNone else rcTypeMode(pc.pcCls, schemeBody(a.tscm));
                                         let arrVarOpt = match arrTm.tnode { TmVar(av) -> Some(av), _ -> None };
                                         let arrIsSimple = match arrVarOpt { Some(av) -> mapContains(env, av), None -> false };
                                         let idxIsPure = isPureScalarNoRcTerm(pc, env, idxTm);
                                         let arrAlive = arrIsSimple && idxIsPure;
                                         let consumerPure = allowBorrowedArrayGet && arrayGet(suffixPureArr, k);
-                                        if (aRcMode != RcNone && rcBorrowedArrayGetAllowed(false, isImm, consumerPure, arrAlive)) {
+                                        if (aRcMode != RcNone && rcBorrowedArrayGetAllowed(false, false, consumerPure, arrAlive)) {
                                             arraySet(borrowArrGetArr, k, true);
                                             forEach(arrVarOpt, av -> {
                                                 mapInsert(borrowedVars, av, true);
@@ -2745,7 +2664,7 @@ def evalCallArgsEx(
                                             matchedFast <- true
                                         }
                                     },
-                                    None -> (),
+                                    _ -> (),
                                 }
                             };
                             if (!@matchedFast && allowBorrowedCellGet && arrayGet(suffixNoCellWriteArr, k)) {
@@ -4000,9 +3919,9 @@ def perceusTerm(
                 let hasReuseArr: MutArray Bool = arrayNew(arrSz, false);
                 if (nJp > 0) {
                     scanJoinRecOwnedAndReuse(pc, js, @pc.pcActiveRegions, usedOwnedArr, hasReuseArr);
-                    let entryOriginEnv: Map String ValueOrigin = mapWithCapacity(mapLen(env) + 4);
+                    let entryOriginEnv: Map String (ValueOrigin, Bool) = mapWithCapacity(mapLen(env) + 4);
                     mapForEach(env, (k, vri: VarRcInfo) ->
-                        mapInsert(entryOriginEnv, k, if (vri.vriMode == RcNone) VoImmortal else VoInvariantOuter)
+                        mapInsert(entryOriginEnv, k, (if (vri.vriMode == RcNone) VoImmortal else VoInvariantOuter, false))
                     );
                     let (sawEntry, entryOriginArr) = collectJoinJumpOrigins(
                         pc.pcCls, entryOriginEnv, js.jsName, nJp, entryBody
@@ -4010,20 +3929,21 @@ def perceusTerm(
                     if (!sawEntry) {
                         let ei = cell 0;
                         while (@ei < nJp) {
-                            if (arrayGet(pRcArr, @ei) != RcNone) arraySet(entryOriginArr, @ei, VoOwnedLocal);
+                            if (arrayGet(pRcArr, @ei) != RcNone) arraySet(entryOriginArr, @ei, (VoOwnedLocal, true));
                             ei <- @ei + 1
                         }
                     };
                     let changed = cell true;
                     while (@changed) {
                         changed <- false;
-                        let bodyOriginEnv: Map String ValueOrigin = mapWithCapacity(mapLen(env) + nJp + 4);
+                        let bodyOriginEnv: Map String (ValueOrigin, Bool) = mapWithCapacity(mapLen(env) + nJp + 4);
                         mapForEach(env, (k, vri: VarRcInfo) ->
-                            mapInsert(bodyOriginEnv, k, if (vri.vriMode == RcNone) VoImmortal else VoInvariantOuter)
+                            mapInsert(bodyOriginEnv, k, (if (vri.vriMode == RcNone) VoImmortal else VoInvariantOuter, false))
                         );
                         let bpi = cell 0;
                         forEach(js.jsParams, (p: VarDecl) -> {
-                            mapInsert(bodyOriginEnv, p.vname, rcParamSlotOrigin(arrayGet(pModesArr, @bpi)));
+                            let pm = arrayGet(pModesArr, @bpi);
+                            mapInsert(bodyOriginEnv, p.vname, (rcParamSlotOrigin(pm), pm == BmOwned));
                             bpi <- @bpi + 1
                         });
                         let (_, backOriginArr) = collectJoinJumpOrigins(
@@ -4033,13 +3953,17 @@ def perceusTerm(
                         while (@si < nJp) {
                             let k = @si;
                             let curM = arrayGet(pModesArr, k);
+                            let (entryO, entryR) = arrayGet(entryOriginArr, k);
+                            let (backO, backR) = arrayGet(backOriginArr, k);
                             let nextM = rcJoinRecParamModeStep(
                                 arrayGet(pRcArr, k),
                                 curM,
                                 arrayGet(usedOwnedArr, k),
                                 arrayGet(hasReuseArr, k),
-                                arrayGet(entryOriginArr, k),
-                                arrayGet(backOriginArr, k)
+                                entryO,
+                                entryR,
+                                backO,
+                                backR
                             );
                             if (nextM != curM) {
                                 arraySet(pModesArr, k, nextM);

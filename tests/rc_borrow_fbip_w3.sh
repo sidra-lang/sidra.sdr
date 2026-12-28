@@ -942,4 +942,91 @@ assert "tail call fastcc i64 @__sdr_fn_" in wb, f"walkBox lost tail call:\n{wb}"
 assert "rc_dup" not in wb and "rc_drop" not in wb, f"walkBox over-promoted borrowed outer projection:\n{wb}"
 PY
 
-echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj all OK (0 retained bytes)"
+# 12. R3 P1 regression: materialized outer-origin cyclic tail arguments (impure-index
+#     immArrayGet, conditional choice, multi-arm match let-binding) MUST preserve tail calls
+#     with zero post-call drop, while pure-scalar-index immArrayGet keeps zero-dup/drop borrow.
+cat > "$TMP_DIR/r3_p1_tco_mat.sdr" << 'EOF'
+use std.str.intToStr
+use sys.rc.{liveBytes, trim}
+
+data Box { Empty, Full(String, Box) }
+
+def step(n: Int, a: ImmArray String, s: String): String =
+    if (n <= 0) s
+    else step(n - 1, a, immArrayGet(a, (n + strLen(s)) % 2))
+
+def stepBit(n: Int, a: ImmArray String, s: String): String =
+    if (n <= 0) s
+    else stepBit(n - 1, a, immArrayGet(a, (n + strLen(s)) & 1))
+
+def stepIf(n: Int, a: Box, s: String): String =
+    if (n <= 0) s
+    else match a {
+        Empty -> "",
+        Full(t, _) -> stepIf(n - 1, a, if (strLen(s) > 2) t else s),
+    }
+
+def stepLet(n: Int, a: Box, s: String): String =
+    if (n <= 0) s
+    else {
+        let p = match a { Empty -> "", Full(t, _) -> t };
+        stepLet(n - strLen(s), a, p)
+    }
+
+def stepPureIdx(n: Int, a: ImmArray String, s: String): Int =
+    if (n <= 0) strLen(s)
+    else stepPureIdx(n - 1, a, immArrayGet(a, n & 1))
+
+def main(): Void = {
+    trim();
+    let b0 = liveBytes();
+    let v = intToStr(b0 + 100);
+    let a = arrayFreeze(arrayNew(2, v));
+    let box = Full(v, Empty);
+    let r1 = step(20000, a, "abc");
+    let r2 = stepBit(20000, a, "abc");
+    let r3 = stepIf(20000, box, "abc");
+    let r4 = stepLet(20000, box, "abc");
+    let r5 = stepPureIdx(20000, a, "abc");
+    let ok =
+        (if (r1 == "100") 1 else 0)
+        + (if (r2 == "100") 1 else 0)
+        + (if (r3 == "100") 1 else 0)
+        + (if (r4 == "100") 1 else 0);
+    trim();
+    let b1 = liveBytes();
+    printLn(intToStr(ok) + "," + intToStr(r5) + ":" + intToStr(b1 - b0))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/r3_p1_tco_mat.sdr" -o "$TMP_DIR/r3_p1_tco_mat.ll"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r3_p1_tco_mat$EXE_EXT" "$TMP_DIR/r3_p1_tco_mat.sdr"
+OUT_R3=$("$TMP_DIR/r3_p1_tco_mat$EXE_EXT")
+if [ "$OUT_R3" != "4,3:0" ]; then
+    echo "FAIL [w3_r3_p1_tco_mat]: expected 4,3:0, got $OUT_R3"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/r3_p1_tco_mat.ll" << 'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for fn in ["step", "stepBit", "stepIf", "stepLet", "stepPureIdx"]:
+    sym = rf'@"?__sdr_fn_(?:\$root\.)?{fn}"?\('
+    m = re.search(rf'^define [^\n]*{sym}.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing {fn}"
+    lines = m.group(0).splitlines()
+    calls = [(idx, ln) for idx, ln in enumerate(lines) if re.search(rf'\bcall\b.*{sym}', ln)]
+    assert calls, f"no recursive call in {fn}"
+    for idx, ln in calls:
+        assert "tail call " in ln, f"{fn} lost tail call: {ln}"
+        # Verify no rc_drop appears after the recursive call in the same basic block
+        for nxt in lines[idx + 1:]:
+            s = nxt.strip()
+            if s.endswith(":") or s.startswith("br ") or s.startswith("ret "):
+                break
+            assert "rc_drop" not in s, f"{fn} has post-call drop after recursive call: {s}"
+    if fn == "stepPureIdx":
+        assert "rc_dup" not in m.group(0) and "rc_drop" not in m.group(0), (
+            f"stepPureIdx over-promoted pure-index immArrayGet:\n{m.group(0)}"
+        )
+PY
+
+echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj, R3 P1 materialized-arg TCO all OK (0 retained bytes)"

@@ -1023,30 +1023,75 @@ pub verified def rcParamSlotOrigin(paramMode: BorrowMode): ValueOrigin
     BmOwned -> VoOwnedLocal,
 }
 
+// Direct-borrow materialization classification for an RC-managed expression
+// evaluated as a `let` RHS or a cyclic-edge argument (`core.rc.borrow` & `core.rc.perceus`):
+//   - `BafNonRcOrImmortal`: non-RC or compile-time-immortal storage (zero frame release).
+//   - `BafDirectVar`: direct `TmVar` (inherits the variable's frame-release status).
+//   - `BafPureFieldProj`: single-arm pure field projection (inherits root variable's status).
+//   - `BafPureImmArrayGet`: `immArrayGet(TmVar(arr), pureScalarIdx)` (inherits `arr`'s status).
+//   - `BafMaterializedCompound`: any other RC expression (`TmIf`, multi-arm `TmMatch`,
+//     impure-index array read, calls, constructors) that materializes an owned RC temporary
+//     requiring release in the current frame if passed to a `BmBorrowed` slot.
+pub data BorrowArgForm {
+    BafNonRcOrImmortal,
+    BafDirectVar,
+    BafPureFieldProj,
+    BafPureImmArrayGet,
+    BafMaterializedCompound,
+} : Eq
+
+// Single source of truth determining whether evaluating an expression of form `form`
+// with RC mode `exprRcMode` and root/parent frame-release flag `rootHasFrameRelease`
+// creates a frame-local RC release obligation:
+pub verified def rcArgHasFrameRelease(
+    exprRcMode: RcMode,
+    form: BorrowArgForm,
+    rootHasFrameRelease: Bool
+): Bool
+    ensures r ->
+        (exprRcMode == RcNone ==> !r)
+        && ((exprRcMode != RcNone && form == BafNonRcOrImmortal) ==> !r)
+        && ((exprRcMode != RcNone && form == BafMaterializedCompound) ==> r)
+        && ((exprRcMode != RcNone
+             && (form == BafDirectVar || form == BafPureFieldProj || form == BafPureImmArrayGet))
+            ==> (r <==> rootHasFrameRelease))
+= if (exprRcMode == RcNone) false
+  else match form {
+      BafNonRcOrImmortal -> false,
+      BafDirectVar -> rootHasFrameRelease,
+      BafPureFieldProj -> rootHasFrameRelease,
+      BafPureImmArrayGet -> rootHasFrameRelease,
+      BafMaterializedCompound -> true,
+  }
+
 // Unified cyclic-edge parameter mode transition (`core.rc.borrow` tail edges &
 // `core.rc.perceus` `joinrec` entry/back-edges):
 //   - Non-RC slots stay `BmNone`; pinned-borrowed slots (closure entry / region /
 //     container) stay `BmBorrowed`.
-//   - Any cyclic edge carrying a `VoOwnedLocal` argument promotes the target slot
-//     to `BmOwned` so the local owner (or temporary parent) is discharged BEFORE
-//     the tail call or back-edge jump.
-//   - Edges carrying `VoImmortal` or `VoInvariantOuter` preserve `BmBorrowed`.
+//   - Any cyclic edge carrying either a `VoOwnedLocal` argument OR an expression
+//     with a frame-local RC release obligation (`argHasFrameRelease`) promotes the
+//     target slot to `BmOwned` so ownership transfers directly into the tail call
+//     or back-edge jump with zero post-call `TmRcDrop`.
+//   - Edges with `argOrigin != VoOwnedLocal && !argHasFrameRelease` (direct borrows
+//     from invariant outer owners such as `walkBox` or pure-index `immArrayGet`)
+//     preserve `BmBorrowed` with zero `dup`/`drop`.
 pub verified def rcCyclicEdgeStepMode(
     paramRcMode: RcMode,
     curMode: BorrowMode,
     slotPinnedBorrowed: Bool,
-    argOrigin: ValueOrigin
+    argOrigin: ValueOrigin,
+    argHasFrameRelease: Bool
 ): BorrowMode
     ensures r ->
         (paramRcMode == RcNone <==> r == BmNone)
         && ((paramRcMode != RcNone && slotPinnedBorrowed) ==> r == BmBorrowed)
         && ((paramRcMode != RcNone && !slotPinnedBorrowed && curMode == BmOwned) ==> r == BmOwned)
-        && ((paramRcMode != RcNone && !slotPinnedBorrowed && argOrigin == VoOwnedLocal) ==> r == BmOwned)
-        && ((paramRcMode != RcNone && !slotPinnedBorrowed && curMode == BmBorrowed && argOrigin != VoOwnedLocal) ==> r == BmBorrowed)
-        && ((paramRcMode != RcNone && !slotPinnedBorrowed) ==> !(argOrigin == VoOwnedLocal && r == BmBorrowed))
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed && (argOrigin == VoOwnedLocal || argHasFrameRelease)) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed && curMode == BmBorrowed && argOrigin != VoOwnedLocal && !argHasFrameRelease) ==> r == BmBorrowed)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed) ==> !((argOrigin == VoOwnedLocal || argHasFrameRelease) && r == BmBorrowed))
 = if (paramRcMode == RcNone) BmNone
   else if (slotPinnedBorrowed) BmBorrowed
-  else if (curMode == BmOwned || argOrigin == VoOwnedLocal) BmOwned
+  else if (curMode == BmOwned || argOrigin == VoOwnedLocal || argHasFrameRelease) BmOwned
   else BmBorrowed
 
 // Unified per-binding branch ownership disposition (`core.rc.perceus`):
@@ -1159,42 +1204,52 @@ pub verified def rcStorageVarUseAction(
 // Coupled recursive-join (`joinrec`) parameter mode transition (`core.rc.perceus`):
 // Monotonically steps a `joinrec` parameter slot from `BmBorrowed` to `BmOwned`
 // whenever the slot has an owned value use, an FBIP reuse match, OR any entry/back-edge
-// carrying a `VoOwnedLocal` argument (including fields projected from another `BmOwned`
-// loop slot). Delegates directly to `rcOriginJoin`, `rcCyclicEdgeStepMode`, and
-// `rcJoinRecParamCanBorrow` as the single source of truth.
+// carrying a `VoOwnedLocal` argument or a frame-local RC release obligation (such as a
+// materialized multi-arm match / conditional / impure-index array read). Delegates
+// directly to `rcOriginJoin`, `rcCyclicEdgeStepMode`, and `rcJoinRecParamCanBorrow`.
 pub verified def rcJoinRecParamModeStep(
     paramRcMode: RcMode,
     curMode: BorrowMode,
     isUsedOwned: Bool,
     hasReuseMatch: Bool,
     entryOrigin: ValueOrigin,
-    backEdgeOrigin: ValueOrigin
+    entryHasFrameRelease: Bool,
+    backEdgeOrigin: ValueOrigin,
+    backEdgeHasFrameRelease: Bool
 ): BorrowMode
     ensures r ->
         (paramRcMode == RcNone <==> r == BmNone)
         && ((paramRcMode != RcNone && curMode == BmOwned) ==> r == BmOwned)
         && ((paramRcMode != RcNone && (isUsedOwned || hasReuseMatch)) ==> r == BmOwned)
-        && ((paramRcMode != RcNone && (entryOrigin == VoOwnedLocal || backEdgeOrigin == VoOwnedLocal)) ==> r == BmOwned)
+        && ((paramRcMode != RcNone
+             && (entryOrigin == VoOwnedLocal || backEdgeOrigin == VoOwnedLocal
+                 || entryHasFrameRelease || backEdgeHasFrameRelease)) ==> r == BmOwned)
         && ((paramRcMode != RcNone && curMode == BmBorrowed && !isUsedOwned && !hasReuseMatch
-             && entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal) ==> r == BmBorrowed)
+             && entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal
+             && !entryHasFrameRelease && !backEdgeHasFrameRelease) ==> r == BmBorrowed)
         && ((paramRcMode != RcNone && r == BmBorrowed) ==> (
             !hasReuseMatch
             && entryOrigin != VoOwnedLocal
             && backEdgeOrigin != VoOwnedLocal
+            && !entryHasFrameRelease
+            && !backEdgeHasFrameRelease
             && rcJoinRecParamCanBorrow(
                 isUsedOwned,
-                entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal,
+                entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal
+                    && !entryHasFrameRelease && !backEdgeHasFrameRelease,
                 entryOrigin == VoOwnedLocal || backEdgeOrigin == VoOwnedLocal
+                    || entryHasFrameRelease || backEdgeHasFrameRelease
             )
         ))
 = if (paramRcMode == RcNone) BmNone
   else {
       let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);
-      let afterEdge = rcCyclicEdgeStepMode(paramRcMode, curMode, false, edgeOrigin);
+      let edgeRelease = entryHasFrameRelease || backEdgeHasFrameRelease;
+      let afterEdge = rcCyclicEdgeStepMode(paramRcMode, curMode, false, edgeOrigin, edgeRelease);
       let canStayBorrowed = !hasReuseMatch && rcJoinRecParamCanBorrow(
           isUsedOwned,
-          edgeOrigin != VoOwnedLocal,
-          edgeOrigin == VoOwnedLocal
+          edgeOrigin != VoOwnedLocal && !edgeRelease,
+          edgeOrigin == VoOwnedLocal || edgeRelease
       );
       if (afterEdge == BmOwned || !canStayBorrowed) BmOwned else BmBorrowed
   }

@@ -19,23 +19,27 @@ use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.str.{strStartsWith}
 use builtins.{isCFnPtrTypedIntrinsic}
 use ast.{
-    Type, TyVoid, TyArr, VarDecl, LitStr, Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct,
+    Type, TyVoid, TyArr, TyTuple, VarDecl, LitStr, Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct,
+    OpDiv, OpRem,
     schemeBody, listContainsStr, patBoundNames, eachChild
 }
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst}
+use infer.unify.{buildPairMap}
 use call_graph.{foldScc}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, TaggedTerm, CoreArm, ScopeRegion,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
     TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
-    collectTermFreeVars
+    collectTermFreeVars, typeHeadName, extractTypeArgs
 }
 use core.rc.kernel.{
-    RcMode, RcNone, RcStOnly, BorrowMode, BmNone, BmBorrowed, BmOwned,
+    RcMode, RcNone, BorrowMode, BmNone, BmBorrowed, BmOwned,
     ValueOrigin, VoImmortal, VoInvariantOuter, VoOwnedLocal,
+    BorrowArgForm, BafNonRcOrImmortal, BafDirectVar, BafPureFieldProj, BafPureImmArrayGet, BafMaterializedCompound,
     rcParamPromote, rcUnboxedWrapperIsConfined, rcIncCalleeMayWriteCell,
     rcBorrowInitialParamMode, rcBorrowSiteCanMove, rcBorrowBranchConsMask,
-    rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcCyclicEdgeStepMode
+    rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
@@ -827,41 +831,189 @@ def scanParamDemandsMaskRec(
     }
 }
 
-// Unified O(N) `ValueOrigin` propagation pass shared by BOTH:
+// ============================================================================
+// Shared Direct-Borrow & Pattern-Projection Helpers (`core.rc.borrow` & `core.rc.perceus`)
+// ============================================================================
+
+// Recursively collect `(patVarName, patVarType)` bindings from a Core pattern.
+pub def collectPatBinderTypes(
+    adtReg: Map String AdtInfo,
+    pat: Pattern,
+    scrutTy: Type,
+    out: Cell (List (String, Type))
+): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatVar(nm, _) -> out <- Cons((nm, scrutTy), @out),
+    PatTuple(ps) -> match scrutTy {
+        TyTuple(ts) -> {
+            let curP = cell ps;
+            let curT = cell ts;
+            while (match @curP { Nil -> false, _ -> true }) {
+                match (@curP, @curT) {
+                    (Cons(p, rp), Cons(t, rt)) -> {
+                        collectPatBinderTypes(adtReg, p, t, out);
+                        curP <- rp;
+                        curT <- rt
+                    },
+                    _ -> curP <- Nil,
+                }
+            }
+        },
+        _ -> forEach(ps, p -> collectPatBinderTypes(adtReg, p, TyVoid, out)),
+    },
+    PatCtor(ctorNm, ps) -> {
+        let adtName = typeHeadName(scrutTy) ?? "";
+        let typeArgs = extractTypeArgs(scrutTy);
+        let fieldTys: List Type = match mapGet(adtReg, adtName) {
+            Some(ai) -> {
+                let sub = buildPairMap(ai.typeParams, typeArgs);
+                let found: Cell (List Type) = cell Nil;
+                forEach(ai.variants, (vi: VariantInfo) ->
+                    if (vi.vname == ctorNm) {
+                        found <- listMap(vi.fieldTypes, ft -> applyExplicitSubst(ft, sub))
+                    }
+                );
+                @found
+            },
+            None -> Nil,
+        };
+        let curP = cell ps;
+        let curT = cell fieldTys;
+        while (match @curP { Nil -> false, _ -> true }) {
+            match (@curP, @curT) {
+                (Cons(p, rp), Cons(t, rt)) -> {
+                    collectPatBinderTypes(adtReg, p, t, out);
+                    curP <- rp;
+                    curT <- rt
+                },
+                (Cons(p, rp), Nil) -> {
+                    collectPatBinderTypes(adtReg, p, TyVoid, out);
+                    curP <- rp
+                },
+                _ -> curP <- Nil,
+            }
+        }
+    },
+    PatStruct(_, fs) ->
+        forEach(fs, ((_, fp, _, _)) -> collectPatBinderTypes(adtReg, fp, TyVoid, out)),
+}
+
+// Pure scalar non-RC expression check (zero calls, zero div/rem traps): shared single
+// source of truth for direct `$rc_borrow_imm_array_get` eligibility in both `borrow.sdr`
+// and `perceus.sdr`.
+pub def isPureScalarNoRcTermCtx(ctx: RcClassifyCtx, tm: TaggedTerm): Bool =
+    rcTypeMode(ctx, schemeBody(tm.tscm)) == RcNone && match tm.tnode {
+        TmLit(_) -> true,
+        TmVar(_) -> true,
+        TmUn(_, a) -> isPureScalarNoRcTermCtx(ctx, a),
+        TmBin(op, l, r) ->
+            (match op { OpDiv -> false, OpRem -> false, _ -> true })
+            && isPureScalarNoRcTermCtx(ctx, l)
+            && isPureScalarNoRcTermCtx(ctx, r),
+        _ -> false,
+    }
+
+// Matches a direct variable or single-arm unguarded field projection rooted at a local var.
+pub def matchPureFieldProjRoot(tm: TaggedTerm): Option String = match tm.tnode {
+    TmVar(vn) -> Some(vn),
+    TmBlock(Cons(only, Nil)) -> matchPureFieldProjRoot(only),
+    TmLet(vd, v, b) -> match matchPureFieldProjRoot(b) {
+        Some(br) if (br == vd.vname) -> matchPureFieldProjRoot(v),
+        _ -> None,
+    },
+    TmMatch(s, Cons(a, Nil)) -> match a.caGuard {
+        Some(_) -> None,
+        None -> match matchPureFieldProjRoot(a.caBody) {
+            Some(resNm) ->
+                if (listContainsStr(patBoundNames(a.caPat, Nil), resNm)) matchPureFieldProjRoot(s)
+                else None,
+            None -> None,
+        },
+    },
+    _ -> None,
+}
+
+// Matches `arrayGet` (`isImm = false`) or `immArrayGet` (`isImm = true`).
+pub def matchBorrowedArrayGetExpr(tm: TaggedTerm): Option (Bool, VarDecl, TaggedTerm, TaggedTerm) =
+    match tm.tnode {
+        TmApplyDir(avd, Cons(arrTm, Cons(idxTm, Nil))) ->
+            if (avd.vname == "arrayGet" || avd.vname == "$gs$arrayGet") Some((false, avd, arrTm, idxTm))
+            else if (avd.vname == "immArrayGet" || avd.vname == "$gs$immArrayGet") Some((true, avd, arrTm, idxTm))
+            else None,
+        _ -> None,
+    }
+
+// Single source of truth classifying whether `tm` can be passed/bound as a direct
+// borrow without materializing an owned temporary (`core.rc.borrow` & `core.rc.perceus`).
+pub def classifyDirectBorrowArg(ctx: RcClassifyCtx, tm: TaggedTerm): (BorrowArgForm, Option String) = {
+    if (rcTypeMode(ctx, schemeBody(tm.tscm)) == RcNone) (BafNonRcOrImmortal, None)
+    else match tm.tnode {
+        TmLit(_) -> (BafNonRcOrImmortal, None),
+        TmGlobalVar(_) -> (BafNonRcOrImmortal, None),
+        TmMakeData(_, _, Nil, _, _) -> (BafNonRcOrImmortal, None),
+        TmVar(vn) -> (BafDirectVar, Some(vn)),
+        _ -> match matchPureFieldProjRoot(tm) {
+            Some(rv) -> (BafPureFieldProj, Some(rv)),
+            None -> match matchBorrowedArrayGetExpr(tm) {
+                Some((true, _, arrTm, idxTm)) -> match arrTm.tnode {
+                    TmVar(arrVn) if (isPureScalarNoRcTermCtx(ctx, idxTm)) ->
+                        (BafPureImmArrayGet, Some(arrVn)),
+                    _ -> (BafMaterializedCompound, None),
+                },
+                _ -> (BafMaterializedCompound, None),
+            },
+        },
+    }
+}
+
+// Unified O(N) `ValueOrigin` + frame-release analysis shared by BOTH:
 //   - `propagateCyclicTailEdgesForFn` (`core.rc.borrow`, cyclic tail calls), and
 //   - `collectJoinJumpOrigins` (`core.rc.perceus`, `joinrec` entry & back-edges).
 //
 // Explicitly traverses all 22 `Term` constructors with in-place save/restore
-// (zero `mapClone` allocations), propagating `ValueOrigin` through `TmLet` bindings,
-// `TmMatch` pattern projections (`rcOriginProject`), immutable array reads, and
-// non-recursive `TmJoin` jumps (`rcOriginJoin`).
+// (zero `mapClone` allocations), tracking `(ValueOrigin, hasFrameRelease)` through
+// `TmLet` bindings, `TmMatch` pattern projections (`rcOriginProject` with exact
+// dynamic field `RcMode` via `collectPatBinderTypes`), `classifyDirectBorrowArg` +
+// `rcArgHasFrameRelease`, and non-recursive `TmJoin` jumps (`rcOriginJoin`).
 pub def runOriginAnalysis(
     ctx: RcClassifyCtx,
-    originEnv: Map String ValueOrigin,
+    originEnv: Map String (ValueOrigin, Bool),
     rootTm: TaggedTerm,
-    onTailDirectCall: (String, List ValueOrigin) -> Void,
-    onJump: (String, List ValueOrigin) -> Void
+    onTailDirectCall: (String, List (ValueOrigin, Bool)) -> Void,
+    onJump: (String, List (ValueOrigin, Bool)) -> Void
 ): ValueOrigin = {
-    let innerJoinOrigins: Map String (Cell Bool, MutArray ValueOrigin) = mapNew();
+    let innerJoinOrigins: Map String (Cell Bool, MutArray (ValueOrigin, Bool)) = mapNew();
     let saveSetOrigin = (
         nm: String,
-        orig: ValueOrigin,
-        savedRev: Cell (List (String, Option ValueOrigin))
+        fact: (ValueOrigin, Bool),
+        savedRev: Cell (List (String, Option (ValueOrigin, Bool)))
     ) -> {
         savedRev <- Cons((nm, mapGet(originEnv, nm)), @savedRev);
-        mapInsert(originEnv, nm, orig)
+        mapInsert(originEnv, nm, fact)
     };
-    let restoreOrigins = (savedRev: List (String, Option ValueOrigin)) ->
+    let restoreOrigins = (savedRev: List (String, Option (ValueOrigin, Bool))) ->
         forEach(savedRev, ((nm, prevOpt)) -> match prevOpt {
             Some(prev) -> mapInsert(originEnv, nm, prev),
             None -> { let _ = mapRemove(originEnv, nm); () },
         });
+    let exprFrameRelease = (exprRc: RcMode, tm: TaggedTerm) -> {
+        let (form, rootOpt) = classifyDirectBorrowArg(ctx, tm);
+        let rootRel = match rootOpt {
+            Some(rv) -> match mapGet(originEnv, rv) {
+                Some((_, rr)) -> rr,
+                None -> true,
+            },
+            None -> false,
+        };
+        rcArgHasFrameRelease(exprRc, form, rootRel)
+    };
     let rec = (tm: TaggedTerm, inTail: Bool) -> {
         let rcMode = rcTypeMode(ctx, schemeBody(tm.tscm));
         let clamp = (o: ValueOrigin) -> if (rcMode == RcNone) VoImmortal else o;
         match tm.tnode {
             TmLit(_) -> VoImmortal,
-            TmVar(v) -> clamp(mapGet(originEnv, v) ?? VoOwnedLocal),
+            TmVar(v) -> clamp(match mapGet(originEnv, v) { Some((o, _)) -> o, None -> VoOwnedLocal }),
             TmGlobalVar(_) -> clamp(VoInvariantOuter),
             TmTuple(es) -> {
                 forEach(es, e -> { let _ = rec(e, false); () });
@@ -881,11 +1033,10 @@ pub def runOriginAnalysis(
             TmMakeCls(vd, cls, cont) -> {
                 let isZeroCap = match cls.clsFvs { Nil -> true, _ -> false };
                 let clsRc = rcTypeMode(ctx, schemeBody(vd.vscm));
-                let clsOrig =
-                    if (clsRc == RcNone || isZeroCap || cls.clsLocalAlloc) VoImmortal
-                    else VoOwnedLocal;
+                let isImmCls = clsRc == RcNone || isZeroCap || cls.clsLocalAlloc;
+                let clsFact = if (isImmCls) (VoImmortal, false) else (VoOwnedLocal, true);
                 let prevOpt = mapGet(originEnv, vd.vname);
-                mapInsert(originEnv, vd.vname, clsOrig);
+                mapInsert(originEnv, vd.vname, clsFact);
                 let r = rec(cont, inTail);
                 match prevOpt {
                     Some(prev) -> mapInsert(originEnv, vd.vname, prev),
@@ -899,14 +1050,19 @@ pub def runOriginAnalysis(
                 clamp(VoOwnedLocal)
             },
             TmApplyDir(vd, args) -> {
-                let argOrigsRev: Cell (List ValueOrigin) = cell Nil;
-                forEach(args, a -> argOrigsRev <- Cons(rec(a, false), @argOrigsRev));
-                let argOrigs = listRev(@argOrigsRev);
-                if (inTail) onTailDirectCall(vd.vname, argOrigs);
+                let argFactsRev: Cell (List (ValueOrigin, Bool)) = cell Nil;
+                forEach(args, a -> {
+                    let ao = rec(a, false);
+                    let aRc = rcTypeMode(ctx, schemeBody(a.tscm));
+                    let aRel = exprFrameRelease(aRc, a);
+                    argFactsRev <- Cons((ao, aRel), @argFactsRev)
+                });
+                let argFacts = listRev(@argFactsRev);
+                if (inTail) onTailDirectCall(vd.vname, argFacts);
                 if (rcMode == RcNone) VoImmortal
-                else if (vd.vname == "immArrayGet" || vd.vname == "$rc_borrow_imm_array_get") {
-                    match argOrigs {
-                        Cons(arrOrig, _) -> rcOriginProject(arrOrig, rcMode),
+                else if (vd.vname == "immArrayGet" || vd.vname == "$gs$immArrayGet" || vd.vname == "$rc_borrow_imm_array_get") {
+                    match argFacts {
+                        Cons((arrOrig, _), _) -> rcOriginProject(arrOrig, rcMode),
                         Nil -> VoOwnedLocal,
                     }
                 } else VoOwnedLocal
@@ -924,8 +1080,9 @@ pub def runOriginAnalysis(
                 let vOrig = rec(v, false);
                 let bindRc = rcTypeMode(ctx, schemeBody(vd.vscm));
                 let bindOrig = if (bindRc == RcNone) VoImmortal else vOrig;
+                let bindRel = exprFrameRelease(bindRc, v);
                 let prevOpt = mapGet(originEnv, vd.vname);
-                mapInsert(originEnv, vd.vname, bindOrig);
+                mapInsert(originEnv, vd.vname, (bindOrig, bindRel));
                 let r = rec(b, inTail);
                 match prevOpt {
                     Some(prev) -> mapInsert(originEnv, vd.vname, prev),
@@ -947,7 +1104,7 @@ pub def runOriginAnalysis(
             TmJoin(js, entry) -> {
                 let nJ = listLen(js.jsParams);
                 let sawJ = cell false;
-                let jArr: MutArray ValueOrigin = arrayNew(if (nJ > 0) nJ else 1, VoImmortal);
+                let jArr: MutArray (ValueOrigin, Bool) = arrayNew(if (nJ > 0) nJ else 1, (VoImmortal, false));
                 let prevJoinOpt = mapGet(innerJoinOrigins, js.jsName);
                 mapInsert(innerJoinOrigins, js.jsName, (sawJ, jArr));
                 let eOrig = rec(entry, inTail);
@@ -957,16 +1114,16 @@ pub def runOriginAnalysis(
                         None -> { let _ = mapRemove(innerJoinOrigins, js.jsName); () },
                     }
                 };
-                let savedRev: Cell (List (String, Option ValueOrigin)) = cell Nil;
+                let savedRev: Cell (List (String, Option (ValueOrigin, Bool))) = cell Nil;
                 let pi = cell 0;
                 forEach(js.jsParams, (p: VarDecl) -> {
                     let k = @pi;
                     let pRc = rcTypeMode(ctx, schemeBody(p.vscm));
-                    let pOrig =
-                        if (pRc == RcNone) VoImmortal
-                        else if (js.jsIsRec || !@sawJ) VoOwnedLocal
+                    let pFact =
+                        if (pRc == RcNone) (VoImmortal, false)
+                        else if (js.jsIsRec || !@sawJ) (VoOwnedLocal, true)
                         else arrayGet(jArr, k);
-                    saveSetOrigin(p.vname, pOrig, savedRev);
+                    saveSetOrigin(p.vname, pFact, savedRev);
                     pi <- k + 1
                 });
                 let bOrig = rec(js.jsBody, inTail);
@@ -980,49 +1137,73 @@ pub def runOriginAnalysis(
                 clamp(rcOriginJoin(eOrig, bOrig))
             },
             TmJump(lbl, args) -> {
-                let argOrigsRev: Cell (List ValueOrigin) = cell Nil;
-                forEach(args, a -> argOrigsRev <- Cons(rec(a, false), @argOrigsRev));
-                let argOrigs = listRev(@argOrigsRev);
+                let argFactsRev: Cell (List (ValueOrigin, Bool)) = cell Nil;
+                forEach(args, a -> {
+                    let ao = rec(a, false);
+                    let aRc = rcTypeMode(ctx, schemeBody(a.tscm));
+                    let aRel = exprFrameRelease(aRc, a);
+                    argFactsRev <- Cons((ao, aRel), @argFactsRev)
+                });
+                let argFacts = listRev(@argFactsRev);
                 match mapGet(innerJoinOrigins, lbl) {
                     Some((sawJ, jArr)) -> {
                         sawJ <- true;
                         let nArr = arrayLen(jArr);
                         let i = cell 0;
-                        forEach(argOrigs, ao -> {
+                        forEach(argFacts, ((ao, ar)) -> {
                             let k = @i;
-                            if (k < nArr) arraySet(jArr, k, rcOriginJoin(arrayGet(jArr, k), ao));
+                            if (k < nArr) {
+                                let (curO, curR) = arrayGet(jArr, k);
+                                arraySet(jArr, k, (rcOriginJoin(curO, ao), curR || ar))
+                            };
                             i <- k + 1
                         })
                     },
-                    None -> onJump(lbl, argOrigs),
+                    None -> onJump(lbl, argFacts),
                 };
                 VoImmortal
             },
             TmMatch(s, arms) -> {
-                let (sIsTuple, sOrig, tupOrigs) = match s.tnode {
+                let (sIsTuple, sOrig, sRel, tupFacts) = match s.tnode {
                     TmTuple(es) -> {
-                        let oRev: Cell (List ValueOrigin) = cell Nil;
-                        forEach(es, e -> oRev <- Cons(rec(e, false), @oRev));
-                        (true, VoOwnedLocal, listRev(@oRev))
+                        let fRev: Cell (List (ValueOrigin, Bool, Type)) = cell Nil;
+                        forEach(es, e -> {
+                            let eo = rec(e, false);
+                            let eTy = schemeBody(e.tscm);
+                            let er = exprFrameRelease(rcTypeMode(ctx, eTy), e);
+                            fRev <- Cons((eo, er, eTy), @fRev)
+                        });
+                        (true, VoOwnedLocal, true, listRev(@fRev))
                     },
-                    _ -> (false, rec(s, false), Nil),
+                    _ -> {
+                        let so = rec(s, false);
+                        let sr = exprFrameRelease(rcTypeMode(ctx, schemeBody(s.tscm)), s);
+                        (false, so, sr, Nil)
+                    },
                 };
+                let scrutTy = schemeBody(s.tscm);
                 let resOrig = cell VoImmortal;
                 forEach(arms, (a: CoreArm) -> {
-                    let savedRev: Cell (List (String, Option ValueOrigin)) = cell Nil;
+                    let savedRev: Cell (List (String, Option (ValueOrigin, Bool))) = cell Nil;
                     match (sIsTuple, a.caPat) {
                         (true, PatTuple(ps)) -> {
                             let pCur = cell ps;
-                            let oCur = cell tupOrigs;
+                            let fCur = cell tupFacts;
                             while (match @pCur { Nil -> false, _ -> true }) {
                                 match @pCur {
                                     Cons(p, rp) -> {
-                                        let eo = match @oCur {
-                                            Cons(o, ro) -> { oCur <- ro; o },
-                                            Nil -> VoOwnedLocal,
+                                        let (eo, er, eTy) = match @fCur {
+                                            Cons(ef, rf) -> { fCur <- rf; ef },
+                                            Nil -> (VoOwnedLocal, true, TyVoid),
                                         };
-                                        let proj = rcOriginProject(eo, RcStOnly);
-                                        walkPatNamesB(p, nm -> saveSetOrigin(nm, proj, savedRev));
+                                        let bRev: Cell (List (String, Type)) = cell Nil;
+                                        collectPatBinderTypes(ctx.rccProg.coreAdtReg, p, eTy, bRev);
+                                        forEach(listRev(@bRev), ((nm, pty)) -> {
+                                            let fRc = rcTypeMode(ctx, pty);
+                                            let projO = rcOriginProject(eo, fRc);
+                                            let projR = rcArgHasFrameRelease(fRc, BafPureFieldProj, er);
+                                            saveSetOrigin(nm, (projO, projR), savedRev)
+                                        });
                                         pCur <- rp
                                     },
                                     Nil -> (),
@@ -1030,8 +1211,14 @@ pub def runOriginAnalysis(
                             }
                         },
                         _ -> {
-                            let proj = rcOriginProject(sOrig, RcStOnly);
-                            walkPatNamesB(a.caPat, nm -> saveSetOrigin(nm, proj, savedRev))
+                            let bRev: Cell (List (String, Type)) = cell Nil;
+                            collectPatBinderTypes(ctx.rccProg.coreAdtReg, a.caPat, scrutTy, bRev);
+                            forEach(listRev(@bRev), ((nm, pty)) -> {
+                                let fRc = rcTypeMode(ctx, pty);
+                                let projO = rcOriginProject(sOrig, fRc);
+                                let projR = rcArgHasFrameRelease(fRc, BafPureFieldProj, sRel);
+                                saveSetOrigin(nm, (projO, projR), savedRev)
+                            })
                         },
                     };
                     forEach(a.caGuard, g -> { let _ = rec(g, false); () });
@@ -1061,7 +1248,7 @@ pub def runOriginAnalysis(
             TmRcReset(tok, s, _, _, _, b) -> {
                 let _ = rec(s, false);
                 let prevOpt = mapGet(originEnv, tok);
-                mapInsert(originEnv, tok, VoOwnedLocal);
+                mapInsert(originEnv, tok, (VoOwnedLocal, true));
                 let r = rec(b, inTail);
                 match prevOpt {
                     Some(prev) -> mapInsert(originEnv, tok, prev),
@@ -1078,28 +1265,32 @@ pub def runOriginAnalysis(
     rec(rootTm, true)
 }
 
-// Collect the joined `ValueOrigin` of every argument passed to `TmJump(targetLbl, args)`
-// inside `tm` under initial `originEnv` (reusing `runOriginAnalysis` as single source of truth).
+// Collect the joined `(ValueOrigin, hasFrameRelease)` of every argument passed to
+// `TmJump(targetLbl, args)` inside `tm` under initial `originEnv` (reusing
+// `runOriginAnalysis` as single source of truth).
 pub def collectJoinJumpOrigins(
     ctx: RcClassifyCtx,
-    originEnv: Map String ValueOrigin,
+    originEnv: Map String (ValueOrigin, Bool),
     targetLbl: String,
     nParams: Int,
     tm: TaggedTerm
-): (Bool, MutArray ValueOrigin) = {
+): (Bool, MutArray (ValueOrigin, Bool)) = {
     let sawJump = cell false;
-    let outArr: MutArray ValueOrigin = arrayNew(if (nParams > 0) nParams else 1, VoImmortal);
+    let outArr: MutArray (ValueOrigin, Bool) = arrayNew(if (nParams > 0) nParams else 1, (VoImmortal, false));
     let _ = runOriginAnalysis(
         ctx,
         originEnv,
         tm,
         (_, _) -> (),
-        (lbl: String, argOrigs: List ValueOrigin) -> if (lbl == targetLbl) {
+        (lbl: String, argFacts: List (ValueOrigin, Bool)) -> if (lbl == targetLbl) {
             sawJump <- true;
             let i = cell 0;
-            forEach(argOrigs, ao -> {
+            forEach(argFacts, ((ao, ar)) -> {
                 let k = @i;
-                if (k < nParams) arraySet(outArr, k, rcOriginJoin(arrayGet(outArr, k), ao));
+                if (k < nParams) {
+                    let (curO, curR) = arrayGet(outArr, k);
+                    arraySet(outArr, k, (rcOriginJoin(curO, ao), curR || ar))
+                };
                 i <- k + 1
             })
         }
@@ -1108,10 +1299,10 @@ pub def collectJoinJumpOrigins(
 }
 
 // Promote cyclic tail-call targets when a tail edge passes a `VoOwnedLocal` RC argument
-// (fresh allocation, caller's `BmOwned` parameter, or a field projected from a `VoOwnedLocal`
-// parent) so O(1)-stack tail calls are never turned into post-call `TmRcDrop` frames.
-// Preserves `BmBorrowed` for `VoImmortal` and `VoInvariantOuter` arguments (including
-// projections from invariant outer borrowed parameters).
+// OR an expression with a frame-local RC release obligation (`argHasFrameRelease`, e.g.
+// materialized conditional / multi-arm match / impure-index `immArrayGet`) so O(1)-stack
+// tail calls never retain a post-call `TmRcDrop`. Preserves `BmBorrowed` for direct
+// zero-release borrows from invariant outer owners (`walkBox`, pure-index `immArrayGet`).
 def propagateCyclicTailEdgesForFn(
     ctx: RcClassifyCtx,
     prog: CoreProgram,
@@ -1124,18 +1315,18 @@ def propagateCyclicTailEdgesForFn(
     tailDirty: Map String Bool,
     changed: Cell Bool
 ): Void = {
-    let originEnv: Map String ValueOrigin = mapNew();
+    let originEnv: Map String (ValueOrigin, Bool) = mapNew();
     let curModes = mapGet(fnParamModes, fnName) ?? Nil;
     let mCur = cell curModes;
     forEach(fd.fnParams, (p: VarDecl) -> {
         let bm = match @mCur { Cons(m, r) -> { mCur <- r; m }, Nil -> BmNone };
-        mapInsert(originEnv, p.vname, rcParamSlotOrigin(bm))
+        mapInsert(originEnv, p.vname, (rcParamSlotOrigin(bm), bm == BmOwned))
     });
     let _ = runOriginAnalysis(
         ctx,
         originEnv,
         fd.fnBody,
-        (callee: String, argOrigs: List ValueOrigin) -> {
+        (callee: String, argFacts: List (ValueOrigin, Bool)) -> {
             if (mapContains(sccSet, callee)) {
                 forEach(mapGet(prog.coreFns, callee), (cfd: FunDef) -> {
                     let cIsCls = mapContains(closureEntries, callee);
@@ -1143,7 +1334,7 @@ def propagateCyclicTailEdgesForFn(
                     let cPins = mapGet(fnPinnedMap, callee) ?? Nil;
                     let nextRev: Cell (List BorrowMode) = cell Nil;
                     let modAny = cell false;
-                    let aCur = cell argOrigs;
+                    let aCur = cell argFacts;
                     let pCur = cell cfd.fnParams;
                     let mC = cell cModes;
                     let pinC = cell cPins;
@@ -1154,11 +1345,11 @@ def propagateCyclicTailEdgesForFn(
                             Cons(pvd, r) -> { pCur <- r; rcTypeMode(ctx, schemeBody(pvd.vscm)) },
                             Nil -> RcNone,
                         };
-                        let argOrig = match @aCur {
-                            Cons(ao, r) -> { aCur <- r; ao },
-                            Nil -> VoImmortal,
+                        let (argOrig, argRel) = match @aCur {
+                            Cons(af, r) -> { aCur <- r; af },
+                            Nil -> (VoImmortal, false),
                         };
-                        let nm = rcCyclicEdgeStepMode(pRc, cm, pin || cIsCls, argOrig);
+                        let nm = rcCyclicEdgeStepMode(pRc, cm, pin || cIsCls, argOrig, argRel);
                         if (nm != cm) modAny <- true;
                         nextRev <- Cons(nm, @nextRev)
                     };
