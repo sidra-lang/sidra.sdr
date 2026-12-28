@@ -48,9 +48,9 @@ def rcDropConfigInitOnce(): Void = {
     let initBudget =
         if (envGetI64("SIDRA_RC_DROP_BUDGET", envVal)) rcDropStepBudgetClamp(@envVal)
         else rcDropDefaultStepBudget();
-    __rtAtomicStore(gRcDropStepBudget(), initBudget, rcOrdRelaxed());
     __rtAtomicStore(gRcDropAllocBudget(), 0, rcOrdRelaxed());
     __rtAtomicStore(gRcDropExtSoftLimit(), rcDropDefaultExtSoftLimit(), rcOrdRelaxed());
+    __rtAtomicStore(gRcDropStepBudget(), initBudget, rcOrdRelease());
     __rtAtomicStore(gRcDropConfigInited(), 1i32, rcOrdRelease())
 }
 
@@ -397,26 +397,25 @@ def rcDropFinishSlow(t: Cell RcThreadState, payload: Ptr, metaUse: Int, cls: Int
     }
 }
 
-def rcDropDestroyOneSlow(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearDeferred: Bool): Void = {
-    let cls = rcMetaUnpackSizeClassK(meta0);
+def rcDropDestroyOneSlow(t: Cell RcThreadState, payload: Ptr, metaUse: Int): Void = {
+    let cls = rcMetaUnpackSizeClassK(metaUse);
     if (cls == rcClassImmortal()) ()
     else {
-        let metaUse =
-            if (clearDeferred) {
-                let cleared = rcMetaSetDeferred(meta0, false);
-                rcStoreMetaRelaxed(payload, cleared);
-                cleared
-            } else meta0;
         let descId = rcMetaUnpackDescIdK(metaUse);
         if (descId == rcDescNoscan()) {
             ()
         } else if (descId >= rcDescFirstUser()) {
-            match rcGetDescInline(intToI32(descId)) {
-                Some(desc) -> match @desc.drop_children {
-                    Some(dfn) -> callRcDropChildrenFn(dfn, payload, Some(__rtCellToPtr(t))),
+            let dfnAddr = rcGetDropFnFast(descId);
+            if (__rtExpect(dfnAddr != 0, true)) {
+                callRcDropChildrenFn(__rtIntToPtr(dfnAddr), payload, Some(__rtCellToPtr(t)))
+            } else {
+                match rcGetDescInline(intToI32(descId)) {
+                    Some(desc) -> match @desc.drop_children {
+                        Some(dfn) -> callRcDropChildrenFn(dfn, payload, Some(__rtCellToPtr(t))),
+                        None -> (),
+                    },
                     None -> (),
-                },
-                None -> (),
+                }
             }
         } else if (descId == rcDescPtrCell()) {
             let slot: Cell (Option Ptr) = __rtPtrToCell(payload);
@@ -453,17 +452,23 @@ def rcDropDestroyOneSlow(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearD
 }
 
 def rcDropDestroyOneWithMeta(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearDeferred: Bool): Void = {
-    let descId = rcMetaUnpackDescIdK(meta0);
-    if (__rtExpect(!clearDeferred && rcMetaIsFastSmallNode(meta0), true)) {
+    let metaUse =
+        if (clearDeferred) {
+            let cleared = rcMetaSetDeferred(meta0, false);
+            rcStoreMetaRelaxed(payload, cleared);
+            cleared
+        } else meta0;
+    let descId = rcMetaUnpackDescIdK(metaUse);
+    if (__rtExpect(rcMetaIsFastSmallNode(metaUse), true)) {
         let dfnAddr = rcGetDropFnFast(descId);
         if (__rtExpect(dfnAddr != 0, true)) {
             callRcDropChildrenFn(__rtIntToPtr(dfnAddr), payload, Some(__rtCellToPtr(t)));
-            rcFreeSmallWithTls(t, payload, rcMetaUnpackSizeClassK(meta0))
+            rcFreeSmallWithTls(t, payload, rcMetaUnpackSizeClassK(metaUse))
         } else {
-            rcDropDestroyOneSlow(t, payload, meta0, false)
+            rcDropDestroyOneSlow(t, payload, metaUse)
         }
     } else {
-        rcDropDestroyOneSlow(t, payload, meta0, clearDeferred)
+        rcDropDestroyOneSlow(t, payload, metaUse)
     }
 }
 
@@ -490,11 +495,11 @@ def rcDropUniqueNodeInline(
             t.drop_draining <- intToI32(curDepth);
             rcFreeSmallWithTls(t, payload, rcMetaUnpackSizeClassK(meta))
         } else {
-            rcDropDestroyOneSlow(t, payload, meta, false);
+            rcDropDestroyOneSlow(t, payload, meta);
             t.drop_draining <- intToI32(curDepth)
         }
     } else {
-        rcDropDestroyOneSlow(t, payload, meta, false);
+        rcDropDestroyOneSlow(t, payload, meta);
         t.drop_draining <- intToI32(curDepth)
     }
 }
@@ -683,12 +688,21 @@ pub def rcDropDestroyDirect(t: Cell RcThreadState, payload: Ptr, meta: Int): Voi
         // Direct root fast path (O(1) stack, 0 deferred-bit RMW, 0 drop_q push/pop):
         // shares exact node budget across the direct root, inline children (depth <= 16),
         // and any queued children popped from `drop_q`.
-        rcDropEnsureConfig();
+        let (budgetReady, fastBudget) = rcDropFastBudgetFromRaw(__rtAtomicLoad(gRcDropStepBudget(), rcOrdRelaxed()));
+        let budget = if (__rtExpect(budgetReady, true)) fastBudget else rcGetDropStepBudget();
         let extLive = rt_rc_external_live_bytes();
-        let extClamped = if (extLive > 0) extLive else 0;
-        let softLim = __rtAtomicLoad(gRcDropExtSoftLimit(), rcOrdRelaxed());
-        let forceExt = rcDropShouldForceExternalDrain(extClamped, if (softLim > 0) softLim else 0);
-        let budget = rcDropStepBudgetClamp(__rtAtomicLoad(gRcDropStepBudget(), rcOrdRelaxed()));
+        let forceExt = match rcDropExternalDrainAction(extLive, false, 0) {
+            RedaNoForce -> false,
+            RedaForceDrain -> true,
+            RedaNeedSyncLimit -> {
+                let softLim = rcGetDropExtSoftLimit();
+                match rcDropExternalDrainAction(extLive, true, softLim) {
+                    RedaForceDrain -> true,
+                    RedaNoForce -> false,
+                    RedaNeedSyncLimit -> false,
+                }
+            },
+        };
         t.drop_draining <- 1i32;
         t.drop_rem_budget <- rcDropConsumeBudget(budget, forceExt);
         t.drop_nodes_done <- 1;

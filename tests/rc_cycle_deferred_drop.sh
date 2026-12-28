@@ -850,3 +850,110 @@ case "$OUT" in
     W5_OK:*) echo "PASS [w5_runtime_e2e]: $OUT" ;;
     *) echo "FAIL [w5_runtime_e2e]: unexpected output: $OUT" >&2; exit 1 ;;
 esac
+
+# ----------------------------------------------------------------------------
+# Test 3: `rc_unpin` External-Memory Soft-Limit Sync Across All 4 Regimes
+# ----------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_ext_unpin_soft_limit.sdr" << 'EOF'
+use std.str.intToStr
+use std.conc.{spawn, await}
+use sys.env.{argCount, argAt}
+use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt, readI64Le, writeI64Le}
+
+extern "calloc" def c_calloc(n: Int, sz: Int): Ptr
+extern "free" def c_free(p: Ptr): Void
+extern "rc_alloc_small" def c_rc_alloc_small(cls: Int, hdr: Int): Ptr
+extern "rc_foreign_ptr_new" def c_rc_foreign_ptr_new(raw: Ptr, dtor: Ptr, extBytes: Int): Ptr
+extern "rc_pin_owned" def c_rc_pin_owned(p: Ptr): Int
+extern "rc_unpin" def c_rc_unpin(h: Int): Void
+extern "rc_drop_step_budget" def c_rc_drop_step_budget(): Int
+extern "rc_pending_drop_count" def c_rc_pending_drop_count(): Int
+extern "rc_external_live_bytes" def c_rc_external_live_bytes(): Int
+extern "rc_drain_drops" def c_rc_drain_drops(n: Int): Int
+extern "rc_set_external_soft_limit" def c_rc_set_external_soft_limit(lim: Int): Void
+
+def extCountDtor(raw: Ptr): Void =
+    writeI64Le(raw, 0, readI64Le(raw, 0) + 1)
+
+def runCase(mode: String, extBytes: Int, disableLimit: Bool, raceInit: Bool): Void = {
+    let cntPtr = c_calloc(1, 8);
+    if (disableLimit) {
+        c_rc_set_external_soft_limit(0)
+    };
+    let dtorRaw = fnPtrRaw(fnPtrTyped(extCountDtor));
+    // Pointer-cell descriptor 2 (`RC_DESC_PTR_CELL`), size class 0, initial RC 1.
+    let cellObj = c_rc_alloc_small(0, (2 << 44) | 1);
+    let fp = c_rc_foreign_ptr_new(cntPtr, dtorRaw, extBytes);
+    writeI64Le(cellObj, 0, toInt(fp));
+    let h = c_rc_pin_owned(cellObj);
+    if (h == 0) {
+        panic("rc_pin_owned returned 0")
+    };
+    let p1 = cell 0;
+    let e1 = cell 0;
+    let c1 = cell 0;
+    if (raceInit) {
+        let th = spawn(() -> c_rc_drop_step_budget());
+        c_rc_unpin(h);
+        p1 <- c_rc_pending_drop_count();
+        e1 <- c_rc_external_live_bytes();
+        c1 <- readI64Le(cntPtr, 0);
+        let b = await(th);
+        if (b != 1) {
+            panic("expected SIDRA_RC_DROP_BUDGET=1, got " + intToStr(b))
+        }
+    } else {
+        c_rc_unpin(h);
+        p1 <- c_rc_pending_drop_count();
+        e1 <- c_rc_external_live_bytes();
+        c1 <- readI64Le(cntPtr, 0)
+    };
+    let _ = c_rc_drain_drops(0);
+    let p2 = c_rc_pending_drop_count();
+    let e2 = c_rc_external_live_bytes();
+    let c2 = readI64Le(cntPtr, 0);
+    c_free(cntPtr);
+    printLn(
+        mode + ":"
+        + intToStr(@p1) + "/" + intToStr(@e1) + "/" + intToStr(@c1) + "->"
+        + intToStr(p2) + "/" + intToStr(e2) + "/" + intToStr(c2)
+    )
+}
+
+def main(): Void = {
+    let mode = if (argCount() > 1) argAt(1) else "eq";
+    if (mode == "below") {
+        runCase(mode, 67108863, false, false)
+    } else if (mode == "eq") {
+        runCase(mode, 67108864, false, false)
+    } else if (mode == "above") {
+        runCase(mode, 67108865, false, false)
+    } else if (mode == "disabled") {
+        runCase(mode, 67108865, true, false)
+    } else if (mode == "race_eq") {
+        runCase(mode, 67108864, false, true)
+    } else if (mode == "race_above") {
+        runCase(mode, 67108865, false, true)
+    } else {
+        panic("unknown mode: " + mode)
+    }
+}
+EOF
+
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_ext_unpin_soft_limit$EXE_EXT" "$TMP_DIR/w5_ext_unpin_soft_limit.sdr"
+check_ext_unpin() {
+    mode="$1"
+    want="$2"
+    got="$(SIDRA_RC_DROP_BUDGET=1 "$TMP_DIR/w5_ext_unpin_soft_limit$EXE_EXT" "$mode")"
+    if [ "$got" != "$want" ]; then
+        echo "FAIL [w5_ext_unpin_soft_limit:$mode]: expected '$want', got '$got'" >&2
+        exit 1
+    fi
+}
+check_ext_unpin below      "below:1/67108863/0->0/0/1"
+check_ext_unpin eq         "eq:0/0/1->0/0/1"
+check_ext_unpin above      "above:0/0/1->0/0/1"
+check_ext_unpin disabled   "disabled:1/67108865/0->0/0/1"
+check_ext_unpin race_eq    "race_eq:0/0/1->0/0/1"
+check_ext_unpin race_above "race_above:0/0/1->0/0/1"
+echo "PASS [w5_ext_unpin_soft_limit]: below/eq/above/disabled/race_eq/race_above all verified"
