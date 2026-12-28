@@ -1,10 +1,11 @@
-use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, LitStr, LitBool, VarDecl, emptySpan}
-use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmIf, TmMakeCls, ClosureSpec, TmApplyDir, FunDef, CoreProgram, withFunBody}
-use core.escape.{computeParamEscapeTablesWithAdts, parameterEscapeRank, runEscapeAnalysisWithTables, updateEscapeAnalysisForChangedFns, finalParamEscapeTables}
-use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapKeys}
+use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, LitStr, LitBool, OpEq, OpSub, VarDecl, emptySpan}
+use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmIf, TmBin, TmJoin, TmJump, JoinSpec, TmMakeCls, ClosureSpec, TmApplyDir, TmApplyCls, FunDef, CoreProgram, withFunBody}
+use core.escape.{computeParamEscapeTablesWithAdts, parameterEscapeRank, runEscapeAnalysisWithTables, runEscapeAnalysisWithTablesWithGlobals, updateEscapeAnalysisForChangedFns, finalParamEscapeTables}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapKeys, mapContains}
 use std.list.listFilter
 use std.vec.vecNew
 use std.option.{Some, None}
+use std.str.intToStr
 
 def term(ty: Type, value: Term): TaggedTerm =
     TaggedTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: value }
@@ -213,10 +214,287 @@ def checkOrders(remaining: List String, order: List String): Int = match remaini
     },
 }
 
+// Indirect closure target rewrites (upward 0->1, downward 1->0, witness add/remove,
+// mutual indirect cycle, and closed-world mismatch) must keep
+// `finalParamEscapeTables(prog, Some(seed)) == finalParamEscapeTables(prog, None)`.
+def checkIndirectClsIncremental(reverse: Bool): Void = {
+    let strTy = TyCon("String");
+    let fnTy = TyArr(TyVoid, TyVoid, [strTy], strTy);
+    let xDecl = VarDecl { vname: "x", vscm: ScmMono(strTy) };
+    let fDecl = VarDecl { vname: "f", vscm: ScmMono(fnTy) };
+    let lit = term(strTy, TmLit(LitStr("fixed")));
+    let retX = term(strTy, TmVar("x"));
+    let entry0 = FunDef {
+        fnName: "entry", fnSpan: emptySpan(), fnScm: ScmMono(fnTy),
+        fnParams: [xDecl], fnFvs: Nil, fnBody: lit,
+    };
+    let caller = FunDef {
+        fnName: "caller", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy, fnTy], strTy)),
+        fnParams: [xDecl, fDecl], fnFvs: Nil,
+        fnBody: term(strTy, TmApplyCls(term(fnTy, TmVar("f")), [term(strTy, TmVar("x"))])),
+    };
+    let clsSpec = ClosureSpec { clsEntry: "entry", clsFvs: Nil, clsLocalAlloc: false };
+    let maker = FunDef {
+        fnName: "maker", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy], strTy)),
+        fnParams: [xDecl], fnFvs: Nil,
+        fnBody: term(strTy, TmMakeCls(fDecl, clsSpec,
+            term(strTy, TmApplyDir(VarDecl { vname: "caller", vscm: caller.fnScm }, [term(strTy, TmVar("x")), term(fnTy, TmVar("f"))])))),
+    };
+    let names = if (reverse) ["maker", "caller", "entry"] else ["entry", "caller", "maker"];
+    let externs = mapNew();
+    let adts = mapNew();
+
+    // Case 1: closed-world seed (`globalsOpt = Some(Nil)`), entry rewritten 0 -> 1 WITHOUT calling update,
+    // only marking `esc1.escRegionScopes` (mirrors a later pass rewriting `entry`).
+    let fs1 = mapNew();
+    mapInsert(fs1, "entry", entry0);
+    mapInsert(fs1, "caller", caller);
+    mapInsert(fs1, "maker", maker);
+    let (esc1, seed1) = runEscapeAnalysisWithTablesWithGlobals(fs1, names, Some(Nil), externs, adts, vecNew());
+    let prog1 = programFor(fs1, names, externs, adts, esc1);
+    if (rankOf(compareTables(prog1, seed1), "caller") != 0) panic("cls init caller rank != 0");
+    mapInsert(fs1, "entry", withFunBody(entry0, retX));
+    mapInsert(esc1.escRegionScopes, "entry", Nil);
+    let t1Up = compareTables(prog1, seed1);
+    if (rankOf(t1Up, "entry") != 1 || rankOf(t1Up, "caller") != 1 || rankOf(t1Up, "maker") != 1) {
+        panic("cls upward rewrite without update failed")
+    };
+
+    // Case 2: entry rewritten 0 -> 1 via `updateEscapeAnalysisForChangedFns`, then 1 -> 0 downward recovery!
+    let fs2 = mapNew();
+    mapInsert(fs2, "entry", entry0);
+    mapInsert(fs2, "caller", caller);
+    mapInsert(fs2, "maker", maker);
+    let (esc2, seed2) = runEscapeAnalysisWithTablesWithGlobals(fs2, names, Some(Nil), externs, adts, vecNew());
+    mapInsert(fs2, "entry", withFunBody(entry0, retX));
+    let _ = updateEscapeAnalysisForChangedFns(esc2, seed2, fs2, names, ["entry"], externs, adts);
+    let prog2 = programFor(fs2, names, externs, adts, esc2);
+    let t2Up = compareTables(prog2, seed2);
+    if (rankOf(t2Up, "caller") != 1 || rankOf(t2Up, "maker") != 1) panic("cls update 0->1 failed");
+    // Now rewrite entry back to returning literal (1 -> 0): incremental finalParamEscapeTables MUST recover 0!
+    mapInsert(fs2, "entry", withFunBody(entry0, lit));
+    let _ = updateEscapeAnalysisForChangedFns(esc2, seed2, fs2, names, ["entry"], externs, adts);
+    let t2Down = compareTables(prog2, seed2);
+    if (rankOf(t2Down, "entry") != 0 || rankOf(t2Down, "caller") != 0 || rankOf(t2Down, "maker") != 0) {
+        panic("cls downward 1->0 recovery failed")
+    };
+
+    // Case 3: new witness entry2 (returning x) added via a new maker2 function -> must invalidate caller!
+    let entry2 = FunDef { ..entry0, fnName: "entry2", fnBody: retX };
+    let clsSpec2 = ClosureSpec { clsEntry: "entry2", clsFvs: Nil, clsLocalAlloc: false };
+    let maker2 = FunDef {
+        ..maker, fnName: "maker2",
+        fnBody: term(strTy, TmMakeCls(fDecl, clsSpec2, lit)),
+    };
+    mapInsert(fs2, "entry2", entry2);
+    mapInsert(fs2, "maker2", maker2);
+    let namesWith2 = if (reverse) ["maker2", "entry2", "maker", "caller", "entry"] else ["entry", "caller", "maker", "entry2", "maker2"];
+    let prog2Add = programFor(fs2, namesWith2, externs, adts, esc2);
+    let t2Add = compareTables(prog2Add, seed2);
+    if (rankOf(t2Add, "caller") != 1 || rankOf(t2Add, "maker") != 1) panic("cls witness add failed");
+
+    // Case 4: mutual indirect cycle (entry calls caller directly with a closure, caller calls f indirectly)
+    let fs3 = mapNew();
+    let entryRet = FunDef { ..entry0, fnBody: retX };
+    mapInsert(fs3, "entry", entryRet);
+    mapInsert(fs3, "caller", caller);
+    mapInsert(fs3, "maker", maker);
+    let (esc3, seed3) = runEscapeAnalysisWithTablesWithGlobals(fs3, names, Some(Nil), externs, adts, vecNew());
+    // Rewrite entry to form a pure mutual indirect cycle: entry(x) = { let f = cls(entry); caller(x, f) }
+    let cycleBody = term(strTy, TmMakeCls(fDecl, clsSpec,
+        term(strTy, TmApplyDir(VarDecl { vname: "caller", vscm: caller.fnScm }, [term(strTy, TmVar("x")), term(fnTy, TmVar("f"))]))));
+    mapInsert(fs3, "entry", withFunBody(entryRet, cycleBody));
+    let _ = updateEscapeAnalysisForChangedFns(esc3, seed3, fs3, names, ["entry"], externs, adts);
+    let prog3 = programFor(fs3, names, externs, adts, esc3);
+    let t3 = compareTables(prog3, seed3);
+    if (rankOf(t3, "entry") != 0 || rankOf(t3, "caller") != 0) panic("cls mutual indirect cycle recovery failed");
+
+    // Case 5: closed-world mismatch (5-arg seed with globalsOpt = None vs finalParamEscapeTables with Some(Nil))
+    let fs4 = mapNew();
+    mapInsert(fs4, "entry", entry0);
+    mapInsert(fs4, "caller", caller);
+    mapInsert(fs4, "maker", maker);
+    let (esc4, seed4) = runEscapeAnalysisWithTables(fs4, names, externs, adts, vecNew());
+    let prog4 = programFor(fs4, names, externs, adts, esc4);
+    let t4 = compareTables(prog4, seed4);
+    if (rankOf(t4, "caller") != 0 || rankOf(t4, "maker") != 0) panic("cls closed-world mismatch fallback failed")
+}
+
+// Changing a closure factory `mk` from targeting `ignore` (rank 0) to targeting `identity` (rank 1)
+// while calling `updateEscapeAnalysisForChangedFns(..., ["mk"], ...)` MUST:
+//   1. Re-analyze indirect caller `useFn` in Phase 2 so its local closure `k` demotes from stack to heap,
+//      matching a fresh `runEscapeAnalysisWithTablesWithGlobals`;
+//   2. Keep `finalParamEscapeTables(..., Some(sd)) == finalParamEscapeTables(..., None)`;
+//   3. Keep `finalParamEscapeTables(..., Some(sd)) == finalParamEscapeTables(..., None)` after deleting
+//      the last witness `mk` (falling back cleanly to conservative rank 3 when no witness remains).
+def checkClsFactoryTargetRewrite(reverse: Bool): Void = {
+    let strTy = TyCon("String");
+    let kTy = TyArr(TyVoid, TyVoid, Nil, strTy);
+    let trTy = TyArr(TyVoid, TyVoid, [kTy], kTy);
+    let xDecl = VarDecl { vname: "x", vscm: ScmMono(strTy) };
+    let kDecl = VarDecl { vname: "k", vscm: ScmMono(kTy) };
+    let trDecl = VarDecl { vname: "tr", vscm: ScmMono(trTy) };
+    let lit = term(strTy, TmLit(LitStr("fixed")));
+    let kFn = FunDef {
+        fnName: "kFn", fnSpan: emptySpan(), fnScm: ScmMono(kTy),
+        fnParams: Nil, fnFvs: [xDecl], fnBody: term(strTy, TmVar("x")),
+    };
+    let deadFn = FunDef {
+        fnName: "deadFn", fnSpan: emptySpan(), fnScm: ScmMono(kTy),
+        fnParams: Nil, fnFvs: Nil, fnBody: lit,
+    };
+    let deadCls = ClosureSpec { clsEntry: "deadFn", clsFvs: Nil, clsLocalAlloc: false };
+    let dDecl = VarDecl { vname: "d", vscm: ScmMono(kTy) };
+    let ignoreFn = FunDef {
+        fnName: "ignore", fnSpan: emptySpan(), fnScm: ScmMono(trTy),
+        fnParams: [kDecl], fnFvs: Nil,
+        fnBody: term(kTy, TmMakeCls(dDecl, deadCls, term(kTy, TmVar("d")))),
+    };
+    let identityFn = FunDef {
+        fnName: "identity", fnSpan: emptySpan(), fnScm: ScmMono(trTy),
+        fnParams: [kDecl], fnFvs: Nil,
+        fnBody: term(kTy, TmVar("k")),
+    };
+    let mkIgnore = FunDef {
+        fnName: "mk", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, Nil, trTy)),
+        fnParams: Nil, fnFvs: Nil,
+        fnBody: term(trTy, TmMakeCls(trDecl, ClosureSpec { clsEntry: "ignore", clsFvs: Nil, clsLocalAlloc: false }, term(trTy, TmVar("tr")))),
+    };
+    let mkIdentityBody = term(trTy, TmMakeCls(trDecl, ClosureSpec { clsEntry: "identity", clsFvs: Nil, clsLocalAlloc: false }, term(trTy, TmVar("tr"))));
+    let useFn = FunDef {
+        fnName: "useFn", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy, trTy], kTy)),
+        fnParams: [xDecl, trDecl], fnFvs: Nil,
+        fnBody: term(kTy, TmMakeCls(kDecl, ClosureSpec { clsEntry: "kFn", clsFvs: ["x"], clsLocalAlloc: false },
+            term(kTy, TmApplyCls(term(trTy, TmVar("tr")), [term(kTy, TmVar("k"))])))),
+    };
+    let useDirect = FunDef {
+        fnName: "useDirect", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [kTy, trTy], kTy)),
+        fnParams: [kDecl, trDecl], fnFvs: Nil,
+        fnBody: term(kTy, TmApplyCls(term(trTy, TmVar("tr")), [term(kTy, TmVar("k"))])),
+    };
+    let ns = if (reverse) ["useDirect", "useFn", "mk", "identity", "ignore", "deadFn", "kFn"]
+             else ["kFn", "deadFn", "ignore", "identity", "mk", "useFn", "useDirect"];
+    let g = mapNew();
+    mapInsert(g, "kFn", kFn);
+    mapInsert(g, "deadFn", deadFn);
+    mapInsert(g, "ignore", ignoreFn);
+    mapInsert(g, "identity", identityFn);
+    mapInsert(g, "mk", mkIgnore);
+    mapInsert(g, "useFn", useFn);
+    mapInsert(g, "useDirect", useDirect);
+    let externs = mapNew();
+    let adts = mapNew();
+    let isKStack = escInfo -> match mapGet(escInfo.escFnStackVars, "useFn") {
+        Some(sv) -> mapContains(sv, "k"),
+        None -> false,
+    };
+
+    let (oldEsc, sd) = runEscapeAnalysisWithTablesWithGlobals(g, ns, Some(Nil), externs, adts, vecNew());
+    if (!isKStack(oldEsc)) panic("factory init: expected k in useFn to be stack-allocated");
+    let prog0 = programFor(g, ns, externs, adts, oldEsc);
+    let t0 = compareTables(prog0, sd);
+    if (rankOf(t0, "useDirect") != 0) panic("factory init: expected useDirect rank 0");
+
+    // 1. Rewrite ONLY `mk` (ignore -> identity); `useFn` and `useDirect` are NOT in changedNames!
+    mapInsert(g, "mk", withFunBody(mkIgnore, mkIdentityBody));
+    let updated = updateEscapeAnalysisForChangedFns(oldEsc, sd, g, ns, ["mk"], externs, adts);
+    let (fresh, _) = runEscapeAnalysisWithTablesWithGlobals(g, ns, Some(Nil), externs, adts, vecNew());
+    if (isKStack(fresh)) panic("factory fresh: expected k in useFn to be heap-allocated after mk->identity");
+    if (isKStack(updated)) panic("factory updated: stale stack allocation for k in useFn after mk->identity");
+
+    // 2. `finalParamEscapeTables(..., Some(sd)) == finalParamEscapeTables(..., None)`
+    let prog1 = programFor(g, ns, externs, adts, updated);
+    let t1 = compareTables(prog1, sd);
+    if (rankOf(t1, "useDirect") != 1) panic("factory updated: expected useDirect rank 1 after mk->identity");
+
+    // 3. Delete the last witness `mk` -> conservative fallback (rank 3) must match full recompute
+    let _ = mapRemove(g, "mk");
+    let ns2 = listFilter(ns, n -> n != "mk");
+    let prog2 = programFor(g, ns2, externs, adts, updated);
+    let t2 = compareTables(prog2, sd);
+    if (rankOf(t2, "useDirect") != 3) panic("factory delete mk: expected conservative rank 3 for useDirect")
+}
+
+// Recursive `TmJoin` with width 16/17/18 shifting `x` to `p0` and storing `p0`
+// into an external `Cell` via `cellSet(out, p0)` MUST fail closed to
+// `Unrestricted` (rank 3) and keep the caller's closure `k` heap-allocated
+// even when the 16-round fixpoint cap is hit (width 17 and 18).
+def checkRecJoinFixpointCap(width: Int): Void = {
+    let st = TyCon("String");
+    let kt = TyArr(TyVoid, TyVoid, Nil, st);
+    let ct = TyComp(TyCon("Cell"), kt);
+    let it = TyCon("Int");
+    let p = (v: String, t: Type) -> VarDecl { vname: v, vscm: ScmMono(t) };
+    let varK = (v: String) -> term(kt, TmVar(v));
+    let n = term(it, TmVar("n"));
+    let stop = term(TyCon("Bool"), TmBin(OpEq, n, term(it, TmLit(LitInt(0)))));
+    let minus = term(it, TmBin(OpSub, n, term(it, TmLit(LitInt(1)))));
+    let save = term(TyVoid, TmApplyDir(
+        p("cellSet", TyArr(TyVoid, TyVoid, [ct, kt], TyVoid)),
+        [term(ct, TmVar("out")), varK("p0")]
+    ));
+    let start = cell [term(it, TmVar("count"))];
+    let ps = cell [p("n", it)];
+    let back = cell [minus];
+    let i = cell (width - 1);
+    while (@i >= 0) {
+        let k = @i;
+        ps <- Cons(p("p" + intToStr(k), kt), @ps);
+        start <- Cons(varK(if (k == width - 1) "x" else "other"), @start);
+        back <- Cons(varK(if (k == width - 1) "other" else "p" + intToStr(k + 1)), @back);
+        i <- k - 1
+    };
+    let js = JoinSpec {
+        jsName: "loop", jsParams: @ps, jsIsRec: true, jsContract: None,
+        jsBody: term(TyVoid, TmIf(stop, save, term(TyVoid, TmJump("loop", @back)))),
+    };
+    let ty = TyArr(TyVoid, TyVoid, [kt, kt, ct, it], TyVoid);
+    let entry = FunDef {
+        fnName: "entry", fnSpan: emptySpan(), fnScm: ScmMono(ty),
+        fnParams: [p("x", kt), p("other", kt), p("out", ct), p("count", it)], fnFvs: Nil,
+        fnBody: term(TyVoid, TmJoin(js, term(TyVoid, TmJump("loop", @start)))),
+    };
+    let witness = FunDef {
+        fnName: "w", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, Nil, ty)),
+        fnParams: Nil, fnFvs: Nil,
+        fnBody: term(ty, TmMakeCls(p("f", ty), ClosureSpec { clsEntry: "entry", clsFvs: Nil, clsLocalAlloc: false }, term(ty, TmVar("f")))),
+    };
+    let kFn = FunDef {
+        fnName: "localFn", fnSpan: emptySpan(), fnScm: ScmMono(kt),
+        fnParams: Nil, fnFvs: [p("s", st)], fnBody: term(st, TmVar("s")),
+    };
+    let user = FunDef {
+        fnName: "user", fnSpan: emptySpan(), fnScm: ScmMono(TyArr(TyVoid, TyVoid, [st, ty, kt, ct], TyVoid)),
+        fnParams: [p("s", st), p("f", ty), p("y", kt), p("box", ct)], fnFvs: Nil,
+        fnBody: term(TyVoid, TmMakeCls(
+            p("k", kt),
+            ClosureSpec { clsEntry: "localFn", clsFvs: ["s"], clsLocalAlloc: false },
+            term(TyVoid, TmApplyCls(term(ty, TmVar("f")), [varK("k"), varK("y"), term(ct, TmVar("box")), term(it, TmLit(LitInt(width - 1)))]))
+        )),
+    };
+    let fs = mapNew();
+    for fd in [entry, witness, kFn, user] { mapInsert(fs, fd.fnName, fd) };
+    let names = ["user", "w", "localFn", "entry"];
+    let ex = mapNew();
+    let ad = mapNew();
+    let (e, sd) = runEscapeAnalysisWithTablesWithGlobals(fs, names, Some(Nil), ex, ad, vecNew());
+    let tables = compareTables(programFor(fs, names, ex, ad, e), sd);
+    let isStack = match mapGet(e.escFnStackVars, "user") { Some(m) -> mapContains(m, "k"), None -> false };
+    if (rankOf(tables, "entry") != 3) panic("rec join cap: expected rank 3 at width " + intToStr(width));
+    if (isStack) panic("rec join cap: local closure k must remain heap-allocated at width " + intToStr(width))
+}
+
 def main(): Void = {
     if (checkOrders(["direct", "h", "thunk", "creator"], Nil) != 24) panic("missing order");
     checkReanalysis(false);
     checkReanalysis(true);
+    checkIndirectClsIncremental(false);
+    checkIndirectClsIncremental(true);
+    checkClsFactoryTargetRewrite(false);
+    checkClsFactoryTargetRewrite(true);
+    checkRecJoinFixpointCap(16);
+    checkRecJoinFixpointCap(17);
+    checkRecJoinFixpointCap(18);
     let functions = mapNew();
     let boxedTy = TyCon("LargeRecord");
     let intTy = TyCon("Int");

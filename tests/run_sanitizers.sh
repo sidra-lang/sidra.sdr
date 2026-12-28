@@ -1119,4 +1119,29 @@ if [ "$OUT_ZC_TSAN" != "MMAP_ZEROCOPY_MT_OK" ]; then
 fi
 echo "PASS [tsan_mmap_zerocopy_mt]: $OUT_ZC_TSAN (TSan zero-copy Mmap + Send ImmBytes + 64B SIMD + SHA-256)"
 
+# Workload O: Implicit-local L2 stack closures + fail-closed capture + HOF stack closures + local-cell isolation
+"$SIDRA_BIN" -e -o "$TMP_DIR/san_rc_implicit_local.ll" tests/rc_implicit_local_sanitizer_test.sdr
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/" "$TMP_DIR/san_rc_implicit_local.ll" \
+    > "$TMP_DIR/san_rc_implicit_local_asan.ll"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_rc_implicit_local.ll" \
+    > "$TMP_DIR/san_rc_implicit_local_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_implicit_local_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_implicit_local_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_implicit_local_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_implicit_local_tsan"
+
+OUT_IL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_implicit_local_asan")"
+if [ "$OUT_IL_ASAN" != "IMPLICIT_LOCAL_SAN_OK" ]; then
+    echo "FAIL [asan_rc_implicit_local]: expected IMPLICIT_LOCAL_SAN_OK, got '$OUT_IL_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_rc_implicit_local]: $OUT_IL_ASAN (ASan+UBSan L2 stack closures + fail-closed capture + HOF stack closures + local-cell isolation + 4T stress)"
+
+OUT_IL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_implicit_local_tsan")"
+if [ "$OUT_IL_TSAN" != "IMPLICIT_LOCAL_SAN_OK" ]; then
+    echo "FAIL [tsan_rc_implicit_local]: expected IMPLICIT_LOCAL_SAN_OK, got '$OUT_IL_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_rc_implicit_local]: $OUT_IL_TSAN (TSan L2 stack closures + fail-closed capture + HOF stack closures + local-cell isolation + 4T stress)"
+
 echo "All ASan + UBSan + TSan pure Perceus RC runtime & LLVM IR stress checks passed with zero diagnostics!"
