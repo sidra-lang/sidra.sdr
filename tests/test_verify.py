@@ -1896,6 +1896,27 @@ def _submit_d1_tasks(
             ["--fn", "resolveTestWorkers"],
         ),
         (
+            "resolveTestWorkers_cpu_to_one",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "        else if (cpuCount > 0) cpuCount",
+            "        else if (cpuCount > 0) 1",
+            ["--fn", "resolveTestWorkers"],
+        ),
+        (
+            "resolveTestWorkers_large_env_to_one",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "        else if (envJobs > 0) envJobs",
+            "        else if (envJobs > 0) (if (envJobs > maxCap) 1 else envJobs)",
+            ["--fn", "resolveTestWorkers"],
+        ),
+        (
+            "computeChildCompileJobs_wrong_cap",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "    if (q < 1) 1 else if (q > 4) 4 else q",
+            "    if (q < 1) 1 else if (q > 4) 2 else q",
+            ["--fn", "computeChildCompileJobs"],
+        ),
+        (
             "timeoutSecsToMs_drop_upper_bound",
             repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
             "= if (secs < 0 || secs > 86400) -1",
@@ -1910,11 +1931,11 @@ def _submit_d1_tasks(
             ["--fn", "asciiLowerByte"],
         ),
         (
-            "shouldUseTestHarness_force_single_main",
+            "classifyTestFileEntry_ignore_main",
             repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
-            "else if (numFiles >= 2) true",
-            "else if (numFiles >= 1) true",
-            ["--fn", "shouldUseTestHarness"],
+            "= if (hasMain) TfeNativeMain",
+            "= if (hasMain && testFnCount == 0) TfeNativeMain",
+            ["--fn", "classifyTestFileEntry"],
         ),
         (
             "classifyTestExecOutcome_timeout_as_pass",
@@ -1924,11 +1945,32 @@ def _submit_d1_tasks(
             ["--fn", "classifyTestExecOutcome"],
         ),
         (
+            "stepTimeoutCleanup_skip_kill_on_leader_exit",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "    TcpPollGrace -> if (leaderExitedNoReap || waitedMs >= graceMs) TcpKillGroup else TcpPollGrace,",
+            "    TcpPollGrace -> if (leaderExitedNoReap) TcpReapLeader else if (waitedMs >= graceMs) TcpKillGroup else TcpPollGrace,",
+            ["--fn", "stepTimeoutCleanup"],
+        ),
+        (
             "classifyTestTargetResolution_dirOnly_adhoc",
             repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
             "else if (dirOnly) TtaNotFound",
             "else if (false && dirOnly) TtaNotFound",
             ["--fn", "classifyTestTargetResolution"],
+        ),
+        (
+            "selectStandaloneSrcRootKind_use_cwd",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (fileHasParentDir) SraUseFileDir",
+            "else if (fileHasParentDir) SraUseCwd",
+            ["--fn", "selectStandaloneSrcRootKind"],
+        ),
+        (
+            "formatDurationSplit_div11",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else DurationSplit { dsSecs: elapsedMs / 1000, dsHundredths: (elapsedMs % 1000) / 10 }",
+            "else DurationSplit { dsSecs: elapsedMs / 1000, dsHundredths: (elapsedMs % 1000) / 11 }",
+            ["--fn", "formatDurationSplit"],
         ),
     ]
     for mname, mpath, old_s, new_s, mflags in w2a_mutants:

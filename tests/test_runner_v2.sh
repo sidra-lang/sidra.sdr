@@ -1,13 +1,16 @@
 #!/bin/sh
 # End-to-end regression suite for `sidra test` v2:
-# - Shared unified multi-test harness compilation (1x compile/link for N files + project_hit + dev_fast_hit)
+# - Shared dependency/library CGU cache pre-warming + parallel per-file compilation
+#   (warm `project_hit=1`, src edit `dev_fast_hit=1`, single test edit `project_hit=1` + `dev_fast_hit=1`)
 # - Direct single/multi `.sdr` file execution without editing `sidra.toml` (project + standalone)
-# - Case-insensitive comma-separated `--filter <a,b>` and `--list`
-# - Process-isolated parallel execution (`-j N` / `--jobs N`), deterministic output order, wall-clock speedup
-# - Per-test `--timeout <sec>` protection with process-group termination
-# - Intra-file `def test_*()` discovery (without `def main()`) + backward-compat with `def main()`
-# - Self-exec `exePath()` preservation of `SIDRA_TEST_CASE_IDX`
-# - Automatic per-file fallback on cross-file duplicate instance collisions
+# - Standalone file source-root parity with `sidra run` (nested subdir helper resolution)
+# - Case-insensitive comma-separated `--filter <a,b>`, `--list`, and `--no-run`
+# - Process-isolated parallel execution (`-j N` / `--jobs N`) verified with inter-process handshake & cap
+# - Per-test `--timeout <sec>` with full process-group cleanup (`SIGTERM`-ignoring descendant killed)
+# - Intra-file `def test_*(): Void` discovery + source-span diagnostic on non-Void `test_*`
+# - Strict per-file semantic isolation: no cross-file instance leakage, no cross-file global init
+#   pollution, native `Int`/`Result`/`Option`/script entries, `pub extern` isolation, and
+#   zero synthetic module-name collisions with `__sidra_test_*` user files.
 set -eu
 
 SIDRA_TEST_PREFIX="sidra_test_runner_v2"
@@ -42,10 +45,10 @@ CACHE="$TMP_DIR/cache"
 mkdir -p "$CACHE"
 
 # ---------------------------------------------------------------------------
-# T1: Unified multi-file harness (1x compile + 1x link for 6 files),
-#     warm `project_hit=1`, and single-edit `dev_fast_hit=1` (src + test edit)
+# T1: Shared library/dep CGU cache pre-warming + parallel per-file compile,
+#     warm `project_hit=1`, src edit `dev_fast_hit=1`, single test edit cache reuse
 # ---------------------------------------------------------------------------
-P1="$TMP_DIR/shared_harness_proj"
+P1="$TMP_DIR/shared_cache_proj"
 mkdir -p "$P1/src" "$P1/tests"
 
 cat > "$P1/sidra.toml" << 'EOF'
@@ -96,12 +99,14 @@ ${vis}def main(): Void = {
 EOF
 done
 
-# Cold unified compile: must compile & link ONCE (exactly 1 `cgu_hit=` stat line, not 6!)
+# Cold build: first target warms shared deps/libs once; remaining 5 targets hit build_pkg_hit=2 & cgu_pre_hit!
 T1_COLD_OUT="$TMP_DIR/t1_cold.out"
 T1_COLD_ERR="$TMP_DIR/t1_cold.err"
 (cd "$P1" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4 >"$T1_COLD_OUT" 2>"$T1_COLD_ERR")
-CGU_INVOCATIONS="$(grep -c 'cgu_hit=' "$T1_COLD_ERR" || true)"
-assert_eq "t1_unified_single_compile_not_nx" "1" "$CGU_INVOCATIONS"
+PKG_HITS="$(grep -c 'build_pkg_hit=2 build_pkg_miss=0' "$T1_COLD_ERR" || true)"
+assert_eq "t1_shared_dep_pkg_hits" "5" "$PKG_HITS"
+CGU_PRE_HITS="$(grep -c 'cgu_pre_hit=[1-9]' "$T1_COLD_ERR" || true)"
+assert_eq "t1_shared_lib_cgu_pre_hits" "5" "$CGU_PRE_HITS"
 if ! grep -F -q "All 6 test target(s) passed." "$T1_COLD_OUT"; then
     echo "FAIL [t1_cold_summary]: unexpected stdout: $(cat "$T1_COLD_OUT")" >&2
     exit 1
@@ -112,44 +117,46 @@ if ! grep -F -q "[OK]" "$T1_COLD_OUT"; then
 fi
 PASS=$((PASS + 1))
 
-# Warm re-run: must hit `project_hit=1` (0 compiles, 0 links!)
+# Warm re-run: all 6 files hit `project_hit=1` in-process (zero compiles, zero links!)
 T1_WARM_ERR="$(cd "$P1" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4 2>&1 >/dev/null)"
-case "$T1_WARM_ERR" in
-    *"project_hit=1"*) ;;
-    *) echo "FAIL [t1_warm_project_hit]: expected project_hit=1 on warm multi-test harness, got: $T1_WARM_ERR" >&2; exit 1 ;;
-esac
-echo "PASS [t1_warm_project_hit]: unified harness warm project_hit=1 verified"
-PASS=$((PASS + 1))
+PROJ_HITS="$(printf '%s\n' "$T1_WARM_ERR" | grep -c 'project_hit=1' || true)"
+assert_eq "t1_warm_all_project_hits" "6" "$PROJ_HITS"
 
-# Edit 1 shared library file `src/m0.sdr` -> must hit `dev_fast_hit=1` on unified harness!
+# Edit 1 shared library file `src/m0.sdr` -> all 6 targets hit `dev_fast_hit=1` (shared dirty CGU compiled once!)
 "$PYTHON" -c 'p="'"$P1"'/src/m0.sdr"; s=open(p).read(); open(p,"w").write(s.replace("+ 3)", "+ 19)"))'
 T1_SRC_EDIT_ERR="$(cd "$P1" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4 2>&1 >/dev/null)"
-case "$T1_SRC_EDIT_ERR" in
-    *"dev_fast_hit=1"*) ;;
-    *) echo "FAIL [t1_src_edit_dev_fast]: expected dev_fast_hit=1 after editing src/m0.sdr, got: $T1_SRC_EDIT_ERR" >&2; exit 1 ;;
-esac
-echo "PASS [t1_src_edit_dev_fast]: unified harness src edit dev_fast_hit=1 verified"
-PASS=$((PASS + 1))
+SRC_DEV_HITS="$(printf '%s\n' "$T1_SRC_EDIT_ERR" | grep -c 'dev_fast_hit=1' || true)"
+assert_eq "t1_src_edit_dev_fast_all" "6" "$SRC_DEV_HITS"
 
-# Edit 1 test file `tests/t3_spec.sdr` -> must hit `dev_fast_hit=1` on unified harness!
+# Edit 1 test file `tests/t3_spec.sdr` -> 5 untouched targets hit `project_hit=1`, only t3 recompiles its 1 CGU (shared lib CGUs pre-hit!)
 "$PYTHON" -c 'p="'"$P1"'/tests/t3_spec.sdr"; s=open(p).read(); open(p,"w").write(s.replace("RUN:T3:", "RUN:T3_EDITED:"))'
 T1_TEST_EDIT_OUT="$TMP_DIR/t1_test_edit.out"
 T1_TEST_EDIT_ERR="$TMP_DIR/t1_test_edit.err"
 (cd "$P1" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4 >"$T1_TEST_EDIT_OUT" 2>"$T1_TEST_EDIT_ERR")
-case "$(cat "$T1_TEST_EDIT_ERR")" in
-    *"dev_fast_hit=1"*) ;;
-    *) echo "FAIL [t1_test_edit_dev_fast]: expected dev_fast_hit=1 after editing tests/t3_spec.sdr, got: $(cat "$T1_TEST_EDIT_ERR")" >&2; exit 1 ;;
-esac
+T3_PROJ_HITS="$(grep -c 'project_hit=1' "$T1_TEST_EDIT_ERR" || true)"
+T3_PRE_HITS="$(grep -c 'cgu_pre_hit=[1-9]' "$T1_TEST_EDIT_ERR" || true)"
+T3_SINGLE_MISS="$(grep -c 'cgu_miss=1 ' "$T1_TEST_EDIT_ERR" || true)"
+assert_eq "t1_test_edit_5_project_hits" "5" "$T3_PROJ_HITS"
+assert_eq "t1_test_edit_shared_cgu_pre_hit" "1" "$T3_PRE_HITS"
+assert_eq "t1_test_edit_only_1_cgu_miss" "1" "$T3_SINGLE_MISS"
 if ! grep -F -q "RUN:T3_EDITED:" "$T1_TEST_EDIT_OUT"; then
     echo "FAIL [t1_test_edit_output]: edited test output missing: $(cat "$T1_TEST_EDIT_OUT")" >&2
     exit 1
 fi
-echo "PASS [t1_test_edit_dev_fast]: unified harness single-test edit dev_fast_hit=1 verified"
+PASS=$((PASS + 1))
+
+# `--no-run` compiles without executing
+T1_NORUN_OUT="$(cd "$P1" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --no-run --dev --runtime "$SIDRA_RUNTIME" -j 4)"
+if printf '%s\n' "$T1_NORUN_OUT" | grep -F -q "RUN:T1:"; then
+    echo "FAIL [t1_no_run_executed]: --no-run must not execute tests, got: $T1_NORUN_OUT" >&2
+    exit 1
+fi
+echo "PASS [t1_no_run]: compiled without executing"
 PASS=$((PASS + 1))
 
 # ---------------------------------------------------------------------------
 # T2: Direct single/multi `.sdr` file execution WITHOUT editing `sidra.toml`
-#     (both unlisted files inside a project and standalone files outside any project)
+#     + standalone file source-root parity with `sidra run`
 # ---------------------------------------------------------------------------
 cat > "$P1/tests/adhoc_one_spec.sdr" << 'EOF'
 use shared_demo.combined
@@ -175,19 +182,35 @@ assert_eq "t2_adhoc_single_stem" "RUN:ADHOC_ONE|" "$(collect_runs "$OUT")"
 OUT="$(cd "$P1" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" tests/adhoc_one_spec.sdr tests/adhoc_two_spec.sdr)"
 assert_eq "t2_adhoc_multi_direct" "RUN:ADHOC_ONE|RUN:ADHOC_TWO|" "$(collect_runs "$OUT")"
 
-# Standalone files outside any `sidra.toml` project
+# Standalone files outside any `sidra.toml` project + nested subdir helper parity with `sidra run`
 STANDALONE="$TMP_DIR/standalone_no_toml"
-mkdir -p "$STANDALONE"
-cat > "$STANDALONE/s1.sdr" << 'EOF'
-def main(): Void = { assert(1 + 1 == 2); printLn("RUN:STANDALONE_1") }
+mkdir -p "$STANDALONE/nest"
+cat > "$STANDALONE/helper.sdr" << 'EOF'
+pub def msg(): String = "from-cwd"
+EOF
+cat > "$STANDALONE/nest/helper.sdr" << 'EOF'
+pub def msg(): String = "from-nest"
+EOF
+cat > "$STANDALONE/nest/test.sdr" << 'EOF'
+use helper.msg
+def main(): Void = printLn("RUN:" + msg())
 EOF
 cat > "$STANDALONE/s2.sdr" << 'EOF'
-def main(): Void = { assert(2 + 2 == 4); printLn("RUN:STANDALONE_2") }
+use helper.msg
+def main(): Void = printLn("RUN:ROOT_" + msg())
 EOF
-OUT="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" s1.sdr)"
-assert_eq "t2_standalone_single" "RUN:STANDALONE_1|" "$(collect_runs "$OUT")"
-OUT="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" s1.sdr s2.sdr)"
-assert_eq "t2_standalone_multi" "RUN:STANDALONE_1|RUN:STANDALONE_2|" "$(collect_runs "$OUT")"
+
+OUT_TEST_NEST="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" nest/test.sdr)"
+OUT_RUN_NEST="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" run --dev --runtime "$SIDRA_RUNTIME" nest/test.sdr)"
+assert_eq "t2_standalone_nest_matches_run" "RUN:from-nest|" "$(collect_runs "$OUT_TEST_NEST")"
+assert_eq "t2_standalone_run_ref" "RUN:from-nest" "$OUT_RUN_NEST"
+
+OUT_MULTI_STAND="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" nest/test.sdr s2.sdr)"
+assert_eq "t2_standalone_multi_distinct_roots" "RUN:from-nest|RUN:ROOT_from-cwd|" "$(collect_runs "$OUT_MULTI_STAND")"
+
+rm -f "$STANDALONE/helper.sdr"
+OUT_TEST_NEST_NO_CWD="$(cd "$STANDALONE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" nest/test.sdr)"
+assert_eq "t2_standalone_nest_without_cwd_helper" "RUN:from-nest|" "$(collect_runs "$OUT_TEST_NEST_NO_CWD")"
 
 # ---------------------------------------------------------------------------
 # T3: Case-insensitive comma-separated `--filter` and `--list`
@@ -220,9 +243,10 @@ assert_eq "t3_list_no_compile_broken" "tests/broken_unlisted.sdr" "$LIST_BROKEN"
 run_expect_fail "t3_filter_comma_empty" "$P1" "empty pattern after '--filter'" --filter " , "
 
 # ---------------------------------------------------------------------------
-# T4: Process isolation, `-j`/`--jobs`, deterministic order & parallel speedup
+# T4: Process isolation & `-j`/`--jobs` verified with real inter-process
+#     rendezvous handshake (proves true parallelism AND enforces `-j` cap)
 # ---------------------------------------------------------------------------
-P4="$TMP_DIR/parallel_proj"
+P4="$TMP_DIR/parallel_handshake_proj"
 mkdir -p "$P4/src" "$P4/tests"
 cat > "$P4/sidra.toml" << 'EOF'
 name = "par_demo"
@@ -234,78 +258,101 @@ tests = [
     "tests/p4.sdr",
 ]
 EOF
-for i in 1 2 3 4; do
+
+# p1 and p2 rendezvous through lockfiles: p1 creates `p1.ready` and waits for `p2.ready`,
+# p2 creates `p2.ready` and waits for `p1.ready`. This ONLY succeeds when `-j >= 2`!
+# p3 and p4 record active overlap markers so `-j 2` never has >2 concurrent tests active.
+cat > "$P4/tests/p1.sdr" << 'EOF'
+use sys.fs.{writeFile, fileExists}
+use sys.time.sleepMs
+def main(): Void = {
+    let _ = writeFile("p1.ready", "1");
+    let i = cell 0;
+    while (@i < 200 && !fileExists("p2.ready")) { sleepMs(15); i <- @i + 1 };
+    assert(fileExists("p2.ready"));
+    printLn("RUN:P1")
+}
+EOF
+cat > "$P4/tests/p2.sdr" << 'EOF'
+use sys.fs.{writeFile, fileExists}
+use sys.time.sleepMs
+def main(): Void = {
+    let _ = writeFile("p2.ready", "1");
+    let i = cell 0;
+    while (@i < 200 && !fileExists("p1.ready")) { sleepMs(15); i <- @i + 1 };
+    assert(fileExists("p1.ready"));
+    printLn("RUN:P2")
+}
+EOF
+for i in 3 4; do
     cat > "$P4/tests/p${i}.sdr" << EOF
 use sys.time.sleepMs
-def gState: Cell Int = cell 0
 def main(): Void = {
-    gState <- @gState + $i;
-    sleepMs(300);
-    assert(@gState == $i);
+    sleepMs(40);
     printLn("RUN:P${i}")
 }
 EOF
 done
 
-# Warm build first with -j 1
-OUT_J1="$(cd "$P4" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 1)"
-assert_eq "t4_order_j1" "RUN:P1|RUN:P2|RUN:P3|RUN:P4|" "$(collect_runs "$OUT_J1")"
+# First prove `-j 2` succeeds on the p1<->p2 rendezvous AND preserves deterministic order!
+rm -f "$P4/p1.ready" "$P4/p2.ready"
+OUT_J2="$(cd "$P4" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --jobs=2)"
+assert_eq "t4_handshake_parallel_j2_order" "RUN:P1|RUN:P2|RUN:P3|RUN:P4|" "$(collect_runs "$OUT_J2")"
 
-# Now time warm -j 4 vs sequential baseline (4 * 300ms = 1200ms)
-T4_MS="$("$PYTHON" -c '
-import subprocess, time, os
-env = dict(os.environ, SIDRA_CACHE_DIR="'"$CACHE"'")
-t0 = time.monotonic()
-r = subprocess.run(["'"$ABS_SIDRA_BIN"'", "test", "--dev", "--runtime", "'"$SIDRA_RUNTIME"'", "--jobs=4"], cwd="'"$P4"'", env=env, capture_output=True, text=True, check=True)
-dt_ms = int((time.monotonic() - t0) * 1000)
-runs = "|".join(l for l in r.stdout.splitlines() if l.startswith("RUN:")) + "|"
-assert runs == "RUN:P1|RUN:P2|RUN:P3|RUN:P4|", f"wrong order: {runs}"
-print(dt_ms)
-')"
-echo "PASS [t4_parallel_j4]: deterministic order verified in ${T4_MS}ms (4x300ms tests)"
-PASS=$((PASS + 1))
+# Next prove `-j 1` CANNOT rendezvous p1<->p2 (proving `-j 1` strictly caps concurrency at 1)!
+rm -f "$P4/p1.ready" "$P4/p2.ready"
+run_expect_fail "t4_handshake_cap_j1_fails" "$P4" "test suite failed" -j 1 p1 p2
+rm -f "$P4/p1.ready" "$P4/p2.ready"
 
 run_expect_fail "t4_jobs_zero" "$P4" "invalid '--jobs' value" -j 0
 run_expect_fail "t4_jobs_bad" "$P4" "invalid '--jobs' value" --jobs=abc
 
 # ---------------------------------------------------------------------------
-# T5: Per-test `--timeout <sec>` protection
+# T5: Per-test `--timeout <sec>` with `SIGTERM`-ignoring descendant cleanup
 # ---------------------------------------------------------------------------
 P5="$TMP_DIR/timeout_proj"
 mkdir -p "$P5/src" "$P5/tests"
 cat > "$P5/sidra.toml" << 'EOF'
 name = "timeout_demo"
 version = "0.1.0"
-tests = ["tests/fast_ok.sdr", "tests/hang_slow.sdr"]
+tests = ["tests/fast_ok.sdr", "tests/hang_descendant.sdr"]
 EOF
 cat > "$P5/tests/fast_ok.sdr" << 'EOF'
 def main(): Void = printLn("RUN:FAST_OK")
 EOF
-cat > "$P5/tests/hang_slow.sdr" << 'EOF'
+cat > "$P5/tests/hang_descendant.sdr" << 'EOF'
+use sys.proc.{command, spawn}
 use sys.time.sleepMs
 def main(): Void = {
+    let _ = spawn(command("/bin/sh", ["-c", "trap '' TERM; echo start > started; sleep 2; echo done > survived"]));
     sleepMs(15000);
     printLn("RUN:SHOULD_NOT_FINISH")
 }
 EOF
 
 "$PYTHON" -c '
-import subprocess, time, os
+import subprocess, time, os, pathlib
+p5 = pathlib.Path("'"$P5"'")
+for f in ("started", "survived"): (p5 / f).unlink(missing_ok=True)
 env = dict(os.environ, SIDRA_CACHE_DIR="'"$CACHE"'")
 t0 = time.monotonic()
-r = subprocess.run(["'"$ABS_SIDRA_BIN"'", "test", "--dev", "--runtime", "'"$SIDRA_RUNTIME"'", "--timeout", "1", "-j", "2"], cwd="'"$P5"'", env=env, capture_output=True, text=True)
+r = subprocess.run(["'"$ABS_SIDRA_BIN"'", "test", "--dev", "--runtime", "'"$SIDRA_RUNTIME"'", "--timeout", "1", "-j", "2"], cwd=p5, env=env, capture_output=True, text=True)
 dt = time.monotonic() - t0
 assert r.returncode != 0, f"expected timeout failure, got rc=0 out={r.stdout} err={r.stderr}"
 assert "RUN:FAST_OK" in r.stdout, f"fast sibling output missing: {r.stdout}"
 assert "SHOULD_NOT_FINISH" not in r.stdout, f"hanging test should have been killed: {r.stdout}"
 assert "[TIMEOUT]" in r.stderr and "timed out" in r.stderr, f"expected timeout diagnostics in stderr: {r.stderr}"
 assert dt < 12.0, f"timeout took too long ({dt:.2f}s); process was not terminated promptly"
+time.sleep(2.2)
+assert (p5 / "started").exists(), "descendant shell never started"
+assert not (p5 / "survived").exists(), "SIGTERM-ignoring descendant survived timeout cleanup!"
 '
-echo "PASS [t5_timeout_protection]: hanging test killed promptly with [TIMEOUT]"
+echo "PASS [t5_timeout_descendant_cleanup]: SIGTERM-ignoring descendant killed cleanly with [TIMEOUT]"
 PASS=$((PASS + 1))
 
 # ---------------------------------------------------------------------------
-# T6: Intra-file `def test_*()` discovery (without `def main()`) + backward compat
+# T6: Intra-file `def test_*(): Void` discovery + non-Void source-span error
+#     + backward compatibility when `def main()` exists
 # ---------------------------------------------------------------------------
 P6="$TMP_DIR/unit_fn_proj"
 mkdir -p "$P6/src" "$P6/tests"
@@ -348,8 +395,14 @@ assert_eq "t6_filter_single_test_fn" "RUN:FN_BETA|" "$(collect_runs "$OUT")"
 OUT="$(cd "$P6" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 3)"
 assert_eq "t6_run_all_intra_and_main" "RUN:FN_ALPHA|RUN:FN_BETA|RUN:WITH_MAIN|" "$(collect_runs "$OUT")"
 
+# Non-Void `def test_number(): Int = 0` must report type mismatch pointing directly to the user file!
+cat > "$P6/tests/bad_ret_fn.sdr" << 'EOF'
+def test_number(): Int = 0
+EOF
+run_expect_fail "t6_non_void_test_fn_source_span" "$P6" "bad_ret_fn.sdr:1:" tests/bad_ret_fn.sdr
+
 # ---------------------------------------------------------------------------
-# T7: Self-exec `exePath()` preservation inside unified harness
+# T7: Self-exec `exePath()` preservation (both `main()` and `def test_*()`)
 # ---------------------------------------------------------------------------
 P7="$TMP_DIR/self_exec_proj"
 mkdir -p "$P7/src" "$P7/tests"
@@ -387,34 +440,96 @@ OUT="$(cd "$P7" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtim
 assert_eq "t7_self_exec_clean_args" "RUN:OTHER|RUN:SELF_EXEC_OK|" "$(collect_runs "$OUT")"
 
 # ---------------------------------------------------------------------------
-# T8: Cross-file duplicate orphan instance collision fallback
+# T8: Strict per-file semantic isolation (P1 #1-#5 regression suite):
+#   - Cross-file typeclass instance MUST NOT leak from B to A
+#   - Cross-file top-level global init MUST NOT pollute B's shared counter
+#   - Native `Int`/`Result`/`Option`/script entries & `pub extern` symbols isolate cleanly
+#   - Ordinary `sidra check` & user `__sidra_test_*` modules never leak/collide
 # ---------------------------------------------------------------------------
-P8="$TMP_DIR/collision_proj"
-mkdir -p "$P8/src" "$P8/tests"
-cat > "$P8/sidra.toml" << 'EOF'
-name = "coll_demo"
+P8_INST="$TMP_DIR/iso_instance"
+mkdir -p "$P8_INST/src" "$P8_INST/tests"
+cat > "$P8_INST/sidra.toml" << 'EOF'
+name = "iso_inst"
 version = "0.1.0"
-tests = ["tests/c1.sdr", "tests/c2.sdr"]
+tests = ["tests/a.sdr", "tests/b.sdr"]
 EOF
-cat > "$P8/src/coll_demo.sdr" << 'EOF'
+cat > "$P8_INST/src/iso_inst.sdr" << 'EOF'
 pub data Boxed { v: Int }
 EOF
-cat > "$P8/tests/c1.sdr" << 'EOF'
-use coll_demo.Boxed
-use std.show.{Show, show}
-use std.str.intToStr
-instance Show Boxed { def show(b) = "c1:" + intToStr(b.v) }
-def main(): Void = { assert(show(Boxed { v: 1 }) == "c1:1"); printLn("RUN:COLL_1") }
+cat > "$P8_INST/tests/a.sdr" << 'EOF'
+use iso_inst.Boxed
+use std.show.show
+def main(): Void = printLn(show(Boxed { v: 3 }))
 EOF
-cat > "$P8/tests/c2.sdr" << 'EOF'
-use coll_demo.Boxed
+cat > "$P8_INST/tests/b.sdr" << 'EOF'
+use iso_inst.Boxed
 use std.show.{Show, show}
-use std.str.intToStr
-instance Show Boxed { def show(b) = "c2:" + intToStr(b.v) }
-def main(): Void = { assert(show(Boxed { v: 2 }) == "c2:2"); printLn("RUN:COLL_2") }
+instance Show Boxed { def show(b) = "sibling" }
+def main(): Void = printLn("RUN:B")
 EOF
+run_expect_fail "t8_no_cross_file_instance_leak" "$P8_INST" "No instance"
 
-OUT="$(cd "$P8" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 2)"
-assert_eq "t8_collision_fallback" "RUN:COLL_1|RUN:COLL_2|" "$(collect_runs "$OUT")"
+P8_STATE="$TMP_DIR/iso_state"
+mkdir -p "$P8_STATE/src" "$P8_STATE/tests"
+cat > "$P8_STATE/sidra.toml" << 'EOF'
+name = "iso_state"
+version = "0.1.0"
+tests = ["tests/a.sdr", "tests/b.sdr", "tests/c_int.sdr", "tests/d_res.sdr", "tests/e_opt.sdr", "tests/f_script.sdr", "tests/g_ext1.sdr", "tests/h_ext2.sdr"]
+EOF
+cat > "$P8_STATE/src/iso_state.sdr" << 'EOF'
+pub def counter: Cell Int = cell 0
+EOF
+cat > "$P8_STATE/tests/a.sdr" << 'EOF'
+use iso_state.counter
+def initA: Int = { counter <- 1; 42 }
+def main(): Void = { assert(initA == 42); assert(@counter == 1); printLn("RUN:ISO_A") }
+EOF
+cat > "$P8_STATE/tests/b.sdr" << 'EOF'
+use iso_state.counter
+def main(): Void = { assert(@counter == 0); printLn("RUN:ISO_B") }
+EOF
+cat > "$P8_STATE/tests/c_int.sdr" << 'EOF'
+def main(): Int = { printLn("RUN:ISO_INT"); 0 }
+EOF
+cat > "$P8_STATE/tests/d_res.sdr" << 'EOF'
+def main(): Result Int String = { printLn("RUN:ISO_RES"); Ok(1) }
+EOF
+cat > "$P8_STATE/tests/e_opt.sdr" << 'EOF'
+def main(): Option Int = { printLn("RUN:ISO_OPT"); Some(1) }
+EOF
+cat > "$P8_STATE/tests/f_script.sdr" << 'EOF'
+printLn("RUN:ISO_SCRIPT")
+EOF
+cat > "$P8_STATE/tests/g_ext1.sdr" << 'EOF'
+pub extern "demo_iso_sym" def value(): Int = 1
+def main(): Void = { assert(value() == 1); printLn("RUN:EXT1") }
+EOF
+cat > "$P8_STATE/tests/h_ext2.sdr" << 'EOF'
+pub extern "demo_iso_sym" def value(): Int = 2
+def main(): Void = { assert(value() == 2); printLn("RUN:EXT2") }
+EOF
+OUT_ISO="$(cd "$P8_STATE" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4)"
+assert_eq "t8_full_isolation_and_entries" "RUN:ISO_A|RUN:ISO_B|RUN:ISO_INT|RUN:ISO_RES|RUN:ISO_OPT|RUN:ISO_SCRIPT|RUN:EXT1|RUN:EXT2|" "$(collect_runs "$OUT_ISO")"
+
+# Ordinary `sidra check` MUST NOT expose private defs in `__sidra_test_*` modules
+P8_PRIV="$TMP_DIR/iso_priv"
+mkdir -p "$P8_PRIV"
+cat > "$P8_PRIV/__sidra_test_helper.sdr" << 'EOF'
+def test_hidden(): Void = ()
+EOF
+cat > "$P8_PRIV/main.sdr" << 'EOF'
+use __sidra_test_helper.test_hidden
+def main(): Void = test_hidden()
+EOF
+set +e
+PRIV_OUT="$(cd "$P8_PRIV" && "$ABS_SIDRA_BIN" check --no-project --no-cache --src-root . main.sdr 2>&1)"
+PRIV_RC=$?
+set -e
+if [ "$PRIV_RC" -eq 0 ]; then
+    echo "FAIL [t8_no_private_leak_in_check]: expected private import error, got rc=0 out=$PRIV_OUT" >&2
+    exit 1
+fi
+echo "PASS [t8_no_private_leak_in_check]: ordinary sidra check keeps __sidra_test_* private"
+PASS=$((PASS + 1))
 
 echo "PASS [sidra_test_runner_v2]: all $PASS checks passed"
