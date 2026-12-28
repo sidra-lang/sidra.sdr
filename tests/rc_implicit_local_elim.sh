@@ -228,7 +228,7 @@ cat > "$TMP_DIR/cell_iso.sdr" << 'EOF'
 use std.str.{intToStr}
 use sys.rc.{liveBytes}
 
-data Holder { hCell: Cell String, hTag: Int }
+pub data Holder { hCell: Cell String, hTag: Int }
 
 // Pure helper mutating ONLY an exclusively direct-local Cell: must NOT poison rbtFnWritesRcCell.
 def countWithLocalCell(s: String, n: Int): Int = {
@@ -244,7 +244,7 @@ def countWithLocalCell(s: String, n: Int): Int = {
 }
 
 // Positive: reading @h.hCell across countWithLocalCell must elide dup/drop.
-def readHolderField(h: Holder): Int = {
+pub def readHolderField(h: Holder): Int = {
     let s = @h.hCell;
     countWithLocalCell(s, 3)
 }
@@ -263,7 +263,7 @@ def readDirectLocalAcrossWrite(other: Cell String, init: String): Int = {
 }
 
 // Negative: mutating the SAME direct-local cell while `s` is live must NOT elide dup/drop.
-def readDirectLocalMutSame(init: String): Int = {
+pub def readDirectLocalMutSame(init: String): Int = {
     let localC = cell init;
     let s = @localC;
     localC <- "replaced_" + "str";
@@ -271,7 +271,7 @@ def readDirectLocalMutSame(init: String): Int = {
 }
 
 // Negative: mutating an aliased non-local cell inside borrow window must NOT elide dup/drop.
-def readAliasedMutSame(h: Holder, aliasCell: Cell String): Int = {
+pub def readAliasedMutSame(h: Holder, aliasCell: Cell String): Int = {
     let s = @h.hCell;
     aliasCell <- "overwritten_" + "payload";
     strLen(s) + strLen(@aliasCell)
@@ -290,25 +290,90 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" -e -o "$TMP_DIR/cell_iso.ll" "$TMP_DIR/cell_iso.sdr"
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/cell_iso.ll" "$TMP_DIR/cell_iso.sdr"
 "$PYTHON" - "$TMP_DIR/cell_iso.ll" << 'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 fn_re = re.compile(r'^(define [^\n]*@([^\s(]+)\([^\n]*\{)\n(.*?)^\}', re.M | re.S)
 fns = {m.group(2): m.group(3) for m in fn_re.finditer(text)}
-if "__sdr_fn_readHolderField" in fns:
-    body = fns["__sdr_fn_readHolderField"]
-    assert "__sdr_rc_dup_" not in body and "__sdr_rc_drop_" not in body, f"readHolderField still emitted RC ops:\n{body}"
+for req in ("__sdr_fn_readHolderField", "__sdr_fn_readDirectLocalMutSame", "__sdr_fn_readAliasedMutSame"):
+    assert req in fns, f"expected function {req} in -c -e IR (got: {sorted(fns.keys())[:20]})"
+body_rhf = fns["__sdr_fn_readHolderField"]
+assert "__sdr_rc_dup_" not in body_rhf and "__sdr_rc_drop_" not in body_rhf, f"readHolderField still emitted RC ops:\n{body_rhf}"
 for fn in ("__sdr_fn_readDirectLocalMutSame", "__sdr_fn_readAliasedMutSame"):
-    if fn in fns:
-        body = fns[fn]
-        assert "__sdr_rc_dup_" in body, f"{fn} MUST keep dup when target cell is mutated:\n{body}"
+    body = fns[fn]
+    assert "__sdr_rc_dup_" in body, f"{fn} MUST keep dup when target cell is mutated:\n{body}"
 PY
 
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/cell_iso$EXE_EXT" "$TMP_DIR/cell_iso.sdr"
 OUT_CI="$("$TMP_DIR/cell_iso$EXE_EXT" | tr -d '\r')"
 if [ "$OUT_CI" != "CELL_ISO_OK" ]; then
     echo "FAIL [cell_iso]: got $OUT_CI" >&2
+    exit 1
+fi
+
+# --- Case 4b: Direct-local Cell suffix write inside binary op & multi-arg call (-O0 and -O2) ---
+cat > "$TMP_DIR/cell_suffix_arg.sdr" << 'EOF'
+use std.str.intToStr
+
+pub def cmpPair(a: String, b: String): Bool = a == b
+
+// Negative (same direct-local cell written in RHS of `==`): MUST dup `@c` before mutation.
+pub def suffixBinSame(n: Int): Bool = {
+    let c = cell ("value" + intToStr(n));
+    @c == { c <- "changed"; "other" + intToStr(n) }
+}
+
+// Negative (same direct-local cell written in 2nd arg of call): MUST dup `@c` before mutation.
+pub def suffixCallSame(n: Int): Bool = {
+    let c = cell ("value" + intToStr(n));
+    cmpPair(@c, { c <- "changed"; "other" + intToStr(n) })
+}
+
+// Positive (distinct direct-local cell written in RHS of `==`): `@c1` can borrow without dup.
+pub def suffixBinDistinct(n: Int): Bool = {
+    let c1 = cell ("value" + intToStr(n));
+    let c2 = cell ("keep" + intToStr(n));
+    @c1 == { c2 <- "changed"; "other" + intToStr(n) }
+}
+
+// Positive (distinct direct-local cell written in 2nd arg of call): `@c1` can borrow without dup.
+pub def suffixCallDistinct(n: Int): Bool = {
+    let c1 = cell ("value" + intToStr(n));
+    let c2 = cell ("keep" + intToStr(n));
+    cmpPair(@c1, { c2 <- "changed"; "other" + intToStr(n) })
+}
+
+def main(): Void = {
+    let ok = !suffixBinSame(123) && !suffixBinSame(456)
+        && !suffixCallSame(123) && !suffixCallSame(456)
+        && !suffixBinDistinct(123) && !suffixBinDistinct(456)
+        && !suffixCallDistinct(123) && !suffixCallDistinct(456);
+    if (ok) printLn("CELL_SUFFIX_OK")
+    else printLn("CELL_SUFFIX_FAIL")
+}
+EOF
+
+"$SIDRA_BIN" -c -e -o "$TMP_DIR/cell_suffix_arg.ll" "$TMP_DIR/cell_suffix_arg.sdr"
+"$PYTHON" - "$TMP_DIR/cell_suffix_arg.ll" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+fn_re = re.compile(r'^(define [^\n]*@([^\s(]+)\([^\n]*\{)\n(.*?)^\}', re.M | re.S)
+fns = {m.group(2): m.group(3) for m in fn_re.finditer(text)}
+for fn in ("__sdr_fn_suffixBinSame", "__sdr_fn_suffixCallSame"):
+    assert fn in fns, f"missing {fn} in cell_suffix_arg.ll"
+    assert "__sdr_rc_dup_" in fns[fn], f"{fn} MUST emit dup when same local cell is mutated in suffix:\n{fns[fn]}"
+for fn in ("__sdr_fn_suffixBinDistinct", "__sdr_fn_suffixCallDistinct"):
+    assert fn in fns, f"missing {fn} in cell_suffix_arg.ll"
+    assert "__sdr_rc_dup_" not in fns[fn], f"{fn} should elide dup when suffix only mutates a distinct local cell:\n{fns[fn]}"
+PY
+
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --dev -o "$TMP_DIR/cell_suffix_dev$EXE_EXT" "$TMP_DIR/cell_suffix_arg.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/cell_suffix_o2$EXE_EXT" "$TMP_DIR/cell_suffix_arg.sdr"
+OUT_CSD="$("$TMP_DIR/cell_suffix_dev$EXE_EXT" | tr -d '\r')"
+OUT_CSO="$("$TMP_DIR/cell_suffix_o2$EXE_EXT" | tr -d '\r')"
+if [ "$OUT_CSD" != "CELL_SUFFIX_OK" ] || [ "$OUT_CSO" != "CELL_SUFFIX_OK" ]; then
+    echo "FAIL [cell_suffix_arg]: dev=$OUT_CSD o2=$OUT_CSO" >&2
     exit 1
 fi
 
@@ -332,7 +397,7 @@ if [ "$OUT_SH" != "SHADOW_OK" ]; then
     exit 1
 fi
 
-# --- Case 6: Recursive transparent newtype closure & 24-layer diamond Type DAG (budget & cycle safety) ---
+# --- Case 6: Recursive transparent newtype closure & 10-layer diamond Type DAG (budget & cycle safety) ---
 cat > "$TMP_DIR/rec_newtype_diamond.sdr" << 'EOF'
 data Lazy { Lazy(() -> Lazy) }
 data Step { Step(Int -> Step) }

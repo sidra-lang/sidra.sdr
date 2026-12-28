@@ -2824,6 +2824,30 @@ def _submit_d1_rc_w1_w3(
                 "= hasParamSeed || hasGrownOrInvalidatedSig || closedWorldChanged",
                 "rcEscapeUpdateNeedsWorklist",
             ),
+            (
+                "p5_cell_borrow_arg_reuses_generic_for_local",
+                "= if (targetIsDirectLocalCell) targetSuffixClean\n  else consumerNoExternalWrite && genericSuffixClean",
+                "= if (consumerNoExternalWrite && genericSuffixClean) true\n  else if (targetIsDirectLocalCell) targetSuffixClean\n  else false",
+                "rcCellBorrowArgSafe",
+            ),
+            (
+                "p5_cell_borrow_arg_skips_consumer_nonlocal",
+                "= if (targetIsDirectLocalCell) targetSuffixClean\n  else consumerNoExternalWrite && genericSuffixClean",
+                "= if (targetIsDirectLocalCell) targetSuffixClean\n  else genericSuffixClean",
+                "rcCellBorrowArgSafe",
+            ),
+            (
+                "p5_join_fixpoint_fallback_returned_not_unrestricted",
+                "  else (false, 3)",
+                "  else (false, 1)",
+                "rcJoinFixpointStep",
+            ),
+            (
+                "p5_join_fixpoint_ignores_budget",
+                "  else if (round < maxRounds) (true, 0)",
+                "  else if (round <= maxRounds) (true, 0)",
+                "rcJoinFixpointStep",
+            ),
         ]
 
         def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
