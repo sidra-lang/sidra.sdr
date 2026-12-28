@@ -2024,8 +2024,8 @@ def _submit_d1_tasks(
         (
             "decideTestCachePublish_publish_on_drift",
             repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
-            "else if (!postDriftFresh) CpdAbortDrift",
-            "else if (false && !postDriftFresh) CpdAbortDrift",
+            "= if (!postDriftFresh) CpdAbortDrift",
+            "= if (false && !postDriftFresh) CpdAbortDrift",
             ["--fn", "decideTestCachePublish"],
         ),
         (

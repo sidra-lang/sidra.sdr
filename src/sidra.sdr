@@ -62,7 +62,7 @@ use query_cache.{
     openQueryArtifactStore, withStoreReadScope, logCacheStats,
     pushLenStr, pushLenStrList, pushDepsPairs, serializePkgSpecForKey, computeDevCguKey,
     storeInferWithPkgCache, storeRunCheckCached,
-    storeTryLoadDevFastPlan, storeCommitDevFastHit, storePublishDevSnapshots,
+    storeTryLoadDevFastPlan, previewDevFastSdri, storeCommitDevFastHit, storePublishDevSnapshots,
     pushShaPathLine, verifyProjectDepsContent, verifyProjectDepsWithOutputs, verifyProjectDepsWithInMemOutput, verifyProjectDeps,
     verifyShaPathLines, verifyScriptDeps, ProjectDepsInputs, captureProjectDepsInputs, projectDepsContent, writeProjectDepsWithOutputs,
     buildCheckedProjectDepsContent, buildCheckedProjectDepsFromSdri,
@@ -4898,92 +4898,98 @@ def makeCompileCallbacksEx(
         };
         let publishCacheAfterLink = (sdriOpt: Option SdriSnapshot, natCacheable: Bool, natDepPaths: List String) -> {
             let capturedInputs = captureProjectDepsInputs();
-            match publishCacheBinOpt {
-                Some(cacheBin) -> {
-                    let (postDriftFresh, driftErr) = match runPrePublishDriftCheck() {
-                        Ok(()) -> (true, ""),
-                        Err(e) -> (false, e),
-                    };
-                    let binBytesOpt = if (postDriftFresh) match readFile(outBin) { Ok(b) -> Some(b), Err(_) -> None } else None;
-                    let binHash = match binBytesOpt { Some(b) -> fastHash128Hex(b), None -> "" };
-                    let wantDeps = allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false };
-                    let checkDepsCompleteness = () ->
-                        if (!wantDeps) true
-                        else match sdriOpt {
-                            Some(snap) -> match buildCheckedProjectDepsFromSdri(
-                                projKey, cacheBin, snap, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)], entryFile
-                            ) { Some(_) -> true, None -> false },
-                            None -> match buildCheckedProjectDepsContent(
-                                capturedInputs, projKey, cacheBin, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)], entryFile
-                            ) { Some(_) -> true, None -> false },
+            let wantsPublish = match publishCacheBinOpt { Some(_) -> true, None -> false };
+            let wantDeps = allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false };
+            // Stage macOS `.dSYM` in the run-exclusive directory BEFORE post-compile drift verification
+            // so any rejection leaves existing published cache binaries and `.dSYM` bundles untouched.
+            let stagedDsymOpt = match publishCacheBinOpt {
+                Some(cacheBin) if (debugInfo && hostOs() == "macos") ->
+                    match readFile(outBin) {
+                        Ok(binBytes0) -> {
+                            let stageBin = pathJoin(pathDirname(outBin), pathBasename(cacheBin));
+                            match writeExecAtomic(stageBin, binBytes0) {
+                                Ok(()) -> {
+                                    let _ = runHostProc("dsymutil", [stageBin], Nil);
+                                    let _ = removeFile(stageBin);
+                                    Some(stageBin + ".dSYM")
+                                },
+                                Err(_) -> None,
+                            }
+                        },
+                        Err(_) -> None,
+                    },
+                _ -> None,
+            };
+            let cleanupStage = () -> {
+                forEach(stagedDsymOpt, sd -> { let _ = removeDirAll(sd); () });
+                let _ = removeFile(outBin);
+                ()
+            };
+            let (postDriftFresh, driftErr) = match runPrePublishDriftCheck() {
+                Ok(()) -> (true, ""),
+                Err(e) -> (false, e),
+            };
+            let binBytesOpt = if (wantsPublish && postDriftFresh) match readFile(outBin) { Ok(b) -> Some(b), Err(_) -> None } else None;
+            let binHash = match binBytesOpt { Some(b) -> fastHash128Hex(b), None -> "" };
+            let buildDepsFor = (targetBin: String) ->
+                match sdriOpt {
+                    Some(snap) -> buildCheckedProjectDepsFromSdri(
+                        projKey, targetBin, snap, collectTcExtraDeps(tc, natDepPaths), [(targetBin, binHash)], entryFile
+                    ),
+                    None -> buildCheckedProjectDepsContent(
+                        capturedInputs, projKey, targetBin, collectTcExtraDeps(tc, natDepPaths), [(targetBin, binHash)], entryFile
+                    ),
+                };
+            let entryRecordedInDeps = match publishCacheBinOpt {
+                Some(cacheBin) ->
+                    postDriftFresh && strLen(binHash) > 0
+                    && (!wantDeps || match buildDepsFor(cacheBin) { Some(_) -> true, None -> false }),
+                None -> true,
+            };
+            match decideTestCachePublish(wantsPublish, postDriftFresh, entryRecordedInDeps) {
+                CpdPublish -> match (publishCacheBinOpt, binBytesOpt) {
+                    (Some(cacheBin), Some(binBytes)) -> {
+                        writeExecAtomic(cacheBin, binBytes)?;
+                        forEach(stagedDsymOpt, sd -> if (isDir(sd)) {
+                            let dstDsym = cacheBin + ".dSYM";
+                            let _ = removeDirAll(dstDsym);
+                            let _ = renameFile(sd, dstDsym);
+                            ()
+                        });
+                        if (wantDeps) {
+                            mkdirAll(projCacheDir)?;
+                            match buildDepsFor(cacheBin) {
+                                Some(body) -> writeFileAtomicQuiet(projDepsPath, body),
+                                None -> (),
+                            }
                         };
-                    let entryRecordedInDeps = postDriftFresh && strLen(binHash) > 0 && checkDepsCompleteness();
-                    match decideTestCachePublish(true, postDriftFresh, entryRecordedInDeps) {
-                        CpdPublish -> match binBytesOpt {
-                            Some(binBytes) -> {
-                                writeExecAtomic(cacheBin, binBytes)?;
-                                if (debugInfo && hostOs() == "macos") {
-                                    let _ = runHostProc("dsymutil", [cacheBin], Nil);
-                                    ()
-                                };
-                                if (wantDeps) {
-                                    mkdirAll(projCacheDir)?;
-                                    let finalDepsOpt = match sdriOpt {
-                                        Some(snap) -> buildCheckedProjectDepsFromSdri(
-                                            projKey, cacheBin, snap, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)], entryFile
-                                        ),
-                                        None -> buildCheckedProjectDepsContent(
-                                            capturedInputs, projKey, cacheBin, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)], entryFile
-                                        ),
-                                    };
-                                    match finalDepsOpt {
-                                        Some(body) -> writeFileAtomicQuiet(projDepsPath, body),
-                                        None -> {
-                                            let _ = removeFile(cacheBin);
-                                            let _ = removeFile(outBin);
-                                            Err("test entry file '" + entryFile + "' missing while publishing cache manifest")?
-                                        },
-                                    }
-                                };
-                                Ok(())
-                            },
-                            None -> Err("compiled test executable unreadable before cache publish: " + outBin),
-                        },
-                        CpdSkipDirectOnly -> Ok(()),
-                        CpdAbortDrift -> {
-                            let _ = removeFile(outBin);
-                            Err(driftErr)
-                        },
-                        CpdAbortMissingEntry -> {
-                            let _ = removeFile(outBin);
-                            Err("test entry file '" + entryFile + "' missing from dependency manifest; refusing to publish incomplete cache")
-                        },
-                    }
+                        Ok(())
+                    },
+                    _ -> {
+                        cleanupStage();
+                        Err("compiled test executable unreadable before cache publish: " + outBin)
+                    },
                 },
-                None -> {
-                    match decideTestCachePublish(false, true, true) {
-                        CpdSkipDirectOnly -> (),
-                        _ -> (),
+                CpdSkipDirectOnly -> {
+                    if (wantDeps) {
+                        let _ = mkdirAll(projCacheDir);
+                        match sdriOpt {
+                            Some(snap) -> writeProjectDepsFromSdri(projDepsPath, projKey, outBin, snap, collectTcExtraDeps(tc, natDepPaths)),
+                            None -> {
+                                let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, outBin, collectTcExtraDeps(tc, natDepPaths), Nil);
+                                ()
+                            },
+                        }
                     };
-                    match runPrePublishDriftCheck() {
-                        Err(e) -> {
-                            let _ = removeFile(outBin);
-                            Err(e)
-                        },
-                        Ok(()) -> {
-                            if (allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false }) {
-                                let _ = mkdirAll(projCacheDir);
-                                match sdriOpt {
-                                    Some(snap) -> writeProjectDepsFromSdri(projDepsPath, projKey, outBin, snap, collectTcExtraDeps(tc, natDepPaths)),
-                                    None -> {
-                                        let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, outBin, collectTcExtraDeps(tc, natDepPaths), Nil);
-                                        ()
-                                    },
-                                }
-                            };
-                            Ok(())
-                        },
-                    }
+                    Ok(())
+                },
+                CpdAbortDrift -> {
+                    cleanupStage();
+                    Err(driftErr)
+                },
+                CpdAbortMissingEntry -> {
+                    cleanupStage();
+                    Err("test entry file '" + entryFile + "' missing from dependency manifest; refusing to publish incomplete cache")
                 },
             }
         };
@@ -5076,26 +5082,19 @@ def makeCompileCallbacksEx(
                                     ) {
                                         Err(e) -> Some(Err(e)),
                                         Ok((natCacheable, natDepPaths)) -> {
-                                            match runPrePublishDriftCheck() {
-                                                Err(e) -> {
-                                                    let _ = removeFile(outBin);
-                                                    Some(Err(e))
-                                                },
+                                            let previewSdri = previewDevFastSdri(sdriSnap, hit);
+                                            match publishCacheAfterLink(Some(previewSdri), natCacheable, natDepPaths) {
+                                                Err(e) -> Some(Err(e)),
                                                 Ok(()) -> {
-                                                    let updatedSdri = storeCommitDevFastHit(
+                                                    let _ = storeCommitDevFastHit(
                                                         store, devKey, sdriSnap, hit, devSnap, targetBkt, newObjBase,
                                                         rcPartialProg, dirtyNames, dirtyLifted, rcUpdatedCoreOpt, updatedRcSummary, debugInfo
                                                     );
-                                                    match publishCacheAfterLink(Some(updatedSdri), natCacheable, natDepPaths) {
-                                                        Err(e) -> Some(Err(e)),
-                                                        Ok(()) -> {
-                                                            logCacheStats(() ->
-                                                                "[sidra-cache] dev_fast_hit=1 dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
-                                                                + " bucket=" + targetBkt.dbeName
-                                                            );
-                                                            Some(Ok(()))
-                                                        },
-                                                    }
+                                                    logCacheStats(() ->
+                                                        "[sidra-cache] dev_fast_hit=1 dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                                                        + " bucket=" + targetBkt.dbeName
+                                                    );
+                                                    Some(Ok(()))
                                                 },
                                             }
                                         },
