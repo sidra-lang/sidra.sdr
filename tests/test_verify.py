@@ -1972,6 +1972,48 @@ def _submit_d1_tasks(
             "else DurationSplit { dsSecs: elapsedMs / 1000, dsHundredths: (elapsedMs % 1000) / 11 }",
             ["--fn", "formatDurationSplit"],
         ),
+        (
+            "formatDurationSplit_plus_2p61",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else DurationSplit { dsSecs: elapsedMs / 1000, dsHundredths: (elapsedMs % 1000) / 10 }",
+            "else DurationSplit { dsSecs: elapsedMs / 1000 + 2305843009213693952, dsHundredths: (elapsedMs % 1000) / 10 }",
+            ["--fn", "formatDurationSplit"],
+        ),
+        (
+            "selectTestArtifactStrategy_share_on_nocache",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (noCache) TasDirectRunExclusive",
+            "else if (noCache) TasPublishCacheOnly",
+            ["--fn", "selectTestArtifactStrategy"],
+        ),
+        (
+            "checkPlanSourceDrift_ignore_sha",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "= if (!sourceShaMatch) PdsSourceChanged",
+            "= if (false && !sourceShaMatch) PdsSourceChanged",
+            ["--fn", "checkPlanSourceDrift"],
+        ),
+        (
+            "verifyCompileReceipt_ignore_plan_id",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (!planIdMatch) CrdRejectPlanMismatch",
+            "else if (false && !planIdMatch) CrdRejectPlanMismatch",
+            ["--fn", "verifyCompileReceipt"],
+        ),
+        (
+            "verifyCompileReceipt_ignore_digest",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (!binDigestMatch) CrdRejectDigestMismatch",
+            "else if (false && !binDigestMatch) CrdRejectDigestMismatch",
+            ["--fn", "verifyCompileReceipt"],
+        ),
+        (
+            "validateCaseIndexBinding_allow_oob",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "        else if (caseIdx < 0 || caseIdx >= fnCount) CicOutOfRange",
+            "        else if (caseIdx < 0) CicOutOfRange",
+            ["--fn", "validateCaseIndexBinding"],
+        ),
     ]
     for mname, mpath, old_s, new_s, mflags in w2a_mutants:
         futs.append(pool.submit(_d1_run_file_mutant, mname, mpath, old_s, new_s, mflags))

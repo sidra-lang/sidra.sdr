@@ -37,7 +37,7 @@ use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity, hostPro
 use host_path.{userHomeDir, sidraHomeDir as hpSidraHomeDir, absPath as hpAbsPath}
 use diag.{hexNibbleVal, diagLintKnown, diagParseLintLevel, diagValidLintsStr, diagApplyManifestLints, diagReset, diagRegisterFile}
 use ast.{
-    sortUniqueStrings, listContainsStr, addUniqueStr
+    sortUniqueStrings, listContainsStr, addUniqueStr, strListsExactEqual
 }
 use parser.parseFileModuleInFile
 use loader.{PkgSpec, discoverFileTestFnInfo}
@@ -48,9 +48,15 @@ use pkg.test_runner_kernel.{
     StandaloneRootAction, SraUseProjectRoots, SraUseFileDir, SraUseCwd,
     TimeoutCleanupPhase, TcpSendTerm, TcpPollGrace, TcpKillGroup, TcpReapLeader, TcpDone,
     DurationSplit,
+    TestArtifactStrategy, TasPublishCacheOnly, TasDirectRunExclusive, TasSnapshotOrBuildExclusive,
+    PlanDriftStatus, PdsFresh, PdsSourceChanged, PdsEntryModeChanged, PdsFnListChanged,
+    CompileReceiptDecision, CrdAccept, CrdRejectProcessFailed, CrdRejectMissingReceipt,
+    CrdRejectPlanMismatch, CrdRejectPathMismatch, CrdRejectMissingArtifact, CrdRejectDigestMismatch,
+    CaseIndexCheck, CicValid, CicMissingForFnMode, CicUnexpectedForMainMode, CicOutOfRange,
     resolveTestWorkers, computeChildCompileJobs, timeoutSecsToMs, asciiLowerByte,
     classifyTestFileEntry, classifyTestExecOutcome, stepTimeoutCleanup,
-    classifyTestTargetResolution, selectStandaloneSrcRootKind, formatDurationSplit
+    classifyTestTargetResolution, selectStandaloneSrcRootKind, formatDurationSplit,
+    selectTestArtifactStrategy, checkPlanSourceDrift, verifyCompileReceipt, validateCaseIndexBinding
 }
 
 pub def currentPid(): Int = hostGetPid()
@@ -166,8 +172,8 @@ pub def pkgLastRawLocalDepPaths(): List String = mvarRead(gPkgLastRawLocalPaths)
 
 pub data CompileCallbacks {
     cbCompileNativeExe: (String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String, Option String, Option String) -> Result Void String,
-    cbCompileTestFnFile: (String, List String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String, Option String) -> Result Void String,
-    cbIsNativeExeUpToDate: (String, List String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String, Option String) -> Bool,
+    cbCompileTestArtifact: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String, Option String) -> Result Void String,
+    cbSnapshotCachedTestBin: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String, Option String) -> Result Bool String,
     cbCompileNativeExeSource: (String, String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String) -> Result Void String,
     cbCheckSource: (String, String, PkgSpec, List PkgSpec) -> Result Void String,
     cbCompileTargetObj: (String, String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String) -> Result Void String,
@@ -3646,6 +3652,14 @@ def resolveOneTestTarget(
         }
     }
 
+data TestFileInspect {
+    tfiOrig: String,
+    tfiReal: String,
+    tfiSourceSha: String,
+    tfiEntryMode: TestFileEntryMode,
+    tfiAllTestFns: List String,
+}
+
 data TestRunCase {
     trcIdx: Int,
     trcFileIdx: Int,
@@ -3653,64 +3667,83 @@ data TestRunCase {
     trcFileOrig: String,
     trcFileReal: String,
     trcFilterRel: String,
+    trcSourceSha: String,
+    trcEntryMode: TestFileEntryMode,
+    trcAllTestFns: List String,
     trcFnOpt: Option String,
     trcLabel: String,
 }
 
-def discoverIntraFileTests(entry: TestTargetEntry): Option (List String) =
-    if (!entry.tteExists) None
-    else match readFile(entry.tteOrig) {
-        Err(_) -> None,
-        Ok(src) ->
-            if (!strContains(src, "test_")) None
-            else {
+def inspectTestSourceFile(path: String): Result (String, TestFileEntryMode, List String) String =
+    match readFile(path) {
+        Err(e) -> Err(e),
+        Ok(src) -> {
+            let srcSha = sha256Hex(src);
+            if (!strContains(src, "test_")) {
+                Ok((srcSha, TfeNativeMain, Nil))
+            } else {
                 diagReset();
-                let fid = diagRegisterFile(entry.tteOrig, src);
-                let res = match parseFileModuleInFile(src, Nil, fid) {
+                let fid = diagRegisterFile(path, src);
+                let (mode, fnNames) = match parseFileModuleInFile(src, Nil, fid) {
                     Ok(fm) -> {
-                        let (hasMain, fnNames) = discoverFileTestFnInfo(fm.items);
-                        match classifyTestFileEntry(hasMain, listLen(fnNames)) {
-                            TfeIntraFileFns -> Some(fnNames),
-                            TfeNativeMain -> None,
-                            TfeMissingEntry -> None,
+                        let (hasMain, fns) = discoverFileTestFnInfo(fm.items);
+                        let m = classifyTestFileEntry(hasMain, listLen(fns));
+                        match m {
+                            TfeIntraFileFns -> (m, fns),
+                            TfeNativeMain -> (m, Nil),
+                            TfeMissingEntry -> (m, Nil),
                         }
                     },
-                    Err(_) -> None,
+                    Err(_) -> (TfeNativeMain, Nil),
                 };
                 diagReset();
-                res
-            },
+                Ok((srcSha, mode, fnNames))
+            }
+        },
     }
 
-def expandEntryToRunCases(entry: TestTargetEntry): List TestRunCase =
-    match discoverIntraFileTests(entry) {
-        Some(fnNames) -> listMap(fnNames, fnNm -> TestRunCase {
+def expandEntryToRunCases(entry: TestTargetEntry): List TestRunCase = {
+    let (srcSha, mode, allFns) =
+        if (!entry.tteExists) ("", TfeMissingEntry, Nil)
+        else match inspectTestSourceFile(entry.tteOrig) {
+            Ok(info) -> info,
+            Err(_) -> ("", TfeMissingEntry, Nil),
+        };
+    match mode {
+        TfeIntraFileFns -> listMap(allFns, fnNm -> TestRunCase {
             trcIdx: 0,
             trcFileIdx: 0,
             trcLocalCaseIdx: 0,
             trcFileOrig: entry.tteOrig,
             trcFileReal: entry.tteRealAbs,
             trcFilterRel: entry.tteFilterRel,
+            trcSourceSha: srcSha,
+            trcEntryMode: TfeIntraFileFns,
+            trcAllTestFns: allFns,
             trcFnOpt: Some(fnNm),
             trcLabel: entry.tteFilterRel + "::" + fnNm,
         }),
-        None -> [TestRunCase {
+        _ -> [TestRunCase {
             trcIdx: 0,
             trcFileIdx: 0,
             trcLocalCaseIdx: 0,
             trcFileOrig: entry.tteOrig,
             trcFileReal: entry.tteRealAbs,
             trcFilterRel: entry.tteFilterRel,
+            trcSourceSha: srcSha,
+            trcEntryMode: mode,
+            trcAllTestFns: Nil,
             trcFnOpt: None,
             trcLabel: entry.tteFilterRel,
         }],
     }
+}
 
 def selectTestCases(
     projDir: String,
     allTestFiles: List String,
     cli: TestCliOpts
-): Result (List (String, String), List TestRunCase) String = {
+): Result (List TestFileInspect, List TestRunCase) String = {
     let projReal = cleanRealAbs(absPath(projDir));
     let cwdReal = cleanRealAbs(absPath("."));
     let nextIdx = cell 0;
@@ -3774,7 +3807,7 @@ def selectTestCases(
     // Assign deterministic global case indices, deduplicated file indices, and per-file local indices.
     let fileIdxByReal: Map String Int = mapNew();
     let localCountByFile: Map String Int = mapNew();
-    let filesRev: Cell (List (String, String)) = cell Nil;
+    let filesRev: Cell (List TestFileInspect) = cell Nil;
     let nextFileIdx = cell 0;
     let nextCaseIdx = cell 0;
     let indexedCases = listMap(filtered, (c: TestRunCase) -> {
@@ -3784,7 +3817,13 @@ def selectTestCases(
                 let fi = @nextFileIdx;
                 nextFileIdx <- fi + 1;
                 mapInsert(fileIdxByReal, c.trcFileReal, fi);
-                filesRev <- Cons((c.trcFileOrig, c.trcFileReal), @filesRev);
+                filesRev <- Cons(TestFileInspect {
+                    tfiOrig: c.trcFileOrig,
+                    tfiReal: c.trcFileReal,
+                    tfiSourceSha: c.trcSourceSha,
+                    tfiEntryMode: c.trcEntryMode,
+                    tfiAllTestFns: c.trcAllTestFns,
+                }, @filesRev);
                 fi
             },
         };
@@ -3801,22 +3840,63 @@ def selectTestCases(
     Ok((listRev(@filesRev), indexedCases))
 }
 
-def stableTestBinPath(buildDir: String, tfOrig: String, tfReal: String): String = {
-    let h = strSlice(sha256Hex(tfReal), 0, 12);
-    pathJoin(buildDir, "test_" + h + "_" + pathStem(tfOrig) + pkgExeExt())
+def stableConfigTestCacheBinPath(
+    buildDir: String,
+    tfOrig: String,
+    tfReal: String,
+    testFns: List String,
+    buildConfigSig: String
+): String = match testFns {
+    Nil -> {
+        let h = strSlice(sha256Hex("main\n" + tfReal + "\n" + buildConfigSig), 0, 12);
+        pathJoin(buildDir, "test_" + h + "_" + pathStem(tfOrig) + pkgExeExt())
+    },
+    fns -> {
+        let h = strSlice(sha256Hex("fns\n" + tfReal + "\n" + strJoin(fns, "\n") + "\n--\n" + buildConfigSig), 0, 12);
+        pathJoin(buildDir, "testfn_" + h + "_" + pathStem(tfOrig) + pkgExeExt())
+    },
 }
 
-def stableTestFnBinPath(buildDir: String, tfOrig: String, tfReal: String, testFns: List String): String = {
-    let h = strSlice(sha256Hex(tfReal + "\n" + strJoin(testFns, "\n")), 0, 12);
-    pathJoin(buildDir, "testfn_" + h + "_" + pathStem(tfOrig) + pkgExeExt())
+def runExclusiveTestBinPath(runDir: String, fileIdx: Int, tfOrig: String): String =
+    pathJoin(runDir, "test_" + intToStr(fileIdx) + "_" + pathStem(tfOrig) + pkgExeExt())
+
+def entryModeToStr(m: TestFileEntryMode): String = match m {
+    TfeNativeMain -> "main",
+    TfeIntraFileFns -> "fns",
+    TfeMissingEntry -> "missing",
 }
+
+def parseEntryModeStr(s: String): Option TestFileEntryMode =
+    if (s == "main") Some(TfeNativeMain)
+    else if (s == "fns") Some(TfeIntraFileFns)
+    else if (s == "missing") Some(TfeMissingEntry)
+    else None
+
+def artifactStrategyToStr(s: TestArtifactStrategy): String = match s {
+    TasPublishCacheOnly -> "publish_cache_only",
+    TasDirectRunExclusive -> "direct_run_exclusive",
+    TasSnapshotOrBuildExclusive -> "snapshot_or_build_exclusive",
+}
+
+def parseArtifactStrategyStr(s: String): Option TestArtifactStrategy =
+    if (s == "publish_cache_only") Some(TasPublishCacheOnly)
+    else if (s == "direct_run_exclusive") Some(TasDirectRunExclusive)
+    else if (s == "snapshot_or_build_exclusive") Some(TasSnapshotOrBuildExclusive)
+    else None
 
 data TestFilePlan {
     tfpFileIdx: Int,
+    tfpPlanId: String,
     tfpOrig: String,
     tfpReal: String,
+    tfpSourceSha: String,
+    tfpEntryMode: TestFileEntryMode,
+    tfpAllTestFns: List String,
     tfpTestFns: List String,
-    tfpOutBin: String,
+    tfpRunBin: String,
+    tfpCacheBin: String,
+    tfpPlanPath: String,
+    tfpReceiptPath: String,
     tfpRootSpec: PkgSpec,
 }
 
@@ -3847,31 +3927,241 @@ def rootSpecForTestFile(
     }
 }
 
-def compileOneTestFilePlanInProcess(
+def verifyPlanSourceFresh(
+    entryOrig: String,
+    expectedSha: String,
+    expectedMode: TestFileEntryMode,
+    expectedAllFns: List String
+): Result Void String =
+    if (strLen(expectedSha) == 0) Ok(())
+    else match inspectTestSourceFile(entryOrig) {
+        Err(e) -> Err("test file '" + entryOrig + "' became unreadable during compilation: " + e),
+        Ok((actualSha, actualMode, actualAllFns)) ->
+            match checkPlanSourceDrift(
+                actualSha == expectedSha,
+                actualMode == expectedMode,
+                strListsExactEqual(actualAllFns, expectedAllFns)
+            ) {
+                PdsFresh -> Ok(()),
+                PdsSourceChanged -> Err("test file '" + entryOrig + "' changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsEntryModeChanged -> Err("test file '" + entryOrig + "' entrypoint mode changed during 'sidra test' compilation; re-run 'sidra test'"),
+                PdsFnListChanged -> Err("test file '" + entryOrig + "' test function list changed during 'sidra test' compilation; re-run 'sidra test'"),
+            },
+    }
+
+def expectedTargetBinForStrategy(plan: TestFilePlan, strategy: TestArtifactStrategy): String = match strategy {
+    TasPublishCacheOnly -> plan.tfpCacheBin,
+    TasDirectRunExclusive -> plan.tfpRunBin,
+    TasSnapshotOrBuildExclusive -> plan.tfpRunBin,
+}
+
+def writeCompilePlanReceipt(planId: String, receiptPath: String, targetBin: String): Result Void String = {
+    let binBytes = readFile(targetBin)?;
+    let binSha = sha256Hex(binBytes);
+    let body = "plan_id=" + planId + "\ntarget_bin=" + targetBin + "\nbin_sha=" + binSha + "\n";
+    writeFileAtomic(receiptPath, body)
+}
+
+def parseKeyValueMap(raw: String): Map String String = {
+    let m: Map String String = mapNew();
+    forEach(strSplitChar(raw, '\n'), line -> {
+        let trimmed = if (strEndsWith(line, "\r")) strSlice(line, 0, strLen(line) - 1) else line;
+        match strIndexOfByte(trimmed, 61, 0) {
+            Some(eqIdx) if (eqIdx > 0) ->
+                mapInsert(m, strSlice(trimmed, 0, eqIdx), strSlice(trimmed, eqIdx + 1, strLen(trimmed))),
+            _ -> (),
+        }
+    });
+    m
+}
+
+def checkCompilePlanReceipt(
     plan: TestFilePlan,
+    childExitOk: Bool,
+    expectedTargetBin: String,
+    fallbackErrMsg: String
+): Result Void String = {
+    let (receiptPresent, rPlanId, rTargetBin, rBinSha) =
+        if (!childExitOk || !fileExists(plan.tfpReceiptPath)) (false, "", "", "")
+        else match readFile(plan.tfpReceiptPath) {
+            Err(_) -> (false, "", "", ""),
+            Ok(raw) -> {
+                let kv = parseKeyValueMap(raw);
+                (
+                    true,
+                    match mapGet(kv, "plan_id") { Some(v) -> v, None -> "" },
+                    match mapGet(kv, "target_bin") { Some(v) -> v, None -> "" },
+                    match mapGet(kv, "bin_sha") { Some(v) -> v, None -> "" },
+                )
+            },
+        };
+    let planIdMatch = receiptPresent && rPlanId == plan.tfpPlanId;
+    let targetPathMatch = receiptPresent && rTargetBin == expectedTargetBin;
+    let targetExists = targetPathMatch && fileExists(expectedTargetBin);
+    let digestMatch =
+        if (!targetExists || strLen(rBinSha) != 64) false
+        else match readFile(expectedTargetBin) {
+            Ok(bytes) -> sha256Hex(bytes) == rBinSha,
+            Err(_) -> false,
+        };
+    match verifyCompileReceipt(childExitOk, receiptPresent, planIdMatch, targetPathMatch, targetExists, digestMatch) {
+        CrdAccept -> Ok(()),
+        CrdRejectProcessFailed -> Err(if (strLen(fallbackErrMsg) > 0) fallbackErrMsg else "failed to compile test target: " + plan.tfpOrig),
+        CrdRejectMissingReceipt -> Err("missing compile receipt for test target: " + plan.tfpOrig),
+        CrdRejectPlanMismatch -> Err("compile receipt plan ID mismatch for test target: " + plan.tfpOrig),
+        CrdRejectPathMismatch -> Err("compile receipt output path mismatch for test target: " + plan.tfpOrig),
+        CrdRejectMissingArtifact -> Err("compiled test executable missing after build: " + expectedTargetBin),
+        CrdRejectDigestMismatch -> Err("compiled test executable digest mismatch for: " + plan.tfpOrig),
+    }
+}
+
+def executeOneTestFilePlanInProcess(
+    plan: TestFilePlan,
+    strategy: TestArtifactStrategy,
     allExtSpecs: List PkgSpec,
     testTc: TargetCfg,
     rtOverrideOpt: Option String,
     cacheDirOpt: Option String,
     cbs: CompileCallbacks
-): Result Void String = match plan.tfpTestFns {
-    Nil -> cbs.cbCompileNativeExe(
-        plan.tfpOrig, plan.tfpRootSpec, allExtSpecs, testTc, Some(plan.tfpOutBin), None, rtOverrideOpt, cacheDirOpt
-    ),
-    fns -> cbs.cbCompileTestFnFile(
-        plan.tfpOrig, fns, plan.tfpRootSpec, allExtSpecs, testTc, Some(plan.tfpOutBin), rtOverrideOpt, cacheDirOpt
-    ),
+): Result Void String = {
+    verifyPlanSourceFresh(plan.tfpOrig, plan.tfpSourceSha, plan.tfpEntryMode, plan.tfpAllTestFns)?;
+    let publishCacheBinOpt = match strategy {
+        TasPublishCacheOnly -> Some(plan.tfpCacheBin),
+        TasDirectRunExclusive -> None,
+        TasSnapshotOrBuildExclusive -> Some(plan.tfpCacheBin),
+    };
+    cbs.cbCompileTestArtifact(
+        plan.tfpOrig, plan.tfpTestFns, plan.tfpRootSpec, allExtSpecs, testTc,
+        plan.tfpRunBin, publishCacheBinOpt, rtOverrideOpt, cacheDirOpt
+    )?;
+    match verifyPlanSourceFresh(plan.tfpOrig, plan.tfpSourceSha, plan.tfpEntryMode, plan.tfpAllTestFns) {
+        Err(e) -> {
+            let _ = removeFile(plan.tfpRunBin);
+            Err(e)
+        },
+        Ok(()) -> {
+            let targetBin = expectedTargetBinForStrategy(plan, strategy);
+            writeCompilePlanReceipt(plan.tfpPlanId, plan.tfpReceiptPath, targetBin)
+        },
+    }
+}
+
+def writeCompilePlanFile(
+    plan: TestFilePlan,
+    strategy: TestArtifactStrategy,
+    hasProject: Bool,
+    projDir: String,
+    origCwd: String
+): Result Void String = {
+    let b = bytesNew();
+    bytesPushStr(b, "plan_id=" + plan.tfpPlanId + "\n");
+    bytesPushStr(b, "strategy=" + artifactStrategyToStr(strategy) + "\n");
+    bytesPushStr(b, "has_project=" + (if (hasProject) "1" else "0") + "\n");
+    bytesPushStr(b, "proj_dir=" + projDir + "\n");
+    bytesPushStr(b, "orig_cwd=" + origCwd + "\n");
+    bytesPushStr(b, "entry_orig=" + plan.tfpOrig + "\n");
+    bytesPushStr(b, "entry_real=" + plan.tfpReal + "\n");
+    bytesPushStr(b, "source_sha=" + plan.tfpSourceSha + "\n");
+    bytesPushStr(b, "entry_mode=" + entryModeToStr(plan.tfpEntryMode) + "\n");
+    bytesPushStr(b, "run_bin=" + plan.tfpRunBin + "\n");
+    bytesPushStr(b, "cache_bin=" + plan.tfpCacheBin + "\n");
+    bytesPushStr(b, "receipt_path=" + plan.tfpReceiptPath + "\n");
+    forEach(plan.tfpAllTestFns, fnNm -> bytesPushStr(b, "all_fn=" + fnNm + "\n"));
+    forEach(plan.tfpTestFns, fnNm -> bytesPushStr(b, "sel_fn=" + fnNm + "\n"));
+    writeFileAtomic(plan.tfpPlanPath, bytesToString(b))
+}
+
+def runInternalCompilePlanFile(
+    planPath: String,
+    rtOverrideOpt: Option String,
+    cbs: CompileCallbacks
+): Result Void String = {
+    let raw = readFile(planPath)?;
+    let kv: Map String String = mapNew();
+    let allFnsRev: Cell (List String) = cell Nil;
+    let selFnsRev: Cell (List String) = cell Nil;
+    forEach(strSplitChar(raw, '\n'), line -> {
+        let trimmed = if (strEndsWith(line, "\r")) strSlice(line, 0, strLen(line) - 1) else line;
+        match strIndexOfByte(trimmed, 61, 0) {
+            Some(eqIdx) if (eqIdx > 0) -> {
+                let k = strSlice(trimmed, 0, eqIdx);
+                let v = strSlice(trimmed, eqIdx + 1, strLen(trimmed));
+                if (k == "all_fn") allFnsRev <- Cons(v, @allFnsRev)
+                else if (k == "sel_fn") selFnsRev <- Cons(v, @selFnsRev)
+                else mapInsert(kv, k, v)
+            },
+            _ -> (),
+        }
+    });
+    let reqField = (k: String) -> match mapGet(kv, k) {
+        Some(v) -> Ok(v),
+        None -> Err("internal compile plan missing field '" + k + "'"),
+    };
+    let planId = reqField("plan_id")?;
+    let strategyStr = reqField("strategy")?;
+    let strategy = match parseArtifactStrategyStr(strategyStr) {
+        Some(s) -> Ok(s),
+        None -> Err("internal compile plan has invalid strategy '" + strategyStr + "'"),
+    }?;
+    let hasProject = reqField("has_project")? == "1";
+    let projDir = reqField("proj_dir")?;
+    let origCwd = reqField("orig_cwd")?;
+    let entryOrig = reqField("entry_orig")?;
+    let entryReal = reqField("entry_real")?;
+    let sourceSha = reqField("source_sha")?;
+    let entryModeStr = reqField("entry_mode")?;
+    let entryMode = match parseEntryModeStr(entryModeStr) {
+        Some(m) -> Ok(m),
+        None -> Err("internal compile plan has invalid entry_mode '" + entryModeStr + "'"),
+    }?;
+    let runBin = reqField("run_bin")?;
+    let cacheBin = reqField("cache_bin")?;
+    let receiptPath = reqField("receipt_path")?;
+    let (projRootSpec, allExtSpecs, testTc) =
+        if (hasProject) {
+            let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+            diagApplyManifestLints(rootMf.mfLints)?;
+            let testsDir = pathJoin(projDir, "tests");
+            let extraRoot = if (isDir(testsDir)) Some(testsDir) else None;
+            buildSelfHarnessEnv(projDir, rootMf, rootSpec0, resolvedPkgs, extraRoot)
+        } else {
+            let emptyRoot = PkgSpec {
+                entryLibraryId: "",
+                pkgId: "",
+                pkgName: "",
+                srcRoots: Nil,
+                deps: Nil,
+            };
+            (emptyRoot, Nil, emptyTargetCfg())
+        };
+    let plan = TestFilePlan {
+        tfpFileIdx: 0,
+        tfpPlanId: planId,
+        tfpOrig: entryOrig,
+        tfpReal: entryReal,
+        tfpSourceSha: sourceSha,
+        tfpEntryMode: entryMode,
+        tfpAllTestFns: listRev(@allFnsRev),
+        tfpTestFns: listRev(@selFnsRev),
+        tfpRunBin: runBin,
+        tfpCacheBin: cacheBin,
+        tfpPlanPath: planPath,
+        tfpReceiptPath: receiptPath,
+        tfpRootSpec: rootSpecForTestFile(hasProject, projRootSpec, origCwd, entryReal),
+    };
+    executeOneTestFilePlanInProcess(plan, strategy, allExtSpecs, testTc, rtOverrideOpt, None, cbs)
 }
 
 data ParCompileReq {
     pcrFileIdx: Int,
-    pcrTargetArg: String,
-    pcrFilterOpt: Option String,
+    pcrPlanPath: String,
+    pcrEntryOrig: String,
 }
 
 data ParCompileRes {
     pcresFileIdx: Int,
     pcresOk: Bool,
+    pcresStdout: String,
     pcresStderr: String,
     pcresErrMsg: String,
 }
@@ -3883,30 +4173,36 @@ def compileOneTestFilePlanSubproc(
     childJobs: Int,
     req: ParCompileReq
 ): ParCompileRes = {
-    let filterArgs = match req.pcrFilterOpt {
-        Some(pat) -> ["--filter", pat],
-        None -> Nil,
-    };
-    let args = listAppend(
-        Cons("test", Cons("--no-run", listAppend(buildForwardFlags, filterArgs))),
-        ["--", req.pcrTargetArg]
-    );
+    let args = Cons("test", Cons("--no-run", buildForwardFlags));
     let c0 = command(selfExe, args);
     let c1 = cmdStdio(cmdEnv(cmdCwd(c0, origCwd), [
         ("SIDRA_TEST_INTERNAL_SINGLE_BUILD", "1"),
+        ("SIDRA_TEST_INTERNAL_PLAN_FILE", req.pcrPlanPath),
         ("SIDRA_JOBS", intToStr(childJobs)),
     ]), Null, Piped, Piped);
     match procRun(c1) {
-        Err(e) -> ParCompileRes { pcresFileIdx: req.pcrFileIdx, pcresOk: false, pcresStderr: "", pcresErrMsg: e },
+        Err(e) -> ParCompileRes { pcresFileIdx: req.pcrFileIdx, pcresOk: false, pcresStdout: "", pcresStderr: "", pcresErrMsg: e },
         Ok(out) -> match out.status {
-            Exited(0) -> ParCompileRes { pcresFileIdx: req.pcrFileIdx, pcresOk: true, pcresStderr: out.stderr, pcresErrMsg: "" },
+            Exited(0) -> ParCompileRes {
+                pcresFileIdx: req.pcrFileIdx,
+                pcresOk: true,
+                pcresStdout: out.stdout,
+                pcresStderr: out.stderr,
+                pcresErrMsg: "",
+            },
             _ -> {
                 let rawErr = strTrim(if (strLen(out.stderr) > 0) out.stderr else out.stdout);
                 let msg =
                     if (strStartsWith(rawErr, "error: ")) strSlice(rawErr, 7, strLen(rawErr))
                     else if (strLen(rawErr) > 0) rawErr
-                    else "failed to compile test target: " + req.pcrTargetArg;
-                ParCompileRes { pcresFileIdx: req.pcrFileIdx, pcresOk: false, pcresStderr: out.stderr, pcresErrMsg: msg }
+                    else "failed to compile test target: " + req.pcrEntryOrig;
+                ParCompileRes {
+                    pcresFileIdx: req.pcrFileIdx,
+                    pcresOk: false,
+                    pcresStdout: out.stdout,
+                    pcresStderr: out.stderr,
+                    pcresErrMsg: msg,
+                }
             },
         },
     }
@@ -3914,6 +4210,9 @@ def compileOneTestFilePlanSubproc(
 
 def compileAllTestFilePlans(
     plans: List TestFilePlan,
+    strategy: TestArtifactStrategy,
+    hasProject: Bool,
+    projDir: String,
     cli: TestCliOpts,
     origCwd: String,
     buildForwardFlags: List String,
@@ -3924,14 +4223,28 @@ def compileAllTestFilePlans(
     workers: Int,
     cbs: CompileCallbacks
 ): Result Void String = {
-    let isInternal = match getEnv("SIDRA_TEST_INTERNAL_SINGLE_BUILD") { Some("1") -> true, _ -> false };
     let staleRev: Cell (List TestFilePlan) = cell Nil;
-    forEach(plans, (p: TestFilePlan) -> {
-        let upToDate = cbs.cbIsNativeExeUpToDate(
-            p.tfpOrig, p.tfpTestFns, p.tfpRootSpec, allExtSpecs, testTc, Some(p.tfpOutBin), rtOverrideOpt, cacheDirOpt
-        );
-        if (!upToDate) staleRev <- Cons(p, @staleRev)
-    });
+    for p in plans {
+        verifyPlanSourceFresh(p.tfpOrig, p.tfpSourceSha, p.tfpEntryMode, p.tfpAllTestFns)?;
+        let hit = match strategy {
+            TasDirectRunExclusive -> false,
+            TasPublishCacheOnly -> cbs.cbSnapshotCachedTestBin(
+                p.tfpOrig, p.tfpTestFns, p.tfpRootSpec, allExtSpecs, testTc,
+                p.tfpCacheBin, None, rtOverrideOpt, cacheDirOpt
+            )?,
+            TasSnapshotOrBuildExclusive -> cbs.cbSnapshotCachedTestBin(
+                p.tfpOrig, p.tfpTestFns, p.tfpRootSpec, allExtSpecs, testTc,
+                p.tfpCacheBin, Some(p.tfpRunBin), rtOverrideOpt, cacheDirOpt
+            )?,
+        };
+        if (hit) {
+            let targetBin = expectedTargetBinForStrategy(p, strategy);
+            writeCompilePlanReceipt(p.tfpPlanId, p.tfpReceiptPath, targetBin)?;
+            checkCompilePlanReceipt(p, true, targetBin, "")?
+        } else {
+            staleRev <- Cons(p, @staleRev)
+        }
+    };
     let stalePlans = listRev(@staleRev);
     match stalePlans {
         Nil -> Ok(()),
@@ -3939,24 +4252,29 @@ def compileAllTestFilePlans(
             // Always compile the first stale file in-process first: this warms shared `$builtin`,
             // project library, external `[deps]` `.sdrbuild`, shared CGU `.o`, and native C `.o`
             // caches ONCE before fanning out any remaining stale test files in parallel.
-            compileOneTestFilePlanInProcess(firstPlan, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
+            executeOneTestFilePlanInProcess(firstPlan, strategy, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
+            checkCompilePlanReceipt(firstPlan, true, expectedTargetBinForStrategy(firstPlan, strategy), "")?;
             match restPlans {
                 Nil -> Ok(()),
                 _ -> {
-                    let canParCompile = !isInternal && workers > 1 && match exePath() { Some(_) -> true, None -> false };
+                    let canParCompile = workers > 1 && match exePath() { Some(_) -> true, None -> false };
                     if (!canParCompile) {
                         for p in restPlans {
-                            compileOneTestFilePlanInProcess(p, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?
+                            executeOneTestFilePlanInProcess(p, strategy, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, cbs)?;
+                            checkCompilePlanReceipt(p, true, expectedTargetBinForStrategy(p, strategy), "")?
                         };
                         Ok(())
                     } else {
                         let selfExe = match exePath() { Some(e) -> e, None -> "" };
                         let compileWorkers = resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), listLen(restPlans), 16);
                         let childJobs = computeChildCompileJobs(compileWorkers, numCpu());
+                        for p in restPlans {
+                            writeCompilePlanFile(p, strategy, hasProject, projDir, origCwd)?
+                        };
                         let reqs = listMap(restPlans, (p: TestFilePlan) -> ParCompileReq {
                             pcrFileIdx: p.tfpFileIdx,
-                            pcrTargetArg: if (fileExists(p.tfpOrig)) p.tfpReal else absPath(p.tfpOrig),
-                            pcrFilterOpt: match p.tfpTestFns { Nil -> None, _ -> cli.tcoFilter },
+                            pcrPlanPath: p.tfpPlanPath,
+                            pcrEntryOrig: p.tfpOrig,
                         });
                         let resByIdx: Map String ParCompileRes = mapNew();
                         parMapItems(
@@ -3965,17 +4283,19 @@ def compileAllTestFilePlans(
                             (req: ParCompileReq) -> compileOneTestFilePlanSubproc(selfExe, origCwd, buildForwardFlags, childJobs, req),
                             (r: ParCompileRes) -> { mapInsert(resByIdx, intToStr(r.pcresFileIdx), r); () }
                         );
-                        let showStats = match getEnv("SIDRA_CACHE_STATS") { Some("1") -> true, _ -> false };
                         let firstErr: Cell (Option String) = cell None;
                         forEach(restPlans, (p: TestFilePlan) -> match mapGet(resByIdx, intToStr(p.tfpFileIdx)) {
                             Some(r) -> {
-                                if (r.pcresOk) {
-                                    if (showStats && strLen(r.pcresStderr) > 0) ioEprint(r.pcresStderr)
-                                } else {
-                                    match @firstErr {
-                                        None -> firstErr <- Some(r.pcresErrMsg),
+                                let targetBin = expectedTargetBinForStrategy(p, strategy);
+                                match checkCompilePlanReceipt(p, r.pcresOk, targetBin, r.pcresErrMsg) {
+                                    Ok(()) -> {
+                                        if (strLen(r.pcresStdout) > 0) ioPrint(r.pcresStdout);
+                                        if (strLen(r.pcresStderr) > 0) ioEprint(r.pcresStderr)
+                                    },
+                                    Err(emsg) -> match @firstErr {
+                                        None -> firstErr <- Some(emsg),
                                         Some(_) -> (),
-                                    }
+                                    },
                                 }
                             },
                             None -> match @firstErr {
@@ -3994,119 +4314,175 @@ def compileAllTestFilePlans(
     }
 }
 
+def createExclusiveTestRunDir(buildDir: String, pidStr: String): Result (String, String) String = {
+    let attempt = cell 0;
+    let chosen: Cell (Option (String, String)) = cell None;
+    let lastErr = cell "";
+    while (@attempt < 16 && match @chosen { None -> true, Some(_) -> false }) {
+        let a = @attempt;
+        attempt <- a + 1;
+        let nonce = strSlice(sha256Hex(pidStr + "|" + intToStr(monotonicMs()) + "|" + intToStr(a)), 0, 12);
+        let dirPath = pathJoin(buildDir, ".run_" + pidStr + "_" + nonce);
+        if (!fileExists(dirPath) && !isDir(dirPath)) {
+            match mkdirAll(dirPath) {
+                Ok(()) -> chosen <- Some((dirPath, nonce)),
+                Err(e) -> lastErr <- e,
+            }
+        }
+    };
+    match @chosen {
+        Some(pair) -> Ok(pair),
+        None -> Err(if (strLen(@lastErr) > 0) @lastErr else "failed to create exclusive test run directory under: " + buildDir),
+    }
+}
+
 pub def cmdTest(
     subArgs: List String,
     rtOverrideOpt: Option String,
     buildForwardFlags: List String,
+    buildConfigSig: String,
+    noCache: Bool,
     cbs: CompileCallbacks
-): Result Void String = {
-    let cli = parseTestSubArgs(subArgs)?;
-    let origCwd = cleanRealAbs(absPath("."));
-    let (hasProject, projDir, buildDir, allTestFiles, projRootSpec, allExtSpecs, testTc) = match findProjectRoot(".") {
-        Some(pd) -> {
-            let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(pd, false, None, true)?;
-            diagApplyManifestLints(rootMf.mfLints)?;
-            let discovered = match cli.tcoTargets {
-                Nil -> discoverTestFiles(pd, rootMf)?,
-                _ -> match discoverTestFiles(pd, rootMf) { Ok(fs) -> fs, Err(_) -> Nil },
+): Result Void String =
+    match getEnv("SIDRA_TEST_INTERNAL_PLAN_FILE") {
+        Some(planPath) if (strLen(planPath) > 0) -> runInternalCompilePlanFile(planPath, rtOverrideOpt, cbs),
+        _ -> {
+            let cli = parseTestSubArgs(subArgs)?;
+            let origCwd = cleanRealAbs(absPath("."));
+            let (hasProject, projDir, buildDir, allTestFiles, projRootSpec, allExtSpecs, testTc) = match findProjectRoot(".") {
+                Some(pd) -> {
+                    let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(pd, false, None, true)?;
+                    diagApplyManifestLints(rootMf.mfLints)?;
+                    let discovered = match cli.tcoTargets {
+                        Nil -> discoverTestFiles(pd, rootMf)?,
+                        _ -> match discoverTestFiles(pd, rootMf) { Ok(fs) -> fs, Err(_) -> Nil },
+                    };
+                    // Expose the project itself as an importable package `<rootMf.mfName>` to its own `tests/*.sdr`,
+                    // AND allow `tests/` helper modules to be imported directly!
+                    let testsDir = pathJoin(pd, "tests");
+                    let extraRoot = if (isDir(testsDir)) Some(testsDir) else None;
+                    let (tRootSpec, tExtSpecs, tTc) = buildSelfHarnessEnv(pd, rootMf, rootSpec0, resolvedPkgs, extraRoot);
+                    (true, pd, pathJoin(pd, "build/tests"), discovered, tRootSpec, tExtSpecs, tTc)
+                },
+                None -> match cli.tcoTargets {
+                    Nil -> fail("no sidra.toml found in current or parent directories")?,
+                    _ -> {
+                        let tmpBuild = pathJoin(sidraHomeDir(), "tmp/sidra_standalone_tests");
+                        let emptyRoot = PkgSpec {
+                            entryLibraryId: "",
+                            pkgId: "",
+                            pkgName: "",
+                            srcRoots: Nil,
+                            deps: Nil,
+                        };
+                        (false, origCwd, tmpBuild, Nil, emptyRoot, Nil, emptyTargetCfg())
+                    },
+                },
             };
-            // Expose the project itself as an importable package `<rootMf.mfName>` to its own `tests/*.sdr`,
-            // AND allow `tests/` helper modules to be imported directly!
-            let testsDir = pathJoin(pd, "tests");
-            let extraRoot = if (isDir(testsDir)) Some(testsDir) else None;
-            let (tRootSpec, tExtSpecs, tTc) = buildSelfHarnessEnv(pd, rootMf, rootSpec0, resolvedPkgs, extraRoot);
-            (true, pd, pathJoin(pd, "build/tests"), discovered, tRootSpec, tExtSpecs, tTc)
-        },
-        None -> match cli.tcoTargets {
-            Nil -> fail("no sidra.toml found in current or parent directories")?,
-            _ -> {
-                let tmpBuild = pathJoin(sidraHomeDir(), "tmp/sidra_standalone_tests");
-                let emptyRoot = PkgSpec {
-                    entryLibraryId: "",
-                    pkgId: "",
-                    pkgName: "",
-                    srcRoots: Nil,
-                    deps: Nil,
+
+            let (uniqueFiles, cases) = selectTestCases(projDir, allTestFiles, cli)?;
+            if (cli.tcoListOnly) {
+                forEach(cases, (c: TestRunCase) -> printLn(c.trcLabel));
+                Ok(())
+            } else {
+                mkdirAll(buildDir)?;
+                let cacheDirOpt: Option String = None;
+                let numCases = listLen(cases);
+                let workers = resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), numCases, 16);
+                let pidStr = intToStr(currentPid());
+                let strategy = selectTestArtifactStrategy(cli.tcoNoRun, noCache);
+                let (runDir, runNonce) = createExclusiveTestRunDir(buildDir, pidStr)?;
+
+                let runBody = () -> {
+                    let plansRev: Cell (List TestFilePlan) = cell Nil;
+                    let planByFileIdx: Map String TestFilePlan = mapNew();
+                    let fIdxCell = cell 0;
+                    forEach(uniqueFiles, (fiInfo: TestFileInspect) -> {
+                        let fi = @fIdxCell;
+                        fIdxCell <- fi + 1;
+                        let fileCases = listFilter(cases, (c: TestRunCase) -> c.trcFileIdx == fi);
+                        let testFnsRev: Cell (List String) = cell Nil;
+                        forEach(fileCases, (c: TestRunCase) -> match c.trcFnOpt {
+                            Some(fnNm) -> testFnsRev <- Cons(fnNm, @testFnsRev),
+                            None -> (),
+                        });
+                        let testFns = listRev(@testFnsRev);
+                        let cacheBin = stableConfigTestCacheBinPath(
+                            buildDir, fiInfo.tfiOrig, fiInfo.tfiReal, testFns, buildConfigSig
+                        );
+                        let runBin = runExclusiveTestBinPath(runDir, fi, fiInfo.tfiOrig);
+                        let planId = sha256Hex(
+                            runNonce + "|" + intToStr(fi) + "|" + fiInfo.tfiReal + "|" + fiInfo.tfiSourceSha
+                            + "|" + entryModeToStr(fiInfo.tfiEntryMode) + "|" + strJoin(testFns, ",")
+                            + "|" + buildConfigSig
+                        );
+                        let plan = TestFilePlan {
+                            tfpFileIdx: fi,
+                            tfpPlanId: planId,
+                            tfpOrig: fiInfo.tfiOrig,
+                            tfpReal: fiInfo.tfiReal,
+                            tfpSourceSha: fiInfo.tfiSourceSha,
+                            tfpEntryMode: fiInfo.tfiEntryMode,
+                            tfpAllTestFns: fiInfo.tfiAllTestFns,
+                            tfpTestFns: testFns,
+                            tfpRunBin: runBin,
+                            tfpCacheBin: cacheBin,
+                            tfpPlanPath: pathJoin(runDir, "plan_" + intToStr(fi) + ".txt"),
+                            tfpReceiptPath: pathJoin(runDir, "receipt_" + intToStr(fi) + ".txt"),
+                            tfpRootSpec: rootSpecForTestFile(hasProject, projRootSpec, origCwd, fiInfo.tfiReal),
+                        };
+                        mapInsert(planByFileIdx, intToStr(fi), plan);
+                        plansRev <- Cons(plan, @plansRev)
+                    });
+                    let plans = listRev(@plansRev);
+
+                    compileAllTestFilePlans(
+                        plans, strategy, hasProject, projDir, cli, origCwd, buildForwardFlags,
+                        allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, workers, cbs
+                    )?;
+
+                    if (cli.tcoNoRun) {
+                        printLn("Compiled " + intToStr(listLen(plans)) + " test target(s).");
+                        Ok(())
+                    } else {
+                        let execItemsRev: Cell (List TestExecItem) = cell Nil;
+                        for c in cases {
+                            let plan = match mapGet(planByFileIdx, intToStr(c.trcFileIdx)) {
+                                Some(p) -> Ok(p),
+                                None -> Err("missing compile plan for test case: " + c.trcLabel),
+                            }?;
+                            let (hasCaseIdx, caseIdxVal, caseIdxOpt) = match c.trcFnOpt {
+                                Some(_) -> (true, c.trcLocalCaseIdx, Some(c.trcLocalCaseIdx)),
+                                None -> (false, 0, None),
+                            };
+                            match validateCaseIndexBinding(plan.tfpEntryMode, hasCaseIdx, caseIdxVal, listLen(plan.tfpTestFns)) {
+                                CicValid -> (),
+                                CicMissingForFnMode -> fail("internal error: missing case index for intra-file test: " + c.trcLabel)?,
+                                CicUnexpectedForMainMode -> fail("internal error: unexpected case index for native main test: " + c.trcLabel)?,
+                                CicOutOfRange -> fail("internal error: case index out of range for test: " + c.trcLabel)?,
+                            };
+                            let logBase = pathJoin(runDir, "case_" + intToStr(c.trcIdx));
+                            execItemsRev <- Cons(TestExecItem {
+                                teiIdx: c.trcIdx,
+                                teiLabel: c.trcLabel,
+                                teiFile: c.trcFileOrig,
+                                teiBin: plan.tfpRunBin,
+                                teiCaseIdxOpt: caseIdxOpt,
+                                teiOutLog: logBase + ".out.log",
+                                teiErrLog: logBase + ".err.log",
+                            }, @execItemsRev)
+                        };
+                        runTestTargetsParallel(listRev(@execItemsRev), projDir, workers, cli.tcoTimeoutMs)?;
+                        printLn("All " + intToStr(numCases) + " test target(s) passed.");
+                        Ok(())
+                    }
                 };
-                (false, origCwd, tmpBuild, Nil, emptyRoot, Nil, emptyTargetCfg())
-            },
+                let res = runBody();
+                let _ = removeDirAll(runDir);
+                res
+            }
         },
-    };
-
-    let (uniqueFiles, cases) = selectTestCases(projDir, allTestFiles, cli)?;
-    if (cli.tcoListOnly) {
-        forEach(cases, (c: TestRunCase) -> printLn(c.trcLabel));
-        Ok(())
-    } else {
-        mkdirAll(buildDir)?;
-        let cacheDirOpt: Option String = None;
-        let numCases = listLen(cases);
-        let workers = resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), numCases, 16);
-        let pidStr = intToStr(currentPid());
-
-        let plansRev: Cell (List TestFilePlan) = cell Nil;
-        let binByFileIdx: Map String String = mapNew();
-        let fIdxCell = cell 0;
-        forEach(uniqueFiles, ((origPath, realPath)) -> {
-            let fi = @fIdxCell;
-            fIdxCell <- fi + 1;
-            let fileCases = listFilter(cases, (c: TestRunCase) -> c.trcFileIdx == fi);
-            let testFnsRev: Cell (List String) = cell Nil;
-            forEach(fileCases, (c: TestRunCase) -> match c.trcFnOpt {
-                Some(fnNm) -> testFnsRev <- Cons(fnNm, @testFnsRev),
-                None -> (),
-            });
-            let testFns = listRev(@testFnsRev);
-            let outBin = match testFns {
-                Nil -> stableTestBinPath(buildDir, origPath, realPath),
-                fns -> stableTestFnBinPath(buildDir, origPath, realPath, fns),
-            };
-            mapInsert(binByFileIdx, intToStr(fi), outBin);
-            plansRev <- Cons(TestFilePlan {
-                tfpFileIdx: fi,
-                tfpOrig: origPath,
-                tfpReal: realPath,
-                tfpTestFns: testFns,
-                tfpOutBin: outBin,
-                tfpRootSpec: rootSpecForTestFile(hasProject, projRootSpec, origCwd, realPath),
-            }, @plansRev)
-        });
-        let plans = listRev(@plansRev);
-
-        compileAllTestFilePlans(
-            plans, cli, origCwd, buildForwardFlags, allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, workers, cbs
-        )?;
-
-        if (cli.tcoNoRun) {
-            let isInternal = match getEnv("SIDRA_TEST_INTERNAL_SINGLE_BUILD") { Some("1") -> true, _ -> false };
-            if (!isInternal) {
-                printLn("Compiled " + intToStr(listLen(plans)) + " test target(s).")
-            };
-            Ok(())
-        } else {
-            let execItems = listMap(cases, (c: TestRunCase) -> {
-                let outBin = match mapGet(binByFileIdx, intToStr(c.trcFileIdx)) { Some(p) -> p, None -> "" };
-                let logBase = pathJoin(buildDir, "run_" + pidStr + "_" + intToStr(c.trcIdx));
-                let caseIdxOpt = match c.trcFnOpt {
-                    Some(_) -> Some(c.trcLocalCaseIdx),
-                    None -> None,
-                };
-                TestExecItem {
-                    teiIdx: c.trcIdx,
-                    teiLabel: c.trcLabel,
-                    teiFile: c.trcFileOrig,
-                    teiBin: outBin,
-                    teiCaseIdxOpt: caseIdxOpt,
-                    teiOutLog: logBase + ".out.log",
-                    teiErrLog: logBase + ".err.log",
-                }
-            });
-            runTestTargetsParallel(execItems, projDir, workers, cli.tcoTimeoutMs)?;
-            printLn("All " + intToStr(numCases) + " test target(s) passed.");
-            Ok(())
-        }
     }
-}
 
 def skipCWsAndComments(src: String, start: Int): Int = {
     let n = strLen(src);

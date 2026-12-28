@@ -29,7 +29,7 @@ use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VInt as JsonVInt, VStr, VArr, VObj}
 use json.stringify as jsonStringify
 use sys.env.{argCount, argAt, getEnv, hostOs, hostArch, exePath}
-use sys.fs.{readFileBytes, readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
+use sys.fs.{readFileBytes, readFile, writeFile, writeFileAtomic, writeFileAtomicMode, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt, fileSize, renameFile}
 use host_ffi.{hostLstatKind, hostFileIdentity, hostFileMtimeMsOrNeg, hostTouchFile, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose, hostProcSignalGroupOnly, hostProcPollExitedNoReap}
 use cache_store.bundle.{treeFingerprint, appleLinkInputs}
 use cache_store.{
@@ -55,6 +55,7 @@ use loader.{
 use stdlib_bundle.builtinModuleSource
 use infer.{inferProgram, InferOutput}
 use build_cache.{tryReadCguRef, writeCguRef}
+use sdri_cache.SdriSnapshot
 use dev_cgu_cache.{DevCguBucketEntry, DevBucketCoreFn, DevCoreFnSig, DevFastZeroEdit, DevFastDirtyBucket}
 use query_cache.{
     QueryArtifactStore, LastSnapCache, QimBuildTyped,
@@ -62,9 +63,9 @@ use query_cache.{
     pushLenStr, pushLenStrList, pushDepsPairs, serializePkgSpecForKey, computeDevCguKey,
     storeInferWithPkgCache, storeRunCheckCached,
     storeTryLoadDevFastPlan, storeCommitDevFastHit, storePublishDevSnapshots,
-    pushShaPathLine, verifyProjectDepsContent, verifyProjectDepsWithOutputs, verifyProjectDeps,
+    pushShaPathLine, verifyProjectDepsContent, verifyProjectDepsWithOutputs, verifyProjectDepsWithInMemOutput, verifyProjectDeps,
     verifyShaPathLines, verifyScriptDeps, projectDepsContent, writeProjectDepsWithOutputs,
-    writeProjectDepsFromSdri, writeNativeDepManifest
+    writeProjectDepsFromSdri, writeProjectDepsFromSdriWithOutputs, writeNativeDepManifest
 }
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
@@ -4785,48 +4786,69 @@ def makeCompileCallbacksEx(
         ),
         0, 24
     ) else "";
-    let isUpToDateCore = (
+    let writeExecAtomic = (path: String, bytes: String) ->
+        if (hostOs() == "windows") writeFileAtomic(path, bytes)
+        else writeFileAtomicMode(path, bytes, 493);
+    let snapshotCachedTestBinCore = (
         entryFile: String,
         testFnNames: List String,
         rootSpec: PkgSpec,
         extSpecs: List PkgSpec,
         tc: TargetCfg,
-        outOpt: Option String,
+        cacheBin: String,
+        runBinOpt: Option String,
         rtOpt: Option String,
         cacheDirOpt: Option String
-    ) ->
-        if (!allowWholeProjCache || tc.tcRspUnverified || match @gReportEffects { None -> false, Some(_) -> true }) false
-        else {
-            let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
+    ) -> {
+        let needsRunCopy = match runBinOpt { Some(_) -> true, None -> false };
+        if (!allowWholeProjCache || tc.tcRspUnverified
+            || match @gReportEffects { None -> false, Some(_) -> true }
+            || (debugInfo && hostOs() == "macos" && needsRunCopy)
+            || !fileExists(cacheBin)) {
+            Ok(false)
+        } else {
             let dsymReady =
                 if (debugInfo && hostOs() == "macos") {
-                    fileExists(outBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(outBin))
+                    fileExists(cacheBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(cacheBin))
                 } else true;
-            if (!fileExists(outBin) || !dsymReady) false
-            else {
-                let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-                let cacheDir = effectiveCacheDir(cacheDirOpt);
-                let testFnsTag = serializeTestFnsForKey(testFnNames);
-                setWorktreeRootForEntry(entryFile, useProjectLoader);
-                withCacheReadScope(true, cacheDir, () -> {
-                    let ccBinForPlan = resolveNativeCcBin();
-                    let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
-                    match resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan) {
-                        Err(_) -> false,
-                        Ok(rtArchive) -> {
-                            let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
-                            let projKey = computeProjKey(entryFile, outBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
-                            let projDepsPath = shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps");
-                            if (verifyProjectDeps(projDepsPath, projKey, outBin, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths))) {
-                                lazyTouchCacheFile(projDepsPath);
-                                logCacheStats(() -> "[sidra-cache] project_hit=1 opt=" + optFlagForLevel(effOpt));
-                                true
-                            } else false
+            if (!dsymReady) Ok(false)
+            else match readFile(cacheBin) {
+                Err(_) -> Ok(false),
+                Ok(binBytes) -> {
+                    let inMemHash = fastHash128Hex(binBytes);
+                    let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+                    let cacheDir = effectiveCacheDir(cacheDirOpt);
+                    let testFnsTag = serializeTestFnsForKey(testFnNames);
+                    setWorktreeRootForEntry(entryFile, useProjectLoader);
+                    let hit = withCacheReadScope(true, cacheDir, () -> {
+                        let ccBinForPlan = resolveNativeCcBin();
+                        let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
+                        match resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan) {
+                            Err(_) -> false,
+                            Ok(rtArchive) -> {
+                                let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
+                                let projKey = computeProjKey(entryFile, cacheBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
+                                let projDepsPath = shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps");
+                                if (verifyProjectDepsWithInMemOutput(projDepsPath, projKey, cacheBin, inMemHash, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths))) {
+                                    lazyTouchCacheFile(projDepsPath);
+                                    logCacheStats(() -> "[sidra-cache] project_hit=1 opt=" + optFlagForLevel(effOpt));
+                                    true
+                                } else false
+                            },
+                        }
+                    });
+                    if (!hit) Ok(false)
+                    else match runBinOpt {
+                        Some(runBin) -> {
+                            writeExecAtomic(runBin, binBytes)?;
+                            Ok(true)
                         },
+                        None -> Ok(true),
                     }
-                })
+                },
             }
-        };
+        }
+    };
     let compileNativeExeCore = (
         entryFile: String,
         testFnNames: List String,
@@ -4834,11 +4856,13 @@ def makeCompileCallbacksEx(
         extSpecs: List PkgSpec,
         tc: TargetCfg,
         outOpt: Option String,
+        publishCacheBinOpt: Option String,
         dumpCoreOpt: Option String,
         rtOpt: Option String,
         cacheDirOpt: Option String
     ) -> {
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + hostExeExt() };
+        let keyBin = match publishCacheBinOpt { Some(cb) -> cb, None -> outBin };
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let cacheDir = effectiveCacheDir(cacheDirOpt);
         let testFnsTag = serializeTestFnsForKey(testFnNames);
@@ -4848,13 +4872,51 @@ def makeCompileCallbacksEx(
         let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
         let rtArchive = resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan)?;
         let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
-        let projKey = computeProjKey(entryFile, outBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
+        let projKey = computeProjKey(entryFile, keyBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
         let projDepsPath = if (allowWholeProjCache) shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps") else "";
+        let publishCacheAfterLink = (sdriOpt: Option SdriSnapshot, natCacheable: Bool, natDepPaths: List String) ->
+            match publishCacheBinOpt {
+                Some(cacheBin) -> {
+                    let binBytes = readFile(outBin)?;
+                    let binHash = fastHash128Hex(binBytes);
+                    writeExecAtomic(cacheBin, binBytes)?;
+                    if (allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false }) {
+                        mkdirAll(projCacheDir)?;
+                        match sdriOpt {
+                            Some(snap) -> writeProjectDepsFromSdriWithOutputs(projDepsPath, projKey, cacheBin, snap, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)]),
+                            None -> {
+                                let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, cacheBin, collectTcExtraDeps(tc, natDepPaths), [(cacheBin, binHash)]);
+                                ()
+                            },
+                        }
+                    };
+                    Ok(())
+                },
+                None -> {
+                    if (allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false }) {
+                        let _ = mkdirAll(projCacheDir);
+                        match sdriOpt {
+                            Some(snap) -> writeProjectDepsFromSdri(projDepsPath, projKey, outBin, snap, collectTcExtraDeps(tc, natDepPaths)),
+                            None -> {
+                                let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, outBin, collectTcExtraDeps(tc, natDepPaths), Nil);
+                                ()
+                            },
+                        }
+                    };
+                    Ok(())
+                },
+            };
         let dsymReady =
             if (debugInfo && hostOs() == "macos") {
                 fileExists(outBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(outBin))
             } else true;
-        let canSkipWhole = allowWholeProjCache && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false } && match @gReportEffects { None -> true, Some(_) -> false } && fileExists(outBin) && dsymReady && verifyProjectDeps(projDepsPath, projKey, outBin, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths));
+        let canSkipWhole =
+            match publishCacheBinOpt { None -> true, Some(_) -> false }
+            && allowWholeProjCache && !tc.tcRspUnverified
+            && match dumpCoreOpt { None -> true, Some(_) -> false }
+            && match @gReportEffects { None -> true, Some(_) -> false }
+            && fileExists(outBin) && dsymReady
+            && verifyProjectDeps(projDepsPath, projKey, outBin, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths));
         if (canSkipWhole) {
             lazyTouchCacheFile(projDepsPath);
             logCacheStats(() -> "[sidra-cache] project_hit=1 opt=" + optFlagForLevel(effOpt));
@@ -4886,12 +4948,13 @@ def makeCompileCallbacksEx(
                     ) {
                         Err(e) -> Some(Err(e)),
                         Ok((natCacheable, natDepPaths)) -> {
-                            if (natCacheable && !tc.tcRspUnverified) {
-                                let _ = mkdirAll(projCacheDir);
-                                writeProjectDepsFromSdri(projDepsPath, projKey, outBin, sdriSnap, collectTcExtraDeps(tc, natDepPaths))
-                            };
-                            logCacheStats(() -> "[sidra-cache] dev_fast_hit=1 dirty_mods=0");
-                            Some(Ok(()))
+                            match publishCacheAfterLink(Some(sdriSnap), natCacheable, natDepPaths) {
+                                Err(e) -> Some(Err(e)),
+                                Ok(()) -> {
+                                    logCacheStats(() -> "[sidra-cache] dev_fast_hit=1 dirty_mods=0");
+                                    Some(Ok(()))
+                                },
+                            }
                         },
                     }
                 },
@@ -4936,15 +4999,16 @@ def makeCompileCallbacksEx(
                                                 store, devKey, sdriSnap, hit, devSnap, targetBkt, newObjBase,
                                                 rcPartialProg, dirtyNames, dirtyLifted, rcUpdatedCoreOpt, updatedRcSummary, debugInfo
                                             );
-                                            if (natCacheable && !tc.tcRspUnverified) {
-                                                let _ = mkdirAll(projCacheDir);
-                                                writeProjectDepsFromSdri(projDepsPath, projKey, outBin, updatedSdri, collectTcExtraDeps(tc, natDepPaths))
-                                            };
-                                            logCacheStats(() ->
-                                                "[sidra-cache] dev_fast_hit=1 dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
-                                                + " bucket=" + targetBkt.dbeName
-                                            );
-                                            Some(Ok(()))
+                                            match publishCacheAfterLink(Some(updatedSdri), natCacheable, natDepPaths) {
+                                                Err(e) -> Some(Err(e)),
+                                                Ok(()) -> {
+                                                    logCacheStats(() ->
+                                                        "[sidra-cache] dev_fast_hit=1 dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                                                        + " bucket=" + targetBkt.dbeName
+                                                    );
+                                                    Some(Ok(()))
+                                                },
+                                            }
                                         },
                                     }
                                 },
@@ -4966,9 +5030,8 @@ def makeCompileCallbacksEx(
                         lowered, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu, linkerPlan,
                         outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
                     )?;
+                    publishCacheAfterLink(None, natCacheable, natDepPaths)?;
                     if (allowWholeProjCache && natCacheable && !tc.tcRspUnverified && match dumpCoreOpt { None -> true, Some(_) -> false }) {
-                        mkdirAll(projCacheDir)?;
-                        let _ = writeProjectDepsWithOutputs(projDepsPath, projKey, outBin, collectTcExtraDeps(tc, natDepPaths), Nil);
                         if (canTryDevFast) storePublishDevSnapshots(store, devKey, rawDefs, lowered.lcProg, emittedCguBuckets, buildSnapOpt, debugInfo)
                     };
                     Ok(())
@@ -4979,11 +5042,11 @@ def makeCompileCallbacksEx(
     };
     CompileCallbacks {
     cbCompileNativeExe: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) ->
-        compileNativeExeCore(entryFile, Nil, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt),
-    cbCompileTestFnFile: (entryFile, testFnNames, rootSpec, extSpecs, tc, outOpt, rtOpt, cacheDirOpt) ->
-        compileNativeExeCore(entryFile, testFnNames, rootSpec, extSpecs, tc, outOpt, None, rtOpt, cacheDirOpt),
-    cbIsNativeExeUpToDate: (entryFile, testFnNames, rootSpec, extSpecs, tc, outOpt, rtOpt, cacheDirOpt) ->
-        isUpToDateCore(entryFile, testFnNames, rootSpec, extSpecs, tc, outOpt, rtOpt, cacheDirOpt),
+        compileNativeExeCore(entryFile, Nil, rootSpec, extSpecs, tc, outOpt, None, dumpCoreOpt, rtOpt, cacheDirOpt),
+    cbCompileTestArtifact: (entryFile, testFnNames, rootSpec, extSpecs, tc, outBin, publishCacheBinOpt, rtOpt, cacheDirOpt) ->
+        compileNativeExeCore(entryFile, testFnNames, rootSpec, extSpecs, tc, Some(outBin), publishCacheBinOpt, None, rtOpt, cacheDirOpt),
+    cbSnapshotCachedTestBin: (entryFile, testFnNames, rootSpec, extSpecs, tc, cacheBin, runBinOpt, rtOpt, cacheDirOpt) ->
+        snapshotCachedTestBinCore(entryFile, testFnNames, rootSpec, extSpecs, tc, cacheBin, runBinOpt, rtOpt, cacheDirOpt),
     cbCompileNativeExeSource: (entryLabel, srcText, rootSpec, extSpecs, tc, outOpt, rtOpt) -> {
         diagReset();
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
@@ -6819,24 +6882,42 @@ def runDriver(): Result Int String = {
             Some("cache") -> cmdCache(opts.optSubArgs),
             Some("test") -> {
                 let buildForwardFlagsRev: Cell (List String) = cell Nil;
-                buildForwardFlagsRev <- Cons(effOptLevel, Cons("--opt", @buildForwardFlagsRev));
-                if (opts.optDebug) buildForwardFlagsRev <- Cons("-g", @buildForwardFlagsRev);
-                if (opts.optSingleCgu) buildForwardFlagsRev <- Cons("--single-cgu", @buildForwardFlagsRev);
+                let buildConfigSigRev: Cell (List String) = cell Nil;
+                let pushBoth = (arg: String) -> {
+                    buildForwardFlagsRev <- Cons(arg, @buildForwardFlagsRev);
+                    buildConfigSigRev <- Cons(arg, @buildConfigSigRev)
+                };
+                pushBoth("--opt");
+                pushBoth(effOptLevel);
+                if (opts.optDebug) pushBoth("-g");
+                if (opts.optSingleCgu) pushBoth("--single-cgu");
                 if (opts.optNoCache) buildForwardFlagsRev <- Cons("--no-cache", @buildForwardFlagsRev);
-                buildForwardFlagsRev <- Cons("--contracts=" + opts.optContracts, @buildForwardFlagsRev);
-                forEach(opts.optRuntime, rt -> { buildForwardFlagsRev <- Cons(rt, Cons("--runtime", @buildForwardFlagsRev)) });
+                pushBoth("--contracts=" + opts.optContracts);
+                if (opts.optStrip) pushBoth("--strip");
+                if (opts.optGcVerify) pushBoth("--gc-verify");
+                forEach(opts.optReportEffects, mode -> pushBoth("--report-effects=" + mode));
+                if (opts.optFreestanding) pushBoth("--freestanding");
+                forEach(opts.optRuntime, rt -> {
+                    pushBoth("--runtime");
+                    pushBoth(rt)
+                });
+                forEach(opts.optLibPaths, lp -> {
+                    pushBoth("-L");
+                    pushBoth(lp)
+                });
                 forEach(opts.optLintFlags, ((nm, lvl)) -> {
                     let fl = match lvl {
                         LintAllow -> "-Wno-" + nm,
                         LintWarn -> "-W" + nm,
                         LintDeny -> "-D" + nm,
                     };
-                    buildForwardFlagsRev <- Cons(fl, @buildForwardFlagsRev)
+                    pushBoth(fl)
                 });
                 let buildForwardFlags = listRev(@buildForwardFlagsRev);
+                let buildConfigSig = strJoin(listRev(@buildConfigSigRev), "\n");
                 let runTests = () -> {
                     if (opts.optDocTest) cmdDocTest(opts.optSubArgs, opts.optRuntime, cbs)?
-                    else cmdTest(opts.optSubArgs, opts.optRuntime, buildForwardFlags, cbs)?;
+                    else cmdTest(opts.optSubArgs, opts.optRuntime, buildForwardFlags, buildConfigSig, opts.optNoCache, cbs)?;
                     Ok(0)
                 };
                 if (opts.optWatch) {

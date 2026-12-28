@@ -261,48 +261,103 @@ EOF
 
 # p1 and p2 rendezvous through lockfiles: p1 creates `p1.ready` and waits for `p2.ready`,
 # p2 creates `p2.ready` and waits for `p1.ready`. This ONLY succeeds when `-j >= 2`!
-# p3 and p4 record active overlap markers so `-j 2` never has >2 concurrent tests active.
+# All 4 tests also maintain `active/<name>` markers and record observed peak live concurrency
+# into `peak/<name>` so we prove `-j 2` runs BOTH >= 2 (true parallelism) AND <= 2 (strict cap).
+mkdir -p "$P4/active" "$P4/peak"
 cat > "$P4/tests/p1.sdr" << 'EOF'
-use sys.fs.{writeFile, fileExists}
+use sys.fs.{writeFile, fileExists, readDir, removeFile}
 use sys.time.sleepMs
+use std.list.listLen
+use std.str.intToStr
 def main(): Void = {
+    let _ = writeFile("active/p1", "1");
     let _ = writeFile("p1.ready", "1");
+    let maxSeen = cell 1;
     let i = cell 0;
-    while (@i < 200 && !fileExists("p2.ready")) { sleepMs(15); i <- @i + 1 };
+    while (@i < 200 && !fileExists("p2.ready")) {
+        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+        sleepMs(15);
+        i <- @i + 1
+    };
+    match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+    let _ = writeFile("peak/p1", intToStr(@maxSeen));
+    let _ = removeFile("active/p1");
     assert(fileExists("p2.ready"));
     printLn("RUN:P1")
 }
 EOF
 cat > "$P4/tests/p2.sdr" << 'EOF'
-use sys.fs.{writeFile, fileExists}
+use sys.fs.{writeFile, fileExists, readDir, removeFile}
 use sys.time.sleepMs
+use std.list.listLen
+use std.str.intToStr
 def main(): Void = {
+    let _ = writeFile("active/p2", "1");
     let _ = writeFile("p2.ready", "1");
+    let maxSeen = cell 1;
     let i = cell 0;
-    while (@i < 200 && !fileExists("p1.ready")) { sleepMs(15); i <- @i + 1 };
+    while (@i < 200 && !fileExists("p1.ready")) {
+        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+        sleepMs(15);
+        i <- @i + 1
+    };
+    match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+    let _ = writeFile("peak/p2", intToStr(@maxSeen));
+    let _ = removeFile("active/p2");
     assert(fileExists("p1.ready"));
     printLn("RUN:P2")
 }
 EOF
 for i in 3 4; do
     cat > "$P4/tests/p${i}.sdr" << EOF
+use sys.fs.{writeFile, readDir, removeFile}
 use sys.time.sleepMs
+use std.list.listLen
+use std.str.intToStr
 def main(): Void = {
-    sleepMs(40);
+    let _ = writeFile("active/p${i}", "1");
+    let maxSeen = cell 1;
+    let k = cell 0;
+    while (@k < 10) {
+        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+        sleepMs(15);
+        k <- @k + 1
+    };
+    let _ = writeFile("peak/p${i}", intToStr(@maxSeen));
+    let _ = removeFile("active/p${i}");
     printLn("RUN:P${i}")
 }
 EOF
 done
 
-# First prove `-j 2` succeeds on the p1<->p2 rendezvous AND preserves deterministic order!
-rm -f "$P4/p1.ready" "$P4/p2.ready"
+# First prove `-j 2` succeeds on the p1<->p2 rendezvous, preserves deterministic order,
+# AND never exceeds 2 concurrent workers across all 4 tests!
+rm -f "$P4/p1.ready" "$P4/p2.ready" "$P4"/active/* "$P4"/peak/*
 OUT_J2="$(cd "$P4" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" --jobs=2)"
 assert_eq "t4_handshake_parallel_j2_order" "RUN:P1|RUN:P2|RUN:P3|RUN:P4|" "$(collect_runs "$OUT_J2")"
+PEAK_J2="$("$PYTHON" -c '
+import pathlib
+vals = [int(p.read_text().strip()) for p in sorted((pathlib.Path("'"$P4"'") / "peak").glob("p*"))]
+assert len(vals) == 4, vals
+mx = max(vals)
+assert mx == 2, f"expected peak concurrency == 2 under -j 2, got {vals}"
+print(mx)
+')"
+assert_eq "t4_peak_concurrency_cap_j2" "2" "$PEAK_J2"
 
-# Next prove `-j 1` CANNOT rendezvous p1<->p2 (proving `-j 1` strictly caps concurrency at 1)!
-rm -f "$P4/p1.ready" "$P4/p2.ready"
+# Next prove `-j 1` CANNOT rendezvous p1<->p2 AND keeps peak concurrency == 1 across p3,p4!
+rm -f "$P4/p1.ready" "$P4/p2.ready" "$P4"/active/* "$P4"/peak/*
 run_expect_fail "t4_handshake_cap_j1_fails" "$P4" "test suite failed" -j 1 p1 p2
-rm -f "$P4/p1.ready" "$P4/p2.ready"
+rm -f "$P4/p1.ready" "$P4/p2.ready" "$P4"/active/* "$P4"/peak/*
+OUT_J1="$(cd "$P4" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 1 p3 p4)"
+assert_eq "t4_serial_j1_order" "RUN:P3|RUN:P4|" "$(collect_runs "$OUT_J1")"
+PEAK_J1="$("$PYTHON" -c '
+import pathlib
+vals = [int(p.read_text().strip()) for p in sorted((pathlib.Path("'"$P4"'") / "peak").glob("p*"))]
+assert vals == [1, 1], f"expected peak [1, 1] under -j 1, got {vals}"
+print(max(vals))
+')"
+assert_eq "t4_peak_concurrency_cap_j1" "1" "$PEAK_J1"
 
 run_expect_fail "t4_jobs_zero" "$P4" "invalid '--jobs' value" -j 0
 run_expect_fail "t4_jobs_bad" "$P4" "invalid '--jobs' value" --jobs=abc
@@ -395,11 +450,30 @@ assert_eq "t6_filter_single_test_fn" "RUN:FN_BETA|" "$(collect_runs "$OUT")"
 OUT="$(cd "$P6" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 3)"
 assert_eq "t6_run_all_intra_and_main" "RUN:FN_ALPHA|RUN:FN_BETA|RUN:WITH_MAIN|" "$(collect_runs "$OUT")"
 
-# Non-Void `def test_number(): Int = 0` must report type mismatch pointing directly to the user file!
-cat > "$P6/tests/bad_ret_fn.sdr" << 'EOF'
-def test_number(): Int = 0
+# Non-Void `def test_*()` must report primary error directly on the offending `def test_*` line
+# regardless of leading comments or declaration order relative to valid Void `test_*` functions.
+cat > "$P6/tests/bad_ret_comment.sdr" << 'EOF'
+// banner
+
+// header
+def test_num(): Int = 7
 EOF
-run_expect_fail "t6_non_void_test_fn_source_span" "$P6" "bad_ret_fn.sdr:1:" tests/bad_ret_fn.sdr
+run_expect_fail "t6_non_void_single_after_comments_line4" "$P6" "bad_ret_comment.sdr:4:1:" --no-cache tests/bad_ret_comment.sdr
+
+cat > "$P6/tests/bad_ret_first.sdr" << 'EOF'
+// header
+
+def test_num(): Int = 7
+def test_void(): Void = printLn("B")
+EOF
+run_expect_fail "t6_non_void_first_before_void_line3" "$P6" "bad_ret_first.sdr:3:1:" --no-cache tests/bad_ret_first.sdr
+
+cat > "$P6/tests/bad_ret_second.sdr" << 'EOF'
+// header
+def test_a(): Void = printLn("A")
+def test_num(): Int = 7
+EOF
+run_expect_fail "t6_non_void_second_after_void_line3" "$P6" "bad_ret_second.sdr:3:1:" --no-cache tests/bad_ret_second.sdr
 
 # ---------------------------------------------------------------------------
 # T7: Self-exec `exePath()` preservation (both `main()` and `def test_*()`)
@@ -531,5 +605,223 @@ if [ "$PRIV_RC" -eq 0 ]; then
 fi
 echo "PASS [t8_no_private_leak_in_check]: ordinary sidra check keeps __sidra_test_* private"
 PASS=$((PASS + 1))
+
+# ---------------------------------------------------------------------------
+# T9: Concurrent `sidra test` artifact isolation (R2 P1 #1)
+#     Running `--contracts=erase [--no-run] b` while another `--contracts=check`
+#     run has queued B MUST NOT overwrite B's binary or turn failure into pass.
+# ---------------------------------------------------------------------------
+"$PYTHON" -c '
+import os, pathlib, subprocess, time
+
+sidra = "'"$ABS_SIDRA_BIN"'"
+rt = "'"$SIDRA_RUNTIME"'"
+cache = "'"$CACHE"'"
+base_tmp = pathlib.Path("'"$TMP_DIR"'")
+
+src_wait = """use sys.fs.{writeFile, fileExists}
+use sys.time.sleepMs
+def main(): Void = {
+    let _ = writeFile("READY", "OK");
+    let i = cell 0;
+    while (!fileExists("RELEASE") && @i < 2000) { sleepMs(10); i <- @i + 1 };
+    assert(fileExists("RELEASE"))
+}
+"""
+
+for label, uncached, no_run in [
+    ("cached_run", False, False),
+    ("nocache_norun", True, True),
+    ("cached_norun", False, True),
+]:
+    d = base_tmp / f"t9_gate_{label}"
+    (d / "src").mkdir(parents=True, exist_ok=True)
+    (d / "tests").mkdir(parents=True, exist_ok=True)
+    (d / "sidra.toml").write_text("name = \"gate\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/z.sdr\", \"tests/b.sdr\"]\n")
+    (d / "tests/a.sdr").write_text(src_wait)
+    (d / "tests/z.sdr").write_text(src_wait.replace("READY", "SECOND"))
+    (d / "tests/b.sdr").write_text("def main(): Void = { assert(false); printLn(\"B-ERASED\") }\n")
+    flags = ["--no-cache"] if uncached else []
+    env = dict(os.environ, SIDRA_JOBS="2", SIDRA_CACHE_DIR=cache)
+    p = subprocess.Popen(
+        [sidra, "test", "--dev", "--runtime", rt, "--contracts=check", *flags],
+        cwd=d, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    for _ in range(1500):
+        if (d / "READY").exists() and (d / "SECOND").exists() or p.poll() is not None:
+            break
+        time.sleep(0.01)
+    try:
+        assert p.poll() is None and (d / "READY").exists() and (d / "SECOND").exists(), f"{label}: slots did not occupy"
+        r2 = subprocess.run(
+            [sidra, "test", "--dev", "--runtime", rt, "--contracts=erase", *flags, *(["--no-run"] if no_run else []), "b"],
+            cwd=d, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert r2.returncode == 0, f"{label}: concurrent erase failed: {r2.stdout} {r2.stderr}"
+    finally:
+        (d / "RELEASE").write_text("y")
+    out, err = p.communicate(timeout=60)
+    assert p.returncode != 0, f"{label}: expected --contracts=check failure, got rc=0 out={out} err={err}"
+    assert "B-ERASED" not in out, f"{label}: concurrent erase overwrote checked binary! out={out}"
+    leftovers = list((d / "build/tests").glob(".run_*"))
+    assert leftovers == [], f"{label}: leftover run dirs not cleaned up: {leftovers}"
+'
+echo "PASS [t9_concurrent_contract_isolation]: run-exclusive artifacts prevent cross-process overwrite (cached & --no-cache)"
+PASS=$((PASS + 1))
+
+# ---------------------------------------------------------------------------
+# T10: Authoritative compile plan & mid-run source drift detection (R2 P1 #2)
+#      Renaming a failing test function while a sibling target links MUST NOT
+#      execute a stale pre-existing `OLD-OK` binary.
+# ---------------------------------------------------------------------------
+"$PYTHON" -c '
+import os, pathlib, stat, subprocess, sys, time
+if os.name == "nt":
+    sys.exit(0)
+
+sidra = "'"$ABS_SIDRA_BIN"'"
+rt = "'"$SIDRA_RUNTIME"'"
+cache = "'"$CACHE"'"
+base_tmp = pathlib.Path("'"$TMP_DIR"'")
+
+cc_gate = base_tmp / "cc_gate_t10.sh"
+cc_gate.write_text("""#!/bin/bash
+case "${!#}" in
+  */test_*_a|*/test_*_a.exe)
+    if [ -n "$SYNC_DIR" ] && [ -z "$SIDRA_TEST_INTERNAL_SINGLE_BUILD" ]; then
+        touch "$SYNC_DIR/linking"
+        for i in {1..500}; do [ -e "$SYNC_DIR/release" ] && break; sleep .02; done
+        [ -e "$SYNC_DIR/release" ] || exit 78
+    fi ;;
+esac
+exec "${REAL_CC:-clang}" "$@"
+""")
+cc_gate.chmod(cc_gate.stat().st_mode | stat.S_IXUSR)
+
+for cached in (True, False):
+    d = base_tmp / f"t10_drift_{cached}"
+    (d / "src").mkdir(parents=True, exist_ok=True)
+    (d / "tests").mkdir(parents=True, exist_ok=True)
+    (d / "sidra.toml").write_text("name = \"drift\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n")
+    (d / "tests/a.sdr").write_text("def main(): Void = printLn(\"A\")\n")
+    (d / "tests/b.sdr").write_text("def test_before(): Void = printLn(\"OLD-OK\")\n")
+    env = dict(os.environ, CC=str(cc_gate), REAL_CC=os.environ.get("CC", "clang"), SIDRA_CACHE_DIR=cache)
+    r0 = subprocess.run([sidra, "test", "--dev", "--runtime", rt, "b"], cwd=d, env=env, capture_output=True, text=True)
+    assert r0.returncode == 0 and "OLD-OK" in r0.stdout, (r0.returncode, r0.stdout, r0.stderr)
+
+    (d / "tests/b.sdr").write_text("def test_before(): Void = assert(false)\n")
+    flags = [] if cached else ["--no-cache"]
+    p = subprocess.Popen(
+        [sidra, "test", "--dev", "--runtime", rt, "-j", "2", *flags],
+        cwd=d, env=dict(env, SYNC_DIR=str(d)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    for _ in range(1200):
+        if (d / "linking").exists() or p.poll() is not None:
+            break
+        time.sleep(0.01)
+    assert (d / "linking").exists(), f"cached={cached}: cc_gate never paused on a link"
+    (d / "tests/b.sdr").write_text("def test_after(): Void = assert(false)\n")
+    (d / "release").touch()
+    out, err = p.communicate(timeout=60)
+    assert p.returncode != 0, f"cached={cached}: expected drift failure, got rc=0 out={out} err={err}"
+    assert "OLD-OK" not in out, f"cached={cached}: executed stale OLD-OK binary! out={out}"
+    assert "changed during" in err, f"cached={cached}: expected source-drift error in stderr: {err}"
+'
+echo "PASS [t10_mid_run_source_drift_rejected]: authoritative plan rejects mid-run source drift (cached & --no-cache)"
+PASS=$((PASS + 1))
+
+# ---------------------------------------------------------------------------
+# T11: Hygienic intra-file dispatcher references (R2 P1 #3)
+#      User functions named `__sidra_rt_exit` / `__sidra_rt_getEnv` or user
+#      `Option` types MUST NOT be shadowed or altered by synthetic main().
+# ---------------------------------------------------------------------------
+P11="$TMP_DIR/hygiene_proj"
+mkdir -p "$P11/src" "$P11/tests"
+cat > "$P11/sidra.toml" << 'EOF'
+name = "hygiene"
+version = "0.1.0"
+tests = ["tests/exit_fn.sdr", "tests/env_fn.sdr", "tests/opt_fn.sdr"]
+EOF
+cat > "$P11/tests/exit_fn.sdr" << 'EOF'
+def __sidra_rt_exit(code: Int): Void = printLn("RUN:USER_EXIT_HELPER")
+def test_f(): Void = { __sidra_rt_exit(0); assert(false) }
+EOF
+cat > "$P11/tests/env_fn.sdr" << 'EOF'
+def __sidra_rt_getEnv(key: String): Option String = Some("USER")
+def test_f(): Void = {
+    assert(__sidra_rt_getEnv("SIDRA_TEST_CASE_IDX") == Some("USER"));
+    printLn("RUN:USER_ENV_OK")
+}
+EOF
+cat > "$P11/tests/opt_fn.sdr" << 'EOF'
+data Option a { Some(a), None }
+def test_f(): Void = printLn("RUN:USER_OPT_OK")
+EOF
+
+set +e
+P11_EXIT_OUT="$(cd "$P11" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" exit_fn 2>&1)"
+P11_EXIT_RC=$?
+set -e
+if [ "$P11_EXIT_RC" -eq 0 ] || ! printf '%s' "$P11_EXIT_OUT" | grep -q "RUN:USER_EXIT_HELPER"; then
+    echo "FAIL [t11_hygienic_exit_not_shadowed]: expected user helper output and assert failure; rc=$P11_EXIT_RC out=$P11_EXIT_OUT" >&2
+    exit 1
+fi
+echo "PASS [t11_hygienic_exit_not_shadowed]: user __sidra_rt_exit ran and assert(false) failed"
+PASS=$((PASS + 1))
+
+OUT_P11_OK="$(cd "$P11" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" env_fn opt_fn)"
+assert_eq "t11_hygienic_env_and_opt" "RUN:USER_ENV_OK|RUN:USER_OPT_OK|" "$(collect_runs "$OUT_P11_OK")"
+
+# ---------------------------------------------------------------------------
+# T12: Parallel compile warning replay & full build flag forwarding (R2 P2 #2)
+# ---------------------------------------------------------------------------
+P12="$TMP_DIR/par_flags_proj"
+mkdir -p "$P12/src" "$P12/tests"
+cat > "$P12/sidra.toml" << 'EOF'
+name = "par_flags"
+version = "0.1.0"
+tests = ["tests/a.sdr", "tests/b.sdr", "tests/c.sdr"]
+EOF
+cat > "$P12/tests/a.sdr" << 'EOF'
+def main(): Void = printLn("RUN:FA")
+EOF
+cat > "$P12/tests/b.sdr" << 'EOF'
+data Thing { MkThing(Int) }
+def main(): Void = printLn("RUN:FB")
+EOF
+cat > "$P12/tests/c.sdr" << 'EOF'
+def main(): Void = printLn("RUN:FC")
+EOF
+
+# Compiler warnings from parallel child workers MUST be replayed even without SIDRA_CACHE_STATS=1
+WARN_J2="$(cd "$P12" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --no-cache --runtime "$SIDRA_RUNTIME" -j 2 2>&1)"
+if ! printf '%s' "$WARN_J2" | grep -q "warning\[style\]"; then
+    echo "FAIL [t12_parallel_warning_replay]: warning[style] lost under -j 2: $WARN_J2" >&2
+    exit 1
+fi
+echo "PASS [t12_parallel_warning_replay]: compiler warnings preserved in parallel mode"
+PASS=$((PASS + 1))
+
+# `--report-effects=json` MUST emit 3 reports identically under `-j 1` and `-j 3`
+EFF_J1="$(cd "$P12" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --no-cache --no-run --report-effects=json --runtime "$SIDRA_RUNTIME" -j 1 | grep -c '"instances":')"
+EFF_J3="$(cd "$P12" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --dev --no-cache --no-run --report-effects=json --runtime "$SIDRA_RUNTIME" -j 3 | grep -c '"instances":')"
+assert_eq "t12_report_effects_j1_count" "3" "$EFF_J1"
+assert_eq "t12_report_effects_j3_count" "3" "$EFF_J3"
+
+# `--release --strip` MUST forward to parallel children identically to `-j 1`
+rm -rf "$P12/build/tests"
+(cd "$P12" && SIDRA_CACHE_DIR="$CACHE" "$ABS_SIDRA_BIN" test --release --strip --no-cache --no-run --runtime "$SIDRA_RUNTIME" -j 3 >/dev/null)
+STRIP_OK="$("$PYTHON" -c '
+import os, pathlib, shutil, subprocess
+bins = sorted((pathlib.Path("'"$P12"'") / "build/tests").glob("test_*"))
+assert len(bins) == 3, bins
+if os.name != "nt" and shutil.which("nm"):
+    for b in bins:
+        r = subprocess.run(["nm", str(b)], capture_output=True, text=True)
+        local_text = sum(" t " in line for line in r.stdout.splitlines())
+        assert local_text == 0, f"{b.name} not stripped: {local_text} local text symbols"
+print("3_STRIPPED")
+')"
+assert_eq "t12_parallel_strip_forwarded" "3_STRIPPED" "$STRIP_OK"
 
 echo "PASS [sidra_test_runner_v2]: all $PASS checks passed"
