@@ -1262,6 +1262,8 @@ pub data InferCtx {
     autoOwnQDepsRev: Cell (Option (Cell (List ConceptQueryDep))),
     autoChildEntriesRev: Cell (Option (Cell (List AutoOkEntry))),
     autoFragSeq: Cell Int,
+    mutBuiltinFileCache: Map Int Bool,
+    mutBuiltinFileCacheActive: Cell Bool,
     isFreestanding: Bool,
 }
 
@@ -1973,8 +1975,211 @@ pub def applyExplicitSubstList(ts: List Type, map: Map String Type): List Type =
 pub def isRigVarName(v: String): Bool =
     strLen(v) > 5 && strByteAt(v, 0) == 36 && strByteAt(v, 1) == 114 && strByteAt(v, 2) == 105 && strByteAt(v, 3) == 103 && strByteAt(v, 4) == 95
 
+def zonkTypeListNoTrackOpt(subst: TySubst, boundOpt: Option (List String), ts: List Type): Option (List Type) = {
+    let cur = cell ts;
+    let idx = cell 0;
+    let firstChanged: Cell (Option (Int, Type)) = cell None;
+    while (match @firstChanged { None -> match @cur { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+        match @cur {
+            Cons(t, rest) -> {
+                cur <- rest;
+                match zonkTypeNoTrackOpt(subst, boundOpt, t) {
+                    Some(t2) -> firstChanged <- Some((@idx, t2)),
+                    None -> idx <- @idx + 1,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @firstChanged {
+        None -> None,
+        Some((chgIdx, chgVal)) -> {
+            let rev: Cell (List Type) = cell Nil;
+            let p = cell ts;
+            let i = cell 0;
+            while (@i < chgIdx) {
+                match @p {
+                    Cons(h, tl) -> { rev <- Cons(h, @rev); p <- tl; i <- @i + 1 },
+                    Nil -> i <- chgIdx,
+                }
+            };
+            rev <- Cons(chgVal, @rev);
+            while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+                match @cur {
+                    Cons(t, rest) -> {
+                        cur <- rest;
+                        match zonkTypeNoTrackOpt(subst, boundOpt, t) {
+                            Some(t2) -> rev <- Cons(t2, @rev),
+                            None -> rev <- Cons(t, @rev),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            Some(listRev(@rev))
+        },
+    }
+}
+
+def zonkFreshSlotNoTrackOpt(subst: TySubst, slot: Int): Option Type =
+    match substGetSlot(subst, slot) {
+        Some(next) -> match next {
+            TyVoid -> Some(next),
+            TyCon(_) -> Some(next),
+            _ -> match zonkTypeNoTrackOpt(subst, None, next) {
+                None -> Some(next),
+                Some(resolved) -> {
+                    substInsertSlot(subst, slot, resolved);
+                    Some(resolved)
+                },
+            },
+        },
+        None -> None,
+    }
+
+def zonkTypeNoTrackOpt(subst: TySubst, boundOpt: Option (List String), ty: Type): Option Type = match ty {
+    TyVoid -> None,
+    TyCon(_) -> None,
+    TyFresh(slot) -> zonkFreshSlotNoTrackOpt(subst, slot),
+    TyVar(v) -> {
+        let isBound = match boundOpt { Some(b) -> listContainsStr(b, v), None -> false };
+        if (isBound) None
+        else if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
+        else match substGet(subst, v) {
+            Some(next) -> match next {
+                TyVoid -> Some(next),
+                TyCon(_) -> Some(next),
+                _ -> match zonkTypeNoTrackOpt(subst, None, next) {
+                    None -> Some(next),
+                    Some(resolved) -> {
+                        substInsert(subst, v, resolved);
+                        Some(resolved)
+                    },
+                },
+            },
+            None -> None,
+        }
+    },
+    TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+        let zmOpt = zonkTypeNoTrackOpt(subst, boundOpt, m);
+        let ziOpt = zonkTypeNoTrackOpt(subst, boundOpt, inner);
+        normalizeZonkedModeOpt(m, inner, zmOpt, ziOpt)
+    },
+    TyComp(b, a) -> match (zonkTypeNoTrackOpt(subst, boundOpt, b), zonkTypeNoTrackOpt(subst, boundOpt, a)) {
+        (None, None) -> None,
+        (Some(b2), None) -> Some(TyComp(b2, a)),
+        (None, Some(a2)) -> Some(TyComp(b, a2)),
+        (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
+    },
+    TyTuple(es) -> match zonkTypeListNoTrackOpt(subst, boundOpt, es) {
+        Some(es2) -> Some(TyTuple(es2)),
+        None -> None,
+    },
+    TyArr(m, eff, ps, r) -> {
+        let mo = zonkTypeNoTrackOpt(subst, boundOpt, m);
+        let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> zonkTypeNoTrackOpt(subst, boundOpt, eff) };
+        let pso = zonkTypeListNoTrackOpt(subst, boundOpt, ps);
+        let ro = zonkTypeNoTrackOpt(subst, boundOpt, r);
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
+            _ -> Some(TyArr(mo ?? m, eo ?? eff, pso ?? ps, ro ?? r)),
+        }
+    },
+}
+
 def zonkTypeListOptTrack(subst: TySubst, ts: List Type, trackRig: Bool, sawRig: Cell Bool): Option (List Type) =
-    mapListOpt(ts, t -> zonkTypeOptTrack(subst, t, trackRig, sawRig))
+    if (!trackRig) zonkTypeListNoTrackOpt(subst, None, ts)
+    else {
+        let cur = cell ts;
+        let idx = cell 0;
+        let firstChanged: Cell (Option (Int, Type)) = cell None;
+        while (match @firstChanged { None -> match @cur { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+            match @cur {
+                Cons(t, rest) -> {
+                    cur <- rest;
+                    match zonkTypeOptTrack(subst, t, true, sawRig) {
+                        Some(t2) -> firstChanged <- Some((@idx, t2)),
+                        None -> idx <- @idx + 1,
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        match @firstChanged {
+            None -> None,
+            Some((chgIdx, chgVal)) -> {
+                let rev: Cell (List Type) = cell Nil;
+                let p = cell ts;
+                let i = cell 0;
+                while (@i < chgIdx) {
+                    match @p {
+                        Cons(h, tl) -> { rev <- Cons(h, @rev); p <- tl; i <- @i + 1 },
+                        Nil -> i <- chgIdx,
+                    }
+                };
+                rev <- Cons(chgVal, @rev);
+                while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+                    match @cur {
+                        Cons(t, rest) -> {
+                            cur <- rest;
+                            match zonkTypeOptTrack(subst, t, true, sawRig) {
+                                Some(t2) -> rev <- Cons(t2, @rev),
+                                None -> rev <- Cons(t, @rev),
+                            }
+                        },
+                        Nil -> (),
+                    }
+                };
+                Some(listRev(@rev))
+            },
+        }
+    }
+
+def zonkTypeListImplOptTrack(subst: TySubst, boundOpt: Option (List String), ts: List Type, sawRig: Cell Bool): Option (List Type) = {
+    let cur = cell ts;
+    let idx = cell 0;
+    let firstChanged: Cell (Option (Int, Type)) = cell None;
+    while (match @firstChanged { None -> match @cur { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+        match @cur {
+            Cons(t, rest) -> {
+                cur <- rest;
+                match zonkTypeImplOptTrack(subst, boundOpt, t, true, sawRig) {
+                    Some(t2) -> firstChanged <- Some((@idx, t2)),
+                    None -> idx <- @idx + 1,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @firstChanged {
+        None -> None,
+        Some((chgIdx, chgVal)) -> {
+            let rev: Cell (List Type) = cell Nil;
+            let p = cell ts;
+            let i = cell 0;
+            while (@i < chgIdx) {
+                match @p {
+                    Cons(h, tl) -> { rev <- Cons(h, @rev); p <- tl; i <- @i + 1 },
+                    Nil -> i <- chgIdx,
+                }
+            };
+            rev <- Cons(chgVal, @rev);
+            while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+                match @cur {
+                    Cons(t, rest) -> {
+                        cur <- rest;
+                        match zonkTypeImplOptTrack(subst, boundOpt, t, true, sawRig) {
+                            Some(t2) -> rev <- Cons(t2, @rev),
+                            None -> rev <- Cons(t, @rev),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            Some(listRev(@rev))
+        },
+    }
+}
 
 def zonkFreshSlotOptTrack(subst: TySubst, slot: Int, trackRig: Bool, sawRig: Cell Bool): Option Type =
     match substGetSlot(subst, slot) {
@@ -2008,26 +2213,24 @@ def normalizeZonkedModeOpt(m: Type, inner: Type, zmOpt: Option Type, ziOpt: Opti
 }
 
 def zonkTypeImplOptTrack(subst: TySubst, boundOpt: Option (List String), ty: Type, trackRig: Bool, sawRig: Cell Bool): Option Type =
-    mapTypeOpt(ty, true, t -> match t {
-        TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
-            let zmOpt = zonkTypeImplOptTrack(subst, boundOpt, m, trackRig, sawRig);
-            let ziOpt = zonkTypeImplOptTrack(subst, boundOpt, inner, trackRig, sawRig);
-            normalizeZonkedModeOpt(m, inner, zmOpt, ziOpt)
-        },
-        TyFresh(slot) -> zonkFreshSlotOptTrack(subst, slot, trackRig, sawRig),
+    if (!trackRig) zonkTypeNoTrackOpt(subst, boundOpt, ty)
+    else match ty {
+        TyVoid -> None,
+        TyCon(_) -> None,
+        TyFresh(slot) -> zonkFreshSlotOptTrack(subst, slot, true, sawRig),
         TyVar(v) -> {
             let isBound = match boundOpt { Some(b) -> listContainsStr(b, v), None -> false };
             if (isBound) {
-                if (trackRig && !@sawRig && isRigVarName(v)) { sawRig <- true };
+                if (!@sawRig && isRigVarName(v)) { sawRig <- true };
                 None
             } else {
-                if (trackRig && !@sawRig && isRigVarName(v)) { sawRig <- true };
+                if (!@sawRig && isRigVarName(v)) { sawRig <- true };
                 if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
                 else match substGet(subst, v) {
                     Some(next) -> match next {
                         TyVoid -> Some(next),
                         TyCon(_) -> Some(next),
-                        _ -> match zonkTypeOptTrack(subst, next, trackRig, sawRig) {
+                        _ -> match zonkTypeOptTrack(subst, next, true, sawRig) {
                             None -> Some(next),
                             Some(resolved) -> {
                                 substInsert(subst, v, resolved);
@@ -2039,61 +2242,161 @@ def zonkTypeImplOptTrack(subst: TySubst, boundOpt: Option (List String), ty: Typ
                 }
             }
         },
-        _ -> None,
-    })
+        TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+            let zmOpt = zonkTypeImplOptTrack(subst, boundOpt, m, true, sawRig);
+            let ziOpt = zonkTypeImplOptTrack(subst, boundOpt, inner, true, sawRig);
+            normalizeZonkedModeOpt(m, inner, zmOpt, ziOpt)
+        },
+        TyComp(b, a) -> match (zonkTypeImplOptTrack(subst, boundOpt, b, true, sawRig), zonkTypeImplOptTrack(subst, boundOpt, a, true, sawRig)) {
+            (None, None) -> None,
+            (Some(b2), None) -> Some(TyComp(b2, a)),
+            (None, Some(a2)) -> Some(TyComp(b, a2)),
+            (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
+        },
+        TyTuple(es) -> match zonkTypeListImplOptTrack(subst, boundOpt, es, sawRig) {
+            Some(es2) -> Some(TyTuple(es2)),
+            None -> None,
+        },
+        TyArr(m, eff, ps, r) -> {
+            let mo = zonkTypeImplOptTrack(subst, boundOpt, m, true, sawRig);
+            let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> zonkTypeImplOptTrack(subst, boundOpt, eff, true, sawRig) };
+            let pso = zonkTypeListImplOptTrack(subst, boundOpt, ps, sawRig);
+            let ro = zonkTypeImplOptTrack(subst, boundOpt, r, true, sawRig);
+            match (mo, eo, pso, ro) {
+                (None, None, None, None) -> None,
+                _ -> Some(TyArr(mo ?? m, eo ?? eff, pso ?? ps, ro ?? r)),
+            }
+        },
+    }
 
 def zonkTypeOptTrack(subst: TySubst, ty: Type, trackRig: Bool, sawRig: Cell Bool): Option Type =
-    zonkTypeImplOptTrack(subst, None, ty, trackRig, sawRig)
+    if (!trackRig) zonkTypeNoTrackOpt(subst, None, ty)
+    else zonkTypeImplOptTrack(subst, None, ty, true, sawRig)
 
 def zonkTypeOpt(subst: TySubst, ty: Type): Option Type =
-    zonkTypeOptTrack(subst, ty, false, cell false)
+    zonkTypeNoTrackOpt(subst, None, ty)
 
 def zonkTypeListOpt(subst: TySubst, ts: List Type): Option (List Type) =
-    zonkTypeListOptTrack(subst, ts, false, cell false)
+    zonkTypeListNoTrackOpt(subst, None, ts)
 
-pub def zonkType(subst: TySubst, ty: Type): Type =
-    if (substLen(subst) == 0) ty
-    else zonkTypeOpt(subst, ty) ?? ty
+pub def zonkType(subst: TySubst, ty: Type): Type = match ty {
+    TyVoid -> ty,
+    TyCon(_) -> ty,
+    _ -> if (substLen(subst) == 0) ty else zonkTypeNoTrackOpt(subst, None, ty) ?? ty,
+}
 
 pub def zonkTypeList(subst: TySubst, ts: List Type): List Type =
     if (substLen(subst) == 0) ts
-    else zonkTypeListOpt(subst, ts) ?? ts
+    else zonkTypeListNoTrackOpt(subst, None, ts) ?? ts
 
 pub def zonkConstraintsExcept(subst: TySubst, bound: List String, cs: List ConstraintSpec): List ConstraintSpec =
     if (substLen(subst) == 0) cs
     else zonkConstraintsExceptOptTrack(subst, bound, cs, false, cell false) ?? cs
 
 pub def zonkScheme(subst: TySubst, scm: Scheme): Scheme =
-    zonkSchemeOptTrack(subst, scm, false, cell false) ?? scm
+    if (substLen(subst) == 0) scm
+    else zonkSchemeOptTrack(subst, scm, false, cell false) ?? scm
 
-def zonkTypeReadOnlyOptImpl(subst: TySubst, boundOpt: Option (List String), ty: Type): Option Type =
-    mapTypeOpt(ty, true, t -> match t {
-        TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
-            let zmOpt = zonkTypeReadOnlyOptImpl(subst, boundOpt, m);
-            let ziOpt = zonkTypeReadOnlyOptImpl(subst, boundOpt, inner);
-            normalizeZonkedModeOpt(m, inner, zmOpt, ziOpt)
+def zonkTypeListReadOnlyOpt(subst: TySubst, boundOpt: Option (List String), ts: List Type): Option (List Type) = {
+    let cur = cell ts;
+    let idx = cell 0;
+    let firstChanged: Cell (Option (Int, Type)) = cell None;
+    while (match @firstChanged { None -> match @cur { Cons(_, _) -> true, Nil -> false }, Some(_) -> false }) {
+        match @cur {
+            Cons(t, rest) -> {
+                cur <- rest;
+                match zonkTypeReadOnlyOptImpl(subst, boundOpt, t) {
+                    Some(t2) -> firstChanged <- Some((@idx, t2)),
+                    None -> idx <- @idx + 1,
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match @firstChanged {
+        None -> None,
+        Some((chgIdx, chgVal)) -> {
+            let rev: Cell (List Type) = cell Nil;
+            let p = cell ts;
+            let i = cell 0;
+            while (@i < chgIdx) {
+                match @p {
+                    Cons(h, tl) -> { rev <- Cons(h, @rev); p <- tl; i <- @i + 1 },
+                    Nil -> i <- chgIdx,
+                }
+            };
+            rev <- Cons(chgVal, @rev);
+            while (match @cur { Cons(_, _) -> true, Nil -> false }) {
+                match @cur {
+                    Cons(t, rest) -> {
+                        cur <- rest;
+                        match zonkTypeReadOnlyOptImpl(subst, boundOpt, t) {
+                            Some(t2) -> rev <- Cons(t2, @rev),
+                            None -> rev <- Cons(t, @rev),
+                        }
+                    },
+                    Nil -> (),
+                }
+            };
+            Some(listRev(@rev))
         },
-        TyFresh(slot) -> match substGetSlot(subst, slot) {
+    }
+}
+
+def zonkTypeReadOnlyOptImpl(subst: TySubst, boundOpt: Option (List String), ty: Type): Option Type = match ty {
+    TyVoid -> None,
+    TyCon(_) -> None,
+    TyFresh(slot) -> match substGetSlot(subst, slot) {
+        Some(next) -> Some(zonkTypeReadOnlyOptImpl(subst, None, next) ?? next),
+        None -> None,
+    },
+    TyVar(v) -> {
+        let isBound = match boundOpt { Some(b) -> listContainsStr(b, v), None -> false };
+        if (isBound) None
+        else if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
+        else match substGet(subst, v) {
             Some(next) -> Some(zonkTypeReadOnlyOptImpl(subst, None, next) ?? next),
             None -> None,
-        },
-        TyVar(v) -> {
-            let isBound = match boundOpt { Some(b) -> listContainsStr(b, v), None -> false };
-            if (isBound) None
-            else if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
-            else match substGet(subst, v) {
-                Some(next) -> Some(zonkTypeReadOnlyOptImpl(subst, None, next) ?? next),
-                None -> None,
-            }
-        },
-        _ -> None,
-    })
+        }
+    },
+    TyComp(TyComp(TyCon("$Mode"), m), inner) -> {
+        let zmOpt = zonkTypeReadOnlyOptImpl(subst, boundOpt, m);
+        let ziOpt = zonkTypeReadOnlyOptImpl(subst, boundOpt, inner);
+        normalizeZonkedModeOpt(m, inner, zmOpt, ziOpt)
+    },
+    TyComp(b, a) -> match (zonkTypeReadOnlyOptImpl(subst, boundOpt, b), zonkTypeReadOnlyOptImpl(subst, boundOpt, a)) {
+        (None, None) -> None,
+        (Some(b2), None) -> Some(TyComp(b2, a)),
+        (None, Some(a2)) -> Some(TyComp(b, a2)),
+        (Some(b2), Some(a2)) -> Some(TyComp(b2, a2)),
+    },
+    TyTuple(es) -> match zonkTypeListReadOnlyOpt(subst, boundOpt, es) {
+        Some(es2) -> Some(TyTuple(es2)),
+        None -> None,
+    },
+    TyArr(m, eff, ps, r) -> {
+        let mo = zonkTypeReadOnlyOptImpl(subst, boundOpt, m);
+        let eo = match eff { TyVoid -> None, TyCon(_) -> None, _ -> zonkTypeReadOnlyOptImpl(subst, boundOpt, eff) };
+        let pso = zonkTypeListReadOnlyOpt(subst, boundOpt, ps);
+        let ro = zonkTypeReadOnlyOptImpl(subst, boundOpt, r);
+        match (mo, eo, pso, ro) {
+            (None, None, None, None) -> None,
+            _ -> Some(TyArr(mo ?? m, eo ?? eff, pso ?? ps, ro ?? r)),
+        }
+    },
+}
 
-pub def zonkTypeReadOnly(subst: TySubst, ty: Type): Type =
-    zonkTypeReadOnlyOptImpl(subst, None, ty) ?? ty
+pub def zonkTypeReadOnly(subst: TySubst, ty: Type): Type = match ty {
+    TyVoid -> ty,
+    TyCon(_) -> ty,
+    _ -> if (substLen(subst) == 0) ty else zonkTypeReadOnlyOptImpl(subst, None, ty) ?? ty,
+}
 
-def zonkTypeExceptReadOnly(subst: TySubst, bound: List String, ty: Type): Type =
-    zonkTypeReadOnlyOptImpl(subst, Some(bound), ty) ?? ty
+def zonkTypeExceptReadOnly(subst: TySubst, bound: List String, ty: Type): Type = match ty {
+    TyVoid -> ty,
+    TyCon(_) -> ty,
+    _ -> if (substLen(subst) == 0) ty else zonkTypeReadOnlyOptImpl(subst, Some(bound), ty) ?? ty,
+}
 
 // Read-only scheme body zonk (zero path-compression writes to `subst`), safe while temporary
 // rigid/FunDep bindings in `tsNamed` are in scope and may be removed via `substRemove`.
@@ -3955,7 +4258,19 @@ def pickExpandedMode(ctx: InferCtx, fixedModeOpt: Option Type): Type = match fix
     None -> freshModeVar(ctx),
 }
 
-def isBuiltinSpan(sp: Span): Bool = diagIsBuiltinFile(sp.fileId)
+pub def ctxIsBuiltinFile(ctx: InferCtx, fileId: Int): Bool =
+    if (fileId <= 0) false
+    else if (!@ctx.mutBuiltinFileCacheActive) diagIsBuiltinFile(fileId)
+    else match mapGet(ctx.mutBuiltinFileCache, fileId) {
+        Some(v) -> v,
+        None -> {
+            let v = diagIsBuiltinFile(fileId);
+            mapInsert(ctx.mutBuiltinFileCache, fileId, v);
+            v
+        },
+    }
+
+def isBuiltinSpan(ctx: InferCtx, sp: Span): Bool = ctxIsBuiltinFile(ctx, sp.fileId)
 
 pub def emitInferWarn(ctx: InferCtx, kind: String, sp: Span, msg: String, hint: String): Void =
     match ctx.pendingWarnsRev {
@@ -3970,7 +4285,7 @@ pub def emitInferWarn(ctx: InferCtx, kind: String, sp: Span, msg: String, hint: 
     }
 
 pub def warnDeprecatedOnce(ctx: InferCtx, sp: Span, key: String, msg: String, hint: String): Void =
-    if (!@ctx.suppressWarnDep && sp.fileId >= 0 && !isBuiltinSpan(sp)) {
+    if (!@ctx.suppressWarnDep && sp.fileId >= 0 && !isBuiltinSpan(ctx, sp)) {
         match ctx.pendingWarnsRev {
             Some(buf) ->
                 buf <- Cons(PendingWarn {
@@ -6493,6 +6808,8 @@ pub data InferProgEnv {
     ipeEffectsActive: Cell Bool,
     ipeEffStdlibDefs: Map String Bool,
     ipeAutoConceptOk: Cell (Option (Map String AutoOkEntry)),
+    ipeBuiltinFileCache: Map Int Bool,
+    ipeBuiltinFileCacheActive: Cell Bool,
     ipeIsFreestanding: Bool,
 }
 
@@ -6536,6 +6853,8 @@ pub def emptyInferProgEnv(prealloc: Bool, freestanding: Bool): InferProgEnv = In
     ipeEffectsActive: cell false,
     ipeEffStdlibDefs: mapNew(),
     ipeAutoConceptOk: cell None,
+    ipeBuiltinFileCache: mapNew(),
+    ipeBuiltinFileCacheActive: cell false,
     ipeIsFreestanding: freestanding,
 }
 
@@ -6639,6 +6958,8 @@ pub def mkInferCtx(prog: InferProgEnv, scratch: DefScratchpad): InferCtx = Infer
     autoOwnQDepsRev: cell None,
     autoChildEntriesRev: cell None,
     autoFragSeq: cell 0,
+    mutBuiltinFileCache: prog.ipeBuiltinFileCache,
+    mutBuiltinFileCacheActive: prog.ipeBuiltinFileCacheActive,
     isFreestanding: prog.ipeIsFreestanding,
 }
 

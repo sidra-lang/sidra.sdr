@@ -1326,10 +1326,10 @@ def _submit_d1_tasks(
         ], 1),
         (repo_root / "src" / "codegen" / "rc_layout.sdr", [
             "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
-            "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcDropDescChildPolicy",
-            "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
+            "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcPtrSiteInlineStep",
+            "rcDropDescChildPolicy", "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
             "rcDescEntryCanReuse",
-        ], 13),
+        ], 14),
     ]:
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
@@ -2803,6 +2803,30 @@ def _submit_d1_rc_w1_w3(
                 "= if (existingDropSym == candDropSym && existingBytes == candBytes) RderReuseExisting",
                 "rcDescEntryCanReuse",
             ),
+            (
+                "p5_ptr_step_inlines_cycle",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "rcPtrSiteInlineStep",
+            ),
+            (
+                "p5_ptr_step_inlines_nonrec_outer",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "    let lim = if (loopDepth > 0) loopBudget else recBudget;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "rcPtrSiteInlineStep",
+            ),
+            (
+                "p5_ptr_step_rec_uses_loop_budget",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "    let lim = if (loopDepth > 0 || isSelfRec) loopBudget else 0;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "rcPtrSiteInlineStep",
+            ),
+            (
+                "p5_ptr_step_exceeds_budget",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)",
+                "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn <= lim) (RcCallInline, usedInFn + 1)",
+                "rcPtrSiteInlineStep",
+            ),
         ]
 
         def _run_p4_layout_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
@@ -2975,12 +2999,24 @@ def _submit_d1_rc_w4_w5(
             "= (meta & 4095) < 31",
             "= (meta & 2047) < 31",
         ),
+        (
+            "rck_fast_budget_accepts_zero",
+            "= if (rawBudget >= 1 && rawBudget <= 1073741824) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
+            "= if (rawBudget >= 0 && rawBudget <= 1073741824) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
+        ),
+        (
+            "rck_fast_budget_accepts_overflow",
+            "= if (rawBudget >= 1 && rawBudget <= 1073741824) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
+            "= if (rawBudget >= 1) (true, rawBudget)\n  else (false, rcDropDefaultStepBudget())",
+        ),
     ]
     if run_mutants:
         rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
         rck_expected_fn = {
             "rck_meta_fast_leaf_admits_large": "rcMetaIsFastSmallLeaf",
             "rck_meta_fast_node_ignores_deferred": "rcMetaIsFastSmallNode",
+            "rck_fast_budget_accepts_zero": "rcDropFastBudgetFromRaw",
+            "rck_fast_budget_accepts_overflow": "rcDropFastBudgetFromRaw",
         }
 
         def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
