@@ -1,0 +1,1178 @@
+/// Pure Sidra `compiletest` compiler test driver (Phase 1).
+///
+/// Recursively discovers `**/*.sdr` declarative test files under `--dir` (default
+/// `tests/cases`), parses header directives (`// @mode:`, `// @flags:`,
+/// `// @expect-stdout:`, `// @expect-stdout-file:`, `// @expect-stderr:`,
+/// `// @expect-ir:`, `// @forbid-ir:`, `// @expect-verify-fail:`), executes tests
+/// in isolated temporary directories with optional `-j <N>` parallelism, sharding,
+/// filtering, and timeouts, and reports compact diffs on failure.
+
+use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin, parseInt, isSpaceByte}
+use std.list.{listLen, listRev, listAppend}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.path.{pathJoin, pathDirname}
+use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
+use sys.env.{argCount, argAt, getEnv}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, removeDirAll}
+use sys.io.{eprintLn}
+use sys.proc.{command, runTimeout, ExitStatus, Exited, Signaled, exit}
+use sys.time.{nowMs, monotonicMs, monotonicNanos}
+use std.codec.{Value}
+use compiletest.kernel.{
+    TestMode, ModeRun, ModeCheck, ModeCheckFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
+    ParsePhase, DpHeader,
+    DirectiveKind, DkMode, DkFlags, DkExpectStdout, DkExpectStdoutFile,
+    DkExpectStderr, DkExpectIr, DkForbidIr, DkExpectVerifyFail,
+    DirectiveFlags, emptyDirectiveFlags,
+    DirectiveErr, DeOk, DeMalformedVerifyFailSpec,
+    ExecOutcome, ExExited, ExSignaled, ExTimedOut, ExSpawnErr,
+    FailReason, FrNone, FrTimeout, FrSpawnErr, FrSignaled, FrCompileFailed,
+    FrUnexpectedSuccess, FrNonZeroExit, FrStdoutMismatch, FrStderrMissing,
+    FrIrMissing, FrIrForbidden, FrJsonParseErr, FrVerifyOkFalse,
+    FrVerifyOkUnexpected, FrVerifySpecMissing,
+    parseMode, modeName, classifyDirectiveKey, directiveErrLabel,
+    stepDirectiveLine, applyDirective, finishDirectiveParse,
+    isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
+    evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel,
+    obligationMatchesSpec
+}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr}
+use compiletest.diff.formatLineDiff
+
+// ============================================================================
+// Data Types
+// ============================================================================
+
+data VerifyFailSpec {
+    vfFn: String,
+    vfReason: String,
+}
+
+data TestSpec {
+    tsPath: String,
+    tsRelPath: String,
+    tsMode: TestMode,
+    tsFlags: List String,
+    tsHasStdout: Bool,
+    tsExpectStdout: String,
+    tsExpectStderr: List String,
+    tsExpectIr: List String,
+    tsForbidIr: List String,
+    tsExpectVerifyFail: List VerifyFailSpec,
+}
+
+data TestResult {
+    trRelPath: String,
+    trMode: TestMode,
+    trReason: FailReason,
+    trDetail: String,
+    trDurationMs: Int,
+}
+
+data CliConfig {
+    ccDir: String,
+    ccCompiler: String,
+    ccRuntime: String,
+    ccFilter: String,
+    ccJobs: Int,
+    ccShardIdx: Int,
+    ccShardTotal: Int,
+    ccTimeoutSec: Int,
+    ccListOnly: Bool,
+    ccVerbose: Bool,
+    ccKeepTmp: Bool,
+    ccShowHelp: Bool,
+}
+
+// ============================================================================
+// String & Shell-Argument Helpers
+// ============================================================================
+
+def normalizeNewlines(s: String): String = {
+    let n = strLen(s);
+    let buf = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b == 13 && @i + 1 < n && strByteAt(s, @i + 1) == 10) {
+            i <- @i + 1
+        } else {
+            bytesPushByte(buf, b);
+            i <- @i + 1
+        }
+    };
+    bytesToString(buf)
+}
+
+def stripOneTrailingNewline(s: String): String = {
+    let norm = normalizeNewlines(s);
+    let n = strLen(norm);
+    if (n > 0 && strByteAt(norm, n - 1) == 10) strSlice(norm, 0, n - 1)
+    else norm
+}
+
+def splitFlags(raw: String): Result (List String) String = {
+    let n = strLen(raw);
+    let i = cell 0;
+    let outRev: Cell (List String) = cell Nil;
+    let errMsg = cell "";
+    while (@i < n && @errMsg == "") {
+        while (@i < n && isSpaceByte(strByteAt(raw, @i))) {
+            i <- @i + 1
+        };
+        if (@i >= n) break;
+        let buf = bytesNew();
+        let quote = cell 0;
+        let closed = cell true;
+        while (@i < n && @errMsg == "") {
+            let b = strByteAt(raw, @i);
+            if (@quote == 0) {
+                if (isSpaceByte(b)) {
+                    break
+                } else if (b == 34 || b == 39) {
+                    quote <- b;
+                    closed <- false;
+                    i <- @i + 1
+                } else if (b == 92 && @i + 1 < n) {
+                    bytesPushByte(buf, strByteAt(raw, @i + 1));
+                    i <- @i + 2
+                } else {
+                    bytesPushByte(buf, b);
+                    i <- @i + 1
+                }
+            } else if (@quote == 39) {
+                // Single-quoted segment: literal bytes until closing '\''
+                if (b == 39) {
+                    quote <- 0;
+                    closed <- true;
+                    i <- @i + 1
+                } else {
+                    bytesPushByte(buf, b);
+                    i <- @i + 1
+                }
+            } else {
+                // Double-quoted segment
+                if (b == 34) {
+                    quote <- 0;
+                    closed <- true;
+                    i <- @i + 1
+                } else if (b == 92 && @i + 1 < n) {
+                    bytesPushByte(buf, strByteAt(raw, @i + 1));
+                    i <- @i + 2
+                } else {
+                    bytesPushByte(buf, b);
+                    i <- @i + 1
+                }
+            }
+        };
+        if (!@closed) errMsg <- "unterminated quote in @flags"
+        else outRev <- Cons(bytesToString(buf), @outRev)
+    };
+    if (@errMsg != "") Err(@errMsg)
+    else Ok(listRev(@outRev))
+}
+
+def splitLines(src: String): List String = {
+    let norm = normalizeNewlines(src);
+    let n = strLen(norm);
+    let linesRev: Cell (List String) = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(norm, @i) == 10) {
+            linesRev <- Cons(strSlice(norm, @start, @i), @linesRev);
+            start <- @i + 1
+        };
+        i <- @i + 1
+    };
+    if (@start < n) {
+        linesRev <- Cons(strSlice(norm, @start, n), @linesRev)
+    };
+    listRev(@linesRev)
+}
+
+def parseVerifyFailSpec(raw: String): Option VerifyFailSpec = {
+    match splitFlags(raw) {
+        Err(_) -> None,
+        Ok(tokens) -> {
+            let fnName = cell "";
+            let reason = cell "";
+            let ok = cell true;
+            let cur = cell tokens;
+            let done = cell false;
+            while (!@done && @ok) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(tok, rest) -> {
+                        if (strStartsWith(tok, "fn=")) {
+                            let v = strTrim(strSlice(tok, 3, strLen(tok)));
+                            if (v == "" || @fnName != "") ok <- false
+                            else fnName <- v
+                        } else if (strStartsWith(tok, "reason=")) {
+                            let v = strTrim(strSlice(tok, 7, strLen(tok)));
+                            if (v == "" || @reason != "") ok <- false
+                            else reason <- v
+                        } else {
+                            ok <- false
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            if (@ok && @fnName != "" && @reason != "")
+                Some(VerifyFailSpec { vfFn: @fnName, vfReason: @reason })
+            else None
+        },
+    }
+}
+
+// ============================================================================
+// Directive Parser (Driven by `compiletest.kernel`)
+// ============================================================================
+
+def findColonIndex(s: String): Int = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell -1;
+    while (@i < n && @found < 0) {
+        if (strByteAt(s, @i) == 58) found <- @i
+        else i <- @i + 1
+    };
+    @found
+}
+
+def parseTestFile(absPath: String, relPath: String): Result TestSpec String = {
+    match readFile(absPath) {
+        Err(e) -> Err(f"failed to read {relPath}: {e}"),
+        Ok(src) -> {
+            let lines = splitLines(src);
+            let phase: Cell ParsePhase = cell DpHeader;
+            let flags: Cell DirectiveFlags = cell emptyDirectiveFlags();
+            let extraFlagsRev: Cell (List String) = cell Nil;
+            let stdoutLinesRev: Cell (List String) = cell Nil;
+            let stdoutFile = cell "";
+            let stderrRev: Cell (List String) = cell Nil;
+            let expectIrRev: Cell (List String) = cell Nil;
+            let forbidIrRev: Cell (List String) = cell Nil;
+            let verifyFailRev: Cell (List VerifyFailSpec) = cell Nil;
+            let errMsg = cell "";
+            let lineNo = cell 0;
+            let cur = cell lines;
+            let done = cell false;
+
+            while (!@done && @errMsg == "") {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(rawLine, rest) -> {
+                        lineNo <- @lineNo + 1;
+                        let trimmed = strTrim(rawLine);
+                        let isBlank = trimmed == "";
+                        let isComment = strStartsWith(trimmed, "//");
+                        let afterSlash =
+                            if (isComment) strTrim(strSlice(trimmed, 2, strLen(trimmed)))
+                            else "";
+                        let isDirective = isComment && strStartsWith(afterSlash, "@");
+                        let (nextPhase, shouldParse) =
+                            stepDirectiveLine(@phase, isBlank || isComment, isDirective);
+                        phase <- nextPhase;
+                        if (shouldParse) {
+                            let body = strSlice(afterSlash, 1, strLen(afterSlash));
+                            let colonIdx = findColonIndex(body);
+                            if (colonIdx <= 0) {
+                                errMsg <- f"{relPath}:{@lineNo}: malformed directive (expected '// @key: value')"
+                            } else {
+                                let key = strTrim(strSlice(body, 0, colonIdx));
+                                let rawVal = strSlice(body, colonIdx + 1, strLen(body));
+                                let val = strTrim(rawVal);
+                                let kind = classifyDirectiveKey(key);
+                                let hasVal = val != "";
+                                let parsedMode = if (kind == DkMode) parseMode(val) else None;
+                                let (nextFlags, derr) = applyDirective(@flags, kind, hasVal, parsedMode);
+                                if (derr != DeOk) {
+                                    errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@{key}')"
+                                } else {
+                                    flags <- nextFlags;
+                                    match kind {
+                                        DkMode -> (),
+                                        DkFlags ->
+                                            match splitFlags(val) {
+                                                Err(fe) -> errMsg <- f"{relPath}:{@lineNo}: {fe}",
+                                                Ok(toks) -> extraFlagsRev <- listAppend(listRev(toks), @extraFlagsRev),
+                                            },
+                                        DkExpectStdout -> {
+                                            // Preserve a single leading space after ':' only if explicitly double-quoted?
+                                            // Here trimmed value matches standard compiletest lines cleanly.
+                                            stdoutLinesRev <- Cons(val, @stdoutLinesRev)
+                                        },
+                                        DkExpectStdoutFile -> stdoutFile <- val,
+                                        DkExpectStderr -> stderrRev <- Cons(val, @stderrRev),
+                                        DkExpectIr -> expectIrRev <- Cons(val, @expectIrRev),
+                                        DkForbidIr -> forbidIrRev <- Cons(val, @forbidIrRev),
+                                        DkExpectVerifyFail ->
+                                            match parseVerifyFailSpec(val) {
+                                                None -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeMalformedVerifyFailSpec)}",
+                                                Some(spec) -> verifyFailRev <- Cons(spec, @verifyFailRev),
+                                            },
+                                        _ -> errMsg <- f"{relPath}:{@lineNo}: unknown directive '@{key}'",
+                                    }
+                                }
+                            }
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+
+            if (@errMsg != "") Err(@errMsg)
+            else {
+                let finalErr = finishDirectiveParse(@flags);
+                if (finalErr != DeOk) {
+                    Err(f"{relPath}: {directiveErrLabel(finalErr)}")
+                } else {
+                    let st = @flags;
+                    let resolvedStdout =
+                        if (st.dfHasStdoutFile) {
+                            let fullStdoutPath = pathJoin(pathDirname(absPath), @stdoutFile);
+                            match readFile(fullStdoutPath) {
+                                Err(re) -> Err(f"{relPath}: failed to read @expect-stdout-file '{@stdoutFile}': {re}"),
+                                Ok(content) -> Ok((true, stripOneTrailingNewline(content))),
+                            }
+                        } else if (st.dfHasStdout) {
+                            Ok((true, strJoin(listRev(@stdoutLinesRev), "\n")))
+                        } else {
+                            Ok((false, ""))
+                        };
+                    match resolvedStdout {
+                        Err(e) -> Err(e),
+                        Ok((hasStdout, expectStdout)) -> Ok(TestSpec {
+                            tsPath: absPath,
+                            tsRelPath: relPath,
+                            tsMode: st.dfMode,
+                            tsFlags: listRev(@extraFlagsRev),
+                            tsHasStdout: hasStdout,
+                            tsExpectStdout: expectStdout,
+                            tsExpectStderr: listRev(@stderrRev),
+                            tsExpectIr: listRev(@expectIrRev),
+                            tsForbidIr: listRev(@forbidIrRev),
+                            tsExpectVerifyFail: listRev(@verifyFailRev),
+                        }),
+                    }
+                }
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Recursive Discovery & Deterministic Sorting
+// ============================================================================
+
+def sortStrings(items: List String): List String = {
+    let v: Vec String = vecNew();
+    let cur = cell items;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(s, rest) -> {
+                vecPush(v, s);
+                cur <- rest
+            },
+        }
+    };
+    let n = vecLen(v);
+    let i = cell 1;
+    while (@i < n) {
+        let key = vecAt(v, @i);
+        let j = cell (@i - 1);
+        while (@j >= 0 && vecAt(v, @j) > key) {
+            vecSet(v, @j + 1, vecAt(v, @j));
+            j <- @j - 1
+        };
+        vecSet(v, @j + 1, key);
+        i <- @i + 1
+    };
+    vecToList(v)
+}
+
+def discoverRecursive(baseDir: String, relPrefix: String, out: Vec (String, String)): Result Void String = {
+    match readDir(baseDir) {
+        Err(e) -> Err(f"failed to read directory '{baseDir}': {e}"),
+        Ok(rawEntries) -> {
+            let entries = sortStrings(rawEntries);
+            let cur = cell entries;
+            let errMsg = cell "";
+            let done = cell false;
+            while (!@done && @errMsg == "") {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(name, rest) -> {
+                        if (name != "." && name != "..") {
+                            let full = pathJoin(baseDir, name);
+                            let rel = if (relPrefix == "") name else pathJoin(relPrefix, name);
+                            if (isDir(full)) {
+                                match discoverRecursive(full, rel, out) {
+                                    Err(de) -> errMsg <- de,
+                                    Ok(()) -> (),
+                                }
+                            } else if (strEndsWith(name, ".sdr")) {
+                                vecPush(out, (full, rel))
+                            }
+                        };
+                        cur <- rest
+                    },
+                }
+            };
+            if (@errMsg != "") Err(@errMsg) else Ok(())
+        },
+    }
+}
+
+// ============================================================================
+// Expectation Helpers & Subprocess Execution
+// ============================================================================
+
+def execWithTimeout(program: String, args: List String, timeoutMs: Int): (ExecOutcome, String, String) = {
+    let cmd = command(program, args);
+    match runTimeout(cmd, timeoutMs) {
+        Err(err) -> (ExSpawnErr, "", err),
+        Ok(None) -> (ExTimedOut, "", f"timed out after {timeoutMs}ms"),
+        Ok(Some(out)) -> {
+            let ex = match out.status {
+                Exited(code) -> ExExited(code),
+                Signaled(sig) -> ExSignaled(sig),
+            };
+            (ex, out.stdout, out.stderr)
+        },
+    }
+}
+
+def checkAllSubstringsPresent(hay: String, needles: List String): Option String = match needles {
+    Nil -> None,
+    Cons(needle, rest) ->
+        if (strContains(hay, needle)) checkAllSubstringsPresent(hay, rest)
+        else Some(needle),
+}
+
+def checkAllSubstringsAbsent(hay: String, needles: List String): Option String = match needles {
+    Nil -> None,
+    Cons(needle, rest) ->
+        if (!strContains(hay, needle)) checkAllSubstringsAbsent(hay, rest)
+        else Some(needle),
+}
+
+def verifyExpectationsMatch(root: Value, specs: List VerifyFailSpec): (Bool, String) = {
+    match jsonObjGet(root, "obligations") {
+        None -> (false, "missing 'obligations' array in verify JSON"),
+        Some(obsVal) -> match jsonAsArr(obsVal) {
+            None -> (false, "'obligations' field is not an array"),
+            Some(obsList) -> {
+                let cur = cell specs;
+                let missing = cell "";
+                let done = cell false;
+                while (!@done && @missing == "") {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(spec, rest) -> {
+                            let matched = cell false;
+                            let oCur = cell obsList;
+                            let oDone = cell false;
+                            while (!@oDone && !@matched) {
+                                match @oCur {
+                                    Nil -> oDone <- true,
+                                    Cons(ob, oRest) -> {
+                                        let stOk = match jsonObjGet(ob, "status") {
+                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == "failed", None -> false },
+                                            None -> false,
+                                        };
+                                        let fnOk = match jsonObjGet(ob, "fn") {
+                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == spec.vfFn, None -> false },
+                                            None -> false,
+                                        };
+                                        let rsnOk = match jsonObjGet(ob, "reason") {
+                                            Some(v) -> match jsonAsStr(v) { Some(s) -> s == spec.vfReason, None -> false },
+                                            None -> false,
+                                        };
+                                        if (obligationMatchesSpec(stOk, fnOk, rsnOk)) {
+                                            matched <- true
+                                        };
+                                        oCur <- oRest
+                                    },
+                                }
+                            };
+                            if (!@matched) {
+                                missing <- f"expected failed obligation fn={spec.vfFn} reason={spec.vfReason} not found"
+                            };
+                            cur <- rest
+                        },
+                    }
+                };
+                if (@missing == "") (true, "")
+                else (false, @missing)
+            },
+        },
+    }
+}
+
+def extractVerifyJsonMeta(stdout: String): (Bool, Bool, Option Value, String) = {
+    let trimmed = strTrim(stdout);
+    match parseJson(trimmed) {
+        Err(e) -> (false, false, None, f"failed to parse verify JSON: {e}"),
+        Ok(root) -> {
+            let schemaOk = match jsonObjGet(root, "schema_version") {
+                Some(v) -> match jsonAsInt(v) { Some(n) -> n == 2, None -> false },
+                None -> false,
+            };
+            if (!schemaOk) (false, false, Some(root), "verify JSON missing schema_version == 2")
+            else match jsonObjGet(root, "ok") {
+                Some(v) -> match jsonAsBool(v) {
+                    Some(b) -> (true, b, Some(root), ""),
+                    None -> (false, false, Some(root), "verify JSON 'ok' field is not a bool"),
+                },
+                None -> (false, false, Some(root), "verify JSON missing 'ok' field"),
+            }
+        },
+    }
+}
+
+def formatSnippet(label: String, text: String): String = {
+    let trimmed = strTrim(text);
+    if (trimmed == "") ""
+    else f"  {label}:\n    {trimmed}\n"
+}
+
+def summarizeFailedObligations(rootOpt: Option Value): String = match rootOpt {
+    None -> "",
+    Some(root) -> match jsonObjGet(root, "obligations") {
+        None -> "",
+        Some(obsVal) -> match jsonAsArr(obsVal) {
+            None -> "",
+            Some(obs) -> {
+                let buf = bytesNew();
+                let cur = cell obs;
+                let done = cell false;
+                while (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(ob, rest) -> {
+                            let st = match jsonObjGet(ob, "status") {
+                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
+                                None -> "?",
+                            };
+                            let fnNm = match jsonObjGet(ob, "fn") {
+                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
+                                None -> "?",
+                            };
+                            let rsn = match jsonObjGet(ob, "reason") {
+                                Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "?" },
+                                None -> "?",
+                            };
+                            if (st != "proved") {
+                                bytesPushStr(buf, f"    - fn={fnNm} status={st} reason={rsn}\n")
+                            };
+                            cur <- rest
+                        },
+                    }
+                };
+                bytesToString(buf)
+            },
+        },
+    },
+}
+
+def makeTempDir(runNonce: String, idx: Int): String = {
+    let baseTmp = match getEnv("TMPDIR") {
+        Some(t) -> if (strTrim(t) != "") t else "/tmp",
+        None -> "/tmp",
+    };
+    pathJoin(baseTmp, f"sidra_compiletest_{runNonce}_{idx}")
+}
+
+def runSingleTest(
+    spec: TestSpec,
+    compiler: String,
+    runtime: String,
+    timeoutMs: Int,
+    runNonce: String,
+    idx: Int,
+    keepTmp: Bool
+): TestResult = {
+    let t0 = monotonicMs();
+    let tmpDir = makeTempDir(runNonce, idx);
+    let mkRes = mkdirAll(tmpDir);
+    match mkRes {
+        Err(e) -> TestResult {
+            trRelPath: spec.tsRelPath,
+            trMode: spec.tsMode,
+            trReason: FrSpawnErr,
+            trDetail: f"failed to create temp dir '{tmpDir}': {e}",
+            trDurationMs: monotonicMs() - t0,
+        },
+        Ok(()) -> {
+            defer {
+                if (!keepTmp) {
+                    let _ = removeDirAll(tmpDir);
+                    ()
+                }
+            };
+            let (reason, detail) = match spec.tsMode {
+                ModeRun -> {
+                    let outBin = pathJoin(tmpDir, "test_bin");
+                    let buildArgs = listAppend(
+                        ["build", "--no-project", "--runtime", runtime],
+                        listAppend(spec.tsFlags, ["-o", outBin, spec.tsPath])
+                    );
+                    let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, timeoutMs);
+                    let bVerdict = evalCompileStepVerdict(bExec);
+                    if (bVerdict != FrNone) {
+                        (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
+                    } else {
+                        let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, timeoutMs);
+                        let normOut = stripOneTrailingNewline(rOut);
+                        let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
+                        let missingErr = checkAllSubstringsPresent(rErr, spec.tsExpectStderr);
+                        let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                        let verdict = evalModeVerdict(ModeRun, rExec, stdoutOk, stderrOk, true, true, true, true, true);
+                        let det =
+                            if (verdict == FrStdoutMismatch) {
+                                f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
+                                    + formatSnippet("stderr", rErr)
+                            } else if (verdict == FrStderrMissing) {
+                                let m = match missingErr { Some(s) -> s, None -> "" };
+                                f"  missing stderr substring: {m}\n" + formatSnippet("stderr", rErr)
+                            } else if (!isPassVerdict(verdict)) {
+                                formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
+                            } else "";
+                        (verdict, det)
+                    }
+                },
+                ModeCheck -> {
+                    let args = listAppend(["check", "--no-project"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let verdict = evalModeVerdict(ModeCheck, exec, true, stderrOk, true, true, true, true, true);
+                    let det =
+                        if (verdict == FrStderrMissing) {
+                            let m = match missingErr { Some(s) -> s, None -> "" };
+                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (!isPassVerdict(verdict)) {
+                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else "";
+                    (verdict, det)
+                },
+                ModeCheckFail -> {
+                    let args = listAppend(["check", "--no-project"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let verdict = evalModeVerdict(ModeCheckFail, exec, true, stderrOk, true, true, true, true, true);
+                    let det =
+                        if (verdict == FrUnexpectedSuccess) {
+                            "  expected non-zero exit from `sidra check`, but it succeeded\n"
+                                + formatSnippet("stdout", out)
+                                + formatSnippet("stderr", err)
+                        } else if (verdict == FrStderrMissing) {
+                            let m = match missingErr { Some(s) -> s, None -> "" };
+                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (!isPassVerdict(verdict)) {
+                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else "";
+                    (verdict, det)
+                },
+                ModeIr -> {
+                    let outLl = pathJoin(tmpDir, "out.ll");
+                    let args = listAppend(["--no-project", "-e"], listAppend(spec.tsFlags, ["-o", outLl, spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let irRead = match exec {
+                        ExExited(code) -> if (code == 0) readFile(outLl) else Ok(""),
+                        _ -> Ok(""),
+                    };
+                    match irRead {
+                        Err(re) -> (FrSpawnErr, f"  failed to read emitted IR '{outLl}': {re}\n"),
+                        Ok(irText) -> {
+                            let missingIr = checkAllSubstringsPresent(irText, spec.tsExpectIr);
+                            let badIr = checkAllSubstringsAbsent(irText, spec.tsForbidIr);
+                            let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                            let irExpectOk = match missingIr { None -> true, Some(_) -> false };
+                            let irForbidOk = match badIr { None -> true, Some(_) -> false };
+                            let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                            let verdict = evalModeVerdict(ModeIr, exec, true, stderrOk, irExpectOk, irForbidOk, true, true, true);
+                            let det =
+                                if (verdict == FrIrMissing) {
+                                    let m = match missingIr { Some(s) -> s, None -> "" };
+                                    f"  missing expected IR substring: {m}\n"
+                                } else if (verdict == FrIrForbidden) {
+                                    let m = match badIr { Some(s) -> s, None -> "" };
+                                    f"  found forbidden IR substring: {m}\n"
+                                } else if (verdict == FrStderrMissing) {
+                                    let m = match missingErr { Some(s) -> s, None -> "" };
+                                    f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                                } else if (!isPassVerdict(verdict)) {
+                                    formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                                } else "";
+                            (verdict, det)
+                        },
+                    }
+                },
+                ModeVerifyOk -> {
+                    let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let (jsonValid, verifyOk, rootOpt, jsonErr) = extractVerifyJsonMeta(out);
+                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let verdict = evalModeVerdict(ModeVerifyOk, exec, true, stderrOk, true, true, jsonValid, verifyOk, true);
+                    let det =
+                        if (verdict == FrJsonParseErr) {
+                            f"  {jsonErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else if (verdict == FrVerifyOkFalse) {
+                            let obs = summarizeFailedObligations(rootOpt);
+                            f"  verify reported ok=false:\n{obs}"
+                        } else if (verdict == FrStderrMissing) {
+                            let m = match missingErr { Some(s) -> s, None -> "" };
+                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (!isPassVerdict(verdict)) {
+                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else "";
+                    (verdict, det)
+                },
+                ModeVerifyFail -> {
+                    let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
+                    let (exec, out, err) = execWithTimeout(compiler, args, timeoutMs);
+                    let (jsonValid, verifyOk, rootOpt, jsonErr) = extractVerifyJsonMeta(out);
+                    let (matchOk, matchErr) = match rootOpt {
+                        Some(root) ->
+                            if (jsonValid) verifyExpectationsMatch(root, spec.tsExpectVerifyFail)
+                            else (false, jsonErr),
+                        None -> (false, jsonErr),
+                    };
+                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let verdict = evalModeVerdict(ModeVerifyFail, exec, true, stderrOk, true, true, jsonValid, verifyOk, matchOk);
+                    let det =
+                        if (verdict == FrUnexpectedSuccess) {
+                            "  expected verify failure (non-zero exit), but verify succeeded\n"
+                                + formatSnippet("stdout", out)
+                        } else if (verdict == FrJsonParseErr) {
+                            f"  {jsonErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else if (verdict == FrVerifyOkUnexpected) {
+                            "  verify exited non-zero but JSON reported ok=true\n" + formatSnippet("stdout", out)
+                        } else if (verdict == FrVerifySpecMissing) {
+                            let obs = summarizeFailedObligations(rootOpt);
+                            f"  {matchErr}\n  actual non-proved obligations:\n{obs}"
+                        } else if (verdict == FrStderrMissing) {
+                            let m = match missingErr { Some(s) -> s, None -> "" };
+                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (!isPassVerdict(verdict)) {
+                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else "";
+                    (verdict, det)
+                },
+            };
+            TestResult {
+                trRelPath: spec.tsRelPath,
+                trMode: spec.tsMode,
+                trReason: reason,
+                trDetail: detail,
+                trDurationMs: monotonicMs() - t0,
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Parallel Execution Pool
+// ============================================================================
+
+def executeAllTests(
+    specs: List TestSpec,
+    compiler: String,
+    runtime: String,
+    timeoutMs: Int,
+    jobs: Int,
+    runNonce: String,
+    keepTmp: Bool
+): List TestResult = {
+    let total = listLen(specs);
+    if (total == 0) Nil
+    else if (jobs <= 1 || total == 1) {
+        let outRev: Cell (List TestResult) = cell Nil;
+        let cur = cell specs;
+        let idx = cell 0;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons(sp, rest) -> {
+                    outRev <- Cons(runSingleTest(sp, compiler, runtime, timeoutMs, runNonce, @idx, keepTmp), @outRev);
+                    idx <- @idx + 1;
+                    cur <- rest
+                },
+            }
+        };
+        listRev(@outRev)
+    } else {
+        let arr = immArrayFromList(specs);
+        let workerCount = if (jobs < total) jobs else total;
+        let nextIdx = atomicNew(0);
+        let resultsCh = chanUnbounded();
+        let workersRev = cell Nil;
+        let w = cell 0;
+        while (@w < workerCount) {
+            let t = spawn(() -> {
+                let keepGoing = cell true;
+                while (@keepGoing) {
+                    let i = atomicAdd(nextIdx, 1);
+                    if (i >= total) {
+                        keepGoing <- false
+                    } else {
+                        let sp = immArrayGet(arr, i);
+                        let res = runSingleTest(sp, compiler, runtime, timeoutMs, runNonce, i, keepTmp);
+                        let _ = chanSend(resultsCh, (i, res));
+                        ()
+                    }
+                };
+                ()
+            });
+            workersRev <- Cons(t, @workersRev);
+            w <- @w + 1
+        };
+        let placeholder = TestResult {
+            trRelPath: "",
+            trMode: ModeRun,
+            trReason: FrNone,
+            trDetail: "",
+            trDurationMs: 0,
+        };
+        let ordered = arrayNew(total, placeholder);
+        let received = cell 0;
+        while (@received < total) {
+            match chanRecv(resultsCh) {
+                Some((i, res)) -> {
+                    arraySet(ordered, i, res);
+                    received <- @received + 1
+                },
+                None -> received <- total,
+            }
+        };
+        let wCur = cell @workersRev;
+        let wDone = cell false;
+        while (!@wDone) {
+            match @wCur {
+                Nil -> wDone <- true,
+                Cons(t, rest) -> {
+                    await(t);
+                    wCur <- rest
+                },
+            }
+        };
+        let outRev: Cell (List TestResult) = cell Nil;
+        let k = cell (total - 1);
+        while (@k >= 0) {
+            outRev <- Cons(arrayGet(ordered, @k), @outRev);
+            k <- @k - 1
+        };
+        @outRev
+    }
+}
+
+def immArrayFromList(xs: List TestSpec): ImmArray TestSpec = {
+    match xs {
+        Nil -> panic("immArrayFromList called on empty list"),
+        Cons(first, _) -> {
+            let n = listLen(xs);
+            let a = arrayNew(n, first);
+            let cur = cell xs;
+            let i = cell 0;
+            let done = cell false;
+            while (!@done) {
+                match @cur {
+                    Nil -> done <- true,
+                    Cons(item, rest) -> {
+                        arraySet(a, @i, item);
+                        i <- @i + 1;
+                        cur <- rest
+                    },
+                }
+            };
+            arrayFreeze(a)
+        },
+    }
+}
+
+// ============================================================================
+// CLI Argument Parsing
+// ============================================================================
+
+def printUsage(): Void = {
+    printLn("compiletest — declarative pure-Sidra compiler test driver");
+    printLn("");
+    printLn("Usage:");
+    printLn("  compiletest [options]");
+    printLn("");
+    printLn("Options:");
+    printLn("  --dir <path>         Root directory of .sdr test cases (default: tests/cases)");
+    printLn("  -j, --jobs <N>       Parallel worker count (default: auto up to CPU count)");
+    printLn("  --filter <substr>    Run only tests whose relative path contains <substr>");
+    printLn("  --shard <i/n>        Run 0-based shard i of n (0 <= i < n, n >= 1)");
+    printLn("  --timeout <sec>      Per-test subprocess timeout in seconds (default: 30)");
+    printLn("  --compiler <path>    Path to sidra compiler (default: $SIDRA_BIN or ./build/sidra2)");
+    printLn("  --runtime <path>     Path to runtime archive (default: $SIDRA_RUNTIME or ./build/libsidra_runtime.a)");
+    printLn("  --list               List selected tests without executing them");
+    printLn("  -v, --verbose        Print passing test cases as well as failures");
+    printLn("  --keep-tmp           Preserve per-test temporary directories");
+    printLn("  -h, --help           Show this help message")
+}
+
+def parseShardArg(raw: String): Result (Int, Int) String = {
+    let n = strLen(raw);
+    let slashIdx = cell -1;
+    let i = cell 0;
+    while (@i < n && @slashIdx < 0) {
+        if (strByteAt(raw, @i) == 47) slashIdx <- @i
+        else i <- @i + 1
+    };
+    if (@slashIdx <= 0 || @slashIdx >= n - 1) {
+        Err(f"invalid --shard '{raw}' (expected 0-based <index>/<total>)")
+    } else {
+        let lhs = strSlice(raw, 0, @slashIdx);
+        let rhs = strSlice(raw, @slashIdx + 1, n);
+        match (parseInt(lhs), parseInt(rhs)) {
+            (Ok(si), Ok(st)) ->
+                if (isValidShardSpec(si, st)) Ok((si, st))
+                else Err(f"invalid --shard '{raw}' (require total >= 1 and 0 <= index < total)"),
+            _ -> Err(f"invalid --shard '{raw}' (non-integer index or total)"),
+        }
+    }
+}
+
+def parseCliArgs(): Result CliConfig String = {
+    let defaultCompiler = match getEnv("SIDRA_BIN") {
+        Some(p) -> if (strTrim(p) != "") p else "./build/sidra2",
+        None -> "./build/sidra2",
+    };
+    let defaultRuntime = match getEnv("SIDRA_RUNTIME") {
+        Some(p) -> if (strTrim(p) != "") p else "./build/libsidra_runtime.a",
+        None -> "./build/libsidra_runtime.a",
+    };
+    let dir = cell "tests/cases";
+    let compiler = cell defaultCompiler;
+    let runtime = cell defaultRuntime;
+    let filter = cell "";
+    let jobs = cell 0;
+    let shardIdx = cell 0;
+    let shardTotal = cell 1;
+    let timeoutSec = cell 30;
+    let listOnly = cell false;
+    let verbose = cell false;
+    let keepTmp = cell false;
+    let showHelp = cell false;
+    let errMsg = cell "";
+
+    let argc = argCount();
+    let i = cell 1;
+    while (@i < argc && @errMsg == "") {
+        let a = argAt(@i);
+        if (a == "-h" || a == "--help") {
+            showHelp <- true;
+            i <- @i + 1
+        } else if (a == "--list") {
+            listOnly <- true;
+            i <- @i + 1
+        } else if (a == "-v" || a == "--verbose") {
+            verbose <- true;
+            i <- @i + 1
+        } else if (a == "--keep-tmp") {
+            keepTmp <- true;
+            i <- @i + 1
+        } else if (a == "--dir") {
+            if (@i + 1 >= argc) errMsg <- "missing argument for --dir"
+            else { dir <- argAt(@i + 1); i <- @i + 2 }
+        } else if (a == "--filter") {
+            if (@i + 1 >= argc) errMsg <- "missing argument for --filter"
+            else { filter <- argAt(@i + 1); i <- @i + 2 }
+        } else if (a == "--compiler" || a == "--sidra") {
+            if (@i + 1 >= argc) errMsg <- f"missing argument for {a}"
+            else { compiler <- argAt(@i + 1); i <- @i + 2 }
+        } else if (a == "--runtime") {
+            if (@i + 1 >= argc) errMsg <- "missing argument for --runtime"
+            else { runtime <- argAt(@i + 1); i <- @i + 2 }
+        } else if (a == "-j" || a == "--jobs") {
+            if (@i + 1 >= argc) errMsg <- f"missing argument for {a}"
+            else match parseInt(argAt(@i + 1)) {
+                Ok(n) -> if (n >= 1) { jobs <- n; i <- @i + 2 }
+                         else errMsg <- f"invalid {a} value (expected integer >= 1)",
+                Err(_) -> errMsg <- f"invalid {a} value (expected integer >= 1)",
+            }
+        } else if (a == "--timeout") {
+            if (@i + 1 >= argc) errMsg <- "missing argument for --timeout"
+            else match parseInt(argAt(@i + 1)) {
+                Ok(n) -> if (n >= 1) { timeoutSec <- n; i <- @i + 2 }
+                         else errMsg <- "invalid --timeout value (expected seconds >= 1)",
+                Err(_) -> errMsg <- "invalid --timeout value (expected seconds >= 1)",
+            }
+        } else if (a == "--shard") {
+            if (@i + 1 >= argc) errMsg <- "missing argument for --shard"
+            else match parseShardArg(argAt(@i + 1)) {
+                Ok((si, st)) -> {
+                    shardIdx <- si;
+                    shardTotal <- st;
+                    i <- @i + 2
+                },
+                Err(e) -> errMsg <- e,
+            }
+        } else {
+            errMsg <- f"unknown option: {a}"
+        }
+    };
+
+    if (@errMsg != "") Err(@errMsg)
+    else Ok(CliConfig {
+        ccDir: @dir,
+        ccCompiler: @compiler,
+        ccRuntime: @runtime,
+        ccFilter: @filter,
+        ccJobs: @jobs,
+        ccShardIdx: @shardIdx,
+        ccShardTotal: @shardTotal,
+        ccTimeoutSec: @timeoutSec,
+        ccListOnly: @listOnly,
+        ccVerbose: @verbose,
+        ccKeepTmp: @keepTmp,
+        ccShowHelp: @showHelp,
+    })
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+def main(): Void = {
+    let cfg = match parseCliArgs() {
+        Err(e) -> {
+            eprintLn(f"compiletest: error: {e}");
+            exit(2);
+            panic("unreachable")
+        },
+        Ok(c) -> c,
+    };
+
+    if (cfg.ccShowHelp) {
+        printUsage();
+        exit(0)
+    };
+
+    if (!isDir(cfg.ccDir)) {
+        eprintLn(f"compiletest: error: test directory does not exist: {cfg.ccDir}");
+        exit(2)
+    };
+
+    let discovered: Vec (String, String) = vecNew();
+    match discoverRecursive(cfg.ccDir, "", discovered) {
+        Err(e) -> {
+            eprintLn(f"compiletest: error: {e}");
+            exit(2)
+        },
+        Ok(()) -> (),
+    };
+
+    // Apply --filter and deterministic 0-based --shard selection
+    let selectedRev: Cell (List (String, String)) = cell Nil;
+    let totalDisc = vecLen(discovered);
+    let filteredIdx = cell 0;
+    let di = cell 0;
+    while (@di < totalDisc) {
+        let (absP, relP) = vecAt(discovered, @di);
+        if (cfg.ccFilter == "" || strContains(relP, cfg.ccFilter)) {
+            if (isValidShardSpec(cfg.ccShardIdx, cfg.ccShardTotal)
+                && shardOwnsIndex(@filteredIdx, cfg.ccShardIdx, cfg.ccShardTotal)) {
+                selectedRev <- Cons((absP, relP), @selectedRev)
+            };
+            filteredIdx <- @filteredIdx + 1
+        };
+        di <- @di + 1
+    };
+    let selected = listRev(@selectedRev);
+
+    if (cfg.ccListOnly) {
+        let cur = cell selected;
+        let done = cell false;
+        while (!@done) {
+            match @cur {
+                Nil -> done <- true,
+                Cons((_, relP), rest) -> {
+                    printLn(relP);
+                    cur <- rest
+                },
+            }
+        };
+        exit(0)
+    };
+
+    if (!fileExists(cfg.ccCompiler)) {
+        eprintLn(f"compiletest: error: compiler binary not found: {cfg.ccCompiler}");
+        exit(2)
+    };
+
+    // Parse all selected test headers first so syntax/directive errors fail fast
+    let specsRev: Cell (List TestSpec) = cell Nil;
+    let parseErrs = cell 0;
+    let pCur = cell selected;
+    let pDone = cell false;
+    while (!@pDone) {
+        match @pCur {
+            Nil -> pDone <- true,
+            Cons((absP, relP), rest) -> {
+                match parseTestFile(absP, relP) {
+                    Ok(sp) -> specsRev <- Cons(sp, @specsRev),
+                    Err(e) -> {
+                        eprintLn(f"PARSE-ERR {e}");
+                        parseErrs <- @parseErrs + 1
+                    },
+                };
+                pCur <- rest
+            },
+        }
+    };
+    if (@parseErrs > 0) {
+        eprintLn(f"compiletest: {@parseErrs} directive parse error(s)");
+        exit(1)
+    };
+
+    let specs = listRev(@specsRev);
+    let jobs = normalizeJobs(cfg.ccJobs, numCpu());
+    let timeoutMs = timeoutSecsToMs(cfg.ccTimeoutSec);
+    let runNonce = f"{nowMs()}_{monotonicNanos()}";
+
+    let tStart = monotonicMs();
+    let results = executeAllTests(specs, cfg.ccCompiler, cfg.ccRuntime, timeoutMs, jobs, runNonce, cfg.ccKeepTmp);
+    let elapsedMs = monotonicMs() - tStart;
+
+    let passed = cell 0;
+    let failed = cell 0;
+    let rCur = cell results;
+    let rDone = cell false;
+    while (!@rDone) {
+        match @rCur {
+            Nil -> rDone <- true,
+            Cons(res, rest) -> {
+                if (isPassVerdict(res.trReason)) {
+                    passed <- @passed + 1;
+                    if (cfg.ccVerbose) {
+                        printLn(f"PASS [{modeName(res.trMode)}] {res.trRelPath} ({res.trDurationMs}ms)")
+                    }
+                } else {
+                    failed <- @failed + 1;
+                    eprintLn(f"FAIL [{modeName(res.trMode)}:{failReasonLabel(res.trReason)}] {res.trRelPath} ({res.trDurationMs}ms)");
+                    if (res.trDetail != "") eprintLn(res.trDetail)
+                };
+                rCur <- rest
+            },
+        }
+    };
+
+    let shardInfo = if (cfg.ccShardTotal > 1) f" [shard {cfg.ccShardIdx}/{cfg.ccShardTotal}]" else "";
+    printLn(f"compiletest{shardInfo}: {@passed} passed, {@failed} failed, {listLen(specs)} total ({elapsedMs}ms, jobs={jobs})");
+    if (@failed > 0) exit(1)
+}

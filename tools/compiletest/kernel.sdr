@@ -1,0 +1,510 @@
+/// Verified Pure Kernels for the Sidra `compiletest` Driver (`compiletest.kernel`).
+///
+/// Single source of truth for:
+///   1. Test execution modes and header directive parser state transitions
+///      (order-independent cross-field validation in `finishDirectiveParse`);
+///   2. Shard index bounds checking and deterministic modulo assignment;
+///   3. Parallelism (`-j`) and timeout normalization with overflow-safe bounds;
+///   4. Process exit classification and mode verdict decision matrix.
+
+/// Supported declarative test modes in `// @mode: <mode>`.
+pub data TestMode {
+    ModeRun,
+    ModeCheck,
+    ModeCheckFail,
+    ModeIr,
+    ModeVerifyOk,
+    ModeVerifyFail,
+} : Eq
+
+/// Header scanning phase: once a non-blank, non-comment source line is observed,
+/// the parser transitions to `DpBody` and ignores directive-like comments below it.
+pub data ParsePhase {
+    DpHeader,
+    DpBody,
+} : Eq
+
+/// Recognized `// @<key>: <val>` directive kinds.
+pub data DirectiveKind {
+    DkMode,
+    DkFlags,
+    DkExpectStdout,
+    DkExpectStdoutFile,
+    DkExpectStderr,
+    DkExpectIr,
+    DkForbidIr,
+    DkExpectVerifyFail,
+    DkUnknown,
+} : Eq
+
+/// Presence/selection state accumulated while parsing header directives.
+pub data DirectiveFlags {
+    dfHasMode: Bool,
+    dfMode: TestMode,
+    dfHasStdout: Bool,
+    dfHasStdoutFile: Bool,
+    dfHasStderr: Bool,
+    dfHasIr: Bool,
+    dfHasForbidIr: Bool,
+    dfHasVerifyFail: Bool,
+}
+
+/// Errors produced by directive parsing or header validation.
+pub data DirectiveErr {
+    DeOk,
+    DeDuplicateMode,
+    DeUnknownMode,
+    DeUnknownDirective,
+    DeEmptyValue,
+    DeConflictStdout,
+    DeVerifyFailWrongMode,
+    DeIrExpectWrongMode,
+    DeStdoutExpectWrongMode,
+    DeMissingMode,
+    DeMissingVerifyFailSpec,
+    DeMalformedVerifyFailSpec,
+} : Eq
+
+/// Normalized outcome of invoking a compiler or test executable subprocess.
+pub data ExecOutcome {
+    ExExited(Int),
+    ExSignaled(Int),
+    ExTimedOut,
+    ExSpawnErr,
+} : Eq
+
+/// Structured verdict reason for a single test case.
+pub data FailReason {
+    FrNone,
+    FrTimeout,
+    FrSpawnErr,
+    FrSignaled,
+    FrCompileFailed,
+    FrUnexpectedSuccess,
+    FrNonZeroExit,
+    FrStdoutMismatch,
+    FrStderrMissing,
+    FrIrMissing,
+    FrIrForbidden,
+    FrJsonParseErr,
+    FrVerifyOkFalse,
+    FrVerifyOkUnexpected,
+    FrVerifySpecMissing,
+} : Eq
+
+// ============================================================================
+// Mode & Directive Tables
+// ============================================================================
+
+/// Initial empty directive state before scanning a file header.
+pub verified def emptyDirectiveFlags(): DirectiveFlags
+    ensures r -> !r.dfHasMode && !r.dfHasStdout && !r.dfHasStdoutFile
+        && !r.dfHasStderr && !r.dfHasIr && !r.dfHasForbidIr && !r.dfHasVerifyFail
+= DirectiveFlags {
+    dfHasMode: false,
+    dfMode: ModeRun,
+    dfHasStdout: false,
+    dfHasStdoutFile: false,
+    dfHasStderr: false,
+    dfHasIr: false,
+    dfHasForbidIr: false,
+    dfHasVerifyFail: false,
+}
+
+/// Parse the value of `// @mode: <raw>`.
+pub verified def parseMode(raw: String): Option TestMode
+    ensures r -> match r {
+        Some(m) -> match m {
+            ModeRun -> raw == "run",
+            ModeCheck -> raw == "check",
+            ModeCheckFail -> raw == "check-fail",
+            ModeIr -> raw == "ir",
+            ModeVerifyOk -> raw == "verify-ok",
+            ModeVerifyFail -> raw == "verify-fail",
+        },
+        None -> raw != "run" && raw != "check" && raw != "check-fail"
+            && raw != "ir" && raw != "verify-ok" && raw != "verify-fail",
+    }
+= if (raw == "run") Some(ModeRun)
+  else if (raw == "check") Some(ModeCheck)
+  else if (raw == "check-fail") Some(ModeCheckFail)
+  else if (raw == "ir") Some(ModeIr)
+  else if (raw == "verify-ok") Some(ModeVerifyOk)
+  else if (raw == "verify-fail") Some(ModeVerifyFail)
+  else None
+
+/// Canonical CLI/report name for a `TestMode`.
+pub verified def modeName(m: TestMode): String
+    ensures s -> s != ""
+= match m {
+    ModeRun -> "run",
+    ModeCheck -> "check",
+    ModeCheckFail -> "check-fail",
+    ModeIr -> "ir",
+    ModeVerifyOk -> "verify-ok",
+    ModeVerifyFail -> "verify-fail",
+}
+
+/// Classify the directive key name from `// @<key>: <val>`.
+pub verified def classifyDirectiveKey(key: String): DirectiveKind
+= if (key == "mode") DkMode
+  else if (key == "flags") DkFlags
+  else if (key == "expect-stdout") DkExpectStdout
+  else if (key == "expect-stdout-file") DkExpectStdoutFile
+  else if (key == "expect-stderr") DkExpectStderr
+  else if (key == "expect-ir") DkExpectIr
+  else if (key == "forbid-ir") DkForbidIr
+  else if (key == "expect-verify-fail") DkExpectVerifyFail
+  else DkUnknown
+
+/// Human-readable message for a `DirectiveErr`.
+pub verified def directiveErrLabel(err: DirectiveErr): String
+    ensures s -> s != ""
+= match err {
+    DeOk -> "ok",
+    DeDuplicateMode -> "duplicate @mode directive",
+    DeUnknownMode -> "unknown @mode value",
+    DeUnknownDirective -> "unknown @directive",
+    DeEmptyValue -> "directive value must not be empty",
+    DeConflictStdout -> "@expect-stdout conflicts with @expect-stdout-file",
+    DeVerifyFailWrongMode -> "@expect-verify-fail requires @mode: verify-fail",
+    DeIrExpectWrongMode -> "@expect-ir/@forbid-ir require @mode: ir",
+    DeStdoutExpectWrongMode -> "@expect-stdout/-file require @mode: run",
+    DeMissingMode -> "missing required // @mode: directive in header",
+    DeMissingVerifyFailSpec -> "@mode: verify-fail needs @expect-verify-fail",
+    DeMalformedVerifyFailSpec -> "@expect-verify-fail needs fn=<name> reason=<reason>",
+}
+
+// ============================================================================
+// Directive Parser State Machine
+// ============================================================================
+
+/// Advance header scanning phase on a single line.
+/// Returns `(nextPhase, shouldParseDirective)`.
+/// Once `DpBody` is entered, it stays `DpBody` and directive parsing is disabled.
+pub verified def stepDirectiveLine(
+    phase: ParsePhase,
+    isBlankOrComment: Bool,
+    isDirective: Bool
+): (ParsePhase, Bool)
+    ensures res -> match res {
+        (nextPhase, parseIt) ->
+            (phase == DpBody ==> (nextPhase == DpBody && !parseIt))
+            && (parseIt ==> (phase == DpHeader && nextPhase == DpHeader && isDirective))
+            && (!isBlankOrComment ==> (nextPhase == DpBody && !parseIt)),
+    }
+= match phase {
+    DpBody -> (DpBody, false),
+    DpHeader ->
+        if (!isBlankOrComment) (DpBody, false)
+        else (DpHeader, isDirective),
+}
+
+/// Apply one parsed directive token to `st`.
+/// Cross-field mode compatibility checks are deferred to `finishDirectiveParse`
+/// so header directives remain independent of declaration order.
+pub verified def applyDirective(
+    st: DirectiveFlags,
+    kind: DirectiveKind,
+    hasValue: Bool,
+    parsedMode: Option TestMode
+): (DirectiveFlags, DirectiveErr)
+    requires !(st.dfHasStdout && st.dfHasStdoutFile)
+    ensures res -> match res {
+        (nextSt, err) ->
+            (kind == DkUnknown ==> err == DeUnknownDirective)
+            && ((kind == DkMode && st.dfHasMode) ==> err == DeDuplicateMode)
+            && ((kind == DkMode && !st.dfHasMode && hasValue && match parsedMode { None -> true, Some(_) -> false }) ==> err == DeUnknownMode)
+            && (err == DeOk ==> !(nextSt.dfHasStdout && nextSt.dfHasStdoutFile))
+            && (err == DeOk && kind == DkMode ==> nextSt.dfHasMode),
+    }
+= match kind {
+    DkUnknown -> (st, DeUnknownDirective),
+    DkFlags -> (st, DeOk),
+    DkMode ->
+        if (st.dfHasMode) (st, DeDuplicateMode)
+        else if (!hasValue) (st, DeEmptyValue)
+        else match parsedMode {
+            None -> (st, DeUnknownMode),
+            Some(m) -> (DirectiveFlags {
+                dfHasMode: true,
+                dfMode: m,
+                dfHasStdout: st.dfHasStdout,
+                dfHasStdoutFile: st.dfHasStdoutFile,
+                dfHasStderr: st.dfHasStderr,
+                dfHasIr: st.dfHasIr,
+                dfHasForbidIr: st.dfHasForbidIr,
+                dfHasVerifyFail: st.dfHasVerifyFail,
+            }, DeOk),
+        },
+    DkExpectStdout ->
+        if (!hasValue) (st, DeEmptyValue)
+        else if (st.dfHasStdoutFile) (st, DeConflictStdout)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: true,
+            dfHasStdoutFile: st.dfHasStdoutFile,
+            dfHasStderr: st.dfHasStderr,
+            dfHasIr: st.dfHasIr,
+            dfHasForbidIr: st.dfHasForbidIr,
+            dfHasVerifyFail: st.dfHasVerifyFail,
+        }, DeOk),
+    DkExpectStdoutFile ->
+        if (!hasValue) (st, DeEmptyValue)
+        else if (st.dfHasStdout) (st, DeConflictStdout)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: st.dfHasStdout,
+            dfHasStdoutFile: true,
+            dfHasStderr: st.dfHasStderr,
+            dfHasIr: st.dfHasIr,
+            dfHasForbidIr: st.dfHasForbidIr,
+            dfHasVerifyFail: st.dfHasVerifyFail,
+        }, DeOk),
+    DkExpectStderr ->
+        if (!hasValue) (st, DeEmptyValue)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: st.dfHasStdout,
+            dfHasStdoutFile: st.dfHasStdoutFile,
+            dfHasStderr: true,
+            dfHasIr: st.dfHasIr,
+            dfHasForbidIr: st.dfHasForbidIr,
+            dfHasVerifyFail: st.dfHasVerifyFail,
+        }, DeOk),
+    DkExpectIr ->
+        if (!hasValue) (st, DeEmptyValue)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: st.dfHasStdout,
+            dfHasStdoutFile: st.dfHasStdoutFile,
+            dfHasStderr: st.dfHasStderr,
+            dfHasIr: true,
+            dfHasForbidIr: st.dfHasForbidIr,
+            dfHasVerifyFail: st.dfHasVerifyFail,
+        }, DeOk),
+    DkForbidIr ->
+        if (!hasValue) (st, DeEmptyValue)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: st.dfHasStdout,
+            dfHasStdoutFile: st.dfHasStdoutFile,
+            dfHasStderr: st.dfHasStderr,
+            dfHasIr: st.dfHasIr,
+            dfHasForbidIr: true,
+            dfHasVerifyFail: st.dfHasVerifyFail,
+        }, DeOk),
+    DkExpectVerifyFail ->
+        if (!hasValue) (st, DeEmptyValue)
+        else (DirectiveFlags {
+            dfHasMode: st.dfHasMode,
+            dfMode: st.dfMode,
+            dfHasStdout: st.dfHasStdout,
+            dfHasStdoutFile: st.dfHasStdoutFile,
+            dfHasStderr: st.dfHasStderr,
+            dfHasIr: st.dfHasIr,
+            dfHasForbidIr: st.dfHasForbidIr,
+            dfHasVerifyFail: true,
+        }, DeOk),
+}
+
+/// Validate complete header state after all header directives have been applied.
+/// Order-independent: produces identical verdicts regardless of directive ordering.
+pub verified def finishDirectiveParse(st: DirectiveFlags): DirectiveErr
+    ensures err ->
+        (err == DeOk) <==> (
+            st.dfHasMode
+            && !(st.dfHasStdout && st.dfHasStdoutFile)
+            && (!st.dfHasVerifyFail || st.dfMode == ModeVerifyFail)
+            && (st.dfMode != ModeVerifyFail || st.dfHasVerifyFail)
+            && (!(st.dfHasIr || st.dfHasForbidIr) || st.dfMode == ModeIr)
+            && (!(st.dfHasStdout || st.dfHasStdoutFile) || st.dfMode == ModeRun)
+        )
+= if (!st.dfHasMode) DeMissingMode
+  else if (st.dfHasStdout && st.dfHasStdoutFile) DeConflictStdout
+  else if (st.dfHasVerifyFail && st.dfMode != ModeVerifyFail) DeVerifyFailWrongMode
+  else if (st.dfMode == ModeVerifyFail && !st.dfHasVerifyFail) DeMissingVerifyFailSpec
+  else if ((st.dfHasIr || st.dfHasForbidIr) && st.dfMode != ModeIr) DeIrExpectWrongMode
+  else if ((st.dfHasStdout || st.dfHasStdoutFile) && st.dfMode != ModeRun) DeStdoutExpectWrongMode
+  else DeOk
+
+// ============================================================================
+// Sharding, Concurrency, and Timeout Bounds
+// ============================================================================
+
+/// Validate a 0-based shard specification `<shardIndex>/<shardTotal>`.
+pub verified def isValidShardSpec(shardIndex: Int, shardTotal: Int): Bool
+    ensures r -> r <==> (shardTotal >= 1 && shardIndex >= 0 && shardIndex < shardTotal)
+= shardTotal >= 1 && shardIndex >= 0 && shardIndex < shardTotal
+
+/// Compute the deterministic shard owner for item `itemIdx` across `shardTotal` shards.
+pub verified def shardOwner(itemIdx: Int, shardTotal: Int): Int
+    requires itemIdx >= 0 && shardTotal >= 1
+    ensures owner -> owner >= 0 && owner < shardTotal && owner == itemIdx % shardTotal
+= itemIdx % shardTotal
+
+/// Decide whether `shardIndex` owns `itemIdx` under a validated shard specification.
+pub verified def shardOwnsIndex(itemIdx: Int, shardIndex: Int, shardTotal: Int): Bool
+    requires itemIdx >= 0 && shardTotal >= 1 && shardIndex >= 0 && shardIndex < shardTotal
+    ensures r -> r <==> (itemIdx % shardTotal == shardIndex)
+= shardOwner(itemIdx, shardTotal) == shardIndex
+
+/// Normalize requested parallelism (`raw <= 0` selects `cpuCount`), clamped to `[1, 64]`.
+pub verified def normalizeJobs(raw: Int, cpuCount: Int): Int
+    ensures r -> r >= 1 && r <= 64
+        && ((raw >= 1 && raw <= 64) ==> r == raw)
+        && ((raw > 64) ==> r == 64)
+= {
+    let chosen = if (raw <= 0) cpuCount else raw;
+    if (chosen < 1) 1
+    else if (chosen > 64) 64
+    else chosen
+}
+
+/// Convert a timeout in seconds to milliseconds, clamped to `[1000, 3600000]`
+/// to prevent integer overflow on `sec * 1000`.
+pub verified def timeoutSecsToMs(sec: Int): Int
+    ensures r -> r >= 1000 && r <= 3600000
+        && ((sec >= 1 && sec <= 3600) ==> r == sec * 1000)
+        && ((sec > 3600) ==> r == 3600000)
+        && ((sec < 1) ==> r == 1000)
+= if (sec < 1) 1000
+  else if (sec > 3600) 3600000
+  else sec * 1000
+
+// ============================================================================
+// Exit Status & Mode Verdict Decision Matrix
+// ============================================================================
+
+/// Evaluate the compilation step preceding binary execution in `@mode: run`.
+pub verified def evalCompileStepVerdict(exec: ExecOutcome): FailReason
+    ensures r -> (r == FrNone <==> exec == ExExited(0))
+= match exec {
+    ExTimedOut -> FrTimeout,
+    ExSpawnErr -> FrSpawnErr,
+    ExSignaled(_) -> FrSignaled,
+    ExExited(code) -> if (code == 0) FrNone else FrCompileFailed,
+}
+
+/// Single-source-of-truth verdict matrix across all 6 test modes.
+/// Explicitly matches every `TestMode` and `ExecOutcome` variant without catch-alls.
+pub verified def evalModeVerdict(
+    mode: TestMode,
+    exec: ExecOutcome,
+    stdoutMatch: Bool,
+    stderrMatch: Bool,
+    irExpectMatch: Bool,
+    irForbidClean: Bool,
+    jsonValid: Bool,
+    verifyJsonOk: Bool,
+    verifyFailMatched: Bool
+): FailReason
+    ensures r ->
+        (exec == ExTimedOut ==> r == FrTimeout)
+        && (exec == ExSpawnErr ==> r == FrSpawnErr)
+        && ((r == FrNone) ==> (
+            stderrMatch
+            && (mode == ModeRun ==> (exec == ExExited(0) && stdoutMatch))
+            && (mode == ModeCheck ==> exec == ExExited(0))
+            && (mode == ModeCheckFail ==> exec != ExExited(0))
+            && (mode == ModeIr ==> (exec == ExExited(0) && irExpectMatch && irForbidClean))
+            && (mode == ModeVerifyOk ==> (exec == ExExited(0) && jsonValid && verifyJsonOk))
+            && (mode == ModeVerifyFail ==> (exec != ExExited(0) && jsonValid && !verifyJsonOk && verifyFailMatched))
+        ))
+        && ((mode == ModeCheckFail && exec == ExExited(0)) ==> r == FrUnexpectedSuccess)
+        && ((mode == ModeVerifyFail && exec == ExExited(0)) ==> r == FrUnexpectedSuccess)
+= match exec {
+    ExTimedOut -> FrTimeout,
+    ExSpawnErr -> FrSpawnErr,
+    ExSignaled(_) -> FrSignaled,
+    ExExited(code) -> match mode {
+        ModeRun ->
+            if (code != 0) FrNonZeroExit
+            else if (!stdoutMatch) FrStdoutMismatch
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+        ModeCheck ->
+            if (code != 0) FrNonZeroExit
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+        ModeCheckFail ->
+            if (code == 0) FrUnexpectedSuccess
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+        ModeIr ->
+            if (code != 0) FrNonZeroExit
+            else if (!irExpectMatch) FrIrMissing
+            else if (!irForbidClean) FrIrForbidden
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+        ModeVerifyOk ->
+            if (!jsonValid) (if (code != 0) FrNonZeroExit else FrJsonParseErr)
+            else if (!verifyJsonOk) FrVerifyOkFalse
+            else if (code != 0) FrNonZeroExit
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+        ModeVerifyFail ->
+            if (code == 0) FrUnexpectedSuccess
+            else if (!jsonValid) FrJsonParseErr
+            else if (verifyJsonOk) FrVerifyOkUnexpected
+            else if (!verifyFailMatched) FrVerifySpecMissing
+            else if (!stderrMatch) FrStderrMissing
+            else FrNone,
+    },
+}
+
+/// Predicate distinguishing passing verdicts from failures.
+pub verified def isPassVerdict(r: FailReason): Bool
+    ensures ok -> ok <==> (r == FrNone)
+= match r {
+    FrNone -> true,
+    FrTimeout -> false,
+    FrSpawnErr -> false,
+    FrSignaled -> false,
+    FrCompileFailed -> false,
+    FrUnexpectedSuccess -> false,
+    FrNonZeroExit -> false,
+    FrStdoutMismatch -> false,
+    FrStderrMissing -> false,
+    FrIrMissing -> false,
+    FrIrForbidden -> false,
+    FrJsonParseErr -> false,
+    FrVerifyOkFalse -> false,
+    FrVerifyOkUnexpected -> false,
+    FrVerifySpecMissing -> false,
+}
+
+/// Human-readable label for a `FailReason`.
+pub verified def failReasonLabel(r: FailReason): String
+    ensures s -> s != ""
+= match r {
+    FrNone -> "ok",
+    FrTimeout -> "timeout",
+    FrSpawnErr -> "spawn-error",
+    FrSignaled -> "signaled",
+    FrCompileFailed -> "compile-failed",
+    FrUnexpectedSuccess -> "unexpected-success",
+    FrNonZeroExit -> "non-zero-exit",
+    FrStdoutMismatch -> "stdout-mismatch",
+    FrStderrMissing -> "missing-expected-stderr",
+    FrIrMissing -> "missing-expected-ir",
+    FrIrForbidden -> "forbidden-ir-present",
+    FrJsonParseErr -> "invalid-verify-json",
+    FrVerifyOkFalse -> "verify-ok-false",
+    FrVerifyOkUnexpected -> "verify-ok-unexpected",
+    FrVerifySpecMissing -> "missing-expected-verify-failure",
+}
+
+/// Verify whether a single `obligations` entry satisfies an `@expect-verify-fail` spec.
+pub verified def obligationMatchesSpec(
+    isFailedStatus: Bool,
+    fnMatches: Bool,
+    reasonMatches: Bool
+): Bool
+    ensures ok -> ok <==> (isFailedStatus && fnMatches && reasonMatches)
+= isFailedStatus && fnMatches && reasonMatches
