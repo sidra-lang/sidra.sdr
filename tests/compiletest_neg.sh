@@ -607,3 +607,57 @@ pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
 pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
 EOF
 expect_fail_case proto_empty "exactly one non-bounded obligation" "$TMP_DIR/fake_proto_empty.sh"
+
+# --- 11. Phase 2 directive regressions: build-fail, expect-stderr-any(-ci), forbid-stderr, env, --skip-verify ---
+mkdir -p "$TMP_DIR/p2_pos"
+cat > "$TMP_DIR/p2_pos/bfail.sdr" <<'EOF'
+// @mode: build-fail
+// @env: SIDRA_JOBS=1
+// @expect-stderr: error[type]
+// @expect-stderr-any: mismatch || expected `Int`
+// @expect-stderr-any-ci: STRING || NONEXISTENT
+// @forbid-stderr: ICE
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+cat > "$TMP_DIR/p2_pos/vskip.sdr" <<'EOF'
+// @mode: verify-ok
+pub verified def badDec(x: Int): Int
+    requires x >= 0
+    ensures r -> r >= 0
+= x - 1
+EOF
+"$ABS_CT" --dir "$TMP_DIR/p2_pos" --skip-verify --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_pos.out"
+grep -Fq "1 skipped(verify)" "$TMP_DIR/p2_pos.out"
+echo "PASS [p2_directives_and_skip_verify]: build-fail, @env, @expect-stderr-any(-ci), @forbid-stderr, --skip-verify"
+
+mkdir -p "$TMP_DIR/p2_forbid_stderr"
+cat > "$TMP_DIR/p2_forbid_stderr/bad.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: error[type]
+// @forbid-stderr: expected `Int`
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+expect_fail_case p2_forbid_stderr "forbidden-stderr-present"
+
+mkdir -p "$TMP_DIR/p2_bfail_ok"
+cat > "$TMP_DIR/p2_bfail_ok/bad.sdr" <<'EOF'
+// @mode: build-fail
+def main(): Void = printLn("valid")
+EOF
+expect_fail_case p2_bfail_ok "unexpected-success"
+
+mkdir -p "$TMP_DIR/p2_any_missing"
+cat > "$TMP_DIR/p2_any_missing/bad.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr-any: alpha_missing_xyz || beta_missing_xyz
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+expect_fail_case p2_any_missing "missing-expected-stderr"
+
+mkdir -p "$TMP_DIR/p2_bad_env"
+cat > "$TMP_DIR/p2_bad_env/bad.sdr" <<'EOF'
+// @mode: check
+// @env: BADENV_NO_EQUALS
+def main(): Void = ()
+EOF
+expect_fail_case p2_bad_env "@env needs non-empty KEY=VALUE"

@@ -275,186 +275,43 @@ assert_eq "alloca_zero_gc_runtime" "ZERO_GC_OK" "$("$TMP_DIR/alloca_zero_gc$EXE_
 # ============================================================================
 # 3. Negative Tests: Anti-Escape, Lexical Depth, Containers, Send => global
 # ============================================================================
-cat > "$TMP_DIR/neg_ret_stackbytes.sdr" << 'EOF'
-def bad(): Ptr = local stackBytes(64)
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_check_err "neg_ret_stackbytes" "$TMP_DIR/neg_ret_stackbytes.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_stackbytes)
 
-cat > "$TMP_DIR/neg_ret_local_cell.sdr" << 'EOF'
-def bad(): Cell Int = local cell 0
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_check_err "neg_ret_local_cell" "$TMP_DIR/neg_ret_local_cell.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cell)
 
-cat > "$TMP_DIR/neg_ret_local_adt.sdr" << 'EOF'
-data BigBox {
-    x0: Int, x1: Int, x2: Int, x3: Int, x4: Int,
-    x5: Int, x6: Int, x7: Int, x8: Int, x9: Int,
-}
-def bad(): BigBox = local BigBox { x0: 1, x1: 2, x2: 3, x3: 4, x4: 5, x5: 6, x6: 7, x7: 8, x8: 9, x9: 10 }
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_check_err "neg_ret_local_adt" "$TMP_DIR/neg_ret_local_adt.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_adt)
 
-cat > "$TMP_DIR/neg_ret_local_cls.sdr" << 'EOF'
-def bad(): Int -> Int = {
-    let c = local cell 1;
-    local (x: Int) -> x + @c
-}
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_check_err "neg_ret_local_cls" "$TMP_DIR/neg_ret_local_cls.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_cls)
 
-cat > "$TMP_DIR/neg_block_depth_escape.sdr" << 'EOF'
-use sys.ffi.byteAt
-def main(): Void = {
-    let escaped = {
-        let b = local stackBytes(16);
-        b
-    };
-    let _ = byteAt(escaped, 0);
-    ()
-}
-EOF
-assert_check_err "neg_block_depth_escape" "$TMP_DIR/neg_block_depth_escape.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_block_depth_escape)
 
-cat > "$TMP_DIR/neg_if_depth_escape.sdr" << 'EOF'
-use sys.ffi.byteAt
-def main(): Void = {
-    let p = if (true) {
-        let b = local stackBytes(16);
-        b
-    } else {
-        let b2 = local stackBytes(16);
-        b2
-    };
-    let _ = byteAt(p, 0);
-    ()
-}
-EOF
-assert_check_err "neg_if_depth_escape" "$TMP_DIR/neg_if_depth_escape.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_if_depth_escape)
 
-cat > "$TMP_DIR/neg_store_in_cell.sdr" << 'EOF'
-use sys.ffi.allocBytes
-def main(): Void = {
-    let slot = cell allocBytes(8);
-    let b = local stackBytes(16);
-    slot <- b;
-    ()
-}
-EOF
-assert_check_err "neg_store_in_cell" "$TMP_DIR/neg_store_in_cell.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_cell)
 
-cat > "$TMP_DIR/neg_store_in_mutarray.sdr" << 'EOF'
-use sys.ffi.allocBytes
-def main(): Void = {
-    let arr = arrayNew(2, allocBytes(8));
-    let b = local stackBytes(16);
-    arraySet(arr, 0, b);
-    ()
-}
-EOF
-assert_check_err "neg_store_in_mutarray" "$TMP_DIR/neg_store_in_mutarray.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_store_in_mutarray)
 
-cat > "$TMP_DIR/neg_local_cls_to_global_param.sdr" << 'EOF'
-def takesGlobal(f: Int -> Int): Int = f(1)
-def main(): Void = {
-    let c = local cell 5;
-    let f = local (x: Int) -> x + @c;
-    let _ = takesGlobal(f);
-    ()
-}
-EOF
-assert_check_err "neg_local_cls_to_global_param" "$TMP_DIR/neg_local_cls_to_global_param.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_to_global_param)
 
-cat > "$TMP_DIR/neg_local_cls_via_pick_to_global.sdr" << 'EOF'
-def pick(b: Bool, a: Int ->[m] Int, d: Int ->[m] Int): Int ->[m] Int = if (b) a else d
-def takesGlobal(f: Int -> Int): Int = f(1)
-def main(): Void = {
-    let c = local cell 5;
-    let f0 = local (x: Int) -> x + @c;
-    let f1 = pick(true, f0, f0);
-    let _ = takesGlobal(f1);
-    ()
-}
-EOF
-assert_check_err "neg_local_cls_via_pick_to_global" "$TMP_DIR/neg_local_cls_via_pick_to_global.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_pick_to_global)
 
-cat > "$TMP_DIR/neg_local_cls_via_poly_wrap.sdr" << 'EOF'
-def takesGlobal(f: Int -> Int): Int = f(1)
-def wrap(f: Int ->[m] Int): Int = takesGlobal(f)
-def main(): Void = {
-    let c = local cell 5;
-    let _ = wrap(local (x: Int) -> x + @c);
-    ()
-}
-EOF
-assert_check_err "neg_local_cls_via_poly_wrap" "$TMP_DIR/neg_local_cls_via_poly_wrap.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_cls_via_poly_wrap)
 
-cat > "$TMP_DIR/neg_offset_local_escape.sdr" << 'EOF'
-use sys.ffi.offset
-def bad(): Ptr = {
-    let b = local stackBytes(32);
-    offset(b, 8)
-}
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_check_err "neg_offset_local_escape" "$TMP_DIR/neg_offset_local_escape.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_offset_local_escape)
 
-cat > "$TMP_DIR/neg_ret_local_annot.sdr" << 'EOF'
-def bad(p: local Ptr): local Ptr = p
-def main(): Void = ()
-EOF
-assert_check_err "neg_ret_local_annot" "$TMP_DIR/neg_ret_local_annot.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_ret_local_annot)
 
-cat > "$TMP_DIR/neg_send_and_local_arrow.sdr" << 'EOF'
-def bad(f: Int ->[Send, local] Int): Int = f(1)
-def main(): Void = ()
-EOF
-assert_check_err "neg_send_and_local_arrow" "$TMP_DIR/neg_send_and_local_arrow.sdr" "Send"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_send_and_local_arrow)
 
-cat > "$TMP_DIR/neg_local_send_fn.sdr" << 'EOF'
-def bad(f: local (Int ->[Send] Int)): Int = f(1)
-def main(): Void = ()
-EOF
-assert_check_err "neg_local_send_fn" "$TMP_DIR/neg_local_send_fn.sdr" "Send"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_local_send_fn)
 
-cat > "$TMP_DIR/neg_spawn_captures_local.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use sys.ffi.byteAt
-def main(): Void = {
-    let b = local stackBytes(16);
-    let t = spawn(() -> byteAt(b, 0));
-    let _ = await(t);
-    ()
-}
-EOF
-assert_check_err "neg_spawn_captures_local" "$TMP_DIR/neg_spawn_captures_local.sdr" "Send"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_spawn_captures_local)
 
 # ============================================================================
 # 4. Effect Row L3-Fiber Interaction
 # ============================================================================
 # 4a. Outer local crossing into L3-Fiber handler scrutinee MUST be rejected
-cat > "$TMP_DIR/neg_l3_fiber_outer_local.sdr" << 'EOF'
-use sys.ffi.byteAt
-effect Yield {
-    def step(n: Int): Int,
-}
-def main(): Void = {
-    let b = local stackBytes(16);
-    let r = match {
-        let a = Yield.step(byteAt(b, 0));
-        a + 1
-    } {
-        x -> x,
-        effect Yield.step(n), k -> resumeWith(k, n + 1),
-    };
-    let _ = r;
-    ()
-}
-EOF
-assert_check_err "neg_l3_fiber_outer_local" "$TMP_DIR/neg_l3_fiber_outer_local.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_l3_fiber_outer_local)
 
 # 4b-4d. (`multi k` removed in Wave C1a; one-shot L3-Fiber checks retained above)
 
@@ -488,13 +345,7 @@ else
     assert_check_ok "verify_local_ok_check" "$TMP_DIR/verify_local_ok.sdr"
 fi
 
-cat > "$TMP_DIR/neg_verify_old_local.sdr" << 'EOF'
-pub verified def badOld(p: local Ptr): Int
-    ensures r -> { let _ = old(p); r == 0 }
-= 0
-def main(): Void = ()
-EOF
-assert_check_err "neg_verify_old_local" "$TMP_DIR/neg_verify_old_local.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_verify_old_local)
 
 # ============================================================================
 # 6. Pre-R1 Compiler Invariants:
@@ -530,36 +381,7 @@ assert_check_ok "order_indep_a" "$TMP_DIR/order_indep_a.sdr"
 assert_check_ok "order_indep_b" "$TMP_DIR/order_indep_b.sdr"
 
 # 20-level diamond DAG of mode flows (must remain linear, never 2^20 blowup!)
-cat > "$TMP_DIR/diamond_dag.sdr" << 'EOF'
-def pick(c: Bool, a: Int ->[m] Int, b: Int ->[m] Int): Int ->[m] Int = if (c) a else b
-def main(): Void = {
-    let c = local cell 1;
-    let f0 = local (x: Int) -> x + @c;
-    let f1 = pick(true, f0, f0);
-    let f2 = pick(false, f1, f1);
-    let f3 = pick(true, f2, f2);
-    let f4 = pick(false, f3, f3);
-    let f5 = pick(true, f4, f4);
-    let f6 = pick(false, f5, f5);
-    let f7 = pick(true, f6, f6);
-    let f8 = pick(false, f7, f7);
-    let f9 = pick(true, f8, f8);
-    let f10 = pick(false, f9, f9);
-    let f11 = pick(true, f10, f10);
-    let f12 = pick(false, f11, f11);
-    let f13 = pick(true, f12, f12);
-    let f14 = pick(false, f13, f13);
-    let f15 = pick(true, f14, f14);
-    let f16 = pick(false, f15, f15);
-    let f17 = pick(true, f16, f16);
-    let f18 = pick(false, f17, f17);
-    let f19 = pick(true, f18, f18);
-    let f20 = pick(false, f19, f19);
-    let _ = f20(1);
-    ()
-}
-EOF
-assert_check_ok "diamond_dag_linear" "$TMP_DIR/diamond_dag.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (diamond_dag_linear)
 
 # Cross-module `.sdri` cache consistency (cold + warm cache, J=1 & J=4)
 MOD_PROJ="$TMP_DIR/sdri_local_proj"
@@ -664,49 +486,13 @@ assert_eq "r1_p1_1_native_o2" "42|42|42|42" "$("$TMP_DIR/r1_p1_1$EXE_EXT")"
 assert_eq "r1_p1_1_interp" "42|42|42|42" "$("$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/r1_p1_1_region_hoist.sdr")"
 
 # P1-2: `checkTypeNotLocalBeyond` on `TyComp`, return annotation check, and `ExExit` (`boundary`)
-cat > "$TMP_DIR/r1_p1_2_neg_opt_escape.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-def bad(): Option (Int -> Int) = {
-    let c = local cell 10;
-    Some(local (x: Int) -> x + @c)
-}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_neg_opt_escape" "$TMP_DIR/r1_p1_2_neg_opt_escape.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_opt_escape)
 
-cat > "$TMP_DIR/r1_p1_2_neg_list_escape.sdr" << 'EOF'
-def bad(): Void = {
-    let xs = {
-        let c = local cell 10;
-        [local (x: Int) -> x + @c]
-    };
-    let _ = xs;
-    ()
-}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_neg_list_escape" "$TMP_DIR/r1_p1_2_neg_list_escape.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_list_escape)
 
-cat > "$TMP_DIR/r1_p1_2_neg_ret_annot_opt.sdr" << 'EOF'
-use std.option.{Option, Some}
-def bad(f: Int ->[local] Int): Option (Int ->[local] Int) = Some(f)
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_neg_ret_annot_opt" "$TMP_DIR/r1_p1_2_neg_ret_annot_opt.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_ret_annot_opt)
 
-cat > "$TMP_DIR/r1_p1_2_neg_boundary_exit.sdr" << 'EOF'
-def bad(): Void = {
-    let f = boundary done {
-        let c = local cell 10;
-        let g = local (x: Int) -> x + @c;
-        exit done g
-    };
-    let _ = f(1);
-    ()
-}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_neg_boundary_exit" "$TMP_DIR/r1_p1_2_neg_boundary_exit.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_boundary_exit)
 
 cat > "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr" << 'EOF'
 use std.str.intToStr
@@ -726,59 +512,11 @@ EOF
 assert_eq "r1_p1_2_pos_native" "42" "$("$TMP_DIR/r1_p1_2_pos$EXE_EXT")"
 
 # P1-3: L3-Fiber & L3-CPS outer `local` barrier on nested tuples and ADTs
-cat > "$TMP_DIR/r1_p1_3_neg_l3_tuple.sdr" << 'EOF'
-effect Amb { def choose(): Bool }
-def main(): Void = {
-    let c = local cell 10;
-    let pair = (local (x: Int) -> x + @c, 1);
-    let _ = match {
-        let (f, k) = pair;
-        if (Amb.choose()) f(k) else f(k + 1)
-    } {
-        x -> x,
-        effect Amb.choose(), k -> resumeWith(k, true),
-    };
-    ()
-}
-EOF
-assert_check_err "r1_p1_3_neg_l3_tuple" "$TMP_DIR/r1_p1_3_neg_l3_tuple.sdr" "Layer 3"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_tuple)
 
-cat > "$TMP_DIR/r1_p1_3_neg_l3_adt.sdr" << 'EOF'
-use std.option.{Some, None}
-effect Amb { def choose(): Bool }
-def main(): Void = {
-    let c = local cell 10;
-    let opt = Some(local (x: Int) -> x + @c);
-    let _ = match {
-        match opt {
-            Some(f) -> if (Amb.choose()) f(1) else f(2),
-            None -> 0,
-        }
-    } {
-        x -> x,
-        effect Amb.choose(), k -> resumeWith(k, true),
-    };
-    ()
-}
-EOF
-assert_check_err "r1_p1_3_neg_l3_adt" "$TMP_DIR/r1_p1_3_neg_l3_adt.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_adt)
 
-cat > "$TMP_DIR/r1_p1_3_neg_l3_fiber_tuple.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Void = {
-    let c = local cell 10;
-    let pair = (local (x: Int) -> x + @c, 1);
-    let _ = match {
-        let (f, _) = pair;
-        f(Ask.ask())
-    } {
-        x -> x,
-        effect Ask.ask(), k -> resumeWith(k, 5),
-    };
-    ()
-}
-EOF
-assert_check_err "r1_p1_3_neg_l3_fiber_tuple" "$TMP_DIR/r1_p1_3_neg_l3_fiber_tuple.sdr" "Layer 3"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_fiber_tuple)
 
 # P1-4: (multi-shot `multi k` removed in Wave C1a; one-shot L3-Fiber tuple check retained above)
 
@@ -867,12 +605,6 @@ assert_eq "r1_p1_6_native" "42|42|42" "$("$TMP_DIR/r1_p1_6$EXE_EXT")"
 # P2-1: (`multi k` removed in Wave C1a)
 
 # P2-4: `old(f)` rejects `Int ->[local] Int`
-cat > "$TMP_DIR/r1_p2_4_neg_old_local_fn.sdr" << 'EOF'
-pub verified def badOldFn(f: Int ->[local] Int): Int
-    ensures r -> { let _ = old(f); r == 0 }
-= 0
-def main(): Void = ()
-EOF
-assert_check_err "r1_p2_4_neg_old_local_fn" "$TMP_DIR/r1_p2_4_neg_old_local_fn.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p2_4_neg_old_local_fn)
 
 echo "All Wave 2a Send x local mode tests passed!"

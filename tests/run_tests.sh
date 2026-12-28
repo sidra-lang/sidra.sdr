@@ -37738,5 +37738,18 @@ print("PASS [wave_c1a_removed_flags_and_syntax]")
 PY
 PASS=$((PASS + 1))
 
+# 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
+CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
+CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_BIN" tools/compiletest.sdr
+if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
+    "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
+else
+    "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60
+fi
+if [ "$IS_WIN" != "1" ]; then
+    CC="$CC" COMPILETEST_BIN="$CT_BIN" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

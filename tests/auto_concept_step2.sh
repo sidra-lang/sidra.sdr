@@ -192,360 +192,107 @@ assert_eq "positive_e2e_run" "415:6:18:10:8:8" "$out"
 # ============================================================================
 
 # 2.1 spawn(if (cond) sendFn else localFn)
-cat > "$TMP_DIR/neg_if_spawn_1.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let localFn = () -> @c;
-    let chosen = if (cond) sendFn else localFn;
-    await(spawn(chosen))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_if_spawn_1" "$TMP_DIR/neg_if_spawn_1.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_if_spawn_1_j1, neg_if_spawn_1_j4)
+PASS=$((PASS + 2))
 
 # 2.2 spawn(if (cond) localFn else sendFn)
-cat > "$TMP_DIR/neg_if_spawn_2.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let localFn = () -> @c;
-    let chosen = if (cond) localFn else sendFn;
-    await(spawn(chosen))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_if_spawn_2" "$TMP_DIR/neg_if_spawn_2.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_if_spawn_2_j1, neg_if_spawn_2_j4)
+PASS=$((PASS + 2))
 
 # 2.3 match joining sendFn and localFn, then spawn
-cat > "$TMP_DIR/neg_match_spawn.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(x: Int, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let chosen = match x {
-        0 -> sendFn,
-        _ -> () -> @c,
-    };
-    await(spawn(chosen))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_match_spawn" "$TMP_DIR/neg_match_spawn.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_match_spawn_j1, neg_match_spawn_j4)
+PASS=$((PASS + 2))
 
 # 2.4 [sendFn, localFn] passed where Send list is required
-cat > "$TMP_DIR/neg_list_send.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Void = ()
-def bad(sendFn: () ->[Send] Int): Void = {
-    let c = cell 0;
-    let xs = [sendFn, () -> @c];
-    needSend(xs)
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_list_send" "$TMP_DIR/neg_list_send.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_list_send_j1, neg_list_send_j4)
+PASS=$((PASS + 2))
 
 # 2.5 Option joining Some(sendFn) and Some(localFn), unpacked and spawned
-cat > "$TMP_DIR/neg_option_spawn.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let opt = if (cond) Some(sendFn) else Some(() -> @c);
-    match opt {
-        Some(f) -> await(spawn(f)),
-        None -> 0,
-    }
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_option_spawn" "$TMP_DIR/neg_option_spawn.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_option_spawn_j1, neg_option_spawn_j4)
+PASS=$((PASS + 2))
 
 # 2.6 Returning weak join from ->[Send] annotated def
-cat > "$TMP_DIR/neg_ret_send.sdr" << 'EOF'
-def bad(cond: Bool, sendFn: () ->[Send] Int): () ->[Send] Int = {
-    let c = cell 0;
-    if (cond) sendFn else () -> @c
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_ret_send" "$TMP_DIR/neg_ret_send.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_ret_send_j1, neg_ret_send_j4)
+PASS=$((PASS + 2))
 
 # 2.7 cell sendFn overwritten with localFn, then spawn(@slot)
-cat > "$TMP_DIR/neg_cell_overwrite_spawn.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let slot = cell sendFn;
-    slot <- () -> @c;
-    await(spawn(@slot))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_cell_overwrite_spawn" "$TMP_DIR/neg_cell_overwrite_spawn.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_overwrite_spawn_j1, neg_cell_overwrite_spawn_j4)
+PASS=$((PASS + 2))
 
 # 2.8 Writing localFn into Cell (() ->[Send] Int)
-cat > "$TMP_DIR/neg_send_cell_write_local.sdr" << 'EOF'
-def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
-def bad(): Void = {
-    let c = cell 0;
-    let s = mkSendSlot();
-    s <- () -> @c;
-    ()
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_send_cell_write_local" "$TMP_DIR/neg_send_cell_write_local.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_send_cell_write_local_j1, neg_send_cell_write_local_j4)
+PASS=$((PASS + 2))
 
 # 2.9 Explicit constrained rigid capability c cannot flow to ->[Send]
-cat > "$TMP_DIR/neg_rigid_cap_to_send.sdr" << 'EOF'
-pub auto concept Pod a {}
-def (Pod c) => bad(f: () ->[c] Int): () ->[Send] Int = f
-def main(): Void = ()
-EOF
-assert_check_err "neg_rigid_cap_to_send" "$TMP_DIR/neg_rigid_cap_to_send.sdr" "Unsatisfied constraint 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_rigid_cap_to_send_j1, neg_rigid_cap_to_send_j4)
+PASS=$((PASS + 2))
 
 # 2.10 Distinct rigid capabilities with Send on target
-cat > "$TMP_DIR/neg_two_rigid_cap_send.sdr" << 'EOF'
-def (Send c2) => bad(f: () ->[c1] Int): () ->[c2] Int = f
-def main(): Void = ()
-EOF
-assert_check_err "neg_two_rigid_cap_send" "$TMP_DIR/neg_two_rigid_cap_send.sdr" "Unsatisfied constraint 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_two_rigid_cap_send_j1, neg_two_rigid_cap_send_j4)
+PASS=$((PASS + 2))
 
 # ============================================================================
 # 3. Invariant Containers, Mixed-Polarity ADTs, Contravariance & HKT Soundness
 # ============================================================================
 
 # 3.1 Cell invariance: if (cond) sendSlot else localSlot
-cat > "$TMP_DIR/neg_cell_inv_if.sdr" << 'EOF'
-def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
-def mkLocalSlot(): Cell (() -> Int) = {
-    let c = cell 0;
-    cell (() -> @c)
-}
-def bad(cond: Bool): Void = {
-    let s = if (cond) mkSendSlot() else mkLocalSlot();
-    let _ = @s;
-    ()
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_cell_inv_if" "$TMP_DIR/neg_cell_inv_if.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_if_j1, neg_cell_inv_if_j4)
+PASS=$((PASS + 2))
 
 # 3.2 Cell invariance: passing Cell (() ->[Send] Int) to Cell (() -> Int)
-cat > "$TMP_DIR/neg_cell_inv_param.sdr" << 'EOF'
-def takeWeak(s: Cell (() -> Int)): Void = {
-    let c = cell 0;
-    s <- () -> @c
-}
-def mkSendSlot(): Cell (() ->[Send] Int) = cell (() -> 42)
-def bad(): Void = takeWeak(mkSendSlot())
-def main(): Void = ()
-EOF
-assert_check_err "neg_cell_inv_param" "$TMP_DIR/neg_cell_inv_param.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_param_j1, neg_cell_inv_param_j4)
+PASS=$((PASS + 2))
 
 # 3.3 Cell invariance (unsealed local slots): aliasing sendSlot and writing localFn
-cat > "$TMP_DIR/neg_cell_inv_alias.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let sendSlot = cell sendFn;
-    let localSlot = cell (() -> @c);
-    let chosen = if (cond) sendSlot else localSlot;
-    chosen <- () -> @c;
-    await(spawn(@sendSlot))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_cell_inv_alias" "$TMP_DIR/neg_cell_inv_alias.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_cell_inv_alias_j1, neg_cell_inv_alias_j4)
+PASS=$((PASS + 2))
 
 # 3.4 MutArray invariance
-cat > "$TMP_DIR/neg_mutarray_inv.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let a1 = arrayNew(1, sendFn);
-    let a2 = arrayNew(1, () -> @c);
-    let a = if (cond) a1 else a2;
-    arraySet(a, 0, () -> @c);
-    await(spawn(arrayGet(a1, 0)))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_mutarray_inv" "$TMP_DIR/neg_mutarray_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mutarray_inv_j1, neg_mutarray_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.5 Vec invariance (ADT wrapping Cell (MutArray a))
-cat > "$TMP_DIR/neg_vec_inv.sdr" << 'EOF'
-use std.vec.{Vec, vecNew, vecPush, vecGetOr}
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let v1: Vec (() ->[Send] Int) = vecNew();
-    vecPush(v1, sendFn);
-    let v2: Vec (() -> Int) = vecNew();
-    vecPush(v2, () -> @c);
-    let v = if (cond) v1 else v2;
-    let f = vecGetOr(v, 0, () -> 0);
-    f()
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_vec_inv" "$TMP_DIR/neg_vec_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_vec_inv_j1, neg_vec_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.6 User mutable wrapper invariance
-cat > "$TMP_DIR/neg_mutwrap_inv.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data MutBox a { inner: Cell a }
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let b1 = MutBox { inner: cell sendFn };
-    let b2 = MutBox { inner: cell (() -> @c) };
-    let b = if (cond) b1 else b2;
-    b.inner <- () -> @c;
-    await(spawn(@(b1.inner)))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_mutwrap_inv" "$TMP_DIR/neg_mutwrap_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mutwrap_inv_j1, neg_mutwrap_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.7 Immutable mixed-polarity ADT (`data Both a { f: a -> a }`) is invariant
-cat > "$TMP_DIR/neg_both_inv.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Both a { transform: a -> a }
-def bad(cond: Bool): Int = {
-    let c = cell 0;
-    let bSend: Both (() ->[Send] Int) = Both { transform: f -> { let _ = spawn(f); f } };
-    let bLocal: Both (() -> Int) = Both { transform: f -> f };
-    let b = if (cond) bSend else bLocal;
-    ((b.transform)(() -> @c))()
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_both_inv" "$TMP_DIR/neg_both_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_both_inv_j1, neg_both_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.8 Invariant ModeAdt (`data ConsumerM { g: (() -> Int) -> Int }`) cannot weaken contravariant param
-cat > "$TMP_DIR/neg_inv_modeadt.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data ConsumerM { g: (() -> Int) -> Int }
-def bad(cond: Bool): Int = {
-    let c = cell 0;
-    let cmSend = ConsumerM { g: cb -> await(spawn(cb)) };
-    let cmLocal = ConsumerM { g: cb -> cb() };
-    let cm = if (cond) cmSend else cmLocal;
-    (cm.g)(() -> @c)
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_inv_modeadt" "$TMP_DIR/neg_inv_modeadt.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_inv_modeadt_j1, neg_inv_modeadt_j4)
+PASS=$((PASS + 2))
 
 # 3.9 Contravariant ADT wrong direction: Contra (() ->[Send] Int) cannot flow into Contra (() -> Int)
-cat > "$TMP_DIR/neg_contra_wrong_dir.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Contra a { run: a -> Int }
-def feedLocal(c: Contra (() -> Int)): Int = {
-    let x = cell 0;
-    (c.run)(() -> @x)
-}
-def bad(): Int = {
-    let cSend: Contra (() ->[Send] Int) = Contra { run: cb -> await(spawn(cb)) };
-    feedLocal(cSend)
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_contra_wrong_dir" "$TMP_DIR/neg_contra_wrong_dir.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_contra_wrong_dir_j1, neg_contra_wrong_dir_j4)
+PASS=$((PASS + 2))
 
 # 3.10 Higher-order contravariance: callWithLocal(takesSend) MUST FAIL
-cat > "$TMP_DIR/neg_hof_contra.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def callWithLocal(hof: (() -> Int) -> Int): Int = {
-    let c = cell 0;
-    hof(() -> @c)
-}
-def takesSend(f: () ->[Send] Int): Int = await(spawn(f))
-def bad(): Int = callWithLocal(takesSend)
-def main(): Void = ()
-EOF
-assert_check_err "neg_hof_contra" "$TMP_DIR/neg_hof_contra.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hof_contra_j1, neg_hof_contra_j4)
+PASS=$((PASS + 2))
 
 # 3.11 Higher-order `if`: if (cond) hofSend else hofLocal called with localFn MUST FAIL
-cat > "$TMP_DIR/neg_hof_if_local.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def hofSend(cb: () ->[Send] Int): Int = await(spawn(cb))
-def hofLocal(cb: () -> Int): Int = cb()
-def bad(cond: Bool): Int = {
-    let c = cell 0;
-    let h = if (cond) hofSend else hofLocal;
-    h(() -> @c)
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_hof_if_local" "$TMP_DIR/neg_hof_if_local.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hof_if_local_j1, neg_hof_if_local_j4)
+PASS=$((PASS + 2))
 
 # 3.12 Unknown HKT constructor stays invariant (cannot weaken Cell via generic f)
-cat > "$TMP_DIR/neg_hkt_inv.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def coerceHkt(x: f (() ->[Send] Int)): f (() -> Int) = x
-def main(): Void = {
-    let c = cell 0;
-    let sendSlot: Cell (() ->[Send] Int) = cell (() -> 42);
-    let weakSlot = coerceHkt(sendSlot);
-    weakSlot <- () -> @c;
-    let _ = await(spawn(@sendSlot));
-    ()
-}
-EOF
-assert_check_err "neg_hkt_inv" "$TMP_DIR/neg_hkt_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_hkt_inv_j1, neg_hkt_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.13 Unused phantom type parameter stays invariant (cannot weaken/forge witness)
-cat > "$TMP_DIR/neg_phantom_inv.sdr" << 'EOF'
-data Phantom a { Phantom }
-def (Send a) => needSendP(p: Phantom a): Void = ()
-def mkP(_: a): Phantom a = Phantom
-def bad(): Void = {
-    let c = cell 0;
-    let localFn = () -> @c;
-    let p2 = mkP(localFn);
-    needSendP(p2)
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_phantom_inv" "$TMP_DIR/neg_phantom_inv.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_phantom_inv_j1, neg_phantom_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.14 MVar and Chan invariance (using Pod so Send holds on both; only invariance catches the alias!)
-cat > "$TMP_DIR/neg_mvar_inv.sdr" << 'EOF'
-use std.conc.{MVar, mvarNew, mvarPut, mvarTake}
-auto concept Pod a {}
-instance !Pod String
-def bad(cond: Bool, s: String): Int = {
-    let m1: MVar (() ->[Send, Pod] Int) = mvarNew(() -> 1);
-    let m2: MVar (() ->[Send] Int) = mvarNew(() -> strLen(s));
-    let m = if (cond) m1 else m2;
-    let _ = mvarTake(m);
-    mvarPut(m, () -> strLen(s));
-    let f: () ->[Pod] Int = mvarTake(m1);
-    f()
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_mvar_inv" "$TMP_DIR/neg_mvar_inv.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_mvar_inv_j1, neg_mvar_inv_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/neg_chan_inv.sdr" << 'EOF'
-use std.conc.{Chan, chanNew, chanSend, chanRecv}
-use std.option.{Option, Some, None}
-auto concept Pod a {}
-instance !Pod String
-def bad(cond: Bool, s: String): Int = {
-    let ch1: Chan (() ->[Send, Pod] Int) = chanNew(4);
-    let ch2: Chan (() ->[Send] Int) = chanNew(4);
-    let ch = if (cond) ch1 else ch2;
-    let _ = chanSend(ch, () -> strLen(s));
-    match chanRecv(ch1) {
-        Some(f) -> { let g: () ->[Pod] Int = f; g() },
-        None -> 0,
-    }
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_chan_inv" "$TMP_DIR/neg_chan_inv.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_chan_inv_j1, neg_chan_inv_j4)
+PASS=$((PASS + 2))
 
 # 3.15 ImmArray, Task, GCHandle covariance + monomorphic makeSendFn()
 cat > "$TMP_DIR/pos_cov_builtins_mono.sdr" << 'EOF'
@@ -580,51 +327,20 @@ assert_check_ok "pos_cov_builtins_mono" "$TMP_DIR/pos_cov_builtins_mono.sdr"
 PASS=$((PASS + 1))
 
 # 3.16 ImmArray / Task weak -> strong MUST FAIL
-cat > "$TMP_DIR/neg_immarray_weak_to_strong.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 0;
-    let aSend: ImmArray (() ->[Send] Int) = arrayFreeze(arrayNew(1, sendFn));
-    let aLocal: ImmArray (() -> Int) = arrayFreeze(arrayNew(1, () -> @c));
-    let aMix = if (cond) aSend else aLocal;
-    await(spawn(immArrayGet(aMix, 0)))
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_immarray_weak_to_strong" "$TMP_DIR/neg_immarray_weak_to_strong.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_immarray_weak_to_strong_j1, neg_immarray_weak_to_strong_j4)
+PASS=$((PASS + 2))
 
 # ============================================================================
 # 4. local Ptr Escape Rejection through Directional Flow
 # ============================================================================
-cat > "$TMP_DIR/neg_scoped_if.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-def bad(cond: Bool, sendFn: () ->[Send] Int): () -> Int =
-    withStack(8, p -> if (cond) sendFn else () -> readI64Le(p, 0))
-def main(): Void = ()
-EOF
-assert_check_err "neg_scoped_if" "$TMP_DIR/neg_scoped_if.sdr" "local"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_if_j1, neg_scoped_if_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/neg_scoped_slot.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-def bad(): Void = {
-    let slot = cell (() -> 0);
-    withStack(8, p -> {
-        slot <- () -> readI64Le(p, 0);
-        ()
-    })
-}
-def main(): Void = ()
-EOF
-assert_check_err "neg_scoped_slot" "$TMP_DIR/neg_scoped_slot.sdr" "local"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_slot_j1, neg_scoped_slot_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/neg_scoped_modeadt.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-data Handler { run: () -> Int, aux: () -> Int }
-def bad(): Handler =
-    withStack(8, p -> Handler { run: () -> readI64Le(p, 0), aux: () -> 1 })
-def main(): Void = ()
-EOF
-assert_check_err "neg_scoped_modeadt" "$TMP_DIR/neg_scoped_modeadt.sdr" "local"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_scoped_modeadt_j1, neg_scoped_modeadt_j4)
+PASS=$((PASS + 2))
 
 # ============================================================================
 # 5. Declaration-Order Independence (forward ADT references in both orders)
@@ -801,124 +517,32 @@ done
 # ============================================================================
 
 # 7.1 P1-1: Outer contravariant ADT holding Phantom witness cannot bypass Send
-cat > "$TMP_DIR/r1_p1_1_witness.sdr" << 'EOF'
-data Phantom a { Phantom }
-data Wrap a { tag: Phantom a, consume: a -> Int }
-def mkP(_: a): Phantom a = Phantom
-def (Send a) => need(p: Phantom a): Void = ()
-def accept(w: Wrap (() ->[Send] Int)): Void = need(w.tag)
-def main(): Void = {
-    let x = cell 0;
-    let p = mkP(() -> @x);
-    let w = Wrap { tag: p, consume: f -> f() };
-    accept(w)
-}
-EOF
-assert_check_err "r1_p1_1_witness" "$TMP_DIR/r1_p1_1_witness.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_j1, r1_p1_1_witness_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r1_p1_1_witness_direct.sdr" << 'EOF'
-data Phantom a { Phantom }
-data Wrap a { tag: Phantom a, consume: a -> Int }
-def mkP(_: a): Phantom a = Phantom
-def (Send a) => need(p: Phantom a): Void = ()
-def main(): Void = {
-    let x = cell 0;
-    let p = mkP(() -> @x);
-    let w = Wrap { tag: p, consume: f -> f() };
-    need(w.tag)
-}
-EOF
-assert_check_err "r1_p1_1_witness_direct" "$TMP_DIR/r1_p1_1_witness_direct.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_direct_j1, r1_p1_1_witness_direct_j4)
+PASS=$((PASS + 2))
 
 # Multi-layer nested phantom inside contravariant wrapper
-cat > "$TMP_DIR/r1_p1_1_witness_nested.sdr" << 'EOF'
-data Phantom a { Phantom }
-data Inner a { tag: Phantom a }
-data Outer a { inner: Inner a, consume: a -> Int }
-def mkP(_: a): Phantom a = Phantom
-def (Send a) => need(p: Phantom a): Void = ()
-def accept(o: Outer (() ->[Send] Int)): Void = need(o.inner.tag)
-def main(): Void = {
-    let x = cell 0;
-    let p = mkP(() -> @x);
-    let o = Outer { inner: Inner { tag: p }, consume: f -> f() };
-    accept(o)
-}
-EOF
-assert_check_err "r1_p1_1_witness_nested" "$TMP_DIR/r1_p1_1_witness_nested.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_nested_j1, r1_p1_1_witness_nested_j4)
+PASS=$((PASS + 2))
 
 # Vacuous recursive phantom parameter inside contravariant wrapper
-cat > "$TMP_DIR/r1_p1_1_witness_vacuous.sdr" << 'EOF'
-data Vac a { Step(Vac a), End }
-data WrapVac a { v: Vac a, consume: a -> Int }
-def mkV(_: a): Vac a = End
-def (Send a) => needV(v: Vac a): Void = ()
-def acceptV(w: WrapVac (() ->[Send] Int)): Void = needV(w.v)
-def main(): Void = {
-    let x = cell 0;
-    let v = mkV(() -> @x);
-    let w = WrapVac { v: v, consume: f -> f() };
-    acceptV(w)
-}
-EOF
-assert_check_err "r1_p1_1_witness_vacuous" "$TMP_DIR/r1_p1_1_witness_vacuous.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_1_witness_vacuous_j1, r1_p1_1_witness_vacuous_j4)
+PASS=$((PASS + 2))
 
 # 7.2 P1-2: Explicit KCap ADT `data Box c { fn: () ->[c] Int }` is branch-order independent
-cat > "$TMP_DIR/r1_p1_2_expcov.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def test(cond: Bool, strong: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let a = Box { fn: strong };
-    let b = Box { fn: () -> @x };
-    let y = if (cond) a else b;
-    (y.fn)() + await(spawn(a.fn))
-}
-def main(): Void = { if (test(true, () -> 1) != 2) panic("bad") else () }
-EOF
-assert_check_ok "r1_p1_2_expcov" "$TMP_DIR/r1_p1_2_expcov.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_j1, r1_p1_2_expcov_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r1_p1_2_expcov_rev.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def test(cond: Bool, strong: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let a = Box { fn: strong };
-    let b = Box { fn: () -> @x };
-    let y = if (cond) b else a;
-    (y.fn)() + await(spawn(a.fn))
-}
-def main(): Void = { if (test(false, () -> 1) != 2) panic("bad") else () }
-EOF
-assert_check_ok "r1_p1_2_expcov_rev" "$TMP_DIR/r1_p1_2_expcov_rev.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_rev_j1, r1_p1_2_expcov_rev_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r1_p1_2_expcov_bad1.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def test(cond: Bool, strong: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let a = Box { fn: strong };
-    let b = Box { fn: () -> @x };
-    let y = if (cond) a else b;
-    (y.fn)() + await(spawn(y.fn))
-}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_expcov_bad1" "$TMP_DIR/r1_p1_2_expcov_bad1.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_bad1_j1, r1_p1_2_expcov_bad1_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r1_p1_2_expcov_bad2.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def test(cond: Bool, strong: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let a = Box { fn: strong };
-    let b = Box { fn: () -> @x };
-    let y = if (cond) b else a;
-    (y.fn)() + await(spawn(y.fn))
-}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_2_expcov_bad2" "$TMP_DIR/r1_p1_2_expcov_bad2.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_bad2_j1, r1_p1_2_expcov_bad2_j4)
+PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r1_p1_2_onlyc_ok.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -943,36 +567,12 @@ assert_check_ok "r1_p1_2_onlyc_ok" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
 "$TMP_DIR/r1_p1_2_onlyc_ok$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r1_p1_2_onlyc_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def join(cond: Bool, a: Box c1, b: Box c2): Int = {
-    let y = if (cond) a else b;
-    (y.fn)() + await(spawn(a.fn))
-}
-def main(): Void = {
-    let x = cell 0;
-    let _ = join(true, Box { fn: () -> @x }, Box { fn: () -> 2 });
-    ()
-}
-EOF
-assert_check_err "r1_p1_2_onlyc_bad" "$TMP_DIR/r1_p1_2_onlyc_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_onlyc_bad_j1, r1_p1_2_onlyc_bad_j4)
+PASS=$((PASS + 2))
 
 # Contravariant explicit KCap ADT (`ContraBox c`)
-cat > "$TMP_DIR/r1_p1_2_contrabox_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data ContraBox c { run: (() ->[c] Int) -> Int }
-def feedLocal(cb: ContraBox c): Int = {
-    let x = cell 0;
-    (cb.run)(() -> @x)
-}
-def main(): Void = {
-    let cSend = ContraBox { run: (f: () ->[Send] Int) -> await(spawn(f)) };
-    let _ = feedLocal(cSend);
-    ()
-}
-EOF
-assert_check_err "r1_p1_2_contrabox_bad" "$TMP_DIR/r1_p1_2_contrabox_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_contrabox_bad_j1, r1_p1_2_contrabox_bad_j4)
+PASS=$((PASS + 2))
 
 # 7.3 P1-3: Branching recursive `given` auto-concept DAG (exact within budget, fast explicit overflow on 2^24)
 python3 - "$TMP_DIR" << 'PY'
@@ -1047,94 +647,29 @@ if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_a_app
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r2_p1_a_apply_list_pure_ok.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub def (Send (Apply List (() ->[c] Int))) => demo(x: Apply List (() ->[c] Int)): () ->[c] Int = () -> 1
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_a_apply_list_pure_ok" "$TMP_DIR/r2_p1_a_apply_list_pure_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_list_pure_ok_j1, r2_p1_a_apply_list_pure_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_apply_option_bad.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-pub data Apply f a { item: f a }
-pub def (Send (Apply Option (() ->[c] Int))) => demo(x: Apply Option (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_a_apply_option_bad" "$TMP_DIR/r2_p1_a_apply_option_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_option_bad_j1, r2_p1_a_apply_option_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_apply_id_bad.sdr" << 'EOF'
-pub data Id a { val: a }
-pub data Apply f a { item: f a }
-pub def (Send (Apply Id (() ->[c] Int))) => demo(x: Apply Id (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_a_apply_id_bad" "$TMP_DIR/r2_p1_a_apply_id_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_id_bad_j1, r2_p1_a_apply_id_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_apply_phantom_ok.sdr" << 'EOF'
-pub data Phantom a { Phantom }
-pub data Apply f a { item: f a }
-pub def (Send (Apply Phantom (() ->[c] Int))) => demo(x: Apply Phantom (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_a_apply_phantom_ok" "$TMP_DIR/r2_p1_a_apply_phantom_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_phantom_ok_j1, r2_p1_a_apply_phantom_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_apply_unknown_hkt_ok.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub def (Send (Apply g (() ->[c] Int))) => demo(x: Apply g (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_a_apply_unknown_hkt_ok" "$TMP_DIR/r2_p1_a_apply_unknown_hkt_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_unknown_hkt_ok_j1, r2_p1_a_apply_unknown_hkt_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_comp_list_option_bad.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-pub data Comp f g a { run: f (g a) }
-pub data Apply f a { item: f a }
-pub def (Send (Apply (Comp List Option) (() ->[c] Int))) => bad(x: Apply (Comp List Option) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_a_comp_list_option_bad" "$TMP_DIR/r2_p1_a_comp_list_option_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_comp_list_option_bad_j1, r2_p1_a_comp_list_option_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_comp_phantom_ok.sdr" << 'EOF'
-pub data Phantom a { Phantom }
-pub data Comp f g a { run: f (g a) }
-pub data Apply f a { item: f a }
-pub def (Send (Apply (Comp List Phantom) (() ->[c] Int))) => ok1(x: Apply (Comp List Phantom) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-pub def (Send (Apply (Comp Phantom List) (() ->[c] Int))) => ok2(x: Apply (Comp Phantom List) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_a_comp_phantom_ok" "$TMP_DIR/r2_p1_a_comp_phantom_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_comp_phantom_ok_j1, r2_p1_a_comp_phantom_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_a_partial_hkt_cap_bad.sdr" << 'EOF'
-pub data Either a b { Left(a), Right(b) }
-pub data Apply f a { item: f a }
-pub def (Send (Apply (Either (() ->[c] Int)) Int)) => bad(x: Apply (Either (() ->[c] Int)) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_a_partial_hkt_cap_bad" "$TMP_DIR/r2_p1_a_partial_hkt_cap_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_partial_hkt_cap_bad_j1, r2_p1_a_partial_hkt_cap_bad_j4)
+PASS=$((PASS + 2))
 
 # 8.2 Case B: Specialized positive instance that cannot unify with instantiated field
 cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" << 'EOF'
@@ -1156,169 +691,41 @@ if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_b_spe
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_pure_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner Int)
-pub data Outer a { inner: Inner a }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = () -> 1
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_spec_pos_inst_pure_ok" "$TMP_DIR/r2_p1_b_spec_pos_inst_pure_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_spec_pos_inst_pure_ok_j1, r2_p1_b_spec_pos_inst_pure_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_matching_pos_inst_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner a)
-pub data Outer a { inner: Inner a }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_matching_pos_inst_ok" "$TMP_DIR/r2_p1_b_matching_pos_inst_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_matching_pos_inst_ok_j1, r2_p1_b_matching_pos_inst_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_matching_arr_inst_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner (() ->[Send] Int))
-pub data Outer a { inner: Inner a }
-pub def (Pod (Outer (() ->[c] Int))) => ok(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_matching_arr_inst_ok" "$TMP_DIR/r2_p1_b_matching_arr_inst_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_matching_arr_inst_ok_j1, r2_p1_b_matching_arr_inst_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_nonmatching_arr_inst_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner (() ->[Send] Int))
-pub data Outer a { inner: Inner a }
-pub def (Pod (Outer (() ->[c] Bool))) => bad(x: Outer (() ->[c] Bool)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_b_nonmatching_arr_inst_bad" "$TMP_DIR/r2_p1_b_nonmatching_arr_inst_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_nonmatching_arr_inst_bad_j1, r2_p1_b_nonmatching_arr_inst_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_partial_hkt_pos_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair Int a)
-pub data Apply f a { item: f a }
-pub def (Pod (Apply (Pair Int) (() ->[c] Int))) => ok(x: Apply (Pair Int) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_partial_hkt_pos_ok" "$TMP_DIR/r2_p1_b_partial_hkt_pos_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_partial_hkt_pos_ok_j1, r2_p1_b_partial_hkt_pos_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_partial_hkt_pos_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair Int a)
-pub data Apply f a { item: f a }
-pub def (Pod (Apply (Pair Bool) (() ->[c] Int))) => bad(x: Apply (Pair Bool) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_b_partial_hkt_pos_bad" "$TMP_DIR/r2_p1_b_partial_hkt_pos_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_partial_hkt_pos_bad_j1, r2_p1_b_partial_hkt_pos_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_hkt_pos_override_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Apply f a { item: f a }
-instance Pod (Apply List a)
-pub data Outer f a { ap: Apply f a }
-pub def (Pod (Outer List (() ->[c] Int))) => ok(x: Outer List (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_hkt_pos_override_ok" "$TMP_DIR/r2_p1_b_hkt_pos_override_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_hkt_pos_override_ok_j1, r2_p1_b_hkt_pos_override_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_hkt_pos_override_bad.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Apply f a { item: f a }
-instance Pod (Apply List a)
-pub data Outer f a { ap: Apply f a }
-pub def (Pod (Outer Option (() ->[c] Int))) => bad(x: Outer Option (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_b_hkt_pos_override_bad" "$TMP_DIR/r2_p1_b_hkt_pos_override_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_hkt_pos_override_bad_j1, r2_p1_b_hkt_pos_override_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_selective_branch_bad.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner (List a))
-pub data Nest0 a { End, V(Inner a) }
-pub data Nest1 a { L1(Nest0 (List a)), R1(Nest0 (Option a)) }
-pub def (Pod (Nest1 (() ->[c] Int))) => bad(x: Nest1 (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_b_selective_branch_bad" "$TMP_DIR/r2_p1_b_selective_branch_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_selective_branch_bad_j1, r2_p1_b_selective_branch_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_b_selective_branch_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner (List a))
-pub data Nest0 a { End, V(Inner a) }
-pub data Nest1 a { L1(Nest0 (List a)) }
-pub def (Pod (Nest1 (() ->[c] Int))) => ok(x: Nest1 (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_b_selective_branch_ok" "$TMP_DIR/r2_p1_b_selective_branch_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_selective_branch_ok_j1, r2_p1_b_selective_branch_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_mutual_rec_bad.sdr" << 'EOF'
-pub data A a { ToB(B a), EndA(a) }
-pub data B a { ToA(A a) }
-pub data C a { ToB2(B a) }
-pub def (Send (C (() ->[c] Int))) => bad(x: C (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_mutual_rec_bad" "$TMP_DIR/r2_p1_mutual_rec_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_mutual_rec_bad_j1, r2_p1_mutual_rec_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r2_p1_mutual_rec_empty_ok.sdr" << 'EOF'
-pub data A a { ToB(B a) }
-pub data B a { ToA(A a) }
-pub def (Send (B (() ->[c] Int))) => ok(x: B (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r2_p1_mutual_rec_empty_ok" "$TMP_DIR/r2_p1_mutual_rec_empty_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_mutual_rec_empty_ok_j1, r2_p1_mutual_rec_empty_ok_j4)
+PASS=$((PASS + 2))
 
 # 8.3 Branching DAGs combining HKT leaves & specialized positive instances (exact at depth 6, explicit overflow at depth 32)
 python3 - "$TMP_DIR" << 'PY'
@@ -1418,77 +825,20 @@ if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r3_p1_1_nl_
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r3_p1_1_nl_pair_list_bool_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Outer a { field: Pair (List a) (List Bool) }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_1_nl_pair_list_bool_bad" "$TMP_DIR/r3_p1_1_nl_pair_list_bool_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_list_bool_bad_j1, r3_p1_1_nl_pair_list_bool_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r3_p1_1_nl_mid_list_option_bad.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Mid a b { m: Pair a b }
-pub data Outer a { o: Mid (List a) (Option Bool) }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_1_nl_mid_list_option_bad" "$TMP_DIR/r3_p1_1_nl_mid_list_option_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_mid_list_option_bad_j1, r3_p1_1_nl_mid_list_option_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r3_p1_1_nl_pair_same_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Outer a { field: Pair a a }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r3_p1_1_nl_pair_same_ok" "$TMP_DIR/r3_p1_1_nl_pair_same_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_same_ok_j1, r3_p1_1_nl_pair_same_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r3_p1_1_nl_pair_list_match_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Outer a b { field: Pair a (List b) }
-pub def (Pod (Outer (List (() ->[c] Int)) (() ->[c] Int))) => demo(x: Outer (List (() ->[c] Int)) (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r3_p1_1_nl_pair_list_match_ok" "$TMP_DIR/r3_p1_1_nl_pair_list_match_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_list_match_ok_j1, r3_p1_1_nl_pair_list_match_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r3_p1_1_nl_pair_diff_ret_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Outer a b { field: Pair a b }
-pub def (Pod (Outer (() ->[c] Int) (() ->[d] Bool))) => demo(x: Outer (() ->[c] Int) (() ->[d] Bool)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_1_nl_pair_diff_ret_bad" "$TMP_DIR/r3_p1_1_nl_pair_diff_ret_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_diff_ret_bad_j1, r3_p1_1_nl_pair_diff_ret_bad_j4)
+PASS=$((PASS + 2))
 
 # 9.2 P1-2: Zero depth/state/iteration cutoffs & 100% field-order invariance
 python3 - "$TMP_DIR" << 'PY'
@@ -1580,41 +930,15 @@ def main(): Void = ()
 EOF
 assert_check_err "r3_p2_1_grow4_via_after_bad" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" "No instance of 'Send'"
 
-cat > "$TMP_DIR/r3_p2_1_grow4_via_before_bad.sdr" << 'EOF'
-data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
-data Grow f a { Stop, Via(f a), Next(Grow (Comp f f f f) a) }
-pub def (Send (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p2_1_grow4_via_before_bad" "$TMP_DIR/r3_p2_1_grow4_via_before_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_grow4_via_before_bad_j1, r3_p2_1_grow4_via_before_bad_j4)
+PASS=$((PASS + 2))
 
 # Multi-arity HKT recursion (`Flip : (* -> * -> *) -> * -> * -> *`)
-cat > "$TMP_DIR/r3_p2_1_flip_bad.sdr" << 'EOF'
-data FirstOnly a b { OnlyA(a) }
-data Flip f a b { unFlip: f b a }
-data Grow2 f a { Stop, Next(Grow2 (Flip f) a), Via(f Int a) }
-pub def (Send (Grow2 FirstOnly (() ->[c] Int))) => demo(x: Grow2 FirstOnly (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p2_1_flip_bad" "$TMP_DIR/r3_p2_1_flip_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_flip_bad_j1, r3_p2_1_flip_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r3_p2_1_flip_overflow.sdr" << 'EOF'
-data Phantom2 a b { P2 }
-data Flip f a b { unFlip: f b a }
-data Grow2 f a { Stop, Next(Grow2 (Flip f) a), Via(f a Int) }
-pub def (Send (Grow2 Phantom2 (() ->[c] Int))) => demo(x: Grow2 Phantom2 (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p2_1_flip_overflow" "$TMP_DIR/r3_p2_1_flip_overflow.sdr" "exceeded expansion limit"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_flip_overflow_j1, r3_p2_1_flip_overflow_j4)
+PASS=$((PASS + 2))
 
 # Guardrail: P2-1 `Grow (Comp f f f f)` must stay well under 3.0s even on shared CI runners (catches exponential blowup without flaking on cold-start jitter)
 python3 - "$SIDRA_BIN" "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'PY'
@@ -1699,35 +1023,11 @@ if _lt_want_part 3; then
 # ---------------------------------------------------------------------------
 
 # 10.1 P1-1 A: Non-linear Pair a a & cross-variable Quad a b b a forwarded via Mid
-cat > "$TMP_DIR/r4_p1_1_a_pair_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Mid a b { m: Pair a b }
-pub data Outer a b { o: Mid (List a) (List b) }
-pub def (Pod (Outer (() ->[c] Int) Int)) => demo(x: Outer (() ->[c] Int) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_1_a_pair_bad" "$TMP_DIR/r4_p1_1_a_pair_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_a_pair_bad_j1, r4_p1_1_a_pair_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r4_p1_1_a_quad_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Quad a b c d { f1: a, f2: b, f3: c, f4: d }
-instance Pod (Quad a b b a)
-pub data Mid a b { m: Quad a b a b }
-pub data Outer a b { o: Mid (List a) (List b) }
-pub def (Pod (Outer (() ->[c] Int) Int)) => demo(x: Outer (() ->[c] Int) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_1_a_quad_bad" "$TMP_DIR/r4_p1_1_a_quad_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_a_quad_bad_j1, r4_p1_1_a_quad_bad_j4)
+PASS=$((PASS + 2))
 
 # 10.2 P1-1 B & P1-2: Valid programs with exact positive instance match must compile & run
 cat > "$TMP_DIR/r4_p1_1_b_valid.sdr" << 'EOF'
@@ -1767,47 +1067,14 @@ assert_check_ok "r4_p1_2_valid" "$TMP_DIR/r4_p1_2_valid.sdr"
 PASS=$((PASS + 1))
 
 # 10.3 P1-3: 1/2/4-layer nested partial Apply around Pair T with non-matching vs matching instance
-cat > "$TMP_DIR/r4_p1_3_nested1_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-pub data Apply f a { item: f a }
-instance Pod (Pair Int a)
-pub def (Pod (Apply (Apply (Pair (() ->[c] Int))) Int)) => demo(x: Apply (Apply (Pair (() ->[c] Int))) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_3_nested1_bad" "$TMP_DIR/r4_p1_3_nested1_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested1_bad_j1, r4_p1_3_nested1_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r4_p1_3_nested2_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-pub data Apply f a { item: f a }
-instance Pod (Pair Int a)
-pub def (Pod (Apply (Apply (Apply (Pair (() ->[c] Int)))) Int)) => demo(x: Apply (Apply (Apply (Pair (() ->[c] Int)))) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_3_nested2_bad" "$TMP_DIR/r4_p1_3_nested2_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested2_bad_j1, r4_p1_3_nested2_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r4_p1_3_nested4_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-pub data Apply f a { item: f a }
-instance Pod (Pair Int a)
-pub def (Pod (Apply (Apply (Apply (Apply (Apply (Pair (() ->[c] Int)))))) Int)) => demo(x: Apply (Apply (Apply (Apply (Apply (Pair (() ->[c] Int)))))) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_3_nested4_bad" "$TMP_DIR/r4_p1_3_nested4_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested4_bad_j1, r4_p1_3_nested4_bad_j4)
+PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r4_p1_3_matching_valid.sdr" << 'EOF'
 pub auto concept Pod a {}
@@ -1839,29 +1106,11 @@ def main(): Void = ()
 EOF
 assert_check_err "r4_p1_4_grow_lift_h_overflow" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "exceeded expansion limit"
 
-cat > "$TMP_DIR/r4_p1_4_grow_lift_h_via_after.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub data Lift h f a { val: h f a }
-pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List a) }
-pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_4_grow_lift_h_via_after" "$TMP_DIR/r4_p1_4_grow_lift_h_via_after.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_after_j1, r4_p1_4_grow_lift_h_via_after_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r4_p1_4_grow_lift_h_via_before.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub data Lift h f a { val: h f a }
-pub data Grow h a { Stop, Via(h List a), Next(Grow (Lift h) a) }
-pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_4_grow_lift_h_via_before" "$TMP_DIR/r4_p1_4_grow_lift_h_via_before.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_before_j1, r4_p1_4_grow_lift_h_via_before_j4)
+PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'EOF'
 pub auto concept Pod a {}
@@ -1878,30 +1127,11 @@ def main(): Void = ()
 EOF
 assert_check_err "r4_p1_4_grow_lift_f_nl_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" "exceeded expansion limit"
 
-cat > "$TMP_DIR/r4_p1_4_grow_lift_f_inst_overflow.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Lift f a { val: f a }
-instance Pod (Lift List Int)
-pub data Grow f a { Stop, Next(Grow (Lift f) a), Via(f Int) }
-pub def (Pod (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_4_grow_lift_f_inst_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_inst_overflow.sdr" "exceeded expansion limit"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_f_inst_overflow_j1, r4_p1_4_grow_lift_f_inst_overflow_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r4_p1_4_grow_comp4_valid_send_ok.sdr" << 'EOF'
-data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
-data Grow f a { Stop, Next(Grow (Comp f f f f) a), Via(f a) }
-pub def (Send (Grow List (() ->[c] Int))) => ok(x: Grow List (() ->[c] Int)): () ->[c] Int = {
-    let k = 42;
-    () -> k
-}
-def main(): Void = ()
-EOF
-assert_check_ok "r4_p1_4_grow_comp4_valid_send_ok" "$TMP_DIR/r4_p1_4_grow_comp4_valid_send_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_comp4_valid_send_ok_j1, r4_p1_4_grow_comp4_valid_send_ok_j4)
+PASS=$((PASS + 2))
 
 # IR-emission (`-e`) and fast-exit (< 3.0s wall-clock ceiling for shared parallel CI runners) guardrail for all Round 4 rejections/overflows
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
@@ -1919,6 +1149,8 @@ checks = [
 ]
 for name, msg in checks:
     f = d / f"{name}.sdr"
+    if not f.exists():
+        f = Path("tests/cases/migrated/auto_concept_step2") / f"{name}_j1.sdr"
     t0 = time.perf_counter()
     r = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}.ll"), str(f)],
                        capture_output=True, text=True, timeout=10)
@@ -2037,48 +1269,11 @@ assert_check_ok "r5_p1_1_const_field_ok" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
 "$TMP_DIR/r5_p1_1_const_field_ok$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r5_p1_1_phantom_and_const_ok.sdr" << 'EOF'
-type T0 = Int
-type T1 = (T0, T0)
-type T2 = (T1, T1)
-type T3 = (T2, T2)
-type T4 = (T3, T3)
-type T5 = (T4, T4)
-type T6 = (T5, T5)
-type T7 = (T6, T6)
-type T8 = (T7, T7)
-type T9 = (T8, T8)
-type T10 = (T9, T9)
-pub data Phantom a { Phantom }
-pub data Box a { Empty, Y(Phantom a), Hold((T10, Int)) }
-pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Empty); () }
-EOF
-assert_check_ok "r5_p1_1_phantom_and_const_ok" "$TMP_DIR/r5_p1_1_phantom_and_const_ok.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_phantom_and_const_ok_j1, r5_p1_1_phantom_and_const_ok_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r5_p1_1_used_and_const_bad.sdr" << 'EOF'
-type T0 = Int
-type T1 = (T0, T0)
-type T2 = (T1, T1)
-type T3 = (T2, T2)
-type T4 = (T3, T3)
-type T5 = (T4, T4)
-type T6 = (T5, T5)
-type T7 = (T6, T6)
-type T8 = (T7, T7)
-type T9 = (T8, T8)
-type T10 = (T9, T9)
-pub data Box a { Empty, Y(a), Hold((T10, Int)) }
-pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r5_p1_1_used_and_const_bad" "$TMP_DIR/r5_p1_1_used_and_const_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_used_and_const_bad_j1, r5_p1_1_used_and_const_bad_j4)
+PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr" << 'EOF'
 type T0 = Int
@@ -2190,26 +1385,11 @@ PASS=$((PASS + 1))
 # ---------------------------------------------------------------------------
 
 # 12.1 Explicit `instance !Pod Void` must never be bypassed for closures capturing Void/()
-cat > "$TMP_DIR/r6_neg_pod_void_direct_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod Void
-pub def (Pod (() ->[c] Int)) => bad(): () ->[c] Int = {
-    let u = ();
-    () -> { let _ = u; 0 }
-}
-def main(): Void = ()
-EOF
-assert_check_err "r6_neg_pod_void_direct_bad" "$TMP_DIR/r6_neg_pod_void_direct_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_neg_pod_void_direct_bad_j1, r6_neg_pod_void_direct_bad_j4)
+PASS=$((PASS + 2))
 
-cat > "$TMP_DIR/r6_neg_pod_void_wrap_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod Void
-pub data Wrap a { item: a }
-pub def (Pod (Wrap (() ->[c] Int))) => bad(x: Wrap (() ->[c] Int), u: Void): () ->[c] Int =
-    () -> { let _ = u; 0 }
-def main(): Void = ()
-EOF
-assert_check_err "r6_neg_pod_void_wrap_bad" "$TMP_DIR/r6_neg_pod_void_wrap_bad.sdr" "excluded by 'instance !Pod'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_neg_pod_void_wrap_bad_j1, r6_neg_pod_void_wrap_bad_j4)
+PASS=$((PASS + 2))
 
 cat > "$TMP_DIR/r6_pos_pod_void_ok.sdr" << 'EOF'
 pub auto concept Pod a {}

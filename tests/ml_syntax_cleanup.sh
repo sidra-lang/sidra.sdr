@@ -254,26 +254,12 @@ assert_eq "ml_cleanup_hkt_cb_outer_j1" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j1$
 SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j4$EXE_EXT" "$TMP_DIR/hkt_cb_outer.sdr"
 assert_eq "ml_cleanup_hkt_cb_outer_j4" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j4$EXE_EXT")"
 
-cat > "$TMP_DIR/neg_hkt_cb_outer_noeq.sdr" << 'EOF'
-data NoEq { NoEq }
-instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
-data HktBox f { inner: f Int, cb: Option (Int -> Int) }
-instance (Eq (f Int)) => Eq (HktBox f)
-data Outer a { wrapped: HktBox (Result a) } : Eq
-def bad(x: Outer NoEq, y: Outer NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_hkt_cb_outer_noeq" "$TMP_DIR/neg_hkt_cb_outer_noeq.sdr" "No instance of 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_hkt_cb_outer_noeq)
+PASS=$((PASS + 1))
 
 # Negative: explicit HKT instance still enforces missing external Eq (f a)
-cat > "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" << 'EOF'
-data NoEq { NoEq }
-data Chain f a { End, Link(f a, Chain f a) }
-instance (Eq (f a)) => Eq (Chain f a)
-def bad(x: Chain Option NoEq, y: Chain Option NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_rec_hkt_missing_eq" "$TMP_DIR/neg_rec_hkt_missing_eq.sdr" "No instance of 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rec_hkt_missing_eq)
+PASS=$((PASS + 1))
 
 # 10-parameter cyclic rotation (must converge via visited set without truncating `j`)
 # plus 10-ADT reverse-declaration-order mutual recursion ring
@@ -311,98 +297,24 @@ EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/rot10_pos_bin$EXE_EXT" "$TMP_DIR/rot10_pos.sdr"
 assert_eq "ml_cleanup_rot10_and_rev_ring_pos" "rot10_ok" "$("$TMP_DIR/rot10_pos_bin$EXE_EXT")"
 
-cat > "$TMP_DIR/neg_rot10_j_noeq.sdr" << 'EOF'
-data NoEq { NoEq }
-data Rot a b c d e f g h i j {
-    Stop,
-    Item(a),
-    Turn(Rot b c d e f g h i j a),
-} : Eq
-def bad(
-    x: Rot Int Int Int Int Int Int Int Int Int NoEq,
-    y: Rot Int Int Int Int Int Int Int Int Int NoEq
-): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_rot10_j_noeq" "$TMP_DIR/neg_rot10_j_noeq.sdr" "No instance of 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rot10_j_noeq)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_rev_ring10_noeq.sdr" << 'EOF'
-data NoEq { NoEq }
-data R10 a { R10End, R10Next(R9 a) } : Eq
-data R9  a { R9End,  R9Next(R8 a)  } : Eq
-data R8  a { R8End,  R8Next(R7 a)  } : Eq
-data R7  a { R7End,  R7Next(R6 a)  } : Eq
-data R6  a { R6End,  R6Next(R5 a)  } : Eq
-data R5  a { R5End,  R5Next(R4 a)  } : Eq
-data R4  a { R4End,  R4Next(R3 a)  } : Eq
-data R3  a { R3End,  R3Next(R2 a)  } : Eq
-data R2  a { R2End,  R2Next(R1 a)  } : Eq
-data R1  a { R1Val(a), R1Wrap(R10 a) } : Eq
-def bad(x: R10 NoEq, y: R10 NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_rev_ring10_noeq" "$TMP_DIR/neg_rev_ring10_noeq.sdr" "No instance of 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rev_ring10_noeq)
+PASS=$((PASS + 1))
 
 # Zero-recursion KStar deriving rejects un-Eq effect-row recursion fast in both constructor orders (no hang)
-cat > "$TMP_DIR/grow_eff_same_first.sdr" << 'EOF'
-effect Flow x { def get(): x }
-data Grow a {
-    End,
-    Same(Grow a),
-    More(Grow (() -> Int / Flow (a, a))),
-} : Eq
-def main(): Void = ()
-EOF
-expect_check_err "grow_eff_same_first" "$TMP_DIR/grow_eff_same_first.sdr" "Unsatisfied constraint 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (grow_eff_same_first)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/grow_eff_more_first.sdr" << 'EOF'
-effect Flow x { def get(): x }
-data Grow a {
-    End,
-    More(Grow (() -> Int / Flow (a, a))),
-    Same(Grow a),
-} : Eq
-def main(): Void = ()
-EOF
-expect_check_err "grow_eff_more_first" "$TMP_DIR/grow_eff_more_first.sdr" "Unsatisfied constraint 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (grow_eff_more_first)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" << 'EOF'
-use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
-concept KTag a { def ktag(x: a): String }
-instance KTag Unit { def ktag(_) = "U" }
-instance (KTag a) => KTag (Field l a) { def ktag(Field(x)) = ktag(x) }
-instance (KTag a) => KTag (Ctor l a) { def ktag(Ctor(x)) = ktag(x) }
-instance (KTag a, KTag b) => KTag (Prod a b) { def ktag(Prod(a, b)) = ktag(a) + ktag(b) }
-instance (KTag a, KTag b) => KTag (Sum a b) { def ktag(s) = match s { InL(a) -> ktag(a), InR(b) -> ktag(b) } }
-instance KTag (Option (Int ->[m] Int)) { def ktag(_) = "C" }
-data NoTag { NoTag }
-data CapHolder m a { v: a, f: Option (Int ->[m] Int) } : KTag
-def bad(): String = {
-    let g: Int ->[Send] Int = (n) -> n;
-    ktag(CapHolder { v: NoTag, f: Some(g) })
-}
-def main(): Void = ()
-EOF
-expect_check_err "neg_kcap_missing_star_premise" "$TMP_DIR/neg_kcap_keff_missing_tag.sdr" "No instance of 'KTag'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_kcap_missing_star_premise)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_keff_missing_star_premise.sdr" << 'EOF'
-use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor}
-concept KTag a { def ktag(x: a): String }
-instance KTag Unit { def ktag(_) = "U" }
-instance (KTag a) => KTag (Field l a) { def ktag(Field(x)) = ktag(x) }
-instance (KTag a) => KTag (Ctor l a) { def ktag(Ctor(x)) = ktag(x) }
-instance (KTag a, KTag b) => KTag (Prod a b) { def ktag(Prod(a, b)) = ktag(a) + ktag(b) }
-instance (KTag a, KTag b) => KTag (Sum a b) { def ktag(s) = match s { InL(a) -> ktag(a), InR(b) -> ktag(b) } }
-instance KTag (Option (Int -> Int / e)) { def ktag(_) = "E" }
-data NoTag { NoTag }
-data EffHolder e a { v: a, f: Option (Int -> Int / e) } : KTag
-def bad(): String = {
-    let g: Int -> Int / {} = (n) -> n;
-    ktag(EffHolder { v: NoTag, f: Some(g) })
-}
-def main(): Void = ()
-EOF
-expect_check_err "neg_keff_missing_star_premise" "$TMP_DIR/neg_keff_missing_star_premise.sdr" "No instance of 'KTag'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_keff_missing_star_premise)
+PASS=$((PASS + 1))
 
 # Wrapper around record with implicit mode param (callback field) or explicit KCap/KEff param
 # must still derive `Eq a` cleanly in both declaration orders and under SIDRA_JOBS=1/4
@@ -448,15 +360,8 @@ assert_eq "ml_cleanup_mode_wrap_rev_j1" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev
 SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_j4$EXE_EXT" "$TMP_DIR/mode_wrap_rev.sdr"
 assert_eq "ml_cleanup_mode_wrap_rev_j4" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j4$EXE_EXT")"
 
-cat > "$TMP_DIR/neg_mode_wrap_noeq.sdr" << 'EOF'
-data NoEq { NoEq }
-instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
-data Inner a { v: a, cb: Option (Int -> Int) } : Eq
-data Outer a { box: Inner a } : Eq
-def bad(x: Outer NoEq, y: Outer NoEq): Bool = x == y
-def main(): Void = ()
-EOF
-expect_check_err "neg_mode_wrap_noeq" "$TMP_DIR/neg_mode_wrap_noeq.sdr" "No instance of 'Eq'"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_mode_wrap_noeq)
+PASS=$((PASS + 1))
 
 # Cross-mode consistency with LLVM IR emit (`-e`)
 (cd "$TMP_DIR/derive_pkg" && SIDRA_JOBS=1 "$ABS_SIDRA" build --no-cache -e -o "$TMP_DIR/derive_j1.ll")
@@ -468,51 +373,29 @@ fi
 PASS=$((PASS + 1))
 
 # Negative: pre-brace and pre-paren deriving rejected
-cat > "$TMP_DIR/neg_pre_brace.sdr" << 'EOF'
-data Bad : Eq { x: Int }
-def main(): Void = ()
-EOF
-expect_check_err "neg_pre_brace_derive" "$TMP_DIR/neg_pre_brace.sdr" "must appear after the declaration body"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_pre_brace_derive)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_pre_paren.sdr" << 'EOF'
-data Bad : Eq (Int)
-def main(): Void = ()
-EOF
-expect_check_err "neg_pre_paren_derive" "$TMP_DIR/neg_pre_paren.sdr" "must appear after the declaration body"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_pre_paren_derive)
+PASS=$((PASS + 1))
 
 # ============================================================================
 # 2. All 7 retired syntaxes & unified signature negative checks
 # ============================================================================
-cat > "$TMP_DIR/neg_effect_pat.sdr" << 'EOF'
-effect Bad {
-    def op((a, b): (Int, Int)): Void
-}
-def main(): Void = ()
-EOF
-expect_check_err "neg_effect_op_pattern" "$TMP_DIR/neg_effect_pat.sdr" "pattern parameter is not allowed in effect operation"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_effect_op_pattern)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_dup_noalloc.sdr" << 'EOF'
-extern noalloc noalloc def c_foo(): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_dup_noalloc" "$TMP_DIR/neg_dup_noalloc.sdr" "duplicate 'noalloc' modifier"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_dup_noalloc)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_dup_ptr.sdr" << 'EOF'
-extern ptr ptr def c_call(fp: Ptr): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_dup_ptr" "$TMP_DIR/neg_dup_ptr.sdr" "duplicate 'ptr' modifier"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_dup_ptr)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_extern_export_forall.sdr" << 'EOF'
-extern def badExp(x: a): forall a. a = x
-def main(): Void = ()
-EOF
-expect_check_err "neg_extern_export_forall" "$TMP_DIR/neg_extern_export_forall.sdr" "postfix ': forall' signatures are not allowed"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_extern_export_forall)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_infix_at_use.sdr" << 'EOF'
-def main(): Void = { let _ = 1 @ 2; () }
-EOF
-expect_check_err "neg_infix_at_use" "$TMP_DIR/neg_infix_at_use.sdr" "error\[syntax\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_infix_at_use)
+PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/neg_init_prio_msg.sdr" << 'EOF'
 extern init(9999999999) def boot(): Void = ()
@@ -528,17 +411,8 @@ if [ "$PRIO_RC" -eq 0 ] || ! printf '%s' "$PRIO_ERR" | grep -q "extern init prio
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_for_dup_decreases.sdr" << 'EOF'
-def f(xs: List Int): Void =
-    for x in xs
-        decreases 1
-        decreases 0
-    {
-        let _ = x
-    }
-def main(): Void = ()
-EOF
-expect_check_err "neg_for_dup_decreases" "$TMP_DIR/neg_for_dup_decreases.sdr" "per \`for\` loop"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_for_dup_decreases)
+PASS=$((PASS + 1))
 
 # ============================================================================
 # 3. `Void` demoted to ordinary `TkIdent` (bare Void -> T, (Void) -> T, FFI & user shadowing)
@@ -627,37 +501,20 @@ EOF
 assert_eq "ml_cleanup_void_root_shadow" "17" "$("$TMP_DIR/void_root_shadow_bin$EXE_EXT")"
 
 # Negative arity checks for bare `Void -> Int`, explicit `(Void) -> Int`, and `CFnPtr`
-cat > "$TMP_DIR/neg_void_bare_arity1.sdr" << 'EOF'
-def call0(f: Void -> Int): Int = f()
-def main(): Void = { let _ = call0((_u: Void) -> 7); () }
-EOF
-expect_check_err "neg_void_bare_rejects_1arg" "$TMP_DIR/neg_void_bare_arity1.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_bare_rejects_1arg)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_void_paren_arity0.sdr" << 'EOF'
-def call1(f: (Void) -> Int): Int = f(())
-def main(): Void = { let _ = call1(() -> 9); () }
-EOF
-expect_check_err "neg_void_paren_rejects_0arg" "$TMP_DIR/neg_void_paren_arity0.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_paren_rejects_0arg)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_void_double_paren_arity0.sdr" << 'EOF'
-def call1Double(f: ((Void)) -> Int): Int = f(())
-def main(): Void = { let _ = call1Double(() -> 9); () }
-EOF
-expect_check_err "neg_void_double_paren_rejects_0arg" "$TMP_DIR/neg_void_double_paren_arity0.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_double_paren_rejects_0arg)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_cfnptr_bare_void.sdr" << 'EOF'
-use sys.ffi.fnPtrTyped
-def oneVoidFn(_u: Void): Int = 9
-def main(): Void = { let _p: CFnPtr (Void -> Int) = fnPtrTyped(oneVoidFn); () }
-EOF
-expect_check_err "neg_cfnptr_bare_void_arity" "$TMP_DIR/neg_cfnptr_bare_void.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_cfnptr_bare_void_arity)
+PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/neg_cfnptr_paren_void.sdr" << 'EOF'
-use sys.ffi.fnPtrTyped
-def zeroFn(): Int = 7
-def main(): Void = { let _p: CFnPtr ((Void) -> Int) = fnPtrTyped(zeroFn); () }
-EOF
-expect_check_err "neg_cfnptr_paren_void_arity" "$TMP_DIR/neg_cfnptr_paren_void.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_cfnptr_paren_void_arity)
+PASS=$((PASS + 1))
 
 # ============================================================================
 # 4. Uniform block tail statements (`{ let x = 1 }`, `{ let (a,b) = p }`, `{ defer ... }`)
