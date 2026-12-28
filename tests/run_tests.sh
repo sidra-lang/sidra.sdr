@@ -30099,6 +30099,9 @@ pub def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
     before + after
 }
 
+pub def makeHolder(tagNum: Int, child: ChildBox): Holder =
+    HolderNode(tagNum, child, HolderEmpty)
+
 def main() = {
     let junk: Cell (List ChildBox) = cell Nil;
     let total = cell 0;
@@ -30107,7 +30110,7 @@ def main() = {
     while (@i <= 200) {
         let k = @i;
         let child = ChildQuad(k, k * 2, k + 3, k + 4, ChildEmpty);
-        let holder = HolderNode(k * 10, child, HolderEmpty);
+        let holder = makeHolder(k * 10, child);
         total <- @total + (@fCell)(holder, junk);
         i <- k + 1
     };
@@ -30132,9 +30135,10 @@ body = with_field_bodies(m.group(1))
 assert any('load ptr,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on immutable ADT pointer field load"
 assert any('load i32,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on ADT tag load"
 assert any('load i64,' in ln and re.search(r'!invariant\.group\s*!0\b', ln) for ln in body.splitlines()), "expected !invariant.group !0 on noscan Int field load"
-m_main = re.search(r'^define [^\n]*@main\([^\n]*\n(.*?^\})', ir, re.M | re.S)
-assert m_main, "missing main in IR"
-assert any(re.search(r'store ptr\b', ln) and re.search(r'!invariant\.group\s*!0\b', ln) for ln in with_field_bodies(m_main.group(1)).splitlines()), "expected !invariant.group !0 on immutable ADT pointer field store"
+m_make = re.search(r'^define [^\n]*@__sdr_fn_makeHolder\([^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m_make, "missing makeHolder in IR"
+make_body = with_field_bodies(m_make.group(1))
+assert any(re.search(r'store ptr\b', ln) and re.search(r'!invariant\.group\s*!0\b', ln) for ln in make_body.splitlines()), "expected !invariant.group !0 on immutable ADT pointer field store"
 assert 'call void @rc_trim()' in ir_o2, "expected @rc_trim() in -O2 IR"
 print("OK: immutable pointer fields, noscan fields & tags all retain !invariant.group !0 under non-moving Perceus RC")
 PYEOF

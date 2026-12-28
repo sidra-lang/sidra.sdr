@@ -161,6 +161,44 @@ pub def pureRecLen(xs: List Int): Int = match xs {
 pub def pureCallerLen(xs: List Int): Int = pureRecLen(xs) + pureRecLen(xs)
 
 pub def readImmArrStr(a: ImmArray String, i: Int): Int = strLen(immArrayGet(a, i))
+pub def readMutArrStr(a: MutArray String, i: Int): Int = strLen(arrayGet(a, i))
+
+extern "sdr_sys_getpid" def getPidProbe(): Int
+
+// Owned RC `cellGet` emits `__sdr_rc_dup_*` (mutates heap RC header) -> MUST NOT get `memory(read|none)`
+pub def fetchOwnedCellLoop(c: Cell String, n: Int): String = {
+    let i = cell n;
+    while (@i > 0) { i <- @i - 1 };
+    @c
+}
+
+pub def peekOwnedCellRec(c: Cell String, n: Int): String =
+    if (n == 0) @c else peekOwnedCellRec(c, n - 1)
+
+pub def readOwnedCellDirect(c: Cell String): String = @c
+
+pub def callFetchOwned(c: Cell String): String = fetchOwnedCellLoop(c, 3)
+
+// External scalar `Cell Int` emits zero RC dup -> retains `memory(read)`
+pub def readScalarCellLoop(c: Cell Int, n: Int): Int = {
+    let i = cell n;
+    let s = cell 0;
+    while (@i > 0) { s <- @s + @c; i <- @i - 1 };
+    @s
+}
+
+// InlineCellAdt: mutable `Cell String` slot must NOT get `!invariant.group !0`,
+// while immutable sibling `String` field MUST carry `!invariant.group !0`.
+data InlineHost {
+    InlineHost(Cell String, String),
+}
+
+pub def readInlineHostBoth(h: InlineHost): Int = match h {
+    InlineHost(mc, imm) -> {
+        mc <- imm + "!";
+        strLen(@mc) + strLen(imm)
+    },
+}
 
 // Exercise TRMC + FBIP reuse on pointer fields (`List String`) to verify no `!invariant.group` on temporary hole
 pub def mapStrings(xs: List String): List String = match xs {
@@ -176,22 +214,36 @@ def joinLens(xs: List String): Int = match xs {
 def main(): Void = {
     let ma: MutArray String = arrayNew(2, "ab");
     arraySet(ma, 1, "cde");
+    let mutLen = readMutArrStr(ma, 1);
     let ia = arrayFreeze(ma);
     let mapped = mapStrings(["hi", "sidra", "rc"]);
+    let sc = cell ("v" + intToStr(if (getPidProbe() > 0) 42 else 41));
+    let fetched = callFetchOwned(sc);
+    let peeked = peekOwnedCellRec(sc, 2);
+    let direct = readOwnedCellDirect(sc);
+    sc <- "new";
+    let ic = cell 7;
+    let host = InlineHost(cell "init", "tag");
     printLn(intToStr(pureLoopDiv(10, 3))
         + ":" + intToStr(unsafeDynDiv(10, 2))
         + ":" + intToStr(unsafeNegOneDiv(-4))
         + ":" + intToStr(pureCallerLen([1, 2, 3, 4]))
         + ":" + intToStr(readImmArrStr(ia, 1))
-        + ":" + intToStr(joinLens(mapped)))
+        + ":" + intToStr(mutLen)
+        + ":" + intToStr(joinLens(mapped))
+        + ":" + fetched + ":" + peeked + ":" + direct
+        + ":" + intToStr(readScalarCellLoop(ic, 3))
+        + ":" + intToStr(readInlineHostBoth(host)))
 }
 EOF
 
 "$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/d3_purity_inv.ll" "$TMP_DIR/d3_purity_inv.sdr"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/d3_purity_inv_o0$EXE_EXT" "$TMP_DIR/d3_purity_inv.sdr"
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/d3_purity_inv$EXE_EXT" "$TMP_DIR/d3_purity_inv.sdr"
+OUT_D3_O0=$("$TMP_DIR/d3_purity_inv_o0$EXE_EXT")
 OUT_D3=$("$TMP_DIR/d3_purity_inv$EXE_EXT")
-if [ "$OUT_D3" != "4:5:4:8:3:12" ]; then
-    echo "FAIL: d3_purity_inv expected 4:5:4:8:3:12, got $OUT_D3"
+if [ "$OUT_D3" != "4:5:4:8:3:3:12:v42:v42:v42:21:7" ] || [ "$OUT_D3_O0" != "$OUT_D3" ]; then
+    echo "FAIL: d3_purity_inv expected 4:5:4:8:3:3:12:v42:v42:v42:21:7, got O0=$OUT_D3_O0 O2=$OUT_D3"
     exit 1
 fi
 "$PYTHON" - "$TMP_DIR/d3_purity_inv.ll" << 'PY'
@@ -202,6 +254,11 @@ def hdr_of(fn):
     m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\([^\n]*", ll)
     assert m, f"{fn} missing"
     return m.group(0)
+
+def body_of(fn):
+    m = re.search(rf"define [^\n]*@__sdr_fn_{fn}\([^\n]*\{{(.*?)\n\}}", ll, re.S)
+    assert m, f"{fn} body missing"
+    return m.group(1)
 
 h_loop = hdr_of("pureLoopDiv")
 assert "memory(none) nosync nofree" in h_loop and "willreturn" not in h_loop, f"bad pureLoopDiv attrs: {h_loop}"
@@ -218,9 +275,40 @@ assert "memory(" not in h_dyn, f"unsafeDynDiv must not get memory(): {h_dyn}"
 h_neg1 = hdr_of("unsafeNegOneDiv")
 assert "memory(" not in h_neg1, f"unsafeNegOneDiv must not get memory(): {h_neg1}"
 
-m_imm = re.search(r"define [^\n]*@__sdr_fn_readImmArrStr\([^\n]*\{(.*?)\n\}", ll, re.S)
-assert m_imm and "load ptr," in m_imm.group(1) and "!invariant.group" in m_imm.group(1), (
-    f"ImmArray String load should carry !invariant.group:\n{m_imm.group(1) if m_imm else ''}"
+for owned_fn in ("fetchOwnedCellLoop", "peekOwnedCellRec", "readOwnedCellDirect", "callFetchOwned"):
+    h_own = hdr_of(owned_fn)
+    assert "memory(" not in h_own, f"{owned_fn} performs owned RC dup and must not get memory(): {h_own}"
+
+h_sc = hdr_of("readScalarCellLoop")
+assert "memory(read) nosync nofree" in h_sc and "willreturn" not in h_sc, f"bad readScalarCellLoop attrs: {h_sc}"
+
+b_imm = body_of("readImmArrStr")
+assert any("load ptr," in ln and re.search(r"!invariant\.group\s*!0\b", ln) for ln in b_imm.splitlines()), (
+    f"ImmArray String element load must carry !invariant.group !0 on the same load:\n{b_imm}"
+)
+
+b_mut = body_of("readMutArrStr")
+assert any("load ptr," in ln for ln in b_mut.splitlines()), f"expected load ptr in readMutArrStr:\n{b_mut}"
+assert not any("load ptr," in ln and "!invariant.group" in ln for ln in b_mut.splitlines()), (
+    f"MutArray String element load must NOT carry !invariant.group:\n{b_mut}"
+)
+
+def with_field_helpers(fn_body):
+    helpers = re.findall(r"@(\.f[A-Z]\w*)\(", fn_body)
+    extra = []
+    for h in helpers:
+        mh = re.search(rf"define internal [^\n]*@{re.escape(h)}\([^\n]*\{{(.*?)\n\}}", ll, re.S)
+        if mh:
+            extra.append(mh.group(1))
+    return fn_body + "\n" + "\n".join(extra)
+
+b_ih = body_of("readInlineHostBoth")
+assert not any("load ptr," in ln and "!invariant.group" in ln for ln in b_ih.splitlines()), (
+    f"InlineCell mutable Cell load must NOT carry !invariant.group:\n{b_ih}"
+)
+b_ih_full = with_field_helpers(b_ih)
+assert any("load ptr," in ln and re.search(r"!invariant\.group\s*!0\b", ln) for ln in b_ih_full.splitlines()), (
+    f"InlineCell immutable sibling String load must carry !invariant.group !0:\n{b_ih_full}"
 )
 PY
 

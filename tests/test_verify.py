@@ -1321,8 +1321,8 @@ def _submit_d1_tasks(
             "llvmMemEffectIsPure", "llvmMemEffectWillReturn", "llvmMemEffectReadsMem",
             "llvmMemEffectJoin", "llvmMemEffectMarkMayLoop", "llvmMemEffectDivIsTotal",
             "llvmMemEffectCanEmitFnAttrs", "llvmLocalStackCellIsPrivate",
-            "adtFieldAllowsInvariantGroup",
-        ], 27),
+            "llvmCellGetMemEffect", "adtFieldAllowsInvariantGroup",
+        ], 29),
         (repo_root / "src" / "core" / "fusion" / "kernel.sdr", [
             "fusSourceCanFuse", "fusPipeCanBetaReduce", "fusLenIsO1",
         ], 3),
@@ -2439,9 +2439,27 @@ def _submit_d1_rc_w1_w3(
                 "llvmLocalStackCellIsPrivate",
             ),
             (
+                "track_a_cell_get_owned_rc_returns_read",
+                "    else if (!isBorrowed && !isFreestanding && resultHasRc) 2\n    else 1",
+                "    else if (!isBorrowed && !isFreestanding && resultHasRc) 1\n    else 1",
+                "llvmCellGetMemEffect",
+            ),
+            (
                 "track_a_inv_group_allows_trmc_hole",
-                "= !isMutableCellField && !isTrmcHoleSlot",
-                "= !isMutableCellField",
+                "    FskTrmcHole -> false,",
+                "    FskTrmcHole -> true,",
+                "adtFieldAllowsInvariantGroup",
+            ),
+            (
+                "track_a_inv_group_allows_mut_cell",
+                "    FskMutableCell -> false,",
+                "    FskMutableCell -> true,",
+                "adtFieldAllowsInvariantGroup",
+            ),
+            (
+                "track_a_inv_group_allows_mut_arr",
+                "    FskMutArrayElem -> false,",
+                "    FskMutArrayElem -> true,",
                 "adtFieldAllowsInvariantGroup",
             ),
         ]
