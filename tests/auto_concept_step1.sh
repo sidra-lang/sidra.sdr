@@ -145,99 +145,24 @@ assert_eq "auto_concept_positive_e2e_run" "5|43|50|22|22|25|7|12" "$("$TMP_DIR/p
 
 # 2. Custom auto concept negative cases: Pod field rejection, coinductive recursive ADT rejection,
 #    superclass violation, NoTx handle escape & closure-capture escape.
-cat > "$TMP_DIR/neg_pod_field.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-data Row { id: Int, name: String }
-def (Pod a) => requirePod(x: a): Int = 1
-def main(): Void = { let _ = requirePod(Row { id: 1, name: "a" }); () }
-EOF
-assert_check_err "neg_pod_field" "$TMP_DIR/neg_pod_field.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_pod_field)
 
-cat > "$TMP_DIR/neg_pod_rec_adt.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-data Even a { EvenNil, EvenCons(a, Odd a) }
-data Odd a { OddCons(a, Even a) }
-def (Pod a) => requirePod(x: a): Int = 1
-def main(): Void = { let _ = requirePod(EvenCons("x", OddCons("y", EvenNil))); () }
-EOF
-assert_check_err "neg_pod_rec_adt" "$TMP_DIR/neg_pod_rec_adt.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_pod_rec_adt)
 
-cat > "$TMP_DIR/neg_super_violation.sdr" << 'EOF'
-auto concept Base a {}
-auto concept (Base a) => Derived a {}
-data Bad { v: Int }
-instance !Base Bad
-def (Derived a) => needDerived(x: a): Int = 1
-def main(): Void = { let _ = needDerived(Bad { v: 1 }); () }
-EOF
-assert_check_err "neg_super_violation" "$TMP_DIR/neg_super_violation.sdr" "violates superclass 'Base'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_super_violation)
 
-cat > "$TMP_DIR/neg_notx_escape_val.sdr" << 'EOF'
-data TxHandle { id: Int }
-auto concept NoTx a {}
-instance !NoTx TxHandle
-def (NoTx r) => withTx(f: TxHandle -> r): r = f(TxHandle { id: 1 })
-def main(): Void = { let _ = withTx(tx -> tx); () }
-EOF
-assert_check_err "neg_notx_escape_val" "$TMP_DIR/neg_notx_escape_val.sdr" "does not satisfy auto concept 'NoTx'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_notx_escape_val)
 
-cat > "$TMP_DIR/neg_notx_escape_closure.sdr" << 'EOF'
-data TxHandle { id: Int }
-auto concept NoTx a {}
-instance !NoTx TxHandle
-def (NoTx r) => withTx(f: TxHandle -> r): r = f(TxHandle { id: 1 })
-def main(): Void = { let _ = withTx(tx -> (k: Int) -> tx.id + k); () }
-EOF
-assert_check_err "neg_notx_escape_closure" "$TMP_DIR/neg_notx_escape_closure.sdr" "does not satisfy auto concept 'NoTx'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_notx_escape_closure)
 
 # 3. Closure capture ->[Pod] & depth-0 global capture (direct, transitive, forward, concept instance)
-cat > "$TMP_DIR/neg_closure_pod_local.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-def runPod(f: Int ->[Pod] Int): Int = f(1)
-def main(): Void = {
-    let s = "non-pod";
-    let _ = runPod(n -> if (s == "") n else n + 1);
-    ()
-}
-EOF
-assert_check_err "neg_closure_pod_local" "$TMP_DIR/neg_closure_pod_local.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_pod_local)
 
-cat > "$TMP_DIR/neg_closure_pod_global_transitive.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-def gLabel: String = "global-str"
-def readLabel(): String = gLabel
-def runPod(f: Int ->[Pod] Int): Int = f(1)
-def main(): Void = {
-    let _ = runPod(n -> if (readLabel() == "") n else n + 1);
-    ()
-}
-EOF
-assert_check_err "neg_closure_pod_global_transitive" "$TMP_DIR/neg_closure_pod_global_transitive.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_pod_global_transitive)
 
-cat > "$TMP_DIR/neg_closure_send_global_forward.sdr" << 'EOF'
-def runSend(f: () ->[Send] Int): Int = f()
-def early(): Int = runSend(() -> readLater())
-def gCell: Cell Int = cell 9
-def readLater(): Int = @gCell
-def main(): Void = { let _ = early(); () }
-EOF
-assert_check_err "neg_closure_send_global_forward" "$TMP_DIR/neg_closure_send_global_forward.sdr" "No instance of 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_send_global_forward)
 
-cat > "$TMP_DIR/neg_closure_poly_cap.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-def (Pod c) => runPolyCap(f: Int ->[c] Int, x: Int): Int = f(x)
-def main(): Void = {
-    let s = "bad";
-    let _ = runPolyCap(n -> if (s == "") n else n + 1, 2);
-    ()
-}
-EOF
-assert_check_err "neg_closure_poly_cap" "$TMP_DIR/neg_closure_poly_cap.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (neg_closure_poly_cap)
 
 # 4. `pub opaque data` SemVer encapsulation across modules + explicit opt-in + same-module + prelude Send
 mkdir -p "$TMP_DIR/opaque_proj/src"
@@ -368,69 +293,23 @@ EOF
 PASS=$((PASS + 1))
 
 # 6. Negative syntax / coherence / validation diagnostics
-cat > "$TMP_DIR/err_conflict_pos_neg.sdr" << 'EOF'
-auto concept Pod a {}
-data Box { x: Int }
-instance Pod Box
-instance !Pod Box
-def main(): Void = ()
-EOF
-assert_check_err "err_conflict_pos_neg" "$TMP_DIR/err_conflict_pos_neg.sdr" "Conflicting positive and negative instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_conflict_pos_neg)
 
-cat > "$TMP_DIR/err_auto_methods.sdr" << 'EOF'
-auto concept BadAuto a {
-    def foo(x: a): Int
-}
-def main(): Void = ()
-EOF
-assert_check_err "err_auto_methods" "$TMP_DIR/err_auto_methods.sdr" "cannot declare methods"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_methods)
 
-cat > "$TMP_DIR/err_auto_arity.sdr" << 'EOF'
-auto concept BadArity a b {}
-def main(): Void = ()
-EOF
-assert_check_err "err_auto_arity" "$TMP_DIR/err_auto_arity.sdr" "exactly one type parameter"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_arity)
 
-cat > "$TMP_DIR/err_auto_fundep.sdr" << 'EOF'
-auto concept BadFd a | a -> a {}
-def main(): Void = ()
-EOF
-assert_check_err "err_auto_fundep" "$TMP_DIR/err_auto_fundep.sdr" "cannot declare functional dependencies"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_fundep)
 
-cat > "$TMP_DIR/err_auto_non_auto_super.sdr" << 'EOF'
-concept Regular a { def r(x: a): Int }
-auto concept (Regular a) => BadSuper a {}
-def main(): Void = ()
-EOF
-assert_check_err "err_auto_non_auto_super" "$TMP_DIR/err_auto_non_auto_super.sdr" "must also be an auto concept"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_auto_non_auto_super)
 
-cat > "$TMP_DIR/err_neg_non_auto.sdr" << 'EOF'
-concept Regular a { def r(x: a): Int }
-data Box { x: Int }
-instance !Regular Box
-def main(): Void = ()
-EOF
-assert_check_err "err_neg_non_auto" "$TMP_DIR/err_neg_non_auto.sdr" "only allowed for auto concepts"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_neg_non_auto)
 
-cat > "$TMP_DIR/err_neg_constrained.sdr" << 'EOF'
-auto concept Pod a {}
-data Box a { x: a }
-instance (Pod a) => !Pod (Box a)
-def main(): Void = ()
-EOF
-assert_check_err "err_neg_constrained" "$TMP_DIR/err_neg_constrained.sdr" "cannot have constraints"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_neg_constrained)
 
-cat > "$TMP_DIR/err_arrow_empty_cap.sdr" << 'EOF'
-def f(g: Int ->[] Int): Int = g(1)
-def main(): Void = ()
-EOF
-assert_check_err "err_arrow_empty_cap" "$TMP_DIR/err_arrow_empty_cap.sdr" "cannot be empty"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_arrow_empty_cap)
 
-cat > "$TMP_DIR/err_arrow_mixed_cap.sdr" << 'EOF'
-def f(g: Int ->[c, Send] Int): Int = g(1)
-def main(): Void = ()
-EOF
-assert_check_err "err_arrow_mixed_cap" "$TMP_DIR/err_arrow_mixed_cap.sdr" "must be either a single capability variable"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (err_arrow_mixed_cap)
 
 # 7. `sidra fmt` idempotency and `sidra doc` rendering
 cat > "$TMP_DIR/fmt_sample.sdr" << 'EOF'
@@ -483,193 +362,42 @@ PASS=$((PASS + 1))
 
 # 8. Ecosystem regressions: HKT Functor on ModeAdt + NoScoped/ScopedPtr/Send,
 #    plain `() -> Bool` param passed to `spawn`, and FunDep `Add` on ModeAdt.
-cat > "$TMP_DIR/eco_hkt_mode_adt_ok.sdr" << 'EOF'
-concept Functor f {
-    def fmap(x: f a, g: a -> b): f b
-}
-data Widget a { Widget { run: () -> a } }
-instance Functor Widget {
-    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
-}
-def main(): Void = {
-    let w: Widget Int = Widget { run: () -> 1 };
-    let mapped = fmap(w, x -> x + 1);
-    let slot = cell mapped;
-    let _ = ((@slot).run)();
-    ()
-}
-EOF
-assert_check_ok "eco_hkt_mode_adt_noscoped_ok" "$TMP_DIR/eco_hkt_mode_adt_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_noscoped_ok)
 
-cat > "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-concept Functor f {
-    def fmap(x: f a, g: a -> b): f b
-}
-data Widget a { Widget { run: () -> a } }
-instance Functor Widget {
-    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
-}
-def main(): Void =
-    withStack(8, sp -> {
-        let w = Widget { run: () -> readI64Le(sp, 0) };
-        let _ = fmap(w, x -> x + 1);
-        ()
-    })
-EOF
-assert_check_err "eco_hkt_mode_adt_scoped_bad" "$TMP_DIR/eco_hkt_mode_adt_scoped_bad.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_scoped_bad)
 
-cat > "$TMP_DIR/eco_hkt_mode_adt_send_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-concept Functor f {
-    def fmap(x: f a, g: a -> b): f b
-}
-data Widget a { Widget { run: () -> a } }
-instance Functor Widget {
-    def fmap(w: Widget a, g: a -> b): Widget b = Widget { run: () -> g((w.run)()) }
-}
-def main(): Void = {
-    let w: Widget Int = Widget { run: () -> 1 };
-    let mapped = fmap(w, x -> x + 1);
-    let t = spawn(() -> (mapped.run)());
-    let _ = await(t);
-    ()
-}
-EOF
-assert_check_err "eco_hkt_mode_adt_send_bad" "$TMP_DIR/eco_hkt_mode_adt_send_bad.sdr" "does not satisfy 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_hkt_mode_adt_send_bad)
 
-cat > "$TMP_DIR/eco_plain_cb_spawn_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-pub def runWorker(isStopping: () -> Bool): Int = {
-    let t = spawn(() -> if (isStopping()) 1 else 0);
-    await(t)
-}
-def main(): Void = {
-    let _ = runWorker(() -> true);
-    ()
-}
-EOF
-assert_check_ok "eco_plain_cb_spawn_ok" "$TMP_DIR/eco_plain_cb_spawn_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_plain_cb_spawn_ok)
 
-cat > "$TMP_DIR/eco_plain_cb_spawn_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-pub def runWorker(isStopping: () -> Bool): Int = {
-    let t = spawn(() -> if (isStopping()) 1 else 0);
-    await(t)
-}
-def main(): Void = {
-    let c = cell true;
-    let _ = runWorker(() -> @c);
-    ()
-}
-EOF
-assert_check_err "eco_plain_cb_spawn_bad" "$TMP_DIR/eco_plain_cb_spawn_bad.sdr" "No instance of 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_plain_cb_spawn_bad)
 
-cat > "$TMP_DIR/eco_explicit_cap_missing_send_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-pub auto concept Pod a {}
-pub def (Pod c) => runWorker(isStopping: () ->[c] Bool): Int = {
-    let t = spawn(() -> if (isStopping()) 1 else 0);
-    await(t)
-}
-def main(): Void = ()
-EOF
-assert_check_err "eco_explicit_cap_missing_send_bad" "$TMP_DIR/eco_explicit_cap_missing_send_bad.sdr" "Unsatisfied constraint 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_explicit_cap_missing_send_bad)
 
-cat > "$TMP_DIR/eco_fundep_mode_adt_add.sdr" << 'EOF'
-data Tensor { val: Int, bwd: () -> Int }
-instance Add Tensor Tensor Tensor {
-    def (+)(a: Tensor, b: Tensor): Tensor = Tensor { val: a.val + b.val, bwd: () -> (a.bwd)() + (b.bwd)() }
-}
-def mk(x: Int): Tensor = Tensor { val: x, bwd: () -> x }
-def main(): Void = {
-    let loss = (n: Int) -> {
-        let a = mk(n);
-        let b = mk(n + 1);
-        a + b
-    };
-    let r = loss(5);
-    let _ = r.val;
-    ()
-}
-EOF
-assert_check_ok "eco_fundep_mode_adt_add" "$TMP_DIR/eco_fundep_mode_adt_add.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (eco_fundep_mode_adt_add)
 
 # ============================================================================
 # 9. Astra R1 regression suite (P0-1..3, P1-1..7)
 # ============================================================================
 
 # P0-1: Capability variables occupy kind Cap, disjoint from value kind *
-cat > "$TMP_DIR/r1_p0_1_cb0.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def (Send c) => run(f: () ->[c] Int, x: c): Int = await(spawn(f))
-def main(): Void = { let v = cell 1; let _ = run(() -> @v, true); () }
-EOF
-assert_check_err_jobs "r1_p0_1_cb0" "$TMP_DIR/r1_p0_1_cb0.sdr" "Kind mismatch" 1
-assert_check_err_jobs "r1_p0_1_cb0" "$TMP_DIR/r1_p0_1_cb0.sdr" "Kind mismatch" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_cb0_j1, r1_p0_1_cb0_j4)
 
-cat > "$TMP_DIR/r1_p0_1_sescape3.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-def tag(f: () ->[c] Int, x: c): () ->[c] Int = f
-def main(): Void = { let _ = withStack(8, p -> tag(() -> readI64Le(p, 0), true)); () }
-EOF
-assert_check_err_jobs "r1_p0_1_sescape3" "$TMP_DIR/r1_p0_1_sescape3.sdr" "Kind mismatch" 1
-assert_check_err_jobs "r1_p0_1_sescape3" "$TMP_DIR/r1_p0_1_sescape3.sdr" "Kind mismatch" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_sescape3_j1, r1_p0_1_sescape3_j4)
 
-cat > "$TMP_DIR/r1_p0_1_customcap.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod String
-def (Pod c) => run(f: () ->[c] String, x: c): String = f()
-def main(): Void = { let v = "bad"; let _ = run(() -> v, true); () }
-EOF
-assert_check_err_jobs "r1_p0_1_customcap" "$TMP_DIR/r1_p0_1_customcap.sdr" "Kind mismatch" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_customcap_j1)
 
-cat > "$TMP_DIR/r1_p0_1_rev.sdr" << 'EOF'
-def tagRev(x: c, f: () ->[c] Int): () ->[c] Int = f
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r1_p0_1_rev" "$TMP_DIR/r1_p0_1_rev.sdr" "Kind mismatch" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_1_rev_j1)
 
 # P0-2: Fixed-point solver detects same-length constraint set replacement (`await(spawn(...))` + instance global cap)
-cat > "$TMP_DIR/r1_p0_2_awT.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state : Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def main(): Void = { let _ = await(spawn(() -> readG(true))); () }
-EOF
-assert_check_err_jobs "r1_p0_2_awT" "$TMP_DIR/r1_p0_2_awT.sdr" "Cell Int" 1
-assert_check_err_jobs "r1_p0_2_awT" "$TMP_DIR/r1_p0_2_awT.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_2_awt_j1, r1_p0_2_awt_j4)
 
-cat > "$TMP_DIR/r1_p0_2_spT.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state : Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def main(): Void = { let _ = spawn(() -> readG(true)); () }
-EOF
-assert_check_err_jobs "r1_p0_2_spT" "$TMP_DIR/r1_p0_2_spT.sdr" "Cell Int" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_2_spt_j1)
 
 # P0-3: Parallel inference (SIDRA_JOBS=1 vs SIDRA_JOBS=4) parity on unannotated globals used in instances
-cat > "$TMP_DIR/r1_p0_3_spI.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def main(): Void = { let _ = spawn(() -> readG(true)); () }
-EOF
-assert_check_err_jobs "r1_p0_3_spI" "$TMP_DIR/r1_p0_3_spI.sdr" "Cell Int" 1
-assert_check_err_jobs "r1_p0_3_spI" "$TMP_DIR/r1_p0_3_spI.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_3_spi_j1, r1_p0_3_spi_j4)
 
-cat > "$TMP_DIR/r1_p0_3_parI.sdr" << 'EOF'
-def state = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def main(): Void = { let _ = parTabulate(2, _ -> readG(true)); () }
-EOF
-assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 1
-assert_check_err_jobs "r1_p0_3_parI" "$TMP_DIR/r1_p0_3_parI.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p0_3_pari_j1, r1_p0_3_pari_j4)
 
 # P1-1: Warm `.sdri` v8 incremental check parity with `--no-cache` for all 4 closure/cap stub patterns
 run_sdri_parity_case "cap_ret" \
@@ -697,124 +425,33 @@ run_sdri_parity_case "noscoped_param" \
     "local"
 
 # P1-2: Specialized negative instances & superclasses must not be bypassed by premature generic reduction
-cat > "$TMP_DIR/r1_p1_2_sendNeg.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box a(a)
-instance !Send (Box Bool)
-def (Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
-def main(): Void = { let _ = trial(true); () }
-EOF
-assert_check_err "r1_p1_2_sendNeg" "$TMP_DIR/r1_p1_2_sendNeg.sdr" "Unsatisfied constraint 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg)
 
-cat > "$TMP_DIR/r1_p1_2_sendNeg_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box a(a)
-instance !Send (Box Bool)
-def (Send (Box a), Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
-def main(): Void = { let _ = await(trial(42)); () }
-EOF
-assert_check_ok "r1_p1_2_sendNeg_ok" "$TMP_DIR/r1_p1_2_sendNeg_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg_ok)
 
-cat > "$TMP_DIR/r1_p1_2_sendNeg_call_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box a(a)
-instance !Send (Box Bool)
-def (Send (Box a), Send a) => trial(x: a): Task (Box a) = spawn(() -> Box(x))
-def main(): Void = { let _ = await(trial(true)); () }
-EOF
-assert_check_err "r1_p1_2_sendNeg_call_bad" "$TMP_DIR/r1_p1_2_sendNeg_call_bad.sdr" "Box Bool"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_sendneg_call_bad)
 
-cat > "$TMP_DIR/r1_p1_2_boolG.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-data Box a(a)
-instance !Pod (Box Bool)
-def (Pod a) => trial(x: a): Int = need(Box(x))
-def main(): Void = { let _ = trial(true); () }
-EOF
-assert_check_err "r1_p1_2_boolG" "$TMP_DIR/r1_p1_2_boolG.sdr" "Unsatisfied constraint 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_boolg)
 
-cat > "$TMP_DIR/r1_p1_2_intD.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-data Box a(a)
-instance !Pod (Box Int)
-def main(): Void = { let _ = need(Box(1)); () }
-EOF
-assert_check_err "r1_p1_2_intD" "$TMP_DIR/r1_p1_2_intD.sdr" "Box Int"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_intd)
 
-cat > "$TMP_DIR/r1_p1_2_skipsup.sdr" << 'EOF'
-auto concept A a {}
-auto concept (A a) => B a {}
-data Box a(a)
-instance !A (Box Bool)
-instance (A a) => B (Box a)
-def (B a) => need(x: a): Int = 1
-def main(): Void = { let _ = need(Box(true)); () }
-EOF
-assert_check_err "r1_p1_2_skipsup" "$TMP_DIR/r1_p1_2_skipsup.sdr" "missing superclass instance 'A'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_2_skipsup)
 
 # P1-3: Explicit instances on tuples, functions, and Void take precedence over structural rules
-cat > "$TMP_DIR/r1_p1_3_directtu.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod (Int, Int)
-def t(x: (Int, Int)): Int = need(x)
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_3_directtu" "$TMP_DIR/r1_p1_3_directtu.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directtu)
 
-cat > "$TMP_DIR/r1_p1_3_directfn.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod (Int -> Int)
-def t(x: Int -> Int): Int = need(x)
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_3_directfn" "$TMP_DIR/r1_p1_3_directfn.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directfn)
 
-cat > "$TMP_DIR/r1_p1_3_directvoid.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod Void
-def t(x: Void): Int = need(x)
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_3_directvoid" "$TMP_DIR/r1_p1_3_directvoid.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_directvoid)
 
-cat > "$TMP_DIR/r1_p1_3_customneg.sdr" << 'EOF'
-auto concept P a {}
-instance !P (Bool, Bool)
-def apply(f: () ->[P] Int): Int = f()
-def main(): Void = { let v = (true, true); let _ = apply(() -> { let _ = v; 1 }); () }
-EOF
-assert_check_err "r1_p1_3_customneg" "$TMP_DIR/r1_p1_3_customneg.sdr" "does not satisfy auto concept 'P'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_customneg)
 
-cat > "$TMP_DIR/r1_p1_3_tuppos.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod String
-instance Pod (String, Bool)
-def main(): Void = { let v = "a"; let _ = need((v, true)); () }
-EOF
-assert_check_ok "r1_p1_3_tuppos" "$TMP_DIR/r1_p1_3_tuppos.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_3_tuppos)
 
 # P1-4: Orphan instance check substitutes alias parameters (drops unused local type args)
-cat > "$TMP_DIR/r1_p1_4_orphanA.sdr" << 'EOF'
-data Local(Int)
-type Hide a = Int
-instance !Send (Hide Local)
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_4_orphanA" "$TMP_DIR/r1_p1_4_orphanA.sdr" "Orphan instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_4_orphana)
 
-cat > "$TMP_DIR/r1_p1_4_orphanFwd.sdr" << 'EOF'
-data Local(Int)
-instance !Send (Hide Local)
-type Hide a = Int
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_4_orphanFwd" "$TMP_DIR/r1_p1_4_orphanFwd.sdr" "Orphan instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_4_orphanfwd)
 
 cat > "$TMP_DIR/orphan_app/src/main.sdr" << 'EOF'
 use orphdep.lib.{ForeignAuto, ForeignType}
@@ -851,110 +488,36 @@ fi
 PASS=$((PASS + 1))
 
 # P1-5: Local `let f: () ->[P] R = () -> ...` solves annotation arrow constraint with RHS captures
-cat > "$TMP_DIR/r1_p1_5_letSimple.sdr" << 'EOF'
-def main(): Void = { let c = cell 1; let f: () ->[Send] Int = () -> @c; let _ = f(); () }
-EOF
-assert_check_err "r1_p1_5_letSimple" "$TMP_DIR/r1_p1_5_letSimple.sdr" "Cell Int"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letsimple)
 
-cat > "$TMP_DIR/r1_p1_5_letPod.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-def main(): Void = { let c = "x"; let f: () ->[Pod] String = () -> c; let _ = f(); () }
-EOF
-assert_check_err "r1_p1_5_letPod" "$TMP_DIR/r1_p1_5_letPod.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letpod)
 
-cat > "$TMP_DIR/r1_p1_5_letSafe.sdr" << 'EOF'
-def main(): Void = { let x = 1; let f: () ->[Send] Int = () -> x; let _ = f(); () }
-EOF
-assert_check_ok "r1_p1_5_letSafe" "$TMP_DIR/r1_p1_5_letSafe.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_5_letsafe)
 
 # P1-6: Root module cannot redefine prelude concepts (`Send`, `NoScoped`, `Eq`, ...)
-cat > "$TMP_DIR/r1_p1_6_shadowMin.sdr" << 'EOF'
-auto concept Send a {}
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_6_shadowMin" "$TMP_DIR/r1_p1_6_shadowMin.sdr" "Cannot redefine built-in prelude concept 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_6_shadowmin)
 
-cat > "$TMP_DIR/r1_p1_6_shadowBare.sdr" << 'EOF'
-concept Send a { def ping(x: a): Int }
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_6_shadowBare" "$TMP_DIR/r1_p1_6_shadowBare.sdr" "Cannot redefine built-in prelude concept 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_6_shadowbare)
 
 # P1-7: Safety-critical built-in auto concept (`Send`) disallows user positive instances
-cat > "$TMP_DIR/r1_p1_7_safetySend.sdr" << 'EOF'
-data Wrap(Cell Int)
-instance Send Wrap
-def main(): Void = ()
-EOF
-assert_check_err "r1_p1_7_safetySend" "$TMP_DIR/r1_p1_7_safetySend.sdr" "Cannot define explicit positive instance for safety-critical built-in auto concept 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r1_p1_7_safetysend)
 
 # ============================================================================
 # 10. Astra R2 regression suite (P0-1, P1-1..5)
 # ============================================================================
 
 # P0-1: Deferred concept instance global captures across generalization (`parTabulate`, `spawn`, returned closures)
-cat > "$TMP_DIR/r2_p0_1_parGen.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r2_p0_1_parGen" "$TMP_DIR/r2_p0_1_parGen.sdr" "Cell Int" 1
-assert_check_err_jobs "r2_p0_1_parGen" "$TMP_DIR/r2_p0_1_parGen.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_pargen_j1, r2_p0_1_pargen_j4)
 
-cat > "$TMP_DIR/r2_p0_1_parInfer.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def go(x) = parTabulate(2, i -> readG(x))
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r2_p0_1_parInfer" "$TMP_DIR/r2_p0_1_parInfer.sdr" "Cell Int" 1
-assert_check_err_jobs "r2_p0_1_parInfer" "$TMP_DIR/r2_p0_1_parInfer.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_parinfer_j1, r2_p0_1_parinfer_j4)
 
-cat > "$TMP_DIR/r2_p0_1_miexplicit.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state : Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): Int = await(spawn(() -> readG(x)))
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r2_p0_1_miexplicit" "$TMP_DIR/r2_p0_1_miexplicit.sdr" "Cell Int" 1
-assert_check_err_jobs "r2_p0_1_miexplicit" "$TMP_DIR/r2_p0_1_miexplicit.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_miexplicit_j1, r2_p0_1_miexplicit_j4)
 
-cat > "$TMP_DIR/r2_p0_1_mimethod2.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state : Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): () -> Int = () -> readG(x)
-def main(): Void = { let _ = spawn(go(true)); () }
-EOF
-assert_check_err_jobs "r2_p0_1_mimethod2" "$TMP_DIR/r2_p0_1_mimethod2.sdr" "Cell Int" 1
-assert_check_err_jobs "r2_p0_1_mimethod2" "$TMP_DIR/r2_p0_1_mimethod2.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_mimethod2_j1, r2_p0_1_mimethod2_j4)
 
-cat > "$TMP_DIR/r2_p0_1_parSafe.sdr" << 'EOF'
-def safeState: Int = 42
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Int { def readG(x: Int): Int = safeState + x }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
-def main(): Void = { let _ = go(1); () }
-EOF
-assert_check_ok "r2_p0_1_parSafe" "$TMP_DIR/r2_p0_1_parSafe.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_parsafe)
 
-cat > "$TMP_DIR/r2_p0_1_transitive.sdr" << 'EOF'
-def state = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readG(x))
-def (ReadG a, Send a) => wrap(x: a): ImmArray Int = go(x)
-def main(): Void = { let _ = wrap(true); () }
-EOF
-assert_check_err_jobs "r2_p0_1_transitive" "$TMP_DIR/r2_p0_1_transitive.sdr" "Cell Int" 1
-assert_check_err_jobs "r2_p0_1_transitive" "$TMP_DIR/r2_p0_1_transitive.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p0_1_transitive_j1, r2_p0_1_transitive_j4)
 
 # P1-1: `.sdri` v9 preserves distinct Cap constraints for two same-signature callbacks (both orders, Send & NoScoped)
 run_sdri_parity_case "two_cb_send_first" \
@@ -976,99 +539,24 @@ run_sdri_parity_case "two_cb_noscoped_first" \
     "local"
 
 # P1-2: Structural derivation of sub-auto-concept verifies conditional superclass positive instance premises
-cat > "$TMP_DIR/r2_p1_2_supVia.sdr" << 'EOF'
-auto concept A a {}
-auto concept (A a) => B a {}
-auto concept (B a) => C a {}
-auto concept Q a {}
-instance !Q Bool
-data Box a(a)
-instance (Q a) => A (Box a)
-def (A a) => need(x: a): Int = 1
-def (C a) => via(x: a): Int = need(x)
-def main(): Void = { let _ = via(Box(true)); () }
-EOF
-assert_check_err "r2_p1_2_supVia" "$TMP_DIR/r2_p1_2_supVia.sdr" "does not satisfy auto concept 'Q'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_2_supvia)
 
-cat > "$TMP_DIR/r2_p1_2_supVia_ok.sdr" << 'EOF'
-auto concept A a {}
-auto concept (A a) => B a {}
-auto concept (B a) => C a {}
-auto concept Q a {}
-instance !Q Bool
-data Box a(a)
-instance (Q a) => A (Box a)
-def (A a) => need(x: a): Int = 1
-def (C a) => via(x: a): Int = need(x)
-def main(): Void = { let _ = via(Box("ok")); () }
-EOF
-assert_check_ok "r2_p1_2_supVia_ok" "$TMP_DIR/r2_p1_2_supVia_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_2_supvia_ok)
 
 # P1-3: Dead pure local mode vars erase to `$PureCap`, never triggering `instance !Pod Void`
-cat > "$TMP_DIR/r2_p1_3_vv.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod Void
-def main(): Void = { let f = () -> 1; let g = () -> f(); let _ = need(g); () }
-EOF
-assert_check_ok "r2_p1_3_vv" "$TMP_DIR/r2_p1_3_vv.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_3_vv)
 
-cat > "$TMP_DIR/r2_p1_3_vd.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod Void
-def main(): Void = { let f = () -> 1; let _ = need(() -> f()); () }
-EOF
-assert_check_ok "r2_p1_3_vd" "$TMP_DIR/r2_p1_3_vd.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_3_vd)
 
 # P1-4: Nested closure generalization preserves inner mode var inside compound Cap target so explicit fn positive instance wins
-cat > "$TMP_DIR/r2_p1_4_posf.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => need(x: a): Int = 1
-instance !Pod String
-instance Pod (() -> String)
-def main(): Void = { let v = "s"; let f = () -> v; let g = () -> { let _ = f(); 1 }; let _ = need(g); () }
-EOF
-assert_check_ok "r2_p1_4_posf" "$TMP_DIR/r2_p1_4_posf.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_4_posf)
 
-cat > "$TMP_DIR/r2_p1_4_posf_send_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let v = cell 1; let f = () -> @v; let g = () -> { let _ = f(); 1 }; let _ = spawn(g); () }
-EOF
-assert_check_err "r2_p1_4_posf_send_bad" "$TMP_DIR/r2_p1_4_posf_send_bad.sdr" "No instance of 'Send'"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_4_posf_send_bad)
 
 # P1-5: Deep alias chains & nested constructors in orphan instance check (no silent fallback at depth 16)
-cat > "$TMP_DIR/r2_p1_5_alias16.sdr" << 'EOF'
-data Local(Int)
-type T0 a = T1 a
-type T1 a = T2 a
-type T2 a = T3 a
-type T3 a = T4 a
-type T4 a = T5 a
-type T5 a = T6 a
-type T6 a = T7 a
-type T7 a = T8 a
-type T8 a = T9 a
-type T9 a = T10 a
-type T10 a = T11 a
-type T11 a = T12 a
-type T12 a = T13 a
-type T13 a = T14 a
-type T14 a = T15 a
-type T15 a = T16 a
-type T16 a = Int
-instance !Send (T0 Local)
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_5_alias16" "$TMP_DIR/r2_p1_5_alias16.sdr" "Orphan instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_alias16)
 
-cat > "$TMP_DIR/r2_p1_5_deep16.sdr" << 'EOF'
-data Local(Int)
-type Hide a = Int
-instance !Send (List (List (List (List (List (List (List (List (List (List (List (List (List (List (List (List (Hide Local)))))))))))))))))
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_5_deep16" "$TMP_DIR/r2_p1_5_deep16.sdr" "Orphan instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_deep16)
 
 # Alias chain exceeding expansion limit (65 steps) must report deterministic depth-limit error, never silently accept
 {
@@ -1087,27 +575,7 @@ assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" 
 
 # Ecosystem regression (`web.sdr`): generic concept method whose signature involves a ModeAdt (`Response`)
 # must erase dead local mode vars inside `$builtin.InstCap` / `$builtin.InstAuto` args cleanly.
-cat > "$TMP_DIR/r2_eco_service_mode_adt.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Request { reqId: Int }
-data Response { body: () -> Int }
-concept Service s req res | s req -> res {
-    def callSvc(svc: s, req: req): res
-}
-data OkSvc { OkSvc }
-instance Service OkSvc Request Response {
-    def callSvc(svc: OkSvc, req: Request): Response = Response { body: () -> req.reqId }
-}
-def (Service s Request Response, Send s) => serve(svc: s, req: Request): Int = {
-    let t = spawn(() -> {
-        let r = callSvc(svc, req);
-        (r.body)()
-    });
-    await(t)
-}
-def main(): Void = { let _ = serve(OkSvc, Request { reqId: 7 }); () }
-EOF
-assert_check_ok "r2_eco_service_mode_adt" "$TMP_DIR/r2_eco_service_mode_adt.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_eco_service_mode_adt)
 
 # Stdlib Send regression (`std.sha256.kTable` frozen to `ImmArray Int32`):
 # calling `sha256Hex` inside `spawn` (both directly and through a generic concept) must be Send-safe.
@@ -1138,152 +606,28 @@ assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
 # ============================================================================
 
 # R3 P0-1: Local `let` generalization must retain `$builtin.InstCap` constraints referencing outer rigid type params
-cat > "$TMP_DIR/r3_p0_1_letpar.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = {
-    let f = i -> readG(x);
-    parTabulate(2, f)
-}
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 4
-assert_build_err_jobs "r3_p0_1_letpar" "$TMP_DIR/r3_p0_1_letpar.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_letpar_j1, r3_p0_1_letpar_j4, r3_p0_1_letpar_j1_2)
 
-cat > "$TMP_DIR/r3_p0_1_let_spawn.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): Int = {
-    let f = () -> readG(x);
-    await(spawn(f))
-}
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_1_let_spawn" "$TMP_DIR/r3_p0_1_let_spawn.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_let_spawn" "$TMP_DIR/r3_p0_1_let_spawn.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_spawn_j1, r3_p0_1_let_spawn_j4)
 
-cat > "$TMP_DIR/r3_p0_1_let_inferred.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def go(x) = {
-    let f = i -> readG(x);
-    parTabulate(2, f)
-}
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_1_let_inferred" "$TMP_DIR/r3_p0_1_let_inferred.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_let_inferred" "$TMP_DIR/r3_p0_1_let_inferred.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_inferred_j1, r3_p0_1_let_inferred_j4)
 
-cat > "$TMP_DIR/r3_p0_1_let_typed.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = {
-    let f: Int -> Int = i -> readG(x);
-    parTabulate(2, f)
-}
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_1_let_typed" "$TMP_DIR/r3_p0_1_let_typed.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_let_typed" "$TMP_DIR/r3_p0_1_let_typed.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_typed_j1, r3_p0_1_let_typed_j4)
 
-cat > "$TMP_DIR/r3_p0_1_let_returned.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => makeFn(x: a): () -> Int = {
-    let f = () -> readG(x);
-    f
-}
-def main(): Void = { let _ = await(spawn(makeFn(true))); () }
-EOF
-assert_check_err_jobs "r3_p0_1_let_returned" "$TMP_DIR/r3_p0_1_let_returned.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_let_returned" "$TMP_DIR/r3_p0_1_let_returned.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_returned_j1, r3_p0_1_let_returned_j4)
 
-cat > "$TMP_DIR/r3_p0_1_let_chained.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def (ReadG a, Send a) => go(x: a): Int = {
-    let f = () -> readG(x);
-    let g = () -> f();
-    await(spawn(g))
-}
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_1_let_chained" "$TMP_DIR/r3_p0_1_let_chained.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_1_let_chained" "$TMP_DIR/r3_p0_1_let_chained.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_chained_j1, r3_p0_1_let_chained_j4)
 
-cat > "$TMP_DIR/r3_p0_1_let_ok.sdr" << 'EOF'
-def safeState: Int = 7
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Int { def readG(x: Int): Int = safeState + x }
-def (ReadG a, Send a) => go(x: a): ImmArray Int = {
-    let f = i -> readG(x) + i;
-    parTabulate(2, f)
-}
-def main(): Void = { let _ = go(1); () }
-EOF
-assert_check_ok "r3_p0_1_let_ok" "$TMP_DIR/r3_p0_1_let_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_1_let_ok)
 
 # R3 P0-2: Transitive concrete instance method-body global captures (`Second -> ReadG -> Cell Int`)
-cat > "$TMP_DIR/r3_p0_2_chaind.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-def main(): Void = { let _ = parTabulate(2, i -> second(true)); () }
-EOF
-assert_check_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 4
-assert_build_err_jobs "r3_p0_2_chaind" "$TMP_DIR/r3_p0_2_chaind.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chaind_j1, r3_p0_2_chaind_j4, r3_p0_2_chaind_j1_2)
 
-cat > "$TMP_DIR/r3_p0_2_chaing.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-def (Second a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> second(x))
-def main(): Void = { let _ = go(true); () }
-EOF
-assert_check_err_jobs "r3_p0_2_chaing" "$TMP_DIR/r3_p0_2_chaing.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_2_chaing" "$TMP_DIR/r3_p0_2_chaing.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chaing_j1, r3_p0_2_chaing_j4)
 
-cat > "$TMP_DIR/r3_p0_2_chain3_rev.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(() -> third(true))); () }
-concept Third a { def third(x: a): Int }
-concept Second a { def second(x: a): Int }
-concept ReadG a { def readG(x: a): Int }
-instance Third Bool { def third(x: Bool): Int = callSecond(x) }
-def callSecond(x: Bool): Int = second(x)
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def state: Cell Int = cell 1
-EOF
-assert_check_err_jobs "r3_p0_2_chain3_rev" "$TMP_DIR/r3_p0_2_chain3_rev.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_2_chain3_rev" "$TMP_DIR/r3_p0_2_chain3_rev.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_chain3_rev_j1, r3_p0_2_chain3_rev_j4)
 
-cat > "$TMP_DIR/r3_p0_2_ok.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-instance Second String { def second(x: String): Int = 1 }
-def (Second a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> second(x))
-def main(): Void = { let _ = go("ok"); () }
-EOF
-assert_check_ok "r3_p0_2_ok" "$TMP_DIR/r3_p0_2_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_ok)
 
 # Multi-module cold vs warm `.sdri` parity for chained instances (both SIDRA_JOBS=1 and SIDRA_JOBS=4 + native build)
 run_sdri_parity_case "inst_chain_generic" \
@@ -1298,28 +642,9 @@ run_sdri_parity_case "inst_chain_exported_fn" \
     'use std.conc.{spawn, await}\nuse lib.callBad\ndef main(): Void = { let _ = await(spawn(() -> callBad())); () }' \
     "Cell Int"
 
-cat > "$TMP_DIR/r3_p0_2_default_method_chain.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept DefaultC a { def readC(x: a): Int = readG(true) }
-instance DefaultC Int {}
-def (DefaultC a, Send a) => go(x: a): ImmArray Int = parTabulate(2, i -> readC(x))
-def main(): Void = { let _ = go(1); () }
-EOF
-assert_check_err_jobs "r3_p0_2_default_method_chain" "$TMP_DIR/r3_p0_2_default_method_chain.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_2_default_method_chain" "$TMP_DIR/r3_p0_2_default_method_chain.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_default_method_chain_j1, r3_p0_2_default_method_chain_j4)
 
-cat > "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept A a { def fa(x: a): Int }
-concept B a { def fb(x: a): Int }
-instance A Bool { def fa(x: Bool): Int = if (x) fb(false) else @state }
-instance B Bool { def fb(x: Bool): Int = fa(x) }
-def main(): Void = { let _ = parTabulate(2, i -> fb(true)); () }
-EOF
-assert_check_err_jobs "r3_p0_2_mut_rec_insts" "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" "Cell Int" 1
-assert_check_err_jobs "r3_p0_2_mut_rec_insts" "$TMP_DIR/r3_p0_2_mut_rec_insts.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_mut_rec_insts_j1, r3_p0_2_mut_rec_insts_j4)
 
 # R3 P1-1: ModeAdt pruning must preserve mode vars on declared fields covered by explicit positive auto-concept instances
 cat > "$TMP_DIR/r3_p1_1_wrapFn.sdr" << 'EOF'
@@ -1336,71 +661,20 @@ assert_check_ok "r3_p1_1_wrapFn" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
 "$TMP_DIR/r3_p1_1_wrapFn$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r3_p1_1_nested_rec.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-instance Pod (() -> String)
-data Box { f: () -> String }
-data Outer { b: Box }
-def (Pod a) => need(x: a): Int = 1
-def makeOuter(s: String): Outer = Outer { b: Box { f: () -> s } }
-def main(): Void = { let _ = need(makeOuter("hi")); () }
-EOF
-assert_check_ok "r3_p1_1_nested_rec" "$TMP_DIR/r3_p1_1_nested_rec.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_nested_rec)
 
-cat > "$TMP_DIR/r3_p1_1_tuple_field.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-instance Pod (() -> String)
-data PairBox { p: (Int, () -> String) }
-def (Pod a) => need(x: a): Int = 1
-def makePair(s: String): PairBox = PairBox { p: (1, () -> s) }
-def main(): Void = { let _ = need(makePair("hi")); () }
-EOF
-assert_check_ok "r3_p1_1_tuple_field" "$TMP_DIR/r3_p1_1_tuple_field.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_tuple_field)
 
-cat > "$TMP_DIR/r3_p1_1_no_pos_err.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-data Box { f: () -> String }
-def (Pod a) => need(x: a): Int = 1
-def make(s: String): Box = Box { f: () -> s }
-def main(): Void = { let _ = need(make("hi")); () }
-EOF
-assert_check_err "r3_p1_1_no_pos_err" "$TMP_DIR/r3_p1_1_no_pos_err.sdr" "String"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_no_pos_err)
 
 # R3 P1-2: Orphan check alias cycle detection must be per-expansion-path, allowing nested `Id (Id Local)`
-cat > "$TMP_DIR/r3_p1_2_id_id_local.sdr" << 'EOF'
-data Local(Int)
-type Id a = a
-instance !Send (Id (Id Local))
-def main(): Void = ()
-EOF
-assert_check_ok "r3_p1_2_id_id_local" "$TMP_DIR/r3_p1_2_id_id_local.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id_id_local)
 
-cat > "$TMP_DIR/r3_p1_2_id2_id_local.sdr" << 'EOF'
-data Local(Int)
-type Id a = a
-type Id2 a = Id a
-instance !Send (Id2 (Id Local))
-def main(): Void = ()
-EOF
-assert_check_ok "r3_p1_2_id2_id_local" "$TMP_DIR/r3_p1_2_id2_id_local.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id2_id_local)
 
-cat > "$TMP_DIR/r3_p1_2_real_cycle.sdr" << 'EOF'
-data Local(Int)
-type Loop a = Loop a
-instance !Send (Loop Local)
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_2_real_cycle" "$TMP_DIR/r3_p1_2_real_cycle.sdr" "Cyclic type alias"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_real_cycle)
 
-cat > "$TMP_DIR/r3_p1_2_id_id_foreign.sdr" << 'EOF'
-type Id a = a
-instance !Send (Id (Id Int))
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_2_id_id_foreign" "$TMP_DIR/r3_p1_2_id_id_foreign.sdr" "Orphan instance"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id_id_foreign)
 
 # R3 P1-3: Unannotated top-level block returning closure preserves value restriction while keeping closure `Cap`s
 cat > "$TMP_DIR/r3_p1_3_top_block_pure.sdr" << 'EOF'
@@ -1420,34 +694,11 @@ assert_check_ok "r3_p1_3_top_block_pure" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
 "$TMP_DIR/r3_p1_3_top_block_pure$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r3_p1_3_top_block_cell_local.sdr" << 'EOF'
-def cellFn = {
-    let c = cell 1;
-    () -> @c
-}
-def main(): Void = { let _ = cellFn(); () }
-EOF
-assert_check_ok "r3_p1_3_top_block_cell_local" "$TMP_DIR/r3_p1_3_top_block_cell_local.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_local)
 
-cat > "$TMP_DIR/r3_p1_3_top_block_cell_spawn.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def cellFn = {
-    let c = cell 1;
-    () -> @c
-}
-def main(): Void = { let _ = await(spawn(cellFn)); () }
-EOF
-assert_check_err "r3_p1_3_top_block_cell_spawn" "$TMP_DIR/r3_p1_3_top_block_cell_spawn.sdr" "Cell Int"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_spawn)
 
-cat > "$TMP_DIR/r3_p1_3_top_block_cell_spawn_call.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def cellFn = {
-    let c = cell 1;
-    () -> @c
-}
-def main(): Void = { let _ = await(spawn(() -> cellFn())); () }
-EOF
-assert_check_err "r3_p1_3_top_block_cell_spawn_call" "$TMP_DIR/r3_p1_3_top_block_cell_spawn_call.sdr" "Cell Int"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_spawn_call)
 
 run_sdri_parity_case "top_block_closure" \
     'pub def stateFn = { let v = 1; () -> v }\npub def cellFn = { let c = cell 1; () -> @c }' \
@@ -1461,184 +712,39 @@ run_sdri_parity_case "top_block_closure" \
 # ============================================================================
 
 # 12.1 Forward-declared callbacks / helpers / instance chains (SIDRA_JOBS=1/4 + native build)
-cat > "$TMP_DIR/r4_earlier.sdr" << 'EOF'
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def cb(x: Bool): Int = readG(x)
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-EOF
-assert_check_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 4
-assert_build_err_jobs "r4_earlier" "$TMP_DIR/r4_earlier.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_earlier_j1, r4_earlier_j4, r4_earlier_j1_2)
 
-cat > "$TMP_DIR/r4_before.sdr" << 'EOF'
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def cb(x) = readG(x)
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-EOF
-assert_check_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 4
-assert_build_err_jobs "r4_before" "$TMP_DIR/r4_before.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_before_j1, r4_before_j4, r4_before_j1_2)
 
-cat > "$TMP_DIR/r4_cbearly.sdr" << 'EOF'
-def cb(x: Bool): Int = via(x)
-def via(x: Bool): Int = second(x)
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-EOF
-assert_check_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 4
-assert_build_err_jobs "r4_cbearly" "$TMP_DIR/r4_cbearly.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cbearly_j1, r4_cbearly_j4, r4_cbearly_j1_2)
 
-cat > "$TMP_DIR/r4_cbmid.sdr" << 'EOF'
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def cb(x: Bool): Int = via(x)
-def via(x: Bool): Int = second(x)
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-EOF
-assert_check_err_jobs "r4_cbmid" "$TMP_DIR/r4_cbmid.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_cbmid" "$TMP_DIR/r4_cbmid.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cbmid_j1, r4_cbmid_j4)
 
-cat > "$TMP_DIR/r4_cb2late.sdr" << 'EOF'
-def cb(x: Bool): Int = via(x)
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def via(x: Bool): Int = second(x)
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-EOF
-assert_check_err_jobs "r4_cb2late" "$TMP_DIR/r4_cb2late.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_cb2late" "$TMP_DIR/r4_cb2late.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cb2late_j1, r4_cb2late_j4)
 
-cat > "$TMP_DIR/r4_cb3early.sdr" << 'EOF'
-def cb(x: Bool): Int = via1(x)
-def via1(x: Bool): Int = via2(x)
-def via2(x: Bool): Int = second(x)
-def main(): Void = { let _ = parTabulate(2, i -> cb(true)); () }
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-EOF
-assert_check_err_jobs "r4_cb3early" "$TMP_DIR/r4_cb3early.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_cb3early" "$TMP_DIR/r4_cb3early.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_cb3early_j1, r4_cb3early_j4)
 
-cat > "$TMP_DIR/r4_mutviabadfront.sdr" << 'EOF'
-def a(n: Int): Int = if (n <= 0) second(true) else b(n - 1)
-def b(n: Int): Int = a(n)
-def main(): Void = { let _ = parTabulate(2, i -> b(1)); () }
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-EOF
-assert_check_err_jobs "r4_mutviabadfront" "$TMP_DIR/r4_mutviabadfront.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_mutviabadfront" "$TMP_DIR/r4_mutviabadfront.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_mutviabadfront_j1, r4_mutviabadfront_j4)
 
-cat > "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(() -> second(true))); () }
-concept Second a { def second(x: a): Int }
-instance Second Bool { def second(x: Bool): Int = readG(x) }
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = fn() }
-def fn = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 4
-assert_build_err_jobs "r4_inst_calls_fwd_fn_via_second" "$TMP_DIR/r4_inst_calls_fwd_fn_via_second.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_inst_calls_fwd_fn_via_second_j1, r4_inst_calls_fwd_fn_via_second_j4, r4_inst_calls_fwd_fn_via_second_j1_2)
 
-cat > "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(() -> cb())); () }
-def cb(): Int = @state
-def state = cell 1
-EOF
-assert_check_err_jobs "r4_unann_state_after_cb_after_main" "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_unann_state_after_cb_after_main" "$TMP_DIR/r4_unann_state_after_cb_after_main.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_unann_state_after_cb_after_main_j1, r4_unann_state_after_cb_after_main_j4)
 
-cat > "$TMP_DIR/r4_fwdafterdir.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(cellFn)); () }
-def cellFn: () -> Int = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_fwdafterdir" "$TMP_DIR/r4_fwdafterdir.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_fwdafterdir" "$TMP_DIR/r4_fwdafterdir.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fwdafterdir_j1, r4_fwdafterdir_j4)
 
-cat > "$TMP_DIR/r4_unannafterdir.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(cellFn)); () }
-def cellFn = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_unannafterdir" "$TMP_DIR/r4_unannafterdir.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_unannafterdir" "$TMP_DIR/r4_unannafterdir.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_unannafterdir_j1, r4_unannafterdir_j4)
 
-cat > "$TMP_DIR/r4_uncellasvallater.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let f = cellFn; let _ = await(spawn(f)); () }
-def cellFn = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_uncellasvallater" "$TMP_DIR/r4_uncellasvallater.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_uncellasvallater" "$TMP_DIR/r4_uncellasvallater.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_uncellasvallater_j1, r4_uncellasvallater_j4)
 
-cat > "$TMP_DIR/r4_ancellasvallater.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let f = cellFn; let _ = await(spawn(f)); () }
-def cellFn: () -> Int = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_ancellasvallater" "$TMP_DIR/r4_ancellasvallater.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_ancellasvallater" "$TMP_DIR/r4_ancellasvallater.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_ancellasvallater_j1, r4_ancellasvallater_j4)
 
-cat > "$TMP_DIR/r4_uncellparlater.sdr" << 'EOF'
-def main(): Void = { let _ = parTabulate(2, _ -> cellFn()); () }
-def cellFn = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_uncellparlater" "$TMP_DIR/r4_uncellparlater.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_uncellparlater" "$TMP_DIR/r4_uncellparlater.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_uncellparlater_j1, r4_uncellparlater_j4)
 
-cat > "$TMP_DIR/r4_ancellparlater.sdr" << 'EOF'
-def main(): Void = { let _ = parTabulate(2, _ -> cellFn()); () }
-def cellFn: () -> Int = { let c = cell 1; () -> @c }
-EOF
-assert_check_err_jobs "r4_ancellparlater" "$TMP_DIR/r4_ancellparlater.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_ancellparlater" "$TMP_DIR/r4_ancellparlater.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_ancellparlater_j1, r4_ancellparlater_j4)
 
-cat > "$TMP_DIR/r4_safespawnMF.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = { let _ = await(spawn(pureFn)); () }
-def pureFn = { let v = 1; () -> v }
-EOF
-assert_check_ok_jobs "r4_safespawnMF" "$TMP_DIR/r4_safespawnMF.sdr" 1
-assert_check_ok_jobs "r4_safespawnMF" "$TMP_DIR/r4_safespawnMF.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_safespawnmf_j1, r4_safespawnmf_j4)
 
-cat > "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def go(n: Int): Int = {
-    let c = cell n;
-    if (n <= 0) @c else go(n - 1)
-}
-def main(): Void = {
-    let r = await(spawn(() -> go(3)));
-    if (r != 0) panic("bad") else ()
-}
-EOF
-assert_check_ok_jobs "r4_self_rec_local_cell_spawn_ok" "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" 1
-assert_check_ok_jobs "r4_self_rec_local_cell_spawn_ok" "$TMP_DIR/r4_self_rec_local_cell_spawn_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_self_rec_local_cell_spawn_ok_j1, r4_self_rec_local_cell_spawn_ok_j4)
 
 # 12.2 All 12 Asetter / Usetter forward-declaration permutations (NoScoped escape via setter)
 for kind in A U; do
@@ -1674,58 +780,13 @@ for kind in A U; do
 done
 
 # 12.3 Mutable-container capability sealing & invariance (Cell, Vec, ADT wrapper, type alias)
-cat > "$TMP_DIR/r4_slotwrite.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def slot = { let k = 1; cell (() -> k) }
-def main(): Void = {
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 4
-assert_build_err_jobs "r4_slotwrite" "$TMP_DIR/r4_slotwrite.sdr" "Opaque closure" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotwrite_j1, r4_slotwrite_j4, r4_slotwrite_j1_2)
 
-cat > "$TMP_DIR/r4_slotBwrite.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def slot: Cell (() -> Int) = cell (() -> 1)
-def main(): Void = {
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_slotBwrite" "$TMP_DIR/r4_slotBwrite.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_slotBwrite" "$TMP_DIR/r4_slotBwrite.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotbwrite_j1, r4_slotbwrite_j4)
 
-cat > "$TMP_DIR/r4_slotAwrite.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def slot = cell (() -> 1)
-def main(): Void = {
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_slotAwrite" "$TMP_DIR/r4_slotAwrite.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_slotAwrite" "$TMP_DIR/r4_slotAwrite.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotawrite_j1, r4_slotawrite_j4)
 
-cat > "$TMP_DIR/r4_send_slot_write_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def slot: Cell (() ->[Send] Int) = cell (() -> 1)
-def main(): Void = {
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_send_slot_write_bad" "$TMP_DIR/r4_send_slot_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_send_slot_write_bad" "$TMP_DIR/r4_send_slot_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_write_bad_j1, r4_send_slot_write_bad_j4)
 
 cat > "$TMP_DIR/r4_send_slot_spawn_ok.sdr" << 'EOF'
 use std.conc.{spawn, await}
@@ -1742,172 +803,31 @@ assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr
 "$TMP_DIR/r4_send_slot_spawn_ok$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r4_send_slot_pod_bad.sdr" << 'EOF'
-auto concept Pod a {}
-def slot: Cell (() ->[Send] Int) = cell (() -> 1)
-def (Pod a) => needPod(x: a): Int = 1
-def main(): Void = { let _ = needPod(@slot); () }
-EOF
-assert_check_err_jobs "r4_send_slot_pod_bad" "$TMP_DIR/r4_send_slot_pod_bad.sdr" "Opaque closure" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_pod_bad_j1)
 
-cat > "$TMP_DIR/r4_holder_adt_slot_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Holder { slot: Cell (() -> Int) }
-def h = Holder { slot: cell (() -> 1) }
-def main(): Void = {
-    let c = cell 1;
-    h.slot <- (() -> @c);
-    let _ = await(spawn(@(h.slot)));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_holder_adt_slot_bad" "$TMP_DIR/r4_holder_adt_slot_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_holder_adt_slot_bad" "$TMP_DIR/r4_holder_adt_slot_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_holder_adt_slot_bad_j1, r4_holder_adt_slot_bad_j4)
 
-cat > "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Holder { slot: Cell (() -> Int) }
-def h: Holder = Holder { slot: cell (() -> 1) }
-def main(): Void = {
-    let c = cell 1;
-    h.slot <- (() -> @c);
-    let _ = await(spawn(@(h.slot)));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_holder_adt_slot_ann_bad" "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_holder_adt_slot_ann_bad" "$TMP_DIR/r4_holder_adt_slot_ann_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_holder_adt_slot_ann_bad_j1, r4_holder_adt_slot_ann_bad_j4)
 
-cat > "$TMP_DIR/r4_vec_slot_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use std.vec.{Vec, vecNew, vecPush, vecGet}
-def hooks: Vec (() -> Int) = vecNew()
-def main(): Void = {
-    let c = cell 1;
-    vecPush(hooks, () -> @c);
-    let _ = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
-    ()
-}
-EOF
-assert_check_err_jobs "r4_vec_slot_bad" "$TMP_DIR/r4_vec_slot_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r4_vec_slot_bad" "$TMP_DIR/r4_vec_slot_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_slot_bad_j1, r4_vec_slot_bad_j4)
 
-cat > "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use std.vec.{Vec, vecNew, vecPush, vecGet}
-def hooks: Vec (() ->[Send] Int) = vecNew()
-def main(): Void = {
-    let c = cell 1;
-    vecPush(hooks, () -> @c);
-    let _ = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
-    ()
-}
-EOF
-assert_check_err_jobs "r4_vec_send_slot_write_bad" "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_vec_send_slot_write_bad" "$TMP_DIR/r4_vec_send_slot_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_send_slot_write_bad_j1, r4_vec_send_slot_write_bad_j4)
 
-cat > "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use std.vec.{Vec, vecNew, vecPush, vecGet}
-def hooks: Vec (() ->[Send] Int) = vecNew()
-def main(): Void = {
-    vecPush(hooks, () -> 7);
-    let r = match (vecGet(hooks, 0)) { Some(f) -> await(spawn(f)), None -> 0 };
-    if (r != 7) panic("bad") else ()
-}
-EOF
-assert_check_ok_jobs "r4_vec_send_slot_spawn_ok" "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" 1
-assert_check_ok_jobs "r4_vec_send_slot_spawn_ok" "$TMP_DIR/r4_vec_send_slot_spawn_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_vec_send_slot_spawn_ok_j1, r4_vec_send_slot_spawn_ok_j4)
 
-cat > "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def mkSlot(): Cell (() ->[Send] Int) = cell (() -> 1)
-def main(): Void = {
-    let s = mkSlot();
-    let c = cell 1;
-    s <- (() -> @c);
-    let _ = await(spawn(@s));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_fn_ret_send_slot_bad" "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_fn_ret_send_slot_bad" "$TMP_DIR/r4_fn_ret_send_slot_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fn_ret_send_slot_bad_j1, r4_fn_ret_send_slot_bad_j4)
 
-cat > "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-type MyCell a = Cell a
-def mkSlot(): MyCell (() ->[Send] Int) = cell (() -> 1)
-def main(): Void = {
-    let s = mkSlot();
-    let c = cell 1;
-    s <- (() -> @c);
-    let _ = await(spawn(@s));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_alias_fn_ret_send_slot_bad" "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_alias_fn_ret_send_slot_bad" "$TMP_DIR/r4_alias_fn_ret_send_slot_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_alias_fn_ret_send_slot_bad_j1, r4_alias_fn_ret_send_slot_bad_j4)
 
-cat > "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def mkSlot(): Cell (() ->[Send] Int) = cell (() -> 1)
-def main(): Void = {
-    let s = mkSlot();
-    s <- (() -> 9);
-    let r = await(spawn(@s));
-    if (r != 9) panic("bad") else ()
-}
-EOF
-assert_check_ok_jobs "r4_fn_ret_send_slot_ok" "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" 1
-assert_check_ok_jobs "r4_fn_ret_send_slot_ok" "$TMP_DIR/r4_fn_ret_send_slot_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_fn_ret_send_slot_ok_j1, r4_fn_ret_send_slot_ok_j4)
 
-cat > "$TMP_DIR/r4_asend0loc_ann.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = {
-    let slot: Cell (() -> Int) = cell (() -> 1);
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_asend0loc_ann" "$TMP_DIR/r4_asend0loc_ann.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_asend0loc_ann" "$TMP_DIR/r4_asend0loc_ann.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_asend0loc_ann_j1, r4_asend0loc_ann_j4)
 
-cat > "$TMP_DIR/r4_asend0loc_send_ann.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def main(): Void = {
-    let slot: Cell (() ->[Send] Int) = cell (() -> 1);
-    let c = cell 1;
-    slot <- (() -> @c);
-    let _ = await(spawn(@slot));
-    ()
-}
-EOF
-assert_check_err_jobs "r4_asend0loc_send_ann" "$TMP_DIR/r4_asend0loc_send_ann.sdr" "Cell Int" 1
-assert_check_err_jobs "r4_asend0loc_send_ann" "$TMP_DIR/r4_asend0loc_send_ann.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_asend0loc_send_ann_j1, r4_asend0loc_send_ann_j4)
 
-cat > "$TMP_DIR/r4_slot_scoped_top.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-def slot: Cell (() -> Int) = cell (() -> 1)
-def main(): Void = {
-    let _ = withStack(8, p -> { slot <- (() -> readI64Le(p, 0)); () });
-    ()
-}
-EOF
-assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "local" 1
-assert_check_err_jobs "r4_slot_scoped_top" "$TMP_DIR/r4_slot_scoped_top.sdr" "local" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slot_scoped_top_j1, r4_slot_scoped_top_j4)
 
-cat > "$TMP_DIR/r4_slot_scoped_local.sdr" << 'EOF'
-use sys.ffi.{withStack, readI64Le}
-def main(): Void = {
-    let slot: Cell (() -> Int) = cell (() -> 1);
-    let _ = withStack(8, p -> { slot <- (() -> readI64Le(p, 0)); () });
-    ()
-}
-EOF
-assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "local" 1
-assert_check_err_jobs "r4_slot_scoped_local" "$TMP_DIR/r4_slot_scoped_local.sdr" "local" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slot_scoped_local_j1, r4_slot_scoped_local_j4)
 
 # 12.4 Multi-module `.sdri` cold vs warm parity for forward callbacks & mutable slots
 run_sdri_parity_case "r4_fwd_cb_via_inst" \
@@ -1937,76 +857,17 @@ if _lt_want_part 2; then
 # ============================================================================
 
 # 13.1 P1-1: Direct instance global captures must be checked against sealed `$Cap:*`
-cat > "$TMP_DIR/r5_p1_1_direct.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def slot: Cell (() ->[Send] Int) = cell (() -> 2)
-def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
-EOF
-assert_check_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 4
-assert_build_err_jobs "r5_p1_1_direct" "$TMP_DIR/r5_p1_1_direct.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_direct_j1, r5_p1_1_direct_j4, r5_p1_1_direct_j1_2)
 
-cat > "$TMP_DIR/r5_p1_1_fwd_inst.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-def slot: Cell (() ->[Send] Int) = cell (() -> 2)
-def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def state: Cell Int = cell 1
-EOF
-assert_check_err_jobs "r5_p1_1_fwd_inst" "$TMP_DIR/r5_p1_1_fwd_inst.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_1_fwd_inst" "$TMP_DIR/r5_p1_1_fwd_inst.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_fwd_inst_j1, r5_p1_1_fwd_inst_j4)
 
-cat > "$TMP_DIR/r5_p1_1_pod.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod (Cell a)
-def need(x: () ->[Pod] Int): Int = x()
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def slot: Cell (() ->[Pod] Int) = cell (() -> 2)
-def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
-EOF
-assert_check_err_jobs "r5_p1_1_pod" "$TMP_DIR/r5_p1_1_pod.sdr" "Pod" 1
-assert_check_err_jobs "r5_p1_1_pod" "$TMP_DIR/r5_p1_1_pod.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_pod_j1, r5_p1_1_pod_j4)
 
-cat > "$TMP_DIR/r5_p1_1_given_bad.sdr" << 'EOF'
-def state: Cell Int = cell 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def slot: Cell (() ->[Send] Int) = cell (() -> 2)
-def (ReadG a, Send a) => writeSlot(x: a): Void = { slot <- (() -> readG(x)); () }
-def main(): Void = writeSlot(true)
-EOF
-assert_check_err_jobs "r5_p1_1_given_bad" "$TMP_DIR/r5_p1_1_given_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_1_given_bad" "$TMP_DIR/r5_p1_1_given_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_given_bad_j1, r5_p1_1_given_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-def state: Cell Int = cell 1
-data E1 { E1 }
-data E2 { E2 }
-instance From E1 E2 { def from(e: E1): E2 = { let _ = @state; E2 } }
-def failE1(): Result Int E1 = Err(E1)
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def main(): Void = { slot <- (() -> { let x = failE1()?; Ok(x) }); () }
-EOF
-assert_check_err_jobs "r5_p1_1_tryfrom_bad" "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_1_tryfrom_bad" "$TMP_DIR/r5_p1_1_tryfrom_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_tryfrom_bad_j1, r5_p1_1_tryfrom_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_1_safe.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-def state: Int = 1
-concept ReadG a { def readG(x: a): Int }
-instance ReadG Bool { def readG(x: Bool): Int = state }
-def slot: Cell (() ->[Send] Int) = cell (() -> 2)
-def main(): Void = { slot <- (() -> readG(true)); let _ = need(@slot); () }
-EOF
-assert_check_ok_jobs "r5_p1_1_safe" "$TMP_DIR/r5_p1_1_safe.sdr" 1
-assert_check_ok_jobs "r5_p1_1_safe" "$TMP_DIR/r5_p1_1_safe.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_1_safe_j1, r5_p1_1_safe_j4)
 
 run_sdri_parity_case "r5_p1_1_slot_inst" \
     'pub def slot: Cell (() ->[Send] Int) = cell (() -> 2)' \
@@ -2015,52 +876,15 @@ run_sdri_parity_case "r5_p1_1_slot_inst" \
     "Cell Int"
 
 # 13.2 P1-2: ModeAdt expanded parameter index mapping + no false positive on unrelated pure fn field
-cat > "$TMP_DIR/r5_p1_2_box_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { val: Cell a, f: () -> Int }
-def box: Box (() -> Int) = Box { val: cell (() -> 2), f: () -> 2 }
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
-EOF
-assert_check_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 4
-assert_build_err_jobs "r5_p1_2_box_bad" "$TMP_DIR/r5_p1_2_box_bad.sdr" "Opaque closure" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_bad_j1, r5_p1_2_box_bad_j4, r5_p1_2_box_bad_j1_2)
 
-cat > "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { val: Cell a, f: () -> Int }
-def box = Box { val: cell (() -> 2), f: () -> 2 }
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
-EOF
-assert_check_err_jobs "r5_p1_2_box_unann_bad" "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r5_p1_2_box_unann_bad" "$TMP_DIR/r5_p1_2_box_unann_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_unann_bad_j1, r5_p1_2_box_unann_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_2_outer_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { val: Cell a, f: () -> Int }
-data Outer a { item: Box a }
-def o: Outer (() -> Int) = Outer { item: Box { val: cell (() -> 2), f: () -> 2 } }
-def main(): Void = { let c = cell 1; (o.item).val <- (() -> @c); let _ = need(@((o.item).val)); () }
-EOF
-assert_check_err_jobs "r5_p1_2_outer_bad" "$TMP_DIR/r5_p1_2_outer_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r5_p1_2_outer_bad" "$TMP_DIR/r5_p1_2_outer_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_outer_bad_j1, r5_p1_2_outer_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_2_box_send_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { val: Cell a, f: () -> Int }
-def box: Box (() ->[Send] Int) = Box { val: cell (() -> 2), f: () -> 2 }
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); let _ = need(@(box.val)); () }
-EOF
-assert_check_err_jobs "r5_p1_2_box_send_bad" "$TMP_DIR/r5_p1_2_box_send_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_2_box_send_bad" "$TMP_DIR/r5_p1_2_box_send_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_box_send_bad_j1, r5_p1_2_box_send_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" << 'EOF'
-def (Send a) => need(x: a): Int = 1
-data Box { val: Cell Int, f: () -> Int }
-def box: Box = Box { val: cell 1, f: () -> 1 }
-def main(): Void = { let _ = need(box.f); () }
-EOF
-assert_check_ok_jobs "r5_p1_2_pure_fn_field_ok" "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_2_pure_fn_field_ok" "$TMP_DIR/r5_p1_2_pure_fn_field_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_2_pure_fn_field_ok_j1, r5_p1_2_pure_fn_field_ok_j4)
 
 run_sdri_parity_case "r5_p1_2_mode_adt_box" \
     'pub data Box a { val: Cell a, f: () -> Int }\npub def box: Box (() -> Int) = Box { val: cell (() -> 2), f: () -> 2 }' \
@@ -2069,104 +893,28 @@ run_sdri_parity_case "r5_p1_2_mode_adt_box" \
     "Opaque closure"
 
 # 13.3 P1-3: Function fields returning (or taking) mutable containers are invariant
-cat > "$TMP_DIR/r5_p1_3_get_send_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { get: () -> Cell a }
-def box: Box (() ->[Send] Int) = { let k = cell (() -> 2); Box { get: () -> k } }
-def main(): Void = { let c = cell 1; (box.get)() <- (() -> @c); let _ = need(@((box.get)())); () }
-EOF
-assert_check_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r5_p1_3_get_send_bad" "$TMP_DIR/r5_p1_3_get_send_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_send_bad_j1, r5_p1_3_get_send_bad_j4, r5_p1_3_get_send_bad_j1_2)
 
-cat > "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { get: () -> Cell a }
-def box: Box (() -> Int) = { let k = cell (() -> 2); Box { get: () -> k } }
-def main(): Void = { let c = cell 1; (box.get)() <- (() -> @c); let _ = need(@((box.get)())); () }
-EOF
-assert_check_err_jobs "r5_p1_3_get_bare_bad" "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r5_p1_3_get_bare_bad" "$TMP_DIR/r5_p1_3_get_bare_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_bare_bad_j1, r5_p1_3_get_bare_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_3_get_send_ok.sdr" << 'EOF'
-def need(x: () ->[Send] Int): Int = x()
-data Box a { get: () -> Cell a }
-def box: Box (() ->[Send] Int) = { let k = cell (() -> 2); Box { get: () -> k } }
-def main(): Void = { (box.get)() <- (() -> 1); let _ = need(@((box.get)())); () }
-EOF
-assert_check_ok_jobs "r5_p1_3_get_send_ok" "$TMP_DIR/r5_p1_3_get_send_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_3_get_send_ok" "$TMP_DIR/r5_p1_3_get_send_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_3_get_send_ok_j1, r5_p1_3_get_send_ok_j4)
 
 # 13.4 P1-4: Top-level value sealing preserves explicit caps from ADT fields, annotations & callee returns
-cat > "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" << 'EOF'
-data Box { val: Cell (() ->[Send] Int) }
-def box = Box { val: cell (() -> 1) }
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r5_p1_4_unann_box_write_bad" "$TMP_DIR/r5_p1_4_unann_box_write_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_unann_box_write_bad_j1, r5_p1_4_unann_box_write_bad_j4, r5_p1_4_unann_box_write_bad_j1_2)
 
-cat > "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" << 'EOF'
-def (Send a) => need(x: a): Int = 1
-data Box { val: Cell (() ->[Send] Int) }
-def box: Box = Box { val: cell (() -> 1) }
-def main(): Void = { let _ = need(@(box.val)); () }
-EOF
-assert_check_ok_jobs "r5_p1_4_ann_box_ok" "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_4_ann_box_ok" "$TMP_DIR/r5_p1_4_ann_box_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_ann_box_ok_j1, r5_p1_4_ann_box_ok_j4)
 
-cat > "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" << 'EOF'
-data Box { val: Cell (() ->[Send] Int) }
-def box: Box = Box { val: cell (() -> 1) }
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r5_p1_4_ann_box_write_bad" "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_4_ann_box_write_bad" "$TMP_DIR/r5_p1_4_ann_box_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_ann_box_write_bad_j1, r5_p1_4_ann_box_write_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" << 'EOF'
-def (Send a) => need(x: a): Int = 1
-data Box { val: Cell (() ->[Send] Int) }
-def box = Box { val: cell (() -> 1) }
-def main(): Void = { let _ = need(@(box.val)); () }
-EOF
-assert_check_ok_jobs "r5_p1_4_unann_box_read_ok" "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_4_unann_box_read_ok" "$TMP_DIR/r5_p1_4_unann_box_read_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_unann_box_read_ok_j1, r5_p1_4_unann_box_read_ok_j4)
 
-cat > "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" << 'EOF'
-data Box { val: Cell (() ->[Send] Int) }
-data Outer { inner: Box }
-def o: Outer = Outer { inner: Box { val: cell (() -> 1) } }
-def main(): Void = { let c = cell 1; (o.inner).val <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r5_p1_4_nested_outer_box_bad" "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_4_nested_outer_box_bad" "$TMP_DIR/r5_p1_4_nested_outer_box_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_nested_outer_box_bad_j1, r5_p1_4_nested_outer_box_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" << 'EOF'
-def (Send a) => need(x: a): Int = 1
-def make(): Cell (() ->[Send] Int) = cell (() -> 1)
-def box = make()
-def main(): Void = { let _ = need(@box); () }
-EOF
-assert_check_ok_jobs "r5_p1_4_make_unann_ok" "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_4_make_unann_ok" "$TMP_DIR/r5_p1_4_make_unann_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_make_unann_ok_j1, r5_p1_4_make_unann_ok_j4)
 
-cat > "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" << 'EOF'
-def make(): Cell (() ->[Send] Int) = cell (() -> 1)
-def box = make()
-def main(): Void = { let c = cell 1; box <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r5_p1_4_make_unann_write_bad" "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_4_make_unann_write_bad" "$TMP_DIR/r5_p1_4_make_unann_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_make_unann_write_bad_j1, r5_p1_4_make_unann_write_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" << 'EOF'
-def box = make()
-def main(): Void = { let c = cell 1; box.val <- (() -> @c); () }
-def make() = Box { val: cell (() -> 1) }
-data Box { val: Cell (() ->[Send] Int) }
-EOF
-assert_check_err_jobs "r5_p1_4_fwd_unann_make_bad" "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_4_fwd_unann_make_bad" "$TMP_DIR/r5_p1_4_fwd_unann_make_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_4_fwd_unann_make_bad_j1, r5_p1_4_fwd_unann_make_bad_j4)
 
 run_sdri_parity_case "r5_p1_4_box_field_cap" \
     'pub data Box { val: Cell (() ->[Send] Int) }\npub def box: Box = Box { val: cell (() -> 1) }' \
@@ -2262,25 +1010,9 @@ for ord in FMIS FMSI FIMS IFMS; do
     done
 done
 
-cat > "$TMP_DIR/r5_p1_5_chained_ok.sdr" << 'EOF'
-concept ReadG a { def readG(x: a): Int }
-def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }
-instance ReadG Bool { def readG(x: Bool): Int = state }
-def state = mkState()
-def mkState() = 1
-EOF
-assert_check_ok_jobs "r5_p1_5_chained_ok" "$TMP_DIR/r5_p1_5_chained_ok.sdr" 1
-assert_check_ok_jobs "r5_p1_5_chained_ok" "$TMP_DIR/r5_p1_5_chained_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_5_chained_ok_j1, r5_p1_5_chained_ok_j4)
 
-cat > "$TMP_DIR/r5_p1_5_chained_bad.sdr" << 'EOF'
-concept ReadG a { def readG(x: a): Int }
-def main(): Void = { let _ = parTabulate(2, i -> readG(true)); () }
-instance ReadG Bool { def readG(x: Bool): Int = @state }
-def state = mkState()
-def mkState() = cell 1
-EOF
-assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r5_p1_5_chained_bad_j1, r5_p1_5_chained_bad_j4)
 
 # ============================================================================
 # 14. Astra R6 regression suite (P1-1..P1-5: given From + ?, .sdri dirty
@@ -2289,96 +1021,19 @@ assert_check_err_jobs "r5_p1_5_chained_bad" "$TMP_DIR/r5_p1_5_chained_bad.sdr" "
 # ============================================================================
 
 # 14.1 P1-1: `given From` + `?` must enforce instance global caps (generic, concrete, forward, Pod, spawn, identity)
-cat > "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-data E1 { E1 }
-data E2 { E2(Int) }
-def state: Cell Int = cell 7
-instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E1))
-EOF
-assert_check_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r6_p1_1_given_gen_bad" "$TMP_DIR/r6_p1_1_given_gen_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_gen_bad_j1, r6_p1_1_given_gen_bad_j4, r6_p1_1_given_gen_bad_j1_2)
 
-cat > "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-data E1 { E1 }
-data E2 { E2(Int) }
-def state: Cell Int = cell 7
-instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def (From E1 E2) => write(x: Result Int E1): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E1))
-EOF
-assert_check_err_jobs "r6_p1_1_given_conc_bad" "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_1_given_conc_bad" "$TMP_DIR/r6_p1_1_given_conc_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_conc_bad_j1, r6_p1_1_given_conc_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-data E1 { E1 }
-data E2 { E2(Int) }
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E1))
-instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
-def state = cell 7
-EOF
-assert_check_err_jobs "r6_p1_1_given_fwd_bad" "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_1_given_fwd_bad" "$TMP_DIR/r6_p1_1_given_fwd_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_fwd_bad_j1, r6_p1_1_given_fwd_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-auto concept Pod a {}
-instance !Pod (Cell a)
-data E1 { E1 }
-data E2 { E2(Int) }
-def state: Cell Int = cell 7
-instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
-def slot: Cell (() ->[Pod] Result Int E2) = cell (() -> Ok(1))
-def (From a E2, Pod a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E1))
-EOF
-assert_check_err_jobs "r6_p1_1_given_pod_bad" "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" "Pod" 1
-assert_check_err_jobs "r6_p1_1_given_pod_bad" "$TMP_DIR/r6_p1_1_given_pod_bad.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_pod_bad_j1, r6_p1_1_given_pod_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" << 'EOF'
-use std.result.{Result, Ok, Err, From, from}
-data E1 { E1 }
-data E2 { E2(Int) }
-def state: Int = 7
-instance From E1 E2 { def from(e: E1): E2 = E2(state) }
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def (From a E2, Send a) => write(x: Result Int a): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E1))
-EOF
-assert_check_ok_jobs "r6_p1_1_given_gen_ok" "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_1_given_gen_ok" "$TMP_DIR/r6_p1_1_given_gen_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_given_gen_ok_j1, r6_p1_1_given_gen_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_1_identity_ok.sdr" << 'EOF'
-use std.result.{Result, Ok, Err}
-data E2 { E2(Int) }
-def slot: Cell (() ->[Send] Result Int E2) = cell (() -> Ok(1))
-def write(x: Result Int E2): Void = { slot <- (() -> { let y = x?; Ok(y) }); () }
-def main(): Void = write(Err(E2(1)))
-EOF
-assert_check_ok_jobs "r6_p1_1_identity_ok" "$TMP_DIR/r6_p1_1_identity_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_1_identity_ok" "$TMP_DIR/r6_p1_1_identity_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_identity_ok_j1, r6_p1_1_identity_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_1_spawn_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use std.result.{Result, Ok, Err, From, from}
-data E1 { E1 }
-data E2 { E2(Int) }
-def state: Cell Int = cell 7
-instance From E1 E2 { def from(e: E1): E2 = E2(@state) }
-def (From a E2, Send a) => makeFn(x: Result Int a): () -> Result Int E2 = () -> { let y = x?; Ok(y) }
-def main(): Void = { let _ = await(spawn(makeFn(Err(E1)))); () }
-EOF
-assert_check_err_jobs "r6_p1_1_spawn_bad" "$TMP_DIR/r6_p1_1_spawn_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_1_spawn_bad" "$TMP_DIR/r6_p1_1_spawn_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_1_spawn_bad_j1, r6_p1_1_spawn_bad_j4)
 
 # 14.2 P1-2: Warm `.sdri` cache must invalidate dirty module's synthesized `__inst_*` global caps (Cell Int -> Int -> Cell Int)
 run_r6_sdri_inst_edit_case() {
@@ -2442,169 +1097,41 @@ run_r6_sdri_inst_edit_case "imported_from_gen" \
     'use std.result.{Result, Ok, Err, From, from}\nuse lib.{E2, slot, write}\ndata E1 { E1 }\ndef state: Cell Int = cell 7\ninstance From E1 E2 { def from(e: E1): E2 = E2(@state) }\ndef main(): Void = write(Err(E1))'
 
 # 14.3 P1-3: Shared nested ADT capability intersection must be variant-order independent
-cat > "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" << 'EOF'
-auto concept Pod a {}
-data Inner { slot: Cell (() ->[Send] Int) }
-data Choice { A(Inner), B(Inner, Cell (() ->[Pod] Int)) }
-def v: Choice = A(Inner { slot: cell (() -> 2) })
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r6_p1_3_order_AB_ok" "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_3_order_AB_ok" "$TMP_DIR/r6_p1_3_order_AB_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_order_ab_ok_j1, r6_p1_3_order_ab_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" << 'EOF'
-auto concept Pod a {}
-data Inner { slot: Cell (() ->[Send] Int) }
-data Choice { B(Inner, Cell (() ->[Pod] Int)), A(Inner) }
-def v: Choice = A(Inner { slot: cell (() -> 2) })
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r6_p1_3_order_BA_ok" "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_3_order_BA_ok" "$TMP_DIR/r6_p1_3_order_BA_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_order_ba_ok_j1, r6_p1_3_order_ba_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" << 'EOF'
-auto concept Pod a {}
-def (Send a) => needSend(x: a): Int = 1
-data Inner { val: () ->[Send] Int }
-data Choice { A(Inner), B(Inner, () ->[Pod] Int) }
-def v: Cell Choice = cell A(Inner { val: () -> 2 })
-def main(): Void = { let _ = needSend(@v); () }
-EOF
-assert_check_ok_jobs "r6_p1_3_imm_AB_send_ok" "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_3_imm_AB_send_ok" "$TMP_DIR/r6_p1_3_imm_AB_send_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ab_send_ok_j1, r6_p1_3_imm_ab_send_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" << 'EOF'
-auto concept Pod a {}
-def (Send a) => needSend(x: a): Int = 1
-data Inner { val: () ->[Send] Int }
-data Choice { B(Inner, () ->[Pod] Int), A(Inner) }
-def v: Cell Choice = cell A(Inner { val: () -> 2 })
-def main(): Void = { let _ = needSend(@v); () }
-EOF
-assert_check_ok_jobs "r6_p1_3_imm_BA_send_ok" "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_3_imm_BA_send_ok" "$TMP_DIR/r6_p1_3_imm_BA_send_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ba_send_ok_j1, r6_p1_3_imm_ba_send_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => needPod(x: a): Int = 1
-data Inner { val: () ->[Send] Int }
-data Choice { A(Inner), B(Inner, () ->[Pod] Int) }
-def v: Cell Choice = cell A(Inner { val: () -> 2 })
-def main(): Void = { let _ = needPod(@v); () }
-EOF
-assert_check_err_jobs "r6_p1_3_imm_AB_pod_bad" "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" "Pod" 1
-assert_check_err_jobs "r6_p1_3_imm_AB_pod_bad" "$TMP_DIR/r6_p1_3_imm_AB_pod_bad.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ab_pod_bad_j1, r6_p1_3_imm_ab_pod_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" << 'EOF'
-auto concept Pod a {}
-def (Pod a) => needPod(x: a): Int = 1
-data Inner { val: () ->[Send] Int }
-data Choice { B(Inner, () ->[Pod] Int), A(Inner) }
-def v: Cell Choice = cell A(Inner { val: () -> 2 })
-def main(): Void = { let _ = needPod(@v); () }
-EOF
-assert_check_err_jobs "r6_p1_3_imm_BA_pod_bad" "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" "Pod" 1
-assert_check_err_jobs "r6_p1_3_imm_BA_pod_bad" "$TMP_DIR/r6_p1_3_imm_BA_pod_bad.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_3_imm_ba_pod_bad_j1, r6_p1_3_imm_ba_pod_bad_j4)
 
 # 14.4 P1-4: Outer mutable container wrapping Inner { val: () ->[Send] Int } preserves Send
-cat > "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Int = 1
-data Inner { val: () ->[Send] Int }
-def v: Cell Inner = cell Inner { val: () -> 2 }
-def main(): Void = { let _ = needSend(@v); () }
-EOF
-assert_check_ok_jobs "r6_p1_4_cell_inner_ok" "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_4_cell_inner_ok" "$TMP_DIR/r6_p1_4_cell_inner_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_cell_inner_ok_j1, r6_p1_4_cell_inner_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" << 'EOF'
-data Inner { val: () ->[Send] Int }
-def v: Cell Inner = cell Inner { val: () -> 2 }
-def main(): Void = { let c = cell 1; v <- Inner { val: () -> @c }; () }
-EOF
-assert_check_err_jobs "r6_p1_4_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_4_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_cell_inner_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_cell_inner_write_bad_j1, r6_p1_4_cell_inner_write_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Int = 1
-data Outer { slot: Cell Inner }
-data Inner { val: () ->[Send] Int }
-def v: Outer = Outer { slot: cell Inner { val: () -> 2 } }
-def main(): Void = { let _ = needSend(@(v.slot)); () }
-EOF
-assert_check_ok_jobs "r6_p1_4_outer_cell_inner_ok" "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_4_outer_cell_inner_ok" "$TMP_DIR/r6_p1_4_outer_cell_inner_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_outer_cell_inner_ok_j1, r6_p1_4_outer_cell_inner_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" << 'EOF'
-data Outer { slot: Cell Inner }
-data Inner { val: () ->[Send] Int }
-def v: Outer = Outer { slot: cell Inner { val: () -> 2 } }
-def main(): Void = { let c = cell 1; v.slot <- Inner { val: () -> @c }; () }
-EOF
-assert_check_err_jobs "r6_p1_4_outer_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_4_outer_cell_inner_write_bad" "$TMP_DIR/r6_p1_4_outer_cell_inner_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_4_outer_cell_inner_write_bad_j1, r6_p1_4_outer_cell_inner_write_bad_j4)
 
 # 14.5 P1-5: Exhaustive match & per-variant construction on mixed-capability sum types
-cat > "$TMP_DIR/r6_p1_5_match_B_ok.sdr" << 'EOF'
-data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
-def v: Choice = B(cell (() -> 2))
-def main(): Void = match v { A(_) -> (), B(_) -> () }
-EOF
-assert_check_ok_jobs "r6_p1_5_match_B_ok" "$TMP_DIR/r6_p1_5_match_B_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_5_match_B_ok" "$TMP_DIR/r6_p1_5_match_B_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_b_ok_j1, r6_p1_5_match_b_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
-def v: Choice = A(cell (() -> 2))
-def main(): Void = match v { A(c) -> { let _ = await(spawn(@c)); () }, B(_) -> () }
-EOF
-assert_check_ok_jobs "r6_p1_5_ctor_A_ok" "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_5_ctor_A_ok" "$TMP_DIR/r6_p1_5_ctor_A_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_ctor_a_ok_j1, r6_p1_5_ctor_a_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" << 'EOF'
-data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
-def v: Choice = A(cell (() -> 2))
-def main(): Void = match v { A(c) -> { let loc = cell 1; c <- (() -> @loc); () }, B(_) -> () }
-EOF
-assert_check_err_jobs "r6_p1_5_match_A_write_bad" "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_5_match_A_write_bad" "$TMP_DIR/r6_p1_5_match_A_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_a_write_bad_j1, r6_p1_5_match_a_write_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Choice { A(Cell (() ->[Send] Int)), B(Cell (() -> Int)) }
-def v: Choice = B(cell (() -> 2))
-def main(): Void = match v { A(_) -> (), B(c) -> { let _ = await(spawn(@c)); () } }
-EOF
-assert_check_err_jobs "r6_p1_5_match_B_spawn_bad" "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r6_p1_5_match_B_spawn_bad" "$TMP_DIR/r6_p1_5_match_B_spawn_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_b_spawn_bad_j1, r6_p1_5_match_b_spawn_bad_j4)
 
-cat > "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" << 'EOF'
-data Choice2 { A(() ->[Send] Int), B(() -> Int) }
-def main(): Void = { let c = cell 1; let v = B(() -> @c); match v { A(_) -> (), B(_) -> () } }
-EOF
-assert_check_ok_jobs "r6_p1_5_match_imm_sum_ok" "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_5_match_imm_sum_ok" "$TMP_DIR/r6_p1_5_match_imm_sum_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_match_imm_sum_ok_j1, r6_p1_5_match_imm_sum_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Choice3 { A(Cell Inner), B(Cell PlainInner) }
-data Inner { val: () ->[Send] Int }
-data PlainInner { val: () -> Int }
-def v: Choice3 = A(cell Inner { val: () -> 2 })
-def main(): Void = match v { A(c) -> { let _ = await(spawn((@c).val)); () }, B(_) -> () }
-EOF
-assert_check_ok_jobs "r6_p1_5_choice3_cell_inner_ok" "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" 1
-assert_check_ok_jobs "r6_p1_5_choice3_cell_inner_ok" "$TMP_DIR/r6_p1_5_choice3_cell_inner_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_choice3_cell_inner_ok_j1, r6_p1_5_choice3_cell_inner_ok_j4)
 
-cat > "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" << 'EOF'
-data Choice3 { A(Cell Inner), B(Cell PlainInner) }
-data Inner { val: () ->[Send] Int }
-data PlainInner { val: () -> Int }
-def v: Choice3 = A(cell Inner { val: () -> 2 })
-def main(): Void = match v { A(c) -> { let loc = cell 1; c <- Inner { val: () -> @loc }; () }, B(_) -> () }
-EOF
-assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r6_p1_5_choice3_cell_inner_bad" "$TMP_DIR/r6_p1_5_choice3_cell_inner_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r6_p1_5_choice3_cell_inner_bad_j1, r6_p1_5_choice3_cell_inner_bad_j4)
 
 # ============================================================================
 # 15. Astra R7 regression suite (P1-1..P1-5: fail-closed recursion limit in
@@ -2685,138 +1212,27 @@ for mode in concrete generic; do
 done
 
 # 15.2 P1-2: Transparent alias targeting ModeAdt must compensate for implicit mode parameter index
-cat > "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Int = 1
-data Store a b { item: Cell a, value: b, marker: () -> Int }
-type Field b = Store Int b
-data Box { slot: Field (() -> Int) }
-def v: Box = Box { slot: Store { item: cell 1, value: () -> 2, marker: () -> 3 } }
-def main(): Void = { let _ = needSend(v.slot.value); () }
-EOF
-assert_check_ok_jobs "r7_p1_2_readonly_field_ok" "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_2_readonly_field_ok" "$TMP_DIR/r7_p1_2_readonly_field_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_readonly_field_ok_j1, r7_p1_2_readonly_field_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Int = 1
-data Store a b { item: Cell a, value: b, marker: () -> Int }
-type Field b = Store Int b
-data Box { slot: Field (() -> Int) }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { slot: Store { item: cell 1, value: () -> @c, marker: () -> 3 } };
-    let _ = needSend(v.slot.value);
-    ()
-}
-EOF
-assert_check_err_jobs "r7_p1_2_readonly_capture_bad" "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r7_p1_2_readonly_capture_bad" "$TMP_DIR/r7_p1_2_readonly_capture_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_readonly_capture_bad_j1, r7_p1_2_readonly_capture_bad_j4)
 
-cat > "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" << 'EOF'
-def (Send a) => needSend(x: a): Int = 1
-data Store a b { item: Cell a, value: b, marker: () -> Int }
-type MutFirst a = Store a Int
-data Box { slot: MutFirst (() -> Int) }
-def v: Box = Box { slot: Store { item: cell (() -> 2), value: 1, marker: () -> 3 } }
-def main(): Void = { let _ = needSend(@(v.slot.item)); () }
-EOF
-assert_check_err_jobs "r7_p1_2_mut_first_bad" "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r7_p1_2_mut_first_bad" "$TMP_DIR/r7_p1_2_mut_first_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_2_mut_first_bad_j1, r7_p1_2_mut_first_bad_j4)
 
 # 15.3 P1-3: Forward-referenced generic mutable containers must preserve invariant positions regardless of order
-cat > "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" << 'EOF'
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-data Store a { item: Cell a }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r7_p1_3_fwd_plain_ok" "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_3_fwd_plain_ok" "$TMP_DIR/r7_p1_3_fwd_plain_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_ok_j1, r7_p1_3_fwd_plain_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" << 'EOF'
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-data Store a { item: Cell a }
-def main(): Void = {
-    let c = cell 1;
-    let v = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r7_p1_3_fwd_plain_unann_ok" "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_3_fwd_plain_unann_ok" "$TMP_DIR/r7_p1_3_fwd_plain_unann_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_unann_ok_j1, r7_p1_3_fwd_plain_unann_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" << 'EOF'
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-data Store a { item: Cell a }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { slot: Store { item: cell (() -> 2) }, other: () -> @c };
-    v.slot.item <- (() -> @c);
-    ()
-}
-EOF
-assert_check_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r7_p1_3_fwd_plain_write_bad" "$TMP_DIR/r7_p1_3_fwd_plain_write_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_plain_write_bad_j1, r7_p1_3_fwd_plain_write_bad_j4, r7_p1_3_fwd_plain_write_bad_j1_2)
 
-cat > "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" << 'EOF'
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-data Store a { item: Cell a, tag: () -> Int }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { slot: Store { item: cell (() -> 2), tag: () -> 3 }, other: () -> @c };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r7_p1_3_fwd_mode_ok" "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_3_fwd_mode_ok" "$TMP_DIR/r7_p1_3_fwd_mode_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_mode_ok_j1, r7_p1_3_fwd_mode_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" << 'EOF'
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-data Store a { item: Cell a, tag: () -> Int }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { slot: Store { item: cell (() -> 2), tag: () -> 3 }, other: () -> @c };
-    v.slot.item <- (() -> @c);
-    ()
-}
-EOF
-assert_check_err_jobs "r7_p1_3_fwd_mode_write_bad" "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r7_p1_3_fwd_mode_write_bad" "$TMP_DIR/r7_p1_3_fwd_mode_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_3_fwd_mode_write_bad_j1, r7_p1_3_fwd_mode_write_bad_j4)
 
 # 15.4 P1-4: Repeated application of the same transparent alias in a product must not be treated as recursive
-cat > "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" << 'EOF'
-type Slot a = Cell a
-type Pair a = (Slot Int, Slot a)
-data Box { pair: Pair (() ->[Send] Int), other: () -> Int }
-def main(): Void = {
-    let k = cell 1;
-    let v: Box = Box { pair: (cell 1, cell (() -> 2)), other: () -> @k };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r7_p1_4_pair_alias_ok" "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_4_pair_alias_ok" "$TMP_DIR/r7_p1_4_pair_alias_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_4_pair_alias_ok_j1, r7_p1_4_pair_alias_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" << 'EOF'
-type Slot a = Cell a
-type Pair a = (Slot Int, Slot a)
-data Box { pair: Pair (() ->[Send] Int), other: () -> Int }
-def main(): Void = {
-    let k = cell 1;
-    let v: Box = Box { pair: (cell 1, cell (() -> 2)), other: () -> @k };
-    match (v.pair) { (_, s) -> { s <- (() -> @k); () } }
-}
-EOF
-assert_check_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r7_p1_4_pair_alias_write_bad" "$TMP_DIR/r7_p1_4_pair_alias_write_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_4_pair_alias_write_bad_j1, r7_p1_4_pair_alias_write_bad_j4, r7_p1_4_pair_alias_write_bad_j1_2)
 
 # 15.5 P1-5: Nested ADT sealing must be order-independent across all 6 (Deep, Root, Inner) permutations & 4-level chains
 for ord in DRI DIR RDI RID IDR IRD; do
@@ -2862,56 +1278,11 @@ EOF
     assert_check_err_jobs "r7_p1_5_bad_${ord}" "$f_bad" "Cell Int" 4
 done
 
-cat > "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod (Cell a)
-data Root { wrap: Cell Box, other: () -> Int }
-data Box { x: Inner }
-data Inner { slot: Cell Deep, keep: () ->[Send] Int }
-data Deep { val: () ->[Pod] Int }
-def main(): Void = {
-    let k = cell 1;
-    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r7_p1_5_4lvl_ok" "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" 1
-assert_check_ok_jobs "r7_p1_5_4lvl_ok" "$TMP_DIR/r7_p1_5_4lvl_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_ok_j1, r7_p1_5_4lvl_ok_j4)
 
-cat > "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod (Cell a)
-data Root { wrap: Cell Box, other: () -> Int }
-data Box { x: Inner }
-data Inner { slot: Cell Deep, keep: () ->[Send] Int }
-data Deep { val: () ->[Pod] Int }
-def main(): Void = {
-    let k = cell 1;
-    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
-    (@(v.wrap)).x.slot <- Deep { val: () -> @k };
-    ()
-}
-EOF
-assert_check_err_jobs "r7_p1_5_4lvl_pod_bad" "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" "Pod" 1
-assert_check_err_jobs "r7_p1_5_4lvl_pod_bad" "$TMP_DIR/r7_p1_5_4lvl_pod_bad.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_pod_bad_j1, r7_p1_5_4lvl_pod_bad_j4)
 
-cat > "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod (Cell a)
-data Root { wrap: Cell Box, other: () -> Int }
-data Box { x: Inner }
-data Inner { slot: Cell Deep, keep: () ->[Send] Int }
-data Deep { val: () ->[Pod] Int }
-def main(): Void = {
-    let k = cell 1;
-    let v: Root = Root { wrap: cell Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> 2 } }, other: () -> @k };
-    v.wrap <- Box { x: Inner { slot: cell Deep { val: () -> 1 }, keep: () -> @k } };
-    ()
-}
-EOF
-assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r7_p1_5_4lvl_send_bad_j1, r7_p1_5_4lvl_send_bad_j4)
 
 # ============================================================================
 # 16. Astra R8 regression suite (P1-1..P1-4: HKT mutable positions at app,
@@ -2921,160 +1292,31 @@ assert_check_err_jobs "r7_p1_5_4lvl_send_bad" "$TMP_DIR/r7_p1_5_4lvl_send_bad.sd
 # ============================================================================
 
 # 16.1 P1-1: Higher-kinded type parameter instantiated to mutable containers
-cat > "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" << 'EOF'
-data H f a { item: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H Cell (() -> Int) = H { item: cell (() -> 2) }
-def main(): Void = {
-    let c = cell 1;
-    v.item <- (() -> @c);
-    let _ = need(@(v.item));
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 4
-assert_build_err_jobs "r8_p1_1_h_cell_bare_bad" "$TMP_DIR/r8_p1_1_h_cell_bare_bad.sdr" "Opaque closure" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_bare_bad_j1, r8_p1_1_h_cell_bare_bad_j4, r8_p1_1_h_cell_bare_bad_j1_2)
 
-cat > "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" << 'EOF'
-data H f a { item: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H Cell (() ->[Send] Int) = H { item: cell (() -> 2) }
-def main(): Void = {
-    let c = cell 1;
-    v.item <- (() -> @c);
-    let _ = need(@(v.item));
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r8_p1_1_h_cell_send_bad" "$TMP_DIR/r8_p1_1_h_cell_send_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_send_bad_j1, r8_p1_1_h_cell_send_bad_j4, r8_p1_1_h_cell_send_bad_j1_2)
 
-cat > "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" << 'EOF'
-data H f a { item: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H Cell (() ->[Send] Int) = H { item: cell (() -> 2) }
-def main(): Void = {
-    v.item <- (() -> 42);
-    let _ = need(@(v.item));
-    ()
-}
-EOF
-assert_check_ok_jobs "r8_p1_1_h_cell_send_ok" "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_1_h_cell_send_ok" "$TMP_DIR/r8_p1_1_h_cell_send_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_send_ok_j1, r8_p1_1_h_cell_send_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" << 'EOF'
-data H f a { item: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v = H { item: cell (() -> 2) }
-def main(): Void = {
-    let c = cell 1;
-    v.item <- (() -> @c);
-    let _ = need(@(v.item));
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 4
-assert_build_err_jobs "r8_p1_1_h_cell_unann_bad" "$TMP_DIR/r8_p1_1_h_cell_unann_bad.sdr" "Opaque closure" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_unann_bad_j1, r8_p1_1_h_cell_unann_bad_j4, r8_p1_1_h_cell_unann_bad_j1_2)
 
-cat > "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" << 'EOF'
-data H f a { item: f a }
-type Wrap a = H Cell a
-def need(x: () ->[Send] Int): Int = x()
-def v: Wrap (() -> Int) = H { item: cell (() -> 2) }
-def main(): Void = {
-    let c = cell 1;
-    v.item <- (() -> @c);
-    let _ = need(@(v.item));
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_1_h_cell_alias_bad" "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_h_cell_alias_bad" "$TMP_DIR/r8_p1_1_h_cell_alias_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_cell_alias_bad_j1, r8_p1_1_h_cell_alias_bad_j4)
 
-cat > "$TMP_DIR/r8_p1_1_h_option_ok.sdr" << 'EOF'
-data H f a { item: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H Option (() -> Int) = H { item: Some(() -> 2) }
-def main(): Void = match (v.item) { Some(g) -> { let _ = need(g); () }, None -> () }
-EOF
-assert_check_ok_jobs "r8_p1_1_h_option_ok" "$TMP_DIR/r8_p1_1_h_option_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_1_h_option_ok" "$TMP_DIR/r8_p1_1_h_option_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_h_option_ok_j1, r8_p1_1_h_option_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" << 'EOF'
-data Comp f g a { run: f (g a) }
-def need(x: () ->[Send] Int): Int = x()
-def v: Comp Option Cell (() -> Int) = Comp { run: Some(cell (() -> 2)) }
-def main(): Void = match (v.run) { Some(s) -> { let c = cell 1; s <- (() -> @c); let _ = need(@s); () }, None -> () }
-EOF
-assert_check_err_jobs "r8_p1_1_comp_opt_cell_bad" "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_comp_opt_cell_bad" "$TMP_DIR/r8_p1_1_comp_opt_cell_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_comp_opt_cell_bad_j1, r8_p1_1_comp_opt_cell_bad_j4)
 
-cat > "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" << 'EOF'
-data Store a b { item: Cell a, value: b }
-data H f a { x: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H (Store Int) (() -> Int) = H { x: Store { item: cell 1, value: () -> 2 } }
-def main(): Void = { let _ = need(v.x.value); () }
-EOF
-assert_check_ok_jobs "r8_p1_1_partial_store_ro_ok" "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_1_partial_store_ro_ok" "$TMP_DIR/r8_p1_1_partial_store_ro_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_partial_store_ro_ok_j1, r8_p1_1_partial_store_ro_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" << 'EOF'
-data Store2 a b { value: a, item: Cell b }
-data H f a { x: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: H (Store2 Int) (() -> Int) = H { x: Store2 { value: 1, item: cell (() -> 2) } }
-def main(): Void = { let c = cell 1; v.x.item <- (() -> @c); let _ = need(@(v.x.item)); () }
-EOF
-assert_check_err_jobs "r8_p1_1_partial_store2_mut_bad" "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_partial_store2_mut_bad" "$TMP_DIR/r8_p1_1_partial_store2_mut_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_partial_store2_mut_bad_j1, r8_p1_1_partial_store2_mut_bad_j4)
 
-cat > "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" << 'EOF'
-data Box f { slot: f (() -> Int) }
-def need(x: () ->[Send] Int): Int = x()
-def v: Box Cell = Box { slot: cell (() -> 2) }
-def main(): Void = { let c = cell 1; v.slot <- (() -> @c); let _ = need(@(v.slot)); () }
-EOF
-assert_check_err_jobs "r8_p1_1_mode_box_hkt_cell_bad" "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_1_mode_box_hkt_cell_bad" "$TMP_DIR/r8_p1_1_mode_box_hkt_cell_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_mode_box_hkt_cell_bad_j1, r8_p1_1_mode_box_hkt_cell_bad_j4)
 
-cat > "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" << 'EOF'
-data Box f { slot: f (() -> Int) }
-def need(x: () ->[Send] Int): Int = x()
-def v: Box Option = Box { slot: Some(() -> 2) }
-def main(): Void = match (v.slot) { Some(g) -> { let _ = need(g); () }, None -> () }
-EOF
-assert_check_ok_jobs "r8_p1_1_mode_box_hkt_opt_ok" "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_1_mode_box_hkt_opt_ok" "$TMP_DIR/r8_p1_1_mode_box_hkt_opt_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_mode_box_hkt_opt_ok_j1, r8_p1_1_mode_box_hkt_opt_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" << 'EOF'
-data Box { x: H Cell (() ->[Send] Int), other: () -> Int }
-data H f a { item: f a }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { x: H { item: cell (() -> 2) }, other: () -> @c };
-    let _ = (v.other)();
-    ()
-}
-EOF
-assert_check_ok_jobs "r8_p1_1_fwd_hkt_box_ok" "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_1_fwd_hkt_box_ok" "$TMP_DIR/r8_p1_1_fwd_hkt_box_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_fwd_hkt_box_ok_j1, r8_p1_1_fwd_hkt_box_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" << 'EOF'
-data Box { x: H Cell (() ->[Send] Int), other: () -> Int }
-data H f a { item: f a }
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { x: H { item: cell (() -> 2) }, other: () -> @c };
-    v.x.item <- (() -> @c);
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_1_fwd_hkt_box_write_bad" "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r8_p1_1_fwd_hkt_box_write_bad" "$TMP_DIR/r8_p1_1_fwd_hkt_box_write_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_1_fwd_hkt_box_write_bad_j1, r8_p1_1_fwd_hkt_box_write_bad_j4)
 
 run_sdri_parity_case "r8_p1_1_imported_hkt" \
     'pub data H f a { item: f a }' \
@@ -3083,94 +1325,22 @@ run_sdri_parity_case "r8_p1_1_imported_hkt" \
     "Opaque closure"
 
 # 16.2 P1-2: Transparent alias erasing a type parameter must not seal read-only field on forward ref
-cat > "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" << 'EOF'
-type Erase a = Int
-data Box { x: Store (() -> Int) }
-data Store a { unused: Cell (Erase a), value: a }
-def v: Box = Box { x: Store { unused: cell 1, value: () -> 2 } }
-def need(f: () ->[Send] Int): Int = f()
-def main(): Void = { let _ = need(v.x.value); () }
-EOF
-assert_check_ok_jobs "r8_p1_2_erase_fwd_ok" "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_2_erase_fwd_ok" "$TMP_DIR/r8_p1_2_erase_fwd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_fwd_ok_j1, r8_p1_2_erase_fwd_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" << 'EOF'
-type Erase a = Int
-data Box { x: Store (() -> Int) }
-data Store a { unused: Cell (Erase a), value: a, tag: () -> Int }
-def v: Box = Box { x: Store { unused: cell 1, value: () -> 2, tag: () -> 3 } }
-def need(f: () ->[Send] Int): Int = f()
-def main(): Void = { let _ = need(v.x.value); () }
-EOF
-assert_check_ok_jobs "r8_p1_2_erase_mode_fwd_ok" "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_2_erase_mode_fwd_ok" "$TMP_DIR/r8_p1_2_erase_mode_fwd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_mode_fwd_ok_j1, r8_p1_2_erase_mode_fwd_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" << 'EOF'
-type Erase a = Int
-data Box { x: Store (() -> Int) }
-data Store a { unused: Cell (Erase a), value: a }
-def need(f: () ->[Send] Int): Int = f()
-def main(): Void = {
-    let c = cell 1;
-    let v: Box = Box { x: Store { unused: cell 1, value: () -> @c } };
-    let _ = need(v.x.value);
-    ()
-}
-EOF
-assert_check_err_jobs "r8_p1_2_erase_bad_capture" "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" "Cell Int" 1
-assert_check_err_jobs "r8_p1_2_erase_bad_capture" "$TMP_DIR/r8_p1_2_erase_bad_capture.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_2_erase_bad_capture_j1, r8_p1_2_erase_bad_capture_j4)
 
 # 16.3 P1-3: Finite nesting of the same identity alias must not be misclassified as recursive
-cat > "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" << 'EOF'
-type Id a = a
-type Store a = Id (Id (Cell a))
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-def c: Cell Int = cell 1
-def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r8_p1_3_nested_id_ok" "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_3_nested_id_ok" "$TMP_DIR/r8_p1_3_nested_id_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_nested_id_ok_j1, r8_p1_3_nested_id_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" << 'EOF'
-type Id a = a
-type Store a = Id (Id (Cell a))
-data Box { slot: Store (() ->[Send] Int), other: () -> Int }
-def c: Cell Int = cell 1
-def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
-def main(): Void = { v.slot <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 4
-assert_build_err_jobs "r8_p1_3_nested_id_write_bad" "$TMP_DIR/r8_p1_3_nested_id_write_bad.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_nested_id_write_bad_j1, r8_p1_3_nested_id_write_bad_j4, r8_p1_3_nested_id_write_bad_j1_2)
 
-cat > "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" << 'EOF'
-type Apply f a = f a
-data Box { slot: Apply Cell (() ->[Send] Int), other: () -> Int }
-def c: Cell Int = cell 1
-def v: Box = Box { slot: cell (() -> 2), other: () -> @c }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r8_p1_3_apply_cell_ok" "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_3_apply_cell_ok" "$TMP_DIR/r8_p1_3_apply_cell_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_apply_cell_ok_j1, r8_p1_3_apply_cell_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" << 'EOF'
-type Dup a = (Cell a, a)
-def need(f: () ->[Send] Int): Int = f()
-def v: Dup (() -> Int) = (cell (() -> 1), () -> 2)
-def main(): Void = match v { (_, ro) -> { let _ = need(ro); () } }
-EOF
-assert_check_ok_jobs "r8_p1_3_dup_mixed_ok" "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" 1
-assert_check_ok_jobs "r8_p1_3_dup_mixed_ok" "$TMP_DIR/r8_p1_3_dup_mixed_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_dup_mixed_ok_j1, r8_p1_3_dup_mixed_ok_j4)
 
-cat > "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" << 'EOF'
-type Dup a = (Cell a, a)
-def need(f: () ->[Send] Int): Int = f()
-def v: Dup (() -> Int) = (cell (() -> 1), () -> 2)
-def main(): Void = match v { (mc, _) -> { let k = cell 1; mc <- (() -> @k); let _ = need(@mc); () } }
-EOF
-assert_check_err_jobs "r8_p1_3_dup_mixed_bad" "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r8_p1_3_dup_mixed_bad" "$TMP_DIR/r8_p1_3_dup_mixed_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r8_p1_3_dup_mixed_bad_j1, r8_p1_3_dup_mixed_bad_j4)
 
 # 16.4 P1-4: 22-layer shared ADT diamond DAG must check in linear time (no 2^n blowup) + Tarjan SCC soundness
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -3248,49 +1418,11 @@ if _lt_want_part 3; then
 # ============================================================================
 
 # 17.1 HKT partial-application cache key must never collide (wide arity & >64 nesting)
-cat > "$TMP_DIR/r9_deep8before0.sdr" << 'EOF'
-data H f a { item: f a }
-data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
-def need(x: () ->[Send] Int): Int = x()
-def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
-def v: H (Store Cell Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: cell (() -> 2) } }
-def main(): Void = {
-    let c = cell 1;
-    v.item.val <- (() -> @c);
-    let _ = need(@(v.item.val));
-    ()
-}
-EOF
-assert_check_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 1
-assert_check_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 4
-assert_build_err_jobs "r9_deep8before0" "$TMP_DIR/r9_deep8before0.sdr" "Opaque closure" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before0_j1, r9_deep8before0_j4, r9_deep8before0_j1_2)
 
-cat > "$TMP_DIR/r9_deep8before1.sdr" << 'EOF'
-data H f a { item: f a }
-data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
-def need(x: () ->[Send] Int): Int = x()
-def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
-def v: H (Store Cell Int Int Int Int Int Int Int Int) (() ->[Send] Int) = H { item: Store { val: cell (() -> 2) } }
-def main(): Void = {
-    let c = cell 1;
-    v.item.val <- (() -> @c);
-    let _ = need(@(v.item.val));
-    ()
-}
-EOF
-assert_check_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 1
-assert_check_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 4
-assert_build_err_jobs "r9_deep8before1" "$TMP_DIR/r9_deep8before1.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before1_j1, r9_deep8before1_j4, r9_deep8before1_j1_2)
 
-cat > "$TMP_DIR/r9_deep8before_ro_ok.sdr" << 'EOF'
-data H f a { item: f a }
-data Store f p0 p1 p2 p3 p4 p5 p6 p7 a { val: f a }
-def need(x: () ->[Send] Int): Int = x()
-def ro: H (Store Option Int Int Int Int Int Int Int Int) (() -> Int) = H { item: Store { val: Some(() -> 1) } }
-def main(): Void = match (ro.item.val) { Some(g) -> { let _ = need(g); () }, None -> () }
-EOF
-assert_check_ok_jobs "r9_deep8before_ro_ok" "$TMP_DIR/r9_deep8before_ro_ok.sdr" 1
-assert_check_ok_jobs "r9_deep8before_ro_ok" "$TMP_DIR/r9_deep8before_ro_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_deep8before_ro_ok_j1, r9_deep8before_ro_ok_j4)
 
 python3 - "$TMP_DIR/r9_deep68_trunc.sdr" << 'PYEOF'
 import sys
@@ -3319,83 +1451,24 @@ assert_check_err_jobs "r9_deep68_trunc" "$TMP_DIR/r9_deep68_trunc.sdr" "Opaque c
 assert_check_err_jobs "r9_deep68_trunc" "$TMP_DIR/r9_deep68_trunc.sdr" "Opaque closure" 4
 
 # 17.2 No double-substitution variable capture when alias head resolves from env
-cat > "$TMP_DIR/r9_shadow0.sdr" << 'EOF'
-type Apply f g a = f a
-data H g { item: Apply g Option Int, other: g Int }
-def v: H Cell = H { item: Some(1), other: cell 2 }
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r9_shadow0" "$TMP_DIR/r9_shadow0.sdr" "Cell" 1
-assert_check_err_jobs "r9_shadow0" "$TMP_DIR/r9_shadow0.sdr" "Cell" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow0_j1, r9_shadow0_j4)
 
-cat > "$TMP_DIR/r9_shadow1.sdr" << 'EOF'
-type Apply f g a = f a
-data H g { item: Apply g Option Int, other: g Int }
-def v: H Cell = H { item: cell 1, other: cell 2 }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r9_shadow1" "$TMP_DIR/r9_shadow1.sdr" 1
-assert_check_ok_jobs "r9_shadow1" "$TMP_DIR/r9_shadow1.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow1_j1, r9_shadow1_j4)
 
-cat > "$TMP_DIR/r9_capture0.sdr" << 'EOF'
-type Apply f a = f a
-data H a { item: Apply a Int }
-def v: H Option = H { item: Some(3) }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r9_capture0" "$TMP_DIR/r9_capture0.sdr" 1
-assert_check_ok_jobs "r9_capture0" "$TMP_DIR/r9_capture0.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_capture0_j1, r9_capture0_j4)
 
-cat > "$TMP_DIR/r9_shadow_mut_bad.sdr" << 'EOF'
-type Apply f g a = f a
-data H g { item: Apply g Option (() -> Int), other: g Int }
-def need(x: () ->[Send] Int): Int = x()
-def v: H Cell = H { item: cell (() -> 1), other: cell 2 }
-def main(): Void = { let c = cell 1; v.item <- (() -> @c); let _ = need(@(v.item)); () }
-EOF
-assert_check_err_jobs "r9_shadow_mut_bad" "$TMP_DIR/r9_shadow_mut_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r9_shadow_mut_bad" "$TMP_DIR/r9_shadow_mut_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_shadow_mut_bad_j1, r9_shadow_mut_bad_j4)
 
 # 17.3 Erased transparent alias arguments must still validate arrow caps, freestanding types, and Simd
-cat > "$TMP_DIR/r9_erase0.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (() ->[Missing] Int) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r9_erase0" "$TMP_DIR/r9_erase0.sdr" "Unknown auto concept" 1
-assert_check_err_jobs "r9_erase0" "$TMP_DIR/r9_erase0.sdr" "Unknown auto concept" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase0_j1, r9_erase0_j4)
 
-cat > "$TMP_DIR/r9_erase1.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (() ->[Eq] Int) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r9_erase1" "$TMP_DIR/r9_erase1.sdr" "is not an auto concept" 1
-assert_check_err_jobs "r9_erase1" "$TMP_DIR/r9_erase1.sdr" "is not an auto concept" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase1_j1, r9_erase1_j4)
 
-cat > "$TMP_DIR/r9_erase3.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (UInt16) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r9_erase3" "$TMP_DIR/r9_erase3.sdr" "only available in" 1
-assert_check_err_jobs "r9_erase3" "$TMP_DIR/r9_erase3.sdr" "only available in" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase3_j1, r9_erase3_j4)
 
-cat > "$TMP_DIR/r9_erase4.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (Simd Int Int) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r9_erase4" "$TMP_DIR/r9_erase4.sdr" "Invalid SIMD" 1
-assert_check_err_jobs "r9_erase4" "$TMP_DIR/r9_erase4.sdr" "Invalid SIMD" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase4_j1, r9_erase4_j4)
 
-cat > "$TMP_DIR/r9_erase6.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (() ->[Send] Int) = 1
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r9_erase6" "$TMP_DIR/r9_erase6.sdr" 1
-assert_check_ok_jobs "r9_erase6" "$TMP_DIR/r9_erase6.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_erase6_j1, r9_erase6_j4)
 
 # 17.4 Large mutually-recursive binary-branching SCCs must check in O(V+E) linear time + mixed SCC soundness
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -3436,19 +1509,7 @@ for label, n, mode in (("cyc22_plain", 22, "plain"), ("cyc64_plain", 64, "plain"
 PYEOF
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r9_mixed_3scc_bad.sdr" << 'EOF'
-data C a { a1: Option (A a) }
-data B a { c1: Option (C a) }
-data A a { b1: Option (B a), slot: Cell a }
-def need(x: () ->[Send] Int): Int = x()
-def vc: C (() -> Int) = C { a1: Some(A { b1: None, slot: cell (() -> 1) }) }
-def main(): Void = match (vc.a1) {
-    Some(a) -> { let k = cell 1; a.slot <- (() -> @k); let _ = need(@(a.slot)); () },
-    None -> (),
-}
-EOF
-assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r9_mixed_3scc_bad_j1, r9_mixed_3scc_bad_j4)
 
 # ============================================================================
 # 18. Astra R10 regression suite (P1-1..P1-3: exact lossless HKT keys &
@@ -3458,43 +1519,9 @@ assert_check_err_jobs "r9_mixed_3scc_bad" "$TMP_DIR/r9_mixed_3scc_bad.sdr" "Opaq
 # ============================================================================
 
 # 18.1 P1-1: Deep phantom & 70-layer HKT recursive loops + shared-DAG linear timing
-cat > "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" << 'EOF'
-type D0 a = Option a
-type D1 a = D0 (D0 a)
-type D2 a = D1 (D1 a)
-type D3 a = D2 (D2 a)
-type D4 a = D3 (D3 a)
-type D5 a = D4 (D4 a)
-type D6 a = D5 (D5 a)
-data Phantom p a { val: a }
-data Loop f a { more: Option (Loop f a), value: f a }
-def need(x: () ->[Send] Int): Int = x()
-def v: Loop (Phantom (D6 (Int))) (() -> Int) = Loop { more: None, value: Phantom { val: () -> 2 } }
-def main(): Void = { let _ = need(v.value.val); () }
-EOF
-assert_check_ok_jobs "r10_p1_1_loop_d6_ok" "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" 1
-assert_check_ok_jobs "r10_p1_1_loop_d6_ok" "$TMP_DIR/r10_p1_1_loop_d6_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_1_loop_d6_ok_j1, r10_p1_1_loop_d6_ok_j4)
 
-cat > "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" << 'EOF'
-type D0 a = Option a
-type D1 a = D0 (D0 a)
-type D2 a = D1 (D1 a)
-type D3 a = D2 (D2 a)
-type D4 a = D3 (D3 a)
-type D5 a = D4 (D4 a)
-type D6 a = D5 (D5 a)
-data Phantom p a { val: a }
-data Loop f a { more: Option (Loop f a), value: f a }
-def need(x: () ->[Send] Int): Int = x()
-def main(): Void = {
-    let c = cell 1;
-    let v: Loop (Phantom (D6 (Int))) (() -> Int) = Loop { more: None, value: Phantom { val: () -> @c } };
-    let _ = need(v.value.val);
-    ()
-}
-EOF
-assert_check_err_jobs "r10_p1_1_loop_d6_bad" "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" "Cell Int" 1
-assert_check_err_jobs "r10_p1_1_loop_d6_bad" "$TMP_DIR/r10_p1_1_loop_d6_bad.sdr" "Cell Int" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_1_loop_d6_bad_j1, r10_p1_1_loop_d6_bad_j4)
 
 python3 - "$TMP_DIR" << 'PYEOF'
 import os, sys
@@ -3571,27 +1598,11 @@ PYEOF
 PASS=$((PASS + 1))
 
 # 18.2 P1-2: Partial Simd & CArray applications through higher-order transparent aliases
-cat > "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" << 'EOF'
-type App f a = f a
-def id(x: App (Simd L4) Float32): App (Simd L4) Float32 = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r10_p1_2_app_simd_ok" "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" 1
-assert_check_ok_jobs "r10_p1_2_app_simd_ok" "$TMP_DIR/r10_p1_2_app_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_app_simd_ok_j1, r10_p1_2_app_simd_ok_j4)
 
-cat > "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" << 'EOF'
-type App f a = f a
-def id(x: App (Simd Int) Int): App (Simd Int) Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r10_p1_2_app_simd_bad" "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" "Invalid SIMD" 1
-assert_check_err_jobs "r10_p1_2_app_simd_bad" "$TMP_DIR/r10_p1_2_app_simd_bad.sdr" "Invalid SIMD" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_app_simd_bad_j1, r10_p1_2_app_simd_bad_j4)
 
-cat > "$TMP_DIR/r10_p1_2_unsat_simd_bad.sdr" << 'EOF'
-def id(x: Simd L4): Int = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r10_p1_2_unsat_simd_bad" "$TMP_DIR/r10_p1_2_unsat_simd_bad.sdr" "expects 2 type arguments" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_2_unsat_simd_bad_j1)
 
 cat > "$TMP_DIR/r10_p1_2_app_carray.sdr" << 'EOF'
 type App f a = f a
@@ -3609,21 +1620,9 @@ for jobs in 1 4; do
 done
 
 # 18.3 P1-3: Applied UInt16/CArray head erased by transparent alias must still check --freestanding
-cat > "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (UInt16 Int) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r10_p1_3_erase_uint16_app" "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" "only available in" 1
-assert_check_err_jobs "r10_p1_3_erase_uint16_app" "$TMP_DIR/r10_p1_3_erase_uint16_app.sdr" "only available in" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_3_erase_uint16_app_j1, r10_p1_3_erase_uint16_app_j4)
 
-cat > "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" << 'EOF'
-type Erase a = Int
-def v: Erase (CArray N4) = 1
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 1
-assert_check_err_jobs "r10_p1_3_erase_carray_partial" "$TMP_DIR/r10_p1_3_erase_carray_partial.sdr" "only available in" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r10_p1_3_erase_carray_partial_j1, r10_p1_3_erase_carray_partial_j4)
 
 # ============================================================================
 # 19. Astra R11 regression suite (P1-1..P1-2: spelling- & order-independent
@@ -3673,74 +1672,22 @@ done
 assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sdr" "Opaque closure" 1
 assert_check_err_jobs "r11_p1_1_tx8_cell_bad" "$TMP_DIR/r11_p1_1_tx8_cell_bad.sdr" "Opaque closure" 4
 
-cat > "$TMP_DIR/r11_p1_1_perm9_ok.sdr" << 'EOF'
-data R p0 p1 p2 p3 p4 p5 p6 p7 p8 { next: Option (R p1 p2 p3 p4 p5 p6 p7 p8 p0), value: p0 }
-def need(g: () ->[Send] Int): Int = g()
-def v: R (() -> Int) Int Int Int Int Int Int Int Int = R { next: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_ok_jobs "r11_p1_1_perm9_ok" "$TMP_DIR/r11_p1_1_perm9_ok.sdr" 1
-assert_check_ok_jobs "r11_p1_1_perm9_ok" "$TMP_DIR/r11_p1_1_perm9_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_1_perm9_ok_j1, r11_p1_1_perm9_ok_j4)
 
-cat > "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" << 'EOF'
-data R p0 p1 p2 p3 p4 p5 p6 p7 p8 { next: Option (R p1 p2 p3 p4 p5 p6 p7 p8 p0), slot: Option (Cell p8), value: p0 }
-def need(g: () ->[Send] Int): Int = g()
-def v: R (() -> Int) Int Int Int Int Int Int Int Int = R { next: None, slot: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_err_jobs "r11_p1_1_perm9_cell_bad" "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" "Opaque closure" 1
-assert_check_err_jobs "r11_p1_1_perm9_cell_bad" "$TMP_DIR/r11_p1_1_perm9_cell_bad.sdr" "Opaque closure" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_1_perm9_cell_bad_j1, r11_p1_1_perm9_cell_bad_j4)
 
 # 19.2 P1-2: Unsaturated Simd/CArray rejected in erased kind-* positions while HKT App/H remain accepted
-cat > "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" << 'EOF'
-type Erase a = Int
-def id(x: Erase (() -> Simd L4)): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r11_p1_2_erase_arr_simd" "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" "expects 2 type arguments" 1
-assert_check_err_jobs "r11_p1_2_erase_arr_simd" "$TMP_DIR/r11_p1_2_erase_arr_simd.sdr" "expects 2 type arguments" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_arr_simd_j1, r11_p1_2_erase_arr_simd_j4)
 
-cat > "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" << 'EOF'
-type Erase a = Int
-def id(x: Erase (Simd L4, Int)): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r11_p1_2_erase_tuple_simd" "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" "expects 2 type arguments" 1
-assert_check_err_jobs "r11_p1_2_erase_tuple_simd" "$TMP_DIR/r11_p1_2_erase_tuple_simd.sdr" "expects 2 type arguments" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_tuple_simd_j1, r11_p1_2_erase_tuple_simd_j4)
 
-cat > "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" << 'EOF'
-type Erase a = Int
-def id(x: Erase (Option (Simd L4))): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r11_p1_2_erase_opt_simd" "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" "expects 2 type arguments" 1
-assert_check_err_jobs "r11_p1_2_erase_opt_simd" "$TMP_DIR/r11_p1_2_erase_opt_simd.sdr" "expects 2 type arguments" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_opt_simd_j1, r11_p1_2_erase_opt_simd_j4)
 
-cat > "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" << 'EOF'
-type Wrap f a = f a
-type Erase a = Int
-def id(x: Erase (Wrap Option (Simd L4))): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r11_p1_2_erase_wrap_opt_simd" "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" "expects 2 type arguments" 1
-assert_check_err_jobs "r11_p1_2_erase_wrap_opt_simd" "$TMP_DIR/r11_p1_2_erase_wrap_opt_simd.sdr" "expects 2 type arguments" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_wrap_opt_simd_j1, r11_p1_2_erase_wrap_opt_simd_j4)
 
-cat > "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" << 'EOF'
-type Id a = a
-type App f a = f a
-def id(x: App (Id (Simd L4)) Float32): App (Id (Simd L4)) Float32 = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r11_p1_2_app_id_simd_ok" "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" 1
-assert_check_ok_jobs "r11_p1_2_app_id_simd_ok" "$TMP_DIR/r11_p1_2_app_id_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_app_id_simd_ok_j1, r11_p1_2_app_id_simd_ok_j4)
 
-cat > "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" << 'EOF'
-type Erase a = Int
-def id(x: Erase (() -> Simd L4 Float32)): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r11_p1_2_erase_sat_simd_ok" "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" 1
-assert_check_ok_jobs "r11_p1_2_erase_sat_simd_ok" "$TMP_DIR/r11_p1_2_erase_sat_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r11_p1_2_erase_sat_simd_ok_j1, r11_p1_2_erase_sat_simd_ok_j4)
 
 cat > "$TMP_DIR/r11_p1_2_fs_erase_arr_carray.sdr" << 'EOF'
 type Erase a = Int
@@ -3852,25 +1799,9 @@ EOF
     assert_check_err_jobs "r12_p1_2_${lbl}_simd" "$TMP_DIR/r12_p1_2_${lbl}_simd.sdr" "expects 2 type arguments" 4
 done
 
-cat > "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" << 'EOF'
-type App f a = f a
-type Keep f b = f
-type K a = Keep Option (() -> a)
-def id(x: App (K (Simd L4 Float32)) Int): Option Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r12_p1_2_sat_simd_ok" "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" 1
-assert_check_ok_jobs "r12_p1_2_sat_simd_ok" "$TMP_DIR/r12_p1_2_sat_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_2_sat_simd_ok_j1, r12_p1_2_sat_simd_ok_j4)
 
-cat > "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" << 'EOF'
-type App f a = f a
-type Keep f b = f
-type K4 a = Keep Option (App a Float32)
-def id(x: App (K4 (Simd L4)) Int): Option Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r12_p1_2_k4_app_sat_ok" "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" 1
-assert_check_ok_jobs "r12_p1_2_k4_app_sat_ok" "$TMP_DIR/r12_p1_2_k4_app_sat_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_2_k4_app_sat_ok_j1, r12_p1_2_k4_app_sat_ok_j4)
 
 cat > "$TMP_DIR/r12_p1_2_fs_k_carray_bad.sdr" << 'EOF'
 type App f a = f a
@@ -3903,25 +1834,9 @@ for jobs in 1 4; do
 done
 
 # 20.3 P1-3: Extracting `Erase (H (Simd L4))` / `Erase (H (CArray N4))` into a top-level alias
-cat > "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" << 'EOF'
-data H f { item: f Float32 }
-type Erase a = Int
-type K = Erase (H (Simd L4))
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r12_p1_3_alias_h_simd_ok" "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" 1
-assert_check_ok_jobs "r12_p1_3_alias_h_simd_ok" "$TMP_DIR/r12_p1_3_alias_h_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_3_alias_h_simd_ok_j1, r12_p1_3_alias_h_simd_ok_j4)
 
-cat > "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" << 'EOF'
-type Erase a = Int
-type K = Erase (H (Simd L4))
-data H f { item: f Float32 }
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r12_p1_3_alias_k_before_h_ok" "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" 1
-assert_check_ok_jobs "r12_p1_3_alias_k_before_h_ok" "$TMP_DIR/r12_p1_3_alias_k_before_h_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r12_p1_3_alias_k_before_h_ok_j1, r12_p1_3_alias_k_before_h_ok_j4)
 
 cat > "$TMP_DIR/r12_p1_3_fs_alias_h_carray_ok.sdr" << 'EOF'
 data H f { item: f Int }
@@ -3995,104 +1910,17 @@ assert_check_ok_jobs "r13_p1_1_s8_ok" "$TMP_DIR/r13_p1_1_s8_ok.sdr" 4
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r13_p1_1_s8_ok$EXE_EXT" "$TMP_DIR/r13_p1_1_s8_ok.sdr"
 assert_eq "r13_p1_1_s8_ok_native" "2" "$("$TMP_DIR/r13_p1_1_s8_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" << 'EOF'
-data F0 a { item: a }
-data F1 a { item: a }
-data F2 a { item: a }
-data F3 a { item: a }
-data F4 a { item: a }
-data F5 a { item: a }
-data F6 a { item: a }
-data R f0 f1 f2 f3 f4 f5 f6 f7 a {
-    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
-    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
-    x0: Option (f0 a),
-    value: a
-}
-def need(g: () ->[Send] Int): Int = g()
-def v: R F0 F1 F2 F3 F4 F5 F6 Cell (() -> Int) = R { r: None, s: None, x0: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_err_jobs "r13_p1_1_s8_cell_f7_rot_bad" "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" "Send" 1
-assert_check_err_jobs "r13_p1_1_s8_cell_f7_rot_bad" "$TMP_DIR/r13_p1_1_s8_cell_f7_rot_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_cell_f7_rot_bad_j1, r13_p1_1_s8_cell_f7_rot_bad_j4)
 
 # Stage-2 forced S_8 (40,320 > 4096 cap) and custom auto-concept S_8 must never SIGSEGV
-cat > "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" << 'EOF'
-data F0 a { item: a }
-data F1 a { item: a }
-data F2 a { item: a }
-data F3 a { item: a }
-data F4 a { item: a }
-data F5 a { item: a }
-data F6 a { item: a }
-data F7 a { item: a }
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data R f0 f1 f2 f3 f4 f5 f6 f7 a {
-    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
-    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
-    x0: Option (f0 a),
-    d1: Option (M K1 Cell a),
-    d2: Option (M K2 Option a),
-    value: a
-}
-def need(g: () ->[Send] Int): Int = g()
-def v: R F0 F1 F2 F3 F4 F5 F6 F7 (() -> Int) = R { r: None, s: None, x0: None, d1: None, d2: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_err_jobs "r13_p1_1_s8_stage2_cap" "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" "Send" 1
-assert_check_err_jobs "r13_p1_1_s8_stage2_cap" "$TMP_DIR/r13_p1_1_s8_stage2_cap.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_stage2_cap_j1, r13_p1_1_s8_stage2_cap_j4)
 
-cat > "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" << 'EOF'
-auto concept MyAuto a {}
-data F0 a { item: a }
-data F1 a { item: a }
-data F2 a { item: a }
-data F3 a { item: a }
-data F4 a { item: a }
-data F5 a { item: a }
-data F6 a { item: a }
-data F7 a { item: a }
-instance MyAuto (F0 a) {}
-data R f0 f1 f2 f3 f4 f5 f6 f7 a {
-    r: Option (R f1 f2 f3 f4 f5 f6 f7 f0 a),
-    s: Option (R f1 f0 f2 f3 f4 f5 f6 f7 a),
-    x0: Option (f0 a), x1: Option (f1 a), x2: Option (f2 a), x3: Option (f3 a),
-    x4: Option (f4 a), x5: Option (f5 a), x6: Option (f6 a), x7: Option (f7 a),
-    value: a
-}
-def need(g: () ->[Send] Int): Int = g()
-def v: R F0 F1 F2 F3 F4 F5 F6 F7 (() -> Int) = R { r: None, s: None, x0: None, x1: None, x2: None, x3: None, x4: None, x5: None, x6: None, x7: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_ok_jobs "r13_p1_1_s8_autopos_ok" "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" 1
-assert_check_ok_jobs "r13_p1_1_s8_autopos_ok" "$TMP_DIR/r13_p1_1_s8_autopos_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_s8_autopos_ok_j1, r13_p1_1_s8_autopos_ok_j4)
 
 # Stage-2 exact context-sensitive precision & exponential AST doubling node-budget guard
-cat > "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" << 'EOF'
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data Dual a { d1: Option (M K1 Cell a), d2: Option (M K2 Option a), value: a }
-def need(g: () ->[Send] Int): Int = g()
-def v: Dual (() -> Int) = Dual { d1: None, d2: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_ok_jobs "r13_p1_1_stage2_dual_ok" "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" 1
-assert_check_ok_jobs "r13_p1_1_stage2_dual_ok" "$TMP_DIR/r13_p1_1_stage2_dual_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_stage2_dual_ok_j1, r13_p1_1_stage2_dual_ok_j4)
 
-cat > "$TMP_DIR/r13_p1_1_boom_nodecap.sdr" << 'EOF'
-data Pair f g a { x: f a, y: g a }
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data Boom f a { more: Option (Boom (Pair f f) a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a), value: a }
-def need(g: () ->[Send] Int): Int = g()
-def v: Boom Option (() -> Int) = Boom { more: None, d1: None, d2: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_err_jobs "r13_p1_1_boom_nodecap" "$TMP_DIR/r13_p1_1_boom_nodecap.sdr" "Send" 1
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_1_boom_nodecap_j1)
 
 # 21.2 P1-2: Nested HKT Pack (X^n Stop) Option + w before/after/absent + Cell counterexamples
 python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
@@ -4160,59 +1988,16 @@ for name, code, expect_ok in cases:
 PYEOF
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" << 'EOF'
-data T h a { more: Option (h a), value: a }
-data Pack f g a { item: f g a, aux: Option (g Int) }
-data Y g a { item: g a }
-data X f g a { item: T (Pack f (Y (Y g))) a }
-data Stop g a { item: g a }
-def need(g: () ->[Send] Int): Int = g()
-def v: T (Pack (X (X (X (X (X (X (X (X Stop)))))))) Cell) (() -> Int) = T { more: None, value: () -> 2 }
-def main(): Void = { let _ = need(v.value); () }
-EOF
-assert_check_err_jobs "r13_p1_2_pack_deep_cell_bad" "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r13_p1_2_pack_deep_cell_bad" "$TMP_DIR/r13_p1_2_pack_deep_cell_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_2_pack_deep_cell_bad_j1, r13_p1_2_pack_deep_cell_bad_j4)
 
 # 21.3 P1-3: First-order ADT param in `data H f a { x: f a, y: () -> a }` must reject unsaturated Simd/CArray
-cat > "$TMP_DIR/r13_p1_3_simd_bad.sdr" << 'EOF'
-data H f a { x: f a, y: () -> a }
-type Erase a = Int
-type K = Erase (H Option (Simd L4))
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r13_p1_3_simd_bad" "$TMP_DIR/r13_p1_3_simd_bad.sdr" "Simd" 1
-assert_check_err_jobs "r13_p1_3_simd_bad" "$TMP_DIR/r13_p1_3_simd_bad.sdr" "Simd" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_bad_j1, r13_p1_3_simd_bad_j4)
 
-cat > "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" << 'EOF'
-type Erase a = Int
-type K = Erase (H Option (Simd L4))
-data H f a { y: () -> a, x: f a }
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r13_p1_3_simd_swap_bad" "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" "Simd" 1
-assert_check_err_jobs "r13_p1_3_simd_swap_bad" "$TMP_DIR/r13_p1_3_simd_swap_bad.sdr" "Simd" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_swap_bad_j1, r13_p1_3_simd_swap_bad_j4)
 
-cat > "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" << 'EOF'
-data H f a { x: f a, y: () -> a }
-type Erase a = Int
-def id(x: Erase (H Option (Simd L4))): Int = x
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r13_p1_3_simd_inline_bad" "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" "Simd" 1
-assert_check_err_jobs "r13_p1_3_simd_inline_bad" "$TMP_DIR/r13_p1_3_simd_inline_bad.sdr" "Simd" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_inline_bad_j1, r13_p1_3_simd_inline_bad_j4)
 
-cat > "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" << 'EOF'
-data H f a { x: f a, y: () -> a }
-type Erase a = Int
-type K1 = Erase (H Option (Simd L4 Float32))
-type K2 = Erase (H (Simd L4) Float32)
-def id(x: K1, y: K2): Int = x + y
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r13_p1_3_simd_hfa_ok" "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" 1
-assert_check_ok_jobs "r13_p1_3_simd_hfa_ok" "$TMP_DIR/r13_p1_3_simd_hfa_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r13_p1_3_simd_hfa_ok_j1, r13_p1_3_simd_hfa_ok_j4)
 
 cat > "$TMP_DIR/r13_p1_3_carray_bad.sdr" << 'EOF'
 data H f a { x: f a, y: () -> a }
@@ -4256,69 +2041,16 @@ done
 # =============================================================================
 
 # 22.1 P1-1: Curried partial application `App (P a)` with `h Cell` must reject `Send`
-cat > "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" << 'EOF'
-data P a g { x: g a }
-data App h { x: h Cell }
-data Root a { x: App (P a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { x: App { x: P { x: cell (() -> 3) } } }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
-EOF
-assert_check_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 4
-assert_build_err_jobs "r14_p1_1_app_pa_cell_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_bad.sdr" "Send" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_app_pa_cell_bad_j1, r14_p1_1_app_pa_cell_bad_j4, r14_p1_1_app_pa_cell_bad_j1_2)
 
-cat > "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" << 'EOF'
-data Root a { x: App (P a) }
-data App h { x: h Cell }
-data P a g { x: g a }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { x: App { x: P { x: cell (() -> 3) } } }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
-EOF
-assert_check_err_jobs "r14_p1_1_app_pa_cell_rev_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" "Send" 1
-assert_check_err_jobs "r14_p1_1_app_pa_cell_rev_bad" "$TMP_DIR/r14_p1_1_app_pa_cell_rev_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_app_pa_cell_rev_bad_j1, r14_p1_1_app_pa_cell_rev_bad_j4)
 
 # Direct root partial app WITHOUT Root wrapper & multi-stage currying (App1->App2->P, Wrap2 (P a))
-cat > "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" << 'EOF'
-data P a g { x: g a }
-data App h { x: h Cell }
-def need(g: () ->[Send] Int): Int = g()
-def v: App (P (() -> Int)) = App { x: P { x: cell (() -> 3) } }
-def main(): Void = { let c = cell 42; v.x.x <- (() -> @c); let _ = need(@v.x.x); () }
-EOF
-assert_check_err_jobs "r14_p1_1_direct_app_p_cell_bad" "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r14_p1_1_direct_app_p_cell_bad" "$TMP_DIR/r14_p1_1_direct_app_p_cell_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_direct_app_p_cell_bad_j1, r14_p1_1_direct_app_p_cell_bad_j4)
 
-cat > "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" << 'EOF'
-data P a f g { x: f (g a) }
-data App2 h { x: h Cell }
-data App1 h { x: App2 (h Option) }
-data Root a { x: App1 (P a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { x: App1 { x: App2 { x: P { x: Some(cell (() -> 3)) } } } }
-def main(): Void = {
-    let c = cell 42;
-    match v.x.x.x.x {
-        Some(slot) -> { slot <- (() -> @c); let _ = need(@slot); () },
-        None -> (),
-    }
-}
-EOF
-assert_check_err_jobs "r14_p1_1_multistage_curried_bad" "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" "Send" 1
-assert_check_err_jobs "r14_p1_1_multistage_curried_bad" "$TMP_DIR/r14_p1_1_multistage_curried_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_multistage_curried_bad_j1, r14_p1_1_multistage_curried_bad_j4)
 
-cat > "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" << 'EOF'
-data P a g { x: g a }
-data Wrap2 h g { x: h g, aux: Option (g Int) }
-data App h { x: h Cell }
-data Root a { x: App (Wrap2 (P a)) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { x: App { x: Wrap2 { x: P { x: cell (() -> 3) }, aux: None } } }
-def main(): Void = { let c = cell 42; v.x.x.x.x <- (() -> @c); let _ = need(@v.x.x.x.x); () }
-EOF
-assert_check_err_jobs "r14_p1_1_wrap2_pa_cell_bad" "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r14_p1_1_wrap2_pa_cell_bad" "$TMP_DIR/r14_p1_1_wrap2_pa_cell_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_wrap2_pa_cell_bad_j1, r14_p1_1_wrap2_pa_cell_bad_j4)
 
 # Positive controls: `h Option` (plain, Stage-2 Dual decoy, direct root, & Wrap2)
 cat > "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr" << 'EOF'
@@ -4341,18 +2073,7 @@ assert_check_ok_jobs "r14_p1_1_app_pa_option_ok" "$TMP_DIR/r14_p1_1_app_pa_optio
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r14_p1_1_app_pa_option_ok$EXE_EXT" "$TMP_DIR/r14_p1_1_app_pa_option_ok.sdr"
 assert_eq "r14_p1_1_app_pa_option_ok_native" "3" "$("$TMP_DIR/r14_p1_1_app_pa_option_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" << 'EOF'
-data P a g { x: g a }
-data App h { x: h Option }
-def need(g: () ->[Send] Int): Int = g()
-def v: App (P (() -> Int)) = App { x: P { x: Some(() -> 3) } }
-def main(): Void = match v.x.x {
-    Some(f) -> { let _ = need(f); () },
-    None -> (),
-}
-EOF
-assert_check_ok_jobs "r14_p1_1_direct_app_p_option_ok" "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" 1
-assert_check_ok_jobs "r14_p1_1_direct_app_p_option_ok" "$TMP_DIR/r14_p1_1_direct_app_p_option_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_1_direct_app_p_option_ok_j1, r14_p1_1_direct_app_p_option_ok_j4)
 
 # 22.2 P1-2: `compoundSubtermMatchesAutoPos` pre-filter must retain unifiable HKT var heads (`f (() -> String)`)
 cat > "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr" << 'EOF'
@@ -4375,67 +2096,14 @@ assert_check_ok_jobs "r14_p1_2_lift_box_pod_ok" "$TMP_DIR/r14_p1_2_lift_box_pod_
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r14_p1_2_lift_box_pod_ok$EXE_EXT" "$TMP_DIR/r14_p1_2_lift_box_pod_ok.sdr"
 assert_eq "r14_p1_2_lift_box_pod_ok_native" "1" "$("$TMP_DIR/r14_p1_2_lift_box_pod_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-data Box a { value: a }
-data Wrapper f a { w: f a }
-concept Lift f { def lift(dummy: f Int, x: a): f a }
-def (Pod a) => need(x: a): Int = 1
-def (Lift f) => make(dummy: f Int, v: String): () -> Int = {
-    let b: Wrapper f (() -> String) = Wrapper { w: lift(dummy, () -> v) };
-    () -> { let _ = b; 1 }
-}
-instance Pod (Box (() -> String))
-instance Lift Box { def lift(dummy, x) = Box { value: x } }
-auto concept Other a {}
-instance Other (List a)
-def main(): Void = { let _ = need(make(Box { value: 2 }, "s")); () }
-EOF
-assert_check_ok_jobs "r14_p1_2_lift_box_spec_ok" "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" 1
-assert_check_ok_jobs "r14_p1_2_lift_box_spec_ok" "$TMP_DIR/r14_p1_2_lift_box_spec_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_2_lift_box_spec_ok_j1, r14_p1_2_lift_box_spec_ok_j4)
 
-cat > "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-data Box a { value: a }
-concept Lift f { def lift(dummy: f Int, x: a): f a }
-instance Lift Box { def lift(dummy, x) = Box { value: x } }
-auto concept Other a {}
-instance Other (() -> Bool)
-def (Pod a) => need(x: a): Int = 1
-def (Lift f) => make(dummy: f Int, v: String): () -> Int = {
-    let b = lift(dummy, () -> v);
-    () -> { let _ = b; 1 }
-}
-def main(): Void = { let _ = need(make(Box { value: 2 }, "s")); () }
-EOF
-assert_check_err_jobs "r14_p1_2_lift_no_box_pod_bad" "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" "Pod" 1
-assert_check_err_jobs "r14_p1_2_lift_no_box_pod_bad" "$TMP_DIR/r14_p1_2_lift_no_box_pod_bad.sdr" "Pod" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_2_lift_no_box_pod_bad_j1, r14_p1_2_lift_no_box_pod_bad_j4)
 
 # 22.3 P1-3: Shared ADT field kind constraints (`f a` + `f Option`) solved before alias validation
-cat > "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" << 'EOF'
-data F g { y: g Float32 }
-data H f a { x: f a, y: f Option }
-type Erase a = Int
-type K = Erase (H F (Simd L4))
-type W = H F Option
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r14_p1_3_k_before_w_simd_ok" "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" 1
-assert_check_ok_jobs "r14_p1_3_k_before_w_simd_ok" "$TMP_DIR/r14_p1_3_k_before_w_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_3_k_before_w_simd_ok_j1, r14_p1_3_k_before_w_simd_ok_j4)
 
-cat > "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" << 'EOF'
-type Erase a = Int
-type K = Erase (H F (Simd L4))
-data H f a { x: f a, y: f Option }
-data F g { y: g Float32 }
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r14_p1_3_k_first_no_w_simd_ok" "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" 1
-assert_check_ok_jobs "r14_p1_3_k_first_no_w_simd_ok" "$TMP_DIR/r14_p1_3_k_first_no_w_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r14_p1_3_k_first_no_w_simd_ok_j1, r14_p1_3_k_first_no_w_simd_ok_j4)
 
 cat > "$TMP_DIR/r14_p1_3_carray_ok.sdr" << 'EOF'
 type Erase a = Int
@@ -4460,16 +2128,7 @@ done
 # =============================================================================
 
 # 23.1 P1-1: ModeAdt partial application (`App P`, `Root { x: App P }`, Dual `P a g { x: g a, extra: () -> Int }`)
-cat > "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" << 'EOF'
-data P g { x: g (() -> Int) }
-data App h { x: h Cell }
-def need(g: () ->[Send] Int): Int = g()
-def v: App P = App { x: P { x: cell (() -> 3) } }
-def main(): Void = { let c = cell 42; v.x.x <- (() -> @c); let _ = need(@v.x.x); () }
-EOF
-assert_check_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 4
-assert_build_err_jobs "r15_p1_1_app_p_mode_cell_bad" "$TMP_DIR/r15_p1_1_app_p_mode_cell_bad.sdr" "Send" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_app_p_mode_cell_bad_j1, r15_p1_1_app_p_mode_cell_bad_j4, r15_p1_1_app_p_mode_cell_bad_j1_2)
 
 cat > "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -4484,120 +2143,25 @@ assert_check_ok_jobs "r15_p1_1_app_p_mode_opt_ok" "$TMP_DIR/r15_p1_1_app_p_mode_
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok$EXE_EXT" "$TMP_DIR/r15_p1_1_app_p_mode_opt_ok.sdr"
 assert_eq "r15_p1_1_app_p_mode_opt_ok_native" "3" "$("$TMP_DIR/r15_p1_1_app_p_mode_opt_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" << 'EOF'
-data P g { x: g (() -> Int) }
-data App h { x: h Cell }
-data Root { x: App P }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
-EOF
-assert_check_err_jobs "r15_p1_1_root0_app_p_mode_bad" "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_1_root0_app_p_mode_bad" "$TMP_DIR/r15_p1_1_root0_app_p_mode_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_root0_app_p_mode_bad_j1, r15_p1_1_root0_app_p_mode_bad_j4)
 
-cat > "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" << 'EOF'
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data P a g { x: g a, extra: () -> Int }
-data App h { x: h Cell }
-data Root a { x: App (P a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { d1: None, d2: None, x: App { x: P { extra: () -> 4, x: cell (() -> 3) } } }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
-EOF
-assert_check_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 4
-assert_build_err_jobs "r15_p1_1_dual_mode_pa_cell_bad" "$TMP_DIR/r15_p1_1_dual_mode_pa_cell_bad.sdr" "Send" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_dual_mode_pa_cell_bad_j1, r15_p1_1_dual_mode_pa_cell_bad_j4, r15_p1_1_dual_mode_pa_cell_bad_j1_2)
 
-cat > "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" << 'EOF'
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data P a g { x: g a, extra: () -> Int }
-data App h { x: h Option }
-data Root a { x: App (P a), d1: Option (M K1 Cell a), d2: Option (M K2 Option a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { d1: None, d2: None, x: App { x: P { extra: () -> 4, x: Some(() -> 3) } } }
-def main(): Void = match v.x.x.x { Some(f) -> { let _ = need(f); () }, None -> () }
-EOF
-assert_check_ok_jobs "r15_p1_1_dual_mode_pa_opt_ok" "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_1_dual_mode_pa_opt_ok" "$TMP_DIR/r15_p1_1_dual_mode_pa_opt_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_1_dual_mode_pa_opt_ok_j1, r15_p1_1_dual_mode_pa_opt_ok_j4)
 
 # 23.2 P1-2: Tuple & Arrow BFS state keys preserve `$target` positions regardless of field order
-cat > "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" << 'EOF'
-data P a b g { x: g a, y: b }
-data App h { x: h Cell }
-data Root a { r: Option (App (P (Int, Int) a)), s: App (P (a, Int) a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
-def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
-EOF
-assert_check_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 4
-assert_build_err_jobs "r15_p1_2_tuple_rs_bad" "$TMP_DIR/r15_p1_2_tuple_rs_bad.sdr" "Send" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_rs_bad_j1, r15_p1_2_tuple_rs_bad_j4, r15_p1_2_tuple_rs_bad_j1_2)
 
-cat > "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" << 'EOF'
-data P a b g { x: g a, y: b }
-data App h { x: h Cell }
-data Root a { s: App (P (a, Int) a), r: Option (App (P (Int, Int) a)) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
-def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
-EOF
-assert_check_err_jobs "r15_p1_2_tuple_sr_bad" "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_2_tuple_sr_bad" "$TMP_DIR/r15_p1_2_tuple_sr_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_sr_bad_j1, r15_p1_2_tuple_sr_bad_j4)
 
-cat > "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" << 'EOF'
-data K1 g a { item: a, dummy: Option (g Int) }
-data K2 g a { item: g a }
-data M k g a { item: k g a, aux: Option (g Int) }
-data P a b g { x: g a, y: b }
-data App h { x: h Cell }
-data Root a { d1: Option (M K1 Cell a), d2: Option (M K2 Option a), r: Option (App (P (Int, Int) a)), s: App (P (a, Int) a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { d1: None, d2: None, r: None, s: App { x: P { x: cell (() -> 3, 1), y: () -> 2 } } }
-def main(): Void = { let c = cell 42; v.s.x.x <- (() -> @c, 2); let (f, i) = @v.s.x.x; let _ = need(f); () }
-EOF
-assert_check_err_jobs "r15_p1_2_tuple_dual_bad" "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_2_tuple_dual_bad" "$TMP_DIR/r15_p1_2_tuple_dual_bad.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_tuple_dual_bad_j1, r15_p1_2_tuple_dual_bad_j4)
 
-cat > "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" << 'EOF'
-data P a b g { x: g a, y: b }
-data App h { x: h Cell }
-data Root a { r: Option (App (P (() -> Int) a)), s: App (P (() -> a) a) }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root (() -> Int) = Root { r: None, s: App { x: P { x: cell (() -> (() -> 3)), y: () -> 2 } } }
-def main(): Void = { let c = cell 42; v.s.x.x <- (() -> (() -> @c)); let g = @v.s.x.x; let _ = need(g()); () }
-EOF
-assert_check_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 1
-assert_check_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 4
-assert_build_err_jobs "r15_p1_2_arrow_rs_bad" "$TMP_DIR/r15_p1_2_arrow_rs_bad.sdr" "Send" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_2_arrow_rs_bad_j1, r15_p1_2_arrow_rs_bad_j4, r15_p1_2_arrow_rs_bad_j1_2)
 
 # 23.3 P1-3: Explicit arrow capability annotations in Pass 1 preSeedRawAdtKinds
-cat > "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" << 'EOF'
-auto concept Pod a {}
-type K1 = H1 Option
-type K2 = H2 Option
-type K3 = H3 Option
-data H1 f { x: () ->[Send] f Int }
-data H2 f { x: () ->[Send, Pod] f Int }
-data H3 f { x: (f Int) ->[Send] Int }
-def id(a: K1, b: K2, c: K3): (K1, K2, K3) = (a, b, c)
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r15_p1_3_arrow_send_opt_ok" "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_3_arrow_send_opt_ok" "$TMP_DIR/r15_p1_3_arrow_send_opt_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_3_arrow_send_opt_ok_j1, r15_p1_3_arrow_send_opt_ok_j4)
 
-cat > "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" << 'EOF'
-data H f { x: () ->[Send] f Float32 }
-type Erase a = Int
-type K = Erase (H (Simd L4))
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r15_p1_3_arrow_send_simd_ok" "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_3_arrow_send_simd_ok" "$TMP_DIR/r15_p1_3_arrow_send_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_3_arrow_send_simd_ok_j1, r15_p1_3_arrow_send_simd_ok_j4)
 
 cat > "$TMP_DIR/r15_p1_3_arrow_send_carray_ok.sdr" << 'EOF'
 data H f { x: () ->[Send] f Int }
@@ -4615,40 +2179,11 @@ for jobs in 1 4; do
 done
 
 # 23.4 P1-4: Module-wide cross-ADT kind solving in Pass 2 before defaulting (any decl order)
-cat > "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" << 'EOF'
-data Outer f { inner: Inner f }
-data Inner f { x: () ->[Send] f Int }
-type K = Outer Option
-def id1(x: K): K = x
-def id2(x: Outer Option): Outer Option = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r15_p1_4_outer_before_inner_ok" "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_4_outer_before_inner_ok" "$TMP_DIR/r15_p1_4_outer_before_inner_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_outer_before_inner_ok_j1, r15_p1_4_outer_before_inner_ok_j4)
 
-cat > "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" << 'EOF'
-data Outer a { mid: Mid a }
-data Mid a { inner: Inner a }
-data Inner a { x: a Float32 }
-type Erase a = Int
-type K = Erase (Outer (Simd L4))
-def id(x: K): Int = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r15_p1_4_3level_simd_ok" "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_4_3level_simd_ok" "$TMP_DIR/r15_p1_4_3level_simd_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_3level_simd_ok_j1, r15_p1_4_3level_simd_ok_j4)
 
-cat > "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" << 'EOF'
-data Outer { x: Erase (Mid F (Simd L4)) }
-data Mid f a { y: Inner f a }
-data Inner f a { x: f a, y: f Option }
-data F g { y: g Float32 }
-type Erase a = Int
-def id(x: Outer): Outer = x
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r15_p1_4_adt_field_forward_erase_ok" "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" 1
-assert_check_ok_jobs "r15_p1_4_adt_field_forward_erase_ok" "$TMP_DIR/r15_p1_4_adt_field_forward_erase_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r15_p1_4_adt_field_forward_erase_ok_j1, r15_p1_4_adt_field_forward_erase_ok_j4)
 
 cat > "$TMP_DIR/r15_p1_4_3level_carray_ok.sdr" << 'EOF'
 data Outer a { mid: Mid a }
@@ -4674,38 +2209,11 @@ done
 # =============================================================================
 
 # 24.1 P1-1: Explicit Send pure closure init, independent read-only field, valid & invalid writes
-cat > "$TMP_DIR/r16_p1_1_send_init_ok.sdr" << 'EOF'
-data P g { x: g (() ->[Send] Int) }
-data App h { x: h Cell }
-data Root { x: App P }
-def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
-def main(): Void = { v.x.x.x <- (() -> 9); () }
-EOF
-assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr" 1
-assert_check_ok_jobs "r16_p1_1_send_init_ok" "$TMP_DIR/r16_p1_1_send_init_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_init_ok_j1, r16_p1_1_send_init_ok_j4)
 
-cat > "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" << 'EOF'
-auto concept Pod a {}
-data Root { x: Wrap P }
-data Wrap h { w: App h }
-data App h { x: h Cell }
-data P g { x: g (() ->[Send, Pod] Int) }
-def v: Root = Root { x: Wrap { w: App { x: P { x: cell (() -> 3) } } } }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r16_p1_1_send_wrap_rev_ok" "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" 1
-assert_check_ok_jobs "r16_p1_1_send_wrap_rev_ok" "$TMP_DIR/r16_p1_1_send_wrap_rev_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_wrap_rev_ok_j1, r16_p1_1_send_wrap_rev_ok_j4)
 
-cat > "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" << 'EOF'
-data P g { x: g (() ->[Send] Int) }
-data App h { x: h Cell }
-data Root { x: App P }
-def v: Root = Root { x: App { x: P { x: cell (() -> 3) } } }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); () }
-EOF
-assert_check_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 1
-assert_check_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 4
-assert_build_err_jobs "r16_p1_1_send_bad_write_err" "$TMP_DIR/r16_p1_1_send_bad_write_err.sdr" "Cell Int" 1
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_send_bad_write_err_j1, r16_p1_1_send_bad_write_err_j4, r16_p1_1_send_bad_write_err_j1_2)
 
 cat > "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -4722,16 +2230,7 @@ assert_check_ok_jobs "r16_p1_1_other_ro_ok" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr" 
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r16_p1_1_other_ro_ok$EXE_EXT" "$TMP_DIR/r16_p1_1_other_ro_ok.sdr"
 assert_eq "r16_p1_1_other_ro_ok_native" "7" "$("$TMP_DIR/r16_p1_1_other_ro_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" << 'EOF'
-data P g { x: g (() -> Int) }
-data App h { x: h Cell }
-data Root { x: App P, other: () -> Int }
-def need(g: () ->[Send] Int): Int = g()
-def v: Root = Root { x: App { x: P { x: cell (() -> 3) } }, other: () -> 2 }
-def main(): Void = { let c = cell 42; v.x.x.x <- (() -> @c); let _ = need(@v.x.x.x); () }
-EOF
-assert_check_err_jobs "r16_p1_1_other_bad_read_err" "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" "Send" 1
-assert_check_err_jobs "r16_p1_1_other_bad_read_err" "$TMP_DIR/r16_p1_1_other_bad_read_err.sdr" "Send" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_1_other_bad_read_err_j1, r16_p1_1_other_bad_read_err_j4)
 
 # 24.2 P1-2: Normal-mode user CArray/UInt16 shadowing (both orders) & freestanding isolation
 cat > "$TMP_DIR/r16_p1_2_user_carray_ok.sdr" << 'EOF'
@@ -4753,31 +2252,11 @@ EOF
 assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 1
 assert_check_ok_jobs "r16_p1_2_user_carray_rev_ok" "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 4
 
-cat > "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" << 'EOF'
-data CArray n a { WrapCA(Cell Int, a) }
-data Box { x: CArray Int String }
-def main(): Void = ()
-EOF
-assert_check_ok_jobs "r16_p1_2_user_carray2_ok" "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" 1
-assert_check_ok_jobs "r16_p1_2_user_carray2_ok" "$TMP_DIR/r16_p1_2_user_carray2_ok.sdr" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_user_carray2_ok_j1, r16_p1_2_user_carray2_ok_j4)
 
-cat > "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" << 'EOF'
-data UInt16 { item: Int }
-type Erase a = Int
-data Box { x: Erase (CArray N4 Int) }
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r16_p1_2_uint16_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" "freestanding" 1
-assert_check_err_jobs "r16_p1_2_uint16_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_erase_carray_bad.sdr" "freestanding" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_uint16_erase_carray_bad_j1, r16_p1_2_uint16_erase_carray_bad_j4)
 
-cat > "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" << 'EOF'
-type Erase a = Int
-data Box { x: Erase (CArray N4 Int) }
-data UInt16 { item: Int }
-def main(): Void = ()
-EOF
-assert_check_err_jobs "r16_p1_2_uint16_after_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" "freestanding" 1
-assert_check_err_jobs "r16_p1_2_uint16_after_erase_carray_bad" "$TMP_DIR/r16_p1_2_uint16_after_erase_carray_bad.sdr" "freestanding" 4
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r16_p1_2_uint16_after_erase_carray_bad_j1, r16_p1_2_uint16_after_erase_carray_bad_j4)
 
 for jobs in 1 4; do
     OUT=$(SIDRA_JOBS="$jobs" "$SIDRA_BIN" check --no-project --no-cache --freestanding "$TMP_DIR/r16_p1_2_user_carray_rev_ok.sdr" 2>&1 || true)
@@ -4863,29 +2342,10 @@ def main(): Void = {
 EOF
 assert_check_err "s2_pollevents_send_bad" "$TMP_DIR/s2_pollevents_send_bad.sdr" "No instance of 'Send' for non-thread-safe type 'sys.poll.PollEvents'"
 
-cat > "$TMP_DIR/s2_mmap_noscoped_bad.sdr" << 'EOF'
-use sys.fs.withMmap
-def main(): Void = {
-    let _ = withMmap("x", m -> m);
-    ()
-}
-EOF
-assert_check_err "s2_mmap_noscoped_bad" "$TMP_DIR/s2_mmap_noscoped_bad.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_mmap_noscoped_bad)
 
 # 2. `instance !Send (Vec a)` does NOT weaken `local` escape checks on `Vec`
-cat > "$TMP_DIR/s2_vec_scoped_bad.sdr" << 'EOF'
-use std.vec.{Vec, vecNew, vecPush}
-use sys.ffi.withStack
-def main(): Void = {
-    let _ = withStack(16, sp -> {
-        let v: Vec Ptr = vecNew();
-        vecPush(v, sp);
-        0
-    });
-    ()
-}
-EOF
-assert_check_err "s2_vec_scoped_bad" "$TMP_DIR/s2_vec_scoped_bad.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_vec_scoped_bad)
 
 # 3. `sidra doc` surfaces explicit negative instances on opaque stdlib modules
 for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" "std.map:instance !Send Interner" "std.bytes:instance !Send Bytes" "std.sha256:instance !Send Sha256" "sys.poll:instance !Send PollEvents"; do
@@ -4900,14 +2360,7 @@ for pair in "std.vec:instance !Send (Vec a)" "std.map:instance !Send (Map k v)" 
 done
 
 # 4. `actorSpawn` (and underlying `__concActorSpawn`) rejects `local` state
-cat > "$TMP_DIR/s2_actor_scoped_bad.sdr" << 'EOF'
-use std.conc.actorSpawn
-def main(): Void = {
-    let _ = actorSpawn(() -> local stackBytes(8));
-    ()
-}
-EOF
-assert_check_err "s2_actor_scoped_bad" "$TMP_DIR/s2_actor_scoped_bad.sdr" "local"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (s2_actor_scoped_bad)
 
 # 5. Mono polymorphic seeding handles user `auto concept` + `instance !MyAuto Int` cleanly
 cat > "$TMP_DIR/s2_mono_seed_auto.sdr" << 'EOF'

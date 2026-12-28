@@ -14,27 +14,28 @@ use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin
 use std.list.{listLen, listRev, listAppend}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, trimTrailingSlashStyle}
+use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.{argCount, argAt, getEnv}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, removeDirAll}
 use sys.io.{eprintLn}
-use sys.proc.{command, cmdCwd, run, runTimeout, ExitStatus, Exited, Signaled, exit}
+use sys.proc.{command, cmdCwd, cmdEnv, run, runTimeout, ExitStatus, Exited, Signaled, exit}
 use sys.time.{nowMs, monotonicMs, monotonicNanos}
 use std.codec.{Value}
 use compiletest.kernel.{
-    TestMode, ModeRun, ModeCheck, ModeCheckFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
+    TestMode, ModeRun, ModeCheck, ModeCheckFail, ModeBuildFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
     ParsePhase, DpHeader,
-    DirectiveKind, DkMode, DkFlags, DkExpectStdout, DkExpectStdoutFile,
-    DkExpectStderr, DkExpectIr, DkForbidIr, DkExpectVerifyFail,
+    DirectiveKind, DkMode, DkFlags, DkEnv, DkExpectStdout, DkExpectStdoutFile,
+    DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkExpectStderrLine, DkForbidStderr,
+    DkExpectIr, DkForbidIr, DkExpectVerifyFail,
     DirectiveFlags, emptyDirectiveFlags,
-    DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeDisallowedFlag, DeInvalidStdoutFilePath,
+    DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeMalformedEnv, DeDisallowedFlag, DeInvalidStdoutFilePath,
     ExecOutcome, ExExited, ExSignaled, ExTimedOut, ExSpawnErr,
     ObStatus, ObProved, ObProvedBounded, ObFailed, ObUnknown,
     VerifyMode, VmNormal, VmProtocol, VmEquiv,
     VerifyRequest,
     VerifyTally, emptyVerifyTally, stepVerifyTally,
-    FailReason, FrNone, FrSpawnErr, FrTimeout, FrStdoutMismatch, FrStderrMissing,
+    FailReason, FrNone, FrSpawnErr, FrTimeout, FrStdoutMismatch, FrStderrMissing, FrStderrForbidden,
     FrIrMissing, FrIrForbidden, FrCheckInvalidJson, FrCheckFileMismatch,
     FrCheckOkMismatch, FrCheckMissingErrors, FrVerifySchemaErr, FrVerifyOkFalse,
     FrVerifyOkUnexpected, FrVerifySpecMissing, FrUnexpectedSuccess,
@@ -43,7 +44,13 @@ use compiletest.kernel.{
     FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
     classifyFlagPathKind, directiveErrLabel,
     stepDirectiveLine, applyDirective, finishDirectiveParse,
-    stepPathDepth, stripTrailingLf, buildVerifyRequest, parseVerifyRespMode,
+    stepPathDepth, stripTrailingLf, unquoteLiteralToken,
+    isAsciiDigitByte, isAsciiWsByte,
+    isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
+    findFirstEq, splitEnvAtFirstEq,
+    advanceLineSeqCursor, shouldSkipTestMode,
+    stepAndRequired, stepOrGroupMatch, stepForbidCheck, combineStderrRules,
+    buildVerifyRequest, parseVerifyRespMode,
     parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
     isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
     evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel
@@ -71,10 +78,15 @@ data TestSpec {
     tsRelPath: String,
     tsMode: TestMode,
     tsFlags: List String,
+    tsEnv: List (String, String),
     tsVerifyReq: VerifyRequest,
     tsHasStdout: Bool,
     tsExpectStdout: String,
     tsExpectStderr: List String,
+    tsExpectStderrAny: List (List String),
+    tsExpectStderrAnyCi: List (List String),
+    tsExpectStderrLine: List (List String),
+    tsForbidStderr: List String,
     tsExpectIr: List String,
     tsForbidIr: List String,
     tsExpectVerifyFail: List VerifyFailSpec,
@@ -100,6 +112,7 @@ data CliConfig {
     ccListOnly: Bool,
     ccVerbose: Bool,
     ccKeepTmp: Bool,
+    ccSkipVerify: Bool,
     ccShowHelp: Bool,
 }
 
@@ -107,38 +120,126 @@ data CliConfig {
 // Unified OS Path & CWD Resolution
 // ============================================================================
 
-/// Obtain the process's real OS working directory via `/bin/pwd -P`,
-/// never trusting the inherited `PWD` environment variable.
+/// Obtain the process's real OS working directory via `/bin/pwd -P` (POSIX) or
+/// `cmd.exe /c cd` (Windows), never trusting the inherited `PWD` env var.
 /// Uses verified `stripTrailingLf` so trailing spaces and CR bytes are preserved.
-def resolveStartCwd(): Result String String = {
-    match run(command("/bin/pwd", ["-P"])) {
-        Ok(out) -> match out.status {
-            Exited(0) -> {
-                let p = stripTrailingLf(out.stdout);
-                if (isAbsPath(p) && isDir(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
-                else Err(f"failed to resolve real working directory from /bin/pwd -P: '{p}'")
+def resolveStartCwd(): Result String String =
+    if (isWinHost()) {
+        match run(command("cmd.exe", ["/c", "cd"])) {
+            Ok(out) -> match out.status {
+                Exited(0) -> {
+                    let p = stripTrailingLf(out.stdout);
+                    let n = strLen(p);
+                    let clean = if (n > 0 && strByteAt(p, n - 1) == 13) strSlice(p, 0, n - 1) else p;
+                    if (isAbsPath(clean) && isDir(clean)) Ok(trimTrailingSlashStyle(true, clean))
+                    else Err(f"failed to resolve real working directory from cmd.exe: '{clean}'")
+                },
+                _ -> Err("failed to resolve real working directory via cmd.exe"),
             },
-            _ -> Err("failed to resolve real working directory via /bin/pwd -P"),
-        },
-        Err(e) -> Err(f"failed to execute /bin/pwd -P: {e}"),
+            Err(e) -> Err(f"failed to execute cmd.exe: {e}"),
+        }
+    } else {
+        match run(command("/bin/pwd", ["-P"])) {
+            Ok(out) -> match out.status {
+                Exited(0) -> {
+                    let p = stripTrailingLf(out.stdout);
+                    if (isAbsPath(p) && isDir(p)) Ok(trimTrailingSlashStyle(false, p))
+                    else Err(f"failed to resolve real working directory from /bin/pwd -P: '{p}'")
+                },
+                _ -> Err("failed to resolve real working directory via /bin/pwd -P"),
+            },
+            Err(e) -> Err(f"failed to execute /bin/pwd -P: {e}"),
+        }
     }
+
+def normalizeSepForCmp(p: String): String =
+    if (isWinHost()) {
+        let n = strLen(p);
+        let buf = bytesNew();
+        let i = cell 0;
+        while (@i < n) {
+            let b = strByteAt(p, @i);
+            if (b == 92) bytesPushByte(buf, 47)
+            else bytesPushByte(buf, b);
+            i <- @i + 1
+        };
+        trimTrailingSlashStyle(true, bytesToString(buf))
+    } else {
+        trimTrailingSlashStyle(false, p)
+    }
+
+/// Lexically normalize an absolute Windows path (drive-letter or UNC `//server/share`)
+/// using `/` separators. Does not invoke `cmd.exe /c for %I in (...)` because
+/// arguments containing spaces are quoted by the process spawner; on Windows this
+/// performs lexical normalization and does not resolve symlinks or junctions.
+def normalizeWindowsAbsPath(rawAbs: String): String = {
+    let slashNorm = normalizeSepForCmp(rawAbs);
+    let isUnc = !hasDrivePrefix(true, slashNorm) && strStartsWith(slashNorm, "//");
+    let prefix =
+        if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 0, 2)
+        else if (isUnc) "/"
+        else "";
+    let rest =
+        if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 2, strLen(slashNorm))
+        else if (isUnc) strSlice(slashNorm, 2, strLen(slashNorm))
+        else slashNorm;
+    let segs = splitPathSegments(rest);
+    let stackRev: Cell (List String) = cell Nil;
+    let cur = cell segs;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(seg, tail) -> {
+                if (seg == "" || seg == ".") {
+                    ()
+                } else if (seg == "..") {
+                    match @stackRev {
+                        Nil -> (),
+                        Cons(_, popped) -> stackRev <- popped,
+                    }
+                } else {
+                    stackRev <- Cons(seg, @stackRev)
+                };
+                cur <- tail
+            },
+        }
+    };
+    let parts = listRev(@stackRev);
+    let joined = match parts {
+        Nil -> "/",
+        _ -> "/" + strJoin(parts, "/"),
+    };
+    trimTrailingSlashStyle(true, prefix + joined)
 }
 
-/// Resolve an existing file or directory path to its canonical symlink-free
-/// absolute path via `realpath`.
-def canonicalizePath(rawPath: String): Result String String = {
-    match run(command("realpath", [rawPath])) {
-        Ok(out) -> match out.status {
-            Exited(0) -> {
-                let p = stripTrailingLf(out.stdout);
-                if (isAbsPath(p)) Ok(trimTrailingSlashStyle(isWinHost(), p))
-                else Err(f"realpath returned non-absolute path for '{rawPath}': '{p}'")
+/// Resolve an existing file or directory path to an absolute path:
+///   - POSIX: symlink-free canonical path via `realpath`.
+///   - Windows: lexical absolute normalization for drive-letter/UNC paths (does not
+///     resolve symlinks or NTFS junctions).
+def canonicalizePath(rawPath: String): Result String String =
+    if (isWinHost()) {
+        if (isAbsPath(rawPath)) {
+            Ok(normalizeWindowsAbsPath(rawPath))
+        } else {
+            match resolveStartCwd() {
+                Err(e) -> Err(e),
+                Ok(cwd) -> Ok(normalizeWindowsAbsPath(pathJoin(cwd, rawPath))),
+            }
+        }
+    } else {
+        match run(command("realpath", [rawPath])) {
+            Ok(out) -> match out.status {
+                Exited(0) -> {
+                    let p = stripTrailingLf(out.stdout);
+                    if (isAbsPath(p)) Ok(trimTrailingSlashStyle(false, p))
+                    else Err(f"realpath returned non-absolute path for '{rawPath}': '{p}'")
+                },
+                _ -> Err(f"realpath failed for '{rawPath}': {strTrim(out.stderr)}"),
             },
-            _ -> Err(f"realpath failed for '{rawPath}': {strTrim(out.stderr)}"),
-        },
-        Err(e) -> Err(f"failed to execute realpath: {e}"),
+            Err(e) -> Err(f"failed to execute realpath: {e}"),
+        }
     }
-}
 
 def resolveAbsPath(baseDir: String, raw: String): String = {
     let cleaned = trimTrailingSlashStyle(isWinHost(), raw);
@@ -146,7 +247,7 @@ def resolveAbsPath(baseDir: String, raw: String): String = {
     else pathJoin(baseDir, cleaned)
 }
 
-def normalizePathForCmp(p: String): String = trimTrailingSlashStyle(isWinHost(), p)
+def normalizePathForCmp(p: String): String = normalizeSepForCmp(p)
 
 def pathContainsSlash(s: String): Bool = {
     let n = strLen(s);
@@ -227,7 +328,8 @@ def isInsideRoot(rootCanon: String, targetCanon: String): Bool = {
 }
 
 /// Validate that `@expect-stdout-file` is a relative path remaining inside the
-/// fixture root lexically (via verified `stepPathDepth`) and after symlink resolution.
+/// fixture root lexically (via verified `stepPathDepth`). On POSIX this also
+/// checks symlink targets via `realpath`; Windows performs lexical checks only.
 def resolveAndCheckFixtureFile(fixtureRootCanon: String, testAbsPath: String, relTestPath: String, rawTarget: String): Result String String = {
     let win = isWinHost();
     if (rawTarget == "" || isAbsPath(rawTarget) || hasDrivePrefix(win, rawTarget)) {
@@ -633,9 +735,14 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
             let phase: Cell ParsePhase = cell DpHeader;
             let flags: Cell DirectiveFlags = cell emptyDirectiveFlags();
             let extraFlagsRev: Cell (List String) = cell Nil;
+            let envRev: Cell (List (String, String)) = cell Nil;
             let stdoutLinesRev: Cell (List String) = cell Nil;
             let stdoutFileRaw = cell "";
             let stderrRev: Cell (List String) = cell Nil;
+            let stderrAnyRev: Cell (List (List String)) = cell Nil;
+            let stderrAnyCiRev: Cell (List (List String)) = cell Nil;
+            let stderrLineRev: Cell (List (List String)) = cell Nil;
+            let forbidStderrRev: Cell (List String) = cell Nil;
             let expectIrRev: Cell (List String) = cell Nil;
             let forbidIrRev: Cell (List String) = cell Nil;
             let verifyFailRev: Cell (List VerifyFailSpec) = cell Nil;
@@ -686,9 +793,38 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                                                     None -> extraFlagsRev <- listAppend(listRev(toks), @extraFlagsRev),
                                                 },
                                             },
+                                        DkEnv ->
+                                            match parseEnvEntry(val) {
+                                                None -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeMalformedEnv)}",
+                                                Some(kv) -> envRev <- Cons(kv, @envRev),
+                                            },
                                         DkExpectStdout -> stdoutLinesRev <- Cons(val, @stdoutLinesRev),
                                         DkExpectStdoutFile -> stdoutFileRaw <- val,
-                                        DkExpectStderr -> stderrRev <- Cons(val, @stderrRev),
+                                        DkExpectStderr -> {
+                                            let lit = unquoteLiteralToken(val);
+                                            if (lit == "") errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr"
+                                            else stderrRev <- Cons(lit, @stderrRev)
+                                        },
+                                        DkExpectStderrAny -> {
+                                            let alts = splitOrAlternatives(val);
+                                            if (listLen(alts) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-any"
+                                            else stderrAnyRev <- Cons(alts, @stderrAnyRev)
+                                        },
+                                        DkExpectStderrAnyCi -> {
+                                            let alts = splitOrAlternatives(val);
+                                            if (listLen(alts) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-any-ci"
+                                            else stderrAnyCiRev <- Cons(alts, @stderrAnyCiRev)
+                                        },
+                                        DkExpectStderrLine -> {
+                                            let segs = splitDoubleSemiSegments(val);
+                                            if (listLen(segs) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-stderr-line"
+                                            else stderrLineRev <- Cons(segs, @stderrLineRev)
+                                        },
+                                        DkForbidStderr -> {
+                                            let lit = unquoteLiteralToken(val);
+                                            if (lit == "") errMsg <- f"{relPath}:{@lineNo}: empty @forbid-stderr"
+                                            else forbidStderrRev <- Cons(lit, @forbidStderrRev)
+                                        },
                                         DkExpectIr -> expectIrRev <- Cons(val, @expectIrRev),
                                         DkForbidIr -> forbidIrRev <- Cons(val, @forbidIrRev),
                                         DkExpectVerifyFail ->
@@ -746,10 +882,15 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                                             tsRelPath: relPath,
                                             tsMode: st.dfMode,
                                             tsFlags: resolvedFlags,
+                                            tsEnv: listRev(@envRev),
                                             tsVerifyReq: vreq,
                                             tsHasStdout: hasStdout,
                                             tsExpectStdout: expectStdout,
                                             tsExpectStderr: listRev(@stderrRev),
+                                            tsExpectStderrAny: listRev(@stderrAnyRev),
+                                            tsExpectStderrAnyCi: listRev(@stderrAnyCiRev),
+                                            tsExpectStderrLine: listRev(@stderrLineRev),
+                                            tsForbidStderr: listRev(@forbidStderrRev),
                                             tsExpectIr: listRev(@expectIrRev),
                                             tsForbidIr: listRev(@forbidIrRev),
                                             tsExpectVerifyFail: listRev(@verifyFailRev),
@@ -834,8 +975,378 @@ def discoverRecursive(baseDir: String, relPrefix: String, out: Vec (String, Stri
 // Expectation Helpers & Structured JSON Validators
 // ============================================================================
 
-def execWithTimeout(program: String, args: List String, workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
-    let cmd = cmdCwd(command(program, args), workDir);
+def strToLowerAscii(s: String): String = {
+    let n = strLen(s);
+    let buf = bytesNew();
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(s, @i);
+        if (b >= 65 && b <= 90) bytesPushByte(buf, b + 32)
+        else bytesPushByte(buf, b);
+        i <- @i + 1
+    };
+    bytesToString(buf)
+}
+
+def splitOrAlternatives(raw: String): List String = {
+    let n = strLen(raw);
+    let rev: Cell (List String) = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i + 1 < n) {
+        if (strByteAt(raw, @i) == 124 && strByteAt(raw, @i + 1) == 124) {
+            let part = unquoteLiteralToken(strTrim(strSlice(raw, @start, @i)));
+            if (part != "") rev <- Cons(part, @rev);
+            start <- @i + 2;
+            i <- @i + 2
+        } else {
+            i <- @i + 1
+        }
+    };
+    let tail = unquoteLiteralToken(strTrim(strSlice(raw, @start, n)));
+    if (tail != "") rev <- Cons(tail, @rev);
+    listRev(@rev)
+}
+
+def splitDoubleSemiSegments(raw: String): List String = {
+    let n = strLen(raw);
+    let rev: Cell (List String) = cell Nil;
+    let start = cell 0;
+    let i = cell 0;
+    while (@i + 1 < n) {
+        if (strByteAt(raw, @i) == 59 && strByteAt(raw, @i + 1) == 59) {
+            let part = unquoteLiteralToken(strTrim(strSlice(raw, @start, @i)));
+            if (part != "") rev <- Cons(part, @rev);
+            start <- @i + 2;
+            i <- @i + 2
+        } else {
+            i <- @i + 1
+        }
+    };
+    let tail = unquoteLiteralToken(strTrim(strSlice(raw, @start, n)));
+    if (tail != "") rev <- Cons(tail, @rev);
+    listRev(@rev)
+}
+
+def findSubstringFrom(hay: String, needle: String, startIdx: Int): Int = {
+    let hn = strLen(hay);
+    let nn = strLen(needle);
+    if (nn == 0) {
+        if (startIdx >= 0 && startIdx <= hn) startIdx else -1
+    } else if (startIdx < 0 || startIdx + nn > hn) {
+        -1
+    } else {
+        let i = cell startIdx;
+        let found = cell -1;
+        while (@i + nn <= hn && @found < 0) {
+            let j = cell 0;
+            let matched = cell true;
+            while (@j < nn && @matched) {
+                if (strByteAt(hay, @i + @j) != strByteAt(needle, @j)) matched <- false
+                else j <- @j + 1
+            };
+            if (@matched) found <- @i
+            else i <- @i + 1
+        };
+        @found
+    }
+}
+
+def scanDigitsForward(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let p = cell start;
+    while (@p < n && isAsciiDigitByte(strByteAt(s, @p))) {
+        p <- @p + 1
+    };
+    @p
+}
+
+def scanDigitsBackward(s: String, endPos: Int, minPos: Int): Int = {
+    let p = cell endPos;
+    while (@p >= minPos && isAsciiDigitByte(strByteAt(s, @p))) {
+        p <- @p - 1
+    };
+    @p
+}
+
+/// Remove only an explicit diagnostic location field (`<targetPath>:<line>:<col>: `
+/// at the start of a header line, or ` (<targetPath>:<line>:<col>)` at the end of
+/// a `  note: ` line). Source excerpts, `near:` tokens, `hint:` text, quotes, and
+/// message bodies are always preserved verbatim without global deletion or splicing.
+def isolateDiagLineForTarget(line: String, targetPath: String): String = {
+    if (isDiagContinuationBodyLine(line) || targetPath == "") {
+        line
+    } else if (isDiagNoteLine(line)) {
+        let n = strLen(line);
+        let tlen = strLen(targetPath);
+        if (tlen > n - 15 || strByteAt(line, n - 1) != 41) {
+            line
+        } else {
+            let colColon = scanDigitsBackward(line, n - 2, 8);
+            let colDigitsOk = colColon < n - 2 && colColon >= 8 && strByteAt(line, colColon) == 58;
+            if (!colDigitsOk) {
+                line
+            } else {
+                let lineColon = scanDigitsBackward(line, colColon - 1, 8);
+                let lineDigitsOk = lineColon < colColon - 1 && lineColon >= 8 && strByteAt(line, lineColon) == 58;
+                let openIdx = lineColon - tlen - 2;
+                let (prefix, suffix) = applyDiagNoteSuffix(line, targetPath, openIdx, lineColon, colColon, lineDigitsOk);
+                if (suffix == "") prefix else prefix + suffix
+            }
+        }
+    } else {
+        let n = strLen(line);
+        let tlen = strLen(targetPath);
+        if (tlen > n - 6 || strSlice(line, 0, tlen) != targetPath || strByteAt(line, tlen) != 58) {
+            line
+        } else {
+            let d1Start = tlen + 1;
+            let d1End = scanDigitsForward(line, d1Start);
+            let d1Ok = d1End > d1Start && d1End <= n - 4 && strByteAt(line, d1End) == 58;
+            if (!d1Ok) {
+                line
+            } else {
+                let d2Start = d1End + 1;
+                let d2End = scanDigitsForward(line, d2Start);
+                let d2Ok = d2End > d2Start && d2End <= n - 2
+                    && strByteAt(line, d2End) == 58 && strByteAt(line, d2End + 1) == 32;
+                applyDiagHeaderPrefix(line, targetPath, d1End, d2End, d2Ok)
+            }
+        }
+    }
+}
+
+def isolateDiagLine(line: String, targets: List String): String = {
+    let curLine = cell line;
+    let cur = cell targets;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                curLine <- isolateDiagLineForTarget(@curLine, t);
+                cur <- rest
+            },
+        }
+    };
+    @curLine
+}
+
+def isolateDiagEntries(entries: List String, targets: List String): List String = {
+    let linesRev: Cell (List String) = cell Nil;
+    let eCur = cell entries;
+    let eDone = cell false;
+    while (!@eDone) {
+        match @eCur {
+            Nil -> eDone <- true,
+            Cons(entry, eRest) -> {
+                let lCur = cell splitLines(entry);
+                let lDone = cell false;
+                while (!@lDone) {
+                    match @lCur {
+                        Nil -> lDone <- true,
+                        Cons(ln, lRest) -> {
+                            linesRev <- Cons(isolateDiagLine(ln, targets), @linesRev);
+                            lCur <- lRest
+                        },
+                    }
+                };
+                eCur <- eRest
+            },
+        }
+    };
+    listRev(@linesRev)
+}
+
+def lineMatchesOrderedSegments(line: String, segs: List String): Bool = {
+    let lineLen = strLen(line);
+    let cursor = cell 0;
+    let ok = cell true;
+    let cur = cell segs;
+    let done = cell false;
+    while (!@done && @ok) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(seg, rest) -> {
+                let segLen = strLen(seg);
+                if (segLen > lineLen) {
+                    ok <- false
+                } else {
+                    let hit = findSubstringFrom(line, seg, @cursor);
+                    let next = advanceLineSeqCursor(lineLen, @cursor, hit, segLen);
+                    if (next < 0) ok <- false
+                    else cursor <- next
+                };
+                cur <- rest
+            },
+        }
+    };
+    @ok
+}
+
+def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Bool, String) = {
+    let lines = splitLines(hay);
+    let allOk = cell true;
+    let firstMissing = cell "";
+    let gCur = cell groups;
+    let gDone = cell false;
+    while (!@gDone) {
+        match @gCur {
+            Nil -> gDone <- true,
+            Cons(segs, gRest) -> {
+                let matched = cell false;
+                let lCur = cell lines;
+                let lDone = cell false;
+                while (!@lDone && !@matched) {
+                    match @lCur {
+                        Nil -> lDone <- true,
+                        Cons(line, lRest) -> {
+                            matched <- stepOrGroupMatch(@matched, lineMatchesOrderedSegments(line, segs));
+                            lCur <- lRest
+                        },
+                    }
+                };
+                allOk <- stepAndRequired(@allOk, @matched);
+                if (!@matched && @firstMissing == "") {
+                    firstMissing <- strJoin(segs, " ;; ")
+                };
+                gCur <- gRest
+            },
+        }
+    };
+    (@allOk, @firstMissing)
+}
+
+def parseEnvEntry(raw: String): Option (String, String) = {
+    let eqIdx = findFirstEq(raw);
+    if (eqIdx <= 0) None
+    else {
+        let lo = cell 0;
+        while (@lo < eqIdx && isAsciiWsByte(strByteAt(raw, @lo))) {
+            lo <- @lo + 1
+        };
+        let hi = cell eqIdx;
+        while (@hi > @lo && isAsciiWsByte(strByteAt(raw, @hi - 1))) {
+            hi <- @hi - 1
+        };
+        splitEnvAtFirstEq(raw, eqIdx, @lo, @hi)
+    }
+}
+
+def anySubstringPresent(hay: String, needles: List String): Bool = {
+    let matched = cell false;
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                matched <- stepOrGroupMatch(@matched, strContains(hay, needle));
+                cur <- rest
+            },
+        }
+    };
+    @matched
+}
+
+def checkAnyGroups(hay: String, groups: List (List String), caseInsensitive: Bool): (Bool, String) = {
+    let hayCmp = if (caseInsensitive) strToLowerAscii(hay) else hay;
+    let allOk = cell true;
+    let firstMissing = cell "";
+    let cur = cell groups;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(alts, rest) -> {
+                let cmpAlts =
+                    if (caseInsensitive) {
+                        let rev: Cell (List String) = cell Nil;
+                        let ac = cell alts;
+                        let ad = cell false;
+                        while (!@ad) {
+                            match @ac {
+                                Nil -> ad <- true,
+                                Cons(a, ar) -> { rev <- Cons(strToLowerAscii(a), @rev); ac <- ar },
+                            }
+                        };
+                        listRev(@rev)
+                    } else alts;
+                let groupHit = anySubstringPresent(hayCmp, cmpAlts);
+                allOk <- stepAndRequired(@allOk, groupHit);
+                if (!groupHit && @firstMissing == "") {
+                    firstMissing <- strJoin(alts, " || ")
+                };
+                cur <- rest
+            },
+        }
+    };
+    (@allOk, @firstMissing)
+}
+
+def checkAllRequiredSubstrings(hay: String, needles: List String): (Bool, String) = {
+    let allOk = cell true;
+    let first = cell "";
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                let hit = strContains(hay, needle);
+                allOk <- stepAndRequired(@allOk, hit);
+                if (!hit && @first == "") first <- needle;
+                cur <- rest
+            },
+        }
+    };
+    (@allOk, @first)
+}
+
+def checkForbiddenSubstringsClean(hay: String, needles: List String): (Bool, String) = {
+    let clean = cell true;
+    let first = cell "";
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                let hit = strContains(hay, needle);
+                clean <- stepForbidCheck(@clean, hit);
+                if (hit && @first == "") first <- needle;
+                cur <- rest
+            },
+        }
+    };
+    (@clean, @first)
+}
+
+def checkStderrConstraints(diagText: String, spec: TestSpec): (Bool, Bool, String) = {
+    let (allOk, allMsg) = checkAllRequiredSubstrings(diagText, spec.tsExpectStderr);
+    let (anyOk, anyMsg) = checkAnyGroups(diagText, spec.tsExpectStderrAny, false);
+    let (anyCiOk, anyCiMsg) = checkAnyGroups(diagText, spec.tsExpectStderrAnyCi, true);
+    let (lineOk, lineMsg) = checkAllLineSeqGroups(diagText, spec.tsExpectStderrLine);
+    let (forbidOk, forbidMsg) = checkForbiddenSubstringsClean(diagText, spec.tsForbidStderr);
+    let (stderrOk, forbidClean) = combineStderrRules(allOk, anyOk, anyCiOk, lineOk, forbidOk);
+    let detail =
+        if (!stderrOk) {
+            if (!allOk) f"missing stderr substring: {allMsg}"
+            else if (!anyOk) f"missing any-of stderr substring: {anyMsg}"
+            else if (!anyCiOk) f"missing case-insensitive any-of stderr substring: {anyCiMsg}"
+            else f"missing ordered same-line stderr segments: {lineMsg}"
+        } else if (!forbidClean) {
+            f"found forbidden stderr substring: {forbidMsg}"
+        } else "";
+    (stderrOk, forbidClean, detail)
+}
+
+def execWithTimeout(program: String, args: List String, envVars: List (String, String), workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
+    let base = cmdCwd(command(program, args), workDir);
+    let cmd = match envVars {
+        Nil -> base,
+        _ -> cmdEnv(base, envVars),
+    };
     match runTimeout(cmd, timeoutMs) {
         Err(err) -> (ExSpawnErr, "", err),
         Ok(None) -> (ExTimedOut, "", f"timed out after {timeoutMs}ms"),
@@ -948,8 +1459,10 @@ def validateRequiredIntNonNeg(root: Value, key: String): Result Int String = mat
 }
 
 /// Validate `sidra check --json` output structure.
+/// Checks target file identity on raw JSON `file`, then strips target file path
+/// occurrences from `diagText` so filename words cannot satisfy stderr assertions.
 /// Returns `(jsonValid, actualFileNorm, okFlag, hasErrors, diagText, errDetail)`.
-def validateCheckJson(stdout: String, stderr: String, expectedPath: String): (Bool, String, Bool, Bool, String, String) = {
+def validateCheckJson(stdout: String, stderr: String, expectedPath: String, relPath: String): (Bool, String, Bool, Bool, String, String) = {
     let trimmed = strTrim(stdout);
     match parseJson(trimmed) {
         Err(e) -> (false, "", false, false, stderr, f"failed to parse check JSON: {e}"),
@@ -985,11 +1498,20 @@ def validateCheckJson(stdout: String, stderr: String, expectedPath: String): (Bo
                             let actualNorm = normalizePathForCmp(fStr);
                             let expectedNorm = normalizePathForCmp(expectedPath);
                             let hasErrors = listLen(errsList) > 0;
-                            let combined = strJoin(
+                            let locTargets = [
+                                fStr,
+                                expectedPath,
+                                normalizePathForCmp(fStr),
+                                normalizePathForCmp(expectedPath),
+                                relPath,
+                                normalizePathForCmp(relPath),
+                            ];
+                            let scrubbedLines = isolateDiagEntries(
                                 listAppend([stderr], listAppend(errsList, warnsList)),
-                                "\n"
+                                locTargets
                             );
-                            (true, actualNorm, okVal, hasErrors, combined,
+                            let scrubbed = strJoin(scrubbedLines, "\n");
+                            (true, actualNorm, okVal, hasErrors, scrubbed,
                              if (actualNorm != expectedNorm) f"check JSON file '{fStr}' does not match target '{expectedPath}'" else "")
                         },
                     (None, _, _, _) -> (false, "", false, false, stderr, "check JSON missing string 'file'"),
@@ -1278,25 +1800,24 @@ def runSingleTest(
                 }
             };
             let expectedFileNorm = normalizePathForCmp(spec.tsPath);
+            let outBin = if (isWinHost()) pathJoin(tmpDir, "test_bin.exe") else pathJoin(tmpDir, "test_bin");
             let (reason, detail) = match spec.tsMode {
                 ModeRun -> {
-                    let outBin = pathJoin(tmpDir, "test_bin");
                     let buildArgs = listAppend(
                         ["build", "--no-project", "--runtime", runtime],
                         listAppend(spec.tsFlags, ["-o", outBin, spec.tsPath])
                     );
-                    let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, tmpDir, timeoutMs);
+                    let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, spec.tsEnv, tmpDir, timeoutMs);
                     let bVerdict = evalCompileStepVerdict(bExec);
                     if (bVerdict != FrNone) {
                         (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
                     } else {
-                        let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, tmpDir, timeoutMs);
+                        let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, spec.tsEnv, tmpDir, timeoutMs);
                         let normOut = stripOneTrailingNewline(rOut);
                         let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
-                        let missingErr = checkAllSubstringsPresent(rErr, spec.tsExpectStderr);
-                        let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                        let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(rErr, spec);
                         let verdict = evalModeVerdict(
-                            ModeRun, rExec, stdoutOk, stderrOk,
+                            ModeRun, rExec, stdoutOk, stderrOk, forbidClean,
                             false, "", "", false, false,
                             false, false,
                             false, false, false
@@ -1305,9 +1826,8 @@ def runSingleTest(
                             if (verdict == FrStdoutMismatch) {
                                 f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
                                     + formatSnippet("stderr", rErr)
-                            } else if (verdict == FrStderrMissing) {
-                                let m = match missingErr { Some(s) -> s, None -> "" };
-                                f"  missing stderr substring: {m}\n" + formatSnippet("stderr", rErr)
+                            } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                                f"  {stderrMsg}\n" + formatSnippet("stderr", rErr)
                             } else if (!isPassVerdict(verdict)) {
                                 formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
                             } else "";
@@ -1316,13 +1836,12 @@ def runSingleTest(
                 },
                 ModeCheck -> {
                     let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (jsonOk, actualFileNorm, checkOk, hasErrs, diagText, jErr) =
-                        validateCheckJson(out, err, spec.tsPath);
-                    let missingErr = checkAllSubstringsPresent(diagText, spec.tsExpectStderr);
-                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                        validateCheckJson(out, err, spec.tsPath, spec.tsRelPath);
+                    let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(diagText, spec);
                     let verdict = evalModeVerdict(
-                        ModeCheck, exec, false, stderrOk,
+                        ModeCheck, exec, false, stderrOk, forbidClean,
                         jsonOk, actualFileNorm, expectedFileNorm, checkOk, hasErrs,
                         false, false,
                         false, false, false
@@ -1330,9 +1849,8 @@ def runSingleTest(
                     let det =
                         if (verdict == FrCheckInvalidJson || verdict == FrCheckFileMismatch) {
                             f"  {jErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
-                        } else if (verdict == FrStderrMissing) {
-                            let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("diagnostics", diagText)
+                        } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                            f"  {stderrMsg}\n" + formatSnippet("diagnostics", diagText)
                         } else if (!isPassVerdict(verdict)) {
                             formatSnippet("diagnostics", diagText) + formatSnippet("stdout", out)
                         } else "";
@@ -1340,13 +1858,12 @@ def runSingleTest(
                 },
                 ModeCheckFail -> {
                     let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (jsonOk, actualFileNorm, checkOk, hasErrs, diagText, jErr) =
-                        validateCheckJson(out, err, spec.tsPath);
-                    let missingErr = checkAllSubstringsPresent(diagText, spec.tsExpectStderr);
-                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                        validateCheckJson(out, err, spec.tsPath, spec.tsRelPath);
+                    let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(diagText, spec);
                     let verdict = evalModeVerdict(
-                        ModeCheckFail, exec, false, stderrOk,
+                        ModeCheckFail, exec, false, stderrOk, forbidClean,
                         jsonOk, actualFileNorm, expectedFileNorm, checkOk, hasErrs,
                         false, false,
                         false, false, false
@@ -1360,9 +1877,35 @@ def runSingleTest(
                             f"  {jErr}\n" + formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else if (verdict == FrCheckMissingErrors) {
                             "  check reported ok=false with an empty 'errors' array\n" + formatSnippet("stdout", out)
-                        } else if (verdict == FrStderrMissing) {
-                            let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("diagnostics", diagText)
+                        } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                            f"  {stderrMsg}\n" + formatSnippet("diagnostics", diagText)
+                        } else if (!isPassVerdict(verdict)) {
+                            formatSnippet("stdout", out) + formatSnippet("stderr", err)
+                        } else "";
+                    (verdict, det)
+                },
+                ModeBuildFail -> {
+                    // Matches stderr directives against combined `stdout + "\n" + stderr`
+                    // to match legacy `sidra build ... 2>&1` helper behavior.
+                    let args = listAppend(
+                        ["build", "--no-project", "--runtime", runtime],
+                        listAppend(spec.tsFlags, ["-o", outBin, spec.tsPath])
+                    );
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
+                    let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(out + "\n" + err, spec);
+                    let verdict = evalModeVerdict(
+                        ModeBuildFail, exec, false, stderrOk, forbidClean,
+                        false, "", "", false, false,
+                        false, false,
+                        false, false, false
+                    );
+                    let det =
+                        if (verdict == FrUnexpectedSuccess) {
+                            "  expected failure from `sidra build`, but build succeeded\n"
+                                + formatSnippet("stdout", out)
+                                + formatSnippet("stderr", err)
+                        } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                            f"  {stderrMsg}\n" + formatSnippet("stderr", err)
                         } else if (!isPassVerdict(verdict)) {
                             formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else "";
@@ -1371,7 +1914,7 @@ def runSingleTest(
                 ModeIr -> {
                     let outLl = pathJoin(tmpDir, "out.ll");
                     let args = listAppend(["--no-project", "-e"], listAppend(spec.tsFlags, ["-o", outLl, spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let irRead = match exec {
                         ExExited(code) -> if (code == 0) readFile(outLl) else Ok(""),
                         _ -> Ok(""),
@@ -1381,12 +1924,11 @@ def runSingleTest(
                         Ok(irText) -> {
                             let missingIr = checkAllSubstringsPresent(irText, spec.tsExpectIr);
                             let badIr = checkAllSubstringsAbsent(irText, spec.tsForbidIr);
-                            let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
+                            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
                             let irExpectOk = match missingIr { None -> true, Some(_) -> false };
                             let irForbidOk = match badIr { None -> true, Some(_) -> false };
-                            let stderrOk = match missingErr { None -> true, Some(_) -> false };
                             let verdict = evalModeVerdict(
-                                ModeIr, exec, false, stderrOk,
+                                ModeIr, exec, false, stderrOk, forbidClean,
                                 false, "", "", false, false,
                                 irExpectOk, irForbidOk,
                                 false, false, false
@@ -1398,9 +1940,8 @@ def runSingleTest(
                                 } else if (verdict == FrIrForbidden) {
                                     let m = match badIr { Some(s) -> s, None -> "" };
                                     f"  found forbidden IR substring: {m}\n"
-                                } else if (verdict == FrStderrMissing) {
-                                    let m = match missingErr { Some(s) -> s, None -> "" };
-                                    f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                                } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                                    f"  {stderrMsg}\n" + formatSnippet("stderr", err)
                                 } else if (!isPassVerdict(verdict)) {
                                     formatSnippet("stdout", out) + formatSnippet("stderr", err)
                                 } else "";
@@ -1410,12 +1951,11 @@ def runSingleTest(
                 },
                 ModeVerifyOk -> {
                     let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
-                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
-                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
                     let verdict = evalModeVerdict(
-                        ModeVerifyOk, exec, false, stderrOk,
+                        ModeVerifyOk, exec, false, stderrOk, forbidClean,
                         false, "", "", false, false,
                         false, false,
                         schemaOk, verifyOk, false
@@ -1426,9 +1966,8 @@ def runSingleTest(
                         } else if (verdict == FrVerifyOkFalse) {
                             let obs = summarizeFailedObligations(obsList);
                             f"  verify reported ok=false:\n{obs}"
-                        } else if (verdict == FrStderrMissing) {
-                            let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                            f"  {stderrMsg}\n" + formatSnippet("stderr", err)
                         } else if (!isPassVerdict(verdict)) {
                             formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else "";
@@ -1436,15 +1975,14 @@ def runSingleTest(
                 },
                 ModeVerifyFail -> {
                     let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
-                    let (exec, out, err) = execWithTimeout(compiler, args, tmpDir, timeoutMs);
+                    let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
                     let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
                     let (matchOk, matchErr) =
                         if (schemaOk) verifyExpectationsMatch(obsList, spec.tsExpectVerifyFail)
                         else (false, schemaErr);
-                    let missingErr = checkAllSubstringsPresent(err, spec.tsExpectStderr);
-                    let stderrOk = match missingErr { None -> true, Some(_) -> false };
+                    let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
                     let verdict = evalModeVerdict(
-                        ModeVerifyFail, exec, false, stderrOk,
+                        ModeVerifyFail, exec, false, stderrOk, forbidClean,
                         false, "", "", false, false,
                         false, false,
                         schemaOk, verifyOk, matchOk
@@ -1460,9 +1998,8 @@ def runSingleTest(
                         } else if (verdict == FrVerifySpecMissing) {
                             let obs = summarizeFailedObligations(obsList);
                             f"  {matchErr}\n  actual non-proved obligations:\n{obs}"
-                        } else if (verdict == FrStderrMissing) {
-                            let m = match missingErr { Some(s) -> s, None -> "" };
-                            f"  missing stderr substring: {m}\n" + formatSnippet("stderr", err)
+                        } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                            f"  {stderrMsg}\n" + formatSnippet("stderr", err)
                         } else if (!isPassVerdict(verdict)) {
                             formatSnippet("stdout", out) + formatSnippet("stderr", err)
                         } else "";
@@ -1622,6 +2159,7 @@ def printUsage(): Void = {
     printLn("  --list               List selected tests without executing them");
     printLn("  -v, --verbose        Print passing test cases as well as failures");
     printLn("  --keep-tmp           Preserve per-test temporary directories");
+    printLn("  --skip-verify        Skip verify-ok and verify-fail test cases");
     printLn("  -h, --help           Show this help message")
 }
 
@@ -1662,6 +2200,7 @@ def parseCliArgs(): Result CliConfig String = {
     let listOnly = cell false;
     let verbose = cell false;
     let keepTmp = cell false;
+    let skipVerify = cell false;
     let showHelp = cell false;
     let errMsg = cell "";
 
@@ -1680,6 +2219,9 @@ def parseCliArgs(): Result CliConfig String = {
             i <- @i + 1
         } else if (a == "--keep-tmp") {
             keepTmp <- true;
+            i <- @i + 1
+        } else if (a == "--skip-verify") {
+            skipVerify <- true;
             i <- @i + 1
         } else if (a == "--dir") {
             if (@i + 1 >= argc) errMsg <- "missing argument for --dir"
@@ -1735,6 +2277,7 @@ def parseCliArgs(): Result CliConfig String = {
         ccListOnly: @listOnly,
         ccVerbose: @verbose,
         ccKeepTmp: @keepTmp,
+        ccSkipVerify: @skipVerify,
         ccShowHelp: @showHelp,
     })
 }
@@ -1840,6 +2383,7 @@ def main(): Void = {
 
     // Parse all selected test headers first so directive errors fail fast
     let specsRev: Cell (List TestSpec) = cell Nil;
+    let skippedVerify = cell 0;
     let parseErrs = cell 0;
     let pCur = cell selected;
     let pDone = cell false;
@@ -1848,7 +2392,12 @@ def main(): Void = {
             Nil -> pDone <- true,
             Cons((absP, relP), rest) -> {
                 match parseTestFile(absDir, absP, relP) {
-                    Ok(sp) -> specsRev <- Cons(sp, @specsRev),
+                    Ok(sp) ->
+                        if (shouldSkipTestMode(cfg.ccSkipVerify, sp.tsMode)) {
+                            skippedVerify <- @skippedVerify + 1
+                        } else {
+                            specsRev <- Cons(sp, @specsRev)
+                        },
                     Err(e) -> {
                         eprintLn(f"PARSE-ERR {e}");
                         parseErrs <- @parseErrs + 1
@@ -1895,7 +2444,8 @@ def main(): Void = {
         }
     };
 
+    let skipInfo = if (@skippedVerify > 0) f", {@skippedVerify} skipped(verify)" else "";
     let shardInfo = if (cfg.ccShardTotal > 1) f" [shard {cfg.ccShardIdx}/{cfg.ccShardTotal}]" else "";
-    printLn(f"compiletest{shardInfo}: {@passed} passed, {@failed} failed, {listLen(specs)} total ({elapsedMs}ms, jobs={jobs})");
+    printLn(f"compiletest{shardInfo}: {@passed} passed, {@failed} failed{skipInfo}, {listLen(specs)} total ({elapsedMs}ms, jobs={jobs})");
     if (@failed > 0) exit(1)
 }

@@ -495,34 +495,9 @@ EOF
 run_all_modes "t06d_shadow_withalloca" "$TMP_DIR/t06d_shadow_withalloca.sdr" "23"
 
 # 7. Send & sys.ffi.fnPtrTyped fail-closed boundaries (plus pure instantiation of `/ e` trampoline)
-cat > "$TMP_DIR/t07a_send_reject_eff_hof.sdr" << 'EOF'
-use std.eff.{State, evalState}
-use std.conc.{spawn, await}
-use std.control.map
+# Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t07a_send_reject_eff_hof)
 
-def main(): Void = {
-    let _ = evalState(0, () -> {
-        let t = spawn(() -> map([1, 2], x -> { State.put(State.get() + x); x }));
-        await(t)
-    });
-    ()
-}
-EOF
-expect_check_err "t07a_send_reject_eff_hof" "$TMP_DIR/t07a_send_reject_eff_hof.sdr" "error\[effect\]"
-
-cat > "$TMP_DIR/t07b_fnptr_reject_eff.sdr" << 'EOF'
-use std.eff.State
-use sys.ffi.fnPtrTyped
-use std.control.foldl
-
-def badCb(x: Int): Int / State Int = foldl([x, 1], 0, (a, b) -> { State.put(a + b); State.get() })
-
-def main(): Void = {
-    let _ = fnPtrTyped(badCb);
-    ()
-}
-EOF
-expect_check_err "t07b_fnptr_reject_eff" "$TMP_DIR/t07b_fnptr_reject_eff.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t07b_fnptr_reject_eff)
 
 cat > "$TMP_DIR/t07c_fnptr_accept_pure_poly_hof.sdr" << 'EOF'
 use sys.ffi.{fnPtrTyped, fnPtrRaw}
@@ -974,17 +949,9 @@ EOF
     expect_check_err "t14_retired_${retired_sym}" "$TMP_DIR/t14_retired.sdr" "not found in module 'std\.control'"
 done
 
-cat > "$TMP_DIR/t14c_removed_unwrap_res_or.sdr" << 'EOF'
-use std.result.unwrapResultOr
-def main(): Void = ()
-EOF
-expect_check_err "t14c_removed_unwrap_res_or" "$TMP_DIR/t14c_removed_unwrap_res_or.sdr" "not found in module 'std\.result'"
+# Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14c_removed_unwrap_res_or)
 
-cat > "$TMP_DIR/t14d_removed_and_then_res.sdr" << 'EOF'
-use std.result.andThenResult
-def main(): Void = ()
-EOF
-expect_check_err "t14d_removed_and_then_res" "$TMP_DIR/t14d_removed_and_then_res.sdr" "not found in module 'std\.result'"
+# Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14d_removed_and_then_res)
 
 cat > "$TMP_DIR/t14e_prelude_mappable_constraint.sdr" << 'EOF'
 use std.str.intToStr

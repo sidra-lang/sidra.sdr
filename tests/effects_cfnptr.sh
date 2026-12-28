@@ -450,31 +450,13 @@ run_native "p09c_r2_p1_2_closed_tails_first" "$TMP_DIR/p09c_r2_p1_2_closed_tails
 # ============================================================================
 
 # 4a. Concrete Layer 1 effect function passed to fnPtrTyped
-cat > "$TMP_DIR/n01_concrete_l1.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect Ask { def ask(): Int }
-def effFn(): Void / Ask = { let _ = Ask.ask(); () }
-def main(): Void = { let _ = fnPtrTyped(effFn); () }
-EOF
-expect_check_err "n01_concrete_l1" "$TMP_DIR/n01_concrete_l1.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n01_concrete_l1)
 
 # 4b. Concrete Layer 2 abortive (`Never`) effect function passed to fnPtrTyped
-cat > "$TMP_DIR/n02_concrete_l2.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect Fail { def fail(code: Int): Never }
-def abortFn(): Void / Fail = Fail.fail(1)
-def main(): Void = { let _ = fnPtrTyped(abortFn); () }
-EOF
-expect_check_err "n02_concrete_l2" "$TMP_DIR/n02_concrete_l2.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n02_concrete_l2)
 
 # 4c. Open effect row containing a concrete effect
-cat > "$TMP_DIR/n03_open_concrete.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect Ask { def ask(): Int }
-def openBad(f: () -> Void / e): Void / {Ask | e} = { let _ = Ask.ask(); f() }
-def main(): Void = { let _ = fnPtrTyped(openBad); () }
-EOF
-expect_check_err "n03_open_concrete" "$TMP_DIR/n03_open_concrete.sdr" "error\[effect\].*cFnPtrTyped requires a pure function"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n03_open_concrete)
 
 # 4d. Attempting to type-annotate fnPtrTyped(tramp) with an effectful CFnPtr signature
 cat > "$TMP_DIR/n04_smuggle_cfnptr.sdr" <<'EOF'
@@ -541,21 +523,10 @@ EOF
 expect_check_err "n07_pass_eff_closure" "$TMP_DIR/n07_pass_eff_closure.sdr" "error\[(type|effect)\]"
 
 # 4h. True KStar value-type polymorphism must still be rejected
-cat > "$TMP_DIR/n08_value_poly.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-def polyId(x: a): a = x
-def main(): Void = { let _ = fnPtrTyped(polyId); () }
-EOF
-expect_check_err "n08_value_poly" "$TMP_DIR/n08_value_poly.sdr" "error\[type\].*monomorphic"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n08_value_poly)
 
 # 4i. Mixed KStar + KEff polymorphism must still be rejected
-cat > "$TMP_DIR/n09_mixed_poly.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.deref
-def polyTramp(h: GCHandle (a -> Void), x: a): Void = { let f = deref(h); f(x) }
-def main(): Void = { let _ = fnPtrTyped(polyTramp); () }
-EOF
-expect_check_err "n09_mixed_poly" "$TMP_DIR/n09_mixed_poly.sdr" "error\[type\].*monomorphic"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n09_mixed_poly)
 
 # 4j. Parameterized effect with KStar type parameter must be rejected
 cat > "$TMP_DIR/n10_param_eff_kstar.sdr" <<'EOF'
@@ -567,27 +538,12 @@ EOF
 expect_check_err "n10_param_eff_kstar" "$TMP_DIR/n10_param_eff_kstar.sdr" "error\[(type|effect)\]"
 
 # 4k. `extern` export performing an unhandled effect must be rejected
-cat > "$TMP_DIR/n11_extern_export_eff.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern def bad_exp(): Void = { let _ = Ask.ask(); () }
-def main(): Void = ()
-EOF
-expect_check_err "n11_extern_export_eff" "$TMP_DIR/n11_extern_export_eff.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n11_extern_export_eff)
 
 # 4l. `extern init` performing an unhandled effect or declaring an explicit effect must be rejected
-cat > "$TMP_DIR/n12_extern_init_eff.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern init def bad_init(): Void = { let _ = Ask.ask(); () }
-def main(): Void = ()
-EOF
-expect_check_err "n12_extern_init_eff" "$TMP_DIR/n12_extern_init_eff.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n12_extern_init_eff)
 
-cat > "$TMP_DIR/n12b_extern_init_explicit_eff.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern init def bad_init(): Void / Ask = { let _ = Ask.ask(); () }
-def main(): Void = ()
-EOF
-expect_check_err "n12b_extern_init_explicit_eff" "$TMP_DIR/n12b_extern_init_explicit_eff.sdr" "error\[effect\].*'extern' export/init function"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n12b_extern_init_explicit_eff)
 
 # 4m. `extern` import with effect row must be rejected
 cat > "$TMP_DIR/n13_extern_import_eff.sdr" <<'EOF'
@@ -598,131 +554,37 @@ EOF
 expect_check_err "n13_extern_import_eff" "$TMP_DIR/n13_extern_import_eff.sdr" "error\[(syntax|effect)\]"
 
 # 4n. `extern ptr` with effectful CFnPtr must be rejected
-cat > "$TMP_DIR/n14_extern_ptr_eff.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern ptr def bad_ep(fp: CFnPtr (() -> Void / Ask)): Void
-def main(): Void = ()
-EOF
-expect_check_err "n14_extern_ptr_eff" "$TMP_DIR/n14_extern_ptr_eff.sdr" "error\[effect\].*'extern ptr' declaration"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n14_extern_ptr_eff)
 
 # 4o. `extern ptr` CFnPtr inner arrow effect mismatch must be rejected
-cat > "$TMP_DIR/n15_extern_ptr_inner_mismatch.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern ptr def bad_ep2(fp: CFnPtr ((() -> Void / Ask) -> Void), f: () -> Void): Void
-def main(): Void = ()
-EOF
-expect_check_err "n15_extern_ptr_inner_mismatch" "$TMP_DIR/n15_extern_ptr_inner_mismatch.sdr" "error\[type\].*does not match"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n15_extern_ptr_inner_mismatch)
 
 # 4p. CFnPtr invariance must NOT be weakened: `{Ask, Log}` must not unify with `Ask`
-cat > "$TMP_DIR/n16_cfnptr_invariant_row_mismatch.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect Ask { def ask(): Int }
-effect Log { def log(): Int }
-extern ptr def invoke(fp: CFnPtr ((() -> Int / Ask) -> Int), f: () -> Int / Ask): Int
-def handled(f: () -> Int / {Ask, Log}): Int =
-    match f() {
-        effect Ask.ask() -> resume(12),
-        effect Log.log() -> resume(30),
-    }
-def main(): Void = { let _ = invoke(fnPtrTyped(handled), () -> Ask.ask()); () }
-EOF
-expect_check_err "n16_cfnptr_invariant_row_mismatch" "$TMP_DIR/n16_cfnptr_invariant_row_mismatch.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n16_cfnptr_invariant_row_mismatch)
 
 # 4q. Parameterized effect with KStar type var (`Emit a`) must still be rejected as value-polymorphic
-cat > "$TMP_DIR/n17_param_eff_val_var.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect Emit a { def emit(x: a): Void }
-def t(f: () -> Void / Emit a): Void / {} = match f() { effect Emit.emit(_) -> resume(()) }
-def main(): Void = { let _ = fnPtrTyped(t); () }
-EOF
-expect_check_err "n17_param_eff_val_var" "$TMP_DIR/n17_param_eff_val_var.sdr" "error\[type\].*monomorphic"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n17_param_eff_val_var)
 
 # 4r. Value-polymorphic `def poly(x: e): e` with same-named caller local `let v: e = true` must still be rejected
-cat > "$TMP_DIR/n18_value_poly_same_name_local.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-def poly(x: e): e = x
-def main(): Void = { let v: e = true; let _ = (v, fnPtrTyped(poly)); () }
-EOF
-expect_check_err "n18_value_poly_same_name_local" "$TMP_DIR/n18_value_poly_same_name_local.sdr" "error\[type\].*monomorphic"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n18_value_poly_same_name_local)
 
 # 4s. R2 P1-1 regressions: `{Emit Int | e} ~ {Log | f}` + `e ~ {Log, Emit Bool}` must be rejected in BOTH tuple orders
-cat > "$TMP_DIR/n19a_r2_p1_1_param_conflict_orig.sdr" <<'EOF'
-effect Log { def log(): Int }
-effect Emit a { def emit(x: a): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mka(): (Option (CFnPtr ((() -> Int / {Emit Int | e}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int))) = (None, None)
-def mkb(): (Option (CFnPtr ((() -> Int / {Log | f}) -> Int)), Option (CFnPtr ((() -> Int / {Log, Emit Bool}) -> Int))) = (None, None)
-def main(): Void = { let _ = pairSame(mka(), mkb()); () }
-EOF
-expect_check_err "n19a_r2_p1_1_param_conflict_orig" "$TMP_DIR/n19a_r2_p1_1_param_conflict_orig.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19a_r2_p1_1_param_conflict_orig)
 
-cat > "$TMP_DIR/n19b_r2_p1_1_param_conflict_swapped.sdr" <<'EOF'
-effect Log { def log(): Int }
-effect Emit a { def emit(x: a): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mka(): (Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Emit Int | e}) -> Int))) = (None, None)
-def mkb(): (Option (CFnPtr ((() -> Int / {Log, Emit Bool}) -> Int)), Option (CFnPtr ((() -> Int / {Log | f}) -> Int))) = (None, None)
-def main(): Void = { let _ = pairSame(mka(), mkb()); () }
-EOF
-expect_check_err "n19b_r2_p1_1_param_conflict_swapped" "$TMP_DIR/n19b_r2_p1_1_param_conflict_swapped.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19b_r2_p1_1_param_conflict_swapped)
 
 # Common parameterized effect label with conflicting type arguments (`Emit Int` vs `Emit Bool`) must be rejected
-cat > "$TMP_DIR/n19c_common_param_eff_arg_mismatch.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Emit a { def emit(x: a): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def bad(c1: Cell (() -> Int / {Emit Int, Ask}), c2: Cell (() -> Int / {Ask, Emit Bool})): Void = {
-    let _ = pairSame(c1, c2);
-    ()
-}
-def main(): Void = ()
-EOF
-expect_check_err "n19c_common_param_eff_arg_mismatch" "$TMP_DIR/n19c_common_param_eff_arg_mismatch.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n19c_common_param_eff_arg_mismatch)
 
 # 4t. R2 P1-2 & Scope Fence: generic dual open row unification (`{Ask | e} ~ {Log | f}`) is explicitly rejected (no eager common tail)
-cat > "$TMP_DIR/n20a_r2_p1_2_open_first_rejected.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Log { def log(): Int }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mka(): (Option (CFnPtr ((() -> Int / {Ask | e}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int))) = (None, None, None)
-def mkb(): (Option (CFnPtr ((() -> Int / {Log | f}) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / f) -> Int))) = (None, None, None)
-def main(): Void = { let _ = pairSame(mka(), mkb()); () }
-EOF
-expect_check_err "n20a_r2_p1_2_open_first_rejected" "$TMP_DIR/n20a_r2_p1_2_open_first_rejected.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20a_r2_p1_2_open_first_rejected)
 
-cat > "$TMP_DIR/n20b_dual_open_same_tail.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def badSameTail(c1: Cell (() -> Int / {Ask | e}), c2: Cell (() -> Int / {Log | e})): Int = {
-    let _ = pairSame(c1, c2);
-    0
-}
-def main(): Void = ()
-EOF
-expect_check_err "n20b_dual_open_same_tail" "$TMP_DIR/n20b_dual_open_same_tail.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20b_dual_open_same_tail)
 
-cat > "$TMP_DIR/n20c_dual_open_distinct_tails.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-effect Log { def log(n: Int): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkAskCell(): Cell (() -> Int / {Ask | e}) = cell (() -> Ask.ask())
-def mkLogCell(): Cell (() -> Int / {Log | e}) = cell (() -> { Log.log(1); 2 })
-def bad(): Int / {Ask, Log} = {
-    let (c1, c2) = pairSame(mkAskCell(), mkLogCell());
-    (@c1)() + (@c2)()
-}
-def main(): Void = ()
-EOF
-expect_check_err "n20c_dual_open_distinct_tails" "$TMP_DIR/n20c_dual_open_distinct_tails.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n20c_dual_open_distinct_tails)
 
 # 4u. Multiple row tail variables are rejected at parse time (at most one row tail variable)
-cat > "$TMP_DIR/n21_multi_tail_row.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-def badMultiTail(f: () -> Int / {Ask, e1 | e2}): Int / {Ask | e2} = f()
-def main(): Void = ()
-EOF
-expect_check_err "n21_multi_tail_row" "$TMP_DIR/n21_multi_tail_row.sdr" "error\[syntax\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n21_multi_tail_row)
 
 # 4v. Cross-kind isolation: `Void` (`KStar`) and `{}` / `$EffEmpty` (`KEff`) must never unify
 cat > "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" <<'EOF'
@@ -745,13 +607,7 @@ def main(): Void = ()
 EOF
 expect_check_err "n24_cross_kind_effempty_alias" "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" "error\[(syntax|type)\]"
 
-cat > "$TMP_DIR/n25_cross_kind_void_vs_effempty_hkt.sdr" <<'EOF'
-data EffBox e { f: () -> Int / e }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def bad(a: EffBox {}, b: EffBox Void): Void = { let _ = pairSame(a, b); () }
-def main(): Void = ()
-EOF
-expect_check_err "n25_cross_kind_void_vs_effempty_hkt" "$TMP_DIR/n25_cross_kind_void_vs_effempty_hkt.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n25_cross_kind_void_vs_effempty_hkt)
 
 cat > "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" <<'EOF'
 def bad(x: a, f: () -> Int / a): Void = ()

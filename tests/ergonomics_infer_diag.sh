@@ -246,28 +246,10 @@ fi
 echo "PASS [fmt_paren_if_minus]: formatter preserved binary minus"
 
 # Negative: trailing semicolon on non-Void expression returns clear diagnostic note (never silently returns value)
-cat > "$TMP_DIR/neg_trailing_semi.sdr" << 'EOF'
-def add(a: Int, b: Int): Int = {
-    a + b;
-}
-def main(): Void = ()
-EOF
-assert_diag "neg_trailing_semi_nonvoid" "$TMP_DIR/neg_trailing_semi.sdr" \
-    "error[type]:" \
-    "expected \`Void\`" \
-    "note: trailing \`;\` turns this expression into a statement returning \`Void\`; remove \`;\` to return its value"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_trailing_semi_nonvoid)
 
 # Negative: multiple `..base` spreads in one record update
-cat > "$TMP_DIR/neg_multi_spread.sdr" << 'EOF'
-data Pt { x: Int, y: Int }
-def main(): Void = {
-    let p = Pt { x: 1, y: 2 };
-    let _ = Pt { ..p, x: 3, ..p };
-    ()
-}
-EOF
-assert_diag "neg_multi_spread" "$TMP_DIR/neg_multi_spread.sdr" \
-    "error[syntax]: multiple '..base' expressions in record update"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_multi_spread)
 
 # =========================================================================
 # 3. Wildcard Import Conflict Diagnostics (`use a.*; use b.*`)
@@ -420,155 +402,40 @@ echo "PASS [mono_poly_rec_mutual]: caught mutual polymorphic recursion cleanly w
 # =========================================================================
 
 # 6a. Secondary span provenance on return annotation mismatch
-cat > "$TMP_DIR/diag_ret_origin.sdr" << 'EOF'
-def compute(): Int = {
-    let x = 1;
-    "oops"
-}
-def main(): Void = ()
-EOF
-assert_diag "diag_ret_origin" "$TMP_DIR/diag_ret_origin.sdr" \
-    "error[type]: \`\"oops\"\` has type \`String\`, expected \`Int\`" \
-    "note: expected \`Int\` because of return type annotation (" \
-    "line 1: def compute(): Int = {"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_ret_origin)
 
 # 6b. Secondary span provenance on `if` branch mismatch
-cat > "$TMP_DIR/diag_if_origin.sdr" << 'EOF'
-def pick(c: Bool): Int = {
-    let v = if (c) {
-        42
-    } else {
-        "nope"
-    };
-    v
-}
-def main(): Void = ()
-EOF
-assert_diag "diag_if_origin" "$TMP_DIR/diag_if_origin.sdr" \
-    "error[type]:" \
-    "note: \`if\` branches must have compatible types; \`then\` branch has type \`Int\` ("
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_if_origin)
 
 # 6c. Secondary span provenance on `match` arm mismatch
-cat > "$TMP_DIR/diag_match_origin.sdr" << 'EOF'
-def pick(x: Int): Int = match x {
-    0 -> 1,
-    _ -> "bad",
-}
-def main(): Void = ()
-EOF
-assert_diag "diag_match_origin" "$TMP_DIR/diag_match_origin.sdr" \
-    "error[type]:" \
-    "note: \`match\` arms must have compatible types; first arm has type \`Int\` ("
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_match_origin)
 
 # 6d. Secondary span provenance on list element mismatch
-cat > "$TMP_DIR/diag_list_origin.sdr" << 'EOF'
-def badList(): Void = {
-    let _ = [1, "bad"];
-    ()
-}
-def main(): Void = ()
-EOF
-assert_diag "diag_list_origin" "$TMP_DIR/diag_list_origin.sdr" \
-    "error[type]:" \
-    "note: list elements must have the same type; first element has type \`Int\` ("
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_list_origin)
 
 # 6e. Secondary span provenance on call argument mismatch
-cat > "$TMP_DIR/diag_call_origin.sdr" << 'EOF'
-def takesInt(n: Int): Int = n + 1
-def main(): Void = {
-    let _ = takesInt("wrong");
-    ()
-}
-EOF
-assert_diag "diag_call_origin" "$TMP_DIR/diag_call_origin.sdr" \
-    "error[type]: \`\"wrong\"\` has type \`String\`, expected \`Int\`" \
-    "note: argument 1 in call to \`takesInt\` ("
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_call_origin)
 
 # 6f. Levenshtein fuzzy suggestion for unbound local variable
-cat > "$TMP_DIR/diag_typo_local.sdr" << 'EOF'
-def main(): Void = {
-    let totalCount = 10;
-    let _ = totalCoumt + 1;
-    ()
-}
-EOF
-assert_diag "diag_typo_local" "$TMP_DIR/diag_typo_local.sdr" \
-    "error[type]: undefined name \`totalCoumt\`" \
-    "hint: did you mean \`totalCount\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_local)
 
 # 6g. Levenshtein fuzzy suggestion for unbound top-level function & prelude
-cat > "$TMP_DIR/diag_typo_fn.sdr" << 'EOF'
-def computeTotal(x: Int): Int = x + 1
-def main(): Void = {
-    let _ = computeTotl(1);
-    ()
-}
-EOF
-assert_diag "diag_typo_fn" "$TMP_DIR/diag_typo_fn.sdr" \
-    "error[type]: undefined name \`computeTotl\`" \
-    "hint: did you mean \`computeTotal\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_fn)
 
-cat > "$TMP_DIR/diag_typo_prelude.sdr" << 'EOF'
-def main(): Void = {
-    let _ = strln("hi");
-    ()
-}
-EOF
-assert_diag "diag_typo_prelude" "$TMP_DIR/diag_typo_prelude.sdr" \
-    "error[type]: undefined name \`strln\`" \
-    "hint: did you mean \`strLen\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_prelude)
 
 # 6h. Levenshtein fuzzy suggestion for unknown record field (.field, literal, update, pattern)
-cat > "$TMP_DIR/diag_typo_field_dot.sdr" << 'EOF'
-data Profile { userName: String, userAge: Int }
-def get(p: Profile): String = p.usrName
-def main(): Void = ()
-EOF
-assert_diag "diag_typo_field_dot" "$TMP_DIR/diag_typo_field_dot.sdr" \
-    "has no field \`usrName\`" \
-    "hint: did you mean \`userName\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_field_dot)
 
-cat > "$TMP_DIR/diag_typo_field_init.sdr" << 'EOF'
-data Profile { userName: String, userAge: Int }
-def mk(): Profile = Profile { usrName: "a", userAge: 1 }
-def main(): Void = ()
-EOF
-assert_diag "diag_typo_field_init" "$TMP_DIR/diag_typo_field_init.sdr" \
-    "has no field 'usrName'" \
-    "hint: did you mean \`userName\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_field_init)
 
-cat > "$TMP_DIR/diag_typo_field_update.sdr" << 'EOF'
-data Profile { userName: String, userAge: Int }
-def upd(p: Profile): Profile = Profile { usrName: "b", ..p }
-def main(): Void = ()
-EOF
-assert_diag "diag_typo_field_update" "$TMP_DIR/diag_typo_field_update.sdr" \
-    "has no field 'usrName'" \
-    "hint: did you mean \`userName\`?"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_typo_field_update)
 
 # 6i. Concept derivation chain (`Eq (List (Option NoEq))` -> `Eq (Option NoEq)` -> `Eq NoEq`)
-cat > "$TMP_DIR/diag_concept_chain.sdr" << 'EOF'
-use std.list.listLen
-use std.option.Option
-data NoEq { x: Int }
-def sameLists(a: List (Option NoEq), b: List (Option NoEq)): Bool = a == b
-def main(): Void = ()
-EOF
-assert_diag "diag_concept_chain" "$TMP_DIR/diag_concept_chain.sdr" \
-    "No instance of 'Eq' for (NoEq)" \
-    "note: required for \`Eq (std.option.Option NoEq)\`" \
-    "note: required for \`Eq (List (std.option.Option NoEq))\`" \
-    "hint: consider adding \`: Eq\` to \`data NoEq\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_concept_chain)
 
 # 6j. Send derivation chain (`Send (List (Cell Int))` -> `Cell Int`)
-cat > "$TMP_DIR/diag_send_chain.sdr" << 'EOF'
-def (Send a) => sendOnly(x: a): Void = ()
-def bad(xs: List (Cell Int)): Void = sendOnly(xs)
-def main(): Void = ()
-EOF
-assert_diag "diag_send_chain" "$TMP_DIR/diag_send_chain.sdr" \
-    "No instance of 'Send' for non-thread-safe type 'Cell Int'" \
-    "note: required for \`Send (List (Cell Int))\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (diag_send_chain)
 
 # =========================================================================
 # 7. Round 1 Regression Guards (Blockers 1-7 & Parser/Fmt/Loader Polish)
@@ -698,15 +565,7 @@ EOF
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/field_stratified.sdr" -o "$TMP_DIR/field_stratified$EXE_EXT"
 assert_eq "field_stratified" "32|42|42" "$("$TMP_DIR/field_stratified$EXE_EXT")"
 
-cat > "$TMP_DIR/field_true_ambig.sdr" << 'EOF'
-data A { value: Int }
-data B { value: Int }
-def bad(x) = x.value
-def main(): Void = ()
-EOF
-assert_diag "field_true_ambig" "$TMP_DIR/field_true_ambig.sdr" \
-    "Cannot infer struct type for field '.value'" \
-    "multiple structs have field \`value\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (field_true_ambig)
 
 # 7d. Blocker 4: local let-polymorphism for unique generic struct field + two-struct call-site disambiguation
 cat > "$TMP_DIR/let_poly_field.sdr" << 'EOF'
@@ -767,21 +626,9 @@ EOF
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/deferred_num_lits.sdr" -o "$TMP_DIR/deferred_num_lits$EXE_EXT"
 assert_eq "deferred_num_lits" "11|11|13|14|2|f_ok" "$("$TMP_DIR/deferred_num_lits$EXE_EXT")"
 
-cat > "$TMP_DIR/deferred_num_oob.sdr" << 'EOF'
-data Sample { amount: Int32 }
-def bad(x) = x.amount + 2147483648
-def main(): Void = ()
-EOF
-assert_diag "deferred_num_oob" "$TMP_DIR/deferred_num_oob.sdr" \
-    "out of 32-bit Int32 range"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (deferred_num_oob)
 
-cat > "$TMP_DIR/deferred_num_i64_no_narrow.sdr" << 'EOF'
-data Sample { amount: Int32 }
-def bad(x) = { let one: Int = 1; x.amount + one }
-def main(): Void = ()
-EOF
-assert_diag "deferred_num_i64_no_narrow" "$TMP_DIR/deferred_num_i64_no_narrow.sdr" \
-    "No instance of 'Add' for (Int32, Int"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (deferred_num_i64_no_narrow)
 
 # 7f. Blocker 6: CLI `sidra build file.sdr` with project modules across targets + Apple bundle guard
 CLI_PROJ2="$TMP_DIR/cli_proj_targets"
@@ -911,31 +758,9 @@ assert_eq "glob_operator_disambig_hint_valid" "5" "$("$TMP_DIR/disambig_op$EXE_E
 # =========================================================================
 
 # 8a. Blocker A (P0): captured outer variable field must NEVER be over-generalized
-cat > "$TMP_DIR/capture_overgen_1.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad(x) = {
-    let get = () -> x.cargo;
-    let a: Int = get();
-    let b: String = get();
-    (a, b)
-}
-def main(): Void = { let _ = bad(Box { cargo: 5 }); () }
-EOF
-assert_diag "capture_overgen_same_body" "$TMP_DIR/capture_overgen_1.sdr" \
-    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (capture_overgen_same_body)
 
-cat > "$TMP_DIR/capture_overgen_2.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad(x) = {
-    let get = () -> x.cargo;
-    let a: Int = get();
-    a
-}
-def main(): Void = { let _ = bad(Box { cargo: "s" }); () }
-EOF
-assert_diag "capture_overgen_caller_mismatch" "$TMP_DIR/capture_overgen_2.sdr" \
-    "error[type]:" \
-    "has type \`String\`, expected \`Int\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (capture_overgen_caller_mismatch)
 
 cat > "$TMP_DIR/capture_mixed_poly.sdr" << 'EOF'
 use std.str.intToStr
@@ -1096,61 +921,13 @@ SIDRA_JOBS=1 assert_diag "fwd_overgen_unann_j1" "$TMP_DIR/fwd_overgen_unann.sdr"
 SIDRA_JOBS=4 assert_diag "fwd_overgen_unann_j4" "$TMP_DIR/fwd_overgen_unann.sdr" \
     "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
 
-cat > "$TMP_DIR/fwd_overgen_inline_ret.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad() = {
-    let get = () -> stored().cargo;
-    let a: Int = get();
-    let b: String = get();
-    (a, b)
-}
-def stored(): Box Int = Box { cargo: 5 }
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_diag "fwd_overgen_inline_ret" "$TMP_DIR/fwd_overgen_inline_ret.sdr" \
-    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (fwd_overgen_inline_ret)
 
-cat > "$TMP_DIR/fwd_overgen_inside_let.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad() = {
-    let get = () -> { let v = stored(); v.cargo };
-    let a: Int = get();
-    let b: String = get();
-    (a, b)
-}
-def stored() = Box { cargo: 5 }
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_diag "fwd_overgen_inside_let" "$TMP_DIR/fwd_overgen_inside_let.sdr" \
-    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (fwd_overgen_inside_let)
 
-cat > "$TMP_DIR/fwd_overgen_mut_rec.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad(n: Int) = {
-    let get = () -> stored(n).cargo;
-    let a: Int = get();
-    let b: String = get();
-    (a, b)
-}
-def stored(n: Int) = if (n <= 0) Box { cargo: 5 } else { let _ = bad(n - 1); Box { cargo: 5 } }
-def main(): Void = { let _ = bad(0); () }
-EOF
-assert_diag "fwd_overgen_mut_rec" "$TMP_DIR/fwd_overgen_mut_rec.sdr" \
-    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (fwd_overgen_mut_rec)
 
-cat > "$TMP_DIR/fwd_overgen_global_val.sdr" << 'EOF'
-data Box a { cargo: a }
-def bad() = {
-    let get = () -> gBox.cargo;
-    let a: Int = get();
-    let b: String = get();
-    (a, b)
-}
-def gBox = Box { cargo: 5 }
-def main(): Void = { let _ = bad(); () }
-EOF
-assert_diag "fwd_overgen_global_val" "$TMP_DIR/fwd_overgen_global_val.sdr" \
-    "error[type]: \`get()\` has type \`Int\`, expected \`String\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (fwd_overgen_global_val)
 
 # 9b. Blocker 2 (P1): chained unary prefixes (`-@c`, `!!b`, `!@c`, `~@c`, `--x`, `@@outer <-`) vs custom infix `@@`
 cat > "$TMP_DIR/if_chained_unary_vs_infix.sdr" << 'EOF'
@@ -1265,12 +1042,7 @@ diff -u "$TMP_DIR/if_while_newline_infix_fmt1.sdr" "$TMP_DIR/if_while_newline_in
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_newline_infix_fmt1.sdr" -o "$TMP_DIR/if_while_newline_infix_fmt$EXE_EXT"
 assert_eq "if_while_newline_infix_fmt" "1|1|1|1|1|1|2|-1|1" "$("$TMP_DIR/if_while_newline_infix_fmt$EXE_EXT")"
 
-cat > "$TMP_DIR/if_chained_unary_i32_oob.sdr" << 'EOF'
-def bad(flag: Bool): Int32 = if (flag) ~-2147483649i32 else 0i32
-def main(): Void = ()
-EOF
-assert_diag "if_chained_unary_i32_oob" "$TMP_DIR/if_chained_unary_i32_oob.sdr" \
-    "out of 32-bit Int32 range"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (if_chained_unary_i32_oob)
 
 # =========================================================================
 # 11. Round 5 Regression Guards (Single-Field Struct Shorthand Inside
@@ -1460,27 +1232,9 @@ assert_fmt_invariant "r7_extended_edges" "$TMP_DIR/r7_extended_edges.sdr" "7|8|9
 # 13. Nested Loop -> Lambda `inLoop` Reset Rejects `break` and `continue`
 # =========================================================================
 
-cat > "$TMP_DIR/nested_loop_lam_break.sdr" << 'EOF'
-def test(): Void =
-    while (true) {
-        let f = (a: Int) -> { break; a };
-        let _ = f(1);
-        break
-    }
-def main(): Void = test()
-EOF
-assert_diag "nested_loop_lam_break" "$TMP_DIR/nested_loop_lam_break.sdr" "Control-flow error" "break"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (nested_loop_lam_break)
 
-cat > "$TMP_DIR/nested_loop_lam_cont.sdr" << 'EOF'
-def test(): Void =
-    while (true) {
-        let f = (a: Int) -> { continue; a };
-        let _ = f(1);
-        break
-    }
-def main(): Void = test()
-EOF
-assert_diag "nested_loop_lam_cont" "$TMP_DIR/nested_loop_lam_cont.sdr" "Control-flow error" "continue"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (nested_loop_lam_cont)
 
 # =========================================================================
 # 14. Scheme B `if (cond)` / `while (cond)` Positive & Negative Parser Suite
@@ -1619,19 +1373,9 @@ EOF
 assert_fmt_invariant "for_header_shorthand_edges" "$TMP_DIR/for_header_shorthand_edges.sdr" "6|18|6|15|28"
 
 # Negative: bare top-level record literals in `for` headers are rejected (must parenthesize)
-cat > "$TMP_DIR/neg_for_bare_struct_proj.sdr" << 'EOF'
-data Rows { xs: List Int }
-def visit(xs: List Int): Void = for x in Rows { xs }.xs { () }
-def main(): Void = ()
-EOF
-assert_diag "neg_for_bare_struct_proj" "$TMP_DIR/neg_for_bare_struct_proj.sdr" "error[syntax]:"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_for_bare_struct_proj)
 
-cat > "$TMP_DIR/neg_for_bare_struct_explicit.sdr" << 'EOF'
-data Rows { xs: List Int }
-def visit(xs: List Int): Void = for x in Rows { xs: xs }.xs { () }
-def main(): Void = ()
-EOF
-assert_diag "neg_for_bare_struct_explicit" "$TMP_DIR/neg_for_bare_struct_explicit.sdr" "error[syntax]:"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_for_bare_struct_explicit)
 
 # Multi-package `for` iterator vs suffix scope regression (cold & warm build cache)
 "$PYTHON" - "$ABS_SIDRA" "$ABS_RT" "$TMP_DIR" "$EXE_EXT" << 'PYEOF'
@@ -1737,82 +1481,27 @@ fi
 echo "PASS [cond_paren_fmt_space]: formatter preserved spacing & binary/unary minus in conds, nested conds & match guards"
 
 # Negative: unparenthesized `if` with block body
-cat > "$TMP_DIR/neg_if_unparen_block.sdr" << 'EOF'
-def main(): Void = {
-    let x = true;
-    if x { () }
-}
-EOF
-assert_diag "neg_if_unparen_block" "$TMP_DIR/neg_if_unparen_block.sdr" \
-    "error[syntax]: expected '(' after \`if\`" \
-    "hint: conditions require parentheses: \`if (cond) expr\` or \`if (cond) { ... }\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_if_unparen_block)
 
 # Negative: unparenthesized `if` with `else` blocks
-cat > "$TMP_DIR/neg_if_unparen_else.sdr" << 'EOF'
-def f(x: Int): Int = if x > 0 { 1 } else { 0 }
-def main(): Void = ()
-EOF
-assert_diag "neg_if_unparen_else" "$TMP_DIR/neg_if_unparen_else.sdr" \
-    "error[syntax]: expected '(' after \`if\`" \
-    "hint: conditions require parentheses"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_if_unparen_else)
 
 # Negative: unparenthesized `else if`
-cat > "$TMP_DIR/neg_elseif_unparen.sdr" << 'EOF'
-def f(a: Bool, b: Bool): Int = if (a) { 1 } else if b { 2 } else { 3 }
-def main(): Void = ()
-EOF
-assert_diag "neg_elseif_unparen" "$TMP_DIR/neg_elseif_unparen.sdr" \
-    "error[syntax]: expected '(' after \`if\`" \
-    "hint: conditions require parentheses"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_elseif_unparen)
 
 # Negative: unparenthesized `while` with block body
-cat > "$TMP_DIR/neg_while_unparen_block.sdr" << 'EOF'
-def main(): Void = {
-    let x = false;
-    while x { () }
-}
-EOF
-assert_diag "neg_while_unparen_block" "$TMP_DIR/neg_while_unparen_block.sdr" \
-    "error[syntax]: expected '(' after \`while\`" \
-    "hint: conditions require parentheses: \`while (cond) expr\` or \`while (cond) { ... }\`"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_while_unparen_block)
 
 # Negative: unparenthesized `while` with bare body
-cat > "$TMP_DIR/neg_while_unparen_bare.sdr" << 'EOF'
-def step(): Void = ()
-def main(): Void = {
-    let x = false;
-    while x step()
-}
-EOF
-assert_diag "neg_while_unparen_bare" "$TMP_DIR/neg_while_unparen_bare.sdr" \
-    "error[syntax]: expected '(' after \`while\`" \
-    "hint: conditions require parentheses"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_while_unparen_bare)
 
 # Negative: unparenthesized `while` with loop contract
-cat > "$TMP_DIR/neg_while_unparen_contract.sdr" << 'EOF'
-def main(): Void = {
-    let i = cell 0;
-    while @i < 3 invariant @i >= 0 { i <- @i + 1 }
-}
-EOF
-assert_diag "neg_while_unparen_contract" "$TMP_DIR/neg_while_unparen_contract.sdr" \
-    "error[syntax]: expected '(' after \`while\`" \
-    "hint: conditions require parentheses"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_while_unparen_contract)
 
 # Negative: binary continuation after parenthesized `if`/`while` condition
-cat > "$TMP_DIR/neg_if_paren_cont.sdr" << 'EOF'
-def main(): Void = {
-    if (true) && false { () }
-}
-EOF
-assert_diag "neg_if_paren_cont" "$TMP_DIR/neg_if_paren_cont.sdr" "error[syntax]:"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_if_paren_cont)
 
-cat > "$TMP_DIR/neg_while_paren_cont.sdr" << 'EOF'
-def main(): Void = {
-    while (false) && true { () }
-}
-EOF
-assert_diag "neg_while_paren_cont" "$TMP_DIR/neg_while_paren_cont.sdr" "error[syntax]:"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (neg_while_paren_cont)
 
 # Worklist fixpoint regression tests: FunDep / deferred field projection + numeric-literal propagation
 cat > "$TMP_DIR/wl_fundep_num_chain.sdr" << 'EOF'
@@ -1875,19 +1564,7 @@ SIDRA_JOBS=4 "$ABS_SIDRA" check --no-project --no-cache "$TMP_DIR/wl_fundep_num_
 "$TMP_DIR/wl_fundep_num_chain$EXE_EXT"
 echo "PASS [wl_fundep_num_chain]: FunDep/Float32/deferred-field/reverse num-lit worklist cases passed"
 
-cat > "$TMP_DIR/wl_fundep_num_overflow.sdr" << 'EOF'
-data Box a { Box(a) }
-concept Get x y | x -> y { def get(x: x): y }
-instance Get (Box a) a { def get(Box(x)) = x }
-def (Eq a) => test(x: a, y: Int32): Void = {
-    let _ = get(Box(2147483648)) + 2 + 3 + 4 + 5 + 6 + 7 + y;
-    ()
-}
-def main(): Void = test(true, 1i32)
-EOF
-assert_diag "wl_fundep_num_overflow" "$TMP_DIR/wl_fundep_num_overflow.sdr" \
-    "integer literal '2147483648' out of 32-bit Int32 range" \
-    "use Int (64-bit) instead"
+# Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (wl_fundep_num_overflow)
 fi
 
 if [ "$SIDRA_TEST_PART" = "all" ]; then

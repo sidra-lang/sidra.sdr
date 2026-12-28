@@ -575,178 +575,59 @@ echo "PASS [pos_ffi_o0]"
 PASS=$((PASS + 1))
 
 # 2. Negative compile-time checks
-cat > "$TMP_DIR/neg_cell_bool.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell Bool): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_bool" "$TMP_DIR/neg_cell_bool.sdr" "hint: use 'Cell Int32' or 'Cell Char'"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_bool)
 
-cat > "$TMP_DIR/neg_cell_struct_bool.sdr" <<'EOF'
-extern data BadFlags { ok: Bool, code: Int32 }
-extern "c_bad" def cBad(p: Cell BadFlags): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_struct_bool" "$TMP_DIR/neg_cell_struct_bool.sdr" "Cell Bool.*i1"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_struct_bool)
 
-cat > "$TMP_DIR/neg_cell_newtype_bool.sdr" <<'EOF'
-data BoolWrap(Bool)
-extern "c_bad" def cBad(p: Cell BoolWrap): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_newtype_bool" "$TMP_DIR/neg_cell_newtype_bool.sdr" "Cell Bool.*i1"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_newtype_bool)
 
-cat > "$TMP_DIR/neg_cell_string.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell String): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_string" "$TMP_DIR/neg_cell_string.sdr" "Cell String.*cannot be used"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_string)
 
-cat > "$TMP_DIR/neg_cell_opt_string.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell (Option String)): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_opt_string" "$TMP_DIR/neg_cell_opt_string.sdr" "hint: only 'Cell \(Option Ptr\)'"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_opt_string)
 
-cat > "$TMP_DIR/neg_cell_opt_int.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell (Option Int)): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_opt_int" "$TMP_DIR/neg_cell_opt_int.sdr" "hint: only 'Cell \(Option Ptr\)'"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_opt_int)
 
-cat > "$TMP_DIR/neg_cell_bytes.sdr" <<'EOF'
-use std.bytes.Bytes
-extern "c_bad" def cBad(p: Cell Bytes): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_bytes" "$TMP_DIR/neg_cell_bytes.sdr" "Cell.*Bytes.*cannot be used"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_bytes)
 
-cat > "$TMP_DIR/neg_cell_list.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell (List Int)): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_list" "$TMP_DIR/neg_cell_list.sdr" "Cell.*List.*Int.*cannot be used"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_list)
 
-cat > "$TMP_DIR/neg_cell_foreign_ptr.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell ForeignPtr): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_foreign_ptr" "$TMP_DIR/neg_cell_foreign_ptr.sdr" "Cell ForeignPtr.*cannot be used"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_foreign_ptr)
 
-cat > "$TMP_DIR/neg_cell_nested.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell (Cell Int)): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_nested" "$TMP_DIR/neg_cell_nested.sdr" "Cell Cell.*cannot be used"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_nested)
 
-cat > "$TMP_DIR/neg_cell_poly.sdr" <<'EOF'
-extern "c_bad" def cBad(p: Cell a): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_poly" "$TMP_DIR/neg_cell_poly.sdr" "polymorphic 'Cell"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_poly)
 
-cat > "$TMP_DIR/neg_ret_bytes.sdr" <<'EOF'
-use std.bytes.Bytes
-extern "c_bad" def cBad(): Bytes
-def main(): Void = ()
-EOF
-expect_check_err "neg_ret_bytes" "$TMP_DIR/neg_ret_bytes.sdr" "'Bytes' cannot be used as an 'extern' return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_bytes)
 
-cat > "$TMP_DIR/neg_ret_bytes_newtype.sdr" <<'EOF'
-use std.bytes.Bytes
-data MyBytes(Bytes)
-extern "c_bad" def cBad(): MyBytes
-def main(): Void = ()
-EOF
-expect_check_err "neg_ret_bytes_newtype" "$TMP_DIR/neg_ret_bytes_newtype.sdr" "'Bytes' cannot be used as an 'extern' return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_bytes_newtype)
 
-cat > "$TMP_DIR/neg_ret_cell.sdr" <<'EOF'
-extern "c_bad" def cBad(): Cell Int32
-def main(): Void = ()
-EOF
-expect_check_err "neg_ret_cell" "$TMP_DIR/neg_ret_cell.sdr" "cannot be used as an 'extern' return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_ret_cell)
 
-cat > "$TMP_DIR/neg_extern_ptr_cell_bool.sdr" <<'EOF'
-extern ptr def cBad(fp: Ptr, p: Cell Bool): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_extern_ptr_cell_bool" "$TMP_DIR/neg_extern_ptr_cell_bool.sdr" "Cell Bool.*i1"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_extern_ptr_cell_bool)
 
 # P1-4: Simd inside Cell (and extern data containing Simd) violates 16B/32B alignment
-cat > "$TMP_DIR/neg_cell_simd_128.sdr" <<'EOF'
-use std.simd.F32x4
-extern "c_bad" def cBad(p: Cell F32x4): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_simd_128" "$TMP_DIR/neg_cell_simd_128.sdr" "8-byte alignment.*SIMD"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_simd_128)
 
-cat > "$TMP_DIR/neg_cell_simd_256.sdr" <<'EOF'
-use std.simd.I64x4
-extern "c_bad" def cBad(p: Cell I64x4): Void
-def main(): Void = ()
-EOF
-expect_check_err "neg_cell_simd_256" "$TMP_DIR/neg_cell_simd_256.sdr" "8-byte alignment.*SIMD"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cell_simd_256)
 
 # P1-2: pub extern export & sys.ffi.fnPtrTyped reject Bytes, ForeignPtr, and invalid Cell payloads/returns
-cat > "$TMP_DIR/neg_exp_bytes_param.sdr" <<'EOF'
-use std.bytes.Bytes
-pub extern "c_exp" def cExp(b: Bytes): Void = ()
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_bytes_param" "$TMP_DIR/neg_exp_bytes_param.sdr" "'Bytes' cannot be used as a parameter"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_bytes_param)
 
-cat > "$TMP_DIR/neg_exp_bytes_ret.sdr" <<'EOF'
-use std.bytes.{Bytes, bytesNew}
-pub extern "c_exp" def cExp(): Bytes = bytesNew()
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_bytes_ret" "$TMP_DIR/neg_exp_bytes_ret.sdr" "'Bytes' cannot be used as a return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_bytes_ret)
 
-cat > "$TMP_DIR/neg_exp_fp_param.sdr" <<'EOF'
-pub extern "c_exp" def cExp(p: ForeignPtr): Void = ()
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_fp_param" "$TMP_DIR/neg_exp_fp_param.sdr" "'ForeignPtr' cannot be used as a parameter"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_fp_param)
 
-cat > "$TMP_DIR/neg_exp_fp_ret.sdr" <<'EOF'
-use sys.ffi.foreignAlloc
-pub extern "c_exp" def cExp(): ForeignPtr = foreignAlloc(8)
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_fp_ret" "$TMP_DIR/neg_exp_fp_ret.sdr" "'ForeignPtr' cannot be used as a return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_fp_ret)
 
-cat > "$TMP_DIR/neg_exp_cell_bool.sdr" <<'EOF'
-pub extern "c_exp" def cExp(c: Cell Bool): Void = ()
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_cell_bool" "$TMP_DIR/neg_exp_cell_bool.sdr" "Cell Bool.*i1"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_cell_bool)
 
-cat > "$TMP_DIR/neg_exp_cell_ret.sdr" <<'EOF'
-pub extern "c_exp" def cExp(): Cell Int32 = cell 0i32
-def main(): Void = ()
-EOF
-expect_check_err "neg_exp_cell_ret" "$TMP_DIR/neg_exp_cell_ret.sdr" "cannot be used as a return type"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_exp_cell_ret)
 
-cat > "$TMP_DIR/neg_cb_bytes.sdr" <<'EOF'
-use std.bytes.Bytes
-use sys.ffi.fnPtrTyped
-def cb(b: Bytes): Void = ()
-def main(): Void = { let _ = fnPtrTyped(cb); () }
-EOF
-expect_check_err "neg_cb_bytes" "$TMP_DIR/neg_cb_bytes.sdr" "'Bytes' cannot be used as a parameter"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_bytes)
 
-cat > "$TMP_DIR/neg_cb_fp.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-def cb(p: ForeignPtr): Void = ()
-def main(): Void = { let _ = fnPtrTyped(cb); () }
-EOF
-expect_check_err "neg_cb_fp" "$TMP_DIR/neg_cb_fp.sdr" "'ForeignPtr' cannot be used as a parameter"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_fp)
 
-cat > "$TMP_DIR/neg_cb_cell_bool.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-def cb(c: Cell Bool): Void = ()
-def main(): Void = { let _ = fnPtrTyped(cb); () }
-EOF
-expect_check_err "neg_cb_cell_bool" "$TMP_DIR/neg_cb_cell_bool.sdr" "Cell Bool.*i1"
+# Migrated 1 case(s) to tests/cases/migrated/ffi_auto_pin_out_param/ (neg_cb_cell_bool)
 
 # 3. Multi-target rejections: JS & WasmGC
 cat > "$TMP_DIR/target_bytes.sdr" <<'EOF'

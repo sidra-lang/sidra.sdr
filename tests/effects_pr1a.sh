@@ -24,223 +24,36 @@ expect_check_err() {
 # 1. Parser, Contextual Keywords & Positive Effect Inference
 # ============================================================================
 
-cat > "$TMP_DIR/t01_syntax_and_compat.sdr" << 'EOF'
-pub effect Clock {
-    def nowMs(): Int,
-}
-
-pub effect State s {
-    def get(): s,
-    def put(v: s): Void,
-}
-
-pub effect Yield a {
-    def yield(v: a): Void,
-}
-
-pub effect Fail e {
-    def raise(err: e): Int,
-}
-
-// Zero-keyword compatibility: `effect` as local/pattern var (incl. guard like escape.sdr:886) & `handle` field
-data HandleBox {
-    handle: Int,
-    effect: Int,
-}
-
-def compatPattern(x: Int): Int = match x {
-    effect if (effect > 0) -> effect,
-    _ -> 0,
-}
-
-def compatField(b: HandleBox): Int = b.handle + b.effect
-
-// Pure function with explicit `/ {}` and arrow cap + effect row syntax
-def pureFn(f: () ->[Send] Int / {}): Int / {} = f()
-
-def useClock(): Int / Clock = Clock.nowMs()
-
-def useStateAndClock(): Int / {Clock, State Int} = {
-    let cur = State.get();
-    let t = Clock.nowMs();
-    State.put(cur + t);
-    State.get()
-}
-
-def withClock(now: Int, f: () -> a / {Clock | e}): a / e =
-    match f() {
-        effect Clock.nowMs() -> resume(now),
-    }
-
-def withState(init: s, f: () -> a / {State s | e}): (a, s) / e = {
-    let st = cell init;
-    let res = match f() {
-        v -> v,
-        effect State.get() -> resume(@st),
-        effect State.put(nv) -> { st <- nv; resume(()) },
-    };
-    (res, @st)
-}
-
-def withFail(fallback: Int, f: () -> Int / {Fail String | e}): Int / e =
-    match f() {
-        effect Fail.raise(msg) if (strLen(msg) == 0) -> fallback,
-        effect Fail.raise(_) -> fallback + 1,
-    }
-
-// Explicit continuation binder `, k` with 3-param `Resume a r e`
-def invokeResume(k: Resume Int Int e, v: Int): Int / e = resumeWith(k, v)
-
-def withClockExplicitK(now: Int, f: () -> Int / {Clock | e}): Int / e =
-    match f() {
-        effect Clock.nowMs(), k -> invokeResume(k, now),
-    }
-
-// First-class effect operation value
-use std.list.{listMap}
-def yieldAll(xs: List Int): List Void / Yield Int = listMap(xs, Yield.yield)
-
-// Effect subtyping & branch/list join in BOTH orders
-def pureZero(): Int = 0
-def branchA(c: Bool): () -> Int / Clock = if (c) pureZero else useClock
-def branchB(c: Bool): () -> Int / Clock = if (c) useClock else pureZero
-def listJoinA(): List (() -> Int / Clock) = [pureZero, useClock]
-def listJoinB(): List (() -> Int / Clock) = [useClock, pureZero]
-
-// Carafe UI callback pattern: omitted `/ ...` on HOF param stored in pure struct solves silently to `{}`
-data Button {
-    label: String,
-    onClick: () -> Void,
-}
-
-def mkButton(label: String, onClick: () -> Void): Button =
-    Button { label: label, onClick: onClick }
-
-def useButton(): Button = mkButton("OK", () -> ())
-
-// Carafe `signal.Live` pattern: callback BOTH directly called AND passed to a concept instance on `() -> a`
-concept Live s a {
-    def readLive(src: s): a,
-}
-instance Live (() -> a) a {
-    def readLive(src) = src()
-}
-def bindLive(src: s): a = readLive(src)
-def carafeLivePattern(styleFn: () -> Int): Int = {
-    let init = styleFn();
-    init + bindLive(styleFn)
-}
-
-// Unannotated polymorphic HOFs: propagate callback effects without annotations
-def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
-def runBoth(f: () -> Int, g: () -> Int): (Int, Int) = (f(), g())
-
-def hofPureUse(): Int = applyTwice(x -> x + 1, 10)
-def hofEffUse(): Int / Clock = applyTwice(x -> x + Clock.nowMs(), 10)
-def hofMultiUse(): (Int, Int) / {Clock, State Int} = runBoth(() -> Clock.nowMs(), () -> State.get())
-
-def main(): Int = {
-    let a = compatPattern(5) + compatField(HandleBox { handle: 1, effect: 2 });
-    let b = withClock(100, () -> useClock());
-    let (c, _) = withState(10, () -> withClock(5, () -> useStateAndClock()));
-    let d = withClockExplicitK(7, () -> hofEffUse());
-    let e = withFail(0, () -> Fail.raise("boom"));
-    let _ = useButton();
-    let _ = hofPureUse();
-    a + b + c + d + e
-}
-EOF
-expect_check_ok "t01_syntax_and_positive_inference" "$TMP_DIR/t01_syntax_and_compat.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t01_syntax_and_positive_inference)
 
 # ============================================================================
 # 2. Negative Diagnostics & Soundness Checks
 # ============================================================================
 
 # 2a. Unhandled effect in pure def
-cat > "$TMP_DIR/t02a_unhandled.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(): Int = Clock.nowMs()
-EOF
-expect_check_err "t02a_unhandled_effect" "$TMP_DIR/t02a_unhandled.sdr" "error\[effect\].*unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02a_unhandled_effect)
 
 # 2b. Unhandled concrete effect in HOF omitting `/ ...`
-cat > "$TMP_DIR/t02b_hof_concrete_leak.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def badHof(f: () -> Int): Int = {
-    let _ = Clock.nowMs();
-    f()
-}
-EOF
-expect_check_err "t02b_hof_concrete_leak" "$TMP_DIR/t02b_hof_concrete_leak.sdr" "error\[effect\].*unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02b_hof_concrete_leak)
 
 # 2c. Incomplete handler missing an operation
-cat > "$TMP_DIR/t02c_incomplete_handler.sdr" << 'EOF'
-effect State s {
-    def get(): s,
-    def put(v: s): Void,
-}
-def bad(f: () -> Int / State Int): Int =
-    match f() {
-        effect State.get() -> resume(0),
-    }
-EOF
-expect_check_err "t02c_incomplete_handler" "$TMP_DIR/t02c_incomplete_handler.sdr" "error\[effect\].*incomplete handler for effect 'State': missing unguarded arm for 'put'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02c_incomplete_handler)
 
 # 2d. Duplicate unguarded effect arm
-cat > "$TMP_DIR/t02d_dup_arm.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(f: () -> Int / Clock): Int =
-    match f() {
-        effect Clock.nowMs() -> resume(1),
-        effect Clock.nowMs() -> resume(2),
-    }
-EOF
-expect_check_err "t02d_dup_arm" "$TMP_DIR/t02d_dup_arm.sdr" "error\[effect\].*duplicate handler arm for 'Clock\.nowMs'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02d_dup_arm)
 
 # 2e. Wrong operation argument count in handler
-cat > "$TMP_DIR/t02e_wrong_arity.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(f: () -> Int / Clock): Int =
-    match f() {
-        effect Clock.nowMs(x) -> resume(x),
-    }
-EOF
-expect_check_err "t02e_wrong_arity" "$TMP_DIR/t02e_wrong_arity.sdr" "error\[effect\].*expects 0 argument"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02e_wrong_arity)
 
 # 2f. Kind errors: non-effect in row, effect in value position, missing effect type arg
-cat > "$TMP_DIR/t02f_kind_non_eff.sdr" << 'EOF'
-def bad(): Int / Int = 0
-EOF
-expect_check_err "t02f_kind_non_eff_in_row" "$TMP_DIR/t02f_kind_non_eff.sdr" "Kind mismatch"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02f_kind_non_eff_in_row)
 
-cat > "$TMP_DIR/t02g_kind_eff_as_val.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(x: Clock): Int = 0
-EOF
-expect_check_err "t02g_kind_eff_in_value_pos" "$TMP_DIR/t02g_kind_eff_as_val.sdr" "Kind mismatch"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02g_kind_eff_in_value_pos)
 
-cat > "$TMP_DIR/t02h_kind_missing_arg.sdr" << 'EOF'
-effect Fail e { def raise(err: e): Int }
-def bad(): Int / Fail = 0
-EOF
-expect_check_err "t02h_kind_missing_eff_arg" "$TMP_DIR/t02h_kind_missing_arg.sdr" "Kind mismatch"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02h_kind_missing_eff_arg)
 
 # 2i. 3-param `Resume a r e` soundness: outer effect row `Clock` CANNOT be resumed in a pure function
-cat > "$TMP_DIR/t02i_resume_soundness.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-effect Clock { def nowMs(): Int }
-
-def runPure(k: Resume Int Int {}): Int = resumeWith(k, 1)
-
-def bad(f: () -> Int / {Ask, Clock}): Int / Clock =
-    match f() {
-        effect Ask.ask(), k -> {
-            let _ = Clock.nowMs();
-            runPure(k)
-        },
-    }
-EOF
-expect_check_err "t02i_resume_3param_soundness" "$TMP_DIR/t02i_resume_soundness.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02i_resume_3param_soundness)
 
 # 2j. `!Send (Resume a r e)` prevents sending continuation across `fiberSpawn`
 cat > "$TMP_DIR/t02j_resume_not_send.sdr" << 'EOF'
@@ -255,13 +68,7 @@ EOF
 expect_check_err "t02j_resume_not_send" "$TMP_DIR/t02j_resume_not_send.sdr" "Send.*Resume|Resume.*Send"
 
 # 2k. `fiberSpawn` rejects effectful closure
-cat > "$TMP_DIR/t02k_fiber_pure.sdr" << 'EOF'
-use std.conc.{fiberSpawn, fiberAwait}
-effect Clock { def nowMs(): Int }
-
-def bad(): Int / Clock = fiberAwait(fiberSpawn(() -> Clock.nowMs()))
-EOF
-expect_check_err "t02k_fiberspawn_rejects_effects" "$TMP_DIR/t02k_fiber_pure.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02k_fiberspawn_rejects_effects)
 
 # 2l. `verified def` rejects effectful body and effectful contracts
 cat > "$TMP_DIR/t02l_verified_pure.sdr" << 'EOF'
@@ -337,32 +144,7 @@ expect_check_ok "t03b_order_independence_B" "$TMP_DIR/t03b_order_2.sdr"
 # 4. Compiler Invariant 2: 20-Layer Diamond DAG Effect Propagation (Linear Complexity)
 # ============================================================================
 
-cat > "$TMP_DIR/t04_diamond_dag.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def d0(f: () -> Int): Int = f()
-def d1(f: () -> Int): Int = d0(f) + d0(f)
-def d2(f: () -> Int): Int = d1(f) + d1(f)
-def d3(f: () -> Int): Int = d2(f) + d2(f)
-def d4(f: () -> Int): Int = d3(f) + d3(f)
-def d5(f: () -> Int): Int = d4(f) + d4(f)
-def d6(f: () -> Int): Int = d5(f) + d5(f)
-def d7(f: () -> Int): Int = d6(f) + d6(f)
-def d8(f: () -> Int): Int = d7(f) + d7(f)
-def d9(f: () -> Int): Int = d8(f) + d8(f)
-def d10(f: () -> Int): Int = d9(f) + d9(f)
-def d11(f: () -> Int): Int = d10(f) + d10(f)
-def d12(f: () -> Int): Int = d11(f) + d11(f)
-def d13(f: () -> Int): Int = d12(f) + d12(f)
-def d14(f: () -> Int): Int = d13(f) + d13(f)
-def d15(f: () -> Int): Int = d14(f) + d14(f)
-def d16(f: () -> Int): Int = d15(f) + d15(f)
-def d17(f: () -> Int): Int = d16(f) + d16(f)
-def d18(f: () -> Int): Int = d17(f) + d17(f)
-def d19(f: () -> Int): Int = d18(f) + d18(f)
-def d20(f: () -> Int): Int = d19(f) + d19(f)
-def run(): Int / Clock = d20(() -> Clock.nowMs())
-EOF
-expect_check_ok "t04_20layer_diamond_dag" "$TMP_DIR/t04_diamond_dag.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t04_20layer_diamond_dag)
 
 # ============================================================================
 # 5. Compiler Invariant 3: Shadowing (`Clock` vs `m.Clock`)
@@ -568,20 +350,9 @@ echo "PASS [t07c_verify_rejects_effects]"
 PASS=$((PASS + 1))
 
 # 7d. `requires` clause calling effect & `verified def` containing `ExHandle` rejected
-cat > "$TMP_DIR/t07d_contract_eff.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-verified def badReq(x: Int): Int
-    requires Clock.nowMs() >= 0
-= x
-EOF
-expect_check_err "t07d_contract_rejects_effects" "$TMP_DIR/t07d_contract_eff.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t07d_contract_rejects_effects)
 
-cat > "$TMP_DIR/t07e_verified_handle.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-verified def badHandle(f: () -> Int / Clock): Int =
-    match f() { effect Clock.nowMs() -> resume(0) }
-EOF
-expect_check_err "t07e_verified_rejects_handle" "$TMP_DIR/t07e_verified_handle.sdr" "error\[effect\].*verified function cannot contain an effect handler"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t07e_verified_rejects_handle)
 
 # 8. Large (>= 80 defs) parallel Wave-0 HOF pre-convergence test (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`,
 #    verifying `wave0_hof_ms` fires with `need_seq=0 dep_chg=0` and zero cascade invalidation)
@@ -758,73 +529,19 @@ echo "PASS [t09c_sdri_cached_must_reject_j1_vs_j4]"
 PASS=$((PASS + 1))
 
 # 10. P1-A soundness regressions: `let`-bound lambdas must never prematurely generalize constrained `.$e*`
-cat > "$TMP_DIR/t10a_let_escape.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def pureCaller(): Int / {} = {
-    let h = () -> Clock.nowMs();
-    h()
-}
-EOF
-expect_check_err "t10a_let_lambda_effect_escape" "$TMP_DIR/t10a_let_escape.sdr" "unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10a_let_lambda_effect_escape)
 
-cat > "$TMP_DIR/t10b_let_nested_escape.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def pureCaller(): Int / {} = {
-    let h = () -> { let i = () -> Clock.nowMs(); i() };
-    h()
-}
-EOF
-expect_check_err "t10b_let_nested_lambda_escape" "$TMP_DIR/t10b_let_nested_escape.sdr" "unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10b_let_nested_lambda_escape)
 
-cat > "$TMP_DIR/t10c_let_list_escape.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def pureCaller(): Int = {
-    let h = () -> Clock.nowMs();
-    let hs = [h, h];
-    match hs { Cons(z, _) -> z(), Nil -> 0 }
-}
-EOF
-expect_check_err "t10c_let_list_lambda_escape" "$TMP_DIR/t10c_let_list_escape.sdr" "unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10c_let_list_lambda_escape)
 
-cat > "$TMP_DIR/t10d_let_resume_k_escape.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-pub effect Ask { def ask(): Int, }
-def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask, Clock}): Int / Clock = match g() {
-    effect Ask.ask(), k -> { let esc = (x: Int) -> resumeWith(k, x); c <- Some(esc); 0 },
-}
-EOF
-expect_check_err "t10d_let_resume_k_escape" "$TMP_DIR/t10d_let_resume_k_escape.sdr" "unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10d_let_resume_k_escape)
 
-cat > "$TMP_DIR/t10e_let_resume_implicit_escape.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-pub effect Ask { def ask(): Int, }
-def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask, Clock}): Int / Clock = match g() {
-    effect Ask.ask() -> { let esc = (x: Int) -> resume(x); c <- Some(esc); 0 },
-}
-EOF
-expect_check_err "t10e_let_resume_implicit_escape" "$TMP_DIR/t10e_let_resume_implicit_escape.sdr" "unhandled effect 'Clock'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10e_let_resume_implicit_escape)
 
-cat > "$TMP_DIR/t10f_let_resume_poly_escape.sdr" << 'EOF'
-pub effect Ask { def ask(): Int, }
-def outer(c: Cell (Option (Int -> Int)), g: () -> Int / {Ask | e}): Int / e = match g() {
-    effect Ask.ask(), k -> { let esc = (x: Int) -> resumeWith(k, x); c <- Some(esc); 0 },
-}
-EOF
-expect_check_err "t10f_let_resume_poly_escape" "$TMP_DIR/t10f_let_resume_poly_escape.sdr" "effect row variable 'e' escapes"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10f_let_resume_poly_escape)
 
-cat > "$TMP_DIR/t10g_let_pure_poly_and_uncalled.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def f(): (Int, String) / Clock = {
-    let _ = Clock.nowMs();
-    let id = x -> x;
-    (id(1), id("hi"))
-}
-def uncalledThunk(): Int / {} = {
-    let _h = () -> Clock.nowMs();
-    42
-}
-EOF
-expect_check_ok "t10g_let_pure_poly_and_uncalled_ok" "$TMP_DIR/t10g_let_pure_poly_and_uncalled.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10g_let_pure_poly_and_uncalled_ok)
 
 # 11. P1-B soundness & order-independence regressions: forward-referenced and mutually-recursive HOFs
 check_err_j1_j4() {
@@ -963,312 +680,60 @@ PASS=$((PASS + 1))
 # ============================================================================
 
 # S0-1a (neg): ImmArray / Task / GCHandle / compositional ADT wrapping ImmArray reject KEff subeffecting
-cat > "$TMP_DIR/t12a_immarray_keff_inv.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(xs: ImmArray (() -> Int / {})): ImmArray (() -> Int / Clock) = xs
-EOF
-expect_check_err "t12a_s01_immarray_keff_inv" "$TMP_DIR/t12a_immarray_keff_inv.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12a_s01_immarray_keff_inv)
 
-cat > "$TMP_DIR/t12b_task_keff_inv.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(t: Task (() -> Int / {})): Task (() -> Int / Clock) = t
-EOF
-expect_check_err "t12b_s01_task_keff_inv" "$TMP_DIR/t12b_task_keff_inv.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12b_s01_task_keff_inv)
 
-cat > "$TMP_DIR/t12c_gchandle_keff_inv.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def bad(h: GCHandle (() -> Int / {})): GCHandle (() -> Int / Clock) = h
-EOF
-expect_check_err "t12c_s01_gchandle_keff_inv" "$TMP_DIR/t12c_gchandle_keff_inv.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12c_s01_gchandle_keff_inv)
 
-cat > "$TMP_DIR/t12d_adt_immarray_keff_inv.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-data Holder a { items: ImmArray a }
-def bad(h: Holder (() -> Int / {})): Holder (() -> Int / Clock) = h
-EOF
-expect_check_err "t12d_s01_adt_immarray_keff_inv" "$TMP_DIR/t12d_adt_immarray_keff_inv.sdr" "error\[effect\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12d_s01_adt_immarray_keff_inv)
 
 # S0-1b (pos): KCap covariance preserved on ImmArray/Task/GCHandle AND Resume flows through fresh var
-cat > "$TMP_DIR/t12e_s01_pos_kcap_and_resume_fresh.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def id(x) = x
-def okImmCap(xs: ImmArray (() ->[Send] Int)): ImmArray (() -> Int) = id(xs)
-def okTaskCap(t: Task (() ->[Send] Int)): Task (() -> Int) = id(t)
-def okHandleCap(h: GCHandle (() ->[Send] Int)): GCHandle (() -> Int) = id(h)
-def okResumeFresh(k: Resume Int Int {}): Resume Int Int Clock = id(k)
-EOF
-expect_check_ok "t12e_s01_pos_kcap_and_resume_fresh" "$TMP_DIR/t12e_s01_pos_kcap_and_resume_fresh.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12e_s01_pos_kcap_and_resume_fresh)
 
 # S0-4a (pos & neg): Full Maranget exhaustiveness on effect arms (multi-arm patterns allowed, incomplete rejected)
-cat > "$TMP_DIR/t12f_s04_multi_arm_ok.sdr" << 'EOF'
-effect Cmd {
-    def runBool(b: Bool): Int,
-    def runOpt(o: Option Int): Int,
-}
-def ok(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.runBool(true) -> resume(1),
-        effect Cmd.runBool(false) -> resume(2),
-        effect Cmd.runOpt(Some(x)) -> resume(x + 1),
-        effect Cmd.runOpt(None) -> resume(0),
-    }
-EOF
-expect_check_ok "t12f_s04_multi_arm_ok" "$TMP_DIR/t12f_s04_multi_arm_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12f_s04_multi_arm_ok)
 
-cat > "$TMP_DIR/t12g_s04_incomplete_single_pat.sdr" << 'EOF'
-effect Cmd { def run(b: Bool): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(true) -> resume(1),
-    }
-EOF
-expect_check_err "t12g_s04_incomplete_single_pat" "$TMP_DIR/t12g_s04_incomplete_single_pat.sdr" "error\[effect\].*Non-exhaustive pattern match in effect handler.*Cmd\.run.*missing case: false"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12g_s04_incomplete_single_pat)
 
-cat > "$TMP_DIR/t12h_s04_incomplete_multi_arg.sdr" << 'EOF'
-effect PairOp { def op(a: Bool, b: Bool): Int }
-def bad(f: () -> Int / PairOp): Int =
-    match f() {
-        effect PairOp.op(true, _) -> resume(1),
-        effect PairOp.op(false, false) -> resume(2),
-    }
-EOF
-expect_check_err "t12h_s04_incomplete_multi_arg" "$TMP_DIR/t12h_s04_incomplete_multi_arg.sdr" "error\[effect\].*Non-exhaustive pattern match in effect handler.*PairOp\.op"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12h_s04_incomplete_multi_arg)
 
-cat > "$TMP_DIR/t12i_s04_dup_after_wild.sdr" << 'EOF'
-effect Cmd { def run(b: Bool): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(_) -> resume(1),
-        effect Cmd.run(true) -> resume(2),
-    }
-EOF
-expect_check_err "t12i_s04_dup_after_wild" "$TMP_DIR/t12i_s04_dup_after_wild.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i_s04_dup_after_wild)
 
-cat > "$TMP_DIR/t12i2_s04_dup_bool_lit.sdr" << 'EOF'
-effect Cmd { def run(b: Bool): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(true) -> resume(1),
-        effect Cmd.run(true) -> resume(2),
-        effect Cmd.run(false) -> resume(3),
-    }
-EOF
-expect_check_err "t12i2_s04_dup_bool_lit" "$TMP_DIR/t12i2_s04_dup_bool_lit.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i2_s04_dup_bool_lit)
 
-cat > "$TMP_DIR/t12i3_s04_dup_ctor.sdr" << 'EOF'
-effect OptOp { def op(o: Option Int): Int }
-def bad(f: () -> Int / OptOp): Int =
-    match f() {
-        effect OptOp.op(Some(x)) -> resume(x),
-        effect OptOp.op(Some(y)) -> resume(y + 1),
-        effect OptOp.op(None) -> resume(0),
-    }
-EOF
-expect_check_err "t12i3_s04_dup_ctor" "$TMP_DIR/t12i3_s04_dup_ctor.sdr" "error\[effect\].*duplicate handler arm for 'OptOp\.op'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i3_s04_dup_ctor)
 
-cat > "$TMP_DIR/t12i4_s04_redundant_after_exhaustive.sdr" << 'EOF'
-effect Cmd { def run(b: Bool): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(true) -> resume(1),
-        effect Cmd.run(false) -> resume(2),
-        effect Cmd.run(_) -> resume(3),
-    }
-EOF
-expect_check_err "t12i4_s04_redundant_after_exhaustive" "$TMP_DIR/t12i4_s04_redundant_after_exhaustive.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i4_s04_redundant_after_exhaustive)
 
-cat > "$TMP_DIR/t12i5_s04_unreachable_guarded_after_unguarded.sdr" << 'EOF'
-effect Cmd { def run(b: Bool): Int }
-def bad(flag: Bool, f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(true) -> resume(1),
-        effect Cmd.run(true) if flag -> resume(2),
-        effect Cmd.run(false) -> resume(3),
-    }
-EOF
-expect_check_err "t12i5_s04_unreachable_guarded_after_unguarded" "$TMP_DIR/t12i5_s04_unreachable_guarded_after_unguarded.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i5_s04_unreachable_guarded_after_unguarded)
 
-cat > "$TMP_DIR/t12i6_s04_dup_int_lit.sdr" << 'EOF'
-effect IntOp { def op(n: Int): Int }
-def bad(f: () -> Int / IntOp): Int =
-    match f() {
-        effect IntOp.op(1) -> resume(10),
-        effect IntOp.op(1) -> resume(20),
-        effect IntOp.op(_) -> resume(0),
-    }
-EOF
-expect_check_err "t12i6_s04_dup_int_lit" "$TMP_DIR/t12i6_s04_dup_int_lit.sdr" "error\[effect\].*duplicate handler arm for 'IntOp\.op'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i6_s04_dup_int_lit)
 
-cat > "$TMP_DIR/t12i7_s04_dup_zero_arg_guarded.sdr" << 'EOF'
-effect Tick { def tick(): Int }
-def bad(flag: Bool, f: () -> Int / Tick): Int =
-    match f() {
-        effect Tick.tick() -> resume(1),
-        effect Tick.tick() if flag -> resume(2),
-    }
-EOF
-expect_check_err "t12i7_s04_dup_zero_arg_guarded" "$TMP_DIR/t12i7_s04_dup_zero_arg_guarded.sdr" "error\[effect\].*duplicate handler arm for 'Tick\.tick'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i7_s04_dup_zero_arg_guarded)
 
-cat > "$TMP_DIR/t12i8_s04_guarded_before_fallback_ok.sdr" << 'EOF'
-effect Cmd {
-    def runBool(b: Bool): Int,
-    def runOpt(o: Option Int): Int,
-}
-def ok(flag: Bool, f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.runBool(true) if flag -> resume(10),
-        effect Cmd.runBool(true) -> resume(1),
-        effect Cmd.runBool(false) -> resume(2),
-        effect Cmd.runOpt(Some(1)) -> resume(100),
-        effect Cmd.runOpt(Some(x)) if x > 0 -> resume(x + 1),
-        effect Cmd.runOpt(Some(_)) -> resume(-1),
-        effect Cmd.runOpt(None) -> resume(0),
-    }
-EOF
-expect_check_ok "t12i8_s04_guarded_before_fallback_ok" "$TMP_DIR/t12i8_s04_guarded_before_fallback_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i8_s04_guarded_before_fallback_ok)
 
 # R2 P1 regressions: recursive ADT wildcard columns (both ctor orders, duplicates, unreachable guards,
 # nested tuples, irregular recursion, and wide wildcard prefixes) must terminate and classify accurately.
-cat > "$TMP_DIR/t12i9_s04_rec_adt_wild_ok.sdr" << 'EOF'
-data ChainA { LinkA(ChainA), EndA }
-data ChainB { EndB, LinkB(ChainB) }
-data Nest a { Wrap(Nest (a, a)), Leaf(a) }
-effect RecCmd {
-    def runA(c: ChainA, b: Bool): Int,
-    def runB(c: ChainB, b: Bool): Int,
-    def runNested(p: (ChainA, (ChainB, Bool))): Int,
-    def runIrreg(n: Nest Int, b: Bool): Int,
-    def runWide(c1: ChainA, c2: ChainB, c3: ChainA, b: Bool): Int,
-}
-def ok(f: () -> Int / RecCmd): Int =
-    match f() {
-        effect RecCmd.runA(_, true) -> resume(1),
-        effect RecCmd.runA(_, false) -> resume(2),
-        effect RecCmd.runB(_, true) -> resume(3),
-        effect RecCmd.runB(_, false) -> resume(4),
-        effect RecCmd.runNested((_, (_, true))) -> resume(5),
-        effect RecCmd.runNested((_, (_, false))) -> resume(6),
-        effect RecCmd.runIrreg(Wrap(_), true) -> resume(7),
-        effect RecCmd.runIrreg(_, true) -> resume(8),
-        effect RecCmd.runIrreg(_, false) -> resume(9),
-        effect RecCmd.runWide(_, _, _, true) -> resume(10),
-        effect RecCmd.runWide(_, _, _, false) -> resume(11),
-    }
-EOF
-expect_check_ok "t12i9_s04_rec_adt_wild_ok" "$TMP_DIR/t12i9_s04_rec_adt_wild_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i9_s04_rec_adt_wild_ok)
 
-cat > "$TMP_DIR/t12i10_s04_rec_adt_dup_link_first.sdr" << 'EOF'
-data Chain { Link(Chain), End }
-effect Cmd { def run(c: Chain, b: Bool): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(_, true) -> resume(1),
-        effect Cmd.run(_, true) -> resume(2),
-        effect Cmd.run(_, false) -> resume(3),
-    }
-EOF
-expect_check_err "t12i10_s04_rec_adt_dup_link_first" "$TMP_DIR/t12i10_s04_rec_adt_dup_link_first.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i10_s04_rec_adt_dup_link_first)
 
-cat > "$TMP_DIR/t12i11_s04_rec_adt_dup_end_first.sdr" << 'EOF'
-data Chain { End, Link(Chain) }
-effect Cmd { def run(c: Chain, b: Bool): Int }
-def bad(flag: Bool, f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run(_, true) -> resume(1),
-        effect Cmd.run(_, true) if flag -> resume(2),
-        effect Cmd.run(_, false) -> resume(3),
-    }
-EOF
-expect_check_err "t12i11_s04_rec_adt_dup_end_first" "$TMP_DIR/t12i11_s04_rec_adt_dup_end_first.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i11_s04_rec_adt_dup_end_first)
 
-cat > "$TMP_DIR/t12i12_s04_rec_adt_complete_sig_dup.sdr" << 'EOF'
-data Chain { Link(Chain), End }
-effect Cmd { def run(p: (Chain, Bool)): Int }
-def bad(f: () -> Int / Cmd): Int =
-    match f() {
-        effect Cmd.run((Link(_), true)) -> resume(1),
-        effect Cmd.run((End, true)) -> resume(2),
-        effect Cmd.run((_, true)) -> resume(3),
-        effect Cmd.run((_, false)) -> resume(4),
-    }
-EOF
-expect_check_err "t12i12_s04_rec_adt_complete_sig_dup" "$TMP_DIR/t12i12_s04_rec_adt_complete_sig_dup.sdr" "error\[effect\].*duplicate handler arm for 'Cmd\.run'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12i12_s04_rec_adt_complete_sig_dup)
 
 # S0-4b (neg & pos): `sidra check` catches loop control crossing scrutinee, effect arms, AND Layer 3 value arms
-cat > "$TMP_DIR/t12j_s04_check_break_scrut.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def bad(): Void = {
-    let i = cell 0;
-    while (@i < 5) {
-        let _ = match ({ if (@i == 2) break; Ask.ask() }) {
-            effect Ask.ask() -> resume(@i),
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_check_err "t12j_s04_check_break_scrut" "$TMP_DIR/t12j_s04_check_break_scrut.sdr" "error\[unsupported\].*effect handler"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12j_s04_check_break_scrut)
 
-cat > "$TMP_DIR/t12k_s04_check_continue_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def bad(): Void = {
-    let i = cell 0;
-    while (@i < 5) {
-        i <- @i + 1;
-        let _ = match Ask.ask() {
-            effect Ask.ask() -> { if (@i == 2) continue; resume(@i) },
-        };
-        ()
-    }
-}
-EOF
-expect_check_err "t12k_s04_check_continue_arm" "$TMP_DIR/t12k_s04_check_continue_arm.sdr" "error\[unsupported\].*effect handler"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12k_s04_check_continue_arm)
 
-cat > "$TMP_DIR/t12l_s04_check_l3_val_break_k.sdr" << 'EOF'
-effect Yield { def yield(x: Int): Void }
-def bad(): Void = {
-    let i = cell 0;
-    while (@i < 5) {
-        let _ = match ({ Yield.yield(@i); @i }) {
-            v -> { if (v == 2) break; v },
-            effect Yield.yield(_), k -> resumeWith(k, ()),
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_check_err "t12l_s04_check_l3_val_break_k" "$TMP_DIR/t12l_s04_check_l3_val_break_k.sdr" "error\[unsupported\].*Layer 3 effect handler value arm"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12l_s04_check_l3_val_break_k)
 
-cat > "$TMP_DIR/t12m_s04_check_l3_val_break_nontail.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def bad(): Void = {
-    let i = cell 0;
-    while (@i < 5) {
-        let _ = match Ask.ask() {
-            v -> { if (v == 2) break; v },
-            effect Ask.ask() -> { let r = resume(@i); r + 1 },
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_check_err "t12m_s04_check_l3_val_break_nontail" "$TMP_DIR/t12m_s04_check_l3_val_break_nontail.sdr" "error\[unsupported\].*Layer 3 effect handler value arm"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12m_s04_check_l3_val_break_nontail)
 
-cat > "$TMP_DIR/t12n_s04_l1_val_break_ok.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def ok(): Int = {
-    let i = cell 0;
-    while (@i < 5) {
-        let _ = match Ask.ask() {
-            v -> { if (v == 2) break; v },
-            effect Ask.ask() -> resume(@i),
-        };
-        i <- @i + 1
-    };
-    @i
-}
-EOF
-expect_check_ok "t12n_s04_l1_val_break_ok" "$TMP_DIR/t12n_s04_l1_val_break_ok.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12n_s04_l1_val_break_ok)
 
 # S0-5 (pos & neg): Pass 0 KEff registration (order-independent type/data) & modern `concept def` `/ Eff`
 cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" << 'EOF'
@@ -1348,15 +813,7 @@ done
 echo "PASS [t12o_s05_pass0_and_concept_eff_order_indep]"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t12p_s05_concept_eff_leak_neg.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-effect Other { def ping(): Int }
-concept Ticker a { def tick(x: a): Int / Clock }
-instance Ticker Int {
-    def tick(x: Int): Int / Clock = Other.ping() + x
-}
-EOF
-expect_check_err "t12p_s05_concept_eff_leak_neg" "$TMP_DIR/t12p_s05_concept_eff_leak_neg.sdr" "error\[effect\].*unhandled effect 'Other'"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12p_s05_concept_eff_leak_neg)
 
 # S0-6 (pos & neg): Prefix-constrained HOFs propagate effects polymorphically, nested arrows recurse,
 # explicit `/ {}` stays pure, concrete leaks rejected, and `verified def` agrees on explicit vs implicit `/ e`

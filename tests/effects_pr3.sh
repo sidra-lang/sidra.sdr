@@ -875,14 +875,7 @@ def main(): Void = {
 EOF
 run_native_3_modes "t08c_shadowing" "$TMP_DIR/t08c_shadowing.sdr" "606:18"
 
-cat > "$TMP_DIR/t08c_not_send.sdr" << 'EOF'
-use std.conc.{fiberSpawn, fiberAwait}
-effect Yield { def yield(): Void }
-def main(): Int = match { Yield.yield(); 1 } {
-    effect Yield.yield(), k -> fiberAwait(fiberSpawn(() -> resumeWith(k, ()))),
-}
-EOF
-assert_check_err "t08c_resume_not_send_fiberspawn" "$TMP_DIR/t08c_not_send.sdr" "Send|Resume"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr3/ (t08c_resume_not_send_fiberspawn)
 
 # Invariant 4: Multi-module `SIDRA_JOBS=1` (cold) vs `SIDRA_JOBS=4` (cached `.sdri` hit)
 MOD_DIR="$TMP_DIR/mod_l3"

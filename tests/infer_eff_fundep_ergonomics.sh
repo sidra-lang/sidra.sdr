@@ -129,57 +129,19 @@ expect_check_ok "t01_live_eff_lambda_check" "$TMP_DIR/t01_live_eff_lambda.sdr"
 run_4backends "t01_live_eff_lambda" "$TMP_DIR/t01_live_eff_lambda.sdr" "lit|dark|dark|dark|dark|raw"
 
 # Negative: explicit `/ {}` lambda must still fail with unhandled effect
-cat > "$TMP_DIR/t01n_explicit_pure.sdr" << 'EOF'
-effect ReadEnv { def theme(): String, }
-concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv, }
-instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }
-def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)
-def bad(): String / ReadEnv = label((): String / {} -> ReadEnv.theme())
-def main(): Void = ()
-EOF
-expect_check_err "t01n_explicit_pure" "$TMP_DIR/t01n_explicit_pure.sdr" "unhandled effect 'ReadEnv'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_explicit_pure)
 
 # Negative: pure function parameter must still fail with unhandled effect
-cat > "$TMP_DIR/t01n_pure_param.sdr" << 'EOF'
-effect ReadEnv { def theme(): String, }
-def callPure(f: () -> String / {}): String = f()
-def bad(): String / ReadEnv = callPure(() -> ReadEnv.theme())
-def main(): Void = ()
-EOF
-expect_check_err "t01n_pure_param" "$TMP_DIR/t01n_pure_param.sdr" "unhandled effect 'ReadEnv'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_pure_param)
 
 # Negative: missing ReadEnv instance reports clean No instance (not bogus unhandled effect)
-cat > "$TMP_DIR/t01n_only_pure_inst.sdr" << 'EOF'
-effect ReadEnv { def theme(): String, }
-concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv, }
-instance Live (() -> a) a { def liveRead(f: () -> a): a / ReadEnv = f() }
-def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)
-def bad(): String / ReadEnv = label(() -> ReadEnv.theme())
-def main(): Void = ()
-EOF
-expect_check_err "t01n_only_pure_inst" "$TMP_DIR/t01n_only_pure_inst.sdr" "(No instance of 'Live'|Ambiguous constraint 'Live')"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_only_pure_inst)
 
 # Negative: pure lambda when only ReadEnv instance exists reports No instance
-cat > "$TMP_DIR/t01n_only_eff_inst.sdr" << 'EOF'
-effect ReadEnv { def theme(): String, }
-concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv, }
-instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }
-def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)
-def bad(): String / ReadEnv = label(() -> "lit")
-def main(): Void = ()
-EOF
-expect_check_err "t01n_only_eff_inst" "$TMP_DIR/t01n_only_eff_inst.sdr" "(No instance of 'Live'|Ambiguous constraint 'Live')"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_only_eff_inst)
 
 # Negative: missing / ReadEnv on caller of effectful liveRead
-cat > "$TMP_DIR/t01n_caller_missing_eff.sdr" << 'EOF'
-effect ReadEnv { def theme(): String, }
-concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv, }
-instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }
-def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)
-def bad(): String = label(() -> ReadEnv.theme())
-def main(): Void = ()
-EOF
-expect_check_err "t01n_caller_missing_eff" "$TMP_DIR/t01n_caller_missing_eff.sdr" "unhandled effect 'ReadEnv'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t01n_caller_missing_eff)
 
 # ============================================================================
 # 2. Effect-Polymorphic HOF Forwarding (`batchEff` pattern)
@@ -251,16 +213,7 @@ expect_check_ok "t02_batch_fwd_check" "$TMP_DIR/t02_batch_fwd.sdr"
 run_4backends "t02_batch_fwd" "$TMP_DIR/t02_batch_fwd.sdr" "177"
 
 # Negative: forwarding to `batchEff` without `Reactive` on outer return row still fails
-cat > "$TMP_DIR/t02n_missing_eff.sdr" << 'EOF'
-effect Reactive { def reactor(): Int, }
-def batchEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = {
-    let _ = Reactive.reactor();
-    body()
-}
-def bad(body: () -> a / e): a / e = batchEff(body)
-def main(): Void = ()
-EOF
-expect_check_err "t02n_missing_eff" "$TMP_DIR/t02n_missing_eff.sdr" "unhandled effect 'Reactive'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t02n_missing_eff)
 
 # ============================================================================
 # 3. FunDep Improvement on Closure-Bearing ADT Capability Variables
@@ -341,40 +294,7 @@ expect_check_ok "t03_fundep_cap_adt_check" "$TMP_DIR/t03_fundep_cap_adt.sdr"
 run_4backends "t03_fundep_cap_adt" "$TMP_DIR/t03_fundep_cap_adt.sdr" "32"
 
 # Negative: `Send` capability soundness must remain strictly enforced across FunDep unification
-cat > "$TMP_DIR/t03n_fundep_send_sound.sdr" << 'EOF'
-data SelectionAction {
-    label: String,
-    onTrigger: String -> Void,
-}
-
-concept Live s a | s -> a {
-    def liveRead(src: s): a,
-}
-
-instance Live (List a) (List a) {
-    def liveRead(xs: List a): List a = xs
-}
-
-def needSend(xs: List (SelectionAction)): Int = {
-    let _ = xs;
-    1
-}
-
-def (Live s (List SelectionAction), Send s) => sendActions(src: s): Int = {
-    let xs = liveRead(src);
-    let f: () ->[Send] Int = () -> match xs { Nil -> 0, Cons(_, _) -> 1 };
-    let _ = needSend(xs);
-    f()
-}
-
-def bad(): Int = {
-    let c = cell 0;
-    sendActions([SelectionAction { label: "Bad", onTrigger: _ -> { c <- @c + 1 } }])
-}
-
-def main(): Void = { let _ = bad(); () }
-EOF
-expect_check_err "t03n_fundep_send_sound" "$TMP_DIR/t03n_fundep_send_sound.sdr" "No instance of 'Send' for non-thread-safe type"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t03n_fundep_send_sound)
 
 # ============================================================================
 # 4. Pre-Round-1 Invariants (Order, DAG/Budget, Neg/Shadow, Jobs/Cache)
@@ -476,34 +396,11 @@ expect_check_ok "t04b_dag_and_unbound_mode_check" "$TMP_DIR/t04b_dag_and_unbound
 run_4backends "t04b_dag_and_unbound_mode" "$TMP_DIR/t04b_dag_and_unbound_mode.sdr" "dd:1"
 
 # 4c. Negative auto-concept instance `!Pod (Int -> Int)` still rejects pure & effectful lambdas
-cat > "$TMP_DIR/t04c_neg_pod_eff.sdr" << 'EOF'
-effect ReadEnv { def num(): Int, }
-auto concept Pod a {}
-instance !Pod (Int -> Int)
-def (Pod a) => needPod(x: a): Int = 1
-def bad(): Int / ReadEnv = needPod(x -> x + ReadEnv.num())
-def main(): Void = ()
-EOF
-expect_check_err "t04c_neg_pod_eff" "$TMP_DIR/t04c_neg_pod_eff.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_eff)
 
-cat > "$TMP_DIR/t04c_neg_pod_eff_ann.sdr" << 'EOF'
-effect ReadEnv { def num(): Int, }
-auto concept Pod a {}
-instance !Pod (Int -> Int)
-def (Pod a) => needPod(x: a): Int = 1
-def bad(): Int / ReadEnv = needPod((x: Int): Int / ReadEnv -> x + ReadEnv.num())
-def main(): Void = ()
-EOF
-expect_check_err "t04c_neg_pod_eff_ann" "$TMP_DIR/t04c_neg_pod_eff_ann.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_eff_ann)
 
-cat > "$TMP_DIR/t04c_neg_pod_pure.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod (Int -> Int)
-def (Pod a) => needPod(x: a): Int = 1
-def bad(): Int = needPod(x -> x + 1)
-def main(): Void = ()
-EOF
-expect_check_err "t04c_neg_pod_pure" "$TMP_DIR/t04c_neg_pod_pure.sdr" "does not satisfy auto concept 'Pod'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t04c_neg_pod_pure)
 
 # 4d. User-defined shadowing of local `liveRead` does not break outer constrained call
 cat > "$TMP_DIR/t04d_shadowing.sdr" << 'EOF'
@@ -639,52 +536,13 @@ done
 # ============================================================================
 
 # 5a. Positive/negative auto instances differing only by arrow effect row conflict at declaration time
-cat > "$TMP_DIR/t05a_auto_conflict_pos_first.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-auto concept Mark a {}
-instance Mark (Int -> Int)
-instance !Mark (Int -> Int / ReadEnv)
-def (Mark a) => requireMark(x: a): Int = 1
-def main(): Void = {
-    let _ = requireMark((x: Int): Int / {} -> x + 1);
-    ()
-}
-EOF
-expect_check_err "t05a_auto_conflict_pos_first" "$TMP_DIR/t05a_auto_conflict_pos_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05a_auto_conflict_pos_first)
 
-cat > "$TMP_DIR/t05b_auto_conflict_neg_first.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-auto concept Mark a {}
-instance !Mark (Int -> Int / ReadEnv)
-instance Mark (Int -> Int)
-def (Mark a) => requireMark(x: a): Int = 1
-def main(): Void = {
-    let _ = requireMark((x: Int): Int / {} -> x + 1);
-    ()
-}
-EOF
-expect_check_err "t05b_auto_conflict_neg_first" "$TMP_DIR/t05b_auto_conflict_neg_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05b_auto_conflict_neg_first)
 
-cat > "$TMP_DIR/t05c_auto_conflict_no_call.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-auto concept Mark a {}
-instance Mark (Int -> Int)
-instance !Mark (Int -> Int / ReadEnv)
-def main(): Void = ()
-EOF
-expect_check_err "t05c_auto_conflict_no_call" "$TMP_DIR/t05c_auto_conflict_no_call.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05c_auto_conflict_no_call)
 
-cat > "$TMP_DIR/t05d_auto_eff_only.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-auto concept Mark a {}
-instance !Mark (Int -> Int / ReadEnv)
-def (Mark a) => requireMark(x: a): Int = 1
-def main(): Void = {
-    let _ = requireMark((x: Int): Int / {} -> x + 1);
-    ()
-}
-EOF
-expect_check_err "t05d_auto_eff_only" "$TMP_DIR/t05d_auto_eff_only.sdr" "excluded by 'instance !Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05d_auto_eff_only)
 
 # 5b. Auto instance matching must not leak stripped effect rows into ordinary concept premises
 cat > "$TMP_DIR/t05e_auto_erases_ordinary.sdr" << 'EOF'
@@ -714,31 +572,9 @@ EOF
 expect_check_err "t05f_auto_erases_ordinary_ctrl" "$TMP_DIR/t05f_auto_erases_ordinary_ctrl.sdr" "(No instance of|Ambiguous constraint) 'Witness' for \(\(\) -> Int / ReadEnv\)"
 
 # 5c. Auto instance matching binds premise effect-row variables from unstripped target arrow
-cat > "$TMP_DIR/t05g_auto_partial_subst.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-concept Witness e { def witness(f: () -> Int / e): Int, }
-instance Witness ReadEnv { def witness(f: () -> Int / ReadEnv): Int = 1 }
-auto concept Mark a {}
-instance (Witness e) => Mark ((() -> Int / e, Int -> Int))
-def (Mark a) => requireMark(x: a): Int = 1
-def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
-    requireMark((f, g))
-def main(): Void = ()
-EOF
-expect_check_ok "t05g_auto_partial_subst" "$TMP_DIR/t05g_auto_partial_subst.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05g_auto_partial_subst)
 
-cat > "$TMP_DIR/t05h_auto_partial_subst_ctrl.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-concept Witness e { def witness(f: () -> Int / e): Int, }
-instance Witness ReadEnv { def witness(f: () -> Int / ReadEnv): Int = 1 }
-auto concept Mark a {}
-instance (Witness e) => Mark ((() -> Int / e, Int -> Int / ReadEnv))
-def (Mark a) => requireMark(x: a): Int = 1
-def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
-    requireMark((f, g))
-def main(): Void = ()
-EOF
-expect_check_ok "t05h_auto_partial_subst_ctrl" "$TMP_DIR/t05h_auto_partial_subst_ctrl.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05h_auto_partial_subst_ctrl)
 
 # ============================================================================
 # 6. Round 2 Review Regressions (Unified SSOT Wildcard vs Variable Effect Rows)
@@ -780,16 +616,7 @@ EOF
 expect_cross_mode_ok "t06b_eff_param_pair_neg_first" "$TMP_DIR/t06b_eff_param_pair_neg_first.sdr"
 
 # 6c. Exact exclusion of the negative variable-bearing instance (and acceptance of non-matching one)
-cat > "$TMP_DIR/t06c_eff_param_pair_excl_neg.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark ((a, () -> Int / Uses a))
-instance !Mark ((a, () -> Int / Uses (List a)))
-def (Mark a) => requireMark(x: a): Int = 1
-def bad(f: () -> Int / Uses (List Int)): Int / Uses (List Int) = requireMark((1, f))
-def main(): Void = ()
-EOF
-expect_check_err "t06c_eff_param_pair_excl_neg" "$TMP_DIR/t06c_eff_param_pair_excl_neg.sdr" "excluded by 'instance !Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06c_eff_param_pair_excl_neg)
 
 cat > "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr" << 'EOF'
 effect Uses a { def useValue(x: a): Int, }
@@ -802,46 +629,15 @@ EOF
 expect_cross_mode_ok "t06d_eff_param_pair_only_neg_pass" "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr"
 
 # 6e/6f. Ground arrow effect row vs variable-bearing effect row MUST conflict in both orders
-cat > "$TMP_DIR/t06e_ground_vs_var_ground_first.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark (() -> Int / ReadEnv)
-instance !Mark (() -> Int / Uses a)
-def main(): Void = ()
-EOF
-expect_check_err "t06e_ground_vs_var_ground_first" "$TMP_DIR/t06e_ground_vs_var_ground_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06e_ground_vs_var_ground_first)
 
-cat > "$TMP_DIR/t06f_ground_vs_var_var_first.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance !Mark (() -> Int / Uses a)
-instance Mark (() -> Int / ReadEnv)
-def main(): Void = ()
-EOF
-expect_check_err "t06f_ground_vs_var_var_first" "$TMP_DIR/t06f_ground_vs_var_var_first.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06f_ground_vs_var_var_first)
 
 # 6g. Each ground arrow gets a fresh independent wildcard (tuple ground pair conflicts with `(Uses a, Uses (List a))`)
-cat > "$TMP_DIR/t06g_ground_pair_vs_var_pair_conflict.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark ((() -> Int / ReadEnv, () -> Int / ReadEnv))
-instance !Mark ((() -> Int / Uses a, () -> Int / Uses (List a)))
-def main(): Void = ()
-EOF
-expect_check_err "t06g_ground_pair_vs_var_pair_conflict" "$TMP_DIR/t06g_ground_pair_vs_var_pair_conflict.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06g_ground_pair_vs_var_pair_conflict)
 
 # 6h. Unifiable variable-bearing effect-row instances still conflict; disjoint paired variable rows stay accepted
-cat > "$TMP_DIR/t06h_var_vs_var_unifiable_conflict.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark ((a, () -> Int / Uses a))
-instance !Mark ((b, () -> Int / Uses b))
-def main(): Void = ()
-EOF
-expect_check_err "t06h_var_vs_var_unifiable_conflict" "$TMP_DIR/t06h_var_vs_var_unifiable_conflict.sdr" "Conflicting positive and negative instance for auto concept 'Mark'"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06h_var_vs_var_unifiable_conflict)
 
 cat > "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr" << 'EOF'
 effect Uses a { def useValue(x: a): Int, }
@@ -869,15 +665,6 @@ expect_check_ok "t06j_ordinary_concept_eff_distinct_check" "$TMP_DIR/t06j_ordina
 run_4backends "t06j_ordinary_concept_eff_distinct" "$TMP_DIR/t06j_ordinary_concept_eff_distinct.sdr" "1:2"
 
 # 6k. Residual polymorphic target with concrete ReadEnv is NOT falsely held residual by `Uses a` instance
-cat > "$TMP_DIR/t06k_non_matching_var_inst_not_residual.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance !Mark ((a, () -> Int / Uses a))
-def (Mark x) => needMark(v: x): Int = 1
-def (Mark a) => acceptPolymorphic(x: a, f: () -> Int / ReadEnv): Int = needMark((x, f))
-def main(): Void = ()
-EOF
-expect_check_ok "t06k_non_matching_var_inst_not_residual" "$TMP_DIR/t06k_non_matching_var_inst_not_residual.sdr"
+# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06k_non_matching_var_inst_not_residual)
 
 echo "PASS: all $PASS infer effect & fundep ergonomics tests passed"
