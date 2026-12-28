@@ -24,7 +24,7 @@ use host_ffi.resolveWorkerMaxJobs
 use host_path.resolveRealPathRec
 use std.str.isUpperByte
 use ast.{
-    Span, Visibility, isPublicVis, prettySymbolName,
+    Span, Visibility, VisPublic, isPublicVis, prettySymbolName,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, strListsExactEqual,
     ConstraintSpec,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
@@ -505,6 +505,56 @@ def stripPkgPrefixSegs(pkgId: String, fullKey: String): List String =
         strSplitChar(fullKey, '.')
     }
 
+pub def isHarnessTestModKey(mk: String): Bool =
+    strStartsWith(mk, "__sidra_test_")
+
+def isZeroArgFnForm(fm: Form): Bool = match fm.node {
+    ExAbs(Nil, _, _, _) -> true,
+    ExContract(_, inner) -> isZeroArgFnForm(inner),
+    _ -> false,
+}
+
+def isZeroArgTestFnDef(d: Def): Bool =
+    strStartsWith(d.ident, "test_")
+    && strLen(d.ident) > 5
+    && match d.item {
+        ItForm(fm) -> isZeroArgFnForm(fm),
+        _ -> false,
+    }
+
+/// Discover intra-file zero-arg `test_*` functions when a test file does NOT define `main`.
+/// Returns `None` if the file defines `main` (standard single-entry test file) or has no `test_*` functions.
+pub def discoverFileTestFnNames(items: List ModuleItem): Option (List String) = {
+    let (defs, _) = extractModuleItems(items);
+    let hasMain = any(defs, ((_, d)) -> d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false });
+    if (hasMain) None
+    else {
+        let namesRev: Cell (List String) = cell Nil;
+        forEach(defs, ((_, d)) -> if (isZeroArgTestFnDef(d)) namesRev <- Cons(d.ident, @namesRev));
+        match listRev(@namesRev) {
+            Nil -> None,
+            xs -> Some(xs),
+        }
+    }
+}
+
+/// Promote test entrypoints (`main`, or zero-arg `test_*` when `main` is absent) to `VisPublic`
+/// inside synthetic multi-test harness modules (`__sidra_test_*`). Shared by both initial load
+/// (`registerParsedModule`) and incremental `.sdri` dirty reload (`qualifyDirtyModuleWithSdriEx`).
+def promoteHarnessTestDefs(canonicalKey: String, defs: List (Visibility, Def)): List (Visibility, Def) =
+    if (!isHarnessTestModKey(canonicalKey)) defs
+    else {
+        let hasMain = any(defs, ((_, d)) -> d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false });
+        listMap(defs, ((vis, d)) ->
+            if (hasMain) {
+                if (d.ident == "main" && match d.item { ItForm(_) -> true, _ -> false }) (VisPublic, Def { ..d, vis: VisPublic })
+                else (vis, d)
+            } else if (isZeroArgTestFnDef(d)) {
+                (VisPublic, Def { ..d, vis: VisPublic })
+            } else (vis, d)
+        )
+    }
+
 def registerParsedModule(
     pkgOwner: String,
     fileId: Int,
@@ -514,7 +564,8 @@ def registerParsedModule(
     cache: Map String LoadedMod,
     orderKeys: Vec String
 ): Void = {
-    let (defs, imps) = extractModuleItems(fm.items);
+    let (defs0, imps) = extractModuleItems(fm.items);
+    let defs = promoteHarnessTestDefs(canonicalKey, defs0);
     mapInsert(cache, canonicalKey, LoadedMod {
         key: canonicalKey,
         pkgOwner: pkgOwner,
@@ -1087,7 +1138,7 @@ def resolveDemandImportForPkgEx(
                             let childKey = joinKeyPrefix(curModKey, joined);
                             let relChildSegs = stripPkgPrefixSegs(curPkg.pkgId, childKey);
                             let childOpt: Option PendingLoad =
-                                if (curModKey != "" && curModKey != curPkg.pkgId && !cacheModOwnedBy(cache, childKey, curPkg.pkgId)) {
+                                if (curModKey != "" && !isHarnessTestModKey(curModKey) && curModKey != curPkg.pkgId && !cacheModOwnedBy(cache, childKey, curPkg.pkgId)) {
                                     resolveLocalModule(pstate, curPkg, childKey, relChildSegs, pkgMap)
                                 } else None;
 
@@ -1378,7 +1429,7 @@ def translateModSegsForPkg(
                 if (mapContains(cache, joined)) Some(joined) else None
             } else None
         } else {
-        let child = if (curModKey == "") None else localModuleKey(curPkg, joinKeyPrefix(curModKey, joined), cache);
+        let child = if (curModKey == "" || isHarnessTestModKey(curModKey)) None else localModuleKey(curPkg, joinKeyPrefix(curModKey, joined), cache);
         if (match child { Some(_) -> true, None -> false }) {
             child
         } else if (s0 == "std" || s0 == "sys") {
@@ -3276,7 +3327,8 @@ pub def qualifyDirtyModuleWithSdriEx(
     mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, pkgOwner);
     let keySegs = if (mk == "") Nil else strSplitChar(mk, '.');
     let fm = parseFileModuleInFile(src, keySegs, fid)?;
-    let (defs, imps) = extractModuleItems(fm.items);
+    let (defs0, imps) = extractModuleItems(fm.items);
+    let defs = promoteHarnessTestDefs(mk, defs0);
     let cache: Map String LoadedMod = mapNew();
     forEach(allModOwners, ((k, owner)) ->
         mapInsert(cache, k, LoadedMod {
@@ -3576,6 +3628,41 @@ pub def loadProjectProgramWithPkgs(
     let pstate = resetLoaderRunState();
     loadEntryFileMod(rootPkg, "", entryFile, cache, orderKeys)?;
     finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
+}
+
+/// Load a unified multi-test harness entry file together with pre-registered test modules
+/// `[(modKey, filePath), ...]` (where each `modKey` has the `__sidra_test_*` prefix so
+/// private `def main` / zero-arg `def test_*` entrypoints are exposed to the harness while
+/// sharing one project/dependency/stdlib parse and import graph).
+pub def loadMultiTestHarnessProgramWithPkgs(
+    harnessFile: String,
+    testMods: List (String, String),
+    rootPkg: PkgSpec,
+    extPkgs: List PkgSpec,
+    libPaths: List String
+): Result (List Def) String = {
+    let pkgMap = buildPkgMap(rootPkg, extPkgs);
+    let cache: Map String LoadedMod = mapNew();
+    let orderKeys: Vec String = vecNew();
+    let legacyLibRoots: Map String Bool = mapNew();
+
+    let pstate = resetLoaderRunState();
+    loadEntryFileMod(rootPkg, "", harnessFile, cache, orderKeys)?;
+    let testErr: Cell (Option String) = cell None;
+    forEach(testMods, ((modKey, filePath)) -> match @testErr {
+        Some(_) -> (),
+        None -> match loadEntryFileMod(rootPkg, modKey, filePath, cache, orderKeys) {
+            Ok(()) -> (),
+            Err(e) -> testErr <- Some(e),
+        },
+    });
+    match @testErr {
+        Some(e) -> {
+            publishLoaderNegProbes(pstate);
+            Err(e)
+        },
+        None -> finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx()),
+    }
 }
 
 /// Load a project from `entryFile` plus any additional discovered modules `(modKey, filePath)`

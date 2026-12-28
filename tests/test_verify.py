@@ -1888,6 +1888,48 @@ def _submit_d1_tasks(
             "  else if (vacCount > 0) (VsdFoundVacuous, 0, 1)",
             ["--fn", "vacDecideNextStep"],
         ),
+        (
+            "resolveTestWorkers_env_overrides_cli",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "        if (cliJobs > 0) cliJobs\n        else if (envJobs > 0) envJobs",
+            "        if (envJobs > 0) envJobs\n        else if (cliJobs > 0) cliJobs",
+            ["--fn", "resolveTestWorkers"],
+        ),
+        (
+            "timeoutSecsToMs_drop_upper_bound",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "= if (secs < 0 || secs > 86400) -1",
+            "= if (secs < 0) -1",
+            ["--fn", "timeoutSecsToMs"],
+        ),
+        (
+            "asciiLowerByte_miss_Z",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "= if (b >= 65 && b <= 90) b + 32 else b",
+            "= if (b >= 65 && b < 90) b + 32 else b",
+            ["--fn", "asciiLowerByte"],
+        ),
+        (
+            "shouldUseTestHarness_force_single_main",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (numFiles >= 2) true",
+            "else if (numFiles >= 1) true",
+            ["--fn", "shouldUseTestHarness"],
+        ),
+        (
+            "classifyTestExecOutcome_timeout_as_pass",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (timedOut) TesTimeout",
+            "else if (timedOut) TesPass",
+            ["--fn", "classifyTestExecOutcome"],
+        ),
+        (
+            "classifyTestTargetResolution_dirOnly_adhoc",
+            repo_root / "src" / "pkg" / "test_runner_kernel.sdr",
+            "else if (dirOnly) TtaNotFound",
+            "else if (false && dirOnly) TtaNotFound",
+            ["--fn", "classifyTestTargetResolution"],
+        ),
     ]
     for mname, mpath, old_s, new_s, mflags in w2a_mutants:
         futs.append(pool.submit(_d1_run_file_mutant, mname, mpath, old_s, new_s, mflags))
