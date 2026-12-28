@@ -861,3 +861,388 @@ pub verified def rcSharedClosureReclassify(
         capDepth,
         clsMinOutDepth
     )
+
+// ============================================================================
+// 7. Precision Interprocedural Borrow Inference, Branch Drop Factoring & Immortal Elision
+// ============================================================================
+
+// Initial parameter `BorrowMode` policy for interprocedural borrow inference (`core.rc.borrow`):
+// Single source of truth returning the initial `BorrowMode` directly:
+//   - Non-RC types (`paramRcMode == RcNone`) ALWAYS map to `BmNone`.
+//   - Closure entry functions (`isClosureEntry`) and pinned-borrowed slots
+//     (`isPinnedBorrowed`: stack/region/container slots without heap ownership)
+//     ALWAYS start `BmBorrowed` (never forced `BmOwned`).
+//   - Direct external or opaque entry boundaries (`main`, `coreCtors`, CLI `--export`,
+//     C callback targets, or incremental `--dev` mode) start `BmOwned` whenever
+//     neither closure-entry nor pinned-borrowed. (`coreCExports` trampolines use
+//     per-parameter `coRcFnParamModes` via `rcCAbiTrampolineDropsString` so read-only
+//     `pub extern` functions retain `BmBorrowed` parameters.)
+pub verified def rcBorrowInitialParamMode(
+    paramRcMode: RcMode,
+    isMain: Bool,
+    isCoreCtor: Bool,
+    isCliExport: Bool,
+    isCFnTarget: Bool,
+    isClosureEntry: Bool,
+    isDevAllOwned: Bool,
+    isPinnedBorrowed: Bool
+): BorrowMode
+    ensures r ->
+        (paramRcMode == RcNone <==> r == BmNone)
+        && ((paramRcMode != RcNone && (isClosureEntry || isPinnedBorrowed)) ==> r == BmBorrowed)
+        && ((paramRcMode != RcNone && !isClosureEntry && !isPinnedBorrowed
+             && (isMain || isCoreCtor || isCliExport || isCFnTarget || isDevAllOwned)) <==> r == BmOwned)
+        && ((paramRcMode != RcNone && !isClosureEntry && !isPinnedBorrowed
+             && !isMain && !isCoreCtor && !isCliExport && !isCFnTarget && !isDevAllOwned) ==> r == BmBorrowed)
+= if (paramRcMode == RcNone) BmNone
+  else if (isClosureEntry || isPinnedBorrowed) BmBorrowed
+  else if (isMain || isCoreCtor || isCliExport || isCFnTarget || isDevAllOwned) BmOwned
+  else BmBorrowed
+
+// C ABI trampoline ownership release rule (`codegen.ir.emitCAbiTrampoline`):
+// When marshaling a C `const char*` into a fresh RC-managed `String` (`rc = 1`),
+// the trampoline MUST drop the marshaled `String` after the call iff not in
+// freestanding mode and the callee does not take that parameter slot as `BmOwned`
+// (using the exact per-slot `BorrowMode` when present, or the coarse fallback otherwise).
+pub verified def rcCAbiTrampolineDropsString(
+    isFreestanding: Bool,
+    hasExactParamMode: Bool,
+    exactParamMode: BorrowMode,
+    calleeAnyOwnedFallback: Bool
+): Bool
+    ensures r ->
+        (isFreestanding ==> !r)
+        && ((hasExactParamMode && exactParamMode == BmOwned) ==> !r)
+        && ((!isFreestanding && hasExactParamMode && exactParamMode != BmOwned) ==> r)
+        && ((!isFreestanding && !hasExactParamMode) ==> (r <==> !calleeAnyOwnedFallback))
+= !isFreestanding && (if (hasExactParamMode) exactParamMode != BmOwned else !calleeAnyOwnedFallback)
+
+// Branch consumption bitmask merge rule (`core.rc.borrow`):
+// Combines per-branch consumption masks (`allCons`, `anyCons`) and read-only usage
+// conflict mask (`anyReadOnly`) across `branchCount` control-flow branches:
+//   - Every bit consumed on all branches (`allCons`) is preserved.
+//   - On binary branches (`branchCount == 1 || branchCount == 2`, e.g. `if (guard) Nil else Cons(a, b)`),
+//     every pure-consumer bit consumed on one branch and completely unused (not read-only)
+//     on the sibling branch (`anyCons & ~anyReadOnly`) MUST also be preserved.
+//   - On multi-arm matches (`branchCount > 2`), only `allCons` qualifies so a single
+//     storing arm cannot trigger drops across all sibling arms.
+pub verified def rcBorrowBranchConsMask(
+    branchCount: Int,
+    allCons: Int,
+    anyCons: Int,
+    anyReadOnly: Int
+): Int
+    requires branchCount >= 0
+    requires (allCons & anyCons) == allCons
+    ensures r ->
+        (branchCount == 0 ==> r == 0)
+        && (branchCount >= 1 ==> (r & allCons) == allCons)
+        && ((branchCount >= 1 && branchCount <= 2) ==> ((r & (anyCons & ~anyReadOnly)) == (anyCons & ~anyReadOnly)))
+        && (branchCount > 2 ==> r == allCons)
+        && ((r & anyReadOnly) == (if (branchCount >= 1) (allCons & anyReadOnly) else 0))
+        && ((r & ~anyCons) == 0)
+= if (branchCount == 0) 0
+  else if (branchCount <= 2) allCons | (anyCons & ~anyReadOnly)
+  else allCons
+
+// Site-level demand qualification for interprocedural borrow inference (`core.rc.borrow`):
+// A single consumption or reuse site on parameter `p` justifies promoting `p` from
+// `BmBorrowed` to `BmOwned` iff `!isLiveAfter && !inLoop && !aliasedWithBorrowedArg`
+// — exactly when `rcUseAction` can emit `ActMove` instead of `ActDup`.
+pub verified def rcBorrowSiteCanMove(
+    isLiveAfter: Bool,
+    inLoop: Bool,
+    aliasedWithBorrowedArg: Bool
+): Bool
+    ensures r ->
+        (isLiveAfter ==> !r)
+        && (inLoop ==> !r)
+        && (aliasedWithBorrowedArg ==> !r)
+        && ((!isLiveAfter && !inLoop && !aliasedWithBorrowedArg) ==> r)
+        && (r <==> rcUseAction(RcStOnly, true, true, isLiveAfter || inLoop, aliasedWithBorrowedArg) == ActMove)
+= !isLiveAfter && !inLoop && !aliasedWithBorrowedArg
+
+// ============================================================================
+// Unified Value Ownership Origin Lattice (`core.rc.borrow` & `core.rc.perceus`)
+// ============================================================================
+// Classifies the ownership provenance of an expression or binding relative to
+// the enclosing cyclic scope (a recursive SCC function body or a `joinrec` loop):
+//   - `VoImmortal`: non-RC or compile-time-immortal storage (never requires drop).
+//   - `VoInvariantOuter`: borrowed from an owner strictly outside the current
+//     call/iteration that remains live and unmodified across the entire call/loop.
+//   - `VoOwnedLocal`: owned by the current call/iteration (fresh allocation,
+//     caller/loop `BmOwned` parameter, or a projection from a `VoOwnedLocal` owner).
+pub data ValueOrigin {
+    VoImmortal,
+    VoInvariantOuter,
+    VoOwnedLocal,
+} : Eq
+
+// Monotone join on `VoImmortal < VoInvariantOuter < VoOwnedLocal`:
+pub verified def rcOriginJoin(a: ValueOrigin, b: ValueOrigin): ValueOrigin
+    ensures r ->
+        ((a == VoOwnedLocal || b == VoOwnedLocal) <==> r == VoOwnedLocal)
+        && (a == VoImmortal ==> r == b)
+        && (b == VoImmortal ==> r == a)
+        && ((a == VoInvariantOuter && b == VoInvariantOuter) ==> r == VoInvariantOuter)
+= match (a, b) {
+    (VoOwnedLocal, _) -> VoOwnedLocal,
+    (_, VoOwnedLocal) -> VoOwnedLocal,
+    (VoInvariantOuter, _) -> VoInvariantOuter,
+    (_, VoInvariantOuter) -> VoInvariantOuter,
+    _ -> VoImmortal,
+}
+
+// Field / pattern / immutable-element projection provenance propagation:
+//   - Non-RC fields (`RcNone`) always yield `VoImmortal`.
+//   - RC-managed fields inherit `parentOrigin`: projections from a `VoOwnedLocal`
+//     parent (such as a newly constructed ADT or a `BmOwned` loop slot) stay
+//     `VoOwnedLocal`, whereas projections from a `VoInvariantOuter` parent stay
+//     `VoInvariantOuter` (preserving zero-dup read-only borrowing).
+pub verified def rcOriginProject(parentOrigin: ValueOrigin, fieldRcMode: RcMode): ValueOrigin
+    ensures r ->
+        (fieldRcMode == RcNone ==> r == VoImmortal)
+        && ((fieldRcMode != RcNone && parentOrigin == VoOwnedLocal) ==> r == VoOwnedLocal)
+        && ((fieldRcMode != RcNone && parentOrigin == VoInvariantOuter) ==> r == VoInvariantOuter)
+        && ((fieldRcMode != RcNone && parentOrigin == VoImmortal) ==> r == VoImmortal)
+= if (fieldRcMode == RcNone) VoImmortal
+  else parentOrigin
+
+// Parameter-slot mode to initial `ValueOrigin` mapping:
+//   - `BmNone` -> `VoImmortal`
+//   - `BmBorrowed` -> `VoInvariantOuter` (kept live by caller / outer loopPin)
+//   - `BmOwned` -> `VoOwnedLocal` (owned and discharged by the current call / iteration)
+pub verified def rcParamSlotOrigin(paramMode: BorrowMode): ValueOrigin
+    ensures r ->
+        (paramMode == BmNone <==> r == VoImmortal)
+        && (paramMode == BmBorrowed <==> r == VoInvariantOuter)
+        && (paramMode == BmOwned <==> r == VoOwnedLocal)
+= match paramMode {
+    BmNone -> VoImmortal,
+    BmBorrowed -> VoInvariantOuter,
+    BmOwned -> VoOwnedLocal,
+}
+
+// Unified cyclic-edge parameter mode transition (`core.rc.borrow` tail edges &
+// `core.rc.perceus` `joinrec` entry/back-edges):
+//   - Non-RC slots stay `BmNone`; pinned-borrowed slots (closure entry / region /
+//     container) stay `BmBorrowed`.
+//   - Any cyclic edge carrying a `VoOwnedLocal` argument promotes the target slot
+//     to `BmOwned` so the local owner (or temporary parent) is discharged BEFORE
+//     the tail call or back-edge jump.
+//   - Edges carrying `VoImmortal` or `VoInvariantOuter` preserve `BmBorrowed`.
+pub verified def rcCyclicEdgeStepMode(
+    paramRcMode: RcMode,
+    curMode: BorrowMode,
+    slotPinnedBorrowed: Bool,
+    argOrigin: ValueOrigin
+): BorrowMode
+    ensures r ->
+        (paramRcMode == RcNone <==> r == BmNone)
+        && ((paramRcMode != RcNone && slotPinnedBorrowed) ==> r == BmBorrowed)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed && curMode == BmOwned) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed && argOrigin == VoOwnedLocal) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed && curMode == BmBorrowed && argOrigin != VoOwnedLocal) ==> r == BmBorrowed)
+        && ((paramRcMode != RcNone && !slotPinnedBorrowed) ==> !(argOrigin == VoOwnedLocal && r == BmBorrowed))
+= if (paramRcMode == RcNone) BmNone
+  else if (slotPinnedBorrowed) BmBorrowed
+  else if (curMode == BmOwned || argOrigin == VoOwnedLocal) BmOwned
+  else BmBorrowed
+
+// Unified per-binding branch ownership disposition (`core.rc.perceus`):
+// Single source of truth for EVERY binding in `env` at a `TmIf`/`TmMatch` fork,
+// driven by the final post-rename per-arm reuse/transfer plan:
+//   - Guarantees exact single-consumption conservation on every dead owned unpinned binding:
+//     ownership is discharged EITHER per-branch (`BvdPerBranchDrop`, including reset/transfer)
+//     OR once after the join (`BvdFactoredPostDrop`), NEVER both and NEVER neither.
+//   - Forbids post-join factoring whenever any branch resets/transfers/consumes the binding,
+//     may jump to a join, or contains a recursive tail/TRMC call.
+pub data BranchVarDisposition {
+    BvdNotOwned,
+    BvdKeepLive,
+    BvdPerBranchDrop,
+    BvdFactoredPostDrop,
+} : Eq
+
+pub verified def rcBranchDropPlan(
+    varMode: RcMode,
+    varIsOwned: Bool,
+    varLiveAfter: Bool,
+    varPinnedOuter: Bool,
+    anyBranchResetsOrTransfers: Bool,
+    anyBranchConsumesVar: Bool,
+    branchCount: Int,
+    mayJumpToJoin: Bool,
+    hasTailOrTrmcCall: Bool
+): BranchVarDisposition
+    requires branchCount >= 0
+    ensures r ->
+        ((varMode == RcNone || !varIsOwned) <==> r == BvdNotOwned)
+        && ((varMode != RcNone && varIsOwned && (varLiveAfter || varPinnedOuter)) <==> r == BvdKeepLive)
+        && ((anyBranchResetsOrTransfers || anyBranchConsumesVar) ==> r != BvdFactoredPostDrop)
+        && ((branchCount < 2 || mayJumpToJoin || hasTailOrTrmcCall) ==> r != BvdFactoredPostDrop)
+        && (r == BvdFactoredPostDrop ==> (
+            varMode != RcNone && varIsOwned && !varLiveAfter && !varPinnedOuter
+            && !anyBranchResetsOrTransfers && !anyBranchConsumesVar
+            && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall
+            && rcShouldDropAfter(varMode, varIsOwned, varLiveAfter, varPinnedOuter)
+        ))
+        && ((varMode != RcNone && varIsOwned && !varLiveAfter && !varPinnedOuter
+             && !anyBranchResetsOrTransfers && !anyBranchConsumesVar
+             && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall)
+            ==> r == BvdFactoredPostDrop)
+        && ((varMode != RcNone && varIsOwned && !varLiveAfter && !varPinnedOuter) ==>
+            (r == BvdPerBranchDrop || r == BvdFactoredPostDrop))
+= if (varMode == RcNone || !varIsOwned) BvdNotOwned
+  else if (varLiveAfter || varPinnedOuter) BvdKeepLive
+  else if (!anyBranchResetsOrTransfers && !anyBranchConsumesVar
+           && branchCount >= 2 && !mayJumpToJoin && !hasTailOrTrmcCall) BvdFactoredPostDrop
+  else BvdPerBranchDrop
+
+// Static storage classification distinguishing compile-time-immortal objects (`rc == 0`)
+// from dynamic heap allocations and dynamic child/field projections (`core.rc.perceus`):
+pub data RcStaticStorage {
+    RssDynamicHeap,
+    RssStaticStringLit,
+    RssNullaryCtor,
+    RssZeroCapClosure,
+    RssImmortalGlobal,
+    RssDynamicFieldProj,
+} : Eq
+
+pub verified def rcStorageElidesRc(st: RcStaticStorage): Bool
+    ensures r ->
+        (st == RssDynamicHeap ==> !r)
+        && (st == RssDynamicFieldProj ==> !r)
+        && ((st == RssStaticStringLit || st == RssNullaryCtor
+             || st == RssZeroCapClosure || st == RssImmortalGlobal) ==> r)
+= match st {
+    RssDynamicHeap -> false,
+    RssDynamicFieldProj -> false,
+    RssStaticStringLit -> true,
+    RssNullaryCtor -> true,
+    RssZeroCapClosure -> true,
+    RssImmortalGlobal -> true,
+}
+
+// Unified storage-aware variable-use decision (`core.rc.perceus`):
+//   - Statically immortal storage (`rcStorageElidesRc(storage)`) yields `ActNone`.
+//   - Dynamic field/element projections (`RssDynamicFieldProj`) never elide `ActDup`
+//     when an owned RC value is required on a borrowed binding.
+//   - Dead unaliased owned dynamic heap bindings transfer via `ActMove` (zero `dup`).
+pub verified def rcStorageVarUseAction(
+    storage: RcStaticStorage,
+    vriMode: RcMode,
+    rawRcMode: RcMode,
+    isNoRcHeader: Bool,
+    bindingOwned: Bool,
+    wantOwned: Bool,
+    liveAfter: Bool,
+    aliasedWithBorrowedArg: Bool
+): RcUseAction
+    ensures r ->
+        (rcStorageElidesRc(storage) ==> r == ActNone)
+        && ((storage == RssDynamicFieldProj && rawRcMode != RcNone && !isNoRcHeader && !bindingOwned && wantOwned)
+            ==> r == ActDup)
+        && ((storage == RssDynamicHeap && vriMode != RcNone && bindingOwned && wantOwned && !liveAfter && !aliasedWithBorrowedArg)
+            ==> r == ActMove)
+        && ((storage == RssDynamicHeap && vriMode != RcNone && !bindingOwned && wantOwned)
+            ==> r == ActDup)
+        && (!rcStorageElidesRc(storage) ==> r == rcImmortalVarUseAction(
+            vriMode, rawRcMode, isNoRcHeader, bindingOwned, wantOwned, liveAfter, aliasedWithBorrowedArg
+        ))
+= if (rcStorageElidesRc(storage)) ActNone
+  else rcImmortalVarUseAction(
+      vriMode, rawRcMode, isNoRcHeader, bindingOwned, wantOwned, liveAfter, aliasedWithBorrowedArg
+  )
+
+// Coupled recursive-join (`joinrec`) parameter mode transition (`core.rc.perceus`):
+// Monotonically steps a `joinrec` parameter slot from `BmBorrowed` to `BmOwned`
+// whenever the slot has an owned value use, an FBIP reuse match, OR any entry/back-edge
+// carrying a `VoOwnedLocal` argument (including fields projected from another `BmOwned`
+// loop slot). Delegates directly to `rcOriginJoin`, `rcCyclicEdgeStepMode`, and
+// `rcJoinRecParamCanBorrow` as the single source of truth.
+pub verified def rcJoinRecParamModeStep(
+    paramRcMode: RcMode,
+    curMode: BorrowMode,
+    isUsedOwned: Bool,
+    hasReuseMatch: Bool,
+    entryOrigin: ValueOrigin,
+    backEdgeOrigin: ValueOrigin
+): BorrowMode
+    ensures r ->
+        (paramRcMode == RcNone <==> r == BmNone)
+        && ((paramRcMode != RcNone && curMode == BmOwned) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && (isUsedOwned || hasReuseMatch)) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && (entryOrigin == VoOwnedLocal || backEdgeOrigin == VoOwnedLocal)) ==> r == BmOwned)
+        && ((paramRcMode != RcNone && curMode == BmBorrowed && !isUsedOwned && !hasReuseMatch
+             && entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal) ==> r == BmBorrowed)
+        && ((paramRcMode != RcNone && r == BmBorrowed) ==> (
+            !hasReuseMatch
+            && entryOrigin != VoOwnedLocal
+            && backEdgeOrigin != VoOwnedLocal
+            && rcJoinRecParamCanBorrow(
+                isUsedOwned,
+                entryOrigin != VoOwnedLocal && backEdgeOrigin != VoOwnedLocal,
+                entryOrigin == VoOwnedLocal || backEdgeOrigin == VoOwnedLocal
+            )
+        ))
+= if (paramRcMode == RcNone) BmNone
+  else {
+      let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);
+      let afterEdge = rcCyclicEdgeStepMode(paramRcMode, curMode, false, edgeOrigin);
+      let canStayBorrowed = !hasReuseMatch && rcJoinRecParamCanBorrow(
+          isUsedOwned,
+          edgeOrigin != VoOwnedLocal,
+          edgeOrigin == VoOwnedLocal
+      );
+      if (afterEdge == BmOwned || !canStayBorrowed) BmOwned else BmBorrowed
+  }
+
+// Outer owned variable pinning across a recursive join (`joinrec`, `core.rc.perceus`):
+// An outer owned RC variable `v` MUST stay pinned in `loopPin` iff `v` (or any transitive
+// borrowed alias) is live after `TmJoin`, pinned by an outer scope, referenced inside
+// `js.jsBody`, OR passed (directly or via a borrowed projection) to a non-Owned
+// `joinrec` entry parameter. Otherwise `v` is exclusively owned by `entryBody` and
+// moves (`ActMove`, preserving `rc == 1` for FBIP `TmRcReset`) into an `BmOwned`
+// `joinrec` entry parameter.
+pub verified def rcJoinRecOuterVarStaysPinned(
+    varRcMode: RcMode,
+    varIsOwned: Bool,
+    varLiveAfterJoin: Bool,
+    varPinnedOuter: Bool,
+    varUsedInLoopBody: Bool,
+    varPassedToBorrowedEntryParam: Bool
+): Bool
+    ensures r ->
+        ((varRcMode == RcNone || !varIsOwned) ==> !r)
+        && ((varRcMode != RcNone && varIsOwned
+             && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)) ==> r)
+        && ((varRcMode != RcNone && varIsOwned
+             && !varLiveAfterJoin && !varPinnedOuter && !varUsedInLoopBody && !varPassedToBorrowedEntryParam)
+            ==> (!r && rcUseAction(varRcMode, varIsOwned, true, false, varPassedToBorrowedEntryParam) == ActMove))
+= varRcMode != RcNone && varIsOwned
+    && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)
+
+// Derived-alias write-window transition step for borrowed `cellGet` in `perceusLetChain`:
+pub data BorrowCellWinStep {
+    BcwsStopOk,
+    BcwsFailWrite,
+    BcwsAdvanceTrack,
+    BcwsAdvanceSkip,
+} : Eq
+
+pub verified def rcBorrowCellWindowStep(
+    anyDerivedLive: Bool,
+    itemWritesCell: Bool,
+    bindNeedsRc: Bool
+): BorrowCellWinStep
+    ensures r ->
+        (!anyDerivedLive <==> r == BcwsStopOk)
+        && ((anyDerivedLive && itemWritesCell) <==> r == BcwsFailWrite)
+        && ((anyDerivedLive && !itemWritesCell && bindNeedsRc) <==> r == BcwsAdvanceTrack)
+        && ((anyDerivedLive && !itemWritesCell && !bindNeedsRc) <==> r == BcwsAdvanceSkip)
+= if (!anyDerivedLive) BcwsStopOk
+  else if (itemWritesCell) BcwsFailWrite
+  else if (bindNeedsRc) BcwsAdvanceTrack
+  else BcwsAdvanceSkip
