@@ -11683,9 +11683,9 @@ if not m:
     raise SystemExit("FAIL [auto_borrow_keepalive_ir]: autoBorrowSmoke definition not found")
 body = m.group(0)
 lines = body.splitlines()
-# Verify the raw ptr is loaded inline from a ForeignPtr SSA owner and used (either via a
-# call to writeAndRead or an inlined store/load sequence) strictly before that same owner
-# SSA value is dropped by Perceus rc_drop.
+# Verify every inline ForeignPtr raw load (and any derived GEP/alias) is used strictly before
+# that same owner SSA value is dropped by Perceus rc_drop, and that `writeAndRead(fp1, 42)`
+# is present either as a direct call or as an inlined `store i32` (42) + `load i32` sequence.
 load_pairs = []
 for idx, ln in enumerate(lines):
     lm = re.search(r"(%\w+)\s*=\s*load ptr,\s*ptr\s*(%\w+),.*!invariant\.group", ln)
@@ -11693,22 +11693,52 @@ for idx, ln in enumerate(lines):
         load_pairs.append((idx, lm.group(1), lm.group(2)))
 if not load_pairs:
     raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: missing inline invariant.group ForeignPtr load in autoBorrowSmoke:\n{body}")
-matched_ordered = False
+trunc42_vals = {
+    tm.group(1)
+    for ln in lines
+    if (tm := re.search(r"(%\w+)\s*=\s*trunc i64 42 to i32\b", ln))
+}
+saw_write_and_read = False
 for lidx, raw_ssa, owner_ssa in load_pairs:
-    raw_pat = re.compile(rf"{re.escape(raw_ssa)}(?!\w)")
-    drop_pat = re.compile(rf"{re.escape(owner_ssa)}(?!\w)")
-    call_idxs = [i for i, ln in enumerate(lines) if "@__sdr_fn_writeAndRead" in ln and raw_pat.search(ln)]
-    mem_use_idxs = [
-        i for i, ln in enumerate(lines)
-        if i > lidx and re.search(rf"\b(store|load)\b.*\bptr\s+{re.escape(raw_ssa)}(?!\w)", ln)
-    ]
-    use_idxs = call_idxs or mem_use_idxs
-    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_st" in ln and drop_pat.search(ln)]
-    if use_idxs and drop_idxs and lidx < min(use_idxs) and max(use_idxs) < min(drop_idxs):
-        matched_ordered = True
-        break
-if not matched_ordered:
-    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> raw use (writeAndRead or inlined store/load) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
+    aliases = {raw_ssa}
+    for i in range(lidx + 1, len(lines)):
+        am = re.match(r"\s*(%\w+)\s*=\s*(?:getelementptr|bitcast|addrspacecast)\b", lines[i])
+        if am and any(re.search(rf"{re.escape(a)}(?!\w)", lines[i][lines[i].index("="):]) for a in aliases):
+            aliases.add(am.group(1))
+    use_idxs = []
+    has_direct_wr = False
+    has_store42 = False
+    has_load32 = False
+    for i in range(lidx + 1, len(lines)):
+        ln = lines[i]
+        rhs = ln[ln.index("=") + 1:] if "=" in ln else ln
+        hits_alias = any(re.search(rf"\bptr\s*{re.escape(a)}(?!\w)", rhs) for a in aliases)
+        if not hits_alias:
+            continue
+        if re.search(r"\bcall\b", ln):
+            use_idxs.append(i)
+            if "@__sdr_fn_writeAndRead" in ln:
+                has_direct_wr = True
+        elif re.search(r"\b(store|load|cmpxchg|atomicrmw)\b", ln):
+            use_idxs.append(i)
+            if re.search(r"\bstore\s+i32\s+(42|%\w+),\s*ptr\s*", ln):
+                sm = re.search(r"\bstore\s+i32\s+(42|%\w+),\s*ptr\s*", ln)
+                if sm and (sm.group(1) == "42" or sm.group(1) in trunc42_vals):
+                    has_store42 = True
+            if re.search(r"\bload\s+i32,\s*ptr\s*", ln):
+                has_load32 = True
+    drop_pat = re.compile(rf"\bptr\s*{re.escape(owner_ssa)}(?!\w)")
+    drop_idxs = [i for i, ln in enumerate(lines) if "@__sdr_rc_drop_" in ln and drop_pat.search(ln)]
+    if use_idxs and drop_idxs:
+        if lidx >= min(use_idxs) or max(use_idxs) >= min(drop_idxs):
+            raise SystemExit(
+                f"FAIL [auto_borrow_keepalive_ir]: owner {owner_ssa} dropped before last use of {raw_ssa} "
+                f"(load={lidx}, uses={use_idxs}, drops={drop_idxs}):\n{body}"
+            )
+    if (has_direct_wr or (has_store42 and has_load32)) and use_idxs and drop_idxs and max(use_idxs) < min(drop_idxs):
+        saw_write_and_read = True
+if not saw_write_and_read:
+    raise SystemExit(f"FAIL [auto_borrow_keepalive_ir]: expected owner SSA load -> writeAndRead(raw, 42) (call or inlined store/load) -> rc_drop(owner) ordering in autoBorrowSmoke:\n{body}")
 PY
 echo "PASS [auto_borrow_keepalive_ir]: inline ForeignPtr unbox and Perceus drop ordering verified in LLVM IR"
 PASS=$((PASS + 1))
