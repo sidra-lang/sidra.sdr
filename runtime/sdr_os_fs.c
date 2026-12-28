@@ -501,6 +501,98 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
     return UnmapViewOfFile(ptr) ? 0 : -1;
 }
 
+void *sdr_sys_mmap_open_owned(const char *path, int64_t *out_len)
+{
+    return sdr_sys_mmap_open_len(path, out_len);
+}
+
+void sdr_sys_mmap_unmap_owned(void *ptr)
+{
+    if (ptr != NULL) {
+        (void)UnmapViewOfFile(ptr);
+    }
+}
+
+void *sdr_sys_mmap_unmap_fn(void)
+{
+    return (void *)(uintptr_t)&sdr_sys_mmap_unmap_owned;
+}
+
+typedef struct sdr_rfd {
+    HANDLE h;
+} sdr_rfd_t;
+
+void *sdr_sys_rfd_open(const char *path, int64_t *out_size)
+{
+    if (out_size != NULL) *out_size = -1;
+    if (path == NULL || path[0] == '\0') return NULL;
+    wchar_t *wp = sdr_utf8_to_wide(path);
+    if (wp == NULL) return NULL;
+    HANDLE h = CreateFileW(
+        wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(h);
+        return NULL;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        CloseHandle(h);
+        return NULL;
+    }
+    sdr_rfd_t *r = (sdr_rfd_t *)malloc(sizeof(sdr_rfd_t));
+    if (r == NULL) {
+        CloseHandle(h);
+        return NULL;
+    }
+    r->h = h;
+    if (out_size != NULL) *out_size = (int64_t)sz.QuadPart;
+    return (void *)r;
+}
+
+int64_t sdr_sys_rfd_read_at(void *rfd, int64_t off, void *dst, int64_t count)
+{
+    if (rfd == NULL || dst == NULL || off < 0 || count < 0) return -1;
+    if (count == 0) return 0;
+    sdr_rfd_t *r = (sdr_rfd_t *)rfd;
+    uint8_t *out = (uint8_t *)dst;
+    int64_t total = 0;
+    while (total < count) {
+        int64_t rem = count - total;
+        DWORD want = (rem > (int64_t)0x40000000LL) ? (DWORD)0x40000000U : (DWORD)rem;
+        uint64_t pos = (uint64_t)(off + total);
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)(pos & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(pos >> 32);
+        DWORD got = 0;
+        if (!ReadFile(r->h, out + total, want, &got, &ov)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) break;
+            return (total > 0) ? total : -1;
+        }
+        if (got == 0) break;
+        total += (int64_t)got;
+    }
+    return total;
+}
+
+void sdr_sys_rfd_close(void *rfd)
+{
+    if (rfd == NULL) return;
+    sdr_rfd_t *r = (sdr_rfd_t *)rfd;
+    if (r->h != INVALID_HANDLE_VALUE) CloseHandle(r->h);
+    free(r);
+}
+
+void *sdr_sys_rfd_close_fn(void)
+{
+    return (void *)(uintptr_t)&sdr_sys_rfd_close;
+}
+
 int32_t sdr_os_replace_file(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
@@ -1346,6 +1438,121 @@ int32_t sdr_sys_mmap_close(void *ptr, int64_t len)
 {
     if (ptr == NULL || len <= 0) return 0;
     return (int32_t)munmap(ptr, (size_t)len);
+}
+
+typedef struct sdr_mmap_entry {
+    void *ptr;
+    size_t len;
+    struct sdr_mmap_entry *next;
+} sdr_mmap_entry_t;
+
+static pthread_mutex_t sdr_mmap_owned_mu = PTHREAD_MUTEX_INITIALIZER;
+static sdr_mmap_entry_t *sdr_mmap_owned_head = NULL;
+
+void *sdr_sys_mmap_open_owned(const char *path, int64_t *out_len)
+{
+    int64_t len = -1;
+    void *mapped = sdr_sys_mmap_open_len(path, &len);
+    if (out_len != NULL) *out_len = len;
+    if (mapped == NULL || len <= 0) return mapped;
+    sdr_mmap_entry_t *node = (sdr_mmap_entry_t *)malloc(sizeof(sdr_mmap_entry_t));
+    if (node == NULL) {
+        (void)munmap(mapped, (size_t)len);
+        if (out_len != NULL) *out_len = -1;
+        return NULL;
+    }
+    node->ptr = mapped;
+    node->len = (size_t)len;
+    pthread_mutex_lock(&sdr_mmap_owned_mu);
+    node->next = sdr_mmap_owned_head;
+    sdr_mmap_owned_head = node;
+    pthread_mutex_unlock(&sdr_mmap_owned_mu);
+    return mapped;
+}
+
+void sdr_sys_mmap_unmap_owned(void *ptr)
+{
+    if (ptr == NULL) return;
+    size_t len = 0;
+    sdr_mmap_entry_t *found = NULL;
+    pthread_mutex_lock(&sdr_mmap_owned_mu);
+    sdr_mmap_entry_t **cur = &sdr_mmap_owned_head;
+    while (*cur != NULL) {
+        if ((*cur)->ptr == ptr) {
+            found = *cur;
+            *cur = found->next;
+            len = found->len;
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    pthread_mutex_unlock(&sdr_mmap_owned_mu);
+    if (found != NULL) {
+        free(found);
+        if (len > 0) (void)munmap(ptr, len);
+    }
+}
+
+void *sdr_sys_mmap_unmap_fn(void)
+{
+    return (void *)(uintptr_t)&sdr_sys_mmap_unmap_owned;
+}
+
+typedef struct sdr_rfd {
+    int fd;
+} sdr_rfd_t;
+
+void *sdr_sys_rfd_open(const char *path, int64_t *out_size)
+{
+    if (out_size != NULL) *out_size = -1;
+    if (path == NULL) return NULL;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return NULL;
+    }
+    sdr_rfd_t *r = (sdr_rfd_t *)malloc(sizeof(sdr_rfd_t));
+    if (r == NULL) {
+        close(fd);
+        return NULL;
+    }
+    r->fd = fd;
+    if (out_size != NULL) *out_size = (int64_t)st.st_size;
+    return (void *)r;
+}
+
+int64_t sdr_sys_rfd_read_at(void *rfd, int64_t off, void *dst, int64_t count)
+{
+    if (rfd == NULL || dst == NULL || off < 0 || count < 0) return -1;
+    if (count == 0) return 0;
+    sdr_rfd_t *r = (sdr_rfd_t *)rfd;
+    uint8_t *out = (uint8_t *)dst;
+    int64_t total = 0;
+    while (total < count) {
+        ssize_t got = pread(r->fd, out + total, (size_t)(count - total), (off_t)(off + total));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return (total > 0) ? total : -1;
+        }
+        if (got == 0) break;
+        total += (int64_t)got;
+    }
+    return total;
+}
+
+void sdr_sys_rfd_close(void *rfd)
+{
+    if (rfd == NULL) return;
+    sdr_rfd_t *r = (sdr_rfd_t *)rfd;
+    if (r->fd >= 0) close(r->fd);
+    free(r);
+}
+
+void *sdr_sys_rfd_close_fn(void)
+{
+    return (void *)(uintptr_t)&sdr_sys_rfd_close;
 }
 
 int32_t sdr_os_replace_file(const char *src, const char *dst)

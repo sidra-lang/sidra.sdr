@@ -1094,4 +1094,29 @@ if [ "$OUT_W2_TSAN" != "W2_FLAT_DROP_ZERO_OK" ]; then
 fi
 echo "PASS [tsan_rc_w2_flat_drop_zero]: $OUT_W2_TSAN (TSan reused-slab/cached-large/fresh-OS zero-init + flat drop + cycles + 4T stress)"
 
+# Workload N: Zero-copy Mmap + Send ImmBytes + 64B SIMD + ARMv8/SHA-NI SHA-256 under ASan+UBSan & TSan
+"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_mmap_zc_mt.ll" "tests/mmap_zerocopy_mt.sdr"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/" "$TMP_DIR/san_mmap_zc_mt.ll" \
+    > "$TMP_DIR/san_mmap_zc_mt_asan.ll"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_mmap_zc_mt.ll" \
+    > "$TMP_DIR/san_mmap_zc_mt_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_mmap_zc_mt_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_mmap_zc_mt_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_mmap_zc_mt_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_mmap_zc_mt_tsan"
+
+OUT_ZC_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_asan.txt" SIDRA_THREADS=4 "$TMP_DIR/san_mmap_zc_mt_asan")"
+if [ "$OUT_ZC_ASAN" != "MMAP_ZEROCOPY_MT_OK" ]; then
+    echo "FAIL [asan_mmap_zerocopy_mt]: expected MMAP_ZEROCOPY_MT_OK, got '$OUT_ZC_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_mmap_zerocopy_mt]: $OUT_ZC_ASAN (ASan+UBSan zero-copy Mmap + Send ImmBytes + 64B SIMD + SHA-256)"
+
+OUT_ZC_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_tsan.txt" SIDRA_THREADS=4 "$TMP_DIR/san_mmap_zc_mt_tsan")"
+if [ "$OUT_ZC_TSAN" != "MMAP_ZEROCOPY_MT_OK" ]; then
+    echo "FAIL [tsan_mmap_zerocopy_mt]: expected MMAP_ZEROCOPY_MT_OK, got '$OUT_ZC_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_mmap_zerocopy_mt]: $OUT_ZC_TSAN (TSan zero-copy Mmap + Send ImmBytes + 64B SIMD + SHA-256)"
+
 echo "All ASan + UBSan + TSan pure Perceus RC runtime & LLVM IR stress checks passed with zero diagnostics!"

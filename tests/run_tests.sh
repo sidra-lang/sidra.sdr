@@ -1930,11 +1930,11 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" -e -o "$TMP_DIR/t26_scoped_mem.ll" "$TMP_DIR/t26_scoped_mem.sdr"
-if ! grep -q "asm sideeffect" "$TMP_DIR/t26_scoped_mem.ll"; then
-    echo "FAIL [withForeignPtr_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
+if ! grep -q '"sidra_foreign_ptr_raw"' "$TMP_DIR/t26_scoped_mem.ll"; then
+    echo "FAIL [withForeignPtr_keepalive_ir]: expected inline ForeignPtr raw TBAA load in LLVM IR" >&2
     exit 1
 fi
-echo "PASS [withForeignPtr_keepalive_ir]: keep-alive barrier verified in LLVM IR"
+echo "PASS [withForeignPtr_keepalive_ir]: inline ForeignPtr raw load verified in LLVM IR"
 PASS=$((PASS + 1))
 "$SIDRA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.sdr"
 assert_eq "scoped_foreign_alloca_arena" "43|1|5000|42" "$("$TMP_DIR/t26_scoped_mem")"
@@ -11673,11 +11673,21 @@ fi
 
 # General ForeignPtr -> local Ptr auto-borrow across regular Sidra functions, builtins, and transparent newtypes
 "$SIDRA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.sdr
-if ! grep -q 'call void asm sideeffect "", "r,~{memory}"' "$TMP_DIR/auto_borrow.ll"; then
-    echo "FAIL [auto_borrow_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
-    exit 1
-fi
-echo "PASS [auto_borrow_keepalive_ir]: keep-alive barrier verified in LLVM IR"
+python3 - "$TMP_DIR/auto_borrow.ll" <<'PY'
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+if '"sidra_foreign_ptr_raw"' not in src:
+    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: expected inline ForeignPtr raw TBAA load in LLVM IR")
+m = re.search(r"define .*@__sdr_fn_autoBorrowSmoke\b.*?^\}", src, flags=re.M | re.S)
+if not m:
+    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: autoBorrowSmoke definition not found")
+body = m.group(0)
+last_call = body.rfind("@__sdr_fn_writeAndRead")
+last_drop = body.rfind("@__sdr_rc_drop_st")
+if last_call < 0 or last_drop < 0 or last_drop < last_call:
+    raise SystemExit("FAIL [auto_borrow_keepalive_ir]: expected Perceus rc_drop strictly after auto-borrowed calls")
+PY
+echo "PASS [auto_borrow_keepalive_ir]: inline ForeignPtr unbox and Perceus drop ordering verified in LLVM IR"
 PASS=$((PASS + 1))
 
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/auto_borrow$EXE_EXT" tests/auto_borrow_foreign_ptr.sdr
@@ -36238,7 +36248,7 @@ assert "rc_alloc" in f, f"escaping cell must stay heap-allocated:\n{f}"
 f = get_fn("nestedWithForeignAdd")
 assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"nested withForeign heap-allocated closure:\n{f}"
 assert not re.search(r'call .* %\w+\(', f), f"nested withForeign kept indirect call:\n{f}"
-assert "asm sideeffect" in f, f"missing ForeignPtr keep-alive barrier:\n{f}"
+assert "rc_foreign_ptr_get" not in f and "!invariant.group" in f, f"expected inline ForeignPtr unbox without external call:\n{f}"
 
 f = get_fn("callDynamicForeign")
 assert "tlab_alloc" not in f and "gc_alloc" not in f and "rc_alloc" not in f, f"dynamic withForeign caller closure escaped to heap:\n{f}"
@@ -36453,8 +36463,8 @@ assert "llvm.stacksave.p0" in b_dyn and "llvm.stackrestore.p0" in b_dyn, b_dyn
 check_every_ret_has(b_dyn, "llvm.stackrestore.p0", "scopedDynamic")
 assert "__stackRestore" not in b_dyn, b_dyn
 b_for = fn_body("scopedForeignCheck")
-assert "asm sideeffect" in b_for and "__foreignPtrTouch" not in b_for, b_for
-check_every_ret_has(b_for, "asm sideeffect", "scopedForeignCheck")
+assert "!invariant.group" in b_for and "__foreignPtrRaw" not in b_for and "__foreignPtrTouch" not in b_for, b_for
+check_every_ret_has(b_for, "rc_drop", "scopedForeignCheck")
 PYEOF
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --no-project --target js -O2 --no-cache "$T124_DIR/p1_1_internal_names.sdr" -o "$T124_DIR/p1_1_o2.mjs"
@@ -37744,6 +37754,57 @@ with tempfile.TemporaryDirectory() as td:
     assert subprocess.run([sidra, "check", "--no-project", "--no-cache", str(p13_neg)], capture_output=True, text=True).returncode != 0
 print("PASS [wave_c1a_removed_flags_and_syntax]")
 PY
+PASS=$((PASS + 1))
+
+# 186b. Zero-copy ImmBytes, 64B SIMD scanners, Mmap zero-copy/MT, hardware SHA-256 & negative verify mutants
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/stdlib_zerocopy_simd_sha256$EXE_EXT" tests/stdlib_zerocopy_simd_sha256.sdr
+assert_eq "stdlib_zerocopy_native" "STDLIB_ZEROCOPY_OK" "$("$TMP_DIR/stdlib_zerocopy_simd_sha256$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/stdlib_zerocopy_js.mjs" tests/stdlib_zerocopy_simd_sha256.sdr
+    assert_eq "stdlib_zerocopy_js" "STDLIB_ZEROCOPY_OK" "$(node "$TMP_DIR/stdlib_zerocopy_js.mjs")"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/stdlib_zerocopy_gc.wasm" tests/stdlib_zerocopy_simd_sha256.sdr
+    assert_eq "stdlib_zerocopy_wasmgc" "STDLIB_ZEROCOPY_OK" "$(node "$TMP_DIR/stdlib_zerocopy_gc.mjs")"
+fi
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/mmap_zerocopy_mt$EXE_EXT" tests/mmap_zerocopy_mt.sdr
+assert_eq "mmap_zerocopy_mt_native" "MMAP_ZEROCOPY_MT_OK" "$(SIDRA_MMAP_TEST_FILE="$TMP_DIR/mmap_zc_mt.txt" SIDRA_THREADS=4 "$TMP_DIR/mmap_zerocopy_mt$EXE_EXT")"
+# Verify native SHA-256 hardware override emits @sdr_sha256_compress_blocks and bytesGet elides rc_foreign_ptr_get
+"$SIDRA_BIN" -e -O2 -o "$TMP_DIR/stdlib_zerocopy_ir.ll" tests/stdlib_zerocopy_simd_sha256.sdr
+if ! grep -q "call void @sdr_sha256_compress_blocks(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; then
+    echo "FAIL [sha256_native_override_ir]: expected call to @sdr_sha256_compress_blocks in LLVM IR" >&2
+    exit 1
+fi
+if grep -q "call ptr @rc_foreign_ptr_get(" "$TMP_DIR/stdlib_zerocopy_ir.ll"; then
+    echo "FAIL [bytes_inline_fp_raw_ir]: unexpected external @rc_foreign_ptr_get call in hot stdlib IR" >&2
+    exit 1
+fi
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    "$SIDRA_BIN" verify std.bytes >/dev/null
+    "$SIDRA_BIN" verify std.simd >/dev/null
+    "$SIDRA_BIN" verify std.sha256 >/dev/null
+    cat > "$TMP_DIR/neg_zerocopy_mutants.sdr" << 'EOF'
+// Negative mutant: off-by-one `idx <= len` must be rejected by Z3
+pub verified def badBytesIndexValid(len: Int, idx: Int): Bool
+    ensures r -> r <==> (len >= 0 && 0 <= idx && idx < len)
+= len >= 0 && idx >= 0 && idx <= len
+
+// Negative mutant: wrong SHA-256 two-block padding threshold (`blockLen > 56` misses 56)
+pub verified def badSha256PadNeedsTwoBlocks(blockLen: Int): Bool
+    requires 0 <= blockLen && blockLen < 64
+    ensures r -> r <==> blockLen >= 56
+= blockLen > 56
+
+// Negative mutant: chunk partition without ceil fails progress when curStart < totalLen
+pub verified def badBytesChunkNextEnd(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi -> curStart <= hi && hi <= totalLen && (curStart < totalLen ==> hi > curStart)
+= curStart + (totalLen - curStart) / remChunks
+EOF
+    if "$SIDRA_BIN" verify --no-project "$TMP_DIR/neg_zerocopy_mutants.sdr" >/dev/null 2>&1; then
+        echo "FAIL [zerocopy_verify_neg_mutants]: expected Z3 to reject off-by-one mutants" >&2
+        exit 1
+    fi
+fi
+echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)

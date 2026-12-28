@@ -1492,3 +1492,284 @@ __attribute__((noinline)) void sdr_sched_leave_blocking(uint64_t ep)
         __atomic_store_n(&_sdr_tls_sched_word, ep << 2, __ATOMIC_RELEASE);
     }
 }
+
+/* ---- Hardware-accelerated SHA-256 multi-block compression (`std.sha256`) ---- */
+
+static const uint32_t sdr_sha256_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+#if !((defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_SHA2))
+static inline uint32_t sdr_sha256_rotr32(uint32_t x, unsigned int n)
+{
+    return (x >> n) | (x << (32u - n));
+}
+
+static inline uint32_t sdr_sha256_load_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         | (uint32_t)p[3];
+}
+
+static void sdr_sha256_compress_scalar(uint32_t state[8], const uint8_t *data, int64_t num_blocks)
+{
+    uint32_t w[64];
+    for (int64_t blk = 0; blk < num_blocks; ++blk) {
+        const uint8_t *p = data + (size_t)blk * 64u;
+        for (int i = 0; i < 16; ++i) {
+            w[i] = sdr_sha256_load_be32(p + (size_t)i * 4u);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t w15 = w[i - 15];
+            uint32_t w2 = w[i - 2];
+            uint32_t s0 = sdr_sha256_rotr32(w15, 7) ^ sdr_sha256_rotr32(w15, 18) ^ (w15 >> 3);
+            uint32_t s1 = sdr_sha256_rotr32(w2, 17) ^ sdr_sha256_rotr32(w2, 19) ^ (w2 >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int r = 0; r < 64; ++r) {
+            uint32_t s1 = sdr_sha256_rotr32(e, 6) ^ sdr_sha256_rotr32(e, 11) ^ sdr_sha256_rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + s1 + ch + sdr_sha256_k[r] + w[r];
+            uint32_t s0 = sdr_sha256_rotr32(a, 2) ^ sdr_sha256_rotr32(a, 13) ^ sdr_sha256_rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = s0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+}
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_FEATURE_SHA2) || (defined(__linux__) && defined(__clang__)))
+#include <arm_neon.h>
+#if defined(__linux__) && !defined(__ARM_FEATURE_SHA2)
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#endif
+
+#if !defined(__ARM_FEATURE_SHA2)
+__attribute__((target("sha2,neon")))
+#endif
+static void sdr_sha256_compress_arm64(uint32_t state[8], const uint8_t *data, int64_t num_blocks)
+{
+    uint32x4_t abcd = vld1q_u32(state);
+    uint32x4_t efgh = vld1q_u32(state + 4);
+
+    for (int64_t blk = 0; blk < num_blocks; ++blk) {
+        const uint8_t *p = data + (size_t)blk * 64u;
+        uint32x4_t abcd_save = abcd;
+        uint32x4_t efgh_save = efgh;
+
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+
+        uint32x4_t tmp, abcd_prev;
+
+#define SDR_SHA256_ARM_R4(M, KOFF)                                      \
+        do {                                                            \
+            tmp = vaddq_u32((M), vld1q_u32(sdr_sha256_k + (KOFF)));     \
+            abcd_prev = abcd;                                           \
+            abcd = vsha256hq_u32(abcd, efgh, tmp);                      \
+            efgh = vsha256h2q_u32(efgh, abcd_prev, tmp);                \
+        } while (0)
+
+#define SDR_SHA256_ARM_R4_SCHED(MA, MB, MC, MD, KOFF)                   \
+        do {                                                            \
+            SDR_SHA256_ARM_R4((MA), (KOFF));                            \
+            (MA) = vsha256su0q_u32((MA), (MB));                         \
+            (MA) = vsha256su1q_u32((MA), (MC), (MD));                   \
+        } while (0)
+
+        SDR_SHA256_ARM_R4_SCHED(m0, m1, m2, m3,  0);
+        SDR_SHA256_ARM_R4_SCHED(m1, m2, m3, m0,  4);
+        SDR_SHA256_ARM_R4_SCHED(m2, m3, m0, m1,  8);
+        SDR_SHA256_ARM_R4_SCHED(m3, m0, m1, m2, 12);
+
+        SDR_SHA256_ARM_R4_SCHED(m0, m1, m2, m3, 16);
+        SDR_SHA256_ARM_R4_SCHED(m1, m2, m3, m0, 20);
+        SDR_SHA256_ARM_R4_SCHED(m2, m3, m0, m1, 24);
+        SDR_SHA256_ARM_R4_SCHED(m3, m0, m1, m2, 28);
+
+        SDR_SHA256_ARM_R4_SCHED(m0, m1, m2, m3, 32);
+        SDR_SHA256_ARM_R4_SCHED(m1, m2, m3, m0, 36);
+        SDR_SHA256_ARM_R4_SCHED(m2, m3, m0, m1, 40);
+        SDR_SHA256_ARM_R4_SCHED(m3, m0, m1, m2, 44);
+
+        SDR_SHA256_ARM_R4(m0, 48);
+        SDR_SHA256_ARM_R4(m1, 52);
+        SDR_SHA256_ARM_R4(m2, 56);
+        SDR_SHA256_ARM_R4(m3, 60);
+
+#undef SDR_SHA256_ARM_R4_SCHED
+#undef SDR_SHA256_ARM_R4
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+    }
+
+    vst1q_u32(state, abcd);
+    vst1q_u32(state + 4, efgh);
+}
+#endif
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#include <immintrin.h>
+#if defined(_WIN32)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+
+static int sdr_x86_has_shani(void)
+{
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    int ok = 0;
+#if defined(_WIN32)
+    int info1[4] = {0, 0, 0, 0};
+    int info7[4] = {0, 0, 0, 0};
+    __cpuid(info1, 0);
+    if (info1[0] >= 7) {
+        __cpuid(info1, 1);
+        __cpuidex(info7, 7, 0);
+        eax = (unsigned int)info1[0];
+        ecx = (unsigned int)info1[2];
+        ebx = (unsigned int)info7[1];
+        edx = (unsigned int)info7[3];
+        (void)eax; (void)edx;
+        ok = ((ecx & (1u << 19)) != 0u) && ((ebx & (1u << 29)) != 0u);
+    }
+#else
+    if (__get_cpuid_max(0, NULL) >= 7u) {
+        unsigned int a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+        __cpuid(1, a1, b1, c1, d1);
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        (void)a1; (void)b1; (void)d1; (void)eax; (void)ecx; (void)edx;
+        ok = ((c1 & (1u << 19)) != 0u) && ((ebx & (1u << 29)) != 0u);
+    }
+#endif
+    __atomic_store_n(&cached, ok, __ATOMIC_RELAXED);
+    return ok;
+}
+
+__attribute__((target("sha,sse4.1")))
+static void sdr_sha256_compress_x86(uint32_t state[8], const uint8_t *data, int64_t num_blocks)
+{
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)state), 0xB1);
+    __m128i state1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(state + 4)), 0x1B);
+    __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);
+    state1 = _mm_blend_epi16(state1, tmp, 0xF0);
+
+    for (int64_t blk = 0; blk < num_blocks; ++blk) {
+        const uint8_t *p = data + (size_t)blk * 64u;
+        __m128i abef_save = state0;
+        __m128i cdgh_save = state1;
+
+        __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p +  0)), shuf_mask);
+        __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 16)), shuf_mask);
+        __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 32)), shuf_mask);
+        __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + 48)), shuf_mask);
+        __m128i msg;
+
+#define SDR_SHA256_X86_R4(M, KOFF)                                      \
+        do {                                                            \
+            msg = _mm_add_epi32((M), _mm_loadu_si128((const __m128i *)(sdr_sha256_k + (KOFF)))); \
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);        \
+            msg = _mm_shuffle_epi32(msg, 0x0E);                         \
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);        \
+        } while (0)
+
+#define SDR_SHA256_X86_SCHED(MA, MB, MC, MD)                            \
+        do {                                                            \
+            (MA) = _mm_sha256msg1_epu32((MA), (MB));                    \
+            tmp = _mm_alignr_epi8((MD), (MC), 4);                       \
+            (MA) = _mm_add_epi32((MA), tmp);                            \
+            (MA) = _mm_sha256msg2_epu32((MA), (MD));                    \
+        } while (0)
+
+        SDR_SHA256_X86_R4(m0,  0); SDR_SHA256_X86_SCHED(m0, m1, m2, m3);
+        SDR_SHA256_X86_R4(m1,  4); SDR_SHA256_X86_SCHED(m1, m2, m3, m0);
+        SDR_SHA256_X86_R4(m2,  8); SDR_SHA256_X86_SCHED(m2, m3, m0, m1);
+        SDR_SHA256_X86_R4(m3, 12); SDR_SHA256_X86_SCHED(m3, m0, m1, m2);
+
+        SDR_SHA256_X86_R4(m0, 16); SDR_SHA256_X86_SCHED(m0, m1, m2, m3);
+        SDR_SHA256_X86_R4(m1, 20); SDR_SHA256_X86_SCHED(m1, m2, m3, m0);
+        SDR_SHA256_X86_R4(m2, 24); SDR_SHA256_X86_SCHED(m2, m3, m0, m1);
+        SDR_SHA256_X86_R4(m3, 28); SDR_SHA256_X86_SCHED(m3, m0, m1, m2);
+
+        SDR_SHA256_X86_R4(m0, 32); SDR_SHA256_X86_SCHED(m0, m1, m2, m3);
+        SDR_SHA256_X86_R4(m1, 36); SDR_SHA256_X86_SCHED(m1, m2, m3, m0);
+        SDR_SHA256_X86_R4(m2, 40); SDR_SHA256_X86_SCHED(m2, m3, m0, m1);
+        SDR_SHA256_X86_R4(m3, 44); SDR_SHA256_X86_SCHED(m3, m0, m1, m2);
+
+        SDR_SHA256_X86_R4(m0, 48);
+        SDR_SHA256_X86_R4(m1, 52);
+        SDR_SHA256_X86_R4(m2, 56);
+        SDR_SHA256_X86_R4(m3, 60);
+
+#undef SDR_SHA256_X86_SCHED
+#undef SDR_SHA256_X86_R4
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    tmp = _mm_shuffle_epi32(state0, 0x1B);
+    state1 = _mm_shuffle_epi32(state1, 0xB1);
+    state0 = _mm_blend_epi16(tmp, state1, 0xF0);
+    state1 = _mm_alignr_epi8(state1, tmp, 8);
+    _mm_storeu_si128((__m128i *)state, state0);
+    _mm_storeu_si128((__m128i *)(state + 4), state1);
+}
+#endif
+
+void sdr_sha256_compress_blocks(int32_t *state_i32, const uint8_t *data, int64_t num_blocks)
+{
+    if (state_i32 == NULL || data == NULL || num_blocks <= 0) return;
+    uint32_t *state = (uint32_t *)state_i32;
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_SHA2)
+    sdr_sha256_compress_arm64(state, data, num_blocks);
+#elif defined(__linux__) && defined(__aarch64__) && defined(__clang__)
+    static int has_sha2 = -1;
+    int v = __atomic_load_n(&has_sha2, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0UL ? 1 : 0;
+        __atomic_store_n(&has_sha2, v, __ATOMIC_RELAXED);
+    }
+    if (v) sdr_sha256_compress_arm64(state, data, num_blocks);
+    else sdr_sha256_compress_scalar(state, data, num_blocks);
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    if (sdr_x86_has_shani()) sdr_sha256_compress_x86(state, data, num_blocks);
+    else sdr_sha256_compress_scalar(state, data, num_blocks);
+#else
+    sdr_sha256_compress_scalar(state, data, num_blocks);
+#endif
+}

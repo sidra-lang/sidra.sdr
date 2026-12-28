@@ -1,8 +1,11 @@
-/// Safe, bounds-checked, deterministically RC-managed growable mutable byte buffer (`std.bytes`).
+/// Safe, bounds-checked, deterministically RC-managed growable mutable byte buffer (`Bytes`)
+/// and immutable, zero-copy sliceable, `Send`-safe byte view (`ImmBytes`) (`std.bytes`).
 ///
-/// Unifies fixed-size byte buffers and amortized-O(1) string/binary builders into a
-/// single opaque `Bytes` type backed by an RC-finalized `ForeignPtr` byte storage and
-/// bulk `memcpy`/`memmove`. Use `bytesWithPtr` when bridging to a `local Ptr` FFI or SIMD consumer.
+/// `Bytes` unifies fixed-size byte buffers and amortized-O(1) string/binary builders backed
+/// by an RC-finalized `ForeignPtr` and bulk `memcpy`/`memmove`.
+/// `ImmBytes` provides zero-copy `O(1)` slicing (`immBytesSlice`) and thread-safe sharing
+/// across `std.conc` workers (`Send`), created via `bytesFreeze`, `bytesToImm`,
+/// `immBytesFromString`, or `sys.fs.mmapBytes`.
 
 pub opaque data Bytes {
     raw: Cell ForeignPtr,
@@ -11,6 +14,67 @@ pub opaque data Bytes {
 }
 
 instance !Send Bytes
+
+/// Immutable, zero-copy sliceable, `Send`-safe byte buffer or memory-mapped view.
+/// Backed by an RC-managed `ForeignPtr` owner so sub-slices keep the backing storage
+/// alive across threads until the last slice is dropped.
+pub opaque data ImmBytes {
+    owner: ForeignPtr,
+    off: Int,
+    len: Int,
+}
+
+instance Send ImmBytes
+
+/// Verified total single-byte index bounds predicate: `len >= 0 && 0 <= idx < len`.
+pub verified def bytesIndexValid(len: Int, idx: Int): Bool
+    ensures r -> r <==> (len >= 0 && 0 <= idx && idx < len)
+= len >= 0 && idx >= 0 && idx < len
+
+/// Verified total `(off, count)` range bounds predicate without signed overflow:
+/// `len >= 0 && off >= 0 && count >= 0 && off <= len - count`.
+pub verified def bytesRangeValid(len: Int, off: Int, count: Int): Bool
+    ensures r -> r <==> (len >= 0 && off >= 0 && count >= 0 && off <= len - count)
+= len >= 0 && off >= 0 && count >= 0 && off <= len - count
+
+/// Verified total `[start, end)` half-open slice bounds predicate: `len >= 0 && 0 <= start <= end <= len`.
+pub verified def bytesSliceValid(len: Int, start: Int, end: Int): Bool
+    ensures r -> r <==> (len >= 0 && 0 <= start && start <= end && end <= len)
+= len >= 0 && start >= 0 && end >= start && end <= len
+
+/// Verified overflow-free sub-slice offset composition: when `baseOff >= 0`, `baseOff <= maxOff - len`,
+/// and `0 <= start <= end <= len`, the composed `(baseOff + start, end - start)` remains valid and in bounds.
+pub verified def bytesSubSliceSpan(baseOff: Int, len: Int, start: Int, end: Int): (Int, Int)
+    requires baseOff >= 0 && len >= 0 && start >= 0 && start <= end && end <= len
+    requires baseOff <= 4611686018427387903 - len
+    ensures res -> match res {
+        (newOff, newLen) ->
+            newOff == baseOff + start
+            && newLen == end - start
+            && newOff >= baseOff
+            && newLen >= 0
+            && newLen <= len
+            && newOff <= 4611686018427387903 - newLen,
+    }
+= (baseOff + start, end - start)
+
+/// Verified incremental chunk end offset: given `0 <= curStart <= totalLen` and `remChunks >= 1`,
+/// advances by `ceil((totalLen - curStart) / remChunks)` without multiplication overflow.
+pub verified def bytesChunkNextEnd(curStart: Int, totalLen: Int, remChunks: Int): Int
+    requires 0 <= curStart && curStart <= totalLen && remChunks >= 1
+    ensures hi ->
+        curStart <= hi && hi <= totalLen
+        && (remChunks == 1 ==> hi == totalLen)
+        && (curStart < totalLen ==> hi > curStart)
+= {
+    let rem = totalLen - curStart;
+    if (remChunks == 1 || rem == 0) totalLen
+    else {
+        let step = rem / remChunks;
+        let extra = if (rem % remChunks > 0) 1 else 0;
+        curStart + step + extra
+    }
+}
 
 /// Create an empty growable `Bytes` buffer with initial capacity `>= cap` (at least 32).
 pub verified def bytesWithCap(cap: Int): Bytes = {
@@ -47,8 +111,8 @@ pub verified def bytesClear(b: Bytes): Void = match b {
 pub verified def bytesGet(b: Bytes, idx: Int): Int = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
-        if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
-        else withForeignPtr(@dataCell, sp -> ptrByteAt(sp, idx) & 255)
+        if (!bytesIndexValid(n, idx)) panic("Bytes index out of bounds")
+        else withForeignPtr(@dataCell, sp -> ptrByteAt(sp, idx))
     },
 }
 
@@ -56,7 +120,7 @@ pub verified def bytesGet(b: Bytes, idx: Int): Int = match b {
 pub verified def bytesSet(b: Bytes, idx: Int, val: Int): Void = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
-        if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
+        if (!bytesIndexValid(n, idx)) panic("Bytes index out of bounds")
         else withForeignPtr(@dataCell, sp -> ptrSetByte(sp, idx, val))
     },
 }
@@ -187,7 +251,7 @@ pub verified def bytesPushInt(b: Bytes, n: Int): Void = {
 pub verified def bytesPushSlice(dst: Bytes, src: Bytes, off: Int, count: Int): Void = match src {
     Bytes { raw: srcDataCell, len: srcLenCell, cap: _ } -> {
         let total = @srcLenCell;
-        if (off < 0 || count < 0 || off > total - count) {
+        if (!bytesRangeValid(total, off, count)) {
             panic("Bytes slice out of bounds")
         } else if (count > 0) {
             let srcRaw = @srcDataCell;
@@ -232,7 +296,7 @@ pub verified def bytesCopy(dst: Bytes, dstOff: Int, src: Bytes, srcOff: Int, cou
     (Bytes { raw: dpCell, len: dnCell, cap: _ }, Bytes { raw: spCell, len: snCell, cap: _ }) -> {
         let dn = @dnCell;
         let sn = @snCell;
-        if (count < 0 || dstOff < 0 || srcOff < 0 || dstOff > dn - count || srcOff > sn - count) {
+        if (!bytesRangeValid(dn, dstOff, count) || !bytesRangeValid(sn, srcOff, count)) {
             panic("Bytes copy out of bounds")
         } else if (count > 0) {
             withForeignPtr(@dpCell, dstSp ->
@@ -248,7 +312,7 @@ pub verified def bytesCopy(dst: Bytes, dstOff: Int, src: Bytes, srcOff: Int, cou
 pub verified def bytesSlice(b: Bytes, start: Int, end: Int): Bytes = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
-        if (start < 0 || end < start || end > n) {
+        if (!bytesSliceValid(n, start, end)) {
             panic("Bytes slice out of bounds")
         } else {
             let subLen = end - start;
@@ -289,7 +353,7 @@ pub verified def bytesToString(b: Bytes): String = match b {
 pub verified def bytesSliceToString(b: Bytes, start: Int, count: Int): String = match b {
     Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
         let n = @lenCell;
-        if (start < 0 || count < 0 || start > n - count) {
+        if (!bytesRangeValid(n, start, count)) {
             panic("Bytes slice out of bounds")
         } else if (count == 0) {
             ""
@@ -298,6 +362,37 @@ pub verified def bytesSliceToString(b: Bytes, start: Int, count: Int): String = 
         }
     },
 }
+
+/// Borrow the raw backing buffer of `b` as a `local Ptr` (with capacity `cap >= maxLen`)
+/// to let `f` write up to `maxLen` bytes in place, returning the number of bytes written (`0..maxLen`).
+/// Resets `b`'s length to the validated written count (or `0` if `f` returns `< 0`), avoiding per-read reallocation.
+pub def bytesFillFrom(b: Bytes, maxLen: Int, f: (local Ptr, Int) ->[local] Int / e): Int / e =
+    if (maxLen < 0) {
+        panic("bytesFillFrom: negative maxLen")
+    } else if (maxLen == 0) {
+        bytesClear(b);
+        0
+    } else {
+        match b {
+            Bytes { raw: dataCell, len: lenCell, cap: capCell } -> {
+                if (maxLen > @capCell) {
+                    let newCap = bytesNextCap(@capCell, 0, maxLen);
+                    dataCell <- foreignPtrAlloc(newCap);
+                    capCell <- newCap
+                };
+                let n = withForeignPtr(@dataCell, sp -> f(sp, maxLen));
+                if (n < 0) {
+                    lenCell <- 0;
+                    n
+                } else if (!bytesRangeValid(maxLen, 0, n)) {
+                    panic("bytesFillFrom: writer returned count exceeding maxLen")
+                } else {
+                    lenCell <- n;
+                    n
+                }
+            },
+        }
+    }
 
 /// Borrow the backing buffer of `b` as a `local Ptr` for the duration of `f`.
 /// The `local Ptr` cannot escape `f` or be stored in a `Cell` / `MutArray` / `GCHandle`,
@@ -328,5 +423,270 @@ instance Eq Bytes {
             };
             @same
         }
+    }
+}
+
+// ============================================================================
+// Immutable, Zero-Copy Sliceable, `Send`-Safe Byte Views (`ImmBytes`)
+// ============================================================================
+
+/// Return an empty `ImmBytes` view (`len == 0`).
+pub def immBytesEmpty(): ImmBytes =
+    ImmBytes { owner: foreignPtrAlloc(1), off: 0, len: 0 }
+
+/// Wrap an exclusively owned, immutable `ForeignPtr` backing `0 <= len <= 4611686018427387903` bytes into an `ImmBytes`.
+/// Intended for read-only memory mappings (`sys.fs.mmapBytes`) and immutable native buffers.
+pub def immBytesFromForeignPtr(fp: ForeignPtr, len: Int): ImmBytes =
+    if (len < 0 || len > 4611686018427387903) panic("ImmBytes invalid length")
+    else if (len == 0) immBytesEmpty()
+    else ImmBytes { owner: fp, off: 0, len: len }
+
+/// O(1) zero-copy freeze: transfers `b`'s backing buffer into an immutable `Send`-safe `ImmBytes`
+/// and resets `b` to an empty `Bytes` buffer so no mutable alias to the frozen storage remains.
+pub def bytesFreeze(b: Bytes): ImmBytes = match b {
+    Bytes { raw: dataCell, len: lenCell, cap: capCell } -> {
+        let n = @lenCell;
+        if (n <= 0) {
+            lenCell <- 0;
+            immBytesEmpty()
+        } else if (n > 4611686018427387903) {
+            panic("ImmBytes length overflow")
+        } else {
+            let fp = @dataCell;
+            dataCell <- foreignPtrAlloc(1);
+            lenCell <- 0;
+            capCell <- 1;
+            ImmBytes { owner: fp, off: 0, len: n }
+        }
+    },
+}
+
+/// Copy `b` into a freshly allocated immutable `Send`-safe `ImmBytes` (leaving `b` unchanged).
+pub def bytesToImm(b: Bytes): ImmBytes = match b {
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
+        if (n <= 0) immBytesEmpty()
+        else if (n > 4611686018427387903) panic("ImmBytes length overflow")
+        else {
+            let dst = foreignPtrAlloc(n);
+            withForeignPtr(dst, dstSp ->
+                withForeignPtr(@dataCell, srcSp ->
+                    ptrCopyBytes(dstSp, 0, srcSp, 0, n)
+                )
+            );
+            ImmBytes { owner: dst, off: 0, len: n }
+        }
+    },
+}
+
+/// Copy `s` into an immutable `Send`-safe `ImmBytes` of length `strLen(s)`.
+pub def immBytesFromString(s: String): ImmBytes = {
+    let n = strLen(s);
+    if (n <= 0) immBytesEmpty()
+    else if (n > 4611686018427387903) panic("ImmBytes length overflow")
+    else {
+        let fp = foreignPtrAlloc(n);
+        withForeignPtr(fp, sp -> ptrCopyFromStr(sp, 0, s, n));
+        ImmBytes { owner: fp, off: 0, len: n }
+    }
+}
+
+/// Return the byte length of `b` in O(1).
+pub def immBytesLen(b: ImmBytes): Int = b.len
+
+/// Bounds-checked unsigned byte read (`0..255`) at `idx` from `b`.
+pub def immBytesGet(b: ImmBytes, idx: Int): Int =
+    if (!bytesIndexValid(b.len, idx)) panic("ImmBytes index out of bounds")
+    else withForeignPtr(b.owner, sp -> ptrByteAt(sp, b.off + idx))
+
+/// Bounds-checked little-endian 64-bit integer read at byte offset `off` from `b` (`off + 8 <= len`).
+pub def bytesReadI64Le(b: Bytes, off: Int): Int = match b {
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        if (!bytesRangeValid(@lenCell, off, 8)) panic("Bytes read out of bounds")
+        else withForeignPtr(@dataCell, sp -> ptrReadI64Le(sp, off))
+    },
+}
+
+/// Bounds-checked little-endian 64-bit integer read at byte offset `off` from `b` (`off + 8 <= len`).
+pub def immBytesReadI64Le(b: ImmBytes, off: Int): Int =
+    if (!bytesRangeValid(b.len, off, 8)) panic("ImmBytes read out of bounds")
+    else withForeignPtr(b.owner, sp -> ptrReadI64Le(sp, b.off + off))
+
+/// O(1) zero-copy sub-slice `b[start .. end)` sharing `b`'s RC-managed backing storage.
+pub def immBytesSlice(b: ImmBytes, start: Int, end: Int): ImmBytes =
+    if (!bytesSliceValid(b.len, start, end)) {
+        panic("ImmBytes slice out of bounds")
+    } else if (start == end) {
+        immBytesEmpty()
+    } else {
+        let (newOff, newLen) = bytesSubSliceSpan(b.off, b.len, start, end);
+        ImmBytes { owner: b.owner, off: newOff, len: newLen }
+    }
+
+/// Partition `b` into up to `numChunks` non-empty, zero-copy `Send`-safe `ImmBytes` byte-range chunks.
+/// Ideal for parallel byte/histogram/count passes via `std.conc.parMap`.
+pub def immBytesSplitChunks(b: ImmBytes, numChunks: Int): List ImmBytes = {
+    let n = b.len;
+    if (n <= 0) Nil
+    else {
+        let req = if (numChunks <= 1) 1 else if (numChunks > n) n else numChunks;
+        if (req == 1) [b]
+        else {
+            let acc = cell Nil;
+            let curStart = cell 0;
+            let ci = cell 0;
+            while (@ci < req && @curStart < n) {
+                let idx = @ci;
+                let s = @curStart;
+                let remChunks = req - idx;
+                let chunkEnd = bytesChunkNextEnd(s, n, remChunks);
+                if (chunkEnd > s) {
+                    acc <- Cons(immBytesSlice(b, s, chunkEnd), @acc);
+                    curStart <- chunkEnd
+                } else ();
+                ci <- idx + 1
+            };
+            let rev = cell Nil;
+            let p = cell @acc;
+            while (true) {
+                match @p {
+                    Nil -> break,
+                    Cons(x, xs) -> { rev <- Cons(x, @rev); p <- xs },
+                }
+            };
+            @rev
+        }
+    }
+}
+
+/// Borrow the backing byte window of `b` as a `local Ptr` (already offset to `b`'s start) and length `b.len`.
+/// `withForeignPtr` guarantees the backing storage stays alive across `f` (normal return, abort, or discontinue).
+pub def immBytesWithPtr(b: ImmBytes, f: (local Ptr, Int) ->[local] r / e): r / e =
+    withForeignPtr(b.owner, sp -> f(if (b.off == 0) sp else ptrOffset(sp, b.off), b.len))
+
+/// Convert `b` into an immutable length-prefixed `String` (preserving embedded NUL bytes).
+pub def immBytesToString(b: ImmBytes): String =
+    if (b.len == 0) ""
+    else withForeignPtr(b.owner, sp -> ptrSliceToString(if (b.off == 0) sp else ptrOffset(sp, b.off), b.len))
+
+/// Convert `b[start .. start + count)` into a `String` with full bounds checking.
+pub def immBytesSliceToString(b: ImmBytes, start: Int, count: Int): String =
+    if (!bytesRangeValid(b.len, start, count)) {
+        panic("ImmBytes slice out of bounds")
+    } else if (count == 0) {
+        ""
+    } else {
+        withForeignPtr(b.owner, sp -> ptrSliceToString(ptrOffset(sp, b.off + start), count))
+    }
+
+/// Copy `b` into a newly allocated mutable `Bytes` buffer.
+pub def immBytesToBytes(b: ImmBytes): Bytes =
+    if (b.len == 0) {
+        Bytes { raw: cell foreignPtrAlloc(1), len: cell 0, cap: cell 1 }
+    } else {
+        let dst = foreignPtrAlloc(b.len);
+        withForeignPtr(dst, dstSp ->
+            withForeignPtr(b.owner, srcSp ->
+                ptrCopyBytes(dstSp, 0, srcSp, b.off, b.len)
+            )
+        );
+        Bytes { raw: cell dst, len: cell b.len, cap: cell b.len }
+    }
+
+/// Append `count` bytes from immutable `src[off .. off + count)` into mutable `dst` with bounds checking.
+pub def bytesPushImmSlice(dst: Bytes, src: ImmBytes, off: Int, count: Int): Void =
+    if (!bytesRangeValid(src.len, off, count)) {
+        panic("ImmBytes slice out of bounds")
+    } else if (count > 0) {
+        ensureExtra(dst, count);
+        match dst {
+            Bytes { raw: dstDataCell, len: dstLenCell, cap: _ } -> {
+                let base = @dstLenCell;
+                withForeignPtr(@dstDataCell, dstSp ->
+                    withForeignPtr(src.owner, srcSp ->
+                        ptrCopyBytes(dstSp, base, srcSp, src.off + off, count)
+                    )
+                );
+                dstLenCell <- base + count
+            },
+        }
+    } else ()
+
+/// Append all bytes of immutable `src` into mutable `dst`.
+pub def bytesPushImmBytes(dst: Bytes, src: ImmBytes): Void =
+    bytesPushImmSlice(dst, src, 0, src.len)
+
+/// Compare `count` bytes at `a[aOff .. aOff + count)` with `b[bOff .. bOff + count)` without allocation.
+pub def immBytesEqBytesRange(a: ImmBytes, aOff: Int, b: Bytes, bOff: Int, count: Int): Bool =
+    if (!bytesRangeValid(a.len, aOff, count) || !bytesRangeValid(bytesLen(b), bOff, count)) {
+        false
+    } else {
+        withForeignPtr(a.owner, ap ->
+            bytesWithPtr(b, (bp, _) -> {
+                let aBase = a.off + aOff;
+                let k = cell 0;
+                let same = cell true;
+                while (@same && @k < count) {
+                    let i = @k;
+                    if (ptrByteAt(ap, aBase + i) != ptrByteAt(bp, bOff + i)) same <- false else ();
+                    k <- i + 1
+                };
+                @same
+            })
+        )
+    }
+
+/// Return `true` iff `b[off .. off + strLen(s))` matches all bytes of `s` without allocation.
+pub def immBytesEqStrAt(b: ImmBytes, off: Int, s: String): Bool = {
+    let n = strLen(s);
+    if (!bytesRangeValid(b.len, off, n)) false
+    else withForeignPtr(b.owner, bp -> {
+        let base = b.off + off;
+        let k = cell 0;
+        let same = cell true;
+        while (@same && @k < n) {
+            let i = @k;
+            if (ptrByteAt(bp, base + i) != strByteAt(s, i)) same <- false else ();
+            k <- i + 1
+        };
+        @same
+    })
+}
+
+/// Return `true` iff `b[off .. off + strLen(s))` matches all bytes of `s` without allocation.
+pub def bytesEqStrAt(b: Bytes, off: Int, s: String): Bool = {
+    let n = strLen(s);
+    if (!bytesRangeValid(bytesLen(b), off, n)) false
+    else bytesWithPtr(b, (bp, _) -> {
+        let k = cell 0;
+        let same = cell true;
+        while (@same && @k < n) {
+            let i = @k;
+            if (ptrByteAt(bp, off + i) != strByteAt(s, i)) same <- false else ();
+            k <- i + 1
+        };
+        @same
+    })
+}
+
+/// Byte-wise equality on `ImmBytes`.
+instance Eq ImmBytes {
+    def (==)(a, b) = {
+        if (a.len != b.len) false
+        else withForeignPtr(a.owner, ap ->
+            withForeignPtr(b.owner, bp -> {
+                let n = a.len;
+                let aOff = a.off;
+                let bOff = b.off;
+                let i = cell 0;
+                let same = cell true;
+                while (@same && @i < n) {
+                    let k = @i;
+                    if (ptrByteAt(ap, aOff + k) != ptrByteAt(bp, bOff + k)) same <- false else ();
+                    i <- k + 1
+                };
+                @same
+            })
+        )
     }
 }
