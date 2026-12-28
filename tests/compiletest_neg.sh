@@ -831,3 +831,53 @@ if [ -s "$VERIFY_LOG" ]; then
     exit 1
 fi
 echo "PASS [p2_skip_verify_spy]: --skip-verify performed 0 verify invocations"
+
+# --- 13. Round 2 structured location isolation regressions (real sidra2 + note suffix) ---
+mkdir -p "$TMP_DIR/r2_demo_expect"
+cat > "$TMP_DIR/r2_demo_expect/demo.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: AlphaBeta
+def main(): Void = { let x: Int = "Alphademo.sdrBeta"; printLn(f"{x}") }
+EOF
+expect_fail_case r2_demo_expect "missing-expected-stderr"
+
+mkdir -p "$TMP_DIR/r2_demo_forbid"
+cat > "$TMP_DIR/r2_demo_forbid/demo.sdr" <<'EOF'
+// @mode: check-fail
+// @forbid-stderr: Alphademo.sdrBeta
+def main(): Void = { let x: Int = "Alphademo.sdrBeta"; printLn(f"{x}") }
+EOF
+expect_fail_case r2_demo_forbid "forbidden-stderr-present"
+
+mkdir -p "$TMP_DIR/r2_demo_both"
+cat > "$TMP_DIR/r2_demo_both/demo.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: AlphaBeta
+// @forbid-stderr: Alphademo.sdrBeta
+def main(): Void = { let x: Int = "Alphademo.sdrBeta"; printLn(f"{x}") }
+EOF
+expect_fail_case r2_demo_both "missing-expected-stderr"
+
+mkdir -p "$TMP_DIR/r2_demo_body_same"
+cat > "$TMP_DIR/r2_demo_body_same/demo.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: demo.sdr
+def main(): Void = { let x: Int = "demo.sdr"; printLn(f"{x}") }
+EOF
+"$ABS_CT" --dir "$TMP_DIR/r2_demo_body_same" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/r2_demo_body_same.out"
+echo "PASS [r2_demo_body_same]: filename literal inside diagnostic body preserved verbatim"
+
+cat > "$TMP_DIR/fake_note_path_only.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"ok":false,"file":"%s","errors":["%s:2:5: error[type]: unrelated mismatch\\n  note: see declaration (%s:1:1)"],"warnings":[]}\n' "$last" "$last" "$last"
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_note_path_only.sh"
+mkdir -p "$TMP_DIR/r2_note_path_only"
+cat > "$TMP_DIR/r2_note_path_only/rawptr_note.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr: rawptr
+def main(): Void = ()
+EOF
+expect_fail_case r2_note_path_only "missing-expected-stderr" "$TMP_DIR/fake_note_path_only.sh"

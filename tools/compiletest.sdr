@@ -44,8 +44,12 @@ use compiletest.kernel.{
     FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
     classifyFlagPathKind, directiveErrLabel,
     stepDirectiveLine, applyDirective, finishDirectiveParse,
-    stepPathDepth, stripTrailingLf, unquoteLiteralToken, splitEnvEntry,
-    advanceLineSeqCursor, shouldSkipTestMode, evalStderrRuleBundle,
+    stepPathDepth, stripTrailingLf, unquoteLiteralToken,
+    isAsciiDigitByte, isAsciiWsByte,
+    isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
+    findFirstEq, splitEnvAtFirstEq,
+    advanceLineSeqCursor, shouldSkipTestMode,
+    stepAndRequired, stepOrGroupMatch, stepForbidCheck, combineStderrRules,
     buildVerifyRequest, parseVerifyRespMode,
     parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
     isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
@@ -164,14 +168,21 @@ def normalizeSepForCmp(p: String): String =
         trimTrailingSlashStyle(false, p)
     }
 
-/// Lexically normalize an absolute Windows path using `/` separators.
-/// Note: Windows does not invoke `cmd.exe /c for %I in (...)` because
-/// arguments with spaces are quoted by the process spawner; this performs
-/// lexical normalization rather than POSIX `realpath` symlink resolution.
+/// Lexically normalize an absolute Windows path (drive-letter or UNC `//server/share`)
+/// using `/` separators. Does not invoke `cmd.exe /c for %I in (...)` because
+/// arguments containing spaces are quoted by the process spawner; on Windows this
+/// performs lexical normalization and does not resolve symlinks or junctions.
 def normalizeWindowsAbsPath(rawAbs: String): String = {
     let slashNorm = normalizeSepForCmp(rawAbs);
-    let prefix = if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 0, 2) else "";
-    let rest = if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 2, strLen(slashNorm)) else slashNorm;
+    let isUnc = !hasDrivePrefix(true, slashNorm) && strStartsWith(slashNorm, "//");
+    let prefix =
+        if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 0, 2)
+        else if (isUnc) "/"
+        else "";
+    let rest =
+        if (hasDrivePrefix(true, slashNorm)) strSlice(slashNorm, 2, strLen(slashNorm))
+        else if (isUnc) strSlice(slashNorm, 2, strLen(slashNorm))
+        else slashNorm;
     let segs = splitPathSegments(rest);
     let stackRev: Cell (List String) = cell Nil;
     let cur = cell segs;
@@ -202,8 +213,10 @@ def normalizeWindowsAbsPath(rawAbs: String): String = {
     trimTrailingSlashStyle(true, prefix + joined)
 }
 
-/// Resolve an existing file or directory path to its canonical symlink-free
-/// absolute path via `realpath` (POSIX) or lexical absolute normalization (Windows).
+/// Resolve an existing file or directory path to an absolute path:
+///   - POSIX: symlink-free canonical path via `realpath`.
+///   - Windows: lexical absolute normalization for drive-letter/UNC paths (does not
+///     resolve symlinks or NTFS junctions).
 def canonicalizePath(rawPath: String): Result String String =
     if (isWinHost()) {
         if (isAbsPath(rawPath)) {
@@ -315,7 +328,8 @@ def isInsideRoot(rootCanon: String, targetCanon: String): Bool = {
 }
 
 /// Validate that `@expect-stdout-file` is a relative path remaining inside the
-/// fixture root lexically (via verified `stepPathDepth`) and after symlink resolution.
+/// fixture root lexically (via verified `stepPathDepth`). On POSIX this also
+/// checks symlink targets via `realpath`; Windows performs lexical checks only.
 def resolveAndCheckFixtureFile(fixtureRootCanon: String, testAbsPath: String, relTestPath: String, rawTarget: String): Result String String = {
     let win = isWinHost();
     if (rawTarget == "" || isAbsPath(rawTarget) || hasDrivePrefix(win, rawTarget)) {
@@ -1038,39 +1052,114 @@ def findSubstringFrom(hay: String, needle: String, startIdx: Int): Int = {
     }
 }
 
-def stripAllOccurrences(hay: String, needle: String): String =
-    if (needle == "") hay
-    else {
-        let hn = strLen(hay);
-        let nn = strLen(needle);
-        let buf = bytesNew();
-        let pos = cell 0;
-        while (@pos < hn) {
-            let hit = findSubstringFrom(hay, needle, @pos);
-            if (hit < 0) {
-                bytesPushStr(buf, strSlice(hay, @pos, hn));
-                pos <- hn
-            } else {
-                if (hit > @pos) {
-                    bytesPushStr(buf, strSlice(hay, @pos, hit))
-                };
-                pos <- hit + nn
-            }
-        };
-        bytesToString(buf)
-    }
+def scanDigitsForward(s: String, start: Int): Int = {
+    let n = strLen(s);
+    let p = cell start;
+    while (@p < n && isAsciiDigitByte(strByteAt(s, @p))) {
+        p <- @p + 1
+    };
+    @p
+}
 
-def stripTargetPaths(diagText: String, rawFile: String, absPath: String, relPath: String): String = {
-    let s1 = stripAllOccurrences(diagText, rawFile);
-    let s2 = stripAllOccurrences(s1, normalizePathForCmp(rawFile));
-    let s3 = stripAllOccurrences(s2, absPath);
-    let s4 = stripAllOccurrences(s3, normalizePathForCmp(absPath));
-    let s5 = stripAllOccurrences(s4, relPath);
-    let s6 = stripAllOccurrences(s5, normalizePathForCmp(relPath));
-    stripAllOccurrences(s6, pathBasename(absPath))
+def scanDigitsBackward(s: String, endPos: Int, minPos: Int): Int = {
+    let p = cell endPos;
+    while (@p >= minPos && isAsciiDigitByte(strByteAt(s, @p))) {
+        p <- @p - 1
+    };
+    @p
+}
+
+/// Remove only an explicit diagnostic location field (`<targetPath>:<line>:<col>: `
+/// at the start of a header line, or ` (<targetPath>:<line>:<col>)` at the end of
+/// a `  note: ` line). Source excerpts, `near:` tokens, `hint:` text, quotes, and
+/// message bodies are always preserved verbatim without global deletion or splicing.
+def isolateDiagLineForTarget(line: String, targetPath: String): String = {
+    if (isDiagContinuationBodyLine(line) || targetPath == "") {
+        line
+    } else if (isDiagNoteLine(line)) {
+        let n = strLen(line);
+        let tlen = strLen(targetPath);
+        if (tlen > n - 15 || strByteAt(line, n - 1) != 41) {
+            line
+        } else {
+            let colColon = scanDigitsBackward(line, n - 2, 8);
+            let colDigitsOk = colColon < n - 2 && colColon >= 8 && strByteAt(line, colColon) == 58;
+            if (!colDigitsOk) {
+                line
+            } else {
+                let lineColon = scanDigitsBackward(line, colColon - 1, 8);
+                let lineDigitsOk = lineColon < colColon - 1 && lineColon >= 8 && strByteAt(line, lineColon) == 58;
+                let openIdx = lineColon - tlen - 2;
+                let (prefix, suffix) = applyDiagNoteSuffix(line, targetPath, openIdx, lineColon, colColon, lineDigitsOk);
+                if (suffix == "") prefix else prefix + suffix
+            }
+        }
+    } else {
+        let n = strLen(line);
+        let tlen = strLen(targetPath);
+        if (tlen > n - 6 || strSlice(line, 0, tlen) != targetPath || strByteAt(line, tlen) != 58) {
+            line
+        } else {
+            let d1Start = tlen + 1;
+            let d1End = scanDigitsForward(line, d1Start);
+            let d1Ok = d1End > d1Start && d1End <= n - 4 && strByteAt(line, d1End) == 58;
+            if (!d1Ok) {
+                line
+            } else {
+                let d2Start = d1End + 1;
+                let d2End = scanDigitsForward(line, d2Start);
+                let d2Ok = d2End > d2Start && d2End <= n - 2
+                    && strByteAt(line, d2End) == 58 && strByteAt(line, d2End + 1) == 32;
+                applyDiagHeaderPrefix(line, targetPath, d1End, d2End, d2Ok)
+            }
+        }
+    }
+}
+
+def isolateDiagLine(line: String, targets: List String): String = {
+    let curLine = cell line;
+    let cur = cell targets;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(t, rest) -> {
+                curLine <- isolateDiagLineForTarget(@curLine, t);
+                cur <- rest
+            },
+        }
+    };
+    @curLine
+}
+
+def isolateDiagEntries(entries: List String, targets: List String): List String = {
+    let linesRev: Cell (List String) = cell Nil;
+    let eCur = cell entries;
+    let eDone = cell false;
+    while (!@eDone) {
+        match @eCur {
+            Nil -> eDone <- true,
+            Cons(entry, eRest) -> {
+                let lCur = cell splitLines(entry);
+                let lDone = cell false;
+                while (!@lDone) {
+                    match @lCur {
+                        Nil -> lDone <- true,
+                        Cons(ln, lRest) -> {
+                            linesRev <- Cons(isolateDiagLine(ln, targets), @linesRev);
+                            lCur <- lRest
+                        },
+                    }
+                };
+                eCur <- eRest
+            },
+        }
+    };
+    listRev(@linesRev)
 }
 
 def lineMatchesOrderedSegments(line: String, segs: List String): Bool = {
+    let lineLen = strLen(line);
     let cursor = cell 0;
     let ok = cell true;
     let cur = cell segs;
@@ -1080,11 +1169,11 @@ def lineMatchesOrderedSegments(line: String, segs: List String): Bool = {
             Nil -> done <- true,
             Cons(seg, rest) -> {
                 let segLen = strLen(seg);
-                if (segLen >= 1000000000) {
+                if (segLen > lineLen) {
                     ok <- false
                 } else {
                     let hit = findSubstringFrom(line, seg, @cursor);
-                    let next = advanceLineSeqCursor(@cursor, hit, segLen);
+                    let next = advanceLineSeqCursor(lineLen, @cursor, hit, segLen);
                     if (next < 0) ok <- false
                     else cursor <- next
                 };
@@ -1095,9 +1184,9 @@ def lineMatchesOrderedSegments(line: String, segs: List String): Bool = {
     @ok
 }
 
-def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Int, String) = {
+def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Bool, String) = {
     let lines = splitLines(hay);
-    let failedCount = cell 0;
+    let allOk = cell true;
     let firstMissing = cell "";
     let gCur = cell groups;
     let gDone = cell false;
@@ -1112,43 +1201,57 @@ def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Int, String
                     match @lCur {
                         Nil -> lDone <- true,
                         Cons(line, lRest) -> {
-                            if (lineMatchesOrderedSegments(line, segs)) matched <- true;
+                            matched <- stepOrGroupMatch(@matched, lineMatchesOrderedSegments(line, segs));
                             lCur <- lRest
                         },
                     }
                 };
-                if (!@matched) {
-                    failedCount <- @failedCount + 1;
-                    if (@firstMissing == "") firstMissing <- strJoin(segs, " ;; ")
+                allOk <- stepAndRequired(@allOk, @matched);
+                if (!@matched && @firstMissing == "") {
+                    firstMissing <- strJoin(segs, " ;; ")
                 };
                 gCur <- gRest
             },
         }
     };
-    (@failedCount, @firstMissing)
+    (@allOk, @firstMissing)
 }
 
 def parseEnvEntry(raw: String): Option (String, String) = {
-    let eqIdx = findByte(raw, 61);
-    match splitEnvEntry(raw, eqIdx) {
-        None -> None,
-        Some((rawKey, v)) -> {
-            let k = strTrim(rawKey);
-            if (k == "") None else Some((k, v))
-        },
+    let eqIdx = findFirstEq(raw);
+    if (eqIdx <= 0) None
+    else {
+        let lo = cell 0;
+        while (@lo < eqIdx && isAsciiWsByte(strByteAt(raw, @lo))) {
+            lo <- @lo + 1
+        };
+        let hi = cell eqIdx;
+        while (@hi > @lo && isAsciiWsByte(strByteAt(raw, @hi - 1))) {
+            hi <- @hi - 1
+        };
+        splitEnvAtFirstEq(raw, eqIdx, @lo, @hi)
     }
 }
 
-def anySubstringPresent(hay: String, needles: List String): Bool = match needles {
-    Nil -> false,
-    Cons(needle, rest) ->
-        if (strContains(hay, needle)) true
-        else anySubstringPresent(hay, rest),
+def anySubstringPresent(hay: String, needles: List String): Bool = {
+    let matched = cell false;
+    let cur = cell needles;
+    let done = cell false;
+    while (!@done) {
+        match @cur {
+            Nil -> done <- true,
+            Cons(needle, rest) -> {
+                matched <- stepOrGroupMatch(@matched, strContains(hay, needle));
+                cur <- rest
+            },
+        }
+    };
+    @matched
 }
 
-def countFailedAnyGroups(hay: String, groups: List (List String), caseInsensitive: Bool): (Int, String) = {
+def checkAnyGroups(hay: String, groups: List (List String), caseInsensitive: Bool): (Bool, String) = {
     let hayCmp = if (caseInsensitive) strToLowerAscii(hay) else hay;
-    let failedCount = cell 0;
+    let allOk = cell true;
     let firstMissing = cell "";
     let cur = cell groups;
     let done = cell false;
@@ -1169,19 +1272,20 @@ def countFailedAnyGroups(hay: String, groups: List (List String), caseInsensitiv
                         };
                         listRev(@rev)
                     } else alts;
-                if (!anySubstringPresent(hayCmp, cmpAlts)) {
-                    failedCount <- @failedCount + 1;
-                    if (@firstMissing == "") firstMissing <- strJoin(alts, " || ")
+                let groupHit = anySubstringPresent(hayCmp, cmpAlts);
+                allOk <- stepAndRequired(@allOk, groupHit);
+                if (!groupHit && @firstMissing == "") {
+                    firstMissing <- strJoin(alts, " || ")
                 };
                 cur <- rest
             },
         }
     };
-    (@failedCount, @firstMissing)
+    (@allOk, @firstMissing)
 }
 
-def countMissingSubstrings(hay: String, needles: List String): (Int, String) = {
-    let count = cell 0;
+def checkAllRequiredSubstrings(hay: String, needles: List String): (Bool, String) = {
+    let allOk = cell true;
     let first = cell "";
     let cur = cell needles;
     let done = cell false;
@@ -1189,19 +1293,18 @@ def countMissingSubstrings(hay: String, needles: List String): (Int, String) = {
         match @cur {
             Nil -> done <- true,
             Cons(needle, rest) -> {
-                if (!strContains(hay, needle)) {
-                    count <- @count + 1;
-                    if (@first == "") first <- needle
-                };
+                let hit = strContains(hay, needle);
+                allOk <- stepAndRequired(@allOk, hit);
+                if (!hit && @first == "") first <- needle;
                 cur <- rest
             },
         }
     };
-    (@count, @first)
+    (@allOk, @first)
 }
 
-def countPresentSubstrings(hay: String, needles: List String): (Int, String) = {
-    let count = cell 0;
+def checkForbiddenSubstringsClean(hay: String, needles: List String): (Bool, String) = {
+    let clean = cell true;
     let first = cell "";
     let cur = cell needles;
     let done = cell false;
@@ -1209,29 +1312,28 @@ def countPresentSubstrings(hay: String, needles: List String): (Int, String) = {
         match @cur {
             Nil -> done <- true,
             Cons(needle, rest) -> {
-                if (strContains(hay, needle)) {
-                    count <- @count + 1;
-                    if (@first == "") first <- needle
-                };
+                let hit = strContains(hay, needle);
+                clean <- stepForbidCheck(@clean, hit);
+                if (hit && @first == "") first <- needle;
                 cur <- rest
             },
         }
     };
-    (@count, @first)
+    (@clean, @first)
 }
 
 def checkStderrConstraints(diagText: String, spec: TestSpec): (Bool, Bool, String) = {
-    let (allMiss, allMsg) = countMissingSubstrings(diagText, spec.tsExpectStderr);
-    let (anyMiss, anyMsg) = countFailedAnyGroups(diagText, spec.tsExpectStderrAny, false);
-    let (anyCiMiss, anyCiMsg) = countFailedAnyGroups(diagText, spec.tsExpectStderrAnyCi, true);
-    let (lineMiss, lineMsg) = checkAllLineSeqGroups(diagText, spec.tsExpectStderrLine);
-    let (forbidHits, forbidMsg) = countPresentSubstrings(diagText, spec.tsForbidStderr);
-    let (stderrOk, forbidClean) = evalStderrRuleBundle(allMiss, anyMiss + anyCiMiss, lineMiss, forbidHits);
+    let (allOk, allMsg) = checkAllRequiredSubstrings(diagText, spec.tsExpectStderr);
+    let (anyOk, anyMsg) = checkAnyGroups(diagText, spec.tsExpectStderrAny, false);
+    let (anyCiOk, anyCiMsg) = checkAnyGroups(diagText, spec.tsExpectStderrAnyCi, true);
+    let (lineOk, lineMsg) = checkAllLineSeqGroups(diagText, spec.tsExpectStderrLine);
+    let (forbidOk, forbidMsg) = checkForbiddenSubstringsClean(diagText, spec.tsForbidStderr);
+    let (stderrOk, forbidClean) = combineStderrRules(allOk, anyOk, anyCiOk, lineOk, forbidOk);
     let detail =
         if (!stderrOk) {
-            if (allMiss > 0) f"missing stderr substring: {allMsg}"
-            else if (anyMiss > 0) f"missing any-of stderr substring: {anyMsg}"
-            else if (anyCiMiss > 0) f"missing case-insensitive any-of stderr substring: {anyCiMsg}"
+            if (!allOk) f"missing stderr substring: {allMsg}"
+            else if (!anyOk) f"missing any-of stderr substring: {anyMsg}"
+            else if (!anyCiOk) f"missing case-insensitive any-of stderr substring: {anyCiMsg}"
             else f"missing ordered same-line stderr segments: {lineMsg}"
         } else if (!forbidClean) {
             f"found forbidden stderr substring: {forbidMsg}"
@@ -1396,11 +1498,19 @@ def validateCheckJson(stdout: String, stderr: String, expectedPath: String, relP
                             let actualNorm = normalizePathForCmp(fStr);
                             let expectedNorm = normalizePathForCmp(expectedPath);
                             let hasErrors = listLen(errsList) > 0;
-                            let combined = strJoin(
+                            let locTargets = [
+                                fStr,
+                                expectedPath,
+                                normalizePathForCmp(fStr),
+                                normalizePathForCmp(expectedPath),
+                                relPath,
+                                normalizePathForCmp(relPath),
+                            ];
+                            let scrubbedLines = isolateDiagEntries(
                                 listAppend([stderr], listAppend(errsList, warnsList)),
-                                "\n"
+                                locTargets
                             );
-                            let scrubbed = stripTargetPaths(combined, fStr, expectedPath, relPath);
+                            let scrubbed = strJoin(scrubbedLines, "\n");
                             (true, actualNorm, okVal, hasErrors, scrubbed,
                              if (actualNorm != expectedNorm) f"check JSON file '{fStr}' does not match target '{expectedPath}'" else "")
                         },

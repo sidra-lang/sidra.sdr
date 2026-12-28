@@ -217,6 +217,7 @@ def main():
                 f"FAIL [SIDRA_TEST_SUBSET]: expected 'all' or 'platform', got '{subset_mode}'.\n"
             )
             sys.exit(1)
+        base_env["SIDRA_TEST_SUBSET"] = subset_mode
         platform_subset_re = re.compile(
             r"(?:"
             r"\b(?:runtime|gc|ffi|abi|win64|windows|darwin|macos|ios|apple|objc|fiber|netpoller|"
