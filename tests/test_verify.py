@@ -2404,6 +2404,36 @@ def _submit_d1_rc_w1_w3(
                 "rcStorageVarUseAction",
             ),
             (
+                "p3_nonrec_join_owned_reports_no_release",
+                "  else (BmOwned, true)",
+                "  else (BmOwned, false)",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_used_owned",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_direct_borrowable",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, true, singleOwnedRoot))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_ignores_single_owner",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, singleOwnedRoot))",
+                "  else if (!paramUsedOwned\n           && rcJoinNonRecParamCanBorrow(hasAnyJump, allJumpsDirectBorrowable, true))",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
+                "p3_nonrec_join_drops_jump_arg_release",
+                "      (BmBorrowed, anyJumpArgHasFrameRelease)",
+                "      (BmBorrowed, false)",
+                "rcNonRecJoinParamPlan",
+            ),
+            (
                 "p3_joinrec_step_ignores_back_edge_origin",
                 "      let edgeOrigin = rcOriginJoin(entryOrigin, backEdgeOrigin);",
                 "      let edgeOrigin = entryOrigin;",

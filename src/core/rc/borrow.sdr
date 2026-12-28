@@ -39,7 +39,8 @@ use core.rc.kernel.{
     BorrowArgForm, BafNonRcOrImmortal, BafDirectVar, BafPureFieldProj, BafPureImmArrayGet, BafMaterializedCompound,
     rcParamPromote, rcUnboxedWrapperIsConfined, rcIncCalleeMayWriteCell,
     rcBorrowInitialParamMode, rcBorrowSiteCanMove, rcBorrowBranchConsMask,
-    rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode
+    rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode,
+    rcNonRecJoinParamPlan
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
@@ -967,23 +968,262 @@ pub def classifyDirectBorrowArg(ctx: RcClassifyCtx, tm: TaggedTerm): (BorrowArgF
     }
 }
 
+// Single source of truth scanning whether a non-recursive `TmJoin` parameter
+// `paramName` is consumed in an Owned position inside `body` (`core.rc.borrow` & `core.rc.perceus`).
+pub def scanNonRecJoinParamUsedOwnedCtx(
+    ctx: RcClassifyCtx,
+    fnName: String,
+    lookupFnModes: (String, Int) -> List BorrowMode,
+    paramName: String,
+    body: TaggedTerm,
+    knownBorrowedJoins: Map String (List Bool)
+): Bool = {
+    let usedOwned = cell false;
+    let checkVarOwned = (t: TaggedTerm) -> match t.tnode {
+        TmVar(v) if (v == paramName) -> usedOwned <- true,
+        _ -> (),
+    };
+    let rec = (tm: TaggedTerm, inTail: Bool) -> if (!@usedOwned) match tm.tnode {
+        TmVar(v) if (inTail && v == paramName) -> usedOwned <- true,
+        TmTuple(es) -> forEach(es, e -> { checkVarOwned(e); rec(e, false) }),
+        TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> { checkVarOwned(f); rec(f, false) }),
+        TmMakeCls(vd, cls, cont) -> {
+            let isStack = cls.clsLocalAlloc || isConfinedLocalBinding(ctx, fnName, vd.vname);
+            if (!isStack && any(cls.clsFvs, fv -> fv == paramName)) usedOwned <- true;
+            if (vd.vname != paramName) rec(cont, inTail)
+        },
+        TmApplyCls(c, args) -> {
+            rec(c, false);
+            forEach(args, a -> rec(a, false))
+        },
+        TmApplyDir(vd, args) -> {
+            let pModes = lookupFnModes(vd.vname, listLen(args));
+            let mCur = cell pModes;
+            forEach(args, a -> {
+                let bm = match @mCur { Cons(m, r) -> { mCur <- r; m }, Nil -> BmOwned };
+                if (bm == BmOwned) checkVarOwned(a);
+                rec(a, false)
+            })
+        },
+        TmJump(lbl, args) -> {
+            let bmCur = cell (mapGet(knownBorrowedJoins, lbl) ?? Nil);
+            forEach(args, a -> {
+                let isBorrowedSlot = match @bmCur { Cons(b, r) -> { bmCur <- r; b }, Nil -> false };
+                if (!isBorrowedSlot) checkVarOwned(a);
+                rec(a, false)
+            })
+        },
+        TmBlock(es) -> {
+            let n = listLen(es);
+            let i = cell 0;
+            forEach(es, e -> { rec(e, inTail && @i == n - 1); i <- @i + 1 })
+        },
+        TmLet(vd, v, b) -> {
+            rec(v, false);
+            if (vd.vname != paramName) rec(b, inTail)
+        },
+        TmIf(c, t, e) -> {
+            rec(c, false);
+            rec(t, inTail);
+            rec(e, inTail)
+        },
+        TmWhile(c, b) -> { rec(c, false); rec(b, false) },
+        TmJoin(js2, entry) -> {
+            rec(entry, inTail);
+            if (!any(js2.jsParams, (p: VarDecl) -> p.vname == paramName)) {
+                rec(js2.jsBody, inTail)
+            }
+        },
+        TmMatch(s, arms) -> {
+            rec(s, false);
+            forEach(arms, (a: CoreArm) -> {
+                let pvs = patBoundNames(a.caPat, Nil);
+                if (!any(pvs, pv -> pv == paramName)) {
+                    forEach(a.caGuard, g -> rec(g, false));
+                    rec(a.caBody, inTail)
+                }
+            })
+        },
+        _ -> eachChild(tm, c -> rec(c, false)),
+    };
+    rec(body, true);
+    @usedOwned
+}
+
+// Single source of truth checking whether every `TmJump(jsName, args)` in `entryBody`
+// passes a direct-borrowable expression (immortal/literal, outer var, pure single-arm
+// field projection, or pure-index `immArrayGet`) rooted at an unshadowed outer name
+// (`core.rc.borrow` & `core.rc.perceus`).
+pub def checkNonRecJoinEntryJumpsCtx(
+    ctx: RcClassifyCtx,
+    jsName: String,
+    nParams: Int,
+    entryBody: TaggedTerm,
+    outerNames: Map String Bool
+): (Bool, MutArray Bool, MutArray (List String)) = {
+    let sz = if (nParams > 0) nParams else 1;
+    let sawJump = cell false;
+    let allOk: MutArray Bool = arrayNew(sz, true);
+    let roots: MutArray (List String) = arrayNew(sz, Nil);
+    let addRoot = (k: Int, r: String) -> {
+        let prev = arrayGet(roots, k);
+        if (!listContainsStr(prev, r)) arraySet(roots, k, Cons(r, prev))
+    };
+    let resolveRoot = (vn: String, bmap: Map String String, shadowed: Map String Bool) ->
+        match mapGet(bmap, vn) {
+            Some(r) -> Some(r),
+            None -> if (mapContains(outerNames, vn) && !mapContains(shadowed, vn)) Some(vn) else None,
+        };
+    let rec = (tm: TaggedTerm, bmap: Map String String, shadowed: Map String Bool) -> match tm.tnode {
+        TmJump(lbl, args) -> {
+            if (lbl == jsName) {
+                sawJump <- true;
+                let cur = cell args;
+                let i = cell 0;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
+                        Cons(a, rest) -> {
+                            let k = @i;
+                            if (k < nParams && arrayGet(allOk, k)) {
+                                match classifyDirectBorrowArg(ctx, a) {
+                                    (BafNonRcOrImmortal, _) -> (),
+                                    (BafDirectVar, Some(vn)) -> match resolveRoot(vn, bmap, shadowed) {
+                                        Some(r) -> addRoot(k, r),
+                                        None -> arraySet(allOk, k, false),
+                                    },
+                                    (BafPureFieldProj, Some(vn)) -> match resolveRoot(vn, bmap, shadowed) {
+                                        Some(r) -> addRoot(k, r),
+                                        None -> arraySet(allOk, k, false),
+                                    },
+                                    (BafPureImmArrayGet, Some(vn)) -> match resolveRoot(vn, bmap, shadowed) {
+                                        Some(r) -> addRoot(k, r),
+                                        None -> arraySet(allOk, k, false),
+                                    },
+                                    _ -> arraySet(allOk, k, false),
+                                }
+                            };
+                            cur <- rest;
+                            i <- k + 1
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            forEach(args, a -> rec(a, bmap, shadowed))
+        },
+        TmLet(vd, v, b) -> {
+            rec(v, bmap, shadowed);
+            let nm = vd.vname;
+            let mappedRootOpt: Option String = match classifyDirectBorrowArg(ctx, v) {
+                (BafDirectVar, Some(sv)) -> match resolveRoot(sv, bmap, shadowed) {
+                    Some(r) if (nm != sv && nm != r) -> Some(r),
+                    _ -> None,
+                },
+                (BafPureFieldProj, Some(sv)) -> match resolveRoot(sv, bmap, shadowed) {
+                    Some(r) if (nm != sv && nm != r) -> Some(r),
+                    _ -> None,
+                },
+                (BafPureImmArrayGet, Some(sv)) -> match resolveRoot(sv, bmap, shadowed) {
+                    Some(r) if (nm != sv && nm != r) -> Some(r),
+                    _ -> None,
+                },
+                _ -> None,
+            };
+            match mappedRootOpt {
+                Some(r) -> {
+                    let b2 = mapClone(bmap);
+                    mapInsert(b2, nm, r);
+                    rec(b, b2, shadowed)
+                },
+                None -> {
+                    let b2 = if (mapContains(bmap, nm)) { let m = mapClone(bmap); let _ = mapRemove(m, nm); m } else bmap;
+                    let sh2 = if (mapContains(outerNames, nm) && !mapContains(shadowed, nm)) { let m = mapClone(shadowed); mapInsert(m, nm, true); m } else shadowed;
+                    rec(b, b2, sh2)
+                },
+            }
+        },
+        TmMakeCls(vd, _, cont) -> {
+            let nm = vd.vname;
+            let b2 = if (mapContains(bmap, nm)) { let m = mapClone(bmap); let _ = mapRemove(m, nm); m } else bmap;
+            let sh2 = if (mapContains(outerNames, nm) && !mapContains(shadowed, nm)) { let m = mapClone(shadowed); mapInsert(m, nm, true); m } else shadowed;
+            rec(cont, b2, sh2)
+        },
+        TmMatch(s, arms) -> {
+            rec(s, bmap, shadowed);
+            let scrutRoot = match s.tnode {
+                TmVar(sv) -> resolveRoot(sv, bmap, shadowed),
+                _ -> None,
+            };
+            forEach(arms, (a: CoreArm) -> {
+                let pvs = patBoundNames(a.caPat, Nil);
+                match scrutRoot {
+                    Some(r) -> {
+                        let b2 = mapClone(bmap);
+                        let sh2 = mapClone(shadowed);
+                        forEach(pvs, pv ->
+                            if (pv != r) mapInsert(b2, pv, r)
+                            else {
+                                let _ = mapRemove(b2, pv);
+                                if (mapContains(outerNames, pv)) mapInsert(sh2, pv, true)
+                            }
+                        );
+                        forEach(a.caGuard, g -> rec(g, b2, sh2));
+                        rec(a.caBody, b2, sh2)
+                    },
+                    None -> {
+                        let b2 = mapClone(bmap);
+                        let sh2 = mapClone(shadowed);
+                        forEach(pvs, pv -> {
+                            let _ = mapRemove(b2, pv);
+                            if (mapContains(outerNames, pv)) mapInsert(sh2, pv, true)
+                        });
+                        forEach(a.caGuard, g -> rec(g, b2, sh2));
+                        rec(a.caBody, b2, sh2)
+                    },
+                }
+            })
+        },
+        TmJoin(js2, entry2) -> {
+            if (js2.jsName != jsName) {
+                rec(entry2, bmap, shadowed);
+                let b2 = mapClone(bmap);
+                let sh2 = mapClone(shadowed);
+                forEach(js2.jsParams, (p: VarDecl) -> {
+                    let _ = mapRemove(b2, p.vname);
+                    if (mapContains(outerNames, p.vname)) mapInsert(sh2, p.vname, true)
+                });
+                rec(js2.jsBody, b2, sh2)
+            }
+        },
+        _ -> eachChild(tm, c -> rec(c, bmap, shadowed)),
+    };
+    rec(entryBody, mapNew(), mapNew());
+    (@sawJump, allOk, roots)
+}
+
 // Unified O(N) `ValueOrigin` + frame-release analysis shared by BOTH:
 //   - `propagateCyclicTailEdgesForFn` (`core.rc.borrow`, cyclic tail calls), and
 //   - `collectJoinJumpOrigins` (`core.rc.perceus`, `joinrec` entry & back-edges).
 //
 // Explicitly traverses all 22 `Term` constructors with in-place save/restore
 // (zero `mapClone` allocations), tracking `(ValueOrigin, hasFrameRelease)` through
-// `TmLet` bindings, `TmMatch` pattern projections (`rcOriginProject` with exact
-// dynamic field `RcMode` via `collectPatBinderTypes`), `classifyDirectBorrowArg` +
-// `rcArgHasFrameRelease`, and non-recursive `TmJoin` jumps (`rcOriginJoin`).
+// `TmLet` bindings (including self-shadowing materialization), `TmMatch` pattern
+// projections (`rcOriginProject` with exact dynamic field `RcMode` via
+// `collectPatBinderTypes`), `classifyDirectBorrowArg` + `rcArgHasFrameRelease`,
+// and non-recursive `TmJoin` parameter ownership via the shared
+// `checkNonRecJoinEntryJumpsCtx` + `scanNonRecJoinParamUsedOwnedCtx` + `rcNonRecJoinParamPlan`.
 pub def runOriginAnalysis(
     ctx: RcClassifyCtx,
+    fnName: String,
+    lookupFnModes: (String, Int) -> List BorrowMode,
+    initKnownBorrowedJoins: Map String (List Bool),
     originEnv: Map String (ValueOrigin, Bool),
     rootTm: TaggedTerm,
     onTailDirectCall: (String, List (ValueOrigin, Bool)) -> Void,
     onJump: (String, List (ValueOrigin, Bool)) -> Void
 ): ValueOrigin = {
     let innerJoinOrigins: Map String (Cell Bool, MutArray (ValueOrigin, Bool)) = mapNew();
+    let knownBorrowedJoins: Map String (List Bool) = mapClone(initKnownBorrowedJoins);
     let saveSetOrigin = (
         nm: String,
         fact: (ValueOrigin, Bool),
@@ -1007,6 +1247,17 @@ pub def runOriginAnalysis(
             None -> false,
         };
         rcArgHasFrameRelease(exprRc, form, rootRel)
+    };
+    let letRhsFrameRelease = (bindName: String, bindRc: RcMode, v: TaggedTerm) -> {
+        let (form0, rootOpt) = classifyDirectBorrowArg(ctx, v);
+        // Self-shadowing `let a = a` / `let a = a.x` / `let a = immArrayGet(a, 0)` cannot
+        // borrow-alias `a` in `perceus.sdr` and always materializes an owned binding.
+        let (form, rootRel) = match rootOpt {
+            Some(rv) if (rv == bindName) -> (BafMaterializedCompound, false),
+            Some(rv) -> (form0, match mapGet(originEnv, rv) { Some((_, rr)) -> rr, None -> true }),
+            None -> (form0, false),
+        };
+        rcArgHasFrameRelease(bindRc, form, rootRel)
     };
     let rec = (tm: TaggedTerm, inTail: Bool) -> {
         let rcMode = rcTypeMode(ctx, schemeBody(tm.tscm));
@@ -1080,7 +1331,7 @@ pub def runOriginAnalysis(
                 let vOrig = rec(v, false);
                 let bindRc = rcTypeMode(ctx, schemeBody(vd.vscm));
                 let bindOrig = if (bindRc == RcNone) VoImmortal else vOrig;
-                let bindRel = exprFrameRelease(bindRc, v);
+                let bindRel = letRhsFrameRelease(vd.vname, bindRc, v);
                 let prevOpt = mapGet(originEnv, vd.vname);
                 mapInsert(originEnv, vd.vname, (bindOrig, bindRel));
                 let r = rec(b, inTail);
@@ -1107,34 +1358,89 @@ pub def runOriginAnalysis(
                 let jArr: MutArray (ValueOrigin, Bool) = arrayNew(if (nJ > 0) nJ else 1, (VoImmortal, false));
                 let prevJoinOpt = mapGet(innerJoinOrigins, js.jsName);
                 mapInsert(innerJoinOrigins, js.jsName, (sawJ, jArr));
-                let eOrig = rec(entry, inTail);
                 if (!js.jsIsRec) {
+                    // Shared non-recursive `TmJoin` parameter ownership decision (matching `perceus.sdr`).
+                    let outerNames: Map String Bool = mapWithCapacity(mapLen(originEnv) + 4);
+                    mapForEach(originEnv, (k, _) -> mapInsert(outerNames, k, true));
+                    let (sawCheck, allDirectArr, rootsArr) = checkNonRecJoinEntryJumpsCtx(
+                        ctx, js.jsName, nJ, entry, outerNames
+                    );
+                    let usedOwnArr: MutArray Bool = arrayNew(if (nJ > 0) nJ else 1, false);
+                    let singleRootArr: MutArray Bool = arrayNew(if (nJ > 0) nJ else 1, true);
+                    let bmaskRev: Cell (List Bool) = cell Nil;
+                    let pi0 = cell 0;
+                    forEach(js.jsParams, (p: VarDecl) -> {
+                        let k = @pi0;
+                        let pRc = rcTypeMode(ctx, schemeBody(p.vscm));
+                        let usedOwn =
+                            if (pRc == RcNone) false
+                            else scanNonRecJoinParamUsedOwnedCtx(ctx, fnName, lookupFnModes, p.vname, js.jsBody, knownBorrowedJoins);
+                        arraySet(usedOwnArr, k, usedOwn);
+                        let ownedCnt = cell 0;
+                        if (arrayGet(allDirectArr, k)) {
+                            forEach(arrayGet(rootsArr, k), r ->
+                                match mapGet(originEnv, r) {
+                                    Some((_, true)) -> ownedCnt <- @ownedCnt + 1,
+                                    _ -> (),
+                                }
+                            )
+                        };
+                        let singleRoot = @ownedCnt <= 1;
+                        arraySet(singleRootArr, k, singleRoot);
+                        let (pm0, _) = rcNonRecJoinParamPlan(
+                            pRc, usedOwn, sawCheck, arrayGet(allDirectArr, k), singleRoot, false
+                        );
+                        bmaskRev <- Cons(pm0 == BmBorrowed, @bmaskRev);
+                        pi0 <- k + 1
+                    });
+                    let prevKbOpt = mapGet(knownBorrowedJoins, js.jsName);
+                    mapInsert(knownBorrowedJoins, js.jsName, listRev(@bmaskRev));
+                    let eOrig = rec(entry, inTail);
                     match prevJoinOpt {
                         Some(prev) -> mapInsert(innerJoinOrigins, js.jsName, prev),
                         None -> { let _ = mapRemove(innerJoinOrigins, js.jsName); () },
-                    }
-                };
-                let savedRev: Cell (List (String, Option (ValueOrigin, Bool))) = cell Nil;
-                let pi = cell 0;
-                forEach(js.jsParams, (p: VarDecl) -> {
-                    let k = @pi;
-                    let pRc = rcTypeMode(ctx, schemeBody(p.vscm));
-                    let pFact =
-                        if (pRc == RcNone) (VoImmortal, false)
-                        else if (js.jsIsRec || !@sawJ) (VoOwnedLocal, true)
-                        else arrayGet(jArr, k);
-                    saveSetOrigin(p.vname, pFact, savedRev);
-                    pi <- k + 1
-                });
-                let bOrig = rec(js.jsBody, inTail);
-                restoreOrigins(@savedRev);
-                if (js.jsIsRec) {
+                    };
+                    match prevKbOpt {
+                        Some(prev) -> mapInsert(knownBorrowedJoins, js.jsName, prev),
+                        None -> { let _ = mapRemove(knownBorrowedJoins, js.jsName); () },
+                    };
+                    let savedRev: Cell (List (String, Option (ValueOrigin, Bool))) = cell Nil;
+                    let pi = cell 0;
+                    forEach(js.jsParams, (p: VarDecl) -> {
+                        let k = @pi;
+                        let pRc = rcTypeMode(ctx, schemeBody(p.vscm));
+                        let (jOrig, jAnyRel) = arrayGet(jArr, k);
+                        let (_, pHasRel) = rcNonRecJoinParamPlan(
+                            pRc,
+                            arrayGet(usedOwnArr, k),
+                            @sawJ && sawCheck,
+                            arrayGet(allDirectArr, k),
+                            arrayGet(singleRootArr, k),
+                            jAnyRel
+                        );
+                        let pOrig = if (pRc == RcNone) VoImmortal else if (!@sawJ) VoOwnedLocal else jOrig;
+                        saveSetOrigin(p.vname, (pOrig, pHasRel), savedRev);
+                        pi <- k + 1
+                    });
+                    let bOrig = rec(js.jsBody, inTail);
+                    restoreOrigins(@savedRev);
+                    clamp(rcOriginJoin(eOrig, bOrig))
+                } else {
+                    let eOrig = rec(entry, inTail);
+                    let savedRev: Cell (List (String, Option (ValueOrigin, Bool))) = cell Nil;
+                    forEach(js.jsParams, (p: VarDecl) -> {
+                        let pRc = rcTypeMode(ctx, schemeBody(p.vscm));
+                        let pFact = if (pRc == RcNone) (VoImmortal, false) else (VoOwnedLocal, true);
+                        saveSetOrigin(p.vname, pFact, savedRev)
+                    });
+                    let bOrig = rec(js.jsBody, inTail);
+                    restoreOrigins(@savedRev);
                     match prevJoinOpt {
                         Some(prev) -> mapInsert(innerJoinOrigins, js.jsName, prev),
                         None -> { let _ = mapRemove(innerJoinOrigins, js.jsName); () },
-                    }
-                };
-                clamp(rcOriginJoin(eOrig, bOrig))
+                    };
+                    clamp(rcOriginJoin(eOrig, bOrig))
+                }
             },
             TmJump(lbl, args) -> {
                 let argFactsRev: Cell (List (ValueOrigin, Bool)) = cell Nil;
@@ -1270,6 +1576,9 @@ pub def runOriginAnalysis(
 // `runOriginAnalysis` as single source of truth).
 pub def collectJoinJumpOrigins(
     ctx: RcClassifyCtx,
+    fnName: String,
+    lookupFnModes: (String, Int) -> List BorrowMode,
+    initKnownBorrowedJoins: Map String (List Bool),
     originEnv: Map String (ValueOrigin, Bool),
     targetLbl: String,
     nParams: Int,
@@ -1279,6 +1588,9 @@ pub def collectJoinJumpOrigins(
     let outArr: MutArray (ValueOrigin, Bool) = arrayNew(if (nParams > 0) nParams else 1, (VoImmortal, false));
     let _ = runOriginAnalysis(
         ctx,
+        fnName,
+        lookupFnModes,
+        initKnownBorrowedJoins,
         originEnv,
         tm,
         (_, _) -> (),
@@ -1300,9 +1612,8 @@ pub def collectJoinJumpOrigins(
 
 // Promote cyclic tail-call targets when a tail edge passes a `VoOwnedLocal` RC argument
 // OR an expression with a frame-local RC release obligation (`argHasFrameRelease`, e.g.
-// materialized conditional / multi-arm match / impure-index `immArrayGet`) so O(1)-stack
-// tail calls never retain a post-call `TmRcDrop`. Preserves `BmBorrowed` for direct
-// zero-release borrows from invariant outer owners (`walkBox`, pure-index `immArrayGet`).
+// materialized conditional / multi-arm match / impure-index `immArrayGet` / owned non-rec
+// `TmJoin` parameter) so O(1)-stack tail calls never retain a post-call `TmRcDrop`.
 def propagateCyclicTailEdgesForFn(
     ctx: RcClassifyCtx,
     prog: CoreProgram,
@@ -1322,8 +1633,23 @@ def propagateCyclicTailEdgesForFn(
         let bm = match @mCur { Cons(m, r) -> { mCur <- r; m }, Nil -> BmNone };
         mapInsert(originEnv, p.vname, (rcParamSlotOrigin(bm), bm == BmOwned))
     });
+    let lookupFnModes = (callee: String, arity: Int) -> match mapGet(fnParamModes, callee) {
+        Some(ms) -> ms,
+        None -> {
+            let rev: Cell (List BorrowMode) = cell Nil;
+            let i = cell 0;
+            while (@i < arity) {
+                rev <- Cons(if (builtinArgWantsOwned(callee, @i)) BmOwned else BmBorrowed, @rev);
+                i <- @i + 1
+            };
+            listRev(@rev)
+        },
+    };
     let _ = runOriginAnalysis(
         ctx,
+        fnName,
+        lookupFnModes,
+        mapNew(),
         originEnv,
         fd.fnBody,
         (callee: String, argFacts: List (ValueOrigin, Bool)) -> {

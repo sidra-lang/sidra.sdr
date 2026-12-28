@@ -1029,4 +1029,100 @@ for fn in ["step", "stepBit", "stepIf", "stepLet", "stepPureIdx"]:
         )
 PY
 
-echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj, R3 P1 materialized-arg TCO all OK (0 retained bytes)"
+# 13. R4 P1 regression: non-recursive `TmJoin` (`boundary`) merging pure `immArrayGet`,
+#     field projection, direct var, impure `immArrayGet`, owned-body join param, and
+#     self-shadowing `let` before cyclic tail call must NEVER emit a post-call drop on
+#     the merged argument.
+cat > "$TMP_DIR/r4_p1_join_tco.sdr" << 'EOF'
+use std.str.intToStr
+use sys.rc.{liveBytes, trim}
+
+data Box { x: String, y: Int }
+
+def step(n: Int, a: ImmArray String, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) immArrayGet(a, 0) else if (strLen(s) == 0) { exit done "empty" } else immArrayGet(a, 1);
+        step(n - 1, a, p)
+    }
+
+def stepField(n: Int, a: Box, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) a.x else if (strLen(s) == 0) { exit done "empty" } else "one";
+        stepField(n - 1, a, p)
+    }
+
+def stepDirect(n: Int, a: String, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) a else if (strLen(s) == 0) { exit done "empty" } else "one";
+        stepDirect(n - 1, a, p)
+    }
+
+def stepImpureJoin(n: Int, a: ImmArray String, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) immArrayGet(a, (n + strLen(s)) % 2) else if (strLen(s) == 0) { exit done "empty" } else "one";
+        stepImpureJoin(n - 1, a, p)
+    }
+
+def stepUsedOwnedJoin(n: Int, a: String, s: String): String =
+    if (n <= 0) s
+    else boundary done {
+        let p = if ((n & 1) == 0) a else if (strLen(s) == 0) { exit done "empty" } else "one";
+        if (n == 1) p else stepUsedOwnedJoin(n - 1, a, p)
+    }
+
+def main(): Void = {
+    trim();
+    let b0 = liveBytes();
+    let v = intToStr(b0 + 100);
+    let a = arrayFreeze(arrayNew(2, v));
+    let box = Box { x: v, y: 2 };
+    let r1 = step(20000, a, "abc");
+    let r2 = stepField(20000, box, "abc");
+    let r3 = stepDirect(20000, v, "abc");
+    let r4 = stepImpureJoin(20000, a, "abc");
+    let r5 = stepUsedOwnedJoin(20000, v, "abc");
+    let ok =
+        (if (r1 == "100") 1 else 0)
+        + (if (r2 == "one") 1 else 0)
+        + (if (r3 == "one") 1 else 0)
+        + (if (r4 == "one") 1 else 0)
+        + (if (r5 == "one") 1 else 0);
+    trim();
+    let b1 = liveBytes();
+    printLn(intToStr(ok) + ":" + intToStr(b1 - b0))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e "$TMP_DIR/r4_p1_join_tco.sdr" -o "$TMP_DIR/r4_p1_join_tco.ll"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/r4_p1_join_tco$EXE_EXT" "$TMP_DIR/r4_p1_join_tco.sdr"
+OUT_R4=$("$TMP_DIR/r4_p1_join_tco$EXE_EXT")
+if [ "$OUT_R4" != "5:0" ]; then
+    echo "FAIL [w3_r4_p1_join_tco]: expected 5:0, got $OUT_R4"
+    exit 1
+fi
+"$PYTHON" - "$TMP_DIR/r4_p1_join_tco.ll" << 'PY'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+for fn in ["step", "stepField", "stepDirect", "stepImpureJoin", "stepUsedOwnedJoin"]:
+    sym = rf'@"?__sdr_fn_(?:\$root\.)?{fn}"?\('
+    m = re.search(rf'^define [^\n]*{sym}.*?\n\}}', ir, re.M | re.S)
+    assert m, f"missing {fn}"
+    lines = m.group(0).splitlines()
+    calls = [i for i, ln in enumerate(lines) if re.search(rf'\bcall\b.*{sym}', ln)]
+    assert len(calls) == 1, f"{fn} expected 1 self call, got {calls}"
+    i = calls[0]
+    arg_m = re.search(r'ptr\s*(%[\w.]+)\)', lines[i])
+    assert arg_m, f"{fn} missing last ptr arg: {lines[i]}"
+    arg = arg_m.group(1)
+    assert any(re.search(re.escape(arg) + r'\s*=\s*phi ptr', ln) for ln in lines), f"{fn} arg {arg} is not a join phi"
+    for nxt in lines[i + 1:]:
+        s = nxt.strip()
+        if s.endswith(":") or s.startswith("br ") or s.startswith("ret "):
+            break
+        assert not ("rc_drop" in s and f"{arg})" in s), f"{fn} has post-call drop on join arg {arg}: {s}"
+PY
+
+echo "PASS [rc_borrow_fbip_w3]: borrow precision, order-indep, joinrec 0-alloc FBIP reuse, drop factoring + TCO, mixed C ABI extern, multi-CGU Borrow->Owned cache invalidation (J=1/4), P1-1 alpha-eq reuse, P1-2 20k tail-rec O(1) heap, P2-4 wide-65/nested-joinrec, R2 P1-A cross-slot joinrec, R2 P1-B pat2/outer-proj, R3 P1 materialized-arg TCO, R4 P1 nonrec-join TCO all OK (0 retained bytes)"
