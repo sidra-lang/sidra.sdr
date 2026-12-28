@@ -94,13 +94,98 @@ pub verified def rcMtCycleCanDirectFreeDesc(descId: Int): Bool
 = rcMtNeedsChildScan(descId)
 
 pub def rcDropFnFastCap(): Int = 1024
+pub def rcMaxStaticDescs(): Int = 1048560
 
 // Bounds-checked index gate for the 1-level direct `drop_children` function-pointer table
 // covering user descriptor IDs `[16, 1024)` across both single-CGU and multi-CGU builds.
 pub verified def rcDescCanUseFastDropTable(descId: Int): Bool
-    ensures r -> (r <==> (descId >= 16 && descId < 1024))
-        && (r ==> (descId >= 0 && descId < 1024))
+    ensures r -> r <==> (descId >= 16 && descId < 1024)
 = descId >= rcDescFirstUser() && descId < rcDropFnFastCap()
+
+pub data RcDescOwner {
+    RdoNone,
+    RdoStatic(Int),
+    RdoDynamic,
+} : Eq
+
+pub data RcDescFastAction {
+    RdfaSkip,
+    RdfaWriteStatic(Int),
+    RdfaClear,
+} : Eq
+
+// Single-source-of-truth owner resolution for user descriptor IDs `[16, 1048575]`:
+//   - Any slot already populated via `rc_register_desc` (`hasDynAtId == true`) retains permanent
+//     dynamic ownership so installing, resizing, or clearing a static table never alters live IDs.
+//   - Unoccupied slots in `[16, 16 + staticCount)` resolve to static table index `id - 16`.
+pub verified def rcDescResolveOwner(id: Int, staticCount: Int, hasDynAtId: Bool): RcDescOwner
+    requires staticCount >= 0 && staticCount <= 1048560
+    ensures r ->
+        ((id < 16 || id > 1048575) ==> r == RdoNone)
+        && ((id >= 16 && id <= 1048575 && hasDynAtId) ==> r == RdoDynamic)
+        && ((id >= 16 && id <= 1048575 && !hasDynAtId && id - 16 < staticCount)
+            ==> r == RdoStatic(id - 16))
+        && ((id >= 16 && id <= 1048575 && !hasDynAtId && id - 16 >= staticCount)
+            ==> r == RdoNone)
+= if (id < 16 || id > 1048575) RdoNone
+    else if (hasDynAtId) RdoDynamic
+    else if (id - 16 < staticCount) RdoStatic(id - 16)
+    else RdoNone
+
+// Dynamic descriptor ID allocator ensuring strict disjointness from both previously
+// registered dynamic IDs (`>= curDynCount`) and all installed static slots (`>= 16 + staticCount`).
+// Returns `0` when the 20-bit descriptor ID space (`<= 1048575`) is exhausted.
+pub verified def rcDescNextDynamicId(curDynCount: Int, staticCount: Int): Int
+    requires curDynCount >= 0 && staticCount >= 0 && staticCount <= 1048560
+    ensures r ->
+        (r == 0 || (
+            r >= 16 && r <= 1048575
+            && r >= curDynCount
+            && r >= 16 + staticCount
+            && rcDescResolveOwner(r, staticCount, false) == RdoNone
+        ))
+        && ((curDynCount <= 1048575 && 16 + staticCount <= 1048575) ==> r != 0)
+= {
+    let staticEnd = 16 + staticCount;
+    let base = if (curDynCount > staticEnd) curDynCount else staticEnd;
+    if (base > 1048575) 0 else base
+}
+
+// Clamped slot-update span in `gRcDropFnFast` (`[16, 16 + r) <= 1024`) covering both
+// newly installed static descriptors and previously installed entries that must be cleared.
+pub verified def rcDescStaticFastUpdateLen(prevStaticCount: Int, newStaticCount: Int): Int
+    requires prevStaticCount >= 0 && newStaticCount >= 0
+    ensures r -> r >= 0 && r <= 1008
+        && ((prevStaticCount <= 1008 && newStaticCount <= 1008) ==> (
+            r >= prevStaticCount && r >= newStaticCount
+            && (r == prevStaticCount || r == newStaticCount)
+        ))
+        && ((prevStaticCount > 1008 || newStaticCount > 1008) ==> r == 1008)
+= {
+    let hi = if (prevStaticCount > newStaticCount) prevStaticCount else newStaticCount;
+    if (hi > 1008) 1008 else hi
+}
+
+// Fast-table update action for static table install/resize/clear at slot `id in [16, 1024)`:
+// Proved strictly consistent with `rcDescResolveOwner` so every non-zero `gRcDropFnFast[id]`
+// equals `rc_get_desc(id)->drop_children`.
+pub verified def rcDescStaticFastSlotAction(
+    id: Int,
+    newStaticCount: Int,
+    hasDynAtId: Bool
+): RcDescFastAction
+    requires id >= 16 && id < 1024
+    requires newStaticCount >= 0 && newStaticCount <= 1048560
+    ensures r -> match rcDescResolveOwner(id, newStaticCount, hasDynAtId) {
+        RdoDynamic -> r == RdfaSkip,
+        RdoStatic(sIdx) -> r == RdfaWriteStatic(sIdx) && sIdx >= 0 && sIdx < newStaticCount && 16 + sIdx == id,
+        RdoNone -> r == RdfaClear,
+    }
+= match rcDescResolveOwner(id, newStaticCount, hasDynAtId) {
+    RdoDynamic -> RdfaSkip,
+    RdoStatic(sIdx) -> RdfaWriteStatic(sIdx),
+    RdoNone -> RdfaClear,
+}
 
 // Bijective 2-level lock-free descriptor directory indexing (`1024 chunks x 1024 slots = 1,048,576`).
 pub verified def rcDescChunkIndex(id: Int): Int
@@ -281,7 +366,7 @@ pub extern "rc_try_retain_mt" def rt_rc_try_retain_mt(payload: Ptr): Int32 =
         if (@ok) 1i32 else 0i32
     }
 
-def gRcStaticDescTable(): Cell (Option (Cell RcTypeDesc)) = __rtGlobal("__sdr_rc_static_desc_table")
+def gRcStaticDescTableAddr(): Cell Int = __rtGlobal("__sdr_rc_static_desc_table")
 def gRcStaticDescCount(): Cell Int = __rtGlobal("__sdr_rc_static_desc_count")
 def gRcDescDir(): Cell RcDescDir = __rtGlobal("__sdr_rc_desc_dir")
 def gRcDropFnFast(): Cell RcDescDir = __rtGlobal("__sdr_rc_drop_fn_fast")
@@ -289,11 +374,32 @@ def gRcDescCount(): Cell Int32 = __rtGlobal("__sdr_rc_desc_count")
 
 def rcDropFnFastTable(): Cell Int = __rtArrayDecay(gRcDropFnFast().chunks)
 
+def rcClampStaticCount(count: Int): Int =
+    if (count <= 0) 0
+    else if (count > rcMaxStaticDescs()) rcMaxStaticDescs()
+    else count
+
+def rcDescLookupDynamicAddr(id: Int): Int =
+    if (id < rcDescFirstUser() || id > rcDescIdMask()) 0
+    else if (id < i32ToInt(__rtAtomicLoad(gRcDescCount(), rcOrdAcquire()))) {
+        let cIdx = rcDescChunkIndex(id);
+        let sIdx = rcDescChunkSlot(id);
+        let chunks = __rtArrayDecay(gRcDescDir().chunks);
+        let chunkAddr = __rtAtomicLoad(__rtIndex(chunks, cIdx), rcOrdAcquire());
+        if (chunkAddr == 0) 0
+        else {
+            let entries: Cell Int = __rtPtrToCell(__rtIntToPtr(chunkAddr));
+            __rtAtomicLoad(__rtIndex(entries, sIdx), rcOrdAcquire())
+        }
+    } else 0
+
 pub extern "rc_register_desc" def rt_rc_register_desc(desc: Cell RcTypeDesc): Int32 = {
     c_mutex_lock(muRcDesc());
     let curCnt = i32ToInt(__rtAtomicLoad(gRcDescCount(), rcOrdRelaxed()));
-    let id = if (curCnt < rcDescFirstUser()) rcDescFirstUser() else curCnt;
-    if (id > rcDescIdMask()) {
+    let curCntNonNeg = if (curCnt > 0) curCnt else 0;
+    let staticCnt = rcClampStaticCount(__rtAtomicLoad(gRcStaticDescCount(), rcOrdRelaxed()));
+    let id = rcDescNextDynamicId(curCntNonNeg, staticCnt);
+    if (id == 0) {
         c_mutex_unlock(muRcDesc());
         c_abort();
         0i32
@@ -340,42 +446,50 @@ pub extern "rc_set_static_desc_table" def rt_rc_set_static_desc_table(
     baseOpt: Option (Cell RcTypeDesc),
     count: Int
 ): Void = {
-    let effCount = if (count > 0) count else 0;
-    let fastTbl = rcDropFnFastTable();
-    let prevCount = __rtAtomicLoad(gRcStaticDescCount(), rcOrdRelaxed());
-    let clearLimit = if (prevCount > effCount) prevCount else effCount;
-    let maxFill = rcDropFnFastCap() - rcDescFirstUser();
-    let nClear = if (clearLimit > maxFill) maxFill else clearLimit;
-    let nFill = if (effCount > maxFill) maxFill else effCount;
-    match baseOpt {
-        Some(tbl) -> {
-            let i = cell 0;
-            while (@i < nFill) {
-                let k = @i;
-                let dfnAddr = match @__rtIndex(tbl, k).drop_children {
-                    Some(f) -> __rtPtrToInt(f),
-                    None -> 0,
-                };
-                __rtAtomicStore(__rtIndex(fastTbl, rcDescFirstUser() + k), dfnAddr, rcOrdRelease());
-                i <- k + 1
-            };
-            while (@i < nClear) {
-                let k = @i;
-                __rtAtomicStore(__rtIndex(fastTbl, rcDescFirstUser() + k), 0, rcOrdRelease());
-                i <- k + 1
-            }
-        },
-        None -> {
-            let i = cell 0;
-            while (@i < nClear) {
-                let k = @i;
-                __rtAtomicStore(__rtIndex(fastTbl, rcDescFirstUser() + k), 0, rcOrdRelease());
-                i <- k + 1
-            }
-        },
+    c_mutex_lock(muRcDesc());
+    let effCount = match baseOpt {
+        Some(_) -> rcClampStaticCount(count),
+        None -> 0,
     };
-    gRcStaticDescTable() <- baseOpt;
-    __rtAtomicStore(gRcStaticDescCount(), effCount, rcOrdRelease())
+    let prevCount = rcClampStaticCount(__rtAtomicLoad(gRcStaticDescCount(), rcOrdRelaxed()));
+    let updateLen = rcDescStaticFastUpdateLen(prevCount, effCount);
+    let fastTbl = rcDropFnFastTable();
+    let tableAddr = match baseOpt {
+        Some(tbl) if (effCount > 0) -> __rtPtrToInt(__rtCellToPtr(tbl)),
+        _ -> 0,
+    };
+    if (effCount == 0) {
+        __rtAtomicStore(gRcStaticDescCount(), 0, rcOrdRelease());
+        __rtAtomicStore(gRcStaticDescTableAddr(), 0, rcOrdRelease())
+    } else {
+        if (effCount < prevCount) {
+            __rtAtomicStore(gRcStaticDescCount(), effCount, rcOrdRelease())
+        };
+        __rtAtomicStore(gRcStaticDescTableAddr(), tableAddr, rcOrdRelease())
+    };
+    let i = cell 0;
+    while (@i < updateLen) {
+        let k = @i;
+        let id = rcDescFirstUser() + k;
+        let hasDyn = rcDescLookupDynamicAddr(id) != 0;
+        match rcDescStaticFastSlotAction(id, effCount, hasDyn) {
+            RdfaSkip -> (),
+            RdfaWriteStatic(sIdx) -> match baseOpt {
+                Some(tbl) -> {
+                    let dfnAddr = match @__rtIndex(tbl, sIdx).drop_children {
+                        Some(f) -> __rtPtrToInt(f),
+                        None -> 0,
+                    };
+                    __rtAtomicStore(__rtIndex(fastTbl, id), dfnAddr, rcOrdRelease())
+                },
+                None -> __rtAtomicStore(__rtIndex(fastTbl, id), 0, rcOrdRelease()),
+            },
+            RdfaClear -> __rtAtomicStore(__rtIndex(fastTbl, id), 0, rcOrdRelease()),
+        };
+        i <- k + 1
+    };
+    __rtAtomicStore(gRcStaticDescCount(), effCount, rcOrdRelease());
+    c_mutex_unlock(muRcDesc())
 }
 
 pub def rcGetDropFnFast(id: Int): Int =
@@ -385,28 +499,19 @@ pub def rcGetDropFnFast(id: Int): Int =
 
 pub def rcGetDescInline(descId: Int32): Option (Cell RcTypeDesc) = {
     let id = i32ToInt(descId);
-    if (id < rcDescFirstUser() || id > rcDescIdMask()) None
-    else {
-        let staticIdx = id - rcDescFirstUser();
-        let staticCnt = __rtAtomicLoad(gRcStaticDescCount(), rcOrdRelaxed());
-        if (staticIdx < staticCnt) {
-            match @gRcStaticDescTable() {
-                Some(tbl) -> Some(__rtIndex(tbl, staticIdx)),
-                None -> None,
-            }
-        } else if (id < i32ToInt(__rtAtomicLoad(gRcDescCount(), rcOrdAcquire()))) {
-            let cIdx = rcDescChunkIndex(id);
-            let sIdx = rcDescChunkSlot(id);
-            let chunks = __rtArrayDecay(gRcDescDir().chunks);
-            let chunkAddr = __rtAtomicLoad(__rtIndex(chunks, cIdx), rcOrdAcquire());
-            if (chunkAddr == 0) None
+    let dynAddr = rcDescLookupDynamicAddr(id);
+    let staticCnt = rcClampStaticCount(__rtAtomicLoad(gRcStaticDescCount(), rcOrdAcquire()));
+    match rcDescResolveOwner(id, staticCnt, dynAddr != 0) {
+        RdoDynamic -> Some(__rtPtrToCell(__rtIntToPtr(dynAddr))),
+        RdoStatic(sIdx) -> {
+            let tblAddr = __rtAtomicLoad(gRcStaticDescTableAddr(), rcOrdAcquire());
+            if (tblAddr == 0) None
             else {
-                let entries: Cell Int = __rtPtrToCell(__rtIntToPtr(chunkAddr));
-                let descAddr = __rtAtomicLoad(__rtIndex(entries, sIdx), rcOrdAcquire());
-                if (descAddr == 0) None
-                else Some(__rtPtrToCell(__rtIntToPtr(descAddr)))
+                let tbl: Cell RcTypeDesc = __rtPtrToCell(__rtIntToPtr(tblAddr));
+                Some(__rtIndex(tbl, sIdx))
             }
-        } else None
+        },
+        RdoNone -> None,
     }
 }
 

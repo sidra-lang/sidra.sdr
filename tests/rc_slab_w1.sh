@@ -113,6 +113,15 @@ typedef struct RcTypeDesc {
 } RcTypeDesc;
 
 extern int32_t  rc_register_desc(RcTypeDesc *desc);
+extern void     rc_set_static_desc_table(RcTypeDesc *base, int64_t count);
+extern RcTypeDesc *rc_get_desc(int32_t desc_id);
+extern void     rc_drop_child_tls(void *payload, void *tls_ctx);
+extern void     rc_drop_unique_child_tls(void *payload, void *tls_ctx);
+#if defined(_MSC_VER)
+extern __declspec(thread) void *__sdr_rc_tls;
+#else
+extern _Thread_local void *__sdr_rc_tls;
+#endif
 extern void    *rc_foreign_ptr_new(void *raw, void (*dtor)(void *), int64_t ext_bytes);
 extern void    *rc_foreign_ptr_alloc(int64_t size_bytes);
 extern void    *rc_foreign_ptr_get(void *fp);
@@ -709,7 +718,273 @@ static void test_foreign_ptr_and_rc_pin(void) {
     printf("PASS [test_foreign_ptr_and_rc_pin]\n");
 }
 
-int main(void) {
+/* ---- Test 6 (Wave P2): Static/Dynamic Descriptor Ownership, Inline Depth Bounds, and ±65536 Flush ---- */
+static atomic_int g_w2_s1_0 = 0;
+static atomic_int g_w2_s1_1 = 0;
+static atomic_int g_w2_s2_0 = 0;
+static atomic_int g_w2_s2_1 = 0;
+static atomic_int g_w2_s2_2 = 0;
+static atomic_int g_w2_dyn_b = 0;
+static atomic_int g_w2_dyn_d = 0;
+static atomic_int g_w2_dyn_e = 0;
+
+static void w2_drop_s1_0(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_s1_0, 1); }
+static void w2_drop_s1_1(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_s1_1, 1); }
+static void w2_drop_s2_0(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_s2_0, 1); }
+static void w2_drop_s2_1(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_s2_1, 1); }
+static void w2_drop_s2_2(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_s2_2, 1); }
+static void w2_drop_dyn_b(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_dyn_b, 1); }
+static void w2_drop_dyn_d(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_dyn_d, 1); }
+static void w2_drop_dyn_e(void *p, void *ctx) { (void)p; (void)ctx; atomic_fetch_add(&g_w2_dyn_e, 1); }
+
+static void drop_small_and_large(int32_t id) {
+    void *sm = rc_alloc(8, pack_hdr(1, 0, id));
+    void *lg = rc_alloc(5000, pack_hdr(1, 0, id));
+    assert(sm != NULL && lg != NULL);
+    rc_drop(sm);
+    rc_drop(lg);
+}
+
+static void test_desc_static_then_dynamic(void) {
+    static RcTypeDesc s1[2] = {
+        { w2_drop_s1_0, NULL, 0, 8 },
+        { w2_drop_s1_1, NULL, 0, 8 },
+    };
+    static RcTypeDesc s2[3] = {
+        { w2_drop_s2_0, NULL, 0, 8 },
+        { w2_drop_s2_1, NULL, 0, 8 },
+        { w2_drop_s2_2, NULL, 0, 8 },
+    };
+    static RcTypeDesc dyn_b = { w2_drop_dyn_b, NULL, 0, 8 };
+    static RcTypeDesc dyn_d = { w2_drop_dyn_d, NULL, 0, 8 };
+    static RcTypeDesc dyn_e = { w2_drop_dyn_e, NULL, 0, 8 };
+
+    /* 1. Install static table [16, 17], then register dynamic B -> must get ID 18 (strictly disjoint) */
+    rc_set_static_desc_table(s1, 2);
+    int32_t id_b = rc_register_desc(&dyn_b);
+    assert(id_b == 18);
+    assert(rc_get_desc(16) == &s1[0]);
+    assert(rc_get_desc(17) == &s1[1]);
+    assert(rc_get_desc(18) == &dyn_b);
+
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_s1_0) == 2);
+    assert(atomic_load(&g_w2_s1_1) == 2);
+    assert(atomic_load(&g_w2_dyn_b) == 2);
+
+    /* 2. Reinstall larger static table s2[3] covering [16..18]: ID 18 remains dynamic B! */
+    rc_set_static_desc_table(s2, 3);
+    assert(rc_get_desc(16) == &s2[0]);
+    assert(rc_get_desc(17) == &s2[1]);
+    assert(rc_get_desc(18) == &dyn_b);
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_s2_0) == 2);
+    assert(atomic_load(&g_w2_s2_1) == 2);
+    assert(atomic_load(&g_w2_s2_2) == 0);
+    assert(atomic_load(&g_w2_dyn_b) == 4);
+
+    /* 3. Shrink static table to s2[1]: ID 17 cleared in fast+main tables; ID 18 still dynamic B */
+    rc_set_static_desc_table(s2, 1);
+    assert(rc_get_desc(16) == &s2[0]);
+    assert(rc_get_desc(17) == NULL);
+    assert(rc_get_desc(18) == &dyn_b);
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_s2_0) == 4);
+    assert(atomic_load(&g_w2_s2_1) == 2);
+    assert(atomic_load(&g_w2_dyn_b) == 6);
+
+    /* 4. Clear static table (NULL, 0): ID 16 cleared; dynamic B at ID 18 intact */
+    rc_set_static_desc_table(NULL, 0);
+    assert(rc_get_desc(16) == NULL);
+    assert(rc_get_desc(18) == &dyn_b);
+    drop_small_and_large(16);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_s2_0) == 4);
+    assert(atomic_load(&g_w2_dyn_b) == 8);
+
+    /* 5. Register dynamic D -> gets 19, then install s1[2] and register dynamic E -> gets 20 */
+    int32_t id_d = rc_register_desc(&dyn_d);
+    assert(id_d == 19);
+    rc_set_static_desc_table(s1, 2);
+    int32_t id_e = rc_register_desc(&dyn_e);
+    assert(id_e == 20);
+    drop_small_and_large(16);
+    drop_small_and_large(19);
+    drop_small_and_large(20);
+    assert(atomic_load(&g_w2_s1_0) == 4);
+    assert(atomic_load(&g_w2_dyn_d) == 2);
+    assert(atomic_load(&g_w2_dyn_e) == 2);
+
+    /* Leave static table cleared for subsequent tests */
+    rc_set_static_desc_table(NULL, 0);
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_desc_static_then_dynamic]\n");
+}
+
+static void test_desc_dynamic_id16_then_static(void) {
+    static RcTypeDesc dyn_first = { w2_drop_dyn_b, NULL, 0, 8 };
+    static RcTypeDesc s_over[2] = {
+        { w2_drop_s1_0, NULL, 0, 8 },
+        { w2_drop_s1_1, NULL, 0, 8 },
+    };
+    static RcTypeDesc dyn_after = { w2_drop_dyn_e, NULL, 0, 8 };
+
+    /* Register dynamic descriptor FIRST -> occupies literal ID 16 */
+    int32_t id0 = rc_register_desc(&dyn_first);
+    assert(id0 == 16);
+    /* Install static table s_over[2] covering [16, 17]: ID 16 stays dynamic, ID 17 uses s_over[1] */
+    rc_set_static_desc_table(s_over, 2);
+    assert(rc_get_desc(16) == &dyn_first);
+    assert(rc_get_desc(17) == &s_over[1]);
+
+    int32_t id_after = rc_register_desc(&dyn_after);
+    assert(id_after == 18);
+
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_dyn_b) == 2);
+    assert(atomic_load(&g_w2_s1_0) == 0);
+    assert(atomic_load(&g_w2_s1_1) == 2);
+    assert(atomic_load(&g_w2_dyn_e) == 2);
+
+    /* Clear static table -> ID 16 & 18 dynamic remain intact, ID 17 cleared */
+    rc_set_static_desc_table(NULL, 0);
+    assert(rc_get_desc(16) == &dyn_first);
+    assert(rc_get_desc(17) == NULL);
+    assert(rc_get_desc(18) == &dyn_after);
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    assert(atomic_load(&g_w2_dyn_b) == 4);
+    assert(atomic_load(&g_w2_s1_1) == 2);
+    assert(atomic_load(&g_w2_dyn_e) == 4);
+
+    rc_thread_detach();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_desc_dynamic_id16_then_static]\n");
+}
+
+typedef struct ChainNode {
+    void *next;
+} ChainNode;
+
+static int g_chain_cur_depth = 0;
+static int g_chain_peak_depth = 0;
+static int g_chain_dropped = 0;
+
+static void chain_drop_via_child_tls(void *payload, void *ctx) {
+    ChainNode *n = (ChainNode *)payload;
+    g_chain_cur_depth++;
+    if (g_chain_cur_depth > g_chain_peak_depth) g_chain_peak_depth = g_chain_cur_depth;
+    g_chain_dropped++;
+    void *nxt = n->next;
+    n->next = NULL;
+    if (nxt) rc_drop_child_tls(nxt, ctx);
+    g_chain_cur_depth--;
+}
+
+static void chain_drop_via_unique_tls(void *payload, void *ctx) {
+    ChainNode *n = (ChainNode *)payload;
+    g_chain_cur_depth++;
+    if (g_chain_cur_depth > g_chain_peak_depth) g_chain_peak_depth = g_chain_cur_depth;
+    g_chain_dropped++;
+    void *nxt = n->next;
+    n->next = NULL;
+    if (nxt) rc_drop_unique_child_tls(nxt, ctx);
+    g_chain_cur_depth--;
+}
+
+static void run_chain_depth_check(int32_t desc_id, int len, int expected_peak) {
+    void *head = NULL;
+    for (int i = 0; i < len; i++) {
+        ChainNode *node = (ChainNode *)rc_alloc(sizeof(ChainNode), pack_hdr(1, 0, desc_id));
+        assert(node != NULL);
+        node->next = head;
+        head = node;
+    }
+    g_chain_cur_depth = 0;
+    g_chain_peak_depth = 0;
+    g_chain_dropped = 0;
+    rc_drop(head);
+    assert(g_chain_cur_depth == 0);
+    assert(g_chain_dropped == len);
+    assert(g_chain_peak_depth == expected_peak);
+}
+
+static void test_inline_recursion_depth_bounds(void) {
+    static RcTypeDesc desc_child = { chain_drop_via_child_tls, NULL, 0, (int32_t)sizeof(ChainNode) };
+    static RcTypeDesc desc_unique = { chain_drop_via_unique_tls, NULL, 0, (int32_t)sizeof(ChainNode) };
+    int32_t id_child = rc_register_desc(&desc_child);
+    int32_t id_unique = rc_register_desc(&desc_unique);
+
+    /* Exact boundary check: 15 -> peak 15, 16 -> peak 16, 17 -> capped at 16, 64 -> capped at 16 */
+    run_chain_depth_check(id_child, 15, 15);
+    run_chain_depth_check(id_child, 16, 16);
+    run_chain_depth_check(id_child, 17, 16);
+    run_chain_depth_check(id_child, 64, 16);
+
+    run_chain_depth_check(id_unique, 15, 15);
+    run_chain_depth_check(id_unique, 16, 16);
+    run_chain_depth_check(id_unique, 17, 16);
+    run_chain_depth_check(id_unique, 64, 16);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_inline_recursion_depth_bounds]\n");
+}
+
+static void test_local_free_65536_boundary(void) {
+    /* 32 x 4088B payloads -> class 30 (slotSize = 4096B), total = 131072B */
+    void *objs[32];
+    for (int i = 0; i < 32; i++) {
+        objs[i] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(objs[i] != NULL);
+    }
+    /* Flush pending local delta so alloc_bytes_local starts at 0 */
+    assert(rc_live_bytes() == 131072);
+    assert(__sdr_rc_tls != NULL);
+    int64_t *local_delta = (int64_t *)((char *)__sdr_rc_tls + 24);
+    assert(*local_delta == 0);
+
+    /* Free 15 x 4096B = -61440 (inside (-65536, 65536), must stay buffered locally) */
+    for (int i = 0; i < 15; i++) rc_drop(objs[i]);
+    assert(*local_delta == -61440);
+
+    /* 16th free hits exact -65536 -> must flush to global and reset local_delta to 0 */
+    rc_drop(objs[15]);
+    assert(*local_delta == 0);
+    assert(rc_live_bytes() == 65536);
+
+    /* Remaining 16 frees: 15 stay at -61440, 16th flushes cleanly to 0 */
+    for (int i = 16; i < 31; i++) rc_drop(objs[i]);
+    assert(*local_delta == -61440);
+    rc_drop(objs[31]);
+    assert(*local_delta == 0);
+    assert(rc_live_bytes() == 0);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_local_free_65536_boundary]\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--dyn-first") == 0) {
+        test_desc_dynamic_id16_then_static();
+        printf("RC_W1_DYN_FIRST_OK\n");
+        return 0;
+    }
+    test_desc_static_then_dynamic();
+    test_inline_recursion_depth_bounds();
+    test_local_free_65536_boundary();
     test_all_classes_and_large();
     test_immortal_and_saturation();
     test_mt_remote_free_stress();
@@ -730,25 +1005,28 @@ echo "[2/5] Building & running Release (-O2) Wave R1 RC stress suite..."
 "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/rel_stress.o"
 "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/rel_stress.o" "$TMP_DIR/rel_rc_w1.o" "$TMP_DIR/rel_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_rel$EXE_EXT"
 "$TMP_DIR/rc_w1_rel$EXE_EXT"
+"$TMP_DIR/rc_w1_rel$EXE_EXT" --dyn-first
 
 if [ "$IS_WINDOWS" = "0" ]; then
 echo "[3/5] Building & running ASan + UBSan Wave R1 RC stress suite..."
 ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_asan.ll"
+sed 's/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_asan.ll"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_asan.ll" -o "$TMP_DIR/asan_rc_w1.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $ASAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/asan_pal.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $ASAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/asan_stress.o"
 "$CC" $HOST_CC_TARGET -O1 -g $ASAN_FLAGS $HOST_PTHREAD "$TMP_DIR/asan_stress.o" "$TMP_DIR/asan_rc_w1.o" "$TMP_DIR/asan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_asan"
 "$TMP_DIR/rc_w1_asan"
+"$TMP_DIR/rc_w1_asan" --dyn-first
 
 echo "[4/5] Building & running TSan Wave R1 RC stress suite..."
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_tsan.ll"
+sed 's/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_tsan.ll"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_tsan.ll" -o "$TMP_DIR/tsan_rc_w1.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $TSAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/tsan_pal.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $TSAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/tsan_stress.o"
 "$CC" $HOST_CC_TARGET -O1 -g $TSAN_FLAGS $HOST_PTHREAD "$TMP_DIR/tsan_stress.o" "$TMP_DIR/tsan_rc_w1.o" "$TMP_DIR/tsan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_tsan"
 "$TMP_DIR/rc_w1_tsan"
+"$TMP_DIR/rc_w1_tsan" --dyn-first
 else
 echo "[3/5] & [4/5] Skipping Clang ASan/TSan on Windows MSVC runner"
 fi
