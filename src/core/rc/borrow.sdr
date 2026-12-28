@@ -41,7 +41,7 @@ use core.rc.kernel.{
     rcBorrowInitialParamMode, rcBorrowSiteCanMove, rcBorrowBranchConsMask,
     rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode,
     rcSccTailDirtyEnqueue, rcNonRecJoinParamPlan,
-    rcMapRestoreBoolSlot, rcMapRestoreStrSlot
+    rcMapRestoreBoolSlot, rcMapRestoreStrSlot, rcCellSetAffectsExternalSummary
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
@@ -56,6 +56,96 @@ pub data RcBorrowTable {
     rbtClosureEntries: Map String Bool,
     rbtFnWritesRcCell: Map String Bool,
     rbtCyclicFns: Map String Bool,
+    rbtFnDirectLocalCells: Map String (Map String Bool),
+}
+
+// Purely syntactic zero-alias direct-local `Cell` detector shared by `borrow.sdr` and
+// `perceus.sdr`: a binding `c` is included iff it is bound exactly once in `fd` via
+// `cellNew`/`$gs$cellNew`/`$gs$localCellNew`, does not shadow any param/fv/local, is
+// never captured by any closure, and every syntactic use of `c` in `fd.fnBody` is solely
+// as argument 0 of `cellGet`/`$gs$cellGet`/`$rc_borrow_cell_get` or `cellSet`/`$gs$cellSet`.
+pub def collectDirectLocalCells(prog: CoreProgram, fd: FunDef): Map String Bool = {
+    let cellNewUnshadowed = !mapContains(prog.coreFns, "cellNew") && !mapContains(prog.coreExterns, "cellNew");
+    let cellGetUnshadowed = !mapContains(prog.coreFns, "cellGet") && !mapContains(prog.coreExterns, "cellGet");
+    let cellSetUnshadowed = !mapContains(prog.coreFns, "cellSet") && !mapContains(prog.coreExterns, "cellSet");
+    let isCellNewName = (nm: String) ->
+        nm == "$gs$cellNew" || nm == "$gs$localCellNew" || (cellNewUnshadowed && nm == "cellNew");
+    let isCellGetName = (nm: String) ->
+        nm == "$gs$cellGet" || nm == "$rc_borrow_cell_get" || (cellGetUnshadowed && nm == "cellGet");
+    let isCellSetName = (nm: String) ->
+        nm == "$gs$cellSet" || (cellSetUnshadowed && nm == "cellSet");
+
+    let bindCounts: Map String Int = mapNew();
+    let bumpBind = (nm: String) ->
+        mapInsert(bindCounts, nm, (mapGet(bindCounts, nm) ?? 0) + 1);
+    forEach(fd.fnParams, (p: VarDecl) -> bumpBind(p.vname));
+    forEach(fd.fnFvs, (fv: VarDecl) -> bumpBind(fv.vname));
+
+    let cands: Map String Bool = mapNew();
+    let collectBinds = (tm: TaggedTerm) -> {
+        let rec = (t: TaggedTerm) -> {
+            match t.tnode {
+                TmLet(vd, val, _) -> {
+                    bumpBind(vd.vname);
+                    match val.tnode {
+                        TmApplyDir(fvd, Cons(_, Nil)) if (isCellNewName(fvd.vname)) ->
+                            mapInsert(cands, vd.vname, true),
+                        _ -> (),
+                    }
+                },
+                TmMakeCls(vd, _, _) -> bumpBind(vd.vname),
+                TmJoin(js, _) -> forEach(js.jsParams, (p: VarDecl) -> bumpBind(p.vname)),
+                TmMatch(_, arms) -> forEach(arms, (a: CoreArm) ->
+                    forEach(patBoundNames(a.caPat, Nil), pv -> bumpBind(pv))
+                ),
+                TmRcReset(tok, _, _, _, _, _) -> bumpBind(tok),
+                _ -> (),
+            };
+            eachChild(t, rec)
+        };
+        rec(tm)
+    };
+    collectBinds(fd.fnBody);
+
+    if (mapLen(cands) == 0) mapNew()
+    else {
+        let bad: Map String Bool = mapNew();
+        mapForEach(cands, (nm, _) ->
+            if ((mapGet(bindCounts, nm) ?? 0) != 1) mapInsert(bad, nm, true)
+        );
+        let checkUses = (tm: TaggedTerm) -> {
+            let rec = (t: TaggedTerm) -> match t.tnode {
+                TmVar(v) -> if (mapContains(cands, v)) mapInsert(bad, v, true),
+                TmMakeCls(_, cls, cont) -> {
+                    forEach(cls.clsFvs, fv -> if (mapContains(cands, fv)) mapInsert(bad, fv, true));
+                    rec(cont)
+                },
+                TmApplyDir(vd, args) if (isCellGetName(vd.vname)) -> match args {
+                    Cons(a0, Nil) -> match a0.tnode {
+                        TmVar(_) -> (),
+                        _ -> rec(a0),
+                    },
+                    _ -> forEach(args, rec),
+                },
+                TmApplyDir(vd, args) if (isCellSetName(vd.vname)) -> match args {
+                    Cons(a0, Cons(a1, Nil)) -> {
+                        match a0.tnode {
+                            TmVar(_) -> (),
+                            _ -> rec(a0),
+                        };
+                        rec(a1)
+                    },
+                    _ -> forEach(args, rec),
+                },
+                _ -> eachChild(t, rec),
+            };
+            rec(tm)
+        };
+        checkUses(fd.fnBody);
+        let out: Map String Bool = mapNew();
+        mapForEach(cands, (nm, _) -> if (!mapContains(bad, nm)) mapInsert(out, nm, true));
+        out
+    }
 }
 
 // Canonical ownership demand for compiler builtins and runtime intrinsics.
@@ -1997,8 +2087,9 @@ pub def inferRcBorrowsIncrementalWithExports(
             }
         )
     };
+    let fnDirectLocalCells: Map String (Map String Bool) = mapWithCapacity(nFns + 16);
     if (nFns > 0) {
-        let termDirectlyWritesRcCell = (tm: TaggedTerm) -> {
+        let termDirectlyWritesRcCell = (tm: TaggedTerm, directLocalCells: Map String Bool) -> {
             let hit = cell false;
             let recW = (t: TaggedTerm) -> if (!@hit) {
                 match t.tnode {
@@ -2007,8 +2098,14 @@ pub def inferRcBorrowsIncrementalWithExports(
                         let cn = vd.vname;
                         if (cn == "cellSet" || cn == "$gs$cellSet") {
                             match args {
-                                Cons(_, Cons(valArg, _)) ->
-                                    if (rcTypeMode(ctx, schemeBody(valArg.tscm)) != RcNone) hit <- true,
+                                Cons(cellArg, Cons(valArg, _)) -> {
+                                    let valIsRc = rcTypeMode(ctx, schemeBody(valArg.tscm)) != RcNone;
+                                    let targetIsDirectLocal = match cellArg.tnode {
+                                        TmVar(cv) -> mapContains(directLocalCells, cv),
+                                        _ -> false,
+                                    };
+                                    if (rcCellSetAffectsExternalSummary(valIsRc, targetIsDirectLocal)) hit <- true
+                                },
                                 _ -> hit <- true,
                             }
                         } else if (mapContains(prog.coreExterns, cn) || strStartsWith(cn, "__conc") || strStartsWith(cn, "__eff")) {
@@ -2031,9 +2128,11 @@ pub def inferRcBorrowsIncrementalWithExports(
         while (@wi < nFns) {
             let cur = @wi;
             let fnm = arrayGet(idToFn, cur);
-            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
-                if (termDirectlyWritesRcCell(fd.fnBody)) arraySet(directWrites, cur, true)
-            );
+            forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
+                let dlc = collectDirectLocalCells(prog, fd);
+                if (mapLen(dlc) > 0) mapInsert(fnDirectLocalCells, fnm, dlc);
+                if (termDirectlyWritesRcCell(fd.fnBody, dlc)) arraySet(directWrites, cur, true)
+            });
             wi <- cur + 1
         };
         let _ = foldScc(adj, (), (_, members: List Int, _size: Int) -> {
@@ -2059,6 +2158,7 @@ pub def inferRcBorrowsIncrementalWithExports(
         rbtClosureEntries: closureEntries,
         rbtFnWritesRcCell: fnWritesRcCell,
         rbtCyclicFns: cyclicFns,
+        rbtFnDirectLocalCells: fnDirectLocalCells,
     }
 }
 

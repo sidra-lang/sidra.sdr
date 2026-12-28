@@ -51,10 +51,12 @@ use core.rc.kernel.{
     rcLetCanBorrowAlias, rcBorrowedCellGetAllowed,
     rcUnboxedWrapperIsConfined, rcLocalBindingStorageClass, rcCanTransferUnboxedMatch, rcCanLowerIdempotentDiscardLoop,
     BranchVarDisposition, BvdFactoredPostDrop, rcBranchDropPlan,
-    RcStaticStorage, RssDynamicHeap, RssStaticStringLit, RssNullaryCtor, RssZeroCapClosure, RssImmortalGlobal, RssDynamicFieldProj,
+    RcStaticStorage, RssDynamicHeap, RssStaticStringLit, RssNullaryCtor, RssZeroCapClosure, RssStackClosure, RssImmortalGlobal, RssDynamicFieldProj,
     rcStorageElidesRc, rcStorageVarUseAction,
     rcParamSlotOrigin, rcNonRecJoinParamPlan, rcJoinRecParamModeStep, rcJoinRecOuterVarStaysPinned,
-    BorrowCellWinStep, BcwsStopOk, BcwsFailWrite, BcwsAdvanceTrack, BcwsAdvanceSkip, rcBorrowCellWindowStep
+    BorrowCellWinStep, BcwsStopOk, BcwsFailWrite, BcwsAdvanceTrack, BcwsAdvanceSkip, rcBorrowCellWindowStep,
+    CellWriteOpKind, CwoNone, CwoDirectCellSet, CwoDirectCall, CwoIndirectOrExtern, CwoJoinJump,
+    rcCellBorrowInvalidatedByOp
 }
 use core.escape.inline_cell.{InlineCellAdtSpec}
 use core.rc.classify.{
@@ -103,11 +105,14 @@ data PerceusCtx {
     pcSkipRcClsFvs: Map String Bool,
     pcNoHeaderVars: Map String Bool,
     pcImmortalVars: Map String RcStaticStorage,
+    pcDirectLocalCells: Map String Bool,
 }
 
 def classifyStaticStorage(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm): RcStaticStorage = match tm.tnode {
     TmLit(LitStr(_)) -> RssStaticStringLit,
     TmMakeData(_, _, Nil, _, _) -> RssNullaryCtor,
+    TmMakeData(_, _, Cons(onlyArg, Nil), _, _) if (isUnboxedWrapperType(pc.pcCls, schemeBody(tm.tscm))) ->
+        classifyStaticStorage(pc, env, onlyArg),
     TmGlobalVar(_) -> RssImmortalGlobal,
     TmVar(vn) ->
         if (!mapContains(env, vn)) RssDynamicHeap
@@ -2270,24 +2275,40 @@ def matchSimpleCellGetVar(tm: TaggedTerm): Option (VarDecl, String) = match tm.t
     _ -> None,
 }
 
+// Returns `Some((cvd, keepAliveRootVar, directCellVar, origArg0))` where `directCellVar` is
+// non-empty iff `origArg0` is a direct `TmVar(cn)` cell variable (eligible for zero-alias
+// direct-local cell isolation via `pc.pcDirectLocalCells`).
 def matchBorrowableCellGet(
     pc: PerceusCtx,
     env: Map String VarRcInfo,
     tm: TaggedTerm
-): Option (VarDecl, String, TaggedTerm) = match tm.tnode {
+): Option (VarDecl, String, String, TaggedTerm) = match tm.tnode {
     TmApplyDir(cvd, Cons(a0, Nil)) if (cvd.vname == "cellGet" || cvd.vname == "$gs$cellGet") ->
         match a0.tnode {
-            TmVar(cn) if (mapContains(env, cn)) -> Some((cvd, cn, a0)),
+            TmVar(cn) if (mapContains(env, cn)) -> Some((cvd, cn, cn, a0)),
             _ -> match tryMatchDirectInlineCellTarget(pc, a0) {
                 Some((scrut, _)) -> match scrut.tnode {
-                    TmVar(hostNm) if (mapContains(env, hostNm)) -> Some((cvd, hostNm, a0)),
+                    TmVar(hostNm) if (mapContains(env, hostNm)) -> Some((cvd, hostNm, "", a0)),
                     _ -> None,
                 },
-                None -> None,
+                None -> match matchPureFieldProjRoot(a0) {
+                    Some(rootNm) if (mapContains(env, rootNm)) -> Some((cvd, rootNm, "", a0)),
+                    _ -> None,
+                },
             },
         },
     _ -> None,
 }
+
+def isDirectLocalCellVar(pc: PerceusCtx, directCellVar: String): Bool =
+    directCellVar != "" && mapContains(pc.pcDirectLocalCells, directCellVar)
+
+def calleeCellWriteOpKind(pc: PerceusCtx, callee: String): CellWriteOpKind =
+    if (callee == "cellSet" || callee == "$gs$cellSet") CwoDirectCellSet
+    else if (mapContains(pc.pcCls.rccProg.coreExterns, callee)
+        || strStartsWith(callee, "__conc")
+        || strStartsWith(callee, "__eff")) CwoIndirectOrExtern
+    else CwoDirectCall
 
 def calleeCanWriteRcCell(pc: PerceusCtx, callee: String): Bool =
     callee == "cellSet"
@@ -2297,25 +2318,42 @@ def calleeCanWriteRcCell(pc: PerceusCtx, callee: String): Bool =
     || strStartsWith(callee, "__conc")
     || strStartsWith(callee, "__eff")
 
-def termCanWriteRcCell(pc: PerceusCtx, tm: TaggedTerm): Bool = {
+def termCanWriteRcCellForTarget(
+    pc: PerceusCtx,
+    tm: TaggedTerm,
+    targetCellVar: String,
+    targetIsDirectLocal: Bool
+): Bool = {
     let hit = cell false;
     let rec = (t: TaggedTerm) -> if (!@hit) {
         match t.tnode {
-            TmApplyCls(_, _) -> hit <- true,
-            TmJump(_, _) -> hit <- true,
+            TmApplyCls(_, _) ->
+                if (rcCellBorrowInvalidatedByOp(CwoIndirectOrExtern, targetIsDirectLocal, false, false, true)) hit <- true,
+            TmJump(_, _) ->
+                if (rcCellBorrowInvalidatedByOp(CwoJoinJump, targetIsDirectLocal, false, false, true)) hit <- true,
             TmApplyDir(vd, args) -> {
                 let cn = vd.vname;
                 if (cn == "cellSet" || cn == "$gs$cellSet") {
                     match args {
-                        Cons(_, Cons(valArg, _)) ->
-                            if (rcTypeMode(pc.pcCls, schemeBody(valArg.tscm)) != RcNone) hit <- true,
-                        _ -> hit <- true,
+                        Cons(cellArg, Cons(valArg, _)) -> {
+                            let valIsRc = rcTypeMode(pc.pcCls, schemeBody(valArg.tscm)) != RcNone;
+                            let (opSame, opTargetLocal) = match cellArg.tnode {
+                                TmVar(cv) -> (targetCellVar != "" && cv == targetCellVar, mapContains(pc.pcDirectLocalCells, cv)),
+                                _ -> (false, false),
+                            };
+                            if (rcCellBorrowInvalidatedByOp(CwoDirectCellSet, targetIsDirectLocal, opSame, opTargetLocal, valIsRc)) {
+                                hit <- true
+                            }
+                        },
+                        _ ->
+                            if (rcCellBorrowInvalidatedByOp(CwoDirectCellSet, targetIsDirectLocal, true, false, true)) hit <- true,
                     }
-                } else if (mapContains(pc.pcBorrows.rbtFnWritesRcCell, cn)
-                    || mapContains(pc.pcCls.rccProg.coreExterns, cn)
-                    || strStartsWith(cn, "__conc")
-                    || strStartsWith(cn, "__eff")) {
-                    hit <- true
+                } else {
+                    let opKind = calleeCellWriteOpKind(pc, cn);
+                    let writesRc = mapContains(pc.pcBorrows.rbtFnWritesRcCell, cn);
+                    if (rcCellBorrowInvalidatedByOp(opKind, targetIsDirectLocal, false, false, writesRc)) {
+                        hit <- true
+                    }
                 }
             },
             _ -> (),
@@ -2325,6 +2363,9 @@ def termCanWriteRcCell(pc: PerceusCtx, tm: TaggedTerm): Bool = {
     rec(tm);
     @hit
 }
+
+def termCanWriteRcCell(pc: PerceusCtx, tm: TaggedTerm): Bool =
+    termCanWriteRcCellForTarget(pc, tm, "", false)
 
 // `matchBorrowedArrayGetExpr` is shared from `core.rc.borrow`.
 
@@ -2392,7 +2433,8 @@ def evalCallArgsEx(
     let borrowCellGetArr: MutArray Bool = arrayNew(szA, false);
     let borrowProjArr: MutArray Bool = arrayNew(szA, false);
     let argsArr0: MutArray TaggedTerm = arrayNew(szA, TaggedTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) });
-    if ((allowBorrowedArrayGet || allowBorrowedCellGet) && n > 0) {
+    let hasDirectLocalCells = mapLen(pc.pcDirectLocalCells) > 0;
+    if ((allowBorrowedArrayGet || allowBorrowedCellGet || hasDirectLocalCells) && n > 0) {
         let curFill = cell args;
         let fi = cell 0;
         while (match @curFill { Nil -> false, _ -> true }) {
@@ -2486,15 +2528,31 @@ def evalCallArgsEx(
                                     _ -> (),
                                 }
                             };
-                            if (!@matchedFast && allowBorrowedCellGet && arrayGet(suffixNoCellWriteArr, k)) {
+                            if (!@matchedFast) {
                                 match matchBorrowableCellGet(pc, env, a) {
-                                    Some((_, cNm, _)) -> {
-                                        let aRcMode = if (isConfinedAliasExpr(pc, env, a)) RcNone else rcTypeMode(pc.pcCls, schemeBody(a.tscm));
-                                        if (rcBorrowedCellGetAllowed(false, aRcMode != RcNone, true, true)) {
-                                            arraySet(borrowCellGetArr, k, true);
-                                            mapInsert(borrowedVars, cNm, true);
-                                            forEach(rootBorrowedParent(env, cNm), p -> mapInsert(borrowedVars, p, true));
-                                            matchedFast <- true
+                                    Some((_, cNm, directCellVar, _)) -> {
+                                        let targetLocal = isDirectLocalCellVar(pc, directCellVar);
+                                        let canBorrowHere =
+                                            if (allowBorrowedCellGet && arrayGet(suffixNoCellWriteArr, k)) true
+                                            else if (targetLocal && !rcCellBorrowInvalidatedByOp(CwoDirectCall, true, false, false, true)) {
+                                                let okSuf = cell true;
+                                                let sj = cell (k + 1);
+                                                while (@sj < n && @okSuf) {
+                                                    if (termCanWriteRcCellForTarget(pc, arrayGet(argsArr0, @sj), directCellVar, true)) {
+                                                        okSuf <- false
+                                                    };
+                                                    sj <- @sj + 1
+                                                };
+                                                @okSuf
+                                            } else false;
+                                        if (canBorrowHere) {
+                                            let aRcMode = if (isConfinedAliasExpr(pc, env, a)) RcNone else rcTypeMode(pc.pcCls, schemeBody(a.tscm));
+                                            if (rcBorrowedCellGetAllowed(false, aRcMode != RcNone, true, true)) {
+                                                arraySet(borrowCellGetArr, k, true);
+                                                mapInsert(borrowedVars, cNm, true);
+                                                forEach(rootBorrowedParent(env, cNm), p -> mapInsert(borrowedVars, p, true));
+                                                matchedFast <- true
+                                            }
                                         }
                                     },
                                     None -> (),
@@ -2673,7 +2731,7 @@ def evalCallArgsEx(
                         }
                     } else if (arrayGet(borrowCellGetArr, k)) {
                         match matchBorrowableCellGet(pc, env, a) {
-                            Some((cvd, _, origArg0)) -> {
+                            Some((cvd, _, _, origArg0)) -> {
                                 let bvd = VarDecl { vname: "$rc_borrow_cell_get", vscm: cvd.vscm };
                                 let bcall = TaggedTerm {
                                     tspan: a.tspan,
@@ -3171,11 +3229,9 @@ def perceusTerm(
                             let fvStorage = varStaticStorage(pc, env, fv, vri);
                             let isImmFv = rcStorageElidesRc(fvStorage);
                             let hasTransDeps = match vri.vriStackClsFvs { Cons(_, _) -> true, Nil -> false };
-                            if (!isImmFv) {
-                                let (pinFvSelf, propTransDeps) = rcClosureCaptureNeedsBorrowDep(vri.vriMode, rawFvMode, hasTransDeps);
-                                if (pinFvSelf) borrowedDepsRev <- Cons(fv, @borrowedDepsRev);
-                                if (propTransDeps) forEach(vri.vriStackClsFvs, dep -> borrowedDepsRev <- Cons(dep, @borrowedDepsRev))
-                            };
+                            let (pinFvSelf, propTransDeps) = rcClosureCaptureNeedsBorrowDep(vri.vriMode, rawFvMode, hasTransDeps);
+                            if (!isImmFv && pinFvSelf) borrowedDepsRev <- Cons(fv, @borrowedDepsRev);
+                            if (propTransDeps) forEach(vri.vriStackClsFvs, dep -> borrowedDepsRev <- Cons(dep, @borrowedDepsRev));
                             if (!isImmFv && vri.vriMode == RcNone && rawFvMode != RcNone && isNoRcHeaderVar(pc, fv, vri.vriTy)) {
                                 mapInsert(pc.pcSkipRcClsFvs, pc.pcFnName + "\n" + effVd.vname + "\n" + fv, true)
                             } else {
@@ -3211,14 +3267,15 @@ def perceusTerm(
                 None -> (),
             };
 
-            let clsStorage = match effCls.clsFvs {
-                Nil -> RssZeroCapClosure,
-                _ -> RssDynamicHeap,
-            };
-            let isZeroCap = rcStorageElidesRc(clsStorage);
-            let clsMode = if (isStack || isZeroCap) RcNone else rcTypeMode(pc.pcCls, clsTy);
+            let isZeroCap = match effCls.clsFvs { Nil -> true, _ -> false };
+            let clsStorage =
+                if (isZeroCap) RssZeroCapClosure
+                else if (isStack) RssStackClosure
+                else RssDynamicHeap;
+            let isImmCls = rcStorageElidesRc(clsStorage);
+            let clsMode = if (isStack || isImmCls) RcNone else rcTypeMode(pc.pcCls, clsTy);
             let prevImmCls = mapGet(pc.pcImmortalVars, effVd.vname);
-            if (isZeroCap) mapInsert(pc.pcImmortalVars, effVd.vname, clsStorage)
+            if (isImmCls) mapInsert(pc.pcImmortalVars, effVd.vname, clsStorage)
             else { let _ = mapRemove(pc.pcImmortalVars, effVd.vname); () };
             mapInsert(env, effVd.vname, VarRcInfo {
                 vriName: effVd.vname,
@@ -3349,10 +3406,11 @@ def perceusTerm(
                 _ if (scrutMode != RcNone) -> {
                     // Fast path 1: Read-only `match @cell { ... }` / `match @x.inlineCell { ... }` -> `$rc_borrow_cell_get` (0 dup/drop).
                     let borrowCellOpt = match matchBorrowableCellGet(pc, env, scrut) {
-                        Some((cvd, cNm, origArg0)) -> {
+                        Some((cvd, cNm, directCellVar, origArg0)) -> {
+                            let targetLocal = isDirectLocalCellVar(pc, directCellVar);
                             let noCellWrite = !any(arms, (a: CoreArm) ->
-                                (match a.caGuard { Some(g) -> termCanWriteRcCell(pc, g), None -> false })
-                                || termCanWriteRcCell(pc, a.caBody)
+                                (match a.caGuard { Some(g) -> termCanWriteRcCellForTarget(pc, g, directCellVar, targetLocal), None -> false })
+                                || termCanWriteRcCellForTarget(pc, a.caBody, directCellVar, targetLocal)
                             );
                             if ((wantOwned || resMode == RcNone) && rcBorrowedCellGetAllowed(false, scrutMode != RcNone, true, noCellWrite)) Some((cvd, cNm, origArg0))
                             else None
@@ -4174,10 +4232,11 @@ def perceusLetSingle(
             let resNeedsRc = rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) != RcNone;
             let borrowCellLetOpt: Option (VarDecl, String, String, TaggedTerm) =
                 if (!isInlineAdtHost && !isImmBind && (wantOwned || !resNeedsRc)) match matchBorrowableCellGet(pc, env, val) {
-                    Some((cvd, cNm, origArg0)) -> {
+                    Some((cvd, cNm, directCellVar, origArg0)) -> {
                         let cOwner = match rootBorrowedParent(env, cNm) { Some(p) -> p, None -> cNm };
                         let cellAlive = nm != cNm && nm != cOwner;
-                        let noCellWrite = !termCanWriteRcCell(pc, effBody);
+                        let targetLocal = isDirectLocalCellVar(pc, directCellVar);
+                        let noCellWrite = !termCanWriteRcCellForTarget(pc, effBody, directCellVar, targetLocal);
                         if (rcBorrowedCellGetAllowed(false, bindMode != RcNone, cellAlive, noCellWrite)) {
                             Some((cvd, cNm, cOwner, origArg0))
                         } else None
@@ -4302,7 +4361,7 @@ def perceusLetSingle(
                 && (match borrowCellLetOpt { Some(_) -> false, None -> true })
                 && (match borrowImmArrLetOpt { Some(_) -> false, None -> true })
                 && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-            let inheritedStackFvs = if (isImmBind) Nil else collectStackClsFvsFromTerm(pc, env, val);
+            let inheritedStackFvs = collectStackClsFvsFromTerm(pc, env, val);
             let prevImm = mapGet(pc.pcImmortalVars, nm);
             if (isImmBind) mapInsert(pc.pcImmortalVars, nm, classifyStaticStorage(pc, env, val))
             else { let _ = mapRemove(pc.pcImmortalVars, nm); () };
@@ -4478,15 +4537,16 @@ def perceusLetChain(
                 let chainResNeedsRc = rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) != RcNone;
                 let borrowCellLetOpt: Option (VarDecl, String, String, TaggedTerm) =
                     if (!isImmBind && (wantOwned || !chainResNeedsRc)) match matchBorrowableCellGet(pc, env, v) {
-                        Some((cvd, cNm, origArg0)) -> {
+                        Some((cvd, cNm, directCellVar, origArg0)) -> {
                             let cOwner = match rootBorrowedParent(env, cNm) { Some(p) -> p, None -> cNm };
                             let cellAlive = nm != cNm && nm != cOwner;
+                            let targetLocal = isDirectLocalCellVar(pc, directCellVar);
                             let noCellWrite =
-                                if (!arrayGet(suffixWritesCellArr, i)) true
+                                if (!targetLocal && !arrayGet(suffixWritesCellArr, i)) true
                                 else {
                                     // Track `nm` and any RC-typed binding derived while `nm` (or a
                                     // derived RC binding) is live; reject if any RC-cell write
-                                    // executes while any tracked name remains live.
+                                    // affecting `directCellVar` executes while any tracked name remains live.
                                     let derived: Map String Bool = mapNew();
                                     mapInsert(derived, nm, true);
                                     let anyLiveIn = (m: Map String Bool) -> {
@@ -4498,10 +4558,13 @@ def perceusLetChain(
                                     let j = cell (i + 1);
                                     while (@j < k && @okWin) {
                                         let curJ = @j;
-                                        let (jVd, _) = arrayGet(itemsArr, curJ);
+                                        let (jVd, jVal) = arrayGet(itemsArr, curJ);
+                                        let jWrites =
+                                            if (targetLocal) termCanWriteRcCellForTarget(pc, jVal, directCellVar, true)
+                                            else arrayGet(itemWritesCellArr, curJ);
                                         let step = rcBorrowCellWindowStep(
                                             anyLiveIn(arrayGet(liveAtBodyArr, curJ - 1)),
-                                            arrayGet(itemWritesCellArr, curJ),
+                                            jWrites,
                                             rcTypeMode(pc.pcCls, schemeBody(jVd.vscm)) != RcNone
                                         );
                                         match step {
@@ -4512,7 +4575,10 @@ def perceusLetChain(
                                         }
                                     };
                                     if (@okWin) {
-                                        match rcBorrowCellWindowStep(anyLiveIn(tailLive), tailWritesCell, false) {
+                                        let tWrites =
+                                            if (targetLocal) termCanWriteRcCellForTarget(pc, finalTail, directCellVar, true)
+                                            else tailWritesCell;
+                                        match rcBorrowCellWindowStep(anyLiveIn(tailLive), tWrites, false) {
                                             BcwsFailWrite -> okWin <- false,
                                             _ -> (),
                                         }
@@ -4633,7 +4699,7 @@ def perceusLetChain(
                     && (match borrowCellLetOpt { Some(_) -> false, None -> true })
                     && (match borrowImmArrLetOpt { Some(_) -> false, None -> true })
                     && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                let inheritedStackFvs = if (isImmBind) Nil else collectStackClsFvsFromTerm(pc, env, v);
+                let inheritedStackFvs = collectStackClsFvsFromTerm(pc, env, v);
                 if (isImmBind) mapInsert(pc.pcImmortalVars, nm, classifyStaticStorage(pc, env, v));
                 mapInsert(env, nm, VarRcInfo {
                     vriName: nm,
@@ -5478,6 +5544,7 @@ pub def perceusTransformFn(
         pcSkipRcClsFvs: skipRcClsFvs,
         pcNoHeaderVars: mapNew(),
         pcImmortalVars: mapNew(),
+        pcDirectLocalCells: mapGet(btable.rbtFnDirectLocalCells, fd.fnName) ?? mapNew(),
     };
     let env: Map String VarRcInfo = mapWithCapacity(32);
     let pModes = mapGet(btable.rbtFnParamModes, fd.fnName) ?? Nil;
@@ -5594,6 +5661,7 @@ pub def perceusTransformGlobal(
         pcSkipRcClsFvs: skipRcClsFvs,
         pcNoHeaderVars: mapNew(),
         pcImmortalVars: mapNew(),
+        pcDirectLocalCells: mapNew(),
     };
     let wantOwn = rcTypeMode(ctx, g.gvTy) != RcNone;
     let init2 = perceusTerm(pc, g.gvInit, wantOwn, mapNew(), mapNew(), mapNew(), mapNew());

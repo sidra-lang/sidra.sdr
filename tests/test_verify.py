@@ -2728,6 +2728,54 @@ def _submit_d1_rc_w1_w3(
                 "    let prevVal = match prevOpt { Some(v) -> v, None -> \"\" };\n    if (hadPrev) {\n        mapInsert(m, k, prevVal)\n    } else {\n        mapInsert(m, k, \"\")\n    }",
                 "rcMapRestoreStrSlot",
             ),
+            (
+                "p5_rss_stack_cls_not_elided",
+                "    RssStackClosure -> true,",
+                "    RssStackClosure -> false,",
+                "rcStorageElidesRc",
+            ),
+            (
+                "p5_cls_apply_ignores_unclosed_world",
+                "= if (!closedWorld || arityPoisoned || !sigFound || !argInBounds) (3, true)",
+                "= if (arityPoisoned || !sigFound || !argInBounds) (3, true)",
+                "rcClsApplyArgEscapeRank",
+            ),
+            (
+                "p5_cls_apply_ignores_missing_sig",
+                "= if (!closedWorld || arityPoisoned || !sigFound || !argInBounds) (3, true)",
+                "= if (!closedWorld || arityPoisoned || !argInBounds) (3, true)",
+                "rcClsApplyArgEscapeRank",
+            ),
+            (
+                "p5_cls_apply_returned_ignores_ret_flag",
+                "  else if (summaryRank == 1) (1, retMayEscape)",
+                "  else if (summaryRank == 1) (1, false)",
+                "rcClsApplyArgEscapeRank",
+            ),
+            (
+                "p5_cell_ext_summary_drops_local_guard",
+                "= valIsRc && !targetIsDirectLocalCell",
+                "= valIsRc",
+                "rcCellSetAffectsExternalSummary",
+            ),
+            (
+                "p5_cell_borrow_inv_skips_same_cell",
+                "        else if (opWritesSameCell) true",
+                "        else if (opWritesSameCell) false",
+                "rcCellBorrowInvalidatedByOp",
+            ),
+            (
+                "p5_cell_borrow_inv_skips_join_jump",
+                "    CwoJoinJump -> true,",
+                "    CwoJoinJump -> false,",
+                "rcCellBorrowInvalidatedByOp",
+            ),
+            (
+                "p5_cell_borrow_inv_skips_nonlocal_alias",
+                "        else !targetIsDirectLocalCell && !opTargetIsDirectLocalCell,",
+                "        else false,",
+                "rcCellBorrowInvalidatedByOp",
+            ),
         ]
 
         def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
