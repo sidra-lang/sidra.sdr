@@ -298,7 +298,7 @@ cfg_pos = licm_ir.find("pureConfigDecode")
 assert cfg_pos >= 0 and (while_pos < 0 or cfg_pos < while_pos), "pureConfigDecode must appear before loop header"
 
 cse_ir = fn_body("cseCrossSafepoint")
-for callee in ["strHash", "strStartsWith", "strContains", "pureRecursiveLookup"]:
+for callee in ["strHashLoop", "strRangeEq", "strContainsAt", "pureRecursiveLookup"]:
     calls = re.findall(r'call\b[^\n]*@"?[^"\s]*' + re.escape(callee) + r'"?\(', cse_ir)
     assert len(calls) == 1, f"Expected exactly 1 call to {callee} in cseCrossSafepoint after CSE, got {len(calls)}"
 

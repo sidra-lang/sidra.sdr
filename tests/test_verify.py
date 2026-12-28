@@ -6968,8 +6968,33 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
     nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
                "--fn", "listNth", "--fn", "dropPrefix"])
     assert nth.returncode == 0, (nth.stdout, nth.stderr)
-    kinds = {o["kind"] for o in json.loads(nth.stdout)["obligations"] if o["status"] == "proved"}
-    assert {"invariant_init", "invariant_preserve", "decreases", "requires", "ensures"} <= kinds, nth.stdout
+    data = json.loads(nth.stdout)
+    kinds = {o["kind"] for o in data["obligations"] if o["status"] == "proved"}
+    assert {"decreases", "requires", "ensures"} <= kinds, nth.stdout
+    assert data["failed"] == 0 and data["unknown"] == 0, nth.stdout
+    # Also verify a while-loop fixture retains `invariant_init` and `invariant_preserve`.
+    with tempfile.TemporaryDirectory(prefix="sidra_while_inv_") as td:
+        wf = Path(td) / "while_inv.sdr"
+        wf.write_text(
+            "pub verified def countDown(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    ensures r -> r == 0\n"
+            "= {\n"
+            "    let i = cell n;\n"
+            "    while (@i > 0)\n"
+            "        invariant 0 <= @i && @i <= n\n"
+            "        decreases @i\n"
+            "    {\n"
+            "        i <- @i - 1\n"
+            "    };\n"
+            "    @i\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        wr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(wf)])
+        assert wr.returncode == 0, (wr.stdout, wr.stderr)
+        wkinds = {o["kind"] for o in json.loads(wr.stdout)["obligations"] if o["status"] == "proved"}
+        assert {"invariant_init", "invariant_preserve", "decreases", "ensures"} <= wkinds, wr.stdout
 
 
 def main() -> int:
