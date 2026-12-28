@@ -93,6 +93,11 @@ pub data PageOwnerState {
     PgAbandoned,
 } : Eq
 
+pub data RcAllocSource {
+    RasFreshOsPages,
+    RasReusedMemory,
+} : Eq
+
 // ============================================================================
 // 3. 8-Byte `RcHeader` Bit-Field Packing & Unpacking (Bijection & Non-Overlap)
 // ============================================================================
@@ -473,6 +478,68 @@ pub verified def rcLargeCacheBucket(mapSize: Int): Int
     requires mapSize >= 16384 && mapSize <= 1048576 && (mapSize & 16383) == 0
     ensures r -> r >= 0 && r < 64 && ((r + 1) << 14) == mapSize
 = (mapSize >>> 14) - 1
+
+// Zero-initialization memset decision kernel (single source of truth for `rc_alloc_zeroed`
+// and `rcAllocLargeImpl`):
+//   - Fresh anonymous OS pages (`mmap(MAP_ANON)` / `VirtualAlloc(MEM_COMMIT)`) are
+//     guaranteed zero by the kernel, so redundant user-space zeroing is skipped.
+//   - Reused memory (slab slots, recycled segment pages, and `large_cache_buckets`)
+//     may hold prior payload bytes and MUST be zeroed whenever `zeroInit == true`.
+//   - Non-zero-initialized allocations (`zeroInit == false`) never invoke memset.
+pub verified def rcAllocNeedsZeroMemset(source: RcAllocSource, zeroInit: Bool): Bool
+    ensures r ->
+        (!zeroInit ==> !r)
+        && (source == RasFreshOsPages ==> !r)
+        && ((source == RasReusedMemory && zeroInit) ==> r)
+= zeroInit && source == RasReusedMemory
+
+// Page-list transition action emitted by `rcFreeSmallLocalStep` for local small frees.
+pub data RcLocalPageAction {
+    RlpaNone,
+    RlpaReturnIfEmpty,
+    RlpaMoveFullToPartial,
+} : Eq
+
+// Local small-slab free transition kernel (single source of truth for `rcFreeSmallWithTls`
+// and `rcFreeSmallLocalSlow`):
+// Returns `(nextLocalBytes, globalFlushDelta, pageAction)` directly so the runtime host
+// consumes the proven transition without duplicating `±65536` or page-state conditions:
+//   1. Byte accounting conservation: `nextLocalBytes + globalFlushDelta == localBytes - slotSize`.
+//   2. Strict flush window: `-65535 <= nextLocalBytes <= 65535`; exact `±65536` flushes to global.
+//   3. Page transition priority: `rem == 0` -> `RlpaReturnIfEmpty`;
+//      `rem > 0 && pageFlags == 8` -> `RlpaMoveFullToPartial`; otherwise `RlpaNone`.
+pub verified def rcFreeSmallLocalStep(
+    localBytes: Int,
+    slotSize: Int,
+    rem: Int,
+    pageFlags: Int
+): (Int, Int, RcLocalPageAction)
+    requires localBytes >= -4611686018427387904 && localBytes <= 4611686018427387904
+    requires slotSize >= 16 && slotSize <= 4096
+    requires rem >= 0 && pageFlags >= 0 && pageFlags <= 255
+    ensures res -> match res {
+        (nextLocal, globalDelta, pageAct) ->
+            nextLocal + globalDelta == localBytes - slotSize
+            && nextLocal >= -65535 && nextLocal <= 65535
+            && ((localBytes - slotSize <= -65536 || localBytes - slotSize >= 65536) ==>
+                (nextLocal == 0 && globalDelta == localBytes - slotSize))
+            && ((localBytes - slotSize > -65536 && localBytes - slotSize < 65536) ==>
+                (nextLocal == localBytes - slotSize && globalDelta == 0))
+            && (rem == 0 ==> pageAct == RlpaReturnIfEmpty)
+            && ((rem > 0 && pageFlags == 8) ==> pageAct == RlpaMoveFullToPartial)
+            && ((rem > 0 && pageFlags != 8) ==> pageAct == RlpaNone)
+    }
+= {
+    let raw = localBytes - slotSize;
+    let (nextLocal, globalDelta) =
+        if (raw <= -65536 || raw >= 65536) (0, raw)
+        else (raw, 0);
+    let pageAct =
+        if (rem == 0) RlpaReturnIfEmpty
+        else if (pageFlags == 8) RlpaMoveFullToPartial
+        else RlpaNone;
+    (nextLocal, globalDelta, pageAct)
+}
 
 // ============================================================================
 // 8. Lock-Free 2-Level Generation-Tagged `RcHandle` Directory & Slot Kernels

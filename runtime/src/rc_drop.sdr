@@ -7,8 +7,10 @@
 //     idle overflow chunks cached per thread).
 //   - Leaf `RC_DESC_NOSCAN` fast-path bypass (`rcDropCanBypassQueue`): skips queue and
 //     calls `rc_free_raw` directly (~6 instructions).
-//   - Re-entrancy guard (`rcDropShouldEnqueueOnly`): nested child drops while draining
-//     push onto `drop_q` without recursing, keeping C-stack depth strictly O(1) (`<= 1`)
+//   - Root-drain re-entrancy guard (`rcDropShouldEnqueueOnly`) paired with bounded inline
+//     child recursion (`rcDropStepInlineRecurse`, depth `<= rcDropInlineMaxDepth() = 16`):
+//     re-entrant top-level drops enqueue onto `drop_q` while direct child chains descend
+//     inline up to 16 frames and spill deeper tails to `drop_q`, keeping C-stack O(1)
 //     even on 1,000,000+ node deep linked lists and trees.
 //   - Credit-proportional alloc-slow stepping (`rcDropAllocDrainSteps`) + configurable
 //     real-time step budget (`sys.rc.setDropStepBudget`) + deterministic full drain on
@@ -52,8 +54,8 @@ def rcDropConfigInitOnce(): Void = {
     __rtAtomicStore(gRcDropConfigInited(), 1i32, rcOrdRelease())
 }
 
-def rcDropEnsureConfig(): Void =
-    if (__rtAtomicLoad(gRcDropConfigInited(), rcOrdAcquire()) == 0i32) {
+pub def rcDropEnsureConfig(): Void =
+    if (__rtExpect(__rtAtomicLoad(gRcDropConfigInited(), rcOrdAcquire()) == 0i32, false)) {
         c_static_once(1i32, __rtFnPtr(rcDropConfigInitOnce))
     }
 
@@ -351,70 +353,51 @@ def rcDropMtSlowInternal(payload: Ptr): Void =
 pub extern "rc_drop_mt_slow" def rt_rc_drop_mt_slow(payload: Ptr): Void =
     rcDropMtSlowInternal(payload)
 
-pub def rcDropChildInternal(t: Cell RcThreadState, childOpt: Option Ptr): Void =
-    match childOpt {
-        Some(child) if (rcIsValidHeapPtr(child)) -> {
-            let rc = rcLoadCountRelaxed(child);
-            if (rc == 1) {
-                rcStoreCountRelaxed(child, 0);
-                let meta = rcLoadMetaRelaxed(child);
-                let cls = rcMetaUnpackSizeClassK(meta);
-                if (cls == rcClassImmortal()) ()
-                else {
-                    let curDepth = i32ToInt(@t.drop_draining);
-                    let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
-                    let forceAll = @t.drop_force_all != 0i32;
-                    if (rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll)) {
-                        if (curDepth > 0) {
-                            t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
-                            t.drop_nodes_done <- @t.drop_nodes_done + 1
+def rcDropFinishSlow(t: Cell RcThreadState, payload: Ptr, metaUse: Int, cls: Int): Void = {
+    let metaAfter = rcLoadMetaRelaxed(payload);
+    let stillBuffered =
+        if (!rcMetaUnpackBufferedK(metaAfter)) false
+        else if (@t.cycle_collecting == 0i32 && @t.purple_len > 0) {
+            let topIdx = @t.purple_len - 1;
+            let loIdx = if (topIdx >= 15) topIdx - 15 else 0;
+            let wantAddr = __rtPtrToInt(payload);
+            match @t.purple_items {
+                Some(arr) -> {
+                    let scan = cell topIdx;
+                    let foundIdx = cell (-1);
+                    while (@scan >= loIdx && @foundIdx < 0) {
+                        let j = @scan;
+                        match @__rtIndex(arr, j) {
+                            Some(pJ) if (__rtPtrToInt(pJ) == wantAddr) -> foundIdx <- j,
+                            _ -> (),
                         };
-                        rcFreeRawWithTls(t, child, cls)
-                    } else if (rcDropCanRecurseInline(curDepth, 4, remB, @t.drop_q_len, forceAll)) {
-                        t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
-                        t.drop_nodes_done <- @t.drop_nodes_done + 1;
-                        t.drop_draining <- intToI32(curDepth + 1);
-                        rcDropDestroyOneWithMeta(t, child, meta, false);
-                        t.drop_draining <- intToI32(curDepth)
-                    } else {
-                        rcDropEnqueue(t, child)
-                    }
-                }
-            } else if (rcIsStFastDec(rc)) {
-                let nextRc = rc - 1;
-                rcStoreCountRelaxed(child, nextRc);
-                let meta = rcLoadMetaRelaxed(child);
-                if (rcCycleEligibleOnDrop(nextRc, rcMetaUnpackMayCycle(meta))) {
-                    let prHook = __rtAtomicLoad(gRcPossibleRootHook(), rcOrdAcquire());
-                    if (prHook != 0) {
-                        callRcPossibleRootHook(__rtIntToPtr(prHook), Some(child))
-                    }
-                }
-            } else if (rcIsMtActive(rc)) {
-                let activeCnt = i32ToInt(__rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()));
-                let activeNonNeg = if (activeCnt > 0) activeCnt else 0;
-                if (!rcMtUseAtomicOp(activeNonNeg)) {
-                    let rcQ = rcLoadCountRelaxed(child);
-                    if (rcIsMtActive(rcQ)) {
-                        let (nextQ, shouldFreeQ, _) = rcStepMtDropQuiescent(rcQ, activeNonNeg);
-                        if (!shouldFreeQ) {
-                            rcStoreCountRelaxed(child, nextQ)
-                        } else {
-                            rcDropMtSlowInternal(child)
-                        }
-                    }
-                } else {
-                    rcDropMtSlowInternal(child)
-                }
-            } else ()
-        },
-        _ -> (),
+                        scan <- j - 1
+                    };
+                    let fi = @foundIdx;
+                    if (fi >= 0) {
+                        if (fi != topIdx) {
+                            __rtIndex(arr, fi) <- @__rtIndex(arr, topIdx)
+                        };
+                        __rtIndex(arr, topIdx) <- None;
+                        t.purple_len <- topIdx;
+                        rcStoreMetaRelaxed(payload, rcMetaSetColorAndBuffered(metaAfter, rcCycColorBlack(), false));
+                        false
+                    } else true
+                },
+                None -> true,
+            }
+        } else true;
+    if (rcMetaUnpackMayCycle(metaUse)) {
+        rcMtCycleUnregister(payload)
+    };
+    if (rcCycleCanFreeSlotOnZero(stillBuffered)) {
+        rcFreeRawWithTls(t, payload, cls)
+    } else {
+        rcStoreMetaRelaxed(payload, rcMetaMakeTombstone(metaAfter))
     }
+}
 
-pub extern "rc_drop_child_tls" def rt_rc_drop_child_tls(childOpt: Option Ptr, tlsPtr: Ptr): Void =
-    rcDropChildInternal(__rtPtrToCell(tlsPtr), childOpt)
-
-def rcDropDestroyOneWithMeta(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearDeferred: Bool): Void = {
+def rcDropDestroyOneSlow(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearDeferred: Bool): Void = {
     let cls = rcMetaUnpackSizeClassK(meta0);
     if (cls == rcClassImmortal()) ()
     else {
@@ -461,53 +444,155 @@ def rcDropDestroyOneWithMeta(t: Cell RcThreadState, payload: Ptr, meta0: Int, cl
             }
         } else ();
 
-        let metaAfter = rcLoadMetaRelaxed(payload);
-        let stillBuffered =
-            if (!rcMetaUnpackBufferedK(metaAfter)) false
-            else if (@t.cycle_collecting == 0i32 && @t.purple_len > 0) {
-                let topIdx = @t.purple_len - 1;
-                let loIdx = if (topIdx >= 15) topIdx - 15 else 0;
-                let wantAddr = __rtPtrToInt(payload);
-                match @t.purple_items {
-                    Some(arr) -> {
-                        let scan = cell topIdx;
-                        let foundIdx = cell (-1);
-                        while (@scan >= loIdx && @foundIdx < 0) {
-                            let j = @scan;
-                            match @__rtIndex(arr, j) {
-                                Some(pJ) if (__rtPtrToInt(pJ) == wantAddr) -> foundIdx <- j,
-                                _ -> (),
-                            };
-                            scan <- j - 1
-                        };
-                        let fi = @foundIdx;
-                        if (fi >= 0) {
-                            if (fi != topIdx) {
-                                __rtIndex(arr, fi) <- @__rtIndex(arr, topIdx)
-                            };
-                            __rtIndex(arr, topIdx) <- None;
-                            t.purple_len <- topIdx;
-                            rcStoreMetaRelaxed(payload, rcMetaSetColorAndBuffered(metaAfter, rcCycColorBlack(), false));
-                            false
-                        } else true
-                    },
-                    None -> true,
-                }
-            } else true;
-        if (rcMetaUnpackMayCycle(metaUse)) {
-            rcMtCycleUnregister(payload)
-        };
-        if (rcCycleCanFreeSlotOnZero(stillBuffered)) {
-            rcFreeRawWithTls(t, payload, cls)
+        if (rcMetaIsFastSmallNode(metaUse)) {
+            rcFreeSmallWithTls(t, payload, cls)
         } else {
-            rcStoreMetaRelaxed(payload, rcMetaMakeTombstone(metaAfter))
+            rcDropFinishSlow(t, payload, metaUse, cls)
         }
+    }
+}
+
+def rcDropDestroyOneWithMeta(t: Cell RcThreadState, payload: Ptr, meta0: Int, clearDeferred: Bool): Void = {
+    let descId = rcMetaUnpackDescIdK(meta0);
+    if (__rtExpect(!clearDeferred && rcMetaIsFastSmallNode(meta0), true)) {
+        let dfnAddr = rcGetDropFnFast(descId);
+        if (__rtExpect(dfnAddr != 0, true)) {
+            callRcDropChildrenFn(__rtIntToPtr(dfnAddr), payload, Some(__rtCellToPtr(t)));
+            rcFreeSmallWithTls(t, payload, rcMetaUnpackSizeClassK(meta0))
+        } else {
+            rcDropDestroyOneSlow(t, payload, meta0, false)
+        }
+    } else {
+        rcDropDestroyOneSlow(t, payload, meta0, clearDeferred)
     }
 }
 
 def rcDropDestroyOne(t: Cell RcThreadState, payload: Ptr, clearDeferred: Bool): Void =
     if (!rcIsValidHeapPtr(payload)) ()
     else rcDropDestroyOneWithMeta(t, payload, rcLoadMetaRelaxed(payload), clearDeferred)
+
+def rcDropUniqueNodeInline(
+    t: Cell RcThreadState,
+    payload: Ptr,
+    meta: Int,
+    curDepth: Int,
+    nextDepth: Int,
+    nextRem: Int
+): Void = {
+    t.drop_rem_budget <- nextRem;
+    t.drop_nodes_done <- @t.drop_nodes_done + 1;
+    t.drop_draining <- intToI32(nextDepth);
+    let descId = rcMetaUnpackDescIdK(meta);
+    if (__rtExpect(rcMetaIsFastSmallNode(meta), true)) {
+        let dfnAddr = rcGetDropFnFast(descId);
+        if (__rtExpect(dfnAddr != 0, true)) {
+            callRcDropChildrenFn(__rtIntToPtr(dfnAddr), payload, Some(__rtCellToPtr(t)));
+            t.drop_draining <- intToI32(curDepth);
+            rcFreeSmallWithTls(t, payload, rcMetaUnpackSizeClassK(meta))
+        } else {
+            rcDropDestroyOneSlow(t, payload, meta, false);
+            t.drop_draining <- intToI32(curDepth)
+        }
+    } else {
+        rcDropDestroyOneSlow(t, payload, meta, false);
+        t.drop_draining <- intToI32(curDepth)
+    }
+}
+
+def rcDropUniqueChildNonLeaf(t: Cell RcThreadState, payload: Ptr, meta: Int): Void = {
+    let cls = rcMetaUnpackSizeClassK(meta);
+    if (cls == rcClassImmortal()) ()
+    else {
+        let curDepth = i32ToInt(@t.drop_draining);
+        let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
+        let forceAll = @t.drop_force_all != 0i32;
+        if (rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll)) {
+            if (curDepth > 0) {
+                t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
+                t.drop_nodes_done <- @t.drop_nodes_done + 1
+            };
+            rcFreeRawWithTls(t, payload, cls)
+        } else {
+            let (shouldInline, nextDepth, nextRem) =
+                rcDropStepInlineRecurse(curDepth, rcDropInlineMaxDepth(), remB, @t.drop_q_len, forceAll);
+            if (__rtExpect(shouldInline, true)) {
+                rcDropUniqueNodeInline(t, payload, meta, curDepth, nextDepth, nextRem)
+            } else {
+                rcDropEnqueue(t, payload)
+            }
+        }
+    }
+}
+
+// Flat zero-frame dispatcher for `rc == 1 -> 0` child drops (`__sdr_rc_drop_child_fast*`
+// and `rcDropChildInternal` single source of truth):
+//   - Fast small leaves (`rcMetaIsFastSmallLeaf(meta)`) consume 1 budget unit when inside
+//     a bounded drain and tail-call `rcFreeSmallWithTls` directly.
+//   - Non-leaf nodes within `rcDropInlineMaxDepth()` (`<= 16`) destroy inline without
+//     touching `drop_q`, keeping C-stack strictly O(1).
+pub def rcDropUniqueChildWithTls(t: Cell RcThreadState, payload: Ptr): Void = {
+    let meta = rcLoadMetaRelaxed(payload);
+    if (rcMetaIsFastSmallLeaf(meta)) {
+        let curDepth = i32ToInt(@t.drop_draining);
+        let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
+        let forceAll = @t.drop_force_all != 0i32;
+        if (__rtExpect(rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll), true)) {
+            if (curDepth > 0) {
+                t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
+                t.drop_nodes_done <- @t.drop_nodes_done + 1
+            };
+            rcFreeSmallWithTls(t, payload, meta)
+        } else {
+            rcDropEnqueue(t, payload)
+        }
+    } else {
+        rcDropUniqueChildNonLeaf(t, payload, meta)
+    }
+}
+
+pub extern "rc_drop_unique_child_tls" def rt_rc_drop_unique_child_tls(payload: Ptr, tlsPtr: Ptr): Void =
+    rcDropUniqueChildWithTls(__rtPtrToCell(tlsPtr), payload)
+
+pub def rcDropChildInternal(t: Cell RcThreadState, childOpt: Option Ptr): Void =
+    match childOpt {
+        Some(child) if (rcIsValidHeapPtr(child)) -> {
+            let rc = rcLoadCountRelaxed(child);
+            if (rc == 1) {
+                rcStoreCountRelaxed(child, 0);
+                rcDropUniqueChildWithTls(t, child)
+            } else if (rcIsStFastDec(rc)) {
+                let nextRc = rc - 1;
+                rcStoreCountRelaxed(child, nextRc);
+                let meta = rcLoadMetaRelaxed(child);
+                if (rcCycleEligibleOnDrop(nextRc, rcMetaUnpackMayCycle(meta))) {
+                    let prHook = __rtAtomicLoad(gRcPossibleRootHook(), rcOrdAcquire());
+                    if (prHook != 0) {
+                        callRcPossibleRootHook(__rtIntToPtr(prHook), Some(child))
+                    }
+                }
+            } else if (rcIsMtActive(rc)) {
+                let activeCnt = i32ToInt(__rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()));
+                let activeNonNeg = if (activeCnt > 0) activeCnt else 0;
+                if (!rcMtUseAtomicOp(activeNonNeg)) {
+                    let rcQ = rcLoadCountRelaxed(child);
+                    if (rcIsMtActive(rcQ)) {
+                        let (nextQ, shouldFreeQ, _) = rcStepMtDropQuiescent(rcQ, activeNonNeg);
+                        if (!shouldFreeQ) {
+                            rcStoreCountRelaxed(child, nextQ)
+                        } else {
+                            rcDropMtSlowInternal(child)
+                        }
+                    }
+                } else {
+                    rcDropMtSlowInternal(child)
+                }
+            } else ()
+        },
+        _ -> (),
+    }
+
+pub extern "rc_drop_child_tls" def rt_rc_drop_child_tls(childOpt: Option Ptr, tlsPtr: Ptr): Void =
+    rcDropChildInternal(__rtPtrToCell(tlsPtr), childOpt)
 
 pub def rcDropDrainSteps(t: Cell RcThreadState, maxSteps: Int, forceAll: Bool): Int = {
     if (@t.drop_q_len <= 0 || @t.drop_draining != 0i32) 0
@@ -557,46 +642,28 @@ pub def rcDropOnAllocSlowHook(t: Cell RcThreadState, pageCap: Int): Void = {
     }
 }
 
-pub def rcDropDestroyDirect(t: Cell RcThreadState, payload: Ptr, meta: Int): Void =
+def rcDropDrainQueuedTail(t: Cell RcThreadState, forceExt: Bool): Void = {
+    let running = cell true;
+    while (@running) {
+        let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
+        if (!forceExt && remB <= 0) {
+            running <- false
+        } else {
+            match rcDropChunkPop(t) {
+                None -> { running <- false },
+                Some(p) -> {
+                    t.drop_rem_budget <- rcDropConsumeBudget(remB, forceExt);
+                    t.drop_nodes_done <- @t.drop_nodes_done + 1;
+                    rcDropDestroyOne(t, p, true)
+                },
+            }
+        }
+    }
+}
+
+def rcDropDestroyReentrySlow(t: Cell RcThreadState, payload: Ptr): Void =
     if (rcDropShouldEnqueueOnly(@t.drop_draining != 0i32)) {
         rcDropEnqueue(t, payload)
-    } else if (@t.drop_q_len == 0) {
-        // Direct root fast path (O(1) stack, 0 deferred-bit RMW, 0 drop_q push/pop):
-        // shares exact node budget across the direct root, inline children (depth <= 4),
-        // and any queued children popped from `drop_q`.
-        rcDropEnsureConfig();
-        let extLive = rt_rc_external_live_bytes();
-        let extClamped = if (extLive > 0) extLive else 0;
-        let softLim = __rtAtomicLoad(gRcDropExtSoftLimit(), rcOrdRelaxed());
-        let forceExt = rcDropShouldForceExternalDrain(extClamped, if (softLim > 0) softLim else 0);
-        let budget = rcDropStepBudgetClamp(__rtAtomicLoad(gRcDropStepBudget(), rcOrdRelaxed()));
-        t.drop_draining <- 1i32;
-        t.drop_rem_budget <- rcDropConsumeBudget(budget, forceExt);
-        t.drop_nodes_done <- 1;
-        t.drop_force_all <- if (forceExt) 1i32 else 0i32;
-        rcDropDestroyOneWithMeta(t, payload, meta, false);
-        if (@t.drop_q_len > 0) {
-            let running = cell true;
-            while (@running) {
-                let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
-                if (!forceExt && remB <= 0) {
-                    running <- false
-                } else {
-                    match rcDropChunkPop(t) {
-                        None -> { running <- false },
-                        Some(p) -> {
-                            t.drop_rem_budget <- rcDropConsumeBudget(remB, forceExt);
-                            t.drop_nodes_done <- @t.drop_nodes_done + 1;
-                            rcDropDestroyOne(t, p, true)
-                        },
-                    }
-                }
-            }
-        };
-        t.drop_rem_budget <- 0;
-        t.drop_nodes_done <- 0;
-        t.drop_force_all <- 0i32;
-        t.drop_draining <- 0i32
     } else {
         rcDropEnqueue(t, payload);
         rcDropEnsureConfig();
@@ -609,24 +676,66 @@ pub def rcDropDestroyDirect(t: Cell RcThreadState, payload: Ptr, meta: Int): Voi
         ()
     }
 
+pub def rcDropDestroyDirect(t: Cell RcThreadState, payload: Ptr, meta: Int): Void =
+    if (__rtExpect(rcDropShouldEnqueueOnly(@t.drop_draining != 0i32) || @t.drop_q_len != 0, false)) {
+        rcDropDestroyReentrySlow(t, payload)
+    } else {
+        // Direct root fast path (O(1) stack, 0 deferred-bit RMW, 0 drop_q push/pop):
+        // shares exact node budget across the direct root, inline children (depth <= 16),
+        // and any queued children popped from `drop_q`.
+        rcDropEnsureConfig();
+        let extLive = rt_rc_external_live_bytes();
+        let extClamped = if (extLive > 0) extLive else 0;
+        let softLim = __rtAtomicLoad(gRcDropExtSoftLimit(), rcOrdRelaxed());
+        let forceExt = rcDropShouldForceExternalDrain(extClamped, if (softLim > 0) softLim else 0);
+        let budget = rcDropStepBudgetClamp(__rtAtomicLoad(gRcDropStepBudget(), rcOrdRelaxed()));
+        t.drop_draining <- 1i32;
+        t.drop_rem_budget <- rcDropConsumeBudget(budget, forceExt);
+        t.drop_nodes_done <- 1;
+        t.drop_force_all <- if (forceExt) 1i32 else 0i32;
+        rcDropDestroyOneWithMeta(t, payload, meta, false);
+        if (__rtExpect(@t.drop_q_len > 0, false)) {
+            rcDropDrainQueuedTail(t, forceExt)
+        };
+        t.drop_rem_budget <- 0;
+        t.drop_nodes_done <- 0;
+        t.drop_force_all <- 0i32;
+        t.drop_draining <- 0i32
+    }
+
 pub def rcDropDestroyWithTls(t: Cell RcThreadState, payload: Ptr): Void =
     if (!rcIsValidHeapPtr(payload)) ()
     else {
         let meta = rcLoadMetaRelaxed(payload);
-        let cls = rcMetaUnpackSizeClassK(meta);
-        if (cls == rcClassImmortal()) ()
-        else {
+        if (rcMetaIsFastSmallLeaf(meta)) {
             let curDepth = i32ToInt(@t.drop_draining);
             let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
             let forceAll = @t.drop_force_all != 0i32;
-            if (rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll)) {
+            if (__rtExpect(rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll), true)) {
                 if (curDepth > 0) {
                     t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
                     t.drop_nodes_done <- @t.drop_nodes_done + 1
                 };
-                rcFreeRawWithTls(t, payload, cls)
+                rcFreeSmallWithTls(t, payload, meta)
             } else {
                 rcDropDestroyDirect(t, payload, meta)
+            }
+        } else {
+            let cls = rcMetaUnpackSizeClassK(meta);
+            if (cls == rcClassImmortal()) ()
+            else {
+                let curDepth = i32ToInt(@t.drop_draining);
+                let remB = if (@t.drop_rem_budget > 0) @t.drop_rem_budget else 0;
+                let forceAll = @t.drop_force_all != 0i32;
+                if (rcDropLeafCanBypassInDrain(rcMetaUnpackDescIdK(meta), rcMetaUnpackHasDtor(meta), rcMetaUnpackBufferedK(meta), curDepth, remB, forceAll)) {
+                    if (curDepth > 0) {
+                        t.drop_rem_budget <- rcDropConsumeBudget(remB, forceAll);
+                        t.drop_nodes_done <- @t.drop_nodes_done + 1
+                    };
+                    rcFreeRawWithTls(t, payload, cls)
+                } else {
+                    rcDropDestroyDirect(t, payload, meta)
+                }
             }
         }
     }

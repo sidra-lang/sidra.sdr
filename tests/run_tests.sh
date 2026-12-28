@@ -11566,7 +11566,7 @@ assert_eq "scoped_pointer_arrays_forced_major" "POINTER_ARRAY_SCOPE_OK" \
 # Deep records must use consistent RC typed array layout for array stores and drops.
 "$SIDRA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.sdr
 WARM33_IR="$(sed -n '/^define .*@__sdr_fn_roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
-assert_eq "deep_pointer_array_rc_allocs" 3 "$(printf '%s\n' "$WARM33_IR" | grep -cE 'call ptr @rc_alloc\(i64 [^,]*, i64 [0-9]{10,}\)')"
+assert_eq "deep_pointer_array_rc_allocs" 3 "$(printf '%s\n' "$WARM33_IR" | grep -cE 'call ptr @rc_alloc(_zeroed)?\(i64 [^,]*, i64 [0-9]{10,}\)')"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.sdr
 assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
     "$("$TMP_DIR/warm33$EXE_EXT")"
@@ -17890,7 +17890,7 @@ if grep -q 'call ptr @gc_alloc' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
     exit 1
 fi
 for fn in escArrStr escArrTriple escArrRes escArrWide escFreezeTriple escParTabStr; do
-    if ! awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -qE 'call ptr @rc_alloc(_small)?\('; then
+    if ! awk "/^define .*@__sdr_fn_${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -qE 'call ptr @rc_alloc(_small|_zeroed)?\('; then
         echo "FAIL [t69_typed_alloc_${fn}]: expected ${fn} to allocate via @rc_alloc" >&2
         exit 1
     fi

@@ -60,6 +60,7 @@ pub def rcCollectActDropAcyclic(): Int = 3
 // Deferred Drop chunk & default budget constants
 pub def rcDropChunkCap(): Int = 512
 pub def rcDropFreeChunkLimit(): Int = 2
+pub def rcDropInlineMaxDepth(): Int = 16
 pub def rcDropDefaultStepBudget(): Int = 1024
 pub def rcDropDefaultAllocBudget(): Int = 64
 pub def rcDropMaxStepBudget(): Int = 1073741824
@@ -690,8 +691,10 @@ pub verified def rcDropCanBypassQueue(descId: Int, hasDtor: Bool, buffered: Bool
     ensures r -> r <==> (descId == 0 && !hasDtor && !buffered)
 = descId == 0 && !hasDtor && !buffered
 
-// Re-entrancy guard: while a thread is already inside `rcDropDrain`, nested child drops
-// ONLY push onto `drop_q`, keeping C-stack depth strictly O(1) (`stackDepth <= 1`).
+// Root-drain re-entrancy guard: while a thread is already inside a root drain
+// (`rcDropDestroyDirect` / `rcDropDrainSteps`), re-entrant top-level drops enqueue
+// onto `drop_q` instead of opening a second root drain loop, while direct child
+// destruction stays bounded by `rcDropStepInlineRecurse` (`<= rcDropInlineMaxDepth()`).
 pub verified def rcDropShouldEnqueueOnly(isDraining: Bool): Bool
     ensures r -> r <==> isDraining
 = isDraining
@@ -828,7 +831,7 @@ pub verified def rcDropCanRecurseInline(
 = depth >= 1 && depth < maxDepth && (forceAll || remBudget > 0) && qLen == 0
 
 // Decrement remaining shared drop budget on each destroyed node (whether popped from `drop_q`
-// or destroyed inline via `rcDropCanRecurseInline`).
+// or destroyed inline via `rcDropStepInlineRecurse`).
 pub verified def rcDropConsumeBudget(remBudget: Int, forceAll: Bool): Int
     requires remBudget >= 0
     requires forceAll || remBudget > 0
@@ -836,6 +839,39 @@ pub verified def rcDropConsumeBudget(remBudget: Int, forceAll: Bool): Int
         && (forceAll ==> r == remBudget)
         && (!forceAll ==> r == remBudget - 1)
 = if (forceAll) remBudget else remBudget - 1
+
+// Single-source-of-truth inline child-recursion transition shared by `runtime/src/rc_drop.sdr`
+// and `verify/rc_deferred_drop_protocol.sdr`.
+// Returns `(shouldInline, nextDepth, nextRemBudget)`, proving strict depth increment
+// (`depth + 1 <= maxDepth`) and exact shared budget conservation on inline descent, and
+// preserving `(depth, remBudget)` when enqueueing onto `drop_q`.
+pub verified def rcDropStepInlineRecurse(
+    depth: Int,
+    maxDepth: Int,
+    remBudget: Int,
+    qLen: Int,
+    forceAll: Bool
+): (Bool, Int, Int)
+    requires depth >= 0 && maxDepth >= 1 && maxDepth <= 16
+    requires remBudget >= 0 && qLen >= 0
+    ensures res -> match res {
+        (shouldInline, nextDepth, nextRem) ->
+            (shouldInline <==> rcDropCanRecurseInline(depth, maxDepth, remBudget, qLen, forceAll))
+            && (shouldInline ==> (
+                nextDepth == depth + 1
+                && nextDepth > depth
+                && nextDepth <= maxDepth
+                && nextRem >= 0
+                && (forceAll ==> nextRem == remBudget)
+                && (!forceAll ==> nextRem == remBudget - 1)
+            ))
+            && (!shouldInline ==> (nextDepth == depth && nextRem == remBudget))
+    }
+= if (rcDropCanRecurseInline(depth, maxDepth, remBudget, qLen, forceAll)) {
+    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))
+} else {
+    (false, depth, remBudget)
+}
 
 // Whether a leaf `NOSCAN` child may bypass `drop_q` during an active drain:
 // outside a drain (`depth == 0`) or under `forceAll` or when `remBudget > 0` it may free
@@ -854,3 +890,43 @@ pub verified def rcDropLeafCanBypassInDrain(
         ((depth > 0 && !forceAll && remBudget == 0) ==> !r)
         && (r <==> (rcDropCanBypassQueue(descId, hasDtor, buffered) && (depth == 0 || forceAll || remBudget > 0)))
 = rcDropCanBypassQueue(descId, hasDtor, buffered) && (depth == 0 || forceAll || remBudget > 0)
+
+// Single-compare small-leaf classification on upper-32-bit `meta32` (`payload - 4`):
+// Because `size_class` occupies bits `[5:0]` (`0..30` small, `31` large, `32` immortal)
+// and all flags (`color`, `buffered`, `may_cycle`, `has_dtor`, `deferred`) plus `desc_id`
+// occupy bits `[31:6]`, `meta < 31` holds iff the object is a small slab leaf with
+// `color == BLACK`, no cycle/destructor/deferred flags, and `desc_id == RC_DESC_NOSCAN`.
+pub verified def rcMetaIsFastSmallLeaf(meta: Int): Bool
+    requires meta >= 0 && meta <= 4294967295
+    ensures r -> (r <==> (
+        rcMetaUnpackSizeClassK(meta) < 31
+        && rcMetaUnpackColor(meta) == 0
+        && !rcMetaUnpackBufferedK(meta)
+        && !rcMetaUnpackMayCycle(meta)
+        && !rcMetaUnpackHasDtor(meta)
+        && !rcMetaUnpackDeferred(meta)
+        && rcMetaUnpackDescIdK(meta) == 0
+    ))
+    && (r ==> rcDropCanBypassQueue(
+        rcMetaUnpackDescIdK(meta),
+        rcMetaUnpackHasDtor(meta),
+        rcMetaUnpackBufferedK(meta)
+    ))
+= meta < 31
+
+// Single-mask small-node classification on upper-32-bit `meta32` (`payload - 4`):
+// `(meta & 4095) < 31` holds iff `size_class < 31` (small slab slot) AND all lower
+// lifecycle/cycle flags (`color`, `buffered`, `may_cycle`, `has_dtor`, `deferred`) are clear,
+// allowing direct `rcFreeSmallWithTls` right after dropping children without reloading `meta`,
+// scanning `purple_buf`, or checking MT cycle registration.
+pub verified def rcMetaIsFastSmallNode(meta: Int): Bool
+    requires meta >= 0 && meta <= 4294967295
+    ensures r -> (r <==> (
+        rcMetaUnpackSizeClassK(meta) < 31
+        && rcMetaUnpackColor(meta) == 0
+        && !rcMetaUnpackBufferedK(meta)
+        && !rcMetaUnpackMayCycle(meta)
+        && !rcMetaUnpackHasDtor(meta)
+        && !rcMetaUnpackDeferred(meta)
+    ))
+= (meta & 4095) < 31

@@ -949,8 +949,40 @@ def rcFreeSmallRemote(tOpt: Option (Cell RcThreadState), hdrAddr: Int, pg: Cell 
     }
 }
 
+def rcFreeSmallLocalSlow(
+    t: Cell RcThreadState,
+    pg: Cell RcPage,
+    cls: Int,
+    globalDelta: Int,
+    pageAct: RcLocalPageAction
+): Void = {
+    if (globalDelta != 0) {
+        let _ = __rtAtomicFetchAdd(rcGlobal().live_small_bytes, globalDelta, rcOrdRelaxed());
+        ()
+    };
+    match pageAct {
+        RlpaNone -> (),
+        RlpaReturnIfEmpty -> {
+            // Keep the thread's active `direct_pages[cls]` page parked for immediate reuse
+            // (avoids `rcLock` free/re-alloc thrashing; `rcTrim` & thread detach reclaim it).
+            let isDirect = match @__rtIndex(rcThrDirectPages(t), cls) {
+                Some(dp) -> __rtPtrToInt(__rtCellToPtr(dp)) == __rtPtrToInt(__rtCellToPtr(pg)),
+                None -> false,
+            };
+            if (!isDirect) {
+                rcUnlinkOwnedPage(t, cls, pg);
+                rcLock();
+                let unmapOpt = rcReturnPageToSegmentLocked(pg);
+                rcUnlock();
+                rcUnmapSegmentIfSome(unmapOpt)
+            }
+        },
+        RlpaMoveFullToPartial -> rcMoveFullToPartial(t, cls, pg),
+    }
+}
+
 pub def rcFreeSmallWithTls(t: Cell RcThreadState, payload: Ptr, cls: Int): Void = {
-    if (cls < 0 || cls >= rcNumSmallClasses()) ()
+    if (__rtExpect(cls < 0 || cls >= rcNumSmallClasses(), false)) ()
     else {
         let hdrAddr = __rtPtrToInt(payload) - rcHeaderBytes();
         let segBase = rcSegBase(hdrAddr);
@@ -960,11 +992,11 @@ pub def rcFreeSmallWithTls(t: Cell RcThreadState, payload: Ptr, cls: Int): Void 
         // only thread `t` ever writes `@t.tid` into `pg.owner_tid` and only `t` transitions
         // it away on detach. Non-owner threads fall through to `rcFreeSmallRemote` (Acquire).
         let ownerTid = i32ToInt(__rtAtomicLoad(pg.owner_tid, rcOrdRelaxed()));
-        if (rcPageCanLocalFree(ownerTid, i32ToInt(@t.tid))) {
-            // Local free fast path: 0 locks, 0 atomic RMWs, 0 TLS lookups.
+        if (__rtExpect(rcPageCanLocalFree(ownerTid, i32ToInt(@t.tid)), true)) {
+            // Local free fast path: 0 locks, 0 atomic RMWs, 0 TLS lookups, 0 calls.
             // Push directly onto L1-hot `free_head` whenever no remote frees are pending on `pg`
             // so `@__sdr_rc_alloc_fast` immediately reuses the slot without `rcPageRefillLocal`.
-            if (__rtAtomicLoad(pg.remote_free, rcOrdRelaxed()) == 0) {
+            if (__rtExpect(__rtAtomicLoad(pg.remote_free, rcOrdRelaxed()) == 0, true)) {
                 rcSlotNextOptCell(hdrAddr) <- @pg.free_head;
                 pg.free_head <- Some(__rtIntToPtr(hdrAddr))
             } else {
@@ -972,25 +1004,14 @@ pub def rcFreeSmallWithTls(t: Cell RcThreadState, payload: Ptr, cls: Int): Void 
                 pg.local_free <- Some(__rtIntToPtr(hdrAddr))
             };
             let slotSz = rcPageSlotSize(pg);
-            rcAccountLocalBytes(t, 0 - slotSz);
             let rem = rcPageUsedCount(pg) - 1;
             rcPageSetUsedCount(pg, rem);
-            if (rem == 0) {
-                // Keep the thread's active `direct_pages[cls]` page parked for immediate reuse
-                // (avoids `rcLock` free/re-alloc thrashing; `rcTrim` & thread detach reclaim it).
-                let isDirect = match @__rtIndex(rcThrDirectPages(t), cls) {
-                    Some(dp) -> __rtPtrToInt(__rtCellToPtr(dp)) == __rtPtrToInt(__rtCellToPtr(pg)),
-                    None -> false,
-                };
-                if (!isDirect) {
-                    rcUnlinkOwnedPage(t, cls, pg);
-                    rcLock();
-                    let unmapOpt = rcReturnPageToSegmentLocked(pg);
-                    rcUnlock();
-                    rcUnmapSegmentIfSome(unmapOpt)
-                }
-            } else if (rcPageFlags(pg) == rcPageFlagFull()) {
-                rcMoveFullToPartial(t, cls, pg)
+            let fl = rcPageFlags(pg);
+            let (nextLocal, globalDelta, pageAct) =
+                rcFreeSmallLocalStep(@t.alloc_bytes_local, slotSz, rem, fl);
+            t.alloc_bytes_local <- nextLocal;
+            if (__rtExpect(globalDelta != 0 || pageAct != RlpaNone, false)) {
+                rcFreeSmallLocalSlow(t, pg, cls, globalDelta, pageAct)
             }
         } else {
             rcFreeSmallRemote(Some(t), hdrAddr, pg, cls)
@@ -1022,19 +1043,18 @@ pub extern "rc_free_small" def rt_rc_free_small(payload: Ptr, cls: Int): Void = 
 // 7. Large Object Path (`size_class == 31`, `> 4096 B`) & Unified Dispatch
 // ============================================================================
 
-pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int): Ptr = {
-    let mapSize = rcLargeMapSize(payloadBytes);
-    if (mapSize == 0) {
-        c_abort();
-        __rtIntToPtr(0)
-    } else {
-        let g = rcGlobal();
-        let rawOpt: Cell (Option Ptr) = cell None;
+data RcLargeBacking {
+    RlbNone,
+    RlbAllocated(Ptr, RcAllocSource),
+}
+
+def rcAcquireLargeBacking(g: Cell RcGlobalState, mapSize: Int): RcLargeBacking = {
+    let cachedOpt =
         if (rcUGe(mapSize, rcPageSize()) && rcULe(mapSize, rcLargeCacheMaxBytes())) {
             let b = rcLargeCacheBucket(mapSize);
             rcLock();
             let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
-            match @bSlot {
+            let res = match @bSlot {
                 Some(cached) -> {
                     let lh: Cell RcLargeHdr = __rtPtrToCell(cached);
                     bSlot <- @lh.next;
@@ -1043,22 +1063,35 @@ pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int
                     } else {
                         g.large_cache_bytes <- 0
                     };
-                    rawOpt <- Some(cached)
+                    Some(cached)
                 },
-                None -> (),
+                None -> None,
             };
-            rcUnlock()
-        };
-        match @rawOpt {
-            None -> { rawOpt <- c_vm_alloc_pages(mapSize) },
-            Some(_) -> (),
-        };
-        match @rawOpt {
-            None -> {
+            rcUnlock();
+            res
+        } else None;
+    match cachedOpt {
+        Some(cached) -> RlbAllocated(cached, RasReusedMemory),
+        None -> match c_vm_alloc_pages(mapSize) {
+            Some(raw) -> RlbAllocated(raw, RasFreshOsPages),
+            None -> RlbNone,
+        },
+    }
+}
+
+def rcAllocLargeImpl(payloadBytes: Int, hdrImm: Int, zeroInit: Bool): Ptr = {
+    let mapSize = rcLargeMapSize(payloadBytes);
+    if (mapSize == 0) {
+        c_abort();
+        __rtIntToPtr(0)
+    } else {
+        let g = rcGlobal();
+        match rcAcquireLargeBacking(g, mapSize) {
+            RlbNone -> {
                 c_abort();
                 __rtIntToPtr(0)
             },
-            Some(raw) -> {
+            RlbAllocated(raw, allocSrc) -> {
                 let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
                 lh.next <- None;
                 lh.map_size <- mapSize;
@@ -1068,6 +1101,10 @@ pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int
                 let stampedHdr = (hdrImm & clearCls) | (rcClassLarge() << rcSizeClassShift());
                 let payload = __rtIntToPtr(__rtPtrToInt(raw) + rcLargeHeaderBytes());
                 rcStoreHeader(payload, stampedHdr);
+                if (rcAllocNeedsZeroMemset(allocSrc, zeroInit)) {
+                    let _ = c_memset(payload, 0i32, payloadBytes);
+                    ()
+                };
                 let _ = __rtAtomicFetchAdd(g.live_large_bytes, mapSize, rcOrdRelaxed());
                 let _ = __rtAtomicFetchAdd(g.live_large_count, 1, rcOrdRelaxed());
                 let _ = __rtAtomicFetchAdd(g.total_large_allocs, 1, rcOrdRelaxed());
@@ -1078,6 +1115,9 @@ pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int
         }
     }
 }
+
+pub extern "rc_alloc_large" def rt_rc_alloc_large(payloadBytes: Int, hdrImm: Int): Ptr =
+    rcAllocLargeImpl(payloadBytes, hdrImm, false)
 
 pub extern "rc_free_large" def rt_rc_free_large(payload: Ptr): Void = {
     let rawAddr = __rtPtrToInt(payload) - rcLargeHeaderBytes();
@@ -1105,14 +1145,28 @@ pub extern "rc_free_large" def rt_rc_free_large(payload: Ptr): Void = {
     }
 }
 
-pub extern "rc_alloc" def rt_rc_alloc(payloadBytes: Int, hdrImm: Int): Ptr = {
+def rcAllocImpl(payloadBytes: Int, hdrImm: Int, zeroInit: Bool): Ptr = {
     let effBytes = if (payloadBytes < 1) 1 else payloadBytes;
     let cls = rcPayloadBytesToClass(effBytes);
     let clearCls = ~(rcSizeClassMask() << rcSizeClassShift());
     let stampedHdr = (hdrImm & clearCls) | (cls << rcSizeClassShift());
-    if (cls < rcNumSmallClasses()) rt_rc_alloc_small(cls, stampedHdr)
-    else rt_rc_alloc_large(effBytes, stampedHdr)
+    if (cls < rcNumSmallClasses()) {
+        let p = rt_rc_alloc_small(cls, stampedHdr);
+        if (rcAllocNeedsZeroMemset(RasReusedMemory, zeroInit)) {
+            let _ = c_memset(p, 0i32, effBytes);
+            ()
+        };
+        p
+    } else {
+        rcAllocLargeImpl(effBytes, stampedHdr, zeroInit)
+    }
 }
+
+pub extern "rc_alloc" def rt_rc_alloc(payloadBytes: Int, hdrImm: Int): Ptr =
+    rcAllocImpl(payloadBytes, hdrImm, false)
+
+pub extern "rc_alloc_zeroed" def rt_rc_alloc_zeroed(payloadBytes: Int, hdrImm: Int): Ptr =
+    rcAllocImpl(payloadBytes, hdrImm, true)
 
 pub extern "rc_free_raw" def rt_rc_free_raw(payload: Ptr): Void = {
     let cls = rcLoadSizeClass(payload);

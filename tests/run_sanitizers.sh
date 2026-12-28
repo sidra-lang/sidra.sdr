@@ -1058,4 +1058,40 @@ if [ "$OUT_W5_TSAN" != "W5_SAN_OK:201:19900" ]; then
 fi
 echo "PASS [tsan_rc_cycle_drop]: $OUT_W5_TSAN (TSan ST/MT Bacon-Rajan cycles + 200k O(1)-stack deferred drop + thread detach)"
 
+# Workload M (Wave P2): Flattened Drop/Free Path + Zero-Page Skip & Reused-Memory Zeroing Invariant
+"$SIDRA_BIN" --contracts=check -e -O1 -o "$TMP_DIR/san_rc_w2_flat_drop_zero.ll" "tests/rc_w2_flat_drop_zero_test.sdr"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/" "$TMP_DIR/san_rc_w2_flat_drop_zero.ll" \
+    > "$TMP_DIR/san_rc_w2_flat_drop_zero_asan.ll"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_rc_w2_flat_drop_zero.ll" \
+    > "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan.ll"
+python3 - "$TMP_DIR/san_rc_w2_flat_drop_zero_asan.ll" "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan.ll" <<'PY'
+import re, sys
+for path, attr in ((sys.argv[1], "sanitize_address"), (sys.argv[2], "sanitize_thread")):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = [ln for ln in f if re.match(r"^define .*@__sdr_rc_drop_desc_\w+", ln)]
+    if len(lines) < 5:
+        raise SystemExit(f"FAIL [workload_m_san_coverage]: expected >=5 drop_desc defs in {path}, found {len(lines)}")
+    missing = [ln.strip() for ln in lines if attr not in ln]
+    if missing:
+        raise SystemExit(f"FAIL [workload_m_san_coverage]: missing {attr} on {len(missing)}/{len(lines)} drop_desc defs in {path}: {missing[0]}")
+PY
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_w2_flat_drop_zero_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_w2_flat_drop_zero_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan"
+
+OUT_W2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_w2_flat_drop_zero_asan")"
+if [ "$OUT_W2_ASAN" != "W2_FLAT_DROP_ZERO_OK" ]; then
+    echo "FAIL [asan_rc_w2_flat_drop_zero]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_W2_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_rc_w2_flat_drop_zero]: $OUT_W2_ASAN (ASan+UBSan reused-slab/cached-large/fresh-OS zero-init + flat drop + cycles + 4T stress)"
+
+OUT_W2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan")"
+if [ "$OUT_W2_TSAN" != "W2_FLAT_DROP_ZERO_OK" ]; then
+    echo "FAIL [tsan_rc_w2_flat_drop_zero]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_W2_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_rc_w2_flat_drop_zero]: $OUT_W2_TSAN (TSan reused-slab/cached-large/fresh-OS zero-init + flat drop + cycles + 4T stress)"
+
 echo "All ASan + UBSan + TSan pure Perceus RC runtime & LLVM IR stress checks passed with zero diagnostics!"

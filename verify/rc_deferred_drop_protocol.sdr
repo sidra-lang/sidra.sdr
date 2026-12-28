@@ -3,12 +3,12 @@
 //
 // Directly executes the production pure kernels in `runtime/src/rc_cycle_kernel.sdr`
 // (`rcDropStepBudgetClamp`, `rcDropCanBypassQueue`, `rcDropShouldEnqueueOnly`,
-// `rcDropEnqueueMetaStep`, `rcDropCanRecurseInline`, `rcDropConsumeBudget`,
+// `rcDropEnqueueMetaStep`, `rcDropStepInlineRecurse`, `rcDropConsumeBudget`,
 // `rcDropLeafCanBypassInDrain`, `rcDropAllocDrainSteps`, `rcDropChunkPushIdx`,
 // `rcDropChunkPopStep`, `rcDropFreeChunkCacheKeep`, `rcDropShouldForceExternalDrain`)
 // and proves unboundedly:
-//   1. Strict O(1) C-stack depth (`stackDepth <= 4`) WITH real inline child recursion
-//      (`depth: 1 -> 2 -> 3 -> 4`) AND real multi-child tree expansion (`qLen` may GROW on pop!).
+//   1. Strict O(1) C-stack depth (`stackDepth <= rcDropInlineMaxDepth() = 16`) WITH real inline
+//      child recursion (`depth: 1 -> .. -> 16`) AND real multi-child tree expansion (`qLen` may GROW on pop!).
 //   2. Exact shared node budget conservation across BOTH popped nodes AND inline recursive
 //      children AND leaf children (`destroyedInBatch + remBudget == batchBudget` when `!forceAll`,
 //      so `drainDrops(1)` destroys AT MOST 1 node and budget `B` destroys AT MOST `B` nodes!).
@@ -19,8 +19,9 @@
 
 use runtime.src.rc_cycle_kernel.{
     rcMetaUnpackDeferred,
+    rcDropInlineMaxDepth,
     rcDropStepBudgetClamp, rcDropShouldEnqueueOnly, rcDropEnqueueMetaStep,
-    rcDropCanRecurseInline, rcDropConsumeBudget, rcDropLeafCanBypassInDrain,
+    rcDropStepInlineRecurse, rcDropConsumeBudget, rcDropLeafCanBypassInDrain,
     rcDropAllocDrainSteps, rcDropChunkPushIdx, rcDropChunkPopStep
 }
 
@@ -160,15 +161,17 @@ def protocolStep_enterDrainAndPop(s: DropQueueProtoState, reqSteps: Int, force: 
 }
 
 // 5. While draining (`stackDepth >= 1`), drop a child with `rc == 1`:
-//    - If `rcDropCanRecurseInline` allows (depth < 4 && (forceAll || remBudget > 0) && qLen == 0):
-//      descends inline (`stackDepth + 1 <= 4`) AND consumes 1 from shared `remBudget`!
-//    - Otherwise (depth == 4 OR `remBudget == 0` OR `qLen > 0`): enqueues child onto `drop_q`
-//      (so `qLen` GROWS during tree expansion without exceeding `stackDepth <= 4` or `batchBudget`!).
+//    - Uses the production transition kernel `rcDropStepInlineRecurse` directly for
+//      `(shouldInline, nextDepth, nextRem)` (no duplicated depth/budget arithmetic).
+//    - When `shouldInline == false` (depth == rcDropInlineMaxDepth() OR `remBudget == 0`
+//      OR `qLen > 0`), enqueues child onto `drop_q` without exceeding O(1) stack depth.
 def protocolStep_drainChildDrop(s: DropQueueProtoState, isLeafNoscan: Bool): DropQueueProtoState
-    requires s.isDraining && s.stackDepth >= 1 && s.stackDepth <= 4 && s.qLen < 10000000 && s.destroyedInBatch < 1073741824
+    requires s.isDraining && s.stackDepth >= 1 && s.stackDepth <= 16 && s.qLen < 10000000 && s.destroyedInBatch < 1073741824
 = {
     let leafBypass = isLeafNoscan && rcDropLeafCanBypassInDrain(0, false, false, s.stackDepth, s.remBudget, s.forceAll);
-    let inlineRec = !leafBypass && rcDropCanRecurseInline(s.stackDepth, 4, s.remBudget, s.qLen, s.forceAll);
+    let (canInline, stepNextDepth, stepNextRem) =
+        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);
+    let inlineRec = !leafBypass && canInline;
     if (leafBypass) {
         let nextRem = rcDropConsumeBudget(s.remBudget, s.forceAll);
         let nextDone = s.destroyedInBatch + 1;
@@ -182,15 +185,13 @@ def protocolStep_drainChildDrop(s: DropQueueProtoState, isLeafNoscan: Bool): Dro
             noDoubleEnqueue: s.noDoubleEnqueue, chunkBoundsOk: s.chunkBoundsOk,
         }
     } else if (inlineRec) {
-        let nextRem = rcDropConsumeBudget(s.remBudget, s.forceAll);
         let nextDone = s.destroyedInBatch + 1;
-        let nextDepth = s.stackDepth + 1;
         DropQueueProtoState {
             qLen: s.qLen, chunkCount: s.chunkCount, chunkLen: s.chunkLen, freeChunkCache: s.freeChunkCache,
-            stackDepth: nextDepth, isDraining: true, forceAll: s.forceAll,
-            stepBudget: s.stepBudget, batchBudget: s.batchBudget, remBudget: nextRem, destroyedInBatch: nextDone,
+            stackDepth: stepNextDepth, isDraining: true, forceAll: s.forceAll,
+            stepBudget: s.stepBudget, batchBudget: s.batchBudget, remBudget: stepNextRem, destroyedInBatch: nextDone,
             customAllocBudget: s.customAllocBudget, extLiveBytes: s.extLiveBytes, extSoftLimit: s.extSoftLimit,
-            noStackOverflow: s.noStackOverflow && nextDepth <= 4,
+            noStackOverflow: s.noStackOverflow && stepNextDepth <= 16,
             sharedBudgetExact: s.sharedBudgetExact && (s.forceAll || nextDone <= s.batchBudget),
             noDoubleEnqueue: s.noDoubleEnqueue, chunkBoundsOk: s.chunkBoundsOk,
         }
@@ -292,10 +293,10 @@ def protocolInvariant(s: DropQueueProtoState): Bool =
     && s.stepBudget >= 1 && s.stepBudget <= 1073741824
     && s.customAllocBudget == 0
     && s.extLiveBytes >= 0 && s.extSoftLimit >= 0
-    && s.stackDepth >= 0 && s.stackDepth <= 4
+    && s.stackDepth >= 0 && s.stackDepth <= 16
     && (!s.isDraining ==> (s.stackDepth == 0 && s.batchBudget == 0 && s.remBudget == 0 && s.destroyedInBatch == 0))
     && (s.isDraining ==> (
-        s.stackDepth >= 1 && s.stackDepth <= 4
+        s.stackDepth >= 1 && s.stackDepth <= 16
         && s.batchBudget >= 1 && s.batchBudget <= s.stepBudget
         && s.remBudget >= 0
         && s.destroyedInBatch >= 1 && s.destroyedInBatch <= 1073741824

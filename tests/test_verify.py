@@ -2237,9 +2237,23 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                 "        if (excessLive * 2 >= maxAdapt) maxAdapt\n        else excessLive * 2",
                 "        maxAdapt",
             ),
+            (
+                "rck_meta_fast_leaf_admits_large",
+                "= meta < 31",
+                "= meta <= 31",
+            ),
+            (
+                "rck_meta_fast_node_ignores_deferred",
+                "= (meta & 4095) < 31",
+                "= (meta & 2047) < 31",
+            ),
         ]
         if run_mutants:
             rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
+            rck_expected_fn = {
+                "rck_meta_fast_leaf_admits_large": "rcMetaIsFastSmallLeaf",
+                "rck_meta_fast_node_ignores_deferred": "rcMetaIsFastSmallNode",
+            }
             for mname, old_s, new_s in rck_kern_mutants:
                 assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
                 mp = tmp / f"{mname}.sdr"
@@ -2250,6 +2264,15 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
                     "--json", "--solver", z3_bin, str(mp),
                 ])
                 assert rm.returncode == 1, f"rc_cycle_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                if mname in rck_expected_fn:
+                    dm = json.loads(rm.stdout)
+                    exp_fn = rck_expected_fn[mname]
+                    assert dm["ok"] is False and any(
+                        o.get("fn") == exp_fn
+                        and o.get("status") == "failed"
+                        and o.get("reason") == "counterexample_found"
+                        for o in dm.get("obligations", [])
+                    ), (mname, dm)
 
         rc_cp_proto_path = repo_root / "verify" / "rc_cycle_pacing_protocol.sdr"
         assert rc_cp_proto_path.exists(), f"Missing {rc_cp_proto_path}"
@@ -2408,13 +2431,13 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
         rc_dd_mutants = [
             (
                 "rc_dd_inline_ignores_budget",
-                "    let inlineRec = !leafBypass && rcDropCanRecurseInline(s.stackDepth, 4, s.remBudget, s.qLen, s.forceAll);",
-                "    let inlineRec = !leafBypass && s.stackDepth < 4;",
+                "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
+                "    let (_canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && s.stackDepth < rcDropInlineMaxDepth();",
             ),
             (
                 "rc_dd_inline_exceeds_max_depth",
-                "    let inlineRec = !leafBypass && rcDropCanRecurseInline(s.stackDepth, 4, s.remBudget, s.qLen, s.forceAll);",
-                "    let inlineRec = !leafBypass && (s.forceAll || s.remBudget > 0);",
+                "    let (canInline, stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let inlineRec = !leafBypass && canInline;",
+                "    let (_canInline, _stepNextDepth, stepNextRem) =\n        rcDropStepInlineRecurse(s.stackDepth, rcDropInlineMaxDepth(), s.remBudget, s.qLen, s.forceAll);\n    let stepNextDepth = s.stackDepth + 1;\n    let inlineRec = !leafBypass && (s.forceAll || s.remBudget > 0);",
             ),
             (
                 "rc_dd_skips_budget_consume",
@@ -2448,6 +2471,37 @@ def _run_d1_rc_w4_w5(sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool
             ),
         ]
         if run_mutants:
+            rc_cycle_k_path = repo_root / "runtime" / "src" / "rc_cycle_kernel.sdr"
+            rc_cycle_k_base = rc_cycle_k_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s, fn_nm in [
+                (
+                    "rc_drop_inline_step_stalls_depth",
+                    "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
+                    "    (true, depth, rcDropConsumeBudget(remBudget, forceAll))",
+                    "rcDropStepInlineRecurse",
+                ),
+                (
+                    "rc_drop_inline_step_skips_budget",
+                    "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
+                    "    (true, depth + 1, remBudget)",
+                    "rcDropStepInlineRecurse",
+                ),
+            ]:
+                assert old_s in rc_cycle_k_base, f"rc_cycle_kernel mutant anchor missing: {mname}"
+                mp = tmp / f"{mname}.sdr"
+                mp.write_text(rc_cycle_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
+                ])
+                assert rm.returncode != 0, f"rc_cycle_kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and any(
+                    o.get("fn") == fn_nm
+                    and o.get("status") == "failed"
+                    and o.get("reason") == "counterexample_found"
+                    for o in dm.get("obligations", [])
+                ), (mname, dm)
             rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
             for mname, old_s, new_s in rc_dd_mutants:
                 assert old_s in rc_dd_base, f"RC deferred-drop mutant anchor not found for {mname}"
@@ -6582,6 +6636,12 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                 ("rc_mt_active_allows_zero", "= ((rc + 2147483647) & 4294967295) < 2147483647", "= ((rc + 2147483647) & 4294967295) <= 2147483647", "rcIsMtActive"),
                 ("rc_mt_wf_allows_zero", "= ((rc + 1073741824) & 4294967295) < 1073741824", "= ((rc + 1073741824) & 4294967295) <= 1073741824", "rcIsMtWaitFreeFast"),
                 ("rc_bytes_to_class_underalloc", "    else if (totalBytes <= 64) (totalBytes - 9) >>> 3", "    else if (totalBytes <= 64) (totalBytes - 10) >>> 3", "rcBytesToClass"),
+                ("rc_alloc_zero_skips_reused", "= zeroInit && source == RasReusedMemory", "= false", "rcAllocNeedsZeroMemset"),
+                ("rc_alloc_zero_double_zeroes_fresh", "= zeroInit && source == RasReusedMemory", "= zeroInit", "rcAllocNeedsZeroMemset"),
+                ("rc_free_local_step_misses_neg_65536", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw < -65536 || raw >= 65536) (0, raw)", "rcFreeSmallLocalStep"),
+                ("rc_free_local_step_breaks_conservation", "        if (raw <= -65536 || raw >= 65536) (0, raw)", "        if (raw <= -65536 || raw >= 65536) (0, 0)", "rcFreeSmallLocalStep"),
+                ("rc_free_local_step_misses_empty_page", "        if (rem == 0) RlpaReturnIfEmpty", "        if (false) RlpaReturnIfEmpty", "rcFreeSmallLocalStep"),
+                ("rc_free_local_step_misses_full_flag", "        else if (pageFlags == 8) RlpaMoveFullToPartial", "        else if (false) RlpaMoveFullToPartial", "rcFreeSmallLocalStep"),
             ]
             for mname, old_s, new_s, fn_nm in rc_k_mutants:
                 assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
@@ -6589,6 +6649,13 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                 mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
                 rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
                 assert rm.returncode != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and any(
+                    o.get("fn") == fn_nm
+                    and o.get("status") == "failed"
+                    and o.get("reason") == "counterexample_found"
+                    for o in dm.get("obligations", [])
+                ), (mname, dm)
             # Freestanding large-map overflow mutant
             mut_t = Path(mtd) / "rc_types_mut.sdr"
             old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
@@ -6628,6 +6695,66 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                     "= descId == rcDescPtrCell() || descId >= rcDescFirstUser()",
                     "rcMtNeedsChildScan",
                 ),
+                (
+                    "rc_desc_static_count_overflow",
+                    "= count >= 0 && count <= rcMaxStaticDescs()",
+                    "= count >= 0 && count <= rcMaxStaticDescs() + 1",
+                    "rcDescStaticCountValid",
+                ),
+                (
+                    "rc_desc_fast_slot_static_oob_1024",
+                    "= if (descId >= rcDescStaticBase() && descId < rcDropFnFastStaticCap()) descId",
+                    "= if (descId >= rcDescStaticBase() && descId <= rcDropFnFastStaticCap()) descId",
+                    "rcDescFastDropSlot",
+                ),
+                (
+                    "rc_desc_fast_slot_dyn_overlap",
+                    "        rcDropFnFastStaticCap() + (descId - rcDescDynBase())",
+                    "        descId - rcDescDynBase()",
+                    "rcDescFastDropSlot",
+                ),
+                (
+                    "rc_desc_owner_overlap_boundary",
+                    "= if (id >= rcDescStaticBase() && id < rcDescDynBase()) {",
+                    "= if (id >= rcDescStaticBase() && id <= rcDescDynBase()) {",
+                    "rcDescResolveOwner",
+                ),
+                (
+                    "rc_desc_static_id_overflows_into_dyn",
+                    "= rcDescStaticBase() + idx",
+                    "= rcDescDynBase() + idx",
+                    "rcDescStaticId",
+                ),
+                (
+                    "rc_desc_next_dyn_jumps_to_lastid",
+                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                    "= if (curDynCount >= rcMaxDynDescs()) 0 else 1048575",
+                    "rcDescNextDynamicId",
+                ),
+                (
+                    "rc_desc_next_dyn_collides_static",
+                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescStaticBase() + curDynCount",
+                    "rcDescNextDynamicId",
+                ),
+                (
+                    "rc_desc_next_dyn_ignores_exhaustion",
+                    "= if (curDynCount >= rcMaxDynDescs()) 0 else rcDescDynBase() + curDynCount",
+                    "= rcDescDynBase() + curDynCount",
+                    "rcDescNextDynamicId",
+                ),
+                (
+                    "rc_desc_fast_update_len_ignores_prev",
+                    "    let hi = if (prevStaticCount > newStaticCount) prevStaticCount else newStaticCount;",
+                    "    let hi = newStaticCount;",
+                    "rcDescStaticFastUpdateLen",
+                ),
+                (
+                    "rc_desc_fast_slot_action_clears_active",
+                    "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaWriteStatic(sIdx),",
+                    "= match rcDescResolveOwner(rcDescStaticId(idx), newStaticCount, 0) {\n    RdoStatic(sIdx) -> RdfaClear,",
+                    "rcDescStaticFastSlotAction",
+                ),
             ]
             for mname, old_s, new_s, fn_nm in rc_mt_mutants:
                 assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
@@ -6638,6 +6765,13 @@ def test_freestanding_runtime_verify(sidra: str, z3_bin: str, repo_root: Path, r
                     "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
                 ])
                 assert rm.returncode != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and any(
+                    o.get("fn") == fn_nm
+                    and o.get("status") == "failed"
+                    and o.get("reason") == "counterexample_found"
+                    for o in dm.get("obligations", [])
+                ), (mname, dm)
 
     # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
     with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:

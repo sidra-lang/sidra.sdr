@@ -113,6 +113,15 @@ typedef struct RcTypeDesc {
 } RcTypeDesc;
 
 extern int32_t  rc_register_desc(RcTypeDesc *desc);
+extern void     rc_set_static_desc_table(RcTypeDesc *base, int64_t count);
+extern RcTypeDesc *rc_get_desc(int32_t desc_id);
+extern void     rc_drop_child_tls(void *payload, void *tls_ctx);
+extern void     rc_drop_unique_child_tls(void *payload, void *tls_ctx);
+#if defined(_MSC_VER)
+extern __declspec(thread) void *__sdr_rc_tls;
+#else
+extern _Thread_local void *__sdr_rc_tls;
+#endif
 extern void    *rc_foreign_ptr_new(void *raw, void (*dtor)(void *), int64_t ext_bytes);
 extern void    *rc_foreign_ptr_alloc(int64_t size_bytes);
 extern void    *rc_foreign_ptr_get(void *fp);
@@ -709,7 +718,395 @@ static void test_foreign_ptr_and_rc_pin(void) {
     printf("PASS [test_foreign_ptr_and_rc_pin]\n");
 }
 
-int main(void) {
+/* ---- Test 6 (Wave P2): Disjoint Static/Dynamic Descriptor Namespaces, Inline Depth Bounds, and ±65536 Flush ---- */
+#define RC_DESC_STATIC_BASE 16
+#define RC_DESC_DYN_BASE    524288
+
+typedef struct W2BoxNode {
+    void *child;
+} W2BoxNode;
+
+static atomic_int g_w2_s1_0 = 0;
+static atomic_int g_w2_s1_1 = 0;
+static atomic_int g_w2_s1_1023 = 0;
+static atomic_int g_w2_s1_1024 = 0;
+static atomic_int g_w2_s1_1025 = 0;
+static atomic_int g_w2_s2_0 = 0;
+static atomic_int g_w2_s2_1 = 0;
+static atomic_int g_w2_s2_2 = 0;
+static atomic_int g_w2_dyn_0 = 0;
+static atomic_int g_w2_dyn_1023 = 0;
+static atomic_int g_w2_dyn_1024 = 0;
+static atomic_int g_w2_dyn_1025 = 0;
+static atomic_int g_w2_dyn_after = 0;
+static atomic_int g_w2_visit_static = 0;
+static atomic_int g_w2_visit_dyn = 0;
+
+static void w2_drop_box(void *p, void *ctx, atomic_int *ctr) {
+    (void)ctx;
+    W2BoxNode *b = (W2BoxNode *)p;
+    atomic_fetch_add(ctr, 1);
+    if (b->child) {
+        void *c = b->child;
+        b->child = NULL;
+        rc_drop(c);
+    }
+}
+
+static void w2_visit_box(void *p, void (*cb)(void *, void *), void *ctx, atomic_int *ctr) {
+    W2BoxNode *b = (W2BoxNode *)p;
+    atomic_fetch_add(ctr, 1);
+    if (b->child) cb(b->child, ctx);
+}
+
+static void w2_drop_s1_0(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_s1_0); }
+static void w2_drop_s1_1(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_s1_1); }
+static void w2_drop_s1_1023(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_s1_1023); }
+static void w2_drop_s1_1024(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_s1_1024); }
+static void w2_drop_s1_1025(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_s1_1025); }
+static void w2_drop_s2_0(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_s2_0); }
+static void w2_drop_s2_1(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_s2_1); }
+static void w2_drop_s2_2(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_s2_2); }
+static void w2_drop_dyn_0(void *p, void *ctx)    { w2_drop_box(p, ctx, &g_w2_dyn_0); }
+static void w2_drop_dyn_1023(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_dyn_1023); }
+static void w2_drop_dyn_1024(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_dyn_1024); }
+static void w2_drop_dyn_1025(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_dyn_1025); }
+static void w2_drop_dyn_after(void *p, void *ctx) { w2_drop_box(p, ctx, &g_w2_dyn_after); }
+
+static void w2_visit_static_fn(void *p, void (*cb)(void *, void *), void *ctx) {
+    w2_visit_box(p, cb, ctx, &g_w2_visit_static);
+}
+static void w2_visit_dyn_fn(void *p, void (*cb)(void *, void *), void *ctx) {
+    w2_visit_box(p, cb, ctx, &g_w2_visit_dyn);
+}
+
+static void drop_small_and_large(int32_t id) {
+    W2BoxNode *sm = (W2BoxNode *)rc_alloc(8, pack_hdr(1, 0, id));
+    W2BoxNode *lg = (W2BoxNode *)rc_alloc(5000, pack_hdr(1, 0, id));
+    assert(sm != NULL && lg != NULL);
+    sm->child = NULL;
+    lg->child = NULL;
+    rc_drop(sm);
+    rc_drop(lg);
+}
+
+static void exercise_visit_and_drop(int32_t id, atomic_int *visit_ctr) {
+    int before = atomic_load(visit_ctr);
+    void *leaf = rc_alloc(8, pack_hdr(1, 0, RC_DESC_NOSCAN));
+    W2BoxNode *box = (W2BoxNode *)rc_alloc(sizeof(W2BoxNode), pack_hdr(1, 0, id));
+    assert(leaf != NULL && box != NULL);
+    box->child = leaf;
+    /* rc_mark_mt traverses children via visit_children and promotes leaf rc from 1 to -1 */
+    rc_mark_mt(box);
+    assert(atomic_load(visit_ctr) == before + 1);
+    assert(rc_load_count(box) == -1);
+    assert(rc_load_count(leaf) == -1);
+    rc_drop(box);
+}
+
+static void test_desc_static_then_dynamic(void) {
+    static RcTypeDesc s1[1010];
+    for (int i = 0; i < 1010; i++) {
+        s1[i].drop_children = NULL;
+        s1[i].visit_children = NULL;
+        s1[i].flags = 0;
+        s1[i].fixed_bytes = 8;
+    }
+    s1[0].drop_children = w2_drop_s1_0;       s1[0].visit_children = w2_visit_static_fn;
+    s1[1].drop_children = w2_drop_s1_1;       s1[1].visit_children = w2_visit_static_fn;
+    s1[1007].drop_children = w2_drop_s1_1023; s1[1007].visit_children = w2_visit_static_fn;
+    s1[1008].drop_children = w2_drop_s1_1024; s1[1008].visit_children = w2_visit_static_fn;
+    s1[1009].drop_children = w2_drop_s1_1025; s1[1009].visit_children = w2_visit_static_fn;
+
+    static RcTypeDesc s2[3] = {
+        { w2_drop_s2_0, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s2_1, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s2_2, w2_visit_static_fn, 0, 8 },
+    };
+    static RcTypeDesc dyn_tbl[1026];
+    for (int i = 0; i < 1026; i++) {
+        dyn_tbl[i].drop_children = NULL;
+        dyn_tbl[i].visit_children = NULL;
+        dyn_tbl[i].flags = 0;
+        dyn_tbl[i].fixed_bytes = 8;
+    }
+    dyn_tbl[0].drop_children = w2_drop_dyn_0;       dyn_tbl[0].visit_children = w2_visit_dyn_fn;
+    dyn_tbl[1023].drop_children = w2_drop_dyn_1023; dyn_tbl[1023].visit_children = w2_visit_dyn_fn;
+    dyn_tbl[1024].drop_children = w2_drop_dyn_1024; dyn_tbl[1024].visit_children = w2_visit_dyn_fn;
+    dyn_tbl[1025].drop_children = w2_drop_dyn_1025; dyn_tbl[1025].visit_children = w2_visit_dyn_fn;
+    static RcTypeDesc dyn_after = { w2_drop_dyn_after, w2_visit_dyn_fn, 0, 8 };
+
+    /* 1. Install static table [16..1025] crossing 1023/1024 fast boundary, then register 1026 dynamic descriptors [524288..525313] crossing 525311/525312 fast boundary */
+    rc_set_static_desc_table(s1, 1010);
+    for (int i = 0; i < 1026; i++) {
+        int32_t did = rc_register_desc(&dyn_tbl[i]);
+        assert(did == RC_DESC_DYN_BASE + i);
+    }
+
+    assert(rc_get_desc(16) == &s1[0]);
+    assert(rc_get_desc(17) == &s1[1]);
+    assert(rc_get_desc(1023) == &s1[1007]);
+    assert(rc_get_desc(1024) == &s1[1008]);
+    assert(rc_get_desc(1025) == &s1[1009]);
+    assert(rc_get_desc(1026) == NULL);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 0) == &dyn_tbl[0]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1023) == &dyn_tbl[1023]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1024) == &dyn_tbl[1024]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1025) == &dyn_tbl[1025]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1026) == NULL);
+
+    /* Drop (small+large) and visit across both fast and fallback boundaries for static & dynamic */
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(1023);
+    drop_small_and_large(1024);
+    drop_small_and_large(1025);
+    exercise_visit_and_drop(16, &g_w2_visit_static);
+    exercise_visit_and_drop(1023, &g_w2_visit_static);
+    exercise_visit_and_drop(1024, &g_w2_visit_static);
+    assert(atomic_load(&g_w2_s1_0) == 3);
+    assert(atomic_load(&g_w2_s1_1) == 2);
+    assert(atomic_load(&g_w2_s1_1023) == 3);
+    assert(atomic_load(&g_w2_s1_1024) == 3);
+    assert(atomic_load(&g_w2_s1_1025) == 2);
+
+    drop_small_and_large(RC_DESC_DYN_BASE + 0);
+    drop_small_and_large(RC_DESC_DYN_BASE + 1023);
+    drop_small_and_large(RC_DESC_DYN_BASE + 1024);
+    drop_small_and_large(RC_DESC_DYN_BASE + 1025);
+    exercise_visit_and_drop(RC_DESC_DYN_BASE + 0, &g_w2_visit_dyn);
+    exercise_visit_and_drop(RC_DESC_DYN_BASE + 1023, &g_w2_visit_dyn);
+    exercise_visit_and_drop(RC_DESC_DYN_BASE + 1024, &g_w2_visit_dyn);
+    assert(atomic_load(&g_w2_dyn_0) == 3);
+    assert(atomic_load(&g_w2_dyn_1023) == 3);
+    assert(atomic_load(&g_w2_dyn_1024) == 3);
+    assert(atomic_load(&g_w2_dyn_1025) == 2);
+
+    /* 2. Replace static table with s2[3]: static 16..18 switch cleanly, 1023..1025 cleared, dynamic untouched */
+    rc_set_static_desc_table(s2, 3);
+    assert(rc_get_desc(16) == &s2[0]);
+    assert(rc_get_desc(17) == &s2[1]);
+    assert(rc_get_desc(18) == &s2[2]);
+    assert(rc_get_desc(1023) == NULL);
+    assert(rc_get_desc(1024) == NULL);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 0) == &dyn_tbl[0]);
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    drop_small_and_large(18);
+    drop_small_and_large(1023);
+    drop_small_and_large(RC_DESC_DYN_BASE + 0);
+    assert(atomic_load(&g_w2_s2_0) == 2);
+    assert(atomic_load(&g_w2_s2_1) == 2);
+    assert(atomic_load(&g_w2_s2_2) == 2);
+    assert(atomic_load(&g_w2_s1_1023) == 3);
+    assert(atomic_load(&g_w2_dyn_0) == 5);
+
+    /* 3. Shrink static table to s2[1] then register another dynamic descriptor -> gets 525314, never reuses static 17 */
+    rc_set_static_desc_table(s2, 1);
+    assert(rc_get_desc(16) == &s2[0]);
+    assert(rc_get_desc(17) == NULL);
+    int32_t id_after = rc_register_desc(&dyn_after);
+    assert(id_after == RC_DESC_DYN_BASE + 1026);
+    assert(rc_get_desc(17) == NULL);
+    drop_small_and_large(17);
+    drop_small_and_large(id_after);
+    assert(atomic_load(&g_w2_s2_1) == 2);
+    assert(atomic_load(&g_w2_dyn_after) == 2);
+
+    /* 4. Clear static table (NULL, 0): static cleared; dynamic intact across fast+slow ranges */
+    rc_set_static_desc_table(NULL, 0);
+    assert(rc_get_desc(16) == NULL);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 0) == &dyn_tbl[0]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1023) == &dyn_tbl[1023]);
+    assert(rc_get_desc(RC_DESC_DYN_BASE + 1024) == &dyn_tbl[1024]);
+    drop_small_and_large(16);
+    drop_small_and_large(RC_DESC_DYN_BASE + 0);
+    drop_small_and_large(RC_DESC_DYN_BASE + 1024);
+    assert(atomic_load(&g_w2_s2_0) == 2);
+    assert(atomic_load(&g_w2_dyn_0) == 7);
+    assert(atomic_load(&g_w2_dyn_1024) == 5);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_desc_static_then_dynamic]\n");
+}
+
+static void test_desc_dynamic_first_then_static(void) {
+    static RcTypeDesc dyn_pre[5] = {
+        { w2_drop_dyn_0, w2_visit_dyn_fn, 0, 8 },
+        { w2_drop_dyn_1023, w2_visit_dyn_fn, 0, 8 },
+        { w2_drop_dyn_1024, w2_visit_dyn_fn, 0, 8 },
+        { w2_drop_dyn_1025, w2_visit_dyn_fn, 0, 8 },
+        { w2_drop_dyn_after, w2_visit_dyn_fn, 0, 8 },
+    };
+    static RcTypeDesc s_post[5] = {
+        { w2_drop_s1_0, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s1_1, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s2_0, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s2_1, w2_visit_static_fn, 0, 8 },
+        { w2_drop_s2_2, w2_visit_static_fn, 0, 8 },
+    };
+
+    /* 1. Register 5 dynamic descriptors FIRST -> strictly in [524288..524292], never occupying [16..20] */
+    int32_t dids[5];
+    for (int i = 0; i < 5; i++) {
+        dids[i] = rc_register_desc(&dyn_pre[i]);
+        assert(dids[i] == RC_DESC_DYN_BASE + i);
+    }
+
+    /* 2. Install static table s_post[5] at [16..20]: ALL 5 static IDs and ALL 5 dynamic IDs coexist cleanly */
+    rc_set_static_desc_table(s_post, 5);
+    for (int i = 0; i < 5; i++) {
+        assert(rc_get_desc(RC_DESC_STATIC_BASE + i) == &s_post[i]);
+        assert(rc_get_desc(dids[i]) == &dyn_pre[i]);
+    }
+
+    /* Both static and dynamic drop (small+large) AND visit work independently in the same process */
+    drop_small_and_large(16);
+    drop_small_and_large(17);
+    exercise_visit_and_drop(16, &g_w2_visit_static);
+    drop_small_and_large(dids[0]);
+    drop_small_and_large(dids[4]);
+    exercise_visit_and_drop(dids[0], &g_w2_visit_dyn);
+    assert(atomic_load(&g_w2_s1_0) == 3);
+    assert(atomic_load(&g_w2_s1_1) == 2);
+    assert(atomic_load(&g_w2_dyn_0) == 3);
+    assert(atomic_load(&g_w2_dyn_after) == 2);
+
+    /* Clear static table -> [16..20] cleared, [524288..524292] completely preserved */
+    rc_set_static_desc_table(NULL, 0);
+    assert(rc_get_desc(16) == NULL);
+    assert(rc_get_desc(dids[0]) == &dyn_pre[0]);
+    drop_small_and_large(16);
+    drop_small_and_large(dids[0]);
+    assert(atomic_load(&g_w2_s1_0) == 3);
+    assert(atomic_load(&g_w2_dyn_0) == 5);
+
+    rc_thread_detach();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_desc_dynamic_first_then_static]\n");
+}
+
+typedef struct ChainNode {
+    void *next;
+} ChainNode;
+
+static int g_chain_cur_depth = 0;
+static int g_chain_peak_depth = 0;
+static int g_chain_dropped = 0;
+
+static void chain_drop_via_child_tls(void *payload, void *ctx) {
+    ChainNode *n = (ChainNode *)payload;
+    assert(rc_load_count(payload) == 0);
+    g_chain_cur_depth++;
+    if (g_chain_cur_depth > g_chain_peak_depth) g_chain_peak_depth = g_chain_cur_depth;
+    g_chain_dropped++;
+    void *nxt = n->next;
+    n->next = NULL;
+    if (nxt) rc_drop_child_tls(nxt, ctx);
+    g_chain_cur_depth--;
+}
+
+static void chain_drop_via_unique_tls(void *payload, void *ctx) {
+    ChainNode *n = (ChainNode *)payload;
+    assert(rc_load_count(payload) == 0);
+    g_chain_cur_depth++;
+    if (g_chain_cur_depth > g_chain_peak_depth) g_chain_peak_depth = g_chain_cur_depth;
+    g_chain_dropped++;
+    void *nxt = n->next;
+    n->next = NULL;
+    if (nxt) {
+        /* Mirror production `rc_drop_unique_child_tls` entry contract: caller stores rc = 0 before call */
+        assert(rc_load_count(nxt) == 1);
+        *(int32_t *)((char *)nxt - 8) = 0;
+        rc_drop_unique_child_tls(nxt, ctx);
+    }
+    g_chain_cur_depth--;
+}
+
+static void run_chain_depth_check(int32_t desc_id, int len, int expected_peak) {
+    void *head = NULL;
+    for (int i = 0; i < len; i++) {
+        ChainNode *node = (ChainNode *)rc_alloc(sizeof(ChainNode), pack_hdr(1, 0, desc_id));
+        assert(node != NULL);
+        node->next = head;
+        head = node;
+    }
+    g_chain_cur_depth = 0;
+    g_chain_peak_depth = 0;
+    g_chain_dropped = 0;
+    rc_drop(head);
+    assert(g_chain_cur_depth == 0);
+    assert(g_chain_dropped == len);
+    assert(g_chain_peak_depth == expected_peak);
+}
+
+static void test_inline_recursion_depth_bounds(void) {
+    static RcTypeDesc desc_child = { chain_drop_via_child_tls, NULL, 0, (int32_t)sizeof(ChainNode) };
+    static RcTypeDesc desc_unique = { chain_drop_via_unique_tls, NULL, 0, (int32_t)sizeof(ChainNode) };
+    int32_t id_child = rc_register_desc(&desc_child);
+    int32_t id_unique = rc_register_desc(&desc_unique);
+
+    /* Exact boundary check: 15 -> peak 15, 16 -> peak 16, 17 -> capped at 16, 64 -> capped at 16 */
+    run_chain_depth_check(id_child, 15, 15);
+    run_chain_depth_check(id_child, 16, 16);
+    run_chain_depth_check(id_child, 17, 16);
+    run_chain_depth_check(id_child, 64, 16);
+
+    run_chain_depth_check(id_unique, 15, 15);
+    run_chain_depth_check(id_unique, 16, 16);
+    run_chain_depth_check(id_unique, 17, 16);
+    run_chain_depth_check(id_unique, 64, 16);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_inline_recursion_depth_bounds]\n");
+}
+
+static void test_local_free_65536_boundary(void) {
+    /* 32 x 4088B payloads -> class 30 (slotSize = 4096B), total = 131072B */
+    void *objs[32];
+    for (int i = 0; i < 32; i++) {
+        objs[i] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(objs[i] != NULL);
+    }
+    /* Flush pending local delta so alloc_bytes_local starts at 0 */
+    assert(rc_live_bytes() == 131072);
+    assert(__sdr_rc_tls != NULL);
+    int64_t *local_delta = (int64_t *)((char *)__sdr_rc_tls + 24);
+    assert(*local_delta == 0);
+
+    /* Free 15 x 4096B = -61440 (inside (-65536, 65536), must stay buffered locally) */
+    for (int i = 0; i < 15; i++) rc_drop(objs[i]);
+    assert(*local_delta == -61440);
+
+    /* 16th free hits exact -65536 -> must flush to global and reset local_delta to 0 */
+    rc_drop(objs[15]);
+    assert(*local_delta == 0);
+    assert(rc_live_bytes() == 65536);
+
+    /* Remaining 16 frees: 15 stay at -61440, 16th flushes cleanly to 0 */
+    for (int i = 16; i < 31; i++) rc_drop(objs[i]);
+    assert(*local_delta == -61440);
+    rc_drop(objs[31]);
+    assert(*local_delta == 0);
+    assert(rc_live_bytes() == 0);
+
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    printf("PASS [test_local_free_65536_boundary]\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--dyn-first") == 0) {
+        test_desc_dynamic_first_then_static();
+        printf("RC_W1_DYN_FIRST_OK\n");
+        return 0;
+    }
+    test_desc_static_then_dynamic();
+    test_inline_recursion_depth_bounds();
+    test_local_free_65536_boundary();
     test_all_classes_and_large();
     test_immortal_and_saturation();
     test_mt_remote_free_stress();
@@ -730,25 +1127,28 @@ echo "[2/5] Building & running Release (-O2) Wave R1 RC stress suite..."
 "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/rel_stress.o"
 "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/rel_stress.o" "$TMP_DIR/rel_rc_w1.o" "$TMP_DIR/rel_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_rel$EXE_EXT"
 "$TMP_DIR/rc_w1_rel$EXE_EXT"
+"$TMP_DIR/rc_w1_rel$EXE_EXT" --dyn-first
 
 if [ "$IS_WINDOWS" = "0" ]; then
 echo "[3/5] Building & running ASan + UBSan Wave R1 RC stress suite..."
 ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_asan.ll"
+sed 's/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_asan.ll"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $ASAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_asan.ll" -o "$TMP_DIR/asan_rc_w1.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $ASAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/asan_pal.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $ASAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/asan_stress.o"
 "$CC" $HOST_CC_TARGET -O1 -g $ASAN_FLAGS $HOST_PTHREAD "$TMP_DIR/asan_stress.o" "$TMP_DIR/asan_rc_w1.o" "$TMP_DIR/asan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_asan"
 "$TMP_DIR/rc_w1_asan"
+"$TMP_DIR/rc_w1_asan" --dyn-first
 
 echo "[4/5] Building & running TSan Wave R1 RC stress suite..."
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
-sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_tsan.ll"
+sed 's/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/' "$TMP_DIR/rc_w1.ll" > "$TMP_DIR/rc_w1_tsan.ll"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer $TSAN_FLAGS -Wno-override-module -x ir -c "$TMP_DIR/rc_w1_tsan.ll" -o "$TMP_DIR/tsan_rc_w1.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Iruntime/include $TSAN_FLAGS -c runtime/sdr_pal.c -o "$TMP_DIR/tsan_pal.o"
 "$CC" $HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra $TSAN_FLAGS -c "$TMP_DIR/rc_w1_stress.c" -o "$TMP_DIR/tsan_stress.o"
 "$CC" $HOST_CC_TARGET -O1 -g $TSAN_FLAGS $HOST_PTHREAD "$TMP_DIR/tsan_stress.o" "$TMP_DIR/tsan_rc_w1.o" "$TMP_DIR/tsan_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/rc_w1_tsan"
 "$TMP_DIR/rc_w1_tsan"
+"$TMP_DIR/rc_w1_tsan" --dyn-first
 else
 echo "[3/5] & [4/5] Skipping Clang ASan/TSan on Windows MSVC runner"
 fi
@@ -804,6 +1204,170 @@ if [ -n "$RT_LIB" ] && [ -f "$RT_LIB" ]; then
     OUT="$("$TMP_DIR/sidra_rc_smoke$EXE_EXT")"
     echo "$OUT"
     test "$OUT" = "SIDRA_RC_W1_SMOKE_OK"
+
+    # Real single-CGU program (`tests/rc_w2_flat_drop_zero_test.sdr`) + C host constructor
+    # registering 5 dynamic descriptors in BOTH constructor/link orders (host-first & static-first).
+    if [ -f "tests/rc_w2_flat_drop_zero_test.sdr" ]; then
+        cat > "$TMP_DIR/host_dyn_ctor.c" << 'HOSTEOF'
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct RcTypeDesc {
+    void (*drop_children)(void *payload, void *ctx);
+    void (*visit_children)(void *payload, void (*cb)(void *child, void *ctx), void *ctx);
+    int32_t flags;
+    int32_t fixed_bytes;
+} RcTypeDesc;
+
+extern int32_t rc_register_desc(RcTypeDesc *desc);
+extern RcTypeDesc *rc_get_desc(int32_t desc_id);
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void rc_drop(void *payload);
+extern void rc_mark_mt(void *payload);
+
+static atomic_int g_host_drops = 0;
+static atomic_int g_host_visits = 0;
+static int32_t g_host_ids[5];
+
+static void host_drop_fn(void *p, void *ctx) {
+    (void)p; (void)ctx;
+    atomic_fetch_add(&g_host_drops, 1);
+}
+static void host_visit_fn(void *p, void (*cb)(void *, void *), void *ctx) {
+    (void)p; (void)cb; (void)ctx;
+    atomic_fetch_add(&g_host_visits, 1);
+}
+
+static RcTypeDesc g_host_descs[5] = {
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+};
+
+static void verify_host_cleanup(void) {
+    /* Verify single-CGU program objects NEVER invoked any host dynamic callback */
+    assert(atomic_load(&g_host_drops) == 2);
+    assert(atomic_load(&g_host_visits) == 1);
+    /* Verify static ID 16 and host dynamic IDs remain distinct */
+    assert(rc_get_desc(16) != NULL && rc_get_desc(16) != &g_host_descs[0]);
+    for (int i = 0; i < 5; i++) {
+        assert(rc_get_desc(g_host_ids[i]) == &g_host_descs[i]);
+    }
+}
+
+__attribute__((constructor)) static void host_register_after_static_ctor(void) {
+#if !defined(_WIN32)
+    assert(rc_get_desc(16) != NULL);
+#endif
+    for (int i = 0; i < 5; i++) {
+        g_host_ids[i] = rc_register_desc(&g_host_descs[i]);
+        assert(g_host_ids[i] >= 524288);
+    }
+    uint64_t hdr = (uint64_t)1u | (((uint64_t)(g_host_ids[0] & 0xFFFFF)) << 44);
+    void *sm = rc_alloc(8, (int64_t)hdr);
+    void *lg = rc_alloc(5000, (int64_t)hdr);
+    rc_mark_mt(sm);
+    rc_drop(sm);
+    rc_drop(lg);
+    atexit(verify_host_cleanup);
+}
+HOSTEOF
+        cat > "$TMP_DIR/host_dyn_ctor_first.c" << 'HOSTFIRSTEOF'
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct RcTypeDesc {
+    void (*drop_children)(void *payload, void *ctx);
+    void (*visit_children)(void *payload, void (*cb)(void *child, void *ctx), void *ctx);
+    int32_t flags;
+    int32_t fixed_bytes;
+} RcTypeDesc;
+
+extern int32_t rc_register_desc(RcTypeDesc *desc);
+extern RcTypeDesc *rc_get_desc(int32_t desc_id);
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void rc_drop(void *payload);
+extern void rc_mark_mt(void *payload);
+
+static atomic_int g_host_drops = 0;
+static atomic_int g_host_visits = 0;
+static int32_t g_host_ids[5];
+
+static void host_drop_fn(void *p, void *ctx) {
+    (void)p; (void)ctx;
+    atomic_fetch_add(&g_host_drops, 1);
+}
+static void host_visit_fn(void *p, void (*cb)(void *, void *), void *ctx) {
+    (void)p; (void)cb; (void)ctx;
+    atomic_fetch_add(&g_host_visits, 1);
+}
+
+static RcTypeDesc g_host_descs[5] = {
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+    { host_drop_fn, host_visit_fn, 0, 8 },
+};
+
+static void verify_host_cleanup(void) {
+    /* Host only dropped its own 2 objects; single-CGU static objects triggered 0 host drops */
+    assert(atomic_load(&g_host_drops) == 2);
+    assert(atomic_load(&g_host_visits) == 1);
+    assert(rc_get_desc(16) != NULL && rc_get_desc(16) != &g_host_descs[0]);
+    for (int i = 0; i < 5; i++) {
+        assert(rc_get_desc(g_host_ids[i]) == &g_host_descs[i]);
+    }
+}
+
+/* Priority 99 (ELF) + link-first (Mach-O) ensures host dynamic registration executes strictly BEFORE @__sdr_rc_init_descs (priority 100) */
+#if defined(__APPLE__)
+__attribute__((constructor))
+#else
+__attribute__((constructor(99)))
+#endif
+static void host_register_before_static_ctor(void) {
+#if !defined(_WIN32)
+    assert(rc_get_desc(16) == NULL);
+#endif
+    for (int i = 0; i < 5; i++) {
+        g_host_ids[i] = rc_register_desc(&g_host_descs[i]);
+        assert(g_host_ids[i] >= 524288);
+    }
+    uint64_t hdr = (uint64_t)1u | (((uint64_t)(g_host_ids[0] & 0xFFFFF)) << 44);
+    void *sm = rc_alloc(8, (int64_t)hdr);
+    void *lg = rc_alloc(5000, (int64_t)hdr);
+    rc_mark_mt(sm);
+    rc_drop(sm);
+    rc_drop(lg);
+    atexit(verify_host_cleanup);
+}
+HOSTFIRSTEOF
+        "$SIDRA_BIN" --no-project -O2 -e "tests/rc_w2_flat_drop_zero_test.sdr" -o "$TMP_DIR/w2_single_cgu.ll"
+        "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/w2_single_cgu.ll" -o "$TMP_DIR/w2_single_cgu.o"
+        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -Wno-unknown-warning-option -Wno-prio-ctor-dtor -c "$TMP_DIR/host_dyn_ctor.c" -o "$TMP_DIR/host_dyn_ctor.o"
+        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra -Wno-unknown-warning-option -Wno-prio-ctor-dtor -c "$TMP_DIR/host_dyn_ctor_first.c" -o "$TMP_DIR/host_dyn_ctor_first.o"
+        "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/w2_single_cgu.o" "$TMP_DIR/host_dyn_ctor.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/w2_static_first$EXE_EXT"
+        "$CC" $HOST_CC_TARGET -O2 $HOST_PTHREAD "$TMP_DIR/host_dyn_ctor_first.o" "$TMP_DIR/w2_single_cgu.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/w2_host_first$EXE_EXT"
+        OUT_SF="$(SIDRA_THREADS=4 "$TMP_DIR/w2_static_first$EXE_EXT")"
+        if [ "$OUT_SF" != "W2_FLAT_DROP_ZERO_OK" ]; then
+            echo "FAIL [single_cgu_static_first_with_host_dyn]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_SF'" >&2
+            exit 1
+        fi
+        echo "PASS [single_cgu_static_first_with_host_dyn]: $OUT_SF"
+        OUT_HF="$(SIDRA_THREADS=4 "$TMP_DIR/w2_host_first$EXE_EXT")"
+        if [ "$OUT_HF" != "W2_FLAT_DROP_ZERO_OK" ]; then
+            echo "FAIL [single_cgu_host_dyn_first_with_static]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_HF'" >&2
+            exit 1
+        fi
+        echo "PASS [single_cgu_host_dyn_first_with_static]: $OUT_HF"
+    fi
 else
     echo "WARN: libsidra_runtime.a not found; skipped Sidra link smoke test"
 fi
