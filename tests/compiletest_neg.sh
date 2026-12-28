@@ -2,8 +2,9 @@
 # Self-checks & regression suite for the pure Sidra `compiletest` driver:
 #   1. CLI selection flags (--list, exact --filter subset, 0-based --shard partition, invalid --shard)
 #   2. Determinism across -j 1 and -j 4
-#   3. Concurrent per-test cwd isolation (same relative filename, no repo pollution)
-#   4. Negative cases covering P1-1..P1-4, strict RFC 8259 JSON, path containment, and @flags escapes
+#   3. Concurrent per-test cwd isolation inside private caller dir (never touches caller's files)
+#   4. Real OS cwd ignoring stale PWD, relative TMPDIR, and @flags --src-root resolution
+#   5. Negative cases covering P1/P2, strict RFC 8259 JSON, request-response binding, symlink escape, and @flags escapes
 set -eu
 
 COMPILETEST_BIN="${COMPILETEST_BIN:-./build/compiletest}"
@@ -11,16 +12,21 @@ SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 CASES_DIR="${CASES_DIR:-tests/cases}"
 
+ABS_CT="$(realpath "$COMPILETEST_BIN")"
+ABS_SIDRA="$(realpath "$SIDRA_BIN")"
+ABS_RT="$(realpath "$SIDRA_RUNTIME")"
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_ct_neg.XXXXXX")"
+TMP_DIR="$(realpath "$TMP_DIR")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # --- 1. --list / exact --filter / --shard partition checks ---
 ALL_LIST="$TMP_DIR/all.list"
 S0_LIST="$TMP_DIR/s0.list"
 S1_LIST="$TMP_DIR/s1.list"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --list > "$ALL_LIST"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --list --shard 0/2 > "$S0_LIST"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --list --shard 1/2 > "$S1_LIST"
+"$ABS_CT" --dir "$CASES_DIR" --list > "$ALL_LIST"
+"$ABS_CT" --dir "$CASES_DIR" --list --shard 0/2 > "$S0_LIST"
+"$ABS_CT" --dir "$CASES_DIR" --list --shard 1/2 > "$S1_LIST"
 
 cat "$S0_LIST" "$S1_LIST" | sort > "$TMP_DIR/merged.list"
 sort "$ALL_LIST" > "$TMP_DIR/all.sorted"
@@ -35,21 +41,21 @@ if [ -n "$DUPES" ]; then
 fi
 
 grep -F "verify/" "$ALL_LIST" | sort > "$TMP_DIR/filter.expected"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --list --filter "verify/" | sort > "$TMP_DIR/filter.actual"
+"$ABS_CT" --dir "$CASES_DIR" --list --filter "verify/" | sort > "$TMP_DIR/filter.actual"
 if ! diff -u "$TMP_DIR/filter.expected" "$TMP_DIR/filter.actual"; then
     echo "FAIL [compiletest_filter_exact]: --filter verify/ did not match exact subset" >&2
     exit 1
 fi
 
-if "$COMPILETEST_BIN" --dir "$CASES_DIR" --list --shard 2/2 >/dev/null 2>&1; then
+if "$ABS_CT" --dir "$CASES_DIR" --list --shard 2/2 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_oob]: expected --shard 2/2 to fail" >&2
     exit 1
 fi
-if "$COMPILETEST_BIN" --dir "$CASES_DIR" --list --shard -1/2 >/dev/null 2>&1; then
+if "$ABS_CT" --dir "$CASES_DIR" --list --shard -1/2 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_neg]: expected --shard -1/2 to fail" >&2
     exit 1
 fi
-if "$COMPILETEST_BIN" --dir "$CASES_DIR" --list --shard 0/0 >/dev/null 2>&1; then
+if "$ABS_CT" --dir "$CASES_DIR" --list --shard 0/0 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_zero]: expected --shard 0/0 to fail" >&2
     exit 1
 fi
@@ -58,8 +64,8 @@ echo "PASS [compiletest_cli_partition]: --list, exact --filter subset, --shard 0
 # --- 2. -j 1 vs -j 4 deterministic verbose output ---
 OUT_J1="$TMP_DIR/j1.out"
 OUT_J4="$TMP_DIR/j4.out"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" > "$OUT_J1"
-"$COMPILETEST_BIN" --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" > "$OUT_J4"
+"$ABS_CT" --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+"$ABS_CT" --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -68,8 +74,9 @@ if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
 fi
 echo "PASS [compiletest_parallel_determinism]: -j 1 and -j 4 produce identical ordered results"
 
-# --- 3. Concurrent per-test cwd isolation (P1-3) ---
-mkdir -p "$TMP_DIR/cwd_iso"
+# --- 3. Concurrent per-test cwd isolation inside private caller dir (P1-1 / P1-3) ---
+mkdir -p "$TMP_DIR/cwd_caller" "$TMP_DIR/cwd_iso"
+echo "preexisting-sentinel" > "$TMP_DIR/cwd_caller/rel_iso.txt"
 cat > "$TMP_DIR/cwd_iso/a.sdr" <<'EOF'
 // @mode: run
 // @expect-stdout: from-a
@@ -94,21 +101,77 @@ def main(): Void = {
     }
 }
 EOF
-"$COMPILETEST_BIN" --dir "$TMP_DIR/cwd_iso" -j 2 --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" > "$TMP_DIR/cwd_iso.out"
-if [ -e "rel_iso.txt" ]; then
-    echo "FAIL [cwd_isolation_pollution]: rel_iso.txt leaked into caller cwd" >&2
-    rm -f "rel_iso.txt"
+(cd "$TMP_DIR/cwd_caller" && "$ABS_CT" --dir "$TMP_DIR/cwd_iso" -j 2 --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/cwd_iso.out")
+if [ "$(cat "$TMP_DIR/cwd_caller/rel_iso.txt")" != "preexisting-sentinel" ]; then
+    echo "FAIL [cwd_isolation_sentinel]: preexisting rel_iso.txt in caller cwd was modified or removed" >&2
     exit 1
 fi
-echo "PASS [cwd_isolation]: concurrent relative file writes stay isolated inside temp cwds"
+echo "PASS [cwd_isolation]: concurrent relative file writes stay isolated and preserve caller rel_iso.txt"
 
-# --- 4. Helper for negative assertions ---
+# --- 4. Real OS cwd ignoring stale PWD + relative TMPDIR + @flags --src-root (R2 P1-2, P1-3, P2) ---
+mkdir -p "$TMP_DIR/pwd_a/cases" "$TMP_DIR/pwd_b/cases"
+cat > "$TMP_DIR/pwd_a/cases/should_fail.sdr" <<'EOF'
+// @mode: check
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+cat > "$TMP_DIR/pwd_b/cases/wrong_suite.sdr" <<'EOF'
+// @mode: check
+def main(): Void = printLn("ok")
+EOF
+if (cd "$TMP_DIR/pwd_a" && PWD="$TMP_DIR/pwd_b" "$ABS_CT" --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/pwd_stale.out" 2>&1); then
+    echo "FAIL [stale_pwd]: compiletest followed stale PWD instead of real OS cwd" >&2
+    cat "$TMP_DIR/pwd_stale.out" >&2
+    exit 1
+fi
+grep -Fq "should_fail.sdr" "$TMP_DIR/pwd_stale.out"
+echo "PASS [stale_pwd]: resolved --dir against real OS cwd ignoring stale PWD"
+
+mkdir -p "$TMP_DIR/reltmp_caller/localtmp" "$TMP_DIR/reltmp_cases"
+cat > "$TMP_DIR/reltmp_cases/ok.sdr" <<'EOF'
+// @mode: run
+// @expect-stdout: reltmp-ok
+def main(): Void = printLn("reltmp-ok")
+EOF
+(cd "$TMP_DIR/reltmp_caller" && TMPDIR="localtmp" "$ABS_CT" --dir "$TMP_DIR/reltmp_cases" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/reltmp.out")
+echo "PASS [relative_tmpdir]: relative TMPDIR=localtmp resolved cleanly"
+
+mkdir -p "$TMP_DIR/srcroot_ok/lib"
+cat > "$TMP_DIR/srcroot_ok/lib/helper.sdr" <<'EOF'
+pub def helperVal(): Int = 42
+EOF
+cat > "$TMP_DIR/srcroot_ok/main.sdr" <<'EOF'
+// @mode: check
+// @flags: --src-root lib
+use helper.helperVal
+def main(): Void = printLn(f"{helperVal()}")
+EOF
+"$ABS_CT" --dir "$TMP_DIR/srcroot_ok" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_ok.out"
+
+mkdir -p "$TMP_DIR/srcroot_cfail/lib"
+cat > "$TMP_DIR/srcroot_cfail/lib/helper.sdr" <<'EOF'
+pub def helperVal(): Int = 42
+EOF
+cat > "$TMP_DIR/srcroot_cfail/main.sdr" <<'EOF'
+// @mode: check-fail
+// @flags: --src-root lib
+use helper.helperVal
+def main(): Void = printLn(f"{helperVal()}")
+EOF
+if "$ABS_CT" --dir "$TMP_DIR/srcroot_cfail" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_cfail.out" 2>&1; then
+    echo "FAIL [srcroot_cfail]: valid program with --src-root lib falsely passed check-fail" >&2
+    cat "$TMP_DIR/srcroot_cfail.out" >&2
+    exit 1
+fi
+grep -Fq "unexpected-success" "$TMP_DIR/srcroot_cfail.out"
+echo "PASS [flag_src_root]: relative --src-root lib resolved against test dir in check and check-fail"
+
+# --- 5. Helper for negative assertions ---
 expect_fail_case() {
     _name="$1"
     _expected_substr="$2"
-    _compiler="${3:-$SIDRA_BIN}"
+    _compiler="${3:-$ABS_SIDRA}"
     _out="$TMP_DIR/${_name}.out"
-    if "$COMPILETEST_BIN" --dir "$TMP_DIR/$_name" --compiler "$_compiler" --runtime "$SIDRA_RUNTIME" > "$_out" 2>&1; then
+    if "$ABS_CT" --dir "$TMP_DIR/$_name" --compiler "$_compiler" --runtime "$ABS_RT" > "$_out" 2>&1; then
         echo "FAIL [neg_$_name]: expected compiletest to fail, but it passed" >&2
         cat "$_out" >&2
         exit 1
@@ -203,7 +266,7 @@ pub verified def f(x: Int): Int = x
 EOF
 expect_fail_case missing_vspec "@mode: verify-fail needs @expect-verify-fail"
 
-# --- 5. P1-1 regressions: --help, --bad-option, exit 127, wrong check file ---
+# --- 6. check/check-fail evidence regressions ---
 mkdir -p "$TMP_DIR/check_help"
 cat > "$TMP_DIR/check_help/bad.sdr" <<'EOF'
 // @mode: check
@@ -245,7 +308,7 @@ def main(): Void = printLn("valid")
 EOF
 expect_fail_case check_wrong_file "check-file-mismatch" "$TMP_DIR/fake_wrong_file.sh"
 
-# --- 6. P1-2 regressions: strict JSON & verify schema v2 consistency ---
+# --- 7. Strict JSON, schema v2, and VerifyRequest binding regressions (R2 P1-4) ---
 cat > "$TMP_DIR/fake_v_missing_obs.sh" <<'EOF'
 #!/bin/sh
 for last; do :; done
@@ -277,7 +340,7 @@ expect_fail_case v_leading_zero "invalid-verify-schema" "$TMP_DIR/fake_v_leading
 cat > "$TMP_DIR/fake_v_ok_mismatch.sh" <<'EOF'
 #!/bin/sh
 for last; do :; done
-printf '{"schema_version":2,"ok":true,"file":"%s","proved":0,"failed":1,"unknown":0,"obligations":[{"fn":"f","status":"failed","reason":"counterexample_found"}]}\n' "$last"
+printf '{"schema_version":2,"ok":true,"file":"%s","proved":0,"failed":1,"unknown":0,"obligations":[{"fn":"f","status":"failed","verdict":"refuted","reason":"counterexample_found"}]}\n' "$last"
 exit 0
 EOF
 chmod +x "$TMP_DIR/fake_v_ok_mismatch.sh"
@@ -305,7 +368,7 @@ expect_fail_case v_dup_ok "invalid-verify-schema" "$TMP_DIR/fake_v_dup_ok.sh"
 cat > "$TMP_DIR/fake_v_null_elem.sh" <<'EOF'
 #!/bin/sh
 for last; do :; done
-printf '{"schema_version":2,"ok":false,"file":"%s","proved":0,"failed":1,"unknown":0,"obligations":[{"fn":"f","status":"failed","reason":"counterexample_found"},null]}\n' "$last"
+printf '{"schema_version":2,"ok":false,"file":"%s","proved":0,"failed":1,"unknown":0,"obligations":[{"fn":"f","status":"failed","verdict":"refuted","reason":"counterexample_found"},null]}\n' "$last"
 exit 1
 EOF
 chmod +x "$TMP_DIR/fake_v_null_elem.sh"
@@ -317,7 +380,51 @@ pub verified def f(x: Int): Int = x
 EOF
 expect_fail_case v_null_elem "invalid-verify-schema" "$TMP_DIR/fake_v_null_elem.sh"
 
-# --- 7. P1-4 regressions: duplicate @expect-stdout-file in both orders ---
+cat > "$TMP_DIR/fake_v_wrong_steps.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"schema_version":2,"ok":true,"file":"%s","mode":"protocol","steps":1,"induction":false,"proved":1,"failed":0,"unknown":0,"obligations":[{"fn":"protocolInvariant","status":"proved","verdict":"proved","reason":"protocol_proved"}]}\n' "$last"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_v_wrong_steps.sh"
+mkdir -p "$TMP_DIR/v_wrong_steps"
+cat > "$TMP_DIR/v_wrong_steps/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @flags: --protocol --steps 3
+pub verified def f(x: Int): Int = x
+EOF
+expect_fail_case v_wrong_steps "protocol steps/induction do not match" "$TMP_DIR/fake_v_wrong_steps.sh"
+
+cat > "$TMP_DIR/fake_v_wrong_mode.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"schema_version":2,"ok":true,"file":"%s","proved":1,"failed":0,"unknown":0,"obligations":[{"fn":"f","status":"proved","verdict":"proved","reason":"proved"}]}\n' "$last"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_v_wrong_mode.sh"
+mkdir -p "$TMP_DIR/v_wrong_mode"
+cat > "$TMP_DIR/v_wrong_mode/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @flags: --protocol --steps 3
+pub verified def f(x: Int): Int = x
+EOF
+expect_fail_case v_wrong_mode "response mode does not match" "$TMP_DIR/fake_v_wrong_mode.sh"
+
+cat > "$TMP_DIR/fake_v_bad_verdict.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+printf '{"schema_version":2,"ok":true,"file":"%s","proved":1,"failed":0,"unknown":0,"obligations":[{"fn":"f","status":"proved","verdict":"refuted","reason":"counterexample_found"}]}\n' "$last"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_v_bad_verdict.sh"
+mkdir -p "$TMP_DIR/v_bad_verdict"
+cat > "$TMP_DIR/v_bad_verdict/bad.sdr" <<'EOF'
+// @mode: verify-ok
+pub verified def f(x: Int): Int = x
+EOF
+expect_fail_case v_bad_verdict "disagrees with status" "$TMP_DIR/fake_v_bad_verdict.sh"
+
+# --- 8. Duplicate @expect-stdout-file in both orders ---
 mkdir -p "$TMP_DIR/dup_sfile_ab"
 echo "wrong" > "$TMP_DIR/dup_sfile_ab/a.expected"
 echo "right" > "$TMP_DIR/dup_sfile_ab/b.expected"
@@ -340,7 +447,7 @@ def main(): Void = printLn("right")
 EOF
 expect_fail_case dup_sfile_ba "duplicate @expect-stdout-file directive"
 
-# --- 8. P2 regressions: path containment and @flags escape syntax ---
+# --- 9. Path containment (incl. symlink escape) and @flags escape syntax ---
 mkdir -p "$TMP_DIR/abs_sfile"
 cat > "$TMP_DIR/abs_sfile/bad.sdr" <<'EOF'
 // @mode: run
@@ -357,6 +464,15 @@ cat > "$TMP_DIR/escape_sfile/sub/bad.sdr" <<'EOF'
 def main(): Void = ()
 EOF
 expect_fail_case escape_sfile "relative path inside the test root"
+
+mkdir -p "$TMP_DIR/symlink_sfile"
+ln -s "$TMP_DIR/outside.expected" "$TMP_DIR/symlink_sfile/link.expected"
+cat > "$TMP_DIR/symlink_sfile/bad.sdr" <<'EOF'
+// @mode: run
+// @expect-stdout-file: link.expected
+def main(): Void = printLn("out")
+EOF
+expect_fail_case symlink_sfile "relative path inside the test root"
 
 mkdir -p "$TMP_DIR/bad_dq_esc"
 cat > "$TMP_DIR/bad_dq_esc/bad.sdr" <<'EOF'

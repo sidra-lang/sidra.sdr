@@ -3,9 +3,11 @@
 /// Single source of truth for:
 ///   1. Test execution modes, directive key classification, and header parser
 ///      state transitions with full frame conditions and duplicate rejection;
-///   2. Disallowed CLI flag gating and relative fixture path depth checking;
-///   3. JSON number leading-zero validation, UTF-16 surrogate pair decoding,
-///      obligation status classification, and schema v2 tally consistency;
+///   2. Disallowed CLI flag gating, double-quote escape classification, and
+///      relative fixture path depth checking;
+///   3. JSON number leading-zero validation, lossless UTF-16 surrogate pair
+///      decoding, `VerifyRequest` construction and response binding, obligation
+///      `status`/`verdict` consistency, and schema v2 tally verification;
 ///   4. Shard bounds, concurrency/timeout clamping, and exact biconditional
 ///      exit/verdict matrices across all 6 test modes.
 
@@ -85,6 +87,20 @@ pub data ObStatus {
     ObFailed,
     ObUnknown,
 } : Eq
+
+/// Structured `sidra verify` execution mode parsed from `@flags` and JSON responses.
+pub data VerifyMode {
+    VmNormal,
+    VmProtocol,
+    VmEquiv,
+} : Eq
+
+/// Canonical request intent derived from `// @flags:` for `verify-ok`/`verify-fail`.
+pub data VerifyRequest {
+    vrMode: VerifyMode,
+    vrSteps: Int,
+    vrInduction: Bool,
+}
 
 /// Running obligation status counters accumulated while validating verify JSON.
 pub data VerifyTally {
@@ -214,6 +230,12 @@ pub verified def isDisallowedFlagName(flagName: String): Bool
     || flagName == "--version" || flagName == "-V"
     || flagName == "--json"
     || flagName == "-o" || flagName == "--output"
+
+/// Allowed backslash-escaped bytes inside double-quoted `@flags` segments:
+/// `\"` (34), `\\` (92), `\$` (36), and `` \` `` (96).
+pub verified def isAllowedDoubleQuoteEscape(b: Int): Bool
+    ensures ok -> ok <==> (b == 34 || b == 92 || b == 36 || b == 96)
+= b == 34 || b == 92 || b == 36 || b == 96
 
 /// Human-readable message for a `DirectiveErr` (display table).
 pub def directiveErrLabel(err: DirectiveErr): String = match err {
@@ -539,15 +561,106 @@ pub verified def isLowSurrogate(cp: Int): Bool
     ensures r -> r <==> (cp >= 0xDC00 && cp <= 0xDFFF)
 = cp >= 0xDC00 && cp <= 0xDFFF
 
-/// Combine a validated UTF-16 surrogate pair into a Unicode scalar value.
+/// Combine a validated UTF-16 surrogate pair into a Unicode scalar value,
+/// proving exact lossless round-trip recovery of both `hi` and `lo`.
 pub verified def combineSurrogatePair(hi: Int, lo: Int): Int
     requires isHighSurrogate(hi) && isLowSurrogate(lo)
     ensures cp -> cp >= 0x10000 && cp <= 0x10FFFF
+        && (((cp - 0x10000) >>> 10) + 0xD800 == hi)
+        && (((cp - 0x10000) & 0x3FF) + 0xDC00 == lo)
 = 0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
 
 // ============================================================================
-// Verify Schema v2 Obligation Tally & Matching Kernels
+// Verify Request-Response Binding, Schema v2 Tally & Matching Kernels
 // ============================================================================
+
+/// Derive canonical `VerifyRequest` matching `src/sidra.sdr` defaults:
+///   - normal: `VmNormal` (no `--protocol`/`--equiv`/`--steps`/`--induction`)
+///   - protocol (default): `steps = 6`, `induction = false`
+///   - protocol + `--induction`: `steps = 1`, `induction = true`
+///   - equiv: `VmEquiv` (no `--protocol`/`--steps`/`--induction`)
+pub verified def buildVerifyRequest(
+    hasProtocol: Bool,
+    hasEquiv: Bool,
+    hasInduction: Bool,
+    hasSteps: Bool,
+    stepsVal: Int
+): Option VerifyRequest
+    ensures res -> match res {
+        None -> (hasProtocol && hasEquiv)
+            || (!hasProtocol && (hasInduction || hasSteps))
+            || (hasProtocol && hasSteps && stepsVal < 1),
+        Some(req) ->
+            (hasEquiv ==> (!hasProtocol && !hasInduction && !hasSteps && req.vrMode == VmEquiv && req.vrSteps == 0 && !req.vrInduction))
+            && (!hasEquiv && !hasProtocol ==> (!hasInduction && !hasSteps && req.vrMode == VmNormal && req.vrSteps == 0 && !req.vrInduction))
+            && (hasProtocol ==> (
+                !hasEquiv
+                && req.vrMode == VmProtocol
+                && req.vrInduction == hasInduction
+                && (hasSteps ==> (stepsVal >= 1 && req.vrSteps == stepsVal))
+                && (!hasSteps && hasInduction ==> req.vrSteps == 1)
+                && (!hasSteps && !hasInduction ==> req.vrSteps == 6)
+            )),
+    }
+= if (hasProtocol && hasEquiv) None
+  else if (!hasProtocol && (hasInduction || hasSteps)) None
+  else if (hasProtocol && hasSteps && stepsVal < 1) None
+  else if (hasEquiv) Some(VerifyRequest { vrMode: VmEquiv, vrSteps: 0, vrInduction: false })
+  else if (!hasProtocol) Some(VerifyRequest { vrMode: VmNormal, vrSteps: 0, vrInduction: false })
+  else {
+      let resolvedSteps =
+          if (hasSteps) stepsVal
+          else if (hasInduction) 1
+          else 6;
+      Some(VerifyRequest {
+          vrMode: VmProtocol,
+          vrSteps: resolvedSteps,
+          vrInduction: hasInduction,
+      })
+  }
+
+/// Parse optional top-level `mode` string from `sidra verify --json`.
+/// Absent `mode` denotes `VmNormal`; present unknown values return `None`.
+pub verified def parseVerifyRespMode(hasMode: Bool, raw: String): Option VerifyMode
+    ensures r -> match r {
+        Some(m) -> match m {
+            VmNormal -> !hasMode,
+            VmProtocol -> hasMode && raw == "protocol",
+            VmEquiv -> hasMode && raw == "equiv",
+        },
+        None -> hasMode && raw != "protocol" && raw != "equiv",
+    }
+= if (!hasMode) Some(VmNormal)
+  else if (raw == "protocol") Some(VmProtocol)
+  else if (raw == "equiv") Some(VmEquiv)
+  else None
+
+/// Verify that a decoded JSON response actually ran the requested verify mode,
+/// step bound, and induction setting.
+pub verified def verifyResponseMatchesRequest(
+    req: VerifyRequest,
+    respMode: VerifyMode,
+    respHasSteps: Bool,
+    respSteps: Int,
+    respHasInduction: Bool,
+    respInduction: Bool
+): Bool
+    ensures ok -> ok <==> (
+        respMode == req.vrMode
+        && (req.vrMode != VmProtocol || (
+            respHasSteps
+            && respSteps == req.vrSteps
+            && respHasInduction
+            && respInduction == req.vrInduction
+        ))
+    )
+= respMode == req.vrMode
+    && (req.vrMode != VmProtocol || (
+        respHasSteps
+        && respSteps == req.vrSteps
+        && respHasInduction
+        && respInduction == req.vrInduction
+    ))
 
 /// Parse an obligation `status` string from `sidra verify --json` schema v2.
 pub verified def parseObStatus(raw: String): Option ObStatus
@@ -566,6 +679,23 @@ pub verified def parseObStatus(raw: String): Option ObStatus
   else if (raw == "failed") Some(ObFailed)
   else if (raw == "unknown") Some(ObUnknown)
   else None
+
+/// Ensure an obligation's `status` and `verdict` agree (`src/verify/solver.sdr`:
+/// `ObProved -> "proved"`, `ObProvedBounded -> "proved_bounded"`,
+/// `ObFailed -> "refuted"`, `ObUnknown -> "unknown"`).
+pub verified def obStatusVerdictConsistent(st: ObStatus, verdict: String): Bool
+    ensures ok -> match st {
+        ObProved -> (ok <==> verdict == "proved"),
+        ObProvedBounded -> (ok <==> verdict == "proved_bounded"),
+        ObFailed -> (ok <==> verdict == "refuted"),
+        ObUnknown -> (ok <==> verdict == "unknown"),
+    }
+= match st {
+    ObProved -> verdict == "proved",
+    ObProvedBounded -> verdict == "proved_bounded",
+    ObFailed -> verdict == "refuted",
+    ObUnknown -> verdict == "unknown",
+}
 
 /// Initial zeroed obligation counter state.
 pub verified def emptyVerifyTally(): VerifyTally
@@ -629,20 +759,29 @@ pub verified def stepVerifyTally(t: VerifyTally, st: ObStatus): VerifyTally
     },
 }
 
-/// Check schema v2 consistency between header fields and tallied obligation entries.
+/// Check schema v2 consistency across request binding, target file identity,
+/// header counts, `ok` flag, and tallied obligation entries.
 pub verified def verifySchemaConsistent(
     schemaVersion: Int,
+    req: VerifyRequest,
+    respMode: VerifyMode,
+    respHasSteps: Bool,
+    respSteps: Int,
+    respHasInduction: Bool,
+    respInduction: Bool,
     headerOk: Bool,
     headerProved: Int,
     headerProvedBounded: Int,
     headerFailed: Int,
     headerUnknown: Int,
     tally: VerifyTally,
-    fileMatches: Bool
+    actualFile: String,
+    expectedFile: String
 ): Bool
     ensures ok -> ok <==> (
         schemaVersion == 2
-        && fileMatches
+        && actualFile == expectedFile
+        && verifyResponseMatchesRequest(req, respMode, respHasSteps, respSteps, respHasInduction, respInduction)
         && headerProved >= 0
         && headerProvedBounded >= 0
         && headerFailed >= 0
@@ -654,7 +793,8 @@ pub verified def verifySchemaConsistent(
         && (headerOk <==> (headerFailed == 0 && headerUnknown == 0))
     )
 = schemaVersion == 2
-    && fileMatches
+    && actualFile == expectedFile
+    && verifyResponseMatchesRequest(req, respMode, respHasSteps, respSteps, respHasInduction, respInduction)
     && headerProved >= 0
     && headerProvedBounded >= 0
     && headerFailed >= 0
@@ -744,15 +884,16 @@ pub verified def evalCompileStepVerdict(exec: ExecOutcome): FailReason
 
 /// Single-source-of-truth verdict matrix across all 6 test modes.
 /// Explicitly matches every `TestMode` and `ExecOutcome` variant without catch-alls.
-/// Enforces exact `<==>` pass conditions and guarantees signals/timeouts/spawn
-/// errors never pass in any mode.
+/// Takes `actualCheckFile` and `expectedCheckFile` directly so target identity
+/// verification is part of the proven decision kernel.
 pub verified def evalModeVerdict(
     mode: TestMode,
     exec: ExecOutcome,
     stdoutMatch: Bool,
     stderrMatch: Bool,
     checkJsonValid: Bool,
-    checkFileMatches: Bool,
+    actualCheckFile: String,
+    expectedCheckFile: String,
     checkOk: Bool,
     checkHasErrors: Bool,
     irExpectMatch: Bool,
@@ -770,9 +911,9 @@ pub verified def evalModeVerdict(
                 ModeRun ->
                     (r == FrNone <==> (code == 0 && stdoutMatch && stderrMatch)),
                 ModeCheck ->
-                    (r == FrNone <==> (code == 0 && checkJsonValid && checkFileMatches && checkOk && !checkHasErrors && stderrMatch)),
+                    (r == FrNone <==> (code == 0 && checkJsonValid && actualCheckFile == expectedCheckFile && checkOk && !checkHasErrors && stderrMatch)),
                 ModeCheckFail ->
-                    (r == FrNone <==> (code == 1 && checkJsonValid && checkFileMatches && !checkOk && checkHasErrors && stderrMatch)),
+                    (r == FrNone <==> (code == 1 && checkJsonValid && actualCheckFile == expectedCheckFile && !checkOk && checkHasErrors && stderrMatch)),
                 ModeIr ->
                     (r == FrNone <==> (code == 0 && irExpectMatch && irForbidClean && stderrMatch)),
                 ModeVerifyOk ->
@@ -781,7 +922,7 @@ pub verified def evalModeVerdict(
                     (r == FrNone <==> (code == 1 && verifySchemaOk && !verifyJsonOk && verifyFailMatched && stderrMatch)),
             },
         }
-        && ((mode == ModeCheckFail && exec == ExExited(0) && checkJsonValid && checkFileMatches && checkOk) ==> r == FrUnexpectedSuccess)
+        && ((mode == ModeCheckFail && exec == ExExited(0) && checkJsonValid && actualCheckFile == expectedCheckFile && checkOk) ==> r == FrUnexpectedSuccess)
         && ((mode == ModeVerifyFail && exec == ExExited(0)) ==> r == FrUnexpectedSuccess)
 = match exec {
     ExTimedOut -> FrTimeout,
@@ -795,7 +936,7 @@ pub verified def evalModeVerdict(
             else FrNone,
         ModeCheck ->
             if (!checkJsonValid) (if (code != 0) FrNonZeroExit else FrCheckInvalidJson)
-            else if (!checkFileMatches) FrCheckFileMismatch
+            else if (actualCheckFile != expectedCheckFile) FrCheckFileMismatch
             else if (!checkOk) FrCheckOkMismatch
             else if (checkHasErrors) FrCheckOkMismatch
             else if (code != 0) FrNonZeroExit
@@ -803,7 +944,7 @@ pub verified def evalModeVerdict(
             else FrNone,
         ModeCheckFail ->
             if (!checkJsonValid) FrCheckInvalidJson
-            else if (!checkFileMatches) FrCheckFileMismatch
+            else if (actualCheckFile != expectedCheckFile) FrCheckFileMismatch
             else if (code == 0 && checkOk) FrUnexpectedSuccess
             else if (code != 1) FrNonZeroExit
             else if (checkOk) FrCheckOkMismatch
