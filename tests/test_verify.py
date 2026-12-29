@@ -1394,12 +1394,17 @@ def _submit_d1_tasks(
         (repo_root / "src" / "core" / "rc" / "cycle_kernel.sdr", [
             "rcTypeMayFormCycleDecision",
         ], 1),
+        (repo_root / "src" / "infer" / "kernel.sdr", [
+            "tyIsZonkFixedLeaf", "tyIsZonkFixedC1", "tyIsZonkFixedPoint",
+            "tySubstGroundSlotStep",
+        ], 4),
         (repo_root / "src" / "codegen" / "rc_layout.sdr", [
             "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
             "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcPtrSiteInlineStep",
+            "rcPtrDefaultSiteInlineStep", "rcDropPtrDispatchStep", "rcDropPtrDefaultDispatchStep",
             "rcDropDescChildPolicy", "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
             "rcDescEntryCanReuse",
-        ], 14),
+        ], 23),
     ]:
         futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
 
@@ -3849,7 +3854,99 @@ def _submit_d1_rc_w1_w3(
                 "    let lim = if (loopDepth > 0) loopBudget else if (isSelfRec) recBudget else 0;\n    if (!mayCycle && usedInFn <= lim) (RcCallInline, usedInFn + 1)",
                 "rcPtrSiteInlineStep",
             ),
+            (
+                "w2b_drop_dispatch_allows_freestanding",
+                "= if (isFreestanding || modeIsNone) (RdpSkip, usedInFn)",
+                "= if (modeIsNone) (RdpSkip, usedInFn)",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_drop_dispatch_uses_tls_when_absent",
+                "          RcCallOutline -> (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),",
+                "          RcCallOutline -> (RdpOutlineTls, nextUsed),",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_drop_dispatch_inlines_cyclic",
+                "          loopDepth, isSelfRec, mayCycle, usedInFn, loopBudget, recBudget",
+                "          loopDepth, isSelfRec, false, usedInFn, loopBudget, recBudget",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_drop_dispatch_over_loop_cap",
+                "          RcCallOutline -> (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),",
+                "          RcCallOutline -> if (!mayCycle && loopDepth > 0 && usedInFn == loopBudget && loopBudget == 6) (if (hasCallerTls) RdpInlineTls else RdpInlineNoTls, usedInFn + 1) else (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_drop_dispatch_over_rec_cap",
+                "          RcCallOutline -> (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),",
+                "          RcCallOutline -> if (!mayCycle && loopDepth == 0 && isSelfRec && usedInFn == recBudget && recBudget == 4) (if (hasCallerTls) RdpInlineTls else RdpInlineNoTls, usedInFn + 1) else (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_drop_dispatch_ignores_loop_priority",
+                "          loopDepth, isSelfRec, mayCycle, usedInFn, loopBudget, recBudget",
+                "          0, isSelfRec, mayCycle, usedInFn, loopBudget, recBudget",
+                "rcDropPtrDispatchStep",
+            ),
+            (
+                "w2b_default_loop_budget_7",
+                "pub def rcDefaultPtrLoopInlineBudget(): Int = 6",
+                "pub def rcDefaultPtrLoopInlineBudget(): Int = 7",
+                "rcDropPtrDefaultDispatchStep",
+            ),
+            (
+                "w2b_default_rec_budget_5",
+                "pub def rcDefaultPtrRecInlineBudget(): Int = 4",
+                "pub def rcDefaultPtrRecInlineBudget(): Int = 5",
+                "rcDropPtrDefaultDispatchStep",
+            ),
         ]
+
+        unify_path = repo_root / "src" / "infer" / "kernel.sdr"
+        unify_base = unify_path.read_text(encoding="utf-8")
+        w2b_ground_mutants = [
+            (
+                "w2b_fixed_leaf_accepts_fresh",
+                "    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "    TyFresh(_) -> true,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "tyIsZonkFixedLeaf",
+            ),
+            (
+                "w2b_fixed_leaf_accepts_mode",
+                "    TyVoid -> true,\n    TyCon(c) -> c != \"$Mode\",\n    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "    TyVoid -> true,\n    TyCon(_) -> true,\n    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "tyIsZonkFixedLeaf",
+            ),
+            (
+                "w2b_fixed_point_skips_comp_arg",
+                "    TyComp(f, a) ->\n        tyIsZonkFixedLeaf(f) && tyIsZonkFixedC1(a),",
+                "    TyComp(f, _) ->\n        tyIsZonkFixedLeaf(f),",
+                "tyIsZonkFixedPoint",
+            ),
+            (
+                "w2b_ground_unbind_leaves_ground_true",
+                "    TgaUnbind -> (false, false),",
+                "    TgaUnbind -> (false, true),",
+                "tySubstGroundSlotStep",
+            ),
+            (
+                "w2b_ground_bind_ignores_val_ground",
+                "    TgaBind(vg) -> (true, vg),",
+                "    TgaBind(_) -> (true, true),",
+                "tySubstGroundSlotStep",
+            ),
+            (
+                "w2b_ground_restore_keeps_stale_ground",
+                "        if (hp) (true, pvg)",
+                "        if (hp) (true, curGround)",
+                "tySubstGroundSlotStep",
+            ),
+        ]
+        for mname, old_s, new_s, fn_nm in w2b_ground_mutants:
+            assert unify_base.count(old_s) == 1, f"Wave 2B unify mutant anchor not unique ({unify_base.count(old_s)}): {mname}"
+            pool.submit(_run_track_a_kernel_mutant, unify_base, mname, old_s, new_s, fn_nm, name=f"d1_w2b:ground:{mname}", weight=8)
 
         def _run_p4_layout_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
             assert old_s in rc_layout_base, f"Wave P4 rc_layout mutant anchor missing: {mname}"

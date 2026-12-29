@@ -18,6 +18,7 @@ cp src/host_path.sdr "$FM_UNIT/src/host_path.sdr"
 cp src/diag.sdr "$FM_UNIT/src/diag.sdr"
 cp src/sym.sdr "$FM_UNIT/src/sym.sdr"
 cp src/builtins.sdr "$FM_UNIT/src/builtins.sdr"
+cp src/infer/kernel.sdr "$FM_UNIT/src/infer/kernel.sdr"
 cp src/infer/pass6_kernel.sdr "$FM_UNIT/src/infer/pass6_kernel.sdr"
 cp src/infer/unify.sdr "$FM_UNIT/src/infer/unify.sdr"
 cat > "$FM_UNIT/src/parser.sdr" << 'EOF'

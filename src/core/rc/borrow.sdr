@@ -26,6 +26,7 @@ use ast.{
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst}
 use infer.unify.{buildPairMap}
 use call_graph.{foldScc}
+use sym.{SymId, SymTable, symTableWithCapacity, symIntern, symLookup, symResolve, symIdRaw, symInvalid}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, TaggedTerm, CoreArm, ScopeRegion,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
@@ -76,8 +77,7 @@ pub def collectDirectLocalCells(prog: CoreProgram, fd: FunDef): Map String Bool 
         nm == "$gs$cellSet" || (cellSetUnshadowed && nm == "cellSet");
 
     let bindCounts: Map String Int = mapNew();
-    let bumpBind = (nm: String) ->
-        mapInsert(bindCounts, nm, (mapGet(bindCounts, nm) ?? 0) + 1);
+    let bumpBind = (nm: String) -> mapInsert(bindCounts, nm, (mapGet(bindCounts, nm) ?? 0) + 1);
     forEach(fd.fnParams, (p: VarDecl) -> bumpBind(p.vname));
     forEach(fd.fnFvs, (fv: VarDecl) -> bumpBind(fv.vname));
 
@@ -113,11 +113,12 @@ pub def collectDirectLocalCells(prog: CoreProgram, fd: FunDef): Map String Bool 
         mapForEach(cands, (nm, _) ->
             if ((mapGet(bindCounts, nm) ?? 0) != 1) mapInsert(bad, nm, true)
         );
+        let markIfCand = (nm: String) -> if (mapContains(cands, nm)) mapInsert(bad, nm, true);
         let checkUses = (tm: TaggedTerm) -> {
             let rec = (t: TaggedTerm) -> match t.tnode {
-                TmVar(v) -> if (mapContains(cands, v)) mapInsert(bad, v, true),
+                TmVar(v) -> markIfCand(v),
                 TmMakeCls(_, cls, cont) -> {
-                    forEach(cls.clsFvs, fv -> if (mapContains(cands, fv)) mapInsert(bad, fv, true));
+                    forEach(cls.clsFvs, markIfCand);
                     rec(cont)
                 },
                 TmApplyDir(vd, args) if (isCellGetName(vd.vname)) -> match args {
@@ -439,22 +440,22 @@ def collectStackVarsAndPropagatePins(
 
 def collectDirectCalleesForScc(
     tm: TaggedTerm,
-    fnIdMap: Map String Int,
+    fnSyms: SymTable,
     out: Cell (List Int),
-    seen: Map Int Bool
+    seen: Map SymId Bool
 ): Void = {
     match tm.tnode {
-        TmApplyDir(vd, _) -> match mapGet(fnIdMap, vd.vname) {
-            Some(cid) ->
-                if (!mapContains(seen, cid)) {
-                    mapInsert(seen, cid, true);
-                    out <- Cons(cid, @out)
+        TmApplyDir(vd, _) -> match symLookup(fnSyms, vd.vname) {
+            Some(sid) ->
+                if (!mapContains(seen, sid)) {
+                    mapInsert(seen, sid, true);
+                    out <- Cons(symIdRaw(sid), @out)
                 },
             None -> (),
         },
         _ -> (),
     };
-    eachChild(tm, c -> collectDirectCalleesForScc(c, fnIdMap, out, seen))
+    eachChild(tm, c -> collectDirectCalleesForScc(c, fnSyms, out, seen))
 }
 
 def listNthBorrowMode(ms: List BorrowMode, idx: Int): BorrowMode = {
@@ -1736,13 +1737,14 @@ pub def collectJoinJumpOrigins(
 def propagateCyclicTailEdgesForFn(
     ctx: RcClassifyCtx,
     prog: CoreProgram,
+    fnSyms: SymTable,
     fnName: String,
     fd: FunDef,
-    sccSet: Map String Bool,
+    sccSet: Map SymId Bool,
     closureEntries: Map String Bool,
     fnParamModes: Map String (List BorrowMode),
     fnPinnedMap: Map String (List Bool),
-    onFnModeChanged: (String, Bool) -> Void,
+    onFnModeChanged: (SymId, Bool) -> Void,
     changed: Cell Bool
 ): Void = {
     let originEnv: Map String (ValueOrigin, Bool) = mapNew();
@@ -1772,39 +1774,41 @@ def propagateCyclicTailEdgesForFn(
         originEnv,
         fd.fnBody,
         (callee: String, argFacts: List (ValueOrigin, Bool)) -> {
-            if (mapContains(sccSet, callee)) {
-                forEach(mapGet(prog.coreFns, callee), (cfd: FunDef) -> {
-                    let cIsCls = mapContains(closureEntries, callee);
-                    let cModes = mapGet(fnParamModes, callee) ?? Nil;
-                    let cPins = mapGet(fnPinnedMap, callee) ?? Nil;
-                    let nextRevInitial: (List BorrowMode) = Nil;
-                    let aCur = cell argFacts;
-                    let pCur = cell cfd.fnParams;
-                    let mC = cell cModes;
-                    let pinC = cell cPins;
-                    let (nextRev, modAny) = for (nextRev: (List BorrowMode) = nextRevInitial, modAny = false) {
-                        if (match @mC { Nil -> false, _ -> true }) {
-                            let cm = match @mC { Cons(m, r) -> { mC <- r; m }, Nil -> BmNone };
-                            let pin = match @pinC { Cons(b, r) -> { pinC <- r; b }, Nil -> false };
-                            let pRc = match @pCur {
-                                Cons(pvd, r) -> { pCur <- r; rcTypeMode(ctx, schemeBody(pvd.vscm)) },
-                                Nil -> RcNone,
-                            };
-                            let (argOrig, argRel) = match @aCur {
-                                Cons(af, r) -> { aCur <- r; af },
-                                Nil -> (VoImmortal, false),
-                            };
-                            let nm = rcCyclicEdgeStepMode(pRc, cm, pin || cIsCls, argOrig, argRel);
-                            let modAny = if (nm != cm)  true else modAny;
-                            continue(Cons(nm, nextRev), modAny)
-                        } else (nextRev, modAny)
-                    };
-                    if (modAny) {
-                        mapInsert(fnParamModes, callee, listRev(nextRev));
-                        changed <- true
-                    };
-                    onFnModeChanged(callee, modAny)
-                })
+            match symLookup(fnSyms, callee) {
+                Some(calleeSym) if (mapContains(sccSet, calleeSym)) ->
+                    forEach(mapGet(prog.coreFns, callee), (cfd: FunDef) -> {
+                        let cIsCls = mapContains(closureEntries, callee);
+                        let cModes = mapGet(fnParamModes, callee) ?? Nil;
+                        let cPins = mapGet(fnPinnedMap, callee) ?? Nil;
+                        let nextRevInitial: (List BorrowMode) = Nil;
+                        let aCur = cell argFacts;
+                        let pCur = cell cfd.fnParams;
+                        let mC = cell cModes;
+                        let pinC = cell cPins;
+                        let (nextRev, modAny) = for (nextRev: (List BorrowMode) = nextRevInitial, modAny = false) {
+                            if (match @mC { Nil -> false, _ -> true }) {
+                                let cm = match @mC { Cons(m, r) -> { mC <- r; m }, Nil -> BmNone };
+                                let pin = match @pinC { Cons(b, r) -> { pinC <- r; b }, Nil -> false };
+                                let pRc = match @pCur {
+                                    Cons(pvd, r) -> { pCur <- r; rcTypeMode(ctx, schemeBody(pvd.vscm)) },
+                                    Nil -> RcNone,
+                                };
+                                let (argOrig, argRel) = match @aCur {
+                                    Cons(af, r) -> { aCur <- r; af },
+                                    Nil -> (VoImmortal, false),
+                                };
+                                let nm = rcCyclicEdgeStepMode(pRc, cm, pin || cIsCls, argOrig, argRel);
+                                let modAny = if (nm != cm) true else modAny;
+                                continue(Cons(nm, nextRev), modAny)
+                            } else (nextRev, modAny)
+                        };
+                        if (modAny) {
+                            mapInsert(fnParamModes, callee, listRev(nextRev));
+                            changed <- true
+                        };
+                        onFnModeChanged(calleeSym, modAny)
+                    }),
+                _ -> (),
             }
         },
         (_, _) -> ()
@@ -1942,17 +1946,23 @@ pub def inferRcBorrowsIncrementalWithExports(
         )
     };
 
-    // Build dense 0..N-1 call graph and run callees-first Tarjan SCC fixed point.
-    let nFns = listLen(prog.coreFnNames);
-    let fnIdMap: Map String Int = mapWithCapacity(nFns + 16);
-    let idToFn: MutArray String = arrayNew(if (nFns > 0) nFns else 1, "");
-    let idx = cell 0;
+    // Build dense 0..N-1 call graph backed by transparent `SymId` (deduplicated 1-to-1 by `symIdRaw`)
+    // and run callees-first Tarjan SCC fixed point.
+    let rawNFns = listLen(prog.coreFnNames);
+    let fnSyms = symTableWithCapacity(rawNFns + 16);
+    let idToFn: MutArray String = arrayNew(if (rawNFns > 0) rawNFns else 1, "");
+    let idToSym: MutArray SymId = arrayNew(if (rawNFns > 0) rawNFns else 1, symInvalid());
+    let nFnsCell = cell 0;
     forEach(prog.coreFnNames, fnm -> {
-        let i = @idx;
-        mapInsert(fnIdMap, fnm, i);
-        arraySet(idToFn, i, fnm);
-        idx <- i + 1
+        let sid = symIntern(fnSyms, fnm);
+        let id = symIdRaw(sid);
+        if (id == @nFnsCell) {
+            arraySet(idToFn, id, fnm);
+            arraySet(idToSym, id, sid);
+            nFnsCell <- id + 1
+        }
     });
+    let nFns = @nFnsCell;
 
     let cyclicFns: Map String Bool = mapWithCapacity(64);
     let adj: MutArray (List Int) = arrayNew(if (nFns > 0) nFns else 1, Nil);
@@ -1963,8 +1973,8 @@ pub def inferRcBorrowsIncrementalWithExports(
                 let fnm = arrayGet(idToFn, cur);
                 forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
                     let outs: Cell (List Int) = cell Nil;
-                    let seen: Map Int Bool = mapNew();
-                    collectDirectCalleesForScc(fd.fnBody, fnIdMap, outs, seen);
+                    let seen: Map SymId Bool = mapNew();
+                    collectDirectCalleesForScc(fd.fnBody, fnSyms, outs, seen);
                     arraySet(adj, cur, @outs)
                 });
                 continue(cur + 1)
@@ -1973,13 +1983,13 @@ pub def inferRcBorrowsIncrementalWithExports(
 
         let _ = foldScc(adj, (), (_, members: List Int, sccSize: Int) -> {
             let isCyclicScc = cell false;
-            let sccSet: Map String Bool = mapNew();
+            let sccSet: Map SymId Bool = mapNew();
             if (sccSize > 1) {
                 isCyclicScc <- true;
                 forEach(members, mid -> {
                     let nm = arrayGet(idToFn, mid);
                     mapInsert(cyclicFns, nm, true);
-                    mapInsert(sccSet, nm, true)
+                    mapInsert(sccSet, arrayGet(idToSym, mid), true)
                 })
             } else {
                 forEach(members, mid ->
@@ -1987,45 +1997,45 @@ pub def inferRcBorrowsIncrementalWithExports(
                         let nm = arrayGet(idToFn, mid);
                         isCyclicScc <- true;
                         mapInsert(cyclicFns, nm, true);
-                        mapInsert(sccSet, nm, true)
+                        mapInsert(sccSet, arrayGet(idToSym, mid), true)
                     }
                 )
             };
-            let tailDirty: Map String Bool = mapNew();
-            let sccCallers: Map String (Map String Bool) = mapNew();
+            let tailDirty: Map SymId Bool = mapNew();
+            let sccCallers: Map SymId (Map SymId Bool) = mapNew();
             if (@isCyclicScc) {
                 forEach(members, mid -> {
-                    let callerNm = arrayGet(idToFn, mid);
-                    mapInsert(tailDirty, callerNm, true);
+                    let callerSym = arrayGet(idToSym, mid);
+                    mapInsert(tailDirty, callerSym, true);
                     forEach(arrayGet(adj, mid), cid -> {
-                        let calleeNm = arrayGet(idToFn, cid);
-                        if (mapContains(sccSet, calleeNm)) {
-                            let cm = match mapGet(sccCallers, calleeNm) {
+                        let calleeSym = arrayGet(idToSym, cid);
+                        if (mapContains(sccSet, calleeSym)) {
+                            let cm = match mapGet(sccCallers, calleeSym) {
                                 Some(m) -> m,
                                 None -> {
-                                    let m: Map String Bool = mapNew();
-                                    mapInsert(sccCallers, calleeNm, m);
+                                    let m: Map SymId Bool = mapNew();
+                                    mapInsert(sccCallers, calleeSym, m);
                                     m
                                 },
                             };
-                            mapInsert(cm, callerNm, true)
+                            mapInsert(cm, callerSym, true)
                         }
                     })
                 })
             };
-            let enqueueSccTailDeps = (changedFn: String, didChange: Bool) ->
+            let enqueueSccTailDeps = (changedSym: SymId, didChange: Bool) ->
                 if (@isCyclicScc) {
-                    let callersOpt = mapGet(sccCallers, changedFn);
+                    let callersOpt = mapGet(sccCallers, changedSym);
                     forEach(members, mid -> {
-                        let cand = arrayGet(idToFn, mid);
-                        let isSelf = cand == changedFn;
+                        let candSym = arrayGet(idToSym, mid);
+                        let isSelf = candSym == changedSym;
                         let isCaller = match callersOpt {
-                            Some(cs) -> mapContains(cs, cand),
+                            Some(cs) -> mapContains(cs, candSym),
                             None -> false,
                         };
-                        let wasDirty = mapContains(tailDirty, cand);
+                        let wasDirty = mapContains(tailDirty, candSym);
                         if (rcSccTailDirtyEnqueue(didChange, isSelf, isCaller, wasDirty) && !wasDirty) {
-                            mapInsert(tailDirty, cand, true)
+                            mapInsert(tailDirty, candSym, true)
                         }
                     })
                 };
@@ -2035,17 +2045,19 @@ pub def inferRcBorrowsIncrementalWithExports(
                     changed <- false;
                     if (@isCyclicScc && mapLen(tailDirty) > 0) {
                         let dirtyList = vecToList(mapEntries(tailDirty));
-                        forEach(dirtyList, ((fnm, _)) -> { let _ = mapRemove(tailDirty, fnm); () });
-                        forEach(dirtyList, ((fnm, _)) ->
+                        forEach(dirtyList, ((sid, _)) -> { let _ = mapRemove(tailDirty, sid); () });
+                        forEach(dirtyList, ((sid, _)) -> {
+                            let fnm = symResolve(fnSyms, sid);
                             forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
                                 propagateCyclicTailEdgesForFn(
-                                    ctx, prog, fnm, fd, sccSet, closureEntries, fnParamModes, fnPinnedMap, enqueueSccTailDeps, changed
+                                    ctx, prog, fnSyms, fnm, fd, sccSet, closureEntries, fnParamModes, fnPinnedMap, enqueueSccTailDeps, changed
                                 )
                             )
-                        )
+                        })
                     };
                     forEach(members, mid -> {
                         let fnm = arrayGet(idToFn, mid);
+                        let fnSym = arrayGet(idToSym, mid);
                         forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
                             let curModes = mapGet(fnParamModes, fnm) ?? Nil;
                             let pins = mapGet(fnPinnedMap, fnm) ?? Nil;
@@ -2095,7 +2107,7 @@ pub def inferRcBorrowsIncrementalWithExports(
                                 if (@fnChanged) {
                                     mapInsert(fnParamModes, fnm, listRev(@nextRev))
                                 };
-                                enqueueSccTailDeps(fnm, @fnChanged)
+                                enqueueSccTailDeps(fnSym, @fnChanged)
                             }
                         })
                     });
@@ -2118,7 +2130,7 @@ pub def inferRcBorrowsIncrementalWithExports(
         // Seed cross-bucket clean stubs (in `prog.coreFns` but not in `prog.coreFnNames`)
         // using the verified `rcIncCalleeMayWriteCell` fail-closed decision kernel.
         forEach(vecToList(mapEntries(prog.coreFns)), ((fnm, _)) ->
-            if (!mapContains(fnIdMap, fnm)) {
+            if (match symLookup(fnSyms, fnm) { Some(_) -> false, None -> true }) {
                 if (rcIncCalleeMayWriteCell(false, false, hasCachedWrites, mapContains(cachedWritesMap, fnm))) {
                     mapInsert(fnWritesRcCell, fnm, true)
                 }
@@ -2148,7 +2160,7 @@ pub def inferRcBorrowsIncrementalWithExports(
                             }
                         } else if (mapContains(prog.coreExterns, cn) || strStartsWith(cn, "__conc") || strStartsWith(cn, "__eff")) {
                             hit <- true
-                        } else if (devAllOwned && !mapContains(fnIdMap, cn) && mapContains(prog.coreFns, cn)) {
+                        } else if (devAllOwned && (match symLookup(fnSyms, cn) { Some(_) -> false, None -> true }) && mapContains(prog.coreFns, cn)) {
                             if (rcIncCalleeMayWriteCell(false, false, hasCachedWrites, mapContains(cachedWritesMap, cn))) {
                                 hit <- true
                             }
