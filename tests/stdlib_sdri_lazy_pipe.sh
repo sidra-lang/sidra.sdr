@@ -587,4 +587,70 @@ if [ "$EFF_OUT" != "ok" ]; then
     exit 1
 fi
 
-echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, sys bake JOBS=1/4 effect parity, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
+# 17. Prebaked builtin `ItExtern` preserves `sfIsBuiltinStdlib` (`extIsStdlib == true`) on WasmGC
+# without relaxing user-code `extern` validation (`extIsStdlib == false`).
+cat > "$TMP_DIR/wgc_builtin_exit.sdr" << 'EOF'
+use sys.proc.exit
+def main(): Void = {
+    let c = cell false;
+    if (@c) exit(0) else ()
+}
+EOF
+WGC_EXIT_TRACE="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_builtin_exit.sdr" -o "$TMP_DIR/wgc_builtin_exit.wasm" 2>&1)"
+case "$WGC_EXIT_TRACE" in
+    *"[loader-prebaked] mod=sys.proc"*) ;;
+    *) echo "FAIL [wgc_builtin_exit_trace]: expected prebaked sys.proc, got: $WGC_EXIT_TRACE" >&2; exit 1 ;;
+esac
+if ! grep -q "exit(c)" "$TMP_DIR/wgc_builtin_exit.mjs" || grep -q "env:" "$TMP_DIR/wgc_builtin_exit.mjs"; then
+    echo "FAIL [wgc_builtin_exit_glue]: expected builtin sidra.exit import without env host import, got:" >&2
+    cat "$TMP_DIR/wgc_builtin_exit.mjs" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    node "$TMP_DIR/wgc_builtin_exit.mjs"
+fi
+
+cat > "$TMP_DIR/wgc_builtin_rc_trim.sdr" << 'EOF'
+use sys.rc.trim
+def main(): Void = trim()
+EOF
+WGC_RC_OUT="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_builtin_rc_trim.sdr" -o "$TMP_DIR/wgc_builtin_rc_trim.wasm" 2>&1 || true)"
+case "$WGC_RC_OUT" in
+    *"[loader-prebaked] mod=sys.rc"*"WasmGC target does not support extern 'rc_trim' (declared as 'sys.rc.c_rc_trim')"*) ;;
+    *) echo "FAIL [wgc_builtin_rc_trim]: expected prebaked sys.rc + stdlib extern classification, got: $WGC_RC_OUT" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_bad_extern_rc.sdr" << 'EOF'
+extern "rc_mark_immortal" def myMark(x: Option Int): Void
+def main(): Void = myMark(None)
+EOF
+WGC_UBAD1="$( "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_bad_extern_rc.sdr" -o "$TMP_DIR/wgc_user_bad_extern_rc.wasm" 2>&1 || true )"
+case "$WGC_UBAD1" in
+    *"unsupported parameter type in WasmGC host extern"*) ;;
+    *) echo "FAIL [wgc_user_bad_extern_rc]: expected user extern with Option Int to be rejected, got: $WGC_UBAD1" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_bad_extern_custom.sdr" << 'EOF'
+extern "my_bad_host" def myBad(x: Option Int): Void
+def main(): Void = myBad(None)
+EOF
+WGC_UBAD2="$( "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_bad_extern_custom.sdr" -o "$TMP_DIR/wgc_user_bad_extern_custom.wasm" 2>&1 || true )"
+case "$WGC_UBAD2" in
+    *"unsupported parameter type in WasmGC host extern"*) ;;
+    *) echo "FAIL [wgc_user_bad_extern_custom]: expected custom user extern with Option Int to be rejected, got: $WGC_UBAD2" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_exit.sdr" << 'EOF'
+extern "exit" def userExit(code: Int32): Void
+def main(): Void = {
+    let c = cell false;
+    if (@c) userExit(0) else ()
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_exit.sdr" -o "$TMP_DIR/wgc_user_exit.wasm" >/dev/null
+if ! grep -q 'env:' "$TMP_DIR/wgc_user_exit.mjs" || grep -q 'exit(c)' "$TMP_DIR/wgc_user_exit.mjs"; then
+    echo "FAIL [wgc_user_exit]: expected user extern \"exit\" to remain an env host import, not sidra.exit" >&2
+    exit 1
+fi
+
+echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, sys bake JOBS=1/4 effect parity, prebaked ItExtern extIsStdlib, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
