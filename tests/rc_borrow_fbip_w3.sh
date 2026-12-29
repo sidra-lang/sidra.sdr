@@ -175,9 +175,8 @@ for ln in body.splitlines()[1:]:
         raise AssertionError(f"evalCtx unexpectedly dropped borrowed ctx param {p0_name}: {ln}")
 PY
 
-# 2. Genuine joinrec FBIP in-place reuse: local Cell loop forces Core `joinrec` with
-#    `let xs = __tr_lp_xs_0; ... match xs`; verify `revLoop` IR contains reset + reuse_take
-#    AND `threadAllocCount()` delta for 2000-node reversal is strictly 0!
+# 2. List reversal must carry both lists on recursive join edges, use reset
+#    and reuse_take, and allocate zero objects for 2000 unique nodes.
 cat > "$TMP_DIR/joinrec_fbip.sdr" << 'EOF'
 use std.str.intToStr
 use sys.rc.{liveBytes, trim, threadAllocCount}
@@ -190,11 +189,10 @@ data IntList {
 def buildList(n: Int, acc: IntList): IntList =
     if (n <= 0) acc else buildList(n - 1, ICons(n, acc))
 
-def revLoop(xs: IntList, acc: IntList): IntList = {
-    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
+def revLoop(xs: IntList, acc: IntList): IntList = for (xs = xs, acc = acc) {
     match xs {
         INil -> acc,
-        ICons(h, t) -> revLoop(t, ICons(h + c - 1, acc)),
+        ICons(h, t) -> continue(t, ICons(h, acc)),
     }
 }
 
@@ -235,6 +233,7 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'^define [^\n]*@"?[^"( ]*revLoop[^"( ]*"?\([^)]*.*?\n\}', ir, re.M | re.S)
 assert m, "revLoop definition not found in joinrec_fbip.ll"
 rev_ir = m.group(0)
+assert "joinrec." in rev_ir and "phi ptr" in rev_ir, f"expected recursive join parameters in revLoop:\n{rev_ir}"
 assert "__sdr_rc_reuse_take" in rev_ir, f"expected FBIP __sdr_rc_reuse_take inside revLoop:\n{rev_ir}"
 assert "__sdr_rc_reset_" in rev_ir, f"expected FBIP __sdr_rc_reset_ inside revLoop:\n{rev_ir}"
 PY
@@ -724,19 +723,16 @@ def keep4Len(k: Keep4): Int = match k {{
     Keep4(a, b, c, d) -> strLen(a) + strLen(b) + strLen(c) + strLen(d),
 }}
 
-def innerLoop(k: Int, s: String, acc: Int): Int = {{
-    for (c = 0) {{ if (c < 1) continue(c + 1) }};
-    if (k <= 0) acc else innerLoop(k - 1, s, acc + strLen(s))
+def innerLoop(k: Int, s: String, acc: Int): Int = for (left = k, total = acc) {{
+    if (left <= 0) total else continue(left - 1, total + strLen(s))
 }}
 
-def midLoop(j: Int, k: Int, s: String, acc: Int): Int = {{
-    for (c = 0) {{ if (c < 1) continue(c + 1) }};
-    if (j <= 0) acc else midLoop(j - 1, k, s, innerLoop(k, s, acc))
+def midLoop(j: Int, k: Int, s: String, acc: Int): Int = for (left = j, total = acc) {{
+    if (left <= 0) total else continue(left - 1, innerLoop(k, s, total))
 }}
 
-def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = {{
-    for (c = 0) {{ if (c < 1) continue(c + 1) }};
-    if (i <= 0) acc else outerLoop(i - 1, j, k, s, midLoop(j, k, s, acc))
+def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = for (left = i, total = acc) {{
+    if (left <= 0) total else continue(left - 1, midLoop(j, k, s, total))
 }}
 
 def main(): Void = {{
@@ -762,7 +758,7 @@ if [ "$OUT_WIDE" != "$EXP_WIDE" ]; then
 fi
 
 # 10. R2 P1-A regression: joinrec cross-slot projection from a reused/owned loop slot
-#     (`Step(h, t) -> step(t, h, Step(..., acc))`) on unique, shared, and shadowed-binder inputs.
+#     (`Step(h, t) -> continue(t, h, Step(..., acc))`) on unique, shared, and shadowed-binder inputs.
 cat > "$TMP_DIR/r2_p1a_cross.sdr" << 'EOF'
 use std.str.intToStr
 use sys.rc.{liveBytes, trim}
@@ -772,27 +768,24 @@ data Chain { End, Step(String, Chain) }
 def mk(n: Int, acc: Chain): Chain =
     if (n <= 0) acc else mk(n - 1, Step(intToStr(n), acc))
 
-def step(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
+def step(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(h, t) -> step(t, h, Step(intToStr(strLen(prev) + c), acc)),
+        Step(h, t) -> continue(t, h, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 
-def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
+def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(h, xs) -> stepShadow(xs, h, Step(intToStr(strLen(prev) + c), acc)),
+        Step(h, xs) -> continue(xs, h, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 
-def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
+def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(prev, t) -> stepShadowPrev(t, prev, Step(intToStr(strLen(prev) + c), acc)),
+        Step(prev, t) -> continue(t, prev, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 
