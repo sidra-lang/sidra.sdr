@@ -285,6 +285,7 @@ def main(): Void = {
     //   r4: short by 1 byte (missing LF)
     //   r5: trailing non-LF extra byte
     //   r6: trailing extra LF (ends with LF, wrong length)
+    //   r7: single-byte header separator mismatch ("unsatX" instead of "unsat ")
     let all_bad_rejected = match e1 {
         Some(pe) -> {
             writeFileAtomicQuiet(pe.pePath, "sat   " + pe.peKey + "\\n");
@@ -299,7 +300,9 @@ def main(): Void = {
             let r5 = !hasProof(e1);
             writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "\\n\\n");
             let r6 = !hasProof(e1);
-            r1 && r2 && r3 && r4 && r5 && r6
+            writeFileAtomicQuiet(pe.pePath, "unsatX" + pe.peKey + "\\n");
+            let r7 = !hasProof(e1);
+            r1 && r2 && r3 && r4 && r5 && r6 && r7
         },
         None -> false,
     };
