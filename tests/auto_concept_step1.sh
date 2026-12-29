@@ -2525,21 +2525,21 @@ def main(): Void = { let _ = helper(); () }
 EOF
             ;;
     esac
-    TRACE_OUT=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P21_DIR" "$P21_DIR/m_${case_name}.sdr" 2>&1)
+    TRACE_OUT=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P21_DIR" "$P21_DIR/m_${case_name}.sdr" 2>&1)
     if ! printf '%s' "$TRACE_OUT" | grep -q "^OK:"; then
         echo "FAIL [p21_${case_name}_ok]: expected check OK, got: $TRACE_OUT" >&2
         exit 1
     fi
-    if printf '%s' "$TRACE_OUT" | grep -q "\[loader\] mod=std\.generic"; then
+    if printf '%s' "$TRACE_OUT" | grep -Eq "\[(loader|loader-prebaked)\] mod=std\.generic"; then
         echo "FAIL [p21_${case_name}_no_generic]: unexpected std.generic load for auto concept instance: $TRACE_OUT" >&2
         exit 1
     fi
     PASS=$((PASS + 1))
 done
 
-# Sanity check: P1-2 Eq deriving DOES load std.generic
-TRACE_EQ=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" 2>&1)
-if ! printf '%s' "$TRACE_EQ" | grep -q "\[loader\] mod=std\.generic"; then
+# Sanity check: P1-2 Eq deriving DOES load std.generic (via prebaked interface or source rewrite)
+TRACE_EQ=$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" check --no-project --no-cache --src-root "$P12_DIR" "$P12_DIR/main.sdr" 2>&1)
+if ! printf '%s' "$TRACE_EQ" | grep -Eq "\[(loader|loader-prebaked)\] mod=std\.generic"; then
     echo "FAIL [p12_trace_generic]: expected std.generic to load for Eq deriving, got: $TRACE_EQ" >&2
     exit 1
 fi

@@ -1007,7 +1007,7 @@ lr_fns = find_fns(r'@"?__sdr_fn_lintRoot18"?\(')
 assert lr_fns, "missing lintRoot18"
 check_zero_cls_and_ind(lr_fns[0], "lintRoot18", allow_cell_alloc=True)
 
-for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listForEachLoop_DiagSink_[^\s\"(]+"]:
+for name in ["lintTerm18", "lintBlock18", "checkJumpArgs", r"std\.control\.listForEachLoop_(?:DiagSink_[^$\s\"(]+|[^$\s\"(]+_DiagSink)[^\s\"(]*"]:
     specs = find_fns(r'@"?__sdr_fn_' + name + r'\$effspec\$[^"\s(]*"?\(')
     assert specs, f"expected Wave E0 specialization for {name}"
     allowed = (

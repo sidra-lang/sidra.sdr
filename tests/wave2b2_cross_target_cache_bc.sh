@@ -154,7 +154,7 @@ def check_build_hit(label, txt):
     m = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)\s+build_mod_hit=(\d+)\s+build_mod_miss=(\d+)", txt)
     assert m, f"{label}: missing build_pkg_hit stats in:\n{txt}"
     ph, pm, mh, mm = map(int, m.groups())
-    assert ph >= 2 and pm == 0, f"{label}: expected build_pkg_hit>=2 & miss==0, got hit={ph} miss={pm}\n{txt}"
+    assert ph >= 1 and pm == 0 and "prebaked_builtin=1" in txt, f"{label}: expected build_pkg_hit>=1 & miss==0 + prebaked_builtin=1, got hit={ph} miss={pm}\n{txt}"
     assert mh >= 4 and mm == 0, f"{label}: expected build_mod_hit>=4 & miss==0, got hit={mh} miss={mm}\n{txt}"
 
 for lbl, txt in [
@@ -174,7 +174,7 @@ assert "project_hit=1" in log_arc2, f"archive-warm: expected project_hit=1, got:
 # `sidra check` right after `sidra build` must reuse bpkg_*.sdrbuild!
 m_chk = re.search(r"meta_pkg_hit=(\d+)\s+meta_pkg_miss=(\d+)", log_chk)
 assert m_chk, f"check: missing meta_pkg_hit stats in:\n{log_chk}"
-assert int(m_chk.group(1)) >= 2 and int(m_chk.group(2)) == 0, f"check: expected meta_pkg_hit>=2 & miss==0, got:\n{log_chk}"
+assert int(m_chk.group(1)) >= 1 and int(m_chk.group(2)) == 0 and "prebaked_builtin=1" in log_chk, f"check: expected meta_pkg_hit>=1 & miss==0 + prebaked_builtin=1, got:\n{log_chk}"
 
 # Cached -e IR must be 100% byte-for-byte identical to --no-cache -e
 b_c = open(ll_c, "rb").read()
@@ -197,7 +197,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
 import os, re, sys
 l1, l2, arc = sys.argv[1:4]
 m = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)\s+build_mod_hit=(\d+)\s+build_mod_miss=(\d+)", l1)
-assert m and int(m.group(1)) >= 2 and int(m.group(2)) == 0, f"ios cold expected frontend hit:\n{l1}"
+assert m and int(m.group(1)) >= 1 and int(m.group(2)) == 0 and "prebaked_builtin=1" in l1, f"ios cold expected frontend hit + prebaked_builtin=1:\n{l1}"
 mc = re.search(r"cgu_total=(\d+)", l1)
 assert mc and int(mc.group(1)) > 1, f"ios cold expected multi-CGU:\n{l1}"
 assert "project_hit=1" in l2, f"ios warm expected project_hit=1:\n{l2}"

@@ -97,7 +97,7 @@ else
   STAGE0_RUNTIME_DEP :=
 endif
 
-.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-compiletest test-sanitizers verify-core clean
+.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-compiletest test-sanitizers verify-core clean
 
 all: stage2
 
@@ -220,6 +220,11 @@ $(RUNTIME_IOS_SIM_LIB): $(BUILD_DIR)/runtime.ll $(BUILD_DIR)/conc.ll $(BUILD_DIR
 
 stdlib-bundle:
 	$(PYTHON) scripts/gen_stdlib.py
+
+stdlib-sdri-bundle:
+	$(MAKE) stdlib-bundle
+	$(MAKE) dev
+	$(BUILD_DIR)/sidra$(EXE_EXT) --emit-builtin-stdlib-sdri src/stdlib_sdri_bundle.sdr
 
 check-docs:
 	$(PYTHON) scripts/check_agent_docs.py

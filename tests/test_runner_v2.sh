@@ -105,11 +105,11 @@ ${vis}def main(): Void = {
 EOF
 done
 
-# Cold build: first target warms shared deps/libs once; remaining 5 targets hit build_pkg_hit=2 & cgu_pre_hit!
+# Cold build: first target warms shared deps/libs once; remaining 5 targets hit build_pkg_hit=1 (dep) + prebaked_builtin=1 & cgu_pre_hit!
 T1_COLD_OUT="$TMP_DIR/t1_cold.out"
 T1_COLD_ERR="$TMP_DIR/t1_cold.err"
 (cd "$P1" && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" test --dev --runtime "$SIDRA_RUNTIME" -j 4 >"$T1_COLD_OUT" 2>"$T1_COLD_ERR")
-PKG_HITS="$(grep -c 'build_pkg_hit=2 build_pkg_miss=0' "$T1_COLD_ERR" || true)"
+PKG_HITS="$(grep -c 'build_pkg_hit=1 build_pkg_miss=0 .*prebaked_builtin=1' "$T1_COLD_ERR" || true)"
 assert_eq "t1_shared_dep_pkg_hits" "5" "$PKG_HITS"
 CGU_PRE_HITS="$(grep -c 'cgu_pre_hit=[1-9]' "$T1_COLD_ERR" || true)"
 assert_eq "t1_shared_lib_cgu_pre_hits" "5" "$CGU_PRE_HITS"

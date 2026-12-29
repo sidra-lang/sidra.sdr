@@ -15,6 +15,7 @@ MODULES = [
     ("std.result", "std/result.sdr"),
     ("std.list", "std/list.sdr"),
     ("std.iter", "std/iter.sdr"),
+    ("std.pipe", "std/pipe.sdr"),
     ("std.control", "std/control.sdr"),
     ("std.bits", "std/bits.sdr"),
     ("std.simd", "std/simd.sdr"),

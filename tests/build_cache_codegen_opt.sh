@@ -177,8 +177,8 @@ case "$WASM_COMP" in
 esac
 WASM_EDIT="$(cd "$APP" && "$PYTHON" -c 'p="src/m2.sdr"; s=open(p).read(); open(p,"w").write(s.replace("x + 3", "x + 33"))' && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --target wasm-gc -o "$WASM_OUT" 2>&1)"
 case "$WASM_EDIT" in
-    *"build_pkg_hit=2"*|"build_mod_hit="*) ;;
-    *) echo "FAIL [wasmgc_edit_bpkg]: expected build_pkg_hit=2 on wasm-gc edit, got: $WASM_EDIT" >&2; exit 1 ;;
+    *"build_pkg_hit=1 build_pkg_miss=0"*"prebaked_builtin=1"*) ;;
+    *) echo "FAIL [wasmgc_edit_bpkg]: expected build_pkg_hit=1 build_pkg_miss=0 + prebaked_builtin=1 on wasm-gc edit, got: $WASM_EDIT" >&2; exit 1 ;;
 esac
 
 # 1d. Closure-scoped pkgEnvFp + per-CGU cguPreCache resilience under `--release`
@@ -192,7 +192,7 @@ import re, sys
 s = sys.argv[1]
 m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", s)
 m_pre = re.search(r"cgu_pre_hit=(\d+)\s+cgu_total=(\d+)", s)
-assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, f"expected closure-scoped bpkg hits on unrelated root ADT+Eq, got:\n{s}"
+assert m_pkg and int(m_pkg.group(1)) >= 1 and int(m_pkg.group(2)) == 0 and "prebaked_builtin=1" in s, f"expected closure-scoped bpkg hits + prebaked_builtin=1 on unrelated root ADT+Eq, got:\n{s}"
 assert m_pre and int(m_pre.group(1)) > 0 and int(m_pre.group(2)) >= 4, f"expected per-CGU pre-cache hits on untouched CGUs, got:\n{s}"
 PYEOF
 REL_OUT2="$("$REL_BIN")"
@@ -1160,8 +1160,8 @@ for tgt in ["native", "js", "wasm-gc"]:
         p_ctrl = subprocess.run(cmd_r, cwd=app_root, env=env_stats, text=True, capture_output=True)
         assert p_ctrl.returncode == 0, f"[root/{tgt}/j={jobs}] unrelated control failed:\n{p_ctrl.stderr}"
         m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", p_ctrl.stderr)
-        assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, (
-            f"[root/{tgt}/j={jobs}] unrelated downstream ADT+concept should keep bpkg hit=2 miss=0:\n{p_ctrl.stderr}"
+        assert m_pkg and int(m_pkg.group(1)) >= 1 and int(m_pkg.group(2)) == 0 and "prebaked_builtin=1" in p_ctrl.stderr, (
+            f"[root/{tgt}/j={jobs}] unrelated downstream ADT+concept should keep bpkg hit>=1 miss=0 + prebaked_builtin=1:\n{p_ctrl.stderr}"
         )
 
         # --- (B) Independent side-package layout: side -> up, app -> {up, side} ---
@@ -1390,8 +1390,8 @@ for tgt in ["native", "js", "wasm-gc"]:
             p_prec = subprocess.run(cmd, cwd=app, env=env, text=True, capture_output=True)
             assert p_prec.returncode == 0, f"[{tgt}/{jobs}/{variant}] restore+BarStr failed:\n{p_prec.stderr}"
             m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", p_prec.stderr)
-            assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, (
-                f"[{tgt}/{jobs}/{variant}] unrelated Pick (BarStr String) should keep bpkg hit=2 miss=0:\n{p_prec.stderr}"
+            assert m_pkg and int(m_pkg.group(1)) >= 1 and int(m_pkg.group(2)) == 0 and "prebaked_builtin=1" in p_prec.stderr, (
+                f"[{tgt}/{jobs}/{variant}] unrelated Pick (BarStr String) should keep bpkg hit>=1 miss=0 + prebaked_builtin=1:\n{p_prec.stderr}"
             )
             got1 = run_out(tgt, outp, app)
             assert got1 is None or got1 == "11", f"expected 11 after restore, got {got1!r}"
@@ -1436,7 +1436,7 @@ assert pe0.returncode == 0, pe0.stderr
 pe_prec = subprocess.run(cmd_e, cwd=app_exp, env=env_e, text=True, capture_output=True)
 assert pe_prec.returncode == 0, pe_prec.stderr
 m_e = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", pe_prec.stderr)
-assert m_e and int(m_e.group(1)) >= 2 and int(m_e.group(2)) == 0, f"explicit HKT BarStr should hit bpkg=2/miss=0:\n{pe_prec.stderr}"
+assert m_e and int(m_e.group(1)) >= 1 and int(m_e.group(2)) == 0 and "prebaked_builtin=1" in pe_prec.stderr, f"explicit HKT BarStr should hit bpkg>=1/miss=0 + prebaked_builtin=1:\n{pe_prec.stderr}"
 (app_exp / "src" / "main.sdr").write_text(exp_pfx + inst_foo + main_fn + inst_bar_int, encoding="utf-8")
 pe_w = subprocess.run(cmd_e, cwd=app_exp, env=env_e, text=True, capture_output=True)
 pe_c = subprocess.run(cmd_e + ["--no-cache"], cwd=app_exp, env=env_e, text=True, capture_output=True)
@@ -1532,11 +1532,12 @@ def pkg_stats(stderr_s):
     return (int(m.group(1)), int(m.group(2)))
 
 def assert_discarded_upstream_hits(log):
-    # Only $builtin and side match the probe. The failed trial is discarded
-    # before the cold diagnostic is emitted, so all six packages are rechecked.
-    assert re.search(r"\btrial_pkg_hit=2\b", log), log
+    # Builtin stdlib is prebaked in-memory (`prebaked_builtin=1`), so only `side` matches the disk
+    # probe (`trial_pkg_hit=1`). The failed trial is discarded before cold diagnostics, rechecking all 5 disk pkgs.
+    assert re.search(r"\btrial_pkg_hit=1\b", log), log
+    assert "prebaked_builtin=1" in log, log
     assert "mod_sig_fallback=1" in log and "mod_infer_error=1" in log, log
-    assert pkg_stats(log) == (0, 6), log
+    assert pkg_stats(log) == (0, 5), log
 
 # --- (A) Exact Round 4 regression: entry forward-ref `Gate Token` must NOT leak into 6 upstream bpkgs ---
 r4_dir = root / "entry_deferred"
@@ -1575,10 +1576,10 @@ for layout, order in [
             cmd = [sidra, "build", "--release", "--runtime", rt, "--target", tgt, "-o", str(outp)]
             original = r4_prefix + order + r4_end
             for stage, src, expect in [
-                ("seed", original, (0, 6)),
-                ("hit", original, (6, 0)),
-                ("edit", original.replace("{ Ready }", "{ Ready, Spare }"), (6, 0)),
-                ("back", original, (6, 0)),
+                ("seed", original, (0, 5)),
+                ("hit", original, (5, 0)),
+                ("edit", original.replace("{ Ready }", "{ Ready, Spare }"), (5, 0)),
+                ("back", original, (5, 0)),
             ]:
                 (r4_app / "src" / "main.sdr").write_text(src, encoding="utf-8")
                 outp.unlink(missing_ok=True)
@@ -1587,10 +1588,10 @@ for layout, order in [
                 got = run_out(tgt, outp, r4_app)
                 assert got is None or got == "23", f"[r4/{layout}/{tgt}/j={jobs}/{stage}] expected 23, got {got!r}"
                 st = pkg_stats(p.stderr)
-                assert st == expect, f"[r4/{layout}/{tgt}/j={jobs}/{stage}] expected {expect}, got {st}:\n{p.stderr}"
+                assert st == expect and "prebaked_builtin=1" in p.stderr, f"[r4/{layout}/{tgt}/j={jobs}/{stage}] expected {expect} + prebaked_builtin=1, got {st}:\n{p.stderr}"
             bpkgs = list(cdir.glob("**/bpkg_*.sdrbuild"))
             leaked = [str(bp) for bp in bpkgs if b"Gate" in bp.read_bytes() or b"Token" in bp.read_bytes()]
-            assert len(bpkgs) == 6 and not leaked, f"[r4/{layout}/{tgt}/j={jobs}] leaked Gate/Token into bpkg: {leaked}"
+            assert len(bpkgs) == 5 and not leaked, f"[r4/{layout}/{tgt}/j={jobs}] expected 5 disk bpkgs with no Gate/Token leak, got {len(bpkgs)}, leaked={leaked}"
 
 # --- (B) Soundness + isolation: genuine upstream deferred constraint MUST still record & propagate ---
 up_dir = root / "upstream_deferred"
@@ -1642,25 +1643,25 @@ for tgt in ["native", "js", "wasm-gc"]:
         (up_app / "src" / "main.sdr").write_text(up_app_base + up_inst, encoding="utf-8")
         outp.unlink(missing_ok=True)
         p0 = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
-        assert p0.returncode == 0 and pkg_stats(p0.stderr) == (0, 6), p0.stderr
+        assert p0.returncode == 0 and pkg_stats(p0.stderr) == (0, 5) and "prebaked_builtin=1" in p0.stderr, p0.stderr
         got0 = run_out(tgt, outp, up_app)
         assert got0 is None or got0 == "23", got0
 
         outp.unlink(missing_ok=True)
         p1 = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
-        assert p1.returncode == 0 and pkg_stats(p1.stderr) == (6, 0), p1.stderr
+        assert p1.returncode == 0 and pkg_stats(p1.stderr) == (5, 0) and "prebaked_builtin=1" in p1.stderr, p1.stderr
 
-        # 2. Edit unrelated entry AppToken -> all 6 upstream bpkgs stay HIT!
+        # 2. Edit unrelated entry AppToken -> all 5 disk upstream bpkgs stay HIT!
         (up_app / "src" / "main.sdr").write_text(
             up_app_base.replace("{ AReady }", "{ AReady, ASpare }") + up_inst, encoding="utf-8"
         )
         outp.unlink(missing_ok=True)
         p_unrel = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
-        assert p_unrel.returncode == 0 and pkg_stats(p_unrel.stderr) == (6, 0), (
-            f"[updef/{tgt}/j={jobs}] unrelated AppToken edit must stay 6/0:\n{p_unrel.stderr}"
+        assert p_unrel.returncode == 0 and pkg_stats(p_unrel.stderr) == (5, 0) and "prebaked_builtin=1" in p_unrel.stderr, (
+            f"[updef/{tgt}/j={jobs}] unrelated AppToken edit must stay 5/0 + prebaked_builtin=1:\n{p_unrel.stderr}"
         )
 
-        # 3. Delete `instance UpGate UpToken` -> `up` + dependents miss (2/4), warm == cold error!
+        # 3. Delete `instance UpGate UpToken` -> `up` + dependents miss (1/4), warm == cold error!
         (up_app / "src" / "main.sdr").write_text(up_app_base, encoding="utf-8")
         outp.unlink(missing_ok=True)
         p_rm_w = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
@@ -1675,17 +1676,17 @@ for tgt in ["native", "js", "wasm-gc"]:
             f"[updef/{tgt}/j={jobs}] diag mismatch:\nwarm={p_rm_w.stderr}\ncold={p_rm_c.stderr}"
         )
 
-        # 4. Restore `instance UpGate UpToken` -> 6/0 hit again!
+        # 4. Restore `instance UpGate UpToken` -> 5/0 hit again!
         (up_app / "src" / "main.sdr").write_text(up_app_base + up_inst, encoding="utf-8")
         outp.unlink(missing_ok=True)
         p_rest = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
-        assert p_rest.returncode == 0 and pkg_stats(p_rest.stderr) == (6, 0), p_rest.stderr
+        assert p_rest.returncode == 0 and pkg_stats(p_rest.stderr) == (5, 0) and "prebaked_builtin=1" in p_rest.stderr, p_rest.stderr
 
         # 5. Switch to prerequisite-bearing `instance (SubGate a) => UpGate a`, then remove `SubGate UpToken`
         (up_app / "src" / "main.sdr").write_text(up_app_base + up_prereq_inst + up_sub_inst, encoding="utf-8")
         outp.unlink(missing_ok=True)
         p_pre = subprocess.run(cmd, cwd=up_app, env=env, text=True, capture_output=True)
-        assert p_pre.returncode == 0 and pkg_stats(p_pre.stderr) == (2, 4), p_pre.stderr
+        assert p_pre.returncode == 0 and pkg_stats(p_pre.stderr) == (1, 4) and "prebaked_builtin=1" in p_pre.stderr, p_pre.stderr
 
         (up_app / "src" / "main.sdr").write_text(up_app_base + up_prereq_inst, encoding="utf-8")
         outp.unlink(missing_ok=True)
