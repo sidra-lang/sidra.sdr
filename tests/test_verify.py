@@ -8374,6 +8374,82 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
         ozdata = json.loads(ozr.stdout)
         assert ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
 
+    # Bounded equivalence proof (`--bound-adt 3 --equiv`) for production `std.list.listAppend`
+    # covering both the left/right `Nil` fast paths and the double-reversal non-empty path,
+    # paired with negative source mutants that break order preservation.
+    with tempfile.TemporaryDirectory(prefix="sidra_list_append_equiv_") as eq_td:
+        eq_file = Path(eq_td) / "list_append_equiv.sdr"
+        eq_file.write_text(
+            "use std.list.{listAppend}\n\n"
+            "def app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
+            "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
+            "    Nil -> ys,\n"
+            "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
+            "}\n"
+            "def leftNil(xs: List Int): List Int = listAppend(Nil, xs)\n"
+            "def rightNil(xs: List Int): List Int = listAppend(xs, Nil)\n"
+            "def ident(xs: List Int): List Int = xs\n",
+            encoding="utf-8",
+        )
+        for pair in ("app=spec", "leftNil=ident", "rightNil=ident"):
+            eq_res = run([
+                sidra, "verify", "--json", "--solver", z3_bin,
+                "--no-project", "--no-cache",
+                "--bound-adt", "3", "--equiv", pair,
+                str(eq_file),
+            ])
+            assert eq_res.returncode == 0, f"listAppend --equiv {pair} failed:\n{eq_res.stdout}\n{eq_res.stderr}"
+            eq_data = json.loads(eq_res.stdout)
+            assert (
+                eq_data["ok"] is True
+                and eq_data["failed"] == 0
+                and eq_data["unknown"] == 0
+                and eq_data["proved_bounded"] == 1
+            ), eq_data
+
+        # Negative mutants against actual `stdlib/std/list.sdr` source:
+        # 1) Right-`Nil` fast path returns reversed `xs` instead of preserving element order.
+        # 2) Non-empty branch omits the first reversal (`revLoop(xs, ys)` instead of `revLoop(revLoop(xs, Nil), ys)`).
+        list_src = (repo_root / "stdlib/std/list.sdr").read_text(encoding="utf-8")
+        equiv_harness = (
+            "\n\ndef app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
+            "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
+            "    Nil -> ys,\n"
+            "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
+            "}\n"
+        )
+        append_mutants = [
+            (
+                "right_nil_reverses_lhs",
+                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+                "        Nil -> revLoop(xs, Nil),\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+            ),
+            (
+                "nonempty_drops_double_rev",
+                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+                "        Nil -> xs,\n        _ -> revLoop(xs, ys),",
+            ),
+        ]
+        for mname, old_snip, new_snip in append_mutants:
+            assert list_src.count(old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
+            mut_file = Path(eq_td) / f"list_append_{mname}.sdr"
+            mut_file.write_text(list_src.replace(old_snip, new_snip, 1) + equiv_harness, encoding="utf-8")
+            mres = run([
+                sidra, "verify", "--json", "--solver", z3_bin,
+                "--no-project", "--no-cache",
+                "--bound-adt", "3", "--equiv", "app=spec",
+                str(mut_file),
+            ])
+            assert mres.returncode == 1, f"listAppend mutant {mname} unexpectedly passed:\n{mres.stdout}\n{mres.stderr}"
+            mdata = json.loads(mres.stdout)
+            assert (
+                mdata["ok"] is False
+                and mdata["failed"] == 1
+                and mdata["unknown"] == 0
+                and any(o["status"] == "failed" for o in mdata["obligations"])
+            ), mdata
+        _safe_print("PASS [stdlib_list_fn_verify]: listAppend --bound-adt 3 --equiv positive + 2 mutants verified")
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sidra contracts (M1) and SMT static verifier (M2) test suite.")
