@@ -214,6 +214,11 @@ pub def freshEscapedInLoop(holder: Cell (MutArray String), src: MutArray String,
 pub def heavyTrmcListMap(xs: List Int): List Int =
     listMap(xs, x -> (x + 1) ^ ((x * 3) + 7))
 
+pub def customTrmcMap(xs: List Int): List Int = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> Cons((h + 1) ^ ((h * 3) + 7), customTrmcMap(t)),
+}
+
 pub def dynTailListAppend(xs: List Int, tail: List Int): List Int =
     listAppend(xs, tail)
 
@@ -366,6 +371,7 @@ def main(): Void = {
     let base2 = [10, 20, 30];
     let mapped = heavyTrmcListMap(base);
     let mapped2 = heavyTrmcListMap(base2);
+    let trmcCustom = customTrmcMap(base);
     let app = dynTailListAppend(base, [6, 7]);
     let okConst = match arrayGet(ptrArr, 0) { None -> true, Some(_) -> false }
         && match arrayGet(ptrArr, 1) { Some(s) -> s == "const-val", None -> false };
@@ -390,6 +396,7 @@ def main(): Void = {
         && okPtabLg
         && match mapped { Cons(h, _) -> h == ((1 + 1) ^ ((1 * 3) + 7)), Nil -> false }
         && match mapped2 { Cons(h, _) -> h == ((10 + 1) ^ ((10 * 3) + 7)), Nil -> false }
+        && match trmcCustom { Cons(h, _) -> h == ((1 + 1) ^ ((1 * 3) + 7)), Nil -> false }
         && okApp;
     if (okConst && okRest) printLn("WB_TRMC_OK")
     else panic("helper check failed")
@@ -426,17 +433,23 @@ assert m_ens.start() < pushes[0].start() < pushes[1].start(), (
 )
 PYEOF
 
-# 3. Verify TRMC loops (`listMap` & `listAppend`) emit `trmc.loop` with zero legacy write barriers
+# 3. Verify custom TRMC (`customTrmcMap`) emits `trmc.loop` and `std.list.{listMap,listAppend}` emit O(1)-stack loops with zero legacy write barriers
 "$PYTHON" - "$TMP_DIR/wb_suite.ll" << 'PYEOF'
 import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
 
-for fn_pat in [r"listMap", r"listAppend"]:
-    m = re.search(rf'^(define [^\n]*{fn_pat}[^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
+m_custom = re.search(r'^(define [^\n]*customTrmcMap[^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
+assert m_custom is not None, "missing customTrmcMap in pre-O2 IR"
+cbody = m_custom.group(1)
+assert "trmc.loop" in cbody, f"expected TRMC loop in customTrmcMap:\n{cbody}"
+assert "@.wb(" not in cbody and "@gc_write_barrier" not in cbody, f"unexpected legacy WB in customTrmcMap:\n{cbody}"
+
+for fn_pat in [r"heavyTrmcListMap", r"dynTailListAppend"]:
+    m = re.search(rf'^(define [^\n]*@"?([^"\s(]*{fn_pat}[^"\s(]*)"?\([^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
     assert m is not None, f"missing {fn_pat} in pre-O2 IR"
-    body = m.group(1)
-    assert "trmc.loop" in body, f"expected TRMC loop in {fn_pat}:\n{body}"
-    assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_pat}:\n{body}"
+    fn_nm, body = m.group(2), m.group(1)
+    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(fn_nm), body) is None, f"unexpected self-call in {fn_nm}:\n{body}"
+    assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_nm}:\n{body}"
 PYEOF
 
 # 4. Execute end-to-end under pure Perceus RC to verify large-array/Bytes/parTabulate/TRMC soundness

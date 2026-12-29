@@ -31677,12 +31677,20 @@ def find_fn(substr):
     return matches
 
 # Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, and 0 GC write barriers
-for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
-               "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
+for substr in ["keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
     for name, body in find_fn(substr):
         if ".closure." in name:
             continue
         assert "trmc.loop" in body, f"{name} missing trmc.loop"
+        assert "call void @.wb(" not in body and "@gc_write_barrier(" not in body, f"{name} unexpected legacy GC write barrier"
+        self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+        assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
+
+# `std.list.{listMap, listFilter, listAppend}` are unconditionally O(1)-stack iterative loops (may be inlined into callers; any out-of-line copy has 0 self-calls and 0 legacy WBs)
+for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int"]:
+    for name, body in [(k, v) for k, v in fns.items() if substr in k]:
+        if ".closure." in name:
+            continue
         assert "call void @.wb(" not in body and "@gc_write_barrier(" not in body, f"{name} unexpected legacy GC write barrier"
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
@@ -31809,6 +31817,23 @@ def filterLocalAlloc(xs: List Entry, seen: Int): List Entry =
         checkBox(tmp) && e.seq <= seen
     })
 
+def customFilterRole(xs: List Entry, seen: Int): List Entry = match xs {
+    Nil -> Nil,
+    Cons(e, t) ->
+        if (e.role != RUser || e.seq <= seen) Cons(e, customFilterRole(t, seen))
+        else customFilterRole(t, seen),
+}
+
+def customFilterLocalAlloc(xs: List Entry, seen: Int): List Entry = match xs {
+    Nil -> Nil,
+    Cons(e, t) -> {
+        let c = cell e.seq;
+        let tmp = LargeBox { f0: @c, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 };
+        if (checkBox(tmp) && e.seq <= seen) Cons(e, customFilterLocalAlloc(t, seen))
+        else customFilterLocalAlloc(t, seen)
+    },
+}
+
 def mapLocalCell(xs: List Entry): List Int =
     listMap(xs, (e: Entry) -> {
         let c = cell e.seq;
@@ -31829,7 +31854,10 @@ def main(): Void = {
         let y1 = filterRole(list0, 25000);
         let y2 = filterLocalAlloc(list0, 25000);
         let y3 = mapLocalCell(list0);
+        let y4 = customFilterRole(list0, 25000);
+        let y5 = customFilterLocalAlloc(list0, 25000);
         intToStr(w.bx.f0) + "," + intToStr(listLen(y1)) + "," + intToStr(listLen(y2)) + "," + intToStr(listLen(y3))
+            + "," + intToStr(listLen(y4)) + "," + intToStr(listLen(y5))
     });
     printLn(await(t))
 }
@@ -31842,8 +31870,8 @@ diff -u "$T100_DIR/trmc_esc_j1.ll" "$T100_DIR/trmc_esc_j4.ll"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev -o "$T100_DIR/trmc_esc_dev" "$T100_DIR/trmc_escape_unboxed.sdr"
 T65_ESC_O2=$("$T100_DIR/trmc_esc_o2")
 T65_ESC_DEV=$("$T100_DIR/trmc_esc_dev")
-if [ "$T65_ESC_O2" != "42,25000,25000,25000" ] || [ "$T65_ESC_DEV" != "42,25000,25000,25000" ]; then
-    echo "FAIL [p65_trmc_escape_unboxed]: expected 42,25000,25000,25000, got O2='$T65_ESC_O2' dev='$T65_ESC_DEV'" >&2
+if [ "$T65_ESC_O2" != "42,25000,25000,25000,25000,25000" ] || [ "$T65_ESC_DEV" != "42,25000,25000,25000,25000,25000" ]; then
+    echo "FAIL [p65_trmc_escape_unboxed]: expected 42,25000,25000,25000,25000,25000, got O2='$T65_ESC_O2' dev='$T65_ESC_DEV'" >&2
     exit 1
 fi
 "$PYTHON" - "$T100_DIR/trmc_esc_j1.core" "$T100_DIR/trmc_esc_j1.ll" << 'PYEOF'
@@ -31854,14 +31882,51 @@ ir_txt = open(sys.argv[2], encoding="utf-8").read()
 # Containment soundness: boxed `b` stored inside escaping unboxed `SmallUnboxed` must NOT be stack-promoted.
 assert '(fn-stack "wrapEscaping"' not in core_txt, f"wrapEscaping must not stack-promote escaping inner boxed ADT:\n{core_txt}"
 
-# Both `listFilter` specializations must use `trmc.loop` and NOT degrade into `__tr_done_` + non-tail recursion.
+# Custom TRMC filter functions must use `trmc.loop` and NOT degrade into `__tr_done_` + non-tail recursion.
+for fn_nm in ["customFilterRole", "customFilterLocalAlloc"]:
+    m = re.search(r'^define internal [^\n]*@"?(__sdr_fn_' + fn_nm + r')"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
+    assert m is not None, f"missing {fn_nm} in trmc_esc_j1.ll"
+    name, body = m.group(1), m.group(2)
+    assert "trmc.loop" in body, f"{name} lost Native TRMC:\n{body}"
+    assert name not in body, f"{name} still has recursive self-call:\n{body}"
+
+# `std.list.listFilter` specializations must be O(1)-stack iterative loops with 0 self-calls.
 filter_fns = list(re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.listFilter[^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S))
 assert len(filter_fns) >= 2, f"expected >=2 listFilter definitions, found {len(filter_fns)}"
 for m in filter_fns:
     name, body = m.group(1), m.group(2)
-    assert "trmc.loop" in body, f"{name} lost Native TRMC:\n{body}"
     assert name not in body, f"{name} still has recursive self-call:\n{body}"
 print("OK: P6.5 escape-vs-TRMC invariants verified")
+PYEOF
+
+# 128 KiB default `fiberSpawn` stack O(1)-stack & TRMC regression (`std.list` + `Mappable` + `Filterable` + `Foldable` + `parRange` + custom TRMC)
+"$SIDRA_BIN" check tests/list_o1_stack_fiber.sdr > "$T100_DIR/list_o1_check.out" 2>&1
+if grep -q "warning\[" "$T100_DIR/list_o1_check.out"; then
+    echo "FAIL [p65_list_o1_fiber_check]: unexpected warnings: $(cat "$T100_DIR/list_o1_check.out")" >&2
+    exit 1
+fi
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j1.ll" tests/list_o1_stack_fiber.sdr
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j4.ll" tests/list_o1_stack_fiber.sdr
+diff -u "$T100_DIR/list_o1_j1.ll" "$T100_DIR/list_o1_j4.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dev$EXE_EXT"
+"$SIDRA_BIN" -g --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dbg$EXE_EXT"
+assert_eq "p65_list_o1_fiber_o2" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_o2$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dev" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_dev$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dbg" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_dbg$EXE_EXT")"
+"$PYTHON" - "$T100_DIR/list_o1_j1.ll" << 'PYEOF'
+import re, sys
+ir_txt = open(sys.argv[1], encoding="utf-8").read()
+for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj"]:
+    m = re.search(r'^define internal [^\n]*@"?(__sdr_fn_' + fn_nm + r')"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
+    assert m is not None, f"missing {fn_nm} in list_o1_j1.ll"
+    name, body = m.group(1), m.group(2)
+    assert "trmc.loop" in body, f"{name} missing trmc.loop:\n{body}"
+    assert name not in body, f"{name} still has recursive self-call:\n{body}"
+for m in re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.list(?:Map|Filter|Append)[^"\s(]*)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S):
+    name, body = m.group(1), m.group(2)
+    assert name not in body, f"{name} still has recursive self-call:\n{body}"
+print("OK: P6.5 128 KiB fiber O(1)-stack & custom TRMC IR invariants verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),

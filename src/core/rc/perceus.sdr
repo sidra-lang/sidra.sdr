@@ -48,7 +48,7 @@ use core.rc.kernel.{
     rcClosureCaptureNeedsBorrowDep, rcScalarBinShouldPinForeignPtr, rcCallResultPropagatesBorrowDeps,
     rcBindingStillOwnedAfterUse, rcPinnedUseEffectiveLive, rcShouldDropAfter, rcDeadDropPlacement, rcJoinRecParamCanBorrow,
     rcJoinNonRecParamCanBorrow, rcBorrowedArrayGetAllowed,
-    rcLetCanBorrowAlias, rcLetCanBorrowEphemeralAggregate, rcBorrowedCellGetAllowed,
+    rcLetCanBorrowAlias, rcLetCanBorrowEphemeralAggregate, rcBorrowedCellGetAllowed, rcLetBorrowSafeAcrossRec,
     rcUnboxedWrapperIsConfined, rcLocalBindingStorageClass, rcCanTransferUnboxedMatch, rcCanLowerIdempotentDiscardLoop,
     BranchVarDisposition, BvdFactoredPostDrop, rcBranchDropPlan,
     RcStaticStorage, RssDynamicHeap, RssStaticStringLit, RssNullaryCtor, RssZeroCapClosure, RssStackClosure, RssImmortalGlobal, RssDynamicFieldProj,
@@ -4426,6 +4426,21 @@ def isSimplePeelableLet(
     }
 }
 
+def letBorrowSafeForOwner(
+    env: Map String VarRcInfo,
+    liveAfterLet: Map String Bool,
+    pinnedOuter: Map String Bool,
+    ownerNm: String,
+    bodyHasRecTail: Bool
+): Bool = {
+    let ownerIsOwnedLocal = match mapGet(env, ownerNm) {
+        Some(ov) -> ov.vriOwned && ov.vriMode != RcNone,
+        None -> false,
+    };
+    let ownerDeadAfterLet = !mapContains(liveAfterLet, ownerNm) && !mapContains(pinnedOuter, ownerNm);
+    rcLetBorrowSafeAcrossRec(ownerIsOwnedLocal, ownerDeadAfterLet, bodyHasRecTail)
+}
+
 def perceusLetSingle(
     pc: PerceusCtx,
     tm: TaggedTerm,
@@ -4605,6 +4620,7 @@ def perceusLetSingle(
             let isImmBind = !isStackShell && !isInlineAdtHost && rawBindMode != RcNone && isStaticallyImmortalExpr(pc, env, val);
             let (shellNeedsRc, _) = rcLocalBindingStorageClass(isStackShell, rawBindMode != RcNone);
             let bindMode = if (shellNeedsRc && !isImmBind) rawBindMode else RcNone;
+            let bodyHasRecTail = termHasRecursiveTailCall(pc, effBody);
             let resNeedsRc = rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) != RcNone;
             let borrowCellLetOpt: Option (VarDecl, String, String, TaggedTerm) =
                 if (!isInlineAdtHost && !isImmBind && (wantOwned || !resNeedsRc)) match matchBorrowableCellGet(pc, env, val) {
@@ -4613,7 +4629,8 @@ def perceusLetSingle(
                         let cellAlive = nm != cNm && nm != cOwner;
                         let targetLocal = isDirectLocalCellVar(pc, directCellVar);
                         let noCellWrite = !termCanWriteRcCellForTarget(pc, effBody, directCellVar, targetLocal);
-                        if (rcBorrowedCellGetAllowed(false, bindMode != RcNone, cellAlive, noCellWrite)) {
+                        if (rcBorrowedCellGetAllowed(false, bindMode != RcNone, cellAlive, noCellWrite)
+                            && letBorrowSafeForOwner(env, bodyFvs, pinnedOuter, cOwner, bodyHasRecTail)) {
                             Some((cvd, cNm, cOwner, origArg0))
                         } else None
                     },
@@ -4627,7 +4644,8 @@ def perceusLetSingle(
                             TmVar(arrNm) if (mapContains(env, arrNm) && isPureScalarNoRcTerm(pc, env, idxTm)) -> {
                                 let arrOwner = match rootBorrowedParent(env, arrNm) { Some(p) -> p, None -> arrNm };
                                 let arrAlive = nm != arrNm && nm != arrOwner;
-                                if (rcBorrowedArrayGetAllowed(false, true, false, arrAlive)) {
+                                if (rcBorrowedArrayGetAllowed(false, true, false, arrAlive)
+                                    && letBorrowSafeForOwner(env, bodyFvs, pinnedOuter, arrOwner, bodyHasRecTail)) {
                                     Some((avd, arrNm, arrOwner, arrTm, idxTm))
                                 } else None
                             },
@@ -4647,7 +4665,8 @@ def perceusLetSingle(
                                 let isFreeMove = isDirectVar && srcVri.vriOwned && srcVri.vriMode != RcNone
                                     && !mapContains(bodyFvs, srcVn) && !mapContains(pinnedOuter, srcVn);
                                 let srcHasAliveBacking = srcVri.vriMode != RcNone || rcTypeMode(pc.pcCls, srcVri.vriTy) != RcNone;
-                                if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove))
+                                if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove)
+                                    && letBorrowSafeForOwner(env, bodyFvs, pinnedOuter, rootOwner, bodyHasRecTail))
                                     Some((srcVn, rootOwner))
                                 else None
                             },
@@ -4904,6 +4923,8 @@ def perceusLetChain(
             let tailWritesCell = if (hasBorrowCellCand) termCanWriteRcCell(pc, finalTail) else true;
             let suffixWritesCellArr: MutArray Bool = arrayNew(if (hasBorrowCellCand) k else 1, true);
             let suffixJumpsArr: MutArray Bool = arrayNew(k, false);
+            let suffixRecTailArr: MutArray Bool = arrayNew(k, false);
+            let fnIsCyclic = mapContains(pc.pcBorrows.rbtCyclicFns, pc.pcFnName);
             let hasJ = mapLen(joins) > 0;
             // Single refcounted live-set + last-use table across the entire let-chain (zero `mapClone`!).
             let chainCounts: Map String Int = mapWithCapacity(mapLen(liveAfter) + k + 8);
@@ -4922,11 +4943,13 @@ def perceusLetChain(
             let itemFvsArr: MutArray (List String) = arrayNew(k, Nil);
             let writesAcc = cell tailWritesCell;
             let jumpsAcc = cell (termJumpsToActiveJoin(finalTail, joins));
+            let recTailAcc = cell (termHasRecursiveTailCall(pc, finalTail));
             let rIdx = cell (k - 1);
             forEach(itemsRevList, ((_, _, _, v)) -> {
                 let i = @rIdx;
                 if (hasBorrowCellCand) arraySet(suffixWritesCellArr, i, @writesAcc);
                 arraySet(suffixJumpsArr, i, @jumpsAcc);
+                arraySet(suffixRecTailArr, i, @recTailAcc);
                 let fvm: Map String Bool = mapNew();
                 collectFvsWithJoinsRec(v, env, Nil, Some(chainNames), joins, hasJ, fvm, cell None);
                 let fvl: Cell (List String) = cell Nil;
@@ -4942,6 +4965,7 @@ def perceusLetChain(
                     if (!@writesAcc && vWrites) writesAcc <- true
                 };
                 if (!@jumpsAcc && termJumpsToActiveJoin(v, joins)) jumpsAcc <- true;
+                if (!@recTailAcc && fnIsCyclic && termContainsCyclicCall(pc, v)) recTailAcc <- true;
                 rIdx <- i - 1
             });
 
@@ -4967,6 +4991,7 @@ def perceusLetChain(
                 let isConfV = isConfinedAliasExpr(pc, env, v);
                 let isImmBind = !isConfV && rawBindMode != RcNone && isStaticallyImmortalExpr(pc, env, v);
                 let bindMode = if (isConfV || isImmBind) RcNone else rawBindMode;
+                let bodyHasRecTail = arrayGet(suffixRecTailArr, i);
                 let chainResNeedsRc = rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) != RcNone;
                 let borrowCellLetOpt: Option (VarDecl, String, String, TaggedTerm) =
                     if (!isImmBind && (wantOwned || !chainResNeedsRc)) match matchBorrowableCellGet(pc, env, v) {
@@ -5023,7 +5048,8 @@ def perceusLetChain(
                                     };
                                     @okWin
                                 };
-                            if (rcBorrowedCellGetAllowed(false, bindMode != RcNone, cellAlive, noCellWrite)) {
+                            if (rcBorrowedCellGetAllowed(false, bindMode != RcNone, cellAlive, noCellWrite)
+                                && letBorrowSafeForOwner(env, chainLive, pinnedOuter, cOwner, bodyHasRecTail)) {
                                 Some((cvd, cNm, cOwner, origArg0))
                             } else None
                         },
@@ -5037,7 +5063,8 @@ def perceusLetChain(
                                 TmVar(arrNm) if (mapContains(env, arrNm) && isPureScalarNoRcTerm(pc, env, idxTm)) -> {
                                     let arrOwner = match rootBorrowedParent(env, arrNm) { Some(p) -> p, None -> arrNm };
                                     let arrAlive = nm != arrNm && nm != arrOwner;
-                                    if (rcBorrowedArrayGetAllowed(false, true, false, arrAlive)) {
+                                    if (rcBorrowedArrayGetAllowed(false, true, false, arrAlive)
+                                        && letBorrowSafeForOwner(env, chainLive, pinnedOuter, arrOwner, bodyHasRecTail)) {
                                         Some((avd, arrNm, arrOwner, arrTm, idxTm))
                                     } else None
                                 },
@@ -5057,7 +5084,8 @@ def perceusLetChain(
                                     let isFreeMove = isDirectVar && srcVri.vriOwned && srcVri.vriMode != RcNone
                                         && !mapContains(chainLive, srcVn) && !mapContains(pinnedOuter, srcVn);
                                     let srcHasAliveBacking = srcVri.vriMode != RcNone || rcTypeMode(pc.pcCls, srcVri.vriTy) != RcNone;
-                                    if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove))
+                                    if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove)
+                                        && letBorrowSafeForOwner(env, chainLive, pinnedOuter, rootOwner, bodyHasRecTail))
                                         Some((srcVn, rootOwner))
                                     else None
                                 },

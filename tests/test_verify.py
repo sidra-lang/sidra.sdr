@@ -4052,7 +4052,7 @@ def _submit_d1_rc_w4_w5(
         "rcReuseOutcomeIsHit", "rcReuseMtMetaRejectMask", "rcReusePostResetRc",
         "rcResetFieldAction", "rcReuseFieldElideAllowed", "rcReuseHeaderUpdate",
         "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
-        "rcTrmcReuseSafe", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
+        "rcTrmcReuseSafe", "rcEscapeTrmcDecision", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
     ]
 
     def _run_reuse_kernels() -> None:
@@ -4113,6 +4113,25 @@ def _submit_d1_rc_w4_w5(
         ]
         for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
             pool.submit(_run_reuse_equiv_mut, rk_base, mname, rk_mut_old, rk_mut_new, name=f"d1_rc_w4_w5:rk_eq_mut:{mname}", weight=12)
+
+        def _run_esc_trmc_mut() -> None:
+            mut_old = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            mut_new = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (hasStackAlloc && isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            assert mut_old in rk_base, "rcEscapeTrmcDecision mutant anchor not found"
+            with tempfile.TemporaryDirectory(prefix="sidra_esc_trmc_mut_") as td:
+                mp = Path(td) / "esc_trmc_mut.sdr"
+                mp.write_text(rk_base.replace(mut_old, mut_new, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "rcEscapeTrmcDecision",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rcEscapeTrmcDecision mutant unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                j = json.loads(rm.stdout)
+                assert j["ok"] is False and j["failed"] >= 1, j
+
+        pool.submit(_run_esc_trmc_mut, name="d1_rc_w4_w5:esc_trmc_mut", weight=10)
 
     # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
     def _run_rck_fs() -> None:
@@ -4511,6 +4530,7 @@ def _submit_d1_rc_scope_demote(
         "rcStackClsClosureBindingIsRc",
         "rcCaptureEffectiveRc",
         "rcSharedClosureReclassify",
+        "rcLetBorrowSafeAcrossRec",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4550,6 +4570,12 @@ def _submit_d1_rc_scope_demote(
     # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
     # and call-result borrow propagation.
     sd_kernel_mutants = [
+        (
+            "let_borrow_rec_ignore_body_rec",
+            "= !(ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail)",
+            "= !(ownerIsOwnedLocal && ownerDeadAfterLet && false)",
+            "rcLetBorrowSafeAcrossRec",
+        ),
         (
             "eb_depth_eq_join",
             "    SckJoinEntry -> (curDepth + 1, retDepth),",
