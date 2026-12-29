@@ -197,11 +197,11 @@ def main(): Void = {
     printLn("ro_purity_ok")
 }
 EOF
-(cd "$TMP_DIR/proj" && "$SIDRA_BIN" check --no-cache >/dev/null)
+(cd "$TMP_DIR/proj" && SIDRA_CACHE_DIR="$TMP_DIR/ro_cache" "$SIDRA_BIN" check --no-cache >/dev/null)
 # Warm `.sdri` cache, edit only `src/main.sdr`, and verify `sdri_hit` + contract purity still passes.
-(cd "$TMP_DIR/proj" && "$SIDRA_BIN" check >/dev/null)
+(cd "$TMP_DIR/proj" && SIDRA_CACHE_DIR="$TMP_DIR/ro_cache" "$SIDRA_BIN" check >/dev/null)
 printf '\n// touch main\n' >> "$TMP_DIR/proj/src/main.sdr"
-CACHE_OUT="$(cd "$TMP_DIR/proj" && SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
+CACHE_OUT="$(cd "$TMP_DIR/proj" && SIDRA_CACHE_DIR="$TMP_DIR/ro_cache" SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
 case "$CACHE_OUT" in
     *"check=sdri_hit"*) ;;
     *) echo "FAIL [sdri_cache_ro_purity]: expected check=sdri_hit, got: $CACHE_OUT" >&2; exit 1 ;;
@@ -540,4 +540,51 @@ EOF
 SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/recheck_slot_isolation.sdr" >/dev/null
 SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/recheck_slot_isolation.sdr" >/dev/null
 
-echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
+# 16. Builtin stdlib baking JOBS=1 vs JOBS=4 effect-polymorphism parity (`sys.fs`/`sys.poll`/`sys.ffi`)
+# Ensures Pass 6 placeholder seeding uses per-definition `ctxDefUsesEffects(ctx, d.ident)` so
+# single-threaded baking preserves effect polymorphism on `withStack`/`withBytes`/`withForeign`/`mmapWithPtr`/`withMmap`.
+SIDRA_JOBS=1 "$SIDRA_BIN" --emit-builtin-stdlib-sdri "$TMP_DIR/bake_j1.sdr" >/dev/null 2>&1
+SIDRA_JOBS=4 "$SIDRA_BIN" --emit-builtin-stdlib-sdri "$TMP_DIR/bake_j4.sdr" >/dev/null 2>&1
+python3 - "$TMP_DIR/bake_j1.sdr" "$TMP_DIR/bake_j4.sdr" << 'PY'
+import re, sys
+
+def extract(path):
+    txt = open(path, encoding="utf-8").read()
+    return dict(re.findall(r'key == "([^"]+)"\) Some\("([^"]+)"\)', txt))
+
+m1 = extract(sys.argv[1])
+m4 = extract(sys.argv[2])
+assert set(m1.keys()) == set(m4.keys()), f"key mismatch: {set(m1) ^ set(m4)}"
+for mod in ("sys.fs", "sys.poll", "sys.ffi"):
+    assert mod in m1, f"missing baked module {mod}"
+    assert m1[mod] == m4[mod], f"JOBS=1 vs JOBS=4 baked .sdri mismatch for {mod}"
+# Also verify no other module besides std.codec (internal mode var numbering) differs
+diff_mods = sorted(k for k in m1 if m1[k] != m4[k] and k != "std.codec")
+assert not diff_mods, f"unexpected JOBS=1 vs JOBS=4 baked .sdri diffs: {diff_mods}"
+PY
+cat > "$TMP_DIR/sys_eff_poly.sdr" << 'EOF'
+use sys.ffi.{withStack, withBytes, withForeign}
+use sys.fs.{mmapWithPtr, withMmap}
+effect Clock { def tick(): Int }
+def runClock(): Int / Clock = withStack(8, p -> Clock.tick())
+def runBytes(): Int / Clock = withBytes(8, p -> Clock.tick())
+def runForeign(fp: ForeignPtr): Int / Clock = withForeign(fp, p -> Clock.tick())
+def runMmapPtr(m: local sys.fs.Mmap): Int / Clock = mmapWithPtr(m, (p, n) -> Clock.tick())
+def runWithMmap(path: String): Result Int String / Clock = withMmap(path, m -> Clock.tick())
+def main(): Void = {
+    let n = match runClock() { v -> v, effect Clock.tick() -> resume(42) };
+    let b = match runBytes() { v -> v, effect Clock.tick() -> resume(7) };
+    printLn(if (n == 42 && b == 7) "ok" else "bad")
+}
+EOF
+for J in 1 4; do
+    SIDRA_JOBS=$J "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/sys_eff_poly.sdr" >/dev/null
+done
+SIDRA_JOBS=4 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/sys_eff_poly.sdr" -o "$TMP_DIR/sys_eff_poly_bin"
+EFF_OUT="$("$TMP_DIR/sys_eff_poly_bin")"
+if [ "$EFF_OUT" != "ok" ]; then
+    echo "FAIL [sys_eff_poly]: expected 'ok', got '$EFF_OUT'" >&2
+    exit 1
+fi
+
+echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, sys bake JOBS=1/4 effect parity, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"

@@ -21934,8 +21934,8 @@ def main(): Void = {
 EOF
 T83_EDIT_ERR="$T83_ROOT/edit.err"
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_EDIT_ERR")
-if ! grep -q "meta_pkg_hit=1 meta_pkg_miss=0 prebaked_builtin=1" "$T83_EDIT_ERR"; then
-    echo "FAIL [p23_layer2_warm_edit]: expected meta_pkg_hit=1 meta_pkg_miss=0 prebaked_builtin=1 on root edit, got: $(cat "$T83_EDIT_ERR")" >&2
+if ! grep -q "meta_pkg_hit=1 meta_pkg_miss=0" "$T83_EDIT_ERR" || ! grep -q "prebaked_builtin=1" "$T83_EDIT_ERR"; then
+    echo "FAIL [p23_layer2_warm_edit]: expected meta_pkg_hit=1 meta_pkg_miss=0 + prebaked_builtin=1 on root edit, got: $(cat "$T83_EDIT_ERR")" >&2
     exit 1
 fi
 if ! grep -q "warning\[deprecated\]" "$T83_EDIT_ERR"; then
