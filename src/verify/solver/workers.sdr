@@ -5,7 +5,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listLen, listRev, listMap, listFilter, listAppend}
 use std.str.{intToStr, strStartsWith, strTrim, strSplitChar}
 use std.path.{pathBasename, pathJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapValues}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapValues, mapLen}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use par_pool.parMapItems
 use sys.fs.{mkdirAll, isDir, removeFile}
@@ -17,11 +17,18 @@ use cache_store.{
     sidraVerifyLockDir, sfStripePath,
     VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
     VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit, shouldPublishVerifyProof,
-    KeyClaimOutcome, KcoCachedHit, KcoOwnedForBatch, KcoPeerInFlight, KcoDirectUncached,
-    classifyKeyClaim, SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
+    KeyClaimAction, KcaHit, KcaJoinInProcessDup, KcaReuseStripe, KcaDeferBudget,
+    KcaAcquired, KcaDeferBusy, KcaDirectUncached, planKeyClaimStep,
+    WaveNextAction, WnaDone, WnaContinueImmediate, WnaWaitBusy, planWaveNextAction,
+    SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
 }
 use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobLeafSolver}
 use verify.solver.session.{ProofEntry, proofKey, hasProof, publishProof}
+
+/// Hard cap on simultaneously held per-wave Single-Flight stripe lock descriptors.
+/// Leaves ample descriptor headroom for solver inputs, pipes, Jobserver slots, and atomic
+/// proof publication even under restrictive `ulimit -n 64` or macOS default `ulimit -n 256`.
+def kMaxHeldVerifyStripes: Int = 24
 
 pub data Query {
     index: Int,
@@ -166,7 +173,17 @@ def answer(q: Query, st: String, timeout: Int, tmp: String, wantModel: Bool): An
         }
     } else Unknown
 
-def answerKind(ans: Answer): VerifyAnswerKind = match ans {
+/// Verified production classifier from raw SMT `Answer` to `VerifyAnswerKind`.
+/// Bound directly in `sidra verify` so any constructor misrouting (such as
+/// `Unknown -> VakUnsat`) is rejected statically by Z3.
+pub verified def classifySolverAnswer(ans: Answer): VerifyAnswerKind
+    ensures r -> match ans {
+        Unsat -> r == VakUnsat,
+        Sat(_) -> r == VakSat,
+        Unknown -> r == VakUnknown,
+        InvocationError(_) -> r == VakInvocationError,
+    }
+= match ans {
     Unsat -> VakUnsat,
     Sat(_) -> VakSat,
     Unknown -> VakUnknown,
@@ -174,11 +191,12 @@ def answerKind(ans: Answer): VerifyAnswerKind = match ans {
 }
 
 /// Single verified proof-CAS publication point in the compiler.
-/// Feeds real runtime answer kind, provenance (`VrsFreshSolver` vs `VrsCacheOrPeerHit`),
-/// bounded-ADT flag, cache toggle, and entry presence directly into `shouldPublishVerifyProof`.
+/// Feeds the verified `classifySolverAnswer(ans)` classification together with real runtime
+/// provenance (`VrsFreshSolver` vs `VrsCacheOrPeerHit`), bounded-ADT flag, cache toggle,
+/// and entry presence directly into `shouldPublishVerifyProof`.
 def maybePublishQueryAnswer(q: Query, ans: Answer, source: VerifyResultSource): Void = {
     let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
-    if (shouldPublishVerifyProof(answerKind(ans), source, q.usedBoundedAdt, q.cacheEnabled, hasEntry)) {
+    if (shouldPublishVerifyProof(classifySolverAnswer(ans), source, q.usedBoundedAdt, q.cacheEnabled, hasEntry)) {
         publishProof(q.proofEntry)
     }
 }
@@ -273,16 +291,16 @@ def verifySfMaxWaitMs(timeout: Int): Int =
     else if (timeout > 25000) 50000
     else timeout * 2 + 2000
 
-/// Solve `queries` with per-key non-blocking Single-Flight ownership claiming BEFORE batching.
+/// Solve `queries` with a bounded-window per-key non-blocking Single-Flight claim BEFORE batching.
 ///
 /// Guarantees:
-///   1. Each cold proof key is claimed non-blockingly (`LOCK_EX | LOCK_NB`) on its own fixed stripe
-///      before `partition`, so concurrent processes with different `SIDRA_JOBS` batching never
-///      duplicate work on the same proof key and can never form multi-key lock cycles.
-///   2. Every fresh `unsat` proof is published via `maybePublishQueryAnswer` BEFORE its stripe lock
-///      is released; cache/peer hits pass `VrsCacheOrPeerHit` and never rewrite disk proofs.
-///   3. Peers waiting on deferred keys hold zero locks and zero Jobserver slots, waking with verified
-///      bounded backoff (`sfDecideAction` / `sfNextBackoffMs`).
+///   1. Simultaneous held stripe descriptors per wave are strictly bounded by `kMaxHeldVerifyStripes`
+///      (`planKeyClaimStep`), preserving descriptor headroom even under `ulimit -n 64` or macOS default `256`.
+///   2. Identical proof keys within the same wave join via `KcaJoinInProcessDup` (0 extra fds, 1 solver check).
+///   3. Concurrent processes with different `SIDRA_JOBS` batching claim per key non-blockingly (`LOCK_EX | LOCK_NB`),
+///      preventing duplicate solving and multi-key lock cycles.
+///   4. Every fresh `unsat` proof is published via `maybePublishQueryAnswer` BEFORE releasing wave locks;
+///      budget-deferred waves continue immediately (`WnaContinueImmediate`) with zero artificial sleep.
 def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer) String = match queries {
     Nil -> Ok(mapNew()),
     _ -> {
@@ -304,70 +322,107 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
             while (match @remaining { Nil -> false, _ -> true }) {
                 let wave = @remaining;
                 let heldStripes: Map String Int = mapNew();
+                let claimedKeyLeader: Map String Int = mapNew();
                 let ownedRev: Cell (List Query) = cell Nil;
+                let dupJoinRev: Cell (List (Int, Int)) = cell Nil;
                 let directRev: Cell (List Query) = cell Nil;
-                let deferredRev: Cell (List Query) = cell Nil;
+                let budgetDefRev: Cell (List Query) = cell Nil;
+                let busyDefRev: Cell (List Query) = cell Nil;
+                let waveHits = cell 0;
 
                 forEach(wave, (q: Query) -> {
                     let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
                     let cached0 = if (hasEntry) hasProof(q.proofEntry) else false;
+                    let pk = match q.proofEntry { Some(pe) -> proofKey(pe), None -> "" };
+                    let sameKey = hasEntry && !cached0 && mapContains(claimedKeyLeader, pk);
+                    let sp = if (hasEntry && !cached0) sfStripePath(lockDir, pk) else "";
+                    let stripeHeld = hasEntry && !cached0 && !sameKey && mapContains(heldStripes, sp);
+                    let heldCnt = mapLen(heldStripes);
                     let (tryAcq, tryBusy) =
-                        if (!hasEntry || cached0 || !dirOk) (false, false)
-                        else match q.proofEntry {
-                            None -> (false, false),
-                            Some(pe) -> {
-                                let sp = sfStripePath(lockDir, proofKey(pe));
-                                if (mapContains(heldStripes, sp)) {
-                                    (true, false)
-                                } else {
-                                    let h = hostFlockOpen(sp, 3);
-                                    if (h > 0) {
-                                        mapInsert(heldStripes, sp, h);
-                                        (true, false)
-                                    } else if (h == 0) {
-                                        (false, true)
-                                    } else {
-                                        (false, false)
-                                    }
-                                }
-                            },
+                        if (!hasEntry || cached0 || sameKey || stripeHeld || !dirOk || heldCnt >= kMaxHeldVerifyStripes) {
+                            (false, false)
+                        } else {
+                            let h = hostFlockOpen(sp, 3);
+                            if (h > 0) {
+                                mapInsert(heldStripes, sp, h);
+                                (true, false)
+                            } else if (h == 0) {
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
                         };
-                    match classifyKeyClaim(hasEntry, cached0, tryAcq, tryBusy) {
-                        KcoCachedHit -> {
+                    match planKeyClaimStep(hasEntry, cached0, sameKey, stripeHeld, heldCnt, kMaxHeldVerifyStripes, tryAcq, tryBusy) {
+                        KcaHit -> {
                             maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                            mapInsert(results, q.index, Unsat)
+                            mapInsert(results, q.index, Unsat);
+                            waveHits <- @waveHits + 1
                         },
-                        KcoOwnedForBatch ->
+                        KcaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
+                            Some(leaderIdx) -> dupJoinRev <- Cons((q.index, leaderIdx), @dupJoinRev),
+                            None -> ownedRev <- Cons(q, @ownedRev),
+                        },
+                        KcaReuseStripe ->
                             if (hasProof(q.proofEntry)) {
                                 maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                                mapInsert(results, q.index, Unsat)
+                                mapInsert(results, q.index, Unsat);
+                                waveHits <- @waveHits + 1
                             } else {
+                                mapInsert(claimedKeyLeader, pk, q.index);
                                 ownedRev <- Cons(q, @ownedRev)
                             },
-                        KcoPeerInFlight -> deferredRev <- Cons(q, @deferredRev),
-                        KcoDirectUncached -> directRev <- Cons(q, @directRev),
+                        KcaAcquired ->
+                            if (hasProof(q.proofEntry)) {
+                                maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                                mapInsert(results, q.index, Unsat);
+                                waveHits <- @waveHits + 1
+                            } else {
+                                mapInsert(claimedKeyLeader, pk, q.index);
+                                ownedRev <- Cons(q, @ownedRev)
+                            },
+                        KcaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
+                        KcaDeferBusy -> busyDefRev <- Cons(q, @busyDefRev),
+                        KcaDirectUncached -> directRev <- Cons(q, @directRev),
                     }
                 });
 
                 let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
                 solveWaveDirect(waveWork, timeout, tmp, maxJobs, wantModel, results);
 
-                // Release all owned per-key stripe locks ONLY after every fresh proof in this wave is published.
+                // Fan out leader results to any same-wave duplicate proof keys (0 extra solver checks).
+                forEach(listRev(@dupJoinRev), ((dupIdx, leaderIdx)) -> match mapGet(results, leaderIdx) {
+                    Some(ans) -> mapInsert(results, dupIdx, ans),
+                    None -> (),
+                });
+
+                // Release all held per-key stripe descriptors immediately after this wave's proofs are published.
                 forEach(mapValues(heldStripes), h -> if (h > 0) { let _ = hostFlockClose(h); () });
 
-                let stillDeferredRev: Cell (List Query) = cell Nil;
-                forEach(listRev(@deferredRev), (q: Query) ->
+                let stillBusyRev: Cell (List Query) = cell Nil;
+                let postHits = cell 0;
+                forEach(listRev(@busyDefRev), (q: Query) ->
                     if (hasProof(q.proofEntry)) {
                         maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                        mapInsert(results, q.index, Unsat)
+                        mapInsert(results, q.index, Unsat);
+                        postHits <- @postHits + 1
                     } else {
-                        stillDeferredRev <- Cons(q, @stillDeferredRev)
+                        stillBusyRev <- Cons(q, @stillBusyRev)
                     }
                 );
-                let stillDeferred = listRev(@stillDeferredRev);
-                match stillDeferred {
-                    Nil -> remaining <- Nil,
-                    _ -> {
+                let budgetDef = listRev(@budgetDefRev);
+                let stillBusy = listRev(@stillBusyRev);
+                let hasBudget = match budgetDef { Nil -> false, _ -> true };
+                let hasBusy = match stillBusy { Nil -> false, _ -> true };
+                let madeProgress = (match waveWork { Nil -> false, _ -> true }) || @waveHits > 0 || @postHits > 0;
+                let nextDeferred = listAppend(budgetDef, stillBusy);
+
+                match planWaveNextAction(madeProgress, hasBudget, hasBusy) {
+                    WnaDone -> remaining <- Nil,
+                    WnaContinueImmediate -> {
+                        backoff <- 5;
+                        remaining <- nextDeferred
+                    },
+                    WnaWaitBusy -> {
                         let rawElapsed = monotonicMs() - startMs;
                         let elapsed =
                             if (rawElapsed < 0) 0
@@ -377,13 +432,13 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                             SfWaitAndRetry(stepMs) -> {
                                 sleepMs(stepMs);
                                 backoff <- sfNextBackoffMs(@backoff);
-                                remaining <- stillDeferred
+                                remaining <- nextDeferred
                             },
                             SfFallbackLocal -> {
-                                solveWaveDirect(stillDeferred, timeout, tmp, maxJobs, wantModel, results);
+                                solveWaveDirect(nextDeferred, timeout, tmp, maxJobs, wantModel, results);
                                 remaining <- Nil
                             },
-                            _ -> remaining <- stillDeferred,
+                            _ -> remaining <- nextDeferred,
                         }
                     },
                 }

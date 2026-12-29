@@ -107,47 +107,97 @@ pub verified def planCacheGcRoots(
     }
 }
 
-/// Non-blocking per-key ownership classification before verify solver batching.
-pub data KeyClaimOutcome {
+/// Bounded-window per-key Single-Flight claim action before verify solver batching.
+pub data KeyClaimAction {
     /// Proof already exists on disk — zero solver work, zero locks held.
-    KcoCachedHit,
-    /// Caller acquired this key's exclusive stripe lock non-blockingly — include in caller's solver batch.
-    KcoOwnedForBatch,
-    /// Another process/worker currently owns this key's stripe lock — defer without holding any lock for it.
-    KcoPeerInFlight,
-    /// No cache entry (`--no-cache` / `SIDRA_NO_CAS=1` / bounded-ADT) or lock I/O error — solve directly.
-    KcoDirectUncached,
+    KcaHit,
+    /// Identical proof key is already claimed in this wave — fan out leader's result with 0 new fd and 0 duplicate solver work.
+    KcaJoinInProcessDup,
+    /// Stripe is already held in this wave (distinct key colliding on the same stripe) — enqueue with 0 new fd.
+    KcaReuseStripe,
+    /// Per-wave stripe fd budget (`heldStripeCount >= maxHeldStripes`) reached — defer to next wave with 0 new fd.
+    KcaDeferBudget,
+    /// New stripe lock acquired non-blockingly under budget — enqueue in this wave (`heldStripeCount + 1 <= maxHeldStripes`).
+    KcaAcquired,
+    /// New stripe lock currently held by another process — defer to wait set without holding any lock for it.
+    KcaDeferBusy,
+    /// No cache entry (`--no-cache` / `SIDRA_NO_CAS=1` / bounded-ADT) or lock I/O error — solve directly unshared.
+    KcaDirectUncached,
 } : Eq
 
-/// Single source of truth for per-key Single-Flight ownership claiming prior to batching.
+/// Single source of truth for bounded-window per-key Single-Flight claiming prior to batching.
 /// Invariants:
-///   1. Ownership is decided strictly per proof key, independent of `SIDRA_JOBS` batch partitioning.
-///   2. Busy stripes NEVER block while holding other stripes (`KcoPeerInFlight`), ruling out multi-key lock cycles.
-///   3. Only non-blockingly acquired stripes on uncached proofs enter `KcoOwnedForBatch`.
-pub verified def classifyKeyClaim(
-    hasProofEntry: Bool,
-    proofAlreadyCached: Bool,
-    tryLockAcquired: Bool,
-    tryLockBusy: Bool
-): KeyClaimOutcome
-    requires !(tryLockAcquired && tryLockBusy)
-    ensures r -> (!hasProofEntry ==> r == KcoDirectUncached)
-    ensures r -> ((hasProofEntry && proofAlreadyCached) ==> r == KcoCachedHit)
-    ensures r -> ((hasProofEntry && !proofAlreadyCached && tryLockAcquired) ==> r == KcoOwnedForBatch)
-    ensures r -> ((hasProofEntry && !proofAlreadyCached && !tryLockAcquired && tryLockBusy) ==> r == KcoPeerInFlight)
-    ensures r -> ((hasProofEntry && !proofAlreadyCached && !tryLockAcquired && !tryLockBusy) ==> r == KcoDirectUncached)
-    ensures r -> ((r == KcoOwnedForBatch) ==> (hasProofEntry && !proofAlreadyCached && tryLockAcquired))
-    ensures r -> ((r == KcoPeerInFlight) ==> (hasProofEntry && !proofAlreadyCached && tryLockBusy))
-= if (!hasProofEntry) {
-    KcoDirectUncached
-} else if (proofAlreadyCached) {
-    KcoCachedHit
-} else if (tryLockAcquired) {
-    KcoOwnedForBatch
-} else if (tryLockBusy) {
-    KcoPeerInFlight
+///   1. Simultaneous held stripe descriptors NEVER exceed `maxHeldStripes` (`KcaDeferBudget` halts new opens).
+///   2. Same-wave duplicate proof keys return `KcaJoinInProcessDup` (0 new fd, 0 duplicate solver checks).
+///   3. Already-held stripes return `KcaReuseStripe` (0 new fd).
+///   4. Busy stripes NEVER block while holding other stripes (`KcaDeferBusy`).
+///   5. `KcaAcquired` ONLY occurs when `heldStripeCount < maxHeldStripes` and non-blocking acquire succeeded.
+pub verified def planKeyClaimStep(
+    hasEntry: Bool,
+    cacheHit: Bool,
+    sameKeyAlreadyClaimed: Bool,
+    stripeAlreadyHeld: Bool,
+    heldStripeCount: Int,
+    maxHeldStripes: Int,
+    lockAcquired: Bool,
+    lockBusy: Bool
+): KeyClaimAction
+    requires heldStripeCount >= 0 && heldStripeCount <= 4096
+    requires maxHeldStripes >= 1 && maxHeldStripes <= 64
+    requires !(lockAcquired && lockBusy)
+    requires heldStripeCount >= maxHeldStripes ==> (!lockAcquired && !lockBusy)
+    ensures r -> (!hasEntry ==> r == KcaDirectUncached)
+    ensures r -> ((hasEntry && cacheHit) ==> r == KcaHit)
+    ensures r -> ((hasEntry && !cacheHit && sameKeyAlreadyClaimed) ==> r == KcaJoinInProcessDup)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && stripeAlreadyHeld) ==> r == KcaReuseStripe)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount >= maxHeldStripes) ==> r == KcaDeferBudget)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && lockAcquired) ==> r == KcaAcquired)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && !lockAcquired && lockBusy) ==> r == KcaDeferBusy)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && !lockAcquired && !lockBusy) ==> r == KcaDirectUncached)
+    ensures r -> ((r == KcaAcquired) ==> heldStripeCount + 1 <= maxHeldStripes)
+= if (!hasEntry) {
+    KcaDirectUncached
+} else if (cacheHit) {
+    KcaHit
+} else if (sameKeyAlreadyClaimed) {
+    KcaJoinInProcessDup
+} else if (stripeAlreadyHeld) {
+    KcaReuseStripe
+} else if (heldStripeCount >= maxHeldStripes) {
+    KcaDeferBudget
+} else if (lockAcquired) {
+    KcaAcquired
+} else if (lockBusy) {
+    KcaDeferBusy
 } else {
-    KcoDirectUncached
+    KcaDirectUncached
+}
+
+/// Post-wave scheduling decision after releasing all held stripe descriptors from the current wave.
+pub data WaveNextAction {
+    WnaDone,
+    WnaContinueImmediate,
+    WnaWaitBusy,
+} : Eq
+
+/// Single source of truth for post-wave progression:
+///   1. No remaining deferred items -> `WnaDone`.
+///   2. Budget-deferred items or any wave forward progress -> `WnaContinueImmediate` (zero sleep).
+///   3. Zero forward progress with only peer-busy deferred items -> `WnaWaitBusy` (bounded backoff).
+pub verified def planWaveNextAction(
+    madeProgress: Bool,
+    hasBudgetDeferred: Bool,
+    hasBusyDeferred: Bool
+): WaveNextAction
+    ensures r -> ((!hasBudgetDeferred && !hasBusyDeferred) ==> r == WnaDone)
+    ensures r -> (((hasBudgetDeferred || hasBusyDeferred) && (hasBudgetDeferred || madeProgress)) ==> r == WnaContinueImmediate)
+    ensures r -> ((!hasBudgetDeferred && !madeProgress && hasBusyDeferred) ==> r == WnaWaitBusy)
+= if (!hasBudgetDeferred && !hasBusyDeferred) {
+    WnaDone
+} else if (hasBudgetDeferred || madeProgress) {
+    WnaContinueImmediate
+} else {
+    WnaWaitBusy
 }
 
 /// Single-Flight coordination decision returned on each step of a cold-key lookup.

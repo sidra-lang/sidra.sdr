@@ -147,7 +147,10 @@ if os.name == "nt":
         assert "cgu_hit=0" in r_nocas.stderr, f"expected cgu_hit=0 under SIDRA_NO_CAS=1: {r_nocas.stderr}"
 
         # Windows LockFileEx contention + abrupt process kill recovery on jobserver slot_0.lock
-        if real_z3 is not None:
+        if real_z3 is None:
+            print("SKIP [windows_lockfileex_recovery]: z3 not found on PATH")
+            print("PASS [multi_agent_cas_jobserver_windows]: cross-wt CAS and SIDRA_NO_CAS=1 OK (LockFileEx test skipped without z3)")
+        else:
             vspec = tmp / "win_spec.sdr"
             make_verify_source(vspec)
             kill_js = tmp / "win_kill_js"
@@ -165,27 +168,40 @@ if os.name == "nt":
                 encoding="utf-8",
             )
             hang_bat.write_text(f'@"{sys.executable}" "{hang_py}" %*\r\n', encoding="utf-8")
+            win_slot_env = win_env(3, {"SIDRA_JOBSERVER_DIR": str(kill_js), "SIDRA_MAX_GLOBAL_JOBS": "1", "SIDRA_JOBS": "1"})
             p_hang = subprocess.Popen(
                 [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(hang_bat), str(vspec)],
                 cwd=tmp,
-                env=win_env(3, {"SIDRA_JOBSERVER_DIR": str(kill_js), "SIDRA_MAX_GLOBAL_JOBS": "1", "SIDRA_JOBS": "1"}),
+                env=win_slot_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             deadline = time.monotonic() + 15.0
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
+            assert marker.exists(), "Windows hanging verify failed to reach solver stage"
+            assert p_hang.poll() is None, "Windows hanging verify exited prematurely before slot contention check"
+            # Verify a second process actually blocks while slot_0.lock is held by p_hang
+            blocked = False
+            try:
+                subprocess.run(
+                    [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", real_z3, str(vspec)],
+                    cwd=tmp, env=win_slot_env, capture_output=True, text=True, timeout=1.5,
+                )
+            except subprocess.TimeoutExpired:
+                blocked = True
+            assert blocked, "Windows second verify was not blocked while slot_0.lock was held!"
             p_hang.kill()
             p_hang.wait(timeout=10)
 
             r_rec = run_cmd(
                 [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", real_z3, str(vspec)],
                 cwd=tmp,
-                env=win_env(3, {"SIDRA_JOBSERVER_DIR": str(kill_js), "SIDRA_MAX_GLOBAL_JOBS": "1", "SIDRA_JOBS": "1"}),
+                env=win_slot_env,
                 timeout=30,
             )
             assert json.loads(r_rec.stdout)["ok"] is True
-        print("PASS [multi_agent_cas_jobserver_windows]: cross-wt CAS, SIDRA_NO_CAS=1, LockFileEx kill recovery OK")
+            print("PASS [multi_agent_cas_jobserver_windows]: cross-wt CAS, SIDRA_NO_CAS=1, LockFileEx contention & kill recovery OK")
     sys.exit(0)
 
 import fcntl
@@ -435,9 +451,87 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     vnocas, _ = run_verify_dir(4, extra_env={"SIDRA_NO_CAS": "1"})
     assert vnocas["ok"] is True and count_z3_checks(z3_log_dir) == 8
 
+    # 2g. R2 P1-1 + P2 Regressions: Bounded Claim Window (ulimit -n 64 with 80 cold VCs,
+    #     default ulimit -n 256 with 300 cold VCs) + Same-Wave Duplicate Proof Key (exact 1 check-sat)
+    import resource
+
+    def make_n_cold_vcs(path: Path, n: int):
+        body = [
+            f"pub verified def c_{i}(x: Int): Int\n"
+            f"    requires x >= 0 && x <= 1000\n"
+            f"    ensures r -> r == x + {i + 1}\n"
+            f"= x + {i + 1}\n"
+            for i in range(n)
+        ]
+        body.append("def main(): Void = ()\n")
+        path.write_text("\n".join(body), encoding="utf-8")
+
+    # (i) Low-fd ulimit -n 64 with 80 distinct cold VCs (single worker, single global slot)
+    lowfd_src = tmp / "lots80.sdr"
+    make_n_cold_vcs(lowfd_src, 80)
+    lowfd_cache = tmp / "lowfd_cas"
+    lowfd_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(lowfd_cache), SIDRA_JOBSERVER_DIR=str(tmp / "lowfd_js"),
+        SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+    )
+    lowfd_env.pop("XDG_CACHE_HOME", None)
+    lowfd_env.pop("SIDRA_NO_CAS", None)
+    r_fd64 = subprocess.run(
+        [str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(lowfd_src)],
+        cwd=tmp, env=lowfd_env, capture_output=True, text=True, timeout=90,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, max(64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))),
+    )
+    assert r_fd64.returncode == 0, f"R2 P1-1 regression at ulimit -n 64 (80 VCs):\n{r_fd64.stdout}\n{r_fd64.stderr}"
+    d_fd64 = json.loads(r_fd64.stdout)
+    assert d_fd64["ok"] is True and d_fd64["proved"] == 80 and d_fd64["failed"] == 0, d_fd64
+
+    # (ii) macOS default ulimit -n 256 with 300 distinct cold VCs (single worker, single global slot)
+    lots300_src = tmp / "lots300.sdr"
+    make_n_cold_vcs(lots300_src, 300)
+    lots300_cache = tmp / "lots300_cas"
+    lots300_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(lots300_cache), SIDRA_JOBSERVER_DIR=str(tmp / "lots300_js"),
+        SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+    )
+    lots300_env.pop("XDG_CACHE_HOME", None)
+    lots300_env.pop("SIDRA_NO_CAS", None)
+    r_fd256 = subprocess.run(
+        [str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(lots300_src)],
+        cwd=tmp, env=lots300_env, capture_output=True, text=True, timeout=120,
+        preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, max(256, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))),
+    )
+    assert r_fd256.returncode == 0, f"R2 P1-1 regression at ulimit -n 256 (300 VCs):\n{r_fd256.stdout}\n{r_fd256.stderr}"
+    d_fd256 = json.loads(r_fd256.stdout)
+    assert d_fd256["ok"] is True and d_fd256["proved"] == 300 and d_fd256["failed"] == 0, d_fd256
+
+    # (iii) Same-wave duplicate proof key (repeat2.sdr pattern) -> exact 1 check-sat!
+    rep_src = tmp / "repeat2.sdr"
+    rep_src.write_text(
+        "pub verified def a(): Int\n    ensures r -> r == 1\n= 1\n"
+        "pub verified def b(): Int\n    ensures r -> r == 1\n= 1\n"
+        "def main(): Void = ()\n",
+        encoding="utf-8",
+    )
+    rep_logs = tmp / "rep_z3_logs"
+    rep_logs.mkdir()
+    rep_cache = tmp / "rep_cas"
+    rep_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(rep_cache), SIDRA_JOBSERVER_DIR=str(tmp / "rep_js"),
+        SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+        Z3_LOG_DIR=str(rep_logs), Z3_DELAY_SEC="0.0",
+    )
+    rep_env.pop("XDG_CACHE_HOME", None)
+    rep_env.pop("SIDRA_NO_CAS", None)
+    r_rep = run_cmd([str(sidra_bin), "verify", "--no-project", "--json", "--solver", str(z3_spy), str(rep_src)], cwd=tmp, env=rep_env)
+    d_rep = json.loads(r_rep.stdout)
+    rep_checks = count_z3_checks(rep_logs)
+    assert d_rep["ok"] is True and d_rep["proved"] == 2 and rep_checks == 1, \
+        f"Same-wave duplicate proof key must solve once: proved={d_rep['proved']}, checks={rep_checks}"
+
     print(
         f"PASS [verify_global_cas_single_flight]: 4-dir cold checks={vcold_checks}/8, "
-        f"mixed JOBS=1/2 checks={mixed_checks}/8, 5th-dir warm=0 ({dt_vwarm * 1000:.1f}ms), 1-fn edit=1"
+        f"mixed JOBS=1/2 checks={mixed_checks}/8, 5th-dir warm=0 ({dt_vwarm * 1000:.1f}ms), 1-fn edit=1, "
+        f"low-fd(64/80 & 256/300) OK, same-wave dup checks={rep_checks}/1"
     )
 
     # =========================================================================
