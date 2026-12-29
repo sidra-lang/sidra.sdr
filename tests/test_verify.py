@@ -7670,6 +7670,7 @@ def main() -> int:
     sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=35)
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
+    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -16371,6 +16372,113 @@ verified def k1(x: Int): Int
         assert da["orphan_kernels"] == ["k2"] and db["orphan_kernels"] == ["k2"], (da, db)
 
     print(f"PASS [verify_check_wired]: roots, contracts, shadowing, field-sensitive tuple/record/Cell 0-CFA, discovery, test paths, library --allow-pub-unwired, conflicts, 26-layer diamond ({dt_ms:.0f}ms < 500ms), order/concurrency invariants verified")
+
+
+def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Positive proofs + negative mutants for std.simd Teddy/U32x4/U32x8 verified kernels & coreNeedsDevTailRecLowering."""
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_simd_oz_") as td:
+        tmp = Path(td)
+
+        # 1. Production std.simd contracts verify cleanly
+        r_simd = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "std.simd"])
+        assert r_simd.returncode == 0, f"stdlib/std/simd.sdr verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
+        d_simd = json.loads(r_simd.stdout)
+        assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
+
+        # 2. Negative mutants covering every new verified kernel contract
+        mutants = [
+            (
+                "mut_rot_mask_oob",
+                """
+verified def simdRotMask(amt: Int, width: Int): Int
+    requires width == 8 || width == 16 || width == 32 || width == 64
+    ensures k ->
+        0 <= k && k < width
+        && ((0 <= amt && amt < width) ==> k == amt)
+        && ((k > 0) ==> (1 <= width - k && width - k < width && k + (width - k) == width))
+= amt & width
+""",
+            ),
+            (
+                "mut_align_right_shift_off_by_one",
+                """
+verified def simdAlignRightShift16(k: Int): Int
+    requires 1 <= k && k <= 15
+    ensures imm -> 1 <= imm && imm <= 15 && imm + k == 16
+= 15 - k
+""",
+            ),
+            (
+                "mut_pack_2u32_overlap",
+                """
+verified def simdPack2U32ToI64(lo: Int, hi: Int): Int
+    ensures packed ->
+        (packed & 0xFFFFFFFF) == (lo & 0xFFFFFFFF)
+        && ((packed >>> 32) & 0xFFFFFFFF) == (hi & 0xFFFFFFFF)
+= (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 31)
+""",
+            ),
+            (
+                "mut_pack_4u8_trunc",
+                """
+verified def simdPack4U8ToU32(b0: Int, b1: Int, b2: Int, b3: Int): Int
+    ensures w ->
+        (w & 255) == (b0 & 255)
+        && ((w >>> 8) & 255) == (b1 & 255)
+        && ((w >>> 16) & 255) == (b2 & 255)
+        && ((w >>> 24) & 255) == (b3 & 255)
+= (b0 & 255) | ((b1 & 255) << 8) | ((b2 & 255) << 16) | ((b3 & 127) << 24)
+""",
+            ),
+            (
+                "mut_range4_drop_lane3",
+                """
+verified def simdRangeValid(len: Int, off: Int, width: Int): Bool =
+    width > 0 && off >= 0 && len >= width && off <= len - width
+
+verified def simdRange4Valid(len: Int, off0: Int, off1: Int, off2: Int, off3: Int, width: Int): Bool
+    ensures r ->
+        r ==> (width > 0 && off0 >= 0 && off0 + width <= len
+            && off1 >= 0 && off1 + width <= len
+            && off2 >= 0 && off2 + width <= len
+            && off3 >= 0 && off3 + width <= len)
+= simdRangeValid(len, off0, width) && simdRangeValid(len, off1, width) && simdRangeValid(len, off2, width)
+""",
+            ),
+            (
+                "mut_strided_range_short_count",
+                """
+verified def simdStridedRangeValid(len: Int, base: Int, stride: Int, count: Int, width: Int): Bool
+    requires (count == 1 || count == 2 || count == 4 || count == 8 || count == 16) && width > 0 && width <= 64
+    ensures r ->
+        r ==> (base >= 0 && stride >= 0 && len >= width && base <= len - width
+            && (count == 1 || (stride <= 144115188075855871 && (count - 1) * stride >= 0 && base + (count - 1) * stride + width <= len)))
+= stride >= 0 && base >= 0 && len >= width && base <= len - width
+    && (count == 1 || (stride <= 144115188075855871 && (count - 2) * stride <= len - width - base))
+""",
+            ),
+            (
+                "mut_dev_tailrec_enables_wasmgc_oz",
+                """
+verified def coreNeedsDevTailRecLowering(isEscapeDisabled: Bool, isRepl: Bool, runInline: Bool): Bool
+    ensures r ->
+        (runInline ==> !r)
+        && ((isEscapeDisabled && !isRepl) ==> !r)
+        && ((!runInline && (!isEscapeDisabled || isRepl)) ==> r)
+= !runInline
+""",
+            ),
+        ]
+
+        for mname, src in mutants:
+            p = tmp / f"{mname}.sdr"
+            p.write_text(src.strip() + "\n", encoding="utf-8")
+            rm = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
+            assert rm.returncode != 0, f"Mutant {mname} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["failed"] >= 1, f"Mutant {mname} did not report verification failure: {dm}"
+
+    print(f"PASS [verify_simd_and_oz_kernels]: production proofs + {len(mutants)} negative mutants verified")
 
 
 if __name__ == "__main__":
