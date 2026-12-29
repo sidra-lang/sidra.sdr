@@ -32445,17 +32445,113 @@ EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_term_branch.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_borrowed_len.ll" "$T100_DIR/dedup_borrowed_len.sdr"
-"$PYTHON" - "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_borrowed_len.ll" << 'PYEOF'
+cat > "$T100_DIR/dedup_scalar_field.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+data Steps a { End, More(Int, a, Steps a) }
+def seek(xs: Steps a, n: Int): Int = match xs {
+    End -> -1,
+    More(k, _, t) -> if (n <= 0) k else seek(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(seek(More(12, "x", End), n) + seek(More(14, bytesNew(), End), n)))
+}
+EOF
+cat > "$T100_DIR/dedup_tuple_scalar.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def seekPair(xs: List (Int, a), n: Int): Int = match xs {
+    Nil -> -1,
+    Cons((k, _), t) -> if (n <= 0) k else seekPair(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(seekPair([(12, "x"), (13, "y")], n) + seekPair([(14, bytesNew()), (15, bytesNew())], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_inv.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+def zipHold(xs: List a, ys: List a, n: Int): Int = match (xs, ys) {
+    (Cons(_, t), Cons(_, u)) -> if (n <= 0) 5 else zipHold(xs, ys, n - 1),
+    _ -> n,
+}
+pub def main(): Void = {
+    let xs = ["x", "y"];
+    let ys = [bytesNew(), bytesNew()];
+    printLn(intToStr(zipHold(xs, xs, 2) + zipHold(ys, ys, 2)))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_var.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+def zipStep(xs: List a, ys: List a, n: Int): Int = match (xs, ys) {
+    (Cons(_, t), Cons(_, u)) -> zipStep(t, u, n + 1),
+    _ -> n,
+}
+pub def main(): Void = {
+    let xs = ["x", "y"];
+    let ys = [bytesNew(), bytesNew()];
+    printLn(intToStr(zipStep(xs, xs, 0) + zipStep(ys, ys, 0)))
+}
+EOF
+cat > "$T100_DIR/dedup_unboxed_opt.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.option.{Option, Some, None}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def findAt(xs: List a, n: Int): Option Int = match xs {
+    Nil -> None,
+    Cons(_, t) -> if (n <= 0) Some(42) else findAt(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    let a = match findAt(["x"], n) { Some(v) -> v, None -> 0 };
+    let b = match findAt([bytesNew()], n) { Some(v) -> v, None -> 0 };
+    printLn(intToStr(a + b))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_scalar_field_chk.ll" "$T100_DIR/dedup_scalar_field.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_tuple_scalar_chk.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_inv.ll" "$T100_DIR/dedup_pair_inv.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_inv_chk.ll" "$T100_DIR/dedup_pair_inv.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_var.ll" "$T100_DIR/dedup_pair_var.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_var_chk.ll" "$T100_DIR/dedup_pair_var.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_unboxed_opt_chk.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
+"$PYTHON" - \
+    "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch_chk.ll" \
+    "$T100_DIR/dedup_borrowed_len.ll" \
+    "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field_chk.ll" \
+    "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar_chk.ll" \
+    "$T100_DIR/dedup_pair_inv.ll" "$T100_DIR/dedup_pair_inv_chk.ll" \
+    "$T100_DIR/dedup_pair_var.ll" "$T100_DIR/dedup_pair_var_chk.ll" \
+    "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt_chk.ll" << 'PYEOF'
 import re, sys
 for path, sym in [
     (sys.argv[1], "inspectList"),
     (sys.argv[2], "inspectList"),
     (sys.argv[3], "std.list.lenLoop"),
+    (sys.argv[4], "seek"),
+    (sys.argv[5], "seek"),
+    (sys.argv[6], "seekPair"),
+    (sys.argv[7], "seekPair"),
+    (sys.argv[8], "zipHold"),
+    (sys.argv[9], "zipHold"),
+    (sys.argv[10], "zipStep"),
+    (sys.argv[11], "zipStep"),
+    (sys.argv[12], "findAt"),
+    (sys.argv[13], "findAt"),
 ]:
     ir = open(path, encoding="utf-8").read()
     defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert len(defs) == 1, f"expected 1 deduplicated {sym} definition in {path}, found {len(defs)}"
-print("OK: P6.5 terminating-branch and borrowed-traversal IR dedup verified")
+print("OK: P6.5 terminating-branch, borrowed-traversal, scalar-field, pair-projection, and unboxed-option IR dedup verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
