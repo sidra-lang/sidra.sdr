@@ -94,7 +94,7 @@ use infer.unify.{
     envLookup, envLookupWithDepth, envCandidateNames, envExtendAt, envExtendManyAt,
     freshVar, freshModeVar, freshGlobalModeVar, freshEffVar, ctxHasEffects, ctxDefUsesEffects, ctxGetEffect, typeErr, typeErrHint, normalizeDiagTypeVars, normalizeDiagTypePair, pitfallNameHint, applyExplicitSubstList, isRigVarName,
     zonkType, zonkTypeReadOnly, zonkTypeList, zonkScheme, zonkSchemeTrackRig, zonkSchemeBodyReadOnly, zonkForm, zonkFormTrackRig,
-    unifyTypes, unifyTypesWithOrigin, unifyEffRowsWithOrigin, unrollEffRowWithOrigin, flowTypes, flowTypesWithOrigin, flowCap, flowEff, isScalarGlobalType, instantiateParamLocalDepth, checkTypeNotLocalBeyond, adtParamIsEff, computeAdtParamVariances, ctxIsBuiltinFile, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithModeCollectCaps, expandFieldTypeWithModeCollectCaps, expandType, expandTypeListInner, expandScheme,
+    unifyTypes, unifyTypesWithOrigin, unifyEffRowsWithOrigin, unrollEffRowWithOrigin, flowTypes, flowTypesWithOrigin, flowCap, flowEff, joinModesFlow, wrapTypeWithOuterModeFlow, isScalarGlobalType, instantiateParamLocalDepth, checkTypeNotLocalBeyond, adtParamIsEff, computeAdtParamVariances, ctxIsBuiltinFile, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithModeCollectCaps, expandFieldTypeWithModeCollectCaps, expandType, expandTypeListInner, expandScheme,
     quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, isModeTypeArg, extractArrowCapConceptNames, desugarTypeAliasesBestEffort, clearAdtMutCaches, isTypeArgMutableBoundaryAtApp, collectAdtModeFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkTypeKindEff, checkConstraintsKinds, checkSchemeKinds, checkSchemeKindsWithMap, buildPreludeBaseMapFor, returnPatErr,
     unrollTyComp, peelTransparentNewtypeStep,
@@ -109,6 +109,7 @@ use infer.ctx.{
     buildParFrozenCtx, freezeInstByConceptForPar, freezeGlobalValTypesSafe, buildParInferSnapshot, initWorkerInferCtx,
     resetDefScratchpad, resetDefSccMemberScratchpad, resetDefControlScratchpad, clearDefPostScratchpad
 }
+use infer.pass6_kernel.preShapePlaceholderParam
 use infer.pass6_core.{
     isFlexEffVarType, isFlexibleModeType, isAnyModeType,
     renameConstraintList, collectModeAndEffFtvsInType, typeListsExactEqual,
@@ -2289,37 +2290,6 @@ def lookupBoundaryScope(scopes: List BoundaryScope, lbl: String): Option Boundar
 
 def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
     inferFormExpected(ctx, env, f, None)
-
-def joinModesFlow(ctx: InferCtx, m1: Type, m2: Type, sp: Span): Result Type String = match (m1, m2) {
-    (TyVoid, _) -> Ok(m2),
-    (_, TyVoid) -> Ok(m1),
-    (TyCon("$PureCap"), _) -> Ok(m2),
-    (_, TyCon("$PureCap")) -> Ok(m1),
-    (TyCon("$Global"), _) -> Ok(m2),
-    (_, TyCon("$Global")) -> Ok(m1),
-    (TyCon(_), TyCon(_)) -> Ok(modeJoinConcrete(m1, m2)),
-    _ ->
-        if (typesEqual(m1, m2)) Ok(m1)
-        else {
-            let jm = freshModeVar(ctx);
-            flowCap(ctx, jm, m1, 1, sp)?;
-            flowCap(ctx, jm, m2, 1, sp)?;
-            Ok(jm)
-        },
-}
-
-def wrapTypeWithOuterModeFlow(ctx: InferCtx, outerM: Type, ty: Type, sp: Span): Result Type String = {
-    let zty = zonkType(ctx.subst, ty);
-    let (innerMOpt, innerBase) = splitModeType(zty);
-    if (isScalarGlobalType(ctx, innerBase)) Ok(innerBase)
-    else match innerMOpt {
-        Some(im) -> {
-            let jm = joinModesFlow(ctx, outerM, im, sp)?;
-            Ok(mkModeType(jm, innerBase))
-        },
-        None -> Ok(mkModeType(outerM, zty)),
-    }
-}
 
 def typeContainsExplicitMode(ty: Type): Bool = match ty {
     TyComp(TyComp(TyCon("$Mode"), _), _) -> true,
@@ -7671,7 +7641,13 @@ def inferCleanUnannSccs(
 ): Result Void String = {
     let cleanPh: Map String Type = mapNew();
     forEach(reachNodes, unm -> {
-        let ph = freshVar(cleanCtx);
+        let ph = match mapGet(defByIdent, unm) {
+            Some(ud) -> match ud.item {
+                ItForm(uf) -> { let (p, _) = mkPass6PlaceholderForForm(cleanCtx, ud, uf); p },
+                _ -> freshVar(cleanCtx),
+            },
+            None -> freshVar(cleanCtx),
+        };
         mapInsert(cleanPh, unm, ph);
         mapInsert(cleanBase, unm, ScmMono(ph))
     });
@@ -12766,6 +12742,7 @@ def augmentCheckCacheWithPrebakedStdlib(
             ccSkipConceptFiles: mapNew(),
             ccWatchPkgs: mapNew(),
             ccPkgHasUnann: mapNew(),
+            ccUsedGlobalFieldInfer: mapNew(),
             ccRecordedDefs: mapNew(),
             ccRecordedQueries: mapNew(),
             ccRecordedPurity: mapNew(),
@@ -13282,6 +13259,62 @@ def enrichSeedWithPass5GlobalCaps(
     escm: Scheme
 ): Scheme = enrichSeedWithResolvedGlobals(ctx, placeholders, None, None, None, 0, defNm, escm)
 
+def typeHasArrowNode(ty: Type): Bool =
+    anyNode(ty, t -> match t { TyArr(_, _, _, _) -> true, _ -> false })
+
+// Pre-shape a Pass 6 placeholder for `ExAbs` definitions declaring at least one concrete `local`
+// parameter mode (e.g. `def go(q: local Ptr, n: Int): Int`), preserving declared borrow modes
+// across forward calls regardless of argument arrival order (`read(p) + read(q)` vs `read(q) + read(p)`),
+// declaration order, or serial vs parallel Pass 6 execution. Non-concrete / polymorphic / closure
+// parameters remain fresh `TyFresh` slots so HOF effects and closure mode inference stay exact.
+def mkPass6PlaceholderForForm(ctx: InferCtx, d: Def, f: Form): (Type, Bool) = {
+    let absNode = match f.node {
+        ExContract(_, inner) -> inner.node,
+        other -> other,
+    };
+    match absNode {
+        ExAbs(ps, _, _, _) if (match ps { Cons(_, _) -> true, Nil -> false }) -> {
+            let wBefore = diagWarnSeq();
+            let prevErrState = diagSnapshotErrorState();
+            let prevSuppress = @ctx.suppressWarnDep;
+            ctx.suppressWarnDep <- true;
+            diagBeginSpeculativeWarnings();
+            let hasLocalParam = cell false;
+            let expandedOptRev: Cell (List (Option Type)) = cell Nil;
+            forEach(ps, (p: VarDecl) -> {
+                let (hasMono, expPtOpt) = match p.vscm {
+                    ScmMono(pt) -> match expandType(ctx, pt, d.dpos) {
+                        Ok(ept) -> (true, Some(ept)),
+                        Err(_) -> (false, None),
+                    },
+                    _ -> (false, None),
+                };
+                let hasNonModeTv = match expPtOpt { Some(ept) -> typeHasNonModeOrFreshVar(ept), None -> false };
+                let hasArr = match expPtOpt { Some(ept) -> typeHasArrowNode(ept), None -> false };
+                let expOpt =
+                    if (preShapePlaceholderParam(hasMono, hasNonModeTv, hasArr)) {
+                        forEach(expPtOpt, ept -> if (typeContainsExplicitMode(ept)) { hasLocalParam <- true });
+                        expPtOpt
+                    } else None;
+                expandedOptRev <- Cons(expOpt, @expandedOptRev)
+            });
+            diagDiscardSpeculativeWarnings();
+            diagRestoreErrorState(prevErrState);
+            ctx.suppressWarnDep <- prevSuppress;
+            diagRestoreWarnSeq(wBefore);
+            if (@hasLocalParam) {
+                let paramTys = listMap(listRev(@expandedOptRev), opt -> match opt {
+                    Some(pt) -> pt,
+                    None -> freshVar(ctx),
+                });
+                let effTy = if (ctxHasEffects(ctx)) freshEffVar(ctx) else tyEffEmpty();
+                (TyArr(freshModeVar(ctx), effTy, paramTys, freshVar(ctx)), true)
+            } else (freshVar(ctx), false)
+        },
+        _ -> (freshVar(ctx), false),
+    }
+}
+
 def inferProgramPass6And7(
     ctx: InferCtx,
     baseMap: Map String Scheme,
@@ -13342,12 +13375,13 @@ def inferProgramPass6And7(
         utLetFwdDefsRev: letFwdDefsRev,
         utLetFwdDefsSet: letFwdDefsSet,
     };
+    let preShapedPhDefsRev: Cell (List String) = cell Nil;
     let seedIdx = cell 0;
     { for d in allDefs { let d: Def = d; let _ = {
         let curIdx = @seedIdx;
         seedIdx <- curIdx + 1;
         match d.item {
-        ItForm(_) -> {
+        ItForm(f) -> {
             if (!mapContains(ctx.mutDefModOwner, d.ident)) {
                 mapInsert(ctx.mutDefModOwner, d.ident, modulePrefixOf(d.ident))
             };
@@ -13358,13 +13392,13 @@ def inferProgramPass6And7(
                         Some(cc) if (mapContains(cc.ccSkipDefs, d.ident)) -> mapGet(explicitSkipAnnots, d.ident),
                         _ -> None,
                     };
-                    let ph = freshVar(ctx);
-                    let phSlot = match ph { TyFresh(s) -> s, _ -> -1 };
-                    if (mapContains(ctx.mutGlobalValSet, d.ident) && !mapContains(ctx.mutGlobalValTypes, d.ident)) {
-                        mapInsert(ctx.mutGlobalValTypes, d.ident, ph)
-                    };
                     match skipSeedOpt {
                         Some(_) -> {
+                            let ph = freshVar(ctx);
+                            let phSlot = match ph { TyFresh(s) -> s, _ -> -1 };
+                            if (mapContains(ctx.mutGlobalValSet, d.ident) && !mapContains(ctx.mutGlobalValTypes, d.ident)) {
+                                mapInsert(ctx.mutGlobalValTypes, d.ident, ph)
+                            };
                             mapInsert(deferredSkipPh, d.ident, ph);
                             if (phSlot >= 0) {
                                 mapInsert(ctx.deferredSkipPhBySlot, phSlot, d.ident);
@@ -13374,10 +13408,17 @@ def inferProgramPass6And7(
                             mapInsert(baseMap, d.ident, ScmMono(ph))
                         },
                         None -> {
+                            let (ph, isPreShaped) = mkPass6PlaceholderForForm(ctx, d, f);
+                            let phSlot = match ph { TyFresh(s) -> s, _ -> -1 };
+                            if (mapContains(ctx.mutGlobalValSet, d.ident) && !mapContains(ctx.mutGlobalValTypes, d.ident)) {
+                                mapInsert(ctx.mutGlobalValTypes, d.ident, ph)
+                            };
                             mapInsert(placeholders, d.ident, ph);
                             mapInsert(baseMap, d.ident, ScmMono(ph));
                             mapInsert(unannActive, d.ident, true);
-                            if (phSlot >= 0) {
+                            if (isPreShaped) {
+                                preShapedPhDefsRev <- Cons(d.ident, @preShapedPhDefsRev)
+                            } else if (phSlot >= 0) {
                                 mapInsert(activePhOwner, phSlot, d.ident);
                                 mapInsert(unannPhSlot, d.ident, phSlot)
                             }
@@ -13405,6 +13446,7 @@ def inferProgramPass6And7(
     });
     tySubstSetWatched(ctx.subst, watchedPhSlots);
     ctx.unannTracker <- Some(unannTr);
+    forEach(listRev(@preShapedPhDefsRev), psNm -> trackerIndexBoundUnann(ctx, unannTr, psNm));
 
     // Pure syntactic unannotated-def check (zero calls to expandPolyScheme -> zero warning side effects)
     forEach(ccOpt, (cc: CheckCacheCtx) ->

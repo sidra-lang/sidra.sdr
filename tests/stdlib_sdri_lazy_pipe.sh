@@ -424,6 +424,101 @@ if SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/local_ptr_g
     exit 1
 fi
 
+# 14b. Forward global-first + local-second argument order, declaration order, and 47/48 threshold parity
+cat > "$TMP_DIR/fwd_before.sdr" << 'EOF'
+use std.str.intToStr
+def start(p: Ptr): Int = go(p, 3)
+def go(q: local Ptr, n: Int): Int = if (n == 0) 7 else go(q, n - 1)
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$TMP_DIR/fwd_after.sdr" << 'EOF'
+use std.str.intToStr
+def go(q: local Ptr, n: Int): Int = if (n == 0) 7 else go(q, n - 1)
+def start(p: Ptr): Int = go(p, 3)
+def main(): Void = printLn(intToStr(1))
+EOF
+for npad in 0 45 46; do
+    pf="$TMP_DIR/fwd_before_pad${npad}.sdr"
+    cp "$TMP_DIR/fwd_before.sdr" "$pf"
+    i=0
+    while [ "$i" -lt "$npad" ]; do
+        echo "def aux${i}(x: Int): Int = x + 1" >> "$pf"
+        i=$((i + 1))
+    done
+    SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$pf" >/dev/null
+    SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$pf" >/dev/null
+    SIDRA_JOBS=1 "$SIDRA_BIN" build --no-project --no-cache -O2 -e "$pf" -o "$TMP_DIR/fwd_p${npad}_j1.ll"
+    SIDRA_JOBS=4 "$SIDRA_BIN" build --no-project --no-cache -O2 -e "$pf" -o "$TMP_DIR/fwd_p${npad}_j4.ll"
+    diff -u "$TMP_DIR/fwd_p${npad}_j1.ll" "$TMP_DIR/fwd_p${npad}_j4.ll" >/dev/null
+done
+SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/fwd_after.sdr" >/dev/null
+SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/fwd_after.sdr" >/dev/null
+
+cat > "$TMP_DIR/pair_pq.sdr" << 'EOF'
+use std.str.intToStr
+def pair(p: Ptr, q: local Ptr): Int = read(p) + read(q)
+def read(p: local Ptr): Int = 7
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$TMP_DIR/pair_qp.sdr" << 'EOF'
+use std.str.intToStr
+def pair(p: Ptr, q: local Ptr): Int = read(q) + read(p)
+def read(p: local Ptr): Int = 7
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$TMP_DIR/pair_rec_pq.sdr" << 'EOF'
+data Rec { x: Int }
+def pair(r1: Rec, r2: local Rec): Int = getX(r1) + getX(r2)
+def getX(r: local Rec): Int = r.x
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/pair_rec_qp.sdr" << 'EOF'
+data Rec { x: Int }
+def pair(r1: Rec, r2: local Rec): Int = getX(r2) + getX(r1)
+def getX(r: local Rec): Int = r.x
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/pair_mixed_ok.sdr" << 'EOF'
+def pair(p: Ptr, q: local Ptr): Int = mixed(p, p) + mixed(p, q)
+def mixed(a: Ptr, b: local Ptr): Int = 7
+def main(): Void = ()
+EOF
+for pf in pair_pq pair_qp pair_rec_pq pair_rec_qp pair_mixed_ok; do
+    SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/${pf}.sdr" >/dev/null
+    SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/${pf}.sdr" >/dev/null
+done
+
+cat > "$TMP_DIR/pair_global_bad_pq.sdr" << 'EOF'
+use std.str.intToStr
+def pair(p: Ptr, q: local Ptr): Int = takeGlobal(p) + takeGlobal(q)
+def takeGlobal(p: Ptr): Int = 7
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$TMP_DIR/pair_global_bad_qp.sdr" << 'EOF'
+use std.str.intToStr
+def pair(p: Ptr, q: local Ptr): Int = takeGlobal(q) + takeGlobal(p)
+def takeGlobal(p: Ptr): Int = 7
+def main(): Void = printLn(intToStr(1))
+EOF
+cat > "$TMP_DIR/pair_mixed_bad.sdr" << 'EOF'
+def pair(p: Ptr, q: local Ptr): Int = mixed(q, p)
+def mixed(a: Ptr, b: local Ptr): Int = 7
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/pair_closure_bad.sdr" << 'EOF'
+use sys.ffi.{withStack, readI64Le}
+def main(): Void = { let _ = withStack(8, p -> weird(p, () -> readI64Le(p, 0))); () }
+def weird(p: local Ptr, f: () -> Int): Void = { let c = cell f; () }
+EOF
+for bf in pair_global_bad_pq pair_global_bad_qp pair_mixed_bad pair_closure_bad; do
+    for J in 1 4; do
+        if SIDRA_JOBS=$J "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/${bf}.sdr" >/dev/null 2>&1; then
+            echo "FAIL [${bf} J=${J}]: expected local Ptr passed to global Ptr param to be rejected" >&2
+            exit 1
+        fi
+    done
+done
+
 # 15. Clean recheck fresh-slot counter isolation (no slot collision with live unbound top-level value vars)
 cat > "$TMP_DIR/recheck_slot_isolation.sdr" << 'EOF'
 data Opt a { OSome(a), ONone }
