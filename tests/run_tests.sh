@@ -32279,6 +32279,58 @@ $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_be_chk.ll" -x c
 assert_eq "p65_fp_backedge_raw_o2" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_o2$EXE_EXT")"
 assert_eq "p65_fp_backedge_raw_o2_chk" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_chk$EXE_EXT")"
 
+# Explicit `for` entry-jump pinning regression: `BmNone` raw-pointer entry arg `h.raw`
+# must pin its outer `ForeignPtr`-bearing owner `h` across both zero-backedge (n=0) and
+# multi-backedge (n=3) loops across all four compilation modes (-O2, -O2 --contracts=check, --dev, -g).
+cat > "$T100_DIR/fp_join_entry_for.sdr" << 'EOF'
+use sys.ffi.{foreignNew}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+extern "fp_be_fresh" def fresh(): Ptr
+extern "fp_be_fin" def fin(): Ptr
+extern "fp_be_seen" def seen(p: Ptr): Int
+extern "fp_be_reset" def resetCnt(): Void
+
+data FlatHandle { raw: Ptr, owner: ForeignPtr }
+
+def mkFlat(): FlatHandle = {
+    let p = fresh();
+    FlatHandle { raw: p, owner: foreignNew(p, fin(), 1) }
+}
+
+def runFor(n: Int): Int = {
+    let h = mkFlat();
+    for (p = h.raw, i = n) {
+        if (i == 0) seen(p) else continue(p, i - 1)
+    }
+}
+
+pub def main(): Void = {
+    resetCnt();
+    let v0 = runFor(0);
+    trim();
+    let c0 = seen(fresh());
+    resetCnt();
+    let v3 = runFor(3);
+    trim();
+    let c3 = seen(fresh());
+    printLn(intToStr(v0) + "/" + intToStr(c0) + "|" + intToStr(v3) + "/" + intToStr(c3))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_for_o2.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_for_o2.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_for_chk.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_for_chk.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev -e -o "$T100_DIR/fp_for_dev.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T100_DIR/fp_for_dev.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g -e -o "$T100_DIR/fp_for_dbg.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T100_DIR/fp_for_dbg.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_dbg$EXE_EXT"
+assert_eq "p65_fp_join_entry_for_o2" "0/1|0/1" "$("$T100_DIR/fp_for_o2$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_o2_chk" "0/1|0/1" "$("$T100_DIR/fp_for_chk$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_dev" "0/1|0/1" "$("$T100_DIR/fp_for_dev$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_dbg" "0/1|0/1" "$("$T100_DIR/fp_for_dbg$EXE_EXT")"
+
 # P1-2 regression: 24-layer shared diamond ADT in a self-tail-recursive function must compile
 # in linear time (Tarjan-lowlink memoized ForeignPtr reachability, never 2^24 exponential blowup),
 # and mutually-recursive SCCs with ForeignPtr must be invariant under variant/field reordering.

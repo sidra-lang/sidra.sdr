@@ -4553,6 +4553,7 @@ def _submit_d1_rc_scope_demote(
         "rcLocalLeafRefreshPlan",
         "rcLocalLeafCyclicUpdate",
         "rcUseNeedsLiveAfter",
+        "rcJoinEntryArgPinsOuter",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4861,6 +4862,18 @@ def _submit_d1_rc_scope_demote(
             "= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg",
             "= vriMode != RcNone && true && wantOwned && !aliasedWithBorrowedArg",
             "rcUseNeedsLiveAfter",
+        ),
+        (
+            "join_entry_arg_pins_outer_borrowed_only",
+            "= bm != BmOwned",
+            "= bm == BmBorrowed",
+            "rcJoinEntryArgPinsOuter",
+        ),
+        (
+            "join_entry_arg_pins_outer_always_false",
+            "= bm != BmOwned",
+            "= false",
+            "rcJoinEntryArgPinsOuter",
         ),
         (
             "eb_depth_eq_join",
