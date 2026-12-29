@@ -4841,14 +4841,20 @@ def _submit_d1_rc_scope_demote(
         ),
         (
             "local_leaf_cyclic_update_skips_remove",
-            "= if (!keepInCyclicSet) {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
-            "= ()",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    ()",
             "rcLocalLeafCyclicUpdate",
         ),
         (
             "local_leaf_cyclic_update_removes_when_kept",
-            "= if (!keepInCyclicSet) {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
-            "= {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    let _ = mapRemove(cyclicMap, fnm);\n    ()",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "local_leaf_cyclic_update_swaps_other_key",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        if (fnm != \"next\" && mapContains(cyclicMap, \"other\") && !mapContains(cyclicMap, \"next\")) {\n            let _ = mapRemove(cyclicMap, \"other\");\n            mapInsert(cyclicMap, \"next\", true)\n        };\n        ()\n    }",
             "rcLocalLeafCyclicUpdate",
         ),
         (

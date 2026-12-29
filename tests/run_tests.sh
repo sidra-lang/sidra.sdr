@@ -32944,6 +32944,51 @@ defs = re.findall(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S
 assert len(defs) == 1 and "joinrec" in defs[0] and not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), "wide walk must lower to joinrec"
 print(f"OK: P6.5 dup_param_wide_2048 compiled in {dt:.3f}s with joinrec")
 PYEOF
+# Grouped-pair duplicate-name parameter substitution regression: 1,024 distinct duplicate pairs
+# (2,048 Int slots) where every back-edge arg references the last group's first visible binding
+# must compile linearly via Map-backed `substFreeVarsMap`, lower to `joinrec`, and execute to `8`.
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/dup_param_paired_2048.sdr" "$T100_DIR/dup_param_paired_2048.ll" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, src, out = sys.argv[1], sys.argv[2], sys.argv[3]
+pairs = 1024
+params = ", ".join(["xs: List ForeignPtr"] + [f"g{i}: Int, g{i}: Int" for i in range(pairs)])
+last = f"g{pairs - 1}"
+rec_args = ", ".join(["t"] + [last] * (2 * pairs))
+call_args = ", ".join(["xs"] + ["99"] * (2 * pairs - 2) + ["8", "77"])
+code = f"""use sys.ffi.{{foreignAlloc}}
+use std.str.{{intToStr}}
+data Steps {{ Stop, Step(Int, Steps) }}
+pub def walk({params}): Steps = match xs {{
+    Nil -> Stop,
+    Cons(_, t) -> match t {{
+        Nil -> Step({last}, Stop),
+        _ -> walk({rec_args}),
+    }},
+}}
+pub def main(): Void = {{
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk({call_args}) {{ Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }}
+}}
+"""
+open(src, "w", encoding="utf-8").write(code)
+t0 = time.perf_counter()
+r = subprocess.run(
+    [sidra, "--no-project", "--no-cache", "-O2", "-e", src, "-o", out],
+    env={**os.environ, "SIDRA_JOBS": "1"},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+dt = time.perf_counter() - t0
+assert r.returncode == 0, f"dup_param_paired_2048 compile failed:\n{r.stderr}"
+ir = open(out, encoding="utf-8").read()
+m = re.search(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m and "joinrec" in m.group(1), "dup_param_paired_2048 walk must lower to joinrec"
+assert dt < 5.0, f"dup_param_paired_2048 took too long: {dt:.3f}s"
+print(f"OK: P6.5 dup_param_paired_2048 compiled in {dt:.3f}s with joinrec")
+PYEOF
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/dup_param_paired_2048.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/dup_param_paired_2048$EXE_EXT"
+assert_eq "p65_dup_param_paired_2048_o2" "8" "$("$T100_DIR/dup_param_paired_2048$EXE_EXT")"
 # Mixed-program selective precomputed Perceus reuse regression:
 # 1 `listRev<ImmBytes>` triggering deferred-drop `joinrec` lowering alongside 256 independent
 # self-tail-recursive functions must compile deterministically across `JOBS=1/4` with
