@@ -20,7 +20,7 @@ use std.bytes.{
     ImmBytes, bytesWithCap, bytesPushByte, bytesFromString, bytesFreeze,
     immBytesLen, immBytesGet, immBytesSlice, immBytesToString, immBytesEmpty
 }
-use std.conc.{parMap, fiberSpawn, fiberAwait}
+use std.conc.{parMap, isInFiber, fiberSpawn, fiberAwait}
 use std.str.intToStr
 use std.bench.blackBox
 
@@ -148,6 +148,10 @@ def main(): Void = {
     let pm1 = parMap([41], (x: Int) -> x + 1);
     let pm3 = parMap([1, 2, 3, 4], (x: Int) -> x * 10);
     let pmFiber = fiberAwait(fiberSpawn(() -> parMap([10, 20, 30], (x: Int) -> x + 1)));
+    let pmCtx = match fiberAwait(fiberSpawn(() -> parMap([1, 2, 3], (_x: Int) -> isInFiber()))) {
+        Cons(true, Cons(false, Cons(false, Nil))) -> "caller-worker-worker",
+        _ -> "unexpected",
+    };
     let pmSum = sumList(pm0, 0) + sumList(pm1, 0) + sumList(pm3, 0) + sumList(pmFiber, 0);
     let capArr = arrayNew(8, blackBox(3));
     let capA = countWithTrLpName(capArr, 0, 3);
@@ -155,7 +159,7 @@ def main(): Void = {
     printLn(
         intToStr(cSmall) + "," + intToStr(cBig) + "," + intToStr(pA) + "," + intToStr(pB) + ","
         + intToStr(s1) + "," + e1 + "," + e2 + "," + d1 + ","
-        + intToStr(trmcSum) + "," + intToStr(pmSum) + ","
+        + intToStr(trmcSum) + "," + intToStr(pmSum) + "," + pmCtx + ","
         + intToStr(capA) + "," + intToStr(capB)
     )
 }
@@ -219,7 +223,7 @@ if ! cmp -s "$TMP_DIR/tr_ir_j1.ll" "$TMP_DIR/tr_ir_j4.ll"; then
     exit 1
 fi
 
-EXPECTED="3,16384,1,1,981,cd,b;cd,sidra,210,205,3,3"
+EXPECTED="3,16384,1,1,981,cd,b;cd,sidra,210,205,caller-worker-worker,3,3"
 for bin in "$TMP_DIR/tr_j1$EXE_EXT" "$TMP_DIR/tr_j4_cold$EXE_EXT" "$TMP_DIR/tr_j4_warm$EXE_EXT" "$TMP_DIR/tr_dev$EXE_EXT"; do
     GOT="$("$bin" | tr -d '\r')"
     if [ "$GOT" != "$EXPECTED" ]; then
@@ -321,6 +325,46 @@ def runEntryCase(kind: Int): String = {
     }
 }
 
+def runOrderedArgCase(kind: Int): String = {
+    let noWrites = BceWritesList(Nil);
+    let cty = TyComp(TyCon("Cell"), intTy());
+    let c = tVar("c", cty);
+    let wr = tm(TyVoid, TmApplyDir(vd("cellSet", TyVoid), [c, tInt(7)]));
+    let rd = tm(intTy(), TmApplyDir(vd("cellGet", intTy()), [c]));
+    let wr0 = tm(intTy(), TmBlock([wr, tInt(0)]));
+    let arg = tJump(".lp", [wr0, rd]);
+    let entry = if (kind == 0) arg
+        else if (kind == 1) tm(intTy(), TmLet(vd("z", intTy()), tInt(0), arg))
+        else if (kind == 2) tm(intTy(), TmLet(vd("z", intTy()), wr0, tJump(".lp", [tVar("z", intTy()), rd])))
+        else if (kind == 3) tm(intTy(), TmIf(tBin(OpLt, rd, tInt(1), boolTy()), tJump(".lp", [tInt(0), tInt(7)]), tJump(".lp", [tInt(0), tInt(0)])))
+        else if (kind == 4) tJump(".lp", [rd, wr0])
+        else if (kind == 5) tm(intTy(), TmBlock([wr, tJump(".lp", [tInt(0), rd])]))
+        else if (kind == 6) tm(intTy(), TmLet(vd("v", intTy()), rd, tm(intTy(), TmBlock([wr, tJump(".lp", [tInt(0), tVar("v", intTy())])]))))
+        else if (kind == 7) tm(intTy(), TmLet(vd("x", intTy()), tInt(4), tm(intTy(), TmLet(vd("x", intTy()), tInt(7), tJump(".lp", [tInt(0), tVar("x", intTy())])))))
+        else if (kind == 8) tm(intTy(), TmLet(vd("v", intTy()), tm(intTy(), TmBlock([wr, rd])), tJump(".lp", [tInt(0), tVar("v", intTy())])))
+        else tJump(".lp", [tInt(0), tm(intTy(), TmIf(tm(boolTy(), TmBlock([wr, tBin(OpLt, rd, tInt(8), boolTy())])), rd, rd))]);
+    let i = tVar("i", intTy());
+    let js = JoinSpec {
+        jsName: ".lp", jsParams: [vd("p", intTy()), vd("i", intTy())],
+        jsBody: tm(intTy(), TmIf(tBin(OpLt, i, tInt(0), boolTy()), tJump(".lp", [tInt(0), tInt(0)]), i)),
+        jsIsRec: true, jsContract: None,
+    };
+    let init = tm(cty, TmApplyDir(vd("cellNew", cty), [tInt(0)]));
+    let whole = tm(intTy(), TmLet(vd("c", cty), init, tm(intTy(), TmJoin(js, entry))));
+    let st = makeState(whole);
+    factBindLet(st, "c", cty, init, noWrites);
+    factEnterJoin(st, js, entry);
+    match factQueryFactAfterEval(Some(st), i, intTy(), noWrites) {
+        Some(f) -> match f.rfMax {
+            Some(0) -> "max=0",
+            Some(7) -> "max=7",
+            Some(_) -> "other",
+            None -> "unknown",
+        },
+        None -> "none",
+    }
+}
+
 def main(): Void = {
     let plus = tBin(OpAdd, tVar("i", intTy()), tInt(1), intTy());
     let r =
@@ -335,7 +379,17 @@ def main(): Void = {
         + runEntryCase(0) + "|"
         + runEntryCase(1) + "|"
         + runEntryCase(2) + "|"
-        + runEntryCase(3);
+        + runEntryCase(3) + "|"
+        + runOrderedArgCase(0) + "|"
+        + runOrderedArgCase(1) + "|"
+        + runOrderedArgCase(2) + "|"
+        + runOrderedArgCase(3) + "|"
+        + runOrderedArgCase(4) + "|"
+        + runOrderedArgCase(5) + "|"
+        + runOrderedArgCase(6) + "|"
+        + runOrderedArgCase(7) + "|"
+        + runOrderedArgCase(8) + "|"
+        + runOrderedArgCase(9);
     printLn(r)
 }
 EOF
@@ -375,7 +429,7 @@ if [ -z "$PARSEC_PKG_SRC" ]; then
 fi
 "$SIDRA_BIN" --dev --no-project --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/core_facts_join_probe$EXE_EXT" "$TMP_DIR/core_facts_join_probe.sdr"
 CORE_GOT="$("$TMP_DIR/core_facts_join_probe$EXE_EXT" | tr -d '\r')"
-CORE_EXP="checked|checked|checked|checked|safe|safe|safe|safe|unknown|max=7|max=7|max=7"
+CORE_EXP="checked|checked|checked|checked|safe|safe|safe|safe|unknown|max=7|max=7|max=7|unknown|unknown|unknown|unknown|unknown|unknown|max=0|max=7|unknown|unknown"
 if [ "$CORE_GOT" != "$CORE_EXP" ]; then
     echo "FAIL [core_facts_join_probe]: expected '$CORE_EXP', got '$CORE_GOT'" >&2
     exit 1

@@ -543,25 +543,15 @@ pub verified def joinPhaseCanInduce(st: JoinParamEnvState, isInvar: Bool, paramI
     && paramIdx >= 0
     && paramIdx < st.jpesTotal
 
-/// Lexical definition lookup outcome for jump-argument resolution (`core.facts.loops` SSOT).
-/// A closer non-`let` binder (`TmMatch` pattern, inner `TmJoin` param, `TmMakeCls`, `TmRcReset`)
-/// inserts a tombstone so lookup stops at `LdaShadowed` and never reaches an outer `let`.
-pub data LexDefAction {
-    LdaUnbound,
-    LdaShadowed,
-    LdaUseDef,
-} : Eq
-
-pub verified def ssaLexDefResolution(foundEntry: Bool, isTombstone: Bool): LexDefAction
-    ensures act ->
-        (!foundEntry <==> act == LdaUnbound)
-        && ((foundEntry && isTombstone) <==> act == LdaShadowed)
-        && ((foundEntry && !isTombstone) <==> act == LdaUseDef)
-= if (!foundEntry) LdaUnbound
-  else if (isTombstone) LdaShadowed
-  else LdaUseDef
-
-/// Cell-fact update discipline for each linear prefix statement before a `joinrec` entry jump.
+/// Cell-fact update discipline for each linear prefix statement, `let` RHS, and
+/// left-to-right `TmJump` argument before entering a `joinrec` loop.
+/// `EpcKeep`: scan succeeded with no tracked cell writes; both self-eval and subsequent
+/// expressions retain `curCells`.
+/// `EpcClearWritten`: expression writes tracked cells; self-eval evaluates conservatively
+/// with empty cells (preventing internal write-then-read aliasing) and subsequent
+/// expressions drop written cells.
+/// `EpcClearAll`: scan failed or exceeded budget; both self-eval and subsequent
+/// expressions drop all cell facts.
 pub data EntryPrefixCellAction {
     EpcKeep,
     EpcClearWritten,
@@ -591,7 +581,10 @@ def lookupJumpLetDef(
     Cons((k, vOpt), rest) -> if (k == nm) Some(vOpt) else lookupJumpLetDef(rest, nm),
 }
 
-def pushShadowTombstones(
+/// Single shadowing primitive for all non-`let` binders (`TmMatch` patterns, inner `TmJoin`
+/// parameters, `TmMakeCls` parameters, `TmRcReset` tokens): pushes `None` tombstones so
+/// lexical jump-arg lookup stops at the closest binder and never reaches an outer `let`.
+def shadowLexDefs(
     defs: List (String, Option (TaggedTerm, ShadowScope)),
     names: List String
 ): List (String, Option (TaggedTerm, ShadowScope)) =
@@ -599,16 +592,8 @@ def pushShadowTombstones(
 
 def resolveJumpArg(bj: CollectedJump, arg: TaggedTerm): (TaggedTerm, ShadowScope) = match arg.tnode {
     TmVar(v) -> match lookupJumpLetDef(bj.cjLetDefs, v) {
-        None -> match ssaLexDefResolution(false, false) {
-            _ -> (arg, bj.cjScope),
-        },
-        Some(None) -> match ssaLexDefResolution(true, true) {
-            _ -> (arg, bj.cjScope),
-        },
-        Some(Some((rhs, defScope))) -> match ssaLexDefResolution(true, false) {
-            LdaUseDef -> (rhs, defScope),
-            _ -> (arg, bj.cjScope),
-        },
+        Some(Some((rhs, defScope))) -> (rhs, defScope),
+        _ -> (arg, bj.cjScope),
     },
     _ -> (arg, bj.cjScope),
 }
@@ -617,6 +602,27 @@ def termMentionsShadowed(tm: TaggedTerm, scope: ShadowScope): Bool =
     any(scope.ssNames, sn -> termMentionsFreeVar(tm, sn))
     || any(scope.ssPats, sp -> any(patBoundNames(sp, Nil), pn -> termMentionsFreeVar(tm, pn)))
 
+/// Advances `curCells` across a single entry expression (prefix statement, `let` RHS, or
+/// left-to-right `TmJump` argument), returning `(evalCells, nextCells)`.
+def stepEntryExprCells(
+    st: FactFnState,
+    expr: TaggedTerm,
+    curCells: BceStrMap FactCell,
+    cap: Cell Int
+): (BceStrMap FactCell, BceStrMap FactCell) = {
+    let writes: Map String Bool = mapNew();
+    let ok = scanWhileTermAcc(st, expr, None, writes, cap);
+    match ssaEntryPrefixCellStep(ok, mapLen(writes) > 0) {
+        EpcKeep -> (curCells, curCells),
+        EpcClearWritten -> {
+            let cRef = cell curCells;
+            forEach(mapKeys(writes), cw -> cRef <- clearCell(@cRef, cw));
+            (bceStrMapEmpty(), @cRef)
+        },
+        EpcClearAll -> (bceStrMapEmpty(), bceStrMapEmpty()),
+    }
+}
+
 def evalLinearEntryPrefix(
     st: FactFnState,
     tm: TaggedTerm,
@@ -624,10 +630,19 @@ def evalLinearEntryPrefix(
     curEnv: FactEnv,
     curCells: BceStrMap FactCell,
     cap: Cell Int
-): Option (List TaggedTerm, FactEnv, BceStrMap FactCell) =
+): Option (List (TaggedTerm, BceStrMap FactCell), FactEnv) =
     if (!consumeBudget(cap)) None
     else match tm.tnode {
-        TmJump(lbl, args) if (lbl == target) -> Some((args, curEnv, curCells)),
+        TmJump(lbl, args) if (lbl == target && !any(args, a -> termHasJumpNamed(a, target))) -> {
+            let cellsRef = cell curCells;
+            let argPairsRev: Cell (List (TaggedTerm, BceStrMap FactCell)) = cell Nil;
+            forEach(args, a -> {
+                let (evalCells, nextCells) = stepEntryExprCells(st, a, @cellsRef, cap);
+                argPairsRev <- Cons((a, evalCells), @argPairsRev);
+                cellsRef <- nextCells
+            });
+            Some((listRev(@argPairsRev), curEnv))
+        },
         TmBlock(es) -> match listRev(es) {
             Nil -> None,
             Cons(last, initRev) -> {
@@ -636,13 +651,8 @@ def evalLinearEntryPrefix(
                 else {
                     let cellsRef = cell curCells;
                     forEach(initStmts, s -> {
-                        let writes: Map String Bool = mapNew();
-                        let ok = scanWhileTermAcc(st, s, None, writes, cap);
-                        match ssaEntryPrefixCellStep(ok, mapLen(writes) > 0) {
-                            EpcClearAll -> cellsRef <- bceStrMapEmpty(),
-                            EpcClearWritten -> forEach(mapKeys(writes), cw -> cellsRef <- clearCell(@cellsRef, cw)),
-                            EpcKeep -> (),
-                        }
+                        let (_, nextCells) = stepEntryExprCells(st, s, @cellsRef, cap);
+                        cellsRef <- nextCells
                     });
                     evalLinearEntryPrefix(st, last, target, curEnv, @cellsRef, cap)
                 }
@@ -651,37 +661,23 @@ def evalLinearEntryPrefix(
         TmLet(vd, val, body) ->
             if (termHasJumpNamed(val, target)) None
             else {
-                let writes: Map String Bool = mapNew();
-                let ok = scanWhileTermAcc(st, val, None, writes, cap);
-                let stepAct = ssaEntryPrefixCellStep(ok, mapLen(writes) > 0);
-                let nextCells0 = match stepAct {
-                    EpcClearAll -> bceStrMapEmpty(),
-                    EpcClearWritten -> {
-                        let cRef = cell curCells;
-                        forEach(mapKeys(writes), cw -> cRef <- clearCell(@cRef, cw));
-                        @cRef
-                    },
-                    EpcKeep -> curCells,
-                };
+                let (evalCells, nextCells0) = stepEntryExprCells(st, val, curCells, cap);
                 let nextCells = clearCell(nextCells0, vd.vname);
                 let id = allocFactId(st);
                 let baseEnv = addVarId(curEnv, vd.vname, id);
-                let nextEnv = match stepAct {
-                    EpcKeep -> match refWidthOfType(schemeBody(vd.vscm)) {
-                        Some(w) -> {
-                            let f = evalFactRec(st, curEnv, curCells, BceDirtyNone, val, w, 0);
-                            let e1 = cell (if (!refFactIsEmpty(f)) setIdFact(baseEnv, id, f) else baseEnv);
-                            if (refWidthEqual(w, RefW64)) {
-                                let (_, vi) = getValInfo(st, curEnv, curCells, BceDirtyNone, val);
-                                forEach(vi.viLt, lid -> e1 <- addLt(@e1, id, lid));
-                                forEach(vi.viLe, lid -> e1 <- addLe(@e1, id, lid));
-                                forEach(vi.viLtOff, t -> { let (lid, off) = t; e1 <- addLtOff(@e1, id, lid, off) })
-                            };
-                            @e1
-                        },
-                        None -> baseEnv,
+                let nextEnv = match refWidthOfType(schemeBody(vd.vscm)) {
+                    Some(w) -> {
+                        let f = evalFactRec(st, curEnv, evalCells, BceDirtyNone, val, w, 0);
+                        let e1 = cell (if (!refFactIsEmpty(f)) setIdFact(baseEnv, id, f) else baseEnv);
+                        if (refWidthEqual(w, RefW64)) {
+                            let (_, vi) = getValInfo(st, curEnv, evalCells, BceDirtyNone, val);
+                            forEach(vi.viLt, lid -> e1 <- addLt(@e1, id, lid));
+                            forEach(vi.viLe, lid -> e1 <- addLe(@e1, id, lid));
+                            forEach(vi.viLtOff, t -> { let (lid, off) = t; e1 <- addLtOff(@e1, id, lid, off) })
+                        };
+                        @e1
                     },
-                    _ -> baseEnv,
+                    None -> baseEnv,
                 };
                 evalLinearEntryPrefix(st, body, target, nextEnv, nextCells, cap)
             },
@@ -707,7 +703,7 @@ def collectJumpsNamed(
             collectJumpsNamed(
                 body, target,
                 shadowScopePushName(shadowed, param.vname),
-                Cons((param.vname, None), letDefs),
+                shadowLexDefs(letDefs, [param.vname]),
                 outRev, cap
             ),
         TmApplyCls(fnTm, args) ->
@@ -741,13 +737,13 @@ def collectJumpsNamed(
                 else {
                     let pNames = listMap(js.jsParams, (p: VarDecl) -> p.vname);
                     let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> shadowScopePushName(acc, p.vname));
-                    collectJumpsNamed(js.jsBody, target, bodyShadowed, pushShadowTombstones(letDefs, pNames), outRev, cap)
+                    collectJumpsNamed(js.jsBody, target, bodyShadowed, shadowLexDefs(letDefs, pNames), outRev, cap)
                 }
             } else {
                 let pNames = listMap(js.jsParams, (p: VarDecl) -> p.vname);
                 let bodyShadowed = foldl(js.jsParams, shadowed, (acc, p: VarDecl) -> shadowScopePushName(acc, p.vname));
                 collectJumpsNamed(entry, target, shadowed, letDefs, outRev, cap)
-                && collectJumpsNamed(js.jsBody, target, bodyShadowed, pushShadowTombstones(letDefs, pNames), outRev, cap)
+                && collectJumpsNamed(js.jsBody, target, bodyShadowed, shadowLexDefs(letDefs, pNames), outRev, cap)
             },
         TmJump(lbl, args) -> {
             let okArgs = all(args, a -> collectJumpsNamed(a, target, shadowed, letDefs, outRev, cap));
@@ -758,7 +754,7 @@ def collectJumpsNamed(
             collectJumpsNamed(scrut, target, shadowed, letDefs, outRev, cap)
             && all(arms, (arm: CoreArm) -> {
                 let armShadowed = shadowScopePushPat(shadowed, arm.caPat);
-                let armDefs = pushShadowTombstones(letDefs, patBoundNames(arm.caPat, Nil));
+                let armDefs = shadowLexDefs(letDefs, patBoundNames(arm.caPat, Nil));
                 let okGuard = match arm.caGuard {
                     Some(g) -> collectJumpsNamed(g, target, armShadowed, armDefs, outRev, cap),
                     None -> true,
@@ -775,7 +771,7 @@ def collectJumpsNamed(
             collectJumpsNamed(e, target, shadowed, letDefs, outRev, cap),
         TmRcReset(tok, s, _, _, _, b) ->
             collectJumpsNamed(s, target, shadowed, letDefs, outRev, cap)
-            && collectJumpsNamed(b, target, shadowScopePushName(shadowed, tok), Cons((tok, None), letDefs), outRev, cap),
+            && collectJumpsNamed(b, target, shadowScopePushName(shadowed, tok), shadowLexDefs(letDefs, [tok]), outRev, cap),
         TmRcReuse(_, _, _, fs, _, _, _) ->
             all(fs, a -> collectJumpsNamed(a, target, shadowed, letDefs, outRev, cap)),
     }
@@ -783,6 +779,14 @@ def collectJumpsNamed(
 def nthTaggedArg(args: List TaggedTerm, idx: Int): Option TaggedTerm = match args {
     Nil -> None,
     Cons(h, t) -> if (idx == 0) Some(h) else nthTaggedArg(t, idx - 1),
+}
+
+def nthEntryArg(
+    args: List (TaggedTerm, BceStrMap FactCell),
+    idx: Int
+): Option (TaggedTerm, BceStrMap FactCell) = match args {
+    Nil -> None,
+    Cons(h, t) -> if (idx == 0) Some(h) else nthEntryArg(t, idx - 1),
 }
 
 def extractSsaStep(tm: TaggedTerm, paramName: String, w: RefWidth, wantInc: Bool): Option Int64 = match tm.tnode {
@@ -971,7 +975,7 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
     let backJumps = listRev(@backJumpsRev);
     let condGuardOpt = extractJoinCondGuard(js.jsBody, js.jsName, Nil);
     let entryIsDirectSingle = match linearEntryOpt {
-        Some((eArgs, _, _)) -> listLen(eArgs) == nParams,
+        Some((eArgs, _)) -> listLen(eArgs) == nParams,
         None -> false,
     };
     let jumpsUsable =
@@ -999,7 +1003,7 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
     let invarEnvRef = cell (@shadowEnvRef);
     let invarIdxRev: Cell (List Int) = cell Nil;
     match linearEntryOpt {
-        Some((entryArgs, entryEnv, entryCells)) if (jumpsUsable && (@phaseRef).jpesPhase == JppInvarResolving) -> {
+        Some((entryArgs, entryEnv)) if (jumpsUsable && (@phaseRef).jpesPhase == JppInvarResolving) -> {
             let pIdx = cell 0;
             forEach(js.jsParams, (vd: VarDecl) -> {
                 let k = @pIdx;
@@ -1010,8 +1014,8 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                     None -> false,
                 });
                 let allBackUnshadowed = all(backJumps, bj -> !shadowScopeContains(bj.cjScope, vd.vname));
-                let outerIdOpt = match nthTaggedArg(entryArgs, k) {
-                    Some(ea) -> match ea.tnode {
+                let outerIdOpt = match nthEntryArg(entryArgs, k) {
+                    Some((ea, _)) -> match ea.tnode {
                         TmVar(outerNm) -> match (bceStrMapGet(entryEnv.feVarIds, outerNm), bceStrMapGet(savedEnv.feVarIds, outerNm)) {
                             (Some(eid), Some(sid)) if (eid == sid) -> Some(sid),
                             _ -> None,
@@ -1039,8 +1043,8 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
             };
 
             // Phase 3: Analyze monotonic SSA induction & closed-interval invariants using
-            // the unified post-prefix `(entryEnv, entryCells)` for entry arguments and frozen
-            // `invarEnv` for back-edges (order-independent and lexically shadow-safe).
+            // each entry argument's own left-to-right post-write cell snapshot `eaCells`
+            // paired with `entryEnv`, and frozen `invarEnv` for back-edges.
             let outEnvRef = cell invarEnv;
             if ((@phaseRef).jpesPhase == JppFrozen) {
                 let idx = cell 0;
@@ -1064,9 +1068,9 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                             });
                             if (allInc && @incStepCell >= 1) {
                                 let step = @incStepCell;
-                                match (nthTaggedArg(entryArgs, k), condGuardOpt) {
-                                    (Some(ea), Some((cond, condTruth))) -> {
-                                        let ef = evalFactRec(st, entryEnv, entryCells, BceDirtyNone, ea, w, 0);
+                                match (nthEntryArg(entryArgs, k), condGuardOpt) {
+                                    (Some((ea, eaCells)), Some((cond, condTruth))) -> {
+                                        let ef = evalFactRec(st, entryEnv, eaCells, BceDirtyNone, ea, w, 0);
                                         match ef.rfMin {
                                             Some(m) if (m >= 0) -> {
                                                 let pid = allocFactId(st);
@@ -1098,11 +1102,11 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                                         },
                                         None -> false,
                                     });
-                                    match (allDec && @decStepCell >= 1, nthTaggedArg(entryArgs, k), condGuardOpt) {
-                                        (true, Some(ea), Some((cond, condTruth))) -> {
+                                    match (allDec && @decStepCell >= 1, nthEntryArg(entryArgs, k), condGuardOpt) {
+                                        (true, Some((ea, eaCells)), Some((cond, condTruth))) -> {
                                             let pid = allocFactId(st);
                                             if (ssaCondProvesStepSafe(st, invarEnv, cond, condTruth, vd.vname, pid, RefW64, false, @decStepCell)) {
-                                                let (_, vi) = getValInfo(st, entryEnv, entryCells, BceDirtyNone, ea);
+                                                let (_, vi) = getValInfo(st, entryEnv, eaCells, BceDirtyNone, ea);
                                                 let e0 = cell addVarId(@outEnvRef, vd.vname, pid);
                                                 forEach(vi.viMax, mx -> e0 <- setIdFact(@e0, pid, RefFact {
                                                     rfWidth: RefW64, rfMin: None, rfMax: Some(mx),
@@ -1120,11 +1124,11 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                                 };
                                 if (!@inducedDec) {
                                     // Closed-interval invariant (e.g. `(slot + 1) & 8191`): evaluate entry
-                                    // arg in post-prefix `(entryEnv, entryCells)` and every back-edge arg
-                                    // strictly against frozen `invarEnv` and its definition-site `baScope`.
-                                    match nthTaggedArg(entryArgs, k) {
-                                        Some(ea) -> {
-                                            let ef = evalFactRec(st, entryEnv, entryCells, BceDirtyNone, ea, w, 0);
+                                    // arg in its own left-to-right `(entryEnv, eaCells)` and every back-edge
+                                    // arg strictly against frozen `invarEnv` and its definition-site `baScope`.
+                                    match nthEntryArg(entryArgs, k) {
+                                        Some((ea, eaCells)) -> {
+                                            let ef = evalFactRec(st, entryEnv, eaCells, BceDirtyNone, ea, w, 0);
                                             match (ef.rfMin, ef.rfMax) {
                                                 (Some(eMin), Some(eMax)) if (refMinBound(w) <= eMin && eMin <= eMax && eMax <= refMaxBound(w)) -> {
                                                     let bBoundsOpt: Cell (Option (Int64, Int64)) = cell None;
