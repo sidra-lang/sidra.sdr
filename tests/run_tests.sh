@@ -32854,6 +32854,34 @@ for path in sys.argv[1:]:
     assert not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), f"walk in {path} must have zero self-call"
 print("OK: P6.5 duplicate-name parameter (same-width & mixed-width) joinrec lowering & 4-mode semantics verified")
 PYEOF
+# Mixed-program selective precomputed Perceus reuse regression:
+# 1 `listRev<ImmBytes>` triggering deferred-drop `joinrec` lowering alongside 256 independent
+# self-tail-recursive functions must compile deterministically across `JOBS=1/4` with
+# `revLoop<ImmBytes>` lowered and intact sibling functions reused without redundant passes.
+"$PYTHON" - "$T100_DIR/mixed_precomputed_reuse.sdr" << 'PYEOF'
+import sys
+lines = [
+    "use std.bytes.{ImmBytes, bytesNew, bytesFreeze}",
+    "use std.list.{listRev}",
+    "use std.str.{intToStr}",
+    "pub def revEntry(xs: List ImmBytes): List ImmBytes = listRev(xs)",
+]
+for i in range(256):
+    lines.append(f"pub def f{i}(n: Int, acc: Int): Int = if (n <= 0) acc else f{i}(n - 1, acc + {i + 1})")
+lines.append("pub def main(): Void = { let _ = revEntry([bytesFreeze(bytesNew())]); printLn(intToStr(f0(3, 0) + f255(1, 0))) }")
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PYEOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/mixed_precomputed_reuse.sdr" -o "$T100_DIR/mixed_reuse_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/mixed_precomputed_reuse.sdr" -o "$T100_DIR/mixed_reuse_j4.ll"
+cmp -s "$T100_DIR/mixed_reuse_j1.ll" "$T100_DIR/mixed_reuse_j4.ll"
+"$PYTHON" - "$T100_DIR/mixed_reuse_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+rev_defs = re.findall(r'^define [^\n]*@[^(\n]*revLoop[^\n]*7374642e62797465732e496d6d4279746573[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(rev_defs) == 1 and "joinrec" in rev_defs[0], "revLoop<ImmBytes> must lower to joinrec in mixed program"
+assert not re.search(r'\bcall\b[^\n]*@[^(\n]*revLoop', rev_defs[0]), "revLoop<ImmBytes> must have zero self-call"
+print("OK: P6.5 mixed-program selective precomputed Perceus reuse (JOBS=1/4 parity + revLoop joinrec) verified")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.

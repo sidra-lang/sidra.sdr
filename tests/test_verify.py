@@ -4546,6 +4546,7 @@ def _submit_d1_rc_scope_demote(
         "rcPostPerceusLetStep",
         "rcPostPerceusBranchMerge",
         "rcTailRecO2ShouldLower",
+        "rcDeferredTailRecReusePrecomputed",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4752,6 +4753,30 @@ def _submit_d1_rc_scope_demote(
             "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
             "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && true && !hasLocalArrayAlloc)",
             "rcTailRecO2ShouldLower",
+        ),
+        (
+            "deferred_reuse_always_discard",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= false",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_fn_lowered",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && true && !ownSummaryChanged && !calleeSummaryChanged",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_own_changed",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && !fnLowered && true && !calleeSummaryChanged",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_callee_changed",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && true",
+            "rcDeferredTailRecReusePrecomputed",
         ),
         (
             "eb_depth_eq_join",
