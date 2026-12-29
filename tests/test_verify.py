@@ -4648,14 +4648,20 @@ def _submit_d1_rc_scope_demote(
         ),
         (
             "tailrec_binding_treats_alias_owned",
-            "= bindOrig == VoOwnedLocal && containsForeignPtr",
-            "= bindOrig != VoImmortal && containsForeignPtr",
+            "= bindOrig == VoOwnedLocal && !borrowedEphemeral && containsForeignPtr",
+            "= bindOrig != VoImmortal && !borrowedEphemeral && containsForeignPtr",
+            "rcTailRecBindingIsDeadOwner",
+        ),
+        (
+            "tailrec_binding_ignores_borrowed_ephemeral",
+            "= bindOrig == VoOwnedLocal && !borrowedEphemeral && containsForeignPtr",
+            "= bindOrig == VoOwnedLocal && true && containsForeignPtr",
             "rcTailRecBindingIsDeadOwner",
         ),
         (
             "tailrec_binding_ignores_owned_local",
-            "= bindOrig == VoOwnedLocal && containsForeignPtr",
-            "= false && containsForeignPtr",
+            "= bindOrig == VoOwnedLocal && !borrowedEphemeral && containsForeignPtr",
+            "= false && !borrowedEphemeral && containsForeignPtr",
             "rcTailRecBindingIsDeadOwner",
         ),
         (
