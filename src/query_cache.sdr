@@ -30,8 +30,10 @@ use cache_store.{
     ModCasStage, McsTypedOnly, McsCoreChecked,
     FrontendCasDecision, FcdBypass, FcdExactHit, FcdIncrementalSdri, FcdFullWithModCas,
     frontendCasDecision,
-    FrontendCheckDispatch, FchRunBypass, FchReturnExact, FchRunIncremental, FchCoordinateSf, FchRunColdDirect,
-    planFrontendCheckDispatch,
+    FrontendSfState, FsfUnowned, FsfOwner, FsfDegraded,
+    FrontendCheckDispatch, FchRunBypass, FchReturnExact, FchTryIncremental, FchEnterSf, FchRunCold,
+    FrontendFallbackDispatch, FfdEnterSf, FfdRunCold,
+    planFrontendCheckDispatch, planFrontendSdriFallback,
     selectBetterTipCandidate, planTipRingInsert,
     modCasEligibility,
     ModCasProbeOutcome, MpoIneligible, MpoHit, MpoMiss, classifyModCasProbe,
@@ -357,14 +359,17 @@ def withRingWriteLock(buildCacheDir: String, baseKey: String, body: () -> Void):
         Ok(()) -> true,
         Err(_) -> isDir(lockDir),
     };
-    if (!dirOk) {
-        body()
-    } else {
+    // Fail-closed on lock acquisition: private worktree tips are already persisted,
+    // so skip shared ring read-modify-write if the ring lock cannot be obtained.
+    if (dirOk) {
         let lockPath = pathJoin(lockDir, "ring_" + hexShard2(baseKey) + ".lock");
         // mode 2 = blocking LOCK_EX (leaf lock strictly ordered after cache.lock and sf_locks)
         let h = hostFlockOpen(lockPath, 2);
-        body();
-        if (h > 0) { let _ = hostFlockClose(h); () }
+        if (h > 0) {
+            body();
+            let _ = hostFlockClose(h);
+            ()
+        }
     }
 }
 
@@ -1432,8 +1437,9 @@ def probeCheckCandidates(
     useProjLoader: Bool,
     rootSpec: PkgSpec,
     extSpecs: List PkgSpec,
-    libPaths: List String
-): (FreshnessVerifier, Option (List String, String, String), Option (SdriSnapshot, Int, Int)) = {
+    libPaths: List String,
+    failedSdriHashes: Map String Bool
+): (FreshnessVerifier, Option (List String, String, String), Option (SdriSnapshot, String, Int, Int), List TipRingEntry) = {
     let fv = mkFreshnessVerifier(useProjLoader, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths), false);
     let candsRev: Cell (List (String, String, Bool)) = cell Nil;
     let seenPairs: Map String Bool = mapNew();
@@ -1447,7 +1453,8 @@ def probeCheckCandidates(
     forEach(wtTipKeyOpt, wtKey ->
         forEach(readWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey), ((cs, sh)) -> addCand(cs, sh, true))
     );
-    forEach(readTipRing(store.qasSdriDir, chkRingSpec(), chkKey), (e: TipRingEntry) ->
+    let ringEntries = readTipRing(store.qasSdriDir, chkRingSpec(), chkKey);
+    forEach(ringEntries, (e: TipRingEntry) ->
         addCand(e.trePrimary, e.treSecondary, false)
     );
     let cands = listRev(@candsRev);
@@ -1470,12 +1477,12 @@ def probeCheckCandidates(
     };
 
     // 2. Minimum-dirty-count `.sdri` snapshot selection across own tip + shared ring
-    let bestSnap: Cell (Option (SdriSnapshot, Int, Int)) = cell None;
+    let bestSnap: Cell (Option (SdriSnapshot, String, Int, Int)) = cell None;
     let bestDirty = cell 1000000;
     let bestOwnWt = cell false;
     if (match @exactHit { None -> true, Some(_) -> false }) {
         let seenSdri: Map String Bool = mapNew();
-        let evalSnap = (snap: SdriSnapshot, isOwnWt: Bool) ->
+        let evalSnap = (snap: SdriSnapshot, snapHash: String, isOwnWt: Bool) ->
             match scanSdriModFreshness(fv, snap, rootSpec) {
                 None -> (),
                 Some(scan) -> {
@@ -1487,24 +1494,24 @@ def probeCheckCandidates(
                         hasBest, @bestDirty, @bestOwnWt,
                         true, true, clampedDirty, clampedClean, isOwnWt, 8, 1
                     )) {
-                        bestSnap <- Some((snap, clampedDirty, clampedClean));
+                        bestSnap <- Some((snap, snapHash, clampedDirty, clampedClean));
                         bestDirty <- clampedDirty;
                         bestOwnWt <- isOwnWt
                     }
                 },
             };
         forEach(cands, ((_, sdriHash, isOwnWt)) ->
-            if (strLen(sdriHash) == 32 && !mapContains(seenSdri, sdriHash)) {
+            if (strLen(sdriHash) == 32 && !mapContains(seenSdri, sdriHash) && !mapContains(failedSdriHashes, sdriHash)) {
                 mapInsert(seenSdri, sdriHash, true);
-                forEach(tryReadSdriSnapshotByHash(store.qasSdriDir, chkKey, sdriHash), snap -> evalSnap(snap, isOwnWt))
+                forEach(tryReadSdriSnapshotByHash(store.qasSdriDir, chkKey, sdriHash), snap -> evalSnap(snap, sdriHash, isOwnWt))
             }
         );
-        if (match @bestSnap { None -> true, Some(_) -> false }) {
+        if (match @bestSnap { None -> true, Some(_) -> false } && !mapContains(failedSdriHashes, "")) {
             let legSdriPath = artifactPath(store.qasSdriDir, sdriCheckSpec(), chkKey);
-            forEach(tryReadSdriSnapshot(legSdriPath, chkKey), snap -> evalSnap(snap, false))
+            forEach(tryReadSdriSnapshot(legSdriPath, chkKey), snap -> evalSnap(snap, "", false))
         }
     };
-    (fv, @exactHit, @bestSnap)
+    (fv, @exactHit, @bestSnap, ringEntries)
 }
 
 def tipRingHasNewEntry(entries: List TipRingEntry, beforeKeys: Map String Bool): Bool =
@@ -1565,40 +1572,53 @@ pub def storeRunCheckCached(
         (label, match r { Ok(_) -> Ok(()), Err(e) -> Err(e) }, listAppend(preW, postW), false)
     };
 
+    let lockDir = sidraBuildLockDir(store.qasBuildCacheDir);
+    let hasLockDir = strLen(lockDir) > 0;
+    let hasValidKey = strLen(chkKey) == 32;
+    let failedSdriHashes: Map String Bool = mapNew();
+
     let probeAndDecide = () -> {
-        let (fv, exactOpt, snapOpt) =
-            if (useCache && !freestanding && !hasOverlays && strLen(chkKey) == 32)
-                probeCheckCandidates(store, chkKey, wtTipKeyOpt, useProjLoader, rootSpec, extSpecs, libPaths)
-            else (mkFreshnessVerifier(useProjLoader, mapNew(), false), None, None);
+        let (fv, exactOpt, snapOpt, ringEntries) =
+            if (useCache && !freestanding && !hasOverlays && hasValidKey)
+                probeCheckCandidates(store, chkKey, wtTipKeyOpt, useProjLoader, rootSpec, extSpecs, libPaths, failedSdriHashes)
+            else (mkFreshnessVerifier(useProjLoader, mapNew(), false), None, None, Nil);
         let hasExact = match exactOpt { Some(_) -> true, None -> false };
         let (hasSnap, dirtyCnt, cleanCnt) = match snapOpt {
-            Some((_, d, c)) -> (true, d, c),
+            Some((_, _, d, c)) -> (true, d, c),
             None -> (false, 0, 0),
         };
         let dec = frontendCasDecision(
-            useCache, freestanding, hasOverlays, strLen(chkKey) == 32,
+            useCache, freestanding, hasOverlays, hasValidKey,
             hasExact, hasSnap, dirtyCnt, cleanCnt, 8, 1
         );
-        (fv, exactOpt, snapOpt, dec)
+        (fv, exactOpt, snapOpt, ringEntries, dec)
     };
 
-    let executeCheckWithDispatch = (sfPeerHit: Bool, alreadyWaitedSf: Bool) -> {
-        let (fv, exactOpt, snapOpt, dec) = probeAndDecide();
-        let lockDir = sidraBuildLockDir(store.qasBuildCacheDir);
-        match planFrontendCheckDispatch(dec, strLen(lockDir) > 0, strLen(chkKey) == 32, alreadyWaitedSf) {
+    // Unified single execution step driven by verified `planFrontendCheckDispatch` and
+    // `planFrontendSdriFallback`. Both initial cold misses and aborted incremental attempts
+    // (`SdriFallback`) route through the exact same Single-Flight ownership path when
+    // `sfState == FsfUnowned`, while `FsfOwner` and `FsfDegraded` never re-enter SF.
+    let executeStep = (
+        sfState: FrontendSfState,
+        sfPeerHit: Bool,
+        onEnterSf: List TipRingEntry -> (String, Result Void String, List String, Bool)
+    ) -> {
+        let (fv, exactOpt, snapOpt, ringEntries, dec) = probeAndDecide();
+        let markSfHit = sfPeerHit || sfState == FsfOwner;
+        match planFrontendCheckDispatch(dec, sfState, hasLockDir, hasValidKey) {
             FchRunBypass -> runColdCheck(),
             FchReturnExact -> match exactOpt {
                 Some((cachedW, chkSha, sdriHash)) -> {
                     if (strLen(chkSha) == 32) {
                         forEach(wtTipKeyOpt, wtKey -> writeWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey, chkSha, sdriHash))
                     };
-                    logCacheStats(() -> "[sidra-cache] check=hit" + (if (sfPeerHit) " sf_hit=1" else ""));
+                    logCacheStats(() -> "[sidra-cache] check=hit" + (if (markSfHit) " sf_hit=1" else ""));
                     (label, Ok(()), listAppend(preW, cachedW), true)
                 },
                 None -> runColdCheck(),
             },
-            FchRunIncremental -> match snapOpt {
-                Some((snap, _, _)) -> match tryIncrementalSdriCheckWithFv(fv, snap, rootSpec, extSpecs, useProjLoader, 8, 1, true) {
+            FchTryIncremental -> match snapOpt {
+                Some((snap, snapHash, _, _)) -> match tryIncrementalSdriCheckWithFv(fv, snap, rootSpec, extSpecs, useProjLoader, 8, 1, true) {
                     SdriHitOk(hit) -> {
                         let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, useProjLoader);
                         let newSdriHash = writeSdriSnapshotContentAddressed(store.qasSdriDir, updatedSnap);
@@ -1621,98 +1641,50 @@ pub def storeRunCheckCached(
                         logCacheStats(() -> "[sidra-cache] check=sdri_err" + (if (sfPeerHit) " sf_hit=1" else ""));
                         (label, Err(errMsg), listAppend(preW, postWarns), true)
                     },
-                    SdriFallback -> runColdCheck(),
-                },
-                None -> runColdCheck(),
-            },
-            FchRunColdDirect -> runColdCheck(),
-            FchCoordinateSf -> {
-                // Track ring entries already probed so heterogeneous concurrent cold worktrees
-                // only wake on genuinely usable exact/incremental entries and otherwise re-compete
-                // cleanly for Single-Flight ownership instead of falling through unlocked.
-                let checkedRingKeys: Map String Bool = mapNew();
-                forEach(readTipRing(store.qasSdriDir, chkRingSpec(), chkKey), (e: TipRingEntry) ->
-                    mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
-                );
-                let isPeerUsable = () -> {
-                    let curRing = readTipRing(store.qasSdriDir, chkRingSpec(), chkKey);
-                    if (!tipRingHasNewEntry(curRing, checkedRingKeys)) false
-                    else {
-                        forEach(curRing, (e: TipRingEntry) ->
-                            mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
-                        );
-                        let (_, _, _, peerDec) = probeAndDecide();
-                        peerDec == FcdExactHit
-                    }
-                };
-                let runOwnerCheck = () -> {
-                    // Under SF lock ownership: if a prior owner published a compatible base snapshot
-                    // (e.g. body-only diff), reuse it via incremental `.sdri` before falling back to full cold check.
-                    let (fvO, exactO, snapO, decO) = probeAndDecide();
-                    match decO {
-                        FcdExactHit -> match exactO {
-                            Some((cachedW, chkSha, sdriHash)) -> {
-                                if (strLen(chkSha) == 32) {
-                                    forEach(wtTipKeyOpt, wtKey -> writeWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey, chkSha, sdriHash))
-                                };
-                                logCacheStats(() -> "[sidra-cache] check=hit sf_hit=1");
-                                (label, Ok(()), listAppend(preW, cachedW), true)
-                            },
-                            None -> runColdCheck(),
-                        },
-                        FcdIncrementalSdri -> match snapO {
-                            Some((snap, _, _)) -> match tryIncrementalSdriCheckWithFv(fvO, snap, rootSpec, extSpecs, useProjLoader, 8, 1, true) {
-                                SdriHitOk(hit) -> {
-                                    let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, useProjLoader);
-                                    let newSdriHash = writeSdriSnapshotContentAddressed(store.qasSdriDir, updatedSnap);
-                                    let newChkSha = writeCheckSdrmetaFromSdriCa(store.qasSdrmetaDir, chkKey, updatedSnap, useProjLoader, hit.sihFinalWarnings);
-                                    recordTipRingEntry(
-                                        store.qasBuildCacheDir, store.qasSdriDir, chkRingSpec(), chkTipSpec(),
-                                        chkKey, wtTipKeyOpt, newChkSha, newSdriHash, false
-                                    );
-                                    if (!optJson) diagSetCaptureWarnings(false);
-                                    logCacheStats(() ->
-                                        "[sidra-cache] check=sdri_hit dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
-                                        + " clean_mods=" + intToStr(hit.sihCleanTotalCount)
-                                    );
-                                    (label, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
-                                },
-                                SdriHitErr(errMsg, errs, postWarns) -> {
-                                    if (!optJson) diagSetCaptureWarnings(false);
-                                    diagSetErrors(errs);
-                                    logCacheStats(() -> "[sidra-cache] check=sdri_err");
-                                    (label, Err(errMsg), listAppend(preW, postWarns), true)
-                                },
-                                SdriFallback -> runColdCheck(),
-                            },
-                            None -> runColdCheck(),
-                        },
-                        _ -> runColdCheck(),
-                    }
-                };
-                match withSingleFlight(lockDir, chkKey, 120000, isPeerUsable, runOwnerCheck) {
-                    SfHit(_) -> {
-                        let (_, exactOpt2, _, dec2) = probeAndDecide();
-                        match planFrontendCheckDispatch(dec2, strLen(lockDir) > 0, strLen(chkKey) == 32, true) {
-                            FchReturnExact -> match exactOpt2 {
-                                Some((cachedW, chkSha, sdriHash)) -> {
-                                    if (strLen(chkSha) == 32) {
-                                        forEach(wtTipKeyOpt, wtKey -> writeWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey, chkSha, sdriHash))
-                                    };
-                                    logCacheStats(() -> "[sidra-cache] check=hit sf_hit=1");
-                                    (label, Ok(()), listAppend(preW, cachedW), true)
-                                },
-                                None -> runColdCheck(),
-                            },
-                            _ -> runColdCheck(),
+                    SdriFallback -> {
+                        diagReset();
+                        if (!optJson) diagSetCaptureWarnings(false);
+                        mapInsert(failedSdriHashes, snapHash, true);
+                        match planFrontendSdriFallback(sfState, hasLockDir, hasValidKey) {
+                            FfdEnterSf -> onEnterSf(ringEntries),
+                            FfdRunCold -> runColdCheck(),
                         }
                     },
-                    SfComputed(coldRes) -> coldRes,
-                }
+                },
+                None -> match planFrontendSdriFallback(sfState, hasLockDir, hasValidKey) {
+                    FfdEnterSf -> onEnterSf(ringEntries),
+                    FfdRunCold -> runColdCheck(),
+                },
             },
+            FchEnterSf -> onEnterSf(ringEntries),
+            FchRunCold -> runColdCheck(),
         }
     };
-    executeCheckWithDispatch(false, false)
+
+    let enterSf = (initialRing: List TipRingEntry) -> {
+        let checkedRingKeys: Map String Bool = mapNew();
+        forEach(initialRing, (e: TipRingEntry) ->
+            mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
+        );
+        let isPeerUsable = () -> {
+            let curRing = readTipRing(store.qasSdriDir, chkRingSpec(), chkKey);
+            if (!tipRingHasNewEntry(curRing, checkedRingKeys)) false
+            else {
+                forEach(curRing, (e: TipRingEntry) ->
+                    mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
+                );
+                let (_, _, _, _, peerDec) = probeAndDecide();
+                peerDec == FcdExactHit
+            }
+        };
+        let noReenter = (_: List TipRingEntry) -> runColdCheck();
+        match withSingleFlight(lockDir, chkKey, 120000, isPeerUsable, () -> executeStep(FsfOwner, false, noReenter)) {
+            SfHit(_) -> executeStep(FsfDegraded, true, noReenter),
+            SfComputed(coldRes) -> coldRes,
+        }
+    };
+
+    executeStep(FsfUnowned, false, enterSf)
 }
 
 pub def storeTryLoadDevFastPlan(

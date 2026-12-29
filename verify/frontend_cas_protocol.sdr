@@ -10,17 +10,24 @@
 //      never inflating cache miss counts;
 //   4. Any inference error or missed-dep pubSig divergence while cache hits are active ALWAYS
 //      dispatches `MpaFallbackUncached` and forbids publication;
-//   5. Warm exact hits and incremental `.sdri` hits NEVER enter Single-Flight locking
+//   5. Warm exact hits and incremental `.sdri` attempts NEVER enter Single-Flight locking
 //      (`planFrontendCheckDispatch`), while eligible incremental candidates ALWAYS select
-//      `FcdIncrementalSdri` and `selectBetterTipCandidate` accepts first dirty & prefers own tip on tie.
+//      `FcdIncrementalSdri` and `selectBetterTipCandidate` accepts first dirty & prefers own tip on tie;
+//   6. Unified Single-Flight ownership transitions (`planFrontendCheckDispatch` +
+//      `planFrontendSdriFallback`): an unowned caller (`FsfUnowned`) with lockDir & validKey
+//      NEVER runs an unlocked cold check on either cold miss OR `SdriFallback` (always enters SF),
+//      and an `FsfOwner` or `FsfDegraded` caller NEVER re-enters SF.
 
 use cache_store.frontend_kernel.{
     ModCasStage, McsTypedOnly, McsCoreChecked,
     FrontendCasDecision, FcdBypass, FcdExactHit, FcdIncrementalSdri, FcdFullWithModCas,
-    FrontendCheckDispatch, FchRunBypass, FchReturnExact, FchRunIncremental, FchCoordinateSf, FchRunColdDirect,
+    FrontendSfState, FsfUnowned, FsfOwner, FsfDegraded,
+    FrontendCheckDispatch, FchRunBypass, FchReturnExact, FchTryIncremental, FchEnterSf, FchRunCold,
+    FrontendFallbackDispatch, FfdEnterSf, FfdRunCold,
     ModCasProbeOutcome, MpoIneligible, MpoHit, MpoMiss,
     ModCasPostAction, MpaFallbackUncached, MpaCommitClean, MpaReturnError,
-    frontendCasDecision, planFrontendCheckDispatch, selectBetterTipCandidate, planTipRingInsert,
+    frontendCasDecision, planFrontendCheckDispatch, planFrontendSdriFallback,
+    selectBetterTipCandidate, planTipRingInsert,
     modCasEligibility, classifyModCasProbe, decideModCasPostAction, modCasCanPublish
 }
 
@@ -37,6 +44,8 @@ pub data FrontendCasProtoState {
     fpWarmBlockedInSf: Bool,
     fpDegenerateSelection: Bool,
     fpBadPublishAdmitted: Bool,
+    fpUnlockedColdAdmitted: Bool,
+    fpReentrantSfAdmitted: Bool,
 }
 
 def protocolInit(): FrontendCasProtoState = FrontendCasProtoState {
@@ -52,6 +61,8 @@ def protocolInit(): FrontendCasProtoState = FrontendCasProtoState {
     fpWarmBlockedInSf: false,
     fpDegenerateSelection: false,
     fpBadPublishAdmitted: false,
+    fpUnlockedColdAdmitted: false,
+    fpReentrantSfAdmitted: false,
 }
 
 def protocolInvariant(s: FrontendCasProtoState): Bool =
@@ -65,6 +76,8 @@ def protocolInvariant(s: FrontendCasProtoState): Bool =
     && !s.fpWarmBlockedInSf
     && !s.fpDegenerateSelection
     && !s.fpBadPublishAdmitted
+    && !s.fpUnlockedColdAdmitted
+    && !s.fpReentrantSfAdmitted
 
 /// Full clean check/build publishes a new base anchor identity into slot 0.
 def protocolStep_publishFullAnchor(s: FrontendCasProtoState): FrontendCasProtoState
@@ -150,28 +163,44 @@ def protocolStep_postPassFallbackGuard(
     }
 }
 
-/// Warm non-blocking SF dispatch & non-degenerate incremental/tip selection probe:
-///   - Exact & incremental decisions NEVER enter `FchCoordinateSf`
+/// Warm non-blocking SF dispatch, unified `SdriFallback` SF ownership transition, and
+/// non-degenerate incremental/tip selection probe:
+///   - Exact & incremental decisions NEVER enter `FchEnterSf`
+///   - Unowned cold misses AND unowned `SdriFallback` MUST enter SF (`FchEnterSf` / `FfdEnterSf`)
+///   - `FsfOwner` and `FsfDegraded` NEVER re-enter SF (`FchEnterSf` / `FfdEnterSf`)
 ///   - Valid incremental candidate MUST yield `FcdIncrementalSdri`
 ///   - `selectBetterTipCandidate` accepts first dirty candidate, prefers fewer dirty, and prefers own tip on tie.
-def protocolStep_dispatchAndSelectionCompleteness(
+def protocolStep_dispatchAndFallbackOwnership(
     s: FrontendCasProtoState,
     dirtyCnt: Int,
-    cleanCnt: Int
+    cleanCnt: Int,
+    sfState: FrontendSfState,
+    hasLockDir: Bool,
+    hasValidKey: Bool
 ): FrontendCasProtoState
     requires s.fpHasAnchor
     requires dirtyCnt >= 1 && dirtyCnt <= 8
     requires cleanCnt >= 1 && cleanCnt <= 200
 = {
     let incDec = frontendCasDecision(true, false, false, true, false, true, dirtyCnt, cleanCnt, 8, 1);
-    let incDisp = planFrontendCheckDispatch(incDec, true, true, false);
+    let incDisp = planFrontendCheckDispatch(incDec, sfState, hasLockDir, hasValidKey);
     let exactDec = frontendCasDecision(true, false, false, true, true, true, 0, cleanCnt, 8, 1);
-    let exactDisp = planFrontendCheckDispatch(exactDec, true, true, false);
+    let exactDisp = planFrontendCheckDispatch(exactDec, sfState, hasLockDir, hasValidKey);
+    let coldDisp = planFrontendCheckDispatch(FcdFullWithModCas, sfState, hasLockDir, hasValidKey);
+    let fbDisp = planFrontendSdriFallback(sfState, hasLockDir, hasValidKey);
     let firstDirtyOk = selectBetterTipCandidate(false, 1000000, false, true, true, dirtyCnt, cleanCnt, false, 8, 1);
     let ownTieOk = selectBetterTipCandidate(true, dirtyCnt, false, true, true, dirtyCnt, cleanCnt, true, 8, 1);
+    let unlockedCold =
+        sfState == FsfUnowned && hasLockDir && hasValidKey
+        && (coldDisp == FchRunCold || fbDisp == FfdRunCold);
+    let reentrantSf =
+        sfState != FsfUnowned
+        && (incDisp == FchEnterSf || exactDisp == FchEnterSf || coldDisp == FchEnterSf || fbDisp == FfdEnterSf);
     FrontendCasProtoState {
         ..s,
-        fpWarmBlockedInSf: s.fpWarmBlockedInSf || (incDisp == FchCoordinateSf) || (exactDisp == FchCoordinateSf),
+        fpWarmBlockedInSf: s.fpWarmBlockedInSf || (incDisp == FchEnterSf) || (exactDisp == FchEnterSf),
         fpDegenerateSelection: s.fpDegenerateSelection || (incDec != FcdIncrementalSdri) || !firstDirtyOk || !ownTieOk,
+        fpUnlockedColdAdmitted: s.fpUnlockedColdAdmitted || unlockedCold,
+        fpReentrantSfAdmitted: s.fpReentrantSfAdmitted || reentrantSf,
     }
 }

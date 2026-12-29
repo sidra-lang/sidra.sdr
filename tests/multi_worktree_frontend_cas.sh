@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
 
     # =========================================================================
     # 7. Cross-mode stage safety: `build --dev` TypedOnly `bmod` NEVER satisfies
-    #    `sidra check` CoreChecked stage (`fnPtrTyped(local)` & dup `resume`)
+    #    `sidra check` CoreChecked stage (`fnPtrTyped(local)` & multi-shot `resume`)
     # =========================================================================
     core_cases = [
         (
@@ -304,14 +304,11 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
             "top-level or extern",
         ),
         (
-            "dup_resume",
-            "effect Ask { ask(): Int }\n"
-            "def runAsk(): Int = handle { let x = ask(); x + 1 } with {\n"
-            "    ask() -> { let a = resume(1); let b = resume(2); a + b }\n"
-            "}\n"
-            "def main(): Void = { let _ = runAsk(); () }\n",
+            "double_shot",
+            "effect Ask { def ask(): Int }\n"
+            "def main(): Int = match Ask.ask() { effect Ask.ask() -> { let _ = resume(1); resume(2) } }\n",
             ["-Wno-all"],
-            "resume",
+            "error[effect]: multi-shot effect continuations are not supported",
         ),
     ]
     for case_name, main_src, extra_flags, expected_err in core_cases:
@@ -336,6 +333,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
                     check=False,
                 )
                 assert rb.returncode != 0, f"{case_name} j={jobs}: build --dev must reject invalid Core program"
+                assert expected_err in rb.stderr, f"{case_name} j={jobs}: unexpected build error: {rb.stderr}"
+                assert list(ccas.rglob("bmod_*.sdrbuild")), f"{case_name} j={jobs}: build --dev must have published bmod"
                 if bmod_mode == "drop":
                     for f in ccas.rglob("bmod_*.sdrbuild"):
                         f.unlink()
@@ -347,15 +346,15 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
                         f"{case_name} j={jobs} bmod={bmod_mode} {label}: must fail Core check, got rc=0\n"
                         f"stdout={res.stdout}\nstderr={res.stderr}"
                     )
-                    assert expected_err in (res.stderr + res.stdout), (
-                        f"{case_name} j={jobs} bmod={bmod_mode} {label}: missing '{expected_err}' in output:\n"
-                        f"{res.stderr}\n{res.stdout}"
+                    assert expected_err in res.stderr, (
+                        f"{case_name} j={jobs} bmod={bmod_mode} {label}: missing '{expected_err}' in stderr:\n"
+                        f"{res.stderr}"
                     )
     print("PASS [t7_p1_build_dev_bmod_never_skips_check_core]")
 
     # =========================================================================
-    # 8. ConceptQueryDep (`qdeps`) invalidation when an instance is deleted
-    #    under forced `cmod` probe (new file added so `.sdri` misses)
+    # 8. ConceptQueryDep (`qdeps`) invalidation when a downstream-only instance
+    #    is deleted while the caller module & its entire dep closure stay identical
     # =========================================================================
     for jobs in ("1", "4"):
         qdir = tmp / f"t8_qdeps_j{jobs}"
@@ -370,8 +369,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
                 encoding="utf-8",
             )
             (w / "src" / "iface.sdr").write_text(
-                "pub concept Score a { def score(x: a): Int }\n"
-                "instance Score Int { def score(x: Int): Int = x + 1 }\n",
+                "pub concept Score a { def score(x: a): Int }\n",
                 encoding="utf-8",
             )
             (w / "src" / "user.sdr").write_text(
@@ -380,6 +378,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
                 encoding="utf-8",
             )
             (w / "src" / "main.sdr").write_text(
+                "use iface.Score\n"
+                "instance Score Int { def score(x: Int): Int = x + 1 }\n"
                 "use user.callScore\n"
                 "def main(): Void = { let _ = callScore(41); () }\n",
                 encoding="utf-8",
@@ -387,11 +387,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
         run_cmd([str(sidra_bin), "check"], cwd=qa, env=qenv)
         assert list(qcas.rglob("cmod_*.sdrmeta")), "expected cmod entry after cold check"
 
-        # Delete `instance Score Int` in qb and add a brand-new module so sdri misses and cmod is probed
-        (qb / "src" / "iface.sdr").write_text(
-            "pub concept Score a { def score(x: a): Int }\n",
-            encoding="utf-8",
-        )
+        # Only downstream main.sdr provided `instance Score Int`; keep iface.sdr and user.sdr identical
+        # while adding added.sdr so `.sdri` misses and `cmod` for user.sdr is probed.
         (qb / "src" / "added.sdr").write_text(
             "pub def extraVal(x: Int): Int = x * 2\n",
             encoding="utf-8",
@@ -405,14 +402,18 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
         rq_cached = run_cmd([str(sidra_bin), "check"], cwd=qb, env=qenv, check=False)
         rq_nc = run_cmd([str(sidra_bin), "check", "--no-cache"], cwd=qb, env=qenv, check=False)
         assert rq_cached.returncode != 0 and rq_nc.returncode != 0, (
-            f"t8 j={jobs}: deleted instance must fail under cached check too! "
+            f"t8 j={jobs}: deleted downstream instance must fail under cached check too! "
             f"cached={rq_cached.returncode} nc={rq_nc.returncode}"
         )
+        for label, res in (("cached", rq_cached), ("nocache", rq_nc)):
+            assert "No instance of 'iface.Score' for (Int)" in res.stderr, (
+                f"t8 j={jobs} {label}: expected missing instance error, got:\n{res.stderr}"
+            )
     print("PASS [t8_qdeps_instance_deletion_invalidation]")
 
     # =========================================================================
-    # 9. Concurrent ring write serialization (zero lost tips) & heterogeneous
-    #    3xA + 3xB cold Single-Flight deduplication
+    # 9. Concurrent ring write serialization (zero lost tips + fail-closed lock),
+    #    20x un-staggered & 5x staggered heterogeneous 3xA + 3xB SF deduplication
     # =========================================================================
     # 9a. 7 concurrent distinct worktrees writing chkring under shared base anchor
     rdir = tmp / "t9_ring"
@@ -441,32 +442,91 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
     )
     assert len(set(ring_lines)) == 8, "duplicate entries in chkring after concurrent updates"
 
-    # 9b. Heterogeneous 3xA + 3xB concurrent cold check (same file list, different m1.sdr)
-    hdir = tmp / "t9_hetero"
-    hcas = hdir / "cas"
-    henv = make_env(home, hcas)
-    h_wts = []
-    for i in range(6):
-        w = hdir / f"wt_{i}"
-        make_project(w, n_mods=8)
-        if i >= 3:
-            mp = w / "src" / "m1.sdr"
-            mp.write_text(
-                "pub data TagB { TagB1, TagB2 }\n" + mp.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-        h_wts.append(w)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        futs = [ex.submit(run_cmd, [str(sidra_bin), "check"], w, henv) for w in h_wts]
-        h_res = [fut.result() for fut in futs]
-    h_misses = sum(1 for r in h_res if "check=miss" in r.stderr)
-    h_sdri = sum(1 for r in h_res if "check=sdri_hit" in r.stderr)
-    h_exact = sum(1 for r in h_res if "check=hit" in r.stderr)
-    assert h_misses + h_sdri <= 2 and h_exact >= 4, (
-        f"heterogeneous 3xA+3xB cold SF should run at most 2 builds and >=4 exact hits, "
-        f"got miss={h_misses} sdri={h_sdri} exact={h_exact}:\n"
-        + "\n---\n".join(r.stderr for r in h_res)
-    )
+    # 9a-2. Fail-closed ring lock: if ring_locks is blocked by a regular file, private tip still updates
+    #       and existing shared ring entries are preserved without unlocked clobbering.
+    ring_lock_dirs = [p for p in rcas.rglob("ring_locks") if p.is_dir()]
+    assert len(ring_lock_dirs) == 1, f"expected 1 ring_locks dir under {rcas}, found {ring_lock_dirs}"
+    ring_lock_dir = ring_lock_dirs[0]
+    shutil.rmtree(ring_lock_dir)
+    ring_lock_dir.write_text("blocked", encoding="utf-8")
+    before_ring_text = rings[0].read_text(encoding="utf-8")
+    w_fc = rdir / "wt_failclosed"
+    make_project(w_fc, n_mods=8)
+    mp_fc = w_fc / "src" / "m8.sdr"
+    mp_fc.write_text(mp_fc.read_text(encoding="utf-8").replace("x + 8", "x + 8888"), encoding="utf-8")
+    r_fc1 = run_cmd([str(sidra_bin), "check"], cwd=w_fc, env=renv)
+    assert "check=sdri_hit dirty_mods=1 " in r_fc1.stderr, f"fail-closed run 1 failed: {r_fc1.stderr}"
+    assert rings[0].read_text(encoding="utf-8") == before_ring_text, "ring must not be modified unlocked when ring_locks unavailable"
+    r_fc2 = run_cmd([str(sidra_bin), "check"], cwd=w_fc, env=renv)
+    assert "check=hit" in r_fc2.stderr, f"private worktree tip must still give exact hit when ring lock unavailable: {r_fc2.stderr}"
+    ring_lock_dir.unlink()
+
+    # 9b. Un-staggered heterogeneous 3xA + 3xB concurrent cold check (20 consecutive rounds)
+    for rnd in range(20):
+        hdir = tmp / f"t9_hetero_r{rnd}"
+        hcas = hdir / "cas"
+        henv = make_env(home, hcas)
+        h_wts = []
+        for i in range(6):
+            w = hdir / f"wt_{i}"
+            make_project(w, n_mods=8)
+            if i >= 3:
+                mp = w / "src" / "m1.sdr"
+                mp.write_text(
+                    "pub data TagB { TagB1, TagB2 }\n" + mp.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            h_wts.append(w)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(run_cmd, [str(sidra_bin), "check"], w, henv) for w in h_wts]
+            h_res = [fut.result() for fut in futs]
+        h_misses = sum(1 for r in h_res if "check=miss" in r.stderr)
+        h_sdri = sum(1 for r in h_res if "check=sdri_hit" in r.stderr)
+        h_exact = sum(1 for r in h_res if "check=hit" in r.stderr)
+        assert h_misses + h_sdri <= 2 and h_exact >= 4, (
+            f"t9b round {rnd}: heterogeneous 3xA+3xB cold SF should run at most 2 builds and >=4 exact hits, "
+            f"got miss={h_misses} sdri={h_sdri} exact={h_exact}:\n"
+            + "\n---\n".join(r.stderr for r in h_res)
+        )
+
+    # 9c. Staggered heterogeneous 3xA -> ring published -> 3xB (5 consecutive rounds):
+    #     B picks A's `.sdri`, hits `SdriFallback`, and MUST compete for SF ownership (zero unlocked duplicate cold runs).
+    for rnd in range(5):
+        sdir = tmp / f"t9_stagger_r{rnd}"
+        scas = sdir / "cas"
+        senv = make_env(home, scas)
+        s_wts = []
+        for i in range(6):
+            w = sdir / f"wt_{i}"
+            make_project(w, n_mods=8)
+            if i >= 3:
+                mp = w / "src" / "m1.sdr"
+                mp.write_text(
+                    "pub data TagB { TagB1, TagB2 }\n" + mp.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+            s_wts.append(w)
+
+        def run_staggered(w_path):
+            if w_path in s_wts[3:]:
+                deadline = time.monotonic() + 15.0
+                while not list(scas.rglob("chkring_*.ring")):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("group A did not publish chkring")
+                    time.sleep(0.001)
+            return run_cmd([str(sidra_bin), "check"], cwd=w_path, env=senv)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(run_staggered, w) for w in s_wts]
+            s_res = [fut.result() for fut in futs]
+        s_misses = sum(1 for r in s_res if "check=miss" in r.stderr)
+        s_sdri = sum(1 for r in s_res if "check=sdri_hit" in r.stderr)
+        s_exact = sum(1 for r in s_res if "check=hit" in r.stderr)
+        assert s_misses + s_sdri <= 2 and s_exact >= 4, (
+            f"t9c stagger round {rnd}: expected <=2 builds and >=4 exact hits, "
+            f"got miss={s_misses} sdri={s_sdri} exact={s_exact}:\n"
+            + "\n---\n".join(r.stderr for r in s_res)
+        )
     print("PASS [t9_concurrent_ring_and_hetero_sf]")
 
     # =========================================================================
