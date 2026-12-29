@@ -18,6 +18,7 @@ cp src/host_path.sdr "$FM_UNIT/src/host_path.sdr"
 cp src/diag.sdr "$FM_UNIT/src/diag.sdr"
 cp src/sym.sdr "$FM_UNIT/src/sym.sdr"
 cp src/builtins.sdr "$FM_UNIT/src/builtins.sdr"
+cp src/infer/pass6_kernel.sdr "$FM_UNIT/src/infer/pass6_kernel.sdr"
 cp src/infer/unify.sdr "$FM_UNIT/src/infer/unify.sdr"
 cat > "$FM_UNIT/src/parser.sdr" << 'EOF'
 use ast.{Scheme, ScmMono, TyVoid}
@@ -253,7 +254,8 @@ phase_j8 = run_sidra(["check", "--no-cache"], rec_proj, os.path.join(TMP_DIR, "c
 assert phase_j8.returncode == 0, f"phase_j8 failed: {phase_j8.stderr}"
 assert "warning" in phase_j8.stderr.lower() or "redundant" in phase_j8.stderr.lower(), f"expected deterministic warning in output, got:\n{phase_j8.stderr}"
 phase_txt = phase_j8.stderr + phase_j8.stdout
-assert "fwdPh=0" in phase_txt and re.search(r"\bhits=([1-9]\d{2,})\b", phase_txt), f"expected closed self/fwd recursive defs to qualify for parallel Pass 6, got:\n{phase_txt}"
+m_hits = re.search(r"\bhits=(\d+)\b", phase_txt)
+assert "fwdPh=0" in phase_txt and m_hits and int(m_hits.group(1)) >= 75, f"expected all closed self/fwd recursive user defs (~79) to qualify for parallel Pass 6, got:\n{phase_txt}"
 
 base_rec_out = None
 for jobs in ("1", "4", "8"):

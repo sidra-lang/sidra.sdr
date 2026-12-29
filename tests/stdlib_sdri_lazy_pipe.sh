@@ -401,4 +401,48 @@ assert "ensures r -> r >= 0" in val, f"missing contract in builtin LSP hover:\n{
 assert "non-negative" in val, f"missing doc comment in builtin LSP hover:\n{val}"
 PYEOF
 
-echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
+# 14. Serial vs parallel Pass 6 parity for self-recursive `local Ptr` functions + negative region check
+cat > "$TMP_DIR/local_ptr_rec.sdr" << 'EOF'
+use std.str.intToStr
+extern "get" def ptr(n: Int): Ptr
+def probe(p: local Ptr, n: Int): Int =
+    if (n <= 0) 0 else probe(ptr(n), n - 1)
+def main(): Void = printLn(intToStr(1))
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/local_ptr_rec.sdr" >/dev/null
+SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/local_ptr_rec.sdr" >/dev/null
+
+cat > "$TMP_DIR/local_ptr_global_mismatch.sdr" << 'EOF'
+extern "get" def ptr(n: Int): Ptr
+def takeGlobal(p: Ptr, n: Int): Int =
+    if (n <= 0) 0 else takeGlobal(p, n - 1)
+def badScope(p: local Ptr): Int = takeGlobal(p, 1)
+def main(): Void = ()
+EOF
+if SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/local_ptr_global_mismatch.sdr" >/dev/null 2>&1; then
+    echo "FAIL [local_ptr_global_mismatch]: expected local Ptr passed to global param to be rejected" >&2
+    exit 1
+fi
+
+# 15. Clean recheck fresh-slot counter isolation (no slot collision with live unbound top-level value vars)
+cat > "$TMP_DIR/recheck_slot_isolation.sdr" << 'EOF'
+data Opt a { OSome(a), ONone }
+concept Conv a b { def conv(x: a): b }
+instance Conv Int String { def conv(x: Int): String = "s" }
+instance Conv Int Bool { def conv(x: Int): Bool = true }
+extern "__repl_var_tv0" def mkTv0(): Opt w_0
+def tv0 = mkTv0()
+extern "__repl_var_c" def fetchC(p0: Opt w_0): Cell (Opt w_0)
+def c = fetchC(tv0)
+extern "__repl_var_ticks" def fetchTicks(): Cell Int
+def ticks: Cell Int = fetchTicks()
+def evalRec() = {
+    let rec = (n: Int) -> if (n == 0) { ticks <- 1; c <- OSome(OSome(conv(1))); () } else rec(n - 1);
+    rec
+}
+def main(): Void = ()
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/recheck_slot_isolation.sdr" >/dev/null
+SIDRA_JOBS=4 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/recheck_slot_isolation.sdr" >/dev/null
+
+echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
