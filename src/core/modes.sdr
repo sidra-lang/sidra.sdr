@@ -1,6 +1,6 @@
 // Contention Mode Synthesis Pass (`threadLocal` vs `sendable`) on Monomorphized `CoreProgram` (`core_modes`)
 
-use std.control.{Foldable, forEach, any}
+use std.control.{Foldable, forEach, any, foldl}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listMap}
 use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
@@ -15,7 +15,7 @@ use ast.{
 }
 use infer.{VariantInfo, AdtInfo, mangleType, applyExplicitSubst, buildPairMap, findVariantByName}
 use core.{
-    ClosureSpec, TaggedTerm, CoreArm,
+    ClosureSpec, JoinSpec, TaggedTerm, CoreArm,
     TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeData,
     FunDef, GlobalValDef, CoreProgram, typeHeadName, extractTypeArgs
@@ -79,37 +79,77 @@ def collectBodyBindings(
     eachChild(tm, c -> collectBodyBindings(c, letRhs, localCls))
 }
 
+def lookupActiveJoinParam(
+    active: List (String, Option String),
+    nm: String
+): Option String = match active {
+    Nil -> None,
+    Cons((k, vOpt), rest) -> if (k == nm) vOpt else lookupActiveJoinParam(rest, nm),
+}
+
+def pushJoinParamBindings(
+    fnName: String,
+    js: JoinSpec,
+    active: List (String, Option String)
+): List (String, Option String) = {
+    let idx = cell 0;
+    let out = cell active;
+    forEach(js.jsParams, (vd: VarDecl) -> {
+        let k = @idx;
+        idx <- k + 1;
+        out <- Cons((vd.vname, Some(fnName + ":" + js.jsName + "#" + intToStr(k))), @out)
+    });
+    @out
+}
+
+def shadowActiveJoinNames(
+    active: List (String, Option String),
+    names: List String
+): List (String, Option String) =
+    foldl(names, active, (acc, nm: String) -> Cons((nm, None), acc))
+
 def requireTermSend(
     fnName: String,
     tm: TaggedTerm,
     paramSet: Map String Bool,
     letRhs: Map String TaggedTerm,
     localCls: Map String ClosureSpec,
+    activeJoinParams: List (String, Option String),
     visitedVars: Map String Bool,
     paramShared: Map String Bool,
+    joinParamShared: Map String Bool,
     clsReqShared: Map String Bool,
     retReqShared: Map String Bool,
     changed: Cell Bool
 ): Void = {
-    let rec = (sub: TaggedTerm) -> requireTermSend(
-        fnName, sub, paramSet, letRhs, localCls, visitedVars,
-        paramShared, clsReqShared, retReqShared, changed
+    let recWith = (sub: TaggedTerm, jpEnv: List (String, Option String)) -> requireTermSend(
+        fnName, sub, paramSet, letRhs, localCls, jpEnv, visitedVars,
+        paramShared, joinParamShared, clsReqShared, retReqShared, changed
     );
+    let rec = (sub: TaggedTerm) -> recWith(sub, activeJoinParams);
     match tm.tnode {
-        TmVar(x) ->
-            if (!mapContains(visitedVars, x)) {
-                mapInsert(visitedVars, x, true);
-                if (mapContains(paramSet, x)) markStrMap(paramShared, fnName + ":" + x, changed);
-                forEach(mapGet(localCls, x), (cls: ClosureSpec) -> markStrMap(clsReqShared, cls.clsEntry, changed));
-                forEach(mapGet(letRhs, x), rec)
-            },
-        TmMakeCls(_, _, body) -> rec(body),
-        TmLet(_, _, body) -> rec(body),
+        TmVar(x) -> match lookupActiveJoinParam(activeJoinParams, x) {
+            Some(jpKey) -> markStrMap(joinParamShared, jpKey, changed),
+            None ->
+                if (!mapContains(visitedVars, x)) {
+                    mapInsert(visitedVars, x, true);
+                    if (mapContains(paramSet, x)) markStrMap(paramShared, fnName + ":" + x, changed);
+                    forEach(mapGet(localCls, x), (cls: ClosureSpec) -> markStrMap(clsReqShared, cls.clsEntry, changed));
+                    forEach(mapGet(letRhs, x), rec)
+                },
+        },
+        TmMakeCls(vd, _, body) -> recWith(body, shadowActiveJoinNames(activeJoinParams, [vd.vname])),
+        TmLet(vd, _, body) -> recWith(body, shadowActiveJoinNames(activeJoinParams, [vd.vname])),
         TmBlock(es) -> match listRev(es) { Cons(lastTm, _) -> rec(lastTm), Nil -> () },
         TmIf(_, t, e) -> { rec(t); rec(e) },
-        TmJoin(js, entry) -> { rec(entry); rec(js.jsBody) },
-        TmJump(_, args) -> forEach(args, rec),
-        TmMatch(_, arms) -> forEach(arms, (a: CoreArm) -> rec(a.caBody)),
+        TmJoin(js, entry) -> {
+            rec(entry);
+            recWith(js.jsBody, pushJoinParamBindings(fnName, js, activeJoinParams))
+        },
+        TmJump(_, _) -> (),
+        TmMatch(_, arms) -> forEach(arms, (a: CoreArm) ->
+            recWith(a.caBody, shadowActiveJoinNames(activeJoinParams, patBoundNames(a.caPat, Nil)))
+        ),
         TmTuple(es) -> forEach(es, rec),
         TmMakeData(_, _, es, _, _) -> forEach(es, rec),
         TmApplyDir(vd, _) -> markStrMap(retReqShared, vd.vname, changed),
@@ -183,26 +223,62 @@ def scanSendDemandsInTerm(
     paramSet: Map String Bool,
     letRhs: Map String TaggedTerm,
     localCls: Map String ClosureSpec,
+    activeJoinParams: List (String, Option String),
     paramShared: Map String Bool,
+    joinParamShared: Map String Bool,
     clsReqShared: Map String Bool,
     retReqShared: Map String Bool,
     adtReqShared: Map String Bool,
     changed: Cell Bool
 ): Void = {
     let req = (sub: TaggedTerm) -> requireTermSend(
-        fnName, sub, paramSet, letRhs, localCls, mapNew(),
-        paramShared, clsReqShared, retReqShared, changed
+        fnName, sub, paramSet, letRhs, localCls, activeJoinParams, mapNew(),
+        paramShared, joinParamShared, clsReqShared, retReqShared, changed
     );
     let markShared = (ty: Type) -> markTypeAdtsShared(prog, ty, adtReqShared, mapNew(), changed);
+    let recWith = (sub: TaggedTerm, jpEnv: List (String, Option String)) -> scanSendDemandsInTerm(
+        prog, fnName, sub, paramSet, letRhs, localCls, jpEnv,
+        paramShared, joinParamShared, clsReqShared, retReqShared, adtReqShared, changed
+    );
     match tm.tnode {
-        TmMakeCls(vd, cls, _) ->
+        TmMakeCls(vd, cls, body) -> {
             forEach(cls.clsFvs, fvName ->
                 if (fvName != vd.vname
                     && (mapContains(clsReqShared, cls.clsEntry)
                         || mapContains(paramShared, cls.clsEntry + ":" + fvName))) {
                     req(TaggedTerm { tspan: emptySpan(), tscm: ScmSlot, tnode: TmVar(fvName) })
                 }
-            ),
+            );
+            recWith(body, shadowActiveJoinNames(activeJoinParams, [vd.vname]))
+        },
+        TmLet(vd, e1, e2) -> {
+            recWith(e1, activeJoinParams);
+            recWith(e2, shadowActiveJoinNames(activeJoinParams, [vd.vname]))
+        },
+        TmJoin(js, entry) -> {
+            recWith(entry, activeJoinParams);
+            recWith(js.jsBody, pushJoinParamBindings(fnName, js, activeJoinParams))
+        },
+        TmJump(lbl, args) -> {
+            let idx = cell 0;
+            forEach(args, (argTm: TaggedTerm) -> {
+                let k = @idx;
+                idx <- k + 1;
+                if (mapContains(joinParamShared, fnName + ":" + lbl + "#" + intToStr(k))) {
+                    markShared(schemeBody(argTm.tscm));
+                    req(argTm)
+                };
+                recWith(argTm, activeJoinParams)
+            })
+        },
+        TmMatch(scrut, arms) -> {
+            recWith(scrut, activeJoinParams);
+            forEach(arms, (arm: CoreArm) -> {
+                let armEnv = shadowActiveJoinNames(activeJoinParams, patBoundNames(arm.caPat, Nil));
+                forEach(arm.caGuard, g -> recWith(g, armEnv));
+                recWith(arm.caBody, armEnv)
+            })
+        },
         TmApplyDir(vd, args) -> {
             let nm = vd.vname;
             if (nm == "__concTaskSpawn" || nm == "__concFiberSpawn" || nm == "__concFiberSpawnScoped" || nm == "__concMVarEmpty" || nm == "__concChanNew" || nm == "__concActorCall" || isChanRecvWrapper(prog, nm)) {
@@ -235,14 +311,11 @@ def scanSendDemandsInTerm(
                         }
                     )
                 )
-            }
+            };
+            forEach(args, a -> recWith(a, activeJoinParams))
         },
-        _ -> (),
-    };
-    eachChild(tm, c -> scanSendDemandsInTerm(
-        prog, fnName, c, paramSet, letRhs, localCls,
-        paramShared, clsReqShared, retReqShared, adtReqShared, changed
-    ))
+        _ -> eachChild(tm, c -> recWith(c, activeJoinParams)),
+    }
 }
 
 def adtAnyFieldMatches(
@@ -645,6 +718,7 @@ pub def analyzeCoreModes(
     let clsReqShared: Map String Bool = mapNew();
     let retReqShared: Map String Bool = mapNew();
     let adtReqShared: Map String Bool = mapNew();
+    let joinParamShared: Map String Bool = mapNew();
 
     // Pass 1: Backward demand from `__concTaskSpawn`
     let changed1 = cell true;
@@ -659,14 +733,14 @@ pub def analyzeCoreModes(
                 let localCls: Map String ClosureSpec = mapNew();
                 collectBodyBindings(fd.fnBody, letRhs, localCls);
                 scanSendDemandsInTerm(
-                    prog, fnName, fd.fnBody, paramSet, letRhs, localCls,
-                    paramShared, clsReqShared, retReqShared, adtReqShared, changed1
+                    prog, fnName, fd.fnBody, paramSet, letRhs, localCls, Nil,
+                    paramShared, joinParamShared, clsReqShared, retReqShared, adtReqShared, changed1
                 );
                 if (mapContains(retReqShared, fnName)) {
                     markTypeAdtsShared(prog, schemeBody(fd.fnBody.tscm), adtReqShared, mapNew(), changed1);
                     requireTermSend(
-                        fnName, fd.fnBody, paramSet, letRhs, localCls, mapNew(),
-                        paramShared, clsReqShared, retReqShared, changed1
+                        fnName, fd.fnBody, paramSet, letRhs, localCls, Nil, mapNew(),
+                        paramShared, joinParamShared, clsReqShared, retReqShared, changed1
                     )
                 }
             })

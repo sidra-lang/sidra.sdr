@@ -4,25 +4,32 @@ use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
-use std.str.{intToStr}
+use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
-    Type, TyArr,
-    ScmMono, schemeBody, listContainsStr, patBoundNames,
+    Type, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
+    ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
     LitUnit,
     OpAnd, OpOr,
-    VarDecl
+    VarDecl, eachChild, anyChild, mapChildren
 }
 use infer.{AdtInfo}
 use core.{
-    KCtx, FunDef, ExternDef, CoreArm, JoinSpec, TaggedTerm,
-    withFunBody,
-    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyDir,
+    KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
+    withFunBody, allocFreshCoreBinder, coreCloneTerm, isConcSpawnIntrinsic,
+    typeBlocksOpt, varDeclsBlockOpt, isTypeConcrete, leafPatOk, typeHeadName,
+    lookupInlineEnv, inlineParamsMatchArgs, termCallsFn,
+    TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch, TmTuple, TmMakeData,
+    TmRcReset, TmRcReuse,
     mkUnitTerm, kUnique,
     anyTermChildScoped, anyTailTermWith
 }
-use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall}
-use core.rc.kernel.{rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist}
+use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
+use core.rc.kernel.{
+    rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
+    rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
+    rcTailRecO2ShouldLower, rcTailRecInlineEligible
+}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -359,30 +366,40 @@ def isUncontractedTrmcCandidate(
     }
 }
 
+def filterArgsByMask(args: List TaggedTerm, mask: List Bool): List TaggedTerm = match (args, mask) {
+    (Cons(a, ar), Cons(keep, mr)) ->
+        if (keep) Cons(a, filterArgsByMask(ar, mr))
+        else filterArgsByMask(ar, mr),
+    _ -> Nil,
+}
+
 def rewriteTailSelfCallsLast(
     fnName: String,
     paramCount: Int,
+    phiMask: List Bool,
     loopLabel: String,
     retTy: Type,
     stmts: List TaggedTerm
 ): List TaggedTerm = match stmts {
     Nil -> Nil,
-    Cons(last, Nil) -> [rewriteTailSelfCalls(fnName, paramCount, loopLabel, retTy, last)],
-    Cons(st, r) -> Cons(st, rewriteTailSelfCallsLast(fnName, paramCount, loopLabel, retTy, r)),
+    Cons(last, Nil) -> [rewriteTailSelfCalls(fnName, paramCount, phiMask, loopLabel, retTy, last)],
+    Cons(st, r) -> Cons(st, rewriteTailSelfCallsLast(fnName, paramCount, phiMask, loopLabel, retTy, r)),
 }
 
 def rewriteTailSelfCalls(
     fnName: String,
     paramCount: Int,
+    phiMask: List Bool,
     loopLabel: String,
     retTy: Type,
     t: TaggedTerm
 ): TaggedTerm = {
     let sp = t.tspan;
     let retScm = ScmMono(retTy);
-    let rec = (sub: TaggedTerm) -> rewriteTailSelfCalls(fnName, paramCount, loopLabel, retTy, sub);
+    let rec = (sub: TaggedTerm) -> rewriteTailSelfCalls(fnName, paramCount, phiMask, loopLabel, retTy, sub);
     match t.tnode {
         TmLet(vd, v, b) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(vd, v, rec(b)) },
+        TmMakeCls(vd, cls, b) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmMakeCls(vd, cls, rec(b)) },
         TmIf(c, th, el) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmIf(c, rec(th), rec(el)) },
         TmBin(OpAnd, l, r) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmIf(l, rec(r), rec(mkCoreBoolLit(sp, false))) },
         TmBin(OpOr, l, r) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmIf(l, rec(mkCoreBoolLit(sp, true)), rec(r)) },
@@ -406,11 +423,11 @@ def rewriteTailSelfCalls(
             _ -> TaggedTerm {
                 tspan: sp,
                 tscm: retScm,
-                tnode: TmBlock(rewriteTailSelfCallsLast(fnName, paramCount, loopLabel, retTy, stmts)),
+                tnode: TmBlock(rewriteTailSelfCallsLast(fnName, paramCount, phiMask, loopLabel, retTy, stmts)),
             },
         },
         TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == paramCount) ->
-            TaggedTerm { tspan: sp, tscm: retScm, tnode: TmJump(loopLabel, args) },
+            TaggedTerm { tspan: sp, tscm: retScm, tnode: TmJump(loopLabel, filterArgsByMask(args, phiMask)) },
         _ -> t,
     }
 }
@@ -442,6 +459,8 @@ def collectVaryingSelfTailParamsRec(
 ): Void = match t.tnode {
     TmLet(vd, _, b) ->
         collectVaryingSelfTailParamsRec(fnName, params, paramCount, b, Cons(vd.vname, shadowed), varying),
+    TmMakeCls(vd, _, b) ->
+        collectVaryingSelfTailParamsRec(fnName, params, paramCount, b, Cons(vd.vname, shadowed), varying),
     TmIf(_, th, el) -> {
         collectVaryingSelfTailParamsRec(fnName, params, paramCount, th, shadowed, varying);
         collectVaryingSelfTailParamsRec(fnName, params, paramCount, el, shadowed, varying)
@@ -470,6 +489,11 @@ def collectVaryingSelfTailParamsRec(
     _ -> (),
 }
 
+def countTrParamName(params: List VarDecl, target: String): Int = match params {
+    Nil -> 0,
+    Cons(vd, rest) -> (if (vd.vname == target) 1 else 0) + countTrParamName(rest, target),
+}
+
 def collectVaryingSelfTailParams(
     fnName: String,
     params: List VarDecl,
@@ -482,6 +506,52 @@ def collectVaryingSelfTailParams(
         if (mapContains(varying, p.vname)) out <- Cons(p.vname, @out)
     );
     listRev(@out)
+}
+
+def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
+    match tm.tnode {
+        TmVar(v) -> mapInsert(used, v, true),
+        TmLet(vd, _, _) -> mapInsert(used, vd.vname, true),
+        TmMakeCls(vd, cls, _) -> {
+            mapInsert(used, vd.vname, true);
+            forEach(cls.clsFvs, fv -> mapInsert(used, fv, true))
+        },
+        TmJoin(js, _) -> {
+            mapInsert(used, js.jsName, true);
+            forEach(js.jsParams, (jp: VarDecl) -> mapInsert(used, jp.vname, true))
+        },
+        TmMatch(_, arms) ->
+            forEach(arms, (a: CoreArm) ->
+                forEach(patBoundNames(a.caPat, Nil), pn -> mapInsert(used, pn, true))
+            ),
+        TmRcReset(tok, _, _, _, _, _) -> mapInsert(used, tok, true),
+        TmRcReuse(tok, _, _, _, _, _, _) -> mapInsert(used, tok, true),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectAllTermIds(c, used))
+}
+
+def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool): String = {
+    let baseId = kUnique(ctx);
+    let attempt = cell 0;
+    let chosen = cell "";
+    let done = cell false;
+    while (!@done) {
+        let cur = @attempt;
+        let cand =
+            if (cur == 0) "$tr$lp$" + baseName + "$" + intToStr(baseId)
+            else "$tr$lp$" + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
+        let collides = mapContains(used, cand);
+        let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
+        if (accepted) {
+            mapInsert(used, cand, true);
+            chosen <- cand;
+            done <- true
+        } else {
+            attempt <- nextAttempt
+        }
+    };
+    @chosen
 }
 
 pub def tryLowerTailRecFn(
@@ -498,17 +568,19 @@ pub def tryLowerTailRecFn(
                 (Nil, Nil, None) -> false,
                 _ -> true,
             };
+            let paramCount = listLen(fd.fnParams);
+            let hasTail = hasSelfTailCall(fd.fnName, paramCount, coreValBody);
+            let varyingParams =
+                if (hasTail) collectVaryingSelfTailParams(fd.fnName, fd.fnParams, coreValBody)
+                else Nil;
             let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
                     let hasOld = termHasOldCall(ensAfter);
-                    let varyingParams = collectVaryingSelfTailParams(fd.fnName, fd.fnParams, coreValBody);
                     let mentionsVarying = termMentionsAnyBound(ensAfter, varyingParams, [resVd.vname]);
                     !rcTailRecEnsuresCanHoist(hasOld, mentionsVarying)
                 },
             };
-            let paramCount = listLen(fd.fnParams);
-            let hasTail = hasSelfTailCall(fd.fnName, paramCount, coreValBody);
             let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
                 Some(m) -> m,
                 None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
@@ -524,30 +596,41 @@ pub def tryLowerTailRecFn(
                 let retScm = ScmMono(retTy);
                 let loopLabel = ".tr_loop_" + intToStr(kUnique(ctx));
 
+                let usedIds: Map String Bool = mapNew();
+                forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(usedIds, pvd.vname, true));
+                collectAllTermIds(coreValBody, usedIds);
+                forEach(reqs, r -> collectAllTermIds(r, usedIds));
+                forEach(decs, d -> collectAllTermIds(d, usedIds));
+
+                let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
-                let bindPairsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                let renamesRev: Cell (List (String, String)) = cell Nil;
                 let entryArgsRev: Cell (List TaggedTerm) = cell Nil;
                 forEach(fd.fnParams, (pvd: VarDecl) -> {
-                    let lpNm = "__tr_lp_" + pvd.vname + "_" + intToStr(kUnique(ctx));
-                    let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
-                    loopParamsRev <- Cons(lpVd, @loopParamsRev);
-                    bindPairsRev <- Cons((pvd, TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(lpNm) }), @bindPairsRev);
-                    entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) }, @entryArgsRev)
+                    let isVar = listContainsStr(varyingParams, pvd.vname);
+                    let isUniq = countTrParamName(fd.fnParams, pvd.vname) == 1;
+                    let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
+                    phiMaskRev <- Cons(needsPhi, @phiMaskRev);
+                    if (needsPhi) {
+                        let lpNm = allocCaptureFreeLoopParam(ctx, pvd.vname, usedIds);
+                        let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
+                        loopParamsRev <- Cons(lpVd, @loopParamsRev);
+                        renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
+                        entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) }, @entryArgsRev)
+                    }
                 });
+                let phiMask = listRev(@phiMaskRev);
                 let loopParams = listRev(@loopParamsRev);
                 let entryArgs = listRev(@entryArgsRev);
 
-                let rwBody = rewriteTailSelfCalls(fd.fnName, paramCount, loopLabel, retTy, coreValBody);
+                let rwBody = rewriteTailSelfCalls(fd.fnName, paramCount, phiMask, loopLabel, retTy, coreValBody);
                 let loopInner = if (keepContractsInLoop) {
                     match listAppend(reqs, decs) {
                         Nil -> rwBody,
                         cStmts -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock(listAppend(cStmts, [rwBody])) },
                     }
                 } else rwBody;
-                let loopBody = foldl(@bindPairsRev, loopInner, (acc, entry) -> {
-                    let (pvd, lpVar) = entry;
-                    TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(pvd, lpVar, acc) }
-                });
+                let loopBody = substFreeVars(loopInner, @renamesRev, Nil, false);
                 let entryJump = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmJump(loopLabel, entryArgs) };
                 let loopTerm = TaggedTerm {
                     tspan: sp,
@@ -571,19 +654,379 @@ pub def tryLowerTailRecFn(
     },
 }
 
+def trIsContainerType(ty: Type): Bool = match typeHeadName(ty) {
+    Some(hd) ->
+        hd == "MutArray"
+        || hd == "std.bytes.ImmBytes"
+        || hd == "std.bytes.Bytes"
+        || hd == "std.vec.Vec",
+    None -> false,
+}
+
+def trIsIndexedOpName(nm: String): Bool =
+    nm == "arrayGet"
+    || nm == "arraySet"
+    || nm == "arrayGet64"
+    || nm == "arraySet64"
+    || nm == "strByteAt"
+    || nm == "ptrByteAt"
+    || nm == "ptrReadI64Le"
+    || nm == "ptrReadI32Le"
+    || nm == "ptrReadU16Le"
+    || nm == "ptrReadF32Le"
+    || nm == "ptrReadF64Le"
+    || nm == "__simdLoad"
+    || nm == "__simdLoadMasked"
+    || nm == "__simdStore"
+    || nm == "std.bytes.immBytesGet"
+    || nm == "std.bytes.immBytesReadI64Le"
+    || nm == "std.bytes.bytesGet"
+    || nm == "std.bytes.bytesSet"
+    || nm == "std.vec.vecAt"
+    || nm == "std.vec.vecSet"
+
+def trHasIndexedAccess(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) if (trIsIndexedOpName(vd.vname)) -> true,
+    _ -> anyChild(tm, trHasIndexedAccess),
+}
+
+def trHasContainerParam(params: List VarDecl): Bool =
+    any(params, (p: VarDecl) -> trIsContainerType(schemeBody(p.vscm)))
+
+def trHasShortCircuitSelfCall(fnName: String, paramCount: Int, tm: TaggedTerm): Bool = match tm.tnode {
+    TmBin(OpAnd, _, r) -> hasSelfTailCall(fnName, paramCount, r),
+    TmBin(OpOr, _, r) -> hasSelfTailCall(fnName, paramCount, r),
+    TmLet(_, _, b) -> trHasShortCircuitSelfCall(fnName, paramCount, b),
+    TmMakeCls(_, _, b) -> trHasShortCircuitSelfCall(fnName, paramCount, b),
+    TmIf(_, th, el) -> trHasShortCircuitSelfCall(fnName, paramCount, th) || trHasShortCircuitSelfCall(fnName, paramCount, el),
+    TmMatch(_, arms) -> any(arms, (a: CoreArm) -> trHasShortCircuitSelfCall(fnName, paramCount, a.caBody)),
+    TmBlock(stmts) -> match listRev(stmts) {
+        Cons(last, _) -> trHasShortCircuitSelfCall(fnName, paramCount, last),
+        Nil -> false,
+    },
+    TmJoin(js, eb) -> trHasShortCircuitSelfCall(fnName, paramCount, js.jsBody) || trHasShortCircuitSelfCall(fnName, paramCount, eb),
+    _ -> false,
+}
+
+def trHasLocalArrayAlloc(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, _) if (vd.vname == "arrayNew" || vd.vname == "arrayNew64") -> true,
+    _ -> anyChild(tm, trHasLocalArrayAlloc),
+}
+
 pub def lowerTailRecInProgramFns(
     ctx: KCtx,
     fns: Map String FunDef,
     fnNames: List String,
     lookupFn: String -> Option FunDef,
     externs: Map String ExternDef,
-    keepContractsInLoop: Bool
-): Void = forEach(fnNames, nm ->
-    forEach(mapGet(fns, nm), (fd: FunDef) ->
-        if (!isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
-            forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd ->
-                mapInsert(fns, nm, trFd)
-            )
+    keepContractsInLoop: Bool,
+    o2Selective: Bool
+): Map String Bool = {
+    let lowered: Map String Bool = mapNew();
+    forEach(fnNames, nm ->
+        forEach(mapGet(fns, nm), (fd: FunDef) ->
+            if (!isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
+                let allowO2 =
+                    if (!o2Selective) true
+                    else rcTailRecO2ShouldLower(
+                        trHasContainerParam(fd.fnParams),
+                        trHasIndexedAccess(fd.fnBody),
+                        trHasShortCircuitSelfCall(nm, listLen(fd.fnParams), fd.fnBody),
+                        trHasLocalArrayAlloc(fd.fnBody)
+                    );
+                if (allowO2) {
+                    forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
+                        mapInsert(fns, nm, trFd);
+                        mapInsert(lowered, nm, true)
+                    })
+                }
+            }
+        )
+    );
+    lowered
+}
+
+// ============================================================================
+// Post-TailRec Single-Caller / Tiny `joinrec` Inlining
+// ============================================================================
+
+def trTermHasRecJoin(tm: TaggedTerm): Bool = match tm.tnode {
+    TmJoin(js, entry) -> js.jsIsRec || trTermHasRecJoin(js.jsBody) || trTermHasRecJoin(entry),
+    _ -> anyChild(tm, trTermHasRecJoin),
+}
+
+def trCountPatNodesAcc(pat: Pattern, cnt: Cell Int): Void = {
+    cnt <- @cnt + 1;
+    match pat {
+        PatWild -> (),
+        PatLit(_) -> (),
+        PatVar(_, _) -> (),
+        PatTuple(ps) -> forEach(ps, p -> trCountPatNodesAcc(p, cnt)),
+        PatCtor(_, ps) -> forEach(ps, p -> trCountPatNodesAcc(p, cnt)),
+        PatStruct(_, named) -> forEach(named, entry -> {
+            let (_, p, _, _) = entry;
+            trCountPatNodesAcc(p, cnt)
+        }),
+    }
+}
+
+def trCountNodesAcc(tm: TaggedTerm, cnt: Cell Int): Void = {
+    cnt <- @cnt + 1;
+    match tm.tnode {
+        TmMatch(_, arms) -> forEach(arms, (a: CoreArm) -> trCountPatNodesAcc(a.caPat, cnt)),
+        _ -> (),
+    };
+    eachChild(tm, c -> trCountNodesAcc(c, cnt))
+}
+
+def trCountNodes(tm: TaggedTerm): Int = {
+    let cnt = cell 0;
+    trCountNodesAcc(tm, cnt);
+    @cnt
+}
+
+def trBodyIsSafeToInline(tm: TaggedTerm, externs: Map String ExternDef, localJoins: List String): Bool = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || typeBlocksOpt(ty)) false
+    else match tm.tnode {
+        TmWhile(_, _) -> false,
+        TmJoin(js, entry) ->
+            !varDeclsBlockOpt(js.jsParams)
+            && (match js.jsContract { None -> true, Some(_) -> false })
+            && trBodyIsSafeToInline(entry, externs, Cons(js.jsName, localJoins))
+            && trBodyIsSafeToInline(js.jsBody, externs, if (js.jsIsRec) Cons(js.jsName, localJoins) else localJoins),
+        TmJump(lbl, args) ->
+            listContainsStr(localJoins, lbl)
+            && all(args, a -> trBodyIsSafeToInline(a, externs, localJoins)),
+        TmMakeCls(vd, cls, body) -> match cls.clsFvs {
+            Cons(_, _) -> false,
+            Nil -> !typeBlocksOpt(schemeBody(vd.vscm)) && trBodyIsSafeToInline(body, externs, localJoins),
+        },
+        TmApplyDir(vd, args) ->
+            if (
+                vd.vname == "$gs$contract_fail"
+                || strStartsWith(vd.vname, "__rt")
+                || isConcSpawnIntrinsic(vd.vname)
+                || mapContains(externs, vd.vname)
+            ) false
+            else all(args, a -> trBodyIsSafeToInline(a, externs, localJoins)),
+        TmLet(vd, v, b) ->
+            !typeBlocksOpt(schemeBody(vd.vscm))
+            && trBodyIsSafeToInline(v, externs, localJoins)
+            && trBodyIsSafeToInline(b, externs, localJoins),
+        TmMatch(s, arms) ->
+            all(arms, (a: CoreArm) -> leafPatOk(a.caPat))
+            && trBodyIsSafeToInline(s, externs, localJoins)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> trBodyIsSafeToInline(g, externs, localJoins), None -> true })
+                && trBodyIsSafeToInline(a.caBody, externs, localJoins)
+            ),
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            !any(fTys, typeBlocksOpt)
+            && !any(tArgs, typeBlocksOpt)
+            && all(fs, f -> trBodyIsSafeToInline(f, externs, localJoins)),
+        _ -> !anyChild(tm, c -> !trBodyIsSafeToInline(c, externs, localJoins)),
+    }
+}
+
+def trScanFnUses(
+    tm: TaggedTerm,
+    directCounts: Map String Int,
+    blocked: Map String Bool
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> {
+            let cur = mapGet(directCounts, vd.vname) ?? 0;
+            mapInsert(directCounts, vd.vname, cur + 1)
+        },
+        TmMakeCls(_, cls, _) -> mapInsert(blocked, cls.clsEntry, true),
+        TmGlobalVar(g) -> mapInsert(blocked, g, true),
+        _ -> (),
+    };
+    eachChild(tm, c -> trScanFnUses(c, directCounts, blocked))
+}
+
+def trInlineCallMatches(calleeFd: FunDef, callTm: TaggedTerm, args: List TaggedTerm): Bool =
+    listLen(calleeFd.fnParams) == listLen(args)
+    && inlineParamsMatchArgs(calleeFd.fnParams, args)
+    && typesEqual(schemeBody(calleeFd.fnBody.tscm), schemeBody(callTm.tscm))
+
+def trBuildInlinedCall(
+    calleeFd: FunDef,
+    args: List TaggedTerm,
+    sp: ast.Span,
+    resScm: ast.Scheme,
+    nextBinderId: Cell Int
+): TaggedTerm = {
+    let envCell: Cell (List (String, String)) = cell Nil;
+    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    forEachZip(calleeFd.fnParams, args, (p: VarDecl, a: TaggedTerm) -> match a.tnode {
+        TmVar(v) -> envCell <- Cons((p.vname, v), @envCell),
+        _ -> {
+            let fv = allocFreshCoreBinder(nextBinderId, "tri", p.vname);
+            envCell <- Cons((p.vname, fv), @envCell);
+            letsRev <- Cons((VarDecl { vname: fv, vscm: ScmMono(schemeBody(a.tscm)) }, a), @letsRev)
+        },
+    });
+    let cloned = coreCloneTerm(
+        CoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: (hint) -> allocFreshCoreBinder(nextBinderId, "tri", hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                TaggedTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        calleeFd.fnBody,
+        @envCell
+    );
+    foldl(@letsRev, cloned, (acc, entry) -> {
+        let (vd, rhs) = entry;
+        TaggedTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, rhs, acc) }
+    })
+}
+
+def trSameModOwner(fnModOwner: Map String String, caller: String, callee: String): Bool =
+    match (mapGet(fnModOwner, caller), mapGet(fnModOwner, callee)) {
+        (Some(m1), Some(m2)) -> m1 == m2,
+        (None, None) -> true,
+        _ -> false,
+    }
+
+def trIsSynthSpecialName(nm: String): Bool =
+    strContains(nm, "$spec$")
+    || strContains(nm, "$fus")
+    || strContains(nm, "$e0$")
+    || strContains(nm, "$inst$")
+
+def trInlineEligibleCallsInTerm(
+    callerName: String,
+    inLoop: Bool,
+    tm: TaggedTerm,
+    cands: Map String FunDef,
+    fnModOwner: Map String String,
+    nextBinderId: Cell Int,
+    changed: Cell Bool
+): TaggedTerm = {
+    let mapped = match tm.tnode {
+        TmWhile(cond, body) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmWhile(
+                trInlineEligibleCallsInTerm(callerName, true, cond, cands, fnModOwner, nextBinderId, changed),
+                trInlineEligibleCallsInTerm(callerName, true, body, cands, fnModOwner, nextBinderId, changed)
+            ),
+        },
+        TmJoin(js, entry) -> TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmJoin(
+                JoinSpec {
+                    jsName: js.jsName,
+                    jsParams: js.jsParams,
+                    jsIsRec: js.jsIsRec,
+                    jsBody: trInlineEligibleCallsInTerm(callerName, inLoop || js.jsIsRec, js.jsBody, cands, fnModOwner, nextBinderId, changed),
+                    jsContract: js.jsContract,
+                },
+                trInlineEligibleCallsInTerm(callerName, inLoop, entry, cands, fnModOwner, nextBinderId, changed)
+            ),
+        },
+        _ -> mapChildren(tm, c -> trInlineEligibleCallsInTerm(callerName, inLoop, c, cands, fnModOwner, nextBinderId, changed)),
+    };
+    match mapped.tnode {
+        TmApplyDir(vd, args) if (vd.vname != callerName && trSameModOwner(fnModOwner, callerName, vd.vname)) -> match mapGet(cands, vd.vname) {
+            Some(calleeFd) if (
+                (inLoop || (callerName != "main" && trHasContainerParam(calleeFd.fnParams)))
+                && !termCallsFn(calleeFd.fnBody, callerName)
+                && trInlineCallMatches(calleeFd, mapped, args)
+            ) -> {
+                changed <- true;
+                trBuildInlinedCall(calleeFd, args, mapped.tspan, mapped.tscm, nextBinderId)
+            },
+            _ -> mapped,
+        },
+        _ -> mapped,
+    }
+}
+
+pub def inlineLoweredTailRecFns(
+    fns: Map String FunDef,
+    fnNames: List String,
+    loweredFns: Map String Bool,
+    globals: List GlobalValDef,
+    externs: Map String ExternDef,
+    cExports: List (String, String),
+    ctors: List (String, Int),
+    verifiedFns: Map String Bool,
+    pubFns: Map String Bool,
+    fnModOwner: Map String String,
+    localParamsMap: Map String (List Bool),
+    origFnNames: Map String String,
+    nextBinderId: Cell Int
+): Bool = {
+    let anyChanged = cell false;
+    let wave = cell 0;
+    while (@wave < 3) {
+        let directCounts: Map String Int = mapNew();
+        let blocked: Map String Bool = mapNew();
+        mapInsert(blocked, "main", true);
+        forEach(cExports, ((fnm, _)) -> mapInsert(blocked, fnm, true));
+        forEach(ctors, ((fnm, _)) -> mapInsert(blocked, fnm, true));
+        forEach(fnNames, nm -> {
+            if (strStartsWith(nm, "__ctor_") || mapContains(verifiedFns, nm)) mapInsert(blocked, nm, true);
+            if (mapContains(localParamsMap, nm)) mapInsert(blocked, nm, true);
+            forEach(mapGet(origFnNames, nm), origNm -> if (mapContains(localParamsMap, origNm)) mapInsert(blocked, nm, true));
+            forEach(mapGet(fns, nm), (fd: FunDef) -> trScanFnUses(fd.fnBody, directCounts, blocked))
+        });
+        forEach(globals, (gv: GlobalValDef) -> trScanFnUses(gv.gvInit, directCounts, blocked));
+
+        let cands: Map String FunDef = mapNew();
+        forEach(fnNames, nm -> if (mapContains(loweredFns, nm) && !mapContains(blocked, nm)) {
+            forEach(mapGet(fns, nm), (fd: FunDef) -> match fd.fnFvs {
+                Cons(_, _) -> (),
+                Nil -> {
+                    let callCnt = mapGet(directCounts, nm) ?? 0;
+                    let fnTy = schemeBody(fd.fnScm);
+                    let sigOk = isTypeConcrete(fnTy) && !typeBlocksOpt(fnTy) && !varDeclsBlockOpt(fd.fnParams);
+                    let hasJr = sigOk && trTermHasRecJoin(fd.fnBody);
+                    let isSelfRec = hasJr && termCallsFn(fd.fnBody, nm);
+                    let isPubOrSynth = mapContains(pubFns, nm) || trIsSynthSpecialName(nm);
+                    let bodyNodes = if (hasJr && !isSelfRec && !isPubOrSynth) trCountNodes(fd.fnBody) else 0;
+                    let preEligible = rcTailRecInlineEligible(hasJr, isSelfRec, true, isPubOrSynth, callCnt, bodyNodes);
+                    let safeBody = preEligible && trBodyIsSafeToInline(fd.fnBody, externs, Nil);
+                    if (rcTailRecInlineEligible(hasJr, isSelfRec, safeBody, isPubOrSynth, callCnt, bodyNodes)) {
+                        mapInsert(cands, nm, fd)
+                    }
+                },
+            })
+        });
+
+        let waveChanged = cell false;
+        let leafCands: Map String FunDef = mapNew();
+        let hasLeaf = cell false;
+        forEach(fnNames, nm -> forEach(mapGet(cands, nm), (fd: FunDef) -> {
+            let callsOtherCand = any(fnNames, onm -> onm != nm && mapContains(cands, onm) && termCallsFn(fd.fnBody, onm));
+            if (!callsOtherCand) {
+                mapInsert(leafCands, nm, fd);
+                hasLeaf <- true
+            }
+        }));
+        if (!@hasLeaf) {
+            wave <- 3
+        } else {
+            forEach(fnNames, nm -> if (!mapContains(leafCands, nm)) {
+                forEach(mapGet(fns, nm), (fd: FunDef) -> {
+                    let fnChanged = cell false;
+                    let newBody = trInlineEligibleCallsInTerm(nm, false, fd.fnBody, leafCands, fnModOwner, nextBinderId, fnChanged);
+                    if (@fnChanged) {
+                        mapInsert(fns, nm, withFunBody(fd, newBody));
+                        waveChanged <- true;
+                        anyChanged <- true
+                    }
+                })
+            });
+            if (@waveChanged) wave <- @wave + 1 else wave <- 3
         }
-    )
-)
+    };
+    @anyChanged
+}

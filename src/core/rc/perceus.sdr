@@ -24,7 +24,7 @@ use std.str.{intToStr, strStartsWith, strEndsWith}
 use ast.{
     Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, schemeBody, sortUniqueStrings,
-    VarDecl, LitUnit, LitBool, LitStr, Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct, patBoundNames,
+    VarDecl, LitUnit, LitInt, LitBool, LitStr, Pattern, PatWild, PatVar, PatLit, PatTuple, PatCtor, PatStruct, patBoundNames,
     BinOp, OpAdd, OpDiv, OpRem, OpAnd, OpOr, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     eachChild, anyChild
 }
@@ -48,7 +48,7 @@ use core.rc.kernel.{
     rcClosureCaptureNeedsBorrowDep, rcScalarBinShouldPinForeignPtr, rcCallResultPropagatesBorrowDeps,
     rcBindingStillOwnedAfterUse, rcPinnedUseEffectiveLive, rcShouldDropAfter, rcDeadDropPlacement, rcJoinRecParamCanBorrow,
     rcJoinNonRecParamCanBorrow, rcBorrowedArrayGetAllowed,
-    rcLetCanBorrowAlias, rcBorrowedCellGetAllowed,
+    rcLetCanBorrowAlias, rcLetCanBorrowEphemeralAggregate, rcBorrowedCellGetAllowed,
     rcUnboxedWrapperIsConfined, rcLocalBindingStorageClass, rcCanTransferUnboxedMatch, rcCanLowerIdempotentDiscardLoop,
     BranchVarDisposition, BvdFactoredPostDrop, rcBranchDropPlan,
     RcStaticStorage, RssDynamicHeap, RssStaticStringLit, RssNullaryCtor, RssZeroCapClosure, RssStackClosure, RssImmortalGlobal, RssDynamicFieldProj,
@@ -106,10 +106,195 @@ data PerceusCtx {
     pcNoHeaderVars: Map String Bool,
     pcImmortalVars: Map String RcStaticStorage,
     pcDirectLocalCells: Map String Bool,
+    pcBorrowAggDepth: Cell Int,
+}
+
+def withBorrowAggOff(pc: PerceusCtx, f: () -> a): a = {
+    let saved = @pc.pcBorrowAggDepth;
+    if (saved == 0) f()
+    else {
+        pc.pcBorrowAggDepth <- 0;
+        let res = f();
+        pc.pcBorrowAggDepth <- saved;
+        res
+    }
+}
+
+def lookupPatRoot(patRoots: List (String, String), nm: String): Option String = match patRoots {
+    Nil -> None,
+    Cons((k, r), rest) -> if (k == nm) Some(r) else lookupPatRoot(rest, nm),
+}
+
+def collectEphemeralBorrowAggFieldOk(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    f: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String)
+): Bool = {
+    let fTy = schemeBody(f.tscm);
+    if (rcTypeMode(pc.pcCls, fTy) == RcNone) true
+    else if (isStaticallyImmortalExpr(pc, env, f)) true
+    else {
+        let addRoot = (vn: String) -> match lookupPatRoot(patRoots, vn) {
+            Some(pr) -> {
+                if (pr != "" && !ast.listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                true
+            },
+            None ->
+                if (!ast.listContainsStr(shadowed, vn) && mapContains(env, vn)) {
+                    let r = match rootBorrowedParent(env, vn) { Some(p) -> p, None -> vn };
+                    if (!ast.listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                    true
+                } else false,
+        };
+        match f.tnode {
+            TmVar(vn) -> addRoot(vn),
+            _ -> match matchPureFieldProjRoot(f) {
+                Some(vn) -> addRoot(vn),
+                None -> false,
+            },
+        }
+    }
+}
+
+def collectEphemeralBorrowAggRootsRec(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    tm: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String),
+    budget: Cell Int
+): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        if (isStaticallyImmortalExpr(pc, env, tm)) true
+        else match tm.tnode {
+            TmApplyDir(vd, _) if (vd.vname == "panic" || vd.vname == "$gs$contract_fail" || vd.vname == "sdr_panic_len" || vd.vname == "std.bytes.immBytesEmpty") -> true,
+            TmVar(vn) -> match lookupPatRoot(patRoots, vn) {
+                Some(pr) -> {
+                    if (pr != "" && !ast.listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                    true
+                },
+                None ->
+                    if (!ast.listContainsStr(shadowed, vn) && mapContains(env, vn)) {
+                        let r = match rootBorrowedParent(env, vn) { Some(p) -> p, None -> vn };
+                        if (!ast.listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                        true
+                    } else false,
+            },
+            TmIf(_, t, e) ->
+                collectEphemeralBorrowAggRootsRec(pc, env, t, shadowed, patRoots, outRootsRev, budget)
+                && collectEphemeralBorrowAggRootsRec(pc, env, e, shadowed, patRoots, outRootsRev, budget),
+            TmBlock(es) -> match lastTermOpt(es) {
+                Some(last) -> collectEphemeralBorrowAggRootsRec(pc, env, last, shadowed, patRoots, outRootsRev, budget),
+                None -> false,
+            },
+            TmLet(vd, v, b) ->
+                if (rcTypeMode(pc.pcCls, schemeBody(vd.vscm)) == RcNone) {
+                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), patRoots, outRootsRev, budget)
+                } else if (isStaticallyImmortalExpr(pc, env, v)) {
+                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, ""), patRoots), outRootsRev, budget)
+                } else {
+                    match matchPureFieldProjRoot(v) {
+                        Some(srcVn) -> match lookupPatRoot(patRoots, srcVn) {
+                            Some(pr) -> collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, pr), patRoots), outRootsRev, budget),
+                            None ->
+                                if (!ast.listContainsStr(shadowed, srcVn) && mapContains(env, srcVn)) {
+                                    let r = match rootBorrowedParent(env, srcVn) { Some(p) -> p, None -> srcVn };
+                                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, r), patRoots), outRootsRev, budget)
+                                } else false,
+                        },
+                        None -> false,
+                    }
+                },
+            TmMatch(scrut, arms) -> {
+                let scrutTy = schemeBody(scrut.tscm);
+                if (rcTypeMode(pc.pcCls, scrutTy) == RcNone) {
+                    all(arms, (a: CoreArm) -> {
+                        let pns = patBoundNames(a.caPat, Nil);
+                        collectEphemeralBorrowAggRootsRec(pc, env, a.caBody, listAppend(pns, shadowed), patRoots, outRootsRev, budget)
+                    })
+                } else match scrut.tnode {
+                    TmVar(svn) -> {
+                        let sRootOpt = match lookupPatRoot(patRoots, svn) {
+                            Some(pr) -> Some(pr),
+                            None -> if (!ast.listContainsStr(shadowed, svn) && mapContains(env, svn)) {
+                                Some(match rootBorrowedParent(env, svn) { Some(p) -> p, None -> svn })
+                            } else None,
+                        };
+                        match sRootOpt {
+                            Some(sr) -> all(arms, (a: CoreArm) -> {
+                                let pns = patBoundNames(a.caPat, Nil);
+                                let nextPr = cell patRoots;
+                                forEach(pns, pn -> nextPr <- Cons((pn, sr), @nextPr));
+                                collectEphemeralBorrowAggRootsRec(pc, env, a.caBody, listAppend(pns, shadowed), @nextPr, outRootsRev, budget)
+                            }),
+                            None -> false,
+                        }
+                    },
+                    _ -> false,
+                }
+            },
+            TmTuple(es) ->
+                all(es, e -> collectEphemeralBorrowAggFieldOk(pc, env, e, shadowed, patRoots, outRootsRev)),
+            TmMakeData(_, _, fs, _, _) -> {
+                let resTy = schemeBody(tm.tscm);
+                isUnboxedWrapperType(pc.pcCls, resTy)
+                && !isActiveRegionFamily(@pc.pcActiveRegions, resTy)
+                && (match lookupRcInlineCellAdtSpec(pc.pcCls, resTy) { None -> true, Some(_) -> false })
+                && all(fs, f -> collectEphemeralBorrowAggFieldOk(pc, env, f, shadowed, patRoots, outRootsRev))
+            },
+            _ -> false,
+        }
+    }
+
+def tryPlanEphemeralBorrowAgg(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    nm: String,
+    vTy: Type,
+    rhs: TaggedTerm,
+    bindMode: RcMode,
+    eligibleBase: Bool,
+    liveAfterVal: Map String Bool,
+    pinnedOuter: Map String Bool,
+    checkUsedOwned: () -> Bool
+): Option (List String) =
+    if (!eligibleBase) None
+    else {
+        let hasRc = bindMode != RcNone;
+        let isUnboxedAgg = isUnboxedWrapperType(pc.pcCls, vTy);
+        let rootsRev: Cell (List String) = cell Nil;
+        let pureOk =
+            if (hasRc && isUnboxedAgg) collectEphemeralBorrowAggRootsRec(pc, env, rhs, Nil, Nil, rootsRev, cell 64)
+            else false;
+        let roots = listRev(@rootsRev);
+        let rootsSafe = pureOk && all(roots, r -> r != nm && mapContains(env, r));
+        let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(env, r) {
+            Some(rv) -> !rv.vriOwned || mapContains(liveAfterVal, r) || mapContains(pinnedOuter, r),
+            None -> false,
+        });
+        let usedOwned = if (!hasBeneficialRoot) true else checkUsedOwned();
+        if (rcLetCanBorrowEphemeralAggregate(hasRc, isUnboxedAgg, pureOk, rootsSafe, hasBeneficialRoot, usedOwned))
+            Some(roots)
+        else None
+    }
+
+def buildKnownBorrowedJoinsMap(joins: Map String JoinRcInfo): Map String (List Bool) = {
+    let m: Map String (List Bool) = mapNew();
+    mapForEach(joins, (jn, jri: JoinRcInfo) ->
+        mapInsert(m, jn, listMap(jri.jriParamModes, bm -> bm == BmBorrowed))
+    );
+    m
 }
 
 def classifyStaticStorage(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm): RcStaticStorage = match tm.tnode {
     TmLit(LitStr(_)) -> RssStaticStringLit,
+    TmApplyDir(vd, Cons(a0, Nil)) if (vd.vname == "foreignPtrAlloc" && match a0.tnode { TmLit(LitInt(n)) -> n <= 0, _ -> false }) -> RssImmortalGlobal,
     TmMakeData(_, _, Nil, _, _) -> RssNullaryCtor,
     TmMakeData(_, _, Cons(onlyArg, Nil), _, _) if (isUnboxedWrapperType(pc.pcCls, schemeBody(tm.tscm))) ->
         classifyStaticStorage(pc, env, onlyArg),
@@ -2877,8 +3062,15 @@ def perceusTerm(
             }
         },
         TmTuple(es) -> {
-            let modes = listMap(es, e -> ownerSlotBorrowMode(pc, env, e));
-            let (preLets, preDrops, es2, postDrops) = evalCallArgs(pc, sp, es, modes, env, joins, liveAfter, pinnedOuter, false);
+            let borrowFields = @pc.pcBorrowAggDepth > 0 && !wantOwned;
+            let modes = listMap(es, e ->
+                if (borrowFields) {
+                    if (rcTypeMode(pc.pcCls, schemeBody(e.tscm)) == RcNone) BmNone else BmBorrowed
+                } else ownerSlotBorrowMode(pc, env, e)
+            );
+            let (preLets, preDrops, es2, postDrops) = withBorrowAggOff(pc, () ->
+                evalCallArgs(pc, sp, es, modes, env, joins, liveAfter, pinnedOuter, false)
+            );
             let built = TaggedTerm { tspan: sp, tscm: tm.tscm, tnode: TmTuple(es2) };
             wrapPreCall(sp, preLets, preDrops, mkDropAfterExpr(pc, sp, built, postDrops))
         },
@@ -2951,12 +3143,17 @@ def perceusTerm(
                     wrapPreCall(sp, preLets, preDrops, mkDropAfterExpr(pc, sp, built, postDrops))
                 },
                 None -> {
+                    let borrowFields = @pc.pcBorrowAggDepth > 0 && !wantOwned && !isRegMake && isUnboxedWrapperType(pc.pcCls, resTy);
                     let modes = listMap(fs, f -> {
                         let fTy = schemeBody(f.tscm);
                         if (isRegMake && isActiveRegionFamily(@pc.pcActiveRegions, fTy)) BmNone
-                        else ownerSlotBorrowMode(pc, env, f)
+                        else if (borrowFields) {
+                            if (rcTypeMode(pc.pcCls, fTy) == RcNone) BmNone else BmBorrowed
+                        } else ownerSlotBorrowMode(pc, env, f)
                     });
-                    let (preLets, preDrops, fs2, postDrops) = evalCallArgs(pc, sp, fs, modes, env, joins, liveAfter, pinnedOuter, false);
+                    let (preLets, preDrops, fs2, postDrops) = withBorrowAggOff(pc, () ->
+                        evalCallArgs(pc, sp, fs, modes, env, joins, liveAfter, pinnedOuter, false)
+                    );
                     let built = TaggedTerm { tspan: sp, tscm: tm.tscm, tnode: TmMakeData(adtName, tag, fs2, ftys, targs) };
                     wrapPreCall(sp, preLets, preDrops, mkDropAfterExpr(pc, sp, built, postDrops))
                 },
@@ -3313,7 +3510,7 @@ def perceusTerm(
             setUnionInto(branchLive, eFvs);
             setUnionInto(branchLive, liveAfter);
             keepForeignPtrOwnersInSet(pc, env, branchLive, pinnedOuter);
-            let c2 = perceusTerm(pc, c, false, env, joins, branchLive, pinnedOuter);
+            let c2 = withBorrowAggOff(pc, () -> perceusTerm(pc, c, false, env, joins, branchLive, pinnedOuter));
             let midDrops = dropDeadOwnedInEnv(sp, env, branchLive, pinnedOuter);
 
             let tMayJump = termJumpsToActiveJoin(t, joins);
@@ -4286,6 +4483,17 @@ def perceusLetSingle(
                     } else None,
                     _ -> None,
                 };
+            let borrowEphemeralAggOpt: Option (List String) =
+                match (borrowCellLetOpt, borrowImmArrLetOpt, borrowAliasRootOpt) {
+                    (None, None, None) ->
+                        tryPlanEphemeralBorrowAgg(
+                            pc, env, nm, vTy, val, bindMode,
+                            !isInlineAdtHost && !isImmBind,
+                            liveAfterVal, pinnedOuter,
+                            () -> scanNonRecJoinParamUsedOwned(pc, nm, effBody, buildKnownBorrowedJoinsMap(joins))
+                        ),
+                    _ -> None,
+                };
             let valStackFvs = collectStackClsFvsFromTerm(pc, env, val);
             forEach(valStackFvs, fv -> {
                 mapInsert(liveAfterVal, fv, true);
@@ -4317,6 +4525,12 @@ def perceusLetSingle(
                 mapInsert(valPin, arrNm, true);
                 mapInsert(valPin, arrOwner, true)
             });
+            forEach(borrowEphemeralAggOpt, roots ->
+                forEach(roots, r -> {
+                    mapInsert(liveAfterVal, r, true);
+                    mapInsert(valPin, r, true)
+                })
+            );
             let val2 = match borrowCellLetOpt {
                 Some((cvd, _, _, origArg0)) -> TaggedTerm {
                     tspan: val.tspan,
@@ -4329,10 +4543,18 @@ def perceusLetSingle(
                         tscm: val.tscm,
                         tnode: TmApplyDir(VarDecl { vname: "$rc_borrow_imm_array_get", vscm: avd.vscm }, [arrTm, idxTm]),
                     },
-                    None -> {
-                        let valWantOwned = bindMode != RcNone
-                            && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                        perceusTerm(pc, val, valWantOwned, env, joins, liveAfterVal, valPin)
+                    None -> match borrowEphemeralAggOpt {
+                        Some(_) -> {
+                            pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth + 1;
+                            let res = perceusTerm(pc, val, false, env, joins, liveAfterVal, valPin);
+                            pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth - 1;
+                            res
+                        },
+                        None -> {
+                            let valWantOwned = bindMode != RcNone
+                                && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
+                            withBorrowAggOff(pc, () -> perceusTerm(pc, val, valWantOwned, env, joins, liveAfterVal, valPin))
+                        },
                     },
                 },
             };
@@ -4365,8 +4587,13 @@ def perceusLetSingle(
             let isOwnedBind = bindMode != RcNone
                 && (match borrowCellLetOpt { Some(_) -> false, None -> true })
                 && (match borrowImmArrLetOpt { Some(_) -> false, None -> true })
-                && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-            let inheritedStackFvs = collectStackClsFvsFromTerm(pc, env, val);
+                && (match borrowAliasRootOpt { Some(_) -> false, None -> true })
+                && (match borrowEphemeralAggOpt { Some(_) -> false, None -> true });
+            let inheritedStackFvs0 = collectStackClsFvsFromTerm(pc, env, val);
+            let inheritedStackFvs = match borrowEphemeralAggOpt {
+                Some(roots) -> listAppend(roots, inheritedStackFvs0),
+                None -> inheritedStackFvs0,
+            };
             let prevImm = mapGet(pc.pcImmortalVars, nm);
             if (isImmBind) mapInsert(pc.pcImmortalVars, nm, classifyStaticStorage(pc, env, val))
             else { let _ = mapRemove(pc.pcImmortalVars, nm); () };
@@ -4634,6 +4861,34 @@ def perceusLetChain(
                         } else None,
                         _ -> None,
                     };
+                let borrowEphemeralAggOpt: Option (List String) =
+                    match (borrowCellLetOpt, borrowImmArrLetOpt, borrowAliasRootOpt) {
+                        (None, None, None) ->
+                            tryPlanEphemeralBorrowAgg(
+                                pc, env, nm, vTy, v, bindMode,
+                                !isImmBind,
+                                liveAfterVal, pinnedOuter,
+                                () -> {
+                                    // Cap chain suffix scan at 64 bindings so long flat `let` chains remain strictly O(N).
+                                    if (k - (i + 1) > 64) true
+                                    else {
+                                        let kbJoins = buildKnownBorrowedJoinsMap(joins);
+                                        let uo = cell false;
+                                        let j = cell (i + 1);
+                                        let shadowed = cell false;
+                                        while (@j < k && !@uo && !@shadowed) {
+                                            let (jVd, jVal) = arrayGet(itemsArr, @j);
+                                            if (scanNonRecJoinParamUsedOwned(pc, nm, jVal, kbJoins)) uo <- true
+                                            else if (jVd.vname == nm) shadowed <- true;
+                                            j <- @j + 1
+                                        };
+                                        if (!@uo && !@shadowed && scanNonRecJoinParamUsedOwned(pc, nm, finalTail, kbJoins)) uo <- true;
+                                        @uo
+                                    }
+                                }
+                            ),
+                        _ -> None,
+                    };
                 let valStackFvs = collectStackClsFvsFromTerm(pc, env, v);
                 forEach(valStackFvs, fv -> {
                     mapInsert(liveAfterVal, fv, true);
@@ -4665,6 +4920,12 @@ def perceusLetChain(
                     mapInsert(valPin, arrNm, true);
                     mapInsert(valPin, arrOwner, true)
                 });
+                forEach(borrowEphemeralAggOpt, roots ->
+                    forEach(roots, r -> {
+                        mapInsert(liveAfterVal, r, true);
+                        mapInsert(valPin, r, true)
+                    })
+                );
                 let val2 = match borrowCellLetOpt {
                     Some((cvd, _, _, origArg0)) -> TaggedTerm {
                         tspan: v.tspan,
@@ -4677,10 +4938,18 @@ def perceusLetChain(
                             tscm: v.tscm,
                             tnode: TmApplyDir(VarDecl { vname: "$rc_borrow_imm_array_get", vscm: avd.vscm }, [arrTm, idxTm]),
                         },
-                        None -> {
-                            let valWantOwned = bindMode != RcNone
-                                && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                            perceusTerm(pc, v, valWantOwned, env, joins, liveAfterVal, valPin)
+                        None -> match borrowEphemeralAggOpt {
+                            Some(_) -> {
+                                pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth + 1;
+                                let res = perceusTerm(pc, v, false, env, joins, liveAfterVal, valPin);
+                                pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth - 1;
+                                res
+                            },
+                            None -> {
+                                let valWantOwned = bindMode != RcNone
+                                    && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
+                                withBorrowAggOff(pc, () -> perceusTerm(pc, v, valWantOwned, env, joins, liveAfterVal, valPin))
+                            },
                         },
                     },
                 };
@@ -4703,8 +4972,13 @@ def perceusLetChain(
                 let isOwnedBind = bindMode != RcNone
                     && (match borrowCellLetOpt { Some(_) -> false, None -> true })
                     && (match borrowImmArrLetOpt { Some(_) -> false, None -> true })
-                    && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                let inheritedStackFvs = collectStackClsFvsFromTerm(pc, env, v);
+                    && (match borrowAliasRootOpt { Some(_) -> false, None -> true })
+                    && (match borrowEphemeralAggOpt { Some(_) -> false, None -> true });
+                let inheritedStackFvs0 = collectStackClsFvsFromTerm(pc, env, v);
+                let inheritedStackFvs = match borrowEphemeralAggOpt {
+                    Some(roots) -> listAppend(roots, inheritedStackFvs0),
+                    None -> inheritedStackFvs0,
+                };
                 if (isImmBind) mapInsert(pc.pcImmortalVars, nm, classifyStaticStorage(pc, env, v));
                 mapInsert(env, nm, VarRcInfo {
                     vriName: nm,
@@ -4760,7 +5034,7 @@ def perceusBlockEmit(
         if (fMode != RcNone) {
             let dnm = freshRcTmp(pc, "$rc_disc$");
             let dvd = VarDecl { vname: dnm, vscm: first.tscm };
-            let first2 = perceusTerm(pc, first, true, env, joins, restLive, pinnedOuter);
+            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, true, env, joins, restLive, pinnedOuter));
             let midDrops = dropDeadOwnedInEnv(first.tspan, env, restLive, pinnedOuter);
             let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, suffixLiveArr, wantOwned, env, joins, liveAfter, pinnedOuter);
             let dropFirst = mkDropTerm(first.tspan, dnm, fTy, fMode);
@@ -4770,7 +5044,7 @@ def perceusBlockEmit(
                 tnode: TmLet(dvd, first2, mkSeqBlock(sp, Cons(dropFirst, midDrops), rest2)),
             }
         } else {
-            let first2 = perceusTerm(pc, first, false, env, joins, restLive, pinnedOuter);
+            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, false, env, joins, restLive, pinnedOuter));
             let midDrops = dropDeadOwnedInEnv(first.tspan, env, restLive, pinnedOuter);
             let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, suffixLiveArr, wantOwned, env, joins, liveAfter, pinnedOuter);
             let stmts = Cons(first2, midDrops);
@@ -5131,7 +5405,7 @@ def perceusMatchVarWithFvs(
                 let gPin = mapClone(pinnedOuter);
                 mapForEach(armEnv, (k, _) -> mapInsert(gPin, k, true));
                 let gEnv = borrowOnlyEnv(armEnv);
-                Some(perceusTerm(pc, g, false, gEnv, joins, gPin, gPin))
+                Some(withBorrowAggOff(pc, () -> perceusTerm(pc, g, false, gEnv, joins, gPin, gPin)))
             },
         };
 
@@ -5550,6 +5824,7 @@ pub def perceusTransformFn(
         pcNoHeaderVars: mapNew(),
         pcImmortalVars: mapNew(),
         pcDirectLocalCells: mapGet(btable.rbtFnDirectLocalCells, fd.fnName) ?? mapNew(),
+        pcBorrowAggDepth: cell 0,
     };
     let env: Map String VarRcInfo = mapWithCapacity(32);
     let pModes = mapGet(btable.rbtFnParamModes, fd.fnName) ?? Nil;
@@ -5667,6 +5942,7 @@ pub def perceusTransformGlobal(
         pcNoHeaderVars: mapNew(),
         pcImmortalVars: mapNew(),
         pcDirectLocalCells: mapNew(),
+        pcBorrowAggDepth: cell 0,
     };
     let wantOwn = rcTypeMode(ctx, g.gvTy) != RcNone;
     let init2 = perceusTerm(pc, g.gvInit, wantOwn, mapNew(), mapNew(), mapNew(), mapNew());

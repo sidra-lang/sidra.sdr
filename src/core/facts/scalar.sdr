@@ -6,7 +6,7 @@ use std.map.{Map, mapGet}
 use ast.{
     Type, TyCon, schemeBody,
     Lit, LitInt, LitInt32, LitPendingInt, LitBool,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShr, OpUshr,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
     UnNot, UnNeg,
     PatWild, PatVar, PatCtor
@@ -31,7 +31,7 @@ use core.facts.env.{
     refConstFact, refRangeFact, refFactIsNonNeg, refFactIsConst,
     refFactContains, refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
     refCheckedAdd, refCheckedSub,
-    isCellGet, isLenBuiltin, isBytesLenBuiltin, isVecLenBuiltin, matchStdVecFieldRead, matchStdBytesLenRead, extractIntLit,
+    isCellGet, isLenBuiltin, isBytesLenBuiltin, isVecLenBuiltin, matchStdVecFieldRead, matchStdBytesLenRead, matchStdImmBytesLenRead, extractIntLit,
     idIsNonNeg, getVarFact, getCellFact, setIdFact, setCellScalar, ensureLenIdForVar,
     factGetEligibleSummary
 }
@@ -111,9 +111,57 @@ def evalShrFact(w: RefWidth, lf: RefFact, cntRaw: Int64): RefFact = {
     }
 }
 
+/// Computes exact non-overflowing signed left-shift bounds `[lo, hi]` for `x in [mn, mx]`
+/// shifted by `cntRaw` (masked to width `w`), returning `None` whenever the shift could
+/// overflow or wrap signed bounds. Single source of truth for `evalShlFact`.
+pub verified def refShlInterval(
+    w: RefWidth,
+    mn: Int64,
+    mx: Int64,
+    cntRaw: Int64
+): Option (Int64, Int64)
+    requires refMinBound(w) <= mn && mn <= mx && mx <= refMaxBound(w)
+    ensures res -> {
+        let mask: Int64 = match w { RefW64 -> 63, RefW32 -> 31 };
+        let maxCnt: Int64 = match w { RefW64 -> 62, RefW32 -> 30 };
+        let cnt = cntRaw & mask;
+        match res {
+            Some((lo, hi)) ->
+                refMinBound(w) <= lo && lo <= hi && hi <= refMaxBound(w)
+                && (cnt == 0 ==> (lo == mn && hi == mx))
+                && (cnt > 0 ==> (
+                    cnt <= maxCnt && mn >= 0 && mx <= (refMaxBound(w) >> cnt)
+                    && lo == (mn << cnt) && hi == (mx << cnt)
+                    && lo >= 0 && lo >= mn && hi >= mx
+                )),
+            None ->
+                cnt != 0 && (cnt > maxCnt || mn < 0 || mx > (refMaxBound(w) >> cnt)),
+        }
+    }
+= {
+    let mask: Int64 = match w { RefW64 -> 63, RefW32 -> 31 };
+    let maxCnt: Int64 = match w { RefW64 -> 62, RefW32 -> 30 };
+    let cnt = cntRaw & mask;
+    if (cnt == 0) Some((mn, mx))
+    else if (cnt <= maxCnt && mn >= 0 && mx <= (refMaxBound(w) >> cnt))
+        Some((mn << cnt, mx << cnt))
+    else None
+}
+
+def evalShlFact(w: RefWidth, lf: RefFact, cntRaw: Int64): RefFact =
+    match (lf.rfMin, lf.rfMax) {
+        (Some(mn), Some(mx)) if (refMinBound(w) <= mn && mn <= mx && mx <= refMaxBound(w)) ->
+            match refShlInterval(w, mn, mx, cntRaw) {
+                Some((lo, hi)) -> refRangeFact(w, lo, hi),
+                None -> emptyRefFact(w),
+            },
+        _ -> emptyRefFact(w),
+    }
+
 def evalBitBinOp(w: RefWidth, op: BinOp, lf: RefFact, rf: RefFact): RefFact = match op {
     OpBitAnd -> evalBitAndFacts(w, lf, rf),
     OpBitOr -> evalBitOrFacts(w, lf, rf),
+    OpShl -> match refFactIsConst(rf) { Some(cnt) -> evalShlFact(w, lf, cnt), None -> emptyRefFact(w) },
     OpUshr -> match refFactIsConst(rf) { Some(cnt) -> evalUshrFact(w, lf, cnt), None -> emptyRefFact(w) },
     OpShr -> match refFactIsConst(rf) { Some(cnt) -> evalShrFact(w, lf, cnt), None -> emptyRefFact(w) },
     _ -> emptyRefFact(w),
@@ -172,6 +220,7 @@ pub def evalFactRec(
                     match op {
                         OpBitAnd -> evalBitBinOp(w, op, lf, rf),
                         OpBitOr -> evalBitBinOp(w, op, lf, rf),
+                        OpShl -> evalBitBinOp(w, op, lf, rf),
                         OpUshr -> evalBitBinOp(w, op, lf, rf),
                         OpShr -> evalBitBinOp(w, op, lf, rf),
                         OpAdd -> {
@@ -315,6 +364,8 @@ pub def evalFactRec(
                         evalShiftOrBitBuiltin(st, env, cells, dirty, OpBitAnd, args, depth)
                     } else if (!isShad && (nm == "bitOr" || nm == "bitOr64") && refWidthEqual(w, RefW64)) {
                         evalShiftOrBitBuiltin(st, env, cells, dirty, OpBitOr, args, depth)
+                    } else if (!isShad && (nm == "bitShl" || nm == "bitShl64") && refWidthEqual(w, RefW64)) {
+                        evalShiftOrBitBuiltin(st, env, cells, dirty, OpShl, args, depth)
                     } else if (!isShad && (nm == "bitUshr" || nm == "bitUshr64") && refWidthEqual(w, RefW64)) {
                         evalShiftOrBitBuiltin(st, env, cells, dirty, OpUshr, args, depth)
                     } else if (!isShad && (nm == "bitShr" || nm == "bitShr64") && refWidthEqual(w, RefW64)) {
@@ -360,11 +411,23 @@ pub def evalFactRec(
                         evalFactRec(st, env, cells, dirty, e, w, depth + 1)
                     ),
                 TmMatch(_, Cons(_, Nil)) if (refWidthEqual(w, RefW64)) ->
-                    match matchStdBytesLenRead(tm, st.ffFns, st.ffExterns) {
-                        Some(_) -> nonNegI64Fact(),
-                        None -> match matchStdVecFieldRead(tm, st.ffFns, st.ffExterns) {
-                            Some((_, 1)) -> nonNegI64Fact(),
-                            _ -> emptyRefFact(w),
+                    match matchStdImmBytesLenRead(tm, st.ffFns) {
+                        Some(bName) -> match bceStrMapGet(env.feVarIds, bName) {
+                            Some(bId) -> match factMapGet(env.feLenOf, bId) {
+                                Some(lenId) -> match factMapGet(env.feFacts, lenId) {
+                                    Some(lf) if (refWidthEqual(lf.rfWidth, RefW64)) -> refMeetFact(lf, refRangeFact(RefW64, 0, 4611686018427387903)),
+                                    _ -> refRangeFact(RefW64, 0, 4611686018427387903),
+                                },
+                                None -> refRangeFact(RefW64, 0, 4611686018427387903),
+                            },
+                            None -> refRangeFact(RefW64, 0, 4611686018427387903),
+                        },
+                        None -> match matchStdBytesLenRead(tm, st.ffFns, st.ffExterns) {
+                            Some(_) -> nonNegI64Fact(),
+                            None -> match matchStdVecFieldRead(tm, st.ffFns, st.ffExterns) {
+                                Some((_, 1)) -> nonNegI64Fact(),
+                                _ -> emptyRefFact(w),
+                            },
                         },
                     },
                 _ -> emptyRefFact(w),
