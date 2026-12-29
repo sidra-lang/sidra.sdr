@@ -8,7 +8,7 @@ use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
     Type, TyVoid, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
     ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
-    LitUnit,
+    LitUnit, LitStr, LitInt,
     OpAnd, OpOr,
     VarDecl, eachChild, anyChild, mapChildren
 }
@@ -36,7 +36,10 @@ use core.rc.kernel.{
     rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
 use core.rc.classify.{RcClassifyCtx, rcTypeMode, typeContainsForeignPtr, adtTypeContainsPtr, isUnboxedWrapperType}
-use core.rc.borrow.{RcBorrowTable, collectPatBinderTypes, scanNonRecJoinParamUsedOwnedCtx}
+use core.rc.borrow.{
+    RcBorrowTable, collectPatBinderTypes, lookupCalleeParamModes,
+    collectLetBindersUsedOwnedCtx, collectEphemeralBorrowAggRootsShared
+}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -872,79 +875,31 @@ def trWithOriginEnv(
     res
 }
 
-// Checks whether `tm` is a pure unboxed aggregate expression constructed solely from
-// immortal values or live non-owned outer roots (`VoImmortal`/`VoInvariantOuter`, excluding
-// `forbiddenSelf`), mirroring `core.rc.perceus.collectEphemeralBorrowAggRootsRec`.
-def trPureBorrowAggOk(
+// Statically-immortal expression check mirroring `core.rc.perceus.classifyStaticStorage`
+// / `isStaticallyImmortalExpr` for the shared `collectEphemeralBorrowAggRootsShared` SSOT.
+def trIsStaticallyImmortalExpr(
     clsCtx: RcClassifyCtx,
     originEnv: Map String ValueOrigin,
-    tm: TaggedTerm,
-    shadowed: List String,
-    foundOuterRoot: Cell Bool,
-    budget: Cell Int
-): Bool =
-    if (@budget <= 0) false
-    else {
-        budget <- @budget - 1;
-        let ty = schemeBody(tm.tscm);
-        if (rcTypeMode(clsCtx, ty) == RcNone) true
-        else match tm.tnode {
-            TmLit(_) -> true,
-            TmGlobalVar(_) -> true,
-            TmVar(vn) ->
-                if (listContainsStr(shadowed, vn)) false
-                else match mapGet(originEnv, vn) {
-                    Some(VoImmortal) -> true,
-                    Some(VoInvariantOuter) -> { foundOuterRoot <- true; true },
-                    _ -> false,
-                },
-            TmTuple(es) ->
-                all(es, e -> trPureBorrowAggOk(clsCtx, originEnv, e, shadowed, foundOuterRoot, budget)),
-            TmMakeData(_, _, Nil, _, _) -> true,
-            TmMakeData(_, _, fs, _, _) ->
-                isUnboxedWrapperType(clsCtx, ty)
-                && all(fs, f -> trPureBorrowAggOk(clsCtx, originEnv, f, shadowed, foundOuterRoot, budget)),
-            TmIf(_, th, el) ->
-                trPureBorrowAggOk(clsCtx, originEnv, th, shadowed, foundOuterRoot, budget)
-                && trPureBorrowAggOk(clsCtx, originEnv, el, shadowed, foundOuterRoot, budget),
-            TmBlock(es) -> match listRev(es) {
-                Cons(last, _) -> trPureBorrowAggOk(clsCtx, originEnv, last, shadowed, foundOuterRoot, budget),
-                Nil -> false,
-            },
-            TmLet(lvd, lv, lb) ->
-                if (rcTypeMode(clsCtx, schemeBody(lvd.vscm)) == RcNone)
-                    trPureBorrowAggOk(clsCtx, originEnv, lb, Cons(lvd.vname, shadowed), foundOuterRoot, budget)
-                else if (trPureBorrowAggOk(clsCtx, originEnv, lv, shadowed, foundOuterRoot, budget))
-                    trWithOriginEnv(originEnv, [(lvd.vname, VoInvariantOuter)], () ->
-                        if (trPureBorrowAggOk(clsCtx, originEnv, lb, shadowed, foundOuterRoot, budget)) VoInvariantOuter
-                        else VoOwnedLocal
-                    ) == VoInvariantOuter
-                else false,
-            TmMatch(s, arms) ->
-                if (rcTypeMode(clsCtx, schemeBody(s.tscm)) == RcNone)
-                    all(arms, (a: CoreArm) ->
-                        trPureBorrowAggOk(clsCtx, originEnv, a.caBody, patBoundNames(a.caPat, shadowed), foundOuterRoot, budget)
-                    )
-                else if (trPureBorrowAggOk(clsCtx, originEnv, s, shadowed, foundOuterRoot, budget))
-                    all(arms, (a: CoreArm) -> {
-                        let bRev: Cell (List (String, Type)) = cell Nil;
-                        collectPatBinderTypes(clsCtx.rccProg.coreAdtReg, a.caPat, schemeBody(s.tscm), bRev);
-                        let entries = listMap(@bRev, ((nm, pty)) ->
-                            (nm, rcOriginProject(VoInvariantOuter, rcTypeMode(clsCtx, pty)))
-                        );
-                        trWithOriginEnv(originEnv, entries, () ->
-                            if (trPureBorrowAggOk(clsCtx, originEnv, a.caBody, shadowed, foundOuterRoot, budget)) VoInvariantOuter
-                            else VoOwnedLocal
-                        ) == VoInvariantOuter
-                    })
-                else false,
-            _ -> false,
-        }
-    }
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmLit(LitStr(_)) -> true,
+    TmApplyDir(vd, Cons(a0, Nil)) if (vd.vname == "foreignPtrAlloc" && match a0.tnode { TmLit(LitInt(n)) -> n <= 0, _ -> false }) -> true,
+    TmMakeData(_, _, Nil, _, _) -> true,
+    TmMakeData(_, _, Cons(onlyArg, Nil), _, _) if (isUnboxedWrapperType(clsCtx, schemeBody(tm.tscm))) ->
+        trIsStaticallyImmortalExpr(clsCtx, originEnv, onlyArg),
+    TmGlobalVar(_) -> true,
+    TmVar(vn) -> match mapGet(originEnv, vn) {
+        Some(VoImmortal) -> true,
+        _ -> false,
+    },
+    TmBlock(Cons(only, Nil)) -> trIsStaticallyImmortalExpr(clsCtx, originEnv, only),
+    _ -> false,
+}
 
 def trBackedgeLocalFpBlock(
     clsCtx: RcClassifyCtx,
-    lookupFnModes: (String, Int) -> List BorrowMode,
+    letUsedOwned: Map Int Bool,
+    nextLetIdx: Cell Int,
     fnName: String,
     paramCount: Int,
     es: List TaggedTerm,
@@ -957,19 +912,19 @@ def trBackedgeLocalFpBlock(
     Nil -> VoImmortal,
     Cons(last, Nil) ->
         trBackedgeLocalFpRec(
-            clsCtx, lookupFnModes, fnName, paramCount, last, onBackedge, inBorrowedAgg,
+            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, last, onBackedge, inBorrowedAgg,
             originEnv, joinOrigins, hasBackedgeFpOwner
         ),
     Cons(st, rest) -> {
         let stOrig = trBackedgeLocalFpRec(
-            clsCtx, lookupFnModes, fnName, paramCount, st, false, false,
+            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, st, false, false,
             originEnv, joinOrigins, hasBackedgeFpOwner
         );
         if (onBackedge && rcTailRecBindingIsDeadOwner(stOrig, false, typeContainsForeignPtr(clsCtx, schemeBody(st.tscm)))) {
             hasBackedgeFpOwner <- true
         };
         trBackedgeLocalFpBlock(
-            clsCtx, lookupFnModes, fnName, paramCount, rest, onBackedge, inBorrowedAgg,
+            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, rest, onBackedge, inBorrowedAgg,
             originEnv, joinOrigins, hasBackedgeFpOwner
         )
     },
@@ -977,7 +932,8 @@ def trBackedgeLocalFpBlock(
 
 def trBackedgeLocalFpRec(
     clsCtx: RcClassifyCtx,
-    lookupFnModes: (String, Int) -> List BorrowMode,
+    letUsedOwned: Map Int Bool,
+    nextLetIdx: Cell Int,
     fnName: String,
     paramCount: Int,
     tm: TaggedTerm,
@@ -992,7 +948,7 @@ def trBackedgeLocalFpRec(
     let clamp = (o: ValueOrigin) -> rcOriginProject(o, rcMode);
     let rec = (c: TaggedTerm, beFlag: Bool, borAgg: Bool) ->
         trBackedgeLocalFpRec(
-            clsCtx, lookupFnModes, fnName, paramCount, c, beFlag, borAgg,
+            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, c, beFlag, borAgg,
             originEnv, joinOrigins, hasBackedgeFpOwner
         );
     let noteDead = (o: ValueOrigin, isBorEph: Bool, eTy: Type) ->
@@ -1069,22 +1025,39 @@ def trBackedgeLocalFpRec(
                 clamp(VoOwnedLocal)
             },
         TmLet(vd, v, b) -> {
+            let myLetIdx = @nextLetIdx;
+            nextLetIdx <- myLetIdx + 1;
             let bindTy = schemeBody(vd.vscm);
             let bindRc = rcTypeMode(clsCtx, bindTy);
             let hasRc = bindRc != RcNone;
             let isUnboxedAgg = isUnboxedWrapperType(clsCtx, bindTy);
-            let foundOuterRoot = cell false;
+            let rootsRev: Cell (List String) = cell Nil;
             let pureOk =
-                if (hasRc && isUnboxedAgg) trPureBorrowAggOk(clsCtx, originEnv, v, [vd.vname], foundOuterRoot, cell 64)
+                if (hasRc && isUnboxedAgg)
+                    collectEphemeralBorrowAggRootsShared(
+                        clsCtx,
+                        _ -> false,
+                        t -> trIsStaticallyImmortalExpr(clsCtx, originEnv, t),
+                        vn -> match mapGet(originEnv, vn) {
+                            Some(VoInvariantOuter) -> Some(vn),
+                            Some(VoImmortal) -> Some(""),
+                            _ -> None,
+                        },
+                        v,
+                        rootsRev
+                    )
                 else false;
-            let usedOwned =
-                if (hasRc && isUnboxedAgg && pureOk && @foundOuterRoot)
-                    scanNonRecJoinParamUsedOwnedCtx(clsCtx, fnName, lookupFnModes, vd.vname, b, mapNew())
-                else true;
+            let roots = listRev(@rootsRev);
+            let rootsSafe = pureOk && all(roots, r -> r != vd.vname && mapContains(originEnv, r));
+            let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(originEnv, r) {
+                Some(VoInvariantOuter) -> true,
+                _ -> false,
+            });
+            let usedOwned = mapGet(letUsedOwned, myLetIdx) ?? true;
             let canBorrowAgg = rcLetCanBorrowEphemeralAggregate(
-                hasRc, isUnboxedAgg, pureOk, pureOk, @foundOuterRoot, usedOwned
+                hasRc, isUnboxedAgg, pureOk, rootsSafe, hasBeneficialRoot, usedOwned
             );
-            let isImmortalAgg = hasRc && isUnboxedAgg && pureOk && !@foundOuterRoot;
+            let isImmortalAgg = hasRc && isUnboxedAgg && pureOk && (match roots { Nil -> true, _ -> false });
             let borrowedEphemeral = canBorrowAgg || isImmortalAgg;
             let vOrig = rec(v, false, false);
             let bindOrig = rcOriginProject(vOrig, bindRc);
@@ -1101,7 +1074,7 @@ def trBackedgeLocalFpRec(
         },
         TmBlock(es) ->
             clamp(trBackedgeLocalFpBlock(
-                clsCtx, lookupFnModes, fnName, paramCount, es, onBackedge, inBorrowedAgg,
+                clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, es, onBackedge, inBorrowedAgg,
                 originEnv, joinOrigins, hasBackedgeFpOwner
             )),
         TmJoin(js, eb) -> {
@@ -1245,9 +1218,10 @@ def trHasBackedgeLocalFpOwner(
         let pRc = rcTypeMode(clsCtx, schemeBody(p.vscm));
         mapInsert(originEnv, p.vname, if (pRc == RcNone) VoImmortal else VoInvariantOuter)
     });
+    let letUsedOwned = collectLetBindersUsedOwnedCtx(clsCtx, fnName, lookupFnModes, coreValBody);
     let hasBackedgeFpOwner = cell false;
     let _ = trBackedgeLocalFpRec(
-        clsCtx, lookupFnModes, fnName, listLen(params), coreValBody, true, false,
+        clsCtx, letUsedOwned, cell 0, fnName, listLen(params), coreValBody, true, false,
         originEnv, mapNew(), hasBackedgeFpOwner
     );
     @hasBackedgeFpOwner
@@ -1306,10 +1280,7 @@ pub def lowerDeferredDropTailRecInCoreRc(
     };
     let lookupFn = (fnm: String) -> mapGet(prog.coreFns, fnm);
     let lookupFnModes = (callee: String, arity: Int) ->
-        match mapGet(borrows.rbtFnParamModes, callee) {
-            Some(ms) -> ms,
-            None -> for (i = 0, acc = Nil) { if (i >= arity) acc else continue(i + 1, Cons(BmOwned, acc)) },
-        };
+        lookupCalleeParamModes(clsCtx, borrows, callee, arity);
     let loweredRev: Cell (List (String, FunDef)) = cell Nil;
     forEach(prog.coreFnNames, nm ->
         forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->

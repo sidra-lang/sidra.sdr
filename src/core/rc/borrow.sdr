@@ -13,7 +13,7 @@
 
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
-use std.list.{listLen, listRev, listMap}
+use std.list.{listLen, listRev, listMap, listAppend}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapEntries, mapLen, mapForEach, mapClone}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.str.{strStartsWith}
@@ -46,7 +46,7 @@ use core.rc.kernel.{
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
-    isUnboxedWrapperType, isLocalDataStackAllocable,
+    isUnboxedWrapperType, isLocalDataStackAllocable, lookupRcInlineCellAdtSpec,
     isRegionCalleeParam, isContainerBorrowParamIdx, initialRegionListForFn, scopedRegionInFn
 }
 use core.rc.reuse.{isReuseEligibleMatchForParam, rcFreeTokIntrinsicName}
@@ -1195,6 +1195,265 @@ pub def scanNonRecJoinParamUsedOwnedCtx(
     rec(body, true);
     @usedOwned
 }
+
+// Single-pass O(N) lexical collector recording, for every `TmLet` node in pre-order
+// traversal (`0, 1, 2, ...`), whether its binder is consumed in an Owned position in its
+// continuation (`core.rc.tailrec` SSOT, matching `scanNonRecJoinParamUsedOwnedCtx` without
+// quadratic suffix rescans on long `let` chains).
+pub def collectLetBindersUsedOwnedCtx(
+    ctx: RcClassifyCtx,
+    fnName: String,
+    lookupFnModes: (String, Int) -> List BorrowMode,
+    rootTerm: TaggedTerm
+): Map Int Bool = {
+    let out: Map Int Bool = mapNew();
+    let ownedCells: Map String (Cell Bool) = mapNew();
+    let nextLetIdx = cell 0;
+    let markVarOwned = (v: String) ->
+        forEach(mapGet(ownedCells, v), c -> c <- true);
+    let checkVarOwned = (t: TaggedTerm) -> match t.tnode {
+        TmVar(v) -> markVarOwned(v),
+        _ -> (),
+    };
+    let withShadowed = (names: List String, k: () -> Void) -> {
+        let saved: Cell (List (String, Option (Cell Bool))) = cell Nil;
+        forEach(names, nm -> {
+            saved <- Cons((nm, mapGet(ownedCells, nm)), @saved);
+            let _ = mapRemove(ownedCells, nm);
+            ()
+        });
+        k();
+        forEach(@saved, ((nm, prevOpt)) -> match prevOpt {
+            Some(prev) -> mapInsert(ownedCells, nm, prev),
+            None -> { let _ = mapRemove(ownedCells, nm); () },
+        })
+    };
+    let rec = (tm: TaggedTerm, inTail: Bool) -> match tm.tnode {
+        TmVar(v) if (inTail) -> markVarOwned(v),
+        TmTuple(es) -> forEach(es, e -> { checkVarOwned(e); rec(e, false) }),
+        TmMakeData(_, _, fs, _, _) -> forEach(fs, f -> { checkVarOwned(f); rec(f, false) }),
+        TmRcReuse(_, _, _, fs, _, _, _) -> forEach(fs, f -> { checkVarOwned(f); rec(f, false) }),
+        TmMakeCls(vd, cls, cont) -> {
+            let isStack = cls.clsLocalAlloc || isConfinedLocalBinding(ctx, fnName, vd.vname);
+            if (!isStack) forEach(cls.clsFvs, fv -> markVarOwned(fv));
+            withShadowed([vd.vname], () -> rec(cont, inTail))
+        },
+        TmApplyCls(c, args) -> {
+            rec(c, false);
+            forEach(args, a -> { checkVarOwned(a); rec(a, false) })
+        },
+        TmApplyDir(vd, args) -> {
+            let pModes = lookupFnModes(vd.vname, listLen(args));
+            let mCur = cell pModes;
+            forEach(args, a -> {
+                let bm = match @mCur { Cons(m, r) -> { mCur <- r; m }, Nil -> BmOwned };
+                if (bm == BmOwned) checkVarOwned(a);
+                rec(a, false)
+            })
+        },
+        TmJump(_, args) -> forEach(args, a -> { checkVarOwned(a); rec(a, false) }),
+        TmBlock(es) -> {
+            let n = listLen(es);
+            let i = cell 0;
+            forEach(es, e -> { rec(e, inTail && @i == n - 1); i <- @i + 1 })
+        },
+        TmLet(vd, v, b) -> {
+            let idx = @nextLetIdx;
+            nextLetIdx <- idx + 1;
+            rec(v, false);
+            let used = cell false;
+            let prevOpt = mapGet(ownedCells, vd.vname);
+            mapInsert(ownedCells, vd.vname, used);
+            rec(b, inTail);
+            match prevOpt {
+                Some(prev) -> mapInsert(ownedCells, vd.vname, prev),
+                None -> { let _ = mapRemove(ownedCells, vd.vname); () },
+            };
+            mapInsert(out, idx, @used)
+        },
+        TmIf(c, t, e) -> {
+            rec(c, false);
+            rec(t, inTail);
+            rec(e, inTail)
+        },
+        TmWhile(c, b) -> { rec(c, false); rec(b, false) },
+        TmJoin(js2, entry) -> {
+            rec(entry, inTail);
+            withShadowed(listMap(js2.jsParams, (p: VarDecl) -> p.vname), () -> rec(js2.jsBody, inTail))
+        },
+        TmMatch(s, arms) -> {
+            rec(s, false);
+            forEach(arms, (a: CoreArm) -> {
+                let pvs = patBoundNames(a.caPat, Nil);
+                withShadowed(pvs, () -> {
+                    forEach(a.caGuard, g -> rec(g, false));
+                    rec(a.caBody, inTail)
+                })
+            })
+        },
+        TmRcReset(tok, s, _, _, _, b) -> {
+            rec(s, false);
+            withShadowed([tok], () -> rec(b, inTail))
+        },
+        _ -> eachChild(tm, c -> rec(c, false)),
+    };
+    rec(rootTerm, true);
+    out
+}
+
+def lookupEphemeralPatRoot(patRoots: List (String, String), nm: String): Option String = match patRoots {
+    Nil -> None,
+    Cons((k, r), rest) -> if (k == nm) Some(r) else lookupEphemeralPatRoot(rest, nm),
+}
+
+def collectEphemeralBorrowAggFieldOkShared(
+    clsCtx: RcClassifyCtx,
+    isImmortalExpr: TaggedTerm -> Bool,
+    lookupOuterRoot: String -> Option String,
+    f: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String)
+): Bool = {
+    let fTy = schemeBody(f.tscm);
+    if (rcTypeMode(clsCtx, fTy) == RcNone) true
+    else if (isImmortalExpr(f)) true
+    else {
+        let addRoot = (vn: String) -> match lookupEphemeralPatRoot(patRoots, vn) {
+            Some(pr) -> {
+                if (pr != "" && !listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                true
+            },
+            None ->
+                if (!listContainsStr(shadowed, vn)) match lookupOuterRoot(vn) {
+                    Some(r) -> {
+                        if (r != "" && !listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                        true
+                    },
+                    None -> false,
+                } else false,
+        };
+        match f.tnode {
+            TmVar(vn) -> addRoot(vn),
+            _ -> match matchPureFieldProjRoot(f) {
+                Some(vn) -> addRoot(vn),
+                None -> false,
+            },
+        }
+    }
+}
+
+def collectEphemeralBorrowAggRootsRecShared(
+    clsCtx: RcClassifyCtx,
+    isActiveRegion: Type -> Bool,
+    isImmortalExpr: TaggedTerm -> Bool,
+    lookupOuterRoot: String -> Option String,
+    tm: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String),
+    budget: Cell Int
+): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        if (isImmortalExpr(tm)) true
+        else match tm.tnode {
+            TmApplyDir(vd, _) if (vd.vname == "panic" || vd.vname == "$gs$contract_fail" || vd.vname == "sdr_panic_len" || vd.vname == "std.bytes.immBytesEmpty") -> true,
+            TmVar(vn) -> match lookupEphemeralPatRoot(patRoots, vn) {
+                Some(pr) -> {
+                    if (pr != "" && !listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                    true
+                },
+                None ->
+                    if (!listContainsStr(shadowed, vn)) match lookupOuterRoot(vn) {
+                        Some(r) -> {
+                            if (r != "" && !listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                            true
+                        },
+                        None -> false,
+                    } else false,
+            },
+            TmIf(_, t, e) ->
+                collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, t, shadowed, patRoots, outRootsRev, budget)
+                && collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, e, shadowed, patRoots, outRootsRev, budget),
+            TmBlock(es) -> match listRev(es) {
+                Cons(last, _) -> collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, last, shadowed, patRoots, outRootsRev, budget),
+                Nil -> false,
+            },
+            TmLet(vd, v, b) ->
+                if (rcTypeMode(clsCtx, schemeBody(vd.vscm)) == RcNone) {
+                    collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, b, Cons(vd.vname, shadowed), patRoots, outRootsRev, budget)
+                } else if (isImmortalExpr(v)) {
+                    collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, b, Cons(vd.vname, shadowed), Cons((vd.vname, ""), patRoots), outRootsRev, budget)
+                } else {
+                    match matchPureFieldProjRoot(v) {
+                        Some(srcVn) -> match lookupEphemeralPatRoot(patRoots, srcVn) {
+                            Some(pr) -> collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, b, Cons(vd.vname, shadowed), Cons((vd.vname, pr), patRoots), outRootsRev, budget),
+                            None ->
+                                if (!listContainsStr(shadowed, srcVn)) match lookupOuterRoot(srcVn) {
+                                    Some(r) -> collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, b, Cons(vd.vname, shadowed), Cons((vd.vname, r), patRoots), outRootsRev, budget),
+                                    None -> false,
+                                } else false,
+                        },
+                        None -> false,
+                    }
+                },
+            TmMatch(scrut, arms) -> {
+                let scrutTy = schemeBody(scrut.tscm);
+                if (rcTypeMode(clsCtx, scrutTy) == RcNone) {
+                    all(arms, (a: CoreArm) -> {
+                        let pns = patBoundNames(a.caPat, Nil);
+                        collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, a.caBody, listAppend(pns, shadowed), patRoots, outRootsRev, budget)
+                    })
+                } else match scrut.tnode {
+                    TmVar(svn) -> {
+                        let sRootOpt = match lookupEphemeralPatRoot(patRoots, svn) {
+                            Some(pr) -> Some(pr),
+                            None -> if (!listContainsStr(shadowed, svn)) lookupOuterRoot(svn) else None,
+                        };
+                        match sRootOpt {
+                            Some(sr) -> all(arms, (a: CoreArm) -> {
+                                let pns = patBoundNames(a.caPat, Nil);
+                                let nextPr = cell patRoots;
+                                forEach(pns, pn -> nextPr <- Cons((pn, sr), @nextPr));
+                                collectEphemeralBorrowAggRootsRecShared(clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot, a.caBody, listAppend(pns, shadowed), @nextPr, outRootsRev, budget)
+                            }),
+                            None -> false,
+                        }
+                    },
+                    _ -> false,
+                }
+            },
+            TmTuple(es) ->
+                all(es, e -> collectEphemeralBorrowAggFieldOkShared(clsCtx, isImmortalExpr, lookupOuterRoot, e, shadowed, patRoots, outRootsRev)),
+            TmMakeData(_, _, fs, _, _) -> {
+                let resTy = schemeBody(tm.tscm);
+                isUnboxedWrapperType(clsCtx, resTy)
+                && !isActiveRegion(resTy)
+                && (match lookupRcInlineCellAdtSpec(clsCtx, resTy) { None -> true, Some(_) -> false })
+                && all(fs, f -> collectEphemeralBorrowAggFieldOkShared(clsCtx, isImmortalExpr, lookupOuterRoot, f, shadowed, patRoots, outRootsRev))
+            },
+            _ -> false,
+        }
+    }
+
+// Single source of truth shared by `core.rc.perceus` and `core.tailrec` for checking
+// whether an unboxed aggregate expression `tm` is constructed purely from immortal values
+// and live outer roots (without decrementing the 64-node expression budget per tuple/ctor
+// field, so arbitrary-width tuples such as 64/65-field read-only aggregates agree 100%).
+pub def collectEphemeralBorrowAggRootsShared(
+    clsCtx: RcClassifyCtx,
+    isActiveRegion: Type -> Bool,
+    isImmortalExpr: TaggedTerm -> Bool,
+    lookupOuterRoot: String -> Option String,
+    tm: TaggedTerm,
+    outRootsRev: Cell (List String)
+): Bool =
+    collectEphemeralBorrowAggRootsRecShared(
+        clsCtx, isActiveRegion, isImmortalExpr, lookupOuterRoot,
+        tm, Nil, Nil, outRootsRev, cell 64
+    )
 
 // Single source of truth checking whether every `TmJump(jsName, args)` in `entryBody`
 // passes a direct-borrowable expression (immortal/literal, outer var, pure single-arm

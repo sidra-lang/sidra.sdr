@@ -32589,6 +32589,22 @@ pub def main(): Void = {
     printLn(intToStr(holdWrap(["x"], ["y", "z"], n) + holdWrap([bytesNew()], [bytesNew(), bytesNew()], n)))
 }
 EOF
+cat > "$T100_DIR/dedup_width65.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def holdPair65(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, ys);
+    match p {
+        (Cons(_, _), _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, Cons(_, _)) -> if (n <= 0) 5 else holdPair65(xs, ys, n - 1),
+        _ -> n,
+    }
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(holdPair65(["x"], ["y"], n) + holdPair65([bytesNew()], [bytesNew()], n)))
+}
+EOF
 cat > "$T100_DIR/seek_box_128k.sdr" << 'EOF'
 use sys.ffi.{foreignAlloc}
 use std.str.{intToStr}
@@ -32628,6 +32644,8 @@ EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_nested_tuple_chk.ll" "$T100_DIR/dedup_nested_tuple.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_let_wrap.ll" "$T100_DIR/dedup_let_wrap.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_let_wrap_chk.ll" "$T100_DIR/dedup_let_wrap.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_width65_chk.ll" "$T100_DIR/dedup_width65.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/seek_box_128k.ll" "$T100_DIR/seek_box_128k.sdr"
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2$EXE_EXT"
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 --contracts=check "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT"
@@ -32650,6 +32668,7 @@ assert_eq "p65_seek_box_128k_dbg" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/see
     "$T100_DIR/dedup_let_tuple.ll" "$T100_DIR/dedup_let_tuple_chk.ll" \
     "$T100_DIR/dedup_nested_tuple.ll" "$T100_DIR/dedup_nested_tuple_chk.ll" \
     "$T100_DIR/dedup_let_wrap.ll" "$T100_DIR/dedup_let_wrap_chk.ll" \
+    "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65_chk.ll" \
     "$T100_DIR/seek_box_128k.ll" << 'PYEOF'
 import re, sys
 for path, sym in [
@@ -32676,18 +32695,20 @@ for path, sym in [
     (sys.argv[21], "shiftNested"),
     (sys.argv[22], "holdWrap"),
     (sys.argv[23], "holdWrap"),
+    (sys.argv[24], "holdPair65"),
+    (sys.argv[25], "holdPair65"),
 ]:
     ir = open(path, encoding="utf-8").read()
     defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert len(defs) == 1, f"expected 1 deduplicated {sym} definition in {path}, found {len(defs)}"
-    if sym in ("dropAt", "pairReturn", "holdPair", "shiftNested", "holdWrap"):
+    if sym in ("dropAt", "pairReturn", "holdPair", "shiftNested", "holdWrap", "holdPair65"):
         assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
         assert "joinrec" not in defs[0], f"unexpected joinrec lowering in borrowed {sym} ({path})"
-sb_ir = open(sys.argv[24], encoding="utf-8").read()
+sb_ir = open(sys.argv[26], encoding="utf-8").read()
 sb_defs = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', sb_ir, re.M | re.S)
 assert len(sb_defs) >= 1, "expected seekBox definition"
 assert not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb_defs[0]), "seekBox must lower to loop with zero self-call"
-print("OK: P6.5 borrowed-traversal, branch-merge (dropAt/pairReturn), ephemeral-agg (holdPair/shiftNested/holdWrap), reuse-promoted (seekBox), scalar-field, pair-projection, and unboxed-option IR invariants verified")
+print("OK: P6.5 borrowed-traversal, branch-merge (dropAt/pairReturn), ephemeral-agg (holdPair/shiftNested/holdWrap/holdPair65), reuse-promoted (seekBox), scalar-field, pair-projection, and unboxed-option IR invariants verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
