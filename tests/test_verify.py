@@ -3191,6 +3191,74 @@ def _submit_d1_rc_w1_w3(
         for mname, old_s, new_s, fn_nm in p1_mt_mutants:
             pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p1_mt:{mname}", weight=8)
 
+        # Wave 2A explicit immortalization & parallel codegen kernel mutants
+        wave2a_mt_mutants = [
+            (
+                "w2a_immortal_allows_non_deep_imm",
+                "  else if (isDeeplyImmutable) (if (paramIsOwned) EidDeepImmortalAndDropOwned else EidDeepImmortal)",
+                "  else if (true) (if (paramIsOwned) EidDeepImmortalAndDropOwned else EidDeepImmortal)",
+                "rcClassifyExplicitImmortal",
+            ),
+            (
+                "w2a_immortal_allows_freestanding",
+                "= if (isFreestanding || isRcNone) EidNoop",
+                "= if (isRcNone) EidNoop",
+                "rcClassifyExplicitImmortal",
+            ),
+            (
+                "w2a_immortal_skips_owned_drop",
+                "  else if (paramIsOwned) EidDropOwnedOnly",
+                "  else if (false) EidDropOwnedOnly",
+                "rcClassifyExplicitImmortal",
+            ),
+        ]
+        for mname, old_s, new_s, fn_nm in wave2a_mt_mutants:
+            pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w2a:mt:{mname}", weight=8)
+
+        par_k_path = repo_root / "src" / "codegen" / "par_kernel.sdr"
+        par_k_base = par_k_path.read_text(encoding="utf-8")
+        par_k_mutants = [
+            (
+                "w2a_par_splice_off_by_one_len",
+                "= (patchOff - prevOff, patchOff)",
+                "= (patchOff - prevOff + 1, patchOff)",
+                "parCodegenAdvanceSpliceCursor",
+            ),
+            (
+                "w2a_par_shift_drops_prefix",
+                "\n= prefixLen + relOff",
+                "\n= relOff",
+                "parCodegenShiftPatchOffset",
+            ),
+            (
+                "w2a_par_slice_unclamped_hi",
+                "        let hi = if (rawHi > nFns) nFns else rawHi;",
+                "        let hi = rawHi;",
+                "parCodegenChunkSlice",
+            ),
+            (
+                "w2a_par_slice_resets_nonempty_to_first_chunk",
+                "    else {\n        let rawHi = rawLo + chunkSz;\n        let hi = if (rawHi > nFns) nFns else rawHi;\n        (rawLo, hi)\n    }",
+                "    else {\n        let hi = if (chunkSz > nFns) nFns else chunkSz;\n        (0, hi)\n    }",
+                "parCodegenChunkSlice",
+            ),
+            (
+                "w2a_par_plan_enables_debug",
+                "= if (debugInfo || isFreestanding || isLayoutOnly || isMultiCgu || workersCap <= 1 || nFns < 64) (false, 1, 64)",
+                "= if (isFreestanding || isLayoutOnly || isMultiCgu || workersCap <= 1 || nFns < 64) (false, 1, 64)",
+                "parCodegenPlan",
+            ),
+            (
+                "w2a_par_plan_always_sequential",
+                "          (true, effW0, chunkSz)",
+                "          (false, 1, 64)",
+                "parCodegenPlan",
+            ),
+        ]
+        for mname, old_s, new_s, fn_nm in par_k_mutants:
+            assert par_k_base.count(old_s) == 1, f"Wave 2A par_kernel mutant anchor not unique ({par_k_base.count(old_s)}): {mname}"
+            pool.submit(_run_track_a_kernel_mutant, par_k_base, mname, old_s, new_s, fn_nm, name=f"d1_rc_w2a:par:{mname}", weight=8)
+
         # Wave P3 precision borrow, ABI boundary, ValueOrigin cyclic-edge, drop factoring,
         # static storage elision, joinrec coupled fixed-point & derived-alias cell window mutants
         rc_kernel_path = repo_root / "src" / "core" / "rc" / "kernel.sdr"
@@ -3393,6 +3461,18 @@ def _submit_d1_rc_w1_w3(
                 "= alreadyDirty || (fnModeChanged && (isSelf || isSccCallerOfChanged))",
                 "= alreadyDirty || (fnModeChanged && isSelf)",
                 "rcSccTailDirtyEnqueue",
+            ),
+            (
+                "w2a_live_refcount_keeps_zero_live",
+                "  else (0, false)",
+                "  else (0, true)",
+                "rcLiveRefCountStep",
+            ),
+            (
+                "w2a_live_refcount_skips_decrement",
+                "  else if (curCount > 1) (curCount - 1, true)",
+                "  else if (curCount > 1) (curCount, true)",
+                "rcLiveRefCountStep",
             ),
             (
                 "p3_scc_dirty_ignores_self",
@@ -4240,6 +4320,18 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     assert r_rtk.returncode == 0, f"D1 runtime rc_types/kernel.sdr verify failed:\n{r_rtk.stdout}\n{r_rtk.stderr}"
     rtk_json = json.loads(r_rtk.stdout)
     assert rtk_json["ok"] is True and rtk_json["failed"] == 0 and rtk_json["unknown"] == 0, rtk_json
+    # Negative mutant: pre-publish immortalization must not overwrite already-MT (`rc < 0`) headers.
+    rt_src = rt_kernel_path.read_text(encoding="utf-8")
+    old_line = "= if (rc > 0) (0, true) else (rc, false)"
+    assert old_line in rt_src, "missing rcStepMarkImmortalPrePublish body in runtime/src/rc_types/kernel.sdr"
+    with tempfile.TemporaryDirectory(prefix="sidra_w2a_prepub_mut_") as td:
+        mp = Path(td) / "kernel.sdr"
+        mp.write_text(rt_src.replace(old_line, "= if (rc != 0) (0, true) else (0, false)", 1), encoding="utf-8")
+        rm = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcStepMarkImmortalPrePublish", "--json", "--solver", z3_bin, str(mp),
+        ])
+        assert rm.returncode != 0, f"rcStepMarkImmortalPrePublish MT-overwrite mutant unexpectedly passed:\n{rm.stdout}"
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 

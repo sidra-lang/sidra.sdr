@@ -1156,4 +1156,29 @@ if [ "$OUT_IL_TSAN" != "IMPLICIT_LOCAL_SAN_OK" ]; then
 fi
 echo "PASS [tsan_rc_implicit_local]: $OUT_IL_TSAN (TSan L2 stack closures + fail-closed capture + HOF stack closures + local-cell isolation + 4T stress)"
 
+# Workload P: `sys.rc.markImmortal` concurrent 4-thread read-only snapshot + mutable Send EidNoop check
+"$SIDRA_BIN" -e -o "$TMP_DIR/san_rc_mark_immortal.ll" tests/rc_mark_immortal_sanitizer_test.sdr
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/" "$TMP_DIR/san_rc_mark_immortal.ll" \
+    > "$TMP_DIR/san_rc_mark_immortal_asan.ll"
+sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_rc_mark_immortal.ll" \
+    > "$TMP_DIR/san_rc_mark_immortal_tsan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_mark_immortal_asan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_mark_immortal_asan"
+"$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_mark_immortal_tsan.ll" -x none \
+    "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_mark_immortal_tsan"
+
+OUT_MI_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_mark_immortal_asan")"
+if [ "$OUT_MI_ASAN" != "MARK_IMMORTAL_SAN_OK" ]; then
+    echo "FAIL [asan_rc_mark_immortal]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_rc_mark_immortal]: $OUT_MI_ASAN (ASan+UBSan sys.rc.markImmortal 4T snapshot + mutable Send EidNoop)"
+
+OUT_MI_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_mark_immortal_tsan")"
+if [ "$OUT_MI_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
+    echo "FAIL [tsan_rc_mark_immortal]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_rc_mark_immortal]: $OUT_MI_TSAN (TSan sys.rc.markImmortal 4T snapshot + mutable Send EidNoop)"
+
 echo "All ASan + UBSan + TSan pure Perceus RC runtime & LLVM IR stress checks passed with zero diagnostics!"

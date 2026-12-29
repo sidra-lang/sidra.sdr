@@ -1,0 +1,181 @@
+// End-to-end ASan + UBSan + TSan stress test for `sys.rc.markImmortal`:
+// 1. Pre-publication ST deeply immutable `Send` snapshot marked immortal and hammered concurrently across 4 OS threads.
+// 2. Non-deeply-immutable `Send` wrapper containing `MVar` preserves Perceus ownership (0 B retained over 1000 rounds at -O0 & -O2).
+// 3. Already-MT-shared (`rc < 0`) deeply immutable `Send` graph hammered concurrently by 3 reader/dup/drop threads
+//    while a 4th thread concurrently invokes `markImmortal` (verifying `rcStepMarkImmortalPrePublish` skips `rc < 0`
+//    with zero data race and zero header zero-absorption violation).
+
+use std.option.{Option, Some, None}
+use std.list.{listLen}
+use std.str.intToStr
+use std.conc.{Task, spawn, waitAll, mvarNew, mvarPut, mvarTake}
+use sys.rc.{markImmortal, liveBytes, trim}
+use sys.io.print
+
+data SnapTree {
+    SLeaf(String, Int),
+    SNode(SnapTree, SnapTree, List String),
+}
+
+data ImmSnap {
+    isTag: String,
+    isTree: SnapTree,
+    isItems: ImmArray String,
+}
+
+data MutSendBox {
+    msbLabel: String,
+    msbSlot: MVar Int,
+}
+
+def buildTree(depth: Int, seed: Int): SnapTree =
+    if (depth <= 0) SLeaf("leaf_" + intToStr(seed), seed)
+    else SNode(
+        buildTree(depth - 1, seed * 2 + 1),
+        buildTree(depth - 1, seed * 2 + 2),
+        ["k" + intToStr(seed), "v" + intToStr(depth)]
+    )
+
+def sumTree(t: SnapTree): Int = match t {
+    SLeaf(s, n) -> strLen(s) + n,
+    SNode(l, r, xs) -> sumTree(l) + sumTree(r) + listLen(xs),
+}
+
+def runMutBoxBatch(n: Int): Int = {
+    let acc = cell 0;
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        let mv: MVar Int = mvarNew(k);
+        let box = MutSendBox { msbLabel: "mut_box_" + intToStr(k), msbSlot: mv };
+        markImmortal(box);
+        let v = mvarTake(box.msbSlot);
+        mvarPut(box.msbSlot, v + 1);
+        acc <- @acc + mvarTake(box.msbSlot) + strLen(box.msbLabel);
+        i <- k + 1
+    };
+    @acc
+}
+
+def main(): Void = {
+    // 1. Non-deeply-immutable `Send` container (`MVar`) must preserve exact ownership at -O0 & -O2.
+    // Run BEFORE spawning pool workers so `liveBytes()` is not perturbed by asynchronous
+    // post-`waitAll` worker epilogue drops (`c_rc_drop(t)` / `c_rc_drain_drops` in `conc.sdr`),
+    // while the whole program remains statically concurrent (`spawn` in parts 2 & 3).
+    let _warm = runMutBoxBatch(32);
+    trim();
+    let liveBefore = liveBytes();
+    let mutSum = runMutBoxBatch(1000);
+    trim();
+    let liveAfter = liveBytes();
+    let mutDelta = liveAfter - liveBefore;
+
+    // 2. Pre-publication ST -> Immortal snapshot across 4 threads.
+    let arr = arrayNew(16, "");
+    let i = cell 0;
+    while (@i < 16) {
+        arraySet(arr, @i, "item_" + intToStr(@i));
+        i <- @i + 1
+    };
+    let snap = ImmSnap {
+        isTag: "immortal_snapshot_v1",
+        isTree: buildTree(4, 1),
+        isItems: arrayFreeze(arr),
+    };
+    markImmortal(snap);
+
+    let expectedOne = sumTree(snap.isTree) + strLen(snap.isTag) + immArrayLen(snap.isItems);
+    let tasksRev: Cell (List (Task Int)) = cell Nil;
+    let wi = cell 0;
+    while (@wi < 4) {
+        let w = @wi;
+        let t = spawn(() -> {
+            let acc = cell 0;
+            let iter = cell 0;
+            while (@iter < 64) {
+                let copySnap = snap;
+                let s = sumTree(copySnap.isTree) + strLen(copySnap.isTag) + immArrayLen(copySnap.isItems);
+                let elem = immArrayGet(copySnap.isItems, (@iter + w) % 16);
+                acc <- @acc + s + (if (strLen(elem) > 0) 1 else 0);
+                iter <- @iter + 1
+            };
+            @acc
+        });
+        tasksRev <- Cons(t, @tasksRev);
+        wi <- w + 1
+    };
+    let results = waitAll(@tasksRev);
+    let total = cell 0;
+    let cur = cell results;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(v, rest) -> { total <- @total + v; cur <- rest },
+            Nil -> (),
+        }
+    };
+
+    // 3. Already-MT-shared (`rc < 0`) deeply immutable `Send` graph raced against concurrent `markImmortal`.
+    let arr2 = arrayNew(8, "");
+    let j = cell 0;
+    while (@j < 8) {
+        arraySet(arr2, @j, "mt_shared_" + intToStr(@j));
+        j <- @j + 1
+    };
+    let sharedMt = ImmSnap {
+        isTag: "already_mt_shared_v1",
+        isTree: buildTree(3, 9),
+        isItems: arrayFreeze(arr2),
+    };
+    let expectedMt = sumTree(sharedMt.isTree) + strLen(sharedMt.isTag) + immArrayLen(sharedMt.isItems);
+    // First publish `sharedMt` across a thread boundary so every node is MT (`rc < 0`) before the race.
+    let pubTask = spawn(() -> sumTree(sharedMt.isTree) + strLen(sharedMt.isTag) + immArrayLen(sharedMt.isItems));
+    let pubCheck = match waitAll([pubTask]) { Cons(v, Nil) -> v, _ -> 0 };
+
+    let mtTasksRev: Cell (List (Task Int)) = cell Nil;
+    let mwi = cell 0;
+    while (@mwi < 3) {
+        let mw = @mwi;
+        let t = spawn(() -> {
+            let acc = cell 0;
+            let iter = cell 0;
+            while (@iter < 256) {
+                let c = sharedMt;
+                let s = sumTree(c.isTree) + strLen(c.isTag) + immArrayLen(c.isItems);
+                let elem = immArrayGet(c.isItems, (@iter + mw) % 8);
+                acc <- @acc + s + (if (strLen(elem) > 0) 1 else 0);
+                iter <- @iter + 1
+            };
+            @acc
+        });
+        mtTasksRev <- Cons(t, @mtTasksRev);
+        mwi <- mw + 1
+    };
+    let markerTask = spawn(() -> {
+        let iter = cell 0;
+        while (@iter < 256) {
+            markImmortal(sharedMt);
+            iter <- @iter + 1
+        };
+        0
+    });
+    mtTasksRev <- Cons(markerTask, @mtTasksRev);
+    let mtRes = waitAll(@mtTasksRev);
+    let mtTotal = cell 0;
+    let mtCur = cell mtRes;
+    while (match @mtCur { Nil -> false, _ -> true }) {
+        match @mtCur {
+            Cons(v, rest) -> { mtTotal <- @mtTotal + v; mtCur <- rest },
+            Nil -> (),
+        }
+    };
+
+    if (@total == 4 * 64 * (expectedOne + 1)
+        && mutSum > 0
+        && mutDelta == 0
+        && pubCheck == expectedMt
+        && @mtTotal == 3 * 256 * (expectedMt + 1)) {
+        print("MARK_IMMORTAL_SAN_OK")
+    } else {
+        print("MARK_IMMORTAL_SAN_FAIL:" + intToStr(@total) + ":" + intToStr(mutDelta) + ":" + intToStr(@mtTotal))
+    }
+}
