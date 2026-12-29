@@ -1984,6 +1984,69 @@ def _submit_d1_tasks(
             ["--fn", "computeVerifyWaveFdBudget"],
         ),
         (
+            "classifySolverCheckStrategy_cvc_uses_z3_tactic",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (proto != SpZ3 || logicClass == SlcDirect) ScsDirectCheckSat",
+            "= if (logicClass == SlcDirect) ScsDirectCheckSat",
+            ["--fn", "classifySolverCheckStrategy"],
+        ),
+        (
+            "verifyCasLookupMode_allow_bounded_adt",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && queryCacheAllowed) VcmActiveContentAddressed",
+            ["--fn", "verifyCasLookupMode"],
+        ),
+        (
+            "verifyCasLookupMode_ignore_cache_disabled",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            ["--fn", "verifyCasLookupMode"],
+        ),
+        (
+            "verifyCasLookupMode_ignore_query_cache_allowed",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && !usedBoundedAdt) VcmActiveContentAddressed",
+            ["--fn", "verifyCasLookupMode"],
+        ),
+        (
+            "acceptVerifyProofBytes_drop_header_space",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "    let tagOk = n >= 6 && strSlice(txt, 0, 6) == \"unsat \";",
+            "    let tagOk = n >= 5 && strSlice(txt, 0, 5) == \"unsat\";",
+            ["--fn", "acceptVerifyProofBytes"],
+        ),
+        (
+            "acceptVerifyProofBytes_ignore_key_match",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "    tagOk && keyOk && lenOk && lfOk",
+            "    tagOk && lenOk && lfOk",
+            ["--fn", "acceptVerifyProofBytes"],
+        ),
+        (
+            "acceptVerifyProofBytes_ignore_len",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "    tagOk && keyOk && lenOk && lfOk",
+            "    tagOk && keyOk && lfOk",
+            ["--fn", "acceptVerifyProofBytes"],
+        ),
+        (
+            "acceptVerifyProofBytes_ignore_lf",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "    tagOk && keyOk && lenOk && lfOk",
+            "    tagOk && keyOk && lenOk",
+            ["--fn", "acceptVerifyProofBytes"],
+        ),
+        (
+            "decideSameWaveDupAction_reuse_sat_mismatch",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (leaderAnsKind == VakSat && wantModel && !modelDeclsMatch) DfaFetchOwnModel",
+            "= if (false) DfaFetchOwnModel",
+            ["--fn", "decideSameWaveDupAction"],
+        ),
+        (
             "modCasStageSatisfies_allow_typed_for_core",
             repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
             "= artifactStage == McsCoreChecked || requiredStage == McsTypedOnly",
@@ -7953,11 +8016,13 @@ verified def uf(n: Int): Int
         assert verify("--freestanding", "--no-cache") == cold[0] and logs()
         proof.write_text("unsat " + "0" * 64 + "\n")
         assert verify() == cold[0] and logs()
-        for args, ver in [(("--no-cache",), "1"), (("--timeout", "6000"), "1"),
+        # Timeout monotonicity: `unsat` proved at 5000ms is reused at 6000ms with 0 solver calls.
+        assert verify("--timeout", "6000") == cold[0] and not logs()
+        for args, ver in [(("--no-cache",), "1"),
                           (("--solver", "z3"), "1"), ((), "2"), ((), "")]:
             assert verify(*args, version=ver) == cold[0] and logs()
         before = set(store.rglob("*.proved"))
-        assert len(before) == 4
+        assert len(before) == 3
         src.write_text(good.replace("r == x", "r > x"))
         for mode in ("real", "unknown", "error", "stderr", "timeout"):
             for _ in range(2):
@@ -7979,10 +8044,20 @@ verified def uf(n: Int): Int
         one = verify("--no-cache", jobs=1, ok=False)
         assert one["failed"] == 2 and one == verify("--no-cache", jobs=4, ok=False)
 
+        # Identical-body functions (per-fn vcNextSym=0) collapse to 1 raw SMT2 proof entry.
+        logs()
+        src.write_text("".join(good.replace("def f(", f"def f{i}(") for i in range(4)))
+        alpha_before = set(store.rglob("*.proved"))
+        assert verify("--solver", "z3", jobs=1)["proved"] == 4
+        assert len(set(store.rglob("*.proved")) - alpha_before) <= 1
+
         # Process startup exceeds the per-check deadline. Compare a single
         # batch, four singleton jobs and one remaining miss after cache hits.
         logs()
-        src.write_text("".join(good.replace("def f(", f"def f{i}(") for i in range(4)))
+        src.write_text("".join(
+            f"verified def d{i}(x: Int): Int\n    requires x >= 0 && x <= 1000\n    ensures r -> r == x + {i + 1}\n= x + {i + 1}\n"
+            for i in range(4)
+        ))
         alias = root / "bw-local"
         alias.symlink_to(root / "bitwuzla")
         for solver in ("z3", "cvc5", str(alias)):

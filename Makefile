@@ -97,7 +97,7 @@ else
   STAGE0_RUNTIME_DEP :=
 endif
 
-.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-compiletest test-sanitizers verify-core clean
+.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install install-fast test test-compiletest test-sanitizers verify-core clean
 
 all: stage2
 
@@ -108,7 +108,13 @@ all: stage2
 dev: | $(BUILD_DIR)
 	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
 	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) $(RUNTIME_STAGE0_LIB); fi
-	$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
+	@$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT) || { \
+		rc=$$?; \
+		if [ "$(HOST_SIDRA)" != "$(BUILD_DIR)/sidra0$(EXE_EXT)" ] && [ -f "$(BOOTSTRAP_SEED)" ] && [ "$(BOOTSTRAP_SEED)" -nt "$(HOST_SIDRA)" ]; then \
+			echo "hint: $(HOST_SIDRA) is older than $(BOOTSTRAP_SEED) (grammar/IR cutover?); run 'make stage0 && HOST_SIDRA=$(BUILD_DIR)/sidra0$(EXE_EXT) make dev' or roll 'make install-fast' on main" >&2; \
+		fi; \
+		exit $$rc; \
+	}
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -294,25 +300,43 @@ dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
 
 install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib/sidra"
-	cp $(BUILD_DIR)/sidra3$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT)"
-	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libsidra_runtime.a"
+	cp $(BUILD_DIR)/sidra3$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT).new.$$$$" && mv -f "$(PREFIX)/bin/sidra$(EXE_EXT).new.$$$$" "$(PREFIX)/bin/sidra$(EXE_EXT)"
+	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libsidra_runtime.a.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime.a.new.$$$$" "$(PREFIX)/lib/libsidra_runtime.a"
 	@ver="$(VERSION)"; ver="$${ver#v}"; \
 	if [ "$$ver" = "dev" ] || [ -z "$$ver" ]; then \
 		rm -f "$(PREFIX)/lib/sidra/VERSION"; \
 	else \
-		printf '%s\n' "$$ver" > "$(PREFIX)/lib/sidra/VERSION"; \
+		printf '%s\n' "$$ver" > "$(PREFIX)/lib/sidra/VERSION.new.$$$$" && mv -f "$(PREFIX)/lib/sidra/VERSION.new.$$$$" "$(PREFIX)/lib/sidra/VERSION"; \
 	fi
 	@if [ -n "$(BC_AR)" ] && [ -f "$(RUNTIME_BC_LIB)" ] && [ -f "$(RUNTIME_BC_META)" ]; then \
-		cp "$(RUNTIME_BC_LIB)" "$(PREFIX)/lib/libsidra_runtime_bc.a"; \
-		cp "$(RUNTIME_BC_META)" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
+		cp "$(RUNTIME_BC_LIB)" "$(PREFIX)/lib/libsidra_runtime_bc.a.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime_bc.a.new.$$$$" "$(PREFIX)/lib/libsidra_runtime_bc.a"; \
+		cp "$(RUNTIME_BC_META)" "$(PREFIX)/lib/libsidra_runtime_bc.meta.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime_bc.meta.new.$$$$" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
 	else \
 		rm -f "$(PREFIX)/lib/libsidra_runtime_bc.a" "$(PREFIX)/lib/libsidra_runtime_bc.meta"; \
 	fi
-	@if [ -f "tools/sidra_lldb.py" ]; then cp "tools/sidra_lldb.py" "$(PREFIX)/lib/sidra_lldb.py"; fi
-	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios.a"; fi
-	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios_sim.a"; fi
+	@if [ -f "tools/sidra_lldb.py" ]; then cp "tools/sidra_lldb.py" "$(PREFIX)/lib/sidra_lldb.py.new.$$$$" && mv -f "$(PREFIX)/lib/sidra_lldb.py.new.$$$$" "$(PREFIX)/lib/sidra_lldb.py"; fi
+	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios.a.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime_ios.a.new.$$$$" "$(PREFIX)/lib/libsidra_runtime_ios.a"; fi
+	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios_sim.a.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime_ios_sim.a.new.$$$$" "$(PREFIX)/lib/libsidra_runtime_ios_sim.a"; fi
 	@if [ -d "$(HOME)/.local/bin" ]; then ln -sf "$(PREFIX)/bin/sidra$(EXE_EXT)" "$(HOME)/.local/bin/sidra$(EXE_EXT)"; fi
 	@echo "Installed sidra toolchain to $(PREFIX)/bin/sidra$(EXE_EXT)"
+
+# Fast atomic rolling install from `make dev` (`build/sidra`) into `$(PREFIX)`.
+# Run on clean `main` immediately after merging a grammar/IR PR so sibling worktrees
+# pick up the updated `HOST_SIDRA` without falling back to `stage0`.
+install-fast: dev
+	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib/sidra"
+	cp $(BUILD_DIR)/sidra$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT).new.$$$$" && mv -f "$(PREFIX)/bin/sidra$(EXE_EXT).new.$$$$" "$(PREFIX)/bin/sidra$(EXE_EXT)"
+	@if [ -f "$(DEV_RUNTIME)" ] && [ "$(DEV_RUNTIME)" != "$(PREFIX)/lib/libsidra_runtime.a" ]; then \
+		cp "$(DEV_RUNTIME)" "$(PREFIX)/lib/libsidra_runtime.a.new.$$$$" && mv -f "$(PREFIX)/lib/libsidra_runtime.a.new.$$$$" "$(PREFIX)/lib/libsidra_runtime.a"; \
+	fi
+	@ver="$(VERSION)"; ver="$${ver#v}"; \
+	if [ "$$ver" = "dev" ] || [ -z "$$ver" ]; then \
+		rm -f "$(PREFIX)/lib/sidra/VERSION"; \
+	else \
+		printf '%s\n' "$$ver" > "$(PREFIX)/lib/sidra/VERSION.new.$$$$" && mv -f "$(PREFIX)/lib/sidra/VERSION.new.$$$$" "$(PREFIX)/lib/sidra/VERSION"; \
+	fi
+	@if [ -d "$(HOME)/.local/bin" ]; then ln -sf "$(PREFIX)/bin/sidra$(EXE_EXT)" "$(HOME)/.local/bin/sidra$(EXE_EXT)"; fi
+	@echo "Fast-installed dev sidra toolchain to $(PREFIX)/bin/sidra$(EXE_EXT)"
 
 COMPILETEST_BIN     := $(BUILD_DIR)/compiletest$(EXE_EXT)
 COMPILETEST_SRCS    := tools/compiletest.sdr $(wildcard tools/compiletest/*.sdr)

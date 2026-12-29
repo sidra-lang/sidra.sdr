@@ -4,7 +4,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen, listRev, listMap, listFilter, listAppend}
 use std.str.{intToStr, strStartsWith, strTrim, strSplitChar}
-use std.path.{pathBasename, pathJoin}
+use std.path.pathJoin
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapValues, mapLen}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use par_pool.parMapItems
@@ -12,7 +12,7 @@ use sys.fs.{mkdirAll, isDir, removeFile}
 use sys.proc.{command, runTimeout, Exited}
 use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use host_path.sidraHomeDir
-use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, hostFlockOpen, hostFlockClose, hostFdSoftLimit, resolveWorkerMaxJobs}
+use host_ffi.{hostGetPid, hostWriteExcl, hostFlockOpen, hostFlockClose, hostFdSoftLimit, resolveWorkerMaxJobs}
 use cache_store.{
     sidraVerifyLockDir, sfStripePath,
     VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
@@ -24,7 +24,17 @@ use cache_store.{
     SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
 }
 use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobLeafSolver}
-use verify.solver.session.{ProofEntry, proofKey, hasProof, publishProof}
+use verify.solver.cas_kernel.{
+    SpZ3, SpCvc, SpBitwuzla,
+    DupFanoutAction, DfaReuseLeaderAnswer, DfaFetchOwnModel,
+    decideSameWaveDupAction
+}
+use verify.solver.session.{SolverSession, ProofEntry, proofEntry, proofKey, hasProof, publishProof, solverProtocol, solverCheckCommand}
+
+pub data SolveStats {
+    ssCached: Int,
+    ssSolved: Int,
+}
 
 pub data Query {
     index: Int,
@@ -35,6 +45,35 @@ pub data Query {
     proofEntry: Option ProofEntry,
     cacheEnabled: Bool,
     usedBoundedAdt: Bool,
+}
+
+/// Single constructor binding an immutable SMT request `(bin, logic, body, modelDecls, usedBoundedAdt)`
+/// together with its content-addressed `ProofEntry` derived from those exact same fields.
+/// Structurally eliminates any divergence between CAS key hashing and solver dispatch across
+/// primary queries, `QF_BV` -> `QF_NIA` fallbacks, `--equiv`, and `--protocol`.
+pub def prepareSolverQuery(
+    s: SolverSession,
+    index: Int,
+    bin: String,
+    timeout: Int,
+    logic: String,
+    body: String,
+    modelDecls: String,
+    cacheAllowed: Bool,
+    usedBoundedAdt: Bool
+): Query = {
+    let entry = proofEntry(s, bin, timeout, logic, body, cacheAllowed, usedBoundedAdt);
+    let effCache = match entry { Some(_) -> true, None -> false };
+    Query {
+        index: index,
+        logic: logic,
+        bin: bin,
+        body: body,
+        modelDecls: modelDecls,
+        proofEntry: entry,
+        cacheEnabled: effCache,
+        usedBoundedAdt: usedBoundedAdt,
+    }
 }
 
 pub data Answer {
@@ -55,46 +94,16 @@ def marker(phase: String, q: Query): String =
 def echo(phase: String, q: Query): String =
     "(echo \"" + marker(phase, q) + "\")\n"
 
-data SolverProtocol { Z3, Cvc, Bitwuzla }
-instance Eq SolverProtocol
-
-def namedProtocol(path: String): Option SolverProtocol = {
-    let name = pathBasename(path);
-    if (strStartsWith(name, "cvc5") || strStartsWith(name, "cvc4")) Some(Cvc)
-    else if (strStartsWith(name, "bitwuzla")) Some(Bitwuzla)
-    else if (strStartsWith(name, "z3")) Some(Z3)
-    else None
-}
-
-// Preserve the requested name for wrappers. For an unrecognized symlink
-// consult the target name, without changing the command or cache identity.
-def solverProtocol(bin: String): SolverProtocol = match namedProtocol(bin) {
-    Some(protocol) -> protocol,
-    None -> match hostRealpath(bin) {
-        Some(path) -> match namedProtocol(path) { Some(protocol) -> protocol, None -> Z3 },
-        None -> Z3,
-    },
-}
-
 // A batch uses one logic and one binary. The singleton path has neither
 // incremental state nor framing, and doubles as recovery for a bad shard.
 def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String String = {
     let q = job.first;
     let protocol = solverProtocol(q.bin);
     let ms = intToStr(timeout);
-    let isFpLogic = q.logic == "QF_FP" || q.logic == "QF_BVFP" || q.logic == "QF_ABVFP" || q.logic == "QF_AUFBVFP";
-    let isDirectLogic =
-        q.logic == "QF_NIA" || q.logic == "QF_UFNIA"
-        || q.logic == "QF_LRA" || q.logic == "QF_NRA"
-        || q.logic == "QF_UFLRA" || q.logic == "QF_UFNRA"
-        || q.logic == "QF_ALIRA" || q.logic == "QF_AUFLIRA" || q.logic == "QF_AUFNIRA";
-    let check =
-        if (protocol != Z3 || isDirectLogic) "(check-sat)\n"
-        else if (isFpLogic) "(check-sat-using (then simplify solve-eqs fpa2bv (or-else qfbv smt)))\n"
-        else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))\n";
+    let check = solverCheckCommand(protocol, q.logic);
     let b = bytesNew();
     bytesPushStr(b, "(set-logic " + q.logic + ")\n");
-    if (protocol == Z3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
+    if (protocol == SpZ3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
     let count = match job.batch { Nil -> 1, batch -> listLen(batch) };
     if (count == 1) {
         if (model) bytesPushStr(b, q.modelDecls);
@@ -113,9 +122,9 @@ def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String Stri
     if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) Err("cannot write solver input " + path)
     else {
         let args = match protocol {
-            Cvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
-            Bitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
-            Z3 -> ["-smt2", path],
+            SpCvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
+            SpBitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
+            SpZ3 -> ["-smt2", path],
         };
         // The solver enforces timeout per check. Allow startup and I/O
         // once per process, including singleton, retry and model queries.
@@ -297,8 +306,8 @@ def verifySfMaxWaitMs(timeout: Int): Int =
 ///      preventing duplicate solving and multi-key lock cycles.
 ///   4. Every fresh `unsat` proof is published via `maybePublishQueryAnswer` BEFORE releasing wave locks;
 ///      budget-deferred waves continue immediately (`WnaContinueImmediate`) with zero artificial sleep.
-def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer) String = match queries {
-    Nil -> Ok(mapNew()),
+def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer, SolveStats) String = match queries {
+    Nil -> Ok((mapNew(), SolveStats { ssCached: 0, ssSolved: 0 })),
     _ -> {
         let maxJobs = resolveWorkerMaxJobs();
         let rawSoftNofile = hostFdSoftLimit();
@@ -314,10 +323,13 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
         let tmp = pathJoin(sidraHomeDir(), "tmp");
         mkdirAll(tmp)?;
         let results = mapNew();
+        let cachedTotal = cell 0;
+        let solvedTotal = cell 0;
         let anyCacheable = any(queries, (q: Query) -> match q.proofEntry { Some(_) -> true, None -> false });
         if (!anyCacheable) {
+            solvedTotal <- listLen(queries);
             solveWaveDirect(queries, timeout, tmp, waveWorkers, wantModel, results);
-            Ok(results)
+            Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
         } else {
             let lockDir = sidraVerifyLockDir();
             let dirOk = match mkdirAll(lockDir) { Ok(()) -> true, Err(_) -> isDir(lockDir) };
@@ -326,9 +338,9 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
             for (wave = queries, backoff = 5) {
                 if (match wave { Nil -> false, _ -> true }) {
                     let heldStripes: Map String Int = mapNew();
-                    let claimedKeyLeader: Map String Int = mapNew();
+                    let claimedKeyLeader: Map String Query = mapNew();
                     let ownedRev: Cell (List Query) = cell Nil;
-                    let dupJoinRev: Cell (List (Int, Int)) = cell Nil;
+                    let dupJoinRev: Cell (List (Query, Query)) = cell Nil;
                     let directRev: Cell (List Query) = cell Nil;
                     let budgetDefRev: Cell (List Query) = cell Nil;
                     let busyDefRev: Cell (List Query) = cell Nil;
@@ -351,7 +363,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                 waveHits <- @waveHits + 1
                             },
                             PlaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
-                                Some(leaderIdx) -> dupJoinRev <- Cons((q.index, leaderIdx), @dupJoinRev),
+                                Some(leaderQ) -> dupJoinRev <- Cons((q, leaderQ), @dupJoinRev),
                                 None -> ownedRev <- Cons(q, @ownedRev),
                             },
                             PlaReuseStripe ->
@@ -360,7 +372,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                     mapInsert(results, q.index, Unsat);
                                     waveHits <- @waveHits + 1
                                 } else {
-                                    mapInsert(claimedKeyLeader, pk, q.index);
+                                    mapInsert(claimedKeyLeader, pk, q);
                                     ownedRev <- Cons(q, @ownedRev)
                                 },
                             PlaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
@@ -374,7 +386,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                         mapInsert(results, q.index, Unsat);
                                         waveHits <- @waveHits + 1
                                     } else {
-                                        mapInsert(claimedKeyLeader, pk, q.index);
+                                        mapInsert(claimedKeyLeader, pk, q);
                                         ownedRev <- Cons(q, @ownedRev)
                                     }
                                 } else if (h == 0) {
@@ -387,11 +399,32 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                     });
 
                     let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
+                    solvedTotal <- @solvedTotal + listLen(waveWork);
                     solveWaveDirect(waveWork, timeout, tmp, waveWorkers, wantModel, results);
 
-                    // Fan out leader results to any same-wave duplicate proof keys (0 extra solver checks).
-                    forEach(listRev(@dupJoinRev), ((dupIdx, leaderIdx)) -> match mapGet(results, leaderIdx) {
-                        Some(ans) -> mapInsert(results, dupIdx, ans),
+                    // Fan out leader results to any same-wave duplicate proof keys.
+                    // For `Sat` when `wantModel` is true and `modelDecls` differ, fetch the
+                    // duplicate's own model so unused input parameters are never omitted.
+                    cachedTotal <- @cachedTotal + @waveHits;
+                    let dupJoins = listRev(@dupJoinRev);
+                    forEach(dupJoins, ((dupQ, leaderQ)) -> match mapGet(results, leaderQ.index) {
+                        Some(ans) -> match decideSameWaveDupAction(
+                            classifySolverAnswer(ans),
+                            wantModel,
+                            dupQ.modelDecls == leaderQ.modelDecls
+                        ) {
+                            DfaReuseLeaderAnswer -> {
+                                mapInsert(results, dupQ.index, ans);
+                                if (classifySolverAnswer(ans) == VakUnsat) {
+                                    cachedTotal <- @cachedTotal + 1
+                                }
+                            },
+                            DfaFetchOwnModel -> {
+                                let ownAns = answer(dupQ, "sat", timeout, tmp, true);
+                                mapInsert(results, dupQ.index, ownAns);
+                                solvedTotal <- @solvedTotal + 1
+                            },
+                        },
                         None -> (),
                     });
 
@@ -409,6 +442,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                             stillBusyRev <- Cons(q, @stillBusyRev)
                         }
                     );
+                    cachedTotal <- @cachedTotal + @postHits;
                     let budgetDef = listRev(@budgetDefRev);
                     let stillBusy = listRev(@stillBusyRev);
                     let hasBudget = match budgetDef { Nil -> false, _ -> true };
@@ -431,6 +465,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                     continue(nextDeferred, sfNextBackoffMs(backoff))
                                 },
                                 SfFallbackLocal -> {
+                                    solvedTotal <- @solvedTotal + listLen(nextDeferred);
                                     solveWaveDirect(nextDeferred, timeout, tmp, waveWorkers, wantModel, results)
                                 },
                                 _ -> continue(nextDeferred, backoff),
@@ -439,14 +474,26 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                     }
                 }
             };
-            Ok(results)
+            Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
         }
     },
 }
 
-pub def solve(queries: List Query, timeout: Int): Result (Map Int Answer) String =
+pub def solveWithStats(queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
     solveWithModel(queries, timeout, true)
+
+pub def solveCheckOnlyWithStats(queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
+    solveWithModel(queries, timeout, false)
+
+pub def solve(queries: List Query, timeout: Int): Result (Map Int Answer) String =
+    match solveWithModel(queries, timeout, true) {
+        Ok((res, _)) -> Ok(res),
+        Err(e) -> Err(e),
+    }
 
 /// Solve queries for sat/unsat/unknown status only, skipping the secondary `(get-model)` round-trip on `sat`.
 pub def solveCheckOnly(queries: List Query, timeout: Int): Result (Map Int Answer) String =
-    solveWithModel(queries, timeout, false)
+    match solveWithModel(queries, timeout, false) {
+        Ok((res, _)) -> Ok(res),
+        Err(e) -> Err(e),
+    }
