@@ -35,7 +35,11 @@ use core.layout.{
     UaZst, UaEnum, UaTransparent, UaNullNiche, UaScalarNiche, UaFieldNiche, UaStruct, UaTaggedFlat, UaTaggedOverlap
 }
 use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
-use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack, rcTypeGraphCanCache}
+use core.rc.kernel.{
+    RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack,
+    TypeGraphHit, TghCached, TghActiveAncestor, TghProvisionalRevisit,
+    rcTypeGraphCanCache, rcTypeGraphHitResult, rcTypeGraphMergeChild
+}
 use core.rc.mt_kernel.{
     ConcPublishKind, PubNone,
     rcClassifyPublishKind, rcConcIntrinsicRequiresMt, rcTyCompArgCrossesThread, rcShouldSpecializeStOnly,
@@ -1278,47 +1282,47 @@ def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
 // `ForeignPtr`-bearing owners until AFTER calls / scope bodies return so C finalizers
 // (`free`, `objc_release`, `cuMemFree`, etc.) cannot invalidate raw `Ptr` handles derived
 // from sibling fields (e.g. `CompiledKernel { handle: Option Ptr, handleOwner: Option ForeignPtr }`).
-// Linear-time DFS reachability for `ForeignPtr` across possibly-cyclic shared ADT graphs.
-// Uses Tarjan lowlink depth (`lowDepth`) gated by verified `rcTypeGraphCanCache`:
-// - Persistent `memo` stores final results keyed by `"$adt$" + adtName` (for ADT bodies)
-//   and `adtInstKey(ty)` (at the top-level wrapper).
-// - Per-query `seenProv` records nodes explored with provisional `false` in the current
-//   DFS run and conservatively returns `(false, 0)` so diamonds inside recursive cycles
-//   stay O(V + E) without polluting persistent `memo` with premature `false` entries.
-def typeContainsForeignPtrAdtName(
+// Linear-time DFS reachability for a target builtin constructor (`"ForeignPtr"` or `"Ptr"`)
+// across possibly-cyclic shared ADT graphs. All lowlink transitions (cached hit, active
+// ancestor back-edge, provisional revisit, child merge, and cache commit) are routed
+// through verified kernels `rcTypeGraphHitResult`, `rcTypeGraphMergeChild`, and
+// `rcTypeGraphCanCache` in `core.rc.kernel`.
+def typeContainsConAdtName(
     adtReg: Map String AdtInfo,
     memo: Map String Bool,
     visiting: Map String Int,
     seenProv: Map String Bool,
     depth: Int,
+    targetCon: String,
     n: String
 ): (Bool, Int) = {
-    let inf = 1000000000;
     let adtKey = "$adt$" + n;
     match mapGet(memo, adtKey) {
-        Some(v) -> (v, inf),
+        Some(v) -> rcTypeGraphHitResult(TghCached(v), depth),
         None -> match mapGet(visiting, n) {
-            Some(ancDepth) -> (false, ancDepth),
+            Some(ancDepth) -> rcTypeGraphHitResult(TghActiveAncestor(ancDepth), depth),
             None ->
-                if (mapContains(seenProv, n)) (false, 0)
+                if (mapContains(seenProv, n)) rcTypeGraphHitResult(TghProvisionalRevisit, depth)
                 else match mapGet(adtReg, n) {
-                    Some(ai) if (!ai.isCStruct) -> {
+                    Some(ai) if (!ai.isCStruct || targetCon == "Ptr") -> {
                         mapInsert(visiting, n, depth);
-                        let found = cell false;
-                        let minLow = cell inf;
-                        forEach(ai.variants, (vi: VariantInfo) -> if (!@found) {
-                            forEach(vi.fieldTypes, ft -> if (!@found) {
-                                let (f, l) = typeContainsForeignPtrDfs(adtReg, memo, visiting, seenProv, depth + 1, ft);
-                                if (f) found <- true
-                                else if (l < @minLow) minLow <- l
+                        let (initF, initL) = rcTypeGraphHitResult(TghCached(false), depth);
+                        let accF = cell initF;
+                        let accL = cell initL;
+                        forEach(ai.variants, (vi: VariantInfo) -> if (!@accF) {
+                            forEach(vi.fieldTypes, ft -> if (!@accF) {
+                                let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth + 1, targetCon, ft);
+                                let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+                                accF <- nf;
+                                accL <- nl
                             })
                         });
                         let _ = mapRemove(visiting, n);
-                        let fRes = @found;
-                        let lRes = @minLow;
+                        let fRes = @accF;
+                        let lRes = @accL;
                         if (rcTypeGraphCanCache(fRes, lRes, depth)) {
                             mapInsert(memo, adtKey, fRes);
-                            (fRes, inf)
+                            rcTypeGraphHitResult(TghCached(fRes), depth)
                         } else {
                             mapInsert(seenProv, n, true);
                             (false, lRes)
@@ -1326,64 +1330,71 @@ def typeContainsForeignPtrAdtName(
                     },
                     _ -> {
                         mapInsert(memo, adtKey, false);
-                        (false, inf)
+                        rcTypeGraphHitResult(TghCached(false), depth)
                     },
                 },
         },
     }
 }
 
-def typeContainsForeignPtrDfs(
+def typeContainsConDfs(
     adtReg: Map String AdtInfo,
     memo: Map String Bool,
     visiting: Map String Int,
     seenProv: Map String Bool,
     depth: Int,
+    targetCon: String,
     ty: Type
-): (Bool, Int) = {
-    let inf = 1000000000;
-    match ty {
-        TyVoid -> (false, inf),
-        TyVar(_) -> (false, inf),
-        TyFresh(_) -> (false, inf),
-        TyArr(_, _, _, _) -> (false, inf),
-        TyTuple(es) -> {
-            let found = cell false;
-            let minLow = cell inf;
-            forEach(es, t -> if (!@found) {
-                let (f, l) = typeContainsForeignPtrDfs(adtReg, memo, visiting, seenProv, depth, t);
-                if (f) found <- true
-                else if (l < @minLow) minLow <- l
+): (Bool, Int) = match ty {
+    TyVoid -> rcTypeGraphHitResult(TghCached(false), depth),
+    TyVar(_) -> rcTypeGraphHitResult(TghCached(false), depth),
+    TyFresh(_) -> rcTypeGraphHitResult(TghCached(false), depth),
+    TyArr(_, _, _, _) -> rcTypeGraphHitResult(TghCached(false), depth),
+    TyTuple(es) -> {
+        let (initF, initL) = rcTypeGraphHitResult(TghCached(false), depth);
+        let accF = cell initF;
+        let accL = cell initL;
+        forEach(es, t -> if (!@accF) {
+            let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth, targetCon, t);
+            let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+            accF <- nf;
+            accL <- nl
+        });
+        (@accF, @accL)
+    },
+    TyCon(n) ->
+        if (n == targetCon) rcTypeGraphHitResult(TghCached(true), depth)
+        else if (isBuiltinScalarConName(adtReg, n)
+            || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont")
+            rcTypeGraphHitResult(TghCached(false), depth)
+        else typeContainsConAdtName(adtReg, memo, visiting, seenProv, depth, targetCon, n),
+    TyComp(_, _) -> {
+        let bn = typeHeadName(ty) ?? "";
+        if (bn == "GCHandle" || bn == "CFnPtr" || bn == "Simd"
+            || (targetCon == "ForeignPtr" && bn == "CArray"))
+            rcTypeGraphHitResult(TghCached(false), depth)
+        else {
+            let (initF, initL) = rcTypeGraphHitResult(TghCached(false), depth);
+            let accF = cell initF;
+            let accL = cell initL;
+            forEach(extractTypeArgs(ty), ta -> if (!@accF) {
+                let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth, targetCon, ta);
+                let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+                accF <- nf;
+                accL <- nl
             });
-            (@found, @minLow)
-        },
-        TyCon(n) ->
-            if (n == "ForeignPtr") (true, inf)
-            else if (isBuiltinScalarConName(adtReg, n)
-                || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont") (false, inf)
-            else typeContainsForeignPtrAdtName(adtReg, memo, visiting, seenProv, depth, n),
-        TyComp(_, _) -> {
-            let bn = typeHeadName(ty) ?? "";
-            if (bn == "GCHandle" || bn == "CFnPtr" || bn == "Simd" || bn == "CArray") (false, inf)
+            let af0 = @accF;
+            let al0 = @accL;
+            if (af0) (af0, al0)
+            else if (bn == "" || bn == "Cell" || bn == "MutArray" || bn == "ImmArray"
+                || bn == "MVar" || bn == "Chan" || bn == "Actor" || bn == "Task"
+                || bn == "CArray") (af0, al0)
             else {
-                let found = cell false;
-                let minLow = cell inf;
-                forEach(extractTypeArgs(ty), ta -> if (!@found) {
-                    let (f, l) = typeContainsForeignPtrDfs(adtReg, memo, visiting, seenProv, depth, ta);
-                    if (f) found <- true
-                    else if (l < @minLow) minLow <- l
-                });
-                if (@found) (true, inf)
-                else if (bn == "" || bn == "Cell" || bn == "MutArray" || bn == "ImmArray"
-                    || bn == "MVar" || bn == "Chan" || bn == "Actor" || bn == "Task") (false, @minLow)
-                else {
-                    let (f2, l2) = typeContainsForeignPtrAdtName(adtReg, memo, visiting, seenProv, depth, bn);
-                    if (f2) (true, inf)
-                    else (false, if (l2 < @minLow) l2 else @minLow)
-                }
+                let (f2, l2) = typeContainsConAdtName(adtReg, memo, visiting, seenProv, depth, targetCon, bn);
+                rcTypeGraphMergeChild(af0, al0, f2, l2)
             }
-        },
-    }
+        }
+    },
 }
 
 pub def adtTypeContainsForeignPtr(adtReg: Map String AdtInfo, memo: Map String Bool, ty: Type): Bool = {
@@ -1391,7 +1402,19 @@ pub def adtTypeContainsForeignPtr(adtReg: Map String AdtInfo, memo: Map String B
     match mapGet(memo, key) {
         Some(v) -> v,
         None -> {
-            let (v, _) = typeContainsForeignPtrDfs(adtReg, memo, mapNew(), mapNew(), 0, ty);
+            let (v, _) = typeContainsConDfs(adtReg, memo, mapNew(), mapNew(), 0, "ForeignPtr", ty);
+            mapInsert(memo, key, v);
+            v
+        },
+    }
+}
+
+pub def adtTypeContainsPtr(adtReg: Map String AdtInfo, memo: Map String Bool, ty: Type): Bool = {
+    let key = adtInstKey(ty);
+    match mapGet(memo, key) {
+        Some(v) -> v,
+        None -> {
+            let (v, _) = typeContainsConDfs(adtReg, memo, mapNew(), mapNew(), 0, "Ptr", ty);
             mapInsert(memo, key, v);
             v
         },

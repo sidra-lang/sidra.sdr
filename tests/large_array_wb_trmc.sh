@@ -448,6 +448,29 @@ def parse_fns(txt: str) -> dict[str, str]:
 pre_fns = parse_fns(pre_ir)
 opt_fns = parse_fns(opt_ir)
 
+def build_call_graph(fns: dict[str, str]) -> dict[str, set[str]]:
+    known = set(fns.keys())
+    return {
+        k: set(re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)) & known
+        for k, body in fns.items()
+    }
+
+def find_call_cycle(graph: dict[str, set[str]], start: str) -> list[str] | None:
+    pending = [(nxt, [start, nxt]) for nxt in graph.get(start, ())]
+    seen = set()
+    while pending:
+        node, path = pending.pop()
+        if node == start:
+            return path
+        if node in seen:
+            continue
+        seen.add(node)
+        for nxt in graph.get(node, ()):
+            pending.append((nxt, path + [nxt]))
+    return None
+
+opt_graph = build_call_graph(opt_fns)
+
 m_custom = re.search(r'^(define [^\n]*customTrmcMap[^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
 assert m_custom is not None, "missing customTrmcMap in pre-O2 IR"
 cbody = m_custom.group(1)
@@ -460,8 +483,8 @@ for fn_pat in [r"heavyTrmcListMap", r"dynTailListAppend"]:
     for fn_nm, body in matched:
         assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(fn_nm), body) is None, f"unexpected self-call in {fn_nm}:\n{body}"
         assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_nm}:\n{body}"
-        # Trace all `std.list.*` callees invoked by the wrapper and verify they contain no non-tail
-        # recursion in pre-O2 IR and zero self-calls after LLVM -O2 lowering.
+        # Trace all `std.list.*` callees invoked by the wrapper and verify no non-tail recursion
+        # in pre-O2 IR and zero call cycles (including `.cold.*` split functions) after LLVM -O2.
         callees = sorted(set(
             c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)
             if c.startswith("__sdr_fn_std.list.")
@@ -477,9 +500,11 @@ for fn_pat in [r"heavyTrmcListMap", r"dynTailListAppend"]:
                 if re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), line):
                     assert "tail call" in line, f"non-tail self-call in {c}: {line}"
             if c in opt_fns:
-                assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), opt_fns[c]) is None, (
-                    f"{c} still has self-call after -O2:\n{opt_fns[c]}"
-                )
+                cyc = find_call_cycle(opt_graph, c)
+                assert cyc is None, f"{c} still has recursive call cycle after -O2: {cyc}"
+        if fn_nm in opt_fns:
+            cyc = find_call_cycle(opt_graph, fn_nm)
+            assert cyc is None, f"{fn_nm} still has recursive call cycle after -O2: {cyc}"
 PYEOF
 
 # 4. Execute end-to-end under pure Perceus RC to verify large-array/Bytes/parTabulate/TRMC soundness

@@ -31965,55 +31965,79 @@ def parse_fns(txt: str) -> dict[str, str]:
         out[m.group(1)] = m.group(2)
     return out
 
+def build_call_graph(fns: dict[str, str]) -> dict[str, set[str]]:
+    known = set(fns.keys())
+    return {
+        k: set(re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)) & known
+        for k, body in fns.items()
+    }
+
+def find_call_cycle(graph: dict[str, set[str]], start: str) -> list[str] | None:
+    pending = [(nxt, [start, nxt]) for nxt in graph.get(start, ())]
+    seen = set()
+    while pending:
+        node, path = pending.pop()
+        if node == start:
+            return path
+        if node in seen:
+            continue
+        seen.add(node)
+        for nxt in graph.get(node, ()):
+            pending.append((nxt, path + [nxt]))
+    return None
+
 pre_fns = parse_fns(pre_ir)
 opt_fns = parse_fns(opt_ir)
+pre_graph = build_call_graph(pre_fns)
+opt_graph = build_call_graph(opt_fns)
 
 for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj", "customTrmcLocalImmArray"]:
     sym = "__sdr_fn_" + fn_nm
     assert sym in pre_fns, f"missing {fn_nm} in list_o1_j1.ll"
     body = pre_fns[sym]
     assert "trmc.loop" in body, f"{sym} missing trmc.loop:\n{body}"
-    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(sym), body) is None, f"{sym} still has recursive self-call:\n{body}"
+    cyc = find_call_cycle(pre_graph, sym)
+    assert cyc is None, f"{sym} has recursive call cycle in pre-O2 IR: {cyc}"
 
-# Every `ImmBytes` specialization of `revLoop` / `listMap` / `listFilter` / `listAppend` / `concatChunkLists`
-# must already be lowered to an iterative loop in pre-O2 IR (0 self-calls), so Perceus's deferred
-# `ForeignPtr` drops never block LLVM TCO.
-imm_rev_found = 0
-for name, body in pre_fns.items():
-    if "ImmBytes" in name and any(
-        name.startswith(p) for p in (
-            "__sdr_fn_std.list.revLoop",
-            "__sdr_fn_std.list.listMap",
-            "__sdr_fn_std.list.listFilter",
-            "__sdr_fn_std.list.listAppend",
-            "__sdr_fn_std.conc.concatChunkLists",
-        )
-    ):
-        if name.startswith("__sdr_fn_std.list.revLoop"):
-            imm_rev_found += 1
-        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
-            f"pre-O2 {name} still has recursive self-call:\n{body}"
-        )
-assert imm_rev_found >= 1 or any("ImmBytes" in nm and "joinrec" in bd for nm, bd in pre_fns.items()), (
-    "expected ImmBytes revLoop or inlined joinrec loop in pre-O2 IR"
+# Match actual specialized `revLoop` definitions for `ForeignPtr`-bearing elements (hex-mangled
+# `std.bytes.ImmBytes` = `7374642e62797465732e496d6d4279746573`, `ForeignPtr`, or tuples thereof)
+# and require >= 3 concrete specializations (ImmBytes, (Ptr, ForeignPtr), (Ptr, ImmBytes)) with
+# 0 call cycles already in pre-O2 IR (no fallback!).
+IMM_BYTES_HEX = "7374642e62797465732e496d6d4279746573"
+fp_rev_loops = [
+    name for name in pre_fns
+    if name.startswith("__sdr_fn_std.list.revLoop")
+    and (IMM_BYTES_HEX in name or "ImmBytes" in name or "ForeignPtr" in name)
+]
+assert len(fp_rev_loops) >= 3, (
+    f"expected >=3 ForeignPtr/ImmBytes revLoop specializations in pre-O2 IR, got {len(fp_rev_loops)}: {fp_rev_loops}"
 )
+for name in fp_rev_loops:
+    assert "joinrec" in pre_fns[name], f"pre-O2 {name} missing joinrec loop:\n{pre_fns[name]}"
+    cyc = find_call_cycle(pre_graph, name)
+    assert cyc is None, f"pre-O2 {name} has call cycle: {cyc}"
 
-# After LLVM -O2, every surviving `std.list.{revLoop,listMap,listFilter,listAppend}*` and
-# `std.conc.concatChunkLists*` helper must have 0 recursive self-calls.
-for name, body in opt_fns.items():
+# After LLVM -O2, build the full direct call graph (including `.cold.*` split functions) and
+# verify EVERY surviving `std.list.{revLoop,listRev,listMap,listFilter,listAppend}*` and
+# `std.conc.concatChunkLists*` helper has 0 call cycles.
+opt_targets = [
+    name for name in opt_fns
     if any(
         name.startswith(p) for p in (
             "__sdr_fn_std.list.revLoop",
+            "__sdr_fn_std.list.listRev",
             "__sdr_fn_std.list.listMap",
             "__sdr_fn_std.list.listFilter",
             "__sdr_fn_std.list.listAppend",
             "__sdr_fn_std.conc.concatChunkLists",
         )
-    ):
-        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
-            f"post-O2 {name} still has recursive self-call:\n{body}"
-        )
-print("OK: P6.5 128 KiB fiber O(1)-stack, ImmBytes revLoop, & custom TRMC IR invariants verified")
+    )
+]
+assert len(opt_targets) >= 1, "expected surviving std.list/concatChunkLists helpers in post-O2 IR"
+for name in opt_targets:
+    cyc = find_call_cycle(opt_graph, name)
+    assert cyc is None, f"post-O2 {name} participates in recursive call cycle (incl. .cold): {cyc}"
+print(f"OK: P6.5 128 KiB fiber O(1)-stack, {len(fp_rev_loops)} FP/ImmBytes revLoops, & 0 post-O2 call cycles verified")
 PYEOF
 
 # 128 KiB fiber `ForeignPtr` finalizer-timing & zero-leak regression across `listMap`, `parRange`, `listFilter`, `listAppend`
@@ -32298,6 +32322,101 @@ assert r.returncode == 0, f"self_diamond_d24 failed:\n{r.stdout}\n{r.stderr}"
 assert dt < 5.0, f"self_diamond_d24 took {dt:.3f}s (expected linear <5s)"
 print(f"OK: P6.5 self_diamond_d24 compiled in {dt:.3f}s")
 PYEOF
+
+# P1-2 SCC cache soundness regression: exhaustively test all 4,096 3-node directed graphs x 6 query orders
+# (incl. graph 522: A -> B, B -> A, A -> ForeignPtr) and positive/negative 28-layer cyclic diamonds against
+# production `core.rc.classify.adtTypeContainsForeignPtr`.
+cat > "$T100_DIR/scc_fp_graph.sdr" << 'EOF'
+use ast.{Type, TyCon, TyTuple, TyComp, ScmMono}
+use infer.unify.{AdtInfo, VariantInfo}
+use core.rc.classify.{adtTypeContainsForeignPtr}
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.str.{intToStr}
+
+def putAdt(reg: Map String AdtInfo, name: String, fields: List Type): Void = {
+    let v = VariantInfo { vname: name, tag: 0, fieldNames: None, fieldTypes: fields, ctorScm: ScmMono(TyCon(name)) };
+    mapInsert(reg, name, AdtInfo { adtName: name, typeParams: Nil, variants: [v], isCStruct: false, isOpaque: false })
+}
+def nodeNm(i: Int): String = if (i == 0) "A" else if (i == 1) "B" else "C"
+def bitSet(m: Int, i: Int): Bool = (m >> i) % 2 == 1
+def rowFields(m: Int, i: Int): List Type = {
+    let base = if (bitSet(m, 9 + i)) [TyCon("ForeignPtr")] else Nil;
+    for (j = 2, fs = base) {
+        if (j < 0) fs else continue(j - 1, if (bitSet(m, 3 * i + j)) Cons(TyCon(nodeNm(j)), fs) else fs)
+    }
+}
+def oracleReach(m: Int, i: Int): Bool =
+    bitSet(m, 9 + i) || for (j = 0) {
+        if (j >= 3) false
+        else if (bitSet(m, 3 * i + j) && (bitSet(m, 9 + j) || for (k = 0) {
+            if (k >= 3) false
+            else if (bitSet(m, 3 * j + k) && bitSet(m, 9 + k)) true
+            else continue(k + 1)
+        })) true
+        else continue(j + 1)
+    }
+
+pub def main(): Void = {
+    for (m = 0) {
+        if (m < 4096) {
+            let reg: Map String AdtInfo = mapNew();
+            for (i = 0) { if (i < 3) { putAdt(reg, nodeNm(i), rowFields(m, i)); continue(i + 1) } };
+            for (q = 0) {
+                if (q < 6) {
+                    let memo: Map String Bool = mapNew();
+                    for (s = 0) {
+                        if (s < 3) {
+                            let i = (q + (q / 3 + 1) * s) % 3;
+                            let hit = adtTypeContainsForeignPtr(reg, memo, TyCon(nodeNm(i)));
+                            if (hit != oracleReach(m, i)) panic("wrong root " + intToStr(m));
+                            for (j = 0) {
+                                if (j < 3) {
+                                    match mapGet(memo, "$adt$" + nodeNm(j)) {
+                                        Some(b) -> if (b != oracleReach(m, j)) panic("wrong cache " + intToStr(m)),
+                                        None -> (),
+                                    };
+                                    continue(j + 1)
+                                }
+                            };
+                            continue(s + 1)
+                        }
+                    };
+                    continue(q + 1)
+                }
+            };
+            continue(m + 1)
+        }
+    };
+    for (p = 0) {
+        if (p < 2) {
+            let reg: Map String AdtInfo = mapNew();
+            let memo: Map String Bool = mapNew();
+            let root = TyCon("Root");
+            let leaf = if (p == 0) TyCon("Int") else TyCon("ForeignPtr");
+            putAdt(reg, "Root", [TyCon("D28"), leaf]);
+            putAdt(reg, "D0", [root]);
+            for (i = 1) {
+                if (i <= 28) {
+                    let prev = TyCon("D" + intToStr(i - 1));
+                    putAdt(reg, "D" + intToStr(i), [TyTuple([prev, TyComp(TyCon("Cell"), prev)])]);
+                    continue(i + 1)
+                }
+            };
+            if (adtTypeContainsForeignPtr(reg, memo, root) != (p == 1)) panic("wrong cyclic root");
+            for (i = 0) {
+                if (i <= 28) {
+                    if (adtTypeContainsForeignPtr(reg, memo, TyCon("D" + intToStr(i))) != (p == 1)) panic("wrong cyclic node");
+                    continue(i + 1)
+                }
+            };
+            continue(p + 1)
+        }
+    };
+    printLn("SCC_FP_GRAPH_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" "$T100_DIR/scc_fp_graph.sdr" -o "$T100_DIR/scc_fp_graph$EXE_EXT"
+assert_eq "p65_scc_fp_graph" "SCC_FP_GRAPH_OK" "$("$T100_DIR/scc_fp_graph$EXE_EXT")"
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.

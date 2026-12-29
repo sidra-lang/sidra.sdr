@@ -4533,6 +4533,9 @@ def _submit_d1_rc_scope_demote(
         "rcLetBorrowSafeAcrossRec",
         "rcLetSuffixHasRecTailStep",
         "rcTypeGraphCanCache",
+        "rcTypeGraphHitResult",
+        "rcTypeGraphMergeChild",
+        "rcTypeIsUnownedPtr",
         "rcTailRecO2ShouldLower",
     ]
 
@@ -4602,6 +4605,30 @@ def _submit_d1_rc_scope_demote(
             "= found || lowDepth >= myDepth",
             "= lowDepth >= myDepth",
             "rcTypeGraphCanCache",
+        ),
+        (
+            "type_graph_hit_anc_uses_inf",
+            "    TghActiveAncestor(ancDepth) -> (false, ancDepth),",
+            "    TghActiveAncestor(ancDepth) -> (false, 9223372036854775807),",
+            "rcTypeGraphHitResult",
+        ),
+        (
+            "type_graph_hit_prov_uses_inf",
+            "    TghProvisionalRevisit -> (false, 0),",
+            "    TghProvisionalRevisit -> (false, 9223372036854775807),",
+            "rcTypeGraphHitResult",
+        ),
+        (
+            "type_graph_merge_ignores_child_low",
+            "  else (false, if (childLow < accLow) childLow else accLow)",
+            "  else (false, accLow)",
+            "rcTypeGraphMergeChild",
+        ),
+        (
+            "type_is_unowned_ptr_ignores_fp",
+            "= hasPtr && !hasForeignPtr",
+            "= hasPtr",
+            "rcTypeIsUnownedPtr",
         ),
         (
             "tailrec_o2_ignore_dead_fp_owner",
