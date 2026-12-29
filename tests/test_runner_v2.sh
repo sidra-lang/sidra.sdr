@@ -390,7 +390,7 @@ import json, os, pathlib
 p5 = pathlib.Path("'"$P5"'")
 if os.name == "nt":
     import sys
-    prog = json.dumps(sys.executable)
+    prog = json.dumps(sys.executable, ensure_ascii=False)
     args = "[\"-c\", \"import time; open(\x27started\x27, \x27w\x27).write(\x271\x27); time.sleep(3.5); open(\x27survived\x27, \x27w\x27).write(\x271\x27)\"]"
 else:
     prog = "\"/bin/sh\""
