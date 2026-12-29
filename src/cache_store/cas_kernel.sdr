@@ -1,0 +1,116 @@
+// Spec-First verified decision kernels for Global CAS & Single-Flight (`cache_store.cas_kernel`).
+//
+// Pure single source of truth wired directly into:
+//   - `src/sidra.sdr` (CLI / `SIDRA_NO_CAS` cache enablement)
+//   - `src/verify/solver*.sdr` (soundness gate: only unbounded `unsat` proofs enter CAS)
+//   - `src/cache_store/single_flight.sdr` (lock-free hit / owner / bounded-wait / fallback state machine)
+
+/// Single source of truth for whether caching is enabled for a compiler invocation.
+/// Soundness invariants:
+///   1. Explicit CLI `--no-cache` or env `SIDRA_NO_CAS=1` ALWAYS disables caching.
+///   2. Non-verify `--freestanding` builds disable object caching (runtime freestanding IR safety).
+///   3. `verify` keeps proof caching active even under `--freestanding` unless explicitly disabled.
+pub verified def casCacheEnabled(
+    cliNoCache: Bool,
+    envNoCas: Bool,
+    freestanding: Bool,
+    isVerify: Bool
+): Bool
+    ensures r -> (cliNoCache ==> !r)
+    ensures r -> (envNoCas ==> !r)
+    ensures r -> ((freestanding && !isVerify) ==> !r)
+    ensures r -> ((!cliNoCache && !envNoCas && isVerify) ==> r)
+    ensures r -> ((!cliNoCache && !envNoCas && !freestanding) ==> r)
+= !cliNoCache && !envNoCas && (!freestanding || isVerify)
+
+/// Single source of truth for whether a verification query outcome may be admitted to the
+/// global verify CAS.
+/// Soundness invariants:
+///   1. Non-`unsat` outcomes (`sat`, `unknown`, `timeout`, solver error) NEVER enter CAS.
+///   2. Bounded-ADT results NEVER enter the unbounded proof CAS.
+///   3. Disabled cache mode (`--no-cache` / `SIDRA_NO_CAS=1`) NEVER writes to CAS.
+pub verified def casVerifyResultCacheable(
+    isUnsat: Bool,
+    usedBoundedAdt: Bool,
+    cacheEnabled: Bool
+): Bool
+    ensures r -> (!isUnsat ==> !r)
+    ensures r -> (usedBoundedAdt ==> !r)
+    ensures r -> (!cacheEnabled ==> !r)
+    ensures r -> ((isUnsat && !usedBoundedAdt && cacheEnabled) ==> r)
+= isUnsat && !usedBoundedAdt && cacheEnabled
+
+/// Single-Flight coordination decision returned on each step of a cold-key lookup.
+pub data SfAction {
+    /// Artifact is already atomically published on disk — use it directly with zero compute.
+    SfUseCached,
+    /// Caller acquired the exclusive Single-Flight lock — compile/solve and publish atomically.
+    SfRunAsOwner,
+    /// Another process owns the key — sleep `ms` milliseconds (without holding a Jobserver slot) and re-check.
+    SfWaitAndRetry(Int),
+    /// Bounded wait exhausted or lock subsystem unavailable — compute locally into private tmp and publish atomically.
+    SfFallbackLocal,
+}
+
+/// Deterministic bounded exponential backoff for Single-Flight waiters (5ms -> 10ms -> 20ms -> 40ms -> 50ms).
+pub verified def sfNextBackoffMs(curMs: Int): Int
+    requires curMs >= 1 && curMs <= 50
+    ensures r -> r >= curMs && r <= 50
+    ensures r -> (curMs < 50 ==> r > curMs)
+    ensures r -> (curMs == 50 ==> r == 50)
+= {
+    let doubled = curMs * 2;
+    if (doubled > 50) 50 else doubled
+}
+
+/// Pure Single-Flight state-transition decision kernel.
+/// Invariants:
+///   1. An already-published artifact ALWAYS returns `SfUseCached` (never waits or recomputes).
+///   2. Acquiring the exclusive Single-Flight lock on a missing artifact ALWAYS returns `SfRunAsOwner`.
+///   3. Lock subsystem errors or reaching `maxWaitMs` ALWAYS fall back locally (`SfFallbackLocal`),
+///      guaranteeing bounded wait and zero livelock.
+///   4. Every `SfWaitAndRetry(ms)` strictly advances `elapsedMs` (`1 <= ms <= 50`) and never
+///      overshoots `maxWaitMs`.
+pub verified def sfDecideAction(
+    artifactReady: Bool,
+    lockAcquired: Bool,
+    lockError: Bool,
+    elapsedMs: Int,
+    maxWaitMs: Int,
+    currentBackoffMs: Int
+): SfAction
+    requires elapsedMs >= 0 && elapsedMs <= 3600000
+    requires maxWaitMs >= 0 && maxWaitMs <= 3600000
+    requires currentBackoffMs >= 1 && currentBackoffMs <= 50
+    ensures r -> match r {
+        SfUseCached -> artifactReady,
+        SfRunAsOwner -> !artifactReady && lockAcquired,
+        SfFallbackLocal -> !artifactReady && !lockAcquired && (lockError || elapsedMs >= maxWaitMs),
+        SfWaitAndRetry(ms) ->
+            !artifactReady && !lockAcquired && !lockError
+            && elapsedMs < maxWaitMs
+            && ms >= 1 && ms <= 50
+            && ms <= maxWaitMs - elapsedMs,
+    }
+= if (artifactReady) {
+    SfUseCached
+} else if (lockAcquired) {
+    SfRunAsOwner
+} else if (lockError || elapsedMs >= maxWaitMs) {
+    SfFallbackLocal
+} else {
+    let rem = maxWaitMs - elapsedMs;
+    let step = if (currentBackoffMs < rem) currentBackoffMs else rem;
+    SfWaitAndRetry(step)
+}
+
+/// Map 3 lowercase hex nibbles (`0..15`) bijectively onto the 4096 fixed Single-Flight lock stripes.
+pub verified def sfStripeIndex(n0: Int, n1: Int, n2: Int): Int
+    requires n0 >= 0 && n0 < 16
+    requires n1 >= 0 && n1 < 16
+    requires n2 >= 0 && n2 < 16
+    ensures r -> r >= 0 && r < 4096
+    ensures r -> (r / 256) == n0
+    ensures r -> ((r / 16) % 16) == n1
+    ensures r -> (r % 16) == n2
+= n0 * 256 + n1 * 16 + n2

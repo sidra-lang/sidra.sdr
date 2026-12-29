@@ -1,18 +1,23 @@
 // Only immutable SMT input and indexed outcomes cross the worker boundary.
-use std.control.forEach
+use std.control.{forEach, all}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen, listRev, listMap, listFilter}
-use std.str.{intToStr, strStartsWith, strTrim, strSplitChar}
+use std.list.{listLen, listRev, listMap, listFilter, listAppend}
+use std.str.{intToStr, strStartsWith, strTrim, strSplitChar, strJoin}
 use std.path.{pathBasename, pathJoin}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapValues}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use ast.sortUniqueStrings
+use fast_hash.fastHash128Hex
 use par_pool.parMapItems
 use sys.fs.{mkdirAll, removeFile}
 use sys.proc.{command, runTimeout, Exited}
 use sys.time.monotonicNanos
 use host_path.sidraHomeDir
 use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, resolveWorkerMaxJobs}
+use cache_store.{sidraVerifyLockDir, casVerifyResultCacheable, SfHit, SfComputed, withSingleFlight}
+use jobserver.{clampWorkersToJobserver, withGlobalJobSlot}
+use verify.solver.session.{ProofEntry, proofKey, hasProof, publishProof}
 
 pub data Query {
     index: Int,
@@ -20,6 +25,7 @@ pub data Query {
     bin: String,
     body: String,
     modelDecls: String,
+    proofEntry: Option ProofEntry,
 }
 
 pub data Answer {
@@ -107,7 +113,7 @@ def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String Stri
         let grace = 2000;
         let maxMs = 9223372036854775807;
         let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
-        let result = runTimeout(command(q.bin, args), limit);
+        let result = withGlobalJobSlot(() -> runTimeout(command(q.bin, args), limit));
         let _ = removeFile(path);
         match result {
             Err(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
@@ -154,25 +160,107 @@ def answer(q: Query, st: String, timeout: Int, tmp: String, wantModel: Bool): An
         }
     } else Unknown
 
-def runJob(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) =
+def publishIfUnsat(q: Query, ans: Answer): Void = match ans {
+    Unsat -> match q.proofEntry {
+        Some(_) if (casVerifyResultCacheable(true, false, true)) -> publishProof(q.proofEntry),
+        _ -> (),
+    },
+    _ -> (),
+}
+
+def runJobDirect(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) =
     match invoke(job, timeout, tmp, false) {
         Err(e) -> match job.batch {
             Nil -> [(job.first.index, InvocationError(e))],
             batch -> listMap(batch, q -> (q.index, InvocationError(e))),
         },
         Ok(out) -> match job.batch {
-            Nil -> [(job.first.index, answer(job.first, out, timeout, tmp, wantModel))],
+            Nil -> {
+                let ans = answer(job.first, out, timeout, tmp, wantModel);
+                publishIfUnsat(job.first, ans);
+                [(job.first.index, ans)]
+            },
             batch -> match statuses(batch, out) {
                 None -> Nil,
-                Some(pairs) -> listMap(pairs, ((q, st)) -> (q.index, answer(q, st, timeout, tmp, wantModel))),
+                Some(pairs) -> listMap(pairs, ((q, st)) -> {
+                    let ans = answer(q, st, timeout, tmp, wantModel);
+                    publishIfUnsat(q, ans);
+                    (q.index, ans)
+                }),
             },
         },
     }
 
+def verifySfMaxWaitMs(timeout: Int): Int =
+    if (timeout > 60000) 60000
+    else if (timeout < 1000) 5000
+    else if (timeout > 25000) 50000
+    else timeout * 2 + 2000
+
+def collectBatchProofKeys(batch: List Query): Option (List String) = {
+    let ok = cell true;
+    let keysRev: Cell (List String) = cell Nil;
+    forEach(batch, (q: Query) -> match q.proofEntry {
+        Some(pe) -> keysRev <- Cons(proofKey(pe), @keysRev),
+        None -> ok <- false,
+    });
+    if (@ok) Some(sortUniqueStrings(@keysRev)) else None
+}
+
+def runJob(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) = {
+    let sfWait = verifySfMaxWaitMs(timeout);
+    let lockDir = sidraVerifyLockDir();
+    match job.batch {
+        Nil -> match job.first.proofEntry {
+            None -> runJobDirect(job, timeout, tmp, wantModel),
+            Some(pe) -> match withSingleFlight(
+                lockDir,
+                proofKey(pe),
+                sfWait,
+                () -> hasProof(Some(pe)),
+                () -> runJobDirect(job, timeout, tmp, wantModel)
+            ) {
+                SfHit(_) -> [(job.first.index, Unsat)],
+                SfComputed(pairs) -> pairs,
+            },
+        },
+        batch -> match collectBatchProofKeys(batch) {
+            None -> runJobDirect(job, timeout, tmp, wantModel),
+            Some(sortedKeys) -> {
+                let batchKey = fastHash128Hex(strJoin(sortedKeys, "\n"));
+                match withSingleFlight(
+                    lockDir,
+                    batchKey,
+                    sfWait,
+                    () -> all(batch, (q: Query) -> hasProof(q.proofEntry)),
+                    () -> {
+                        let cachedRev: Cell (List (Int, Answer)) = cell Nil;
+                        let remRev: Cell (List Query) = cell Nil;
+                        forEach(batch, (q: Query) ->
+                            if (hasProof(q.proofEntry)) cachedRev <- Cons((q.index, Unsat), @cachedRev)
+                            else remRev <- Cons(q, @remRev)
+                        );
+                        let rem = listRev(@remRev);
+                        let solved = match rem {
+                            Nil -> Nil,
+                            Cons(single, Nil) -> runJobDirect(Job { batch: Nil, first: single }, timeout, tmp, wantModel),
+                            Cons(firstQ, _) -> runJobDirect(Job { batch: rem, first: firstQ }, timeout, tmp, wantModel),
+                        };
+                        listAppend(listRev(@cachedRev), solved)
+                    }
+                ) {
+                    SfHit(_) -> listMap(batch, (q: Query) -> (q.index, Unsat)),
+                    SfComputed(pairs) -> pairs,
+                }
+            },
+        },
+    }
+}
+
 def dispatch(jobs: List Job, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
     parMapItems(
         jobs,
-        maxJobs,
+        clampWorkersToJobserver(maxJobs),
         j -> runJob(j, timeout, tmp, wantModel),
         pairs -> forEach(pairs, ((i, a)) -> mapInsert(results, i, a))
     )

@@ -19,12 +19,13 @@ use fast_hash.{
     statCachedFileHash128Binary, setActiveCacheWorktreeRoot, getActiveCacheWorktreeRootCanon, toForwardSep
 }
 use std.conc.{
-    MVar, spawn, waitAll,
-    atomicNew, atomicLoad, atomicStore,
+    MVar, AtomicInt, spawn, waitAll,
+    atomicNew, atomicLoad, atomicStore, atomicAdd,
     mvarNew, mvarTake, mvarPut,
     chanNew, chanSend, chanRecv, chanClose
 }
 use par_pool.resolveJobsClamped
+use jobserver.{clampWorkersToJobserver, withGlobalJobSlot}
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use std.codec.{VBool, VInt as JsonVInt, VStr, VArr, VObj}
 use json.stringify as jsonStringify
@@ -36,7 +37,9 @@ use cache_store.{
     shardedPath, shardedCguObjPath, compilerFingerprintForExe, compilerGenIdForFp,
     genCguDir, genProjDepsDir, sharedNativeDir,
     ensureActiveGen, lazyTouchCacheFile,
-    sidraGlobalCacheDir, sidraBuildCacheDir, cacheMaxBytesDefault, evictScriptCacheSafe,
+    sidraGlobalCacheDir, sidraBuildCacheDir, sidraBuildLockDir, casDisabledByEnv,
+    casCacheEnabled, SfHit, SfComputed, withSingleFlight,
+    cacheMaxBytesDefault, evictScriptCacheSafe,
     printCacheStatus, runCacheGcCli, runCacheCleanCli
 }
 use sys.io.{eprintLn, readStdinAll}
@@ -887,7 +890,8 @@ def parseCliArgs(): Result CliOpts String = {
             optSingleCgu: @singleCgu,
             // Freestanding object builds bypass incremental caches. The
             // verify command instead keys proofs on the actual SMT input.
-            optNoCache: @noCache || (@freestanding && subOpt != Some("verify")),
+            // `SIDRA_NO_CAS=1` acts identically to `--no-cache`.
+            optNoCache: !casCacheEnabled(@noCache, casDisabledByEnv(), @freestanding, subOpt == Some("verify")),
             optNoProject: @noProject,
             optNative: @native,
             optContracts: @contractMode,
@@ -2437,7 +2441,7 @@ def linkNativeBinaryEx(
         nativeSysLibArgs(),
         ["-o", outBin]
     ]);
-    let rc = runHostProcCwd(ccProg, linkArgs, envVars, cwdOpt);
+    let rc = withGlobalJobSlot(() -> runHostProcCwd(ccProg, linkArgs, envVars, cwdOpt));
     if (rc == 0) onLinkOk();
     let rcStrip = if (rc == 0) stripNativeBinaryIfNeeded(outBin, hostOs(), debugInfo, effStrip) else 0;
     let rcDsym =
@@ -2655,7 +2659,7 @@ def emitTargetObjFromIrOptEx(
     writeFile(tmpLl, llText)?;
     let optArg = trimLeadingSpace(optFlag);
     let bcArgs = if (emitBitcode) ["-emit-llvm"] else Nil;
-    let rc =
+    let rc = withGlobalJobSlot(() ->
         if (target == "ios" || target == "ios-sim") {
             let (devDir, sdk, iosClang) = resolveIosClangInfo(target);
             let triple = "arm64-apple-ios16.0" + (if (target == "ios-sim") "-simulator" else "");
@@ -2676,7 +2680,8 @@ def emitTargetObjFromIrOptEx(
                 ["-Wno-override-module", "-x", "ir", "-c", tmpLl, "-o", outObj]
             ]);
             runHostProc(resolveNativeCc(), args, nativeEnvVars())
-        };
+        }
+    );
     let _ = removeFile(tmpLl);
     if (rc == 0) Ok(())
     else Err("C/LLVM backend failed while compiling " + (if (emitBitcode) "bitcode '" else "object '") + outObj + "' for target '" + target + "'")
@@ -3357,7 +3362,7 @@ data AppleObject { path: String, digest: String }
 
 def compileAppleObject(prefix: String, src: String, path: String): Result String String = {
     let cmd = prefix + " -c " + shellQuote(src) + " -o " + shellQuote(path);
-    let rc = runHostProc("/bin/sh", ["-c", cmd], Nil);
+    let rc = withGlobalJobSlot(() -> runHostProc("/bin/sh", ["-c", cmd], Nil));
     if (rc != 0) Err("Clang failed compiling '" + src + "' (exit " + intToStr(rc) + ")")
     else if (hostLstatKind(path) != 1 || fileSizeOrNeg(path) <= 0) Err("Missing native object for '" + src + "'")
     else Ok(path)
@@ -3701,6 +3706,8 @@ data PendingCcJob {
     pjIr: String,
     pjTmpObj: String,
     pjDstObj: String,
+    pjCacheKey: String,
+    pjLockDir: String,
     pjProg: String,
     pjArgs: List String,
     pjEnv: List (String, String),
@@ -3710,6 +3717,8 @@ def makeCompileIrJobWithHost(
     cguIr: String,
     tmpObjPath: String,
     dstObjPath: String,
+    cacheKey: String,
+    lockDir: String,
     target: String,
     optLevel: String,
     optDebug: Bool,
@@ -3730,6 +3739,8 @@ def makeCompileIrJobWithHost(
         pjIr: cguIr,
         pjTmpObj: tmpObjPath,
         pjDstObj: dstObjPath,
+        pjCacheKey: cacheKey,
+        pjLockDir: lockDir,
         pjProg: prog,
         pjArgs: args,
         pjEnv: env,
@@ -3772,64 +3783,85 @@ def makeCompileIrJobWithHost(
     }
 }
 
-def runOnePendingCcJob(j: PendingCcJob, spawnLockOpt: Option (MVar Void)): Option String = {
-    let c0 = cmdStdio(command(j.pjProg, j.pjArgs), Piped, Inherit, Inherit);
-    let c1 = match j.pjEnv { Nil -> c0, evs -> cmdEnv(c0, evs) };
-    // Serialize pipe creation + FD_CLOEXEC + spawn across workers so no sibling spawn on Darwin
-    // can inherit another worker's pipe write FD before FD_CLOEXEC is applied.
-    let spawnRes = match spawnLockOpt {
-        Some(mu) -> {
-            let _ = mvarTake(mu);
-            let r = procSpawn(c1);
-            mvarPut(mu, ());
-            r
-        },
-        None -> procSpawn(c1),
-    };
-    match spawnRes {
-        Err(e) -> {
-            let _ = removeFile(j.pjTmpObj);
-            Some("Failed to spawn LLVM backend '" + j.pjProg + "': " + e)
-        },
-        Ok(child) -> {
-            let writeErrOpt = match childStdin(child) {
-                Some(inPipe) -> {
-                    let wr = pipeWrite(inPipe, j.pjIr);
-                    pipeClose(inPipe);
-                    match wr {
-                        Ok(()) -> None,
-                        Err(we) -> Some(we),
-                    }
-                },
-                None -> Some("Failed to open stdin pipe for LLVM backend"),
-            };
-            let waitRes = childWait(child);
-            match waitRes {
-                Ok(Exited(0)) -> match writeErrOpt {
-                    Some(we) -> {
-                        let _ = removeFile(j.pjTmpObj);
-                        Some("C/LLVM backend stdin pipe failed while compiling CGU object: " + we)
+def runOnePendingCcJobDirect(j: PendingCcJob, spawnLockOpt: Option (MVar Void)): Option String =
+    withGlobalJobSlot(() -> {
+        let c0 = cmdStdio(command(j.pjProg, j.pjArgs), Piped, Inherit, Inherit);
+        let c1 = match j.pjEnv { Nil -> c0, evs -> cmdEnv(c0, evs) };
+        // Serialize pipe creation + FD_CLOEXEC + spawn across workers so no sibling spawn on Darwin
+        // can inherit another worker's pipe write FD before FD_CLOEXEC is applied.
+        let spawnRes = match spawnLockOpt {
+            Some(mu) -> {
+                let _ = mvarTake(mu);
+                let r = procSpawn(c1);
+                mvarPut(mu, ());
+                r
+            },
+            None -> procSpawn(c1),
+        };
+        match spawnRes {
+            Err(e) -> {
+                let _ = removeFile(j.pjTmpObj);
+                Some("Failed to spawn LLVM backend '" + j.pjProg + "': " + e)
+            },
+            Ok(child) -> {
+                let writeErrOpt = match childStdin(child) {
+                    Some(inPipe) -> {
+                        let wr = pipeWrite(inPipe, j.pjIr);
+                        pipeClose(inPipe);
+                        match wr {
+                            Ok(()) -> None,
+                            Err(we) -> Some(we),
+                        }
                     },
-                    None ->
-                        if (!publishImmutableObj(j.pjTmpObj, j.pjDstObj, () -> fileExists(j.pjDstObj))) Some("Failed to commit cached object '" + j.pjDstObj + "'")
-                        else None,
-                },
-                Ok(Exited(code)) -> {
-                    let _ = removeFile(j.pjTmpObj);
-                    Some("C/LLVM backend failed (exit " + intToStr(code) + ") while compiling CGU object")
-                },
-                Ok(Signaled(sig)) -> {
-                    let _ = removeFile(j.pjTmpObj);
-                    Some("C/LLVM backend killed by signal " + intToStr(sig))
-                },
-                Err(_) -> {
-                    let _ = removeFile(j.pjTmpObj);
-                    Some("Failed waiting for C/LLVM backend")
-                },
-            }
-        },
+                    None -> Some("Failed to open stdin pipe for LLVM backend"),
+                };
+                let waitRes = childWait(child);
+                match waitRes {
+                    Ok(Exited(0)) -> match writeErrOpt {
+                        Some(we) -> {
+                            let _ = removeFile(j.pjTmpObj);
+                            Some("C/LLVM backend stdin pipe failed while compiling CGU object: " + we)
+                        },
+                        None ->
+                            if (!publishImmutableObj(j.pjTmpObj, j.pjDstObj, () -> fileExists(j.pjDstObj))) Some("Failed to commit cached object '" + j.pjDstObj + "'")
+                            else None,
+                    },
+                    Ok(Exited(code)) -> {
+                        let _ = removeFile(j.pjTmpObj);
+                        Some("C/LLVM backend failed (exit " + intToStr(code) + ") while compiling CGU object")
+                    },
+                    Ok(Signaled(sig)) -> {
+                        let _ = removeFile(j.pjTmpObj);
+                        Some("C/LLVM backend killed by signal " + intToStr(sig))
+                    },
+                    Err(_) -> {
+                        let _ = removeFile(j.pjTmpObj);
+                        Some("Failed waiting for C/LLVM backend")
+                    },
+                }
+            },
+        }
+    })
+
+def runOnePendingCcJob(j: PendingCcJob, spawnLockOpt: Option (MVar Void), sfHitsOpt: Option AtomicInt): Option String =
+    if (strLen(j.pjLockDir) > 0 && strLen(j.pjCacheKey) > 0) {
+        match withSingleFlight(
+            j.pjLockDir,
+            j.pjCacheKey,
+            120000,
+            () -> fileExists(j.pjDstObj),
+            () -> runOnePendingCcJobDirect(j, spawnLockOpt)
+        ) {
+            SfHit(waited) -> {
+                lazyTouchCacheFile(j.pjDstObj);
+                if (waited) forEach(sfHitsOpt, c -> { let _ = atomicAdd(c, 1); () });
+                None
+            },
+            SfComputed(res) -> res,
+        }
+    } else {
+        runOnePendingCcJobDirect(j, spawnLockOpt)
     }
-}
 
 def sha256PairPrefix24(prefix: String, body: String): String =
     fastHash128PairPrefix24(prefix, body)
@@ -3888,7 +3920,9 @@ def compileCoreProgToCachedObjs(
             );
             let preKeyPrefix = sdrmetaCompilerFingerprint() + "\n" + keyPrefix;
             let pidStr = intToStr(currentPid());
-            let maxJobs = resolveMaxJobs();
+            let maxJobs = clampWorkersToJobserver(resolveMaxJobs());
+            let sfLockDir = if (noCache) "" else sidraBuildLockDir(cacheDir);
+            let sfHits = atomicNew(0);
 
             let objsRev: Cell (List String) = cell Nil;
             let emittedBucketsRev: Cell (List (String, String)) = cell Nil;
@@ -3930,7 +3964,7 @@ def compileCoreProgToCachedObjs(
                                     if (atomicLoad(failed) != 0) {
                                         let _ = removeFile(j.pjTmpObj);
                                         ()
-                                    } else match runOnePendingCcJob(j, Some(spawnLock)) {
+                                    } else match runOnePendingCcJob(j, Some(spawnLock), Some(sfHits)) {
                                         None -> (),
                                         Some(emsg) -> {
                                             atomicStore(failed, 1);
@@ -3987,7 +4021,7 @@ def compileCoreProgToCachedObjs(
                         idx <- i + 1;
                         totalEmitted <- @totalEmitted + 1;
                         let (objBase, objPath, jobOpt) = prepareCguObjJob(
-                            cgu.cguIr, cguDir, keyPrefix, pidStr, i, noCache,
+                            cgu.cguIr, cguDir, sfLockDir, keyPrefix, pidStr, i, noCache,
                             target, optLevel, optDebug, useThinLto, minOs, isExt,
                             ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
                         );
@@ -4012,7 +4046,7 @@ def compileCoreProgToCachedObjs(
                                     let _ = chanSend(ch, job);
                                     true
                                 } else {
-                                    match runOnePendingCcJob(job, None) {
+                                    match runOnePendingCcJob(job, None, Some(sfHits)) {
                                         None -> true,
                                         Some(se) -> {
                                             serialErrOpt <- Some(se);
@@ -4053,6 +4087,8 @@ def compileCoreProgToCachedObjs(
                                 )
                             };
                             if (enablePreCache) logCacheStats(() -> "[sidra-cache] cgu_pre_hit=" + intToStr(@preHits) + " cgu_total=" + intToStr(@totalEmitted));
+                            let nSfHits = atomicLoad(sfHits);
+                            if (nSfHits > 0) logCacheStats(() -> "[sidra-cache] cgu_sf_hit=" + intToStr(nSfHits));
                             Ok((listRev(@objsRev), @hits, @misses, @totalEmitted, listRev(@emittedBucketsRev)))
                         },
                     },
@@ -4086,7 +4122,7 @@ def compileNativeUnitCached(
     if (!canDep) {
         let tmpObj = pathJoin(natDir, "uncached_" + intToStr(currentPid()) + "_" + intToStr(idx) + ".o");
         let argsU = listAppend(effFlags, ["-c", srcPath, "-o", tmpObj]);
-        let rc = runHostProc(compiler, argsU, nativeEnvVars());
+        let rc = withGlobalJobSlot(() -> runHostProc(compiler, argsU, nativeEnvVars()));
         if (rc != 0) {
             let _ = removeFile(tmpObj);
             Err("Native compiler '" + compiler + "' failed on '" + srcPath + "'")
@@ -4101,57 +4137,72 @@ def compileNativeUnitCached(
         let h = strSlice(fastHash128Hex(keyStr), 0, 24);
         let objPath = shardedPath(natDir, h, "nat_" + h + ".o");
         let depsPath = objPath + ".deps";
-        if (!noCache && strLen(srcBytes) > 0 && fileExists(objPath) && verifyScriptDeps(depsPath)) {
+        let isNatReady = () -> strLen(srcBytes) > 0 && fileExists(objPath) && verifyScriptDeps(depsPath);
+        if (!noCache && isNatReady()) {
             lazyTouchCacheFile(objPath);
             lazyTouchCacheFile(depsPath);
             Ok((objPath, true, true, readPathsFromDepsFile(depsPath)))
         } else {
-            mkdirAll(pathDirname(objPath))?;
-            let pidStr = intToStr(currentPid());
-            let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".o";
-            let tmpDep = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".d";
-            let argsU = listAppend(expFlags, ["-MD", "-MF", tmpDep, "-c", srcPath, "-o", tmpObj]);
-            let rc = runHostProc(compiler, argsU, nativeEnvVars());
-            if (rc != 0) {
-                let _ = removeFile(tmpObj);
-                let _ = removeFile(tmpDep);
-                Err("Native compiler '" + compiler + "' failed on '" + srcPath + "'")
-            } else {
-                let parsedDepsOpt =
-                    if (!fileExists(tmpDep)) None
-                    else match readFile(tmpDep) {
-                        Err(_) -> None,
-                        Ok(depContent) -> match parseMakeDepfile(depContent) {
-                            Nil -> None,
-                            ds -> {
-                                let acc = cell addUniqueStr(ds, srcPath);
-                                forEach(extraRspDeps, rp -> acc <- addUniqueStr(@acc, rp));
-                                Some(@acc)
+            let compileNatMiss = () -> {
+                mkdirAll(pathDirname(objPath))?;
+                let pidStr = intToStr(currentPid());
+                let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".o";
+                let tmpDep = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".d";
+                let argsU = listAppend(expFlags, ["-MD", "-MF", tmpDep, "-c", srcPath, "-o", tmpObj]);
+                let rc = withGlobalJobSlot(() -> runHostProc(compiler, argsU, nativeEnvVars()));
+                if (rc != 0) {
+                    let _ = removeFile(tmpObj);
+                    let _ = removeFile(tmpDep);
+                    Err("Native compiler '" + compiler + "' failed on '" + srcPath + "'")
+                } else {
+                    let parsedDepsOpt =
+                        if (!fileExists(tmpDep)) None
+                        else match readFile(tmpDep) {
+                            Err(_) -> None,
+                            Ok(depContent) -> match parseMakeDepfile(depContent) {
+                                Nil -> None,
+                                ds -> {
+                                    let acc = cell addUniqueStr(ds, srcPath);
+                                    forEach(extraRspDeps, rp -> acc <- addUniqueStr(@acc, rp));
+                                    Some(@acc)
+                                },
                             },
-                        },
-                    };
-                let _ = removeFile(tmpDep);
-                let keepUncached = () -> {
-                    let uncachedObj = pathJoin(natDir, "uncached_" + pidStr + "_" + intToStr(idx) + ".o");
-                    if (!renameOk(tmpObj, uncachedObj)) {
-                        let _ = removeFile(tmpObj);
-                        Err("Failed to stage uncached native object '" + uncachedObj + "'")
-                    } else {
-                        Ok((uncachedObj, false, false, Nil))
-                    }
-                };
-                match parsedDepsOpt {
-                    None -> keepUncached(),
-                    Some(depPaths) -> {
-                        let objOk = publishImmutableObj(tmpObj, objPath, () -> verifyScriptDeps(depsPath));
-                        if (!objOk) {
-                            Err("Failed to commit cached native object '" + objPath + "'")
+                        };
+                    let _ = removeFile(tmpDep);
+                    let keepUncached = () -> {
+                        let uncachedObj = pathJoin(natDir, "uncached_" + pidStr + "_" + intToStr(idx) + ".o");
+                        if (!renameOk(tmpObj, uncachedObj)) {
+                            let _ = removeFile(tmpObj);
+                            Err("Failed to stage uncached native object '" + uncachedObj + "'")
                         } else {
-                            let manifestOk = writeNativeDepManifest(depsPath, depPaths, pidStr)?;
-                            if (!manifestOk) Ok((objPath, false, false, Nil))
-                            else Ok((objPath, false, true, depPaths))
+                            Ok((uncachedObj, false, false, Nil))
                         }
+                    };
+                    match parsedDepsOpt {
+                        None -> keepUncached(),
+                        Some(depPaths) -> {
+                            let objOk = publishImmutableObj(tmpObj, objPath, () -> verifyScriptDeps(depsPath));
+                            if (!objOk) {
+                                Err("Failed to commit cached native object '" + objPath + "'")
+                            } else {
+                                let manifestOk = writeNativeDepManifest(depsPath, depPaths, pidStr)?;
+                                if (!manifestOk) Ok((objPath, false, false, Nil))
+                                else Ok((objPath, false, true, depPaths))
+                            }
+                        },
+                    }
+                }
+            };
+            if (noCache || strLen(srcBytes) == 0) {
+                compileNatMiss()
+            } else {
+                match withSingleFlight(sidraBuildLockDir(cacheDir), h, 120000, isNatReady, compileNatMiss) {
+                    SfHit(_) -> {
+                        lazyTouchCacheFile(objPath);
+                        lazyTouchCacheFile(depsPath);
+                        Ok((objPath, true, true, readPathsFromDepsFile(depsPath)))
                     },
+                    SfComputed(res) -> res,
                 }
             }
         }
@@ -4618,6 +4669,7 @@ def computeDriverDevCguKey(
 def prepareCguObjJob(
     cguIr: String,
     cguDir: String,
+    sfLockDir: String,
     keyPrefix: String,
     pidStr: String,
     idx: Int,
@@ -4645,7 +4697,7 @@ def prepareCguObjJob(
         let _ = mkdirAll(pathDirname(objPath));
         let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(idx) + ".o";
         let job = makeCompileIrJobWithHost(
-            cguIr, tmpObj, objPath, target, optLevel, optDebug, useThinLto, minOs, isExt,
+            cguIr, tmpObj, objPath, h, sfLockDir, target, optLevel, optDebug, useThinLto, minOs, isExt,
             ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
         );
         (objBase, objPath, Some(job))
@@ -4687,14 +4739,14 @@ def emitSingleDirtyBucketForDev(
             if (match @errOpt { Some(_) -> true, None -> false }) false
             else if (cgu.cguName != targetBkt.dbeName) true
             else match prepareCguObjJob(
-                cgu.cguIr, cguDir, keyPrefix, pidStr, 0, false, "native", optLevel, debugInfo, false, "14.0", false,
+                cgu.cguIr, cguDir, sidraBuildLockDir(cacheDir), keyPrefix, pidStr, 0, false, "native", optLevel, debugInfo, false, "14.0", false,
                 ccBin, "", "", "", hostOsStr, hostArchStr
             ) {
                 (objBase, _, None) -> {
                     resultOpt <- Some((objBase, true));
                     true
                 },
-                (objBase, _, Some(job)) -> match runOnePendingCcJob(job, None) {
+                (objBase, _, Some(job)) -> match runOnePendingCcJob(job, None, None) {
                     None -> {
                         resultOpt <- Some((objBase, false));
                         true
@@ -5483,7 +5535,7 @@ def cmdCache(args: List String): Result Int String = {
         Cons("clean", rest) ->
             runCacheCleanCli(rest, globalDir, buildDir, homeDir),
         Cons(other, _) ->
-            Err("unknown cache action '" + other + "' (usage: sidra cache [status | gc [--dry-run|--max-age <dur>|--keep-gens <n>|--max-gb <n>|--max-mb <n>|--keep-legacy|--all] | clean [--scripts|--cgu|--native|--proj|--packages|--all]])"),
+            Err("unknown cache action '" + other + "' (usage: sidra cache [status | gc [--dry-run|--max-age <dur>|--keep-gens <n>|--max-gb <n>|--max-mb <n>|--keep-legacy|--all] | clean [--scripts|--cgu|--native|--proj|--verify|--packages|--all]])"),
     }
 }
 

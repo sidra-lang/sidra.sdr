@@ -1350,6 +1350,7 @@ def _submit_d1_tasks(
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
+    sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
@@ -1357,6 +1358,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
+        ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
     ]:
         futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 

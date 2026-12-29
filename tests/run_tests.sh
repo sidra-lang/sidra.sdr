@@ -37411,6 +37411,10 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/cache_governance.sh
 PASS=$((PASS + 1))
 
+# 139b. Multi-agent global CAS, Single-Flight deduplication, verify CAS, and machine-global Jobserver stress & SIGKILL recovery
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/multi_agent_cas_jobserver.sh
+PASS=$((PASS + 1))
+
 # 140. Algebraic Effects PR 3 (Layer 3 Native Fiber Resume/discontinue, Option A $ev$heap$, GC safety, 5 invariants)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr3.sh
 PASS=$((PASS + 1))

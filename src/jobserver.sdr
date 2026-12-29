@@ -1,0 +1,143 @@
+// Machine-Global Cross-Process Jobserver (`jobserver`).
+//
+// Coordinates heavy leaf subprocesses (`clang`, linker, Z3/Bitwuzla/CVC5, test binaries)
+// across concurrent `sidra` processes on the same host via a fixed pool of `N` OS-native
+// `flock`/`LockFileEx` slot files (`slot_0.lock`..`slot_{N-1}.lock`).
+//
+// Key properties:
+//   - Zero external daemon or IPC dependencies; works on macOS, Linux, and Windows.
+//   - Slot files are opened with `O_CLOEXEC` and never unlinked: if any `sidra` process is
+//     killed (`SIGKILL`) or crashes, the OS kernel immediately releases its `flock` slot
+//     with zero zombie slots and zero stale-lock timeouts.
+//   - Configuration:
+//       * `SIDRA_JOBSERVER_DIR` -> defaults to `$SIDRA_HOME/jobserver` (`~/.sidra/jobserver`).
+//       * `SIDRA_MAX_GLOBAL_JOBS` -> defaults to host `numCpu()`; set `0` to disable.
+//   - Re-entrant / nested process safety: when `sidra test` runs a test executable under a
+//     held slot, it passes `SIDRA_JOBSERVER_INHERITED=1` so a nested `sidra` invocation gets
+//     one non-blocking implicit slot (atomic CAS guarded) instead of self-deadlocking.
+
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.conc.{numCpu, AtomicInt, atomicNew, atomicAdd, atomicCas, atomicStore}
+use std.str.{intToStr, parseInt, strTrim}
+use std.path.pathJoin
+use sys.env.getEnv
+use sys.fs.{mkdirAll, isDir}
+use sys.time.sleepMs
+use host_ffi.{hostGetPid, hostFlockOpen, hostFlockClose}
+use host_path.sidraHomeDir
+use jobserver.kernel.{
+    jobserverResolveSlots, jobserverProbeSlot, jobserverClampWorkers, jobserverBackoffMs
+}
+
+def gProbeSeq: AtomicInt = atomicNew(0)
+def gInheritedSlotInUse: AtomicInt = atomicNew(0)
+
+/// Resolve the machine-global Jobserver directory:
+///   `SIDRA_JOBSERVER_DIR` (if non-empty) > `$SIDRA_HOME/jobserver` (default `~/.sidra/jobserver`).
+pub def sidraJobserverDir(): String =
+    match getEnv("SIDRA_JOBSERVER_DIR") {
+        Some(d) if (strLen(d) > 0) -> d,
+        _ -> pathJoin(sidraHomeDir(), "jobserver"),
+    }
+
+/// Resolve the active machine-global Jobserver slot cap (`0` = disabled, `1..=256` = active slots).
+pub def resolveGlobalJobSlots(): Int = {
+    let rawCpu = numCpu();
+    let cpu = if (rawCpu < 0) 0 else if (rawCpu > 1024) 1024 else rawCpu;
+    match getEnv("SIDRA_MAX_GLOBAL_JOBS") {
+        None -> jobserverResolveSlots(false, false, 0, cpu),
+        Some(raw) -> {
+            let trimmed = strTrim(raw);
+            if (strLen(trimmed) == 0) jobserverResolveSlots(false, false, 0, cpu)
+            else match parseInt(trimmed) {
+                Ok(n) -> {
+                    let clamped =
+                        if (n < -1000000) -1000000
+                        else if (n > 1000000) 1000000
+                        else n;
+                    jobserverResolveSlots(true, true, clamped, cpu)
+                },
+                Err(_) -> jobserverResolveSlots(true, false, 0, cpu),
+            }
+        },
+    }
+}
+
+/// Clamp a per-process worker pool size against the active global Jobserver cap.
+pub def clampWorkersToJobserver(requested: Int): Int = {
+    let req = if (requested < 1) 1 else if (requested > 1024) 1024 else requested;
+    jobserverClampWorkers(req, resolveGlobalJobSlots())
+}
+
+def hasInheritedJobSlot(): Bool =
+    match getEnv("SIDRA_JOBSERVER_INHERITED") {
+        Some("1") -> true,
+        _ -> false,
+    }
+
+/// Execute `body()` while holding one slot from the machine-global Jobserver pool.
+/// Releases the slot immediately on return (and OS kernel releases automatically on crash/SIGKILL).
+pub def withGlobalJobSlot(body: () -> a): a = {
+    let totalSlots = resolveGlobalJobSlots();
+    if (totalSlots <= 0) {
+        body()
+    } else if (hasInheritedJobSlot() && atomicCas(gInheritedSlotInUse, 0, 1)) {
+        let res = body();
+        atomicStore(gInheritedSlotInUse, 0);
+        res
+    } else {
+        let jsDir = sidraJobserverDir();
+        let dirOk = match mkdirAll(jsDir) {
+            Ok(()) -> true,
+            Err(_) -> isDir(jsDir),
+        };
+        if (!dirOk) {
+            body()
+        } else {
+            let seq = atomicAdd(gProbeSeq, 1);
+            let mix = (hostGetPid() + seq) & 2147483647;
+            let startIdx = cell (mix % totalSlots);
+            let acquiredH = cell 0;
+            let giveUp = cell false;
+            let round = cell 0;
+            while (@acquiredH <= 0 && !@giveUp) {
+                let s0 = @startIdx;
+                let offset = cell 0;
+                let sawBusy = cell false;
+                while (@offset < totalSlots && @acquiredH <= 0) {
+                    let slotIdx = jobserverProbeSlot(s0, @offset, totalSlots);
+                    let slotPath = pathJoin(jsDir, "slot_" + intToStr(slotIdx) + ".lock");
+                    let h = hostFlockOpen(slotPath, 3);
+                    if (h > 0) {
+                        acquiredH <- h
+                    } else if (h == 0) {
+                        sawBusy <- true
+                    };
+                    offset <- @offset + 1
+                };
+                if (@acquiredH <= 0) {
+                    if (!@sawBusy) {
+                        // Every slot failed with an OS/FS error (not EWOULDBLOCK): fail open so
+                        // read-only or restricted environments never stall builds.
+                        giveUp <- true
+                    } else {
+                        let r = @round;
+                        let clampedR = if (r > 1000000) 1000000 else r;
+                        sleepMs(jobserverBackoffMs(clampedR));
+                        round <- r + 1;
+                        startIdx <- jobserverProbeSlot(s0, if (totalSlots > 1) 1 else 0, totalSlots)
+                    }
+                }
+            };
+            let h = @acquiredH;
+            if (h > 0) {
+                let res = body();
+                let _ = hostFlockClose(h);
+                res
+            } else {
+                body()
+            }
+        }
+    }
+}
