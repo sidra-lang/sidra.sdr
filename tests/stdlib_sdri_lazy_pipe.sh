@@ -1,0 +1,404 @@
+#!/bin/sh
+# End-to-end regression suite for pre-baked builtin stdlib `.sdri`, lazy body hydration,
+# and `std.pipe` extraction (`(|>)` decoupled from `std.control`).
+set -eu
+
+CC="${CC:-clang}"
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+case "$SIDRA_BIN" in
+    /*) ;;
+    *) SIDRA_BIN="$(pwd)/$SIDRA_BIN" ;;
+esac
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+case "$SIDRA_RUNTIME" in
+    /*) ;;
+    *) SIDRA_RUNTIME="$(pwd)/$SIDRA_RUNTIME" ;;
+esac
+PYTHON="${PYTHON:-python3}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_stdlib_sdri_lazy_pipe.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# 1. `std.pipe` isolation: using `|>` must load ONLY `std.pipe` (NOT `std.control`, `std.map`, `std.bytes`),
+#    contrasted with explicit `use std.control` which DOES load `std.control` + `std.map` + `std.bytes`.
+cat > "$TMP_DIR/pipe_only.sdr" << 'EOF'
+def inc(x: Int): Int = x + 41
+def main(): Void = printLn(if ((1 |> inc) == 42) "pipe_ok_42" else "bad")
+EOF
+
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/pipe_only.sdr" >/dev/null
+PREBAKED_PIPE="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/pipe_only.sdr" 2>&1)"
+case "$PREBAKED_PIPE" in
+    *"[loader-prebaked] mod=std.pipe"*) ;;
+    *) echo "FAIL [pipe_only_manifest]: expected std.pipe prebaked load, got: $PREBAKED_PIPE" >&2; exit 1 ;;
+esac
+case "$PREBAKED_PIPE" in
+    *"mod=std.control"*|*"mod=std.map"*|*"mod=std.bytes"*)
+        echo "FAIL [pipe_only_isolation]: pipe-only program unexpectedly loaded heavy stdlib: $PREBAKED_PIPE" >&2
+        exit 1 ;;
+esac
+cat > "$TMP_DIR/control_contrast.sdr" << 'EOF'
+use std.control.{(|>)}
+def main(): Void = printLn(if ((1 |> (x -> x + 41)) == 42) "ctrl_ok" else "bad")
+EOF
+PREBAKED_CTRL="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/control_contrast.sdr" 2>&1)"
+case "$PREBAKED_CTRL" in
+    *"[loader-prebaked] mod=std.control"*) ;;
+    *) echo "FAIL [control_contrast_manifest]: expected std.control in contrast run, got: $PREBAKED_CTRL" >&2; exit 1 ;;
+esac
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pipe_only.sdr" -o "$TMP_DIR/pipe_only"
+OUT_PIPE="$("$TMP_DIR/pipe_only")"
+if [ "$OUT_PIPE" != "pipe_ok_42" ]; then
+    echo "FAIL [pipe_only_run]: expected pipe_ok_42, got '$OUT_PIPE'" >&2
+    exit 1
+fi
+
+# 2. Backward compatibility: `use std.control.{(|>)}` & `use std.codec.{(|>)}` + `Foldable` default methods + fusion
+cat > "$TMP_DIR/compat_fold_fusion.sdr" << 'EOF'
+use std.control.{(|>), Foldable, Mappable, Filterable, foldl, forEach, any, all, map, filter}
+use std.codec.{Value, VInt}
+
+data Box a { Box(a) }
+instance Foldable Box {
+    def foldl(fa, init, step) = match fa { Box(x) -> step(init, x) }
+}
+
+def main(): Void = {
+    let b = Box(10);
+    let acc = cell 0;
+    forEach(b, x -> acc <- @acc + x);
+    let ok = all(b, x -> x > 5) && any(b, x -> x == 10);
+    let fused = [1, 2, 3, 4] |> (xs -> map(xs, x -> x * 2)) |> (xs -> filter(xs, x -> x > 4)) |> (xs -> foldl(xs, 0, (a, x) -> a + x));
+    let tag = match VInt(@acc + fused) { VInt(n) -> n, _ -> 0 };
+    printLn(if (ok && tag == 24) "compat_ok_24" else "bad")
+}
+EOF
+
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/compat_fold_fusion.sdr" >/dev/null
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/compat_fold_fusion.sdr" -o "$TMP_DIR/compat_fold_fusion"
+OUT_COMPAT="$("$TMP_DIR/compat_fold_fusion")"
+if [ "$OUT_COMPAT" != "compat_ok_24" ]; then
+    echo "FAIL [compat_fold_fusion]: expected compat_ok_24, got '$OUT_COMPAT'" >&2
+    exit 1
+fi
+# JS & WasmGC targets parity (execute JS via node when available)
+"$SIDRA_BIN" build --no-project --no-cache --target js "$TMP_DIR/compat_fold_fusion.sdr" -o "$TMP_DIR/compat_fold_fusion.mjs"
+if command -v node >/dev/null 2>&1; then
+    OUT_JS="$(node "$TMP_DIR/compat_fold_fusion.mjs")"
+    if [ "$OUT_JS" != "compat_ok_24" ]; then
+        echo "FAIL [compat_fold_fusion_js]: expected compat_ok_24, got '$OUT_JS'" >&2
+        exit 1
+    fi
+fi
+"$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/compat_fold_fusion.sdr" -o "$TMP_DIR/compat_fold_fusion.wasm"
+
+# 2b. Explicit pipe imports from std.pipe / std.control / std.codec all fuse & eliminate (|>)
+for src_mod in std.pipe std.control std.codec; do
+    cat > "$TMP_DIR/pipe_fuse_${src_mod}.sdr" << EOF
+use ${src_mod}.{(|>)}
+pub def runPipe(xs: List Int): Int =
+    xs |> (s -> map(s, x -> x * 2)) |> (s -> foldl(s, 0, (a, x) -> a + x))
+def main(): Void = printLn(if (runPipe([1, 2, 3]) == 12) "fuse_ok" else "bad")
+EOF
+    "$SIDRA_BIN" -O2 --no-project --no-cache -e "$TMP_DIR/pipe_fuse_${src_mod}.sdr" -o "$TMP_DIR/pipe_fuse_${src_mod}.ll"
+    "$SIDRA_BIN" -O2 --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pipe_fuse_${src_mod}.sdr" -o "$TMP_DIR/pipe_fuse_${src_mod}"
+    if [ "$("$TMP_DIR/pipe_fuse_${src_mod}")" != "fuse_ok" ]; then
+        echo "FAIL [pipe_fuse_${src_mod}]: unexpected runtime output" >&2
+        exit 1
+    fi
+    if grep -q "bar_gt" "$TMP_DIR/pipe_fuse_${src_mod}.ll"; then
+        echo "FAIL [pipe_fuse_${src_mod}_ir]: expected |> call eliminated in LLVM IR" >&2
+        exit 1
+    fi
+done
+
+# 3. `sidra doc std.pipe` & `sidra doc std.control`
+DOC_PIPE="$("$SIDRA_BIN" doc std.pipe)"
+case "$DOC_PIPE" in
+    *"(|>)"*) ;;
+    *) echo "FAIL [doc_std_pipe]: missing (|>) in sidra doc std.pipe: $DOC_PIPE" >&2; exit 1 ;;
+esac
+
+# 4. Prebaked `std.generic` deriving + explicit `instance !Send` + order independence & JOBS=1 vs 4
+cat > "$TMP_DIR/derive_a.sdr" << 'EOF'
+data Pair { Pair { x: Int, s: String } } : Eq, Ord
+data LocalOnly { LocalOnly(Int) }
+instance !Send LocalOnly {}
+
+def makePair(n: Int): Pair = Pair { x: n, s: "ok" }
+def main(): Void = {
+    let p1 = makePair(7);
+    let p2 = Pair { x: 7, s: "ok" };
+    let _ = LocalOnly(1);
+    printLn(if (p1 == p2 && p1 <= p2) "derive_ok" else "bad")
+}
+EOF
+
+cat > "$TMP_DIR/derive_b.sdr" << 'EOF'
+def main(): Void = {
+    let p1 = makePair(7);
+    let p2 = Pair { x: 7, s: "ok" };
+    let _ = LocalOnly(1);
+    printLn(if (p1 == p2 && p1 <= p2) "derive_ok" else "bad")
+}
+def makePair(n: Int): Pair = Pair { x: n, s: "ok" }
+instance !Send LocalOnly {}
+data LocalOnly { LocalOnly(Int) }
+data Pair { Pair { x: Int, s: String } } : Eq, Ord
+EOF
+
+TRACE_DERIVE="$(SIDRA_TRACE_LOADER_REWRITE_COUNT=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/derive_a.sdr" 2>&1)"
+case "$TRACE_DERIVE" in
+    *"mod=std.generic"*)
+        echo "FAIL [prebaked_std_generic]: check unexpectedly parsed std.generic from source: $TRACE_DERIVE" >&2
+        exit 1 ;;
+esac
+SIDRA_JOBS=1 "$SIDRA_BIN" build --no-project --no-cache -e "$TMP_DIR/derive_a.sdr" -o "$TMP_DIR/derive_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" build --no-project --no-cache -e "$TMP_DIR/derive_a.sdr" -o "$TMP_DIR/derive_j4.ll"
+diff -u "$TMP_DIR/derive_j1.ll" "$TMP_DIR/derive_j4.ll"
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/derive_b.sdr" -o "$TMP_DIR/derive_b"
+OUT_DERIVE="$("$TMP_DIR/derive_b")"
+if [ "$OUT_DERIVE" != "derive_ok" ]; then
+    echo "FAIL [derive_order_indep]: expected derive_ok, got '$OUT_DERIVE'" >&2
+    exit 1
+fi
+
+# 5. Contract read-only stdlib trust (`std.vec.vecAt` / `std.map.mapContains`) under prebaked & `.sdri` cache
+mkdir -p "$TMP_DIR/proj/src"
+cat > "$TMP_DIR/proj/sidra.toml" << 'EOF'
+name = "ro_purity_proj"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$TMP_DIR/proj/src/helper.sdr" << 'EOF'
+use std.vec.{Vec, vecLen, vecAt}
+use std.map.{Map, mapContains}
+
+pub verified def checkVec(v: Vec Int): Bool
+    requires vecLen(v) > 0
+    ensures _ -> vecAt(v, 0) == vecAt(v, 0)
+= true
+
+pub verified def checkMap(m: Map Int Int, k: Int): Bool
+    ensures _ -> mapContains(m, k) == mapContains(m, k)
+= true
+EOF
+cat > "$TMP_DIR/proj/src/main.sdr" << 'EOF'
+use helper.{checkVec, checkMap}
+use std.vec.{vecNew, vecPush}
+use std.map.mapNew
+
+def main(): Void = {
+    let v = vecNew();
+    vecPush(v, 1);
+    let m: std.map.Map Int Int = mapNew();
+    let _ = checkVec(v);
+    let _ = checkMap(m, 1);
+    printLn("ro_purity_ok")
+}
+EOF
+(cd "$TMP_DIR/proj" && "$SIDRA_BIN" check --no-cache >/dev/null)
+# Warm `.sdri` cache, edit only `src/main.sdr`, and verify `sdri_hit` + contract purity still passes.
+(cd "$TMP_DIR/proj" && "$SIDRA_BIN" check >/dev/null)
+printf '\n// touch main\n' >> "$TMP_DIR/proj/src/main.sdr"
+CACHE_OUT="$(cd "$TMP_DIR/proj" && SIDRA_CACHE_STATS=1 "$SIDRA_BIN" check 2>&1)"
+case "$CACHE_OUT" in
+    *"check=sdri_hit"*) ;;
+    *) echo "FAIL [sdri_cache_ro_purity]: expected check=sdri_hit, got: $CACHE_OUT" >&2; exit 1 ;;
+esac
+
+# 6. User-defined `(|>)` shadowing must NOT be silently broken by `std.pipe` auto-import
+cat > "$TMP_DIR/shadow_pipe.sdr" << 'EOF'
+def (|>)(a: Int, b: Int): Int = a * 10 + b
+def main(): Void = printLn(if ((4 |> 2) == 42) "shadow_ok_42" else "bad")
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/shadow_pipe.sdr" -o "$TMP_DIR/shadow_pipe"
+OUT_SHADOW="$("$TMP_DIR/shadow_pipe")"
+if [ "$OUT_SHADOW" != "shadow_ok_42" ]; then
+    echo "FAIL [shadow_pipe]: expected shadow_ok_42, got '$OUT_SHADOW'" >&2
+    exit 1
+fi
+
+# 7. Hydrating derived `Eq` instance from prebaked builtin stdlib (`sys.proc.Stdio`)
+cat > "$TMP_DIR/stdlib_derived_eq.sdr" << 'EOF'
+use sys.proc.{Stdio, Inherit, Piped}
+def main(): Void = printLn(if (Inherit == Inherit && Inherit != Piped) "stdlib_derived_ok" else "bad")
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/stdlib_derived_eq.sdr" -o "$TMP_DIR/stdlib_derived_eq"
+OUT_SD="$("$TMP_DIR/stdlib_derived_eq")"
+if [ "$OUT_SD" != "stdlib_derived_ok" ]; then
+    echo "FAIL [stdlib_derived_eq]: expected stdlib_derived_ok, got '$OUT_SD'" >&2
+    exit 1
+fi
+
+# 8. Hydrating operator-dispatched SIMD/Mask instances (`BitNot ~` on `std.simd.Mask`)
+cat > "$TMP_DIR/stdlib_simd_ops.sdr" << 'EOF'
+use std.simd.{simdLoadStr, matchByteSet32, byteSetEmpty, byteSetAdd, maskRaw, reduceBitOr}
+def main(): Void = {
+    let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let v = simdLoadStr(s, 0);
+    let bs = byteSetAdd(byteSetEmpty(), 97);
+    let m = matchByteSet32(bs, v);
+    let inv = ~m;
+    let r = reduceBitOr(maskRaw(inv));
+    printLn(if (r == 0) "simd_ops_ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/stdlib_simd_ops.sdr" -o "$TMP_DIR/stdlib_simd_ops"
+OUT_SIMD="$("$TMP_DIR/stdlib_simd_ops")"
+if [ "$OUT_SIMD" != "simd_ops_ok" ]; then
+    echo "FAIL [stdlib_simd_ops]: expected simd_ops_ok, got '$OUT_SIMD'" >&2
+    exit 1
+fi
+
+# 9. Cached `-O2` followed by cached `--dev` CGU build with prebaked `std.bytes`
+cat > "$TMP_DIR/cached_dev_bytes.sdr" << 'EOF'
+use std.bytes.{bytesFromString, bytesLen}
+def main(): Void = printLn(if (bytesLen(bytesFromString("hello")) == 5) "cached_dev_ok" else "bad")
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/cached_dev_bytes.sdr" -o "$TMP_DIR/cached_dev_o2"
+"$SIDRA_BIN" --dev --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/cached_dev_bytes.sdr" -o "$TMP_DIR/cached_dev_dev"
+if [ "$("$TMP_DIR/cached_dev_o2")" != "cached_dev_ok" ] || [ "$("$TMP_DIR/cached_dev_dev")" != "cached_dev_ok" ]; then
+    echo "FAIL [cached_dev_bytes]: cached -O2 / --dev mismatch" >&2
+    exit 1
+fi
+
+# 10. `for` loop protocol over prebaked `List` / `Range` / `String` (fundep output cursor hydration)
+cat > "$TMP_DIR/for_fundep_cursor.sdr" << 'EOF'
+def main(): Void = {
+    let s = cell 0;
+    for x in [10, 20, 12] { s <- @s + x };
+    for i in range(0, 3) { s <- @s + i };
+    let n = cell 0;
+    for _ in "ab" { n <- @n + 1 };
+    printLn(if (@s == 45 && @n == 2) "for_cursor_ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$TMP_DIR/for_fundep_cursor.sdr" -o "$TMP_DIR/for_fundep_cursor"
+if [ "$("$TMP_DIR/for_fundep_cursor")" != "for_cursor_ok" ]; then
+    echo "FAIL [for_fundep_cursor]: expected for_cursor_ok" >&2
+    exit 1
+fi
+
+# 11. Minimal & mixed f-string interpolation (`ExInterpStr`) across Native, JS, WasmGC, and eval (R1 P1-1)
+cat > "$TMP_DIR/interp_min.sdr" << 'EOF'
+def main(): Void = printLn(f"{42}")
+EOF
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/interp_min.sdr" >/dev/null
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/interp_min.sdr" -o "$TMP_DIR/interp_min"
+if [ "$("$TMP_DIR/interp_min")" != "42" ]; then
+    echo "FAIL [interp_min_native]: expected 42" >&2
+    exit 1
+fi
+if [ "$("$SIDRA_BIN" eval --no-project 'f"{42}"')" != '"42"' ]; then
+    echo "FAIL [interp_min_eval]: expected \"42\"" >&2
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --target js "$TMP_DIR/interp_min.sdr" -o "$TMP_DIR/interp_min.mjs"
+if command -v node >/dev/null 2>&1 && [ "$(node "$TMP_DIR/interp_min.mjs")" != "42" ]; then
+    echo "FAIL [interp_min_js]: expected 42" >&2
+    exit 1
+fi
+"$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/interp_min.sdr" -o "$TMP_DIR/interp_min.wasm"
+
+cat > "$TMP_DIR/interp_mixed.sdr" << 'EOF'
+def main(): Void = {
+    let s = "hi";
+    let pure = f"lit";
+    let fast = f"{s}";
+    let mixed = f"{42:04x} {3.25:.2} {42:05} {42:>5} {true} {[1, 2]:?}";
+    printLn(pure + "|" + fast + "|" + mixed)
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/interp_mixed.sdr" -o "$TMP_DIR/interp_mixed"
+OUT_IMIX="$("$TMP_DIR/interp_mixed")"
+if [ "$OUT_IMIX" != "lit|hi|002a 3.25 00042    42 true [1, 2]" ]; then
+    echo "FAIL [interp_mixed]: unexpected output '$OUT_IMIX'" >&2
+    exit 1
+fi
+
+# 12. Concept alias / re-export / shadowed concept default method hydration (R1 P1-2)
+cat > "$TMP_DIR/alias_len.sdr" << 'EOF'
+use std.control.{Len as Size, isEmpty}
+data Box { Box(Int) }
+instance Size Box { def len(b) = match b { Box(n) -> n } }
+def main(): Void = printLn(if (isEmpty(Box(0)) && !isEmpty(Box(3))) "alias_len_ok" else "bad")
+EOF
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/alias_len.sdr" >/dev/null
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/alias_len.sdr" -o "$TMP_DIR/alias_len"
+if [ "$("$TMP_DIR/alias_len")" != "alias_len_ok" ]; then
+    echo "FAIL [alias_len]: expected alias_len_ok" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/alias_foldable.sdr" << 'EOF'
+use std.control.{Foldable as F, forEach, any, all, findMap, contains}
+data One a { One(a) }
+instance F One {
+    def foldl(fa, init, step) = match fa { One(x) -> step(init, x) }
+}
+def main(): Void = {
+    let c = cell 0;
+    forEach(One(7), x -> c <- @c + x);
+    let ok = all(One(7), x -> x == 7) && any(One(7), x -> x > 5) && contains(One(7), 7);
+    let fm = match findMap(One(7), x -> if (x == 7) Some(10) else None) { Some(v) -> v, None -> 0 };
+    printLn(if (ok && @c == 7 && fm == 10) "alias_fold_ok" else "bad")
+}
+EOF
+"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/alias_foldable.sdr" >/dev/null
+"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/alias_foldable.sdr" -o "$TMP_DIR/alias_foldable"
+if [ "$("$TMP_DIR/alias_foldable")" != "alias_fold_ok" ]; then
+    echo "FAIL [alias_foldable]: expected alias_fold_ok" >&2
+    exit 1
+fi
+
+# 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib (R1 P1-3)
+cat > "$TMP_DIR/lsp_hover.sdr" << 'EOF'
+use std.list.listLen
+def main(): Void = printLn(if (([7] |> listLen) == 1) "ok" else "bad")
+EOF
+"$PYTHON" - "$SIDRA_BIN" "$TMP_DIR/lsp_hover.sdr" << 'PYEOF'
+import json, subprocess, sys
+sidra_bin, fpath = sys.argv[1], sys.argv[2]
+text = open(fpath, encoding="utf-8").read()
+uri = "file://" + fpath
+
+def frame(obj):
+    body = json.dumps(obj).encode("utf-8")
+    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+msgs = b"".join([
+    frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}}),
+    frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+    frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": text}}}),
+    frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 43}}}),
+    frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+    frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
+])
+proc = subprocess.run([sidra_bin, "lsp", "--stdio"], input=msgs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+assert proc.returncode == 0, f"lsp exit {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')}"
+raw = proc.stdout
+hover_val = None
+pos = 0
+while pos < len(raw):
+    hdr_end = raw.find(b"\r\n\r\n", pos)
+    if hdr_end < 0:
+        break
+    hdr = raw[pos:hdr_end].decode("ascii", "replace")
+    clen = 0
+    for line in hdr.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            clen = int(line.split(":", 1)[1].strip())
+    body = raw[hdr_end + 4 : hdr_end + 4 + clen]
+    pos = hdr_end + 4 + clen
+    obj = json.loads(body.decode("utf-8"))
+    if obj.get("id") == 2:
+        hover_val = obj.get("result")
+assert hover_val and isinstance(hover_val, dict), f"missing hover result: {hover_val}"
+contents = hover_val.get("contents", {})
+val = contents.get("value", "") if isinstance(contents, dict) else str(contents)
+assert "ensures r -> r >= 0" in val, f"missing contract in builtin LSP hover:\n{val}"
+assert "non-negative" in val, f"missing doc comment in builtin LSP hover:\n{val}"
+PYEOF
+
+echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"

@@ -177,8 +177,8 @@ case "$WASM_COMP" in
 esac
 WASM_EDIT="$(cd "$APP" && "$PYTHON" -c 'p="src/m2.sdr"; s=open(p).read(); open(p,"w").write(s.replace("x + 3", "x + 33"))' && SIDRA_CACHE_DIR="$CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --target wasm-gc -o "$WASM_OUT" 2>&1)"
 case "$WASM_EDIT" in
-    *"build_pkg_hit=2"*|"build_mod_hit="*) ;;
-    *) echo "FAIL [wasmgc_edit_bpkg]: expected build_pkg_hit=2 on wasm-gc edit, got: $WASM_EDIT" >&2; exit 1 ;;
+    *"build_pkg_hit=1"*"prebaked_builtin=1"*|*"build_mod_hit="*) ;;
+    *) echo "FAIL [wasmgc_edit_bpkg]: expected build_pkg_hit=1 + prebaked_builtin=1 on wasm-gc edit, got: $WASM_EDIT" >&2; exit 1 ;;
 esac
 
 # 1d. Closure-scoped pkgEnvFp + per-CGU cguPreCache resilience under `--release`
@@ -192,7 +192,7 @@ import re, sys
 s = sys.argv[1]
 m_pkg = re.search(r"build_pkg_hit=(\d+)\s+build_pkg_miss=(\d+)", s)
 m_pre = re.search(r"cgu_pre_hit=(\d+)\s+cgu_total=(\d+)", s)
-assert m_pkg and int(m_pkg.group(1)) >= 2 and int(m_pkg.group(2)) == 0, f"expected closure-scoped bpkg hits on unrelated root ADT+Eq, got:\n{s}"
+assert m_pkg and int(m_pkg.group(1)) >= 1 and int(m_pkg.group(2)) == 0 and "prebaked_builtin=1" in s, f"expected closure-scoped bpkg hits + prebaked_builtin=1 on unrelated root ADT+Eq, got:\n{s}"
 assert m_pre and int(m_pre.group(1)) > 0 and int(m_pre.group(2)) >= 4, f"expected per-CGU pre-cache hits on untouched CGUs, got:\n{s}"
 PYEOF
 REL_OUT2="$("$REL_BIN")"

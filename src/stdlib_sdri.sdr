@@ -1,0 +1,379 @@
+// Pre-Baked Builtin Standard Library `.sdri` Interface & Lazy Slice Index (`stdlib_sdri`).
+//
+// Reuses `cache_bin`'s string-pooled binary framing (`encodePoolFramed` / `decodePoolFramed`)
+// to embed per-module pre-inferred interfaces + byte-slice dependency indices for all built-in
+// `std.*` / `sys.*` modules. Both `sdri_cache` and `stdlib_sdri` share `putStubDef` / `getStubDef`
+// as a single source of truth.
+
+use std.control.forEach
+use std.option.{Option, Some, None}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use ast.{
+    Span, Visibility, VisPublic, VisPrivate,
+    Scheme, ScmSlot,
+    LitUnit, Form, ExLit, ExAbs,
+    ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
+    TypeInvariantClause, MethodDecl, MethodImpl, EffectOpDecl, Def
+}
+use cache_bin.{
+    CacheWriter, CacheReader, BinCodec, putBin, getBin,
+    putTag, putBool, putUvarint, putSym, putList, putType, putScheme,
+    getByte, getBool, getUvarint, getSym, getList, getType, getScheme,
+    encodePoolFramed, decodePoolFramed
+}
+use fast_hash.fastHash128Hex
+use stdlib_bundle.builtinModuleSource
+use stdlib_sdri_bundle.{builtinStdlibSdriMagic, builtinStdlibModSdriB64}
+pub use stdlib_sdri.types.{
+    BuiltinDefSlice, BuiltinModSdri, PrebakedStdlibSession,
+    isBakingBuiltinStdlibSdri, setActivePrebakedStdlibSession, getActivePrebakedStdlibSession,
+    recordBakedModItemSpans, getBakedModItemSpans, recordBakedModOwnMaps, getBakedModOwnMaps,
+    withBakingBuiltinStdlibSdri, registerPrebakedStdlibLoaderHook
+}
+
+// ============================================================================
+// Shared Stub `Def` Binary Codec (SSOT shared with `sdri_cache`)
+// ============================================================================
+
+pub def zeroStubSpan(): Span = Span { fileId: -1, start: 0, end: 0 }
+
+pub def putStubDef(w: CacheWriter, d: Def): Void = {
+    putSym(w, d.ident);
+    putBool(w, match d.vis { VisPublic -> true, VisPrivate -> false });
+    putBin(w, d.attrs);
+    match d.item {
+        ItForm(f) -> {
+            putTag(w, 0); putBin(w, f.annot);
+            match f.node {
+                ExAbs(ps, rt, effOpt, _) -> { putTag(w, 1); putBin(w, ps); putBin(w, rt); putBin(w, effOpt) },
+                _ -> putTag(w, 0),
+            }
+        },
+        ItExtern(lnk, scm, noAlloc, isFnPtr) -> { putTag(w, 1); putSym(w, lnk); putScheme(w, scm); putBool(w, noAlloc); putBool(w, isFnPtr) },
+        ItAlias(ps, scm) -> { putTag(w, 2); putBin(w, ps); putScheme(w, scm) },
+        ItAlg(ps, vs, invs) -> { putTag(w, 3); putBin(w, ps); putBin(w, vs); putBool(w, match invs { Cons(_, _) -> true, Nil -> false }) },
+        ItConcept(isAuto, ps, supers, fundeps, ms) -> {
+            putTag(w, 4); putBool(w, isAuto); putBin(w, ps); putBin(w, supers); putBin(w, fundeps);
+            putList(w, ms, (m: MethodDecl) -> {
+                putSym(w, m.mname); putScheme(w, m.mty);
+                putBool(w, match m.mdefault { Some(_) -> true, None -> false });
+                putBin(w, m.mparams)
+            })
+        },
+        ItInstance(isNeg, cn, targs, cs, impls) -> {
+            putTag(w, 5); putBool(w, isNeg); putSym(w, cn); putBin(w, targs); putBin(w, cs);
+            putList(w, impls, (mi: MethodImpl) -> putSym(w, mi.implName))
+        },
+        ItEffect(ps, ops) -> {
+            putTag(w, 6); putBin(w, ps);
+            putList(w, ops, (op: EffectOpDecl) -> { putSym(w, op.eopName); putBin(w, op.eopParams); putType(w, op.eopRetTy) })
+        },
+    }
+}
+
+pub def getStubDef(r: CacheReader): Def = {
+    let zsp = zeroStubSpan();
+    let unit = Form { pos: zsp, ty: ScmSlot, annot: None, node: ExLit(LitUnit) };
+    let id = getSym(r);
+    let vis = if (getBool(r)) VisPublic else VisPrivate;
+    let attrs = getBin(r);
+    let tag = getByte(r);
+    let item =
+        if (tag == 0) {
+            let ann = getBin(r);
+            let kind = getByte(r);
+            let node =
+                if (kind == 1) { let ps = getBin(r); let rt = getBin(r); ExAbs(ps, rt, getBin(r), unit) }
+                else if (kind == 0) ExLit(LitUnit)
+                else { r.crOk <- false; ExLit(LitUnit) };
+            ItForm(Form { pos: zsp, ty: ScmSlot, annot: ann, node: node })
+        } else if (tag == 1) { let lnk = getSym(r); let scm = getScheme(r); let na = getBool(r); ItExtern(lnk, scm, na, getBool(r)) }
+        else if (tag == 2) { let ps = getBin(r); ItAlias(ps, getScheme(r)) }
+        else if (tag == 3) {
+            let ps = getBin(r);
+            let vs = getBin(r);
+            let hasInv = getBool(r);
+            let stubInvs = if (hasInv) [TypeInvariantClause { tiBind: "_", tiBindSpan: zsp, tiSpan: zsp, tiExpr: unit }] else Nil;
+            ItAlg(ps, vs, stubInvs)
+        } else if (tag == 4) {
+            let isAuto = getBool(r); let ps = getBin(r); let supers = getBin(r); let fds = getBin(r);
+            let ms = getList(r, () -> {
+                let mnm = getSym(r); let mty = getScheme(r); let hasDef = getBool(r);
+                MethodDecl { mname: mnm, mty: mty, mdefault: if (hasDef) Some(unit) else None, mparams: getBin(r), mpos: zsp }
+            });
+            ItConcept(isAuto, ps, supers, fds, ms)
+        } else if (tag == 5) {
+            let isNeg = getBool(r); let cn = getSym(r); let targs = getBin(r); let cs = getBin(r);
+            ItInstance(isNeg, cn, targs, cs, getList(r, () -> MethodImpl { implName: getSym(r), implBody: unit }))
+        } else if (tag == 6) {
+            let ps = getBin(r);
+            ItEffect(ps, getList(r, () -> {
+                let en = getSym(r); let ep = getBin(r);
+                EffectOpDecl { eopName: en, eopParams: ep, eopRetTy: getType(r), eopPos: zsp }
+            }))
+        } else { r.crOk <- false; ItAlias(Nil, ScmSlot) };
+    Def { ident: id, dpos: zsp, vis: vis, attrs: attrs, item: item }
+}
+
+// ============================================================================
+// Binary Codec for `BuiltinModSdri`
+// ============================================================================
+
+instance BinCodec BuiltinDefSlice {
+    def putBin(w, s) = {
+        putBin(w, s.bdsIdents);
+        putBool(w, s.bdsIsInstance);
+        putUvarint(w, s.bdsStart);
+        putUvarint(w, s.bdsEnd);
+        putBin(w, s.bdsDirectDeps);
+        putBin(w, s.bdsUsedTyCons)
+    }
+    def getBin(r) = {
+        let ids = getBin(r);
+        let isInst = getBool(r);
+        let st = getUvarint(r);
+        let en = getUvarint(r);
+        let deps = getBin(r);
+        BuiltinDefSlice {
+            bdsIdents: ids,
+            bdsIsInstance: isInst,
+            bdsStart: st,
+            bdsEnd: en,
+            bdsDirectDeps: deps,
+            bdsUsedTyCons: getBin(r),
+        }
+    }
+}
+
+def putBuiltinModSdri(w: CacheWriter, m: BuiltinModSdri): Void = {
+    putSym(w, m.bmsKey);
+    putSym(w, m.bmsContentHash);
+    putBin(w, m.bmsDeps);
+    putBin(w, m.bmsExports);
+    putBin(w, m.bmsConceptOwners);
+    putBin(w, m.bmsTypeOwners);
+    putBin(w, m.bmsAliasBodies);
+    putList(w, m.bmsStubDefs, d -> putStubDef(w, d));
+    putBin(w, m.bmsPrivateSchemes);
+    putBin(w, m.bmsPubSigs);
+    putBin(w, m.bmsDefGlobalCaps);
+    putBin(w, m.bmsInstGlobalCaps);
+    putBin(w, m.bmsDefPurity);
+    putList(w, m.bmsImportSpans, ((s, e)) -> { putUvarint(w, s); putUvarint(w, e) });
+    putList(w, m.bmsConceptDefaultSpans, ((cn, s, e)) -> { putSym(w, cn); putUvarint(w, s); putUvarint(w, e) });
+    putBin(w, m.bmsOwnVals);
+    putBin(w, m.bmsOwnTys);
+    putBin(w, m.bmsOwnCtors);
+    putBin(w, m.bmsBodySlices)
+}
+
+def getBuiltinModSdri(r: CacheReader): Option BuiltinModSdri = {
+    let k = getSym(r);
+    let ch = getSym(r);
+    let deps = getBin(r);
+    let exps = getBin(r);
+    let cown = getBin(r);
+    let town = getBin(r);
+    let als = getBin(r);
+    let stubs = getList(r, () -> getStubDef(r));
+    let pscms = getBin(r);
+    let psigs = getBin(r);
+    let dcaps = getBin(r);
+    let icaps = getBin(r);
+    let pur = getBin(r);
+    let ispans = getList(r, () -> { let s = getUvarint(r); (s, getUvarint(r)) });
+    let cdspans = getList(r, () -> { let cn = getSym(r); let s = getUvarint(r); (cn, s, getUvarint(r)) });
+    let ovals = getBin(r);
+    let otys = getBin(r);
+    let octors = getBin(r);
+    let slices = getBin(r);
+    Some(BuiltinModSdri {
+        bmsKey: k,
+        bmsContentHash: ch,
+        bmsDeps: deps,
+        bmsExports: exps,
+        bmsConceptOwners: cown,
+        bmsTypeOwners: town,
+        bmsAliasBodies: als,
+        bmsStubDefs: stubs,
+        bmsPrivateSchemes: pscms,
+        bmsPubSigs: psigs,
+        bmsDefGlobalCaps: dcaps,
+        bmsInstGlobalCaps: icaps,
+        bmsDefPurity: pur,
+        bmsImportSpans: ispans,
+        bmsConceptDefaultSpans: cdspans,
+        bmsOwnVals: ovals,
+        bmsOwnTys: otys,
+        bmsOwnCtors: octors,
+        bmsBodySlices: slices,
+    })
+}
+
+// ============================================================================
+// Pure-ASCII Base64 Codec for Embedded Binary Blobs
+// ============================================================================
+
+def b64EncodeChar(v: Int): Int =
+    if (v < 26) 65 + v
+    else if (v < 52) 97 + (v - 26)
+    else if (v < 62) 48 + (v - 52)
+    else if (v == 62) 43
+    else 47
+
+def b64DecodeVal(ch: Int): Int =
+    if (ch >= 65 && ch <= 90) ch - 65
+    else if (ch >= 97 && ch <= 122) ch - 97 + 26
+    else if (ch >= 48 && ch <= 57) ch - 48 + 52
+    else if (ch == 43) 62
+    else if (ch == 47) 63
+    else -1
+
+pub def encodeBase64(raw: String): String = {
+    let n = strLen(raw);
+    let out = bytesWithCap(((n + 2) / 3) * 4 + 4);
+    let i = cell 0;
+    while (@i + 2 < n) {
+        let p = @i;
+        let b0 = strByteAt(raw, p);
+        let b1 = strByteAt(raw, p + 1);
+        let b2 = strByteAt(raw, p + 2);
+        let tri = (b0 << 16) | (b1 << 8) | b2;
+        bytesPushByte(out, b64EncodeChar((tri >>> 18) & 63));
+        bytesPushByte(out, b64EncodeChar((tri >>> 12) & 63));
+        bytesPushByte(out, b64EncodeChar((tri >>> 6) & 63));
+        bytesPushByte(out, b64EncodeChar(tri & 63));
+        i <- p + 3
+    };
+    let rem = n - @i;
+    if (rem == 1) {
+        let b0 = strByteAt(raw, @i);
+        bytesPushByte(out, b64EncodeChar((b0 >>> 2) & 63));
+        bytesPushByte(out, b64EncodeChar((b0 & 3) << 4));
+        bytesPushByte(out, 61);
+        bytesPushByte(out, 61)
+    } else if (rem == 2) {
+        let b0 = strByteAt(raw, @i);
+        let b1 = strByteAt(raw, @i + 1);
+        bytesPushByte(out, b64EncodeChar((b0 >>> 2) & 63));
+        bytesPushByte(out, b64EncodeChar(((b0 & 3) << 4) | ((b1 >>> 4) & 15)));
+        bytesPushByte(out, b64EncodeChar((b1 & 15) << 2));
+        bytesPushByte(out, 61)
+    };
+    bytesToString(out)
+}
+
+pub def decodeBase64(enc: String): Option String = {
+    let n = strLen(enc);
+    if (n == 0) Some("")
+    else if ((n & 3) != 0) None
+    else {
+        let out = bytesWithCap((n / 4) * 3 + 4);
+        let i = cell 0;
+        let ok = cell true;
+        while (@ok && @i < n) {
+            let p = @i;
+            let c0 = strByteAt(enc, p);
+            let c1 = strByteAt(enc, p + 1);
+            let c2 = strByteAt(enc, p + 2);
+            let c3 = strByteAt(enc, p + 3);
+            let v0 = b64DecodeVal(c0);
+            let v1 = b64DecodeVal(c1);
+            if (v0 < 0 || v1 < 0) {
+                ok <- false
+            } else if (c2 == 61) {
+                if (c3 != 61 || p + 4 != n) { ok <- false }
+                else bytesPushByte(out, ((v0 << 2) | (v1 >>> 4)) & 255)
+            } else {
+                let v2 = b64DecodeVal(c2);
+                if (v2 < 0) { ok <- false }
+                else if (c3 == 61) {
+                    if (p + 4 != n) { ok <- false }
+                    else {
+                        bytesPushByte(out, ((v0 << 2) | (v1 >>> 4)) & 255);
+                        bytesPushByte(out, (((v1 & 15) << 4) | (v2 >>> 2)) & 255)
+                    }
+                } else {
+                    let v3 = b64DecodeVal(c3);
+                    if (v3 < 0) { ok <- false }
+                    else {
+                        bytesPushByte(out, ((v0 << 2) | (v1 >>> 4)) & 255);
+                        bytesPushByte(out, (((v1 & 15) << 4) | (v2 >>> 2)) & 255);
+                        bytesPushByte(out, (((v2 & 3) << 6) | v3) & 255)
+                    }
+                }
+            };
+            i <- p + 4
+        };
+        if (@ok) Some(bytesToString(out)) else None
+    }
+}
+
+pub def encodeBuiltinModSdriB64(m: BuiltinModSdri): Option String =
+    match encodePoolFramed(builtinStdlibSdriMagic(), m.bmsKey, 512, w -> putBuiltinModSdri(w, m)) {
+        Some(raw) -> Some(encodeBase64(raw)),
+        None -> None,
+    }
+
+pub def decodeBuiltinModSdriB64(modKey: String, b64: String): Option BuiltinModSdri =
+    match decodeBase64(b64) {
+        Some(raw) -> decodePoolFramed(raw, builtinStdlibSdriMagic(), modKey, 4000000, getBuiltinModSdri),
+        None -> None,
+    }
+
+// ============================================================================
+// Process-Local Decoded Cache & Startup Hook Registration
+// ============================================================================
+
+def gPrebakedModCache: Map String (Option BuiltinModSdri) = mapNew()
+
+/// Load and content-hash-verify a pre-baked builtin stdlib module interface (cached in-process).
+/// Fails closed (`None`) if the embedded source hash does not match the baked snapshot.
+pub def loadPrebakedBuiltinMod(modKey: String): Option BuiltinModSdri =
+    if (isBakingBuiltinStdlibSdri()) None
+    else match mapGet(gPrebakedModCache, modKey) {
+        Some(cached) -> cached,
+        None -> {
+            let res = match (builtinModuleSource(modKey), builtinStdlibModSdriB64(modKey)) {
+                (Some(bsrc), Some(b64)) ->
+                    match decodeBuiltinModSdriB64(modKey, b64) {
+                        Some(bms) if (bms.bmsKey == modKey && bms.bmsContentHash == fastHash128Hex(bsrc)) -> Some(bms),
+                        _ -> None,
+                    },
+                _ -> None,
+            };
+            mapInsert(gPrebakedModCache, modKey, res);
+            res
+        },
+    }
+
+pub def installPrebakedStdlibLoader(): Void =
+    registerPrebakedStdlibLoaderHook(loadPrebakedBuiltinMod)
+
+pub def renderStdlibSdriBundleSource(srcSha256: String, entries: List (String, String)): String = {
+    let out = bytesWithCap(262144);
+    bytesPushStr(out, "// Auto-generated by `make stdlib-sdri-bundle` (`sidra --emit-builtin-stdlib-sdri`) — do not edit by hand\n\n");
+    bytesPushStr(out, "use std.option.{Option, Some, None}\n\n");
+    bytesPushStr(out, "pub def builtinStdlibSdriMagic(): String = \"stdlib-sdri-v1\"\n\n");
+    bytesPushStr(out, "pub def builtinStdlibSdriSrcSha256(): String = \"");
+    bytesPushStr(out, srcSha256);
+    bytesPushStr(out, "\"\n\n");
+    bytesPushStr(out, "pub def builtinStdlibModSdriB64(key: String): Option String =\n");
+    let first = cell true;
+    forEach(entries, ((k, b64)) -> {
+        if (@first) {
+            bytesPushStr(out, "    if (key == \"");
+            first <- false
+        } else {
+            bytesPushStr(out, "    else if (key == \"")
+        };
+        bytesPushStr(out, k);
+        bytesPushStr(out, "\") Some(\"");
+        bytesPushStr(out, b64);
+        bytesPushStr(out, "\")\n")
+    });
+    if (@first) bytesPushStr(out, "    None\n")
+    else bytesPushStr(out, "    else None\n");
+    bytesToString(out)
+}

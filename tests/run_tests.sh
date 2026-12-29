@@ -21933,8 +21933,8 @@ def main(): Void = {
 EOF
 T83_EDIT_ERR="$T83_ROOT/edit.err"
 (cd "$T83_ROOT/app" && SIDRA_HOME="$T83_HOME" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_83" check >/dev/null 2>"$T83_EDIT_ERR")
-if ! grep -q "meta_pkg_hit=2 meta_pkg_miss=0" "$T83_EDIT_ERR"; then
-    echo "FAIL [p23_layer2_warm_edit]: expected meta_pkg_hit=2 meta_pkg_miss=0 on root edit, got: $(cat "$T83_EDIT_ERR")" >&2
+if ! grep -q "meta_pkg_hit=1 meta_pkg_miss=0 prebaked_builtin=1" "$T83_EDIT_ERR"; then
+    echo "FAIL [p23_layer2_warm_edit]: expected meta_pkg_hit=1 meta_pkg_miss=0 prebaked_builtin=1 on root edit, got: $(cat "$T83_EDIT_ERR")" >&2
     exit 1
 fi
 if ! grep -q "warning\[deprecated\]" "$T83_EDIT_ERR"; then
@@ -37357,6 +37357,10 @@ PASS=$((PASS + 1))
 
 # 131j. Pass 7 forward-capability recheck precision & soundness (polymorphic concept callers vs forward placeholders)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/fwdcap_poly_recheck.sh
+PASS=$((PASS + 1))
+
+# 131k. Pre-baked builtin stdlib `.sdri`, lazy body hydration, and `std.pipe` extraction
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/stdlib_sdri_lazy_pipe.sh
 PASS=$((PASS + 1))
 
 # 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2) (Part 1/3)
