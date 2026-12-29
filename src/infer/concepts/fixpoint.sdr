@@ -3,21 +3,21 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen}
-use std.control.{forEach, any}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.control.{forEach, any, all}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use ast.{
-    Span, emptySpan, Type, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
+    Span, emptySpan, Type, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, isModeVarName, isEffVarName,
     parseFreshTyVarSlot, ftvOrdered, listContainsStr, typesEqual, typeListsEqual,
-    ConstraintSpec, anyChild
+    ConstraintSpec, FunDep, anyChild
 }
 use infer.unify.{
     InstanceInfo, WantedConstraint, PendingNumLit, PendingFieldConstraint, ConceptQueryDep, AutoOkEntry,
-    TySubst, tySubstNew, substLen, InferCtx, FrozenInstanceInfo, ctxIsAutoConcept,
-    ctxFrozenInstancesForConcept, instancesForConcept, recordConceptQuery, typeErr,
-    applyExplicitSubstList, zonkType, zonkTypeList, unifyTypeLists, unifyTypes
+    TySubst, tySubstNew, substLen, InferCtx, FrozenInstanceInfo, ctxGetConceptSpec, ctxIsAutoConcept,
+    ctxIsActiveUnannPlaceholderVar, ctxFrozenInstancesForConcept, instancesForConcept, recordConceptQuery, typeErr,
+    applyExplicitSubstList, isRigVarName, zonkType, zonkTypeList, unifyTypeLists, unifyTypes
 }
-use infer.concepts.types.hasNonVarInList
+use infer.concepts.types.{hasNonVarInList, selectTypesByNames}
 use infer.concepts.residual.residualBagWithAutoOk
 use infer.concepts.ftv.{collectFtvsInTypeList, freshUnifNonModeVarName, zonkFtvList}
 use infer.concepts.auto.buildCapAdjacency
@@ -30,6 +30,11 @@ use infer.concepts.pending.{
     improveSingleArithWanted, improvePendingNumLitsFromWanted, defaultPendingNumLits
 }
 use infer.concepts.caps.finalizeCapsAndLocalAuto
+use infer.concepts.fwd_recheck.{
+    FwdUnresKind, FukIgnored, FukTryFrom, FukInstObl, FukConcept,
+    FwdArgVarClass, FavcGround, joinFwdArgVarClass, classifyFwdArgVar,
+    shouldRecordUnresolvedConceptForFwdRecheck
+}
 
 def withOriginLog(
     ctx: InferCtx,
@@ -743,22 +748,107 @@ def dischargeWantedFixedPointWithLogs(
         reportFirstUnresolvedPendingField(ctx)?
     };
     if (allowTryFromDefault) {
-        let recordUnres = (cn: String) ->
-            if (!listContainsStr(@ctx.curDefUnresolvedConcepts, cn)) {
-                ctx.curDefUnresolvedConcepts <- Cons(cn, @ctx.curDefUnresolvedConcepts)
-            };
-        forEach(@curR, (rw: WantedConstraint) ->
-            if (rw.wcConcept == "$builtin.TryFrom") {
-                recordUnres("std.convert.From")
-            } else if (rw.wcConcept == "$builtin.InstCap" || rw.wcConcept == "$builtin.InstAuto") {
-                match rw.wcArgs {
-                    Cons(_, Cons(TyCon(cn), _)) -> recordUnres(cn),
-                    _ -> (),
-                }
-            } else if (rw.wcConcept != "$builtin.Cap" && rw.wcConcept != "$builtin.KnownLabel") {
-                recordUnres(rw.wcConcept)
-            }
-        )
+        let finalRem = @curR;
+        match finalRem {
+            Nil -> (),
+            _ -> {
+                let outerVarSet: Map String Bool = mapNew();
+                forEach(zonkFtvList(ctx.subst, envFtvs), fv -> mapInsert(outerVarSet, fv, true));
+                forEach(finalRem, (rw: WantedConstraint) ->
+                    forEach(collectFtvsInTypeList(zonkTypeList(ctx.subst, rw.wcArgs)), fv ->
+                        if (ctxIsActiveUnannPlaceholderVar(ctx, fv)) {
+                            mapInsert(outerVarSet, fv, true)
+                        }
+                    )
+                );
+                if (mapLen(outerVarSet) > 0) {
+                    let grewOuter = cell true;
+                    while (@grewOuter) {
+                        grewOuter <- false;
+                        forEach(finalRem, (rw: WantedConstraint) -> {
+                            let fvs = collectFtvsInTypeList(zonkTypeList(ctx.subst, rw.wcArgs));
+                            if (any(fvs, fv -> mapContains(outerVarSet, fv))) {
+                                forEach(fvs, fv -> if (!mapContains(outerVarSet, fv)) {
+                                    mapInsert(outerVarSet, fv, true);
+                                    grewOuter <- true
+                                })
+                            }
+                        })
+                    }
+                };
+                let annotSet: Map String Bool = mapNew();
+                forEach(@ctx.curAnnotVs, av -> mapInsert(annotSet, av, true));
+                let polyVarSet: Map String Bool = mapNew();
+                forEach(zonkFtvList(ctx.subst, liveFtvs), fv ->
+                    if (!mapContains(outerVarSet, fv)) mapInsert(polyVarSet, fv, true)
+                );
+                forEach(@ctx.curAnnotVs, av ->
+                    if (!mapContains(outerVarSet, av)) mapInsert(polyVarSet, av, true)
+                );
+                let grewPoly = cell true;
+                while (@grewPoly) {
+                    grewPoly <- false;
+                    forEach(finalRem, (rw: WantedConstraint) -> match ctxGetConceptSpec(ctx, rw.wcConcept) {
+                        Some(cinfo) -> {
+                            let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+                            forEach(cinfo.csiFundeps, (fd: FunDep) -> {
+                                let lhsFvs = collectFtvsInTypeList(selectTypesByNames(cinfo.csiTypeParams, fd.fdLhs, zArgs));
+                                let hasNonEmptyPolyLhs = match lhsFvs {
+                                    Nil -> false,
+                                    _ -> all(lhsFvs, lv -> isRigVarName(lv) || mapContains(polyVarSet, lv)),
+                                };
+                                if (hasNonEmptyPolyLhs) {
+                                    let rhsFvs = collectFtvsInTypeList(selectTypesByNames(cinfo.csiTypeParams, fd.fdRhs, zArgs));
+                                    forEach(rhsFvs, rv ->
+                                        if (!mapContains(outerVarSet, rv) && !mapContains(polyVarSet, rv)) {
+                                            mapInsert(polyVarSet, rv, true);
+                                            grewPoly <- true
+                                        }
+                                    )
+                                }
+                            })
+                        },
+                        None -> (),
+                    })
+                };
+                let recordUnres = (cn: String) ->
+                    if (!listContainsStr(@ctx.curDefUnresolvedConcepts, cn)) {
+                        ctx.curDefUnresolvedConcepts <- Cons(cn, @ctx.curDefUnresolvedConcepts)
+                    };
+                forEach(finalRem, (rw: WantedConstraint) -> {
+                    let (kind, targetCn, rawArgs) =
+                        if (rw.wcConcept == "$builtin.TryFrom") {
+                            (FukTryFrom, "std.convert.From", rw.wcArgs)
+                        } else if (rw.wcConcept == "$builtin.InstCap" || rw.wcConcept == "$builtin.InstAuto") {
+                            match rw.wcArgs {
+                                Cons(_, Cons(TyCon(cn), cArgs)) -> (FukInstObl, cn, cArgs),
+                                _ -> (FukIgnored, "", Nil),
+                            }
+                        } else if (rw.wcConcept == "$builtin.Cap" || rw.wcConcept == "$builtin.KnownLabel") {
+                            (FukIgnored, "", Nil)
+                        } else {
+                            (FukConcept, rw.wcConcept, rw.wcArgs)
+                        };
+                    if (kind != FukIgnored) {
+                        let zArgs = zonkTypeList(ctx.subst, rawArgs);
+                        let fvs = collectFtvsInTypeList(zArgs);
+                        let argClass = cell FavcGround;
+                        forEach(fvs, fv -> {
+                            let vc = classifyFwdArgVar(
+                                mapContains(outerVarSet, fv),
+                                isRigVarName(fv) || mapContains(annotSet, fv),
+                                mapContains(polyVarSet, fv),
+                                isModeVarName(fv) || isEffVarName(fv)
+                            );
+                            argClass <- joinFwdArgVarClass(@argClass, vc)
+                        });
+                        if (shouldRecordUnresolvedConceptForFwdRecheck(allowTryFromDefault, kind, @argClass)) {
+                            recordUnres(targetCn)
+                        }
+                    }
+                })
+            },
+        }
     };
     Ok(@curR)
 }
