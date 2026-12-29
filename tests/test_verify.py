@@ -1340,6 +1340,8 @@ def _submit_d1_tasks(
         ("loop_entry_zero_enters", "else if (st.lesHeaderEdges == 0) LepSkipLoop", "else if (st.lesHeaderEdges == 0) LepEnterInduction"),
         ("join_merge_drops_common_val", "else if (arityOk && allEdgesAgreeVal) JpmaCommonValue", "else if (arityOk && allEdgesAgreeVal) JpmaApproxFresh"),
         ("sat_approx_allows_concrete_fail", "= if (usesUnmodeledCond || usesIncompleteJoin) SavApproxUnknown", "= if (usesUnmodeledCond) SavApproxUnknown"),
+        ("container_merge_ignores_vec_len", "let lenAct = if (!hasLen || lenAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let lenAct = if (!hasLen || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
+        ("container_merge_ignores_map_dom", "let domAct = if (!hasDom || domAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let domAct = if (!hasDom || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
     ]:
         assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
         futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
@@ -1356,8 +1358,8 @@ def _submit_d1_tasks(
         (repo_root / "src/verify/solver.sdr", [
             "classifyEntryJumpEdge", "joinJumpTargetDeltaLen", "loopEntryInit", "loopEntryStepHeader",
             "loopEntryStepOuter", "loopEntryStepUnknown", "loopEntryDecidePlan", "joinBindStep",
-            "joinParamMergeAction", "satVerdictWithApprox",
-        ], 35),
+            "joinParamMergeAction", "satVerdictWithApprox", "joinContainerMergePlan",
+        ], 41),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [
@@ -16866,6 +16868,111 @@ def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
 """,
                 "ensures",
             ),
+            (
+                "vec_pop_stale_len_rejected",
+                """
+use std.math.sin
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecPop}
+pub verified def probe(n: Int): Int = {
+    let v: Vec Int = vecNew();
+    vecPush(v, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = vecPop(v); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(vecLen(v) == 1);
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "map_remove_stale_len_rejected",
+                """
+use std.math.sin
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapLen}
+pub verified def probe(n: Int): Int = {
+    let m: Map Int Int = mapNew();
+    mapInsert(m, 1, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = mapRemove(m, 1); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(mapLen(m) == 1);
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "map_remove_stale_dom_rejected",
+                """
+use std.math.sin
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapContains}
+pub verified def probe(n: Int): Int = {
+    let m: Map Int Int = mapNew();
+    mapInsert(m, 1, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = mapRemove(m, 1); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(mapContains(m, 1));
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "common_local_let_wrong_post",
+                """
+pub verified def pickBad(n: Int, pred: Int -> Bool): Int
+    ensures r -> r == 8
+= boundary done {
+    let k = 7;
+    match pred(n) {
+        true -> exit done k,
+        false -> exit done k,
+    }
+}
+def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
+""",
+                "ensures",
+            ),
+            (
+                "cellhalf_mixed_wrong_post",
+                """
+use std.math.sin
+pub verified def probe(n: Int): Int
+    ensures r -> r == 8
+= {
+    let c = cell 0;
+    let _ = boundary done {
+        match (sin(intToFloat(n)) > 0.0) {
+            true -> { c <- 7; exit done 1 },
+            false -> { c <- 7; 2 },
+        }
+    };
+    @c
+}
+def main(): Void = printLn(f"{probe(0)}")
+""",
+                "ensures",
+            ),
         ]
 
         for name, src, expected_kind in neg_cases:
@@ -16960,6 +17067,42 @@ def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
                 "    }\n"
                 "}\n",
             ),
+            (
+                "vecloop_pop_one_arm_unknown",
+                "use std.math.sin\n"
+                "use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen}\n"
+                "pub verified def probe(n: Int): Int\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                "    let v: Vec Int = vecNew();\n"
+                "    vecPush(v, 42);\n"
+                "    let _ = boundary done {\n"
+                "        for () invariant true {\n"
+                "            match (sin(intToFloat(n)) > 0.0) {\n"
+                "                true -> { let _ = vecPop(v); exit done 7 },\n"
+                "                false -> exit done 7,\n"
+                "            }\n"
+                "        }\n"
+                "    };\n"
+                "    vecLen(v)\n"
+                "}\n",
+            ),
+            (
+                "cellhalf_diff_val_unknown",
+                "use std.math.sin\n"
+                "pub verified def probe(n: Int): Int\n"
+                "    ensures r -> r == 7\n"
+                "= {\n"
+                "    let c = cell 0;\n"
+                "    let _ = boundary done {\n"
+                "        match (sin(intToFloat(n)) > 0.0) {\n"
+                "            true -> { c <- 7; exit done 1 },\n"
+                "            false -> { c <- 9; 2 },\n"
+                "        }\n"
+                "    };\n"
+                "    @c\n"
+                "}\n",
+            ),
         ]:
             up = tmp / f"{unk_name}.sdr"
             up.write_text(unk_src, encoding="utf-8")
@@ -16990,6 +17133,10 @@ def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
             + "    if (crossNormalAndExitOk(true, 0) != 9 || crossNormalAndExitOk(false, 0) != 3 || crossNormalAndExitOk(false, 3) != 7) panic(\"crossNormal\");\n"
             + "    if (allJumpCommonOk(0, x -> x == 0) != 7 || allJumpCommonOk(0, x -> x != 0) != 7) panic(\"allJump\");\n"
             + "    if (sameBothLoopOk(0, x -> x == 0) != 7 || sameBothLoopOk(0, x -> x != 0) != 7) panic(\"sameBoth\");\n"
+            + "    if (vecPopSingleEdgeOk(0) != 8 || vecPopSingleEdgeOk(1) != 8) panic(\"vecPopSingle\");\n"
+            + "    if (mapRemoveSingleEdgeOk(0) != 8 || mapRemoveSingleEdgeOk(1) != 8) panic(\"mapRemoveSingle\");\n"
+            + "    if (commonLocalLetOk(0, x -> x == 0) != 7 || commonLocalLetOk(0, x -> x != 0) != 7) panic(\"commonLocalLet\");\n"
+            + "    if (cellHalfSameWriteOk(0) != 7 || cellHalfSameWriteOk(1) != 7) panic(\"cellHalfSame\");\n"
             + "    printLn(\"STATE_FOR_ENTRY_OK\")\n"
             + "}\n",
             encoding="utf-8",
@@ -17044,6 +17191,12 @@ def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
                 "satVerdictWithApprox(false, false)",
                 "incompleteJoinMerge",
             ),
+            (
+                "container_meta_ignores_len",
+                "joinContainerMergePlan(true, false, true, false, true)",
+                "joinContainerMergePlan(true, false, true, true, true)",
+                "containerMetaDiverge",
+            ),
         ]
         for mname, old_s, new_s, expected_action in proto_mutants:
             assert proto_base.count(old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
@@ -17064,7 +17217,8 @@ def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
             ), (mname, dm)
             assert expected_action in dm["obligations"][0].get("message", "") or expected_action in str(dm), (mname, expected_action, dm)
 
-    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + 13 pos cases (static + --contracts=check parity) + unmodeled_cond + {len(proto_mutants)} real protocol transition mutants verified")
+    pos_fn_count = dv_pos.get("functions", 0)
+    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + {pos_fn_count} pos cases (static + --contracts=check parity) + unmodeled_cond + {len(proto_mutants)} real protocol transition mutants verified")
 
 
 if __name__ == "__main__":

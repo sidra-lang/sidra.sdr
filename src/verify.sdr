@@ -191,6 +191,11 @@ use verify.solver.{
     JpmaCommonValue,
     JpmaApproxFresh,
     joinParamMergeAction,
+    JoinSlotMergeAction,
+    JsmaKeepCommon,
+    JsmaHavocApprox,
+    ContainerMergePlan,
+    joinContainerMergePlan,
     LoopEntryState,
     classifyEntryJumpEdge,
     joinJumpTargetDeltaLen,
@@ -1295,7 +1300,9 @@ def evalTermNode(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (S
                     else {
                         let st2 = match vv {
                             Some(exprStr) ->
-                                if (inQuantifier(ctx) || isMutableContainerType(vty)) {
+                                if (vname == "_") {
+                                    st1
+                                } else if (inQuantifier(ctx) || isMutableContainerType(vty)) {
                                     // Inside quantifiers (inline substitution) or mutable containers (exact locId alias)
                                     stWithVar(st1, vname, SymModeled(exprStr))
                                 } else match ctxTypeToSmtSort(ctx, vty) {
@@ -4834,24 +4841,217 @@ def listNthOptStr(xs: List (Option String), idx: Int): Option String = match xs 
     Cons(x, rest) -> if (idx == 0) x else listNthOptStr(rest, idx - 1),
 }
 
-def markNewDeclsApprox(ctx: VerifyCtx, prevDeclCount: Int, decls: List SmtDecl, reason: String): Void = {
-    let added = listLen(decls) - prevDeclCount;
-    let cur = cell decls;
-    let rem = cell added;
-    for () {
-        if (@rem > 0) {
-            match @cur {
-                Cons(SmtDeclConst(sym, _), rest) -> {
-                    mapInsert(ctx.vcApproxSyms, sym, reason);
-                    cur <- rest;
-                    rem <- @rem - 1
-                },
-                Cons(_, rest) -> { cur <- rest; rem <- @rem - 1 },
-                Nil -> rem <- 0,
-            };
-            continue()
+def commonPrefixStrList2(a: List String, b: List String): List String = {
+    let acc: Cell (List String) = cell Nil;
+    for (xs = a, ys = b) {
+        match (xs, ys) {
+            (Cons(x, xRest), Cons(y, yRest)) if (x == y) -> {
+                acc <- Cons(x, @acc);
+                continue(xRest, yRest)
+            },
+            _ -> (),
         }
-    }
+    };
+    listRev(@acc)
+}
+
+def commonPathPrefix(basePath: List String, states: List SymState): List String = match states {
+    Nil -> basePath,
+    Cons(first, Nil) -> first.stPath,
+    Cons(first, rest) -> {
+        let commonRev = foldl(rest, listRev(first.stPath), (accRev: List String, s: SymState) ->
+            commonPrefixStrList2(accRev, listRev(s.stPath))
+        );
+        listRev(commonRev)
+    },
+}
+
+def commonStateCellVal(states: List SymState, loc: String): Option String = match states {
+    Nil -> None,
+    Cons(first, rest) -> match assocLookup(first.stCells, loc) {
+        Some(CellKnown(v0)) ->
+            if (all(rest, (s: SymState) -> match assocLookup(s.stCells, loc) { Some(CellKnown(v)) -> v == v0, _ -> false }))
+                Some(v0)
+            else None,
+        _ -> None,
+    },
+}
+
+def commonStateArrMemVal(states: List SymState, loc: String): Option String = match states {
+    Nil -> None,
+    Cons(first, rest) -> match assocLookup(first.stArrMems, loc) {
+        Some(ArrMemKnown(v0)) ->
+            if (all(rest, (s: SymState) -> match assocLookup(s.stArrMems, loc) { Some(ArrMemKnown(v)) -> v == v0, _ -> false }))
+                Some(v0)
+            else None,
+        _ -> None,
+    },
+}
+
+def commonStateArrLenVal(states: List SymState, loc: String): Option String = match states {
+    Nil -> None,
+    Cons(first, rest) -> match assocLookup(first.stArrLens, loc) {
+        Some(v0) ->
+            if (all(rest, (s: SymState) -> match assocLookup(s.stArrLens, loc) { Some(v) -> v == v0, None -> false }))
+                Some(v0)
+            else None,
+        None -> None,
+    },
+}
+
+def commonStateMapDomVal(states: List SymState, loc: String): Option String = match states {
+    Nil -> None,
+    Cons(first, rest) -> match assocLookup(first.stMapDoms, loc) {
+        Some(ArrMemKnown(v0)) ->
+            if (all(rest, (s: SymState) -> match assocLookup(s.stMapDoms, loc) { Some(ArrMemKnown(v)) -> v == v0, _ -> false }))
+                Some(v0)
+            else None,
+        _ -> None,
+    },
+}
+
+def mergeIncompleteStates(
+    ctx: VerifyCtx,
+    baseSt: SymState,
+    latestDecls: List SmtDecl,
+    latestUserVars: List (String, String),
+    states: List SymState,
+    tag: String
+): SymState = match states {
+    Nil -> stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars),
+    Cons(only, Nil) ->
+        stWithDeclsPathUsers(
+            stWithHeapFrom(only, only, baseSt.stVars, latestDecls, only.stPath),
+            latestDecls,
+            only.stPath,
+            latestUserVars
+        ),
+    _ -> {
+        let sharedPath = commonPathPrefix(baseSt.stPath, states);
+        let dAcc = cell latestDecls;
+        let cAcc = cell baseSt.stCells;
+        let lAcc = cell baseSt.stArrLens;
+        let mAcc = cell baseSt.stArrMems;
+        let domAcc = cell baseSt.stMapDoms;
+        let pAcc = cell sharedPath;
+        let uAcc = cell latestUserVars;
+        let scalarSortFor = (loc: String) -> match assocLookup(baseSt.stLocSorts, loc) {
+            Some(LocNonScalar) -> None,
+            Some(LocScalar(s)) -> Some(s),
+            None -> Some(SmtBv(32)),
+        };
+
+        forEach(assocKeysUnique(baseSt.stCells), loc -> {
+            match commonStateCellVal(states, loc) {
+                Some(v0) -> cAcc <- assocSet(@cAcc, loc, CellKnown(v0)),
+                None -> match scalarSortFor(loc) {
+                    None -> cAcc <- assocSet(@cAcc, loc, CellUnknownNonScalar),
+                    Some(srt) -> {
+                        let sym = freshSym(ctx, loc + "_" + tag);
+                        mapInsert(ctx.vcApproxSyms, sym, "join_path_incomplete");
+                        dAcc <- Cons(SmtDeclConst(sym, srt), @dAcc);
+                        cAcc <- assocSet(@cAcc, loc, CellKnown(sym));
+                        uAcc <- assocSet(@uAcc, loc, sym)
+                    },
+                },
+            }
+        });
+
+        let containerLocs0 = foldl(baseSt.stVecLocs, assocKeysUnique(baseSt.stArrMems), addUnique);
+        let containerLocs = foldl(assocKeysUnique(baseSt.stMapDoms), containerLocs0, addUnique);
+        forEach(containerLocs, loc -> {
+            let isVec = listContainsStr(baseSt.stVecLocs, loc);
+            let isMap = match assocLookup(baseSt.stMapDoms, loc) { Some(_) -> true, None -> false };
+            let hasLen = isVec || isMap;
+            let hasDom = isMap;
+            let memOpt = commonStateArrMemVal(states, loc);
+            let lenOpt = if (hasLen) commonStateArrLenVal(states, loc) else None;
+            let domOpt = if (hasDom) commonStateMapDomVal(states, loc) else None;
+            let memAgrees = match memOpt { Some(_) -> true, None -> false };
+            let lenAgrees = match lenOpt { Some(_) -> true, None -> false };
+            let domAgrees = match domOpt { Some(_) -> true, None -> false };
+            let plan = joinContainerMergePlan(hasLen, hasDom, memAgrees, lenAgrees, domAgrees);
+
+            match plan.cmpMem {
+                JsmaKeepCommon -> match memOpt {
+                    Some(v0) -> mAcc <- assocSet(@mAcc, loc, ArrMemKnown(v0)),
+                    None -> (),
+                },
+                JsmaHavocApprox ->
+                    if (isMap) {
+                        match assocLookup(baseSt.stMapKeySorts, loc) {
+                            Some(kSrt) -> match scalarSortFor(loc) {
+                                None -> mAcc <- assocSet(@mAcc, loc, ArrMemNonScalar),
+                                Some(vSrt) -> {
+                                    let valSym = freshSym(ctx, loc + "_vals_" + tag);
+                                    mapInsert(ctx.vcApproxSyms, valSym, "join_path_incomplete");
+                                    dAcc <- Cons(SmtDeclConst(valSym, SmtArray(kSrt, vSrt)), @dAcc);
+                                    mAcc <- assocSet(@mAcc, loc, ArrMemKnown(valSym))
+                                },
+                            },
+                            None -> mAcc <- assocSet(@mAcc, loc, ArrMemNonScalar),
+                        }
+                    } else {
+                        match scalarSortFor(loc) {
+                            None -> mAcc <- assocSet(@mAcc, loc, ArrMemNonScalar),
+                            Some(eSrt) -> {
+                                let memSym = freshSym(ctx, loc + "_mem_" + tag);
+                                mapInsert(ctx.vcApproxSyms, memSym, "join_path_incomplete");
+                                dAcc <- Cons(SmtDeclConst(memSym, smtSortArr32(eSrt)), @dAcc);
+                                mAcc <- assocSet(@mAcc, loc, ArrMemKnown(memSym))
+                            },
+                        }
+                    },
+            };
+
+            if (hasLen) {
+                match plan.cmpLen {
+                    JsmaKeepCommon -> match lenOpt {
+                        Some(l0) -> lAcc <- assocSet(@lAcc, loc, l0),
+                        None -> (),
+                    },
+                    JsmaHavocApprox -> {
+                        let lsym = freshSym(ctx, loc + (if (isVec) "_len_" else "_size_") + tag);
+                        mapInsert(ctx.vcApproxSyms, lsym, "join_path_incomplete");
+                        dAcc <- Cons(SmtDeclConst(lsym, SmtBv(64)), @dAcc);
+                        lAcc <- assocSet(@lAcc, loc, lsym);
+                        let capBv = if (isVec) vecMaxCapBv() else mapMaxEntriesBv();
+                        pAcc <- Cons("(and (bvsge " + lsym + " #x0000000000000000) (bvsle " + lsym + " " + capBv + "))", @pAcc)
+                    },
+                }
+            };
+
+            if (hasDom) {
+                match plan.cmpDom {
+                    JsmaKeepCommon -> match domOpt {
+                        Some(d0) -> domAcc <- assocSet(@domAcc, loc, ArrMemKnown(d0)),
+                        None -> (),
+                    },
+                    JsmaHavocApprox -> match assocLookup(baseSt.stMapKeySorts, loc) {
+                        Some(kSrt) -> {
+                            let domSym = freshSym(ctx, loc + "_dom_" + tag);
+                            mapInsert(ctx.vcApproxSyms, domSym, "join_path_incomplete");
+                            dAcc <- Cons(SmtDeclConst(domSym, SmtArray(kSrt, SmtBool)), @dAcc);
+                            domAcc <- assocSet(@domAcc, loc, ArrMemKnown(domSym))
+                        },
+                        None -> domAcc <- assocSet(@domAcc, loc, ArrMemNonScalar),
+                    },
+                }
+            }
+        });
+
+        let mTags = foldl(states, baseSt.stDataTags, (acc, s: SymState) -> listAppend(s.stDataTags, acc));
+        let mCtorTags = foldl(states, baseSt.stDataCtorTags, (acc, s: SymState) -> listAppend(s.stDataCtorTags, acc));
+        let mFields = foldl(states, baseSt.stDataFields, (acc, s: SymState) -> listAppend(s.stDataFields, acc));
+        let mComplete = foldl(states, baseSt.stCompleteStrs, (acc, s: SymState) -> unionCompleteStrs(acc, s.stCompleteStrs));
+        let mLitVals = foldl(states, baseSt.stStrLitVals, (acc, s: SymState) -> unionStrLitVals(acc, s.stStrLitVals));
+        let mStrKeys = foldl(states, baseSt.stStrMapKeys, (acc, s: SymState) -> unionCompleteStrs(acc, s.stStrMapKeys));
+        let stBase0 = stWithHeapCellsArrs(baseSt, @dAcc, @cAcc, @mAcc, @pAcc, @uAcc);
+        let stBase1 = stWithContainerHeap(stBase0, @dAcc, @lAcc, @mAcc, @domAcc, @pAcc);
+        let stBase2Lit = stWithStrKeyMeta(stWithCompleteStrs(stBase1, mComplete), mLitVals, baseSt.stStrMapKeys);
+        let stBase2 = liftBranchStrMapKeys(ctx, stBase2Lit, baseSt.stStrMapKeys, mStrKeys);
+        stWithData(stBase2, stBase2.stDecls, stBase2.stPath, mTags, mCtorTags, mFields)
+    },
 }
 
 def commonJoinArgVal(incoming: List JoinIncoming, idx: Int): Option String = match incoming {
@@ -4889,38 +5089,8 @@ def mergeIncomingJoinHeap(
     let incoming = listRev(incomingRev);
     let allKnown = all(incoming, (ji: JoinIncoming) -> ji.jiIsKnownReach && ji.jiDeltaLen >= 0);
     if (!allKnown) {
-        let baseStart = stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars);
-        let mergedCells = cell baseSt.stCells;
-        let havocCellLocs: Cell (List String) = cell Nil;
-        forEach(assocKeysUnique(baseSt.stCells), loc -> {
-            let vals = listMap(incoming, (ji: JoinIncoming) -> match assocLookup(ji.jiSt.stCells, loc) {
-                Some(CellKnown(s)) -> Some(s),
-                _ -> None,
-            });
-            match vals {
-                Cons(Some(v0), rest) if (all(rest, vo -> match vo { Some(v) -> v == v0, None -> false })) ->
-                    mergedCells <- assocSet(@mergedCells, loc, CellKnown(v0)),
-                _ -> havocCellLocs <- Cons(loc, @havocCellLocs),
-            }
-        });
-        let mergedArrs = cell baseSt.stArrMems;
-        let havocArrLocs: Cell (List String) = cell Nil;
-        forEach(assocKeysUnique(baseSt.stArrMems), loc -> {
-            let vals = listMap(incoming, (ji: JoinIncoming) -> match assocLookup(ji.jiSt.stArrMems, loc) {
-                Some(ArrMemKnown(s)) -> Some(s),
-                _ -> None,
-            });
-            match vals {
-                Cons(Some(v0), rest) if (all(rest, vo -> match vo { Some(v) -> v == v0, None -> false })) ->
-                    mergedArrs <- assocSet(@mergedArrs, loc, ArrMemKnown(v0)),
-                _ -> havocArrLocs <- Cons(loc, @havocArrLocs),
-            }
-        });
-        let stPre = stWithHeapCellsArrs(baseStart, latestDecls, @mergedCells, @mergedArrs, baseSt.stPath, latestUserVars);
-        let prevCount = listLen(stPre.stDecls);
-        let stH = havocLocs(ctx, stPre, listRev(@havocCellLocs), listRev(@havocArrLocs), "join");
-        markNewDeclsApprox(ctx, prevCount, stH.stDecls, "join_path_incomplete");
-        stH
+        let states = listMap(incoming, (ji: JoinIncoming) -> ji.jiSt);
+        mergeIncompleteStates(ctx, baseSt, latestDecls, latestUserVars, states, "join")
     } else match incoming {
         Nil -> baseSt,
         Cons(only, Nil) ->
@@ -5563,22 +5733,28 @@ def evalJoin(
                         ctx.vcLastJumped <- false;
                         let allIncKnown = all(inc, (ji: JoinIncoming) -> ji.jiIsKnownReach && ji.jiDeltaLen >= 0);
                         if (!allIncKnown) {
-                            if (emitObs) {
-                                recordUnknownReason(
-                                    ctx, "invariant", sp,
-                                    "join path conditions could not be precisely modeled in `" + ctx.vcCurFn + "`",
-                                    "join_path_incomplete",
-                                    "ensure all branches jumping to outer targets have modeled path conditions"
-                                )
-                            };
-                            let stFail = havocLocs(
-                                ctx,
-                                stWithDeclsPathUsers(st, stJs.stDecls, st.stPath, stJs.stUserVars),
-                                assocKeysUnique(st.stCells),
-                                assocKeysUnique(st.stArrMems),
-                                "join_incomplete"
+                            let stMergedOut = mergeIncompleteStates(
+                                ctx, st, stJs.stDecls, stJs.stUserVars, [stJs, stEntry], "join_incomplete"
                             );
-                            (stFail, None)
+                            let commonValOpt = match (jsVal, entryVal) {
+                                (Some(v1), Some(v2)) if (v1 == v2) -> Some(v1),
+                                _ -> None,
+                            };
+                            let agreesVal = match commonValOpt { Some(_) -> true, None -> false };
+                            match joinParamMergeAction(false, true, agreesVal) {
+                                JpmaCommonValue -> (stMergedOut, commonValOpt),
+                                JpmaApproxFresh -> match ctxTypeToSmtSort(ctx, resTy) {
+                                    Some(sort) -> {
+                                        let sym = freshSym(ctx, "join_incomplete");
+                                        mapInsert(ctx.vcApproxSyms, sym, "join_path_incomplete");
+                                        let decl = SmtDeclConst(sym, sort);
+                                        let (d1, p1) = addTypeRangeInvariants(ctx, sym, resTy, Cons(decl, stMergedOut.stDecls), stMergedOut.stPath);
+                                        (stWithDeclsAndPath(stMergedOut, d1, p1), Some(sym))
+                                    },
+                                    None -> (stMergedOut, None),
+                                },
+                                JpmaIteMerge -> (stMergedOut, None),
+                            }
                         } else {
                         let baseLen = listLen(st.stPath);
                         let incDeltas = listMap(listRev(inc), (ji: JoinIncoming) -> conjPathList(takePathPrefix(ji.jiSt.stPath, ji.jiDeltaLen)));
