@@ -352,9 +352,14 @@ if [ "$("$TMP_DIR/alias_foldable")" != "alias_fold_ok" ]; then
     exit 1
 fi
 
-# 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib (R1 P1-3)
+# 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib
+# (covers ItForm `listLen`, ItAlias `std.simd.I64` & `std.buf.StringBuf`, and ItEffect `std.eff.State`).
 cat > "$TMP_DIR/lsp_hover.sdr" << 'EOF'
 use std.list.listLen
+use std.simd.I64
+use std.eff.State
+use std.buf.StringBuf
+def foo(x: I64, b: StringBuf): I64 / State Int = x
 def main(): Void = printLn(if (([7] |> listLen) == 1) "ok" else "bad")
 EOF
 "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR/lsp_hover.sdr" << 'PYEOF'
@@ -367,18 +372,27 @@ def frame(obj):
     body = json.dumps(obj).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
-msgs = b"".join([
+checks = [
+    (2, 5, 43, ["ensures r -> r >= 0", "non-negative"], "std.list.listLen"),
+    (3, 1, 14, ["Signed 64-bit integer lane alias"], "std.simd.I64"),
+    (4, 2, 13, ["Mutable state effect holding a single value"], "std.eff.State"),
+    (5, 3, 15, ["StringBuf", "std.bytes.Bytes"], "std.buf.StringBuf"),
+]
+req_list = [
     frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}}),
     frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
     frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": text}}}),
-    frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 43}}}),
-    frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+]
+for req_id, ln, ch, _, _ in checks:
+    req_list.append(frame({"jsonrpc": "2.0", "id": req_id, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": ln, "character": ch}}}))
+req_list.extend([
+    frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None}),
     frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
 ])
-proc = subprocess.run([sidra_bin, "lsp", "--stdio"], input=msgs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+proc = subprocess.run([sidra_bin, "lsp", "--stdio"], input=b"".join(req_list), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 assert proc.returncode == 0, f"lsp exit {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')}"
 raw = proc.stdout
-hover_val = None
+by_id = {}
 pos = 0
 while pos < len(raw):
     hdr_end = raw.find(b"\r\n\r\n", pos)
@@ -392,13 +406,15 @@ while pos < len(raw):
     body = raw[hdr_end + 4 : hdr_end + 4 + clen]
     pos = hdr_end + 4 + clen
     obj = json.loads(body.decode("utf-8"))
-    if obj.get("id") == 2:
-        hover_val = obj.get("result")
-assert hover_val and isinstance(hover_val, dict), f"missing hover result: {hover_val}"
-contents = hover_val.get("contents", {})
-val = contents.get("value", "") if isinstance(contents, dict) else str(contents)
-assert "ensures r -> r >= 0" in val, f"missing contract in builtin LSP hover:\n{val}"
-assert "non-negative" in val, f"missing doc comment in builtin LSP hover:\n{val}"
+    if "id" in obj:
+        by_id[obj["id"]] = obj.get("result")
+for req_id, _, _, needles, label in checks:
+    hover_val = by_id.get(req_id)
+    assert hover_val and isinstance(hover_val, dict), f"missing hover result for {label}: {hover_val}"
+    contents = hover_val.get("contents", {})
+    val = contents.get("value", "") if isinstance(contents, dict) else str(contents)
+    for nd in needles:
+        assert nd in val, f"missing '{nd}' in builtin LSP hover for {label}:\n{val}"
 PYEOF
 
 # 14. Serial vs parallel Pass 6 parity for self-recursive `local Ptr` functions + negative region check
