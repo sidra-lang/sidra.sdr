@@ -32989,6 +32989,65 @@ print(f"OK: P6.5 dup_param_paired_2048 compiled in {dt:.3f}s with joinrec")
 PYEOF
 $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/dup_param_paired_2048.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/dup_param_paired_2048$EXE_EXT"
 assert_eq "p65_dup_param_paired_2048_o2" "8" "$("$T100_DIR/dup_param_paired_2048$EXE_EXT")"
+# Local-shadowing duplicate-parameter regression across all four modes (-O2, -O2 --contracts=check, --dev, -g):
+# both mixed-width (`walk(xs, x: Int, x: Bool)` -> `8`) and paired wide (`2,048` Int slots with
+# inner `let g1023 = g1023 + 1` -> `9`) must read the loop param on the RHS and the local binder on the back-edge.
+cat > "$T100_DIR/dup_param_shadow_mixed.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Bool): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> { let x = x + 1; walk(t, x, true) },
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, false) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+"$PYTHON" - "$T100_DIR/dup_param_shadow_paired.sdr" << 'PYEOF'
+import sys
+pairs = 1024
+params = ", ".join(["xs: List ForeignPtr"] + [f"g{i}: Int, g{i}: Int" for i in range(pairs)])
+last = f"g{pairs - 1}"
+rec_args = ", ".join(["t"] + [last] * (2 * pairs))
+call_args = ", ".join(["xs"] + ["99"] * (2 * pairs - 2) + ["8", "77"])
+code = f"""use sys.ffi.{{foreignAlloc}}
+use std.str.{{intToStr}}
+data Steps {{ Stop, Step(Int, Steps) }}
+pub def walk({params}): Steps = match xs {{
+    Nil -> Stop,
+    Cons(_, t) -> match t {{
+        Nil -> Step({last}, Stop),
+        _ -> {{ let {last} = {last} + 1; walk({rec_args}) }},
+    }},
+}}
+pub def main(): Void = {{
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk({call_args}) {{ Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }}
+}}
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(code)
+PYEOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_dbg$EXE_EXT"
+assert_eq "p65_dup_param_shadow_mixed_o2" "8" "$("$T100_DIR/dup_sh_mix_o2$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_o2_chk" "8" "$("$T100_DIR/dup_sh_mix_chk$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_dev" "8" "$("$T100_DIR/dup_sh_mix_dev$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_dbg" "8" "$("$T100_DIR/dup_sh_mix_dbg$EXE_EXT")"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_dbg$EXE_EXT"
+assert_eq "p65_dup_param_shadow_paired_o2" "9" "$("$T100_DIR/dup_sh_pair_o2$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_o2_chk" "9" "$("$T100_DIR/dup_sh_pair_chk$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_dev" "9" "$("$T100_DIR/dup_sh_pair_dev$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_dbg" "9" "$("$T100_DIR/dup_sh_pair_dbg$EXE_EXT")"
 # Mixed-program selective precomputed Perceus reuse regression:
 # 1 `listRev<ImmBytes>` triggering deferred-drop `joinrec` lowering alongside 256 independent
 # self-tail-recursive functions must compile deterministically across `JOBS=1/4` with

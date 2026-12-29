@@ -4554,6 +4554,7 @@ def _submit_d1_rc_scope_demote(
         "rcLocalLeafCyclicUpdate",
         "rcUseNeedsLiveAfter",
         "rcJoinEntryArgPinsOuter",
+        "rcSubstFreeVarName",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4880,6 +4881,18 @@ def _submit_d1_rc_scope_demote(
             "= bm != BmOwned",
             "= false",
             "rcJoinEntryArgPinsOuter",
+        ),
+        (
+            "subst_free_var_ignores_shadowed",
+            "= if (isShadowed) origName\n  else match mapped {",
+            "= if (false) origName\n  else match mapped {",
+            "rcSubstFreeVarName",
+        ),
+        (
+            "subst_free_var_ignores_mapping",
+            "= if (isShadowed) origName\n  else match mapped {\n      Some(newName) -> newName,\n      None -> origName,\n  }",
+            "= origName",
+            "rcSubstFreeVarName",
         ),
         (
             "eb_depth_eq_join",
