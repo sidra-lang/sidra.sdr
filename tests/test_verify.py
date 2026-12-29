@@ -1295,6 +1295,16 @@ def _submit_d1_tasks(
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
+    state_src = (repo_root / "src/ast/state_for.sdr").read_text(encoding="utf-8")
+    for label, old, new in [
+        ("state_tuple", "else name && (eq || colon)", "else name"),
+        ("state_tail", "!tail) 2", "!tail) 0"),
+        ("state_arity", "expected == actual) 0", "expected != actual) 0"),
+        ("state_duplicate", "repeated) 2", "repeated) 0"),
+    ]:
+        assert state_src.count(old) == 1
+        futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new)))
+
     # Submit heaviest positive D1 jobs first (LPT order)
     futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
     futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=20))
@@ -1302,6 +1312,7 @@ def _submit_d1_tasks(
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
     for sh_path, sh_fns, min_obs in [
+        (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError"], 12),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [

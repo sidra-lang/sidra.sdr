@@ -213,20 +213,19 @@ def mutateViaAlias(r: LoopRec, k: Int): Void = {
 }
 
 def loopAliasCheck(r: LoopRec): String = {
-    let i = cell 0;
-    let sum = cell 0;
-    let lastStr = cell "";
-    while (@i < 10) {
-        let beforeN = @r.lrN;
-        let beforeS = @r.lrS;
-        mutateViaAlias(r, @i + 1);
-        let afterN = @r.lrN;
-        let afterS = @r.lrS;
-        sum <- @sum + beforeN + afterN;
-        lastStr <- beforeS + "->" + afterS;
-        i <- @i + 1
+    let (sum, lastStr) = for (i = 0, sum = 0, lastStr = "") {
+        if (i < 10) {
+            let beforeN = @r.lrN;
+            let beforeS = @r.lrS;
+            mutateViaAlias(r, i + 1);
+            let afterN = @r.lrN;
+            let afterS = @r.lrS;
+            let sum = sum + beforeN + afterN;
+            let lastStr = beforeS + "->" + afterS;
+            continue(i + 1, sum, lastStr)
+        } else (sum, lastStr)
     };
-    intToStr(@sum) + "|" + @lastStr
+    intToStr(sum) + "|" + lastStr
 }
 
 def getShared(b: SharedBox): Int = match b { SharedBox(c) -> @c }
@@ -387,14 +386,14 @@ def mkGcHost(seed: Int): GcHost = {
 }
 
 def churnYoungGen(rounds: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < rounds) {
-        let s = "garbage-" + intToStr(@i) + "-" + intToStr(@i * 3);
-        acc <- @acc + strLen(s);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < rounds) {
+            let s = "garbage-" + intToStr(i) + "-" + intToStr(i * 3);
+            let acc = acc + strLen(s);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def mutateTenuredHost(h: GcHost, step: Int): Void = {
@@ -451,13 +450,13 @@ def evalRegTree(t: RegTree): Int = match t {
 def runReg(n: Int): Int = {
     let rt = buildRegTree(n);
     let _ = churnYoungGen(500);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 2) {
-        acc <- @acc + evalRegTree(rt);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 2) {
+            let acc = acc + evalRegTree(rt);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc / 2
+    acc / 2
 }
 
 def testWideArrayZero(): Int = {
@@ -480,16 +479,17 @@ def main(): Void = {
     // Push h1, h2 into Old Gen
     let _ = churnYoungGen(4000);
 
-    let step = cell 0;
-    while (@step < 120) {
-        let s = @step;
-        mutateTenuredHost(h1, s);
-        mutateTenuredHost(h2, s + 100);
-        if (s % 10 == 0) {
-            let _ = churnYoungGen(500);
-            ()
-        };
-        step <- s + 1
+    for (step = 0) {
+        if (step < 120) {
+            let s = step;
+            mutateTenuredHost(h1, s);
+            mutateTenuredHost(h2, s + 100);
+            if (s % 10 == 0) {
+                let _ = churnYoungGen(500);
+                ()
+            };
+            continue(s + 1)
+        }
     };
 
     let _ = churnYoungGen(4000);
@@ -847,13 +847,13 @@ int main(void) { printf("%lld\n", (long long)p78_fs_entry(7)); return 0; }
 EOF
 cat > "$TMP_DIR/p78_fs.sdr" << 'EOF'
 pub extern "p78_fs_entry" def fsEntry(x: Int): Int = {
-    let c: Cell Int = cell 10;
-    let i = cell 0;
-    while (@i < 4) {
-        c <- @c + @i;
-        i <- @i + 1
+    let c = for (c: Int = 10, i = 0) {
+        if (i < 4) {
+            let c = c + i;
+            continue(c, i + 1)
+        } else c
     };
-    @c + x * 2
+    c + x * 2
 }
 EOF
 "$SIDRA_BIN" --freestanding -e "$TMP_DIR/p78_fs.sdr" -o "$TMP_DIR/p78_fs.ll"

@@ -50,26 +50,26 @@ def evalCtx(ctx: Ctx, e: Expr, thunks: Cell (Option (Int -> Int))): Int = match 
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 500) {
-        let n = @i;
-        let ctx = Ctx { cTag: "ctx-" + intToStr(n), cBias: n % 7 };
-        let th: Cell (Option (Int -> Int)) = cell None;
-        let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
-        let v1 = evalCtx(ctx, tree, th);
-        let v2 = match @th {
-            Some(f) -> f(3),
-            None -> 0,
-        };
-        let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
-        let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
-        acc <- @acc + v1 + v2 + v3;
-        i <- n + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 500) {
+            let n = i;
+            let ctx = Ctx { cTag: "ctx-" + intToStr(n), cBias: n % 7 };
+            let th: Cell (Option (Int -> Int)) = cell None;
+            let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
+            let v1 = evalCtx(ctx, tree, th);
+            let v2 = match @th {
+                Some(f) -> f(3),
+                None -> 0,
+            };
+            let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
+            let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
+            let acc = acc + v1 + v2 + v3;
+            continue(acc, n + 1)
+        } else acc
     };
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@acc) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(acc) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -115,26 +115,26 @@ def wrapPair(a: String, b: String): PairBox = Pb(a, b)
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 500) {
-        let n = @i;
-        let ctx = Ctx { cBias: n % 7, cTag: "ctx-" + intToStr(n) };
-        let th: Cell (Option (Int -> Int)) = cell None;
-        let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
-        let v1 = evalCtx(ctx, tree, th);
-        let v2 = match @th {
-            Some(f) -> f(3),
-            None -> 0,
-        };
-        let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
-        let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
-        acc <- @acc + v1 + v2 + v3;
-        i <- n + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 500) {
+            let n = i;
+            let ctx = Ctx { cBias: n % 7, cTag: "ctx-" + intToStr(n) };
+            let th: Cell (Option (Int -> Int)) = cell None;
+            let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
+            let v1 = evalCtx(ctx, tree, th);
+            let v2 = match @th {
+                Some(f) -> f(3),
+                None -> 0,
+            };
+            let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
+            let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
+            let acc = acc + v1 + v2 + v3;
+            continue(acc, n + 1)
+        } else acc
     };
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@acc) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(acc) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -191,11 +191,10 @@ def buildList(n: Int, acc: IntList): IntList =
     if (n <= 0) acc else buildList(n - 1, ICons(n, acc))
 
 def revLoop(xs: IntList, acc: IntList): IntList = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
     match xs {
         INil -> acc,
-        ICons(h, t) -> revLoop(t, ICons(h + @c - 1, acc)),
+        ICons(h, t) -> revLoop(t, ICons(h + c - 1, acc)),
     }
 }
 
@@ -307,11 +306,12 @@ def testDerivedAliasCellWrite(n: Int): Int = {
 
 def testImmArrayBorrow(n: Int): Int = {
     let ma = arrayNew(8, "");
-    let j = cell 0;
-    while (@j < 8) {
-        let idx = @j;
-        arraySet(ma, idx, "item-" + intToStr(n + idx));
-        j <- idx + 1
+    for (j = 0) {
+        if (j < 8) {
+            let idx = j;
+            arraySet(ma, idx, "item-" + intToStr(n + idx));
+            continue(idx + 1)
+        }
     };
     let arr: ImmArray String = arrayFreeze(ma);
     let a = immArrayGet(arr, 3);
@@ -324,17 +324,17 @@ def testImmArrayBorrow(n: Int): Int = {
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let total = cell 0;
-    let i = cell 0;
-    while (@i < 200) {
-        let k = @i;
-        total <- @total + matchTag8(k % 8, "x") + testDerivedAliasCellWrite(k) + testImmArrayBorrow(k);
-        i <- k + 1
+    let total = for (total = 0, i = 0) {
+        if (i < 200) {
+            let k = i;
+            let total = total + matchTag8(k % 8, "x") + testDerivedAliasCellWrite(k) + testImmArrayBorrow(k);
+            continue(total, k + 1)
+        } else total
     };
     let tcoRes = mutEven(80000, "deep-tco");
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@total + tcoRes) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(total + tcoRes) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -725,20 +725,17 @@ def keep4Len(k: Keep4): Int = match k {{
 }}
 
 def innerLoop(k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
+    for (c = 0) {{ if (c < 1) continue(c + 1) }};
     if (k <= 0) acc else innerLoop(k - 1, s, acc + strLen(s))
 }}
 
 def midLoop(j: Int, k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
+    for (c = 0) {{ if (c < 1) continue(c + 1) }};
     if (j <= 0) acc else midLoop(j - 1, k, s, innerLoop(k, s, acc))
 }}
 
 def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
+    for (c = 0) {{ if (c < 1) continue(c + 1) }};
     if (i <= 0) acc else outerLoop(i - 1, j, k, s, midLoop(j, k, s, acc))
 }}
 
@@ -776,29 +773,26 @@ def mk(n: Int, acc: Chain): Chain =
     if (n <= 0) acc else mk(n - 1, Step(intToStr(n), acc))
 
 def step(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
     match xs {
         End -> acc,
-        Step(h, t) -> step(t, h, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(h, t) -> step(t, h, Step(intToStr(strLen(prev) + c), acc)),
     }
 }
 
 def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
     match xs {
         End -> acc,
-        Step(h, xs) -> stepShadow(xs, h, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(h, xs) -> stepShadow(xs, h, Step(intToStr(strLen(prev) + c), acc)),
     }
 }
 
 def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+    let c = for (c = 0) { if (c < 1) continue(c + 1) else c };
     match xs {
         End -> acc,
-        Step(prev, t) -> stepShadowPrev(t, prev, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(prev, t) -> stepShadowPrev(t, prev, Step(intToStr(strLen(prev) + c), acc)),
     }
 }
 

@@ -77,6 +77,10 @@ You **MUST** in the same commit / PR:
   - Verifies every CLI subcommand in `src/sidra.sdr` (`isSubcommandWord`) is documented in `printUsage()` and `AGENT_GUIDE.md`.
   - On Pull Requests (`--diff`), requires `AGENT_GUIDE.md` to be updated whenever language-surface files change, unless the commit/PR message explicitly contains `[docs-exempt]` for pure internal refactors or bugfixes with no user-visible change.
 
+## State loops
+
+Use `for (i = 0, acc = seed) { ... }` with a tail `continue(nextI, nextAcc)` for local induction variables and accumulators. Ordinary branches return the loop result. Reserve `for ()` for loops driven by external state, and `for pat in items` for traversal. Keep `while` compatibility during the locked dependency migration. A syntax cutover in the compiler sources requires refreshing the portable bootstrap seeds and verifying a clean bootstrap from those seeds.
+
 ## Module Organization & Splitting Convention
 
 - When splitting a large module, place its extracted submodules under a matching nested subdirectory (`foo.sdr` + `foo/bar.sdr`, imported as `foo.bar`, matching `src/infer.sdr` + `src/infer/*.sdr`, `src/codegen/wasmgc.sdr` + `src/codegen/wasmgc/*.sdr`, and `src/core/effects.sdr` + `src/core/effects/*.sdr`).

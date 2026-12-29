@@ -391,14 +391,14 @@ def mkFreshStr(prefix: String, i: Int): String =
     prefix + "_" + intToStr(i) + "_" + intToStr(i * 17 + 3)
 
 def churnHeap(n: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let s = "garbage_" + intToStr(@i) + "_padding_text_to_trigger_evac";
-        acc <- @acc + strLen(s);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let s = "garbage_" + intToStr(i) + "_padding_text_to_trigger_evac";
+            let acc = acc + strLen(s);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def evalAbort(k: Int): Token / AbortMix = {
@@ -434,30 +434,31 @@ def main(): Void = {
     let optArr: MutArray (Option WrapStr) = arrayNew(n, None);
 
     // Populate with pointer-like integer patterns interleaved with fresh heap strings
-    let i = cell 0;
-    while (@i < n) {
-        let idx = @i;
-        let ptrLike1 = 0x100000000 + idx * 8;
-        let ptrLike2 = 0x1234567890 + idx * 16;
-        let s = mkFreshStr("tok", idx);
-        let tok = if (idx % 6 == 0) TokInt(ptrLike1)
-            else if (idx % 6 == 1) TokPair(s, ptrLike2)
-            else if (idx % 6 == 2) TokIdent(s)
-            else if (idx % 6 == 3) TokInt(0 - 1 - idx)
-            else if (idx % 6 == 4) TokStr(s)
-            else TokEof;
-        arraySet(arr, idx, tok);
+    for (i = 0) {
+        if (i < n) {
+            let idx = i;
+            let ptrLike1 = 0x100000000 + idx * 8;
+            let ptrLike2 = 0x1234567890 + idx * 16;
+            let s = mkFreshStr("tok", idx);
+            let tok = if (idx % 6 == 0) TokInt(ptrLike1)
+                else if (idx % 6 == 1) TokPair(s, ptrLike2)
+                else if (idx % 6 == 2) TokIdent(s)
+                else if (idx % 6 == 3) TokInt(0 - 1 - idx)
+                else if (idx % 6 == 4) TokStr(s)
+                else TokEof;
+            arraySet(arr, idx, tok);
 
-        let r = if (idx % 2 == 0) Ok(mkFreshStr("res", idx)) else Err(ptrLike1);
-        arraySet(resArr, idx, r);
+            let r = if (idx % 2 == 0) Ok(mkFreshStr("res", idx)) else Err(ptrLike1);
+            arraySet(resArr, idx, r);
 
-        let o = if (idx % 2 == 0) Some(WrapStr(mkFreshStr("opt", idx))) else None;
-        arraySet(optArr, idx, o);
+            let o = if (idx % 2 == 0) Some(WrapStr(mkFreshStr("opt", idx))) else None;
+            arraySet(optArr, idx, o);
 
-        if (idx % 32 == 0) {
-            gCell <- TokPair(mkFreshStr("glob", idx), ptrLike2)
-        };
-        i <- idx + 1
+            if (idx % 32 == 0) {
+                gCell <- TokPair(mkFreshStr("glob", idx), ptrLike2)
+            };
+            continue(idx + 1)
+        }
     };
 
     // Capture overlapping sum inside a boxed ADT and a closure
@@ -478,33 +479,34 @@ def main(): Void = {
 
     // Verify all array elements, globals, boxed holders, closures, and effects survived bit-exact!
     let ok = cell true;
-    let j = cell 0;
-    while (@j < n) {
-        let idx = @j;
-        let ptrLike1 = 0x100000000 + idx * 8;
-        let ptrLike2 = 0x1234567890 + idx * 16;
-        let s = mkFreshStr("tok", idx);
-        let t = arrayGet(arr, idx);
-        let tOk = if (idx % 6 == 0) checkToken(t, ptrLike1, "")
-            else if (idx % 6 == 1) checkToken(t, ptrLike2, s)
-            else if (idx % 6 == 2) checkToken(t, 0, s)
-            else if (idx % 6 == 3) checkToken(t, 0 - 1 - idx, "")
-            else if (idx % 6 == 4) checkToken(t, 0, s)
-            else checkToken(t, 0, "");
-        if (!tOk) { ok <- false };
+    for (j = 0) {
+        if (j < n) {
+            let idx = j;
+            let ptrLike1 = 0x100000000 + idx * 8;
+            let ptrLike2 = 0x1234567890 + idx * 16;
+            let s = mkFreshStr("tok", idx);
+            let t = arrayGet(arr, idx);
+            let tOk = if (idx % 6 == 0) checkToken(t, ptrLike1, "")
+                else if (idx % 6 == 1) checkToken(t, ptrLike2, s)
+                else if (idx % 6 == 2) checkToken(t, 0, s)
+                else if (idx % 6 == 3) checkToken(t, 0 - 1 - idx, "")
+                else if (idx % 6 == 4) checkToken(t, 0, s)
+                else checkToken(t, 0, "");
+            if (!tOk) { ok <- false };
 
-        let rOk = match arrayGet(resArr, idx) {
-            Ok(rs) -> idx % 2 == 0 && rs == mkFreshStr("res", idx),
-            Err(rn) -> idx % 2 == 1 && rn == ptrLike1,
-        };
-        if (!rOk) { ok <- false };
+            let rOk = match arrayGet(resArr, idx) {
+                Ok(rs) -> idx % 2 == 0 && rs == mkFreshStr("res", idx),
+                Err(rn) -> idx % 2 == 1 && rn == ptrLike1,
+            };
+            if (!rOk) { ok <- false };
 
-        let oOk = match arrayGet(optArr, idx) {
-            Some(WrapStr(os)) -> idx % 2 == 0 && os == mkFreshStr("opt", idx),
-            None -> idx % 2 == 1,
-        };
-        if (!oOk) { ok <- false };
-        j <- idx + 1
+            let oOk = match arrayGet(optArr, idx) {
+                Some(WrapStr(os)) -> idx % 2 == 0 && os == mkFreshStr("opt", idx),
+                None -> idx % 2 == 1,
+            };
+            if (!oOk) { ok <- false };
+            continue(idx + 1)
+        }
     };
 
     // Check global cell
@@ -527,26 +529,27 @@ def main(): Void = {
     if (!checkToken(ct2, 0x10000E000, "")) { ok <- false };
 
     // Check L2 abortive and L3 multi-shot effects under GC pressure
-    let k = cell 0;
-    while (@k < 30) {
-        let cur = @k;
-        let rAb = match evalAbort(cur) { v -> v, effect AbortMix.abortMix(t) -> t };
-        let abOk = if (cur % 3 == 0) checkToken(rAb, 0x100008000 + cur, mkFreshStr("ab", cur))
-            else if (cur % 3 == 1) checkToken(rAb, 0x1234567890 + cur, "")
-            else checkToken(rAb, 0, mkFreshStr("ab", cur));
-        if (!abOk) { ok <- false };
+    for (k = 0) {
+        if (k < 30) {
+            let cur = k;
+            let rAb = match evalAbort(cur) { v -> v, effect AbortMix.abortMix(t) -> t };
+            let abOk = if (cur % 3 == 0) checkToken(rAb, 0x100008000 + cur, mkFreshStr("ab", cur))
+                else if (cur % 3 == 1) checkToken(rAb, 0x1234567890 + cur, "")
+                else checkToken(rAb, 0, mkFreshStr("ab", cur));
+            if (!abOk) { ok <- false };
 
-        let mSum = match evalMulti(cur) {
-            v -> match v {
-                TokPair(s, n) -> if (s == mkFreshStr("mc", cur) && n == 0x100000000 + cur) 1 else 0,
-                TokInt(n) -> if (n == 0 - 1 - cur) 10 else 0,
-                TokStr(s) -> if (s == mkFreshStr("mc", cur) + "_alt") 100 else 0,
-                _ -> 0,
-            },
-            effect ChoiceMix.pick(), cont -> resumeWith(cont, true),
-        };
-        if (mSum != 1) { ok <- false };
-        k <- cur + 1
+            let mSum = match evalMulti(cur) {
+                v -> match v {
+                    TokPair(s, n) -> if (s == mkFreshStr("mc", cur) && n == 0x100000000 + cur) 1 else 0,
+                    TokInt(n) -> if (n == 0 - 1 - cur) 10 else 0,
+                    TokStr(s) -> if (s == mkFreshStr("mc", cur) + "_alt") 100 else 0,
+                    _ -> 0,
+                },
+                effect ChoiceMix.pick(), cont -> resumeWith(cont, true),
+            };
+            if (mSum != 1) { ok <- false };
+            continue(cur + 1)
+        }
     };
 
     printLn(if (@ok) "GC_STRESS_OK" else "GC_STRESS_FAIL")
@@ -1036,14 +1039,14 @@ def mkDynTok(): Token = TokPair("dyn_global_" + intToStr(999), 0x10000A000)
 def gDynTok: Token = mkDynTok()
 
 def churn(n: Int): Int = {
-    let i = cell 0;
-    let s = cell 0;
-    while (@i < n) {
-        let t = "churn_" + intToStr(@i) + "_evac_pad";
-        s <- @s + strLen(t);
-        i <- @i + 1
+    let s = for (i = 0, s = 0) {
+        if (i < n) {
+            let t = "churn_" + intToStr(i) + "_evac_pad";
+            let s = s + strLen(t);
+            continue(i + 1, s)
+        } else s
     };
-    @s
+    s
 }
 
 def evalE256(e: Enum256): Int = match e {
@@ -1079,12 +1082,13 @@ def main(): Void = {
 
     // 2. ImmArray copy via arrayFreeze
     let mArr: MutArray Token = arrayNew(64, TokEof);
-    let i = cell 0;
-    while (@i < 64) {
-        let idx = @i;
-        let tok = if (idx % 2 == 0) TokPair("imm_" + intToStr(idx), 0x100004000 + idx) else TokInt(0x1234560000 + idx);
-        arraySet(mArr, idx, tok);
-        i <- idx + 1
+    for (i = 0) {
+        if (i < 64) {
+            let idx = i;
+            let tok = if (idx % 2 == 0) TokPair("imm_" + intToStr(idx), 0x100004000 + idx) else TokInt(0x1234560000 + idx);
+            arraySet(mArr, idx, tok);
+            continue(idx + 1)
+        }
     };
     let imm: ImmArray Token = arrayFreeze(mArr);
 
@@ -1094,19 +1098,20 @@ def main(): Void = {
     let mOpt: Map String (Option WrapStr) = mapNew();
     let vZst: Vec Marker = vecNew();
     let vCol: Vec Color6 = vecNew();
-    let j = cell 0;
-    while (@j < 64) {
-        let idx = @j;
-        let key = "k_" + intToStr(idx);
-        let tok = if (idx % 3 == 0) TokPair("v_" + intToStr(idx), 0x100008000 + idx)
-            else if (idx % 3 == 1) TokInt(0x10000B000 + idx)
-            else TokIdent("id_" + intToStr(idx));
-        vecPush(vTok, tok);
-        mapInsert(mTok, key, tok);
-        mapInsert(mOpt, key, if (idx % 2 == 0) Some(WrapStr("ws_" + intToStr(idx))) else None);
-        vecPush(vZst, Marker);
-        vecPush(vCol, if (idx % 2 == 0) Cyan else Yellow);
-        j <- idx + 1
+    for (j = 0) {
+        if (j < 64) {
+            let idx = j;
+            let key = "k_" + intToStr(idx);
+            let tok = if (idx % 3 == 0) TokPair("v_" + intToStr(idx), 0x100008000 + idx)
+                else if (idx % 3 == 1) TokInt(0x10000B000 + idx)
+                else TokIdent("id_" + intToStr(idx));
+            vecPush(vTok, tok);
+            mapInsert(mTok, key, tok);
+            mapInsert(mOpt, key, if (idx % 2 == 0) Some(WrapStr("ws_" + intToStr(idx))) else None);
+            vecPush(vZst, Marker);
+            vecPush(vCol, if (idx % 2 == 0) Cyan else Yellow);
+            continue(idx + 1)
+        }
     };
 
     // 4. Tag 255 (256-variant pure enum & overlapping union)
@@ -1129,43 +1134,45 @@ def main(): Void = {
 
     // Verify ImmArray survived GC evacuation
     if (immArrayLen(imm) != 64) { ok <- false };
-    let k = cell 0;
-    while (@k < 64) {
-        let idx = @k;
-        let _ = match immArrayGet(imm, idx) {
-            TokPair(s, n) -> if (idx % 2 != 0 || s != "imm_" + intToStr(idx) || n != 0x100004000 + idx) { ok <- false },
-            TokInt(n) -> if (idx % 2 != 1 || n != 0x1234560000 + idx) { ok <- false },
-            _ -> { ok <- false },
-        };
-        k <- idx + 1
+    for (k = 0) {
+        if (k < 64) {
+            let idx = k;
+            let _ = match immArrayGet(imm, idx) {
+                TokPair(s, n) -> if (idx % 2 != 0 || s != "imm_" + intToStr(idx) || n != 0x100004000 + idx) { ok <- false },
+                TokInt(n) -> if (idx % 2 != 1 || n != 0x1234560000 + idx) { ok <- false },
+                _ -> { ok <- false },
+            };
+            continue(idx + 1)
+        }
     };
 
     // Verify Vec & Map survived GC evacuation
     if (vecLen(vTok) != 64 || vecLen(vZst) != 64 || vecLen(vCol) != 64) { ok <- false };
-    let m = cell 0;
-    while (@m < 64) {
-        let idx = @m;
-        let key = "k_" + intToStr(idx);
-        let checkTok = (t: Token) -> match t {
-            TokPair(s, n) -> idx % 3 == 0 && s == "v_" + intToStr(idx) && n == 0x100008000 + idx,
-            TokInt(n) -> idx % 3 == 1 && n == 0x10000B000 + idx,
-            TokIdent(s) -> idx % 3 == 2 && s == "id_" + intToStr(idx),
-            _ -> false,
-        };
-        let _ = match vecGet(vTok, idx) {
-            Some(t) -> if (!checkTok(t)) { ok <- false },
-            None -> { ok <- false },
-        };
-        let _ = match mapGet(mTok, key) {
-            Some(t) -> if (!checkTok(t)) { ok <- false },
-            None -> { ok <- false },
-        };
-        let _ = match mapGet(mOpt, key) {
-            Some(Some(WrapStr(s))) -> if (idx % 2 != 0 || s != "ws_" + intToStr(idx)) { ok <- false },
-            Some(None) -> if (idx % 2 != 1) { ok <- false },
-            None -> { ok <- false },
-        };
-        m <- idx + 1
+    for (m = 0) {
+        if (m < 64) {
+            let idx = m;
+            let key = "k_" + intToStr(idx);
+            let checkTok = (t: Token) -> match t {
+                TokPair(s, n) -> idx % 3 == 0 && s == "v_" + intToStr(idx) && n == 0x100008000 + idx,
+                TokInt(n) -> idx % 3 == 1 && n == 0x10000B000 + idx,
+                TokIdent(s) -> idx % 3 == 2 && s == "id_" + intToStr(idx),
+                _ -> false,
+            };
+            let _ = match vecGet(vTok, idx) {
+                Some(t) -> if (!checkTok(t)) { ok <- false },
+                None -> { ok <- false },
+            };
+            let _ = match mapGet(mTok, key) {
+                Some(t) -> if (!checkTok(t)) { ok <- false },
+                None -> { ok <- false },
+            };
+            let _ = match mapGet(mOpt, key) {
+                Some(Some(WrapStr(s))) -> if (idx % 2 != 0 || s != "ws_" + intToStr(idx)) { ok <- false },
+                Some(None) -> if (idx % 2 != 1) { ok <- false },
+                None -> { ok <- false },
+            };
+            continue(idx + 1)
+        }
     };
 
     // Verify tag 255 / 128 / 127
@@ -1363,22 +1370,24 @@ pub def main(): Void = {
 
     // 7. std.map.Map (`Option (Table k v)` FieldNiche) RC stress
     let mp: Map String (Option (String, Int)) = mapNew();
-    let i = cell 0;
-    while (@i < 128) {
-        let idx = @i;
-        let v = if (idx % 2 == 0) Some(("v_" + intToStr(idx), idx)) else None;
-        mapInsert(mp, "k_" + intToStr(idx), v);
-        i <- idx + 1
+    for (i = 0) {
+        if (i < 128) {
+            let idx = i;
+            let v = if (idx % 2 == 0) Some(("v_" + intToStr(idx), idx)) else None;
+            mapInsert(mp, "k_" + intToStr(idx), v);
+            continue(idx + 1)
+        }
     };
-    let j = cell 0;
-    while (@j < 128) {
-        let idx = @j;
-        match mapGet(mp, "k_" + intToStr(idx)) {
-            Some(Some((s, n))) -> if (idx % 2 != 0 || s != "v_" + intToStr(idx) || n != idx) { ok <- false },
-            Some(None) -> if (idx % 2 != 1) { ok <- false },
-            None -> { ok <- false },
-        };
-        j <- idx + 1
+    for (j = 0) {
+        if (j < 128) {
+            let idx = j;
+            match mapGet(mp, "k_" + intToStr(idx)) {
+                Some(Some((s, n))) -> if (idx % 2 != 0 || s != "v_" + intToStr(idx) || n != idx) { ok <- false },
+                Some(None) -> if (idx % 2 != 1) { ok <- false },
+                None -> { ok <- false },
+            };
+            continue(idx + 1)
+        }
     };
     printLn(if (@ok) "NICHE_V2_OK" else "NICHE_V2_FAIL")
 }

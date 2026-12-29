@@ -101,19 +101,11 @@ def evalExpr(e: Expr): Int = match e {
 }
 
 def roseCount(r: Rose a): Int = match r {
-    Rose(_, kids) -> {
-        let sum = cell 1;
-        let cur = cell kids;
-        while (true) {
-            match @cur {
-                Nil -> break,
-                Cons(k, rest) -> {
-                    sum <- @sum + roseCount(k);
-                    cur <- rest
-                },
-            }
-        };
-        @sum
+    Rose(_, kids) -> for (cur = kids, sum = 1) {
+        match cur {
+            Nil -> sum,
+            Cons(k, rest) -> continue(rest, sum + roseCount(k)),
+        }
     },
 }
 
@@ -216,13 +208,10 @@ pub def runWave3Suite(): String = {
     let clsOut = recCls(3);
 
     // 4. Deep TRMC (uniform listMap on 4000 nodes + heterogeneous 200-step Path)
-    let big: Cell (List String) = cell Nil;
-    let k = cell 0;
-    while (@k < 4000) {
-        big <- Cons("a", @big);
-        k <- @k + 1
+    let big = for (k = 0, acc = Nil) {
+        if (k < 4000) continue(k + 1, Cons("a", acc)) else acc
     };
-    let bigMapped = listMap(@big, (s: String) -> s);
+    let bigMapped = listMap(big, (s: String) -> s);
     let bigLen = listLen(bigMapped);
     let pScore = pathScore(buildPath(20));
 
@@ -336,19 +325,11 @@ def composeRef(f: b -> c, g: a -> b, x: a): c = f(g(x))
 def applyTwice(f: a -> a, x: a): a = f(f(x))
 
 def roseCount(r: Rose a): Int = match r {
-    Rose(_, kids) -> {
-        let sum = cell 1;
-        let cur = cell kids;
-        while (true) {
-            match @cur {
-                Nil -> break,
-                Cons(k, rest) -> {
-                    sum <- @sum + roseCount(k);
-                    cur <- rest
-                },
-            }
-        };
-        @sum
+    Rose(_, kids) -> for (cur = kids, sum = 1) {
+        match cur {
+            Nil -> sum,
+            Cons(k, rest) -> continue(rest, sum + roseCount(k)),
+        }
     },
 }
 
@@ -440,13 +421,10 @@ pub def runWave3Suite(): String = {
     let recCls = makeAccClosure("go", u1);
     let clsOut = recCls(3);
 
-    let big: Cell (List String) = cell Nil;
-    let k = cell 0;
-    while (@k < 4000) {
-        big <- Cons("a", @big);
-        k <- @k + 1
+    let big = for (k = 0, acc = Nil) {
+        if (k < 4000) continue(k + 1, Cons("a", acc)) else acc
     };
-    let bigMapped = listMap(@big, (s: String) -> s);
+    let bigMapped = listMap(big, (s: String) -> s);
     let bigLen = listLen(bigMapped);
     let pScore = pathScore(buildPath(20));
 

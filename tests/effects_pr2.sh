@@ -266,7 +266,7 @@ def main(): Void = {
     let tr7 = cell "";
     let r7 = catchFailA(() -> {
         let i = cell 0;
-        while (@i < 5) {
+        for _ in [0, 1, 2, 3, 4] {
             let cur = @i;
             i <- cur + 1;
             defer { tr7 <- @tr7 + "wd" + intToStr(cur) + ";" };
@@ -291,7 +291,7 @@ def main(): Void = {
     // Value-arm break in loop wrapping a Layer 2 handler
     let sum9 = cell 0;
     let k = cell 0;
-    while (@k < 5) {
+    for _ in [0, 1, 2, 3, 4] {
         let cur = @k;
         k <- cur + 1;
         match (if (cur == 1) FailA.failA("skip1") else cur) {
@@ -508,7 +508,7 @@ cat > "$TMP_DIR/t04g_escape_break.sdr" << 'EOF'
 effect Fail { def fail(): Never }
 def main(): Void = {
     let i = cell 0;
-    while (@i < 3) {
+    for _ in [0, 1, 2] {
         let _ = match ({ if (@i == 1) break; Fail.fail() }) {
             v -> v,
             effect Fail.fail() -> 0,

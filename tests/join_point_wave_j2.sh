@@ -276,12 +276,13 @@ EOF
     cat > "$TMP_DIR/j2_verify_neg.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 pub verified def unannotatedTryWhile(xs: Result Int Int, n: Int): Result Int Int = {
-    let i = cell 0;
-    while (@i < n) {
-        let _ = xs?;
-        i <- @i + 1
+    let i = for (i = 0) {
+        if (i < n) {
+            let _ = xs?;
+            continue(i + 1)
+        } else i
     };
-    Ok(@i)
+    Ok(i)
 }
 def main(): Void = ()
 EOF

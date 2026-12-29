@@ -16,54 +16,55 @@ use std.map.{Map, mapNew, mapInsert, mapKeys}
 use std.vec.{Vec, vecLen}
 
 pub def sumArrWhile(a: MutArray Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        let slot = @i;
-        acc <- @acc + arrayGet(a, slot);
-        i <- slot + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < arrayLen(a)) {
+            let slot = i;
+            let acc = acc + arrayGet(a, slot);
+            continue(slot + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def fillAndReadImm(n: Int): Int = {
     let arr = arrayNew(n, 0);
     let len = arrayLen(arr);
-    let i = cell 0;
-    while (@i < len) {
-        arraySet(arr, @i, @i * 3 + 1);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < len) {
+            arraySet(arr, i, i * 3 + 1);
+            continue(i + 1)
+        }
     };
     let imm = arrayFreeze(arr);
-    let j = cell 0;
-    let sum = cell 0;
-    while (@j < immArrayLen(imm)) {
-        let slot = @j;
-        sum <- @sum + immArrayGet(imm, slot);
-        j <- slot + 1
+    let sum = for (j = 0, sum = 0) {
+        if (j < immArrayLen(imm)) {
+            let slot = j;
+            let sum = sum + immArrayGet(imm, slot);
+            continue(slot + 1, sum)
+        } else sum
     };
-    @sum
+    sum
 }
 
 pub def sumArrRev(a: MutArray Int): Int = {
-    let i = cell (arrayLen(a) - 1);
-    let acc = cell 0;
-    while (@i >= 0) {
-        let slot = @i;
-        acc <- @acc + arrayGet(a, slot);
-        i <- slot - 1
+    let acc = for (i = (arrayLen(a) - 1), acc = 0) {
+        if (i >= 0) {
+            let slot = i;
+            let acc = acc + arrayGet(a, slot);
+            continue(slot - 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def sumStrWhile(s: String): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < strLen(s)) {
-        acc <- @acc + strByteAt(s, @i);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < strLen(s)) {
+            let acc = acc + strByteAt(s, i);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def guardIfAnd(a: MutArray Int, idx: Int): Int = {
@@ -226,14 +227,14 @@ assert_eq "p79_bce_debug_exec" "$OUT_BCE_O2" "$("$TMP_DIR/p79_bce_dbg$EXE_EXT")"
 cat > "$TMP_DIR/p79_fs.sdr" << 'EOF'
 pub extern "p79_fs_sum" def fsSum(n: Int): Int = {
     let s = "SidraBCE";
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < strLen(s)) {
-        let p = @i;
-        acc <- @acc + strByteAt(s, p);
-        i <- p + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < strLen(s)) {
+            let p = i;
+            let acc = acc + strByteAt(s, p);
+            continue(p + 1, acc)
+        } else acc
     };
-    @acc + n
+    acc + n
 }
 EOF
 cat > "$TMP_DIR/p79_fs_main.c" << 'EOF'
@@ -268,13 +269,13 @@ def eqLenIdx(a: MutArray Int): Int = {
 }
 
 def readAfterInc(a: MutArray Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        i <- @i + 1;
-        acc <- @acc + arrayGet(a, @i)
+    let acc = for (i = 0, acc = 0) {
+        if (i < arrayLen(a)) {
+            let i = i + 1;
+            continue(i, acc + arrayGet(a, i))
+        } else acc
     };
-    @acc
+    acc
 }
 
 def tamperCell(c: Cell Int): Void = {
@@ -283,41 +284,48 @@ def tamperCell(c: Cell Int): Void = {
 
 def escapedCell(a: MutArray Int): Int = {
     let i = cell 0;
-    let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        tamperCell(i);
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 1
+    let acc = for (acc = 0) {
+        if (@i < arrayLen(a)) {
+            tamperCell(i);
+            let acc = acc + arrayGet(a, @i);
+            i <- @i + 1;
+            continue(acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def escapedViaClosure(a: MutArray Int): Int = {
     let i = cell 0;
     let evil = () -> { i <- -1 };
-    let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        evil();
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 1
+    let acc = for (acc = 0) {
+        if (@i < arrayLen(a)) {
+            evil();
+            let acc = acc + arrayGet(a, @i);
+            i <- @i + 1;
+            continue(acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def stepTwoWrap(a: MutArray Int): Int = {
-    let i = cell 9223372036854775806;
     let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 2
+    for (i = 9223372036854775806) {
+        if (i < arrayLen(a)) {
+            acc <- @acc + arrayGet(a, i);
+            continue(i + 2)
+        }
     };
     // Force step +2 in a bounded-looking loop starting at max-1:
     // Actually trigger wraparound when entering at i = 0 with step +2 into odd length
-    let j = cell 0;
     let n = arrayLen(a);
-    while (@j < n) {
-        j <- @j + 2;
-        acc <- @acc + arrayGet(a, @j - 1)
+    for (j = 0) {
+        if (j < n) {
+            let j = j + 2;
+            acc <- @acc + arrayGet(a, j - 1);
+            continue(j)
+        }
     };
     @acc
 }
@@ -336,18 +344,21 @@ def overflowGuardAdd(a: MutArray Int, idx: Int): Int = {
 
 def nestedWhileMut(a: MutArray Int): Int = {
     let i = cell 0;
-    let acc = cell 0;
     let n = arrayLen(a);
-    while (@i < n) {
-        let k = cell 0;
-        while (@k < 1) {
-            i <- @i + n;
-            k <- @k + 1
-        };
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 1
+    let acc = for (acc = 0) {
+        if (@i < n) {
+            for (k = 0) {
+                if (k < 1) {
+                    i <- @i + n;
+                    continue(k + 1)
+                }
+            };
+            let acc = acc + arrayGet(a, @i);
+            i <- @i + 1;
+            continue(acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def negMaskBitAnd(a: MutArray Int, h: Int): Int = {
@@ -368,32 +379,30 @@ def sideEffectLhsBitAnd(a: MutArray Int, h: Int): Int = {
 }
 
 def incWrapWhile(a: MutArray Int): Int = {
-    let i = cell 9223372036854775807;
-    let step = cell 0;
-    let acc = cell 0;
-    while (@step < 2) {
-        if (@i < arrayLen(a)) {
-            acc <- @acc + arrayGet(a, @i)
-        };
-        i <- @i + 1;
-        step <- @step + 1
+    let acc = for (i = 9223372036854775807, step = 0, acc = 0) {
+        if (step < 2) {
+            let acc = if (i < arrayLen(a)) {
+                 acc + arrayGet(a, i)
+            } else acc;
+            let i = i + 1;
+            continue(i, step + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def decWrapWhile(a: MutArray Int): Int = {
     let minVal = (-9223372036854775807) - 1;
-    let i = cell minVal;
-    let step = cell 0;
-    let acc = cell 0;
-    while (@step < 2) {
-        if (@i >= 0) {
-            acc <- @acc + arrayGet(a, @i)
-        };
-        i <- @i - 1;
-        step <- @step + 1
+    let acc = for (i = minVal, step = 0, acc = 0) {
+        if (step < 2) {
+            let acc = if (i >= 0) {
+                 acc + arrayGet(a, i)
+            } else acc;
+            let i = i - 1;
+            continue(i, step + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def matchGuardMutate(a: MutArray Int, x: Int): Int = {
@@ -426,11 +435,10 @@ def sumBoxChain(xs: BoxChain): Int = match xs {
 
 def whileCondMutEmptyCell(a: MutArray Int, start: Int): Int = {
     let i = cell start;
-    let acc = cell 0;
-    while (@i >= 0 && @i < arrayLen(a) && { i <- -1; true }) {
-        acc <- @acc + arrayGet(a, @i)
+    let acc = for (acc = 0) {
+        if (@i >= 0 && @i < arrayLen(a) && { i <- -1; true }) continue(acc + arrayGet(a, @i)) else acc
     };
-    @acc
+    acc
 }
 
 def sideEffectLhsAddNegMask(a: MutArray Int, h: Int): Int = {
@@ -546,14 +554,14 @@ pub def applyPairStep(n: Int, f: Int -> Int, g: Int -> Int): Int = {
 
 // `while`-loop HOF across modules
 pub def accumRange(limit: Int, init: Int, step: (Int, Int) -> Int): Int = {
-    let i = cell 0;
-    let acc = cell init;
-    while (@i < limit) {
-        let idx = @i;
-        acc <- step(@acc, idx);
-        i <- idx + 1
+    let acc = for (i = 0, acc = init) {
+        if (i < limit) {
+            let idx = i;
+            let acc = step(acc, idx);
+            continue(idx + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // Self-recursive HOF across modules
@@ -565,10 +573,13 @@ pub def mapSumList(xs: List Int, f: Int -> Int): Int = {
     let ys = listMap(xs, f);
     let cur = cell ys;
     let sum = cell 0;
-    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-        match @cur {
-            Nil -> (),
-            Cons(h, t) -> { sum <- @sum + h; cur <- t },
+    for () {
+        if (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Nil -> (),
+                Cons(h, t) -> { sum <- @sum + h; cur <- t },
+            };
+            continue()
         }
     };
     @sum

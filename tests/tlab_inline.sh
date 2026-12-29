@@ -35,19 +35,22 @@ pub def mkChain(k: Int, acc: Node): Node =
 
 // Non-suspending tight allocation loop: MUST inline TLAB and hoist @llvm.threadlocal.address to entry
 pub def nonSuspendingLoop(n: Int): Int = {
-    let i = cell 0;
-    let xs: Cell Node = cell Empty;
-    while (@i < n) {
-        let cur = @i;
-        xs <- Link(cur, @xs);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Node = Empty) {
+        if (i < n) {
+            let cur = i;
+            let xs = Link(cur, xs);
+            continue(cur + 1, xs)
+        } else xs
     };
     let acc = cell 0;
-    let cur = cell @xs;
-    while (match @cur { Empty -> false, Link(_, _) -> true }) {
-        match @cur {
-            Link(v, next) -> { acc <- @acc + v; cur <- next },
-            Empty -> (),
+    let cur = cell xs;
+    for () {
+        if (match @cur { Empty -> false, Link(_, _) -> true }) {
+            match @cur {
+                Link(v, next) -> { acc <- @acc + v; cur <- next },
+                Empty -> (),
+            };
+            continue()
         }
     };
     @acc
@@ -55,43 +58,46 @@ pub def nonSuspendingLoop(n: Int): Int = {
 
 // Suspending loop: allocates escaping heap nodes before & after fiberYield() -> MUST keep noinline on TLAB calls
 pub def suspendingLoop(n: Int): Node = {
-    let i = cell 0;
-    let xs: Cell Node = cell Empty;
-    while (@i < n) {
-        let cur = @i;
-        let a = Link(cur, @xs);
-        fiberYield();
-        xs <- Link(cur + 1, a);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Node = Empty) {
+        if (i < n) {
+            let cur = i;
+            let a = Link(cur, xs);
+            fiberYield();
+            let xs = Link(cur + 1, a);
+            continue(cur + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 
 // Suspending caller invoking a non-suspending helper (direct recursive + opaque closure) across fiberYield()
 // S->N boundary calls MUST carry `noinline` so LLVM -O2 cannot inline @__sdr_tls_thread into the suspender.
 pub def suspendingCallsHelper(n: Int, cb: (Int, Node) -> Node): Node = {
-    let i = cell 0;
-    let xs: Cell Node = cell Empty;
-    while (@i < n) {
-        let cur = @i;
-        let a = mkChain(2, @xs);
-        let c1 = cb(cur + 1, a);
-        fiberYield();
-        let _ = nonSuspendingLoop(4);
-        let b = mkChain(2, c1);
-        xs <- cb(cur + 3, b);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Node = Empty) {
+        if (i < n) {
+            let cur = i;
+            let a = mkChain(2, xs);
+            let c1 = cb(cur + 1, a);
+            fiberYield();
+            let _ = nonSuspendingLoop(4);
+            let b = mkChain(2, c1);
+            let xs = cb(cur + 3, b);
+            continue(cur + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 
 def sumNode(nd: Node): Int = {
     let acc = cell 0;
     let cur = cell nd;
-    while (match @cur { Empty -> false, Link(_, _) -> true }) {
-        match @cur {
-            Link(v, next) -> { acc <- @acc + v; cur <- next },
-            Empty -> (),
+    for () {
+        if (match @cur { Empty -> false, Link(_, _) -> true }) {
+            match @cur {
+                Link(v, next) -> { acc <- @acc + v; cur <- next },
+                Empty -> (),
+            };
+            continue()
         }
     };
     @acc
@@ -100,13 +106,13 @@ def sumNode(nd: Node): Int = {
 def main(): Void = {
     let r = fiberScope(s -> {
         let f1 = scopeSpawn(s, () -> {
-            let k = cell 50;
-            let acc = cell 0;
-            while (@k < 200) {
-                acc <- @acc + nonSuspendingLoop(@k);
-                k <- @k + 50
+            let acc = for (k = 50, acc = 0) {
+                if (k < 200) {
+                    let acc = acc + nonSuspendingLoop(k);
+                    continue(k + 50, acc)
+                } else acc
             };
-            @acc
+            acc
         });
         let f1b = scopeSpawn(s, () -> nonSuspendingLoop(120) + nonSuspendingLoop(80));
         let f2 = scopeSpawn(s, () -> sumNode(suspendingLoop(30)) + sumNode(suspendingLoop(20)));
@@ -444,19 +450,22 @@ pub def mkNode(x: Int, next: Node): Node = ConsN(x, next)
 
 // Non-suspending loop (inlines TLAB + hoists TLS)
 pub def buildAndSum(n: Int, seed: Int): Int = {
-    let i = cell 0;
-    let xs: Cell Node = cell NilN;
-    while (@i < n) {
-        let cur = @i;
-        xs <- mkNode(cur + seed, @xs);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Node = NilN) {
+        if (i < n) {
+            let cur = i;
+            let xs = mkNode(cur + seed, xs);
+            continue(cur + 1, xs)
+        } else xs
     };
     let acc = cell 0;
-    let cur = cell @xs;
-    while (match @cur { NilN -> false, ConsN(_, _) -> true }) {
-        match @cur {
-            ConsN(v, rest) -> { acc <- @acc + v; cur <- rest },
-            NilN -> (),
+    let cur = cell xs;
+    for () {
+        if (match @cur { NilN -> false, ConsN(_, _) -> true }) {
+            match @cur {
+                ConsN(v, rest) -> { acc <- @acc + v; cur <- rest },
+                NilN -> (),
+            };
+            continue()
         }
     };
     @acc
@@ -466,26 +475,26 @@ pub def buildAndSum(n: Int, seed: Int): Int = {
 // S->N helper calls, and non-suspending loops across fiberYield() boundaries.
 pub def migratingWorker(workerId: Int, rounds: Int): Int = {
     let f = (k: Int) -> mkNode(k, NilN);
-    let i = cell 0;
-    let total = cell 0;
-    while (@i < rounds) {
-        let cur = @i;
-        let a = ConsN(workerId + cur, NilN);
-        let b = mkNode(cur * 2, a);
-        let c = f(cur * 3);
-        fiberYield();
-        let d = ConsN(cur + 1, b);
-        let e = mkNode(cur + 2, c);
-        let loopSum = buildAndSum(64, cur);
-        fiberYield();
-        let h = match (d, e) {
-            (ConsN(x, ConsN(y, _)), ConsN(z, _)) -> x + y + z,
-            _ -> 0,
-        };
-        total <- @total + h + loopSum;
-        i <- cur + 1
+    let total = for (i = 0, total = 0) {
+        if (i < rounds) {
+            let cur = i;
+            let a = ConsN(workerId + cur, NilN);
+            let b = mkNode(cur * 2, a);
+            let c = f(cur * 3);
+            fiberYield();
+            let d = ConsN(cur + 1, b);
+            let e = mkNode(cur + 2, c);
+            let loopSum = buildAndSum(64, cur);
+            fiberYield();
+            let h = match (d, e) {
+                (ConsN(x, ConsN(y, _)), ConsN(z, _)) -> x + y + z,
+                _ -> 0,
+            };
+            let total = total + h + loopSum;
+            continue(cur + 1, total)
+        } else total
     };
-    @total
+    total
 }
 
 def main(): Void = {
@@ -507,17 +516,19 @@ def main(): Void = {
         @sum
     });
     let expected = cell 0;
-    let w = cell 0;
-    while (@w < 8) {
-        let i = cell 0;
-        while (@i < 120) {
-            let cur = @i;
-            // h = (cur+1) + (cur*2) + (cur+2) = 4*cur + 3
-            // buildAndSum(64, cur) = sum_{k=0..63} (k + cur) = 2016 + 64*cur
-            expected <- @expected + (4 * cur + 3) + (2016 + 64 * cur);
-            i <- cur + 1
-        };
-        w <- @w + 1
+    for (w = 0) {
+        if (w < 8) {
+            for (i = 0) {
+                if (i < 120) {
+                    let cur = i;
+                    // h = (cur+1) + (cur*2) + (cur+2) = 4*cur + 3
+                    // buildAndSum(64, cur) = sum_{k=0..63} (k + cur) = 2016 + 64*cur
+                    expected <- @expected + (4 * cur + 3) + (2016 + 64 * cur);
+                    continue(cur + 1)
+                }
+            };
+            continue(w + 1)
+        }
     };
     if (res != @expected) {
         printLn("MISMATCH: got=" + intToStr(res) + " expected=" + intToStr(@expected));
@@ -583,24 +594,27 @@ cat > "$PROJ_DIR/src/mod_a.sdr" << 'EOF'
 use mod_b.maybeYield
 pub data Pair { Pair(Int, Pair), EndP }
 pub def work(n: Int): Pair = {
-    let i = cell 0;
-    let xs: Cell Pair = cell EndP;
-    while (@i < n) {
-        let cur = @i;
-        let a = Pair(cur, @xs);
-        let v = maybeYield(cur, 1);
-        xs <- Pair(v, a);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Pair = EndP) {
+        if (i < n) {
+            let cur = i;
+            let a = Pair(cur, xs);
+            let v = maybeYield(cur, 1);
+            let xs = Pair(v, a);
+            continue(cur + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 pub def sumPair(p: Pair): Int = {
     let acc = cell 0;
     let cur = cell p;
-    while (match @cur { EndP -> false, Pair(_, _) -> true }) {
-        match @cur {
-            Pair(v, rest) -> { acc <- @acc + v; cur <- rest },
-            EndP -> (),
+    for () {
+        if (match @cur { EndP -> false, Pair(_, _) -> true }) {
+            match @cur {
+                Pair(v, rest) -> { acc <- @acc + v; cur <- rest },
+                EndP -> (),
+            };
+            continue()
         }
     };
     @acc
@@ -731,15 +745,15 @@ use std.conc.{fiberSpawn, fiberAwait, fiberYield}
 extern "sdr_tlab_cb_invoke" def invoke(f: CFnPtr (Int -> Int), n: Int): Int
 data Node { End, Link(Int, Node) }
 pub def work(n: Int): Node = {
-    let i = cell 0;
-    let xs: Cell Node = cell End;
-    while (@i < n) {
-        xs <- Link(@i, @xs);
-        fiberYield();
-        xs <- Link(@i + 1, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: Node = End) {
+        if (i < n) {
+            let xs = Link(i, xs);
+            fiberYield();
+            let xs = Link(i + 1, xs);
+            continue(i + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 def entry(n: Int): Int = fiberAwait(fiberSpawn(() -> match work(n) { End -> 0, Link(k, _) -> k }))
 def main(): Int = invoke(fnPtrTyped(entry), 42)
@@ -786,15 +800,15 @@ cat > "$TMP_DIR/l3_oneshot_eff.sdr" << 'EOF'
 effect Pause { def step(x: Int): Int }
 data Node { End, Link(Int, Node) }
 pub def work(n: Int): Node / Pause = {
-    let i = cell 0;
-    let xs: Cell Node = cell End;
-    while (@i < n) {
-        xs <- Link(@i, @xs);
-        let j = Pause.step(@i);
-        xs <- Link(j, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: Node = End) {
+        if (i < n) {
+            let xs = Link(i, xs);
+            let j = Pause.step(i);
+            let xs = Link(j, xs);
+            continue(i + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 def main(): Int = match work(42) {
     End -> 0,
@@ -859,26 +873,26 @@ data PairBox {
 pub def dynAtomicLoop(n: Int, tag: String): Int = {
     let ring: MutArray String = arrayNew(8, "");
     let pring: MutArray PairBox = arrayNew(8, PBEmpty);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let cur = @i;
-        let s1 = strConcat(tag, intToStr(cur));
-        let s2 = strSlice(s1, 0, if (strLen(s1) > 4) 4 else strLen(s1));
-        let p1 = PBVal(cur, PBEmpty);
-        let p2 = PBVal(cur + 1, p1);
-        arraySet(ring, cur % 8, s1);
-        arraySet(ring, (cur + 1) % 8, s2);
-        arraySet(pring, cur % 8, p1);
-        arraySet(pring, (cur + 1) % 8, p2);
-        let pv = match (arrayGet(pring, cur % 8), arrayGet(pring, (cur + 1) % 8)) {
-            (PBVal(a, _), PBVal(b, _)) -> a + b,
-            _ -> 0,
-        };
-        acc <- @acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8)) + (pv % 7);
-        i <- cur + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let cur = i;
+            let s1 = strConcat(tag, intToStr(cur));
+            let s2 = strSlice(s1, 0, if (strLen(s1) > 4) 4 else strLen(s1));
+            let p1 = PBVal(cur, PBEmpty);
+            let p2 = PBVal(cur + 1, p1);
+            arraySet(ring, cur % 8, s1);
+            arraySet(ring, (cur + 1) % 8, s2);
+            arraySet(pring, cur % 8, p1);
+            arraySet(pring, (cur + 1) % 8, p2);
+            let pv = match (arrayGet(pring, cur % 8), arrayGet(pring, (cur + 1) % 8)) {
+                (PBVal(a, _), PBVal(b, _)) -> a + b,
+                _ -> 0,
+            };
+            let acc = acc + strLen(arrayGet(ring, cur % 8)) + strLen(arrayGet(ring, (cur + 1) % 8)) + (pv % 7);
+            continue(cur + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // Recursive non-suspending helper (exercises mcCyclicScc TLAB inline heuristic + TLS caching)
@@ -895,10 +909,11 @@ pub def dynAtomicRec(d: Int, seed: Int): String =
 pub def checkBoundaries(): Int = {
     let mkStr = (n: Int) -> {
         let p = allocBytes(n);
-        let i = cell 0;
-        while (@i < n) {
-            setByte(p, @i, 65 + (@i % 26));
-            i <- @i + 1
+        for (i = 0) {
+            if (i < n) {
+                setByte(p, i, 65 + (i % 26));
+                continue(i + 1)
+            }
         };
         p
     };
@@ -927,17 +942,17 @@ pub def checkBoundaries(): Int = {
 // Suspending function performing dynamic atomic allocations across fiberYield():
 // MUST keep `noinline` on all TLAB calls and leak zero TLS into post-O2 IR.
 pub def suspDynAtomic(n: Int, tag: String): String = {
-    let i = cell 0;
-    let curStr = cell tag;
-    while (@i < n) {
-        let k = @i;
-        let a = strConcat(@curStr, intToStr(k));
-        fiberYield();
-        let b = strSlice(a, 0, if (strLen(a) > 20) 20 else strLen(a));
-        curStr <- strConcat(b, "x");
-        i <- k + 1
+    let curStr = for (i = 0, curStr = tag) {
+        if (i < n) {
+            let k = i;
+            let a = strConcat(curStr, intToStr(k));
+            fiberYield();
+            let b = strSlice(a, 0, if (strLen(a) > 20) 20 else strLen(a));
+            let curStr = strConcat(b, "x");
+            continue(k + 1, curStr)
+        } else curStr
     };
-    @curStr
+    curStr
 }
 
 def main(): Void = {
@@ -1225,27 +1240,28 @@ use sys.ffi.{allocBytes, setByte, byteAt}
 // (data area = 252KiB = 494 * 512B exact fill; 495th hits cur == end), then check 0B/8B tail requests.
 pub def stressFullNursery(rounds: Int): Int = {
     let ok = cell 1;
-    let i = cell 0;
     let keep: MutArray Ptr = arrayNew(16, allocBytes(0));
-    while (@i < rounds) {
-        let k = @i;
-        let p = allocBytes(504);
-        let mark = k % 251;
-        setByte(p, 0, mark);
-        setByte(p, 503, (mark + 17) % 251);
-        if (byteAt(p, 0) != mark || byteAt(p, 503) != (mark + 17) % 251) {
-            ok <- 0
-        };
-        arraySet(keep, k % 16, p);
-        if (k % 17 == 0) {
-            let m = allocBytes(8);
-            setByte(m, 0, mark);
-            setByte(m, 7, (mark + 3) % 251);
-            if (byteAt(m, 0) != mark || byteAt(m, 7) != (mark + 3) % 251) {
+    for (i = 0) {
+        if (i < rounds) {
+            let k = i;
+            let p = allocBytes(504);
+            let mark = k % 251;
+            setByte(p, 0, mark);
+            setByte(p, 503, (mark + 17) % 251);
+            if (byteAt(p, 0) != mark || byteAt(p, 503) != (mark + 17) % 251) {
                 ok <- 0
-            }
-        };
-        i <- k + 1
+            };
+            arraySet(keep, k % 16, p);
+            if (k % 17 == 0) {
+                let m = allocBytes(8);
+                setByte(m, 0, mark);
+                setByte(m, 7, (mark + 3) % 251);
+                if (byteAt(m, 0) != mark || byteAt(m, 7) != (mark + 3) % 251) {
+                    ok <- 0
+                }
+            };
+            continue(k + 1)
+        }
     };
     @ok
 }
@@ -1353,16 +1369,16 @@ data EffNode {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell EffNode = cell ENEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i);
-        xs <- ENLink(cur, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: EffNode = ENEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i);
+            let xs = ENLink(cur, xs);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         ENLink(v, _) -> acc <- @acc + v - v,
         ENEmpty -> (),
     };
@@ -1448,16 +1464,16 @@ data FiberEffNode {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell FiberEffNode = cell FENEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i);
-        xs <- FENLink(cur, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: FiberEffNode = FENEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i);
+            let xs = FENLink(cur, xs);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         FENLink(v, _) -> acc <- @acc + v - v,
         FENEmpty -> (),
     };
@@ -1467,21 +1483,21 @@ def hotStateLoop(n: Int): Int / {State Int} = {
 def callLocalKnown(x: Int): Int = {
     let f = (y: Int) -> y + 1;
     let g = (y: Int) -> y + 2;
-    let i = cell 0;
-    let xs: Cell FiberEffNode = cell FENEmpty;
-    while (@i < x) {
-        let cur = @i;
-        let picked =
-            if (cur == 0) f else if (cur == 1) f else if (cur == 2) f
-            else if (cur == 3) f else if (cur == 4) f else if (cur == 5) f
-            else if (cur == 6) f else if (cur == 7) f else if (cur == 8) f
-            else if (cur == 9) f else if (cur == 10) f else if (cur == 11) f
-            else if (cur == 12) f else if (cur == 13) f else if (cur == 14) f
-            else if (cur == 15) f else if (cur == 16) f else g;
-        xs <- FENLink(picked(cur), @xs);
-        i <- cur + 1
+    let xs = for (i = 0, xs: FiberEffNode = FENEmpty) {
+        if (i < x) {
+            let cur = i;
+            let picked =
+                if (cur == 0) f else if (cur == 1) f else if (cur == 2) f
+                else if (cur == 3) f else if (cur == 4) f else if (cur == 5) f
+                else if (cur == 6) f else if (cur == 7) f else if (cur == 8) f
+                else if (cur == 9) f else if (cur == 10) f else if (cur == 11) f
+                else if (cur == 12) f else if (cur == 13) f else if (cur == 14) f
+                else if (cur == 15) f else if (cur == 16) f else g;
+            let xs = FENLink(picked(cur), xs);
+            continue(cur + 1, xs)
+        } else xs
     };
-    match @xs {
+    match xs {
         FENLink(v, _) -> v,
         FENEmpty -> 0,
     }
@@ -1489,17 +1505,17 @@ def callLocalKnown(x: Int): Int = {
 
 def callUnknownCb(x: Int, cb: Int -> Int): Int = {
     let cbRef: Cell (Int -> Int) = cell cb;
-    let i = cell 0;
-    let xs: Cell FiberEffNode = cell FENEmpty;
-    while (@i < x) {
-        let cur = @i;
-        let a = FENLink(cur, @xs);
-        let f = @cbRef;
-        let r = f(cur);
-        xs <- FENLink(r, a);
-        i <- cur + 1
+    let xs = for (i = 0, xs: FiberEffNode = FENEmpty) {
+        if (i < x) {
+            let cur = i;
+            let a = FENLink(cur, xs);
+            let f = @cbRef;
+            let r = f(cur);
+            let xs = FENLink(r, a);
+            continue(cur + 1, xs)
+        } else xs
     };
-    match @xs {
+    match xs {
         FENLink(v, _) -> v,
         FENEmpty -> 0,
     }
@@ -1629,17 +1645,17 @@ def yieldingRunState(init: Int, body: () -> Int / {State Int}): Int = {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell SuspEffNode = cell SENEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        let a = SENLink(cur, @xs);
-        State.put(cur + @i);
-        xs <- SENLink(cur + 1, a);
-        i <- @i + 1
+    let xs = for (i = 0, xs: SuspEffNode = SENEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            let a = SENLink(cur, xs);
+            State.put(cur + i);
+            let xs = SENLink(cur + 1, a);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         SENLink(v, _) -> acc <- @acc + v - v,
         SENEmpty -> (),
     };
@@ -1678,17 +1694,17 @@ def yieldingRunState(init: Int, body: () -> Int / {State Int}): Int = {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell SuspEffNode = cell SENEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        let a = SENLink(cur, @xs);
-        State.put(cur + @i);
-        xs <- SENLink(cur + 1, a);
-        i <- @i + 1
+    let xs = for (i = 0, xs: SuspEffNode = SENEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            let a = SENLink(cur, xs);
+            State.put(cur + i);
+            let xs = SENLink(cur + 1, a);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         SENLink(v, _) -> acc <- @acc + v - v,
         SENEmpty -> (),
     };
@@ -1792,16 +1808,16 @@ data BndNode {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell BndNode = cell BNEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i);
-        xs <- BNLink(cur, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: BndNode = BNEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i);
+            let xs = BNLink(cur, xs);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         BNLink(v, _) -> acc <- @acc + v - v,
         BNEmpty -> (),
     };
@@ -1900,16 +1916,16 @@ data NstNode {
 }
 
 def hotStateLoop(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    let xs: Cell NstNode = cell NNEmpty;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i);
-        xs <- NNLink(cur, @xs);
-        i <- @i + 1
+    let xs = for (i = 0, xs: NstNode = NNEmpty) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i);
+            let xs = NNLink(cur, xs);
+            continue(i + 1, xs)
+        } else xs
     };
     let acc = cell State.get();
-    match @xs {
+    match xs {
         NNLink(v, _) -> acc <- @acc + v - v,
         NNEmpty -> (),
     };
@@ -2042,11 +2058,12 @@ pub def recurNode(n: Int, acc: BoxNode): BoxNode =
 pub def makeCell(x: Int): Cell Int = cell x
 
 def hotStateNoAlloc(n: Int): Int / {State Int} = {
-    let i = cell 0;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i);
+            continue(i + 1)
+        }
     };
     State.get()
 }
@@ -2060,12 +2077,13 @@ pub def entryStateNoAlloc(n: Int): Int = {
 pub def entryScannableState(n: Int): Int = {
     let init = BNVal(0, BNEmpty);
     let (res, finalNode) = runState(init, () -> {
-        let i = cell 0;
-        while (@i < n) {
-            let cur = State.get();
-            let v = match cur { BNVal(x, _) -> x, BNEmpty -> 0 };
-            State.put(BNVal(v + @i, cur));
-            i <- @i + 1
+        for (i = 0) {
+            if (i < n) {
+                let cur = State.get();
+                let v = match cur { BNVal(x, _) -> x, BNEmpty -> 0 };
+                State.put(BNVal(v + i, cur));
+                continue(i + 1)
+            }
         };
         let endNode = State.get();
         match endNode { BNVal(x, _) -> x, BNEmpty -> 0 }
@@ -2087,14 +2105,14 @@ def main(): Void = {
             entryScannableState(120)
         });
         let f2 = scopeSpawn(s, () -> {
-            let k = cell 0;
-            let acc = cell BNEmpty;
-            while (@k < 120) {
-                acc <- BNVal(@k, @acc);
-                if ((@k % 17) == 0) { fiberYield() };
-                k <- @k + 1
+            let acc = for (k = 0, acc = BNEmpty) {
+                if (k < 120) {
+                    let acc = BNVal(k, acc);
+                    if ((k % 17) == 0) { fiberYield() };
+                    continue(k + 1, acc)
+                } else acc
             };
-            match @acc { BNVal(v, _) -> v, BNEmpty -> 0 }
+            match acc { BNVal(v, _) -> v, BNEmpty -> 0 }
         });
         fiberAwait(f1) + fiberAwait(f2)
     });

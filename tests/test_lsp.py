@@ -228,6 +228,29 @@ def main() -> int:
         assert init_resp["result"]["serverInfo"]["name"] == "sidra-lsp"
         client.notify("initialized", {})
 
+        # Initializers resolve in the outer scope, even when a later binding
+        # shadows the name used by an earlier initializer.
+        loop_uri = path_to_uri(root / "state_loop.sdr")
+        loop_src = (
+            "def sum(seed: Int): Int =\n"
+            "    for (acc = seed, seed = 3) {\n"
+            "        if (seed > 0) continue(acc + seed, seed - 1) else acc\n"
+            "    }\n"
+        )
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": loop_uri, "languageId": "sidra", "version": 1, "text": loop_src},
+        })
+        assert client.wait_diag_for(loop_uri) == []
+        for col, expected in [(15, [0, 1]), (21, [1, 2, 2, 2])]:
+            response = client.request("textDocument/references", {
+                "textDocument": {"uri": loop_uri}, "position": {"line": 1, "character": col},
+                "context": {"includeDeclaration": True},
+            })
+            assert sorted(r["range"]["start"]["line"] for r in response["result"]) == expected, response
+        client.notify("textDocument/didClose", {"textDocument": {"uri": loop_uri}})
+        client.wait_diag_for(loop_uri)
+        client.notifications.clear()
+
         # 2. didOpen valid file -> 0 diagnostics
         client.notify("textDocument/didOpen", {
             "textDocument": {

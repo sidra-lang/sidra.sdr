@@ -130,13 +130,13 @@ pub def cellBranchJoin(flag: Bool, x: Int): Int = {
 }
 
 pub def whileIndDiv(): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < 10) {
-        acc <- @acc + (@i / 3) + (10 / (@i + 1));
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < 10) {
+            let acc = acc + (i / 3) + (10 / (i + 1));
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def simdDivPos(d: Int): Int =
@@ -274,13 +274,13 @@ pub def negTruncI64ToI32(x: Int, d: Int32): Int32 =
     } else intToI32(0)
 
 pub def negWhileMutateZero(n: Int): Int = {
-    let d = cell 5;
-    let i = cell 0;
-    while (@i < n) {
-        d <- 0;
-        i <- @i + 1
+    let d = for (d = 5, i = 0) {
+        if (i < n) {
+            let d = 0;
+            continue(d, i + 1)
+        } else d
     };
-    100 / @d
+    100 / d
 }
 
 pub def negIfPartialWrite(flag: Bool): Int = {
@@ -479,10 +479,8 @@ use std.simd.{I32x4, splat, extract}
 def main(): Void = {
     let res =
         if ($case_idx == 1) {
-            let d = cell 5;
-            let i = cell 0;
-            while (@i < 2) { d <- 0; i <- @i + 1 };
-            100 / @d
+            let d = for (d = 5, i = 0) { if (i < 2) { let d = 0; continue(d, i + 1) } else d };
+            100 / d
         } else if ($case_idx == 2) {
             let d = cell 0;
             let flag = false;
@@ -564,40 +562,40 @@ use std.str.intToStr
 pub def loopCompoundCellGet32(n: Int): Int = {
     let x: Cell Int32 = cell 1;
     let y = cell 0;
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < n) {
-        sum <- @sum + (if (@x == 1) 10 else 20);
-        let k = @({ x <- 2; y });
-        i <- @i + 1 + k
+    let sum = for (i = 0, sum = 0) {
+        if (i < n) {
+            let sum = sum + (if (@x == 1) 10 else 20);
+            let k = @({ x <- 2; y });
+            continue(i + 1 + k, sum)
+        } else sum
     };
-    @sum
+    sum
 }
 
 pub def loopCompoundCellGet64(n: Int): Int = {
     let x = cell 0; x <- 1;
     let y = cell 0;
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < n) {
-        sum <- @sum + (if (@x == 1) 10 else 20);
-        let k = @({ x <- 2; y });
-        i <- @i + 1 + k
+    let sum = for (i = 0, sum = 0) {
+        if (i < n) {
+            let sum = sum + (if (@x == 1) 10 else 20);
+            let k = @({ x <- 2; y });
+            continue(i + 1 + k, sum)
+        } else sum
     };
-    @sum
+    sum
 }
 
 pub def loopCompoundCellSetTarget(n: Int): Int = {
     let x = cell 0; x <- 1;
     let y = cell 0;
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < n) {
-        sum <- @sum + (if (@x == 1) 10 else 20);
-        ({ x <- 2; y }) <- 0;
-        i <- @i + 1 + @y
+    let sum = for (i = 0, sum = 0) {
+        if (i < n) {
+            let sum = sum + (if (@x == 1) 10 else 20);
+            ({ x <- 2; y }) <- 0;
+            continue(i + 1 + @y, sum)
+        } else sum
     };
-    @sum
+    sum
 }
 
 pub def sameNameSubShadow(): Int = {
@@ -653,50 +651,52 @@ use std.vec.{Vec, vecNew, vecPush, vecClear}
 
 pub def windowSum(a: MutArray Int, base: Int, count: Int): Int =
     if (0 <= base && base <= arrayLen(a) && 0 <= count && count <= arrayLen(a) - base) {
-        let i = cell 0;
-        let acc = cell 0;
-        while (@i < count) {
-            acc <- @acc + arrayGet(a, base + @i);
-            i <- @i + 1
+        let acc = for (i = 0, acc = 0) {
+            if (i < count) {
+                let acc = acc + arrayGet(a, base + i);
+                continue(i + 1, acc)
+            } else acc
         };
-        @acc
+        acc
     } else 0
 
 pub def reverseSum(a: MutArray Int, n: Int): Int =
     if (0 <= n && n <= arrayLen(a)) {
-        let i = cell 0;
-        let acc = cell 0;
-        while (@i < n) {
-            acc <- @acc + arrayGet(a, (n - 1) - @i);
-            i <- @i + 1
+        let acc = for (i = 0, acc = 0) {
+            if (i < n) {
+                let acc = acc + arrayGet(a, (n - 1) - i);
+                continue(i + 1, acc)
+            } else acc
         };
-        @acc
+        acc
     } else 0
 
 pub def strided4Sum(a: MutArray Int): Int = {
     let n = arrayLen(a) / 4;
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let idx = @i;
-        acc <- @acc + arrayGet(a, 4 * idx) + arrayGet(a, 4 * idx + 1) + arrayGet(a, 4 * idx + 2) + arrayGet(a, 4 * idx + 3);
-        i <- idx + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let idx = i;
+            let acc = acc + arrayGet(a, 4 * idx) + arrayGet(a, 4 * idx + 1) + arrayGet(a, 4 * idx + 2) + arrayGet(a, 4 * idx + 3);
+            continue(idx + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def grid2dSum(a: MutArray Int, rows: Int, cols: Int, stride: Int): Int =
     if (0 <= rows && 0 <= cols && stride > 0 && cols <= stride && rows <= arrayLen(a) / stride) {
-        let i = cell 0;
         let acc = cell 0;
-        while (@i < rows) {
-            let rowBase = @i * stride;
-            let j = cell 0;
-            while (@j < cols) {
-                acc <- @acc + arrayGet(a, rowBase + @j);
-                j <- @j + 1
-            };
-            i <- @i + 1
+        for (i = 0) {
+            if (i < rows) {
+                let rowBase = i * stride;
+                for (j = 0) {
+                    if (j < cols) {
+                        acc <- @acc + arrayGet(a, rowBase + j);
+                        continue(j + 1)
+                    }
+                };
+                continue(i + 1)
+            }
         };
         @acc
     } else 0
@@ -714,8 +714,7 @@ pub def freezeArr(a: MutArray Int): ImmArray Int = arrayFreeze(a)
 
 def main(): Void = {
     let arr: MutArray Int = arrayNew(16, 0);
-    let k = cell 0;
-    while (@k < 16) { arraySet(arr, @k, @k + 1); k <- @k + 1 };
+    for (k = 0) { if (k < 16) { arraySet(arr, k, k + 1); continue(k + 1) } };
     let v: Vec Int = vecNew();
     vecPush(v, 10);
     vecPush(v, 20);

@@ -74,19 +74,13 @@ sidra init --lib my_lib
 
 ### Functions, Control Flow & Mutable Cells
 
-Bindings with `let` are immutable. For local mutable state, use `Cell a` via `cell`, `@`, and `<-`:
+Bindings with `let` are immutable. In a state loop, each iteration sees a fresh set of immutable bindings. Here `acc + i` uses the current `i`, and the final `acc` becomes the result.
 
 ```sidra
 use std.str.intToStr
 
-def sumTo(n: Int): Int = {
-    let acc = cell 0;
-    let i = cell 1;
-    while (@i <= n) {
-        acc <- @acc + @i;
-        i <- @i + 1
-    };
-    @acc
+def sumTo(n: Int): Int = for (i: Int = 1, acc = 0) {
+    if (i <= n) continue(i + 1, acc + i) else acc
 }
 
 def main(): Void = {
@@ -99,7 +93,7 @@ def main(): Void = {
 }
 ```
 
-> **Note**: Parentheses around `if (...)` and `while (...)` conditions are required. `else` may be omitted only when the `then` branch has type `Void` (desugaring to `else ()`); value-producing `if` expressions require `else`. The final item in a `{ ... }` block has no trailing `;`.
+> **Note**: Write `continue(...)` as the last expression of a branch. Use `for () { ... continue() }` for a loop with no state parameters, and `for x in xs { ... }` to iterate a collection. Parentheses around `if (...)` conditions are required. `else` may be omitted only when the `then` branch has type `Void` (desugaring to `else ()`); value-producing `if` expressions require `else`. The final item in a `{ ... }` block has no trailing `;`.
 
 ### Algebraic Data Types, Records & Exhaustive Matching
 

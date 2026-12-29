@@ -419,16 +419,17 @@ def main(): Void = {
 
     // withStack + L2 (Fail abort) in a 2000-iteration dynamic alloca loop (would blow stack if stackrestore didn't run on abort!)
     let aborts = cell 0;
-    let i = cell 0;
-    while (@i < 2000) {
-        let dynSz = 4096 + (@i % 64);
-        let rr = runFail(() -> withStack(dynSz, p -> {
-            writeI64Le(p, 0, @i);
-            if (readI64Le(p, 0) >= 0) Fail.fail("ab");
-            0
-        }));
-        match rr { Err(_) -> aborts <- @aborts + 1, Ok(_) -> () };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 2000) {
+            let dynSz = 4096 + (i % 64);
+            let rr = runFail(() -> withStack(dynSz, p -> {
+                writeI64Le(p, 0, i);
+                if (readI64Le(p, 0) >= 0) Fail.fail("ab");
+                0
+            }));
+            match rr { Err(_) -> aborts <- @aborts + 1, Ok(_) -> () };
+            continue(i + 1)
+        }
     };
 
     printLn(
@@ -565,11 +566,12 @@ def main(): Void = {
 
     // 3. Repeated withPoller L2 aborts (200 iterations — would leak fds without defer)
     let loopCount = cell 0;
-    let i = cell 0;
-    while (@i < 200) {
-        let rr = runFail(() -> withPoller(_ -> Fail.fail("loop-abort")));
-        match rr { Err(_) -> loopCount <- @loopCount + 1, Ok(_) -> () };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 200) {
+            let rr = runFail(() -> withPoller(_ -> Fail.fail("loop-abort")));
+            match rr { Err(_) -> loopCount <- @loopCount + 1, Ok(_) -> () };
+            continue(i + 1)
+        }
     };
 
     // 4. bytesWithPtr across L2 abort, L3-Fiber, and L3-CPS multi-shot
@@ -795,8 +797,7 @@ data HoldAcc { HoldAcc(Int) }
 
 def makeVec(n: Int, v: Int): Vec Int = {
     let out = vecWithCap(n);
-    let i = cell 0;
-    while (@i < n) { vecPush(out, v); i <- @i + 1 };
+    for (i = 0) { if (i < n) { vecPush(out, v); continue(i + 1) } };
     out
 }
 
@@ -862,8 +863,7 @@ data HoldAcc { HoldAcc(Int) }
 
 def makeVec(n: Int, v: Int): Vec Int = {
     let out = vecWithCap(n);
-    let i = cell 0;
-    while (@i < n) { vecPush(out, v); i <- @i + 1 };
+    for (i = 0) { if (i < n) { vecPush(out, v); continue(i + 1) } };
     out
 }
 

@@ -209,10 +209,13 @@ def runSchedulerAndLoop(): String = {
     spawn("A");
     spawn("B");
     let idx = cell 0;
-    while (@idx < vecLen(q)) {
-        match vecGet(q, @idx) {
-            Some(k) -> { idx <- @idx + 1; applyK(k, ()) },
-            None -> idx <- @idx + 1,
+    for () {
+        if (@idx < vecLen(q)) {
+            match vecGet(q, @idx) {
+                Some(k) -> { idx <- @idx + 1; applyK(k, ()) },
+                None -> idx <- @idx + 1,
+            };
+            continue()
         }
     };
     let resFn: (Resume Int Int {}, Int) -> Int = resumeWith;
@@ -231,12 +234,13 @@ def runSchedulerAndLoop(): String = {
     let wCount = cell 0;
     let wYieldSum = cell 0;
     let wRes = match {
-        let i = cell 0;
-        while (@i < 3000) {
-            let cur = @i;
-            if (cur % 500 == 0) Yield.yield(cur);
-            wCount <- @wCount + 1;
-            i <- cur + 1
+        for (i = 0) {
+            if (i < 3000) {
+                let cur = i;
+                if (cur % 500 == 0) Yield.yield(cur);
+                wCount <- @wCount + 1;
+                continue(cur + 1)
+            }
         };
         @wCount
     } {
@@ -445,10 +449,13 @@ def main(): Void = {
             xs -> {
                 let acc = cell 0;
                 let cur = cell xs;
-                while (match @cur { Nil -> false, _ -> true }) {
-                    match @cur {
-                        Cons(h, t) -> { acc <- @acc + Top.topOp(h); cur <- t },
-                        Nil -> (),
+                for () {
+                    if (match @cur { Nil -> false, _ -> true }) {
+                        match @cur {
+                            Cons(h, t) -> { acc <- @acc + Top.topOp(h); cur <- t },
+                            Nil -> (),
+                        };
+                        continue()
                     }
                 };
                 @acc
@@ -714,9 +721,12 @@ def main(): Void = {
     // 1. Direct outer (!outerCps, !outerAb): 3,000 tail-resumed yields
     let n1 = cell 0;
     let r1 = match {
-        while (@n1 < 3000) {
-            Yield.send(@n1);
-            n1 <- @n1 + 1
+        for () {
+            if (@n1 < 3000) {
+                Yield.send(@n1);
+                n1 <- @n1 + 1;
+                continue()
+            }
         };
         @n1
     } {
@@ -726,9 +736,12 @@ def main(): Void = {
     // 2. Outer L2 Fail + inner L3 Yield (!outerCps, outerAb): 3,000 tail-resumed yields
     let n2 = cell 0;
     let r2 = match (match {
-        while (@n2 < 3000) {
-            Yield.send(@n2);
-            n2 <- @n2 + 1
+        for () {
+            if (@n2 < 3000) {
+                Yield.send(@n2);
+                n2 <- @n2 + 1;
+                continue()
+            }
         };
         @n2
     } {
@@ -763,12 +776,13 @@ def applyK(k: Resume a r e, v: a): r / e = resumeWith(k, v)
 def runJob(j: Job): Int = match j { Job(k) -> resumeWith(k, ()) }
 
 def runYieldLoop(limit: Int): Int / Yield = {
-    let n = cell 0;
-    while (@n < limit) {
-        Yield.send(@n);
-        n <- @n + 1
+    let n = for (n = 0) {
+        if (n < limit) {
+            Yield.send(n);
+            continue(n + 1)
+        } else n
     };
-    @n
+    n
 }
 
 def main(): Void = {
@@ -865,10 +879,13 @@ effect Tick { def tick(): Void }
 def main(): Void = {
     let n3 = cell 0;
     let r3 = match (match {
-        while (@n3 < 1500) {
-            Yield.send(@n3);
-            Tick.tick();
-            n3 <- @n3 + 1
+        for () {
+            if (@n3 < 1500) {
+                Yield.send(@n3);
+                Tick.tick();
+                n3 <- @n3 + 1;
+                continue()
+            }
         };
         @n3
     } {

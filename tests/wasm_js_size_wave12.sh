@@ -179,8 +179,18 @@ pub def runCheck(k: Int): String = literalGuard(k)
 def main(): Void = printLn(runCheck(4))
 EOF
 
+state_src="$(dirname "$0")/cases/run/state_for.sdr"
+"$SIDRA_BIN" fmt --stdout "$state_src" > "$TMP_DIR/state_fmt.sdr"
+"$SIDRA_BIN" fmt --check "$TMP_DIR/state_fmt.sdr"
+grep -F 'continue(b, a, n - 1)' "$TMP_DIR/state_fmt.sdr" >/dev/null
+assert_eq "state_eval" 21 "$("$SIDRA_BIN" eval --no-project 'for (a = 1, b = 2, n = 101) { if (n == 0) 10 * a + b else continue(b, a, n - 1) }')"
+
 if command -v node >/dev/null 2>&1; then
     for opt in 0 2 z; do
+        "$SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" -o "$TMP_DIR/state_js.mjs" "$state_src"
+        assert_eq "state_js_o${opt}" "21 42 36 10 7 21 -1 34" "$(node "$TMP_DIR/state_js.mjs")"
+        "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "-O${opt}" -o "$TMP_DIR/state_gc.wasm" "$state_src"
+        assert_eq "state_gc_o${opt}" "21 42 36 10 7 21 -1 34" "$(node "$TMP_DIR/state_gc.mjs")"
         "$SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" --export checkEq -o "$TMP_DIR/eq_a_o${opt}.mjs" "$TMP_DIR/eq_enum_a.sdr"
         "$SIDRA_BIN" build --no-project --no-cache --target js "-O${opt}" --export checkEq -o "$TMP_DIR/eq_b_o${opt}.mjs" "$TMP_DIR/eq_enum_b.sdr"
         assert_eq "eq_enum_js_a_o${opt}" "$EXPECT_EQ" "$(node "$TMP_DIR/eq_a_o${opt}.mjs")"

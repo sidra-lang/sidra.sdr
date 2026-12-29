@@ -209,13 +209,16 @@ def runScheduler(): String = {
     spawn("A");
     spawn("B");
     let idx = cell 0;
-    while (@idx < vecLen(q)) {
-        match vecGet(q, @idx) {
-            Some(k) -> {
-                idx <- @idx + 1;
-                applyK(k, ())
-            },
-            None -> idx <- @idx + 1,
+    for () {
+        if (@idx < vecLen(q)) {
+            match vecGet(q, @idx) {
+                Some(k) -> {
+                    idx <- @idx + 1;
+                    applyK(k, ())
+                },
+                None -> idx <- @idx + 1,
+            };
+            continue()
         }
     };
     // First-class primitive references (resume, discontinue, tryDiscontinue)
@@ -471,11 +474,12 @@ def testTransitiveLiveConts(): String = {
         },
     };
     // Force multiple Major GC cycles + heap churn while outerSaved holds innerSaved on its stack
-    let i = cell 0;
-    while (@i < 50) {
-        let _ = "churn-" + intToStr(@i) + "-" + intToStr(@i * 7);
-        if (@i % 10 == 0) gcCollectMajor();
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 50) {
+            let _ = "churn-" + intToStr(i) + "-" + intToStr(i * 7);
+            if (i % 10 == 0) gcCollectMajor();
+            continue(i + 1)
+        }
     };
     match @outerSaved {
         Some(kOut) -> resumeWith(kOut, "ok"),
@@ -484,25 +488,26 @@ def testTransitiveLiveConts(): String = {
 }
 
 def testForgottenReclamation(): Int = {
-    let sum = cell 0;
-    let i = cell 0;
+
     // 320 iterations > 256-slot stack pool: verifies Phase 2 GC reclamation reuses stacks
-    while (@i < 320) {
-        let cur = @i;
-        let v = match {
-            let s = "keep-" + intToStr(cur);
-            Yield.yield(strLen(s));
-            9999
-        } {
-            v -> v,
-            effect Yield.yield(n), _k -> n,
-        };
-        sum <- @sum + v;
-        if (cur % 32 == 31) gcCollectMajor();
-        i <- cur + 1
+    let sum = for (sum = 0, i = 0) {
+        if (i < 320) {
+            let cur = i;
+            let v = match {
+                let s = "keep-" + intToStr(cur);
+                Yield.yield(strLen(s));
+                9999
+            } {
+                v -> v,
+                effect Yield.yield(n), _k -> n,
+            };
+            let sum = sum + v;
+            if (cur % 32 == 31) gcCollectMajor();
+            continue(sum, cur + 1)
+        } else sum
     };
     gcCollectMajor();
-    @sum
+    sum
 }
 
 def main(): Void = {
@@ -510,10 +515,11 @@ def main(): Void = {
     let (kOpt, stCell) = captureEscapingResume();
     let beforeSt = @stCell;
     let junk: Vec String = vecNew();
-    let j = cell 0;
-    while (@j < 60) {
-        vecPush(junk, "junk-" + intToStr(@j));
-        j <- @j + 1
+    for (j = 0) {
+        if (j < 60) {
+            vecPush(junk, "junk-" + intToStr(j));
+            continue(j + 1)
+        }
     };
     gcCollectMajor();
     let resumedVal = match kOpt {
@@ -579,20 +585,22 @@ def workerTask(id: Int): Int = {
 
 def main(): Void = {
     let handles: Vec (Fiber Int) = vecNew();
-    let i = cell 0;
-    while (@i < 16) {
-        let id = @i;
-        vecPush(handles, fiberSpawn(() -> workerTask(id)));
-        i <- id + 1
+    for (i = 0) {
+        if (i < 16) {
+            let id = i;
+            vecPush(handles, fiberSpawn(() -> workerTask(id)));
+            continue(id + 1)
+        }
     };
     let sum = cell 0;
-    let j = cell 0;
-    while (@j < vecLen(handles)) {
-        match vecGet(handles, @j) {
-            Some(h) -> sum <- @sum + fiberAwait(h),
-            None -> (),
-        };
-        j <- @j + 1
+    for (j = 0) {
+        if (j < vecLen(handles)) {
+            match vecGet(handles, j) {
+                Some(h) -> sum <- @sum + fiberAwait(h),
+                None -> (),
+            };
+            continue(j + 1)
+        }
     };
     printLn(intToStr(@sum))
 }
@@ -961,10 +969,11 @@ def runFiber(id: Int): Int = {
     } {
         v -> v,
         effect Yield.yield(n), k -> {
-            let tries = cell 0;
-            while (@tries < 200 && curWorkerId() == w0) {
-                fiberYield();
-                tries <- @tries + 1
+            for (tries = 0) {
+                if (tries < 200 && curWorkerId() == w0) {
+                    fiberYield();
+                    continue(tries + 1)
+                }
             };
             resumeWith(k, n + 10)
         },
@@ -973,20 +982,22 @@ def runFiber(id: Int): Int = {
 
 def main(): Void = {
     let hs: Vec (Fiber Int) = vecNew();
-    let i = cell 0;
-    while (@i < 16) {
-        let id = @i;
-        vecPush(hs, fiberSpawn(() -> runFiber(id)));
-        i <- id + 1
+    for (i = 0) {
+        if (i < 16) {
+            let id = i;
+            vecPush(hs, fiberSpawn(() -> runFiber(id)));
+            continue(id + 1)
+        }
     };
     let sum = cell 0;
-    let j = cell 0;
-    while (@j < vecLen(hs)) {
-        match vecGet(hs, @j) {
-            Some(h) -> sum <- @sum + fiberAwait(h),
-            None -> (),
-        };
-        j <- @j + 1
+    for (j = 0) {
+        if (j < vecLen(hs)) {
+            match vecGet(hs, j) {
+                Some(h) -> sum <- @sum + fiberAwait(h),
+                None -> (),
+            };
+            continue(j + 1)
+        }
     };
     printLn("SUM=" + intToStr(@sum))
 }
@@ -1014,20 +1025,22 @@ def runOnOsThread(id: Int): Int =
 
 def main(): Void = {
     let ts: Vec (Task Int) = vecNew();
-    let i = cell 0;
-    while (@i < 8) {
-        let id = @i + 1;
-        vecPush(ts, spawn(() -> runOnOsThread(id)));
-        i <- id
+    for (i = 0) {
+        if (i < 8) {
+            let id = i + 1;
+            vecPush(ts, spawn(() -> runOnOsThread(id)));
+            continue(id)
+        }
     };
     let sum = cell 0;
-    let j = cell 0;
-    while (@j < vecLen(ts)) {
-        match vecGet(ts, @j) {
-            Some(t) -> sum <- @sum + await(t),
-            None -> (),
-        };
-        j <- @j + 1
+    for (j = 0) {
+        if (j < vecLen(ts)) {
+            match vecGet(ts, j) {
+                Some(t) -> sum <- @sum + await(t),
+                None -> (),
+            };
+            continue(j + 1)
+        }
     };
     printLn("OS_SUM=" + intToStr(@sum))
 }
@@ -1047,22 +1060,22 @@ def allocBigScopedAndSuspend(id: Int): Int / Yield = {
 }
 
 def main(): Void = {
-    let sum = cell 0;
-    let i = cell 0;
-    while (@i < 200) {
-        let cur = @i;
-        let v = match {
-            allocBigScopedAndSuspend(cur)
-        } {
-            v -> v,
-            effect Yield.yield(n), _k -> n,
-        };
-        sum <- @sum + v;
-        if (cur % 10 == 9) gcCollectMajor();
-        i <- cur + 1
+    let sum = for (sum = 0, i = 0) {
+        if (i < 200) {
+            let cur = i;
+            let v = match {
+                allocBigScopedAndSuspend(cur)
+            } {
+                v -> v,
+                effect Yield.yield(n), _k -> n,
+            };
+            let sum = sum + v;
+            if (cur % 10 == 9) gcCollectMajor();
+            continue(sum, cur + 1)
+        } else sum
     };
     gcCollectMajor();
-    printLn("LEAK_TEST_SUM=" + intToStr(@sum))
+    printLn("LEAK_TEST_SUM=" + intToStr(sum))
 }
 EOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t09c_dropped_scoped_no_leak.sdr" -o "$TMP_DIR/t09c$EXE_EXT"

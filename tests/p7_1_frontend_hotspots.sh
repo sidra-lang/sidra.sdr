@@ -595,10 +595,11 @@ def main(): Void = {
     diagReset();
     let stdRelFid = diagRegisterBuiltinStdlibFile("<std>/rel_fast.sdr", "def z = 3\\n");
     diagPrebuildLineTables();
-    let nStd = cell 0;
-    while (@nStd < 10000) {
-        warnDeprecatedOnce(ctx, Span { fileId: stdRelFid, start: 0, end: 1 }, "relStdKey", "old", "new");
-        nStd <- @nStd + 1
+    for (nStd = 0) {
+        if (nStd < 10000) {
+            warnDeprecatedOnce(ctx, Span { fileId: stdRelFid, start: 0, end: 1 }, "relStdKey", "old", "new");
+            continue(nStd + 1)
+        }
     };
     let stdRelOk = diagIsBuiltinFile(stdRelFid) && vecLen(diagTakeCapturedWarnings()) == 0;
     let pCwdA = cachedPkgPrefix();

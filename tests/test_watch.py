@@ -227,7 +227,7 @@ def test_watch_run_long_running_and_sigterm(sidra_bin: str, env: dict[str, str])
             "extern \"sdr_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"
             "    printLn(\"SERVER_V1_PID=\" + intToStr(c_getpid()));\n"
-            "    while (true) { sleepMs(50) }\n"
+            "    for () { sleepMs(50); continue() }\n"
             "}\n"
         )
         script_v2 = (
@@ -236,7 +236,7 @@ def test_watch_run_long_running_and_sigterm(sidra_bin: str, env: dict[str, str])
             "extern \"sdr_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"
             "    printLn(\"SERVER_V2_PID=\" + intToStr(c_getpid()));\n"
-            "    while (true) { sleepMs(50) }\n"
+            "    for () { sleepMs(50); continue() }\n"
             "}\n"
         )
         script_path.write_text(script_v1, encoding="utf-8")

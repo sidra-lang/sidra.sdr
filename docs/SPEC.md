@@ -103,12 +103,23 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - **Conditional**: `if (cond) thenExpr` or `if (cond) thenExpr else elseExpr`
   - Parentheses around `cond` are **required**; `thenExpr` and `elseExpr` may be any expression (a bare expression, a `{ ... }` block, or a chained `else if (cond) ...`).
   - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so the `then` branch must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
-- **Loop**: `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
+- **State loop** (expression grammar)
+  ```ebnf
+  stateFor   = "for" "(" [binding {"," binding} [","]] ")" loopSpecs block ;
+  binding    = identifier [":" type] "=" expr ;
+  transition = "continue" "(" [expr {"," expr} [","]] ")" ;
+  ```
+  - The header introduces distinct immutable names. Each initializer is evaluated once in source order in the enclosing scope. An annotation constrains both the initial value and all subsequent values of that parameter. A tuple pattern followed by `in` still denotes traversal.
+  - Only a tail expression of this loop may transfer control. Tail position passes through the last expression of a block, both result branches of `if`, and result arms of `match`. It does not pass through conditions, guards, arguments, initializers, lambdas, nested loops or cleanup expressions. A trailing semicolon supplies a final `()`.
+  - Arguments are evaluated left to right before simultaneous rebinding. `continue(b, a)` swaps the two current values. A transition has no normal result. The loop result type unifies all ordinary exits. `for () { ... }` uses `continue()`. Bare `break` and bare `continue` are invalid in this form.
+  - `loopSpecs` admits `invariant` predicates and one optional integer `decreases` measure in the scope of the state parameters. Invariants are established on entry and preserved on each transfer. The header measure must be nonnegative on a taken back edge and strictly greater than the measure evaluated on the next state. Normal exits need no further decrease.
+  - Core uses a recursive join with one parameter per binding, an entry jump carrying initial values, and one back edge per transfer. The loop itself introduces no closure, tuple, or mutable storage. Expressions in the body and arguments can still allocate.
+- **Compatibility loop** (retained for locked dependencies): `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
   - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
 - **For Loop**: `for <pat> in <iter> { ... }` (or with loop contracts `for <pat> in <iter> invariant ... decreases ... { ... }`)
   - Driven by the `std.iter.Iterable` / `Cursor` protocol (`iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`), with built-in instances for `List a`, `Vec a` (length snapshotted at entry, unified with `Foldable Vec`), `MutArray a`, `ImmArray a`, `Bytes` (unsigned byte `Int`), `String` (`Char`), `Range` (`range(start, end)`, `Int`), `Option a`, and `Map k v` (`(k, v)` via `mapEntries` snapshot at `iterInit`), plus custom user `instance Cursor` + `instance Iterable` implementations. Built-in sequential cursors perform zero per-iteration allocation (`Map` allocates its entry snapshot once in `iterInit`).
   - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`. Each iteration calls `iterElem(cur)` and then `iterAdvance(cur)` before executing the loop body, so `continue` naturally advances the cursor and `iterAdvance(cur)` has already run for the current element before a `break` exits the loop.
-- **Loop Control (`break` / `continue`)**: `break` exits and `continue` advances the innermost enclosing `while` or `for` loop (running lexical `defer` cleanups inside exited blocks in LIFO order; forbidden outside loops, across lambda or effect-handler boundaries, and inside `defer` bodies or contracts).
+- **Loop Control (`break` / `continue`)**: `break` exits and `continue` advances the innermost enclosing compatibility or traversal loop (running lexical `defer` cleanups inside exited blocks in LIFO order; forbidden outside loops, across lambda or effect-handler boundaries, and inside `defer` bodies or contracts).
 - **Pattern Match**:
   ```sidra
   match scrutinee {

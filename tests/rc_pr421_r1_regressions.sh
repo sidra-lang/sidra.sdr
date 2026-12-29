@@ -71,69 +71,73 @@ def testP1_8_MtCellCycle(): Void = {
 
 // ---- P1 #3: Concurrent `tryDeref` vs `unpin` + slot reuse stress ----
 def testP1_3_HandleConcurrentDerefUnpin(): Void = {
-    let i = cell 0;
-    while (@i < 200) {
-        let k = @i;
-        let payload = "handle-payload-" + intToStr(k);
-        let h = pin(payload);
-        let t1 = spawn(() -> {
-            let hits = cell 0;
-            let j = cell 0;
-            while (@j < 50) {
-                match tryDeref(h) {
-                    Some(s) -> {
-                        if (strLen(s) > 0) hits <- @hits + 1
-                    },
-                    None -> (),
+    for (i = 0) {
+        if (i < 200) {
+            let k = i;
+            let payload = "handle-payload-" + intToStr(k);
+            let h = pin(payload);
+            let t1 = spawn(() -> {
+                let hits = cell 0;
+                for (j = 0) {
+                    if (j < 50) {
+                        match tryDeref(h) {
+                            Some(s) -> {
+                                if (strLen(s) > 0) hits <- @hits + 1
+                            },
+                            None -> (),
+                        };
+                        continue(j + 1)
+                    }
                 };
-                j <- @j + 1
-            };
-            @hits
-        });
-        let t2 = spawn(() -> {
-            let hits = cell 0;
-            let j = cell 0;
-            while (@j < 50) {
-                match tryDeref(h) {
-                    Some(s) -> {
-                        if (strLen(s) > 0) hits <- @hits + 1
-                    },
-                    None -> (),
+                @hits
+            });
+            let t2 = spawn(() -> {
+                let hits = cell 0;
+                for (j = 0) {
+                    if (j < 50) {
+                        match tryDeref(h) {
+                            Some(s) -> {
+                                if (strLen(s) > 0) hits <- @hits + 1
+                            },
+                            None -> (),
+                        };
+                        continue(j + 1)
+                    }
                 };
-                j <- @j + 1
-            };
-            @hits
-        });
-        unpin(h);
-        // Immediately reuse handle slot with a new generation
-        let h2 = pin("next-gen-" + intToStr(k));
-        let _ = await(t1) + await(t2);
-        assertTrue(!isValid(h), "P1 #3: unpinned handle must be invalid");
-        assertTrue(isValid(h2), "P1 #3: new handle must be valid");
-        unpin(h2);
-        i <- k + 1
+                @hits
+            });
+            unpin(h);
+            // Immediately reuse handle slot with a new generation
+            let h2 = pin("next-gen-" + intToStr(k));
+            let _ = await(t1) + await(t2);
+            assertTrue(!isValid(h), "P1 #3: unpinned handle must be invalid");
+            assertTrue(isValid(h2), "P1 #3: new handle must be valid");
+            unpin(h2);
+            continue(k + 1)
+        }
     }
 }
 
 // ---- P1 #6: MPMC capacity-2 out-of-order publish with 2 sleeping receivers + tryRecv after close ----
 def testP1_6_MpmcNoStrandAndTryRecvClose(): Void = {
-    let round = cell 0;
-    while (@round < 80) {
-        let ch: Chan Int = chanNew(2);
-        let r1 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
-        let r2 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
-        let s1 = spawn(() -> chanSend(ch, 11));
-        let s2 = spawn(() -> chanSend(ch, 22));
-        let _ = await(s1);
-        let _ = await(s2);
-        let v1 = await(r1);
-        let v2 = await(r2);
-        assertTrue(v1 + v2 == 33, "P1 #6: MPMC lost item or stranded receiver: sum=" + intToStr(v1 + v2));
-        chanClose(ch);
-        // Non-blocking tryRecv on closed empty channel must immediately return None (never spin!)
-        let empty = match chanTryRecv(ch) { None -> true, Some(_) -> false };
-        assertTrue(empty, "P1 #6: tryRecv on closed empty chan must return None");
-        round <- @round + 1
+    for (round = 0) {
+        if (round < 80) {
+            let ch: Chan Int = chanNew(2);
+            let r1 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
+            let r2 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
+            let s1 = spawn(() -> chanSend(ch, 11));
+            let s2 = spawn(() -> chanSend(ch, 22));
+            let _ = await(s1);
+            let _ = await(s2);
+            let v1 = await(r1);
+            let v2 = await(r2);
+            assertTrue(v1 + v2 == 33, "P1 #6: MPMC lost item or stranded receiver: sum=" + intToStr(v1 + v2));
+            chanClose(ch);
+            // Non-blocking tryRecv on closed empty channel must immediately return None (never spin!)
+            let empty = match chanTryRecv(ch) { None -> true, Some(_) -> false };
+            assertTrue(empty, "P1 #6: tryRecv on closed empty chan must return None");
+            continue(round + 1)
+        }
     }
 }
 
@@ -146,42 +150,45 @@ data MvWrap {
 
 def testP1_5_CycleCollectorStaleSnapshot(): Void = {
     let mv: MVar MvWrap = mvarNew(MvNone);
-    let r = cell 0;
-    while (@r < 40) {
-        let k = @r;
-        let _ = mvarTake(mv);
-        mvarPut(mv, MvSelf(mv, "A-" + intToStr(k)));
-        let tMut = spawn(() -> {
-            let j = cell 0;
-            while (@j < 50) {
-                let _ = mvarTake(mv);
-                mvarPut(mv, MvLeaf("B-alive-" + intToStr(k) + "-" + intToStr(@j)));
-                let cur = mvarTake(mv);
-                match cur {
-                    MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: reachable B corrupted"),
-                    _ -> panic("P1 #5: unexpected variant"),
-                };
-                mvarPut(mv, MvSelf(mv, "A2-" + intToStr(@j)));
-                j <- @j + 1
-            };
+    for (r = 0) {
+        if (r < 40) {
+            let k = r;
             let _ = mvarTake(mv);
-            mvarPut(mv, MvLeaf("B-final-" + intToStr(k)));
-            1
-        });
-        let tCol = spawn(() -> {
-            let c = cell 0;
-            while (@c < 10) {
-                let _ = collectCycles();
-                c <- @c + 1
+            mvarPut(mv, MvSelf(mv, "A-" + intToStr(k)));
+            let tMut = spawn(() -> {
+                for (j = 0) {
+                    if (j < 50) {
+                        let _ = mvarTake(mv);
+                        mvarPut(mv, MvLeaf("B-alive-" + intToStr(k) + "-" + intToStr(j)));
+                        let cur = mvarTake(mv);
+                        match cur {
+                            MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: reachable B corrupted"),
+                            _ -> panic("P1 #5: unexpected variant"),
+                        };
+                        mvarPut(mv, MvSelf(mv, "A2-" + intToStr(j)));
+                        continue(j + 1)
+                    }
+                };
+                let _ = mvarTake(mv);
+                mvarPut(mv, MvLeaf("B-final-" + intToStr(k)));
+                1
+            });
+            let tCol = spawn(() -> {
+                for (c = 0) {
+                    if (c < 10) {
+                        let _ = collectCycles();
+                        continue(c + 1)
+                    }
+                };
+                1
+            });
+            let _ = await(tMut) + await(tCol);
+            match mvarRead(mv) {
+                MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: final reachable B was wrongly cleared!"),
+                _ -> panic("P1 #5: reachable MVar contents lost after concurrent collectCycles!"),
             };
-            1
-        });
-        let _ = await(tMut) + await(tCol);
-        match mvarRead(mv) {
-            MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: final reachable B was wrongly cleared!"),
-            _ -> panic("P1 #5: reachable MVar contents lost after concurrent collectCycles!"),
-        };
-        r <- k + 1
+            continue(k + 1)
+        }
     };
     let _ = mvarTake(mv);
     mvarPut(mv, MvNone)
@@ -200,20 +207,22 @@ def makeStPurpleCandidate(): Void = {
 
 def testP1_7_FiberPurpleMigration(): Void = {
     let f1 = fiberSpawn(() -> {
-        let i = cell 0;
-        while (@i < 50) {
-            makeStPurpleCandidate();
-            fiberYield();
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 50) {
+                makeStPurpleCandidate();
+                fiberYield();
+                continue(i + 1)
+            }
         };
         1
     });
     let f2 = fiberSpawn(() -> {
-        let i = cell 0;
-        while (@i < 50) {
-            makeStPurpleCandidate();
-            fiberYield();
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 50) {
+                makeStPurpleCandidate();
+                fiberYield();
+                continue(i + 1)
+            }
         };
         1
     });
@@ -227,10 +236,11 @@ def testP1_10_ActorStateNoLeak(): Void = {
     trim();
     let baseLive = liveBytes();
     let act: Actor (Cell Int) = actorSpawn(() -> cell 0);
-    let i = cell 0;
-    while (@i < 2000) {
-        actorSend(act, (st: Cell Int) -> { st <- @st + 1 });
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 2000) {
+            actorSend(act, (st: Cell Int) -> { st <- @st + 1 });
+            continue(i + 1)
+        }
     };
     let total = await(actorCall(act, (st: Cell Int) -> @st));
     assertTrue(total == 2000, "P1 #10: actor sum mismatch: " + intToStr(total));
@@ -245,17 +255,17 @@ def testP1_10_ActorStateNoLeak(): Void = {
 def testP1_13_WithBytesNoLeak(): Void = {
     trim();
     let ext0 = externalLiveBytes();
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < 500) {
-        let v = withBytes(1024, p -> {
-            writeI32Le(p, 0, @i);
-            readI32Le(p, 0)
-        });
-        sum <- @sum + v;
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 500) {
+            let v = withBytes(1024, p -> {
+                writeI32Le(p, 0, i);
+                readI32Le(p, 0)
+            });
+            let sum = sum + v;
+            continue(i + 1, sum)
+        } else sum
     };
-    assertTrue(@sum == 124750, "P1 #13: withBytes sum mismatch");
+    assertTrue(sum == 124750, "P1 #13: withBytes sum mismatch");
     trim();
     let ext1 = externalLiveBytes();
     assertTrue(ext1 == ext0, "P1 #13: withBytes leaked external bytes: " + intToStr(ext1 - ext0))
@@ -629,12 +639,13 @@ def gBuf: Cell Bytes = cell bytesNew()
 
 def resizeBuf(): Int = {
     let b = @gBuf;
-    let i = cell 0;
-    while (@i < 512) {
-        bytesPushStr(b, "GROW_PAYLOAD_0123456789_");
-        i <- @i + 1
+    let i = for (i = 0) {
+        if (i < 512) {
+            bytesPushStr(b, "GROW_PAYLOAD_0123456789_");
+            continue(i + 1)
+        } else i
     };
-    @i
+    i
 }
 
 def main(): Void = {
@@ -737,13 +748,13 @@ data TaskCycle {
 }
 
 def makeBigString(seed: Int): String = {
-    let s = cell ("seed-" + intToStr(seed) + "-");
-    let i = cell 0;
-    while (@i < 8) {
-        s <- @s + @s;
-        i <- @i + 1
+    let s = for (s = ("seed-" + intToStr(seed) + "-"), i = 0) {
+        if (i < 8) {
+            let s = s + s;
+            continue(s, i + 1)
+        } else s
     };
-    @s
+    s
 }
 
 def testMtCycleTaskDestructor(): Void = {
@@ -753,38 +764,40 @@ def testMtCycleTaskDestructor(): Void = {
     let _ = collectCycles();
     trim();
     let base = liveBytes();
-    let i = cell 0;
-    while (@i < 60) {
-        let k = @i;
-        let t = spawn(() -> makeBigString(k));
-        // Wait for task completion so `res_box` is populated, then drop external refs in a cycle
-        let _ = await(t);
-        let mv: MVar TaskCycle = mvarEmpty();
-        mvarPut(mv, TcNode(mv, t));
-        i <- k + 1
+    for (i = 0) {
+        if (i < 60) {
+            let k = i;
+            let t = spawn(() -> makeBigString(k));
+            // Wait for task completion so `res_box` is populated, then drop external refs in a cycle
+            let _ = await(t);
+            let mv: MVar TaskCycle = mvarEmpty();
+            mvarPut(mv, TcNode(mv, t));
+            continue(k + 1)
+        }
     };
     // Wait for worker threads to finish post-signal `rc_drop(t)` before asserting 60/60 collected
-    let collected = cell 0;
-    let tries = cell 0;
-    while (@collected < 60 && @tries < 20) {
-        collected <- @collected + collectCycles();
-        let _ = drainDrops(100000);
-        if (@collected < 60) sleepMs(5);
-        tries <- @tries + 1
+    let collected = for (collected = 0, tries = 0) {
+        if (collected < 60 && tries < 20) {
+            let collected = collected + collectCycles();
+            let _ = drainDrops(100000);
+            if (collected < 60) sleepMs(5);
+            continue(collected, tries + 1)
+        } else collected
     };
     trim();
     let after = liveBytes();
-    assertTrue(@collected >= 60, "expected >= 60 TaskCycle cycles collected, got " + intToStr(@collected));
+    assertTrue(collected >= 60, "expected >= 60 TaskCycle cycles collected, got " + intToStr(collected));
     assertTrue(after - base < 131072, "TaskCycle res_box leaked: delta=" + intToStr(after - base))
 }
 
 def testMtLeafBudget(): Void = {
     let mv: MVar (List String) = mvarEmpty();
     let xs: Cell (List String) = cell Nil;
-    let i = cell 0;
-    while (@i < 64) {
-        xs <- Cons("mt-leaf-" + intToStr(@i) + "-payload", @xs);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 64) {
+            xs <- Cons("mt-leaf-" + intToStr(i) + "-payload", @xs);
+            continue(i + 1)
+        }
     };
     // `mvarPut` upgrades all 64 Cons + String leaves to MT (`rc = -1`).
     mvarPut(mv, @xs);
@@ -832,22 +845,23 @@ def testTaskResBoxChanCycle(): Void = {
 
     // 1. Closed cycles: no external refs remain -> MUST collect & reclaim memory!
     // Brief retry loop lets worker threads finish post-signal `rc_drop(t)` on loaded runners.
-    let i = cell 0;
-    while (@i < 60) {
-        let _ = makeTaskChanCycle(@i, false);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 60) {
+            let _ = makeTaskChanCycle(i, false);
+            continue(i + 1)
+        }
     };
-    let c1 = cell 0;
-    let tries = cell 0;
-    while (@c1 < 60 && @tries < 20) {
-        c1 <- @c1 + collectCycles();
-        let _ = drainDrops(100000);
-        if (@c1 < 60) sleepMs(5);
-        tries <- @tries + 1
+    let c1 = for (c1 = 0, tries = 0) {
+        if (c1 < 60 && tries < 20) {
+            let c1 = c1 + collectCycles();
+            let _ = drainDrops(100000);
+            if (c1 < 60) sleepMs(5);
+            continue(c1, tries + 1)
+        } else c1
     };
     trim();
     let after = liveBytes();
-    assertTrue(@c1 >= 60, "P1 #3: expected >= 60 Chan->Task->Closure->Chan cycles collected, got " + intToStr(@c1));
+    assertTrue(c1 >= 60, "P1 #3: expected >= 60 Chan->Task->Closure->Chan cycles collected, got " + intToStr(c1));
     assertTrue(after - base < 131072, "P1 #3: Chan->Task->Closure->Chan leaked: delta=" + intToStr(after - base));
 
     // 2. External-hold control: keep `ch` live across `collectCycles()` -> MUST NOT break!
@@ -874,27 +888,28 @@ def testTaskResBoxChanCycle(): Void = {
     // Release external reference -> now cycle becomes closed and MUST collect cleanly.
     // Brief retry loop matches `c1` so worker threads finish post-signal `rc_drop(t)` on loaded runners.
     hold <- None;
-    let c2 = cell 0;
-    let tries2 = cell 0;
-    while (@c2 < 1 && @tries2 < 20) {
-        c2 <- @c2 + collectCycles();
-        let _ = drainDrops(100000);
-        if (@c2 < 1) sleepMs(5);
-        tries2 <- @tries2 + 1
+    let c2 = for (c2 = 0, tries2 = 0) {
+        if (c2 < 1 && tries2 < 20) {
+            let c2 = c2 + collectCycles();
+            let _ = drainDrops(100000);
+            if (c2 < 1) sleepMs(5);
+            continue(c2, tries2 + 1)
+        } else c2
     };
     trim();
-    assertTrue(@c2 >= 1, "P1 #3: released Chan->Task cycle was not collected")
+    assertTrue(c2 >= 1, "P1 #3: released Chan->Task cycle was not collected")
 }
 
 def testSingleLockChanCancelAndCollect(): Void = {
     let ch: Chan String = chanNew(2);
     let collector = spawn(() -> {
-        let k = cell 0;
-        while (@k < 40) {
-            let _ = collectCycles();
-            k <- @k + 1
+        let k = for (k = 0) {
+            if (k < 40) {
+                let _ = collectCycles();
+                continue(k + 1)
+            } else k
         };
-        @k
+        k
     });
     // Fill bounded channel (cap=2), then launch a cancelled sender + a real sender
     let _ = chanSend(ch, "a-" + intToStr(1));
@@ -958,33 +973,35 @@ def testFiberMigrationDrainsDeferredDrops(): Void = {
     setDropStepBudget(1);
     let ch: Chan Int = chanNew(4);
     let f1 = fiberSpawn(() -> {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < 30) {
-            let xs: Cell (List String) = cell Nil;
-            let j = cell 0;
-            while (@j < 20) {
-                xs <- Cons("fib1-" + intToStr(@i) + "-" + intToStr(@j), @xs);
-                j <- @j + 1
-            };
-            xs <- Nil;
-            fiberYield();
-            let _ = chanSend(ch, @i);
-            acc <- @acc + 1;
-            i <- @i + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < 30) {
+                let xs: Cell (List String) = cell Nil;
+                for (j = 0) {
+                    if (j < 20) {
+                        xs <- Cons("fib1-" + intToStr(i) + "-" + intToStr(j), @xs);
+                        continue(j + 1)
+                    }
+                };
+                xs <- Nil;
+                fiberYield();
+                let _ = chanSend(ch, i);
+                let acc = acc + 1;
+                continue(acc, i + 1)
+            } else acc
         };
-        @acc
+        acc
     });
     let f2 = fiberSpawn(() -> {
         let sum = cell 0;
-        let i = cell 0;
-        while (@i < 30) {
-            match chanRecv(ch) {
-                Some(v) -> sum <- @sum + v,
-                None -> (),
-            };
-            fiberYield();
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 30) {
+                match chanRecv(ch) {
+                    Some(v) -> sum <- @sum + v,
+                    None -> (),
+                };
+                fiberYield();
+                continue(i + 1)
+            }
         };
         @sum
     });
@@ -1039,14 +1056,14 @@ use sys.ffi.{foreignAlloc}
 use dirty_mod.touchCell
 
 pub def runCleanCalls(): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 16) {
-        let heapC = cell (foreignAlloc(4096));
-        acc <- @acc + touchCell(heapC);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 16) {
+            let heapC = cell (foreignAlloc(4096));
+            let acc = acc + touchCell(heapC);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 EOF
 cat > "$INC_PIN_DIR/src/main.sdr" << 'EOF'
@@ -2238,10 +2255,13 @@ def main(): Void = {
     let before = heapLiveBytes();
     let i = local cell 0;
     let ok = local cell true;
-    while (@i < 2000) {
-        let cur = runOnce((@i % 2 == 0) == flag);
-        if (cur != 1210) ok <- false;
-        i <- @i + 1
+    for () {
+        if (@i < 2000) {
+            let cur = runOnce((@i % 2 == 0) == flag);
+            if (cur != 1210) ok <- false;
+            i <- @i + 1;
+            continue()
+        }
     };
     let after = heapLiveBytes();
     let delta = after - before;
@@ -2323,9 +2343,12 @@ pub extern "sdr_p1_4_keep_mt" def keepMt(x: Int): Int = x + 1
 def writeDirectLocalStringCell(n: Int): Int = {
     let c = local cell ("hello-" + intToStr(n));
     let i = local cell 0;
-    while (@i < 10) {
-        c <- "iter-" + intToStr(n + @i);
-        i <- @i + 1
+    for () {
+        if (@i < 10) {
+            c <- "iter-" + intToStr(n + @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     strLen(@c)
 }
@@ -2333,9 +2356,12 @@ def writeDirectLocalStringCell(n: Int): Int = {
 def main(): Void = {
     let total = local cell 0;
     let k = local cell 0;
-    while (@k < 100) {
-        total <- @total + writeDirectLocalStringCell(@k);
-        k <- @k + 1
+    for () {
+        if (@k < 100) {
+            total <- @total + writeDirectLocalStringCell(@k);
+            k <- @k + 1;
+            continue()
+        }
     };
     if (@total > 0) printLn("P1_4_DEV_LOCAL_CELL_MT_OK")
     else printLn("P1_4_DEV_LOCAL_CELL_MT_BAD")
@@ -2468,10 +2494,8 @@ pub def callCb2(cb: () -> Int): Int = {
 
 // Non-inlineable wrapper returning a heap closure that captures `cb` (`param 0 == Returned`).
 pub def makeWrapper(cb: () -> Int): Int -> Int = {
-    let k = cell 0;
-    let i = cell 0;
-    while (@i < 3) { k <- @k + @i; i <- @i + 1 };
-    let _ = @k;
+    let k = for (k = 0, i = 0) { if (i < 3) { let k = k + i; continue(k, i + 1) } else k };
+    let _ = k;
     (x: Int) -> {
         let a = callCb2(cb);
         x + a
@@ -2479,10 +2503,8 @@ pub def makeWrapper(cb: () -> Int): Int -> Int = {
 }
 
 pub def makeWrapper2(f: Int -> Int): Int -> Int = {
-    let k = cell 0;
-    let i = cell 0;
-    while (@i < 2) { k <- @k + @i; i <- @i + 1 };
-    let _ = @k;
+    let k = for (k = 0, i = 0) { if (i < 2) { let k = k + i; continue(k, i + 1) } else k };
+    let _ = k;
     (x: Int) -> f(x) + 1
 }
 
@@ -2896,12 +2918,15 @@ def main(): Void = {
     let before = liveBytes();
     let i = local cell 0;
     let ok = local cell true;
-    while (@i < 400) {
-        let f = @i % 2 == 0;
-        let cur = runAllOnce(f, 42);
-        let want = if (f) 3512 else 2988;
-        if (cur != want) ok <- false;
-        i <- @i + 1
+    for () {
+        if (@i < 400) {
+            let f = @i % 2 == 0;
+            let cur = runAllOnce(f, 42);
+            let want = if (f) 3512 else 2988;
+            if (cur != want) ok <- false;
+            i <- @i + 1;
+            continue()
+        }
     };
     let after = liveBytes();
     let delta = after - before;
@@ -2989,9 +3014,12 @@ use dirty_scope.{computeDirty}
 pub def runCleanLoop(n: Int): Int = {
     let i = local cell 0;
     let sum = local cell 0;
-    while (@i < 50) {
-        sum <- @sum + computeDirty(@i % 2 == 0, n);
-        i <- @i + 1
+    for () {
+        if (@i < 50) {
+            sum <- @sum + computeDirty(@i % 2 == 0, n);
+            i <- @i + 1;
+            continue()
+        }
     };
     @sum
 }

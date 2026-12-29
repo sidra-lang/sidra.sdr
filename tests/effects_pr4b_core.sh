@@ -138,17 +138,19 @@ use std.eff.{Yield, Fail, foldYield, findYield, runFail}
 
 def main(): Void = {
     let sum = foldYield(0, () -> {
-        let i = cell 0;
-        while (@i < 3000) {
-            Yield.yield(@i);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 3000) {
+                Yield.yield(i);
+                continue(i + 1)
+            }
         }
     }, (a, x) -> a + x);
     let found = findYield(() -> {
-        let i = cell 0;
-        while (@i < 3000) {
-            Yield.yield(@i);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 3000) {
+                Yield.yield(i);
+                continue(i + 1)
+            }
         }
     }, x -> x == 2999);
     let foundV = match found { Some(v) -> v, None -> -1 };

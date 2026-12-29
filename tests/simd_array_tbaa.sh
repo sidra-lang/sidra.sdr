@@ -37,11 +37,12 @@ use std.show.show
 
 pub def makeF64Arr(n: Int, base: Float): MutArray Float = {
     let out = arrayNew(n, 0.0);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(out, k, base + intToFloat(k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(out, k, base + intToFloat(k));
+            continue(k + 1)
+        }
     };
     out
 }
@@ -50,23 +51,23 @@ pub def dotSimd(a: ImmArray Float, b: ImmArray Float): Float = {
     let na = immArrayLen(a);
     let nb = immArrayLen(b);
     let lim = if (na < nb) na else nb;
-    let i = cell 0;
     let z0: F64x4 = zero();
-    let acc = cell z0;
-    while (@i <= lim - 4) {
-        let k = @i;
-        let va: F64x4 = simdLoadImmArr(a, k);
-        let vb: F64x4 = simdLoadImmArr(b, k);
-        acc <- simdFma(va, vb, @acc);
-        i <- k + 4
+    let (i, acc) = for (i = 0, acc = z0) {
+        if (i <= lim - 4) {
+            let k = i;
+            let va: F64x4 = simdLoadImmArr(a, k);
+            let vb: F64x4 = simdLoadImmArr(b, k);
+            let acc = simdFma(va, vb, acc);
+            continue(k + 4, acc)
+        } else (i, acc)
     };
-    let rem = lim - @i;
+    let rem = lim - i;
     let tail = if (rem > 0) {
         let m = simdMaskFirst(rem);
-        let va: F64x4 = simdLoadImmArrMasked(a, @i, m, zero());
-        let vb: F64x4 = simdLoadImmArrMasked(b, @i, m, zero());
-        simdFma(va, vb, @acc)
-    } else @acc;
+        let va: F64x4 = simdLoadImmArrMasked(a, i, m, zero());
+        let vb: F64x4 = simdLoadImmArrMasked(b, i, m, zero());
+        simdFma(va, vb, acc)
+    } else acc;
     reduceAdd(tail)
 }
 
@@ -75,20 +76,21 @@ pub def saxpySimd(alpha: Float, x: ImmArray Float, y: MutArray Float): Void = {
     let nx = immArrayLen(x);
     let lim = if (ny < nx) ny else nx;
     let va: F64x4 = splat(alpha);
-    let i = cell 0;
-    while (@i <= lim - 4) {
-        let k = @i;
-        let vx: F64x4 = simdLoadImmArr(x, k);
-        let vy: F64x4 = simdLoadArr(y, k);
-        simdStoreArr(y, k, simdFma(va, vx, vy));
-        i <- k + 4
+    let i = for (i = 0) {
+        if (i <= lim - 4) {
+            let k = i;
+            let vx: F64x4 = simdLoadImmArr(x, k);
+            let vy: F64x4 = simdLoadArr(y, k);
+            simdStoreArr(y, k, simdFma(va, vx, vy));
+            continue(k + 4)
+        } else i
     };
-    let rem = lim - @i;
+    let rem = lim - i;
     if (rem > 0) {
         let m = simdMaskFirst(rem);
-        let vx: F64x4 = simdLoadImmArrMasked(x, @i, m, zero());
-        let vy: F64x4 = simdLoadArrMasked(y, @i, m, zero());
-        simdStoreArrMasked(y, @i, m, simdFma(va, vx, vy))
+        let vx: F64x4 = simdLoadImmArrMasked(x, i, m, zero());
+        let vy: F64x4 = simdLoadArrMasked(y, i, m, zero());
+        simdStoreArrMasked(y, i, m, simdFma(va, vx, vy))
     }
 }
 
@@ -103,30 +105,30 @@ pub def mixedTbaaKernel(dst: MutArray Float, idxArr: MutArray Int, weights: ImmA
     let lim0 = if (n < n1) n else n1;
     let lim1 = if (n2 < n3) n2 else n3;
     let lim = if (lim0 < lim1) lim0 else lim1;
-    let i = cell 0;
-    let accF = cell 0.0;
-    let accStr = cell 0;
-    while (@i < lim) {
-        let k = @i;
-        let w = f32ToFloat(immArrayGet(weights, k));
-        let iv = intToFloat(arrayGet(idxArr, k));
-        let v = iv * w;
-        arraySet(dst, k, v);
-        accF <- @accF + v;
-        accStr <- @accStr + strLen(arrayGet(ptrArr, k));
-        i <- k + 1
+    let (accF, accStr) = for (i = 0, accF = 0.0, accStr = 0) {
+        if (i < lim) {
+            let k = i;
+            let w = f32ToFloat(immArrayGet(weights, k));
+            let iv = intToFloat(arrayGet(idxArr, k));
+            let v = iv * w;
+            arraySet(dst, k, v);
+            let accF = accF + v;
+            let accStr = accStr + strLen(arrayGet(ptrArr, k));
+            continue(k + 1, accF, accStr)
+        } else (accF, accStr)
     };
-    floatToInt(@accF) + @accStr
+    floatToInt(accF) + accStr
 }
 
 // Same-element-type aliasing soundness test: dst and src may alias the exact same MutArray Float.
 pub def overlapShiftF64(dst: MutArray Float, src: MutArray Float): Void = {
     let n = arrayLen(dst);
-    let i = cell 0;
-    while (@i < n - 1) {
-        let k = @i;
-        arraySet(dst, k + 1, arrayGet(src, k) + 1.0);
-        i <- k + 1
+    for (i = 0) {
+        if (i < n - 1) {
+            let k = i;
+            arraySet(dst, k + 1, arrayGet(src, k) + 1.0);
+            continue(k + 1)
+        }
     }
 }
 
@@ -172,11 +174,12 @@ def main(): Void = {
     let toArrSum = arrayGet(f64Back, 0) + arrayGet(f64Back, 3); // 25.0
 
     let f32Arr = arrayNew(11, floatToF32(0.0));
-    let fi = cell 0;
-    while (@fi < 11) {
-        let k = @fi;
-        arraySet(f32Arr, k, intToF32(k + 1));
-        fi <- k + 1
+    for (fi = 0) {
+        if (fi < 11) {
+            let k = fi;
+            arraySet(f32Arr, k, intToF32(k + 1));
+            continue(k + 1)
+        }
     };
     let f32v: F32x4 = simdLoadArr(f32Arr, 1); // [2,3,4,5] -> sum 14
     let f32v8: F32x8 = simdLoadImmArr(arrayFreeze(f32Arr), 3); // [4..11] -> sum 60
@@ -185,16 +188,16 @@ def main(): Void = {
 
     // 3. Exact-width MutArray Int32 <-> I32x4/I32x8 AND widened MutArray Int <-> I32x4/I16x8/I8x16
     let i32Arr = arrayNew(9, 0i32);
-    let j = cell 0;
-    while (@j < 9) { let k = @j; arraySet(i32Arr, k, intToI32(k * 3 - 5)); j <- k + 1 };
+    for (j = 0) {
+        if (j < 9) { let k = j; arraySet(i32Arr, k, intToI32(k * 3 - 5)); continue(k + 1) }
+    };
     let v32a: I32x4 = simdLoadArr(i32Arr, 1); // [-2, 1, 4, 7] -> sum 10
     let v32b: I32x8 = simdLoadImmArr(arrayFreeze(i32Arr), 1); // [-2,1,4,7,10,13,16,19] -> sum 68
     simdStoreArr(i32Arr, 3, v32a + splat(100)); // i32Arr[3..6] = [98, 101, 104, 107]
     let i32Check = reduceAdd(v32a) + reduceAdd(v32b) + i32ToInt(arrayGet(i32Arr, 3)) + i32ToInt(arrayGet(i32Arr, 6)); // 10+68+98+107 = 283
 
     let intArr = arrayNew(17, 0);
-    let ji = cell 0;
-    while (@ji < 17) { let k = @ji; arraySet(intArr, k, k - 3); ji <- k + 1 };
+    for (ji = 0) { if (ji < 17) { let k = ji; arraySet(intArr, k, k - 3); continue(k + 1) } };
     let vWide32: I32x4 = fromArray(intArr, 1); // [-2, -1, 0, 1] -> sum -2
     let vWide16: I16x8 = simdLoadArr(intArr, 2); // [-1,0,1,2,3,4,5,6] -> sum 20
     let vWide8: I8x16 = simdLoadArr(intArr, 1); // [-2..13] -> sum 88
@@ -204,8 +207,9 @@ def main(): Void = {
 
     // 4. Exact-width MutArray Char <-> U8x16 & I8x16
     let chArr = arrayNew(19, 'a');
-    let ci = cell 0;
-    while (@ci < 19) { let k = @ci; arraySet(chArr, k, intToChar(65 + k)); ci <- k + 1 };
+    for (ci = 0) {
+        if (ci < 19) { let k = ci; arraySet(chArr, k, intToChar(65 + k)); continue(k + 1) }
+    };
     let vCh: U8x16 = simdLoadArr(chArr, 1); // 66..81 -> sum 1176
     let vChOut: U8x16 = vCh + splat(1);
     simdStoreArr(chArr, 2, vChOut); // chArr[2] = 67, chArr[17] = 82
@@ -227,8 +231,7 @@ def main(): Void = {
 
     // 6. Masked Bytes & String loads/stores + simdLoadStrTail
     let bbuf = bytesZeroed(19);
-    let bi = cell 0;
-    while (@bi < 19) { let k = @bi; bytesSet(bbuf, k, k + 1); bi <- k + 1 };
+    for (bi = 0) { if (bi < 19) { let k = bi; bytesSet(bbuf, k, k + 1); continue(k + 1) } };
     let bv: U8x16 = simdLoadBytes(bbuf, 1); // 2..17 -> sum 152
     simdStoreBytes(bbuf, 2, bv + splat(10)); // bbuf[2..17] = 12..27
     let bm3: Mask8x16 = simdMaskFirst(3);
@@ -556,11 +559,12 @@ def main(): Void = {
     // 5d. Packed 4x16, 4-way transposed, and 8-way strided 16B & 32B transposed loads (`Bytes` & `ImmBytes`)
     let buf = bytesZeroed(512);
     let fill = (i: Int) -> {
-        let k = cell i;
-        while (@k < 512) {
-            let idx = @k;
-            bytesSet(buf, idx, (idx * 7 + 3) & 255);
-            k <- idx + 1
+        for (k = i) {
+            if (k < 512) {
+                let idx = k;
+                bytesSet(buf, idx, (idx * 7 + 3) & 255);
+                continue(idx + 1)
+            }
         }
     };
     fill(0);

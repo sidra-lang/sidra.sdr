@@ -70,25 +70,25 @@ use dep_pkg.{Vec2, makeVec, score}
 use shadow.{write, strlen}
 
 pub def stepA_${i}(k: Int): Int = {
-    let acc = cell 0;
-    let j = cell 0;
-    while (@j < 3) {
-        let cur = @j;
-        acc <- @acc + score(makeVec(k + cur + $((i + 1)), k + cur + $((i + 2))));
-        j <- cur + 1
+    let acc = for (acc = 0, j = 0) {
+        if (j < 3) {
+            let cur = j;
+            let acc = acc + score(makeVec(k + cur + $((i + 1)), k + cur + $((i + 2))));
+            continue(acc, cur + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def stepB_${i}(k: Int): Int = {
-    let acc = cell 0;
-    let j = cell 0;
-    while (@j < 3) {
-        let cur = @j;
-        acc <- @acc + write(k + cur + ${i}) + strlen(cur + ${i} + 1);
-        j <- cur + 1
+    let acc = for (acc = 0, j = 0) {
+        if (j < 3) {
+            let cur = j;
+            let acc = acc + write(k + cur + ${i}) + strlen(cur + ${i} + 1);
+            continue(acc, cur + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def compute_${i}(k: Int): Int = stepA_${i}(k) + stepB_${i}(k + 1)
@@ -370,7 +370,7 @@ EOF
 echo 'pub def f0(x: Int): Int = x' > "$CTOR_PROJ/src/other.sdr"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     prev=$((i - 1))
-    echo "pub def f${i}(x: Int): Int = { let a = cell 0; while (@a < 1) { a <- @a + 1 }; f${prev}(x) + @a }" >> "$CTOR_PROJ/src/other.sdr"
+    echo "pub def f${i}(x: Int): Int = { let a = for (a = 0) { if (a < 1) continue(a + 1) else a }; f${prev}(x) + a }" >> "$CTOR_PROJ/src/other.sdr"
 done
 cat > "$CTOR_PROJ/host.c" << 'EOF'
 #include <stdio.h>
@@ -612,13 +612,7 @@ use std.str.intToStr
 data VeryLongWrapperNameAlpha a { WrapA(a) }
 data VeryLongWrapperNameBeta a { WrapB(a) }
 def echoPoly(x: a, n: Int): a = {
-    let i = cell 0;
-    let cur = cell x;
-    while (@i < n) {
-        cur <- @cur;
-        i <- @i + 1
-    };
-    @cur
+    for (i = 0, cur = x) { if (i < n) continue(i + 1, cur) else cur }
 }
 def main(): Void = {
     let v = WrapA(WrapB(WrapA(WrapB(WrapA(WrapB(99))))));

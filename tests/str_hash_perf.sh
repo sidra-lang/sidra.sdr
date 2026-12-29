@@ -23,12 +23,13 @@ use std.map.{Map, mapNew, mapInsert, mapLen}
 
 def makePattern(n: Int, seed: Int): String = {
     let b = bytesNew();
-    let i = cell 0;
-    while (@i < n) {
-        let v = (((@i * 37) + seed * 13 + 7) & 127);
-        let ch = if (v < 33) v + 33 else if (v > 126) 65 else v;
-        bytesPushByte(b, ch);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let v = (((i * 37) + seed * 13 + 7) & 127);
+            let ch = if (v < 33) v + 33 else if (v > 126) 65 else v;
+            bytesPushByte(b, ch);
+            continue(i + 1)
+        }
     };
     bytesToString(b)
 }
@@ -36,11 +37,12 @@ def makePattern(n: Int, seed: Int): String = {
 def flipByte(s: String, idx: Int): String = {
     let n = strLen(s);
     let b = bytesNew();
-    let i = cell 0;
-    while (@i < n) {
-        let ch = strByteAt(s, @i);
-        bytesPushByte(b, if (@i == idx) (ch ^ 1) else ch);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let ch = strByteAt(s, i);
+            bytesPushByte(b, if (i == idx) (ch ^ 1) else ch);
+            continue(i + 1)
+        }
     };
     bytesToString(b)
 }
@@ -48,33 +50,37 @@ def flipByte(s: String, idx: Int): String = {
 def main(): Void = {
     // Length sweep 0..130 + boundary sizes around 256 and 4096
     let acc = cell 0;
-    let n = cell 0;
-    while (@n <= 130) {
-        let s = makePattern(@n, 1);
-        let h = hash(s);
-        if (h < 0 || h > 2147483647) panic("hash out of 31-bit non-negative range");
-        // Verify single-byte sensitivity at first, mid, and last byte
-        if (@n > 0) {
-            if (hash(flipByte(s, 0)) == h) panic("first byte flip collision at len=" + intToStr(@n));
-            if (hash(flipByte(s, @n / 2)) == h) panic("mid byte flip collision at len=" + intToStr(@n));
-            if (hash(flipByte(s, @n - 1)) == h) panic("last byte flip collision at len=" + intToStr(@n))
-        };
-        acc <- (@acc * 31 + h) & 2147483647;
-        n <- @n + 1
+    for (n = 0) {
+        if (n <= 130) {
+            let s = makePattern(n, 1);
+            let h = hash(s);
+            if (h < 0 || h > 2147483647) panic("hash out of 31-bit non-negative range");
+            // Verify single-byte sensitivity at first, mid, and last byte
+            if (n > 0) {
+                if (hash(flipByte(s, 0)) == h) panic("first byte flip collision at len=" + intToStr(n));
+                if (hash(flipByte(s, n / 2)) == h) panic("mid byte flip collision at len=" + intToStr(n));
+                if (hash(flipByte(s, n - 1)) == h) panic("last byte flip collision at len=" + intToStr(n))
+            };
+            acc <- (@acc * 31 + h) & 2147483647;
+            continue(n + 1)
+        }
     };
     let extras = [255, 256, 257, 258, 4095, 4096, 4097, 4098];
     let cur = cell extras;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(sz, rest) -> {
-                let s = makePattern(sz, 3);
-                let h = hash(s);
-                if (h < 0 || h > 2147483647) panic("extra hash out of range");
-                if (hash(flipByte(s, sz - 1)) == h) panic("tail flip collision at extra len");
-                acc <- (@acc * 31 + h) & 2147483647;
-                cur <- rest
-            },
-            Nil -> (),
+    for () {
+        if (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(sz, rest) -> {
+                    let s = makePattern(sz, 3);
+                    let h = hash(s);
+                    if (h < 0 || h > 2147483647) panic("extra hash out of range");
+                    if (hash(flipByte(s, sz - 1)) == h) panic("tail flip collision at extra len");
+                    acc <- (@acc * 31 + h) & 2147483647;
+                    cur <- rest
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     // Independent fixed-state wyhash_final4 golden values at 15/16/17-byte boundaries
@@ -94,24 +100,25 @@ def main(): Void = {
     // Distribution check: 4096 sequential compiler-like keys across 512 buckets
     let seen: Map Int Int = mapNew();
     let buckets = arrayNewZeroed(512);
-    let i = cell 0;
-    while (@i < 4096) {
-        let k = "compiler.module.symbol_name_" + intToStr(@i);
-        let h = hash(k);
-        mapInsert(seen, h, 1);
-        let bi = h & 511;
-        arraySet(buckets, bi, arrayGet(buckets, bi) + 1);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 4096) {
+            let k = "compiler.module.symbol_name_" + intToStr(i);
+            let h = hash(k);
+            mapInsert(seen, h, 1);
+            let bi = h & 511;
+            arraySet(buckets, bi, arrayGet(buckets, bi) + 1);
+            continue(i + 1)
+        }
     };
     if (mapLen(seen) < 4090) panic("too many hash collisions: " + intToStr(mapLen(seen)));
-    let maxB = cell 0;
-    let bi = cell 0;
-    while (@bi < 512) {
-        let c = arrayGet(buckets, @bi);
-        if (c > @maxB) maxB <- c;
-        bi <- @bi + 1
+    let maxB = for (maxB = 0, bi = 0) {
+        if (bi < 512) {
+            let c = arrayGet(buckets, bi);
+            let maxB = if (c > maxB)  c else maxB;
+            continue(maxB, bi + 1)
+        } else maxB
     };
-    if (@maxB > 28) panic("hash bucket skew too high: " + intToStr(@maxB));
+    if (maxB > 28) panic("hash bucket skew too high: " + intToStr(maxB));
 
     printLn(intToStr(@acc))
 }

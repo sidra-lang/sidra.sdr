@@ -46,19 +46,20 @@ data InlineCellHost {
 }
 
 pub def localOnlyWork(n: Int): Int = {
-    let cur = cell LoLeaf(1);
+    let curInitial = LoLeaf(1);
     let arr: MutArray (Option LocalOnlyAdt) = arrayNew(8, None);
     let host = IchBox(cell None, 0);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        let node = LoPair(k, @cur);
-        cur <- node;
-        arraySet(arr, k & 7, Some(node));
-        match host {
-            IchBox(hc, _) -> hc <- Some(node),
-        };
-        i <- k + 1
+    for (cur = curInitial, i = 0) {
+        if (i < n) {
+            let k = i;
+            let node = LoPair(k, cur);
+            let cur = node;
+            arraySet(arr, k & 7, Some(node));
+            match host {
+                IchBox(hc, _) -> hc <- Some(node),
+            };
+            continue(cur, k + 1)
+        }
     };
     match arrayGet(arr, (n - 1) & 7) {
         Some(LoPair(v, _)) -> v,
@@ -306,22 +307,25 @@ use std.str.intToStr
 
 def nestedLoopClosure(n: Int): Int = {
     let total = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let baseStr = "row-" + intToStr(@i);
-        let f = (k: Int) -> strLen(baseStr) + k;
-        let j = cell 0;
-        while (@j < 4) {
-            let innerStr = baseStr + ":" + intToStr(@j);
-            let g = (m: Int) -> f(m) + strLen(innerStr);
-            let k = cell 0;
-            while (@k < 3) {
-                total <- @total + g(@k);
-                k <- @k + 1
+    for (i = 0) {
+        if (i < n) {
+            let baseStr = "row-" + intToStr(i);
+            let f = (k: Int) -> strLen(baseStr) + k;
+            for (j = 0) {
+                if (j < 4) {
+                    let innerStr = baseStr + ":" + intToStr(j);
+                    let g = (m: Int) -> f(m) + strLen(innerStr);
+                    for (k = 0) {
+                        if (k < 3) {
+                            total <- @total + g(k);
+                            continue(k + 1)
+                        }
+                    };
+                    continue(j + 1)
+                }
             };
-            j <- @j + 1
-        };
-        i <- @i + 1
+            continue(i + 1)
+        }
     };
     @total
 }
@@ -415,17 +419,17 @@ pub def testPair(x: Int): Int = {
     fa(x) + gb(true)
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + testPair(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + testPair(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_1_pairmem.ll" "$TMP_DIR/p1_1_pairmem.sdr"
@@ -454,17 +458,17 @@ pub def testWrap(x: Int): Int = {
     fa(x) + gb(true)
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + testWrap(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + testWrap(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_2_wrapmem$EXE_EXT" "$TMP_DIR/p1_2_wrapmem.sdr"
@@ -491,17 +495,17 @@ pub def testOpt(x: Int): Int = {
     match (aa, bb) { (Some(fa), Some(gb)) -> fa(x) + gb(true), _ -> 0 }
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + testOpt(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + testOpt(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_2_optionmem$EXE_EXT" "$TMP_DIR/p1_2_optionmem.sdr"
@@ -600,17 +604,17 @@ pub def testStack(s: String): Int = {
     readBox(b)
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + testStack(mvarTake(mvarNew("s" + intToStr(@i))));
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + testStack(mvarTake(mvarNew("s" + intToStr(i))));
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache -e -o "$TMP_DIR/p1_5_stackmem.ll" "$TMP_DIR/p1_5_stackmem.sdr"
@@ -646,17 +650,17 @@ pub def testArr(x: Int): Int = {
     strLen(q.item) + strLen(w.item)
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + testZero(@i) + testArr(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + testZero(i) + testArr(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_6_u16$EXE_EXT" "$TMP_DIR/p1_6_u16.sdr"
@@ -691,20 +695,20 @@ use std.conc.{mvarNew, mvarTake}
 use sys.rc.{liveBytes, trim}
 use editor.replace
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        let n = mvarTake(mvarNew(@i));
-        let v = cell ("s" + intToStr(n));
-        replace(v, 3);
-        sum <- @sum + strLen(@v);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let n = mvarTake(mvarNew(i));
+            let v = cell ("s" + intToStr(n));
+            replace(v, 3);
+            let sum = sum + strLen(@v);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
     (cd "$P17_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P17_PROJ/out_a$EXE_EXT")
@@ -715,20 +719,20 @@ use std.conc.{mvarNew, mvarTake}
 use sys.rc.{liveBytes, trim}
 use editor.replace
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        let n = mvarTake(mvarNew(@i));
-        let v = cell mvarTake(mvarNew("s" + intToStr(n)));
-        replace(v, 3);
-        sum <- @sum + strLen(@v);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let n = mvarTake(mvarNew(i));
+            let v = cell mvarTake(mvarNew("s" + intToStr(n)));
+            replace(v, 3);
+            let sum = sum + strLen(@v);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
     (cd "$P17_PROJ" && SIDRA_JOBS=$J "$SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 -o "$P17_PROJ/out_b_hot$EXE_EXT")
@@ -793,35 +797,34 @@ use std.str.intToStr
 pub def rotateJoin(k: Int, a: String, b: String, c: String, acc: Int): Int =
     if (k <= 0) acc + strLen(a) + strLen(b) + strLen(c)
     else {
-        let localC = cell k;
-        let fnSlot = cell ((m: Int) -> strLen(a) + m);
-        let j = cell 0;
-        while (@j < 2) {
-            if (@j == 1) fnSlot <- ((m: Int) -> strLen(a) + m + 1);
-            let f = @fnSlot;
-            localC <- @localC + f(@j) + f(@j + 1);
-            j <- @j + 1
+        let localC = for (localC = k, fnSlot = ((m: Int) -> strLen(a) + m), j = 0) {
+            if (j < 2) {
+                let fnSlot = if (j == 1)  ((m: Int) -> strLen(a) + m + 1) else fnSlot;
+                let f = fnSlot;
+                let localC = localC + f(j) + f(j + 1);
+                continue(localC, fnSlot, j + 1)
+            } else localC
         };
-        let nextAcc = acc + @localC;
+        let nextAcc = acc + localC;
         if ((k & 1) == 0) rotateJoin(k - 1, b, c, a, nextAcc)
         else rotateJoin(k - 1, c, a, b, nextAcc + strLen(b))
     }
 
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 500) {
-        let s1 = "aa" + intToStr(@i);
-        let s2 = "bbb" + intToStr(@i);
-        let s3 = "cccc" + intToStr(@i);
-        sum <- @sum + rotateJoin(6, s1, s2, s3, 0);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 500) {
+            let s1 = "aa" + intToStr(i);
+            let s2 = "bbb" + intToStr(i);
+            let s3 = "cccc" + intToStr(i);
+            let sum = sum + rotateJoin(6, s1, s2, s3, 0);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let end = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(end - b))
+    printLn(intToStr(sum) + ":" + intToStr(end - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --dump-core "$TMP_DIR/p2_1_param_joinrec.core" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p2_1_param_joinrec$EXE_EXT" "$TMP_DIR/p2_1_param_joinrec.sdr"
@@ -1108,17 +1111,17 @@ pub def test(n: Int): Int = {
     run(x, n) + strLen(s)
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + test(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + test(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let e = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+    printLn(intToStr(sum) + ":" + intToStr(e - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom3$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom3.sdr"
@@ -1149,17 +1152,17 @@ pub def test(n: Int): Int = {
     k + (@c).tag
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + test(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + test(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let e = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+    printLn(intToStr(sum) + ":" + intToStr(e - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r3_2_phantom_slot$EXE_EXT" "$TMP_DIR/p1_r3_2_phantom_slot.sdr"
@@ -1205,17 +1208,17 @@ pub def test(n: Int): Int = {
     k + n + 1
 }
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + test(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + test(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let e = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+    printLn(intToStr(sum) + ":" + intToStr(e - b))
 }
 EOF
 for J in 1 4; do
@@ -1259,17 +1262,17 @@ def make(n: Int): Int -> Int = {
 def g: Int -> Int = make(8)
 pub def tick(n: Int): Int = g(n)
 def main(): Void = {
-    let i = cell 0;
-    let sum = cell 0;
     trim();
     let b = liveBytes();
-    while (@i < 2000) {
-        sum <- @sum + tick(@i);
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < 2000) {
+            let sum = sum + tick(i);
+            continue(i + 1, sum)
+        } else sum
     };
     trim();
     let e = liveBytes();
-    printLn(intToStr(@sum) + ":" + intToStr(e - b))
+    printLn(intToStr(sum) + ":" + intToStr(e - b))
 }
 EOF
 "$SIDRA_BIN" build --no-project --no-cache --export tick --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_r4_1_cli$EXE_EXT" "$TMP_DIR/p1_r4_1_cli.sdr"

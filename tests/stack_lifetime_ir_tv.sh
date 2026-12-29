@@ -136,18 +136,16 @@ pub def testSmallCells(): Int = {
 }
 
 pub def testWhileBreakContinue(n: Int): Int = {
-    let acc = local cell 0;
-    let i = local cell 0;
-    while (@i < n) {
-        let tmp = local stackBytes(16 + @i);
-        let c = local cell 1i32;
-        setByte(tmp, 0, @i % 100);
-        if (@i == 3) { i <- @i + 1; continue };
-        if (@i == 7) break;
-        acc <- @acc + byteAt(tmp, 0) + i32ToInt(@c);
-        i <- @i + 1
-    };
-    @acc
+    for (i = 0, acc = 0) {
+        if (i >= n) acc else {
+            let tmp = local stackBytes(16 + i);
+            let c = local cell 1i32;
+            setByte(tmp, 0, i % 100);
+            if (i == 3) continue(i + 1, acc)
+            else if (i == 7) acc
+            else continue(i + 1, acc + byteAt(tmp, 0) + i32ToInt(@c))
+        }
+    }
 }
 
 pub def testForBreakContinue(n: Int): Int = {
@@ -1141,11 +1139,14 @@ def testEscCellIf(cond: Bool, x: Int): Int =
 def testWhileLocal(n: Int): Int = {
     let acc = local cell 0;
     let i = local cell 0;
-    while (@i < n) {
-        let cur = @i;
-        let v = callLocal(local () -> cur + 1);
-        acc <- @acc + v;
-        i <- cur + 1
+    for () {
+        if (@i < n) {
+            let cur = @i;
+            let v = callLocal(local () -> cur + 1);
+            acc <- @acc + v;
+            i <- cur + 1;
+            continue()
+        }
     };
     @acc
 }

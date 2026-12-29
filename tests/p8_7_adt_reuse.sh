@@ -219,27 +219,27 @@ def runCellLoop(iters: Int): (Int, Int) = {
         bsE: 5, bsF: 6, bsG: 7, bsH: 8,
         bsTag: "s",
     };
-    let checkSum = cell 0;
-    let i = cell 0;
-    while (@i < iters) {
-        let cur = @st;
-        st <- BigState {
-            bsA: cur.bsB + 1,
-            bsB: cur.bsA + 2,
-            bsC: cur.bsC + 1,
-            bsD: cur.bsD + 1,
-            bsE: cur.bsE + 1,
-            bsF: cur.bsF + 1,
-            bsG: cur.bsG + 1,
-            bsH: cur.bsH + 1,
-            bsTag: "s",
-        };
-        let after = @st;
-        checkSum <- @checkSum + after.bsA + after.bsB;
-        i <- @i + 1
+    let checkSum = for (checkSum = 0, i = 0) {
+        if (i < iters) {
+            let cur = @st;
+            st <- BigState {
+                bsA: cur.bsB + 1,
+                bsB: cur.bsA + 2,
+                bsC: cur.bsC + 1,
+                bsD: cur.bsD + 1,
+                bsE: cur.bsE + 1,
+                bsF: cur.bsF + 1,
+                bsG: cur.bsG + 1,
+                bsH: cur.bsH + 1,
+                bsTag: "s",
+            };
+            let after = @st;
+            let checkSum = checkSum + after.bsA + after.bsB;
+            continue(checkSum, i + 1)
+        } else checkSum
     };
     let finalSt = @st;
-    (finalSt.bsA + finalSt.bsC + @checkSum, finalSt.bsH)
+    (finalSt.bsA + finalSt.bsC + checkSum, finalSt.bsH)
 }
 
 // Scenario B2: 4-arm integer literal match vs if-else parity
@@ -249,17 +249,18 @@ def runIntMatchCellLoop(iters: Int): (Int, Int, String) = {
         bsE: 4, bsF: 5, bsG: 6, bsH: 7,
         bsTag: "init",
     };
-    let i = cell 0;
-    while (@i < iters) {
-        let cur = @st;
-        let k = @i & 3;
-        st <- match k {
-            0 -> BigState { bsA: cur.bsA + 1, bsB: cur.bsB + 2, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k0" },
-            1 -> BigState { bsA: cur.bsA + 3, bsB: cur.bsB ^ 5, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k1" },
-            2 -> BigState { bsA: cur.bsA + 5, bsB: cur.bsB + 7, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k2" },
-            _ -> BigState { bsA: cur.bsA + 7, bsB: cur.bsB + 11, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k3" },
-        };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < iters) {
+            let cur = @st;
+            let k = i & 3;
+            st <- match k {
+                0 -> BigState { bsA: cur.bsA + 1, bsB: cur.bsB + 2, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k0" },
+                1 -> BigState { bsA: cur.bsA + 3, bsB: cur.bsB ^ 5, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k1" },
+                2 -> BigState { bsA: cur.bsA + 5, bsB: cur.bsB + 7, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k2" },
+                _ -> BigState { bsA: cur.bsA + 7, bsB: cur.bsB + 11, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: "k3" },
+            };
+            continue(i + 1)
+        }
     };
     let fin = @st;
     (fin.bsA, fin.bsB, fin.bsTag)
@@ -809,12 +810,13 @@ def testEscapes(): String = {
 def testCellEscapeInLoop(): String = {
     let st = cell BigBox { bbA: 0, bbB: 10, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: "h0" };
     let snaps = arrayNew(3, @st);
-    let i = cell 0;
-    while (@i < 3) {
-        let cur = @st;
-        arraySet(snaps, @i, cur);
-        st <- BigBox { bbA: cur.bbA + 1, bbB: cur.bbB + 10, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: "h" + intToStr(@i + 1) };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 3) {
+            let cur = @st;
+            arraySet(snaps, i, cur);
+            st <- BigBox { bbA: cur.bbA + 1, bbB: cur.bbB + 10, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: "h" + intToStr(i + 1) };
+            continue(i + 1)
+        }
     };
     sumBox(arrayGet(snaps, 0)) + "/" + sumBox(arrayGet(snaps, 1)) + "/" + sumBox(arrayGet(snaps, 2)) + "/" + sumBox(@st)
 }
@@ -849,15 +851,16 @@ def flipMismatchedVariant(seed: Int): String = {
 
 def testMismatchedLayouts(): String = {
     let acc = cell "";
-    let i = cell 0;
-    while (@i < 50) {
-        if (@i == 0 || @i == 49) {
-            acc <- @acc + (if (@i > 0) "," else "") + flipMismatchedVariant(@i)
-        } else {
-            let _ = flipMismatchedVariant(@i);
-            ()
-        };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 50) {
+            if (i == 0 || i == 49) {
+                acc <- @acc + (if (i > 0) "," else "") + flipMismatchedVariant(i)
+            } else {
+                let _ = flipMismatchedVariant(i);
+                ()
+            };
+            continue(i + 1)
+        }
     };
     @acc
 }
@@ -1037,18 +1040,18 @@ def main(): Void = {
         _ -> "bad",
     };
 
-    let st = cell BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: "x" };
-    let i = cell 0;
-    while (@i < 50) {
-        let cur = @st;
-        st <- BigState {
-            bsA: cur.bsB + 1, bsB: cur.bsA + 2,
-            bsC: cur.bsC + 1, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH,
-            bsTag: "y",
-        };
-        i <- @i + 1
+    let st = for (st = BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: "x" }, i = 0) {
+        if (i < 50) {
+            let cur = st;
+            let st = BigState {
+                bsA: cur.bsB + 1, bsB: cur.bsA + 2,
+                bsC: cur.bsC + 1, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH,
+                bsTag: "y",
+            };
+            continue(st, i + 1)
+        } else st
     };
-    let fin = @st;
+    let fin = st;
     printLn(s1 + "|" + s2 + "|" + intToStr(fin.bsA) + ":" + intToStr(fin.bsB) + ":" + intToStr(fin.bsC) + ":" + fin.bsTag)
 }
 EOF
@@ -1285,17 +1288,17 @@ pub def mkFour(s: String): FourTup = F2((s, s, s, s), 1, 2)
 pub def mkFive(s: String): FiveTup = V2((s, s, s, s, s), 1, 2)
 
 pub def mkCycLoop(n: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let c = cell None;
-        let nd = CLink(c, @i);
-        c <- Some(nd);
-        c <- None;
-        acc <- @acc + 1;
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let c = cell None;
+            let nd = CLink(c, i);
+            c <- Some(nd);
+            c <- None;
+            let acc = acc + 1;
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def main(): Void = {

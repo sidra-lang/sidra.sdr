@@ -39,56 +39,60 @@ data ThreeTok {
 
 // User-defined function shadowing leaf builtin `bitAnd` that allocates & triggers GC (P1-3).
 def bitAnd(a: Int, b: Int): Int = {
-    let junk = cell (arrayNew(4096, "ba"));
-    let j = cell 0;
-    while (@j < 12) {
-        junk <- arrayNew(4096, "ba-" + intToStr(@j));
-        j <- @j + 1
+    let junk = for (junk = (arrayNew(4096, "ba")), j = 0) {
+        if (j < 12) {
+            let junk = arrayNew(4096, "ba-" + intToStr(j));
+            continue(junk, j + 1)
+        } else junk
     };
-    let _ = @junk;
+    let _ = junk;
     trim();
     if (a == b) a else (a + b) - a - b + (a % 2)
 }
 
 pub def oldConstWrite(arr: MutArray (Option String), n: Int): Int = {
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(arr, k, if ((k & 1) == 0) None else Some("const-val"));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(arr, k, if ((k & 1) == 0) None else Some("const-val"));
+            continue(k + 1)
+        }
     };
     n
 }
 
 pub def freshFillCopy(src: MutArray String, n: Int): MutArray String = {
     let dst: MutArray String = arrayNewZeroed(n);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(dst, k, arrayGet(src, k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(dst, k, arrayGet(src, k));
+            continue(k + 1)
+        }
     };
     dst
 }
 
 pub def freshFillScoped(src: MutArray String, n: Int): Int = {
     let dst: MutArray String = arrayNewZeroed(n);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(dst, k, arrayGet(src, k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(dst, k, arrayGet(src, k));
+            continue(k + 1)
+        }
     };
     arrayLen(dst)
 }
 
 pub def freshAllocRhs(n: Int): MutArray String = {
     let dst: MutArray String = arrayNewZeroed(n);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(dst, k, "dyn-" + intToStr(k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(dst, k, "dyn-" + intToStr(k));
+            continue(k + 1)
+        }
     };
     dst
 }
@@ -123,13 +127,13 @@ pub def floatedBytesPushFreshWrite(buf: Bytes, dyn: String): MutArray String = {
 }
 
 def guardForceGc(x: Int): Bool = {
-    let junk = cell (arrayNew(4096, "g"));
-    let j = cell 0;
-    while (@j < 12) {
-        junk <- arrayNew(4096, "g-" + intToStr(@j));
-        j <- @j + 1
+    let junk = for (junk = (arrayNew(4096, "g")), j = 0) {
+        if (j < 12) {
+            let junk = arrayNew(4096, "g-" + intToStr(j));
+            continue(junk, j + 1)
+        } else junk
     };
-    let _ = @junk;
+    let _ = junk;
     trim();
     x < 0
 }
@@ -147,15 +151,15 @@ pub def guardFailFreshWrite(x: Int, dyn: String): MutArray String = {
 // P1-3: Loop invokes shadowed `bitAnd` after writing `dst`; next iteration can find `dst` Old.
 pub def shadowedLeafInLoop(src: MutArray String, n: Int): MutArray String = {
     let dst: MutArray String = arrayNewZeroed(n);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let k = @i;
-        arraySet(dst, k, arrayGet(src, k));
-        acc <- @acc + bitAnd(k, 1);
-        i <- k + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let k = i;
+            arraySet(dst, k, arrayGet(src, k));
+            let acc = acc + bitAnd(k, 1);
+            continue(k + 1, acc)
+        } else acc
     };
-    if (@acc < 0) panic("impossible");
+    if (acc < 0) panic("impossible");
     dst
 }
 
@@ -195,14 +199,15 @@ pub def switchShadowDirectWrite(arr: MutArray String, tok: ThreeTok): Void = {
 
 pub def freshEscapedInLoop(holder: Cell (MutArray String), src: MutArray String, n: Int): Void = {
     let dst: MutArray String = arrayNewZeroed(n);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        if (k == 0) {
-            holder <- dst
-        };
-        arraySet(dst, k, arrayGet(src, k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            if (k == 0) {
+                holder <- dst
+            };
+            arraySet(dst, k, arrayGet(src, k));
+            continue(k + 1)
+        }
     }
 }
 
@@ -227,13 +232,13 @@ pub def parTabulateLargeWithGc(n: Int): ImmArray String =
     })
 
 def forcePromote(): Void = {
-    let junk = cell (arrayNew(8192, "j"));
-    let j = cell 0;
-    while (@j < 80) {
-        junk <- arrayNew(8192, "j-" + intToStr(@j));
-        j <- @j + 1
+    let junk = for (junk = (arrayNew(8192, "j")), j = 0) {
+        if (j < 80) {
+            let junk = arrayNew(8192, "j-" + intToStr(j));
+            continue(junk, j + 1)
+        } else junk
     };
-    let _ = @junk;
+    let _ = junk;
     ()
 }
 
@@ -242,17 +247,20 @@ def listNthOr(xs: List Int, idx: Int, fallback: Int): Int = {
     let i = cell 0;
     let out = cell fallback;
     let running = cell true;
-    while (@running) {
-        match @cur {
-            Nil -> { running <- false },
-            Cons(h, rest) ->
-                if (@i == idx) {
-                    out <- h;
-                    running <- false
-                } else {
-                    cur <- rest;
-                    i <- @i + 1
-                },
+    for () {
+        if (@running) {
+            match @cur {
+                Nil -> { running <- false },
+                Cons(h, rest) ->
+                    if (@i == idx) {
+                        out <- h;
+                        running <- false
+                    } else {
+                        cur <- rest;
+                        i <- @i + 1
+                    },
+            };
+            continue()
         }
     };
     @out
@@ -263,47 +271,50 @@ def main(): Void = {
     let ptrArr: MutArray (Option String) = arrayNew(n, None);
     let structArr: MutArray (Int, String) = arrayNew(n, (0, ""));
     let vec: Vec (Option String) = vecWithCap(n);
-    let i0 = cell 0;
-    while (@i0 < n) {
-        vecPush(vec, None);
-        i0 <- @i0 + 1
+    for (i0 = 0) {
+        if (i0 < n) {
+            vecPush(vec, None);
+            continue(i0 + 1)
+        }
     };
     forcePromote();
 
     // Multi-round old large array mutations across minor GCs (verifies per-card & straddling 16B elems)
-    let r = cell 0;
-    while (@r < 12) {
-        let tag = intToStr(@r);
-        let k = cell 0;
-        while (@k < n) {
-            let idx = @k;
-            let s = "v-" + tag + "-" + intToStr(idx);
-            arraySet(ptrArr, idx, Some(s));
-            arraySet(structArr, idx, (idx + @r, s));
-            vecSet(vec, idx, Some(s));
-            k <- idx + 1
-        };
-        let g = cell (arrayNew(4096, "g"));
-        let j = cell 0;
-        while (@j < 20) {
-            g <- arrayNew(4096, "g-" + tag + "-" + intToStr(@j));
-            j <- @j + 1
-        };
-        let _ = @g;
-        let checkIdx = (@r * 97) & (n - 1);
-        let expected = "v-" + tag + "-" + intToStr(checkIdx);
-        let ok1 = match arrayGet(ptrArr, checkIdx) {
-            Some(s) -> s == expected,
-            None -> false,
-        };
-        let (sv, ss) = arrayGet(structArr, checkIdx);
-        let ok2 = sv == checkIdx + @r && ss == expected;
-        let ok3 = match vecGetOr(vec, checkIdx, None) {
-            Some(s) -> s == expected,
-            None -> false,
-        };
-        if (!ok1 || !ok2 || !ok3) panic("old large array corruption");
-        r <- @r + 1
+    for (r = 0) {
+        if (r < 12) {
+            let tag = intToStr(r);
+            for (k = 0) {
+                if (k < n) {
+                    let idx = k;
+                    let s = "v-" + tag + "-" + intToStr(idx);
+                    arraySet(ptrArr, idx, Some(s));
+                    arraySet(structArr, idx, (idx + r, s));
+                    vecSet(vec, idx, Some(s));
+                    continue(idx + 1)
+                }
+            };
+            let g = for (g = (arrayNew(4096, "g")), j = 0) {
+                if (j < 20) {
+                    let g = arrayNew(4096, "g-" + tag + "-" + intToStr(j));
+                    continue(g, j + 1)
+                } else g
+            };
+            let _ = g;
+            let checkIdx = (r * 97) & (n - 1);
+            let expected = "v-" + tag + "-" + intToStr(checkIdx);
+            let ok1 = match arrayGet(ptrArr, checkIdx) {
+                Some(s) -> s == expected,
+                None -> false,
+            };
+            let (sv, ss) = arrayGet(structArr, checkIdx);
+            let ok2 = sv == checkIdx + r && ss == expected;
+            let ok3 = match vecGetOr(vec, checkIdx, None) {
+                Some(s) -> s == expected,
+                None -> false,
+            };
+            if (!ok1 || !ok2 || !ok3) panic("old large array corruption");
+            continue(r + 1)
+        }
     };
 
     // Exercise constant, fresh, P1-1..P1-4, P2-1 parTabulate (>4 KB + minor GC), and P2-2 TRMC helpers
@@ -341,14 +352,14 @@ def main(): Void = {
     let ptabLg = parTabulateLargeWithGc(1024);
     let allocAfter = rcAllocCount();
     if (allocAfter <= allocBefore) panic("expected RC allocations during large parTabulate");
-    let okPtabLg = cell true;
-    let pi = cell 0;
-    while (@pi < 1024) {
-        let idx = @pi;
-        if (immArrayGet(ptabLg, idx) != "lp-" + intToStr(idx)) {
-            okPtabLg <- false
-        };
-        pi <- idx + 1
+    let okPtabLg = for (okPtabLg = true, pi = 0) {
+        if (pi < 1024) {
+            let idx = pi;
+            let okPtabLg = if (immArrayGet(ptabLg, idx) != "lp-" + intToStr(idx)) {
+                 false
+            } else okPtabLg;
+            continue(okPtabLg, idx + 1)
+        } else okPtabLg
     };
 
     let base = [1, 2, 3, 4, 5];
@@ -376,7 +387,7 @@ def main(): Void = {
         && sw2Res == "sw2-13"
         && arrayGet(@holder, 63) == "seed"
         && immArrayGet(ptab, 127) == "p-127"
-        && @okPtabLg
+        && okPtabLg
         && match mapped { Cons(h, _) -> h == ((1 + 1) ^ ((1 * 3) + 7)), Nil -> false }
         && match mapped2 { Cons(h, _) -> h == ((10 + 1) ^ ((10 * 3) + 7)), Nil -> false }
         && okApp;

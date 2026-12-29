@@ -288,8 +288,7 @@ effect State s { def get(): s, def put(v: s): Void }
 
 def addClock(x: Int): Int / Clock = x + Clock.nowMs()
 def countUp(n: Int): Int / State Int = {
-    let i = cell 0;
-    while (@i < n) { State.put(State.get() + 1); i <- @i + 1 };
+    for (i = 0) { if (i < n) { State.put(State.get() + 1); continue(i + 1) } };
     State.get()
 }
 
@@ -637,7 +636,7 @@ cat > "$TMP_DIR/t04g_break_scrut.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Void = {
     let i = cell 0;
-    while (@i < 5) {
+    for _ in [0, 1, 2, 3, 4] {
         let _ = match ({ if (@i == 3) break; Ask.ask() }) {
             effect Ask.ask() -> resume(@i),
         };
@@ -651,7 +650,7 @@ cat > "$TMP_DIR/t04h_break_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Void = {
     let i = cell 0;
-    while (@i < 5) {
+    for _ in [0, 1, 2, 3, 4] {
         let _ = match Ask.ask() {
             effect Ask.ask() -> { if (@i == 3) break; resume(@i) },
         };
@@ -665,7 +664,7 @@ cat > "$TMP_DIR/t04i_continue_arm.sdr" << 'EOF'
 effect Ask { def ask(): Int }
 def main(): Void = {
     let i = cell 0;
-    while (@i < 5) {
+    for _ in [0, 1, 2, 3, 4] {
         i <- @i + 1;
         let _ = match Ask.ask() {
             effect Ask.ask() -> { if (@i == 3) continue; resume(@i) },
@@ -741,7 +740,7 @@ def main(): Void = {
     // 3. `break` in value arm (not crossing handler thunk boundary)
     let i = cell 0;
     let tot = cell 0;
-    while (@i < 10) {
+    for _ in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
         let v = match (Get.get() * 2) {
             x -> { if (@i == 3) break; x },
             effect Get.get() -> resume(@i),
@@ -753,7 +752,7 @@ def main(): Void = {
     // 4. `break` inside INNER loop within scrutinee & within effect arm
     let innerScrut = match ({
         let k = cell 0;
-        while (true) {
+        for _ in [0, 1, 2, 3] {
             if (@k == 3) break;
             k <- @k + Get.get()
         };
@@ -761,7 +760,7 @@ def main(): Void = {
     }) {
         effect Get.get() -> {
             let j = cell 0;
-            while (true) {
+            for _ in [0, 1, 2, 3] {
                 j <- @j + 1;
                 if (@j == 1) break
             };
