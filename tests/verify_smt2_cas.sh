@@ -265,10 +265,10 @@ def main(): Void = {
     let f_quoted_x_raw      = "(declare-const x Int)\\n(assert (distinct x |x|))\\n";
     let f_plain_x_raw       = "(declare-const x Int)\\n(assert (distinct x x))\\n";
 
-    let e1 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_zero_unsat, false);
-    let e2 = proofEntry(s, "z3", 5000, "QF_LIA", f_int_zero_sat, false);
-    let e3 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_x_raw, false);
-    let e4 = proofEntry(s, "z3", 5000, "QF_LIA", f_plain_x_raw, false);
+    let e1 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_zero_unsat, true, false);
+    let e2 = proofEntry(s, "z3", 5000, "QF_LIA", f_int_zero_sat, true, false);
+    let e3 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_x_raw, true, false);
+    let e4 = proofEntry(s, "z3", 5000, "QF_LIA", f_plain_x_raw, true, false);
 
     publishProof(e1);
     publishProof(e4);

@@ -1993,15 +1993,22 @@ def _submit_d1_tasks(
         (
             "verifyCasLookupMode_allow_bounded_adt",
             repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
-            "= if (cacheEnabled && !usedBoundedAdt) VcmActiveContentAddressed",
-            "= if (cacheEnabled) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && queryCacheAllowed) VcmActiveContentAddressed",
             ["--fn", "verifyCasLookupMode"],
         ),
         (
             "verifyCasLookupMode_ignore_cache_disabled",
             repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
-            "= if (cacheEnabled && !usedBoundedAdt) VcmActiveContentAddressed",
-            "= if (!usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            ["--fn", "verifyCasLookupMode"],
+        ),
+        (
+            "verifyCasLookupMode_ignore_query_cache_allowed",
+            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
+            "= if (sessionCacheEnabled && queryCacheAllowed && !usedBoundedAdt) VcmActiveContentAddressed",
+            "= if (sessionCacheEnabled && !usedBoundedAdt) VcmActiveContentAddressed",
             ["--fn", "verifyCasLookupMode"],
         ),
         (
