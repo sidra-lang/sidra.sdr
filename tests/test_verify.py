@@ -1315,7 +1315,7 @@ def _submit_d1_tasks(
         ("state_slot_closure_tail", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
         ("state_slot_nested_body_tail", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: false },", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
         ("state_slot_last_stop", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
-        ("state_slot_init_scope", "ScsStateForInit -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: false },", "ScsStateForInit -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
+        ("state_slot_barrier_tail", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
     ]:
         assert state_src.count(old) == 1, f"anchor count!=1 for {label}"
         futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new, 1)))
@@ -1333,7 +1333,7 @@ def _submit_d1_tasks(
     solver_src = (repo_root / "src/verify/solver.sdr").read_text(encoding="utf-8")
     entry_block = solver_src[solver_src.index("pub data LoopEntryEdgeAction {"):solver_src.index("pub data JoinIncoming {")]
     for label, old, new in [
-        ("loop_entry_drop_prefix_write", "lesHeaderHasWrite: st.lesHeaderHasWrite || wroteHeap,", "lesHeaderHasWrite: st.lesHeaderHasWrite,"),
+        ("loop_entry_truncate_at_loop", "else curPathLen - targetBaseLen", "else if (hasEnclosingLoop) curPathLen - loopEntryBaseLen else curPathLen - targetBaseLen"),
         ("loop_entry_outer_as_header", "else if (isHeaderTarget) LeaEnterHeader", "else if (isHeaderTarget || !isHeaderTarget) LeaEnterHeader"),
         ("loop_entry_outer_increments_header", "lesOuterEdges: st.lesOuterEdges + 1,", "lesHeaderEdges: st.lesHeaderEdges + 1, lesOuterEdges: st.lesOuterEdges + 1,"),
         ("loop_entry_skip_param_bind", "else if (paramRem == 0 && argRem == 0) JbaDone", "else if (argRem == 0) JbaDone"),
@@ -1352,9 +1352,9 @@ def _submit_d1_tasks(
         (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
         (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError", "stateChildPolicy"], 16),
         (repo_root / "src/verify/solver.sdr", [
-            "classifyEntryJumpEdge", "loopEntryInit", "loopEntryStepHeader",
+            "classifyEntryJumpEdge", "joinJumpTargetDeltaLen", "loopEntryInit", "loopEntryStepHeader",
             "loopEntryStepOuter", "loopEntryStepUnknown", "loopEntryDecidePlan", "joinBindStep",
-        ], 25),
+        ], 29),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [
@@ -16777,15 +16777,64 @@ def main(): Void = printLn(f"{nested(false, true)}")
                 "ensures",
             ),
             (
-                "unmodeled_if_cond_early_exit",
+                "cross_boundary_exit_bad",
                 """
-def opaquePred(n: Int): Bool = (n * 7 + 3) % 2 == 0
-pub verified def earlyOpaque(n: Int): Int
-    ensures r -> r == 0
-= boundary done {
-    for (i = if (opaquePred(n)) exit done 9 else 42) { 0 }
+pub verified def cross(flag: Bool): Int
+    ensures r -> r == 7
+= {
+    let c = cell 0;
+    boundary outer {
+        boundary inner {
+            for (i = if (flag) exit inner 9 else { c <- 7; 0 })
+                invariant @c == 7
+            { exit outer @c }
+        }
+    }
 }
-def main(): Void = printLn(f"{earlyOpaque(1)}")
+def main(): Void = printLn(f"{cross(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "branch3_zero_param_cross_bad",
+                """
+pub verified def select(a: Bool): Int
+    ensures r -> r == 7
+= boundary out {
+    if (a) for () invariant true { exit out 7 } else exit out 9
+}
+def main(): Void = printLn(f"{select(false)}")
+""",
+                "ensures",
+            ),
+            (
+                "branch2_mixed_entry_body_exit_bad",
+                """
+pub verified def check(a: Bool, b: Bool): Int
+    ensures r -> r != 9
+= boundary done {
+    if (a) for (i = if (b) exit done 1 else 2)
+        invariant i == 2
+        { exit done 7 }
+    else 9
+}
+def main(): Void = printLn(f"{check(false, false)}")
+""",
+                "ensures",
+            ),
+            (
+                "path_nested_no_write_bad",
+                """
+pub verified def guard(a: Bool): Int
+    ensures r -> r != 9
+= boundary outer {
+    boundary inner {
+        for (i = if (a) exit inner 9 else 0)
+            invariant i == 0
+        { exit outer 7 }
+    }
+}
+def main(): Void = printLn(f"{guard(true)}")
 """,
                 "ensures",
             ),
@@ -16806,7 +16855,54 @@ def main(): Void = printLn(f"{earlyOpaque(1)}")
             rr = run([str(exe)])
             assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
 
-        # 2. Positive cases must verify statically AND pass at runtime under --contracts=check.
+        # 2. Unmodeled branch condition (transcendental `sin`): must NOT fabricate a concrete
+        #    counterexample on `onlyzero` (report `unknown` / `unmodeled_branch_cond`), while still
+        #    proving `sinok` whose postcondition holds on both branches.
+        onlyzero_p = tmp / "onlyzero_sin.sdr"
+        onlyzero_p.write_text(
+            "use std.math.sin\n"
+            "pub verified def opaque(n: Int): Int\n"
+            "    requires n == 0\n"
+            "    ensures r -> r == 3\n"
+            "= {\n"
+            "    let c = cell 0;\n"
+            "    let _ = boundary done {\n"
+            "        for (i = if (sin(intToFloat(n)) > 0.0) { c <- 9; exit done 1 } else { c <- 3; 42 })\n"
+            "            invariant @c == 3 && i == 42\n"
+            "        { i }\n"
+            "    };\n"
+            "    @c\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rv_oz = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(onlyzero_p)])
+        assert rv_oz.returncode != 0, f"onlyzero_sin unexpectedly proved:\n{rv_oz.stdout}\n{rv_oz.stderr}"
+        dv_oz = json.loads(rv_oz.stdout)
+        assert dv_oz["failed"] == 0 and dv_oz["unknown"] >= 1, dv_oz
+        assert any(o.get("reason") == "unmodeled_branch_cond" for o in dv_oz.get("obligations", [])), dv_oz
+
+        sinok_p = tmp / "sinok.sdr"
+        sinok_p.write_text(
+            "use std.math.sin\n"
+            "pub verified def opaque(n: Int): Int\n"
+            "    ensures r -> r == 3 || r == 9\n"
+            "= {\n"
+            "    let c = cell 0;\n"
+            "    let _ = boundary done {\n"
+            "        for (i = if (sin(intToFloat(n)) > 0.0) { c <- 9; exit done 1 } else { c <- 3; 42 })\n"
+            "            invariant @c == 3 && i == 42\n"
+            "        { i }\n"
+            "    };\n"
+            "    @c\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rv_sok = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(sinok_p)])
+        assert rv_sok.returncode == 0, f"sinok failed verify:\n{rv_sok.stdout}\n{rv_sok.stderr}"
+        dv_sok = json.loads(rv_sok.stdout)
+        assert dv_sok["ok"] is True and dv_sok["failed"] == 0 and dv_sok["unknown"] == 0, dv_sok
+
+        # 3. Positive cases must verify statically AND pass at runtime under --contracts=check.
         pos_src = (repo_root / "tests/cases/verify/state_for_entry_ok.sdr").read_text(encoding="utf-8")
         pos_run = tmp / "state_for_entry_pos_run.sdr"
         pos_run.write_text(
@@ -16821,6 +16917,10 @@ def main(): Void = printLn(f"{earlyOpaque(1)}")
             + "    if (neverEntersOk(true) != 1 || neverEntersOk(false) != 2) panic(\"neverEnters\");\n"
             + "    if (branchWriteIsolatedOk(true) != 9 || branchWriteIsolatedOk(false) != 2) panic(\"branchWrite\");\n"
             + "    if (twoEnterWritesOk(true, false) != 99 || twoEnterWritesOk(false, true) != 1 || twoEnterWritesOk(false, false) != 2) panic(\"twoEnter\");\n"
+            + "    if (crossOk(true) != 9 || crossOk(false) != 7) panic(\"crossOk\");\n"
+            + "    if (branch3Ok(true) != 7 || branch3Ok(false) != 9) panic(\"branch3Ok\");\n"
+            + "    if (branch2Ok(true, true) != 1 || branch2Ok(true, false) != 7 || branch2Ok(false, false) != 9) panic(\"branch2Ok\");\n"
+            + "    if (crossNormalAndExitOk(true, 0) != 9 || crossNormalAndExitOk(false, 0) != 3 || crossNormalAndExitOk(false, 3) != 7) panic(\"crossNormal\");\n"
             + "    printLn(\"STATE_FOR_ENTRY_OK\")\n"
             + "}\n",
             encoding="utf-8",
@@ -16828,7 +16928,7 @@ def main(): Void = printLn(f"{earlyOpaque(1)}")
         rv_pos = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_run)])
         assert rv_pos.returncode == 0, f"positive state_for_entry suite failed verify:\n{rv_pos.stdout}\n{rv_pos.stderr}"
         dv_pos = json.loads(rv_pos.stdout)
-        assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 21, dv_pos
+        assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 30, dv_pos
 
         exe_pos = tmp / "state_for_entry_pos_checked"
         rb_pos = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
@@ -16836,25 +16936,44 @@ def main(): Void = printLn(f"{earlyOpaque(1)}")
         rr_pos = run([str(exe_pos)])
         assert rr_pos.returncode == 0 and rr_pos.stdout.strip() == "STATE_FOR_ENTRY_OK", (rr_pos.returncode, rr_pos.stdout, rr_pos.stderr)
 
-        # 3. Protocol mutation probes on verify/loop_entry_protocol.sdr.
-        proto_base = (repo_root / "verify/loop_entry_protocol.sdr").read_text(encoding="utf-8")
-        for mname, old_s, new_s in [
-            ("outer_exit_enters_header", "loopEntryStepOuter(s, 1, 1, true, true)", "loopEntryStepHeader(s, s.lesParamCount, true, true)"),
-            ("arity_mismatch_enters_clean", "loopEntryStepHeader(s, 0, true, true)", "loopEntryStepHeader(s, s.lesParamCount, true, false)"),
-        ]:
-            # Mutate the protocol invariant expectation / step to ensure protocol catches outer-as-header.
-            if mname == "outer_exit_enters_header":
-                msrc = proto_base.replace(
-                    "&& (s.lesHeaderHasWrite ==> s.lesHeaderEdges > 0)",
-                    "&& (s.lesHeaderHasWrite ==> s.lesHeaderEdges > 0) && s.lesHeaderEdges == 0",
-                    1,
-                )
-            else:
-                msrc = proto_base.replace(
-                    "&& (s.lesFailClosed ==> loopEntryDecidePlan(s, true) == LepUnknown)",
-                    "&& (!s.lesFailClosed)",
-                    1,
-                )
+        # 4. Real transition mutation probes on verify/loop_entry_protocol.sdr (preserving
+        #    protocolInvariant verbatim, mutating only the action transitions).
+        proto_path = repo_root / "verify/loop_entry_protocol.sdr"
+        proto_base = proto_path.read_text(encoding="utf-8")
+        rp_pos = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction",
+            "--json", "--solver", z3_bin, str(proto_path),
+        ])
+        assert rp_pos.returncode == 0, f"loop_entry_protocol positive failed:\n{rp_pos.stdout}\n{rp_pos.stderr}"
+        dp_pos = json.loads(rp_pos.stdout)
+        assert dp_pos["ok"] is True and dp_pos["vacuity_checked"] is True and dp_pos["vacuous_actions"] == [], dp_pos
+
+        proto_mutants = [
+            (
+                "outer_exit_enters_header",
+                "loopEntryStepOuter(s.lpInner, 1, 1, true)",
+                "loopEntryStepHeader(s.lpInner, s.lpInner.lesParamCount, true)",
+                "outerExit",
+            ),
+            (
+                "arity_mismatch_enters_clean",
+                "loopEntryStepHeader(s.lpInner, 0, true)",
+                "loopEntryStepHeader(s.lpInner, s.lpInner.lesParamCount, true)",
+                "arityMismatch",
+            ),
+            (
+                "cross_boundary_truncates_at_loop",
+                "joinJumpTargetDeltaLen(0, 3, true, 1)",
+                "joinJumpTargetDeltaLen(1, 3, true, 1)",
+                "crossBoundaryDelta",
+            ),
+        ]
+        for mname, old_s, new_s, expected_action in proto_mutants:
+            assert proto_base.count(old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
+            msrc = proto_base.replace(old_s, new_s, 1)
+            assert msrc != proto_base, f"protocol mutant {mname} was a no-op"
             mp = tmp / f"le_proto_{mname}.sdr"
             mp.write_text(msrc, encoding="utf-8")
             rm = run([
@@ -16864,8 +16983,13 @@ def main(): Void = printLn(f"{earlyOpaque(1)}")
                 "--json", "--solver", z3_bin, str(mp),
             ])
             assert rm.returncode == 1, f"loop_entry_protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+            assert expected_action in dm["obligations"][0].get("message", "") or expected_action in str(dm), (mname, expected_action, dm)
 
-    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + 9 pos cases (static + --contracts=check parity) + protocol mutants verified")
+    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + 13 pos cases (static + --contracts=check parity) + unmodeled_cond + {len(proto_mutants)} real protocol transition mutants verified")
 
 
 if __name__ == "__main__":
