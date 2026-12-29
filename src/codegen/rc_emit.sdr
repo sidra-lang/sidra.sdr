@@ -66,9 +66,10 @@ use codegen.rc_layout.{
     RcDescEntryReuseDecision, RderReuseExisting, RderAllocateNew, rcDescEntryCanReuse,
     RcCallInlinePolicy, RcCallInline, RcCallOutline,
     ReuseFieldStoreSite, RfsMissOnly, RfsMergedTail,
-    rcDefaultLoopInlineBudget, rcDefaultPtrRecInlineBudget, rcDefaultPtrLoopInlineBudget,
+    rcDefaultLoopInlineBudget,
     rcStructFieldByteOffset, rcStructNextCursor,
-    rcBatchChunkSize, rcReuseFieldStoreSite, rcLoopSiteStep, rcPtrSiteInlineStep,
+    rcBatchChunkSize, rcReuseFieldStoreSite, rcLoopSiteStep, rcPtrDefaultSiteInlineStep,
+    RcDropPtrDispatch, RdpSkip, RdpInlineNoTls, RdpInlineTls, RdpOutlineNoTls, RdpOutlineTls, rcDropPtrDefaultDispatchStep,
     rcDropDescChildPolicy, rcDescCanUseFlatSharedName, rcFlatWalkStepBudget
 }
 use codegen.purity_kernel.{FskImmutableAdt, FskTrmcHole}
@@ -426,25 +427,76 @@ def ensureRcPtrHelper(mctx: ModEmitCtx, isDrop: Bool, mode: RcMode, nullable: Bo
     }
 }
 
-def ensureRcDropPtrTlsHelper(mctx: ModEmitCtx, mode: RcMode, mayCycle: Bool): ParSymRef = {
+def ensureRcDropPtrTlsHelper(mctx: ModEmitCtx, mode: RcMode, mayCycle: Bool, allowInline: Bool): ParSymRef = {
     let isMt = mode == RcBiasedMt;
     let allowQuiescent = if (isMt) rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks) else true;
     let policyId = rcHelperPolicyId(true, isMt, mayCycle, allowQuiescent);
-    let baseKey = "rc_ptr:" + intToStr(policyId) + ":tls_inl";
-    let baseName = rcPtrHelperNameForPolicy(policyId) + "_tls_inl";
+    let suf = if (allowInline) ":tls_inl" else ":tls";
+    let nmSuf = if (allowInline) "_tls_inl" else "_tls";
+    let baseKey = "rc_ptr:" + intToStr(policyId) + suf;
+    let baseName = rcPtrHelperNameForPolicy(policyId) + nmSuf;
     match mapGet(mctx.mcInlineHelpers, baseKey) {
         Some(sym) -> sym,
-        None -> defineSharedNormalHelper(mctx, baseKey, baseName, "void", "ptr %p, ptr %t", h -> {
-            let pi = emitAssign(h, "ptrtoint ptr %p to i64");
-            let ok = emitAssign3(h, "icmp ugt i64 ", pi, ", 15");
-            let goBlk = appendBlock(h, "rc.nn");
-            let nullBlk = appendBlock(h, "rc.null");
-            emitCondBrProf(h, ok, goBlk, nullBlk, profHotTrue(mctx));
-            setInsertBlock(h, nullBlk);
-            emitTermLine(h, "ret void");
-            setInsertBlock(h, goBlk);
-            emitRcDropNonNullBody(mctx, h, "%p", isMt, mayCycle, Some("%t"))
-        }),
+        None -> {
+            let emitBody = (h: FnEmitCtx) -> {
+                let pi = emitAssign(h, "ptrtoint ptr %p to i64");
+                let ok = emitAssign3(h, "icmp ugt i64 ", pi, ", 15");
+                let goBlk = appendBlock(h, "rc.nn");
+                let nullBlk = appendBlock(h, "rc.null");
+                emitCondBrProf(h, ok, goBlk, nullBlk, profHotTrue(mctx));
+                setInsertBlock(h, nullBlk);
+                emitTermLine(h, "ret void");
+                setInsertBlock(h, goBlk);
+                emitRcDropNonNullBody(mctx, h, "%p", isMt, mayCycle, Some("%t"))
+            };
+            if (allowInline) defineSharedNormalHelper(mctx, baseKey, baseName, "void", "ptr %p, ptr %t", emitBody)
+            else defineSharedNoInlineHelper(mctx, baseKey, baseName, "void", "ptr %p, ptr %t", emitBody)
+        },
+    }
+}
+
+def ensureRcPtrBatchTlsHelper(mctx: ModEmitCtx, mode: RcMode, mayCycle: Bool, arity: Int): ParSymRef = {
+    let isMt = mode == RcBiasedMt;
+    let allowQuiescent = if (isMt) rcAllowQuiescentMtBypass(mctx.mcHasExports, mctx.mcHasCallbacks) else true;
+    let policyId = rcHelperPolicyId(true, isMt, mayCycle, allowQuiescent);
+    let aStr = intToStr(arity);
+    let key = "rc_ptr_bt:" + intToStr(policyId) + ":" + aStr;
+    let baseName = rcPtrHelperNameForPolicy(policyId) + "_t" + aStr;
+    match mapGet(mctx.mcInlineHelpers, key) {
+        Some(sym) -> sym,
+        None -> {
+            let singleSym = ensureRcDropPtrTlsHelper(mctx, mode, mayCycle, true);
+            let params =
+                if (arity == 2) "ptr %p0, ptr %p1, ptr %t"
+                else if (arity == 3) "ptr %p0, ptr %p1, ptr %p2, ptr %t"
+                else "ptr %p0, ptr %p1, ptr %p2, ptr %p3, ptr %t";
+            let emitSingleCall = (h: FnEmitCtx, isTail: Bool, arg: String) ->
+                match emitBeginLine(h) {
+                    Some(_eb) -> {
+                        bytesPushStr(_eb, if (isTail) "tail call void " else "call void ");
+                        emitPushSymRef(h, _eb, singleSym);
+                        bytesPushStr(_eb, "(ptr ");
+                        bytesPushStr(_eb, arg);
+                        bytesPushStr(_eb, ", ptr %t)");
+                        emitEndLine(h, false)
+                    },
+                    None -> (),
+                };
+            defineSharedNoInlineHelper(mctx, key, baseName, "void", params, h -> {
+                emitSingleCall(h, false, "%p0");
+                if (arity == 2) {
+                    emitSingleCall(h, true, "%p1")
+                } else if (arity == 3) {
+                    emitSingleCall(h, false, "%p1");
+                    emitSingleCall(h, true, "%p2")
+                } else {
+                    emitSingleCall(h, false, "%p1");
+                    emitSingleCall(h, false, "%p2");
+                    emitSingleCall(h, true, "%p3")
+                };
+                emitTermLine(h, "ret void")
+            })
+        },
     }
 }
 
@@ -525,46 +577,102 @@ pub def emitRcPtrBatch(
     mode: RcMode,
     mayCycle: Bool,
     ptrVals: List String
-): Void =
-    if (!isFreestandingMode() && mode != RcNone) {
-        let filteredRev: Cell (List String) = cell Nil;
-        forEach(ptrVals, pv ->
-            if (pv != "null" && pv != "0" && pv != "inttoptr (i64 1 to ptr)") {
-                filteredRev <- Cons(pv, @filteredRev)
-            }
-        );
-        let cur = cell (listRev(@filteredRev));
-        let rem = cell (listLen(@cur));
-        for () {
-            if (@rem > 0) {
-                let chunk = rcBatchChunkSize(@rem);
-                if (chunk == 1) {
-                    match @cur {
+): Void = {
+    let filteredRev: Cell (List String) = cell Nil;
+    forEach(ptrVals, pv ->
+        if (pv != "null" && pv != "0" && pv != "inttoptr (i64 1 to ptr)") {
+            filteredRev <- Cons(pv, @filteredRev)
+        }
+    );
+    let cur = cell (listRev(@filteredRev));
+    let rem = cell (listLen(@cur));
+    for () {
+        if (@rem > 0) {
+            let chunk = rcBatchChunkSize(@rem);
+            if (isDrop) {
+                let tlsOpt = @fctx.fcRcTlsReg;
+                let hasTls = match tlsOpt { Some(_) -> true, None -> false };
+                let (disp, nextUsed) = rcDropPtrDefaultDispatchStep(
+                    isFreestandingMode(),
+                    mode == RcNone,
+                    hasTls,
+                    @fctx.fcLoopDepth,
+                    @fctx.fcIsSelfRec,
+                    mayCycle,
+                    @fctx.fcPtrRcInlines
+                );
+                match disp {
+                    RdpSkip -> { rem <- 0 },
+                    RdpInlineTls -> match @cur {
                         Cons(p0, rest) -> {
-                            if (isDrop) emitRcDropPtrWithCycle(mctx, fctx, p0, mode, true, mayCycle)
-                            else emitRcDupPtrWithCycle(mctx, fctx, p0, mode, true, mayCycle);
+                            emitRcDropPtrWithPlan(mctx, fctx, p0, mode, true, mayCycle, tlsOpt, disp, nextUsed);
                             cur <- rest;
                             rem <- @rem - 1
                         },
                         Nil -> { rem <- 0 },
-                    }
-                } else {
-                    let (pol, _) = rcPtrSiteInlineStep(
-                        @fctx.fcLoopDepth, @fctx.fcIsSelfRec, mayCycle, @fctx.fcPtrRcInlines,
-                        rcDefaultPtrLoopInlineBudget(), rcDefaultPtrRecInlineBudget()
-                    );
-                    match pol {
-                        RcCallInline -> match @cur {
-                            Cons(p0, rest) -> {
-                                if (isDrop) emitRcDropPtrWithCycle(mctx, fctx, p0, mode, true, mayCycle)
-                                else emitRcDupPtrWithCycle(mctx, fctx, p0, mode, true, mayCycle);
-                                cur <- rest;
-                                rem <- @rem - 1
-                            },
-                            Nil -> { rem <- 0 },
+                    },
+                    RdpInlineNoTls -> match @cur {
+                        Cons(p0, rest) -> {
+                            emitRcDropPtrWithPlan(mctx, fctx, p0, mode, true, mayCycle, tlsOpt, disp, nextUsed);
+                            cur <- rest;
+                            rem <- @rem - 1
                         },
-                        RcCallOutline -> {
-                            let bSym = ensureRcPtrBatchHelper(mctx, isDrop, mode, mayCycle, chunk);
+                        Nil -> { rem <- 0 },
+                    },
+                    RdpOutlineTls ->
+                        if (chunk == 1) {
+                            match @cur {
+                                Cons(p0, rest) -> {
+                                    emitRcDropPtrWithPlan(mctx, fctx, p0, mode, true, mayCycle, tlsOpt, disp, nextUsed);
+                                    cur <- rest;
+                                    rem <- @rem - 1
+                                },
+                                Nil -> { rem <- 0 },
+                            }
+                        } else {
+                            let tlsReg = tlsOpt ?? "";
+                            let bSym = ensureRcPtrBatchTlsHelper(mctx, mode, mayCycle, chunk);
+                            if (chunk == 2) {
+                                match @cur {
+                                    Cons(p0, Cons(p1, rest)) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 2
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            } else if (chunk == 3) {
+                                match @cur {
+                                    Cons(p0, Cons(p1, Cons(p2, rest))) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p2); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 3
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            } else {
+                                match @cur {
+                                    Cons(p0, Cons(p1, Cons(p2, Cons(p3, rest)))) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p2); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p3); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 4
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            }
+                        },
+                    RdpOutlineNoTls ->
+                        if (chunk == 1) {
+                            match @cur {
+                                Cons(p0, rest) -> {
+                                    emitRcDropPtrWithPlan(mctx, fctx, p0, mode, true, mayCycle, tlsOpt, disp, nextUsed);
+                                    cur <- rest;
+                                    rem <- @rem - 1
+                                },
+                                Nil -> { rem <- 0 },
+                            }
+                        } else {
+                            let bSym = ensureRcPtrBatchHelper(mctx, true, mode, mayCycle, chunk);
                             if (chunk == 2) {
                                 match @cur {
                                     Cons(p0, Cons(p1, rest)) -> {
@@ -594,18 +702,112 @@ pub def emitRcPtrBatch(
                                 }
                             }
                         },
-                    }
-                };
-                continue()
-            }
+                }
+            } else if (isFreestandingMode() || mode == RcNone) {
+                rem <- 0
+            } else {
+                let (pol, nextUsed) = rcPtrDefaultSiteInlineStep(
+                    @fctx.fcLoopDepth, @fctx.fcIsSelfRec, mayCycle, @fctx.fcPtrRcInlines
+                );
+                match pol {
+                    RcCallInline -> match @cur {
+                        Cons(p0, rest) -> {
+                            fctx.fcPtrRcInlines <- nextUsed;
+                            let sym = ensureRcPtrHelper(mctx, false, mode, true, mayCycle, true);
+                            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                            cur <- rest;
+                            rem <- @rem - 1
+                        },
+                        Nil -> { rem <- 0 },
+                    },
+                    RcCallOutline ->
+                        if (chunk == 1) {
+                            match @cur {
+                                Cons(p0, rest) -> {
+                                    let sym = ensureRcPtrHelper(mctx, false, mode, true, mayCycle, false);
+                                    match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                    cur <- rest;
+                                    rem <- @rem - 1
+                                },
+                                Nil -> { rem <- 0 },
+                            }
+                        } else {
+                            let bSym = ensureRcPtrBatchHelper(mctx, false, mode, mayCycle, chunk);
+                            if (chunk == 2) {
+                                match @cur {
+                                    Cons(p0, Cons(p1, rest)) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 2
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            } else if (chunk == 3) {
+                                match @cur {
+                                    Cons(p0, Cons(p1, Cons(p2, rest))) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p2); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 3
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            } else {
+                                match @cur {
+                                    Cons(p0, Cons(p1, Cons(p2, Cons(p3, rest)))) -> {
+                                        match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, bSym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, p0); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p1); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p2); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, p3); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () };
+                                        cur <- rest;
+                                        rem <- @rem - 4
+                                    },
+                                    _ -> { rem <- 0 },
+                                }
+                            }
+                        },
+                }
+            };
+            continue()
         }
     }
+}
+
+def emitRcDropPtrWithPlan(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    ptrVal: String,
+    mode: RcMode,
+    nullable: Bool,
+    mayCycle: Bool,
+    tlsOpt: Option String,
+    disp: RcDropPtrDispatch,
+    nextUsed: Int
+): Void = {
+    fctx.fcPtrRcInlines <- nextUsed;
+    match disp {
+        RdpSkip -> (),
+        RdpInlineTls -> {
+            let sym = ensureRcDropPtrTlsHelper(mctx, mode, mayCycle, true);
+            let tlsReg = tlsOpt ?? "";
+            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
+        },
+        RdpOutlineTls -> {
+            let sym = ensureRcDropPtrTlsHelper(mctx, mode, mayCycle, false);
+            let tlsReg = tlsOpt ?? "";
+            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
+        },
+        RdpInlineNoTls -> {
+            let sym = ensureRcPtrHelper(mctx, true, mode, nullable, mayCycle, true);
+            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
+        },
+        RdpOutlineNoTls -> {
+            let sym = ensureRcPtrHelper(mctx, true, mode, nullable, mayCycle, false);
+            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
+        },
+    }
+}
 
 pub def emitRcDupPtrWithCycle(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, mode: RcMode, nullable: Bool, mayCycle: Bool): Void =
     if (!isFreestandingMode() && mode != RcNone && ptrVal != "null" && ptrVal != "0" && ptrVal != "inttoptr (i64 1 to ptr)") {
-        let (pol, nextUsed) = rcPtrSiteInlineStep(
-            @fctx.fcLoopDepth, @fctx.fcIsSelfRec, mayCycle, @fctx.fcPtrRcInlines,
-            rcDefaultPtrLoopInlineBudget(), rcDefaultPtrRecInlineBudget()
+        let (pol, nextUsed) = rcPtrDefaultSiteInlineStep(
+            @fctx.fcLoopDepth, @fctx.fcIsSelfRec, mayCycle, @fctx.fcPtrRcInlines
         );
         fctx.fcPtrRcInlines <- nextUsed;
         let allowInline = match pol { RcCallInline -> true, RcCallOutline -> false };
@@ -614,26 +816,19 @@ pub def emitRcDupPtrWithCycle(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String,
     }
 
 pub def emitRcDropPtrWithCycle(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, mode: RcMode, nullable: Bool, mayCycle: Bool): Void =
-    if (!isFreestandingMode() && mode != RcNone && ptrVal != "null" && ptrVal != "0" && ptrVal != "inttoptr (i64 1 to ptr)") {
-        let (pol, nextUsed) = rcPtrSiteInlineStep(
-            @fctx.fcLoopDepth, @fctx.fcIsSelfRec, mayCycle, @fctx.fcPtrRcInlines,
-            rcDefaultPtrLoopInlineBudget(), rcDefaultPtrRecInlineBudget()
+    if (ptrVal != "null" && ptrVal != "0" && ptrVal != "inttoptr (i64 1 to ptr)") {
+        let tlsOpt = @fctx.fcRcTlsReg;
+        let hasTls = match tlsOpt { Some(_) -> true, None -> false };
+        let (disp, nextUsed) = rcDropPtrDefaultDispatchStep(
+            isFreestandingMode(),
+            mode == RcNone,
+            hasTls,
+            @fctx.fcLoopDepth,
+            @fctx.fcIsSelfRec,
+            mayCycle,
+            @fctx.fcPtrRcInlines
         );
-        fctx.fcPtrRcInlines <- nextUsed;
-        let allowInline = match pol { RcCallInline -> true, RcCallOutline -> false };
-        if (allowInline && @fctx.fcLoopDepth > 0) match @fctx.fcRcTlsReg {
-            Some(tlsReg) -> {
-                let sym = ensureRcDropPtrTlsHelper(mctx, mode, mayCycle);
-                match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ", ptr "); bytesPushStr(_eb, tlsReg); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
-            },
-            None -> {
-                let sym = ensureRcPtrHelper(mctx, true, mode, nullable, mayCycle, true);
-                match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
-            },
-        } else {
-            let sym = ensureRcPtrHelper(mctx, true, mode, nullable, mayCycle, allowInline);
-            match emitBeginLine(fctx) { Some(_eb) -> { bytesPushStr(_eb, "call void "); emitPushSymRef(fctx, _eb, sym); bytesPushStr(_eb, "(ptr "); bytesPushStr(_eb, ptrVal); bytesPushStr(_eb, ")"); emitEndLine(fctx, false) }, None -> () }
-        }
+        emitRcDropPtrWithPlan(mctx, fctx, ptrVal, mode, nullable, mayCycle, tlsOpt, disp, nextUsed)
     }
 
 pub def emitRcDupPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, ptrVal: String, mode: RcMode, nullable: Bool): Void =
@@ -1561,7 +1756,7 @@ def registerRcDescIdxFromBodies(
                     let sym = llvmSym(rawName);
                     mapInsert(mctx.mcRcVisitBodyMap, visitBody, sym);
                     let linkage = if (useLinkOnce) "define linkonce_odr hidden void " else "define internal void ";
-                    bytesPushStr(mctx.mcSynthFns, linkage + sym + "(ptr %p, ptr %cb, ptr %ctx) cold nounwind noinline" + simdAttr);
+                    bytesPushStr(mctx.mcSynthFns, linkage + sym + "(ptr %p, ptr %cb, ptr %ctx) cold minsize nounwind noinline" + simdAttr);
                     bytesPushStr(mctx.mcSynthFns, visitBody);
                     sym
                 },
@@ -3397,7 +3592,7 @@ pub def emitRcDescTableAndCtors(
                 i <- @i + 1
             });
             bytesPushStr(out, "\n], align 8\n\n");
-            bytesPushStr(out, "define internal void @__sdr_rc_init_descs() nounwind" + formatX64SimdAttr(mctx) + " {\nentry:\n");
+            bytesPushStr(out, "define internal void @__sdr_rc_init_descs() cold minsize nounwind" + formatX64SimdAttr(mctx) + " {\nentry:\n");
             bytesPushStr(out, "  call void @rc_set_static_desc_table(ptr @__sdr_rc_desc_table, i64 " + intToStr(nDescs) + ")\n");
             bytesPushStr(out, "  ret void\n}\n\n")
         } else {
@@ -3408,7 +3603,7 @@ pub def emitRcDescTableAndCtors(
                 bytesPushStr(out, "@.rc.id." + sIdx + " = private global i32 0, align 4\n")
             });
             bytesPushByte(out, 10);
-            bytesPushStr(out, "define internal void @__sdr_rc_init_descs() nounwind" + formatX64SimdAttr(mctx) + " {\nentry:\n");
+            bytesPushStr(out, "define internal void @__sdr_rc_init_descs() cold minsize nounwind" + formatX64SimdAttr(mctx) + " {\nentry:\n");
             forEach(descs, (e: RcDescEntry) -> {
                 let sIdx = intToStr(e.rdeIndex);
                 bytesPushStr(out, "  %id" + sIdx + " = call i32 @rc_register_desc(ptr @.rc.desc." + sIdx + ")\n");

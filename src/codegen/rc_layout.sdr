@@ -148,20 +148,30 @@ pub verified def rcPageOffSlotSize(): Int
 /// Default per-function inline RC alloc call-site budget inside loops.
 /// Tight hot loops stay fully inlined; large multi-branch functions outline
 /// remaining sites to bound CFG size, binary `__text`, and LLVM `-O2` compile time.
-pub def rcDefaultLoopInlineBudget(): Int = 6
+pub def rcDefaultLoopInlineBudget(): Int = 4
 
 /// Default per-function inline budget for compact acyclic `rc_dup` / `rc_drop`
 /// `rc > 0` fast-path sites in self-recursive functions (`loopDepth == 0 && isSelfRec`,
 /// e.g. recursive AST/Type/tree traversals) and inside explicit loops (`loopDepth > 0`).
 /// Non-loop, non-recursive functions stay outlined to keep binary `__text` compact and
 /// LLVM `-O2` compile time fast.
-pub def rcDefaultPtrRecInlineBudget(): Int = 8
-pub def rcDefaultPtrLoopInlineBudget(): Int = 12
+pub def rcDefaultPtrRecInlineBudget(): Int = 4
+pub def rcDefaultPtrLoopInlineBudget(): Int = 6
 
 /// Typed inline/outline decision for RC call sites and descriptor child drops.
 pub data RcCallInlinePolicy {
     RcCallInline,
     RcCallOutline,
+} : Eq
+
+/// Unified 5-way dispatch plan for pointer drop emission combining freestanding/mode gating,
+/// inline budget accounting (`rcPtrSiteInlineStep`), and caller `%__rc_tls` reuse.
+pub data RcDropPtrDispatch {
+    RdpSkip,
+    RdpInlineNoTls,
+    RdpInlineTls,
+    RdpOutlineNoTls,
+    RdpOutlineTls,
 } : Eq
 
 /// Typed field-store placement for `TmRcReuse` ADT construction.
@@ -264,6 +274,119 @@ pub verified def rcPtrSiteInlineStep(
     if (!mayCycle && usedInFn < lim) (RcCallInline, usedInFn + 1)
     else (RcCallOutline, usedInFn)
 }
+
+/// Unified 5-way pointer drop dispatch step delegating budget enforcement directly to
+/// `rcPtrSiteInlineStep` (single budget authority) and proving bidirectional inline/outline
+/// boundaries (`isInl <==> shouldInl`) plus caller-TLS gating.
+pub verified def rcDropPtrDispatchStep(
+    isFreestanding: Bool,
+    modeIsNone: Bool,
+    hasCallerTls: Bool,
+    loopDepth: Int,
+    isSelfRec: Bool,
+    mayCycle: Bool,
+    usedInFn: Int,
+    loopBudget: Int,
+    recBudget: Int
+): (RcDropPtrDispatch, Int)
+    requires loopDepth >= 0 && usedInFn >= 0 && recBudget >= 0 && loopBudget >= recBudget
+    requires usedInFn <= 1000000 && loopBudget <= 1000000
+    ensures res -> {
+        let (disp, nextUsed) = res;
+        let inactive = isFreestanding || modeIsNone;
+        let useTls = disp == RdpInlineTls || disp == RdpOutlineTls;
+        let isInl = disp == RdpInlineNoTls || disp == RdpInlineTls;
+        let shouldInl = !inactive && !mayCycle && (
+            (loopDepth > 0 && usedInFn < loopBudget)
+            || (loopDepth == 0 && isSelfRec && usedInFn < recBudget)
+        );
+        (inactive <==> disp == RdpSkip)
+        && (useTls ==> (hasCallerTls && !inactive))
+        && (!inactive ==> (useTls <==> hasCallerTls))
+        && (isInl <==> shouldInl)
+        && (isInl ==> nextUsed == usedInFn + 1)
+        && (!isInl ==> nextUsed == usedInFn)
+        && ((usedInFn <= loopBudget) ==> (nextUsed <= loopBudget))
+    }
+= if (isFreestanding || modeIsNone) (RdpSkip, usedInFn)
+  else {
+      let (pol, nextUsed) = rcPtrSiteInlineStep(
+          loopDepth, isSelfRec, mayCycle, usedInFn, loopBudget, recBudget
+      );
+      match pol {
+          RcCallInline -> (if (hasCallerTls) RdpInlineTls else RdpInlineNoTls, nextUsed),
+          RcCallOutline -> (if (hasCallerTls) RdpOutlineTls else RdpOutlineNoTls, nextUsed),
+      }
+  }
+
+/// Production default pointer-dup/drop inline step fixing the two-tier inline caps
+/// directly to `rcDefaultPtrLoopInlineBudget() == 6` and `rcDefaultPtrRecInlineBudget() == 4`.
+pub verified def rcPtrDefaultSiteInlineStep(
+    loopDepth: Int,
+    isSelfRec: Bool,
+    mayCycle: Bool,
+    usedInFn: Int
+): (RcCallInlinePolicy, Int)
+    requires loopDepth >= 0 && usedInFn >= 0 && usedInFn <= 1000000
+    ensures res -> match res {
+        (pol, nextUsed) ->
+            ((mayCycle || (loopDepth == 0 && !isSelfRec)) ==> (pol == RcCallOutline && nextUsed == usedInFn))
+            && ((loopDepth == 0 && isSelfRec && usedInFn >= 4) ==> (pol == RcCallOutline && nextUsed == usedInFn))
+            && ((loopDepth == 0 && isSelfRec && !mayCycle && usedInFn < 4) ==> (pol == RcCallInline && nextUsed == usedInFn + 1))
+            && ((loopDepth > 0 && usedInFn >= 6) ==> (pol == RcCallOutline && nextUsed == usedInFn))
+            && ((loopDepth > 0 && !mayCycle && usedInFn < 6) ==> (pol == RcCallInline && nextUsed == usedInFn + 1))
+            && ((usedInFn <= 6) ==> (nextUsed <= 6))
+            && nextUsed >= usedInFn
+    }
+= rcPtrSiteInlineStep(
+    loopDepth, isSelfRec, mayCycle, usedInFn,
+    rcDefaultPtrLoopInlineBudget(), rcDefaultPtrRecInlineBudget()
+)
+
+/// Production default 5-way pointer-drop dispatch entry fixing the two-tier inline caps
+/// directly to `rcDefaultPtrLoopInlineBudget() == 6` and `rcDefaultPtrRecInlineBudget() == 4`,
+/// so codegen callers never supply ad-hoc threshold constants and changing either default
+/// budget above 6/4 is rejected by Z3 at `usedInFn == 6` / `usedInFn == 4`.
+pub verified def rcDropPtrDefaultDispatchStep(
+    isFreestanding: Bool,
+    modeIsNone: Bool,
+    hasCallerTls: Bool,
+    loopDepth: Int,
+    isSelfRec: Bool,
+    mayCycle: Bool,
+    usedInFn: Int
+): (RcDropPtrDispatch, Int)
+    requires loopDepth >= 0 && usedInFn >= 0 && usedInFn <= 1000000
+    ensures res -> {
+        let (disp, nextUsed) = res;
+        let inactive = isFreestanding || modeIsNone;
+        let useTls = disp == RdpInlineTls || disp == RdpOutlineTls;
+        let isInl = disp == RdpInlineNoTls || disp == RdpInlineTls;
+        let shouldInl = !inactive && !mayCycle && (
+            (loopDepth > 0 && usedInFn < 6)
+            || (loopDepth == 0 && isSelfRec && usedInFn < 4)
+        );
+        (inactive <==> disp == RdpSkip)
+        && (useTls ==> (hasCallerTls && !inactive))
+        && (!inactive ==> (useTls <==> hasCallerTls))
+        && (isInl <==> shouldInl)
+        && (isInl ==> nextUsed == usedInFn + 1)
+        && (!isInl ==> nextUsed == usedInFn)
+        && ((loopDepth > 0 && usedInFn >= 6) ==> (!isInl && nextUsed == usedInFn))
+        && ((loopDepth == 0 && isSelfRec && usedInFn >= 4) ==> (!isInl && nextUsed == usedInFn))
+        && ((usedInFn <= 6) ==> (nextUsed <= 6))
+    }
+= rcDropPtrDispatchStep(
+    isFreestanding,
+    modeIsNone,
+    hasCallerTls,
+    loopDepth,
+    isSelfRec,
+    mayCycle,
+    usedInFn,
+    rcDefaultPtrLoopInlineBudget(),
+    rcDefaultPtrRecInlineBudget()
+)
 
 /// Descriptor child-drop policy:
 /// inlines the compact acyclic child-drop fast path ONLY for small descriptors

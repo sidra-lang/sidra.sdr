@@ -21395,6 +21395,7 @@ cp src/host_path.sdr "$T80_UNIT/src/host_path.sdr"
 cp src/diag.sdr "$T80_UNIT/src/diag.sdr"
 cp src/sym.sdr "$T80_UNIT/src/sym.sdr"
 cp src/builtins.sdr "$T80_UNIT/src/builtins.sdr"
+cp src/infer/kernel.sdr "$T80_UNIT/src/infer/kernel.sdr"
 cp src/infer/pass6_kernel.sdr "$T80_UNIT/src/infer/pass6_kernel.sdr"
 cp src/infer/unify.sdr "$T80_UNIT/src/infer/unify.sdr"
 cat > "$T80_UNIT/src/parser.sdr" << 'EOF'
@@ -25111,6 +25112,7 @@ cp src/host_ffi.sdr "$T89_SYM/src/host_ffi.sdr"
 cp src/host_path.sdr "$T89_SYM/src/host_path.sdr"
 cp src/diag.sdr "$T89_SYM/src/diag.sdr"
 cp src/builtins.sdr "$T89_SYM/src/builtins.sdr"
+cp src/infer/kernel.sdr "$T89_SYM/src/infer/kernel.sdr"
 cp src/infer/pass6_kernel.sdr "$T89_SYM/src/infer/pass6_kernel.sdr"
 cp src/infer/unify.sdr "$T89_SYM/src/infer/unify.sdr"
 cat > "$T89_SYM/src/parser.sdr" << 'EOF'
@@ -37717,6 +37719,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/rc_borrow_fbip_w3.sh
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_implicit_local_elim.sh
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2a_par_backend_determinism.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2b_ground_tls_slim.sh
 PASS=$((PASS + 1))
 
 # 162. Wave 1-B: Pass 6 parallel mode-ADT global resolution, fwdCap waves & JOBS=1/4 determinism

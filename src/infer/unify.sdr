@@ -32,6 +32,7 @@ use ast.{
 }
 use ast.walk.{mapListOpt, mapTypeOpt, FormMapper, AemMap, mapFormOpt}
 use sym.{SymTable, SymId, symTableNew, symIntern, symLookupOrInvalid, symIdIsValid}
+use infer.kernel.{TyGroundSlotAction, TgaBind, TgaUnbind, TgaRestore, tyIsZonkFixedPoint, tySubstGroundSlotStep}
 use parser.parseTypeSchemeFromStr
 use diag.{DiagNote, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, formatSpanDiagNoNearNotes, diagSpanTerm, diagGetFile, diagIsBuiltinFile, diagEmitLintSpanHint}
 use infer.pass6_kernel.effectiveCapFlowDir
@@ -211,6 +212,7 @@ pub data TySubst {
     TySubst {
         tsUseFlat: Bool,
         tsFresh: Cell (MutArray (Option Type)),
+        tsFreshGround: Cell (MutArray Bool),
         tsFreshLen: Cell Int,
         tsFreshSparse: Map Int Type,
         tsNamed: Map String Type,
@@ -235,6 +237,7 @@ def freshFlatMaxSlot(): Int = 4000002
 pub def tySubstNew(): TySubst = TySubst {
     tsUseFlat: false,
     tsFresh: cell arrayNew(0, None),
+    tsFreshGround: cell arrayNew(0, false),
     tsFreshLen: cell 0,
     tsFreshSparse: mapNew(),
     tsNamed: mapNew(),
@@ -253,28 +256,33 @@ pub def tySubstNew(): TySubst = TySubst {
 
 // Dense flat-array-backed substitution for `InferCtx.subst`, where fresh tyvar IDs grow
 // monotonically from 1 (`freshVar` / `freshModeVar`).
-pub def tySubstWithCap(cap: Int): TySubst = TySubst {
-    tsUseFlat: true,
-    tsFresh: cell arrayNew(if (cap < 256) 256 else cap, None),
-    tsFreshLen: cell 0,
-    tsFreshSparse: mapNew(),
-    tsNamed: mapNew(),
-    tsNamedNonDotCount: cell 0,
-    tsWatched: cell None,
-    tsWatchedSparse: mapNew(),
-    tsTouchedSlots: cell Nil,
-    tsWatchedNamed: mapNew(),
-    tsTouchedNamed: cell Nil,
-    tsTrailActive: cell false,
-    tsSlotTrail: vecNew(),
-    tsNamedTrail: vecNew(),
-    tsNumLitKind: mapNew(),
-    tsNumLitTrail: vecNew(),
+pub def tySubstWithCap(cap: Int): TySubst = {
+    let effCap = if (cap < 256) 256 else cap;
+    TySubst {
+        tsUseFlat: true,
+        tsFresh: cell arrayNew(effCap, None),
+        tsFreshGround: cell arrayNew(effCap, false),
+        tsFreshLen: cell 0,
+        tsFreshSparse: mapNew(),
+        tsNamed: mapNew(),
+        tsNamedNonDotCount: cell 0,
+        tsWatched: cell None,
+        tsWatchedSparse: mapNew(),
+        tsTouchedSlots: cell Nil,
+        tsWatchedNamed: mapNew(),
+        tsTouchedNamed: cell Nil,
+        tsTrailActive: cell false,
+        tsSlotTrail: vecNew(),
+        tsNamedTrail: vecNew(),
+        tsNumLitKind: mapNew(),
+        tsNumLitTrail: vecNew(),
+    }
 }
 
 pub def tySubstResetFast(sub: TySubst, maxUnique: Int): Void = {
     if (sub.tsUseFlat) {
         let arr = @sub.tsFresh;
+        let gArr = @sub.tsFreshGround;
         let arrL = arrayLen(arr);
         let lim0 = (maxUnique + 1) * 2;
         let lim = if (lim0 < arrL) lim0 else arrL;
@@ -286,6 +294,7 @@ pub def tySubstResetFast(sub: TySubst, maxUnique: Int): Void = {
                 match arrayGet(arr, idx) {
                     Some(_) -> {
                         arraySet(arr, idx, None);
+                        arraySet(gArr, idx, false);
                         remaining <- @remaining - 1
                     },
                     None -> (),
@@ -300,6 +309,7 @@ pub def tySubstResetFast(sub: TySubst, maxUnique: Int): Void = {
                 match arrayGet(arr, idx) {
                     Some(_) -> {
                         arraySet(arr, idx, None);
+                        arraySet(gArr, idx, false);
                         remaining <- @remaining - 1
                     },
                     None -> (),
@@ -360,23 +370,38 @@ pub def tySubstTakeTouchedSlots(sub: TySubst): List Int = {
     }
 }
 
-def growTySubstFlat(arrCell: Cell (MutArray (Option Type)), needSlot: Int): MutArray (Option Type) = {
+def growTySubstFlat(
+    arrCell: Cell (MutArray (Option Type)),
+    gArrCell: Cell (MutArray Bool),
+    needSlot: Int
+): MutArray (Option Type) = {
     let old = @arrCell;
+    let oldG = @gArrCell;
     let oldLen = arrayLen(old);
     let newCap = for (newCap = (if (oldLen < 256) 256 else oldLen * 2)) {
         if (newCap <= needSlot) continue(newCap * 2) else newCap
     };
     let next = arrayNew(newCap, None);
+    let nextG = arrayNew(newCap, false);
     for (i = 0) {
         if (i < oldLen) {
             let idx = i;
             arraySet(next, idx, arrayGet(old, idx));
+            arraySet(nextG, idx, arrayGet(oldG, idx));
             continue(idx + 1)
         }
     };
     arrCell <- next;
+    gArrCell <- nextG;
     next
 }
+
+def substSlotIsGround(sub: TySubst, slot: Int): Bool =
+    if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) false
+    else {
+        let gArr = @sub.tsFreshGround;
+        if (slot < arrayLen(gArr)) arrayGet(gArr, slot) else false
+    }
 
 pub def substGetSlot(sub: TySubst, slot: Int): Option Type =
     if (!sub.tsUseFlat || slot < 0 || slot >= freshFlatMaxSlot()) mapGet(sub.tsFreshSparse, slot)
@@ -406,16 +431,20 @@ pub def substInsertSlot(sub: TySubst, slot: Int, ty: Type): Void = {
         mapInsert(sub.tsFreshSparse, slot, ty)
     } else {
         let arr0 = @sub.tsFresh;
-        let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, slot);
+        let arr = if (slot < arrayLen(arr0)) arr0 else growTySubstFlat(sub.tsFresh, sub.tsFreshGround, slot);
         let prevOpt = arrayGet(arr, slot);
         if (@sub.tsTrailActive) {
             vecPush(sub.tsSlotTrail, (slot, prevOpt, wasWatched))
         };
-        match prevOpt {
-            None -> sub.tsFreshLen <- @sub.tsFreshLen + 1,
-            Some(_) -> (),
+        let wasBound = match prevOpt {
+            None -> { sub.tsFreshLen <- @sub.tsFreshLen + 1; false },
+            Some(_) -> true,
         };
-        arraySet(arr, slot, Some(ty))
+        let gArr = @sub.tsFreshGround;
+        let curG = arrayGet(gArr, slot);
+        let (_, ng) = tySubstGroundSlotStep(wasBound, curG, TgaBind(tyIsZonkFixedPoint(ty)));
+        arraySet(arr, slot, Some(ty));
+        arraySet(gArr, slot, ng)
     }
 }
 
@@ -435,7 +464,11 @@ pub def substRemoveSlot(sub: TySubst, slot: Int): Void =
                     if (@sub.tsTrailActive) {
                         vecPush(sub.tsSlotTrail, (slot, prevOpt, false))
                     };
+                    let gArr = @sub.tsFreshGround;
+                    let curG = arrayGet(gArr, slot);
+                    let (_, ng) = tySubstGroundSlotStep(true, curG, TgaUnbind);
                     arraySet(arr, slot, None);
+                    arraySet(gArr, slot, ng);
                     sub.tsFreshLen <- @sub.tsFreshLen - 1
                 },
                 None -> (),
@@ -452,16 +485,28 @@ def substRestoreSlotRaw(sub: TySubst, slot: Int, prevOpt: Option Type): Void =
     } else {
         let arr = @sub.tsFresh;
         if (slot < arrayLen(arr)) {
-            match (arrayGet(arr, slot), prevOpt) {
+            let gArr = @sub.tsFreshGround;
+            let curOpt = arrayGet(arr, slot);
+            let curBound = match curOpt { Some(_) -> true, None -> false };
+            let curG = arrayGet(gArr, slot);
+            match (curOpt, prevOpt) {
                 (None, Some(t)) -> {
                     sub.tsFreshLen <- @sub.tsFreshLen + 1;
-                    arraySet(arr, slot, Some(t))
+                    let (_, ng) = tySubstGroundSlotStep(curBound, curG, TgaRestore(true, tyIsZonkFixedPoint(t)));
+                    arraySet(arr, slot, Some(t));
+                    arraySet(gArr, slot, ng)
                 },
                 (Some(_), None) -> {
                     sub.tsFreshLen <- @sub.tsFreshLen - 1;
-                    arraySet(arr, slot, None)
+                    let (_, ng) = tySubstGroundSlotStep(curBound, curG, TgaRestore(false, false));
+                    arraySet(arr, slot, None);
+                    arraySet(gArr, slot, ng)
                 },
-                (_, Some(t)) -> arraySet(arr, slot, Some(t)),
+                (_, Some(t)) -> {
+                    let (_, ng) = tySubstGroundSlotStep(curBound, curG, TgaRestore(true, tyIsZonkFixedPoint(t)));
+                    arraySet(arr, slot, Some(t));
+                    arraySet(gArr, slot, ng)
+                },
                 (None, None) -> (),
             }
         }
@@ -1987,7 +2032,8 @@ def applyExplicitSubstListOpt(ts: List Type, map: Map String Type): Option (List
     mapListOpt(ts, t -> applyExplicitSubstOpt(t, map))
 
 pub def applyExplicitSubstOpt(ty: Type, map: Map String Type): Option Type =
-    mapTypeOpt(ty, true, t -> match t {
+    if (tyIsZonkFixedPoint(ty)) None
+    else mapTypeOpt(ty, true, t -> match t {
         TyFresh(slot) -> mapGet(map, freshSlotName(slot)),
         TyVar(v) -> mapGet(map, v),
         _ -> None,
@@ -2061,17 +2107,15 @@ def zonkTypeListNoTrackOpt(subst: TySubst, boundOpt: Option (List String), ts: L
 
 def zonkFreshSlotNoTrackOpt(subst: TySubst, slot: Int): Option Type =
     match substGetSlot(subst, slot) {
-        Some(next) -> match next {
-            TyVoid -> Some(next),
-            TyCon(_) -> Some(next),
-            _ -> match zonkTypeNoTrackOpt(subst, None, next) {
+        Some(next) ->
+            if (substSlotIsGround(subst, slot) || tyIsZonkFixedPoint(next)) Some(next)
+            else match zonkTypeNoTrackOpt(subst, None, next) {
                 None -> Some(next),
                 Some(resolved) -> {
                     substInsertSlot(subst, slot, resolved);
                     Some(resolved)
                 },
             },
-        },
         None -> None,
     }
 
@@ -2084,17 +2128,15 @@ def zonkTypeNoTrackOpt(subst: TySubst, boundOpt: Option (List String), ty: Type)
         if (isBound) None
         else if (mapLen(subst.tsNamed) == 0 && !(strLen(v) >= 2 && strByteAt(v, 0) == 46)) None
         else match substGet(subst, v) {
-            Some(next) -> match next {
-                TyVoid -> Some(next),
-                TyCon(_) -> Some(next),
-                _ -> match zonkTypeNoTrackOpt(subst, None, next) {
+            Some(next) ->
+                if (tyIsZonkFixedPoint(next)) Some(next)
+                else match zonkTypeNoTrackOpt(subst, None, next) {
                     None -> Some(next),
                     Some(resolved) -> {
                         substInsert(subst, v, resolved);
                         Some(resolved)
                     },
                 },
-            },
             None -> None,
         }
     },
@@ -2186,17 +2228,15 @@ def zonkTypeListImplOptTrack(subst: TySubst, boundOpt: Option (List String), ts:
 
 def zonkFreshSlotOptTrack(subst: TySubst, slot: Int, trackRig: Bool, sawRig: Cell Bool): Option Type =
     match substGetSlot(subst, slot) {
-        Some(next) -> match next {
-            TyVoid -> Some(next),
-            TyCon(_) -> Some(next),
-            _ -> match zonkTypeOptTrack(subst, next, trackRig, sawRig) {
+        Some(next) ->
+            if (substSlotIsGround(subst, slot) || tyIsZonkFixedPoint(next)) Some(next)
+            else match zonkTypeOptTrack(subst, next, trackRig, sawRig) {
                 None -> Some(next),
                 Some(resolved) -> {
                     substInsertSlot(subst, slot, resolved);
                     Some(resolved)
                 },
             },
-        },
         None -> None,
     }
 
