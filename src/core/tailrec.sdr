@@ -3,7 +3,7 @@
 use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
 use std.vec.{vecToList}
 use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
@@ -208,24 +208,6 @@ def collectJoinLocalParamMarks(
     _ -> (),
 }
 
-def listNthBoolTr(xs: List Bool, idx: Int): Bool = {
-    let cur = cell xs;
-    let i = cell 0;
-    let res = cell false;
-    for () {
-        if (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(b, r) ->
-                    if (@i == idx) { res <- b; cur <- Nil }
-                    else { cur <- r; i <- @i + 1 },
-                Nil -> (),
-            };
-            continue()
-        }
-    };
-    @res
-}
-
 // Returns `true` iff `tm` is purely derived from outer `local` parameters (`paramLocalBinds`)
 // or compile-time constants (no fresh heap allocation or non-local value that would mix
 // stack-borrowed entry with heap-owned back-edge on the same `TmJoin` phi).
@@ -329,19 +311,21 @@ def tailCallBackEdgePassesLocalAllocRec(
     TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == expectedArity) -> {
         let unsafe = cell false;
         let cur = cell args;
-        let idx = cell 0;
+        let curMask = cell localParamMask;
         for () {
             if (!@unsafe && match @cur { Nil -> false, _ -> true }) {
                 match @cur {
                     Cons(a, rest) -> {
-                        let k = @idx;
+                        let isLocalSlot = match @curMask {
+                            Cons(b, mr) -> { curMask <- mr; b },
+                            Nil -> false,
+                        };
                         if (termCarriesLocalAlloc(a, localBinds)) {
                             unsafe <- true
-                        } else if (listNthBoolTr(localParamMask, k) && !termPurelyFromLocalParams(a, paramLocalBinds)) {
+                        } else if (isLocalSlot && !termPurelyFromLocalParams(a, paramLocalBinds)) {
                             unsafe <- true
                         };
-                        cur <- rest;
-                        idx <- k + 1
+                        cur <- rest
                     },
                     Nil -> (),
                 };
@@ -360,11 +344,13 @@ def tailCallBackEdgePassesLocalAlloc(
     body: TaggedTerm
 ): Bool = {
     let paramLocalBinds: Map String Bool = mapNew();
-    let idx = cell 0;
+    let curMask = cell localParamMask;
     forEach(params, (p: VarDecl) -> {
-        let k = @idx;
-        if (listNthBoolTr(localParamMask, k)) mapInsert(paramLocalBinds, p.vname, true);
-        idx <- k + 1
+        let isLocalSlot = match @curMask {
+            Cons(b, mr) -> { curMask <- mr; b },
+            Nil -> false,
+        };
+        if (isLocalSlot) mapInsert(paramLocalBinds, p.vname, true)
     });
     tailCallBackEdgePassesLocalAllocRec(fnName, listLen(params), localParamMask, body, mapNew(), paramLocalBinds)
 }
@@ -508,23 +494,14 @@ def collectVaryingSelfTailParamsRec(
     _ -> (),
 }
 
-def countTrParamName(params: List VarDecl, target: String): Int = match params {
-    Nil -> 0,
-    Cons(vd, rest) -> (if (vd.vname == target) 1 else 0) + countTrParamName(rest, target),
-}
-
-def collectVaryingSelfTailParams(
+def collectVaryingSelfTailParamMap(
     fnName: String,
     params: List VarDecl,
     body: TaggedTerm
-): List String = {
+): Map String Bool = {
     let varying: Map String Bool = mapNew();
     collectVaryingSelfTailParamsRec(fnName, params, listLen(params), body, Nil, varying);
-    let out = cell Nil;
-    forEach(params, (p: VarDecl) ->
-        if (mapContains(varying, p.vname)) out <- Cons(p.vname, @out)
-    );
-    listRev(@out)
+    varying
 }
 
 def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
@@ -603,14 +580,15 @@ pub def tryLowerTailRecFnWithCounter(
             };
             let paramCount = listLen(fd.fnParams);
             let hasTail = hasSelfTailCall(fd.fnName, paramCount, coreValBody);
-            let varyingParams =
-                if (hasTail) collectVaryingSelfTailParams(fd.fnName, fd.fnParams, coreValBody)
-                else Nil;
+            let varyingMap =
+                if (hasTail) collectVaryingSelfTailParamMap(fd.fnName, fd.fnParams, coreValBody)
+                else mapNew();
             let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
                     let hasOld = termHasOldCall(ensAfter);
-                    let mentionsVarying = termMentionsAnyBound(ensAfter, varyingParams, [resVd.vname]);
+                    let varyingList = vecToList(mapKeys(varyingMap));
+                    let mentionsVarying = termMentionsAnyBound(ensAfter, varyingList, [resVd.vname]);
                     !rcTailRecEnsuresCanHoist(hasOld, mentionsVarying)
                 },
             };
@@ -621,8 +599,12 @@ pub def tryLowerTailRecFnWithCounter(
                 let sp = fd.fnSpan;
                 let retScm = ScmMono(retTy);
 
-                let usedIds: Map String Bool = mapNew();
-                forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(usedIds, pvd.vname, true));
+                let usedIds: Map String Bool = mapWithCapacity(paramCount + 32);
+                let paramNameCounts: Map String Int = mapWithCapacity(paramCount + 8);
+                forEach(fd.fnParams, (pvd: VarDecl) -> {
+                    mapInsert(usedIds, pvd.vname, true);
+                    mapInsert(paramNameCounts, pvd.vname, (mapGet(paramNameCounts, pvd.vname) ?? 0) + 1)
+                });
                 collectAllTermIds(coreValBody, usedIds);
                 forEach(reqs, r -> collectAllTermIds(r, usedIds));
                 forEach(decs, d -> collectAllTermIds(d, usedIds));
@@ -636,7 +618,7 @@ pub def tryLowerTailRecFnWithCounter(
                     if (paramCount > 0) paramCount else 1,
                     VarDecl { vname: "", vscm: retScm }
                 );
-                let seenOuter: Map String Bool = mapNew();
+                let seenOuter: Map String Bool = mapWithCapacity(paramCount + 8);
                 let cleanOuterRev: Cell (List VarDecl) = cell Nil;
                 let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
@@ -648,8 +630,8 @@ pub def tryLowerTailRecFnWithCounter(
                     slotCell <- slotIdx + 1;
                     let isWild = pvd.vname == "_";
                     let seenBefore = !isWild && mapContains(seenOuter, pvd.vname);
-                    let isVar = listContainsStr(varyingParams, pvd.vname);
-                    let isUniq = countTrParamName(fd.fnParams, pvd.vname) == 1;
+                    let isVar = mapContains(varyingMap, pvd.vname);
+                    let isUniq = (mapGet(paramNameCounts, pvd.vname) ?? 0) == 1;
                     let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
                     let (renameOuter, entrySlot, bindSubst) =
                         rcTailRecParamSlotPlan(slotIdx, isWild, seenBefore, needsPhi);

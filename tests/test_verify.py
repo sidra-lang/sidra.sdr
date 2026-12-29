@@ -4550,6 +4550,9 @@ def _submit_d1_rc_scope_demote(
         "rcDeferredTailRecDepEdgeStep",
         "rcDeferredCalleeSummaryChanged",
         "rcOwnedParamSummaryStep",
+        "rcLocalLeafRefreshPlan",
+        "rcLocalLeafCyclicUpdate",
+        "rcUseNeedsLiveAfter",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4816,6 +4819,48 @@ def _submit_d1_rc_scope_demote(
             "= accHasOwned || slotMode == BmOwned",
             "= accHasOwned || slotMode != BmNone",
             "rcOwnedParamSummaryStep",
+        ),
+        (
+            "local_leaf_refresh_keeps_cyclic",
+            "    (canLocal, !canLocal)",
+            "    (canLocal, true)",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_refresh_ignores_self_call",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual;",
+            "    let canLocal = accCanUseLocal && fnPresent && true && paramModesEqual;",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_refresh_ignores_modes_eq",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual;",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && true;",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_cyclic_update_skips_remove",
+            "= if (!keepInCyclicSet) {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
+            "= ()",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "local_leaf_cyclic_update_removes_when_kept",
+            "= if (!keepInCyclicSet) {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
+            "= {\n    let _ = mapRemove(cyclicMap, fnm);\n    ()\n}",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "use_needs_live_after_always_false",
+            "= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg",
+            "= false",
+            "rcUseNeedsLiveAfter",
+        ),
+        (
+            "use_needs_live_after_ignores_owned",
+            "= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg",
+            "= vriMode != RcNone && true && wantOwned && !aliasedWithBorrowedArg",
+            "rcUseNeedsLiveAfter",
         ),
         (
             "eb_depth_eq_join",

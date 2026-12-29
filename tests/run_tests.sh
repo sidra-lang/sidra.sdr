@@ -32854,6 +32854,44 @@ for path in sys.argv[1:]:
     assert not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), f"walk in {path} must have zero self-call"
 print("OK: P6.5 duplicate-name parameter (same-width & mixed-width) joinrec lowering & 4-mode semantics verified")
 PYEOF
+# Wide duplicate-name parameter linearity regression: 2,048 duplicate `x: Int` slots must
+# normalize in strictly linear O(P) time and preserve first-visible binding (`8`) with joinrec.
+"$PYTHON" - "$T100_DIR/dup_param_wide_2048.sdr" << 'PYEOF'
+import sys
+n = 2048
+params = ", ".join(["xs: List ForeignPtr"] + ["x: Int"] * n)
+args = ", ".join(["t", "x + 1"] + ["99"] * (n - 1))
+call_args = ", ".join(["xs", "7"] + ["20"] * (n - 1))
+src = (
+    "use sys.ffi.{foreignAlloc}\n"
+    "use std.str.{intToStr}\n"
+    "data Steps { Stop, Step(Int, Steps) }\n"
+    f"pub def walk({params}): Steps = match xs {{\n"
+    "    Nil -> Stop,\n"
+    "    Cons(_, t) -> match t {\n"
+    "        Nil -> Step(x, Stop),\n"
+    f"        _ -> walk({args}),\n"
+    "    },\n"
+    "}\n"
+    "pub def main(): Void = {\n"
+    "    let xs = [foreignAlloc(1), foreignAlloc(1)];\n"
+    f"    match walk({call_args}) {{ Stop -> printLn(\"stop\"), Step(v, _) -> printLn(intToStr(v)) }}\n"
+    "}\n"
+)
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/dup_param_wide_2048.sdr" "$T100_DIR/dup_param_wide_2048.ll" << 'PYEOF'
+import re, subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", sys.argv[2], "-o", sys.argv[3]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"dup_param_wide_2048 compile failed: {r.stderr}"
+assert dt < 5.0, f"dup_param_wide_2048 took {dt:.3f}s (expected linear O(P) normalization)"
+ir = open(sys.argv[3], encoding="utf-8").read()
+defs = re.findall(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(defs) == 1 and "joinrec" in defs[0] and not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), "wide walk must lower to joinrec"
+print(f"OK: P6.5 dup_param_wide_2048 compiled in {dt:.3f}s with joinrec")
+PYEOF
 # Mixed-program selective precomputed Perceus reuse regression:
 # 1 `listRev<ImmBytes>` triggering deferred-drop `joinrec` lowering alongside 256 independent
 # self-tail-recursive functions must compile deterministically across `JOBS=1/4` with

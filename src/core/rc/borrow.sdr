@@ -42,7 +42,8 @@ use core.rc.kernel.{
     rcBorrowInitialParamMode, rcBorrowSiteCanMove, rcBorrowBranchConsMask,
     rcOriginJoin, rcOriginProject, rcParamSlotOrigin, rcArgHasFrameRelease, rcCyclicEdgeStepMode,
     rcSccTailDirtyEnqueue, rcNonRecJoinParamPlan,
-    rcMapRestoreBoolSlot, rcMapRestoreStrSlot, rcCellSetAffectsExternalSummary
+    rcMapRestoreBoolSlot, rcMapRestoreStrSlot, rcCellSetAffectsExternalSummary,
+    rcLocalLeafRefreshPlan, rcLocalLeafCyclicUpdate
 }
 use core.rc.classify.{
     RcClassifyCtx, RtkAggregate, classifyRcTypeKind, rcTypeMode, isConfinedLocalBinding,
@@ -1846,6 +1847,46 @@ def propagateCyclicTailEdgesForFn(
     ()
 }
 
+def promoteFnParamModesFromBody(
+    ctx: RcClassifyCtx,
+    fnm: String,
+    fd: FunDef,
+    allParamModes: Map String (List BorrowMode),
+    curModes: List BorrowMode,
+    pins: List Bool,
+    isClsEntry: Bool
+): (List BorrowMode, Bool) = {
+    let pMap: Map String Int = mapNew();
+    let pi = cell 0;
+    forEach(fd.fnParams, (p: VarDecl) -> {
+        mapInsert(pMap, p.vname, @pi);
+        pi <- @pi + 1
+    });
+    let reuseMask = cell 0;
+    let retMode = rcTypeMode(ctx, match schemeBody(fd.fnScm) { TyArr(_, _, _, rt) -> rt, _ -> TyVoid });
+    let (_, allConsMask) = scanParamDemandsMaskRec(
+        ctx, fnm, allParamModes, pMap, mapNew(), initialRegionListForFn(ctx, fnm),
+        mapNew(), 0, fd.fnBody, 0, retMode != RcNone, false, 0, reuseMask
+    );
+    let promoteMask = @reuseMask | allConsMask;
+
+    let nextRev: Cell (List BorrowMode) = cell Nil;
+    let pCur = cell pins;
+    let ki = cell 0;
+    let fnChanged = cell false;
+    forEach(curModes, (cm: BorrowMode) -> {
+        let k = @ki;
+        let pin = match @pCur { Cons(b, r) -> { pCur <- r; b }, Nil -> false };
+        let pinned = isClsEntry || pin;
+        let mustOwn = k >= 0 && k < 62 && (promoteMask & (1 << k)) != 0;
+        let nm = rcParamPromote(cm, pinned, mustOwn);
+        if (nm != cm) fnChanged <- true;
+        nextRev <- Cons(nm, @nextRev);
+        ki <- k + 1
+    });
+    (listRev(@nextRev), @fnChanged)
+}
+
 def stripRootPrefixB(fnm: String): String =
     if (strStartsWith(fnm, "$root.")) strSlice(fnm, 6, strLen(fnm)) else fnm
 
@@ -2102,42 +2143,14 @@ pub def inferRcBorrowsIncrementalWithExports(
                                 })
                             };
                             if (@hasPromotable) {
-                                // Build parameter index map (last binder wins if shadowed params).
-                                let pMap: Map String Int = mapNew();
-                                let pi = cell 0;
-                                forEach(fd.fnParams, (p: VarDecl) -> {
-                                    mapInsert(pMap, p.vname, @pi);
-                                    pi <- @pi + 1
-                                });
-                                let reuseMask = cell 0;
-                                let retMode = rcTypeMode(ctx, match schemeBody(fd.fnScm) { TyArr(_, _, _, rt) -> rt, _ -> TyVoid });
-                                let (_, allConsMask) = scanParamDemandsMaskRec(
-                                    ctx, fnm, fnParamModes, pMap, mapNew(), initialRegionListForFn(ctx, fnm),
-                                    mapNew(), 0, fd.fnBody, 0, retMode != RcNone, false, 0, reuseMask
+                                let (nextModes, fnChanged) = promoteFnParamModesFromBody(
+                                    ctx, fnm, fd, fnParamModes, curModes, pins, isClsEntry
                                 );
-                                let promoteMask = @reuseMask | allConsMask;
-
-                                let nextRev: Cell (List BorrowMode) = cell Nil;
-                                let pCur = cell pins;
-                                let ki = cell 0;
-                                let fnChanged = cell false;
-                                forEach(curModes, (cm: BorrowMode) -> {
-                                    let k = @ki;
-                                    let pin = match @pCur { Cons(b, r) -> { pCur <- r; b }, Nil -> false };
-                                    let pinned = isClsEntry || pin;
-                                    let mustOwn = k >= 0 && k < 62 && (promoteMask & (1 << k)) != 0;
-                                    let nm = rcParamPromote(cm, pinned, mustOwn);
-                                    if (nm != cm) {
-                                        changed <- true;
-                                        fnChanged <- true
-                                    };
-                                    nextRev <- Cons(nm, @nextRev);
-                                    ki <- k + 1
-                                });
-                                if (@fnChanged) {
-                                    mapInsert(fnParamModes, fnm, listRev(@nextRev))
+                                if (fnChanged) {
+                                    changed <- true;
+                                    mapInsert(fnParamModes, fnm, nextModes)
                                 };
-                                enqueueSccTailDeps(fnSym, @fnChanged)
+                                enqueueSccTailDeps(fnSym, fnChanged)
                             }
                         })
                     });
@@ -2293,14 +2306,14 @@ pub def tryLocalRefreshBorrowsForLoweredLeafFns(
     let cliExportSet: Map String Bool = mapNew();
     forEach(cliExportNames, nm -> mapInsert(cliExportSet, nm, true));
 
-    let allOk = cell true;
-    forEach(loweredNames, fnm -> if (@allOk) {
-        match mapGet(prog.coreFns, fnm) {
-            None -> allOk <- false,
-            Some(fd) ->
-                if (borrowTermCallsFn(fnm, fd.fnBody)) {
-                    allOk <- false
-                } else {
+    let canLocal = cell true;
+    let newCyclic = mapClone(oldBorrows.rbtCyclicFns);
+    forEach(loweredNames, fnm -> {
+        let (fnPresent, hasSelf, modesEq) =
+            match mapGet(prog.coreFns, fnm) {
+                None -> (false, false, true),
+                Some(fd) -> {
+                    let stillSelf = borrowTermCallsFn(fnm, fd.fnBody);
                     let oldModes = mapGet(oldBorrows.rbtFnParamModes, fnm) ?? Nil;
                     let pins = mapGet(oldBorrows.rbtFnPinnedBorrowed, fnm) ?? Nil;
                     let isClsEntry = mapContains(oldBorrows.rbtClosureEntries, fnm);
@@ -2321,41 +2334,18 @@ pub def tryLocalRefreshBorrowsForLoweredLeafFns(
                         initRev <- Cons(im, @initRev)
                     });
                     let initModes = listRev(@initRev);
-
-                    let pMap: Map String Int = mapNew();
-                    let pi = cell 0;
-                    forEach(fd.fnParams, (p: VarDecl) -> {
-                        mapInsert(pMap, p.vname, @pi);
-                        pi <- @pi + 1
-                    });
-                    let reuseMask = cell 0;
-                    let retMode = rcTypeMode(ctx, match schemeBody(fd.fnScm) { TyArr(_, _, _, rt) -> rt, _ -> TyVoid });
-                    let (_, allConsMask) = scanParamDemandsMaskRec(
-                        ctx, fnm, oldBorrows.rbtFnParamModes, pMap, mapNew(), initialRegionListForFn(ctx, fnm),
-                        mapNew(), 0, fd.fnBody, 0, retMode != RcNone, false, 0, reuseMask
+                    let (newModes, _) = promoteFnParamModesFromBody(
+                        ctx, fnm, fd, oldBorrows.rbtFnParamModes, initModes, pins, isClsEntry
                     );
-                    let promoteMask = @reuseMask | allConsMask;
-
-                    let nextRev: Cell (List BorrowMode) = cell Nil;
-                    let pCur2 = cell pins;
-                    let ki = cell 0;
-                    forEach(initModes, (cm: BorrowMode) -> {
-                        let k = @ki;
-                        let pin = match @pCur2 { Cons(b, r) -> { pCur2 <- r; b }, Nil -> false };
-                        let pinned = isClsEntry || pin;
-                        let mustOwn = k >= 0 && k < 62 && (promoteMask & (1 << k)) != 0;
-                        nextRev <- Cons(rcParamPromote(cm, pinned, mustOwn), @nextRev);
-                        ki <- k + 1
-                    });
-                    let newModes = listRev(@nextRev);
-                    if (!borrowModesEqLocal(oldModes, newModes)) allOk <- false
+                    (true, stillSelf, borrowModesEqLocal(oldModes, newModes))
                 },
-        }
+            };
+        let (nextCan, keepCyclic) = rcLocalLeafRefreshPlan(@canLocal, fnPresent, hasSelf, modesEq);
+        canLocal <- nextCan;
+        rcLocalLeafCyclicUpdate(newCyclic, fnm, keepCyclic)
     });
-    if (!@allOk) None
+    if (!@canLocal) None
     else {
-        let newCyclic = mapClone(oldBorrows.rbtCyclicFns);
-        forEach(loweredNames, fnm -> { let _ = mapRemove(newCyclic, fnm); () });
         Some(RcBorrowTable {
             rbtFnParamModes: oldBorrows.rbtFnParamModes,
             rbtFnPinnedBorrowed: oldBorrows.rbtFnPinnedBorrowed,
