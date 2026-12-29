@@ -1351,6 +1351,7 @@ def _submit_d1_tasks(
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
     sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
+    fcas_proto_path = repo_root / "verify" / "frontend_cas_protocol.sdr"
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
@@ -1359,6 +1360,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
+        ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
     ]:
         futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 
@@ -1914,6 +1916,146 @@ def _submit_d1_tasks(
             "    let maxStripes =\n        if (remForStripes < 1) 1\n        else if (remForStripes > 24) 24\n        else remForStripes;",
             "    let maxStripes = 24;",
             ["--fn", "computeVerifyWaveFdBudget"],
+        ),
+        (
+            "modCasStageSatisfies_allow_typed_for_core",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= artifactStage == McsCoreChecked || requiredStage == McsTypedOnly",
+            "= true",
+            ["--fn", "modCasStageSatisfies"],
+        ),
+        (
+            "frontendCasDecision_ignore_invalid_key",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "} else if (!hasValidCacheKey) {\n    FcdFullWithModCas\n} else if (exactTreeHit) {",
+            "} else if (exactTreeHit) {",
+            ["--fn", "frontendCasDecision"],
+        ),
+        (
+            "frontendCasDecision_allow_overflow_dirty",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "} else if (hasBaseSnap && dirtyModCount >= 1 && dirtyModCount <= maxDirtyMods && cleanRootCount >= minCleanRootMods) {",
+            "} else if (hasBaseSnap && dirtyModCount >= 1 && dirtyModCount <= maxDirtyMods + 1 && cleanRootCount >= minCleanRootMods) {",
+            ["--fn", "frontendCasDecision"],
+        ),
+        (
+            "frontendCasDecision_skip_incremental",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "} else if (hasBaseSnap && dirtyModCount >= 1 && dirtyModCount <= maxDirtyMods && cleanRootCount >= minCleanRootMods) {\n    FcdIncrementalSdri\n} else {",
+            "} else if (false) {\n    FcdIncrementalSdri\n} else {",
+            ["--fn", "frontendCasDecision"],
+        ),
+        (
+            "planFrontendCheckDispatch_sf_on_exact",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    FcdExactHit -> FchReturnExact,",
+            "    FcdExactHit -> FchEnterSf,",
+            ["--fn", "planFrontendCheckDispatch"],
+        ),
+        (
+            "planFrontendCheckDispatch_reenter_sf_when_owner",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "        if (sfState == FsfUnowned && hasLockDir && hasValidKey) FchEnterSf",
+            "        if (hasLockDir && hasValidKey) FchEnterSf",
+            ["--fn", "planFrontendCheckDispatch"],
+        ),
+        (
+            "planFrontendSdriFallback_unlocked_cold_direct",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= if (sfState == FsfUnowned && hasLockDir && hasValidKey) FfdEnterSf else FfdRunCold",
+            "= FfdRunCold",
+            ["--fn", "planFrontendSdriFallback"],
+        ),
+        (
+            "planFrontendSdriFallback_reenter_sf_when_owner",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= if (sfState == FsfUnowned && hasLockDir && hasValidKey) FfdEnterSf else FfdRunCold",
+            "= if (hasLockDir && hasValidKey) FfdEnterSf else FfdRunCold",
+            ["--fn", "planFrontendSdriFallback"],
+        ),
+        (
+            "selectBetterTipCandidate_ignore_neg_probes",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    let admissible =\n        candNegProbesClean\n        && candAllCleanEditableOk",
+            "    let admissible =\n        candAllCleanEditableOk",
+            ["--fn", "selectBetterTipCandidate"],
+        ),
+        (
+            "selectBetterTipCandidate_prefer_dirtier",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    } else if (candDirty < curDirty) {\n        true",
+            "    } else if (candDirty > curDirty) {\n        true",
+            ["--fn", "selectBetterTipCandidate"],
+        ),
+        (
+            "selectBetterTipCandidate_reject_first_dirty",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    } else if (!hasCurBest) {\n        true",
+            "    } else if (!hasCurBest) {\n        candDirty == 0",
+            ["--fn", "selectBetterTipCandidate"],
+        ),
+        (
+            "selectBetterTipCandidate_ignore_own_wt_tie",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    } else if (candDirty == curDirty) {\n        candOwnWt && !curOwnWt",
+            "    } else if (candDirty == curDirty) {\n        false",
+            ["--fn", "selectBetterTipCandidate"],
+        ),
+        (
+            "planTipRingInsert_clobber_anchor_slot0",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    let targetPos = if (isFullAnchor || !hasAnchorInSlot0) 0 else 1;",
+            "    let targetPos = 0;",
+            ["--fn", "planTipRingInsert"],
+        ),
+        (
+            "modCasEligibility_allow_unann",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= cacheEnabled && !isFreestanding && !modHasUnann && !closureHasUnannPub && !hasExternalRef",
+            "= cacheEnabled && !isFreestanding && !closureHasUnannPub && !hasExternalRef",
+            ["--fn", "modCasEligibility"],
+        ),
+        (
+            "classifyModCasProbe_allow_typed_for_core",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "} else if (artifactFound && modCasStageSatisfies(artifactStage, requiredStage) && queryDepsMatch && depPubSigsMatch) {",
+            "} else if (artifactFound && queryDepsMatch && depPubSigsMatch) {",
+            ["--fn", "classifyModCasProbe"],
+        ),
+        (
+            "classifyModCasProbe_ineligible_as_miss",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= if (!eligible) {\n    MpoIneligible",
+            "= if (!eligible) {\n    MpoMiss",
+            ["--fn", "classifyModCasProbe"],
+        ),
+        (
+            "classifyModCasProbe_skip_qdeps_check",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "} else if (artifactFound && modCasStageSatisfies(artifactStage, requiredStage) && queryDepsMatch && depPubSigsMatch) {",
+            "} else if (artifactFound && modCasStageSatisfies(artifactStage, requiredStage) && depPubSigsMatch) {",
+            ["--fn", "classifyModCasProbe"],
+        ),
+        (
+            "decideModCasPostAction_commit_on_dep_div",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= if ((hadError || substLeaked || missedDepPubDiverged) && hasAnyCacheHit) {",
+            "= if ((hadError || substLeaked) && hasAnyCacheHit) {",
+            ["--fn", "decideModCasPostAction"],
+        ),
+        (
+            "modCasCanPublish_allow_global_field_infer",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "    && eligible\n    && !usedGlobalFieldInfer\n    && hasValidKey",
+            "    && eligible\n    && hasValidKey",
+            ["--fn", "modCasCanPublish"],
+        ),
+        (
+            "modCasCanPublish_allow_typed_as_core",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= postAction == MpaCommitClean\n    && modCasStageSatisfies(completedStage, requiredStage)",
+            "= postAction == MpaCommitClean",
+            ["--fn", "modCasCanPublish"],
         ),
         (
             "vacDecideNextStep_drop_unk_retry",

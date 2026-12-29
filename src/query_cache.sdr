@@ -16,14 +16,29 @@ use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith, strIndexOfByte, strSplitChar, strJoin, intToStr}
 use std.codec.{VStr, VArr}
 use json.{stringify as jsonStringify, parse as jsonParse}
+use std.path.pathJoin
 use sys.env.getEnv
-use sys.fs.{readFile, writeFile, removeFile, fileExists, isDir, fileSize, renameFile}
+use sys.fs.{readFile, writeFile, removeFile, fileExists, isDir, fileSize, renameFile, mkdirAll}
 use sys.io.eprintLn
-use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, writeFileAtomicQuiet}
+use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, writeFileAtomicQuiet, hostFlockOpen, hostFlockClose}
 use host_path.absPath
 use cache_store.{
     genCguDir, genProjDepsDir, genSdrbuildDir, genSdriDir, genSdrmetaDir,
-    ensureActiveGen, lazyTouchCacheFile, withBuildCacheReadLock
+    sidraBuildLockDir, sidraRingLockDir, hexShard2,
+    ensureActiveGen, lazyTouchCacheFile, withBuildCacheReadLock,
+    SfHit, SfComputed, withSingleFlight,
+    ModCasStage, McsTypedOnly, McsCoreChecked,
+    FrontendCasDecision, FcdBypass, FcdExactHit, FcdIncrementalSdri, FcdFullWithModCas,
+    frontendCasDecision,
+    FrontendSfState, FsfUnowned, FsfOwner, FsfDegraded,
+    FrontendCheckDispatch, FchRunBypass, FchReturnExact, FchTryIncremental, FchEnterSf, FchRunCold,
+    FrontendFallbackDispatch, FfdEnterSf, FfdRunCold,
+    planFrontendCheckDispatch, planFrontendSdriFallback,
+    selectBetterTipCandidate, planTipRingInsert,
+    modCasEligibility,
+    ModCasProbeOutcome, MpoIneligible, MpoHit, MpoMiss, classifyModCasProbe,
+    ModCasPostAction, MpaFallbackUncached, MpaCommitClean, MpaReturnError, decideModCasPostAction,
+    modCasCanPublish
 }
 use fast_hash.{
     fastHash128Hex, isBadLineField,
@@ -32,7 +47,7 @@ use fast_hash.{
 }
 use ast.{Def, Form, Type, Scheme, ItForm, sortUniqueStrings, listContainsStr}
 use loader.{
-    PkgSpec, loaderFilePkgOwner, loaderNegativeProbes, loaderLastSnapMeta,
+    PkgSpec, loaderFilePkgOwner, loaderNegativeProbes, loaderLastSnapMeta, loaderHasOverlays,
     buildCanonSrcRootSet, exactCaseFileExistsUnderRootsCached
 }
 use diag.{
@@ -53,30 +68,35 @@ use builtins.isFreestandingMode
 use cache_bin.{
     ArtifactSpec, artifactPath, PathRelocator, mkPathRelocator,
     prLogical, prCanon, prExpand, prEncodeWarn, prDecodeWarn,
-    writeKeyedSignedFrame, readKeyedSignedFrame,
+    writeHeaderFramed, readHeaderFieldsFramed,
+    writeKeyedSignedFrame, writeKeyedSignedFrameCa, readKeyedSignedFrame, readKeyedSignedFrameCa,
     sortedMapKeys, parseNonNegInt, consumeCountedLines, hasOnlyTrailingEmpty
 }
 use build_cache.{
     CachedBuildDef, formAllSpansAllowed, writeBuildCacheFile, tryReadBuildCacheFile,
-    dedupConceptQueryDeps, computeQueryDepsFp, writeRootPubSigs, tryReadRootPubSigs,
-    computeProgramIfaceFp, computePkgEnvFpForClosure, pkgHasExternalRef, hashQualifiedDefsForFile
+    computeModPubSigsFp, writeCheckModCacheFile, tryReadCheckModCacheFile,
+    writeBuildModCacheFile, tryReadBuildModCacheFile,
+    ModDepClosureInfo, computeModDepClosures,
+    dedupConceptQueryDeps, computeQueryDepsFp,
+    computePkgEnvFpForClosure, pkgHasExternalRef
 }
 use sdri_cache.{
     SdriModEntry, SdriSnapshot, SdriInferHit, SdriHitOk, SdriHitErr, SdriFallback,
-    mkFreshnessVerifier, fvVerifyNegProbes, fvCheckFileHash, mkBaseCheckCacheCtx,
+    FreshnessVerifier, mkFreshnessVerifier, fvVerifyNegProbes, fvCheckFileHash,
+    scanSdriModFreshness, mkBaseCheckCacheCtx,
     writeSdriSnapshot, tryReadSdriSnapshot,
     writeSdriSnapshotContentAddressed, tryReadSdriSnapshotByHash,
     buildSdriSnapshotFromRun, buildSdriSnapshotFromRunEx,
     updateSdriSnapshotAfterHit, updateSdriSnapshotAfterCheckHit,
-    tryIncrementalSdriCheck
+    tryIncrementalSdriCheckWithFv
 }
 use core.rc.{DevIncRcSummary}
 use dev_cgu_cache.{
     DevCguBucketEntry, DevBucketCoreFn, DevCguSnapshot, DevFastPlan,
     writeDevBucketCoreContentAddressed, attachDevBucketCoreHashes,
     buildDevCguSnapshot, writeDevCguSnapshotContentAddressed, tryReadDevCguSnapshotByHash,
-    writeDevManifest, tryReadDevManifest,
-    tryPrepareIncrementalDevBuild, updateDevCguSnapshotAfterHit
+    writeDevManifest, tryReadDevManifest, devSnapshotAllObjsExist, findSingleDirtyBucket,
+    tryPrepareIncrementalDevBuildWithFv, updateDevCguSnapshotAfterHit
 }
 
 // ============================================================================
@@ -112,10 +132,15 @@ pub data QueryInferMode {
 
 def chkMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chk_", asExt: ".sdrmeta", asMagic: "sdrmeta-check-v6", asMaxBytes: 67108864 }
 def pkgMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "pkg_", asExt: ".sdrmeta", asMagic: "sdrmeta-pkg-v4", asMaxBytes: 67108864 }
+def cmodMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "cmod_", asExt: ".sdrmeta", asMagic: "sdrmeta-mod-v1", asMaxBytes: 67108864 }
 def bpkgSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bpkg_", asExt: ".sdrbuild", asMagic: "sdrbuild-v6", asMaxBytes: 67108864 }
-def bmodSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bmod_", asExt: ".sdrbuild", asMagic: "sdrbuild-v6", asMaxBytes: 67108864 }
-def bpubSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bpub_", asExt: ".sdrpub", asMagic: "sdrpub-v2", asMaxBytes: 16777216 }
-def sdriCheckSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "sdri_", asExt: ".sdri", asMagic: "sdri-v10", asMaxBytes: 67108864 }
+def bmodSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bmod_", asExt: ".sdrbuild", asMagic: "sdrbuild-v7", asMaxBytes: 67108864 }
+def sdriCheckSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "sdri_", asExt: ".sdri", asMagic: "sdri-v12", asMaxBytes: 67108864 }
+def chkRingSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chkring_", asExt: ".ring", asMagic: "chkring-v1", asMaxBytes: 65536 }
+def chkTipSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chktip_", asExt: ".tip", asMagic: "chktip-v1", asMaxBytes: 4096 }
+def devRingSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "devring_", asExt: ".ring", asMagic: "devring-v1", asMaxBytes: 65536 }
+def devTipSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "devtip_", asExt: ".tip", asMagic: "devtip-v1", asMaxBytes: 4096 }
+def kFrontendTipRingMax: Int = 8
 
 pub def openQueryArtifactStore(
     buildCacheDir: String, genId: String, compilerFp: String, contractMode: String, useCache: Bool
@@ -244,74 +269,235 @@ pub def computeDevCguKey(
 }
 
 // ============================================================================
-// Unified `#sdrmeta-check-v6` & `#sdrmeta-pkg-v4` Persistence
+// Cross-Worktree Bounded Tip-Ring & Per-Worktree Tip Pointers (`#chkring-v1`, `#devring-v1`)
 // ============================================================================
 
-def tryReadCheckSdrmeta(
-    cachePath: String, expectedKey: String, useProjLoader: Bool, canonRootSet: Map String Bool
-): Option (List String) =
-    readKeyedSignedFrame(cachePath, "sdrmeta-check-v6", expectedKey, 67108864, (meta, body) -> match meta {
-        Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))) ->
-            match (parseNonNegInt(fCntStr), parseNonNegInt(nCntStr), parseNonNegInt(wCntStr)) {
-                (Some(fCnt), Some(nCnt), Some(wCnt)) -> {
-                    let fv = mkFreshnessVerifier(useProjLoader, canonRootSet, false);
-                    let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
-                    let fOk = consumeCountedLines(cur, fCnt, ln -> match strSplitChar(ln, '\t') {
-                        Cons("F", Cons(expSha, Cons(expCanonRaw, Cons(fpathRaw, Nil))))
-                            if (strLen(expSha) == 32 && strLen(expCanonRaw) > 0 && strLen(fpathRaw) > 0) ->
-                            match fvCheckFileHash(fv, fpathRaw, expCanonRaw) {
-                                Some((_, h)) if (h == expSha) -> Some(()),
-                                _ -> None,
-                            },
-                        _ -> None,
-                    });
-                    let nOk = match fOk {
-                        None -> None,
-                        Some(_) -> consumeCountedLines(cur, nCnt, ln -> match strSplitChar(ln, '\t') {
-                            Cons("N", Cons(npathRaw, Nil)) if (strLen(npathRaw) > 0) ->
-                                if (fvVerifyNegProbes(fv, [npathRaw])) Some(()) else None,
-                            _ -> None,
-                        }),
-                    };
-                    let warnsOpt = match nOk {
-                        None -> None,
-                        Some(_) -> consumeCountedLines(cur, wCnt, ln ->
-                            if (strStartsWith(ln, "W\t")) match jsonParse(strSlice(ln, 2, strLen(ln))) {
-                                Ok(VStr(w)) -> Some(prDecodeWarn(fv.fvReloc, w)),
-                                _ -> None,
-                            } else None
-                        ),
-                    };
-                    match warnsOpt {
-                        Some(warns) if (hasOnlyTrailingEmpty(cur)) -> Some(warns),
-                        _ -> None,
-                    }
-                },
-                _ -> None,
-            },
+data TipRingEntry {
+    trePrimary: String,
+    treSecondary: String,
+    treIsAnchor: Bool,
+}
+
+def worktreeTipKey(domain: String, baseKey: String, useProjLoader: Bool): Option String =
+    if (!useProjLoader) None
+    else {
+        let wtCanon = getActiveCacheWorktreeRootCanon();
+        if (strLen(wtCanon) == 0) None
+        else Some(fastHash128Hex(domain + "|" + baseKey + "|" + wtCanon))
+    }
+
+def isHex32Field(s: String): Bool =
+    strLen(s) == 32 && !isBadLineField(s)
+
+def isOptionalHex32Field(s: String): Bool =
+    strLen(s) == 0 || isHex32Field(s)
+
+def readWorktreeTip(dir: String, spec: ArtifactSpec, wtKey: String): Option (String, String) =
+    readKeyedSignedFrame(artifactPath(dir, spec, wtKey), spec.asMagic, wtKey, spec.asMaxBytes, (meta, _) -> match meta {
+        Cons(pHash, Cons(sHash, Nil)) if (isOptionalHex32Field(pHash) && isOptionalHex32Field(sHash) && (strLen(pHash) == 32 || strLen(sHash) == 32)) ->
+            Some((pHash, sHash)),
         _ -> None,
     })
 
-def writeCheckSdrmetaEntries(
-    cachePath: String, chkKey: String, fileList: List (String, String, String),
-    negProbes: List String, reloc: PathRelocator, postWarns: List String
+def writeWorktreeTip(dir: String, spec: ArtifactSpec, wtKey: String, pHash: String, sHash: String): Void =
+    if (isOptionalHex32Field(pHash) && isOptionalHex32Field(sHash) && (strLen(pHash) == 32 || strLen(sHash) == 32))
+        writeKeyedSignedFrame(artifactPath(dir, spec, wtKey), spec.asMagic, wtKey, [pHash, sHash], "")
+
+def readTipRing(dir: String, spec: ArtifactSpec, baseKey: String): List TipRingEntry =
+    match readKeyedSignedFrame(artifactPath(dir, spec, baseKey), spec.asMagic, baseKey, spec.asMaxBytes, (meta, body) -> match meta {
+        Cons(cntStr, Nil) -> match parseNonNegInt(cntStr) {
+            Some(cnt) if (cnt <= kFrontendTipRingMax) -> {
+                let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
+                let rowsOpt = consumeCountedLines(cur, cnt, ln -> match strSplitChar(ln, '\t') {
+                    Cons(pHash, Cons(sHash, Cons(ancStr, Nil)))
+                        if (isOptionalHex32Field(pHash) && isOptionalHex32Field(sHash)
+                            && (strLen(pHash) == 32 || strLen(sHash) == 32)
+                            && (ancStr == "0" || ancStr == "1")) ->
+                        Some(TipRingEntry { trePrimary: pHash, treSecondary: sHash, treIsAnchor: ancStr == "1" }),
+                    _ -> None,
+                });
+                match rowsOpt {
+                    Some(rows) if (hasOnlyTrailingEmpty(cur)) -> Some(rows),
+                    _ -> None,
+                }
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }) {
+        Some(entries) -> entries,
+        None -> Nil,
+    }
+
+def writeTipRing(dir: String, spec: ArtifactSpec, baseKey: String, entries: List TipRingEntry): Void = {
+    let bodyBuf = bytesNew();
+    forEach(entries, (e: TipRingEntry) ->
+        bytesPushStr(bodyBuf, e.trePrimary + "\t" + e.treSecondary + "\t" + (if (e.treIsAnchor) "1" else "0") + "\n")
+    );
+    writeKeyedSignedFrame(
+        artifactPath(dir, spec, baseKey), spec.asMagic, baseKey,
+        [intToStr(listLen(entries))], bytesToString(bodyBuf)
+    )
+}
+
+def takeFirstN(xs: List a, n: Int): List a = {
+    let rev = cell Nil;
+    let cur = cell xs;
+    let rem = cell n;
+    while (@rem > 0) {
+        match @cur {
+            Cons(h, tl) -> { rev <- Cons(h, @rev); cur <- tl; rem <- @rem - 1 },
+            Nil -> { rem <- 0 },
+        }
+    };
+    listRev(@rev)
+}
+
+def withRingWriteLock(buildCacheDir: String, baseKey: String, body: () -> Void): Void = {
+    let lockDir = sidraRingLockDir(buildCacheDir);
+    let dirOk = match mkdirAll(lockDir) {
+        Ok(()) -> true,
+        Err(_) -> isDir(lockDir),
+    };
+    // Fail-closed on lock acquisition: private worktree tips are already persisted,
+    // so skip shared ring read-modify-write if the ring lock cannot be obtained.
+    if (dirOk) {
+        let lockPath = pathJoin(lockDir, "ring_" + hexShard2(baseKey) + ".lock");
+        // mode 2 = blocking LOCK_EX (leaf lock strictly ordered after cache.lock and sf_locks)
+        let h = hostFlockOpen(lockPath, 2);
+        if (h > 0) {
+            body();
+            let _ = hostFlockClose(h);
+            ()
+        }
+    }
+}
+
+/// Update the bounded cross-worktree tip ring under a short leaf `flock` critical section
+/// using verified `planTipRingInsert` (preserving slot 0 base anchor on incremental tips)
+/// and persist the caller's private worktree tip.
+def recordTipRingEntry(
+    buildCacheDir: String, dir: String, ringSpec: ArtifactSpec, tipSpec: ArtifactSpec,
+    baseKey: String, wtKeyOpt: Option String,
+    pHash: String, sHash: String, isFullAnchor: Bool
 ): Void = {
+    forEach(wtKeyOpt, wtKey -> writeWorktreeTip(dir, tipSpec, wtKey, pHash, sHash));
+    if (isOptionalHex32Field(pHash) && isOptionalHex32Field(sHash) && (strLen(pHash) == 32 || strLen(sHash) == 32)) {
+        withRingWriteLock(buildCacheDir, baseKey, () -> {
+            let curEntries = takeFirstN(readTipRing(dir, ringSpec, baseKey), kFrontendTipRingMax);
+            let curLen = listLen(curEntries);
+            let hasAnchor0 = match curEntries { Cons(h, _) -> h.treIsAnchor, Nil -> false };
+            let existingIdx = cell (-1);
+            let existingAnchor = cell false;
+            let idx = cell 0;
+            forEach(curEntries, (e: TipRingEntry) -> {
+                if (@existingIdx < 0 && e.trePrimary == pHash && e.treSecondary == sHash) {
+                    existingIdx <- @idx;
+                    existingAnchor <- e.treIsAnchor
+                };
+                idx <- @idx + 1
+            });
+            let (targetPos, nextCnt) = planTipRingInsert(curLen, kFrontendTipRingMax, @existingIdx, isFullAnchor, hasAnchor0);
+            let newEntry = TipRingEntry {
+                trePrimary: pHash,
+                treSecondary: sHash,
+                treIsAnchor: isFullAnchor || @existingAnchor,
+            };
+            let withoutDup =
+                if (@existingIdx < 0) curEntries
+                else listFilter(curEntries, (e: TipRingEntry) -> !(e.trePrimary == pHash && e.treSecondary == sHash));
+            let rebuilt =
+                if (targetPos == 0) takeFirstN(Cons(newEntry, withoutDup), nextCnt)
+                else match withoutDup {
+                    Cons(slot0, rest) -> takeFirstN(Cons(slot0, Cons(newEntry, rest)), nextCnt),
+                    Nil -> [newEntry],
+                };
+            writeTipRing(dir, ringSpec, baseKey, rebuilt)
+        })
+    }
+}
+
+// ============================================================================
+// Unified `#sdrmeta-check-v6` & `#sdrmeta-pkg-v4` Persistence
+// ============================================================================
+
+def parseCheckSdrmetaBodyWithFv(
+    fv: FreshnessVerifier, meta: List String, body: String
+): Option (List String) = match meta {
+    Cons(fCntStr, Cons(nCntStr, Cons(wCntStr, Nil))) ->
+        match (parseNonNegInt(fCntStr), parseNonNegInt(nCntStr), parseNonNegInt(wCntStr)) {
+            (Some(fCnt), Some(nCnt), Some(wCnt)) -> {
+                let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
+                let fOk = consumeCountedLines(cur, fCnt, ln -> match strSplitChar(ln, '\t') {
+                    Cons("F", Cons(expSha, Cons(expCanonRaw, Cons(fpathRaw, Nil))))
+                        if (strLen(expSha) == 32 && strLen(expCanonRaw) > 0 && strLen(fpathRaw) > 0) ->
+                        match fvCheckFileHash(fv, fpathRaw, expCanonRaw) {
+                            Some((_, h)) if (h == expSha) -> Some(()),
+                            _ -> None,
+                        },
+                    _ -> None,
+                });
+                let nOk = match fOk {
+                    None -> None,
+                    Some(_) -> consumeCountedLines(cur, nCnt, ln -> match strSplitChar(ln, '\t') {
+                        Cons("N", Cons(npathRaw, Nil)) if (strLen(npathRaw) > 0) ->
+                            if (fvVerifyNegProbes(fv, [npathRaw])) Some(()) else None,
+                        _ -> None,
+                    }),
+                };
+                let warnsOpt = match nOk {
+                    None -> None,
+                    Some(_) -> consumeCountedLines(cur, wCnt, ln ->
+                        if (strStartsWith(ln, "W\t")) match jsonParse(strSlice(ln, 2, strLen(ln))) {
+                            Ok(VStr(w)) -> Some(prDecodeWarn(fv.fvReloc, w)),
+                            _ -> None,
+                        } else None
+                    ),
+                };
+                match warnsOpt {
+                    Some(warns) if (hasOnlyTrailingEmpty(cur)) -> Some(warns),
+                    _ -> None,
+                }
+            },
+            _ -> None,
+        },
+    _ -> None,
+}
+
+def tryReadCheckSdrmetaCaWithFv(
+    sdrmetaDir: String, expectedKey: String, expectedSha: String, fv: FreshnessVerifier
+): Option (List String) =
+    readKeyedSignedFrameCa(sdrmetaDir, chkMetaSpec(), expectedKey, expectedSha, (meta, body) ->
+        parseCheckSdrmetaBodyWithFv(fv, meta, body)
+    )
+
+def tryReadCheckSdrmetaLegacyWithFv(
+    cachePath: String, expectedKey: String, fv: FreshnessVerifier
+): Option (List String) =
+    readKeyedSignedFrame(cachePath, "sdrmeta-check-v6", expectedKey, 67108864, (meta, body) ->
+        parseCheckSdrmetaBodyWithFv(fv, meta, body)
+    )
+
+def writeCheckSdrmetaEntriesCa(
+    sdrmetaDir: String, chkKey: String, fileList: List (String, String, String),
+    negProbes: List String, reloc: PathRelocator, postWarns: List String
+): String = {
     let bodyBuf = bytesNew();
     forEach(fileList, ((sha, canon, fp)) -> {
         bytesPushStr(bodyBuf, "F\t" + sha + "\t" + canon + "\t" + fp + "\n")
     });
     forEach(negProbes, np -> bytesPushStr(bodyBuf, "N\t" + np + "\n"));
     forEach(postWarns, w -> bytesPushStr(bodyBuf, "W\t" + jsonStringify(VStr(prEncodeWarn(reloc, w))) + "\n"));
-    writeKeyedSignedFrame(
-        cachePath, "sdrmeta-check-v6", chkKey,
+    writeKeyedSignedFrameCa(
+        sdrmetaDir, chkMetaSpec(), chkKey,
         [intToStr(listLen(fileList)), intToStr(listLen(negProbes)), intToStr(listLen(postWarns))],
         bytesToString(bodyBuf)
     )
 }
 
-def writeCheckSdrmeta(
-    cachePath: String, chkKey: String, skipSyntheticRootFid: Bool, useProjLoader: Bool, postWarns: List String
-): Void = {
+def writeCheckSdrmetaCa(
+    sdrmetaDir: String, chkKey: String, skipSyntheticRootFid: Bool, useProjLoader: Bool, postWarns: List String
+): String = {
     let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
     let seenFiles: Map String Bool = mapNew();
     let filesRev: Cell (List (String, String, String)) = cell Nil;
@@ -339,12 +525,13 @@ def writeCheckSdrmeta(
     if (any(negProbes, isBadLineField)) canCache <- false;
     let fileList = listRev(@filesRev);
     if (!skipSyntheticRootFid && listLen(fileList) == 0) canCache <- false;
-    if (@canCache) writeCheckSdrmetaEntries(cachePath, chkKey, fileList, negProbes, reloc, postWarns)
+    if (@canCache) writeCheckSdrmetaEntriesCa(sdrmetaDir, chkKey, fileList, negProbes, reloc, postWarns)
+    else ""
 }
 
-def writeCheckSdrmetaFromSdri(
-    cachePath: String, chkKey: String, snap: SdriSnapshot, useProjLoader: Bool, postWarns: List String
-): Void = {
+def writeCheckSdrmetaFromSdriCa(
+    sdrmetaDir: String, chkKey: String, snap: SdriSnapshot, useProjLoader: Bool, postWarns: List String
+): String = {
     let reloc = mkPathRelocator(useProjLoader, cachedPkgPrefix());
     let filesRev: Cell (List (String, String, String)) = cell Nil;
     let canCache = cell !any(snap.ssNegProbes, isBadLineField);
@@ -352,7 +539,8 @@ def writeCheckSdrmetaFromSdri(
         if (isBadLineField(m.smFileRelPath) || isBadLineField(m.smCanonNorm)) canCache <- false
         else filesRev <- Cons((m.smContentHash, m.smCanonNorm, m.smFileRelPath), @filesRev)
     });
-    if (@canCache) writeCheckSdrmetaEntries(cachePath, chkKey, listRev(@filesRev), snap.ssNegProbes, reloc, postWarns)
+    if (@canCache) writeCheckSdrmetaEntriesCa(sdrmetaDir, chkKey, listRev(@filesRev), snap.ssNegProbes, reloc, postWarns)
+    else ""
 }
 
 def parseJsonStringList(jtxt: String): Option (List String) = match jsonParse(jtxt) {
@@ -704,16 +892,15 @@ pub def storeInferWithPkgCache(
         let buildCompilerFp = sdrbuildCompilerFp(store.qasCompilerFp) + "|lint:" + lintFp;
         let graph = collectPkgFileGraph(extSpecs);
         let rootFidSet: Map Int Bool = mapNew();
-        if (isBuildMode) forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) -> mapInsert(rootFidSet, fid, true));
+        forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) -> mapInsert(rootFidSet, fid, true));
         let baseCc = mkBaseCheckCacheCtx(graph.pfgFilePkgTags, rootFidSet, isBuildMode);
 
         let pkgClosureHashes: Map String String = mapNew();
         let pkgTagsCell: Cell (List String) = cell Nil;
         let instListCell: Cell (List InstanceInfo) = cell Nil;
-        let instFpCell: Cell String = cell "";
-        let ifaceFpCell: Cell String = cell "";
-        let expectedPubFpCell: Cell String = cell "";
-        let modWatchRev: Cell (List (String, Int, String, String, String, String, String)) = cell Nil;
+        let modWatchRev: Cell (List (String, Int, String, ModDepClosureInfo)) = cell Nil;
+        let modHitOwnPubFp: Map Int String = mapNew();
+        let expectedMissedDepPubFp: Map Int String = mapNew();
         let adtRegCell: Cell (Map String AdtInfo) = cell mapNew();
         let conceptRegCell: Cell (Map String ConceptInfo) = cell mapNew();
         let erasedFormsByIdent: Map String Form = mapNew();
@@ -724,11 +911,12 @@ pub def storeInferWithPkgCache(
         let pkgMisses = cell 0;
         let modHits = cell 0;
         let modMisses = cell 0;
+        let modSkipped = cell 0;
         let captureRechecks = cell 0;
+        let requiredStage = if (isBuildMode) McsTypedOnly else McsCoreChecked;
 
         let onInstancesReady = (instEncoding: String, insts: List InstanceInfo) -> {
             let instFp = fastHash128Hex(instEncoding);
-            instFpCell <- instFp;
             instListCell <- insts;
             if (!isBuildMode) {
                 let tags = computePkgClosureHashes(
@@ -753,9 +941,213 @@ pub def storeInferWithPkgCache(
             }
         };
 
+        let probeRootModClosures = (
+            allDefs: List Def,
+            expandedAnnots: Map String Scheme,
+            topGlobalDeps: Map String (List String),
+            adtReg: Map String AdtInfo,
+            conceptReg: Map String ConceptInfo,
+            upPkgContentHashes: Map String String
+        ) ->
+            match (graph.pfgRootFiles, loaderLastSnapMeta()) {
+                (Cons(_, _), Some(lMeta)) -> {
+                    let modCompilerFp = "mod-cas-v1|fs:0|" + store.qasCompilerFp + "|lint:" + lintFp;
+                    let closures = computeModDepClosures(
+                        modCompilerFp, lMeta, rootFidSet, graph.pfgFilePkgTags, upPkgContentHashes,
+                        allDefs, expandedAnnots, topGlobalDeps, adtReg, conceptReg
+                    );
+                    let modKeyByFid: Map Int String = mapNew();
+                    let modEligByFid: Map Int Bool = mapNew();
+                    let modFoundByFid: Map Int Bool = mapNew();
+                    let modArtStageByFid: Map Int ModCasStage = mapNew();
+                    let modQOkByFid: Map Int Bool = mapNew();
+                    let rawMetaHits: Map Int (Bool, String, List (String, String), List (String, Bool, List String)) = mapNew();
+                    let rawBuildHits: Map Int (Bool, String, List (String, String), List CachedBuildDef) = mapNew();
+                    let candValid: Map Int Bool = mapNew();
+                    let candFidsRev: Cell (List Int) = cell Nil;
+                    let candOwnPubFp: Map Int String = mapNew();
+                    let candDepPubFps: Map Int (List (String, String)) = mapNew();
+
+                    forEach(graph.pfgRootFiles, ((fid, sfPath, canonPath, isCachedPkg, contentSha)) ->
+                        forEach(mapGet(closures, fid), (info: ModDepClosureInfo) -> {
+                            let modTag = "$mod:" + intToStr(fid);
+                            mapInsert(graph.pfgFilePkgTags, fid, modTag);
+                            let modKey = fastHash128Hex(
+                                "mod-cas-v1|" + info.mdcDepIfaceFp + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + info.mdcQualFileFp
+                            );
+                            mapInsert(modKeyByFid, fid, modKey);
+                            let eligible = modCasEligibility(
+                                store.qasUseCache, isFreestandingMode(),
+                                info.mdcModHasUnann, info.mdcClosureHasUnannPub, info.mdcHasExternalRef
+                            );
+                            mapInsert(modEligByFid, fid, eligible);
+                            if (eligible) {
+                                if (!isBuildMode) {
+                                    // `sidra check` requires `McsCoreChecked` (only `cmod` has completed Core checks;
+                                    // `bmod` from `build` is `McsTypedOnly` and is strictly rejected by `classifyModCasProbe`).
+                                    match tryReadCheckModCacheFile(artifactPath(store.qasSdrmetaDir, cmodMetaSpec(), modKey), modKey) {
+                                        Some((cClean, ownPubFp, depPubFps, qdeps, savedQDepFp, defsWithPurity)) -> {
+                                            let qOk = computeQueryDepsFp(qdeps, @instListCell, adtReg, conceptReg) == savedQDepFp;
+                                            mapInsert(modFoundByFid, fid, true);
+                                            mapInsert(modArtStageByFid, fid, McsCoreChecked);
+                                            mapInsert(modQOkByFid, fid, qOk);
+                                            match classifyModCasProbe(eligible, requiredStage, true, McsCoreChecked, qOk, true) {
+                                                MpoHit -> {
+                                                    mapInsert(rawMetaHits, fid, (cClean, ownPubFp, depPubFps, defsWithPurity));
+                                                    mapInsert(candValid, fid, true);
+                                                    mapInsert(candOwnPubFp, fid, ownPubFp);
+                                                    mapInsert(candDepPubFps, fid, depPubFps);
+                                                    candFidsRev <- Cons(fid, @candFidsRev)
+                                                },
+                                                _ -> (),
+                                            }
+                                        },
+                                        None -> {
+                                            mapInsert(modFoundByFid, fid, false);
+                                            mapInsert(modArtStageByFid, fid, McsTypedOnly);
+                                            mapInsert(modQOkByFid, fid, false)
+                                        },
+                                    }
+                                } else {
+                                    match tryReadBuildModCacheFile(artifactPath(store.qasSdrbuildDir, bmodSpec(), modKey), modKey, fid) {
+                                        Some((cClean, ownPubFp, depPubFps, qdeps, savedQDepFp, cdefs)) -> {
+                                            let qOk = computeQueryDepsFp(qdeps, @instListCell, adtReg, conceptReg) == savedQDepFp;
+                                            mapInsert(modFoundByFid, fid, true);
+                                            mapInsert(modArtStageByFid, fid, McsTypedOnly);
+                                            mapInsert(modQOkByFid, fid, qOk);
+                                            match classifyModCasProbe(eligible, requiredStage, true, McsTypedOnly, qOk, true) {
+                                                MpoHit -> {
+                                                    mapInsert(rawBuildHits, fid, (cClean, ownPubFp, depPubFps, cdefs));
+                                                    mapInsert(candValid, fid, true);
+                                                    mapInsert(candOwnPubFp, fid, ownPubFp);
+                                                    mapInsert(candDepPubFps, fid, depPubFps);
+                                                    candFidsRev <- Cons(fid, @candFidsRev)
+                                                },
+                                                _ -> (),
+                                            }
+                                        },
+                                        None -> {
+                                            mapInsert(modFoundByFid, fid, false);
+                                            mapInsert(modArtStageByFid, fid, McsTypedOnly);
+                                            mapInsert(modQOkByFid, fid, false)
+                                        },
+                                    }
+                                }
+                            }
+                        })
+                    );
+
+                    // Fixed-point dependency pubSig consistency verification across candidate hits:
+                    // any hit whose cached `depPubFps` disagrees with a cached dep's `ownPubSigsFp`
+                    // or lacks a matching dep entry is evicted fail-closed.
+                    let candFids = listRev(@candFidsRev);
+                    let changed = cell true;
+                    while (@changed) {
+                        changed <- false;
+                        forEach(candFids, fid -> if (mapContains(candValid, fid)) {
+                            match (mapGet(closures, fid), mapGet(candDepPubFps, fid)) {
+                                (Some(info), Some(depFps)) -> {
+                                    let expMap: Map String String = mapNew();
+                                    forEach(depFps, ((dmk, dfp)) -> mapInsert(expMap, dmk, dfp));
+                                    let depsOk =
+                                        listLen(depFps) == listLen(info.mdcDepMods)
+                                        && all(info.mdcDepMods, ((dmk, dfid)) -> match mapGet(expMap, dmk) {
+                                            None -> false,
+                                            Some(expFp) ->
+                                                if (mapContains(candValid, dfid)) mapGet(candOwnPubFp, dfid) == Some(expFp)
+                                                else true,
+                                        });
+                                    if (!depsOk) {
+                                        let _ = mapRemove(candValid, fid);
+                                        changed <- true
+                                    }
+                                },
+                                _ -> {
+                                    let _ = mapRemove(candValid, fid);
+                                    changed <- true
+                                },
+                            }
+                        })
+                    };
+
+                    // Register expected post-Pass-6 `ownPubSigsFp` for any missed dependency of a surviving hit;
+                    // if two surviving hits disagree on the expected `pubSigsFp` of the same missed dep, evict the second.
+                    forEach(candFids, fid -> if (mapContains(candValid, fid)) {
+                        forEach(mapGet(closures, fid), (info: ModDepClosureInfo) -> {
+                            let depFps = mapGet(candDepPubFps, fid) ?? Nil;
+                            let expMap: Map String String = mapNew();
+                            forEach(depFps, ((dmk, dfp)) -> mapInsert(expMap, dmk, dfp));
+                            let conflict = cell false;
+                            forEach(info.mdcDepMods, ((dmk, dfid)) -> if (!@conflict && !mapContains(candValid, dfid)) {
+                                match (mapGet(expMap, dmk), mapGet(expectedMissedDepPubFp, dfid)) {
+                                    (Some(expFp), Some(prevFp)) if (prevFp != expFp) -> conflict <- true,
+                                    (None, _) -> conflict <- true,
+                                    _ -> (),
+                                }
+                            });
+                            if (@conflict) {
+                                let _ = mapRemove(candValid, fid);
+                                ()
+                            } else {
+                                forEach(info.mdcDepMods, ((dmk, dfid)) -> if (!mapContains(candValid, dfid)) {
+                                    forEach(mapGet(expMap, dmk), expFp -> mapInsert(expectedMissedDepPubFp, dfid, expFp))
+                                })
+                            }
+                        })
+                    });
+
+                    // Final 3-way verified classification (MpoIneligible / MpoHit / MpoMiss):
+                    // ineligible modules (e.g. unannotated private defs) are tracked in `modSkipped`
+                    // and never inflate `modMisses` or enter `modWatchRev`.
+                    forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) ->
+                        forEach(mapGet(closures, fid), (info: ModDepClosureInfo) -> {
+                            let modTag = "$mod:" + intToStr(fid);
+                            let modKey = mapGet(modKeyByFid, fid) ?? "";
+                            let eligible = mapGet(modEligByFid, fid) ?? false;
+                            let found = mapGet(modFoundByFid, fid) ?? false;
+                            let artStage = mapGet(modArtStageByFid, fid) ?? McsTypedOnly;
+                            let qOk = mapGet(modQOkByFid, fid) ?? false;
+                            let depPubOk = mapContains(candValid, fid);
+                            match classifyModCasProbe(eligible, requiredStage, found, artStage, qOk, depPubOk) {
+                                MpoIneligible -> {
+                                    modSkipped <- @modSkipped + 1
+                                },
+                                MpoHit -> {
+                                    modHits <- @modHits + 1;
+                                    forEach(mapGet(candOwnPubFp, fid), fp -> mapInsert(modHitOwnPubFp, fid, fp));
+                                    match mapGet(rawMetaHits, fid) {
+                                        Some((cClean, _, _, defsWithPurity)) -> {
+                                            forEach(defsWithPurity, ((dn, isImp, callees)) -> {
+                                                mapInsert(baseCc.ccSkipDefs, dn, true);
+                                                mapInsert(baseCc.ccSkipPurity, dn, (isImp, callees))
+                                            });
+                                            if (cClean) mapInsert(baseCc.ccSkipConceptFiles, fid, true)
+                                        },
+                                        None -> forEach(mapGet(rawBuildHits, fid), ((cClean, _, _, cdefs)) ->
+                                            applyBuildCacheHit(baseCc, cClean, [fid], cdefs, isBuildMode)
+                                        ),
+                                    }
+                                },
+                                MpoMiss -> {
+                                    modMisses <- @modMisses + 1;
+                                    recordWatchPkgMiss(baseCc, modTag, true);
+                                    modWatchRev <- Cons((modTag, fid, modKey, info), @modWatchRev)
+                                },
+                            }
+                        })
+                    )
+                },
+                _ -> (),
+            };
+
         let onPass5Ready = (allDefs, expandedAnnots, topGlobalDeps, adtReg, adtNamesVec, conceptReg) -> {
             adtRegCell <- adtReg;
             conceptRegCell <- conceptReg;
+            let upPkgContentHashes: Map String String = mapNew();
+            let _ = computePkgClosureHashes(
+                graph, extSpecs, "mod-up-v1|$builtin", "mod-up-v1|dep",
+                "mod-cas-v1|fs:0|" + store.qasCompilerFp + "|lint:" + lintFp, _ -> "", upPkgContentHashes
+            );
             if (!isBuildMode) {
                 if (@pkgMisses > 0) {
                     let probe = probeClosureScopedBuildPkgs(
@@ -771,8 +1163,8 @@ pub def storeInferWithPkgCache(
                         })
                     })
                 };
-                let _ = recheckGlobalCaptures(topGlobalDeps, baseCc, false);
-                ()
+                probeRootModClosures(allDefs, expandedAnnots, topGlobalDeps, adtReg, conceptReg, upPkgContentHashes);
+                captureRechecks <- recheckGlobalCaptures(topGlobalDeps, baseCc, false)
             } else {
                 let probe = probeClosureScopedBuildPkgs(
                     graph, extSpecs, store.qasSdrbuildDir, buildCompilerFp,
@@ -788,53 +1180,7 @@ pub def storeInferWithPkgCache(
                         None -> { pkgMisses <- @pkgMisses + 1; if (!mapContains(probe.bprExtBlocked, pt)) recordWatchPkgMiss(baseCc, pt, true) },
                     }
                 });
-                match graph.pfgRootFiles {
-                    Nil -> (),
-                    _ -> {
-                        let upFidSet: Map Int Bool = mapNew();
-                        let upPkgHashesRev = cell Nil;
-                        forEach(sortUniqueStrings(@pkgTagsCell), pt -> {
-                            forEach(mapGet(pkgClosureHashes, pt), ch -> upPkgHashesRev <- Cons((pt, ch), @upPkgHashesRev));
-                            forEach(mapGet(graph.pfgPkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(upFidSet, fid, true)))
-                        });
-                        forEach(computeProgramIfaceFp(
-                            buildCompilerFp, @instFpCell, listRev(@upPkgHashesRev), upFidSet,
-                            allDefs, expandedAnnots, topGlobalDeps, adtReg, adtNamesVec, conceptReg
-                        ), ((ifaceFp, unannRootFids)) -> {
-                            ifaceFpCell <- ifaceFp;
-                            match tryReadRootPubSigs(artifactPath(store.qasSdrbuildDir, bpubSpec(), ifaceFp), ifaceFp) {
-                                Some((pubFp, pubMap)) -> {
-                                    baseCc.ccHasExpectedPubSigs <- true;
-                                    expectedPubFpCell <- pubFp;
-                                    forEach(vecToList(mapKeys(pubMap)), k -> forEach(mapGet(pubMap, k), v -> mapInsert(baseCc.ccExpectedPubSigs, k, v)))
-                                },
-                                None -> { baseCc.ccHasExpectedPubSigs <- false },
-                            };
-                            forEach(graph.pfgRootFiles, ((fid, sfPath, canonPath, isCachedPkg, contentSha)) ->
-                                if (!mapContains(unannRootFids, fid)) {
-                                    let qFileFp = hashQualifiedDefsForFile(allDefs, fid);
-                                    let modTag = "$mod:" + intToStr(fid);
-                                    mapInsert(graph.pfgFilePkgTags, fid, modTag);
-                                    let hitOpt =
-                                        if (@baseCc.ccHasExpectedPubSigs) {
-                                            let modKey = fastHash128Hex(
-                                                "sdrbuild-mod-v2|" + ifaceFp + "|" + @expectedPubFpCell + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
-                                            );
-                                            tryReadBuildCacheFile(artifactPath(store.qasSdrbuildDir, bmodSpec(), modKey), modKey, [fid])
-                                        } else None;
-                                    match hitOpt {
-                                        Some((cClean, _, _, cdefs)) -> { modHits <- @modHits + 1; applyBuildCacheHit(baseCc, cClean, [fid], cdefs, true) },
-                                        None -> {
-                                            modMisses <- @modMisses + 1;
-                                            recordWatchPkgMiss(baseCc, modTag, false);
-                                            modWatchRev <- Cons((modTag, fid, isCachedPkg, sfPath, canonPath, contentSha, qFileFp), @modWatchRev)
-                                        },
-                                    }
-                                }
-                            )
-                        })
-                    },
-                };
+                probeRootModClosures(allDefs, expandedAnnots, topGlobalDeps, adtReg, conceptReg, upPkgContentHashes);
                 captureRechecks <- recheckGlobalCaptures(topGlobalDeps, baseCc, true)
             }
         };
@@ -868,115 +1214,214 @@ pub def storeInferWithPkgCache(
             };
 
         diagBeginSpeculativeWarnings();
-        let checkRes = match inferProgramForCheck(rawDefs, Some(cc)) {
+        let inferRes = inferProgramForCheck(rawDefs, Some(cc));
+        // Verify that every missed dependency referenced by any cached root module kept its exact
+        // post-Pass-6 `ownPubSigsFp` (catching any inferred mode/effect/scheme divergence fail-closed!).
+        let missedDepPubDiverged = cell false;
+        match (inferRes, @snapOptCell) {
+            (Ok(_), Some(snap)) ->
+                forEach(vecToList(mapKeys(expectedMissedDepPubFp)), dfid ->
+                    if (!@missedDepPubDiverged) {
+                        let actualFp = computeModPubSigsFp(mapGet(snap.lscPubSigs, dfid) ?? Nil);
+                        if (mapGet(expectedMissedDepPubFp, dfid) != Some(actualFp)) {
+                            missedDepPubDiverged <- true
+                        }
+                    }
+                ),
+            (Ok(_), None) ->
+                if (@modHits > 0 && listLen(vecToList(mapKeys(expectedMissedDepPubFp))) > 0) {
+                    missedDepPubDiverged <- true
+                },
+            _ -> (),
+        };
+        let hasAnyHit = @pkgHits > 0 || @modHits > 0;
+        let checkRes = match inferRes {
             Err(e) -> Err(e),
-            Ok(inf) -> runPostCheck(inf),
+            Ok(inf) ->
+                if ((@cc.ccRootSigDiverged || @missedDepPubDiverged) && hasAnyHit) Ok((inf, mapNew()))
+                else runPostCheck(inf),
         };
         let infErrored = match checkRes { Err(_) -> true, Ok(_) -> false };
-        if ((@cc.ccRootSigDiverged || infErrored) && (@pkgHits > 0 || @modHits > 0)) {
-            diagDiscardSpeculativeWarnings();
-            if (!isBuildMode) {
-                let inf = inferProgram(rawDefs)?;
-                lowerToCoreForCheck(inf)?;
-                logCacheStats(() -> "[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@pkgHits) + " meta_pkg_miss=" + intToStr(@pkgMisses) + " meta_sig_fallback=1");
-                Ok((inf, None))
-            } else {
-                logCacheStats(() -> {
-                    let changes = cell 0;
-                    if (@cc.ccHasExpectedPubSigs) forEach(vecToList(mapKeys(cc.ccActualPubSigs)), k ->
-                        if (mapGet(cc.ccExpectedPubSigs, k) != mapGet(cc.ccActualPubSigs, k)) changes <- @changes + 1
+        let postAction = decideModCasPostAction(infErrored, @cc.ccRootSigDiverged, @missedDepPubDiverged, hasAnyHit);
+        match postAction {
+            MpaFallbackUncached -> {
+                diagDiscardSpeculativeWarnings();
+                if (!isBuildMode) {
+                    let inf = inferProgram(rawDefs)?;
+                    lowerToCoreForCheck(inf)?;
+                    logCacheStats(() ->
+                        "[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@pkgHits)
+                        + " meta_pkg_miss=" + intToStr(@pkgMisses)
+                        + " check_mod_hit=0 check_mod_miss=" + intToStr(@modHits + @modMisses)
+                        + " check_mod_skip=" + intToStr(@modSkipped)
+                        + " meta_sig_fallback=1"
                     );
-                    "[sidra-cache] build_pkg_hit=0 build_pkg_miss=" + intToStr(@pkgHits + @pkgMisses)
-                        + " build_mod_hit=0 build_mod_miss=" + intToStr(@modHits + @modMisses)
-                        + " mod_sig_fallback=1 mod_sig_changed=" + intToStr(@changes)
-                        + " mod_infer_error=" + (if (infErrored) "1" else "0")
-                        + " mod_subst_diverged=" + (if (@cc.ccRootSigDiverged && @changes == 0) "1" else "0")
-                        + " trial_pkg_hit=" + intToStr(@pkgHits) + " trial_mod_hit=" + intToStr(@modHits)
-                        + " capture_recheck=" + intToStr(@captureRechecks)
-                });
-                let inf = inferProgram(rawDefs)?;
-                let _ = runPostCheck(inf)?;
-                if (@ifaceFpCell != "") {
-                    let _ = removeFile(artifactPath(store.qasSdrbuildDir, bpubSpec(), @ifaceFpCell));
-                    ()
-                };
-                Ok((inf, None))
-            }
-        } else {
-            diagCommitSpeculativeWarnings();
-            let (inf, lintedDefs) = checkRes?;
-            let finalSnap = if (@cc.ccRootSigDiverged) None else @snapOptCell;
-            let forEachCleanPkg = (writeOne: (String, String, List String, Bool) -> Void) ->
-                if (@cc.ccDidObserve && !@cc.ccRootSigDiverged) {
-                    let unannMemo: Map String Bool = mapNew();
-                    forEach(@pkgTagsCell, pt -> if (mapContains(cc.ccWatchPkgs, pt) && !pkgClosureFlagged(pt, graph.pfgSpecById, cc.ccPkgHasUnann, unannMemo)) {
-                        match (mapGet(pkgClosureHashes, pt), mapGet(cc.ccRecordedDefs, pt), mapGet(cc.ccConceptClean, pt)) {
-                            (Some(ch), Some(recCell), Some(cleanCell)) -> writeOne(pt, ch, @recCell, @cleanCell),
-                            _ -> (),
-                        }
+                    Ok((inf, None))
+                } else {
+                    logCacheStats(() ->
+                        "[sidra-cache] build_pkg_hit=0 build_pkg_miss=" + intToStr(@pkgHits + @pkgMisses)
+                            + " build_mod_hit=0 build_mod_miss=" + intToStr(@modHits + @modMisses)
+                            + " build_mod_skip=" + intToStr(@modSkipped)
+                            + " mod_sig_fallback=1"
+                            + " mod_infer_error=" + (if (infErrored) "1" else "0")
+                            + " trial_pkg_hit=" + intToStr(@pkgHits) + " trial_mod_hit=" + intToStr(@modHits)
+                            + " capture_recheck=" + intToStr(@captureRechecks)
+                    );
+                    let inf = inferProgram(rawDefs)?;
+                    let _ = runPostCheck(inf)?;
+                    Ok((inf, None))
+                }
+            },
+            MpaReturnError -> {
+                diagCommitSpeculativeWarnings();
+                match checkRes {
+                    Err(e) -> Err(e),
+                    Ok((inf, _)) -> Ok((inf, None)),
+                }
+            },
+            MpaCommitClean -> {
+                diagCommitSpeculativeWarnings();
+                let (inf, lintedDefs) = checkRes?;
+                let finalSnap = if (@cc.ccRootSigDiverged || @missedDepPubDiverged) None else @snapOptCell;
+                let completedStage = if (isBuildMode) McsTypedOnly else McsCoreChecked;
+                let forEachCleanPkg = (writeOne: (String, String, List String, Bool) -> Void) ->
+                    if (@cc.ccDidObserve && !@cc.ccRootSigDiverged && !@missedDepPubDiverged) {
+                        let unannMemo: Map String Bool = mapNew();
+                        forEach(@pkgTagsCell, pt -> if (mapContains(cc.ccWatchPkgs, pt) && !pkgClosureFlagged(pt, graph.pfgSpecById, cc.ccPkgHasUnann, unannMemo)) {
+                            match (mapGet(pkgClosureHashes, pt), mapGet(cc.ccRecordedDefs, pt), mapGet(cc.ccConceptClean, pt)) {
+                                (Some(ch), Some(recCell), Some(cleanCell)) -> writeOne(pt, ch, @recCell, @cleanCell),
+                                _ -> (),
+                            }
+                        })
+                    };
+                // Precompute canonical `ownPubSigsFp` for every root module for closure-scoped CAS publishing
+                let ownPubFpByFid: Map Int String = mapNew();
+                forEach(finalSnap, (snap: LastSnapCache) ->
+                    forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) -> {
+                        let fp = match mapGet(modHitOwnPubFp, fid) {
+                            Some(h) -> h,
+                            None -> computeModPubSigsFp(mapGet(snap.lscPubSigs, fid) ?? Nil),
+                        };
+                        mapInsert(ownPubFpByFid, fid, fp)
                     })
-                };
-            if (!isBuildMode) {
-                forEachCleanPkg((_, ch, recNames, isClean) ->
-                    writePkgSdrmeta(
-                        artifactPath(store.qasSdrmetaDir, pkgMetaSpec(), ch), ch, isClean,
-                        listFilter(recNames, nm -> !mapContains(lintedDefs, nm)), cc.ccRecordedPurity
-                    )
                 );
-                logCacheStats(() -> "[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@pkgHits) + " meta_pkg_miss=" + intToStr(@pkgMisses))
-            } else {
-                let buildDefsFor = (recNames: List String, allowedFids: List Int) -> {
-                    let fidSet: Map Int Bool = mapNew();
-                    forEach(allowedFids, fid -> mapInsert(fidSet, fid, true));
-                    let outRev = cell Nil;
-                    forEach(sortUniqueStrings(recNames), nm ->
-                        if (!mapContains(dupErasedIdents, nm) && !mapContains(lintedDefs, nm)) {
-                            match (mapGet(cc.ccRecordedPurity, nm), mapGet(erasedFormsByIdent, nm)) {
-                                (Some((isImp, callees)), Some(fm)) if (formAllSpansAllowed(fm, fidSet)) ->
-                                    outRev <- Cons(CachedBuildDef { cbdIdent: nm, cbdIsImpure: isImp, cbdCallees: callees, cbdForm: fm }, @outRev),
+                let buildDepPubFpsFor = (info: ModDepClosureInfo) -> {
+                    let rev: Cell (List (String, String)) = cell Nil;
+                    let ok = cell true;
+                    forEach(info.mdcDepMods, ((dmk, dfid)) -> if (@ok) {
+                        match mapGet(ownPubFpByFid, dfid) {
+                            Some(fp) if (strLen(fp) == 32) -> rev <- Cons((dmk, fp), @rev),
+                            _ -> ok <- false,
+                        }
+                    });
+                    if (@ok) Some(listRev(@rev)) else None
+                };
+                if (!isBuildMode) {
+                    forEachCleanPkg((_, ch, recNames, isClean) ->
+                        writePkgSdrmeta(
+                            artifactPath(store.qasSdrmetaDir, pkgMetaSpec(), ch), ch, isClean,
+                            listFilter(recNames, nm -> !mapContains(lintedDefs, nm)), cc.ccRecordedPurity
+                        )
+                    );
+                    forEach(listRev(@modWatchRev), ((modTag, fid, modKey, info)) -> {
+                        let modEligNow = modCasEligibility(
+                            store.qasUseCache, isFreestandingMode(),
+                            info.mdcModHasUnann || mapContains(cc.ccPkgHasUnann, modTag),
+                            info.mdcClosureHasUnannPub, info.mdcHasExternalRef
+                        );
+                        let canPub = modCasCanPublish(
+                            postAction, completedStage, requiredStage,
+                            @cc.ccDidObserve, @cc.ccRootSigDiverged || @missedDepPubDiverged,
+                            modEligNow, mapContains(cc.ccUsedGlobalFieldInfer, fid), strLen(modKey) == 32
+                        );
+                        if (canPub) {
+                            match (mapGet(cc.ccRecordedDefs, modTag), mapGet(cc.ccConceptClean, modTag), mapGet(ownPubFpByFid, fid), buildDepPubFpsFor(info)) {
+                                (Some(recCell), Some(cleanCell), Some(ownPubFp), Some(depPubFps)) -> {
+                                    let cleanNames = sortUniqueStrings(listFilter(@recCell, nm -> !mapContains(lintedDefs, nm)));
+                                    let defsRev: Cell (List (String, Bool, List String)) = cell Nil;
+                                    let defsOk = cell true;
+                                    forEach(cleanNames, nm -> if (@defsOk) {
+                                        match mapGet(cc.ccRecordedPurity, nm) {
+                                            Some((isImp, callees)) -> defsRev <- Cons((nm, isImp, callees), @defsRev),
+                                            None -> defsOk <- false,
+                                        }
+                                    });
+                                    if (@defsOk) {
+                                        let qdeps = dedupConceptQueryDeps(match mapGet(cc.ccRecordedQueries, modTag) { Some(qc) -> @qc, None -> Nil });
+                                        let qdepFp = computeQueryDepsFp(qdeps, @instListCell, @adtRegCell, @conceptRegCell);
+                                        writeCheckModCacheFile(
+                                            artifactPath(store.qasSdrmetaDir, cmodMetaSpec(), modKey),
+                                            modKey, @cleanCell, ownPubFp, depPubFps, qdeps, qdepFp, listRev(@defsRev)
+                                        )
+                                    }
+                                },
                                 _ -> (),
                             }
                         }
-                    );
-                    listRev(@outRev)
-                };
-                forEachCleanPkg((pt, ch, recNames, isClean) -> {
-                    let sFids = sortedPkgFidsForGraph(graph, pt);
-                    let qdeps = dedupConceptQueryDeps(match mapGet(cc.ccRecordedQueries, pt) { Some(qc) -> @qc, None -> Nil });
-                    let qdepFp = computeQueryDepsFp(qdeps, @instListCell, @adtRegCell, @conceptRegCell);
-                    writeBuildCacheFile(artifactPath(store.qasSdrbuildDir, bpkgSpec(), ch), ch, isClean, sFids, qdeps, qdepFp, buildDefsFor(recNames, sFids))
-                });
-                if (@cc.ccDidObserve && !@cc.ccRootSigDiverged) {
-                    let modPubFp =
-                        if (@cc.ccHasExpectedPubSigs) @expectedPubFpCell
-                        else if (@ifaceFpCell != "") {
-                            let pairsRev: Cell (List (String, String)) = cell Nil;
-                            forEach(sortedMapKeys(cc.ccActualPubSigs), id -> forEach(mapGet(cc.ccActualPubSigs, id), enc -> pairsRev <- Cons((id, enc), @pairsRev)));
-                            writeRootPubSigs(artifactPath(store.qasSdrbuildDir, bpubSpec(), @ifaceFpCell), @ifaceFpCell, listRev(@pairsRev))
-                        } else "";
-                    if (@ifaceFpCell != "" && modPubFp != "") {
-                        forEach(listRev(@modWatchRev), ((modTag, fid, isCachedPkg, sfPath, canonPath, contentSha, qFileFp)) ->
-                            if (!mapContains(cc.ccPkgHasUnann, modTag)) {
-                                match (mapGet(cc.ccRecordedDefs, modTag), mapGet(cc.ccConceptClean, modTag)) {
-                                    (Some(recCell), Some(cleanCell)) -> {
-                                        let modKey = fastHash128Hex(
-                                            "sdrbuild-mod-v2|" + @ifaceFpCell + "|" + modPubFp + "|" + isCachedPkg + "|" + sfPath + "|" + canonPath + "|" + contentSha + "|" + qFileFp
-                                        );
-                                        writeBuildCacheFile(artifactPath(store.qasSdrbuildDir, bmodSpec(), modKey), modKey, @cleanCell, [fid], Nil, "", buildDefsFor(@recCell, [fid]))
-                                    },
+                    });
+                    logCacheStats(() ->
+                        "[sidra-cache] check=miss meta_pkg_hit=" + intToStr(@pkgHits)
+                        + " meta_pkg_miss=" + intToStr(@pkgMisses)
+                        + " check_mod_hit=" + intToStr(@modHits)
+                        + " check_mod_miss=" + intToStr(@modMisses)
+                        + " check_mod_skip=" + intToStr(@modSkipped)
+                    )
+                } else {
+                    let buildDefsFor = (recNames: List String, allowedFids: List Int) -> {
+                        let fidSet: Map Int Bool = mapNew();
+                        forEach(allowedFids, fid -> mapInsert(fidSet, fid, true));
+                        let outRev = cell Nil;
+                        forEach(sortUniqueStrings(recNames), nm ->
+                            if (!mapContains(dupErasedIdents, nm) && !mapContains(lintedDefs, nm)) {
+                                match (mapGet(cc.ccRecordedPurity, nm), mapGet(erasedFormsByIdent, nm)) {
+                                    (Some((isImp, callees)), Some(fm)) if (formAllSpansAllowed(fm, fidSet)) ->
+                                        outRev <- Cons(CachedBuildDef { cbdIdent: nm, cbdIsImpure: isImp, cbdCallees: callees, cbdForm: fm }, @outRev),
                                     _ -> (),
                                 }
                             }
-                        )
-                    }
+                        );
+                        listRev(@outRev)
+                    };
+                    forEachCleanPkg((pt, ch, recNames, isClean) -> {
+                        let sFids = sortedPkgFidsForGraph(graph, pt);
+                        let qdeps = dedupConceptQueryDeps(match mapGet(cc.ccRecordedQueries, pt) { Some(qc) -> @qc, None -> Nil });
+                        let qdepFp = computeQueryDepsFp(qdeps, @instListCell, @adtRegCell, @conceptRegCell);
+                        writeBuildCacheFile(artifactPath(store.qasSdrbuildDir, bpkgSpec(), ch), ch, isClean, sFids, qdeps, qdepFp, buildDefsFor(recNames, sFids))
+                    });
+                    forEach(listRev(@modWatchRev), ((modTag, fid, modKey, info)) -> {
+                        let modEligNow = modCasEligibility(
+                            store.qasUseCache, isFreestandingMode(),
+                            info.mdcModHasUnann || mapContains(cc.ccPkgHasUnann, modTag),
+                            info.mdcClosureHasUnannPub, info.mdcHasExternalRef
+                        );
+                        let canPub = modCasCanPublish(
+                            postAction, completedStage, requiredStage,
+                            @cc.ccDidObserve, @cc.ccRootSigDiverged || @missedDepPubDiverged,
+                            modEligNow, mapContains(cc.ccUsedGlobalFieldInfer, fid), strLen(modKey) == 32
+                        );
+                        if (canPub) {
+                            match (mapGet(cc.ccRecordedDefs, modTag), mapGet(cc.ccConceptClean, modTag), mapGet(ownPubFpByFid, fid), buildDepPubFpsFor(info)) {
+                                (Some(recCell), Some(cleanCell), Some(ownPubFp), Some(depPubFps)) -> {
+                                    let qdeps = dedupConceptQueryDeps(match mapGet(cc.ccRecordedQueries, modTag) { Some(qc) -> @qc, None -> Nil });
+                                    let qdepFp = computeQueryDepsFp(qdeps, @instListCell, @adtRegCell, @conceptRegCell);
+                                    writeBuildModCacheFile(
+                                        artifactPath(store.qasSdrbuildDir, bmodSpec(), modKey),
+                                        modKey, @cleanCell, fid, ownPubFp, depPubFps, qdeps, qdepFp, buildDefsFor(@recCell, [fid])
+                                    )
+                                },
+                                _ -> (),
+                            }
+                        }
+                    });
+                    logCacheStats(() ->
+                        "[sidra-cache] build_pkg_hit=" + intToStr(@pkgHits) + " build_pkg_miss=" + intToStr(@pkgMisses)
+                        + " build_mod_hit=" + intToStr(@modHits) + " build_mod_miss=" + intToStr(@modMisses)
+                        + " build_mod_skip=" + intToStr(@modSkipped)
+                        + " capture_recheck=" + intToStr(@captureRechecks)
+                    )
                 };
-                logCacheStats(() ->
-                    "[sidra-cache] build_pkg_hit=" + intToStr(@pkgHits) + " build_pkg_miss=" + intToStr(@pkgMisses)
-                    + " build_mod_hit=" + intToStr(@modHits) + " build_mod_miss=" + intToStr(@modMisses)
-                    + " capture_recheck=" + intToStr(@captureRechecks)
-                )
-            };
-            Ok((inf, finalSnap))
+                Ok((inf, finalSnap))
+            },
         }
     }
 }
@@ -985,6 +1430,93 @@ pub def storeInferWithPkgCache(
 // Unified `sidra check` & `--dev` Incremental CGU Store Drivers
 // ============================================================================
 
+def probeCheckCandidates(
+    store: QueryArtifactStore,
+    chkKey: String,
+    wtTipKeyOpt: Option String,
+    useProjLoader: Bool,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String,
+    failedSdriHashes: Map String Bool
+): (FreshnessVerifier, Option (List String, String, String), Option (SdriSnapshot, String, Int, Int), List TipRingEntry) = {
+    let fv = mkFreshnessVerifier(useProjLoader, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths), false);
+    let candsRev: Cell (List (String, String, Bool)) = cell Nil;
+    let seenPairs: Map String Bool = mapNew();
+    let addCand = (chkSha: String, sdriHash: String, isOwnWt: Bool) -> {
+        let pairKey = chkSha + "|" + sdriHash;
+        if (!mapContains(seenPairs, pairKey)) {
+            mapInsert(seenPairs, pairKey, true);
+            candsRev <- Cons((chkSha, sdriHash, isOwnWt), @candsRev)
+        }
+    };
+    forEach(wtTipKeyOpt, wtKey ->
+        forEach(readWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey), ((cs, sh)) -> addCand(cs, sh, true))
+    );
+    let ringEntries = readTipRing(store.qasSdriDir, chkRingSpec(), chkKey);
+    forEach(ringEntries, (e: TipRingEntry) ->
+        addCand(e.trePrimary, e.treSecondary, false)
+    );
+    let cands = listRev(@candsRev);
+
+    // 1. Exact `chk` hit scan (own worktree tip first, then shared cross-worktree ring; shared `fv` memo!)
+    let exactHit: Cell (Option (List String, String, String)) = cell None;
+    forEach(cands, ((chkSha, sdriHash, _)) ->
+        if (match @exactHit { None -> true, Some(_) -> false } && strLen(chkSha) == 32) {
+            forEach(tryReadCheckSdrmetaCaWithFv(store.qasSdrmetaDir, chkKey, chkSha, fv), warns ->
+                exactHit <- Some((warns, chkSha, sdriHash))
+            )
+        }
+    );
+    // Legacy flat-key fallback (for pre-Wave-B caches in the same generation)
+    if (match @exactHit { None -> true, Some(_) -> false }) {
+        let legChkPath = artifactPath(store.qasSdrmetaDir, chkMetaSpec(), chkKey);
+        forEach(tryReadCheckSdrmetaLegacyWithFv(legChkPath, chkKey, fv), warns ->
+            exactHit <- Some((warns, "", ""))
+        )
+    };
+
+    // 2. Minimum-dirty-count `.sdri` snapshot selection across own tip + shared ring
+    let bestSnap: Cell (Option (SdriSnapshot, String, Int, Int)) = cell None;
+    let bestDirty = cell 1000000;
+    let bestOwnWt = cell false;
+    if (match @exactHit { None -> true, Some(_) -> false }) {
+        let seenSdri: Map String Bool = mapNew();
+        let evalSnap = (snap: SdriSnapshot, snapHash: String, isOwnWt: Bool) ->
+            match scanSdriModFreshness(fv, snap, rootSpec) {
+                None -> (),
+                Some(scan) -> {
+                    let nDirty = listLen(scan.mfsDirty);
+                    let clampedDirty = if (nDirty > 1000000) 1000000 else nDirty;
+                    let clampedClean = if (scan.mfsCleanRootCount < 0) 0 else if (scan.mfsCleanRootCount > 1000000) 1000000 else scan.mfsCleanRootCount;
+                    let hasBest = match @bestSnap { Some(_) -> true, None -> false };
+                    if (selectBetterTipCandidate(
+                        hasBest, @bestDirty, @bestOwnWt,
+                        true, true, clampedDirty, clampedClean, isOwnWt, 8, 1
+                    )) {
+                        bestSnap <- Some((snap, snapHash, clampedDirty, clampedClean));
+                        bestDirty <- clampedDirty;
+                        bestOwnWt <- isOwnWt
+                    }
+                },
+            };
+        forEach(cands, ((_, sdriHash, isOwnWt)) ->
+            if (strLen(sdriHash) == 32 && !mapContains(seenSdri, sdriHash) && !mapContains(failedSdriHashes, sdriHash)) {
+                mapInsert(seenSdri, sdriHash, true);
+                forEach(tryReadSdriSnapshotByHash(store.qasSdriDir, chkKey, sdriHash), snap -> evalSnap(snap, sdriHash, isOwnWt))
+            }
+        );
+        if (match @bestSnap { None -> true, Some(_) -> false } && !mapContains(failedSdriHashes, "")) {
+            let legSdriPath = artifactPath(store.qasSdriDir, sdriCheckSpec(), chkKey);
+            forEach(tryReadSdriSnapshot(legSdriPath, chkKey), snap -> evalSnap(snap, "", false))
+        }
+    };
+    (fv, @exactHit, @bestSnap, ringEntries)
+}
+
+def tipRingHasNewEntry(entries: List TipRingEntry, beforeKeys: Map String Bool): Bool =
+    any(entries, (e: TipRingEntry) -> !mapContains(beforeKeys, e.trePrimary + "|" + e.treSecondary))
+
 pub def storeRunCheckCached(
     store: QueryArtifactStore, exePath: String, optJson: Bool, preW: List String,
     modeTag: String, label: String, useProjLoader: Bool, isMultiMod: Bool,
@@ -992,91 +1524,241 @@ pub def storeRunCheckCached(
     discoverModKeys: PkgSpec -> List String, loadDefs: () -> Result (List Def) String
 ): (String, Result Void String, List String, Bool) = {
     let useCache = store.qasUseCache;
-    let chkKey = if (useCache) computeCheckCacheKey(store.qasCompilerFp, store.qasContractMode, modeTag, label, useProjLoader, sortedMods, rootSpec, extSpecs, libPaths, discoverModKeys) else "";
-    let chkPath = if (useCache) artifactPath(store.qasSdrmetaDir, chkMetaSpec(), chkKey) else "";
-    let hitOpt = if (useCache) tryReadCheckSdrmeta(chkPath, chkKey, useProjLoader, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths)) else None;
-    match hitOpt {
-        Some(cachedW) -> {
-            logCacheStats(() -> "[sidra-cache] check=hit");
-            (label, Ok(()), listAppend(preW, cachedW), true)
-        },
-        None -> {
-            let sdriPath = if (useCache) artifactPath(store.qasSdriDir, sdriCheckSpec(), chkKey) else "";
-            let sdriRes =
-                if (useCache) match tryReadSdriSnapshot(sdriPath, chkKey) {
-                    Some(snap) -> (Some(snap), tryIncrementalSdriCheck(snap, rootSpec, extSpecs, useProjLoader, 8, 1, true)),
-                    None -> (None, SdriFallback),
-                } else (None, SdriFallback);
-            match sdriRes {
-                (Some(snap), SdriHitOk(hit)) -> {
-                    let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, useProjLoader);
-                    writeSdriSnapshot(sdriPath, updatedSnap);
-                    writeCheckSdrmetaFromSdri(chkPath, chkKey, updatedSnap, useProjLoader, hit.sihFinalWarnings);
-                    if (!optJson) diagSetCaptureWarnings(false);
-                    logCacheStats(() -> "[sidra-cache] check=sdri_hit dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys)) + " clean_mods=" + intToStr(hit.sihCleanTotalCount));
-                    (label, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
-                },
-                (_, SdriHitErr(errMsg, errs, postWarns)) -> {
-                    if (!optJson) diagSetCaptureWarnings(false);
-                    diagSetErrors(errs);
-                    logCacheStats(() -> "[sidra-cache] check=sdri_err");
-                    (label, Err(errMsg), listAppend(preW, postWarns), true)
-                },
-                _ -> {
-                    diagReset();
-                    if (useCache || optJson) diagSetCaptureWarnings(true);
-                    let loadedOpt: Cell (Option (List Def)) = cell None;
-                    let r = match loadDefs() {
-                        Ok(rawDefs) -> {
-                            loadedOpt <- Some(rawDefs);
-                            match storeInferWithPkgCache(store, exePath, QimCheckMeta, rawDefs, extSpecs) {
-                                Ok((_, snapOpt)) -> Ok(snapOpt),
-                                Err(e) -> Err(e),
-                            }
-                        },
-                        Err(e) -> Err(e),
-                    };
-                    let postW = if (optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
-                    if (useCache && !optJson) { diagSetCaptureWarnings(false); forEach(postW, w -> eprintLn(w)) };
-                    if (useCache) {
-                        match r {
-                            Ok(snapOpt) -> {
-                                writeCheckSdrmeta(chkPath, chkKey, isMultiMod, useProjLoader, postW);
-                                match (snapOpt, loaderLastSnapMeta(), @loadedOpt) {
-                                    (Some(snap), Some(meta), Some(rawDefs)) ->
-                                        forEach(buildSdriSnapshotFromRun(
-                                            chkKey, meta, rawDefs, isMultiMod, useProjLoader, loaderNegativeProbes(), postW,
-                                            snap.lscDefCaps, snap.lscInstCaps, snap.lscImpure, snap.lscPubSigs, snap.lscPurity, snap.lscSchemes
-                                        ), sdriSnap -> writeSdriSnapshot(sdriPath, sdriSnap)),
-                                    _ -> (),
-                                }
+    let freestanding = isFreestandingMode();
+    let hasOverlays = loaderHasOverlays();
+    let chkKey = if (useCache && !freestanding && !hasOverlays) computeCheckCacheKey(store.qasCompilerFp, store.qasContractMode, modeTag, label, useProjLoader, sortedMods, rootSpec, extSpecs, libPaths, discoverModKeys) else "";
+    let wtTipKeyOpt = if (strLen(chkKey) == 32) worktreeTipKey("chktip-v1", chkKey, useProjLoader) else None;
+
+    let runColdCheck = () -> {
+        diagReset();
+        if (useCache || optJson) diagSetCaptureWarnings(true);
+        let loadedOpt: Cell (Option (List Def)) = cell None;
+        let r = match loadDefs() {
+            Ok(rawDefs) -> {
+                loadedOpt <- Some(rawDefs);
+                match storeInferWithPkgCache(store, exePath, QimCheckMeta, rawDefs, extSpecs) {
+                    Ok((_, snapOpt)) -> Ok(snapOpt),
+                    Err(e) -> Err(e),
+                }
+            },
+            Err(e) -> Err(e),
+        };
+        let postW = if (optJson || useCache) vecToList(diagTakeCapturedWarnings()) else Nil;
+        if (useCache && !optJson) { diagSetCaptureWarnings(false); forEach(postW, w -> eprintLn(w)) };
+        if (useCache && !freestanding && !hasOverlays && strLen(chkKey) == 32) {
+            match r {
+                Ok(snapOpt) -> {
+                    let chkSha = writeCheckSdrmetaCa(store.qasSdrmetaDir, chkKey, isMultiMod, useProjLoader, postW);
+                    let sdriHash = match (snapOpt, loaderLastSnapMeta(), @loadedOpt) {
+                        (Some(snap), Some(meta), Some(rawDefs)) ->
+                            match buildSdriSnapshotFromRun(
+                                chkKey, meta, rawDefs, isMultiMod, useProjLoader, loaderNegativeProbes(), postW,
+                                snap.lscDefCaps, snap.lscInstCaps, snap.lscImpure, snap.lscPubSigs, snap.lscPurity, snap.lscSchemes
+                            ) {
+                                Some(sdriSnap) -> writeSdriSnapshotContentAddressed(store.qasSdriDir, sdriSnap),
+                                None -> "",
                             },
-                            Err(_) -> (),
-                        };
-                        statCacheFlush()
+                        _ -> "",
                     };
-                    (label, match r { Ok(_) -> Ok(()), Err(e) -> Err(e) }, listAppend(preW, postW), false)
+                    recordTipRingEntry(
+                        store.qasBuildCacheDir, store.qasSdriDir, chkRingSpec(), chkTipSpec(),
+                        chkKey, wtTipKeyOpt, chkSha, sdriHash, true
+                    )
                 },
+                Err(_) -> (),
+            };
+            statCacheFlush()
+        };
+        (label, match r { Ok(_) -> Ok(()), Err(e) -> Err(e) }, listAppend(preW, postW), false)
+    };
+
+    let lockDir = sidraBuildLockDir(store.qasBuildCacheDir);
+    let hasLockDir = strLen(lockDir) > 0;
+    let hasValidKey = strLen(chkKey) == 32;
+    let failedSdriHashes: Map String Bool = mapNew();
+
+    let probeAndDecide = () -> {
+        let (fv, exactOpt, snapOpt, ringEntries) =
+            if (useCache && !freestanding && !hasOverlays && hasValidKey)
+                probeCheckCandidates(store, chkKey, wtTipKeyOpt, useProjLoader, rootSpec, extSpecs, libPaths, failedSdriHashes)
+            else (mkFreshnessVerifier(useProjLoader, mapNew(), false), None, None, Nil);
+        let hasExact = match exactOpt { Some(_) -> true, None -> false };
+        let (hasSnap, dirtyCnt, cleanCnt) = match snapOpt {
+            Some((_, _, d, c)) -> (true, d, c),
+            None -> (false, 0, 0),
+        };
+        let dec = frontendCasDecision(
+            useCache, freestanding, hasOverlays, hasValidKey,
+            hasExact, hasSnap, dirtyCnt, cleanCnt, 8, 1
+        );
+        (fv, exactOpt, snapOpt, ringEntries, dec)
+    };
+
+    // Unified single execution step driven by verified `planFrontendCheckDispatch` and
+    // `planFrontendSdriFallback`. Both initial cold misses and aborted incremental attempts
+    // (`SdriFallback`) route through the exact same Single-Flight ownership path when
+    // `sfState == FsfUnowned`, while `FsfOwner` and `FsfDegraded` never re-enter SF.
+    let executeStep = (
+        sfState: FrontendSfState,
+        sfPeerHit: Bool,
+        onEnterSf: List TipRingEntry -> (String, Result Void String, List String, Bool)
+    ) -> {
+        let (fv, exactOpt, snapOpt, ringEntries, dec) = probeAndDecide();
+        let markSfHit = sfPeerHit || sfState == FsfOwner;
+        match planFrontendCheckDispatch(dec, sfState, hasLockDir, hasValidKey) {
+            FchRunBypass -> runColdCheck(),
+            FchReturnExact -> match exactOpt {
+                Some((cachedW, chkSha, sdriHash)) -> {
+                    if (strLen(chkSha) == 32) {
+                        forEach(wtTipKeyOpt, wtKey -> writeWorktreeTip(store.qasSdriDir, chkTipSpec(), wtKey, chkSha, sdriHash))
+                    };
+                    logCacheStats(() -> "[sidra-cache] check=hit" + (if (markSfHit) " sf_hit=1" else ""));
+                    (label, Ok(()), listAppend(preW, cachedW), true)
+                },
+                None -> runColdCheck(),
+            },
+            FchTryIncremental -> match snapOpt {
+                Some((snap, snapHash, _, _)) -> match tryIncrementalSdriCheckWithFv(fv, snap, rootSpec, extSpecs, useProjLoader, 8, 1, true) {
+                    SdriHitOk(hit) -> {
+                        let updatedSnap = updateSdriSnapshotAfterCheckHit(snap, hit, useProjLoader);
+                        let newSdriHash = writeSdriSnapshotContentAddressed(store.qasSdriDir, updatedSnap);
+                        let newChkSha = writeCheckSdrmetaFromSdriCa(store.qasSdrmetaDir, chkKey, updatedSnap, useProjLoader, hit.sihFinalWarnings);
+                        recordTipRingEntry(
+                            store.qasBuildCacheDir, store.qasSdriDir, chkRingSpec(), chkTipSpec(),
+                            chkKey, wtTipKeyOpt, newChkSha, newSdriHash, false
+                        );
+                        if (!optJson) diagSetCaptureWarnings(false);
+                        logCacheStats(() ->
+                            "[sidra-cache] check=sdri_hit dirty_mods=" + intToStr(listLen(hit.sihDirtyKeys))
+                            + " clean_mods=" + intToStr(hit.sihCleanTotalCount)
+                            + (if (sfPeerHit) " sf_hit=1" else "")
+                        );
+                        (label, Ok(()), listAppend(preW, hit.sihFinalWarnings), true)
+                    },
+                    SdriHitErr(errMsg, errs, postWarns) -> {
+                        if (!optJson) diagSetCaptureWarnings(false);
+                        diagSetErrors(errs);
+                        logCacheStats(() -> "[sidra-cache] check=sdri_err" + (if (sfPeerHit) " sf_hit=1" else ""));
+                        (label, Err(errMsg), listAppend(preW, postWarns), true)
+                    },
+                    SdriFallback -> {
+                        diagReset();
+                        if (!optJson) diagSetCaptureWarnings(false);
+                        mapInsert(failedSdriHashes, snapHash, true);
+                        match planFrontendSdriFallback(sfState, hasLockDir, hasValidKey) {
+                            FfdEnterSf -> onEnterSf(ringEntries),
+                            FfdRunCold -> runColdCheck(),
+                        }
+                    },
+                },
+                None -> match planFrontendSdriFallback(sfState, hasLockDir, hasValidKey) {
+                    FfdEnterSf -> onEnterSf(ringEntries),
+                    FfdRunCold -> runColdCheck(),
+                },
+            },
+            FchEnterSf -> onEnterSf(ringEntries),
+            FchRunCold -> runColdCheck(),
+        }
+    };
+
+    let enterSf = (initialRing: List TipRingEntry) -> {
+        let checkedRingKeys: Map String Bool = mapNew();
+        forEach(initialRing, (e: TipRingEntry) ->
+            mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
+        );
+        let isPeerUsable = () -> {
+            let curRing = readTipRing(store.qasSdriDir, chkRingSpec(), chkKey);
+            if (!tipRingHasNewEntry(curRing, checkedRingKeys)) false
+            else {
+                forEach(curRing, (e: TipRingEntry) ->
+                    mapInsert(checkedRingKeys, e.trePrimary + "|" + e.treSecondary, true)
+                );
+                let (_, _, _, _, peerDec) = probeAndDecide();
+                peerDec == FcdExactHit
             }
-        },
-    }
+        };
+        let noReenter = (_: List TipRingEntry) -> runColdCheck();
+        match withSingleFlight(lockDir, chkKey, 120000, isPeerUsable, () -> executeStep(FsfOwner, false, noReenter)) {
+            SfHit(_) -> executeStep(FsfDegraded, true, noReenter),
+            SfComputed(coldRes) -> coldRes,
+        }
+    };
+
+    executeStep(FsfUnowned, false, enterSf)
 }
 
 pub def storeTryLoadDevFastPlan(
     store: QueryArtifactStore, devKey: String, rootSpec: PkgSpec, extSpecs: List PkgSpec, debugInfo: Bool
-): Option (SdriSnapshot, DevFastPlan) =
-    match tryReadDevManifest(store.qasSdriDir, devKey) {
-        Some((sdriHash, devHash)) ->
-            match (tryReadDevCguSnapshotByHash(store.qasSdriDir, devKey, devHash), tryReadSdriSnapshotByHash(store.qasSdriDir, devKey, sdriHash)) {
-                (Some(devSnap), Some(sdriSnap)) ->
-                    match tryPrepareIncrementalDevBuild(devSnap, sdriSnap, rootSpec, extSpecs, store.qasCguDir, store.qasSdriDir, store.qasContractMode, debugInfo) {
-                        Some(plan) -> Some((sdriSnap, plan)),
-                        None -> None,
+): Option (SdriSnapshot, DevFastPlan) = {
+    let wtTipKeyOpt = worktreeTipKey("devtip-v1", devKey, true);
+    let candsRev: Cell (List (String, String, Bool)) = cell Nil;
+    let seenPairs: Map String Bool = mapNew();
+    let addCand = (sh: String, dh: String, isOwnWt: Bool) -> {
+        let pk = sh + "|" + dh;
+        if (strLen(sh) == 32 && strLen(dh) == 32 && !mapContains(seenPairs, pk)) {
+            mapInsert(seenPairs, pk, true);
+            candsRev <- Cons((sh, dh, isOwnWt), @candsRev)
+        }
+    };
+    forEach(wtTipKeyOpt, wtKey ->
+        forEach(readWorktreeTip(store.qasSdriDir, devTipSpec(), wtKey), ((sh, dh)) -> addCand(sh, dh, true))
+    );
+    forEach(readTipRing(store.qasSdriDir, devRingSpec(), devKey), (e: TipRingEntry) ->
+        addCand(e.trePrimary, e.treSecondary, false)
+    );
+    forEach(tryReadDevManifest(store.qasSdriDir, devKey), ((sh, dh)) -> addCand(sh, dh, false));
+
+    let fv = mkFreshnessVerifier(true, buildCanonSrcRootSet(rootSpec, extSpecs, Nil), false);
+    let bestCand: Cell (Option (DevCguSnapshot, SdriSnapshot, String, String)) = cell None;
+    let bestDirty = cell 1000000;
+    let bestOwnWt = cell false;
+
+    forEach(listRev(@candsRev), ((sh, dh, isOwnWt)) ->
+        if (@bestDirty > 0) {
+            match (tryReadDevCguSnapshotByHash(store.qasSdriDir, devKey, dh), tryReadSdriSnapshotByHash(store.qasSdriDir, devKey, sh)) {
+                (Some(devSnap), Some(sdriSnap)) if (devSnapshotAllObjsExist(devSnap, store.qasCguDir)) ->
+                    match scanSdriModFreshness(fv, sdriSnap, rootSpec) {
+                        None -> (),
+                        Some(scan) -> {
+                            let nDirty = listLen(scan.mfsDirty);
+                            let clampedDirty = if (nDirty > 1000000) 1000000 else nDirty;
+                            let clampedClean = if (scan.mfsCleanRootCount < 0) 0 else if (scan.mfsCleanRootCount > 1000000) 1000000 else scan.mfsCleanRootCount;
+                            let bucketOk =
+                                if (nDirty == 0) true
+                                else match findSingleDirtyBucket(devSnap.dcsBuckets, listMap(scan.mfsDirty, ((m, _, _)) -> m.smKey)) {
+                                    Some(_) -> true,
+                                    None -> false,
+                                };
+                            let hasBest = match @bestCand { Some(_) -> true, None -> false };
+                            if (selectBetterTipCandidate(
+                                hasBest, @bestDirty, @bestOwnWt,
+                                true, bucketOk, clampedDirty, clampedClean, isOwnWt, 8, 1
+                            )) {
+                                bestCand <- Some((devSnap, sdriSnap, sh, dh));
+                                bestDirty <- clampedDirty;
+                                bestOwnWt <- isOwnWt
+                            }
+                        },
                     },
-                _ -> None,
+                _ -> (),
+            }
+        }
+    );
+
+    match @bestCand {
+        Some((devSnap, sdriSnap, sh, dh)) ->
+            match tryPrepareIncrementalDevBuildWithFv(fv, devSnap, sdriSnap, rootSpec, extSpecs, store.qasCguDir, store.qasSdriDir, store.qasContractMode, debugInfo) {
+                Some(plan) -> {
+                    if (@bestDirty == 0) {
+                        forEach(wtTipKeyOpt, wtKey -> writeWorktreeTip(store.qasSdriDir, devTipSpec(), wtKey, sh, dh))
+                    };
+                    Some((sdriSnap, plan))
+                },
+                None -> None,
             },
         None -> None,
     }
+}
 
 pub def previewDevFastSdri(sdriSnap: SdriSnapshot, hit: SdriInferHit): SdriSnapshot =
     updateSdriSnapshotAfterHit(sdriSnap, hit.sihUpdatedHashes, hit.sihRecordedPurity, true, hit.sihFinalWarnings)
@@ -1093,7 +1775,12 @@ pub def storeCommitDevFastHit(
     };
     let updatedSdri = updateSdriSnapshotAfterHit(sdriSnap, hit.sihUpdatedHashes, hit.sihRecordedPurity, true, hit.sihFinalWarnings);
     let updatedDev = updateDevCguSnapshotAfterHit(devSnap, targetBkt, newObjBase, newCoreHash, partialProg, hit.sihDirtyKeys, dirtyNames, dirtyLifted, updatedCoreOpt, updatedRcSummary);
-    writeDevManifest(store.qasSdriDir, devKey, writeSdriSnapshotContentAddressed(store.qasSdriDir, updatedSdri), writeDevCguSnapshotContentAddressed(store.qasSdriDir, updatedDev));
+    let sdriHash = writeSdriSnapshotContentAddressed(store.qasSdriDir, updatedSdri);
+    let devHash = writeDevCguSnapshotContentAddressed(store.qasSdriDir, updatedDev);
+    recordTipRingEntry(
+        store.qasBuildCacheDir, store.qasSdriDir, devRingSpec(), devTipSpec(),
+        devKey, worktreeTipKey("devtip-v1", devKey, true), sdriHash, devHash, false
+    );
     updatedSdri
 }
 
@@ -1116,7 +1803,13 @@ pub def storePublishDevSnapshots(
                         mapInsert(coreHashes, bName, writeDevBucketCoreContentAddressed(store.qasSdriDir, devKey, bName, entries, debugInfo))
                     ));
                     let dSnap = attachDevBucketCoreHashes(dSnap0, coreHashes);
-                    writeDevManifest(store.qasSdriDir, devKey, writeSdriSnapshotContentAddressed(store.qasSdriDir, sSnap), writeDevCguSnapshotContentAddressed(store.qasSdriDir, dSnap))
+                    let sdriHash = writeSdriSnapshotContentAddressed(store.qasSdriDir, sSnap);
+                    let devHash = writeDevCguSnapshotContentAddressed(store.qasSdriDir, dSnap);
+                    recordTipRingEntry(
+                        store.qasBuildCacheDir, store.qasSdriDir, devRingSpec(), devTipSpec(),
+                        devKey, worktreeTipKey("devtip-v1", devKey, true), sdriHash, devHash, true
+                    );
+                    writeDevManifest(store.qasSdriDir, devKey, sdriHash, devHash)
                 },
                 _ -> (),
             }
