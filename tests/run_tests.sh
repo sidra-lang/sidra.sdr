@@ -12976,19 +12976,13 @@ data Counter {
     Counter { cnt: Cell Int },
 }
 
-def bump(c: Cell Int, delta: Int): Void
-    requires delta >= 0
-    ensures @c == old(@c) + delta
-= c <- @c + delta
+def bump(acc: Cell Int, i: Cell Int): Void
+    requires @i >= 0
+    ensures @acc == old(@acc) + old(@i)
+= acc <- @acc + @i
 
-def sumTo(n: Int): Int = {
-    let acc = for (acc = 0, i = 1) {
-        if (i <= n) {
-            let acc = acc + i;
-            continue(acc, i + 1)
-        } else acc
-    };
-    acc
+def sumTo(n: Int): Int = for (acc = 0, i = 1) {
+    if (i <= n) continue(acc + i, i + 1) else acc
 }
 
 def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
@@ -12996,7 +12990,7 @@ def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
 def main(): Void = {
     let s = sumTo(10);
     let box = Counter { cnt: cell 5 };
-    bump(box.cnt, 7);
+    bump(box.cnt, cell 7);
     let nested = cell (cell 42);
     let flag = cell false;
     let inv = !@flag;

@@ -797,13 +797,15 @@ use std.str.intToStr
 pub def rotateJoin(k: Int, a: String, b: String, c: String, acc: Int): Int =
     if (k <= 0) acc + strLen(a) + strLen(b) + strLen(c)
     else {
-        let localC = for (localC = k, fnSlot = ((m: Int) -> strLen(a) + m), j = 0) {
+        // The mutable closure slot keeps a stack-local binding live across
+        // both calls. That is what exercises the outer tail-call lowering.
+        let fnSlot = cell ((m: Int) -> strLen(a) + m);
+        let localC = for (total = k, j = 0) {
             if (j < 2) {
-                let fnSlot = if (j == 1)  ((m: Int) -> strLen(a) + m + 1) else fnSlot;
-                let f = fnSlot;
-                let localC = localC + f(j) + f(j + 1);
-                continue(localC, fnSlot, j + 1)
-            } else localC
+                if (j == 1) fnSlot <- ((m: Int) -> strLen(a) + m + 1);
+                let f = @fnSlot;
+                continue(total + f(j) + f(j + 1), j + 1)
+            } else total
         };
         let nextAcc = acc + localC;
         if ((k & 1) == 0) rotateJoin(k - 1, b, c, a, nextAcc)
@@ -842,6 +844,8 @@ assert m_fn, "missing rotateJoin in p2_1_param_joinrec.core"
 rj = m_fn.group(0)
 m = re.search(r'\(joinrec\s+"\.tr_loop_\d+"\s+\(("[^"]+"\s+){4}"[^"]+"\)', rj)
 assert m, f"expected 5-param joinrec in rotateJoin:\n{rj[:600]}"
+assert '(fn-stack "rotateJoin" "fnSlot")' in core, "only the closure slot should require stack storage"
+assert re.search(r'\(joinrec\s+"\.jp_state_\d+"\s+\("total" "j"\)', rj), "missing two-parameter state loop"
 assert "(make_cls " in rj or "(lam " in rj, f"expected non-inlined closure inside rotateJoin:\n{rj[:600]}"
 PY
 

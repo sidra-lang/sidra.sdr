@@ -57,6 +57,14 @@ pub def sumArrRev(a: MutArray Int): Int = {
     acc
 }
 
+// Reverse induction through a named upper bound and a different parameter order.
+pub def sumArrRevNamed(a: MutArray Int): Int = {
+    let start = arrayLen(a) - 1;
+    for (acc = 0, i = start) {
+        if (i >= 0) continue(acc + arrayGet(a, i), i - 1) else acc
+    }
+}
+
 pub def sumStrWhile(s: String): Int = {
     let acc = for (i = 0, acc = 0) {
         if (i < strLen(s)) {
@@ -127,6 +135,7 @@ def main(): Void = {
     let r1 = sumArrWhile(a);
     let r2 = fillAndReadImm(5);
     let r3 = sumArrRev(a);
+    if (sumArrRevNamed(a) != r3) panic("reverse induction mismatch");
     let r4 = sumStrWhile("ABC");
     let r5 = guardIfAnd(a, 2);
     let r6 = guardIfAnd(a, 9);
@@ -170,7 +179,7 @@ for block in txt.split("\ndefine ")[1:]:
     funcs[nm] = body.split("\n}", 1)[0]
 
 zero_oob_targets = [
-    "sumArrWhile", "sumArrRev", "sumStrWhile",
+    "sumArrWhile", "sumArrRev", "sumArrRevNamed", "sumStrWhile",
     "guardIfAnd", "guardEarlyExit", "guardSeqPanic",
     "guardNestedAndOffset", "guardAddNoOverflow",
 ]
@@ -260,6 +269,18 @@ assert_eq "p79_bce_freestanding" "706" "$("$TMP_DIR/p79_fs$EXE_EXT")"
 cat > "$TMP_DIR/p79_bce_neg.sdr" << 'EOF'
 use std.str.intToStr
 use sys.env.{argCount, argAt}
+
+// The initial length belongs to the outer array. The loop parameter
+// shadows it with a different, shorter array.
+pub def revDifferentArray(a: MutArray Int, other: MutArray Int): Int =
+    for (a = other, i = arrayLen(a) - 1, acc = 0) {
+        if (i >= 0) continue(a, i - 1, acc + arrayGet(a, i)) else acc
+    }
+
+pub def revAtLength(a: MutArray Int): Int =
+    for (i = arrayLen(a), acc = 0) {
+        if (i >= 0) continue(i - 1, acc + arrayGet(a, i)) else acc
+    }
 
 def negIdx(a: MutArray Int): Int = arrayGet(a, -1)
 
@@ -452,7 +473,9 @@ def main(): Void = {
     let mode = if (argCount() > 1) argAt(1) else "none";
     let a = arrayNew(3, 11);
     let res =
-        if (mode == "neg") negIdx(a)
+        if (mode == "rev_other") revDifferentArray(a, arrayNew(1, 7))
+        else if (mode == "rev_length") revAtLength(a)
+        else if (mode == "neg") negIdx(a)
         else if (mode == "eqlen") eqLenIdx(a)
         else if (mode == "after_inc") readAfterInc(a)
         else if (mode == "escape_fn") escapedCell(a)
@@ -490,6 +513,7 @@ for block in txt.split("\ndefine ")[1:]:
     funcs[nm] = body.split("\n}", 1)[0]
 
 must_keep_oob = [
+    "revDifferentArray", "revAtLength",
     "negIdx", "eqLenIdx", "readAfterInc", "escapedCell",
     "escapedViaClosure", "stepTwoWrap", "shadowVar",
     "overflowGuardAdd", "nestedWhileMut",
@@ -504,13 +528,13 @@ for t in must_keep_oob:
         oob = funcs[k].count("sdr_bounds_fail64")
         assert oob >= 1, f"SAFETY BUG: {k} elided sdr_bounds_fail64 (got {oob})"
 PYEOF
-echo "PASS [p79_bce_neg_ir_retained]: all 18 adversarial kernels retained @sdr_bounds_fail64"
+echo "PASS [p79_bce_neg_ir_retained]: all 20 negative cases retained @sdr_bounds_fail64"
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p79_bce_neg$EXE_EXT" "$TMP_DIR/p79_bce_neg.sdr"
 assert_eq "p79_bce_neg_baseline_ok" "42" "$("$TMP_DIR/p79_bce_neg$EXE_EXT")"
 
-for case_name in neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while neg_mask subzero_mask lhs_effect_mask inc_wrap dec_wrap match_guard trmc_shadow while_cond_mut lhs_add_neg_mask; do
+for case_name in rev_other rev_length neg eqlen after_inc escape_fn escape_cls step2 shadow ovf_add nested_while neg_mask subzero_mask lhs_effect_mask inc_wrap dec_wrap match_guard trmc_shadow while_cond_mut lhs_add_neg_mask; do
     set +e
     "$TMP_DIR/p79_bce_neg$EXE_EXT" "$case_name" >"$TMP_DIR/neg_out.txt" 2>"$TMP_DIR/neg_err.txt"
     rc=$?

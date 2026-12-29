@@ -1187,6 +1187,7 @@ def _submit_d1_tasks(
             sidra, "verify", "--json", "--solver", z3_bin,
             "--src-root", str(repo_root),
             "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe", "--fn", "relSubDivBoundsSound",
+            "--fn", "initialStrictSlackSound",
             "--fn", "windowSymbolicSafeSound", "--fn", "grid2dSymbolicSafeSound", "--fn", "reverseSymbolicSafeSound",
             str(w2a_thms),
         ])
@@ -1295,6 +1296,12 @@ def _submit_d1_tasks(
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
+    rel = (repo_root / "src/core/facts/rel.sdr").read_text(encoding="utf-8")
+    slack = rel[rel.index("pub verified def initialStrictSlack("):].split("\n\n", 1)[0]
+    assert slack.count("else (0 - off) - 1") == 1
+    futs.append(pool.submit(_d1_run_inline_mutant, "reverse_index_slack",
+                            slack.replace("else (0 - off) - 1", "else 0 - off")))
+
     state_src = (repo_root / "src/ast/state_for.sdr").read_text(encoding="utf-8")
     for label, old, new in [
         ("state_tuple", "else name && (eq || colon)", "else name"),
@@ -1312,6 +1319,7 @@ def _submit_d1_tasks(
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
     for sh_path, sh_fns, min_obs in [
+        (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
         (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError"], 12),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
