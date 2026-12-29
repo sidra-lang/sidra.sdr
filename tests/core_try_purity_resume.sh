@@ -150,13 +150,13 @@ def sumScaled(s: String, n: Int): Int
     requires strLen(s) > 0 && n >= 0
     ensures r -> r >= 0
 = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        acc <- @acc + strLen(s);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let acc = acc + strLen(s);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def main(): Void = printLn(intToStr(sumScaled("hello", 6)))

@@ -215,11 +215,11 @@ class ProgramGen:
 
         iters = self.rng.randint(2, 5)
         body += [
-            "let i_loop = cellNew(0);",
-            f"while (cellGet(i_loop) < {iters}) {{",
-            "    let cur = cellGet(i_loop);",
-            f"    cellSet(c_stack, cellGet(c_stack) + {self.gen_int_expr(env, 2)});",
-            "    cellSet(i_loop, cur + 1)",
+            "for (cur = 0) {",
+            f"    if (cur < {iters}) {{",
+            f"        cellSet(c_stack, cellGet(c_stack) + {self.gen_int_expr(env, 2)});",
+            "        continue(cur + 1)",
+            "    }",
             "};",
             f"let hof_res = applyN({self.rng.randint(1, 4)}, {self.gen_int_expr(env, 1)}, f_cap);",
         ]
@@ -274,35 +274,25 @@ def makeCurried(base: Int, c: Cell Int): Int -> Int -> Int =
         (x * 3) ^ (y + cellGet(c))
     }}
 
-def whileWithQuestion(limit: Int, stopAt: Int, side: Cell Int): Result Int Int = {{
-    let i = cellNew(0);
-    let acc = cellNew(1);
-    while (cellGet(i) < limit) {{
-        let cur = cellGet(i);
-        let step = if (cur == stopAt) Err(cur * 100 + cellGet(acc)) else Ok(cur + 3);
-        let v = step?;
-        cellSet(acc, cellGet(acc) * 5 + v);
-        cellSet(side, cellGet(side) ^ v);
-        cellSet(i, cur + 1)
-    }};
-    Ok(cellGet(acc))
-}}
+def loopWithQuestion(limit: Int, stopAt: Int, side: Cell Int): Result Int Int =
+    for (cur = 0, acc = 1) {{
+        if (cur >= limit) Ok(acc)
+        else {{
+            let step = if (cur == stopAt) Err(cur * 100 + acc) else Ok(cur + 3);
+            let v = step?;
+            side <- @side ^ v;
+            continue(cur + 1, acc * 5 + v)
+        }}
+    }}
 
 def contractLoop(n: Int): Int
     requires n >= 0
     ensures res -> res >= 0
-= {{
-    let i = cellNew(0);
-    let acc = cellNew(0);
-    while (cellGet(i) < n)
-        invariant cellGet(i) >= 0 && cellGet(i) <= n && cellGet(acc) >= 0
-        decreases n - cellGet(i)
-    {{
-        let cur = cellGet(i);
-        cellSet(acc, cellGet(acc) + (cur & 7));
-        cellSet(i, cur + 1)
-    }};
-    cellGet(acc)
+= for (i = 0, acc = 0)
+    invariant i >= 0 && i <= n && acc >= 0
+    decreases n - i
+{{
+    if (i < n) continue(i + 1, acc + (i & 7)) else acc
 }}
 
 pub def compute(): String = {{
@@ -320,7 +310,7 @@ pub def compute(): String = {{
     let sc_res = (if (sc_b) 1 else 0) + cellGet(sc_cell);
 
     let q_side = cellNew(0);
-    let q_res = match whileWithQuestion({n_iters}, {early_stop}, q_side) {{
+    let q_res = match loopWithQuestion({n_iters}, {early_stop}, q_side) {{
         Ok(v) -> v ^ cellGet(q_side),
         Err(e) -> (e * 7) ^ cellGet(q_side),
     }};

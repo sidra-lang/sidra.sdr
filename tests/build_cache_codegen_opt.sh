@@ -73,14 +73,14 @@ pub def runAll(k: Int): Int =
     + modSum_4(k) + modSum_5(k) + modSum_6(k) + modSum_7(k)
 
 pub def loopAlloc(n: Int): Int = {
-    let cur = cell CEnd;
-    let i = cell 0;
-    while (@i < n) {
-        let idx = @i;
-        cur <- CLink(idx, @cur);
-        i <- idx + 1
+    let cur = for (cur = CEnd, i = 0) {
+        if (i < n) {
+            let idx = i;
+            let cur = CLink(idx, cur);
+            continue(cur, idx + 1)
+        } else cur
     };
-    match @cur {
+    match cur {
         CLink(a, _) -> a,
         CEnd -> 0,
     }
@@ -534,26 +534,26 @@ PYEOF
 use std.conc.{fiberSpawn, fiberAwait, fiberYield}
 data BoxI { BI(Int, BoxI), BNil }
 def pureAllocLoop(n: Int): BoxI = {
-    let i = cell 0;
-    let acc: Cell BoxI = cell BNil;
-    while (@i < n) {
-        let cur = @i;
-        acc <- BI(cur, @acc);
-        i <- cur + 1
+    let acc = for (i = 0, acc: BoxI = BNil) {
+        if (i < n) {
+            let cur = i;
+            let acc = BI(cur, acc);
+            continue(cur + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 def suspAllocLoop(n: Int): BoxI = {
-    let i = cell 0;
-    let acc: Cell BoxI = cell BNil;
-    while (@i < n) {
-        let cur = @i;
-        let b = BI(cur, @acc);
-        fiberYield();
-        acc <- BI(cur + 1, b);
-        i <- cur + 1
+    let acc = for (i = 0, acc: BoxI = BNil) {
+        if (i < n) {
+            let cur = i;
+            let b = BI(cur, acc);
+            fiberYield();
+            let acc = BI(cur + 1, b);
+            continue(cur + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 def main(): Void = {
     let f = fiberSpawn(() -> {
@@ -766,10 +766,9 @@ use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}
 pub def callback(x: Int): Int = x + 7
 pub def callback2(x: Int): Int = x + 9
 pub def address(x: Int): Int = {
-    let s = cell x;
-    while (@s < 0) { s <- @s + 1 };
+    let s = for (s = x) { if (s < 0) continue(s + 1) else s };
     let p = fnPtrTyped(callback);
-    toInt(fnPtrRaw(p)) + @s - x
+    toInt(fnPtrRaw(p)) + s - x
 }
 pub def address2(): Int = toInt(fnPtrRaw(fnPtrTyped(callback2)))
 EOF

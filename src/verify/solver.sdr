@@ -8,8 +8,8 @@ use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
-use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strIndexOfByte, strSplitChar, strJoin, strTrim}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strContains, strIndexOfByte, strSplitChar, strJoin, strTrim}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapClear}
 use verify.solver.session.{SolverSession, selectSolver, proofEntry, hasProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
 use verify.solver.bv64_nia.bv64QueryToNia
@@ -435,10 +435,264 @@ pub data CallFacts {
     noUnfold: Map String Bool,
     readsHeap: Map String Bool,
 }
+pub data LoopEntryEdgeAction {
+    LeaEnterHeader,
+    LeaExitOuter,
+    LeaFailClosed,
+} : Eq
+
+pub data LoopEntryPlan {
+    LepSkipLoop,
+    LepEnterInduction,
+    LepUnknown,
+} : Eq
+
+pub data JoinBindAction {
+    JbaBindParam,
+    JbaDone,
+    JbaArityMismatch,
+} : Eq
+
+pub data LoopEntryState {
+    lesParamCount: Int,
+    lesHeaderEdges: Int,
+    lesOuterEdges: Int,
+    lesFailClosed: Bool,
+    lesLastAction: LoopEntryEdgeAction,
+}
+
+pub verified def classifyEntryJumpEdge(
+    foundTarget: Bool,
+    isHeaderTarget: Bool,
+    isKnownReach: Bool,
+    paramCount: Int,
+    argCount: Int
+): LoopEntryEdgeAction
+    requires paramCount >= 0 && argCount >= 0
+    ensures r -> (r == LeaEnterHeader) == (foundTarget && isHeaderTarget && isKnownReach && argCount == paramCount)
+    ensures r -> (r == LeaExitOuter) == (foundTarget && !isHeaderTarget && isKnownReach && argCount == paramCount)
+    ensures r -> (r == LeaFailClosed) == (!foundTarget || !isKnownReach || argCount != paramCount)
+    ensures r -> !isHeaderTarget ==> r != LeaEnterHeader
+= if (!foundTarget || !isKnownReach || argCount != paramCount) LeaFailClosed
+  else if (isHeaderTarget) LeaEnterHeader
+  else LeaExitOuter
+
+/// Compute the exact target-relative path delta length for a jump edge landing at
+/// a forward join frame opened at `targetBaseLen`. Crossing an enclosing loop header
+/// at `loopEntryBaseLen` MUST preserve all outer entry conditions accumulated between
+/// `targetBaseLen` and `loopEntryBaseLen` rather than truncating at `loopEntryBaseLen`.
+/// Returns `-1` (fail-closed) when stack depths are inconsistent.
+pub verified def joinJumpTargetDeltaLen(
+    targetBaseLen: Int,
+    curPathLen: Int,
+    hasEnclosingLoop: Bool,
+    loopEntryBaseLen: Int
+): Int
+    requires targetBaseLen >= 0 && curPathLen >= 0 && loopEntryBaseLen >= 0
+    ensures d -> (d < 0) == (
+        curPathLen < targetBaseLen
+        || (hasEnclosingLoop && (loopEntryBaseLen < targetBaseLen || curPathLen < loopEntryBaseLen))
+    )
+    ensures d -> d >= 0 ==> d == curPathLen - targetBaseLen
+    ensures d -> (d >= 0 && hasEnclosingLoop) ==> (
+        d == (loopEntryBaseLen - targetBaseLen) + (curPathLen - loopEntryBaseLen)
+        && d >= curPathLen - loopEntryBaseLen
+    )
+= if (curPathLen < targetBaseLen) -1
+  else if (hasEnclosingLoop && (loopEntryBaseLen < targetBaseLen || curPathLen < loopEntryBaseLen)) -1
+  else curPathLen - targetBaseLen
+
+pub verified def loopEntryInit(paramCount: Int): LoopEntryState
+    requires paramCount >= 0
+    ensures s -> s.lesParamCount == paramCount
+              && s.lesHeaderEdges == 0
+              && s.lesOuterEdges == 0
+              && !s.lesFailClosed
+              && s.lesLastAction == LeaExitOuter
+= LoopEntryState {
+    lesParamCount: paramCount,
+    lesHeaderEdges: 0,
+    lesOuterEdges: 0,
+    lesFailClosed: false,
+    lesLastAction: LeaExitOuter,
+}
+
+pub verified def loopEntryStepHeader(
+    st: LoopEntryState,
+    argCount: Int,
+    isKnownReach: Bool
+): LoopEntryState
+    requires st.lesParamCount >= 0 && st.lesHeaderEdges >= 0 && st.lesOuterEdges >= 0 && argCount >= 0
+    ensures out -> out.lesParamCount == st.lesParamCount
+    ensures out -> out.lesOuterEdges == st.lesOuterEdges
+    ensures out -> st.lesFailClosed ==> (out.lesFailClosed && out.lesLastAction == LeaFailClosed)
+    ensures out -> (!isKnownReach || argCount != st.lesParamCount) ==> (
+        out.lesFailClosed
+        && out.lesLastAction == LeaFailClosed
+        && out.lesHeaderEdges == st.lesHeaderEdges
+    )
+    ensures out -> (!st.lesFailClosed && st.lesHeaderEdges < 4611686018427387903 && isKnownReach && argCount == st.lesParamCount) ==> (
+        !out.lesFailClosed
+        && out.lesLastAction == LeaEnterHeader
+        && out.lesHeaderEdges == st.lesHeaderEdges + 1
+    )
+= if (st.lesFailClosed || st.lesHeaderEdges >= 4611686018427387903) {
+    LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed }
+} else match classifyEntryJumpEdge(true, true, isKnownReach, st.lesParamCount, argCount) {
+    LeaEnterHeader -> LoopEntryState {
+        ..st,
+        lesHeaderEdges: st.lesHeaderEdges + 1,
+        lesLastAction: LeaEnterHeader,
+    },
+    LeaExitOuter -> LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed },
+    LeaFailClosed -> LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed },
+}
+
+pub verified def loopEntryStepOuter(
+    st: LoopEntryState,
+    outerParamCount: Int,
+    argCount: Int,
+    isKnownReach: Bool
+): LoopEntryState
+    requires st.lesParamCount >= 0 && st.lesHeaderEdges >= 0 && st.lesOuterEdges >= 0 && outerParamCount >= 0 && argCount >= 0
+    ensures out -> out.lesParamCount == st.lesParamCount
+    ensures out -> out.lesHeaderEdges == st.lesHeaderEdges
+    ensures out -> out.lesLastAction != LeaEnterHeader
+    ensures out -> st.lesFailClosed ==> (out.lesFailClosed && out.lesLastAction == LeaFailClosed)
+    ensures out -> (!isKnownReach || argCount != outerParamCount) ==> (out.lesFailClosed && out.lesLastAction == LeaFailClosed)
+    ensures out -> (!st.lesFailClosed && st.lesOuterEdges < 4611686018427387903 && isKnownReach && argCount == outerParamCount) ==> (
+        !out.lesFailClosed
+        && out.lesLastAction == LeaExitOuter
+        && out.lesOuterEdges == st.lesOuterEdges + 1
+    )
+= if (st.lesFailClosed || st.lesOuterEdges >= 4611686018427387903) {
+    LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed }
+} else match classifyEntryJumpEdge(true, false, isKnownReach, outerParamCount, argCount) {
+    LeaExitOuter -> LoopEntryState {
+        ..st,
+        lesOuterEdges: st.lesOuterEdges + 1,
+        lesLastAction: LeaExitOuter,
+    },
+    LeaEnterHeader -> LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed },
+    LeaFailClosed -> LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed },
+}
+
+pub verified def loopEntryStepUnknown(st: LoopEntryState): LoopEntryState
+    ensures out -> out.lesFailClosed
+                && out.lesLastAction == LeaFailClosed
+                && out.lesParamCount == st.lesParamCount
+                && out.lesHeaderEdges == st.lesHeaderEdges
+                && out.lesOuterEdges == st.lesOuterEdges
+= LoopEntryState { ..st, lesFailClosed: true, lesLastAction: LeaFailClosed }
+
+pub verified def loopEntryDecidePlan(st: LoopEntryState, entryJumped: Bool): LoopEntryPlan
+    requires st.lesHeaderEdges >= 0 && st.lesOuterEdges >= 0
+    ensures r -> st.lesFailClosed ==> r == LepUnknown
+    ensures r -> (!st.lesFailClosed && st.lesHeaderEdges == 0) ==> r == LepSkipLoop
+    ensures r -> (r == LepEnterInduction) == (!st.lesFailClosed && st.lesHeaderEdges > 0 && entryJumped)
+    ensures r -> (!st.lesFailClosed && st.lesHeaderEdges > 0 && !entryJumped) ==> r == LepUnknown
+= if (st.lesFailClosed) LepUnknown
+  else if (st.lesHeaderEdges == 0) LepSkipLoop
+  else if (entryJumped) LepEnterInduction
+  else LepUnknown
+
+pub verified def joinBindStep(paramRem: Int, argRem: Int): JoinBindAction
+    requires paramRem >= 0 && argRem >= 0
+    ensures r -> (r == JbaDone) == (paramRem == 0 && argRem == 0)
+    ensures r -> (r == JbaBindParam) == (paramRem > 0 && argRem > 0)
+    ensures r -> (r == JbaArityMismatch) == ((paramRem == 0) != (argRem == 0))
+= if (paramRem > 0 && argRem > 0) JbaBindParam
+  else if (paramRem == 0 && argRem == 0) JbaDone
+  else JbaArityMismatch
+
+pub data JoinParamMergeAction {
+    JpmaIteMerge,
+    JpmaCommonValue,
+    JpmaApproxFresh,
+} : Eq
+
+pub data SatApproxVerdict {
+    SavConcreteFail,
+    SavApproxUnknown,
+} : Eq
+
+/// Decide how to bind a join parameter across incoming edges.
+/// When all edges have known reachability and matching arity, use path-guarded ITE merge.
+/// When reachability is incomplete (`!allKnownReach`) but arity matches and every edge passes
+/// the same modeled value, preserve that exact value (`JpmaCommonValue`); otherwise bind a
+/// fresh over-approximated symbol (`JpmaApproxFresh`) tracked in `vcApproxSyms`.
+pub verified def joinParamMergeAction(
+    allKnownReach: Bool,
+    arityOk: Bool,
+    allEdgesAgreeVal: Bool
+): JoinParamMergeAction
+    ensures r -> (r == JpmaIteMerge) == (allKnownReach && arityOk)
+    ensures r -> (r == JpmaCommonValue) == (!allKnownReach && arityOk && allEdgesAgreeVal)
+    ensures r -> (r == JpmaApproxFresh) == (!arityOk || (!allKnownReach && !allEdgesAgreeVal))
+    ensures r -> (!allKnownReach && arityOk && allEdgesAgreeVal) ==> r != JpmaApproxFresh
+= if (allKnownReach && arityOk) JpmaIteMerge
+  else if (arityOk && allEdgesAgreeVal) JpmaCommonValue
+  else JpmaApproxFresh
+
+/// Decide whether a `Sat` solver answer may be reported as a concrete counterexample
+/// (`SavConcreteFail`) or must be downgraded to `unknown` (`SavApproxUnknown`) because
+/// the pruned obligation depends on a registered over-approximated symbol.
+pub verified def satVerdictWithApprox(
+    usesUnmodeledCond: Bool,
+    usesIncompleteJoin: Bool
+): SatApproxVerdict
+    ensures r -> (r == SavApproxUnknown) == (usesUnmodeledCond || usesIncompleteJoin)
+    ensures r -> (r == SavConcreteFail) == (!usesUnmodeledCond && !usesIncompleteJoin)
+= if (usesUnmodeledCond || usesIncompleteJoin) SavApproxUnknown
+  else SavConcreteFail
+
+pub data JoinSlotMergeAction {
+    JsmaKeepCommon,
+    JsmaHavocApprox,
+} : Eq
+
+pub data ContainerMergePlan {
+    cmpMem: JoinSlotMergeAction,
+    cmpLen: JoinSlotMergeAction,
+    cmpDom: JoinSlotMergeAction,
+    cmpAnyHavoc: Bool,
+} : Eq
+
+/// Decide per-component preservation vs. tracked over-approximation for a mutable
+/// container (`MutArray`, `Vec`, or `Map`) across incomplete incoming join states.
+/// Agreement on element memory (`memAgrees`) never overrides a differing length
+/// (`hasLen && !lenAgrees`, e.g. `vecPop`) or differing key domain (`hasDom && !domAgrees`,
+/// e.g. `mapRemove`).
+pub verified def joinContainerMergePlan(
+    hasLen: Bool,
+    hasDom: Bool,
+    memAgrees: Bool,
+    lenAgrees: Bool,
+    domAgrees: Bool
+): ContainerMergePlan
+    ensures r -> (r.cmpMem == JsmaKeepCommon) == memAgrees
+    ensures r -> (r.cmpLen == JsmaKeepCommon) == (!hasLen || lenAgrees)
+    ensures r -> (r.cmpDom == JsmaKeepCommon) == (!hasDom || domAgrees)
+    ensures r -> (hasLen && !lenAgrees) ==> (r.cmpLen == JsmaHavocApprox && r.cmpAnyHavoc)
+    ensures r -> (hasDom && !domAgrees) ==> (r.cmpDom == JsmaHavocApprox && r.cmpAnyHavoc)
+    ensures r -> r.cmpAnyHavoc == (!memAgrees || (hasLen && !lenAgrees) || (hasDom && !domAgrees))
+= {
+    let memAct = if (memAgrees) JsmaKeepCommon else JsmaHavocApprox;
+    let lenAct = if (!hasLen || lenAgrees) JsmaKeepCommon else JsmaHavocApprox;
+    let domAct = if (!hasDom || domAgrees) JsmaKeepCommon else JsmaHavocApprox;
+    let anyHavoc = (memAct == JsmaHavocApprox) || (lenAct == JsmaHavocApprox) || (domAct == JsmaHavocApprox);
+    ContainerMergePlan {
+        cmpMem: memAct,
+        cmpLen: lenAct,
+        cmpDom: domAct,
+        cmpAnyHavoc: anyHavoc,
+    }
+}
+
 pub data JoinIncoming {
     jiSt: SymState,
     jiArgs: List (Option String),
-    jiBasePathLen: Int,
+    jiDeltaLen: Int,
     jiIsKnownReach: Bool,
 }
 pub data AutoCmpKind {
@@ -474,6 +728,12 @@ pub data JoinVerifyKind {
     JvkForward {
         jfIncoming: Cell (List JoinIncoming),
         jfBaseSt: SymState,
+        jfParamCount: Int,
+    },
+    JvkLoopEntry {
+        jleIncoming: Cell (List JoinIncoming),
+        jleBaseSt: SymState,
+        jleState: Cell LoopEntryState,
     },
     JvkLoopRec {
         jrParams: List VarDecl,
@@ -545,6 +805,8 @@ pub data VerifyCtx {
     vcActiveInvAdts: List String,
     vcJoins: Cell (List JoinVerifyEntry),
     vcLastJumped: Cell Bool,
+    vcUnknownBranchDepth: Cell Int,
+    vcApproxSyms: Map String String,
     vcSolver: SolverSession,
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
@@ -612,6 +874,8 @@ def ctxUpdateScope(
     vcActiveInvAdts: activeInvAdts,
     vcJoins: ctx.vcJoins,
     vcLastJumped: ctx.vcLastJumped,
+    vcUnknownBranchDepth: ctx.vcUnknownBranchDepth,
+    vcApproxSyms: ctx.vcApproxSyms,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
     vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -643,7 +907,7 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
         vcUnfoldMemo: ctx.vcUnfoldMemo, vcOldState: ctx.vcOldState, vcQuantLets: ctx.vcQuantLets,
         vcCurFn: ctx.vcCurFn, vcCurFnMod: ctx.vcCurFnMod, vcCurFnIsPub: ctx.vcCurFnIsPub,
         vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-        vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped,
+        vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth, vcApproxSyms: ctx.vcApproxSyms,
         vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
         vcFloatModel: ctx.vcFloatModel,
         vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -691,18 +955,19 @@ pub def assocKeysUnique(xs: List (String, a)): List String = {
 pub def encodeLosslessSmtIdent(s: String): String = {
     let b = bytesNew();
     let n = strLen(s);
-    let i = cell 0;
-    while (@i < n) {
-        let ch = strByteAt(s, @i);
-        let isAlnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
-        if (isAlnum) {
-            bytesPushByte(b, ch)
-        } else {
-            bytesPushByte(b, 95);
-            bytesPushByte(b, hexDigitUpperByte((ch / 16) % 16));
-            bytesPushByte(b, hexDigitUpperByte(ch % 16))
-        };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let ch = strByteAt(s, i);
+            let isAlnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+            if (isAlnum) {
+                bytesPushByte(b, ch)
+            } else {
+                bytesPushByte(b, 95);
+                bytesPushByte(b, hexDigitUpperByte((ch / 16) % 16));
+                bytesPushByte(b, hexDigitUpperByte(ch % 16))
+            };
+            continue(i + 1)
+        }
     };
     bytesToString(b)
 }
@@ -712,12 +977,13 @@ pub def sanitizeSmtIdent(s: String): String = {
     if (n == 0) "v"
     else {
         bytesPushStr(b, "v_");
-        let i = cell 0;
-        while (@i < n) {
-            let ch = strByteAt(s, @i);
-            let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
-            if (ok) bytesPushByte(b, ch) else bytesPushByte(b, 95);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < n) {
+                let ch = strByteAt(s, i);
+                let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
+                if (ok) bytesPushByte(b, ch) else bytesPushByte(b, 95);
+                continue(i + 1)
+            }
         };
         bytesToString(b)
     }
@@ -746,11 +1012,12 @@ pub def bvZero(bits: Int): String =
 
 def bitsToBinStr(v: Int64, width: Int): String = {
     let b = bytesNew();
-    let i = cell (width - 1);
-    while (@i >= 0) {
-        let bit = (v >>> @i) & 1;
-        bytesPushByte(b, if (bit != 0) 49 else 48);
-        i <- @i - 1
+    for (i = (width - 1)) {
+        if (i >= 0) {
+            let bit = (v >>> i) & 1;
+            bytesPushByte(b, if (bit != 0) 49 else 48);
+            continue(i - 1)
+        }
     };
     bytesToString(b)
 }
@@ -773,17 +1040,17 @@ pub def fpLit32(f: Float32): String = {
 
 def stripLeadingZeros(s: String): String = {
     let n = strLen(s);
-    let i = cell 0;
-    while (@i + 1 < n && strByteAt(s, @i) == 48) { i <- @i + 1 };
-    strSlice(s, @i, n)
+    let i = for (i = 0) { if (i + 1 < n && strByteAt(s, i) == 48) continue(i + 1) else i };
+    strSlice(s, i, n)
 }
 
 def repeatZeros(k: Int): String = {
     let b = bytesNew();
-    let i = cell 0;
-    while (@i < k) {
-        bytesPushByte(b, 48);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < k) {
+            bytesPushByte(b, 48);
+            continue(i + 1)
+        }
     };
     bytesToString(b)
 }
@@ -798,18 +1065,18 @@ def realLitFromDecimalParts(neg: Bool, digits0: String, netExp: Int): Option Str
         Some(if (neg) "(- " + intStr + ")" else intStr)
     } else {
         let numLen = strLen(digits0);
-        let denZeros = cell (0 - netExp);
-        let numEnd = cell numLen;
-        while (@numEnd > 1 && @denZeros > 0 && strByteAt(digits0, @numEnd - 1) == 48) {
-            numEnd <- @numEnd - 1;
-            denZeros <- @denZeros - 1
+        let (denZeros, numEnd) = for (denZeros = (0 - netExp), numEnd = numLen) {
+            if (numEnd > 1 && denZeros > 0 && strByteAt(digits0, numEnd - 1) == 48) {
+                let numEnd = numEnd - 1;
+                continue(denZeros - 1, numEnd)
+            } else (denZeros, numEnd)
         };
-        let numStr = strSlice(digits0, 0, @numEnd);
-        if (@denZeros == 0) {
+        let numStr = strSlice(digits0, 0, numEnd);
+        if (denZeros == 0) {
             let intStr = numStr + ".0";
             Some(if (neg) "(- " + intStr + ")" else intStr)
         } else {
-            let denStr = "1" + repeatZeros(@denZeros);
+            let denStr = "1" + repeatZeros(denZeros);
             let rat = "(/ " + numStr + ".0 " + denStr + ".0)";
             Some(if (neg) "(- " + rat + ")" else rat)
         }
@@ -885,18 +1152,20 @@ def roundDigitsSig(digits: String, p: Int): (String, Int) = {
         else {
             let buf = bytesNew();
             let carry = cell 1;
-            let i = cell (p - 1);
+            let iInitial = (p - 1);
             let rev: Cell (List Int) = cell Nil;
-            while (@i >= 0) {
-                let d = (strByteAt(kept, @i) - 48) + @carry;
-                if (d >= 10) {
-                    rev <- Cons(48, @rev);
-                    carry <- 1
-                } else {
-                    rev <- Cons(48 + d, @rev);
-                    carry <- 0
-                };
-                i <- @i - 1
+            for (i = iInitial) {
+                if (i >= 0) {
+                    let d = (strByteAt(kept, i) - 48) + @carry;
+                    if (d >= 10) {
+                        rev <- Cons(48, @rev);
+                        carry <- 1
+                    } else {
+                        rev <- Cons(48 + d, @rev);
+                        carry <- 0
+                    };
+                    continue(i - 1)
+                }
             };
             if (@carry > 0) bytesPushByte(buf, 49);
             forEach(@rev, b -> bytesPushByte(buf, b));
@@ -926,17 +1195,18 @@ pub def realLitFromF32(f32: Float32): Option String = {
             if (digits0 == "0") Some("0.0")
             else {
                 let found: Cell (Option String) = cell None;
-                let p = cell 1;
-                while (@p <= 9 && match @found { None -> true, Some(_) -> false }) {
-                    let (rDigits, shift) = roundDigitsSig(digits0, @p);
-                    let candExp = netExp + shift;
-                    let candStr = (if (neg) "-" else "") + rDigits + "e" + intToStr(candExp);
-                    match parseFloat(candStr) {
-                        Ok(fv) if (f32ToBits32(floatToF32(fv)) == targetBits) ->
-                            found <- realLitFromDecimalParts(neg, stripLeadingZeros(rDigits), candExp),
-                        _ -> (),
-                    };
-                    p <- @p + 1
+                for (p = 1) {
+                    if (p <= 9 && match @found { None -> true, Some(_) -> false }) {
+                        let (rDigits, shift) = roundDigitsSig(digits0, p);
+                        let candExp = netExp + shift;
+                        let candStr = (if (neg) "-" else "") + rDigits + "e" + intToStr(candExp);
+                        match parseFloat(candStr) {
+                            Ok(fv) if (f32ToBits32(floatToF32(fv)) == targetBits) ->
+                                found <- realLitFromDecimalParts(neg, stripLeadingZeros(rDigits), candExp),
+                            _ -> (),
+                        };
+                        continue(p + 1)
+                    }
                 };
                 match @found {
                     Some(res) -> Some(res),
@@ -1457,16 +1727,17 @@ def isDecimalConstToken(s: String): Bool = {
     let n = strLen(s);
     if (n == 0) false
     else {
-        let i = cell 0;
         let sawDigit = cell false;
         let sawDot = cell false;
         let ok = cell true;
-        while (@i < n && @ok) {
-            let ch = strByteAt(s, @i);
-            if (ch >= 48 && ch <= 57) sawDigit <- true
-            else if (ch == 46 && !@sawDot) sawDot <- true
-            else ok <- false;
-            i <- @i + 1
+        for (i = 0) {
+            if (i < n && @ok) {
+                let ch = strByteAt(s, i);
+                if (ch >= 48 && ch <= 57) sawDigit <- true
+                else if (ch == 46 && !@sawDot) sawDot <- true
+                else ok <- false;
+                continue(i + 1)
+            }
         };
         @ok && @sawDigit
     }
@@ -1474,11 +1745,10 @@ def isDecimalConstToken(s: String): Bool = {
 
 def skipWs(s: String, start: Int): Int = {
     let n = strLen(s);
-    let i = cell start;
-    while (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 10 || strByteAt(s, @i) == 13)) {
-        i <- @i + 1
+    let i = for (i = start) {
+        if (i < n && (strByteAt(s, i) == 32 || strByteAt(s, i) == 9 || strByteAt(s, i) == 10 || strByteAt(s, i) == 13)) continue(i + 1) else i
     };
-    @i
+    i
 }
 
 def scanSExprEnd(s: String, start: Int): Int = {
@@ -1486,24 +1756,30 @@ def scanSExprEnd(s: String, start: Int): Int = {
     if (start >= n) n
     else if (strByteAt(s, start) != 40) {
         let j = cell start;
-        while (@j < n) {
-            let ch = strByteAt(s, @j);
-            if (ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 41) {
-                break
-            };
-            j <- @j + 1
+        for () {
+            if (@j < n) {
+                if (boundary iteration {
+                    let ch = strByteAt(s, @j);
+                    if (ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 41) {
+                        exit iteration false
+                    };
+                    j <- @j + 1;
+                    true
+                }) continue()
+            }
         };
         @j
     } else {
         let depth = cell 1;
-        let j = cell (start + 1);
-        while (@j < n && @depth > 0) {
-            let ch = strByteAt(s, @j);
-            if (ch == 40) depth <- @depth + 1
-            else if (ch == 41) depth <- @depth - 1;
-            j <- @j + 1
+        let j = for (j = (start + 1)) {
+            if (j < n && @depth > 0) {
+                let ch = strByteAt(s, j);
+                if (ch == 40) depth <- @depth + 1
+                else if (ch == 41) depth <- @depth - 1;
+                continue(j + 1)
+            } else j
         };
-        @j
+        j
     }
 }
 
@@ -1540,52 +1816,57 @@ def isRealConstExpr(s: String, depth: Int): Bool = {
 def smtExprHasNonLinearReal(s: String): Bool = {
     let n = strLen(s);
     let found = cell false;
-    let i = cell 0;
-    while (@i < n && !@found) {
-        if (strByteAt(s, @i) == 40) {
-            let opStart = skipWs(s, @i + 1);
-            let opEnd = scanSExprEnd(s, opStart);
-            let op = strSlice(s, opStart, opEnd);
-            if (op == "*" || op == "/") {
-                let p = cell (skipWs(s, opEnd));
-                let argIdx = cell 0;
-                let nonConstCnt = cell 0;
-                while (@p < n && strByteAt(s, @p) != 41 && !@found) {
-                    let aEnd = scanSExprEnd(s, @p);
-                    if (aEnd <= @p) {
-                        p <- n
-                    } else {
-                        let argStr = strSlice(s, @p, aEnd);
-                        let isConst = isRealConstExpr(argStr, 0);
-                        if (!isConst) {
-                            nonConstCnt <- @nonConstCnt + 1;
-                            if (op == "/" && @argIdx >= 1) found <- true
-                            else if (op == "*" && @nonConstCnt >= 2) found <- true
-                        };
-                        argIdx <- @argIdx + 1;
-                        p <- skipWs(s, aEnd)
+    for (i = 0) {
+        if (i < n && !@found) {
+            if (strByteAt(s, i) == 40) {
+                let opStart = skipWs(s, i + 1);
+                let opEnd = scanSExprEnd(s, opStart);
+                let op = strSlice(s, opStart, opEnd);
+                if (op == "*" || op == "/") {
+                    let p = cell (skipWs(s, opEnd));
+                    let argIdx = cell 0;
+                    let nonConstCnt = cell 0;
+                    for () {
+                        if (@p < n && strByteAt(s, @p) != 41 && !@found) {
+                            let aEnd = scanSExprEnd(s, @p);
+                            if (aEnd <= @p) {
+                                p <- n
+                            } else {
+                                let argStr = strSlice(s, @p, aEnd);
+                                let isConst = isRealConstExpr(argStr, 0);
+                                if (!isConst) {
+                                    nonConstCnt <- @nonConstCnt + 1;
+                                    if (op == "/" && @argIdx >= 1) found <- true
+                                    else if (op == "*" && @nonConstCnt >= 2) found <- true
+                                };
+                                argIdx <- @argIdx + 1;
+                                p <- skipWs(s, aEnd)
+                            };
+                            continue()
+                        }
                     }
                 }
-            }
-        };
-        i <- @i + 1
+            };
+            continue(i + 1)
+        }
     };
     @found
 }
 
 def containsRealDecimalLit(s: String): Bool = {
     let n = strLen(s);
-    let i = cell 1;
     let found = cell false;
-    while (@i + 1 < n && !@found) {
-        if (strByteAt(s, @i) == 46) {
-            let prev = strByteAt(s, @i - 1);
-            let next = strByteAt(s, @i + 1);
-            if (prev >= 48 && prev <= 57 && next >= 48 && next <= 57) {
-                found <- true
-            }
-        };
-        i <- @i + 1
+    for (i = 1) {
+        if (i + 1 < n && !@found) {
+            if (strByteAt(s, i) == 46) {
+                let prev = strByteAt(s, i - 1);
+                let next = strByteAt(s, i + 1);
+                if (prev >= 48 && prev <= 57 && next >= 48 && next <= 57) {
+                    found <- true
+                }
+            };
+            continue(i + 1)
+        }
     };
     @found
 }
@@ -1707,12 +1988,15 @@ def parseRadixU64(s: String, radix: Int): Option Int64 = {
         let acc: Cell Int64 = cell (0);
         let i = cell 0;
         let ok = cell true;
-        while (@i < n && @ok) {
-            let d = hexNibbleVal(strByteAt(s, @i));
-            if (d < 0 || d >= radix) ok <- false
-            else {
-                acc <- @acc * radix + d;
-                i <- @i + 1
+        for () {
+            if (@i < n && @ok) {
+                let d = hexNibbleVal(strByteAt(s, @i));
+                if (d < 0 || d >= radix) ok <- false
+                else {
+                    acc <- @acc * radix + d;
+                    i <- @i + 1
+                };
+                continue()
             }
         };
         if (@ok) Some(@acc) else None
@@ -1768,19 +2052,28 @@ def parseBvToken(tok: String): Option (Int64, Int) =
 
 def splitWsTokens(s: String): List String = {
     let n = strLen(s);
-    let rev: Cell (List String) = cell Nil;
+    let revInitial: (List String) = Nil;
     let i = cell 0;
-    while (@i < n) {
-        while (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 13)) {
-            i <- @i + 1
-        };
-        let st = @i;
-        while (@i < n && strByteAt(s, @i) != 32 && strByteAt(s, @i) != 9 && strByteAt(s, @i) != 13) {
-            i <- @i + 1
-        };
-        if (@i > st) rev <- Cons(strSlice(s, st, @i), @rev)
+    let rev = for (rev: (List String) = revInitial) {
+        if (@i < n) {
+            for () {
+                if (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 13)) {
+                    i <- @i + 1;
+                    continue()
+                }
+            };
+            let st = @i;
+            for () {
+                if (@i < n && strByteAt(s, @i) != 32 && strByteAt(s, @i) != 9 && strByteAt(s, @i) != 13) {
+                    i <- @i + 1;
+                    continue()
+                }
+            };
+            let rev = if (@i > st)  Cons(strSlice(s, st, @i), rev) else rev;
+            continue(rev)
+        } else rev
     };
-    listRev(@rev)
+    listRev(rev)
 }
 
 def decodeFpLiteral(s: String): Option String =
@@ -1946,12 +2239,15 @@ def decodeDecimalTag(s: String): Option Int = {
         let acc = cell 0;
         let ok = cell true;
         let i = cell 0;
-        while (@ok && @i < n) {
-            let b = strByteAt(s, @i);
-            if (b >= 48 && b <= 57) {
-                acc <- @acc * 10 + (b - 48);
-                i <- @i + 1
-            } else ok <- false
+        for () {
+            if (@ok && @i < n) {
+                let b = strByteAt(s, @i);
+                if (b >= 48 && b <= 57) {
+                    acc <- @acc * 10 + (b - 48);
+                    i <- @i + 1
+                } else ok <- false;
+                continue()
+            }
         };
         if (@ok) Some(@acc) else None
     }
@@ -2004,22 +2300,25 @@ pub def decodeModelValueForType(
                                 let fnC = cell fnames;
                                 let ftC = cell ftys;
                                 let idx = cell 0;
-                                while (match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                    match (@fnC, @ftC) {
-                                        (Cons(fnm, rfn), Cons(fty, rft)) -> {
-                                            let fSym = baseSym + intToStr(@idx);
-                                            match decodeModelValueForType(adtReg, symVals, symTypes, fSym, fty, depth + 1) {
-                                                Some((_, fv)) -> {
-                                                    anyPresent <- true;
-                                                    partsRev <- Cons(fnm + ": " + fv, @partsRev)
-                                                },
-                                                None -> partsRev <- Cons(fnm + ": _", @partsRev),
-                                            };
-                                            fnC <- rfn;
-                                            ftC <- rft;
-                                            idx <- @idx + 1
-                                        },
-                                        _ -> (),
+                                for () {
+                                    if (match (@fnC, @ftC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                        match (@fnC, @ftC) {
+                                            (Cons(fnm, rfn), Cons(fty, rft)) -> {
+                                                let fSym = baseSym + intToStr(@idx);
+                                                match decodeModelValueForType(adtReg, symVals, symTypes, fSym, fty, depth + 1) {
+                                                    Some((_, fv)) -> {
+                                                        anyPresent <- true;
+                                                        partsRev <- Cons(fnm + ": " + fv, @partsRev)
+                                                    },
+                                                    None -> partsRev <- Cons(fnm + ": _", @partsRev),
+                                                };
+                                                fnC <- rfn;
+                                                ftC <- rft;
+                                                idx <- @idx + 1
+                                            },
+                                            _ -> (),
+                                        };
+                                        continue()
                                     }
                                 };
                                 if (@anyPresent) Some((stripDotPrefix(adtNm), stripDotPrefix(adtNm) + " { " + strJoin(listRev(@partsRev), ", ") + " }"))
@@ -2105,14 +2404,17 @@ def assocLookupByIdx(xs: List String, target: Int): Option String = {
     let cur = cell xs;
     let i = cell 0;
     let out: Cell (Option String) = cell None;
-    while (match (@out, @cur) { (None, Cons(_, _)) -> true, _ -> false }) {
-        match @cur {
-            Cons(h, t) -> {
-                if (@i == target) out <- Some(h);
-                cur <- t;
-                i <- @i + 1
-            },
-            Nil -> (),
+    for () {
+        if (match (@out, @cur) { (None, Cons(_, _)) -> true, _ -> false }) {
+            match @cur {
+                Cons(h, t) -> {
+                    if (@i == target) out <- Some(h);
+                    cur <- t;
+                    i <- @i + 1
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     @out
@@ -2212,7 +2514,29 @@ pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reaso
     recordUnknownReason(ctx, kind, sp, msg, "unmodeled_expr", reason)
 pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
     recordObResult(ctx, ctx.vcCurFn, kind, ObFailed, sp, msg, hint, Nil)
-def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer): Void =
+def findPrunedApproxReasons(approxSyms: Map String String, body: String): (Bool, Bool) = {
+    let usesUnmodeledCond = cell false;
+    let usesIncompleteJoin = cell false;
+    forEach(mapKeys(approxSyms), sym -> {
+        if (strContains(body, "(declare-const " + sym + " ")) {
+            match mapGet(approxSyms, sym) {
+                Some("unmodeled_branch_cond") -> usesUnmodeledCond <- true,
+                Some(_) -> usesIncompleteJoin <- true,
+                None -> (),
+            }
+        }
+    });
+    (@usesUnmodeledCond, @usesIncompleteJoin)
+}
+
+def recordAnswer(
+    ctx: VerifyCtx,
+    po: PendingOb,
+    logic: String,
+    answer: Answer,
+    usesUnmodeledCond: Bool,
+    usesIncompleteJoin: Bool
+): Void =
     match answer {
         InvocationError(e) -> ctx.vcSolverErr <- Some(e),
         Unsat -> {
@@ -2223,20 +2547,31 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer): 
         },
         Unknown -> recordObResultEx(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
             Some("SMT solver returned unknown or timed out"), Nil, Nil, "solver_unknown_or_timeout", Some(logic)),
-        Sat(raw) -> {
-            let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, ctx.vcSymTypes);
-            let hint = match (formatModelSummary(model), po.poExtraHint) {
-                (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
-                (Some(ce), None) -> Some(ce),
-                (None, eh) -> eh,
-            };
-            let failReason =
-                if (po.poKind == "type_invariant") "type_invariant_violated"
-                else match po.poExtraHint {
-                    Some(eh) if (strStartsWith(eh, "loop modifies ")) -> "missing_loop_invariant",
-                    _ -> "counterexample_found",
+        Sat(raw) -> match satVerdictWithApprox(usesUnmodeledCond, usesIncompleteJoin) {
+            SavApproxUnknown -> {
+                let (reasonCode, reasonMsg) =
+                    if (usesIncompleteJoin) ("join_path_incomplete", "obligation depends on an incompletely modeled join merge")
+                    else ("unmodeled_branch_cond", "obligation depends on an unmodeled branch condition");
+                recordObResultEx(
+                    ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
+                    Some(reasonMsg), Nil, Nil, reasonCode, Some(logic)
+                )
+            },
+            SavConcreteFail -> {
+                let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, ctx.vcSymTypes);
+                let hint = match (formatModelSummary(model), po.poExtraHint) {
+                    (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
+                    (Some(ce), None) -> Some(ce),
+                    (None, eh) -> eh,
                 };
-            recordObResultEx(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model, typedModel, failReason, Some(logic))
+                let failReason =
+                    if (po.poKind == "type_invariant") "type_invariant_violated"
+                    else match po.poExtraHint {
+                        Some(eh) if (strStartsWith(eh, "loop modifies ")) -> "missing_loop_invariant",
+                        _ -> "counterexample_found",
+                    };
+                recordObResultEx(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model, typedModel, failReason, Some(logic))
+            },
         },
     }
 
@@ -2253,6 +2588,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
             forEach(obs, (po: PendingOb) -> {
                 let st = po.poSt;
                 let (logic, body, extra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
+                let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(ctx.vcApproxSyms, body);
                 let bin = selectSolver(ctx.vcSolver, logic);
                 let entry = if (ctx.vcBoundAdtDepth > 0) None else proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
                 let hit = hasProof(entry);
@@ -2261,7 +2597,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                     index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
                     proofEntry: entry, cacheEnabled: ctx.vcSolver.cache, usedBoundedAdt: boundedRun,
                 }, @pending);
-                replay <- Cons((po, @idx, logic, hit, entry), @replay);
+                replay <- Cons((po, @idx, logic, hit, entry, usesUnmodeledCond, usesIncompleteJoin), @replay);
                 idx <- @idx + 1
             });
             match solve(listRev(@pending), ctx.vcTimeoutMs) {
@@ -2271,7 +2607,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                     let niaReplay = cell Nil;
                     let niaMap = mapNew();
                     let boundedRun = @ctx.vcUsedBoundedAdt || ctx.vcBoundAdtDepth > 0;
-                    forEach(listRev(@replay), ((po, i, logic, hit, entry)) -> {
+                    forEach(listRev(@replay), ((po, i, logic, hit, entry, _, _)) -> {
                         if (!hit && (logic == "QF_BV" || logic == "QF_AUFBV")) {
                             match mapGet(results, i) {
                                 Some(Unknown) -> {
@@ -2307,16 +2643,16 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                         },
                     };
                     if (niaOk) {
-                        eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, logic, hit, _)) -> {
-                            if (hit) recordAnswer(ctx, po, logic, Unsat)
+                        eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, logic, hit, _, usesUnmodeledCond, usesIncompleteJoin)) -> {
+                            if (hit) recordAnswer(ctx, po, logic, Unsat, usesUnmodeledCond, usesIncompleteJoin)
                             else match mapGet(results, i) {
                                 Some(Unknown) -> match mapGet(niaMap, i) {
-                                    Some((niaLogic, Unsat)) -> recordAnswer(ctx, po, niaLogic, Unsat),
-                                    Some((niaLogic, Sat(raw))) -> recordAnswer(ctx, po, niaLogic, Sat(raw)),
-                                    Some((niaLogic, InvocationError(e))) -> recordAnswer(ctx, po, niaLogic, InvocationError(e)),
-                                    _ -> recordAnswer(ctx, po, logic, Unknown),
+                                    Some((niaLogic, Unsat)) -> recordAnswer(ctx, po, niaLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin),
+                                    Some((niaLogic, Sat(raw))) -> recordAnswer(ctx, po, niaLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
+                                    Some((niaLogic, InvocationError(e))) -> recordAnswer(ctx, po, niaLogic, InvocationError(e), usesUnmodeledCond, usesIncompleteJoin),
+                                    _ -> recordAnswer(ctx, po, logic, Unknown, usesUnmodeledCond, usesIncompleteJoin),
                                 },
-                                Some(a) -> recordAnswer(ctx, po, logic, a),
+                                Some(a) -> recordAnswer(ctx, po, logic, a, usesUnmodeledCond, usesIncompleteJoin),
                                 None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
                             }
                         })

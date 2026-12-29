@@ -17,7 +17,8 @@ use core.{
     isShadowedBuiltin, termMentionsFreeVar
 }
 use core.facts.env.{
-    FactId, factMapGet,
+    FactId, factIdRaw, factMapGet,
+    BceIntMap, BceINil, BceILeaf, BceIFork, bceIntMapGet,
     BceStrMap, BceWriteSummary, BceDirtyCells, BceDirtyNone, BceDirtySome,
     RefWidth, RefW64, RefW32, RefFact, FactCell, FactEnv, FactFnState,
     i64Max, i64Min, refMinBound, refMaxBound, refWidthEqual, refWidthOfType, perGuardStepCap,
@@ -25,11 +26,11 @@ use core.facts.env.{
     allocFactId, refNormalizeFact, refJoinFact, refRangeFact, refFactIsEmpty,
     emptyFactCell, factCellIsEmpty,
     isCellGet, isCellSet, isLenBuiltin, isFactNonMutatingIntrinsic, isNonMutatingDirectCall, extractIntLit,
-    addVarId, setIdFact, addLt, addLe, addLtOff, getMin64, getMax64,
+    addVarId, setIdFact, addMax64, addLt, addLe, addLtOff, getMin64, getMax64,
     clearCell, factClearWrittenFromCells, factOnContainerMutation
 }
 use core.facts.scalar.{evalFactRec}
-use core.facts.rel.{getValInfo, narrowByCondPair}
+use core.facts.rel.{initialValueFacts, narrowByCondPair}
 
 data LoopIndKind {
     LoopIndInc(Int64),
@@ -623,6 +624,105 @@ def stepEntryExprCells(
     }
 }
 
+pub data InitBoundRole {
+    IbrEntryTemp,
+    IbrDecParam,
+} : Eq
+
+pub data InitBoundTransfer {
+    IbtNone,
+    IbtUpperOnly,
+    IbtFullScalarAndUpper,
+} : Eq
+
+/// Decide which facts from an entry expression may transfer to an entry
+/// temporary or a decreasing SSA join parameter. Decreasing parameters only
+/// retain upper bounds when every back-edge strictly decreases without wrap.
+pub verified def ssaInitBoundTransfer(
+    role: InitBoundRole,
+    stepSafe: Bool,
+    step: Int64
+): InitBoundTransfer
+    ensures r -> role == IbrEntryTemp ==> r == IbtFullScalarAndUpper
+    ensures r -> role == IbrDecParam ==> r != IbtFullScalarAndUpper
+    ensures r -> (role == IbrDecParam && (!stepSafe || step < 1)) ==> r == IbtNone
+    ensures r -> (role == IbrDecParam && stepSafe && step >= 1) ==> r == IbtUpperOnly
+= match role {
+    IbrEntryTemp -> IbtFullScalarAndUpper,
+    IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,
+}
+
+/// Decide whether an upper-bound relation (`x < lid`, `x <= lid`, or `x + off < lid`)
+/// may transfer across an entry temporary or into a decreasing join parameter.
+/// Requires matching length-source identity, non-negative slack `off >= 0`, and
+/// (for decreasing parameters) a verified no-wrap positive decrement step.
+pub verified def ssaCanTransferUpperRel(
+    role: InitBoundRole,
+    stepSafe: Bool,
+    step: Int64,
+    srcLenId: Int,
+    dstLenId: Int,
+    off: Int64
+): Bool
+    ensures r -> r ==> (srcLenId >= 0 && dstLenId >= 0 && srcLenId == dstLenId && off >= 0)
+    ensures r -> (role == IbrDecParam && (!stepSafe || step < 1)) ==> !r
+    ensures r -> (role == IbrEntryTemp && srcLenId >= 0 && srcLenId == dstLenId && off >= 0) ==> r
+    ensures r -> (role == IbrDecParam && stepSafe && step >= 1 && srcLenId >= 0 && srcLenId == dstLenId && off >= 0) ==> r
+= if (srcLenId < 0 || dstLenId < 0 || srcLenId != dstLenId || off < 0) false
+  else match ssaInitBoundTransfer(role, stepSafe, step) {
+      IbtNone -> false,
+      IbtUpperOnly -> true,
+      IbtFullScalarAndUpper -> true,
+  }
+
+def findLenOwnerArrId(t: BceIntMap FactId, lid: FactId): Option Int = match t {
+    BceINil -> None,
+    BceILeaf(arrId, lId) -> if (lId == lid) Some(arrId) else None,
+    BceIFork(_, left, right) -> match findLenOwnerArrId(left, lid) {
+        Some(a) -> Some(a),
+        None -> findLenOwnerArrId(right, lid),
+    },
+}
+
+def resolveTargetLenIdRaw(priorDstEnv: FactEnv, srcEnv: FactEnv, lid: FactId): Int =
+    match findLenOwnerArrId(srcEnv.feLenOf, lid) {
+        Some(arrId) -> match bceIntMapGet(priorDstEnv.feLenOf, arrId) {
+            Some(existingLen) -> factIdRaw(existingLen),
+            None -> factIdRaw(lid),
+        },
+        None -> factIdRaw(lid),
+    }
+
+// Both entry temporaries and decreasing join parameters preserve
+// relational upper bounds when length-source identity and step safety hold.
+// Only entry temporaries also preserve lower bounds.
+def addInitialUpperRelations(
+    env: FactEnv,
+    priorDstEnv: FactEnv,
+    srcEnv: FactEnv,
+    id: FactId,
+    fc: FactCell,
+    role: InitBoundRole,
+    stepSafe: Bool,
+    step: Int64
+): FactEnv = {
+    let strict = foldl(fc.fcLt, env, (e, lid) ->
+        if (ssaCanTransferUpperRel(role, stepSafe, step, factIdRaw(lid), resolveTargetLenIdRaw(priorDstEnv, srcEnv, lid), 0))
+            addLt(e, id, lid)
+        else e
+    );
+    let weak = foldl(fc.fcLe, strict, (e, lid) ->
+        if (ssaCanTransferUpperRel(role, stepSafe, step, factIdRaw(lid), resolveTargetLenIdRaw(priorDstEnv, srcEnv, lid), 0))
+            addLe(e, id, lid)
+        else e
+    );
+    foldl(fc.fcLtOff, weak, (e, (lid, off)) ->
+        if (ssaCanTransferUpperRel(role, stepSafe, step, factIdRaw(lid), resolveTargetLenIdRaw(priorDstEnv, srcEnv, lid), off))
+            addLtOff(e, id, lid, off)
+        else e
+    )
+}
+
 def evalLinearEntryPrefix(
     st: FactFnState,
     tm: TaggedTerm,
@@ -664,20 +764,26 @@ def evalLinearEntryPrefix(
                 let (evalCells, nextCells0) = stepEntryExprCells(st, val, curCells, cap);
                 let nextCells = clearCell(nextCells0, vd.vname);
                 let id = allocFactId(st);
-                let baseEnv = addVarId(curEnv, vd.vname, id);
+                // Perceus hoists compound jump arguments to lets. Evaluate
+                // each RHS in its definition scope before binding its name.
                 let nextEnv = match refWidthOfType(schemeBody(vd.vscm)) {
                     Some(w) -> {
-                        let f = evalFactRec(st, curEnv, evalCells, BceDirtyNone, val, w, 0);
-                        let e1 = cell (if (!refFactIsEmpty(f)) setIdFact(baseEnv, id, f) else baseEnv);
-                        if (refWidthEqual(w, RefW64)) {
-                            let (_, vi) = getValInfo(st, curEnv, evalCells, BceDirtyNone, val);
-                            forEach(vi.viLt, lid -> e1 <- addLt(@e1, id, lid));
-                            forEach(vi.viLe, lid -> e1 <- addLe(@e1, id, lid));
-                            forEach(vi.viLtOff, t -> { let (lid, off) = t; e1 <- addLtOff(@e1, id, lid, off) })
-                        };
-                        @e1
+                        let (rhs, fc) = initialValueFacts(st, curEnv, evalCells, BceDirtyNone, val, w);
+                        let base = addVarId(rhs, vd.vname, id);
+                        match ssaInitBoundTransfer(IbrEntryTemp, true, 0) {
+                            IbtFullScalarAndUpper -> {
+                                let withScalar = if (refFactIsEmpty(fc.fcScalar)) base else setIdFact(base, id, fc.fcScalar);
+                                addInitialUpperRelations(withScalar, curEnv, rhs, id, fc, IbrEntryTemp, true, 0)
+                            },
+                            IbtUpperOnly -> {
+                                let e0 = cell base;
+                                forEach(fc.fcScalar.rfMax, mx -> e0 <- addMax64(@e0, id, mx));
+                                addInitialUpperRelations(@e0, curEnv, rhs, id, fc, IbrEntryTemp, true, 0)
+                            },
+                            IbtNone -> base,
+                        }
                     },
-                    None -> baseEnv,
+                    None -> addVarId(curEnv, vd.vname, id),
                 };
                 evalLinearEntryPrefix(st, body, target, nextEnv, nextCells, cap)
             },
@@ -1045,6 +1151,9 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
             // Phase 3: Analyze monotonic SSA induction & closed-interval invariants using
             // each entry argument's own left-to-right post-write cell snapshot `eaCells`
             // paired with `entryEnv`, and frozen `invarEnv` for back-edges.
+            // The entry scope owns the original binders. Only the stable
+            // length identities discovered there may cross into the loop.
+            let entryFacts = cell entryEnv;
             let outEnvRef = cell invarEnv;
             if ((@phaseRef).jpesPhase == JppFrozen) {
                 let idx = cell 0;
@@ -1105,18 +1214,23 @@ def analyzeSsaJoinParams(st: FactFnState, js: JoinSpec, entryBody: TaggedTerm, s
                                     match (allDec && @decStepCell >= 1, nthEntryArg(entryArgs, k), condGuardOpt) {
                                         (true, Some((ea, eaCells)), Some((cond, condTruth))) -> {
                                             let pid = allocFactId(st);
-                                            if (ssaCondProvesStepSafe(st, invarEnv, cond, condTruth, vd.vname, pid, RefW64, false, @decStepCell)) {
-                                                let (_, vi) = getValInfo(st, entryEnv, eaCells, BceDirtyNone, ea);
-                                                let e0 = cell addVarId(@outEnvRef, vd.vname, pid);
-                                                forEach(vi.viMax, mx -> e0 <- setIdFact(@e0, pid, RefFact {
-                                                    rfWidth: RefW64, rfMin: None, rfMax: Some(mx),
-                                                    rfNeZero: false, rfNeNeg1: false, rfNeMin: false,
-                                                }));
-                                                forEach(vi.viLt, lid -> e0 <- addLt(@e0, pid, lid));
-                                                forEach(vi.viLe, lid -> e0 <- addLe(@e0, pid, lid));
-                                                forEach(vi.viLtOff, t -> { let (lid, off) = t; e0 <- addLtOff(@e0, pid, lid, off) });
-                                                outEnvRef <- @e0;
-                                                inducedDec <- true
+                                            let decStep = @decStepCell;
+                                            let stepSafe = ssaCondProvesStepSafe(st, invarEnv, cond, condTruth, vd.vname, pid, RefW64, false, decStep);
+                                            match ssaInitBoundTransfer(IbrDecParam, stepSafe, decStep) {
+                                                IbtUpperOnly -> {
+                                                    let priorDst = @outEnvRef;
+                                                    let (entry, fc) = initialValueFacts(st, @entryFacts, eaCells, BceDirtyNone, ea, RefW64);
+                                                    entryFacts <- entry;
+                                                    let header = FactEnv { ..priorDst, feLenOf: entry.feLenOf };
+                                                    let e0 = cell addVarId(header, vd.vname, pid);
+                                                    // Decrement preserves only upper bounds. The guard
+                                                    // above proves that no taken step can wrap around.
+                                                    forEach(fc.fcScalar.rfMax, mx -> e0 <- addMax64(@e0, pid, mx));
+                                                    outEnvRef <- addInitialUpperRelations(@e0, priorDst, entry, pid, fc, IbrDecParam, stepSafe, decStep);
+                                                    inducedDec <- true
+                                                },
+                                                IbtFullScalarAndUpper -> (),
+                                                IbtNone -> (),
                                             }
                                         },
                                         _ -> (),

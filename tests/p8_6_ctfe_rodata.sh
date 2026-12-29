@@ -100,14 +100,14 @@ def main(): Void = {
     let exprV = evalExpr(cStaticExpr);
 
     // Allocate young-gen objects referencing `.rodata` static list/tree and trigger GCs
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 5000) {
-        let ext = Cons(@i, cStaticList);
-        let tr = Branch(cStaticTree, @i % 7, Leaf);
-        acc <- @acc + sumList(ext) + sumTree(tr) - @i;
-        if (@i % 1000 == 0) gcTrim();
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 5000) {
+            let ext = Cons(i, cStaticList);
+            let tr = Branch(cStaticTree, i % 7, Leaf);
+            let acc = acc + sumList(ext) + sumTree(tr) - i;
+            if (i % 1000 == 0) gcTrim();
+            continue(acc, i + 1)
+        } else acc
     };
 
     let fOk = cFloatVal > 6.2 && cFloatVal < 6.3 && cFloat32Val > 3.9f32 && cFloat32Val < 4.1f32;
@@ -120,7 +120,7 @@ def main(): Void = {
     printLn("str=" + cStrLit + ":" + intToStr(cStrByte) + ":" + intToStr(cCharCode));
     printLn("dep=" + intToStr(cDep) + ":" + intToStr(pairSum) + ":" + intToStr(tupA) + ":" + tupS + ":" + intToStr(tupOptV));
     printLn("adt=" + optS + ":" + optN + ":" + intToStr(optListSum) + ":" + intToStr(resV) + ":" + errS + ":" + intToStr(exprV));
-    printLn("tree=" + intToStr(sumList(cStaticList)) + ":" + intToStr(sumTree(cStaticTree)) + ":" + intToStr(@acc))
+    printLn("tree=" + intToStr(sumList(cStaticList)) + ":" + intToStr(sumTree(cStaticTree)) + ":" + intToStr(acc))
 }
 EOF
 
@@ -518,20 +518,20 @@ def readFiveTiny(ft: FiveTiny): Int = match ft {
 }
 
 def main(): Void = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 500) {
-        let a = readTinyBool(if (@i % 3 == 0) gTinyNone else if (@i % 2 == 0) gTinyTrue else gTinyFalse);
-        let b = i32ToInt(readTinyI32(if (@i % 5 == 0) gI32None else if (@i % 2 == 0) gI32Pos else gI2NegFix));
-        let c = readFiveTiny(if (@i % 2 == 0) gFiveBool else gFiveI32);
-        acc <- @acc + a + b + c;
-        if (@i % 100 == 0) gcTrim();
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 500) {
+            let a = readTinyBool(if (i % 3 == 0) gTinyNone else if (i % 2 == 0) gTinyTrue else gTinyFalse);
+            let b = i32ToInt(readTinyI32(if (i % 5 == 0) gI32None else if (i % 2 == 0) gI32Pos else gI2NegFix));
+            let c = readFiveTiny(if (i % 2 == 0) gFiveBool else gFiveI32);
+            let acc = acc + a + b + c;
+            if (i % 100 == 0) gcTrim();
+            continue(acc, i + 1)
+        } else acc
     };
     printLn(intToStr(readTinyBool(gTinyNone)) + ":" + intToStr(readTinyBool(gTinyTrue)) + ":" + intToStr(readTinyBool(gTinyFalse))
         + "|" + i32ToStr(readTinyI32(gI32None)) + ":" + i32ToStr(readTinyI32(gI32Pos)) + ":" + i32ToStr(readTinyI32(gI32Neg))
         + "|" + intToStr(readFiveTiny(gFiveBool)) + ":" + intToStr(readFiveTiny(gFiveI32))
-        + "|" + intToStr(@acc))
+        + "|" + intToStr(acc))
 }
 EOF
 sed 's/gI2NegFix/gI32Neg/' "$TMP_DIR/tiny_rodata.sdr" > "$TMP_DIR/tiny_rodata_fixed.sdr"

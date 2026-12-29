@@ -61,10 +61,11 @@ def main(): Void = {
         && !frozenSetContains(es, "x") && !frozenSetContains(es2, "x");
 
     let baseM: Map String Int = mapNew();
-    let i = cell 0;
-    while (@i < 2048) {
-        mapInsert(baseM, "k_" + intToStr(@i), @i * 3 + 1);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 2048) {
+            mapInsert(baseM, "k_" + intToStr(i), i * 3 + 1);
+            continue(i + 1)
+        }
     };
     // Exercise likely probe chains & similar-prefix keys
     mapInsert(baseM, "Aa", 9001);
@@ -87,15 +88,15 @@ def main(): Void = {
     let fs = freezeSet(setM);
 
     let t1 = spawn(() -> {
-        let ok = cell true;
-        let j = cell 0;
-        while (@j < 2048 && @ok) {
-            let k = "k_" + intToStr(@j);
-            if (!checkOptInt(frozenMapGet(fm, k), @j * 3 + 1)) { ok <- false };
-            if (frozenMapContains(fm, "missing_" + intToStr(@j))) { ok <- false };
-            j <- @j + 1
+        let ok = for (ok = true, j = 0) {
+            if (j < 2048 && ok) {
+                let k = "k_" + intToStr(j);
+                let ok = if (!checkOptInt(frozenMapGet(fm, k), j * 3 + 1)) {  false } else ok;
+                let ok = if (frozenMapContains(fm, "missing_" + intToStr(j))) {  false } else ok;
+                continue(ok, j + 1)
+            } else ok
         };
-        @ok
+        ok
             && checkOptInt(frozenMapGet(fm, "Aa"), 9001)
             && checkOptInt(frozenMapGet(fm, "BB"), 9002)
             && checkOptInt(frozenMapGet(fm, ".1"), 9003)

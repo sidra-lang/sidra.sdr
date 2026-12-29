@@ -878,25 +878,25 @@ fi
 # 4e. Tier A unification invariants: freestanding zero-$EffRes/$EffSlot, non-tail defer LIFO & shadowing hygiene
 cat > "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" << 'EOF'
 pub def fsOptLoop(a: Option Int, b: Option Int, n: Int): Option Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let v = if (@i == 0) a? else b?;
-        acc <- @acc + v;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let v = if (i == 0) a? else b?;
+            let acc = acc + v;
+            continue(acc, i + 1)
+        } else acc
     };
-    Some(@acc)
+    Some(acc)
 }
 
 pub def fsResLoop(a: Result Int Int, b: Result Int Int, n: Int): Result Int Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let v = if (@i == 0) a? else b?;
-        acc <- @acc + v;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let v = if (i == 0) a? else b?;
+            let acc = acc + v;
+            continue(acc, i + 1)
+        } else acc
     };
-    Ok(@acc)
+    Ok(acc)
 }
 EOF
 "$SIDRA_BIN" --freestanding --no-project --no-cache -e "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" -o "$TMP_DIR/t4e_fs.ll"
@@ -1070,17 +1070,24 @@ instance From LowErr HighErr {
     def from(e: LowErr): HighErr = match e { LowErr(n) -> HighErr(n + 50) }
 }
 pub def parseLow(n: Int): Result Int LowErr = if (n < 0) Err(LowErr(-n)) else Ok(n * 2)
+pub def stateSum(xs: List Int): HighRes Int =
+    for (rest = xs, total: Int = 0) {
+        match rest {
+            Nil -> Ok(total),
+            Cons(x, tail) -> continue(tail, total + parseLow(x)?),
+        }
+    }
 EOF
 cat > "$PROJ_DIR/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use types.{HighRes, HighErr, parseLow}
+use types.{HighRes, HighErr, parseLow, stateSum}
 
 def compute(xs: List Int): HighRes Int = {
     let acc = cell 0;
     for x in xs {
         acc <- @acc + parseLow(x)?
     };
-    Ok(@acc)
+    Ok(@acc + stateSum([])?)
 }
 
 def main(): Void = match compute([1, 2, 3, 4]) {
@@ -1106,14 +1113,14 @@ assert_contains "t5_sdri_warm" "check=hit" "$c2"
 # Edit only main.sdr so `types.sdr` hits `.sdri` cache while `main.sdr` is dirty
 cat > "$PROJ_DIR/src/main.sdr" << 'EOF'
 use std.str.intToStr
-use types.{HighRes, HighErr, parseLow}
+use types.{HighRes, HighErr, parseLow, stateSum}
 
 def compute(xs: List Int): HighRes Int = {
     let acc = cell 0;
     for x in xs {
         acc <- @acc + parseLow(x)?
     };
-    Ok(@acc + 8)
+    Ok(@acc + stateSum([1, 3])?)
 }
 
 def main(): Void = match compute([1, 2, 3, 4]) {

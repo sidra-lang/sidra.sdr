@@ -47,15 +47,15 @@ effect PairFail {
 // 1a. Direct inline `match ... effect` hot loop
 pub def directInlineLoop(n: Int, bad: Int): Result Int Int =
     match {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            let x = @i;
-            if (x == bad) Fail.fail(x);
-            acc <- @acc + x;
-            i <- x + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                let x = i;
+                if (x == bad) Fail.fail(x);
+                let acc = acc + x;
+                continue(acc, x + 1)
+            } else acc
         };
-        @acc
+        acc
     } {
         v -> Ok(v),
         effect Fail.fail(e) -> Err(e),
@@ -64,29 +64,29 @@ pub def directInlineLoop(n: Int, bad: Int): Result Int Int =
 // 1b. `std.eff.runFail` inline hot loop
 pub def runFailInlineLoop(n: Int, bad: Int): Result Int Int =
     runFail(() -> {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            let x = @i;
-            if (x == bad) Fail.fail(x);
-            acc <- @acc + x;
-            i <- x + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                let x = i;
+                if (x == bad) Fail.fail(x);
+                let acc = acc + x;
+                continue(acc, x + 1)
+            } else acc
         };
-        @acc
+        acc
     })
 
 // 1c. Multi-layer cross-function L2 helper (exceeds general inline threshold -> exercises `$effspec$`)
 def l2Layer2(n: Int, bad: Int, bias: Int): Int / Fail Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let x = @i;
-        let v = if (x % 3 == 0) x + bias else if (x % 3 == 1) x - bias else x * 2;
-        if (x == bad) Fail.fail(v);
-        acc <- @acc + v;
-        i <- x + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let x = i;
+            let v = if (x % 3 == 0) x + bias else if (x % 3 == 1) x - bias else x * 2;
+            if (x == bad) Fail.fail(v);
+            let acc = acc + v;
+            continue(acc, x + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def l2Layer1(n: Int, bad: Int, tag: Int): Int / Fail Int = {
@@ -106,16 +106,16 @@ pub def directInlineDefer(n: Int, bad: Int): (Result Int Int, Int) = {
     let cleaned = cell 0;
     let r = match {
         defer { cleaned <- @cleaned + 100 };
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            let x = @i;
-            defer { cleaned <- @cleaned + 1 };
-            if (x == bad) Fail.fail(x);
-            acc <- @acc + x;
-            i <- x + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                let x = i;
+                defer { cleaned <- @cleaned + 1 };
+                if (x == bad) Fail.fail(x);
+                let acc = acc + x;
+                continue(acc, x + 1)
+            } else acc
         };
-        @acc
+        acc
     } {
         v -> Ok(v),
         // Handler arm body MUST observe `cleaned` AFTER both defers unwind!
@@ -127,14 +127,14 @@ pub def directInlineDefer(n: Int, bad: Int): (Result Int Int, Int) = {
 // 1e. Mixed L2 arm (conditional resume or abort) + hygiene check against shadowed local `bad`
 pub def mixedL2Inline(n: Int, bad: Int): Int =
     match {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            let v = Check.check(@i);
-            acc <- @acc + v;
-            i <- @i + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                let v = Check.check(i);
+                let acc = acc + v;
+                continue(acc, i + 1)
+            } else acc
         };
-        @acc
+        acc
     } {
         v -> v,
         effect Check.check(x) -> if (x == bad) -1 else resume(x * 2),
@@ -156,16 +156,16 @@ def testMixedHygiene(): Int = {
 // 1f. Multi-op L2 effect + multi-arg L2 effect inline
 pub def multiOpInline(n: Int, bad: Int): Int =
     match {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            let x = @i;
-            if (x == bad) ParseErr.syntaxErr(x);
-            if (x > 1000000) ParseErr.eof();
-            acc <- @acc + x;
-            i <- x + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                let x = i;
+                if (x == bad) ParseErr.syntaxErr(x);
+                if (x > 1000000) ParseErr.eof();
+                let acc = acc + x;
+                continue(acc, x + 1)
+            } else acc
         };
-        @acc
+        acc
     } {
         v -> v,
         effect ParseErr.syntaxErr(p) -> -p - 1,
@@ -207,11 +207,12 @@ def testDeferSoundness(): String = {
     let log2 = cell 0;
     let r2 = runFail(() -> {
         defer { log2 <- @log2 + 10 };
-        let i = cell 0;
-        while (@i < 6) {
-            defer { log2 <- @log2 + 1 };
-            if (@i == 3) Fail.fail(@log2);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 6) {
+                defer { log2 <- @log2 + 1 };
+                if (i == 3) Fail.fail(@log2);
+                continue(i + 1)
+            }
         };
         99
     });
@@ -283,15 +284,16 @@ def testNestedShadowing(): String = {
 // 4. L1+L2 mixed & L2+L3 mixed (both orders with defer)
 def workL1L2(n: Int, limit: Int): Int / {State Int, Ask Int, Emit Int, Fail Int} = {
     defer { Emit.emit(-10) };
-    let i = cell 0;
-    while (@i < n) {
-        let next = State.get() + @i * Ask.ask();
-        if (next > limit) {
-            Emit.emit(next);
-            Fail.fail(next)
-        };
-        State.put(next);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let next = State.get() + i * Ask.ask();
+            if (next > limit) {
+                Emit.emit(next);
+                Fail.fail(next)
+            };
+            State.put(next);
+            continue(i + 1)
+        }
     };
     State.get()
 }
@@ -533,14 +535,14 @@ use std.str.intToStr
 
 pub def fiberL2Loop(n: Int, bad: Int): Int =
     match runFail(() -> {
-        let acc = cell 0;
-        let i = cell 0;
-        while (@i < n) {
-            if (@i == bad) Fail.fail(@i);
-            acc <- @acc + @i;
-            i <- @i + 1
+        let acc = for (acc = 0, i = 0) {
+            if (i < n) {
+                if (i == bad) Fail.fail(i);
+                let acc = acc + i;
+                continue(acc, i + 1)
+            } else acc
         };
-        @acc
+        acc
     }) {
         Ok(v) -> v,
         Err(e) -> -e,
@@ -580,16 +582,16 @@ cat > "$TMP_DIR/xm_proj/src/worker.sdr" << 'EOF'
 use std.eff.Fail
 
 pub def scanSum(n: Int, bad: Int): Int / Fail Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let x = @i;
-        let step = if (x % 2 == 0) x + 1 else x * 2;
-        if (x == bad) Fail.fail(step);
-        acc <- @acc + step;
-        i <- x + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let x = i;
+            let step = if (x % 2 == 0) x + 1 else x * 2;
+            if (x == bad) Fail.fail(step);
+            let acc = acc + step;
+            continue(acc, x + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 EOF
 
@@ -647,13 +649,13 @@ def h(k: Int, n: Int): Int = match k {
 }
 
 def main(): Void = {
-    let s = cell 0;
-    let i = cell 0;
-    while (@i < 12) {
-        s <- @s + h(@i, 5) + h(@i, -1);
-        i <- @i + 1
+    let s = for (s = 0, i = 0) {
+        if (i < 12) {
+            let s = s + h(i, 5) + h(i, -1);
+            continue(s, i + 1)
+        } else s
     };
-    printLn(intToStr(@s))
+    printLn(intToStr(s))
 }
 EOF
 

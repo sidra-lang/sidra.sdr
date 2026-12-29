@@ -32,11 +32,11 @@ pub def countByteTailRec(b: ImmBytes, target: Int, pos: Int, n: Int, acc: Int): 
 
 def fillPatternBuf(n: Int): ImmBytes = {
     let buf = bytesWithCap(n);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        bytesPushByte(buf, if ((k & 3) == 2) 59 else 97 + (k & 3));
-        i <- k + 1
+    for (k = 0) {
+        if (k < n) {
+            bytesPushByte(buf, if ((k & 3) == 2) 59 else 97 + (k & 3));
+            continue(k + 1)
+        }
     };
     bytesFreeze(buf)
 }

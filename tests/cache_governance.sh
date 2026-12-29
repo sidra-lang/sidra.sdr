@@ -1183,8 +1183,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
             "use sys.time.sleepMs\n"
             "def main(): Void = {\n"
             f'    let _ = writeFile("{p13_ready.as_posix()}", "ready\\n");\n'
-            "    let ticks = cell 0;\n"
-            f'    while (!fileExists("{p13_stop.as_posix()}") && @ticks < 150) {{ sleepMs(100); ticks <- @ticks + 1 }}\n'
+            f'    for (ticks = 0) {{ if (!fileExists("{p13_stop.as_posix()}") && ticks < 150) {{ sleepMs(100); continue(ticks + 1) }} }}\n'
             "}\n",
             encoding="utf-8",
         )

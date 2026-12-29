@@ -223,10 +223,11 @@ def testMapClearAndMutualRec(): String = {
 
 def testMapTraversal(): String = {
     let m: Map Int Int = mapNew();
-    let i = cell 0;
-    while (@i < 100) {
-        mapInsert(m, @i, 2 * @i);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 100) {
+            mapInsert(m, i, 2 * i);
+            continue(i + 1)
+        }
     };
     let _ = mapRemove(m, 17);
     let _ = mapRemove(m, 63);
@@ -375,13 +376,13 @@ use std.str.intToStr
 use sys.gc.{trim as gcTrim, heapLiveBytes as gcHeapLiveBytes}
 
 def buildList(n: Int): List Int = {
-    let i = cell (n - 1);
-    let acc = cell Nil;
-    while (@i >= 0) {
-        acc <- Cons(@i, @acc);
-        i <- @i - 1
+    let acc = for (i = (n - 1), acc = Nil) {
+        if (i >= 0) {
+            let acc = Cons(i, acc);
+            continue(i - 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def testMapKeysPushOut(): Int = {
@@ -469,27 +470,28 @@ def testListPipeReturn(xs: List Int): String = {
 def testZeroAllocPipeline(): String = {
     let xs = buildList(200);
     let m: Map Int Int = mapNew();
-    let j = cell 0;
-    while (@j < 50) {
-        mapInsert(m, @j, @j * 2);
-        j <- @j + 1
+    for (j = 0) {
+        if (j < 50) {
+            mapInsert(m, j, j * 2);
+            continue(j + 1)
+        }
     };
     gcTrim();
     let liveBefore = gcHeapLiveBytes();
-    let total = cell 0;
-    let r = cell 0;
-    while (@r < 200) {
-        let s1 = foldl(listFilter(listMap(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b);
-        let s2 = listLen(listFilter(xs, x -> x < 100));
-        let s3 = cell 0;
-        forEach(vecToList(mapKeys(m)), k -> s3 <- @s3 + k);
-        total <- @total + s1 + s2 + @s3;
-        r <- @r + 1
+    let total = for (total = 0, r = 0) {
+        if (r < 200) {
+            let s1 = foldl(listFilter(listMap(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b);
+            let s2 = listLen(listFilter(xs, x -> x < 100));
+            let s3 = cell 0;
+            forEach(vecToList(mapKeys(m)), k -> s3 <- @s3 + k);
+            let total = total + s1 + s2 + @s3;
+            continue(total, r + 1)
+        } else total
     };
     let liveAfter = gcHeapLiveBytes();
     let delta = liveAfter - liveBefore;
     let zeroGrowth = if (delta <= 4096) "zero_alloc" else "grew:" + intToStr(delta);
-    intToStr(@total) + ":" + zeroGrowth
+    intToStr(total) + ":" + zeroGrowth
 }
 
 def main(): Void = {

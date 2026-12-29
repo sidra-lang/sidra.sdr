@@ -18,17 +18,18 @@ use std.conc.{Actor, actorSpawn, actorAsk, actorStop}
 
 pub def localCellWork(n: Int): Int = {
     let m: Map String Int = mapNew();
-    let c: Cell String = cell "a";
+    let cInitial: String = "a";
     let arr: MutArray String = arrayNew(4, "x");
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        c <- "b";
-        arraySet(arr, k & 3, "y");
-        mapInsert(m, "k", k);
-        i <- k + 1
+    let c = for (c: String = cInitial, i = 0) {
+        if (i < n) {
+            let k = i;
+            let c = "b";
+            arraySet(arr, k & 3, "y");
+            mapInsert(m, "k", k);
+            continue(c, k + 1)
+        } else c
     };
-    (mapGet(m, "k") ?? 0) + strLen(@c) + strLen(arrayGet(arr, 0))
+    (mapGet(m, "k") ?? 0) + strLen(c) + strLen(arrayGet(arr, 0))
 }
 
 def main(): Void = {
@@ -139,15 +140,15 @@ use std.list.{listMap}
 use std.str.intToStr
 
 pub def pureLoopDiv(a0: Int, b0: Int): Int = {
-    let a = cell a0;
-    let b = cell b0;
-    while (@b > 0) {
-        let half = @a / 2;
-        let rem = @a % 3;
-        a <- half + rem + @b;
-        b <- @b - 1
+    let a = for (a = a0, b = b0) {
+        if (b > 0) {
+            let half = a / 2;
+            let rem = a % 3;
+            let a = half + rem + b;
+            continue(a, b - 1)
+        } else a
     };
-    @a
+    a
 }
 
 pub def unsafeDynDiv(a: Int, b: Int): Int = a / b
@@ -167,8 +168,7 @@ extern "sdr_sys_getpid" def getPidProbe(): Int
 
 // Owned RC `cellGet` emits `__sdr_rc_dup_*` (mutates heap RC header) -> MUST NOT get `memory(read|none)`
 pub def fetchOwnedCellLoop(c: Cell String, n: Int): String = {
-    let i = cell n;
-    while (@i > 0) { i <- @i - 1 };
+    for (i = n) { if (i > 0) continue(i - 1) };
     @c
 }
 
@@ -181,10 +181,8 @@ pub def callFetchOwned(c: Cell String): String = fetchOwnedCellLoop(c, 3)
 
 // External scalar `Cell Int` emits zero RC dup -> retains `memory(read)`
 pub def readScalarCellLoop(c: Cell Int, n: Int): Int = {
-    let i = cell n;
-    let s = cell 0;
-    while (@i > 0) { s <- @s + @c; i <- @i - 1 };
-    @s
+    let s = for (i = n, s = 0) { if (i > 0) { let s = s + @c; continue(i - 1, s) } else s };
+    s
 }
 
 // InlineCellAdt: mutable `Cell String` slot must NOT get `!invariant.group !0`,

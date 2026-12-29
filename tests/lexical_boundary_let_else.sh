@@ -125,14 +125,16 @@ def nonTailOrder(flag: Bool): String = {
 }
 
 def loopExits(target: Int): Int = boundary found {
-    let i = cell 0;
-    while (@i < 5) {
-        let j = cell 0;
-        while (@j < 5) {
-            if (@i * 10 + @j == target) { exit found (@i * 100 + @j) };
-            j <- @j + 1
-        };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 5) {
+            for (j = 0) {
+                if (j < 5) {
+                    if (i * 10 + j == target) { exit found (i * 100 + j) };
+                    continue(j + 1)
+                }
+            };
+            continue(i + 1)
+        }
     };
     -1
 }
@@ -175,12 +177,13 @@ def deferLifo(mode: Int): String = {
             defer { log <- @log + "2" };
             defer { log <- @log + "3" };
             if (mode == 1) exit done 11;
-            let k = cell 0;
-            while (@k < 3) {
-                let cur = @k;
-                defer { log <- @log + "L" + intToStr(cur) };
-                if (mode == 2 && cur == 1) exit done 22;
-                k <- cur + 1
+            for (k = 0) {
+                if (k < 3) {
+                    let cur = k;
+                    defer { log <- @log + "L" + intToStr(cur) };
+                    if (mode == 2 && cur == 1) exit done 22;
+                    continue(cur + 1)
+                }
             };
             9
         };
@@ -486,10 +489,11 @@ cat > "$TMP_DIR/t06_freestanding_tier_a.sdr" << 'EOF'
 pub def fsLookup(a: Option Int, b: Option Int, n: Int): Int = boundary done {
     let Some(x) = a else { exit done -1 };
     let y = b ?? exit done -2;
-    let i = cell 0;
-    while (@i < n) {
-        if (@i == x) { exit done (@i + y) };
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            if (i == x) { exit done (i + y) };
+            continue(i + 1)
+        }
     };
     x + y
 }
@@ -799,7 +803,7 @@ def testVoidLoopExits(): String = {
     let log = cell "";
     let bump = (tag: String) -> { log <- @log + tag; () };
     boundary w1 {
-        while (true) { exit w1 (bump("W")) };
+        for () { exit w1 (bump("W")) };
         log <- @log + "BAD"
     };
     boundary f1 {
@@ -807,7 +811,7 @@ def testVoidLoopExits(): String = {
         log <- @log + "BAD"
     };
     boundary w2 {
-        while (true) { defer { log <- @log + "D" }; exit w2 (bump("X")) };
+        for () { defer { log <- @log + "D" }; exit w2 (bump("X")) };
         log <- @log + "BAD"
     };
     boundary f2 {
@@ -820,15 +824,13 @@ def testVoidLoopExits(): String = {
 def testLoopNonTailDefer(mode: Int): String = {
     let log = cell "";
     let r = boundary done {
-        let i = cell 0;
-        while (@i < 2) {
-            i <- @i + 1;
+        for i in [1, 2] {
             let x = {
                 defer { log <- @log + "A" };
                 defer { log <- @log + "B" };
-                if (mode == 1 && @i == 1) exit done 8;
-                if (mode == 2 && @i == 1) break;
-                if (mode == 3 && @i == 1) continue;
+                if (mode == 1 && i == 1) exit done 8;
+                if (mode == 2 && i == 1) break;
+                if (mode == 3 && i == 1) continue;
                 7
             };
             log <- @log + intToStr(x)
@@ -895,10 +897,7 @@ def testGuardedMatchVariants(x: Int, opt: Option Int, b: Bool): String = {
     };
     let log = cell "";
     let g3 = boundary done {
-        let i = cell 0;
-        while (@i < 3) {
-            let cur = @i;
-            i <- cur + 1;
+        for cur in [0, 1, 2] {
             match cur {
                 0 if (if (b) exit done 70 else true) -> { log <- @log + "0" },
                 1 if (if (b) exit done 71 else true) -> { log <- @log + "1"; break },

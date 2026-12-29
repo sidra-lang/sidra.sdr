@@ -625,17 +625,13 @@ def buildS1Ctx(cDepth: Int, dDepth: Int, impureLeaf: Bool, reverseOrder: Bool): 
 
     if (reverseOrder) {
         addLeaf();
-        let di = cell (dDepth - 1);
-        while (@di >= 0) { addD(@di); di <- @di - 1 };
+        for (di = (dDepth - 1)) { if (di >= 0) { addD(di); continue(di - 1) } };
         addBridge();
-        let ci = cell (cDepth - 1);
-        while (@ci >= 0) { addC(@ci); ci <- @ci - 1 }
+        for (ci = (cDepth - 1)) { if (ci >= 0) { addC(ci); continue(ci - 1) } }
     } else {
-        let ci = cell 0;
-        while (@ci < cDepth) { addC(@ci); ci <- @ci + 1 };
+        for (ci = 0) { if (ci < cDepth) { addC(ci); continue(ci + 1) } };
         addBridge();
-        let di = cell 0;
-        while (@di < dDepth) { addD(@di); di <- @di + 1 };
+        for (di = 0) { if (di < dDepth) { addD(di); continue(di + 1) } };
         addLeaf()
     };
     ctx

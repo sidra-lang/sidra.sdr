@@ -279,11 +279,12 @@ def main(): Void = {
     let _ = writeFile("active/p1", "1");
     let _ = writeFile("p1.ready", "1");
     let maxSeen = cell 1;
-    let i = cell 0;
-    while (@i < 200 && !fileExists("p2.ready")) {
-        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
-        sleepMs(15);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 200 && !fileExists("p2.ready")) {
+            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            sleepMs(15);
+            continue(i + 1)
+        }
     };
     match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
     let _ = writeFile("peak/p1", intToStr(@maxSeen));
@@ -301,11 +302,12 @@ def main(): Void = {
     let _ = writeFile("active/p2", "1");
     let _ = writeFile("p2.ready", "1");
     let maxSeen = cell 1;
-    let i = cell 0;
-    while (@i < 200 && !fileExists("p1.ready")) {
-        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
-        sleepMs(15);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 200 && !fileExists("p1.ready")) {
+            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            sleepMs(15);
+            continue(i + 1)
+        }
     };
     match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
     let _ = writeFile("peak/p2", intToStr(@maxSeen));
@@ -323,11 +325,12 @@ use std.str.intToStr
 def main(): Void = {
     let _ = writeFile("active/p${i}", "1");
     let maxSeen = cell 1;
-    let k = cell 0;
-    while (@k < 10) {
-        match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
-        sleepMs(15);
-        k <- @k + 1
+    for (k = 0) {
+        if (k < 10) {
+            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            sleepMs(15);
+            continue(k + 1)
+        }
     };
     let _ = writeFile("peak/p${i}", intToStr(@maxSeen));
     let _ = removeFile("active/p${i}");
@@ -629,8 +632,7 @@ src_wait = """use sys.fs.{writeFile, fileExists}
 use sys.time.sleepMs
 def main(): Void = {
     let _ = writeFile("READY", "OK");
-    let i = cell 0;
-    while (!fileExists("RELEASE") && @i < 2000) { sleepMs(10); i <- @i + 1 };
+    for (i = 0) { if (!fileExists("RELEASE") && i < 2000) { sleepMs(10); continue(i + 1) } };
     assert(fileExists("RELEASE"))
 }
 """

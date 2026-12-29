@@ -31,16 +31,17 @@ effect Logger {
 // Multi-layer helpers intentionally padded with branches so they exceed general inline cost
 // and exercise transitive L1 `$EffRec$` specialization across multiple call layers.
 def layer3Loop(n: Int, bias: Int): Int / {State Int, Ask Int} = {
-    let i = cell 0;
-    while (@i < n) {
-        let cur = State.get();
-        let mult = Ask.ask();
-        let idx = @i;
-        let delta = if (idx % 3 == 0) idx * mult + bias
-                    else if (idx % 3 == 1) idx * mult - bias
-                    else (idx + 1) * mult;
-        State.put(cur + delta);
-        i <- idx + 1
+    for (i = 0) {
+        if (i < n) {
+            let cur = State.get();
+            let mult = Ask.ask();
+            let idx = i;
+            let delta = if (idx % 3 == 0) idx * mult + bias
+                        else if (idx % 3 == 1) idx * mult - bias
+                        else (idx + 1) * mult;
+            State.put(cur + delta);
+            continue(idx + 1)
+        }
     };
     State.get()
 }
@@ -116,16 +117,17 @@ def testNestedShadowing(): String = {
 // Multi-effect combination: L1 State + Ask + Emit alongside L2 Fail with LIFO defer
 def multiEffWork(n: Int, limit: Int): Int / {State Int, Ask Int, Emit Int, Fail String} = {
     defer { Emit.emit(-99) };
-    let i = cell 0;
-    while (@i < n) {
-        let cur = State.get();
-        let next = cur + @i * Ask.ask();
-        if (next > limit) {
-            Emit.emit(next);
-            Fail.fail("cap")
-        };
-        State.put(next);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let cur = State.get();
+            let next = cur + i * Ask.ask();
+            if (next > limit) {
+                Emit.emit(next);
+                Fail.fail("cap")
+            };
+            State.put(next);
+            continue(i + 1)
+        }
     };
     Emit.emit(State.get());
     State.get()
@@ -164,14 +166,14 @@ def runWithDynamicState(flag: Bool, n: Int): Int = {
 
 // Zero-FV handler (ignore Logger) should eliminate all logging params & calls
 def logLoop(n: Int): Int / Logger = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        Logger.log(@i);
-        acc <- @acc + @i;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            Logger.log(i);
+            let acc = acc + i;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 pub def testDeepHot(n: Int): Int = {
@@ -181,10 +183,11 @@ pub def testDeepHot(n: Int): Int = {
 
 pub def testInlineLoop(n: Int): Int = {
     let (r, st) = runState(0, () -> {
-        let i = cell 0;
-        while (@i < n) {
-            State.put(State.get() + @i);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < n) {
+                State.put(State.get() + i);
+                continue(i + 1)
+            }
         };
         State.get()
     });
@@ -299,11 +302,12 @@ use std.eff.{State, Ask, runState, runAsk}
 use std.str.intToStr
 
 def fiberHotLoop(n: Int): Int / {State Int, Ask Int} = {
-    let i = cell 0;
-    while (@i < n) {
-        let cur = State.get();
-        State.put(cur + @i * Ask.ask());
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let cur = State.get();
+            State.put(cur + i * Ask.ask());
+            continue(i + 1)
+        }
     };
     State.get()
 }
@@ -373,10 +377,11 @@ cat > "$TMP_DIR/xmod/src/work.sdr" << 'EOF'
 use effs.Counter
 
 pub def workLoop(n: Int): Int / Counter = {
-    let i = cell 0;
-    while (@i < n) {
-        Counter.add(@i + 1);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            Counter.add(i + 1);
+            continue(i + 1)
+        }
     };
     Counter.cur()
 }

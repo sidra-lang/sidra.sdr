@@ -309,15 +309,15 @@ pub extern "memcmp" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = {
     if (@gProbe) {
         gTrace <- @gTrace * 10 + 2
     };
-    let i = cell 0;
-    let diff = cell 0i32;
-    while (@i < n && @diff == 0i32) {
-        let ba = byteAt(a, @i);
-        let bb = byteAt(b, @i);
-        if (ba != bb) diff <- (if (ba < bb) -1i32 else 1i32);
-        i <- @i + 1
+    let diff = for (i = 0, diff = 0i32) {
+        if (i < n && diff == 0i32) {
+            let ba = byteAt(a, i);
+            let bb = byteAt(b, i);
+            let diff = if (ba != bb)  (if (ba < bb) -1i32 else 1i32) else diff;
+            continue(i + 1, diff)
+        } else diff
     };
-    @diff
+    diff
 }
 
 def cmpOrderRec(n: Int, s: String, t: String): Int =
@@ -382,13 +382,13 @@ data Boxed4 {
 }
 
 def buildList(n: Int): List Int = {
-    let i = cell (n - 1);
-    let acc = cell Nil;
-    while (@i >= 0) {
-        acc <- Cons(@i, @acc);
-        i <- @i - 1
+    let acc = for (i = (n - 1), acc = Nil) {
+        if (i >= 0) {
+            let acc = Cons(i, acc);
+            continue(i - 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // Sub-opt A: Associative Tail-Accumulator targets
@@ -449,13 +449,13 @@ def anyRec(xs: List Int): Bool = match xs {
 
 // Non-inlineable helper (`TmWhile` prevents `inlineTinyLeafFns` from swallowing CPR targets before P8.5)
 def nonLeafStep(x: Int): Int = {
-    let acc = cell x;
-    let i = cell 0;
-    while (@i < 2) {
-        acc <- @acc + @i;
-        i <- @i + 1
+    let acc = for (acc = x, i = 0) {
+        if (i < 2) {
+            let acc = acc + i;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc - 1
+    acc - 1
 }
 
 // Sub-opt B: CPR targets (1-field Option/Result + 4-field heap-boxed Boxed4 + tail-rec CPR + diverging branch)
@@ -485,29 +485,29 @@ def findLastSome(xs: List Int): Option Int = match xs {
 }
 
 def benchCprZeroAlloc(): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 50000) {
-        let v1 = match alwaysSome(@i) {
-            Some(v) if (v > 20) -> v,
-            _ -> 1,
-        };
-        let p = makePair4(@i, @i + 3);
-        let v2 = match p {
-            Boxed4Quad(a, b, c, d) -> a + b + c + d,
-            Boxed4A(_) -> 0,
-            Boxed4B(_) -> 0,
-            Boxed4C(_) -> 0,
-            EmptyBoxed4 -> 0,
-        };
-        let v3 = match alwaysOk(@i) {
-            Ok(k) -> k,
-            Err(_) -> 0,
-        };
-        acc <- @acc + v1 + v2 + v3;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 50000) {
+            let v1 = match alwaysSome(i) {
+                Some(v) if (v > 20) -> v,
+                _ -> 1,
+            };
+            let p = makePair4(i, i + 3);
+            let v2 = match p {
+                Boxed4Quad(a, b, c, d) -> a + b + c + d,
+                Boxed4A(_) -> 0,
+                Boxed4B(_) -> 0,
+                Boxed4C(_) -> 0,
+                EmptyBoxed4 -> 0,
+            };
+            let v3 = match alwaysOk(i) {
+                Ok(k) -> k,
+                Err(_) -> 0,
+            };
+            let acc = acc + v1 + v2 + v3;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def main(): Void = {
@@ -568,13 +568,13 @@ def gCallCnt: Cell Int = cell 0
 
 def countedStep(x: Int): Int = {
     gCallCnt <- @gCallCnt + 1;
-    let i = cell 0;
-    let acc = cell x;
-    while (@i < 2) {
-        acc <- @acc + @i;
-        i <- @i + 1
+    let acc = for (i = 0, acc = x) {
+        if (i < 2) {
+            let acc = acc + i;
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def makeCountedQuad(a: Int, b: Int): Quad = {
@@ -586,8 +586,7 @@ def makeCountedQuad(a: Int, b: Int): Quad = {
 def cprCondBranch(flag: Bool, x: Int): Int = {
     let r = makeCountedQuad(x, x + 3);
     // Keep cprCondBranch non-tiny so Core IR inspection sees direct worker call
-    let dummy = cell 0;
-    while (@dummy < 1) { dummy <- 1 };
+    for (dummy = 0) { if (dummy < 1) continue(1) };
     if (flag) {
         match r {
             Quad4(a, b, c, d) -> a + b + c + d,
@@ -598,17 +597,17 @@ def cprCondBranch(flag: Bool, x: Int): Int = {
 
 def cprLoopReuse(x: Int): Int = {
     let r = makeCountedQuad(x, x + 3);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 3) {
-        let v = match r {
-            Quad4(a, b, c, d) -> a + b + c + d,
-            QuadEmpty -> 0,
-        };
-        acc <- @acc + v;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 3) {
+            let v = match r {
+                Quad4(a, b, c, d) -> a + b + c + d,
+                QuadEmpty -> 0,
+            };
+            let acc = acc + v;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def main(): Void = {

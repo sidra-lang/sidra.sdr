@@ -50,26 +50,26 @@ def evalCtx(ctx: Ctx, e: Expr, thunks: Cell (Option (Int -> Int))): Int = match 
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 500) {
-        let n = @i;
-        let ctx = Ctx { cTag: "ctx-" + intToStr(n), cBias: n % 7 };
-        let th: Cell (Option (Int -> Int)) = cell None;
-        let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
-        let v1 = evalCtx(ctx, tree, th);
-        let v2 = match @th {
-            Some(f) -> f(3),
-            None -> 0,
-        };
-        let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
-        let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
-        acc <- @acc + v1 + v2 + v3;
-        i <- n + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 500) {
+            let n = i;
+            let ctx = Ctx { cTag: "ctx-" + intToStr(n), cBias: n % 7 };
+            let th: Cell (Option (Int -> Int)) = cell None;
+            let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
+            let v1 = evalCtx(ctx, tree, th);
+            let v2 = match @th {
+                Some(f) -> f(3),
+                None -> 0,
+            };
+            let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
+            let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
+            let acc = acc + v1 + v2 + v3;
+            continue(acc, n + 1)
+        } else acc
     };
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@acc) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(acc) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -115,26 +115,26 @@ def wrapPair(a: String, b: String): PairBox = Pb(a, b)
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 500) {
-        let n = @i;
-        let ctx = Ctx { cBias: n % 7, cTag: "ctx-" + intToStr(n) };
-        let th: Cell (Option (Int -> Int)) = cell None;
-        let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
-        let v1 = evalCtx(ctx, tree, th);
-        let v2 = match @th {
-            Some(f) -> f(3),
-            None -> 0,
-        };
-        let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
-        let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
-        acc <- @acc + v1 + v2 + v3;
-        i <- n + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < 500) {
+            let n = i;
+            let ctx = Ctx { cBias: n % 7, cTag: "ctx-" + intToStr(n) };
+            let th: Cell (Option (Int -> Int)) = cell None;
+            let tree = ESeq(EAdd(EInt(1), ELen("abc-" + intToStr(n))), EMakeThunk(n % 11));
+            let v1 = evalCtx(ctx, tree, th);
+            let v2 = match @th {
+                Some(f) -> f(3),
+                None -> 0,
+            };
+            let p = wrapPair("a-" + intToStr(n), "b-" + intToStr(n));
+            let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };
+            let acc = acc + v1 + v2 + v3;
+            continue(acc, n + 1)
+        } else acc
     };
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@acc) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(acc) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -175,9 +175,8 @@ for ln in body.splitlines()[1:]:
         raise AssertionError(f"evalCtx unexpectedly dropped borrowed ctx param {p0_name}: {ln}")
 PY
 
-# 2. Genuine joinrec FBIP in-place reuse: local Cell loop forces Core `joinrec` with
-#    `let xs = __tr_lp_xs_0; ... match xs`; verify `revLoop` IR contains reset + reuse_take
-#    AND `threadAllocCount()` delta for 2000-node reversal is strictly 0!
+# 2. List reversal must carry both lists on recursive join edges, use reset
+#    and reuse_take, and allocate zero objects for 2000 unique nodes.
 cat > "$TMP_DIR/joinrec_fbip.sdr" << 'EOF'
 use std.str.intToStr
 use sys.rc.{liveBytes, trim, threadAllocCount}
@@ -190,12 +189,10 @@ data IntList {
 def buildList(n: Int, acc: IntList): IntList =
     if (n <= 0) acc else buildList(n - 1, ICons(n, acc))
 
-def revLoop(xs: IntList, acc: IntList): IntList = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+def revLoop(xs: IntList, acc: IntList): IntList = for (xs = xs, acc = acc) {
     match xs {
         INil -> acc,
-        ICons(h, t) -> revLoop(t, ICons(h + @c - 1, acc)),
+        ICons(h, t) -> continue(t, ICons(h, acc)),
     }
 }
 
@@ -236,6 +233,7 @@ ir = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'^define [^\n]*@"?[^"( ]*revLoop[^"( ]*"?\([^)]*.*?\n\}', ir, re.M | re.S)
 assert m, "revLoop definition not found in joinrec_fbip.ll"
 rev_ir = m.group(0)
+assert "joinrec." in rev_ir and "phi ptr" in rev_ir, f"expected recursive join parameters in revLoop:\n{rev_ir}"
 assert "__sdr_rc_reuse_take" in rev_ir, f"expected FBIP __sdr_rc_reuse_take inside revLoop:\n{rev_ir}"
 assert "__sdr_rc_reset_" in rev_ir, f"expected FBIP __sdr_rc_reset_ inside revLoop:\n{rev_ir}"
 PY
@@ -307,11 +305,12 @@ def testDerivedAliasCellWrite(n: Int): Int = {
 
 def testImmArrayBorrow(n: Int): Int = {
     let ma = arrayNew(8, "");
-    let j = cell 0;
-    while (@j < 8) {
-        let idx = @j;
-        arraySet(ma, idx, "item-" + intToStr(n + idx));
-        j <- idx + 1
+    for (j = 0) {
+        if (j < 8) {
+            let idx = j;
+            arraySet(ma, idx, "item-" + intToStr(n + idx));
+            continue(idx + 1)
+        }
     };
     let arr: ImmArray String = arrayFreeze(ma);
     let a = immArrayGet(arr, 3);
@@ -324,17 +323,17 @@ def testImmArrayBorrow(n: Int): Int = {
 def main(): Void = {
     trim();
     let b0 = liveBytes();
-    let total = cell 0;
-    let i = cell 0;
-    while (@i < 200) {
-        let k = @i;
-        total <- @total + matchTag8(k % 8, "x") + testDerivedAliasCellWrite(k) + testImmArrayBorrow(k);
-        i <- k + 1
+    let total = for (total = 0, i = 0) {
+        if (i < 200) {
+            let k = i;
+            let total = total + matchTag8(k % 8, "x") + testDerivedAliasCellWrite(k) + testImmArrayBorrow(k);
+            continue(total, k + 1)
+        } else total
     };
     let tcoRes = mutEven(80000, "deep-tco");
     trim();
     let b1 = liveBytes();
-    printLn(intToStr(@total + tcoRes) + ":" + intToStr(b1 - b0))
+    printLn(intToStr(total + tcoRes) + ":" + intToStr(b1 - b0))
 }
 EOF
 
@@ -724,22 +723,16 @@ def keep4Len(k: Keep4): Int = match k {{
     Keep4(a, b, c, d) -> strLen(a) + strLen(b) + strLen(c) + strLen(d),
 }}
 
-def innerLoop(k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
-    if (k <= 0) acc else innerLoop(k - 1, s, acc + strLen(s))
+def innerLoop(k: Int, s: String, acc: Int): Int = for (left = k, total = acc) {{
+    if (left <= 0) total else continue(left - 1, total + strLen(s))
 }}
 
-def midLoop(j: Int, k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
-    if (j <= 0) acc else midLoop(j - 1, k, s, innerLoop(k, s, acc))
+def midLoop(j: Int, k: Int, s: String, acc: Int): Int = for (left = j, total = acc) {{
+    if (left <= 0) total else continue(left - 1, innerLoop(k, s, total))
 }}
 
-def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = {{
-    let c = cell 0;
-    while (@c < 1) {{ c <- @c + 1 }};
-    if (i <= 0) acc else outerLoop(i - 1, j, k, s, midLoop(j, k, s, acc))
+def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = for (left = i, total = acc) {{
+    if (left <= 0) total else continue(left - 1, midLoop(j, k, s, total))
 }}
 
 def main(): Void = {{
@@ -765,7 +758,7 @@ if [ "$OUT_WIDE" != "$EXP_WIDE" ]; then
 fi
 
 # 10. R2 P1-A regression: joinrec cross-slot projection from a reused/owned loop slot
-#     (`Step(h, t) -> step(t, h, Step(..., acc))`) on unique, shared, and shadowed-binder inputs.
+#     (`Step(h, t) -> continue(t, h, Step(..., acc))`) on unique, shared, and shadowed-binder inputs.
 cat > "$TMP_DIR/r2_p1a_cross.sdr" << 'EOF'
 use std.str.intToStr
 use sys.rc.{liveBytes, trim}
@@ -775,30 +768,24 @@ data Chain { End, Step(String, Chain) }
 def mk(n: Int, acc: Chain): Chain =
     if (n <= 0) acc else mk(n - 1, Step(intToStr(n), acc))
 
-def step(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+def step(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(h, t) -> step(t, h, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(h, t) -> continue(t, h, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 
-def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(h, xs) -> stepShadow(xs, h, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(h, xs) -> continue(xs, h, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 
-def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = {
-    let c = cell 0;
-    while (@c < 1) { c <- @c + 1 };
+def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) {
     match xs {
         End -> acc,
-        Step(prev, t) -> stepShadowPrev(t, prev, Step(intToStr(strLen(prev) + @c), acc)),
+        Step(prev, t) -> continue(t, prev, Step(intToStr(strLen(prev) + 1), acc)),
     }
 }
 

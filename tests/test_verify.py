@@ -1187,6 +1187,7 @@ def _submit_d1_tasks(
             sidra, "verify", "--json", "--solver", z3_bin,
             "--src-root", str(repo_root),
             "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe", "--fn", "relSubDivBoundsSound",
+            "--fn", "initialStrictSlackSound", "--fn", "decParamUpperBoundSound",
             "--fn", "windowSymbolicSafeSound", "--fn", "grid2dSymbolicSafeSound", "--fn", "reverseSymbolicSafeSound",
             str(w2a_thms),
         ])
@@ -1295,6 +1296,56 @@ def _submit_d1_tasks(
             dm = json.loads(rm.stdout)
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
+    rel = (repo_root / "src/core/facts/rel.sdr").read_text(encoding="utf-8")
+    slack = rel[rel.index("pub verified def initialStrictSlack("):].split("\n\n", 1)[0]
+    assert slack.count("else (0 - off) - 1") == 1
+    futs.append(pool.submit(_d1_run_inline_mutant, "reverse_index_slack",
+                            slack.replace("else (0 - off) - 1", "else 0 - off")))
+
+    state_src = (repo_root / "src/ast/state_for.sdr").read_text(encoding="utf-8")
+    for label, old, new in [
+        ("state_tuple", "else name && (eq || colon)", "else name"),
+        ("state_tail", "!tail) 2", "!tail) 0"),
+        ("state_arity", "expected == actual) 0", "expected != actual) 0"),
+        ("state_duplicate", "repeated) 2", "repeated) 0"),
+        ("state_slot_cond_tail", "ScsIfCond -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsIfCond -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_prefix_tail", "ScsBlockPrefix -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsBlockPrefix -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_guard_tail", "ScsMatchGuard -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsMatchGuard -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_cleanup_tail", "ScsDeferCleanup -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsDeferCleanup -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_closure_tail", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_nested_body_tail", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: false },", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_last_stop", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
+        ("state_slot_barrier_tail", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+    ]:
+        assert state_src.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new, 1)))
+
+    loops_src = (repo_root / "src/core/facts/loops.sdr").read_text(encoding="utf-8")
+    loops_bound_block = loops_src[loops_src.index("pub data InitBoundRole {"):loops_src.index("def findLenOwnerArrId(")]
+    for label, old, new in [
+        ("dec_param_allows_lower", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (stepSafe && step >= 1) IbtFullScalarAndUpper else IbtNone,"),
+        ("dec_rel_ignores_len_id", "if (srcLenId < 0 || dstLenId < 0 || srcLenId != dstLenId || off < 0) false", "if (srcLenId < 0 || dstLenId < 0 || off < 0) false"),
+        ("dec_rel_ignores_step_safe", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (step >= 1) IbtUpperOnly else IbtNone,"),
+    ]:
+        assert loops_bound_block.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, loops_bound_block.replace(old, new, 1)))
+
+    solver_src = (repo_root / "src/verify/solver.sdr").read_text(encoding="utf-8")
+    entry_block = solver_src[solver_src.index("pub data LoopEntryEdgeAction {"):solver_src.index("pub data JoinIncoming {")]
+    for label, old, new in [
+        ("loop_entry_truncate_at_loop", "else curPathLen - targetBaseLen", "else if (hasEnclosingLoop) curPathLen - loopEntryBaseLen else curPathLen - targetBaseLen"),
+        ("loop_entry_outer_as_header", "else if (isHeaderTarget) LeaEnterHeader", "else if (isHeaderTarget || !isHeaderTarget) LeaEnterHeader"),
+        ("loop_entry_outer_increments_header", "lesOuterEdges: st.lesOuterEdges + 1,", "lesHeaderEdges: st.lesHeaderEdges + 1, lesOuterEdges: st.lesOuterEdges + 1,"),
+        ("loop_entry_skip_param_bind", "else if (paramRem == 0 && argRem == 0) JbaDone", "else if (argRem == 0) JbaDone"),
+        ("loop_entry_zero_enters", "else if (st.lesHeaderEdges == 0) LepSkipLoop", "else if (st.lesHeaderEdges == 0) LepEnterInduction"),
+        ("join_merge_drops_common_val", "else if (arityOk && allEdgesAgreeVal) JpmaCommonValue", "else if (arityOk && allEdgesAgreeVal) JpmaApproxFresh"),
+        ("sat_approx_allows_concrete_fail", "= if (usesUnmodeledCond || usesIncompleteJoin) SavApproxUnknown", "= if (usesUnmodeledCond) SavApproxUnknown"),
+        ("container_merge_ignores_vec_len", "let lenAct = if (!hasLen || lenAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let lenAct = if (!hasLen || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
+        ("container_merge_ignores_map_dom", "let domAct = if (!hasDom || domAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let domAct = if (!hasDom || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
+    ]:
+        assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
+
     # Submit heaviest positive D1 jobs first (LPT order)
     futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
     futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=20))
@@ -1302,12 +1353,20 @@ def _submit_d1_tasks(
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
     for sh_path, sh_fns, min_obs in [
+        (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
+        (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError", "stateChildPolicy"], 16),
+        (repo_root / "src/verify/solver.sdr", [
+            "classifyEntryJumpEdge", "joinJumpTargetDeltaLen", "loopEntryInit", "loopEntryStepHeader",
+            "loopEntryStepOuter", "loopEntryStepUnknown", "loopEntryDecidePlan", "joinBindStep",
+            "joinParamMergeAction", "satVerdictWithApprox", "joinContainerMergePlan",
+        ], 41),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [
             "finiteStepSubOffOk", "finiteStepSubNoWrap",
             "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
-        ], 5),
+            "ssaInitBoundTransfer", "ssaCanTransferUpperRel",
+        ], 13),
         (repo_root / "src" / "core" / "rc" / "kernel.sdr", [
             "rcModeRank", "borrowModeRank", "borrowModeJoin", "rcSccTermRank",
             "rcPinnedUseConservesOwner", "rcMapRestoreBoolSlot", "rcMapRestoreStrSlot",
@@ -1347,6 +1406,7 @@ def _submit_d1_tasks(
     conc_rt_root = repo_root / "runtime" / "src"
     tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
     jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
+    le_proto = repo_root / "verify" / "loop_entry_protocol.sdr"
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
@@ -1359,6 +1419,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
+        ("loop_entry_protocol", le_proto, ["--src-root", str(repo_root)], True),
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
     ]:
@@ -8053,6 +8114,7 @@ def main() -> int:
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
     sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
+    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=22)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -16841,6 +16903,532 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
 
     print(f"PASS [verify_simd_and_oz_kernels]: production std.simd + 3 Core kernels + {len(mutants)} negative mutants (all ensures/refuted) verified")
+
+
+def test_verify_state_for_entry_soundness(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:
+    """PR #451 R2 soundness regression: non-direct state `for` entries (early exit,
+    shadowed same-name outer var, prefix/branch cell writes, multi-arg mid-way exit,
+    nested boundaries, zero-param loops, all-exit entries, unmodeled `if` conditions)
+    plus `--contracts=check` runtime parity and protocol mutation checks."""
+    with tempfile.TemporaryDirectory(prefix="sidra_state_for_entry_") as td:
+        tmp = Path(td)
+
+        # 1. Negative cases must be rejected statically AND fail at runtime under --contracts=check.
+        neg_cases = [
+            (
+                "entry2_early_exit",
+                """
+pub verified def early(flag: Bool): Int
+    ensures r -> r == 0
+= boundary done {
+    for (i = if (flag) exit done 9 else 42) { 0 }
+}
+def main(): Void = printLn(f"{early(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "same_shadow_outer",
+                """
+pub verified def same(flag: Bool): Int
+    ensures r -> r == 0
+= {
+    let i = 0;
+    boundary out {
+        for (i = if (flag) exit out 0 else 42)
+            invariant i == 0
+        { i }
+    }
+}
+def main(): Void = printLn(f"{same(false)}")
+""",
+                "invariant_init",
+            ),
+            (
+                "entry6_prefix_write",
+                """
+use std.option.{Option, Some, None}
+pub verified def early(x: Option Int): Option Int = {
+    let c = cell 0;
+    let _ = for (i = { c <- 7; x? }) invariant true { i };
+    assert(@c == 0);
+    Some(@c)
+}
+def main(): Void = printLn(f"{early(Some(1)) ?? (-1)}")
+""",
+                "assert",
+            ),
+            (
+                "multi_arg_mid_exit_bad",
+                """
+pub verified def mid(flag: Bool): Int
+    ensures r -> r == 32
+= {
+    let c = cell 0;
+    boundary done {
+        for (a = { c <- 1; 10 }, b = if (flag) exit done @c else { c <- 2; 20 })
+            invariant a == 10 && b == 20 && @c == 2
+        { a + b + @c }
+    }
+}
+def main(): Void = printLn(f"{mid(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "nested_boundary_bad",
+                """
+pub verified def nested(a: Bool, b: Bool): Int
+    ensures r -> if (a) r == 1 else r == 3
+= boundary outerB {
+    boundary innerB {
+        for (i = if (a) exit outerB 1 else if (b) exit innerB 2 else 3)
+            invariant i == 3
+        { i }
+    }
+}
+def main(): Void = printLn(f"{nested(false, true)}")
+""",
+                "ensures",
+            ),
+            (
+                "cross_boundary_exit_bad",
+                """
+pub verified def cross(flag: Bool): Int
+    ensures r -> r == 7
+= {
+    let c = cell 0;
+    boundary outer {
+        boundary inner {
+            for (i = if (flag) exit inner 9 else { c <- 7; 0 })
+                invariant @c == 7
+            { exit outer @c }
+        }
+    }
+}
+def main(): Void = printLn(f"{cross(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "branch3_zero_param_cross_bad",
+                """
+pub verified def select(a: Bool): Int
+    ensures r -> r == 7
+= boundary out {
+    if (a) for () invariant true { exit out 7 } else exit out 9
+}
+def main(): Void = printLn(f"{select(false)}")
+""",
+                "ensures",
+            ),
+            (
+                "branch2_mixed_entry_body_exit_bad",
+                """
+pub verified def check(a: Bool, b: Bool): Int
+    ensures r -> r != 9
+= boundary done {
+    if (a) for (i = if (b) exit done 1 else 2)
+        invariant i == 2
+        { exit done 7 }
+    else 9
+}
+def main(): Void = printLn(f"{check(false, false)}")
+""",
+                "ensures",
+            ),
+            (
+                "path_nested_no_write_bad",
+                """
+pub verified def guard(a: Bool): Int
+    ensures r -> r != 9
+= boundary outer {
+    boundary inner {
+        for (i = if (a) exit inner 9 else 0)
+            invariant i == 0
+        { exit outer 7 }
+    }
+}
+def main(): Void = printLn(f"{guard(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "user_param_named_unmodeled_cond",
+                """
+pub verified def id(unmodeled_cond: Int): Int
+    ensures r -> r == 0
+= unmodeled_cond
+def main(): Void = printLn(f"{id(1)}")
+""",
+                "ensures",
+            ),
+            (
+                "alljump_wrong_post_concrete_fail",
+                """
+pub verified def pickBad(n: Int, pred: Int -> Bool): Int
+    ensures r -> r == 8
+= boundary done {
+    match pred(n) {
+        true -> exit done 7,
+        false -> exit done 7,
+    }
+}
+def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
+""",
+                "ensures",
+            ),
+            (
+                "vec_pop_stale_len_rejected",
+                """
+use std.math.sin
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecPop}
+pub verified def probe(n: Int): Int = {
+    let v: Vec Int = vecNew();
+    vecPush(v, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = vecPop(v); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(vecLen(v) == 1);
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "map_remove_stale_len_rejected",
+                """
+use std.math.sin
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapLen}
+pub verified def probe(n: Int): Int = {
+    let m: Map Int Int = mapNew();
+    mapInsert(m, 1, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = mapRemove(m, 1); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(mapLen(m) == 1);
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "map_remove_stale_dom_rejected",
+                """
+use std.math.sin
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapContains}
+pub verified def probe(n: Int): Int = {
+    let m: Map Int Int = mapNew();
+    mapInsert(m, 1, 42);
+    boundary outer {
+        let _ = boundary inner {
+            match (sin(intToFloat(n)) > 0.0) {
+                true -> { let _ = mapRemove(m, 1); exit inner 7 },
+                false -> exit outer 8,
+            }
+        };
+        assert(mapContains(m, 1));
+        exit outer 8
+    }
+}
+def main(): Void = printLn(f"{probe(1)}")
+""",
+                "assert",
+            ),
+            (
+                "common_local_let_wrong_post",
+                """
+pub verified def pickBad(n: Int, pred: Int -> Bool): Int
+    ensures r -> r == 8
+= boundary done {
+    let k = 7;
+    match pred(n) {
+        true -> exit done k,
+        false -> exit done k,
+    }
+}
+def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
+""",
+                "ensures",
+            ),
+            (
+                "cellhalf_mixed_wrong_post",
+                """
+use std.math.sin
+pub verified def probe(n: Int): Int
+    ensures r -> r == 8
+= {
+    let c = cell 0;
+    let _ = boundary done {
+        match (sin(intToFloat(n)) > 0.0) {
+            true -> { c <- 7; exit done 1 },
+            false -> { c <- 7; 2 },
+        }
+    };
+    @c
+}
+def main(): Void = printLn(f"{probe(0)}")
+""",
+                "ensures",
+            ),
+        ]
+
+        for name, src, expected_kind in neg_cases:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src.strip() + "\n", encoding="utf-8")
+            rv = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
+            assert rv.returncode != 0, f"{name} unexpectedly verified:\n{rv.stdout}\n{rv.stderr}"
+            dv = json.loads(rv.stdout)
+            refuted = [o for o in dv.get("obligations", []) if o.get("verdict") == "refuted" and o.get("kind") == expected_kind]
+            assert refuted, f"{name} did not refute {expected_kind}: {dv}"
+
+            exe = tmp / f"{name}_checked"
+            rb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
+            assert rb.returncode == 0, f"{name} --contracts=check build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run([str(exe)])
+            assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
+
+        # 2. Unmodeled branch condition (transcendental `sin`): must NOT fabricate a concrete
+        #    counterexample on `onlyzero` (report `unknown` / `unmodeled_branch_cond`), while still
+        #    proving `sinok` whose postcondition holds on both branches.
+        onlyzero_p = tmp / "onlyzero_sin.sdr"
+        onlyzero_p.write_text(
+            "use std.math.sin\n"
+            "pub verified def opaque(n: Int): Int\n"
+            "    requires n == 0\n"
+            "    ensures r -> r == 3\n"
+            "= {\n"
+            "    let c = cell 0;\n"
+            "    let _ = boundary done {\n"
+            "        for (i = if (sin(intToFloat(n)) > 0.0) { c <- 9; exit done 1 } else { c <- 3; 42 })\n"
+            "            invariant @c == 3 && i == 42\n"
+            "        { i }\n"
+            "    };\n"
+            "    @c\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rv_oz = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(onlyzero_p)])
+        assert rv_oz.returncode != 0, f"onlyzero_sin unexpectedly proved:\n{rv_oz.stdout}\n{rv_oz.stderr}"
+        dv_oz = json.loads(rv_oz.stdout)
+        assert dv_oz["failed"] == 0 and dv_oz["unknown"] >= 1, dv_oz
+        assert any(o.get("reason") == "unmodeled_branch_cond" for o in dv_oz.get("obligations", [])), dv_oz
+
+        sinok_p = tmp / "sinok.sdr"
+        sinok_p.write_text(
+            "use std.math.sin\n"
+            "pub verified def opaque(n: Int): Int\n"
+            "    ensures r -> r == 3 || r == 9\n"
+            "= {\n"
+            "    let c = cell 0;\n"
+            "    let _ = boundary done {\n"
+            "        for (i = if (sin(intToFloat(n)) > 0.0) { c <- 9; exit done 1 } else { c <- 3; 42 })\n"
+            "            invariant @c == 3 && i == 42\n"
+            "        { i }\n"
+            "    };\n"
+            "    @c\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rv_sok = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(sinok_p)])
+        assert rv_sok.returncode == 0, f"sinok failed verify:\n{rv_sok.stdout}\n{rv_sok.stderr}"
+        dv_sok = json.loads(rv_sok.stdout)
+        assert dv_sok["ok"] is True and dv_sok["failed"] == 0 and dv_sok["unknown"] == 0, dv_sok
+
+        # 2b. Unmodeled match jumping to join:
+        #     - all arms agree on 7 (`alljump`, `sameboth`) -> proved!
+        #     - arms disagree (`matchall`: 7 vs 9) or mixed exit/normal (`matchhalf`) -> unknown (`join_path_incomplete`), never concrete counterexample!
+        for unk_name, unk_src in [
+            (
+                "matchall_diff_unknown",
+                "pub verified def probe(n: Int, f: Int -> Bool): Int\n"
+                "    ensures r -> r == 7\n"
+                "= boundary done {\n"
+                "    for () invariant true {\n"
+                "        match f(n) {\n"
+                "            true -> exit done 7,\n"
+                "            false -> exit done 9,\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "matchhalf_mixed_unknown",
+                "pub verified def probe(n: Int, f: Int -> Bool): Int\n"
+                "    ensures r -> r == 7\n"
+                "= boundary done {\n"
+                "    for () invariant true {\n"
+                "        match f(n) {\n"
+                "            true -> exit done 7,\n"
+                "            false -> 9,\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "vecloop_pop_one_arm_unknown",
+                "use std.math.sin\n"
+                "use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen}\n"
+                "pub verified def probe(n: Int): Int\n"
+                "    ensures r -> r == 1\n"
+                "= {\n"
+                "    let v: Vec Int = vecNew();\n"
+                "    vecPush(v, 42);\n"
+                "    let _ = boundary done {\n"
+                "        for () invariant true {\n"
+                "            match (sin(intToFloat(n)) > 0.0) {\n"
+                "                true -> { let _ = vecPop(v); exit done 7 },\n"
+                "                false -> exit done 7,\n"
+                "            }\n"
+                "        }\n"
+                "    };\n"
+                "    vecLen(v)\n"
+                "}\n",
+            ),
+            (
+                "cellhalf_diff_val_unknown",
+                "use std.math.sin\n"
+                "pub verified def probe(n: Int): Int\n"
+                "    ensures r -> r == 7\n"
+                "= {\n"
+                "    let c = cell 0;\n"
+                "    let _ = boundary done {\n"
+                "        match (sin(intToFloat(n)) > 0.0) {\n"
+                "            true -> { c <- 7; exit done 1 },\n"
+                "            false -> { c <- 9; 2 },\n"
+                "        }\n"
+                "    };\n"
+                "    @c\n"
+                "}\n",
+            ),
+        ]:
+            up = tmp / f"{unk_name}.sdr"
+            up.write_text(unk_src, encoding="utf-8")
+            ru = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(up)])
+            assert ru.returncode != 0, f"{unk_name} unexpectedly proved:\n{ru.stdout}\n{ru.stderr}"
+            du = json.loads(ru.stdout)
+            assert du["failed"] == 0 and du["unknown"] >= 1, (unk_name, du)
+            assert any(o.get("reason") == "join_path_incomplete" for o in du.get("obligations", [])), (unk_name, du)
+
+        # 3. Positive cases must verify statically AND pass at runtime under --contracts=check.
+        pos_src = (repo_root / "tests/cases/verify/state_for_entry_ok.sdr").read_text(encoding="utf-8")
+        pos_run = tmp / "state_for_entry_pos_run.sdr"
+        pos_run.write_text(
+            pos_src
+            + "\ndef main(): Void = {\n"
+            + "    if (earlyOk(true) != 9 || earlyOk(false) != 0) panic(\"earlyOk\");\n"
+            + "    if (sameOk(true) != 0 || sameOk(false) != 42) panic(\"sameOk\");\n"
+            + "    if ((entryWriteOk(Some(1)) ?? (-1)) != 7) panic(\"entryWriteOk\");\n"
+            + "    if (zeroParamOk() != 4) panic(\"zeroParamOk\");\n"
+            + "    if (multiArgMidExitOk(true) != 1 || multiArgMidExitOk(false) != 32) panic(\"multiArg\");\n"
+            + "    if (nestedBoundaryOk(true, false) != 1 || nestedBoundaryOk(false, true) != 2 || nestedBoundaryOk(false, false) != 3) panic(\"nested\");\n"
+            + "    if (neverEntersOk(true) != 1 || neverEntersOk(false) != 2) panic(\"neverEnters\");\n"
+            + "    if (branchWriteIsolatedOk(true) != 9 || branchWriteIsolatedOk(false) != 2) panic(\"branchWrite\");\n"
+            + "    if (twoEnterWritesOk(true, false) != 99 || twoEnterWritesOk(false, true) != 1 || twoEnterWritesOk(false, false) != 2) panic(\"twoEnter\");\n"
+            + "    if (crossOk(true) != 9 || crossOk(false) != 7) panic(\"crossOk\");\n"
+            + "    if (branch3Ok(true) != 7 || branch3Ok(false) != 9) panic(\"branch3Ok\");\n"
+            + "    if (branch2Ok(true, true) != 1 || branch2Ok(true, false) != 7 || branch2Ok(false, false) != 9) panic(\"branch2Ok\");\n"
+            + "    if (crossNormalAndExitOk(true, 0) != 9 || crossNormalAndExitOk(false, 0) != 3 || crossNormalAndExitOk(false, 3) != 7) panic(\"crossNormal\");\n"
+            + "    if (allJumpCommonOk(0, x -> x == 0) != 7 || allJumpCommonOk(0, x -> x != 0) != 7) panic(\"allJump\");\n"
+            + "    if (sameBothLoopOk(0, x -> x == 0) != 7 || sameBothLoopOk(0, x -> x != 0) != 7) panic(\"sameBoth\");\n"
+            + "    if (vecPopSingleEdgeOk(0) != 8 || vecPopSingleEdgeOk(1) != 8) panic(\"vecPopSingle\");\n"
+            + "    if (mapRemoveSingleEdgeOk(0) != 8 || mapRemoveSingleEdgeOk(1) != 8) panic(\"mapRemoveSingle\");\n"
+            + "    if (commonLocalLetOk(0, x -> x == 0) != 7 || commonLocalLetOk(0, x -> x != 0) != 7) panic(\"commonLocalLet\");\n"
+            + "    if (cellHalfSameWriteOk(0) != 7 || cellHalfSameWriteOk(1) != 7) panic(\"cellHalfSame\");\n"
+            + "    printLn(\"STATE_FOR_ENTRY_OK\")\n"
+            + "}\n",
+            encoding="utf-8",
+        )
+        rv_pos = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_run)])
+        assert rv_pos.returncode == 0, f"positive state_for_entry suite failed verify:\n{rv_pos.stdout}\n{rv_pos.stderr}"
+        dv_pos = json.loads(rv_pos.stdout)
+        assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 30, dv_pos
+
+        exe_pos = tmp / "state_for_entry_pos_checked"
+        rb_pos = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
+        assert rb_pos.returncode == 0, f"positive --contracts=check build failed:\n{rb_pos.stdout}\n{rb_pos.stderr}"
+        rr_pos = run([str(exe_pos)])
+        assert rr_pos.returncode == 0 and rr_pos.stdout.strip() == "STATE_FOR_ENTRY_OK", (rr_pos.returncode, rr_pos.stdout, rr_pos.stderr)
+
+        # 4. Real transition mutation probes on verify/loop_entry_protocol.sdr (preserving
+        #    protocolInvariant verbatim, mutating only the action transitions).
+        proto_path = repo_root / "verify/loop_entry_protocol.sdr"
+        proto_base = proto_path.read_text(encoding="utf-8")
+        rp_pos = run([
+            sidra, "verify", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction",
+            "--json", "--solver", z3_bin, str(proto_path),
+        ])
+        assert rp_pos.returncode == 0, f"loop_entry_protocol positive failed:\n{rp_pos.stdout}\n{rp_pos.stderr}"
+        dp_pos = json.loads(rp_pos.stdout)
+        assert dp_pos["ok"] is True and dp_pos["vacuity_checked"] is True and dp_pos["vacuous_actions"] == [], dp_pos
+
+        proto_mutants = [
+            (
+                "outer_exit_enters_header",
+                "loopEntryStepOuter(s.lpInner, 1, 1, true)",
+                "loopEntryStepHeader(s.lpInner, s.lpInner.lesParamCount, true)",
+                "outerExit",
+            ),
+            (
+                "arity_mismatch_enters_clean",
+                "loopEntryStepHeader(s.lpInner, 0, true)",
+                "loopEntryStepHeader(s.lpInner, s.lpInner.lesParamCount, true)",
+                "arityMismatch",
+            ),
+            (
+                "cross_boundary_truncates_at_loop",
+                "joinJumpTargetDeltaLen(0, 3, true, 1)",
+                "joinJumpTargetDeltaLen(1, 3, true, 1)",
+                "crossBoundaryDelta",
+            ),
+            (
+                "incomplete_join_reports_concrete",
+                "satVerdictWithApprox(false, diffAct == JpmaApproxFresh)",
+                "satVerdictWithApprox(false, false)",
+                "incompleteJoinMerge",
+            ),
+            (
+                "container_meta_ignores_len",
+                "joinContainerMergePlan(true, false, true, false, true)",
+                "joinContainerMergePlan(true, false, true, true, true)",
+                "containerMetaDiverge",
+            ),
+        ]
+        for mname, old_s, new_s, expected_action in proto_mutants:
+            assert proto_base.count(old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
+            msrc = proto_base.replace(old_s, new_s, 1)
+            assert msrc != proto_base, f"protocol mutant {mname} was a no-op"
+            mp = tmp / f"le_proto_{mname}.sdr"
+            mp.write_text(msrc, encoding="utf-8")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"loop_entry_protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+            ), (mname, dm)
+            assert expected_action in dm["obligations"][0].get("message", "") or expected_action in str(dm), (mname, expected_action, dm)
+
+    pos_fn_count = dv_pos.get("functions", 0)
+    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + {pos_fn_count} pos cases (static + --contracts=check parity) + unmodeled_cond + {len(proto_mutants)} real protocol transition mutants verified")
 
 
 if __name__ == "__main__":

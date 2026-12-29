@@ -145,14 +145,17 @@ def isOdd(n: Int): Bool = if (n == 0) false else isEven(n - 1)
 def sumCsv(items: List String): Result Int String = {
     let acc = cellNew(0);
     let cur = cellNew(items);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(s, r) -> {
-                let v = parseInt(s)?;
-                cellSet(acc, cellGet(acc) + v);
-                cellSet(cur, r)
-            },
-            Nil -> (),
+    for () {
+        if (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(s, r) -> {
+                    let v = parseInt(s)?;
+                    cellSet(acc, cellGet(acc) + v);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     Ok(cellGet(acc))
@@ -992,22 +995,28 @@ def main() = {
 
     // 2. Mutate Cell & MutArray across 40,000 transient string & raw allocations
     let i = cellNew(0);
-    while (cellGet(i) < 40000) {
-        let k = cellGet(i);
-        let youngStr = "y-" + intToStr(k);
-        let _ = foreignAlloc(256);
-        if (k % 100 == 0) {
-            cellSet(oldCell, youngStr);
-            arraySet(oldArr, k % 16, youngStr)
-        } else ();
-        cellSet(i, k + 1)
+    for () {
+        if (cellGet(i) < 40000) {
+            let k = cellGet(i);
+            let youngStr = "y-" + intToStr(k);
+            let _ = foreignAlloc(256);
+            if (k % 100 == 0) {
+                cellSet(oldCell, youngStr);
+                arraySet(oldArr, k % 16, youngStr)
+            } else ();
+            cellSet(i, k + 1);
+            continue()
+        }
     };
 
     // 3. Allocate and drop >64KB large objects repeatedly, then trim and check live bytes stay bounded
     let j = cellNew(0);
-    while (cellGet(j) < 32) {
-        let _ = foreignAlloc(131072);
-        cellSet(j, cellGet(j) + 1)
+    for () {
+        if (cellGet(j) < 32) {
+            let _ = foreignAlloc(131072);
+            cellSet(j, cellGet(j) + 1);
+            continue()
+        }
     };
     rcTrim();
     let liveAfter = rcLiveBytes();
@@ -1016,20 +1025,26 @@ def main() = {
     let t1 = spawn(() -> {
         let acc = cellNew(0);
         let m = cellNew(0);
-        while (cellGet(m) < 5000) {
-            let s = "thr1-" + intToStr(cellGet(m));
-            cellSet(acc, cellGet(acc) + i64ToInt(c_strlen(s)));
-            cellSet(m, cellGet(m) + 1)
+        for () {
+            if (cellGet(m) < 5000) {
+                let s = "thr1-" + intToStr(cellGet(m));
+                cellSet(acc, cellGet(acc) + i64ToInt(c_strlen(s)));
+                cellSet(m, cellGet(m) + 1);
+                continue()
+            }
         };
         cellGet(acc)
     });
     let t2 = spawn(() -> {
         let acc = cellNew(0);
         let m = cellNew(0);
-        while (cellGet(m) < 5000) {
-            let s = "thr2-" + intToStr(cellGet(m));
-            cellSet(acc, cellGet(acc) + i64ToInt(c_strlen(s)));
-            cellSet(m, cellGet(m) + 1)
+        for () {
+            if (cellGet(m) < 5000) {
+                let s = "thr2-" + intToStr(cellGet(m));
+                cellSet(acc, cellGet(acc) + i64ToInt(c_strlen(s)));
+                cellSet(m, cellGet(m) + 1);
+                continue()
+            }
         };
         cellGet(acc)
     });
@@ -1462,9 +1477,12 @@ pub def eng_new(initVal: Int, name: String): GCHandle EngineState = {
 pub def eng_add(h: GCHandle EngineState, delta: Int): Int = {
     // Churn temporary allocations to exercise GC while handle stays pinned
     let i = cellNew(0);
-    while (cellGet(i) < 200) {
-        let _ = ptrAllocBytes(256);
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < 200) {
+            let _ = ptrAllocBytes(256);
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     let st: EngineState = gcDeref(h);
     let next = cellGet(st.counter) + delta;
@@ -1568,10 +1586,13 @@ def makeView(p: Ptr, off: Int, len: Int): BytesView =
 def viewByteSum(v: BytesView): Int = {
     let acc = cellNew(0);
     let i = cellNew(0);
-    while (cellGet(i) < v.len) {
-        let idx = cellGet(i);
-        cellSet(acc, cellGet(acc) + ptrByteAt(v.base, v.off + idx));
-        cellSet(i, idx + 1)
+    for () {
+        if (cellGet(i) < v.len) {
+            let idx = cellGet(i);
+            cellSet(acc, cellGet(acc) + ptrByteAt(v.base, v.off + idx));
+            cellSet(i, idx + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -1586,10 +1607,13 @@ def main(): Void = {
 
     let cands: Vec Candidate = vecNew();
     let k = cellNew(0);
-    while (cellGet(k) < 100) {
-        let idx = cellGet(k);
-        vecPush(cands, MkCand { text: "cand-" + intToStr(idx), score: intToFloat(idx) * 1.5, code: idx });
-        cellSet(k, idx + 1)
+    for () {
+        if (cellGet(k) < 100) {
+            let idx = cellGet(k);
+            vecPush(cands, MkCand { text: "cand-" + intToStr(idx), score: intToFloat(idx) * 1.5, code: idx });
+            cellSet(k, idx + 1);
+            continue()
+        }
     };
     gcTrim();
     let c42 = vecGetOr(cands, 42, MkCand { text: "", score: 0.0, code: -1 });
@@ -1841,10 +1865,13 @@ use std.str.intToStr
 def dotF32(a: MutArray Float32, b: MutArray Float32, n: Int): Float32 = {
     let acc = cellNew(intToF32(0));
     let i = cellNew(0);
-    while (cellGet(i) < n) {
-        let idx = cellGet(i);
-        cellSet(acc, mathFmaF32(arrayGet(a, idx), arrayGet(b, idx), cellGet(acc)));
-        cellSet(i, idx + 1)
+    for () {
+        if (cellGet(i) < n) {
+            let idx = cellGet(i);
+            cellSet(acc, mathFmaF32(arrayGet(a, idx), arrayGet(b, idx), cellGet(acc)));
+            cellSet(i, idx + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -1896,9 +1923,12 @@ def allocAndReadForeign(): Int = {
 def main(): Void = {
     let fv = allocAndReadForeign();
     let k = cellNew(0);
-    while (cellGet(k) < 32) {
-        let _ = allocAndReadForeign();
-        cellSet(k, cellGet(k) + 1)
+    for () {
+        if (cellGet(k) < 32) {
+            let _ = allocAndReadForeign();
+            cellSet(k, cellGet(k) + 1);
+            continue()
+        }
     };
     let livePeak = i64ToInt(gcExternalLiveBytes());
     gcTrim();
@@ -1910,13 +1940,16 @@ def main(): Void = {
     // Exercise withStack 5000 times in a loop (would stack-overflow without stacksave/stackrestore)
     let sumAlloca = cellNew(0);
     let i = cellNew(0);
-    while (cellGet(i) < 5000) {
-        let cur = withStack(4096, (p) -> {
-            writeI32Le(p, 0, 1);
-            readI32Le(p, 0)
-        });
-        cellSet(sumAlloca, cellGet(sumAlloca) + cur);
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < 5000) {
+            let cur = withStack(4096, (p) -> {
+                writeI32Le(p, 0, 1);
+                readI32Le(p, 0)
+            });
+            cellSet(sumAlloca, cellGet(sumAlloca) + cur);
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
 
     let stackRes = withStack(2048, (p1) -> {
@@ -2011,19 +2044,25 @@ use std.str.intToStr
 def main(): Void = {
     let src = arrayNew(1000, intToF32(0));
     let i = cellNew(0);
-    while (cellGet(i) < 1000) {
-        let idx = cellGet(i);
-        arraySet(src, idx, intToF32(idx));
-        cellSet(i, idx + 1)
+    for () {
+        if (cellGet(i) < 1000) {
+            let idx = cellGet(i);
+            arraySet(src, idx, intToF32(idx));
+            cellSet(i, idx + 1);
+            continue()
+        }
     };
     let frozen: ImmArray Float32 = arrayFreeze(src);
     // Capture `frozen` (Send!) inside `parTabulate`'s $Shared closure across multicore workers
     let doubled: ImmArray Float32 = parTabulate(1000, (idx) -> immArrayGet(frozen, idx) * floatToF32(2.0));
     let acc = cellNew(intToF32(0));
     let k = cellNew(0);
-    while (cellGet(k) < immArrayLen(doubled)) {
-        cellSet(acc, cellGet(acc) + immArrayGet(doubled, cellGet(k)));
-        cellSet(k, cellGet(k) + 1)
+    for () {
+        if (cellGet(k) < immArrayLen(doubled)) {
+            cellSet(acc, cellGet(acc) + immArrayGet(doubled, cellGet(k)));
+            cellSet(k, cellGet(k) + 1);
+            continue()
+        }
     };
     // sum_{i=0}^{999} 2*i = 999 * 1000 = 999000
     printLn(intToStr(immArrayLen(doubled)) + "|" + intToStr(f32ToInt(cellGet(acc))))
@@ -3515,10 +3554,13 @@ def main(): Void = {
     let r = mutateShadowed(oldCell, 77);
     // Churn allocations to verify RC retention of `oldCell` and `big`
     let i = cellNew(0);
-    while (cellGet(i) < 20000) {
-        let k = cellGet(i);
-        let _tmp = "churn-" + intToStr(k);
-        cellSet(i, k + 1)
+    for () {
+        if (cellGet(i) < 20000) {
+            let k = cellGet(i);
+            let _tmp = "churn-" + intToStr(k);
+            cellSet(i, k + 1);
+            continue()
+        }
     };
     rcTrim();
     printLn(cellGet(oldCell) + "|" + arrayGet(big, 1023) + "|" + intToStr(r))
@@ -3680,10 +3722,13 @@ def main(): Void = {
     // Force multiple Minor & Major GC sweeps after `extern init` + `gc_init_with_stack`
     // to verify global roots (`gCtorChan`, `gCtorItems`, `gCtorLog`) survive intact.
     let churn = cellNew(0);
-    while (cellGet(churn) < 2000) {
-        let k = cellGet(churn);
-        let _ = "churn-heap-payload-" + intToStr(k);
-        cellSet(churn, k + 1)
+    for () {
+        if (cellGet(churn) < 2000) {
+            let k = cellGet(churn);
+            let _ = "churn-heap-payload-" + intToStr(k);
+            cellSet(churn, k + 1);
+            continue()
+        }
     };
     rcTrim();
     let ch1 = match chanRecv(gCtorChan) { Some(s) -> s, None -> "missing1" };
@@ -3716,10 +3761,13 @@ use sys.rc.{trim as rcTrim}
 def makeHeavySeed(): String = {
     let i = cellNew(0);
     let acc = cellNew("lazy");
-    while (cellGet(i) < 600) {
-        let k = cellGet(i);
-        cellSet(acc, "seed-" + intToStr(k));
-        cellSet(i, k + 1)
+    for () {
+        if (cellGet(i) < 600) {
+            let k = cellGet(i);
+            cellSet(acc, "seed-" + intToStr(k));
+            cellSet(i, k + 1);
+            continue()
+        }
     };
     rcTrim();
     cellGet(acc)
@@ -4299,8 +4347,7 @@ use std.str.intToStr
 
 def main(): Void = {
     let v = vecNew();
-    let i = cell 0;
-    while (@i < 8) { vecPush(v, @i); i <- @i + 1 };
+    for (i = 0) { if (i < 8) { vecPush(v, i); continue(i + 1) } };
     let sum = cell 0;
     let first = cell true;
     forEach(v, x -> {
@@ -4814,12 +4861,15 @@ def hasSubstr(hay: String, needle: String): Bool = {
         let limit = hl - nl;
         let i = cellNew(0);
         let found = cellNew(false);
-        while (cellGet(i) <= limit && !cellGet(found)) {
-            let cur = cellGet(i);
-            if (strStartsWith(strSlice(hay, cur, cur + nl), needle)) {
-                cellSet(found, true)
-            } else {
-                cellSet(i, cur + 1)
+        for () {
+            if (cellGet(i) <= limit && !cellGet(found)) {
+                let cur = cellGet(i);
+                if (strStartsWith(strSlice(hay, cur, cur + nl), needle)) {
+                    cellSet(found, true)
+                } else {
+                    cellSet(i, cur + 1)
+                };
+                continue()
             }
         };
         cellGet(found)
@@ -5611,9 +5661,12 @@ data PairBox {
 def pureWork(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) <= n) {
+            cellSet(acc, cellGet(acc) + cellGet(i));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -5652,9 +5705,12 @@ use std.bench.blackBox
 def sumTo(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) <= n) {
+            cellSet(acc, cellGet(acc) + cellGet(i));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -5712,9 +5768,12 @@ use std.bench.{bench, benchGroup, blackBox}
 def work(n: Int): Int = {
     let s = cellNew(0);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
-        cellSet(s, cellGet(s) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < n) {
+            cellSet(s, cellGet(s) + cellGet(i));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(s)
 }
@@ -5749,9 +5808,12 @@ cat > "$BENCH_PROJ/src/t37_bench_proj.sdr" << 'EOF'
 pub def triSum(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) <= n) {
+            cellSet(acc, cellGet(acc) + cellGet(i));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -5958,10 +6020,11 @@ let acc=cellNew(0x0A_00);// trailing comment
 let (a,b)=(1_000,0o10);
 let mask=0b1010_0101;
 let f=(v:Int)->v*2;
-let i=cellNew(0);
-while(cellGet(i)<2){
-cellSet(acc,cellGet(acc)+f(cellGet(i)));
-cellSet(i,cellGet(i)+1)
+for(i:Int=0){
+if(i<2){
+cellSet(acc,cellGet(acc)+f(i));
+continue(i+1)
+}
 };
 let v=parseInt("42")?;
 let sh=Rect{w:3,h:4};
@@ -6041,7 +6104,8 @@ required_main = [
     "    let (a, b) = (1_000, 0o10);",
     "    let mask = 0b1010_0101;",
     "    let f = (v: Int) -> v * 2;",
-    "    while (cellGet(i) < 2) {",
+    "    for (i: Int = 0) {",
+    "            continue(i + 1)",
     "    let cond = if (a > b) (if (!false) s else 0) else -1;",
     "    Ok(cellGet(acc) + a + b + mask + v + cond + c_abs(-5) + (3 <+> 4) + u.age)",
 ]
@@ -6341,17 +6405,23 @@ def testAllocaAndHandles(): Int = {
 def testLargeStrLinear(): Int = {
     let b = bytesNew();
     let i = cellNew(0);
-    while (cellGet(i) < 10000) {
-        bytesPushStr(b, "0123456789");
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < 10000) {
+            bytesPushStr(b, "0123456789");
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     let big = bytesToString(b);
     let n = strLen(big);
     let sum = cellNew(0);
     let k = cellNew(0);
-    while (cellGet(k) < n) {
-        cellSet(sum, cellGet(sum) + (strByteAt(big, cellGet(k)) - 48));
-        cellSet(k, cellGet(k) + 1)
+    for () {
+        if (cellGet(k) < n) {
+            cellSet(sum, cellGet(sum) + (strByteAt(big, cellGet(k)) - 48));
+            cellSet(k, cellGet(k) + 1);
+            continue()
+        }
     };
     cellGet(sum)
 }
@@ -7613,9 +7683,12 @@ def containsSub(hay: String, needle: String): Bool = {
     else {
         let i = cellNew(0);
         let found = cellNew(false);
-        while (cellGet(i) <= hn - nn && !cellGet(found)) {
-            if (strSlice(hay, cellGet(i), cellGet(i) + nn) == needle) cellSet(found, true)
-            else cellSet(i, cellGet(i) + 1)
+        for () {
+            if (cellGet(i) <= hn - nn && !cellGet(found)) {
+                if (strSlice(hay, cellGet(i), cellGet(i) + nn) == needle) cellSet(found, true)
+                else cellSet(i, cellGet(i) + 1);
+                continue()
+            }
         };
         cellGet(found)
     }
@@ -7913,23 +7986,23 @@ def testWgcRelocIsolation(cp: CoreProgram): Bool = {
             emitRefFunc(wm2, c2, 99);
             emitReturnCall(wm2, c2, 100)
         });
-        let r2IdsRev = cell Nil;
-        let j = cell 0;
-        while (@j < vecLen(r2)) {
-            let rf = vecGetOr(r2, @j, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
-            r2IdsRev <- Cons(rf.wfrFidx, @r2IdsRev);
-            j <- @j + 1
+        let r2IdsRev = for (r2IdsRev = Nil, j = 0) {
+            if (j < vecLen(r2)) {
+                let rf = vecGetOr(r2, j, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
+                let r2IdsRev = Cons(rf.wfrFidx, r2IdsRev);
+                continue(r2IdsRev, j + 1)
+            } else r2IdsRev
         };
-        wm2RelsCell <- listRev(@r2IdsRev);
+        wm2RelsCell <- listRev(r2IdsRev);
         let rInner = withWgcFnRelocs(wm1, () -> emitCall(wm1, cInner, 42));
-        let inRev = cell Nil;
-        let k = cell 0;
-        while (@k < vecLen(rInner)) {
-            let rf = vecGetOr(rInner, @k, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
-            inRev <- Cons(rf.wfrFidx, @inRev);
-            k <- @k + 1
+        let inRev = for (inRev = Nil, k = 0) {
+            if (k < vecLen(rInner)) {
+                let rf = vecGetOr(rInner, k, WgcFnReloc { wfrOff: 0, wfrLen: 0, wfrFidx: -1 });
+                let inRev = Cons(rf.wfrFidx, inRev);
+                continue(inRev, k + 1)
+            } else inRev
         };
-        innerRelsCell <- listRev(@inRev);
+        innerRelsCell <- listRev(inRev);
         emitReturnCall(wm1, c1, 22)
     });
 
@@ -8184,10 +8257,13 @@ def main(): Void = {
     // 4. Map Int hash distribution on consecutive & stride-16 keys
     let mp: Map Int Int = mapNew();
     let i = cellNew(0);
-    while (cellGet(i) < 1024) {
-        let k = cellGet(i) * 16;
-        mapInsert(mp, k, cellGet(i) + 1);
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < 1024) {
+            let k = cellGet(i) * 16;
+            mapInsert(mp, k, cellGet(i) + 1);
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     let mapOk = match (mapGet(mp, 0), mapGet(mp, 16368), mapGet(mp, 16384)) {
         (Some(1), Some(1024), None) -> true,
@@ -8264,16 +8340,22 @@ def main(): Void = {
     // Exercise small parTabulate fast path (n < 64) + GC slab page coalesced release
     let sum = cellNew(0);
     let r = cellNew(0);
-    while (cellGet(r) < 500) {
-        let arr = parTabulate(8, (i) -> i + 1);
-        cellSet(sum, cellGet(sum) + immArrayGet(arr, 7));
-        let k = cellNew(0);
-        while (cellGet(k) < 64) {
-            let tmp = arrayNew(256, cellGet(k));
-            cellSet(sum, cellGet(sum) + arrayGet(tmp, 0) - cellGet(k));
-            cellSet(k, cellGet(k) + 1)
-        };
-        cellSet(r, cellGet(r) + 1)
+    for () {
+        if (cellGet(r) < 500) {
+            let arr = parTabulate(8, (i) -> i + 1);
+            cellSet(sum, cellGet(sum) + immArrayGet(arr, 7));
+            let k = cellNew(0);
+            for () {
+                if (cellGet(k) < 64) {
+                    let tmp = arrayNew(256, cellGet(k));
+                    cellSet(sum, cellGet(sum) + arrayGet(tmp, 0) - cellGet(k));
+                    cellSet(k, cellGet(k) + 1);
+                    continue()
+                }
+            };
+            cellSet(r, cellGet(r) + 1);
+            continue()
+        }
     };
     gcTrim();
     printLn(intToStr(cellGet(sum)))
@@ -8319,10 +8401,13 @@ def stepMetric(x: Float): Float = clampF(fma(abs(x), 1.0, 0.0), 0.0, 100.0)
 def sumAbsArr(arr: MutArray Float, n: Int): Float = {
     let acc = cellNew(0.0);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
-        let idx = cellGet(i);
-        cellSet(acc, cellGet(acc) + abs(arrayGet(arr, idx)));
-        cellSet(i, idx + 1)
+    for () {
+        if (cellGet(i) < n) {
+            let idx = cellGet(i);
+            cellSet(acc, cellGet(acc) + abs(arrayGet(arr, idx)));
+            cellSet(i, idx + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -8416,15 +8501,18 @@ def makeCounter(): () -> Int = {
 pub def gcStress(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(0);
-    while (cellGet(i) < n) {
-        let p = Point { x: cellGet(i), y: 1 };
-        let xs = Cons(p.x, Cons(p.y, Nil));
-        let v = match xs {
-            Cons(h, Cons(t, Nil)) -> h + t,
-            _ -> 0,
-        };
-        cellSet(acc, (cellGet(acc) + v) & 65535);
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < n) {
+            let p = Point { x: cellGet(i), y: 1 };
+            let xs = Cons(p.x, Cons(p.y, Nil));
+            let v = match xs {
+                Cons(h, Cons(t, Nil)) -> h + t,
+                _ -> 0,
+            };
+            cellSet(acc, (cellGet(acc) + v) & 65535);
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -8786,10 +8874,11 @@ extern "host_check_batch" def hostCheckBatch(
 pub def runBatch(): String = {
     let n = 20000;
     let f32s = arrayNew(n, 0.0f32);
-    let i = cell 0;
-    while (@i < n) {
-        arraySet(f32s, @i, floatToF32(intToFloat(@i) * 0.5));
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            arraySet(f32s, i, floatToF32(intToFloat(i) * 0.5));
+            continue(i + 1)
+        }
     };
     let i32s = arrayNew(4, 0i32);
     arraySet(i32s, 0, -7i32);
@@ -9123,17 +9212,20 @@ def deepRec(n: Int, acc: Cell Int): Int =
 def waitFileText(path: String, maxTries: Int): Option String = {
     let i = cellNew(0);
     let res: Cell (Option String) = cellNew(None);
-    while (cellGet(i) < maxTries && match cellGet(res) { None -> true, Some(_) -> false }) {
-        if (fileExists(path)) {
-            match readFile(path) {
-                Ok(s) if (strLen(strTrim(s)) > 0) -> cellSet(res, Some(strTrim(s))),
-                _ -> (),
-            }
-        } else ();
-        if (match cellGet(res) { None -> true, Some(_) -> false }) {
-            sleepMs(50);
-            cellSet(i, cellGet(i) + 1)
-        } else ()
+    for () {
+        if (cellGet(i) < maxTries && match cellGet(res) { None -> true, Some(_) -> false }) {
+            if (fileExists(path)) {
+                match readFile(path) {
+                    Ok(s) if (strLen(strTrim(s)) > 0) -> cellSet(res, Some(strTrim(s))),
+                    _ -> (),
+                }
+            } else ();
+            if (match cellGet(res) { None -> true, Some(_) -> false }) {
+                sleepMs(50);
+                cellSet(i, cellGet(i) + 1)
+            } else ();
+            continue()
+        }
     };
     cellGet(res)
 }
@@ -9973,14 +10065,17 @@ use std.simd.{
 def scanQuoteOrSlash16(s: String, n: Int): Int = {
     let i = cellNew(0);
     let found = cellNew(-1);
-    while (cellGet(found) < 0 && cellGet(i) + 16 <= n) {
-        let off = cellGet(i);
-        let v: U8x16 = simdLoadStr(s, off);
-        let m = (v ==~ '"') | (v ==~ '\\') | (v <~ ' ');
-        if (any(m)) {
-            cellSet(found, off + firstTrue(m))
-        } else {
-            cellSet(i, off + 16)
+    for () {
+        if (cellGet(found) < 0 && cellGet(i) + 16 <= n) {
+            let off = cellGet(i);
+            let v: U8x16 = simdLoadStr(s, off);
+            let m = (v ==~ '"') | (v ==~ '\\') | (v <~ ' ');
+            if (any(m)) {
+                cellSet(found, off + firstTrue(m))
+            } else {
+                cellSet(i, off + 16)
+            };
+            continue()
         }
     };
     if (cellGet(found) >= 0) cellGet(found)
@@ -10043,30 +10138,39 @@ def main(): Void = {
     let buf256 = foreignPtrAlloc(intToI64(256));
     withForeignPtr(buf256, (p) -> {
         let b = cellNew(0);
-        while (cellGet(b) < 256) {
-            let k = cellGet(b);
-            setByte(p, k, k);
-            cellSet(b, k + 1)
+        for () {
+            if (cellGet(b) < 256) {
+                let k = cellGet(b);
+                setByte(p, k, k);
+                cellSet(b, k + 1);
+                continue()
+            }
         }
     });
     let lutMismatch = withForeignPtr(buf256, (p) -> {
         let bad = cellNew(0);
         let blk = cellNew(0);
-        while (cellGet(blk) < 256) {
-            let off = cellGet(blk);
-            let chunk32: U8x32 = simdLoadPtr(p, intToI64(off));
-            let mFull = bitmask(matchByteSet32(bsFull, chunk32));
-            let mInv = bitmask(matchByteSet32(bsInv, chunk32));
-            if ((mFull ^ mInv) != 0xFFFFFFFF) cellSet(bad, cellGet(bad) + 1) else ();
-            let j = cellNew(0);
-            while (cellGet(j) < 32) {
-                let lane = cellGet(j);
-                let got = ((mFull >>> lane) & 1) != 0;
-                let exp = byteSetContains(bsFull, off + lane);
-                if (got != exp) cellSet(bad, cellGet(bad) + 1) else ();
-                cellSet(j, lane + 1)
-            };
-            cellSet(blk, off + 32)
+        for () {
+            if (cellGet(blk) < 256) {
+                let off = cellGet(blk);
+                let chunk32: U8x32 = simdLoadPtr(p, intToI64(off));
+                let mFull = bitmask(matchByteSet32(bsFull, chunk32));
+                let mInv = bitmask(matchByteSet32(bsInv, chunk32));
+                if ((mFull ^ mInv) != 0xFFFFFFFF) cellSet(bad, cellGet(bad) + 1) else ();
+                let j = cellNew(0);
+                for () {
+                    if (cellGet(j) < 32) {
+                        let lane = cellGet(j);
+                        let got = ((mFull >>> lane) & 1) != 0;
+                        let exp = byteSetContains(bsFull, off + lane);
+                        if (got != exp) cellSet(bad, cellGet(bad) + 1) else ();
+                        cellSet(j, lane + 1);
+                        continue()
+                    }
+                };
+                cellSet(blk, off + 32);
+                continue()
+            }
         };
         cellGet(bad)
     });
@@ -10377,12 +10481,15 @@ def main(): Void = {
     // 3. Generational GC survival across Cell / MutArray of unboxed Option String & Result Int String
     let arr: MutArray (Option String) = arrayNew(64, None);
     let k = cellNew(0);
-    while (cellGet(k) < 64) {
-        let idx = cellGet(k);
-        if ((idx & 1) == 0) {
-            arraySet(arr, idx, Some("item-" + intToStr(idx)))
-        } else ();
-        cellSet(k, idx + 1)
+    for () {
+        if (cellGet(k) < 64) {
+            let idx = cellGet(k);
+            if ((idx & 1) == 0) {
+                arraySet(arr, idx, Some("item-" + intToStr(idx)))
+            } else ();
+            cellSet(k, idx + 1);
+            continue()
+        }
     };
     let resCell: Cell (Result Int String) = cellNew(Ok(123456789));
     gcTrim();
@@ -10404,14 +10511,17 @@ def main(): Void = {
     );
     let parSum = cellNew(0);
     let m = cellNew(0);
-    while (cellGet(m) < 16) {
-        let j = cellGet(m);
-        let v = match immArrayGet(parRes, j) {
-            Ok(x) -> x,
-            Err(MkSpan2 { start, end }) -> start + end,
-        };
-        cellSet(parSum, cellGet(parSum) + v);
-        cellSet(m, j + 1)
+    for () {
+        if (cellGet(m) < 16) {
+            let j = cellGet(m);
+            let v = match immArrayGet(parRes, j) {
+                Ok(x) -> x,
+                Err(MkSpan2 { start, end }) -> start + end,
+            };
+            cellSet(parSum, cellGet(parSum) + v);
+            cellSet(m, j + 1);
+            continue()
+        }
     };
 
     printLn(
@@ -10556,19 +10666,22 @@ def withTryLoopWrapper(f: Int -> Int, xs: List Int): Result Int String = {
     let runOne = (limit: Int) -> {
         let acc = cellNew(0);
         let cur = cellNew(xs);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(h, t) -> {
-                    if (h < 0) {
-                        let _ = Err("neg")?;
-                        ()
-                    } else ();
-                    let mapped = f(h);
-                    let mapped = if (mapped > limit) limit else mapped;
-                    cellSet(acc, cellGet(acc) + mapped);
-                    cellSet(cur, t)
-                },
-                Nil -> (),
+        for () {
+            if (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(h, t) -> {
+                        if (h < 0) {
+                            let _ = Err("neg")?;
+                            ()
+                        } else ();
+                        let mapped = f(h);
+                        let mapped = if (mapped > limit) limit else mapped;
+                        cellSet(acc, cellGet(acc) + mapped);
+                        cellSet(cur, t)
+                    },
+                    Nil -> (),
+                };
+                continue()
             }
         };
         Ok(cellGet(acc))
@@ -10975,7 +11088,7 @@ lines.append("def escapeCellsTest(k: Int, flag: Bool): Int = {")
 lines.append("    let acc = cell 0;")
 for i in range(32):
     lines.append(f"    let c{i} = cell 0;")
-    lines.append(f"    while (@c{i} < k) {{ acc <- @acc + @c{i}; c{i} <- @c{i} + 1 }};")
+    lines.append(f"    for () {{ if (@c{i} < k) {{ acc <- @acc + @c{i}; c{i} <- @c{i} + 1; continue() }} }};")
 lines.append("    let cap = cell 7;")
 lines.append("    let capFn = () -> @cap + 3;")
 lines.append("    let leaked = cell 11;")
@@ -11119,13 +11232,13 @@ EOF
     # User-declared `__sdr_contract_fail` (both String->Void and Int->Int, non-inlinable via `while`)
     # must NEVER collide with the compiler's internal `$gs$contract_fail` intrinsic on any backend/opt level.
     cat > "$TMP_DIR/t50_user_cfail_str.sdr" << 'EOF'
-def __sdr_contract_fail(s: String): Void = { while (false) (); printLn(s) }
+def __sdr_contract_fail(s: String): Void = { for () { if (false) continue() }; printLn(s) }
 def guarded(n: Int): Void = { assert(n > 0); __sdr_contract_fail("ordinary") }
 def main(): Void = guarded(cellGet(cellNew(1)))
 EOF
     cat > "$TMP_DIR/t50_user_cfail_int.sdr" << 'EOF'
 use std.str.intToStr
-def __sdr_contract_fail(x: Int): Int = { while (false) (); x + 1 }
+def __sdr_contract_fail(x: Int): Int = { for () { if (false) continue() }; x + 1 }
 def main(): Void = printLn(intToStr(__sdr_contract_fail(4)))
 EOF
     "$SIDRA_BIN" --contracts=erase --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_ucf_str_rel$EXE_EXT" "$TMP_DIR/t50_user_cfail_str.sdr"
@@ -11301,13 +11414,16 @@ def buildDefsLoop(b: StringBuf, n: Int, i: Int): Void =
 def runDiscardedBatch(n: Int): Int = {
     let i = cellNew(0);
     let okCnt = cellNew(0);
-    while (cellGet(i) < n) {
-        match parseFileModule("def x = 1", Nil) {
-            Ok(_) -> cellSet(okCnt, cellGet(okCnt) + 1),
-            Err(_) -> (),
-        };
-        let _ = parseFileModule("def x = -2147483649", Nil);
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < n) {
+            match parseFileModule("def x = 1", Nil) {
+                Ok(_) -> cellSet(okCnt, cellGet(okCnt) + 1),
+                Err(_) -> (),
+            };
+            let _ = parseFileModule("def x = -2147483649", Nil);
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(okCnt)
 }
@@ -11377,10 +11493,11 @@ def main(): Void = {
     let toks = tokenizeLossless(sample);
     let b = bytesNew();
     let empty = LosslessTok { ltKind: LtNewline, ltStart: 0, ltEnd: 0, ltRaw: "" };
-    let i = cell 0;
-    while (@i < vecLen(toks)) {
-        bytesPushStr(b, vecGetOr(toks, @i, empty).ltRaw);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < vecLen(toks)) {
+            bytesPushStr(b, vecGetOr(toks, i, empty).ltRaw);
+            continue(i + 1)
+        }
     };
     let lexOk = if (bytesToString(b) == sample) "lexOk" else "lexDiff";
 
@@ -11431,10 +11548,11 @@ def main(): Void = {
     // 4. fast_hash streaming byte-by-byte vs chunked raw-string parity
     let msg = "0123456789abcdef_unaligned_tail!";
     let hb = fhNew();
-    let k = cell 0;
-    while (@k < strLen(msg)) {
-        fhUpdateByte(hb, strByteAt(msg, @k));
-        k <- @k + 1
+    for (k = 0) {
+        if (k < strLen(msg)) {
+            fhUpdateByte(hb, strByteAt(msg, k));
+            continue(k + 1)
+        }
     };
     let hs = fhNew();
     fhUpdateRawStr(hs, strSlice(msg, 0, 3));
@@ -11798,9 +11916,12 @@ def churnAndRead(r: local BoxRef): Int = {
     // Trigger many GC cycles while only holding the borrowed local BoxRef(Ptr)
     let i = cellNew(0);
     let acc = cellNew(Nil);
-    while (cellGet(i) < 4000) {
-        cellSet(acc, Cons(cellGet(i), Nil));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < 4000) {
+            cellSet(acc, Cons(cellGet(i), Nil));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     let freedBefore = abFreedCount();
     let v = match r { BoxRef(p) -> readI32Le(p, 0) };
@@ -12855,19 +12976,13 @@ data Counter {
     Counter { cnt: Cell Int },
 }
 
-def bump(c: Cell Int, delta: Int): Void
-    requires delta >= 0
-    ensures @c == old(@c) + delta
-= c <- @c + delta
+def bump(acc: Cell Int, i: Cell Int): Void
+    requires @i >= 0
+    ensures @acc == old(@acc) + old(@i)
+= acc <- @acc + @i
 
-def sumTo(n: Int): Int = {
-    let acc = cell 0;
-    let i = cell 1;
-    while (@i <= n) {
-        acc <- @acc + @i;
-        i <- @i + 1
-    };
-    @acc
+def sumTo(n: Int): Int = for (acc = 0, i = 1) {
+    if (i <= n) continue(acc + i, i + 1) else acc
 }
 
 def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
@@ -12875,7 +12990,7 @@ def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
 def main(): Void = {
     let s = sumTo(10);
     let box = Counter { cnt: cell 5 };
-    bump(box.cnt, 7);
+    bump(box.cnt, cell 7);
     let nested = cell (cell 42);
     let flag = cell false;
     let inv = !@flag;
@@ -13318,14 +13433,14 @@ def aliasTry(a: Maybe Int, b: Maybe Int): Maybe Int = {
 }
 
 def whileTry(n: Int, failAt: Int): Option Int = {
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < n) {
-        let step = if (@i == failAt) None else Some(@i + 1);
-        sum <- @sum + step?;
-        i <- @i + 1
+    let sum = for (i = 0, sum = 0) {
+        if (i < n) {
+            let step = if (i == failAt) None else Some(i + 1);
+            let sum = sum + step?;
+            continue(i + 1, sum)
+        } else sum
     };
-    Some(@sum)
+    Some(sum)
 }
 
 def nestedTry(opt: Option Int, res: Result Int String): Option Int = {
@@ -15576,12 +15691,15 @@ def readUntilEof(stream: TcpStream): Result String String = {
     let acc = cellNew("");
     let done = cellNew(false);
     let errMsg = cellNew("");
-    while (!cellGet(done) && strLen(cellGet(errMsg)) == 0) {
-        match tcpRead(stream, 64) {
-            Ok(chunk) ->
-                if (strLen(chunk) == 0) cellSet(done, true)
-                else cellSet(acc, cellGet(acc) + chunk),
-            Err(e) -> cellSet(errMsg, e),
+    for () {
+        if (!cellGet(done) && strLen(cellGet(errMsg)) == 0) {
+            match tcpRead(stream, 64) {
+                Ok(chunk) ->
+                    if (strLen(chunk) == 0) cellSet(done, true)
+                    else cellSet(acc, cellGet(acc) + chunk),
+                Err(e) -> cellSet(errMsg, e),
+            };
+            continue()
         }
     };
     if (strLen(cellGet(errMsg)) > 0) Err(cellGet(errMsg))
@@ -17358,12 +17476,15 @@ def main(): Void = {
     let oldArr: MutArray (Option String) = arrayNew(32, None);
     gcCollectMajor();
     let i = cellNew(0);
-    while (cellGet(i) < 64) {
-        let k = cellGet(i);
-        let s = "live-" + intToStr(k);
-        cellSet(oldCell, optStrId(Some(s)));
-        arraySet(oldArr, k % 32, optStrId(Some(s)));
-        cellSet(i, k + 1)
+    for () {
+        if (cellGet(i) < 64) {
+            let k = cellGet(i);
+            let s = "live-" + intToStr(k);
+            cellSet(oldCell, optStrId(Some(s)));
+            arraySet(oldArr, k % 32, optStrId(Some(s)));
+            cellSet(i, k + 1);
+            continue()
+        }
     };
     gcCollectMajor();
     let cellS = match cellGet(oldCell) { Some(s) -> s, None -> "bad" };
@@ -17879,29 +18000,33 @@ def main(): Void = {
     gcCollectMajor();
 
     // Mutate straddling slots with fresh young strings after promotion to Old
-    let i = cell 0;
-    while (@i < 1024) {
-        let k = @i;
-        arraySet(a3, k, TripleSlot { tsId: k * 7, tsTag: "t-" + intToStr(k), tsMeta: k ^ 255 });
-        i <- k + 1
+    for (i = 0) {
+        if (i < 1024) {
+            let k = i;
+            arraySet(a3, k, TripleSlot { tsId: k * 7, tsTag: "t-" + intToStr(k), tsMeta: k ^ 255 });
+            continue(k + 1)
+        }
     };
-    let j = cell 0;
-    while (@j < 256) {
-        let k = @j;
-        arraySet(aStr, k, "s-" + intToStr(k));
-        j <- k + 1
+    for (j = 0) {
+        if (j < 256) {
+            let k = j;
+            arraySet(aStr, k, "s-" + intToStr(k));
+            continue(k + 1)
+        }
     };
-    let r = cell 0;
-    while (@r < 512) {
-        let k = @r;
-        arraySet(aRes, k, if ((k & 1) == 0) Ok("ok-" + intToStr(k)) else Err(k * 3));
-        r <- k + 1
+    for (r = 0) {
+        if (r < 512) {
+            let k = r;
+            arraySet(aRes, k, if ((k & 1) == 0) Ok("ok-" + intToStr(k)) else Err(k * 3));
+            continue(k + 1)
+        }
     };
-    let w = cell 0;
-    while (@w < 24) {
-        let k = @w;
-        arraySet(aWide, k, makeWide66("head-" + intToStr(k), "tail-" + intToStr(k), k));
-        w <- k + 1
+    for (w = 0) {
+        if (w < 24) {
+            let k = w;
+            arraySet(aWide, k, makeWide66("head-" + intToStr(k), "tail-" + intToStr(k), k));
+            continue(k + 1)
+        }
     };
 
     let frozen = escFreezeTriple(a3);
@@ -17919,24 +18044,27 @@ def main(): Void = {
 
     // Compact Int32 std.map control table stress: insert, overwrite, delete, tombstone reuse, rehash, compact, clear, Interner
     let m: Map String Int = mapWithCapacity(16);
-    let mi = cell 0;
-    while (@mi < 2000) {
-        let k = @mi;
-        mapInsert(m, "k-" + intToStr(k), k * 3);
-        mi <- k + 1
+    for (mi = 0) {
+        if (mi < 2000) {
+            let k = mi;
+            mapInsert(m, "k-" + intToStr(k), k * 3);
+            continue(k + 1)
+        }
     };
-    let mr = cell 0;
-    while (@mr < 1500) {
-        let k = @mr;
-        if (!mapRemove(m, "k-" + intToStr(k))) panic("missing key on remove");
-        mr <- k + 1
+    for (mr = 0) {
+        if (mr < 1500) {
+            let k = mr;
+            if (!mapRemove(m, "k-" + intToStr(k))) panic("missing key on remove");
+            continue(k + 1)
+        }
     };
     // Re-insert to trigger tombstone compaction & growth
-    let mj = cell 0;
-    while (@mj < 600) {
-        let k = @mj;
-        mapInsert(m, "r-" + intToStr(k), k + 10000);
-        mj <- k + 1
+    for (mj = 0) {
+        if (mj < 600) {
+            let k = mj;
+            mapInsert(m, "r-" + intToStr(k), k + 10000);
+            continue(k + 1)
+        }
     };
     let mOk = intToStr(mapLen(m)) + "/" + intToStr(vecLen(mapKeys(m))) + "/" + intToStr(vecLen(mapEntries(m)))
         + "/" + (if (mapContains(m, "k-0")) "BAD" else "OK")
@@ -17983,17 +18111,19 @@ use std.vec.{vecLen}
 
 def main(): Void = {
     let m: Map String Int = mapNew();
-    let i = cell 0;
-    while (@i < 300) {
-        let k = @i;
-        mapInsert(m, "k" + intToStr(k), k * 2);
-        i <- k + 1
+    for (i = 0) {
+        if (i < 300) {
+            let k = i;
+            mapInsert(m, "k" + intToStr(k), k * 2);
+            continue(k + 1)
+        }
     };
-    let j = cell 0;
-    while (@j < 200) {
-        let k = @j;
-        let _ = mapRemove(m, "k" + intToStr(k));
-        j <- k + 1
+    for (j = 0) {
+        if (j < 200) {
+            let k = j;
+            let _ = mapRemove(m, "k" + intToStr(k));
+            continue(k + 1)
+        }
     };
     mapInsert(m, "k50", 999);
     let p = internerNew();
@@ -18462,33 +18592,35 @@ data Rec { a: Int, b: String, c: Int }
 def main(): Void = {
     let m: Map String Int = mapNew();
     let arr: MutArray Rec = arrayNewZeroed(384);
-    let i = cell 0;
-    while (@i < 384) {
-        let k = @i;
-        let key = "key-" + intToStr(k);
-        mapInsert(m, key, k * 10 + 1);
-        arraySet(arr, k, Rec { a: k, b: "val-" + intToStr(k), c: k * 2 });
-        i <- k + 1
+    for (i = 0) {
+        if (i < 384) {
+            let k = i;
+            let key = "key-" + intToStr(k);
+            mapInsert(m, key, k * 10 + 1);
+            arraySet(arr, k, Rec { a: k, b: "val-" + intToStr(k), c: k * 2 });
+            continue(k + 1)
+        }
     };
     gcCollectMajor();
     gcCollectMajor();
     let bad = cell 0;
     let recBad = cell 0;
-    let j = cell 0;
-    while (@j < 384) {
-        let k = @j;
-        let key = "key-" + intToStr(k);
-        match mapGet(m, key) {
-            Some(v) -> if (v != k * 10 + 1) bad <- @bad + 1 else (),
-            None -> bad <- @bad + 1,
-        };
-        let r = arrayGet(arr, k);
-        if (r.a != k || r.b != "val-" + intToStr(k) || r.c != k * 2) recBad <- @recBad + 1 else ();
-        if ((k & 1) == 0) {
-            let _ = mapRemove(m, key);
-            ()
-        } else ();
-        j <- k + 1
+    for (j = 0) {
+        if (j < 384) {
+            let k = j;
+            let key = "key-" + intToStr(k);
+            match mapGet(m, key) {
+                Some(v) -> if (v != k * 10 + 1) bad <- @bad + 1 else (),
+                None -> bad <- @bad + 1,
+            };
+            let r = arrayGet(arr, k);
+            if (r.a != k || r.b != "val-" + intToStr(k) || r.c != k * 2) recBad <- @recBad + 1 else ();
+            if ((k & 1) == 0) {
+                let _ = mapRemove(m, key);
+                ()
+            } else ();
+            continue(k + 1)
+        }
     };
     printLn(intToStr(@bad) + "|" + intToStr(@recBad) + "|" + intToStr(mapLen(m)))
 }
@@ -18755,10 +18887,11 @@ def main(): Void = {
     let afterClear = if (isEmpty(c) && bytesLen(c) == 0) 1 else 0;
     // Grow beyond initial capacity
     let big = bytesWithCap(32);
-    let k = cell 0;
-    while (@k < 100) {
-        bytesPushByte(big, @k & 255);
-        k <- @k + 1
+    for (k = 0) {
+        if (k < 100) {
+            bytesPushByte(big, k & 255);
+            continue(k + 1)
+        }
     };
     printLn(
         intToStr(e0) + "|" + intToStr(doubledLen) + "|" + intToStr(midNul) + "|" + intToStr(midNul2)
@@ -18835,19 +18968,19 @@ def main(): Void = {
     let b2 = bufWithCap(16384);
     let p = allocBytes(16384);
     let before = totalAllocCount();
-    let total = cell 0;
-    let i = cell 0;
-    while (@i < 4096) {
-        bytesClear(b1);
-        bufClear(b2);
-        setByte(p, 0, @i);
-        bytesPushPtr(b1, p, 16384);
-        bufPushPtr(b2, p, 16384);
-        total <- @total + bytesGet(b1, 0) + bufByteAt(b2, 0);
-        i <- @i + 1
+    let total = for (total = 0, i = 0) {
+        if (i < 4096) {
+            bytesClear(b1);
+            bufClear(b2);
+            setByte(p, 0, i);
+            bytesPushPtr(b1, p, 16384);
+            bufPushPtr(b2, p, 16384);
+            let total = total + bytesGet(b1, 0) + bufByteAt(b2, 0);
+            continue(total, i + 1)
+        } else total
     };
     let after = totalAllocCount();
-    printLn(intToStr(@total) + " " + intToStr(after - before))
+    printLn(intToStr(total) + " " + intToStr(after - before))
 }
 EOF
 "$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_push_ptr_nogc$EXE_EXT" "$TMP_DIR/t72_push_ptr_nogc.sdr"
@@ -19938,8 +20071,11 @@ def main(): Void = {
     let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     let b4 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
-    while (atomicLoad(entered) < 2) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(entered) < 2) {
+            sleepMs(1);
+            continue()
+        }
     };
     let unblocker = spawn(() -> {
         mvarPut(gate, 10);
@@ -19959,34 +20095,36 @@ def main(): Void = {
 
     // 3. Last-reference await + concurrent Major GC & sleepMs single-publisher test
     let gcRunner = spawn(() -> {
-        let i = cell 0;
-        while (@i < 8) {
-            gcCollectMajor();
-            sleepMs(2);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 8) {
+                gcCollectMajor();
+                sleepMs(2);
+                continue(i + 1)
+            }
         };
         1
     });
-    let acc = cell 0;
-    let j = cell 0;
-    while (@j < 20) {
-        let k = @j;
-        // Intentionally drop Task handle immediately inside await(...)
-        let s = await(spawn(() -> {
-            sleepMs(1);
-            "ok-" + intToStr(k)
-        }));
-        acc <- @acc + strLen(s);
-        j <- k + 1
+    let acc = for (acc = 0, j = 0) {
+        if (j < 20) {
+            let k = j;
+            // Intentionally drop Task handle immediately inside await(...)
+            let s = await(spawn(() -> {
+                sleepMs(1);
+                "ok-" + intToStr(k)
+            }));
+            let acc = acc + strLen(s);
+            continue(acc, k + 1)
+        } else acc
     };
     let _ = await(gcRunner);
-    if (@acc <= 0) panic("bad last-ref acc");
+    if (acc <= 0) panic("bad last-ref acc");
 
     // 4. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2 and completes detach)
-    let waited = cell 0;
-    while (@waited < 60 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
-        sleepMs(25);
-        waited <- @waited + 1
+    for (waited = 0) {
+        if (waited < 60 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
+            sleepMs(25);
+            continue(waited + 1)
+        }
     };
     if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
         panic("excess workers did not retire/detach: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))
@@ -20018,8 +20156,11 @@ def main(): Void = {
     let satEntered = atomicNew(0);
     let s1 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
     let s2 = spawn(() -> { let _ = atomicAdd(satEntered, 1); mvarTake(satGate) });
-    while (atomicLoad(satEntered) < 2) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(satEntered) < 2) {
+            sleepMs(1);
+            continue()
+        }
     };
 
     // Enqueue poisonTask while BOTH workers are occupied: poisonTask is GUARANTEED in _pool_q!
@@ -20045,14 +20186,20 @@ def main(): Void = {
     });
 
     // Wait until router is ACTUALLY registered inside await(fastReply1) slow path!
-    while (i32ToInt(poolActiveWaiters()) < 1) {
-        sleepMs(1)
+    for () {
+        if (i32ToInt(poolActiveWaiters()) < 1) {
+            sleepMs(1);
+            continue()
+        }
     };
     mvarPut(fastGate1, 44);
 
     // Wait until router passed await(fastReply1) AND registered inside untimed waitAny([fastReply2], 1, -1)!
-    while (atomicLoad(routerStage) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(routerStage) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+            sleepMs(1);
+            continue()
+        }
     };
     mvarPut(fastGate2, 55);
 
@@ -20087,9 +20234,12 @@ def main(): Void = {
     let outer = spawn(() -> {
         let inner = spawn(() -> 777);
         let done = cell false;
-        while (!@done) {
-            let (ready, _) = waitAny([inner], 1, 1);
-            if (listLen(ready) >= 1) done <- true else ()
+        for () {
+            if (!@done) {
+                let (ready, _) = waitAny([inner], 1, 1);
+                if (listLen(ready) >= 1) done <- true else ();
+                continue()
+            }
         };
         await(inner)
     });
@@ -20393,35 +20543,36 @@ use std.str.intToStr
 extern noalloc "sdr_conc_test_set_helper_spawn_fail" def rtConcTestSetHelperSpawnFail(count: Int32): Void
 
 def main(): Void = {
-    let round = cell 0;
-    while (@round < 8) {
-        let r = @round;
-        let bStarted: MVar Int = mvarEmpty();
-        let aQueued: MVar Int = mvarEmpty();
-        rtConcTestSetHelperSpawnFail(20i32);
-        let tB = spawn(() -> {
-            mvarPut(bStarted, 1);
-            let _ = mvarTake(aQueued);
-            sleepMs(8);
-            100 + r
-        });
-        let _ = mvarTake(bStarted);
-        let tA = spawn(() -> {
-            let inner = spawn(() -> 4200 + r);
-            mvarPut(aQueued, 1);
-            let cs = cancelSourceNew();
-            match awaitCancel(inner, cancelToken(cs)) {
-                Completed(v) -> v,
-                _ -> -1,
-            }
-        });
-        let va = await(tA);
-        let vb = await(tB);
-        rtConcTestSetHelperSpawnFail(0i32);
-        if (va != 4200 + r || vb != 100 + r) {
-            panic("bad requeue wake round=" + intToStr(r) + " va=" + intToStr(va) + " vb=" + intToStr(vb))
-        };
-        round <- r + 1
+    for (round = 0) {
+        if (round < 8) {
+            let r = round;
+            let bStarted: MVar Int = mvarEmpty();
+            let aQueued: MVar Int = mvarEmpty();
+            rtConcTestSetHelperSpawnFail(20i32);
+            let tB = spawn(() -> {
+                mvarPut(bStarted, 1);
+                let _ = mvarTake(aQueued);
+                sleepMs(8);
+                100 + r
+            });
+            let _ = mvarTake(bStarted);
+            let tA = spawn(() -> {
+                let inner = spawn(() -> 4200 + r);
+                mvarPut(aQueued, 1);
+                let cs = cancelSourceNew();
+                match awaitCancel(inner, cancelToken(cs)) {
+                    Completed(v) -> v,
+                    _ -> -1,
+                }
+            });
+            let va = await(tA);
+            let vb = await(tB);
+            rtConcTestSetHelperSpawnFail(0i32);
+            if (va != 4200 + r || vb != 100 + r) {
+                panic("bad requeue wake round=" + intToStr(r) + " va=" + intToStr(va) + " vb=" + intToStr(vb))
+            };
+            continue(r + 1)
+        }
     };
     printLn("conc_p2_wmax2_spawn_fail_requeue_ok")
 }
@@ -20451,27 +20602,28 @@ def deepHardAwait(depth: Int, readyGate: MVar Int): Int =
     }
 
 def main(): Void = {
-    let round = cell 0;
-    while (@round < 4) {
-        let hardStarted: MVar Int = mvarEmpty();
-        rtConcTestSetHelperSpawnFail(1i32);
-        let tHard = spawn(() -> deepHardAwait(256, hardStarted));
-        let _ = mvarTake(hardStarted);
-        let tSoft = spawn(() -> {
-            let softChild = spawn(() -> 77);
-            let cs = cancelSourceNew();
-            match awaitCancel(softChild, cancelToken(cs)) {
-                Completed(v) -> v,
-                _ -> -1,
-            }
-        });
-        let vh = await(tHard);
-        let vs = await(tSoft);
-        rtConcTestSetHelperSpawnFail(0i32);
-        if (vh != 88 || vs != 77) {
-            panic("bad mixed soft cancel + hard depth vh=" + intToStr(vh) + " vs=" + intToStr(vs))
-        };
-        round <- @round + 1
+    for (round = 0) {
+        if (round < 4) {
+            let hardStarted: MVar Int = mvarEmpty();
+            rtConcTestSetHelperSpawnFail(1i32);
+            let tHard = spawn(() -> deepHardAwait(256, hardStarted));
+            let _ = mvarTake(hardStarted);
+            let tSoft = spawn(() -> {
+                let softChild = spawn(() -> 77);
+                let cs = cancelSourceNew();
+                match awaitCancel(softChild, cancelToken(cs)) {
+                    Completed(v) -> v,
+                    _ -> -1,
+                }
+            });
+            let vh = await(tHard);
+            let vs = await(tSoft);
+            rtConcTestSetHelperSpawnFail(0i32);
+            if (vh != 88 || vs != 77) {
+                panic("bad mixed soft cancel + hard depth vh=" + intToStr(vh) + " vs=" + intToStr(vs))
+            };
+            continue(round + 1)
+        }
     };
     printLn("conc_p2_wmax2_mixed_soft_cancel_ok")
 }
@@ -20504,36 +20656,37 @@ def deep256ThenCancelAndAwaitLeaf(depth: Int, csA: CancelSource): Int =
     }
 
 def main(): Void = {
-    let round = cell 0;
-    while (@round < 3) {
-        let bRunning: MVar Int = mvarEmpty();
-        let aEntered = atomicNew(0);
-        let csA = cancelSourceNew();
-        let tokA = cancelToken(csA);
-        rtConcTestSetAwaitCancelResumeDelayMs(80i32);
-        let tB = spawn(() -> {
-            mvarPut(bRunning, 1);
-            // Wait until Worker A is parked in awaitCancel(tB, tokA) so all 256 nested awaits
-            // self-help strictly on Worker B up to hard depth 256!
-            while (atomicLoad(aEntered) == 0) { sleepMs(1) };
-            sleepMs(20);
-            deep256ThenCancelAndAwaitLeaf(256, csA)
-        });
-        let _ = mvarTake(bRunning);
-        let tA = spawn(() -> {
-            let _ = atomicAdd(aEntered, 1);
-            match awaitCancel(tB, tokA) {
-                Cancelled -> 1,
-                _ -> -1,
-            }
-        });
-        let vb = await(tB);
-        let va = await(tA);
-        rtConcTestSetAwaitCancelResumeDelayMs(0i32);
-        if (vb != 777 || va != 1) {
-            panic("bad R5 P1-1 cancelled waiter no-abort vb=" + intToStr(vb) + " va=" + intToStr(va))
-        };
-        round <- @round + 1
+    for (round = 0) {
+        if (round < 3) {
+            let bRunning: MVar Int = mvarEmpty();
+            let aEntered = atomicNew(0);
+            let csA = cancelSourceNew();
+            let tokA = cancelToken(csA);
+            rtConcTestSetAwaitCancelResumeDelayMs(80i32);
+            let tB = spawn(() -> {
+                mvarPut(bRunning, 1);
+                // Wait until Worker A is parked in awaitCancel(tB, tokA) so all 256 nested awaits
+                // self-help strictly on Worker B up to hard depth 256!
+                for () { if (atomicLoad(aEntered) == 0) { sleepMs(1); continue() } };
+                sleepMs(20);
+                deep256ThenCancelAndAwaitLeaf(256, csA)
+            });
+            let _ = mvarTake(bRunning);
+            let tA = spawn(() -> {
+                let _ = atomicAdd(aEntered, 1);
+                match awaitCancel(tB, tokA) {
+                    Cancelled -> 1,
+                    _ -> -1,
+                }
+            });
+            let vb = await(tB);
+            let va = await(tA);
+            rtConcTestSetAwaitCancelResumeDelayMs(0i32);
+            if (vb != 777 || va != 1) {
+                panic("bad R5 P1-1 cancelled waiter no-abort vb=" + intToStr(vb) + " va=" + intToStr(va))
+            };
+            continue(round + 1)
+        }
     };
     printLn("conc_p2_wmax2_cancelled_waiter_no_abort_ok")
 }
@@ -20593,14 +20746,20 @@ def main(): Void = {
         let _ = atomicAdd(blockerEntered, 1);
         mvarTake(gate)
     });
-    while (atomicLoad(blockerEntered) < 1) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(blockerEntered) < 1) {
+            sleepMs(1);
+            continue()
+        }
     };
 
     let reached256 = atomicNew(0);
     let chain = spawn(() -> deepChainNotify(270, reached256));
-    while (atomicLoad(reached256) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(reached256) < 1 || i32ToInt(poolActiveWaiters()) < 1) {
+            sleepMs(1);
+            continue()
+        }
     };
     mvarPut(gate, 99);
     let r = await(chain);
@@ -20633,12 +20792,12 @@ def main(): Void = {
         let entered = atomicNew(0);
         let t1 = spawn(() -> {
             let _ = atomicAdd(entered, 1);
-            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            for () { if (atomicLoad(entered) < 2) { sleepMs(1); continue() } };
             deepSpawnChain(270)
         });
         let t2 = spawn(() -> {
             let _ = atomicAdd(entered, 1);
-            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            for () { if (atomicLoad(entered) < 2) { sleepMs(1); continue() } };
             deepSpawnChain(270)
         });
         let _ = await(t1) + await(t2);
@@ -20651,13 +20810,13 @@ def main(): Void = {
         let taskAMv = mvarEmpty();
         let tA = spawn(() -> {
             let _ = atomicAdd(entered, 1);
-            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            for () { if (atomicLoad(entered) < 2) { sleepMs(1); continue() } };
             deepSpawnChain(270)
         });
         mvarPut(taskAMv, tA);
         let tB = spawn(() -> {
             let _ = atomicAdd(entered, 1);
-            while (atomicLoad(entered) < 2) { sleepMs(1) };
+            for () { if (atomicLoad(entered) < 2) { sleepMs(1); continue() } };
             let targetA = mvarTake(taskAMv);
             let _ = waitAny([doneActorReply, targetA], 2, -1);
             1
@@ -20747,8 +20906,11 @@ def main(): Void = {
         let _ = atomicAdd(readersStarted, 1);
         pipeReadAll(errPipe)
     });
-    while (atomicLoad(readersStarted) < 2) {
-        sleepMs(1)
+    for () {
+        if (atomicLoad(readersStarted) < 2) {
+            sleepMs(1);
+            continue()
+        }
     };
     sleepMs(10);
 
@@ -21142,23 +21304,27 @@ def refHashString(s: String): Int = {
             let pos = cell 0;
             let rem = cell len;
             if (@rem > 48) {
-                let see1 = cell seed0;
-                let see2 = cell seed0;
-                while (@rem > 48) {
+                let (see1, see2) = for (see1 = seed0, see2 = seed0) {
+                    if (@rem > 48) {
+                        let p = @pos;
+                        seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                        let see1 = refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ see1);
+                        let see2 = refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ see2);
+                        pos <- p + 48;
+                        rem <- @rem - 48;
+                        continue(see1, see2)
+                    } else (see1, see2)
+                };
+                seed <- @seed ^ see1 ^ see2
+            };
+            for () {
+                if (@rem > 16) {
                     let p = @pos;
                     seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
-                    see1 <- refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ @see1);
-                    see2 <- refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ @see2);
-                    pos <- p + 48;
-                    rem <- @rem - 48
-                };
-                seed <- @seed ^ @see1 ^ @see2
-            };
-            while (@rem > 16) {
-                let p = @pos;
-                seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
-                pos <- p + 16;
-                rem <- @rem - 16
+                    pos <- p + 16;
+                    rem <- @rem - 16;
+                    continue()
+                }
             };
             a <- refU64(s, len - 16);
             b <- refU64(s, len - 8)
@@ -21189,20 +21355,24 @@ def main(): Void = {
         "abc💡X", "💡", "a💡bc💡d", "中文测试12345"
     ];
     let cur = cell samples;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(s, rest) -> {
-                if (hash(s) != refHashString(s)) panic("hash mismatch for: " + s);
-                cur <- rest
-            },
-            Nil -> (),
+    for () {
+        if (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(s, rest) -> {
+                    if (hash(s) != refHashString(s)) panic("hash mismatch for: " + s);
+                    cur <- rest
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     let m: Map String Int = mapNew();
-    let k = cell 0;
-    while (@k < 40) {
-        mapInsert(m, "k" + intToStr(@k), @k * 3);
-        k <- @k + 1
+    for (k = 0) {
+        if (k < 40) {
+            mapInsert(m, "k" + intToStr(k), k * 3);
+            continue(k + 1)
+        }
     };
     let _ = mapRemove(m, "k7");
     let v12 = match mapGet(m, "k12") { Some(v) -> v, None -> -1 };
@@ -21432,13 +21602,16 @@ def foldNode(n: Node, f: (Int, Int) -> Int, acc: Int): Int = match n {
     Group(tag, xs) -> {
         let cur = cell f(acc, strLen(tag));
         let it = cell xs;
-        while (match @it { Nil -> false, _ -> true }) {
-            match @it {
-                Cons(h, t) -> {
-                    cur <- foldNode(h, f, @cur);
-                    it <- t
-                },
-                Nil -> (),
+        for () {
+            if (match @it { Nil -> false, _ -> true }) {
+                match @it {
+                    Cons(h, t) -> {
+                        cur <- foldNode(h, f, @cur);
+                        it <- t
+                    },
+                    Nil -> (),
+                };
+                continue()
             }
         };
         @cur
@@ -21455,10 +21628,13 @@ pub def evalUi(seed: Int): Int = {
     let xs = listMap([1, 2, 3, 4], (k: Int) -> foldNode(b3(k + seed), (a, b) -> a + b, 0));
     let sum = cell foldNode(tree, (a, b) -> a + b, 0);
     let it = cell xs;
-    while (match @it { Nil -> false, _ -> true }) {
-        match @it {
-            Cons(h, t) -> { sum <- @sum + h; it <- t },
-            Nil -> (),
+    for () {
+        if (match @it { Nil -> false, _ -> true }) {
+            match @it {
+                Cons(h, t) -> { sum <- @sum + h; it <- t },
+                Nil -> (),
+            };
+            continue()
         }
     };
     @sum
@@ -22512,13 +22688,13 @@ cat > "$T84_ROOT/str_loop_sp.sdr" << 'EOF'
 use std.hash.hash
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 def countA(s: String, limit: Int): Int = {
-    let i = cell 0;
-    let c = cell 0;
-    while (@i < limit && @i < strLen(s)) {
-        if (strByteAt(s, @i) == 97) c <- @c + 1;
-        i <- @i + 1
+    let c = for (i = 0, c = 0) {
+        if (i < limit && i < strLen(s)) {
+            let c = if (strByteAt(s, i) == 97)  c + 1 else c;
+            continue(i + 1, c)
+        } else c
     };
-    @c
+    c
 }
 def refWyMumHi(a: Int, b: Int): Int = {
     let a0 = a & 4294967295;
@@ -22564,23 +22740,27 @@ def refHash(s: String): Int = {
             let pos = cell 0;
             let rem = cell len;
             if (@rem > 48) {
-                let see1 = cell seed0;
-                let see2 = cell seed0;
-                while (@rem > 48) {
+                let (see1, see2) = for (see1 = seed0, see2 = seed0) {
+                    if (@rem > 48) {
+                        let p = @pos;
+                        seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
+                        let see1 = refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ see1);
+                        let see2 = refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ see2);
+                        pos <- p + 48;
+                        rem <- @rem - 48;
+                        continue(see1, see2)
+                    } else (see1, see2)
+                };
+                seed <- @seed ^ see1 ^ see2
+            };
+            for () {
+                if (@rem > 16) {
                     let p = @pos;
                     seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
-                    see1 <- refWyMix(refU64(s, p + 16) ^ s2, refU64(s, p + 24) ^ @see1);
-                    see2 <- refWyMix(refU64(s, p + 32) ^ s3, refU64(s, p + 40) ^ @see2);
-                    pos <- p + 48;
-                    rem <- @rem - 48
-                };
-                seed <- @seed ^ @see1 ^ @see2
-            };
-            while (@rem > 16) {
-                let p = @pos;
-                seed <- refWyMix(refU64(s, p) ^ s1, refU64(s, p + 8) ^ @seed);
-                pos <- p + 16;
-                rem <- @rem - 16
+                    pos <- p + 16;
+                    rem <- @rem - 16;
+                    continue()
+                }
             };
             a <- refU64(s, len - 16);
             b <- refU64(s, len - 8)
@@ -22594,10 +22774,11 @@ def refHash(s: String): Int = {
 }
 def main(): Void = {
     let b = bytesNew();
-    let i = cell 0;
-    while (@i < 5000) {
-        bytesPushByte(b, 97 + (@i % 26));
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 5000) {
+            bytesPushByte(b, 97 + (i % 26));
+            continue(i + 1)
+        }
     };
     let big = bytesToString(b);
     if (hash(big) != refHash(big)) panic("big string hash mismatch");
@@ -22625,13 +22806,13 @@ fi
 mkdir -p "$T84_ROOT/custom_std/hash" "$T84_ROOT/custom_app"
 cat > "$T84_ROOT/custom_std/hash.sdr" << 'EOF'
 pub def hashString(s: String): Int = {
-    let i = cell 0;
-    let n = cell 0;
-    while (@i < strLen(s)) {
-        if (strByteAt(s, @i) >= 0) n <- @n + 1;
-        i <- @i + 1
+    let n = for (i = 0, n = 0) {
+        if (i < strLen(s)) {
+            let n = if (strByteAt(s, i) >= 0)  n + 1 else n;
+            continue(i + 1, n)
+        } else n
     };
-    12345 + @n
+    12345 + n
 }
 EOF
 cat > "$T84_ROOT/custom_app/main.sdr" << 'EOF'
@@ -23795,19 +23976,19 @@ def makeNoscanWide(a: Int): NoscanWide = NW(a, a+1, a+2, a+3, a+4, a+5, a+6, a+7
 def makePtrNode(s: String, l: PtrNode, r: PtrNode): PtrNode = PBranch(s, l, r)
 
 def sumNoscan(n: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let k = @i;
-        let p = makeNoscanPair(k, k * 2);
-        let w = makeNoscanWide(k);
-        let c = cell (k + 3);
-        let pv = match p { NP(a, b) -> a + b, NP2(a, b, _, _) -> a + b };
-        let wv = match w { NW(a, _, _, _, _, _, _, _, _, j) -> a + j, NW2(a, _, _, _, _, _, _, _, _, _, _, l) -> a + l };
-        acc <- @acc + pv + wv + @c;
-        i <- k + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < n) {
+            let k = i;
+            let p = makeNoscanPair(k, k * 2);
+            let w = makeNoscanWide(k);
+            let c = cell (k + 3);
+            let pv = match p { NP(a, b) -> a + b, NP2(a, b, _, _) -> a + b };
+            let wv = match w { NW(a, _, _, _, _, _, _, _, _, j) -> a + j, NW2(a, _, _, _, _, _, _, _, _, _, _, l) -> a + l };
+            let acc = acc + pv + wv + @c;
+            continue(k + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def mkPtrTree(d: Int, s: Int): PtrNode =
@@ -23829,11 +24010,11 @@ def buildAndSumTree(depth: Int, seed: Int): Int =
 def main(): Void = {
     let s1 = sumNoscan(400);
     let t1 = buildAndSumTree(8, 1);
-    let xs = cell Nil;
-    let i = cell 0;
-    while (@i < 200) {
-        xs <- Cons("s" + intToStr(@i), @xs);
-        i <- @i + 1
+    let xs = for (xs = Nil, i = 0) {
+        if (i < 200) {
+            let xs = Cons("s" + intToStr(i), xs);
+            continue(xs, i + 1)
+        } else xs
     };
     let tasks = [
         spawn(() -> sumNoscan(300) + buildAndSumTree(7, 3)),
@@ -23844,19 +24025,25 @@ def main(): Void = {
     let res = waitAll(tasks);
     let wsum = cell 0;
     let cur = cell res;
-    while (match @cur { Cons(_, _) -> true, Nil -> false }) {
-        match @cur {
-            Cons(v, r) -> { wsum <- @wsum + v; cur <- r },
-            Nil -> (),
+    for () {
+        if (match @cur { Cons(_, _) -> true, Nil -> false }) {
+            match @cur {
+                Cons(v, r) -> { wsum <- @wsum + v; cur <- r },
+                Nil -> (),
+            };
+            continue()
         }
     };
     rcTrim();
     let listLenSum = cell 0;
-    let lc = cell @xs;
-    while (match @lc { Cons(_, _) -> true, Nil -> false }) {
-        match @lc {
-            Cons(s, r) -> { listLenSum <- @listLenSum + strLen(s); lc <- r },
-            Nil -> (),
+    let lc = cell xs;
+    for () {
+        if (match @lc { Cons(_, _) -> true, Nil -> false }) {
+            match @lc {
+                Cons(s, r) -> { listLenSum <- @listLenSum + strLen(s); lc <- r },
+                Nil -> (),
+            };
+            continue()
         }
     };
     printLn(intToStr(s1) + "|" + intToStr(t1) + "|" + intToStr(@wsum) + "|" + intToStr(@listLenSum))
@@ -26739,30 +26926,32 @@ pub extern "sdr_fs_call_c_sum10" def callCSum10(a: Bool, b: Bool, c: Bool, d: Bo
 
 pub extern "sdr_fs_cell_escape" def cellEscape(arrPtr: Ptr, n: Int): Option Ptr = {
     let arr: Cell Ptr = __rtPtrToCell(arrPtr);
-    let found: Cell (Option Ptr) = cell None;
-    let i = cell 0;
-    while (@i < n) {
-        let cur = @__rtIndex(arr, @i);
-        if (__rtPtrToInt(cur) != 0) {
-            found <- Some(cur)
-        };
-        i <- @i + 1
+    let found = for (found: (Option Ptr) = None, i = 0) {
+        if (i < n) {
+            let cur = @__rtIndex(arr, i);
+            let found = if (__rtPtrToInt(cur) != 0) {
+                 Some(cur)
+            } else found;
+            continue(found, i + 1)
+        } else found
     };
     let sum = cell 0;
     if (n > 0) {
-        let w = cell 0;
-        while (@w < 4) {
-            sum <- @sum + @w;
-            w <- @w + 1
+        for (w = 0) {
+            if (w < 4) {
+                sum <- @sum + w;
+                continue(w + 1)
+            }
         }
     } else {
-        let w = cell 10;
-        while (@w < 12) {
-            sum <- @sum + @w;
-            w <- @w + 1
+        for (w = 10) {
+            if (w < 12) {
+                sum <- @sum + w;
+                continue(w + 1)
+            }
         }
     };
-    if (@sum == 6) match @found {
+    if (@sum == 6) match found {
         Some(p) -> Some(p),
         None -> None,
     } else None
@@ -29247,13 +29436,13 @@ def mutB(n: Int): Int = {
 }
 
 def numericLoop(n: Int): Int = {
-    let i = cell 0;
-    let s = cell n;
-    while (@i < n) {
-        s <- (@s ^ @i) * 13;
-        i <- @i + 1
+    let s = for (i = 0, s = n) {
+        if (i < n) {
+            let s = (s ^ i) * 13;
+            continue(i + 1, s)
+        } else s
     };
-    @s
+    s
 }
 
 def loopWrapper(n: Int): Int = {
@@ -29263,13 +29452,13 @@ def loopWrapper(n: Int): Int = {
 }
 
 def loopWithCall(n: Int): Int = {
-    let i = cell 0;
-    let s = cell 0;
-    while (@i < n) {
-        s <- @s + bigLeaf(@i);
-        i <- @i + 1
+    let s = for (i = 0, s = 0) {
+        if (i < n) {
+            let s = s + bigLeaf(i);
+            continue(i + 1, s)
+        } else s
     };
-    @s
+    s
 }
 
 def indirectCaller(f: Int -> Int, x: Int): Int = {
@@ -29442,13 +29631,16 @@ def wlUsed: Cell Bool = cell false
 def wlVal: Cell Int = cell 7
 def walkLoopCond(n: Int, skip: Bool): Int =
     if (n <= 0) 7 else if (skip) walkLoopCond(n - 1, false) else {
-        while (if (@wlUsed) false else {
+        for () {
+            if (if (@wlUsed) false else {
             let v = walkLoopCond(n - 1, false);
             wlVal <- v;
             wlUsed <- true;
             true
         }) {
-            wlVal <- shortWrap(@wlVal + n)
+                wlVal <- shortWrap(@wlVal + n);
+                continue()
+            }
         };
         wlUsed <- false;
         @wlVal
@@ -30056,29 +30248,29 @@ def readStrLenTwice(s: String, acc: Cell Int): Int = {
 
 def main() = {
     let acc = cell 0;
-    let total = cell 0;
-    let i = cell 1;
-    while (@i <= 2000) {
-        let k = @i;
-        // Freshly allocated boxed ADT inside loop (inlines construction + double read under -O2)
-        let node = if (k % 2 == 0) QuadNode(k, k + 1, k + 2, k + 3) else LeafNode(k);
-        total <- @total + readBoxTwice(node, acc);
-        // Freshly allocated stack/non-escaping boxed ADT inside loop (tests launder on reused alloca)
-        let localQuad = QuadNode(k, k * 2, k + 3, k + 4);
-        let lpSum = match localQuad { QuadNode(a, b, c, d) -> a + b + c + d, LeafNode(v) -> v };
-        total <- @total + lpSum;
-        // Freshly allocated String inside loop (scoped/heap concat + double strLen read)
-        let s = if (k % 3 == 0) ("ab" + "cde") else ("xy" + "z");
-        total <- @total + readStrLenTwice(s, acc);
-        // Freshly allocated MutArray inside loop (length read across mutation)
-        let arr = arrayNew((k % 5) + 1, k);
-        let al1 = arrayLen(arr);
-        arraySet(arr, 0, k + 7);
-        let al2 = arrayLen(arr);
-        total <- @total + al1 + al2 + arrayGet(arr, 0);
-        i <- k + 1
+    let total = for (total = 0, i = 1) {
+        if (i <= 2000) {
+            let k = i;
+            // Freshly allocated boxed ADT inside loop (inlines construction + double read under -O2)
+            let node = if (k % 2 == 0) QuadNode(k, k + 1, k + 2, k + 3) else LeafNode(k);
+            let total = total + readBoxTwice(node, acc);
+            // Freshly allocated stack/non-escaping boxed ADT inside loop (tests launder on reused alloca)
+            let localQuad = QuadNode(k, k * 2, k + 3, k + 4);
+            let lpSum = match localQuad { QuadNode(a, b, c, d) -> a + b + c + d, LeafNode(v) -> v };
+            let total = total + lpSum;
+            // Freshly allocated String inside loop (scoped/heap concat + double strLen read)
+            let s = if (k % 3 == 0) ("ab" + "cde") else ("xy" + "z");
+            let total = total + readStrLenTwice(s, acc);
+            // Freshly allocated MutArray inside loop (length read across mutation)
+            let arr = arrayNew((k % 5) + 1, k);
+            let al1 = arrayLen(arr);
+            arraySet(arr, 0, k + 7);
+            let al2 = arrayLen(arr);
+            let total = total + al1 + al2 + arrayGet(arr, 0);
+            continue(total, k + 1)
+        } else total
     };
-    printLn(intToStr(@total) + "|" + intToStr(@acc))
+    printLn(intToStr(total) + "|" + intToStr(@acc))
 }
 EOF
 "$SIDRA_BIN" -e "$T96_DIR/t95_inv_group.sdr" -o "$T96_DIR/t95_inv_group.ll"
@@ -30129,11 +30321,12 @@ pub def readHolderAcrossGc(h: Holder, junk: Cell (List ChildBox)): Int = {
         HolderEmpty -> 0,
     };
     // Allocate nursery pressure and force major GC evacuation so `child` moves in memory
-    let i = cell 0;
-    while (@i < 64) {
-        let k = @i;
-        junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3, ChildEmpty), @junk);
-        i <- k + 1
+    for (i = 0) {
+        if (i < 64) {
+            let k = i;
+            junk <- Cons(ChildQuad(k, k + 1, k + 2, k + 3, ChildEmpty), @junk);
+            continue(k + 1)
+        }
     };
     junk <- Nil;
     trim();
@@ -30150,17 +30343,17 @@ pub def makeHolder(tagNum: Int, child: ChildBox): Holder =
 
 def main() = {
     let junk: Cell (List ChildBox) = cell Nil;
-    let total = cell 0;
-    let i = cell 1;
     let fCell: Cell ((Holder, Cell (List ChildBox)) -> Int) = cell readHolderAcrossGc;
-    while (@i <= 200) {
-        let k = @i;
-        let child = ChildQuad(k, k * 2, k + 3, k + 4, ChildEmpty);
-        let holder = makeHolder(k * 10, child);
-        total <- @total + (@fCell)(holder, junk);
-        i <- k + 1
+    let total = for (total = 0, i = 1) {
+        if (i <= 200) {
+            let k = i;
+            let child = ChildQuad(k, k * 2, k + 3, k + 4, ChildEmpty);
+            let holder = makeHolder(k * 10, child);
+            let total = total + (@fCell)(holder, junk);
+            continue(total, k + 1)
+        } else total
     };
-    printLn(intToStr(@total))
+    printLn(intToStr(total))
 }
 EOF
 "$SIDRA_BIN" -e "$T96_DIR/t95_gc_evac_inv.sdr" -o "$T96_DIR/t95_gc_evac_inv.ll"
@@ -31623,13 +31816,13 @@ def mapLocalCell(xs: List Entry): List Int =
 def main(): Void = {
     let w = wrapEscaping(42);
     collectNow();
-    let xs: Cell (List Entry) = cell Nil;
-    let i = cell 0;
-    while (@i < 25000) {
-        xs <- Cons(Entry { seq: @i, role: RAssistant }, @xs);
-        i <- @i + 1
+    let xs = for (xs: (List Entry) = Nil, i = 0) {
+        if (i < 25000) {
+            let xs = Cons(Entry { seq: i, role: RAssistant }, xs);
+            continue(xs, i + 1)
+        } else xs
     };
-    let list0 = @xs;
+    let list0 = xs;
     let t = spawn(() -> {
         let y1 = filterRole(list0, 25000);
         let y2 = filterLocalAlloc(list0, 25000);
@@ -31891,14 +32084,16 @@ def sumAllContainers(): String = {
     };
 
     let nestedAcc = cell 0;
-    let outerI = cell 0;
-    while (@outerI < 3) {
-        outerI <- @outerI + 1;
-        if (@outerI == 2) continue;
-        for inner in [1, 2, 3, 4] {
-            if (inner == 2) continue;
-            if (inner == 4) break;
-            nestedAcc <- @nestedAcc + @outerI * 10 + inner
+    for (outerI = 1) {
+        if (outerI <= 3) {
+            if (outerI != 2) {
+                for inner in [1, 2, 3, 4] {
+                    if (inner == 2) continue;
+                    if (inner == 4) break;
+                    nestedAcc <- @nestedAcc + outerI * 10 + inner
+                }
+            };
+            continue(outerI + 1)
         }
     };
 
@@ -32126,7 +32321,7 @@ EOF
 t100_compile_fails "erg_reject_break_across_lambda" "$T100_DIR/bad_break_lambda.sdr"
 cat > "$T100_DIR/bad_continue_lambda.sdr" << 'EOF'
 def apply(f: () -> Void): Void = f()
-def main(): Void = while (true) { apply(() -> continue) }
+def main(): Void = for _ in [0] { apply(() -> continue) }
 EOF
 t100_compile_fails "erg_reject_continue_across_lambda" "$T100_DIR/bad_continue_lambda.sdr"
 cat > "$T100_DIR/bad_break_assert.sdr" << 'EOF'
@@ -32471,8 +32666,7 @@ assert_eq "t100_r2_stdres" "res" "$("$SIDRA_BIN" eval --no-project - < "$T100_DI
 cat > "$T100_DIR/r2_itertry_bare.sdr" << 'EOF'
 def walk(v: Result Int String): Result Int String = {
     for x in {
-        let n = cell 0;
-        while (@n == 0) { n <- v? };
+        for (n = 0) { if (n == 0) continue(v?) };
         [1]
     } { () };
     Ok(0)
@@ -33226,21 +33420,19 @@ def valMultiGuardAndIf(guard: Option Bool, xs: List Int): Option Int = {
     Some(@acc)
 }
 def whileValBrk(guard: Option Bool): Option Int = {
-    let i = cell 0;
     let acc = cell 0;
-    while (@i < 5) {
-        i <- @i + 1;
+    for i in [1, 2, 3, 4, 5] {
         let v = {
-            match @i {
+            match i {
                 1 if (guard?) -> (),
                 2 if (guard?) -> (),
                 3 if (guard?) -> (),
                 4 if (guard?) -> (),
                 _ -> (),
             };
-            if (@i == 2) continue;
-            if (@i == 4) break;
-            @i * 10
+            if (i == 2) continue;
+            if (i == 4) break;
+            i * 10
         };
         acc <- @acc + v
     };
@@ -33370,12 +33562,11 @@ def walkLambdaOnlyForCtrl(): Void = {
     };
     ()
 }
-def walkLambdaOnlyWhile(): Void = {
-    let i = cell 0;
-    while (@i < 2) {
-        i <- @i + 1;
+def walkLambdaOnlyWhile(): Void = for (i = 1) {
+    if (i <= 2) {
         let plus = (v: Option Int) -> Some(v? + 10);
-        match plus(Some(@i)) { Some(k) -> printLn(intToStr(k)), None -> () }
+        match plus(Some(i)) { Some(k) -> printLn(intToStr(k)), None -> () };
+        continue(i + 1)
     }
 }
 def main(): Void = {
@@ -34799,19 +34990,25 @@ def main(): Void = {
     let lo = cell (bceIntMapSet(BceINil, 0, 0));
     let hi = cell (bceIntMapSet(BceINil, top, 64));
     let i = cell 0;
-    while (@i < 63) {
-        lo <- bceIntMapSet(@lo, 1 << @i, @i);
-        hi <- bceIntMapSet(@hi, 1 << (62 - @i), 62 - @i);
-        i <- @i + 1
+    for () {
+        if (@i < 63) {
+            lo <- bceIntMapSet(@lo, 1 << @i, @i);
+            hi <- bceIntMapSet(@hi, 1 << (62 - @i), 62 - @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     let saved = @lo;
     lo <- bceIntMapSet(@lo, top, 64);
     hi <- bceIntMapSet(@hi, 0, 0);
     hi <- bceIntMapSet(@hi, -1, 99);
-    while (@i > 0) {
-        i <- @i - 1;
-        let k = 1 << @i;
-        if (bceIntMapGet(@lo, k) != Some(@i) || bceIntMapGet(@hi, k) != Some(@i)) panic("insertion order")
+    for () {
+        if (@i > 0) {
+            i <- @i - 1;
+            let k = 1 << @i;
+            if (bceIntMapGet(@lo, k) != Some(@i) || bceIntMapGet(@hi, k) != Some(@i)) panic("insertion order");
+            continue()
+        }
     };
     if (bceIntMapGet(@hi, -1) != None || bceIntMapGet(@hi, 0) != Some(0)) panic("key bounds");
     match (bceIntMapGet(saved, top), bceIntMapGet(@lo, top), bceIntMapGet(@lo, 3), bceIntMapGet(@hi, 1 << 62)) {
@@ -34953,11 +35150,12 @@ def main(): Void = {
     };
     let nBytes = 524288;
     let sendBuf = ptrAllocBytes(nBytes);
-    let i = cell 0;
-    while (@i < nBytes) {
-        let k = @i;
-        ptrSetByte(sendBuf, k, expectedByte(k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < nBytes) {
+            let k = i;
+            ptrSetByte(sendBuf, k, expectedByte(k));
+            continue(k + 1)
+        }
     };
     let netRes = match tcpListen("127.0.0.1", 0) {
         Err(e) -> "LISTEN_ERR:" + e,
@@ -34977,16 +35175,16 @@ def main(): Void = {
                     let readOk = match tcpReadExactPtr(srv, recvBuf, nBytes) {
                         Err(e) -> "READ_ERR:" + e,
                         Ok(()) -> {
-                            let j = cell 0;
-                            let mismatch = cell (-1);
-                            while (@j < nBytes && @mismatch < 0) {
-                                let k = @j;
-                                if ((ptrByteAt(recvBuf, k) & 255) != expectedByte(k)) {
-                                    mismatch <- k
-                                };
-                                j <- k + 1
+                            let mismatch = for (j = 0, mismatch = (-1)) {
+                                if (j < nBytes && mismatch < 0) {
+                                    let k = j;
+                                    let mismatch = if ((ptrByteAt(recvBuf, k) & 255) != expectedByte(k)) {
+                                         k
+                                    } else mismatch;
+                                    continue(k + 1, mismatch)
+                                } else mismatch
                             };
-                            if (@mismatch < 0) "RECV_OK" else "MISMATCH:" + intToStr(@mismatch)
+                            if (mismatch < 0) "RECV_OK" else "MISMATCH:" + intToStr(mismatch)
                         },
                     };
                     tcpClose(srv);
@@ -36364,25 +36562,26 @@ use sys.ffi.foreignAlloc
 use slice_mod.{MutSlice, sliceSet, panelGet, sliceZero}
 
 pub def sumPanel(s: MutSlice, n: Int): Float = {
-    let acc = cell 0.0;
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        acc <- @acc + panelGet(s, k);
-        i <- k + 1
+    let acc = for (acc = 0.0, i = 0) {
+        if (i < n) {
+            let k = i;
+            let acc = acc + panelGet(s, k);
+            continue(acc, k + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def main(): Void = {
     let n = 64;
     let s = MutSlice { fp: foreignAlloc(n * 8), len: n };
     sliceZero(s);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        let _ = sliceSet(s, k, intToFloat(k));
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            let _ = sliceSet(s, k, intToFloat(k));
+            continue(k + 1)
+        }
     };
     printLn(intToStr(floatToInt(sumPanel(s, n))))
 }
@@ -36586,13 +36785,16 @@ def main(): Void = {
     let vals = [0, 255, 511, -1, 9007199254740991, 9007199254740993, -9007199254740993, 9223372036854775807, -9223372036854775807 - 1];
     let ok = cell true;
     let cur = cell vals;
-    while (match @cur { Nil -> false, Cons(_, _) -> true }) {
-        match @cur {
-            Cons(h, t) -> {
-                if (!checkFill(h)) ok <- false;
-                cur <- t
-            },
-            Nil -> (),
+    for () {
+        if (match @cur { Nil -> false, Cons(_, _) -> true }) {
+            match @cur {
+                Cons(h, t) -> {
+                    if (!checkFill(h)) ok <- false;
+                    cur <- t
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     printLn(if (@ok) "P1_2_OK" else "P1_2_FAIL")
@@ -36970,8 +37172,8 @@ t129_check_neg() {
 t129_check_neg "non_void" "expected \`Void\`" 'def main(): Void = { defer 42; () }'
 t129_check_neg "unused_result" "unused 'Result'" 'def mk(): Result Int String = Ok(1)
 def main(): Void = { defer mk(); () }'
-t129_check_neg "break_escape" "break.*cannot escape" 'def main(): Void = { while (true) { defer { break }; () } }'
-t129_check_neg "continue_escape" "continue.*cannot escape" 'def main(): Void = { while (true) { defer { continue }; () } }'
+t129_check_neg "break_escape" "break.*cannot escape" 'def main(): Void = { for _ in [0] { defer { break }; () } }'
+t129_check_neg "continue_escape" "continue.*cannot escape" 'def main(): Void = { for _ in [0] { defer { continue }; () } }'
 t129_check_neg "try_escape_res" "cannot escape" 'def f(): Result Int String = { defer { let _ = Ok(1)?; () }; Ok(1) }
 def main(): Void = { let _ = f(); () }'
 t129_check_neg "try_escape_void" "cannot escape" 'def main(): Void = { defer { let _ = Some(1)?; () }; () }'
@@ -37019,16 +37221,16 @@ use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}
 use std.str.intToStr
 data Box131 { Box131(Int, Box131), End131 }
 pub def suspAllocLoop(n: Int): Box131 = {
-    let i = cell 0;
-    let xs: Cell Box131 = cell End131;
-    while (@i < n) {
-        let cur = @i;
-        let b = Box131(cur, @xs);
-        fiberYield();
-        xs <- Box131(cur + 1, b);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Box131 = End131) {
+        if (i < n) {
+            let cur = i;
+            let b = Box131(cur, xs);
+            fiberYield();
+            let xs = Box131(cur + 1, b);
+            continue(cur + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 def main(): Void = {
     let ans = fiberScope(s -> {
@@ -37307,18 +37509,18 @@ fi
 cat > "$T131_DIR/user_named_fiber_guard.sdr" << 'EOF'
 use std.conc.{fiberSpawn, fiberAwait, fiberYield}
 data Box131h { Box131h(Int, Box131h), End131h }
-def sdr_fiber_is_in_fiber(): Bool = { let flag = cell true; while (!@flag) { flag <- true }; @flag }
+def sdr_fiber_is_in_fiber(): Bool = { let flag = for (flag = true) { if (!flag) continue(true) else flag }; flag }
 pub def suspWork131h(n: Int): Box131h = {
-    let i = cell 0;
-    let xs: Cell Box131h = cell End131h;
-    while (@i < n) {
-        let cur = @i;
-        let b = Box131h(cur, @xs);
-        fiberYield();
-        xs <- Box131h(cur + 1, b);
-        i <- cur + 1
+    let xs = for (i = 0, xs: Box131h = End131h) {
+        if (i < n) {
+            let cur = i;
+            let b = Box131h(cur, xs);
+            fiberYield();
+            let xs = Box131h(cur + 1, b);
+            continue(cur + 1, xs)
+        } else xs
     };
-    @xs
+    xs
 }
 def main(): Int = if (sdr_fiber_is_in_fiber()) fiberAwait(fiberSpawn(() -> match suspWork131h(3) { Box131h(v, _) -> v, End131h -> 0 })) else 0
 EOF
@@ -37938,12 +38140,13 @@ def main(): Void = {
     // iter 0 freezes `b` inside C callback (detects missing enter);
     // iters 1..1048575 verify borrow exit returns count to 0 (missing exit hits limit panic).
     let before = cell 0;
-    let i = cell 0;
-    while (@i < 1048576) {
-        let cur = @i;
-        let r = cBytesFfiFreeze(b, cbPtr);
-        if (cur == 0) before <- r else ();
-        i <- cur + 1
+    for (i = 0) {
+        if (i < 1048576) {
+            let cur = i;
+            let r = cBytesFfiFreeze(b, cbPtr);
+            if (cur == 0) before <- r else ();
+            continue(cur + 1)
+        }
     };
     let after = immBytesGet(@gSnap, 0);
     // Nested `bytesWithPtr` + C ABI borrow with callback freeze

@@ -102,30 +102,34 @@ def pureIf(b: Bool, a: Int, c: Int): Int = if (b) a else c
 def localPtrCellStress(n: Int): Int = {
     let cur = cell Nil;
     let best: Cell (Option String) = cell None;
-    let i = cell 0;
     let early = cell 0;
-    while (@i < n) {
-        let k = @i;
-        cur <- Cons(k, @cur);
-        if (k == 42) {
-            best <- Some("hit-" + intToStr(k));
-            early <- 1
-        };
-        if (k % 17 == 0) {
-            // Allocate short-lived nursery objects to force GC cycles while stack slot holds `cur` & `best`
-            let _ = Cons(k * 2, Nil);
-            ()
-        };
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            cur <- Cons(k, @cur);
+            if (k == 42) {
+                best <- Some("hit-" + intToStr(k));
+                early <- 1
+            };
+            if (k % 17 == 0) {
+                // Allocate short-lived nursery objects to force GC cycles while stack slot holds `cur` & `best`
+                let _ = Cons(k * 2, Nil);
+                ()
+            };
+            continue(k + 1)
+        }
     };
     let lenSum = cell 0;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(h, t) -> {
-                lenSum <- @lenSum + h;
-                cur <- t
-            },
-            Nil -> (),
+    for () {
+        if (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
+                Cons(h, t) -> {
+                    lenSum <- @lenSum + h;
+                    cur <- t
+                },
+                Nil -> (),
+            };
+            continue()
         }
     };
     let bonus = match @best {
@@ -181,13 +185,13 @@ def shortElided(x: Int): Int = {
 }
 
 def prunedWhileLoop(a: Int): Int = {
-    let s = cell a;
-    let i = cell 0;
-    while (@i < 3) {
-        s <- @s + leafWork(@i);
-        i <- @i + 1
+    let s = for (s = a, i = 0) {
+        if (i < 3) {
+            let s = s + leafWork(i);
+            continue(s, i + 1)
+        } else s
     };
-    @s
+    s
 }
 
 def callerWithPrunedPostCall(n: Int, mode: Int, f: Int -> Int): Int =
@@ -214,10 +218,12 @@ def sccLoopCaller(n: Int, f: Int -> Int): Int =
     if (n <= 0) f(1)
     else {
         gLoopCnt <- 2;
-        while (@gLoopCnt > 0) {
-            gLoopCnt <- @gLoopCnt - 1;
-            let _ = sccLoopCallee(0);
-            ()
+        for () {
+            if (@gLoopCnt > 0) {
+                gLoopCnt <- @gLoopCnt - 1;
+                let _ = sccLoopCallee(0);
+                continue()
+            }
         };
         0
     }
@@ -234,13 +240,10 @@ def boundedLoopCond(n: Int, st: Bool): Int =
     else if (st) {
         boundedLoopCond(0, true)
     } else {
-        let i = cell 0;
-        let acc = cell 0;
-        while (@i < 1 && boundedLoopCond(n - 1, false) >= 0) {
-            acc <- @acc + shortElided(n);
-            i <- @i + 1
-        };
-        @acc
+        for (i = 0, acc = 0) {
+            if (i < 1 && boundedLoopCond(n - 1, false) >= 0) continue(i + 1, acc + shortElided(n))
+            else acc
+        }
     }
 
 def main(): Void = {
@@ -562,14 +565,14 @@ def fsLeaf(x: Int): Int = (x * 3) + 5
 def fsCbMul(a: Int32): Int32 = a * 4i32 + 1i32
 def fsClosure(f: Int -> Int, v: Int): Int = f(v)
 pub extern "p76_fs_entry" def fsEntry(x: Int): Int = {
-    let c: Cell Int = cell 10;
-    let i = cell 0;
-    while (@i < 3) {
-        c <- @c + fsLeaf(@i);
-        i <- @i + 1
+    let c = for (c: Int = 10, i = 0) {
+        if (i < 3) {
+            let c = c + fsLeaf(i);
+            continue(c, i + 1)
+        } else c
     };
     let cbRes = i32ToInt(fsInvokeCb(__rtFnPtr(fsCbMul), 5i32));
-    @c + fsClosure(fsLeaf, x) + cbRes
+    c + fsClosure(fsLeaf, x) + cbRes
 }
 EOF
 "$SIDRA_BIN" --freestanding -e "$TMP_DIR/p76_fs.sdr" -o "$TMP_DIR/p76_fs.ll"

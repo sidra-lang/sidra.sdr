@@ -31,7 +31,7 @@ use ast.{
     FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
     FmtSpec, InterpPart, IpLit, IpExpr,
     ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
+    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
     Plate, eachChild, anyChild, mapChildren
@@ -75,16 +75,15 @@ def kFresh(ctx: KCtx): String = ".tmp" + intToStr(kUnique(ctx))
 
 def makeClsName(ctx: KCtx, bound: String): String = {
     let base = @ctx.kCurrentFn;
-    let cand = cell (base + ".inner.closure." + bound + intToStr(kUnique(ctx)));
-    while (
-        mapContains(ctx.kTopDirect, @cand)
-        || mapContains(ctx.kGlobalValSet, @cand)
-        || mapContains(ctx.kGlobalFns, @cand)
-        || mapContains(ctx.kLiftedFnSet, @cand)
-    ) {
-        cand <- base + ".inner.closure." + bound + intToStr(kUnique(ctx))
+    let cand = for (cand = (base + ".inner.closure." + bound + intToStr(kUnique(ctx)))) {
+        if (
+        mapContains(ctx.kTopDirect, cand)
+        || mapContains(ctx.kGlobalValSet, cand)
+        || mapContains(ctx.kGlobalFns, cand)
+        || mapContains(ctx.kLiftedFnSet, cand)
+    ) continue(base + ".inner.closure." + bound + intToStr(kUnique(ctx))) else cand
     };
-    let cname = @cand;
+    let cname = cand;
     let prev = match mapGet(ctx.kLiftedClosures, base) {
         Some(xs) -> xs,
         None -> Nil,
@@ -533,6 +532,11 @@ def collectAstFreeLocals(
             forEach(a.guard, g -> collectAstFreeLocals(localEnv, polyLifted, localRenames, g, armBound, seen, outKeys));
             collectAstFreeLocals(localEnv, polyLifted, localRenames, a.body, armBound, seen, outKeys)
         })
+    },
+    ExStateFor(ps, xs, b) -> {
+        forEach(xs, x -> collectAstFreeLocals(localEnv, polyLifted, localRenames, x, boundNames, seen, outKeys));
+        let inner = foldl(ps, boundNames, (acc, p: VarDecl) -> Cons(p.vname, acc));
+        collectAstFreeLocals(localEnv, polyLifted, localRenames, b, inner, seen, outKeys)
     },
     ExFor(pat, iter, body, stopOpt) -> {
         collectAstFreeLocals(localEnv, polyLifted, localRenames, iter, boundNames, seen, outKeys);
@@ -1496,6 +1500,58 @@ def resolveCtrlAndFloat(
     floatJumps(ctx, renamed, @usedNamesCell, outScm, isIdK, isJumpK, k)
 }
 
+// Entry arguments live outside the loop scope. A transition is a parallel
+// transfer to the same join, never a function call or a tuple allocation.
+def lowerStateFor(ctx: KCtx, sp: Span, scm: Scheme, ps: List VarDecl, xs: List Form, body: Form): TaggedTerm = {
+    let name = freshJp(ctx, "state");
+    let args = transformFormList(ctx, xs);
+    let params = listMap(ps, (p: VarDecl) -> vds(p.vname, stripSchemeModes(p.vscm)));
+    let binds = listMap(params, (p: VarDecl) -> (p.vname, p.vscm));
+    let tys = listMap(params, (p: VarDecl) -> schemeBody(p.vscm));
+    let (hasSpec, invs, decs, inner) = splitLoopContract(body);
+    withExtendedLocals(ctx, binds, () -> {
+        let raw = withStackBytesRegion(ctx, inner.pos, () -> transformForm(ctx, inner));
+        let resolve = (target: String) -> resolveCtrlAndFloat(ctx, raw,
+            [CtrlTarget { ctPlaceholder: "$ctrl$next", ctTarget: target, ctParamTys: tys }], scm, true, false, x -> x);
+        let entry = tmJump(sp, scm, name, args);
+        let build = (b: TaggedTerm, spec: Option JoinContract) -> tmJoin(sp, scm, name, params, b, true, spec, entry);
+        match ctx.kContractMode {
+            ContractKeep if (hasSpec) -> {
+                let is = listMap(invs, pair -> { let (p, e) = pair; (p, transformForm(ctx, e)) });
+                let d = match decs {
+                    Cons((p, e), _) -> Some((p, transformForm(ctx, e))),
+                    Nil -> None,
+                };
+                build(resolve(name), Some(JoinContract { jcInvariants: is, jcDecreases: d }))
+            },
+            ContractCheck if (hasSpec) -> {
+                let checks = listMap(invs, pair -> { let (p, e) = pair; mkContractCheckTerm(p, "invariant", transformForm(ctx, e)) });
+                let checked = match decs {
+                    Nil -> resolve(name),
+                    Cons((p, e), _) -> {
+                        // The forward join binds the next state only after all
+                        // arguments have run. The sample stays in the outer scope.
+                        let back = freshJp(ctx, "measure");
+                        let old = kFresh(ctx);
+                        let intTy = TyCon("Int");
+                        let sample = tmVar(p, intTy, old);
+                        let measure = transformForm(ctx, e);
+                        let next = listMap(params, (v: VarDecl) -> tmVarS(p, v.vscm, v.vname));
+                        let backBody = tmBlock(p, scm, [
+                            mkContractCheckTerm(p, "decreases", tmBoolBin(p, OpGe, sample, tmIntLit(p, 0))),
+                            mkContractCheckTerm(p, "decreases", tmBoolBin(p, OpLt, measure, sample)),
+                            tmJump(p, scm, name, next)
+                        ]);
+                        tmLet(p, old, intTy, measure, tmJoin(p, scm, back, params, backBody, false, None, resolve(back)))
+                    },
+                };
+                build(tmBlock(sp, scm, listAppend(checks, [checked])), None)
+            },
+            _ -> build(resolve(name), None),
+        }
+    })
+}
+
 def lowerWhileJoin(
     ctx: KCtx,
     loopSpan: Span,
@@ -1726,6 +1782,7 @@ def collectFormBoundNames(f: Form, acc: Cell (List String)): Void = {
         ExLet(vd, _, _) -> acc <- addUniqueStr(@acc, vd.vname),
         ExLetElse(pat, _, _, _) -> forEach(patBoundNames(pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)),
         ExAbs(ps, _, _, _) -> forEach(ps, (p: VarDecl) -> acc <- addUniqueStr(@acc, p.vname)),
+        ExStateFor(ps, _, _) -> forEach(ps, (p: VarDecl) -> acc <- addUniqueStr(@acc, p.vname)),
         ExFor(pat, _, _, _) -> forEach(patBoundNames(pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)),
         ExMatch(_, arms) -> forEach(arms, (a: MatchArm) -> forEach(patBoundNames(a.pat, Nil), bn -> acc <- addUniqueStr(@acc, bn))),
         ExHandle(_, valArms, effArms) -> {
@@ -1914,6 +1971,12 @@ def rewriteMixedAbortsToExits(
         ExHandle(_, _, _) -> {
             okOut <- false;
             f
+        },
+        ExStateFor(ps, xs, body) -> {
+            let inner = foldl(ps, boundInner, (acc, p: VarDecl) -> Cons(p.vname, acc));
+            let inits = listMap(xs, x -> rewriteMixedAbortsToExits(ctx, x, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut));
+            let b = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, inner, exitsRev, okOut);
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExStateFor(ps, inits, b) }
         },
         ExFor(pat, iter, body, stopOpt) -> {
             let niter = rewriteMixedAbortsToExits(ctx, iter, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
@@ -2313,6 +2376,7 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             withStackBytesRegion(ctx, t.pos, () -> transformForm(ctx, t)),
             withStackBytesRegion(ctx, e.pos, () -> transformForm(ctx, e))
         ),
+        ExStateFor(ps, xs, b) -> lowerStateFor(ctx, form.pos, tform, ps, xs, b),
         ExWhile(c, b) -> {
             let tc = withStackBytesRegion(ctx, c.pos, () -> transformForm(ctx, c));
             let (hasSpec, invs, decs, innerBodyForm) = splitLoopContract(b);
@@ -2683,6 +2747,8 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             }
         },
 
+        ExApply(callee, args) if (match callee.node { ExContinue -> true, _ -> false }) ->
+            tmJump(form.pos, tform, "$ctrl$next", transformFormList(ctx, args)),
         ExApply(callee, args0) -> {
             let calleeParamTys = match schemeBody(callee.ty) {
                 TyArr(_, _, ps, _) -> ps,

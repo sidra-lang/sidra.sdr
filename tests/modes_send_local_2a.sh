@@ -89,12 +89,15 @@ def main(): Void = {
     // 3. local stackBytes (dynamic size in a loop via stacksave/stackrestore)
     let sbDynAcc = local cell 0;
     let i = local cell 1;
-    while (@i <= 200) {
-        let sz = 16 + (@i % 32);
-        let tmp = local stackBytes(sz);
-        setByte(tmp, 0, @i % 100);
-        sbDynAcc <- @sbDynAcc + byteAt(tmp, 0);
-        i <- @i + 1
+    for () {
+        if (@i <= 200) {
+            let sz = 16 + (@i % 32);
+            let tmp = local stackBytes(sz);
+            setByte(tmp, 0, @i % 100);
+            sbDynAcc <- @sbDynAcc + byteAt(tmp, 0);
+            i <- @i + 1;
+            continue()
+        }
     };
     let sbDynRes = @sbDynAcc;
 
@@ -235,9 +238,12 @@ def main(): Void = {
     let before = heapLiveBytes();
     let acc = local cell 0;
     let i = local cell 0;
-    while (@i < 5000) {
-        acc <- @acc + workIter(@i, 16 + (@i % 32));
-        i <- @i + 1
+    for () {
+        if (@i < 5000) {
+            acc <- @acc + workIter(@i, 16 + (@i % 32));
+            i <- @i + 1;
+            continue()
+        }
     };
     let after = heapLiveBytes();
     let delta = after - before;
@@ -433,10 +439,11 @@ data Buf { Buf { p: Ptr, len: Int } }
 
 def clobberStack(k: Int): Int = {
     let tmp = local stackBytes(k);
-    let i = cell 0;
-    while (@i < k) {
-        setByte(tmp, @i, 199);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < k) {
+            setByte(tmp, i, 199);
+            continue(i + 1)
+        }
     };
     byteAt(tmp, 0)
 }

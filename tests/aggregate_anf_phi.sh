@@ -190,11 +190,11 @@ def log: Cell Int = cell 0
 def step(k: Int): Int = { log <- @log * 10 + k; k }
 def dupWrap(p: Prod Int Int, p: Prod Int Int): Int = {
     // Include a tiny loop so general inliner skips it and only single-use contraction sees it.
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < 3) { acc <- @acc + 1; i <- @i + 1 };
+    let acc = for (acc = 0, i = 0) {
+        if (i < 3) { let acc = acc + 1; continue(acc, i + 1) } else acc
+    };
     let _ = step(4);
-    match p { Prod(a, b) -> a * 100 + b * 10 + @acc }
+    match p { Prod(a, b) -> a * 100 + b * 10 + acc }
 }
 def main(): Void = {
     let r = dupWrap(Prod(step(1), step(2)), Prod(step(3), step(5)));
@@ -392,12 +392,13 @@ def testZeroInlineRollback(): String = {
     let keys = mapKeys(fns);
     let keyCnt = vecLen(keys);
     let recBCalls = cell 0;
-    let i = cell 0;
-    while (@i < keyCnt) {
-        forEach(vecGet(keys, @i), k -> forEach(mapGet(fns, k), (fd: FunDef) ->
-            countDirCalls(fd.fnBody, "recB", recBCalls)
-        ));
-        i <- @i + 1
+    for (i = 0) {
+        if (i < keyCnt) {
+            forEach(vecGet(keys, i), k -> forEach(mapGet(fns, k), (fd: FunDef) ->
+                countDirCalls(fd.fnBody, "recB", recBCalls)
+            ));
+            continue(i + 1)
+        }
     };
     assert(listLen(outNames) == listLen(inNames));
     assert(noIclsOut);
@@ -520,14 +521,12 @@ data Wrap { Wrap(Int) }
 def recA(n: Int): Int = if (n <= 0) 1 else recB(n - 1) + 2
 def recB(n: Int): Int = if (n <= 0) 3 else recA(n - 1) + 4
 def dupWrap(p: Prod Int Int, p: Prod Int Int): Int = {
-    let i = cell 0;
-    while (@i < 2) { i <- @i + 1 };
-    match p { Prod(a, b) -> a + b + @i }
+    let i = for (i = 0) { if (i < 2) continue(i + 1) else i };
+    match p { Prod(a, b) -> a + b + i }
 }
 def applyK(f: Int -> Int, v: Int): Int = {
-    let i = cell 0;
-    while (@i < 2) { i <- @i + 1 };
-    f(v) + @i
+    let i = for (i = 0) { if (i < 2) continue(i + 1) else i };
+    f(v) + i
 }
 def caller(w: Wrap, p: Prod Int Int): Int = {
     let d = dupWrap(p, p);

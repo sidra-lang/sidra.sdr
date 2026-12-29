@@ -67,10 +67,11 @@ def main(): Void = {
     // Double stop must be idempotent
     actorStop(a);
     // Post-stop fire-and-forget send must return cleanly without deadlock
-    let i = cell 0;
-    while (@i < 64) {
-        actorSend(a, s -> { let _ = s; () });
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 64) {
+            actorSend(a, s -> { let _ = s; () });
+            continue(i + 1)
+        }
     };
 
     // B. Huge sleepMsCancel must saturate deadline to INT64_MAX (NOT wrap negative & wake immediately)

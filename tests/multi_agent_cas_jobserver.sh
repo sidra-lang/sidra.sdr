@@ -44,13 +44,9 @@ def make_multi_mod_project(root: Path):
     for i in range(1, 5):
         (root / "src" / f"m{i}.sdr").write_text(
             f"pub def compute{i}(x: Int): Int = {{\n"
-            f"    let acc = cell x;\n"
-            f"    let k = cell 0;\n"
-            f"    while (@k < 10) {{\n"
-            f"        acc <- @acc + @k * {i + 1};\n"
-            f"        k <- @k + 1\n"
-            f"    }};\n"
-            f"    @acc\n"
+            f"    for (k = 0, acc = x) {{\n"
+            f"        if (k < 10) continue(k + 1, acc + k * {i + 1}) else acc\n"
+            f"    }}\n"
             f"}}\n",
             encoding="utf-8",
         )

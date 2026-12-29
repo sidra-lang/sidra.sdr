@@ -225,18 +225,20 @@ def gResizeTarget: Cell Bytes = cell bytesZeroed(32)
 
 def resizeTargetCb(): Void = {
     let b = @gResizeTarget;
-    let i = cell 0;
-    while (@i < 512) {
-        bytesPushByte(b, (@i + 7) & 255);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 512) {
+            bytesPushByte(b, (i + 7) & 255);
+            continue(i + 1)
+        }
     }
 }
 
 def forceMajorGcCb(): Void = {
-    let i = cell 0;
-    while (@i < 200) {
-        let _ = bytesZeroed(128);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 200) {
+            let _ = bytesZeroed(128);
+            continue(i + 1)
+        }
     };
     gcCollectMajor()
 }
@@ -284,10 +286,11 @@ def testStackOptPtrAndStructs(): Void = {
 
 def testLoopAndOrder(): Void = {
     let acc = cell 0i32;
-    let i = cell 0;
-    while (@i < 10) {
-        cIncCell(acc, 3i32);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 10) {
+            cIncCell(acc, 3i32);
+            continue(i + 1)
+        }
     };
     if (@acc != 30i32) panic("bad loop cell inc");
 
@@ -357,17 +360,23 @@ def testBytesPinAndGcStress(): Void = {
     let b1 = bytesZeroed(64);
     cFillBlocking(b1, 64i32, intToChar(11));
     let i = cell 0;
-    while (@i < 64) {
-        if (bytesGet(b1, @i) != ((11 + @i) & 255)) panic("bad blocking bytes fill");
-        i <- @i + 1
+    for () {
+        if (@i < 64) {
+            if (bytesGet(b1, @i) != ((11 + @i) & 255)) panic("bad blocking bytes fill");
+            i <- @i + 1;
+            continue()
+        }
     };
 
     let b2 = bytesZeroed(64);
     cFillNoAlloc(b2, 64i32, intToChar(7));
     i <- 0;
-    while (@i < 64) {
-        if (bytesGet(b2, @i) != ((7 + @i * 3) & 255)) panic("bad noalloc bytes fill");
-        i <- @i + 1
+    for () {
+        if (@i < 64) {
+            if (bytesGet(b2, @i) != ((7 + @i * 3) & 255)) panic("bad noalloc bytes fill");
+            i <- @i + 1;
+            continue()
+        }
     };
 
     // Transparent newtype over Bytes
@@ -377,17 +386,19 @@ def testBytesPinAndGcStress(): Void = {
 
     // Re-entrant GC evacuation stress during blocking extern holding nursery Bytes
     let cb = sys.ffi.fnPtrTyped(forceMajorGcCb);
-    let r = cell 0;
-    while (@r < 12) {
-        let bs = bytesZeroed(96);
-        cBytesGcCb(bs, 96i32, cb);
-        let j = cell 0;
-        while (@j < 96) {
-            let expected = (0xA5 ^ (@j & 255)) ^ 0x5A;
-            if (bytesGet(bs, @j) != expected) panic("corrupted bytes after GC callback");
-            j <- @j + 1
-        };
-        r <- @r + 1
+    for (r = 0) {
+        if (r < 12) {
+            let bs = bytesZeroed(96);
+            cBytesGcCb(bs, 96i32, cb);
+            for (j = 0) {
+                if (j < 96) {
+                    let expected = (0xA5 ^ (j & 255)) ^ 0x5A;
+                    if (bytesGet(bs, j) != expected) panic("corrupted bytes after GC callback");
+                    continue(j + 1)
+                }
+            };
+            continue(r + 1)
+        }
     };
 
     // Resize Bytes between calls (must reload rawBuf, never stale pointer)
@@ -395,10 +406,11 @@ def testBytesPinAndGcStress(): Void = {
     bytesPushByte(grow, 1);
     cFillBlocking(grow, 1i32, intToChar(90));
     if (bytesGet(grow, 0) != 90) panic("bad grow fill 1");
-    let k = cell 0;
-    while (@k < 128) {
-        bytesPushByte(grow, 0);
-        k <- @k + 1
+    for (k = 0) {
+        if (k < 128) {
+            bytesPushByte(grow, 0);
+            continue(k + 1)
+        }
     };
     cFillBlocking(grow, 64i32, intToChar(20));
     if (bytesGet(grow, 63) != 83) panic("bad grow fill 2");
@@ -415,30 +427,33 @@ def testBytesPinAndGcStress(): Void = {
 
     // Concurrent thread triggering major GCs while main runs blocking Bytes calls
     let t = spawn(() -> {
-        let g = cell 0;
-        while (@g < 15) {
-            let _ = bytesZeroed(256);
-            gcCollectMajor();
-            g <- @g + 1
+        for (g = 0) {
+            if (g < 15) {
+                let _ = bytesZeroed(256);
+                gcCollectMajor();
+                continue(g + 1)
+            }
         };
         1
     });
-    let m = cell 0;
-    while (@m < 30) {
-        let tmp = bytesZeroed(128);
-        cBytesGcCb(tmp, 128i32, cb);
-        if (bytesGet(tmp, 127) != ((0xA5 ^ 127) ^ 0x5A)) panic("corrupted bytes under concurrent GC");
-        m <- @m + 1
+    for (m = 0) {
+        if (m < 30) {
+            let tmp = bytesZeroed(128);
+            cBytesGcCb(tmp, 128i32, cb);
+            if (bytesGet(tmp, 127) != ((0xA5 ^ 127) ^ 0x5A)) panic("corrupted bytes under concurrent GC");
+            continue(m + 1)
+        }
     };
     let _ = await(t);
     ()
 }
 
 def growAndReturnLen(b: Bytes): Int32 = {
-    let i = cell 0;
-    while (@i < 1600) {
-        bytesPushByte(b, 0);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 1600) {
+            bytesPushByte(b, 0);
+            continue(i + 1)
+        }
     };
     intToI32(bytesLen(b))
 }
@@ -449,10 +464,11 @@ def testBytesGrowArgEvalOrder(): Void = {
     let b = bytesNew();
     cFillBlocking(b, growAndReturnLen(b), intToChar(7));
     if (bytesLen(b) != 1600) panic("bad grown bytes len");
-    let i = cell 0;
-    while (@i < 1600) {
-        if (bytesGet(b, @i) != ((7 + @i) & 255)) panic("corrupted bytes after arg-eval resize");
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 1600) {
+            if (bytesGet(b, i) != ((7 + i) & 255)) panic("corrupted bytes after arg-eval resize");
+            continue(i + 1)
+        }
     }
 }
 

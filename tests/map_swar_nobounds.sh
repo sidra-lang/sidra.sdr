@@ -150,65 +150,92 @@ def testBoundaries(): Bool = {
 def testHeavyCollisions(): Bool = {
     let m: Map CollideKey Int = mapNew();
     let i = cell 0;
-    while (@i < 64) {
-        let k = @i;
-        mapInsert(m, CollideKey(k), k * 10 + 1);
-        i <- k + 1
+    for () {
+        if (@i < 64) {
+            let k = @i;
+            mapInsert(m, CollideKey(k), k * 10 + 1);
+            i <- k + 1;
+            continue()
+        }
     };
     let ok = cell (mapLen(m) == 64);
     // Verify all 64 keys present
     i <- 0;
-    while (@i < 64) {
-        let k = @i;
-        if ((mapGet(m, CollideKey(k)) ?? -1) != k * 10 + 1) ok <- false;
-        i <- k + 1
+    for () {
+        if (@i < 64) {
+            let k = @i;
+            if ((mapGet(m, CollideKey(k)) ?? -1) != k * 10 + 1) ok <- false;
+            i <- k + 1;
+            continue()
+        }
     };
     // Remove first 48 keys (creates dense DELETED tombstones in full groups)
     i <- 0;
-    while (@i < 48) {
-        let k = @i;
-        if (!mapRemove(m, CollideKey(k))) ok <- false;
-        i <- k + 1
+    for () {
+        if (@i < 48) {
+            let k = @i;
+            if (!mapRemove(m, CollideKey(k))) ok <- false;
+            i <- k + 1;
+            continue()
+        }
     };
     // Remaining keys 48..63 must still be found across tombstones!
     i <- 48;
-    while (@i < 64) {
-        let k = @i;
-        if ((mapGet(m, CollideKey(k)) ?? -1) != k * 10 + 1) ok <- false;
-        i <- k + 1
+    for () {
+        if (@i < 64) {
+            let k = @i;
+            if ((mapGet(m, CollideKey(k)) ?? -1) != k * 10 + 1) ok <- false;
+            i <- k + 1;
+            continue()
+        }
     };
     // Deleted keys 0..47 must all be absent
     i <- 0;
-    while (@i < 48) {
-        let k = @i;
-        if (mapContains(m, CollideKey(k))) ok <- false;
-        i <- k + 1
+    for () {
+        if (@i < 48) {
+            let k = @i;
+            if (mapContains(m, CollideKey(k))) ok <- false;
+            i <- k + 1;
+            continue()
+        }
     };
     // Overwrite remaining keys and re-insert 0..47 + new 64..95 (triggers tombstone reuse + compaction + growth)
     i <- 48;
-    while (@i < 64) {
-        let k = @i;
-        mapInsert(m, CollideKey(k), k * 100);
-        i <- k + 1
+    for () {
+        if (@i < 64) {
+            let k = @i;
+            mapInsert(m, CollideKey(k), k * 100);
+            i <- k + 1;
+            continue()
+        }
     };
     i <- 0;
-    while (@i < 48) {
-        let k = @i;
-        mapInsert(m, CollideKey(k), k * 100);
-        i <- k + 1
+    for () {
+        if (@i < 48) {
+            let k = @i;
+            mapInsert(m, CollideKey(k), k * 100);
+            i <- k + 1;
+            continue()
+        }
     };
     i <- 64;
-    while (@i < 96) {
-        let k = @i;
-        mapInsert(m, CollideKey(k), k * 100);
-        i <- k + 1
+    for () {
+        if (@i < 96) {
+            let k = @i;
+            mapInsert(m, CollideKey(k), k * 100);
+            i <- k + 1;
+            continue()
+        }
     };
     if (mapLen(m) != 96) ok <- false;
     i <- 0;
-    while (@i < 96) {
-        let k = @i;
-        if ((mapGet(m, CollideKey(k)) ?? -1) != k * 100) ok <- false;
-        i <- k + 1
+    for () {
+        if (@i < 96) {
+            let k = @i;
+            if ((mapGet(m, CollideKey(k)) ?? -1) != k * 100) ok <- false;
+            i <- k + 1;
+            continue()
+        }
     };
     @ok
 }
@@ -252,26 +279,33 @@ def testSwarBorrowAndLane7(): Bool = {
 // D. High-load churn (tombstone-free removal when group has EMPTY + tombstone compaction when full)
 def testHighLoadChurn(): Bool = {
     let m: Map String Int = mapWithCapacity(100);
-    let round = cell 0;
     let ok = cell true;
-    while (@round < 20) {
-        let r = @round;
-        let i = cell 0;
-        while (@i < 80) {
-            let k = "r" + intToStr(r) + "_k" + intToStr(@i);
-            mapInsert(m, k, r * 1000 + @i);
-            i <- @i + 1
-        };
-        if (mapLen(m) != 80) ok <- false;
-        i <- 0;
-        while (@i < 80) {
-            let k = "r" + intToStr(r) + "_k" + intToStr(@i);
-            if ((mapGet(m, k) ?? -1) != r * 1000 + @i) ok <- false;
-            if (!mapRemove(m, k)) ok <- false;
-            i <- @i + 1
-        };
-        if (!mapIsEmpty(m)) ok <- false;
-        round <- r + 1
+    for (round = 0) {
+        if (round < 20) {
+            let r = round;
+            let i = cell 0;
+            for () {
+                if (@i < 80) {
+                    let k = "r" + intToStr(r) + "_k" + intToStr(@i);
+                    mapInsert(m, k, r * 1000 + @i);
+                    i <- @i + 1;
+                    continue()
+                }
+            };
+            if (mapLen(m) != 80) ok <- false;
+            i <- 0;
+            for () {
+                if (@i < 80) {
+                    let k = "r" + intToStr(r) + "_k" + intToStr(@i);
+                    if ((mapGet(m, k) ?? -1) != r * 1000 + @i) ok <- false;
+                    if (!mapRemove(m, k)) ok <- false;
+                    i <- @i + 1;
+                    continue()
+                }
+            };
+            if (!mapIsEmpty(m)) ok <- false;
+            continue(r + 1)
+        }
     };
     @ok
 }
@@ -280,15 +314,21 @@ def testHighLoadChurn(): Bool = {
 def testTransformsAndInterner(): Bool = {
     let m: Map String Int = mapNew();
     let i = cell 0;
-    while (@i < 40) {
-        mapInsert(m, "s" + intToStr(@i), @i);
-        i <- @i + 1
+    for () {
+        if (@i < 40) {
+            mapInsert(m, "s" + intToStr(@i), @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     // Remove some keys so mapMapValues / mapFilter traverse sparse + tombstone groups
     i <- 0;
-    while (@i < 20) {
-        let _ = mapRemove(m, "s" + intToStr(@i * 2));
-        i <- @i + 1
+    for () {
+        if (@i < 20) {
+            let _ = mapRemove(m, "s" + intToStr(@i * 2));
+            i <- @i + 1;
+            continue()
+        }
     };
     let doubled = mapMapValues(m, v -> v * 2);
     let big = mapFilter(doubled, (_, v) -> v >= 50);
@@ -313,21 +353,27 @@ def checkAllKeysLookupAndOverwrite(m: Map TagEdgeKey Int, expectedOffset: Int): 
     let initLen = mapLen(m);
     let ok = cell (vecLen(ks) == initLen);
     let i = cell 0;
-    while (@i < vecLen(ks)) {
-        let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
-        let id = match k { TagEdgeKey(_, n) -> n };
-        if (!mapContains(m, k)) ok <- false;
-        if ((mapGet(m, k) ?? -1) != id + expectedOffset) ok <- false;
-        i <- @i + 1
+    for () {
+        if (@i < vecLen(ks)) {
+            let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
+            let id = match k { TagEdgeKey(_, n) -> n };
+            if (!mapContains(m, k)) ok <- false;
+            if ((mapGet(m, k) ?? -1) != id + expectedOffset) ok <- false;
+            i <- @i + 1;
+            continue()
+        }
     };
     // Re-inserting every key must overwrite in-place and never grow mapLen
     i <- 0;
-    while (@i < vecLen(ks)) {
-        let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
-        mapInsert(m, k, 999);
-        if (mapLen(m) != initLen) ok <- false;
-        if ((mapGet(m, k) ?? -1) != 999) ok <- false;
-        i <- @i + 1
+    for () {
+        if (@i < vecLen(ks)) {
+            let k = vecGetOr(ks, @i, TagEdgeKey(-1, -1));
+            mapInsert(m, k, 999);
+            if (mapLen(m) != initLen) ok <- false;
+            if ((mapGet(m, k) ?? -1) != 999) ok <- false;
+            i <- @i + 1;
+            continue()
+        }
     };
     @ok
 }
@@ -335,9 +381,12 @@ def checkAllKeysLookupAndOverwrite(m: Map TagEdgeKey Int, expectedOffset: Int): 
 def testCallbackMutationCase(fixedHash: Int): Bool = {
     let m: Map TagEdgeKey Int = mapWithCapacity(9); // 16 slots = 2 groups
     let i = cell 0;
-    while (@i < 9) {
-        mapInsert(m, TagEdgeKey(fixedHash, @i), @i);
-        i <- @i + 1
+    for () {
+        if (@i < 9) {
+            mapInsert(m, TagEdgeKey(fixedHash, @i), @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     // Delete same-group next key while processing key 0, and also clear/reinsert on later key
     let out1 = mapMapValues(m, v -> {
@@ -355,9 +404,12 @@ def testCallbackMutationCase(fixedHash: Int): Bool = {
     // Clear source map inside callback
     let m2: Map TagEdgeKey Int = mapWithCapacity(9);
     i <- 0;
-    while (@i < 9) {
-        mapInsert(m2, TagEdgeKey(fixedHash, @i), @i);
-        i <- @i + 1
+    for () {
+        if (@i < 9) {
+            mapInsert(m2, TagEdgeKey(fixedHash, @i), @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     let out2 = mapMapValues(m2, v -> {
         if (v == 0) mapClear(m2) else ();
@@ -369,9 +421,12 @@ def testCallbackMutationCase(fixedHash: Int): Bool = {
     // Re-entrant delete during mapFilter
     let m3: Map TagEdgeKey Int = mapWithCapacity(9);
     i <- 0;
-    while (@i < 9) {
-        mapInsert(m3, TagEdgeKey(fixedHash, @i), @i);
-        i <- @i + 1
+    for () {
+        if (@i < 9) {
+            mapInsert(m3, TagEdgeKey(fixedHash, @i), @i);
+            i <- @i + 1;
+            continue()
+        }
     };
     let out3 = mapFilter(m3, (_, v) -> {
         if (v == 0) { let _ = mapRemove(m3, TagEdgeKey(fixedHash, 1)); () };

@@ -50,14 +50,15 @@ def runBranch(flag: Bool, k: Int): Option Int = {
 
 def runLoop(n: Int): Int = {
     let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        match runBranch(k % 2 == 0, k) {
-            Some(v) -> acc <- @acc + v,
-            None -> (),
-        };
-        i <- k + 1
+    for (i = 0) {
+        if (i < n) {
+            let k = i;
+            match runBranch(k % 2 == 0, k) {
+                Some(v) -> acc <- @acc + v,
+                None -> (),
+            };
+            continue(k + 1)
+        }
     };
     @acc
 }
@@ -233,10 +234,11 @@ pub data Holder { hCell: Cell String, hTag: Int }
 // Pure helper mutating ONLY an exclusively direct-local Cell: must NOT poison rbtFnWritesRcCell.
 def countWithLocalCell(s: String, n: Int): Int = {
     let acc: Cell (List String) = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        acc <- Cons(s, @acc);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            acc <- Cons(s, @acc);
+            continue(i + 1)
+        }
     };
     let len = strLen(s);
     acc <- Nil;

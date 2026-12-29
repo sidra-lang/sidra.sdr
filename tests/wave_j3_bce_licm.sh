@@ -30,34 +30,35 @@ def sumVecFor(v: Vec Int): Int = {
 }
 
 def sumVecWhile(v: Vec Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < vecLen(v)) {
-        let idx = @i;
-        acc <- @acc + vecAt(v, idx);
-        i <- idx + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < vecLen(v)) {
+            let idx = i;
+            let acc = acc + vecAt(v, idx);
+            continue(acc, idx + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumVecWhileHoisted(v: Vec Int): Int = {
     let n = vecLen(v);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let idx = @i;
-        acc <- @acc + vecAt(v, idx);
-        i <- idx + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let idx = i;
+            let acc = acc + vecAt(v, idx);
+            continue(acc, idx + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def vecScaleInPlace(v: Vec Int): Void = {
-    let i = cell 0;
-    while (@i < vecLen(v)) {
-        let idx = @i;
-        vecSet(v, idx, vecAt(v, idx) * 2);
-        i <- idx + 1
+    for (i = 0) {
+        if (i < vecLen(v)) {
+            let idx = i;
+            vecSet(v, idx, vecAt(v, idx) * 2);
+            continue(idx + 1)
+        }
     }
 }
 
@@ -70,48 +71,49 @@ def sumBytesFor(b: Bytes): Int = {
 }
 
 def sumBytesWhile(b: Bytes): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < bytesLen(b)) {
-        let idx = @i;
-        acc <- @acc + bytesGet(b, idx);
-        i <- idx + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < bytesLen(b)) {
+            let idx = i;
+            let acc = acc + bytesGet(b, idx);
+            continue(acc, idx + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def bytesXorInPlace(b: Bytes): Void = {
-    let i = cell 0;
-    while (@i < bytesLen(b)) {
-        let idx = @i;
-        bytesSet(b, idx, bytesGet(b, idx) ^ 255);
-        i <- idx + 1
+    for (i = 0) {
+        if (i < bytesLen(b)) {
+            let idx = i;
+            bytesSet(b, idx, bytesGet(b, idx) ^ 255);
+            continue(idx + 1)
+        }
     }
 }
 
 def sumArrStride2(a: MutArray Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
     let n = arrayLen(a);
-    while (@i < n - 1) {
-        let idx = @i;
-        acc <- @acc + arrayGet(a, idx) + arrayGet(a, idx + 1);
-        i <- idx + 2
+    let acc = for (acc = 0, i = 0) {
+        if (i < n - 1) {
+            let idx = i;
+            let acc = acc + arrayGet(a, idx) + arrayGet(a, idx + 1);
+            continue(acc, idx + 2)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumArrColdPanic(a: MutArray Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
     let n = arrayLen(a);
-    while (@i < n) {
-        let v = arrayGet(a, @i);
-        if (v < 0) panic("neg");
-        acc <- @acc + v;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let v = arrayGet(a, i);
+            if (v < 0) panic("neg");
+            let acc = acc + v;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // Local non-escaping Cell forces `tryLowerTailRecFn` -> SSA `TmJoin(jsIsRec=true)` with `jsParams`
@@ -129,102 +131,109 @@ def sumArrSsaStride2Safe(a: MutArray Int, i: Int, acc: Int): Int = {
 
 def sumJoinCseAndLicm(a: MutArray Int, x: Int): Int = {
     let k = (x * 7) + 13;
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < arrayLen(a)) {
-        let p = (x * 7) + 13;
-        acc <- @acc + arrayGet(a, @i) + p + k;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < arrayLen(a)) {
+            let p = (x * 7) + 13;
+            let acc = acc + arrayGet(a, i) + p + k;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // Negative soundness cases: MUST retain bounds checks / safepoints!
 def vecMutatePopInLoop(v: Vec Int): Int = {
     let n = vecLen(v);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let _ = vecPop(v);
-        acc <- @acc + vecAt(v, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let _ = vecPop(v);
+            let acc = acc + vecAt(v, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def vecMutateAliasInLoop(v: Vec Int): Int = {
     let alias = v;
     let n = vecLen(v);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        let _ = vecPop(alias);
-        acc <- @acc + vecAt(v, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            let _ = vecPop(alias);
+            let acc = acc + vecAt(v, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def vecMutateClosureInLoop(v: Vec Int, cb: Int -> Void): Int = {
     let n = vecLen(v);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        cb(@i);
-        acc <- @acc + vecAt(v, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            cb(i);
+            let acc = acc + vecAt(v, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def bytesMutateClearInLoop(b: Bytes): Int = {
     let alias = b;
     let n = bytesLen(b);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        bytesClear(alias);
-        acc <- @acc + bytesGet(b, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            bytesClear(alias);
+            let acc = acc + bytesGet(b, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def infiniteColdPanic(x: Cell Int): Int = {
-    while (@x > 0) {
-        if (@x == 999) panic("bad")
+    for () {
+        if (@x > 0) {
+            if (@x == 999) panic("bad");
+            continue()
+        }
     };
     @x
 }
 
 def condStepColdPanic(n: Int, flag: Bool): Int = {
     let i = cell 0;
-    while (@i < n) {
-        if (flag) i <- @i + 1 else ();
-        if (@i == 999) panic("bad")
+    for () {
+        if (@i < n) {
+            if (flag) i <- @i + 1 else ();
+            if (@i == 999) panic("bad");
+            continue()
+        }
     };
     @i
 }
 
 def movingBoundColdPanic(n: Int): Int = {
-    let i = cell 0;
-    let lim = cell n;
-    while (@i < @lim) {
-        lim <- @lim + 1;
-        i <- @i + 1;
-        if (@i == 999) panic("bad")
+    let i = for (i = 0, lim = n) {
+        if (i < lim) {
+            let lim = lim + 1;
+            let i = i + 1;
+            if (i == 999) panic("bad");
+            continue(i, lim)
+        } else i
     };
-    @i
+    i
 }
 
 def allocCountingLoop(n: Int): List Int = {
-    let acc = cell Nil;
-    let i = cell 0;
-    while (@i < n) {
-        acc <- Cons(@i, @acc);
-        i <- @i + 1
+    let acc = for (acc = Nil, i = 0) {
+        if (i < n) {
+            let acc = Cons(i, acc);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 // P1 regression: fused `bytesPushStr` override + TmLet-floated form MUST invalidate Bytes len facts
@@ -258,46 +267,46 @@ def bytesPushStrGetFloated(b: Bytes, s: String): Int = {
 
 // Integer overflow / Int32 / negative-init / SSA negative BCE cases: MUST retain bounds checks!
 def sumArrStride2Unbounded(a: MutArray Int, lim: Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < lim) {
-        let idx = @i;
-        acc <- @acc + arrayGet(a, idx);
-        i <- idx + 2
+    let acc = for (acc = 0, i = 0) {
+        if (i < lim) {
+            let idx = i;
+            let acc = acc + arrayGet(a, idx);
+            continue(acc, idx + 2)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumArrNegInit(a: MutArray Int): Int = {
-    let acc = cell 0;
-    let i = cell -1;
-    while (@i < arrayLen(a)) {
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = -1) {
+        if (i < arrayLen(a)) {
+            let acc = acc + arrayGet(a, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumArrI32OverflowRisk(a: MutArray Int, lim: Int32): Int = {
-    let acc = cell 0;
-    let i: Cell Int32 = cell 0i32;
-    while (@i < lim) {
-        let idx = @i;
-        acc <- @acc + arrayGet(a, i32ToInt(idx));
-        i <- idx + 2i32
+    let acc = for (acc = 0, i: Int32 = 0i32) {
+        if (i < lim) {
+            let idx = i;
+            let acc = acc + arrayGet(a, i32ToInt(idx));
+            continue(acc, idx + 2i32)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumArrI32LeMaxRisk(a: MutArray Int, lim: Int32): Int = {
-    let acc = cell 0;
-    let i: Cell Int32 = cell 0i32;
-    while (@i <= lim) {
-        let idx = @i;
-        acc <- @acc + arrayGet(a, i32ToInt(idx));
-        i <- idx + 1i32
+    let acc = for (acc = 0, i: Int32 = 0i32) {
+        if (i <= lim) {
+            let idx = i;
+            let acc = acc + arrayGet(a, i32ToInt(idx));
+            continue(acc, idx + 1i32)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def sumArrSsaStride2Unsafe(a: MutArray Int, lim: Int, i: Int, acc: Int): Int = {
@@ -524,11 +533,12 @@ def main(): Void = {
     vecPush(v, 1);
     vecPush(v, 2);
     let n = vecLen(v);
-    let i = cell 0;
-    while (@i < n) {
-        let _ = vecPop(v);
-        let _ = vecAt(v, @i);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let _ = vecPop(v);
+            let _ = vecAt(v, i);
+            continue(i + 1)
+        }
     }
 }
 EOF
@@ -542,11 +552,12 @@ def main(): Void = {
     vecPush(v, 2);
     let alias = v;
     let n = vecLen(v);
-    let i = cell 0;
-    while (@i < n) {
-        let _ = vecPop(alias);
-        let _ = vecAt(v, @i);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            let _ = vecPop(alias);
+            let _ = vecAt(v, i);
+            continue(i + 1)
+        }
     }
 }
 EOF
@@ -556,14 +567,14 @@ cat > "$TMP_DIR/trap_vec_closure.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecAt}
 def runLoop(v: Vec Int, cb: Int -> Void): Int = {
     let n = vecLen(v);
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < n) {
-        cb(@i);
-        acc <- @acc + vecAt(v, @i);
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < n) {
+            cb(i);
+            let acc = acc + vecAt(v, i);
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 def main(): Void = {
     let v = vecNew();
@@ -583,11 +594,12 @@ def main(): Void = {
     bytesPushByte(b, 8);
     let alias = b;
     let n = bytesLen(b);
-    let i = cell 0;
-    while (@i < n) {
-        bytesClear(alias);
-        let _ = bytesGet(b, @i);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < n) {
+            bytesClear(alias);
+            let _ = bytesGet(b, i);
+            continue(i + 1)
+        }
     }
 }
 EOF
@@ -597,14 +609,14 @@ cat > "$TMP_DIR/trap_cold_panic.sdr" << 'EOF'
 def main(): Void = {
     let a = arrayNew(4, 1);
     arraySet(a, 2, -5);
-    let acc = cell 0;
-    let i = cell 0;
     let n = arrayLen(a);
-    while (@i < n) {
-        let v = arrayGet(a, @i);
-        if (v < 0) panic("neg_elem_trap");
-        acc <- @acc + v;
-        i <- @i + 1
+    for (acc = 0, i = 0) {
+        if (i < n) {
+            let v = arrayGet(a, i);
+            if (v < 0) panic("neg_elem_trap");
+            let acc = acc + v;
+            continue(acc, i + 1)
+        }
     }
 }
 EOF
@@ -613,11 +625,11 @@ run_trap_case "cold_panic" "neg_elem_trap"
 cat > "$TMP_DIR/trap_neg_init.sdr" << 'EOF'
 def main(): Void = {
     let a = arrayNew(4, 1);
-    let i = cell -1;
-    let acc = cell 0;
-    while (@i < arrayLen(a)) {
-        acc <- @acc + arrayGet(a, @i);
-        i <- @i + 1
+    for (i = -1, acc = 0) {
+        if (i < arrayLen(a)) {
+            let acc = acc + arrayGet(a, i);
+            continue(i + 1, acc)
+        }
     }
 }
 EOF

@@ -197,20 +197,22 @@ def mutateOldAndShadow(box: Cell Tree, round: Int): Int = {
 def ffiAndArenaRound(seed: Int): Int = {
     let fp = foreignAlloc(64);
     withForeign(fp, (p) -> {
-        let i = cell 0;
-        while (@i < 16) {
-            let k = @i;
-            writeI32Le(p, k * 4, (seed + k) & 127);
-            i <- k + 1
+        for (i = 0) {
+            if (i < 16) {
+                let k = i;
+                writeI32Le(p, k * 4, (seed + k) & 127);
+                continue(k + 1)
+            }
         }
     });
     let s1 = c_sum_i32(fp, 16);
     let s2 = withStack(128, (buf) -> {
-        let j = cell 0;
-        while (@j < 16) {
-            let k = @j;
-            writeI32Le(buf, k * 4, 2);
-            j <- k + 1
+        for (j = 0) {
+            if (j < 16) {
+                let k = j;
+                writeI32Le(buf, k * 4, 2);
+                continue(k + 1)
+            }
         };
         c_sum_i32(buf, 16)
     });
@@ -222,25 +224,25 @@ def main(): Void = {
     let stackTreeCell = cell Leaf("stack-root");
     let largeArr = arrayNew(1500, Some("init"));
     let simdAdtArr: MutArray (Option (Int, U8x32, String)) = arrayNew(256, None);
-    let simdCell: Cell (U8x16, String) = cell (iota(), "init-simd");
+    let simdCellInitial: (U8x16, String) = (iota(), "init-simd");
     rcTrim();
 
-    let acc = cell 0;
-    let r = cell 0;
-    while (@r < 120) {
-        let k = @r;
-        let v1 = mutateOldAndShadow(oldCell, k) + mutateOldAndShadow(stackTreeCell, k + 3);
-        arraySet(largeArr, (k * 13) % 1500, Some("item-" + intToStr(k)));
-        let base16: U8x16 = splat(k & 63);
-        let v32: U8x32 = concatHalves(base16, base16 + splat(1));
-        arraySet(simdAdtArr, k % 256, Some((k, v32, "simd-" + intToStr(k))));
-        simdCell <- (base16 + splat(2), "cell-" + intToStr(k));
-        let shortS = "t" + intToStr(k);
-        let tailV: U8x16 = simdLoadStrTail(shortS, 0, strLen(shortS));
-        let v2 = ffiAndArenaRound(k) + firstTrue(tailV ==~ 't');
-        acc <- @acc + v1 + v2;
-        if (k % 40 == 39) rcTrim();
-        r <- k + 1
+    let (simdCell, acc) = for (simdCell: (U8x16, String) = simdCellInitial, acc = 0, r = 0) {
+        if (r < 120) {
+            let k = r;
+            let v1 = mutateOldAndShadow(oldCell, k) + mutateOldAndShadow(stackTreeCell, k + 3);
+            arraySet(largeArr, (k * 13) % 1500, Some("item-" + intToStr(k)));
+            let base16: U8x16 = splat(k & 63);
+            let v32: U8x32 = concatHalves(base16, base16 + splat(1));
+            arraySet(simdAdtArr, k % 256, Some((k, v32, "simd-" + intToStr(k))));
+            let simdCell = (base16 + splat(2), "cell-" + intToStr(k));
+            let shortS = "t" + intToStr(k);
+            let tailV: U8x16 = simdLoadStrTail(shortS, 0, strLen(shortS));
+            let v2 = ffiAndArenaRound(k) + firstTrue(tailV ==~ 't');
+            let acc = acc + v1 + v2;
+            if (k % 40 == 39) rcTrim();
+            continue(simdCell, acc, k + 1)
+        } else (simdCell, acc)
     };
 
     let tailStr = match arrayGet(largeArr, (119 * 13) % 1500) {
@@ -251,47 +253,47 @@ def main(): Void = {
         Some((tag, v32, lbl)) -> tag == 119 && extract(v32, 0) == (119 & 63) && extract(v32, 31) == ((119 & 63) + 1) && lbl == "simd-119",
         None -> false,
     };
-    let trmcSeed = cell Nil;
-    let ti = cell 1000;
-    while (@ti > 0) {
-        let v = @ti;
-        trmcSeed <- Cons(v, @trmcSeed);
-        ti <- v - 1
+    let trmcSeed = for (trmcSeed = Nil, ti = 1000) {
+        if (ti > 0) {
+            let v = ti;
+            let trmcSeed = Cons(v, trmcSeed);
+            continue(trmcSeed, v - 1)
+        } else trmcSeed
     };
-    let trmcMapped = listMap(@trmcSeed, (x: Int) -> {
+    let trmcMapped = listMap(trmcSeed, (x: Int) -> {
         if (x % 50 == 0) rcTrim();
         "trmc-" + intToStr(x)
     });
-    let trmcFiltered = listFilter(@trmcSeed, (x: Int) -> x % 2 == 0);
+    let trmcFiltered = listFilter(trmcSeed, (x: Int) -> x % 2 == 0);
     let trmcAppended = listAppend(trmcFiltered, [1001, 1002]);
     let trmcOk = listLen(trmcMapped) == 1000 && listLen(trmcAppended) == 502;
 
-    let clsAcc = cell 0;
-    let ci = cell 0;
-    while (@ci < 40) {
-        let k = @ci;
-        let s0 = "sc0-" + intToStr(k);
-        let s1 = "sc1-" + intToStr(k + 1);
-        let s2 = "sc2-" + intToStr(k + 2);
-        let s3 = "sc3-" + intToStr(k + 3);
-        let s4 = "sc4-" + intToStr(k + 4);
-        let s5 = "sc5-" + intToStr(k + 5);
-        let s6 = "sc6-" + intToStr(k + 6);
-        let tr = buildTree(3, k);
-        let n0 = k + 7;
-        let parts = listMap([1, 2, 3], (m: Int) -> {
-            if (m == 2 && k % 4 == 0) rcTrim();
-            let _ = n0 + treeLen(tr);
-            s0 + s1 + s2 + s3 + s4 + s5 + s6
-        });
-        clsAcc <- @clsAcc + listLen(parts);
-        ci <- k + 1
+    let clsAcc = for (clsAcc = 0, ci = 0) {
+        if (ci < 40) {
+            let k = ci;
+            let s0 = "sc0-" + intToStr(k);
+            let s1 = "sc1-" + intToStr(k + 1);
+            let s2 = "sc2-" + intToStr(k + 2);
+            let s3 = "sc3-" + intToStr(k + 3);
+            let s4 = "sc4-" + intToStr(k + 4);
+            let s5 = "sc5-" + intToStr(k + 5);
+            let s6 = "sc6-" + intToStr(k + 6);
+            let tr = buildTree(3, k);
+            let n0 = k + 7;
+            let parts = listMap([1, 2, 3], (m: Int) -> {
+                if (m == 2 && k % 4 == 0) rcTrim();
+                let _ = n0 + treeLen(tr);
+                s0 + s1 + s2 + s3 + s4 + s5 + s6
+            });
+            let clsAcc = clsAcc + listLen(parts);
+            continue(clsAcc, k + 1)
+        } else clsAcc
     };
 
-    let (cVec, cLbl) = @simdCell;
+    let (cVec, cLbl) = simdCell;
     let ok = treeLen(@oldCell) > 40 && treeLen(@gBootTree) > 60
              && tailStr == "item-119" && simdOk && extract(cVec, 7) == ((119 & 63) + 2) && cLbl == "cell-119"
-             && @acc > 10000 && trmcOk && @clsAcc == 120;
+             && acc > 10000 && trmcOk && clsAcc == 120;
     printLn(if (ok) "ASAN_HEAP_OK" else "ASAN_HEAP_BAD")
 }
 EOF
@@ -319,21 +321,20 @@ extern init def initSanConcBoot(): Void = {
 }
 
 def workerLoop(id: Int, rounds: Int, ch: Chan Packet, act: Actor (Cell (List String))): Int = {
-    let localHold = cell ("seed-" + intToStr(id));
-    let sum = cell 0;
-    let i = cell 0;
-    while (@i < rounds) {
-        let k = @i;
-        let tag = intToStr(id) + ":" + intToStr(k);
-        localHold <- tag;
-        let _ = chanSend(ch, Packet(k + 1, tag));
-        if (k % 8 == 0) {
-            actorSend(act, (st) -> st <- Cons(tag, @st))
-        };
-        sum <- @sum + strLen(@localHold);
-        i <- k + 1
+    let sum = for (localHold = ("seed-" + intToStr(id)), sum = 0, i = 0) {
+        if (i < rounds) {
+            let k = i;
+            let tag = intToStr(id) + ":" + intToStr(k);
+            let localHold = tag;
+            let _ = chanSend(ch, Packet(k + 1, tag));
+            if (k % 8 == 0) {
+                actorSend(act, (st) -> st <- Cons(tag, @st))
+            };
+            let sum = sum + strLen(localHold);
+            continue(localHold, sum, k + 1)
+        } else sum
     };
-    @sum
+    sum
 }
 
 def main(): Void = {
@@ -352,27 +353,30 @@ def main(): Void = {
     let consumer = spawn(() -> {
         let total = cell 0;
         let seen = cell 0;
-        while (@seen < 320) {
-            match chanRecv(ch) {
-                Some(Packet(v, s)) -> {
-                    total <- @total + v + strLen(s);
-                    seen <- @seen + 1
-                },
-                None -> { seen <- 320 },
+        for () {
+            if (@seen < 320) {
+                match chanRecv(ch) {
+                    Some(Packet(v, s)) -> {
+                        total <- @total + v + strLen(s);
+                        seen <- @seen + 1
+                    },
+                    None -> { seen <- 320 },
+                };
+                continue()
             }
         };
         mvarPut(mv, @total);
         @total
     });
 
-    let round = cell 0;
-    let tabSum = cell 0;
-    while (@round < 6) {
-        let r = @round;
-        arraySet(oldArr, r * 100, "mut-" + intToStr(r));
-        let arr = parTabulate(128, (idx) -> "elem-" + intToStr(r) + "-" + intToStr(idx));
-        tabSum <- @tabSum + immArrayLen(arr) + strLen(immArrayGet(arr, 127));
-        round <- r + 1
+    let tabSum = for (round = 0, tabSum = 0) {
+        if (round < 6) {
+            let r = round;
+            arraySet(oldArr, r * 100, "mut-" + intToStr(r));
+            let arr = parTabulate(128, (idx) -> "elem-" + intToStr(r) + "-" + intToStr(idx));
+            let tabSum = tabSum + immArrayLen(arr) + strLen(immArrayGet(arr, 127));
+            continue(r + 1, tabSum)
+        } else tabSum
     };
 
     let (pL, pR) = par(
@@ -386,13 +390,16 @@ def main(): Void = {
     let actCount = await(actorCall(act, (st) -> {
         let n = cell 0;
         let cur = cell (@st);
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(_, rest) -> {
-                    n <- @n + 1;
-                    cur <- rest
-                },
-                Nil -> (),
+        for () {
+            if (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
+                    Cons(_, rest) -> {
+                        n <- @n + 1;
+                        cur <- rest
+                    },
+                    Nil -> (),
+                };
+                continue()
             }
         };
         @n
@@ -405,7 +412,7 @@ def main(): Void = {
     };
 
     let ok = bootOk && closedNone && pL > 0 && pR > 0 && consVal == mvVal && consVal > 10000
-             && actCount == 40 && @tabSum > 768
+             && actCount == 40 && tabSum > 768
              && arrayGet(oldArr, 500) == "mut-5";
     printLn(if (ok) "CONC_SAN_OK" else "CONC_SAN_BAD")
 }
@@ -706,7 +713,7 @@ def main(): Void = {
     let b1 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
     let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
-    while (atomicLoad(entered) < 2) { sleepMs(1) };
+    for () { if (atomicLoad(entered) < 2) { sleepMs(1); continue() } };
     let u = spawn(() -> {
         let peak = i32ToInt(poolWorkerCount());
         mvarPut(gate, 1);
@@ -718,41 +725,46 @@ def main(): Void = {
     if (s1 != 10) panic("bad elastic sum or missing scale-up: " + intToStr(s1));
 
     let trimTask = spawn(() -> {
-        let i = cell 0;
-        while (@i < 6) {
-            rcTrim();
-            sleepMs(2);
-            i <- @i + 1
+        for (i = 0) {
+            if (i < 6) {
+                rcTrim();
+                sleepMs(2);
+                continue(i + 1)
+            }
         };
         1
     });
     let cbPtr = fnPtrRaw(fnPtrTyped(sidraCb));
-    let cbAcc = cell 0;
-    let k = cell 0;
-    while (@k < 10) {
-        cbAcc <- @cbAcc + c_call_cb(cbPtr, @k);
-        k <- @k + 1
+    let cbAcc = for (cbAcc = 0, k = 0) {
+        if (k < 10) {
+            let cbAcc = cbAcc + c_call_cb(cbPtr, k);
+            continue(cbAcc, k + 1)
+        } else cbAcc
     };
     let _ = await(trimTask);
-    if (@cbAcc <= 0) panic("bad cbAcc");
+    if (cbAcc <= 0) panic("bad cbAcc");
 
     let router = actorSpawn(() -> 0);
     let fast = spawn(() -> { sleepMs(2); 42 });
     let r = await(actorCall(router, (_) -> {
         let done = cell false;
-        while (!@done) {
-            let (rd, _) = waitAny([fast], 1, 1);
-            if (listLen(rd) >= 1) done <- true else ()
+        for () {
+            if (!@done) {
+                let (rd, _) = waitAny([fast], 1, 1);
+                if (listLen(rd) >= 1) done <- true else ();
+                continue()
+            }
         };
         await(fast)
     }));
     actorStop(router);
     if (r != 42) panic("bad router r");
 
-    let waits = cell 0;
-    while (@waits < 80 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
-        sleepMs(20);
-        waits <- @waits + 1
+    for (waits = 0) {
+        if (waits < 80 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
+            sleepMs(20);
+            continue(waits + 1)
+        }
     };
     if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
         panic("excess elastic workers failed to retire/detach under sanitizer: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))

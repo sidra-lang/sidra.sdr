@@ -36,34 +36,34 @@ def sideTouch(tag: String, v: Int): Int = {
 def pureDouble(x: Int): Int = x * 2 + 1
 
 def zeroTripGuard(empty: ImmArray Int, flag: Bool): Int = {
-    let acc = cell 0;
-    while (flag) {
-        let a = immArrayGet(empty, 0);
-        let b = 1 / 0;
-        let c = floatToInt(0.0 / 0.0);
-        let d = i32ToInt(floatToI32(0.0 / 0.0));
-        let e = floatToI64(0.0 / 0.0);
-        let f = f32ToInt(0.0f32 / 0.0f32);
-        acc <- @acc + a + b + c + d + e + f
+    let acc = for (acc = 0) {
+        if (flag) {
+            let a = immArrayGet(empty, 0);
+            let b = 1 / 0;
+            let c = floatToInt(0.0 / 0.0);
+            let d = i32ToInt(floatToI32(0.0 / 0.0));
+            let e = floatToI64(0.0 / 0.0);
+            let f = f32ToInt(0.0f32 / 0.0f32);
+            continue(acc + a + b + c + d + e + f)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def mutCellAndArrayGuard(n: Int): String = {
-    let c = cell 1;
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < n) {
-        let v = @c;
-        c <- v + 1;
-        sum <- @sum + v;
-        i <- @i + 1
+    let sum = for (c = 1, i = 0, sum = 0) {
+        if (i < n) {
+            let v = c;
+            let c = v + 1;
+            let sum = sum + v;
+            continue(c, i + 1, sum)
+        } else sum
     };
     let mutArr = arrayNew(2, 5);
     let r0 = arrayGet(mutArr, 0);
     arraySet(mutArr, 0, 99);
     let r1 = arrayGet(mutArr, 0);
-    intToStr(@sum) + ":" + intToStr(r0) + ":" + intToStr(r1)
+    intToStr(sum) + ":" + intToStr(r0) + ":" + intToStr(r1)
 }
 
 def mutIdentityGuard(): String = {
@@ -90,16 +90,16 @@ def shadowingGuard(s: String, opt: Option String): String = {
     let x = 10;
     let x = x + 1;
     let y = x + 1;
-    let loopSum = cell 0;
-    let i = cell 0;
-    while (@i < 2) {
-        let l1 = strLen(s);
-        let s = "xy";
-        let l2 = strLen(s);
-        loopSum <- @loopSum + l1 + l2;
-        i <- @i + 1
+    let loopSum = for (loopSum = 0, i = 0) {
+        if (i < 2) {
+            let l1 = strLen(s);
+            let s = "xy";
+            let l2 = strLen(s);
+            let loopSum = loopSum + l1 + l2;
+            continue(loopSum, i + 1)
+        } else loopSum
     };
-    intToStr(a) + ":" + intToStr(rMatch) + ":" + intToStr(b) + ":" + intToStr(y) + ":" + intToStr(@loopSum)
+    intToStr(a) + ":" + intToStr(rMatch) + ":" + intToStr(b) + ":" + intToStr(y) + ":" + intToStr(loopSum)
 }
 
 def branchGuard(cond: Bool, s: String, x: Int): String = {
@@ -210,18 +210,18 @@ def pureRecursiveLookup(xs: List Int, target: Int): Int = match xs {
 }
 
 def licmHotLoop(s: String, imm: ImmArray Int, mutArr: MutArray Int, k: Int, opt: Option Int, iters: Int): Int = {
-    let acc = cell 0;
-    let i = cell 0;
-    while (@i < iters) {
-        let len1 = strLen(s);
-        let len2 = immArrayLen(imm);
-        let len3 = arrayLen(mutArr);
-        let cfg = pureConfigDecode(k, opt);
-        let tagBits = match opt { Some(_) -> 1, None -> 0 };
-        acc <- @acc + len1 + len2 + len3 + cfg + tagBits;
-        i <- @i + 1
+    let acc = for (acc = 0, i = 0) {
+        if (i < iters) {
+            let len1 = strLen(s);
+            let len2 = immArrayLen(imm);
+            let len3 = arrayLen(mutArr);
+            let cfg = pureConfigDecode(k, opt);
+            let tagBits = match opt { Some(_) -> 1, None -> 0 };
+            let acc = acc + len1 + len2 + len3 + cfg + tagBits;
+            continue(acc, i + 1)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def cseCrossSafepoint(s: String, pfx: String, sub: String, imm: ImmArray Int, xs: List Int, a: Int, b: Int): Int = {
@@ -432,13 +432,13 @@ def matchWord(s: String): Int = match s {
 }
 
 def loopMatchWords(s: String, iters: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < iters) {
-        acc <- @acc + matchWord(s);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < iters) {
+            let acc = acc + matchWord(s);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def twoCallsWithInterveningRead(s: String): Int = {
@@ -546,14 +546,14 @@ def sumWide(w: WideBox): Int = match w {
 }
 
 def loopAllocGuard(x: Int, nonEmpty: Bool, iters: Int): Int = {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < iters) {
-        let w = makeWide(x, nonEmpty);
-        acc <- @acc + sumWide(w);
-        i <- @i + 1
+    let acc = for (i = 0, acc = 0) {
+        if (i < iters) {
+            let w = makeWide(x, nonEmpty);
+            let acc = acc + sumWide(w);
+            continue(i + 1, acc)
+        } else acc
     };
-    @acc
+    acc
 }
 
 def cseAllocDom(x: Int, nonEmpty: Bool): Int = {
