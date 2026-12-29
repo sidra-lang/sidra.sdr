@@ -6,7 +6,7 @@ use std.list.{listRev, listAppend, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
-    Type, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
+    Type, TyArr, TyCon, TyTuple, TyComp, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
     ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
     LitUnit,
     OpAnd, OpOr,
@@ -16,9 +16,9 @@ use infer.{AdtInfo}
 use core.{
     KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
     withFunBody, allocFreshCoreBinder, coreCloneTerm, isConcSpawnIntrinsic,
-    typeBlocksOpt, varDeclsBlockOpt, isTypeConcrete, leafPatOk, typeHeadName,
+    typeBlocksOpt, varDeclsBlockOpt, isTypeConcrete, leafPatOk, typeHeadName, extractTypeArgs,
     lookupInlineEnv, inlineParamsMatchArgs, termCallsFn,
-    TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir,
+    TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch, TmTuple, TmMakeData,
     TmRcReset, TmRcReuse,
     mkUnitTerm, kUnique,
@@ -715,26 +715,98 @@ def trHasLocalArrayAlloc(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> anyChild(tm, trHasLocalArrayAlloc),
 }
 
-def trTermHasForeignPtr(adtReg: Map String AdtInfo, fpMemo: Map String Bool, tm: TaggedTerm): Bool =
-    if (adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(tm.tscm))) true
+def trTypeHasDirectPtr(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Ptr",
+    TyTuple(es) -> any(es, trTypeHasDirectPtr),
+    TyComp(_, _) -> any(extractTypeArgs(ty), trTypeHasDirectPtr),
+    _ -> false,
+}
+
+// Back-edge safety gate for `-O2` `joinrec` lowering of `ForeignPtr`-bearing functions:
+// When a function has no direct `Ptr`-typed params/locals/expressions and no non-self
+// calls or closures, it cannot detach an unowned raw `Ptr` handle from a `ForeignPtr`
+// owner across the `TmJump` back-edge, so dropping dead owners before `TmJump` preserves
+// C finalizer ordering while guaranteeing O(1) stack.
+def trTermForeignPtrBackedgeSafe(fnName: String, tm: TaggedTerm): Bool =
+    if (trTypeHasDirectPtr(schemeBody(tm.tscm))) false
     else match tm.tnode {
+        TmApplyDir(vd, args) ->
+            vd.vname == fnName && all(args, a -> trTermForeignPtrBackedgeSafe(fnName, a)),
+        TmApplyCls(_, _) -> false,
+        TmMakeCls(_, _, _) -> false,
         TmLet(vd, v, b) ->
-            adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
-            || trTermHasForeignPtr(adtReg, fpMemo, v)
-            || trTermHasForeignPtr(adtReg, fpMemo, b),
+            !trTypeHasDirectPtr(schemeBody(vd.vscm))
+            && trTermForeignPtrBackedgeSafe(fnName, v)
+            && trTermForeignPtrBackedgeSafe(fnName, b),
         TmJoin(js, eb) ->
-            any(js.jsParams, (p: VarDecl) -> adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm)))
-            || trTermHasForeignPtr(adtReg, fpMemo, eb)
-            || trTermHasForeignPtr(adtReg, fpMemo, js.jsBody),
-        TmMakeCls(vd, _, cont) ->
-            adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
-            || trTermHasForeignPtr(adtReg, fpMemo, cont),
-        _ -> anyChild(tm, c -> trTermHasForeignPtr(adtReg, fpMemo, c)),
+            all(js.jsParams, (p: VarDecl) -> !trTypeHasDirectPtr(schemeBody(p.vscm)))
+            && trTermForeignPtrBackedgeSafe(fnName, eb)
+            && trTermForeignPtrBackedgeSafe(fnName, js.jsBody),
+        _ -> !anyChild(tm, c -> !trTermForeignPtrBackedgeSafe(fnName, c)),
     }
 
-def trHasDeferredDropOwner(adtReg: Map String AdtInfo, fpMemo: Map String Bool, fd: FunDef): Bool =
-    any(fd.fnParams, (p: VarDecl) -> adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm)))
-    || trTermHasForeignPtr(adtReg, fpMemo, fd.fnBody)
+def trForeignPtrBackedgeSafe(fnName: String, params: List VarDecl, coreValBody: TaggedTerm): Bool =
+    all(params, (p: VarDecl) -> !trTypeHasDirectPtr(schemeBody(p.vscm)))
+    && trTermForeignPtrBackedgeSafe(fnName, coreValBody)
+
+// Detects whether a self-tail-recursive function introduces or consumes a potentially-dead
+// `ForeignPtr`-bearing owner (varying param, local binding, or constructed/returned temp),
+// excluding invariant params passed unchanged at every self-tail-call (e.g. `passThrough(x, n)`).
+def trTermHasDeadForeignPtrOwner(
+    adtReg: Map String AdtInfo,
+    fpMemo: Map String Bool,
+    fnName: String,
+    tm: TaggedTerm
+): Bool = match tm.tnode {
+    TmVar(_) -> false,
+    TmLit(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmLet(vd, v, b) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, v)
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, b),
+    TmJoin(js, eb) ->
+        any(js.jsParams, (p: VarDecl) -> adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm)))
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, eb)
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, js.jsBody),
+    TmMakeCls(vd, _, cont) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, cont),
+    TmMatch(s, arms) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(s.tscm))
+        || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, s)
+        || any(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, g), None -> false })
+            || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, a.caBody)
+        ),
+    TmMakeData(_, _, args, _, _) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(tm.tscm))
+        || any(args, a -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, a)),
+    TmRcReuse(_, _, _, args, _, _, _) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(tm.tscm))
+        || any(args, a -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, a)),
+    TmTuple(es) ->
+        adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(tm.tscm))
+        || any(es, e -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, e)),
+    TmApplyDir(vd, args) ->
+        (vd.vname != fnName && adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(tm.tscm)))
+        || any(args, a -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, a)),
+    _ -> anyChild(tm, c -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, c)),
+}
+
+def trHasDeadForeignPtrOwner(
+    adtReg: Map String AdtInfo,
+    fpMemo: Map String Bool,
+    fnName: String,
+    params: List VarDecl,
+    varyingParams: List String,
+    coreValBody: TaggedTerm
+): Bool =
+    any(params, (p: VarDecl) ->
+        listContainsStr(varyingParams, p.vname)
+        && adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm))
+    )
+    || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, coreValBody)
 
 pub def lowerTailRecInProgramFns(
     ctx: KCtx,
@@ -749,22 +821,37 @@ pub def lowerTailRecInProgramFns(
     let fpMemo: Map String Bool = mapNew();
     forEach(fnNames, nm ->
         forEach(mapGet(fns, nm), (fd: FunDef) ->
-            if (!isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
-                let allowO2 =
-                    if (!o2Selective) true
-                    else rcTailRecO2ShouldLower(
-                        trHasContainerParam(fd.fnParams),
-                        trHasIndexedAccess(fd.fnBody),
-                        trHasShortCircuitSelfCall(nm, listLen(fd.fnParams), fd.fnBody),
-                        trHasLocalArrayAlloc(fd.fnBody),
-                        trHasDeferredDropOwner(ctx.kAdtReg, fpMemo, fd)
-                    );
-                if (allowO2) {
-                    forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
-                        mapInsert(fns, nm, trFd);
-                        mapInsert(lowered, nm, true)
-                    })
-                }
+            match fd.fnFvs {
+                Cons(_, _) -> (),
+                Nil -> {
+                    let (_, _, coreValBody, _) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let paramCount = listLen(fd.fnParams);
+                    if (hasSelfTailCall(nm, paramCount, coreValBody)
+                        && !isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
+                        let allowO2 =
+                            if (!o2Selective) true
+                            else {
+                                let hasCont = trHasContainerParam(fd.fnParams);
+                                let hasIdx = if (hasCont) trHasIndexedAccess(coreValBody) else false;
+                                let hasSc = if (hasCont && hasIdx) trHasShortCircuitSelfCall(nm, paramCount, coreValBody) else false;
+                                let hasArr = if (hasCont && hasIdx && !hasSc) trHasLocalArrayAlloc(coreValBody) else false;
+                                let fpSafe = trForeignPtrBackedgeSafe(nm, fd.fnParams, coreValBody);
+                                let hasDeadFp =
+                                    if (!fpSafe) false
+                                    else {
+                                        let varyingParams = collectVaryingSelfTailParams(nm, fd.fnParams, coreValBody);
+                                        trHasDeadForeignPtrOwner(ctx.kAdtReg, fpMemo, nm, fd.fnParams, varyingParams, coreValBody)
+                                    };
+                                rcTailRecO2ShouldLower(hasCont, hasIdx, hasSc, hasArr, hasDeadFp, fpSafe)
+                            };
+                        if (allowO2) {
+                            forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
+                                mapInsert(fns, nm, trFd);
+                                mapInsert(lowered, nm, true)
+                            })
+                        }
+                    }
+                },
             }
         )
     );

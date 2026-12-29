@@ -4532,6 +4532,7 @@ def _submit_d1_rc_scope_demote(
         "rcSharedClosureReclassify",
         "rcLetBorrowSafeAcrossRec",
         "rcLetSuffixHasRecTailStep",
+        "rcTypeGraphCanCache",
         "rcTailRecO2ShouldLower",
     ]
 
@@ -4591,15 +4592,33 @@ def _submit_d1_rc_scope_demote(
             "rcLetSuffixHasRecTailStep",
         ),
         (
-            "tailrec_o2_ignore_deferred_drop",
-            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
-            "= false\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "type_graph_cache_provisional_false",
+            "= found || lowDepth >= myDepth",
+            "= true",
+            "rcTypeGraphCanCache",
+        ),
+        (
+            "type_graph_drop_positive_cache",
+            "= found || lowDepth >= myDepth",
+            "= lowDepth >= myDepth",
+            "rcTypeGraphCanCache",
+        ),
+        (
+            "tailrec_o2_ignore_dead_fp_owner",
+            "= (hasDeadForeignPtrOwner && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (false && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
+        ),
+        (
+            "tailrec_o2_ignore_fp_backedge_safe",
+            "= (hasDeadForeignPtrOwner && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (hasDeadForeignPtrOwner && true)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
             "rcTailRecO2ShouldLower",
         ),
         (
             "tailrec_o2_drop_shortcircuit_guard",
-            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
-            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && true && !hasLocalArrayAlloc)",
+            "= (hasDeadForeignPtrOwner && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (hasDeadForeignPtrOwner && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && true && !hasLocalArrayAlloc)",
             "rcTailRecO2ShouldLower",
         ),
         (

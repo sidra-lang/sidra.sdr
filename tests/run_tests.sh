@@ -32172,6 +32172,132 @@ $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_dev.
 assert_eq "p65_fp_rev_timing_o2" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_o2$EXE_EXT")"
 assert_eq "p65_fp_rev_timing_o2_chk" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_chk$EXE_EXT")"
 assert_eq "p65_fp_rev_timing_dev" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_dev$EXE_EXT")"
+
+# P1-1 regression: self-tail-recursive function passing a sibling raw `Ptr` field (`h.raw`) across
+# the recursive call must NOT be force-lowered to `joinrec` at `-O2` (flat, nested generic, and
+# swapped-field layouts must all keep `h.owner` alive until after the recursive call returns: `0/1`).
+cat > "$T100_DIR/fp_backedge_raw.c" << 'EOF'
+#include <stdint.h>
+static int g_tok;
+static int64_t g_cnt;
+static void fp_be_finish(void *p) { if (p == &g_tok) ++g_cnt; }
+void *fp_be_fresh(void) { return &g_tok; }
+void *fp_be_fin(void) { return (void *)fp_be_finish; }
+int64_t fp_be_seen(void *p) { return p == &g_tok ? g_cnt : -1; }
+void fp_be_reset(void) { g_cnt = 0; }
+EOF
+cat > "$T100_DIR/fp_backedge_raw.sdr" << 'EOF'
+use sys.ffi.{foreignNew}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+extern "fp_be_fresh" def fresh(): Ptr
+extern "fp_be_fin" def fin(): Ptr
+extern "fp_be_seen" def seen(p: Ptr): Int
+extern "fp_be_reset" def resetCnt(): Void
+
+data FlatHandle { raw: Ptr, owner: ForeignPtr }
+data Chain a { Stop, Node(a, Chain a) }
+data NestedHandle a { raw: Ptr, payload: Chain (Int, a) }
+data SwappedHandle a { payload: Chain (Int, a), raw: Ptr }
+
+def mkFlat(): FlatHandle = {
+    let p = fresh();
+    FlatHandle { raw: p, owner: foreignNew(p, fin(), 1) }
+}
+def mkNested(): NestedHandle ForeignPtr = {
+    let p = fresh();
+    NestedHandle { raw: p, payload: Node((7, foreignNew(p, fin(), 1)), Stop) }
+}
+def mkSwapped(): SwappedHandle ForeignPtr = {
+    let p = fresh();
+    SwappedHandle { payload: Node((7, foreignNew(p, fin(), 1)), Stop), raw: p }
+}
+
+pub def stepFlat(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkFlat(); stepFlat(n - 1, h.raw) }
+
+pub def stepNested(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkNested(); stepNested(n - 1, h.raw) }
+
+pub def stepSwapped(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkSwapped(); stepSwapped(n - 1, h.raw) }
+
+pub def main(): Void = {
+    resetCnt();
+    let v1 = stepFlat(1, fresh());
+    trim();
+    let c1 = seen(fresh());
+    resetCnt();
+    let v2 = stepNested(1, fresh());
+    trim();
+    let c2 = seen(fresh());
+    resetCnt();
+    let v3 = stepSwapped(1, fresh());
+    trim();
+    let c3 = seen(fresh());
+    printLn(
+        intToStr(v1) + "/" + intToStr(c1) + "|"
+        + intToStr(v2) + "/" + intToStr(c2) + "|"
+        + intToStr(v3) + "/" + intToStr(c3)
+    )
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_be_o2.ll" "$T100_DIR/fp_backedge_raw.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_be_o2.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_be_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_be_chk.ll" "$T100_DIR/fp_backedge_raw.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_be_chk.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_be_chk$EXE_EXT"
+assert_eq "p65_fp_backedge_raw_o2" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_o2$EXE_EXT")"
+assert_eq "p65_fp_backedge_raw_o2_chk" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_chk$EXE_EXT")"
+
+# P1-2 regression: 24-layer shared diamond ADT in a self-tail-recursive function must compile
+# in linear time (Tarjan-lowlink memoized ForeignPtr reachability, never 2^24 exponential blowup),
+# and mutually-recursive SCCs with ForeignPtr must be invariant under variant/field reordering.
+cat > "$T100_DIR/self_diamond_d24.sdr" << 'EOF'
+data D0 { End, Val(Int) }
+data D1 { Zero1, Left1(D0), Right1(D0) }
+data D2 { Zero2, Left2(D1), Right2(D1) }
+data D3 { Zero3, Left3(D2), Right3(D2) }
+data D4 { Zero4, Left4(D3), Right4(D3) }
+data D5 { Zero5, Left5(D4), Right5(D4) }
+data D6 { Zero6, Left6(D5), Right6(D5) }
+data D7 { Zero7, Left7(D6), Right7(D6) }
+data D8 { Zero8, Left8(D7), Right8(D7) }
+data D9 { Zero9, Left9(D8), Right9(D8) }
+data D10 { Zero10, Left10(D9), Right10(D9) }
+data D11 { Zero11, Left11(D10), Right11(D10) }
+data D12 { Zero12, Left12(D11), Right12(D11) }
+data D13 { Zero13, Left13(D12), Right13(D12) }
+data D14 { Zero14, Left14(D13), Right14(D13) }
+data D15 { Zero15, Left15(D14), Right15(D14) }
+data D16 { Zero16, Left16(D15), Right16(D15) }
+data D17 { Zero17, Left17(D16), Right17(D16) }
+data D18 { Zero18, Left18(D17), Right18(D17) }
+data D19 { Zero19, Left19(D18), Right19(D18) }
+data D20 { Zero20, Left20(D19), Right20(D19) }
+data D21 { Zero21, Left21(D20), Right21(D20) }
+data D22 { Zero22, Left22(D21), Right22(D21) }
+data D23 { Zero23, Left23(D22), Right23(D22) }
+data D24 { Zero24, Left24(D23), Right24(D23) }
+use sys.env.{argCount}
+pub def choose(i: Int): D24 = if (i > 1) choose(i - 1) else if (i == 0) Zero24 else Right24(Zero23)
+pub def main(): Void = match choose(argCount()) {
+    Zero24 -> printLn("zero"),
+    _ -> printLn("one"),
+}
+EOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/self_diamond_d24.sdr" "$T100_DIR/self_diamond_d24.ll" << 'PYEOF'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", "-o", sys.argv[3], sys.argv[2]], capture_output=True, text=True, timeout=15)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"self_diamond_d24 failed:\n{r.stdout}\n{r.stderr}"
+assert dt < 5.0, f"self_diamond_d24 took {dt:.3f}s (expected linear <5s)"
+print(f"OK: P6.5 self_diamond_d24 compiled in {dt:.3f}s")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.
