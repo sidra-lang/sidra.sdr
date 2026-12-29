@@ -2,10 +2,14 @@
 /// (`infer.concepts.fwd_recheck`).
 ///
 /// Decides:
-///   1. Whether a residual wanted constraint at the end of `dischargeWantedFixedPointWithLogs`
+///   1. Residual constraint routing (`classifyFwdUnresConstraintKind`), outer-variable closure
+///      propagation (`fwdOuterVarShouldInsert`), polymorphic-set admission (`fwdPolyVarAdmissible`),
+///      and FunDep LHS universal-quantifier fold (`FwdFunDepLhsState`, `stepFwdFunDepLhs`,
+///      `fwdFunDepLhsDeterminesRhs`).
+///   2. Whether a residual wanted constraint at the end of `dischargeWantedFixedPointWithLogs`
 ///      can still specialize to a concrete instance during Pass 7 (`recheckForwardCapCallers`),
 ///      versus being absorbed into the current definition's own polymorphic signature.
-///   2. How per-instance seed scopes merge across multiple instances of the same concept
+///   3. How per-instance seed scopes merge across multiple instances of the same concept
 ///      (order-independently) and which callers must be enqueued for Pass 7 recheck.
 
 /// Classification of a residual constraint kind for Pass 7 forward-capability tracking.
@@ -19,6 +23,96 @@ pub data FwdUnresKind {
     /// Ordinary concept constraint (open concept or auto concept).
     FukConcept,
 } : Eq
+
+/// Route a residual wanted constraint's built-in tag flags to its canonical `FwdUnresKind`.
+/// Precondition: the raw concept name belongs to at most one of the three mutually exclusive
+/// built-in categories (`$builtin.TryFrom`, `$builtin.InstCap`/`$builtin.InstAuto`, `$builtin.Cap`/`$builtin.KnownLabel`).
+pub verified def classifyFwdUnresConstraintKind(
+    isTryFrom: Bool,
+    isInstCapOrAuto: Bool,
+    hasInstTargetCon: Bool,
+    isCapOrKnownLabel: Bool
+): FwdUnresKind
+    requires !(isTryFrom && isInstCapOrAuto)
+        && !(isTryFrom && isCapOrKnownLabel)
+        && !(isInstCapOrAuto && isCapOrKnownLabel)
+    ensures r ->
+        (isTryFrom ==> r == FukTryFrom)
+        && ((isInstCapOrAuto && hasInstTargetCon) ==> r == FukInstObl)
+        && ((isInstCapOrAuto && !hasInstTargetCon) ==> r == FukIgnored)
+        && (isCapOrKnownLabel ==> r == FukIgnored)
+        && ((!isTryFrom && !isInstCapOrAuto && !isCapOrKnownLabel) ==> r == FukConcept)
+= if (isTryFrom) FukTryFrom
+  else if (isInstCapOrAuto) (if (hasInstTargetCon) FukInstObl else FukIgnored)
+  else if (isCapOrKnownLabel) FukIgnored
+  else FukConcept
+
+/// Outer-variable transitive closure step: a variable occurring in a residual constraint
+/// enters `outerVarSet` iff that constraint touches at least one existing outer variable
+/// and the variable is not already present.
+pub verified def fwdOuterVarShouldInsert(
+    constraintHasAnyOuter: Bool,
+    alreadyInOuter: Bool
+): Bool
+    ensures r ->
+        (!constraintHasAnyOuter ==> !r)
+        && (alreadyInOuter ==> !r)
+        && ((constraintHasAnyOuter && !alreadyInOuter) ==> r)
+= constraintHasAnyOuter && !alreadyInOuter
+
+/// Polymorphic-variable set admission rule (used for both initial seeding and FunDep RHS expansion):
+/// an outer/placeholder variable MUST NEVER enter `polyVarSet`.
+pub verified def fwdPolyVarAdmissible(
+    isInOuter: Bool,
+    alreadyInPoly: Bool
+): Bool
+    ensures r ->
+        (isInOuter ==> !r)
+        && (alreadyInPoly ==> !r)
+        && ((!isInOuter && !alreadyInPoly) ==> r)
+= !isInOuter && !alreadyInPoly
+
+/// Accumulator state for checking that a FunDep LHS free-variable list is BOTH non-empty AND
+/// universally quantified (every LHS variable is rigid or already in `polyVarSet`).
+pub data FwdFunDepLhsState {
+    /// No LHS free variables seen yet (empty LHS cannot determine RHS).
+    FdlEmpty,
+    /// At least one LHS free variable seen, and every LHS free variable so far is rigid/poly.
+    FdlAllPoly,
+    /// At least one unquantified LHS free variable was observed (absorbing failure state).
+    FdlBlocked,
+} : Eq
+
+/// Fold one FunDep LHS free variable into `FwdFunDepLhsState`.
+/// Proves universal quantification (`all`, never `any`): once any unquantified LHS variable
+/// transitions the state to `FdlBlocked`, subsequent rigid/poly variables can never unblock it.
+pub verified def stepFwdFunDepLhs(
+    st: FwdFunDepLhsState,
+    varIsRigidOrPoly: Bool
+): FwdFunDepLhsState
+    ensures r ->
+        (st == FdlBlocked ==> r == FdlBlocked)
+        && (!varIsRigidOrPoly ==> r == FdlBlocked)
+        && ((st != FdlBlocked && varIsRigidOrPoly) ==> r == FdlAllPoly)
+= match (st, varIsRigidOrPoly) {
+    (FdlBlocked, _) -> FdlBlocked,
+    (_, false) -> FdlBlocked,
+    (FdlEmpty, true) -> FdlAllPoly,
+    (FdlAllPoly, true) -> FdlAllPoly,
+}
+
+/// Final FunDep LHS admission decision: RHS free variables are determined iff the LHS had at
+/// least one free variable and every single one was rigid or already in `polyVarSet`.
+pub verified def fwdFunDepLhsDeterminesRhs(st: FwdFunDepLhsState): Bool
+    ensures r ->
+        (st == FdlEmpty ==> !r)
+        && (st == FdlBlocked ==> !r)
+        && (st == FdlAllPoly ==> r)
+= match st {
+    FdlEmpty -> false,
+    FdlAllPoly -> true,
+    FdlBlocked -> false,
+}
 
 /// Classification of the zonked concept argument types in a residual constraint.
 pub data FwdArgVarClass {
@@ -47,14 +141,21 @@ pub verified def fwdArgClassRank(c: FwdArgVarClass): Int
 }
 
 /// Join two argument variable classifications across multiple type variables in a single constraint.
-/// Proves bounded join-semilattice laws: monotonicity, upper bound, absorbing top
-/// (`FavcOuterOrPlaceholder`), and identity (`FavcGround`).
+/// Proves rank-independent mixed-argument preservation laws (commutativity, absorbing top
+/// `FavcOuterOrPlaceholder`, middle preservation `FavcLocalUnquantified` over `FavcPolyAbsorbed`,
+/// strict `FavcPolyAbsorbed` purity, and identity `FavcGround`).
 pub verified def joinFwdArgVarClass(a: FwdArgVarClass, b: FwdArgVarClass): FwdArgVarClass
     ensures r ->
         fwdArgClassRank(r) >= fwdArgClassRank(a)
         && fwdArgClassRank(r) >= fwdArgClassRank(b)
         && (fwdArgClassRank(r) == fwdArgClassRank(a) || fwdArgClassRank(r) == fwdArgClassRank(b))
         && (a == FavcOuterOrPlaceholder || b == FavcOuterOrPlaceholder ==> r == FavcOuterOrPlaceholder)
+        && ((a == FavcLocalUnquantified || b == FavcLocalUnquantified)
+            && a != FavcOuterOrPlaceholder && b != FavcOuterOrPlaceholder
+            ==> r == FavcLocalUnquantified)
+        && (r == FavcPolyAbsorbed
+            ==> (a == FavcGround || a == FavcPolyAbsorbed)
+            && (b == FavcGround || b == FavcPolyAbsorbed))
         && (a == FavcGround ==> r == b)
         && (b == FavcGround ==> r == a)
 = if (fwdArgClassRank(a) >= fwdArgClassRank(b)) a else b

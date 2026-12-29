@@ -59,6 +59,36 @@ if ! printf '%s\n' "$OUT_CAPFREE" | grep -q "cleanUpd=0"; then
     exit 1
 fi
 
+# 1b. Closure-returning instance method (distinguishes baseline cleanUpd=2 vs HEAD cleanUpd=0
+#     under both JOBS=1 and JOBS=4, and both instance declaration orders).
+cat > "$TMP_DIR/poly_closure_ret_after.sdr" << 'EOF'
+concept Foo a { def foo(x: a): Int -> Int }
+data A { f: Int -> Int }
+def (Foo a) => poly(x: a): Int -> Int = foo(x)
+def polyU(x) = foo(x)
+instance Foo A { def foo(x: A): Int -> Int = (y: Int) -> y + (x.f)(2) }
+def main(): Int = 0
+EOF
+
+cat > "$TMP_DIR/poly_closure_ret_before.sdr" << 'EOF'
+concept Foo a { def foo(x: a): Int -> Int }
+data A { f: Int -> Int }
+instance Foo A { def foo(x: A): Int -> Int = (y: Int) -> y + (x.f)(2) }
+def (Foo a) => poly(x: a): Int -> Int = foo(x)
+def polyU(x) = foo(x)
+def main(): Int = 0
+EOF
+
+for cls_case in poly_closure_ret_after poly_closure_ret_before; do
+    for j in 1 4; do
+        OUT_CLS="$(SIDRA_TIME_PHASES=1 SIDRA_JOBS="$j" "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/${cls_case}.sdr" 2>&1)"
+        if ! printf '%s\n' "$OUT_CLS" | grep -q "cleanUpd=0"; then
+            echo "FAIL [fwdcap_${cls_case}_j${j}]: expected cleanUpd=0 (baseline=2), got: $OUT_CLS" >&2
+            exit 1
+        fi
+    done
+done
+
 # 2. Cap-bearing instance capturing a non-Send global Cell:
 #    - Polymorphic Cursor functions STILL get cleanUpd=0 (not re-checked!)
 #    - Concrete Send-constrained caller instantiating TokCursor MUST be rejected!
@@ -297,7 +327,26 @@ if ! printf '%s\n' "$OUT_PAR_CLEAN" | grep -q "cleanUpd=0"; then
     exit 1
 fi
 
-# 7. Cross-module .sdri cache hit vs --no-cache consistency
+# 6b. Explicit `!Send OpaqueBox` negative auto-concept obligation MUST be rejected when Send is required.
+cat > "$TMP_DIR/neg_send_opaque.sdr" << 'EOF'
+data OpaqueBox { v: Int }
+instance !Send OpaqueBox
+def callSend(f: () ->[Send] Int): Int = f()
+def main(): Int = {
+    let b = OpaqueBox { v: 42 };
+    callSend(() -> b.v)
+}
+EOF
+set +e
+OUT_NEG_OPAQUE="$(SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/neg_send_opaque.sdr" 2>&1)"
+RC_NEG_OPAQUE=$?
+set -e
+if [ "$RC_NEG_OPAQUE" -eq 0 ] || ! printf '%s\n' "$OUT_NEG_OPAQUE" | grep -q "Send"; then
+    echo "FAIL [fwdcap_neg_send_opaque]: expected Send rejection for !Send OpaqueBox, rc=$RC_NEG_OPAQUE out=$OUT_NEG_OPAQUE" >&2
+    exit 1
+fi
+
+# 7. Cross-module .sdri module-level incremental reuse (dirty_mods=1 clean_mods=1) vs --no-cache consistency
 mkdir -p "$TMP_DIR/pkg/src"
 cat > "$TMP_DIR/pkg/sidra.toml" << 'EOF'
 [package]
@@ -324,6 +373,16 @@ cat > "$TMP_DIR/pkg/src/main.sdr" << 'EOF'
 use lib.{TokCursor, pOne}
 def main(): Int = pOne(TokCursor { idx: 7 })
 EOF
-(cd "$TMP_DIR/pkg" && SIDRA_JOBS=1 "$SIDRA_BIN" check >/dev/null 2>&1 && SIDRA_JOBS=1 "$SIDRA_BIN" check >/dev/null 2>&1 && SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache >/dev/null 2>&1)
+(cd "$TMP_DIR/pkg" && SIDRA_JOBS=1 "$SIDRA_BIN" check >/dev/null 2>&1)
+cat > "$TMP_DIR/pkg/src/main.sdr" << 'EOF'
+use lib.{TokCursor, pOne}
+def main(): Int = pOne(TokCursor { idx: 54 })
+EOF
+OUT_SDRI_HIT="$(cd "$TMP_DIR/pkg" && SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$SIDRA_BIN" check 2>&1)"
+if ! printf '%s\n' "$OUT_SDRI_HIT" | grep -q "check=sdri_hit" || ! printf '%s\n' "$OUT_SDRI_HIT" | grep -q "dirty_mods=1 clean_mods=1"; then
+    echo "FAIL [fwdcap_sdri_hit]: expected check=sdri_hit dirty_mods=1 clean_mods=1, got: $OUT_SDRI_HIT" >&2
+    exit 1
+fi
+(cd "$TMP_DIR/pkg" && SIDRA_JOBS=1 "$SIDRA_BIN" check --no-cache >/dev/null 2>&1)
 
 echo "PASS [fwdcap_poly_recheck]: polymorphic cleanUpd=0, cap-bearing concrete rejection, forward placeholder & fundep-chain soundness, instance order independence, negative instance, .sdri cache & JOBS=1/4 determinism verified"
