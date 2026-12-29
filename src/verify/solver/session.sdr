@@ -26,7 +26,9 @@ use verify.solver.cas_kernel.{
     SolverCheckStrategy, ScsDirectCheckSat, ScsZ3FpTactic, ScsZ3ParBvSmt,
     VerifyCasMode, VcmDisabled, VcmActiveContentAddressed,
     ProofRecordTag, PrtUnsat, PrtOtherOrMissing,
-    classifySolverCheckStrategy, verifyCasLookupMode, acceptVerifyProofRecord
+    AttemptEquivalence, AePrimaryNew, AeSameBackendAndQuery, AeRewrittenQueryOrBackend,
+    AttemptProofBinding, ApbReusePrior, ApbMintFreshForActual, ApbDisabled,
+    classifySolverCheckStrategy, verifyCasLookupMode, acceptVerifyProofRecord, decideAttemptProofBinding
 }
 
 pub data SolverSession {
@@ -129,7 +131,6 @@ pub def selectSolver(s: SolverSession, logic: String): String = match s.bitwuzla
 pub data ProofEntry {
     peKey: String,
     pePath: String,
-    peExpected: String,
     peQueryTimeoutMs: Int,
     peCacheEnabled: Bool,
     peUsedBoundedAdt: Bool,
@@ -137,7 +138,46 @@ pub data ProofEntry {
 
 pub def proofKey(entry: ProofEntry): String = entry.peKey
 
-/// Build a raw SMT-LIB2 content-addressed proof entry (`sidra-verify-v2`).
+/// Build or bind a raw SMT-LIB2 content-addressed proof entry (`sidra-verify-v2`) for a concrete
+/// solver attempt (`actualBin`, `actualLogic`, `actualBody`).
+/// Always probes `actualBin`'s `--version` when CAS is active and consults the verified
+/// `decideAttemptProofBinding` kernel so rewritten fallbacks (e.g. `QF_BV` -> `QF_NIA`) never
+/// inherit a prior attempt's `ProofEntry`.
+pub def proofEntryForAttempt(
+    s: SolverSession,
+    priorEntry: Option ProofEntry,
+    equiv: AttemptEquivalence,
+    bin: String,
+    timeout: Int,
+    logic: String,
+    body: String,
+    usedBoundedAdt: Bool
+): Option ProofEntry = {
+    let safeTimeout = if (timeout < 1) 1 else timeout;
+    let id = if (s.cache && !usedBoundedAdt) solverId(s, bin) else "";
+    let priorHasEntry = match priorEntry { Some(_) -> true, None -> false };
+    match decideAttemptProofBinding(equiv, s.cache, id != "", usedBoundedAdt, priorHasEntry) {
+        ApbDisabled -> None,
+        ApbReusePrior -> priorEntry,
+        ApbMintFreshForActual -> match verifyCasLookupMode(s.cache, id != "", usedBoundedAdt, safeTimeout) {
+            VcmDisabled -> None,
+            VcmActiveContentAddressed -> {
+                let checkCmd = solverCheckCommand(solverProtocol(bin), logic);
+                let key = sha256Hex("sidra-verify-v2\n" + id + "\n" + logic + "\n" + checkCmd + "\n" + body);
+                let path = shardedPath(sidraVerifyCacheDir(), key, key + ".proved");
+                Some(ProofEntry {
+                    peKey: key,
+                    pePath: path,
+                    peQueryTimeoutMs: safeTimeout,
+                    peCacheEnabled: s.cache,
+                    peUsedBoundedAdt: usedBoundedAdt,
+                })
+            },
+        },
+    }
+}
+
+/// Build a fresh raw SMT-LIB2 content-addressed proof entry (`sidra-verify-v2`) for a primary query.
 /// Key = SHA-256(schema, solver_protocol, solver_version_string, logic, solver_check_tactic, raw_smt2_body).
 /// Independent of `sidra_bin_hash`, worktree path, solver path/inode, and wall-clock timeout.
 pub def proofEntry(
@@ -147,41 +187,25 @@ pub def proofEntry(
     logic: String,
     body: String,
     usedBoundedAdt: Bool
-): Option ProofEntry = {
-    let safeTimeout = if (timeout < 1) 1 else timeout;
-    let id = if (s.cache && !usedBoundedAdt) solverId(s, bin) else "";
-    match verifyCasLookupMode(s.cache, id != "", usedBoundedAdt, safeTimeout) {
-        VcmDisabled -> None,
-        VcmActiveContentAddressed -> {
-            let checkCmd = solverCheckCommand(solverProtocol(bin), logic);
-            let key = sha256Hex("sidra-verify-v2\n" + id + "\n" + logic + "\n" + checkCmd + "\n" + body);
-            let path = shardedPath(sidraVerifyCacheDir(), key, key + ".proved");
-            Some(ProofEntry {
-                peKey: key,
-                pePath: path,
-                peExpected: "unsat " + key + "\n",
-                peQueryTimeoutMs: safeTimeout,
-                peCacheEnabled: s.cache,
-                peUsedBoundedAdt: usedBoundedAdt,
-            })
-        },
-    }
-}
+): Option ProofEntry =
+    proofEntryForAttempt(s, None, AePrimaryNew, bin, timeout, logic, body, usedBoundedAdt)
 
 pub def hasProof(entry: Option ProofEntry): Bool = match entry {
     Some(pe) -> {
         let hit = cell false;
+        let keyLen = strLen(pe.peKey);
+        let expectedLen = 6 + keyLen + 1;
         withSafeDirRoot(pathDirname(pe.pePath), dir -> {
-            let recordOpt = hostSafeDirReadSmall(dir, pathBasename(pe.pePath), strLen(pe.peExpected) + 1);
-            let (present, tag, keyOk, exactLen) = match recordOpt {
-                None -> (false, PrtOtherOrMissing, false, false),
+            let recordOpt = hostSafeDirReadSmall(dir, pathBasename(pe.pePath), expectedLen + 1);
+            let (present, tag, keyOk, exactLen, endsLf) = match recordOpt {
+                None -> (false, PrtOtherOrMissing, false, false, false),
                 Some(txt) -> {
-                    let isUnsatHdr = strStartsWith(txt, "unsat ");
-                    let parsedTag = if (isUnsatHdr) PrtUnsat else PrtOtherOrMissing;
-                    let keyLen = strLen(pe.peKey);
-                    let kOk = isUnsatHdr && strLen(txt) >= 6 + keyLen && strSlice(txt, 6, 6 + keyLen) == pe.peKey;
-                    let eLen = txt == pe.peExpected;
-                    (true, parsedTag, kOk, eLen)
+                    let n = strLen(txt);
+                    let parsedTag = if (n >= 6 && strSlice(txt, 0, 6) == "unsat ") PrtUnsat else PrtOtherOrMissing;
+                    let kOk = n >= 6 + keyLen && strSlice(txt, 6, 6 + keyLen) == pe.peKey;
+                    let eLen = n == expectedLen;
+                    let lfOk = n >= 1 && strSlice(txt, n - 1, n) == "\n";
+                    (true, parsedTag, kOk, eLen, lfOk)
                 },
             };
             hit <- acceptVerifyProofRecord(
@@ -191,6 +215,7 @@ pub def hasProof(entry: Option ProofEntry): Bool = match entry {
                 tag,
                 keyOk,
                 exactLen,
+                endsLf,
                 pe.peQueryTimeoutMs
             )
         });
@@ -203,6 +228,6 @@ pub def hasProof(entry: Option ProofEntry): Bool = match entry {
 /// Low-level atomic proof writer invoked exclusively by `verify.solver.workers.maybePublishQueryAnswer`
 /// after `cache_store.cas_kernel.shouldPublishVerifyProof` approves publication.
 pub def publishProof(entry: Option ProofEntry): Void = match entry {
-    Some(pe) -> writeFileAtomicQuiet(pe.pePath, pe.peExpected),
+    Some(pe) -> writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "\n"),
     None -> (),
 }

@@ -7,6 +7,8 @@
 #   T3. Timeout soundness: `unknown`/`timeout` never publishes stale entries; `unsat`
 #       proved at 5000ms is reused at 15000ms and 2000ms with 0 Z3 calls.
 #   T4. Same-wave duplicate `Sat` model preservation when `modelDecls` differ (`SIDRA_JOBS=1` & `4`).
+#   T5. BV->NIA fallback binds a fresh `proofEntry` to the actual NIA solver/logic/body
+#       (never inherits the BV key; fails closed when NIA `--version` fails; invalidates on Z3 version change).
 set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
@@ -249,7 +251,7 @@ cached_fn, solved_fn = parse_stats(r_fn.stderr)
 assert cached_fn == 1 and solved_fn == 0 and spy_checks(log_b) == 0, (cached_fn, solved_fn, spy_checks(log_b))
 
 # Direct probe on verify.solver.session: raw SMT2 non-collision (`|0|` vs `0`, `x` vs `|x|`)
-# and strict rejection of malformed on-disk `.proved` records (wrong tag, wrong key, trailing byte).
+# and strict rejection of malformed on-disk `.proved` records (each disjoint field tested independently).
 cache_probe = tmp / "cache_probe"
 probe_code = """
 use std.option.{Some, None}
@@ -260,13 +262,13 @@ def main(): Void = {
     let s = solverSession("z3", None, true);
     let f_quoted_zero_unsat = "(declare-const |0| Int)\\n(assert (distinct |0| |0|))\\n";
     let f_int_zero_sat      = "(declare-const |0| Int)\\n(assert (distinct |0| 0))\\n";
-    let f_plain_x_sat       = "(declare-const x Int)\\n(declare-const |x| Int)\\n(assert (distinct x |x|))\\n";
-    let f_plain_x_unsat     = "(declare-const x Int)\\n(declare-const |x| Int)\\n(assert (distinct x x))\\n";
+    let f_quoted_x_raw      = "(declare-const x Int)\\n(assert (distinct x |x|))\\n";
+    let f_plain_x_raw       = "(declare-const x Int)\\n(assert (distinct x x))\\n";
 
     let e1 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_zero_unsat, false);
     let e2 = proofEntry(s, "z3", 5000, "QF_LIA", f_int_zero_sat, false);
-    let e3 = proofEntry(s, "z3", 5000, "QF_LIA", f_plain_x_sat, false);
-    let e4 = proofEntry(s, "z3", 5000, "QF_LIA", f_plain_x_unsat, false);
+    let e3 = proofEntry(s, "z3", 5000, "QF_LIA", f_quoted_x_raw, false);
+    let e4 = proofEntry(s, "z3", 5000, "QF_LIA", f_plain_x_raw, false);
 
     publishProof(e1);
     publishProof(e4);
@@ -276,21 +278,33 @@ def main(): Void = {
     let no_e3 = !hasProof(e3);
     let ok_e4 = hasProof(e4);
 
-    // Check malformed on-disk records are rejected by acceptVerifyProofRecord.
-    let (bad_tag_rej, bad_key_rej, bad_len_rej) = match e1 {
+    // Check every disjoint field of on-disk record parsing independently:
+    //   r1: equal-length wrong tag ("sat   ")
+    //   r2: equal-length wrong key
+    //   r3: equal-length wrong trailing byte ("X" instead of LF)
+    //   r4: short by 1 byte (missing LF)
+    //   r5: trailing non-LF extra byte
+    //   r6: trailing extra LF (ends with LF, wrong length)
+    let all_bad_rejected = match e1 {
         Some(pe) -> {
-            writeFileAtomicQuiet(pe.pePath, "sat " + pe.peKey + "\\n");
+            writeFileAtomicQuiet(pe.pePath, "sat   " + pe.peKey + "\\n");
             let r1 = !hasProof(e1);
             writeFileAtomicQuiet(pe.pePath, "unsat 0000000000000000000000000000000000000000000000000000000000000000\\n");
             let r2 = !hasProof(e1);
-            writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "\\nextra");
+            writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "X");
             let r3 = !hasProof(e1);
-            (r1, r2, r3)
+            writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey);
+            let r4 = !hasProof(e1);
+            writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "\\nx");
+            let r5 = !hasProof(e1);
+            writeFileAtomicQuiet(pe.pePath, "unsat " + pe.peKey + "\\n\\n");
+            let r6 = !hasProof(e1);
+            r1 && r2 && r3 && r4 && r5 && r6
         },
-        None -> (false, false, false),
+        None -> false,
     };
 
-    if (ok_e1 && no_e2 && no_e3 && ok_e4 && bad_tag_rej && bad_key_rej && bad_len_rej) {
+    if (ok_e1 && no_e2 && no_e3 && ok_e4 && all_bad_rejected) {
         printLn("RAW_CAS_PROBE_OK")
     } else {
         printLn("RAW_CAS_PROBE_FAIL")
@@ -370,6 +384,18 @@ t4_file.write_text(
     encoding="utf-8",
 )
 
+r_sat_ref = run_verify(
+    bin_a,
+    tmp,
+    cache_t4,
+    ["--no-project", "--no-cache", "--solver", "z3", "--json", str(t4_file)],
+    jobs=1,
+)
+assert r_sat_ref.returncode != 0, (r_sat_ref.stdout, r_sat_ref.stderr)
+ref_data = json.loads(r_sat_ref.stdout)
+ref_by_fn = {ob["fn"]: ob for ob in ref_data["obligations"]}
+assert "extra_unused" in ref_by_fn["bad_two"]["counterexample"], ref_by_fn["bad_two"]
+
 for jobs in (1, 4):
     r_sat = run_verify(
         bin_a,
@@ -386,11 +412,142 @@ for jobs in (1, 4):
     for fn_name in ("bad_one", "bad_two", "bad_y"):
         ce = by_fn[fn_name].get("counterexample")
         assert ce is not None and len(ce) > 0, f"jobs={jobs} dropped counterexample for {fn_name}: {by_fn[fn_name]}"
+        assert set(ce.keys()) == set(ref_by_fn[fn_name]["counterexample"].keys()), (jobs, fn_name, ce, ref_by_fn[fn_name]["counterexample"])
     assert "x" in by_fn["bad_one"]["counterexample"], by_fn["bad_one"]
-    assert "x" in by_fn["bad_two"]["counterexample"], by_fn["bad_two"]
+    assert "x" in by_fn["bad_two"]["counterexample"] and "extra_unused" in by_fn["bad_two"]["counterexample"], by_fn["bad_two"]
     assert "y" in by_fn["bad_y"]["counterexample"], by_fn["bad_y"]
     c_sat, _ = parse_stats(r_sat.stderr)
     assert c_sat == 0, f"sat fan-out must never count as cached unsat hit (jobs={jobs}): {r_sat.stderr}"
     assert not list(cache_t4.rglob("*.proved")), "sat queries must never publish .proved files"
 print("OK [verify_smt2_cas/T4_same_wave_sat_model_preservation]")
+
+# ---------------------------------------------------------------------------
+# T5: BV->NIA fallback proofEntry attribution & solver version discipline
+# ---------------------------------------------------------------------------
+t5_dir = tmp / "t5_fallback"
+t5_dir.mkdir(parents=True, exist_ok=True)
+t5_file = t5_dir / "mul.sdr"
+t5_file.write_text(
+    "verified def twice(x: Int): Int\n"
+    "    ensures r -> r == x + x\n"
+    "= x * 2\n",
+    encoding="utf-8",
+)
+
+
+def write_exec(p: Path, content: str) -> None:
+    p.write_text(content, encoding="utf-8")
+    p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+# T5a: BV mock returns unknown, fallback Z3 --version fails -> 0 .proved files written, both runs solve QF_NIA.
+t5a_bin = t5_dir / "bin_t5a"
+t5a_bin.mkdir(parents=True, exist_ok=True)
+t5a_cache = t5_dir / "cache_t5a"
+t5a_trace = t5_dir / "trace_t5a.log"
+write_exec(
+    t5a_bin / "bitwuzla",
+    f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"mock-BV-1\"; exit 0; fi\n"
+    f"echo \"BV unknown\" >> \"{t5a_trace}\"\necho unknown\n",
+)
+write_exec(
+    t5a_bin / "z3",
+    f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"Z3 version requested\" >> \"{t5a_trace}\"; exit 1; fi\n"
+    f"echo \"Z3 solve\" >> \"{t5a_trace}\"\nexec \"{real_z3}\" \"$@\"\n",
+)
+env_t5a = os.environ.copy()
+env_t5a["PATH"] = f"{t5a_bin}:{os.environ.get('PATH', '')}"
+env_t5a["SIDRA_CACHE_DIR"] = str(t5a_cache)
+env_t5a["SIDRA_CACHE_STATS"] = "1"
+env_t5a["SIDRA_JOBS"] = "1"
+env_t5a.pop("SIDRA_NO_CAS", None)
+
+for to_ms in ("2000", "9000"):
+    t5a_trace.write_text("", encoding="utf-8")
+    r_fb = subprocess.run(
+        [str(bin_a), "verify", "--no-project", "--json", "--timeout", to_ms, str(t5_file)],
+        cwd=str(t5_dir),
+        env=env_t5a,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert r_fb.returncode == 0, (to_ms, r_fb.stdout, r_fb.stderr)
+    fb_data = json.loads(r_fb.stdout)
+    assert fb_data["obligations"][0]["logic"] == "QF_NIA", (to_ms, fb_data)
+    tr = t5a_trace.read_text(encoding="utf-8")
+    assert "BV unknown" in tr and "Z3 version requested" in tr and "Z3 solve" in tr, (to_ms, tr)
+    assert not list(t5a_cache.rglob("*.proved")), f"fallback without Z3 version must not persist proofs: {list(t5a_cache.rglob('*.proved'))}"
+
+# T5b: BV mock returns unknown, fallback Z3 has valid version -> persists ONLY NIA key, reuses on hit, misses on Z3 version change.
+t5b_bin = t5_dir / "bin_t5b"
+t5b_bin.mkdir(parents=True, exist_ok=True)
+t5b_cache = t5_dir / "cache_t5b"
+t5b_trace = t5_dir / "trace_t5b.log"
+t5b_ver_file = t5_dir / "z3_ver.txt"
+t5b_ver_file.write_text("mock-Z3-v1", encoding="utf-8")
+write_exec(
+    t5b_bin / "bitwuzla",
+    f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"mock-BV-1\"; exit 0; fi\n"
+    f"echo \"BV unknown\" >> \"{t5b_trace}\"\necho unknown\n",
+)
+write_exec(
+    t5b_bin / "z3",
+    f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then cat \"{t5b_ver_file}\"; echo; exit 0; fi\n"
+    f"echo \"Z3 solve\" >> \"{t5b_trace}\"\nexec \"{real_z3}\" \"$@\"\n",
+)
+env_t5b = env_t5a.copy()
+env_t5b["PATH"] = f"{t5b_bin}:{os.environ.get('PATH', '')}"
+env_t5b["SIDRA_CACHE_DIR"] = str(t5b_cache)
+
+# Cold run at 2000ms: BV unknown -> NIA solves once and persists 1 NIA .proved file.
+t5b_trace.write_text("", encoding="utf-8")
+r_b1 = subprocess.run(
+    [str(bin_a), "verify", "--no-project", "--json", "--timeout", "2000", str(t5_file)],
+    cwd=str(t5_dir),
+    env=env_t5b,
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
+assert r_b1.returncode == 0, (r_b1.stdout, r_b1.stderr)
+assert json.loads(r_b1.stdout)["obligations"][0]["logic"] == "QF_NIA"
+tr_b1 = t5b_trace.read_text(encoding="utf-8")
+assert "BV unknown" in tr_b1 and "Z3 solve" in tr_b1, tr_b1
+proved_v1 = list(t5b_cache.rglob("*.proved"))
+assert len(proved_v1) == 1, proved_v1
+
+# Warm run at 9000ms with same Z3 version: BV still unknown (not mis-cached under BV!), NIA hits CAS with 0 Z3 solve calls and reports QF_NIA.
+t5b_trace.write_text("", encoding="utf-8")
+r_b2 = subprocess.run(
+    [str(bin_b), "verify", "--no-project", "--json", "--timeout", "9000", str(t5_file)],
+    cwd=str(t5_dir),
+    env=env_t5b,
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
+assert r_b2.returncode == 0, (r_b2.stdout, r_b2.stderr)
+assert json.loads(r_b2.stdout)["obligations"][0]["logic"] == "QF_NIA"
+tr_b2 = t5b_trace.read_text(encoding="utf-8")
+assert "BV unknown" in tr_b2 and "Z3 solve" not in tr_b2, tr_b2
+
+# Version change on fallback Z3 -> NIA key changes -> must re-solve and publish a 2nd proof file.
+t5b_ver_file.write_text("mock-Z3-v2", encoding="utf-8")
+t5b_trace.write_text("", encoding="utf-8")
+r_b3 = subprocess.run(
+    [str(bin_b), "verify", "--no-project", "--json", "--timeout", "9000", str(t5_file)],
+    cwd=str(t5_dir),
+    env=env_t5b,
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
+assert r_b3.returncode == 0, (r_b3.stdout, r_b3.stderr)
+assert json.loads(r_b3.stdout)["obligations"][0]["logic"] == "QF_NIA"
+tr_b3 = t5b_trace.read_text(encoding="utf-8")
+assert "BV unknown" in tr_b3 and "Z3 solve" in tr_b3, tr_b3
+proved_v2 = list(t5b_cache.rglob("*.proved"))
+assert len(proved_v2) == 2, proved_v2
+print("OK [verify_smt2_cas/T5_bv_to_nia_fallback_key_attribution]")
 PYEOF
