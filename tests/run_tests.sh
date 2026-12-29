@@ -37355,6 +37355,10 @@ done
 echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA match-scrutinee/indirect-arg gate, incremental tailrec escape, two-level ? From caps, instance-scoped Pass 7 recheck & SCC field/Mul recheck verified"
 PASS=$((PASS + 1))
 
+# 131j. Pass 7 forward-capability recheck precision & soundness (polymorphic concept callers vs forward placeholders)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/fwdcap_poly_recheck.sh
+PASS=$((PASS + 1))
+
 # 132. Directional capability flow `flow(actual, expected)` & ADT parameter variance (Step 2) (Part 1/3)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/auto_concept_step2.sh --part 1
 PASS=$((PASS + 1))
