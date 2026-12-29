@@ -32882,6 +32882,89 @@ assert len(rev_defs) == 1 and "joinrec" in rev_defs[0], "revLoop<ImmBytes> must 
 assert not re.search(r'\bcall\b[^\n]*@[^(\n]*revLoop', rev_defs[0]), "revLoop<ImmBytes> must have zero self-call"
 print("OK: P6.5 mixed-program selective precomputed Perceus reuse (JOBS=1/4 parity + revLoop joinrec) verified")
 PYEOF
+# Owned-param metadata preservation (`collectOwnedParamFns` over final `newFns`) across
+# `--dev`, `-g`, and `-O2`: dynamic string `hash(intToStr(i))` must retain 0 leaked bytes
+# across consecutive 10,000-iteration batches.
+cat > "$T100_DIR/hash_owned_param_balance.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.hash.{hash}
+use sys.gc.{trim}
+extern "rc_live_bytes" def liveBytes(): Int
+def sample(n: Int): Int = for (i = 0, total = 0) {
+    if (i < n) continue(i + 1, total ^ hash(intToStr(i)))
+    else total
+}
+pub def main(): Void = {
+    let start = sample(100);
+    trim();
+    let a = liveBytes();
+    let x = sample(10000);
+    trim();
+    let b = liveBytes();
+    let y = sample(10000);
+    trim();
+    let c = liveBytes();
+    printLn(intToStr(b - a) + "/" + intToStr(c - b) + "/" + intToStr(start ^ x ^ y))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_dev$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_dev" "0/0/701966203" "$("$T100_DIR/hash_bal_dev$EXE_EXT")"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_dbg$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_dbg" "0/0/701966203" "$("$T100_DIR/hash_bal_dbg$EXE_EXT")"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_o2$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_o2" "0/0/701966203" "$("$T100_DIR/hash_bal_o2$EXE_EXT")"
+# Direct-caller cyclic-summary invalidation regression: `take1` borrows `immArrayGet(arr, 1)`
+# into lowered `seekBox` (`rbtCyclicFns` transition) and must be invalidated & refreshed
+# identically across `JOBS=1/4` (preserving non-cyclic borrow extension in `take1`).
+cat > "$T100_DIR/callee_dep_invalidation.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+use std.conc.{fiberSpawn, fiberAwait}
+data ResultList { Stop, Step(Int, ResultList) }
+pub def seekBox(xs: List ForeignPtr, n: Int): ResultList = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> if (n <= 0) Step(n, Stop) else seekBox(t, n - 1),
+}
+pub def take1(xs: List ForeignPtr, n: Int): ResultList = {
+    let arr = arrayFreeze(arrayNew(2, xs));
+    let y = immArrayGet(arr, 1);
+    seekBox(y, n)
+}
+pub def recTake1(xs: List ForeignPtr, n: Int, k: Int): ResultList =
+    if (k > 0) recTake1(xs, n, k - 1)
+    else {
+        let arr = arrayFreeze(arrayNew(2, xs));
+        let y = immArrayGet(arr, 1);
+        seekBox(y, n)
+    }
+pub def main(): Void = {
+    let r = fiberAwait(fiberSpawn(() -> {
+        let xs = for (i = 15000, acc = Nil) {
+            if (i == 0) acc else continue(i - 1, Cons(foreignAlloc(1), acc))
+        };
+        let a = match take1(xs, 14999) { Stop -> 1, Step(v, _) -> v };
+        let b = match recTake1(xs, 14999, 2) { Stop -> 1, Step(v, _) -> v };
+        a + b
+    }));
+    printLn(intToStr(r))
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_j4.ll"
+cmp -s "$T100_DIR/callee_dep_j1.ll" "$T100_DIR/callee_dep_j4.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_o2$EXE_EXT"
+assert_eq "p65_callee_dep_invalidation_128k" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/callee_dep_o2$EXE_EXT")"
+"$PYTHON" - "$T100_DIR/callee_dep_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+sb = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', ir, re.M | re.S)
+tk = re.findall(r'^define [^\n]*@[^(\n]*take1[^\n]*\n(.*?^\})', ir, re.M | re.S)
+rtk = re.findall(r'^define [^\n]*@[^(\n]*recTake1[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(sb) == 1 and "joinrec" in sb[0] and not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb[0]), "seekBox must lower to joinrec"
+assert len(tk) == 1 and re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox[^\n]*\bnoinline\b', tk[0]), f"take1 must observe seekBox leaving rbtCyclicFns (noinline):\n{tk[0]}"
+assert len(rtk) == 1 and re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox[^\n]*\bnoinline\b', rtk[0]), f"Wave-1 self-tail-rec caller recTake1 must be invalidated after seekBox leaves rbtCyclicFns (noinline):\n{rtk[0]}"
+print("OK: P6.5 ownedParamFns balance (dev/dbg/O2) & direct-caller cyclic-summary invalidation (take1 + Wave-1 recTake1) verified")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.

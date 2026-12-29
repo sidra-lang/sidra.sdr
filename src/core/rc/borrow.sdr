@@ -2255,6 +2255,118 @@ pub def inferRcBorrowsIncremental(
 pub def inferRcBorrowsWithExports(ctx: RcClassifyCtx, devAllOwned: Bool, cliExportNames: List String): RcBorrowTable =
     inferRcBorrowsIncrementalWithExports(ctx, devAllOwned, cliExportNames, None, None, None)
 
+def borrowModesEqLocal(a: List BorrowMode, b: List BorrowMode): Bool = match (a, b) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> x == y && borrowModesEqLocal(xr, yr),
+    _ -> false,
+}
+
+def borrowTermCallsFn(target: String, tm: TaggedTerm): Bool = {
+    let hit = cell false;
+    let rec = (t: TaggedTerm) -> if (!@hit) {
+        match t.tnode {
+            TmApplyDir(vd, _) if (vd.vname == target) -> hit <- true,
+            _ -> (),
+        };
+        if (!@hit) eachChild(t, rec)
+    };
+    rec(tm);
+    @hit
+}
+
+// Fast local borrow refresh for leaf self-tail-recursive functions lowered to `joinrec`
+// under `trForeignPtrBackedgeSafe` (zero non-self calls, zero closures):
+// Checks each lowered function locally in O(|lowered|): if it is no longer self-recursive
+// AND its freshly inferred parameter borrow modes match `oldBorrows.rbtFnParamModes`,
+// updates only `rbtCyclicFns` (removing the lowered leaf functions) with zero full-program
+// call-graph/SCC/borrow rebuild. Otherwise returns `None` so the caller falls back to full
+// `inferRcBorrowsWithExports`.
+pub def tryLocalRefreshBorrowsForLoweredLeafFns(
+    ctx: RcClassifyCtx,
+    oldBorrows: RcBorrowTable,
+    loweredNames: List String,
+    cliExportNames: List String
+): Option RcBorrowTable = {
+    let prog = ctx.rccProg;
+    let coreCtorSet: Map String Bool = mapNew();
+    forEach(prog.coreCtors, ((fnm, _)) -> mapInsert(coreCtorSet, fnm, true));
+    let cliExportSet: Map String Bool = mapNew();
+    forEach(cliExportNames, nm -> mapInsert(cliExportSet, nm, true));
+
+    let allOk = cell true;
+    forEach(loweredNames, fnm -> if (@allOk) {
+        match mapGet(prog.coreFns, fnm) {
+            None -> allOk <- false,
+            Some(fd) ->
+                if (borrowTermCallsFn(fnm, fd.fnBody)) {
+                    allOk <- false
+                } else {
+                    let oldModes = mapGet(oldBorrows.rbtFnParamModes, fnm) ?? Nil;
+                    let pins = mapGet(oldBorrows.rbtFnPinnedBorrowed, fnm) ?? Nil;
+                    let isClsEntry = mapContains(oldBorrows.rbtClosureEntries, fnm);
+                    let isMain = fnm == "main";
+                    let isCoreCtor = mapContains(coreCtorSet, fnm);
+                    let stripped = stripRootPrefixB(fnm);
+                    let isCliExport = mapContains(cliExportSet, fnm) || mapContains(cliExportSet, stripped);
+
+                    let initRev: Cell (List BorrowMode) = cell Nil;
+                    let pCur = cell pins;
+                    forEach(fd.fnParams, (p: VarDecl) -> {
+                        let pin = match @pCur { Cons(b, r) -> { pCur <- r; b }, Nil -> false };
+                        let rcm = rcTypeMode(ctx, schemeBody(p.vscm));
+                        let im = rcBorrowInitialParamMode(
+                            rcm, isMain, isCoreCtor, isCliExport, false,
+                            isClsEntry, false, pin
+                        );
+                        initRev <- Cons(im, @initRev)
+                    });
+                    let initModes = listRev(@initRev);
+
+                    let pMap: Map String Int = mapNew();
+                    let pi = cell 0;
+                    forEach(fd.fnParams, (p: VarDecl) -> {
+                        mapInsert(pMap, p.vname, @pi);
+                        pi <- @pi + 1
+                    });
+                    let reuseMask = cell 0;
+                    let retMode = rcTypeMode(ctx, match schemeBody(fd.fnScm) { TyArr(_, _, _, rt) -> rt, _ -> TyVoid });
+                    let (_, allConsMask) = scanParamDemandsMaskRec(
+                        ctx, fnm, oldBorrows.rbtFnParamModes, pMap, mapNew(), initialRegionListForFn(ctx, fnm),
+                        mapNew(), 0, fd.fnBody, 0, retMode != RcNone, false, 0, reuseMask
+                    );
+                    let promoteMask = @reuseMask | allConsMask;
+
+                    let nextRev: Cell (List BorrowMode) = cell Nil;
+                    let pCur2 = cell pins;
+                    let ki = cell 0;
+                    forEach(initModes, (cm: BorrowMode) -> {
+                        let k = @ki;
+                        let pin = match @pCur2 { Cons(b, r) -> { pCur2 <- r; b }, Nil -> false };
+                        let pinned = isClsEntry || pin;
+                        let mustOwn = k >= 0 && k < 62 && (promoteMask & (1 << k)) != 0;
+                        nextRev <- Cons(rcParamPromote(cm, pinned, mustOwn), @nextRev);
+                        ki <- k + 1
+                    });
+                    let newModes = listRev(@nextRev);
+                    if (!borrowModesEqLocal(oldModes, newModes)) allOk <- false
+                },
+        }
+    });
+    if (!@allOk) None
+    else {
+        let newCyclic = mapClone(oldBorrows.rbtCyclicFns);
+        forEach(loweredNames, fnm -> { let _ = mapRemove(newCyclic, fnm); () });
+        Some(RcBorrowTable {
+            rbtFnParamModes: oldBorrows.rbtFnParamModes,
+            rbtFnPinnedBorrowed: oldBorrows.rbtFnPinnedBorrowed,
+            rbtClosureEntries: oldBorrows.rbtClosureEntries,
+            rbtFnWritesRcCell: oldBorrows.rbtFnWritesRcCell,
+            rbtCyclicFns: newCyclic,
+            rbtFnDirectLocalCells: oldBorrows.rbtFnDirectLocalCells,
+        })
+    }
+}
+
 pub def inferRcBorrowsWithMode(ctx: RcClassifyCtx, devAllOwned: Bool): RcBorrowTable =
     inferRcBorrowsIncremental(ctx, devAllOwned, None, None, None)
 

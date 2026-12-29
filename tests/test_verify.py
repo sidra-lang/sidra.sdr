@@ -4547,6 +4547,9 @@ def _submit_d1_rc_scope_demote(
         "rcPostPerceusBranchMerge",
         "rcTailRecO2ShouldLower",
         "rcDeferredTailRecReusePrecomputed",
+        "rcDeferredTailRecDepEdgeStep",
+        "rcDeferredCalleeSummaryChanged",
+        "rcOwnedParamSummaryStep",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4777,6 +4780,42 @@ def _submit_d1_rc_scope_demote(
             "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
             "= hasPrecomputed && !fnLowered && !ownSummaryChanged && true",
             "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_dep_edge_ignores_direct_call",
+            "= accDirty || ((edgeKind == DdeDirectCall || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "= accDirty || ((false || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "rcDeferredTailRecDepEdgeStep",
+        ),
+        (
+            "deferred_dep_edge_ignores_closure_entry",
+            "= accDirty || ((edgeKind == DdeDirectCall || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "= accDirty || ((edgeKind == DdeDirectCall || false) && targetInChanged)",
+            "rcDeferredTailRecDepEdgeStep",
+        ),
+        (
+            "deferred_callee_summary_ignores_cyclic",
+            "= paramModesChanged || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "= paramModesChanged || writesRcCellChanged || false || closureEntryChanged || regionCalleeChanged",
+            "rcDeferredCalleeSummaryChanged",
+        ),
+        (
+            "deferred_callee_summary_ignores_param_modes",
+            "= paramModesChanged || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "= false || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "rcDeferredCalleeSummaryChanged",
+        ),
+        (
+            "owned_param_summary_ignores_owned",
+            "= accHasOwned || slotMode == BmOwned",
+            "= accHasOwned",
+            "rcOwnedParamSummaryStep",
+        ),
+        (
+            "owned_param_summary_marks_borrowed_owned",
+            "= accHasOwned || slotMode == BmOwned",
+            "= accHasOwned || slotMode != BmNone",
+            "rcOwnedParamSummaryStep",
         ),
         (
             "eb_depth_eq_join",
