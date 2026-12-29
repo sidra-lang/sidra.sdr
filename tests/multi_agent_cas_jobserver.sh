@@ -508,6 +508,29 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         d_fd64_def = json.loads(r_fd64_def.stdout)
         assert d_fd64_def["ok"] is True and d_fd64_def["proved"] == 80 and d_fd64_def["failed"] == 0, d_fd64_def
 
+    # (i-c) ulimit -n 94 with SIDRA_JOBS=12, SIDRA_MAX_GLOBAL_JOBS=12, 80 cold VCs x3 (real Z3)
+    for run_idx in range(3):
+        r94_env = dict(os.environ,
+            SIDRA_CACHE_DIR=str(tmp / f"lowfd94_12_cas_{run_idx}"),
+            SIDRA_JOBSERVER_DIR=str(tmp / f"lowfd94_12_js_{run_idx}"),
+            SIDRA_JOBS="12",
+            SIDRA_MAX_GLOBAL_JOBS="12",
+            SIDRA_CACHE_NO_AUTO_GC="1",
+        )
+        for k in ("XDG_CACHE_HOME", "SIDRA_NO_CAS"):
+            r94_env.pop(k, None)
+        r_fd94_12 = subprocess.run(
+            [str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(lowfd_src)],
+            cwd=tmp, env=r94_env, capture_output=True, text=True, timeout=90,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (94, max(94, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))),
+        )
+        assert r_fd94_12.returncode == 0, (
+            f"Final FD-budget regression at ulimit -n 94 (JOBS=12, SLOTS=12) run {run_idx + 1}/3:\n"
+            f"{r_fd94_12.stdout}\n{r_fd94_12.stderr}"
+        )
+        d_fd94_12 = json.loads(r_fd94_12.stdout)
+        assert d_fd94_12["ok"] is True and d_fd94_12["proved"] == 80 and d_fd94_12["failed"] == 0, d_fd94_12
+
     # (ii) macOS default ulimit -n 256 with 300 distinct cold VCs (single worker, single global slot)
     lots300_src = tmp / "lots300.sdr"
     make_n_cold_vcs(lots300_src, 300)
@@ -554,7 +577,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     print(
         f"PASS [verify_global_cas_single_flight]: 4-dir cold checks={vcold_checks}/8, "
         f"mixed JOBS=1/2 checks={mixed_checks}/8, 5th-dir warm=0 ({dt_vwarm * 1000:.1f}ms), 1-fn edit=1, "
-        f"low-fd(64/80 & 256/300) OK, same-wave dup checks={rep_checks}/1"
+        f"low-fd(64/80, 94/80@12 & 256/300) OK, same-wave dup checks={rep_checks}/1"
     )
 
     # =========================================================================

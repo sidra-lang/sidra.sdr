@@ -1902,6 +1902,13 @@ def _submit_d1_tasks(
             ["--fn", "planPreLockKeyClaim"],
         ),
         (
+            "planPreLockKeyClaim_always_defer",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaDeferBudget",
+            ["--fn", "planPreLockKeyClaim"],
+        ),
+        (
             "computeVerifyWaveFdBudget_exceeds_nofile",
             repo_root / "src" / "cache_store" / "cas_kernel.sdr",
             "    let maxStripes =\n        if (remForStripes < 1) 1\n        else if (remForStripes > 24) 24\n        else remForStripes;",
