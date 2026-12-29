@@ -4532,6 +4532,7 @@ def _submit_d1_rc_scope_demote(
         "rcSharedClosureReclassify",
         "rcLetBorrowSafeAcrossRec",
         "rcLetSuffixHasRecTailStep",
+        "rcTailRecParamSlotPlan",
         "rcTypeGraphCanCache",
         "rcTypeGraphClassifyNode",
         "rcTypeGraphMergeChild",
@@ -4601,6 +4602,24 @@ def _submit_d1_rc_scope_demote(
             "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
             "= false || (fnIsCyclic && rhsHasCyclicCall)",
             "rcLetSuffixHasRecTailStep",
+        ),
+        (
+            "tailrec_slot_plan_both_entries_use_first",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard || seenBefore, 0, needsPhi && !isWildcard && !seenBefore)",
+            "rcTailRecParamSlotPlan",
+        ),
+        (
+            "tailrec_slot_plan_body_reads_last_dup",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard)",
+            "rcTailRecParamSlotPlan",
+        ),
+        (
+            "tailrec_slot_plan_skip_dup_outer_rename",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "rcTailRecParamSlotPlan",
         ),
         (
             "type_graph_cache_provisional_false",
@@ -4691,6 +4710,12 @@ def _submit_d1_rc_scope_demote(
             "            else if (tc == PpcDrop || ec == PpcDrop) PpcDrop",
             "            else if (tc == PpcDrop && ec == PpcDrop) PpcDrop",
             "rcPostPerceusIfMerge",
+        ),
+        (
+            "post_perceus_let_needs_val_ignores_ensures",
+            "    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet) || isEnsuresBinder,",
+            "    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet),",
+            "rcPostPerceusLetNeedsVal",
         ),
         (
             "post_perceus_let_step_ignores_ret_drop",
@@ -4993,6 +5018,77 @@ def _submit_d1_rc_scope_demote(
             ),
         ]:
             pool.submit(_run_pp_adt_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pp_adt:{mname}", weight=10)
+
+    # Relational proof over `rcTailRecParamNeedsLoopPhi` + `rcTailRecParamSlotPlan`:
+    # For any two duplicate-named parameter slots `i < j` with arbitrary types `(tyI, tyJ)`,
+    # proves per-slot positional entry-type identity and first-visible body binding preservation,
+    # plus 2 negative relational mutants (both entries from first slot; body reading last slot).
+    dup_param_rel_src = (
+        "use core.rc.kernel.{rcTailRecParamNeedsLoopPhi, rcTailRecParamSlotPlan}\n"
+        "def checkDupParamPair(i: Int, j: Int, tyI: Int, tyJ: Int, varI: Bool, varJ: Bool): Bool\n"
+        "    requires i >= 0 && j > i\n"
+        "    ensures r -> r\n"
+        "= {\n"
+        "    let phiI = rcTailRecParamNeedsLoopPhi(varI, false);\n"
+        "    let phiJ = rcTailRecParamNeedsLoopPhi(varJ, false);\n"
+        "    let (renI, entI, subI) = rcTailRecParamSlotPlan(i, false, false, phiI);\n"
+        "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n"
+        "    let entTyI = if (entI == i) tyI else tyJ;\n"
+        "    let entTyJ = if (entJ == j) tyJ else tyI;\n"
+        "    let bodySlot = if (subJ) j else if (subI) i else -1;\n"
+        "    phiI && phiJ && !renI && renJ\n"
+        "        && entI == i && entJ == j && entI != entJ\n"
+        "        && entTyI == tyI && entTyJ == tyJ\n"
+        "        && bodySlot == i\n"
+        "}\n"
+    )
+
+    def _run_dup_param_rel() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_dup_rel_") as td:
+            p = Path(td) / "dup_rel.sdr"
+            p.write_text(dup_param_rel_src, encoding="utf-8", newline="\n")
+            r = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--fn", "checkDupParamPair",
+                "--json", "--solver", z3_bin, str(p),
+            ])
+            assert r.returncode == 0, f"dup_param_rel failed:\n{r.stdout}\n{r.stderr}"
+            dj = json.loads(r.stdout)
+            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] >= 1, dj
+            _safe_print("PASS [d1_rc_scope_demote:dup_param_rel]: two-slot positional & first-binding invariant proved")
+
+    pool.submit(_run_dup_param_rel, name="d1_rc_scope_demote:dup_param_rel", weight=8)
+
+    if run_mutants:
+        def _run_dup_rel_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert dup_param_rel_src.count(old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_dup_relm_{mname}_") as td:
+                p = Path(td) / "dup_rel.sdr"
+                p.write_text(dup_param_rel_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "checkDupParamPair",
+                    "--json", "--solver", z3_bin, str(p),
+                ])
+                assert rm.returncode == 1, f"dup_rel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+        for mname, old_s, new_s in [
+            (
+                "rel_both_entries_use_first_slot",
+                "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
+                "    let (renJ, _, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n    let entJ = entI;\n",
+            ),
+            (
+                "rel_body_reads_last_dup_slot",
+                "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
+                "    let (renJ, entJ, _) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n    let subJ = phiJ;\n",
+            ),
+        ]:
+            pool.submit(_run_dup_rel_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:dup_rel:{mname}", weight=8)
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:

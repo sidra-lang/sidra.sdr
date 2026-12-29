@@ -28,7 +28,7 @@ use core.{
 use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
 use core.rc.kernel.{
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
-    rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
+    rcTailRecParamNeedsLoopPhi, rcTailRecParamSlotPlan, rcTailRecFreshNameStep,
     rcTypeIsUnownedPtr, rcTailRecForeignPtrBackedgeSafe,
     PostPerceusLeafKind, PplRcDrop, PplFreeTok, PplUnitLit, PplSelfTailCall, PplRetVar, PplCompute,
     PostPerceusCleanup, PpcDrop,
@@ -550,12 +550,12 @@ def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
     eachChild(tm, c -> collectAllTermIds(c, used))
 }
 
-def allocCaptureFreeLoopParam(nextId: () -> Int, baseName: String, used: Map String Bool): String = {
+def allocCaptureFreeParam(nextId: () -> Int, prefix: String, baseName: String, used: Map String Bool): String = {
     let baseId = nextId();
     for (cur = 0) {
         let cand =
-            if (cur == 0) "$tr$lp$" + baseName + "$" + intToStr(baseId)
-            else "$tr$lp$" + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
+            if (cur == 0) prefix + baseName + "$" + intToStr(baseId)
+            else prefix + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
         let collides = mapContains(used, cand);
         let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
         if (accepted) {
@@ -564,6 +564,12 @@ def allocCaptureFreeLoopParam(nextId: () -> Int, baseName: String, used: Map Str
         } else continue(nextAttempt)
     }
 }
+
+def allocCaptureFreeLoopParam(nextId: () -> Int, baseName: String, used: Map String Bool): String =
+    allocCaptureFreeParam(nextId, "$tr$lp$", baseName, used)
+
+def allocCaptureFreeOuterParam(nextId: () -> Int, baseName: String, used: Map String Bool): String =
+    allocCaptureFreeParam(nextId, "$tr$op$", baseName, used)
 
 def allocCaptureFreeLoopLabel(nextId: () -> Int, used: Map String Bool): String = {
     let baseId = nextId();
@@ -620,27 +626,57 @@ pub def tryLowerTailRecFnWithCounter(
                 collectAllTermIds(coreValBody, usedIds);
                 forEach(reqs, r -> collectAllTermIds(r, usedIds));
                 forEach(decs, d -> collectAllTermIds(d, usedIds));
+                forEach(ensResOpt, ((resVd, ensAfter)) -> {
+                    mapInsert(usedIds, resVd.vname, true);
+                    collectAllTermIds(ensAfter, usedIds)
+                });
                 let loopLabel = allocCaptureFreeLoopLabel(nextId, usedIds);
 
+                let outerArr: MutArray VarDecl = arrayNew(
+                    if (paramCount > 0) paramCount else 1,
+                    VarDecl { vname: "", vscm: retScm }
+                );
+                let seenOuter: Map String Bool = mapNew();
+                let cleanOuterRev: Cell (List VarDecl) = cell Nil;
                 let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
                 let renamesRev: Cell (List (String, String)) = cell Nil;
                 let entryArgsRev: Cell (List TaggedTerm) = cell Nil;
+                let slotCell = cell 0;
                 forEach(fd.fnParams, (pvd: VarDecl) -> {
+                    let slotIdx = @slotCell;
+                    slotCell <- slotIdx + 1;
+                    let isWild = pvd.vname == "_";
+                    let seenBefore = !isWild && mapContains(seenOuter, pvd.vname);
                     let isVar = listContainsStr(varyingParams, pvd.vname);
                     let isUniq = countTrParamName(fd.fnParams, pvd.vname) == 1;
                     let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
+                    let (renameOuter, entrySlot, bindSubst) =
+                        rcTailRecParamSlotPlan(slotIdx, isWild, seenBefore, needsPhi);
+                    let outerVd =
+                        if (renameOuter) {
+                            let outerNm = allocCaptureFreeOuterParam(nextId, pvd.vname, usedIds);
+                            VarDecl { vname: outerNm, vscm: pvd.vscm }
+                        } else {
+                            mapInsert(seenOuter, pvd.vname, true);
+                            pvd
+                        };
+                    arraySet(outerArr, slotIdx, outerVd);
+                    cleanOuterRev <- Cons(outerVd, @cleanOuterRev);
                     phiMaskRev <- Cons(needsPhi, @phiMaskRev);
                     if (needsPhi) {
                         let lpNm = allocCaptureFreeLoopParam(nextId, pvd.vname, usedIds);
                         let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
                         loopParamsRev <- Cons(lpVd, @loopParamsRev);
-                        renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
-                        entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) }, @entryArgsRev)
+                        if (bindSubst) renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
+                        let entryVd = arrayGet(outerArr, entrySlot);
+                        entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: entryVd.vscm, tnode: TmVar(entryVd.vname) }, @entryArgsRev)
                     }
                 });
+                let cleanOuterParams = listRev(@cleanOuterRev);
                 let phiMask = listRev(@phiMaskRev);
                 let loopParams = listRev(@loopParamsRev);
+                let renames = listRev(@renamesRev);
                 let entryArgs = listRev(@entryArgsRev);
 
                 let rwBody = rewriteTailSelfCalls(fd.fnName, paramCount, phiMask, loopLabel, retTy, coreValBody);
@@ -650,7 +686,7 @@ pub def tryLowerTailRecFnWithCounter(
                         cStmts -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock(listAppend(cStmts, [rwBody])) },
                     }
                 } else rwBody;
-                let loopBody = substFreeVars(loopInner, @renamesRev, Nil, false);
+                let loopBody = substFreeVars(loopInner, renames, Nil, false);
                 let entryJump = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmJump(loopLabel, entryArgs) };
                 let loopTerm = TaggedTerm {
                     tspan: sp,
@@ -667,7 +703,14 @@ pub def tryLowerTailRecFnWithCounter(
                     Some((resVd, ensAfter)) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(resVd, loopTerm, ensAfter) },
                     None -> loopTerm,
                 };
-                Some(withFunBody(fd, finalBody))
+                Some(FunDef {
+                    fnName: fd.fnName,
+                    fnSpan: fd.fnSpan,
+                    fnScm: fd.fnScm,
+                    fnParams: cleanOuterParams,
+                    fnFvs: fd.fnFvs,
+                    fnBody: finalBody,
+                })
             }
         },
         _ -> None,

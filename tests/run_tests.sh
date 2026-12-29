@@ -32797,6 +32797,63 @@ assert r.returncode == 0, f"nested_blocks_1024 compile failed: {r.stderr}"
 assert dt < 5.0, f"nested_blocks_1024 took {dt:.3f}s (expected linear O(N) scan)"
 print(f"OK: P6.5 nested_blocks_1024 compiled in {dt:.3f}s")
 PYEOF
+# Duplicate-name parameter normalization in `tryLowerTailRecFn` (`joinrec` lowering):
+# Both same-width `(x: Int, x: Int)` and mixed-width `(x: Int, x: Bool)` duplicate parameters
+# must preserve the first-visible binding (`8`) and per-slot entry types across `-O2`,
+# `-O2 --contracts=check`, `--dev`, and `-g`, while lowering to `joinrec` under `-O2`.
+cat > "$T100_DIR/dup_param_same_width.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Int): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> walk(t, x + 1, 99),
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, 20) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+cat > "$T100_DIR/dup_param_mixed_width.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Bool): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> walk(t, x + 1, true),
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, false) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+for dp_case in dup_param_same_width dup_param_mixed_width; do
+    "$SIDRA_BIN" -O2 -e "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2.ll"
+    "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2$EXE_EXT"
+    assert_eq "p65_${dp_case}_o2" "8" "$("$T100_DIR/${dp_case}_o2$EXE_EXT")"
+    "$SIDRA_BIN" -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2_chk$EXE_EXT"
+    assert_eq "p65_${dp_case}_o2_chk" "8" "$("$T100_DIR/${dp_case}_o2_chk$EXE_EXT")"
+    "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_dev$EXE_EXT"
+    assert_eq "p65_${dp_case}_dev" "8" "$("$T100_DIR/${dp_case}_dev$EXE_EXT")"
+    "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_dbg$EXE_EXT"
+    assert_eq "p65_${dp_case}_dbg" "8" "$("$T100_DIR/${dp_case}_dbg$EXE_EXT")"
+done
+"$PYTHON" - "$T100_DIR/dup_param_same_width_o2.ll" "$T100_DIR/dup_param_mixed_width_o2.ll" << 'PYEOF'
+import re, sys
+for path in sys.argv[1:]:
+    ir = open(path, encoding="utf-8").read()
+    defs = re.findall(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert len(defs) == 1, f"expected 1 walk def in {path}, found {len(defs)}"
+    assert "joinrec" in defs[0], f"walk in {path} must lower to joinrec"
+    assert not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), f"walk in {path} must have zero self-call"
+print("OK: P6.5 duplicate-name parameter (same-width & mixed-width) joinrec lowering & 4-mode semantics verified")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.
