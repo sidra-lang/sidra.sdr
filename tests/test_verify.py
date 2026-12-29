@@ -16406,11 +16406,17 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             d_cfn = json.loads(r_cfn.stdout)
             assert d_cfn["ok"] is True and d_cfn["failed"] == 0 and d_cfn["unknown"] == 0 and d_cfn["orphans"] == 0, (core_fn, d_cfn)
 
-        # 2. Negative mutants reusing exact production contracts (asserting ensures/refuted on target fn)
+        # 2. Negative mutants reusing exact production contracts (strictly mutating body after `\n= `, preserving contract header verbatim)
         def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
             block = extract_prod_fn(prod_src, fn_name)
-            assert old_body in block, f"old body not found in {fn_name}:\n{block}"
-            mutated = block.replace(old_body, new_body, 1)
+            eq_idx = block.index("\n= ")
+            contract_hdr = block[:eq_idx]
+            body_part = block[eq_idx:]
+            assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
+            mutated_body = body_part.replace(old_body, new_body, 1)
+            assert mutated_body != body_part, f"body mutation was a no-op in {fn_name}"
+            mutated = contract_hdr + mutated_body
+            assert mutated[:eq_idx] == contract_hdr, f"contract header unexpectedly modified in {fn_name}"
             return (prefix + "\n" + mutated if prefix else mutated).strip() + "\n"
 
         simd_range_prefix = "use std.simd.simdRangeValid\n"
