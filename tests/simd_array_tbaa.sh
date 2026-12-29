@@ -391,13 +391,15 @@ check_oob_case() {
     cat > "$TMP_DIR/oob_${tag}.sdr" << EOF
 use std.simd.{
     F64x4, U8x16, Mask64x4, Mask8x16,
-    zero, splat, iota, (==~), simdMaskFirst, reduceAdd,
+    zero, splat, iota, extract, (==~), simdMaskFirst, reduceAdd,
     simdLoadArr, simdLoadImmArr, simdStoreArr,
     simdLoadArrMasked, simdStoreArrMasked,
     simdLoadBytes, simdStoreBytes, simdLoadBytesMasked, simdStoreBytesMasked,
+    simdLoadBytes4x16, simdLoadImmBytes4U32x4Transpose,
+    simdLoadBytes8StridedU32x8Transpose, simdLoadImmBytes8Strided32U32x8Transpose,
     simdLoadStrMasked
 }
-use std.bytes.{bytesZeroed, bytesGet}
+use std.bytes.{bytesZeroed, bytesGet, bytesFreeze}
 use std.show.show
 def main(): Void = {
     $body
@@ -432,7 +434,11 @@ check_oob_case "mstore_hi" 'let a = arrayNew(5, 1.0); let v: F64x4 = splat(9.0);
 check_oob_case "str_masked_hi" 'let v: U8x16 = simdLoadStrMasked("abc", 2, simdMaskFirst(2), zero()); printLn(show(reduceAdd(v)))'
 check_oob_case "bytes_hi" 'let b = bytesZeroed(16); let v: U8x16 = simdLoadBytes(b, 1); printLn(show(reduceAdd(v)))'
 check_oob_case "bytes_mload_hi" 'let b = bytesZeroed(5); let v: U8x16 = simdLoadBytesMasked(b, 4, simdMaskFirst(2), zero()); printLn(show(reduceAdd(v)))'
-echo "PASS [simd_array_tbaa_oob]: all 10 exact OOB traps verified across Native/JS/WasmGC"
+check_oob_case "bytes4x16_hi" 'let b = bytesZeroed(63); let (v0, _, _, _) = simdLoadBytes4x16(b, 0); printLn(show(reduceAdd(v0)))'
+check_oob_case "immbytes4_u32x4_hi" 'let b = bytesFreeze(bytesZeroed(32)); let (w0, _, _, _) = simdLoadImmBytes4U32x4Transpose(b, 0, 4, 8, 17); printLn(show(extract(w0, 0)))'
+check_oob_case "bytes8_strided_hi" 'let b = bytesZeroed(127); let (w0, _, _, _) = simdLoadBytes8StridedU32x8Transpose(b, 0, 16); printLn(show(extract(w0, 0)))'
+check_oob_case "immbytes8_strided32_hi" 'let b = bytesFreeze(bytesZeroed(255)); let (w0, _, _, _, _, _, _, _) = simdLoadImmBytes8Strided32U32x8Transpose(b, 0, 32); printLn(show(extract(w0, 0)))'
+echo "PASS [simd_array_tbaa_oob]: all 14 exact OOB traps verified across Native/JS/WasmGC"
 
 # ---------------------------------------------------------------------------
 # 4. Internal intrinsic `__gcKeepAlive` rejected in user code
@@ -445,3 +451,193 @@ if "$SIDRA_BIN" check "$TMP_DIR/bad_keepalive.sdr" >/dev/null 2>&1; then
     exit 1
 fi
 echo "PASS [simd_bad_keepalive]: __gcKeepAlive properly restricted to stdlib"
+
+# ---------------------------------------------------------------------------
+# 5. Teddy swizzle/align/anyNonZero & 4-way/8-way U32x4/U32x8 pack/rot/transpose
+#    across Native (-O2, --dev, SIDRA_JOBS=1 vs 4), JS, and WasmGC (-O2, -Oz)
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/simd_teddy_u32_ops.sdr" << 'EOF'
+use std.simd.{
+    U8x16, U8x32, U32x4, U32x8,
+    splat, zero, extract, replace, anyNonZero, (>=~),
+    simdU8x16Swizzle, simdU8x16Shr4, simdU8x16LoNib, simdU8x16Bitmask, simdU8x16NonZeroMask,
+    prev2Bytes16, prev3Bytes16, alignRightBytes16,
+    u8x16FromTwoI64, u8x16FromFourU32, u8x16FromBytes,
+    u32x4Pack, u32x4PackI32, u32x4Rotr, u32x4Rotl, u32x4Transpose4,
+    u32x8Pack, u32x8Rotr, u32x8Rotl,
+    simdLoadBytes4x16, simdLoadImmBytes4x16,
+    simdLoadBytes4U32x4Transpose, simdLoadImmBytes4U32x4Transpose,
+    simdLoadBytes8StridedU32x8Transpose, simdLoadImmBytes8StridedU32x8Transpose,
+    simdLoadBytes8Strided32U32x8Transpose, simdLoadImmBytes8Strided32U32x8Transpose
+}
+use std.bytes.{bytesZeroed, bytesSet, bytesToImm}
+use std.show.show
+
+def boolBit(b: Bool): Int = if (b) 1 else 0
+
+def main(): Void = {
+    // 5a. anyNonZero (128-bit & 256-bit)
+    let z16: U8x16 = zero();
+    let nz16: U8x16 = replace(z16, 15, 1);
+    let z32: U8x32 = zero();
+    let nz32Lo: U8x32 = replace(z32, 3, 7);
+    let nz32Hi: U8x32 = replace(z32, 29, 128);
+    let anyCheck =
+        boolBit(anyNonZero(z16)) * 1
+        + boolBit(anyNonZero(nz16)) * 2
+        + boolBit(anyNonZero(z32)) * 4
+        + boolBit(anyNonZero(nz32Lo)) * 8
+        + boolBit(anyNonZero(nz32Hi)) * 16; // 0 + 2 + 0 + 8 + 16 = 26
+
+    // 5b. Swizzle, nibble split, bitmask, nonZeroMask, prev2/prev3/alignRightBytes16, u8x16From*
+    let tbl = u8x16FromBytes(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
+    let idx = u8x16FromBytes(0, 15, 16, 255, 3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12);
+    let swz = simdU8x16Swizzle(tbl, idx);
+    let swzSum = extract(swz, 0) + extract(swz, 1) + extract(swz, 2) + extract(swz, 3) + extract(swz, 4); // 10+25+0+0+13 = 48
+
+    let raw = u8x16FromTwoI64(0x8000FF017F102345, 0x00810000A55A0F00);
+    let loN = simdU8x16LoNib(raw);
+    let hiN = simdU8x16Shr4(raw);
+    let nibCheck = extract(loN, 0) + extract(hiN, 0) * 16 + extract(loN, 7) + extract(hiN, 7) * 16; // 0x45 + 0x80 = 69 + 128 = 197
+    let bm = simdU8x16Bitmask(raw >=~ splat(128)); // lanes with MSB set: lane 5 (0xFF), 7 (0x80), 11 (0xA5), 14 (0x81) -> (1<<5)|(1<<7)|(1<<11)|(1<<14) = 18592
+    let nzm = simdU8x16NonZeroMask(raw); // non-zero lanes: 0,1,2,3,4,5,7,9,10,11,14 -> 1+2+4+8+16+32+128+512+1024+2048+16384 = 20159
+
+    let prev = u8x16FromFourU32(0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C);
+    let curr = u8x16FromFourU32(0x13121110, 0x17161514, 0x1B1A1918, 0x1F1E1D1C);
+    let p2 = prev2Bytes16(curr, prev);
+    let p3 = prev3Bytes16(curr, prev);
+    let a5 = alignRightBytes16(curr, prev, 5);
+    let a0 = alignRightBytes16(curr, prev, 0);
+    let a16 = alignRightBytes16(curr, prev, 16);
+    let alignCheck =
+        extract(p2, 0) + extract(p2, 1) + extract(p2, 2) // 14+15+16 = 45
+        + extract(p3, 0) + extract(p3, 3)                // 13+16 = 29
+        + extract(a5, 0) + extract(a5, 5)                // 11+16 = 27
+        + extract(a0, 0) + extract(a16, 15);             // 16+15 = 31 -> total 132
+
+    // 5c. U32x4 / U32x8 pack, rotr (0/7/8/12/16/24/32), rotl, transpose4
+    let v4 = u32x4Pack(0x12345678, 0x89ABCDEF, 0xDEADBEEF, 0x00000001);
+    let v4i = u32x4PackI32(0x12345678i32, -1985229329i32, -559038737i32, 1i32);
+    let r4_16 = u32x4Rotr(v4, 16);
+    let r4_8 = u32x4Rotr(v4, 8);
+    let r4_12 = u32x4Rotr(v4, 12);
+    let r4_7 = u32x4Rotr(v4, 7);
+    let rt4 = u32x4Rotl(u32x4Rotr(v4, 12), 12);
+    let rt4_8 = u32x4Rotl(u32x4Rotr(v4, 8), 8);
+    let rot4Check =
+        boolBit(extract(v4, 1) == extract(v4i, 1) && extract(v4, 2) == extract(v4i, 2))
+        + boolBit(extract(r4_16, 0) == 0x56781234) * 2
+        + boolBit(extract(r4_8, 0) == 0x78123456 && extract(r4_8, 3) == 0x01000000) * 4
+        + boolBit(extract(r4_12, 0) == 0x67812345) * 8
+        + boolBit(extract(r4_7, 3) == 0x02000000) * 16
+        + boolBit(extract(rt4, 1) == 0x89ABCDEF && extract(rt4_8, 2) == 0xDEADBEEF) * 32; // 63
+
+    let v8 = u32x8Pack(0x12345678, 0x89ABCDEF, 0xDEADBEEF, 0x00000001, 0x11223344, 0x55667788, 0x99AABBCC, 0xCAFEBABE);
+    let r8_16 = u32x8Rotr(v8, 16);
+    let r8_8 = u32x8Rotr(v8, 8);
+    let r8_7 = u32x8Rotr(v8, 7);
+    let rt8_24 = u32x8Rotl(v8, 24);
+    let rot8Check =
+        boolBit(extract(r8_16, 4) == 0x33441122 && extract(r8_16, 7) == 0xBABECAFE)
+        + boolBit(extract(r8_8, 4) == 0x44112233 && extract(r8_8, 7) == 0xBECAFEBA) * 2
+        + boolBit(extract(rt8_24, 7) == extract(r8_8, 7)) * 4
+        + boolBit(extract(u32x8Rotl(r8_7, 7), 6) == 0x99AABBCC) * 8; // 15
+
+    let (t0, t1, t2, t3) = u32x4Transpose4(
+        u32x4Pack(1, 2, 3, 4),
+        u32x4Pack(10, 20, 30, 40),
+        u32x4Pack(100, 200, 300, 400),
+        u32x4Pack(1000, 2000, 3000, 4000)
+    );
+    let tr4Sum =
+        extract(t0, 0) + extract(t0, 3)
+        + extract(t1, 1) + extract(t2, 2) + extract(t3, 3); // 1+1000+20+300+4000 = 5321
+
+    // 5d. Packed 4x16, 4-way transposed, and 8-way strided 16B & 32B transposed loads (`Bytes` & `ImmBytes`)
+    let buf = bytesZeroed(512);
+    let fill = (i: Int) -> {
+        let k = cell i;
+        while (@k < 512) {
+            let idx = @k;
+            bytesSet(buf, idx, (idx * 7 + 3) & 255);
+            k <- idx + 1
+        }
+    };
+    fill(0);
+    let imm = bytesToImm(buf);
+    let (b0, b1, b2, b3) = simdLoadBytes4x16(buf, 8);
+    let (ib0, ib1, ib2, ib3) = simdLoadImmBytes4x16(imm, 8);
+    let load4x16Ok = boolBit(
+        extract(b0, 0) == extract(ib0, 0)
+        && extract(b1, 5) == extract(ib1, 5)
+        && extract(b2, 11) == extract(ib2, 11)
+        && extract(b3, 15) == extract(ib3, 15)
+        && extract(b3, 15) == (((8 + 63) * 7 + 3) & 255)
+    );
+
+    let (c0, c1, c2, c3) = simdLoadBytes4U32x4Transpose(buf, 0, 16, 32, 48);
+    let (ic0, ic1, ic2, ic3) = simdLoadImmBytes4U32x4Transpose(imm, 0, 16, 32, 48);
+    let load4TrOk = boolBit(
+        extract(c0, 0) == extract(ic0, 0)
+        && extract(c1, 1) == extract(ic1, 1)
+        && extract(c2, 2) == extract(ic2, 2)
+        && extract(c3, 3) == extract(ic3, 3)
+        && extract(c0, 2) == (((3 + 32 * 7) & 255) | (((3 + 33 * 7) & 255) << 8) | (((3 + 34 * 7) & 255) << 16) | (((3 + 35 * 7) & 255) << 24))
+    );
+
+    let (s0, s1, s2, s3) = simdLoadBytes8StridedU32x8Transpose(buf, 4, 64);
+    let (is0, is1, is2, is3) = simdLoadImmBytes8StridedU32x8Transpose(imm, 4, 64);
+    let (d0, d1, d2, d3, d4, d5, d6, d7) = simdLoadBytes8Strided32U32x8Transpose(buf, 4, 64);
+    let (id0, id1, id2, id3, id4, id5, id6, id7) = simdLoadImmBytes8Strided32U32x8Transpose(imm, 4, 64);
+    let (s4, s5, s6, s7) = simdLoadImmBytes8StridedU32x8Transpose(imm, 20, 64);
+    let load8Ok = boolBit(
+        extract(s0, 0) == extract(is0, 0)
+        && extract(s3, 7) == extract(is3, 7)
+        && extract(d0, 0) == extract(s0, 0)
+        && extract(d3, 7) == extract(s3, 7)
+        && extract(d4, 0) == extract(s4, 0)
+        && extract(d7, 7) == extract(s7, 7)
+        && extract(d5, 3) == extract(id5, 3)
+        && extract(d6, 5) == extract(id6, 5)
+    );
+
+    printLn(
+        show(anyCheck) + "|" + show(swzSum) + "|" + show(nibCheck) + "|"
+        + show(bm) + "|" + show(nzm) + "|" + show(alignCheck) + "|"
+        + show(rot4Check) + "|" + show(rot8Check) + "|" + show(tr4Sum) + "|"
+        + show(load4x16Ok) + "|" + show(load4TrOk) + "|" + show(load8Ok)
+    )
+}
+EOF
+
+EXPECTED_TEDDY="26|48|197|18592|20159|132|63|15|5321|1|1|1"
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/simd_teddy_j1$EXE_EXT" "$TMP_DIR/simd_teddy_u32_ops.sdr"
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/simd_teddy_j4$EXE_EXT" "$TMP_DIR/simd_teddy_u32_ops.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev -o "$TMP_DIR/simd_teddy_dev$EXE_EXT" "$TMP_DIR/simd_teddy_u32_ops.sdr"
+OUT_TJ1="$("$TMP_DIR/simd_teddy_j1$EXE_EXT")"
+OUT_TJ4="$("$TMP_DIR/simd_teddy_j4$EXE_EXT")"
+OUT_TDEV="$("$TMP_DIR/simd_teddy_dev$EXE_EXT")"
+if [ "$OUT_TJ1" != "$EXPECTED_TEDDY" ] || [ "$OUT_TJ4" != "$EXPECTED_TEDDY" ] || [ "$OUT_TDEV" != "$EXPECTED_TEDDY" ]; then
+    echo "FAIL [simd_teddy_u32_native]: expected '$EXPECTED_TEDDY', got j1='$OUT_TJ1' j4='$OUT_TJ4' dev='$OUT_TDEV'" >&2
+    exit 1
+fi
+echo "PASS [simd_teddy_u32_native]: -O2 (JOBS=1/4) and --dev exact match ($OUT_TJ1)"
+
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -O2 -o "$TMP_DIR/simd_teddy.mjs" "$TMP_DIR/simd_teddy_u32_ops.sdr"
+    OUT_TJS="$(node "$TMP_DIR/simd_teddy.mjs")"
+    if [ "$OUT_TJS" != "$EXPECTED_TEDDY" ]; then
+        echo "FAIL [simd_teddy_u32_js]: expected '$EXPECTED_TEDDY', got '$OUT_TJS'" >&2
+        exit 1
+    fi
+    for opt in 2 z; do
+        "$SIDRA_BIN" --target wasm-gc "-O${opt}" -o "$TMP_DIR/simd_teddy_wgc_o${opt}.wasm" "$TMP_DIR/simd_teddy_u32_ops.sdr"
+        node -e 'const fs=require("fs"); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))){process.exit(1);}' "$TMP_DIR/simd_teddy_wgc_o${opt}.wasm"
+        OUT_TWGC="$(node "$TMP_DIR/simd_teddy_wgc_o${opt}.mjs")"
+        if [ "$OUT_TWGC" != "$EXPECTED_TEDDY" ]; then
+            echo "FAIL [simd_teddy_u32_wgc_o${opt}]: expected '$EXPECTED_TEDDY', got '$OUT_TWGC'" >&2
+            exit 1
+        fi
+    done
+    echo "PASS [simd_teddy_u32_js_wasmgc]: JS and WasmGC (-O2/-Oz) exact match ($OUT_TJS)"
+fi

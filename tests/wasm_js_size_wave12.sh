@@ -533,6 +533,94 @@ PYEOF
         OUT_WIDE="$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); const names = Object.keys(m).filter(n => n.startsWith('api')); const bad = []; for (const name of names) { const r = m[name](7n); if (r !== 7n + BigInt(name.slice(3))) bad.push([name, String(r)]); } console.log(names.length + ':' + bad.length);" "$MOD_DIR/jwide_${TAG}.mjs")"
         assert_eq "js_wide_128_exports_${TAG}" "128:0" "$OUT_WIDE"
     done
+
+    # 12. WasmGC `-Oz <= -O3` size invariant on tail-recursive multi-kernel module (raw & gzip)
+    cat > "$TMP_DIR/wasmgc_oz_tailrec.sdr" << 'EOF'
+use std.bytes.{Bytes, ImmBytes, bytesZeroed, bytesSet, bytesFreeze, immBytesLen, immBytesGet}
+use std.simd.{U8x16, U32x4, splat, zero, extract, bitmask, anyNonZero, simdU8x16Swizzle, simdU8x16LoNib, simdU8x16Shr4, u8x16FromBytes, u32x4Pack, u32x4Rotr, (==~)}
+use std.str.intToStr
+
+data ScanState {
+    ssCount: Int,
+    ssHash: Int,
+    ssFlag: Bool,
+}
+
+def mixH(h: Int, v: Int): Int = (h ^ v) * 0x100000001b3
+
+def scanTail(b: ImmBytes, n: Int, i: Int, st: ScanState): ScanState =
+    if (i >= n) st
+    else {
+        let ch = immBytesGet(b, i);
+        let nextSt = match ch {
+            10 -> ScanState { ssCount: st.ssCount + 1, ssHash: mixH(st.ssHash, i), ssFlag: true },
+            44 -> ScanState { ssCount: st.ssCount + 1, ssHash: mixH(st.ssHash, ch), ssFlag: false },
+            _ -> ScanState { ..st, ssHash: mixH(st.ssHash, ch) },
+        };
+        scanTail(b, n, i + 1, nextSt)
+    }
+
+def foldVecLoop(k: Int, v: U32x4, acc: Int): Int =
+    if (k <= 0) acc ^ extract(v, 0) ^ extract(v, 3)
+    else {
+        let v1 = u32x4Rotr(v + splat(k), 16) ^ u32x4Rotr(v, 8);
+        foldVecLoop(k - 1, v1, mixH(acc, extract(v1, 1)))
+    }
+
+def swizzleLoop(k: Int, tbl: U8x16, v: U8x16, acc: Int): Int =
+    if (k <= 0) acc
+    else {
+        let r = simdU8x16Swizzle(tbl, simdU8x16LoNib(v)) & simdU8x16Swizzle(tbl, simdU8x16Shr4(v));
+        let hit = if (anyNonZero(r)) bitmask(r ==~ splat(0)) else 0;
+        swizzleLoop(k - 1, tbl, v + splat(1), mixH(acc, hit))
+    }
+
+def fillBuf(dst: Bytes, i: Int, n: Int): Void =
+    if (i >= n) ()
+    else {
+        let v = if ((i & 7) == 0) 44 else if ((i & 15) == 15) 10 else 65 + (i & 15);
+        bytesSet(dst, i, v);
+        fillBuf(dst, i + 1, n)
+    }
+
+pub def runOzTailRec(): String = {
+    let b = bytesZeroed(64);
+    fillBuf(b, 0, 64);
+    let imm = bytesFreeze(b);
+    let st = scanTail(imm, immBytesLen(imm), 0, ScanState { ssCount: 0, ssHash: 1469598103934665603, ssFlag: false });
+    let v0 = u32x4Pack(0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A);
+    let h1 = foldVecLoop(12, v0, st.ssHash);
+    let tbl = u8x16FromBytes(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    let h2 = swizzleLoop(8, tbl, u8x16FromBytes(0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255), h1);
+    intToStr(st.ssCount) + ":" + intToStr(h2)
+}
+
+def main(): Void = printLn(runOzTailRec())
+EOF
+    EXPECT_OZ=""
+    for opt in 0 2 3 z; do
+        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc "-O${opt}" --export runOzTailRec -o "$TMP_DIR/oz_tr_o${opt}.wasm" "$TMP_DIR/wasmgc_oz_tailrec.sdr"
+        node -e 'const fs=require("fs"); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))){console.error("INVALID WASM:", process.argv[1]); process.exit(1);}' "$TMP_DIR/oz_tr_o${opt}.wasm"
+        OUT_CUR="$(node "$TMP_DIR/oz_tr_o${opt}.mjs")"
+        if [ -z "$EXPECT_OZ" ]; then
+            EXPECT_OZ="$OUT_CUR"
+        else
+            assert_eq "wasmgc_oz_tailrec_parity_o${opt}" "$EXPECT_OZ" "$OUT_CUR"
+        fi
+    done
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -Oz --export runOzTailRec -o "$TMP_DIR/oz_tr_js_oz.mjs" "$TMP_DIR/wasmgc_oz_tailrec.sdr"
+    assert_eq "js_oz_tailrec_parity" "$EXPECT_OZ" "$(node "$TMP_DIR/oz_tr_js_oz.mjs")"
+    "$PYTHON" - "$TMP_DIR/oz_tr_o3.wasm" "$TMP_DIR/oz_tr_oz.wasm" << 'PYEOF'
+import gzip, sys
+b3 = open(sys.argv[1], "rb").read()
+bz = open(sys.argv[2], "rb").read()
+g3 = len(gzip.compress(b3, 9))
+gz = len(gzip.compress(bz, 9))
+assert len(bz) <= len(b3), f"WasmGC -Oz ({len(bz)} B) must be <= -O3 ({len(b3)} B)"
+assert gz <= g3, f"WasmGC -Oz gzip ({gz} B) must be <= -O3 gzip ({g3} B)"
+print(f"PASS [wasmgc_oz_le_o3]: -Oz={len(bz)} B ({gz} B gz) <= -O3={len(b3)} B ({g3} B gz)")
+PYEOF
+    PASS=$((PASS + 1))
 fi
 
 echo "All $PASS wasm_js_size_wave12 checks passed!"

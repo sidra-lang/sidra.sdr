@@ -7670,6 +7670,7 @@ def main() -> int:
     sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=35)
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
+    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -16371,6 +16372,93 @@ verified def k1(x: Int): Int
         assert da["orphan_kernels"] == ["k2"] and db["orphan_kernels"] == ["k2"], (da, db)
 
     print(f"PASS [verify_check_wired]: roots, contracts, shadowing, field-sensitive tuple/record/Cell 0-CFA, discovery, test paths, library --allow-pub-unwired, conflicts, 26-layer diamond ({dt_ms:.0f}ms < 500ms), order/concurrency invariants verified")
+
+
+def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Positive proofs + negative mutants (using exact production contracts) for std.simd & Core -Oz verified kernels."""
+    def extract_prod_fn(src_text: str, fn_name: str) -> str:
+        marker = f"pub verified def {fn_name}("
+        start = src_text.index(marker)
+        tail = src_text[start:]
+        lines = tail.splitlines()
+        out = []
+        for idx, line in enumerate(lines):
+            if idx > 0 and line == "":
+                break
+            out.append(line)
+        return "\n".join(out)
+
+    simd_src = (repo_root / "stdlib" / "std" / "simd.sdr").read_text(encoding="utf-8")
+    core_src = (repo_root / "src" / "core.sdr").read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_simd_oz_") as td:
+        tmp = Path(td)
+
+        # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns/orphans
+        r_simd = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "std.simd"])
+        assert r_simd.returncode == 0, f"std.simd verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
+        d_simd = json.loads(r_simd.stdout)
+        assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
+
+        for core_fn in ("coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"):
+            r_cfn = run([sidra, "verify", "--no-cache", "--check-wired", "--fn", core_fn, "--json", "--solver", z3_bin, "."], cwd=repo_root)
+            assert r_cfn.returncode == 0, f"core kernel {core_fn} verify failed:\n{r_cfn.stdout}\n{r_cfn.stderr}"
+            d_cfn = json.loads(r_cfn.stdout)
+            assert d_cfn["ok"] is True and d_cfn["failed"] == 0 and d_cfn["unknown"] == 0 and d_cfn["orphans"] == 0, (core_fn, d_cfn)
+
+        # 2. Negative mutants reusing exact production contracts (strictly mutating body after `\n= `, preserving contract header verbatim)
+        def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
+            block = extract_prod_fn(prod_src, fn_name)
+            eq_idx = block.index("\n= ")
+            contract_hdr = block[:eq_idx]
+            body_part = block[eq_idx:]
+            assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
+            mutated_body = body_part.replace(old_body, new_body, 1)
+            assert mutated_body != body_part, f"body mutation was a no-op in {fn_name}"
+            mutated = contract_hdr + mutated_body
+            assert mutated[:eq_idx] == contract_hdr, f"contract header unexpectedly modified in {fn_name}"
+            return (prefix + "\n" + mutated if prefix else mutated).strip() + "\n"
+
+        simd_range_prefix = "use std.simd.simdRangeValid\n"
+        co_budget_prefix = extract_prod_fn(core_src, "coInlineBudgetAllows") + "\n\n" + extract_prod_fn(core_src, "coEffectiveDirMaxCost") + "\n"
+
+        mutants = [
+            # simdRotMask: wrong mask & OOB-zeroing (fails modular equivalence)
+            ("mut_rot_mask_oob", "simdRotMask", make_mutant(simd_src, "simdRotMask", "= amt & (width - 1)", "= amt & width")),
+            ("mut_rot_mask_oob_zero", "simdRotMask", make_mutant(simd_src, "simdRotMask", "= amt & (width - 1)", "= if (amt < 0 || amt >= width) 0 else amt")),
+            # simdAlignRightShift16: off-by-one shift immediate
+            ("mut_align_right_shift_off_by_one", "simdAlignRightShift16", make_mutant(simd_src, "simdAlignRightShift16", "= 16 - k", "= 15 - k")),
+            # simdPack2U32ToI64: overlapping shift & upper-bit leakage when hi == 0
+            ("mut_pack_2u32_overlap", "simdPack2U32ToI64", make_mutant(simd_src, "simdPack2U32ToI64", "= (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32)", "= (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 31)")),
+            ("mut_pack_2u32_hi_leak", "simdPack2U32ToI64", make_mutant(simd_src, "simdPack2U32ToI64", "= (lo & 0xFFFFFFFF) | ((hi & 0xFFFFFFFF) << 32)", "= (lo & 0xFFFFFFFF) | (((hi | 1) & 0xFFFFFFFF) << 32)")),
+            # simdPack4U8ToU32: truncated top byte & upper-32-bit leakage
+            ("mut_pack_4u8_trunc", "simdPack4U8ToU32", make_mutant(simd_src, "simdPack4U8ToU32", "| ((b3 & 255) << 24)", "| ((b3 & 127) << 24)")),
+            ("mut_pack_4u8_hi_bits", "simdPack4U8ToU32", make_mutant(simd_src, "simdPack4U8ToU32", "| ((b3 & 255) << 24)", "| ((b3 & 255) << 24) | (1 << 32)")),
+            # simdRange4Valid: omitted 4th lane & always-false completeness failure
+            ("mut_range4_drop_lane3", "simdRange4Valid", make_mutant(simd_src, "simdRange4Valid", "&& simdRangeValid(len, off3, width)", "&& simdRangeValid(len, off2, width)", simd_range_prefix)),
+            ("mut_range4_always_false", "simdRange4Valid", make_mutant(simd_src, "simdRange4Valid", "= simdRangeValid(len, off0, width)\n    && simdRangeValid(len, off1, width)\n    && simdRangeValid(len, off2, width)\n    && simdRangeValid(len, off3, width)", "= false", simd_range_prefix)),
+            # simdStridedRangeValid: short lane count & always-rejecting multi-lane completeness failure
+            ("mut_strided_range_short_count", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "(count - 1) * stride <= len - width - base)", "(count - 2) * stride <= len - width - base)")),
+            ("mut_strided_range_always_false_multi", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "= stride >= 0 && base >= 0 && len >= width && base <= len - width\n    && (count == 1 || (stride <= 144115188075855871 && (count - 1) * stride <= len - width - base))", "= count == 1 && stride >= 0 && base >= 0 && len >= width && base <= len - width")),
+            # Core -Oz inline budget & dev tailrec lowering: compact overriding sizeOnly, constant cost 1, enabling WasmGC -Oz joinrec
+            ("mut_dir_max_cost_compact_override", "coEffectiveDirMaxCost", make_mutant(core_src, "coEffectiveDirMaxCost", "= if (isSizeOnly) 2 else if (isCompact) 8 else maxCostNonCompact", "= if (isCompact) 8 else if (isSizeOnly) 2 else maxCostNonCompact")),
+            ("mut_dir_inline_const_cost_1", "coDirInlineBudgetAllows", make_mutant(core_src, "coDirInlineBudgetAllows", "= coInlineBudgetAllows(\n    cost,", "= coInlineBudgetAllows(\n    1,", co_budget_prefix)),
+            ("mut_dev_tailrec_enables_wasmgc_oz", "coreNeedsDevTailRecLowering", make_mutant(core_src, "coreNeedsDevTailRecLowering", "= !runInline && (!isEscapeDisabled || isRepl)", "= !runInline")),
+        ]
+
+        for mname, target_fn, src in mutants:
+            p = tmp / f"{mname}.sdr"
+            p.write_text(src, encoding="utf-8")
+            rm = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
+            assert rm.returncode != 0, f"Mutant {mname} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == target_fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
+
+    print(f"PASS [verify_simd_and_oz_kernels]: production std.simd + 3 Core kernels + {len(mutants)} negative mutants (all ensures/refuted) verified")
 
 
 if __name__ == "__main__":
