@@ -4538,6 +4538,7 @@ def _submit_d1_rc_scope_demote(
         "rcTypeIsUnownedPtr",
         "rcTailRecForeignPtrBackedgeSafe",
         "rcTailRecBindingIsDeadOwner",
+        "rcTailRecLetAggPlan",
         "rcTailRecParamNeedsDeferredDrop",
         "rcTailRecHasDeadOwner",
         "rcTailRecO2ShouldLower",
@@ -4663,6 +4664,18 @@ def _submit_d1_rc_scope_demote(
             "= bindOrig == VoOwnedLocal && !borrowedEphemeral && containsForeignPtr",
             "= false && !borrowedEphemeral && containsForeignPtr",
             "rcTailRecBindingIsDeadOwner",
+        ),
+        (
+            "tailrec_let_agg_plan_ignores_dynamic_roots",
+            "let isImmortalAgg = hasRc && isUnboxedAgg && pureOk && !hasDynamicRoots;",
+            "let isImmortalAgg = hasRc && isUnboxedAgg && pureOk && true;",
+            "rcTailRecLetAggPlan",
+        ),
+        (
+            "tailrec_let_agg_plan_promotes_nonborrowed_to_invariant",
+            "let effOrig = if (isImmortalAgg) VoImmortal else if (canBorrowAgg) VoInvariantOuter else bindOrig;",
+            "let effOrig = if (isImmortalAgg) VoImmortal else VoInvariantOuter;",
+            "rcTailRecLetAggPlan",
         ),
         (
             "tailrec_param_ignores_varying",
