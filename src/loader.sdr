@@ -13,7 +13,7 @@ use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{Foldable, forEach, foldl, any, all, findMap}
 use std.str.{strJoin, strSplitChar, strStartsWith, intToStr}
 use std.path.{pathJoin, pathDirname, pathBasename}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapLen}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use par_pool.parMapIndexed
@@ -49,11 +49,20 @@ use ast.{
     Plate, eachChild, anyChild, anyNode, mapChildren
 }
 use ast.walk.{CwOuter, mkScopeOpts, SaContinue, SaStop, boundMapFromList, anyFormScoped}
-use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, formatRawParseFailure, RawParseFailure}
+use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, parseModuleSlicesInFileRaw, parseFileModuleWithItemSpans, formatRawParseFailure, RawParseFailure}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagFileCount, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
 use stdlib_bundle.builtinModuleSource
+use loader.stdlib_sdri_kernel.{
+    packAutoNameTrigger, unpackAutoNameAny, unpackAutoNameFree,
+    sdriShouldRestoreBuiltinAutoSpan
+}
+use stdlib_sdri.types.{
+    BuiltinModSdri, PrebakedStdlibSession, isBakingBuiltinStdlibSdri,
+    loadPrebakedBuiltinModViaHook, setActivePrebakedStdlibSession,
+    recordBakedModItemSpans, recordBakedModOwnMaps
+}
 use pkg.test_runner_kernel.{classifyTestFnBinding, TfbUniqueLocal, TfbDuplicateLocal, TfbImportCollision}
 
 pub data PkgSpec {
@@ -74,6 +83,7 @@ pub data LoadedMod {
     defs: List (Visibility, Def),
     imports: List (Visibility, UseItem),
     qualifiedTypes: List (List String, Span),
+    prebakedMod: Option BuiltinModSdri,
 }
 
 pub data NameInfo {
@@ -163,6 +173,7 @@ pub def loaderNegativeProbes(): List String = (@gLoaderLastRun).llrNegProbes
 
 def resetLoaderRunState(): LoaderProbeSession = {
     let prev = @gLoaderLastRun;
+    setActivePrebakedStdlibSession(None);
     gLoaderLastRun <- LoaderLastRun {
         llrExports: prev.llrExports,
         llrSnapMeta: None,
@@ -607,6 +618,7 @@ def registerParsedModule(
         defs: defs,
         imports: imps,
         qualifiedTypes: fm.qualifiedTypes,
+        prebakedMod: None,
     });
     vecPush(orderKeys, canonicalKey)
 }
@@ -634,52 +646,52 @@ def loadEntryFileMod(
 }
 
 // Packed auto-import trigger mask for a single identifier (zero-alloc, thread-safe O(1) lookup).
-// Layout:
-//   bits 0..7   (`mask & 255`):       unconditional `any` triggers (1=option, 2=convert, 4=result, 8=iter, 16=control, 32=eff, 64=fmt, 128=show)
-//   bit  8      (`256`):              unqualified Option/Some/None (`1` when module does not define `Option`)
-//   bit  9      (`512`):              unqualified Result/Ok/Err (`4` when module does not define `Result`)
-//   bits 10..17 (`(mask >> 10)&255`): `free` triggers (only when not defined by module and not lexically bound)
+// Encoded and decoded via verified pure kernels in `loader.stdlib_sdri_kernel`:
+//   bits  0..8  (`& 511`):         unconditional `any` triggers (1=option..128=show, 256=pipe)
+//   bit   9     (`512`):           unqualified Option/Some/None
+//   bit   10    (`1024`):          unqualified Result/Ok/Err
+//   bits 11..19 (`(>> 11) & 511`): `free` triggers (only when not defined by module and not lexically bound)
 def autoNamePackedMask(n: String): Int = {
     let len = strLen(n);
     if (len < 2 || len > 15) 0
     else match strByteAt(n, 0) {
-        36 -> if (n == "$op$bar_gt") 16384 else 0,
-        67 -> if (n == "Cursor") 8192 else 0,
-        68 -> if (n == "Display") 65536 else 0,
-        69 -> if (n == "Err") 512 else 0,
+        36 -> if (n == "$op$bar_gt") packAutoNameTrigger(0, false, false, 256) else 0,
+        67 -> if (n == "Cursor") packAutoNameTrigger(0, false, false, 8) else 0,
+        68 -> if (n == "Display") packAutoNameTrigger(0, false, false, 64) else 0,
+        69 -> if (n == "Err") packAutoNameTrigger(0, false, true, 0) else 0,
         70 ->
-            if (n == "From") 2048
-            else if (n == "Filterable" || n == "Foldable") 16384
+            if (n == "From") packAutoNameTrigger(0, false, false, 2)
+            else if (n == "Filterable" || n == "Foldable") packAutoNameTrigger(0, false, false, 16)
             else 0,
-        73 -> if (n == "Iterable") 8192 else 0,
-        76 -> if (n == "Len") 16384 else 0,
-        77 -> if (n == "Mappable") 16384 else 0,
-        78 -> if (n == "None") 256 else 0,
+        73 -> if (n == "Iterable") packAutoNameTrigger(0, false, false, 8) else 0,
+        76 -> if (n == "Len") packAutoNameTrigger(0, false, false, 16) else 0,
+        77 -> if (n == "Mappable") packAutoNameTrigger(0, false, false, 16) else 0,
+        78 -> if (n == "None") packAutoNameTrigger(0, true, false, 0) else 0,
         79 ->
-            if (n == "Ok") 512
-            else if (n == "Option") 256
+            if (n == "Ok") packAutoNameTrigger(0, false, true, 0)
+            else if (n == "Option") packAutoNameTrigger(0, true, false, 0)
             else 0,
         82 ->
-            if (n == "Result") 512
-            else if (n == "Range") 8192
+            if (n == "Result") packAutoNameTrigger(0, false, true, 0)
+            else if (n == "Range") packAutoNameTrigger(0, false, false, 8)
             else 0,
-        83 -> if (n == "Some") 256 else 0,
+        83 -> if (n == "Some") packAutoNameTrigger(0, true, false, 0) else 0,
         102 ->
-            if (n == "from") 2048
-            else if (n == "fmt") 65536
-            else if (n == "filter" || n == "foldl") 16384
+            if (n == "from") packAutoNameTrigger(0, false, false, 2)
+            else if (n == "fmt") packAutoNameTrigger(0, false, false, 64)
+            else if (n == "filter" || n == "foldl") packAutoNameTrigger(0, false, false, 16)
             else 0,
         105 ->
-            if (n == "isEmpty") 16384
-            else if (n == "iterInit" || n == "iterHasNext" || n == "iterElem" || n == "iterAdvance") 8192
+            if (n == "isEmpty") packAutoNameTrigger(0, false, false, 16)
+            else if (n == "iterInit" || n == "iterHasNext" || n == "iterElem" || n == "iterAdvance") packAutoNameTrigger(0, false, false, 8)
             else 0,
-        108 -> if (n == "len") 16384 else 0,
-        109 -> if (n == "map") 16384 else 0,
+        108 -> if (n == "len") packAutoNameTrigger(0, false, false, 16) else 0,
+        109 -> if (n == "map") packAutoNameTrigger(0, false, false, 16) else 0,
         114 ->
-            if (n == "range") 8192
+            if (n == "range") packAutoNameTrigger(0, false, false, 8)
             else 0,
         115 ->
-            if (n == "std.option.Some" || n == "std.option.None") 1
+            if (n == "std.option.Some" || n == "std.option.None") packAutoNameTrigger(1, false, false, 0)
             else 0,
         _ -> 0,
     }
@@ -689,14 +701,10 @@ def resolveAutoNameMask(n: String, wantMask: Int, unqualOptBit: Int, unqualResBi
     let packed = autoNamePackedMask(n);
     if (packed == 0) 0
     else {
-        let baseAny =
-            (packed & 255)
-            | (if ((packed & 256) != 0) unqualOptBit else 0)
-            | (if ((packed & 512) != 0) unqualResBit else 0);
-        let matchedAny = baseAny & wantMask;
+        let matchedAny = unpackAutoNameAny(packed, wantMask, unqualOptBit, unqualResBit);
         let matchedFree =
             if (allowFree) {
-                let f = (packed >> 10) & wantMask;
+                let f = unpackAutoNameFree(packed, wantMask);
                 if (f != 0 && !mapContains(own, n)) f else 0
             } else 0;
         matchedAny | matchedFree
@@ -766,27 +774,19 @@ def scanPatAutoMask(
                 PatCtor(n, _) -> {
                     let packed = autoNamePackedMask(n);
                     if (packed != 0) {
-                        let anyB = if (onlyFree) 0 else (
-                            (packed & 255)
-                            | (if ((packed & 256) != 0) unqualOptBit else 0)
-                            | (if ((packed & 512) != 0) unqualResBit else 0)
-                        );
-                        let f = (packed >> 10) & wantMask;
+                        let anyB = if (onlyFree) 0 else unpackAutoNameAny(packed, wantMask, unqualOptBit, unqualResBit);
+                        let f = unpackAutoNameFree(packed, wantMask);
                         let freeB = if (f != 0 && !mapContains(own, n)) f else 0;
-                        found <- @found | (anyB & wantMask) | freeB
+                        found <- @found | anyB | freeB
                     }
                 },
                 PatStruct(n, _) -> {
                     let packed = autoNamePackedMask(n);
                     if (packed != 0) {
-                        let anyB = if (onlyFree) 0 else (
-                            (packed & 255)
-                            | (if ((packed & 256) != 0) unqualOptBit else 0)
-                            | (if ((packed & 512) != 0) unqualResBit else 0)
-                        );
-                        let f = (packed >> 10) & wantMask;
+                        let anyB = if (onlyFree) 0 else unpackAutoNameAny(packed, wantMask, unqualOptBit, unqualResBit);
+                        let f = unpackAutoNameFree(packed, wantMask);
                         let freeB = if (f != 0 && !mapContains(own, n)) f else 0;
-                        found <- @found | (anyB & wantMask) | freeB
+                        found <- @found | anyB | freeB
                     }
                 },
                 _ -> (),
@@ -843,7 +843,8 @@ def autoImportWantMask(
     incCtrl: Bool,
     incEff: Bool,
     incFmt: Bool,
-    incShow: Bool
+    incShow: Bool,
+    incPipe: Bool
 ): Int =
     (if (incOpt && modKey != "std.option") 1 else 0)
     | (if (incConv && modKey != "std.convert") 2 else 0)
@@ -853,6 +854,7 @@ def autoImportWantMask(
     | (if (incEff && !isBelowStdEff(modKey)) 32 else 0)
     | (if (incFmt && !isBelowStdFmt(modKey)) 64 else 0)
     | (if (incShow && !isBelowStdShow(modKey)) 128 else 0)
+    | (if (incPipe && modKey != "std.pipe") 256 else 0)
 
 // Single-pass bitmask scan replacing separate `moduleNeedsStd*` passes.
 def computeAutoImportMask(defs: List (Visibility, Def), wantMask: Int): Int =
@@ -860,7 +862,7 @@ def computeAutoImportMask(defs: List (Visibility, Def), wantMask: Int): Int =
     else {
         let hasOwnOption = cell false;
         let hasOwnResult = cell false;
-        let needOwn = (wantMask & (2 | 8 | 16 | 32 | 64)) != 0;
+        let needOwn = (wantMask & (2 | 8 | 16 | 32 | 64 | 256)) != 0;
         let own: Map String Bool = mapNew();
         forEach(defs, entry -> {
             let (_, d) = entry;
@@ -906,12 +908,8 @@ def computeAutoImportMask(defs: List (Visibility, Def), wantMask: Int): Int =
                     ExVar(n) -> {
                         let packed = autoNamePackedMask(n);
                         if (packed != 0) {
-                            let anyB = (
-                                (packed & 255)
-                                | (if ((packed & 256) != 0) unqualOptBit else 0)
-                                | (if ((packed & 512) != 0) unqualResBit else 0)
-                            ) & wantMask;
-                            let f = (packed >> 10) & wantMask;
+                            let anyB = unpackAutoNameAny(packed, wantMask, unqualOptBit, unqualResBit);
+                            let f = unpackAutoNameFree(packed, wantMask);
                             let freeB = if (f != 0 && !mapContains(own, n) && !boundMapIsBound(bnd, n)) f else 0;
                             found <- @found | anyB | freeB
                         }
@@ -1227,6 +1225,17 @@ data PreparedWaveItem {
     PwiReadErr(String),
 }
 
+def shortSymAfterDot(s: String): String = {
+    let n = strLen(s);
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(s, @i) == 46) lastDot <- @i;
+        i <- @i + 1
+    };
+    if (@lastDot >= 0) strSlice(s, @lastDot + 1, n) else s
+}
+
 def internLoaderStr(tbl: Map String String, s: String): String =
     match mapGet(tbl, s) {
         Some(existing) -> existing,
@@ -1281,44 +1290,50 @@ def loadAllReachableModules(
                             mapInsert(queuedKeys, bk, true);
                             pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
                         };
-                    let autoWant = autoImportWantMask(k, true, true, true, true, true, true, true, true);
-                    let autoMask = computeAutoImportMask(m.defs, autoWant);
-                    if ((autoMask & 1) != 0) queueBuiltin("std.option");
-                    if ((autoMask & 2) != 0) queueBuiltin("std.convert");
-                    if ((autoMask & 4) != 0) queueBuiltin("std.result");
-                    if ((autoMask & 8) != 0) queueBuiltin("std.iter");
-                    if ((autoMask & 16) != 0) queueBuiltin("std.control");
-                    if ((autoMask & 32) != 0) queueBuiltin("std.eff");
-                    if ((autoMask & 64) != 0) queueBuiltin("std.fmt");
-                    if ((autoMask & 128) != 0) queueBuiltin("std.show");
+                    match m.prebakedMod {
+                        Some(bms) -> forEach(bms.bmsDeps, queueBuiltin),
+                        None -> {
+                            let autoWant = autoImportWantMask(k, true, true, true, true, true, true, true, true, true);
+                            let autoMask = computeAutoImportMask(m.defs, autoWant);
+                            if ((autoMask & 1) != 0) queueBuiltin("std.option");
+                            if ((autoMask & 2) != 0) queueBuiltin("std.convert");
+                            if ((autoMask & 4) != 0) queueBuiltin("std.result");
+                            if ((autoMask & 8) != 0) queueBuiltin("std.iter");
+                            if ((autoMask & 16) != 0) queueBuiltin("std.control");
+                            if ((autoMask & 32) != 0) queueBuiltin("std.eff");
+                            if ((autoMask & 64) != 0) queueBuiltin("std.fmt");
+                            if ((autoMask & 128) != 0) queueBuiltin("std.show");
+                            if ((autoMask & 256) != 0) queueBuiltin("std.pipe");
 
-                    let curPkg = match mapGet(pkgMap, m.pkgOwner) {
-                        Some(p) -> p,
-                        None -> fallbackRoot,
-                    };
-                    let modReplCtx = if (k == "") rootReplCtx else emptyReplLoaderCtx();
-                    let (cands, synthCands) = collectImportModPathsFromMod(m, modReplCtx);
-                    let enqueueCand = (segs: List String, allowCanonPkgId: Bool) ->
-                        match resolveDemandImportForPkgEx(pstate, curPkg, m.key, segs, pkgMap, cache, libPaths, allowCanonPkgId) {
-                            Some(LoadBuiltin(bk)) ->
-                                if (!mapContains(queuedKeys, bk)) {
-                                    mapInsert(queuedKeys, bk, true);
-                                    pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
-                                },
-                            Some(LoadPkgFile(tp, tk, fp)) ->
-                                if (!mapContains(cache, tk) && !mapContains(queuedKeys, tk)) {
-                                    mapInsert(queuedKeys, tk, true);
-                                    pendingRev <- Cons(LoadPkgFile(tp, tk, fp), @pendingRev)
-                                },
-                            Some(LoadLegacyLib(lk, lsegs, lroot, lfp)) ->
-                                if (!mapContains(queuedKeys, lk)) {
-                                    mapInsert(queuedKeys, lk, true);
-                                    pendingRev <- Cons(LoadLegacyLib(lk, lsegs, lroot, lfp), @pendingRev)
-                                },
-                            None -> (),
-                        };
-                    forEach(cands, segs -> enqueueCand(segs, false));
-                    forEach(synthCands, segs -> enqueueCand(segs, true))
+                            let curPkg = match mapGet(pkgMap, m.pkgOwner) {
+                                Some(p) -> p,
+                                None -> fallbackRoot,
+                            };
+                            let modReplCtx = if (k == "") rootReplCtx else emptyReplLoaderCtx();
+                            let (cands, synthCands) = collectImportModPathsFromMod(m, modReplCtx);
+                            let enqueueCand = (segs: List String, allowCanonPkgId: Bool) ->
+                                match resolveDemandImportForPkgEx(pstate, curPkg, m.key, segs, pkgMap, cache, libPaths, allowCanonPkgId) {
+                                    Some(LoadBuiltin(bk)) ->
+                                        if (!mapContains(queuedKeys, bk)) {
+                                            mapInsert(queuedKeys, bk, true);
+                                            pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
+                                        },
+                                    Some(LoadPkgFile(tp, tk, fp)) ->
+                                        if (!mapContains(cache, tk) && !mapContains(queuedKeys, tk)) {
+                                            mapInsert(queuedKeys, tk, true);
+                                            pendingRev <- Cons(LoadPkgFile(tp, tk, fp), @pendingRev)
+                                        },
+                                    Some(LoadLegacyLib(lk, lsegs, lroot, lfp)) ->
+                                        if (!mapContains(queuedKeys, lk)) {
+                                            mapInsert(queuedKeys, lk, true);
+                                            pendingRev <- Cons(LoadLegacyLib(lk, lsegs, lroot, lfp), @pendingRev)
+                                        },
+                                    None -> (),
+                                };
+                            forEach(cands, segs -> enqueueCand(segs, false));
+                            forEach(synthCands, segs -> enqueueCand(segs, true))
+                        },
+                    }
                 },
                 None -> (),
             };
@@ -1331,6 +1346,8 @@ def loadAllReachableModules(
             Nil -> keepGoing <- false,
             _ -> {
                 let preparedRev: Cell (List PreparedWaveItem) = cell Nil;
+                let prebakedWaveRev: Cell (List (String, BuiltinModSdri, String)) = cell Nil;
+                let bakeWaveRev: Cell (List (String, List String, String)) = cell Nil;
                 let parseReqsRev: Cell (List WaveParseReq) = cell Nil;
                 let baseFid = diagFileCount();
                 let reqIdx = cell 0;
@@ -1353,13 +1370,19 @@ def loadAllReachableModules(
                         if (!mapContains(cache, bkey)) {
                             match builtinModuleSource(bkey) {
                                 None -> (),
-                                Some(bsrc) -> {
-                                    let idx = @reqIdx;
-                                    let bfid = baseFid + idx + 1;
-                                    let bsegs = strSplitChar(bkey, '.');
-                                    reqIdx <- idx + 1;
-                                    parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: bsrc, wprSegs: bsegs, wprFileId: bfid }, @parseReqsRev);
-                                    preparedRev <- Cons(PwiBuiltin(bkey, bsegs, idx, bsrc), @preparedRev)
+                                Some(bsrc) -> match loadPrebakedBuiltinModViaHook(bkey) {
+                                    Some(bms) -> prebakedWaveRev <- Cons((bkey, bms, bsrc), @prebakedWaveRev),
+                                    None ->
+                                        if (isBakingBuiltinStdlibSdri()) {
+                                            bakeWaveRev <- Cons((bkey, strSplitChar(bkey, '.'), bsrc), @bakeWaveRev)
+                                        } else {
+                                            let idx = @reqIdx;
+                                            let bfid = baseFid + idx + 1;
+                                            let bsegs = strSplitChar(bkey, '.');
+                                            reqIdx <- idx + 1;
+                                            parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: bsrc, wprSegs: bsegs, wprFileId: bfid }, @parseReqsRev);
+                                            preparedRev <- Cons(PwiBuiltin(bkey, bsegs, idx, bsrc), @preparedRev)
+                                        },
                                 },
                             }
                         },
@@ -1372,7 +1395,8 @@ def loadAllReachableModules(
                 });
                 let nReqs = @reqIdx;
                 let parsedArr =
-                    if (maxJobs > 1 && nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
+                    if (nReqs == 0) arrayNew(0, None)
+                    else if (maxJobs > 1 && nReqs >= 2) parseWaveParallel(listRev(@parseReqsRev), nReqs, maxJobs)
                     else {
                         let arr: MutArray (Option (Result FileModule (List RawParseFailure))) = arrayNew(nReqs, None);
                         forEach(listRev(@parseReqsRev), req -> {
@@ -1413,6 +1437,34 @@ def loadAllReachableModules(
                             }
                         },
                 });
+                forEach(listRev(@prebakedWaveRev), ((bkey, bms, bsrc)) ->
+                    if (!mapContains(cache, bkey)) {
+                        let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                        mapInsert(cache, bkey, LoadedMod {
+                            key: bkey,
+                            pkgOwner: "__stdlib",
+                            fileId: bfid,
+                            modPath: strSplitChar(bkey, '.'),
+                            defs: Nil,
+                            imports: Nil,
+                            qualifiedTypes: Nil,
+                            prebakedMod: Some(bms),
+                        });
+                        vecPush(orderKeys, bkey)
+                    }
+                );
+                forEach(listRev(@bakeWaveRev), ((bkey, bsegs, bsrc)) ->
+                    if (!mapContains(cache, bkey)) {
+                        let bfid = diagRegisterBuiltinStdlibFile("<builtin>/" + bkey, bsrc);
+                        match parseFileModuleWithItemSpans(bsrc, bsegs, bfid) {
+                            Ok((fm, spanned)) -> {
+                                recordBakedModItemSpans(bkey, spanned);
+                                registerParsedModule("__stdlib", bfid, bkey, bsegs, fm, cache, orderKeys)
+                            },
+                            Err(e) -> appendWaveErrs(["Stdlib '" + bkey + "': " + e]),
+                        }
+                    }
+                );
                 match @waveErrsRev {
                     Nil -> (),
                     revErrs -> {
@@ -2807,7 +2859,8 @@ def addAutoStdlibDeps(
         mapContains(cache, "std.control"),
         mapContains(cache, "std.eff"),
         mapContains(cache, "std.fmt"),
-        mapContains(cache, "std.show")
+        mapContains(cache, "std.show"),
+        mapContains(cache, "std.pipe")
     );
     let autoMask = computeAutoImportMask(defs, autoWant);
     if ((autoMask & 1) != 0) onDep("std.option");
@@ -2817,7 +2870,8 @@ def addAutoStdlibDeps(
     if ((autoMask & 16) != 0) onDep("std.control");
     if ((autoMask & 32) != 0) onDep("std.eff");
     if ((autoMask & 64) != 0) onDep("std.fmt");
-    if ((autoMask & 128) != 0) onDep("std.show")
+    if ((autoMask & 128) != 0) onDep("std.show");
+    if ((autoMask & 256) != 0) onDep("std.pipe")
 }
 
 // Prelude defaults for `Option`/`Some`/`None`, `Result`/`Ok`/`Err`, `From`/`from`,
@@ -2887,8 +2941,10 @@ def seedPreludeBindings(
         seedPreludeSym("std.control", "Filterable", true);
         seedPreludeSym("std.control", "filter", false);
         seedPreludeSym("std.control", "Foldable", true);
-        seedPreludeSym("std.control", "foldl", false);
-        seedPreludeSym("std.control", "$op$bar_gt", false)
+        seedPreludeSym("std.control", "foldl", false)
+    };
+    if (mk != "std.pipe") {
+        seedPreludeSym("std.pipe", "$op$bar_gt", false)
     };
     if (!isBelowStdFmt(mk)) {
         seedPreludeSym("std.fmt", "Display", true);
@@ -3058,29 +3114,32 @@ def compileLoadedCache(
         let mk = vecGetOr(orderKeys, @i1, "");
         let deps = cell Nil;
         match mapGet(cache, mk) {
-            Some(m) -> {
-                let curPkg = match mapGet(pkgMap, m.pkgOwner) {
-                    Some(p) -> p,
-                    None -> fallbackRoot,
-                };
-                addAutoStdlibDeps(mk, m.defs, cache, dk -> { deps <- addUniqueStr(@deps, dk) });
-                let modReplCtx = if (mk == "") rootReplCtx else emptyReplLoaderCtx();
-                let (cands, synthCands) = collectImportModPathsFromMod(m, modReplCtx);
-                forEach(cands, segs -> {
-                    match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
-                        Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
-                        None -> (),
-                    }
-                });
-                forEach(synthCands, segs -> {
-                    let modStr = strJoin(segs, ".");
-                    let tkOpt = if (mapContains(cache, modStr)) Some(modStr)
-                        else translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots);
-                    match tkOpt {
-                        Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
-                        None -> (),
-                    }
-                })
+            Some(m) -> match m.prebakedMod {
+                Some(bms) -> forEach(bms.bmsDeps, dk -> if (dk != mk) deps <- addUniqueStr(@deps, dk)),
+                None -> {
+                    let curPkg = match mapGet(pkgMap, m.pkgOwner) {
+                        Some(p) -> p,
+                        None -> fallbackRoot,
+                    };
+                    addAutoStdlibDeps(mk, m.defs, cache, dk -> { deps <- addUniqueStr(@deps, dk) });
+                    let modReplCtx = if (mk == "") rootReplCtx else emptyReplLoaderCtx();
+                    let (cands, synthCands) = collectImportModPathsFromMod(m, modReplCtx);
+                    forEach(cands, segs -> {
+                        match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
+                            Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
+                            None -> (),
+                        }
+                    });
+                    forEach(synthCands, segs -> {
+                        let modStr = strJoin(segs, ".");
+                        let tkOpt = if (mapContains(cache, modStr)) Some(modStr)
+                            else translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots);
+                        match tkOpt {
+                            Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
+                            None -> (),
+                        }
+                    })
+                },
             },
             None -> (),
         };
@@ -3112,16 +3171,42 @@ def compileLoadedCache(
         let ownTRev = cell Nil;
         let ownCRev = cell Nil;
         match mapGet(cache, mk) {
-            Some(m) -> registerModuleDefExports(
-                m.defs, pref, m.pkgOwner, preludePrimSet, typeOwners, conceptOwners,
-                ownVRev, ownTRev, ownCRev,
-                (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
-            ),
+            Some(m) -> match m.prebakedMod {
+                Some(bms) -> {
+                    forEach(bms.bmsExports, ((ek, qn, isPub, defMod, viaAl)) ->
+                        registerExport(avail, allExportKeys, ek, NameInfo {
+                            qualifiedName: qn,
+                            isPublic: isPub,
+                            definedInMod: defMod,
+                            viaExplicitAlias: viaAl,
+                        })
+                    );
+                    forEach(bms.bmsConceptOwners, ((ck, cv)) -> mapInsert(conceptOwners, ck, cv));
+                    forEach(bms.bmsTypeOwners, ((tk, tv)) -> mapInsert(typeOwners, tk, tv));
+                    forEach(bms.bmsAliasBodies, ((ak, atps, abt)) -> mapInsert(aliasBodies, ak, (atps, abt)));
+                    mapInsert(modOwnVals, mk, bms.bmsOwnVals);
+                    mapInsert(modOwnTys, mk, bms.bmsOwnTys);
+                    mapInsert(modOwnCtors, mk, bms.bmsOwnCtors)
+                },
+                None -> {
+                    registerModuleDefExports(
+                        m.defs, pref, m.pkgOwner, preludePrimSet, typeOwners, conceptOwners,
+                        ownVRev, ownTRev, ownCRev,
+                        (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+                    );
+                    let ownV = listRev(@ownVRev);
+                    let ownT = listRev(@ownTRev);
+                    let ownC = listRev(@ownCRev);
+                    if (isBakingBuiltinStdlibSdri() && m.pkgOwner == "__stdlib") {
+                        recordBakedModOwnMaps(mk, ownV, ownT, ownC)
+                    };
+                    mapInsert(modOwnVals, mk, ownV);
+                    mapInsert(modOwnTys, mk, ownT);
+                    mapInsert(modOwnCtors, mk, ownC)
+                },
+            },
             None -> (),
-        };
-        mapInsert(modOwnVals, mk, listRev(@ownVRev));
-        mapInsert(modOwnTys, mk, listRev(@ownTRev));
-        mapInsert(modOwnCtors, mk, listRev(@ownCRev))
+        }
     });
 
     let isBuiltinStdlibMod = (k: String) -> match mapGet(cache, k) {
@@ -3140,41 +3225,100 @@ def compileLoadedCache(
     let diagProbe = newLoaderProbeSession(false);
     let outDefsRev: Cell (List Def) = cell Nil;
     let errFinal: Cell (Option String) = cell None;
+    let loadedPrebakedMods: Map String BuiltinModSdri = mapNew();
+    let tracePrebakedMods = match getEnv("SIDRA_TRACE_PREBAKED_MODS") { Some("1") -> true, _ -> false };
+    let hydrateSlicesForMod = (modKey: String, bms: BuiltinModSdri, sliceSpans: List (Int, Int)) ->
+        match builtinModuleSource(modKey) {
+            None -> Err("missing embedded source for builtin stdlib '" + modKey + "'"),
+            Some(bsrc) -> {
+                let bfid = match mapGet(cache, modKey) {
+                    Some(m) -> m.fileId,
+                    None -> diagRegisterBuiltinStdlibFile("<builtin>/" + modKey, bsrc),
+                };
+                let allSpans = listAppend(bms.bmsImportSpans, sliceSpans);
+                match parseModuleSlicesInFileRaw(bsrc, allSpans, strSplitChar(modKey, '.'), bfid) {
+                    Err(rpf) -> Err("Stdlib '" + modKey + "' slice hydrate: " + formatRawParseFailure(rpf)),
+                    Ok(fm) -> {
+                        let (sDefs, sImps) = extractModuleItems(fm.items);
+                        let (bindings, modAliasPairs, importedModPairs) = resolveModuleImports(
+                            sImps, stdlibPkg(), "__stdlib", modKey, cache, legacyLibRoots, avail, allExportKeys,
+                            symIntern, (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+                        )?;
+                        let (qDefs, qErrs) = qualifyModuleWithEnv(
+                            modKey, "__stdlib", stdlibPkg(), pkgMap, libPaths, sDefs, fm.qualifiedTypes,
+                            bindings, modAliasPairs, importedModPairs, bms.bmsOwnVals, bms.bmsOwnTys, bms.bmsOwnCtors,
+                            cache, legacyLibRoots, avail, typeOwners, conceptOwners, aliasBodies,
+                            preludePrimSet, symIntern, Nil, Nil, diagProbe
+                        )?;
+                        match qErrs {
+                            Nil -> Ok(qDefs),
+                            es -> Err(diagFormatErrorList(es)),
+                        }
+                    },
+                }
+            },
+        };
+
+    let emitPrebakedStubDefs = (pkgOwner: String, fileId: Int, stubDefs: List Def, dstRev: Cell (List Def)) -> {
+        let bsp = Span { fileId: fileId, start: 0, end: 0 };
+        let isBuiltinOwner = pkgOwner == "__stdlib";
+        forEach(stubDefs, (d: Def) -> {
+            let emitted = match d.item {
+                ItInstance(isNeg, cn, _, _, impls) ->
+                    if (sdriShouldRestoreBuiltinAutoSpan(
+                        isBuiltinOwner,
+                        isNeg,
+                        match impls { Nil -> false, _ -> true },
+                        cn == "Send"
+                    )) Def { ..d, dpos: bsp }
+                    else d,
+                _ -> d,
+            };
+            dstRev <- Cons(emitted, @dstRev)
+        })
+    };
 
     let rewriteRes: Result Void String = boundary done {
         for mk in topoKeys {
             match mapGet(cache, mk) {
                 None -> (),
-                Some(m) -> {
-                    let pref = mk;
-                    let curPkg = mapGet(pkgMap, m.pkgOwner) ?? fallbackRoot;
-                    let (bindings, modAliasPairs, importedModPairs) = match resolveModuleImports(
-                        m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
-                        symIntern, (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
-                    ) {
-                        Ok(res) -> res,
-                        Err(e) -> exit done Err(e),
-                    };
+                Some(m) -> match m.prebakedMod {
+                    Some(bms) -> {
+                        mapInsert(loadedPrebakedMods, mk, bms);
+                        if (tracePrebakedMods) eprintLn("[loader-prebaked] mod=" + mk);
+                        emitPrebakedStubDefs(m.pkgOwner, m.fileId, bms.bmsStubDefs, outDefsRev)
+                    },
+                    None -> {
+                        let pref = mk;
+                        let curPkg = mapGet(pkgMap, m.pkgOwner) ?? fallbackRoot;
+                        let (bindings, modAliasPairs, importedModPairs) = match resolveModuleImports(
+                            m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys,
+                            symIntern, (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+                        ) {
+                            Ok(res) -> res,
+                            Err(e) -> exit done Err(e),
+                        };
 
-                    let ownVals = mapGet(modOwnVals, mk) ?? Nil;
-                    let ownTys = mapGet(modOwnTys, mk) ?? Nil;
-                    let ownCtors = mapGet(modOwnCtors, mk) ?? Nil;
-                    let synthSpans = if (mk == "") rootReplCtx.rlcSynthSpans else Nil;
-                    let savedSpans = if (mk == "") rootReplCtx.rlcSavedDeclSpans else Nil;
-                    let (modRewritten, modErrs) = match qualifyModuleWithEnv(
-                        mk, m.pkgOwner, curPkg, pkgMap, libPaths, m.defs, m.qualifiedTypes,
-                        bindings, modAliasPairs, importedModPairs, ownVals, ownTys, ownCtors,
-                        cache, legacyLibRoots, avail, typeOwners, conceptOwners, aliasBodies,
-                        preludePrimSet, symIntern, synthSpans, savedSpans, diagProbe
-                    ) {
-                        Ok(res) -> res,
-                        Err(e) -> exit done Err(e),
-                    };
-                    forEach(modRewritten, rw -> outDefsRev <- Cons(rw, @outDefsRev));
-                    match modErrs {
-                        Nil -> (),
-                        es -> { diagSetErrors(es); exit done Err(diagFormatErrorList(es)) },
-                    }
+                        let ownVals = mapGet(modOwnVals, mk) ?? Nil;
+                        let ownTys = mapGet(modOwnTys, mk) ?? Nil;
+                        let ownCtors = mapGet(modOwnCtors, mk) ?? Nil;
+                        let synthSpans = if (mk == "") rootReplCtx.rlcSynthSpans else Nil;
+                        let savedSpans = if (mk == "") rootReplCtx.rlcSavedDeclSpans else Nil;
+                        let (modRewritten, modErrs) = match qualifyModuleWithEnv(
+                            mk, m.pkgOwner, curPkg, pkgMap, libPaths, m.defs, m.qualifiedTypes,
+                            bindings, modAliasPairs, importedModPairs, ownVals, ownTys, ownCtors,
+                            cache, legacyLibRoots, avail, typeOwners, conceptOwners, aliasBodies,
+                            preludePrimSet, symIntern, synthSpans, savedSpans, diagProbe
+                        ) {
+                            Ok(res) -> res,
+                            Err(e) -> exit done Err(e),
+                        };
+                        forEach(modRewritten, rw -> outDefsRev <- Cons(rw, @outDefsRev));
+                        match modErrs {
+                            Nil -> (),
+                            es -> { diagSetErrors(es); exit done Err(diagFormatErrorList(es)) },
+                        }
+                    },
                 },
             }
         };
@@ -3195,56 +3339,88 @@ def compileLoadedCache(
         })) {
         match builtinModuleSource("std.generic") {
             None -> (),
-            Some(bsrc) -> {
-                let bfid = diagRegisterBuiltinStdlibFile("<builtin>/std.generic", bsrc);
-                let bsegs = ["std", "generic"];
-                match parseFileModuleInFileMulti(bsrc, bsegs, bfid) {
-                    Err(errs) -> {
-                        let prefixed = listMap(errs, em -> "Stdlib 'std.generic': " + em);
-                        diagSetErrors(prefixed);
-                        errFinal <- Some(diagFormatErrorList(prefixed))
-                    },
-                    Ok(fm) -> {
-                        registerParsedModule("__stdlib", bfid, "std.generic", bsegs, fm, cache, orderKeys);
-                        forEach(mapGet(cache, "std.generic"), (gm: LoadedMod) -> {
-                            let gOwnVRev: Cell (List (String, String)) = cell Nil;
-                            let gOwnTRev: Cell (List (String, String)) = cell Nil;
-                            let gOwnCRev: Cell (List (String, String)) = cell Nil;
-                            registerModuleDefExports(
-                                gm.defs, "std.generic", "__stdlib", preludePrimSet, typeOwners, conceptOwners,
-                                gOwnVRev, gOwnTRev, gOwnCRev,
-                                (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
-                            );
-                            let gValMap: Map String String = mapNew();
-                            let gTyMap: Map String String = mapNew();
-                            let gCtorMap: Map String String = mapNew();
-                            forEach(listRev(@gOwnVRev), ((k, v)) -> mapInsert(gValMap, k, v));
-                            forEach(listRev(@gOwnTRev), ((k, v)) -> mapInsert(gTyMap, k, v));
-                            forEach(listRev(@gOwnCRev), ((k, v)) -> mapInsert(gCtorMap, k, v));
-                            let gErrs: Cell (List String) = cell Nil;
-                            let gCtx = newModRewriteCtx(
-                                stdlibPkg(), "std.generic", pkgMap, Nil,
-                                gValMap, gTyMap, gCtorMap, mapNew(), mapNew(), mapNew(),
-                                cache, legacyLibRoots, avail, typeOwners, conceptOwners, preludePrimSet,
-                                Nil, Nil, diagProbe, gErrs
-                            );
-                            forEach(gm.defs, entry -> {
-                                let (_, rawDef) = entry;
-                                let rw = rewriteDefInMod(gCtx, rawDef);
-                                stdGenericDefsRev <- Cons(rw, @stdGenericDefsRev)
-                            });
-                            match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
-                                Some("1") -> eprintLn("[loader] mod=std.generic rewrites=" + intToStr(@gCtx.rewriteCount)),
-                                _ -> (),
-                            };
-                            finalTopoKeysCell <- Cons("std.generic", @finalTopoKeysCell);
-                            match @gErrs {
-                                Nil -> (),
-                                es -> { diagSetErrors(es); errFinal <- Some(diagFormatErrorList(es)) },
-                            }
+            Some(bsrc) -> match loadPrebakedBuiltinModViaHook("std.generic") {
+                None -> {
+                    let bfid = diagRegisterBuiltinStdlibFile("<builtin>/std.generic", bsrc);
+                    let bsegs = ["std", "generic"];
+                    match parseFileModuleInFileMulti(bsrc, bsegs, bfid) {
+                        Err(errs) -> {
+                            let prefixed = listMap(errs, em -> "Stdlib 'std.generic': " + em);
+                            diagSetErrors(prefixed);
+                            errFinal <- Some(diagFormatErrorList(prefixed))
+                        },
+                        Ok(fm) -> {
+                            registerParsedModule("__stdlib", bfid, "std.generic", bsegs, fm, cache, orderKeys);
+                            forEach(mapGet(cache, "std.generic"), (gm: LoadedMod) -> {
+                                let gOwnVRev: Cell (List (String, String)) = cell Nil;
+                                let gOwnTRev: Cell (List (String, String)) = cell Nil;
+                                let gOwnCRev: Cell (List (String, String)) = cell Nil;
+                                registerModuleDefExports(
+                                    gm.defs, "std.generic", "__stdlib", preludePrimSet, typeOwners, conceptOwners,
+                                    gOwnVRev, gOwnTRev, gOwnCRev,
+                                    (ek, ni) -> registerExport(avail, allExportKeys, ek, ni)
+                                );
+                                let gValMap: Map String String = mapNew();
+                                let gTyMap: Map String String = mapNew();
+                                let gCtorMap: Map String String = mapNew();
+                                forEach(listRev(@gOwnVRev), ((k, v)) -> mapInsert(gValMap, k, v));
+                                forEach(listRev(@gOwnTRev), ((k, v)) -> mapInsert(gTyMap, k, v));
+                                forEach(listRev(@gOwnCRev), ((k, v)) -> mapInsert(gCtorMap, k, v));
+                                let gErrs: Cell (List String) = cell Nil;
+                                let gCtx = newModRewriteCtx(
+                                    stdlibPkg(), "std.generic", pkgMap, Nil,
+                                    gValMap, gTyMap, gCtorMap, mapNew(), mapNew(), mapNew(),
+                                    cache, legacyLibRoots, avail, typeOwners, conceptOwners, preludePrimSet,
+                                    Nil, Nil, diagProbe, gErrs
+                                );
+                                forEach(gm.defs, entry -> {
+                                    let (_, rawDef) = entry;
+                                    let rw = rewriteDefInMod(gCtx, rawDef);
+                                    stdGenericDefsRev <- Cons(rw, @stdGenericDefsRev)
+                                });
+                                match getEnv("SIDRA_TRACE_LOADER_REWRITE_COUNT") {
+                                    Some("1") -> eprintLn("[loader] mod=std.generic rewrites=" + intToStr(@gCtx.rewriteCount)),
+                                    _ -> (),
+                                };
+                                finalTopoKeysCell <- Cons("std.generic", @finalTopoKeysCell);
+                                match @gErrs {
+                                    Nil -> (),
+                                    es -> { diagSetErrors(es); errFinal <- Some(diagFormatErrorList(es)) },
+                                }
+                            })
+                        },
+                    }
+                },
+                Some(bms) -> {
+                    let bfid = diagRegisterBuiltinStdlibFile("<builtin>/std.generic", bsrc);
+                    let gmPkgOwner = "__stdlib";
+                    mapInsert(cache, "std.generic", LoadedMod {
+                        key: "std.generic",
+                        pkgOwner: gmPkgOwner,
+                        fileId: bfid,
+                        modPath: ["std", "generic"],
+                        defs: Nil,
+                        imports: Nil,
+                        qualifiedTypes: Nil,
+                        prebakedMod: Some(bms),
+                    });
+                    vecPush(orderKeys, "std.generic");
+                    forEach(bms.bmsExports, ((ek, qn, isPub, defMod, viaAl)) ->
+                        registerExport(avail, allExportKeys, ek, NameInfo {
+                            qualifiedName: qn,
+                            isPublic: isPub,
+                            definedInMod: defMod,
+                            viaExplicitAlias: viaAl,
                         })
-                    },
-                }
+                    );
+                    forEach(bms.bmsConceptOwners, ((ck, cv)) -> mapInsert(conceptOwners, ck, cv));
+                    forEach(bms.bmsTypeOwners, ((tk, tv)) -> mapInsert(typeOwners, tk, tv));
+                    forEach(bms.bmsAliasBodies, ((ak, atps, abt)) -> mapInsert(aliasBodies, ak, (atps, abt)));
+                    mapInsert(loadedPrebakedMods, "std.generic", bms);
+                    if (tracePrebakedMods) eprintLn("[loader-prebaked] mod=std.generic");
+                    emitPrebakedStubDefs(gmPkgOwner, bfid, bms.bmsStubDefs, stdGenericDefsRev);
+                    finalTopoKeysCell <- Cons("std.generic", @finalTopoKeysCell)
+                },
             },
         }
     };
@@ -3324,6 +3500,12 @@ def compileLoadedCache(
                 Nil -> listRev(@outDefsRev),
                 gRev -> listAppend(listRev(gRev), listRev(@outDefsRev)),
             };
+            if (mapLen(loadedPrebakedMods) > 0) {
+                setActivePrebakedStdlibSession(Some(PrebakedStdlibSession {
+                    pssMods: loadedPrebakedMods,
+                    pssHydrateSlices: hydrateSlicesForMod,
+                }))
+            };
             Ok(finalOutDefs)
         },
     }
@@ -3371,6 +3553,7 @@ pub def qualifyDirtyModuleWithSdriEx(
             defs: Nil,
             imports: Nil,
             qualifiedTypes: Nil,
+            prebakedMod: None,
         })
     );
     let dirtyMod = LoadedMod {
@@ -3381,6 +3564,7 @@ pub def qualifyDirtyModuleWithSdriEx(
         defs: defs,
         imports: imps,
         qualifiedTypes: fm.qualifiedTypes,
+        prebakedMod: None,
     };
     mapInsert(cache, mk, dirtyMod);
 
@@ -3393,9 +3577,10 @@ pub def qualifyDirtyModuleWithSdriEx(
     let hasStdEff = mapContains(cache, "std.eff");
     let hasStdFmt = mapContains(cache, "std.fmt");
     let hasStdShow = mapContains(cache, "std.show");
+    let hasStdPipe = mapContains(cache, "std.pipe");
 
     // Check that no newly-required auto-loaded stdlib module is missing
-    let autoWant = autoImportWantMask(mk, !hasStdOption, !hasStdConvert, !hasStdResult, !hasStdIter, !hasStdControl, !hasStdEff, !hasStdFmt, !hasStdShow);
+    let autoWant = autoImportWantMask(mk, !hasStdOption, !hasStdConvert, !hasStdResult, !hasStdIter, !hasStdControl, !hasStdEff, !hasStdFmt, !hasStdShow, !hasStdPipe);
     let autoMask = computeAutoImportMask(defs, autoWant);
     if ((autoMask & 1) != 0) Err("sdri:need_std_option")
     else if ((autoMask & 2) != 0) Err("sdri:need_std_convert")
@@ -3405,6 +3590,7 @@ pub def qualifyDirtyModuleWithSdriEx(
     else if ((autoMask & 32) != 0) Err("sdri:need_std_eff")
     else if ((autoMask & 64) != 0) Err("sdri:need_std_fmt")
     else if ((autoMask & 128) != 0) Err("sdri:need_std_show")
+    else if ((autoMask & 256) != 0) Err("sdri:need_std_pipe")
     else {
         // Verify that the module's resolved import dependency list matches the saved snapshot
         // in exact declaration order (reordering, removing, or adding even a private import

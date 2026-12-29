@@ -3,15 +3,16 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap}
-use std.control.{forEach, foldl, findMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.control.{forEach, foldl, any, findMap}
+use std.vec.vecToList
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.str.{intToStr, strJoin}
 use ast.{
     Span, VisPublic, Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyComp, tyEffEmpty, isModeVarName,
     freshSlotIsMode, materializeFreshVarsInType, materializeFreshVarsInConstraints, composeTypes,
     ftvOrdered, addUniqueStr, tryZipForEach, prettySymbolName, typeListsEqual,
     ConstraintSpec, FunDep, Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody, VarDecl,
-    Form, ExVar, ExApply, ExAbs, ExLet, MethodImpl, ItForm, ItInstance, Def, hasAttrDerived
+    Form, ExVar, ExApply, ExAbs, ExLet, MethodDecl, MethodImpl, ItForm, ItConcept, ItInstance, Def, hasAttrDerived
 }
 use ast.walk.{FormMapper, AemMap, mapFormOpt}
 use infer.unify.{
@@ -31,6 +32,49 @@ use infer.concepts.derive.{
     mkSynthForm, PendingInstance, buildDerivedByHeadIndex, synthesizeDerivedMethodImpls,
     allConceptMethodsHaveDefaults
 }
+use stdlib_sdri.types.{BuiltinModSdri, PrebakedStdlibSession, getActivePrebakedStdlibSession}
+
+def ensurePrebakedConceptDefaultsHydrated(
+    ctx: InferCtx,
+    d: Def,
+    cname: String,
+    cinfo: ConceptInfo,
+    effectiveImpls: List MethodImpl
+): Result Void String =
+    if (d.dpos.fileId == -1) Ok(())
+    else {
+        let needsHydrate = any(cinfo.methods, ((mname, _)) ->
+            !any(effectiveImpls, (mi: MethodImpl) -> mi.implName == mname)
+            && match mapGet(cinfo.defaultImpls, mname) {
+                Some(df) -> df.pos.fileId == -1,
+                None -> false,
+            }
+        );
+        if (!needsHydrate) Ok(())
+        else match getActivePrebakedStdlibSession() {
+            None -> Ok(()),
+            Some(sess) -> {
+                let targetOpt: Cell (Option (String, BuiltinModSdri, Int, Int)) = cell None;
+                forEach(vecToList(mapKeys(sess.pssMods)), mk ->
+                    if (match @targetOpt { None -> true, Some(_) -> false }) {
+                        forEach(mapGet(sess.pssMods, mk), (bms: BuiltinModSdri) ->
+                            forEach(bms.bmsConceptDefaultSpans, ((qcn, cs, ce)) ->
+                                if (qcn == cname) targetOpt <- Some((mk, bms, cs, ce))
+                            )
+                        )
+                    }
+                );
+                match @targetOpt {
+                    None -> Ok(()),
+                    Some((cmk, cbms, cs, ce)) -> {
+                        let hDefs = (sess.pssHydrateSlices)(cmk, cbms, [(cs, ce)])?;
+                        forEach(hDefs, hd -> updateConceptDefaultImplsFromHydratedDef(ctx, hd));
+                        Ok(())
+                    },
+                }
+            },
+        }
+    }
 
 def substSchemeAnnotsOpt(scm: Scheme, sub: Map String Type): Option Scheme = match scm {
     ScmMono(t) -> match applyExplicitSubstOpt(t, sub) { Some(t2) -> Some(ScmMono(t2)), None -> None },
@@ -259,8 +303,6 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
         let instCs = pi.piConstraints;
         let impls = pi.piImpls;
 
-        let mangledArgs = joinMangledTypes(expArgsFinal, "_");
-        let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
         let implMap: Map String String = mapNew();
 
         let effectiveImpls = match impls {
@@ -284,104 +326,9 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                     "remove 'def (!=)'; '!=' is derived automatically from '=='"
                 ))
             } else returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + prettySymbolName(mi.implName) + "'"))?; }; () };
-        { for entry in cinfo.methods { let _ = {
-            let (expectedName, expectedScm) = entry;
-            let matchedImpls = findAllMatchingMethodImpls(cname, effectiveImpls, expectedName);
-            let resolvedBodyRes: Result (Option (Form, String)) String = match matchedImpls {
-                Nil -> Ok(match mapGet(cinfo.defaultImpls, expectedName) {
-                    Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
-                    None -> None,
-                }),
-                Cons(mi, Nil) -> Ok(Some((mi.implBody, modulePrefixOf(d.ident)))),
-                Cons(_, Cons(dupMi, _)) -> match returnPatErr(
-                    dupMi.implBody.pos,
-                    "Duplicate implementation of method '" + prettySymbolName(expectedName) + "' in instance of '" + cname + "'"
-                ) {
-                    Err(e) -> Err(e),
-                    Ok(_) -> Ok(None),
-                },
-            };
-            let resolvedBodyOpt = resolvedBodyRes?;
-            match resolvedBodyOpt {
-                None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'"),
-                Some((implBodyForm, ownerMod)) -> {
-                    let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
-                    mapInsert(implMap, expectedName, mangledFn);
-                    mapInsert(ctx.mutDefModOwner, mangledFn, ownerMod);
-                    let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
-                    let tvList = foldl(ftvOrdered(instBodyTy), instTvs, addUniqueStr);
-                    let checkedBody = match implBodyForm.annot {
-                        Some(userScm) -> mkSynthForm(
-                            implBodyForm.pos,
-                            ExLet(
-                                VarDecl { vname: "$inst_ann", vscm: userScm },
-                                Form { pos: implBodyForm.pos, ty: implBodyForm.ty, annot: None, node: implBodyForm.node },
-                                mkSynthForm(implBodyForm.pos, ExVar("$inst_ann"))
-                            )
-                        ),
-                        None -> implBodyForm,
-                    };
-                    let (finalBodyForm, synthBodyTy) = match schemeBody(expectedScm) {
-                        TyArr(_, _, _, _) -> match checkedBody.node {
-                            ExAbs(_, _, _, _) -> (checkedBody, instBodyTy),
-                            _ -> match instBodyTy {
-                                TyArr(_, _, pTys, _) -> {
-                                    let epDeclsRev = cell Nil;
-                                    let epArgsRev = cell Nil;
-                                    let epIdx = cell 0;
-                                    forEach(pTys, _pt -> {
-                                        let i = @epIdx;
-                                        let pnm = "$ep" + intToStr(i);
-                                        epDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmSlot }, @epDeclsRev);
-                                        epArgsRev <- Cons(mkSynthForm(implBodyForm.pos, ExVar(pnm)), @epArgsRev);
-                                        epIdx <- i + 1
-                                    });
-                                    let etaAbs = mkSynthForm(
-                                        implBodyForm.pos,
-                                        ExAbs(
-                                            listRev(@epDeclsRev),
-                                            None,
-                                            None,
-                                            mkSynthForm(implBodyForm.pos, ExApply(checkedBody, listRev(@epArgsRev)))
-                                        )
-                                    );
-                                    (etaAbs, instBodyTy)
-                                },
-                                _ -> (checkedBody, instBodyTy),
-                            },
-                        },
-                        _ -> (
-                            mkSynthForm(implBodyForm.pos, ExAbs(Nil, None, None, checkedBody)),
-                            TyArr(TyVoid, tyEffEmpty(), Nil, instBodyTy)
-                        ),
-                    };
-                    let mScm = match tvList {
-                        Nil -> ScmMono(synthBodyTy),
-                        _ -> {
-                            let matSynthBody = materializeFreshVarsInType(tvList, synthBodyTy);
-                            match instCs {
-                                Nil -> ScmPoly(tvList, matSynthBody),
-                                _ -> ScmPolyConstrained(tvList, materializeFreshVarsInConstraints(tvList, instCs), matSynthBody),
-                            }
-                        },
-                    };
-                    let bform = Form {
-                        pos: finalBodyForm.pos,
-                        ty: finalBodyForm.ty,
-                        annot: Some(mScm),
-                        node: finalBodyForm.node,
-                    };
-                    synthDefsRev <- Cons(Def {
-                        ident: mangledFn,
-                        dpos: d.dpos,
-                        vis: VisPublic,
-                        attrs: Nil,
-                        item: ItForm(bform),
-                    }, @synthDefsRev);
-                    Ok(())
-                },
-            }
-        }?; }; () };
+        ensurePrebakedConceptDefaultsHydrated(ctx, d, cname, cinfo, effectiveImpls)?;
+        let builtDefs = buildInstanceMethodSynthDef(ctx, d, cname, cinfo, expArgsFinal, instTvs, instCs, effectiveImpls, Some(implMap))?;
+        forEach(builtDefs, bd -> synthDefsRev <- Cons(bd, @synthDefsRev));
 
         // Coherence / overlap check against all previously registered instances (builtin + user)
         checkInstanceOverlap(instancesForConcept(ctx, cname), cname, cinfo, isNeg, expArgsFinal, d.dpos)?;
@@ -426,6 +373,176 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
 
     Ok(listRev(@synthDefsRev))
 }
+
+def buildInstanceMethodSynthDef(
+    ctx: InferCtx,
+    d: Def,
+    cname: String,
+    cinfo: ConceptInfo,
+    expArgsFinal: List Type,
+    instTvs: List String,
+    instCs: List ConstraintSpec,
+    effectiveImpls: List MethodImpl,
+    implMapOpt: Option (Map String String)
+): Result (List Def) String = {
+    let mangledArgs = joinMangledTypes(expArgsFinal, "_");
+    let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
+    let outRev: Cell (List Def) = cell Nil;
+    { for entry in cinfo.methods { let _ = {
+        let (expectedName, expectedScm) = entry;
+        let matchedImpls = findAllMatchingMethodImpls(cname, effectiveImpls, expectedName);
+        let resolvedBodyRes: Result (Option (Form, String)) String = match matchedImpls {
+            Nil -> Ok(match mapGet(cinfo.defaultImpls, expectedName) {
+                Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
+                None -> None,
+            }),
+            Cons(mi, Nil) -> Ok(Some((mi.implBody, modulePrefixOf(d.ident)))),
+            Cons(_, Cons(dupMi, _)) -> match returnPatErr(
+                dupMi.implBody.pos,
+                "Duplicate implementation of method '" + prettySymbolName(expectedName) + "' in instance of '" + cname + "'"
+            ) {
+                Err(e) -> Err(e),
+                Ok(_) -> Ok(None),
+            },
+        };
+        let resolvedBodyOpt = resolvedBodyRes?;
+        match resolvedBodyOpt {
+            None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'"),
+            Some((implBodyForm, ownerMod)) -> {
+                let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
+                forEach(implMapOpt, implMap -> mapInsert(implMap, expectedName, mangledFn));
+                mapInsert(ctx.mutDefModOwner, mangledFn, ownerMod);
+                let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
+                let tvList = foldl(ftvOrdered(instBodyTy), instTvs, addUniqueStr);
+                let checkedBody = match implBodyForm.annot {
+                    Some(userScm) -> mkSynthForm(
+                        implBodyForm.pos,
+                        ExLet(
+                            VarDecl { vname: "$inst_ann", vscm: userScm },
+                            Form { pos: implBodyForm.pos, ty: implBodyForm.ty, annot: None, node: implBodyForm.node },
+                            mkSynthForm(implBodyForm.pos, ExVar("$inst_ann"))
+                        )
+                    ),
+                    None -> implBodyForm,
+                };
+                let (finalBodyForm, synthBodyTy) = match schemeBody(expectedScm) {
+                    TyArr(_, _, _, _) -> match checkedBody.node {
+                        ExAbs(_, _, _, _) -> (checkedBody, instBodyTy),
+                        _ -> match instBodyTy {
+                            TyArr(_, _, pTys, _) -> {
+                                let epDeclsRev = cell Nil;
+                                let epArgsRev = cell Nil;
+                                let epIdx = cell 0;
+                                forEach(pTys, _pt -> {
+                                    let i = @epIdx;
+                                    let pnm = "$ep" + intToStr(i);
+                                    epDeclsRev <- Cons(VarDecl { vname: pnm, vscm: ScmSlot }, @epDeclsRev);
+                                    epArgsRev <- Cons(mkSynthForm(implBodyForm.pos, ExVar(pnm)), @epArgsRev);
+                                    epIdx <- i + 1
+                                });
+                                let etaAbs = mkSynthForm(
+                                    implBodyForm.pos,
+                                    ExAbs(
+                                        listRev(@epDeclsRev),
+                                        None,
+                                        None,
+                                        mkSynthForm(implBodyForm.pos, ExApply(checkedBody, listRev(@epArgsRev)))
+                                    )
+                                );
+                                (etaAbs, instBodyTy)
+                            },
+                            _ -> (checkedBody, instBodyTy),
+                        },
+                    },
+                    _ -> (
+                        mkSynthForm(implBodyForm.pos, ExAbs(Nil, None, None, checkedBody)),
+                        TyArr(TyVoid, tyEffEmpty(), Nil, instBodyTy)
+                    ),
+                };
+                let mScm = match tvList {
+                    Nil -> ScmMono(synthBodyTy),
+                    _ -> {
+                        let matSynthBody = materializeFreshVarsInType(tvList, synthBodyTy);
+                        match instCs {
+                            Nil -> ScmPoly(tvList, matSynthBody),
+                            _ -> ScmPolyConstrained(tvList, materializeFreshVarsInConstraints(tvList, instCs), matSynthBody),
+                        }
+                    },
+                };
+                let bform = Form {
+                    pos: finalBodyForm.pos,
+                    ty: finalBodyForm.ty,
+                    annot: Some(mScm),
+                    node: finalBodyForm.node,
+                };
+                outRev <- Cons(Def {
+                    ident: mangledFn,
+                    dpos: d.dpos,
+                    vis: VisPublic,
+                    attrs: Nil,
+                    item: ItForm(bform),
+                }, @outRev);
+                Ok(())
+            },
+        }
+    }?; }; () };
+    Ok(listRev(@outRev))
+}
+
+pub def updateConceptDefaultImplsFromHydratedDef(ctx: InferCtx, d: Def): Void =
+    match d.item {
+        ItConcept(_, _, _, _, ms) -> match mapGet(ctx.mutConceptReg, d.ident) {
+            Some(cinfo) -> forEach(ms, (m: MethodDecl) -> match m.mdefault {
+                Some(body) -> mapInsert(cinfo.defaultImpls, m.mname, body),
+                None -> (),
+            }),
+            None -> (),
+        },
+        _ -> (),
+    }
+
+pub def hydrateInstanceDefMethodForms(ctx: InferCtx, d: Def): Result (List Def) String =
+    match d.item {
+        ItInstance(isNeg, cname, targetArgs, rawCs, impls) ->
+            if (isNeg) Ok(Nil)
+            else match mapGet(ctx.mutConceptReg, cname) {
+                None -> Ok(Nil),
+                Some(cinfo) -> {
+                    let expArgs = expandTypeListInner(ctx, targetArgs, Nil, d.dpos)?;
+                    let instCs0 = expandConstraintList(ctx, rawCs, d.dpos)?;
+                    let instTvKinds: Map String Kind = mapNew();
+                    let pinnedArgsRev = cell Nil;
+                    tryZipForEach(expArgs, cinfo.paramKinds, (ta, pk) -> {
+                        let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
+                        unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
+                        let fixedTa = match zonkKind(ctx.kindSubst, pk) {
+                            KArr(_, _) -> pinHeadAdtModeToOpaque(ctx.mutModeAdtSet, ta),
+                            KEff -> {
+                                let (effEs, effTail) = unrollEffRowWithOrigin(ctx.subst, ta, d.dpos, EoNone)?;
+                                mkCanonicalEffRow(effEs, effTail)
+                            },
+                            _ -> ta,
+                        };
+                        pinnedArgsRev <- Cons(fixedTa, @pinnedArgsRev);
+                        Ok(())
+                    })?;
+                    let expArgsFinal = listRev(@pinnedArgsRev);
+                    let instTvs = foldl(instCs0, collectFtvsInTypeList(expArgsFinal), (acc, c: ConstraintSpec) ->
+                        foldl(collectFtvsInTypeList(c.typeArgs), acc, addUniqueStr)
+                    );
+                    let matArgsFinal = listMap(expArgsFinal, t -> materializeFreshVarsInType(instTvs, t));
+                    let matInstCs = materializeFreshVarsInConstraints(instTvs, instCs0);
+                    let effectiveImpls = match impls {
+                        Nil ->
+                            if (cinfo.isAuto || allConceptMethodsHaveDefaults(cinfo)) Nil
+                            else synthesizeDerivedMethodImpls(ctx, mapNew(), cname, cinfo, matArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
+                        _ -> impls,
+                    };
+                    buildInstanceMethodSynthDef(ctx, d, cname, cinfo, matArgsFinal, instTvs, matInstCs, effectiveImpls, None)
+                },
+            },
+        _ -> Ok(Nil),
+    }
 
 def pinHeadAdtModeToOpaque(modeAdtSet: Map String Bool, ty: Type): Type = match ty {
     TyComp(_, _) -> {

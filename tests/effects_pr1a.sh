@@ -455,8 +455,8 @@ def main(): Int = match runWithClock() {
 EOF
 
 POISON_A_OUT="$(cd "$TMP_DIR/poison_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/poison_cache" SIDRA_CACHE_STATS=1 SIDRA_JOBS=4 "$SIDRA_ABS" check 2>&1)"
-if ! printf '%s\n' "$POISON_A_OUT" | grep -q "^OK:" || ! printf '%s\n' "$POISON_A_OUT" | grep -q "meta_pkg_hit=1"; then
-    echo "FAIL [t09a_sdri_zero_to_eff_meta_hit]: expected OK + meta_pkg_hit=1, got:" >&2
+if ! printf '%s\n' "$POISON_A_OUT" | grep -q "^OK:" || ! printf '%s\n' "$POISON_A_OUT" | grep -q "meta_pkg_hit=0 meta_pkg_miss=0" || ! printf '%s\n' "$POISON_A_OUT" | grep -q "prebaked_builtin=1"; then
+    echo "FAIL [t09a_sdri_zero_to_eff_meta_hit]: expected OK + meta_pkg_hit=0 meta_pkg_miss=0 + prebaked_builtin=1, got:" >&2
     printf '%s\n' "$POISON_A_OUT" >&2
     exit 1
 fi

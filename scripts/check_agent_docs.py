@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import subprocess
 import sys
@@ -43,6 +44,34 @@ def check_bundles(errors: list[str]) -> None:
         errors.append(
             "src/guide_bundle.sdr is out of sync with AGENT_GUIDE.md — run `make stdlib-bundle`."
         )
+
+    sdri_bundle = ROOT / "src" / "stdlib_sdri_bundle.sdr"
+    if not sdri_bundle.exists():
+        errors.append(
+            "src/stdlib_sdri_bundle.sdr is missing — run `make stdlib-sdri-bundle`."
+        )
+    else:
+        sdri_text = sdri_bundle.read_text(encoding="utf-8")
+        h = hashlib.sha256()
+        for mod_key, rel_path in gen_stdlib.MODULES:
+            raw = (gen_stdlib.STDLIB_DIR / rel_path).read_text(encoding="utf-8")
+            raw_bytes = raw.encode("utf-8")
+            h.update(f"{mod_key}\n{len(raw_bytes)}\n".encode("utf-8"))
+            h.update(raw_bytes)
+            h.update(b"\n")
+        expected_sha = h.hexdigest()
+        m_sha = re.search(r'pub def builtinStdlibSdriSrcSha256\(\): String = "([0-9a-f]+)"', sdri_text)
+        if not m_sha or m_sha.group(1) != expected_sha:
+            errors.append(
+                "src/stdlib_sdri_bundle.sdr is out of sync with stdlib/ — run `make stdlib-sdri-bundle`."
+            )
+        missing_sdri = [
+            mod_key for mod_key, _ in gen_stdlib.MODULES if f'key == "{mod_key}"' not in sdri_text
+        ]
+        if missing_sdri:
+            errors.append(
+                "src/stdlib_sdri_bundle.sdr is missing entries for: " + ", ".join(missing_sdri)
+            )
 
 
 def check_stdlib_coverage(errors: list[str]) -> None:
