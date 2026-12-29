@@ -4531,6 +4531,7 @@ def _submit_d1_rc_scope_demote(
         "rcCaptureEffectiveRc",
         "rcSharedClosureReclassify",
         "rcLetBorrowSafeAcrossRec",
+        "rcLetSuffixHasRecTailStep",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4575,6 +4576,18 @@ def _submit_d1_rc_scope_demote(
             "= !(ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail)",
             "= !(ownerIsOwnedLocal && ownerDeadAfterLet && false)",
             "rcLetBorrowSafeAcrossRec",
+        ),
+        (
+            "let_suffix_rec_ignore_rhs",
+            "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
+            "= suffixHasRecTail || (fnIsCyclic && false)",
+            "rcLetSuffixHasRecTailStep",
+        ),
+        (
+            "let_suffix_rec_drop_existing",
+            "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
+            "= false || (fnIsCyclic && rhsHasCyclicCall)",
+            "rcLetSuffixHasRecTailStep",
         ),
         (
             "eb_depth_eq_join",

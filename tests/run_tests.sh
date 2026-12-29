@@ -31890,12 +31890,46 @@ for fn_nm in ["customFilterRole", "customFilterLocalAlloc"]:
     assert "trmc.loop" in body, f"{name} lost Native TRMC:\n{body}"
     assert name not in body, f"{name} still has recursive self-call:\n{body}"
 
-# `std.list.listFilter` specializations must be O(1)-stack iterative loops with 0 self-calls.
-filter_fns = list(re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.listFilter[^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S))
-assert len(filter_fns) >= 2, f"expected >=2 listFilter definitions, found {len(filter_fns)}"
-for m in filter_fns:
-    name, body = m.group(1), m.group(2)
-    assert name not in body, f"{name} still has recursive self-call:\n{body}"
+# Collect all emitted IR function bodies keyed by symbol name.
+all_fns = {}
+for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S):
+    all_fns[m.group(1)] = m.group(2)
+
+# Verify each `listFilter` / `listMap` wrapper either inlines an iterative loop (`joinrec` or `trmc.loop`)
+# with zero self-calls or calls a `std.list.listFilter*` / `listMap*` callee that itself has an iterative
+# loop with zero self-calls.
+def check_iterative_or_callee(wrapper_sym: str, callee_prefix: str) -> None:
+    assert wrapper_sym in all_fns, f"missing {wrapper_sym} in trmc_esc_j1.ll"
+    wbody = all_fns[wrapper_sym]
+    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(wrapper_sym), wbody) is None, (
+        f"{wrapper_sym} still has recursive self-call:\n{wbody}"
+    )
+    if "joinrec" in wbody or "trmc.loop" in wbody:
+        return
+    callees = [
+        c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', wbody)
+        if c.startswith(callee_prefix)
+    ]
+    assert callees, f"{wrapper_sym} neither inlined a loop nor called {callee_prefix}*:\n{wbody}"
+    for c in callees:
+        assert c in all_fns, f"missing callee {c} called by {wrapper_sym}"
+        cbody = all_fns[c]
+        assert ("joinrec" in cbody or "trmc.loop" in cbody), f"{c} missing iterative loop:\n{cbody}"
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), cbody) is None, (
+            f"{c} still has recursive self-call:\n{cbody}"
+        )
+
+check_iterative_or_callee("__sdr_fn_filterRole", "__sdr_fn_std.list.listFilter")
+check_iterative_or_callee("__sdr_fn_filterLocalAlloc", "__sdr_fn_std.list.listFilter")
+check_iterative_or_callee("__sdr_fn_mapLocalCell", "__sdr_fn_std.list.listMap")
+
+# Any remaining standalone `std.list.listFilter*` definitions must also be O(1)-stack iterative loops with 0 self-calls.
+for name, body in all_fns.items():
+    if name.startswith("__sdr_fn_std.list.listFilter"):
+        assert ("joinrec" in body or "trmc.loop" in body), f"{name} missing iterative loop:\n{body}"
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
+            f"{name} still has recursive self-call:\n{body}"
+        )
 print("OK: P6.5 escape-vs-TRMC invariants verified")
 PYEOF
 
@@ -31917,7 +31951,7 @@ assert_eq "p65_list_o1_fiber_dbg" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_dbg$E
 "$PYTHON" - "$T100_DIR/list_o1_j1.ll" << 'PYEOF'
 import re, sys
 ir_txt = open(sys.argv[1], encoding="utf-8").read()
-for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj"]:
+for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj", "customTrmcLocalImmArray"]:
     m = re.search(r'^define internal [^\n]*@"?(__sdr_fn_' + fn_nm + r')"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
     assert m is not None, f"missing {fn_nm} in list_o1_j1.ll"
     name, body = m.group(1), m.group(2)

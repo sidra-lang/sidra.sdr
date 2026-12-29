@@ -433,10 +433,20 @@ assert m_ens.start() < pushes[0].start() < pushes[1].start(), (
 )
 PYEOF
 
-# 3. Verify custom TRMC (`customTrmcMap`) emits `trmc.loop` and `std.list.{listMap,listAppend}` emit O(1)-stack loops with zero legacy write barriers
-"$PYTHON" - "$TMP_DIR/wb_suite.ll" << 'PYEOF'
+# 3. Verify custom TRMC (`customTrmcMap`) emits `trmc.loop` and `std.list.{listMap,listAppend}` (plus their callees) emit O(1)-stack loops with zero legacy write barriers
+"$PYTHON" - "$TMP_DIR/wb_suite.ll" "$TMP_DIR/wb_suite_opt.ll" << 'PYEOF'
 import re, sys
 pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_fns(txt: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', txt, re.M | re.S):
+        out[m.group(1)] = m.group(2)
+    return out
+
+pre_fns = parse_fns(pre_ir)
+opt_fns = parse_fns(opt_ir)
 
 m_custom = re.search(r'^(define [^\n]*customTrmcMap[^\n]*\{(?:.*?)^\})', pre_ir, re.M | re.S)
 assert m_custom is not None, "missing customTrmcMap in pre-O2 IR"
@@ -445,11 +455,31 @@ assert "trmc.loop" in cbody, f"expected TRMC loop in customTrmcMap:\n{cbody}"
 assert "@.wb(" not in cbody and "@gc_write_barrier" not in cbody, f"unexpected legacy WB in customTrmcMap:\n{cbody}"
 
 for fn_pat in [r"heavyTrmcListMap", r"dynTailListAppend"]:
-    m = re.search(rf'^(define [^\n]*@"?([^"\s(]*{fn_pat}[^"\s(]*)"?\([^\n]*\{{(?:.*?)^\}})', pre_ir, re.M | re.S)
-    assert m is not None, f"missing {fn_pat} in pre-O2 IR"
-    fn_nm, body = m.group(2), m.group(1)
-    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(fn_nm), body) is None, f"unexpected self-call in {fn_nm}:\n{body}"
-    assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_nm}:\n{body}"
+    matched = [(nm, body) for nm, body in pre_fns.items() if re.search(fn_pat, nm)]
+    assert matched, f"missing {fn_pat} in pre-O2 IR"
+    for fn_nm, body in matched:
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(fn_nm), body) is None, f"unexpected self-call in {fn_nm}:\n{body}"
+        assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_nm}:\n{body}"
+        # Trace all `std.list.*` callees invoked by the wrapper and verify they contain no non-tail
+        # recursion in pre-O2 IR and zero self-calls after LLVM -O2 lowering.
+        callees = sorted(set(
+            c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)
+            if c.startswith("__sdr_fn_std.list.")
+        ))
+        assert ("joinrec" in body or "trmc.loop" in body or callees), (
+            f"{fn_nm} neither inlined a loop nor called std.list.*:\n{body}"
+        )
+        for c in callees:
+            assert c in pre_fns, f"missing callee {c} in pre-O2 IR"
+            cb = pre_fns[c]
+            assert "@.wb(" not in cb and "@gc_write_barrier" not in cb, f"unexpected legacy WB in {c}:\n{cb}"
+            for line in cb.splitlines():
+                if re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), line):
+                    assert "tail call" in line, f"non-tail self-call in {c}: {line}"
+            if c in opt_fns:
+                assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), opt_fns[c]) is None, (
+                    f"{c} still has self-call after -O2:\n{opt_fns[c]}"
+                )
 PYEOF
 
 # 4. Execute end-to-end under pure Perceus RC to verify large-array/Bytes/parTabulate/TRMC soundness
