@@ -37540,6 +37540,7 @@ PASS=$((PASS + 1))
 
 # 171. Wave J3: TmJoin optimizer alignment (facts/loops, pure_licm, hof), Vec/Bytes BCE & cold-branch safepoint elimination
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_j3_bce_licm.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/tailrec_joinrec_bce_borrow.sh
 PASS=$((PASS + 1))
 
 # 172. Wave E0: L1 static handler specialization & `$EffRec$*` evidence unpacking
