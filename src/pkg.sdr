@@ -21,6 +21,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
 use std.conc.{numCpu, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use par_pool.parMapItems
+use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobCoordUserBin}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs, exePath}
@@ -3092,100 +3093,101 @@ def terminateTimedOutPosixChild(child: Child): Void = {
     }
 }
 
-def runOneTestItem(it: TestExecItem, projDir: String, timeoutMs: Int): TestExecResult = {
-    let t0 = monotonicMs();
-    let extraEnv = match it.teiCaseIdxOpt {
-        Some(ci) -> [("SIDRA_TEST_CASE_IDX", intToStr(ci))],
-        None -> Nil,
-    };
-    if (hostOs() == "windows") {
-        let c0 = cmdStdio(cmdOwnGroup(cmdCwd(command(it.teiBin, Nil), projDir), true), Null, Piped, Piped);
-        let c1 = match extraEnv { Nil -> c0, ev -> cmdEnv(c0, ev) };
-        if (timeoutMs > 0) {
-            match procRunTimeout(c1, timeoutMs) {
-                Err(e) -> TestExecResult {
-                    terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                    terStatus: classifyTestExecOutcome(false, false, false, 1), terCode: 1,
-                    terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: e + "\n",
-                },
-                Ok(None) -> TestExecResult {
-                    terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                    terStatus: classifyTestExecOutcome(true, true, false, 0), terCode: 0,
-                    terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: "",
-                },
-                Ok(Some(out)) -> {
-                    let (isSig, code) = match out.status {
-                        Exited(rc) -> (false, rc),
-                        Signaled(sig) -> (true, sig),
-                    };
-                    TestExecResult {
+def runOneTestItem(it: TestExecItem, projDir: String, timeoutMs: Int): TestExecResult =
+    withGlobalJobSlotFor(JobCoordUserBin, () -> {
+        let t0 = monotonicMs();
+        let extraEnv = match it.teiCaseIdxOpt {
+            Some(ci) -> [("SIDRA_TEST_CASE_IDX", intToStr(ci))],
+            None -> Nil,
+        };
+        if (hostOs() == "windows") {
+            let c0 = cmdStdio(cmdOwnGroup(cmdCwd(command(it.teiBin, Nil), projDir), true), Null, Piped, Piped);
+            let c1 = match extraEnv { Nil -> c0, ev -> cmdEnv(c0, ev) };
+            if (timeoutMs > 0) {
+                match procRunTimeout(c1, timeoutMs) {
+                    Err(e) -> TestExecResult {
                         terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                        terStatus: classifyTestExecOutcome(true, false, isSig, code), terCode: code,
-                        terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: out.stdout, terErr: out.stderr,
-                    }
-                },
+                        terStatus: classifyTestExecOutcome(false, false, false, 1), terCode: 1,
+                        terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: e + "\n",
+                    },
+                    Ok(None) -> TestExecResult {
+                        terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
+                        terStatus: classifyTestExecOutcome(true, true, false, 0), terCode: 0,
+                        terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: "",
+                    },
+                    Ok(Some(out)) -> {
+                        let (isSig, code) = match out.status {
+                            Exited(rc) -> (false, rc),
+                            Signaled(sig) -> (true, sig),
+                        };
+                        TestExecResult {
+                            terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
+                            terStatus: classifyTestExecOutcome(true, false, isSig, code), terCode: code,
+                            terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: out.stdout, terErr: out.stderr,
+                        }
+                    },
+                }
+            } else {
+                match procRun(c1) {
+                    Err(e) -> TestExecResult {
+                        terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
+                        terStatus: classifyTestExecOutcome(false, false, false, 1), terCode: 1,
+                        terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: e + "\n",
+                    },
+                    Ok(out) -> {
+                        let (isSig, code) = match out.status {
+                            Exited(rc) -> (false, rc),
+                            Signaled(sig) -> (true, sig),
+                        };
+                        TestExecResult {
+                            terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
+                            terStatus: classifyTestExecOutcome(true, false, isSig, code), terCode: code,
+                            terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: out.stdout, terErr: out.stderr,
+                        }
+                    },
+                }
             }
         } else {
-            match procRun(c1) {
+            // Redirect stdout/stderr to per-target temp files via `/bin/sh -c exec` with own process group
+            // and no pipes: `exec` preserves PID == PGID so timeout cleanup signals the whole process tree,
+            // and `childWait`/`childWaitTimeout` returns immediately upon direct child exit.
+            let c0 = command("/bin/sh", ["-c", "exec \"$1\" >\"$2\" 2>\"$3\"", "_", it.teiBin, it.teiOutLog, it.teiErrLog]);
+            let c1 = cmdStdio(cmdOwnGroup(cmdCwd(c0, projDir), true), Null, Null, Null);
+            let c2 = match extraEnv { Nil -> c1, ev -> cmdEnv(c1, ev) };
+            match procSpawn(c2) {
                 Err(e) -> TestExecResult {
                     terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
                     terStatus: classifyTestExecOutcome(false, false, false, 1), terCode: 1,
                     terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: e + "\n",
                 },
-                Ok(out) -> {
-                    let (isSig, code) = match out.status {
-                        Exited(rc) -> (false, rc),
-                        Signaled(sig) -> (true, sig),
-                    };
+                Ok(child) -> {
+                    let (timedOut, isSig, code) =
+                        if (timeoutMs > 0) {
+                            match childWaitTimeout(child, timeoutMs) {
+                                Ok(Some(Exited(rc))) -> (false, false, rc),
+                                Ok(Some(Signaled(sig))) -> (false, true, sig),
+                                Ok(None) -> {
+                                    terminateTimedOutPosixChild(child);
+                                    (true, false, 0)
+                                },
+                                Err(_) -> (false, false, 1),
+                            }
+                        } else {
+                            match childWait(child) {
+                                Ok(Exited(rc)) -> (false, false, rc),
+                                Ok(Signaled(sig)) -> (false, true, sig),
+                                Err(_) -> (false, false, 1),
+                            }
+                        };
                     TestExecResult {
                         terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                        terStatus: classifyTestExecOutcome(true, false, isSig, code), terCode: code,
-                        terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: out.stdout, terErr: out.stderr,
+                        terStatus: classifyTestExecOutcome(true, timedOut, isSig, code), terCode: code,
+                        terElapsedMs: monotonicMs() - t0, terUseFiles: true, terOut: it.teiOutLog, terErr: it.teiErrLog,
                     }
                 },
             }
         }
-    } else {
-        // Redirect stdout/stderr to per-target temp files via `/bin/sh -c exec` with own process group
-        // and no pipes: `exec` preserves PID == PGID so timeout cleanup signals the whole process tree,
-        // and `childWait`/`childWaitTimeout` returns immediately upon direct child exit.
-        let c0 = command("/bin/sh", ["-c", "exec \"$1\" >\"$2\" 2>\"$3\"", "_", it.teiBin, it.teiOutLog, it.teiErrLog]);
-        let c1 = cmdStdio(cmdOwnGroup(cmdCwd(c0, projDir), true), Null, Null, Null);
-        let c2 = match extraEnv { Nil -> c1, ev -> cmdEnv(c1, ev) };
-        match procSpawn(c2) {
-            Err(e) -> TestExecResult {
-                terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                terStatus: classifyTestExecOutcome(false, false, false, 1), terCode: 1,
-                terElapsedMs: monotonicMs() - t0, terUseFiles: false, terOut: "", terErr: e + "\n",
-            },
-            Ok(child) -> {
-                let (timedOut, isSig, code) =
-                    if (timeoutMs > 0) {
-                        match childWaitTimeout(child, timeoutMs) {
-                            Ok(Some(Exited(rc))) -> (false, false, rc),
-                            Ok(Some(Signaled(sig))) -> (false, true, sig),
-                            Ok(None) -> {
-                                terminateTimedOutPosixChild(child);
-                                (true, false, 0)
-                            },
-                            Err(_) -> (false, false, 1),
-                        }
-                    } else {
-                        match childWait(child) {
-                            Ok(Exited(rc)) -> (false, false, rc),
-                            Ok(Signaled(sig)) -> (false, true, sig),
-                            Err(_) -> (false, false, 1),
-                        }
-                    };
-                TestExecResult {
-                    terIdx: it.teiIdx, terLabel: it.teiLabel, terFile: it.teiFile,
-                    terStatus: classifyTestExecOutcome(true, timedOut, isSig, code), terCode: code,
-                    terElapsedMs: monotonicMs() - t0, terUseFiles: true, terOut: it.teiOutLog, terErr: it.teiErrLog,
-                }
-            },
-        }
-    }
-}
+    })
 
 def replayOneTestResult(
     r: TestExecResult,
@@ -3250,7 +3252,7 @@ def runTestTargetsParallel(items: List TestExecItem, projDir: String, maxW: Int,
     let nextReplay = cell 0;
     parMapItems(
         items,
-        maxW,
+        clampWorkersToJobserver(maxW),
         (it: TestExecItem) -> runOneTestItem(it, projDir, timeoutMs),
         (r: TestExecResult) -> {
             mapInsert(doneMap, intToStr(r.terIdx), r);
@@ -4390,7 +4392,7 @@ def compileAllTestFilePlans(
                         Ok(())
                     } else {
                         let selfExe = match exePath() { Some(e) -> e, None -> "" };
-                        let compileWorkers = resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), listLen(restPlans), 16);
+                        let compileWorkers = clampWorkersToJobserver(resolveTestWorkers(cli.tcoJobs, parseEnvTestJobs(), numCpu(), listLen(restPlans), 16));
                         let childJobs = computeChildCompileJobs(compileWorkers, numCpu());
                         for p in restPlans {
                             writeCompilePlanFile(p, strategy, hasProject, projDir, origCwd)?

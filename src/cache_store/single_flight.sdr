@@ -1,0 +1,137 @@
+// Cross-process Single-Flight deduplication (`cache_store.single_flight`).
+//
+// Uses 4096 lazily-created fixed stripe `flock`/`LockFileEx` lock files (`sf_<3hex>.lock`)
+// that are never unlinked (zero POSIX inode-unlink race, zero unbounded lock-file bloat,
+// automatic kernel release on process exit or SIGKILL).
+//
+// Lock ordering invariant:
+//   Single-Flight lock (per-key stripe) MUST be acquired BEFORE any Global Jobserver slot.
+//   Waiters poll `isReady()` with verified bounded backoff (`cas_kernel.sfDecideAction`)
+//   without holding any Jobserver slot, making deadlock impossible.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.pathJoin
+use sys.fs.{mkdirAll, isDir}
+use sys.time.{monotonicMs, sleepMs}
+use host_ffi.{hostFlockOpen, hostFlockClose}
+use cache_store.cas_kernel.{
+    SfUseCached, SfRunAsOwner, SfWaitAndRetry, SfFallbackLocal,
+    sfDecideAction, sfNextBackoffMs, sfStripeIndex
+}
+
+pub data SfOutcome a {
+    /// Artifact already present (`false`) or published by a peer during Single-Flight wait (`true`).
+    SfHit(Bool),
+    /// Caller ran `compute()` (either as Single-Flight owner or after bounded wait fallback).
+    SfComputed(a),
+}
+
+def hexNibbleOrZero(s: String, idx: Int): Int =
+    if (idx < 0 || idx >= strLen(s)) 0
+    else {
+        let c = strByteAt(s, idx);
+        if (c >= 48 && c <= 57) c - 48
+        else if (c >= 97 && c <= 102) c - 87
+        else if (c >= 65 && c <= 70) c - 55
+        else 0
+    }
+
+def hexCharAt(n: Int): String =
+    strSlice("0123456789abcdef", n, n + 1)
+
+/// Map a hex content key to one of 4096 fixed stripe lock files (`<lockDir>/sf_<3hex>.lock`).
+pub def sfStripePath(lockDir: String, keyHex: String): String = {
+    let idx = sfStripeIndex(
+        hexNibbleOrZero(keyHex, 0),
+        hexNibbleOrZero(keyHex, 1),
+        hexNibbleOrZero(keyHex, 2)
+    );
+    let d0 = idx / 256;
+    let d1 = (idx / 16) % 16;
+    let d2 = idx % 16;
+    pathJoin(lockDir, "sf_" + hexCharAt(d0) + hexCharAt(d1) + hexCharAt(d2) + ".lock")
+}
+
+/// Deduplicate cold-key computation across concurrent `sidra` processes (and threads).
+///
+/// 1. Lock-free fast path: returns `SfHit(false)` immediately if `isReady()` is true.
+/// 2. Tries non-blocking exclusive `flock` on the key's fixed stripe lock.
+/// 3. The winning owner re-checks `isReady()`, runs `compute()`, and releases the lock.
+/// 4. Concurrent waiters poll `isReady()` + `LOCK_EX | LOCK_NB` with verified bounded backoff
+///    up to `maxWaitMsRaw` milliseconds; if the peer finishes, waiters immediately return
+///    `SfHit(true)` with zero duplicate work. If the peer crashes, the kernel immediately
+///    releases its `flock` so a waiter takes over on the next tick.
+pub def withSingleFlight(
+    lockDir: String,
+    keyHex: String,
+    maxWaitMsRaw: Int,
+    isReady: () -> Bool,
+    compute: () -> a
+): SfOutcome a =
+    if (isReady()) {
+        SfHit(false)
+    } else {
+        let maxWaitMs =
+            if (maxWaitMsRaw < 0) 0
+            else if (maxWaitMsRaw > 3600000) 3600000
+            else maxWaitMsRaw;
+        let dirOk = match mkdirAll(lockDir) {
+            Ok(()) -> true,
+            Err(_) -> isDir(lockDir),
+        };
+        if (!dirOk) {
+            SfComputed(compute())
+        } else {
+            let lockPath = sfStripePath(lockDir, keyHex);
+            let startMs = monotonicMs();
+            let backoff = cell 5;
+            let waited = cell false;
+            let resultOpt: Cell (Option (SfOutcome a)) = cell None;
+            while (match @resultOpt { None -> true, Some(_) -> false }) {
+                let readyNow = isReady();
+                let (lockH, lockErr) =
+                    if (readyNow) (0, false)
+                    else {
+                        let h = hostFlockOpen(lockPath, 3);
+                        if (h > 0) (h, false)
+                        else if (h == 0) (0, false)
+                        else (0, true)
+                    };
+                let rawElapsed = monotonicMs() - startMs;
+                let elapsed =
+                    if (rawElapsed < 0) 0
+                    else if (rawElapsed > 3600000) 3600000
+                    else rawElapsed;
+                match sfDecideAction(readyNow, lockH > 0, lockErr, elapsed, maxWaitMs, @backoff) {
+                    SfUseCached -> {
+                        if (lockH > 0) { let _ = hostFlockClose(lockH); () };
+                        resultOpt <- Some(SfHit(@waited))
+                    },
+                    SfRunAsOwner -> {
+                        if (isReady()) {
+                            let _ = hostFlockClose(lockH);
+                            resultOpt <- Some(SfHit(true))
+                        } else {
+                            let v = compute();
+                            let _ = hostFlockClose(lockH);
+                            resultOpt <- Some(SfComputed(v))
+                        }
+                    },
+                    SfWaitAndRetry(stepMs) -> {
+                        waited <- true;
+                        sleepMs(stepMs);
+                        backoff <- sfNextBackoffMs(@backoff)
+                    },
+                    SfFallbackLocal -> {
+                        if (lockH > 0) { let _ = hostFlockClose(lockH); () };
+                        resultOpt <- Some(SfComputed(compute()))
+                    },
+                }
+            };
+            match @resultOpt {
+                Some(out) -> out,
+                None -> SfComputed(compute()),
+            }
+        }
+    }

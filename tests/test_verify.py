@@ -1350,6 +1350,7 @@ def _submit_d1_tasks(
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
+    sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
@@ -1357,6 +1358,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
+        ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
     ]:
         futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 
@@ -1872,18 +1874,46 @@ def _submit_d1_tasks(
             ["--fn", "vacPlanEnqueue"],
         ),
         (
-            "vacClassifyOutcome_publish_on_cached",
+            "vacClassifyOutcome_cached_as_new",
             repo_root / "src" / "verify" / "protocol.sdr",
-            "  else if (isCachedUnsat) (VaoVacCached, false, false)",
-            "  else if (isCachedUnsat) (VaoVacCached, true, false)",
+            "  else if (isCachedUnsat) (VaoVacCached, false)",
+            "  else if (isCachedUnsat) (VaoVacNew, false)",
             ["--fn", "vacClassifyOutcome"],
         ),
         (
             "vacClassifyOutcome_drop_err_precedence",
             repo_root / "src" / "verify" / "protocol.sdr",
-            "= if (hasErr) (VaoError, false, true)\n  else if (isCachedUnsat) (VaoVacCached, false, false)",
-            "= if (isCachedUnsat) (VaoVacCached, false, false)\n  else if (hasErr) (VaoError, false, true)",
+            "= if (hasErr) (VaoError, true)\n  else if (isCachedUnsat) (VaoVacCached, false)",
+            "= if (isCachedUnsat) (VaoVacCached, false)\n  else if (hasErr) (VaoError, true)",
             ["--fn", "vacClassifyOutcome"],
+        ),
+        (
+            "classifySolverAnswer_unknown_as_unsat",
+            repo_root / "src" / "verify" / "solver" / "workers.sdr",
+            "    Unknown -> VakUnknown,",
+            "    Unknown -> VakUnsat,",
+            ["--fn", "classifySolverAnswer"],
+        ),
+        (
+            "planPreLockKeyClaim_off_by_one_le",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            "} else if (heldStripeCount <= maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            ["--fn", "planPreLockKeyClaim"],
+        ),
+        (
+            "planPreLockKeyClaim_always_defer",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaDeferBudget",
+            ["--fn", "planPreLockKeyClaim"],
+        ),
+        (
+            "computeVerifyWaveFdBudget_exceeds_nofile",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "    let maxStripes =\n        if (remForStripes < 1) 1\n        else if (remForStripes > 24) 24\n        else remForStripes;",
+            "    let maxStripes = 24;",
+            ["--fn", "computeVerifyWaveFdBudget"],
         ),
         (
             "vacDecideNextStep_drop_unk_retry",

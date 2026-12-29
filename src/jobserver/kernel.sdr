@@ -1,0 +1,169 @@
+// Spec-First verified decision kernels for the Machine-Global Jobserver (`jobserver.kernel`).
+//
+// Pure single source of truth for:
+//   - Leaf vs coordinator operation boundary (prevents reverse lock-order cycles & nested deadlocks)
+//   - Slot pool capacity resolution (`SIDRA_MAX_GLOBAL_JOBS` vs `numCpu()`, with `0` = disabled)
+//   - Cyclic probe index rotation across `[0, totalSlots)` without collisions or out-of-bounds
+//   - Per-process worker-count clamping against the global concurrency cap
+//   - Slot sweep outcome decision (disabled / non-leaf / held / retry-wait / IO-degraded)
+//   - Bounded wait backoff when all global slots are temporarily occupied
+
+/// Closed classification of subprocess operations under the global lock hierarchy:
+///   Level 0: Coordinator / arbitrary user binary (`JobCoordUserBin`) — may invoke `sidra`, `.cache.lock`, or SF.
+///   Level 1: Cache governance lock (`.cache.lock`).
+///   Level 2: Single-Flight stripe lock (`sf_locks/sf_<3hex>.lock`).
+///   Level 3: Physical Jobserver slot (`jobserver/slot_<k>.lock`) — leaf heavy tools ONLY.
+pub data JobOpKind {
+    /// Leaf compiler invocation (`clang`/`cc` IR->obj, C/ObjC->obj, native unit compile).
+    JobLeafCompile,
+    /// Leaf linker or archiver invocation (native link, Apple bundle link, `libtool`/`ar`/`lld-link`).
+    JobLeafLink,
+    /// Leaf SMT solver invocation (`z3`/`bitwuzla`/`cvc5`).
+    JobLeafSolver,
+    /// Arbitrary user executable or coordinator subprocess (e.g., `sidra test` binary, doctest binary).
+    JobCoordUserBin,
+} : Eq
+
+/// Single source of truth for whether an operation acquires a physical Level-3 Jobserver slot.
+/// Lock-order soundness invariant:
+///   ONLY true leaf heavy tools (`JobLeafCompile`, `JobLeafLink`, `JobLeafSolver`) may hold a physical
+///   Jobserver slot. `JobCoordUserBin` NEVER holds a physical slot while waiting on arbitrary user code,
+///   eliminating reverse lock-order cycles (slot -> `.cache.lock` / SF) and copyable-token over-subscription.
+pub verified def jobserverOpNeedsPhysicalSlot(op: JobOpKind): Bool
+    ensures r -> ((op == JobLeafCompile || op == JobLeafLink || op == JobLeafSolver) ==> r)
+    ensures r -> ((op == JobCoordUserBin) ==> !r)
+= match op {
+    JobLeafCompile -> true,
+    JobLeafLink -> true,
+    JobLeafSolver -> true,
+    JobCoordUserBin -> false,
+}
+
+/// Resolve the active machine-global Jobserver slot cap (`0` = disabled, `1..=256` = active pool size).
+/// Rules:
+///   1. `SIDRA_MAX_GLOBAL_JOBS=0` explicitly disables the jobserver (`0`).
+///   2. Positive `SIDRA_MAX_GLOBAL_JOBS` is clamped to `[1, 256]`.
+///   3. Unset, unparseable, or negative values fall back strictly to `clamp(cpuCount, 1, 256)`.
+pub verified def jobserverResolveSlots(
+    envPresent: Bool,
+    envValid: Bool,
+    envVal: Int,
+    cpuCount: Int
+): Int
+    requires cpuCount >= 0 && cpuCount <= 1024
+    requires envVal >= -1000000 && envVal <= 1000000
+    ensures r -> r >= 0 && r <= 256
+    ensures r -> ((envPresent && envValid && envVal == 0) ==> r == 0)
+    ensures r -> ((envPresent && envValid && envVal >= 1 && envVal <= 256) ==> r == envVal)
+    ensures r -> ((envPresent && envValid && envVal > 256) ==> r == 256)
+    ensures r -> ((!envPresent || !envValid || envVal < 0) ==> (
+        (cpuCount < 1 ==> r == 1)
+        && (cpuCount >= 1 && cpuCount <= 256 ==> r == cpuCount)
+        && (cpuCount > 256 ==> r == 256)
+    ))
+= if (envPresent && envValid && envVal == 0) {
+    0
+} else if (envPresent && envValid && envVal > 0) {
+    if (envVal > 256) 256 else envVal
+} else {
+    if (cpuCount < 1) 1
+    else if (cpuCount > 256) 256
+    else cpuCount
+}
+
+/// Cyclic slot probe index `(startIdx + attemptOffset) mod totalSlots` proven to match
+/// exact modular arithmetic and stay strictly in `[0, totalSlots)`.
+pub verified def jobserverProbeSlot(
+    startIdx: Int,
+    attemptOffset: Int,
+    totalSlots: Int
+): Int
+    requires totalSlots >= 1 && totalSlots <= 256
+    requires startIdx >= 0 && startIdx < totalSlots
+    requires attemptOffset >= 0 && attemptOffset < totalSlots
+    ensures r -> r >= 0 && r < totalSlots
+    ensures r -> r == (startIdx + attemptOffset) % totalSlots
+    ensures r -> (attemptOffset == 0 ==> r == startIdx)
+= {
+    let raw = startIdx + attemptOffset;
+    if (raw >= totalSlots) raw - totalSlots else raw
+}
+
+/// Clamp a per-process worker pool size to exact `min(requestedWorkers, globalSlots)` when enabled.
+/// When `globalSlots == 0` (jobserver disabled), returns `requestedWorkers` unchanged.
+pub verified def jobserverClampWorkers(
+    requestedWorkers: Int,
+    globalSlots: Int
+): Int
+    requires requestedWorkers >= 1 && requestedWorkers <= 1024
+    requires globalSlots >= 0 && globalSlots <= 256
+    ensures r -> r >= 1 && r <= requestedWorkers
+    ensures r -> (globalSlots == 0 ==> r == requestedWorkers)
+    ensures r -> ((globalSlots > 0 && requestedWorkers <= globalSlots) ==> r == requestedWorkers)
+    ensures r -> ((globalSlots > 0 && requestedWorkers > globalSlots) ==> r == globalSlots)
+= if (globalSlots > 0 && requestedWorkers > globalSlots) globalSlots
+  else requestedWorkers
+
+/// Bounded exponential backoff (4ms -> 8ms -> 16ms -> 32ms -> 50ms) when all global slots are busy.
+pub verified def jobserverBackoffMs(waitRound: Int): Int
+    requires waitRound >= 0 && waitRound <= 1000000
+    ensures r -> r >= 4 && r <= 50
+    ensures r -> (waitRound == 0 ==> r == 4)
+    ensures r -> (waitRound == 1 ==> r == 8)
+    ensures r -> (waitRound == 2 ==> r == 16)
+    ensures r -> (waitRound == 3 ==> r == 32)
+    ensures r -> (waitRound >= 4 ==> r == 50)
+= if (waitRound == 0) 4
+  else if (waitRound == 1) 8
+  else if (waitRound == 2) 16
+  else if (waitRound == 3) 32
+  else 50
+
+/// Outcome of one physical slot-pool sweep (distinguishes held vs disabled vs non-leaf vs retry vs IO-degraded).
+pub data JobSlotDecision {
+    JsdDisabled,
+    JsdSkipNonLeaf,
+    JsdAcquired,
+    JsdRetryAfter(Int),
+    JsdIoDegraded,
+}
+
+/// Single source of truth for deciding slot acquisition outcome after a full non-blocking sweep.
+/// Invariants:
+///   1. Non-leaf operations ALWAYS yield `JsdSkipNonLeaf` without acquiring any slot.
+///   2. Disabled jobserver (`totalSlots == 0`) ALWAYS yields `JsdDisabled`.
+///   3. Acquiring a slot handle ALWAYS yields `JsdAcquired`.
+///   4. When no slot was acquired and at least one slot returned `BUSY`, ALWAYS yields `JsdRetryAfter(ms)`
+///      with `4 <= ms <= 50` (never silently skips an active concurrency cap).
+///   5. ONLY when directory creation failed or every slot returned an OS I/O error (`!sawBusy`) does it
+///      degrade to `JsdIoDegraded` (which emits a one-time diagnostic warning in the host).
+pub verified def jobserverDecideSlotStep(
+    op: JobOpKind,
+    totalSlots: Int,
+    dirReady: Bool,
+    acquired: Bool,
+    sawBusy: Bool,
+    waitRound: Int
+): JobSlotDecision
+    requires totalSlots >= 0 && totalSlots <= 256
+    requires waitRound >= 0 && waitRound <= 1000000
+    ensures r -> match r {
+        JsdSkipNonLeaf -> !jobserverOpNeedsPhysicalSlot(op),
+        JsdDisabled -> jobserverOpNeedsPhysicalSlot(op) && totalSlots == 0,
+        JsdAcquired -> jobserverOpNeedsPhysicalSlot(op) && totalSlots > 0 && dirReady && acquired,
+        JsdRetryAfter(ms) -> jobserverOpNeedsPhysicalSlot(op) && totalSlots > 0 && dirReady && !acquired && sawBusy && ms == jobserverBackoffMs(waitRound),
+        JsdIoDegraded -> jobserverOpNeedsPhysicalSlot(op) && totalSlots > 0 && (!dirReady || (!acquired && !sawBusy)),
+    }
+= if (!jobserverOpNeedsPhysicalSlot(op)) {
+    JsdSkipNonLeaf
+} else if (totalSlots == 0) {
+    JsdDisabled
+} else if (!dirReady) {
+    JsdIoDegraded
+} else if (acquired) {
+    JsdAcquired
+} else if (sawBusy) {
+    JsdRetryAfter(jobserverBackoffMs(waitRound))
+} else {
+    JsdIoDegraded
+}

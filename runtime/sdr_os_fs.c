@@ -924,6 +924,11 @@ int32_t sdr_sys_flock_close(int64_t handle)
     return CloseHandle(h) ? 0 : -1;
 }
 
+int64_t sdr_os_fd_soft_limit(void)
+{
+    return 1024;
+}
+
 typedef struct {
     char *utf8_path;
 } sdr_win_safedir_t;
@@ -1188,6 +1193,7 @@ int32_t sdr_dlclose(void *handle)
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -1801,6 +1807,15 @@ int32_t sdr_sys_flock_close(int64_t handle)
     int fd = (int)(handle - 1);
     (void)flock(fd, LOCK_UN);
     return (close(fd) == 0) ? 0 : -1;
+}
+
+int64_t sdr_os_fd_soft_limit(void)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return 1024;
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > (rlim_t)1048576) return 1048576;
+    if (rl.rlim_cur < (rlim_t)1) return 1;
+    return (int64_t)rl.rlim_cur;
 }
 
 static int64_t sdr_posix_stat_mtime_ms(const struct stat *st)

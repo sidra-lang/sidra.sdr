@@ -1,0 +1,132 @@
+// Inductive protocol proof directly driving the production `cache_store.cas_kernel` transitions.
+//
+// Proves unboundedly via `sidra verify --protocol --induction` that:
+//   1. A Single-Flight waiter never enters `Owner` while another process holds the lock;
+//   2. A waiter never returns `Cached` unless an unbounded fresh `unsat` proof was published;
+//   3. Non-`unsat` or cached-replay results NEVER publish to CAS (`shouldPublishVerifyProof`);
+//   4. Every wait-retry step strictly advances `elapsedMs` (`spElapsedMs >= spPrevElapsedMs + 1`)
+//      and keeps `elapsedMs <= spMaxWaitMs` (up to production 120s build wait ceiling) and `backoff` in `[5, 50]`;
+//   5. Once `elapsedMs >= spMaxWaitMs`, the waiter unconditionally resolves without spinning.
+
+use cache_store.cas_kernel.{
+    SfAction, SfUseCached, SfRunAsOwner, SfWaitAndRetry, SfFallbackLocal,
+    VerifyAnswerKind, VakUnsat, VakSat, VakUnknown,
+    VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit,
+    sfDecideAction, sfNextBackoffMs, shouldPublishVerifyProof
+}
+
+// Phase encoding: 0 = Waiting, 1 = DoneCached, 2 = DoneOwner, 3 = DoneFallback
+pub data SfProtoState {
+    spPhase: Int,
+    spElapsedMs: Int,
+    spPrevElapsedMs: Int,
+    spWaitSteps: Int,
+    spMaxWaitMs: Int,
+    spBackoffMs: Int,
+    spArtifactPublished: Bool,
+    spPeerHoldsLock: Bool,
+    spPublishedWasFreshUnsat: Bool,
+}
+
+def protocolInit(): SfProtoState = SfProtoState {
+    spPhase: 0,
+    spElapsedMs: 0,
+    spPrevElapsedMs: -1,
+    spWaitSteps: 0,
+    spMaxWaitMs: 120000,
+    spBackoffMs: 5,
+    spArtifactPublished: false,
+    spPeerHoldsLock: true,
+    spPublishedWasFreshUnsat: false,
+}
+
+def protocolInvariant(s: SfProtoState): Bool =
+    s.spPhase >= 0 && s.spPhase <= 3
+    && s.spMaxWaitMs >= 100 && s.spMaxWaitMs <= 120000
+    && s.spElapsedMs >= 0 && s.spElapsedMs <= s.spMaxWaitMs
+    && s.spWaitSteps >= 0 && s.spWaitSteps <= s.spElapsedMs
+    && (s.spWaitSteps == 0 ==> s.spPrevElapsedMs == -1 && s.spElapsedMs == 0)
+    && (s.spWaitSteps > 0 ==> s.spPrevElapsedMs >= 0 && s.spElapsedMs > s.spPrevElapsedMs)
+    && s.spBackoffMs >= 5 && s.spBackoffMs <= 50
+    && (s.spPhase == 1 ==> s.spArtifactPublished)
+    && (s.spPhase == 2 ==> !s.spPeerHoldsLock)
+    && (s.spArtifactPublished ==> s.spPublishedWasFreshUnsat)
+
+/// Peer finishes solving an obligation (symbolic `ansKind`, `usedBounded`, `cacheEnabled`),
+/// consults production `shouldPublishVerifyProof`, and releases its lock.
+def protocolStep_peerFinishSolve(
+    s: SfProtoState,
+    ansKind: VerifyAnswerKind,
+    usedBounded: Bool,
+    cacheEnabled: Bool
+): SfProtoState
+    requires s.spPhase == 0 && s.spPeerHoldsLock && !s.spArtifactPublished
+= {
+    let publish = shouldPublishVerifyProof(ansKind, VrsFreshSolver, usedBounded, cacheEnabled, true);
+    SfProtoState {
+        ..s,
+        spArtifactPublished: publish,
+        spPeerHoldsLock: false,
+        spPublishedWasFreshUnsat: publish && ansKind == VakUnsat && !usedBounded && cacheEnabled,
+    }
+}
+
+/// A replay/cache-hit path consults production `shouldPublishVerifyProof(..., VrsCacheOrPeerHit, ...)`:
+/// must NEVER publish a new artifact when none exists.
+def protocolStep_replayHitNeverPublishes(s: SfProtoState): SfProtoState
+    requires s.spPhase == 0 && !s.spArtifactPublished
+= {
+    let publish = shouldPublishVerifyProof(VakUnsat, VrsCacheOrPeerHit, false, true, true);
+    SfProtoState {
+        ..s,
+        spArtifactPublished: publish,
+    }
+}
+
+/// Waiter polls the production `sfDecideAction` kernel while peer still holds lock (`lockAcquired = false`).
+def protocolStep_waiterPollWhilePeerActive(s: SfProtoState): SfProtoState
+    requires s.spPhase == 0 && s.spPeerHoldsLock && !s.spArtifactPublished
+= match sfDecideAction(s.spArtifactPublished, false, false, s.spElapsedMs, s.spMaxWaitMs, s.spBackoffMs) {
+    SfUseCached -> SfProtoState { ..s, spPhase: 1 },
+    SfRunAsOwner -> SfProtoState { ..s, spPhase: 2 },
+    SfFallbackLocal -> SfProtoState { ..s, spPhase: 3 },
+    SfWaitAndRetry(step) -> SfProtoState {
+        ..s,
+        spPrevElapsedMs: s.spElapsedMs,
+        spElapsedMs: s.spElapsedMs + step,
+        spWaitSteps: s.spWaitSteps + 1,
+        spBackoffMs: sfNextBackoffMs(s.spBackoffMs),
+    },
+}
+
+/// Waiter polls after peer finished & published (`artifactReady = true`).
+def protocolStep_waiterObservePublished(s: SfProtoState): SfProtoState
+    requires s.spPhase == 0 && s.spArtifactPublished && !s.spPeerHoldsLock
+= match sfDecideAction(s.spArtifactPublished, false, false, s.spElapsedMs, s.spMaxWaitMs, s.spBackoffMs) {
+    SfUseCached -> SfProtoState { ..s, spPhase: 1 },
+    SfRunAsOwner -> SfProtoState { ..s, spPhase: 2 },
+    SfFallbackLocal -> SfProtoState { ..s, spPhase: 3 },
+    SfWaitAndRetry(step) -> SfProtoState {
+        ..s,
+        spPrevElapsedMs: s.spElapsedMs,
+        spElapsedMs: s.spElapsedMs + step,
+        spWaitSteps: s.spWaitSteps + 1,
+        spBackoffMs: sfNextBackoffMs(s.spBackoffMs),
+    },
+}
+
+/// Waiter acquires lock after peer crashed or finished without publishing (`lockAcquired = true`).
+def protocolStep_waiterTakeoverAfterPeerExit(s: SfProtoState): SfProtoState
+    requires s.spPhase == 0 && !s.spPeerHoldsLock && !s.spArtifactPublished
+= match sfDecideAction(s.spArtifactPublished, true, false, s.spElapsedMs, s.spMaxWaitMs, s.spBackoffMs) {
+    SfUseCached -> SfProtoState { ..s, spPhase: 1 },
+    SfRunAsOwner -> SfProtoState { ..s, spPhase: 2 },
+    SfFallbackLocal -> SfProtoState { ..s, spPhase: 3 },
+    SfWaitAndRetry(step) -> SfProtoState {
+        ..s,
+        spPrevElapsedMs: s.spElapsedMs,
+        spElapsedMs: s.spElapsedMs + step,
+        spWaitSteps: s.spWaitSteps + 1,
+        spBackoffMs: sfNextBackoffMs(s.spBackoffMs),
+    },
+}
