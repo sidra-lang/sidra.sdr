@@ -20,13 +20,15 @@ use core.{
     lookupInlineEnv, inlineParamsMatchArgs, termCallsFn,
     TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir,
     TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch, TmTuple, TmMakeData,
+    TmRcReset, TmRcReuse,
     mkUnitTerm, kUnique,
     anyTermChildScoped, anyTailTermWith
 }
 use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
 use core.rc.kernel.{
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
-    rcTailRecParamNeedsLoopPhi, rcTailRecO2ShouldLower, rcTailRecInlineEligible
+    rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
+    rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
 use codegen.trmc.{analyzeTrmcFunction}
 
@@ -506,6 +508,52 @@ def collectVaryingSelfTailParams(
     listRev(@out)
 }
 
+def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
+    match tm.tnode {
+        TmVar(v) -> mapInsert(used, v, true),
+        TmLet(vd, _, _) -> mapInsert(used, vd.vname, true),
+        TmMakeCls(vd, cls, _) -> {
+            mapInsert(used, vd.vname, true);
+            forEach(cls.clsFvs, fv -> mapInsert(used, fv, true))
+        },
+        TmJoin(js, _) -> {
+            mapInsert(used, js.jsName, true);
+            forEach(js.jsParams, (jp: VarDecl) -> mapInsert(used, jp.vname, true))
+        },
+        TmMatch(_, arms) ->
+            forEach(arms, (a: CoreArm) ->
+                forEach(patBoundNames(a.caPat, Nil), pn -> mapInsert(used, pn, true))
+            ),
+        TmRcReset(tok, _, _, _, _, _) -> mapInsert(used, tok, true),
+        TmRcReuse(tok, _, _, _, _, _, _) -> mapInsert(used, tok, true),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectAllTermIds(c, used))
+}
+
+def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool): String = {
+    let baseId = kUnique(ctx);
+    let attempt = cell 0;
+    let chosen = cell "";
+    let done = cell false;
+    while (!@done) {
+        let cur = @attempt;
+        let cand =
+            if (cur == 0) "$tr$lp$" + baseName + "$" + intToStr(baseId)
+            else "$tr$lp$" + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
+        let collides = mapContains(used, cand);
+        let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
+        if (accepted) {
+            mapInsert(used, cand, true);
+            chosen <- cand;
+            done <- true
+        } else {
+            attempt <- nextAttempt
+        }
+    };
+    @chosen
+}
+
 pub def tryLowerTailRecFn(
     ctx: KCtx,
     fd: FunDef,
@@ -548,6 +596,12 @@ pub def tryLowerTailRecFn(
                 let retScm = ScmMono(retTy);
                 let loopLabel = ".tr_loop_" + intToStr(kUnique(ctx));
 
+                let usedIds: Map String Bool = mapNew();
+                forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(usedIds, pvd.vname, true));
+                collectAllTermIds(coreValBody, usedIds);
+                forEach(reqs, r -> collectAllTermIds(r, usedIds));
+                forEach(decs, d -> collectAllTermIds(d, usedIds));
+
                 let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
                 let renamesRev: Cell (List (String, String)) = cell Nil;
@@ -558,7 +612,7 @@ pub def tryLowerTailRecFn(
                     let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
                     phiMaskRev <- Cons(needsPhi, @phiMaskRev);
                     if (needsPhi) {
-                        let lpNm = "__tr_lp_" + pvd.vname + "_" + intToStr(kUnique(ctx));
+                        let lpNm = allocCaptureFreeLoopParam(ctx, pvd.vname, usedIds);
                         let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
                         loopParamsRev <- Cons(lpVd, @loopParamsRev);
                         renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
@@ -639,9 +693,6 @@ def trHasIndexedAccess(tm: TaggedTerm): Bool = match tm.tnode {
 def trHasContainerParam(params: List VarDecl): Bool =
     any(params, (p: VarDecl) -> trIsContainerType(schemeBody(p.vscm)))
 
-def trHasContainerIndexedLoop(fd: FunDef): Bool =
-    trHasContainerParam(fd.fnParams) && trHasIndexedAccess(fd.fnBody)
-
 def trHasShortCircuitSelfCall(fnName: String, paramCount: Int, tm: TaggedTerm): Bool = match tm.tnode {
     TmBin(OpAnd, _, r) -> hasSelfTailCall(fnName, paramCount, r),
     TmBin(OpOr, _, r) -> hasSelfTailCall(fnName, paramCount, r),
@@ -678,8 +729,8 @@ pub def lowerTailRecInProgramFns(
                 let allowO2 =
                     if (!o2Selective) true
                     else rcTailRecO2ShouldLower(
-                        false,
-                        trHasContainerIndexedLoop(fd),
+                        trHasContainerParam(fd.fnParams),
+                        trHasIndexedAccess(fd.fnBody),
                         trHasShortCircuitSelfCall(nm, listLen(fd.fnParams), fd.fnBody),
                         trHasLocalArrayAlloc(fd.fnBody)
                     );
@@ -935,19 +986,16 @@ pub def inlineLoweredTailRecFns(
                 Cons(_, _) -> (),
                 Nil -> {
                     let callCnt = mapGet(directCounts, nm) ?? 0;
-                    if (callCnt >= 1 && callCnt <= 3) {
-                        let fnTy = schemeBody(fd.fnScm);
-                        let sigOk = isTypeConcrete(fnTy) && !typeBlocksOpt(fnTy) && !varDeclsBlockOpt(fd.fnParams);
-                        let hasJr = sigOk && trTermHasRecJoin(fd.fnBody);
-                        let isSelfRec = hasJr && termCallsFn(fd.fnBody, nm);
-                        let isPubOrSynth = mapContains(pubFns, nm) || trIsSynthSpecialName(nm);
-                        let bodyNodes = if (hasJr && !isSelfRec && !isPubOrSynth) trCountNodes(fd.fnBody) else 0;
-                        let safeBody =
-                            hasJr && !isSelfRec && !isPubOrSynth && bodyNodes <= 900
-                            && trBodyIsSafeToInline(fd.fnBody, externs, Nil);
-                        if (rcTailRecInlineEligible(hasJr, isSelfRec, safeBody, isPubOrSynth, callCnt, bodyNodes)) {
-                            mapInsert(cands, nm, fd)
-                        }
+                    let fnTy = schemeBody(fd.fnScm);
+                    let sigOk = isTypeConcrete(fnTy) && !typeBlocksOpt(fnTy) && !varDeclsBlockOpt(fd.fnParams);
+                    let hasJr = sigOk && trTermHasRecJoin(fd.fnBody);
+                    let isSelfRec = hasJr && termCallsFn(fd.fnBody, nm);
+                    let isPubOrSynth = mapContains(pubFns, nm) || trIsSynthSpecialName(nm);
+                    let bodyNodes = if (hasJr && !isSelfRec && !isPubOrSynth) trCountNodes(fd.fnBody) else 0;
+                    let preEligible = rcTailRecInlineEligible(hasJr, isSelfRec, true, isPubOrSynth, callCnt, bodyNodes);
+                    let safeBody = preEligible && trBodyIsSafeToInline(fd.fnBody, externs, Nil);
+                    if (rcTailRecInlineEligible(hasJr, isSelfRec, safeBody, isPubOrSynth, callCnt, bodyNodes)) {
+                        mapInsert(cands, nm, fd)
                     }
                 },
             })

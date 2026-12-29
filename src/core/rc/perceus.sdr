@@ -252,6 +252,38 @@ def collectEphemeralBorrowAggRootsRec(
         }
     }
 
+def tryPlanEphemeralBorrowAgg(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    nm: String,
+    vTy: Type,
+    rhs: TaggedTerm,
+    bindMode: RcMode,
+    eligibleBase: Bool,
+    liveAfterVal: Map String Bool,
+    pinnedOuter: Map String Bool,
+    checkUsedOwned: () -> Bool
+): Option (List String) =
+    if (!eligibleBase) None
+    else {
+        let hasRc = bindMode != RcNone;
+        let isUnboxedAgg = isUnboxedWrapperType(pc.pcCls, vTy);
+        let rootsRev: Cell (List String) = cell Nil;
+        let pureOk =
+            if (hasRc && isUnboxedAgg) collectEphemeralBorrowAggRootsRec(pc, env, rhs, Nil, Nil, rootsRev, cell 64)
+            else false;
+        let roots = listRev(@rootsRev);
+        let rootsSafe = pureOk && all(roots, r -> r != nm && mapContains(env, r));
+        let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(env, r) {
+            Some(rv) -> !rv.vriOwned || mapContains(liveAfterVal, r) || mapContains(pinnedOuter, r),
+            None -> false,
+        });
+        let usedOwned = if (!hasBeneficialRoot) true else checkUsedOwned();
+        if (rcLetCanBorrowEphemeralAggregate(hasRc, isUnboxedAgg, pureOk, rootsSafe, hasBeneficialRoot, usedOwned))
+            Some(roots)
+        else None
+    }
+
 def buildKnownBorrowedJoinsMap(joins: Map String JoinRcInfo): Map String (List Bool) = {
     let m: Map String (List Bool) = mapNew();
     mapForEach(joins, (jn, jri: JoinRcInfo) ->
@@ -4453,22 +4485,13 @@ def perceusLetSingle(
                 };
             let borrowEphemeralAggOpt: Option (List String) =
                 match (borrowCellLetOpt, borrowImmArrLetOpt, borrowAliasRootOpt) {
-                    (None, None, None) if (!isInlineAdtHost && !isImmBind && bindMode != RcNone && isUnboxedWrapperType(pc.pcCls, vTy)) -> {
-                        let rootsRev: Cell (List String) = cell Nil;
-                        let pureOk = collectEphemeralBorrowAggRootsRec(pc, env, val, Nil, Nil, rootsRev, cell 64);
-                        let roots = listRev(@rootsRev);
-                        let rootsSafe = pureOk && all(roots, r -> r != nm && mapContains(env, r));
-                        let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(env, r) {
-                            Some(rv) -> !rv.vriOwned || mapContains(liveAfterVal, r) || mapContains(pinnedOuter, r),
-                            None -> false,
-                        });
-                        let usedOwned =
-                            if (!hasBeneficialRoot) true
-                            else scanNonRecJoinParamUsedOwned(pc, nm, effBody, buildKnownBorrowedJoinsMap(joins));
-                        if (rcLetCanBorrowEphemeralAggregate(bindMode != RcNone, true, pureOk, rootsSafe, hasBeneficialRoot, usedOwned))
-                            Some(roots)
-                        else None
-                    },
+                    (None, None, None) ->
+                        tryPlanEphemeralBorrowAgg(
+                            pc, env, nm, vTy, val, bindMode,
+                            !isInlineAdtHost && !isImmBind,
+                            liveAfterVal, pinnedOuter,
+                            () -> scanNonRecJoinParamUsedOwned(pc, nm, effBody, buildKnownBorrowedJoinsMap(joins))
+                        ),
                     _ -> None,
                 };
             let valStackFvs = collectStackClsFvsFromTerm(pc, env, val);
@@ -4840,35 +4863,30 @@ def perceusLetChain(
                     };
                 let borrowEphemeralAggOpt: Option (List String) =
                     match (borrowCellLetOpt, borrowImmArrLetOpt, borrowAliasRootOpt) {
-                        (None, None, None) if (!isImmBind && bindMode != RcNone && isUnboxedWrapperType(pc.pcCls, vTy)) -> {
-                            let rootsRev: Cell (List String) = cell Nil;
-                            let pureOk = collectEphemeralBorrowAggRootsRec(pc, env, v, Nil, Nil, rootsRev, cell 64);
-                            let roots = listRev(@rootsRev);
-                            let rootsSafe = pureOk && all(roots, r -> r != nm && mapContains(env, r));
-                            let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(env, r) {
-                                Some(rv) -> !rv.vriOwned || mapContains(liveAfterVal, r) || mapContains(pinnedOuter, r),
-                                None -> false,
-                            });
-                            let usedOwned =
-                                if (!hasBeneficialRoot) true
-                                else {
-                                    let kbJoins = buildKnownBorrowedJoinsMap(joins);
-                                    let uo = cell false;
-                                    let j = cell (i + 1);
-                                    let shadowed = cell false;
-                                    while (@j < k && !@uo && !@shadowed) {
-                                        let (jVd, jVal) = arrayGet(itemsArr, @j);
-                                        if (scanNonRecJoinParamUsedOwned(pc, nm, jVal, kbJoins)) uo <- true
-                                        else if (jVd.vname == nm) shadowed <- true;
-                                        j <- @j + 1
-                                    };
-                                    if (!@uo && !@shadowed && scanNonRecJoinParamUsedOwned(pc, nm, finalTail, kbJoins)) uo <- true;
-                                    @uo
-                                };
-                            if (rcLetCanBorrowEphemeralAggregate(bindMode != RcNone, true, pureOk, rootsSafe, hasBeneficialRoot, usedOwned))
-                                Some(roots)
-                            else None
-                        },
+                        (None, None, None) ->
+                            tryPlanEphemeralBorrowAgg(
+                                pc, env, nm, vTy, v, bindMode,
+                                !isImmBind,
+                                liveAfterVal, pinnedOuter,
+                                () -> {
+                                    // Cap chain suffix scan at 64 bindings so long flat `let` chains remain strictly O(N).
+                                    if (k - (i + 1) > 64) true
+                                    else {
+                                        let kbJoins = buildKnownBorrowedJoinsMap(joins);
+                                        let uo = cell false;
+                                        let j = cell (i + 1);
+                                        let shadowed = cell false;
+                                        while (@j < k && !@uo && !@shadowed) {
+                                            let (jVd, jVal) = arrayGet(itemsArr, @j);
+                                            if (scanNonRecJoinParamUsedOwned(pc, nm, jVal, kbJoins)) uo <- true
+                                            else if (jVd.vname == nm) shadowed <- true;
+                                            j <- @j + 1
+                                        };
+                                        if (!@uo && !@shadowed && scanNonRecJoinParamUsedOwned(pc, nm, finalTail, kbJoins)) uo <- true;
+                                        @uo
+                                    }
+                                }
+                            ),
                         _ -> None,
                     };
                 let valStackFvs = collectStackClsFvsFromTerm(pc, env, v);

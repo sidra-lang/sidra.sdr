@@ -16,20 +16,30 @@ case "$(uname -s)" in
 esac
 
 cat > "$TMP_DIR/tr_bce_borrow.sdr" << 'EOF'
-use std.bytes.{ImmBytes, bytesFromString, bytesFreeze, immBytesLen, immBytesGet, immBytesSlice, immBytesToString, immBytesEmpty}
-use std.conc.parMap
+use std.bytes.{
+    ImmBytes, bytesWithCap, bytesPushByte, bytesFromString, bytesFreeze,
+    immBytesLen, immBytesGet, immBytesSlice, immBytesToString, immBytesEmpty
+}
+use std.conc.{parMap, fiberSpawn, fiberAwait}
 use std.str.intToStr
 use std.bench.blackBox
 
 // 1. Pure self-tail-recursive function with ImmBytes param (no local Cell):
-//    Must lower to zero-self-call joinrec at -O2 and run 500k steps in O(1) stack.
+//    Must lower to zero-self-call joinrec at -O2 and run on a large 64 KiB buffer.
 pub def countByteTailRec(b: ImmBytes, target: Int, pos: Int, n: Int, acc: Int): Int =
     if (pos >= n) acc
     else countByteTailRec(b, target, pos + 1, n, acc + (if (immBytesGet(b, pos) == target) 1 else 0))
 
-def spinHalfMillion(i: Int, acc: Int): Int =
-    if (i <= 0) acc
-    else spinHalfMillion(i - 1, acc + (i & 3))
+def fillPatternBuf(n: Int): ImmBytes = {
+    let buf = bytesWithCap(n);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        bytesPushByte(buf, if ((k & 3) == 2) 59 else 97 + (k & 3));
+        i <- k + 1
+    };
+    bytesFreeze(buf)
+}
 
 // 2. Joinrec BCE with negated guard, OpShl, and closed-interval bitmask param.
 def probeMaskOrderA(slots: MutArray Int, key: Int, slot: Int, steps: Int): Int = {
@@ -105,10 +115,28 @@ pub def probeMaskOvershoot(slots: MutArray Int, slot: Int): Int = {
     if (v != 0) v else probeMaskOvershoot(slots, (slot + 1) & 15)
 }
 
+// 7. P1-1 Capture-avoidance regression: user locals named `__tr_lp_*` must never
+//    capture lowered loop parameters (identical behavior before and after renaming).
+def countWithTrLpName(a: MutArray Int, i: Int, n: Int): Int =
+    if (i >= n) i
+    else {
+        let __tr_lp_i_19300002 = arrayGet(a, i);
+        let __tr_lp_i_1 = __tr_lp_i_19300002;
+        countWithTrLpName(a, i + __tr_lp_i_1, n)
+    }
+
+def countWithPlainName(a: MutArray Int, i: Int, n: Int): Int =
+    if (i >= n) i
+    else {
+        let amount = arrayGet(a, i);
+        countWithPlainName(a, i + amount, n)
+    }
+
 def main(): Void = {
     let b = blackBox(bytesFreeze(bytesFromString("ab;cd;ef;gh")));
-    let c1 = countByteTailRec(b, 59, 0, immBytesLen(b), 0);
-    let c2 = spinHalfMillion(blackBox(500000), 0);
+    let big = blackBox(fillPatternBuf(65536));
+    let cSmall = countByteTailRec(b, 59, 0, immBytesLen(b), 0);
+    let cBig = countByteTailRec(big, 59, 0, immBytesLen(big), 0);
     let pA = probeCallerA(blackBox(7), blackBox(12345));
     let pB = probeCallerB(blackBox(7), blackBox(12345));
     let s1 = sumImmBytesDriver(b);
@@ -119,11 +147,16 @@ def main(): Void = {
     let pm0 = parMap([], (x: Int) -> x + 1);
     let pm1 = parMap([41], (x: Int) -> x + 1);
     let pm3 = parMap([1, 2, 3, 4], (x: Int) -> x * 10);
-    let pmSum = sumList(pm0, 0) + sumList(pm1, 0) + sumList(pm3, 0);
+    let pmFiber = fiberAwait(fiberSpawn(() -> parMap([10, 20, 30], (x: Int) -> x + 1)));
+    let pmSum = sumList(pm0, 0) + sumList(pm1, 0) + sumList(pm3, 0) + sumList(pmFiber, 0);
+    let capArr = arrayNew(8, blackBox(3));
+    let capA = countWithTrLpName(capArr, 0, 3);
+    let capB = countWithPlainName(capArr, 0, 3);
     printLn(
-        intToStr(c1) + "," + intToStr(c2) + "," + intToStr(pA) + "," + intToStr(pB) + ","
+        intToStr(cSmall) + "," + intToStr(cBig) + "," + intToStr(pA) + "," + intToStr(pB) + ","
         + intToStr(s1) + "," + e1 + "," + e2 + "," + d1 + ","
-        + intToStr(trmcSum) + "," + intToStr(pmSum)
+        + intToStr(trmcSum) + "," + intToStr(pmSum) + ","
+        + intToStr(capA) + "," + intToStr(capB)
     )
 }
 EOF
@@ -145,6 +178,7 @@ def fn_def(name: str) -> str:
 
 # a) Pure tailrec with ImmBytes lowered to zero-self-call loop at -O2
 cnt_ir = fn_def("countByteTailRec")
+assert "joinrec." in cnt_ir, f"expected joinrec loop in countByteTailRec:\n{cnt_ir}"
 assert "call " not in "\n".join(l for l in cnt_ir.splitlines() if "countByteTailRec" in l and not l.startswith("define")), \
     f"countByteTailRec still has self-call:\n{cnt_ir}"
 
@@ -155,8 +189,9 @@ for nm in ("probeCallerA", "probeCallerB"):
     loop_part = body.split("joinrec.", 1)[1]
     assert "sdr_bounds_fail" not in loop_part, f"expected 0 loop bounds checks in {nm}:\n{loop_part}"
 
-# c) Negated-guard ImmBytes joinrec BCE: 0 bounds checks in sumImmBytesDriver
+# c) Negated-guard ImmBytes joinrec BCE: inlined joinrec loop exists AND 0 bounds checks in sumImmBytesDriver
 sum_ir = fn_def("sumImmBytesDriver")
+assert "joinrec." in sum_ir, f"expected inlined joinrec loop in sumImmBytesDriver:\n{sum_ir}"
 assert "sdr_bounds_fail" not in sum_ir, f"expected 0 bounds checks in sumImmBytesDriver:\n{sum_ir}"
 
 # d) Ephemeral aggregate borrow: 0 atomic MT RC dup/drop in sliceToStrEphemeral
@@ -184,7 +219,7 @@ if ! cmp -s "$TMP_DIR/tr_ir_j1.ll" "$TMP_DIR/tr_ir_j4.ll"; then
     exit 1
 fi
 
-EXPECTED="3,750000,1,1,981,cd,b;cd,sidra,210,142"
+EXPECTED="3,16384,1,1,981,cd,b;cd,sidra,210,205,3,3"
 for bin in "$TMP_DIR/tr_j1$EXE_EXT" "$TMP_DIR/tr_j4_cold$EXE_EXT" "$TMP_DIR/tr_j4_warm$EXE_EXT" "$TMP_DIR/tr_dev$EXE_EXT"; do
     GOT="$("$bin" | tr -d '\r')"
     if [ "$GOT" != "$EXPECTED" ]; then
@@ -193,7 +228,184 @@ for bin in "$TMP_DIR/tr_j1$EXE_EXT" "$TMP_DIR/tr_j4_cold$EXE_EXT" "$TMP_DIR/tr_j
     fi
 done
 
-# 3. Runtime negative soundness trap tests (MUST trap at runtime!)
+# 3. P1-2 & P1-3 Production Core-level `factEnterJoin` soundness regressions:
+#    - P1-2: lexical pattern shadowing across `let x = ...; match -1 { x -> J(x) }` (normal & negated guards)
+#    - P1-3: linear entry wrapper `let x = 7 in J(x)` and `{ c <- 7; J(@c) }` (never inherit stale pre-wrapper facts)
+cat > "$TMP_DIR/core_facts_join_probe.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.map.{Map, mapNew}
+use ast.{
+    emptySpan, ScmMono, Type, TyCon, TyComp, TyVoid,
+    Pattern, PatVar, VarDecl, LitInt, OpAdd, OpSub, OpLt, OpGe
+}
+use core.{
+    TaggedTerm, CoreArm, JoinSpec, FunDef, ExternDef,
+    TmLit, TmVar, TmBin, TmBlock, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmApplyDir
+}
+use core.facts.env.{BceWritesList, addVarId, allocFactId}
+use core.facts.loops.{factEnterJoin}
+use core.facts.{factInitFnState, factBindLet, factApplyCondGuard, factQueryFactAfterEval, factIsSafeContainerIndex}
+
+def sp() = emptySpan()
+def intTy(): Type = TyCon("Int")
+def boolTy(): Type = TyCon("Bool")
+def arrTy(): Type = TyComp(TyCon("MutArray"), intTy())
+def vd(nm: String, ty: Type): VarDecl = VarDecl { vname: nm, vscm: ScmMono(ty) }
+def tm(ty: Type, nd): TaggedTerm = TaggedTerm { tnode: nd, tscm: ScmMono(ty), tspan: sp() }
+def tVar(nm: String, ty: Type): TaggedTerm = tm(ty, TmVar(nm))
+def tInt(v: Int64): TaggedTerm = tm(intTy(), TmLit(LitInt(v)))
+def tBin(op, l: TaggedTerm, r: TaggedTerm, ty: Type): TaggedTerm = tm(ty, TmBin(op, l, r))
+def tJump(lbl: String, args: List TaggedTerm): TaggedTerm = tm(intTy(), TmJump(lbl, args))
+def tArrLen(arrNm: String): TaggedTerm = tm(intTy(), TmApplyDir(vd("arrayLen", intTy()), [tVar(arrNm, arrTy())]))
+
+def makeState(body: TaggedTerm) = {
+    let fns: Map String FunDef = mapNew();
+    let exts: Map String ExternDef = mapNew();
+    factInitFnState(body, Nil, Nil, fns, exts, false, mapNew(), mapNew())
+}
+
+def runShadowCase(rhs: TaggedTerm, shadow: Bool, negated: Bool): String = {
+    let noWrites = BceWritesList(Nil);
+    let entry = tJump(".lp", [tInt(0)]);
+    let st = makeState(entry);
+    let arrId = allocFactId(st);
+    st.ffEnv <- addVarId(@st.ffEnv, "arr", arrId);
+    factBindLet(st, "n", intTy(), tArrLen("arr"), noWrites);
+    let cond = if (negated) tBin(OpGe, tVar("i", intTy()), tVar("n", intTy()), boolTy())
+               else tBin(OpLt, tVar("i", intTy()), tVar("n", intTy()), boolTy());
+    let j = tJump(".lp", [tVar("x", intTy())]);
+    let edge = if (shadow) tm(intTy(), TmMatch(tInt(-1), [
+        CoreArm { caPat: PatVar("x", sp()), caGuard: None, caBody: j }
+    ])) else j;
+    let read = tm(intTy(), TmApplyDir(vd("arrayGet", intTy()), [tVar("arr", arrTy()), tVar("i", intTy())]));
+    let loopArm = tm(intTy(), TmLet(vd("v", intTy()), read, tm(intTy(), TmLet(vd("x", intTy()), rhs, edge))));
+    let jsBody = if (negated) tm(intTy(), TmIf(cond, tVar("i", intTy()), loopArm))
+                 else tm(intTy(), TmIf(cond, loopArm, tVar("i", intTy())));
+    let js = JoinSpec { jsName: ".lp", jsParams: [vd("i", intTy())], jsBody: jsBody, jsIsRec: true, jsContract: None };
+    factEnterJoin(st, js, entry);
+    factApplyCondGuard(st, cond, !negated, noWrites);
+    if (factIsSafeContainerIndex(Some(st), tVar("arr", arrTy()), tVar("i", intTy()))) "safe" else "checked"
+}
+
+def runEntryCase(kind: Int): String = {
+    let noWrites = BceWritesList(Nil);
+    let cty = TyComp(TyCon("Cell"), intTy());
+    let c = tVar("c", cty);
+    let wr = tm(TyVoid, TmApplyDir(vd("cellSet", TyVoid), [c, tInt(7)]));
+    let rd = tm(intTy(), TmApplyDir(vd("cellGet", intTy()), [c]));
+    let j = (x: TaggedTerm) -> tJump(".lp", [x]);
+    let entry = if (kind == 0) tm(intTy(), TmBlock([wr, j(rd)]))
+        else if (kind == 1) tm(intTy(), TmLet(vd("x", intTy()), tInt(7), j(tVar("x", intTy()))))
+        else j(tInt(0));
+    let i = tVar("i", intTy());
+    let cond = if (kind == 1) tBin(OpGe, i, tInt(0), boolTy()) else tBin(OpLt, i, tInt(7), boolTy());
+    let back = if (kind == 1) j(tBin(OpSub, i, tInt(1), intTy()))
+        else if (kind == 2) tm(intTy(), TmIf(tBin(OpLt, i, tInt(1), boolTy()), j(tInt(2)), j(tInt(7))))
+        else if (kind == 3) tm(intTy(), TmIf(tBin(OpLt, i, tInt(1), boolTy()), j(tInt(7)), j(tInt(2))))
+        else j(tInt(0));
+    let js = JoinSpec { jsName: ".lp", jsParams: [vd("i", intTy())], jsBody: tm(intTy(), TmIf(cond, back, i)), jsIsRec: true, jsContract: None };
+    let init = tm(cty, TmApplyDir(vd("cellNew", cty), [tInt(0)]));
+    let whole = tm(intTy(), TmLet(vd("c", cty), init, tm(intTy(), TmLet(vd("x", intTy()), tInt(0), tm(intTy(), TmJoin(js, entry))))));
+    let st = makeState(whole);
+    factBindLet(st, "c", cty, init, noWrites);
+    factBindLet(st, "x", intTy(), tInt(0), noWrites);
+    factEnterJoin(st, js, entry);
+    match factQueryFactAfterEval(Some(st), i, intTy(), noWrites) {
+        Some(f) -> match f.rfMax {
+            Some(0) -> "max=0",
+            Some(7) -> "max=7",
+            Some(_) -> "other",
+            None -> "unknown",
+        },
+        None -> "none",
+    }
+}
+
+def main(): Void = {
+    let plus = tBin(OpAdd, tVar("i", intTy()), tInt(1), intTy());
+    let r =
+        runShadowCase(plus, true, false) + "|"
+        + runShadowCase(tInt(0), true, false) + "|"
+        + runShadowCase(plus, true, true) + "|"
+        + runShadowCase(tInt(0), true, true) + "|"
+        + runShadowCase(plus, false, false) + "|"
+        + runShadowCase(tInt(0), false, false) + "|"
+        + runShadowCase(plus, false, true) + "|"
+        + runShadowCase(tInt(0), false, true) + "|"
+        + runEntryCase(0) + "|"
+        + runEntryCase(1) + "|"
+        + runEntryCase(2) + "|"
+        + runEntryCase(3);
+    printLn(r)
+}
+EOF
+PARSEC_PKG_SRC="${PARSEC_PKG_SRC:-}"
+if [ -n "$PARSEC_PKG_SRC" ] && [ -d "$PARSEC_PKG_SRC" ]; then
+    :
+elif [ -n "${PARSEC_SRC:-}" ] && [ -d "$PARSEC_SRC" ]; then
+    PARSEC_PKG_SRC="$PARSEC_SRC"
+else
+    HASH12="$("$PYTHON" - sidra.lock parsec <<'PY'
+import sys
+path, target = sys.argv[1], sys.argv[2]
+cur_name = None
+for line in open(path, encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur_name = None
+    elif s.startswith("name = "):
+        cur_name = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur_name == target:
+        print(s.split('"', 2)[1][:12])
+        break
+PY
+)"
+    if [ -n "$HASH12" ]; then
+        for cand in "${SIDRA_HOME:-$HOME/.sidra}"/cache/p/parsec-*"$HASH12"/src; do
+            if [ -d "$cand" ]; then
+                PARSEC_PKG_SRC="$cand"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "$PARSEC_PKG_SRC" ]; then
+    echo "FAIL [core_facts_join_probe]: could not locate parsec package source" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --dev --no-project --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/core_facts_join_probe$EXE_EXT" "$TMP_DIR/core_facts_join_probe.sdr"
+CORE_GOT="$("$TMP_DIR/core_facts_join_probe$EXE_EXT" | tr -d '\r')"
+CORE_EXP="checked|checked|checked|checked|safe|safe|safe|safe|unknown|max=7|max=7|max=7"
+if [ "$CORE_GOT" != "$CORE_EXP" ]; then
+    echo "FAIL [core_facts_join_probe]: expected '$CORE_EXP', got '$CORE_GOT'" >&2
+    exit 1
+fi
+
+# 4. P2 Long flat let-chain complexity & correctness regression (300 bindings over ImmBytes slices)
+"$PYTHON" - "$TMP_DIR/long_let_chain.sdr" << 'PY'
+import sys
+lines = [
+    "use std.bytes.{ImmBytes, bytesFromString, bytesFreeze, immBytesSlice, immBytesToString}",
+    "use std.str.intToStr",
+    "def main(): Void = {",
+    '    let b = bytesFreeze(bytesFromString("abcdef"));',
+    "    let acc0 = 0;",
+]
+for i in range(1, 301):
+    lines.append(f"    let s{i} = immBytesSlice(b, {i % 3}, {(i % 3) + 2});")
+    lines.append(f"    let acc{i} = acc{i-1} + strLen(immBytesToString(s{i}));")
+lines.append("    printLn(intToStr(acc300))")
+lines.append("}")
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+"$SIDRA_BIN" --release --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/long_let_chain.sdr" -o "$TMP_DIR/long_let_chain$EXE_EXT"
+CHAIN_GOT="$("$TMP_DIR/long_let_chain$EXE_EXT" | tr -d '\r')"
+if [ "$CHAIN_GOT" != "600" ]; then
+    echo "FAIL [long_let_chain]: expected '600', got '$CHAIN_GOT'" >&2
+    exit 1
+fi
+
+# 5. Runtime negative soundness trap tests (MUST trap at runtime!)
 run_trap_case() {
     case_name="$1"
     expected_msg="$2"
@@ -256,4 +468,4 @@ def main(): Void = {
 EOF
 run_trap_case "shadow_imm_len" "out of bounds"
 
-echo "PASS [tailrec_joinrec_bce_borrow]: O2 tailrec->joinrec, closed-interval/negated-guard/order-independent BCE, zero-MT-RC ephemeral ImmBytes borrow, JOBS=1/4 parity, and runtime bounds traps verified"
+echo "PASS [tailrec_joinrec_bce_borrow]: O2 tailrec->joinrec (64KiB + capture-avoiding), Core P1-2/P1-3 soundness, closed-interval/negated-guard/order-independent BCE, zero-MT-RC ephemeral ImmBytes borrow, 300-let chain, Fiber parMap, JOBS=1/4 parity, and runtime bounds traps verified"
