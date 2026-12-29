@@ -1,8 +1,9 @@
-// Spec-First verified decision kernels for Global CAS & Single-Flight (`cache_store.cas_kernel`).
+// Spec-First verified decision kernels for Global CAS, Verify Root Governance & Single-Flight (`cache_store.cas_kernel`).
 //
 // Pure single source of truth wired directly into:
 //   - `src/sidra.sdr` (CLI / `SIDRA_NO_CAS` cache enablement)
-//   - `src/verify/solver*.sdr` (soundness gate: only unbounded `unsat` proofs enter CAS)
+//   - `src/cache_store/{layout,gc,cli}.sdr` (verify root resolution & pure-verify GC scan planning)
+//   - `src/verify/solver/workers.sdr` (single proof publication gate & per-key non-blocking SF ownership)
 //   - `src/cache_store/single_flight.sdr` (lock-free hit / owner / bounded-wait / fallback state machine)
 
 /// Single source of truth for whether caching is enabled for a compiler invocation.
@@ -23,22 +24,131 @@ pub verified def casCacheEnabled(
     ensures r -> ((!cliNoCache && !envNoCas && !freestanding) ==> r)
 = !cliNoCache && !envNoCas && (!freestanding || isVerify)
 
-/// Single source of truth for whether a verification query outcome may be admitted to the
-/// global verify CAS.
-/// Soundness invariants:
-///   1. Non-`unsat` outcomes (`sat`, `unknown`, `timeout`, solver error) NEVER enter CAS.
-///   2. Bounded-ADT results NEVER enter the unbounded proof CAS.
-///   3. Disabled cache mode (`--no-cache` / `SIDRA_NO_CAS=1`) NEVER writes to CAS.
-pub verified def casVerifyResultCacheable(
-    isUnsat: Bool,
+/// Classification of an SMT solver answer for proof-CAS publication gating.
+pub data VerifyAnswerKind {
+    VakUnsat,
+    VakSat,
+    VakUnknown,
+    VakInvocationError,
+} : Eq
+
+/// Provenance of a verification result (prevents duplicate writes on cache/SF hits).
+pub data VerifyResultSource {
+    /// Freshly solved by the SMT solver while owning the Single-Flight lock.
+    VrsFreshSolver,
+    /// Reused from an existing on-disk proof (pre-check or Single-Flight peer hit).
+    VrsCacheOrPeerHit,
+} : Eq
+
+/// Single source of truth for whether a verification result may be published to the verify CAS.
+/// Soundness & anti-double-publish invariants:
+///   1. ONLY `VakUnsat` may be published (`VakSat`, `VakUnknown`, `VakInvocationError` NEVER publish).
+///   2. ONLY `VrsFreshSolver` may publish (`VrsCacheOrPeerHit` NEVER rewrites on replay/hit).
+///   3. Bounded-ADT runs NEVER publish into the unbounded proof CAS.
+///   4. Disabled cache (`--no-cache` / `SIDRA_NO_CAS=1`) or absent proof entry NEVER publishes.
+pub verified def shouldPublishVerifyProof(
+    ansKind: VerifyAnswerKind,
+    source: VerifyResultSource,
     usedBoundedAdt: Bool,
-    cacheEnabled: Bool
+    cacheEnabled: Bool,
+    hasEntry: Bool
 ): Bool
-    ensures r -> (!isUnsat ==> !r)
+    ensures r -> ((ansKind != VakUnsat) ==> !r)
+    ensures r -> ((source != VrsFreshSolver) ==> !r)
     ensures r -> (usedBoundedAdt ==> !r)
     ensures r -> (!cacheEnabled ==> !r)
-    ensures r -> ((isUnsat && !usedBoundedAdt && cacheEnabled) ==> r)
-= isUnsat && !usedBoundedAdt && cacheEnabled
+    ensures r -> (!hasEntry ==> !r)
+    ensures r -> ((ansKind == VakUnsat && source == VrsFreshSolver && !usedBoundedAdt && cacheEnabled && hasEntry) ==> r)
+= ansKind == VakUnsat && source == VrsFreshSolver && !usedBoundedAdt && cacheEnabled && hasEntry
+
+/// Parent directory selection for `verify/` and `sf_locks/` shared across solver, status, gc, and clean.
+pub data VerifyRootKind {
+    /// `SIDRA_CACHE_DIR` is explicitly set -> `<SIDRA_CACHE_DIR>/verify` (even if aliasing default build dir).
+    VrkUnderBuildOverride,
+    /// `SIDRA_CACHE_DIR` is unset/empty -> `<globalCacheDir>/verify`.
+    VrkUnderGlobalDefault,
+} : Eq
+
+/// Single source of truth for resolving the parent root of `verify/` and `sf_locks/`.
+pub verified def resolveVerifyRootKind(hasExplicitCacheDirEnv: Bool): VerifyRootKind
+    ensures r -> (hasExplicitCacheDirEnv ==> r == VrkUnderBuildOverride)
+    ensures r -> (!hasExplicitCacheDirEnv ==> r == VrkUnderGlobalDefault)
+= if (hasExplicitCacheDirEnv) VrkUnderBuildOverride else VrkUnderGlobalDefault
+
+/// Plan of which cache roots GC must scan and whether Tier-3 watermark eviction runs.
+pub data GcScanPlan {
+    gspScanBuildRoot: Bool,
+    gspScanVerifyUnderBuild: Bool,
+    gspScanVerifyUnderGlobal: Bool,
+    gspRunTier3: Bool,
+}
+
+/// Single source of truth for GC root traversal so pure-verify environments (missing `buildCacheDir`)
+/// still run both Tier-2 TTL and Tier-3 watermark eviction, and `verify/` is never scanned twice.
+pub verified def planCacheGcRoots(
+    buildRootExists: Bool,
+    globalRootExists: Bool,
+    verifyRootKind: VerifyRootKind
+): GcScanPlan
+    ensures r -> (r.gspScanBuildRoot == buildRootExists)
+    ensures r -> (!(r.gspScanVerifyUnderBuild && r.gspScanVerifyUnderGlobal))
+    ensures r -> ((verifyRootKind == VrkUnderBuildOverride) ==> (r.gspScanVerifyUnderBuild == buildRootExists && !r.gspScanVerifyUnderGlobal))
+    ensures r -> ((verifyRootKind == VrkUnderGlobalDefault) ==> (!r.gspScanVerifyUnderBuild && r.gspScanVerifyUnderGlobal == globalRootExists))
+    ensures r -> ((r.gspScanBuildRoot || r.gspScanVerifyUnderBuild || r.gspScanVerifyUnderGlobal) ==> r.gspRunTier3)
+    ensures r -> ((!r.gspScanBuildRoot && !r.gspScanVerifyUnderBuild && !r.gspScanVerifyUnderGlobal) ==> !r.gspRunTier3)
+= {
+    let scanVerBuild = (verifyRootKind == VrkUnderBuildOverride) && buildRootExists;
+    let scanVerGlobal = (verifyRootKind == VrkUnderGlobalDefault) && globalRootExists;
+    GcScanPlan {
+        gspScanBuildRoot: buildRootExists,
+        gspScanVerifyUnderBuild: scanVerBuild,
+        gspScanVerifyUnderGlobal: scanVerGlobal,
+        gspRunTier3: buildRootExists || scanVerBuild || scanVerGlobal,
+    }
+}
+
+/// Non-blocking per-key ownership classification before verify solver batching.
+pub data KeyClaimOutcome {
+    /// Proof already exists on disk — zero solver work, zero locks held.
+    KcoCachedHit,
+    /// Caller acquired this key's exclusive stripe lock non-blockingly — include in caller's solver batch.
+    KcoOwnedForBatch,
+    /// Another process/worker currently owns this key's stripe lock — defer without holding any lock for it.
+    KcoPeerInFlight,
+    /// No cache entry (`--no-cache` / `SIDRA_NO_CAS=1` / bounded-ADT) or lock I/O error — solve directly.
+    KcoDirectUncached,
+} : Eq
+
+/// Single source of truth for per-key Single-Flight ownership claiming prior to batching.
+/// Invariants:
+///   1. Ownership is decided strictly per proof key, independent of `SIDRA_JOBS` batch partitioning.
+///   2. Busy stripes NEVER block while holding other stripes (`KcoPeerInFlight`), ruling out multi-key lock cycles.
+///   3. Only non-blockingly acquired stripes on uncached proofs enter `KcoOwnedForBatch`.
+pub verified def classifyKeyClaim(
+    hasProofEntry: Bool,
+    proofAlreadyCached: Bool,
+    tryLockAcquired: Bool,
+    tryLockBusy: Bool
+): KeyClaimOutcome
+    requires !(tryLockAcquired && tryLockBusy)
+    ensures r -> (!hasProofEntry ==> r == KcoDirectUncached)
+    ensures r -> ((hasProofEntry && proofAlreadyCached) ==> r == KcoCachedHit)
+    ensures r -> ((hasProofEntry && !proofAlreadyCached && tryLockAcquired) ==> r == KcoOwnedForBatch)
+    ensures r -> ((hasProofEntry && !proofAlreadyCached && !tryLockAcquired && tryLockBusy) ==> r == KcoPeerInFlight)
+    ensures r -> ((hasProofEntry && !proofAlreadyCached && !tryLockAcquired && !tryLockBusy) ==> r == KcoDirectUncached)
+    ensures r -> ((r == KcoOwnedForBatch) ==> (hasProofEntry && !proofAlreadyCached && tryLockAcquired))
+    ensures r -> ((r == KcoPeerInFlight) ==> (hasProofEntry && !proofAlreadyCached && tryLockBusy))
+= if (!hasProofEntry) {
+    KcoDirectUncached
+} else if (proofAlreadyCached) {
+    KcoCachedHit
+} else if (tryLockAcquired) {
+    KcoOwnedForBatch
+} else if (tryLockBusy) {
+    KcoPeerInFlight
+} else {
+    KcoDirectUncached
+}
 
 /// Single-Flight coordination decision returned on each step of a cold-key lookup.
 pub data SfAction {
@@ -52,12 +162,12 @@ pub data SfAction {
     SfFallbackLocal,
 }
 
-/// Deterministic bounded exponential backoff for Single-Flight waiters (5ms -> 10ms -> 20ms -> 40ms -> 50ms).
+/// Deterministic bounded exponential doubling backoff for Single-Flight waiters (5 -> 10 -> 20 -> 40 -> 50ms).
 pub verified def sfNextBackoffMs(curMs: Int): Int
     requires curMs >= 1 && curMs <= 50
     ensures r -> r >= curMs && r <= 50
-    ensures r -> (curMs < 50 ==> r > curMs)
-    ensures r -> (curMs == 50 ==> r == 50)
+    ensures r -> (curMs <= 25 ==> r == curMs * 2)
+    ensures r -> (curMs > 25 ==> r == 50)
 = {
     let doubled = curMs * 2;
     if (doubled > 50) 50 else doubled

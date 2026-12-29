@@ -1,37 +1,43 @@
 // Machine-Global Cross-Process Jobserver (`jobserver`).
 //
-// Coordinates heavy leaf subprocesses (`clang`, linker, Z3/Bitwuzla/CVC5, test binaries)
+// Coordinates heavy leaf subprocesses (`clang`, linker/archiver, Z3/Bitwuzla/CVC5)
 // across concurrent `sidra` processes on the same host via a fixed pool of `N` OS-native
 // `flock`/`LockFileEx` slot files (`slot_0.lock`..`slot_{N-1}.lock`).
 //
-// Key properties:
-//   - Zero external daemon or IPC dependencies; works on macOS, Linux, and Windows.
+// Lock-Order & Ownership Invariants:
+//   - Only true leaf operations (`JobLeafCompile`, `JobLeafLink`, `JobLeafSolver`) acquire a
+//     physical Level-3 Jobserver slot (`jobserverOpNeedsPhysicalSlot` verified single source of truth).
+//   - Coordinators / arbitrary user binaries (`JobCoordUserBin`, e.g. `sidra test` executables)
+//     NEVER hold a physical Jobserver slot while waiting on child code, eliminating reverse
+//     lock-order cycles (slot -> `.cache.lock` / SF) and nested over-subscription.
 //   - Slot files are opened with `O_CLOEXEC` and never unlinked: if any `sidra` process is
-//     killed (`SIGKILL`) or crashes, the OS kernel immediately releases its `flock` slot
-//     with zero zombie slots and zero stale-lock timeouts.
+//     terminated (`SIGKILL` / `TerminateProcess`), the OS kernel immediately releases its slot.
 //   - Configuration:
 //       * `SIDRA_JOBSERVER_DIR` -> defaults to `$SIDRA_HOME/jobserver` (`~/.sidra/jobserver`).
 //       * `SIDRA_MAX_GLOBAL_JOBS` -> defaults to host `numCpu()`; set `0` to disable.
-//   - Re-entrant / nested process safety: when `sidra test` runs a test executable under a
-//     held slot, it passes `SIDRA_JOBSERVER_INHERITED=1` so a nested `sidra` invocation gets
-//     one non-blocking implicit slot (atomic CAS guarded) instead of self-deadlocking.
 
 use std.option.{Some, None}
 use std.result.{Ok, Err}
-use std.conc.{numCpu, AtomicInt, atomicNew, atomicAdd, atomicCas, atomicStore}
+use std.conc.{numCpu, AtomicInt, atomicNew, atomicAdd, atomicCas}
 use std.str.{intToStr, parseInt, strTrim}
 use std.path.pathJoin
 use sys.env.getEnv
 use sys.fs.{mkdirAll, isDir}
+use sys.io.eprintLn
 use sys.time.sleepMs
 use host_ffi.{hostGetPid, hostFlockOpen, hostFlockClose}
 use host_path.sidraHomeDir
+pub use jobserver.kernel.{
+    JobOpKind, JobLeafCompile, JobLeafLink, JobLeafSolver, JobCoordUserBin
+}
 use jobserver.kernel.{
-    jobserverResolveSlots, jobserverProbeSlot, jobserverClampWorkers, jobserverBackoffMs
+    JobSlotDecision, JsdDisabled, JsdSkipNonLeaf, JsdAcquired, JsdRetryAfter, JsdIoDegraded,
+    jobserverOpNeedsPhysicalSlot, jobserverResolveSlots, jobserverProbeSlot,
+    jobserverClampWorkers, jobserverDecideSlotStep
 }
 
 def gProbeSeq: AtomicInt = atomicNew(0)
-def gInheritedSlotInUse: AtomicInt = atomicNew(0)
+def gIoDegradedWarned: AtomicInt = atomicNew(0)
 
 /// Resolve the machine-global Jobserver directory:
 ///   `SIDRA_JOBSERVER_DIR` (if non-empty) > `$SIDRA_HOME/jobserver` (default `~/.sidra/jobserver`).
@@ -70,22 +76,23 @@ pub def clampWorkersToJobserver(requested: Int): Int = {
     jobserverClampWorkers(req, resolveGlobalJobSlots())
 }
 
-def hasInheritedJobSlot(): Bool =
-    match getEnv("SIDRA_JOBSERVER_INHERITED") {
-        Some("1") -> true,
-        _ -> false,
+def warnIoDegradedOnce(jsDir: String): Void =
+    if (atomicCas(gIoDegradedWarned, 0, 1)) {
+        eprintLn("[sidra-jobserver] warning: slot directory '" + jsDir + "' unavailable; running without global slot throttling")
     }
 
-/// Execute `body()` while holding one slot from the machine-global Jobserver pool.
-/// Releases the slot immediately on return (and OS kernel releases automatically on crash/SIGKILL).
-pub def withGlobalJobSlot(body: () -> a): a = {
+/// Unified Jobserver execution entry point for all classified subprocess operations.
+/// Leaf operations (`JobLeafCompile`, `JobLeafLink`, `JobLeafSolver`) hold a physical slot from
+/// the `flock`/`LockFileEx` pool and release it immediately on return. Non-leaf coordinators
+/// (`JobCoordUserBin`) run without holding a physical slot to preserve strict lock ordering.
+pub def withGlobalJobSlotFor(op: JobOpKind, body: () -> a): a = {
     let totalSlots = resolveGlobalJobSlots();
-    if (totalSlots <= 0) {
-        body()
-    } else if (hasInheritedJobSlot() && atomicCas(gInheritedSlotInUse, 0, 1)) {
-        let res = body();
-        atomicStore(gInheritedSlotInUse, 0);
-        res
+    if (!jobserverOpNeedsPhysicalSlot(op) || totalSlots <= 0) {
+        match jobserverDecideSlotStep(op, totalSlots, false, false, false, 0) {
+            JsdSkipNonLeaf -> body(),
+            JsdDisabled -> body(),
+            _ -> body(),
+        }
     } else {
         let jsDir = sidraJobserverDir();
         let dirOk = match mkdirAll(jsDir) {
@@ -93,15 +100,18 @@ pub def withGlobalJobSlot(body: () -> a): a = {
             Err(_) -> isDir(jsDir),
         };
         if (!dirOk) {
-            body()
+            match jobserverDecideSlotStep(op, totalSlots, false, false, false, 0) {
+                JsdIoDegraded -> { warnIoDegradedOnce(jsDir); body() },
+                _ -> body(),
+            }
         } else {
             let seq = atomicAdd(gProbeSeq, 1);
             let mix = (hostGetPid() + seq) & 2147483647;
             let startIdx = cell (mix % totalSlots);
             let acquiredH = cell 0;
-            let giveUp = cell false;
+            let done = cell false;
             let round = cell 0;
-            while (@acquiredH <= 0 && !@giveUp) {
+            while (!@done) {
                 let s0 = @startIdx;
                 let offset = cell 0;
                 let sawBusy = cell false;
@@ -116,18 +126,21 @@ pub def withGlobalJobSlot(body: () -> a): a = {
                     };
                     offset <- @offset + 1
                 };
-                if (@acquiredH <= 0) {
-                    if (!@sawBusy) {
-                        // Every slot failed with an OS/FS error (not EWOULDBLOCK): fail open so
-                        // read-only or restricted environments never stall builds.
-                        giveUp <- true
-                    } else {
-                        let r = @round;
-                        let clampedR = if (r > 1000000) 1000000 else r;
-                        sleepMs(jobserverBackoffMs(clampedR));
+                let r = @round;
+                let clampedR = if (r > 1000000) 1000000 else r;
+                match jobserverDecideSlotStep(op, totalSlots, true, @acquiredH > 0, @sawBusy, clampedR) {
+                    JsdAcquired -> done <- true,
+                    JsdRetryAfter(ms) -> {
+                        sleepMs(ms);
                         round <- r + 1;
                         startIdx <- jobserverProbeSlot(s0, if (totalSlots > 1) 1 else 0, totalSlots)
-                    }
+                    },
+                    JsdIoDegraded -> {
+                        warnIoDegradedOnce(jsDir);
+                        done <- true
+                    },
+                    JsdDisabled -> done <- true,
+                    JsdSkipNonLeaf -> done <- true,
                 }
             };
             let h = @acquiredH;

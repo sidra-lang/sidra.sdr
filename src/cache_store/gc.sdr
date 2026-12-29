@@ -14,8 +14,9 @@ use host_ffi.{
 use cache_store.layout.{
     cacheKeepGensDefault, cacheTtlMsDefault, cacheGcIntervalMs, cacheGenGraceMs,
     cacheMaxBytesDefault, sidraGlobalCacheDir, cacheMinFreeBytesDefault, autoGcDisabled,
-    ensureActiveGen, normalizeSlashPath
+    ensureActiveGen, normalizeSlashPath, activeVerifyRootKind
 }
+use cache_store.cas_kernel.planCacheGcRoots
 use cache_store.traversal.{
     samePhysicalDir, withSafeDirRoot, withSafeDirChild, withSafeDirChain, CacheFileEntry,
     sortCacheFilesByMtimeAsc, cacheLockFilePath, isCustomBuildCacheRoot
@@ -79,89 +80,99 @@ pub def runCacheGc(
     let legBytes = cell 0;
     let t3Triggered = cell false;
 
-    withSafeDirRoot(buildCacheDir, buildRootH -> {
-        // Reclaim any verified leftover `.sdr_trash_g_*` from prior interrupted GC runs
-        reclaimVerifiedTrashDirs(buildRootH, opts.gcoDryRun, t1Gens, t1Files, t1Bytes);
+    let survivors: Vec CacheFileEntry = vecNew();
+    let survivingBytes = cell 0;
+    let effTtl = if (opts.gcoTtlEnabled) opts.gcoTtlMs else -1;
+    let buildExists = hostLstatKind(buildCacheDir) == 2;
+    let globalExists = hostLstatKind(globalCacheDir) == 2;
+    let scanPlan = planCacheGcRoots(buildExists, globalExists, activeVerifyRootKind());
 
-        // ------------------------------------------------------------------
-        // Tier 1: Compiler Generation Isolation & Dead/Excess Gen Pruning
-        // ------------------------------------------------------------------
-        let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
-        sortGensByHeartbeatDesc(gens);
-        let dummyGen = GenInfo {
-            giId: "", giExePath: "", giCompilerFp: "",
-            giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
-        };
-        let liveKeptGens: Vec GenInfo = vecNew();
-        let keepQuota = if (opts.gcoKeepGens < 1) 1 else opts.gcoKeepGens;
-        let curCountsAgainstQuota = cell false;
-        let ci = cell 0;
-        let nGens = vecLen(gens);
-        while (@ci < nGens) {
-            let g = vecGetOr(gens, @ci, dummyGen);
-            if (g.giIsCurrent && !g.giIsInstalled) curCountsAgainstQuota <- true;
-            ci <- @ci + 1
-        };
-        let liveNonProtectedCount = cell (if (@curCountsAgainstQuota) 1 else 0);
-        let gi = cell 0;
-        while (@gi < nGens) {
-            let g = vecGetOr(gens, @gi, dummyGen);
-            let ageMs = if (g.giHeartbeatMs > 0) now - g.giHeartbeatMs else opts.gcoGenGraceMs;
-            let inGrace = opts.gcoGenGraceMs > 0 && ageMs < opts.gcoGenGraceMs;
-            let shouldPrune =
-                if (g.giIsCurrent) false
-                else if (opts.gcoPruneAllNonCurrentGens) true
-                else if (!g.giIsLive) {
-                    !inGrace
-                } else if (g.giIsInstalled) {
-                    false
-                } else {
-                    let slot = @liveNonProtectedCount;
-                    liveNonProtectedCount <- slot + 1;
-                    // Never prune any live generation whose heartbeat is within the in-flight grace window!
-                    slot >= keepQuota && !inGrace
-                };
-            if (shouldPrune) {
-                withSafeDirChild(buildRootH, "gen", genParentH ->
-                    if (opts.gcoDryRun) {
-                        t1Gens <- @t1Gens + 1;
-                        removeVerifiedGenSafe(genParentH, g.giId, true, true, true, t1Files, t1Bytes)
-                    } else if (pruneVerifiedGenAtomic(genParentH, g.giId, t1Files, t1Bytes)) {
-                        t1Gens <- @t1Gens + 1
-                    } else ()
-                )
-            } else {
-                vecPush(liveKeptGens, g)
+    if (scanPlan.gspScanBuildRoot) {
+        withSafeDirRoot(buildCacheDir, buildRootH -> {
+            // Reclaim any verified leftover `.sdr_trash_g_*` from prior interrupted GC runs
+            reclaimVerifiedTrashDirs(buildRootH, opts.gcoDryRun, t1Gens, t1Files, t1Bytes);
+
+            // ------------------------------------------------------------------
+            // Tier 1: Compiler Generation Isolation & Dead/Excess Gen Pruning
+            // ------------------------------------------------------------------
+            let gens = listVerifiedGenerations(buildRootH, currentGenId, sidraHome);
+            sortGensByHeartbeatDesc(gens);
+            let dummyGen = GenInfo {
+                giId: "", giExePath: "", giCompilerFp: "",
+                giHeartbeatMs: 0, giIsCurrent: false, giIsLive: false, giIsInstalled: false,
             };
-            gi <- @gi + 1
-        };
+            let liveKeptGens: Vec GenInfo = vecNew();
+            let keepQuota = if (opts.gcoKeepGens < 1) 1 else opts.gcoKeepGens;
+            let curCountsAgainstQuota = cell false;
+            let ci = cell 0;
+            let nGens = vecLen(gens);
+            while (@ci < nGens) {
+                let g = vecGetOr(gens, @ci, dummyGen);
+                if (g.giIsCurrent && !g.giIsInstalled) curCountsAgainstQuota <- true;
+                ci <- @ci + 1
+            };
+            let liveNonProtectedCount = cell (if (@curCountsAgainstQuota) 1 else 0);
+            let gi = cell 0;
+            while (@gi < nGens) {
+                let g = vecGetOr(gens, @gi, dummyGen);
+                let ageMs = if (g.giHeartbeatMs > 0) now - g.giHeartbeatMs else opts.gcoGenGraceMs;
+                let inGrace = opts.gcoGenGraceMs > 0 && ageMs < opts.gcoGenGraceMs;
+                let shouldPrune =
+                    if (g.giIsCurrent) false
+                    else if (opts.gcoPruneAllNonCurrentGens) true
+                    else if (!g.giIsLive) {
+                        !inGrace
+                    } else if (g.giIsInstalled) {
+                        false
+                    } else {
+                        let slot = @liveNonProtectedCount;
+                        liveNonProtectedCount <- slot + 1;
+                        // Never prune any live generation whose heartbeat is within the in-flight grace window!
+                        slot >= keepQuota && !inGrace
+                    };
+                if (shouldPrune) {
+                    withSafeDirChild(buildRootH, "gen", genParentH ->
+                        if (opts.gcoDryRun) {
+                            t1Gens <- @t1Gens + 1;
+                            removeVerifiedGenSafe(genParentH, g.giId, true, true, true, t1Files, t1Bytes)
+                        } else if (pruneVerifiedGenAtomic(genParentH, g.giId, t1Files, t1Bytes)) {
+                            t1Gens <- @t1Gens + 1
+                        } else ()
+                    )
+                } else {
+                    vecPush(liveKeptGens, g)
+                };
+                gi <- @gi + 1
+            };
 
-        // ------------------------------------------------------------------
-        // Tier 2: Idle TTL Decay (Only verified cache artifacts older than TTL)
-        // ------------------------------------------------------------------
-        let survivors: Vec CacheFileEntry = vecNew();
-        let survivingBytes = cell 0;
-        let effTtl = if (opts.gcoTtlEnabled) opts.gcoTtlMs else -1;
-        let li = cell 0;
-        let nLive = vecLen(liveKeptGens);
-        while (@li < nLive) {
-            let g = vecGetOr(liveKeptGens, @li, dummyGen);
-            scanGenerationTier2(buildRootH, g.giId, now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
-            li <- @li + 1
-        };
-        scanShardedDirTier2(buildRootH, ["native"], "native", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
-        let customBuildForVerify = isCustomBuildCacheRoot(globalCacheDir, buildCacheDir);
-        if (customBuildForVerify) {
-            scanShardedDirTier2(buildRootH, ["verify"], "verify", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes)
-        } else {
-            withSafeDirRoot(globalCacheDir, globH ->
-                scanShardedDirTier2WithRoot(globH, true, ["verify"], "verify", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes)
-            )
-        };
+            // ------------------------------------------------------------------
+            // Tier 2: Idle TTL Decay (Only verified cache artifacts older than TTL)
+            // ------------------------------------------------------------------
+            let li = cell 0;
+            let nLive = vecLen(liveKeptGens);
+            while (@li < nLive) {
+                let g = vecGetOr(liveKeptGens, @li, dummyGen);
+                scanGenerationTier2(buildRootH, g.giId, now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+                li <- @li + 1
+            };
+            scanShardedDirTier2(buildRootH, ["native"], "native", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes);
+            if (scanPlan.gspScanVerifyUnderBuild) {
+                scanShardedDirTier2(buildRootH, ["verify"], "verify", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes)
+            }
+        })
+    };
 
-        // ------------------------------------------------------------------
-        // Tier 3: High-Watermark / Disk Free Space Safety Backstop
-        // ------------------------------------------------------------------
+    if (scanPlan.gspScanVerifyUnderGlobal) {
+        withSafeDirRoot(globalCacheDir, globH ->
+            scanShardedDirTier2WithRoot(globH, true, ["verify"], "verify", now, effTtl, opts.gcoDryRun, t2Files, t2Bytes, survivors, survivingBytes)
+        )
+    };
+
+    // ------------------------------------------------------------------
+    // Tier 3: High-Watermark / Disk Free Space Safety Backstop
+    // Runs across merged build + verify survivors even when `buildCacheDir` does not exist yet.
+    // ------------------------------------------------------------------
+    if (scanPlan.gspRunTier3) {
         let curTotal = @survivingBytes;
         let needFreeFromCap =
             if (opts.gcoMaxBytes > 0 && curTotal > opts.gcoMaxBytes) {
@@ -170,7 +181,10 @@ pub def runCacheGc(
             } else 0;
         let diskFree =
             if (opts.gcoMinFreeBytes > 0) {
-                let probeDir = if (hostLstatKind(buildCacheDir) == 2) buildCacheDir else pathDirname(buildCacheDir);
+                let probeDir =
+                    if (buildExists) buildCacheDir
+                    else if (globalExists) globalCacheDir
+                    else pathDirname(buildCacheDir);
                 hostDiskFreeBytes(probeDir)
             } else -1;
         let needFreeFromDisk =
@@ -190,9 +204,6 @@ pub def runCacheGc(
             let nSurv = vecLen(survivors);
             while (@fi < nSurv && @reclaimed < bytesToReclaim) {
                 let fe = vecGetOr(survivors, @fi, dummyFile);
-                // Enforce configured byte cap strictly under LOCK_EX (even during rapid bursts)
-                // while preserving the newest 75% working set; keep grace protection for low-disk-free
-                // pressure beyond the byte cap so builds on small disks don't thrash fresh artifacts.
                 let mustEvictForCap = @reclaimed < needFreeFromCap;
                 let inGraceFile = opts.gcoGenGraceMs > 0 && (now - fe.cfeMtimeMs < opts.gcoGenGraceMs);
                 if (mustEvictForCap || !inGraceFile) {
@@ -200,9 +211,10 @@ pub def runCacheGc(
                         t3Files <- @t3Files + 1;
                         t3Bytes <- @t3Bytes + fe.cfeSize;
                         reclaimed <- @reclaimed + fe.cfeSize
-                    } else if (fe.cfeInGlobal) {
-                        withSafeDirRoot(globalCacheDir, globH ->
-                            withSafeDirChain(globH, fe.cfeSegs, shH ->
+                    } else {
+                        let evictRoot = if (fe.cfeInGlobal) globalCacheDir else buildCacheDir;
+                        withSafeDirRoot(evictRoot, rootH ->
+                            withSafeDirChain(rootH, fe.cfeSegs, shH ->
                                 if (hostSafeDirUnlinkReg(shH, fe.cfeFileName)) {
                                     t3Files <- @t3Files + 1;
                                     t3Bytes <- @t3Bytes + fe.cfeSize;
@@ -210,20 +222,12 @@ pub def runCacheGc(
                                 }
                             )
                         )
-                    } else {
-                        withSafeDirChain(buildRootH, fe.cfeSegs, shH ->
-                            if (hostSafeDirUnlinkReg(shH, fe.cfeFileName)) {
-                                t3Files <- @t3Files + 1;
-                                t3Bytes <- @t3Bytes + fe.cfeSize;
-                                reclaimed <- @reclaimed + fe.cfeSize
-                            }
-                        )
                     }
                 };
                 fi <- @fi + 1
             }
         }
-    });
+    };
 
     if (opts.gcoIncludeScripts && opts.gcoTtlEnabled) {
         sweepScriptsTier2(globalCacheDir, now, opts.gcoTtlMs, opts.gcoDryRun, t2Files, t2Bytes);

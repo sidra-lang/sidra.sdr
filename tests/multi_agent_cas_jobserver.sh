@@ -9,9 +9,9 @@ CC="${CC:-clang}"
 
 "$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$EXE_EXT" "$CC" << 'PYEOF'
 import concurrent.futures
-import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -25,10 +25,6 @@ sidra_rt = Path(sys.argv[2]).resolve()
 exe_ext = sys.argv[3]
 real_cc = shutil.which(sys.argv[4]) or sys.argv[4]
 real_z3 = shutil.which("z3")
-
-if os.name == "nt":
-    print("SKIP [multi_agent_cas_jobserver]: POSIX shell wrapper test skipped on Windows")
-    sys.exit(0)
 
 def run_cmd(cmd, cwd=None, env=None, check=True, timeout=120):
     r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -97,6 +93,115 @@ def make_verify_source(path: Path, edit_fn3: bool = False, fail_fn3: bool = Fals
             )
     lines.append("def main(): Void = ()\n")
     path.write_text("\n".join(lines), encoding="utf-8")
+
+# =============================================================================
+# Windows Native Path: CAS reuse + SIDRA_NO_CAS + Verify Root GC + Jobserver Lock & Termination Recovery
+# =============================================================================
+if os.name == "nt":
+    with tempfile.TemporaryDirectory(prefix="sidra_ma_win_") as tmp_s:
+        tmp = Path(tmp_s).resolve()
+        win_cas = tmp / "win_cas"
+        win_js = tmp / "win_js"
+        wt0 = tmp / "wt_0"
+        wt1 = tmp / "wt_1"
+        make_multi_mod_project(wt0)
+        make_multi_mod_project(wt1)
+
+        def win_env(idx: int, extra=None):
+            h = tmp / f"whome_{idx}"
+            h.mkdir(exist_ok=True)
+            env = dict(os.environ)
+            env["USERPROFILE"] = str(h)
+            env["SIDRA_HOME"] = str(h / ".sidra")
+            env["SIDRA_CACHE_DIR"] = str(win_cas)
+            env["SIDRA_JOBSERVER_DIR"] = str(win_js)
+            env["SIDRA_MAX_GLOBAL_JOBS"] = "2"
+            env["SIDRA_CACHE_STATS"] = "1"
+            env["SIDRA_CACHE_NO_AUTO_GC"] = "1"
+            env.pop("XDG_CACHE_HOME", None)
+            env.pop("SIDRA_NO_CAS", None)
+            if extra:
+                env.update(extra)
+            return env
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f0 = pool.submit(run_cmd, [str(sidra_bin), "build", "--release", "--runtime", str(sidra_rt), "-o", str(wt0 / f"app0{exe_ext}")], wt0, win_env(0))
+            f1 = pool.submit(run_cmd, [str(sidra_bin), "build", "--release", "--runtime", str(sidra_rt), "-o", str(wt1 / f"app1{exe_ext}")], wt1, win_env(1))
+            f0.result()
+            f1.result()
+        assert run_cmd([str(wt0 / f"app0{exe_ext}")], cwd=wt0).stdout.strip() == "640"
+        assert run_cmd([str(wt1 / f"app1{exe_ext}")], cwd=wt1).stdout.strip() == "640"
+
+        wt2 = tmp / "wt_2"
+        make_multi_mod_project(wt2)
+        r_warm = run_cmd(
+            [str(sidra_bin), "build", "--release", "--runtime", str(sidra_rt), "-o", str(wt2 / f"app2{exe_ext}")],
+            cwd=wt2, env=win_env(2),
+        )
+        assert "cgu_miss=0" in r_warm.stderr, f"expected cgu_miss=0 on Windows cross-wt CAS hit: {r_warm.stderr}"
+
+        r_nocas = run_cmd(
+            [str(sidra_bin), "build", "--release", "--runtime", str(sidra_rt), "-o", str(wt2 / f"app2_nc{exe_ext}")],
+            cwd=wt2, env=win_env(2, {"SIDRA_NO_CAS": "1"}),
+        )
+        assert "cgu_hit=0" in r_nocas.stderr, f"expected cgu_hit=0 under SIDRA_NO_CAS=1: {r_nocas.stderr}"
+
+        # Windows LockFileEx contention + abrupt process kill recovery on jobserver slot_0.lock
+        if real_z3 is not None:
+            vspec = tmp / "win_spec.sdr"
+            make_verify_source(vspec)
+            kill_js = tmp / "win_kill_js"
+            hang_bat = tmp / "z3-hang.cmd"
+            marker = tmp / "win_alive.txt"
+            hang_py = tmp / "z3_hang.py"
+            hang_py.write_text(
+                f"import pathlib, subprocess, sys, time\n"
+                f"if '--version' in sys.argv:\n"
+                f"    r = subprocess.run([r'{real_z3}', '--version'], capture_output=True, text=True)\n"
+                f"    sys.stdout.write(r.stdout)\n"
+                f"    sys.exit(r.returncode)\n"
+                f"pathlib.Path(r'{marker}').write_text('alive')\n"
+                f"time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            hang_bat.write_text(f'@"{sys.executable}" "{hang_py}" %*\r\n', encoding="utf-8")
+            p_hang = subprocess.Popen(
+                [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(hang_bat), str(vspec)],
+                cwd=tmp,
+                env=win_env(3, {"SIDRA_JOBSERVER_DIR": str(kill_js), "SIDRA_MAX_GLOBAL_JOBS": "1", "SIDRA_JOBS": "1"}),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 15.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            p_hang.kill()
+            p_hang.wait(timeout=10)
+
+            r_rec = run_cmd(
+                [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", real_z3, str(vspec)],
+                cwd=tmp,
+                env=win_env(3, {"SIDRA_JOBSERVER_DIR": str(kill_js), "SIDRA_MAX_GLOBAL_JOBS": "1", "SIDRA_JOBS": "1"}),
+                timeout=30,
+            )
+            assert json.loads(r_rec.stdout)["ok"] is True
+        print("PASS [multi_agent_cas_jobserver_windows]: cross-wt CAS, SIDRA_NO_CAS=1, LockFileEx kill recovery OK")
+    sys.exit(0)
+
+import fcntl
+
+def try_probe_slot_free(slot_path: Path) -> bool:
+    if not slot_path.exists():
+        return True
+    fd = os.open(str(slot_path), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
 
 with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     tmp = Path(tmp_s).resolve()
@@ -170,15 +275,13 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     cold_outputs = [res[2] for res in cold_results]
     assert len(set(cold_outputs)) == 1 and cold_outputs[0] == "640", f"unexpected outputs: {cold_outputs}"
     cold_cc_calls = len(list(cc_log_dir.glob("cc_*.log")))
-    # Measure single-worktree CGU count via cgu_total from stderr
-    import re
     m_tot = re.search(r"cgu_total=(\d+)", cold_results[0][0].stderr)
     assert m_tot, f"missing cgu_total in stderr: {cold_results[0][0].stderr}"
     cgu_total = int(m_tot.group(1))
     assert cgu_total >= 4, f"expected multi-CGU build (>=4), got {cgu_total}"
-    assert cold_cc_calls < 4 * cgu_total, (
-        f"Single-Flight did not deduplicate concurrent cold CGU builds: "
-        f"cold_cc_calls={cold_cc_calls} vs 4*cgu_total={4 * cgu_total}"
+    assert cold_cc_calls == cgu_total, (
+        f"Single-Flight must deduplicate concurrent cold CGU builds to exactly {cgu_total} cc calls, "
+        f"got {cold_cc_calls} (4*cgu_total={4 * cgu_total})"
     )
 
     # Clear log dir, then build a brand-new 5th worktree (wt_4, fresh isolated HOME) -> 0 clang -c calls!
@@ -204,11 +307,11 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     assert nocas_cc_calls == cgu_total, f"SIDRA_NO_CAS=1 must recompile all {cgu_total} CGUs, got {nocas_cc_calls}"
     print(
         f"PASS [multi_worktree_cas_single_flight]: 4-wt cold cc_calls={cold_cc_calls}/{4 * cgu_total} "
-        f"(cgu_total={cgu_total}), 5th-wt warm cc_calls=0 ({dt_wt4:.2f}s), SIDRA_NO_CAS=1 disabled ({nocas_cc_calls})"
+        f"(exact {cgu_total}), 5th-wt warm cc_calls=0 ({dt_wt4:.2f}s), SIDRA_NO_CAS=1 disabled ({nocas_cc_calls})"
     )
 
     # =========================================================================
-    # 2. 4 Independent Directories Concurrent `sidra verify`: Verify CAS + SF + 1-fn invalidation
+    # 2. 4 Independent Directories Concurrent `sidra verify`: Verify CAS + Per-Key SF + Cross-Batching (P1-5)
     # =========================================================================
     if real_z3 is None:
         print("SKIP [verify_cas_and_jobserver]: z3 not found on PATH")
@@ -230,7 +333,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         f"log_dir = pathlib.Path(os.environ['Z3_LOG_DIR'])\n"
         f"script = pathlib.Path(sys.argv[-1]).read_text(encoding='utf-8') if len(sys.argv) > 1 and pathlib.Path(sys.argv[-1]).is_file() else ''\n"
         f"(log_dir / f'z3_{{os.getpid()}}_{{time.time_ns()}}.log').write_text(script, encoding='utf-8')\n"
-        f"delay = float(os.environ.get('Z3_DELAY_SEC', '0.12'))\n"
+        f"delay = float(os.environ.get('Z3_DELAY_SEC', '0.18'))\n"
         f"if delay > 0:\n"
         f"    time.sleep(delay)\n"
         f"r = subprocess.run(['{real_z3}', *sys.argv[1:]])\n"
@@ -273,65 +376,142 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         assert r.returncode == (0 if expect_ok else 1), f"unexpected verify rc={r.returncode}: {r.stdout}\n{r.stderr}"
         return json.loads(r.stdout), dt
 
-    # 2a. 4 concurrent cold verify processes across 4 isolated dirs/HOMEs -> Single-Flight deduplicates!
+    def count_z3_checks(log_dir: Path) -> int:
+        total = 0
+        for p in log_dir.glob("z3_*.log"):
+            txt = p.read_text(encoding="utf-8")
+            total += txt.count("(check-sat")
+        return total
+
+    # 2a. 4 concurrent cold verify processes across 4 isolated dirs/HOMEs -> exact 8 total VCs solved!
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         vfuts = [pool.submit(run_verify_dir, i) for i in range(4)]
         vcold = [f.result() for f in vfuts]
     for data, _ in vcold:
-        assert data["ok"] is True and data["proved"] >= 8 and data["failed"] == 0 and data["unknown"] == 0, data
-    vcold_calls = len(list(z3_log_dir.glob("z3_*.log")))
-    assert vcold_calls < 4, f"Verify Single-Flight did not deduplicate 4 concurrent cold runs: z3_calls={vcold_calls}"
+        assert data["ok"] is True and data["proved"] == 8 and data["failed"] == 0 and data["unknown"] == 0, data
+    vcold_checks = count_z3_checks(z3_log_dir)
+    assert vcold_checks == 8, f"Expected exact 8 VCs solved across 4 concurrent cold verifies, got {vcold_checks}"
 
-    # 2b. 5th fresh directory hits global verify CAS with 0 Z3 invocations!
+    # 2b. P1-5 Cross-batching regression: SIDRA_JOBS=1 vs SIDRA_JOBS=2 on identical 8 cold VCs -> exact 8 total VCs solved!
+    mixed_cache = tmp / "mixed_batch_cas"
+    mixed_logs = tmp / "mixed_z3_logs"
+    mixed_logs.mkdir()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_j1 = pool.submit(run_verify_dir, 0, None, {"SIDRA_CACHE_DIR": str(mixed_cache), "SIDRA_JOBS": "1", "Z3_LOG_DIR": str(mixed_logs), "Z3_DELAY_SEC": "0.22"})
+        f_j2 = pool.submit(run_verify_dir, 1, None, {"SIDRA_CACHE_DIR": str(mixed_cache), "SIDRA_JOBS": "2", "Z3_LOG_DIR": str(mixed_logs), "Z3_DELAY_SEC": "0.22"})
+        d_j1, _ = f_j1.result()
+        d_j2, _ = f_j2.result()
+    assert d_j1["ok"] and d_j1["proved"] == 8 and d_j2["ok"] and d_j2["proved"] == 8
+    mixed_checks = count_z3_checks(mixed_logs)
+    assert mixed_checks == 8, f"P1-5 regression: SIDRA_JOBS=1 vs 2 solved {mixed_checks} VCs instead of exact 8!"
+
+    # 2c. 5th fresh directory hits global verify CAS with 0 Z3 invocations!
     for p in z3_log_dir.glob("z3_*.log"):
         p.unlink()
     vwarm_data, dt_vwarm = run_verify_dir(4)
-    assert vwarm_data["ok"] is True and vwarm_data["proved"] >= 8
-    vwarm_calls = len(list(z3_log_dir.glob("z3_*.log")))
-    assert vwarm_calls == 0, f"expected 0 Z3 invocations on cross-dir warm verify CAS, got {vwarm_calls}"
+    assert vwarm_data["ok"] is True and vwarm_data["proved"] == 8
+    assert len(list(z3_log_dir.glob("z3_*.log"))) == 0, "expected 0 Z3 invocations on cross-dir warm verify CAS"
 
-    # 2c. Edit ONLY 1 function (fn_3) -> precisely 1 VC re-proved (7/8 hit CAS!)
+    # 2d. Edit ONLY 1 function (fn_3) -> precisely 1 VC re-proved (7/8 hit CAS!)
     make_verify_source(vwts[4] / "spec.sdr", edit_fn3=True)
     vedit_data, _ = run_verify_dir(4)
-    assert vedit_data["ok"] is True and vedit_data["proved"] >= 8
+    assert vedit_data["ok"] is True and vedit_data["proved"] == 8
     edit_logs = list(z3_log_dir.glob("z3_*.log"))
-    assert len(edit_logs) == 1, f"expected exactly 1 Z3 call after editing 1 fn, got {len(edit_logs)}"
-    # Ensure the single Z3 call did NOT re-run a batch of 8 checks (no (push 1) batching, just 1 check-sat)
-    edit_script = edit_logs[0].read_text(encoding="utf-8")
-    assert "(push 1)" not in edit_script, f"expected singleton re-verify of edited fn, got batch:\n{edit_script}"
+    assert len(edit_logs) == 1 and count_z3_checks(z3_log_dir) == 1, f"expected exact 1 VC after editing 1 fn, got {len(edit_logs)}"
 
-    # 2d. Failing proof is NEVER cached
+    # 2e. Failing proof is NEVER cached
     for p in z3_log_dir.glob("z3_*.log"):
         p.unlink()
     make_verify_source(vwts[4] / "spec.sdr", fail_fn3=True)
     vf1, _ = run_verify_dir(4, expect_ok=False)
     vf2, _ = run_verify_dir(4, expect_ok=False)
     assert vf1["failed"] == 1 and vf2["failed"] == 1
-    fail_logs = list(z3_log_dir.glob("z3_*.log"))
-    assert len(fail_logs) >= 2, f"failed obligations must never be cached, got {len(fail_logs)} z3 calls"
+    assert len(list(z3_log_dir.glob("z3_*.log"))) >= 2, "failed obligations must never be cached"
 
-    # 2e. SIDRA_NO_CAS=1 disables verify CAS
+    # 2f. SIDRA_NO_CAS=1 disables verify CAS
     for p in z3_log_dir.glob("z3_*.log"):
         p.unlink()
     make_verify_source(vwts[4] / "spec.sdr", edit_fn3=True)
     vnocas, _ = run_verify_dir(4, extra_env={"SIDRA_NO_CAS": "1"})
-    assert vnocas["ok"] is True and len(list(z3_log_dir.glob("z3_*.log"))) >= 1
-
-    # 2f. `sidra cache status` & `sidra cache clean --verify` cover verify proofs
-    cache_env = dict(os.environ, SIDRA_CACHE_DIR=str(v_cache), SIDRA_HOME=str(tmp / "viso_home_4/.sidra"))
-    st_out = run_cmd([str(sidra_bin), "cache", "status"], env=cache_env).stdout
-    assert "verify:" in st_out, f"expected verify: in cache status:\n{st_out}"
-    run_cmd([str(sidra_bin), "cache", "clean", "--verify"], env=cache_env)
-    remaining_proofs = list((v_cache / "verify").rglob("*.proved")) if (v_cache / "verify").exists() else []
-    assert len(remaining_proofs) == 0, f"cache clean --verify left proofs behind: {remaining_proofs}"
+    assert vnocas["ok"] is True and count_z3_checks(z3_log_dir) == 8
 
     print(
-        f"PASS [verify_global_cas_single_flight]: 4-dir cold z3_calls={vcold_calls}/4, "
-        f"5th-dir warm z3_calls=0 ({dt_vwarm * 1000:.1f}ms), 1-fn edit z3_calls=1, cache clean --verify OK"
+        f"PASS [verify_global_cas_single_flight]: 4-dir cold checks={vcold_checks}/8, "
+        f"mixed JOBS=1/2 checks={mixed_checks}/8, 5th-dir warm=0 ({dt_vwarm * 1000:.1f}ms), 1-fn edit=1"
     )
 
     # =========================================================================
-    # 3. Machine-Global Jobserver: 6 Concurrent Processes @ SIDRA_MAX_GLOBAL_JOBS=4 + SIGKILL Recovery
+    # 3. P1-3 Regression: Unified Verify Root (Alias Isolation) + Pure-Verify Two-Tier GC
+    # =========================================================================
+    p13_home = tmp / "p13_home"
+    p13_sh = p13_home / ".sidra"
+    p13_spec = vwts[0] / "spec.sdr"
+
+    def p13_env(override_cache_dir=None):
+        e = dict(os.environ)
+        e["HOME"] = str(p13_home)
+        e["SIDRA_HOME"] = str(p13_sh)
+        e["SIDRA_CACHE_NO_AUTO_GC"] = "1"
+        e.pop("XDG_CACHE_HOME", None)
+        e.pop("SIDRA_NO_CAS", None)
+        if override_cache_dir is not None:
+            e["SIDRA_CACHE_DIR"] = str(override_cache_dir)
+        else:
+            e.pop("SIDRA_CACHE_DIR", None)
+        return e
+
+    # 3a. Alias isolation: SIDRA_CACHE_DIR = $SIDRA_HOME/cache/build vs default $SIDRA_HOME/cache/verify
+    alias_build_dir = p13_sh / "cache" / "build"
+    run_cmd([str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(p13_spec)], env=p13_env(alias_build_dir))
+    alias_proofs = list((alias_build_dir / "verify").rglob("*.proved"))
+    assert len(alias_proofs) == 8, f"expected 8 proofs in alias build/verify, got {len(alias_proofs)}"
+    st_alias = run_cmd([str(sidra_bin), "cache", "status"], env=p13_env(alias_build_dir)).stdout
+    assert "verify: 8 files" in st_alias, f"P1-3 regression: status missed alias verify dir:\n{st_alias}"
+
+    # Populate default $SIDRA_HOME/cache/verify (unset SIDRA_CACHE_DIR)
+    run_cmd([str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(p13_spec)], env=p13_env(None))
+    default_proofs = list((p13_sh / "cache" / "verify").rglob("*.proved"))
+    assert len(default_proofs) == 8, f"expected 8 proofs in default cache/verify, got {len(default_proofs)}"
+
+    # Running `cache clean --verify` with SIDRA_CACHE_DIR=$SIDRA_HOME/cache/build must clean ONLY alias dir, preserving default!
+    run_cmd([str(sidra_bin), "cache", "clean", "--verify"], env=p13_env(alias_build_dir))
+    assert len(list((alias_build_dir / "verify").rglob("*.proved")) if (alias_build_dir / "verify").exists() else []) == 0, \
+        "P1-3 regression: clean --verify did not clean explicit alias dir"
+    assert len(list((p13_sh / "cache" / "verify").rglob("*.proved"))) == 8, \
+        "P1-3 regression: clean --verify under alias SIDRA_CACHE_DIR wiped default cache/verify!"
+
+    # 3b. Pure-verify (NO `build/` directory exists!): Tier-2 `--max-age 1s` AND Tier-3 `--max-mb 1` must both reclaim!
+    pv_home = tmp / "pure_verify_home"
+    pv_sh = pv_home / ".sidra"
+    pv_env = dict(os.environ, HOME=str(pv_home), SIDRA_HOME=str(pv_sh), SIDRA_CACHE_NO_AUTO_GC="1")
+    pv_env.pop("XDG_CACHE_HOME", None)
+    pv_env.pop("SIDRA_CACHE_DIR", None)
+    pv_env.pop("SIDRA_NO_CAS", None)
+    run_cmd([str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(p13_spec)], env=pv_env)
+    assert not (pv_sh / "cache" / "build").exists(), "pure verify must not require build/ directory"
+    pv_proofs = list((pv_sh / "cache" / "verify").rglob("*.proved"))
+    assert len(pv_proofs) == 8
+    old_t = time.time() - 15.0
+    for pf in pv_proofs:
+        os.utime(pf, (old_t, old_t))
+    run_cmd([str(sidra_bin), "cache", "gc", "--max-age", "1s"], env=pv_env)
+    rem_t2 = list((pv_sh / "cache" / "verify").rglob("*.proved")) if (pv_sh / "cache" / "verify").exists() else []
+    assert len(rem_t2) == 0, f"P1-3 regression: pure-verify Tier-2 GC left {len(rem_t2)} expired proofs!"
+
+    # Tier-3 `--max-mb 1` without any `build/` directory
+    t3_dir = pv_sh / "cache" / "verify" / "aa"
+    t3_dir.mkdir(parents=True, exist_ok=True)
+    f_old = t3_dir / ("a" * 64 + ".proved")
+    f_new = t3_dir / ("b" * 64 + ".proved")
+    f_old.write_bytes(b"x" * 700_000)
+    f_new.write_bytes(b"y" * 700_000)
+    os.utime(f_old, (time.time() - 120, time.time() - 120))
+    run_cmd([str(sidra_bin), "cache", "gc", "--max-mb", "1"], env=pv_env)
+    assert not f_old.exists() and f_new.exists(), "P1-3 regression: pure-verify Tier-3 watermark failed to evict oldest entry!"
+    print("PASS [verify_root_and_pure_verify_gc]: alias isolation, pure-verify Tier-2 TTL & Tier-3 --max-mb OK")
+
+    # =========================================================================
+    # 4. Machine-Global Jobserver: 6 Procs @ Cap=4 + SIGKILL Instant Slot Free + P1-1 Nested & 3-Lock Tests
     # =========================================================================
     js_dir = tmp / "js_stress"
     js_state = tmp / "js_conc_state.json"
@@ -367,7 +547,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         f"        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)\n"
         f"bump(1)\n"
         f"try:\n"
-        f"    time.sleep(0.22)\n"
+        f"    time.sleep(float(os.environ.get('METER_SLEEP', '0.20')))\n"
         f"    r = subprocess.run(['{real_z3}', *sys.argv[1:]])\n"
         f"    rc = r.returncode\n"
         f"finally:\n"
@@ -395,22 +575,17 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
             timeout=90,
         )
         d = json.loads(r.stdout)
-        assert d["ok"] is True and d["proved"] >= 8, d
+        assert d["ok"] is True and d["proved"] == 8, d
         return d
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        jsfuts = [pool.submit(run_js_worker, i) for i in range(6)]
-        for f in jsfuts:
+        for f in [pool.submit(run_js_worker, i) for i in range(6)]:
             f.result()
 
     st = json.loads(js_state.read_text(encoding="utf-8"))
-    assert st["active"] == 0, f"active count leaked: {st}"
-    assert st["max"] <= 4, f"GLOBAL JOBSERVER CAP VIOLATED! max_observed={st['max']} > 4 ({st})"
-    assert st["max"] >= 2, f"expected concurrent slots (>=2), got {st}"
-    assert st["total"] >= 12, f"expected >=12 metered solver runs across 6 processes, got {st}"
+    assert st["active"] == 0 and st["max"] <= 4 and st["max"] >= 2 and st["total"] == 24, f"unexpected cap stats: {st}"
 
-    # 3b. SIGKILL slot recovery: fill all 2 slots with hanging processes, SIGKILL both `sidra`
-    # leaders, verify OS kernel instantly releases slots for fresh processes.
+    # 4b. SIGKILL slot recovery + direct flock slot availability check
     js_kill_dir = tmp / "js_kill"
     hang_markers = tmp / "hang_markers"
     hang_markers.mkdir()
@@ -424,20 +599,16 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     procs = [
         subprocess.Popen(
             [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(z3_meter), str(js_src)],
-            cwd=tmp,
-            env=hang_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
+            cwd=tmp, env=hang_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
         for _ in range(2)
     ]
     deadline = time.monotonic() + 15.0
     while len(list(hang_markers.glob("alive_*"))) < 2 and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert len(list(hang_markers.glob("alive_*"))) == 2, "hanging workers failed to acquire both slots"
+    assert len(list(hang_markers.glob("alive_*"))) == 2
+    assert not try_probe_slot_free(js_kill_dir / "slot_0.lock") and not try_probe_slot_free(js_kill_dir / "slot_1.lock")
 
-    # SIGKILL the entire process group of both hanging sidra processes!
     for p in procs:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -446,34 +617,175 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     for p in procs:
         p.wait(timeout=5)
 
-    # Immediately verify both slots are free and usable with zero stale-lock delay!
+    # Immediately verify BOTH physical slot files are free after SIGKILL
+    assert try_probe_slot_free(js_kill_dir / "slot_0.lock") and try_probe_slot_free(js_kill_dir / "slot_1.lock"), \
+        "slot locks were not released immediately by OS kernel after SIGKILL"
+
     t_rec0 = time.monotonic()
-    rec_env = dict(os.environ)
-    rec_env["SIDRA_JOBSERVER_DIR"] = str(js_kill_dir)
-    rec_env["SIDRA_MAX_GLOBAL_JOBS"] = "2"
-    rec_env["SIDRA_JOBS"] = "1"
-    rec_env["Z3_LOG_DIR"] = str(z3_log_dir)
-    rec_env["Z3_DELAY_SEC"] = "0.0"
+    rec_env = dict(os.environ, SIDRA_JOBSERVER_DIR=str(js_kill_dir), SIDRA_MAX_GLOBAL_JOBS="2", SIDRA_JOBS="1",
+                   Z3_LOG_DIR=str(z3_log_dir), Z3_DELAY_SEC="0.0")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        rfuts = [
-            pool.submit(
-                run_cmd,
-                [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(z3_spy), str(js_src)],
-                tmp,
-                rec_env,
-                True,
-                30,
-            )
+        for f in [
+            pool.submit(run_cmd, [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(z3_spy), str(js_src)], tmp, rec_env, True, 30)
             for _ in range(2)
-        ]
-        for f in rfuts:
-            rd = json.loads(f.result().stdout)
-            assert rd["ok"] is True and rd["proved"] >= 8
+        ]:
+            assert json.loads(f.result().stdout)["ok"] is True
     dt_rec = time.monotonic() - t_rec0
-    assert dt_rec < 15.0, f"SIGKILL slot recovery too slow ({dt_rec:.2f}s)"
+    assert dt_rec < 15.0
+
+    # 4c. P1-1a: 2 slots, SIDRA_JOBS=2, `sidra test -j 2 --timeout 10` where 2 tests each run `sidra verify --no-cache` with 2 batches -> ZERO DEADLOCK!
+    p11_dir = tmp / "p11_nested"
+    p11_dir.mkdir()
+    p11_js = tmp / "p11_js"
+    (p11_dir / "sidra.toml").write_text('name = "p11_nest"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p11_dir / "tests").mkdir()
+    (p11_dir / "tests" / "nested.sdr").write_text(
+        "use sys.proc.{command, run, Exited}\n"
+        "use sys.env.getEnv\n"
+        "def runChildVerify(): Void = {\n"
+        "    let sidra = getEnv(\"P11_SIDRA\") ?? \"\";\n"
+        "    let spec = getEnv(\"P11_SPEC\") ?? \"\";\n"
+        "    let solver = getEnv(\"P11_SOLVER\") ?? \"\";\n"
+        "    match run(command(sidra, [\"verify\", \"--no-project\", \"--no-cache\", \"--solver\", solver, spec])) {\n"
+        "        Ok(out) -> assert(out.status == Exited(0)),\n"
+        "        Err(_) -> assert(false),\n"
+        "    }\n"
+        "}\n"
+        "def test_nested_a(): Void = runChildVerify()\n"
+        "def test_nested_b(): Void = runChildVerify()\n",
+        encoding="utf-8",
+    )
+    p11_env = dict(os.environ,
+        SIDRA_JOBSERVER_DIR=str(p11_js), SIDRA_MAX_GLOBAL_JOBS="2", SIDRA_JOBS="2",
+        SIDRA_CACHE_DIR=str(tmp / "p11_cache"), SIDRA_CACHE_NO_AUTO_GC="1",
+        P11_SIDRA=str(sidra_bin), P11_SPEC=str(js_src), P11_SOLVER=real_z3,
+    )
+    run_cmd([str(sidra_bin), "test", "-j", "2", "--timeout", "15", "--runtime", str(sidra_rt)], cwd=p11_dir, env=p11_env, timeout=45)
+
+    # 4d. P1-1b: 1 slot, single test spawns 2 parallel child `sidra verify --no-cache` -> strict max_concurrent == 1 (ZERO over-subscription!)
+    p11b_state = tmp / "p11b_state.json"
+    p11b_lock = tmp / "p11b_conc.lock"
+    p11b_state.write_text('{"active": 0, "max": 0, "total": 0}', encoding="utf-8")
+    p11b_dir = tmp / "p11b_oversub"
+    p11b_dir.mkdir()
+    (p11b_dir / "sidra.toml").write_text('name = "p11b_os"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p11b_dir / "tests").mkdir()
+    (p11b_dir / "tests" / "par_child.sdr").write_text(
+        "use sys.proc.{command, spawn, childWait, Exited}\n"
+        "use sys.env.getEnv\n"
+        "def test_two_children_one_slot(): Void = {\n"
+        "    let sidra = getEnv(\"P11_SIDRA\") ?? \"\";\n"
+        "    let spec = getEnv(\"P11_SPEC\") ?? \"\";\n"
+        "    let solver = getEnv(\"P11_SOLVER\") ?? \"\";\n"
+        "    let cmd = command(sidra, [\"verify\", \"--no-project\", \"--no-cache\", \"--solver\", solver, spec]);\n"
+        "    match (spawn(cmd), spawn(cmd)) {\n"
+        "        (Ok(c1), Ok(c2)) -> {\n"
+        "            match (childWait(c1), childWait(c2)) {\n"
+        "                (Ok(Exited(0)), Ok(Exited(0))) -> (),\n"
+        "                _ -> assert(false),\n"
+        "            }\n"
+        "        },\n"
+        "        _ -> assert(false),\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    p11b_env = dict(os.environ,
+        SIDRA_JOBSERVER_DIR=str(tmp / "p11b_js"), SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1",
+        SIDRA_CACHE_DIR=str(tmp / "p11b_cache"), SIDRA_CACHE_NO_AUTO_GC="1",
+        JS_LOCK=str(p11b_lock), JS_STATE=str(p11b_state), METER_MODE="normal", METER_SLEEP="0.25",
+        P11_SIDRA=str(sidra_bin), P11_SPEC=str(js_src), P11_SOLVER=str(z3_meter),
+    )
+    run_cmd([str(sidra_bin), "test", "-j", "1", "--timeout", "20", "--runtime", str(sidra_rt)], cwd=p11b_dir, env=p11b_env, timeout=45)
+    st11b = json.loads(p11b_state.read_text(encoding="utf-8"))
+    assert st11b["max"] == 1 and st11b["total"] == 2 and st11b["active"] == 0, f"P1-1b over-subscription under 1 slot: {st11b}"
+
+    # 4e. P1-1c: 1 slot, running test invokes `sidra cache clean --verify` concurrently with external cold `sidra build` -> ZERO 3-lock deadlock!
+    p11c_cache = tmp / "p11c_cache"
+    p11c_js = tmp / "p11c_js"
+    p11c_test_dir = tmp / "p11c_test"
+    p11c_test_dir.mkdir()
+    (p11c_test_dir / "sidra.toml").write_text('name = "p11c_t"\nversion = "0.1.0"\n', encoding="utf-8")
+    (p11c_test_dir / "tests").mkdir()
+    (p11c_test_dir / "tests" / "clean_test.sdr").write_text(
+        "use sys.proc.{command, run, Exited}\n"
+        "use sys.env.getEnv\n"
+        "def test_clean_under_1slot(): Void = {\n"
+        "    let sidra = getEnv(\"P11_SIDRA\") ?? \"\";\n"
+        "    match run(command(sidra, [\"cache\", \"clean\", \"--verify\"])) {\n"
+        "        Ok(out) -> assert(out.status == Exited(0)),\n"
+        "        Err(_) -> assert(false),\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    p11c_build_dir = tmp / "p11c_build"
+    make_multi_mod_project(p11c_build_dir)
+    p11c_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(p11c_cache), SIDRA_JOBSERVER_DIR=str(p11c_js),
+        SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+        P11_SIDRA=str(sidra_bin),
+    )
+    # Pre-compile the test binary once so both test execution & external cold build overlap cleanly
+    run_cmd([str(sidra_bin), "test", "--no-run", "--runtime", str(sidra_rt)], cwd=p11c_test_dir, env=p11c_env)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        ft = pool.submit(run_cmd, [str(sidra_bin), "test", "-j", "1", "--timeout", "15", "--runtime", str(sidra_rt)], p11c_test_dir, p11c_env, True, 30)
+        fb = pool.submit(run_cmd, [str(sidra_bin), "build", "--release", "--runtime", str(sidra_rt), "-o", str(p11c_build_dir / "out")], p11c_build_dir, p11c_env, True, 30)
+        ft.result()
+        fb.result()
 
     print(
-        f"PASS [global_jobserver_stress]: 6 procs @ cap=4 -> max_concurrent={st['max']} (<=4), "
-        f"total_invocations={st['total']}, SIGKILL 2-slot instant recovery OK ({dt_rec:.2f}s)"
+        f"PASS [global_jobserver_stress]: 6 procs @ cap=4 -> max={st['max']} (total={st['total']}), "
+        f"SIGKILL 2-slot instant recovery ({dt_rec:.2f}s), P1-1 nested/1-slot/3-lock all OK"
     )
+
+    # =========================================================================
+    # 5. P1-2 Regression (macOS): Apple App Bundle Link Must Hold Jobserver Slot
+    # =========================================================================
+    if sys.platform == "darwin":
+        ap_dir = tmp / "apple_probe_proj"
+        (ap_dir / "src").mkdir(parents=True)
+        (ap_dir / "sidra.toml").write_text(
+            'name = "ap_probe"\nversion = "0.1.0"\nentry = "src/main.sdr"\n'
+            '[target.macos-app]\nbundle_id = "com.sidra.approbe"\nmin_os = "14.0"\ncodesign = "none"\n',
+            encoding="utf-8",
+        )
+        (ap_dir / "src" / "main.sdr").write_text('def main(): Void = printLn("ok")\n', encoding="utf-8")
+        ap_js = tmp / "ap_js"
+        ap_log = tmp / "ap_probe.log"
+        ap_cc = tmp / "ap_clang_probe"
+        ap_cc.write_text(
+            f"#!{sys.executable}\n"
+            f"import fcntl, os, pathlib, subprocess, sys\n"
+            f"args = sys.argv[1:]\n"
+            f"kind = 'compile' if '-c' in args else 'link'\n"
+            f"slot = pathlib.Path(os.environ['SIDRA_JOBSERVER_DIR']) / 'slot_0.lock'\n"
+            f"busy = False\n"
+            f"if slot.exists():\n"
+            f"    fd = os.open(str(slot), os.O_RDWR)\n"
+            f"    try:\n"
+            f"        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            f"        fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            f"    except BlockingIOError:\n"
+            f"        busy = True\n"
+            f"    finally:\n"
+            f"        os.close(fd)\n"
+            f"with open(os.environ['AP_LOG'], 'a', encoding='utf-8') as f:\n"
+            f"    f.write(f'{{kind}}={{busy}}\\n')\n"
+            f"r = subprocess.run(['{real_cc}', *args])\n"
+            f"sys.exit(r.returncode)\n",
+            encoding="utf-8",
+        )
+        ap_cc.chmod(0o755)
+        ap_env = dict(os.environ,
+            CC=str(ap_cc), AP_LOG=str(ap_log),
+            SIDRA_JOBSERVER_DIR=str(ap_js), SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1",
+        )
+        run_cmd(
+            [str(sidra_bin), "build", "--target", "macos-app", "--no-cache", "--runtime", str(sidra_rt), "-o", str(tmp / "ApProbe.app")],
+            cwd=ap_dir, env=ap_env,
+        )
+        lines = [ln.strip() for ln in ap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert "compile=True" in lines and "link=True" in lines, f"P1-2 regression: expected slot_0 busy during BOTH compile and link, got {lines}"
+        print(f"PASS [apple_link_jobserver_probe]: macos-app slot_0 busy verified on compile & link ({lines})")
 PYEOF

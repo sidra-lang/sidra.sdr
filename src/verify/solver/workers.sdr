@@ -1,22 +1,26 @@
 // Only immutable SMT input and indexed outcomes cross the worker boundary.
-use std.control.{forEach, all}
+use std.control.{forEach, any}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listLen, listRev, listMap, listFilter, listAppend}
-use std.str.{intToStr, strStartsWith, strTrim, strSplitChar, strJoin}
+use std.str.{intToStr, strStartsWith, strTrim, strSplitChar}
 use std.path.{pathBasename, pathJoin}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapValues}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapValues}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use ast.sortUniqueStrings
-use fast_hash.fastHash128Hex
 use par_pool.parMapItems
-use sys.fs.{mkdirAll, removeFile}
+use sys.fs.{mkdirAll, isDir, removeFile}
 use sys.proc.{command, runTimeout, Exited}
-use sys.time.monotonicNanos
+use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use host_path.sidraHomeDir
-use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, resolveWorkerMaxJobs}
-use cache_store.{sidraVerifyLockDir, casVerifyResultCacheable, SfHit, SfComputed, withSingleFlight}
-use jobserver.{clampWorkersToJobserver, withGlobalJobSlot}
+use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, hostFlockOpen, hostFlockClose, resolveWorkerMaxJobs}
+use cache_store.{
+    sidraVerifyLockDir, sfStripePath,
+    VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
+    VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit, shouldPublishVerifyProof,
+    KeyClaimOutcome, KcoCachedHit, KcoOwnedForBatch, KcoPeerInFlight, KcoDirectUncached,
+    classifyKeyClaim, SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
+}
+use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobLeafSolver}
 use verify.solver.session.{ProofEntry, proofKey, hasProof, publishProof}
 
 pub data Query {
@@ -26,6 +30,8 @@ pub data Query {
     body: String,
     modelDecls: String,
     proofEntry: Option ProofEntry,
+    cacheEnabled: Bool,
+    usedBoundedAdt: Bool,
 }
 
 pub data Answer {
@@ -113,7 +119,7 @@ def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String Stri
         let grace = 2000;
         let maxMs = 9223372036854775807;
         let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
-        let result = withGlobalJobSlot(() -> runTimeout(command(q.bin, args), limit));
+        let result = withGlobalJobSlotFor(JobLeafSolver, () -> runTimeout(command(q.bin, args), limit));
         let _ = removeFile(path);
         match result {
             Err(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
@@ -160,108 +166,59 @@ def answer(q: Query, st: String, timeout: Int, tmp: String, wantModel: Bool): An
         }
     } else Unknown
 
-def publishIfUnsat(q: Query, ans: Answer): Void = match ans {
-    Unsat -> match q.proofEntry {
-        Some(_) if (casVerifyResultCacheable(true, false, true)) -> publishProof(q.proofEntry),
-        _ -> (),
-    },
-    _ -> (),
+def answerKind(ans: Answer): VerifyAnswerKind = match ans {
+    Unsat -> VakUnsat,
+    Sat(_) -> VakSat,
+    Unknown -> VakUnknown,
+    InvocationError(_) -> VakInvocationError,
+}
+
+/// Single verified proof-CAS publication point in the compiler.
+/// Feeds real runtime answer kind, provenance (`VrsFreshSolver` vs `VrsCacheOrPeerHit`),
+/// bounded-ADT flag, cache toggle, and entry presence directly into `shouldPublishVerifyProof`.
+def maybePublishQueryAnswer(q: Query, ans: Answer, source: VerifyResultSource): Void = {
+    let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
+    if (shouldPublishVerifyProof(answerKind(ans), source, q.usedBoundedAdt, q.cacheEnabled, hasEntry)) {
+        publishProof(q.proofEntry)
+    }
 }
 
 def runJobDirect(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) =
     match invoke(job, timeout, tmp, false) {
         Err(e) -> match job.batch {
-            Nil -> [(job.first.index, InvocationError(e))],
-            batch -> listMap(batch, q -> (q.index, InvocationError(e))),
+            Nil -> {
+                let ans = InvocationError(e);
+                maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
+                [(job.first.index, ans)]
+            },
+            batch -> listMap(batch, q -> {
+                let ans = InvocationError(e);
+                maybePublishQueryAnswer(q, ans, VrsFreshSolver);
+                (q.index, ans)
+            }),
         },
         Ok(out) -> match job.batch {
             Nil -> {
                 let ans = answer(job.first, out, timeout, tmp, wantModel);
-                publishIfUnsat(job.first, ans);
+                maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
                 [(job.first.index, ans)]
             },
             batch -> match statuses(batch, out) {
                 None -> Nil,
                 Some(pairs) -> listMap(pairs, ((q, st)) -> {
                     let ans = answer(q, st, timeout, tmp, wantModel);
-                    publishIfUnsat(q, ans);
+                    maybePublishQueryAnswer(q, ans, VrsFreshSolver);
                     (q.index, ans)
                 }),
             },
         },
     }
 
-def verifySfMaxWaitMs(timeout: Int): Int =
-    if (timeout > 60000) 60000
-    else if (timeout < 1000) 5000
-    else if (timeout > 25000) 50000
-    else timeout * 2 + 2000
-
-def collectBatchProofKeys(batch: List Query): Option (List String) = {
-    let ok = cell true;
-    let keysRev: Cell (List String) = cell Nil;
-    forEach(batch, (q: Query) -> match q.proofEntry {
-        Some(pe) -> keysRev <- Cons(proofKey(pe), @keysRev),
-        None -> ok <- false,
-    });
-    if (@ok) Some(sortUniqueStrings(@keysRev)) else None
-}
-
-def runJob(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) = {
-    let sfWait = verifySfMaxWaitMs(timeout);
-    let lockDir = sidraVerifyLockDir();
-    match job.batch {
-        Nil -> match job.first.proofEntry {
-            None -> runJobDirect(job, timeout, tmp, wantModel),
-            Some(pe) -> match withSingleFlight(
-                lockDir,
-                proofKey(pe),
-                sfWait,
-                () -> hasProof(Some(pe)),
-                () -> runJobDirect(job, timeout, tmp, wantModel)
-            ) {
-                SfHit(_) -> [(job.first.index, Unsat)],
-                SfComputed(pairs) -> pairs,
-            },
-        },
-        batch -> match collectBatchProofKeys(batch) {
-            None -> runJobDirect(job, timeout, tmp, wantModel),
-            Some(sortedKeys) -> {
-                let batchKey = fastHash128Hex(strJoin(sortedKeys, "\n"));
-                match withSingleFlight(
-                    lockDir,
-                    batchKey,
-                    sfWait,
-                    () -> all(batch, (q: Query) -> hasProof(q.proofEntry)),
-                    () -> {
-                        let cachedRev: Cell (List (Int, Answer)) = cell Nil;
-                        let remRev: Cell (List Query) = cell Nil;
-                        forEach(batch, (q: Query) ->
-                            if (hasProof(q.proofEntry)) cachedRev <- Cons((q.index, Unsat), @cachedRev)
-                            else remRev <- Cons(q, @remRev)
-                        );
-                        let rem = listRev(@remRev);
-                        let solved = match rem {
-                            Nil -> Nil,
-                            Cons(single, Nil) -> runJobDirect(Job { batch: Nil, first: single }, timeout, tmp, wantModel),
-                            Cons(firstQ, _) -> runJobDirect(Job { batch: rem, first: firstQ }, timeout, tmp, wantModel),
-                        };
-                        listAppend(listRev(@cachedRev), solved)
-                    }
-                ) {
-                    SfHit(_) -> listMap(batch, (q: Query) -> (q.index, Unsat)),
-                    SfComputed(pairs) -> pairs,
-                }
-            },
-        },
-    }
-}
-
 def dispatch(jobs: List Job, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
     parMapItems(
         jobs,
         clampWorkersToJobserver(maxJobs),
-        j -> runJob(j, timeout, tmp, wantModel),
+        j -> runJobDirect(j, timeout, tmp, wantModel),
         pairs -> forEach(pairs, ((i, a)) -> mapInsert(results, i, a))
     )
 
@@ -296,6 +253,36 @@ def partition(queries: List Query, maxJobs: Int): List Job = {
     @jobs
 }
 
+def solveWaveDirect(work: List Query, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
+    match work {
+        Nil -> (),
+        _ -> {
+            dispatch(partition(work, maxJobs), timeout, tmp, maxJobs, wantModel, results);
+            let retry = cell Nil;
+            forEach(work, (q: Query) -> match mapGet(results, q.index) {
+                None -> retry <- Cons(Job { batch: Nil, first: q }, @retry),
+                Some(_) -> (),
+            });
+            dispatch(@retry, timeout, tmp, maxJobs, wantModel, results)
+        },
+    }
+
+def verifySfMaxWaitMs(timeout: Int): Int =
+    if (timeout > 60000) 60000
+    else if (timeout < 1000) 5000
+    else if (timeout > 25000) 50000
+    else timeout * 2 + 2000
+
+/// Solve `queries` with per-key non-blocking Single-Flight ownership claiming BEFORE batching.
+///
+/// Guarantees:
+///   1. Each cold proof key is claimed non-blockingly (`LOCK_EX | LOCK_NB`) on its own fixed stripe
+///      before `partition`, so concurrent processes with different `SIDRA_JOBS` batching never
+///      duplicate work on the same proof key and can never form multi-key lock cycles.
+///   2. Every fresh `unsat` proof is published via `maybePublishQueryAnswer` BEFORE its stripe lock
+///      is released; cache/peer hits pass `VrsCacheOrPeerHit` and never rewrite disk proofs.
+///   3. Peers waiting on deferred keys hold zero locks and zero Jobserver slots, waking with verified
+///      bounded backoff (`sfDecideAction` / `sfNextBackoffMs`).
 def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer) String = match queries {
     Nil -> Ok(mapNew()),
     _ -> {
@@ -303,14 +290,106 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
         let tmp = pathJoin(sidraHomeDir(), "tmp");
         mkdirAll(tmp)?;
         let results = mapNew();
-        dispatch(partition(queries, maxJobs), timeout, tmp, maxJobs, wantModel, results);
-        let retry = cell Nil;
-        forEach(queries, (q: Query) -> match mapGet(results, q.index) {
-            None -> retry <- Cons(Job { batch: Nil, first: q }, @retry),
-            Some(_) -> (),
-        });
-        dispatch(@retry, timeout, tmp, maxJobs, wantModel, results);
-        Ok(results)
+        let anyCacheable = any(queries, (q: Query) -> match q.proofEntry { Some(_) -> true, None -> false });
+        if (!anyCacheable) {
+            solveWaveDirect(queries, timeout, tmp, maxJobs, wantModel, results);
+            Ok(results)
+        } else {
+            let lockDir = sidraVerifyLockDir();
+            let dirOk = match mkdirAll(lockDir) { Ok(()) -> true, Err(_) -> isDir(lockDir) };
+            let sfMaxWait = verifySfMaxWaitMs(timeout);
+            let startMs = monotonicMs();
+            let backoff = cell 5;
+            let remaining: Cell (List Query) = cell queries;
+            while (match @remaining { Nil -> false, _ -> true }) {
+                let wave = @remaining;
+                let heldStripes: Map String Int = mapNew();
+                let ownedRev: Cell (List Query) = cell Nil;
+                let directRev: Cell (List Query) = cell Nil;
+                let deferredRev: Cell (List Query) = cell Nil;
+
+                forEach(wave, (q: Query) -> {
+                    let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
+                    let cached0 = if (hasEntry) hasProof(q.proofEntry) else false;
+                    let (tryAcq, tryBusy) =
+                        if (!hasEntry || cached0 || !dirOk) (false, false)
+                        else match q.proofEntry {
+                            None -> (false, false),
+                            Some(pe) -> {
+                                let sp = sfStripePath(lockDir, proofKey(pe));
+                                if (mapContains(heldStripes, sp)) {
+                                    (true, false)
+                                } else {
+                                    let h = hostFlockOpen(sp, 3);
+                                    if (h > 0) {
+                                        mapInsert(heldStripes, sp, h);
+                                        (true, false)
+                                    } else if (h == 0) {
+                                        (false, true)
+                                    } else {
+                                        (false, false)
+                                    }
+                                }
+                            },
+                        };
+                    match classifyKeyClaim(hasEntry, cached0, tryAcq, tryBusy) {
+                        KcoCachedHit -> {
+                            maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                            mapInsert(results, q.index, Unsat)
+                        },
+                        KcoOwnedForBatch ->
+                            if (hasProof(q.proofEntry)) {
+                                maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                                mapInsert(results, q.index, Unsat)
+                            } else {
+                                ownedRev <- Cons(q, @ownedRev)
+                            },
+                        KcoPeerInFlight -> deferredRev <- Cons(q, @deferredRev),
+                        KcoDirectUncached -> directRev <- Cons(q, @directRev),
+                    }
+                });
+
+                let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
+                solveWaveDirect(waveWork, timeout, tmp, maxJobs, wantModel, results);
+
+                // Release all owned per-key stripe locks ONLY after every fresh proof in this wave is published.
+                forEach(mapValues(heldStripes), h -> if (h > 0) { let _ = hostFlockClose(h); () });
+
+                let stillDeferredRev: Cell (List Query) = cell Nil;
+                forEach(listRev(@deferredRev), (q: Query) ->
+                    if (hasProof(q.proofEntry)) {
+                        maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                        mapInsert(results, q.index, Unsat)
+                    } else {
+                        stillDeferredRev <- Cons(q, @stillDeferredRev)
+                    }
+                );
+                let stillDeferred = listRev(@stillDeferredRev);
+                match stillDeferred {
+                    Nil -> remaining <- Nil,
+                    _ -> {
+                        let rawElapsed = monotonicMs() - startMs;
+                        let elapsed =
+                            if (rawElapsed < 0) 0
+                            else if (rawElapsed > 3600000) 3600000
+                            else rawElapsed;
+                        match sfDecideAction(false, false, false, elapsed, sfMaxWait, @backoff) {
+                            SfWaitAndRetry(stepMs) -> {
+                                sleepMs(stepMs);
+                                backoff <- sfNextBackoffMs(@backoff);
+                                remaining <- stillDeferred
+                            },
+                            SfFallbackLocal -> {
+                                solveWaveDirect(stillDeferred, timeout, tmp, maxJobs, wantModel, results);
+                                remaining <- Nil
+                            },
+                            _ -> remaining <- stillDeferred,
+                        }
+                    },
+                }
+            };
+            Ok(results)
+        }
     },
 }
 
