@@ -479,11 +479,13 @@ for to_ms in ("2000", "9000"):
     assert "BV unknown" in tr and "Z3 version requested" in tr and "Z3 solve" in tr, (to_ms, tr)
     assert not list(t5a_cache.rglob("*.proved")), f"fallback without Z3 version must not persist proofs: {list(t5a_cache.rglob('*.proved'))}"
 
-# T5b: BV mock returns unknown, fallback Z3 has valid version -> persists ONLY NIA key, reuses on hit, misses on Z3 version change.
+# T5b: BV mock returns unknown, fallback Z3 has valid version -> persists ONLY exact NIA SHA-256 key,
+# reuses on hit, and misses cleanly on Z3 version change.
 t5b_bin = t5_dir / "bin_t5b"
 t5b_bin.mkdir(parents=True, exist_ok=True)
 t5b_cache = t5_dir / "cache_t5b"
 t5b_trace = t5_dir / "trace_t5b.log"
+t5b_smt_dump = t5_dir / "nia_emitted.smt2"
 t5b_ver_file = t5_dir / "z3_ver.txt"
 t5b_ver_file.write_text("mock-Z3-v1", encoding="utf-8")
 write_exec(
@@ -494,7 +496,9 @@ write_exec(
 write_exec(
     t5b_bin / "z3",
     f"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then cat \"{t5b_ver_file}\"; echo; exit 0; fi\n"
-    f"echo \"Z3 solve\" >> \"{t5b_trace}\"\nexec \"{real_z3}\" \"$@\"\n",
+    f"echo \"Z3 solve\" >> \"{t5b_trace}\"\n"
+    f"for a in \"$@\"; do if [ -f \"$a\" ]; then cp \"$a\" \"{t5b_smt_dump}\"; fi; done\n"
+    f"exec \"{real_z3}\" \"$@\"\n",
 )
 env_t5b = env_t5a.copy()
 env_t5b["PATH"] = f"{t5b_bin}:{os.environ.get('PATH', '')}"
@@ -517,6 +521,19 @@ assert "BV unknown" in tr_b1 and "Z3 solve" in tr_b1, tr_b1
 proved_v1 = list(t5b_cache.rglob("*.proved"))
 assert len(proved_v1) == 1, proved_v1
 
+# Independently compute the expected v2 SHA-256 key directly from the emitted NIA SMT2 bytes.
+emitted_nia = t5b_smt_dump.read_text(encoding="utf-8")
+prefix_hdr = "(set-logic QF_NIA)\n"
+suffix_chk = "(check-sat)\n"
+assert emitted_nia.startswith(prefix_hdr) and emitted_nia.endswith(suffix_chk), emitted_nia
+nia_body_lines = emitted_nia[len(prefix_hdr):-len(suffix_chk)].splitlines(keepends=True)
+nia_raw_body = "".join(ln for ln in nia_body_lines if not ln.startswith("(set-option :timeout "))
+expected_nia_key_v1 = hashlib.sha256(
+    ("sidra-verify-v2\nz3\nmock-Z3-v1\nQF_NIA\n(check-sat)\n\n" + nia_raw_body).encode("utf-8")
+).hexdigest()
+assert proved_v1[0].name == f"{expected_nia_key_v1}.proved", (proved_v1[0].name, expected_nia_key_v1)
+assert proved_v1[0].read_text(encoding="utf-8") == f"unsat {expected_nia_key_v1}\n"
+
 # Warm run at 9000ms with same Z3 version: BV still unknown (not mis-cached under BV!), NIA hits CAS with 0 Z3 solve calls and reports QF_NIA.
 t5b_trace.write_text("", encoding="utf-8")
 r_b2 = subprocess.run(
@@ -532,7 +549,7 @@ assert json.loads(r_b2.stdout)["obligations"][0]["logic"] == "QF_NIA"
 tr_b2 = t5b_trace.read_text(encoding="utf-8")
 assert "BV unknown" in tr_b2 and "Z3 solve" not in tr_b2, tr_b2
 
-# Version change on fallback Z3 -> NIA key changes -> must re-solve and publish a 2nd proof file.
+# Version change on fallback Z3 -> NIA key changes -> must re-solve and publish the exact v2 key file.
 t5b_ver_file.write_text("mock-Z3-v2", encoding="utf-8")
 t5b_trace.write_text("", encoding="utf-8")
 r_b3 = subprocess.run(
@@ -548,6 +565,13 @@ assert json.loads(r_b3.stdout)["obligations"][0]["logic"] == "QF_NIA"
 tr_b3 = t5b_trace.read_text(encoding="utf-8")
 assert "BV unknown" in tr_b3 and "Z3 solve" in tr_b3, tr_b3
 proved_v2 = list(t5b_cache.rglob("*.proved"))
-assert len(proved_v2) == 2, proved_v2
+expected_nia_key_v2 = hashlib.sha256(
+    ("sidra-verify-v2\nz3\nmock-Z3-v2\nQF_NIA\n(check-sat)\n\n" + nia_raw_body).encode("utf-8")
+).hexdigest()
+assert {p.name for p in proved_v2} == {f"{expected_nia_key_v1}.proved", f"{expected_nia_key_v2}.proved"}, (
+    [p.name for p in proved_v2],
+    expected_nia_key_v1,
+    expected_nia_key_v2,
+)
 print("OK [verify_smt2_cas/T5_bv_to_nia_fallback_key_attribution]")
 PYEOF

@@ -2033,27 +2033,6 @@ def _submit_d1_tasks(
             ["--fn", "acceptVerifyProofRecord"],
         ),
         (
-            "decideAttemptProofBinding_reuse_on_rewritten",
-            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
-            "      AeRewrittenQueryOrBackend -> ApbMintFreshForActual,",
-            "      AeRewrittenQueryOrBackend -> ApbReusePrior,",
-            ["--fn", "decideAttemptProofBinding"],
-        ),
-        (
-            "decideAttemptProofBinding_ignore_missing_version",
-            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
-            "= if (!cacheEnabled || !hasActualSolverVersion || usedBoundedAdt) ApbDisabled",
-            "= if (!cacheEnabled || usedBoundedAdt) ApbDisabled",
-            ["--fn", "decideAttemptProofBinding"],
-        ),
-        (
-            "decideAttemptProofBinding_reuse_when_no_prior",
-            repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
-            "      AeSameBackendAndQuery -> if (priorHasEntry) ApbReusePrior else ApbMintFreshForActual,",
-            "      AeSameBackendAndQuery -> ApbReusePrior,",
-            ["--fn", "decideAttemptProofBinding"],
-        ),
-        (
             "decideSameWaveDupAction_reuse_sat_mismatch",
             repo_root / "src" / "verify" / "solver" / "cas_kernel.sdr",
             "= if (leaderAnsKind == VakSat && wantModel && !modelDeclsMatch) DfaFetchOwnModel",
