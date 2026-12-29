@@ -7786,7 +7786,9 @@ if mode == "error":
             path.chmod(0o700)
 
         def verify(*args, jobs=4, mode="real", version="1", ok=True):
-            env = dict(os.environ, XDG_CACHE_HOME=td, SIDRA_JOBS=str(jobs), TRACE=str(trace),
+            env = dict(os.environ, XDG_CACHE_HOME=td, SIDRA_JOBS=str(jobs),
+                       SIDRA_JOBSERVER_DIR=str(root / "jobserver"),
+                       SIDRA_MAX_GLOBAL_JOBS=str(jobs), TRACE=str(trace),
                        REAL_Z3=z3, MODE=mode, VERSION=version, PATH=td + os.pathsep + os.environ["PATH"])
             r = run([sidra, "verify", "--no-project", "--json", "--timeout", "5000",
                      *args, str(src)], env=env, timeout=40)
