@@ -3,12 +3,13 @@
 use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
+use std.vec.{vecToList}
 use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
     Type, TyVoid, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
     ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
-    LitUnit, LitStr, LitInt,
+    LitUnit,
     OpAnd, OpOr,
     VarDecl, eachChild, anyChild, mapChildren
 }
@@ -26,21 +27,14 @@ use core.{
 }
 use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
 use core.rc.kernel.{
-    RcMode, RcNone, BorrowMode, BmOwned,
-    ValueOrigin, VoImmortal, VoInvariantOuter, VoOwnedLocal,
-    rcOriginJoin, rcOriginProject, rcLetCanBorrowEphemeralAggregate,
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
     rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
     rcTypeIsUnownedPtr, rcTailRecForeignPtrBackedgeSafe,
-    rcTailRecBindingIsDeadOwner, rcTailRecLetAggPlan,
-    rcTailRecParamNeedsDeferredDrop, rcTailRecHasDeadOwner,
+    rcPostPerceusDropWrap, rcPostPerceusBranchMerge,
     rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
-use core.rc.classify.{RcClassifyCtx, rcTypeMode, typeContainsForeignPtr, adtTypeContainsPtr, isUnboxedWrapperType}
-use core.rc.borrow.{
-    RcBorrowTable, collectPatBinderTypes, lookupCalleeParamModes,
-    collectLetBindersUsedOwnedCtx, collectEphemeralBorrowAggRootsShared
-}
+use core.rc.classify.{RcClassifyCtx, typeContainsForeignPtr, adtTypeContainsPtr}
+use core.rc.borrow.{RcBorrowTable, collectPatBinderTypes}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -854,443 +848,240 @@ def trForeignPtrBackedgeSafe(
     rcTailRecForeignPtrBackedgeSafe(@foundUnownedPtr, @foundNonSelfOrCls)
 }
 
-// Pure `ValueOrigin` back-edge local-owner scan sharing `core.rc.classify.rcTypeMode`,
-// `core.rc.borrow.collectPatBinderTypes`, `rcOriginProject`, `rcOriginJoin`, and
-// `rcTailRecBindingIsDeadOwner` (parameter ownership comes directly from `RcBorrowTable`
-// with zero duplicated borrow/reuse inference).
-def trWithOriginEnv(
-    originEnv: Map String ValueOrigin,
-    entries: List (String, ValueOrigin),
-    k: () -> a
-): a = {
-    let savedO: Cell (List (String, Option ValueOrigin)) = cell Nil;
-    forEach(entries, ((nm, orig)) -> {
-        savedO <- Cons((nm, mapGet(originEnv, nm)), @savedO);
-        mapInsert(originEnv, nm, orig)
-    });
-    let res = k();
-    forEach(@savedO, ((nm, prevOpt)) -> match prevOpt {
-        Some(prev) -> mapInsert(originEnv, nm, prev),
-        None -> { let _ = mapRemove(originEnv, nm); () },
-    });
-    res
-}
-
-// Statically-immortal expression check mirroring `core.rc.perceus.classifyStaticStorage`
-// / `isStaticallyImmortalExpr` for the shared `collectEphemeralBorrowAggRootsShared` SSOT.
-def trIsStaticallyImmortalExpr(
-    clsCtx: RcClassifyCtx,
-    originEnv: Map String ValueOrigin,
-    tm: TaggedTerm
-): Bool = match tm.tnode {
-    TmLit(LitStr(_)) -> true,
-    TmApplyDir(vd, Cons(a0, Nil)) if (vd.vname == "foreignPtrAlloc" && match a0.tnode { TmLit(LitInt(n)) -> n <= 0, _ -> false }) -> true,
-    TmMakeData(_, _, Nil, _, _) -> true,
-    TmMakeData(_, _, Cons(onlyArg, Nil), _, _) if (isUnboxedWrapperType(clsCtx, schemeBody(tm.tscm))) ->
-        trIsStaticallyImmortalExpr(clsCtx, originEnv, onlyArg),
-    TmGlobalVar(_) -> true,
-    TmVar(vn) -> match mapGet(originEnv, vn) {
-        Some(VoImmortal) -> true,
-        _ -> false,
+// Exhaustive classifier for Perceus cleanup statements (`TmRcDrop`, `$rc_free_tok`,
+// unit literals, or blocks/conditionals composed solely of cleanup statements).
+// Returns `(isCleanupOnly, hasAtLeastOneDrop)`.
+def trClassifyDropStmt(tm: TaggedTerm): (Bool, Bool) = match tm.tnode {
+    TmRcDrop(_, _) -> (true, true),
+    TmApplyDir(vd, _) -> if (vd.vname == "$rc_free_tok") (true, true) else (false, false),
+    TmLit(LitUnit) -> (true, false),
+    TmLit(_) -> (false, false),
+    TmVar(_) -> (false, false),
+    TmGlobalVar(_) -> (false, false),
+    TmTuple(_) -> (false, false),
+    TmBlock(es) -> {
+        let allOk = cell true;
+        let anyDrop = cell false;
+        forEach(es, e -> {
+            let (ok, d) = trClassifyDropStmt(e);
+            if (!ok) allOk <- false;
+            if (d) anyDrop <- true
+        });
+        (@allOk, @allOk && @anyDrop)
     },
-    TmBlock(Cons(only, Nil)) -> trIsStaticallyImmortalExpr(clsCtx, originEnv, only),
-    _ -> false,
+    TmMakeCls(_, _, _) -> (false, false),
+    TmApplyCls(_, _) -> (false, false),
+    TmBin(_, _, _) -> (false, false),
+    TmUn(_, _) -> (false, false),
+    TmLet(_, _, _) -> (false, false),
+    TmIf(_, th, el) -> {
+        let (okT, dT) = trClassifyDropStmt(th);
+        let (okE, dE) = trClassifyDropStmt(el);
+        (okT && okE, okT && okE && (dT || dE))
+    },
+    TmWhile(_, _) -> (false, false),
+    TmJoin(_, _) -> (false, false),
+    TmJump(_, _) -> (false, false),
+    TmMatch(_, _) -> (false, false),
+    TmMakeData(_, _, _, _, _) -> (false, false),
+    TmGetTag(_) -> (false, false),
+    TmRcDup(_, _) -> (false, false),
+    TmRcReset(_, _, _, _, _, _) -> (false, false),
+    TmRcReuse(_, _, _, _, _, _, _) -> (false, false),
 }
 
-def trBackedgeLocalFpBlock(
-    clsCtx: RcClassifyCtx,
-    letUsedOwned: Map Int Bool,
-    nextLetIdx: Cell Int,
-    fnName: String,
-    paramCount: Int,
-    es: List TaggedTerm,
-    inTail: Bool,
-    inBorrowedAgg: Bool,
-    originEnv: Map String ValueOrigin,
-    joinOrigins: Map String (Cell Bool, MutArray ValueOrigin)
-): (ValueOrigin, Bool, Bool) = match es {
-    Nil -> (VoImmortal, false, false),
-    Cons(last, Nil) ->
-        trBackedgeLocalFpRec(
-            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, last, inTail, inBorrowedAgg,
-            originEnv, joinOrigins
+// Checks whether `tm` is a `mkDropAfterExpr` continuation returning `resVar` after
+// zero or more drop/token-free statements (returns `(returnsResVarAfterDrops, hasDrop)`).
+def trIsDropOnlyReturn(resVar: String, tm: TaggedTerm): (Bool, Bool) = match tm.tnode {
+    TmVar(v) -> (v == resVar, false),
+    TmBlock(es) -> match listRev(es) {
+        Nil -> (false, false),
+        Cons(last, revInit) -> {
+            let (okLast, dLast) = trIsDropOnlyReturn(resVar, last);
+            if (!okLast) (false, false)
+            else {
+                let allOk = cell true;
+                let anyDrop = cell dLast;
+                forEach(revInit, st -> {
+                    let (okS, dS) = trClassifyDropStmt(st);
+                    if (!okS) allOk <- false;
+                    if (dS) anyDrop <- true
+                });
+                (@allOk, @allOk && @anyDrop)
+            }
+        },
+    },
+    TmLit(_) -> (false, false),
+    TmGlobalVar(_) -> (false, false),
+    TmTuple(_) -> (false, false),
+    TmMakeCls(_, _, _) -> (false, false),
+    TmApplyCls(_, _) -> (false, false),
+    TmApplyDir(_, _) -> (false, false),
+    TmBin(_, _, _) -> (false, false),
+    TmUn(_, _) -> (false, false),
+    TmLet(_, _, _) -> (false, false),
+    TmIf(_, _, _) -> (false, false),
+    TmWhile(_, _) -> (false, false),
+    TmJoin(_, _) -> (false, false),
+    TmJump(_, _) -> (false, false),
+    TmMatch(_, _) -> (false, false),
+    TmMakeData(_, _, _, _, _) -> (false, false),
+    TmGetTag(_) -> (false, false),
+    TmRcDup(_, _) -> (false, false),
+    TmRcDrop(_, _) -> (false, false),
+    TmRcReset(_, _, _, _, _, _) -> (false, false),
+    TmRcReuse(_, _, _, _, _, _, _) -> (false, false),
+}
+
+def trTermContainsRcDrop(tm: TaggedTerm): Bool = match tm.tnode {
+    TmRcDrop(_, _) -> true,
+    TmApplyDir(vd, args) -> vd.vname == "$rc_free_tok" || any(args, trTermContainsRcDrop),
+    TmLit(_) -> false,
+    TmVar(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmTuple(es) -> any(es, trTermContainsRcDrop),
+    TmBlock(es) -> any(es, trTermContainsRcDrop),
+    TmMakeCls(_, _, cont) -> trTermContainsRcDrop(cont),
+    TmApplyCls(f, args) -> trTermContainsRcDrop(f) || any(args, trTermContainsRcDrop),
+    TmBin(_, l, r) -> trTermContainsRcDrop(l) || trTermContainsRcDrop(r),
+    TmUn(_, e) -> trTermContainsRcDrop(e),
+    TmLet(_, v, b) -> trTermContainsRcDrop(v) || trTermContainsRcDrop(b),
+    TmIf(c, th, el) -> trTermContainsRcDrop(c) || trTermContainsRcDrop(th) || trTermContainsRcDrop(el),
+    TmWhile(c, b) -> trTermContainsRcDrop(c) || trTermContainsRcDrop(b),
+    TmJoin(js, eb) -> trTermContainsRcDrop(eb) || trTermContainsRcDrop(js.jsBody),
+    TmJump(_, args) -> any(args, trTermContainsRcDrop),
+    TmMatch(s, arms) ->
+        trTermContainsRcDrop(s)
+        || any(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> trTermContainsRcDrop(g), None -> false })
+            || trTermContainsRcDrop(a.caBody)
         ),
-    Cons(st, rest) -> {
-        let (stOrig, _, _) = trBackedgeLocalFpRec(
-            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, st, false, false,
-            originEnv, joinOrigins
-        );
-        let stDead = rcTailRecBindingIsDeadOwner(stOrig, false, typeContainsForeignPtr(clsCtx, schemeBody(st.tscm)));
-        let (rOrig, rTail, rDead) = trBackedgeLocalFpBlock(
-            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, rest, inTail, inBorrowedAgg,
-            originEnv, joinOrigins
-        );
-        (rOrig, rTail, rDead || (rTail && stDead))
-    },
+    TmMakeData(_, _, args, _, _) -> any(args, trTermContainsRcDrop),
+    TmGetTag(e) -> trTermContainsRcDrop(e),
+    TmRcDup(e, _) -> trTermContainsRcDrop(e),
+    TmRcReset(_, s, _, _, _, b) -> trTermContainsRcDrop(s) || trTermContainsRcDrop(b),
+    TmRcReuse(_, _, _, args, _, _, _) -> any(args, trTermContainsRcDrop),
 }
 
-// Single-pass bottom-up O(N) back-edge local-owner analysis returning
-// `(exprOrigin, reachesSelfTailCall, hasBackedgeLocalFpOwner)`:
-// visits every AST node exactly once without re-scanning subtrees via `hasSelfTailCall`,
-// propagating dead-owner obligations strictly along paths where `reachesSelfTailCall` holds.
-def trBackedgeLocalFpRec(
-    clsCtx: RcClassifyCtx,
-    letUsedOwned: Map Int Bool,
-    nextLetIdx: Cell Int,
+// Single-pass bottom-up O(N) exhaustive detector over a post-Perceus function body
+// returning `(hasSelfTail, hasDropAfterSelfTail)`:
+// directly observes whether Perceus actually emitted a post-call `TmRcDrop` / `$rc_free_tok`
+// (via `mkDropAfterExpr` `TmLet`/`TmBlock` wrapping) after a direct self-tail-call,
+// delegating all path-combination transitions to `rcPostPerceusDropWrap` and
+// `rcPostPerceusBranchMerge`.
+def trPostPerceusScan(
     fnName: String,
     paramCount: Int,
-    tm: TaggedTerm,
-    inTail: Bool,
-    inBorrowedAgg: Bool,
-    originEnv: Map String ValueOrigin,
-    joinOrigins: Map String (Cell Bool, MutArray ValueOrigin)
-): (ValueOrigin, Bool, Bool) = {
-    let ty = schemeBody(tm.tscm);
-    let rcMode = rcTypeMode(clsCtx, ty);
-    let clamp = (o: ValueOrigin) -> rcOriginProject(o, rcMode);
-    let rec = (c: TaggedTerm, tailFlag: Bool, borAgg: Bool) ->
-        trBackedgeLocalFpRec(
-            clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, c, tailFlag, borAgg,
-            originEnv, joinOrigins
-        );
-    let isDeadExpr = (o: ValueOrigin, eTy: Type) ->
-        rcTailRecBindingIsDeadOwner(o, false, typeContainsForeignPtr(clsCtx, eTy));
+    ensResName: Option String,
+    tm: TaggedTerm
+): (Bool, Bool) = {
+    let rec = (c: TaggedTerm) -> trPostPerceusScan(fnName, paramCount, ensResName, c);
     match tm.tnode {
-        TmLit(_) -> (VoImmortal, false, false),
-        TmGlobalVar(_) -> (clamp(VoInvariantOuter), false, false),
-        TmVar(v) -> (clamp(mapGet(originEnv, v) ?? VoOwnedLocal), false, false),
-        TmBin(op, l, r) -> {
-            let isSc = match op { OpAnd -> true, OpOr -> true, _ -> false };
-            let (lOrig, _, _) = rec(l, false, false);
-            let (_, rTail, rDead) = rec(r, inTail && isSc, false);
-            if (inTail && isSc && rTail) {
-                let lDead = isDeadExpr(lOrig, schemeBody(l.tscm));
-                (clamp(VoOwnedLocal), true, rDead || lDead)
-            } else (clamp(VoOwnedLocal), false, false)
-        },
-        TmUn(_, e) -> { let _ = rec(e, false, false); (clamp(VoOwnedLocal), false, false) },
-        TmGetTag(e) -> { let _ = rec(e, false, false); (VoImmortal, false, false) },
-        TmRcDup(e, _) -> { let _ = rec(e, false, false); (clamp(VoOwnedLocal), false, false) },
-        TmRcDrop(e, _) -> { let _ = rec(e, false, false); (VoImmortal, false, false) },
-        TmWhile(c, b) -> { let _ = rec(c, false, false); let _ = rec(b, false, false); (VoImmortal, false, false) },
-        TmTuple(es) ->
-            if (inBorrowedAgg) {
-                let aggOrig = cell VoImmortal;
-                forEach(es, e -> {
-                    let (eo, _, _) = rec(e, false, true);
-                    aggOrig <- rcOriginJoin(@aggOrig, eo)
-                });
-                (clamp(@aggOrig), false, false)
-            } else {
-                forEach(es, e -> { let _ = rec(e, false, false); () });
-                (clamp(VoOwnedLocal), false, false)
-            },
-        TmMakeData(_, _, Nil, _, _) -> (VoImmortal, false, false),
-        TmMakeData(_, _, args, _, _) ->
-            if (inBorrowedAgg && isUnboxedWrapperType(clsCtx, ty)) {
-                let aggOrig = cell VoImmortal;
-                forEach(args, a -> {
-                    let (ao, _, _) = rec(a, false, true);
-                    aggOrig <- rcOriginJoin(@aggOrig, ao)
-                });
-                (clamp(@aggOrig), false, false)
-            } else {
-                forEach(args, a -> { let _ = rec(a, false, false); () });
-                (clamp(VoOwnedLocal), false, false)
-            },
-        TmRcReuse(_, _, _, args, _, _, _) -> {
-            forEach(args, a -> { let _ = rec(a, false, false); () });
-            (clamp(VoOwnedLocal), false, false)
-        },
-        TmMakeCls(vd, cls, cont) -> {
-            let clsRc = rcTypeMode(clsCtx, schemeBody(vd.vscm));
-            let isZeroCap = match cls.clsFvs { Nil -> true, _ -> false };
-            let clsOrig = if (clsRc == RcNone || isZeroCap || cls.clsLocalAlloc) VoImmortal else VoOwnedLocal;
-            let clsDead = isDeadExpr(clsOrig, schemeBody(vd.vscm));
-            let (cOrig, cTail, cDead) = trWithOriginEnv(originEnv, [(vd.vname, clsOrig)], () ->
-                rec(cont, inTail, inBorrowedAgg)
-            );
-            (clamp(cOrig), cTail, cDead || (cTail && clsDead))
-        },
-        TmApplyCls(fnTm, args) -> {
-            let _ = rec(fnTm, false, false);
-            forEach(args, a -> { let _ = rec(a, false, false); () });
-            (clamp(VoOwnedLocal), false, false)
-        },
         TmApplyDir(vd, args) ->
-            if (inTail && vd.vname == fnName && listLen(args) == paramCount) {
-                let argDead = cell false;
-                forEach(args, (a: TaggedTerm) -> {
-                    let (aOrig, _, _) = rec(a, false, false);
-                    if (isDeadExpr(aOrig, schemeBody(a.tscm))) argDead <- true
-                });
-                (clamp(VoOwnedLocal), true, @argDead)
-            } else {
-                forEach(args, a -> { let _ = rec(a, false, false); () });
-                (clamp(VoOwnedLocal), false, false)
-            },
+            (vd.vname == fnName && listLen(args) == paramCount, false),
         TmLet(vd, v, b) -> {
-            let myLetIdx = @nextLetIdx;
-            nextLetIdx <- myLetIdx + 1;
-            let bindTy = schemeBody(vd.vscm);
-            let bindRc = rcTypeMode(clsCtx, bindTy);
-            let hasRc = bindRc != RcNone;
-            let isUnboxedAgg = isUnboxedWrapperType(clsCtx, bindTy);
-            let rootsRev: Cell (List String) = cell Nil;
-            let pureOk =
-                if (hasRc && isUnboxedAgg)
-                    collectEphemeralBorrowAggRootsShared(
-                        clsCtx,
-                        _ -> false,
-                        t -> trIsStaticallyImmortalExpr(clsCtx, originEnv, t),
-                        vn -> match mapGet(originEnv, vn) {
-                            Some(VoInvariantOuter) -> Some(vn),
-                            Some(VoImmortal) -> Some(""),
-                            _ -> None,
-                        },
-                        v,
-                        rootsRev
-                    )
-                else false;
-            let roots = listRev(@rootsRev);
-            let hasDynamicRoots = match roots { Nil -> false, Cons(_, _) -> true };
-            let rootsSafe = pureOk && all(roots, r -> r != vd.vname && mapContains(originEnv, r));
-            let hasBeneficialRoot = rootsSafe && any(roots, r -> match mapGet(originEnv, r) {
-                Some(VoInvariantOuter) -> true,
-                _ -> false,
-            });
-            let usedOwned = mapGet(letUsedOwned, myLetIdx) ?? true;
-            let canBorrowAgg = rcLetCanBorrowEphemeralAggregate(
-                hasRc, isUnboxedAgg, pureOk, rootsSafe, hasBeneficialRoot, usedOwned
-            );
-            let (vOrig, _, _) = rec(v, false, false);
-            let bindOrig = rcOriginProject(vOrig, bindRc);
-            let (effBindOrig, bindDead) = rcTailRecLetAggPlan(
-                bindOrig, hasRc, isUnboxedAgg, pureOk, hasDynamicRoots, canBorrowAgg,
-                typeContainsForeignPtr(clsCtx, bindTy)
-            );
-            let (bOrig, bTail, bDead) = trWithOriginEnv(originEnv, [(vd.vname, effBindOrig)], () ->
-                rec(b, inTail, inBorrowedAgg)
-            );
-            (clamp(bOrig), bTail, bDead || (bTail && bindDead))
-        },
-        TmIf(c, th, el) -> {
-            let (cOrig, _, _) = rec(c, false, false);
-            let cDead = isDeadExpr(cOrig, schemeBody(c.tscm));
-            let (thOrig, thTail, thDead) = rec(th, inTail, inBorrowedAgg);
-            let (elOrig, elTail, elDead) = rec(el, inTail, inBorrowedAgg);
-            let anyTail = thTail || elTail;
-            (clamp(rcOriginJoin(thOrig, elOrig)), anyTail, thDead || elDead || (anyTail && cDead))
+            let (isDropRet, hasDrop) = trIsDropOnlyReturn(vd.vname, b);
+            if (isDropRet) {
+                let (vTail, vPost) = rec(v);
+                rcPostPerceusDropWrap(vTail, vPost, hasDrop)
+            } else if ((match ensResName { Some(enm) -> vd.vname == enm, None -> false })) {
+                let (vTail, vPost) = rec(v);
+                rcPostPerceusDropWrap(vTail, vPost, trTermContainsRcDrop(b))
+            } else rec(b)
         },
         TmBlock(es) -> {
-            let (bOrig, bTail, bDead) = trBackedgeLocalFpBlock(
-                clsCtx, letUsedOwned, nextLetIdx, fnName, paramCount, es, inTail, inBorrowedAgg,
-                originEnv, joinOrigins
-            );
-            (clamp(bOrig), bTail, bDead)
+            let cur = cell listRev(es);
+            let trailingHasDrop = cell false;
+            let res = cell (false, false);
+            let done = cell false;
+            for () {
+                if (!@done) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(st, rest) -> {
+                            let (okDrop, hasDrop) = trClassifyDropStmt(st);
+                            if (okDrop) {
+                                if (hasDrop) trailingHasDrop <- true;
+                                cur <- rest
+                            } else {
+                                let (stTail, stPost) = rec(st);
+                                res <- rcPostPerceusDropWrap(stTail, stPost, @trailingHasDrop);
+                                done <- true
+                            }
+                        },
+                    };
+                    if (!@done) continue()
+                }
+            };
+            @res
+        },
+        TmIf(_, th, el) -> {
+            let (tTail, tPost) = rec(th);
+            let (eTail, ePost) = rec(el);
+            rcPostPerceusBranchMerge(tTail, tPost, eTail, ePost)
+        },
+        TmMatch(_, arms) -> {
+            let accTail = cell false;
+            let accPost = cell false;
+            forEach(arms, (a: CoreArm) -> {
+                let (aTail, aPost) = rec(a.caBody);
+                let (mTail, mPost) = rcPostPerceusBranchMerge(@accTail, @accPost, aTail, aPost);
+                accTail <- mTail;
+                accPost <- mPost
+            });
+            (@accTail, @accPost)
         },
         TmJoin(js, eb) -> {
-            let nJ = listLen(js.jsParams);
-            let sawJ = cell false;
-            let jArr: MutArray ValueOrigin = arrayNew(if (nJ > 0) nJ else 1, VoImmortal);
-            let prevJ = mapGet(joinOrigins, js.jsName);
-            mapInsert(joinOrigins, js.jsName, (sawJ, jArr));
-            let (ebOrig, ebTail, ebDead) = rec(eb, inTail, inBorrowedAgg);
-            match prevJ {
-                Some(pj) -> mapInsert(joinOrigins, js.jsName, pj),
-                None -> { let _ = mapRemove(joinOrigins, js.jsName); () },
-            };
-            let entriesRev: Cell (List (String, ValueOrigin)) = cell Nil;
-            let paramDead = cell false;
-            let idx = cell 0;
-            forEach(js.jsParams, (p: VarDecl) -> {
-                let k = @idx;
-                let pTy = schemeBody(p.vscm);
-                let pRc = rcTypeMode(clsCtx, pTy);
-                let pOrig =
-                    if (pRc == RcNone) VoImmortal
-                    else if (js.jsIsRec || !@sawJ) VoOwnedLocal
-                    else rcOriginProject(arrayGet(jArr, k), pRc);
-                if (isDeadExpr(pOrig, pTy)) paramDead <- true;
-                entriesRev <- Cons((p.vname, pOrig), @entriesRev);
-                idx <- k + 1
-            });
-            let (bodyOrig, bodyTail, bodyDead) = trWithOriginEnv(originEnv, listRev(@entriesRev), () ->
-                rec(js.jsBody, inTail, inBorrowedAgg)
-            );
-            (clamp(rcOriginJoin(ebOrig, bodyOrig)), ebTail || bodyTail, ebDead || bodyDead || (bodyTail && @paramDead))
+            let (ebTail, ebPost) = rec(eb);
+            let (bTail, bPost) = rec(js.jsBody);
+            rcPostPerceusBranchMerge(ebTail, ebPost, bTail, bPost)
         },
-        TmJump(lbl, args) -> {
-            match mapGet(joinOrigins, lbl) {
-                Some((sawJ, jArr)) -> {
-                    sawJ <- true;
-                    let idx = cell 0;
-                    forEach(args, a -> {
-                        let k = @idx;
-                        let (ao, _, _) = rec(a, false, false);
-                        if (k < arrayLen(jArr)) {
-                            arraySet(jArr, k, rcOriginJoin(arrayGet(jArr, k), ao))
-                        };
-                        idx <- k + 1
-                    })
-                },
-                None -> forEach(args, a -> { let _ = rec(a, false, false); () }),
-            };
-            (VoImmortal, false, false)
+        TmMakeCls(_, _, cont) -> rec(cont),
+        TmRcReset(_, _, _, _, _, b) -> rec(b),
+        TmBin(op, _, r) -> match op {
+            OpAnd -> rec(r),
+            OpOr -> rec(r),
+            _ -> (false, false),
         },
-        TmMatch(s, arms) -> {
-            let adtReg = clsCtx.rccProg.coreAdtReg;
-            let (sIsTuple, sOrig, sDead, tupFacts) = match s.tnode {
-                TmTuple(es) -> {
-                    let fRev: Cell (List (ValueOrigin, Type)) = cell Nil;
-                    let elemDead = cell false;
-                    forEach(es, e -> {
-                        let (eo, _, _) = rec(e, false, true);
-                        let eTy = schemeBody(e.tscm);
-                        if (isDeadExpr(eo, eTy)) elemDead <- true;
-                        fRev <- Cons((eo, eTy), @fRev)
-                    });
-                    (true, VoInvariantOuter, @elemDead, listRev(@fRev))
-                },
-                _ -> {
-                    let (so, _, _) = rec(s, false, true);
-                    (false, so, isDeadExpr(so, schemeBody(s.tscm)), Nil)
-                },
-            };
-            let scrutTy = schemeBody(s.tscm);
-            let resOrig = cell VoImmortal;
-            let anyArmTail = cell false;
-            let anyArmDead = cell false;
-            forEach(arms, (a: CoreArm) -> {
-                let entriesRev: Cell (List (String, ValueOrigin)) = cell Nil;
-                match (sIsTuple, a.caPat) {
-                    (true, PatTuple(ps)) -> {
-                        let pCur = cell ps;
-                        let fCur = cell tupFacts;
-                        for () {
-                            if (match @pCur { Nil -> false, _ -> true }) {
-                                match @pCur {
-                                    Cons(p, rp) -> {
-                                        let (eo, eTy) = match @fCur {
-                                            Cons(ef, rf) -> { fCur <- rf; ef },
-                                            Nil -> (VoOwnedLocal, TyVoid),
-                                        };
-                                        let bRev: Cell (List (String, Type)) = cell Nil;
-                                        collectPatBinderTypes(adtReg, p, eTy, bRev);
-                                        forEach(listRev(@bRev), ((nm, pty)) -> {
-                                            let projO = rcOriginProject(eo, rcTypeMode(clsCtx, pty));
-                                            entriesRev <- Cons((nm, projO), @entriesRev)
-                                        });
-                                        pCur <- rp
-                                    },
-                                    Nil -> (),
-                                };
-                                continue()
-                            }
-                        }
-                    },
-                    _ -> {
-                        let bRev: Cell (List (String, Type)) = cell Nil;
-                        collectPatBinderTypes(adtReg, a.caPat, scrutTy, bRev);
-                        forEach(listRev(@bRev), ((nm, pty)) -> {
-                            let projO = rcOriginProject(sOrig, rcTypeMode(clsCtx, pty));
-                            entriesRev <- Cons((nm, projO), @entriesRev)
-                        })
-                    },
-                };
-                let (armOrig, armTail, armDead) = trWithOriginEnv(originEnv, listRev(@entriesRev), () -> {
-                    let gDead = cell false;
-                    forEach(a.caGuard, g -> {
-                        let (gOrig, _, _) = rec(g, false, false);
-                        if (isDeadExpr(gOrig, schemeBody(g.tscm))) gDead <- true
-                    });
-                    let (bOrig, bTail, bDead) = rec(a.caBody, inTail, inBorrowedAgg);
-                    (bOrig, bTail, bDead || (bTail && @gDead))
-                });
-                resOrig <- rcOriginJoin(@resOrig, armOrig);
-                if (armTail) {
-                    anyArmTail <- true;
-                    if (armDead) anyArmDead <- true
-                }
-            });
-            let tailHit = @anyArmTail;
-            (clamp(@resOrig), tailHit, @anyArmDead || (tailHit && sDead))
-        },
-        TmRcReset(tok, s, _, _, _, b) -> {
-            let (sOrig, _, _) = rec(s, false, false);
-            let sDead = isDeadExpr(sOrig, schemeBody(s.tscm));
-            let (bOrig, bTail, bDead) = trWithOriginEnv(originEnv, [(tok, VoOwnedLocal)], () ->
-                rec(b, inTail, inBorrowedAgg)
-            );
-            (clamp(bOrig), bTail, bDead || (bTail && sDead))
-        },
+        TmLit(_) -> (false, false),
+        TmVar(_) -> (false, false),
+        TmGlobalVar(_) -> (false, false),
+        TmTuple(_) -> (false, false),
+        TmApplyCls(_, _) -> (false, false),
+        TmUn(_, _) -> (false, false),
+        TmWhile(_, _) -> (false, false),
+        TmJump(_, _) -> (false, false),
+        TmMakeData(_, _, _, _, _) -> (false, false),
+        TmGetTag(_) -> (false, false),
+        TmRcDup(_, _) -> (false, false),
+        TmRcDrop(_, _) -> (false, false),
+        TmRcReuse(_, _, _, _, _, _, _) -> (false, false),
     }
 }
 
-def trHasBackedgeLocalFpOwner(
-    clsCtx: RcClassifyCtx,
-    lookupFnModes: (String, Int) -> List BorrowMode,
+def trPostPerceusHasDropAfterSelfTail(
     fnName: String,
-    params: List VarDecl,
-    coreValBody: TaggedTerm
+    paramCount: Int,
+    ensResName: Option String,
+    postRcBody: TaggedTerm
 ): Bool = {
-    let originEnv: Map String ValueOrigin = mapNew();
-    forEach(params, (p: VarDecl) -> {
-        let pRc = rcTypeMode(clsCtx, schemeBody(p.vscm));
-        mapInsert(originEnv, p.vname, if (pRc == RcNone) VoImmortal else VoInvariantOuter)
-    });
-    let letUsedOwned = collectLetBindersUsedOwnedCtx(clsCtx, fnName, lookupFnModes, coreValBody);
-    let (_, _, hasBackedgeFpOwner) = trBackedgeLocalFpRec(
-        clsCtx, letUsedOwned, cell 0, fnName, listLen(params), coreValBody, true, false,
-        originEnv, mapNew()
-    );
-    hasBackedgeFpOwner
+    let (_, hasPostDrop) = trPostPerceusScan(fnName, paramCount, ensResName, postRcBody);
+    hasPostDrop
 }
 
-def trHasOwnedVaryingFpParam(
-    clsCtx: RcClassifyCtx,
-    params: List VarDecl,
-    modes: List BorrowMode,
-    varyingParams: List String
-): Bool = {
-    let pCur = cell params;
-    let mCur = cell modes;
-    let found = cell false;
-    for () {
-        if (!@found && (match @pCur { Nil -> false, _ -> true })) {
-            match @pCur {
-                Cons(p, pr) -> {
-                    let isOwn = match @mCur {
-                        Cons(bm, mr) -> { mCur <- mr; bm == BmOwned },
-                        Nil -> false,
-                    };
-                    let isVar = listContainsStr(varyingParams, p.vname);
-                    let hasFp = typeContainsForeignPtr(clsCtx, schemeBody(p.vscm));
-                    if (rcTailRecParamNeedsDeferredDrop(isVar, isOwn, hasFp)) {
-                        found <- true
-                    };
-                    pCur <- pr
-                },
-                Nil -> (),
-            };
-            continue()
-        }
-    };
-    @found
-}
-
-// Post-borrow `-O2` `ForeignPtr` deferred-drop `joinrec` lowering (`core.rc` SSOT):
-// Runs immediately after `inferRcBorrowsWithExports` and before Perceus insertion,
-// consuming the exact inferred `RcBorrowTable` (`BmOwned` vs `BmBorrowed`, including
-// branch-demand merging and `isReuseEligibleMatchForParam` reuse promotion) as the
-// single source of truth. All independent facts (`isVar`, `isOwn`, `hasFp`,
-// `hasOwnedVaryingFp`, `hasBackedgeLocalFp`, `hasDeadFp`, `fpSafe`) are passed
-// directly without host pre-filtering so every kernel condition remains live.
+// Post-Perceus `-O2` deferred-drop `joinrec` lowering (`core.rc` SSOT):
+// Runs on direct self-tail-recursive non-TRMC functions using the REAL `perceusTransformFn`
+// output directly (zero duplicate borrow/origin/ephemeral-aggregate prediction). If Perceus
+// actually emitted a post-call `TmRcDrop` / token release after a self-tail-call AND
+// `trForeignPtrBackedgeSafe` holds, lowers the original `FunDef` to `joinrec`. When no
+// function is lowered, returns the already-computed Perceus results (`precomputed`) so the
+// main Perceus pass reuses them with zero duplicate work.
 pub def lowerDeferredDropTailRecInCoreRc(
     prog: CoreProgram,
     clsCtx: RcClassifyCtx,
-    borrows: RcBorrowTable
-): (CoreProgram, Bool) = {
+    borrows: RcBorrowTable,
+    transformFn: (FunDef, Map String Bool) -> FunDef
+): (CoreProgram, Bool, Map String (FunDef, List String)) = {
     let ptrMemo: Map String Bool = mapNew();
     let nextIdCell = cell 100000;
     let nextId = () -> {
@@ -1299,29 +1090,33 @@ pub def lowerDeferredDropTailRecInCoreRc(
         id
     };
     let lookupFn = (fnm: String) -> mapGet(prog.coreFns, fnm);
-    let lookupFnModes = (callee: String, arity: Int) ->
-        lookupCalleeParamModes(clsCtx, borrows, callee, arity);
     let loweredRev: Cell (List (String, FunDef)) = cell Nil;
+    let precomputed: Map String (FunDef, List String) = mapNew();
     forEach(prog.coreFnNames, nm ->
         forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->
             match fd.fnFvs {
                 Cons(_, _) -> (),
                 Nil -> {
-                    let (_, _, coreValBody, _) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let (_, _, coreValBody, ensResOpt) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let ensResName = match ensResOpt {
+                        Some((rvd, _)) -> Some(rvd.vname),
+                        None -> None,
+                    };
                     let paramCount = listLen(fd.fnParams);
                     if (hasSelfTailCall(nm, paramCount, coreValBody)
                         && !isUncontractedTrmcCandidate(prog.coreAdtReg, lookupFn, prog.coreExterns, fd)) {
-                        let varyingParams = collectVaryingSelfTailParams(nm, fd.fnParams, coreValBody);
-                        let pModes = mapGet(borrows.rbtFnParamModes, nm) ?? Nil;
-                        let hasOwnedVaryingFp = trHasOwnedVaryingFpParam(clsCtx, fd.fnParams, pModes, varyingParams);
-                        let hasBackedgeLocalFp = trHasBackedgeLocalFpOwner(clsCtx, lookupFnModes, nm, fd.fnParams, coreValBody);
-                        let hasDeadFp = rcTailRecHasDeadOwner(hasOwnedVaryingFp, hasBackedgeLocalFp);
+                        let fnSkip: Map String Bool = mapNew();
+                        let rcFd = transformFn(fd, fnSkip);
+                        let hasPostCallDrop = trPostPerceusHasDropAfterSelfTail(nm, paramCount, ensResName, rcFd.fnBody);
                         let fpSafe = trForeignPtrBackedgeSafe(clsCtx, ptrMemo, nm, fd.fnParams, coreValBody);
-                        if (rcTailRecO2ShouldLower(false, false, false, false, hasDeadFp, fpSafe)) {
+                        if (rcTailRecO2ShouldLower(false, false, false, false, hasPostCallDrop, fpSafe)) {
                             let pinnedMask = mapGet(borrows.rbtFnPinnedBorrowed, nm) ?? Nil;
                             forEach(tryLowerTailRecFnWithCounter(nextId, pinnedMask, fd, false, true), trFd ->
                                 loweredRev <- Cons((nm, trFd), @loweredRev)
                             )
+                        } else {
+                            let skips = if (mapLen(fnSkip) == 0) Nil else vecToList(mapKeys(fnSkip));
+                            mapInsert(precomputed, nm, (rcFd, skips))
                         }
                     }
                 },
@@ -1329,10 +1124,10 @@ pub def lowerDeferredDropTailRecInCoreRc(
         )
     );
     match @loweredRev {
-        Nil -> (prog, false),
+        Nil -> (prog, false, precomputed),
         items -> {
             forEach(items, ((nm, trFd)) -> mapInsert(prog.coreFns, nm, trFd));
-            (prog, true)
+            (prog, true, mapNew())
         },
     }
 }

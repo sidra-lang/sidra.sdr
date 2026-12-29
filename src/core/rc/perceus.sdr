@@ -72,8 +72,7 @@ use core.rc.borrow.{
     RcBorrowTable, lookupCalleeParamModes, collectJoinJumpOrigins,
     collectPatBinderTypes, isPureScalarNoRcTermCtx, matchPureFieldProjRoot,
     matchBorrowedArrayGetExpr, classifyDirectBorrowArg,
-    scanNonRecJoinParamUsedOwnedCtx, checkNonRecJoinEntryJumpsCtx,
-    collectEphemeralBorrowAggRootsShared
+    scanNonRecJoinParamUsedOwnedCtx, checkNonRecJoinEntryJumpsCtx
 }
 use core.rc.reuse.{ArmReusePlan, planArmReuse, isReuseEligibleMatchForParam}
 
@@ -122,6 +121,138 @@ def withBorrowAggOff(pc: PerceusCtx, f: () -> a): a = {
     }
 }
 
+def lookupPatRoot(patRoots: List (String, String), nm: String): Option String = match patRoots {
+    Nil -> None,
+    Cons((k, r), rest) -> if (k == nm) Some(r) else lookupPatRoot(rest, nm),
+}
+
+def collectEphemeralBorrowAggFieldOk(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    f: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String)
+): Bool = {
+    let fTy = schemeBody(f.tscm);
+    if (rcTypeMode(pc.pcCls, fTy) == RcNone) true
+    else if (isStaticallyImmortalExpr(pc, env, f)) true
+    else {
+        let addRoot = (vn: String) -> match lookupPatRoot(patRoots, vn) {
+            Some(pr) -> {
+                if (pr != "" && !ast.listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                true
+            },
+            None ->
+                if (!ast.listContainsStr(shadowed, vn) && mapContains(env, vn)) {
+                    let r = match rootBorrowedParent(env, vn) { Some(p) -> p, None -> vn };
+                    if (!ast.listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                    true
+                } else false,
+        };
+        match f.tnode {
+            TmVar(vn) -> addRoot(vn),
+            _ -> match matchPureFieldProjRoot(f) {
+                Some(vn) -> addRoot(vn),
+                None -> false,
+            },
+        }
+    }
+}
+
+def collectEphemeralBorrowAggRootsRec(
+    pc: PerceusCtx,
+    env: Map String VarRcInfo,
+    tm: TaggedTerm,
+    shadowed: List String,
+    patRoots: List (String, String),
+    outRootsRev: Cell (List String),
+    budget: Cell Int
+): Bool =
+    if (@budget <= 0) false
+    else {
+        budget <- @budget - 1;
+        if (isStaticallyImmortalExpr(pc, env, tm)) true
+        else match tm.tnode {
+            TmApplyDir(vd, _) if (vd.vname == "panic" || vd.vname == "$gs$contract_fail" || vd.vname == "sdr_panic_len" || vd.vname == "std.bytes.immBytesEmpty") -> true,
+            TmVar(vn) -> match lookupPatRoot(patRoots, vn) {
+                Some(pr) -> {
+                    if (pr != "" && !ast.listContainsStr(@outRootsRev, pr)) outRootsRev <- Cons(pr, @outRootsRev);
+                    true
+                },
+                None ->
+                    if (!ast.listContainsStr(shadowed, vn) && mapContains(env, vn)) {
+                        let r = match rootBorrowedParent(env, vn) { Some(p) -> p, None -> vn };
+                        if (!ast.listContainsStr(@outRootsRev, r)) outRootsRev <- Cons(r, @outRootsRev);
+                        true
+                    } else false,
+            },
+            TmIf(_, t, e) ->
+                collectEphemeralBorrowAggRootsRec(pc, env, t, shadowed, patRoots, outRootsRev, budget)
+                && collectEphemeralBorrowAggRootsRec(pc, env, e, shadowed, patRoots, outRootsRev, budget),
+            TmBlock(es) -> match lastTermOpt(es) {
+                Some(last) -> collectEphemeralBorrowAggRootsRec(pc, env, last, shadowed, patRoots, outRootsRev, budget),
+                None -> false,
+            },
+            TmLet(vd, v, b) ->
+                if (rcTypeMode(pc.pcCls, schemeBody(vd.vscm)) == RcNone) {
+                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), patRoots, outRootsRev, budget)
+                } else if (isStaticallyImmortalExpr(pc, env, v)) {
+                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, ""), patRoots), outRootsRev, budget)
+                } else {
+                    match matchPureFieldProjRoot(v) {
+                        Some(srcVn) -> match lookupPatRoot(patRoots, srcVn) {
+                            Some(pr) -> collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, pr), patRoots), outRootsRev, budget),
+                            None ->
+                                if (!ast.listContainsStr(shadowed, srcVn) && mapContains(env, srcVn)) {
+                                    let r = match rootBorrowedParent(env, srcVn) { Some(p) -> p, None -> srcVn };
+                                    collectEphemeralBorrowAggRootsRec(pc, env, b, Cons(vd.vname, shadowed), Cons((vd.vname, r), patRoots), outRootsRev, budget)
+                                } else false,
+                        },
+                        None -> false,
+                    }
+                },
+            TmMatch(scrut, arms) -> {
+                let scrutTy = schemeBody(scrut.tscm);
+                if (rcTypeMode(pc.pcCls, scrutTy) == RcNone) {
+                    all(arms, (a: CoreArm) -> {
+                        let pns = patBoundNames(a.caPat, Nil);
+                        collectEphemeralBorrowAggRootsRec(pc, env, a.caBody, listAppend(pns, shadowed), patRoots, outRootsRev, budget)
+                    })
+                } else match scrut.tnode {
+                    TmVar(svn) -> {
+                        let sRootOpt = match lookupPatRoot(patRoots, svn) {
+                            Some(pr) -> Some(pr),
+                            None -> if (!ast.listContainsStr(shadowed, svn) && mapContains(env, svn)) {
+                                Some(match rootBorrowedParent(env, svn) { Some(p) -> p, None -> svn })
+                            } else None,
+                        };
+                        match sRootOpt {
+                            Some(sr) -> all(arms, (a: CoreArm) -> {
+                                let pns = patBoundNames(a.caPat, Nil);
+                                let nextPr = cell patRoots;
+                                forEach(pns, pn -> nextPr <- Cons((pn, sr), @nextPr));
+                                collectEphemeralBorrowAggRootsRec(pc, env, a.caBody, listAppend(pns, shadowed), @nextPr, outRootsRev, budget)
+                            }),
+                            None -> false,
+                        }
+                    },
+                    _ -> false,
+                }
+            },
+            TmTuple(es) ->
+                all(es, e -> collectEphemeralBorrowAggFieldOk(pc, env, e, shadowed, patRoots, outRootsRev)),
+            TmMakeData(_, _, fs, _, _) -> {
+                let resTy = schemeBody(tm.tscm);
+                isUnboxedWrapperType(pc.pcCls, resTy)
+                && !isActiveRegionFamily(@pc.pcActiveRegions, resTy)
+                && (match lookupRcInlineCellAdtSpec(pc.pcCls, resTy) { None -> true, Some(_) -> false })
+                && all(fs, f -> collectEphemeralBorrowAggFieldOk(pc, env, f, shadowed, patRoots, outRootsRev))
+            },
+            _ -> false,
+        }
+    }
+
 def tryPlanEphemeralBorrowAgg(
     pc: PerceusCtx,
     env: Map String VarRcInfo,
@@ -140,15 +271,7 @@ def tryPlanEphemeralBorrowAgg(
         let isUnboxedAgg = isUnboxedWrapperType(pc.pcCls, vTy);
         let rootsRev: Cell (List String) = cell Nil;
         let pureOk =
-            if (hasRc && isUnboxedAgg)
-                collectEphemeralBorrowAggRootsShared(
-                    pc.pcCls,
-                    ty -> isActiveRegionFamily(@pc.pcActiveRegions, ty),
-                    t -> isStaticallyImmortalExpr(pc, env, t),
-                    vn -> if (mapContains(env, vn)) Some(match rootBorrowedParent(env, vn) { Some(p) -> p, None -> vn }) else None,
-                    rhs,
-                    rootsRev
-                )
+            if (hasRc && isUnboxedAgg) collectEphemeralBorrowAggRootsRec(pc, env, rhs, Nil, Nil, rootsRev, cell 64)
             else false;
         let roots = listRev(@rootsRev);
         let rootsSafe = pureOk && all(roots, r -> r != nm && mapContains(env, r));

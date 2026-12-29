@@ -32023,13 +32023,15 @@ for name in fp_rev_loops:
 opt_targets = [
     name for name in opt_fns
     if any(
-        name.startswith(p) for p in (
-            "__sdr_fn_std.list.revLoop",
-            "__sdr_fn_std.list.listRev",
-            "__sdr_fn_std.list.listMap",
-            "__sdr_fn_std.list.listFilter",
-            "__sdr_fn_std.list.listAppend",
-            "__sdr_fn_std.conc.concatChunkLists",
+        name.startswith(pfx + sym)
+        for pfx in ("__sdr_fn_", "__sdr_fh_")
+        for sym in (
+            "std.list.revLoop",
+            "std.list.listRev",
+            "std.list.listMap",
+            "std.list.listFilter",
+            "std.list.listAppend",
+            "std.conc.concatChunkLists",
         )
     )
 ]
@@ -32641,6 +32643,39 @@ pub def main(): Void = {
     printLn(intToStr(walkNested(["x", "y"], ["y"], n) + walkNested([bytesNew(), bytesNew()], [bytesNew()], n)))
 }
 EOF
+cat > "$T100_DIR/dedup_borrowed_cursor.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def scanCursor(xs: List a, rounds: Int): Int =
+    for (cur = xs, count = 0) {
+        match cur {
+            Nil -> if (rounds <= 0) count else scanCursor(xs, rounds - 1),
+            Cons(_, t) -> continue(t, count + 1),
+        }
+    }
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(scanCursor(["a", "b"], n) + scanCursor([bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/nested_exit_let.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def walkExit(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, ys);
+    let q = (p, n);
+    if (n <= 0) match q {
+        ((Cons(_, _), Cons(_, _)), k) -> k + 5,
+        _ -> n,
+    } else walkExit(xs, ys, n - 1)
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(walkExit(["x", "y"], ["y"], n) + walkExit([bytesNew(), bytesNew()], [bytesNew()], n)))
+}
+EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_scalar_field_chk.ll" "$T100_DIR/dedup_scalar_field.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
@@ -32663,8 +32698,11 @@ EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_let_wrap_chk.ll" "$T100_DIR/dedup_let_wrap.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_width65_chk.ll" "$T100_DIR/dedup_width65.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_borrowed_cursor.ll" "$T100_DIR/dedup_borrowed_cursor.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_borrowed_cursor_chk.ll" "$T100_DIR/dedup_borrowed_cursor.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/seek_box_128k.ll" "$T100_DIR/seek_box_128k.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/nested_agg_let.ll" "$T100_DIR/nested_agg_let.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/nested_exit_let.ll" "$T100_DIR/nested_exit_let.sdr"
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2$EXE_EXT"
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 --contracts=check "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT"
 "$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" --dev "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_dev$EXE_EXT"
@@ -32687,7 +32725,8 @@ assert_eq "p65_seek_box_128k_dbg" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/see
     "$T100_DIR/dedup_nested_tuple.ll" "$T100_DIR/dedup_nested_tuple_chk.ll" \
     "$T100_DIR/dedup_let_wrap.ll" "$T100_DIR/dedup_let_wrap_chk.ll" \
     "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65_chk.ll" \
-    "$T100_DIR/seek_box_128k.ll" "$T100_DIR/nested_agg_let.ll" << 'PYEOF'
+    "$T100_DIR/dedup_borrowed_cursor.ll" "$T100_DIR/dedup_borrowed_cursor_chk.ll" \
+    "$T100_DIR/seek_box_128k.ll" "$T100_DIR/nested_agg_let.ll" "$T100_DIR/nested_exit_let.ll" << 'PYEOF'
 import re, sys
 for path, sym in [
     (sys.argv[1], "inspectList"),
@@ -32715,6 +32754,8 @@ for path, sym in [
     (sys.argv[23], "holdWrap"),
     (sys.argv[24], "holdPair65"),
     (sys.argv[25], "holdPair65"),
+    (sys.argv[26], "scanCursor"),
+    (sys.argv[27], "scanCursor"),
 ]:
     ir = open(path, encoding="utf-8").read()
     defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
@@ -32722,15 +32763,18 @@ for path, sym in [
     if sym in ("dropAt", "pairReturn", "holdPair", "shiftNested", "holdWrap", "holdPair65"):
         assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
         assert "joinrec" not in defs[0], f"unexpected joinrec lowering in borrowed {sym} ({path})"
-sb_ir = open(sys.argv[26], encoding="utf-8").read()
+    if sym == "scanCursor":
+        assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
+sb_ir = open(sys.argv[28], encoding="utf-8").read()
 sb_defs = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', sb_ir, re.M | re.S)
 assert len(sb_defs) >= 1, "expected seekBox definition"
 assert not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb_defs[0]), "seekBox must lower to loop with zero self-call"
-na_ir = open(sys.argv[27], encoding="utf-8").read()
-na_bytes_defs = re.findall(r'^define [^\n]*@[^(\n]*walkNested[^\n]*7374642e62797465732e4279746573[^\n]*\n(.*?^\})', na_ir, re.M | re.S)
-assert len(na_bytes_defs) == 1 and "joinrec" in na_bytes_defs[0], "nested owned let aggregate with Bytes must lower to joinrec"
-assert not re.search(r'\bcall\b[^\n]*@[^(\n]*walkNested', na_bytes_defs[0]), "walkNested<Bytes> must have zero self-call"
-print("OK: P6.5 borrowed-traversal, branch-merge (dropAt/pairReturn), ephemeral-agg (holdPair/shiftNested/holdWrap/holdPair65), nested-agg (walkNested), reuse-promoted (seekBox), scalar-field, pair-projection, and unboxed-option IR invariants verified")
+for path, sym in [(sys.argv[29], "walkNested"), (sys.argv[30], "walkExit")]:
+    na_ir = open(path, encoding="utf-8").read()
+    na_bytes_defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*7374642e62797465732e4279746573[^\n]*\n(.*?^\})', na_ir, re.M | re.S)
+    assert len(na_bytes_defs) == 1 and "joinrec" in na_bytes_defs[0], f"{sym}<Bytes> must lower to joinrec"
+    assert not re.search(r'\bcall\b[^\n]*@[^(\n]*' + re.escape(sym), na_bytes_defs[0]), f"{sym}<Bytes> must have zero self-call"
+print("OK: P6.5 post-Perceus dedup (incl. borrowed_cursor/width65/ephemeral-agg/dropAt) & deferred-drop lowering (seekBox/walkNested/walkExit) IR invariants verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
