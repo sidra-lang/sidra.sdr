@@ -174,7 +174,10 @@ for p in sdri_files:
     p.write_bytes(mut)
 for p in sdrbuild_files:
     raw = p.read_bytes()
-    mut = raw.replace(b"#sdrbuild-v6\t", b"#sdrbuild-v5\t", 1)
+    if b"#sdrbuild-v7\t" in raw:
+        mut = raw.replace(b"#sdrbuild-v7\t", b"#sdrbuild-v5\t", 1)
+    else:
+        mut = raw.replace(b"#sdrbuild-v6\t", b"#sdrbuild-v5\t", 1)
     assert mut != raw
     p.write_bytes(mut)
 for p in sdrcgu_files:

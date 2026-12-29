@@ -1,0 +1,136 @@
+// Inductive protocol proof directly driving the production `cache_store.frontend_kernel` transitions.
+//
+// Proves unboundedly via `sidra verify --protocol --induction` that:
+//   1. The shared cross-worktree tip ring cardinality ALWAYS stays in `[0, 8]` across arbitrary
+//      sequences of full clean runs and incremental single-file edits from concurrent worktrees;
+//   2. Once a full clean base anchor is recorded at slot 0, incremental worktree edits NEVER
+//      overwrite or evict slot 0 (`fpAnchorIntact`), so sibling worktrees always retain base-commit access;
+//   3. A compiler generation / flag mismatch NEVER admits `FcdExactHit` or `FcdIncrementalSdri`;
+//   4. Any dependency interface change or invalidated `ConceptQueryDep` NEVER admits per-module CAS reuse;
+//   5. Exact hits and incremental `.sdri` hits NEVER block in Single-Flight coordination.
+
+use cache_store.frontend_kernel.{
+    FrontendCasDecision, FcdBypass, FcdExactHit, FcdIncrementalSdri, FcdFullWithModCas,
+    frontendCasDecision, selectBetterTipCandidate, planTipRingInsert,
+    modCasCanReuse, modCasCanPublish, frontendSfShouldCoordinate
+}
+
+pub data FrontendCasProtoState {
+    fpRingCount: Int,
+    fpMaxSlots: Int,
+    fpHasAnchor: Bool,
+    fpAnchorIntact: Bool,
+    fpStaleExactAdmitted: Bool,
+    fpStaleModReuseAdmitted: Bool,
+    fpWarmBlockedInSf: Bool,
+    fpDidPublishBadMod: Bool,
+}
+
+def protocolInit(): FrontendCasProtoState = FrontendCasProtoState {
+    fpRingCount: 0,
+    fpMaxSlots: 8,
+    fpHasAnchor: false,
+    fpAnchorIntact: true,
+    fpStaleExactAdmitted: false,
+    fpStaleModReuseAdmitted: false,
+    fpWarmBlockedInSf: false,
+    fpDidPublishBadMod: false,
+}
+
+def protocolInvariant(s: FrontendCasProtoState): Bool =
+    s.fpMaxSlots == 8
+    && s.fpRingCount >= 0 && s.fpRingCount <= s.fpMaxSlots
+    && (s.fpRingCount == 0 ==> !s.fpHasAnchor)
+    && s.fpAnchorIntact
+    && !s.fpStaleExactAdmitted
+    && !s.fpStaleModReuseAdmitted
+    && !s.fpWarmBlockedInSf
+    && !s.fpDidPublishBadMod
+
+/// A full clean check/build publishes a base anchor into the shared tip ring.
+def protocolStep_publishFullAnchor(s: FrontendCasProtoState): FrontendCasProtoState
+    requires s.fpRingCount >= 0 && s.fpRingCount <= 8
+= {
+    let (pos, nextCnt) = planTipRingInsert(s.fpRingCount, s.fpMaxSlots, -1, true, s.fpHasAnchor);
+    FrontendCasProtoState {
+        ..s,
+        fpRingCount: nextCnt,
+        fpHasAnchor: true,
+        fpAnchorIntact: pos == 0,
+    }
+}
+
+/// A sibling worktree commits an incremental single-file edit tip into the shared ring.
+/// Must NEVER overwrite slot 0 when an anchor is pinned, and must keep `fpRingCount <= 8`.
+def protocolStep_publishIncrementalTip(
+    s: FrontendCasProtoState,
+    existingIdx: Int
+): FrontendCasProtoState
+    requires s.fpRingCount >= 1 && s.fpRingCount <= 8
+    requires s.fpHasAnchor
+    requires existingIdx >= -1 && existingIdx < s.fpRingCount
+= {
+    let (pos, nextCnt) = planTipRingInsert(s.fpRingCount, s.fpMaxSlots, existingIdx, false, s.fpHasAnchor);
+    let anchorSafe = if (existingIdx == 0) pos == 0 else pos >= 1;
+    FrontendCasProtoState {
+        ..s,
+        fpRingCount: nextCnt,
+        fpAnchorIntact: s.fpAnchorIntact && anchorSafe,
+    }
+}
+
+/// Cross-generation or cross-flag mismatch probe: production `frontendCasDecision` must NEVER
+/// admit `FcdExactHit` or `FcdIncrementalSdri`.
+def protocolStep_crossGenOrFlagMismatch(
+    s: FrontendCasProtoState,
+    exactTreeHit: Bool,
+    dirtyMods: Int,
+    cleanRoot: Int
+): FrontendCasProtoState
+    requires dirtyMods >= 0 && dirtyMods <= 8
+    requires cleanRoot >= 1 && cleanRoot <= 200
+= {
+    let dec = frontendCasDecision(true, false, false, false, exactTreeHit, s.fpHasAnchor, dirtyMods, cleanRoot, 8, 1);
+    let bad = (dec == FcdExactHit) || (dec == FcdIncrementalSdri);
+    FrontendCasProtoState {
+        ..s,
+        fpStaleExactAdmitted: s.fpStaleExactAdmitted || bad,
+    }
+}
+
+/// Dependency-interface or `ConceptQueryDep` change probe: production `modCasCanReuse` must
+/// reject reuse, and errored/diverged/global-field runs must never publish via `modCasCanPublish`.
+def protocolStep_depOrQueryInvalidation(
+    s: FrontendCasProtoState,
+    depIfaceMatch: Bool,
+    qdepsMatch: Bool,
+    hadErr: Bool,
+    sigDiverged: Bool
+): FrontendCasProtoState
+    requires !depIfaceMatch || !qdepsMatch
+    requires hadErr || sigDiverged
+= {
+    let reused = modCasCanReuse(true, false, false, false, false, true, depIfaceMatch, qdepsMatch, true);
+    let published = modCasCanPublish(true, false, true, sigDiverged, hadErr, false, false, false, false, true);
+    FrontendCasProtoState {
+        ..s,
+        fpStaleModReuseAdmitted: s.fpStaleModReuseAdmitted || reused,
+        fpDidPublishBadMod: s.fpDidPublishBadMod || published,
+    }
+}
+
+/// Warm hit / incremental `.sdri` hit probe: production `frontendSfShouldCoordinate` must NEVER
+/// enter Single-Flight locking, and `selectBetterTipCandidate` prefers base `dirty=1` over sibling `dirty=2`.
+def protocolStep_warmParallelAndMinDirty(
+    s: FrontendCasProtoState,
+    isExact: Bool
+): FrontendCasProtoState
+    requires s.fpHasAnchor
+= {
+    let sfWarm = frontendSfShouldCoordinate(true, false, false, isExact, !isExact, true, true);
+    let baseBeatsSibling = selectBetterTipCandidate(true, 2, false, true, true, 1, 10, false, 8, 1);
+    FrontendCasProtoState {
+        ..s,
+        fpWarmBlockedInSf: s.fpWarmBlockedInSf || sfWarm || !baseBeatsSibling,
+    }
+}
