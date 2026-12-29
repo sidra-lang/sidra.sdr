@@ -352,9 +352,14 @@ if [ "$("$TMP_DIR/alias_foldable")" != "alias_fold_ok" ]; then
     exit 1
 fi
 
-# 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib (R1 P1-3)
+# 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib
+# (covers ItForm `listLen`, ItAlias `std.simd.I64` & `std.buf.StringBuf`, and ItEffect `std.eff.State`).
 cat > "$TMP_DIR/lsp_hover.sdr" << 'EOF'
 use std.list.listLen
+use std.simd.I64
+use std.eff.State
+use std.buf.StringBuf
+def foo(x: I64, b: StringBuf): I64 / State Int = x
 def main(): Void = printLn(if (([7] |> listLen) == 1) "ok" else "bad")
 EOF
 "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR/lsp_hover.sdr" << 'PYEOF'
@@ -367,18 +372,27 @@ def frame(obj):
     body = json.dumps(obj).encode("utf-8")
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
-msgs = b"".join([
+checks = [
+    (2, 5, 43, ["ensures r -> r >= 0", "non-negative"], "std.list.listLen"),
+    (3, 1, 14, ["Signed 64-bit integer lane alias"], "std.simd.I64"),
+    (4, 2, 13, ["Mutable state effect holding a single value"], "std.eff.State"),
+    (5, 3, 15, ["StringBuf", "std.bytes.Bytes"], "std.buf.StringBuf"),
+]
+req_list = [
     frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"processId": None, "rootUri": None, "capabilities": {}}}),
     frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
     frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "sidra", "version": 1, "text": text}}}),
-    frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 1, "character": 43}}}),
-    frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+]
+for req_id, ln, ch, _, _ in checks:
+    req_list.append(frame({"jsonrpc": "2.0", "id": req_id, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": ln, "character": ch}}}))
+req_list.extend([
+    frame({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None}),
     frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
 ])
-proc = subprocess.run([sidra_bin, "lsp", "--stdio"], input=msgs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+proc = subprocess.run([sidra_bin, "lsp", "--stdio"], input=b"".join(req_list), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
 assert proc.returncode == 0, f"lsp exit {proc.returncode}: {proc.stderr.decode('utf-8', 'replace')}"
 raw = proc.stdout
-hover_val = None
+by_id = {}
 pos = 0
 while pos < len(raw):
     hdr_end = raw.find(b"\r\n\r\n", pos)
@@ -392,13 +406,15 @@ while pos < len(raw):
     body = raw[hdr_end + 4 : hdr_end + 4 + clen]
     pos = hdr_end + 4 + clen
     obj = json.loads(body.decode("utf-8"))
-    if obj.get("id") == 2:
-        hover_val = obj.get("result")
-assert hover_val and isinstance(hover_val, dict), f"missing hover result: {hover_val}"
-contents = hover_val.get("contents", {})
-val = contents.get("value", "") if isinstance(contents, dict) else str(contents)
-assert "ensures r -> r >= 0" in val, f"missing contract in builtin LSP hover:\n{val}"
-assert "non-negative" in val, f"missing doc comment in builtin LSP hover:\n{val}"
+    if "id" in obj:
+        by_id[obj["id"]] = obj.get("result")
+for req_id, _, _, needles, label in checks:
+    hover_val = by_id.get(req_id)
+    assert hover_val and isinstance(hover_val, dict), f"missing hover result for {label}: {hover_val}"
+    contents = hover_val.get("contents", {})
+    val = contents.get("value", "") if isinstance(contents, dict) else str(contents)
+    for nd in needles:
+        assert nd in val, f"missing '{nd}' in builtin LSP hover for {label}:\n{val}"
 PYEOF
 
 # 14. Serial vs parallel Pass 6 parity for self-recursive `local Ptr` functions + negative region check
@@ -587,4 +603,70 @@ if [ "$EFF_OUT" != "ok" ]; then
     exit 1
 fi
 
-echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, sys bake JOBS=1/4 effect parity, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
+# 17. Prebaked builtin `ItExtern` preserves `sfIsBuiltinStdlib` (`extIsStdlib == true`) on WasmGC
+# without relaxing user-code `extern` validation (`extIsStdlib == false`).
+cat > "$TMP_DIR/wgc_builtin_exit.sdr" << 'EOF'
+use sys.proc.exit
+def main(): Void = {
+    let c = cell false;
+    if (@c) exit(0) else ()
+}
+EOF
+WGC_EXIT_TRACE="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_builtin_exit.sdr" -o "$TMP_DIR/wgc_builtin_exit.wasm" 2>&1)"
+case "$WGC_EXIT_TRACE" in
+    *"[loader-prebaked] mod=sys.proc"*) ;;
+    *) echo "FAIL [wgc_builtin_exit_trace]: expected prebaked sys.proc, got: $WGC_EXIT_TRACE" >&2; exit 1 ;;
+esac
+if ! grep -q "exit(c)" "$TMP_DIR/wgc_builtin_exit.mjs" || grep -q "env:" "$TMP_DIR/wgc_builtin_exit.mjs"; then
+    echo "FAIL [wgc_builtin_exit_glue]: expected builtin sidra.exit import without env host import, got:" >&2
+    cat "$TMP_DIR/wgc_builtin_exit.mjs" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    node "$TMP_DIR/wgc_builtin_exit.mjs"
+fi
+
+cat > "$TMP_DIR/wgc_builtin_rc_trim.sdr" << 'EOF'
+use sys.rc.trim
+def main(): Void = trim()
+EOF
+WGC_RC_OUT="$(SIDRA_TRACE_PREBAKED_MODS=1 "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_builtin_rc_trim.sdr" -o "$TMP_DIR/wgc_builtin_rc_trim.wasm" 2>&1 || true)"
+case "$WGC_RC_OUT" in
+    *"[loader-prebaked] mod=sys.rc"*"WasmGC target does not support extern 'rc_trim' (declared as 'sys.rc.c_rc_trim')"*) ;;
+    *) echo "FAIL [wgc_builtin_rc_trim]: expected prebaked sys.rc + stdlib extern classification, got: $WGC_RC_OUT" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_bad_extern_rc.sdr" << 'EOF'
+extern "rc_mark_immortal" def myMark(x: Option Int): Void
+def main(): Void = myMark(None)
+EOF
+WGC_UBAD1="$( "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_bad_extern_rc.sdr" -o "$TMP_DIR/wgc_user_bad_extern_rc.wasm" 2>&1 || true )"
+case "$WGC_UBAD1" in
+    *"unsupported parameter type in WasmGC host extern"*) ;;
+    *) echo "FAIL [wgc_user_bad_extern_rc]: expected user extern with Option Int to be rejected, got: $WGC_UBAD1" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_bad_extern_custom.sdr" << 'EOF'
+extern "my_bad_host" def myBad(x: Option Int): Void
+def main(): Void = myBad(None)
+EOF
+WGC_UBAD2="$( "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_bad_extern_custom.sdr" -o "$TMP_DIR/wgc_user_bad_extern_custom.wasm" 2>&1 || true )"
+case "$WGC_UBAD2" in
+    *"unsupported parameter type in WasmGC host extern"*) ;;
+    *) echo "FAIL [wgc_user_bad_extern_custom]: expected custom user extern with Option Int to be rejected, got: $WGC_UBAD2" >&2; exit 1 ;;
+esac
+
+cat > "$TMP_DIR/wgc_user_exit.sdr" << 'EOF'
+extern "exit" def userExit(code: Int32): Void
+def main(): Void = {
+    let c = cell false;
+    if (@c) userExit(0) else ()
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --target wasm-gc "$TMP_DIR/wgc_user_exit.sdr" -o "$TMP_DIR/wgc_user_exit.wasm" >/dev/null
+if ! grep -q 'env:' "$TMP_DIR/wgc_user_exit.mjs" || grep -q 'exit(c)' "$TMP_DIR/wgc_user_exit.mjs"; then
+    echo "FAIL [wgc_user_exit]: expected user extern \"exit\" to remain an env host import, not sidra.exit" >&2
+    exit 1
+fi
+
+echo "PASS [stdlib_sdri_lazy_pipe]: pipe isolation/manifest, 3x pipe fusion, Foldable/Len aliases, f-string interp, LSP builtin docs+contracts, local Ptr rec parity, recheck slot isolation, sys bake JOBS=1/4 effect parity, prebaked ItExtern extIsStdlib, JS/WasmGC, prebaked std.generic, JOBS=1/4 determinism, ro-purity .sdri cache, and user shadowing verified"
