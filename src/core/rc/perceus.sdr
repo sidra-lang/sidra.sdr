@@ -56,7 +56,7 @@ use core.rc.kernel.{
     rcParamSlotOrigin, rcNonRecJoinParamPlan, rcJoinRecParamModeStep, rcJoinRecOuterVarStaysPinned,
     BorrowCellWinStep, BcwsStopOk, BcwsFailWrite, BcwsAdvanceTrack, BcwsAdvanceSkip, rcBorrowCellWindowStep,
     CellWriteOpKind, CwoNone, CwoDirectCellSet, CwoDirectCall, CwoIndirectOrExtern, CwoJoinJump,
-    rcCellBorrowInvalidatedByOp, rcCellBorrowArgSafe
+    rcCellBorrowInvalidatedByOp, rcCellBorrowArgSafe, rcLiveRefCountStep
 }
 use core.escape.inline_cell.{InlineCellAdtSpec}
 use core.rc.classify.{
@@ -566,6 +566,54 @@ def cloneBoolMap(src: Map String Bool): Map String Bool =
 def setUnionInto(dst: Map String Bool, src: Map String Bool): Void =
     if (mapLen(src) > 0) mapForEach(src, (k, _) -> mapInsert(dst, k, true))
 
+def boolSetPushKey(dst: Map String Bool, k: String, addedRev: Cell (List String)): Void =
+    if (!mapContains(dst, k)) {
+        mapInsert(dst, k, true);
+        addedRev <- Cons(k, @addedRev)
+    }
+
+def boolSetPushMap(dst: Map String Bool, src: Map String Bool, addedRev: Cell (List String)): Void =
+    if (mapLen(src) > 0) mapForEach(src, (k, _) -> boolSetPushKey(dst, k, addedRev))
+
+def boolSetPopAdded(dst: Map String Bool, added: List String): Void =
+    forEach(added, k -> { let _ = mapRemove(dst, k); () })
+
+def liveCountBump(counts: Map String Int, live: Map String Bool, k: String): Void = {
+    let prev = mapGet(counts, k) ?? 0;
+    if (prev < 1073741823) {
+        let (nextCnt, keepLive) = rcLiveRefCountStep(prev, 1);
+        mapInsert(counts, k, nextCnt);
+        if (keepLive) mapInsert(live, k, true)
+    }
+}
+
+def liveCountDec(counts: Map String Int, live: Map String Bool, k: String): Void = {
+    let prev = mapGet(counts, k) ?? 0;
+    if (prev > 0 && prev <= 1073741823) {
+        let (nextCnt, keepLive) = rcLiveRefCountStep(prev, -1);
+        if (keepLive) {
+            mapInsert(counts, k, nextCnt)
+        } else {
+            let _ = mapRemove(counts, k);
+            let _ = mapRemove(live, k);
+            ()
+        }
+    }
+}
+
+def envHasIndirectDeps(env: Map String VarRcInfo): Bool = {
+    let hit = cell false;
+    mapForEach(env, (_, vri: VarRcInfo) ->
+        if (!@hit) {
+            if ((match vri.vriBorrowedParent { Some(_) -> true, None -> false })
+                || (match vri.vriStackClsFvs { Cons(_, _) -> true, Nil -> false })) {
+                hit <- true
+            }
+        }
+    );
+    @hit
+}
+
 def listContainsStrP(xs: List String, target: String): Bool = match xs {
     Nil -> false,
     Cons(h, t) -> h == target || listContainsStrP(t, target),
@@ -717,17 +765,19 @@ def collectFvsWithJoinsRec(
             collectFvsWithJoinsRec(b, filterEnv, extraNames, extraSetOpt, joins, hasJoins, out, shadowedCell)
         },
         TmJoin(js, entry) -> {
-            let (innerJoins, innerHasJoins) =
-                if (!hasJoins || !mapContains(joins, js.jsName)) (joins, hasJoins)
-                else {
-                    let m = mapClone(joins);
-                    let _ = mapRemove(m, js.jsName);
-                    (m, mapLen(m) > 0)
-                };
-            collectFvsWithJoinsRec(entry, filterEnv, extraNames, extraSetOpt, innerJoins, innerHasJoins, out, shadowedCell);
+            let prevJoinOpt = if (hasJoins) mapGet(joins, js.jsName) else None;
+            let innerHasJoins = match prevJoinOpt {
+                Some(_) -> {
+                    let _ = mapRemove(joins, js.jsName);
+                    mapLen(joins) > 0
+                },
+                None -> hasJoins,
+            };
+            collectFvsWithJoinsRec(entry, filterEnv, extraNames, extraSetOpt, joins, innerHasJoins, out, shadowedCell);
             forEach(js.jsParams, (vd: VarDecl) -> fvPushShadow(vd.vname, filterEnv, extraNames, extraSetOpt, shadowedCell));
-            collectFvsWithJoinsRec(js.jsBody, filterEnv, extraNames, extraSetOpt, innerJoins, innerHasJoins, out, shadowedCell);
-            forEach(js.jsParams, (vd: VarDecl) -> fvPopShadow(vd.vname, filterEnv, extraNames, extraSetOpt, shadowedCell))
+            collectFvsWithJoinsRec(js.jsBody, filterEnv, extraNames, extraSetOpt, joins, innerHasJoins, out, shadowedCell);
+            forEach(js.jsParams, (vd: VarDecl) -> fvPopShadow(vd.vname, filterEnv, extraNames, extraSetOpt, shadowedCell));
+            forEach(prevJoinOpt, pj -> mapInsert(joins, js.jsName, pj))
         },
         TmJump(lbl, args) -> {
             forEach(args, a -> collectFvsWithJoinsRec(a, filterEnv, extraNames, extraSetOpt, joins, hasJoins, out, shadowedCell));
@@ -767,15 +817,11 @@ def collectJumpLiveInVars(tm: TaggedTerm, joins: Map String JoinRcInfo, out: Map
             forEach(mapGet(joins, lbl), (jri: JoinRcInfo) -> setUnionInto(out, jri.jriLiveInOwned))
         },
         TmJoin(js, entry) -> {
-            let innerJoins =
-                if (!mapContains(joins, js.jsName)) joins
-                else {
-                    let m = mapClone(joins);
-                    let _ = mapRemove(m, js.jsName);
-                    m
-                };
-            collectJumpLiveInVars(entry, innerJoins, out);
-            collectJumpLiveInVars(js.jsBody, innerJoins, out)
+            let prevJoinOpt = mapGet(joins, js.jsName);
+            forEach(prevJoinOpt, _ -> { let _ = mapRemove(joins, js.jsName); () });
+            collectJumpLiveInVars(entry, joins, out);
+            collectJumpLiveInVars(js.jsBody, joins, out);
+            forEach(prevJoinOpt, pj -> mapInsert(joins, js.jsName, pj))
         },
         _ -> eachChild(tm, c -> collectJumpLiveInVars(c, joins, out)),
     }
@@ -1470,11 +1516,10 @@ def collectStackClsFvsFromTerm(pc: PerceusCtx, env: Map String VarRcInfo, tm: Ta
     if (@overflowed) allActiveEnvStackClsDeps(env) else res
 }
 
-// Transitively expand a live variable set with:
+// Transitively expand a live variable set in place with:
 //   1. Borrowed pattern-projection parent pointers (`vriBorrowedParent`).
 //   2. Stack-allocated closure captured free variables (`vriStackClsFvs`).
-def expandLiveSet(env: Map String VarRcInfo, base: Map String Bool): Map String Bool = {
-    let exp = mapClone(base);
+def expandLiveSetInPlace(env: Map String VarRcInfo, exp: Map String Bool): Void = {
     let wl: Cell (List String) = cell Nil;
     mapForEach(exp, (k, _) ->
         forEach(mapGet(env, k), (vri: VarRcInfo) -> {
@@ -1507,7 +1552,21 @@ def expandLiveSet(env: Map String VarRcInfo, base: Map String Bool): Map String 
             };
             continue()
         }
-    };
+    }
+}
+
+def expandLiveSetUnion(env: Map String VarRcInfo, a: Map String Bool, b: Map String Bool): Map String Bool = {
+    let exp: Map String Bool = mapWithCapacity(mapLen(a) + mapLen(b) + 4);
+    setUnionInto(exp, a);
+    setUnionInto(exp, b);
+    expandLiveSetInPlace(env, exp);
+    exp
+}
+
+def expandLiveSet(env: Map String VarRcInfo, base: Map String Bool): Map String Bool = {
+    let exp: Map String Bool = mapWithCapacity(mapLen(base) + 4);
+    setUnionInto(exp, base);
+    expandLiveSetInPlace(env, exp);
     exp
 }
 
@@ -1576,9 +1635,7 @@ def dropDeadOwnedInEnv(
             let toDrop: List VarRcInfo =
                 if (!@hasIndirect) candList
                 else {
-                    let keep = mapClone(liveAfter);
-                    setUnionInto(keep, pinnedVars);
-                    let liveExp = expandLiveSet(env, keep);
+                    let liveExp = expandLiveSetUnion(env, liveAfter, pinnedVars);
                     let filtered: Cell (List VarRcInfo) = cell Nil;
                     forEach(candList, (vri: VarRcInfo) ->
                         if (!mapContains(liveExp, vri.vriName)) {
@@ -1664,9 +1721,17 @@ def partitionDeadOwnedForSubterm(
     if (!mayJump) {
         partitionDeadOwnedInEnv(pc, sp, env, liveSet, pinnedOuter, true)
     } else {
-        let keepSet = cloneBoolMap(liveSet);
-        keepForeignPtrOwnersInSet(pc, env, keepSet, pinnedOuter);
-        partitionDeadOwnedInEnv(pc, sp, env, keepSet, pinnedOuter, false)
+        let addedFpRev: Cell (List String) = cell Nil;
+        mapForEach(env, (k, vri: VarRcInfo) ->
+            if (vri.vriOwned && vri.vriMode != RcNone
+                && !mapContains(pinnedOuter, k) && !mapContains(liveSet, k)
+                && rcDeadDropPlacement(true, false, typeContainsForeignPtr(pc.pcCls, vri.vriTy)) == 2) {
+                boolSetPushKey(liveSet, k, addedFpRev)
+            }
+        );
+        let res = partitionDeadOwnedInEnv(pc, sp, env, liveSet, pinnedOuter, false);
+        boolSetPopAdded(liveSet, @addedFpRev);
+        res
     }
 
 def partitionDeadOwnedInEnv(
@@ -1702,9 +1767,7 @@ def partitionDeadOwnedInEnv(
                 let toDrop: List VarRcInfo =
                     if (!@hasIndirect) candList
                     else {
-                        let keep = mapClone(liveAfter);
-                        setUnionInto(keep, pinnedVars);
-                        let liveExp = expandLiveSet(env, keep);
+                        let liveExp = expandLiveSetUnion(env, liveAfter, pinnedVars);
                         let filtered: Cell (List VarRcInfo) = cell Nil;
                         forEach(candList, (vri: VarRcInfo) ->
                             if (!mapContains(liveExp, vri.vriName)) {
@@ -2269,15 +2332,23 @@ def scanJoinRecOwnedAndReuse(
         },
         TmJoin(js2, entry2) -> {
             if (!js2.jsIsRec) {
-                let innerForBody = mapClone(innerBorrowed);
-                mapInsert(innerForBody, js.jsName, selfAllBorrowed);
+                let prevSelf = mapGet(innerBorrowed, js.jsName);
+                mapInsert(innerBorrowed, js.jsName, selfAllBorrowed);
                 let bmaskRev: Cell (List Bool) = cell Nil;
                 forEach(js2.jsParams, (p2: VarDecl) ->
-                    bmaskRev <- Cons(!scanNonRecJoinParamUsedOwned(pc, p2.vname, js2.jsBody, innerForBody), @bmaskRev)
+                    bmaskRev <- Cons(!scanNonRecJoinParamUsedOwned(pc, p2.vname, js2.jsBody, innerBorrowed), @bmaskRev)
                 );
-                let ib2 = mapClone(innerBorrowed);
-                mapInsert(ib2, js2.jsName, listRev(@bmaskRev));
-                rec(entry2, ib2, inTail)
+                match prevSelf {
+                    Some(v) -> mapInsert(innerBorrowed, js.jsName, v),
+                    None -> { let _ = mapRemove(innerBorrowed, js.jsName); () },
+                };
+                let prevJs2 = mapGet(innerBorrowed, js2.jsName);
+                mapInsert(innerBorrowed, js2.jsName, listRev(@bmaskRev));
+                rec(entry2, innerBorrowed, inTail);
+                match prevJs2 {
+                    Some(v) -> mapInsert(innerBorrowed, js2.jsName, v),
+                    None -> { let _ = mapRemove(innerBorrowed, js2.jsName); () },
+                }
             } else {
                 rec(entry2, innerBorrowed, inTail)
             };
@@ -2837,13 +2908,8 @@ def evalCallArgsEx(
     // Determine if any currently-owned var in `env` will be dropped BEFORE the call
     // (dead after call AND not borrowed across the call); if so, hoist all non-atomic
     // out-args (e.g. `TmRcDup(...)` on borrowed projections) into `preLets` before `preDrops`.
-    let keepAcrossCall =
-        if (mapLen(borrowedVars) == 0) liveAfter
-        else {
-            let m = mapClone(liveAfter);
-            setUnionInto(m, borrowedVars);
-            m
-        };
+    let addedKeepBorrowedRev: Cell (List String) = cell Nil;
+    boolSetPushMap(liveAfter, borrowedVars, addedKeepBorrowedRev);
     let hasPotentialPreDrop = cell false;
     let preDropCands: Cell (List String) = cell Nil;
     let envHasInd = cell false;
@@ -2855,7 +2921,7 @@ def evalCallArgsEx(
             }
         };
         if (vri.vriOwned && vri.vriMode != RcNone
-            && !mapContains(pinnedOuter, k) && !mapContains(keepAcrossCall, k)) {
+            && !mapContains(pinnedOuter, k) && !mapContains(liveAfter, k)) {
             preDropCands <- Cons(k, @preDropCands)
         }
     });
@@ -2864,26 +2930,24 @@ def evalCallArgsEx(
         cs ->
             if (!@envHasInd) { hasPotentialPreDrop <- true }
             else {
-                let keepPin = mapClone(keepAcrossCall);
-                setUnionInto(keepPin, pinnedOuter);
-                let keepAcrossCallExp = expandLiveSet(env, keepPin);
+                let keepAcrossCallExp = expandLiveSetUnion(env, liveAfter, pinnedOuter);
                 forEach(cs, k -> if (!mapContains(keepAcrossCallExp, k)) hasPotentialPreDrop <- true)
             },
     };
 
-    // Build suffix free-variable sets AND determine which args precede a `preLets` hoist.
-    let suffixFvs: MutArray (Map String Bool) = arrayNew(if (n > 0) n else 1, mapNew());
+    // Determine which args precede a `preLets` hoist, and build refcounted suffix liveness
+    // (0 extra maps when `n <= 1`; 1 shared `curSuffix` + `suffixCounts` for `n >= 2`).
     let hoistArg: MutArray Bool = arrayNew(if (n > 0) n else 1, forceHoistNonAtomic || @hasPotentialPreDrop);
+    let argFvsArr: MutArray (List String) = arrayNew(if (n > 1) n else 1, Nil);
+    let useMultiSuffix = n > 1;
+    let suffixCounts: Map String Int = if (useMultiSuffix) mapWithCapacity(mapLen(liveAfter) + mapLen(pinnedOuter) + 8) else mapNew();
+    let curSuffix: Map String Bool = if (useMultiSuffix) mapWithCapacity(mapLen(liveAfter) + mapLen(pinnedOuter) + 8) else liveAfter;
     if (n > 0) {
         let revArgs = listRev(args);
-        let acc = cloneBoolMap(liveAfter);
-        setUnionInto(acc, borrowedVars);
-        setUnionInto(acc, pinnedOuter);
         let seenLaterPreLet = cell (forceHoistNonAtomic || @hasPotentialPreDrop);
         let idx = cell (n - 1);
         forEach(revArgs, a -> {
             let k = @idx;
-            arraySet(suffixFvs, k, cloneBoolMap(acc));
             arraySet(hoistArg, k, @seenLaterPreLet);
             if (!@seenLaterPreLet && !isAtomicRcArg(a) && !isStaticallyImmortalExpr(pc, env, a)) {
                 let bm = arrayGet(modesArr, k);
@@ -2896,9 +2960,27 @@ def evalCallArgsEx(
                     seenLaterPreLet <- true
                 }
             };
-            collectEnvFvsInto(a, env, Nil, joins, acc);
+            if (useMultiSuffix && k > 0) {
+                let fvm: Map String Bool = mapNew();
+                collectEnvFvsInto(a, env, Nil, joins, fvm);
+                let fvl: Cell (List String) = cell Nil;
+                mapForEach(fvm, (vn, _) -> {
+                    fvl <- Cons(vn, @fvl);
+                    liveCountBump(suffixCounts, curSuffix, vn)
+                });
+                arraySet(argFvsArr, k, @fvl)
+            };
             idx <- k - 1
-        })
+        });
+        if (useMultiSuffix) {
+            mapForEach(liveAfter, (vn, _) -> liveCountBump(suffixCounts, curSuffix, vn));
+            mapForEach(pinnedOuter, (vn, _) -> liveCountBump(suffixCounts, curSuffix, vn))
+        }
+    };
+
+    let addedSinglePinRev: Cell (List String) = cell Nil;
+    if (n == 1) {
+        boolSetPushMap(liveAfter, pinnedOuter, addedSinglePinRev)
     };
 
     let preLetsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
@@ -2923,8 +3005,11 @@ def evalCallArgsEx(
             match @curA {
                 Cons(a, ra) -> {
                     let k = @idx;
+                    if (useMultiSuffix && k > 0) {
+                        forEach(arrayGet(argFvsArr, k), vn -> liveCountDec(suffixCounts, curSuffix, vn))
+                    };
                     let bm = arrayGet(modesArr, k);
-                    let liveAfterArg = arrayGet(suffixFvs, k);
+                    let liveAfterArg = curSuffix;
                     let aTy = schemeBody(a.tscm);
                     let rawRcMode = rcTypeMode(pc.pcCls, aTy);
                     let aRcMode = if (isConfinedAliasExpr(pc, env, a)) RcNone else rawRcMode;
@@ -2946,11 +3031,10 @@ def evalCallArgsEx(
                             outArgsRev <- Cons(a, @outArgsRev)
                         },
                         _ -> if (arrayGet(borrowProjArr, k)) {
-                            let evalPin = cloneBoolMap(pinnedOuter);
-                            setUnionInto(evalPin, borrowedVars);
-                            let evalLive = cloneBoolMap(liveAfterArg);
-                            setUnionInto(evalLive, borrowedVars);
-                            let evaled = perceusTerm(pc, a, false, env, joins, evalLive, evalPin);
+                            let addedPinB: Cell (List String) = cell Nil;
+                            boolSetPushMap(pinnedOuter, borrowedVars, addedPinB);
+                            let evaled = perceusTerm(pc, a, false, env, joins, liveAfterArg, pinnedOuter);
+                            boolSetPopAdded(pinnedOuter, @addedPinB);
                             emitOutArg(k, a, aTy, evaled)
                         } else if (arrayGet(borrowArrGetArr, k)) {
                             match matchBorrowedArrayGetExpr(a) {
@@ -2982,10 +3066,11 @@ def evalCallArgsEx(
                                 None -> outArgsRev <- Cons(a, @outArgsRev),
                             }
                         } else {
-                            let evalPin = cloneBoolMap(pinnedOuter);
-                            setUnionInto(evalPin, borrowedVars);
+                            let addedPinB: Cell (List String) = cell Nil;
+                            boolSetPushMap(pinnedOuter, borrowedVars, addedPinB);
                             let argWantOwn = wantOwn || aRcMode != RcNone;
-                            let evaled = perceusTerm(pc, a, argWantOwn, env, joins, liveAfterArg, evalPin);
+                            let evaled = perceusTerm(pc, a, argWantOwn, env, joins, liveAfterArg, pinnedOuter);
+                            boolSetPopAdded(pinnedOuter, @addedPinB);
                             if (wantOwn || aRcMode == RcNone) {
                                 emitOutArg(k, a, aTy, evaled)
                             } else {
@@ -3006,12 +3091,16 @@ def evalCallArgsEx(
             continue()
         }
     };
+    if (n == 1) {
+        boolSetPopAdded(liveAfter, @addedSinglePinRev)
+    };
 
     // Drop pure dead owned vars NOT borrowed by the call BEFORE the call (preserves TCO!).
     // Defer `ForeignPtr`-bearing dead owned vars until AFTER the call returns (unless
     // `forceHoistNonAtomic` is set for non-returning `TmJump`) so C finalizers cannot
     // invalidate raw `Ptr` handles derived from sibling fields mid-call.
-    let (preDrops, deferredPreDrops) = partitionDeadOwnedInEnv(pc, sp, env, keepAcrossCall, pinnedOuter, !forceHoistNonAtomic);
+    let (preDrops, deferredPreDrops) = partitionDeadOwnedInEnv(pc, sp, env, liveAfter, pinnedOuter, !forceHoistNonAtomic);
+    boolSetPopAdded(liveAfter, @addedKeepBorrowedRev);
     // After the call finishes, drop temp args, deferred `ForeignPtr` owners, AND dead borrowed vars.
     let deadBorrowedDrops = dropDeadOwnedInEnv(sp, env, liveAfter, pinnedOuter);
     let allPostDrops = listAppend(listRev(@tempDropsRev), listAppend(deferredPreDrops, deadBorrowedDrops));
@@ -3242,10 +3331,11 @@ def perceusTerm(
                 let dropsMid = dropDeadOwnedInEnv(sp, env, rLive, pinnedOuter);
                 // Keep `rLive` vars alive across `r` so both short-circuit and full paths
                 // leave identical outer ownership; drop dead vars right after `TmBin`.
-                let rPin = cloneBoolMap(pinnedOuter);
-                setUnionInto(rPin, rLive);
+                let addedRPinRev: Cell (List String) = cell Nil;
+                boolSetPushMap(pinnedOuter, rLive, addedRPinRev);
                 let rEnvSafe = cloneVarMap(env);
-                let rSafe = perceusTerm(pc, r, false, rEnvSafe, joins, rPin, rPin);
+                let rSafe = perceusTerm(pc, r, false, rEnvSafe, joins, rLive, pinnedOuter);
+                boolSetPopAdded(pinnedOuter, @addedRPinRev);
                 let dropsAfter = dropDeadOwnedInEnv(sp, env, liveAfter, pinnedOuter);
                 match dropsMid {
                     Nil -> {
@@ -3310,38 +3400,46 @@ def perceusTerm(
                     // Pin `ForeignPtr`-bearing owned variables across ALL operands of the `TmBin`
                     // chain (exact parity with `evalCallArgsEx`) so C finalizers cannot fire
                     // between operands while a sibling raw `Ptr` is still in use.
-                    let fpPin = cloneBoolMap(pinnedOuter);
+                    let addedFpPinRev: Cell (List String) = cell Nil;
                     mapForEach(env, (vn, vri: VarRcInfo) ->
                         if (vri.vriMode != RcNone
                             && rcScalarBinShouldPinForeignPtr(
                                 vri.vriOwned,
-                                mapContains(fpPin, vn),
+                                mapContains(pinnedOuter, vn),
                                 typeContainsForeignPtr(pc.pcCls, vri.vriTy)
                             )) {
-                            mapInsert(fpPin, vn, true)
+                            boolSetPushKey(pinnedOuter, vn, addedFpPinRev)
                         }
                     );
-                    // O(N) reverse suffix-liveness across all `k + 1` scalar operands
-                    let suffixArr: MutArray (Map String Bool) = arrayNew(k + 1, mapNew());
-                    let liveAcc = cloneBoolMap(liveAfter);
-                    setUnionInto(liveAcc, fpPin);
-                    arraySet(suffixArr, k, cloneBoolMap(liveAcc));
-                    let revSteps = listRev(steps);
-                    let rIdx = cell (k - 1);
-                    forEach(revSteps, ((_, _, _, br)) -> {
-                        let i = @rIdx;
-                        collectEnvFvsInto(br, env, Nil, joins, liveAcc);
-                        arraySet(suffixArr, i, cloneBoolMap(liveAcc));
-                        rIdx <- i - 1
+                    // O(N) refcounted suffix-liveness across all `k + 1` scalar operands (zero `mapClone`)
+                    let stepFvsArr: MutArray (List String) = arrayNew(if (k > 0) k else 1, Nil);
+                    let binCounts: Map String Int = mapWithCapacity(mapLen(liveAfter) + mapLen(pinnedOuter) + 8);
+                    let binLive: Map String Bool = mapWithCapacity(mapLen(liveAfter) + mapLen(pinnedOuter) + 8);
+                    mapForEach(liveAfter, (vn, _) -> liveCountBump(binCounts, binLive, vn));
+                    mapForEach(pinnedOuter, (vn, _) -> liveCountBump(binCounts, binLive, vn));
+                    let sIdx = cell 0;
+                    forEach(steps, ((_, _, _, br)) -> {
+                        let i = @sIdx;
+                        let fvm: Map String Bool = mapNew();
+                        collectEnvFvsInto(br, env, Nil, joins, fvm);
+                        let fvl: Cell (List String) = cell Nil;
+                        mapForEach(fvm, (vn, _) -> {
+                            fvl <- Cons(vn, @fvl);
+                            liveCountBump(binCounts, binLive, vn)
+                        });
+                        arraySet(stepFvsArr, i, @fvl);
+                        sIdx <- i + 1
                     });
-                    let acc = cell (perceusTerm(pc, @curL, false, env, joins, arrayGet(suffixArr, 0), fpPin));
-                    let fIdx = cell 1;
+                    let acc = cell (perceusTerm(pc, @curL, false, env, joins, binLive, pinnedOuter));
+                    let fIdx = cell 0;
                     forEach(steps, ((bsp, bscm, bop, br)) -> {
                         let i = @fIdx;
-                        let br2 = perceusTerm(pc, br, false, env, joins, arrayGet(suffixArr, i), fpPin);
+                        forEach(arrayGet(stepFvsArr, i), vn -> liveCountDec(binCounts, binLive, vn));
+                        let br2 = perceusTerm(pc, br, false, env, joins, binLive, pinnedOuter);
                         acc <- TaggedTerm { tspan: bsp, tscm: bscm, tnode: TmBin(bop, @acc, br2) };
                         fIdx <- i + 1
                     });
+                    boolSetPopAdded(pinnedOuter, @addedFpPinRev);
                     let postDrops = dropDeadOwnedInEnv(sp, env, liveAfter, pinnedOuter);
                     mkDropAfterExpr(pc, sp, @acc, postDrops)
                 }
@@ -3808,7 +3906,7 @@ def perceusTerm(
                     // into `perceusMatchVar` so arms are never re-walked.
                     let nArms = listLen(arms);
                     let armFvsArr: MutArray (Map String Bool) = arrayNew(if (nArms > 0) nArms else 1, mapNew());
-                    let armsFvs: Map String Bool = mapClone(liveAfter);
+                    let addedArmsRev: Cell (List String) = cell Nil;
                     let ai = cell 0;
                     forEach(arms, (a: CoreArm) -> {
                         let k = @ai;
@@ -3817,11 +3915,12 @@ def perceusTerm(
                         forEach(a.caGuard, g -> collectEnvFvsInto(g, env, pvs, joins, afv));
                         arraySet(armFvsArr, k, afv);
                         mapForEach(afv, (vn, _) ->
-                            if (!listContainsStrP(pvs, vn)) mapInsert(armsFvs, vn, true)
+                            if (!listContainsStrP(pvs, vn)) boolSetPushKey(liveAfter, vn, addedArmsRev)
                         );
                         ai <- k + 1
                     });
-                    let scrut2 = perceusTerm(pc, scrut, false, env, joins, armsFvs, pinnedOuter);
+                    let scrut2 = perceusTerm(pc, scrut, false, env, joins, liveAfter, pinnedOuter);
+                    boolSetPopAdded(liveAfter, @addedArmsRev);
                     perceusMatchVarWithFvs(pc, sp, tm.tscm, scrut2, "", scrutTy, arms, wantOwned, env, joins, liveAfter, pinnedOuter, Some(armFvsArr))
                 },
             }
@@ -3829,14 +3928,14 @@ def perceusTerm(
         TmWhile(c, b) -> {
             // All outer owned vars are pinned & Borrowed across the loop; dropped after loop if dead
             // (or before an outward `TmJump` exiting this loop depth via `pcLoopOwned`).
-            let loopPin = mapClone(pinnedOuter);
+            let addedLoopPinRev: Cell (List String) = cell Nil;
             let savedLoopDepth = @pc.pcLoopDepth;
             let curLoopDepth = savedLoopDepth + 1;
             let savedLoopOwned = @pc.pcLoopOwned;
             let nextLoopOwned = cell savedLoopOwned;
             mapForEach(env, (k, vri: VarRcInfo) ->
                 if (vri.vriOwned && vri.vriMode != RcNone) {
-                    mapInsert(loopPin, k, true);
+                    boolSetPushKey(pinnedOuter, k, addedLoopPinRev);
                     nextLoopOwned <- Cons((curLoopDepth, k, vri), @nextLoopOwned)
                 }
             );
@@ -3844,7 +3943,7 @@ def perceusTerm(
             pc.pcLoopOwned <- @nextLoopOwned;
             let emptyLive: Map String Bool = mapNew();
             let cEnv = borrowOnlyEnv(env);
-            let c2 = perceusTerm(pc, c, false, cEnv, joins, emptyLive, loopPin);
+            let c2 = perceusTerm(pc, c, false, cEnv, joins, emptyLive, pinnedOuter);
             let bEnv = borrowOnlyEnv(env);
             let bTy = schemeBody(b.tscm);
             let bMode = if (isConfinedAliasExpr(pc, bEnv, b) || isStaticallyImmortalExpr(pc, bEnv, b)) RcNone else rcTypeMode(pc.pcCls, bTy);
@@ -3852,15 +3951,16 @@ def perceusTerm(
                 if (bMode != RcNone) {
                     let dnm = freshRcTmp(pc, "$rc_wdisc$");
                     let dvd = VarDecl { vname: dnm, vscm: b.tscm };
-                    let bInner = perceusTerm(pc, b, true, bEnv, joins, emptyLive, loopPin);
+                    let bInner = perceusTerm(pc, b, true, bEnv, joins, emptyLive, pinnedOuter);
                     TaggedTerm {
                         tspan: b.tspan,
                         tscm: ScmMono(TyVoid),
                         tnode: TmLet(dvd, bInner, mkDropTerm(b.tspan, dnm, bTy, bMode)),
                     }
                 } else {
-                    perceusTerm(pc, b, false, bEnv, joins, emptyLive, loopPin)
+                    perceusTerm(pc, b, false, bEnv, joins, emptyLive, pinnedOuter)
                 };
+            boolSetPopAdded(pinnedOuter, @addedLoopPinRev);
             pc.pcLoopDepth <- savedLoopDepth;
             pc.pcLoopOwned <- savedLoopOwned;
             let dropsAfter = dropDeadOwnedInEnv(sp, env, liveAfter, pinnedOuter);
@@ -3965,15 +4065,15 @@ def perceusTerm(
                 };
 
                 // O_join = expand(FV_with_joins(jsBody) \ jsParams ∪ borrowedOwnedRoots ∪ liveAfter ∪ pinnedOuter) ∩ OwnedOuter
-                let jsLiveExp = expandLiveSet(env, jsFvs);
+                expandLiveSetInPlace(env, jsFvs);
                 let oJoin: Map String Bool = mapNew();
                 mapForEach(env, (k, vri: VarRcInfo) ->
-                    if (vri.vriOwned && vri.vriMode != RcNone && mapContains(jsLiveExp, k)) {
+                    if (vri.vriOwned && vri.vriMode != RcNone && mapContains(jsFvs, k)) {
                         mapInsert(oJoin, k, true)
                     }
                 );
-                let joins2 = mapClone(joins);
-                mapInsert(joins2, js.jsName, JoinRcInfo {
+                let prevJoinOpt = mapGet(joins, js.jsName);
+                mapInsert(joins, js.jsName, JoinRcInfo {
                     jriName: js.jsName,
                     jriIsRec: false,
                     jriParamModes: pModes,
@@ -3982,7 +4082,11 @@ def perceusTerm(
                 });
 
                 let entryEnv = cloneVarMap(env);
-                let entry2 = perceusTerm(pc, entryBody, wantOwned, entryEnv, joins2, liveAfter, pinnedOuter);
+                let entry2 = perceusTerm(pc, entryBody, wantOwned, entryEnv, joins, liveAfter, pinnedOuter);
+                match prevJoinOpt {
+                    Some(pj) -> mapInsert(joins, js.jsName, pj),
+                    None -> { let _ = mapRemove(joins, js.jsName); () },
+                };
 
                 let jsEnv: Map String VarRcInfo = mapWithCapacity(mapLen(env) + 8);
                 mapForEach(env, (k, vri: VarRcInfo) ->
@@ -4138,10 +4242,8 @@ def perceusTerm(
                 let jsOuterEnv = cloneVarMap(env);
                 forEach(js.jsParams, (p: VarDecl) -> { let _ = mapRemove(jsOuterEnv, p.vname); () });
                 let jsBodyOuterFvs = envFvsWithJoins(js.jsBody, jsOuterEnv, Nil, joins);
-                let jsBodyOuterExp = expandLiveSet(env, jsBodyOuterFvs);
-                let keepAfterJoin = cloneBoolMap(liveAfter);
-                setUnionInto(keepAfterJoin, pinnedOuter);
-                let liveAfterJoinExp = expandLiveSet(env, keepAfterJoin);
+                expandLiveSetInPlace(env, jsBodyOuterFvs);
+                let liveAfterJoinExp = expandLiveSetUnion(env, liveAfter, pinnedOuter);
 
                 let entryBorrowedRaw: Map String Bool = mapNew();
                 let entryIsSimpleDirectJump = match entryBody.tnode {
@@ -4158,35 +4260,34 @@ def perceusTerm(
                     },
                     _ -> false,
                 };
-                let entryBorrowedExp =
-                    if (entryIsSimpleDirectJump) expandLiveSet(env, entryBorrowedRaw)
-                    else mapNew();
+                if (entryIsSimpleDirectJump) expandLiveSetInPlace(env, entryBorrowedRaw);
 
                 let outerPinnedOwned: Map String Bool = mapNew();
                 let entryOnlyOwned: Map String Bool = mapNew();
                 mapForEach(env, (k, vri: VarRcInfo) -> {
                     let varPassedToBorrowedEntry =
-                        if (entryIsSimpleDirectJump) mapContains(entryBorrowedExp, k)
+                        if (entryIsSimpleDirectJump) mapContains(entryBorrowedRaw, k)
                         else true;
                     let staysPinned = rcJoinRecOuterVarStaysPinned(
                         vri.vriMode,
                         vri.vriOwned,
                         mapContains(liveAfterJoinExp, k),
                         mapContains(pinnedOuter, k),
-                        mapContains(jsBodyOuterExp, k),
+                        mapContains(jsBodyOuterFvs, k),
                         varPassedToBorrowedEntry
                     );
                     if (staysPinned) mapInsert(outerPinnedOwned, k, true)
                     else if (vri.vriOwned && vri.vriMode != RcNone) mapInsert(entryOnlyOwned, k, true)
                 });
-                let loopPin = mapClone(pinnedOuter);
+                let loopPin = mapWithCapacity(mapLen(pinnedOuter) + mapLen(outerPinnedOwned) + 4);
+                setUnionInto(loopPin, pinnedOuter);
                 setUnionInto(loopPin, outerPinnedOwned);
 
                 let savedLoopDepth = @pc.pcLoopDepth;
                 let curLoopDepth = savedLoopDepth + 1;
 
-                let joinsEntry = mapClone(joins);
-                mapInsert(joinsEntry, js.jsName, JoinRcInfo {
+                let prevJoinOpt = mapGet(joins, js.jsName);
+                mapInsert(joins, js.jsName, JoinRcInfo {
                     jriName: js.jsName,
                     jriIsRec: true,
                     jriParamModes: pModes,
@@ -4205,7 +4306,9 @@ def perceusTerm(
                 pc.pcLoopOwned <- @nextLoopOwned;
 
                 let entryEnv = cloneVarMap(env);
-                let entry2 = perceusTerm(pc, entryBody, wantOwned, entryEnv, joinsEntry, loopPin, loopPin);
+                let loopPinLive = mapWithCapacity(mapLen(loopPin) + 4);
+                setUnionInto(loopPinLive, loopPin);
+                let entry2 = perceusTerm(pc, entryBody, wantOwned, entryEnv, joins, loopPinLive, loopPin);
                 // Entry-only owned variables were discharged by `entryBody` (moved into
                 // `joinrec` params or dropped on non-jump exit paths); mark consumed in `env`.
                 mapForEach(entryOnlyOwned, (k, _) -> markVarConsumed(env, k));
@@ -4230,11 +4333,15 @@ def perceusTerm(
                     });
                     jpi <- k + 1
                 });
-                let jsLive = envFvsWithJoins(js.jsBody, jsEnv, Nil, joinsEntry);
+                let jsLive = envFvsWithJoins(js.jsBody, jsEnv, Nil, joins);
                 setUnionInto(jsLive, loopPin);
                 let jsEntryDrops = dropDeadOwnedInEnv(js.jsBody.tspan, jsEnv, jsLive, loopPin);
                 let jsBody2 = mkSeqBlock(js.jsBody.tspan, jsEntryDrops,
-                    perceusTerm(pc, js.jsBody, wantOwned, jsEnv, joinsEntry, loopPin, loopPin));
+                    perceusTerm(pc, js.jsBody, wantOwned, jsEnv, joins, loopPinLive, loopPin));
+                match prevJoinOpt {
+                    Some(pj) -> mapInsert(joins, js.jsName, pj),
+                    None -> { let _ = mapRemove(joins, js.jsName); () },
+                };
                 pc.pcLoopDepth <- savedLoopDepth;
                 pc.pcLoopOwned <- savedLoopOwned;
 
@@ -4391,21 +4498,21 @@ def perceusLetSingle(
                 let vTy = schemeBody(vd.vscm);
                 let bodyFvs = envFvsWithJoins(body, env, [nm], joins);
                 let nmUsedInBody = mapContains(bodyFvs, nm);
-                let liveAfterVal = cloneBoolMap(bodyFvs);
-                let _ = mapRemove(liveAfterVal, nm);
-                setUnionInto(liveAfterVal, liveAfter);
-                let valPin = mapClone(pinnedOuter);
+                let _ = mapRemove(bodyFvs, nm);
+                setUnionInto(bodyFvs, liveAfter);
+                let addedValLiveRev: Cell (List String) = cell Nil;
+                let addedValPinRev: Cell (List String) = cell Nil;
                 mapForEach(env, (k, vri: VarRcInfo) ->
                     if (vri.vriOwned && vri.vriMode != RcNone) {
-                        mapInsert(valPin, k, true);
-                        mapInsert(liveAfterVal, k, true)
+                        boolSetPushKey(pinnedOuter, k, addedValPinRev);
+                        boolSetPushKey(bodyFvs, k, addedValLiveRev)
                     }
                 );
                 let (initPreLets, initPreDrops, val2, initPostDrops) = match val.tnode {
                     TmApplyDir(avd, Cons(initTm, Nil)) if (avd.vname == "$gs$localCellNew") -> {
                         let iMode = ownerSlotBorrowMode(pc, env, initTm);
                         let (pls, pds, args2, posts) = evalCallArgs(
-                            pc, sp, [initTm], [iMode], env, joins, liveAfterVal, valPin, false
+                            pc, sp, [initTm], [iMode], env, joins, bodyFvs, pinnedOuter, false
                         );
                         let init2 = match args2 { Cons(x, _) -> x, Nil -> initTm };
                         (pls, pds, TaggedTerm { tspan: val.tspan, tscm: val.tscm, tnode: TmApplyDir(avd, [init2]) }, posts)
@@ -4414,7 +4521,7 @@ def perceusLetSingle(
                         TmMakeData(tn, ci, fs, ts, isRec) -> {
                             let fModes = listMap(fs, f -> ownerSlotBorrowMode(pc, env, f));
                             let (pls, pds, fs2, posts) = evalCallArgs(
-                                pc, sp, fs, fModes, env, joins, liveAfterVal, valPin, false
+                                pc, sp, fs, fModes, env, joins, bodyFvs, pinnedOuter, false
                             );
                             let inner2 = TaggedTerm { tspan: innerTm.tspan, tscm: innerTm.tscm, tnode: TmMakeData(tn, ci, fs2, ts, isRec) };
                             (pls, pds, TaggedTerm { tspan: val.tspan, tscm: val.tscm, tnode: TmApplyDir(avd, [inner2]) }, posts)
@@ -4423,6 +4530,8 @@ def perceusLetSingle(
                     },
                     _ -> (Nil, Nil, val, Nil),
                 };
+                boolSetPopAdded(pinnedOuter, @addedValPinRev);
+                boolSetPopAdded(bodyFvs, @addedValLiveRev);
                 let prevOpt = mapGet(env, nm);
                 let rawMode = rcTypeMode(pc.pcCls, vTy);
                 let (shellNeedsRc, _) = rcLocalBindingStorageClass(true, rawMode != RcNone);
@@ -4437,8 +4546,7 @@ def perceusLetSingle(
                     vriStackClsFvs: localShellStackFvs,
                     vriOrder: nextBindOrder(pc),
                 });
-                setUnionInto(bodyFvs, liveAfter);
-                if (!nmUsedInBody) { let _ = mapRemove(bodyFvs, nm); () };
+                if (nmUsedInBody) mapInsert(bodyFvs, nm, true);
                 let bodyMayJump = termJumpsToActiveJoin(body, joins);
                 let (entryDrops, deferredEntryDrops) = partitionDeadOwnedForSubterm(pc, sp, env, bodyFvs, pinnedOuter, bodyMayJump);
                 let body2 = perceusTerm(pc, body, wantOwned, env, joins, liveAfter, pinnedOuter);
@@ -4460,16 +4568,13 @@ def perceusLetSingle(
             let vTy = schemeBody(effVd.vscm);
             let bodyFvs = envFvsWithJoins(effBody, env, [nm], joins);
             let nmUsedInBody = mapContains(bodyFvs, nm);
-            let liveAfterVal = cloneBoolMap(bodyFvs);
-            let _ = mapRemove(liveAfterVal, nm);
-            setUnionInto(liveAfterVal, liveAfter);
+            let _ = mapRemove(bodyFvs, nm);
+            setUnionInto(bodyFvs, liveAfter);
 
             let prevOpt = mapGet(env, nm);
             let shadowedOuterOwned = match prevOpt {
                 Some(ov) if (ov.vriOwned && ov.vriMode != RcNone) -> {
-                    let keepOuter = cloneBoolMap(liveAfter);
-                    setUnionInto(keepOuter, pinnedOuter);
-                    let keepOuterExp = expandLiveSet(env, keepOuter);
+                    let keepOuterExp = expandLiveSetUnion(env, liveAfter, pinnedOuter);
                     !mapContains(keepOuterExp, nm)
                 },
                 _ -> false,
@@ -4485,12 +4590,13 @@ def perceusLetSingle(
                 (TmMakeData(_, _, _, _, _), Some(_)) -> true,
                 _ -> false,
             };
-            let valPin = mapClone(pinnedOuter);
+            let addedValLiveRev: Cell (List String) = cell Nil;
+            let addedValPinRev: Cell (List String) = cell Nil;
             if (confined || isInlineAdtHost) {
                 mapForEach(env, (k, vri: VarRcInfo) ->
                     if (vri.vriOwned && vri.vriMode != RcNone) {
-                        mapInsert(valPin, k, true);
-                        mapInsert(liveAfterVal, k, true)
+                        boolSetPushKey(pinnedOuter, k, addedValPinRev);
+                        boolSetPushKey(bodyFvs, k, addedValLiveRev)
                     }
                 )
             };
@@ -4539,7 +4645,7 @@ def perceusLetSingle(
                                 let shadowsRoot = nm == srcVn || nm == rootOwner;
                                 let isDirectVar = match val.tnode { TmVar(_) -> true, _ -> false };
                                 let isFreeMove = isDirectVar && srcVri.vriOwned && srcVri.vriMode != RcNone
-                                    && !mapContains(liveAfterVal, srcVn) && !mapContains(pinnedOuter, srcVn);
+                                    && !mapContains(bodyFvs, srcVn) && !mapContains(pinnedOuter, srcVn);
                                 let srcHasAliveBacking = srcVri.vriMode != RcNone || rcTypeMode(pc.pcCls, srcVri.vriTy) != RcNone;
                                 if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove))
                                     Some((srcVn, rootOwner))
@@ -4557,46 +4663,46 @@ def perceusLetSingle(
                         tryPlanEphemeralBorrowAgg(
                             pc, env, nm, vTy, val, bindMode,
                             !isInlineAdtHost && !isImmBind,
-                            liveAfterVal, pinnedOuter,
+                            bodyFvs, pinnedOuter,
                             () -> scanNonRecJoinParamUsedOwned(pc, nm, effBody, buildKnownBorrowedJoinsMap(joins))
                         ),
                     _ -> None,
                 };
             let valStackFvs = collectStackClsFvsFromTerm(pc, env, val);
             forEach(valStackFvs, fv -> {
-                mapInsert(liveAfterVal, fv, true);
-                mapInsert(valPin, fv, true)
+                boolSetPushKey(bodyFvs, fv, addedValLiveRev);
+                boolSetPushKey(pinnedOuter, fv, addedValPinRev)
             });
             let directMoveVar = match val.tnode { TmVar(x) -> x, _ -> "" };
             mapForEach(env, (k, vri: VarRcInfo) ->
                 if (vri.vriOwned && vri.vriMode != RcNone && k != directMoveVar
                     && rcDeadDropPlacement(true, false, typeContainsForeignPtr(pc.pcCls, vri.vriTy)) == 2) {
-                    mapInsert(liveAfterVal, k, true);
-                    mapInsert(valPin, k, true)
+                    boolSetPushKey(bodyFvs, k, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, k, addedValPinRev)
                 }
             );
             forEach(borrowAliasRootOpt, ((srcVn, rootOwner)) -> {
-                mapInsert(liveAfterVal, srcVn, true);
-                mapInsert(liveAfterVal, rootOwner, true);
-                mapInsert(valPin, srcVn, true);
-                mapInsert(valPin, rootOwner, true)
+                boolSetPushKey(bodyFvs, srcVn, addedValLiveRev);
+                boolSetPushKey(bodyFvs, rootOwner, addedValLiveRev);
+                boolSetPushKey(pinnedOuter, srcVn, addedValPinRev);
+                boolSetPushKey(pinnedOuter, rootOwner, addedValPinRev)
             });
             forEach(borrowCellLetOpt, ((_, cNm, cOwner, _)) -> {
-                mapInsert(liveAfterVal, cNm, true);
-                mapInsert(liveAfterVal, cOwner, true);
-                mapInsert(valPin, cNm, true);
-                mapInsert(valPin, cOwner, true)
+                boolSetPushKey(bodyFvs, cNm, addedValLiveRev);
+                boolSetPushKey(bodyFvs, cOwner, addedValLiveRev);
+                boolSetPushKey(pinnedOuter, cNm, addedValPinRev);
+                boolSetPushKey(pinnedOuter, cOwner, addedValPinRev)
             });
             forEach(borrowImmArrLetOpt, ((_, arrNm, arrOwner, _, _)) -> {
-                mapInsert(liveAfterVal, arrNm, true);
-                mapInsert(liveAfterVal, arrOwner, true);
-                mapInsert(valPin, arrNm, true);
-                mapInsert(valPin, arrOwner, true)
+                boolSetPushKey(bodyFvs, arrNm, addedValLiveRev);
+                boolSetPushKey(bodyFvs, arrOwner, addedValLiveRev);
+                boolSetPushKey(pinnedOuter, arrNm, addedValPinRev);
+                boolSetPushKey(pinnedOuter, arrOwner, addedValPinRev)
             });
             forEach(borrowEphemeralAggOpt, roots ->
                 forEach(roots, r -> {
-                    mapInsert(liveAfterVal, r, true);
-                    mapInsert(valPin, r, true)
+                    boolSetPushKey(bodyFvs, r, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, r, addedValPinRev)
                 })
             );
             let val2 = match borrowCellLetOpt {
@@ -4614,18 +4720,21 @@ def perceusLetSingle(
                     None -> match borrowEphemeralAggOpt {
                         Some(_) -> {
                             pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth + 1;
-                            let res = perceusTerm(pc, val, false, env, joins, liveAfterVal, valPin);
+                            let res = perceusTerm(pc, val, false, env, joins, bodyFvs, pinnedOuter);
                             pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth - 1;
                             res
                         },
                         None -> {
                             let valWantOwned = bindMode != RcNone
                                 && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                            withBorrowAggOff(pc, () -> perceusTerm(pc, val, valWantOwned, env, joins, liveAfterVal, valPin))
+                            withBorrowAggOff(pc, () -> perceusTerm(pc, val, valWantOwned, env, joins, bodyFvs, pinnedOuter))
                         },
                     },
                 },
             };
+            boolSetPopAdded(pinnedOuter, @addedValPinRev);
+            boolSetPopAdded(bodyFvs, @addedValLiveRev);
+            if (nmUsedInBody) mapInsert(bodyFvs, nm, true);
 
             let shadowDropOpt: Option TaggedTerm =
                 if (shadowedOuterOwned) match mapGet(env, nm) {
@@ -4787,8 +4896,6 @@ def perceusLetChain(
             perceusLetSingle(pc, tm, vd0, val0, body0, wantOwned, env, joins, liveAfter, pinnedOuter)
         } else {
             let finalTail = @tailCell;
-            let liveAtBodyArr: MutArray (Map String Bool) = arrayNew(k, mapNew());
-            let liveAfterValArr: MutArray (Map String Bool) = arrayNew(k, mapNew());
             let hasBorrowCellCand = any(itemsRevList, ((_, _, _, v)) -> match v.tnode {
                 TmApplyDir(cvd, Cons(_, Nil)) -> cvd.vname == "cellGet" || cvd.vname == "$gs$cellGet",
                 _ -> false,
@@ -4798,20 +4905,37 @@ def perceusLetChain(
             let suffixWritesCellArr: MutArray Bool = arrayNew(if (hasBorrowCellCand) k else 1, true);
             let suffixJumpsArr: MutArray Bool = arrayNew(k, false);
             let hasJ = mapLen(joins) > 0;
-            let acc = cloneBoolMap(liveAfter);
-            collectFvsWithJoinsRec(finalTail, env, Nil, Some(chainNames), joins, hasJ, acc, cell None);
-            let tailLive = if (hasBorrowCellCand) cloneBoolMap(acc) else acc;
+            // Single refcounted live-set + last-use table across the entire let-chain (zero `mapClone`!).
+            let chainCounts: Map String Int = mapWithCapacity(mapLen(liveAfter) + k + 8);
+            let chainLive: Map String Bool = mapWithCapacity(mapLen(liveAfter) + k + 8);
+            let lastUseIdx: Map String Int = if (hasBorrowCellCand) mapWithCapacity(mapLen(liveAfter) + k + 8) else mapNew();
+            mapForEach(liveAfter, (vn, _) -> {
+                liveCountBump(chainCounts, chainLive, vn);
+                if (hasBorrowCellCand) mapInsert(lastUseIdx, vn, k + 1)
+            });
+            let tailFvMap: Map String Bool = mapNew();
+            collectFvsWithJoinsRec(finalTail, env, Nil, Some(chainNames), joins, hasJ, tailFvMap, cell None);
+            mapForEach(tailFvMap, (vn, _) -> {
+                liveCountBump(chainCounts, chainLive, vn);
+                if (hasBorrowCellCand && (mapGet(lastUseIdx, vn) ?? -1) < k) mapInsert(lastUseIdx, vn, k)
+            });
+            let itemFvsArr: MutArray (List String) = arrayNew(k, Nil);
             let writesAcc = cell tailWritesCell;
             let jumpsAcc = cell (termJumpsToActiveJoin(finalTail, joins));
             let rIdx = cell (k - 1);
-            forEach(itemsRevList, ((_, _, vd, v)) -> {
+            forEach(itemsRevList, ((_, _, _, v)) -> {
                 let i = @rIdx;
-                arraySet(liveAtBodyArr, i, cloneBoolMap(acc));
                 if (hasBorrowCellCand) arraySet(suffixWritesCellArr, i, @writesAcc);
                 arraySet(suffixJumpsArr, i, @jumpsAcc);
-                let _ = mapRemove(acc, vd.vname);
-                arraySet(liveAfterValArr, i, cloneBoolMap(acc));
-                collectFvsWithJoinsRec(v, env, Nil, Some(chainNames), joins, hasJ, acc, cell None);
+                let fvm: Map String Bool = mapNew();
+                collectFvsWithJoinsRec(v, env, Nil, Some(chainNames), joins, hasJ, fvm, cell None);
+                let fvl: Cell (List String) = cell Nil;
+                mapForEach(fvm, (vn, _) -> {
+                    fvl <- Cons(vn, @fvl);
+                    liveCountBump(chainCounts, chainLive, vn);
+                    if (hasBorrowCellCand && (mapGet(lastUseIdx, vn) ?? -1) < i) mapInsert(lastUseIdx, vn, i)
+                });
+                arraySet(itemFvsArr, i, @fvl);
                 if (hasBorrowCellCand) {
                     let vWrites = termCanWriteRcCell(pc, v);
                     arraySet(itemWritesCellArr, i, vWrites);
@@ -4832,10 +4956,13 @@ def perceusLetChain(
             let fIdx = cell 0;
             forEach(itemsFwd, ((lsp, lscm, vd, v)) -> {
                 let i = @fIdx;
+                forEach(arrayGet(itemFvsArr, i), vn -> liveCountDec(chainCounts, chainLive, vn));
                 let nm = vd.vname;
                 let vTy = schemeBody(vd.vscm);
-                let liveAfterVal = arrayGet(liveAfterValArr, i);
-                let valPin = cloneBoolMap(pinnedOuter);
+                let nmInChainLive = mapContains(chainLive, nm);
+                if (nmInChainLive) { let _ = mapRemove(chainLive, nm); () };
+                let addedValLiveRev: Cell (List String) = cell Nil;
+                let addedValPinRev: Cell (List String) = cell Nil;
                 let rawBindMode = rcTypeMode(pc.pcCls, vTy);
                 let isConfV = isConfinedAliasExpr(pc, env, v);
                 let isImmBind = !isConfV && rawBindMode != RcNone && isStaticallyImmortalExpr(pc, env, v);
@@ -4855,9 +4982,11 @@ def perceusLetChain(
                                     // affecting `directCellVar` executes while any tracked name remains live.
                                     let derived: Map String Bool = mapNew();
                                     mapInsert(derived, nm, true);
-                                    let anyLiveIn = (m: Map String Bool) -> {
+                                    let anyLiveAt = (minUseIdx: Int) -> {
                                         let hit = cell false;
-                                        mapForEach(derived, (dk, _) -> if (mapContains(m, dk)) hit <- true);
+                                        mapForEach(derived, (dk, _) ->
+                                            if ((mapGet(lastUseIdx, dk) ?? -1) >= minUseIdx) hit <- true
+                                        );
                                         @hit
                                     };
                                     let okWin = cell true;
@@ -4870,7 +4999,7 @@ def perceusLetChain(
                                                 if (targetLocal) termCanWriteRcCellForTarget(pc, jVal, directCellVar, true)
                                                 else arrayGet(itemWritesCellArr, curJ);
                                             let step = rcBorrowCellWindowStep(
-                                                anyLiveIn(arrayGet(liveAtBodyArr, curJ - 1)),
+                                                anyLiveAt(curJ),
                                                 jWrites,
                                                 rcTypeMode(pc.pcCls, schemeBody(jVd.vscm)) != RcNone
                                             );
@@ -4887,7 +5016,7 @@ def perceusLetChain(
                                         let tWrites =
                                             if (targetLocal) termCanWriteRcCellForTarget(pc, finalTail, directCellVar, true)
                                             else tailWritesCell;
-                                        match rcBorrowCellWindowStep(anyLiveIn(tailLive), tWrites, false) {
+                                        match rcBorrowCellWindowStep(anyLiveAt(k), tWrites, false) {
                                             BcwsFailWrite -> okWin <- false,
                                             _ -> (),
                                         }
@@ -4926,7 +5055,7 @@ def perceusLetChain(
                                     let shadowsRoot = nm == srcVn || nm == rootOwner;
                                     let isDirectVar = match v.tnode { TmVar(_) -> true, _ -> false };
                                     let isFreeMove = isDirectVar && srcVri.vriOwned && srcVri.vriMode != RcNone
-                                        && !mapContains(liveAfterVal, srcVn) && !mapContains(pinnedOuter, srcVn);
+                                        && !mapContains(chainLive, srcVn) && !mapContains(pinnedOuter, srcVn);
                                     let srcHasAliveBacking = srcVri.vriMode != RcNone || rcTypeMode(pc.pcCls, srcVri.vriTy) != RcNone;
                                     if (rcLetCanBorrowAlias(bindMode != RcNone, srcHasAliveBacking, mapContains(env, rootOwner), shadowsRoot, isFreeMove))
                                         Some((srcVn, rootOwner))
@@ -4944,7 +5073,7 @@ def perceusLetChain(
                             tryPlanEphemeralBorrowAgg(
                                 pc, env, nm, vTy, v, bindMode,
                                 !isImmBind,
-                                liveAfterVal, pinnedOuter,
+                                chainLive, pinnedOuter,
                                 () -> {
                                     // Cap chain suffix scan at 64 bindings so long flat `let` chains remain strictly O(N).
                                     if (k - (i + 1) > 64) true
@@ -4966,39 +5095,39 @@ def perceusLetChain(
                     };
                 let valStackFvs = collectStackClsFvsFromTerm(pc, env, v);
                 forEach(valStackFvs, fv -> {
-                    mapInsert(liveAfterVal, fv, true);
-                    mapInsert(valPin, fv, true)
+                    boolSetPushKey(chainLive, fv, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, fv, addedValPinRev)
                 });
                 let directMoveVar = match v.tnode { TmVar(x) -> x, _ -> "" };
                 mapForEach(env, (k, vri: VarRcInfo) ->
                     if (vri.vriOwned && vri.vriMode != RcNone && k != directMoveVar
                         && rcDeadDropPlacement(true, false, typeContainsForeignPtr(pc.pcCls, vri.vriTy)) == 2) {
-                        mapInsert(liveAfterVal, k, true);
-                        mapInsert(valPin, k, true)
+                        boolSetPushKey(chainLive, k, addedValLiveRev);
+                        boolSetPushKey(pinnedOuter, k, addedValPinRev)
                     }
                 );
                 forEach(borrowAliasRootOpt, ((srcVn, rootOwner)) -> {
-                    mapInsert(liveAfterVal, srcVn, true);
-                    mapInsert(liveAfterVal, rootOwner, true);
-                    mapInsert(valPin, srcVn, true);
-                    mapInsert(valPin, rootOwner, true)
+                    boolSetPushKey(chainLive, srcVn, addedValLiveRev);
+                    boolSetPushKey(chainLive, rootOwner, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, srcVn, addedValPinRev);
+                    boolSetPushKey(pinnedOuter, rootOwner, addedValPinRev)
                 });
                 forEach(borrowCellLetOpt, ((_, cNm, cOwner, _)) -> {
-                    mapInsert(liveAfterVal, cNm, true);
-                    mapInsert(liveAfterVal, cOwner, true);
-                    mapInsert(valPin, cNm, true);
-                    mapInsert(valPin, cOwner, true)
+                    boolSetPushKey(chainLive, cNm, addedValLiveRev);
+                    boolSetPushKey(chainLive, cOwner, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, cNm, addedValPinRev);
+                    boolSetPushKey(pinnedOuter, cOwner, addedValPinRev)
                 });
                 forEach(borrowImmArrLetOpt, ((_, arrNm, arrOwner, _, _)) -> {
-                    mapInsert(liveAfterVal, arrNm, true);
-                    mapInsert(liveAfterVal, arrOwner, true);
-                    mapInsert(valPin, arrNm, true);
-                    mapInsert(valPin, arrOwner, true)
+                    boolSetPushKey(chainLive, arrNm, addedValLiveRev);
+                    boolSetPushKey(chainLive, arrOwner, addedValLiveRev);
+                    boolSetPushKey(pinnedOuter, arrNm, addedValPinRev);
+                    boolSetPushKey(pinnedOuter, arrOwner, addedValPinRev)
                 });
                 forEach(borrowEphemeralAggOpt, roots ->
                     forEach(roots, r -> {
-                        mapInsert(liveAfterVal, r, true);
-                        mapInsert(valPin, r, true)
+                        boolSetPushKey(chainLive, r, addedValLiveRev);
+                        boolSetPushKey(pinnedOuter, r, addedValPinRev)
                     })
                 );
                 let val2 = match borrowCellLetOpt {
@@ -5016,18 +5145,21 @@ def perceusLetChain(
                         None -> match borrowEphemeralAggOpt {
                             Some(_) -> {
                                 pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth + 1;
-                                let res = perceusTerm(pc, v, false, env, joins, liveAfterVal, valPin);
+                                let res = perceusTerm(pc, v, false, env, joins, chainLive, pinnedOuter);
                                 pc.pcBorrowAggDepth <- @pc.pcBorrowAggDepth - 1;
                                 res
                             },
                             None -> {
                                 let valWantOwned = bindMode != RcNone
                                     && (match borrowAliasRootOpt { Some(_) -> false, None -> true });
-                                withBorrowAggOff(pc, () -> perceusTerm(pc, v, valWantOwned, env, joins, liveAfterVal, valPin))
+                                withBorrowAggOff(pc, () -> perceusTerm(pc, v, valWantOwned, env, joins, chainLive, pinnedOuter))
                             },
                         },
                     },
                 };
+                boolSetPopAdded(pinnedOuter, @addedValPinRev);
+                boolSetPopAdded(chainLive, @addedValLiveRev);
+                if (nmInChainLive) mapInsert(chainLive, nm, true);
                 let inheritedParent = match borrowCellLetOpt {
                     Some((_, _, cOwner, _)) -> Some(cOwner),
                     None -> match borrowImmArrLetOpt {
@@ -5065,7 +5197,7 @@ def perceusLetChain(
                     vriOrder: nextBindOrder(pc),
                 });
                 let (entryDrops, deferredEntryDrops) = partitionDeadOwnedForSubterm(
-                    pc, lsp, env, arrayGet(liveAtBodyArr, i), pinnedOuter, arrayGet(suffixJumpsArr, i)
+                    pc, lsp, env, chainLive, pinnedOuter, arrayGet(suffixJumpsArr, i)
                 );
                 outFramesRev <- Cons((lsp, lscm, vd, val2, entryDrops, deferredEntryDrops), @outFramesRev);
                 fIdx <- i + 1
@@ -5092,7 +5224,9 @@ def perceusBlockEmit(
     resScm: Scheme,
     cur: List TaggedTerm,
     idx: Int,
-    suffixLiveArr: MutArray (Map String Bool),
+    stmtFvsArr: MutArray (List String),
+    blkCounts: Map String Int,
+    blkLive: Map String Bool,
     wantOwned: Bool,
     env: Map String VarRcInfo,
     joins: Map String JoinRcInfo,
@@ -5102,16 +5236,24 @@ def perceusBlockEmit(
     Nil -> TaggedTerm { tspan: sp, tscm: resScm, tnode: TmLit(LitUnit) },
     Cons(only, Nil) -> perceusTerm(pc, only, wantOwned, env, joins, liveAfter, pinnedOuter),
     Cons(first, rest) -> {
-        let restLive = cloneBoolMap(arrayGet(suffixLiveArr, idx));
-        keepForeignPtrOwnersInSet(pc, env, restLive, pinnedOuter);
+        forEach(arrayGet(stmtFvsArr, idx), vn -> liveCountDec(blkCounts, blkLive, vn));
+        let addedFpRev: Cell (List String) = cell Nil;
+        mapForEach(env, (k, vri: VarRcInfo) ->
+            if (vri.vriOwned && vri.vriMode != RcNone
+                && !mapContains(pinnedOuter, k) && !mapContains(blkLive, k)
+                && rcDeadDropPlacement(true, false, typeContainsForeignPtr(pc.pcCls, vri.vriTy)) == 2) {
+                boolSetPushKey(blkLive, k, addedFpRev)
+            }
+        );
         let fTy = schemeBody(first.tscm);
         let fMode = if (isConfinedAliasExpr(pc, env, first) || isStaticallyImmortalExpr(pc, env, first)) RcNone else rcTypeMode(pc.pcCls, fTy);
         if (fMode != RcNone) {
             let dnm = freshRcTmp(pc, "$rc_disc$");
             let dvd = VarDecl { vname: dnm, vscm: first.tscm };
-            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, true, env, joins, restLive, pinnedOuter));
-            let midDrops = dropDeadOwnedInEnv(first.tspan, env, restLive, pinnedOuter);
-            let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, suffixLiveArr, wantOwned, env, joins, liveAfter, pinnedOuter);
+            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, true, env, joins, blkLive, pinnedOuter));
+            let midDrops = dropDeadOwnedInEnv(first.tspan, env, blkLive, pinnedOuter);
+            boolSetPopAdded(blkLive, @addedFpRev);
+            let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, stmtFvsArr, blkCounts, blkLive, wantOwned, env, joins, liveAfter, pinnedOuter);
             let dropFirst = mkDropTerm(first.tspan, dnm, fTy, fMode);
             TaggedTerm {
                 tspan: sp,
@@ -5119,9 +5261,10 @@ def perceusBlockEmit(
                 tnode: TmLet(dvd, first2, mkSeqBlock(sp, Cons(dropFirst, midDrops), rest2)),
             }
         } else {
-            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, false, env, joins, restLive, pinnedOuter));
-            let midDrops = dropDeadOwnedInEnv(first.tspan, env, restLive, pinnedOuter);
-            let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, suffixLiveArr, wantOwned, env, joins, liveAfter, pinnedOuter);
+            let first2 = withBorrowAggOff(pc, () -> perceusTerm(pc, first, false, env, joins, blkLive, pinnedOuter));
+            let midDrops = dropDeadOwnedInEnv(first.tspan, env, blkLive, pinnedOuter);
+            boolSetPopAdded(blkLive, @addedFpRev);
+            let rest2 = perceusBlockEmit(pc, sp, resScm, rest, idx + 1, stmtFvsArr, blkCounts, blkLive, wantOwned, env, joins, liveAfter, pinnedOuter);
             let stmts = Cons(first2, midDrops);
             match rest2.tnode {
                 TmBlock(rStmts) -> TaggedTerm { tspan: sp, tscm: resScm, tnode: TmBlock(listAppend(stmts, rStmts)) },
@@ -5148,19 +5291,28 @@ def perceusBlock(
     },
     Cons(only, Nil) -> perceusTerm(pc, only, wantOwned, env, joins, liveAfter, pinnedOuter),
     _ -> {
-        // O(L) single reverse pass computing suffix liveness for every statement in the block.
+        // O(L) refcounted suffix liveness across all statements in the block (zero `mapClone`!).
         let n = listLen(es);
-        let suffixLiveArr: MutArray (Map String Bool) = arrayNew(n, mapNew());
-        let revEs = listRev(es);
-        let acc = cloneBoolMap(liveAfter);
-        let rIdx = cell (n - 1);
-        forEach(revEs, stmt -> {
-            let i = @rIdx;
-            arraySet(suffixLiveArr, i, cloneBoolMap(acc));
-            collectEnvFvsInto(stmt, env, Nil, joins, acc);
-            rIdx <- i - 1
+        let stmtFvsArr: MutArray (List String) = arrayNew(n, Nil);
+        let blkCounts: Map String Int = mapWithCapacity(mapLen(liveAfter) + 8);
+        let blkLive: Map String Bool = mapWithCapacity(mapLen(liveAfter) + 8);
+        mapForEach(liveAfter, (vn, _) -> liveCountBump(blkCounts, blkLive, vn));
+        let sIdx = cell 0;
+        forEach(es, stmt -> {
+            let i = @sIdx;
+            if (i > 0) {
+                let fvm: Map String Bool = mapNew();
+                collectEnvFvsInto(stmt, env, Nil, joins, fvm);
+                let fvl: Cell (List String) = cell Nil;
+                mapForEach(fvm, (vn, _) -> {
+                    fvl <- Cons(vn, @fvl);
+                    liveCountBump(blkCounts, blkLive, vn)
+                });
+                arraySet(stmtFvsArr, i, @fvl)
+            };
+            sIdx <- i + 1
         });
-        perceusBlockEmit(pc, sp, resScm, es, 0, suffixLiveArr, wantOwned, env, joins, liveAfter, pinnedOuter)
+        perceusBlockEmit(pc, sp, resScm, es, 0, stmtFvsArr, blkCounts, blkLive, wantOwned, env, joins, liveAfter, pinnedOuter)
     },
 }
 
@@ -5284,19 +5436,20 @@ def perceusMatchVarWithFvs(
         },
     };
 
-    let allArmsLive = mapClone(liveAfter);
-    if (scrutNm != "") mapInsert(allArmsLive, scrutNm, true);
+    let addedAllArmsRev: Cell (List String) = cell Nil;
+    if (scrutNm != "") boolSetPushKey(liveAfter, scrutNm, addedAllArmsRev);
     let ai = cell 0;
     forEach(arms, (a: CoreArm) -> {
         let k = @ai;
         let afv = arrayGet(armFvsArr, k);
         mapForEach(afv, (vn, _) ->
-            if (!patContainsNameP(a.caPat, vn)) mapInsert(allArmsLive, vn, true)
+            if (!patContainsNameP(a.caPat, vn)) boolSetPushKey(liveAfter, vn, addedAllArmsRev)
         );
         ai <- k + 1
     });
     let matchMayJump = any(arms, (a: CoreArm) -> termJumpsToActiveJoin(a.caBody, joins));
-    let (preDrops, deferredMatchDrops) = partitionDeadOwnedForSubterm(pc, sp, env, allArmsLive, pinnedOuter, matchMayJump);
+    let (preDrops, deferredMatchDrops) = partitionDeadOwnedForSubterm(pc, sp, env, liveAfter, pinnedOuter, matchMayJump);
+    boolSetPopAdded(liveAfter, @addedAllArmsRev);
 
     // Unified single-plan pass over renamed arms:
     // Every arm undergoes `renamePatShadowedByOuter`, `substFreeVars`, `planArmReuse`,
@@ -5349,12 +5502,19 @@ def perceusMatchVarWithFvs(
         let (scrutLiveAfterOrInArm, scrutPinned) = match scrutVriOpt {
             None -> (true, true),
             Some(_) -> {
-                let scrutCheck = cloneBoolMap(armBodyFvs);
-                forEach(binders, ((pnm, _)) -> { let _ = mapRemove(scrutCheck, pnm); () });
-                setUnionInto(scrutCheck, liveAfter);
-                setUnionInto(scrutCheck, pinnedOuter);
-                let scrutCheckExp = expandLiveSet(env, scrutCheck);
-                (mapContains(scrutCheckExp, scrutNm), mapContains(pinnedOuter, scrutNm))
+                let scrutPinnedNow = mapContains(pinnedOuter, scrutNm);
+                let scrutDirect = scrutPinnedNow || mapContains(liveAfter, scrutNm)
+                    || (mapContains(armBodyFvs, scrutNm) && !any(binders, ((pnm, _)) -> pnm == scrutNm));
+                if (scrutDirect || !envHasIndirectDeps(env)) (scrutDirect, scrutPinnedNow)
+                else {
+                    let scrutCheck: Map String Bool = mapWithCapacity(mapLen(armBodyFvs) + mapLen(liveAfter) + mapLen(pinnedOuter) + 4);
+                    setUnionInto(scrutCheck, armBodyFvs);
+                    forEach(binders, ((pnm, _)) -> { let _ = mapRemove(scrutCheck, pnm); () });
+                    setUnionInto(scrutCheck, liveAfter);
+                    setUnionInto(scrutCheck, pinnedOuter);
+                    expandLiveSetInPlace(env, scrutCheck);
+                    (mapContains(scrutCheck, scrutNm), scrutPinnedNow)
+                }
             },
         };
         let reusePlanOpt: Option ArmReusePlan = match scrutVriOpt {
@@ -5410,15 +5570,21 @@ def perceusMatchVarWithFvs(
 
     // Multi-branch drop factoring via single-source-of-truth `rcBranchDropPlan` over the
     // final post-rename `prepArms` plan (ZERO duplicate `planArmReuse`, ZERO hardcoded constants).
-    let factorPin = cloneBoolMap(pinnedOuter);
+    let addedFactorPinRev: Cell (List String) = cell Nil;
+    let addedFactorLiveRev: Cell (List String) = cell Nil;
     let factoredAny = cell false;
-    let keepAfter = cloneBoolMap(liveAfter);
-    setUnionInto(keepAfter, pinnedOuter);
-    let liveAfterExp = expandLiveSet(env, keepAfter);
     let candSet: Map String Bool = mapNew();
+    let envHasIndM = envHasIndirectDeps(env);
+    let liveAfterExpOpt: Option (Map String Bool) =
+        if (envHasIndM) Some(expandLiveSetUnion(env, liveAfter, pinnedOuter))
+        else None;
+    let isLiveAfterExp = (vn: String) -> match liveAfterExpOpt {
+        Some(m) -> mapContains(m, vn),
+        None -> mapContains(liveAfter, vn) || mapContains(pinnedOuter, vn),
+    };
     mapForEach(env, (vn, vri: VarRcInfo) ->
         if (vri.vriOwned && vri.vriMode != RcNone
-            && !mapContains(liveAfterExp, vn) && !mapContains(pinnedOuter, vn)) {
+            && !isLiveAfterExp(vn) && !mapContains(pinnedOuter, vn)) {
             mapInsert(candSet, vn, true)
         }
     );
@@ -5438,7 +5604,7 @@ def perceusMatchVarWithFvs(
             let disp = rcBranchDropPlan(
                 vri.vriMode,
                 vri.vriOwned,
-                mapContains(liveAfterExp, vn),
+                isLiveAfterExp(vn),
                 mapContains(pinnedOuter, vn),
                 vn == scrutNm && @scrutConsumedByAnyArm,
                 mapContains(consSet, vn),
@@ -5447,17 +5613,17 @@ def perceusMatchVarWithFvs(
                 @matchHasRecTail
             );
             if (disp == BvdFactoredPostDrop) {
-                mapInsert(factorPin, vn, true);
+                boolSetPushKey(pinnedOuter, vn, addedFactorPinRev);
+                boolSetPushKey(liveAfter, vn, addedFactorLiveRev);
                 factoredAny <- true
             }
         })
     };
-    let branchPin = if (@factoredAny) factorPin else pinnedOuter;
-    let branchLiveAfter = if (@factoredAny) {
-        let m = cloneBoolMap(liveAfter);
-        setUnionInto(m, factorPin);
-        m
-    } else liveAfter;
+    if (@factoredAny) {
+        boolSetPushMap(liveAfter, pinnedOuter, addedFactorLiveRev)
+    };
+    let branchPin = pinnedOuter;
+    let branchLiveAfter = liveAfter;
 
     let outArmsRev: Cell (List CoreArm) = cell Nil;
     forEach(prepArms, ((armPat, armGuard0, armBody0, binders, inlinePatBinders, armBodyFvs, reusePlanOpt, unboxedFieldsOpt)) -> {
@@ -5483,10 +5649,13 @@ def perceusMatchVarWithFvs(
             Some(g) -> {
                 // Guards borrow all outer & pattern bindings (never consuming/dropping them)
                 // so both true (armBody) and false (next arm) paths see identical ownership.
-                let gPin = mapClone(pinnedOuter);
-                mapForEach(armEnv, (k, _) -> mapInsert(gPin, k, true));
+                let addedGPinRev: Cell (List String) = cell Nil;
+                mapForEach(armEnv, (k, _) -> boolSetPushKey(pinnedOuter, k, addedGPinRev));
                 let gEnv = borrowOnlyEnv(armEnv);
-                Some(withBorrowAggOff(pc, () -> perceusTerm(pc, g, false, gEnv, joins, gPin, gPin)))
+                let gLive: Map String Bool = mapNew();
+                let g2 = withBorrowAggOff(pc, () -> perceusTerm(pc, g, false, gEnv, joins, gLive, pinnedOuter));
+                boolSetPopAdded(pinnedOuter, @addedGPinRev);
+                Some(g2)
             },
         };
 
@@ -5545,10 +5714,9 @@ def perceusMatchVarWithFvs(
                         }
                     },
                 };
-                let bodyLive = cloneBoolMap(armBodyFvs);
-                setUnionInto(bodyLive, branchLiveAfter);
+                setUnionInto(armBodyFvs, branchLiveAfter);
                 let armMayJump = termJumpsToActiveJoin(armBody0, joins);
-                let (armEntryDrops, armDeferredDrops) = partitionDeadOwnedForSubterm(pc, armBody0.tspan, armEnv, bodyLive, branchPin, armMayJump);
+                let (armEntryDrops, armDeferredDrops) = partitionDeadOwnedForSubterm(pc, armBody0.tspan, armEnv, armBodyFvs, branchPin, armMayJump);
                 (effArmPat, mkSeqBlock(armBody0.tspan, armEntryDrops,
                     mkDropAfterExpr(pc, armBody0.tspan,
                         perceusTerm(pc, armBody0, wantOwned, armEnv, joins, branchLiveAfter, branchPin),
@@ -5596,6 +5764,8 @@ def perceusMatchVarWithFvs(
 
     // Sync outer env for non-factored vars silently, then emit 1 shared drop per factored var!
     let _ = dropDeadOwnedInEnv(sp, env, liveAfter, branchPin);
+    boolSetPopAdded(liveAfter, @addedFactorLiveRev);
+    boolSetPopAdded(pinnedOuter, @addedFactorPinRev);
     let factoredDrops =
         if (@factoredAny) dropDeadOwnedInEnv(sp, env, liveAfter, pinnedOuter)
         else Nil;

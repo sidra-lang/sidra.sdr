@@ -1,0 +1,577 @@
+// Out-of-band structured patch buffers, chunk-local pool logging, and deterministic
+// zero-scan splice replay for parallel single-CGU LLVM IR emission (`codegen.par_emit`).
+//
+// Invariants:
+// - Workers NEVER embed in-band sentinel/delimiter bytes into LLVM IR strings and replay
+//   NEVER scans literal IR bytes. Every worker-local symbol, struct type, metadata ref, or
+//   packed RC header is recorded out-of-band as a strictly monotonic `(ppOff, ppKind)` patch.
+// - Arbitrary user bytes in `extern` symbol names, string literals, or comments therefore
+//   pass through verbatim with zero possibility of collision.
+
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushBytes, bytesToString}
+use std.str.{intToStr}
+use codegen.par_kernel.{parCodegenAdvanceSpliceCursor, parCodegenShiftPatchOffset}
+use codegen.rc_layout.{rcCodegenPackHeader, rcCodegenPackMeta32}
+
+pub data ParHelperKind {
+    PhkInline,
+    PhkNamedInline,
+    PhkSharedNormal,
+    PhkSharedNoInline,
+    PhkSharedColdNoInline,
+    PhkNormal,
+    PhkNoInline,
+    PhkNamedNormal,
+}
+
+/// Out-of-band placeholder target recorded at an exact byte offset in a `ParText` buffer.
+pub data ParPatchKind {
+    PpkStruct(Int),
+    PpkMeta(Int),
+    PpkHelper(Int),
+    PpkRcAgg(Int),
+    PpkRcReset(Int),
+    PpkFmtI64Tail,
+    PpkPackedHeader(Int, Int, Int, Bool), // (localDescIdx, initRc, cls, mayCycle)
+    PpkPackedMeta32(Int, Int, Bool),      // (localDescIdx, cls, mayCycle)
+}
+
+pub data ParPatch {
+    ppOff: Int,
+    ppKind: ParPatchKind,
+}
+
+/// Structured out-of-band IR text: literal bytes + strictly non-decreasing patch offsets.
+pub data ParText {
+    ptRaw: String,
+    ptPatches: ImmArray ParPatch,
+}
+
+/// Typed reference to a compiler-generated LLVM symbol or struct/header operand:
+/// either a canonical sequential string or an out-of-band parallel patch kind.
+pub data ParSymRef {
+    PsrCanon(String),
+    PsrPatch(ParPatchKind),
+}
+
+/// Typed reference to an LLVM metadata operand (`!tbaa`, `!range`, `!prof`):
+/// carries the canonical semantic key (for order-independent helper dedup keys) alongside
+/// either the canonical `"!N"` operand or the worker-local metadata index.
+pub data MetaRef {
+    MrEmpty,
+    MrCanon(String, String), // (operand "!12", semanticKey)
+    MrPar(Int, String),      // (localMetaId, semanticKey)
+}
+
+pub def metaRefIsEmpty(mr: MetaRef): Bool = match mr {
+    MrEmpty -> true,
+    _ -> false,
+}
+
+pub def metaRefKey(mr: MetaRef): String = match mr {
+    MrEmpty -> "",
+    MrCanon(_, k) -> k,
+    MrPar(_, k) -> k,
+}
+
+pub def metaRefCanonStr(mr: MetaRef): String = match mr {
+    MrEmpty -> "",
+    MrCanon(s, _) -> s,
+    MrPar(_, _) -> "",
+}
+
+pub def symRefCanonStr(r: ParSymRef): String = match r {
+    PsrCanon(s) -> s,
+    PsrPatch(_) -> "",
+}
+
+pub def symRefSpace(r: ParSymRef): String = match r {
+    PsrCanon(s) ->
+        if (strLen(s) > 0 && (strByteAt(s, 0) == 37 || strByteAt(s, 0) == 64)) "" else " ",
+    PsrPatch(PpkPackedHeader(_, _, _, _)) -> " ",
+    PsrPatch(PpkPackedMeta32(_, _, _)) -> " ",
+    PsrPatch(_) -> "",
+}
+
+pub def emptyParPatch(): ParPatch = ParPatch { ppOff: 0, ppKind: PpkFmtI64Tail }
+
+pub def emptyParPatchArray(): ImmArray ParPatch = arrayFreeze(arrayNew(0, emptyParPatch()))
+
+pub def parTextLit(s: String): ParText = ParText { ptRaw: s, ptPatches: emptyParPatchArray() }
+
+pub def parTextEmpty(): ParText = parTextLit("")
+
+pub def pushParPatch(buf: Bytes, patchesOpt: Option (Vec ParPatch), pk: ParPatchKind): Void =
+    match patchesOpt {
+        Some(ps) -> vecPush(ps, ParPatch { ppOff: bytesLen(buf), ppKind: pk }),
+        None -> (),
+    }
+
+pub def pushSymRef(buf: Bytes, patchesOpt: Option (Vec ParPatch), r: ParSymRef): Void =
+    match r {
+        PsrCanon(s) -> bytesPushStr(buf, s),
+        PsrPatch(pk) -> pushParPatch(buf, patchesOpt, pk),
+    }
+
+pub def pushMetaRef(buf: Bytes, patchesOpt: Option (Vec ParPatch), mr: MetaRef): Void =
+    match mr {
+        MrEmpty -> (),
+        MrCanon(s, _) -> bytesPushStr(buf, s),
+        MrPar(id, _) -> pushParPatch(buf, patchesOpt, PpkMeta(id)),
+    }
+
+def vecToImmArray(v: Vec a, dummy: a): ImmArray a = {
+    let n = vecLen(v);
+    let arr = arrayNew(n, dummy);
+    let i = cell 0;
+    while (@i < n) {
+        let k = @i;
+        arraySet(arr, k, vecGetOr(v, k, dummy));
+        i <- k + 1
+    };
+    arrayFreeze(arr)
+}
+
+/// Build a `ParText` for a TBAA node referencing one parent `MetaRef`:
+/// `prefix + parent + suffix` with zero byte scanning.
+pub def parTextWithMeta1(prefix: String, m1: MetaRef, suffix: String): ParText = {
+    let b = bytesNew();
+    let ps: Vec ParPatch = vecNew();
+    bytesPushStr(b, prefix);
+    pushMetaRef(b, Some(ps), m1);
+    bytesPushStr(b, suffix);
+    ParText { ptRaw: bytesToString(b), ptPatches: vecToImmArray(ps, emptyParPatch()) }
+}
+
+/// Build a `ParText` for a TBAA tag node referencing two `MetaRef`s:
+/// `prefix + m1 + mid + m2 + suffix` with zero byte scanning.
+pub def parTextWithMeta2(prefix: String, m1: MetaRef, mid: String, m2: MetaRef, suffix: String): ParText = {
+    let b = bytesNew();
+    let ps: Vec ParPatch = vecNew();
+    bytesPushStr(b, prefix);
+    pushMetaRef(b, Some(ps), m1);
+    bytesPushStr(b, mid);
+    pushMetaRef(b, Some(ps), m2);
+    bytesPushStr(b, suffix);
+    ParText { ptRaw: bytesToString(b), ptPatches: vecToImmArray(ps, emptyParPatch()) }
+}
+
+/// Shift and append out-of-band patch offsets from a sub-buffer starting at `baseOff`
+/// into `dst`, preserving monotonic bounds `[baseOff, totalLen]` via `parCodegenShiftPatchOffset`.
+pub def appendShiftedPatches(
+    dst: Vec ParPatch,
+    baseOff: Int,
+    totalLen: Int,
+    srcOpt: Option (Vec ParPatch)
+): Void =
+    match srcOpt {
+        None -> (),
+        Some(vs) -> {
+            let n = vecLen(vs);
+            let dummy = emptyParPatch();
+            let i = cell 0;
+            while (@i < n) {
+                let p = vecGetOr(vs, @i, dummy);
+                let shifted =
+                    if (baseOff >= 0 && p.ppOff >= 0 && totalLen >= baseOff && p.ppOff <= totalLen - baseOff)
+                        parCodegenShiftPatchOffset(baseOff, p.ppOff, totalLen)
+                    else p.ppOff;
+                vecPush(dst, ParPatch { ppOff: shifted, ppKind: p.ppKind });
+                i <- @i + 1
+            }
+        },
+    }
+
+pub def parPatchesToImmArray(v: Vec ParPatch): ImmArray ParPatch =
+    if (vecLen(v) == 0) emptyParPatchArray()
+    else vecToImmArray(v, emptyParPatch())
+
+pub data ParAdtZeroDef {
+    pazdKey: String,
+    pazdRawSym: String,
+    pazdFullTy: String,
+    pazdFullVal: String,
+}
+
+pub data ParStaticClsDef {
+    pscdEntryName: String,
+    pscdRawSym: String,
+    pscdFnSym: String,
+}
+
+pub data ParClsThunkDef {
+    pctdEntryName: String,
+    pctdThunkRaw: String,
+    pctdRetPrefix: String,
+    pctdSigAndBody: ParText,
+    pctdTargetSym: String,
+}
+
+pub data ParMetaDef {
+    pmdKey: String,
+    pmdBody: ParText,
+}
+
+pub data ParHelperDef {
+    phdKind: ParHelperKind,
+    phdKey: String,
+    phdName: String,
+    phdResult: String,
+    phdParams: String,
+    phdBody: ParText,
+}
+
+pub data ParRcAggDef {
+    pradKey: String,
+    pradLlvmTy: String,
+    pradIsDrop: Bool,
+    pradBody: ParText,
+}
+
+pub data ParRcResetDef {
+    prrdKey: String,
+    prrdBody: ParText,
+}
+
+pub data ParRcDescDef {
+    prddKey: String,
+    prddFixedBytes: Int,
+    prddFlatSharedNames: Option (String, String),
+    prddDropBody: ParText,
+    prddVisitBody: ParText,
+}
+
+pub data ParCodegenOp {
+    PcoStr(Int),
+    PcoNullaryTag(Int),
+    PcoAdtZero(Int),
+    PcoStaticCls(Int),
+    PcoClsThunk(Int),
+    PcoStruct(Int),
+    PcoMeta(Int),
+    PcoHelperAlloc(Int),
+    PcoHelperFlush(Int),
+    PcoRcAggBegin(String),
+    PcoRcAgg(Int),
+    PcoRcResetBegin(String),
+    PcoRcReset(Int),
+    PcoRcDescBegin(String),
+    PcoRcDesc(Int),
+    PcoFmtI64Tail,
+    PcoCbTrampoline(String),
+    PcoIntrinDecl(String, String),
+    PcoFnEnd(Int),
+}
+
+pub data ParCodegenLog {
+    pclOpsRev: Cell (List ParCodegenOp),
+    pclStrs: Vec (String, String), // (literalValue, canonicalRawSym)
+    pclAdtZeros: Vec ParAdtZeroDef,
+    pclStaticCls: Vec ParStaticClsDef,
+    pclClsThunks: Vec ParClsThunkDef,
+    pclStructs: Vec String,
+    pclMetas: Vec ParMetaDef,
+    pclHelpers: Vec ParHelperDef,
+    pclRcAggs: Vec ParRcAggDef,
+    pclRcResets: Vec ParRcResetDef,
+    pclRcDescs: Vec ParRcDescDef,
+    pclFmtI64Tail: Cell Bool,
+}
+
+pub data ParChunkLogSnap {
+    pclsOps: List ParCodegenOp,
+    pclsStrs: ImmArray (String, String),
+    pclsAdtZeros: ImmArray ParAdtZeroDef,
+    pclsStaticCls: ImmArray ParStaticClsDef,
+    pclsClsThunks: ImmArray ParClsThunkDef,
+    pclsStructs: ImmArray String,
+    pclsMetas: ImmArray ParMetaDef,
+    pclsHelpers: ImmArray ParHelperDef,
+    pclsRcAggs: ImmArray ParRcAggDef,
+    pclsRcResets: ImmArray ParRcResetDef,
+    pclsRcDescs: ImmArray ParRcDescDef,
+    pclsFmtI64Tail: Bool,
+}
+
+pub def emptyParAdtZeroDef(): ParAdtZeroDef =
+    ParAdtZeroDef { pazdKey: "", pazdRawSym: "", pazdFullTy: "", pazdFullVal: "" }
+
+pub def emptyParStaticClsDef(): ParStaticClsDef =
+    ParStaticClsDef { pscdEntryName: "", pscdRawSym: "", pscdFnSym: "" }
+
+pub def emptyParClsThunkDef(): ParClsThunkDef =
+    ParClsThunkDef { pctdEntryName: "", pctdThunkRaw: "", pctdRetPrefix: "", pctdSigAndBody: parTextEmpty(), pctdTargetSym: "" }
+
+pub def emptyParMetaDef(): ParMetaDef =
+    ParMetaDef { pmdKey: "", pmdBody: parTextEmpty() }
+
+pub def emptyParHelperDef(): ParHelperDef =
+    ParHelperDef { phdKind: PhkInline, phdKey: "", phdName: "", phdResult: "", phdParams: "", phdBody: parTextEmpty() }
+
+pub def emptyParRcAggDef(): ParRcAggDef =
+    ParRcAggDef { pradKey: "", pradLlvmTy: "", pradIsDrop: false, pradBody: parTextEmpty() }
+
+pub def emptyParRcResetDef(): ParRcResetDef =
+    ParRcResetDef { prrdKey: "", prrdBody: parTextEmpty() }
+
+pub def emptyParRcDescDef(): ParRcDescDef =
+    ParRcDescDef { prddKey: "", prddFixedBytes: 0, prddFlatSharedNames: None, prddDropBody: parTextEmpty(), prddVisitBody: parTextEmpty() }
+
+pub def newParCodegenLog(): ParCodegenLog = ParCodegenLog {
+    pclOpsRev: cell Nil,
+    pclStrs: vecNew(),
+    pclAdtZeros: vecNew(),
+    pclStaticCls: vecNew(),
+    pclClsThunks: vecNew(),
+    pclStructs: vecNew(),
+    pclMetas: vecNew(),
+    pclHelpers: vecNew(),
+    pclRcAggs: vecNew(),
+    pclRcResets: vecNew(),
+    pclRcDescs: vecNew(),
+    pclFmtI64Tail: cell false,
+}
+
+pub def freezeParCodegenLog(log: ParCodegenLog): ParChunkLogSnap = ParChunkLogSnap {
+    pclsOps: listRev(@log.pclOpsRev),
+    pclsStrs: vecToImmArray(log.pclStrs, ("", "")),
+    pclsAdtZeros: vecToImmArray(log.pclAdtZeros, emptyParAdtZeroDef()),
+    pclsStaticCls: vecToImmArray(log.pclStaticCls, emptyParStaticClsDef()),
+    pclsClsThunks: vecToImmArray(log.pclClsThunks, emptyParClsThunkDef()),
+    pclsStructs: vecToImmArray(log.pclStructs, ""),
+    pclsMetas: vecToImmArray(log.pclMetas, emptyParMetaDef()),
+    pclsHelpers: vecToImmArray(log.pclHelpers, emptyParHelperDef()),
+    pclsRcAggs: vecToImmArray(log.pclRcAggs, emptyParRcAggDef()),
+    pclsRcResets: vecToImmArray(log.pclRcResets, emptyParRcResetDef()),
+    pclsRcDescs: vecToImmArray(log.pclRcDescs, emptyParRcDescDef()),
+    pclsFmtI64Tail: @log.pclFmtI64Tail,
+}
+
+pub def parLogStr(log: ParCodegenLog, s: String, rawSym: String): Void = {
+    let id = vecLen(log.pclStrs);
+    vecPush(log.pclStrs, (s, rawSym));
+    log.pclOpsRev <- Cons(PcoStr(id), @log.pclOpsRev)
+}
+
+pub def parLogNullaryTag(log: ParCodegenLog, tag: Int): Void = {
+    log.pclOpsRev <- Cons(PcoNullaryTag(tag), @log.pclOpsRev)
+}
+
+pub def parLogAdtZero(log: ParCodegenLog, key: String, rawSym: String, fullTy: String, fullVal: String): Void = {
+    let id = vecLen(log.pclAdtZeros);
+    vecPush(log.pclAdtZeros, ParAdtZeroDef { pazdKey: key, pazdRawSym: rawSym, pazdFullTy: fullTy, pazdFullVal: fullVal });
+    log.pclOpsRev <- Cons(PcoAdtZero(id), @log.pclOpsRev)
+}
+
+pub def parLogStaticCls(log: ParCodegenLog, entryName: String, rawSym: String, fnSym: String): Void = {
+    let id = vecLen(log.pclStaticCls);
+    vecPush(log.pclStaticCls, ParStaticClsDef { pscdEntryName: entryName, pscdRawSym: rawSym, pscdFnSym: fnSym });
+    log.pclOpsRev <- Cons(PcoStaticCls(id), @log.pclOpsRev)
+}
+
+pub def parLogClsThunk(
+    log: ParCodegenLog, entryName: String, thunkRaw: String, retPrefix: String, sigAndBody: ParText, targetSym: String
+): Void = {
+    let id = vecLen(log.pclClsThunks);
+    vecPush(log.pclClsThunks, ParClsThunkDef {
+        pctdEntryName: entryName,
+        pctdThunkRaw: thunkRaw,
+        pctdRetPrefix: retPrefix,
+        pctdSigAndBody: sigAndBody,
+        pctdTargetSym: targetSym,
+    });
+    log.pclOpsRev <- Cons(PcoClsThunk(id), @log.pclOpsRev)
+}
+
+pub def parLogStruct(log: ParCodegenLog, llvmTy: String): ParSymRef = {
+    let id = vecLen(log.pclStructs);
+    vecPush(log.pclStructs, llvmTy);
+    log.pclOpsRev <- Cons(PcoStruct(id), @log.pclOpsRev);
+    PsrPatch(PpkStruct(id))
+}
+
+pub def parLogMeta(log: ParCodegenLog, key: String, body: ParText): MetaRef = {
+    let id = vecLen(log.pclMetas);
+    vecPush(log.pclMetas, ParMetaDef { pmdKey: key, pmdBody: body });
+    log.pclOpsRev <- Cons(PcoMeta(id), @log.pclOpsRev);
+    MrPar(id, key)
+}
+
+pub def parLogHelperBegin(
+    log: ParCodegenLog, kind: ParHelperKind, key: String, name: String, result: String, params: String
+): (Int, ParSymRef) = {
+    let id = vecLen(log.pclHelpers);
+    vecPush(log.pclHelpers, ParHelperDef {
+        phdKind: kind, phdKey: key, phdName: name, phdResult: result, phdParams: params, phdBody: parTextEmpty(),
+    });
+    log.pclOpsRev <- Cons(PcoHelperAlloc(id), @log.pclOpsRev);
+    (id, PsrPatch(PpkHelper(id)))
+}
+
+pub def parLogHelperEnd(
+    log: ParCodegenLog, id: Int, kind: ParHelperKind, key: String, name: String, result: String, params: String, body: ParText
+): Void = {
+    vecSet(log.pclHelpers, id, ParHelperDef {
+        phdKind: kind, phdKey: key, phdName: name, phdResult: result, phdParams: params, phdBody: body,
+    });
+    log.pclOpsRev <- Cons(PcoHelperFlush(id), @log.pclOpsRev)
+}
+
+pub def parLogRcAggBegin(log: ParCodegenLog, key: String): Void = {
+    log.pclOpsRev <- Cons(PcoRcAggBegin(key), @log.pclOpsRev)
+}
+
+pub def parLogRcAgg(log: ParCodegenLog, key: String, llvmTy: String, isDrop: Bool, body: ParText): ParSymRef = {
+    let id = vecLen(log.pclRcAggs);
+    vecPush(log.pclRcAggs, ParRcAggDef { pradKey: key, pradLlvmTy: llvmTy, pradIsDrop: isDrop, pradBody: body });
+    log.pclOpsRev <- Cons(PcoRcAgg(id), @log.pclOpsRev);
+    PsrPatch(PpkRcAgg(id))
+}
+
+pub def parLogRcResetBegin(log: ParCodegenLog, key: String): Void = {
+    log.pclOpsRev <- Cons(PcoRcResetBegin(key), @log.pclOpsRev)
+}
+
+pub def parLogRcReset(log: ParCodegenLog, key: String, body: ParText): ParSymRef = {
+    let id = vecLen(log.pclRcResets);
+    vecPush(log.pclRcResets, ParRcResetDef { prrdKey: key, prrdBody: body });
+    log.pclOpsRev <- Cons(PcoRcReset(id), @log.pclOpsRev);
+    PsrPatch(PpkRcReset(id))
+}
+
+pub def parLogRcDescBegin(log: ParCodegenLog, key: String): Void = {
+    log.pclOpsRev <- Cons(PcoRcDescBegin(key), @log.pclOpsRev)
+}
+
+pub def parLogRcDesc(
+    log: ParCodegenLog, key: String, fixedBytes: Int, flatSharedNamesOpt: Option (String, String),
+    dropBody: ParText, visitBody: ParText
+): Int = {
+    let id = vecLen(log.pclRcDescs);
+    vecPush(log.pclRcDescs, ParRcDescDef {
+        prddKey: key,
+        prddFixedBytes: fixedBytes,
+        prddFlatSharedNames: flatSharedNamesOpt,
+        prddDropBody: dropBody,
+        prddVisitBody: visitBody,
+    });
+    log.pclOpsRev <- Cons(PcoRcDesc(id), @log.pclOpsRev);
+    id
+}
+
+pub def parLogFmtI64Tail(log: ParCodegenLog): ParSymRef = {
+    if (!@log.pclFmtI64Tail) {
+        log.pclFmtI64Tail <- true;
+        log.pclOpsRev <- Cons(PcoFmtI64Tail, @log.pclOpsRev)
+    };
+    PsrPatch(PpkFmtI64Tail)
+}
+
+pub def parLogCbTrampoline(log: ParCodegenLog, fnName: String): Void = {
+    log.pclOpsRev <- Cons(PcoCbTrampoline(fnName), @log.pclOpsRev)
+}
+
+pub def parLogIntrinDecl(log: ParCodegenLog, symName: String, declLine: String): Void = {
+    log.pclOpsRev <- Cons(PcoIntrinDecl(symName, declLine), @log.pclOpsRev)
+}
+
+pub def parLogFnEnd(log: ParCodegenLog, fnIdx: Int): Void = {
+    log.pclOpsRev <- Cons(PcoFnEnd(fnIdx), @log.pclOpsRev)
+}
+
+pub data ParChunkRemap {
+    pcrStructs: MutArray String,
+    pcrMetas: MutArray String,
+    pcrHelpers: MutArray String,
+    pcrRcAggs: MutArray String,
+    pcrRcResets: MutArray String,
+    pcrRcDescs: MutArray Int,
+    pcrFmtI64Tail: Cell String,
+}
+
+pub def newParChunkRemap(snap: ParChunkLogSnap): ParChunkRemap = ParChunkRemap {
+    pcrStructs: arrayNew(immArrayLen(snap.pclsStructs), ""),
+    pcrMetas: arrayNew(immArrayLen(snap.pclsMetas), ""),
+    pcrHelpers: arrayNew(immArrayLen(snap.pclsHelpers), ""),
+    pcrRcAggs: arrayNew(immArrayLen(snap.pclsRcAggs), ""),
+    pcrRcResets: arrayNew(immArrayLen(snap.pclsRcResets), ""),
+    pcrRcDescs: arrayNew(immArrayLen(snap.pclsRcDescs), 0),
+    pcrFmtI64Tail: cell "",
+}
+
+pub data ParTokenFallback {
+    ptfResolveStruct: Int -> String,
+    ptfResolveMeta: Int -> String,
+    ptfResolveHelper: Int -> String,
+    ptfResolveRcAgg: Int -> String,
+    ptfResolveRcReset: Int -> String,
+    ptfResolveFmtI64Tail: () -> String,
+    ptfResolveDesc: Int -> Int,
+}
+
+def resolveParPatch(pk: ParPatchKind, remap: ParChunkRemap, fb: ParTokenFallback): String =
+    match pk {
+        PpkStruct(id) -> {
+            let s = arrayGet(remap.pcrStructs, id);
+            if (strLen(s) > 0) s else (fb.ptfResolveStruct)(id)
+        },
+        PpkMeta(id) -> {
+            let s = arrayGet(remap.pcrMetas, id);
+            if (strLen(s) > 0) s else (fb.ptfResolveMeta)(id)
+        },
+        PpkHelper(id) -> {
+            let s = arrayGet(remap.pcrHelpers, id);
+            if (strLen(s) > 0) s else (fb.ptfResolveHelper)(id)
+        },
+        PpkRcAgg(id) -> {
+            let s = arrayGet(remap.pcrRcAggs, id);
+            if (strLen(s) > 0) s else (fb.ptfResolveRcAgg)(id)
+        },
+        PpkRcReset(id) -> {
+            let s = arrayGet(remap.pcrRcResets, id);
+            if (strLen(s) > 0) s else (fb.ptfResolveRcReset)(id)
+        },
+        PpkFmtI64Tail -> {
+            let s = @remap.pcrFmtI64Tail;
+            if (strLen(s) > 0) s else (fb.ptfResolveFmtI64Tail)()
+        },
+        PpkPackedHeader(lid, initRc, cls, mc) -> {
+            let rawDescId = arrayGet(remap.pcrRcDescs, lid);
+            let descId = if (rawDescId > 0) rawDescId else (fb.ptfResolveDesc)(lid);
+            intToStr(rcCodegenPackHeader(initRc, cls, mc, false, descId))
+        },
+        PpkPackedMeta32(lid, cls, mc) -> {
+            let rawDescId = arrayGet(remap.pcrRcDescs, lid);
+            let descId = if (rawDescId > 0) rawDescId else (fb.ptfResolveDesc)(lid);
+            intToStr(rcCodegenPackMeta32(cls, mc, false, descId))
+        },
+    }
+
+/// Splice a `ParText` strictly via its monotonic out-of-band patch offsets (`ptPatches`),
+/// with ZERO byte inspection of `ptRaw`.
+pub def spliceParText(pt: ParText, remap: ParChunkRemap, fb: ParTokenFallback): String = {
+    let nPatches = immArrayLen(pt.ptPatches);
+    if (nPatches == 0) pt.ptRaw
+    else {
+        let raw = pt.ptRaw;
+        let rawLen = strLen(raw);
+        let out = bytesNew();
+        let prev = cell 0;
+        let i = cell 0;
+        while (@i < nPatches) {
+            let p = immArrayGet(pt.ptPatches, @i);
+            let curPrev = @prev;
+            let off = if (p.ppOff < curPrev) curPrev else if (p.ppOff > rawLen) rawLen else p.ppOff;
+            let (segLen, nextPrev) = parCodegenAdvanceSpliceCursor(curPrev, off, rawLen);
+            if (segLen > 0) bytesPushStr(out, strSlice(raw, curPrev, nextPrev));
+            bytesPushStr(out, resolveParPatch(p.ppKind, remap, fb));
+            prev <- nextPrev;
+            i <- @i + 1
+        };
+        if (@prev < rawLen) bytesPushStr(out, strSlice(raw, @prev, rawLen));
+        bytesToString(out)
+    }
+}

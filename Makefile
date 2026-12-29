@@ -108,7 +108,7 @@ all: stage2
 dev: | $(BUILD_DIR)
 	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
 	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) $(RUNTIME_STAGE0_LIB); fi
-	$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
+	$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -242,11 +242,11 @@ $(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.o $(RUNTIME_STAGE0_LIB)
 
 stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
-$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
-	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
+$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock scripts/stage0_build.py | $(BUILD_DIR)
+	$(PYTHON) scripts/stage0_build.py "$(STAGE0)" build -e -o $(BUILD_DIR)/stage1.ll
 
-$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(STAGE0_RUNTIME_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock | $(BUILD_DIR)
-	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(STAGE0_RUNTIME) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
+$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(STAGE0_RUNTIME_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock scripts/stage0_build.py | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(STAGE0)" build --runtime $(STAGE0_RUNTIME) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 

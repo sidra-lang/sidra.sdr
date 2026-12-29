@@ -8,12 +8,19 @@
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listLen, listMap, listRev, listAppend}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapContains, mapEntries, mapKeys, mapForEach}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapContains, mapEntries, mapKeys, mapForEach, mapLen}
 use std.vec.{vecToList}
+use par_pool.{computeChunkLayout, parMapChunksWithInit, immortalizeParReadOnly}
+use host_ffi.resolveWorkerMaxJobs
 use builtins.{isFreestandingMode}
 use ast.{sortUniqueStrings}
-use core.ir.{CoreProgram, FunDef, GlobalValDef}
-use core.escape.inline_cell.{InlineCellPlan, emptyInlineCellPlan}
+use infer.{AdtInfo}
+use core.ir.{
+    CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopedAllocPlan,
+    ContainerPlan, ContainerGroup, ScopeRegion
+}
+use core.layout.{newLayoutEnv}
+use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan}
 use core.rc.kernel.{rcIncGlobalFlagsSound, rcIncDirtyWriteSummarySound, rcIncPinnedParamSound}
 use core.rc.normalize.{normalizeDirectLocalArgsInProg}
 use core.rc.classify.{RcClassifyCtx, buildRcClassifyCtxWithMode, buildRcClassifyCtxWithOverrides}
@@ -63,6 +70,277 @@ pub def emptyRcCodegenMeta(): RcCodegenMeta = RcCodegenMeta {
     rcmNonSendGlobals: mapNew(),
 }
 
+data FrozenContainerPlan {
+    fcpGroups: List ContainerGroup,
+    fcpBorrowParam: Option Int,
+    fcpStackCells: List String,
+    fcpBufferField: Option Int,
+    fcpOwnedCells: List String,
+    fcpOwnedValues: List String,
+    fcpStackNames: List String,
+    fcpOwnedNames: List String,
+    fcpMoveNames: List String,
+}
+
+data ParPerceusSnapshot {
+    ppsAdtReg: List (String, AdtInfo),
+    ppsExterns: List (String, ExternDef),
+    ppsTrustedSendAdts: List String,
+    ppsFnNames: List String,
+    ppsRecAdts: List String,
+    ppsInlineCycleAdts: List String,
+    ppsFnStackVars: List (String, List String),
+    ppsFnScopedAllocs: List (String, List (String, ScopedAllocPlan)),
+    ppsRegionScopes: List (String, List (String, ScopeRegion)),
+    ppsContainerPlans: List (String, FrozenContainerPlan),
+    ppsRegionCallees: List (String, ScopeRegion),
+    ppsInlineSpecs: List (String, InlineCellAdtSpec),
+    ppsInlineDeferredCells: List (String, List String),
+    ppsFnHasStack: List String,
+    ppsGlobalDeepImm: List (String, Bool),
+    ppsGlobalNonSend: List (String, Bool),
+    ppsMtReachable: Option (List String),
+    ppsTrustedSendFieldKeys: List String,
+    ppsTrustedSendFieldBailout: Bool,
+    ppsHasConc: Bool,
+    ppsHasGcPin: Bool,
+    ppsHasMtGlobal: Bool,
+    ppsHasExports: Bool,
+    ppsIsIncDev: Bool,
+    ppsHasL3Eff: Bool,
+    ppsFnParamModes: List (String, List BorrowMode),
+    ppsFnPinnedBorrowed: List (String, List Bool),
+    ppsClosureEntries: List String,
+    ppsFnWritesRcCell: List String,
+    ppsCyclicFns: List String,
+    ppsFnDirectLocalCells: List (String, List String),
+}
+
+def buildParPerceusSnapshot(clsCtx: RcClassifyCtx, borrows: RcBorrowTable): ParPerceusSnapshot = {
+    let prog = clsCtx.rccProg;
+    let esc = prog.coreEscape;
+    let fnStackRev: Cell (List (String, List String)) = cell Nil;
+    mapForEach(esc.escFnStackVars, (fnm, m) -> fnStackRev <- Cons((fnm, vecToList(mapKeys(m))), @fnStackRev));
+    let fnScopedRev: Cell (List (String, List (String, ScopedAllocPlan))) = cell Nil;
+    mapForEach(esc.escFnScopedAllocs, (fnm, m) -> fnScopedRev <- Cons((fnm, vecToList(mapEntries(m))), @fnScopedRev));
+    let contRev: Cell (List (String, FrozenContainerPlan)) = cell Nil;
+    mapForEach(esc.escContainerPlans, (fnm, cp: ContainerPlan) ->
+        contRev <- Cons((fnm, FrozenContainerPlan {
+            fcpGroups: cp.cpGroups,
+            fcpBorrowParam: cp.cpBorrowParam,
+            fcpStackCells: vecToList(mapKeys(cp.cpStackCells)),
+            fcpBufferField: cp.cpBufferField,
+            fcpOwnedCells: vecToList(mapKeys(cp.cpOwnedCells)),
+            fcpOwnedValues: vecToList(mapKeys(cp.cpOwnedValues)),
+            fcpStackNames: cp.cpStackNames,
+            fcpOwnedNames: cp.cpOwnedNames,
+            fcpMoveNames: cp.cpMoveNames,
+        }), @contRev)
+    );
+    let directCellsRev: Cell (List (String, List String)) = cell Nil;
+    mapForEach(borrows.rbtFnDirectLocalCells, (fnm, m) ->
+        if (mapLen(m) > 0) directCellsRev <- Cons((fnm, vecToList(mapKeys(m))), @directCellsRev)
+    );
+    let defCellsRev: Cell (List (String, List String)) = cell Nil;
+    mapForEach(clsCtx.rccInlinePlan.icpDeferredCells, (fnm, m) ->
+        if (mapLen(m) > 0) defCellsRev <- Cons((fnm, vecToList(mapKeys(m))), @defCellsRev)
+    );
+    ParPerceusSnapshot {
+        ppsAdtReg: vecToList(mapEntries(prog.coreAdtReg)),
+        ppsExterns: vecToList(mapEntries(prog.coreExterns)),
+        ppsTrustedSendAdts: vecToList(mapKeys(prog.coreTrustedSendAdts)),
+        ppsFnNames: vecToList(mapKeys(clsCtx.rccFnNameSet)),
+        ppsRecAdts: vecToList(mapKeys(esc.escRecAdts)),
+        ppsInlineCycleAdts: vecToList(mapKeys(esc.escInlineCycleAdts)),
+        ppsFnStackVars: listRev(@fnStackRev),
+        ppsFnScopedAllocs: listRev(@fnScopedRev),
+        ppsRegionScopes: vecToList(mapEntries(esc.escRegionScopes)),
+        ppsContainerPlans: listRev(@contRev),
+        ppsRegionCallees: vecToList(mapEntries(clsCtx.rccRegionFns)),
+        ppsInlineSpecs: vecToList(mapEntries(clsCtx.rccInlinePlan.icpSpecs)),
+        ppsInlineDeferredCells: listRev(@defCellsRev),
+        ppsFnHasStack: vecToList(mapKeys(esc.escFnHasStack)),
+        ppsGlobalDeepImm: vecToList(mapEntries(clsCtx.rccGlobalDeepImm)),
+        ppsGlobalNonSend: vecToList(mapEntries(clsCtx.rccGlobalNonSend)),
+        ppsMtReachable: match clsCtx.rccMtReachable { Some(m) -> Some(vecToList(mapKeys(m))), None -> None },
+        ppsTrustedSendFieldKeys: vecToList(mapKeys(clsCtx.rccTrustedSendFieldKeys)),
+        ppsTrustedSendFieldBailout: clsCtx.rccTrustedSendFieldBailout,
+        ppsHasConc: clsCtx.rccProgramHasConc,
+        ppsHasGcPin: clsCtx.rccProgramHasGcPin,
+        ppsHasMtGlobal: clsCtx.rccProgramHasMtGlobal,
+        ppsHasExports: clsCtx.rccHasExternalExports,
+        ppsIsIncDev: clsCtx.rccIsIncrementalDev,
+        ppsHasL3Eff: clsCtx.rccProgramHasL3Eff,
+        ppsFnParamModes: vecToList(mapEntries(borrows.rbtFnParamModes)),
+        ppsFnPinnedBorrowed: vecToList(mapEntries(borrows.rbtFnPinnedBorrowed)),
+        ppsClosureEntries: vecToList(mapKeys(borrows.rbtClosureEntries)),
+        ppsFnWritesRcCell: vecToList(mapKeys(borrows.rbtFnWritesRcCell)),
+        ppsCyclicFns: vecToList(mapKeys(borrows.rbtCyclicFns)),
+        ppsFnDirectLocalCells: listRev(@directCellsRev),
+    }
+}
+
+def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTable) = {
+    let wAdt: Map String AdtInfo = mapWithCapacity(listLen(snap.ppsAdtReg) + 16);
+    forEach(snap.ppsAdtReg, ((k, v)) -> mapInsert(wAdt, k, v));
+    let wExt: Map String ExternDef = mapWithCapacity(listLen(snap.ppsExterns) + 16);
+    forEach(snap.ppsExterns, ((k, v)) -> mapInsert(wExt, k, v));
+    let wTrustedSend: Map String Bool = mapWithCapacity(listLen(snap.ppsTrustedSendAdts) + 8);
+    forEach(snap.ppsTrustedSendAdts, k -> mapInsert(wTrustedSend, k, true));
+    let wFnNameSet: Map String Bool = mapWithCapacity(listLen(snap.ppsFnNames) + 16);
+    forEach(snap.ppsFnNames, k -> mapInsert(wFnNameSet, k, true));
+    let wRecAdts: Map String Bool = mapWithCapacity(listLen(snap.ppsRecAdts) + 16);
+    forEach(snap.ppsRecAdts, k -> mapInsert(wRecAdts, k, true));
+    let wInlineCycle: Map String Bool = mapWithCapacity(listLen(snap.ppsInlineCycleAdts) + 16);
+    forEach(snap.ppsInlineCycleAdts, k -> mapInsert(wInlineCycle, k, true));
+    let wFnStackVars: Map String (Map String Bool) = mapWithCapacity(listLen(snap.ppsFnStackVars) + 16);
+    forEach(snap.ppsFnStackVars, ((fnm, ks)) -> {
+        let m: Map String Bool = mapWithCapacity(listLen(ks) + 4);
+        forEach(ks, k -> mapInsert(m, k, true));
+        mapInsert(wFnStackVars, fnm, m)
+    });
+    let wFnScopedAllocs: Map String (Map String ScopedAllocPlan) = mapWithCapacity(listLen(snap.ppsFnScopedAllocs) + 16);
+    forEach(snap.ppsFnScopedAllocs, ((fnm, es)) -> {
+        let m: Map String ScopedAllocPlan = mapWithCapacity(listLen(es) + 4);
+        forEach(es, ((k, v)) -> mapInsert(m, k, v));
+        mapInsert(wFnScopedAllocs, fnm, m)
+    });
+    let wRegionScopes: Map String (List (String, ScopeRegion)) = mapWithCapacity(listLen(snap.ppsRegionScopes) + 8);
+    forEach(snap.ppsRegionScopes, ((k, v)) -> mapInsert(wRegionScopes, k, v));
+    let wContPlans: Map String ContainerPlan = mapWithCapacity(listLen(snap.ppsContainerPlans) + 8);
+    forEach(snap.ppsContainerPlans, ((fnm, fcp)) -> {
+        let sc: Map String Bool = mapNew();
+        forEach(fcp.fcpStackCells, k -> mapInsert(sc, k, true));
+        let oc: Map String Bool = mapNew();
+        forEach(fcp.fcpOwnedCells, k -> mapInsert(oc, k, true));
+        let ov: Map String Bool = mapNew();
+        forEach(fcp.fcpOwnedValues, k -> mapInsert(ov, k, true));
+        mapInsert(wContPlans, fnm, ContainerPlan {
+            cpGroups: fcp.fcpGroups,
+            cpBorrowParam: fcp.fcpBorrowParam,
+            cpStackCells: sc,
+            cpBufferField: fcp.fcpBufferField,
+            cpOwnedCells: oc,
+            cpOwnedValues: ov,
+            cpStackNames: fcp.fcpStackNames,
+            cpOwnedNames: fcp.fcpOwnedNames,
+            cpMoveNames: fcp.fcpMoveNames,
+        })
+    });
+    let wRegionCallees: Map String ScopeRegion = mapWithCapacity(listLen(snap.ppsRegionCallees) + 8);
+    forEach(snap.ppsRegionCallees, ((k, v)) -> mapInsert(wRegionCallees, k, v));
+    let wInlineSpecs: Map String InlineCellAdtSpec = mapWithCapacity(listLen(snap.ppsInlineSpecs) + 8);
+    forEach(snap.ppsInlineSpecs, ((k, v)) -> mapInsert(wInlineSpecs, k, v));
+    let wInlineDefCells: Map String (Map String Bool) = mapWithCapacity(listLen(snap.ppsInlineDeferredCells) + 8);
+    forEach(snap.ppsInlineDeferredCells, ((fnm, ks)) -> {
+        let m: Map String Bool = mapWithCapacity(listLen(ks) + 4);
+        forEach(ks, k -> mapInsert(m, k, true));
+        mapInsert(wInlineDefCells, fnm, m)
+    });
+    let wFnHasStack: Map String Bool = mapWithCapacity(listLen(snap.ppsFnHasStack) + 8);
+    forEach(snap.ppsFnHasStack, k -> mapInsert(wFnHasStack, k, true));
+    let wGlobalDeepImm: Map String Bool = mapWithCapacity(listLen(snap.ppsGlobalDeepImm) + 8);
+    forEach(snap.ppsGlobalDeepImm, ((k, v)) -> mapInsert(wGlobalDeepImm, k, v));
+    let wGlobalNonSend: Map String Bool = mapWithCapacity(listLen(snap.ppsGlobalNonSend) + 8);
+    forEach(snap.ppsGlobalNonSend, ((k, v)) -> mapInsert(wGlobalNonSend, k, v));
+    let wMtReach: Option (Map String Bool) = match snap.ppsMtReachable {
+        None -> None,
+        Some(ks) -> {
+            let m: Map String Bool = mapWithCapacity(listLen(ks) + 16);
+            forEach(ks, k -> mapInsert(m, k, true));
+            Some(m)
+        },
+    };
+    let wTrustedSendFields: Map String Bool = mapWithCapacity(listLen(snap.ppsTrustedSendFieldKeys) + 8);
+    forEach(snap.ppsTrustedSendFieldKeys, k -> mapInsert(wTrustedSendFields, k, true));
+    let wLayout = newLayoutEnv(
+        wAdt, wRecAdts, wInlineCycle, true, isFreestandingMode(),
+        k -> mapContains(wInlineSpecs, k), mapNew(), mapNew()
+    );
+    let wEsc = EscapeInfo {
+        escRecAdts: wRecAdts,
+        escInlineCycleAdts: wInlineCycle,
+        escFnStackVars: wFnStackVars,
+        escFnHasStack: wFnHasStack,
+        escFnScopedAllocs: wFnScopedAllocs,
+        escContainerPlans: wContPlans,
+        escRegionScopes: wRegionScopes,
+        escRegionCallees: wRegionCallees,
+    };
+    let wProg = CoreProgram {
+        coreFns: mapNew(),
+        coreFnNames: Nil,
+        coreGlobals: Nil,
+        coreExterns: wExt,
+        coreExternNames: Nil,
+        coreCExports: Nil,
+        coreCtors: Nil,
+        coreAdtReg: wAdt,
+        coreAdtNames: Nil,
+        coreAdtInvs: mapNew(),
+        coreTrustedSendAdts: wTrustedSend,
+        corePubFns: mapNew(),
+        coreFnModOwner: mapNew(),
+        coreFnModifies: mapNew(),
+        coreEscape: wEsc,
+        coreVerifiedFns: mapNew(),
+        coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(),
+        coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil,
+        coreCtfeFolded: 0,
+        corePrunedGlobDeps: Nil,
+    };
+    let wCls = RcClassifyCtx {
+        rccProg: wProg,
+        rccFnNameSet: wFnNameSet,
+        rccLayout: wLayout,
+        rccInlinePlan: InlineCellPlan { icpSpecs: wInlineSpecs, icpDeferredCells: wInlineDefCells },
+        rccProgramHasConc: snap.ppsHasConc,
+        rccProgramHasGcPin: snap.ppsHasGcPin,
+        rccProgramHasMtGlobal: snap.ppsHasMtGlobal,
+        rccGlobalDeepImm: wGlobalDeepImm,
+        rccGlobalNonSend: wGlobalNonSend,
+        rccHasExternalExports: snap.ppsHasExports,
+        rccIsIncrementalDev: snap.ppsIsIncDev,
+        rccProgramHasL3Eff: snap.ppsHasL3Eff,
+        rccMtReachable: wMtReach,
+        rccTrustedSendFieldKeys: wTrustedSendFields,
+        rccTrustedSendFieldBailout: snap.ppsTrustedSendFieldBailout,
+        rccTypeKindMemo: mapWithCapacity(256),
+        rccTypeModeMemo: mapWithCapacity(256),
+        rccNonSendMemo: mapWithCapacity(256),
+        rccForeignPtrMemo: mapWithCapacity(256),
+        rccRegionFns: wRegionCallees,
+    };
+    let wParamModes: Map String (List BorrowMode) = mapWithCapacity(listLen(snap.ppsFnParamModes) + 16);
+    forEach(snap.ppsFnParamModes, ((k, v)) -> mapInsert(wParamModes, k, v));
+    let wPinned: Map String (List Bool) = mapWithCapacity(listLen(snap.ppsFnPinnedBorrowed) + 16);
+    forEach(snap.ppsFnPinnedBorrowed, ((k, v)) -> mapInsert(wPinned, k, v));
+    let wClsEntries: Map String Bool = mapWithCapacity(listLen(snap.ppsClosureEntries) + 16);
+    forEach(snap.ppsClosureEntries, k -> mapInsert(wClsEntries, k, true));
+    let wWritesCell: Map String Bool = mapWithCapacity(listLen(snap.ppsFnWritesRcCell) + 16);
+    forEach(snap.ppsFnWritesRcCell, k -> mapInsert(wWritesCell, k, true));
+    let wCyclic: Map String Bool = mapWithCapacity(listLen(snap.ppsCyclicFns) + 16);
+    forEach(snap.ppsCyclicFns, k -> mapInsert(wCyclic, k, true));
+    let wDirectCells: Map String (Map String Bool) = mapWithCapacity(listLen(snap.ppsFnDirectLocalCells) + 16);
+    forEach(snap.ppsFnDirectLocalCells, ((fnm, ks)) -> {
+        let m: Map String Bool = mapWithCapacity(listLen(ks) + 4);
+        forEach(ks, k -> mapInsert(m, k, true));
+        mapInsert(wDirectCells, fnm, m)
+    });
+    let wBorrows = RcBorrowTable {
+        rbtFnParamModes: wParamModes,
+        rbtFnPinnedBorrowed: wPinned,
+        rbtClosureEntries: wClsEntries,
+        rbtFnWritesRcCell: wWritesCell,
+        rbtCyclicFns: wCyclic,
+        rbtFnDirectLocalCells: wDirectCells,
+    };
+    (wCls, wBorrows)
+}
+
 def collectOwnedParamFns(prog: CoreProgram, borrows: RcBorrowTable): Map String Bool = {
     let ownedFns: Map String Bool = mapWithCapacity(64);
     mapForEach(prog.coreFns, (fnm, _) -> {
@@ -85,20 +363,60 @@ pub def runCoreRcPassWithExports(
         let borrows = inferRcBorrowsWithExports(clsCtx, devAllOwned, cliExportNames);
         let skipRcClsFvs: Map String Bool = mapNew();
         let ownedParamFns = collectOwnedParamFns(prog, borrows);
-        let newFns: Map String FunDef = mapWithCapacity(listLen(prog.coreFnNames) + 16);
-        // Consume each old `FunDef` from `prog.coreFns` one-by-one so its pre-Perceus AST is
-        // reclaimed immediately (avoiding simultaneous old + new Core IR residency); `perceus.sdr`
-        // queries `clsCtx.rccFnNameSet` instead of `prog.coreFns`.
-        forEach(prog.coreFnNames, fnm ->
-            match mapGet(prog.coreFns, fnm) {
-                Some(fd) -> {
-                    let _ = mapRemove(prog.coreFns, fnm);
-                    mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+        let nFns = listLen(prog.coreFnNames);
+        let newFns: Map String FunDef = mapWithCapacity(nFns + 16);
+        let maxJobs = resolveWorkerMaxJobs();
+        let (effWorkers, chunkSz) = computeChunkLayout(nFns, maxJobs);
+        if (effWorkers > 1 && nFns >= 64) {
+            // Consume each old `FunDef` from `prog.coreFns` into task list and clear the map
+            // immediately so pre-Perceus ASTs are reclaimed as each chunk finishes.
+            let snap = buildParPerceusSnapshot(clsCtx, borrows);
+            immortalizeParReadOnly(snap);
+            let tasksRev: Cell (List FunDef) = cell Nil;
+            forEach(prog.coreFnNames, fnm ->
+                match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let _ = mapRemove(prog.coreFns, fnm);
+                        tasksRev <- Cons(fd, @tasksRev)
+                    },
+                    None -> (),
+                }
+            );
+            mapClear(prog.coreFns);
+            let tasks = listRev(@tasksRev);
+            parMapChunksWithInit(
+                tasks,
+                effWorkers,
+                chunkSz,
+                _ -> initParPerceusWorker(snap),
+                (wState, fd) -> {
+                    let (wCls, wBorrows) = wState;
+                    let fnSkip: Map String Bool = mapNew();
+                    let fd2 = perceusTransformFn(wCls, wBorrows, fd, fnSkip);
+                    (fd.fnName, fd2, if (mapLen(fnSkip) == 0) Nil else vecToList(mapKeys(fnSkip)))
                 },
-                None -> (),
-            }
-        );
-        mapClear(prog.coreFns);
+                (_, _) -> (),
+                res -> {
+                    let (fnm, fd2, skips) = res;
+                    mapInsert(newFns, fnm, fd2);
+                    forEach(skips, k -> mapInsert(skipRcClsFvs, k, true))
+                }
+            )
+        } else {
+            // Consume each old `FunDef` from `prog.coreFns` one-by-one so its pre-Perceus AST is
+            // reclaimed immediately (avoiding simultaneous old + new Core IR residency); `perceus.sdr`
+            // queries `clsCtx.rccFnNameSet` instead of `prog.coreFns`.
+            forEach(prog.coreFnNames, fnm ->
+                match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let _ = mapRemove(prog.coreFns, fnm);
+                        mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
+                    },
+                    None -> (),
+                }
+            );
+            mapClear(prog.coreFns)
+        };
         let newGlobals = listMap(prog.coreGlobals, (g: GlobalValDef) ->
             perceusTransformGlobal(clsCtx, borrows, g, skipRcClsFvs)
         );
