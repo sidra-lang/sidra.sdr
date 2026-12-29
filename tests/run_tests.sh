@@ -32417,6 +32417,46 @@ pub def main(): Void = {
 EOF
 "$SIDRA_BIN" --no-project --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" "$T100_DIR/scc_fp_graph.sdr" -o "$T100_DIR/scc_fp_graph$EXE_EXT"
 assert_eq "p65_scc_fp_graph" "SCC_FP_GRAPH_OK" "$("$T100_DIR/scc_fp_graph$EXE_EXT")"
+
+# P1-1 generic IR deduplication regression:
+# 1) Terminating-branch-only match on an invariant `ForeignPtr`-bearing parameter (`inspectList`)
+#    must NOT trigger `joinrec` lowering (String and Bytes specializations merge into 1 IR def).
+# 2) Read-only borrowed traversal of a varying `ForeignPtr`-bearing parameter (`std.list.lenLoop`)
+#    must NOT trigger `joinrec` lowering under `-O2` (String and Bytes merge into 1 IR def).
+cat > "$T100_DIR/dedup_term_branch.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def inspectList(xs: List a, n: Int): Int =
+    if (n <= 0) match xs { Nil -> 10, Cons(_, _) -> 11 }
+    else inspectList(xs, n - 1)
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(inspectList(["x"], n) + inspectList([bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_borrowed_len.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use std.list.{listLen}
+pub def main(): Void =
+    printLn(intToStr(listLen(["x"]) + listLen([bytesNew()])))
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_term_branch.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_borrowed_len.ll" "$T100_DIR/dedup_borrowed_len.sdr"
+"$PYTHON" - "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_borrowed_len.ll" << 'PYEOF'
+import re, sys
+for path, sym in [
+    (sys.argv[1], "inspectList"),
+    (sys.argv[2], "inspectList"),
+    (sys.argv[3], "std.list.lenLoop"),
+]:
+    ir = open(path, encoding="utf-8").read()
+    defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert len(defs) == 1, f"expected 1 deduplicated {sym} definition in {path}, found {len(defs)}"
+print("OK: P6.5 terminating-branch and borrowed-traversal IR dedup verified")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.

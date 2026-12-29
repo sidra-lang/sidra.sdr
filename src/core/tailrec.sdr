@@ -28,7 +28,8 @@ use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVa
 use core.rc.kernel.{
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
     rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
-    rcTypeIsUnownedPtr, rcTailRecO2ShouldLower, rcTailRecInlineEligible
+    rcTypeIsUnownedPtr, rcTailRecParamNeedsDeferredDrop, rcTailRecHasDeadOwner,
+    rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
 use core.rc.classify.{adtTypeContainsForeignPtr, adtTypeContainsPtr}
 use codegen.trmc.{analyzeTrmcFunction}
@@ -790,17 +791,172 @@ def trForeignPtrBackedgeSafe(
     all(params, (p: VarDecl) -> !trTypeIsUnownedPtr(adtReg, fpMemo, ptrMemo, schemeBody(p.vscm)))
     && trTermForeignPtrBackedgeSafe(adtReg, fpMemo, ptrMemo, fnName, coreValBody)
 
-// Exhaustively detects whether a self-tail-recursive function introduces or consumes a
-// potentially-dead `ForeignPtr`-bearing owner (varying param, local binding, or
-// constructed/returned temp), excluding invariant params passed unchanged at every
-// self-tail-call (e.g. `passThrough(x, n)`).
-def trTermHasDeadForeignPtrOwner(
+// Collects root parameters consumed in an owned position (return position, constructor/tuple
+// field, closure capture, non-self call argument, or cross-slot self-tail-call flow into an
+// owned parameter). Read-only borrowed traversals (e.g. `std.list.lenLoop`, `inspectList`)
+// leave the traversed parameter absent from `ownedParams`.
+def trWithRootsBind(
+    rootsOf: Map String (List String),
+    names: List String,
+    roots: List String,
+    k: () -> Void
+): Void = {
+    let savedRev: Cell (List (String, Option (List String))) = cell Nil;
+    forEach(names, nm -> {
+        savedRev <- Cons((nm, mapGet(rootsOf, nm)), @savedRev);
+        mapInsert(rootsOf, nm, roots)
+    });
+    k();
+    forEach(@savedRev, ((nm, prevOpt)) -> match prevOpt {
+        Some(prev) -> mapInsert(rootsOf, nm, prev),
+        None -> { let _ = mapRemove(rootsOf, nm); () },
+    })
+}
+
+def trLookupTermRoots(rootsOf: Map String (List String), tm: TaggedTerm): List String = match tm.tnode {
+    TmVar(vn) -> mapGet(rootsOf, vn) ?? Nil,
+    _ -> Nil,
+}
+
+def trMarkOwnedRoots(rootsOf: Map String (List String), ownedParams: Map String Bool, nm: String): Void =
+    forEach(mapGet(rootsOf, nm) ?? Nil, r -> mapInsert(ownedParams, r, true))
+
+def trScanOwnedParamsBlock(
+    fnName: String,
+    params: List VarDecl,
+    paramCount: Int,
+    es: List TaggedTerm,
+    inTail: Bool,
+    rootsOf: Map String (List String),
+    ownedParams: Map String Bool,
+    backFlows: Cell (List (String, List String))
+): Void = match es {
+    Nil -> (),
+    Cons(last, Nil) ->
+        trScanOwnedParamsRec(fnName, params, paramCount, last, inTail, rootsOf, ownedParams, backFlows),
+    Cons(st, rest) -> {
+        trScanOwnedParamsRec(fnName, params, paramCount, st, false, rootsOf, ownedParams, backFlows);
+        trScanOwnedParamsBlock(fnName, params, paramCount, rest, inTail, rootsOf, ownedParams, backFlows)
+    },
+}
+
+def trScanOwnedParamsRec(
+    fnName: String,
+    params: List VarDecl,
+    paramCount: Int,
+    tm: TaggedTerm,
+    inTail: Bool,
+    rootsOf: Map String (List String),
+    ownedParams: Map String Bool,
+    backFlows: Cell (List (String, List String))
+): Void = {
+    let rec = (c: TaggedTerm, tailFlag: Bool) ->
+        trScanOwnedParamsRec(fnName, params, paramCount, c, tailFlag, rootsOf, ownedParams, backFlows);
+    match tm.tnode {
+        TmLit(_) -> (),
+        TmGlobalVar(_) -> (),
+        TmVar(v) -> if (inTail) trMarkOwnedRoots(rootsOf, ownedParams, v),
+        TmBin(_, l, r) -> { rec(l, false); rec(r, false) },
+        TmUn(_, e) -> rec(e, false),
+        TmGetTag(e) -> rec(e, false),
+        TmRcDup(e, _) -> rec(e, false),
+        TmRcDrop(e, _) -> rec(e, false),
+        TmWhile(c, b) -> { rec(c, false); rec(b, false) },
+        TmTuple(es) -> forEach(es, e -> rec(e, true)),
+        TmMakeData(_, _, args, _, _) -> forEach(args, a -> rec(a, true)),
+        TmRcReuse(_, _, _, args, _, _, _) -> forEach(args, a -> rec(a, true)),
+        TmJump(_, args) -> forEach(args, a -> rec(a, true)),
+        TmApplyCls(fnTm, args) -> {
+            rec(fnTm, false);
+            forEach(args, a -> rec(a, true))
+        },
+        TmMakeCls(vd, cls, cont) -> {
+            forEach(cls.clsFvs, fv -> trMarkOwnedRoots(rootsOf, ownedParams, fv));
+            trWithRootsBind(rootsOf, [vd.vname], Nil, () -> rec(cont, inTail))
+        },
+        TmApplyDir(vd, args) ->
+            if (vd.vname == fnName && listLen(args) == paramCount) {
+                forEachZip(params, args, (p: VarDecl, a: TaggedTerm) -> {
+                    rec(a, false);
+                    match trLookupTermRoots(rootsOf, a) {
+                        Nil -> (),
+                        rs -> backFlows <- Cons((p.vname, rs), @backFlows),
+                    }
+                })
+            } else {
+                forEach(args, a -> rec(a, true))
+            },
+        TmLet(vd, v, b) -> {
+            rec(v, false);
+            let vRoots = trLookupTermRoots(rootsOf, v);
+            trWithRootsBind(rootsOf, [vd.vname], vRoots, () -> rec(b, inTail))
+        },
+        TmIf(c, th, el) -> {
+            rec(c, false);
+            rec(th, inTail);
+            rec(el, inTail)
+        },
+        TmBlock(es) -> trScanOwnedParamsBlock(fnName, params, paramCount, es, inTail, rootsOf, ownedParams, backFlows),
+        TmJoin(js, eb) -> {
+            rec(eb, inTail);
+            let jpNames = listMap(js.jsParams, (p: VarDecl) -> p.vname);
+            trWithRootsBind(rootsOf, jpNames, Nil, () -> rec(js.jsBody, inTail))
+        },
+        TmMatch(s, arms) -> {
+            rec(s, false);
+            let sRoots = trLookupTermRoots(rootsOf, s);
+            forEach(arms, (a: CoreArm) -> {
+                let pns = patBoundNames(a.caPat, Nil);
+                trWithRootsBind(rootsOf, pns, sRoots, () -> {
+                    forEach(a.caGuard, g -> rec(g, false));
+                    rec(a.caBody, inTail)
+                })
+            })
+        },
+        TmRcReset(_, s, _, _, _, b) -> {
+            rec(s, false);
+            rec(b, inTail)
+        },
+    }
+}
+
+def trCollectOwnedParams(fnName: String, params: List VarDecl, coreValBody: TaggedTerm): Map String Bool = {
+    let rootsOf: Map String (List String) = mapNew();
+    forEach(params, (p: VarDecl) -> mapInsert(rootsOf, p.vname, [p.vname]));
+    let ownedParams: Map String Bool = mapNew();
+    let backFlows: Cell (List (String, List String)) = cell Nil;
+    trScanOwnedParamsRec(fnName, params, listLen(params), coreValBody, true, rootsOf, ownedParams, backFlows);
+    let flows = @backFlows;
+    let changed = cell true;
+    for () {
+        if (@changed) {
+            changed <- false;
+            forEach(flows, ((dstParam, srcRoots)) ->
+                if (mapContains(ownedParams, dstParam)) {
+                    forEach(srcRoots, r ->
+                        if (!mapContains(ownedParams, r)) {
+                            mapInsert(ownedParams, r, true);
+                            changed <- true
+                        }
+                    )
+                }
+            );
+            continue()
+        }
+    };
+    ownedParams
+}
+
+// Exhaustively checks whether a sub-expression evaluated prior to a self-tail-call
+// constructs or binds a fresh `ForeignPtr`-bearing owner (bare `TmVar` references to
+// borrowed or invariant params return `false`).
+def trSubExprConstructsFp(
     adtReg: Map String AdtInfo,
     fpMemo: Map String Bool,
     fnName: String,
     tm: TaggedTerm
 ): Bool = {
-    let rec = (c: TaggedTerm) -> trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, c);
+    let rec = (c: TaggedTerm) -> trSubExprConstructsFp(adtReg, fpMemo, fnName, c);
     match tm.tnode {
         TmVar(_) -> false,
         TmLit(_) -> false,
@@ -834,8 +990,7 @@ def trTermHasDeadForeignPtrOwner(
             || rec(fnTm)
             || any(args, rec),
         TmMatch(s, arms) ->
-            adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(s.tscm))
-            || rec(s)
+            rec(s)
             || any(arms, (a: CoreArm) ->
                 (match a.caGuard { Some(g) -> rec(g), None -> false })
                 || rec(a.caBody)
@@ -855,6 +1010,86 @@ def trTermHasDeadForeignPtrOwner(
     }
 }
 
+def trBlockHasBackedgeFpOwner(
+    adtReg: Map String AdtInfo,
+    fpMemo: Map String Bool,
+    fnName: String,
+    paramCount: Int,
+    es: List TaggedTerm
+): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> trTermHasBackedgeFpOwner(adtReg, fpMemo, fnName, paramCount, last),
+    Cons(st, rest) ->
+        trSubExprConstructsFp(adtReg, fpMemo, fnName, st)
+        || trBlockHasBackedgeFpOwner(adtReg, fpMemo, fnName, paramCount, rest),
+}
+
+// Exhaustively scans ONLY paths that actually reach a direct self-tail-call for local or
+// constructed `ForeignPtr`-bearing owners (terminating branches without a self-tail-call
+// never execute a recursive back-edge and are skipped).
+def trTermHasBackedgeFpOwner(
+    adtReg: Map String AdtInfo,
+    fpMemo: Map String Bool,
+    fnName: String,
+    paramCount: Int,
+    tm: TaggedTerm
+): Bool =
+    if (!hasSelfTailCall(fnName, paramCount, tm)) false
+    else {
+        let rec = (c: TaggedTerm) -> trTermHasBackedgeFpOwner(adtReg, fpMemo, fnName, paramCount, c);
+        let sub = (c: TaggedTerm) -> trSubExprConstructsFp(adtReg, fpMemo, fnName, c);
+        match tm.tnode {
+            TmVar(_) -> false,
+            TmLit(_) -> false,
+            TmGlobalVar(_) -> false,
+            TmTuple(_) -> false,
+            TmMakeData(_, _, _, _, _) -> false,
+            TmRcReuse(_, _, _, _, _, _, _) -> false,
+            TmApplyCls(_, _) -> false,
+            TmUn(_, _) -> false,
+            TmWhile(_, _) -> false,
+            TmJump(_, _) -> false,
+            TmGetTag(_) -> false,
+            TmRcDup(_, _) -> false,
+            TmRcDrop(_, _) -> false,
+            TmBin(op, l, r) -> match op {
+                OpAnd -> sub(l) || rec(r),
+                OpOr -> sub(l) || rec(r),
+                _ -> false,
+            },
+            TmBlock(es) -> trBlockHasBackedgeFpOwner(adtReg, fpMemo, fnName, paramCount, es),
+            TmLet(vd, v, b) ->
+                adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
+                || sub(v)
+                || rec(b),
+            TmMakeCls(vd, _, cont) ->
+                adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(vd.vscm))
+                || rec(cont),
+            TmIf(c, th, el) ->
+                sub(c)
+                || (hasSelfTailCall(fnName, paramCount, th) && rec(th))
+                || (hasSelfTailCall(fnName, paramCount, el) && rec(el)),
+            TmMatch(s, arms) ->
+                sub(s)
+                || any(arms, (a: CoreArm) ->
+                    hasSelfTailCall(fnName, paramCount, a.caBody)
+                    && ((match a.caGuard { Some(g) -> sub(g), None -> false }) || rec(a.caBody))
+                ),
+            TmJoin(js, eb) ->
+                (hasSelfTailCall(fnName, paramCount, eb) && rec(eb))
+                || (hasSelfTailCall(fnName, paramCount, js.jsBody)
+                    && (any(js.jsParams, (p: VarDecl) -> adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm)))
+                        || rec(js.jsBody))),
+            TmRcReset(_, s, _, _, _, b) ->
+                adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(s.tscm))
+                || sub(s)
+                || rec(b),
+            TmApplyDir(vd, args) ->
+                if (vd.vname == fnName && listLen(args) == paramCount) any(args, sub)
+                else false,
+        }
+    }
+
 def trHasDeadForeignPtrOwner(
     adtReg: Map String AdtInfo,
     fpMemo: Map String Bool,
@@ -862,12 +1097,17 @@ def trHasDeadForeignPtrOwner(
     params: List VarDecl,
     varyingParams: List String,
     coreValBody: TaggedTerm
-): Bool =
-    any(params, (p: VarDecl) ->
-        listContainsStr(varyingParams, p.vname)
-        && adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm))
-    )
-    || trTermHasDeadForeignPtrOwner(adtReg, fpMemo, fnName, coreValBody)
+): Bool = {
+    let ownedParams = trCollectOwnedParams(fnName, params, coreValBody);
+    let hasOwnedVaryingFpParam = any(params, (p: VarDecl) -> {
+        let isVar = listContainsStr(varyingParams, p.vname);
+        let isOwn = mapContains(ownedParams, p.vname);
+        let hasFp = adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm));
+        rcTailRecParamNeedsDeferredDrop(isVar, isOwn, hasFp)
+    });
+    let hasBackedgeFpOwner = trTermHasBackedgeFpOwner(adtReg, fpMemo, fnName, listLen(params), coreValBody);
+    rcTailRecHasDeadOwner(hasOwnedVaryingFpParam, hasBackedgeFpOwner)
+}
 
 pub def lowerTailRecInProgramFns(
     ctx: KCtx,

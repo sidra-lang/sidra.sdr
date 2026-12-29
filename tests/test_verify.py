@@ -4533,9 +4533,11 @@ def _submit_d1_rc_scope_demote(
         "rcLetBorrowSafeAcrossRec",
         "rcLetSuffixHasRecTailStep",
         "rcTypeGraphCanCache",
-        "rcTypeGraphHitResult",
+        "rcTypeGraphClassifyNode",
         "rcTypeGraphMergeChild",
         "rcTypeIsUnownedPtr",
+        "rcTailRecParamNeedsDeferredDrop",
+        "rcTailRecHasDeadOwner",
         "rcTailRecO2ShouldLower",
     ]
 
@@ -4607,16 +4609,16 @@ def _submit_d1_rc_scope_demote(
             "rcTypeGraphCanCache",
         ),
         (
-            "type_graph_hit_anc_uses_inf",
-            "    TghActiveAncestor(ancDepth) -> (false, ancDepth),",
-            "    TghActiveAncestor(ancDepth) -> (false, 9223372036854775807),",
-            "rcTypeGraphHitResult",
+            "type_graph_classify_anc_uses_inf",
+            "  else if (isActive) TgReturn(false, ancDepth)",
+            "  else if (isActive) TgReturn(false, 9223372036854775807)",
+            "rcTypeGraphClassifyNode",
         ),
         (
-            "type_graph_hit_prov_uses_inf",
-            "    TghProvisionalRevisit -> (false, 0),",
-            "    TghProvisionalRevisit -> (false, 9223372036854775807),",
-            "rcTypeGraphHitResult",
+            "type_graph_classify_prov_uses_inf",
+            "  else if (isProv) TgReturn(false, 0)",
+            "  else if (isProv) TgReturn(false, 9223372036854775807)",
+            "rcTypeGraphClassifyNode",
         ),
         (
             "type_graph_merge_ignores_child_low",
@@ -4629,6 +4631,24 @@ def _submit_d1_rc_scope_demote(
             "= hasPtr && !hasForeignPtr",
             "= hasPtr",
             "rcTypeIsUnownedPtr",
+        ),
+        (
+            "tailrec_param_ignores_varying",
+            "= isVarying && usedOwned && containsForeignPtr",
+            "= true && usedOwned && containsForeignPtr",
+            "rcTailRecParamNeedsDeferredDrop",
+        ),
+        (
+            "tailrec_param_ignores_owned",
+            "= isVarying && usedOwned && containsForeignPtr",
+            "= isVarying && true && containsForeignPtr",
+            "rcTailRecParamNeedsDeferredDrop",
+        ),
+        (
+            "tailrec_dead_owner_ignores_backedge",
+            "= hasOwnedVaryingFpParam || hasBackedgeFpOwner",
+            "= hasOwnedVaryingFpParam || false",
+            "rcTailRecHasDeadOwner",
         ),
         (
             "tailrec_o2_ignore_dead_fp_owner",
