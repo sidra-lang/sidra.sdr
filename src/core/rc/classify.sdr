@@ -11,7 +11,7 @@
 use std.control.{forEach, any, all}
 use std.option.{Option, Some, None}
 use std.list.{listMap}
-use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapKeys, mapLen, mapForEach}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapLen, mapForEach}
 use std.vec.{vecToList}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith}
@@ -35,7 +35,11 @@ use core.layout.{
     UaZst, UaEnum, UaTransparent, UaNullNiche, UaScalarNiche, UaFieldNiche, UaStruct, UaTaggedFlat, UaTaggedOverlap
 }
 use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
-use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack}
+use core.rc.kernel.{
+    RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack,
+    TypeGraphNodeAction, TgReturn, TgExpand,
+    rcTypeGraphCanCache, rcTypeGraphClassifyNode, rcTypeGraphMergeChild
+}
 use core.rc.mt_kernel.{
     ConcPublishKind, PubNone,
     rcClassifyPublishKind, rcConcIntrinsicRequiresMt, rcTyCompArgCrossesThread, rcShouldSpecializeStOnly,
@@ -1278,52 +1282,148 @@ def typeIsIntrinsicNonSend(ctx: RcClassifyCtx, ty: Type): Bool =
 // `ForeignPtr`-bearing owners until AFTER calls / scope bodies return so C finalizers
 // (`free`, `objc_release`, `cuMemFree`, etc.) cannot invalidate raw `Ptr` handles derived
 // from sibling fields (e.g. `CompiledKernel { handle: Option Ptr, handleOwner: Option ForeignPtr }`).
-def typeContainsForeignPtrRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String): Bool = match ty {
-    TyVoid -> false,
-    TyVar(_) -> false,
-    TyFresh(_) -> false,
-    TyArr(_, _, _, _) -> false,
-    TyTuple(es) -> any(es, t -> typeContainsForeignPtrRec(adtReg, t, visiting)),
-    TyCon(n) ->
-        if (n == "ForeignPtr") true
-        else if (isBuiltinScalarConName(adtReg, n)
-            || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont") false
-        else if (listContainsRcStr(visiting, n)) false
-        else match mapGet(adtReg, n) {
-            Some(ai) if (!ai.isCStruct) -> {
-                let nextVis = Cons(n, visiting);
-                any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeContainsForeignPtrRec(adtReg, ft, nextVis)))
+// Linear-time DFS reachability for a target builtin constructor (`"ForeignPtr"` or `"Ptr"`)
+// across possibly-cyclic shared ADT graphs. All node classification and lowlink transitions
+// (cached hit, active ancestor back-edge, provisional revisit, expansion, child merge, and
+// cache commit) are routed through verified kernels `rcTypeGraphClassifyNode`,
+// `rcTypeGraphMergeChild`, and `rcTypeGraphCanCache` in `core.rc.kernel`.
+def typeContainsConAdtName(
+    adtReg: Map String AdtInfo,
+    memo: Map String Bool,
+    visiting: Map String Int,
+    seenProv: Map String Bool,
+    depth: Int,
+    targetCon: String,
+    n: String
+): (Bool, Int) = {
+    let adtKey = "$adt$" + n;
+    let (isCached, cachedVal) = match mapGet(memo, adtKey) {
+        Some(v) -> (true, v),
+        None -> (false, false),
+    };
+    let (isActive, ancDepth) = match mapGet(visiting, n) {
+        Some(d) -> (true, d),
+        None -> (false, 0),
+    };
+    let isProv = mapContains(seenProv, n);
+    match rcTypeGraphClassifyNode(isCached, cachedVal, isActive, ancDepth, isProv, depth) {
+        TgReturn(found, low) -> (found, low),
+        TgExpand -> match mapGet(adtReg, n) {
+            Some(ai) if (!ai.isCStruct || targetCon == "Ptr") -> {
+                mapInsert(visiting, n, depth);
+                let accF = cell false;
+                let accL = cell 9223372036854775807;
+                forEach(ai.variants, (vi: VariantInfo) -> if (!@accF) {
+                    forEach(vi.fieldTypes, ft -> if (!@accF) {
+                        let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth + 1, targetCon, ft);
+                        let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+                        accF <- nf;
+                        accL <- nl
+                    })
+                });
+                let _ = mapRemove(visiting, n);
+                let fRes = @accF;
+                let lRes = @accL;
+                if (rcTypeGraphCanCache(fRes, lRes, depth)) {
+                    mapInsert(memo, adtKey, fRes);
+                    (fRes, 9223372036854775807)
+                } else {
+                    mapInsert(seenProv, n, true);
+                    (false, lRes)
+                }
             },
-            _ -> false,
+            _ -> {
+                mapInsert(memo, adtKey, false);
+                (false, 9223372036854775807)
+            },
         },
+    }
+}
+
+def typeContainsConDfs(
+    adtReg: Map String AdtInfo,
+    memo: Map String Bool,
+    visiting: Map String Int,
+    seenProv: Map String Bool,
+    depth: Int,
+    targetCon: String,
+    ty: Type
+): (Bool, Int) = match ty {
+    TyVoid -> (false, 9223372036854775807),
+    TyVar(_) -> (false, 9223372036854775807),
+    TyFresh(_) -> (false, 9223372036854775807),
+    TyArr(_, _, _, _) -> (false, 9223372036854775807),
+    TyTuple(es) -> {
+        let accF = cell false;
+        let accL = cell 9223372036854775807;
+        forEach(es, t -> if (!@accF) {
+            let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth, targetCon, t);
+            let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+            accF <- nf;
+            accL <- nl
+        });
+        (@accF, @accL)
+    },
+    TyCon(n) ->
+        if (n == targetCon) (true, 9223372036854775807)
+        else if (isBuiltinScalarConName(adtReg, n)
+            || n == "String" || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont")
+            (false, 9223372036854775807)
+        else typeContainsConAdtName(adtReg, memo, visiting, seenProv, depth, targetCon, n),
     TyComp(_, _) -> {
         let bn = typeHeadName(ty) ?? "";
-        if (bn == "GCHandle" || bn == "CFnPtr" || bn == "Simd" || bn == "CArray") false
-        else if (any(extractTypeArgs(ty), ta -> typeContainsForeignPtrRec(adtReg, ta, visiting))) true
-        else if (bn == "" || bn == "Cell" || bn == "MutArray" || bn == "ImmArray"
-            || bn == "MVar" || bn == "Chan" || bn == "Actor" || bn == "Task"
-            || listContainsRcStr(visiting, bn)) false
-        else match mapGet(adtReg, bn) {
-            Some(ai) if (!ai.isCStruct) -> {
-                let nextVis = Cons(bn, visiting);
-                any(ai.variants, (vi: VariantInfo) -> any(vi.fieldTypes, ft -> typeContainsForeignPtrRec(adtReg, ft, nextVis)))
-            },
-            _ -> false,
+        if (bn == "GCHandle" || bn == "CFnPtr" || bn == "Simd"
+            || (targetCon == "ForeignPtr" && bn == "CArray"))
+            (false, 9223372036854775807)
+        else {
+            let accF = cell false;
+            let accL = cell 9223372036854775807;
+            forEach(extractTypeArgs(ty), ta -> if (!@accF) {
+                let (cf, cl) = typeContainsConDfs(adtReg, memo, visiting, seenProv, depth, targetCon, ta);
+                let (nf, nl) = rcTypeGraphMergeChild(@accF, @accL, cf, cl);
+                accF <- nf;
+                accL <- nl
+            });
+            let af0 = @accF;
+            let al0 = @accL;
+            if (af0) (af0, al0)
+            else if (bn == "" || bn == "Cell" || bn == "MutArray" || bn == "ImmArray"
+                || bn == "MVar" || bn == "Chan" || bn == "Actor" || bn == "Task"
+                || bn == "CArray") (af0, al0)
+            else {
+                let (f2, l2) = typeContainsConAdtName(adtReg, memo, visiting, seenProv, depth, targetCon, bn);
+                rcTypeGraphMergeChild(af0, al0, f2, l2)
+            }
         }
     },
 }
 
-pub def typeContainsForeignPtr(ctx: RcClassifyCtx, ty: Type): Bool = {
+pub def adtTypeContainsForeignPtr(adtReg: Map String AdtInfo, memo: Map String Bool, ty: Type): Bool = {
     let key = adtInstKey(ty);
-    match mapGet(ctx.rccForeignPtrMemo, key) {
+    match mapGet(memo, key) {
         Some(v) -> v,
         None -> {
-            let v = typeContainsForeignPtrRec(ctx.rccProg.coreAdtReg, ty, Nil);
-            mapInsert(ctx.rccForeignPtrMemo, key, v);
+            let (v, _) = typeContainsConDfs(adtReg, memo, mapNew(), mapNew(), 0, "ForeignPtr", ty);
+            mapInsert(memo, key, v);
             v
         },
     }
 }
+
+pub def adtTypeContainsPtr(adtReg: Map String AdtInfo, memo: Map String Bool, ty: Type): Bool = {
+    let key = adtInstKey(ty);
+    match mapGet(memo, key) {
+        Some(v) -> v,
+        None -> {
+            let (v, _) = typeContainsConDfs(adtReg, memo, mapNew(), mapNew(), 0, "Ptr", ty);
+            mapInsert(memo, key, v);
+            v
+        },
+    }
+}
+
+pub def typeContainsForeignPtr(ctx: RcClassifyCtx, ty: Type): Bool =
+    adtTypeContainsForeignPtr(ctx.rccProg.coreAdtReg, ctx.rccForeignPtrMemo, ty)
 
 def rcTypeModeInRec(
     layout: LayoutEnv,

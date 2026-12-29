@@ -4052,7 +4052,7 @@ def _submit_d1_rc_w4_w5(
         "rcReuseOutcomeIsHit", "rcReuseMtMetaRejectMask", "rcReusePostResetRc",
         "rcResetFieldAction", "rcReuseFieldElideAllowed", "rcReuseHeaderUpdate",
         "rcReuseTokenStep", "rcReuseTokenJoin", "rcReuseTokenExitOk",
-        "rcTrmcReuseSafe", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
+        "rcTrmcReuseSafe", "rcEscapeTrmcDecision", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
     ]
 
     def _run_reuse_kernels() -> None:
@@ -4113,6 +4113,25 @@ def _submit_d1_rc_w4_w5(
         ]
         for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
             pool.submit(_run_reuse_equiv_mut, rk_base, mname, rk_mut_old, rk_mut_new, name=f"d1_rc_w4_w5:rk_eq_mut:{mname}", weight=12)
+
+        def _run_esc_trmc_mut() -> None:
+            mut_old = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            mut_new = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (hasStackAlloc && isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            assert mut_old in rk_base, "rcEscapeTrmcDecision mutant anchor not found"
+            with tempfile.TemporaryDirectory(prefix="sidra_esc_trmc_mut_") as td:
+                mp = Path(td) / "esc_trmc_mut.sdr"
+                mp.write_text(rk_base.replace(mut_old, mut_new, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "rcEscapeTrmcDecision",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rcEscapeTrmcDecision mutant unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                j = json.loads(rm.stdout)
+                assert j["ok"] is False and j["failed"] >= 1, j
+
+        pool.submit(_run_esc_trmc_mut, name="d1_rc_w4_w5:esc_trmc_mut", weight=10)
 
     # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
     def _run_rck_fs() -> None:
@@ -4511,6 +4530,31 @@ def _submit_d1_rc_scope_demote(
         "rcStackClsClosureBindingIsRc",
         "rcCaptureEffectiveRc",
         "rcSharedClosureReclassify",
+        "rcLetBorrowSafeAcrossRec",
+        "rcLetSuffixHasRecTailStep",
+        "rcTailRecParamSlotPlan",
+        "rcTypeGraphCanCache",
+        "rcTypeGraphClassifyNode",
+        "rcTypeGraphMergeChild",
+        "rcTypeIsUnownedPtr",
+        "rcTailRecForeignPtrBackedgeSafe",
+        "rcPostPerceusClassifyLeaf",
+        "rcPostPerceusSeqNeedsPred",
+        "rcPostPerceusSeqStep",
+        "rcPostPerceusIfMerge",
+        "rcPostPerceusLetNeedsVal",
+        "rcPostPerceusLetStep",
+        "rcPostPerceusBranchMerge",
+        "rcTailRecO2ShouldLower",
+        "rcDeferredTailRecReusePrecomputed",
+        "rcDeferredTailRecDepEdgeStep",
+        "rcDeferredCalleeSummaryChanged",
+        "rcOwnedParamSummaryStep",
+        "rcLocalLeafRefreshPlan",
+        "rcLocalLeafCyclicUpdate",
+        "rcUseNeedsLiveAfter",
+        "rcJoinEntryArgPinsOuter",
+        "rcSubstFreeVarName",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4550,6 +4594,306 @@ def _submit_d1_rc_scope_demote(
     # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
     # and call-result borrow propagation.
     sd_kernel_mutants = [
+        (
+            "let_borrow_rec_ignore_body_rec",
+            "= !(ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail)",
+            "= !(ownerIsOwnedLocal && ownerDeadAfterLet && false)",
+            "rcLetBorrowSafeAcrossRec",
+        ),
+        (
+            "let_suffix_rec_ignore_rhs",
+            "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
+            "= suffixHasRecTail || (fnIsCyclic && false)",
+            "rcLetSuffixHasRecTailStep",
+        ),
+        (
+            "let_suffix_rec_drop_existing",
+            "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
+            "= false || (fnIsCyclic && rhsHasCyclicCall)",
+            "rcLetSuffixHasRecTailStep",
+        ),
+        (
+            "tailrec_slot_plan_both_entries_use_first",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard || seenBefore, 0, needsPhi && !isWildcard && !seenBefore)",
+            "rcTailRecParamSlotPlan",
+        ),
+        (
+            "tailrec_slot_plan_body_reads_last_dup",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard)",
+            "rcTailRecParamSlotPlan",
+        ),
+        (
+            "tailrec_slot_plan_skip_dup_outer_rename",
+            "= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "= (isWildcard, slotIdx, needsPhi && !isWildcard && !seenBefore)",
+            "rcTailRecParamSlotPlan",
+        ),
+        (
+            "type_graph_cache_provisional_false",
+            "= found || lowDepth >= myDepth",
+            "= true",
+            "rcTypeGraphCanCache",
+        ),
+        (
+            "type_graph_drop_positive_cache",
+            "= found || lowDepth >= myDepth",
+            "= lowDepth >= myDepth",
+            "rcTypeGraphCanCache",
+        ),
+        (
+            "type_graph_classify_anc_uses_inf",
+            "  else if (isActive) TgReturn(false, ancDepth)",
+            "  else if (isActive) TgReturn(false, 9223372036854775807)",
+            "rcTypeGraphClassifyNode",
+        ),
+        (
+            "type_graph_classify_prov_uses_inf",
+            "  else if (isProv) TgReturn(false, 0)",
+            "  else if (isProv) TgReturn(false, 9223372036854775807)",
+            "rcTypeGraphClassifyNode",
+        ),
+        (
+            "type_graph_merge_ignores_child_low",
+            "  else (false, if (childLow < accLow) childLow else accLow)",
+            "  else (false, accLow)",
+            "rcTypeGraphMergeChild",
+        ),
+        (
+            "type_is_unowned_ptr_ignores_fp",
+            "= hasPtr && !hasForeignPtr",
+            "= hasPtr",
+            "rcTypeIsUnownedPtr",
+        ),
+        (
+            "tailrec_fp_backedge_safe_ignores_unowned_ptr",
+            "= !hasUnownedPtr && !hasNonSelfCallOrClosure",
+            "= true && !hasNonSelfCallOrClosure",
+            "rcTailRecForeignPtrBackedgeSafe",
+        ),
+        (
+            "tailrec_fp_backedge_safe_ignores_non_self_call",
+            "= !hasUnownedPtr && !hasNonSelfCallOrClosure",
+            "= !hasUnownedPtr && true",
+            "rcTailRecForeignPtrBackedgeSafe",
+        ),
+        (
+            "post_perceus_classify_rc_drop_as_noop",
+            "    PplRcDrop -> PpsState(PpcDrop, false, false, false, false),",
+            "    PplRcDrop -> PpsState(PpcNoop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
+        ),
+        (
+            "post_perceus_classify_free_tok_as_noop",
+            "    PplFreeTok -> PpsState(PpcDrop, false, false, false, false),",
+            "    PplFreeTok -> PpsState(PpcNoop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
+        ),
+        (
+            "post_perceus_classify_unit_as_drop",
+            "    PplUnitLit -> PpsState(PpcNoop, false, false, false, false),",
+            "    PplUnitLit -> PpsState(PpcDrop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
+        ),
+        (
+            "post_perceus_seq_needs_pred_ignores_drop",
+            "    PpsState(xc, xRet, _, _, _) -> xc != PpcCompute || xRet,",
+            "    PpsState(xc, xRet, _, _, _) -> xc == PpcNoop || xRet,",
+            "rcPostPerceusSeqNeedsPred",
+        ),
+        (
+            "post_perceus_seq_step_ignores_trailing_drop",
+            "            PpsState(oc, false, false, sTail, sPost || (sTail && xc == PpcDrop))",
+            "            PpsState(oc, false, false, sTail, sPost || false)",
+            "rcPostPerceusSeqStep",
+        ),
+        (
+            "post_perceus_seq_step_leaks_tail_past_compute",
+            "            PpsState(PpcCompute, false, false, xTail, xPost)",
+            "            PpsState(PpcCompute, false, false, sTail || xTail, xPost)",
+            "rcPostPerceusSeqStep",
+        ),
+        (
+            "post_perceus_if_merge_drops_cleanup_drop",
+            "            else if (tc == PpcDrop || ec == PpcDrop) PpcDrop",
+            "            else if (tc == PpcDrop && ec == PpcDrop) PpcDrop",
+            "rcPostPerceusIfMerge",
+        ),
+        (
+            "post_perceus_let_needs_val_ignores_ensures",
+            "    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet) || isEnsuresBinder,",
+            "    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet),",
+            "rcPostPerceusLetNeedsVal",
+        ),
+        (
+            "post_perceus_let_step_ignores_ret_drop",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || false)",
+            "rcPostPerceusLetStep",
+        ),
+        (
+            "post_perceus_let_step_inverts_tail",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (!vTail && bRetDrop))",
+            "rcPostPerceusLetStep",
+        ),
+        (
+            "post_perceus_branch_merge_drops_b_post",
+            "        PpsState(PpcCompute, false, false, aTail || bTail, aPost || bPost),",
+            "        PpsState(PpcCompute, false, false, aTail || bTail, aPost),",
+            "rcPostPerceusBranchMerge",
+        ),
+        (
+            "tailrec_o2_ignore_post_call_rc_drop",
+            "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (false && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
+        ),
+        (
+            "tailrec_o2_ignore_fp_backedge_safe",
+            "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (hasPostCallRcDrop && true)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
+        ),
+        (
+            "tailrec_o2_drop_shortcircuit_guard",
+            "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= (hasPostCallRcDrop && foreignPtrBackedgeSafe)\n    || (hasContainerParam && hasIndexedAccess && true && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
+        ),
+        (
+            "deferred_reuse_always_discard",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= false",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_fn_lowered",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && true && !ownSummaryChanged && !calleeSummaryChanged",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_own_changed",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && !fnLowered && true && !calleeSummaryChanged",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_reuse_ignore_callee_changed",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged",
+            "= hasPrecomputed && !fnLowered && !ownSummaryChanged && true",
+            "rcDeferredTailRecReusePrecomputed",
+        ),
+        (
+            "deferred_dep_edge_ignores_direct_call",
+            "= accDirty || ((edgeKind == DdeDirectCall || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "= accDirty || ((false || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "rcDeferredTailRecDepEdgeStep",
+        ),
+        (
+            "deferred_dep_edge_ignores_closure_entry",
+            "= accDirty || ((edgeKind == DdeDirectCall || edgeKind == DdeClosureEntry) && targetInChanged)",
+            "= accDirty || ((edgeKind == DdeDirectCall || false) && targetInChanged)",
+            "rcDeferredTailRecDepEdgeStep",
+        ),
+        (
+            "deferred_callee_summary_ignores_cyclic",
+            "= paramModesChanged || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "= paramModesChanged || writesRcCellChanged || false || closureEntryChanged || regionCalleeChanged",
+            "rcDeferredCalleeSummaryChanged",
+        ),
+        (
+            "deferred_callee_summary_ignores_param_modes",
+            "= paramModesChanged || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "= false || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged",
+            "rcDeferredCalleeSummaryChanged",
+        ),
+        (
+            "owned_param_summary_ignores_owned",
+            "= accHasOwned || slotMode == BmOwned",
+            "= accHasOwned",
+            "rcOwnedParamSummaryStep",
+        ),
+        (
+            "owned_param_summary_marks_borrowed_owned",
+            "= accHasOwned || slotMode == BmOwned",
+            "= accHasOwned || slotMode != BmNone",
+            "rcOwnedParamSummaryStep",
+        ),
+        (
+            "local_leaf_refresh_keeps_cyclic",
+            "    (canLocal, !canLocal)",
+            "    (canLocal, true)",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_refresh_ignores_self_call",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual;",
+            "    let canLocal = accCanUseLocal && fnPresent && true && paramModesEqual;",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_refresh_ignores_modes_eq",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual;",
+            "    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && true;",
+            "rcLocalLeafRefreshPlan",
+        ),
+        (
+            "local_leaf_cyclic_update_skips_remove",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    ()",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "local_leaf_cyclic_update_removes_when_kept",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    let _ = mapRemove(cyclicMap, fnm);\n    ()",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "local_leaf_cyclic_update_swaps_other_key",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        ()\n    }",
+            "    if (!keepInCyclicSet) {\n        let _ = mapRemove(cyclicMap, fnm);\n        if (fnm != \"next\" && mapContains(cyclicMap, \"other\") && !mapContains(cyclicMap, \"next\")) {\n            let _ = mapRemove(cyclicMap, \"other\");\n            mapInsert(cyclicMap, \"next\", true)\n        };\n        ()\n    }",
+            "rcLocalLeafCyclicUpdate",
+        ),
+        (
+            "use_needs_live_after_always_false",
+            "= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg",
+            "= false",
+            "rcUseNeedsLiveAfter",
+        ),
+        (
+            "use_needs_live_after_ignores_owned",
+            "= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg",
+            "= vriMode != RcNone && true && wantOwned && !aliasedWithBorrowedArg",
+            "rcUseNeedsLiveAfter",
+        ),
+        (
+            "join_entry_arg_pins_outer_borrowed_only",
+            "= bm != BmOwned",
+            "= bm == BmBorrowed",
+            "rcJoinEntryArgPinsOuter",
+        ),
+        (
+            "join_entry_arg_pins_outer_always_false",
+            "= bm != BmOwned",
+            "= false",
+            "rcJoinEntryArgPinsOuter",
+        ),
+        (
+            "subst_free_var_ignores_shadowed",
+            "= if (isShadowed) origName\n  else match mapped {",
+            "= if (false) origName\n  else match mapped {",
+            "rcSubstFreeVarName",
+        ),
+        (
+            "subst_free_var_ignores_mapping",
+            "= if (isShadowed) origName\n  else match mapped {\n      Some(newName) -> newName,\n      None -> origName,\n  }",
+            "= origName",
+            "rcSubstFreeVarName",
+        ),
         (
             "eb_depth_eq_join",
             "    SckJoinEntry -> (curDepth + 1, retDepth),",
@@ -4696,6 +5040,196 @@ def _submit_d1_rc_scope_demote(
             pool.submit(_run_sd_k_mut, mname, old_s, new_s, target_fn, name=f"d1_rc_scope_demote:km:{mname}", weight=8)
         for mname, old_s, new_s in sd_proto_mutants:
             pool.submit(_run_sd_p_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pm:{mname}", weight=15)
+
+    # Unbounded structural induction proof over the real post-Perceus production kernels
+    # (covering unit literals, TmRcDrop, $rc_free_tok, nested blocks, conditionals, tail truncation,
+    # and mkDropAfterExpr let-return wrappers) plus 2 structural mutants.
+    post_perceus_adt_src = (
+        "use core.rc.kernel.{\n"
+        "    PostPerceusLeafKind, PplRcDrop, PplFreeTok, PplUnitLit, PplSelfTailCall, PplRetVar, PplCompute,\n"
+        "    PostPerceusCleanup, PpcNoop, PpcDrop, PpcCompute,\n"
+        "    PostPerceusSummary, PpsState,\n"
+        "    rcPostPerceusClassifyLeaf, rcPostPerceusSeqStep, rcPostPerceusIfMerge, rcPostPerceusLetStep\n"
+        "}\n"
+        "data MiniTerm {\n"
+        "    MtUnit,\n"
+        "    MtDrop,\n"
+        "    MtFreeTok,\n"
+        "    MtCompute,\n"
+        "    MtSeq(MiniTerm, MiniTerm),\n"
+        "    MtIf(MiniTerm, MiniTerm),\n"
+        "}\n"
+        "data EvalRes {\n"
+        "    ErVal(PostPerceusSummary, Bool, Bool),\n"
+        "}\n"
+        "def evalAndSpec(t: MiniTerm): EvalRes\n"
+        "    ensures r -> match r {\n"
+        "        ErVal(PpsState(cl, _, _, _, _), isCl, hasRel) ->\n"
+        "            ((isCl && hasRel) ==> cl == PpcDrop)\n"
+        "            && ((isCl && !hasRel) ==> cl == PpcNoop)\n"
+        "            && (!isCl ==> cl == PpcCompute),\n"
+        "    }\n"
+        "= match t {\n"
+        "    MtUnit -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, false),\n"
+        "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n"
+        "    MtFreeTok -> ErVal(rcPostPerceusClassifyLeaf(PplFreeTok), true, true),\n"
+        "    MtCompute -> ErVal(rcPostPerceusClassifyLeaf(PplCompute), false, false),\n"
+        "    MtSeq(a, b) -> match (evalAndSpec(a), evalAndSpec(b)) {\n"
+        "        (ErVal(sa, ca, ra), ErVal(sb, cb, rb)) -> ErVal(rcPostPerceusSeqStep(sa, sb), ca && cb, ra || rb),\n"
+        "    },\n"
+        "    MtIf(a, b) -> match (evalAndSpec(a), evalAndSpec(b)) {\n"
+        "        (ErVal(sa, ca, ra), ErVal(sb, cb, rb)) -> ErVal(rcPostPerceusIfMerge(sa, sb), ca && cb, ra || rb),\n"
+        "    },\n"
+        "}\n"
+        "def checkPostPerceusSound(c: MiniTerm): Bool\n"
+        "    ensures r -> r\n"
+        "= match evalAndSpec(c) {\n"
+        "    ErVal(sc, isCl, hasRel) -> {\n"
+        "        let selfSum = rcPostPerceusClassifyLeaf(PplSelfTailCall);\n"
+        "        let compSum = rcPostPerceusClassifyLeaf(PplCompute);\n"
+        "        let retSum = rcPostPerceusClassifyLeaf(PplRetVar);\n"
+        "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n"
+        "        let seqComp = rcPostPerceusSeqStep(selfSum, compSum);\n"
+        "        let letWrap = rcPostPerceusLetStep(true, false, false, selfSum, rcPostPerceusSeqStep(sc, retSum));\n"
+        "        let cleanOk = match sc {\n"
+        "            PpsState(cl, _, _, _, _) ->\n"
+        "                (!(isCl && hasRel) || cl == PpcDrop)\n"
+        "                && (!(isCl && !hasRel) || cl == PpcNoop)\n"
+        "                && (isCl || cl == PpcCompute),\n"
+        "        };\n"
+        "        let seqOk = match seqSelf {\n"
+        "            PpsState(_, _, _, tail, post) ->\n"
+        "                !isCl || (tail && post == hasRel),\n"
+        "        };\n"
+        "        let truncOk = match seqComp {\n"
+        "            PpsState(_, _, _, tail, post) -> !tail && !post,\n"
+        "        };\n"
+        "        let letOk = match letWrap {\n"
+        "            PpsState(_, _, _, tail, post) ->\n"
+        "                !isCl || (tail && post == hasRel),\n"
+        "        };\n"
+        "        cleanOk && seqOk && truncOk && letOk\n"
+        "    },\n"
+        "}\n"
+    )
+
+    def _run_post_perceus_adt() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_pp_adt_") as td:
+            p = Path(td) / "pp_adt.sdr"
+            p.write_text(post_perceus_adt_src, encoding="utf-8", newline="\n")
+            r = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
+                "--json", "--solver", z3_bin, str(p),
+            ])
+            assert r.returncode == 0, f"post_perceus_adt failed:\n{r.stdout}\n{r.stderr}"
+            dj = json.loads(r.stdout)
+            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] == 2, dj
+            _safe_print("PASS [d1_rc_scope_demote:post_perceus_adt]: unbounded induction over production kernels proved")
+
+    pool.submit(_run_post_perceus_adt, name="d1_rc_scope_demote:post_perceus_adt", weight=12)
+
+    if run_mutants:
+        def _run_pp_adt_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert post_perceus_adt_src.count(old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_pp_adtm_{mname}_") as td:
+                p = Path(td) / "pp_adt.sdr"
+                p.write_text(post_perceus_adt_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
+                    "--json", "--solver", z3_bin, str(p),
+                ])
+                assert rm.returncode == 1, f"pp_adt mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+        for mname, old_s, new_s in [
+            (
+                "adt_mistag_rc_drop_as_unit",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, true),\n",
+            ),
+            (
+                "adt_seq_ignore_cleanup_suffix",
+                "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n",
+                "        let seqSelf = selfSum;\n",
+            ),
+        ]:
+            pool.submit(_run_pp_adt_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pp_adt:{mname}", weight=10)
+
+    # Relational proof over `rcTailRecParamNeedsLoopPhi` + `rcTailRecParamSlotPlan`:
+    # For any two duplicate-named parameter slots `i < j` with arbitrary types `(tyI, tyJ)`,
+    # proves per-slot positional entry-type identity and first-visible body binding preservation,
+    # plus 2 negative relational mutants (both entries from first slot; body reading last slot).
+    dup_param_rel_src = (
+        "use core.rc.kernel.{rcTailRecParamNeedsLoopPhi, rcTailRecParamSlotPlan}\n"
+        "def checkDupParamPair(i: Int, j: Int, tyI: Int, tyJ: Int, varI: Bool, varJ: Bool): Bool\n"
+        "    requires i >= 0 && j > i\n"
+        "    ensures r -> r\n"
+        "= {\n"
+        "    let phiI = rcTailRecParamNeedsLoopPhi(varI, false);\n"
+        "    let phiJ = rcTailRecParamNeedsLoopPhi(varJ, false);\n"
+        "    let (renI, entI, subI) = rcTailRecParamSlotPlan(i, false, false, phiI);\n"
+        "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n"
+        "    let entTyI = if (entI == i) tyI else tyJ;\n"
+        "    let entTyJ = if (entJ == j) tyJ else tyI;\n"
+        "    let bodySlot = if (subJ) j else if (subI) i else -1;\n"
+        "    phiI && phiJ && !renI && renJ\n"
+        "        && entI == i && entJ == j && entI != entJ\n"
+        "        && entTyI == tyI && entTyJ == tyJ\n"
+        "        && bodySlot == i\n"
+        "}\n"
+    )
+
+    def _run_dup_param_rel() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_dup_rel_") as td:
+            p = Path(td) / "dup_rel.sdr"
+            p.write_text(dup_param_rel_src, encoding="utf-8", newline="\n")
+            r = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--fn", "checkDupParamPair",
+                "--json", "--solver", z3_bin, str(p),
+            ])
+            assert r.returncode == 0, f"dup_param_rel failed:\n{r.stdout}\n{r.stderr}"
+            dj = json.loads(r.stdout)
+            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] >= 1, dj
+            _safe_print("PASS [d1_rc_scope_demote:dup_param_rel]: two-slot positional & first-binding invariant proved")
+
+    pool.submit(_run_dup_param_rel, name="d1_rc_scope_demote:dup_param_rel", weight=8)
+
+    if run_mutants:
+        def _run_dup_rel_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert dup_param_rel_src.count(old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_dup_relm_{mname}_") as td:
+                p = Path(td) / "dup_rel.sdr"
+                p.write_text(dup_param_rel_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "checkDupParamPair",
+                    "--json", "--solver", z3_bin, str(p),
+                ])
+                assert rm.returncode == 1, f"dup_rel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+        for mname, old_s, new_s in [
+            (
+                "rel_both_entries_use_first_slot",
+                "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
+                "    let (renJ, _, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n    let entJ = entI;\n",
+            ),
+            (
+                "rel_body_reads_last_dup_slot",
+                "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
+                "    let (renJ, entJ, _) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n    let subJ = phiJ;\n",
+            ),
+        ]:
+            pool.submit(_run_dup_rel_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:dup_rel:{mname}", weight=8)
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -8334,6 +8868,82 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
         assert ozr.returncode == 0, f"orderz64 failed:\n{ozr.stdout}\n{ozr.stderr}"
         ozdata = json.loads(ozr.stdout)
         assert ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
+
+    # Bounded equivalence proof (`--bound-adt 3 --equiv`) for production `std.list.listAppend`
+    # covering both the left/right `Nil` fast paths and the double-reversal non-empty path,
+    # paired with negative source mutants that break order preservation.
+    with tempfile.TemporaryDirectory(prefix="sidra_list_append_equiv_") as eq_td:
+        eq_file = Path(eq_td) / "list_append_equiv.sdr"
+        eq_file.write_text(
+            "use std.list.{listAppend}\n\n"
+            "def app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
+            "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
+            "    Nil -> ys,\n"
+            "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
+            "}\n"
+            "def leftNil(xs: List Int): List Int = listAppend(Nil, xs)\n"
+            "def rightNil(xs: List Int): List Int = listAppend(xs, Nil)\n"
+            "def ident(xs: List Int): List Int = xs\n",
+            encoding="utf-8",
+        )
+        for pair in ("app=spec", "leftNil=ident", "rightNil=ident"):
+            eq_res = run([
+                sidra, "verify", "--json", "--solver", z3_bin,
+                "--no-project", "--no-cache",
+                "--bound-adt", "3", "--equiv", pair,
+                str(eq_file),
+            ])
+            assert eq_res.returncode == 0, f"listAppend --equiv {pair} failed:\n{eq_res.stdout}\n{eq_res.stderr}"
+            eq_data = json.loads(eq_res.stdout)
+            assert (
+                eq_data["ok"] is True
+                and eq_data["failed"] == 0
+                and eq_data["unknown"] == 0
+                and eq_data["proved_bounded"] == 1
+            ), eq_data
+
+        # Negative mutants against actual `stdlib/std/list.sdr` source:
+        # 1) Right-`Nil` fast path returns reversed `xs` instead of preserving element order.
+        # 2) Non-empty branch omits the first reversal (`revLoop(xs, ys)` instead of `revLoop(revLoop(xs, Nil), ys)`).
+        list_src = (repo_root / "stdlib/std/list.sdr").read_text(encoding="utf-8")
+        equiv_harness = (
+            "\n\ndef app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
+            "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
+            "    Nil -> ys,\n"
+            "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
+            "}\n"
+        )
+        append_mutants = [
+            (
+                "right_nil_reverses_lhs",
+                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+                "        Nil -> revLoop(xs, Nil),\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+            ),
+            (
+                "nonempty_drops_double_rev",
+                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+                "        Nil -> xs,\n        _ -> revLoop(xs, ys),",
+            ),
+        ]
+        for mname, old_snip, new_snip in append_mutants:
+            assert list_src.count(old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
+            mut_file = Path(eq_td) / f"list_append_{mname}.sdr"
+            mut_file.write_text(list_src.replace(old_snip, new_snip, 1) + equiv_harness, encoding="utf-8")
+            mres = run([
+                sidra, "verify", "--json", "--solver", z3_bin,
+                "--no-project", "--no-cache",
+                "--bound-adt", "3", "--equiv", "app=spec",
+                str(mut_file),
+            ])
+            assert mres.returncode == 1, f"listAppend mutant {mname} unexpectedly passed:\n{mres.stdout}\n{mres.stderr}"
+            mdata = json.loads(mres.stdout)
+            assert (
+                mdata["ok"] is False
+                and mdata["failed"] == 1
+                and mdata["unknown"] == 0
+                and any(o["status"] == "failed" for o in mdata["obligations"])
+            ), mdata
+        _safe_print("PASS [stdlib_list_fn_verify]: listAppend --bound-adt 3 --equiv positive + 2 mutants verified")
 
 
 def main() -> int:

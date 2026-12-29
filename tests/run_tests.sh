@@ -31677,12 +31677,20 @@ def find_fn(substr):
     return matches
 
 # Single-spine TRMC functions must emit `trmc.loop`, 0 self-recursive calls, and 0 GC write barriers
-for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int",
-               "keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
+for substr in ["keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRightPure", "recordLeft", "makeAdders"]:
     for name, body in find_fn(substr):
         if ".closure." in name:
             continue
         assert "trmc.loop" in body, f"{name} missing trmc.loop"
+        assert "call void @.wb(" not in body and "@gc_write_barrier(" not in body, f"{name} unexpected legacy GC write barrier"
+        self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
+        assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
+
+# `std.list.{listMap, listFilter, listAppend}` are unconditionally O(1)-stack iterative loops (may be inlined into callers; any out-of-line copy has 0 self-calls and 0 legacy WBs)
+for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int"]:
+    for name, body in [(k, v) for k, v in fns.items() if substr in k]:
+        if ".closure." in name:
+            continue
         assert "call void @.wb(" not in body and "@gc_write_barrier(" not in body, f"{name} unexpected legacy GC write barrier"
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
@@ -31737,8 +31745,11 @@ m_gd = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkGenDouble
 assert m_gd, "missing walkGenDouble in trmc_type_traversal.ll"
 assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling chain) must hit node budget and conservatively skip TRMC"
 
-# Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
-assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
+# Debug (`-g`) IR must still lower custom TRMC functions (`keepEvenDouble`, `mapExpr`) with `trmc.loop`
+for dbg_fn in ["keepEvenDouble", "mapExpr"]:
+    m_dbg = re.search(r'^define internal [^\n]*@"?(__sdr_fn_(?:\$root\.)?' + dbg_fn + r'[^"\s(]*)"?\([^\n]*\n(.*?^\})', dbg_ir, re.M | re.S)
+    assert m_dbg is not None, f"missing {dbg_fn} in trmc_dbg.ll"
+    assert "trmc.loop" in m_dbg.group(2), f"{m_dbg.group(1)} missing trmc.loop under -g"
 
 # Debug (`-g`) mixed-width wildcard TRMC must keep separate i1 and i64 entry allocas (no width aliasing)
 m_wild = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
@@ -31809,6 +31820,23 @@ def filterLocalAlloc(xs: List Entry, seen: Int): List Entry =
         checkBox(tmp) && e.seq <= seen
     })
 
+def customFilterRole(xs: List Entry, seen: Int): List Entry = match xs {
+    Nil -> Nil,
+    Cons(e, t) ->
+        if (e.role != RUser || e.seq <= seen) Cons(e, customFilterRole(t, seen))
+        else customFilterRole(t, seen),
+}
+
+def customFilterLocalAlloc(xs: List Entry, seen: Int): List Entry = match xs {
+    Nil -> Nil,
+    Cons(e, t) -> {
+        let c = cell e.seq;
+        let tmp = LargeBox { f0: @c, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 };
+        if (checkBox(tmp) && e.seq <= seen) Cons(e, customFilterLocalAlloc(t, seen))
+        else customFilterLocalAlloc(t, seen)
+    },
+}
+
 def mapLocalCell(xs: List Entry): List Int =
     listMap(xs, (e: Entry) -> {
         let c = cell e.seq;
@@ -31829,7 +31857,10 @@ def main(): Void = {
         let y1 = filterRole(list0, 25000);
         let y2 = filterLocalAlloc(list0, 25000);
         let y3 = mapLocalCell(list0);
+        let y4 = customFilterRole(list0, 25000);
+        let y5 = customFilterLocalAlloc(list0, 25000);
         intToStr(w.bx.f0) + "," + intToStr(listLen(y1)) + "," + intToStr(listLen(y2)) + "," + intToStr(listLen(y3))
+            + "," + intToStr(listLen(y4)) + "," + intToStr(listLen(y5))
     });
     printLn(await(t))
 }
@@ -31842,8 +31873,8 @@ diff -u "$T100_DIR/trmc_esc_j1.ll" "$T100_DIR/trmc_esc_j4.ll"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev -o "$T100_DIR/trmc_esc_dev" "$T100_DIR/trmc_escape_unboxed.sdr"
 T65_ESC_O2=$("$T100_DIR/trmc_esc_o2")
 T65_ESC_DEV=$("$T100_DIR/trmc_esc_dev")
-if [ "$T65_ESC_O2" != "42,25000,25000,25000" ] || [ "$T65_ESC_DEV" != "42,25000,25000,25000" ]; then
-    echo "FAIL [p65_trmc_escape_unboxed]: expected 42,25000,25000,25000, got O2='$T65_ESC_O2' dev='$T65_ESC_DEV'" >&2
+if [ "$T65_ESC_O2" != "42,25000,25000,25000,25000,25000" ] || [ "$T65_ESC_DEV" != "42,25000,25000,25000,25000,25000" ]; then
+    echo "FAIL [p65_trmc_escape_unboxed]: expected 42,25000,25000,25000,25000,25000, got O2='$T65_ESC_O2' dev='$T65_ESC_DEV'" >&2
     exit 1
 fi
 "$PYTHON" - "$T100_DIR/trmc_esc_j1.core" "$T100_DIR/trmc_esc_j1.ll" << 'PYEOF'
@@ -31854,14 +31885,1279 @@ ir_txt = open(sys.argv[2], encoding="utf-8").read()
 # Containment soundness: boxed `b` stored inside escaping unboxed `SmallUnboxed` must NOT be stack-promoted.
 assert '(fn-stack "wrapEscaping"' not in core_txt, f"wrapEscaping must not stack-promote escaping inner boxed ADT:\n{core_txt}"
 
-# Both `listFilter` specializations must use `trmc.loop` and NOT degrade into `__tr_done_` + non-tail recursion.
-filter_fns = list(re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.listFilter[^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S))
-assert len(filter_fns) >= 2, f"expected >=2 listFilter definitions, found {len(filter_fns)}"
-for m in filter_fns:
+# Custom TRMC filter functions must use `trmc.loop` and NOT degrade into `__tr_done_` + non-tail recursion.
+for fn_nm in ["customFilterRole", "customFilterLocalAlloc"]:
+    m = re.search(r'^define internal [^\n]*@"?(__sdr_fn_' + fn_nm + r')"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
+    assert m is not None, f"missing {fn_nm} in trmc_esc_j1.ll"
     name, body = m.group(1), m.group(2)
     assert "trmc.loop" in body, f"{name} lost Native TRMC:\n{body}"
     assert name not in body, f"{name} still has recursive self-call:\n{body}"
+
+# Collect all emitted IR function bodies keyed by symbol name.
+all_fns = {}
+for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S):
+    all_fns[m.group(1)] = m.group(2)
+
+# Verify each `listFilter` / `listMap` wrapper either inlines an iterative loop (`joinrec` or `trmc.loop`)
+# with zero self-calls or calls a `std.list.listFilter*` / `listMap*` callee that itself has an iterative
+# loop with zero self-calls.
+def check_iterative_or_callee(wrapper_sym: str, callee_prefix: str) -> None:
+    assert wrapper_sym in all_fns, f"missing {wrapper_sym} in trmc_esc_j1.ll"
+    wbody = all_fns[wrapper_sym]
+    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(wrapper_sym), wbody) is None, (
+        f"{wrapper_sym} still has recursive self-call:\n{wbody}"
+    )
+    if "joinrec" in wbody or "trmc.loop" in wbody:
+        return
+    callees = [
+        c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', wbody)
+        if c.startswith(callee_prefix)
+    ]
+    assert callees, f"{wrapper_sym} neither inlined a loop nor called {callee_prefix}*:\n{wbody}"
+    for c in callees:
+        assert c in all_fns, f"missing callee {c} called by {wrapper_sym}"
+        cbody = all_fns[c]
+        assert ("joinrec" in cbody or "trmc.loop" in cbody), f"{c} missing iterative loop:\n{cbody}"
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(c), cbody) is None, (
+            f"{c} still has recursive self-call:\n{cbody}"
+        )
+
+check_iterative_or_callee("__sdr_fn_filterRole", "__sdr_fn_std.list.listFilter")
+check_iterative_or_callee("__sdr_fn_filterLocalAlloc", "__sdr_fn_std.list.listFilter")
+check_iterative_or_callee("__sdr_fn_mapLocalCell", "__sdr_fn_std.list.listMap")
+
+# Any remaining standalone `std.list.listFilter*` definitions must also be O(1)-stack iterative loops with 0 self-calls.
+for name, body in all_fns.items():
+    if name.startswith("__sdr_fn_std.list.listFilter"):
+        assert ("joinrec" in body or "trmc.loop" in body), f"{name} missing iterative loop:\n{body}"
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
+            f"{name} still has recursive self-call:\n{body}"
+        )
 print("OK: P6.5 escape-vs-TRMC invariants verified")
+PYEOF
+
+# 128 KiB default `fiberSpawn` stack O(1)-stack & TRMC regression (`std.list` + `Mappable` + `Filterable` + `Foldable` + `parRange` + `ImmBytes` + custom TRMC)
+"$SIDRA_BIN" check tests/list_o1_stack_fiber.sdr > "$T100_DIR/list_o1_check.out" 2>&1
+if grep -q "warning\[" "$T100_DIR/list_o1_check.out"; then
+    echo "FAIL [p65_list_o1_fiber_check]: unexpected warnings: $(cat "$T100_DIR/list_o1_check.out")" >&2
+    exit 1
+fi
+SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j1.ll" tests/list_o1_stack_fiber.sdr
+SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j4.ll" tests/list_o1_stack_fiber.sdr
+diff -u "$T100_DIR/list_o1_j1.ll" "$T100_DIR/list_o1_j4.ll"
+$CC $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T100_DIR/list_o1_j1.ll" -o "$T100_DIR/list_o1_j1_opt.ll"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_o2$EXE_EXT"
+"$SIDRA_BIN" -O2 --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_o2_chk$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dev$EXE_EXT"
+"$SIDRA_BIN" -g --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dbg$EXE_EXT"
+assert_eq "p65_list_o1_fiber_o2" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_o2$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_o2_chk" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_o2_chk$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dev" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_dev$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dbg" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_dbg$EXE_EXT")"
+"$PYTHON" - "$T100_DIR/list_o1_j1.ll" "$T100_DIR/list_o1_j1_opt.ll" << 'PYEOF'
+import re, sys
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_fns(txt: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', txt, re.M | re.S):
+        out[m.group(1)] = m.group(2)
+    return out
+
+def build_call_graph(fns: dict[str, str]) -> dict[str, set[str]]:
+    known = set(fns.keys())
+    return {
+        k: set(re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)) & known
+        for k, body in fns.items()
+    }
+
+def find_call_cycle(graph: dict[str, set[str]], start: str) -> list[str] | None:
+    pending = [(nxt, [start, nxt]) for nxt in graph.get(start, ())]
+    seen = set()
+    while pending:
+        node, path = pending.pop()
+        if node == start:
+            return path
+        if node in seen:
+            continue
+        seen.add(node)
+        for nxt in graph.get(node, ()):
+            pending.append((nxt, path + [nxt]))
+    return None
+
+pre_fns = parse_fns(pre_ir)
+opt_fns = parse_fns(opt_ir)
+pre_graph = build_call_graph(pre_fns)
+opt_graph = build_call_graph(opt_fns)
+
+for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj", "customTrmcLocalImmArray"]:
+    sym = "__sdr_fn_" + fn_nm
+    assert sym in pre_fns, f"missing {fn_nm} in list_o1_j1.ll"
+    body = pre_fns[sym]
+    assert "trmc.loop" in body, f"{sym} missing trmc.loop:\n{body}"
+    cyc = find_call_cycle(pre_graph, sym)
+    assert cyc is None, f"{sym} has recursive call cycle in pre-O2 IR: {cyc}"
+
+# Match actual specialized `revLoop` definitions for `ForeignPtr`-bearing elements (hex-mangled
+# `std.bytes.ImmBytes` = `7374642e62797465732e496d6d4279746573`, `ForeignPtr`, or tuples thereof)
+# and require >= 3 concrete specializations (ImmBytes, (Ptr, ForeignPtr), (Ptr, ImmBytes)) with
+# 0 call cycles already in pre-O2 IR (no fallback!).
+IMM_BYTES_HEX = "7374642e62797465732e496d6d4279746573"
+fp_rev_loops = [
+    name for name in pre_fns
+    if name.startswith("__sdr_fn_std.list.revLoop")
+    and (IMM_BYTES_HEX in name or "ImmBytes" in name or "ForeignPtr" in name)
+]
+assert len(fp_rev_loops) >= 3, (
+    f"expected >=3 ForeignPtr/ImmBytes revLoop specializations in pre-O2 IR, got {len(fp_rev_loops)}: {fp_rev_loops}"
+)
+for name in fp_rev_loops:
+    assert "joinrec" in pre_fns[name], f"pre-O2 {name} missing joinrec loop:\n{pre_fns[name]}"
+    cyc = find_call_cycle(pre_graph, name)
+    assert cyc is None, f"pre-O2 {name} has call cycle: {cyc}"
+
+# After LLVM -O2, build the full direct call graph (including `.cold.*` split functions) and
+# verify EVERY surviving `std.list.{revLoop,listRev,listMap,listFilter,listAppend}*` and
+# `std.conc.concatChunkLists*` helper has 0 call cycles.
+opt_targets = [
+    name for name in opt_fns
+    if any(
+        name.startswith(pfx + sym)
+        for pfx in ("__sdr_fn_", "__sdr_fh_")
+        for sym in (
+            "std.list.revLoop",
+            "std.list.listRev",
+            "std.list.listMap",
+            "std.list.listFilter",
+            "std.list.listAppend",
+            "std.conc.concatChunkLists",
+        )
+    )
+]
+assert len(opt_targets) >= 1, "expected surviving std.list/concatChunkLists helpers in post-O2 IR"
+for name in opt_targets:
+    cyc = find_call_cycle(opt_graph, name)
+    assert cyc is None, f"post-O2 {name} participates in recursive call cycle (incl. .cold): {cyc}"
+print(f"OK: P6.5 128 KiB fiber O(1)-stack, {len(fp_rev_loops)} FP/ImmBytes revLoops, & 0 post-O2 call cycles verified")
+PYEOF
+
+# 128 KiB fiber `ForeignPtr` finalizer-timing & zero-leak regression across `listMap`, `parRange`, `listFilter`, `listAppend`
+cat > "$T100_DIR/fp_rev_timing.c" << 'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+
+static int64_t g_fp_freed = 0;
+
+static void fp_rev_finalize(void *p) {
+    if (p) {
+        *(int32_t *)p = -777;
+        __atomic_fetch_add(&g_fp_freed, 1, __ATOMIC_RELAXED);
+        free(p);
+    }
+}
+
+void *fp_rev_alloc(int32_t v) {
+    int32_t *p = (int32_t *)malloc(sizeof(int32_t));
+    *p = v;
+    return p;
+}
+
+void *fp_rev_fin_fn(void) {
+    return (void *)&fp_rev_finalize;
+}
+
+int64_t fp_rev_freed_count(void) {
+    return __atomic_load_n(&g_fp_freed, __ATOMIC_ACQUIRE);
+}
+EOF
+cat > "$T100_DIR/fp_rev_timing.sdr" << 'EOF'
+use std.list.{listMap, listFilter, listAppend, listRev}
+use std.conc.{fiberSpawn, fiberAwait}
+use std.str.{intToStr}
+use sys.ffi.{foreignNew, withForeign, readI32Le}
+use sys.gc.{trim}
+
+extern "fp_rev_alloc" def fpAlloc(v: Int): Ptr
+extern "fp_rev_fin_fn" def fpFinFn(): Ptr
+extern "fp_rev_freed_count" def fpFreedCount(): Int
+
+data FpHandle {
+    owner: ForeignPtr,
+}
+
+data RawFpBox {
+    raw: Ptr,
+    owner: ForeignPtr,
+}
+
+def mkFp(v: Int): FpHandle = {
+    let p = fpAlloc(v);
+    FpHandle { owner: foreignNew(p, fpFinFn(), 16) }
+}
+
+def readFp(h: FpHandle): Int = withForeign(h.owner, p -> readI32Le(p, 0))
+
+def mkRawFp(v: Int): RawFpBox = {
+    let p = fpAlloc(v);
+    RawFpBox { raw: p, owner: foreignNew(p, fpFinFn(), 16) }
+}
+
+def sumHandles(xs: List FpHandle): (Int, Int, Int) = match xs {
+    Nil -> (0, -1, -1),
+    Cons(h, t) -> {
+        let firstVal = readFp(h);
+        let (total, lastVal) = for (cur = t, acc = firstVal, last = firstVal) {
+            match cur {
+                Nil -> (acc, last),
+                Cons(x, rest) -> {
+                    let vx = readFp(x);
+                    continue(rest, acc + vx, vx)
+                },
+            }
+        };
+        (total, firstVal, lastVal)
+    },
+}
+
+def sumRawBoxes(xs: List RawFpBox): (Int, Int, Int) = match xs {
+    Nil -> (0, -1, -1),
+    Cons(h, t) -> {
+        let firstVal = readI32Le(h.raw, 0);
+        let (total, lastVal) = for (cur = t, acc = firstVal, last = firstVal) {
+            match cur {
+                Nil -> (acc, last),
+                Cons(x, rest) -> {
+                    let vx = readI32Le(x.raw, 0);
+                    continue(rest, acc + vx, vx)
+                },
+            }
+        };
+        (total, firstVal, lastVal)
+    },
+}
+
+def runPhaseHandles(n: Int): Bool = {
+    let xs = for (i = n, acc: List Int = Nil) {
+        if (i > 0) continue(i - 1, Cons(i, acc)) else acc
+    };
+    let mapped = listMap(xs, i -> mkFp(i));
+    let freedBeforeMapRead = fpFreedCount();
+    let (mSum, mFirst, mLast) = sumHandles(mapped);
+    let revHandles = listRev(mapped);
+    let freedBeforeRevRead = fpFreedCount();
+    let (rvSum, rvFirst, rvLast) = sumHandles(revHandles);
+    let filtered = listFilter(mapped, h -> readFp(h) > 0);
+    let appended = listAppend(filtered, [mkFp(n + 1)]);
+    let freedBeforeAppRead = fpFreedCount();
+    let (aSum, aFirst, aLast) = sumHandles(appended);
+    let expected = n * (n + 1) / 2;
+    freedBeforeMapRead == 0
+        && freedBeforeRevRead == 0
+        && freedBeforeAppRead == 0
+        && mSum == expected && mFirst == 1 && mLast == n
+        && rvSum == expected && rvFirst == n && rvLast == 1
+        && aSum == expected + n + 1 && aFirst == 1 && aLast == n + 1
+}
+
+def runPhaseRawBoxes(n: Int, baseFreed: Int): Bool = {
+    let xs = for (i = n, acc: List Int = Nil) {
+        if (i > 0) continue(i - 1, Cons(i, acc)) else acc
+    };
+    let rawMapped = listMap(xs, i -> mkRawFp(i));
+    let rawAppended = listAppend(listFilter(rawMapped, b -> readI32Le(b.raw, 0) > 0), [mkRawFp(n + 1)]);
+    let freedBeforeRawRead = fpFreedCount();
+    let (rSum, rFirst, rLast) = sumRawBoxes(rawAppended);
+    let expected = n * (n + 1) / 2;
+    freedBeforeRawRead == baseFreed
+        && rSum == expected + n + 1 && rFirst == 1 && rLast == n + 1
+}
+
+pub def main(): Void = {
+    let n = 15000;
+    let ok = fiberAwait(fiberSpawn(() -> {
+        let ok1 = runPhaseHandles(n);
+        trim();
+        let freedMid = fpFreedCount();
+        let ok2 = runPhaseRawBoxes(n, freedMid);
+        trim();
+        ok1 && freedMid == n + 1 && ok2
+    }));
+    trim();
+    let freedAfter = fpFreedCount();
+    if (ok && freedAfter == n * 2 + 2) printLn("FP_REV_TIMING_OK")
+    else printLn("FP_REV_TIMING_FAIL:" + intToStr(freedAfter))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_rev_timing_o2.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_o2.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_rev_timing_chk.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_chk.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --contracts=check -e -o "$T100_DIR/fp_rev_timing_dev.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_dev.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_dev$EXE_EXT"
+assert_eq "p65_fp_rev_timing_o2" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_o2$EXE_EXT")"
+assert_eq "p65_fp_rev_timing_o2_chk" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_chk$EXE_EXT")"
+assert_eq "p65_fp_rev_timing_dev" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_dev$EXE_EXT")"
+
+# P1-1 regression: self-tail-recursive function passing a sibling raw `Ptr` field (`h.raw`) across
+# the recursive call must NOT be force-lowered to `joinrec` at `-O2` (flat, nested generic, and
+# swapped-field layouts must all keep `h.owner` alive until after the recursive call returns: `0/1`).
+cat > "$T100_DIR/fp_backedge_raw.c" << 'EOF'
+#include <stdint.h>
+static int g_tok;
+static int64_t g_cnt;
+static void fp_be_finish(void *p) { if (p == &g_tok) ++g_cnt; }
+void *fp_be_fresh(void) { return &g_tok; }
+void *fp_be_fin(void) { return (void *)fp_be_finish; }
+int64_t fp_be_seen(void *p) { return p == &g_tok ? g_cnt : -1; }
+void fp_be_reset(void) { g_cnt = 0; }
+EOF
+cat > "$T100_DIR/fp_backedge_raw.sdr" << 'EOF'
+use sys.ffi.{foreignNew}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+extern "fp_be_fresh" def fresh(): Ptr
+extern "fp_be_fin" def fin(): Ptr
+extern "fp_be_seen" def seen(p: Ptr): Int
+extern "fp_be_reset" def resetCnt(): Void
+
+data FlatHandle { raw: Ptr, owner: ForeignPtr }
+data Chain a { Stop, Node(a, Chain a) }
+data NestedHandle a { raw: Ptr, payload: Chain (Int, a) }
+data SwappedHandle a { payload: Chain (Int, a), raw: Ptr }
+
+def mkFlat(): FlatHandle = {
+    let p = fresh();
+    FlatHandle { raw: p, owner: foreignNew(p, fin(), 1) }
+}
+def mkNested(): NestedHandle ForeignPtr = {
+    let p = fresh();
+    NestedHandle { raw: p, payload: Node((7, foreignNew(p, fin(), 1)), Stop) }
+}
+def mkSwapped(): SwappedHandle ForeignPtr = {
+    let p = fresh();
+    SwappedHandle { payload: Node((7, foreignNew(p, fin(), 1)), Stop), raw: p }
+}
+
+pub def stepFlat(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkFlat(); stepFlat(n - 1, h.raw) }
+
+pub def stepNested(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkNested(); stepNested(n - 1, h.raw) }
+
+pub def stepSwapped(n: Int, p: Ptr): Int =
+    if (n <= 0) seen(p)
+    else { let h = mkSwapped(); stepSwapped(n - 1, h.raw) }
+
+pub def main(): Void = {
+    resetCnt();
+    let v1 = stepFlat(1, fresh());
+    trim();
+    let c1 = seen(fresh());
+    resetCnt();
+    let v2 = stepNested(1, fresh());
+    trim();
+    let c2 = seen(fresh());
+    resetCnt();
+    let v3 = stepSwapped(1, fresh());
+    trim();
+    let c3 = seen(fresh());
+    printLn(
+        intToStr(v1) + "/" + intToStr(c1) + "|"
+        + intToStr(v2) + "/" + intToStr(c2) + "|"
+        + intToStr(v3) + "/" + intToStr(c3)
+    )
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_be_o2.ll" "$T100_DIR/fp_backedge_raw.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_be_o2.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_be_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_be_chk.ll" "$T100_DIR/fp_backedge_raw.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_be_chk.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_be_chk$EXE_EXT"
+assert_eq "p65_fp_backedge_raw_o2" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_o2$EXE_EXT")"
+assert_eq "p65_fp_backedge_raw_o2_chk" "0/1|0/1|0/1" "$("$T100_DIR/fp_be_chk$EXE_EXT")"
+
+# Explicit `for` entry-jump pinning regression: `BmNone` raw-pointer entry arg `h.raw`
+# must pin its outer `ForeignPtr`-bearing owner `h` across both zero-backedge (n=0) and
+# multi-backedge (n=3) loops across all four compilation modes (-O2, -O2 --contracts=check, --dev, -g).
+cat > "$T100_DIR/fp_join_entry_for.sdr" << 'EOF'
+use sys.ffi.{foreignNew}
+use std.str.{intToStr}
+use sys.gc.{trim}
+
+extern "fp_be_fresh" def fresh(): Ptr
+extern "fp_be_fin" def fin(): Ptr
+extern "fp_be_seen" def seen(p: Ptr): Int
+extern "fp_be_reset" def resetCnt(): Void
+
+data FlatHandle { raw: Ptr, owner: ForeignPtr }
+
+def mkFlat(): FlatHandle = {
+    let p = fresh();
+    FlatHandle { raw: p, owner: foreignNew(p, fin(), 1) }
+}
+
+def runFor(n: Int): Int = {
+    let h = mkFlat();
+    for (p = h.raw, i = n) {
+        if (i == 0) seen(p) else continue(p, i - 1)
+    }
+}
+
+pub def main(): Void = {
+    resetCnt();
+    let v0 = runFor(0);
+    trim();
+    let c0 = seen(fresh());
+    resetCnt();
+    let v3 = runFor(3);
+    trim();
+    let c3 = seen(fresh());
+    printLn(intToStr(v0) + "/" + intToStr(c0) + "|" + intToStr(v3) + "/" + intToStr(c3))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_for_o2.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_for_o2.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_for_chk.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_for_chk.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev -e -o "$T100_DIR/fp_for_dev.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T100_DIR/fp_for_dev.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g -e -o "$T100_DIR/fp_for_dbg.ll" "$T100_DIR/fp_join_entry_for.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$T100_DIR/fp_for_dbg.ll" -x c "$T100_DIR/fp_backedge_raw.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_for_dbg$EXE_EXT"
+assert_eq "p65_fp_join_entry_for_o2" "0/1|0/1" "$("$T100_DIR/fp_for_o2$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_o2_chk" "0/1|0/1" "$("$T100_DIR/fp_for_chk$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_dev" "0/1|0/1" "$("$T100_DIR/fp_for_dev$EXE_EXT")"
+assert_eq "p65_fp_join_entry_for_dbg" "0/1|0/1" "$("$T100_DIR/fp_for_dbg$EXE_EXT")"
+
+# P1-2 regression: 24-layer shared diamond ADT in a self-tail-recursive function must compile
+# in linear time (Tarjan-lowlink memoized ForeignPtr reachability, never 2^24 exponential blowup),
+# and mutually-recursive SCCs with ForeignPtr must be invariant under variant/field reordering.
+cat > "$T100_DIR/self_diamond_d24.sdr" << 'EOF'
+data D0 { End, Val(Int) }
+data D1 { Zero1, Left1(D0), Right1(D0) }
+data D2 { Zero2, Left2(D1), Right2(D1) }
+data D3 { Zero3, Left3(D2), Right3(D2) }
+data D4 { Zero4, Left4(D3), Right4(D3) }
+data D5 { Zero5, Left5(D4), Right5(D4) }
+data D6 { Zero6, Left6(D5), Right6(D5) }
+data D7 { Zero7, Left7(D6), Right7(D6) }
+data D8 { Zero8, Left8(D7), Right8(D7) }
+data D9 { Zero9, Left9(D8), Right9(D8) }
+data D10 { Zero10, Left10(D9), Right10(D9) }
+data D11 { Zero11, Left11(D10), Right11(D10) }
+data D12 { Zero12, Left12(D11), Right12(D11) }
+data D13 { Zero13, Left13(D12), Right13(D12) }
+data D14 { Zero14, Left14(D13), Right14(D13) }
+data D15 { Zero15, Left15(D14), Right15(D14) }
+data D16 { Zero16, Left16(D15), Right16(D15) }
+data D17 { Zero17, Left17(D16), Right17(D16) }
+data D18 { Zero18, Left18(D17), Right18(D17) }
+data D19 { Zero19, Left19(D18), Right19(D18) }
+data D20 { Zero20, Left20(D19), Right20(D19) }
+data D21 { Zero21, Left21(D20), Right21(D20) }
+data D22 { Zero22, Left22(D21), Right22(D21) }
+data D23 { Zero23, Left23(D22), Right23(D22) }
+data D24 { Zero24, Left24(D23), Right24(D23) }
+use sys.env.{argCount}
+pub def choose(i: Int): D24 = if (i > 1) choose(i - 1) else if (i == 0) Zero24 else Right24(Zero23)
+pub def main(): Void = match choose(argCount()) {
+    Zero24 -> printLn("zero"),
+    _ -> printLn("one"),
+}
+EOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/self_diamond_d24.sdr" "$T100_DIR/self_diamond_d24.ll" << 'PYEOF'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", "-o", sys.argv[3], sys.argv[2]], capture_output=True, text=True, timeout=15)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"self_diamond_d24 failed:\n{r.stdout}\n{r.stderr}"
+assert dt < 5.0, f"self_diamond_d24 took {dt:.3f}s (expected linear <5s)"
+print(f"OK: P6.5 self_diamond_d24 compiled in {dt:.3f}s")
+PYEOF
+
+# P1-2 SCC cache soundness regression: exhaustively test all 4,096 3-node directed graphs x 6 query orders
+# (incl. graph 522: A -> B, B -> A, A -> ForeignPtr) and positive/negative 28-layer cyclic diamonds against
+# production `core.rc.classify.adtTypeContainsForeignPtr`.
+cat > "$T100_DIR/scc_fp_graph.sdr" << 'EOF'
+use ast.{Type, TyCon, TyTuple, TyComp, ScmMono}
+use infer.unify.{AdtInfo, VariantInfo}
+use core.rc.classify.{adtTypeContainsForeignPtr}
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.str.{intToStr}
+
+def putAdt(reg: Map String AdtInfo, name: String, fields: List Type): Void = {
+    let v = VariantInfo { vname: name, tag: 0, fieldNames: None, fieldTypes: fields, ctorScm: ScmMono(TyCon(name)) };
+    mapInsert(reg, name, AdtInfo { adtName: name, typeParams: Nil, variants: [v], isCStruct: false, isOpaque: false })
+}
+def nodeNm(i: Int): String = if (i == 0) "A" else if (i == 1) "B" else "C"
+def bitSet(m: Int, i: Int): Bool = (m >> i) % 2 == 1
+def rowFields(m: Int, i: Int): List Type = {
+    let base = if (bitSet(m, 9 + i)) [TyCon("ForeignPtr")] else Nil;
+    for (j = 2, fs = base) {
+        if (j < 0) fs else continue(j - 1, if (bitSet(m, 3 * i + j)) Cons(TyCon(nodeNm(j)), fs) else fs)
+    }
+}
+def oracleReach(m: Int, i: Int): Bool =
+    bitSet(m, 9 + i) || for (j = 0) {
+        if (j >= 3) false
+        else if (bitSet(m, 3 * i + j) && (bitSet(m, 9 + j) || for (k = 0) {
+            if (k >= 3) false
+            else if (bitSet(m, 3 * j + k) && bitSet(m, 9 + k)) true
+            else continue(k + 1)
+        })) true
+        else continue(j + 1)
+    }
+
+pub def main(): Void = {
+    for (m = 0) {
+        if (m < 4096) {
+            let reg: Map String AdtInfo = mapNew();
+            for (i = 0) { if (i < 3) { putAdt(reg, nodeNm(i), rowFields(m, i)); continue(i + 1) } };
+            for (q = 0) {
+                if (q < 6) {
+                    let memo: Map String Bool = mapNew();
+                    for (s = 0) {
+                        if (s < 3) {
+                            let i = (q + (q / 3 + 1) * s) % 3;
+                            let hit = adtTypeContainsForeignPtr(reg, memo, TyCon(nodeNm(i)));
+                            if (hit != oracleReach(m, i)) panic("wrong root " + intToStr(m));
+                            for (j = 0) {
+                                if (j < 3) {
+                                    match mapGet(memo, "$adt$" + nodeNm(j)) {
+                                        Some(b) -> if (b != oracleReach(m, j)) panic("wrong cache " + intToStr(m)),
+                                        None -> (),
+                                    };
+                                    continue(j + 1)
+                                }
+                            };
+                            continue(s + 1)
+                        }
+                    };
+                    continue(q + 1)
+                }
+            };
+            continue(m + 1)
+        }
+    };
+    for (p = 0) {
+        if (p < 2) {
+            let reg: Map String AdtInfo = mapNew();
+            let memo: Map String Bool = mapNew();
+            let root = TyCon("Root");
+            let leaf = if (p == 0) TyCon("Int") else TyCon("ForeignPtr");
+            putAdt(reg, "Root", [TyCon("D28"), leaf]);
+            putAdt(reg, "D0", [root]);
+            for (i = 1) {
+                if (i <= 28) {
+                    let prev = TyCon("D" + intToStr(i - 1));
+                    putAdt(reg, "D" + intToStr(i), [TyTuple([prev, TyComp(TyCon("Cell"), prev)])]);
+                    continue(i + 1)
+                }
+            };
+            if (adtTypeContainsForeignPtr(reg, memo, root) != (p == 1)) panic("wrong cyclic root");
+            for (i = 0) {
+                if (i <= 28) {
+                    if (adtTypeContainsForeignPtr(reg, memo, TyCon("D" + intToStr(i))) != (p == 1)) panic("wrong cyclic node");
+                    continue(i + 1)
+                }
+            };
+            continue(p + 1)
+        }
+    };
+    printLn("SCC_FP_GRAPH_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --runtime "$SIDRA_RUNTIME" "$T100_DIR/scc_fp_graph.sdr" -o "$T100_DIR/scc_fp_graph$EXE_EXT"
+assert_eq "p65_scc_fp_graph" "SCC_FP_GRAPH_OK" "$("$T100_DIR/scc_fp_graph$EXE_EXT")"
+
+# P1-1 generic IR deduplication regression:
+# 1) Terminating-branch-only match on an invariant `ForeignPtr`-bearing parameter (`inspectList`)
+#    must NOT trigger `joinrec` lowering (String and Bytes specializations merge into 1 IR def).
+# 2) Read-only borrowed traversal of a varying `ForeignPtr`-bearing parameter (`std.list.lenLoop`)
+#    must NOT trigger `joinrec` lowering under `-O2` (String and Bytes merge into 1 IR def).
+cat > "$T100_DIR/dedup_term_branch.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def inspectList(xs: List a, n: Int): Int =
+    if (n <= 0) match xs { Nil -> 10, Cons(_, _) -> 11 }
+    else inspectList(xs, n - 1)
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(inspectList(["x"], n) + inspectList([bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_borrowed_len.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use std.list.{listLen}
+pub def main(): Void =
+    printLn(intToStr(listLen(["x"]) + listLen([bytesNew()])))
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_term_branch.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_borrowed_len.ll" "$T100_DIR/dedup_borrowed_len.sdr"
+cat > "$T100_DIR/dedup_scalar_field.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+data Steps a { End, More(Int, a, Steps a) }
+def seek(xs: Steps a, n: Int): Int = match xs {
+    End -> -1,
+    More(k, _, t) -> if (n <= 0) k else seek(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(seek(More(12, "x", End), n) + seek(More(14, bytesNew(), End), n)))
+}
+EOF
+cat > "$T100_DIR/dedup_tuple_scalar.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def seekPair(xs: List (Int, a), n: Int): Int = match xs {
+    Nil -> -1,
+    Cons((k, _), t) -> if (n <= 0) k else seekPair(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(seekPair([(12, "x"), (13, "y")], n) + seekPair([(14, bytesNew()), (15, bytesNew())], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_inv.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+def zipHold(xs: List a, ys: List a, n: Int): Int = match (xs, ys) {
+    (Cons(_, t), Cons(_, u)) -> if (n <= 0) 5 else zipHold(xs, ys, n - 1),
+    _ -> n,
+}
+pub def main(): Void = {
+    let xs = ["x", "y"];
+    let ys = [bytesNew(), bytesNew()];
+    printLn(intToStr(zipHold(xs, xs, 2) + zipHold(ys, ys, 2)))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_var.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+def zipStep(xs: List a, ys: List a, n: Int): Int = match (xs, ys) {
+    (Cons(_, t), Cons(_, u)) -> zipStep(t, u, n + 1),
+    _ -> n,
+}
+pub def main(): Void = {
+    let xs = ["x", "y"];
+    let ys = [bytesNew(), bytesNew()];
+    printLn(intToStr(zipStep(xs, xs, 0) + zipStep(ys, ys, 0)))
+}
+EOF
+cat > "$T100_DIR/dedup_unboxed_opt.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.option.{Option, Some, None}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def findAt(xs: List a, n: Int): Option Int = match xs {
+    Nil -> None,
+    Cons(_, t) -> if (n <= 0) Some(42) else findAt(t, n - 1),
+}
+pub def main(): Void = {
+    let n = argCount();
+    let a = match findAt(["x"], n) { Some(v) -> v, None -> 0 };
+    let b = match findAt([bytesNew()], n) { Some(v) -> v, None -> 0 };
+    printLn(intToStr(a + b))
+}
+EOF
+cat > "$T100_DIR/dedup_drop_at.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def dropAt(xs: List a, n: Int): List a =
+    if (n <= 0) xs
+    else match xs { Nil -> Nil, Cons(_, t) -> dropAt(t, n - 1) }
+pub def main(): Void = {
+    let n = argCount();
+    let a = match dropAt(["x", "y"], n) { Nil -> 0, _ -> 1 };
+    let b = match dropAt([bytesNew(), bytesNew()], n) { Nil -> 0, _ -> 1 };
+    printLn(intToStr(a + b))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_return.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def pairReturn(xs: List a, n: Int): (Int, List a) =
+    if (n <= 0) (n, xs)
+    else match xs { Nil -> (0, Nil), Cons(_, t) -> pairReturn(t, n - 1) }
+pub def main(): Void = {
+    let n = argCount();
+    let a = match pairReturn(["x", "y"], n) { (j, _) -> j };
+    let b = match pairReturn([bytesNew(), bytesNew()], n) { (j, _) -> j };
+    printLn(intToStr(a + b))
+}
+EOF
+cat > "$T100_DIR/dedup_let_tuple.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def holdPair(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, ys);
+    match p {
+        (Cons(_, _), Cons(_, _)) -> if (n <= 0) 5 else holdPair(xs, ys, n - 1),
+        _ -> n,
+    }
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(holdPair(["x"], ["y"], n) + holdPair([bytesNew()], [bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_nested_tuple.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def shiftNested(xs: List a, ys: List a, n: Int): Int =
+    match ((xs, ys), n) {
+        ((Cons(_, _), Cons(_, _)), j) -> if (j <= 0) 5 else shiftNested(xs, ys, j - 1),
+        _ -> n,
+    }
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(shiftNested(["x"], ["y", "z"], n) + shiftNested([bytesNew()], [bytesNew(), bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_let_wrap.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.option.{Option, Some, None}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def holdWrap(xs: List a, ys: List a, n: Int): Int = {
+    let w = if (n > 10) Some(xs) else None;
+    match w {
+        Some(Cons(_, _)) -> if (n <= 0) 5 else holdWrap(xs, ys, n - 1),
+        _ -> n,
+    }
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(holdWrap(["x"], ["y", "z"], n) + holdWrap([bytesNew()], [bytesNew(), bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_width65.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def holdPair65(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, ys);
+    match p {
+        (Cons(_, _), _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, Cons(_, _)) -> if (n <= 0) 5 else holdPair65(xs, ys, n - 1),
+        _ -> n,
+    }
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(holdPair65(["x"], ["y"], n) + holdPair65([bytesNew()], [bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/seek_box_128k.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+use std.conc.{fiberSpawn, fiberAwait}
+data ResultList { Stop, Step(Int, ResultList) }
+pub def seekBox(xs: List ForeignPtr, n: Int): ResultList = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> if (n <= 0) Step(n, Stop) else seekBox(t, n - 1),
+}
+pub def main(): Void = {
+    let r = fiberAwait(fiberSpawn(() -> {
+        let xs = for (i = 15000, acc = Nil) {
+            if (i == 0) acc else continue(i - 1, Cons(foreignAlloc(1), acc))
+        };
+        match seekBox(xs, 14999) { Stop -> 1, Step(v, _) -> v }
+    }));
+    printLn(intToStr(r))
+}
+EOF
+cat > "$T100_DIR/nested_agg_let.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def walkNested(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, ys);
+    let q = (p, n);
+    match q {
+        ((Cons(_, _), Cons(_, _)), k) -> if (k <= 0) 5 else walkNested(xs, ys, k - 1),
+        _ -> n,
+    }
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(walkNested(["x", "y"], ["y"], n) + walkNested([bytesNew(), bytesNew()], [bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/dedup_borrowed_cursor.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def scanCursor(xs: List a, rounds: Int): Int =
+    for (cur = xs, count = 0) {
+        match cur {
+            Nil -> if (rounds <= 0) count else scanCursor(xs, rounds - 1),
+            Cons(_, t) -> continue(t, count + 1),
+        }
+    }
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(scanCursor(["a", "b"], n) + scanCursor([bytesNew()], n)))
+}
+EOF
+cat > "$T100_DIR/nested_exit_let.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def walkExit(xs: List a, ys: List a, n: Int): Int = {
+    let p = (xs, ys);
+    let q = (p, n);
+    if (n <= 0) match q {
+        ((Cons(_, _), Cons(_, _)), k) -> k + 5,
+        _ -> n,
+    } else walkExit(xs, ys, n - 1)
+}
+pub def main(): Void = {
+    let n = argCount();
+    printLn(intToStr(walkExit(["x", "y"], ["y"], n) + walkExit([bytesNew(), bytesNew()], [bytesNew()], n)))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_scalar_field_chk.ll" "$T100_DIR/dedup_scalar_field.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_tuple_scalar_chk.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_inv.ll" "$T100_DIR/dedup_pair_inv.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_inv_chk.ll" "$T100_DIR/dedup_pair_inv.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_var.ll" "$T100_DIR/dedup_pair_var.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_var_chk.ll" "$T100_DIR/dedup_pair_var.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_unboxed_opt_chk.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_drop_at.ll" "$T100_DIR/dedup_drop_at.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_drop_at_chk.ll" "$T100_DIR/dedup_drop_at.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_return.ll" "$T100_DIR/dedup_pair_return.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_return_chk.ll" "$T100_DIR/dedup_pair_return.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_let_tuple.ll" "$T100_DIR/dedup_let_tuple.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_let_tuple_chk.ll" "$T100_DIR/dedup_let_tuple.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_nested_tuple.ll" "$T100_DIR/dedup_nested_tuple.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_nested_tuple_chk.ll" "$T100_DIR/dedup_nested_tuple.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_let_wrap.ll" "$T100_DIR/dedup_let_wrap.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_let_wrap_chk.ll" "$T100_DIR/dedup_let_wrap.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_width65_chk.ll" "$T100_DIR/dedup_width65.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_borrowed_cursor.ll" "$T100_DIR/dedup_borrowed_cursor.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_borrowed_cursor_chk.ll" "$T100_DIR/dedup_borrowed_cursor.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/seek_box_128k.ll" "$T100_DIR/seek_box_128k.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/nested_agg_let.ll" "$T100_DIR/nested_agg_let.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/nested_exit_let.ll" "$T100_DIR/nested_exit_let.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 --contracts=check "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" --dev "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -g "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_dbg$EXE_EXT"
+assert_eq "p65_seek_box_128k_o2" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_o2$EXE_EXT")"
+assert_eq "p65_seek_box_128k_o2_chk" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT")"
+assert_eq "p65_seek_box_128k_dev" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_dev$EXE_EXT")"
+assert_eq "p65_seek_box_128k_dbg" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_dbg$EXE_EXT")"
+"$PYTHON" - \
+    "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch_chk.ll" \
+    "$T100_DIR/dedup_borrowed_len.ll" \
+    "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field_chk.ll" \
+    "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar_chk.ll" \
+    "$T100_DIR/dedup_pair_inv.ll" "$T100_DIR/dedup_pair_inv_chk.ll" \
+    "$T100_DIR/dedup_pair_var.ll" "$T100_DIR/dedup_pair_var_chk.ll" \
+    "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt_chk.ll" \
+    "$T100_DIR/dedup_drop_at.ll" "$T100_DIR/dedup_drop_at_chk.ll" \
+    "$T100_DIR/dedup_pair_return.ll" "$T100_DIR/dedup_pair_return_chk.ll" \
+    "$T100_DIR/dedup_let_tuple.ll" "$T100_DIR/dedup_let_tuple_chk.ll" \
+    "$T100_DIR/dedup_nested_tuple.ll" "$T100_DIR/dedup_nested_tuple_chk.ll" \
+    "$T100_DIR/dedup_let_wrap.ll" "$T100_DIR/dedup_let_wrap_chk.ll" \
+    "$T100_DIR/dedup_width65.ll" "$T100_DIR/dedup_width65_chk.ll" \
+    "$T100_DIR/dedup_borrowed_cursor.ll" "$T100_DIR/dedup_borrowed_cursor_chk.ll" \
+    "$T100_DIR/seek_box_128k.ll" "$T100_DIR/nested_agg_let.ll" "$T100_DIR/nested_exit_let.ll" << 'PYEOF'
+import re, sys
+for path, sym in [
+    (sys.argv[1], "inspectList"),
+    (sys.argv[2], "inspectList"),
+    (sys.argv[3], "std.list.lenLoop"),
+    (sys.argv[4], "seek"),
+    (sys.argv[5], "seek"),
+    (sys.argv[6], "seekPair"),
+    (sys.argv[7], "seekPair"),
+    (sys.argv[8], "zipHold"),
+    (sys.argv[9], "zipHold"),
+    (sys.argv[10], "zipStep"),
+    (sys.argv[11], "zipStep"),
+    (sys.argv[12], "findAt"),
+    (sys.argv[13], "findAt"),
+    (sys.argv[14], "dropAt"),
+    (sys.argv[15], "dropAt"),
+    (sys.argv[16], "pairReturn"),
+    (sys.argv[17], "pairReturn"),
+    (sys.argv[18], "holdPair"),
+    (sys.argv[19], "holdPair"),
+    (sys.argv[20], "shiftNested"),
+    (sys.argv[21], "shiftNested"),
+    (sys.argv[22], "holdWrap"),
+    (sys.argv[23], "holdWrap"),
+    (sys.argv[24], "holdPair65"),
+    (sys.argv[25], "holdPair65"),
+    (sys.argv[26], "scanCursor"),
+    (sys.argv[27], "scanCursor"),
+]:
+    ir = open(path, encoding="utf-8").read()
+    defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert len(defs) == 1, f"expected 1 deduplicated {sym} definition in {path}, found {len(defs)}"
+    if sym in ("dropAt", "pairReturn", "holdPair", "shiftNested", "holdWrap", "holdPair65"):
+        assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
+        assert "joinrec" not in defs[0], f"unexpected joinrec lowering in borrowed {sym} ({path})"
+    if sym == "scanCursor":
+        assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
+sb_ir = open(sys.argv[28], encoding="utf-8").read()
+sb_defs = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', sb_ir, re.M | re.S)
+assert len(sb_defs) >= 1, "expected seekBox definition"
+assert not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb_defs[0]), "seekBox must lower to loop with zero self-call"
+for path, sym in [(sys.argv[29], "walkNested"), (sys.argv[30], "walkExit")]:
+    na_ir = open(path, encoding="utf-8").read()
+    na_bytes_defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*7374642e62797465732e4279746573[^\n]*\n(.*?^\})', na_ir, re.M | re.S)
+    assert len(na_bytes_defs) == 1 and "joinrec" in na_bytes_defs[0], f"{sym}<Bytes> must lower to joinrec"
+    assert not re.search(r'\bcall\b[^\n]*@[^(\n]*' + re.escape(sym), na_bytes_defs[0]), f"{sym}<Bytes> must have zero self-call"
+print("OK: P6.5 post-Perceus dedup (incl. borrowed_cursor/width65/ephemeral-agg/dropAt) & deferred-drop lowering (seekBox/walkNested/walkExit) IR invariants verified")
+PYEOF
+# Deep nested-block regression: 1,024 nested `{ printLn("x"); if (i == j) 0 else <inner> }`
+# frames wrapping a direct self-tail-call must scan in strictly linear O(N) time without
+# re-classifying nested subtrees.
+"$PYTHON" - "$T100_DIR/nested_blocks_1024.sdr" << 'PYEOF'
+import sys
+n = 1024
+expr = "walk(i - 1)"
+for j in range(1, n + 1):
+    expr = '{ printLn("x"); if (i == ' + str(j) + ') 0 else ' + expr + ' }'
+src = "use std.str.{intToStr}\ndef walk(i: Int): Int =\n    if (i <= 0) 0\n    else " + expr + "\n\ndef main(): Void = printLn(intToStr(walk(0)))\n"
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/nested_blocks_1024.sdr" "$T100_DIR/nested_blocks_1024.ll" << 'PYEOF'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", sys.argv[2], "-o", sys.argv[3]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"nested_blocks_1024 compile failed: {r.stderr}"
+assert dt < 5.0, f"nested_blocks_1024 took {dt:.3f}s (expected linear O(N) scan)"
+print(f"OK: P6.5 nested_blocks_1024 compiled in {dt:.3f}s")
+PYEOF
+# Duplicate-name parameter normalization in `tryLowerTailRecFn` (`joinrec` lowering):
+# Both same-width `(x: Int, x: Int)` and mixed-width `(x: Int, x: Bool)` duplicate parameters
+# must preserve the first-visible binding (`8`) and per-slot entry types across `-O2`,
+# `-O2 --contracts=check`, `--dev`, and `-g`, while lowering to `joinrec` under `-O2`.
+cat > "$T100_DIR/dup_param_same_width.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Int): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> walk(t, x + 1, 99),
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, 20) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+cat > "$T100_DIR/dup_param_mixed_width.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Bool): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> walk(t, x + 1, true),
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, false) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+for dp_case in dup_param_same_width dup_param_mixed_width; do
+    "$SIDRA_BIN" -O2 -e "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2.ll"
+    "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2$EXE_EXT"
+    assert_eq "p65_${dp_case}_o2" "8" "$("$T100_DIR/${dp_case}_o2$EXE_EXT")"
+    "$SIDRA_BIN" -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_o2_chk$EXE_EXT"
+    assert_eq "p65_${dp_case}_o2_chk" "8" "$("$T100_DIR/${dp_case}_o2_chk$EXE_EXT")"
+    "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_dev$EXE_EXT"
+    assert_eq "p65_${dp_case}_dev" "8" "$("$T100_DIR/${dp_case}_dev$EXE_EXT")"
+    "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/$dp_case.sdr" -o "$T100_DIR/${dp_case}_dbg$EXE_EXT"
+    assert_eq "p65_${dp_case}_dbg" "8" "$("$T100_DIR/${dp_case}_dbg$EXE_EXT")"
+done
+"$PYTHON" - "$T100_DIR/dup_param_same_width_o2.ll" "$T100_DIR/dup_param_mixed_width_o2.ll" << 'PYEOF'
+import re, sys
+for path in sys.argv[1:]:
+    ir = open(path, encoding="utf-8").read()
+    defs = re.findall(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+    assert len(defs) == 1, f"expected 1 walk def in {path}, found {len(defs)}"
+    assert "joinrec" in defs[0], f"walk in {path} must lower to joinrec"
+    assert not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), f"walk in {path} must have zero self-call"
+print("OK: P6.5 duplicate-name parameter (same-width & mixed-width) joinrec lowering & 4-mode semantics verified")
+PYEOF
+# Wide duplicate-name parameter linearity regression: 2,048 duplicate `x: Int` slots must
+# normalize in strictly linear O(P) time and preserve first-visible binding (`8`) with joinrec.
+"$PYTHON" - "$T100_DIR/dup_param_wide_2048.sdr" << 'PYEOF'
+import sys
+n = 2048
+params = ", ".join(["xs: List ForeignPtr"] + ["x: Int"] * n)
+args = ", ".join(["t", "x + 1"] + ["99"] * (n - 1))
+call_args = ", ".join(["xs", "7"] + ["20"] * (n - 1))
+src = (
+    "use sys.ffi.{foreignAlloc}\n"
+    "use std.str.{intToStr}\n"
+    "data Steps { Stop, Step(Int, Steps) }\n"
+    f"pub def walk({params}): Steps = match xs {{\n"
+    "    Nil -> Stop,\n"
+    "    Cons(_, t) -> match t {\n"
+    "        Nil -> Step(x, Stop),\n"
+    f"        _ -> walk({args}),\n"
+    "    },\n"
+    "}\n"
+    "pub def main(): Void = {\n"
+    "    let xs = [foreignAlloc(1), foreignAlloc(1)];\n"
+    f"    match walk({call_args}) {{ Stop -> printLn(\"stop\"), Step(v, _) -> printLn(intToStr(v)) }}\n"
+    "}\n"
+)
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/dup_param_wide_2048.sdr" "$T100_DIR/dup_param_wide_2048.ll" << 'PYEOF'
+import re, subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", sys.argv[2], "-o", sys.argv[3]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"dup_param_wide_2048 compile failed: {r.stderr}"
+assert dt < 5.0, f"dup_param_wide_2048 took {dt:.3f}s (expected linear O(P) normalization)"
+ir = open(sys.argv[3], encoding="utf-8").read()
+defs = re.findall(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(defs) == 1 and "joinrec" in defs[0] and not re.search(r'\bcall\b[^\n]*@[^(\n]*walk', defs[0]), "wide walk must lower to joinrec"
+print(f"OK: P6.5 dup_param_wide_2048 compiled in {dt:.3f}s with joinrec")
+PYEOF
+# Grouped-pair duplicate-name parameter substitution regression: 1,024 distinct duplicate pairs
+# (2,048 Int slots) where every back-edge arg references the last group's first visible binding
+# must compile linearly via Map-backed `substFreeVarsMap`, lower to `joinrec`, and execute to `8`.
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/dup_param_paired_2048.sdr" "$T100_DIR/dup_param_paired_2048.ll" << 'PYEOF'
+import os, re, subprocess, sys, time
+sidra, src, out = sys.argv[1], sys.argv[2], sys.argv[3]
+pairs = 1024
+params = ", ".join(["xs: List ForeignPtr"] + [f"g{i}: Int, g{i}: Int" for i in range(pairs)])
+last = f"g{pairs - 1}"
+rec_args = ", ".join(["t"] + [last] * (2 * pairs))
+call_args = ", ".join(["xs"] + ["99"] * (2 * pairs - 2) + ["8", "77"])
+code = f"""use sys.ffi.{{foreignAlloc}}
+use std.str.{{intToStr}}
+data Steps {{ Stop, Step(Int, Steps) }}
+pub def walk({params}): Steps = match xs {{
+    Nil -> Stop,
+    Cons(_, t) -> match t {{
+        Nil -> Step({last}, Stop),
+        _ -> walk({rec_args}),
+    }},
+}}
+pub def main(): Void = {{
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk({call_args}) {{ Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }}
+}}
+"""
+open(src, "w", encoding="utf-8").write(code)
+t0 = time.perf_counter()
+r = subprocess.run(
+    [sidra, "--no-project", "--no-cache", "-O2", "-e", src, "-o", out],
+    env={**os.environ, "SIDRA_JOBS": "1"},
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+dt = time.perf_counter() - t0
+assert r.returncode == 0, f"dup_param_paired_2048 compile failed:\n{r.stderr}"
+ir = open(out, encoding="utf-8").read()
+m = re.search(r'^define [^\n]*@[^(\n]*walk[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert m and "joinrec" in m.group(1), "dup_param_paired_2048 walk must lower to joinrec"
+assert dt < 5.0, f"dup_param_paired_2048 took too long: {dt:.3f}s"
+print(f"OK: P6.5 dup_param_paired_2048 compiled in {dt:.3f}s with joinrec")
+PYEOF
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/dup_param_paired_2048.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/dup_param_paired_2048$EXE_EXT"
+assert_eq "p65_dup_param_paired_2048_o2" "8" "$("$T100_DIR/dup_param_paired_2048$EXE_EXT")"
+# Local-shadowing duplicate-parameter regression across all four modes (-O2, -O2 --contracts=check, --dev, -g):
+# both mixed-width (`walk(xs, x: Int, x: Bool)` -> `8`) and paired wide (`2,048` Int slots with
+# inner `let g1023 = g1023 + 1` -> `9`) must read the loop param on the RHS and the local binder on the back-edge.
+cat > "$T100_DIR/dup_param_shadow_mixed.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+data Steps { Stop, Step(Int, Steps) }
+pub def walk(xs: List ForeignPtr, x: Int, x: Bool): Steps = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> match t {
+        Nil -> Step(x, Stop),
+        _ -> { let x = x + 1; walk(t, x, true) },
+    },
+}
+pub def main(): Void = {
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk(xs, 7, false) { Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }
+}
+EOF
+"$PYTHON" - "$T100_DIR/dup_param_shadow_paired.sdr" << 'PYEOF'
+import sys
+pairs = 1024
+params = ", ".join(["xs: List ForeignPtr"] + [f"g{i}: Int, g{i}: Int" for i in range(pairs)])
+last = f"g{pairs - 1}"
+rec_args = ", ".join(["t"] + [last] * (2 * pairs))
+call_args = ", ".join(["xs"] + ["99"] * (2 * pairs - 2) + ["8", "77"])
+code = f"""use sys.ffi.{{foreignAlloc}}
+use std.str.{{intToStr}}
+data Steps {{ Stop, Step(Int, Steps) }}
+pub def walk({params}): Steps = match xs {{
+    Nil -> Stop,
+    Cons(_, t) -> match t {{
+        Nil -> Step({last}, Stop),
+        _ -> {{ let {last} = {last} + 1; walk({rec_args}) }},
+    }},
+}}
+pub def main(): Void = {{
+    let xs = [foreignAlloc(1), foreignAlloc(1)];
+    match walk({call_args}) {{ Stop -> printLn("stop"), Step(v, _) -> printLn(intToStr(v)) }}
+}}
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(code)
+PYEOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_mixed.sdr" -o "$T100_DIR/dup_sh_mix_dbg$EXE_EXT"
+assert_eq "p65_dup_param_shadow_mixed_o2" "8" "$("$T100_DIR/dup_sh_mix_o2$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_o2_chk" "8" "$("$T100_DIR/dup_sh_mix_chk$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_dev" "8" "$("$T100_DIR/dup_sh_mix_dev$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_mixed_dbg" "8" "$("$T100_DIR/dup_sh_mix_dbg$EXE_EXT")"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/dup_param_shadow_paired.sdr" -o "$T100_DIR/dup_sh_pair_dbg$EXE_EXT"
+assert_eq "p65_dup_param_shadow_paired_o2" "9" "$("$T100_DIR/dup_sh_pair_o2$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_o2_chk" "9" "$("$T100_DIR/dup_sh_pair_chk$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_dev" "9" "$("$T100_DIR/dup_sh_pair_dev$EXE_EXT")"
+assert_eq "p65_dup_param_shadow_paired_dbg" "9" "$("$T100_DIR/dup_sh_pair_dbg$EXE_EXT")"
+# Mixed-program selective precomputed Perceus reuse regression:
+# 1 `listRev<ImmBytes>` triggering deferred-drop `joinrec` lowering alongside 256 independent
+# self-tail-recursive functions must compile deterministically across `JOBS=1/4` with
+# `revLoop<ImmBytes>` lowered and intact sibling functions reused without redundant passes.
+"$PYTHON" - "$T100_DIR/mixed_precomputed_reuse.sdr" << 'PYEOF'
+import sys
+lines = [
+    "use std.bytes.{ImmBytes, bytesNew, bytesFreeze}",
+    "use std.list.{listRev}",
+    "use std.str.{intToStr}",
+    "pub def revEntry(xs: List ImmBytes): List ImmBytes = listRev(xs)",
+]
+for i in range(256):
+    lines.append(f"pub def f{i}(n: Int, acc: Int): Int = if (n <= 0) acc else f{i}(n - 1, acc + {i + 1})")
+lines.append("pub def main(): Void = { let _ = revEntry([bytesFreeze(bytesNew())]); printLn(intToStr(f0(3, 0) + f255(1, 0))) }")
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PYEOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/mixed_precomputed_reuse.sdr" -o "$T100_DIR/mixed_reuse_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/mixed_precomputed_reuse.sdr" -o "$T100_DIR/mixed_reuse_j4.ll"
+cmp -s "$T100_DIR/mixed_reuse_j1.ll" "$T100_DIR/mixed_reuse_j4.ll"
+"$PYTHON" - "$T100_DIR/mixed_reuse_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+rev_defs = re.findall(r'^define [^\n]*@[^(\n]*revLoop[^\n]*7374642e62797465732e496d6d4279746573[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(rev_defs) == 1 and "joinrec" in rev_defs[0], "revLoop<ImmBytes> must lower to joinrec in mixed program"
+assert not re.search(r'\bcall\b[^\n]*@[^(\n]*revLoop', rev_defs[0]), "revLoop<ImmBytes> must have zero self-call"
+print("OK: P6.5 mixed-program selective precomputed Perceus reuse (JOBS=1/4 parity + revLoop joinrec) verified")
+PYEOF
+# Owned-param metadata preservation (`collectOwnedParamFns` over final `newFns`) across
+# `--dev`, `-g`, and `-O2`: dynamic string `hash(intToStr(i))` must retain 0 leaked bytes
+# across consecutive 10,000-iteration batches.
+cat > "$T100_DIR/hash_owned_param_balance.sdr" << 'EOF'
+use std.str.{intToStr}
+use std.hash.{hash}
+use sys.gc.{trim}
+extern "rc_live_bytes" def liveBytes(): Int
+def sample(n: Int): Int = for (i = 0, total = 0) {
+    if (i < n) continue(i + 1, total ^ hash(intToStr(i)))
+    else total
+}
+pub def main(): Void = {
+    let start = sample(100);
+    trim();
+    let a = liveBytes();
+    let x = sample(10000);
+    trim();
+    let b = liveBytes();
+    let y = sample(10000);
+    trim();
+    let c = liveBytes();
+    printLn(intToStr(b - a) + "/" + intToStr(c - b) + "/" + intToStr(start ^ x ^ y))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_dev$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_dev" "0/0/701966203" "$("$T100_DIR/hash_bal_dev$EXE_EXT")"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_dbg$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_dbg" "0/0/701966203" "$("$T100_DIR/hash_bal_dbg$EXE_EXT")"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/hash_owned_param_balance.sdr" -o "$T100_DIR/hash_bal_o2$EXE_EXT"
+assert_eq "p65_hash_owned_param_balance_o2" "0/0/701966203" "$("$T100_DIR/hash_bal_o2$EXE_EXT")"
+# Direct-caller cyclic-summary invalidation regression: `take1` borrows `immArrayGet(arr, 1)`
+# into lowered `seekBox` (`rbtCyclicFns` transition) and must be invalidated & refreshed
+# identically across `JOBS=1/4` (preserving non-cyclic borrow extension in `take1`).
+cat > "$T100_DIR/callee_dep_invalidation.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+use std.conc.{fiberSpawn, fiberAwait}
+data ResultList { Stop, Step(Int, ResultList) }
+pub def seekBox(xs: List ForeignPtr, n: Int): ResultList = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> if (n <= 0) Step(n, Stop) else seekBox(t, n - 1),
+}
+pub def take1(xs: List ForeignPtr, n: Int): ResultList = {
+    let arr = arrayFreeze(arrayNew(2, xs));
+    let y = immArrayGet(arr, 1);
+    seekBox(y, n)
+}
+pub def recTake1(xs: List ForeignPtr, n: Int, k: Int): ResultList =
+    if (k > 0) recTake1(xs, n, k - 1)
+    else {
+        let arr = arrayFreeze(arrayNew(2, xs));
+        let y = immArrayGet(arr, 1);
+        seekBox(y, n)
+    }
+pub def main(): Void = {
+    let r = fiberAwait(fiberSpawn(() -> {
+        let xs = for (i = 15000, acc = Nil) {
+            if (i == 0) acc else continue(i - 1, Cons(foreignAlloc(1), acc))
+        };
+        let a = match take1(xs, 14999) { Stop -> 1, Step(v, _) -> v };
+        let b = match recTake1(xs, 14999, 2) { Stop -> 1, Step(v, _) -> v };
+        a + b
+    }));
+    printLn(intToStr(r))
+}
+EOF
+SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_j1.ll"
+SIDRA_JOBS=4 "$SIDRA_BIN" --no-project --no-cache -O2 -e "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_j4.ll"
+cmp -s "$T100_DIR/callee_dep_j1.ll" "$T100_DIR/callee_dep_j4.ll"
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$T100_DIR/callee_dep_invalidation.sdr" -o "$T100_DIR/callee_dep_o2$EXE_EXT"
+assert_eq "p65_callee_dep_invalidation_128k" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/callee_dep_o2$EXE_EXT")"
+"$PYTHON" - "$T100_DIR/callee_dep_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+sb = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', ir, re.M | re.S)
+tk = re.findall(r'^define [^\n]*@[^(\n]*take1[^\n]*\n(.*?^\})', ir, re.M | re.S)
+rtk = re.findall(r'^define [^\n]*@[^(\n]*recTake1[^\n]*\n(.*?^\})', ir, re.M | re.S)
+assert len(sb) == 1 and "joinrec" in sb[0] and not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb[0]), "seekBox must lower to joinrec"
+assert len(tk) == 1 and re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox[^\n]*\bnoinline\b', tk[0]), f"take1 must observe seekBox leaving rbtCyclicFns (noinline):\n{tk[0]}"
+assert len(rtk) == 1 and re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox[^\n]*\bnoinline\b', rtk[0]), f"Wave-1 self-tail-rec caller recTake1 must be invalidated after seekBox leaves rbtCyclicFns (noinline):\n{rtk[0]}"
+print("OK: P6.5 ownedParamFns balance (dev/dbg/O2) & direct-caller cyclic-summary invalidation (take1 + Wave-1 recTake1) verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),

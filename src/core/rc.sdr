@@ -13,21 +13,29 @@ use std.vec.{vecToList}
 use par_pool.{computeChunkLayout, parMapChunksWithInit, immortalizeParReadOnly}
 use host_ffi.resolveWorkerMaxJobs
 use builtins.{isFreestandingMode}
-use ast.{sortUniqueStrings}
+use ast.{sortUniqueStrings, anyChild}
 use infer.{AdtInfo}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopedAllocPlan,
-    ContainerPlan, ContainerGroup, ScopeRegion
+    ContainerPlan, ContainerGroup, ScopeRegion, TaggedTerm, TmApplyDir, TmMakeCls
 }
 use core.layout.{newLayoutEnv}
 use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan}
-use core.rc.kernel.{rcIncGlobalFlagsSound, rcIncDirtyWriteSummarySound, rcIncPinnedParamSound}
+use core.rc.kernel.{
+    rcIncGlobalFlagsSound, rcIncDirtyWriteSummarySound, rcIncPinnedParamSound,
+    rcDeferredTailRecReusePrecomputed, DeferredDepEdgeKind, DdeDirectCall, DdeClosureEntry, DdeOtherTerm,
+    rcDeferredTailRecDepEdgeStep, rcDeferredCalleeSummaryChanged, rcOwnedParamSummaryStep
+}
 use core.rc.normalize.{normalizeDirectLocalArgsInProg}
 use core.rc.classify.{RcClassifyCtx, buildRcClassifyCtxWithMode, buildRcClassifyCtxWithOverrides}
 use core.rc.scope_demote.{demoteScopeEscapingStackClosuresInProg, demoteScopeEscapingStackClosuresForFns}
-use core.rc.borrow.{RcBorrowTable, inferRcBorrowsWithExports, inferRcBorrowsWithMode, inferRcBorrowsIncremental}
+use core.rc.borrow.{
+    RcBorrowTable, inferRcBorrowsWithExports, inferRcBorrowsWithMode, inferRcBorrowsIncremental,
+    tryLocalRefreshBorrowsForLoweredLeafFns
+}
 use core.rc.perceus.{perceusTransformFn, perceusTransformGlobal}
 use core.rc.reuse.{computeReuseMutatedParams, computeRcHeaderMutatedParams}
+use core.tailrec.{lowerDeferredDropTailRecInCoreRc, isDirectSelfTailRecFn}
 
 pub use core.rc.kernel.{RcMode, RcNone, RcStOnly, RcBiasedMt, BorrowMode, BmNone, BmBorrowed, BmOwned}
 pub use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKind, rcTypeMode}
@@ -341,49 +349,91 @@ def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTabl
     (wCls, wBorrows)
 }
 
-def collectOwnedParamFns(prog: CoreProgram, borrows: RcBorrowTable): Map String Bool = {
+def collectOwnedParamFns(fns: Map String FunDef, borrows: RcBorrowTable): Map String Bool = {
     let ownedFns: Map String Bool = mapWithCapacity(64);
-    mapForEach(prog.coreFns, (fnm, _) -> {
+    mapForEach(fns, (fnm, _) -> {
         let modes = mapGet(borrows.rbtFnParamModes, fnm) ?? Nil;
-        if (any(modes, m -> m == BmOwned)) {
-            mapInsert(ownedFns, fnm, true)
-        }
+        let hasOwned = cell false;
+        forEach(modes, (m: BorrowMode) ->
+            hasOwned <- rcOwnedParamSummaryStep(@hasOwned, m)
+        );
+        if (@hasOwned) mapInsert(ownedFns, fnm, true)
     });
     ownedFns
 }
 
-pub def runCoreRcPassWithExports(
-    prog0: CoreProgram, enableInlineCells: Bool, devAllOwned: Bool, isIncrementalDev: Bool, hasExternalExports: Bool, cliExportNames: List String
-): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
-    if (isFreestandingMode()) (prog0, emptyInlineCellPlan(), emptyRcCodegenMeta())
+def rcBorrowModesEq(a: List BorrowMode, b: List BorrowMode): Bool = match (a, b) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> x == y && rcBorrowModesEq(xr, yr),
+    _ -> false,
+}
+
+def rcBoolsEq(a: List Bool, b: List Bool): Bool = match (a, b) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> x == y && rcBoolsEq(xr, yr),
+    _ -> false,
+}
+
+def rcStrBoolMapEq(aOpt: Option (Map String Bool), bOpt: Option (Map String Bool)): Bool = match (aOpt, bOpt) {
+    (None, None) -> true,
+    (Some(a), None) -> mapLen(a) == 0,
+    (None, Some(b)) -> mapLen(b) == 0,
+    (Some(a), Some(b)) ->
+        if (mapLen(a) != mapLen(b)) false
+        else {
+            let eq = cell true;
+            mapForEach(a, (k, v) -> if (@eq && (mapGet(b, k) ?? !v) != v) eq <- false);
+            @eq
+        },
+}
+
+def rcStrMapKeysEq(a: Map String InlineCellAdtSpec, b: Map String InlineCellAdtSpec): Bool =
+    if (mapLen(a) != mapLen(b)) false
     else {
-        let prog1 = normalizeDirectLocalArgsInProg(prog0);
-        let clsCtx1 = buildRcClassifyCtxWithOverrides(prog1, enableInlineCells, false, false, false, isIncrementalDev, hasExternalExports);
-        let (prog, clsCtx) = demoteScopeEscapingStackClosuresInProg(clsCtx1, prog1);
-        let borrows = inferRcBorrowsWithExports(clsCtx, devAllOwned, cliExportNames);
-        let skipRcClsFvs: Map String Bool = mapNew();
-        let ownedParamFns = collectOwnedParamFns(prog, borrows);
-        let nFns = listLen(prog.coreFnNames);
-        let newFns: Map String FunDef = mapWithCapacity(nFns + 16);
+        let eq = cell true;
+        mapForEach(a, (k, _) -> if (@eq && !mapContains(b, k)) eq <- false);
+        @eq
+    }
+
+def rcOptStrBoolMapLen(mOpt: Option (Map String Bool)): Int = match mOpt {
+    Some(m) -> mapLen(m),
+    None -> 0,
+}
+
+def rcOptAllocMapLen(mOpt: Option (Map String ScopedAllocPlan)): Int = match mOpt {
+    Some(m) -> mapLen(m),
+    None -> 0,
+}
+
+def rcTermCallsAnyInSet(tm: TaggedTerm, targets: Map String Bool): Bool = match tm.tnode {
+    TmApplyDir(vd, args) -> {
+        let hit = rcDeferredTailRecDepEdgeStep(false, DdeDirectCall, mapContains(targets, vd.vname));
+        if (hit) true else any(args, a -> rcTermCallsAnyInSet(a, targets))
+    },
+    TmMakeCls(_, cls, cont) -> {
+        let hit = rcDeferredTailRecDepEdgeStep(false, DdeClosureEntry, mapContains(targets, cls.clsEntry));
+        if (hit) true else rcTermCallsAnyInSet(cont, targets)
+    },
+    _ -> {
+        let hit = rcDeferredTailRecDepEdgeStep(false, DdeOtherTerm, false);
+        if (hit) true else anyChild(tm, c -> rcTermCallsAnyInSet(c, targets))
+    },
+}
+
+def runPerceusOnFnTasks(
+    clsCtx: RcClassifyCtx,
+    borrows: RcBorrowTable,
+    tasks: List FunDef,
+    outFns: Map String FunDef,
+    outSkips: Map String (List String)
+): Void = {
+    let nTasks = listLen(tasks);
+    if (nTasks > 0) {
         let maxJobs = resolveWorkerMaxJobs();
-        let (effWorkers, chunkSz) = computeChunkLayout(nFns, maxJobs);
-        if (effWorkers > 1 && nFns >= 64) {
-            // Consume each old `FunDef` from `prog.coreFns` into task list and clear the map
-            // immediately so pre-Perceus ASTs are reclaimed as each chunk finishes.
+        let (effWorkers, chunkSz) = computeChunkLayout(nTasks, maxJobs);
+        if (effWorkers > 1 && nTasks >= 64) {
             let snap = buildParPerceusSnapshot(clsCtx, borrows);
             immortalizeParReadOnly(snap);
-            let tasksRev: Cell (List FunDef) = cell Nil;
-            forEach(prog.coreFnNames, fnm ->
-                match mapGet(prog.coreFns, fnm) {
-                    Some(fd) -> {
-                        let _ = mapRemove(prog.coreFns, fnm);
-                        tasksRev <- Cons(fd, @tasksRev)
-                    },
-                    None -> (),
-                }
-            );
-            mapClear(prog.coreFns);
-            let tasks = listRev(@tasksRev);
             parMapChunksWithInit(
                 tasks,
                 effWorkers,
@@ -398,25 +448,205 @@ pub def runCoreRcPassWithExports(
                 (_, _) -> (),
                 res -> {
                     let (fnm, fd2, skips) = res;
-                    mapInsert(newFns, fnm, fd2);
-                    forEach(skips, k -> mapInsert(skipRcClsFvs, k, true))
+                    mapInsert(outFns, fnm, fd2);
+                    mapInsert(outSkips, fnm, skips)
                 }
             )
         } else {
-            // Consume each old `FunDef` from `prog.coreFns` one-by-one so its pre-Perceus AST is
-            // reclaimed immediately (avoiding simultaneous old + new Core IR residency); `perceus.sdr`
-            // queries `clsCtx.rccFnNameSet` instead of `prog.coreFns`.
-            forEach(prog.coreFnNames, fnm ->
-                match mapGet(prog.coreFns, fnm) {
-                    Some(fd) -> {
-                        let _ = mapRemove(prog.coreFns, fnm);
-                        mapInsert(newFns, fnm, perceusTransformFn(clsCtx, borrows, fd, skipRcClsFvs))
-                    },
-                    None -> (),
+            forEach(tasks, (fd: FunDef) -> {
+                let fnSkip: Map String Bool = mapNew();
+                let fd2 = perceusTransformFn(clsCtx, borrows, fd, fnSkip);
+                mapInsert(outFns, fd.fnName, fd2);
+                mapInsert(outSkips, fd.fnName, if (mapLen(fnSkip) == 0) Nil else vecToList(mapKeys(fnSkip)))
+            })
+        }
+    }
+}
+
+def collectDirtyPerceusTasks(
+    prog: CoreProgram,
+    postRcFns: Map String FunDef,
+    loweredSet: Map String Bool,
+    oldCls: RcClassifyCtx,
+    oldBorrows: RcBorrowTable,
+    oldEscSnap: Map String (Int, Int, Bool),
+    newCls: RcClassifyCtx,
+    newBorrows: RcBorrowTable
+): List FunDef = {
+    let dirtyRev: Cell (List FunDef) = cell Nil;
+    if (mapLen(loweredSet) == 0) {
+        forEach(prog.coreFnNames, fnm -> {
+            let hasPre = mapContains(postRcFns, fnm);
+            if (!rcDeferredTailRecReusePrecomputed(hasPre, false, false, false)) {
+                forEach(mapGet(prog.coreFns, fnm), fd -> dirtyRev <- Cons(fd, @dirtyRev))
+            }
+        });
+        listRev(@dirtyRev)
+    } else {
+        let globalChanged =
+            oldCls.rccProgramHasConc != newCls.rccProgramHasConc
+            || oldCls.rccProgramHasGcPin != newCls.rccProgramHasGcPin
+            || oldCls.rccProgramHasMtGlobal != newCls.rccProgramHasMtGlobal
+            || oldCls.rccProgramHasL3Eff != newCls.rccProgramHasL3Eff
+            || oldCls.rccTrustedSendFieldBailout != newCls.rccTrustedSendFieldBailout
+            || !rcStrBoolMapEq(Some(oldCls.rccGlobalDeepImm), Some(newCls.rccGlobalDeepImm))
+            || !rcStrBoolMapEq(Some(oldCls.rccGlobalNonSend), Some(newCls.rccGlobalNonSend))
+            || !rcStrBoolMapEq(Some(oldCls.rccTrustedSendFieldKeys), Some(newCls.rccTrustedSendFieldKeys))
+            || !rcStrMapKeysEq(oldCls.rccInlinePlan.icpSpecs, newCls.rccInlinePlan.icpSpecs)
+            || ((match oldCls.rccMtReachable { Some(_) -> true, None -> false })
+                != (match newCls.rccMtReachable { Some(_) -> true, None -> false }));
+        let changedCallees: Map String Bool = mapNew();
+        if (!globalChanged) {
+            forEach(prog.coreFnNames, c -> {
+                let pmChanged = !rcBorrowModesEq(
+                    mapGet(oldBorrows.rbtFnParamModes, c) ?? Nil,
+                    mapGet(newBorrows.rbtFnParamModes, c) ?? Nil
+                );
+                let wrChanged = mapContains(oldBorrows.rbtFnWritesRcCell, c) != mapContains(newBorrows.rbtFnWritesRcCell, c);
+                let cycChanged = mapContains(oldBorrows.rbtCyclicFns, c) != mapContains(newBorrows.rbtCyclicFns, c);
+                let clsChanged = mapContains(oldBorrows.rbtClosureEntries, c) != mapContains(newBorrows.rbtClosureEntries, c);
+                let regChanged = mapContains(oldCls.rccRegionFns, c) != mapContains(newCls.rccRegionFns, c);
+                if (rcDeferredCalleeSummaryChanged(pmChanged, wrChanged, cycChanged, clsChanged, regChanged)) {
+                    mapInsert(changedCallees, c, true)
                 }
-            );
-            mapClear(prog.coreFns)
+            })
         };
+        let hasChangedCallees = mapLen(changedCallees) > 0;
+        let newEsc = prog.coreEscape;
+        forEach(prog.coreFnNames, fnm -> {
+            let hasPre = mapContains(postRcFns, fnm);
+            let fnLowered = mapContains(loweredSet, fnm);
+            let ownChanged =
+                if (!hasPre || fnLowered) false
+                else if (globalChanged) true
+                else {
+                    let (oldStkN, oldScpN, oldHasStk) = mapGet(oldEscSnap, fnm) ?? (0, 0, false);
+                    let newStkN = rcOptStrBoolMapLen(mapGet(newEsc.escFnStackVars, fnm));
+                    let newScpN = rcOptAllocMapLen(mapGet(newEsc.escFnScopedAllocs, fnm));
+                    let newHasStk = mapContains(newEsc.escFnHasStack, fnm);
+                    let oldMt = match oldCls.rccMtReachable { Some(m) -> mapContains(m, fnm), None -> false };
+                    let newMt = match newCls.rccMtReachable { Some(m) -> mapContains(m, fnm), None -> false };
+                    oldStkN != newStkN
+                    || oldScpN != newScpN
+                    || oldHasStk != newHasStk
+                    || oldMt != newMt
+                    || !rcBorrowModesEq(
+                        mapGet(oldBorrows.rbtFnParamModes, fnm) ?? Nil,
+                        mapGet(newBorrows.rbtFnParamModes, fnm) ?? Nil
+                    )
+                    || !rcBoolsEq(
+                        mapGet(oldBorrows.rbtFnPinnedBorrowed, fnm) ?? Nil,
+                        mapGet(newBorrows.rbtFnPinnedBorrowed, fnm) ?? Nil
+                    )
+                    || (mapContains(oldBorrows.rbtClosureEntries, fnm) != mapContains(newBorrows.rbtClosureEntries, fnm))
+                    || (mapContains(oldBorrows.rbtFnWritesRcCell, fnm) != mapContains(newBorrows.rbtFnWritesRcCell, fnm))
+                    || (mapContains(oldBorrows.rbtCyclicFns, fnm) != mapContains(newBorrows.rbtCyclicFns, fnm))
+                    || !rcStrBoolMapEq(
+                        mapGet(oldBorrows.rbtFnDirectLocalCells, fnm),
+                        mapGet(newBorrows.rbtFnDirectLocalCells, fnm)
+                    )
+                    || !rcStrBoolMapEq(
+                        mapGet(oldCls.rccInlinePlan.icpDeferredCells, fnm),
+                        mapGet(newCls.rccInlinePlan.icpDeferredCells, fnm)
+                    )
+                    || (mapContains(oldCls.rccRegionFns, fnm) != mapContains(newCls.rccRegionFns, fnm))
+                };
+            let calleeChanged =
+                if (!hasPre || fnLowered || ownChanged || !hasChangedCallees) false
+                else match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> rcTermCallsAnyInSet(fd.fnBody, changedCallees),
+                    None -> true,
+                };
+            if (!rcDeferredTailRecReusePrecomputed(hasPre, fnLowered, ownChanged, calleeChanged)) {
+                forEach(mapGet(prog.coreFns, fnm), fd -> dirtyRev <- Cons(fd, @dirtyRev))
+            }
+        });
+        listRev(@dirtyRev)
+    }
+}
+
+pub def runCoreRcPassWithExports(
+    prog0: CoreProgram, enableInlineCells: Bool, devAllOwned: Bool, isIncrementalDev: Bool, hasExternalExports: Bool, cliExportNames: List String
+): (CoreProgram, InlineCellPlan, RcCodegenMeta) =
+    if (isFreestandingMode()) (prog0, emptyInlineCellPlan(), emptyRcCodegenMeta())
+    else {
+        let prog1 = normalizeDirectLocalArgsInProg(prog0);
+        let clsCtx1 = buildRcClassifyCtxWithOverrides(prog1, enableInlineCells, false, false, false, isIncrementalDev, hasExternalExports);
+        let (prog2, clsCtx2) = demoteScopeEscapingStackClosuresInProg(clsCtx1, prog1);
+        let borrows0 = inferRcBorrowsWithExports(clsCtx2, devAllOwned, cliExportNames);
+        let nFns = listLen(prog2.coreFnNames);
+        let newFns: Map String FunDef = mapWithCapacity(nFns + 16);
+        let fnSkipLists: Map String (List String) = mapWithCapacity(nFns + 16);
+
+        // Wave 1: Under `-O2` (`!devAllOwned`), run Perceus ONLY on direct self-tail-recursive
+        // functions first (parallel when `>= 64`), so non-self-tail-recursive callers (such as
+        // large `main` closures) never run twice when a leaf self-tail-recursive function lowers.
+        // Under `devAllOwned`, transform all functions in a single pass.
+        let wave1TasksRev: Cell (List FunDef) = cell Nil;
+        forEach(prog2.coreFnNames, fnm ->
+            forEach(mapGet(prog2.coreFns, fnm), (fd: FunDef) ->
+                if (devAllOwned) {
+                    let _ = mapRemove(prog2.coreFns, fnm);
+                    wave1TasksRev <- Cons(fd, @wave1TasksRev)
+                } else if (isDirectSelfTailRecFn(fd)) {
+                    wave1TasksRev <- Cons(fd, @wave1TasksRev)
+                }
+            )
+        );
+        if (devAllOwned) mapClear(prog2.coreFns);
+        runPerceusOnFnTasks(clsCtx2, borrows0, listRev(@wave1TasksRev), newFns, fnSkipLists);
+
+        // Post-Perceus `-O2` deferred-drop `joinrec` lowering + Wave 2 (all remaining functions
+        // plus any Wave 1 function invalidated by `rcDeferredTailRecReusePrecomputed`).
+        let (prog, clsCtx, borrows) =
+            if (devAllOwned) (prog2, clsCtx2, borrows0)
+            else {
+                let (progTr, loweredSet) = lowerDeferredDropTailRecInCoreRc(prog2, newFns, clsCtx2, borrows0);
+                if (mapLen(loweredSet) == 0) {
+                    let wave2 = collectDirtyPerceusTasks(
+                        prog2, newFns, loweredSet, clsCtx2, borrows0, mapNew(), clsCtx2, borrows0
+                    );
+                    runPerceusOnFnTasks(clsCtx2, borrows0, wave2, newFns, fnSkipLists);
+                    mapClear(prog2.coreFns);
+                    (prog2, clsCtx2, borrows0)
+                } else {
+                    let oldEsc = prog2.coreEscape;
+                    let oldEscSnap: Map String (Int, Int, Bool) = mapWithCapacity(mapLen(newFns) + 8);
+                    mapForEach(newFns, (fnm, _) ->
+                        mapInsert(oldEscSnap, fnm, (
+                            rcOptStrBoolMapLen(mapGet(oldEsc.escFnStackVars, fnm)),
+                            rcOptAllocMapLen(mapGet(oldEsc.escFnScopedAllocs, fnm)),
+                            mapContains(oldEsc.escFnHasStack, fnm)
+                        ))
+                    );
+                    // Lowered functions satisfy `trForeignPtrBackedgeSafe` (zero non-self
+                    // calls and zero closures), so program-wide concurrency/layout/global
+                    // classification in `clsCtx2` is invariant; refresh closure demotion on
+                    // lowered functions and try O(|lowered|) local leaf borrow refresh first,
+                    // falling back to full `inferRcBorrowsWithExports` only if any lowered
+                    // function's parameter borrow modes changed or self-recursion remained.
+                    let loweredNames = vecToList(mapKeys(loweredSet));
+                    let (progTr2, clsCtxTr2) = demoteScopeEscapingStackClosuresForFns(clsCtx2, progTr, loweredNames, false);
+                    let borrowsTr = match tryLocalRefreshBorrowsForLoweredLeafFns(clsCtxTr2, borrows0, loweredNames, cliExportNames) {
+                        Some(bLocal) -> bLocal,
+                        None -> inferRcBorrowsWithExports(clsCtxTr2, false, cliExportNames),
+                    };
+                    let wave2 = collectDirtyPerceusTasks(
+                        progTr2, newFns, loweredSet, clsCtx2, borrows0, oldEscSnap, clsCtxTr2, borrowsTr
+                    );
+                    runPerceusOnFnTasks(clsCtxTr2, borrowsTr, wave2, newFns, fnSkipLists);
+                    mapClear(progTr2.coreFns);
+                    (progTr2, clsCtxTr2, borrowsTr)
+                }
+            };
+
+        let skipRcClsFvs: Map String Bool = mapNew();
+        forEach(prog.coreFnNames, fnm ->
+            forEach(mapGet(fnSkipLists, fnm), skips ->
+                forEach(skips, k -> mapInsert(skipRcClsFvs, k, true))
+            )
+        );
+        let ownedParamFns = collectOwnedParamFns(newFns, borrows);
         let newGlobals = listMap(prog.coreGlobals, (g: GlobalValDef) ->
             perceusTransformGlobal(clsCtx, borrows, g, skipRcClsFvs)
         );
@@ -620,7 +850,6 @@ pub def runCoreRcPassOnDirtyFnsWithExports(
             if (!writeSummaryOk || !clsEntryOk || !pinnedParamsOk) None
             else {
                 let skipRcClsFvs: Map String Bool = mapNew();
-                let ownedParamFns = collectOwnedParamFns(prog, borrows);
                 let newFns: Map String FunDef = mapWithCapacity(256);
                 // Preserve ALL entries in `prog.coreFns` (including clean cross-bucket stubs not in `coreFnNames`),
                 // transforming ONLY `dirtySet` functions under `devAllOwned = true`.
@@ -631,6 +860,7 @@ pub def runCoreRcPassOnDirtyFnsWithExports(
                         mapInsert(newFns, fnm, fd)
                     }
                 );
+                let ownedParamFns = collectOwnedParamFns(newFns, borrows);
                 let outProg = CoreProgram {
                     coreFns: newFns,
                     coreFnNames: prog.coreFnNames,

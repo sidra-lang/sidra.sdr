@@ -404,6 +404,41 @@ pub verified def rcBorrowedCellGetAllowed(
         && ((wantOwned || !hasRcElem || !cellAliveAcrossScope || !noRcCellWriteInScope) ==> !r)
 = !wantOwned && hasRcElem && cellAliveAcrossScope && noRcCellWriteInScope
 
+// Guard against borrowed `TmLet` projections (`cellGet`, `immArrayGet`, field aliases)
+// keeping an otherwise-dead owned local alive across a recursive tail/TRMC call in the
+// let continuation. Extending a dead owned local's lifetime across recursion retains O(N)
+// dead shells on the stack and emits a post-call `TmRcDrop` that blocks TRMC lowering.
+pub verified def rcLetBorrowSafeAcrossRec(
+    ownerIsOwnedLocal: Bool,
+    ownerDeadAfterLet: Bool,
+    bodyHasRecTail: Bool
+): Bool
+    ensures r ->
+        ((ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail) ==> !r)
+        && ((!ownerIsOwnedLocal || !ownerDeadAfterLet || !bodyHasRecTail) ==> r)
+= !(ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail)
+
+// Single-source-of-truth suffix transition for propagating recursive-tail / cyclic-call
+// facts backward across a `TmLet` binding (`let x = v; suffix`). Shared by both
+// `termHasRecursiveTailCall` (single-let recursion) and `perceusLetChain` (reverse chain
+// scan):
+// - Monotonicity: once the suffix has a recursive tail/cyclic call, prepending a binding
+//   never clears it.
+// - Propagation: in a cyclic function, a cyclic call in the RHS propagates the fact to
+//   earlier bindings.
+// - Precision: when the suffix has no recursive tail/cyclic call and either the function
+//   is non-cyclic or the RHS contains no cyclic call, the fact stays false.
+pub verified def rcLetSuffixHasRecTailStep(
+    suffixHasRecTail: Bool,
+    fnIsCyclic: Bool,
+    rhsHasCyclicCall: Bool
+): Bool
+    ensures r ->
+        (suffixHasRecTail ==> r)
+        && ((fnIsCyclic && rhsHasCyclicCall) ==> r)
+        && ((!suffixHasRecTail && (!fnIsCyclic || !rhsHasCyclicCall)) ==> !r)
+= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)
+
 // Single-source-of-truth unboxed-wrapper confinement propagation rule:
 // An unboxed wrapper (`UaTransparent`, `UaNullNiche`, `UaStruct`, `UaTaggedFlat`,
 // `UaTaggedOverlap`, or `TyTuple`) allocates no heap `RcHeader` of its own. Whenever
@@ -535,6 +570,58 @@ pub verified def rcTailRecParamNeedsLoopPhi(
         && (r <==> (isVarying || !uniqueParamName))
 = isVarying || !uniqueParamName
 
+// Positional parameter-slot normalization and body-substitution plan for `tryLowerTailRecFn`
+// (`src/core/tailrec.sdr` SSOT):
+// Given parameter slot `slotIdx`, whether its binder is `_` (`isWildcard`), whether an
+// earlier slot already bound the same name (`seenBefore`), and whether this slot carries a
+// `joinrec` phi (`needsPhi`), returns `(renameOuterParam, entrySourceSlot, bindBodySubst)`:
+//   1. `renameOuterParam`: the first visible non-wildcard slot keeps its source binder name
+//      (preserving outer/contract visibility), while wildcards and shadowed duplicate slots
+//      receive fresh unique outer parameter names.
+//   2. `entrySourceSlot`: ALWAYS equals `slotIdx` (strictly positional entry-to-phi mapping,
+//      preserving per-slot type identity even for mixed-width duplicate parameter names).
+//   3. `bindBodySubst`: true iff `needsPhi && !isWildcard && !seenBefore`, ensuring free
+//      references to a duplicated name inside the loop body resolve to the first visible
+//      slot's phi and are never overwritten by shadowed duplicate slots.
+pub verified def rcTailRecParamSlotPlan(
+    slotIdx: Int,
+    isWildcard: Bool,
+    seenBefore: Bool,
+    needsPhi: Bool
+): (Bool, Int, Bool)
+    requires slotIdx >= 0
+    ensures res -> match res {
+        (renameOuter, entrySlot, bindSubst) ->
+            (renameOuter <==> (isWildcard || seenBefore))
+            && (entrySlot == slotIdx)
+            && (bindSubst <==> (needsPhi && !isWildcard && !seenBefore))
+            && (seenBefore ==> (renameOuter && !bindSubst))
+            && (isWildcard ==> (renameOuter && !bindSubst))
+            && ((!isWildcard && !seenBefore) ==> !renameOuter)
+    }
+= (isWildcard || seenBefore, slotIdx, needsPhi && !isWildcard && !seenBefore)
+
+/// Free-variable substitution name selection (`src/core/walk.sdr` SSOT):
+/// Preserves `origName` whenever shadowed by an inner binding (`isShadowed == true`)
+/// or absent from the substitution table (`mapped == None`); replaces with `newName`
+/// iff unshadowed and `mapped == Some(newName)`.
+pub verified def rcSubstFreeVarName(
+    isShadowed: Bool,
+    origName: String,
+    mapped: Option String
+): String
+    ensures r ->
+        (isShadowed ==> r == origName)
+        && (!isShadowed ==> match mapped {
+            Some(newName) -> r == newName,
+            None -> r == origName,
+        })
+= if (isShadowed) origName
+  else match mapped {
+      Some(newName) -> newName,
+      None -> origName,
+  }
+
 // Tail-recursion loop parameter fresh-name avoidance step (`src/core/tailrec.sdr` SSOT):
 // A candidate loop-parameter name is accepted iff it collides with no identifier
 // occurring anywhere in the function (parameters, local binders, or free variables);
@@ -552,22 +639,482 @@ pub verified def rcTailRecFreshNameStep(
     }
 = if (!collides) (true, attempt) else (false, attempt + 1)
 
-// Early `-O2` tail-recursion-to-`joinrec` lowering admission (`src/core/tailrec.sdr` SSOT):
-// Pure `-O2` functions without stack locals lower early when carrying a container
-// parameter AND performing indexed access (unlocking `joinrec` BCE and invariant
-// borrowing), while preserving LLVM sibling tail calls for short-circuit boolean
-// self-recursion and local array allocations. (Functions with stack-allocated locals
-// are lowered unconditionally post-escape in `core.pipeline`.)
+// Cacheability decision for DFS reachability on a possibly-cyclic ADT type graph
+// (`src/core/rc/classify.sdr` SSOT):
+// - Positive reachability (`found == true`) is monotone and always safe to memoize.
+// - Negative reachability (`found == false`) is safe to memoize across runs iff the
+//   explored subgraph did not depend on any strict ancestor still open on the DFS stack
+//   (`lowDepth >= myDepth`).
+pub verified def rcTypeGraphCanCache(
+    found: Bool,
+    lowDepth: Int,
+    myDepth: Int
+): Bool
+    requires myDepth >= 0 && lowDepth >= 0
+    ensures r ->
+        (found ==> r)
+        && ((!found && lowDepth < myDepth) ==> !r)
+        && ((!found && lowDepth >= myDepth) ==> r)
+= found || lowDepth >= myDepth
+
+pub data TypeGraphNodeAction {
+    TgReturn(Bool, Int),
+    TgExpand,
+} : Eq
+
+// Single-source-of-truth node-visit classification for DFS reachability on a possibly-cyclic
+// ADT type graph (`src/core/rc/classify.sdr` SSOT):
+//   1. `isCached`: return cached `(cachedVal, 9223372036854775807)` (final, cacheable).
+//   2. `isActive`: strict ancestor on DFS stack (`0 <= ancDepth < myDepth`) — return
+//      `(false, ancDepth)` so the child CANNOT commit a premature negative cache entry.
+//   3. `isProv`: previously explored with provisional `false` in this DFS run — return
+//      `(false, 0)` so no interior node (`myDepth > 0`) can commit a negative cache entry.
+//   4. Otherwise: `TgExpand` (explore ADT variants and fields).
+pub verified def rcTypeGraphClassifyNode(
+    isCached: Bool,
+    cachedVal: Bool,
+    isActive: Bool,
+    ancDepth: Int,
+    isProv: Bool,
+    myDepth: Int
+): TypeGraphNodeAction
+    requires myDepth >= 0 && (!isActive || (ancDepth >= 0 && ancDepth < myDepth))
+    ensures act -> match act {
+        TgReturn(found, low) ->
+            (isCached ==> (found == cachedVal && low == 9223372036854775807 && rcTypeGraphCanCache(found, low, myDepth)))
+            && ((!isCached && isActive) ==> (!found && low == ancDepth && !rcTypeGraphCanCache(found, low, myDepth)))
+            && ((!isCached && !isActive && isProv) ==> (!found && low == 0 && (myDepth > 0 ==> !rcTypeGraphCanCache(found, low, myDepth))))
+            && (isCached || isActive || isProv),
+        TgExpand -> !isCached && !isActive && !isProv,
+    }
+= if (isCached) TgReturn(cachedVal, 9223372036854775807)
+  else if (isActive) TgReturn(false, ancDepth)
+  else if (isProv) TgReturn(false, 0)
+  else TgExpand
+
+// Tarjan-lowlink accumulator merge for DFS reachability (`src/core/rc/classify.sdr` SSOT):
+// - Positive reachability is absorbing and yields `9223372036854775807` (no open-ancestor dependency).
+// - Otherwise preserves the minimum reachable open-ancestor depth across branches, so any
+//   strict-ancestor dependency (`childLow < myDepth`) is never lost by sibling merges.
+pub verified def rcTypeGraphMergeChild(
+    accFound: Bool,
+    accLow: Int,
+    childFound: Bool,
+    childLow: Int
+): (Bool, Int)
+    requires accLow >= 0 && childLow >= 0
+    ensures res -> match res {
+        (found, low) ->
+            (found <==> (accFound || childFound))
+            && (found ==> low == 9223372036854775807)
+            && (!found ==> (low >= 0 && low <= accLow && low <= childLow && (low == accLow || low == childLow)))
+    }
+= if (accFound || childFound) (true, 9223372036854775807)
+  else (false, if (childLow < accLow) childLow else accLow)
+
+// Classifies whether a type represents an unowned / detached raw `Ptr` value
+// (`src/core/tailrec.sdr` SSOT):
+// - A type structurally containing `Ptr` WITHOUT a `ForeignPtr` owner (e.g. `Ptr`,
+//   `(Ptr, Int)`, `Option Ptr`, `PtrWrap { raw: Ptr }`) is unowned and unsafe to carry
+//   across a `TmJump` back-edge after dropping dead `ForeignPtr` owners.
+// - A whole owner-carrying type (e.g. `(Ptr, ForeignPtr)`, `(Ptr, ImmBytes)`,
+//   `List (Ptr, ForeignPtr)`) keeps its owner attached when moved/duped as a whole.
+pub verified def rcTypeIsUnownedPtr(
+    hasPtr: Bool,
+    hasForeignPtr: Bool
+): Bool
+    ensures r ->
+        ((hasPtr && !hasForeignPtr) ==> r)
+        && ((!hasPtr || hasForeignPtr) ==> !r)
+= hasPtr && !hasForeignPtr
+
+// Classifies whether a `ForeignPtr`-bearing self-tail-recursive function is safe to
+// lower into a `joinrec` loop without changing C finalizer timing across back-edges
+// (`src/core/tailrec.sdr` SSOT):
+// - Any unowned `Ptr` param/binding/sub-expression (`hasUnownedPtr`) or any non-self
+//   call / closure (`hasNonSelfCallOrClosure`) could detach a raw handle from its
+//   `ForeignPtr` owner across `TmJump`, so lowering is refused (`false`).
+// - When both hazards are absent, dropping dead owners before `TmJump` preserves
+//   finalizer ordering while guaranteeing O(1) stack (`true`).
+pub verified def rcTailRecForeignPtrBackedgeSafe(
+    hasUnownedPtr: Bool,
+    hasNonSelfCallOrClosure: Bool
+): Bool
+    ensures r ->
+        (hasUnownedPtr ==> !r)
+        && (hasNonSelfCallOrClosure ==> !r)
+        && ((!hasUnownedPtr && !hasNonSelfCallOrClosure) ==> r)
+= !hasUnownedPtr && !hasNonSelfCallOrClosure
+
+// Leaf statement/expression category for single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT).
+pub data PostPerceusLeafKind {
+    PplRcDrop,
+    PplFreeTok,
+    PplUnitLit,
+    PplSelfTailCall,
+    PplRetVar,
+    PplCompute,
+} : Eq
+
+// Cleanup category of an expression in post-Perceus tail/suffix analysis:
+//   - `PpcNoop`: cleanup-only with zero releases (transparent, does not set post-drop).
+//   - `PpcDrop`: cleanup-only with >= 1 actual release (`TmRcDrop` / `$rc_free_tok`).
+//   - `PpcCompute`: ordinary computation (blocks tail passthrough).
+pub data PostPerceusCleanup {
+    PpcNoop,
+    PpcDrop,
+    PpcCompute,
+} : Eq
+
+// Bottom-up algebraic summary for single-pass O(N) post-Perceus scanning:
+// `PpsState(cleanup, hasRetVar, retHasDrop, hasSelfTail, hasPostDrop)`.
+pub data PostPerceusSummary {
+    PpsState(PostPerceusCleanup, Bool, Bool, Bool, Bool),
+} : Eq
+
+// Single-source-of-truth leaf classification for post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// - `PplRcDrop` and `PplFreeTok` MUST classify as `PpcDrop` (cleanup with >= 1 release).
+// - `PplUnitLit` MUST classify as `PpcNoop` (cleanup with zero releases).
+// - `PplSelfTailCall` sets `hasSelfTail = true` with `PpcCompute`.
+// - `PplRetVar` sets `hasRetVar = true` with `PpcCompute`.
+// - `PplCompute` sets `PpcCompute` with all flags false.
+pub verified def rcPostPerceusClassifyLeaf(kind: PostPerceusLeafKind): PostPerceusSummary
+    ensures res -> match res {
+        PpsState(cleanup, hasRet, retDrop, hasTail, hasPost) ->
+            (kind == PplRcDrop ==> (cleanup == PpcDrop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplFreeTok ==> (cleanup == PpcDrop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplUnitLit ==> (cleanup == PpcNoop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplSelfTailCall ==> (cleanup == PpcCompute && !hasRet && !retDrop && hasTail && !hasPost))
+            && (kind == PplRetVar ==> (cleanup == PpcCompute && hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplCompute ==> (cleanup == PpcCompute && !hasRet && !retDrop && !hasTail && !hasPost))
+    }
+= match kind {
+    PplRcDrop -> PpsState(PpcDrop, false, false, false, false),
+    PplFreeTok -> PpsState(PpcDrop, false, false, false, false),
+    PplUnitLit -> PpsState(PpcNoop, false, false, false, false),
+    PplSelfTailCall -> PpsState(PpcCompute, false, false, true, false),
+    PplRetVar -> PpsState(PpcCompute, true, false, false, false),
+    PplCompute -> PpsState(PpcCompute, false, false, false, false),
+}
+
+// Early-stop predicate for right-to-left `TmBlock` scanning (`src/core/tailrec.sdr` SSOT):
+// Preceding statements can affect the summary iff the suffix is still cleanup-only
+// (`PpcNoop` / `PpcDrop`) or is a candidate drop-only return sequence (`hasRetVar`).
+pub verified def rcPostPerceusSeqNeedsPred(suffix: PostPerceusSummary): Bool
+    ensures r -> match suffix {
+        PpsState(xc, xRet, _, _, _) ->
+            (xc == PpcNoop ==> r)
+            && (xc == PpcDrop ==> r)
+            && ((xc == PpcCompute && xRet) ==> r)
+            && ((xc == PpcCompute && !xRet) ==> !r)
+    }
+= match suffix {
+    PpsState(xc, xRet, _, _, _) -> xc != PpcCompute || xRet,
+}
+
+// Sequential composition `stmt ; suffix` for single-pass post-Perceus `TmBlock` folding
+// (`src/core/tailrec.sdr` SSOT):
+// - Cleanup-only suffix (`xc != PpcCompute`) transparently forwards `stmt`'s tail status
+//   and sets `hasPostDrop` iff `sPost || (sTail && xc == PpcDrop)`.
+// - Normal computation suffix (`xc == PpcCompute`) truncates `stmt`'s tail status and
+//   extends a candidate drop-only return sequence iff `xRet && sc != PpcCompute`.
+// - Proves early-stop soundness: when `!rcPostPerceusSeqNeedsPred(suffix)`, the output
+//   tail/cleanup/return state is invariant to `stmt`.
+pub verified def rcPostPerceusSeqStep(
+    stmt: PostPerceusSummary,
+    suffix: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (stmt, suffix, res) {
+        (PpsState(sc, _, _, sTail, sPost), PpsState(xc, xRet, xRetDrop, xTail, xPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            (!rcPostPerceusSeqNeedsPred(suffix) ==> (oc == PpcCompute && !oRet && !oRetDrop && oTail == xTail && oPost == xPost))
+            && ((xc != PpcCompute) ==> (
+                (sc == PpcCompute ==> oc == PpcCompute)
+                && ((sc != PpcCompute && (sc == PpcDrop || xc == PpcDrop)) ==> oc == PpcDrop)
+                && ((sc == PpcNoop && xc == PpcNoop) ==> oc == PpcNoop)
+                && !oRet && !oRetDrop
+                && (oTail == sTail)
+                && (oPost == (sPost || (sTail && xc == PpcDrop)))
+            ))
+            && ((xc == PpcCompute) ==> (
+                oc == PpcCompute
+                && (oTail == xTail)
+                && (oPost == xPost)
+                && ((xRet && sc != PpcCompute) ==> (oRet && oRetDrop == (xRetDrop || sc == PpcDrop)))
+                && ((!xRet || sc == PpcCompute) ==> (!oRet && !oRetDrop))
+            ))
+    }
+= match (stmt, suffix) {
+    (PpsState(sc, _, _, sTail, sPost), PpsState(xc, xRet, xRetDrop, xTail, xPost)) ->
+        if (xc != PpcCompute) {
+            let oc =
+                if (sc == PpcCompute) PpcCompute
+                else if (sc == PpcDrop || xc == PpcDrop) PpcDrop
+                else PpcNoop;
+            PpsState(oc, false, false, sTail, sPost || (sTail && xc == PpcDrop))
+        } else if (xRet && sc != PpcCompute) {
+            PpsState(PpcCompute, true, xRetDrop || sc == PpcDrop, xTail, xPost)
+        } else {
+            PpsState(PpcCompute, false, false, xTail, xPost)
+        },
+}
+
+// Conditional merge for `TmIf(_, th, el)` in single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// Preserves cleanup-only status across conditional cleanup branches (e.g. token release
+// guards), promotes to `PpcDrop` when either cleanup branch releases, falls back to
+// `PpcCompute` when either branch computes, and disjoins tail/post-drop reachability.
+pub verified def rcPostPerceusIfMerge(
+    th: PostPerceusSummary,
+    el: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (th, el, res) {
+        (PpsState(tc, _, _, tTail, tPost), PpsState(ec, _, _, eTail, ePost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            ((tc == PpcCompute || ec == PpcCompute) ==> oc == PpcCompute)
+            && ((tc != PpcCompute && ec != PpcCompute && (tc == PpcDrop || ec == PpcDrop)) ==> oc == PpcDrop)
+            && ((tc == PpcNoop && ec == PpcNoop) ==> oc == PpcNoop)
+            && !oRet && !oRetDrop
+            && (oTail == (tTail || eTail))
+            && (oPost == (tPost || ePost))
+    }
+= match (th, el) {
+    (PpsState(tc, _, _, tTail, tPost), PpsState(ec, _, _, eTail, ePost)) -> {
+        let oc =
+            if (tc == PpcCompute || ec == PpcCompute) PpcCompute
+            else if (tc == PpcDrop || ec == PpcDrop) PpcDrop
+            else PpcNoop;
+        PpsState(oc, false, false, tTail || eTail, tPost || ePost)
+    },
+}
+
+// Guard determining whether `TmLet(vd, v, b)` requires scanning `v`
+// (`src/core/tailrec.sdr` SSOT): only `mkDropAfterExpr` return wrappers or contract
+// postcondition wrappers inspect `v`; ordinary lets depend solely on `b`.
+pub verified def rcPostPerceusLetNeedsVal(
+    matchesBinderRet: Bool,
+    isEnsuresBinder: Bool,
+    bodySummary: PostPerceusSummary
+): Bool
+    ensures r -> match bodySummary {
+        PpsState(_, bRet, _, _, _) ->
+            ((matchesBinderRet && bRet) ==> r)
+            && (isEnsuresBinder ==> r)
+            && ((!isEnsuresBinder && (!matchesBinderRet || !bRet)) ==> !r)
+    }
+= match bodySummary {
+    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet) || isEnsuresBinder,
+}
+
+// `TmLet(vd, v, b)` transition for single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// Combines `v` with `mkDropAfterExpr` cleanup return bodies or postcondition wrappers,
+// and forwards `b`'s tail summary for ordinary lets (invariant to `v` whenever
+// `!rcPostPerceusLetNeedsVal(...)`).
+pub verified def rcPostPerceusLetStep(
+    matchesBinderRet: Bool,
+    isEnsuresBinder: Bool,
+    ensuresBodyHasDrop: Bool,
+    valSummary: PostPerceusSummary,
+    bodySummary: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (valSummary, bodySummary, res) {
+        (PpsState(_, _, _, vTail, vPost), PpsState(_, bRet, bRetDrop, bTail, bPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            oc == PpcCompute && !oRet && !oRetDrop
+            && ((matchesBinderRet && bRet) ==> (oTail == vTail && oPost == (vPost || (vTail && bRetDrop))))
+            && ((!(matchesBinderRet && bRet) && isEnsuresBinder) ==> (oTail == vTail && oPost == (vPost || (vTail && ensuresBodyHasDrop))))
+            && ((!rcPostPerceusLetNeedsVal(matchesBinderRet, isEnsuresBinder, bodySummary)) ==> (oTail == bTail && oPost == bPost))
+    }
+= match (valSummary, bodySummary) {
+    (PpsState(_, _, _, vTail, vPost), PpsState(_, bRet, bRetDrop, bTail, bPost)) ->
+        if (matchesBinderRet && bRet) {
+            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))
+        } else if (isEnsuresBinder) {
+            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && ensuresBodyHasDrop))
+        } else {
+            PpsState(PpcCompute, false, false, bTail, bPost)
+        },
+}
+
+// Non-cleanup branch merge for `TmMatch`, `TmJoin`, and tail passthrough wrappers
+// (`src/core/tailrec.sdr` SSOT): always marks result as `PpcCompute` (non-cleanup,
+// non-return-var) while disjoining tail/post-drop reachability.
+pub verified def rcPostPerceusBranchMerge(
+    a: PostPerceusSummary,
+    b: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (a, b, res) {
+        (PpsState(_, _, _, aTail, aPost), PpsState(_, _, _, bTail, bPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            oc == PpcCompute && !oRet && !oRetDrop
+            && (oTail == (aTail || bTail))
+            && (oPost == (aPost || bPost))
+    }
+= match (a, b) {
+    (PpsState(_, _, _, aTail, aPost), PpsState(_, _, _, bTail, bPost)) ->
+        PpsState(PpcCompute, false, false, aTail || bTail, aPost || bPost),
+}
+
+// `-O2` tail-recursion-to-`joinrec` lowering admission (`src/core/tailrec.sdr` SSOT):
+// Direct self-tail-recursive non-TRMC functions under `-O2` lower to `joinrec` iff:
+//   1. `hasPostCallRcDrop && foreignPtrBackedgeSafe`: Perceus actually emitted a
+//      post-call `TmRcDrop` / token release after a direct self-tail-call (preventing
+//      LLVM sibling TCO), AND the body has no unowned `Ptr` values or non-self calls /
+//      closures that could detach a raw handle from its `ForeignPtr` owner across the
+//      `TmJump` back-edge (so dropping dead owners before `TmJump` preserves C finalizer
+//      ordering while guaranteeing O(1) stack).
+//   2. Otherwise, the function carries a container parameter AND performs indexed access
+//      (unlocking `joinrec` BCE and invariant borrowing), while keeping LLVM sibling tail
+//      calls for short-circuit boolean self-recursion and local array allocations.
+// (Functions with stack-allocated locals are lowered post-escape in `core.pipeline`.)
 pub verified def rcTailRecO2ShouldLower(
     hasContainerParam: Bool,
     hasIndexedAccess: Bool,
     hasShortCircuitSelfCall: Bool,
-    hasLocalArrayAlloc: Bool
+    hasLocalArrayAlloc: Bool,
+    hasPostCallRcDrop: Bool,
+    foreignPtrBackedgeSafe: Bool
 ): Bool
     ensures r ->
-        (r <==> (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc))
-        && ((!hasContainerParam || !hasIndexedAccess || hasShortCircuitSelfCall || hasLocalArrayAlloc) ==> !r)
-= hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc
+        ((hasPostCallRcDrop && foreignPtrBackedgeSafe) ==> r)
+        && ((hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc) ==> r)
+        && ((!hasPostCallRcDrop || !foreignPtrBackedgeSafe)
+            && (!hasContainerParam || !hasIndexedAccess || hasShortCircuitSelfCall || hasLocalArrayAlloc)
+            ==> !r)
+= (hasPostCallRcDrop && foreignPtrBackedgeSafe)
+    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)
+
+// Selective reuse decision for precomputed Perceus function transforms after
+// post-Perceus `-O2` deferred-drop `joinrec` lowering (`src/core/rc.sdr` SSOT):
+// A precomputed `(rcFd, skips)` entry is reused iff it exists (`hasPrecomputed`),
+// the function itself was not lowered (`!fnLowered`), neither program-wide RC/escape
+// state nor the function's own borrow/pin/cyclic/escape summary changed
+// (`!ownSummaryChanged`), and none of its direct callees/closure entries had a
+// summary change (`!calleeSummaryChanged`). Unconditionally discarding intact entries
+// or reusing stale entries after any change violates this specification.
+pub verified def rcDeferredTailRecReusePrecomputed(
+    hasPrecomputed: Bool,
+    fnLowered: Bool,
+    ownSummaryChanged: Bool,
+    calleeSummaryChanged: Bool
+): Bool
+    ensures r ->
+        ((!hasPrecomputed || fnLowered || ownSummaryChanged || calleeSummaryChanged) ==> !r)
+        && ((hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged) ==> r)
+        && (r <==> (hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged))
+= hasPrecomputed && !fnLowered && !ownSummaryChanged && !calleeSummaryChanged
+
+// Dependency-edge category for post-Perceus caller invalidation (`src/core/rc.sdr` SSOT).
+pub data DeferredDepEdgeKind {
+    DdeDirectCall,
+    DdeClosureEntry,
+    DdeOtherTerm,
+} : Eq
+
+// Single-source-of-truth dependency edge step (`src/core/rc.sdr` SSOT):
+// Any direct call (`DdeDirectCall`) or closure entry (`DdeClosureEntry`) targeting a
+// function in `changedCallees` MUST mark the caller dirty (`true`); already-dirty state
+// is monotonically preserved, while non-call nodes (`DdeOtherTerm`) never alter state.
+pub verified def rcDeferredTailRecDepEdgeStep(
+    accDirty: Bool,
+    edgeKind: DeferredDepEdgeKind,
+    targetInChanged: Bool
+): Bool
+    ensures r ->
+        (accDirty ==> r)
+        && ((edgeKind == DdeDirectCall && targetInChanged) ==> r)
+        && ((edgeKind == DdeClosureEntry && targetInChanged) ==> r)
+        && ((!accDirty && (!targetInChanged || edgeKind == DdeOtherTerm)) ==> !r)
+= accDirty || ((edgeKind == DdeDirectCall || edgeKind == DdeClosureEntry) && targetInChanged)
+
+// Callee summary invalidation classifier (`src/core/rc.sdr` SSOT):
+// A callee enters `changedCallees` iff any summary property read by callers during
+// `perceusTransformFn` changed (parameter borrow modes, RC cell writes, cyclic SCC
+// membership, closure-entry status, or region-callee status).
+pub verified def rcDeferredCalleeSummaryChanged(
+    paramModesChanged: Bool,
+    writesRcCellChanged: Bool,
+    cyclicChanged: Bool,
+    closureEntryChanged: Bool,
+    regionCalleeChanged: Bool
+): Bool
+    ensures r ->
+        (paramModesChanged ==> r)
+        && (writesRcCellChanged ==> r)
+        && (cyclicChanged ==> r)
+        && (closureEntryChanged ==> r)
+        && (regionCalleeChanged ==> r)
+        && ((!paramModesChanged && !writesRcCellChanged && !cyclicChanged
+             && !closureEntryChanged && !regionCalleeChanged) ==> !r)
+= paramModesChanged || writesRcCellChanged || cyclicChanged || closureEntryChanged || regionCalleeChanged
+
+// Single-source-of-truth step for aggregating `rcmOwnedParamFns` over final
+// `rbtFnParamModes` (`src/core/rc.sdr` SSOT):
+// A function belongs to `rcmOwnedParamFns` iff at least one parameter slot has
+// `BorrowMode == BmOwned` (monotone over slots; `BmBorrowed`/`BmNone` never set it).
+pub verified def rcOwnedParamSummaryStep(
+    accHasOwned: Bool,
+    slotMode: BorrowMode
+): Bool
+    ensures r ->
+        (accHasOwned ==> r)
+        && (slotMode == BmOwned ==> r)
+        && ((!accHasOwned && slotMode != BmOwned) ==> !r)
+= accHasOwned || slotMode == BmOwned
+
+// Local leaf borrow-refresh admission & cyclic-set membership decision
+// (`src/core/rc/borrow.sdr` SSOT):
+// Accumulates eligibility across lowered leaf functions returning
+// `(nextCanUseLocal, keepInCyclicSet)`. Local refresh is admissible iff every
+// lowered function is present, has no remaining self-call, and preserves its
+// parameter borrow modes; whenever admissible, the lowered leaf MUST leave
+// `rbtCyclicFns` (`!keepInCyclicSet`).
+pub verified def rcLocalLeafRefreshPlan(
+    accCanUseLocal: Bool,
+    fnPresent: Bool,
+    hasRemainingSelfCall: Bool,
+    paramModesEqual: Bool
+): (Bool, Bool)
+    ensures res -> match res {
+        (canLocal, keepCyclic) ->
+            (canLocal <==> (accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual))
+            && (canLocal ==> !keepCyclic)
+            && (!canLocal ==> keepCyclic)
+    }
+= {
+    let canLocal = accCanUseLocal && fnPresent && !hasRemainingSelfCall && paramModesEqual;
+    (canLocal, !canLocal)
+}
+
+/// Single-function cyclic-set transition for local leaf borrow refresh
+/// (`src/core/rc/borrow.sdr` SSOT):
+/// Removes `fnm` from `cyclicMap` iff `!keepInCyclicSet`, preserving exact
+/// membership for every non-target key `otherKey != fnm` and exact `mapLen` bounds.
+pub verified def rcLocalLeafCyclicUpdate(
+    cyclicMap: Map String Bool,
+    fnm: String,
+    otherKey: String,
+    keepInCyclicSet: Bool
+): Void
+    requires mapLen(cyclicMap) < 805306368
+    modifies cyclicMap
+    ensures _ ->
+        (otherKey != fnm ==> (mapContains(cyclicMap, otherKey) == old(mapContains(cyclicMap, otherKey))))
+        && (!keepInCyclicSet ==> (
+            !mapContains(cyclicMap, fnm)
+            && (old(mapContains(cyclicMap, fnm)) ==> mapLen(cyclicMap) == old(mapLen(cyclicMap)) - 1)
+            && (!old(mapContains(cyclicMap, fnm)) ==> mapLen(cyclicMap) == old(mapLen(cyclicMap)))
+        ))
+        && (keepInCyclicSet ==> (
+            (mapContains(cyclicMap, fnm) == old(mapContains(cyclicMap, fnm)))
+            && (mapLen(cyclicMap) == old(mapLen(cyclicMap)))
+        ))
+= {
+    let _ = otherKey;
+    if (!keepInCyclicSet) {
+        let _ = mapRemove(cyclicMap, fnm);
+        ()
+    }
+}
 
 // Post-tailrec non-recursive `joinrec` inlining admission (`src/core/tailrec.sdr` SSOT):
 // Allows inlining a concrete non-recursive private user `joinrec`-bearing function into
@@ -1433,6 +1980,23 @@ pub verified def rcStorageVarUseAction(
       vriMode, rawRcMode, isNoRcHeader, bindingOwned, wantOwned, liveAfter, aliasedWithBorrowedArg
   )
 
+// Live-after expansion guard for `useVarInEnv` (`src/core/rc/perceus.sdr` SSOT):
+// Proves that `liveAfter` expansion is only needed when an owned RC-bearing binding
+// is used in an unaliased owned position; otherwise `rcUseAction` produces the exact
+// same result for `liveAfter = false` and `liveAfter = true`, avoiding O(P) map
+// cloning on non-RC or borrowed variable uses.
+pub verified def rcUseNeedsLiveAfter(
+    vriMode: RcMode,
+    bindingOwned: Bool,
+    wantOwned: Bool,
+    aliasedWithBorrowedArg: Bool
+): Bool
+    ensures r ->
+        (r <==> (vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg))
+        && (!r ==> rcUseAction(vriMode, bindingOwned, wantOwned, false, aliasedWithBorrowedArg)
+                == rcUseAction(vriMode, bindingOwned, wantOwned, true, aliasedWithBorrowedArg))
+= vriMode != RcNone && bindingOwned && wantOwned && !aliasedWithBorrowedArg
+
 // SCC cyclic tail-edge worklist invalidation rule (`core.rc.borrow`):
 // Whenever any function `f` in a cyclic SCC promotes a parameter mode
 // (`fnModeChanged == true`), BOTH `f` itself (whose parameter `originEnv`
@@ -1564,6 +2128,18 @@ pub verified def rcJoinRecOuterVarStaysPinned(
             ==> (!r && rcUseAction(varRcMode, varIsOwned, true, false, varPassedToBorrowedEntryParam) == ActMove))
 = varRcMode != RcNone && varIsOwned
     && (varLiveAfterJoin || varPinnedOuter || varUsedInLoopBody || varPassedToBorrowedEntryParam)
+
+// `joinrec` entry-jump outer-pinning classification (`src/core/rc/perceus.sdr` SSOT):
+// Both `BmBorrowed` RC arguments and `BmNone` scalar/raw-pointer projections (e.g.
+// `for (p = h.raw, ...)` derived from an outer `ForeignPtr`-bearing owner `h`) must keep
+// their referenced outer owners pinned across the `joinrec` loop; only `BmOwned` slots
+// transfer ownership directly into the loop parameter.
+pub verified def rcJoinEntryArgPinsOuter(bm: BorrowMode): Bool
+    ensures r ->
+        (bm == BmBorrowed ==> r)
+        && (bm == BmNone ==> r)
+        && (bm == BmOwned ==> !r)
+= bm != BmOwned
 
 // Derived-alias write-window transition step for borrowed `cellGet` in `perceusLetChain`:
 pub data BorrowCellWinStep {

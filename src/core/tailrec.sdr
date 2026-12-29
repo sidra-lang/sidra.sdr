@@ -3,10 +3,11 @@
 use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapLen, mapKeys}
+use std.vec.{vecToList}
 use std.str.{intToStr, strStartsWith, strContains}
 use ast.{
-    Type, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
+    Type, TyVoid, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
     ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
     LitUnit,
     OpAnd, OpOr,
@@ -14,22 +15,31 @@ use ast.{
 }
 use infer.{AdtInfo}
 use core.{
-    KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
+    CoreProgram, KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
     withFunBody, allocFreshCoreBinder, coreCloneTerm, isConcSpawnIntrinsic,
     typeBlocksOpt, varDeclsBlockOpt, isTypeConcrete, leafPatOk, typeHeadName,
     lookupInlineEnv, inlineParamsMatchArgs, termCallsFn,
-    TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir,
-    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmMatch, TmTuple, TmMakeData,
-    TmRcReset, TmRcReuse,
+    TmLit, TmVar, TmGlobalVar, TmBlock, TmMakeCls, TmApplyDir, TmApplyCls,
+    TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmUn, TmMatch, TmTuple, TmMakeData,
+    TmGetTag, TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     mkUnitTerm, kUnique,
     anyTermChildScoped, anyTailTermWith
 }
-use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
+use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVarsMap}
 use core.rc.kernel.{
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
-    rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
+    rcTailRecParamNeedsLoopPhi, rcTailRecParamSlotPlan, rcTailRecFreshNameStep,
+    rcTypeIsUnownedPtr, rcTailRecForeignPtrBackedgeSafe,
+    PostPerceusLeafKind, PplRcDrop, PplFreeTok, PplUnitLit, PplSelfTailCall, PplRetVar, PplCompute,
+    PostPerceusCleanup, PpcDrop,
+    PostPerceusSummary, PpsState,
+    rcPostPerceusClassifyLeaf, rcPostPerceusSeqNeedsPred, rcPostPerceusSeqStep,
+    rcPostPerceusIfMerge, rcPostPerceusLetNeedsVal, rcPostPerceusLetStep,
+    rcPostPerceusBranchMerge,
     rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
+use core.rc.classify.{RcClassifyCtx, typeContainsForeignPtr, adtTypeContainsPtr}
+use core.rc.borrow.{RcBorrowTable, collectPatBinderTypes}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -198,24 +208,6 @@ def collectJoinLocalParamMarks(
     _ -> (),
 }
 
-def listNthBoolTr(xs: List Bool, idx: Int): Bool = {
-    let cur = cell xs;
-    let i = cell 0;
-    let res = cell false;
-    for () {
-        if (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(b, r) ->
-                    if (@i == idx) { res <- b; cur <- Nil }
-                    else { cur <- r; i <- @i + 1 },
-                Nil -> (),
-            };
-            continue()
-        }
-    };
-    @res
-}
-
 // Returns `true` iff `tm` is purely derived from outer `local` parameters (`paramLocalBinds`)
 // or compile-time constants (no fresh heap allocation or non-local value that would mix
 // stack-borrowed entry with heap-owned back-edge on the same `TmJoin` phi).
@@ -319,19 +311,21 @@ def tailCallBackEdgePassesLocalAllocRec(
     TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == expectedArity) -> {
         let unsafe = cell false;
         let cur = cell args;
-        let idx = cell 0;
+        let curMask = cell localParamMask;
         for () {
             if (!@unsafe && match @cur { Nil -> false, _ -> true }) {
                 match @cur {
                     Cons(a, rest) -> {
-                        let k = @idx;
+                        let isLocalSlot = match @curMask {
+                            Cons(b, mr) -> { curMask <- mr; b },
+                            Nil -> false,
+                        };
                         if (termCarriesLocalAlloc(a, localBinds)) {
                             unsafe <- true
-                        } else if (listNthBoolTr(localParamMask, k) && !termPurelyFromLocalParams(a, paramLocalBinds)) {
+                        } else if (isLocalSlot && !termPurelyFromLocalParams(a, paramLocalBinds)) {
                             unsafe <- true
                         };
-                        cur <- rest;
-                        idx <- k + 1
+                        cur <- rest
                     },
                     Nil -> (),
                 };
@@ -350,11 +344,13 @@ def tailCallBackEdgePassesLocalAlloc(
     body: TaggedTerm
 ): Bool = {
     let paramLocalBinds: Map String Bool = mapNew();
-    let idx = cell 0;
+    let curMask = cell localParamMask;
     forEach(params, (p: VarDecl) -> {
-        let k = @idx;
-        if (listNthBoolTr(localParamMask, k)) mapInsert(paramLocalBinds, p.vname, true);
-        idx <- k + 1
+        let isLocalSlot = match @curMask {
+            Cons(b, mr) -> { curMask <- mr; b },
+            Nil -> false,
+        };
+        if (isLocalSlot) mapInsert(paramLocalBinds, p.vname, true)
     });
     tailCallBackEdgePassesLocalAllocRec(fnName, listLen(params), localParamMask, body, mapNew(), paramLocalBinds)
 }
@@ -498,23 +494,14 @@ def collectVaryingSelfTailParamsRec(
     _ -> (),
 }
 
-def countTrParamName(params: List VarDecl, target: String): Int = match params {
-    Nil -> 0,
-    Cons(vd, rest) -> (if (vd.vname == target) 1 else 0) + countTrParamName(rest, target),
-}
-
-def collectVaryingSelfTailParams(
+def collectVaryingSelfTailParamMap(
     fnName: String,
     params: List VarDecl,
     body: TaggedTerm
-): List String = {
+): Map String Bool = {
     let varying: Map String Bool = mapNew();
     collectVaryingSelfTailParamsRec(fnName, params, listLen(params), body, Nil, varying);
-    let out = cell Nil;
-    forEach(params, (p: VarDecl) ->
-        if (mapContains(varying, p.vname)) out <- Cons(p.vname, @out)
-    );
-    listRev(@out)
+    varying
 }
 
 def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
@@ -540,12 +527,12 @@ def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
     eachChild(tm, c -> collectAllTermIds(c, used))
 }
 
-def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool): String = {
-    let baseId = kUnique(ctx);
+def allocCaptureFreeParam(nextId: () -> Int, prefix: String, baseName: String, used: Map String Bool): String = {
+    let baseId = nextId();
     for (cur = 0) {
         let cand =
-            if (cur == 0) "$tr$lp$" + baseName + "$" + intToStr(baseId)
-            else "$tr$lp$" + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
+            if (cur == 0) prefix + baseName + "$" + intToStr(baseId)
+            else prefix + baseName + "$" + intToStr(baseId) + "$" + intToStr(cur);
         let collides = mapContains(used, cand);
         let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
         if (accepted) {
@@ -555,8 +542,30 @@ def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool
     }
 }
 
-pub def tryLowerTailRecFn(
-    ctx: KCtx,
+def allocCaptureFreeLoopParam(nextId: () -> Int, baseName: String, used: Map String Bool): String =
+    allocCaptureFreeParam(nextId, "$tr$lp$", baseName, used)
+
+def allocCaptureFreeOuterParam(nextId: () -> Int, baseName: String, used: Map String Bool): String =
+    allocCaptureFreeParam(nextId, "$tr$op$", baseName, used)
+
+def allocCaptureFreeLoopLabel(nextId: () -> Int, used: Map String Bool): String = {
+    let baseId = nextId();
+    for (cur = 0) {
+        let cand =
+            if (cur == 0) ".tr_loop_" + intToStr(baseId)
+            else ".tr_loop_" + intToStr(baseId) + "_" + intToStr(cur);
+        let collides = mapContains(used, cand);
+        let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
+        if (accepted) {
+            mapInsert(used, cand, true);
+            cand
+        } else continue(nextAttempt)
+    }
+}
+
+pub def tryLowerTailRecFnWithCounter(
+    nextId: () -> Int,
+    localParamMask: List Bool,
     fd: FunDef,
     onlyWhenContracted: Bool,
     keepContractsInLoop: Bool
@@ -571,22 +580,16 @@ pub def tryLowerTailRecFn(
             };
             let paramCount = listLen(fd.fnParams);
             let hasTail = hasSelfTailCall(fd.fnName, paramCount, coreValBody);
-            let varyingParams =
-                if (hasTail) collectVaryingSelfTailParams(fd.fnName, fd.fnParams, coreValBody)
-                else Nil;
+            let varyingMap =
+                if (hasTail) collectVaryingSelfTailParamMap(fd.fnName, fd.fnParams, coreValBody)
+                else mapNew();
             let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
                     let hasOld = termHasOldCall(ensAfter);
-                    let mentionsVarying = termMentionsAnyBound(ensAfter, varyingParams, [resVd.vname]);
+                    let varyingList = vecToList(mapKeys(varyingMap));
+                    let mentionsVarying = termMentionsAnyBound(ensAfter, varyingList, [resVd.vname]);
                     !rcTailRecEnsuresCanHoist(hasOld, mentionsVarying)
-                },
-            };
-            let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
-                Some(m) -> m,
-                None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
-                    Some(origNm) -> mapGet(ctx.kFnLocalParams, origNm) ?? Nil,
-                    None -> Nil,
                 },
             };
             let backPassesLocal = hasTail && tailCallBackEdgePassesLocalAlloc(fd.fnName, fd.fnParams, localParamMask, coreValBody);
@@ -595,31 +598,64 @@ pub def tryLowerTailRecFn(
             else {
                 let sp = fd.fnSpan;
                 let retScm = ScmMono(retTy);
-                let loopLabel = ".tr_loop_" + intToStr(kUnique(ctx));
 
-                let usedIds: Map String Bool = mapNew();
-                forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(usedIds, pvd.vname, true));
+                let usedIds: Map String Bool = mapWithCapacity(paramCount + 32);
+                let paramNameCounts: Map String Int = mapWithCapacity(paramCount + 8);
+                forEach(fd.fnParams, (pvd: VarDecl) -> {
+                    mapInsert(usedIds, pvd.vname, true);
+                    mapInsert(paramNameCounts, pvd.vname, (mapGet(paramNameCounts, pvd.vname) ?? 0) + 1)
+                });
                 collectAllTermIds(coreValBody, usedIds);
                 forEach(reqs, r -> collectAllTermIds(r, usedIds));
                 forEach(decs, d -> collectAllTermIds(d, usedIds));
+                forEach(ensResOpt, ((resVd, ensAfter)) -> {
+                    mapInsert(usedIds, resVd.vname, true);
+                    collectAllTermIds(ensAfter, usedIds)
+                });
+                let loopLabel = allocCaptureFreeLoopLabel(nextId, usedIds);
 
+                let outerArr: MutArray VarDecl = arrayNew(
+                    if (paramCount > 0) paramCount else 1,
+                    VarDecl { vname: "", vscm: retScm }
+                );
+                let seenOuter: Map String Bool = mapWithCapacity(paramCount + 8);
+                let cleanOuterRev: Cell (List VarDecl) = cell Nil;
                 let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
-                let renamesRev: Cell (List (String, String)) = cell Nil;
+                let renamesMap: Map String String = mapWithCapacity(paramCount + 8);
                 let entryArgsRev: Cell (List TaggedTerm) = cell Nil;
+                let slotCell = cell 0;
                 forEach(fd.fnParams, (pvd: VarDecl) -> {
-                    let isVar = listContainsStr(varyingParams, pvd.vname);
-                    let isUniq = countTrParamName(fd.fnParams, pvd.vname) == 1;
+                    let slotIdx = @slotCell;
+                    slotCell <- slotIdx + 1;
+                    let isWild = pvd.vname == "_";
+                    let seenBefore = !isWild && mapContains(seenOuter, pvd.vname);
+                    let isVar = mapContains(varyingMap, pvd.vname);
+                    let isUniq = (mapGet(paramNameCounts, pvd.vname) ?? 0) == 1;
                     let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
+                    let (renameOuter, entrySlot, bindSubst) =
+                        rcTailRecParamSlotPlan(slotIdx, isWild, seenBefore, needsPhi);
+                    let outerVd =
+                        if (renameOuter) {
+                            let outerNm = allocCaptureFreeOuterParam(nextId, pvd.vname, usedIds);
+                            VarDecl { vname: outerNm, vscm: pvd.vscm }
+                        } else {
+                            mapInsert(seenOuter, pvd.vname, true);
+                            pvd
+                        };
+                    arraySet(outerArr, slotIdx, outerVd);
+                    cleanOuterRev <- Cons(outerVd, @cleanOuterRev);
                     phiMaskRev <- Cons(needsPhi, @phiMaskRev);
                     if (needsPhi) {
-                        let lpNm = allocCaptureFreeLoopParam(ctx, pvd.vname, usedIds);
+                        let lpNm = allocCaptureFreeLoopParam(nextId, pvd.vname, usedIds);
                         let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
                         loopParamsRev <- Cons(lpVd, @loopParamsRev);
-                        renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
-                        entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) }, @entryArgsRev)
+                        if (bindSubst && !mapContains(renamesMap, pvd.vname)) mapInsert(renamesMap, pvd.vname, lpNm);
+                        let entryVd = arrayGet(outerArr, entrySlot);
+                        entryArgsRev <- Cons(TaggedTerm { tspan: sp, tscm: entryVd.vscm, tnode: TmVar(entryVd.vname) }, @entryArgsRev)
                     }
                 });
+                let cleanOuterParams = listRev(@cleanOuterRev);
                 let phiMask = listRev(@phiMaskRev);
                 let loopParams = listRev(@loopParamsRev);
                 let entryArgs = listRev(@entryArgsRev);
@@ -631,7 +667,7 @@ pub def tryLowerTailRecFn(
                         cStmts -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmBlock(listAppend(cStmts, [rwBody])) },
                     }
                 } else rwBody;
-                let loopBody = substFreeVars(loopInner, @renamesRev, Nil, false);
+                let loopBody = substFreeVarsMap(loopInner, renamesMap, Nil, false);
                 let entryJump = TaggedTerm { tspan: sp, tscm: retScm, tnode: TmJump(loopLabel, entryArgs) };
                 let loopTerm = TaggedTerm {
                     tspan: sp,
@@ -648,11 +684,34 @@ pub def tryLowerTailRecFn(
                     Some((resVd, ensAfter)) -> TaggedTerm { tspan: sp, tscm: retScm, tnode: TmLet(resVd, loopTerm, ensAfter) },
                     None -> loopTerm,
                 };
-                Some(withFunBody(fd, finalBody))
+                Some(FunDef {
+                    fnName: fd.fnName,
+                    fnSpan: fd.fnSpan,
+                    fnScm: fd.fnScm,
+                    fnParams: cleanOuterParams,
+                    fnFvs: fd.fnFvs,
+                    fnBody: finalBody,
+                })
             }
         },
         _ -> None,
     },
+}
+
+pub def tryLowerTailRecFn(
+    ctx: KCtx,
+    fd: FunDef,
+    onlyWhenContracted: Bool,
+    keepContractsInLoop: Bool
+): Option FunDef = {
+    let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
+        Some(m) -> m,
+        None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
+            Some(origNm) -> mapGet(ctx.kFnLocalParams, origNm) ?? Nil,
+            None -> Nil,
+        },
+    };
+    tryLowerTailRecFnWithCounter(() -> kUnique(ctx), localParamMask, fd, onlyWhenContracted, keepContractsInLoop)
 }
 
 def trIsContainerType(ty: Type): Bool = match typeHeadName(ty) {
@@ -714,6 +773,338 @@ def trHasLocalArrayAlloc(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> anyChild(tm, trHasLocalArrayAlloc),
 }
 
+def trTypeIsUnownedPtr(
+    clsCtx: RcClassifyCtx,
+    ptrMemo: Map String Bool,
+    ty: Type
+): Bool = {
+    let hasPtr = adtTypeContainsPtr(clsCtx.rccProg.coreAdtReg, ptrMemo, ty);
+    let hasFp = if (hasPtr) typeContainsForeignPtr(clsCtx, ty) else false;
+    rcTypeIsUnownedPtr(hasPtr, hasFp)
+}
+
+// Exhaustive back-edge hazard scan for `-O2` `joinrec` lowering of `ForeignPtr`-bearing
+// functions, delegating final safety admission to `rcTailRecForeignPtrBackedgeSafe`:
+// - Records `foundUnownedPtr` if any parameter, binding, pattern binder, or expression
+//   has an unowned `Ptr` type (whole owner-carrying values such as `(Ptr, ForeignPtr)`
+//   and `(Ptr, ImmBytes)` remain safe via `rcTypeIsUnownedPtr`).
+// - Records `foundNonSelfOrCls` if any non-self direct call, closure creation, or
+//   closure application appears in the body.
+def trScanBackedgeHazardsTerm(
+    clsCtx: RcClassifyCtx,
+    ptrMemo: Map String Bool,
+    fnName: String,
+    tm: TaggedTerm,
+    foundUnownedPtr: Cell Bool,
+    foundNonSelfOrCls: Cell Bool
+): Void = {
+    if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(tm.tscm))) {
+        foundUnownedPtr <- true
+    };
+    if (!(@foundUnownedPtr && @foundNonSelfOrCls)) {
+        let rec = (c: TaggedTerm) ->
+            trScanBackedgeHazardsTerm(clsCtx, ptrMemo, fnName, c, foundUnownedPtr, foundNonSelfOrCls);
+        match tm.tnode {
+            TmLit(_) -> (),
+            TmVar(_) -> (),
+            TmGlobalVar(_) -> (),
+            TmTuple(es) -> forEach(es, rec),
+            TmBlock(es) -> forEach(es, rec),
+            TmMakeCls(_, _, _) -> foundNonSelfOrCls <- true,
+            TmApplyCls(_, _) -> foundNonSelfOrCls <- true,
+            TmApplyDir(vd, args) -> {
+                if (vd.vname != fnName) foundNonSelfOrCls <- true;
+                forEach(args, rec)
+            },
+            TmBin(_, l, r) -> { rec(l); rec(r) },
+            TmUn(_, e) -> rec(e),
+            TmLet(vd, v, b) -> {
+                if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(vd.vscm))) {
+                    foundUnownedPtr <- true
+                };
+                rec(v);
+                rec(b)
+            },
+            TmIf(c, th, el) -> { rec(c); rec(th); rec(el) },
+            TmWhile(c, b) -> { rec(c); rec(b) },
+            TmJoin(js, eb) -> {
+                forEach(js.jsParams, (p: VarDecl) ->
+                    if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(p.vscm))) {
+                        foundUnownedPtr <- true
+                    }
+                );
+                rec(eb);
+                rec(js.jsBody)
+            },
+            TmJump(_, args) -> forEach(args, rec),
+            TmMatch(s, arms) -> {
+                rec(s);
+                let scrutTy = schemeBody(s.tscm);
+                forEach(arms, (a: CoreArm) -> {
+                    if (!@foundUnownedPtr) {
+                        let bRev: Cell (List (String, Type)) = cell Nil;
+                        collectPatBinderTypes(clsCtx.rccProg.coreAdtReg, a.caPat, scrutTy, bRev);
+                        forEach(@bRev, ((_, pty)) ->
+                            if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, pty)) {
+                                foundUnownedPtr <- true
+                            }
+                        )
+                    };
+                    forEach(a.caGuard, rec);
+                    rec(a.caBody)
+                })
+            },
+            TmMakeData(_, _, args, _, _) -> forEach(args, rec),
+            TmGetTag(e) -> rec(e),
+            TmRcDup(e, _) -> rec(e),
+            TmRcDrop(e, _) -> rec(e),
+            TmRcReset(_, s, _, _, _, b) -> { rec(s); rec(b) },
+            TmRcReuse(_, _, _, args, _, _, _) -> forEach(args, rec),
+        }
+    }
+}
+
+def trForeignPtrBackedgeSafe(
+    clsCtx: RcClassifyCtx,
+    ptrMemo: Map String Bool,
+    fnName: String,
+    params: List VarDecl,
+    coreValBody: TaggedTerm
+): Bool = {
+    let foundUnownedPtr = cell any(params, (p: VarDecl) -> trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(p.vscm)));
+    let foundNonSelfOrCls = cell false;
+    trScanBackedgeHazardsTerm(clsCtx, ptrMemo, fnName, coreValBody, foundUnownedPtr, foundNonSelfOrCls);
+    rcTailRecForeignPtrBackedgeSafe(@foundUnownedPtr, @foundNonSelfOrCls)
+}
+
+def trSummaryIsDrop(s: PostPerceusSummary): Bool = match s {
+    PpsState(PpcDrop, _, _, _, _) -> true,
+    _ -> false,
+}
+
+def trTermContainsRcDrop(tm: TaggedTerm): Bool = match tm.tnode {
+    TmRcDrop(_, _) -> trSummaryIsDrop(rcPostPerceusClassifyLeaf(PplRcDrop)),
+    TmApplyDir(vd, args) ->
+        (if (vd.vname == "$rc_free_tok") trSummaryIsDrop(rcPostPerceusClassifyLeaf(PplFreeTok)) else false)
+        || any(args, trTermContainsRcDrop),
+    TmLit(_) -> false,
+    TmVar(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmTuple(es) -> any(es, trTermContainsRcDrop),
+    TmBlock(es) -> any(es, trTermContainsRcDrop),
+    TmMakeCls(_, _, cont) -> trTermContainsRcDrop(cont),
+    TmApplyCls(f, args) -> trTermContainsRcDrop(f) || any(args, trTermContainsRcDrop),
+    TmBin(_, l, r) -> trTermContainsRcDrop(l) || trTermContainsRcDrop(r),
+    TmUn(_, e) -> trTermContainsRcDrop(e),
+    TmLet(_, v, b) -> trTermContainsRcDrop(v) || trTermContainsRcDrop(b),
+    TmIf(c, th, el) -> trTermContainsRcDrop(c) || trTermContainsRcDrop(th) || trTermContainsRcDrop(el),
+    TmWhile(c, b) -> trTermContainsRcDrop(c) || trTermContainsRcDrop(b),
+    TmJoin(js, eb) -> trTermContainsRcDrop(eb) || trTermContainsRcDrop(js.jsBody),
+    TmJump(_, args) -> any(args, trTermContainsRcDrop),
+    TmMatch(s, arms) ->
+        trTermContainsRcDrop(s)
+        || any(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> trTermContainsRcDrop(g), None -> false })
+            || trTermContainsRcDrop(a.caBody)
+        ),
+    TmMakeData(_, _, args, _, _) -> any(args, trTermContainsRcDrop),
+    TmGetTag(e) -> trTermContainsRcDrop(e),
+    TmRcDup(e, _) -> trTermContainsRcDrop(e),
+    TmRcReset(_, s, _, _, _, b) -> trTermContainsRcDrop(s) || trTermContainsRcDrop(b),
+    TmRcReuse(_, _, _, args, _, _, _) -> any(args, trTermContainsRcDrop),
+}
+
+// Single-pass bottom-up O(N) exhaustive detector over a post-Perceus function body:
+// Visits each tail-position AST node once per summary pass (with a release scan on
+// contract postcondition bodies) and delegates leaf classification, sequential block
+// suffix folding, conditional cleanup merging, let-wrapper resolution, and branch
+// merging to verified production kernels in `core.rc.kernel`.
+def trPostPerceusScan(
+    fnName: String,
+    paramCount: Int,
+    ensResName: Option String,
+    tm: TaggedTerm
+): (PostPerceusSummary, Option String) = {
+    let rec = (c: TaggedTerm) -> trPostPerceusScan(fnName, paramCount, ensResName, c);
+    let computeSum = rcPostPerceusClassifyLeaf(PplCompute);
+    match tm.tnode {
+        TmRcDrop(_, _) -> (rcPostPerceusClassifyLeaf(PplRcDrop), None),
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "$rc_free_tok") (rcPostPerceusClassifyLeaf(PplFreeTok), None)
+            else if (vd.vname == fnName && listLen(args) == paramCount) (rcPostPerceusClassifyLeaf(PplSelfTailCall), None)
+            else (computeSum, None),
+        TmLit(LitUnit) -> (rcPostPerceusClassifyLeaf(PplUnitLit), None),
+        TmLit(_) -> (computeSum, None),
+        TmVar(v) -> (rcPostPerceusClassifyLeaf(PplRetVar), Some(v)),
+        TmBlock(es) -> match listRev(es) {
+            Nil -> (rcPostPerceusClassifyLeaf(PplUnitLit), None),
+            Cons(last, revInit) -> {
+                let (lastSum, lastRet) = rec(last);
+                let accSum = cell lastSum;
+                let accRet: Cell (Option String) = cell lastRet;
+                let cur = cell revInit;
+                for () {
+                    if (rcPostPerceusSeqNeedsPred(@accSum)) {
+                        match @cur {
+                            Nil -> (),
+                            Cons(st, rest) -> {
+                                let (stSum, _) = rec(st);
+                                let nextSum = rcPostPerceusSeqStep(stSum, @accSum);
+                                accSum <- nextSum;
+                                match nextSum {
+                                    PpsState(_, true, _, _, _) -> (),
+                                    _ -> accRet <- None,
+                                };
+                                cur <- rest;
+                                continue()
+                            },
+                        }
+                    }
+                };
+                (@accSum, @accRet)
+            },
+        },
+        TmIf(_, th, el) -> {
+            let (tSum, _) = rec(th);
+            let (eSum, _) = rec(el);
+            (rcPostPerceusIfMerge(tSum, eSum), None)
+        },
+        TmLet(vd, v, b) -> {
+            let (bSum, bRetOpt) = rec(b);
+            let matchesBinderRet = match bRetOpt {
+                Some(rn) -> rn == vd.vname,
+                None -> false,
+            };
+            let isEnsuresBinder = match ensResName {
+                Some(enm) -> vd.vname == enm,
+                None -> false,
+            };
+            if (rcPostPerceusLetNeedsVal(matchesBinderRet, isEnsuresBinder, bSum)) {
+                let (vSum, _) = rec(v);
+                let ensHasDrop = if (isEnsuresBinder && !matchesBinderRet) trTermContainsRcDrop(b) else false;
+                (rcPostPerceusLetStep(matchesBinderRet, isEnsuresBinder, ensHasDrop, vSum, bSum), None)
+            } else {
+                (rcPostPerceusLetStep(false, false, false, computeSum, bSum), None)
+            }
+        },
+        TmMatch(_, arms) -> {
+            let accSum = cell computeSum;
+            forEach(arms, (a: CoreArm) -> {
+                let (aSum, _) = rec(a.caBody);
+                accSum <- rcPostPerceusBranchMerge(@accSum, aSum)
+            });
+            (@accSum, None)
+        },
+        TmJoin(js, eb) -> {
+            let (ebSum, _) = rec(eb);
+            let (bSum, _) = rec(js.jsBody);
+            (rcPostPerceusBranchMerge(ebSum, bSum), None)
+        },
+        TmMakeCls(_, _, cont) -> {
+            let (cSum, _) = rec(cont);
+            (rcPostPerceusBranchMerge(cSum, computeSum), None)
+        },
+        TmRcReset(_, _, _, _, _, b) -> {
+            let (bSum, _) = rec(b);
+            (rcPostPerceusBranchMerge(bSum, computeSum), None)
+        },
+        TmBin(op, _, r) -> match op {
+            OpAnd -> {
+                let (rSum, _) = rec(r);
+                (rcPostPerceusBranchMerge(rSum, computeSum), None)
+            },
+            OpOr -> {
+                let (rSum, _) = rec(r);
+                (rcPostPerceusBranchMerge(rSum, computeSum), None)
+            },
+            _ -> (computeSum, None),
+        },
+        TmGlobalVar(_) -> (computeSum, None),
+        TmTuple(_) -> (computeSum, None),
+        TmApplyCls(_, _) -> (computeSum, None),
+        TmUn(_, _) -> (computeSum, None),
+        TmWhile(_, _) -> (computeSum, None),
+        TmJump(_, _) -> (computeSum, None),
+        TmMakeData(_, _, _, _, _) -> (computeSum, None),
+        TmGetTag(_) -> (computeSum, None),
+        TmRcDup(_, _) -> (computeSum, None),
+        TmRcReuse(_, _, _, _, _, _, _) -> (computeSum, None),
+    }
+}
+
+def trPostPerceusHasDropAfterSelfTail(
+    fnName: String,
+    paramCount: Int,
+    ensResName: Option String,
+    postRcBody: TaggedTerm
+): Bool = match trPostPerceusScan(fnName, paramCount, ensResName, postRcBody) {
+    (PpsState(_, _, _, _, hasPostDrop), _) -> hasPostDrop,
+}
+
+pub def isDirectSelfTailRecFn(fd: FunDef): Bool = match fd.fnFvs {
+    Cons(_, _) -> false,
+    Nil -> {
+        let (_, _, coreValBody, _) = decomposeFnContractsForTailRec(fd.fnBody);
+        hasSelfTailCall(fd.fnName, listLen(fd.fnParams), coreValBody)
+    },
+}
+
+// Post-Perceus `-O2` deferred-drop `joinrec` lowering (`core.rc` SSOT):
+// Inspects already-computed `postRcFns` from the primary (parallel/serial) Perceus pass
+// on direct self-tail-recursive non-TRMC functions (zero duplicate borrow/origin prediction
+// and zero extra serial Perceus pass). If Perceus actually emitted a post-call `TmRcDrop` /
+// token release after a self-tail-call AND `trForeignPtrBackedgeSafe` holds, lowers the
+// original `FunDef` to `joinrec`. Returns `(prog, loweredSet)` so `core.rc` selectively
+// re-transforms only affected functions via `rcDeferredTailRecReusePrecomputed`.
+pub def lowerDeferredDropTailRecInCoreRc(
+    prog: CoreProgram,
+    postRcFns: Map String FunDef,
+    clsCtx: RcClassifyCtx,
+    borrows: RcBorrowTable
+): (CoreProgram, Map String Bool) = {
+    let ptrMemo: Map String Bool = mapNew();
+    let nextIdCell = cell 100000;
+    let nextId = () -> {
+        let id = @nextIdCell;
+        nextIdCell <- id + 1;
+        id
+    };
+    let lookupFn = (fnm: String) -> mapGet(prog.coreFns, fnm);
+    let loweredRev: Cell (List (String, FunDef)) = cell Nil;
+    let loweredSet: Map String Bool = mapNew();
+    forEach(prog.coreFnNames, nm ->
+        forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->
+            match fd.fnFvs {
+                Cons(_, _) -> (),
+                Nil -> {
+                    let (_, _, coreValBody, ensResOpt) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let ensResName = match ensResOpt {
+                        Some((rvd, _)) -> Some(rvd.vname),
+                        None -> None,
+                    };
+                    let paramCount = listLen(fd.fnParams);
+                    if (hasSelfTailCall(nm, paramCount, coreValBody)) {
+                        forEach(mapGet(postRcFns, nm), (rcFd: FunDef) -> {
+                            let hasPostCallDrop = trPostPerceusHasDropAfterSelfTail(nm, paramCount, ensResName, rcFd.fnBody);
+                            let fpSafe = trForeignPtrBackedgeSafe(clsCtx, ptrMemo, nm, fd.fnParams, coreValBody);
+                            if (rcTailRecO2ShouldLower(false, false, false, false, hasPostCallDrop, fpSafe)
+                                && !isUncontractedTrmcCandidate(prog.coreAdtReg, lookupFn, prog.coreExterns, fd)) {
+                                let pinnedMask = mapGet(borrows.rbtFnPinnedBorrowed, nm) ?? Nil;
+                                forEach(tryLowerTailRecFnWithCounter(nextId, pinnedMask, fd, false, true), trFd -> {
+                                    loweredRev <- Cons((nm, trFd), @loweredRev);
+                                    mapInsert(loweredSet, nm, true)
+                                })
+                            }
+                        })
+                    }
+                },
+            }
+        )
+    );
+    forEach(@loweredRev, ((nm, trFd)) -> mapInsert(prog.coreFns, nm, trFd));
+    (prog, loweredSet)
+}
+
 pub def lowerTailRecInProgramFns(
     ctx: KCtx,
     fns: Map String FunDef,
@@ -726,21 +1117,30 @@ pub def lowerTailRecInProgramFns(
     let lowered: Map String Bool = mapNew();
     forEach(fnNames, nm ->
         forEach(mapGet(fns, nm), (fd: FunDef) ->
-            if (!isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
-                let allowO2 =
-                    if (!o2Selective) true
-                    else rcTailRecO2ShouldLower(
-                        trHasContainerParam(fd.fnParams),
-                        trHasIndexedAccess(fd.fnBody),
-                        trHasShortCircuitSelfCall(nm, listLen(fd.fnParams), fd.fnBody),
-                        trHasLocalArrayAlloc(fd.fnBody)
-                    );
-                if (allowO2) {
-                    forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
-                        mapInsert(fns, nm, trFd);
-                        mapInsert(lowered, nm, true)
-                    })
-                }
+            match fd.fnFvs {
+                Cons(_, _) -> (),
+                Nil -> {
+                    let (_, _, coreValBody, _) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let paramCount = listLen(fd.fnParams);
+                    if (hasSelfTailCall(nm, paramCount, coreValBody)
+                        && !isUncontractedTrmcCandidate(ctx.kAdtReg, lookupFn, externs, fd)) {
+                        let allowO2 =
+                            if (!o2Selective) true
+                            else {
+                                let hasCont = trHasContainerParam(fd.fnParams);
+                                let hasIdx = if (hasCont) trHasIndexedAccess(coreValBody) else false;
+                                let hasSc = if (hasCont && hasIdx) trHasShortCircuitSelfCall(nm, paramCount, coreValBody) else false;
+                                let hasArr = if (hasCont && hasIdx && !hasSc) trHasLocalArrayAlloc(coreValBody) else false;
+                                rcTailRecO2ShouldLower(hasCont, hasIdx, hasSc, hasArr, false, false)
+                            };
+                        if (allowO2) {
+                            forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
+                                mapInsert(fns, nm, trFd);
+                                mapInsert(lowered, nm, true)
+                            })
+                        }
+                    }
+                },
             }
         )
     );

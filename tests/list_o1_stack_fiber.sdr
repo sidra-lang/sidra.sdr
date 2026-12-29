@@ -1,0 +1,344 @@
+// 128 KiB Fiber Stack O(1)-Stack & TRMC Interaction Regression Suite
+//
+// Verifies that `std.list`, `Mappable`, `Filterable`, `Foldable`, `std.conc.parRange`,
+// fused list pipelines, and custom TRMC functions with `scope-let` temporary strings,
+// local `Cell` projections, or boxed-struct field projections all run in O(1) stack on
+// the default 128 KiB `fiberSpawn` stack for 15,000+ elements with exact ordering.
+
+use std.list.{listLen, listRev, listAppend, listMap, listFilter, listFold, listAny, listAll, listNth}
+use std.control.{map, filter, foldl, forEach, findMap}
+use std.vec.{Vec, vecWithCap, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapInsert, mapLen, mapGet}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesPushStr, bytesToString, immBytesFromString, immBytesLen}
+use std.conc.{fiberSpawn, fiberAwait, parRange}
+use std.option.{Option, Some, None}
+use std.str.{intToStr}
+use sys.env.{argCount}
+use sys.ffi.{foreignAlloc, ptrFromInt}
+
+data Row {
+    id: Int,
+    name: String,
+}
+
+data BoxPair {
+    first: String,
+    second: String,
+}
+
+def makeBoxPair(s: String): BoxPair = BoxPair { first: s + "1", second: s + "2" }
+
+def buildRows(n: Int): List Row =
+    for (i = n, acc: List Row = Nil) {
+        if (i > 0) continue(i - 1, Cons(Row { id: i, name: "r" + intToStr(i) }, acc))
+        else acc
+    }
+
+def buildInts(n: Int): List Int =
+    for (i = n, acc: List Int = Nil) {
+        if (i > 0) continue(i - 1, Cons(i, acc))
+        else acc
+    }
+
+def headAndLastInt(xs: List Int): (Int, Int) = match xs {
+    Nil -> (-1, -1),
+    Cons(h, t) -> {
+        let last = for (cur = t, v = h) {
+            match cur {
+                Nil -> v,
+                Cons(x, rest) -> continue(rest, x),
+            }
+        };
+        (h, last)
+    },
+}
+
+def headAndLastStr(xs: List String): (String, String) = match xs {
+    Nil -> ("", ""),
+    Cons(h, t) -> {
+        let last = for (cur = t, v = h) {
+            match cur {
+                Nil -> v,
+                Cons(x, rest) -> continue(rest, x),
+            }
+        };
+        (h, last)
+    },
+}
+
+def sumAndEndsImmBytesLen(xs: List ImmBytes): (Int, Int, Int) = match xs {
+    Nil -> (0, -1, -1),
+    Cons(h, t) -> {
+        let firstLen = immBytesLen(h);
+        let (total, lastLen) = for (cur = t, acc = firstLen, last = firstLen) {
+            match cur {
+                Nil -> (acc, last),
+                Cons(x, rest) -> {
+                    let lx = immBytesLen(x);
+                    continue(rest, acc + lx, lx)
+                },
+            }
+        };
+        (total, firstLen, lastLen)
+    },
+}
+
+// Custom user-written TRMC functions covering the three compiler TRMC interaction cases:
+// 1. Top-level `scope-let` temporary String inside a TRMC arm
+def customTrmcScopedStr(xs: List Row): List String = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> {
+        let low = h.name + "_low";
+        Cons(strSlice(low, 0, 2), customTrmcScopedStr(t))
+    },
+}
+
+// 2. Local `Cell` projected via `@c` across the recursive TRMC call
+def customTrmcLocalCell(xs: List Row, suf: String): List String = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> {
+        let c = cell (h.name + suf);
+        Cons(@c, customTrmcLocalCell(t, suf))
+    },
+}
+
+// 3. Local boxed-struct field projection `bx.first` across the recursive TRMC call
+def customTrmcLocalProj(xs: List Row): List String = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> {
+        let bx = makeBoxPair(h.name);
+        Cons(bx.first, customTrmcLocalProj(t))
+    },
+}
+
+// 4. Local `ImmArray` projection (`immArrayGet`) across a chained let + recursive TRMC call
+def customTrmcLocalImmArray(xs: List Row): List String = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> {
+        let a = arrayFreeze(arrayNew(2, "arr_" + h.name));
+        let y = immArrayGet(a, 1);
+        let rest = customTrmcLocalImmArray(t);
+        Cons(y, rest)
+    },
+}
+
+def runDynamicListMap(xs: List Row, flag: Bool, suf: String): List String = {
+    let f: Row -> String =
+        if (flag) ((r: Row) -> r.name + suf)
+        else ((r: Row) -> {
+            let b = bytesNew();
+            bytesPushStr(b, r.name);
+            bytesPushStr(b, suf);
+            bytesToString(b)
+        });
+    listMap(xs, f)
+}
+
+def runDynamicListFilter(xs: List Row, flag: Bool): List Row = {
+    let p: Row -> Bool =
+        if (flag) ((r: Row) -> r.id % 2 == 0)
+        else ((r: Row) -> {
+            let b = bytesNew();
+            bytesPushStr(b, r.name);
+            let _ = bytesToString(b);
+            r.id % 2 == 0
+        });
+    listFilter(xs, p)
+}
+
+pub def main(): Void = {
+    let n = 15000;
+    let flag = argCount() > 100;
+    let rows = buildRows(n);
+    let ints = buildInts(n);
+
+    // Execute every collection primitive on the default 128 KiB `fiberSpawn` stack.
+    let fut = fiberSpawn(() -> {
+        // 1. `std.list.listMap` with Bytes (ForeignPtr), Cell, scope-let String, and dynamic closure
+        let mBytes = listMap(rows, (r: Row) -> {
+            let b = bytesNew();
+            bytesPushStr(b, r.name);
+            bytesPushStr(b, "!");
+            bytesToString(b)
+        });
+        let mCell = listMap(rows, (r: Row) -> {
+            let c = cell (r.name + "?");
+            @c
+        });
+        let mScoped = listMap(rows, (r: Row) -> {
+            let tmp = r.name + "_tmp";
+            strLen(tmp)
+        });
+        let mDyn = runDynamicListMap(rows, flag, ":");
+
+        // 2. `std.list.listFilter` with Bytes (ForeignPtr), Cell, scope-let String, and dynamic predicate
+        let fBytes = listFilter(rows, (r: Row) -> {
+            let b = bytesNew();
+            bytesPushStr(b, r.name);
+            let s = bytesToString(b);
+            strLen(s) > 0 && r.id % 2 == 0
+        });
+        let fDyn = runDynamicListFilter(rows, flag);
+
+        // 3. `std.list.listAppend` (15k + 15k + Nil edge cases)
+        let app = listAppend(ints, ints);
+        let appNilR = listAppend(ints, Nil);
+        let appNilL = listAppend(Nil, ints);
+
+        // 4. `Mappable` (`map`) across List, Vec, MutArray, ImmArray, Map
+        let mapList = map(rows, (r: Row) -> {
+            let b = bytesNew();
+            bytesPushStr(b, r.name);
+            bytesToString(b)
+        });
+        let v: Vec Int = vecWithCap(n);
+        for (i = 0) {
+            if (i < n) {
+                vecPush(v, i + 1);
+                continue(i + 1)
+            }
+        };
+        let mapVec = map(v, (x: Int) -> x * 2);
+        let fltVec = filter(v, (x: Int) -> x % 2 == 0);
+        let ma: MutArray Int = arrayNewZeroed(n);
+        for (i = 0) {
+            if (i < n) {
+                arraySet(ma, i, i + 1);
+                continue(i + 1)
+            }
+        };
+        let mapMa = map(ma, (x: Int) -> x + 3);
+        let ia = arrayFreeze(ma);
+        let mapIa = map(ia, (x: Int) -> x + 5);
+        let mp: Map Int Int = mapNew();
+        for (i = 0) {
+            if (i < 4000) {
+                mapInsert(mp, i, i + 1);
+                continue(i + 1)
+            }
+        };
+        let mapMp = map(mp, (x: Int) -> x * 3);
+
+        // 5. `Filterable List` & `Foldable List` + `std.list.{listFold, listAny, listAll, listNth, listRev}`
+        let fltList = filter(ints, (x: Int) -> x % 3 == 0);
+        let foldSum = foldl(ints, 0, (acc: Int, x: Int) -> acc + x);
+        let feSum = cell 0;
+        forEach(ints, (x: Int) -> feSum <- @feSum + x);
+        let fmRes = findMap(ints, (x: Int) -> if (x == n) Some(x) else None);
+        let anyHit = listAny(ints, (x: Int) -> x == n);
+        let allPos = listAll(ints, (x: Int) -> x > 0);
+        let nthLast = listNth(ints, n - 1);
+        let revInts = listRev(ints);
+
+        // 6. Fused list pipeline (`listMap(listFilter(...))`) with temp String & Cell
+        let fused = listMap(
+            listFilter(rows, (r: Row) -> {
+                let tag = r.name + "_f";
+                strLen(tag) > 0 && r.id % 2 == 1
+            }),
+            (r: Row) -> {
+                let c = cell (r.name + "_m");
+                @c
+            }
+        );
+
+        // 7. `std.conc.parRange` (exercises `concatChunkLists` in O(1) stack)
+        let pr = parRange(0, n, (i: Int) -> i + 1);
+
+        // 7b. `ForeignPtr`-bearing `ImmBytes` elements across `listMap`, `parRange`, `listFilter`, `listAppend`
+        // Exercises `revLoop<ImmBytes>` under `-O2` (Perceus defers `ForeignPtr` drops after returning calls,
+        // so Core `-O2` tailrec lowering must lower `revLoop<ImmBytes>` to a `joinrec` loop).
+        let mImmBytes = listMap(ints, (i: Int) ->
+            if (i == 1) immBytesFromString("a")
+            else if (i == n) immBytesFromString("abcd")
+            else immBytesFromString("abc")
+        );
+        let prImmBytes = parRange(0, n, (i: Int) ->
+            if (i == 0) immBytesFromString("ab")
+            else if (i == n - 1) immBytesFromString("abcde")
+            else immBytesFromString("abc")
+        );
+        let fImmBytes = listFilter(mImmBytes, (b: ImmBytes) -> immBytesLen(b) >= 1);
+        let aImmBytes = listAppend(mImmBytes, [immBytesFromString("xyz")]);
+        let (mIbSum, mIbFirst, mIbLast) = sumAndEndsImmBytesLen(mImmBytes);
+        let (prIbSum, prIbFirst, prIbLast) = sumAndEndsImmBytesLen(prImmBytes);
+        let (fIbSum, fIbFirst, fIbLast) = sumAndEndsImmBytesLen(fImmBytes);
+        let (aIbSum, aIbFirst, aIbLast) = sumAndEndsImmBytesLen(aImmBytes);
+
+        // 7c. Whole owner-carrying `(Ptr, ForeignPtr)` & `(Ptr, ImmBytes)` tuples across `listMap`
+        // Exercises `revLoop<(Ptr, ForeignPtr)>` and `revLoop<(Ptr, ImmBytes)>` at 128 KiB fiber stack.
+        let mPtrFp = listMap(ints, (i: Int) -> match ptrFromInt(i) {
+            Some(p) -> (p, foreignAlloc(1)),
+            None -> panic("zero"),
+        });
+        let mPtrIb = listMap(ints, (i: Int) -> match ptrFromInt(i) {
+            Some(p) -> (p, immBytesFromString("a")),
+            None -> panic("zero"),
+        });
+
+        // 8. Custom TRMC functions with scope-let String, local Cell, boxed-struct projection, and ImmArray projection
+        let tScoped = customTrmcScopedStr(rows);
+        let tCell = customTrmcLocalCell(rows, "#");
+        let tProj = customTrmcLocalProj(rows);
+        let tArr = customTrmcLocalImmArray(rows);
+
+        // 9. Exact left-to-right side-effect order checks for `listMap` and `listFilter`
+        let mapOrder = cell 0;
+        let smallMap = listMap([1, 2, 3, 4], (x: Int) -> {
+            mapOrder <- @mapOrder * 10 + x;
+            x * 10
+        });
+        let fltOrder = cell 0;
+        let smallFlt = listFilter([1, 2, 3, 4], (x: Int) -> {
+            fltOrder <- @fltOrder * 10 + x;
+            x % 2 == 0
+        });
+
+        let (mFirst, mLast) = headAndLastStr(mBytes);
+        let (mcFirst, mcLast) = headAndLastStr(mCell);
+        let (mdFirst, mdLast) = headAndLastStr(mDyn);
+        let (mlFirst, mlLast) = headAndLastStr(mapList);
+        let (aFirst, aLast) = headAndLastInt(app);
+        let (rFirst, rLast) = headAndLastInt(revInts);
+        let (prFirst, prLast) = headAndLastInt(pr);
+        let (smFirst, smLast) = headAndLastInt(smallMap);
+        let (sfFirst, sfLast) = headAndLastInt(smallFlt);
+        let (taFirst, taLast) = headAndLastStr(tArr);
+        let expectedSum = n * (n + 1) / 2;
+
+        let ok =
+            listLen(mBytes) == n && mFirst == "r1!" && mLast == "r15000!"
+            && listLen(mCell) == n && mcFirst == "r1?" && mcLast == "r15000?"
+            && listLen(mScoped) == n
+            && listLen(mDyn) == n && mdFirst == "r1:" && mdLast == "r15000:"
+            && listLen(fBytes) == n / 2
+            && listLen(fDyn) == n / 2
+            && listLen(app) == n * 2 && aFirst == 1 && aLast == n
+            && listLen(appNilR) == n && listLen(appNilL) == n
+            && listLen(mapList) == n && mlFirst == "r1" && mlLast == "r15000"
+            && vecLen(mapVec) == n && vecGetOr(mapVec, 0, -1) == 2 && vecGetOr(mapVec, n - 1, -1) == n * 2
+            && vecLen(fltVec) == n / 2
+            && arrayLen(mapMa) == n && arrayGet(mapMa, 0) == 4 && arrayGet(mapMa, n - 1) == n + 3
+            && immArrayLen(mapIa) == n && immArrayGet(mapIa, 0) == 6 && immArrayGet(mapIa, n - 1) == n + 5
+            && mapLen(mapMp) == 4000 && (match mapGet(mapMp, 3999) { Some(v0) -> v0 == 12000, None -> false })
+            && listLen(fltList) == n / 3
+            && foldSum == expectedSum && @feSum == expectedSum
+            && (match fmRes { Some(v0) -> v0 == n, None -> false })
+            && anyHit && allPos
+            && (match nthLast { Some(v0) -> v0 == n, None -> false })
+            && listLen(revInts) == n && rFirst == n && rLast == 1
+            && listLen(fused) == n / 2
+            && listLen(pr) == n && prFirst == 1 && prLast == n
+            && mIbSum == (n - 2) * 3 + 1 + 4 && mIbFirst == 1 && mIbLast == 4 && listLen(mImmBytes) == n
+            && prIbSum == (n - 2) * 3 + 2 + 5 && prIbFirst == 2 && prIbLast == 5 && listLen(prImmBytes) == n
+            && fIbSum == (n - 2) * 3 + 1 + 4 && fIbFirst == 1 && fIbLast == 4
+            && aIbSum == (n - 2) * 3 + 1 + 4 + 3 && aIbFirst == 1 && aIbLast == 3
+            && listLen(mPtrFp) == n && listLen(mPtrIb) == n
+            && listLen(tScoped) == n && listLen(tCell) == n && listLen(tProj) == n
+            && listLen(tArr) == n && taFirst == "arr_r1" && taLast == "arr_r15000"
+            && @mapOrder == 1234 && smFirst == 10 && smLast == 40
+            && @fltOrder == 1234 && sfFirst == 2 && sfLast == 4;
+        if (ok) "LIST_O1_FIBER_OK" else "LIST_O1_FIBER_FAIL"
+    });
+    printLn(fiberAwait(fut))
+}
