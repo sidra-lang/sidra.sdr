@@ -12,23 +12,19 @@ use sys.fs.{mkdirAll, isDir, removeFile}
 use sys.proc.{command, runTimeout, Exited}
 use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use host_path.sidraHomeDir
-use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, hostFlockOpen, hostFlockClose, resolveWorkerMaxJobs}
+use host_ffi.{hostGetPid, hostRealpath, hostWriteExcl, hostFlockOpen, hostFlockClose, hostFdSoftLimit, resolveWorkerMaxJobs}
 use cache_store.{
     sidraVerifyLockDir, sfStripePath,
     VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
     VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit, shouldPublishVerifyProof,
-    KeyClaimAction, KcaHit, KcaJoinInProcessDup, KcaReuseStripe, KcaDeferBudget,
-    KcaAcquired, KcaDeferBusy, KcaDirectUncached, planKeyClaimStep,
+    computeVerifyWaveFdBudget,
+    PreLockAction, PlaHit, PlaJoinInProcessDup, PlaReuseStripe, PlaDeferBudget,
+    PlaTryAcquireNewStripe, PlaDirectUncached, planPreLockKeyClaim,
     WaveNextAction, WnaDone, WnaContinueImmediate, WnaWaitBusy, planWaveNextAction,
     SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
 }
 use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobLeafSolver}
 use verify.solver.session.{ProofEntry, proofKey, hasProof, publishProof}
-
-/// Hard cap on simultaneously held per-wave Single-Flight stripe lock descriptors.
-/// Leaves ample descriptor headroom for solver inputs, pipes, Jobserver slots, and atomic
-/// proof publication even under restrictive `ulimit -n 64` or macOS default `ulimit -n 256`.
-def kMaxHeldVerifyStripes: Int = 24
 
 pub data Query {
     index: Int,
@@ -305,12 +301,22 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
     Nil -> Ok(mapNew()),
     _ -> {
         let maxJobs = resolveWorkerMaxJobs();
+        let rawSoftNofile = hostFdSoftLimit();
+        let softNofile =
+            if (rawSoftNofile < 1) 1
+            else if (rawSoftNofile > 1048576) 1048576
+            else rawSoftNofile;
+        let clampedReqW =
+            if (maxJobs < 1) 1
+            else if (maxJobs > 64) 64
+            else maxJobs;
+        let (waveWorkers, maxHeldStripes) = computeVerifyWaveFdBudget(softNofile, clampedReqW);
         let tmp = pathJoin(sidraHomeDir(), "tmp");
         mkdirAll(tmp)?;
         let results = mapNew();
         let anyCacheable = any(queries, (q: Query) -> match q.proofEntry { Some(_) -> true, None -> false });
         if (!anyCacheable) {
-            solveWaveDirect(queries, timeout, tmp, maxJobs, wantModel, results);
+            solveWaveDirect(queries, timeout, tmp, waveWorkers, wantModel, results);
             Ok(results)
         } else {
             let lockDir = sidraVerifyLockDir();
@@ -338,31 +344,19 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                     let sp = if (hasEntry && !cached0) sfStripePath(lockDir, pk) else "";
                     let stripeHeld = hasEntry && !cached0 && !sameKey && mapContains(heldStripes, sp);
                     let heldCnt = mapLen(heldStripes);
-                    let (tryAcq, tryBusy) =
-                        if (!hasEntry || cached0 || sameKey || stripeHeld || !dirOk || heldCnt >= kMaxHeldVerifyStripes) {
-                            (false, false)
-                        } else {
-                            let h = hostFlockOpen(sp, 3);
-                            if (h > 0) {
-                                mapInsert(heldStripes, sp, h);
-                                (true, false)
-                            } else if (h == 0) {
-                                (false, true)
-                            } else {
-                                (false, false)
-                            }
-                        };
-                    match planKeyClaimStep(hasEntry, cached0, sameKey, stripeHeld, heldCnt, kMaxHeldVerifyStripes, tryAcq, tryBusy) {
-                        KcaHit -> {
+                    // Pre-lock budget and eligibility are enforced strictly inside `planPreLockKeyClaim`
+                    // BEFORE any `hostFlockOpen` call (zero host-side budget checks).
+                    match planPreLockKeyClaim(hasEntry, cached0, sameKey, stripeHeld, dirOk, heldCnt, maxHeldStripes) {
+                        PlaHit -> {
                             maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
                             mapInsert(results, q.index, Unsat);
                             waveHits <- @waveHits + 1
                         },
-                        KcaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
+                        PlaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
                             Some(leaderIdx) -> dupJoinRev <- Cons((q.index, leaderIdx), @dupJoinRev),
                             None -> ownedRev <- Cons(q, @ownedRev),
                         },
-                        KcaReuseStripe ->
+                        PlaReuseStripe ->
                             if (hasProof(q.proofEntry)) {
                                 maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
                                 mapInsert(results, q.index, Unsat);
@@ -371,23 +365,31 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                 mapInsert(claimedKeyLeader, pk, q.index);
                                 ownedRev <- Cons(q, @ownedRev)
                             },
-                        KcaAcquired ->
-                            if (hasProof(q.proofEntry)) {
-                                maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                                mapInsert(results, q.index, Unsat);
-                                waveHits <- @waveHits + 1
+                        PlaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
+                        PlaDirectUncached -> directRev <- Cons(q, @directRev),
+                        PlaTryAcquireNewStripe -> {
+                            let h = hostFlockOpen(sp, 3);
+                            if (h > 0) {
+                                mapInsert(heldStripes, sp, h);
+                                if (hasProof(q.proofEntry)) {
+                                    maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                                    mapInsert(results, q.index, Unsat);
+                                    waveHits <- @waveHits + 1
+                                } else {
+                                    mapInsert(claimedKeyLeader, pk, q.index);
+                                    ownedRev <- Cons(q, @ownedRev)
+                                }
+                            } else if (h == 0) {
+                                busyDefRev <- Cons(q, @busyDefRev)
                             } else {
-                                mapInsert(claimedKeyLeader, pk, q.index);
-                                ownedRev <- Cons(q, @ownedRev)
-                            },
-                        KcaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
-                        KcaDeferBusy -> busyDefRev <- Cons(q, @busyDefRev),
-                        KcaDirectUncached -> directRev <- Cons(q, @directRev),
+                                directRev <- Cons(q, @directRev)
+                            }
+                        },
                     }
                 });
 
                 let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
-                solveWaveDirect(waveWork, timeout, tmp, maxJobs, wantModel, results);
+                solveWaveDirect(waveWork, timeout, tmp, waveWorkers, wantModel, results);
 
                 // Fan out leader results to any same-wave duplicate proof keys (0 extra solver checks).
                 forEach(listRev(@dupJoinRev), ((dupIdx, leaderIdx)) -> match mapGet(results, leaderIdx) {
@@ -435,7 +437,7 @@ def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (
                                 remaining <- nextDeferred
                             },
                             SfFallbackLocal -> {
-                                solveWaveDirect(nextDeferred, timeout, tmp, maxJobs, wantModel, results);
+                                solveWaveDirect(nextDeferred, timeout, tmp, waveWorkers, wantModel, results);
                                 remaining <- Nil
                             },
                             _ -> remaining <- nextDeferred,

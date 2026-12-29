@@ -1895,11 +1895,18 @@ def _submit_d1_tasks(
             ["--fn", "classifySolverAnswer"],
         ),
         (
-            "planKeyClaimStep_ignore_fd_budget",
+            "planPreLockKeyClaim_off_by_one_le",
             repo_root / "src" / "cache_store" / "cas_kernel.sdr",
-            "} else if (heldStripeCount >= maxHeldStripes) {\n    KcaDeferBudget",
-            "} else if (heldStripeCount >= maxHeldStripes) {\n    KcaDirectUncached",
-            ["--fn", "planKeyClaimStep"],
+            "} else if (heldStripeCount < maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            "} else if (heldStripeCount <= maxHeldStripes) {\n    PlaTryAcquireNewStripe",
+            ["--fn", "planPreLockKeyClaim"],
+        ),
+        (
+            "computeVerifyWaveFdBudget_exceeds_nofile",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "    let maxStripes =\n        if (remForStripes < 1) 1\n        else if (remForStripes > 24) 24\n        else remForStripes;",
+            "    let maxStripes = 24;",
+            ["--fn", "computeVerifyWaveFdBudget"],
         ),
         (
             "vacDecideNextStep_drop_unk_retry",

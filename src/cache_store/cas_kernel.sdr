@@ -107,70 +107,95 @@ pub verified def planCacheGcRoots(
     }
 }
 
-/// Bounded-window per-key Single-Flight claim action before verify solver batching.
-pub data KeyClaimAction {
+/// Compute joint `(waveWorkers, maxHeldStripes)` budget for one verify wave from the process
+/// soft `RLIMIT_NOFILE` limit and requested worker count.
+///
+/// Accounts for `10` base process/temp fds plus `6` fds per concurrent solver worker (stdout/stderr
+/// pipes, Jobserver slot lock, temp `.smt2` input, atomic proof publish), guaranteeing:
+///   - `waveWorkers >= 1` and `waveWorkers <= requestedWorkers`
+///   - `maxHeldStripes >= 1` and `maxHeldStripes <= 24`
+///   - For every `softNofile >= 17`: `10 + waveWorkers * 6 + maxHeldStripes <= softNofile`
+///   - On standard limits (`softNofile >= 256`, `requestedWorkers <= 8`): full `(requestedWorkers, 24)`.
+pub verified def computeVerifyWaveFdBudget(
+    softNofile: Int,
+    requestedWorkers: Int
+): (Int, Int)
+    requires softNofile >= 1 && softNofile <= 1048576
+    requires requestedWorkers >= 1 && requestedWorkers <= 64
+    ensures r -> match r {
+        (waveW, maxStripes) ->
+            waveW >= 1 && waveW <= requestedWorkers
+            && maxStripes >= 1 && maxStripes <= 24
+            && (softNofile >= 17 ==> (10 + waveW * 6 + maxStripes <= softNofile))
+            && (softNofile >= 256 && requestedWorkers <= 8 ==> (waveW == requestedWorkers && maxStripes == 24))
+    }
+= {
+    let targetStripeReserve = if (softNofile >= 28) 12 else 1;
+    let availForWorkers = softNofile - 10 - targetStripeReserve;
+    let maxWByFd = if (availForWorkers < 6) 1 else availForWorkers / 6;
+    let waveW = if (requestedWorkers < maxWByFd) requestedWorkers else maxWByFd;
+    let remForStripes = softNofile - 10 - waveW * 6;
+    let maxStripes =
+        if (remForStripes < 1) 1
+        else if (remForStripes > 24) 24
+        else remForStripes;
+    (waveW, maxStripes)
+}
+
+/// Pre-lock decision action executed BEFORE calling `hostFlockOpen` on any new stripe lock.
+pub data PreLockAction {
     /// Proof already exists on disk — zero solver work, zero locks held.
-    KcaHit,
-    /// Identical proof key is already claimed in this wave — fan out leader's result with 0 new fd and 0 duplicate solver work.
-    KcaJoinInProcessDup,
+    PlaHit,
+    /// Identical proof key is already claimed in this wave — fan out leader's result with 0 new fd and 0 duplicate checks.
+    PlaJoinInProcessDup,
     /// Stripe is already held in this wave (distinct key colliding on the same stripe) — enqueue with 0 new fd.
-    KcaReuseStripe,
+    PlaReuseStripe,
     /// Per-wave stripe fd budget (`heldStripeCount >= maxHeldStripes`) reached — defer to next wave with 0 new fd.
-    KcaDeferBudget,
-    /// New stripe lock acquired non-blockingly under budget — enqueue in this wave (`heldStripeCount + 1 <= maxHeldStripes`).
-    KcaAcquired,
-    /// New stripe lock currently held by another process — defer to wait set without holding any lock for it.
-    KcaDeferBusy,
-    /// No cache entry (`--no-cache` / `SIDRA_NO_CAS=1` / bounded-ADT) or lock I/O error — solve directly unshared.
-    KcaDirectUncached,
+    PlaDeferBudget,
+    /// Budget verified (`heldStripeCount < maxHeldStripes`) and lock dir ready — host may attempt non-blocking open.
+    PlaTryAcquireNewStripe,
+    /// No cache entry (`--no-cache` / `SIDRA_NO_CAS=1` / bounded-ADT) or lock dir unavailable — solve directly unshared.
+    PlaDirectUncached,
 } : Eq
 
-/// Single source of truth for bounded-window per-key Single-Flight claiming prior to batching.
-/// Invariants:
-///   1. Simultaneous held stripe descriptors NEVER exceed `maxHeldStripes` (`KcaDeferBudget` halts new opens).
-///   2. Same-wave duplicate proof keys return `KcaJoinInProcessDup` (0 new fd, 0 duplicate solver checks).
-///   3. Already-held stripes return `KcaReuseStripe` (0 new fd).
-///   4. Busy stripes NEVER block while holding other stripes (`KcaDeferBusy`).
-///   5. `KcaAcquired` ONLY occurs when `heldStripeCount < maxHeldStripes` and non-blocking acquire succeeded.
-pub verified def planKeyClaimStep(
+/// Single source of truth executed BEFORE opening any new stripe descriptor.
+/// Proves unconditionally (without relying on caller preconditions on budget) that
+/// `PlaTryAcquireNewStripe` is ONLY returned when `heldStripeCount < maxHeldStripes` and `lockDirReady` holds.
+pub verified def planPreLockKeyClaim(
     hasEntry: Bool,
     cacheHit: Bool,
     sameKeyAlreadyClaimed: Bool,
     stripeAlreadyHeld: Bool,
+    lockDirReady: Bool,
     heldStripeCount: Int,
-    maxHeldStripes: Int,
-    lockAcquired: Bool,
-    lockBusy: Bool
-): KeyClaimAction
+    maxHeldStripes: Int
+): PreLockAction
     requires heldStripeCount >= 0 && heldStripeCount <= 4096
-    requires maxHeldStripes >= 1 && maxHeldStripes <= 64
-    requires !(lockAcquired && lockBusy)
-    requires heldStripeCount >= maxHeldStripes ==> (!lockAcquired && !lockBusy)
-    ensures r -> (!hasEntry ==> r == KcaDirectUncached)
-    ensures r -> ((hasEntry && cacheHit) ==> r == KcaHit)
-    ensures r -> ((hasEntry && !cacheHit && sameKeyAlreadyClaimed) ==> r == KcaJoinInProcessDup)
-    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && stripeAlreadyHeld) ==> r == KcaReuseStripe)
-    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount >= maxHeldStripes) ==> r == KcaDeferBudget)
-    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && lockAcquired) ==> r == KcaAcquired)
-    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && !lockAcquired && lockBusy) ==> r == KcaDeferBusy)
-    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && heldStripeCount < maxHeldStripes && !lockAcquired && !lockBusy) ==> r == KcaDirectUncached)
-    ensures r -> ((r == KcaAcquired) ==> heldStripeCount + 1 <= maxHeldStripes)
+    requires maxHeldStripes >= 1 && maxHeldStripes <= 24
+    ensures r -> (!hasEntry ==> r == PlaDirectUncached)
+    ensures r -> ((hasEntry && cacheHit) ==> r == PlaHit)
+    ensures r -> ((hasEntry && !cacheHit && sameKeyAlreadyClaimed) ==> r == PlaJoinInProcessDup)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && stripeAlreadyHeld) ==> r == PlaReuseStripe)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && !lockDirReady) ==> r == PlaDirectUncached)
+    ensures r -> ((hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld && lockDirReady && heldStripeCount >= maxHeldStripes) ==> r == PlaDeferBudget)
+    ensures r -> ((r == PlaTryAcquireNewStripe) ==> (
+        hasEntry && !cacheHit && !sameKeyAlreadyClaimed && !stripeAlreadyHeld
+        && lockDirReady && heldStripeCount < maxHeldStripes
+    ))
 = if (!hasEntry) {
-    KcaDirectUncached
+    PlaDirectUncached
 } else if (cacheHit) {
-    KcaHit
+    PlaHit
 } else if (sameKeyAlreadyClaimed) {
-    KcaJoinInProcessDup
+    PlaJoinInProcessDup
 } else if (stripeAlreadyHeld) {
-    KcaReuseStripe
-} else if (heldStripeCount >= maxHeldStripes) {
-    KcaDeferBudget
-} else if (lockAcquired) {
-    KcaAcquired
-} else if (lockBusy) {
-    KcaDeferBusy
+    PlaReuseStripe
+} else if (!lockDirReady) {
+    PlaDirectUncached
+} else if (heldStripeCount < maxHeldStripes) {
+    PlaTryAcquireNewStripe
 } else {
-    KcaDirectUncached
+    PlaDeferBudget
 }
 
 /// Post-wave scheduling decision after releasing all held stripe descriptors from the current wave.

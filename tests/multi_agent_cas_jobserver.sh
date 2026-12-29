@@ -485,6 +485,29 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     d_fd64 = json.loads(r_fd64.stdout)
     assert d_fd64["ok"] is True and d_fd64["proved"] == 80 and d_fd64["failed"] == 0, d_fd64
 
+    # (i-b) Low-fd ulimit -n 64 with DEFAULT multi-worker parallelism (unset SIDRA_JOBS & SIDRA_MAX_GLOBAL_JOBS)
+    #       3 consecutive fresh cold roots with real Z3 must ALL pass with zero EMFILE!
+    for run_idx in range(3):
+        def_cache = tmp / f"lowfd_def_cas_{run_idx}"
+        def_js = tmp / f"lowfd_def_js_{run_idx}"
+        def_env = dict(os.environ,
+            SIDRA_CACHE_DIR=str(def_cache), SIDRA_JOBSERVER_DIR=str(def_js),
+            SIDRA_CACHE_NO_AUTO_GC="1",
+        )
+        for k in ("XDG_CACHE_HOME", "SIDRA_NO_CAS", "SIDRA_JOBS", "SIDRA_MAX_GLOBAL_JOBS"):
+            def_env.pop(k, None)
+        r_fd64_def = subprocess.run(
+            [str(sidra_bin), "verify", "--no-project", "--json", "--solver", real_z3, str(lowfd_src)],
+            cwd=tmp, env=def_env, capture_output=True, text=True, timeout=90,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, max(64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))),
+        )
+        assert r_fd64_def.returncode == 0, (
+            f"Final P1 regression at ulimit -n 64 default-parallel run {run_idx + 1}/3:\n"
+            f"{r_fd64_def.stdout}\n{r_fd64_def.stderr}"
+        )
+        d_fd64_def = json.loads(r_fd64_def.stdout)
+        assert d_fd64_def["ok"] is True and d_fd64_def["proved"] == 80 and d_fd64_def["failed"] == 0, d_fd64_def
+
     # (ii) macOS default ulimit -n 256 with 300 distinct cold VCs (single worker, single global slot)
     lots300_src = tmp / "lots300.sdr"
     make_n_cold_vcs(lots300_src, 300)
