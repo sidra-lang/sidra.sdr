@@ -291,5 +291,238 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
     assert not list(cas.rglob("cmod_*.sdrmeta")), "cmod files should be cleaned by `cache clean --proj`"
     print("PASS [t6_cache_status_gc_clean_governance]")
 
+    # =========================================================================
+    # 7. Cross-mode stage safety: `build --dev` TypedOnly `bmod` NEVER satisfies
+    #    `sidra check` CoreChecked stage (`fnPtrTyped(local)` & dup `resume`)
+    # =========================================================================
+    core_cases = [
+        (
+            "fnptr_local",
+            "use sys.ffi.fnPtrTyped\n"
+            "def main(): Void = { let f = (x: Int) -> x + 1; let _ = fnPtrTyped(f); () }\n",
+            [],
+            "top-level or extern",
+        ),
+        (
+            "dup_resume",
+            "effect Ask { ask(): Int }\n"
+            "def runAsk(): Int = handle { let x = ask(); x + 1 } with {\n"
+            "    ask() -> { let a = resume(1); let b = resume(2); a + b }\n"
+            "}\n"
+            "def main(): Void = { let _ = runAsk(); () }\n",
+            ["-Wno-all"],
+            "resume",
+        ),
+    ]
+    for case_name, main_src, extra_flags, expected_err in core_cases:
+        for jobs in ("1", "4"):
+            for bmod_mode in ("keep", "drop"):
+                cdir = tmp / f"t7_{case_name}_j{jobs}_{bmod_mode}"
+                ccas = cdir / "cas"
+                cenv = make_env(home, ccas, {"SIDRA_JOBS": jobs})
+                wt_a = cdir / "wt_a"
+                wt_b = cdir / "wt_b"
+                for w in (wt_a, wt_b):
+                    (w / "src").mkdir(parents=True, exist_ok=True)
+                    (w / "sidra.toml").write_text(
+                        f'name = "t7_{case_name}"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+                        encoding="utf-8",
+                    )
+                    (w / "src" / "main.sdr").write_text(main_src, encoding="utf-8")
+                rb = run_cmd(
+                    [str(sidra_bin), "build", "--dev", *extra_flags, "--runtime", str(sidra_rt), "-o", str(cdir / f"app{exe_ext}")],
+                    cwd=wt_a,
+                    env=cenv,
+                    check=False,
+                )
+                assert rb.returncode != 0, f"{case_name} j={jobs}: build --dev must reject invalid Core program"
+                if bmod_mode == "drop":
+                    for f in ccas.rglob("bmod_*.sdrbuild"):
+                        f.unlink()
+                rc1 = run_cmd([str(sidra_bin), "check", *extra_flags], cwd=wt_b, env=cenv, check=False)
+                rc2 = run_cmd([str(sidra_bin), "check", *extra_flags], cwd=wt_b, env=cenv, check=False)
+                rc_nc = run_cmd([str(sidra_bin), "check", "--no-cache", *extra_flags], cwd=wt_b, env=cenv, check=False)
+                for label, res in (("check1", rc1), ("check2", rc2), ("check_nocache", rc_nc)):
+                    assert res.returncode != 0, (
+                        f"{case_name} j={jobs} bmod={bmod_mode} {label}: must fail Core check, got rc=0\n"
+                        f"stdout={res.stdout}\nstderr={res.stderr}"
+                    )
+                    assert expected_err in (res.stderr + res.stdout), (
+                        f"{case_name} j={jobs} bmod={bmod_mode} {label}: missing '{expected_err}' in output:\n"
+                        f"{res.stderr}\n{res.stdout}"
+                    )
+    print("PASS [t7_p1_build_dev_bmod_never_skips_check_core]")
+
+    # =========================================================================
+    # 8. ConceptQueryDep (`qdeps`) invalidation when an instance is deleted
+    #    under forced `cmod` probe (new file added so `.sdri` misses)
+    # =========================================================================
+    for jobs in ("1", "4"):
+        qdir = tmp / f"t8_qdeps_j{jobs}"
+        qcas = qdir / "cas"
+        qenv = make_env(home, qcas, {"SIDRA_JOBS": jobs})
+        qa = qdir / "wt_a"
+        qb = qdir / "wt_b"
+        for w in (qa, qb):
+            (w / "src").mkdir(parents=True, exist_ok=True)
+            (w / "sidra.toml").write_text(
+                'name = "t8_qdeps"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+                encoding="utf-8",
+            )
+            (w / "src" / "iface.sdr").write_text(
+                "pub concept Score a { def score(x: a): Int }\n"
+                "instance Score Int { def score(x: Int): Int = x + 1 }\n",
+                encoding="utf-8",
+            )
+            (w / "src" / "user.sdr").write_text(
+                "use iface.{Score, score}\n"
+                "pub def callScore(x: Int): Int = score(x)\n",
+                encoding="utf-8",
+            )
+            (w / "src" / "main.sdr").write_text(
+                "use user.callScore\n"
+                "def main(): Void = { let _ = callScore(41); () }\n",
+                encoding="utf-8",
+            )
+        run_cmd([str(sidra_bin), "check"], cwd=qa, env=qenv)
+        assert list(qcas.rglob("cmod_*.sdrmeta")), "expected cmod entry after cold check"
+
+        # Delete `instance Score Int` in qb and add a brand-new module so sdri misses and cmod is probed
+        (qb / "src" / "iface.sdr").write_text(
+            "pub concept Score a { def score(x: a): Int }\n",
+            encoding="utf-8",
+        )
+        (qb / "src" / "added.sdr").write_text(
+            "pub def extraVal(x: Int): Int = x * 2\n",
+            encoding="utf-8",
+        )
+        (qb / "src" / "main.sdr").write_text(
+            "use user.callScore\n"
+            "use added.extraVal\n"
+            "def main(): Void = { let _ = callScore(extraVal(20)); () }\n",
+            encoding="utf-8",
+        )
+        rq_cached = run_cmd([str(sidra_bin), "check"], cwd=qb, env=qenv, check=False)
+        rq_nc = run_cmd([str(sidra_bin), "check", "--no-cache"], cwd=qb, env=qenv, check=False)
+        assert rq_cached.returncode != 0 and rq_nc.returncode != 0, (
+            f"t8 j={jobs}: deleted instance must fail under cached check too! "
+            f"cached={rq_cached.returncode} nc={rq_nc.returncode}"
+        )
+    print("PASS [t8_qdeps_instance_deletion_invalidation]")
+
+    # =========================================================================
+    # 9. Concurrent ring write serialization (zero lost tips) & heterogeneous
+    #    3xA + 3xB cold Single-Flight deduplication
+    # =========================================================================
+    # 9a. 7 concurrent distinct worktrees writing chkring under shared base anchor
+    rdir = tmp / "t9_ring"
+    rcas = rdir / "cas"
+    renv = make_env(home, rcas)
+    r_base = rdir / "wt_base"
+    make_project(r_base, n_mods=8)
+    run_cmd([str(sidra_bin), "check"], cwd=r_base, env=renv)
+    r_workers = []
+    for i in range(1, 8):
+        w = rdir / f"wt_{i}"
+        make_project(w, n_mods=8)
+        mp = w / "src" / f"m{i}.sdr"
+        mp.write_text(mp.read_text(encoding="utf-8").replace(f"x + {i}", f"x + {i * 1000}"), encoding="utf-8")
+        r_workers.append(w)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
+        futs = [ex.submit(run_cmd, [str(sidra_bin), "check"], w, renv) for w in r_workers]
+        for fut in futs:
+            res = fut.result()
+            assert "check=sdri_hit dirty_mods=1 " in res.stderr, f"expected dirty_mods=1, got: {res.stderr}"
+    rings = list(rcas.rglob("chkring_*.ring"))
+    assert len(rings) == 1, f"expected 1 chkring file, found {len(rings)}"
+    ring_lines = [ln for ln in rings[0].read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    assert len(ring_lines) == 8, (
+        f"concurrent ring writers lost updates! expected 8 distinct entries (1 base + 7 tips), got {len(ring_lines)}"
+    )
+    assert len(set(ring_lines)) == 8, "duplicate entries in chkring after concurrent updates"
+
+    # 9b. Heterogeneous 3xA + 3xB concurrent cold check (same file list, different m1.sdr)
+    hdir = tmp / "t9_hetero"
+    hcas = hdir / "cas"
+    henv = make_env(home, hcas)
+    h_wts = []
+    for i in range(6):
+        w = hdir / f"wt_{i}"
+        make_project(w, n_mods=8)
+        if i >= 3:
+            mp = w / "src" / "m1.sdr"
+            mp.write_text(
+                "pub data TagB { TagB1, TagB2 }\n" + mp.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        h_wts.append(w)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(run_cmd, [str(sidra_bin), "check"], w, henv) for w in h_wts]
+        h_res = [fut.result() for fut in futs]
+    h_misses = sum(1 for r in h_res if "check=miss" in r.stderr)
+    h_sdri = sum(1 for r in h_res if "check=sdri_hit" in r.stderr)
+    h_exact = sum(1 for r in h_res if "check=hit" in r.stderr)
+    assert h_misses + h_sdri <= 2 and h_exact >= 4, (
+        f"heterogeneous 3xA+3xB cold SF should run at most 2 builds and >=4 exact hits, "
+        f"got miss={h_misses} sdri={h_sdri} exact={h_exact}:\n"
+        + "\n---\n".join(r.stderr for r in h_res)
+    )
+    print("PASS [t9_concurrent_ring_and_hetero_sf]")
+
+    # =========================================================================
+    # 10. Diamond DAG invalidation & ineligible module metric partition
+    #     (unannotated private helper counted in build_mod_skip, NOT miss)
+    # =========================================================================
+    ddir = tmp / "t10_diamond"
+    dcas = ddir / "cas"
+    denv = make_env(home, dcas)
+    dw0 = ddir / "wt_0"
+    dw1 = ddir / "wt_1"
+    for w in (dw0, dw1):
+        (w / "src").mkdir(parents=True, exist_ok=True)
+        (w / "sidra.toml").write_text(
+            'name = "t10_diamond"\nversion = "0.1.0"\nentry = "src/main.sdr"\n',
+            encoding="utf-8",
+        )
+        (w / "src" / "leaf.sdr").write_text("pub def leafVal(): Int = 10\n", encoding="utf-8")
+        (w / "src" / "left.sdr").write_text("use leaf.leafVal\npub def leftVal(): Int = leafVal() + 1\n", encoding="utf-8")
+        (w / "src" / "right.sdr").write_text("use leaf.leafVal\npub def rightVal(): Int = leafVal() + 2\n", encoding="utf-8")
+        (w / "src" / "priv_unann.sdr").write_text(
+            "def helperPriv(x) = x + 5\n"
+            "pub def fromPriv(n: Int): Int = helperPriv(n)\n",
+            encoding="utf-8",
+        )
+        (w / "src" / "main.sdr").write_text(
+            "use std.str.intToStr\n"
+            "use left.leftVal\n"
+            "use right.rightVal\n"
+            "use priv_unann.fromPriv\n"
+            "def main(): Void = {\n"
+            "    let bump = 0;\n"
+            "    printLn(intToStr(leftVal() + rightVal() + fromPriv(3) + bump))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+    db0 = ddir / f"b0{exe_ext}"
+    db1 = ddir / f"b1{exe_ext}"
+    db2 = ddir / f"b2{exe_ext}"
+    run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(db0)], cwd=dw0, env=denv)
+    assert run_cmd([str(db0)]).stdout.strip() == "31"
+
+    # Edit main.sdr in wt_0: leaf, left, right hit (3), main misses (1), priv_unann skipped (1)
+    mp0 = dw0 / "src" / "main.sdr"
+    mp0.write_text(mp0.read_text(encoding="utf-8").replace("let bump = 0;", "let bump = 9;"), encoding="utf-8")
+    rw_warm = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(db1)], cwd=dw0, env=denv)
+    assert run_cmd([str(db1)]).stdout.strip() == "40"
+    assert "build_mod_hit=3 build_mod_miss=1 build_mod_skip=1" in rw_warm.stderr, (
+        f"unannotated private helper must be counted in build_mod_skip (not miss), got: {rw_warm.stderr}"
+    )
+
+    # Edit leaf.sdr in sibling wt_1: diamond propagation updates both left & right
+    (dw1 / "src" / "leaf.sdr").write_text("pub def leafVal(): Int = 100\n", encoding="utf-8")
+    run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(db2)], cwd=dw1, env=denv)
+    assert run_cmd([str(db2)]).stdout.strip() == "211"
+    print("PASS [t10_chain_diamond_dag_and_ineligible_skip_count]")
+
 print("ALL multi_worktree_frontend_cas TESTS PASSED")
 PYEOF

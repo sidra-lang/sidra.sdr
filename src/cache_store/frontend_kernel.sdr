@@ -2,8 +2,29 @@
 //
 // Pure single source of truth wired directly into:
 //   - `src/query_cache.sdr` (frontend check/infer admission, multi-tip ring selection/retention,
-//     closure-scoped per-module CAS read/publish gating, and cold frontend Single-Flight gating)
+//     stage-gated closure-scoped per-module CAS 3-way classification & publish gating,
+//     post-Pass-6 divergence/fallback dispatch, and unified cold Single-Flight dispatch)
 //   - `verify/frontend_cas_protocol.sdr` (unbounded k-induction protocol proof over these kernels)
+
+/// Verification completion stage of a cached per-module frontend artifact.
+pub data ModCasStage {
+    /// Completed type inference + effect-tier lints (build path before Core lowering).
+    McsTypedOnly,
+    /// Completed type inference + full Core frontend checks (`lowerToCoreForCheck`).
+    McsCoreChecked,
+} : Eq
+
+/// Stage subsumption relation: `McsCoreChecked` satisfies both stages;
+/// `McsTypedOnly` NEVER satisfies `McsCoreChecked` (prevents `sidra check` from skipping
+/// Core-level checks such as `fnPtrTyped` top-level validation or single-shot `resume`).
+pub verified def modCasStageSatisfies(
+    artifactStage: ModCasStage,
+    requiredStage: ModCasStage
+): Bool
+    ensures r -> ((artifactStage == McsCoreChecked) ==> r)
+    ensures r -> ((requiredStage == McsTypedOnly) ==> r)
+    ensures r -> ((requiredStage == McsCoreChecked && artifactStage == McsTypedOnly) ==> !r)
+= artifactStage == McsCoreChecked || requiredStage == McsTypedOnly
 
 /// Top-level frontend CAS dispatch decision for `sidra check`.
 pub data FrontendCasDecision {
@@ -18,16 +39,18 @@ pub data FrontendCasDecision {
 } : Eq
 
 /// Single source of truth for frontend `sidra check` CAS dispatch.
-/// Soundness invariants:
+/// Soundness & completeness invariants:
 ///   1. Disabled cache, freestanding mode, or unsaved overlays ALWAYS bypass CAS (`FcdBypass`).
-///   2. Any compiler generation / fingerprint / flag mismatch NEVER yields `FcdExactHit` or `FcdIncrementalSdri`.
-///   3. `FcdExactHit` requires `compilerGenMatch && exactTreeHit`.
-///   4. `FcdIncrementalSdri` requires `1 <= dirtyModCount <= maxDirtyMods` and `cleanRootCount >= minCleanRootMods`.
+///   2. Absent/invalid cache key NEVER yields `FcdExactHit` or `FcdIncrementalSdri`.
+///   3. `FcdExactHit` iff enabled + valid key + `exactTreeHit`.
+///   4. `FcdIncrementalSdri` iff enabled + valid key + `!exactTreeHit` + `hasBaseSnap`
+///      + `1 <= dirtyModCount <= maxDirtyMods` + `cleanRootCount >= minCleanRootMods`.
+///   5. Otherwise `FcdFullWithModCas`.
 pub verified def frontendCasDecision(
     cacheEnabled: Bool,
     isFreestanding: Bool,
     hasOverlays: Bool,
-    compilerGenMatch: Bool,
+    hasValidCacheKey: Bool,
     exactTreeHit: Bool,
     hasBaseSnap: Bool,
     dirtyModCount: Int,
@@ -40,20 +63,24 @@ pub verified def frontendCasDecision(
     requires maxDirtyMods >= 1 && maxDirtyMods <= 64
     requires minCleanRootMods >= 0 && minCleanRootMods <= 64
     ensures r -> ((!cacheEnabled || isFreestanding || hasOverlays) ==> r == FcdBypass)
-    ensures r -> ((cacheEnabled && !isFreestanding && !hasOverlays && !compilerGenMatch) ==> r == FcdFullWithModCas)
-    ensures r -> ((r == FcdExactHit) ==> (
-        cacheEnabled && !isFreestanding && !hasOverlays && compilerGenMatch && exactTreeHit
+    ensures r -> ((cacheEnabled && !isFreestanding && !hasOverlays && !hasValidCacheKey) ==> r == FcdFullWithModCas)
+    ensures r -> ((r == FcdExactHit) <==> (
+        cacheEnabled && !isFreestanding && !hasOverlays && hasValidCacheKey && exactTreeHit
     ))
-    ensures r -> ((r == FcdIncrementalSdri) ==> (
-        cacheEnabled && !isFreestanding && !hasOverlays && compilerGenMatch
+    ensures r -> ((r == FcdIncrementalSdri) <==> (
+        cacheEnabled && !isFreestanding && !hasOverlays && hasValidCacheKey
         && !exactTreeHit && hasBaseSnap
         && dirtyModCount >= 1 && dirtyModCount <= maxDirtyMods
         && cleanRootCount >= minCleanRootMods
     ))
-    ensures r -> ((cacheEnabled && !isFreestanding && !hasOverlays && compilerGenMatch && exactTreeHit) ==> r == FcdExactHit)
+    ensures r -> ((
+        cacheEnabled && !isFreestanding && !hasOverlays && hasValidCacheKey
+        && !exactTreeHit
+        && (!hasBaseSnap || dirtyModCount < 1 || dirtyModCount > maxDirtyMods || cleanRootCount < minCleanRootMods)
+    ) ==> r == FcdFullWithModCas)
 = if (!cacheEnabled || isFreestanding || hasOverlays) {
     FcdBypass
-} else if (!compilerGenMatch) {
+} else if (!hasValidCacheKey) {
     FcdFullWithModCas
 } else if (exactTreeHit) {
     FcdExactHit
@@ -63,16 +90,54 @@ pub verified def frontendCasDecision(
     FcdFullWithModCas
 }
 
+/// Unified dispatch action for `storeRunCheckCached` (replaces constant-arg SF predicates).
+pub data FrontendCheckDispatch {
+    /// Run uncached check directly (disabled / freestanding / overlays).
+    FchRunBypass,
+    /// Return exact tree match immediately without Single-Flight locking.
+    FchReturnExact,
+    /// Run incremental `.sdri` check immediately without Single-Flight locking.
+    FchRunIncremental,
+    /// Coordinate cold full check through `withSingleFlight`.
+    FchCoordinateSf,
+    /// Run cold full check directly (no lock dir, invalid key, or after SF wait fallback).
+    FchRunColdDirect,
+} : Eq
+
+/// Single source of truth unifying fast-path return and cold Single-Flight coordination
+/// directly from the live `FrontendCasDecision`.
+pub verified def planFrontendCheckDispatch(
+    dec: FrontendCasDecision,
+    hasLockDir: Bool,
+    hasValidKey: Bool,
+    alreadyWaitedSf: Bool
+): FrontendCheckDispatch
+    ensures r -> ((dec == FcdBypass) <==> r == FchRunBypass)
+    ensures r -> ((dec == FcdExactHit) <==> r == FchReturnExact)
+    ensures r -> ((dec == FcdIncrementalSdri) <==> r == FchRunIncremental)
+    ensures r -> ((r == FchCoordinateSf) <==> (
+        dec == FcdFullWithModCas && hasLockDir && hasValidKey && !alreadyWaitedSf
+    ))
+    ensures r -> ((dec == FcdFullWithModCas && (!hasLockDir || !hasValidKey || alreadyWaitedSf)) <==> r == FchRunColdDirect)
+= match dec {
+    FcdBypass -> FchRunBypass,
+    FcdExactHit -> FchReturnExact,
+    FcdIncrementalSdri -> FchRunIncremental,
+    FcdFullWithModCas ->
+        if (hasLockDir && hasValidKey && !alreadyWaitedSf) FchCoordinateSf
+        else FchRunColdDirect,
+}
+
 /// Deterministic minimum-dirty-count candidate selector across a worktree's own tip and the
 /// shared cross-worktree tip ring (used for both `.sdri` check snapshots and `--dev` manifests).
 ///
-/// Soundness & anti-clobbering invariants:
-///   1. Any candidate with a tripped negative probe or non-editable/unreadable mismatch is rejected.
+/// Soundness, completeness & anti-clobbering invariants:
+///   1. Any candidate with a tripped negative probe or failed admissibility check is rejected.
 ///   2. Any non-exact candidate exceeding `maxDirtyMods` or below `minCleanRootMods` is rejected.
-///   3. Exact matches (`candDirty == 0`) strictly dominate any dirty candidate (`curDirty > 0`).
-///   4. Among admissible dirty candidates, strictly fewer dirty modules ALWAYS wins (so a worktree
-///      with 1 local edit selects the shared base commit `dirty = 1` over a sibling's `dirty = 2`).
-///   5. Equal dirty counts break deterministically in favor of the worktree's own tip.
+///   3. First admissible candidate (exact or dirty) is ALWAYS accepted.
+///   4. Exact matches (`candDirty == 0`) strictly dominate any dirty candidate (`curDirty > 0`).
+///   5. Strictly fewer dirty modules ALWAYS wins (base anchor `dirty = 1` beats sibling `dirty = 2`).
+///   6. Equal dirty counts break deterministically in favor of the worktree's own tip.
 pub verified def selectBetterTipCandidate(
     hasCurBest: Bool,
     curDirty: Int,
@@ -94,11 +159,17 @@ pub verified def selectBetterTipCandidate(
     ensures r -> ((candDirty > 0 && (candDirty > maxDirtyMods || candCleanRoot < minCleanRootMods)) ==> !r)
     ensures r -> ((hasCurBest && candDirty > curDirty) ==> !r)
     ensures r -> ((hasCurBest && candDirty == curDirty && (!candOwnWt || curOwnWt)) ==> !r)
+    ensures r -> ((!hasCurBest && candNegProbesClean && candAllCleanEditableOk && candDirty >= 1 && candDirty <= maxDirtyMods && candCleanRoot >= minCleanRootMods) ==> r)
     ensures r -> ((candNegProbesClean && candAllCleanEditableOk && candDirty == 0 && (!hasCurBest || curDirty > 0)) ==> r)
     ensures r -> ((
         hasCurBest && candNegProbesClean && candAllCleanEditableOk
         && candDirty > 0 && candDirty <= maxDirtyMods && candCleanRoot >= minCleanRootMods
         && candDirty < curDirty
+    ) ==> r)
+    ensures r -> ((
+        hasCurBest && candNegProbesClean && candAllCleanEditableOk
+        && (candDirty == 0 || (candDirty <= maxDirtyMods && candCleanRoot >= minCleanRootMods))
+        && candDirty == curDirty && candOwnWt && !curOwnWt
     ) ==> r)
 = {
     let admissible =
@@ -162,90 +233,118 @@ pub verified def planTipRingInsert(
     (targetPos, nextCnt)
 }
 
-/// Single source of truth for per-module closure-scoped frontend CAS reuse (`cmod` / `bmod`).
-/// Proves fail-closed invalidation on every dependency, query, signature, and environment boundary:
-///   1. Disabled cache or freestanding mode ALWAYS forbids reuse.
-///   2. Unannotated defs in the module or any unannotated public def in its dependency closure ALWAYS forbid reuse.
-///   3. Any symbol reference outside the declared transitive dependency closure ALWAYS forbids reuse.
-///   4. Any mismatch in self source/AST hash, transitive dependency interface digest,
-///      recorded `ConceptQueryDep` solver fingerprint, or dependency `pubSigs` digest ALWAYS forbids reuse.
-pub verified def modCasCanReuse(
+/// Pre-disk-read eligibility gate for closure-scoped per-module frontend CAS (`cmod` / `bmod`).
+/// Ineligible modules (disabled cache, freestanding, unannotated self or dependency pub, or
+/// external symbol reference outside closure) are neither probed nor counted as cache misses.
+pub verified def modCasEligibility(
     cacheEnabled: Bool,
     isFreestanding: Bool,
     modHasUnann: Bool,
     closureHasUnannPub: Bool,
-    hasExternalRef: Bool,
-    selfSourceAndAstMatch: Bool,
-    depClosureIfaceMatch: Bool,
+    hasExternalRef: Bool
+): Bool
+    ensures r -> (r <==> (cacheEnabled && !isFreestanding && !modHasUnann && !closureHasUnannPub && !hasExternalRef))
+= cacheEnabled && !isFreestanding && !modHasUnann && !closureHasUnannPub && !hasExternalRef
+
+/// Mutually-exclusive 3-way per-module CAS probe classification.
+pub data ModCasProbeOutcome {
+    /// Module is ineligible for closure-scoped CAS (not counted in hit/miss metrics, not watched).
+    MpoIneligible,
+    /// Module matched a valid artifact at sufficient completion stage with verified queryDeps & depPubSigs.
+    MpoHit,
+    /// Module is eligible but missed or failed stage/queryDep/depPubSig validation (counted as miss & watched).
+    MpoMiss,
+} : Eq
+
+/// Single source of truth for per-module closure-scoped frontend CAS probe classification.
+/// Soundness & metric-partition invariants:
+///   1. Ineligible modules ALWAYS return `MpoIneligible` (preserving baseline hit/miss counts).
+///   2. `McsTypedOnly` artifacts NEVER yield `MpoHit` when `requiredStage == McsCoreChecked`.
+///   3. Missing artifact, mismatched `ConceptQueryDep` digest, or inconsistent dependency `pubSigs`
+///      ALWAYS yield `MpoMiss` for eligible modules.
+///   4. `MpoHit` holds iff eligible + artifactFound + stageSatisfies + queryDepsMatch + depPubSigsMatch.
+pub verified def classifyModCasProbe(
+    eligible: Bool,
+    requiredStage: ModCasStage,
+    artifactFound: Bool,
+    artifactStage: ModCasStage,
     queryDepsMatch: Bool,
     depPubSigsMatch: Bool
-): Bool
-    ensures r -> ((!cacheEnabled || isFreestanding) ==> !r)
-    ensures r -> ((modHasUnann || closureHasUnannPub || hasExternalRef) ==> !r)
-    ensures r -> ((!selfSourceAndAstMatch || !depClosureIfaceMatch || !queryDepsMatch || !depPubSigsMatch) ==> !r)
-    ensures r -> ((
-        cacheEnabled && !isFreestanding && !modHasUnann && !closureHasUnannPub && !hasExternalRef
-        && selfSourceAndAstMatch && depClosureIfaceMatch && queryDepsMatch && depPubSigsMatch
-    ) ==> r)
-= cacheEnabled
-    && !isFreestanding
-    && !modHasUnann
-    && !closureHasUnannPub
-    && !hasExternalRef
-    && selfSourceAndAstMatch
-    && depClosureIfaceMatch
-    && queryDepsMatch
-    && depPubSigsMatch
+): ModCasProbeOutcome
+    ensures r -> (!eligible <==> r == MpoIneligible)
+    ensures r -> ((requiredStage == McsCoreChecked && artifactStage == McsTypedOnly) ==> r != MpoHit)
+    ensures r -> ((eligible && (!artifactFound || !queryDepsMatch || !depPubSigsMatch)) ==> r == MpoMiss)
+    ensures r -> ((r == MpoHit) <==> (
+        eligible && artifactFound
+        && modCasStageSatisfies(artifactStage, requiredStage)
+        && queryDepsMatch && depPubSigsMatch
+    ))
+    ensures r -> ((r == MpoMiss) <==> (
+        eligible && (!artifactFound || !modCasStageSatisfies(artifactStage, requiredStage) || !queryDepsMatch || !depPubSigsMatch)
+    ))
+= if (!eligible) {
+    MpoIneligible
+} else if (artifactFound && modCasStageSatisfies(artifactStage, requiredStage) && queryDepsMatch && depPubSigsMatch) {
+    MpoHit
+} else {
+    MpoMiss
+}
+
+/// Post-Pass-6 / post-check action for `storeInferWithPkgCache`.
+pub data ModCasPostAction {
+    /// Any error, substitution leak, or missed-dep pubSig divergence while cache hits were active ->
+    /// discard speculative warnings and re-run full uncached `inferProgram`.
+    MpaFallbackUncached,
+    /// Clean run (zero errors, zero leaks, zero dep pubSig divergence) -> commit warnings & allow CAS publish.
+    MpaCommitClean,
+    /// Error with zero active cache hits -> propagate error directly without publishing.
+    MpaReturnError,
+} : Eq
+
+/// Single source of truth for post-inference cache soundness disposition.
+pub verified def decideModCasPostAction(
+    hadError: Bool,
+    substLeaked: Bool,
+    missedDepPubDiverged: Bool,
+    hasAnyCacheHit: Bool
+): ModCasPostAction
+    ensures r -> (((hadError || substLeaked || missedDepPubDiverged) && hasAnyCacheHit) <==> r == MpaFallbackUncached)
+    ensures r -> ((hadError && !hasAnyCacheHit) ==> r == MpaReturnError)
+    ensures r -> ((!hadError && !substLeaked && !missedDepPubDiverged) ==> r == MpaCommitClean)
+    ensures r -> ((r == MpaCommitClean) ==> (!hadError && !((substLeaked || missedDepPubDiverged) && hasAnyCacheHit)))
+= if ((hadError || substLeaked || missedDepPubDiverged) && hasAnyCacheHit) {
+    MpaFallbackUncached
+} else if (hadError) {
+    MpaReturnError
+} else {
+    MpaCommitClean
+}
 
 /// Single source of truth for publishing a closure-scoped per-module frontend CAS entry (`cmod` / `bmod`).
-/// Proves that errored, signature-diverged, unannotated, externally-referencing, or global-field-inferred
-/// modules NEVER publish into the shared global CAS.
+/// Proves that errored, diverged, unannotated, externally-referencing, global-field-inferred,
+/// or insufficiently-checked modules NEVER publish into the shared global CAS.
 pub verified def modCasCanPublish(
-    cacheEnabled: Bool,
-    isFreestanding: Bool,
+    postAction: ModCasPostAction,
+    completedStage: ModCasStage,
+    requiredStage: ModCasStage,
     didObserve: Bool,
-    rootSigDiverged: Bool,
-    hadInferError: Bool,
-    modHasUnann: Bool,
-    closureHasUnannPub: Bool,
-    hasExternalRef: Bool,
+    substLeaked: Bool,
+    eligible: Bool,
     usedGlobalFieldInfer: Bool,
     hasValidKey: Bool
 ): Bool
-    ensures r -> ((!cacheEnabled || isFreestanding || !didObserve || rootSigDiverged || hadInferError) ==> !r)
-    ensures r -> ((modHasUnann || closureHasUnannPub || hasExternalRef || usedGlobalFieldInfer || !hasValidKey) ==> !r)
-    ensures r -> ((
-        cacheEnabled && !isFreestanding && didObserve && !rootSigDiverged && !hadInferError
-        && !modHasUnann && !closureHasUnannPub && !hasExternalRef && !usedGlobalFieldInfer && hasValidKey
-    ) ==> r)
-= cacheEnabled
-    && !isFreestanding
+    ensures r -> ((postAction != MpaCommitClean) ==> !r)
+    ensures r -> ((requiredStage == McsCoreChecked && completedStage == McsTypedOnly) ==> !r)
+    ensures r -> ((!didObserve || substLeaked || !eligible || usedGlobalFieldInfer || !hasValidKey) ==> !r)
+    ensures r -> (r <==> (
+        postAction == MpaCommitClean
+        && modCasStageSatisfies(completedStage, requiredStage)
+        && didObserve && !substLeaked && eligible && !usedGlobalFieldInfer && hasValidKey
+    ))
+= postAction == MpaCommitClean
+    && modCasStageSatisfies(completedStage, requiredStage)
     && didObserve
-    && !rootSigDiverged
-    && !hadInferError
-    && !modHasUnann
-    && !closureHasUnannPub
-    && !hasExternalRef
+    && !substLeaked
+    && eligible
     && !usedGlobalFieldInfer
     && hasValidKey
-
-/// Single source of truth for when cold frontend checks coordinate via `withSingleFlight`.
-/// Guarantees that exact hits and incremental `.sdri` hits NEVER enter Single-Flight locking
-/// (preserving full cross-worktree parallelism on warm edits), while cold misses deduplicate.
-pub verified def frontendSfShouldCoordinate(
-    cacheEnabled: Bool,
-    isFreestanding: Bool,
-    hasOverlays: Bool,
-    hasExactHit: Bool,
-    hasIncrementalHit: Bool,
-    hasLockDir: Bool,
-    hasKey: Bool
-): Bool
-    ensures r -> ((!cacheEnabled || isFreestanding || hasOverlays) ==> !r)
-    ensures r -> ((hasExactHit || hasIncrementalHit) ==> !r)
-    ensures r -> ((!hasLockDir || !hasKey) ==> !r)
-    ensures r -> ((
-        cacheEnabled && !isFreestanding && !hasOverlays
-        && !hasExactHit && !hasIncrementalHit && hasLockDir && hasKey
-    ) ==> r)
-= cacheEnabled && !isFreestanding && !hasOverlays && !hasExactHit && !hasIncrementalHit && hasLockDir && hasKey
