@@ -9,7 +9,7 @@ use std.result.{Ok, Err}
 use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strContains, strIndexOfByte, strSplitChar, strJoin, strTrim}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapClear}
 use verify.solver.session.{SolverSession, selectSolver, proofEntry, hasProof}
 use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
 use verify.solver.bv64_nia.bv64QueryToNia
@@ -605,6 +605,47 @@ pub verified def joinBindStep(paramRem: Int, argRem: Int): JoinBindAction
   else if (paramRem == 0 && argRem == 0) JbaDone
   else JbaArityMismatch
 
+pub data JoinParamMergeAction {
+    JpmaIteMerge,
+    JpmaCommonValue,
+    JpmaApproxFresh,
+} : Eq
+
+pub data SatApproxVerdict {
+    SavConcreteFail,
+    SavApproxUnknown,
+} : Eq
+
+/// Decide how to bind a join parameter across incoming edges.
+/// When all edges have known reachability and matching arity, use path-guarded ITE merge.
+/// When reachability is incomplete (`!allKnownReach`) but arity matches and every edge passes
+/// the same modeled value, preserve that exact value (`JpmaCommonValue`); otherwise bind a
+/// fresh over-approximated symbol (`JpmaApproxFresh`) tracked in `vcApproxSyms`.
+pub verified def joinParamMergeAction(
+    allKnownReach: Bool,
+    arityOk: Bool,
+    allEdgesAgreeVal: Bool
+): JoinParamMergeAction
+    ensures r -> (r == JpmaIteMerge) == (allKnownReach && arityOk)
+    ensures r -> (r == JpmaCommonValue) == (!allKnownReach && arityOk && allEdgesAgreeVal)
+    ensures r -> (r == JpmaApproxFresh) == (!arityOk || (!allKnownReach && !allEdgesAgreeVal))
+    ensures r -> (!allKnownReach && arityOk && allEdgesAgreeVal) ==> r != JpmaApproxFresh
+= if (allKnownReach && arityOk) JpmaIteMerge
+  else if (arityOk && allEdgesAgreeVal) JpmaCommonValue
+  else JpmaApproxFresh
+
+/// Decide whether a `Sat` solver answer may be reported as a concrete counterexample
+/// (`SavConcreteFail`) or must be downgraded to `unknown` (`SavApproxUnknown`) because
+/// the pruned obligation depends on a registered over-approximated symbol.
+pub verified def satVerdictWithApprox(
+    usesUnmodeledCond: Bool,
+    usesIncompleteJoin: Bool
+): SatApproxVerdict
+    ensures r -> (r == SavApproxUnknown) == (usesUnmodeledCond || usesIncompleteJoin)
+    ensures r -> (r == SavConcreteFail) == (!usesUnmodeledCond && !usesIncompleteJoin)
+= if (usesUnmodeledCond || usesIncompleteJoin) SavApproxUnknown
+  else SavConcreteFail
+
 pub data JoinIncoming {
     jiSt: SymState,
     jiArgs: List (Option String),
@@ -722,6 +763,7 @@ pub data VerifyCtx {
     vcJoins: Cell (List JoinVerifyEntry),
     vcLastJumped: Cell Bool,
     vcUnknownBranchDepth: Cell Int,
+    vcApproxSyms: Map String String,
     vcSolver: SolverSession,
     vcTimeoutMs: Int,
     vcCheckImplicit: Bool,
@@ -790,6 +832,7 @@ def ctxUpdateScope(
     vcJoins: ctx.vcJoins,
     vcLastJumped: ctx.vcLastJumped,
     vcUnknownBranchDepth: ctx.vcUnknownBranchDepth,
+    vcApproxSyms: ctx.vcApproxSyms,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
     vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -821,7 +864,7 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
         vcUnfoldMemo: ctx.vcUnfoldMemo, vcOldState: ctx.vcOldState, vcQuantLets: ctx.vcQuantLets,
         vcCurFn: ctx.vcCurFn, vcCurFnMod: ctx.vcCurFnMod, vcCurFnIsPub: ctx.vcCurFnIsPub,
         vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-        vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth,
+        vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth, vcApproxSyms: ctx.vcApproxSyms,
         vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
         vcFloatModel: ctx.vcFloatModel,
         vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -2428,7 +2471,29 @@ pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reaso
     recordUnknownReason(ctx, kind, sp, msg, "unmodeled_expr", reason)
 pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
     recordObResult(ctx, ctx.vcCurFn, kind, ObFailed, sp, msg, hint, Nil)
-def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, hasUnmodeledCond: Bool): Void =
+def findPrunedApproxReasons(approxSyms: Map String String, body: String): (Bool, Bool) = {
+    let usesUnmodeledCond = cell false;
+    let usesIncompleteJoin = cell false;
+    forEach(mapKeys(approxSyms), sym -> {
+        if (strContains(body, "(declare-const " + sym + " ")) {
+            match mapGet(approxSyms, sym) {
+                Some("unmodeled_branch_cond") -> usesUnmodeledCond <- true,
+                Some(_) -> usesIncompleteJoin <- true,
+                None -> (),
+            }
+        }
+    });
+    (@usesUnmodeledCond, @usesIncompleteJoin)
+}
+
+def recordAnswer(
+    ctx: VerifyCtx,
+    po: PendingOb,
+    logic: String,
+    answer: Answer,
+    usesUnmodeledCond: Bool,
+    usesIncompleteJoin: Bool
+): Void =
     match answer {
         InvocationError(e) -> ctx.vcSolverErr <- Some(e),
         Unsat -> {
@@ -2439,14 +2504,17 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, h
         },
         Unknown -> recordObResultEx(ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
             Some("SMT solver returned unknown or timed out"), Nil, Nil, "solver_unknown_or_timeout", Some(logic)),
-        Sat(raw) ->
-            if (hasUnmodeledCond) {
+        Sat(raw) -> match satVerdictWithApprox(usesUnmodeledCond, usesIncompleteJoin) {
+            SavApproxUnknown -> {
+                let (reasonCode, reasonMsg) =
+                    if (usesIncompleteJoin) ("join_path_incomplete", "obligation depends on an incompletely modeled join merge")
+                    else ("unmodeled_branch_cond", "obligation depends on an unmodeled branch condition");
                 recordObResultEx(
                     ctx, po.poFn, po.poKind, ObUnknown, po.poSpan, po.poMsg,
-                    Some("obligation depends on an unmodeled branch condition"),
-                    Nil, Nil, "unmodeled_branch_cond", Some(logic)
+                    Some(reasonMsg), Nil, Nil, reasonCode, Some(logic)
                 )
-            } else {
+            },
+            SavConcreteFail -> {
                 let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, ctx.vcSymTypes);
                 let hint = match (formatModelSummary(model), po.poExtraHint) {
                     (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
@@ -2461,6 +2529,7 @@ def recordAnswer(ctx: VerifyCtx, po: PendingOb, logic: String, answer: Answer, h
                     };
                 recordObResultEx(ctx, po.poFn, po.poKind, ObFailed, po.poSpan, po.poMsg, hint, model, typedModel, failReason, Some(logic))
             },
+        },
     }
 
 pub def flushPendingObligations(ctx: VerifyCtx): Void = {
@@ -2476,7 +2545,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
             forEach(obs, (po: PendingOb) -> {
                 let st = po.poSt;
                 let (logic, body, extra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
-                let hasUnmodeledCond = strContains(body, "v_unmodeled_cond_");
+                let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(ctx.vcApproxSyms, body);
                 let bin = selectSolver(ctx.vcSolver, logic);
                 let entry = if (ctx.vcBoundAdtDepth > 0) None else proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
                 let hit = hasProof(entry);
@@ -2485,7 +2554,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                     index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
                     proofEntry: entry, cacheEnabled: ctx.vcSolver.cache, usedBoundedAdt: boundedRun,
                 }, @pending);
-                replay <- Cons((po, @idx, logic, hit, entry, hasUnmodeledCond), @replay);
+                replay <- Cons((po, @idx, logic, hit, entry, usesUnmodeledCond, usesIncompleteJoin), @replay);
                 idx <- @idx + 1
             });
             match solve(listRev(@pending), ctx.vcTimeoutMs) {
@@ -2495,7 +2564,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                     let niaReplay = cell Nil;
                     let niaMap = mapNew();
                     let boundedRun = @ctx.vcUsedBoundedAdt || ctx.vcBoundAdtDepth > 0;
-                    forEach(listRev(@replay), ((po, i, logic, hit, entry, _)) -> {
+                    forEach(listRev(@replay), ((po, i, logic, hit, entry, _, _)) -> {
                         if (!hit && (logic == "QF_BV" || logic == "QF_AUFBV")) {
                             match mapGet(results, i) {
                                 Some(Unknown) -> {
@@ -2531,16 +2600,16 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                         },
                     };
                     if (niaOk) {
-                        eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, logic, hit, _, hasUnmodeledCond)) -> {
-                            if (hit) recordAnswer(ctx, po, logic, Unsat, hasUnmodeledCond)
+                        eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, logic, hit, _, usesUnmodeledCond, usesIncompleteJoin)) -> {
+                            if (hit) recordAnswer(ctx, po, logic, Unsat, usesUnmodeledCond, usesIncompleteJoin)
                             else match mapGet(results, i) {
                                 Some(Unknown) -> match mapGet(niaMap, i) {
-                                    Some((niaLogic, Unsat)) -> recordAnswer(ctx, po, niaLogic, Unsat, hasUnmodeledCond),
-                                    Some((niaLogic, Sat(raw))) -> recordAnswer(ctx, po, niaLogic, Sat(raw), hasUnmodeledCond),
-                                    Some((niaLogic, InvocationError(e))) -> recordAnswer(ctx, po, niaLogic, InvocationError(e), hasUnmodeledCond),
-                                    _ -> recordAnswer(ctx, po, logic, Unknown, hasUnmodeledCond),
+                                    Some((niaLogic, Unsat)) -> recordAnswer(ctx, po, niaLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin),
+                                    Some((niaLogic, Sat(raw))) -> recordAnswer(ctx, po, niaLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
+                                    Some((niaLogic, InvocationError(e))) -> recordAnswer(ctx, po, niaLogic, InvocationError(e), usesUnmodeledCond, usesIncompleteJoin),
+                                    _ -> recordAnswer(ctx, po, logic, Unknown, usesUnmodeledCond, usesIncompleteJoin),
                                 },
-                                Some(a) -> recordAnswer(ctx, po, logic, a, hasUnmodeledCond),
+                                Some(a) -> recordAnswer(ctx, po, logic, a, usesUnmodeledCond, usesIncompleteJoin),
                                 None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
                             }
                         })

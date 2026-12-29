@@ -186,6 +186,11 @@ use verify.solver.{
     JbaBindParam,
     JbaDone,
     JbaArityMismatch,
+    JoinParamMergeAction,
+    JpmaIteMerge,
+    JpmaCommonValue,
+    JpmaApproxFresh,
+    joinParamMergeAction,
     LoopEntryState,
     classifyEntryJumpEdge,
     joinJumpTargetDeltaLen,
@@ -407,6 +412,7 @@ def newVerifyCtx(
         vcJoins: cell Nil,
         vcLastJumped: cell false,
         vcUnknownBranchDepth: cell 0,
+        vcApproxSyms: mapNew(),
         vcSolver: session, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
         vcCheckImplicit: checkImplicit,
         vcFloatModel: floatModel,
@@ -438,7 +444,7 @@ def ctxWithAutoSummaries(ctx: VerifyCtx, autoSums: Map String AutoFnSummary): Ve
     vcUnfoldMemo: ctx.vcUnfoldMemo, vcOldState: ctx.vcOldState, vcQuantLets: ctx.vcQuantLets,
     vcCurFn: ctx.vcCurFn, vcCurFnMod: ctx.vcCurFnMod, vcCurFnIsPub: ctx.vcCurFnIsPub,
     vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-    vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth,
+    vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth, vcApproxSyms: ctx.vcApproxSyms,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
     vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -472,7 +478,7 @@ def ctxWithStrictOptConfig(
     vcUnfoldMemo: ctx.vcUnfoldMemo, vcOldState: ctx.vcOldState, vcQuantLets: ctx.vcQuantLets,
     vcCurFn: ctx.vcCurFn, vcCurFnMod: ctx.vcCurFnMod, vcCurFnIsPub: ctx.vcCurFnIsPub,
     vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-    vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth,
+    vcActiveInvAdts: ctx.vcActiveInvAdts, vcJoins: ctx.vcJoins, vcLastJumped: ctx.vcLastJumped, vcUnknownBranchDepth: ctx.vcUnknownBranchDepth, vcApproxSyms: ctx.vcApproxSyms,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcFloatModel: ctx.vcFloatModel,
     vcBoundAdtDepth: ctx.vcBoundAdtDepth,
@@ -1618,6 +1624,7 @@ def evalIf(
             // so jumps emitted in `th` vs `el` carry mutually exclusive, exhaustive path deltas,
             // and verify BOTH branches so no obligations are missed.
             let ucond = freshSym(ctx, "unmodeled_cond");
+            mapInsert(ctx.vcApproxSyms, ucond, "unmodeled_branch_cond");
             let st1Decl = stWithDeclsAndPath(st1, Cons(SmtDeclConst(ucond, SmtBool), st1.stDecls), st1.stPath);
             ctx.vcLastJumped <- false;
             let (stT, tv) = evalTerm(ctx, stWithPath(st1Decl, ucond), th, emitObs);
@@ -4827,6 +4834,51 @@ def listNthOptStr(xs: List (Option String), idx: Int): Option String = match xs 
     Cons(x, rest) -> if (idx == 0) x else listNthOptStr(rest, idx - 1),
 }
 
+def markNewDeclsApprox(ctx: VerifyCtx, prevDeclCount: Int, decls: List SmtDecl, reason: String): Void = {
+    let added = listLen(decls) - prevDeclCount;
+    let cur = cell decls;
+    let rem = cell added;
+    for () {
+        if (@rem > 0) {
+            match @cur {
+                Cons(SmtDeclConst(sym, _), rest) -> {
+                    mapInsert(ctx.vcApproxSyms, sym, reason);
+                    cur <- rest;
+                    rem <- @rem - 1
+                },
+                Cons(_, rest) -> { cur <- rest; rem <- @rem - 1 },
+                Nil -> rem <- 0,
+            };
+            continue()
+        }
+    }
+}
+
+def commonJoinArgVal(incoming: List JoinIncoming, idx: Int): Option String = match incoming {
+    Nil -> None,
+    Cons(first, rest) -> match listNthOptStr(first.jiArgs, idx) {
+        Some(v0) ->
+            if (all(rest, (ji: JoinIncoming) -> match listNthOptStr(ji.jiArgs, idx) { Some(v) -> v == v0, None -> false }))
+                Some(v0)
+            else None,
+        None -> None,
+    },
+}
+
+def bindOneFreshJoinParamApprox(ctx: VerifyCtx, st: SymState, vd: VarDecl, reason: String): SymState = {
+    let vty = schemeBody(vd.vscm);
+    match ctxTypeToSmtSort(ctx, vty) {
+        Some(sort) -> {
+            let sym = freshSym(ctx, vd.vname);
+            mapInsert(ctx.vcApproxSyms, sym, reason);
+            let decl = SmtDeclConst(sym, sort);
+            let (d1, p1) = addTypeRangeInvariants(ctx, sym, vty, Cons(decl, st.stDecls), st.stPath);
+            stWithVar(stWithDeclsAndPath(st, d1, p1), vd.vname, SymModeled(sym))
+        },
+        None -> stWithVar(st, vd.vname, SymUnmodeled),
+    }
+}
+
 def mergeIncomingJoinHeap(
     ctx: VerifyCtx,
     baseSt: SymState,
@@ -4837,7 +4889,38 @@ def mergeIncomingJoinHeap(
     let incoming = listRev(incomingRev);
     let allKnown = all(incoming, (ji: JoinIncoming) -> ji.jiIsKnownReach && ji.jiDeltaLen >= 0);
     if (!allKnown) {
-        havocLocs(ctx, stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars), assocKeysUnique(baseSt.stCells), assocKeysUnique(baseSt.stArrMems), "join")
+        let baseStart = stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars);
+        let mergedCells = cell baseSt.stCells;
+        let havocCellLocs: Cell (List String) = cell Nil;
+        forEach(assocKeysUnique(baseSt.stCells), loc -> {
+            let vals = listMap(incoming, (ji: JoinIncoming) -> match assocLookup(ji.jiSt.stCells, loc) {
+                Some(CellKnown(s)) -> Some(s),
+                _ -> None,
+            });
+            match vals {
+                Cons(Some(v0), rest) if (all(rest, vo -> match vo { Some(v) -> v == v0, None -> false })) ->
+                    mergedCells <- assocSet(@mergedCells, loc, CellKnown(v0)),
+                _ -> havocCellLocs <- Cons(loc, @havocCellLocs),
+            }
+        });
+        let mergedArrs = cell baseSt.stArrMems;
+        let havocArrLocs: Cell (List String) = cell Nil;
+        forEach(assocKeysUnique(baseSt.stArrMems), loc -> {
+            let vals = listMap(incoming, (ji: JoinIncoming) -> match assocLookup(ji.jiSt.stArrMems, loc) {
+                Some(ArrMemKnown(s)) -> Some(s),
+                _ -> None,
+            });
+            match vals {
+                Cons(Some(v0), rest) if (all(rest, vo -> match vo { Some(v) -> v == v0, None -> false })) ->
+                    mergedArrs <- assocSet(@mergedArrs, loc, ArrMemKnown(v0)),
+                _ -> havocArrLocs <- Cons(loc, @havocArrLocs),
+            }
+        });
+        let stPre = stWithHeapCellsArrs(baseStart, latestDecls, @mergedCells, @mergedArrs, baseSt.stPath, latestUserVars);
+        let prevCount = listLen(stPre.stDecls);
+        let stH = havocLocs(ctx, stPre, listRev(@havocCellLocs), listRev(@havocArrLocs), "join");
+        markNewDeclsApprox(ctx, prevCount, stH.stDecls, "join_path_incomplete");
+        stH
     } else match incoming {
         Nil -> baseSt,
         Cons(only, Nil) ->
@@ -4927,70 +5010,67 @@ def mergeIncomingJoinStates(
     let paramCount = listLen(params);
     match incoming {
         Nil -> baseSt,
-        Cons(only, Nil) -> {
-            let st1 = mergeIncomingJoinHeap(ctx, baseSt, latestDecls, latestUserVars, incomingRev);
-            if (!only.jiIsKnownReach || only.jiDeltaLen < 0) {
-                bindFreshJoinParamsInSym(ctx, st1, params)
-            } else match bindJoinParamsChecked(ctx, st1, params, only.jiArgs) {
-                Some(stBound) -> stBound,
-                None -> bindFreshJoinParamsInSym(ctx, havocLocs(ctx, st1, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "join"), params),
-            }
-        },
         _ -> {
-            let allKnown = all(incoming, (ji: JoinIncoming) -> ji.jiIsKnownReach && ji.jiDeltaLen >= 0 && listLen(ji.jiArgs) == paramCount);
-            if (!allKnown) {
-                let stH = havocLocs(ctx, stWithDeclsPathUsers(baseSt, latestDecls, baseSt.stPath, latestUserVars), assocKeysUnique(baseSt.stCells), assocKeysUnique(baseSt.stArrMems), "join");
-                bindFreshJoinParamsInSym(ctx, stH, params)
-            } else {
-                let stBase = mergeIncomingJoinHeap(ctx, baseSt, latestDecls, latestUserVars, incomingRev);
-                let cur = cell stBase;
-                let pIdx = cell 0;
-                forEach(params, (vd: VarDecl) -> {
-                    let idx = @pIdx;
-                    pIdx <- idx + 1;
-                    let vty = schemeBody(vd.vscm);
-                    let isBoolTy = match vty { TyCon("Bool") -> true, _ -> false };
-                    let pairs = listMap(incoming, (ji: JoinIncoming) ->
-                        (conjPathList(takePathPrefix(ji.jiSt.stPath, ji.jiDeltaLen)), listNthOptStr(ji.jiArgs, idx))
-                    );
-                    cur <-
-                        if (!inQuantifier(ctx) && !isPureSmtIteType(ctx, vty) && !isStringType(vty) && isModeledValueType(ctx, vty, Nil)) {
-                            let dstSym = freshSym(ctx, vd.vname);
-                            if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, vty)) {
-                                mapInsert(ctx.vcSymTypes, dstSym, vty);
-                                let argSymsRev: Cell (List String) = cell Nil;
-                                let allHaveArg = cell true;
-                                forEach(pairs, ((_, argOpt)) -> match argOpt {
-                                    Some(as_) -> argSymsRev <- Cons(as_, @argSymsRev),
-                                    None -> allHaveArg <- false,
+            let allKnown = all(incoming, (ji: JoinIncoming) -> ji.jiIsKnownReach && ji.jiDeltaLen >= 0);
+            let arityOk = all(incoming, (ji: JoinIncoming) -> listLen(ji.jiArgs) == paramCount);
+            let stBase = mergeIncomingJoinHeap(ctx, baseSt, latestDecls, latestUserVars, incomingRev);
+            let cur = cell stBase;
+            let pIdx = cell 0;
+            forEach(params, (vd: VarDecl) -> {
+                let idx = @pIdx;
+                pIdx <- idx + 1;
+                let commonOpt = if (arityOk) commonJoinArgVal(incoming, idx) else None;
+                let agrees = match commonOpt { Some(_) -> true, None -> false };
+                cur <- match joinParamMergeAction(allKnown, arityOk, agrees) {
+                    JpmaCommonValue -> bindOneJoinParamInSym(ctx, @cur, vd, commonOpt),
+                    JpmaApproxFresh -> bindOneFreshJoinParamApprox(ctx, @cur, vd, "join_path_incomplete"),
+                    JpmaIteMerge -> match incoming {
+                        Cons(only, Nil) -> bindOneJoinParamInSym(ctx, @cur, vd, listNthOptStr(only.jiArgs, idx)),
+                        _ -> {
+                            let vty = schemeBody(vd.vscm);
+                            let isBoolTy = match vty { TyCon("Bool") -> true, _ -> false };
+                            let pairs = listMap(incoming, (ji: JoinIncoming) ->
+                                (conjPathList(takePathPrefix(ji.jiSt.stPath, ji.jiDeltaLen)), listNthOptStr(ji.jiArgs, idx))
+                            );
+                            if (!inQuantifier(ctx) && !isPureSmtIteType(ctx, vty) && !isStringType(vty) && isModeledValueType(ctx, vty, Nil)) {
+                                let dstSym = freshSym(ctx, vd.vname);
+                                if (ctx.vcBoundAdtDepth > 0 && typeContainsAnyRecOrNonRegularAdt(ctx, vty)) {
+                                    mapInsert(ctx.vcSymTypes, dstSym, vty);
+                                    let argSymsRev: Cell (List String) = cell Nil;
+                                    let allHaveArg = cell true;
+                                    forEach(pairs, ((_, argOpt)) -> match argOpt {
+                                        Some(as_) -> argSymsRev <- Cons(as_, @argSymsRev),
+                                        None -> allHaveArg <- false,
+                                    });
+                                    if (@allHaveArg) {
+                                        forEach(computeJoinedAdtDepth(ctx, vty, listRev(@argSymsRev)), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
+                                    }
+                                };
+                                let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), (@cur).stDecls);
+                                let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, vty, decls0, (@cur).stPath);
+                                let stC0 = stWithDeclsAndPath(@cur, decls1, path1);
+                                let stC1 = foldl(pairs, stC0, (accSt: SymState, (gCond, argOpt)) -> match argOpt {
+                                    Some(argSym) -> equateCompositeUnderGuard(ctx, accSt, gCond, dstSym, argSym, vty),
+                                    None -> accSt,
                                 });
-                                if (@allHaveArg) {
-                                    forEach(computeJoinedAdtDepth(ctx, vty, listRev(@argSymsRev)), d -> mapInsert(ctx.vcAdtDepths, dstSym, d))
-                                }
-                            };
-                            let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), (@cur).stDecls);
-                            let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, vty, decls0, (@cur).stPath);
-                            let stC0 = stWithDeclsAndPath(@cur, decls1, path1);
-                            let stC1 = foldl(pairs, stC0, (accSt: SymState, (gCond, argOpt)) -> match argOpt {
-                                Some(argSym) -> equateCompositeUnderGuard(ctx, accSt, gCond, dstSym, argSym, vty),
-                                None -> accSt,
-                            });
-                            stWithVar(stC1, vd.vname, SymModeled(dstSym))
-                        } else match buildIteChainOpt(pairs, isBoolTy) {
-                            Some(exprStr) ->
-                                if (inQuantifier(ctx) || isMutableContainerType(vty)) stWithVar(@cur, vd.vname, SymModeled(exprStr))
-                                else match ctxTypeToSmtSort(ctx, vty) {
-                                    Some(sort) -> {
-                                        let sym = freshSym(ctx, vd.vname);
-                                        stWithVar(stWithDeclsAndPath(@cur, Cons(SmtDeclConst(sym, sort), (@cur).stDecls), Cons("(= " + sym + " " + exprStr + ")", (@cur).stPath)), vd.vname, SymModeled(sym))
+                                stWithVar(stC1, vd.vname, SymModeled(dstSym))
+                            } else match buildIteChainOpt(pairs, isBoolTy) {
+                                Some(exprStr) ->
+                                    if (inQuantifier(ctx) || isMutableContainerType(vty)) stWithVar(@cur, vd.vname, SymModeled(exprStr))
+                                    else match ctxTypeToSmtSort(ctx, vty) {
+                                        Some(sort) -> {
+                                            let sym = freshSym(ctx, vd.vname);
+                                            stWithVar(stWithDeclsAndPath(@cur, Cons(SmtDeclConst(sym, sort), (@cur).stDecls), Cons("(= " + sym + " " + exprStr + ")", (@cur).stPath)), vd.vname, SymModeled(sym))
+                                        },
+                                        None -> stWithVar(@cur, vd.vname, SymModeled(exprStr)),
                                     },
-                                    None -> stWithVar(@cur, vd.vname, SymModeled(exprStr)),
-                                },
-                            None -> stWithVar(@cur, vd.vname, SymUnmodeled),
-                        }
-                });
-                @cur
-            }
+                                None -> stWithVar(@cur, vd.vname, SymUnmodeled),
+                            }
+                        },
+                    },
+                }
+            });
+            @cur
         },
     }
 }

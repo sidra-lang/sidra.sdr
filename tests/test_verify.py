@@ -1338,6 +1338,8 @@ def _submit_d1_tasks(
         ("loop_entry_outer_increments_header", "lesOuterEdges: st.lesOuterEdges + 1,", "lesHeaderEdges: st.lesHeaderEdges + 1, lesOuterEdges: st.lesOuterEdges + 1,"),
         ("loop_entry_skip_param_bind", "else if (paramRem == 0 && argRem == 0) JbaDone", "else if (argRem == 0) JbaDone"),
         ("loop_entry_zero_enters", "else if (st.lesHeaderEdges == 0) LepSkipLoop", "else if (st.lesHeaderEdges == 0) LepEnterInduction"),
+        ("join_merge_drops_common_val", "else if (arityOk && allEdgesAgreeVal) JpmaCommonValue", "else if (arityOk && allEdgesAgreeVal) JpmaApproxFresh"),
+        ("sat_approx_allows_concrete_fail", "= if (usesUnmodeledCond || usesIncompleteJoin) SavApproxUnknown", "= if (usesUnmodeledCond) SavApproxUnknown"),
     ]:
         assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
         futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
@@ -1354,7 +1356,8 @@ def _submit_d1_tasks(
         (repo_root / "src/verify/solver.sdr", [
             "classifyEntryJumpEdge", "joinJumpTargetDeltaLen", "loopEntryInit", "loopEntryStepHeader",
             "loopEntryStepOuter", "loopEntryStepUnknown", "loopEntryDecidePlan", "joinBindStep",
-        ], 29),
+            "joinParamMergeAction", "satVerdictWithApprox",
+        ], 35),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [
@@ -16838,6 +16841,31 @@ def main(): Void = printLn(f"{guard(true)}")
 """,
                 "ensures",
             ),
+            (
+                "user_param_named_unmodeled_cond",
+                """
+pub verified def id(unmodeled_cond: Int): Int
+    ensures r -> r == 0
+= unmodeled_cond
+def main(): Void = printLn(f"{id(1)}")
+""",
+                "ensures",
+            ),
+            (
+                "alljump_wrong_post_concrete_fail",
+                """
+pub verified def pickBad(n: Int, pred: Int -> Bool): Int
+    ensures r -> r == 8
+= boundary done {
+    match pred(n) {
+        true -> exit done 7,
+        false -> exit done 7,
+    }
+}
+def main(): Void = printLn(f"{pickBad(0, x -> x == 0)}")
+""",
+                "ensures",
+            ),
         ]
 
         for name, src, expected_kind in neg_cases:
@@ -16902,6 +16930,45 @@ def main(): Void = printLn(f"{guard(true)}")
         dv_sok = json.loads(rv_sok.stdout)
         assert dv_sok["ok"] is True and dv_sok["failed"] == 0 and dv_sok["unknown"] == 0, dv_sok
 
+        # 2b. Unmodeled match jumping to join:
+        #     - all arms agree on 7 (`alljump`, `sameboth`) -> proved!
+        #     - arms disagree (`matchall`: 7 vs 9) or mixed exit/normal (`matchhalf`) -> unknown (`join_path_incomplete`), never concrete counterexample!
+        for unk_name, unk_src in [
+            (
+                "matchall_diff_unknown",
+                "pub verified def probe(n: Int, f: Int -> Bool): Int\n"
+                "    ensures r -> r == 7\n"
+                "= boundary done {\n"
+                "    for () invariant true {\n"
+                "        match f(n) {\n"
+                "            true -> exit done 7,\n"
+                "            false -> exit done 9,\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "matchhalf_mixed_unknown",
+                "pub verified def probe(n: Int, f: Int -> Bool): Int\n"
+                "    ensures r -> r == 7\n"
+                "= boundary done {\n"
+                "    for () invariant true {\n"
+                "        match f(n) {\n"
+                "            true -> exit done 7,\n"
+                "            false -> 9,\n"
+                "        }\n"
+                "    }\n"
+                "}\n",
+            ),
+        ]:
+            up = tmp / f"{unk_name}.sdr"
+            up.write_text(unk_src, encoding="utf-8")
+            ru = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(up)])
+            assert ru.returncode != 0, f"{unk_name} unexpectedly proved:\n{ru.stdout}\n{ru.stderr}"
+            du = json.loads(ru.stdout)
+            assert du["failed"] == 0 and du["unknown"] >= 1, (unk_name, du)
+            assert any(o.get("reason") == "join_path_incomplete" for o in du.get("obligations", [])), (unk_name, du)
+
         # 3. Positive cases must verify statically AND pass at runtime under --contracts=check.
         pos_src = (repo_root / "tests/cases/verify/state_for_entry_ok.sdr").read_text(encoding="utf-8")
         pos_run = tmp / "state_for_entry_pos_run.sdr"
@@ -16921,6 +16988,8 @@ def main(): Void = printLn(f"{guard(true)}")
             + "    if (branch3Ok(true) != 7 || branch3Ok(false) != 9) panic(\"branch3Ok\");\n"
             + "    if (branch2Ok(true, true) != 1 || branch2Ok(true, false) != 7 || branch2Ok(false, false) != 9) panic(\"branch2Ok\");\n"
             + "    if (crossNormalAndExitOk(true, 0) != 9 || crossNormalAndExitOk(false, 0) != 3 || crossNormalAndExitOk(false, 3) != 7) panic(\"crossNormal\");\n"
+            + "    if (allJumpCommonOk(0, x -> x == 0) != 7 || allJumpCommonOk(0, x -> x != 0) != 7) panic(\"allJump\");\n"
+            + "    if (sameBothLoopOk(0, x -> x == 0) != 7 || sameBothLoopOk(0, x -> x != 0) != 7) panic(\"sameBoth\");\n"
             + "    printLn(\"STATE_FOR_ENTRY_OK\")\n"
             + "}\n",
             encoding="utf-8",
@@ -16968,6 +17037,12 @@ def main(): Void = printLn(f"{guard(true)}")
                 "joinJumpTargetDeltaLen(0, 3, true, 1)",
                 "joinJumpTargetDeltaLen(1, 3, true, 1)",
                 "crossBoundaryDelta",
+            ),
+            (
+                "incomplete_join_reports_concrete",
+                "satVerdictWithApprox(false, diffAct == JpmaApproxFresh)",
+                "satVerdictWithApprox(false, false)",
+                "incompleteJoinMerge",
             ),
         ]
         for mname, old_s, new_s, expected_action in proto_mutants:
