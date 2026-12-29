@@ -32514,6 +32514,53 @@ pub def main(): Void = {
     printLn(intToStr(a + b))
 }
 EOF
+cat > "$T100_DIR/dedup_drop_at.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def dropAt(xs: List a, n: Int): List a =
+    if (n <= 0) xs
+    else match xs { Nil -> Nil, Cons(_, t) -> dropAt(t, n - 1) }
+pub def main(): Void = {
+    let n = argCount();
+    let a = match dropAt(["x", "y"], n) { Nil -> 0, _ -> 1 };
+    let b = match dropAt([bytesNew(), bytesNew()], n) { Nil -> 0, _ -> 1 };
+    printLn(intToStr(a + b))
+}
+EOF
+cat > "$T100_DIR/dedup_pair_return.sdr" << 'EOF'
+use std.bytes.{bytesNew}
+use std.str.{intToStr}
+use sys.env.{argCount}
+def pairReturn(xs: List a, n: Int): (Int, List a) =
+    if (n <= 0) (n, xs)
+    else match xs { Nil -> (0, Nil), Cons(_, t) -> pairReturn(t, n - 1) }
+pub def main(): Void = {
+    let n = argCount();
+    let a = match pairReturn(["x", "y"], n) { (j, _) -> j };
+    let b = match pairReturn([bytesNew(), bytesNew()], n) { (j, _) -> j };
+    printLn(intToStr(a + b))
+}
+EOF
+cat > "$T100_DIR/seek_box_128k.sdr" << 'EOF'
+use sys.ffi.{foreignAlloc}
+use std.str.{intToStr}
+use std.conc.{fiberSpawn, fiberAwait}
+data ResultList { Stop, Step(Int, ResultList) }
+pub def seekBox(xs: List ForeignPtr, n: Int): ResultList = match xs {
+    Nil -> Stop,
+    Cons(_, t) -> if (n <= 0) Step(n, Stop) else seekBox(t, n - 1),
+}
+pub def main(): Void = {
+    let r = fiberAwait(fiberSpawn(() -> {
+        let xs = for (i = 15000, acc = Nil) {
+            if (i == 0) acc else continue(i - 1, Cons(foreignAlloc(1), acc))
+        };
+        match seekBox(xs, 14999) { Stop -> 1, Step(v, _) -> v }
+    }));
+    printLn(intToStr(r))
+}
+EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_scalar_field.ll" "$T100_DIR/dedup_scalar_field.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_scalar_field_chk.ll" "$T100_DIR/dedup_scalar_field.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar.sdr"
@@ -32524,6 +32571,19 @@ EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_var_chk.ll" "$T100_DIR/dedup_pair_var.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_unboxed_opt_chk.ll" "$T100_DIR/dedup_unboxed_opt.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_drop_at.ll" "$T100_DIR/dedup_drop_at.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_drop_at_chk.ll" "$T100_DIR/dedup_drop_at.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_pair_return.ll" "$T100_DIR/dedup_pair_return.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_pair_return_chk.ll" "$T100_DIR/dedup_pair_return.sdr"
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/seek_box_128k.ll" "$T100_DIR/seek_box_128k.sdr"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 --contracts=check "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" --dev "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_dev$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -g "$T100_DIR/seek_box_128k.sdr" -o "$T100_DIR/seek_box_128k_dbg$EXE_EXT"
+assert_eq "p65_seek_box_128k_o2" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_o2$EXE_EXT")"
+assert_eq "p65_seek_box_128k_o2_chk" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_o2_chk$EXE_EXT")"
+assert_eq "p65_seek_box_128k_dev" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_dev$EXE_EXT")"
+assert_eq "p65_seek_box_128k_dbg" "0" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/seek_box_128k_dbg$EXE_EXT")"
 "$PYTHON" - \
     "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch_chk.ll" \
     "$T100_DIR/dedup_borrowed_len.ll" \
@@ -32531,7 +32591,10 @@ EOF
     "$T100_DIR/dedup_tuple_scalar.ll" "$T100_DIR/dedup_tuple_scalar_chk.ll" \
     "$T100_DIR/dedup_pair_inv.ll" "$T100_DIR/dedup_pair_inv_chk.ll" \
     "$T100_DIR/dedup_pair_var.ll" "$T100_DIR/dedup_pair_var_chk.ll" \
-    "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt_chk.ll" << 'PYEOF'
+    "$T100_DIR/dedup_unboxed_opt.ll" "$T100_DIR/dedup_unboxed_opt_chk.ll" \
+    "$T100_DIR/dedup_drop_at.ll" "$T100_DIR/dedup_drop_at_chk.ll" \
+    "$T100_DIR/dedup_pair_return.ll" "$T100_DIR/dedup_pair_return_chk.ll" \
+    "$T100_DIR/seek_box_128k.ll" << 'PYEOF'
 import re, sys
 for path, sym in [
     (sys.argv[1], "inspectList"),
@@ -32547,11 +32610,22 @@ for path, sym in [
     (sys.argv[11], "zipStep"),
     (sys.argv[12], "findAt"),
     (sys.argv[13], "findAt"),
+    (sys.argv[14], "dropAt"),
+    (sys.argv[15], "dropAt"),
+    (sys.argv[16], "pairReturn"),
+    (sys.argv[17], "pairReturn"),
 ]:
     ir = open(path, encoding="utf-8").read()
     defs = re.findall(r'^define [^\n]*@[^(\n]*' + re.escape(sym) + r'[^\n]*\n(.*?^\})', ir, re.M | re.S)
     assert len(defs) == 1, f"expected 1 deduplicated {sym} definition in {path}, found {len(defs)}"
-print("OK: P6.5 terminating-branch, borrowed-traversal, scalar-field, pair-projection, and unboxed-option IR dedup verified")
+    if sym in ("dropAt", "pairReturn"):
+        assert "rc_drop" not in defs[0], f"unexpected rc_drop in borrowed {sym} ({path})"
+        assert "joinrec" not in defs[0], f"unexpected joinrec lowering in borrowed {sym} ({path})"
+sb_ir = open(sys.argv[18], encoding="utf-8").read()
+sb_defs = re.findall(r'^define [^\n]*@[^(\n]*seekBox[^\n]*\n(.*?^\})', sb_ir, re.M | re.S)
+assert len(sb_defs) >= 1, "expected seekBox definition"
+assert not re.search(r'\bcall\b[^\n]*@[^(\n]*seekBox', sb_defs[0]), "seekBox must lower to loop with zero self-call"
+print("OK: P6.5 borrowed-traversal, branch-merge (dropAt/pairReturn), reuse-promoted (seekBox), scalar-field, pair-projection, and unboxed-option IR invariants verified")
 PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),

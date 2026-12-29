@@ -3,9 +3,8 @@
 use std.control.{forEach, foldl, all, any}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains}
-use builtins.{isFreestandingMode}
 use ast.{
     Type, TyVoid, TyArr, Pattern, PatWild, PatLit, PatVar, PatTuple, PatCtor, PatStruct,
     ScmMono, schemeBody, typesEqual, listContainsStr, patBoundNames, forEachZip,
@@ -15,7 +14,7 @@ use ast.{
 }
 use infer.{AdtInfo}
 use core.{
-    KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
+    CoreProgram, KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, JoinSpec, TaggedTerm, CoreCloneOps,
     withFunBody, allocFreshCoreBinder, coreCloneTerm, isConcSpawnIntrinsic,
     typeBlocksOpt, varDeclsBlockOpt, isTypeConcrete, leafPatOk, typeHeadName,
     lookupInlineEnv, inlineParamsMatchArgs, termCallsFn,
@@ -27,20 +26,17 @@ use core.{
 }
 use core.walk.{mkCoreBoolLit, extractFnContractSpec, termHasOldCall, substFreeVars}
 use core.rc.kernel.{
-    RcMode, RcNone, RcStOnly,
+    RcMode, RcNone, BorrowMode, BmOwned,
     ValueOrigin, VoImmortal, VoInvariantOuter, VoOwnedLocal,
     rcOriginJoin, rcOriginProject,
     rcTailRecAllowsJoinLoop, rcTailRecEnsuresCanHoist,
     rcTailRecParamNeedsLoopPhi, rcTailRecFreshNameStep,
-    rcTypeIsUnownedPtr, rcTailRecUseConsumesParam, rcTailRecBindingIsDeadOwner,
+    rcTypeIsUnownedPtr, rcTailRecForeignPtrBackedgeSafe, rcTailRecBindingIsDeadOwner,
     rcTailRecParamNeedsDeferredDrop, rcTailRecHasDeadOwner,
     rcTailRecO2ShouldLower, rcTailRecInlineEligible
 }
-use core.rc.classify.{adtTypeContainsForeignPtr, adtTypeContainsPtr, adtTypeSimpleRcMode}
-use core.rc.borrow.{collectPatBinderTypes}
-use core.rc.reuse.{isReuseEligibleMatchWithLayout}
-use core.layout.{LayoutEnv, newLayoutEnv}
-use core.escape.{runEscapeLayoutOnly}
+use core.rc.classify.{RcClassifyCtx, rcTypeMode, typeContainsForeignPtr, adtTypeContainsPtr}
+use core.rc.borrow.{RcBorrowTable, collectPatBinderTypes}
 use codegen.trmc.{analyzeTrmcFunction}
 
 pub def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
@@ -551,8 +547,8 @@ def collectAllTermIds(tm: TaggedTerm, used: Map String Bool): Void = {
     eachChild(tm, c -> collectAllTermIds(c, used))
 }
 
-def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool): String = {
-    let baseId = kUnique(ctx);
+def allocCaptureFreeLoopParam(nextId: () -> Int, baseName: String, used: Map String Bool): String = {
+    let baseId = nextId();
     for (cur = 0) {
         let cand =
             if (cur == 0) "$tr$lp$" + baseName + "$" + intToStr(baseId)
@@ -566,8 +562,24 @@ def allocCaptureFreeLoopParam(ctx: KCtx, baseName: String, used: Map String Bool
     }
 }
 
-pub def tryLowerTailRecFn(
-    ctx: KCtx,
+def allocCaptureFreeLoopLabel(nextId: () -> Int, used: Map String Bool): String = {
+    let baseId = nextId();
+    for (cur = 0) {
+        let cand =
+            if (cur == 0) ".tr_loop_" + intToStr(baseId)
+            else ".tr_loop_" + intToStr(baseId) + "_" + intToStr(cur);
+        let collides = mapContains(used, cand);
+        let (accepted, nextAttempt) = rcTailRecFreshNameStep(collides, cur);
+        if (accepted) {
+            mapInsert(used, cand, true);
+            cand
+        } else continue(nextAttempt)
+    }
+}
+
+pub def tryLowerTailRecFnWithCounter(
+    nextId: () -> Int,
+    localParamMask: List Bool,
     fd: FunDef,
     onlyWhenContracted: Bool,
     keepContractsInLoop: Bool
@@ -593,26 +605,19 @@ pub def tryLowerTailRecFn(
                     !rcTailRecEnsuresCanHoist(hasOld, mentionsVarying)
                 },
             };
-            let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
-                Some(m) -> m,
-                None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
-                    Some(origNm) -> mapGet(ctx.kFnLocalParams, origNm) ?? Nil,
-                    None -> Nil,
-                },
-            };
             let backPassesLocal = hasTail && tailCallBackEdgePassesLocalAlloc(fd.fnName, fd.fnParams, localParamMask, coreValBody);
             if (onlyWhenContracted && !hasContracts) None
             else if (!rcTailRecAllowsJoinLoop(hasTail, ensNeedsPerFrame, backPassesLocal)) None
             else {
                 let sp = fd.fnSpan;
                 let retScm = ScmMono(retTy);
-                let loopLabel = ".tr_loop_" + intToStr(kUnique(ctx));
 
                 let usedIds: Map String Bool = mapNew();
                 forEach(fd.fnParams, (pvd: VarDecl) -> mapInsert(usedIds, pvd.vname, true));
                 collectAllTermIds(coreValBody, usedIds);
                 forEach(reqs, r -> collectAllTermIds(r, usedIds));
                 forEach(decs, d -> collectAllTermIds(d, usedIds));
+                let loopLabel = allocCaptureFreeLoopLabel(nextId, usedIds);
 
                 let phiMaskRev: Cell (List Bool) = cell Nil;
                 let loopParamsRev: Cell (List VarDecl) = cell Nil;
@@ -624,7 +629,7 @@ pub def tryLowerTailRecFn(
                     let needsPhi = rcTailRecParamNeedsLoopPhi(isVar, isUniq);
                     phiMaskRev <- Cons(needsPhi, @phiMaskRev);
                     if (needsPhi) {
-                        let lpNm = allocCaptureFreeLoopParam(ctx, pvd.vname, usedIds);
+                        let lpNm = allocCaptureFreeLoopParam(nextId, pvd.vname, usedIds);
                         let lpVd = VarDecl { vname: lpNm, vscm: pvd.vscm };
                         loopParamsRev <- Cons(lpVd, @loopParamsRev);
                         renamesRev <- Cons((pvd.vname, lpNm), @renamesRev);
@@ -664,6 +669,22 @@ pub def tryLowerTailRecFn(
         },
         _ -> None,
     },
+}
+
+pub def tryLowerTailRecFn(
+    ctx: KCtx,
+    fd: FunDef,
+    onlyWhenContracted: Bool,
+    keepContractsInLoop: Bool
+): Option FunDef = {
+    let localParamMask = match mapGet(ctx.kFnLocalParams, fd.fnName) {
+        Some(m) -> m,
+        None -> match mapGet(ctx.kOrigFnNames, fd.fnName) {
+            Some(origNm) -> mapGet(ctx.kFnLocalParams, origNm) ?? Nil,
+            None -> Nil,
+        },
+    };
+    tryLowerTailRecFnWithCounter(() -> kUnique(ctx), localParamMask, fd, onlyWhenContracted, keepContractsInLoop)
 }
 
 def trIsContainerType(ty: Type): Bool = match typeHeadName(ty) {
@@ -726,316 +747,249 @@ def trHasLocalArrayAlloc(tm: TaggedTerm): Bool = match tm.tnode {
 }
 
 def trTypeIsUnownedPtr(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
+    clsCtx: RcClassifyCtx,
     ptrMemo: Map String Bool,
     ty: Type
 ): Bool = {
-    let hasPtr = adtTypeContainsPtr(adtReg, ptrMemo, ty);
-    let hasFp = if (hasPtr) adtTypeContainsForeignPtr(adtReg, fpMemo, ty) else false;
+    let hasPtr = adtTypeContainsPtr(clsCtx.rccProg.coreAdtReg, ptrMemo, ty);
+    let hasFp = if (hasPtr) typeContainsForeignPtr(clsCtx, ty) else false;
     rcTypeIsUnownedPtr(hasPtr, hasFp)
 }
 
-// Exhaustive back-edge safety gate for `-O2` `joinrec` lowering of `ForeignPtr`-bearing functions:
-// When a function has no unowned-`Ptr` params/locals/sub-expressions (i.e. never separates
-// a raw `Ptr` from its `ForeignPtr` owner — whole owner-carrying values such as
-// `(Ptr, ForeignPtr)` and `(Ptr, ImmBytes)` remain allowed) and no non-self calls or
-// closures, dropping dead owners before `TmJump` preserves C finalizer ordering while
-// guaranteeing O(1) stack.
-def trTermForeignPtrBackedgeSafe(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
+// Exhaustive back-edge hazard scan for `-O2` `joinrec` lowering of `ForeignPtr`-bearing
+// functions, delegating final safety admission to `rcTailRecForeignPtrBackedgeSafe`:
+// - Records `foundUnownedPtr` if any parameter, binding, pattern binder, or expression
+//   has an unowned `Ptr` type (whole owner-carrying values such as `(Ptr, ForeignPtr)`
+//   and `(Ptr, ImmBytes)` remain safe via `rcTypeIsUnownedPtr`).
+// - Records `foundNonSelfOrCls` if any non-self direct call, closure creation, or
+//   closure application appears in the body.
+def trScanBackedgeHazardsTerm(
+    clsCtx: RcClassifyCtx,
     ptrMemo: Map String Bool,
     fnName: String,
-    tm: TaggedTerm
-): Bool =
-    if (trTypeIsUnownedPtr(adtReg, fpMemo, ptrMemo, schemeBody(tm.tscm))) false
-    else {
-        let rec = (c: TaggedTerm) -> trTermForeignPtrBackedgeSafe(adtReg, fpMemo, ptrMemo, fnName, c);
+    tm: TaggedTerm,
+    foundUnownedPtr: Cell Bool,
+    foundNonSelfOrCls: Cell Bool
+): Void = {
+    if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(tm.tscm))) {
+        foundUnownedPtr <- true
+    };
+    if (!(@foundUnownedPtr && @foundNonSelfOrCls)) {
+        let rec = (c: TaggedTerm) ->
+            trScanBackedgeHazardsTerm(clsCtx, ptrMemo, fnName, c, foundUnownedPtr, foundNonSelfOrCls);
         match tm.tnode {
-            TmLit(_) -> true,
-            TmVar(_) -> true,
-            TmGlobalVar(_) -> true,
-            TmTuple(es) -> all(es, rec),
-            TmBlock(es) -> all(es, rec),
-            TmMakeCls(_, _, _) -> false,
-            TmApplyCls(_, _) -> false,
-            TmApplyDir(vd, args) -> vd.vname == fnName && all(args, rec),
-            TmBin(_, l, r) -> rec(l) && rec(r),
+            TmLit(_) -> (),
+            TmVar(_) -> (),
+            TmGlobalVar(_) -> (),
+            TmTuple(es) -> forEach(es, rec),
+            TmBlock(es) -> forEach(es, rec),
+            TmMakeCls(_, _, _) -> foundNonSelfOrCls <- true,
+            TmApplyCls(_, _) -> foundNonSelfOrCls <- true,
+            TmApplyDir(vd, args) -> {
+                if (vd.vname != fnName) foundNonSelfOrCls <- true;
+                forEach(args, rec)
+            },
+            TmBin(_, l, r) -> { rec(l); rec(r) },
             TmUn(_, e) -> rec(e),
-            TmLet(vd, v, b) ->
-                !trTypeIsUnownedPtr(adtReg, fpMemo, ptrMemo, schemeBody(vd.vscm))
-                && rec(v)
-                && rec(b),
-            TmIf(c, th, el) -> rec(c) && rec(th) && rec(el),
-            TmWhile(c, b) -> rec(c) && rec(b),
-            TmJoin(js, eb) ->
-                all(js.jsParams, (p: VarDecl) -> !trTypeIsUnownedPtr(adtReg, fpMemo, ptrMemo, schemeBody(p.vscm)))
-                && rec(eb)
-                && rec(js.jsBody),
-            TmJump(_, args) -> all(args, rec),
-            TmMatch(s, arms) ->
-                rec(s)
-                && all(arms, (a: CoreArm) ->
-                    (match a.caGuard { Some(g) -> rec(g), None -> true })
-                    && rec(a.caBody)
-                ),
-            TmMakeData(_, _, args, _, _) -> all(args, rec),
+            TmLet(vd, v, b) -> {
+                if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(vd.vscm))) {
+                    foundUnownedPtr <- true
+                };
+                rec(v);
+                rec(b)
+            },
+            TmIf(c, th, el) -> { rec(c); rec(th); rec(el) },
+            TmWhile(c, b) -> { rec(c); rec(b) },
+            TmJoin(js, eb) -> {
+                forEach(js.jsParams, (p: VarDecl) ->
+                    if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(p.vscm))) {
+                        foundUnownedPtr <- true
+                    }
+                );
+                rec(eb);
+                rec(js.jsBody)
+            },
+            TmJump(_, args) -> forEach(args, rec),
+            TmMatch(s, arms) -> {
+                rec(s);
+                let scrutTy = schemeBody(s.tscm);
+                forEach(arms, (a: CoreArm) -> {
+                    if (!@foundUnownedPtr) {
+                        let bRev: Cell (List (String, Type)) = cell Nil;
+                        collectPatBinderTypes(clsCtx.rccProg.coreAdtReg, a.caPat, scrutTy, bRev);
+                        forEach(@bRev, ((_, pty)) ->
+                            if (!@foundUnownedPtr && trTypeIsUnownedPtr(clsCtx, ptrMemo, pty)) {
+                                foundUnownedPtr <- true
+                            }
+                        )
+                    };
+                    forEach(a.caGuard, rec);
+                    rec(a.caBody)
+                })
+            },
+            TmMakeData(_, _, args, _, _) -> forEach(args, rec),
             TmGetTag(e) -> rec(e),
             TmRcDup(e, _) -> rec(e),
             TmRcDrop(e, _) -> rec(e),
-            TmRcReset(_, s, _, _, _, b) -> rec(s) && rec(b),
-            TmRcReuse(_, _, _, args, _, _, _) -> all(args, rec),
+            TmRcReset(_, s, _, _, _, b) -> { rec(s); rec(b) },
+            TmRcReuse(_, _, _, args, _, _, _) -> forEach(args, rec),
         }
     }
+}
 
 def trForeignPtrBackedgeSafe(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
+    clsCtx: RcClassifyCtx,
     ptrMemo: Map String Bool,
     fnName: String,
     params: List VarDecl,
     coreValBody: TaggedTerm
-): Bool =
-    all(params, (p: VarDecl) -> !trTypeIsUnownedPtr(adtReg, fpMemo, ptrMemo, schemeBody(p.vscm)))
-    && trTermForeignPtrBackedgeSafe(adtReg, fpMemo, ptrMemo, fnName, coreValBody)
+): Bool = {
+    let foundUnownedPtr = cell any(params, (p: VarDecl) -> trTypeIsUnownedPtr(clsCtx, ptrMemo, schemeBody(p.vscm)));
+    let foundNonSelfOrCls = cell false;
+    trScanBackedgeHazardsTerm(clsCtx, ptrMemo, fnName, coreValBody, foundUnownedPtr, foundNonSelfOrCls);
+    rcTailRecForeignPtrBackedgeSafe(@foundUnownedPtr, @foundNonSelfOrCls)
+}
 
-// Unified `ValueOrigin` + direct-alias analysis sharing `core.rc.borrow.collectPatBinderTypes`,
-// `core.rc.classify.adtTypeSimpleRcMode`, and verified `ValueOrigin` kernels (`rcOriginProject`,
-// `rcOriginJoin`, `rcTailRecUseConsumesParam`, `rcTailRecBindingIsDeadOwner`):
-//   1. `ownedParams`: mirrors `core.rc.borrow` promotion rules — direct param/alias used in
-//      owned position with non-scalar `RcMode`, cyclic back-edge passing `VoOwnedLocal` or
-//      flowing to an owned param slot, or reuse-eligible `TmMatch` on a direct param alias.
-//      Scalar pattern projections (e.g. `Int` field `k`) yield `VoImmortal` and never promote.
-//   2. `hasBackedgeFpOwner`: true iff a binding/expression along a path reaching a direct
-//      self-tail-call has `ValueOrigin == VoOwnedLocal` AND structurally contains `ForeignPtr`.
-//      Borrowed aliases/projections (e.g. match-compiled `let t = $dt$f`) stay `VoInvariantOuter`
-//      and never trigger false lowering.
+// Pure `ValueOrigin` back-edge local-owner scan sharing `core.rc.classify.rcTypeMode`,
+// `core.rc.borrow.collectPatBinderTypes`, `rcOriginProject`, `rcOriginJoin`, and
+// `rcTailRecBindingIsDeadOwner` (parameter ownership comes directly from `RcBorrowTable`
+// with zero duplicated borrow/reuse inference).
 def trWithOriginEnv(
     originEnv: Map String ValueOrigin,
-    directAlias: Map String String,
-    entries: List (String, ValueOrigin, Option String),
+    entries: List (String, ValueOrigin),
     k: () -> ValueOrigin
 ): ValueOrigin = {
     let savedO: Cell (List (String, Option ValueOrigin)) = cell Nil;
-    let savedA: Cell (List (String, Option String)) = cell Nil;
-    forEach(entries, ((nm, orig, aliasOpt)) -> {
+    forEach(entries, ((nm, orig)) -> {
         savedO <- Cons((nm, mapGet(originEnv, nm)), @savedO);
-        savedA <- Cons((nm, mapGet(directAlias, nm)), @savedA);
-        mapInsert(originEnv, nm, orig);
-        match aliasOpt {
-            Some(rootP) -> mapInsert(directAlias, nm, rootP),
-            None -> { let _ = mapRemove(directAlias, nm); () },
-        }
+        mapInsert(originEnv, nm, orig)
     });
     let res = k();
     forEach(@savedO, ((nm, prevOpt)) -> match prevOpt {
         Some(prev) -> mapInsert(originEnv, nm, prev),
         None -> { let _ = mapRemove(originEnv, nm); () },
     });
-    forEach(@savedA, ((nm, prevOpt)) -> match prevOpt {
-        Some(prev) -> mapInsert(directAlias, nm, prev),
-        None -> { let _ = mapRemove(directAlias, nm); () },
-    });
     res
 }
 
-def trAnalyzeOriginBlock(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
-    getLayout: () -> LayoutEnv,
+def trBackedgeLocalFpBlock(
+    clsCtx: RcClassifyCtx,
     fnName: String,
-    params: List VarDecl,
     paramCount: Int,
     es: List TaggedTerm,
-    inOwnedPos: Bool,
     onBackedge: Bool,
     originEnv: Map String ValueOrigin,
-    directAlias: Map String String,
     joinOrigins: Map String (Cell Bool, MutArray ValueOrigin),
-    ownedParams: Map String Bool,
-    backFlows: Cell (List (String, String)),
     hasBackedgeFpOwner: Cell Bool
 ): ValueOrigin = match es {
     Nil -> VoImmortal,
     Cons(last, Nil) ->
-        trAnalyzeOriginRec(
-            adtReg, fpMemo, getLayout, fnName, params, paramCount, last,
-            inOwnedPos, onBackedge, originEnv, directAlias, joinOrigins,
-            ownedParams, backFlows, hasBackedgeFpOwner
+        trBackedgeLocalFpRec(
+            clsCtx, fnName, paramCount, last, onBackedge,
+            originEnv, joinOrigins, hasBackedgeFpOwner
         ),
     Cons(st, rest) -> {
-        let stOrig = trAnalyzeOriginRec(
-            adtReg, fpMemo, getLayout, fnName, params, paramCount, st,
-            false, false, originEnv, directAlias, joinOrigins,
-            ownedParams, backFlows, hasBackedgeFpOwner
+        let stOrig = trBackedgeLocalFpRec(
+            clsCtx, fnName, paramCount, st, false,
+            originEnv, joinOrigins, hasBackedgeFpOwner
         );
-        if (onBackedge && rcTailRecBindingIsDeadOwner(stOrig, adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(st.tscm)))) {
+        if (onBackedge && rcTailRecBindingIsDeadOwner(stOrig, typeContainsForeignPtr(clsCtx, schemeBody(st.tscm)))) {
             hasBackedgeFpOwner <- true
         };
-        trAnalyzeOriginBlock(
-            adtReg, fpMemo, getLayout, fnName, params, paramCount, rest,
-            inOwnedPos, onBackedge, originEnv, directAlias, joinOrigins,
-            ownedParams, backFlows, hasBackedgeFpOwner
+        trBackedgeLocalFpBlock(
+            clsCtx, fnName, paramCount, rest, onBackedge,
+            originEnv, joinOrigins, hasBackedgeFpOwner
         )
     },
 }
 
-def trAnalyzeOriginRec(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
-    getLayout: () -> LayoutEnv,
+def trBackedgeLocalFpRec(
+    clsCtx: RcClassifyCtx,
     fnName: String,
-    params: List VarDecl,
     paramCount: Int,
     tm: TaggedTerm,
-    inOwnedPos: Bool,
     onBackedge: Bool,
     originEnv: Map String ValueOrigin,
-    directAlias: Map String String,
     joinOrigins: Map String (Cell Bool, MutArray ValueOrigin),
-    ownedParams: Map String Bool,
-    backFlows: Cell (List (String, String)),
     hasBackedgeFpOwner: Cell Bool
 ): ValueOrigin = {
     let ty = schemeBody(tm.tscm);
-    let rcMode = adtTypeSimpleRcMode(adtReg, ty);
+    let rcMode = rcTypeMode(clsCtx, ty);
     let clamp = (o: ValueOrigin) -> rcOriginProject(o, rcMode);
-    let rec = (c: TaggedTerm, ownPos: Bool, beFlag: Bool) ->
-        trAnalyzeOriginRec(
-            adtReg, fpMemo, getLayout, fnName, params, paramCount, c,
-            ownPos, beFlag, originEnv, directAlias, joinOrigins,
-            ownedParams, backFlows, hasBackedgeFpOwner
+    let rec = (c: TaggedTerm, beFlag: Bool) ->
+        trBackedgeLocalFpRec(
+            clsCtx, fnName, paramCount, c, beFlag,
+            originEnv, joinOrigins, hasBackedgeFpOwner
         );
     let noteDead = (o: ValueOrigin, eTy: Type) ->
-        if (onBackedge && rcTailRecBindingIsDeadOwner(o, adtTypeContainsForeignPtr(adtReg, fpMemo, eTy))) {
+        if (onBackedge && rcTailRecBindingIsDeadOwner(o, typeContainsForeignPtr(clsCtx, eTy))) {
             hasBackedgeFpOwner <- true
         };
     match tm.tnode {
         TmLit(_) -> VoImmortal,
         TmGlobalVar(_) -> clamp(VoInvariantOuter),
-        TmVar(v) -> {
-            let aliasOpt = mapGet(directAlias, v);
-            let isDirect = match aliasOpt { Some(_) -> true, None -> false };
-            if (rcTailRecUseConsumesParam(isDirect, rcMode, inOwnedPos)) {
-                forEach(aliasOpt, rootP -> mapInsert(ownedParams, rootP, true))
-            };
-            clamp(mapGet(originEnv, v) ?? VoOwnedLocal)
-        },
+        TmVar(v) -> clamp(mapGet(originEnv, v) ?? VoOwnedLocal),
         TmBin(op, l, r) -> {
             let lBe = onBackedge && match op { OpAnd -> true, OpOr -> true, _ -> false };
-            let lOrig = rec(l, false, false);
+            let lOrig = rec(l, false);
             if (lBe) noteDead(lOrig, schemeBody(l.tscm));
-            let rOrig = rec(r, false, lBe && hasSelfTailCall(fnName, paramCount, r));
+            let rOrig = rec(r, lBe && hasSelfTailCall(fnName, paramCount, r));
             if (!lBe && onBackedge) {
                 noteDead(lOrig, schemeBody(l.tscm));
                 noteDead(rOrig, schemeBody(r.tscm))
             };
             clamp(VoOwnedLocal)
         },
-        TmUn(_, e) -> {
-            let _ = rec(e, false, false);
-            clamp(VoOwnedLocal)
-        },
-        TmGetTag(e) -> {
-            let _ = rec(e, false, false);
-            VoImmortal
-        },
-        TmRcDup(e, _) -> {
-            let _ = rec(e, false, false);
-            clamp(VoOwnedLocal)
-        },
-        TmRcDrop(e, _) -> {
-            let _ = rec(e, false, false);
-            VoImmortal
-        },
-        TmWhile(c, b) -> {
-            let _ = rec(c, false, false);
-            let _ = rec(b, false, false);
-            VoImmortal
-        },
-        TmTuple(es) -> {
-            forEach(es, e -> { let _ = rec(e, true, false); () });
-            clamp(VoOwnedLocal)
-        },
+        TmUn(_, e) -> { let _ = rec(e, false); clamp(VoOwnedLocal) },
+        TmGetTag(e) -> { let _ = rec(e, false); VoImmortal },
+        TmRcDup(e, _) -> { let _ = rec(e, false); clamp(VoOwnedLocal) },
+        TmRcDrop(e, _) -> { let _ = rec(e, false); VoImmortal },
+        TmWhile(c, b) -> { let _ = rec(c, false); let _ = rec(b, false); VoImmortal },
+        TmTuple(es) -> { forEach(es, e -> { let _ = rec(e, false); () }); clamp(VoOwnedLocal) },
         TmMakeData(_, _, Nil, _, _) -> VoImmortal,
-        TmMakeData(_, _, args, _, _) -> {
-            forEach(args, a -> { let _ = rec(a, true, false); () });
-            clamp(VoOwnedLocal)
-        },
-        TmRcReuse(_, _, _, args, _, _, _) -> {
-            forEach(args, a -> { let _ = rec(a, true, false); () });
-            clamp(VoOwnedLocal)
-        },
+        TmMakeData(_, _, args, _, _) -> { forEach(args, a -> { let _ = rec(a, false); () }); clamp(VoOwnedLocal) },
+        TmRcReuse(_, _, _, args, _, _, _) -> { forEach(args, a -> { let _ = rec(a, false); () }); clamp(VoOwnedLocal) },
         TmMakeCls(vd, cls, cont) -> {
-            forEach(cls.clsFvs, fv ->
-                forEach(mapGet(directAlias, fv), rootP -> mapInsert(ownedParams, rootP, true))
-            );
-            let clsRc = adtTypeSimpleRcMode(adtReg, schemeBody(vd.vscm));
+            let clsRc = rcTypeMode(clsCtx, schemeBody(vd.vscm));
             let isZeroCap = match cls.clsFvs { Nil -> true, _ -> false };
             let clsOrig = if (clsRc == RcNone || isZeroCap || cls.clsLocalAlloc) VoImmortal else VoOwnedLocal;
             noteDead(clsOrig, schemeBody(vd.vscm));
-            clamp(trWithOriginEnv(originEnv, directAlias, [(vd.vname, clsOrig, None)], () ->
-                rec(cont, inOwnedPos, onBackedge)
-            ))
+            clamp(trWithOriginEnv(originEnv, [(vd.vname, clsOrig)], () -> rec(cont, onBackedge)))
         },
         TmApplyCls(fnTm, args) -> {
-            let _ = rec(fnTm, false, false);
-            forEach(args, a -> { let _ = rec(a, true, false); () });
+            let _ = rec(fnTm, false);
+            forEach(args, a -> { let _ = rec(a, false); () });
             clamp(VoOwnedLocal)
         },
         TmApplyDir(vd, args) ->
             if (vd.vname == fnName && listLen(args) == paramCount) {
-                forEachZip(params, args, (p: VarDecl, a: TaggedTerm) -> {
-                    let aOrig = rec(a, false, false);
-                    let aTy = schemeBody(a.tscm);
-                    let aRc = adtTypeSimpleRcMode(adtReg, aTy);
-                    // Rule R2 (matching `core.rc.borrow.rcCyclicEdgeStepMode`): passing a
-                    // `VoOwnedLocal` RC argument along a self-tail edge promotes slot `p`.
-                    if (aRc != RcNone && aOrig == VoOwnedLocal) {
-                        mapInsert(ownedParams, p.vname, true)
-                    };
-                    noteDead(aOrig, aTy);
-                    match a.tnode {
-                        TmVar(vn) -> forEach(mapGet(directAlias, vn), rootP ->
-                            backFlows <- Cons((p.vname, rootP), @backFlows)
-                        ),
-                        _ -> (),
-                    }
+                forEach(args, (a: TaggedTerm) -> {
+                    let aOrig = rec(a, false);
+                    noteDead(aOrig, schemeBody(a.tscm))
                 });
                 clamp(VoOwnedLocal)
             } else {
-                forEach(args, a -> { let _ = rec(a, true, false); () });
+                forEach(args, a -> { let _ = rec(a, false); () });
                 clamp(VoOwnedLocal)
             },
         TmLet(vd, v, b) -> {
-            let vOrig = rec(v, false, false);
+            let vOrig = rec(v, false);
             let bindTy = schemeBody(vd.vscm);
-            let bindRc = adtTypeSimpleRcMode(adtReg, bindTy);
-            let bindOrig = rcOriginProject(vOrig, bindRc);
-            let bindAlias: Option String =
-                if (bindRc == RcNone) None
-                else match v.tnode {
-                    TmVar(src) -> mapGet(directAlias, src),
-                    _ -> None,
-                };
+            let bindOrig = rcOriginProject(vOrig, rcTypeMode(clsCtx, bindTy));
             noteDead(bindOrig, bindTy);
-            clamp(trWithOriginEnv(originEnv, directAlias, [(vd.vname, bindOrig, bindAlias)], () ->
-                rec(b, inOwnedPos, onBackedge)
-            ))
+            clamp(trWithOriginEnv(originEnv, [(vd.vname, bindOrig)], () -> rec(b, onBackedge)))
         },
         TmIf(c, th, el) -> {
-            let cOrig = rec(c, false, false);
+            let cOrig = rec(c, false);
             noteDead(cOrig, schemeBody(c.tscm));
-            let thOrig = rec(th, inOwnedPos, onBackedge && hasSelfTailCall(fnName, paramCount, th));
-            let elOrig = rec(el, inOwnedPos, onBackedge && hasSelfTailCall(fnName, paramCount, el));
+            let thOrig = rec(th, onBackedge && hasSelfTailCall(fnName, paramCount, th));
+            let elOrig = rec(el, onBackedge && hasSelfTailCall(fnName, paramCount, el));
             clamp(rcOriginJoin(thOrig, elOrig))
         },
         TmBlock(es) ->
-            clamp(trAnalyzeOriginBlock(
-                adtReg, fpMemo, getLayout, fnName, params, paramCount, es,
-                inOwnedPos, onBackedge, originEnv, directAlias, joinOrigins,
-                ownedParams, backFlows, hasBackedgeFpOwner
+            clamp(trBackedgeLocalFpBlock(
+                clsCtx, fnName, paramCount, es, onBackedge,
+                originEnv, joinOrigins, hasBackedgeFpOwner
             )),
         TmJoin(js, eb) -> {
             let nJ = listLen(js.jsParams);
@@ -1043,31 +997,29 @@ def trAnalyzeOriginRec(
             let jArr: MutArray ValueOrigin = arrayNew(if (nJ > 0) nJ else 1, VoImmortal);
             let prevJ = mapGet(joinOrigins, js.jsName);
             mapInsert(joinOrigins, js.jsName, (sawJ, jArr));
-            let ebOrig = rec(eb, inOwnedPos, onBackedge && hasSelfTailCall(fnName, paramCount, eb));
+            let ebOrig = rec(eb, onBackedge && hasSelfTailCall(fnName, paramCount, eb));
             match prevJ {
                 Some(pj) -> mapInsert(joinOrigins, js.jsName, pj),
                 None -> { let _ = mapRemove(joinOrigins, js.jsName); () },
             };
             let bodyBe = onBackedge && hasSelfTailCall(fnName, paramCount, js.jsBody);
-            let entriesRev: Cell (List (String, ValueOrigin, Option String)) = cell Nil;
+            let entriesRev: Cell (List (String, ValueOrigin)) = cell Nil;
             let idx = cell 0;
             forEach(js.jsParams, (p: VarDecl) -> {
                 let k = @idx;
                 let pTy = schemeBody(p.vscm);
-                let pRc = adtTypeSimpleRcMode(adtReg, pTy);
+                let pRc = rcTypeMode(clsCtx, pTy);
                 let pOrig =
                     if (pRc == RcNone) VoImmortal
                     else if (js.jsIsRec || !@sawJ) VoOwnedLocal
                     else rcOriginProject(arrayGet(jArr, k), pRc);
-                if (bodyBe && rcTailRecBindingIsDeadOwner(pOrig, adtTypeContainsForeignPtr(adtReg, fpMemo, pTy))) {
+                if (bodyBe && rcTailRecBindingIsDeadOwner(pOrig, typeContainsForeignPtr(clsCtx, pTy))) {
                     hasBackedgeFpOwner <- true
                 };
-                entriesRev <- Cons((p.vname, pOrig, None), @entriesRev);
+                entriesRev <- Cons((p.vname, pOrig), @entriesRev);
                 idx <- k + 1
             });
-            let bodyOrig = trWithOriginEnv(originEnv, directAlias, listRev(@entriesRev), () ->
-                rec(js.jsBody, inOwnedPos, bodyBe)
-            );
+            let bodyOrig = trWithOriginEnv(originEnv, listRev(@entriesRev), () -> rec(js.jsBody, bodyBe));
             clamp(rcOriginJoin(ebOrig, bodyOrig))
         },
         TmJump(lbl, args) -> {
@@ -1077,26 +1029,24 @@ def trAnalyzeOriginRec(
                     let idx = cell 0;
                     forEach(args, a -> {
                         let k = @idx;
-                        let ao = rec(a, false, false);
+                        let ao = rec(a, false);
                         if (k < arrayLen(jArr)) {
                             arraySet(jArr, k, rcOriginJoin(arrayGet(jArr, k), ao))
                         };
                         idx <- k + 1
                     })
                 },
-                None -> forEach(args, a -> { let _ = rec(a, true, false); () }),
+                None -> forEach(args, a -> { let _ = rec(a, false); () }),
             };
             VoImmortal
         },
         TmMatch(s, arms) -> {
-            // Matching directly on `TmTuple(es)` (`match (xs, ys) { ... }`) borrows each
-            // element individually without materializing a `VoOwnedLocal` tuple (exact match
-            // with `core.rc.borrow.runOriginAnalysis`).
+            let adtReg = clsCtx.rccProg.coreAdtReg;
             let (sIsTuple, sOrig, tupFacts) = match s.tnode {
                 TmTuple(es) -> {
                     let fRev: Cell (List (ValueOrigin, Type)) = cell Nil;
                     forEach(es, e -> {
-                        let eo = rec(e, false, false);
+                        let eo = rec(e, false);
                         let eTy = schemeBody(e.tscm);
                         noteDead(eo, eTy);
                         fRev <- Cons((eo, eTy), @fRev)
@@ -1104,28 +1054,15 @@ def trAnalyzeOriginRec(
                     (true, VoInvariantOuter, listRev(@fRev))
                 },
                 _ -> {
-                    let so = rec(s, false, false);
+                    let so = rec(s, false);
                     noteDead(so, schemeBody(s.tscm));
                     (false, so, Nil)
                 },
             };
-            // Rule R3 (exact SSOT via `core.rc.reuse.isReuseEligibleMatchWithLayout`):
-            // promotes a direct parameter alias only when `scrutTy` is a boxed ADT and a
-            // non-nullary `PatCtor` arm reconstructs a same-`size_class` boxed ADT.
             let scrutTy = schemeBody(s.tscm);
-            match s.tnode {
-                TmVar(sNm) -> forEach(mapGet(directAlias, sNm), rootP ->
-                    if (!mapContains(ownedParams, rootP)
-                        && adtTypeContainsForeignPtr(adtReg, fpMemo, scrutTy)
-                        && isReuseEligibleMatchWithLayout(getLayout(), scrutTy, sNm, arms)) {
-                        mapInsert(ownedParams, rootP, true)
-                    }
-                ),
-                _ -> (),
-            };
             let resOrig = cell VoImmortal;
             forEach(arms, (a: CoreArm) -> {
-                let entriesRev: Cell (List (String, ValueOrigin, Option String)) = cell Nil;
+                let entriesRev: Cell (List (String, ValueOrigin)) = cell Nil;
                 match (sIsTuple, a.caPat) {
                     (true, PatTuple(ps)) -> {
                         let pCur = cell ps;
@@ -1141,9 +1078,8 @@ def trAnalyzeOriginRec(
                                         let bRev: Cell (List (String, Type)) = cell Nil;
                                         collectPatBinderTypes(adtReg, p, eTy, bRev);
                                         forEach(listRev(@bRev), ((nm, pty)) -> {
-                                            let fRc = adtTypeSimpleRcMode(adtReg, pty);
-                                            let projO = rcOriginProject(eo, fRc);
-                                            entriesRev <- Cons((nm, projO, None), @entriesRev)
+                                            let projO = rcOriginProject(eo, rcTypeMode(clsCtx, pty));
+                                            entriesRev <- Cons((nm, projO), @entriesRev)
                                         });
                                         pCur <- rp
                                     },
@@ -1157,81 +1093,140 @@ def trAnalyzeOriginRec(
                         let bRev: Cell (List (String, Type)) = cell Nil;
                         collectPatBinderTypes(adtReg, a.caPat, scrutTy, bRev);
                         forEach(listRev(@bRev), ((nm, pty)) -> {
-                            let fRc = adtTypeSimpleRcMode(adtReg, pty);
-                            let projO = rcOriginProject(sOrig, fRc);
-                            entriesRev <- Cons((nm, projO, None), @entriesRev)
+                            let projO = rcOriginProject(sOrig, rcTypeMode(clsCtx, pty));
+                            entriesRev <- Cons((nm, projO), @entriesRev)
                         })
                     },
                 };
                 let armBe = onBackedge && hasSelfTailCall(fnName, paramCount, a.caBody);
-                let armOrig = trWithOriginEnv(originEnv, directAlias, listRev(@entriesRev), () -> {
+                let armOrig = trWithOriginEnv(originEnv, listRev(@entriesRev), () -> {
                     forEach(a.caGuard, g -> {
-                        let gOrig = rec(g, false, false);
-                        if (armBe && rcTailRecBindingIsDeadOwner(gOrig, adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(g.tscm)))) {
+                        let gOrig = rec(g, false);
+                        if (armBe && rcTailRecBindingIsDeadOwner(gOrig, typeContainsForeignPtr(clsCtx, schemeBody(g.tscm)))) {
                             hasBackedgeFpOwner <- true
                         }
                     });
-                    rec(a.caBody, inOwnedPos, armBe)
+                    rec(a.caBody, armBe)
                 });
                 resOrig <- rcOriginJoin(@resOrig, armOrig)
             });
             clamp(@resOrig)
         },
         TmRcReset(tok, s, _, _, _, b) -> {
-            let sOrig = rec(s, false, false);
+            let sOrig = rec(s, false);
             noteDead(sOrig, schemeBody(s.tscm));
-            clamp(trWithOriginEnv(originEnv, directAlias, [(tok, VoOwnedLocal, None)], () ->
-                rec(b, inOwnedPos, onBackedge)
-            ))
+            clamp(trWithOriginEnv(originEnv, [(tok, VoOwnedLocal)], () -> rec(b, onBackedge)))
         },
     }
 }
 
-def trHasDeadForeignPtrOwner(
-    adtReg: Map String AdtInfo,
-    fpMemo: Map String Bool,
-    getLayout: () -> LayoutEnv,
+def trHasBackedgeLocalFpOwner(
+    clsCtx: RcClassifyCtx,
     fnName: String,
     params: List VarDecl,
-    varyingParams: List String,
     coreValBody: TaggedTerm
 ): Bool = {
     let originEnv: Map String ValueOrigin = mapNew();
-    let directAlias: Map String String = mapNew();
     forEach(params, (p: VarDecl) -> {
-        let pRc = adtTypeSimpleRcMode(adtReg, schemeBody(p.vscm));
-        mapInsert(originEnv, p.vname, if (pRc == RcNone) VoImmortal else VoInvariantOuter);
-        if (pRc != RcNone) mapInsert(directAlias, p.vname, p.vname)
+        let pRc = rcTypeMode(clsCtx, schemeBody(p.vscm));
+        mapInsert(originEnv, p.vname, if (pRc == RcNone) VoImmortal else VoInvariantOuter)
     });
-    let ownedParams: Map String Bool = mapNew();
-    let backFlows: Cell (List (String, String)) = cell Nil;
     let hasBackedgeFpOwner = cell false;
-    let _ = trAnalyzeOriginRec(
-        adtReg, fpMemo, getLayout, fnName, params, listLen(params), coreValBody,
-        true, true, originEnv, directAlias, mapNew(),
-        ownedParams, backFlows, hasBackedgeFpOwner
+    let _ = trBackedgeLocalFpRec(
+        clsCtx, fnName, listLen(params), coreValBody, true,
+        originEnv, mapNew(), hasBackedgeFpOwner
     );
-    let flows = @backFlows;
-    let changed = cell true;
+    @hasBackedgeFpOwner
+}
+
+def trHasOwnedVaryingFpParam(
+    clsCtx: RcClassifyCtx,
+    params: List VarDecl,
+    modes: List BorrowMode,
+    varyingParams: List String
+): Bool = {
+    let pCur = cell params;
+    let mCur = cell modes;
+    let found = cell false;
     for () {
-        if (@changed) {
-            changed <- false;
-            forEach(flows, ((dstParam, srcRoot)) ->
-                if (mapContains(ownedParams, dstParam) && !mapContains(ownedParams, srcRoot)) {
-                    mapInsert(ownedParams, srcRoot, true);
-                    changed <- true
-                }
-            );
+        if (!@found && (match @pCur { Nil -> false, _ -> true })) {
+            match @pCur {
+                Cons(p, pr) -> {
+                    let isOwn = match @mCur {
+                        Cons(bm, mr) -> { mCur <- mr; bm == BmOwned },
+                        Nil -> false,
+                    };
+                    let isVar = listContainsStr(varyingParams, p.vname);
+                    let hasFp = if (isVar && isOwn) typeContainsForeignPtr(clsCtx, schemeBody(p.vscm)) else false;
+                    if (rcTailRecParamNeedsDeferredDrop(isVar, isOwn, hasFp)) {
+                        found <- true
+                    };
+                    pCur <- pr
+                },
+                Nil -> (),
+            };
             continue()
         }
     };
-    let hasOwnedVaryingFpParam = any(params, (p: VarDecl) -> {
-        let isVar = listContainsStr(varyingParams, p.vname);
-        let isOwn = mapContains(ownedParams, p.vname);
-        let hasFp = adtTypeContainsForeignPtr(adtReg, fpMemo, schemeBody(p.vscm));
-        rcTailRecParamNeedsDeferredDrop(isVar, isOwn, hasFp)
-    });
-    rcTailRecHasDeadOwner(hasOwnedVaryingFpParam, @hasBackedgeFpOwner)
+    @found
+}
+
+// Post-borrow `-O2` `ForeignPtr` deferred-drop `joinrec` lowering (`core.rc` SSOT):
+// Runs immediately after `inferRcBorrowsWithExports` and before Perceus insertion,
+// consuming the exact inferred `RcBorrowTable` (`BmOwned` vs `BmBorrowed`, including
+// branch-demand merging and `isReuseEligibleMatchForParam` reuse promotion) as the
+// single source of truth.
+pub def lowerDeferredDropTailRecInCoreRc(
+    prog: CoreProgram,
+    clsCtx: RcClassifyCtx,
+    borrows: RcBorrowTable
+): (CoreProgram, Bool) = {
+    let ptrMemo: Map String Bool = mapNew();
+    let nextIdCell = cell 100000;
+    let nextId = () -> {
+        let id = @nextIdCell;
+        nextIdCell <- id + 1;
+        id
+    };
+    let lookupFn = (fnm: String) -> mapGet(prog.coreFns, fnm);
+    let loweredRev: Cell (List (String, FunDef)) = cell Nil;
+    forEach(prog.coreFnNames, nm ->
+        forEach(mapGet(prog.coreFns, nm), (fd: FunDef) ->
+            match fd.fnFvs {
+                Cons(_, _) -> (),
+                Nil -> {
+                    let (_, _, coreValBody, _) = decomposeFnContractsForTailRec(fd.fnBody);
+                    let paramCount = listLen(fd.fnParams);
+                    if (hasSelfTailCall(nm, paramCount, coreValBody)
+                        && !isUncontractedTrmcCandidate(prog.coreAdtReg, lookupFn, prog.coreExterns, fd)) {
+                        let varyingParams = collectVaryingSelfTailParams(nm, fd.fnParams, coreValBody);
+                        let pModes = mapGet(borrows.rbtFnParamModes, nm) ?? Nil;
+                        let hasOwnedVaryingFp = trHasOwnedVaryingFpParam(clsCtx, fd.fnParams, pModes, varyingParams);
+                        let hasBackedgeLocalFp =
+                            if (hasOwnedVaryingFp) false
+                            else trHasBackedgeLocalFpOwner(clsCtx, nm, fd.fnParams, coreValBody);
+                        let hasDeadFp = rcTailRecHasDeadOwner(hasOwnedVaryingFp, hasBackedgeLocalFp);
+                        let fpSafe =
+                            if (!hasDeadFp) false
+                            else trForeignPtrBackedgeSafe(clsCtx, ptrMemo, nm, fd.fnParams, coreValBody);
+                        if (rcTailRecO2ShouldLower(false, false, false, false, hasDeadFp, fpSafe)) {
+                            let pinnedMask = mapGet(borrows.rbtFnPinnedBorrowed, nm) ?? Nil;
+                            forEach(tryLowerTailRecFnWithCounter(nextId, pinnedMask, fd, false, true), trFd ->
+                                loweredRev <- Cons((nm, trFd), @loweredRev)
+                            )
+                        }
+                    }
+                },
+            }
+        )
+    );
+    match @loweredRev {
+        Nil -> (prog, false),
+        items -> {
+            forEach(items, ((nm, trFd)) -> mapInsert(prog.coreFns, nm, trFd));
+            (prog, true)
+        },
+    }
 }
 
 pub def lowerTailRecInProgramFns(
@@ -1244,21 +1239,6 @@ pub def lowerTailRecInProgramFns(
     o2Selective: Bool
 ): Map String Bool = {
     let lowered: Map String Bool = mapNew();
-    let fpMemo: Map String Bool = mapNew();
-    let ptrMemo: Map String Bool = mapNew();
-    let layoutCell: Cell (Option LayoutEnv) = cell None;
-    let getLayout = () -> match @layoutCell {
-        Some(le) -> le,
-        None -> {
-            let esc = runEscapeLayoutOnly(ctx.kAdtReg, mapKeys(ctx.kAdtReg));
-            let le = newLayoutEnv(
-                ctx.kAdtReg, esc.escRecAdts, esc.escInlineCycleAdts,
-                true, isFreestandingMode(), _ -> false, mapNew(), mapNew()
-            );
-            layoutCell <- Some(le);
-            le
-        },
-    };
     forEach(fnNames, nm ->
         forEach(mapGet(fns, nm), (fd: FunDef) ->
             match fd.fnFvs {
@@ -1275,12 +1255,7 @@ pub def lowerTailRecInProgramFns(
                                 let hasIdx = if (hasCont) trHasIndexedAccess(coreValBody) else false;
                                 let hasSc = if (hasCont && hasIdx) trHasShortCircuitSelfCall(nm, paramCount, coreValBody) else false;
                                 let hasArr = if (hasCont && hasIdx && !hasSc) trHasLocalArrayAlloc(coreValBody) else false;
-                                let varyingParams = collectVaryingSelfTailParams(nm, fd.fnParams, coreValBody);
-                                let hasDeadFp = trHasDeadForeignPtrOwner(ctx.kAdtReg, fpMemo, getLayout, nm, fd.fnParams, varyingParams, coreValBody);
-                                let fpSafe =
-                                    if (!hasDeadFp) false
-                                    else trForeignPtrBackedgeSafe(ctx.kAdtReg, fpMemo, ptrMemo, nm, fd.fnParams, coreValBody);
-                                rcTailRecO2ShouldLower(hasCont, hasIdx, hasSc, hasArr, hasDeadFp, fpSafe)
+                                rcTailRecO2ShouldLower(hasCont, hasIdx, hasSc, hasArr, false, false)
                             };
                         if (allowO2) {
                             forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd -> {
