@@ -371,8 +371,17 @@ test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_O
 test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_edges")" = CONTAINER_CERT_EDGES_OK
 "$CHECKER_BIN" "$TMP_DIR/container_edges.sdrcore"
 # Rename just one projection to produce the positive control for the forged certificate.
-sed 's/Pocket(_, c) -> cellSet(c, 42)/Pocket(_, other) -> cellSet(other, 42)/' \
-    tests/container_cert_edges.sdr > "$TMP_DIR/unique_projections.sdr"
+python3 - tests/container_cert_edges.sdr "$TMP_DIR/unique_projections.sdr" <<'PYTHON'
+from pathlib import Path
+import sys
+
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+old = "Pocket(_, c) -> c <- 42"
+new = "Pocket(_, other) -> other <- 42"
+count = src.count(old)
+assert count == 1, f"expected exactly 1 occurrence of {old!r}, found {count}"
+Path(sys.argv[2]).write_text(src.replace(old, new, 1), encoding="utf-8")
+PYTHON
 "$SIDRA_BIN" --dump-core "$TMP_DIR/unique_projections.sdrcore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.sdr"
 test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
 "$CHECKER_BIN" "$TMP_DIR/unique_projections.sdrcore"

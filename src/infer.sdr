@@ -15,7 +15,15 @@ use sys.env.getEnv
 use host_ffi.resolveWorkerMaxJobs
 use sys.io.eprintLn
 use sys.time.monotonicNanos
-use ast.state_for.{stateBindingError, transitionError}
+use ast.state_for.{
+    stateBindingError, transitionError,
+    StateChildSlot, StateChildPolicy, stateChildPolicy,
+    ScsStateForInit, ScsStateForBody, ScsBlockPrefix, ScsBlockLast,
+    ScsIfCond, ScsIfBranch, ScsLetRhs, ScsLetBody, ScsLetElseScrut, ScsLetElseBranch,
+    ScsDeferCleanup, ScsDeferBody, ScsLoopContractClause, ScsLoopContractBody,
+    ScsMatchScrut, ScsMatchGuard, ScsMatchArmBody, ScsClosureBody,
+    ScsNestedLoopInit, ScsNestedLoopBody, ScsScopeBarrier, ScsCallArg, ScsValueSubexpr
+}
 use ast.{
     Span, VisPublic, VisPrivate,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
@@ -2365,27 +2373,94 @@ def isModeOnlyPolyFnVar(ctx: InferCtx, env: TypeEnv, val: Form): Bool = match va
     _ -> false,
 }
 
+def markStateChild(slot: StateChildSlot, child: Form): Form =
+    if (stateChildPolicy(slot).scpPropagatesTail) markStateTail(child) else child
+
 // Grant a transition only to calls reached through result-producing edges.
-// The private callee is unspellable in source. No arguments, guards, cleanup
-// expressions, nested functions or nested loops inherit this permission.
+// The private callee is unspellable in source. Every Expr variant is enumerated
+// explicitly and routed through `stateChildPolicy` so no non-tail slot can
+// inherit transition permission.
 def markStateTail(f: Form): Form = {
     let node = match f.node {
         ExApply(c, args) -> match c.node {
-            ExContinue -> ExApply(mkTypedForm(c.pos, ScmSlot, ExVar("$state$next")), args),
+            ExContinue -> ExApply(
+                mkTypedForm(c.pos, ScmSlot, ExVar("$state$next")),
+                listMap(args, a -> markStateChild(ScsCallArg, a))
+            ),
             _ -> f.node,
         },
-        ExIf(c, t, e) -> ExIf(c, markStateTail(t), markStateTail(e)),
-        ExLet(v, x, b) -> ExLet(v, x, markStateTail(b)),
-        ExLetElse(p, x, e, b) -> ExLetElse(p, x, markStateTail(e), markStateTail(b)),
-        ExDefer(c, b) -> ExDefer(c, markStateTail(b)),
-        ExLoopContract(is, ds, b) -> ExLoopContract(is, ds, markStateTail(b)),
+        ExIf(c, t, e) -> ExIf(
+            markStateChild(ScsIfCond, c),
+            markStateChild(ScsIfBranch, t),
+            markStateChild(ScsIfBranch, e)
+        ),
+        ExLet(v, x, b) -> ExLet(
+            v,
+            markStateChild(ScsLetRhs, x),
+            markStateChild(ScsLetBody, b)
+        ),
+        ExLetElse(p, x, e, b) -> ExLetElse(
+            p,
+            markStateChild(ScsLetElseScrut, x),
+            markStateChild(ScsLetElseBranch, e),
+            markStateChild(ScsLetElseBranch, b)
+        ),
+        ExDefer(c, b) -> ExDefer(
+            markStateChild(ScsDeferCleanup, c),
+            markStateChild(ScsDeferBody, b)
+        ),
+        ExLoopContract(is, ds, b) -> ExLoopContract(
+            listMap(is, ((sp, e)) -> (sp, markStateChild(ScsLoopContractClause, e))),
+            listMap(ds, ((sp, e)) -> (sp, markStateChild(ScsLoopContractClause, e))),
+            markStateChild(ScsLoopContractBody, b)
+        ),
         ExBlock(xs) -> match listRev(xs) {
             Nil -> f.node,
-            Cons(last, rest) -> ExBlock(listRev(Cons(markStateTail(last), rest))),
+            Cons(last, rest) -> ExBlock(listRev(Cons(
+                markStateChild(ScsBlockLast, last),
+                listMap(rest, s -> markStateChild(ScsBlockPrefix, s))
+            ))),
         },
-        ExMatch(x, arms) -> ExMatch(x, listMap(arms, (a: MatchArm) ->
-            MatchArm { pat: a.pat, guard: a.guard, body: markStateTail(a.body) })),
-        _ -> f.node,
+        ExMatch(x, arms) -> ExMatch(
+            markStateChild(ScsMatchScrut, x),
+            listMap(arms, (a: MatchArm) -> MatchArm {
+                pat: a.pat,
+                guard: mapOption(a.guard, g -> markStateChild(ScsMatchGuard, g)),
+                body: markStateChild(ScsMatchArmBody, a.body),
+            })
+        ),
+        ExAbs(ps, rt, et, b) ->
+            if (stateChildPolicy(ScsClosureBody).scpPropagatesTail) ExAbs(ps, rt, et, markStateTail(b)) else f.node,
+        ExStateFor(ps, xs, b) ->
+            if (stateChildPolicy(ScsNestedLoopInit).scpPropagatesTail || stateChildPolicy(ScsNestedLoopBody).scpPropagatesTail)
+                ExStateFor(ps, listMap(xs, x -> markStateChild(ScsNestedLoopInit, x)), markStateChild(ScsNestedLoopBody, b))
+            else f.node,
+        ExWhile(c, b) ->
+            if (stateChildPolicy(ScsNestedLoopInit).scpPropagatesTail || stateChildPolicy(ScsNestedLoopBody).scpPropagatesTail)
+                ExWhile(markStateChild(ScsNestedLoopInit, c), markStateChild(ScsNestedLoopBody, b))
+            else f.node,
+        ExFor(p, it, b, st) ->
+            if (stateChildPolicy(ScsNestedLoopInit).scpPropagatesTail || stateChildPolicy(ScsNestedLoopBody).scpPropagatesTail)
+                ExFor(p, markStateChild(ScsNestedLoopInit, it), markStateChild(ScsNestedLoopBody, b), mapOption(st, s -> markStateChild(ScsNestedLoopInit, s)))
+            else f.node,
+        ExBoundary(_, _, _, _) -> if (stateChildPolicy(ScsScopeBarrier).scpPropagatesTail) f.node else f.node,
+        ExExit(_, _, _) -> if (stateChildPolicy(ScsScopeBarrier).scpPropagatesTail) f.node else f.node,
+        ExHandle(_, _, _) -> if (stateChildPolicy(ScsScopeBarrier).scpPropagatesTail) f.node else f.node,
+        ExLocal(_) -> if (stateChildPolicy(ScsScopeBarrier).scpPropagatesTail) f.node else f.node,
+        ExLit(_) -> f.node,
+        ExInterpStr(_) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExVar(_) -> f.node,
+        ExTuple(_) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExStructInit(_, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExStructUpdate(_, _, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExList(_) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExBin(_, _, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExUn(_, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExBreak -> f.node,
+        ExContinue -> f.node,
+        ExField(_, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExTry(_) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
+        ExContract(_, _) -> if (stateChildPolicy(ScsValueSubexpr).scpPropagatesTail) f.node else f.node,
     };
     Form { pos: f.pos, ty: f.ty, annot: f.annot, node: node }
 }
@@ -2432,7 +2507,8 @@ def inferStateFor(ctx: InferCtx, env: TypeEnv, f: Form, ps: List VarDecl, xs: Li
                 ScmSlot -> None,
                 scm -> Some(instantiateScheme(ctx, expandScheme(ctx, scm, x.pos)?, x.pos)),
             };
-            let init = inferFormExpected(ctx, env, x, ann)?;
+            let initEnv = if (stateChildPolicy(ScsStateForInit).scpInStateScope) env else env;
+            let init = inferFormExpected(ctx, initEnv, x, ann)?;
             let ty = ann ?? schemeBody(init.ty);
             flowTypesWithOrigin(ctx, ty, schemeBody(init.ty), 1, x.pos, EoAt(f.pos, "expected by state binding `" + p.vname + "`"))?;
             names <- Cons(p.vname, @names);
@@ -2444,10 +2520,12 @@ def inferStateFor(ctx: InferCtx, env: TypeEnv, f: Form, ps: List VarDecl, xs: Li
     let decls = listRev(@params);
     let binds = listMap(decls, (p: VarDecl) -> (p.vname, p.vscm));
     let signature = ScmMono(TyTuple(listMap(decls, (p: VarDecl) -> schemeBody(p.vscm))));
-    let inner = envExtendManyAt(env, Cons(("$state$next", signature), binds), @ctx.lamDepth);
+    let bodyPolicy = stateChildPolicy(ScsStateForBody);
+    let inner = if (bodyPolicy.scpInStateScope) envExtendManyAt(env, Cons(("$state$next", signature), binds), @ctx.lamDepth) else env;
+    let bodyForm = if (bodyPolicy.scpPropagatesTail) markStateTail(body) else body;
     let saved = @ctx.inLoop;
     ctx.inLoop <- false;
-    let res = inferFormExpected(ctx, inner, markStateTail(body), expected);
+    let res = inferFormExpected(ctx, inner, bodyForm, expected);
     ctx.inLoop <- saved;
     let b = res?;
     Ok(Form { pos: f.pos, ty: b.ty, annot: f.annot, node: ExStateFor(decls, listRev(@inits), b) })

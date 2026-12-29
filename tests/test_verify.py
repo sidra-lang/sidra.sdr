@@ -1187,7 +1187,7 @@ def _submit_d1_tasks(
             sidra, "verify", "--json", "--solver", z3_bin,
             "--src-root", str(repo_root),
             "--fn", "mulIntervalCornerSound", "--fn", "arrayLenCheckSafe", "--fn", "relSubDivBoundsSound",
-            "--fn", "initialStrictSlackSound",
+            "--fn", "initialStrictSlackSound", "--fn", "decParamUpperBoundSound",
             "--fn", "windowSymbolicSafeSound", "--fn", "grid2dSymbolicSafeSound", "--fn", "reverseSymbolicSafeSound",
             str(w2a_thms),
         ])
@@ -1308,9 +1308,39 @@ def _submit_d1_tasks(
         ("state_tail", "!tail) 2", "!tail) 0"),
         ("state_arity", "expected == actual) 0", "expected != actual) 0"),
         ("state_duplicate", "repeated) 2", "repeated) 0"),
+        ("state_slot_cond_tail", "ScsIfCond -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsIfCond -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_prefix_tail", "ScsBlockPrefix -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsBlockPrefix -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_guard_tail", "ScsMatchGuard -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsMatchGuard -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_cleanup_tail", "ScsDeferCleanup -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsDeferCleanup -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_closure_tail", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsClosureBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_nested_body_tail", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: false },", "ScsNestedLoopBody -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
+        ("state_slot_last_stop", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
+        ("state_slot_init_scope", "ScsStateForInit -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: false },", "ScsStateForInit -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
     ]:
-        assert state_src.count(old) == 1
-        futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new)))
+        assert state_src.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new, 1)))
+
+    loops_src = (repo_root / "src/core/facts/loops.sdr").read_text(encoding="utf-8")
+    loops_bound_block = loops_src[loops_src.index("pub data InitBoundRole {"):loops_src.index("def findLenOwnerArrId(")]
+    for label, old, new in [
+        ("dec_param_allows_lower", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (stepSafe && step >= 1) IbtFullScalarAndUpper else IbtNone,"),
+        ("dec_rel_ignores_len_id", "if (srcLenId < 0 || dstLenId < 0 || srcLenId != dstLenId || off < 0) false", "if (srcLenId < 0 || dstLenId < 0 || off < 0) false"),
+        ("dec_rel_ignores_step_safe", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (step >= 1) IbtUpperOnly else IbtNone,"),
+    ]:
+        assert loops_bound_block.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, loops_bound_block.replace(old, new, 1)))
+
+    solver_src = (repo_root / "src/verify/solver.sdr").read_text(encoding="utf-8")
+    entry_block = solver_src[solver_src.index("pub data LoopEntryEdgeAction {"):solver_src.index("pub data JoinIncoming {")]
+    for label, old, new in [
+        ("loop_entry_drop_prefix_write", "lesHeaderHasWrite: st.lesHeaderHasWrite || wroteHeap,", "lesHeaderHasWrite: st.lesHeaderHasWrite,"),
+        ("loop_entry_outer_as_header", "else if (isHeaderTarget) LeaEnterHeader", "else if (isHeaderTarget || !isHeaderTarget) LeaEnterHeader"),
+        ("loop_entry_outer_increments_header", "lesOuterEdges: st.lesOuterEdges + 1,", "lesHeaderEdges: st.lesHeaderEdges + 1, lesOuterEdges: st.lesOuterEdges + 1,"),
+        ("loop_entry_skip_param_bind", "else if (paramRem == 0 && argRem == 0) JbaDone", "else if (argRem == 0) JbaDone"),
+        ("loop_entry_zero_enters", "else if (st.lesHeaderEdges == 0) LepSkipLoop", "else if (st.lesHeaderEdges == 0) LepEnterInduction"),
+    ]:
+        assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
+        futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
 
     # Submit heaviest positive D1 jobs first (LPT order)
     futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
@@ -1320,13 +1350,18 @@ def _submit_d1_tasks(
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
     for sh_path, sh_fns, min_obs in [
         (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
-        (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError"], 12),
+        (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError", "stateChildPolicy"], 16),
+        (repo_root / "src/verify/solver.sdr", [
+            "classifyEntryJumpEdge", "loopEntryInit", "loopEntryStepHeader",
+            "loopEntryStepOuter", "loopEntryStepUnknown", "loopEntryDecidePlan", "joinBindStep",
+        ], 25),
         (repo_root / "src" / "core.sdr", ["coFreshBatchEnd", "coFlatTotalArity"], 7),
         (repo_root / "src" / "codegen" / "wasmgc" / "types.sdr", ["uleb32Len", "sleb32Len", "sleb64Len"], 18),
         (repo_root / "src" / "core" / "facts" / "loops.sdr", [
             "finiteStepSubOffOk", "finiteStepSubNoWrap",
             "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
-        ], 5),
+            "ssaInitBoundTransfer", "ssaCanTransferUpperRel",
+        ], 13),
         (repo_root / "src" / "core" / "rc" / "kernel.sdr", [
             "rcModeRank", "borrowModeRank", "borrowModeJoin", "rcSccTermRank",
             "rcPinnedUseConservesOwner", "rcMapRestoreBoolSlot", "rcMapRestoreStrSlot",
@@ -1366,6 +1401,7 @@ def _submit_d1_tasks(
     conc_rt_root = repo_root / "runtime" / "src"
     tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
     jp_proto = repo_root / "verify" / "join_param_phase_protocol.sdr"
+    le_proto = repo_root / "verify" / "loop_entry_protocol.sdr"
     conc_proto_path = repo_root / "verify" / "conc_actor_lifecycle_protocol.sdr"
     cfa_proto_path = repo_root / "verify" / "wiring_cfa_protocol.sdr"
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
@@ -1378,6 +1414,7 @@ def _submit_d1_tasks(
         ("wiring_cfa_protocol", cfa_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("wiring_cfa_fields_protocol", cfa_fields_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("join_param_phase_protocol", jp_proto, ["--src-root", str(repo_root)], True),
+        ("loop_entry_protocol", le_proto, ["--src-root", str(repo_root)], True),
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
     ]:
@@ -7862,6 +7899,7 @@ def main() -> int:
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
     sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
+    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=22)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -16650,6 +16688,184 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
 
     print(f"PASS [verify_simd_and_oz_kernels]: production std.simd + 3 Core kernels + {len(mutants)} negative mutants (all ensures/refuted) verified")
+
+
+def test_verify_state_for_entry_soundness(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:
+    """PR #451 R2 soundness regression: non-direct state `for` entries (early exit,
+    shadowed same-name outer var, prefix/branch cell writes, multi-arg mid-way exit,
+    nested boundaries, zero-param loops, all-exit entries, unmodeled `if` conditions)
+    plus `--contracts=check` runtime parity and protocol mutation checks."""
+    with tempfile.TemporaryDirectory(prefix="sidra_state_for_entry_") as td:
+        tmp = Path(td)
+
+        # 1. Negative cases must be rejected statically AND fail at runtime under --contracts=check.
+        neg_cases = [
+            (
+                "entry2_early_exit",
+                """
+pub verified def early(flag: Bool): Int
+    ensures r -> r == 0
+= boundary done {
+    for (i = if (flag) exit done 9 else 42) { 0 }
+}
+def main(): Void = printLn(f"{early(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "same_shadow_outer",
+                """
+pub verified def same(flag: Bool): Int
+    ensures r -> r == 0
+= {
+    let i = 0;
+    boundary out {
+        for (i = if (flag) exit out 0 else 42)
+            invariant i == 0
+        { i }
+    }
+}
+def main(): Void = printLn(f"{same(false)}")
+""",
+                "invariant_init",
+            ),
+            (
+                "entry6_prefix_write",
+                """
+use std.option.{Option, Some, None}
+pub verified def early(x: Option Int): Option Int = {
+    let c = cell 0;
+    let _ = for (i = { c <- 7; x? }) invariant true { i };
+    assert(@c == 0);
+    Some(@c)
+}
+def main(): Void = printLn(f"{early(Some(1)) ?? (-1)}")
+""",
+                "assert",
+            ),
+            (
+                "multi_arg_mid_exit_bad",
+                """
+pub verified def mid(flag: Bool): Int
+    ensures r -> r == 32
+= {
+    let c = cell 0;
+    boundary done {
+        for (a = { c <- 1; 10 }, b = if (flag) exit done @c else { c <- 2; 20 })
+            invariant a == 10 && b == 20 && @c == 2
+        { a + b + @c }
+    }
+}
+def main(): Void = printLn(f"{mid(true)}")
+""",
+                "ensures",
+            ),
+            (
+                "nested_boundary_bad",
+                """
+pub verified def nested(a: Bool, b: Bool): Int
+    ensures r -> if (a) r == 1 else r == 3
+= boundary outerB {
+    boundary innerB {
+        for (i = if (a) exit outerB 1 else if (b) exit innerB 2 else 3)
+            invariant i == 3
+        { i }
+    }
+}
+def main(): Void = printLn(f"{nested(false, true)}")
+""",
+                "ensures",
+            ),
+            (
+                "unmodeled_if_cond_early_exit",
+                """
+def opaquePred(n: Int): Bool = (n * 7 + 3) % 2 == 0
+pub verified def earlyOpaque(n: Int): Int
+    ensures r -> r == 0
+= boundary done {
+    for (i = if (opaquePred(n)) exit done 9 else 42) { 0 }
+}
+def main(): Void = printLn(f"{earlyOpaque(1)}")
+""",
+                "ensures",
+            ),
+        ]
+
+        for name, src, expected_kind in neg_cases:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src.strip() + "\n", encoding="utf-8")
+            rv = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
+            assert rv.returncode != 0, f"{name} unexpectedly verified:\n{rv.stdout}\n{rv.stderr}"
+            dv = json.loads(rv.stdout)
+            refuted = [o for o in dv.get("obligations", []) if o.get("verdict") == "refuted" and o.get("kind") == expected_kind]
+            assert refuted, f"{name} did not refute {expected_kind}: {dv}"
+
+            exe = tmp / f"{name}_checked"
+            rb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
+            assert rb.returncode == 0, f"{name} --contracts=check build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run([str(exe)])
+            assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
+
+        # 2. Positive cases must verify statically AND pass at runtime under --contracts=check.
+        pos_src = (repo_root / "tests/cases/verify/state_for_entry_ok.sdr").read_text(encoding="utf-8")
+        pos_run = tmp / "state_for_entry_pos_run.sdr"
+        pos_run.write_text(
+            pos_src
+            + "\ndef main(): Void = {\n"
+            + "    if (earlyOk(true) != 9 || earlyOk(false) != 0) panic(\"earlyOk\");\n"
+            + "    if (sameOk(true) != 0 || sameOk(false) != 42) panic(\"sameOk\");\n"
+            + "    if ((entryWriteOk(Some(1)) ?? (-1)) != 7) panic(\"entryWriteOk\");\n"
+            + "    if (zeroParamOk() != 4) panic(\"zeroParamOk\");\n"
+            + "    if (multiArgMidExitOk(true) != 1 || multiArgMidExitOk(false) != 32) panic(\"multiArg\");\n"
+            + "    if (nestedBoundaryOk(true, false) != 1 || nestedBoundaryOk(false, true) != 2 || nestedBoundaryOk(false, false) != 3) panic(\"nested\");\n"
+            + "    if (neverEntersOk(true) != 1 || neverEntersOk(false) != 2) panic(\"neverEnters\");\n"
+            + "    if (branchWriteIsolatedOk(true) != 9 || branchWriteIsolatedOk(false) != 2) panic(\"branchWrite\");\n"
+            + "    if (twoEnterWritesOk(true, false) != 99 || twoEnterWritesOk(false, true) != 1 || twoEnterWritesOk(false, false) != 2) panic(\"twoEnter\");\n"
+            + "    printLn(\"STATE_FOR_ENTRY_OK\")\n"
+            + "}\n",
+            encoding="utf-8",
+        )
+        rv_pos = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_run)])
+        assert rv_pos.returncode == 0, f"positive state_for_entry suite failed verify:\n{rv_pos.stdout}\n{rv_pos.stderr}"
+        dv_pos = json.loads(rv_pos.stdout)
+        assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 21, dv_pos
+
+        exe_pos = tmp / "state_for_entry_pos_checked"
+        rb_pos = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
+        assert rb_pos.returncode == 0, f"positive --contracts=check build failed:\n{rb_pos.stdout}\n{rb_pos.stderr}"
+        rr_pos = run([str(exe_pos)])
+        assert rr_pos.returncode == 0 and rr_pos.stdout.strip() == "STATE_FOR_ENTRY_OK", (rr_pos.returncode, rr_pos.stdout, rr_pos.stderr)
+
+        # 3. Protocol mutation probes on verify/loop_entry_protocol.sdr.
+        proto_base = (repo_root / "verify/loop_entry_protocol.sdr").read_text(encoding="utf-8")
+        for mname, old_s, new_s in [
+            ("outer_exit_enters_header", "loopEntryStepOuter(s, 1, 1, true, true)", "loopEntryStepHeader(s, s.lesParamCount, true, true)"),
+            ("arity_mismatch_enters_clean", "loopEntryStepHeader(s, 0, true, true)", "loopEntryStepHeader(s, s.lesParamCount, true, false)"),
+        ]:
+            # Mutate the protocol invariant expectation / step to ensure protocol catches outer-as-header.
+            if mname == "outer_exit_enters_header":
+                msrc = proto_base.replace(
+                    "&& (s.lesHeaderHasWrite ==> s.lesHeaderEdges > 0)",
+                    "&& (s.lesHeaderHasWrite ==> s.lesHeaderEdges > 0) && s.lesHeaderEdges == 0",
+                    1,
+                )
+            else:
+                msrc = proto_base.replace(
+                    "&& (s.lesFailClosed ==> loopEntryDecidePlan(s, true) == LepUnknown)",
+                    "&& (!s.lesFailClosed)",
+                    1,
+                )
+            mp = tmp / f"le_proto_{mname}.sdr"
+            mp.write_text(msrc, encoding="utf-8")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root),
+                "--protocol", "--induction", "--no-vacuity",
+                "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode == 1, f"loop_entry_protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+
+    print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + 9 pos cases (static + --contracts=check parity) + protocol mutants verified")
 
 
 if __name__ == "__main__":
