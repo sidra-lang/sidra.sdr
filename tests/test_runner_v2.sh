@@ -372,7 +372,8 @@ run_expect_fail "t4_jobs_zero" "$P4" "invalid '--jobs' value" -j 0
 run_expect_fail "t4_jobs_bad" "$P4" "invalid '--jobs' value" --jobs=abc
 
 # ---------------------------------------------------------------------------
-# T5: Per-test `--timeout <sec>` with `SIGTERM`-ignoring descendant cleanup
+# T5: Per-test `--timeout <sec>` with descendant cleanup
+#     (POSIX: `SIGTERM`-ignoring `/bin/sh` child; Windows: Job Object child)
 # ---------------------------------------------------------------------------
 P5="$TMP_DIR/timeout_proj"
 mkdir -p "$P5/src" "$P5/tests"
@@ -384,34 +385,52 @@ EOF
 cat > "$P5/tests/fast_ok.sdr" << 'EOF'
 def main(): Void = printLn("RUN:FAST_OK")
 EOF
-cat > "$P5/tests/hang_descendant.sdr" << 'EOF'
-use sys.proc.{command, spawn}
-use sys.time.sleepMs
-def main(): Void = {
-    let _ = spawn(command("/bin/sh", ["-c", "trap '' TERM; echo start > started; sleep 2; echo done > survived"]));
-    sleepMs(15000);
-    printLn("RUN:SHOULD_NOT_FINISH")
-}
-EOF
+"$PYTHON" -c '
+import json, os, pathlib
+p5 = pathlib.Path("'"$P5"'")
+if os.name == "nt":
+    import sys
+    prog = json.dumps(sys.executable, ensure_ascii=False)
+    args = "[\"-c\", \"import time; open(\x27started\x27, \x27w\x27).write(\x271\x27); time.sleep(3.5); open(\x27survived\x27, \x27w\x27).write(\x271\x27)\"]"
+else:
+    prog = "\"/bin/sh\""
+    args = "[\"-c\", \"trap \x27\x27 TERM; echo start > started; sleep 2; echo done > survived\"]"
+(p5 / "tests/hang_descendant.sdr").write_text(
+    "use sys.proc.{command, spawn}\n"
+    "use sys.time.sleepMs\n"
+    "def main(): Void = {\n"
+    f"    match spawn(command({prog}, {args})) {{\n"
+    "        Ok(_) -> (),\n"
+    "        Err(e) -> panic(\"spawn failed: \" + e),\n"
+    "    };\n"
+    "    sleepMs(15000);\n"
+    "    printLn(\"RUN:SHOULD_NOT_FINISH\")\n"
+    "}\n",
+    encoding="utf-8",
+)
+'
 
 "$PYTHON" -c '
 import subprocess, time, os, pathlib
 p5 = pathlib.Path("'"$P5"'")
+is_win = (os.name == "nt")
+timeout_s = "2" if is_win else "1"
+wait_after_s = 3.8 if is_win else 2.2
 for f in ("started", "survived"): (p5 / f).unlink(missing_ok=True)
 env = dict(os.environ, SIDRA_CACHE_DIR="'"$CACHE"'")
 t0 = time.monotonic()
-r = subprocess.run(["'"$ABS_SIDRA_BIN"'", "test", "--dev", "--runtime", "'"$SIDRA_RUNTIME"'", "--timeout", "1", "-j", "2"], cwd=p5, env=env, capture_output=True, text=True)
+r = subprocess.run(["'"$ABS_SIDRA_BIN"'", "test", "--dev", "--runtime", "'"$SIDRA_RUNTIME"'", "--timeout", timeout_s, "-j", "2"], cwd=p5, env=env, capture_output=True, text=True)
 dt = time.monotonic() - t0
 assert r.returncode != 0, f"expected timeout failure, got rc=0 out={r.stdout} err={r.stderr}"
 assert "RUN:FAST_OK" in r.stdout, f"fast sibling output missing: {r.stdout}"
 assert "SHOULD_NOT_FINISH" not in r.stdout, f"hanging test should have been killed: {r.stdout}"
 assert "[TIMEOUT]" in r.stderr and "timed out" in r.stderr, f"expected timeout diagnostics in stderr: {r.stderr}"
 assert dt < 12.0, f"timeout took too long ({dt:.2f}s); process was not terminated promptly"
-time.sleep(2.2)
-assert (p5 / "started").exists(), "descendant shell never started"
-assert not (p5 / "survived").exists(), "SIGTERM-ignoring descendant survived timeout cleanup!"
+time.sleep(wait_after_s)
+assert (p5 / "started").exists(), f"descendant process never started (out={r.stdout} err={r.stderr})"
+assert not (p5 / "survived").exists(), "descendant process survived timeout cleanup!"
 '
-echo "PASS [t5_timeout_descendant_cleanup]: SIGTERM-ignoring descendant killed cleanly with [TIMEOUT]"
+echo "PASS [t5_timeout_descendant_cleanup]: descendant killed cleanly with [TIMEOUT]"
 PASS=$((PASS + 1))
 
 # ---------------------------------------------------------------------------
