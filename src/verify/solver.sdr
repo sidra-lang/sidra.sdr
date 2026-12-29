@@ -10,8 +10,8 @@ use std.list.{listRev, listMap}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strContains, strIndexOfByte, strSplitChar, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapClear}
-use verify.solver.session.{SolverSession, selectSolver, proofEntry, hasProof}
-use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solve}
+use verify.solver.session.{SolverSession, selectSolver, proofEntry, hasProof, sessionRecordCached, sessionRecordSolved}
+use verify.solver.workers.{Query, Answer, Unsat, Sat, Unknown, InvocationError, solveWithStats}
 use verify.solver.bv64_nia.bv64QueryToNia
 use builtins.isFreestandingMode
 use ast.{
@@ -424,6 +424,8 @@ pub data PendingOb {
     poSt: SymState,
     poGoal: String,
     poExtraHint: Option String,
+    poApproxSyms: Map String String,
+    poSymTypes: Map String Type,
 }
 // Immutable body facts shared across proof attempts. The changing proof
 // gates (safety and termination) are deliberately kept out of this record.
@@ -926,6 +928,45 @@ pub def ctxPushActiveInv(ctx: VerifyCtx, adtNm: String): VerifyCtx =
 pub def inQuantifier(ctx: VerifyCtx): Bool = match ctx.vcQuantLets { Some(_) -> true, None -> false }
 pub def ctxEnterQuantifier(ctx: VerifyCtx, bindings: Cell (List (String, String))): VerifyCtx =
     ctxUpdateScope(ctx, ctx.vcUnfoldStack, mapNew(), ctx.vcOldState, Some(bindings), ctx.vcCurFn, ctx.vcCurFnMod, ctx.vcCurFnIsPub, ctx.vcCurDecExpr, ctx.vcCurDecVal, ctx.vcActiveInvAdts)
+/// Create a fresh per-verification-unit context with `vcNextSym = 0` and isolated
+/// per-unit symbol metadata maps (`vcSymTypes`, `vcApproxSyms`, `vcAdtDepths`, `vcJoins`),
+/// while sharing the outer program tables, solver session, and pending/result accumulators.
+/// Guarantees every verified function emits deterministic raw SMT-LIB2 bytes independent
+/// of preceding functions, `--fn` filters, or unrelated edits elsewhere in the program.
+pub def ctxFreshForUnit(ctx: VerifyCtx): VerifyCtx = VerifyCtx {
+    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
+    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
+    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
+    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
+    vcAdtInvs: ctx.vcAdtInvs, vcPubFns: ctx.vcPubFns, vcFnModOwner: ctx.vcFnModOwner,
+    vcFnModifies: ctx.vcFnModifies,
+    vcOrigFnNames: ctx.vcOrigFnNames, vcLiftedFns: ctx.vcLiftedFns,
+    vcCallGraph: ctx.vcCallGraph, vcFacts: ctx.vcFacts, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
+    vcProvedFns: ctx.vcProvedFns, vcContractTrust: ctx.vcContractTrust,
+    vcCalleeTrustMode: ctx.vcCalleeTrustMode, vcHasAssume: ctx.vcHasAssume,
+    vcDisallowAssume: ctx.vcDisallowAssume, vcBlockedByCycle: ctx.vcBlockedByCycle,
+    vcUnfoldStack: Nil, vcUnfoldFuel: ctx.vcUnfoldFuel,
+    vcAssumeDepth: ctx.vcAssumeDepth, vcExprBytes: ctx.vcExprBytes,
+    vcUnfoldMemo: mapNew(), vcOldState: None, vcQuantLets: None,
+    vcCurFn: ctx.vcCurFn, vcCurFnMod: ctx.vcCurFnMod, vcCurFnIsPub: ctx.vcCurFnIsPub,
+    vcCurDecExpr: None, vcCurDecVal: None,
+    vcActiveInvAdts: Nil,
+    vcJoins: cell Nil,
+    vcLastJumped: cell false,
+    vcUnknownBranchDepth: cell 0,
+    vcApproxSyms: mapNew(),
+    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+    vcFloatModel: ctx.vcFloatModel,
+    vcBoundAdtDepth: ctx.vcBoundAdtDepth,
+    vcUsedBoundedAdt: ctx.vcUsedBoundedAdt,
+    vcAdtDepths: mapNew(),
+    vcStrictEquivCalls: ctx.vcStrictEquivCalls,
+    vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
+    vcNextSym: cell 0, vcSymTypes: mapNew(), vcHideUserVars: false,
+    vcPendingObsRev: ctx.vcPendingObsRev,
+    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
+}
+
 pub def ctxForFn(ctx: VerifyCtx, fnName: String, decExpr: Option TaggedTerm, decVal: Option String): VerifyCtx = {
     let orig = match mapGet(ctx.vcOrigFnNames, fnName) { Some(o) -> o, None -> fnName };
     let fnMod = match mapGet(ctx.vcFnModOwner, fnName) {
@@ -2558,7 +2599,7 @@ def recordAnswer(
                 )
             },
             SavConcreteFail -> {
-                let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, ctx.vcSymTypes);
+                let (model, typedModel) = parseSmtModelWithCtx(raw, po.poSt.stUserVars, po.poSt.stDecls, ctx.vcAdtReg, po.poSymTypes);
                 let hint = match (formatModelSummary(model), po.poExtraHint) {
                     (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
                     (Some(ce), None) -> Some(ce),
@@ -2588,21 +2629,24 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
             forEach(obs, (po: PendingOb) -> {
                 let st = po.poSt;
                 let (logic, body, extra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
-                let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(ctx.vcApproxSyms, body);
+                let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(po.poApproxSyms, body);
                 let bin = selectSolver(ctx.vcSolver, logic);
-                let entry = if (ctx.vcBoundAdtDepth > 0) None else proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body);
-                let hit = hasProof(entry);
                 let boundedRun = @ctx.vcUsedBoundedAdt || ctx.vcBoundAdtDepth > 0;
-                if (!hit) pending <- Cons(Query {
+                let entry = proofEntry(ctx.vcSolver, bin, ctx.vcTimeoutMs, logic, body, boundedRun);
+                let hit = hasProof(entry);
+                if (hit) sessionRecordCached(ctx.vcSolver, 1)
+                else pending <- Cons(Query {
                     index: @idx, logic: logic, bin: bin, body: body, modelDecls: extra,
                     proofEntry: entry, cacheEnabled: ctx.vcSolver.cache, usedBoundedAdt: boundedRun,
                 }, @pending);
                 replay <- Cons((po, @idx, logic, hit, entry, usesUnmodeledCond, usesIncompleteJoin), @replay);
                 idx <- @idx + 1
             });
-            match solve(listRev(@pending), ctx.vcTimeoutMs) {
+            match solveWithStats(listRev(@pending), ctx.vcTimeoutMs) {
                 Err(e) -> ctx.vcSolverErr <- Some(e),
-                Ok(results) -> {
+                Ok((results, st1)) -> {
+                    sessionRecordCached(ctx.vcSolver, st1.ssCached);
+                    sessionRecordSolved(ctx.vcSolver, st1.ssSolved);
                     let niaPending = cell Nil;
                     let niaReplay = cell Nil;
                     let niaMap = mapNew();
@@ -2631,9 +2675,11 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                     });
                     let niaOk = match @niaPending {
                         Nil -> true,
-                        _ -> match solve(listRev(@niaPending), ctx.vcTimeoutMs) {
+                        _ -> match solveWithStats(listRev(@niaPending), ctx.vcTimeoutMs) {
                             Err(e) -> { ctx.vcSolverErr <- Some(e); false },
-                            Ok(nres) -> {
+                            Ok((nres, st2)) -> {
+                                sessionRecordCached(ctx.vcSolver, st2.ssCached);
+                                sessionRecordSolved(ctx.vcSolver, st2.ssSolved);
                                 forEach(@niaReplay, ((ni, niaLogic)) -> match mapGet(nres, ni) {
                                     Some(a) -> mapInsert(niaMap, ni, (niaLogic, a)),
                                     None -> (),
@@ -2681,6 +2727,8 @@ pub def dischargeObligation(
             poSt: st,
             poGoal: goalExpr,
             poExtraHint: extraHint,
+            poApproxSyms: ctx.vcApproxSyms,
+            poSymTypes: ctx.vcSymTypes,
         }, @ctx.vcPendingObsRev),
     }
 pub def dischargeOptGoal(

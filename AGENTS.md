@@ -8,11 +8,25 @@ Because Sidra is a custom language not present in LLM pretraining corpora, **kee
 `main` is protected on GitHub and gated by 4 Linux core CI checks (`Bootstrap & Test (linux-x86_64)`, `Bootstrap & Test (linux-arm64)`, `Sanitizers (ASan+UBSan & TSan)`, and `Lean 4 Formal Proofs & Translation Validation`). On `pull_request` (including `labeled`), `scripts/ci_classify.py` tiers lanes fail-closed by changed paths (with strict required-check gates when skipped, hermetic Stage-2/CGU/Z3/package caching via `.github/actions/{setup-toolchain,build-sidra}` with `stage2.ll` artifact reuse, 3-way Linux x64 full sharding + `SIDRA_TEST_SUBSET=platform` on PR arm64/Windows/macOS via `SIDRA_TEST_SHARD`, B4/B5 SMT mutant/`_run_d2` tiering, B6 Lean self-hosted TV tiering, 3-shard Linux Ecosystem reusing `sidra-stage2-linux-x86_64` with zero duplicate compiler build, and `Ecosystem (macos-arm64)` when labeled `run-macos` on ecosystem paths or `run-all`). `push` to `main` runs full Linux x64/arm64, Lean 4 (full), Sanitizers, SMT (full), Windows (full), and Linux Ecosystem (reusing `sidra-stage2-linux-x86_64`); daily `schedule` (02:30 / 03:00 UTC) and `workflow_dispatch` run full 4-platform coverage including `darwin-arm64` and `Ecosystem (macos-arm64)`; PR opt-in labels (`run-all`, `run-formal`, `run-sanitizers`, `run-verify`, `run-windows`, `run-macos`, `run-ecosystem`) trigger the corresponding lanes immediately on label attach. For fast local compiler iteration, use `make dev` (1-stage `-O1` build to `build/sidra`); keep full 3-stage fixed-point verification (`make runtime bootstrap`) before PR/install.
 
 1. **Never edit or commit on `main` in the shared `~/code/sidra.sdr` checkout**:
-   - Keep `~/code/sidra.sdr` strictly on clean `main` (used only to `git pull --ff-only` and `make runtime bootstrap && make install` into `~/.sidra`).
+   - Keep `~/code/sidra.sdr` strictly on clean `main` (used only to `git pull --ff-only` and roll `~/.sidra` via `make install-fast` right after syntax/IR PRs land, or `make runtime bootstrap && make install` for full 3-stage releases). Both `install` and `install-fast` use atomic `cp ... .new && mv -f` replacement so concurrent worktrees invoking `~/.sidra/bin/sidra` never trigger macOS arm64 code-signature invalidation.
    - Always create an isolated `git worktree` in your session workspace on a feature/fix branch (`git -C ~/code/sidra.sdr worktree add -b <type>/<topic> <workspace>/sidra-wt origin/main`).
 2. **Open a Pull Request & wait for all required CI checks before merging**:
    - Push your branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and enable auto-merge (`gh pr merge --squash --auto --delete-branch`) or merge only after all required checks succeed.
    - Never bypass branch protection or push directly to `main`.
+
+## Fast Local Iteration Loop vs. Heavy Verification
+
+Separate day-to-day compiler iteration from heavy release/review gates so multi-agent parallel worktrees stay fast without sacrificing soundness:
+
+1. **Fast Local Iteration Loop** (inner edit-build-verify cycle in a worktree):
+   - **Build**: `make dev` (1-stage `-O1` incremental build to `build/sidra` using `HOST_SIDRA` + global CGU/frontend CAS). Right after a syntax/IR PR merges to `main`, run `git -C ~/code/sidra.sdr pull --ff-only && make -C ~/code/sidra.sdr install-fast` so all sibling worktrees immediately reuse the updated `HOST_SIDRA` instead of falling back to `stage0`.
+   - **Check**: `./build/sidra check` (reuses cross-worktree `.sdri` CAS rings).
+   - **Verify (fast CAS-backed loop)**: `./build/sidra verify --fn <kernel> ...` for single-kernel iteration, or `./build/sidra verify --check-wired .` for whole-project verification + 0-CFA wiring checks. Because each function resets its SMT symbol counter at emission time and hashes the raw pruned SMT-LIB2 bytes directly (`sidra-verify-v2`), unchanged functions across *any* `sidra` binary hash, worktree, unrelated edit, or `--timeout` reuse proved `unsat` verdicts from the global verify CAS (`$XDG_CACHE_HOME/sidra/verify` or `$SIDRA_CACHE_DIR/verify`) with zero Z3 calls.
+   - **Targeted probes**: focused test scripts (`sh tests/<relevant>.sh`) and `python3 tests/test_verify.py` helpers.
+2. **Heavy Verification & Independent Review** (pre-PR / CI / release gates):
+   - **Cold & mutant checks**: Run targeted `sidra verify --no-cache` and negative mutant tests on every added/modified `verified def` kernel and `--protocol --induction` suite to verify real Z3 refutation without cache reuse.
+   - **Docs & bundles**: `make stdlib-bundle && make check-docs`.
+   - **Full 3-stage fixed-point bootstrap & suite**: `make runtime bootstrap && make test` (and full CI matrix on PR before merge).
 
 ## PR Review Anti-Patching Discipline & Pre-Review Invariant Checklist
 

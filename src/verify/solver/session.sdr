@@ -1,36 +1,111 @@
 // One CLI invocation owns solver discovery and the proof store. No mutable
 // session data crosses into a worker, or into a subsequent compiler run.
+//
+// Proof CAS keys are strictly content-addressed over raw pruned SMT-LIB2 bytes
+// + solver protocol/version + solver check strategy:
+//   - Independent of compiler binary hash (`sidra_bin_hash`), worktree path,
+//     solver binary path/inode, and wall-clock timeout.
+//   - Per-unit `vcNextSym` reset at emission ensures unchanged functions produce
+//     byte-identical SMT-LIB2 without any lossy text re-parsing.
+//   - ONLY mathematically proved unbounded `unsat` verdicts are published
+//     (`shouldPublishVerifyProof`), so an `unsat` proof is sound for any timeout
+//     while `unknown`/`sat`/`error` never write stale entries to the CAS.
 use std.option.{Option, Some, None}
 use std.result.Ok
-use std.str.{intToStr, strTrim}
+use std.str.{strTrim, strStartsWith}
 use std.map.{Map, mapNew, mapGet, mapInsert}
-use std.path.{pathJoin, pathDirname, pathBasename}
+use std.path.{pathDirname, pathBasename}
 use std.sha256.sha256Hex
 use sys.proc.{command, runTimeout, Exited}
-use host_ffi.{hostFileIdentity, hostSafeDirReadSmall, writeFileAtomicQuiet}
+use host_ffi.{hostRealpath, hostSafeDirReadSmall, writeFileAtomicQuiet}
 use cache_store.traversal.withSafeDirRoot
 use cache_store.layout.{sidraVerifyCacheDir, shardedPath, lazyTouchCacheFile}
+use verify.solver.cas_kernel.{
+    SolverProtocolKind, SpZ3, SpCvc, SpBitwuzla,
+    SmtLogicClass, SlcDirect, SlcFp, SlcGeneral,
+    SolverCheckStrategy, ScsDirectCheckSat, ScsZ3FpTactic, ScsZ3ParBvSmt,
+    VerifyCasMode, VcmDisabled, VcmActiveContentAddressed,
+    ProofRecordTag, PrtUnsat, PrtOtherOrMissing,
+    classifySolverCheckStrategy, verifyCasLookupMode, acceptVerifyProofRecord
+}
 
 pub data SolverSession {
     primary: String,
     bitwuzla: Option String,
     cache: Bool,
     ids: Map String String,
+    cachedHits: Cell Int,
+    solvedFresh: Cell Int,
 }
 
 pub def solverSession(primary: String, bitwuzla: Option String, cache: Bool): SolverSession =
-    SolverSession { primary: primary, bitwuzla: bitwuzla, cache: cache, ids: mapNew() }
+    SolverSession {
+        primary: primary,
+        bitwuzla: bitwuzla,
+        cache: cache,
+        ids: mapNew(),
+        cachedHits: cell 0,
+        solvedFresh: cell 0,
+    }
 
+pub def sessionRecordCached(s: SolverSession, n: Int): Void =
+    if (n > 0) s.cachedHits <- @s.cachedHits + n
+
+pub def sessionRecordSolved(s: SolverSession, n: Int): Void =
+    if (n > 0) s.solvedFresh <- @s.solvedFresh + n
+
+pub def sessionStats(s: SolverSession): (Int, Int) =
+    (@s.cachedHits, @s.solvedFresh)
+
+def namedProtocol(path: String): Option SolverProtocolKind = {
+    let name = pathBasename(path);
+    if (strStartsWith(name, "cvc5") || strStartsWith(name, "cvc4")) Some(SpCvc)
+    else if (strStartsWith(name, "bitwuzla")) Some(SpBitwuzla)
+    else if (strStartsWith(name, "z3")) Some(SpZ3)
+    else None
+}
+
+// Preserve the requested name for wrappers. For an unrecognized symlink
+// consult the target name, without changing the command or cache identity.
+pub def solverProtocol(bin: String): SolverProtocolKind = match namedProtocol(bin) {
+    Some(protocol) -> protocol,
+    None -> match hostRealpath(bin) {
+        Some(path) -> match namedProtocol(path) { Some(protocol) -> protocol, None -> SpZ3 },
+        None -> SpZ3,
+    },
+}
+
+pub def solverProtocolName(proto: SolverProtocolKind): String = match proto {
+    SpZ3 -> "z3",
+    SpCvc -> "cvc",
+    SpBitwuzla -> "bitwuzla",
+}
+
+def classifyLogicClass(logic: String): SmtLogicClass =
+    if (logic == "QF_NIA" || logic == "QF_UFNIA"
+        || logic == "QF_LRA" || logic == "QF_NRA"
+        || logic == "QF_UFLRA" || logic == "QF_UFNRA"
+        || logic == "QF_ALIRA" || logic == "QF_AUFLIRA" || logic == "QF_AUFNIRA") SlcDirect
+    else if (logic == "QF_FP" || logic == "QF_BVFP" || logic == "QF_ABVFP" || logic == "QF_AUFBVFP") SlcFp
+    else SlcGeneral
+
+/// Single source of truth for the check-sat command emitted to the solver AND hashed into the CAS key.
+pub def solverCheckCommand(proto: SolverProtocolKind, logic: String): String =
+    match classifySolverCheckStrategy(proto, classifyLogicClass(logic)) {
+        ScsDirectCheckSat -> "(check-sat)\n",
+        ScsZ3FpTactic -> "(check-sat-using (then simplify solve-eqs fpa2bv (or-else qfbv smt)))\n",
+        ScsZ3ParBvSmt -> "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))\n",
+    }
+
+/// Solver logical identity: `(protocol, --version stdout)` — completely independent of
+/// binary path, symlink path, filesystem inode/mtime, or compiler binary hash.
 def solverId(s: SolverSession, bin: String): String = match mapGet(s.ids, bin) {
     Some(v) -> v,
     None -> {
-        let id = match hostFileIdentity(bin) {
-            None -> "",
-            Some(identity) -> match runTimeout(command(bin, ["--version"]), 1500) {
-                Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "" && strTrim(out.stdout) != "") ->
-                    sha256Hex(bin) + sha256Hex(identity) + sha256Hex(strTrim(out.stdout)),
-                _ -> "",
-            },
+        let id = match runTimeout(command(bin, ["--version"]), 1500) {
+            Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "" && strTrim(out.stdout) != "") ->
+                solverProtocolName(solverProtocol(bin)) + "\n" + strTrim(out.stdout),
+            _ -> "",
         };
         mapInsert(s.ids, bin, id);
         id
@@ -51,34 +126,75 @@ pub def selectSolver(s: SolverSession, logic: String): String = match s.bitwuzla
     _ -> s.primary,
 }
 
-pub data ProofEntry(String, String, String)
-
-pub def proofKey(entry: ProofEntry): String = match entry {
-    ProofEntry(key, _, _) -> key,
+pub data ProofEntry {
+    peKey: String,
+    pePath: String,
+    peExpected: String,
+    peQueryTimeoutMs: Int,
+    peCacheEnabled: Bool,
+    peUsedBoundedAdt: Bool,
 }
 
-// The canonical VC is exactly the declarations and assertions sent to the
-// solver, without transport markers, batch positions, model requests or spans.
-pub def proofEntry(s: SolverSession, bin: String, timeout: Int, logic: String, body: String): Option ProofEntry =
-    if (!s.cache) None
-    else {
-        let id = solverId(s, bin);
-        if (id == "") None
-        else {
-            let key = sha256Hex("sidra-verify-v1\n" + id + "\n" + intToStr(timeout) + "\n" + logic + "\n" + body);
+pub def proofKey(entry: ProofEntry): String = entry.peKey
+
+/// Build a raw SMT-LIB2 content-addressed proof entry (`sidra-verify-v2`).
+/// Key = SHA-256(schema, solver_protocol, solver_version_string, logic, solver_check_tactic, raw_smt2_body).
+/// Independent of `sidra_bin_hash`, worktree path, solver path/inode, and wall-clock timeout.
+pub def proofEntry(
+    s: SolverSession,
+    bin: String,
+    timeout: Int,
+    logic: String,
+    body: String,
+    usedBoundedAdt: Bool
+): Option ProofEntry = {
+    let safeTimeout = if (timeout < 1) 1 else timeout;
+    let id = if (s.cache && !usedBoundedAdt) solverId(s, bin) else "";
+    match verifyCasLookupMode(s.cache, id != "", usedBoundedAdt, safeTimeout) {
+        VcmDisabled -> None,
+        VcmActiveContentAddressed -> {
+            let checkCmd = solverCheckCommand(solverProtocol(bin), logic);
+            let key = sha256Hex("sidra-verify-v2\n" + id + "\n" + logic + "\n" + checkCmd + "\n" + body);
             let path = shardedPath(sidraVerifyCacheDir(), key, key + ".proved");
-            Some(ProofEntry(key, path, "unsat " + key + "\n"))
-        }
+            Some(ProofEntry {
+                peKey: key,
+                pePath: path,
+                peExpected: "unsat " + key + "\n",
+                peQueryTimeoutMs: safeTimeout,
+                peCacheEnabled: s.cache,
+                peUsedBoundedAdt: usedBoundedAdt,
+            })
+        },
     }
+}
 
 pub def hasProof(entry: Option ProofEntry): Bool = match entry {
-    Some(ProofEntry(_, path, expected)) -> {
+    Some(pe) -> {
         let hit = cell false;
-        withSafeDirRoot(pathDirname(path), dir -> {
-            let record = hostSafeDirReadSmall(dir, pathBasename(path), strLen(expected) + 1);
-            hit <- record == Some(expected)
+        withSafeDirRoot(pathDirname(pe.pePath), dir -> {
+            let recordOpt = hostSafeDirReadSmall(dir, pathBasename(pe.pePath), strLen(pe.peExpected) + 1);
+            let (present, tag, keyOk, exactLen) = match recordOpt {
+                None -> (false, PrtOtherOrMissing, false, false),
+                Some(txt) -> {
+                    let isUnsatHdr = strStartsWith(txt, "unsat ");
+                    let parsedTag = if (isUnsatHdr) PrtUnsat else PrtOtherOrMissing;
+                    let keyLen = strLen(pe.peKey);
+                    let kOk = isUnsatHdr && strLen(txt) >= 6 + keyLen && strSlice(txt, 6, 6 + keyLen) == pe.peKey;
+                    let eLen = txt == pe.peExpected;
+                    (true, parsedTag, kOk, eLen)
+                },
+            };
+            hit <- acceptVerifyProofRecord(
+                pe.peCacheEnabled,
+                pe.peUsedBoundedAdt,
+                present,
+                tag,
+                keyOk,
+                exactLen,
+                pe.peQueryTimeoutMs
+            )
         });
-        if (@hit) lazyTouchCacheFile(path);
+        if (@hit) lazyTouchCacheFile(pe.pePath);
         @hit
     },
     None -> false,
@@ -87,6 +203,6 @@ pub def hasProof(entry: Option ProofEntry): Bool = match entry {
 /// Low-level atomic proof writer invoked exclusively by `verify.solver.workers.maybePublishQueryAnswer`
 /// after `cache_store.cas_kernel.shouldPublishVerifyProof` approves publication.
 pub def publishProof(entry: Option ProofEntry): Void = match entry {
-    Some(ProofEntry(_, path, record)) -> writeFileAtomicQuiet(path, record),
+    Some(pe) -> writeFileAtomicQuiet(pe.pePath, pe.peExpected),
     None -> (),
 }
