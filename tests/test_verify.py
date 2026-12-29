@@ -4532,6 +4532,7 @@ def _submit_d1_rc_scope_demote(
         "rcSharedClosureReclassify",
         "rcLetBorrowSafeAcrossRec",
         "rcLetSuffixHasRecTailStep",
+        "rcTailRecO2ShouldLower",
     ]
 
     def _run_sd_kernels() -> None:
@@ -4588,6 +4589,18 @@ def _submit_d1_rc_scope_demote(
             "= suffixHasRecTail || (fnIsCyclic && rhsHasCyclicCall)",
             "= false || (fnIsCyclic && rhsHasCyclicCall)",
             "rcLetSuffixHasRecTailStep",
+        ),
+        (
+            "tailrec_o2_ignore_deferred_drop",
+            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= false\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
+        ),
+        (
+            "tailrec_o2_drop_shortcircuit_guard",
+            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && !hasShortCircuitSelfCall && !hasLocalArrayAlloc)",
+            "= hasDeferredDropOwner\n    || (hasContainerParam && hasIndexedAccess && true && !hasLocalArrayAlloc)",
+            "rcTailRecO2ShouldLower",
         ),
         (
             "eb_depth_eq_join",

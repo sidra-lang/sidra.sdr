@@ -31745,8 +31745,11 @@ m_gd = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkGenDouble
 assert m_gd, "missing walkGenDouble in trmc_type_traversal.ll"
 assert "trmc.loop" not in m_gd.group(1), "walkGenDouble (18-layer (a,a) doubling chain) must hit node budget and conservatively skip TRMC"
 
-# Debug (`-g`) IR must still lower std.list.listMap with `trmc.loop`
-assert "trmc.loop" in dbg_ir, "trmc_dbg.ll must lower TRMC under -g"
+# Debug (`-g`) IR must still lower custom TRMC functions (`keepEvenDouble`, `mapExpr`) with `trmc.loop`
+for dbg_fn in ["keepEvenDouble", "mapExpr"]:
+    m_dbg = re.search(r'^define internal [^\n]*@"?(__sdr_fn_(?:\$root\.)?' + dbg_fn + r'[^"\s(]*)"?\([^\n]*\n(.*?^\})', dbg_ir, re.M | re.S)
+    assert m_dbg is not None, f"missing {dbg_fn} in trmc_dbg.ll"
+    assert "trmc.loop" in m_dbg.group(2), f"{m_dbg.group(1)} missing trmc.loop under -g"
 
 # Debug (`-g`) mixed-width wildcard TRMC must keep separate i1 and i64 entry allocas (no width aliasing)
 m_wild = re.search(r'^define internal [^\n]*@"?__sdr_fn_(?:\$root\.)?walkWild"?\([^\n]*\n(.*?^\})', dup_dbg_ir, re.M | re.S)
@@ -31933,7 +31936,7 @@ for name, body in all_fns.items():
 print("OK: P6.5 escape-vs-TRMC invariants verified")
 PYEOF
 
-# 128 KiB default `fiberSpawn` stack O(1)-stack & TRMC regression (`std.list` + `Mappable` + `Filterable` + `Foldable` + `parRange` + custom TRMC)
+# 128 KiB default `fiberSpawn` stack O(1)-stack & TRMC regression (`std.list` + `Mappable` + `Filterable` + `Foldable` + `parRange` + `ImmBytes` + custom TRMC)
 "$SIDRA_BIN" check tests/list_o1_stack_fiber.sdr > "$T100_DIR/list_o1_check.out" 2>&1
 if grep -q "warning\[" "$T100_DIR/list_o1_check.out"; then
     echo "FAIL [p65_list_o1_fiber_check]: unexpected warnings: $(cat "$T100_DIR/list_o1_check.out")" >&2
@@ -31942,26 +31945,233 @@ fi
 SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j1.ll" tests/list_o1_stack_fiber.sdr
 SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -e -o "$T100_DIR/list_o1_j4.ll" tests/list_o1_stack_fiber.sdr
 diff -u "$T100_DIR/list_o1_j1.ll" "$T100_DIR/list_o1_j4.ll"
+$CC $HOST_CC_TARGET -O2 -S -emit-llvm -Wno-override-module -x ir "$T100_DIR/list_o1_j1.ll" -o "$T100_DIR/list_o1_j1_opt.ll"
 "$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_o2$EXE_EXT"
+"$SIDRA_BIN" -O2 --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_o2_chk$EXE_EXT"
 "$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dev$EXE_EXT"
 "$SIDRA_BIN" -g --contracts=check --runtime "$SIDRA_RUNTIME" tests/list_o1_stack_fiber.sdr -o "$T100_DIR/list_o1_dbg$EXE_EXT"
-assert_eq "p65_list_o1_fiber_o2" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_o2$EXE_EXT")"
-assert_eq "p65_list_o1_fiber_dev" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_dev$EXE_EXT")"
-assert_eq "p65_list_o1_fiber_dbg" "LIST_O1_FIBER_OK" "$("$T100_DIR/list_o1_dbg$EXE_EXT")"
-"$PYTHON" - "$T100_DIR/list_o1_j1.ll" << 'PYEOF'
+assert_eq "p65_list_o1_fiber_o2" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_o2$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_o2_chk" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_o2_chk$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dev" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_dev$EXE_EXT")"
+assert_eq "p65_list_o1_fiber_dbg" "LIST_O1_FIBER_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/list_o1_dbg$EXE_EXT")"
+"$PYTHON" - "$T100_DIR/list_o1_j1.ll" "$T100_DIR/list_o1_j1_opt.ll" << 'PYEOF'
 import re, sys
-ir_txt = open(sys.argv[1], encoding="utf-8").read()
+pre_ir = open(sys.argv[1], encoding="utf-8").read()
+opt_ir = open(sys.argv[2], encoding="utf-8").read()
+
+def parse_fns(txt: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', txt, re.M | re.S):
+        out[m.group(1)] = m.group(2)
+    return out
+
+pre_fns = parse_fns(pre_ir)
+opt_fns = parse_fns(opt_ir)
+
 for fn_nm in ["customTrmcScopedStr", "customTrmcLocalCell", "customTrmcLocalProj", "customTrmcLocalImmArray"]:
-    m = re.search(r'^define internal [^\n]*@"?(__sdr_fn_' + fn_nm + r')"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S)
-    assert m is not None, f"missing {fn_nm} in list_o1_j1.ll"
-    name, body = m.group(1), m.group(2)
-    assert "trmc.loop" in body, f"{name} missing trmc.loop:\n{body}"
-    assert name not in body, f"{name} still has recursive self-call:\n{body}"
-for m in re.finditer(r'^define internal [^\n]*@"?(__sdr_fn_std\.list\.list(?:Map|Filter|Append)[^"\s(]*)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S):
-    name, body = m.group(1), m.group(2)
-    assert name not in body, f"{name} still has recursive self-call:\n{body}"
-print("OK: P6.5 128 KiB fiber O(1)-stack & custom TRMC IR invariants verified")
+    sym = "__sdr_fn_" + fn_nm
+    assert sym in pre_fns, f"missing {fn_nm} in list_o1_j1.ll"
+    body = pre_fns[sym]
+    assert "trmc.loop" in body, f"{sym} missing trmc.loop:\n{body}"
+    assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(sym), body) is None, f"{sym} still has recursive self-call:\n{body}"
+
+# Every `ImmBytes` specialization of `revLoop` / `listMap` / `listFilter` / `listAppend` / `concatChunkLists`
+# must already be lowered to an iterative loop in pre-O2 IR (0 self-calls), so Perceus's deferred
+# `ForeignPtr` drops never block LLVM TCO.
+imm_rev_found = 0
+for name, body in pre_fns.items():
+    if "ImmBytes" in name and any(
+        name.startswith(p) for p in (
+            "__sdr_fn_std.list.revLoop",
+            "__sdr_fn_std.list.listMap",
+            "__sdr_fn_std.list.listFilter",
+            "__sdr_fn_std.list.listAppend",
+            "__sdr_fn_std.conc.concatChunkLists",
+        )
+    ):
+        if name.startswith("__sdr_fn_std.list.revLoop"):
+            imm_rev_found += 1
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
+            f"pre-O2 {name} still has recursive self-call:\n{body}"
+        )
+assert imm_rev_found >= 1 or any("ImmBytes" in nm and "joinrec" in bd for nm, bd in pre_fns.items()), (
+    "expected ImmBytes revLoop or inlined joinrec loop in pre-O2 IR"
+)
+
+# After LLVM -O2, every surviving `std.list.{revLoop,listMap,listFilter,listAppend}*` and
+# `std.conc.concatChunkLists*` helper must have 0 recursive self-calls.
+for name, body in opt_fns.items():
+    if any(
+        name.startswith(p) for p in (
+            "__sdr_fn_std.list.revLoop",
+            "__sdr_fn_std.list.listMap",
+            "__sdr_fn_std.list.listFilter",
+            "__sdr_fn_std.list.listAppend",
+            "__sdr_fn_std.conc.concatChunkLists",
+        )
+    ):
+        assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
+            f"post-O2 {name} still has recursive self-call:\n{body}"
+        )
+print("OK: P6.5 128 KiB fiber O(1)-stack, ImmBytes revLoop, & custom TRMC IR invariants verified")
 PYEOF
+
+# 128 KiB fiber `ForeignPtr` finalizer-timing & zero-leak regression across `listMap`, `parRange`, `listFilter`, `listAppend`
+cat > "$T100_DIR/fp_rev_timing.c" << 'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+
+static int64_t g_fp_freed = 0;
+
+static void fp_rev_finalize(void *p) {
+    if (p) {
+        *(int32_t *)p = -777;
+        __atomic_fetch_add(&g_fp_freed, 1, __ATOMIC_RELAXED);
+        free(p);
+    }
+}
+
+void *fp_rev_alloc(int32_t v) {
+    int32_t *p = (int32_t *)malloc(sizeof(int32_t));
+    *p = v;
+    return p;
+}
+
+void *fp_rev_fin_fn(void) {
+    return (void *)&fp_rev_finalize;
+}
+
+int64_t fp_rev_freed_count(void) {
+    return __atomic_load_n(&g_fp_freed, __ATOMIC_ACQUIRE);
+}
+EOF
+cat > "$T100_DIR/fp_rev_timing.sdr" << 'EOF'
+use std.list.{listMap, listFilter, listAppend, listRev}
+use std.conc.{fiberSpawn, fiberAwait}
+use std.str.{intToStr}
+use sys.ffi.{foreignNew, withForeign, readI32Le}
+use sys.gc.{trim}
+
+extern "fp_rev_alloc" def fpAlloc(v: Int): Ptr
+extern "fp_rev_fin_fn" def fpFinFn(): Ptr
+extern "fp_rev_freed_count" def fpFreedCount(): Int
+
+data FpHandle {
+    owner: ForeignPtr,
+}
+
+data RawFpBox {
+    raw: Ptr,
+    owner: ForeignPtr,
+}
+
+def mkFp(v: Int): FpHandle = {
+    let p = fpAlloc(v);
+    FpHandle { owner: foreignNew(p, fpFinFn(), 16) }
+}
+
+def readFp(h: FpHandle): Int = withForeign(h.owner, p -> readI32Le(p, 0))
+
+def mkRawFp(v: Int): RawFpBox = {
+    let p = fpAlloc(v);
+    RawFpBox { raw: p, owner: foreignNew(p, fpFinFn(), 16) }
+}
+
+def sumHandles(xs: List FpHandle): (Int, Int, Int) = match xs {
+    Nil -> (0, -1, -1),
+    Cons(h, t) -> {
+        let firstVal = readFp(h);
+        let (total, lastVal) = for (cur = t, acc = firstVal, last = firstVal) {
+            match cur {
+                Nil -> (acc, last),
+                Cons(x, rest) -> {
+                    let vx = readFp(x);
+                    continue(rest, acc + vx, vx)
+                },
+            }
+        };
+        (total, firstVal, lastVal)
+    },
+}
+
+def sumRawBoxes(xs: List RawFpBox): (Int, Int, Int) = match xs {
+    Nil -> (0, -1, -1),
+    Cons(h, t) -> {
+        let firstVal = readI32Le(h.raw, 0);
+        let (total, lastVal) = for (cur = t, acc = firstVal, last = firstVal) {
+            match cur {
+                Nil -> (acc, last),
+                Cons(x, rest) -> {
+                    let vx = readI32Le(x.raw, 0);
+                    continue(rest, acc + vx, vx)
+                },
+            }
+        };
+        (total, firstVal, lastVal)
+    },
+}
+
+def runPhaseHandles(n: Int): Bool = {
+    let xs = for (i = n, acc: List Int = Nil) {
+        if (i > 0) continue(i - 1, Cons(i, acc)) else acc
+    };
+    let mapped = listMap(xs, i -> mkFp(i));
+    let freedBeforeMapRead = fpFreedCount();
+    let (mSum, mFirst, mLast) = sumHandles(mapped);
+    let revHandles = listRev(mapped);
+    let freedBeforeRevRead = fpFreedCount();
+    let (rvSum, rvFirst, rvLast) = sumHandles(revHandles);
+    let filtered = listFilter(mapped, h -> readFp(h) > 0);
+    let appended = listAppend(filtered, [mkFp(n + 1)]);
+    let freedBeforeAppRead = fpFreedCount();
+    let (aSum, aFirst, aLast) = sumHandles(appended);
+    let expected = n * (n + 1) / 2;
+    freedBeforeMapRead == 0
+        && freedBeforeRevRead == 0
+        && freedBeforeAppRead == 0
+        && mSum == expected && mFirst == 1 && mLast == n
+        && rvSum == expected && rvFirst == n && rvLast == 1
+        && aSum == expected + n + 1 && aFirst == 1 && aLast == n + 1
+}
+
+def runPhaseRawBoxes(n: Int, baseFreed: Int): Bool = {
+    let xs = for (i = n, acc: List Int = Nil) {
+        if (i > 0) continue(i - 1, Cons(i, acc)) else acc
+    };
+    let rawMapped = listMap(xs, i -> mkRawFp(i));
+    let rawAppended = listAppend(listFilter(rawMapped, b -> readI32Le(b.raw, 0) > 0), [mkRawFp(n + 1)]);
+    let freedBeforeRawRead = fpFreedCount();
+    let (rSum, rFirst, rLast) = sumRawBoxes(rawAppended);
+    let expected = n * (n + 1) / 2;
+    freedBeforeRawRead == baseFreed
+        && rSum == expected + n + 1 && rFirst == 1 && rLast == n + 1
+}
+
+pub def main(): Void = {
+    let n = 15000;
+    let ok = fiberAwait(fiberSpawn(() -> {
+        let ok1 = runPhaseHandles(n);
+        trim();
+        let freedMid = fpFreedCount();
+        let ok2 = runPhaseRawBoxes(n, freedMid);
+        trim();
+        ok1 && freedMid == n + 1 && ok2
+    }));
+    trim();
+    let freedAfter = fpFreedCount();
+    if (ok && freedAfter == n * 2 + 2) printLn("FP_REV_TIMING_OK")
+    else printLn("FP_REV_TIMING_FAIL:" + intToStr(freedAfter))
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/fp_rev_timing_o2.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_o2.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_o2$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/fp_rev_timing_chk.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_chk.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_chk$EXE_EXT"
+"$SIDRA_BIN" --no-project --no-cache --dev --contracts=check -e -o "$T100_DIR/fp_rev_timing_dev.ll" "$T100_DIR/fp_rev_timing.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$T100_DIR/fp_rev_timing_dev.ll" -x c "$T100_DIR/fp_rev_timing.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T100_DIR/fp_rev_timing_dev$EXE_EXT"
+assert_eq "p65_fp_rev_timing_o2" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_o2$EXE_EXT")"
+assert_eq "p65_fp_rev_timing_o2_chk" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_chk$EXE_EXT")"
+assert_eq "p65_fp_rev_timing_dev" "FP_REV_TIMING_OK" "$(SIDRA_FIBER_STACK_KB=128 "$T100_DIR/fp_rev_timing_dev$EXE_EXT")"
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.
