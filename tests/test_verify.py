@@ -4537,7 +4537,12 @@ def _submit_d1_rc_scope_demote(
         "rcTypeGraphMergeChild",
         "rcTypeIsUnownedPtr",
         "rcTailRecForeignPtrBackedgeSafe",
-        "rcPostPerceusDropWrap",
+        "rcPostPerceusClassifyLeaf",
+        "rcPostPerceusSeqNeedsPred",
+        "rcPostPerceusSeqStep",
+        "rcPostPerceusIfMerge",
+        "rcPostPerceusLetNeedsVal",
+        "rcPostPerceusLetStep",
         "rcPostPerceusBranchMerge",
         "rcTailRecO2ShouldLower",
     ]
@@ -4646,21 +4651,63 @@ def _submit_d1_rc_scope_demote(
             "rcTailRecForeignPtrBackedgeSafe",
         ),
         (
-            "post_perceus_drop_wrap_inverts_tail",
-            "= (innerHasTail, innerHasPostDrop || (innerHasTail && trailingHasDrop))",
-            "= (innerHasTail, innerHasPostDrop || (!innerHasTail && trailingHasDrop))",
-            "rcPostPerceusDropWrap",
+            "post_perceus_classify_rc_drop_as_noop",
+            "    PplRcDrop -> PpsState(PpcDrop, false, false, false, false),",
+            "    PplRcDrop -> PpsState(PpcNoop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
         ),
         (
-            "post_perceus_drop_wrap_ignores_trailing",
-            "= (innerHasTail, innerHasPostDrop || (innerHasTail && trailingHasDrop))",
-            "= (innerHasTail, innerHasPostDrop || false)",
-            "rcPostPerceusDropWrap",
+            "post_perceus_classify_free_tok_as_noop",
+            "    PplFreeTok -> PpsState(PpcDrop, false, false, false, false),",
+            "    PplFreeTok -> PpsState(PpcNoop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
+        ),
+        (
+            "post_perceus_classify_unit_as_drop",
+            "    PplUnitLit -> PpsState(PpcNoop, false, false, false, false),",
+            "    PplUnitLit -> PpsState(PpcDrop, false, false, false, false),",
+            "rcPostPerceusClassifyLeaf",
+        ),
+        (
+            "post_perceus_seq_needs_pred_ignores_drop",
+            "    PpsState(xc, xRet, _, _, _) -> xc != PpcCompute || xRet,",
+            "    PpsState(xc, xRet, _, _, _) -> xc == PpcNoop || xRet,",
+            "rcPostPerceusSeqNeedsPred",
+        ),
+        (
+            "post_perceus_seq_step_ignores_trailing_drop",
+            "            PpsState(oc, false, false, sTail, sPost || (sTail && xc == PpcDrop))",
+            "            PpsState(oc, false, false, sTail, sPost || false)",
+            "rcPostPerceusSeqStep",
+        ),
+        (
+            "post_perceus_seq_step_leaks_tail_past_compute",
+            "            PpsState(PpcCompute, false, false, xTail, xPost)",
+            "            PpsState(PpcCompute, false, false, sTail || xTail, xPost)",
+            "rcPostPerceusSeqStep",
+        ),
+        (
+            "post_perceus_if_merge_drops_cleanup_drop",
+            "            else if (tc == PpcDrop || ec == PpcDrop) PpcDrop",
+            "            else if (tc == PpcDrop && ec == PpcDrop) PpcDrop",
+            "rcPostPerceusIfMerge",
+        ),
+        (
+            "post_perceus_let_step_ignores_ret_drop",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || false)",
+            "rcPostPerceusLetStep",
+        ),
+        (
+            "post_perceus_let_step_inverts_tail",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))",
+            "            PpsState(PpcCompute, false, false, vTail, vPost || (!vTail && bRetDrop))",
+            "rcPostPerceusLetStep",
         ),
         (
             "post_perceus_branch_merge_drops_b_post",
-            "= (aTail || bTail, aPostDrop || bPostDrop)",
-            "= (aTail || bTail, aPostDrop)",
+            "        PpsState(PpcCompute, false, false, aTail || bTail, aPost || bPost),",
+            "        PpsState(PpcCompute, false, false, aTail || bTail, aPost),",
             "rcPostPerceusBranchMerge",
         ),
         (
@@ -4827,6 +4874,125 @@ def _submit_d1_rc_scope_demote(
             pool.submit(_run_sd_k_mut, mname, old_s, new_s, target_fn, name=f"d1_rc_scope_demote:km:{mname}", weight=8)
         for mname, old_s, new_s in sd_proto_mutants:
             pool.submit(_run_sd_p_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pm:{mname}", weight=15)
+
+    # Unbounded structural induction proof over the real post-Perceus production kernels
+    # (covering unit literals, TmRcDrop, $rc_free_tok, nested blocks, conditionals, tail truncation,
+    # and mkDropAfterExpr let-return wrappers) plus 2 structural mutants.
+    post_perceus_adt_src = (
+        "use core.rc.kernel.{\n"
+        "    PostPerceusLeafKind, PplRcDrop, PplFreeTok, PplUnitLit, PplSelfTailCall, PplRetVar, PplCompute,\n"
+        "    PostPerceusCleanup, PpcNoop, PpcDrop, PpcCompute,\n"
+        "    PostPerceusSummary, PpsState,\n"
+        "    rcPostPerceusClassifyLeaf, rcPostPerceusSeqStep, rcPostPerceusIfMerge, rcPostPerceusLetStep\n"
+        "}\n"
+        "data MiniTerm {\n"
+        "    MtUnit,\n"
+        "    MtDrop,\n"
+        "    MtFreeTok,\n"
+        "    MtCompute,\n"
+        "    MtSeq(MiniTerm, MiniTerm),\n"
+        "    MtIf(MiniTerm, MiniTerm),\n"
+        "}\n"
+        "data EvalRes {\n"
+        "    ErVal(PostPerceusSummary, Bool, Bool),\n"
+        "}\n"
+        "def evalAndSpec(t: MiniTerm): EvalRes\n"
+        "    ensures r -> match r {\n"
+        "        ErVal(PpsState(cl, _, _, _, _), isCl, hasRel) ->\n"
+        "            ((isCl && hasRel) ==> cl == PpcDrop)\n"
+        "            && ((isCl && !hasRel) ==> cl == PpcNoop)\n"
+        "            && (!isCl ==> cl == PpcCompute),\n"
+        "    }\n"
+        "= match t {\n"
+        "    MtUnit -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, false),\n"
+        "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n"
+        "    MtFreeTok -> ErVal(rcPostPerceusClassifyLeaf(PplFreeTok), true, true),\n"
+        "    MtCompute -> ErVal(rcPostPerceusClassifyLeaf(PplCompute), false, false),\n"
+        "    MtSeq(a, b) -> match (evalAndSpec(a), evalAndSpec(b)) {\n"
+        "        (ErVal(sa, ca, ra), ErVal(sb, cb, rb)) -> ErVal(rcPostPerceusSeqStep(sa, sb), ca && cb, ra || rb),\n"
+        "    },\n"
+        "    MtIf(a, b) -> match (evalAndSpec(a), evalAndSpec(b)) {\n"
+        "        (ErVal(sa, ca, ra), ErVal(sb, cb, rb)) -> ErVal(rcPostPerceusIfMerge(sa, sb), ca && cb, ra || rb),\n"
+        "    },\n"
+        "}\n"
+        "def checkPostPerceusSound(c: MiniTerm): Bool\n"
+        "    ensures r -> r\n"
+        "= match evalAndSpec(c) {\n"
+        "    ErVal(sc, isCl, hasRel) -> {\n"
+        "        let selfSum = rcPostPerceusClassifyLeaf(PplSelfTailCall);\n"
+        "        let compSum = rcPostPerceusClassifyLeaf(PplCompute);\n"
+        "        let retSum = rcPostPerceusClassifyLeaf(PplRetVar);\n"
+        "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n"
+        "        let seqComp = rcPostPerceusSeqStep(selfSum, compSum);\n"
+        "        let letWrap = rcPostPerceusLetStep(true, false, false, selfSum, rcPostPerceusSeqStep(sc, retSum));\n"
+        "        let cleanOk = match sc {\n"
+        "            PpsState(cl, _, _, _, _) ->\n"
+        "                (!(isCl && hasRel) || cl == PpcDrop)\n"
+        "                && (!(isCl && !hasRel) || cl == PpcNoop)\n"
+        "                && (isCl || cl == PpcCompute),\n"
+        "        };\n"
+        "        let seqOk = match seqSelf {\n"
+        "            PpsState(_, _, _, tail, post) ->\n"
+        "                !isCl || (tail && post == hasRel),\n"
+        "        };\n"
+        "        let truncOk = match seqComp {\n"
+        "            PpsState(_, _, _, tail, post) -> !tail && !post,\n"
+        "        };\n"
+        "        let letOk = match letWrap {\n"
+        "            PpsState(_, _, _, tail, post) ->\n"
+        "                !isCl || (tail && post == hasRel),\n"
+        "        };\n"
+        "        cleanOk && seqOk && truncOk && letOk\n"
+        "    },\n"
+        "}\n"
+    )
+
+    def _run_post_perceus_adt() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_pp_adt_") as td:
+            p = Path(td) / "pp_adt.sdr"
+            p.write_text(post_perceus_adt_src, encoding="utf-8", newline="\n")
+            r = run([
+                sidra, "verify", "--no-project", "--no-cache",
+                "--src-root", str(repo_root / "src"),
+                "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
+                "--json", "--solver", z3_bin, str(p),
+            ])
+            assert r.returncode == 0, f"post_perceus_adt failed:\n{r.stdout}\n{r.stderr}"
+            dj = json.loads(r.stdout)
+            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] == 2, dj
+            _safe_print("PASS [d1_rc_scope_demote:post_perceus_adt]: unbounded induction over production kernels proved")
+
+    pool.submit(_run_post_perceus_adt, name="d1_rc_scope_demote:post_perceus_adt", weight=12)
+
+    if run_mutants:
+        def _run_pp_adt_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert post_perceus_adt_src.count(old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_pp_adtm_{mname}_") as td:
+                p = Path(td) / "pp_adt.sdr"
+                p.write_text(post_perceus_adt_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root / "src"),
+                    "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
+                    "--json", "--solver", z3_bin, str(p),
+                ])
+                assert rm.returncode == 1, f"pp_adt mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+        for mname, old_s, new_s in [
+            (
+                "adt_mistag_rc_drop_as_unit",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, true),\n",
+            ),
+            (
+                "adt_seq_ignore_cleanup_suffix",
+                "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n",
+                "        let seqSelf = selfSum;\n",
+            ),
+        ]:
+            pool.submit(_run_pp_adt_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pp_adt:{mname}", weight=10)
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:

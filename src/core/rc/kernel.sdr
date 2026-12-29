@@ -694,43 +694,213 @@ pub verified def rcTailRecForeignPtrBackedgeSafe(
         && ((!hasUnownedPtr && !hasNonSelfCallOrClosure) ==> r)
 = !hasUnownedPtr && !hasNonSelfCallOrClosure
 
-// Sequential drop-wrapper combination for post-Perceus self-tail-call detection
-// (`src/core/tailrec.sdr` SSOT):
-// Combines an inner tail-position expression `(innerHasTail, innerHasPostDrop)` with
-// trailing `TmRcDrop` / `$rc_free_tok` statements (`trailingHasDrop`). A branch without
-// a self-tail-call (`!innerHasTail`) cannot newly trigger a post-call drop, while any
-// self-tail-call followed by trailing drops (`innerHasTail && trailingHasDrop`) MUST set
-// `outPost = true`, and prior `innerHasPostDrop` is monotonically preserved.
-pub verified def rcPostPerceusDropWrap(
-    innerHasTail: Bool,
-    innerHasPostDrop: Bool,
-    trailingHasDrop: Bool
-): (Bool, Bool)
-    ensures res -> {
-        let (outTail, outPost) = res;
-        (outTail == innerHasTail)
-        && ((!innerHasTail && !innerHasPostDrop) ==> !outPost)
-        && (innerHasPostDrop ==> outPost)
-        && ((innerHasTail && trailingHasDrop) ==> outPost)
-        && ((!innerHasPostDrop && (!innerHasTail || !trailingHasDrop)) ==> !outPost)
-    }
-= (innerHasTail, innerHasPostDrop || (innerHasTail && trailingHasDrop))
+// Leaf statement/expression category for single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT).
+pub data PostPerceusLeafKind {
+    PplRcDrop,
+    PplFreeTok,
+    PplUnitLit,
+    PplSelfTailCall,
+    PplRetVar,
+    PplCompute,
+} : Eq
 
-// Branch merge for post-Perceus self-tail-call detection (`src/core/tailrec.sdr` SSOT):
-// Disjoins reachability and post-call drop flags across alternative tail branches
-// (`TmIf`, `TmMatch` arms, `TmJoin` entry/body).
-pub verified def rcPostPerceusBranchMerge(
-    aTail: Bool,
-    aPostDrop: Bool,
-    bTail: Bool,
-    bPostDrop: Bool
-): (Bool, Bool)
-    ensures res -> {
-        let (outTail, outPost) = res;
-        (outTail == (aTail || bTail))
-        && (outPost == (aPostDrop || bPostDrop))
+// Cleanup category of an expression in post-Perceus tail/suffix analysis:
+//   - `PpcNoop`: cleanup-only with zero releases (transparent, does not set post-drop).
+//   - `PpcDrop`: cleanup-only with >= 1 actual release (`TmRcDrop` / `$rc_free_tok`).
+//   - `PpcCompute`: ordinary computation (blocks tail passthrough).
+pub data PostPerceusCleanup {
+    PpcNoop,
+    PpcDrop,
+    PpcCompute,
+} : Eq
+
+// Bottom-up algebraic summary for single-pass O(N) post-Perceus scanning:
+// `PpsState(cleanup, hasRetVar, retHasDrop, hasSelfTail, hasPostDrop)`.
+pub data PostPerceusSummary {
+    PpsState(PostPerceusCleanup, Bool, Bool, Bool, Bool),
+} : Eq
+
+// Single-source-of-truth leaf classification for post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// - `PplRcDrop` and `PplFreeTok` MUST classify as `PpcDrop` (cleanup with >= 1 release).
+// - `PplUnitLit` MUST classify as `PpcNoop` (cleanup with zero releases).
+// - `PplSelfTailCall` sets `hasSelfTail = true` with `PpcCompute`.
+// - `PplRetVar` sets `hasRetVar = true` with `PpcCompute`.
+// - `PplCompute` sets `PpcCompute` with all flags false.
+pub verified def rcPostPerceusClassifyLeaf(kind: PostPerceusLeafKind): PostPerceusSummary
+    ensures res -> match res {
+        PpsState(cleanup, hasRet, retDrop, hasTail, hasPost) ->
+            (kind == PplRcDrop ==> (cleanup == PpcDrop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplFreeTok ==> (cleanup == PpcDrop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplUnitLit ==> (cleanup == PpcNoop && !hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplSelfTailCall ==> (cleanup == PpcCompute && !hasRet && !retDrop && hasTail && !hasPost))
+            && (kind == PplRetVar ==> (cleanup == PpcCompute && hasRet && !retDrop && !hasTail && !hasPost))
+            && (kind == PplCompute ==> (cleanup == PpcCompute && !hasRet && !retDrop && !hasTail && !hasPost))
     }
-= (aTail || bTail, aPostDrop || bPostDrop)
+= match kind {
+    PplRcDrop -> PpsState(PpcDrop, false, false, false, false),
+    PplFreeTok -> PpsState(PpcDrop, false, false, false, false),
+    PplUnitLit -> PpsState(PpcNoop, false, false, false, false),
+    PplSelfTailCall -> PpsState(PpcCompute, false, false, true, false),
+    PplRetVar -> PpsState(PpcCompute, true, false, false, false),
+    PplCompute -> PpsState(PpcCompute, false, false, false, false),
+}
+
+// Early-stop predicate for right-to-left `TmBlock` scanning (`src/core/tailrec.sdr` SSOT):
+// Preceding statements can affect the summary iff the suffix is still cleanup-only
+// (`PpcNoop` / `PpcDrop`) or is a candidate drop-only return sequence (`hasRetVar`).
+pub verified def rcPostPerceusSeqNeedsPred(suffix: PostPerceusSummary): Bool
+    ensures r -> match suffix {
+        PpsState(xc, xRet, _, _, _) ->
+            (xc == PpcNoop ==> r)
+            && (xc == PpcDrop ==> r)
+            && ((xc == PpcCompute && xRet) ==> r)
+            && ((xc == PpcCompute && !xRet) ==> !r)
+    }
+= match suffix {
+    PpsState(xc, xRet, _, _, _) -> xc != PpcCompute || xRet,
+}
+
+// Sequential composition `stmt ; suffix` for single-pass post-Perceus `TmBlock` folding
+// (`src/core/tailrec.sdr` SSOT):
+// - Cleanup-only suffix (`xc != PpcCompute`) transparently forwards `stmt`'s tail status
+//   and sets `hasPostDrop` iff `sPost || (sTail && xc == PpcDrop)`.
+// - Normal computation suffix (`xc == PpcCompute`) truncates `stmt`'s tail status and
+//   extends a candidate drop-only return sequence iff `xRet && sc != PpcCompute`.
+// - Proves early-stop soundness: when `!rcPostPerceusSeqNeedsPred(suffix)`, the output
+//   tail/cleanup/return state is invariant to `stmt`.
+pub verified def rcPostPerceusSeqStep(
+    stmt: PostPerceusSummary,
+    suffix: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (stmt, suffix, res) {
+        (PpsState(sc, _, _, sTail, sPost), PpsState(xc, xRet, xRetDrop, xTail, xPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            (!rcPostPerceusSeqNeedsPred(suffix) ==> (oc == PpcCompute && !oRet && !oRetDrop && oTail == xTail && oPost == xPost))
+            && ((xc != PpcCompute) ==> (
+                (sc == PpcCompute ==> oc == PpcCompute)
+                && ((sc != PpcCompute && (sc == PpcDrop || xc == PpcDrop)) ==> oc == PpcDrop)
+                && ((sc == PpcNoop && xc == PpcNoop) ==> oc == PpcNoop)
+                && !oRet && !oRetDrop
+                && (oTail == sTail)
+                && (oPost == (sPost || (sTail && xc == PpcDrop)))
+            ))
+            && ((xc == PpcCompute) ==> (
+                oc == PpcCompute
+                && (oTail == xTail)
+                && (oPost == xPost)
+                && ((xRet && sc != PpcCompute) ==> (oRet && oRetDrop == (xRetDrop || sc == PpcDrop)))
+                && ((!xRet || sc == PpcCompute) ==> (!oRet && !oRetDrop))
+            ))
+    }
+= match (stmt, suffix) {
+    (PpsState(sc, _, _, sTail, sPost), PpsState(xc, xRet, xRetDrop, xTail, xPost)) ->
+        if (xc != PpcCompute) {
+            let oc =
+                if (sc == PpcCompute) PpcCompute
+                else if (sc == PpcDrop || xc == PpcDrop) PpcDrop
+                else PpcNoop;
+            PpsState(oc, false, false, sTail, sPost || (sTail && xc == PpcDrop))
+        } else if (xRet && sc != PpcCompute) {
+            PpsState(PpcCompute, true, xRetDrop || sc == PpcDrop, xTail, xPost)
+        } else {
+            PpsState(PpcCompute, false, false, xTail, xPost)
+        },
+}
+
+// Conditional merge for `TmIf(_, th, el)` in single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// Preserves cleanup-only status across conditional cleanup branches (e.g. token release
+// guards), promotes to `PpcDrop` when either cleanup branch releases, falls back to
+// `PpcCompute` when either branch computes, and disjoins tail/post-drop reachability.
+pub verified def rcPostPerceusIfMerge(
+    th: PostPerceusSummary,
+    el: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (th, el, res) {
+        (PpsState(tc, _, _, tTail, tPost), PpsState(ec, _, _, eTail, ePost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            ((tc == PpcCompute || ec == PpcCompute) ==> oc == PpcCompute)
+            && ((tc != PpcCompute && ec != PpcCompute && (tc == PpcDrop || ec == PpcDrop)) ==> oc == PpcDrop)
+            && ((tc == PpcNoop && ec == PpcNoop) ==> oc == PpcNoop)
+            && !oRet && !oRetDrop
+            && (oTail == (tTail || eTail))
+            && (oPost == (tPost || ePost))
+    }
+= match (th, el) {
+    (PpsState(tc, _, _, tTail, tPost), PpsState(ec, _, _, eTail, ePost)) -> {
+        let oc =
+            if (tc == PpcCompute || ec == PpcCompute) PpcCompute
+            else if (tc == PpcDrop || ec == PpcDrop) PpcDrop
+            else PpcNoop;
+        PpsState(oc, false, false, tTail || eTail, tPost || ePost)
+    },
+}
+
+// Guard determining whether `TmLet(vd, v, b)` requires scanning `v`
+// (`src/core/tailrec.sdr` SSOT): only `mkDropAfterExpr` return wrappers or contract
+// postcondition wrappers inspect `v`; ordinary lets depend solely on `b`.
+pub verified def rcPostPerceusLetNeedsVal(
+    matchesBinderRet: Bool,
+    isEnsuresBinder: Bool,
+    bodySummary: PostPerceusSummary
+): Bool
+    ensures r -> match bodySummary {
+        PpsState(_, bRet, _, _, _) ->
+            ((matchesBinderRet && bRet) ==> r)
+            && (isEnsuresBinder ==> r)
+            && ((!isEnsuresBinder && (!matchesBinderRet || !bRet)) ==> !r)
+    }
+= match bodySummary {
+    PpsState(_, bRet, _, _, _) -> (matchesBinderRet && bRet) || isEnsuresBinder,
+}
+
+// `TmLet(vd, v, b)` transition for single-pass post-Perceus scanning
+// (`src/core/tailrec.sdr` SSOT):
+// Combines `v` with `mkDropAfterExpr` cleanup return bodies or postcondition wrappers,
+// and forwards `b`'s tail summary for ordinary lets (invariant to `v` whenever
+// `!rcPostPerceusLetNeedsVal(...)`).
+pub verified def rcPostPerceusLetStep(
+    matchesBinderRet: Bool,
+    isEnsuresBinder: Bool,
+    ensuresBodyHasDrop: Bool,
+    valSummary: PostPerceusSummary,
+    bodySummary: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (valSummary, bodySummary, res) {
+        (PpsState(_, _, _, vTail, vPost), PpsState(_, bRet, bRetDrop, bTail, bPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            oc == PpcCompute && !oRet && !oRetDrop
+            && ((matchesBinderRet && bRet) ==> (oTail == vTail && oPost == (vPost || (vTail && bRetDrop))))
+            && ((!(matchesBinderRet && bRet) && isEnsuresBinder) ==> (oTail == vTail && oPost == (vPost || (vTail && ensuresBodyHasDrop))))
+            && ((!rcPostPerceusLetNeedsVal(matchesBinderRet, isEnsuresBinder, bodySummary)) ==> (oTail == bTail && oPost == bPost))
+    }
+= match (valSummary, bodySummary) {
+    (PpsState(_, _, _, vTail, vPost), PpsState(_, bRet, bRetDrop, bTail, bPost)) ->
+        if (matchesBinderRet && bRet) {
+            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && bRetDrop))
+        } else if (isEnsuresBinder) {
+            PpsState(PpcCompute, false, false, vTail, vPost || (vTail && ensuresBodyHasDrop))
+        } else {
+            PpsState(PpcCompute, false, false, bTail, bPost)
+        },
+}
+
+// Non-cleanup branch merge for `TmMatch`, `TmJoin`, and tail passthrough wrappers
+// (`src/core/tailrec.sdr` SSOT): always marks result as `PpcCompute` (non-cleanup,
+// non-return-var) while disjoining tail/post-drop reachability.
+pub verified def rcPostPerceusBranchMerge(
+    a: PostPerceusSummary,
+    b: PostPerceusSummary
+): PostPerceusSummary
+    ensures res -> match (a, b, res) {
+        (PpsState(_, _, _, aTail, aPost), PpsState(_, _, _, bTail, bPost), PpsState(oc, oRet, oRetDrop, oTail, oPost)) ->
+            oc == PpcCompute && !oRet && !oRetDrop
+            && (oTail == (aTail || bTail))
+            && (oPost == (aPost || bPost))
+    }
+= match (a, b) {
+    (PpsState(_, _, _, aTail, aPost), PpsState(_, _, _, bTail, bPost)) ->
+        PpsState(PpcCompute, false, false, aTail || bTail, aPost || bPost),
+}
 
 // `-O2` tail-recursion-to-`joinrec` lowering admission (`src/core/tailrec.sdr` SSOT):
 // Direct self-tail-recursive non-TRMC functions under `-O2` lower to `joinrec` iff:

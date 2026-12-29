@@ -32776,6 +32776,27 @@ for path, sym in [(sys.argv[29], "walkNested"), (sys.argv[30], "walkExit")]:
     assert not re.search(r'\bcall\b[^\n]*@[^(\n]*' + re.escape(sym), na_bytes_defs[0]), f"{sym}<Bytes> must have zero self-call"
 print("OK: P6.5 post-Perceus dedup (incl. borrowed_cursor/width65/ephemeral-agg/dropAt) & deferred-drop lowering (seekBox/walkNested/walkExit) IR invariants verified")
 PYEOF
+# Deep nested-block regression: 1,024 nested `{ printLn("x"); if (i == j) 0 else <inner> }`
+# frames wrapping a direct self-tail-call must scan in strictly linear O(N) time without
+# re-classifying nested subtrees.
+"$PYTHON" - "$T100_DIR/nested_blocks_1024.sdr" << 'PYEOF'
+import sys
+n = 1024
+expr = "walk(i - 1)"
+for j in range(1, n + 1):
+    expr = '{ printLn("x"); if (i == ' + str(j) + ') 0 else ' + expr + ' }'
+src = "use std.str.{intToStr}\ndef walk(i: Int): Int =\n    if (i <= 0) 0\n    else " + expr + "\n\ndef main(): Void = printLn(intToStr(walk(0)))\n"
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+"$PYTHON" - "$SIDRA_BIN" "$T100_DIR/nested_blocks_1024.sdr" "$T100_DIR/nested_blocks_1024.ll" << 'PYEOF'
+import subprocess, sys, time
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1], "--no-project", "--no-cache", "-O2", "-e", sys.argv[2], "-o", sys.argv[3]], capture_output=True, text=True)
+dt = time.monotonic() - t0
+assert r.returncode == 0, f"nested_blocks_1024 compile failed: {r.stderr}"
+assert dt < 5.0, f"nested_blocks_1024 took {dt:.3f}s (expected linear O(N) scan)"
+print(f"OK: P6.5 nested_blocks_1024 compiled in {dt:.3f}s")
+PYEOF
 # Deep non-reentrant generic wrapper regression: 34-layer `W` payload without `TChain` must keep TRMC
 # (non-reentrant substitution must not re-charge the 2048-node budget for already-substituted type args),
 # while an identical callback whose leaf contains `TChain` must still decline TRMC.
