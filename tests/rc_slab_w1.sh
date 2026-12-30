@@ -98,6 +98,7 @@ extern void     rc_free_small(void *payload, int64_t cls);
 extern void     rc_free_large(void *payload);
 extern void     rc_free_raw(void *payload);
 extern void     rc_thread_detach(void);
+extern void     rc_thread_trim(void);
 extern void     rc_trim(void);
 
 extern void     rc_dup(void *payload);
@@ -1098,6 +1099,136 @@ static void test_local_free_65536_boundary(void) {
     printf("PASS [test_local_free_65536_boundary]\n");
 }
 
+typedef struct SweepFreeArg {
+    void **ptrs;
+    int count;
+} SweepFreeArg;
+
+static void *sweep_remote_free_worker(void *arg) {
+    SweepFreeArg *a = (SweepFreeArg *)arg;
+    for (int i = 0; i < a->count; i++) {
+        rc_free_raw(a->ptrs[i]);
+    }
+    rc_thread_detach();
+    return NULL;
+}
+
+static void run_cross_class_sweep_case(int midpass) {
+    const int kClass26Count = 8192; /* 1,024 pages of class 26 (8 slots/page) = ~4 segments */
+    const int kClass30Count = 4096; /* 1,024 pages of class 30 (4 slots/page) = ~4 segments */
+    void **v = (void **)malloc((size_t)kClass26Count * sizeof(void *));
+    void **w = (void **)malloc((size_t)kClass30Count * sizeof(void *));
+    assert(v != NULL && w != NULL);
+
+    for (int i = 0; i < kClass26Count; i++) {
+        v[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(v[i] != NULL);
+    }
+
+    int start_w = 0;
+    if (midpass) {
+        void *seed = rc_alloc(16, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        SweepFreeArg one_arg = { &seed, 1 };
+        pthread_t t1;
+        assert(pthread_create(&t1, NULL, sweep_remote_free_worker, &one_arg) == 0);
+        pthread_join(t1, NULL);
+        /* Advance cross-class sweep past class 26 while class 26 is still live. */
+        for (int i = 0; i < 28; i++) {
+            w[i] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+            assert(w[i] != NULL);
+            memset(w[i], 0x5a, 4088);
+        }
+        start_w = 28;
+    }
+
+    SweepFreeArg all_arg = { v, kClass26Count };
+    pthread_t t_all;
+    assert(pthread_create(&t_all, NULL, sweep_remote_free_worker, &all_arg) == 0);
+    pthread_join(t_all, NULL);
+
+    for (int i = start_w; i < kClass30Count; i++) {
+        w[i] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[i] != NULL);
+        memset(w[i], 0x5a, 4088);
+    }
+
+    /* Without budget-cap pinning and pre-scan targetGen, segment count bloats to 9 before trim. */
+    int64_t segs_before_trim = rc_segment_count();
+    assert(segs_before_trim <= 6);
+
+    for (int i = 0; i < kClass30Count; i++) {
+        const uint8_t *b = (const uint8_t *)w[i];
+        assert(b[0] == 0x5a && b[4087] == 0x5a);
+        rc_free_raw(w[i]);
+    }
+    rc_thread_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    free(v);
+    free(w);
+}
+
+static void test_cross_class_remote_sweep_cap_and_midpass(void) {
+    run_cross_class_sweep_case(0);
+    run_cross_class_sweep_case(1);
+
+    /* Tail progress behind many live pages in the SAME class:
+       512 live pages (~8 MiB) sit ahead of 128 remotely-freed tail pages in class 26.
+       Bounded 32-page visited steps must resume in-place across class-22 allocations
+       without restarting from list head, reclaiming the tail pages before trim. */
+    const int kTailCount = 128 * 8;
+    const int kLiveHeadCount = 512 * 8;
+    const int kOtherAlloc = 2048; /* 128 class-22 slow refills > (512 + 128) / 32 */
+    void **tail = (void **)malloc((size_t)kTailCount * sizeof(void *));
+    void **head = (void **)malloc((size_t)kLiveHeadCount * sizeof(void *));
+    void **other = (void **)malloc((size_t)kOtherAlloc * sizeof(void *));
+    assert(tail != NULL && head != NULL && other != NULL);
+
+    /* Allocate tail first so it ends up deeper in full_pages[26] (LIFO push). */
+    for (int i = 0; i < kTailCount; i++) {
+        tail[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(tail[i] != NULL);
+    }
+    for (int i = 0; i < kLiveHeadCount; i++) {
+        head[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(head[i] != NULL);
+        memset(head[i], 0x3c, 2040);
+    }
+    int64_t segs_with_both = rc_segment_count();
+    SweepFreeArg tail_arg = { tail, kTailCount };
+    pthread_t tt;
+    assert(pthread_create(&tt, NULL, sweep_remote_free_worker, &tail_arg) == 0);
+    pthread_join(tt, NULL);
+
+    for (int i = 0; i < kOtherAlloc; i++) {
+        other[i] = rc_alloc(1016, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(other[i] != NULL);
+        memset(other[i], 0x6b, 1016);
+    }
+    /* Tail pages (~0.5 segment) were reclaimed and reused for class-22 pages before trim. */
+    assert(rc_segment_count() <= segs_with_both + 1);
+    for (int i = 0; i < kLiveHeadCount; i++) {
+        const uint8_t *b = (const uint8_t *)head[i];
+        assert(b[0] == 0x3c && b[2039] == 0x3c);
+        rc_free_raw(head[i]);
+    }
+    for (int i = 0; i < kOtherAlloc; i++) {
+        const uint8_t *b = (const uint8_t *)other[i];
+        assert(b[0] == 0x6b && b[1015] == 0x6b);
+        rc_free_raw(other[i]);
+    }
+    rc_thread_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    free(tail);
+    free(head);
+    free(other);
+
+    printf("PASS [test_cross_class_remote_sweep_cap_and_midpass]\n");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--dyn-first") == 0) {
         test_desc_dynamic_first_then_static();
@@ -1110,6 +1241,7 @@ int main(int argc, char **argv) {
     test_all_classes_and_large();
     test_immortal_and_saturation();
     test_mt_remote_free_stress();
+    test_cross_class_remote_sweep_cap_and_midpass();
     test_thread_churn_abandon_and_adopt();
     test_foreign_ptr_and_rc_pin();
     rc_thread_detach();
@@ -1367,6 +1499,93 @@ HOSTFIRSTEOF
             exit 1
         fi
         echo "PASS [single_cgu_host_dyn_first_with_static]: $OUT_HF"
+    fi
+
+    if [ "$IS_WINDOWS" = "0" ]; then
+        cat > "$TMP_DIR/actor_trim_concurrent_remote.c" << 'ACTTRIMEOF'
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void rc_free_raw(void *payload);
+extern void rc_drop(void *payload);
+extern void rc_thread_detach(void);
+extern int64_t rc_segment_count(void);
+extern int64_t rc_global_remote_free_seq(void);
+extern void *sdr_actor_spawn(void *(*init_fn)(void *), void *init_cls);
+extern void sdr_actor_stop(void *actor);
+extern void pal_real_advise(void *addr, size_t len, int32_t aggressive);
+
+enum { kObjs = 8192 };
+static void *g_objs[kObjs];
+static atomic_int g_phase = 0;
+static atomic_int g_page_advice = 0;
+static uintptr_t g_gate_page = 0;
+
+void sdr_os_vm_advise_release(void *addr, size_t len, int32_t aggressive) {
+    if (len == 16384) {
+        assert(((uintptr_t)addr & 16383u) == 0u);
+        assert(((uintptr_t)addr & 4194303u) >= 32768u);
+        atomic_fetch_add(&g_page_advice, 1);
+        if (atomic_load(&g_phase) == 1 && (uintptr_t)addr == g_gate_page) {
+            atomic_store(&g_phase, 2);
+            while (atomic_load(&g_phase) == 2) usleep(100);
+        }
+    }
+    pal_real_advise(addr, len, aggressive);
+}
+
+static void *actor_init(void *unused) {
+    (void)unused;
+    for (int i = 0; i < kObjs; i++) {
+        g_objs[i] = rc_alloc(2040, 1);
+        assert(g_objs[i] != NULL);
+    }
+    void *p = rc_alloc(4088, 1);
+    assert(p != NULL);
+    g_gate_page = (uintptr_t)p & ~(uintptr_t)16383u;
+    rc_free_raw(p);
+    atomic_store(&g_phase, 1);
+    return NULL;
+}
+
+int main(void) {
+    void *a = sdr_actor_spawn(actor_init, NULL);
+    assert(a != NULL);
+    for (int i = 0; i < 50000 && atomic_load(&g_phase) != 2; i++) usleep(100);
+    assert(atomic_load(&g_phase) == 2);
+    /* Remotely release all 1,024 class-26 pages while actor is mid-trim on class 30. */
+    for (int i = 0; i < kObjs; i++) rc_free_raw(g_objs[i]);
+    atomic_store(&g_phase, 3);
+    /* Pre-scan confirmation must trigger immediate follow-up trim within 1s. */
+    int ok = 0;
+    for (int i = 0; i < 200; i++) {
+        if (rc_segment_count() <= 1 && atomic_load(&g_page_advice) >= 1025) {
+            ok = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(ok && "actor failed to reclaim mid-trim concurrent remote frees");
+    sdr_actor_stop(a);
+    rc_drop(a);
+    rc_thread_detach();
+    printf("ACTOR_CONCURRENT_TRIM_OK\n");
+    return 0;
+}
+ACTTRIMEOF
+        "$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Dsdr_os_vm_advise_release=pal_real_advise -c runtime/sdr_pal.c -o "$TMP_DIR/pal_hook.o"
+        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra $HOST_PTHREAD "$TMP_DIR/actor_trim_concurrent_remote.c" "$TMP_DIR/pal_hook.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/actor_trim_concurrent_remote"
+        OUT_AT="$("$TMP_DIR/actor_trim_concurrent_remote")"
+        if [ "$OUT_AT" != "ACTOR_CONCURRENT_TRIM_OK" ]; then
+            echo "FAIL [actor_concurrent_trim]: expected ACTOR_CONCURRENT_TRIM_OK, got '$OUT_AT'" >&2
+            exit 1
+        fi
+        echo "PASS [actor_concurrent_trim]: $OUT_AT"
     fi
 else
     echo "WARN: libsidra_runtime.a not found; skipped Sidra link smoke test"

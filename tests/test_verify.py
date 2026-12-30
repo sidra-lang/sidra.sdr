@@ -3105,6 +3105,11 @@ def _submit_d1_rc_w1_w3(
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 2) RcHeaderProtoState {",
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 1) RcHeaderProtoState {",
         ),
+        (
+            "rc_hdr_release_before_mt_auto_quiesce",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: false,",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,",
+        ),
     ]
     def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
         assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
@@ -4471,6 +4476,26 @@ def _submit_d1_rc_w4_w5(
             "  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain\n  else RedaNoForce",
             "  else if (syncedSoftLimit > 0 && extLive > syncedSoftLimit) RedaForceDrain\n  else RedaNoForce",
         ),
+        (
+            "rck_mt_hw_no_geometric_step",
+            "    let rawStep = if (liveRoots > baseThreshold) liveRoots else baseThreshold;",
+            "    let rawStep = baseThreshold;",
+        ),
+        (
+            "rck_mt_shrink_oscillates_above_quarter",
+            "= if (curHighWater > baseThreshold * 2 && curRoots * 4 < curHighWater) {",
+            "= if (curHighWater > baseThreshold * 2 && curRoots * 2 < curHighWater) {",
+        ),
+        (
+            "rck_mt_trigger_ignores_collecting",
+            "= !isCollecting && !dropDraining && !stCycleCollecting && totalRoots >= highWater",
+            "= !dropDraining && !stCycleCollecting && totalRoots >= highWater",
+        ),
+        (
+            "rck_idle_step_ignores_excess_live_wait",
+            "    && (!lastExcessLive || nextWait == 0 || newSinceCc >= nextWait)",
+            "    && true",
+        ),
     ]
     if run_mutants:
         rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
@@ -4482,6 +4507,10 @@ def _submit_d1_rc_w4_w5(
             "rck_ext_drain_skips_sync_when_pos": "rcDropExternalDrainAction",
             "rck_ext_drain_forces_when_limit_zero": "rcDropExternalDrainAction",
             "rck_ext_drain_misses_eq_boundary": "rcDropExternalDrainAction",
+            "rck_mt_hw_no_geometric_step": "rcMtCycleHighWaterAfterCollect",
+            "rck_mt_shrink_oscillates_above_quarter": "rcMtCycleHighWaterOnShrink",
+            "rck_mt_trigger_ignores_collecting": "rcMtCycleShouldAutoTrigger",
+            "rck_idle_step_ignores_excess_live_wait": "rcCycleShouldIdleStep",
         }
 
         def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
@@ -4646,6 +4675,76 @@ def _submit_d1_rc_w4_w5(
         rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
         for mname, old_s, new_s in rc_cp_mutants:
             pool.submit(_run_proto_mut, rc_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:cp_mut:{mname}", weight=15)
+
+    rc_mt_cp_proto_path = repo_root / "verify" / "rc_mt_cycle_pacing_protocol.sdr"
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:mt_cp_proto_no_vac", weight=35)
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, [], True, name="d1_rc_w4_w5:mt_cp_proto_vac", weight=45)
+    rc_mt_cp_mutants = [
+        (
+            "rc_mt_cp_register_misses_trigger",
+            "    let shouldTrig = rcMtCycleShouldAutoTrigger(nextRoots, s.highWater, false, false, false);",
+            "    let shouldTrig = false;",
+        ),
+        (
+            "rc_mt_cp_register_blocked_triggers",
+            "    let shouldTrig = rcMtCycleShouldAutoTrigger(\n        nextRoots, s.highWater, isCollecting, dropDraining, stCycleCollecting\n    );",
+            "    let shouldTrig = nextRoots >= s.highWater;",
+        ),
+        (
+            "rc_mt_cp_unregister_raises_hw",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater);",
+            "    let nextHw = s.highWater + 1;",
+        ),
+    ]
+    if run_mutants:
+        rc_mt_cp_base = rc_mt_cp_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_mt_cp_mutants:
+            pool.submit(_run_proto_mut, rc_mt_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:mt_cp_mut:{mname}", weight=15)
+
+    rc_rs_proto_path = repo_root / "verify" / "rc_remote_sweep_protocol.sdr"
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:rs_proto_no_vac", weight=35)
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=45)
+    rc_rs_mutants = [
+        (
+            "rc_rs_cap_skips_class",
+            "                let classesCompleted =\n                    if (hitCap) s.pendingClass - roundCur\n                    else classBudget;",
+            "                let classesCompleted = classBudget;",
+        ),
+        (
+            "rc_rs_midpass_confirms_global_seq",
+            "            let (nextConf, nextCur, nextRem) =\n                rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+            "            let (nextConf, nextCur, nextRem) =\n                rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, roundCur, roundRem, classBudget, false);",
+        ),
+        (
+            "rc_rs_during_trim_confirms_post_seq",
+            "    let nextOwned = afterPriorDrainOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(preScanSeq, true, s.confirmedGen);",
+            "    let nextOwned = afterPriorDrainOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(nextSeq, true, s.confirmedGen);",
+        ),
+        (
+            "rc_rs_cap_clears_hitcap_flag",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+        ),
+        (
+            "rc_rs_visited_budget_ignored",
+            "                let liveVisited = if (remLive > visitLim) visitLim else remLive;",
+            "                let liveVisited = remLive;",
+        ),
+        (
+            "rc_rs_pause_restarts_from_head",
+            "                let outInClassPos = if (hitCap) nextInClassPos else 0;",
+            "                let outInClassPos = 0;",
+        ),
+        (
+            "rc_rs_skip_untouched_class_reads_pages",
+            "            let skipAct = rcRemoteSweepClassPhaseStep(0, 0, 0, false, 0, 0, visitLim, harvestLim);",
+            "            let skipAct = RscEnterFullList;",
+        ),
+    ]
+    if run_mutants:
+        rc_rs_base = rc_rs_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_rs_mutants:
+            pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
 
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)

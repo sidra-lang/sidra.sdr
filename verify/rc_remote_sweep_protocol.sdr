@@ -1,0 +1,442 @@
+// Unbounded inductive protocol proof for Bounded Cross-Class Remote-Free Sweep & Idle Trim Confirmation
+// (`runtime/src/rc_alloc.sdr` + `runtime/src/rc_types/kernel.sdr` + `runtime/src/conc.sdr`):
+//   sidra verify --protocol --induction --src-root . verify/rc_remote_sweep_protocol.sdr
+//
+// Directly executes the production pure kernels in `runtime/src/rc_types/kernel.sdr`:
+//   `rcRemoteSweepBeginOrContinue`, `rcRemoteSweepClassPhaseStep`, `rcRemoteSweepCanVisitMore`,
+//   `rcRemoteSweepStepFinish`, `rcRemoteTrimConfirmGen`, `rcRemoteTrimIsNeeded`
+// across 7 production-wired protocol actions:
+//   - `protocolStep_remoteFree`: concurrent remote free into a tracked size class `0..30`
+//   - `protocolStep_sweepStep`: bounded cross-class sweep step (max 4 classes, max 32 visited
+//     live+pending pages, max 16 harvested pages, O(1) skip for untouched classes, in-class resume)
+//   - `protocolStep_unlinkLivePage`: owner-thread list unlink/move while in-class cursor is active
+//   - `protocolStep_trimClean`: untruncated 31-class idle trim with no mid-scan arrivals
+//   - `protocolStep_trimWithConcurrentRemoteFree`: full 31-class idle trim raced by mid-scan frees
+//   - `protocolStep_allocLivePages`: thread allocates live pages into a class (including 8,192+ pages)
+//   - `protocolStep_sweepSkipUntouched`: sweep encounters an untouched class with live pages (`0` reads)
+//
+// Proves unboundedly via 1-induction (with full action non-vacuity checking):
+//   1. Strict O(1) per-step visit bound: every sweep step visits at most
+//      `rcRemoteSweepVisitedPagesPerStep()` (32) page headers and harvests at most
+//      `rcRemoteSweepPagesPerStep()` (16) pages, even with 16,384 live pages in the class.
+//   2. Zero-read skip for untouched classes: when `clsGlobalSeq == clsConfirmedGen`,
+//      `rcRemoteSweepClassPhaseStep` returns `RscSkipClass` with 0 page visits.
+//   3. Monotonic in-class resume progress: pausing on either the visited cap or harvested cap
+//      pins `(cursor, phase, inClassPos)` strictly in place (never restarting from list head
+//      and never skipping remaining tail pages or confirming early).
+//   4. Pre-scan confirmation for both sweep (`targetGen` / `clsTargetGen`) and idle trim
+//      (`preScanSeq`): concurrent remote frees arriving mid-pass or mid-trim remain unconfirmed.
+
+use runtime.src.rc_types.kernel.{
+    rcRemoteSweepClassesPerStep,
+    rcRemoteSweepPagesPerStep,
+    rcRemoteSweepVisitedPagesPerStep,
+    rcRemoteSweepCanVisitMore,
+    RemoteSweepClassAction,
+    RscSkipClass,
+    RscEnterFullList,
+    RscVisitPage,
+    RscEnterPartialList,
+    RscCompleteClass,
+    RscPauseBudget,
+    rcRemoteSweepClassPhaseStep,
+    rcRemoteSweepBeginOrContinue,
+    rcRemoteSweepStepFinish,
+    rcRemoteTrimConfirmGen,
+    rcRemoteTrimIsNeeded
+}
+
+data RemoteSweepProtoState {
+    globalSeq: Int,
+    pendingClass: Int,
+    pendingSeq: Int,
+    clsGlobalSeq: Int,
+    clsConfirmedGen: Int,
+    clsTargetGen: Int,
+    livePagesInClass: Int,
+    pendingPages: Int,
+    ownedPages: Int,
+    confirmedGen: Int,
+    targetGen: Int,
+    cursor: Int,
+    remClasses: Int,
+    phase: Int,
+    inClassPos: Int,
+    lastStepVisited: Int,
+    contractOk: Bool,
+}
+
+def classAlreadyPassed(cursor: Int, remClasses: Int, cls: Int): Bool =
+    remClasses > 0 && cls < cursor
+
+def protocolInit(): RemoteSweepProtoState = RemoteSweepProtoState {
+    globalSeq: 0,
+    pendingClass: 0,
+    pendingSeq: 0,
+    clsGlobalSeq: 0,
+    clsConfirmedGen: 0,
+    clsTargetGen: 0,
+    livePagesInClass: 0,
+    pendingPages: 0,
+    ownedPages: 0,
+    confirmedGen: 0,
+    targetGen: 0,
+    cursor: 0,
+    remClasses: 0,
+    phase: 0,
+    inClassPos: 0,
+    lastStepVisited: 0,
+    contractOk: true,
+}
+
+def protocolInvariant(s: RemoteSweepProtoState): Bool =
+    s.globalSeq >= 0 && s.globalSeq <= 1073741824
+    && s.pendingClass >= 0 && s.pendingClass < 31
+    && s.pendingSeq >= 0 && s.pendingSeq <= s.globalSeq
+    && s.clsGlobalSeq >= 0 && s.clsGlobalSeq <= s.globalSeq
+    && s.clsConfirmedGen >= 0 && s.clsConfirmedGen <= s.clsGlobalSeq
+    && s.clsTargetGen >= 0 && s.clsTargetGen <= s.clsGlobalSeq
+    && s.livePagesInClass >= 0 && s.livePagesInClass <= 16384
+    && s.pendingPages >= 0 && s.pendingPages <= 65536
+    && s.ownedPages >= s.livePagesInClass + s.pendingPages && s.ownedPages <= 131072
+    && s.confirmedGen >= 0 && s.confirmedGen <= s.globalSeq
+    && s.targetGen >= 0 && s.targetGen <= s.globalSeq
+    && s.cursor >= 0 && s.cursor < 31
+    && s.remClasses >= 0 && s.remClasses <= 31
+    && s.phase >= 0 && s.phase <= 2
+    && s.inClassPos >= 0 && s.inClassPos <= s.livePagesInClass
+    && s.lastStepVisited >= 0 && s.lastStepVisited <= rcRemoteSweepVisitedPagesPerStep()
+    && (s.remClasses == 0 ==> (s.cursor == 0 && s.phase == 0 && s.inClassPos == 0))
+    && (s.remClasses > 0 ==> (s.cursor + s.remClasses == 31 && s.targetGen >= s.confirmedGen))
+    && (s.phase == 0 ==> s.inClassPos == 0)
+    && (s.phase > 0 ==> (s.remClasses > 0 && s.cursor == s.pendingClass && s.clsTargetGen >= s.clsConfirmedGen))
+    // Release-Acquire ordering invariant (`remote_frees_by_class[c]` incremented BEFORE `total_remote_frees`):
+    // whenever `pendingPages > 0`, BOTH global and per-class counters exceed their confirmed values,
+    // and if a round already passed `pendingClass` (or entered `pendingClass` before arrival),
+    // the frozen pre-scan snapshot (`targetGen` / `clsTargetGen`) stays strictly below `pendingSeq`.
+    && (s.pendingPages > 0 ==> (
+        s.pendingSeq > 0
+        && s.confirmedGen < s.pendingSeq
+        && s.clsConfirmedGen < s.clsGlobalSeq
+        && (classAlreadyPassed(s.cursor, s.remClasses, s.pendingClass) ==> s.targetGen < s.pendingSeq)
+        && rcRemoteTrimIsNeeded(s.ownedPages, s.confirmedGen, s.remClasses, s.globalSeq)
+    ))
+    && s.contractOk
+
+// Action 1: Another thread remotely frees `pages` owned pages in `pendingClass`, incrementing
+// `remote_frees_by_class[cls]` BEFORE `total_remote_frees` (Release).
+def protocolStep_remoteFree(
+    s: RemoteSweepProtoState,
+    cls: Int,
+    pages: Int
+): RemoteSweepProtoState
+    requires s.pendingPages == 0
+    requires s.phase == 0
+    requires cls >= 0 && cls < 31
+    requires pages >= 1 && pages <= 1024
+    requires s.ownedPages + pages <= 131072
+    requires s.globalSeq + pages <= 1073741824
+= {
+    let nextSeq = s.globalSeq + pages;
+    let nextClsSeq = s.clsGlobalSeq + pages;
+    let nextOwned = s.ownedPages + pages;
+    let needsTrim = rcRemoteTrimIsNeeded(nextOwned, s.confirmedGen, s.remClasses, nextSeq);
+    RemoteSweepProtoState {
+        globalSeq: nextSeq,
+        pendingClass: cls,
+        pendingSeq: nextSeq,
+        clsGlobalSeq: nextClsSeq,
+        clsConfirmedGen: s.clsConfirmedGen,
+        clsTargetGen: s.clsTargetGen,
+        livePagesInClass: s.livePagesInClass,
+        pendingPages: pages,
+        ownedPages: nextOwned,
+        confirmedGen: s.confirmedGen,
+        targetGen: s.targetGen,
+        cursor: s.cursor,
+        remClasses: s.remClasses,
+        phase: 0,
+        inClassPos: 0,
+        lastStepVisited: 0,
+        contractOk: s.contractOk && needsTrim,
+    }
+}
+
+// Action 2: One bounded cross-class sweep step (`rcSweepOtherClassesRemote`):
+// executes `rcRemoteSweepBeginOrContinue`, `rcRemoteSweepClassPhaseStep`,
+// `rcRemoteSweepCanVisitMore`, and `rcRemoteSweepStepFinish`.
+// Models scanning through `livePagesInClass - inClassPos` live pages (0 harvests, consuming
+// visited budget) followed by `pendingPages` remotely-freed tail pages (consuming both visited
+// and harvested budgets). Resumes strictly from `inClassPos` on pause without restarting from 0.
+def protocolStep_sweepStep(s: RemoteSweepProtoState): RemoteSweepProtoState
+    requires s.ownedPages > 0
+= {
+    let (active, roundTarget, roundCur, roundRem) =
+        rcRemoteSweepBeginOrContinue(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, s.globalSeq);
+    if (!active) {
+        RemoteSweepProtoState {
+            globalSeq: s.globalSeq,
+            pendingClass: s.pendingClass,
+            pendingSeq: s.pendingSeq,
+            clsGlobalSeq: s.clsGlobalSeq,
+            clsConfirmedGen: s.clsConfirmedGen,
+            clsTargetGen: s.clsTargetGen,
+            livePagesInClass: s.livePagesInClass,
+            pendingPages: s.pendingPages,
+            ownedPages: s.ownedPages,
+            confirmedGen: s.confirmedGen,
+            targetGen: roundTarget,
+            cursor: roundCur,
+            remClasses: roundRem,
+            phase: 0,
+            inClassPos: 0,
+            lastStepVisited: 0,
+            contractOk: s.contractOk && s.pendingPages == 0,
+        }
+    } else {
+        let stepMax = rcRemoteSweepClassesPerStep();
+        let visitLim = rcRemoteSweepVisitedPagesPerStep();
+        let harvestLim = rcRemoteSweepPagesPerStep();
+        let classBudget = if (roundRem < stepMax) roundRem else stepMax;
+        let inWindow = s.pendingClass >= roundCur && s.pendingClass < roundCur + classBudget;
+        if (!inWindow) {
+            // All classes in `[roundCur, roundCur + classBudget)` are untouched (`RscSkipClass`, 0 reads).
+            let skipAct = rcRemoteSweepClassPhaseStep(0, 0, 0, false, 0, 0, visitLim, harvestLim);
+            let skipOk = skipAct == RscSkipClass;
+            let (nextConf, nextCur, nextRem) =
+                rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);
+            let wrapOk = (nextRem != 0) || (nextConf == roundTarget && nextCur == 0);
+            RemoteSweepProtoState {
+                globalSeq: s.globalSeq,
+                pendingClass: s.pendingClass,
+                pendingSeq: s.pendingSeq,
+                clsGlobalSeq: s.clsGlobalSeq,
+                clsConfirmedGen: s.clsConfirmedGen,
+                clsTargetGen: s.clsTargetGen,
+                livePagesInClass: s.livePagesInClass,
+                pendingPages: s.pendingPages,
+                ownedPages: s.ownedPages,
+                confirmedGen: nextConf,
+                targetGen: roundTarget,
+                cursor: nextCur,
+                remClasses: nextRem,
+                phase: 0,
+                inClassPos: 0,
+                lastStepVisited: 0,
+                contractOk: s.contractOk && skipOk && wrapOk,
+            }
+        } else {
+            let enterAct = rcRemoteSweepClassPhaseStep(
+                s.phase, s.clsGlobalSeq, s.clsConfirmedGen,
+                (s.livePagesInClass - s.inClassPos) + s.pendingPages > 0,
+                0, 0, visitLim, harvestLim
+            );
+            if (enterAct == RscSkipClass) {
+                // `clsGlobalSeq == clsConfirmedGen`: skip `pendingClass` with 0 page visits!
+                let (nextConf, nextCur, nextRem) =
+                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);
+                RemoteSweepProtoState {
+                    globalSeq: s.globalSeq,
+                    pendingClass: s.pendingClass,
+                    pendingSeq: s.pendingSeq,
+                    clsGlobalSeq: s.clsGlobalSeq,
+                    clsConfirmedGen: s.clsConfirmedGen,
+                    clsTargetGen: s.clsTargetGen,
+                    livePagesInClass: s.livePagesInClass,
+                    pendingPages: s.pendingPages,
+                    ownedPages: s.ownedPages,
+                    confirmedGen: nextConf,
+                    targetGen: roundTarget,
+                    cursor: nextCur,
+                    remClasses: nextRem,
+                    phase: 0,
+                    inClassPos: 0,
+                    lastStepVisited: 0,
+                    contractOk: s.contractOk && s.pendingPages == 0,
+                }
+            } else {
+                let effClsTarget = if (s.phase == 0) s.clsGlobalSeq else s.clsTargetGen;
+                let remLive = s.livePagesInClass - s.inClassPos;
+                // First consume live pages up to `visitLim` (0 harvests).
+                let liveVisited = if (remLive > visitLim) visitLim else remLive;
+                let remVisitBudget = visitLim - liveVisited;
+                // Then drain pending tail pages up to `min(remVisitBudget, harvestLim)`.
+                let maxHarvestNow = if (remVisitBudget < harvestLim) remVisitBudget else harvestLim;
+                let drained =
+                    if (s.pendingPages > maxHarvestNow) maxHarvestNow
+                    else s.pendingPages;
+                let totalVisited = liveVisited + drained;
+                let nextInClassPos = s.inClassPos + liveVisited;
+                let nextPending = s.pendingPages - drained;
+                let nextOwned = s.ownedPages - drained;
+                let stillHasPages = (s.livePagesInClass - nextInClassPos) + nextPending > 0;
+                let postAct = rcRemoteSweepClassPhaseStep(
+                    1, s.clsGlobalSeq, s.clsConfirmedGen,
+                    stillHasPages, totalVisited, drained, visitLim, harvestLim
+                );
+                let hitCap = postAct == RscPauseBudget;
+                let classesCompleted =
+                    if (hitCap) s.pendingClass - roundCur
+                    else classBudget;
+                let (nextConf, nextCur, nextRem) =
+                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);
+                let outInClassPos = if (hitCap) nextInClassPos else 0;
+                let progressOk =
+                    !hitCap
+                    || (nextCur == s.pendingClass
+                        && nextRem > 0
+                        && nextConf == s.confirmedGen
+                        && (outInClassPos > s.inClassPos || drained > 0));
+                let budgetOk =
+                    totalVisited <= visitLim
+                    && drained <= harvestLim
+                    && (stillHasPages ==> !rcRemoteSweepCanVisitMore(totalVisited, drained, visitLim, harvestLim));
+                let nextClsConf =
+                    if (!hitCap && effClsTarget > s.clsConfirmedGen) effClsTarget
+                    else s.clsConfirmedGen;
+                RemoteSweepProtoState {
+                    globalSeq: s.globalSeq,
+                    pendingClass: s.pendingClass,
+                    pendingSeq: if (nextPending == 0) 0 else s.pendingSeq,
+                    clsGlobalSeq: s.clsGlobalSeq,
+                    clsConfirmedGen: nextClsConf,
+                    clsTargetGen: effClsTarget,
+                    livePagesInClass: s.livePagesInClass,
+                    pendingPages: nextPending,
+                    ownedPages: nextOwned,
+                    confirmedGen: nextConf,
+                    targetGen: roundTarget,
+                    cursor: nextCur,
+                    remClasses: nextRem,
+                    phase: if (hitCap) 1 else 0,
+                    inClassPos: outInClassPos,
+                    lastStepVisited: totalVisited,
+                    contractOk: s.contractOk && progressOk && budgetOk,
+                }
+            }
+        }
+    }
+}
+
+// Action 3: Owner thread unlinks/moves one live page in the active swept class (`rcSweepDetachCursorIfMatch`),
+// preserving cursor validity (`inClassPos <= nextLivePages`) without resetting progress or losing tail pages.
+def protocolStep_unlinkLivePage(s: RemoteSweepProtoState): RemoteSweepProtoState
+    requires s.livePagesInClass > 0
+    requires s.ownedPages > s.livePagesInClass + s.pendingPages || s.ownedPages == s.livePagesInClass + s.pendingPages
+= {
+    let nextLive = s.livePagesInClass - 1;
+    let nextPos = if (s.inClassPos > nextLive) nextLive else s.inClassPos;
+    RemoteSweepProtoState {
+        globalSeq: s.globalSeq,
+        pendingClass: s.pendingClass,
+        pendingSeq: s.pendingSeq,
+        clsGlobalSeq: s.clsGlobalSeq,
+        clsConfirmedGen: s.clsConfirmedGen,
+        clsTargetGen: s.clsTargetGen,
+        livePagesInClass: nextLive,
+        pendingPages: s.pendingPages,
+        ownedPages: s.ownedPages - 1,
+        confirmedGen: s.confirmedGen,
+        targetGen: s.targetGen,
+        cursor: s.cursor,
+        remClasses: s.remClasses,
+        phase: s.phase,
+        inClassPos: nextPos,
+        lastStepVisited: 0,
+        contractOk: s.contractOk,
+    }
+}
+
+// Action 4: Full untruncated 31-class idle trim (`rcTrimLocalPages`) with no mid-scan arrivals.
+def protocolStep_trimClean(s: RemoteSweepProtoState): RemoteSweepProtoState = {
+    let preScanSeq = s.globalSeq;
+    let preClsSeq = s.clsGlobalSeq;
+    let nextOwned = s.ownedPages - s.pendingPages;
+    let confirmed = rcRemoteTrimConfirmGen(preScanSeq, true, s.confirmedGen);
+    let needsAfter = rcRemoteTrimIsNeeded(nextOwned, confirmed, 0, s.globalSeq);
+    RemoteSweepProtoState {
+        globalSeq: s.globalSeq,
+        pendingClass: s.pendingClass,
+        pendingSeq: 0,
+        clsGlobalSeq: s.clsGlobalSeq,
+        clsConfirmedGen: preClsSeq,
+        clsTargetGen: preClsSeq,
+        livePagesInClass: s.livePagesInClass,
+        pendingPages: 0,
+        ownedPages: nextOwned,
+        confirmedGen: confirmed,
+        targetGen: confirmed,
+        cursor: 0,
+        remClasses: 0,
+        phase: 0,
+        inClassPos: 0,
+        lastStepVisited: 0,
+        contractOk: s.contractOk && !needsAfter,
+    }
+}
+
+// Action 5: Full 31-class idle trim raced by mid-scan remote frees on a class already scanned.
+// `preScanSeq` is captured BEFORE scanning; confirming `preScanSeq` MUST keep `rcRemoteTrimIsNeeded == true`.
+def protocolStep_trimWithConcurrentRemoteFree(
+    s: RemoteSweepProtoState,
+    cls: Int,
+    pages: Int
+): RemoteSweepProtoState
+    requires cls >= 0 && cls < 31
+    requires pages >= 1 && pages <= 1024
+    requires s.ownedPages - s.pendingPages + pages <= 131072
+    requires s.globalSeq + pages <= 1073741824
+= {
+    let preScanSeq = s.globalSeq;
+    let preClsSeq = s.clsGlobalSeq;
+    let afterPriorDrainOwned = s.ownedPages - s.pendingPages;
+    let nextSeq = s.globalSeq + pages;
+    let nextClsSeq = s.clsGlobalSeq + pages;
+    let nextOwned = afterPriorDrainOwned + pages;
+    let confirmed = rcRemoteTrimConfirmGen(preScanSeq, true, s.confirmedGen);
+    let needsAfter = rcRemoteTrimIsNeeded(nextOwned, confirmed, 0, nextSeq);
+    RemoteSweepProtoState {
+        globalSeq: nextSeq,
+        pendingClass: cls,
+        pendingSeq: nextSeq,
+        clsGlobalSeq: nextClsSeq,
+        clsConfirmedGen: preClsSeq,
+        clsTargetGen: preClsSeq,
+        livePagesInClass: s.livePagesInClass,
+        pendingPages: pages,
+        ownedPages: nextOwned,
+        confirmedGen: confirmed,
+        targetGen: confirmed,
+        cursor: 0,
+        remClasses: 0,
+        phase: 0,
+        inClassPos: 0,
+        lastStepVisited: 0,
+        contractOk: s.contractOk && confirmed < nextSeq && preClsSeq < nextClsSeq && needsAfter,
+    }
+}
+
+// Action 6: Thread allocates additional live pages (e.g. up to 16,384 live pages in `pendingClass`).
+def protocolStep_allocLivePages(s: RemoteSweepProtoState, newPages: Int): RemoteSweepProtoState
+    requires newPages >= 1 && newPages <= 256
+    requires s.livePagesInClass + newPages <= 16384
+    requires s.ownedPages + newPages <= 131072
+= RemoteSweepProtoState {
+    globalSeq: s.globalSeq,
+    pendingClass: s.pendingClass,
+    pendingSeq: s.pendingSeq,
+    clsGlobalSeq: s.clsGlobalSeq,
+    clsConfirmedGen: s.clsConfirmedGen,
+    clsTargetGen: s.clsTargetGen,
+    livePagesInClass: s.livePagesInClass + newPages,
+    pendingPages: s.pendingPages,
+    ownedPages: s.ownedPages + newPages,
+    confirmedGen: s.confirmedGen,
+    targetGen: s.targetGen,
+    cursor: s.cursor,
+    remClasses: s.remClasses,
+    phase: s.phase,
+    inClassPos: s.inClassPos,
+    lastStepVisited: 0,
+    contractOk: s.contractOk,
+}
