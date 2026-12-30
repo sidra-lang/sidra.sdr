@@ -64,7 +64,7 @@ use std.bytes.{
     immBytesLen, immBytesSlice, immBytesSliceToBytes, immBytesToString
 }
 use std.simd.{
-    U8x16, u8x16FromBytes,
+    U8x16, u8x16FromBytes, byteSetFromStr, simdLoadBytes4x16, simdByteSetMask64,
     bytesEqMask64, immBytesEqMask64, strEqMask64,
     bytesLut16Classify64, immBytesLut16Classify64, strLut16Classify64,
     bytesCountByte, bytesCountByteRange, immBytesCountByteRange, strCountByte, strCountByteRange,
@@ -335,6 +335,32 @@ def testSimdEquivalence(tmpDir: String): Bool = {
             } else ()
         }
     };
+    // 5. Explicit 64-byte segment-isolation check (segments 0..3, bit 63, classMask 0x80, simdByteSetMask64)
+    let segBuf = bytesZeroed(64);
+    bytesSet(segBuf, 0, 88);   // seg 0 bit 0
+    bytesSet(segBuf, 15, 88);  // seg 0 bit 15
+    bytesSet(segBuf, 16, 88);  // seg 1 bit 16
+    bytesSet(segBuf, 32, 88);  // seg 2 bit 32
+    bytesSet(segBuf, 48, 88);  // seg 3 bit 48
+    bytesSet(segBuf, 63, 88);  // seg 3 bit 63 (sign bit)
+    let segExp = 1 | (1 << 15) | (1 << 16) | (1 << 32) | (1 << 48) | (1 << 63);
+    let segEq = bytesEqMask64(segBuf, 0, 88);
+    let (sv0, sv1, sv2, sv3) = simdLoadBytes4x16(segBuf, 0);
+    let segBs = simdByteSetMask64(byteSetFromStr("X"), sv0, sv1, sv2, sv3);
+    let hiBitLo = u8x16FromBytes(0,0,0,0,0,0,0,0,0x80,0,0,0,0,0,0,0); // lo nibble 8 ('X'=0x58)
+    let hiBitHi = u8x16FromBytes(0,0,0,0,0,0x80,0,0,0,0,0,0,0,0,0,0); // hi nibble 5 ('X'=0x58)
+    let segHiCls = bytesLut16Classify64(segBuf, 0, hiBitLo, hiBitHi, 0x80);
+    let segNth0 = bytesFindNthByte(segBuf, 88, 0);
+    let segNth2 = bytesFindNthByte(segBuf, 88, 2);
+    let segNth3 = bytesFindNthByte(segBuf, 88, 3);
+    let segNth4 = bytesFindNthByte(segBuf, 88, 4);
+    let segNth5 = bytesFindNthByte(segBuf, 88, 5);
+    let segNth6 = bytesFindNthByte(segBuf, 88, 6);
+    if (segEq != segExp || segBs != segExp || segHiCls != segExp
+        || segNth0 != 0 || segNth2 != 16 || segNth3 != 32 || segNth4 != 48 || segNth5 != 63 || segNth6 != -1) {
+        ok <- false
+    } else ();
+
     let _ = removeFile(mmPath);
     @ok
 }
@@ -490,13 +516,97 @@ def testFileWriter(tmpDir: String): Bool = {
         },
     };
 
+    // 4b. Two consecutive small writes filling exact 64 KiB (65535 + 1), crossing by 1 byte (65535 + 2),
+    //     and mid-buffer crossing (40000 + 30000 == 70000) with exact buffered counts & SHA-256 verification.
+    let pCross1 = tmpDir + "/fw_cross_exact.bin";
+    let pCross2 = tmpDir + "/fw_cross_plus1.bin";
+    let pCross3 = tmpDir + "/fw_cross_mid.bin";
+    let buf65535 = makePatternBytes(65535, false);
+    let okCrossExact = match fileWriterOpen(pCross1) {
+        Err(_) -> false,
+        Ok(w) -> {
+            let r1 = fileWriterWriteBytes(w, buf65535);
+            let b1 = fileWriterBuffered(w);
+            let r2 = fileWriterWriteStr(w, "Z");
+            let b2 = fileWriterBuffered(w);
+            let rc = fileWriterClose(w);
+            match (r1, r2, rc) {
+                (Ok(()), Ok(()), Ok(())) -> b1 == 65535 && b2 == 0,
+                _ -> false,
+            }
+        },
+    };
+    let okCrossExactContent = match readFileBytes(pCross1) {
+        Err(_) -> false,
+        Ok(got) -> {
+            let exp = bytesNew();
+            std.bytes.bytesPushBytes(exp, buf65535);
+            bytesPushStr(exp, "Z");
+            bytesLen(got) == 65536 && sha256HexBytes(got) == sha256HexBytes(exp)
+        },
+    };
+    let okCrossPlus1 = match fileWriterOpen(pCross2) {
+        Err(_) -> false,
+        Ok(w) -> {
+            let r1 = fileWriterWriteBytes(w, buf65535);
+            let b1 = fileWriterBuffered(w);
+            let r2 = fileWriterWriteStr(w, "ab");
+            let b2 = fileWriterBuffered(w);
+            let rc = fileWriterClose(w);
+            match (r1, r2, rc) {
+                (Ok(()), Ok(()), Ok(())) -> b1 == 65535 && b2 == 1,
+                _ -> false,
+            }
+        },
+    };
+    let okCrossPlus1Content = match readFileBytes(pCross2) {
+        Err(_) -> false,
+        Ok(got) -> {
+            let exp = bytesNew();
+            std.bytes.bytesPushBytes(exp, buf65535);
+            bytesPushStr(exp, "ab");
+            bytesLen(got) == 65537 && bytesGet(got, 65535) == 97 && bytesGet(got, 65536) == 98
+                && sha256HexBytes(got) == sha256HexBytes(exp)
+        },
+    };
+    let buf40k = makePatternBytes(40000, false);
+    let buf30k = makePatternBytes(30000, true);
+    let okCrossMid = match fileWriterOpen(pCross3) {
+        Err(_) -> false,
+        Ok(w) -> {
+            let r1 = fileWriterWriteBytes(w, buf40k);
+            let b1 = fileWriterBuffered(w);
+            let r2 = fileWriterWriteBytes(w, buf30k);
+            let b2 = fileWriterBuffered(w);
+            let rc = fileWriterClose(w);
+            match (r1, r2, rc) {
+                (Ok(()), Ok(()), Ok(())) -> b1 == 40000 && b2 == 4464,
+                _ -> false,
+            }
+        },
+    };
+    let okCrossMidContent = match readFileBytes(pCross3) {
+        Err(_) -> false,
+        Ok(got) -> {
+            let exp = bytesNew();
+            std.bytes.bytesPushBytes(exp, buf40k);
+            std.bytes.bytesPushBytes(exp, buf30k);
+            bytesLen(got) == 70000 && sha256HexBytes(got) == sha256HexBytes(exp)
+        },
+    };
+
     trim();
     let _ = removeFile(p1);
     let _ = removeFile(p3);
     let _ = removeFile(pSrc);
     let _ = removeFile(pTmp);
     let _ = removeFile(pDst);
+    let _ = removeFile(pCross1);
+    let _ = removeFile(pCross2);
+    let _ = removeFile(pCross3);
     okDropZeroLeak && ok1 && ok1Content && okExcl && okWriteSrc && okAtomic
+        && okCrossExact && okCrossExactContent && okCrossPlus1 && okCrossPlus1Content
+        && okCrossMid && okCrossMidContent
 }
 
 def testSysMem(): Bool = {
@@ -567,6 +677,111 @@ EOF
 if "$TMP_DIR/oob_imm_slice$EXE_EXT" >/dev/null 2>&1; then
     echo "FAIL [oob_imm_slice]: expected non-zero trap on OOB ImmBytes slice" >&2
     exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. POSIX short-write failure + suffix retention + retry end-to-end test
+#     Uses RLIMIT_FSIZE=3 (with SIGXFSZ ignored) to force a real 3-byte short
+#     write + EFBIG inside `sys.fs.fileWriterFlush`, verifies exact 65533-byte
+#     buffered suffix retention, lifts limit, retries flush+sync+close, and
+#     verifies exact 65536-byte SHA-256 parity.
+# ---------------------------------------------------------------------------
+if [ "$IS_WIN" != "1" ]; then
+    SW_PROJ="$TMP_DIR/fw_short_write_proj"
+    mkdir -p "$SW_PROJ/src"
+    cat > "$SW_PROJ/sidra.toml" << 'EOF'
+name = "fw_short_write_proj"
+version = "0.1.0"
+
+[target.native]
+c_sources = ["rlimit_helper.c"]
+EOF
+    cat > "$SW_PROJ/rlimit_helper.c" << 'EOF'
+#include <signal.h>
+#include <stdint.h>
+#include <sys/resource.h>
+
+static struct rlimit g_saved_fsize;
+static int g_has_saved = 0;
+
+int32_t test_set_fsize_limit(int64_t bytes) {
+    signal(SIGXFSZ, SIG_IGN);
+    struct rlimit cur;
+    if (getrlimit(RLIMIT_FSIZE, &cur) != 0) return -1;
+    if (!g_has_saved) {
+        g_saved_fsize = cur;
+        g_has_saved = 1;
+    }
+    struct rlimit next = cur;
+    next.rlim_cur = (bytes < 0) ? g_saved_fsize.rlim_cur : (rlim_t)bytes;
+    return setrlimit(RLIMIT_FSIZE, &next) == 0 ? 0 : -1;
+}
+EOF
+    cat > "$SW_PROJ/src/main.sdr" << 'EOF'
+use sys.env.getEnv
+use sys.fs.{
+    fileWriterOpen, fileWriterWriteBytes, fileWriterWriteStr, fileWriterFlush,
+    fileWriterSync, fileWriterClose, fileWriterBuffered, readFileBytes, removeFile
+}
+use std.bytes.{bytesZeroed, bytesSet, bytesLen}
+use std.sha256.sha256HexBytes
+
+extern "test_set_fsize_limit" def c_set_fsize_limit(limit: Int): Int32
+
+def main(): Void = {
+    let p = match getEnv("SIDRA_SW_FILE") {
+        Some(v) -> v,
+        None -> "/tmp/sidra_sw_test.bin",
+    };
+    let payload = bytesZeroed(65535);
+    for (i = 0) {
+        if (i < 65535) {
+            bytesSet(payload, i, (i * 31 + 7) & 255);
+            continue(i + 1)
+        }
+    };
+    let fullExp = bytesZeroed(65536);
+    for (j = 0) {
+        if (j < 65535) {
+            bytesSet(fullExp, j, (j * 31 + 7) & 255);
+            continue(j + 1)
+        }
+    };
+    bytesSet(fullExp, 65535, 81); // 'Q'
+
+    let ok = match fileWriterOpen(p) {
+        Err(_) -> false,
+        Ok(w) -> {
+            let r1 = fileWriterWriteBytes(w, payload);
+            let b1 = fileWriterBuffered(w);
+            let limOk = c_set_fsize_limit(3) == 0i32;
+            // Crossing to exact 65536 triggers flush under RLIMIT_FSIZE=3: writes 3 bytes, fails EFBIG, retains 65533 bytes!
+            let r2Err = match fileWriterWriteStr(w, "Q") { Err(_) -> true, Ok(()) -> false };
+            let bAfterShort = fileWriterBuffered(w);
+            let unlimOk = c_set_fsize_limit(-1) == 0i32;
+            // Retry flush + sync + close must persist the exact remaining 65533 bytes without duplication or loss
+            let rf = fileWriterFlush(w);
+            let bAfterRetry = fileWriterBuffered(w);
+            let rs = fileWriterSync(w);
+            let rc = fileWriterClose(w);
+            match (r1, rf, rs, rc) {
+                (Ok(()), Ok(()), Ok(()), Ok(())) ->
+                    b1 == 65535 && limOk && r2Err && bAfterShort == 65533 && unlimOk && bAfterRetry == 0,
+                _ -> false,
+            }
+        },
+    };
+    let okContent = match readFileBytes(p) {
+        Err(_) -> false,
+        Ok(got) -> bytesLen(got) == 65536 && sha256HexBytes(got) == sha256HexBytes(fullExp),
+    };
+    let _ = removeFile(p);
+    if (ok && okContent) printLn("SHORT_WRITE_RETRY_OK")
+    else printLn(f"SHORT_WRITE_RETRY_FAIL ok={ok} content={okContent}")
+}
+EOF
+    (cd "$SW_PROJ" && "$ABS_SIDRA" build --contracts=check --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/fw_short_write$EXE_EXT")
+    assert_eq "fw_short_write_retry" "SHORT_WRITE_RETRY_OK" "$(SIDRA_SW_FILE="$TMP_DIR/sw_target.bin" "$TMP_DIR/fw_short_write$EXE_EXT")"
 fi
 
 # ---------------------------------------------------------------------------
@@ -651,6 +866,7 @@ if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
     "$ABS_SIDRA" verify --no-cache --timeout 15000 --json std.simd >/dev/null
     "$ABS_SIDRA" verify --no-cache --timeout 15000 --json sys.fs >/dev/null
     "$ABS_SIDRA" verify --no-cache --timeout 15000 --json sys.mem >/dev/null
+    "$ABS_SIDRA" verify --no-cache --protocol --induction --timeout 15000 --json verify/file_writer_protocol.sdr >/dev/null
 
     "$PYTHON" - "$ABS_SIDRA" "$TMP_DIR" "$ROOT_DIR" << 'PY'
 import json, pathlib, subprocess, sys
@@ -683,32 +899,40 @@ def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefi
     return src.strip() + "\n"
 
 mutants = [
-    ("simdPack4U16ToI64", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
-    ("simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1")),
-    ("simdScanBatchEnd63", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
-    ("simdUtf8ToUtf16Units", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
-    ("simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "off <= len", "off < len")),
-    ("simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
-    ("fileWriterModeValid", make_mutant(fs_src, "fileWriterModeValid", "mode <= 4095", "mode <= 4096")),
-    ("fileWriterExplicitModeValid", make_mutant(fs_src, "fileWriterExplicitModeValid", "mode >= 0", "mode >= -1")),
-    ("fileWriterSliceValid", make_mutant(fs_src, "fileWriterSliceValid", "= bytesRangeValid(totalLen, off, count)", "= off >= 0 && count >= 0 && off <= totalLen", "use std.bytes.bytesRangeValid")),
-    ("memProbeOption", make_mutant(mem_src, "memProbeOption", "if (raw < 0) None else Some(raw)", "if (raw <= 0) None else Some(raw)", "use std.option.{Option, Some, None}")),
-    ("memNormalizePageSize", make_mutant(mem_src, "memNormalizePageSize", "if (raw < 4096) 4096 else raw", "if (raw <= 0) 4096 else raw")),
+    ("mut_pack4u16", "simdPack4U16ToI64", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
+    ("mut_tailmask64", "simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1")),
+    ("mut_batch63", "simdScanBatchEnd63", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
+    ("mut_utf8u16", "simdUtf8ToUtf16Units", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
+    ("mut_blkoff", "simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "off <= len", "off < len")),
+    ("mut_clear_mask", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
+    ("mut_clear_bit1_order", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "= mask16 & (mask16 - 1)", "= if ((mask16 & 2) != 0) mask16 ^ 2 else mask16 & (mask16 - 1)")),
+    ("mut_select4x16_off", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
+    ("mut_select4x16_rank", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
+    ("mut_fw_plan_drop_tail", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "(4, fill, 0, writeLen - fill)", "(4, fill, 0, writeLen - fill - 1)")),
+    ("mut_fw_plan_closed_ok", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "if (closed) (0, 0, 0, 0)", "if (closed) (1, 0, 0, 0)")),
+    ("mut_fw_flush_shift0", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "else (written, rem)", "else (0, rem)")),
+    ("mut_fw_flush_drop1", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "let rem = bufUsed - written;", "let rem = if (bufUsed > written) bufUsed - written - 1 else 0;")),
+    ("mut_fw_close_used1", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "= (true, 0)", "= (true, 1)", "use sys.fs.fileWriterWritePlan")),
+    ("mut_fw_mode", "fileWriterModeValid", make_mutant(fs_src, "fileWriterModeValid", "mode <= 4095", "mode <= 4096")),
+    ("mut_fw_expmode", "fileWriterExplicitModeValid", make_mutant(fs_src, "fileWriterExplicitModeValid", "mode >= 0", "mode >= -1")),
+    ("mut_fw_slice", "fileWriterSliceValid", make_mutant(fs_src, "fileWriterSliceValid", "= bytesRangeValid(totalLen, off, count)", "= off >= 0 && count >= 0 && off <= totalLen", "use std.bytes.bytesRangeValid")),
+    ("mut_mem_probe", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (raw < 0) None else Some(raw)", "if (raw <= 0) None else Some(raw)", "use std.option.{Option, Some, None}")),
+    ("mut_mem_ps", "memNormalizePageSize", make_mutant(mem_src, "memNormalizePageSize", "if (raw < 4096) 4096 else raw", "if (raw <= 0) 4096 else raw")),
 ]
 
-for fn_name, src in mutants:
-    p = tmp_dir / f"mut_{fn_name}.sdr"
+for mname, fn_name, src in mutants:
+    p = tmp_dir / f"{mname}.sdr"
     p.write_text(src, encoding="utf-8")
     res = subprocess.run([sidra_bin, "verify", "--no-project", "--no-cache", "--json", str(p)], capture_output=True, text=True)
     if res.returncode == 0:
-        raise SystemExit(f"FAIL [mutant:{fn_name}]: unexpectedly verified:\n{res.stdout}")
+        raise SystemExit(f"FAIL [mutant:{mname}]: unexpectedly verified:\n{res.stdout}")
     data = json.loads(res.stdout)
     refuted = [
         o for o in data.get("obligations", [])
         if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
     ]
     if not refuted or data.get("unknown", 0) != 0:
-        raise SystemExit(f"FAIL [mutant:{fn_name}]: expected ensures/refuted with 0 unknown, got:\n{res.stdout}")
+        raise SystemExit(f"FAIL [mutant:{mname}]: expected ensures/refuted with 0 unknown, got:\n{res.stdout}")
 
 print(f"PASS [verify_mutants]: {len(mutants)} negative mutants refuted by Z3")
 PY

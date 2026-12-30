@@ -39930,10 +39930,6 @@ fi
 echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
 
-# 186b. FileWriter + fsync, 64B SIMD/Mmap equivalence, sys.mem, owns_main sdr_set_args, and verified kernels
-CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/mmap_fs_simd_mem_args.sh
-PASS=$((PASS + 1))
-
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
     CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
@@ -39969,6 +39965,10 @@ if [ "$_CT_SUBSET" = "platform" ]; then
 else
     echo "INFO [compiletest_platform_covered_by_187]: platform cases executed under #187"
 fi
+
+# 189. sys.fs FileWriter + fsync, 64B SIMD/mmap equivalence, sys.mem, and owns_main sdr_set_args
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/mmap_fs_simd_mem_args.sh
+PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 

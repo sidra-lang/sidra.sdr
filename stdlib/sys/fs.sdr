@@ -33,11 +33,14 @@ extern "sdr_sys_rfd_open" def c_rfd_open(path: String, outSize: local Ptr): Opti
 extern "sdr_sys_rfd_read_at" def c_rfd_read_at(rfd: local Ptr, off: Int, dst: local Ptr, count: Int): Int
 extern "sdr_sys_rfd_close_fn" def c_rfd_close_fn(): Ptr
 extern "sdr_sys_fw_open" def c_fw_open(path: String, mode: Int32, excl: Int32): Option Ptr
-extern "sdr_sys_fw_write_at" def c_fw_write_ptr_at(fw: local Ptr, buf: local Ptr, off: Int, len: Int): Int32
-extern "sdr_sys_fw_write_at" def c_fw_write_str_at(fw: local Ptr, buf: String, off: Int, len: Int): Int32
-extern "sdr_sys_fw_flush" def c_fw_flush(fw: local Ptr): Int32
-extern "sdr_sys_fw_sync" def c_fw_sync(fw: local Ptr): Int32
-extern "sdr_sys_fw_close" def c_fw_close(fw: local Ptr): Int32
+extern "sdr_sys_fw_buf_copy_in" def c_fw_buf_copy_ptr(fw: local Ptr, dstOff: Int, buf: local Ptr, srcOff: Int, len: Int, nextUsed: Int): Int32
+extern "sdr_sys_fw_buf_copy_in" def c_fw_buf_copy_str(fw: local Ptr, dstOff: Int, buf: String, srcOff: Int, len: Int, nextUsed: Int): Int32
+extern "sdr_sys_fw_buf_shift" def c_fw_buf_shift(fw: local Ptr, shiftOff: Int, nextUsed: Int): Void
+extern "sdr_sys_fw_flush_raw" def c_fw_flush_raw(fw: local Ptr, count: Int, outWritten: local Ptr): Int32
+extern "sdr_sys_fw_write_raw" def c_fw_write_ptr_raw(fw: local Ptr, buf: local Ptr, srcOff: Int, len: Int): Int32
+extern "sdr_sys_fw_write_raw" def c_fw_write_str_raw(fw: local Ptr, buf: String, srcOff: Int, len: Int): Int32
+extern "sdr_sys_fw_sync_raw" def c_fw_sync_raw(fw: local Ptr): Int32
+extern "sdr_sys_fw_close_raw" def c_fw_close_raw(fw: local Ptr, nextUsed: Int): Int32
 extern "sdr_sys_fw_buffered" def c_fw_buffered(fw: local Ptr): Int
 extern "sdr_sys_fw_is_closed" def c_fw_is_closed(fw: local Ptr): Int32
 extern "sdr_sys_fw_drop_fn" def c_fw_drop_fn(): Ptr
@@ -609,6 +612,97 @@ pub def readFdReadAt(fd: ReadFd, off: Int, dst: Bytes, maxBytes: Int): Result In
 
 // ---- Streaming 64 KiB Buffered FileWriter + fsync (`FileWriter`) ----
 
+/// Staging buffer capacity in bytes for `FileWriter` (64 KiB).
+pub verified def fileWriterBufCap(): Int
+    ensures c -> c == 65536
+= 65536
+
+/// Verified write-plan decision for `FileWriter`:
+/// Given `(closed, bufUsed, bufCap, writeLen)` with `0 <= bufUsed <= bufCap` and `writeLen >= 0`:
+/// returns `(action, fillLen, directLen, tailLen)` where:
+///   - `action == 0`: reject (`closed == true`); `(0, 0, 0, 0)`
+///   - `action == 1`: no-op (`writeLen == 0`); `(0, 0, 0, 0)`
+///   - `action == 2`: append all `writeLen` bytes into staging buffer (flush iff `bufUsed + writeLen == bufCap`)
+///   - `action == 3`: flush staging buffer first, then stream all `writeLen` bytes directly (`writeLen >= bufCap`)
+///   - `action == 4`: fill remaining `fillLen = bufCap - bufUsed` bytes into staging buffer, flush full `bufCap`,
+///                    then stage remaining `tailLen = writeLen - fillLen` bytes (`1 <= tailLen < bufCap`)
+/// Proves exact byte conservation (`fillLen + directLen + tailLen == writeLen` whenever accepted),
+/// strict capacity bounds (`bufUsed + fillLen <= bufCap`, `0 <= tailLen < bufCap`), and closed rejection.
+pub verified def fileWriterWritePlan(
+    closed: Bool,
+    bufUsed: Int,
+    bufCap: Int,
+    writeLen: Int
+): (Int, Int, Int, Int)
+    requires bufCap == 65536
+    requires 0 <= bufUsed && bufUsed <= bufCap
+    requires 0 <= writeLen && writeLen <= 4611686018427387903
+    ensures res -> match res {
+        (act, fillLen, directLen, tailLen) ->
+            (closed <==> act == 0)
+            && ((!closed && writeLen == 0) <==> act == 1)
+            && (act >= 0 && act <= 4)
+            && (fillLen >= 0 && directLen >= 0 && tailLen >= 0)
+            && ((act == 0 || act == 1) ==> (fillLen == 0 && directLen == 0 && tailLen == 0))
+            && ((act == 2) ==> (
+                !closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen <= bufCap
+                && fillLen == writeLen && directLen == 0 && tailLen == 0
+                && bufUsed + fillLen <= bufCap
+            ))
+            && ((act == 3) ==> (
+                !closed && writeLen >= bufCap
+                && fillLen == 0 && directLen == writeLen && tailLen == 0
+            ))
+            && ((act == 4) ==> (
+                !closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen > bufCap
+                && fillLen == bufCap - bufUsed
+                && directLen == 0
+                && tailLen == writeLen - fillLen
+                && bufUsed + fillLen == bufCap
+                && 1 <= tailLen && tailLen < bufCap
+            ))
+            && ((!closed) ==> (fillLen + directLen + tailLen == writeLen)),
+    }
+= if (closed) (0, 0, 0, 0)
+    else if (writeLen == 0) (1, 0, 0, 0)
+    else if (writeLen >= bufCap) (3, 0, writeLen, 0)
+    else if (bufUsed + writeLen <= bufCap) (2, writeLen, 0, 0)
+    else {
+        let fill = bufCap - bufUsed;
+        (4, fill, 0, writeLen - fill)
+    }
+
+/// Verified buffer suffix retention after flushing `written` bytes from `buf[0 .. bufUsed)`:
+/// returns `(shiftOff, nextUsed)` proving exact conservation (`written + nextUsed == bufUsed`),
+/// bounds (`0 <= nextUsed <= bufUsed`, `shiftOff + nextUsed == bufUsed`), full drain (`written == bufUsed ==> nextUsed == 0`),
+/// and exact suffix start offset (`shiftOff == written` when `nextUsed > 0`, `0` when drained).
+pub verified def fileWriterFlushAfterWrite(bufUsed: Int, written: Int): (Int, Int)
+    requires 0 <= bufUsed && bufUsed <= 65536
+    requires 0 <= written && written <= bufUsed
+    ensures res -> match res {
+        (shiftOff, nextUsed) ->
+            nextUsed == bufUsed - written
+            && written + nextUsed == bufUsed
+            && 0 <= nextUsed && nextUsed <= bufUsed
+            && ((nextUsed == 0) ==> shiftOff == 0)
+            && ((nextUsed > 0) ==> (shiftOff == written && shiftOff + nextUsed == bufUsed)),
+    }
+= {
+    let rem = bufUsed - written;
+    if (rem == 0) (0, 0) else (written, rem)
+}
+
+/// Verified post-close state transition: closing unconditionally leaves `(closed = true, bufUsed = 0)`
+/// and `fileWriterWritePlan` rejects every subsequent write (including 0-byte writes).
+pub verified def fileWriterCloseState(): (Bool, Int)
+    ensures res -> match res {
+        (isClosed, nextUsed) ->
+            isClosed && nextUsed == 0
+            && match fileWriterWritePlan(isClosed, nextUsed, 65536, 0) { (act, _, _, _) -> act == 0 }
+            && match fileWriterWritePlan(isClosed, nextUsed, 65536, 1) { (act, _, _, _) -> act == 0 },
+    }
+= (true, 0)
+
 /// Verified optional POSIX mode gate for `fileWriterOpenNew`: accepts `-1` (default umask-applied `0o666`)
 /// or an explicit 12-bit POSIX mode (`0 .. 0o7777`).
 pub verified def fileWriterModeValid(mode: Int): Bool
@@ -639,11 +733,76 @@ pub opaque data FileWriter {
 
 instance !Send FileWriter
 
+def fileWriterFlushRawPtr(fwPtr: local Ptr): Int32 =
+    if (c_fw_is_closed(fwPtr) != 0i32) -1i32
+    else {
+        let cap = fileWriterBufCap();
+        let rawUsed = c_fw_buffered(fwPtr);
+        let used = if (rawUsed < 0) 0 else if (rawUsed > cap) cap else rawUsed;
+        if (used == 0) 0i32
+        else {
+            let writtenPtr = local stackBytes(8);
+            ptrWriteI64Le(writtenPtr, 0, 0);
+            let rc = c_fw_flush_raw(fwPtr, used, writtenPtr);
+            let rawW = ptrReadI64Le(writtenPtr, 0);
+            let safeW = if (rawW < 0) 0 else if (rawW > used) used else rawW;
+            let (shiftOff, nextUsed) = fileWriterFlushAfterWrite(used, safeW);
+            c_fw_buf_shift(fwPtr, shiftOff, nextUsed);
+            rc
+        }
+    }
+
+def fileWriterExecutePlan(
+    fwPtr: local Ptr,
+    off: Int,
+    count: Int,
+    copyIn: (Int, Int, Int, Int) ->[local] Int32,
+    writeDirect: (Int, Int) ->[local] Int32
+): Int32 = {
+    let cap = fileWriterBufCap();
+    let closed = c_fw_is_closed(fwPtr) != 0i32;
+    let rawUsed = c_fw_buffered(fwPtr);
+    let used = if (rawUsed < 0) 0 else if (rawUsed > cap) cap else rawUsed;
+    let (act, fillLen, directLen, tailLen) = fileWriterWritePlan(closed, used, cap, count);
+    if (act == 0) -1i32
+    else if (act == 1) 0i32
+    else if (act == 2) {
+        let nextUsed = used + fillLen;
+        let rc = copyIn(used, off, fillLen, nextUsed);
+        if (rc != 0i32) rc
+        else if (nextUsed == cap) fileWriterFlushRawPtr(fwPtr)
+        else 0i32
+    } else if (act == 3) {
+        let frc = if (used > 0) fileWriterFlushRawPtr(fwPtr) else 0i32;
+        if (frc != 0i32) frc
+        else writeDirect(off, directLen)
+    } else {
+        let rcFill = if (fillLen > 0) copyIn(used, off, fillLen, used + fillLen) else 0i32;
+        if (rcFill != 0i32) rcFill
+        else {
+            let frc = fileWriterFlushRawPtr(fwPtr);
+            if (frc != 0i32) frc
+            else copyIn(0, off + fillLen, tailLen, tailLen)
+        }
+    }
+}
+
+def fileWriterWritePtrSliceCore(w: FileWriter, srcPtr: local Ptr, off: Int, count: Int): Int32 =
+    withForeignPtr(w.handle, fwPtr ->
+        fileWriterExecutePlan(
+            fwPtr,
+            off,
+            count,
+            (dstOff, srcOff, len, nextUsed) -> c_fw_buf_copy_ptr(fwPtr, dstOff, srcPtr, srcOff, len, nextUsed),
+            (srcOff, len) -> c_fw_write_ptr_raw(fwPtr, srcPtr, srcOff, len)
+        )
+    )
+
 /// Open or create `path` for streaming buffered writes (truncating any existing file).
 pub def fileWriterOpen(path: String): Result FileWriter String =
     match c_fw_open(path, -1i32, 0i32) {
         None -> Err(strConcat("failed to open FileWriter for: ", path)),
-        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), 65536) }),
+        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), fileWriterBufCap()) }),
     }
 
 /// Open or create `path` for streaming buffered writes with an explicit POSIX mode (`0..0o7777`).
@@ -652,7 +811,7 @@ pub def fileWriterOpenMode(path: String, mode: Int): Result FileWriter String =
         Err(strConcat("invalid file mode for FileWriter: ", path))
     } else match c_fw_open(path, intToI32(mode), 0i32) {
         None -> Err(strConcat("failed to open FileWriter for: ", path)),
-        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), 65536) }),
+        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), fileWriterBufCap()) }),
     }
 
 /// Exclusively create a brand-new file at `path` (`O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
@@ -663,7 +822,7 @@ pub def fileWriterOpenNew(path: String, mode: Int): Result FileWriter String =
         Err(strConcat("invalid file mode for FileWriter: ", path))
     } else match c_fw_open(path, intToI32(mode), 1i32) {
         None -> Err(strConcat("failed to exclusively create FileWriter for: ", path)),
-        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), 65536) }),
+        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), fileWriterBufCap()) }),
     }
 
 /// Stream `b[off .. off + count)` to `w` with zero intermediate copy.
@@ -672,7 +831,7 @@ pub def fileWriterWriteSlice(w: FileWriter, b: Bytes, off: Int, count: Int): Res
         if (!fileWriterSliceValid(totalLen, off, count)) {
             Err("fileWriterWriteSlice: slice out of bounds")
         } else {
-            let rc = withForeignPtr(w.handle, fwPtr -> c_fw_write_ptr_at(fwPtr, srcPtr, off, count));
+            let rc = fileWriterWritePtrSliceCore(w, srcPtr, off, count);
             if (rc == 0i32) Ok(())
             else Err("fileWriterWriteSlice failed")
         }
@@ -688,7 +847,7 @@ pub def fileWriterWriteImmSlice(w: FileWriter, b: ImmBytes, off: Int, count: Int
         if (!fileWriterSliceValid(totalLen, off, count)) {
             Err("fileWriterWriteImmSlice: slice out of bounds")
         } else {
-            let rc = withForeignPtr(w.handle, fwPtr -> c_fw_write_ptr_at(fwPtr, srcPtr, off, count));
+            let rc = fileWriterWritePtrSliceCore(w, srcPtr, off, count);
             if (rc == 0i32) Ok(())
             else Err("fileWriterWriteImmSlice failed")
         }
@@ -697,7 +856,7 @@ pub def fileWriterWriteImmSlice(w: FileWriter, b: ImmBytes, off: Int, count: Int
 /// Stream all bytes of an immutable `ImmBytes` (including `mmapBytes`) to `w` with zero copy.
 pub def fileWriterWriteImmBytes(w: FileWriter, b: ImmBytes): Result Void String =
     __immBytesWithReadPtr(b, (srcPtr, totalLen) -> {
-        let rc = withForeignPtr(w.handle, fwPtr -> c_fw_write_ptr_at(fwPtr, srcPtr, 0, totalLen));
+        let rc = fileWriterWritePtrSliceCore(w, srcPtr, 0, totalLen);
         if (rc == 0i32) Ok(())
         else Err("fileWriterWriteImmBytes failed")
     })
@@ -708,7 +867,7 @@ pub def fileWriterWriteMmap(w: FileWriter, m: local Mmap, off: Int, count: Int):
         if (!fileWriterSliceValid(totalLen, off, count)) {
             Err("fileWriterWriteMmap: slice out of bounds")
         } else {
-            let rc = withForeignPtr(w.handle, fwPtr -> c_fw_write_ptr_at(fwPtr, srcPtr, off, count));
+            let rc = fileWriterWritePtrSliceCore(w, srcPtr, off, count);
             if (rc == 0i32) Ok(())
             else Err("fileWriterWriteMmap failed")
         }
@@ -719,7 +878,15 @@ pub def fileWriterWriteStrSlice(w: FileWriter, s: String, off: Int, count: Int):
     if (!fileWriterSliceValid(strLen(s), off, count)) {
         Err("fileWriterWriteStrSlice: slice out of bounds")
     } else {
-        let rc = withForeignPtr(w.handle, fwPtr -> c_fw_write_str_at(fwPtr, s, off, count));
+        let rc = withForeignPtr(w.handle, fwPtr ->
+            fileWriterExecutePlan(
+                fwPtr,
+                off,
+                count,
+                (dstOff, srcOff, len, nextUsed) -> c_fw_buf_copy_str(fwPtr, dstOff, s, srcOff, len, nextUsed),
+                (srcOff, len) -> c_fw_write_str_raw(fwPtr, s, srcOff, len)
+            )
+        );
         if (rc == 0i32) Ok(())
         else Err("fileWriterWriteStrSlice failed")
     }
@@ -730,21 +897,32 @@ pub def fileWriterWriteStr(w: FileWriter, s: String): Result Void String =
 
 /// Flush all internally buffered bytes of `w` to the operating system.
 pub def fileWriterFlush(w: FileWriter): Result Void String = {
-    let rc = withForeignPtr(w.handle, fwPtr -> c_fw_flush(fwPtr));
+    let rc = withForeignPtr(w.handle, fwPtr -> fileWriterFlushRawPtr(fwPtr));
     if (rc == 0i32) Ok(())
     else Err("fileWriterFlush failed")
 }
 
 /// Flush all buffered bytes of `w` and force OS durability (`fsync` on POSIX, `FlushFileBuffers` on Windows).
 pub def fileWriterSync(w: FileWriter): Result Void String = {
-    let rc = withForeignPtr(w.handle, fwPtr -> c_fw_sync(fwPtr));
+    let rc = withForeignPtr(w.handle, fwPtr -> {
+        let frc = fileWriterFlushRawPtr(fwPtr);
+        if (frc != 0i32) frc else c_fw_sync_raw(fwPtr)
+    });
     if (rc == 0i32) Ok(())
     else Err("fileWriterSync failed")
 }
 
 /// Flush remaining buffered bytes and close the underlying OS handle (idempotent; returns `Ok(())` if already closed).
 pub def fileWriterClose(w: FileWriter): Result Void String = {
-    let rc = withForeignPtr(w.handle, fwPtr -> c_fw_close(fwPtr));
+    let rc = withForeignPtr(w.handle, fwPtr ->
+        if (c_fw_is_closed(fwPtr) != 0i32) 0i32
+        else {
+            let frc = fileWriterFlushRawPtr(fwPtr);
+            let (_, nextUsed) = fileWriterCloseState();
+            let crc = c_fw_close_raw(fwPtr, nextUsed);
+            if (frc == 0i32 && crc == 0i32) 0i32 else -1i32
+        }
+    );
     if (rc == 0i32) Ok(())
     else Err("fileWriterClose failed")
 }
