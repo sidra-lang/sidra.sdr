@@ -2243,16 +2243,30 @@ def _submit_d1_tasks(
         (
             "statShardShouldAdmit_ignore_cap",
             repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
-            "= identitySafe && !alreadyMatches && curShardEntries < maxShardEntries",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
             "= identitySafe && !alreadyMatches",
             ["--fn", "statShardShouldAdmit"],
         ),
         (
             "statShardShouldAdmit_ignore_identity_safe",
             repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
-            "= identitySafe && !alreadyMatches && curShardEntries < maxShardEntries",
-            "= !alreadyMatches && curShardEntries < maxShardEntries",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            "= !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
             ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "statShardShouldAdmit_reject_existing_at_cap",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            "= identitySafe && !alreadyMatches && curShardEntries < maxShardEntries",
+            ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "parCodegenPlan_clamp_chunk_to_16",
+            repo_root / "src" / "codegen" / "par_kernel.sdr",
+            "          (true, effW0, chunkSz)",
+            "          (true, effW0, 16)",
+            ["--fn", "parCodegenPlan"],
         ),
         (
             "parBatchWavePlan_enable_below_min_tasks",
@@ -2996,6 +3010,11 @@ def _submit_d1_rc_w1_w3(
             "rc_hdr_drop_breaks_sat",
             "    let (nextRc, shouldFree) = rcStepDrop(s.rc);",
             "    let (nextRc0, shouldFree) = rcStepDrop(s.rc);\n    let nextRc = if (s.rc == 2147483647) 2147483646 else nextRc0;",
+        ),
+        (
+            "rc_hdr_release_before_quiesce",
+            "    WqsDrainDrops -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: 0,",
+            "    WqsDrainDrops -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,",
         ),
     ]
     def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
@@ -4666,6 +4685,25 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
             "--fn", "rcStepMarkImmortalForMode", "--json", "--solver", z3_bin, str(mp3),
         ])
         assert rm3.returncode != 0, f"rcStepMarkImmortalForMode quiescent-MT-skip mutant unexpectedly passed:\n{rm3.stdout}"
+        old_quiesce_line = "= if (dropQLen > 0) WqsDrainDrops"
+        assert old_quiesce_line in rt_src, "missing rcWorkerQuiesceStep body in runtime/src/rc_types/kernel.sdr"
+        mp4 = Path(td) / "kernel_quiesce_skip_drops.sdr"
+        mp4.write_text(rt_src.replace(old_quiesce_line, "= if (dropQLen < 0) WqsDrainDrops", 1), encoding="utf-8")
+        rm4 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp4),
+        ])
+        assert rm4.returncode != 0, f"rcWorkerQuiesceStep skip-drops mutant unexpectedly passed:\n{rm4.stdout}"
+        mp5 = Path(td) / "kernel_quiesce_skip_purple.sdr"
+        mp5.write_text(
+            rt_src.replace("  else if (purpleLen > 0 && !cycleCollecting) WqsCollectCycles", "  else if (false) WqsCollectCycles", 1),
+            encoding="utf-8",
+        )
+        rm5 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp5),
+        ])
+        assert rm5.returncode != 0, f"rcWorkerQuiesceStep skip-purple mutant unexpectedly passed:\n{rm5.stdout}"
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 

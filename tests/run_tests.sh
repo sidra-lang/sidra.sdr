@@ -24668,7 +24668,7 @@ if ! cmp -s "$T88_ROOT/mlit_warm.err" "$T88_ROOT/mlit_cold.err"; then
 fi
 if [ -d "$T88_ROOT/shared_cache/stat_v2" ]; then
     for sf in "$T88_ROOT/shared_cache/stat_v2"/*/st_*.idx; do
-        [ -f "$sf" ] && printf 'corrupted-stat-index-payload\n' > "$sf"
+        [ -f "$sf" ] && printf 'invalid-stat-index-payload\n' > "$sf"
     done
     (cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
 fi
