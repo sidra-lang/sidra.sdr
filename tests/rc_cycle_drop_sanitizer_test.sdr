@@ -8,9 +8,13 @@
 
 use std.option.{Option, Some, None}
 use std.str.intToStr
-use std.conc.{Task, spawn, await, MVar, mvarEmpty, mvarPut, mvarTake, mvarRead, Chan, chanNew, chanSend, chanRecv}
-use sys.ffi.{foreignAlloc}
+use std.conc.{Task, spawn, await, MVar, mvarNew, mvarEmpty, mvarPut, mvarTake, mvarRead, Chan, chanNew, chanSend, chanRecv}
+use sys.ffi.{foreignAlloc, foreignNew, fnPtrRaw, fnPtrTyped, withForeign, toInt, ptrFromInt, byteAt, setByte}
+use sys.time.sleepMs
 use sys.rc
+
+extern "rc_mt_active_count" def rtSanMtActiveCount(): Int
+extern "rc_mt_total_root_count" def rtSanMtTotalRootCount(): Int
 
 data SCyc {
     v: Int,
@@ -26,6 +30,104 @@ data MCyc {
 data CCyc {
     id: Int,
     c: Chan (Option CCyc),
+}
+
+data SharedLink {
+    mv: MVar Int,
+    next: Cell (Option SharedLink),
+}
+
+data FpReentryNode {
+    fp: ForeignPtr,
+    next: Cell (Option FpReentryNode),
+}
+
+def sanFpFinalizerSpawnCollect(raw: Ptr): Void = {
+    let started: MVar Int = mvarEmpty();
+    let child: Task Int = spawn(() -> {
+        mvarPut(started, 1);
+        let n = sys.rc.collectCycles();
+        n + 1
+    });
+    let _ = mvarTake(started);
+    let r = await(child);
+    if (r < 1) panic("san finalizer child collect mismatch");
+    let prev = byteAt(raw, 0);
+    setByte(raw, 0, prev + 1)
+}
+
+def plantSanFpCycle(addr: Int): Void = match ptrFromInt(addr) {
+    Some(p) -> {
+        let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(sanFpFinalizerSpawnCollect)), 0);
+        let n = FpReentryNode { fp: fp, next: cell None };
+        n.next <- Some(n);
+        let h = sys.rc.pin(n);
+        sys.rc.unpin(h)
+    },
+    None -> panic("null backing"),
+}
+
+def sanMakeDeadMvars(count: Int): Void = for (i = 0) {
+    if (i < count) {
+        let m: MVar (Option MCyc) = mvarEmpty();
+        mvarPut(m, Some(MCyc { id: i, m: m }));
+        continue(i + 1)
+    }
+}
+
+def sanQuiesceSecondCb(raw: Ptr): Void = {
+    sanMakeDeadMvars(160);
+    setByte(raw, 0, 2)
+}
+
+def sanQuiesceFirstCb(raw: Ptr): Void = {
+    let fp = foreignNew(raw, fnPtrRaw(fnPtrTyped(sanQuiesceSecondCb)), 0);
+    let n = FpReentryNode { fp: fp, next: cell None };
+    n.next <- Some(n);
+    let h = sys.rc.pin(n);
+    sys.rc.unpin(h);
+    sanMakeDeadMvars(70);
+    setByte(raw, 0, 1)
+}
+
+def sanReadPtrAt(p: Ptr, off: Int): Option Ptr = {
+    let v = for (k = 0, acc = 0) {
+        if (k < 8) continue(k + 1, acc | (byteAt(p, off + k) << (k * 8))) else acc
+    };
+    ptrFromInt(v)
+}
+
+def sanWriteIntAt(p: Ptr, off: Int, v: Int): Void = for (k = 0) {
+    if (k < 8) {
+        setByte(p, off + k, (v >>> (k * 8)) & 255);
+        continue(k + 1)
+    }
+}
+
+def sanChainStepCb(raw: Ptr): Void = {
+    let rd = byteAt(raw, 0);
+    setByte(raw, 0, rd + 1);
+    if (rd < 33) {
+        match sanReadPtrAt(raw, 8) {
+            Some(cbPtr) -> {
+                let fp = foreignNew(raw, cbPtr, 0);
+                let lead = FpReentryNode { fp: fp, next: cell None };
+                lead.next <- Some(lead);
+                let h0 = sys.rc.pin(lead);
+                sys.rc.unpin(h0);
+                for (i = 0) {
+                    if (i < 63) {
+                        let x = FpReentryNode { fp: foreignAlloc(8), next: cell None };
+                        x.next <- Some(x);
+                        let h = sys.rc.pin(x);
+                        sys.rc.unpin(h);
+                        continue(i + 1)
+                    }
+                }
+            },
+            None -> (),
+        }
+    }
 }
 
 data SList {
@@ -152,8 +254,131 @@ def main(): Void = {
         }
     };
 
+    // 4. Automatic MT cycle collection + worker idle ST cycle reclaim (TSan/ASan!)
+    for (k2 = 0) {
+        if (k2 < 80) {
+            let ma: MVar (Option MCyc) = mvarEmpty();
+            let mb: MVar (Option MCyc) = mvarEmpty();
+            let ra = MCyc { id: k2, m: ma };
+            let rb = MCyc { id: k2 + 1, m: mb };
+            mvarPut(ma, Some(rb));
+            mvarPut(mb, Some(ra));
+            continue(k2 + 1)
+        }
+    };
+    let autoW1: Task Int = spawn(() -> {
+        for (j = 0) {
+            if (j < 12) {
+                let a = SCyc { v: j, p: cell None, fp: None };
+                let b = SCyc { v: j + 1, p: cell None, fp: None };
+                a.p <- Some(b);
+                b.p <- Some(a);
+                continue(j + 1)
+            }
+        };
+        let ca: Chan (Option CCyc) = chanNew(2);
+        let cra = CCyc { id: 7, c: ca };
+        let _ = chanSend(ca, Some(cra));
+        42
+    });
+    let autoR = await(autoW1);
+    if (autoR != 42) panic("autoW1 mismatch");
+
+    // 5. Shared-edge local cycle on a pool worker dropping a main-thread MVar before mt_active_dec (TSan/ASan!)
+    for (se = 0) {
+        if (se < 20) {
+            let sm = mvarNew(27);
+            let st: Task Int = spawn(() -> {
+                let lk = SharedLink { mv: sm, next: cell None };
+                lk.next <- Some(lk);
+                1
+            });
+            let sr = await(st);
+            if (mvarRead(sm) + sr != 28) panic("shared-edge spawn mismatch");
+            continue(se + 1)
+        }
+    };
+
     let w1 = await(worker1);
     let w2 = await(worker2);
+
+    // 6. Cross-thread ForeignPtr finalizer re-entrancy under explicit & auto MT collection (TSan/ASan!)
+    let _ = sys.rc.collectCycles();
+    let fpBack1 = foreignAlloc(8);
+    plantSanFpCycle(withForeign(fpBack1, p -> toInt(p)));
+    let _ = sys.rc.collectCycles();
+    if (withForeign(fpBack1, p -> byteAt(p, 0)) != 1) panic("san explicit fp reentry failed");
+
+    let fpBack2 = foreignAlloc(8);
+    plantSanFpCycle(withForeign(fpBack2, p -> toInt(p)));
+    let rv = {
+        let liveRoots = for (ri = 0, acc = Nil) {
+            if (ri < 160) {
+                let mv: MVar Int = mvarEmpty();
+                continue(ri + 1, Cons(mv, acc))
+            } else acc
+        };
+        match liveRoots {
+            Nil -> 0,
+            Cons(m0, _) -> { mvarPut(m0, 9); mvarTake(m0) },
+        }
+    };
+    if (rv != 9 || withForeign(fpBack2, p -> byteAt(p, 0)) != 1) panic("san auto fp reentry failed");
+
+    // 7. Worker quiesce callback re-registering 160 dead MVar cycles before mt_active release (TSan/ASan!)
+    let _ = sys.rc.collectCycles();
+    sleepMs(30);
+    let baseActive7 = rtSanMtActiveCount();
+    let qBack = foreignAlloc(8);
+    let qAddr = withForeign(qBack, p -> toInt(p));
+    let qTask: Task Int = spawn(() -> match ptrFromInt(qAddr) {
+        Some(p) -> {
+            let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(sanQuiesceFirstCb)), 0);
+            withForeign(fp, q -> byteAt(q, 0))
+        },
+        None -> -1,
+    });
+    let qr = await(qTask);
+    for (qt = 0) {
+        if (qt < 500 && rtSanMtActiveCount() > baseActive7) {
+            sleepMs(2);
+            continue(qt + 1)
+        }
+    };
+    let qExtra = sys.rc.collectCycles();
+    let qByte = withForeign(qBack, p -> byteAt(p, 0));
+    if (qr != 0 || rtSanMtActiveCount() != baseActive7 || qByte != 2 || qExtra != 0) {
+        panic("san quiesce callback requeue failed")
+    };
+
+    // 8. 33-round chained callback budget handoff to pool continuation task (TSan/ASan!)
+    let chBack = foreignAlloc(16);
+    let chCbInt = toInt(fnPtrRaw(fnPtrTyped(sanChainStepCb)));
+    let chAddr = withForeign(chBack, p -> toInt(p));
+    match ptrFromInt(chAddr) {
+        Some(p) -> sanWriteIntAt(p, 8, chCbInt),
+        None -> panic("null chBack"),
+    };
+    let chTask: Task Int = spawn(() -> match ptrFromInt(chAddr) {
+        Some(p) -> {
+            let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(sanChainStepCb)), 0);
+            withForeign(fp, q -> byteAt(q, 0))
+        },
+        None -> -1,
+    });
+    let chr = await(chTask);
+    for (ct = 0) {
+        if (ct < 2000 && rtSanMtActiveCount() > baseActive7) {
+            sleepMs(2);
+            continue(ct + 1)
+        }
+    };
+    let chExtra = sys.rc.collectCycles();
+    let chRounds = withForeign(chBack, p -> byteAt(p, 0));
+    if (chr != 0 || rtSanMtActiveCount() != baseActive7 || chExtra != 0 || chRounds != 34) {
+        panic("san budget handoff failed")
+    };
+
     let finalM = mvarRead(sharedM);
     sys.rc.trim();
     if (finalM != 201 || w2 != 19900 || w1 <= 0) {

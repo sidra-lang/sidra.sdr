@@ -1518,12 +1518,14 @@ def concCycleRegister(entry: Cell ConcCycleEntry, rawObj: Ptr, descId: Int): Voi
     };
     gConcCycleHead() <- Some(entry);
     gConcCycleCount() <- @gConcCycleCount() + 1;
-    c_mutex_unlock(muConcCycleReg())
+    c_mutex_unlock(muConcCycleReg());
+    c_rc_mt_note_conc_root_added()
 }
 
 def concCycleUnregister(entry: Cell ConcCycleEntry): Void = {
     c_mutex_lock(muConcCycleReg());
-    if (@entry.linked != 0i32) {
+    let didUnlink = @entry.linked != 0i32;
+    if (didUnlink) {
         let pOpt = @entry.prev;
         let nOpt = @entry.next;
         match pOpt {
@@ -1540,7 +1542,10 @@ def concCycleUnregister(entry: Cell ConcCycleEntry): Void = {
         entry.linked <- 0i32;
         gConcCycleCount() <- @gConcCycleCount() - 1
     };
-    c_mutex_unlock(muConcCycleReg())
+    c_mutex_unlock(muConcCycleReg());
+    if (didUnlink) {
+        c_rc_mt_note_conc_root_removed()
+    }
 }
 
 pub extern "sdr_mvar_new" def rt_sdr_mvar_new(initBox: Option Ptr, isFull: Int32): Ptr = {
@@ -2319,6 +2324,32 @@ def taskComplete(t: Cell SdrTask, resBox: Option Ptr): Void = {
     c_rc_drop(Some(__rtCellToPtr(t)))
 }
 
+// Enqueue an internal pool continuation task that inherits the caller's existing
+// `mt_active` lease 1-to-1 when per-quiesce MT cycle pass budget is exhausted while
+// real pending MT roots remain and no peer collector is active.
+def poolSubmitQuiesceContinuation(): Void = {
+    let dummy: Cell SdrTask = __rtPtrToCell(__rtIntToPtr(0));
+    let raw = concRcAlloc(__rtSizeOf(dummy), rcDescTask());
+    let ct: Cell SdrTask = __rtPtrToCell(raw);
+    ct.done <- 0i32;
+    ct.state <- TaskExternal;
+    ct.runner <- None;
+    ct.cls_ptr <- None;
+    ct.is_pool_task <- true;
+    c_mutex_lock(muPool());
+    poolPushLocked(ct);
+    if (@gPoolIdleCount() > 0i32) {
+        match @gPoolWorkCv() {
+            Some(wcv) -> c_mono_cond_signal(wcv),
+            None -> (),
+        }
+    };
+    if (@gPoolQLen() > i32ToInt(@gPoolIdleCount()) && @gPoolWorkersTotal() < @gPoolMaxWorkers()) {
+        poolWakeMonitorLocked()
+    };
+    c_mutex_unlock(muPool())
+}
+
 def executeTask(t: Cell SdrTask): Void = {
     let isPool = @t.is_pool_task;
     let cls = @t.cls_ptr;
@@ -2334,11 +2365,15 @@ def executeTask(t: Cell SdrTask): Void = {
     };
     taskComplete(t, resBox);
     if (isPool) {
-        // Drain any deferred drops or ST cycle candidates produced by `taskComplete`
-        // (such as fire-and-forget task/result teardown) before releasing `mt_active`,
-        // ensuring idle or retiring workers never mutate RC headers once quiescent.
-        c_rc_quiesce_thread_queues();
-        c_rc_mt_active_dec()
+        // Drain deferred drops, ST cycle candidates, and pending MT cycle work strictly
+        // before releasing `mt_active`. If per-quiesce MT budget is exhausted with pending
+        // MT work still uncollected and no peer collector active (`!= 0i32`), transfer this
+        // task's `mt_active` lease to a pool continuation task without releasing `mt_active`.
+        if (c_rc_quiesce_thread_queues_ex() == 0i32) {
+            c_rc_mt_active_dec()
+        } else {
+            poolSubmitQuiesceContinuation()
+        }
     }
 }
 
@@ -2414,6 +2449,9 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                                 trimRetries <- @trimRetries + 1;
                                 idleWaitMs <- 0;
                                 c_mutex_unlock(muPool());
+                                // `executeTask` already completed `c_rc_quiesce_thread_queues_ex()`
+                                // strictly before releasing `mt_active`; sustained-idle maintenance
+                                // here performs slab-page trimming only.
                                 c_rc_thread_trim();
                                 c_mutex_lock(muPool())
                             },
@@ -3491,6 +3529,7 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         let idleWaited = cell false;
         let trimRetries = cell 0;
         let idleWaitMs = cell 0;
+        let needCycleReclaim = cell true;
         let stopped = cell false;
         for () {
             if (!@stopped) {
@@ -3506,6 +3545,7 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         idleWaited <- false;
                         trimRetries <- 0;
                         idleWaitMs <- 0;
+                        needCycleReclaim <- true;
                         c_mutex_unlock(@a.mu);
 
                         let hCls = @msg.handler_cls;
@@ -3534,6 +3574,11 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                     None ->
                         if (@a.stop_requested) {
                             stopped <- true
+                        } else if (@needCycleReclaim) {
+                            needCycleReclaim <- false;
+                            c_mutex_unlock(@a.mu);
+                            c_rc_thread_idle_reclaim(0i32);
+                            c_mutex_lock(@a.mu)
                         } else {
                             let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
                             match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
@@ -6003,6 +6048,7 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         let idleWaited = cell false;
         let trimRetries = cell 0;
         let idleWaitMs = cell 0;
+        let needIdleReclaim = cell false;
         let running = cell true;
         for () {
             if (@running) {
@@ -6011,6 +6057,7 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         idleWaited <- false;
                         trimRetries <- 0;
                         idleWaitMs <- 0;
+                        needIdleReclaim <- true;
                         fiberSwitchIn(w, f);
                         fiberPostSwitch(w, f)
                     },
@@ -6020,6 +6067,10 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         } else {
                             let _ = fiberTimersDrain(c_time_mono_ns());
                             if (!workerHasAvailableWork(w)) {
+                                if (@needIdleReclaim) {
+                                    needIdleReclaim <- false;
+                                    c_rc_thread_idle_reclaim(1i32)
+                                };
                                 let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
                                 match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
                                     SitSustainedFull -> {

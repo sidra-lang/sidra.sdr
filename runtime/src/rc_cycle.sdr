@@ -47,6 +47,14 @@ extern ptr def callMtClearContFn(
 
 def gRcCycleBudget(): Cell Int = __rtGlobal("__sdr_rc_cycle_budget")
 def gRcCycleThreshold(): Cell Int = __rtGlobal("__sdr_rc_cycle_threshold")
+def gRcMtCycleBaseThreshold(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_base_thresh")
+def gRcMtCycleHighWater(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_high_water")
+def gRcMtCycleLiveWorkFloor(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_live_work_floor")
+def gRcMtCyclePublishEpoch(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_publish_epoch")
+def gRcMtCyclePassCount(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_pass_count")
+def gRcMtPacingMu(): Cell (Option Ptr) = __rtGlobal("__sdr_rc_mt_pacing_mu")
+def gRcMtCycleCollecting(): Cell Int32 = __rtGlobal("__sdr_rc_mt_cc_collecting")
+def gRcConcCycleMirror(): Cell Int = __rtGlobal("__sdr_rc_conc_cycle_mirror")
 def gRcCyclesCollectedCount(): Cell Int = __rtGlobal("__sdr_rc_cycles_collected_count")
 def gRcCycleCfgInited(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_cfg_inited")
 def gRcHooksBound(): Cell Int32 = __rtGlobal("__sdr_rc_hooks_bound")
@@ -60,8 +68,17 @@ def rcCycleConfigInitOnce(): Void = {
     let initThresh =
         if (envGetI64("SIDRA_RC_CC_THRESHOLD", envVal)) rcCycleThresholdClamp(@envVal)
         else rcCycleDefaultThreshold();
+    let initMtThresh =
+        if (envGetI64("SIDRA_RC_MT_CC_THRESHOLD", envVal)) rcMtCycleThresholdClamp(@envVal)
+        else rcMtCycleDefaultThreshold();
     __rtAtomicStore(gRcCycleBudget(), initBudget, rcOrdRelaxed());
     __rtAtomicStore(gRcCycleThreshold(), initThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCycleBaseThreshold(), initMtThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCycleHighWater(), initMtThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCycleLiveWorkFloor(), 0, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCyclePublishEpoch(), 0, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCyclePassCount(), 0, rcOrdRelaxed());
+    gRcMtPacingMu() <- Some(c_mutex_new());
     __rtAtomicStore(gRcCycleCfgInited(), 1i32, rcOrdRelease())
 }
 
@@ -69,6 +86,34 @@ def rcCycleEnsureConfig(): Void =
     if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) == 0i32) {
         c_static_once(2i32, __rtFnPtr(rcCycleConfigInitOnce))
     }
+
+def rcMtPacingLock(): Option Ptr = {
+    rcCycleEnsureConfig();
+    match @gRcMtPacingMu() {
+        Some(mu) -> { c_mutex_lock(mu); Some(mu) },
+        None -> None,
+    }
+}
+
+def rcMtPacingUnlock(muOpt: Option Ptr): Void =
+    match muOpt {
+        Some(mu) -> c_mutex_unlock(mu),
+        None -> (),
+    }
+
+def rcGetMtCycleBaseThreshold(): Int = {
+    rcCycleEnsureConfig();
+    rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()))
+}
+
+def rcMtTotalRootCount(): Int = {
+    let concCnt = __rtAtomicLoad(gRcConcCycleMirror(), rcOrdAcquire());
+    let mtCnt = rcMtCycleCount();
+    let cPos = if (concCnt > 0) concCnt else 0;
+    let mPos = if (mtCnt > 0) mtCnt else 0;
+    let sum = cPos + mPos;
+    if (sum < 0) 1073741824 else if (sum > 1073741824) 1073741824 else sum
+}
 
 pub def rcGetCycleBudget(): Int = {
     rcCycleEnsureConfig();
@@ -528,6 +573,8 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
                 thAfter, bgAfter, remAfter,
                 totalScanBlackSteps, totalLogicalWhite
             );
+        t.cycle_last_excess_live <-
+            if (pass > 0 && rcCycleExcessLiveSteps(totalScanBlackSteps, totalLogicalWhite) > 0) 1i32 else 0i32;
         if (totalReclaimed > 0) {
             let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), totalReclaimed, rcOrdRelaxed());
             ()
@@ -616,34 +663,10 @@ def rcQuiesceThreadQueues(t: Cell RcThreadState): Void =
         }
     }
 
-pub extern "rc_quiesce_thread_queues" def rt_rc_quiesce_thread_queues(): Void =
-    match @tlsRcThreadState() {
-        Some(t) -> rcQuiesceThreadQueues(t),
-        None -> (),
-    }
-
 pub def rcDetachThreadQueuesHook(t: Cell RcThreadState): Void = {
     rcQuiesceThreadQueues(t);
     rcDropFreeCachedChunks(t);
     rcPurpleFreeBuf(t)
-}
-
-def rcBindRuntimeHooksOnce(): Void = {
-    rcDropEnsureConfig();
-    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
-    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
-    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
-    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
-}
-
-pub def rcEnsureRuntimeHooks(): Void =
-    if (__rtExpect(__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32, false)) {
-        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
-    }
-
-pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
-    rcEnsureRuntimeHooks();
-    rcPossibleRootImpl(payloadOpt)
 }
 
 // Swap a migrating Fiber's ST purple-candidate buffer AND pacing state (`purple_new_since_cc`,
@@ -923,7 +946,10 @@ pub extern "rc_mt_side_add_cont" def rt_rc_mt_side_add_cont(tblCtx: Ptr, p: Ptr,
                     None -> (),
                 }
             } else {
-                rt_rc_drop_mt_slow(p)
+                match @tbl.pin_ws {
+                    Some(pws) -> rcWorkPush(pws, p),
+                    None -> (),
+                }
             }
         }
     }
@@ -954,7 +980,10 @@ def mtSideSeedMtRootCb(rootOpt: Option Ptr, ctxPtr: Ptr): Void =
                         None -> (),
                     }
                 } else {
-                    rt_rc_drop_mt_slow(p)
+                    match @tbl.pin_ws {
+                        Some(pws) -> rcWorkPush(pws, p),
+                        None -> (),
+                    }
                 }
             }
         },
@@ -977,26 +1006,18 @@ def mtSidePushDropCb(pOpt: Option Ptr, ctxPtr: Ptr): Void =
         _ -> (),
     }
 
-def rcCollectMtGraphImpl(
+def rcCollectMtGraphBreakPhase(
     hasConc: Bool,
     seedContsFn: Ptr,
     scanContFn: Ptr,
     lockContFn: Ptr,
     unlockContFn: Ptr,
     validateContFn: Ptr,
-    clearContFn: Ptr
-): Int =
-    if (!hasConc && rcMtCycleCount() <= 0) 0
-    else {
-        let pinBuf: Cell Ptr = __rtAllocaArray(64);
-        let pinWs: Cell RcWorkStack = __rtAlloca();
-        initWorkStack(pinWs, pinBuf);
-        let dropBuf: Cell Ptr = __rtAllocaArray(64);
-        let dropWs: Cell RcWorkStack = __rtAlloca();
-        initWorkStack(dropWs, dropBuf);
-        let deadBuf: Cell Ptr = __rtAllocaArray(64);
-        let deadWs: Cell RcWorkStack = __rtAlloca();
-        initWorkStack(deadWs, deadBuf);
+    clearContFn: Ptr,
+    pinWs: Cell RcWorkStack,
+    dropWs: Cell RcWorkStack,
+    deadWs: Cell RcWorkStack
+): (Int, Int) = {
         let tbl: Cell MtSideTbl = __rtAlloca();
         tbl.nodes <- None;
         tbl.nlen <- 0;
@@ -1024,6 +1045,7 @@ def rcCollectMtGraphImpl(
         };
 
         let broken = cell 0;
+        let liveGraphNodes = cell 0;
         if (@tbl.nlen > 0) {
             // Step B: Iterative BFS exploring outgoing edges.
             //   - Containers (`is_cont == 1`): lock container mutex, pin direct payloads via
@@ -1151,283 +1173,332 @@ def rcCollectMtGraphImpl(
                         None -> (),
                     };
 
-                    // Step D: Gather dead containers (`is_cont == 1 && live == 0`) & sort by
-                    // ascending pointer address for deadlock-free simultaneous locking.
-                    let candRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
-                    let candIdxs: Cell Int = __rtPtrToCell(candRaw);
-                    let (nCand, nDead) = for (ci = 0, candidates = 0, dead = 0) {
-                        if (ci == nNodes) (candidates, dead)
+                    // Step D: Partition dead nodes (`live == 0`) into weakly connected components
+                    // BEFORE taking any container locks. Disjoint dead components share zero edges
+                    // with each other or with live nodes, so locking and breaking each component
+                    // independently preserves fail-closed atomicity while bounding simultaneous
+                    // container mutexes held by this thread to a single component's size.
+                    let nDead = for (ci = 0, dead = 0) {
+                        if (ci == nNodes) dead
                         else {
                             let nd = __rtIndex(narr, ci);
-                            if (@nd.live != 0i32) continue(ci + 1, candidates, dead)
-                            else if (@nd.is_cont == 0i32) continue(ci + 1, candidates, dead + 1)
-                            else {
-                                __rtIndex(candIdxs, candidates) <- ci;
-                                continue(ci + 1, candidates + 1, dead + 1)
-                            }
+                            if (@nd.live != 0i32) continue(ci + 1, dead)
+                            else continue(ci + 1, dead + 1)
                         }
                     };
-                    for (sidx = 1) {
-                        if (sidx < nCand) {
-                            let keyIdx = @__rtIndex(candIdxs, sidx);
-                            let keyAddr = @__rtIndex(narr, keyIdx).addr;
-                            let slot = for (j = sidx) {
-                                if (j == 0) j
-                                else {
-                                    let prevIdx = @__rtIndex(candIdxs, j - 1);
-                                    if (__rtUGt(@__rtIndex(narr, prevIdx).addr, keyAddr)) {
-                                        __rtIndex(candIdxs, j) <- prevIdx;
-                                        continue(j - 1)
-                                    } else j
-                                }
-                            };
-                            __rtIndex(candIdxs, slot) <- keyIdx;
-                            continue(sidx + 1)
-                        }
-                    };
+                    let brokenDeadNodes = cell 0;
 
-                    // Step E: Simultaneous-lock fail-closed re-verification & component-wise break.
+                    // Step E: Per-component simultaneous-lock fail-closed re-verification & break.
                     if (nDead > 0) {
-                        if (hasConc) {
-                            for (li = 0) {
-                                if (li < nCand) {
-                                    let nd = __rtIndex(narr, @__rtIndex(candIdxs, li));
-                                    callMtLockContFn(lockContFn, @nd.addr, @nd.desc_id);
-                                    continue(li + 1)
-                                }
+                        let parentRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                        let ufPar: Cell Int = __rtPtrToCell(parentRaw);
+                        let headRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                        let compHead: Cell Int = __rtPtrToCell(headRaw);
+                        let nextRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                        let compNext: Cell Int = __rtPtrToCell(nextRaw);
+                        let compNodesRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                        let compNodes: Cell Int = __rtPtrToCell(compNodesRaw);
+                        let candRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
+                        let candIdxs: Cell Int = __rtPtrToCell(candRaw);
+
+                        for (ui0 = 0) {
+                            if (ui0 < nNodes) {
+                                __rtIndex(ufPar, ui0) <- ui0;
+                                __rtIndex(compHead, ui0) <- -1;
+                                __rtIndex(compNext, ui0) <- -1;
+                                continue(ui0 + 1)
                             }
                         };
-                        rt_rc_mt_cycle_lock();
-
-                        let minObs = cell 2147483647;
-                        let totalExt = cell 0;
-                        // Abort cleanly if ANY MT `Cell`/`MutArray`/inline-cell slot mutated since Step A!
-                        let curSlotVer = rt_rc_mt_slot_mut_ver_locked();
-                        let snapshotValid = cell (rcMtSideValidateNodeSnapshot(snapSlotVer, curSlotVer, true));
-                        for (vi = 0) {
-                            if (vi < nNodes) {
-                                let nd = __rtIndex(narr, vi);
-                                if (@nd.live == 0i32) {
-                                    let p = __rtIntToPtr(@nd.addr);
-                                    let rc32 = rcLoadCountAcquire(p);
-                                    let rawObs = if (rc32 < 0 && rc32 != -2147483648) (0 - rc32) else 0;
-                                    let eff = rcMtSideEffectiveRc(rawObs, @nd.pin_count);
-                                    if (eff < @minObs) minObs <- eff;
-                                    let (curW, curAct) =
-                                        if (@nd.is_cont != 0i32 && hasConc) {
-                                            let ec = @nd.edge_count;
-                                            let edgeBufRaw =
-                                                if (ec > 0) match c_malloc(ec * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } }
-                                                else __rtIntToPtr(0);
-                                            if (ec > 0) {
-                                                let eb: Cell Int = __rtPtrToCell(edgeBufRaw);
-                                                match @tbl.edges {
-                                                    Some(earr) ->
-                                                        for (ei = @nd.edge_head, pos = 0) {
-                                                            if (ei >= 0 && pos < ec) {
-                                                                let e = __rtIndex(earr, ei);
-                                                                __rtIndex(eb, pos) <- @__rtIndex(narr, @e.dst_idx).addr;
-                                                                continue(@e.next, pos + 1)
-                                                            }
-                                                        },
-                                                    None -> (),
-                                                }
-                                            };
-                                            let outW2: Cell Int32 = __rtAlloca();
-                                            let outA2: Cell Int32 = __rtAlloca();
-                                            outW2 <- 0i32;
-                                            outA2 <- 0i32;
-                                            let okCont = callMtValidateContFn(
-                                                validateContFn, @nd.addr, @nd.desc_id, @nd.snap_ver,
-                                                edgeBufRaw, ec, outW2, outA2
-                                            );
-                                            if (ec > 0) c_free(Some(edgeBufRaw));
-                                            if (okCont == 0i32) snapshotValid <- false;
-                                            (@outW2 != 0i32, @outA2 != 0i32)
-                                        } else (false, false);
-                                    totalExt <- @totalExt + rcMtSideExternalRefs(eff, @nd.in_deg, curW, curAct)
-                                };
-                                continue(vi + 1)
-                            }
+                        let ufFind = (x0: Int) -> {
+                            let r = for (r = x0) {
+                                if (@__rtIndex(ufPar, r) != r) {
+                                    let p = @__rtIndex(ufPar, r);
+                                    __rtIndex(ufPar, r) <- @__rtIndex(ufPar, p);
+                                    continue(p)
+                                } else r
+                            };
+                            r
                         };
-
-                        if (rcMtSideCanBreakComponent(@minObs, @totalExt, @snapshotValid)) {
-                            // Compute weakly connected components among dead nodes (`live == 0`)
-                            // via union-find so independent cycles (e.g. a dead `MVar` AND a dead
-                            // inline-cell ADT self-cycle) are each broken cleanly by component!
-                            let parentRaw = match c_malloc(nNodes * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
-                            let ufPar: Cell Int = __rtPtrToCell(parentRaw);
-                            let brokeRaw = match c_calloc(nNodes, 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } };
-                            let compBroke: Cell Int = __rtPtrToCell(brokeRaw);
-                            for (ui0 = 0) {
-                                if (ui0 < nNodes) {
-                                    __rtIndex(ufPar, ui0) <- ui0;
-                                    continue(ui0 + 1)
-                                }
-                            };
-                            let ufFind = (x0: Int) -> {
-                                let r = for (r = x0) {
-                                    if (@__rtIndex(ufPar, r) != r) {
-                                        let p = @__rtIndex(ufPar, r);
-                                        __rtIndex(ufPar, r) <- @__rtIndex(ufPar, p);
-                                        continue(p)
-                                    } else r
-                                };
-                                r
-                            };
-                            match @tbl.edges {
-                                Some(earr) -> {
-                                    for (u = 0) {
-                                        if (u < nNodes) {
-                                            if (@__rtIndex(narr, u).live == 0i32) {
-                                                for (ei = (@__rtIndex(narr, u).edge_head)) {
-                                                    if (ei >= 0) {
-                                                        let e = __rtIndex(earr, ei);
-                                                        let v = @e.dst_idx;
-                                                        if (@__rtIndex(narr, v).live == 0i32) {
-                                                            let ru = ufFind(u);
-                                                            let rv = ufFind(v);
-                                                            if (ru != rv) __rtIndex(ufPar, ru) <- rv
-                                                        };
-                                                        continue(@e.next)
-                                                    }
+                        match @tbl.edges {
+                            Some(earr) -> {
+                                for (u = 0) {
+                                    if (u < nNodes) {
+                                        if (@__rtIndex(narr, u).live == 0i32) {
+                                            for (ei = (@__rtIndex(narr, u).edge_head)) {
+                                                if (ei >= 0) {
+                                                    let e = __rtIndex(earr, ei);
+                                                    let v = @e.dst_idx;
+                                                    if (@__rtIndex(narr, v).live == 0i32) {
+                                                        let ru = ufFind(u);
+                                                        let rv = ufFind(v);
+                                                        if (ru != rv) __rtIndex(ufPar, ru) <- rv
+                                                    };
+                                                    continue(@e.next)
                                                 }
-                                            };
-                                            continue(u + 1)
-                                        }
-                                    }
-                                },
-                                None -> (),
-                            };
-
-                            // Pass 1: Clear breakable edges in dead containers, `PtrCell`, and `PtrArray`.
-                            if (hasConc) {
-                                for (di = 0) {
-                                    if (di < nCand) {
-                                        let idx = @__rtIndex(candIdxs, di);
-                                        let nd = __rtIndex(narr, idx);
-                                        let cleared = i32ToInt(callMtClearContFn(
-                                            clearContFn, @nd.addr, @nd.desc_id,
-                                            __rtFnPtr(mtSidePushDropCb), __rtCellToPtr(dropWs)
-                                        ));
-                                        if (cleared > 0) {
-                                            __rtIndex(compBroke, ufFind(idx)) <- 1;
-                                            broken <- @broken + cleared
+                                            }
                                         };
-                                        continue(di + 1)
+                                        continue(u + 1)
                                     }
                                 }
-                            };
-                            for (mi = 0) {
-                                if (mi < nNodes) {
-                                    let nd = __rtIndex(narr, mi);
-                                    if (@nd.live == 0i32 && @nd.is_cont == 0i32) {
-                                        let p = __rtIntToPtr(@nd.addr);
-                                        let did = i32ToInt(@nd.desc_id);
-                                        if (did == rcDescPtrCell()) {
-                                            let slot: Cell (Option Ptr) = __rtPtrToCell(p);
-                                            match @slot {
-                                                Some(cp) -> {
-                                                    slot <- None;
-                                                    rcWorkPush(dropWs, cp);
-                                                    __rtIndex(compBroke, ufFind(mi)) <- 1;
-                                                    broken <- @broken + 1
+                            },
+                            None -> (),
+                        };
+                        for (gi = 0) {
+                            if (gi < nNodes) {
+                                if (@__rtIndex(narr, gi).live == 0i32) {
+                                    let root = ufFind(gi);
+                                    __rtIndex(compNext, gi) <- @__rtIndex(compHead, root);
+                                    __rtIndex(compHead, root) <- gi
+                                };
+                                continue(gi + 1)
+                            }
+                        };
+
+                        for (root = 0) {
+                            if (root < nNodes) {
+                                let hd = @__rtIndex(compHead, root);
+                                if (hd >= 0) {
+                                    // Gather this component's dead nodes and dead containers.
+                                    let (cNodes, cCand) = for (cur = hd, cn = 0, cc = 0) {
+                                        if (cur < 0) (cn, cc)
+                                        else {
+                                            __rtIndex(compNodes, cn) <- cur;
+                                            let nd = __rtIndex(narr, cur);
+                                            let nextCc = if (@nd.is_cont != 0i32) {
+                                                __rtIndex(candIdxs, cc) <- cur;
+                                                cc + 1
+                                            } else cc;
+                                            continue(@__rtIndex(compNext, cur), cn + 1, nextCc)
+                                        }
+                                    };
+                                    // Sort this component's containers by ascending address for canonical lock order.
+                                    for (sidx = 1) {
+                                        if (sidx < cCand) {
+                                            let keyIdx = @__rtIndex(candIdxs, sidx);
+                                            let keyAddr = @__rtIndex(narr, keyIdx).addr;
+                                            let slot = for (j = sidx) {
+                                                if (j == 0) j
+                                                else {
+                                                    let prevIdx = @__rtIndex(candIdxs, j - 1);
+                                                    if (__rtUGt(@__rtIndex(narr, prevIdx).addr, keyAddr)) {
+                                                        __rtIndex(candIdxs, j) <- prevIdx;
+                                                        continue(j - 1)
+                                                    } else j
+                                                }
+                                            };
+                                            __rtIndex(candIdxs, slot) <- keyIdx;
+                                            continue(sidx + 1)
+                                        }
+                                    };
+
+                                    if (hasConc) {
+                                        for (li = 0) {
+                                            if (li < cCand) {
+                                                let nd = __rtIndex(narr, @__rtIndex(candIdxs, li));
+                                                callMtLockContFn(lockContFn, @nd.addr, @nd.desc_id);
+                                                continue(li + 1)
+                                            }
+                                        }
+                                    };
+                                    rt_rc_mt_cycle_lock();
+
+                                    let minObs = cell 2147483647;
+                                    let totalExt = cell 0;
+                                    // Abort cleanly if ANY MT `Cell`/`MutArray`/inline-cell slot mutated since Step A!
+                                    let curSlotVer = rt_rc_mt_slot_mut_ver_locked();
+                                    let snapshotValid = cell (rcMtSideValidateNodeSnapshot(snapSlotVer, curSlotVer, true));
+                                    for (vi = 0) {
+                                        if (vi < cNodes) {
+                                            let nd = __rtIndex(narr, @__rtIndex(compNodes, vi));
+                                            let p = __rtIntToPtr(@nd.addr);
+                                            let rc32 = rcLoadCountAcquire(p);
+                                            let rawObs = if (rc32 < 0 && rc32 != -2147483648) (0 - rc32) else 0;
+                                            let eff = rcMtSideEffectiveRc(rawObs, @nd.pin_count);
+                                            if (eff < @minObs) minObs <- eff;
+                                            let (curW, curAct) =
+                                                if (@nd.is_cont != 0i32 && hasConc) {
+                                                    let ec = @nd.edge_count;
+                                                    let edgeBufRaw =
+                                                        if (ec > 0) match c_malloc(ec * 8) { Some(r) -> r, None -> { c_abort(); __rtIntToPtr(0) } }
+                                                        else __rtIntToPtr(0);
+                                                    if (ec > 0) {
+                                                        let eb: Cell Int = __rtPtrToCell(edgeBufRaw);
+                                                        match @tbl.edges {
+                                                            Some(earr) ->
+                                                                for (ei = @nd.edge_head, pos = 0) {
+                                                                    if (ei >= 0 && pos < ec) {
+                                                                        let e = __rtIndex(earr, ei);
+                                                                        __rtIndex(eb, pos) <- @__rtIndex(narr, @e.dst_idx).addr;
+                                                                        continue(@e.next, pos + 1)
+                                                                    }
+                                                                },
+                                                            None -> (),
+                                                        }
+                                                    };
+                                                    let outW2: Cell Int32 = __rtAlloca();
+                                                    let outA2: Cell Int32 = __rtAlloca();
+                                                    outW2 <- 0i32;
+                                                    outA2 <- 0i32;
+                                                    let okCont = callMtValidateContFn(
+                                                        validateContFn, @nd.addr, @nd.desc_id, @nd.snap_ver,
+                                                        edgeBufRaw, ec, outW2, outA2
+                                                    );
+                                                    if (ec > 0) c_free(Some(edgeBufRaw));
+                                                    if (okCont == 0i32) snapshotValid <- false;
+                                                    (@outW2 != 0i32, @outA2 != 0i32)
+                                                } else (false, false);
+                                            totalExt <- @totalExt + rcMtSideExternalRefs(eff, @nd.in_deg, curW, curAct);
+                                            continue(vi + 1)
+                                        }
+                                    };
+
+                                    if (rcMtSideCanBreakComponent(@minObs, @totalExt, @snapshotValid)) {
+                                        let compBroke = cell false;
+
+                                        // Pass 1: Clear breakable edges in dead containers, `PtrCell`, and `PtrArray`
+                                        // belonging to this component.
+                                        if (hasConc) {
+                                            for (di = 0) {
+                                                if (di < cCand) {
+                                                    let idx = @__rtIndex(candIdxs, di);
+                                                    let nd = __rtIndex(narr, idx);
+                                                    let cleared = i32ToInt(callMtClearContFn(
+                                                        clearContFn, @nd.addr, @nd.desc_id,
+                                                        __rtFnPtr(mtSidePushDropCb), __rtCellToPtr(dropWs)
+                                                    ));
+                                                    if (cleared > 0) {
+                                                        compBroke <- true;
+                                                        broken <- @broken + cleared
+                                                    };
+                                                    continue(di + 1)
+                                                }
+                                            }
+                                        };
+                                        for (mi = 0) {
+                                            if (mi < cNodes) {
+                                                let nd = __rtIndex(narr, @__rtIndex(compNodes, mi));
+                                                if (@nd.is_cont == 0i32) {
+                                                    let p = __rtIntToPtr(@nd.addr);
+                                                    let did = i32ToInt(@nd.desc_id);
+                                                    if (did == rcDescPtrCell()) {
+                                                        let slot: Cell (Option Ptr) = __rtPtrToCell(p);
+                                                        match @slot {
+                                                            Some(cp) -> {
+                                                                slot <- None;
+                                                                rcWorkPush(dropWs, cp);
+                                                                compBroke <- true;
+                                                                broken <- @broken + 1
+                                                            },
+                                                            None -> (),
+                                                        }
+                                                    } else if (did == rcDescPtrArray()) {
+                                                        let lenCell: Cell Int = __rtPtrToCell(p);
+                                                        let alen = @lenCell;
+                                                        let elems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(@nd.addr + 8));
+                                                        for (ai = 0) {
+                                                            if (ai < alen) {
+                                                                match @__rtIndex(elems, ai) {
+                                                                    Some(cp) -> {
+                                                                        __rtIndex(elems, ai) <- None;
+                                                                        rcWorkPush(dropWs, cp);
+                                                                        compBroke <- true;
+                                                                        broken <- @broken + 1
+                                                                    },
+                                                                    None -> (),
+                                                                };
+                                                                continue(ai + 1)
+                                                            }
+                                                        }
+                                                    }
+                                                };
+                                                continue(mi + 1)
+                                            }
+                                        };
+
+                                        // Pass 2: If this dead component had zero clearable container/`PtrCell`/`PtrArray`
+                                        // edges, it is a pure inline-cell ADT / closure cycle. Free ONLY cyclic-scannable
+                                        // nodes (`rcMtCycleCanDirectFreeDesc`) and push outgoing edges to non-`deadWs`
+                                        // targets onto `dropWs` so their real destructors run in Phase 2.
+                                        if (!@compBroke) {
+                                            for (wi = 0) {
+                                                if (wi < cNodes) {
+                                                    let nd = __rtIndex(narr, @__rtIndex(compNodes, wi));
+                                                    if (@nd.is_cont == 0i32
+                                                        && rcMtCycleCanDirectFreeDesc(i32ToInt(@nd.desc_id))) {
+                                                        let p = __rtIntToPtr(@nd.addr);
+                                                        let _ = rcMtCycleUnregisterLocked(p);
+                                                        nd.in_dead_free <- 1i32;
+                                                        rcWorkPush(deadWs, p);
+                                                        let pn0 = @pinWs.len;
+                                                        for (pk = 0) {
+                                                            if (pk < pn0) {
+                                                                if (__rtPtrToInt(@__rtIndex(@pinWs.items, pk)) == @nd.addr) {
+                                                                    __rtIndex(@pinWs.items, pk) <- __rtIntToPtr(0)
+                                                                };
+                                                                continue(pk + 1)
+                                                            }
+                                                        };
+                                                        compBroke <- true;
+                                                        broken <- @broken + 1
+                                                    };
+                                                    continue(wi + 1)
+                                                }
+                                            };
+                                            match @tbl.edges {
+                                                Some(earr) -> {
+                                                    for (ci2 = 0) {
+                                                        if (ci2 < cNodes) {
+                                                            let nd = __rtIndex(narr, @__rtIndex(compNodes, ci2));
+                                                            if (@nd.in_dead_free != 0i32) {
+                                                                for (ei = (@nd.edge_head)) {
+                                                                    if (ei >= 0) {
+                                                                        let e = __rtIndex(earr, ei);
+                                                                        let vnd = __rtIndex(narr, @e.dst_idx);
+                                                                        if (@vnd.in_dead_free == 0i32) {
+                                                                            rcWorkPush(dropWs, __rtIntToPtr(@vnd.addr))
+                                                                        };
+                                                                        continue(@e.next)
+                                                                    }
+                                                                }
+                                                            };
+                                                            continue(ci2 + 1)
+                                                        }
+                                                    }
                                                 },
                                                 None -> (),
                                             }
-                                        } else if (did == rcDescPtrArray()) {
-                                            let lenCell: Cell Int = __rtPtrToCell(p);
-                                            let alen = @lenCell;
-                                            let elems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(@nd.addr + 8));
-                                            for (ai = 0) {
-                                                if (ai < alen) {
-                                                    match @__rtIndex(elems, ai) {
-                                                        Some(cp) -> {
-                                                            __rtIndex(elems, ai) <- None;
-                                                            rcWorkPush(dropWs, cp);
-                                                            __rtIndex(compBroke, ufFind(mi)) <- 1;
-                                                            broken <- @broken + 1
-                                                        },
-                                                        None -> (),
-                                                    };
-                                                    continue(ai + 1)
-                                                }
-                                            }
+                                        };
+                                        if (@compBroke) {
+                                            brokenDeadNodes <- @brokenDeadNodes + cNodes
                                         }
                                     };
-                                    continue(mi + 1)
-                                }
-                            };
 
-                            // Pass 2: Any dead component with zero clearable container/`PtrCell`/`PtrArray`
-                            // edges is a pure inline-cell ADT / closure cycle. Free ONLY cyclic-scannable
-                            // nodes (`rcMtNeedsChildScan(did)`); push ALL outgoing edges to non-`deadWs`
-                            // targets (including `Task` desc=6, `ForeignPtr` desc=3, `Cancel`, `EffCont`,
-                            // `Noscan`, and live nodes) to `dropWs` so their real destructors run!
-                            for (wi = 0) {
-                                if (wi < nNodes) {
-                                    let nd = __rtIndex(narr, wi);
-                                    if (@nd.live == 0i32 && @nd.is_cont == 0i32
-                                        && @__rtIndex(compBroke, ufFind(wi)) == 0
-                                        && rcMtCycleCanDirectFreeDesc(i32ToInt(@nd.desc_id))) {
-                                        let p = __rtIntToPtr(@nd.addr);
-                                        rcMtCycleUnregisterLocked(p);
-                                        nd.in_dead_free <- 1i32;
-                                        rcWorkPush(deadWs, p);
-                                        let pn0 = @pinWs.len;
-                                        for (pk = 0) {
-                                            if (pk < pn0) {
-                                                if (__rtPtrToInt(@__rtIndex(@pinWs.items, pk)) == @nd.addr) {
-                                                    __rtIndex(@pinWs.items, pk) <- __rtIntToPtr(0)
-                                                };
-                                                continue(pk + 1)
+                                    rt_rc_mt_cycle_unlock();
+                                    if (hasConc) {
+                                        for (ui = (cCand - 1)) {
+                                            if (ui >= 0) {
+                                                let nd = __rtIndex(narr, @__rtIndex(candIdxs, ui));
+                                                callMtUnlockContFn(unlockContFn, @nd.addr, @nd.desc_id);
+                                                continue(ui - 1)
                                             }
-                                        };
-                                        broken <- @broken + 1
-                                    };
-                                    continue(wi + 1)
-                                }
-                            };
-                            match @tbl.edges {
-                                Some(earr) -> {
-                                    for (ui2 = 0) {
-                                        if (ui2 < nNodes) {
-                                            let nd = __rtIndex(narr, ui2);
-                                            if (@nd.in_dead_free != 0i32) {
-                                                for (ei = (@nd.edge_head)) {
-                                                    if (ei >= 0) {
-                                                        let e = __rtIndex(earr, ei);
-                                                        let vnd = __rtIndex(narr, @e.dst_idx);
-                                                        if (@vnd.in_dead_free == 0i32) {
-                                                            rcWorkPush(dropWs, __rtIntToPtr(@vnd.addr))
-                                                        };
-                                                        continue(@e.next)
-                                                    }
-                                                }
-                                            };
-                                            continue(ui2 + 1)
                                         }
                                     }
-                                },
-                                None -> (),
-                            };
-
-                            c_free(Some(parentRaw));
-                            c_free(Some(brokeRaw))
+                                };
+                                continue(root + 1)
+                            }
                         };
 
-                        rt_rc_mt_cycle_unlock();
-                        if (hasConc) {
-                            for (ui = (nCand - 1)) {
-                                if (ui >= 0) {
-                                    let nd = __rtIndex(narr, @__rtIndex(candIdxs, ui));
-                                    callMtUnlockContFn(unlockContFn, @nd.addr, @nd.desc_id);
-                                    continue(ui - 1)
-                                }
-                            }
-                        }
+                        c_free(Some(parentRaw));
+                        c_free(Some(headRaw));
+                        c_free(Some(nextRaw));
+                        c_free(Some(compNodesRaw));
+                        c_free(Some(candRaw))
                     };
-                    c_free(Some(candRaw))
+                    let rawLive = nNodes - @brokenDeadNodes;
+                    liveGraphNodes <-
+                        if (rawLive < 0) 0
+                        else if (rawLive > 1073741824) 1073741824
+                        else rawLive
                 },
                 None -> (),
             };
@@ -1437,38 +1508,198 @@ def rcCollectMtGraphImpl(
         match @tbl.nodes { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
         match @tbl.buckets { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
         match @tbl.edges { Some(a) -> c_free(Some(__rtCellToPtr(a))), None -> () };
-
-        // Step F: Drop detached payloads & temporary pins, and free dead cyclic shells OUTSIDE all locks.
-        let dn = @dropWs.len;
-        for (di2 = 0) {
-            if (di2 < dn) {
-                rt_rc_drop_mt_slow(@__rtIndex(@dropWs.items, di2));
-                continue(di2 + 1)
-            }
-        };
-        rcWorkFree(dropWs);
-
-        let pn = @pinWs.len;
-        for (pi2 = 0) {
-            if (pi2 < pn) {
-                let p = @__rtIndex(@pinWs.items, pi2);
-                if (rcIsValidHeapPtr(p)) rt_rc_drop_mt_slow(p);
-                continue(pi2 + 1)
-            }
-        };
-        rcWorkFree(pinWs);
-
-        let fn = @deadWs.len;
-        for (fi2 = 0) {
-            if (fi2 < fn) {
-                let p = @__rtIndex(@deadWs.items, fi2);
-                if (rcIsValidHeapPtr(p)) rt_rc_free_raw(p);
-                continue(fi2 + 1)
-            }
-        };
-        rcWorkFree(deadWs);
-        @broken
+        (@broken, @liveGraphNodes)
     }
+
+def rcMtReleaseExclusiveAfterGraph(
+    tOpt: Option (Cell RcThreadState),
+    broken: Int,
+    liveGraphNodes: Int
+): Int = {
+    let _ = __rtAtomicFetchAdd(gRcMtCyclePassCount(), 1, rcOrdRelaxed());
+    let muOpt = rcMtPacingLock();
+    let base = rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()));
+    let liveRoots = rcMtTotalRootCount();
+    let liveNodesSafe =
+        if (liveGraphNodes < 0) 0
+        else if (liveGraphNodes > 1073741824) 1073741824
+        else liveGraphNodes;
+    let curEp = @gRcMtCyclePublishEpoch();
+    let epSafe = if (curEp < 0 || curEp >= 1073741823) 0 else curEp;
+    let (nextHw, nextFloor, nextEp) =
+        rcMtCyclePublishAfterGraph(base, liveRoots, liveNodesSafe, epSafe);
+    gRcMtCycleLiveWorkFloor() <- nextFloor;
+    gRcMtCyclePublishEpoch() <- nextEp;
+    __rtAtomicStore(gRcMtCycleHighWater(), nextHw, rcOrdRelease());
+    rcMtPacingUnlock(muOpt);
+    if (broken > 0) {
+        let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), broken, rcOrdRelaxed());
+        ()
+    };
+    match tOpt {
+        Some(t) -> t.mt_cycle_collecting <- 0i32,
+        None -> (),
+    };
+    __rtAtomicStore(gRcMtCycleCollecting(), 0i32, rcOrdRelease());
+    nextEp
+}
+
+pub def rcMtShrinkHighWaterIfNeeded(): Void =
+    if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) != 0i32) {
+        let base = rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()));
+        let curRoots0 = rcMtTotalRootCount();
+        let curHw0 = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+        if ((curRoots0 == 0 && curHw0 > base) || (curHw0 > base * 2 && curRoots0 * 4 < curHw0)) {
+            let muOpt = rcMtPacingLock();
+            let curRoots = rcMtTotalRootCount();
+            let curHw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdRelaxed());
+            let curFloorRaw = @gRcMtCycleLiveWorkFloor();
+            let curFloor =
+                if (curRoots == 0) 0
+                else if (curFloorRaw < 0) 0
+                else if (curFloorRaw > 1073741824) 1073741824
+                else curFloorRaw;
+            if (curHw >= base && curHw <= 1074790400) {
+                let nextHw = rcMtCycleHighWaterOnShrink(base, curRoots, curHw, curFloor);
+                gRcMtCycleLiveWorkFloor() <- curFloor;
+                __rtAtomicStore(gRcMtCycleHighWater(), nextHw, rcOrdRelease())
+            };
+            rcMtPacingUnlock(muOpt)
+        }
+    }
+
+// Epoch-guarded post-Phase-2 pacing adjustment under `gRcMtPacingMu`:
+// delegates directly to verified `rcMtCycleAdjustAfterDrops`. If any nested or concurrent
+// collection pass advanced `gRcMtCyclePublishEpoch` while this pass executed Phase-2 user
+// callbacks, the stale pass leaves `(highWater, liveWorkFloor)` strictly untouched.
+def rcMtAdjustHighWaterAfterDrops(liveGraphNodes: Int, myEpoch: Int): Void =
+    if (myEpoch >= 1) {
+        let muOpt = rcMtPacingLock();
+        let base = rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()));
+        let curEp = @gRcMtCyclePublishEpoch();
+        let curHw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdRelaxed());
+        let curFloorRaw = @gRcMtCycleLiveWorkFloor();
+        let curFloor =
+            if (curFloorRaw < 0) 0
+            else if (curFloorRaw > 1073741824) 1073741824
+            else curFloorRaw;
+        let liveNodesSafe =
+            if (liveGraphNodes < 0) 0
+            else if (liveGraphNodes > 1073741824) 1073741824
+            else liveGraphNodes;
+        let postRoots = rcMtTotalRootCount();
+        if (curEp >= myEpoch && curEp <= 1073741824 && curHw >= base && curHw <= 1074790400) {
+            let (nextHw, nextFloor) =
+                rcMtCycleAdjustAfterDrops(base, postRoots, liveNodesSafe, myEpoch, curEp, curHw, curFloor);
+            gRcMtCycleLiveWorkFloor() <- nextFloor;
+            __rtAtomicStore(gRcMtCycleHighWater(), nextHw, rcOrdRelease())
+        };
+        rcMtPacingUnlock(muOpt)
+    }
+
+// Two-phase MT side-table collector driven by verified `rcMtCycleNextPhaseStep`:
+//   Phase 1 (`McpExclusiveGraph`): runs Steps A-E (`rcCollectMtGraphBreakPhase`) and
+//     pure raw slab frees (`deadWs`, zero user callbacks) while holding `gRcMtCycleCollecting`.
+//   Transition (`McsReleaseExclusive`): atomically publishes `(highWater, liveWorkFloor, epoch)`
+//     via `rcMtCyclePublishAfterGraph`, then releases BOTH `t.mt_cycle_collecting` and
+//     `gRcMtCycleCollecting` strictly before any user drop.
+//   Phase 2 (`McpPostReleaseDrop`): drains `dropWs` & `pinWs` via `rt_rc_drop_mt_slow`
+//     outside the global exclusive flag so `ForeignPtr` callbacks may freely `spawn`,
+//     `await`, or call `sys.rc.collectCycles()` on any thread without mutual waiting,
+//     then performs epoch-guarded post-drop calibration via `rcMtCycleAdjustAfterDrops`.
+def rcCollectMtGraphImpl(
+    hasConc: Bool,
+    seedContsFn: Ptr,
+    scanContFn: Ptr,
+    lockContFn: Ptr,
+    unlockContFn: Ptr,
+    validateContFn: Ptr,
+    clearContFn: Ptr
+): Int = {
+    let pinBuf: Cell Ptr = __rtAllocaArray(64);
+    let pinWs: Cell RcWorkStack = __rtAlloca();
+    initWorkStack(pinWs, pinBuf);
+    let dropBuf: Cell Ptr = __rtAllocaArray(64);
+    let dropWs: Cell RcWorkStack = __rtAlloca();
+    initWorkStack(dropWs, dropBuf);
+    let deadBuf: Cell Ptr = __rtAllocaArray(64);
+    let deadWs: Cell RcWorkStack = __rtAlloca();
+    initWorkStack(deadWs, deadBuf);
+
+    let tOpt = @tlsRcThreadState();
+    let initHeld = match tOpt {
+        Some(t) -> @t.mt_cycle_collecting != 0i32,
+        None -> false,
+    };
+    let initPhase = if (initHeld) McpExclusiveGraph else McpIdle;
+    let broken = cell 0;
+    let liveGraphNodes = cell 0;
+    let publishedEpoch = cell 0;
+
+    for (phase = initPhase, graphBroken = false, held = initHeld) {
+        let hasPending = @dropWs.len > 0 || @pinWs.len > 0;
+        let (act, nextPhase, nextHeld) =
+            rcMtCycleNextPhaseStep(phase, graphBroken, held, hasPending);
+        match act {
+            McsRunGraphBreak -> {
+                if (hasConc || rcMtCycleCount() > 0) {
+                    let (b, liveN) = rcCollectMtGraphBreakPhase(
+                        hasConc, seedContsFn, scanContFn, lockContFn, unlockContFn,
+                        validateContFn, clearContFn, pinWs, dropWs, deadWs
+                    );
+                    broken <- b;
+                    liveGraphNodes <- liveN
+                };
+                let fn = @deadWs.len;
+                for (fi2 = 0) {
+                    if (fi2 < fn) {
+                        let p = @__rtIndex(@deadWs.items, fi2);
+                        if (rcIsValidHeapPtr(p)) rt_rc_free_raw(p);
+                        continue(fi2 + 1)
+                    }
+                };
+                rcWorkFree(deadWs);
+                deadWs.len <- 0;
+                continue(nextPhase, true, nextHeld)
+            },
+            McsReleaseExclusive -> {
+                publishedEpoch <- rcMtReleaseExclusiveAfterGraph(tOpt, @broken, @liveGraphNodes);
+                continue(nextPhase, graphBroken, nextHeld)
+            },
+            McsRunUserDrops -> {
+                let dn = @dropWs.len;
+                for (di2 = 0) {
+                    if (di2 < dn) {
+                        rt_rc_drop_mt_slow(@__rtIndex(@dropWs.items, di2));
+                        continue(di2 + 1)
+                    }
+                };
+                rcWorkFree(dropWs);
+                dropWs.len <- 0;
+
+                let pn = @pinWs.len;
+                for (pi2 = 0) {
+                    if (pi2 < pn) {
+                        let p = @__rtIndex(@pinWs.items, pi2);
+                        if (rcIsValidHeapPtr(p)) rt_rc_drop_mt_slow(p);
+                        continue(pi2 + 1)
+                    }
+                };
+                rcWorkFree(pinWs);
+                pinWs.len <- 0;
+
+                rcMtAdjustHighWaterAfterDrops(@liveGraphNodes, @publishedEpoch);
+                continue(nextPhase, graphBroken, nextHeld)
+            },
+            McsComplete -> {
+                rcWorkFree(dropWs);
+                rcWorkFree(pinWs);
+                ()
+            },
+        }
+    };
+    @broken
+}
 
 pub extern "rc_mt_collect_with_hooks" def rt_rc_mt_collect_with_hooks(
     seedContsFn: Ptr,
@@ -1485,30 +1716,249 @@ def rcCollectMtCellCyclesStandalone(): Int = {
     rcCollectMtGraphImpl(false, z, z, z, z, z, z)
 }
 
+def rcRunMtCycleCollectEx(blocking: Bool): (Int, Bool) = {
+    rcCycleEnsureConfig();
+    let t = rcGetTls();
+    let acquired = for () {
+        let curGlobal = __rtAtomicLoad(gRcMtCycleCollecting(), rcOrdAcquire()) != 0i32;
+        match rcMtCycleEnterAction(
+            blocking,
+            @t.mt_cycle_collecting != 0i32,
+            curGlobal,
+            @t.drop_draining != 0i32,
+            @t.cycle_collecting != 0i32
+        ) {
+            MceSkip -> false,
+            MceWaitGlobal -> {
+                c_thread_yield();
+                continue()
+            },
+            MceEnterExclusive ->
+                if (__rtAtomicCas(gRcMtCycleCollecting(), 0i32, 1i32, rcOrdAcqRel(), rcOrdAcquire())) {
+                    true
+                } else if (blocking) {
+                    c_thread_yield();
+                    continue()
+                } else {
+                    false
+                },
+        }
+    };
+    if (!acquired) (0, false)
+    else {
+        t.mt_cycle_collecting <- 1i32;
+        let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
+        let mtReclaimed =
+            if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
+            else rcCollectMtCellCyclesStandalone();
+        // Safety fallback if a custom hook returned without invoking `rcCollectMtGraphImpl`.
+        if (@t.mt_cycle_collecting != 0i32) {
+            let _ = rcMtReleaseExclusiveAfterGraph(Some(t), mtReclaimed, 0);
+            ()
+        };
+        (mtReclaimed, true)
+    }
+}
+
+def rcRunMtCycleCollect(blocking: Bool): Int = {
+    let (mtReclaimed, _) = rcRunMtCycleCollectEx(blocking);
+    mtReclaimed
+}
+
+def rcMtAutoThresholdPendingRaw(): Bool = {
+    rcCycleEnsureConfig();
+    let total = rcMtTotalRootCount();
+    let hwRaw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+    let hw = if (hwRaw >= 1) hwRaw else 1;
+    rcMtCycleShouldAutoTrigger(total, hw, false, false, false)
+}
+
+pub def rcMaybeAutoCollectMt(): Void = {
+    rcCycleEnsureConfig();
+    let total = rcMtTotalRootCount();
+    let hwRaw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+    let hw = if (hwRaw >= 1) hwRaw else 1;
+    let isCol = __rtAtomicLoad(gRcMtCycleCollecting(), rcOrdAcquire()) != 0i32;
+    let (drpDrn, stCol, mtCol) = match @tlsRcThreadState() {
+        Some(t) -> (@t.drop_draining != 0i32, @t.cycle_collecting != 0i32, @t.mt_cycle_collecting != 0i32),
+        None -> (false, false, false),
+    };
+    if (!mtCol && rcMtCycleShouldAutoTrigger(total, hw, isCol, drpDrn, stCol)) {
+        let _ = rcRunMtCycleCollect(false);
+        ()
+    }
+}
+
+// Complete all deferred-drop, ST cycle, and pending automatic MT cycle work strictly
+// BEFORE releasing a worker's `mt_active` lease (`rc_mt_active_dec`), driven directly by
+// verified `rcWorkerQuiesceWithMtStep` with unmasked `mtAutoPending`, remaining budget
+// `mtBudgetRem`, and active peer-collector status `otherCollectorActive`:
+//   - Returns `0i32` when ready for release, deferred to an outer frame, or handed off
+//     to an active peer collector holding `gRcMtCycleCollecting`.
+//   - Returns `1i32` (`WfqHandoffBudgetExceeded`) when per-quiesce MT budget reaches 0
+//     while real pending MT roots remain and no peer collector is active, instructing the
+//     pool caller to transfer its `mt_active` lease 1-to-1 to a continuation task.
+def rcQuiesceThreadQueuesWithMt(t: Cell RcThreadState): Int32 = {
+    for (mtBudgetRem = rcWorkerQuiesceMaxMtPasses(), mtContended = false) {
+        let rawPending = rcMtAutoThresholdPendingRaw();
+        let otherActive =
+            mtContended
+            || (@t.mt_cycle_collecting == 0i32
+                && __rtAtomicLoad(gRcMtCycleCollecting(), rcOrdAcquire()) != 0i32);
+        match rcWorkerQuiesceWithMtStep(
+            @t.drop_q_len,
+            @t.purple_len,
+            @t.drop_draining != 0i32,
+            @t.cycle_collecting != 0i32,
+            @t.mt_cycle_collecting != 0i32,
+            rawPending,
+            mtBudgetRem,
+            otherActive
+        ) {
+            WfqDrainDrops -> {
+                let _ = rcDropDrainAll(t);
+                continue(mtBudgetRem, mtContended)
+            },
+            WfqCollectCycles -> {
+                let prevLen = @t.purple_len;
+                let reclaimed = rcCollectCyclesLocal(t, true);
+                if (reclaimed > 0 || @t.purple_len < prevLen || @t.drop_q_len > 0) {
+                    continue(mtBudgetRem, mtContended)
+                } else 0i32
+            },
+            WfqCollectMtCycles -> {
+                let (_, didRun) = rcRunMtCycleCollectEx(false);
+                continue(mtBudgetRem - 1, !didRun)
+            },
+            WfqHandedOffToCollector -> 0i32,
+            WfqHandoffBudgetExceeded -> 1i32,
+            WfqDeferReentry -> 0i32,
+            WfqReadyForRelease -> 0i32,
+        }
+    }
+}
+
+pub extern "rc_quiesce_thread_queues_ex" def rt_rc_quiesce_thread_queues_ex(): Int32 = {
+    rcEnsureRuntimeHooks();
+    match @tlsRcThreadState() {
+        Some(t) -> rcQuiesceThreadQueuesWithMt(t),
+        None -> {
+            rcMaybeAutoCollectMt();
+            0i32
+        },
+    }
+}
+
+pub extern "rc_quiesce_thread_queues" def rt_rc_quiesce_thread_queues(): Void = {
+    let _ = rt_rc_quiesce_thread_queues_ex();
+    ()
+}
+
+pub extern "rc_mt_cycle_pass_count" def rt_rc_mt_cycle_pass_count(): Int =
+    __rtAtomicLoad(gRcMtCyclePassCount(), rcOrdAcquire())
+
+pub extern "rc_mt_cycle_high_water" def rt_rc_mt_cycle_high_water(): Int = {
+    rcCycleEnsureConfig();
+    __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire())
+}
+
+pub extern "rc_mt_total_root_count" def rt_rc_mt_total_root_count(): Int =
+    rcMtTotalRootCount()
+
+pub extern "rc_mt_active_count" def rt_rc_mt_active_count(): Int =
+    i32ToInt(__rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()))
+
+def rcBindRuntimeHooksOnce(): Void = {
+    rcDropEnsureConfig();
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
+    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
+    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
+    __rtAtomicStore(gRcMtAutoCheckHook(), rcFnPtrToAddr(__rtFnPtr(rcMaybeAutoCollectMt)), rcOrdRelease());
+    __rtAtomicStore(gRcMtShrinkHook(), rcFnPtrToAddr(__rtFnPtr(rcMtShrinkHighWaterIfNeeded)), rcOrdRelease());
+    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
+}
+
+pub def rcEnsureRuntimeHooks(): Void =
+    if (__rtExpect(__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32, false)) {
+        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
+    }
+
+pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
+    rcEnsureRuntimeHooks();
+    rcPossibleRootImpl(payloadOpt)
+}
+
+pub extern "rc_mt_note_conc_root_added" def rt_rc_mt_note_conc_root_added(): Void = {
+    rcEnsureRuntimeHooks();
+    let _ = __rtAtomicFetchAdd(gRcConcCycleMirror(), 1, rcOrdAcqRel());
+    rcMaybeAutoCollectMt()
+}
+
+pub extern "rc_mt_note_conc_root_removed" def rt_rc_mt_note_conc_root_removed(): Void = {
+    let _ = __rtAtomicFetchAdd(gRcConcCycleMirror(), -1, rcOrdAcqRel());
+    rcMtShrinkHighWaterIfNeeded()
+}
+
+pub extern "rc_thread_idle_reclaim" def rt_rc_thread_idle_reclaim(fullCycles: Int32): Void = {
+    rcEnsureRuntimeHooks();
+    match @tlsRcThreadState() {
+        Some(t) -> {
+            if (fullCycles != 0i32) {
+                let _ = rcQuiesceThreadQueuesWithMt(t);
+                ()
+            } else {
+                if (@t.drop_q_len > 0) {
+                    let _ = rcDropDrainAll(t);
+                    ()
+                };
+                if (@t.purple_len > 0) {
+                    let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
+                    let nSince =
+                        if (@t.purple_new_since_cc < 0) 0
+                        else if (@t.purple_new_since_cc > rcCycleMaxBudget()) rcCycleMaxBudget()
+                        else @t.purple_new_since_cc;
+                    let nWait =
+                        if (@t.cycle_next_wait < 0) 0
+                        else if (@t.cycle_next_wait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                        else @t.cycle_next_wait;
+                    let dqLen = if (@t.drop_q_len > 0) @t.drop_q_len else 0;
+                    let lastExcess = @t.cycle_last_excess_live != 0i32;
+                    if (rcCycleShouldIdleStep(pLen, nSince, nWait, lastExcess, @t.cycle_collecting != 0i32, @t.drop_draining != 0i32, dqLen)) {
+                        let _ = rcCollectCyclesLocal(t, false);
+                        if (@t.drop_q_len > 0) {
+                            let _ = rcDropDrainAll(t);
+                            ()
+                        }
+                    }
+                };
+                rcMaybeAutoCollectMt();
+                if (@t.drop_q_len > 0) {
+                    let _ = rcDropDrainAll(t);
+                    ()
+                }
+            }
+        },
+        None -> rcMaybeAutoCollectMt(),
+    }
+}
+
 pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
     rcEnsureRuntimeHooks();
     let stReclaimed = match @tlsRcThreadState() {
         Some(t) -> rcCollectCyclesLocal(t, true),
         None -> 0,
     };
-    let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
-    let mtReclaimed =
-        if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
-        else rcCollectMtCellCyclesStandalone();
+    let mtReclaimed = rcRunMtCycleCollect(true);
     let extraSt =
-        if (mtReclaimed > 0) {
-            match @tlsRcThreadState() {
-                Some(t) -> {
+        match @tlsRcThreadState() {
+            Some(t) ->
+                if (mtReclaimed > 0 || @t.drop_q_len > 0 || @t.purple_len > 0) {
                     let _ = rcDropDrainAll(t);
                     rcCollectCyclesLocal(t, true)
-                },
-                None -> 0,
-            }
-        } else 0;
-    if (mtReclaimed > 0) {
-        let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), mtReclaimed, rcOrdRelaxed());
-        ()
-    };
+                } else 0,
+            None -> 0,
+        };
     stReclaimed + mtReclaimed + extraSt
 }
 

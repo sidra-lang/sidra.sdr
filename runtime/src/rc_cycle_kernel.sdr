@@ -72,6 +72,11 @@ pub def rcCycleDefaultBudget(): Int = 256
 pub def rcCycleMaxBudget(): Int = 1048576
 pub def rcCycleMaxAdaptiveWait(): Int = 262144
 
+// MT Side-Table Cycle Collector auto-trigger pacing constants
+pub def rcMtCycleDefaultThreshold(): Int = 64
+pub def rcMtCycleMaxThreshold(): Int = 1048576
+pub def rcMtCycleMaxStepWait(): Int = 262144
+
 // ============================================================================
 // 2. Disjoint Upper-32-Bit `meta32` Bit-Field Kernels (Zero Overlap with `rc`)
 // ============================================================================
@@ -549,6 +554,24 @@ pub verified def rcCycleFifoShiftSrcIdx(dstPos: Int, curLen: Int, takeN: Int): I
 //      returns `0`, enabling bounded backlog contraction on both new pushes and buffered touches.
 //   3. Productive Steady State (`excessLive == 0 && curLenAfter < baseThreshold`):
 //      returns `min(budget, baseThreshold) >= 1`, exiting Drain Mode into incremental stepping.
+// Excess surviving live-graph `ScanBlack` steps beyond the 4x logical-white credit:
+// single source of truth shared by `rcCycleNextWait` and `rcCollectCyclesLocal` so
+// idle-transition cooldown gating and adaptive wait computation always agree on the
+// exact boundary (`scanBlackSteps > logicalWhiteCount * 4`).
+pub verified def rcCycleExcessLiveSteps(
+    scanBlackSteps: Int,
+    logicalWhiteCount: Int
+): Int
+    requires scanBlackSteps >= 0 && scanBlackSteps <= 1048576
+    requires logicalWhiteCount >= 0 && logicalWhiteCount <= 1048576
+    ensures r -> r >= 0 && r <= scanBlackSteps
+        && ((scanBlackSteps > logicalWhiteCount * 4) <==> r > 0)
+        && ((scanBlackSteps > logicalWhiteCount * 4) ==> r == scanBlackSteps - logicalWhiteCount * 4)
+= {
+    let credit = logicalWhiteCount * 4;
+    if (scanBlackSteps > credit) scanBlackSteps - credit else 0
+}
+
 pub verified def rcCycleNextWait(
     baseThreshold: Int,
     budget: Int,
@@ -576,8 +599,7 @@ pub verified def rcCycleNextWait(
             ==> r == (if (baseThreshold > 262144) baseThreshold else 262144))
 = {
     let maxAdapt = if (baseThreshold > 262144) baseThreshold else 262144;
-    let credit = logicalWhiteCount * 4;
-    let excessLive = if (scanBlackSteps > credit) scanBlackSteps - credit else 0;
+    let excessLive = rcCycleExcessLiveSteps(scanBlackSteps, logicalWhiteCount);
     if (excessLive > 0) {
         if (excessLive * 2 >= maxAdapt) maxAdapt
         else excessLive * 2
@@ -669,6 +691,342 @@ pub verified def rcMtSideCanBreakComponent(
         ((!reverified || totalExtRefs > 0 || minObsRc == 0) ==> !r)
         && (r <==> (minObsRc >= 1 && totalExtRefs == 0 && reverified))
 = minObsRc >= 1 && totalExtRefs == 0 && reverified
+
+// Clamp base threshold for automatic MT side-table cycle collection into `[1, 1048576]`.
+pub verified def rcMtCycleThresholdClamp(req: Int): Int
+    ensures r -> r >= 1 && r <= 1048576
+        && (req <= 0 ==> r == 1)
+        && (req >= 1048576 ==> r == 1048576)
+        && (req >= 1 && req <= 1048576 ==> r == req)
+= if (req <= 0) 1
+    else if (req > 1048576) 1048576
+    else req
+
+// Adaptive high-water mark computed after an MT cycle collection pass leaves `liveRoots`
+// surviving roots and traversed `liveGraphNodes` surviving reachable heap nodes:
+//   workBasis = max(liveRoots, liveGraphNodes)
+//   step = clamp(max(baseThreshold, workBasis), baseThreshold, max(baseThreshold, 262144))
+//   highWater = liveRoots + step
+// Guarantees:
+//   1. Strictly above current live roots (`r >= liveRoots + baseThreshold`), preventing immediate re-trigger.
+//   2. Amortized O(1) scan cost per newly registered MT root even when a single live MVar/Chan/Actor
+//      retains a large reachable heap graph (`r >= liveRoots + min(liveGraphNodes, maxStep)`).
+//   3. Bounded growth headroom (`r <= liveRoots + max(baseThreshold, 262144)`), guaranteeing
+//      leaking MT cycles are reclaimed within bounded memory.
+pub verified def rcMtCycleHighWaterAfterCollect(
+    baseThreshold: Int,
+    liveRoots: Int,
+    liveGraphNodes: Int
+): Int
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires liveRoots >= 0 && liveRoots <= 1073741824
+    requires liveGraphNodes >= 0 && liveGraphNodes <= 1073741824
+    ensures r -> {
+        let maxStep = if (baseThreshold > 262144) baseThreshold else 262144;
+        let clampedRoots = if (liveRoots > maxStep) maxStep else liveRoots;
+        let clampedNodes = if (liveGraphNodes > maxStep) maxStep else liveGraphNodes;
+        r >= liveRoots + baseThreshold
+            && r <= liveRoots + maxStep
+            && ((liveRoots <= baseThreshold && liveGraphNodes <= baseThreshold) ==> r == liveRoots + baseThreshold)
+            && r >= liveRoots + clampedRoots
+            && r >= liveRoots + clampedNodes
+    }
+= {
+    let maxStep = if (baseThreshold > 262144) baseThreshold else 262144;
+    let workBasis = if (liveGraphNodes > liveRoots) liveGraphNodes else liveRoots;
+    let rawStep = if (workBasis > baseThreshold) workBasis else baseThreshold;
+    let step = if (rawStep > maxStep) maxStep else rawStep;
+    liveRoots + step
+}
+
+// Hysteresis downward ratchet for `highWater` when normal MT destruction reduces `curRoots`:
+//   - When `curRoots == 0`: zero MT roots remain live, so `highWater` resets cleanly to `baseThreshold`.
+//   - When `curRoots > 0`: respects `liveWorkFloor` (surviving reachable graph nodes measured on
+//     the most recent MT pass) AND a `2 * baseThreshold` hysteresis floor so short-lived acyclic
+//     batches alongside a large live container graph never oscillate `highWater` downward and
+//     rescan the live graph on every batch teardown.
+//   - Progress & upper bound: inside the shrink window (`curHighWater > 2 * baseThreshold` and
+//     `curRoots * 4 < curHighWater`), whenever `curHighWater` strictly exceeds BOTH `2 * baseThreshold`
+//     and the live-graph work floor `rcMtCycleHighWaterAfterCollect(baseThreshold, curRoots, liveWorkFloor)`,
+//     the result strictly decreases (`r < curHighWater`) to `max(2 * baseThreshold, workHw)`.
+pub verified def rcMtCycleHighWaterOnShrink(
+    baseThreshold: Int,
+    curRoots: Int,
+    curHighWater: Int,
+    liveWorkFloor: Int
+): Int
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires curRoots >= 0 && curRoots <= 1073741824
+    requires liveWorkFloor >= 0 && liveWorkFloor <= 1073741824
+    requires curHighWater >= baseThreshold && curHighWater <= 1074790400
+    ensures r -> {
+        let minHyst = baseThreshold * 2;
+        let workHw = rcMtCycleHighWaterAfterCollect(baseThreshold, curRoots, liveWorkFloor);
+        let effTarget = if (workHw > minHyst) workHw else minHyst;
+        r >= baseThreshold
+        && r <= curHighWater
+        && (curRoots == 0 ==> r == baseThreshold)
+        && ((curRoots > 0 && curRoots < curHighWater) ==> curRoots < r)
+        && ((curRoots > 0 && curHighWater > minHyst && curRoots * 4 < curHighWater) ==> (
+            r >= minHyst
+            && (curHighWater >= workHw ==> r >= workHw)
+            && (curHighWater > workHw ==> (r < curHighWater && r <= effTarget))
+            && (curHighWater <= workHw ==> r == curHighWater)
+        ))
+        && ((curRoots > 0 && (curHighWater <= minHyst || curRoots * 4 >= curHighWater)) ==> r == curHighWater)
+    }
+= if (curRoots == 0) {
+    baseThreshold
+} else if (curHighWater > baseThreshold * 2 && curRoots * 4 < curHighWater) {
+    let minHwByWork = rcMtCycleHighWaterAfterCollect(baseThreshold, curRoots, liveWorkFloor);
+    let minHyst = baseThreshold * 2;
+    let target = if (minHwByWork > minHyst) minHwByWork else minHyst;
+    if (target < curHighWater) target else curHighWater
+} else curHighWater
+
+// Phase-1 atomic pacing publication (`McsReleaseExclusive`):
+// single source of truth shared by `rc_cycle.sdr` and `verify/rc_mt_cycle_pacing_protocol.sdr`.
+// Computes `(nextHighWater, nextWorkFloor, nextEpoch)` where `nextEpoch = curEpoch + 1`
+// tags this collection pass's ownership for its subsequent Phase-2 post-drop calibration,
+// and `nextWorkFloor` clips `liveGraphNodes` into `[0, max(baseThreshold, 262144)]` (0 when
+// `liveRoots == 0`).
+pub verified def rcMtCyclePublishAfterGraph(
+    baseThreshold: Int,
+    liveRoots: Int,
+    liveGraphNodes: Int,
+    curEpoch: Int
+): (Int, Int, Int)
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires liveRoots >= 0 && liveRoots <= 1073741824
+    requires liveGraphNodes >= 0 && liveGraphNodes <= 1073741824
+    requires curEpoch >= 0 && curEpoch < 1073741824
+    ensures res -> match res {
+        (nextHw, nextFloor, nextEpoch) ->
+            nextEpoch == curEpoch + 1
+            && nextHw == rcMtCycleHighWaterAfterCollect(baseThreshold, liveRoots, liveGraphNodes)
+            && nextHw >= liveRoots + baseThreshold
+            && nextHw <= liveRoots + (if (baseThreshold > 262144) baseThreshold else 262144)
+            && nextFloor >= 0
+            && nextFloor <= (if (baseThreshold > 262144) baseThreshold else 262144)
+            && (liveRoots == 0 ==> nextFloor == 0)
+            && (liveRoots > 0 ==> nextFloor == (
+                if (liveGraphNodes > (if (baseThreshold > 262144) baseThreshold else 262144))
+                    (if (baseThreshold > 262144) baseThreshold else 262144)
+                else liveGraphNodes
+            ))
+    }
+= {
+    let maxStep = if (baseThreshold > 262144) baseThreshold else 262144;
+    let clampedNodes = if (liveGraphNodes > maxStep) maxStep else liveGraphNodes;
+    let nextFloor = if (liveRoots == 0) 0 else clampedNodes;
+    let nextHw = rcMtCycleHighWaterAfterCollect(baseThreshold, liveRoots, liveGraphNodes);
+    (nextHw, nextFloor, curEpoch + 1)
+}
+
+// Phase-2 post-drop pacing calibration (`McsRunUserDrops` completion):
+//   - Epoch ownership guard: if `curEpoch != myEpoch` (a nested or concurrent collection pass
+//     published a newer `(highWater, liveWorkFloor)` during Phase-2 callbacks), returns
+//     `(curHighWater, curWorkFloor)` strictly unchanged.
+//   - Same-epoch downward-only calibration: recomputes the post-drop threshold against
+//     `postRoots` and this pass's `myLiveGraphNodes` (never raising `highWater` if callbacks
+//     registered new roots above `curHighWater`), clears `workFloor` to 0 when `postRoots == 0`,
+//     and preserves `clampedNodes` plus the work-proportional threshold floor.
+pub verified def rcMtCycleAdjustAfterDrops(
+    baseThreshold: Int,
+    postRoots: Int,
+    myLiveGraphNodes: Int,
+    myEpoch: Int,
+    curEpoch: Int,
+    curHighWater: Int,
+    curWorkFloor: Int
+): (Int, Int)
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires postRoots >= 0 && postRoots <= 1073741824
+    requires myLiveGraphNodes >= 0 && myLiveGraphNodes <= 1073741824
+    requires myEpoch >= 1 && curEpoch >= myEpoch && curEpoch <= 1073741824
+    requires curHighWater >= baseThreshold && curHighWater <= 1074790400
+    requires curWorkFloor >= 0 && curWorkFloor <= 1073741824
+    ensures res -> match res {
+        (nextHw, nextFloor) -> {
+            let maxStep = if (baseThreshold > 262144) baseThreshold else 262144;
+            let clampedNodes = if (myLiveGraphNodes > maxStep) maxStep else myLiveGraphNodes;
+            let workHw = rcMtCycleHighWaterAfterCollect(baseThreshold, postRoots, clampedNodes);
+            (curEpoch != myEpoch ==> (nextHw == curHighWater && nextFloor == curWorkFloor))
+            && (curEpoch == myEpoch ==> (
+                nextHw >= baseThreshold
+                && nextHw <= curHighWater
+                && nextFloor >= 0
+                && nextFloor <= maxStep
+                && (postRoots == 0 ==> (nextHw == baseThreshold && nextFloor == 0))
+                && (postRoots > 0 ==> (
+                    nextFloor == clampedNodes
+                    && (curHighWater >= postRoots + clampedNodes ==> nextHw >= postRoots + clampedNodes)
+                    && (curHighWater >= postRoots + baseThreshold ==> nextHw >= postRoots + baseThreshold)
+                    && (curHighWater >= workHw ==> nextHw >= workHw)
+                    && (curHighWater < workHw ==> nextHw == curHighWater)
+                    && (curHighWater > workHw ==> (nextHw < curHighWater && nextHw <= workHw))
+                ))
+                && ((postRoots > 0 && postRoots < curHighWater) ==> postRoots < nextHw)
+            ))
+        }
+    }
+= if (curEpoch != myEpoch) {
+    (curHighWater, curWorkFloor)
+} else if (postRoots == 0) {
+    (baseThreshold, 0)
+} else {
+    let maxStep = if (baseThreshold > 262144) baseThreshold else 262144;
+    let clampedNodes = if (myLiveGraphNodes > maxStep) maxStep else myLiveGraphNodes;
+    let postHw = rcMtCycleHighWaterAfterCollect(baseThreshold, postRoots, clampedNodes);
+    let cappedHw = if (postHw < curHighWater) postHw else curHighWater;
+    (cappedHw, clampedNodes)
+}
+
+// Automatic MT side-table cycle-collection trigger gate:
+// Strictly fail-closed against concurrent MT graph collection (`isCollecting`), active
+// drop drain (`dropDraining`), active ST cycle collection (`stCycleCollecting`), and
+// under-threshold counts.
+pub verified def rcMtCycleShouldAutoTrigger(
+    totalRoots: Int,
+    highWater: Int,
+    isCollecting: Bool,
+    dropDraining: Bool,
+    stCycleCollecting: Bool
+): Bool
+    requires totalRoots >= 0 && highWater >= 1
+    ensures r ->
+        ((isCollecting || dropDraining || stCycleCollecting) ==> !r)
+        && (totalRoots < highWater ==> !r)
+        && (r <==> (!isCollecting && !dropDraining && !stCycleCollecting && totalRoots >= highWater))
+= !isCollecting && !dropDraining && !stCycleCollecting && totalRoots >= highWater
+
+// Phase of an MT side-table cycle-collection pass:
+//   - `McpIdle`: outside an MT collection pass.
+//   - `McpExclusiveGraph`: holds global exclusive graph-collection flag while running
+//     Steps A-E (seeding, BFS, liveness propagation, lock-ordered validation, cycle
+//     breaking, and raw freeing of dead cyclic shells). User callbacks are forbidden.
+//   - `McpPostReleaseDrop`: has released the global exclusive flag after updating
+//     `highWater` and handing off detached payload/pin workstacks. User callbacks
+//     (`ForeignPtr` destructors) and nested/cross-thread collections are permitted.
+pub data MtCyclePhase {
+    McpIdle,
+    McpExclusiveGraph,
+    McpPostReleaseDrop,
+} : Eq
+
+// Entry decision for `rcRunMtCycleCollect(blocking)`:
+//   - `MceSkip`: decline entry (same-thread graph re-entry, non-blocking contention,
+//     or non-blocking call during `dropDraining` / `stCycleCollecting`).
+//   - `MceWaitGlobal`: blocking caller yields while another thread is in `McpExclusiveGraph`.
+//   - `MceEnterExclusive`: attempt global exclusive flag acquisition.
+pub data MtCycleEnterAction {
+    MceSkip,
+    MceWaitGlobal,
+    MceEnterExclusive,
+} : Eq
+
+pub verified def rcMtCycleEnterAction(
+    blocking: Bool,
+    localGraphActive: Bool,
+    globalGraphActive: Bool,
+    dropDraining: Bool,
+    stCycleCollecting: Bool
+): MtCycleEnterAction
+    ensures r ->
+        (localGraphActive ==> r == MceSkip)
+        && ((!blocking && (dropDraining || stCycleCollecting)) ==> r == MceSkip)
+        && ((!blocking && globalGraphActive) ==> r == MceSkip)
+        && ((blocking && !localGraphActive && globalGraphActive) ==> r == MceWaitGlobal)
+        && ((r == MceEnterExclusive) <==> (
+            !localGraphActive && !globalGraphActive
+            && (blocking || (!dropDraining && !stCycleCollecting))
+        ))
+= if (localGraphActive) MceSkip
+  else if (!blocking && (dropDraining || stCycleCollecting)) MceSkip
+  else if (globalGraphActive) {
+      if (blocking) MceWaitGlobal else MceSkip
+  } else MceEnterExclusive
+
+// Step actions for the two-phase MT cycle-collection state machine in `rcCollectMtGraphImpl`.
+pub data MtCycleStepAction {
+    McsRunGraphBreak,
+    McsReleaseExclusive,
+    McsRunUserDrops,
+    McsComplete,
+} : Eq
+
+// Single-source-of-truth phase transition kernel for an MT cycle-collection pass.
+// Enforces the non-deadlock separation between exclusive graph breaking and user drops:
+//   1. `McsRunUserDrops` (which may invoke arbitrary `ForeignPtr` callbacks that spawn
+//      child tasks calling `collectCycles()`) is NEVER selected while `globalExclusiveHeld`
+//      is true.
+//   2. Once `graphBroken` is true in `McpExclusiveGraph`, `McsReleaseExclusive` MUST run
+//      before any pending drops execute, clearing `globalExclusiveHeld` and entering
+//      `McpPostReleaseDrop`.
+//   3. `McsComplete` is reachable ONLY when `!nextHeld && !hasPendingDrops && graphBroken`.
+pub verified def rcMtCycleNextPhaseStep(
+    phase: MtCyclePhase,
+    graphBroken: Bool,
+    globalExclusiveHeld: Bool,
+    hasPendingDrops: Bool
+): (MtCycleStepAction, MtCyclePhase, Bool)
+    requires (phase == McpExclusiveGraph) ==> globalExclusiveHeld
+    requires (phase == McpPostReleaseDrop) ==> (!globalExclusiveHeld && graphBroken)
+    requires (phase == McpIdle) ==> !globalExclusiveHeld
+    ensures res -> match res {
+        (act, nextPhase, nextHeld) ->
+            (act == McsRunUserDrops ==> (!globalExclusiveHeld && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && (act == McsReleaseExclusive ==> (globalExclusiveHeld && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && (act == McsComplete ==> (!nextHeld && !hasPendingDrops && graphBroken && nextPhase == McpIdle))
+            && ((phase == McpExclusiveGraph && !graphBroken) ==> (act == McsRunGraphBreak && nextHeld && nextPhase == McpExclusiveGraph))
+            && ((phase == McpExclusiveGraph && graphBroken) ==> (act == McsReleaseExclusive && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && ((phase == McpPostReleaseDrop && hasPendingDrops) ==> (act == McsRunUserDrops && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && ((phase == McpPostReleaseDrop && !hasPendingDrops) ==> (act == McsComplete && !nextHeld && nextPhase == McpIdle))
+            && ((phase == McpIdle && !graphBroken) ==> (act == McsRunGraphBreak && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && ((phase == McpIdle && graphBroken && hasPendingDrops) ==> (act == McsRunUserDrops && !nextHeld && nextPhase == McpPostReleaseDrop))
+            && ((phase == McpIdle && graphBroken && !hasPendingDrops) ==> (act == McsComplete && !nextHeld && nextPhase == McpIdle))
+    }
+= match phase {
+    McpExclusiveGraph ->
+        if (!graphBroken) (McsRunGraphBreak, McpExclusiveGraph, true)
+        else (McsReleaseExclusive, McpPostReleaseDrop, false),
+    McpPostReleaseDrop ->
+        if (hasPendingDrops) (McsRunUserDrops, McpPostReleaseDrop, false)
+        else (McsComplete, McpIdle, false),
+    McpIdle ->
+        if (!graphBroken) (McsRunGraphBreak, McpPostReleaseDrop, false)
+        else if (hasPendingDrops) (McsRunUserDrops, McpPostReleaseDrop, false)
+        else (McsComplete, McpIdle, false),
+}
+
+// Idle-transition ST cycle-collection gate for long-lived threads holding live state (e.g. Actors):
+//   - When the previous pass had zero excess live `ScanBlack` work (`!lastExcessLive`), allows
+//     collecting even sub-threshold dead local cycles (`purpleLen >= 1`) immediately on idle.
+//   - When the previous pass hit excess live `ScanBlack` work (`lastExcessLive`), enforces the
+//     adaptive cooldown (`newSinceCc >= nextWait`) so a large live cyclic actor state graph is
+//     never rescanned on every idle transition.
+pub verified def rcCycleShouldIdleStep(
+    purpleLen: Int,
+    newSinceCc: Int,
+    nextWait: Int,
+    lastExcessLive: Bool,
+    cycleCollecting: Bool,
+    dropDraining: Bool,
+    dropQLen: Int
+): Bool
+    requires purpleLen >= 0 && newSinceCc >= 0 && newSinceCc <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576 && dropQLen >= 0
+    ensures r ->
+        ((cycleCollecting || dropDraining || dropQLen > 0 || purpleLen == 0) ==> !r)
+        && ((lastExcessLive && nextWait > 0 && newSinceCc < nextWait) ==> !r)
+        && ((!lastExcessLive && !cycleCollecting && !dropDraining && dropQLen == 0 && purpleLen > 0) ==> r)
+        && (r <==> (!cycleCollecting && !dropDraining && dropQLen == 0 && purpleLen > 0
+             && (!lastExcessLive || nextWait == 0 || newSinceCc >= nextWait)))
+= !cycleCollecting
+    && !dropDraining
+    && dropQLen == 0
+    && purpleLen > 0
+    && (!lastExcessLive || nextWait == 0 || newSinceCc >= nextWait)
 
 // ============================================================================
 // 5. Bounded Deferred Drop Queue Decision & Credit-Proportional Kernels

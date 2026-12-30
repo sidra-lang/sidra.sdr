@@ -972,3 +972,704 @@ check_ext_unpin disabled   "disabled:1/67108865/0->0/0/1"
 check_ext_unpin race_eq    "race_eq:0/0/1->0/0/1"
 check_ext_unpin race_above "race_above:0/0/1->0/0/1"
 echo "PASS [w5_ext_unpin_soft_limit]: below/eq/above/disabled/race_eq/race_above all verified"
+
+# ---------------------------------------------------------------------------
+# Case 12: Automatic MT cycle collection, worker/actor idle ST cycle reclaim,
+#          and shared-edge spawn quiescence before mt_active release
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_auto_reclaim.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.conc.{spawn, await, chanNew, chanSend, mvarNew, mvarRead, mvarEmpty, mvarPut, actorSpawn, actorAsk, actorStop}
+use sys.time.sleepMs
+use sys.rc
+
+extern "rc_mt_active_count" def rtMtActiveCount12(): Int
+
+data MvCycle {
+    payload: String,
+    mv: MVar (Option MvCycle),
+}
+
+data ChCycle {
+    payload: String,
+    ch: Chan (Option ChCycle),
+}
+
+data LocalCycle {
+    payload: String,
+    next: Cell (Option LocalCycle),
+}
+
+data SharedEdgeLink {
+    shared: MVar Int,
+    next: Cell (Option SharedEdgeLink),
+}
+
+def make32K(): String = {
+    let b = bytesNew();
+    for (i = 0) {
+        if (i < 512) {
+            bytesPushStr(b, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            continue(i + 1)
+        }
+    };
+    bytesToString(b)
+}
+
+def main(): Void = {
+    // 1. 400 MVar cycles (~19 MB raw) without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 400) {
+            let mv: MVar (Option MvCycle) = mvarEmpty();
+            let h = MvCycle { payload: make32K(), mv: mv };
+            mvarPut(mv, Some(h));
+            continue(i + 1)
+        }
+    };
+    let liveMvKb = sys.rc.liveBytes() / 1024;
+    if (liveMvKb > 5000) panic("MVar auto-collect failed: liveKb=" + intToStr(liveMvKb));
+
+    // 2. 250 Chan cycles (~12 MB raw) without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 250) {
+            let ch: Chan (Option ChCycle) = chanNew(2);
+            let h = ChCycle { payload: make32K(), ch: ch };
+            let _ = chanSend(ch, Some(h));
+            continue(i + 1)
+        }
+    };
+    let liveChKb = sys.rc.liveBytes() / 1024;
+    if (liveChKb > 5000) panic("Chan auto-collect failed: liveKb=" + intToStr(liveChKb));
+
+    // 3. 200 MT-promoted Cell cycles via pin/unpin without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 200) {
+            let c1 = LocalCycle { payload: make32K(), next: cell None };
+            let c2 = LocalCycle { payload: "peer", next: cell Some(c1) };
+            c1.next <- Some(c2);
+            let h = sys.rc.pin(c1);
+            sys.rc.unpin(h);
+            continue(i + 1)
+        }
+    };
+    let livePinKb = sys.rc.liveBytes() / 1024;
+    if (livePinKb > 6000) panic("MT-pinned Cell auto-collect failed: liveKb=" + intToStr(livePinKb));
+
+    // 4. 200 spawn() tasks creating local ST Cell + closure cycles (poolWorkerMain quiesce)
+    let spTasks = for (i = 0, acc = Nil) {
+        if (i < 200) {
+            let t = spawn(() -> {
+                let c = LocalCycle { payload: make32K(), next: cell None };
+                c.next <- Some(c);
+                let cb: Cell (Option (() -> Void)) = cell None;
+                let s = make32K();
+                cb <- Some(() -> { let _ = strLen(s); match @cb { Some(_) -> (), None -> () } });
+                ()
+            });
+            continue(i + 1, Cons(t, acc))
+        } else acc
+    };
+    for (cur = spTasks) {
+        match cur {
+            Nil -> (),
+            Cons(t, rest) -> { let _ = await(t); continue(rest) },
+        }
+    };
+    sleepMs(100);
+    let liveSpKb = sys.rc.liveBytes() / 1024;
+    if (liveSpKb > 6000) panic("spawn worker idle cycle reclaim failed: liveKb=" + intToStr(liveSpKb));
+
+    // 5. Long-lived Actor creating local ST cycles in handlers while staying alive
+    let act = actorSpawn(() -> cell 0);
+    for (i = 0) {
+        if (i < 150) {
+            let _ = actorAsk(act, (st) -> {
+                st <- @st + 1;
+                let c = LocalCycle { payload: make32K(), next: cell None };
+                c.next <- Some(c);
+                @st
+            });
+            continue(i + 1)
+        }
+    };
+    sleepMs(100);
+    let liveActKb = sys.rc.liveBytes() / 1024;
+    if (liveActKb > 6000) panic("actor idle cycle reclaim failed: liveKb=" + intToStr(liveActKb));
+    actorStop(act);
+
+    // 6. Spawn task creating a local ST cycle holding an external edge to a main-thread MVar:
+    //    worker must collect the local cycle & drop the shared edge BEFORE releasing `mt_active`.
+    let sharedAcc = cell 0;
+    for (si = 0) {
+        if (si < 40) {
+            let mv = mvarNew(27);
+            let tEdge = spawn(() -> {
+                let lk = SharedEdgeLink { shared: mv, next: cell None };
+                lk.next <- Some(lk);
+                1
+            });
+            let rv = await(tEdge);
+            sharedAcc <- @sharedAcc + mvarRead(mv) + rv;
+            continue(si + 1)
+        }
+    };
+    if (@sharedAcc != 40 * 28) panic("shared-edge spawn quiesce mismatch: " + intToStr(@sharedAcc));
+
+    // Wait for the final spawned task's post-`taskComplete` quiesce epilogue (`mt_active_dec`).
+    for (tw = 0) {
+        if (tw < 500 && rtMtActiveCount12() > 0) {
+            sleepMs(2);
+            continue(tw + 1)
+        }
+    };
+    let _ = sys.rc.collectCycles();
+    sys.rc.trim();
+    if (sys.rc.liveBytes() != 0) panic("final liveBytes != 0: " + intToStr(sys.rc.liveBytes()));
+    printLn("W5_MT_AUTO_RECLAIM_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_auto_reclaim$EXE_EXT" "$TMP_DIR/w5_mt_auto_reclaim.sdr"
+OUT_MT_AUTO="$("$TMP_DIR/w5_mt_auto_reclaim$EXE_EXT")"
+if [ "$OUT_MT_AUTO" != "W5_MT_AUTO_RECLAIM_OK" ]; then
+    echo "FAIL [w5_mt_auto_reclaim]: expected W5_MT_AUTO_RECLAIM_OK, got '$OUT_MT_AUTO'" >&2
+    exit 1
+fi
+echo "PASS [w5_mt_auto_reclaim]: MT auto-collection, worker/actor idle ST cycle reclaim, and shared-edge quiesce verified"
+
+# ---------------------------------------------------------------------------
+# Case 13: Cross-thread ForeignPtr finalizer re-entrancy (explicit + auto MT collect)
+#          Verifies that user ForeignPtr callbacks run strictly outside the global
+#          MT exclusive flag so `spawn + await` with a child calling `collectCycles()`
+#          completes without mutual-wait deadlock under both SIDRA_THREADS=2 and 1.
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_finalizer_reentry.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{spawn, await, mvarEmpty, mvarPut, mvarTake}
+use sys.ffi.{foreignAlloc, foreignNew, fnPtrRaw, fnPtrTyped, withForeign, toInt, ptrFromInt, byteAt, setByte}
+use sys.rc
+
+data FpCycleNode {
+    payload: ForeignPtr,
+    next: Cell (Option FpCycleNode),
+}
+
+def finishSpawnCollect(raw: Ptr): Void = {
+    let started: MVar Int = mvarEmpty();
+    let child = spawn(() -> {
+        mvarPut(started, 1);
+        let n = sys.rc.collectCycles();
+        n + 1
+    });
+    let _ = mvarTake(started);
+    let r = await(child);
+    if (r < 1) panic("child collect returned < 1");
+    let prev = byteAt(raw, 0);
+    setByte(raw, 0, prev + 1)
+}
+
+def finishDirectCollect(raw: Ptr): Void = {
+    let _ = sys.rc.collectCycles();
+    let prev = byteAt(raw, 0);
+    setByte(raw, 0, prev + 10)
+}
+
+def plantCycle(addr: Int, direct: Bool): Void = match ptrFromInt(addr) {
+    Some(p) -> {
+        let cb =
+            if (direct) fnPtrRaw(fnPtrTyped(finishDirectCollect))
+            else fnPtrRaw(fnPtrTyped(finishSpawnCollect));
+        let fp = foreignNew(p, cb, 0);
+        let x = FpCycleNode { payload: fp, next: cell None };
+        x.next <- Some(x);
+        let h = sys.rc.pin(x);
+        sys.rc.unpin(h)
+    },
+    None -> panic("null backing"),
+}
+
+def main(): Void = {
+    // A. Explicit outer collectCycles() -> ForeignPtr finalizer spawns worker calling collectCycles()
+    let b1 = foreignAlloc(8);
+    plantCycle(withForeign(b1, p -> toInt(p)), false);
+    let n1 = sys.rc.collectCycles();
+    let c1 = withForeign(b1, p -> byteAt(p, 0));
+    if (n1 < 1 || c1 != 1) panic("explicit reentry mismatch: n1=" + intToStr(n1) + " c1=" + intToStr(c1));
+
+    // B. Auto-triggered outer MT collection via 80 retained MVars -> ForeignPtr finalizer spawns worker calling collectCycles()
+    let b2 = foreignAlloc(8);
+    plantCycle(withForeign(b2, p -> toInt(p)), false);
+    let roots = for (i = 0, acc = Nil) {
+        if (i < 80) {
+            let mv: MVar Int = mvarEmpty();
+            continue(i + 1, Cons(mv, acc))
+        } else acc
+    };
+    let headVal = match roots {
+        Nil -> 0,
+        Cons(a, _) -> { mvarPut(a, 42); mvarTake(a) },
+    };
+    let c2 = withForeign(b2, p -> byteAt(p, 0));
+    if (headVal != 42 || c2 != 1) panic("auto reentry mismatch: headVal=" + intToStr(headVal) + " c2=" + intToStr(c2));
+
+    // C. Direct same-thread re-entrant collectCycles() inside ForeignPtr finalizer
+    let b3 = foreignAlloc(8);
+    plantCycle(withForeign(b3, p -> toInt(p)), true);
+    let n3 = sys.rc.collectCycles();
+    let c3 = withForeign(b3, p -> byteAt(p, 0));
+    if (n3 < 1 || c3 != 10) panic("direct reentry mismatch: n3=" + intToStr(n3) + " c3=" + intToStr(c3));
+
+    printLn("W5_MT_FINALIZER_REENTRY_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_finalizer_reentry$EXE_EXT" "$TMP_DIR/w5_mt_finalizer_reentry.sdr"
+for nt in 2 1; do
+    OUT_REENTRY="$(python3 - "$TMP_DIR/w5_mt_finalizer_reentry$EXE_EXT" "$nt" << 'PYEOF'
+import os, subprocess, sys
+exe, nt = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["SIDRA_THREADS"] = nt
+p = subprocess.run([exe], env=env, capture_output=True, text=True, timeout=10)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr)
+    sys.exit(p.returncode)
+sys.stdout.write(p.stdout.strip())
+PYEOF
+    )"
+    if [ "$OUT_REENTRY" != "W5_MT_FINALIZER_REENTRY_OK" ]; then
+        echo "FAIL [w5_mt_finalizer_reentry SIDRA_THREADS=$nt]: expected W5_MT_FINALIZER_REENTRY_OK, got '$OUT_REENTRY'" >&2
+        exit 1
+    fi
+done
+echo "PASS [w5_mt_finalizer_reentry]: cross-thread explicit/auto and same-thread finalizer re-entrancy verified"
+
+# ---------------------------------------------------------------------------
+# Case 14: Worker quiesce re-collects MT cycles registered during Phase 2 ForeignPtr callbacks
+#          before releasing mt_active (directly observes mt_active lease drop & root count).
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_quiesce_callback_requeue.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{spawn, await, mvarEmpty, mvarPut}
+use sys.ffi.{foreignAlloc, foreignNew, fnPtrRaw, fnPtrTyped, withForeign, toInt, ptrFromInt, byteAt, setByte}
+use sys.time.sleepMs
+use sys.rc
+
+extern "rc_mt_active_count" def rtMtActiveCount(): Int
+extern "rc_mt_total_root_count" def rtMtTotalRootCount(): Int
+
+data MvLoop { mv: MVar (Option MvLoop), k: Int }
+data WithFpCycle { next: Cell (Option WithFpCycle), fp: ForeignPtr }
+
+def makeDeadMvars(n: Int): Void = for (i = 0) {
+    if (i < n) {
+        let m: MVar (Option MvLoop) = mvarEmpty();
+        mvarPut(m, Some(MvLoop { mv: m, k: i }));
+        continue(i + 1)
+    }
+}
+
+def secondCb(p: Ptr): Void = {
+    makeDeadMvars(160);
+    setByte(p, 0, 2)
+}
+
+def firstCb(p: Ptr): Void = {
+    let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(secondCb)), 0);
+    let x = WithFpCycle { next: cell None, fp: fp };
+    x.next <- Some(x);
+    let h = sys.rc.pin(x);
+    sys.rc.unpin(h);
+    makeDeadMvars(70);
+    setByte(p, 0, 1)
+}
+
+def primeWorker(addr: Int): Int = match ptrFromInt(addr) {
+    Some(p) -> {
+        let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(firstCb)), 0);
+        withForeign(fp, q -> byteAt(q, 0))
+    },
+    None -> -1,
+}
+
+def noopCb(p: Ptr): Void = ()
+
+def main(): Void = {
+    // Warm up pool and one-time pin + FFI callback latches so `baseActive` measures exact per-task lease delta.
+    let w0 = spawn(() -> {
+        let z = foreignAlloc(8);
+        let h0 = sys.rc.pin(z);
+        sys.rc.unpin(h0);
+        let a0 = withForeign(z, p -> toInt(p));
+        match ptrFromInt(a0) {
+            Some(p) -> { let _ = foreignNew(p, fnPtrRaw(fnPtrTyped(noopCb)), 0); () },
+            None -> (),
+        };
+        0
+    });
+    let _ = await(w0);
+    sleepMs(30);
+    let baseActive = rtMtActiveCount();
+    let b = foreignAlloc(8);
+    let addr = withForeign(b, p -> toInt(p));
+    let worker = spawn(() -> primeWorker(addr));
+    let r = await(worker);
+    // Directly observe worker `mt_active` lease returning to baseline!
+    for (tries = 0) {
+        if (tries < 500 && rtMtActiveCount() > baseActive) {
+            sleepMs(2);
+            continue(tries + 1)
+        }
+    };
+    let activeAfter = rtMtActiveCount();
+    let rootsAfter = rtMtTotalRootCount();
+    let before = sys.rc.cyclesCollectedCount();
+    let extra = sys.rc.collectCycles();
+    let cb = withForeign(b, p -> byteAt(p, 0));
+    if (r != 0 || activeAfter != baseActive || rootsAfter != 0 || cb != 2 || before < 230 || extra != 0) {
+        panic("quiesce callback requeue mismatch: r=" + intToStr(r)
+            + " active=" + intToStr(activeAfter) + "/" + intToStr(baseActive)
+            + " roots=" + intToStr(rootsAfter)
+            + " cb=" + intToStr(cb)
+            + " before=" + intToStr(before)
+            + " extra=" + intToStr(extra))
+    };
+    printLn("W5_MT_QUIESCE_CALLBACK_REQUEUE_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_quiesce_callback_requeue$EXE_EXT" "$TMP_DIR/w5_mt_quiesce_callback_requeue.sdr"
+for nt in 2 1; do
+    OUT_QCB="$(SIDRA_THREADS="$nt" "$TMP_DIR/w5_mt_quiesce_callback_requeue$EXE_EXT")"
+    if [ "$OUT_QCB" != "W5_MT_QUIESCE_CALLBACK_REQUEUE_OK" ]; then
+        echo "FAIL [w5_mt_quiesce_callback_requeue SIDRA_THREADS=$nt]: got '$OUT_QCB'" >&2
+        exit 1
+    fi
+done
+echo "PASS [w5_mt_quiesce_callback_requeue]: direct mt_active + root-count snapshot verified (roots=0, extra=0)"
+
+# ---------------------------------------------------------------------------
+# Case 15: Live-graph work-proportional MT pacing (directly asserts scan pass count <= 2
+#          across 40 batches of 128 MVars alongside a 10,000-node live list; no wall-clock).
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_live_graph_pacing.sdr" << 'EOF'
+use std.conc.{mvarNew, mvarRead}
+use std.str.intToStr
+use sys.rc
+
+extern "rc_mt_cycle_pass_count" def rtMtCyclePassCount(): Int
+extern "rc_mt_cycle_high_water" def rtMtCycleHighWater(): Int
+
+def batch(n: Int): Int = {
+    let xs = for (i = 0, acc = Nil) {
+        if (i < n) continue(i + 1, Cons(mvarNew(i), acc)) else acc
+    };
+    for (ls = xs, acc = 0) {
+        match ls {
+            Nil -> acc,
+            Cons(m, rest) -> continue(rest, acc + mvarRead(m)),
+        }
+    }
+}
+
+def main(): Void = {
+    let list = for (i = 0, acc = Nil) {
+        if (i < 10000) continue(i + 1, Cons(i, acc)) else acc
+    };
+    let cache = mvarNew(list);
+    let p0 = rtMtCyclePassCount();
+    let sum = for (i = 0, acc = 0) {
+        if (i < 40) continue(i + 1, acc + batch(128)) else acc
+    };
+    let p1 = rtMtCyclePassCount();
+    let passes = p1 - p0;
+    let hw = rtMtCycleHighWater();
+    let top = match mvarRead(cache) { Cons(h, _) -> h, Nil -> -1 };
+    if (sum != 325120 || top != 9999 || passes > 2 || hw < 10000) {
+        panic("live-graph pacing mismatch: sum=" + intToStr(sum)
+            + " top=" + intToStr(top)
+            + " passes=" + intToStr(passes)
+            + " hw=" + intToStr(hw))
+    };
+    printLn("W5_MT_LIVE_GRAPH_PACING_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_live_graph_pacing$EXE_EXT" "$TMP_DIR/w5_mt_live_graph_pacing.sdr"
+OUT_PACE="$("$TMP_DIR/w5_mt_live_graph_pacing$EXE_EXT")"
+if [ "$OUT_PACE" != "W5_MT_LIVE_GRAPH_PACING_OK" ]; then
+    echo "FAIL [w5_mt_live_graph_pacing]: got '$OUT_PACE'" >&2
+    exit 1
+fi
+echo "PASS [w5_mt_live_graph_pacing]: direct pass-count assertion verified (passes<=2, hw>=10000)"
+
+# ---------------------------------------------------------------------------
+# Case 16: Epoch-guarded Phase-2 pacing preservation (P1-1 regression):
+#          Outer ForeignPtr callback creates & pins a live MVar holding a 10,000-node list
+#          and runs nested collectCycles() -> outer post-drop adjustment MUST preserve the
+#          nested pass's highWater (10003) and NOT overwrite it back to 65.
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_epoch_preserve.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{mvarNew, mvarEmpty, mvarPut, mvarRead}
+use sys.ffi.{foreignAlloc, foreignNew, fnPtrRaw, fnPtrTyped, withForeign, toInt, ptrFromInt, byteAt, setByte}
+use sys.rc
+
+extern "rc_mt_cycle_high_water" def rtMtCycleHighWater(): Int
+extern "rc_mt_cycle_pass_count" def rtMtCyclePassCount(): Int
+
+data OuterFpNode { payload: ForeignPtr, next: Cell (Option OuterFpNode) }
+data MvSelf { mv: MVar (Option MvSelf) }
+
+def makeList(n: Int): List Int = for (i = 0, acc = Nil) {
+    if (i < n) continue(i + 1, Cons(i, acc)) else acc
+}
+
+def nestedCb(raw: Ptr): Void = {
+    let big = mvarNew(makeList(10000));
+    let _ = sys.rc.pin(big);
+    let _ = sys.rc.collectCycles();
+    let hwNested = rtMtCycleHighWater();
+    if (hwNested < 10000) panic("nested highWater too low: " + intToStr(hwNested));
+    setByte(raw, 0, hwNested & 255);
+    setByte(raw, 1, (hwNested >>> 8) & 255)
+}
+
+def main(): Void = {
+    let backing = foreignAlloc(16);
+    let addr = withForeign(backing, p -> toInt(p));
+    match ptrFromInt(addr) {
+        Some(p) -> {
+            let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(nestedCb)), 0);
+            let x = OuterFpNode { payload: fp, next: cell None };
+            x.next <- Some(x);
+            let h = sys.rc.pin(x);
+            sys.rc.unpin(h)
+        },
+        None -> panic("null backing"),
+    };
+    let _ = sys.rc.collectCycles();
+    let hwOuter = rtMtCycleHighWater();
+    let hwNestedLo = withForeign(backing, p -> byteAt(p, 0));
+    let hwNestedHi = withForeign(backing, p -> byteAt(p, 1));
+    let hwNested = hwNestedLo + hwNestedHi * 256;
+    if (hwOuter != hwNested || hwOuter < 10000) {
+        panic("stale outer pass overwrote nested highWater: nested=" + intToStr(hwNested) + " outer=" + intToStr(hwOuter))
+    };
+    // Creating 80 dead MVar cycles must NOT trigger premature rescan while hwOuter >= 10000!
+    let p0 = rtMtCyclePassCount();
+    for (i = 0) {
+        if (i < 80) {
+            let mv: MVar (Option MvSelf) = mvarEmpty();
+            mvarPut(mv, Some(MvSelf { mv: mv }));
+            continue(i + 1)
+        }
+    };
+    let p1 = rtMtCyclePassCount();
+    if (p1 != p0) {
+        panic("premature MT rescan after nested highWater: delta=" + intToStr(p1 - p0))
+    };
+    printLn("W5_MT_EPOCH_PRESERVE_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_epoch_preserve$EXE_EXT" "$TMP_DIR/w5_mt_epoch_preserve.sdr"
+for nt in 1 2; do
+    OUT_EP="$(SIDRA_THREADS="$nt" "$TMP_DIR/w5_mt_epoch_preserve$EXE_EXT")"
+    if [ "$OUT_EP" != "W5_MT_EPOCH_PRESERVE_OK" ]; then
+        echo "FAIL [w5_mt_epoch_preserve SIDRA_THREADS=$nt]: got '$OUT_EP'" >&2
+        exit 1
+    fi
+done
+echo "PASS [w5_mt_epoch_preserve]: stale outer Phase-2 pass preserved nested highWater (SIDRA_THREADS=1,2)"
+
+# ---------------------------------------------------------------------------
+# Case 17: Deep 33-round chained ForeignPtr callback budget handoff (P1-2 regression):
+#          Exceeds per-quiesce 32-pass budget; pool continuation inherits mt_active lease
+#          1-to-1 so mt_active NEVER returns to baseline with pending MT roots stranded.
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_quiesce_budget_handoff.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{spawn, await}
+use sys.ffi.{foreignAlloc, foreignNew, fnPtrRaw, fnPtrTyped, withForeign, toInt, ptrFromInt, byteAt, setByte}
+use sys.time.sleepMs
+use sys.rc
+
+extern "rc_mt_active_count" def rtMtActiveCount(): Int
+extern "rc_mt_total_root_count" def rtMtTotalRootCount(): Int
+
+data ChainNode { fp: ForeignPtr, next: Cell (Option ChainNode) }
+
+def makeChainBatch(p: Ptr, nextCb: Ptr): Void = {
+    let fpLead = foreignNew(p, nextCb, 0);
+    let lead = ChainNode { fp: fpLead, next: cell None };
+    lead.next <- Some(lead);
+    let h0 = sys.rc.pin(lead);
+    sys.rc.unpin(h0);
+    for (i = 0) {
+        if (i < 63) {
+            let x = ChainNode { fp: foreignAlloc(8), next: cell None };
+            x.next <- Some(x);
+            let h = sys.rc.pin(x);
+            sys.rc.unpin(h);
+            continue(i + 1)
+        }
+    }
+}
+
+def readPtrAt(p: Ptr, off: Int): Option Ptr = {
+    let v = for (k = 0, acc = 0) {
+        if (k < 8) continue(k + 1, acc | (byteAt(p, off + k) << (k * 8))) else acc
+    };
+    ptrFromInt(v)
+}
+
+def writeIntAt(p: Ptr, off: Int, v: Int): Void = for (k = 0) {
+    if (k < 8) {
+        setByte(p, off + k, (v >>> (k * 8)) & 255);
+        continue(k + 1)
+    }
+}
+
+def chainStepCb(p: Ptr): Void = {
+    let round = byteAt(p, 0);
+    setByte(p, 0, round + 1);
+    if (round < 33) {
+        match readPtrAt(p, 8) {
+            Some(cbPtr) -> makeChainBatch(p, cbPtr),
+            None -> (),
+        }
+    }
+}
+
+def noopCb17(p: Ptr): Void = ()
+
+def main(): Void = {
+    let w0 = spawn(() -> {
+        let z = foreignAlloc(8);
+        let h0 = sys.rc.pin(z);
+        sys.rc.unpin(h0);
+        let a0 = withForeign(z, p -> toInt(p));
+        match ptrFromInt(a0) {
+            Some(p) -> { let _ = foreignNew(p, fnPtrRaw(fnPtrTyped(noopCb17)), 0); () },
+            None -> (),
+        };
+        0
+    });
+    let _ = await(w0);
+    sleepMs(30);
+    let baseActive = rtMtActiveCount();
+    let b = foreignAlloc(16);
+    let cbRaw = fnPtrRaw(fnPtrTyped(chainStepCb));
+    let cbInt = toInt(cbRaw);
+    let addr = withForeign(b, p -> toInt(p));
+    match ptrFromInt(addr) {
+        Some(p) -> writeIntAt(p, 8, cbInt),
+        None -> panic("null b"),
+    };
+    let worker = spawn(() -> match ptrFromInt(addr) {
+        Some(p) -> {
+            let fp = foreignNew(p, fnPtrRaw(fnPtrTyped(chainStepCb)), 0);
+            withForeign(fp, q -> byteAt(q, 0))
+        },
+        None -> -1,
+    });
+    let r = await(worker);
+    // Wait until worker + continuation task release the inherited `mt_active` lease back to baseline!
+    for (tries = 0) {
+        if (tries < 2000 && rtMtActiveCount() > baseActive) {
+            sleepMs(2);
+            continue(tries + 1)
+        }
+    };
+    let activeAfter = rtMtActiveCount();
+    let rootsAfter = rtMtTotalRootCount();
+    let extra = sys.rc.collectCycles();
+    let rounds = withForeign(b, p -> byteAt(p, 0));
+    if (r != 0 || activeAfter != baseActive || rootsAfter != 0 || extra != 0 || rounds != 34) {
+        panic("budget handoff mismatch: r=" + intToStr(r)
+            + " active=" + intToStr(activeAfter) + "/" + intToStr(baseActive)
+            + " roots=" + intToStr(rootsAfter)
+            + " extra=" + intToStr(extra)
+            + " rounds=" + intToStr(rounds))
+    };
+    printLn("W5_MT_QUIESCE_BUDGET_HANDOFF_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_quiesce_budget_handoff$EXE_EXT" "$TMP_DIR/w5_mt_quiesce_budget_handoff.sdr"
+for nt in 1 2; do
+    OUT_BH="$(SIDRA_THREADS="$nt" "$TMP_DIR/w5_mt_quiesce_budget_handoff$EXE_EXT")"
+    if [ "$OUT_BH" != "W5_MT_QUIESCE_BUDGET_HANDOFF_OK" ]; then
+        echo "FAIL [w5_mt_quiesce_budget_handoff SIDRA_THREADS=$nt]: got '$OUT_BH'" >&2
+        exit 1
+    fi
+done
+echo "PASS [w5_mt_quiesce_budget_handoff]: 33-round chained callbacks handed off lease and drained to roots=0, extra=0 (SIDRA_THREADS=1,2)"
+
+# ---------------------------------------------------------------------------
+# Case 18: Fiber exit to scheduler idle reclamation (P2 regression):
+#          Fibers creating local ST cycles exit and scheduler idle calls
+#          c_rc_thread_idle_reclaim(1i32) without explicit collectCycles().
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_fiber_idle_reclaim.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.conc.{fiberSpawn, fiberAwait}
+use sys.time.sleepMs
+use sys.rc
+
+data FiberCyc { payload: String, next: Cell (Option FiberCyc) }
+
+def make16K(): String = {
+    let b = bytesNew();
+    for (i = 0) {
+        if (i < 256) {
+            bytesPushStr(b, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            continue(i + 1)
+        }
+    };
+    bytesToString(b)
+}
+
+def main(): Void = {
+    let beforeCyc = sys.rc.cyclesCollectedCount();
+    let fbs = for (i = 0, acc = Nil) {
+        if (i < 30) {
+            let f = fiberSpawn(() -> {
+                let c1 = FiberCyc { payload: make16K(), next: cell None };
+                let c2 = FiberCyc { payload: make16K(), next: cell Some(c1) };
+                c1.next <- Some(c2);
+                1
+            });
+            continue(i + 1, Cons(f, acc))
+        } else acc
+    };
+    let total = for (cur = fbs, acc = 0) {
+        match cur {
+            Nil -> acc,
+            Cons(f, rest) -> continue(rest, acc + fiberAwait(f)),
+        }
+    };
+    for (tries = 0) {
+        if (tries < 200 && sys.rc.cyclesCollectedCount() < beforeCyc + 60) {
+            sleepMs(5);
+            continue(tries + 1)
+        }
+    };
+    let afterCyc = sys.rc.cyclesCollectedCount();
+    if (total != 30 || afterCyc < beforeCyc + 60) {
+        panic("fiber idle reclaim mismatch: total=" + intToStr(total)
+            + " deltaCyc=" + intToStr(afterCyc - beforeCyc))
+    };
+    printLn("W5_FIBER_IDLE_RECLAIM_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_fiber_idle_reclaim$EXE_EXT" "$TMP_DIR/w5_fiber_idle_reclaim.sdr"
+OUT_FIB="$(SIDRA_FIBER_THREADS=2 "$TMP_DIR/w5_fiber_idle_reclaim$EXE_EXT")"
+if [ "$OUT_FIB" != "W5_FIBER_IDLE_RECLAIM_OK" ]; then
+    echo "FAIL [w5_fiber_idle_reclaim]: got '$OUT_FIB'" >&2
+    exit 1
+fi
+echo "PASS [w5_fiber_idle_reclaim]: fiber exit -> scheduler idle reclaimed local ST cycles cleanly"

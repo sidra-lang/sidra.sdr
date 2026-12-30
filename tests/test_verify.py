@@ -3183,6 +3183,46 @@ def _submit_d1_rc_w1_w3(
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 2) RcHeaderProtoState {",
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 1) RcHeaderProtoState {",
         ),
+        (
+            "rc_hdr_release_before_mt_auto_quiesce",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,",
+        ),
+        (
+            "rc_hdr_budget_exhausted_clears_and_releases",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: true,",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: false,",
+        ),
+        (
+            "rc_hdr_budget_mask_hides_pending",
+            "    s.workerMtAutoPending, s.workerMtBudgetRem, s.otherCollectorActive",
+            "    (s.workerMtBudgetRem > 0 && s.workerMtAutoPending), s.workerMtBudgetRem, s.otherCollectorActive",
+        ),
+        (
+            "rc_hdr_unhanded_off_releases_lease",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,\n        workerMtBudgetRem: s.workerMtBudgetRem - 1,\n        otherCollectorActive: if (casWon) s.otherCollectorActive else true,",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: if (casWon) s.mtActiveCount else s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,\n        workerMtBudgetRem: s.workerMtBudgetRem - 1,\n        otherCollectorActive: s.otherCollectorActive,",
+        ),
+        (
+            "rc_hdr_budget_exhausted_noop",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: true,\n        quiesceTransitionOk: s.quiesceTransitionOk,\n    },",
+            "    WfqHandoffBudgetExceeded -> s,",
+        ),
+        (
+            "rc_hdr_budget_exhausted_clears_pending_and_releases",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: true,",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: false,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: false,",
+        ),
+        (
+            "rc_hdr_budget_exhausted_zero_budget_handoff",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: rcWorkerQuiesceMaxMtPasses(),\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: true,",
+            "    WfqHandoffBudgetExceeded -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,\n        workerMtBudgetRem: 0,\n        otherCollectorActive: s.otherCollectorActive,\n        quiesceHandoffPending: true,",
+        ),
+        (
+            "rc_hdr_attempt_skips_budget_dec",
+            "        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,\n        workerMtBudgetRem: s.workerMtBudgetRem - 1,",
+            "        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,\n        workerMtBudgetRem: s.workerMtBudgetRem,",
+        ),
     ]
     def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
         assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
@@ -3190,7 +3230,7 @@ def _submit_d1_rc_w1_w3(
             mp = Path(td) / f"{mname}.sdr"
             mp.write_text(rc_hdr_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
             rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
+                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
                 "--src-root", str(repo_root),
                 "--protocol", "--induction", "--no-vacuity",
                 "--json", "--solver", z3_bin, str(mp),
@@ -4549,6 +4589,86 @@ def _submit_d1_rc_w4_w5(
             "  else if (rcDropShouldForceExternalDrain(extLive, syncedSoftLimit)) RedaForceDrain\n  else RedaNoForce",
             "  else if (syncedSoftLimit > 0 && extLive > syncedSoftLimit) RedaForceDrain\n  else RedaNoForce",
         ),
+        (
+            "rck_excess_live_wrong_boundary",
+            "    let credit = logicalWhiteCount * 4;\n    if (scanBlackSteps > credit) scanBlackSteps - credit else 0",
+            "    let credit = logicalWhiteCount * 2;\n    if (scanBlackSteps > credit) scanBlackSteps - credit else 0",
+        ),
+        (
+            "rck_mt_hw_no_geometric_step",
+            "    let rawStep = if (workBasis > baseThreshold) workBasis else baseThreshold;",
+            "    let rawStep = baseThreshold;",
+        ),
+        (
+            "rck_mt_hw_ignores_live_graph_nodes",
+            "    let workBasis = if (liveGraphNodes > liveRoots) liveGraphNodes else liveRoots;",
+            "    let workBasis = liveRoots;",
+        ),
+        (
+            "rck_mt_hw_over_maxstep_drops_to_base",
+            "    let step = if (rawStep > maxStep) maxStep else rawStep;",
+            "    let step = if (liveGraphNodes > maxStep && liveRoots <= baseThreshold) baseThreshold else if (rawStep > maxStep) maxStep else rawStep;",
+        ),
+        (
+            "rck_mt_shrink_oscillates_above_quarter",
+            "} else if (curHighWater > baseThreshold * 2 && curRoots * 4 < curHighWater) {",
+            "} else if (curHighWater > baseThreshold * 2 && curRoots * 2 < curHighWater) {",
+        ),
+        (
+            "rck_mt_shrink_ignores_live_work_floor",
+            "    let minHwByWork = rcMtCycleHighWaterAfterCollect(baseThreshold, curRoots, liveWorkFloor);",
+            "    let minHwByWork = rcMtCycleHighWaterAfterCollect(baseThreshold, curRoots, 0);",
+        ),
+        (
+            "rck_mt_shrink_min_hyst_base",
+            "    let minHyst = baseThreshold * 2;",
+            "    let minHyst = baseThreshold;",
+        ),
+        (
+            "rck_mt_shrink_nonzero_noop",
+            "    let target = if (minHwByWork > minHyst) minHwByWork else minHyst;\n    if (target < curHighWater) target else curHighWater",
+            "    let _target = if (minHwByWork > minHyst) minHwByWork else minHyst;\n    curHighWater",
+        ),
+        (
+            "rck_mt_adjust_ignores_epoch",
+            "= if (curEpoch != myEpoch) {\n    (curHighWater, curWorkFloor)",
+            "= if (false) {\n    (curHighWater, curWorkFloor)",
+        ),
+        (
+            "rck_mt_adjust_same_epoch_drops_work_floor",
+            "    let clampedNodes = if (myLiveGraphNodes > maxStep) maxStep else myLiveGraphNodes;\n    let postHw = rcMtCycleHighWaterAfterCollect(baseThreshold, postRoots, clampedNodes);",
+            "    let clampedNodes = 0;\n    let postHw = rcMtCycleHighWaterAfterCollect(baseThreshold, postRoots, clampedNodes);",
+        ),
+        (
+            "rck_mt_adjust_same_epoch_noop_zero_floor",
+            "    let cappedHw = if (postHw < curHighWater) postHw else curHighWater;\n    (cappedHw, clampedNodes)",
+            "    let _cappedHw = if (postHw < curHighWater) postHw else curHighWater;\n    (curHighWater, 0)",
+        ),
+        (
+            "rck_mt_trigger_ignores_collecting",
+            "= !isCollecting && !dropDraining && !stCycleCollecting && totalRoots >= highWater",
+            "= !dropDraining && !stCycleCollecting && totalRoots >= highWater",
+        ),
+        (
+            "rck_mt_enter_blocking_ignores_global",
+            "  else if (globalGraphActive) {\n      if (blocking) MceWaitGlobal else MceSkip\n  } else MceEnterExclusive",
+            "  else if (globalGraphActive) {\n      if (blocking) MceEnterExclusive else MceSkip\n  } else MceEnterExclusive",
+        ),
+        (
+            "rck_mt_phase_runs_drops_inside_exclusive",
+            "    McpExclusiveGraph ->\n        if (!graphBroken) (McsRunGraphBreak, McpExclusiveGraph, true)\n        else (McsReleaseExclusive, McpPostReleaseDrop, false),",
+            "    McpExclusiveGraph ->\n        if (!graphBroken) (McsRunGraphBreak, McpExclusiveGraph, true)\n        else if (hasPendingDrops) (McsRunUserDrops, McpExclusiveGraph, true)\n        else (McsReleaseExclusive, McpPostReleaseDrop, false),",
+        ),
+        (
+            "rck_mt_phase_completes_with_pending_drops",
+            "    McpPostReleaseDrop ->\n        if (hasPendingDrops) (McsRunUserDrops, McpPostReleaseDrop, false)\n        else (McsComplete, McpIdle, false),",
+            "    McpPostReleaseDrop ->\n        (McsComplete, McpIdle, false),",
+        ),
+        (
+            "rck_idle_step_ignores_excess_live_wait",
+            "    && (!lastExcessLive || nextWait == 0 || newSinceCc >= nextWait)",
+            "    && true",
+        ),
     ]
     if run_mutants:
         rck_base = rc_cyc_kern_path.read_text(encoding="utf-8")
@@ -4560,6 +4680,22 @@ def _submit_d1_rc_w4_w5(
             "rck_ext_drain_skips_sync_when_pos": "rcDropExternalDrainAction",
             "rck_ext_drain_forces_when_limit_zero": "rcDropExternalDrainAction",
             "rck_ext_drain_misses_eq_boundary": "rcDropExternalDrainAction",
+            "rck_excess_live_wrong_boundary": "rcCycleExcessLiveSteps",
+            "rck_mt_hw_no_geometric_step": "rcMtCycleHighWaterAfterCollect",
+            "rck_mt_hw_ignores_live_graph_nodes": "rcMtCycleHighWaterAfterCollect",
+            "rck_mt_hw_over_maxstep_drops_to_base": "rcMtCycleHighWaterAfterCollect",
+            "rck_mt_shrink_oscillates_above_quarter": "rcMtCycleHighWaterOnShrink",
+            "rck_mt_shrink_ignores_live_work_floor": "rcMtCycleHighWaterOnShrink",
+            "rck_mt_shrink_min_hyst_base": "rcMtCycleHighWaterOnShrink",
+            "rck_mt_shrink_nonzero_noop": "rcMtCycleHighWaterOnShrink",
+            "rck_mt_adjust_ignores_epoch": "rcMtCycleAdjustAfterDrops",
+            "rck_mt_adjust_same_epoch_drops_work_floor": "rcMtCycleAdjustAfterDrops",
+            "rck_mt_adjust_same_epoch_noop_zero_floor": "rcMtCycleAdjustAfterDrops",
+            "rck_mt_trigger_ignores_collecting": "rcMtCycleShouldAutoTrigger",
+            "rck_mt_enter_blocking_ignores_global": "rcMtCycleEnterAction",
+            "rck_mt_phase_runs_drops_inside_exclusive": "rcMtCycleNextPhaseStep",
+            "rck_mt_phase_completes_with_pending_drops": "rcMtCycleNextPhaseStep",
+            "rck_idle_step_ignores_excess_live_wait": "rcCycleShouldIdleStep",
         }
 
         def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
@@ -4605,7 +4741,7 @@ def _submit_d1_rc_w4_w5(
             mp = Path(td) / f"{mname}.sdr"
             mp.write_text(base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
             rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
+                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
                 "--src-root", str(repo_root),
                 "--protocol", "--induction", "--no-vacuity",
                 "--json", "--solver", z3_bin, str(mp),
@@ -4790,6 +4926,76 @@ def _submit_d1_rc_w4_w5(
         for mname, old_s, new_s in rc_rs_mutants:
             pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
 
+    rc_mt_cp_proto_path = repo_root / "verify" / "rc_mt_cycle_pacing_protocol.sdr"
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:mt_cp_proto_no_vac", weight=35)
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, [], True, name="d1_rc_w4_w5:mt_cp_proto_vac", weight=45)
+    rc_mt_cp_mutants = [
+        (
+            "rc_mt_cp_register_misses_trigger",
+            "    let shouldTrig = rcMtCycleShouldAutoTrigger(nextRoots, s.highWater, false, false, false);",
+            "    let shouldTrig = false;",
+        ),
+        (
+            "rc_mt_cp_register_blocked_triggers",
+            "    let shouldTrig = rcMtCycleShouldAutoTrigger(\n        nextRoots, s.highWater, s.globalExclusiveHeld, dropDraining, stCycleCollecting\n    );",
+            "    let shouldTrig = nextRoots >= s.highWater;",
+        ),
+        (
+            "rc_mt_cp_unregister_raises_hw",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater, effFloor);",
+            "    let nextHw = s.highWater + 1;",
+        ),
+        (
+            "rc_mt_cp_shrink_ignores_work_floor",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater, effFloor);",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater, 0);",
+        ),
+        (
+            "rc_mt_cp_shrink_drops_min_hyst",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater, effFloor);\n    let minWorkHw = rcMtCycleHighWaterAfterCollect(s.baseThreshold, nextRoots, effFloor);",
+            "    let minWorkHw = rcMtCycleHighWaterAfterCollect(s.baseThreshold, nextRoots, effFloor);\n    let nextHw = if (nextRoots == 0) s.baseThreshold else if (s.highWater > s.baseThreshold * 2 && nextRoots * 4 < s.highWater) (if (minWorkHw < s.highWater) minWorkHw else s.highWater) else s.highWater;",
+        ),
+        (
+            "rc_mt_cp_shrink_nonzero_noop",
+            "    let nextHw = rcMtCycleHighWaterOnShrink(s.baseThreshold, nextRoots, s.highWater, effFloor);",
+            "    let nextHw = if (nextRoots == 0) s.baseThreshold else s.highWater;",
+        ),
+        (
+            "rc_mt_cp_stale_outer_overwrites_nested",
+            "    let (afterHw, afterFloor) = rcMtCycleAdjustAfterDrops(\n        s.baseThreshold, t2Surviving, s.t1LastLiveGraphNodes,\n        s.t1PublishedEpoch, t2Ep, t2Hw, t2Floor\n    );",
+            "    let (afterHw, afterFloor) = rcMtCycleAdjustAfterDrops(\n        s.baseThreshold, t2Surviving, s.t1LastLiveGraphNodes,\n        t2Ep, t2Ep, t2Hw, t2Floor\n    );",
+        ),
+        (
+            "rc_mt_cp_drop_inside_exclusive",
+            "    let dropSafe = act == McsRunUserDrops && !s.globalExclusiveHeld && !nextHeld;\n    let t2Enter = rcMtCycleEnterAction(true, false, nextHeld, false, false);",
+            "    let heldDuringDrop = true;\n    let dropSafe = act == McsRunUserDrops && !heldDuringDrop;\n    let t2Enter = rcMtCycleEnterAction(true, false, heldDuringDrop, false, false);",
+        ),
+        (
+            "rc_mt_cp_release_keeps_exclusive",
+            "    let (act, nextPhase, nextHeld) =\n        rcMtCycleNextPhaseStep(s.t1Phase, s.t1GraphBroken, s.globalExclusiveHeld, s.t1PendingDrops);\n    let (nextHw, nextFloor, nextEp) =",
+            "    let (act, nextPhase, _nextHeld) =\n        rcMtCycleNextPhaseStep(s.t1Phase, s.t1GraphBroken, s.globalExclusiveHeld, s.t1PendingDrops);\n    let nextHeld = true;\n    let (nextHw, nextFloor, nextEp) =",
+        ),
+        (
+            "rc_mt_cp_release_over_maxstep_drops_to_base",
+            "    let (nextHw, nextFloor, nextEp) =\n        rcMtCyclePublishAfterGraph(s.baseThreshold, s.totalRoots, s.t1LastLiveGraphNodes, s.publishEpoch);\n    let maxStep = if (s.baseThreshold > 262144) s.baseThreshold else 262144;",
+            "    let (rawNextHw, nextFloor, nextEp) =\n        rcMtCyclePublishAfterGraph(s.baseThreshold, s.totalRoots, s.t1LastLiveGraphNodes, s.publishEpoch);\n    let maxStep = if (s.baseThreshold > 262144) s.baseThreshold else 262144;\n    let nextHw = if (s.t1LastLiveGraphNodes > maxStep && s.totalRoots <= s.baseThreshold) s.totalRoots + s.baseThreshold else rawNextHw;",
+        ),
+        (
+            "rc_mt_cp_same_epoch_drops_work_floor",
+            "    let (afterHw, afterFloor) = rcMtCycleAdjustAfterDrops(\n        s.baseThreshold, postRoots, s.t1LastLiveGraphNodes,\n        s.t1PublishedEpoch, s.publishEpoch, s.highWater, s.liveWorkFloor\n    );",
+            "    let (afterHw, afterFloor) = rcMtCycleAdjustAfterDrops(\n        s.baseThreshold, postRoots, 0,\n        s.t1PublishedEpoch, s.publishEpoch, s.highWater, s.liveWorkFloor\n    );",
+        ),
+        (
+            "rc_mt_cp_same_epoch_noop_zero_floor",
+            "    let (afterHw, afterFloor) = rcMtCycleAdjustAfterDrops(\n        s.baseThreshold, postRoots, s.t1LastLiveGraphNodes,\n        s.t1PublishedEpoch, s.publishEpoch, s.highWater, s.liveWorkFloor\n    );",
+            "    let (afterHw, afterFloor) = if (postRoots == 0) (s.baseThreshold, 0) else (s.highWater, 0);",
+        ),
+    ]
+    if run_mutants:
+        rc_mt_cp_base = rc_mt_cp_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_mt_cp_mutants:
+            pool.submit(_run_proto_mut, rc_mt_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:mt_cp_mut:{mname}", weight=15)
+
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)
     rc_dd_mutants = [
@@ -4943,6 +5149,36 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
             "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp6),
         ])
         assert rm6.returncode != 0, f"rcWorkerQuiesceStep skip-purple mutant unexpectedly passed:\n{rm6.stdout}"
+        mp7 = Path(td) / "kernel_quiesce_mt_budget_exhausted_ready.sdr"
+        mp7.write_text(
+            rt_src.replace("          else WfqHandoffBudgetExceeded,", "          else WfqReadyForRelease,", 1),
+            encoding="utf-8",
+        )
+        rm7 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceWithMtStep", "--json", "--solver", z3_bin, str(mp7),
+        ])
+        assert rm7.returncode != 0 and json.loads(rm7.stdout).get("failed", 0) > 0, (
+            f"rcWorkerQuiesceWithMtStep budget-exhausted-ready mutant unexpectedly passed:\n{rm7.stdout}\n{rm7.stderr}"
+        )
+        mp8 = Path(td) / "kernel_quiesce_mt_skips_pending.sdr"
+        mp8.write_text(
+            rt_src.replace(
+                "          else if (otherCollectorActive) WfqHandedOffToCollector\n"
+                "          else if (mtBudgetRem > 0) WfqCollectMtCycles\n"
+                "          else WfqHandoffBudgetExceeded,",
+                "          else WfqReadyForRelease,",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        rm8 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceWithMtStep", "--json", "--solver", z3_bin, str(mp8),
+        ])
+        assert rm8.returncode != 0 and json.loads(rm8.stdout).get("failed", 0) > 0, (
+            f"rcWorkerQuiesceWithMtStep skips-pending mutant unexpectedly passed:\n{rm8.stdout}\n{rm8.stderr}"
+        )
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
@@ -19299,7 +19535,7 @@ def main(): Void = printLn(f"{probe(0)}")
             mp = tmp / f"le_proto_{mname}.sdr"
             mp.write_text(msrc, encoding="utf-8")
             rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
+                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
                 "--src-root", str(repo_root),
                 "--protocol", "--induction", "--no-vacuity",
                 "--json", "--solver", z3_bin, str(mp),
