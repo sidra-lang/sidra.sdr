@@ -514,6 +514,41 @@ def parenSubNewline(a: Int, b: Int): Int = (a
   + b)
   - 1
 
+def branchPostfixCont(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else "0"
+
+def branchPostfixBoth(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else
+    x
+    .toStr()
+
+def branchPostfixComment(x: Int): String = {
+  if (x > 0)
+    x
+    // note
+    .toStr()
+  else "0"
+}
+
+def branchPostfixTrailingComment(x: Int): String = {
+  if (x > 0)
+    x
+    .toStr() // done
+  else "0"
+}
+
+def branchBinAddCont(x: Int): Int =
+  if (x > 0)
+    x
+    + 1
+  else 0
+
 def main(): Void = {
   let _ = whileInvNeg(2);
   let _ = whileMultiLineInvNeg(2);
@@ -542,6 +577,11 @@ def main(): Void = {
   let _ = unaryVsBinaryEdges(5, 3);
   let _ = identSubBlock(4);
   let _ = parenSubNewline(1, 2);
+  let _ = branchPostfixCont(1);
+  let _ = branchPostfixBoth(1);
+  let _ = branchPostfixComment(1);
+  let _ = branchPostfixTrailingComment(1);
+  let _ = branchBinAddCont(1);
   ()
 }
 EOF
@@ -706,12 +746,64 @@ expected_blocks = [
     """def parenSubNewline(a: Int, b: Int): Int = (a
   + b)
   - 1""",
+    """def branchPostfixCont(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else "0\"""",
+    """def branchPostfixBoth(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else
+    x
+    .toStr()""",
+    """def branchPostfixComment(x: Int): String = {
+  if (x > 0)
+    x
+    // note
+    .toStr()
+  else "0"
+}""",
+    """def branchPostfixTrailingComment(x: Int): String = {
+  if (x > 0)
+    x
+    .toStr() // done
+  else "0"
+}""",
+    """def branchBinAddCont(x: Int): Int =
+  if (x > 0)
+    x
+    + 1
+  else 0""",
 ]
 for block in expected_blocks:
     assert block in src, f"missing expected formatted block:\n{block}\n--- GOT ---\n{src}"
 PY
 
-echo "PASS [fmt_unary_minus_and_multiline_cond]: unary minus, contextual keywords, AST cond parens, branch restore, & idempotency verified"
+# R2 P1-1 regression: script-tail synthetic `LitUnit` sharing span with `- 1` / `- 1.5` must NOT collapse space
+"$PYTHON" - "$SIDRA_ABS" "$TMP_DIR" << 'PY'
+import pathlib, subprocess, sys
+sidra, td = sys.argv[1], pathlib.Path(sys.argv[2])
+cases = [
+    ("script_neg_int_spaced", "data T { Foo }\n- 1\n"),
+    ("script_neg_float_spaced", "data T { Foo }\n- 1.5\n"),
+    ("script_neg_int_tight", "data T { Foo }\n-1\n"),
+    ("script_neg_float_tight", "data T { Foo }\n-1.5\n"),
+]
+for name, src in cases:
+    p = td / f"{name}.sdr"
+    p.write_text(src, encoding="utf-8")
+    r1 = subprocess.run([sidra, "fmt", "--stdout", str(p)], capture_output=True, text=True)
+    assert r1.returncode == 0, f"FAIL [{name}] pass1:\n{r1.stderr}"
+    assert r1.stdout == src, f"FAIL [{name}] mismatch:\n--- GOT ---\n{r1.stdout!r}\n--- EXP ---\n{src!r}"
+    p2 = td / f"{name}.p2.sdr"
+    p2.write_text(r1.stdout, encoding="utf-8")
+    chk = subprocess.run([sidra, "fmt", "--check", str(p2)], capture_output=True, text=True)
+    assert chk.returncode == 0, f"FAIL [{name}] fmt --check:\n{chk.stderr}"
+PY
+
+echo "PASS [fmt_unary_minus_and_multiline_cond]: unary minus, contextual keywords, AST cond parens, branch restore, script tail, & idempotency verified"
 PASS=$((PASS + 1))
 
 # ============================================================================
@@ -1122,6 +1214,7 @@ with tempfile.TemporaryDirectory() as td:
         (root / "src/fmt/kernel.sdr", "fmtPostLineHangingAction"),
         (root / "src/fmt/kernel.sdr", "classifyFmtMinusRole"),
         (root / "src/fmt/kernel.sdr", "fmtUnaryNeedsSpaceBefore"),
+        (root / "src/fmt/kernel.sdr", "fmtResolvedSpaceBefore"),
         (root / "src/pkg/init_kernel.sdr", "classifyLstatKind"),
         (root / "src/pkg/init_kernel.sdr", "classifyRequiredPath"),
         (root / "src/pkg/init_kernel.sdr", "shouldInstallPreCommitHook"),
@@ -1137,11 +1230,13 @@ with tempfile.TemporaryDirectory() as td:
         (root / "src/fmt/kernel.sdr", "  && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
         (root / "src/fmt/kernel.sdr", "if (!hasEntry || poppedKind == FckNone) {", "if (!hasEntry) {", "fmtCondCloseEffect", "fmt_cond_close_grouping"),
         (root / "src/fmt/kernel.sdr", "else if (poppedKind == FckWhile) {", "else if (false) {", "fmtCondCloseEffect", "fmt_cond_close_while"),
+        (root / "src/fmt/kernel.sdr", "    if (stillInsideBranch) FhaKeep\n", "    if (false) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_inside_branch"),
         (root / "src/fmt/kernel.sdr", "  else if (wasIfHanging) FhaClearBranch\n", "  else if (wasIfHanging) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_no_else"),
         (root / "src/fmt/kernel.sdr", "    if (wasIfHanging) FhaClearBranch else FhaKeep", "    if (wasIfHanging) FhaClearAll else FhaKeep", "fmtPostLineHangingAction", "fmt_hanging_else_keep_eq"),
-        (root / "src/fmt/kernel.sdr", "  if (isAstBinarySub) FmrBinary\n", "  if (false) FmrBinary\n", "classifyFmtMinusRole", "fmt_minus_binary_override"),
-        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && isSpacedUnaryNeg && nextIsNumLit)", "nextIsSym || (role == FmrUnaryPrefix && isSpacedUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_unary_spaced_neg"),
-        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && isSpacedUnaryNeg && nextIsNumLit)", "nextIsSym || (isSpacedUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_neg_lit_space"),
+        (root / "src/fmt/kernel.sdr", "  if (hasAstRole) astRole\n", "  if (false) astRole\n", "classifyFmtMinusRole", "fmt_minus_ast_authoritative"),
+        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (role == FmrUnaryPrefix && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_unary_spaced_neg"),
+        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_neg_lit_space"),
+        (root / "src/fmt/kernel.sdr", "    classifyFmtMinusRole(hasAstRole, astRole, prevClosedCond, unaryPrefixCtx),", "    classifyFmtMinusRole(false, astRole, prevClosedCond, unaryPrefixCtx),", "fmtResolvedSpaceBefore", "fmt_resolved_drops_ast"),
         (root / "src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
         (root / "src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
         (root / "src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
