@@ -709,17 +709,29 @@ EOF
 
 typedef int (*real_fchmod_fn)(int, mode_t);
 typedef int (*real_ftruncate_fn)(int, off_t);
+typedef int (*real_linkat_fn)(int, const char *, int, const char *, int);
+typedef int (*real_unlinkat_fn)(int, const char *, int);
 
 static int32_t g_fail_fchmod = 0;
 static int32_t g_fail_ftruncate = 0;
 static int32_t g_publish_on_fchmod = 0;
 static char g_publish_src[1024];
 static char g_publish_dst[1024];
+static int32_t g_rename_dir_before_linkat = 0;
+static int32_t g_rename_dir_after_linkat = 0;
+static char g_dir_old[1024];
+static char g_dir_new[1024];
+static int32_t g_unlinkat_eintr_once = 0;
+static int32_t g_unlinkat_fail_always = 0;
 
 void test_set_open_mode_fault(int32_t fail_fchmod, int32_t fail_ftruncate) {
     g_fail_fchmod = fail_fchmod;
     g_fail_ftruncate = fail_ftruncate;
     g_publish_on_fchmod = 0;
+    g_rename_dir_before_linkat = 0;
+    g_rename_dir_after_linkat = 0;
+    g_unlinkat_eintr_once = 0;
+    g_unlinkat_fail_always = 0;
 }
 
 void test_set_concurrent_publish_on_fchmod(
@@ -727,11 +739,35 @@ void test_set_concurrent_publish_on_fchmod(
     const char *dst_path,
     int32_t fail_fchmod
 ) {
-    g_fail_fchmod = fail_fchmod;
-    g_fail_ftruncate = 0;
+    test_set_open_mode_fault(fail_fchmod, 0);
     g_publish_on_fchmod = 1;
     snprintf(g_publish_src, sizeof(g_publish_src), "%s", src_path != NULL ? src_path : "");
     snprintf(g_publish_dst, sizeof(g_publish_dst), "%s", dst_path != NULL ? dst_path : "");
+}
+
+void test_set_dir_rename_on_linkat(
+    const char *old_dir,
+    const char *new_dir,
+    int32_t before_linkat,
+    int32_t after_linkat
+) {
+    test_set_open_mode_fault(0, 0);
+    g_rename_dir_before_linkat = before_linkat;
+    g_rename_dir_after_linkat = after_linkat;
+    snprintf(g_dir_old, sizeof(g_dir_old), "%s", old_dir != NULL ? old_dir : "");
+    snprintf(g_dir_new, sizeof(g_dir_new), "%s", new_dir != NULL ? new_dir : "");
+}
+
+void test_set_unlinkat_fault(int32_t eintr_once, int32_t fail_always) {
+    test_set_open_mode_fault(0, 0);
+    g_unlinkat_eintr_once = eintr_once;
+    g_unlinkat_fail_always = fail_always;
+}
+
+int64_t test_file_nlink(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    return (int64_t)st.st_nlink;
 }
 
 int fchmod(int fd, mode_t mode) {
@@ -755,6 +791,34 @@ int ftruncate(int fd, off_t length) {
     real_ftruncate_fn real_fn = (real_ftruncate_fn)dlsym(RTLD_NEXT, "ftruncate");
     return real_fn(fd, length);
 }
+
+int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    if (g_rename_dir_before_linkat != 0) {
+        g_rename_dir_before_linkat = 0;
+        (void)rename(g_dir_old, g_dir_new);
+    }
+    real_linkat_fn real_fn = (real_linkat_fn)dlsym(RTLD_NEXT, "linkat");
+    int rc = real_fn(olddirfd, oldpath, newdirfd, newpath, flags);
+    if (g_rename_dir_after_linkat != 0) {
+        g_rename_dir_after_linkat = 0;
+        (void)rename(g_dir_old, g_dir_new);
+    }
+    return rc;
+}
+
+int unlinkat(int dirfd, const char *pathname, int flags) {
+    if (g_unlinkat_fail_always != 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (g_unlinkat_eintr_once != 0) {
+        g_unlinkat_eintr_once = 0;
+        errno = EINTR;
+        return -1;
+    }
+    real_unlinkat_fn real_fn = (real_unlinkat_fn)dlsym(RTLD_NEXT, "unlinkat");
+    return real_fn(dirfd, pathname, flags);
+}
 EOF
     cat > "$FCHMOD_PROJ/src/main.sdr" << 'EOF'
 use sys.env.getEnv
@@ -767,6 +831,9 @@ use std.str.strStartsWith
 
 extern "test_set_open_mode_fault" def c_set_open_mode_fault(failFchmod: Int32, failFtrunc: Int32): Void
 extern "test_set_concurrent_publish_on_fchmod" def c_set_concurrent_publish(src: String, dst: String, failFchmod: Int32): Void
+extern "test_set_dir_rename_on_linkat" def c_set_dir_rename_on_linkat(oldDir: String, newDir: String, beforeLink: Int32, afterLink: Int32): Void
+extern "test_set_unlinkat_fault" def c_set_unlinkat_fault(eintrOnce: Int32, failAlways: Int32): Void
+extern "test_file_nlink" def c_file_nlink(path: String): Int
 
 def countPrivateTemps(dir: String): Int =
     match readDir(dir) {
@@ -819,7 +886,7 @@ def main(): Void = {
     let okNoTmp3 = countPrivateTemps(dir) == 0;
 
     // 4. Concurrent rename publishes 13 B peer file B during fchmod, and fchmod succeeds ->
-    //    atomic link(tmp, path) fails with EEXIST -> open returns Err, target B (13 B) stays intact, zero temp files
+    //    atomic linkat(dirfd, tmp, dirfd, base, 0) fails with EEXIST -> Err, B intact, zero temp files
     let okPeer2Seed = match writeFile(pRace2Src, peerPayload) { Ok(()) -> true, Err(_) -> false };
     c_set_concurrent_publish(pRace2Src, pRace2, 0i32);
     let okRace2Err = match fileWriterOpenNew(pRace2, 0o640) { Err(_) -> true, Ok(_) -> false };
@@ -842,7 +909,7 @@ def main(): Void = {
     };
     let okNewContent = match readFile(pExist) { Ok(s) -> s == "SHORT", Err(_) -> false };
 
-    // 7. Uncontended fileWriterOpenNew with explicit mode succeeds cleanly with zero leftover temp files
+    // 7. Uncontended fileWriterOpenNew with explicit mode succeeds cleanly with nlink == 1 and zero temp files
     let okExclCreate = match fileWriterOpenNew(pNew, 0o640) {
         Err(_) -> false,
         Ok(w) -> match (fileWriterWriteStr(w, "FRESH"), fileWriterClose(w)) {
@@ -851,9 +918,72 @@ def main(): Void = {
         },
     };
     let okExclRead = match readFile(pNew) { Ok(s) -> s == "FRESH", Err(_) -> false };
-    let okNoTmp7 = countPrivateTemps(dir) == 0;
+    let okNoTmp7 = countPrivateTemps(dir) == 0 && c_file_nlink(pNew) == 1;
 
-    // 8. Special file `/dev/null` works cleanly with fileWriterOpen (no fchmod/ftruncate needed)
+    // 8. Concurrent parent-directory rename BEFORE linkat -> dirfd keeps linkat & unlinkat on the same
+    //    directory inode: file published inside renamed dir with nlink == 1 and zero leftover temp files
+    let dBeforeOld = root + "/dir_before_old";
+    let dBeforeNew = root + "/dir_before_new";
+    let _ = removeDirAll(dBeforeOld);
+    let _ = removeDirAll(dBeforeNew);
+    let _ = mkdirAll(dBeforeOld);
+    c_set_dir_rename_on_linkat(dBeforeOld, dBeforeNew, 1i32, 0i32);
+    let okDirBefore = match fileWriterOpenNew(dBeforeOld + "/target.txt", 0o640) {
+        Err(_) -> false,
+        Ok(w) -> match (fileWriterWriteStr(w, "DIR-BEFORE"), fileWriterClose(w)) {
+            (Ok(()), Ok(())) -> true,
+            _ -> false,
+        },
+    };
+    let okDirBeforeCheck =
+        match readFile(dBeforeNew + "/target.txt") { Ok(s) -> s == "DIR-BEFORE", Err(_) -> false }
+        && countPrivateTemps(dBeforeNew) == 0
+        && c_file_nlink(dBeforeNew + "/target.txt") == 1;
+    let _ = removeDirAll(dBeforeNew);
+
+    // 9. Concurrent parent-directory rename AFTER linkat -> dirfd still unlinks temp name in the renamed
+    //    directory: published file has nlink == 1 (no extra hard link) and zero leftover temp files
+    let dAfterOld = root + "/dir_after_old";
+    let dAfterNew = root + "/dir_after_new";
+    let _ = removeDirAll(dAfterOld);
+    let _ = removeDirAll(dAfterNew);
+    let _ = mkdirAll(dAfterOld);
+    c_set_dir_rename_on_linkat(dAfterOld, dAfterNew, 0i32, 1i32);
+    let okDirAfter = match fileWriterOpenNew(dAfterOld + "/target.txt", 0o640) {
+        Err(_) -> false,
+        Ok(w) -> match (fileWriterWriteStr(w, "DIR-AFTER"), fileWriterClose(w)) {
+            (Ok(()), Ok(())) -> true,
+            _ -> false,
+        },
+    };
+    let okDirAfterCheck =
+        match readFile(dAfterNew + "/target.txt") { Ok(s) -> s == "DIR-AFTER", Err(_) -> false }
+        && countPrivateTemps(dAfterNew) == 0
+        && c_file_nlink(dAfterNew + "/target.txt") == 1;
+    let _ = removeDirAll(dAfterNew);
+
+    // 10. First unlinkat returns EINTR -> retried cleanly -> open succeeds with nlink == 1 and zero temp files
+    let pEintr = dir + "/unlink_eintr.txt";
+    c_set_unlinkat_fault(1i32, 0i32);
+    let okEintr = match fileWriterOpenNew(pEintr, 0o640) {
+        Err(_) -> false,
+        Ok(w) -> match (fileWriterWriteStr(w, "EINTR-OK"), fileWriterClose(w)) {
+            (Ok(()), Ok(())) -> true,
+            _ -> false,
+        },
+    };
+    let okEintrCheck =
+        match readFile(pEintr) { Ok(s) -> s == "EINTR-OK", Err(_) -> false }
+        && countPrivateTemps(dir) == 0
+        && c_file_nlink(pEintr) == 1;
+
+    // 11. Persistent unlinkat failure (EIO) -> fail closed (returns Err rather than silently leaving extra link)
+    let pUnlinkFail = dir + "/unlink_fail.txt";
+    c_set_unlinkat_fault(0i32, 1i32);
+    let okUnlinkFailErr = match fileWriterOpenNew(pUnlinkFail, 0o640) { Err(_) -> true, Ok(_) -> false };
+    c_set_open_mode_fault(0i32, 0i32);
+
+    // 12. Special file `/dev/null` works cleanly with fileWriterOpen (no fchmod/ftruncate needed)
     let okDevNull = match fileWriterOpen("/dev/null") {
         Err(_) -> false,
         Ok(w) -> match (fileWriterWriteStr(w, "discard"), fileWriterClose(w)) {
@@ -867,10 +997,13 @@ def main(): Void = {
         && okPeer1Seed && okRace1Err && okRace1Intact && okNoTmp3
         && okPeer2Seed && okRace2Err && okRace2Intact && okNoTmp4
         && okErr2 && okKeep2 && okReplace && okNewContent
-        && okExclCreate && okExclRead && okNoTmp7 && okDevNull) {
+        && okExclCreate && okExclRead && okNoTmp7
+        && okDirBefore && okDirBeforeCheck
+        && okDirAfter && okDirAfterCheck
+        && okEintr && okEintrCheck && okUnlinkFailErr && okDevNull) {
         printLn("FCHMOD_PRESERVE_OK")
     } else {
-        printLn(f"FCHMOD_PRESERVE_FAIL seed={okSeed} e1={okErr1},{okKeep1} excl={okErrExcl},{okAbsent},{okNoTmp2} r1={okPeer1Seed},{okRace1Err},{okRace1Intact},{okNoTmp3} r2={okPeer2Seed},{okRace2Err},{okRace2Intact},{okNoTmp4} e2={okErr2},{okKeep2} rep={okReplace},{okNewContent} cr={okExclCreate},{okExclRead},{okNoTmp7} dn={okDevNull}")
+        printLn(f"FCHMOD_PRESERVE_FAIL seed={okSeed} e1={okErr1},{okKeep1} excl={okErrExcl},{okAbsent},{okNoTmp2} r1={okPeer1Seed},{okRace1Err},{okRace1Intact},{okNoTmp3} r2={okPeer2Seed},{okRace2Err},{okRace2Intact},{okNoTmp4} e2={okErr2},{okKeep2} rep={okReplace},{okNewContent} cr={okExclCreate},{okExclRead},{okNoTmp7} db={okDirBefore},{okDirBeforeCheck} da={okDirAfter},{okDirAfterCheck} ei={okEintr},{okEintrCheck} uf={okUnlinkFailErr} dn={okDevNull}")
     }
 }
 EOF

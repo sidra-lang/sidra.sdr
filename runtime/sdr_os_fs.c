@@ -2054,6 +2054,17 @@ static int32_t sdr_fw_write_raw_partial(sdr_fw_t *fw, const uint8_t *data, size_
     return 0;
 }
 
+#if !defined(_WIN32)
+static int sdr_fw_unlinkat_retry(int dirfd, const char *name)
+{
+    for (;;) {
+        if (unlinkat(dirfd, name, 0) == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
+#endif
+
 void *sdr_sys_fw_open(
     const char *path,
     int32_t mode,
@@ -2108,68 +2119,91 @@ void *sdr_sys_fw_open(
     return (void *)fw;
 #else
     if (stage_via_private_tmp != 0) {
-        /* Exclusive creation with explicit POSIX mode:
-         * 1. Create a private temp file (`O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, 0600)
-         *    in the target directory so no other writer can observe or replace it.
-         * 2. Perform all fallible initialization (`fchmod`) on the private `fd`.
-         * 3. Atomically publish at `path` via `link(tmp, path)` (fails with `EEXIST`
-         *    if another writer already published `path`), then always unlink `tmp`.
-         * Target `path` is never unlinked on any error path. */
+        /* Exclusive creation with explicit POSIX mode pinned to parent `dirfd`:
+         * 1. Open and pin the parent directory (`O_RDONLY|O_DIRECTORY|O_CLOEXEC`) so concurrent
+         *    renames of the parent directory cannot detach `linkat`/`unlinkat` from the same dir inode.
+         * 2. Create a private temp file via `openat(dirfd, tmp_name, O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600)`.
+         * 3. Perform all fallible initialization (`fchmod`) on the private `fd`.
+         * 4. Atomically publish at `base_name` via `linkat(dirfd, tmp_name, dirfd, base_name, 0)`,
+         *    always clean up `tmp_name` via `unlinkat(dirfd, tmp_name, 0)` (retrying `EINTR`),
+         *    and fail closed if cleanup fails so no second hard link is silently left behind.
+         * Target `base_name` is never unlinked on any error path. */
         size_t path_len = strlen(path);
         if (path_len == 0u || path[path_len - 1u] == '/') {
             free(fw);
             return NULL;
         }
         const char *slash = strrchr(path, '/');
-        size_t dir_len = (slash != NULL) ? (size_t)(slash - path + 1) : 0u;
-        size_t tmp_cap = dir_len + 80u;
-        char *tmp_path = (char *)malloc(tmp_cap);
-        if (tmp_path == NULL) {
+        const char *base_name = (slash != NULL) ? (slash + 1) : path;
+        if (base_name[0] == '\0'
+            || (base_name[0] == '.' && base_name[1] == '\0')
+            || (base_name[0] == '.' && base_name[1] == '.' && base_name[2] == '\0')) {
+            free(fw);
+            return NULL;
+        }
+        int dirfd = -1;
+        if (slash == NULL) {
+            dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } else if (slash == path) {
+            dirfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } else {
+            size_t dir_len = (size_t)(slash - path);
+            char *parent_dir = (char *)malloc(dir_len + 1u);
+            if (parent_dir == NULL) {
+                free(fw);
+                return NULL;
+            }
+            memcpy(parent_dir, path, dir_len);
+            parent_dir[dir_len] = '\0';
+            dirfd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            free(parent_dir);
+        }
+        if (dirfd < 0) {
             free(fw);
             return NULL;
         }
         static uint64_t sdr_fw_tmp_seq = 0u;
         unsigned long pid_u = (unsigned long)getpid();
+        char tmp_name[80];
         int fd = -1;
         for (int attempt = 0; attempt < 64; attempt++) {
             uint64_t seq = __atomic_add_fetch(&sdr_fw_tmp_seq, 1u, __ATOMIC_RELAXED);
-            if (dir_len > 0u) memcpy(tmp_path, path, dir_len);
             int n = snprintf(
-                tmp_path + dir_len,
-                tmp_cap - dir_len,
+                tmp_name,
+                sizeof(tmp_name),
                 ".sdr_fw_new.%lu.%llu.%d",
                 pid_u,
                 (unsigned long long)seq,
                 attempt);
-            if (n <= 0 || (size_t)n >= tmp_cap - dir_len) {
-                free(tmp_path);
+            if (n <= 0 || (size_t)n >= sizeof(tmp_name)) {
+                close(dirfd);
                 free(fw);
                 return NULL;
             }
-            fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
+            fd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
             if (fd >= 0) break;
             if (errno != EEXIST) {
-                free(tmp_path);
+                close(dirfd);
                 free(fw);
                 return NULL;
             }
         }
         if (fd < 0) {
-            free(tmp_path);
+            close(dirfd);
             free(fw);
             return NULL;
         }
         if (fchmod(fd, (mode_t)(mode & 07777)) != 0) {
             close(fd);
-            (void)unlink(tmp_path);
-            free(tmp_path);
+            (void)sdr_fw_unlinkat_retry(dirfd, tmp_name);
+            close(dirfd);
             free(fw);
             return NULL;
         }
-        int link_rc = link(tmp_path, path);
-        (void)unlink(tmp_path);
-        free(tmp_path);
-        if (link_rc != 0) {
+        int link_rc = linkat(dirfd, tmp_name, dirfd, base_name, 0);
+        int unlink_rc = sdr_fw_unlinkat_retry(dirfd, tmp_name);
+        close(dirfd);
+        if (link_rc != 0 || unlink_rc != 0) {
             close(fd);
             free(fw);
             return NULL;

@@ -19313,6 +19313,11 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
             ("mut_fw_direct_full_acc", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "(written, directLen - written,", "(directLen, 0,")),
             ("mut_fw_direct_drop_acc", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "(written, directLen - written,", "(0, directLen,")),
             ("mut_fw_direct_short_ok", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "osOk && written == directLen)", "osOk)")),
+            # Production post-flush continuation kernel mutants:
+            # - cross-boundary flush partial fail (e.g. 40000+30000 flushing 3 B) erroneously permitting tail copy
+            # - direct pre-flush partial fail erroneously permitting out-of-order direct write
+            ("mut_fw_postflush_cross_tail_on_short", "fileWriterPostFlushAction", make_mutant(fs_src, "fileWriterPostFlushAction", "if (copyFillOk && flushOk && flushWritten == bufCap) 2 else 0", "if (copyFillOk) 2 else 0")),
+            ("mut_fw_postflush_direct_on_preflush_fail", "fileWriterPostFlushAction", make_mutant(fs_src, "fileWriterPostFlushAction", "if (bufUsed == 0 || (flushOk && flushWritten == bufUsed)) 1 else 0", "1")),
             # Production stage-obs kernel mutant: passing unexecuted flushOk=true on unfull act==2
             ("mut_fw_stageobs_small_flush_leak", "fileWriterStageObs", make_mutant(fs_src, "fileWriterStageObs", "if (!copyFillOk || fillNextUsed < bufCap) (copyFillOk, false, 0, false, 0, false)", "if (!copyFillOk || fillNextUsed < bufCap) (copyFillOk, flushOk, 0, false, 0, false)")),
             # Production unified write-outcome kernel mutants:
@@ -19356,26 +19361,26 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
         proto_mutants = [
             (
                 "proto_direct_partial_drop_progress",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && nextUsed == 0",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
                 "writeDirectPartialFail",
             ),
             (
                 "proto_direct_partial_count_full",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && nextUsed == 0",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
                 "writeDirectPartialFail",
             ),
             (
                 "proto_exact_fill_drop_buf",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && accLen == writeLen",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: 0,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && accLen == writeLen",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == writeLen",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: 0,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == writeLen",
                 "writeExactFillFlushFail",
             ),
             (
                 "proto_cross_count_full",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && accLen == cap - s.bufUsed",
-                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && !writeOk\n            && accLen == cap - s.bufUsed",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == cap - s.bufUsed",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == cap - s.bufUsed",
                 "writeCrossFlushFail",
             ),
             (
