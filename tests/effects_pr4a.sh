@@ -1093,15 +1093,15 @@ EOF
 run_all_5_modes "t08c_shadow" "$TMP_DIR/t08c_shadow.sdr" "607:42"
 
 cat > "$TMP_DIR/t08c_hof_cps.sdr" << 'EOF'
-use std.list.{listMap}
+use std.control.map
 use std.str.{intToStr, strJoin}
 effect Yield { def y(x: Int): Int }
 def main(): Void = {
-    let ys = match listMap([1, 2, 3], x -> Yield.y(x)) {
+    let ys = match map([1, 2, 3], x -> Yield.y(x)) {
         v -> v,
         effect Yield.y(n), k -> resumeWith(k, n * 10),
     };
-    printLn(strJoin(listMap(ys, intToStr), ","))
+    printLn(strJoin(map(ys, intToStr), ","))
 }
 EOF
 run_all_5_modes "t08c_hof_cps" "$TMP_DIR/t08c_hof_cps.sdr" "10,20,30"
@@ -1149,7 +1149,8 @@ pub def genAndTick(): Void / {State, Yield} = {
 EOF
 cat > "$TMP_DIR/inv4/src/main.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
-use std.list.{listMap, listRev}
+use std.control.map
+use std.list.listRev
 use worker.{State, Yield, genAndTick}
 def main(): Void = {
     let st = cell 5;
@@ -1161,7 +1162,7 @@ def main(): Void = {
         effect State.get() -> resume(@st),
         effect State.put(v) -> { st <- v; resume(()) },
     };
-    printLn(strJoin(listMap(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
+    printLn(strJoin(map(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
 }
 EOF
 (cd "$TMP_DIR/inv4" && SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=1 "$ABS_SIDRA_BIN" check --no-cache >/dev/null)
@@ -1183,7 +1184,8 @@ fi
 # Dirty entry module after warm `.sdri` cache (worker stays cached via `.sdri`)
 cat > "$TMP_DIR/inv4/src/main.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
-use std.list.{listMap, listRev}
+use std.control.map
+use std.list.listRev
 use worker.{State, Yield, genAndTick}
 def main(): Void = {
     let st = cell 7;
@@ -1195,7 +1197,7 @@ def main(): Void = {
         effect State.get() -> resume(@st),
         effect State.put(v) -> { st <- v; resume(()) },
     };
-    printLn(strJoin(listMap(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
+    printLn(strJoin(map(listRev(@ys), intToStr), ",") + "|" + intToStr(@st))
 }
 EOF
 inv4_sdri="$(cd "$TMP_DIR/inv4" && SIDRA_CACHE_STATS=1 SIDRA_CACHE_DIR="$TMP_DIR/inv4_cache" SIDRA_JOBS=4 "$ABS_SIDRA_BIN" check 2>&1)"
@@ -1255,7 +1257,7 @@ fi
 # ============================================================================
 cat > "$TMP_DIR/t09_s0_runtime_parity.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
-use std.list.{listMap}
+use std.control.map
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecToList}
 
 type ClockFn = () -> Int / Clock
@@ -1362,7 +1364,7 @@ def main(): Void = {
         + "|" + intToStr(rEsc0) + ":" + intToStr(rEsc1)
         + "|" + strJoin(vecToList(logs), ",")
         + "|" + intToStr(rS05)
-        + "|" + strJoin(listMap(rS06, intToStr), ",")
+        + "|" + strJoin(map(rS06, intToStr), ",")
     )
 }
 EOF

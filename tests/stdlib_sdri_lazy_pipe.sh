@@ -353,14 +353,14 @@ if [ "$("$TMP_DIR/alias_foldable")" != "alias_fold_ok" ]; then
 fi
 
 # 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib
-# (covers ItForm `listLen`, ItAlias `std.simd.I64` & `std.buf.StringBuf`, and ItEffect `std.eff.State`).
+# (covers ItForm `std.bytes.bytesIndexValid`, ItAlias `std.simd.I64` & `std.buf.StringBuf`, and ItEffect `std.eff.State`).
 cat > "$TMP_DIR/lsp_hover.sdr" << 'EOF'
-use std.list.listLen
+use std.bytes.bytesIndexValid
 use std.simd.I64
 use std.eff.State
 use std.buf.StringBuf
 def foo(x: I64, b: StringBuf): I64 / State Int = x
-def main(): Void = printLn(if (([7] |> listLen) == 1) "ok" else "bad")
+def main(): Void = printLn(if (bytesIndexValid(1, 0)) "ok" else "bad")
 EOF
 "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR/lsp_hover.sdr" << 'PYEOF'
 import json, subprocess, sys
@@ -373,7 +373,7 @@ def frame(obj):
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 checks = [
-    (2, 5, 43, ["ensures r -> r >= 0", "non-negative"], "std.list.listLen"),
+    (2, 5, 34, ["ensures r -> r <==>", "single-byte index bounds"], "std.bytes.bytesIndexValid"),
     (3, 1, 14, ["Signed 64-bit integer lane alias"], "std.simd.I64"),
     (4, 2, 13, ["Mutable state effect holding a single value"], "std.eff.State"),
     (5, 3, 15, ["StringBuf", "std.bytes.Bytes"], "std.buf.StringBuf"),

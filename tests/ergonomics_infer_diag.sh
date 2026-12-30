@@ -70,8 +70,7 @@ if _lt_want_part 1; then
 # 1. Bidirectional Type Inference & Deferred `.field` Solving
 # =========================================================================
 cat > "$TMP_DIR/bidir_and_fields.sdr" << 'EOF'
-use std.list.listMap
-use std.control.foldl
+use std.control.{foldl, map}
 use std.str.{intToStr, i32ToStr, strJoin}
 
 data Inner { val: Int }
@@ -88,12 +87,12 @@ def testBidirAndFields(): String = {
         User { name: "lin", age: 25, inner: Inner { val: 20 } },
     ];
     // Lambda parameter inference + deferred .field with ambiguous `.name` / `.age` across User & Org
-    let names = listMap(users, u -> u.name);
+    let names = map(users, u -> u.name);
     let totalAge = foldl(users, 0, (acc, u) -> acc + u.age);
     // Lambda-first two-wave inference
     let firstOrgName = applyTo(o -> o.name, Org { name: "acme", age: 5, inner: Inner { val: 1 } });
     // Chained deferred field access (`it.inner.val`)
-    let innerSum = foldl(listMap(users, it -> it.inner.val), 0, (a, b) -> a + b);
+    let innerSum = foldl(map(users, it -> it.inner.val), 0, (a, b) -> a + b);
     // Deferred local lambda unified at call site (despite Org also having `.name`)
     let getName = x -> x.name;
     let picked = getName(User { name: "kai", age: 1, inner: Inner { val: 0 } });
@@ -593,7 +592,7 @@ assert_eq "let_poly_field" "42|ok|first|7|rex|mimi" "$("$TMP_DIR/let_poly_field$
 
 # 7e. Blocker 5: deferred numeric literals with Int32/Float32 fields, nested arith, blocks & generic calls
 cat > "$TMP_DIR/deferred_num_lits.sdr" << 'EOF'
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 data Sample { amount: Int32, rate: Float32 }
@@ -602,7 +601,7 @@ def inc(x) = x.amount + 1
 def more(x) = 1.0 + x.rate
 def nested(x) = (1 + 2) + x.amount
 def id(x: a): a = x
-def listCount(xs: List a): Int = listLen(xs)
+def listCount(xs: List a): Int = len(xs)
 
 def main(): Void = {
     let s = Sample { amount: 10i32, rate: 2.5f32 };

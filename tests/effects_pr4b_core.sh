@@ -52,7 +52,7 @@ run_all_5_modes() {
 cat > "$TMP_DIR/t01_std_eff.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listMap}
+use std.control.map
 use std.str.{intToStr, strJoin}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.eff.{
@@ -119,7 +119,7 @@ def main(): Void = {
         intToStr(stRes) + ":" + intToStr(stFin) + ":" + intToStr(ev) + ":" + intToStr(ex) + "|" +
         f1s + ":" + f2s + "|" +
         intToStr(eRes) + ":" + strJoin(eList, ",") + ":" + intToStr(feRes) + ":" + intToStr(@feAcc) + ":" + intToStr(igRes) + "|" +
-        strJoin(listMap(taken, intToStr), ",") + ":" + strJoin(listMap(allY, intToStr), ",") + ":" + intToStr(folded) + ":" + foundS + "|" +
+        strJoin(map(taken, intToStr), ",") + ":" + strJoin(map(allY, intToStr), ",") + ":" + intToStr(folded) + ":" + foundS + "|" +
         intToStr(cRes) + ":" + intToStr(cEnd) + ":" + intToStr(cFix) + "|" +
         strJoin(vecToList(logs), ",")
     )
@@ -666,7 +666,7 @@ PASS=$((PASS + 1))
 # Invariant 1: Order independence (swapped effect rows & arms with `std.eff`)
 cat > "$TMP_DIR/t04a_ord1.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
-use std.list.{listMap}
+use std.control.map
 use std.eff.{State, Yield, runState, takeYield, modifyState}
 def work(): Void / {State Int, Yield Int} = {
     let a = State.get();
@@ -676,12 +676,12 @@ def work(): Void / {State Int, Yield Int} = {
 }
 def main(): Void = {
     let (ys, st) = runState(10, () -> takeYield(2, () -> work()));
-    printLn(strJoin(listMap(ys, intToStr), ",") + "|" + intToStr(st))
+    printLn(strJoin(map(ys, intToStr), ",") + "|" + intToStr(st))
 }
 EOF
 cat > "$TMP_DIR/t04a_ord2.sdr" << 'EOF'
 use std.str.{intToStr, strJoin}
-use std.list.{listMap}
+use std.control.map
 use std.eff.{State, Yield, runState, takeYield, modifyState}
 def work(): Void / {Yield Int, State Int} = {
     let a = State.get();
@@ -691,7 +691,7 @@ def work(): Void / {Yield Int, State Int} = {
 }
 def main(): Void = {
     let (ys, st) = runState(10, () -> takeYield(2, () -> work()));
-    printLn(strJoin(listMap(ys, intToStr), ",") + "|" + intToStr(st))
+    printLn(strJoin(map(ys, intToStr), ",") + "|" + intToStr(st))
 }
 EOF
 run_all_5_modes "t04a_ord1" "$TMP_DIR/t04a_ord1.sdr" "10,15|15"

@@ -23,7 +23,8 @@ extract_fn_ir() {
 
 cat > "$TMP_DIR/wb_suite.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.{listMap, listAppend}
+use std.control.map
+use std.list.listAppend
 use std.vec.{Vec, vecWithCap, vecPush, vecSet, vecGetOr, vecLen}
 use std.str.{intToStr, floatToStr}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesLen}
@@ -212,7 +213,7 @@ pub def freshEscapedInLoop(holder: Cell (MutArray String), src: MutArray String,
 }
 
 pub def heavyTrmcListMap(xs: List Int): List Int =
-    listMap(xs, x -> (x + 1) ^ ((x * 3) + 7))
+    map(xs, x -> (x + 1) ^ ((x * 3) + 7))
 
 pub def customTrmcMap(xs: List Int): List Int = match xs {
     Nil -> Nil,
@@ -483,14 +484,14 @@ for fn_pat in [r"heavyTrmcListMap", r"dynTailListAppend"]:
     for fn_nm, body in matched:
         assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(fn_nm), body) is None, f"unexpected self-call in {fn_nm}:\n{body}"
         assert "@.wb(" not in body and "@gc_write_barrier" not in body, f"unexpected legacy WB in {fn_nm}:\n{body}"
-        # Trace all `std.list.*` callees invoked by the wrapper and verify no non-tail recursion
+        # Trace all `std.list.*` / `std.control` List instance callees invoked by the wrapper and verify no non-tail recursion
         # in pre-O2 IR and zero call cycles (including `.cold.*` split functions) after LLVM -O2.
         callees = sorted(set(
             c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', body)
-            if c.startswith("__sdr_fn_std.list.")
+            if c.startswith("__sdr_fn_std.list.") or c.startswith("__sdr_fn___inst_std$control$")
         ))
         assert ("joinrec" in body or "trmc.loop" in body or callees), (
-            f"{fn_nm} neither inlined a loop nor called std.list.*:\n{body}"
+            f"{fn_nm} neither inlined a loop nor called std.list.*/std.control instance:\n{body}"
         )
         for c in callees:
             assert c in pre_fns, f"missing callee {c} in pre-O2 IR"

@@ -49,7 +49,7 @@ run_native_and_check() {
 # ============================================================================
 
 cat > "$TMP_DIR/t01_full_l1.sdr" << 'EOF'
-use std.list.{listMap, listLen}
+use std.control.{map, len}
 use std.option.{Option, Some, None}
 use std.str.{intToStr, strJoin}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
@@ -115,13 +115,13 @@ def main(): Void = {
     // Clock + State + Log + listMap HOF + first-class Log.log + guarded Log.log("")
     let ((vals, finalSt), logs) = match withLog(() -> withState(10, () -> {
         Log.log("");
-        let out = listMap([1, 2, 3], x -> tickAndAdd(x));
-        let _ = listMap(["a", "b"], Log.log);
+        let out = map([1, 2, 3], x -> tickAndAdd(x));
+        let _ = map(["a", "b"], Log.log);
         out
     })) {
         effect Clock.nowMs() -> resume(100),
     };
-    printLn("vals=" + strJoin(listMap(vals, intToStr), ",") + " st=" + intToStr(finalSt) + " logs=" + strJoin(logs, "|"));
+    printLn("vals=" + strJoin(map(vals, intToStr), ",") + " st=" + intToStr(finalSt) + " logs=" + strJoin(logs, "|"));
 
     // Nested same-effect handler + outer Log called inside State arm
     let (nestedVal, nestedLogs) = withLog(() -> {
@@ -164,8 +164,8 @@ def main(): Void = {
     let effList: List (() -> Int / Clock) = pureList;
     let picked: () -> Int / Clock = if (true) pureFn else clockFn;
     let coercedSum = match {
-        let xs = listMap(fns, f -> f());
-        let ys = listMap(effList, f -> f());
+        let xs = map(fns, f -> f());
+        let ys = map(effList, f -> f());
         let p = picked();
         let s1 = match xs { Cons(a, Cons(b, Nil)) -> a + b, _ -> 0 };
         let s2 = match ys { Cons(a, Cons(b, Cons(c, Nil))) -> a + b + c, _ -> 0 };
@@ -527,7 +527,7 @@ pub def readB(): Int / Clock = Clock.nowMs() * 10
 EOF
 
 cat > "$PROJ/src/main.sdr" << 'EOF'
-use std.list.listMap
+use std.control.map
 use std.str.intToStr
 use eff_a.{Clock, State, withState}
 use eff_b
@@ -535,7 +535,7 @@ use eff_b
 def main(): Void = {
     let (xs, st) = match (
         match withState(5, () ->
-            listMap([1, 2], x -> {
+            map([1, 2], x -> {
                 let c = State.get();
                 State.put(c + x);
                 Clock.nowMs() + eff_b.readB() + c

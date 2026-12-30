@@ -136,14 +136,14 @@ make_hof_src() {
     out="$2"
     if [ "$order" = "ab" ]; then
         cat > "$out" << 'EOF'
-use std.list.{listMap, listLen}
+use std.control.{map, len}
 
 data TagBox { tbTag: String, tbVal: Int }
 
 def applyBox(b: TagBox, f: Int -> TagBox): TagBox = f(b.tbVal)
 
 def runA(prefix: String, xs: List Int): List TagBox = {
-    let ys = listMap(xs, x -> TagBox { tbTag: prefix, tbVal: x + 1 });
+    let ys = map(xs, x -> TagBox { tbTag: prefix, tbVal: x + 1 });
     ys
 }
 
@@ -159,13 +159,13 @@ def main(): Void = {
     let ys2 = runA(p2, [5, 6]);
     let b1 = runB(p, TagBox { tbTag: p, tbVal: 7 });
     let b2 = runB(p2, TagBox { tbTag: p2, tbVal: 9 });
-    if (listLen(ys1) == 4 && listLen(ys2) == 2 && b1.tbVal == 14 && b2.tbVal == 18 && b1.tbTag == "key") printLn("HOF_STACK_OK")
+    if (len(ys1) == 4 && len(ys2) == 2 && b1.tbVal == 14 && b2.tbVal == 18 && b1.tbTag == "key") printLn("HOF_STACK_OK")
     else printLn("HOF_STACK_FAIL")
 }
 EOF
     else
         cat > "$out" << 'EOF'
-use std.list.{listMap, listLen}
+use std.control.{map, len}
 
 data TagBox { tbTag: String, tbVal: Int }
 
@@ -175,7 +175,7 @@ def runB(prefix: String, b: TagBox): TagBox = {
 }
 
 def runA(prefix: String, xs: List Int): List TagBox = {
-    let ys = listMap(xs, x -> TagBox { tbTag: prefix, tbVal: x + 1 });
+    let ys = map(xs, x -> TagBox { tbTag: prefix, tbVal: x + 1 });
     ys
 }
 
@@ -188,7 +188,7 @@ def main(): Void = {
     let ys2 = runA(p2, [5, 6]);
     let b1 = runB(p, TagBox { tbTag: p, tbVal: 7 });
     let b2 = runB(p2, TagBox { tbTag: p2, tbVal: 9 });
-    if (listLen(ys1) == 4 && listLen(ys2) == 2 && b1.tbVal == 14 && b2.tbVal == 18 && b1.tbTag == "key") printLn("HOF_STACK_OK")
+    if (len(ys1) == 4 && len(ys2) == 2 && b1.tbVal == 14 && b2.tbVal == 18 && b1.tbTag == "key") printLn("HOF_STACK_OK")
     else printLn("HOF_STACK_FAIL")
 }
 EOF

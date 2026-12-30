@@ -420,7 +420,7 @@ assert_eq "codec_pipeline_and_errors" "p1:Linghu:85:Swordsman|Ali:100|move:north
 # 8. `sys.fs` (`mkdirAll`/`isDir`/`readDir`), `sys.time`, and `std.rand`
 cat > "$TMP_DIR/t8_sys_rand.sdr" << 'EOF'
 use std.result.{Ok, Err}
-use std.list.{listLen, listAny}
+use std.control.{len, any}
 use std.str.intToStr
 use sys.fs.{mkdirAll, isDir, writeFile, readFile, readDir, withMmap, mmapLen, mmapByteAt, fileExists}
 extern "sdr_sys_rename_noreplace" def renameNoReplace(src: String, dst: String): Int32
@@ -439,7 +439,7 @@ def main() = {
         Err(_) -> false,
     };
     let dirOk = match readDir(nested) {
-        Ok(entries) -> listLen(entries) == 2 && listAny(entries, (e) -> e == "one.txt"),
+        Ok(entries) -> len(entries) == 2 && any(entries, (e) -> e == "one.txt"),
         Err(_) -> false,
     };
 
@@ -750,7 +750,7 @@ PASS=$((PASS + 1))
 # 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
 cat > "$TMP_DIR/t13_send_modes_ok.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.listMap
+use std.control.map
 use std.str.intToStr
 use std.conc.{Task, spawn, await, parMap, chanNew, chanSend, chanRecv}
 
@@ -6347,7 +6347,7 @@ def makeAdder(base: Int): Int -> Int =
 
 pub def constFirst(x: Int, _: Int, _: Int): Int = x
 
-pub def applyStrCallback(f: String -> String): String = f("é")
+pub def applyStrCallback(f: String -> String / {}): String = f("é")
 
 pub def setFirstInt(arr: MutArray Int, v: Int): Void = arraySet(arr, 0, v)
 
@@ -10565,7 +10565,7 @@ fi
 cat > "$TMP_DIR/t50_general_hof_combinator_opt.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.listFold
+use std.control.foldl
 use std.str.intToStr
 
 data Step s a {
@@ -10693,7 +10693,7 @@ def main(): Void = {
     let r1 = runCombinedPipeline("[3,5,7]", 10, 2);
     let r2 = runCombinedPipeline("[3,5,x]", 10, 2);
     let factor = 3;
-    let folded = listFold([1, 2, 3, 4], 0, (acc, x) -> acc * factor + x);
+    let folded = foldl([1, 2, 3, 4], 0, (acc, x) -> acc * factor + x);
     let dynVal = applyDynamic((z) -> z * 4, 6);
     let tryRes = match withTryLoopWrapper((n) -> n * 2 + 1, [2, 4, 6]) {
         Ok(v) -> v,
@@ -10730,8 +10730,8 @@ if printf "%s\n" "$T50_SPEC_IR" | grep -qE "gc_alloc|__sdr_tlab_alloc|rc_alloc" 
     exit 1
 fi
 T50_MAIN_IR="$(awk '/^define .*@main\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if printf "%s\n" "$T50_MAIN_IR" | grep -qE 'call .*@"?__sdr_fn_std\.list\.listFold_Int_Int"?\('; then
-    echo "FAIL [std_list_fold_spec_ir]: main should expand or specialize std.list.listFold_Int_Int (no unspecialized call)" >&2
+if printf "%s\n" "$T50_MAIN_IR" | grep -qE 'call .*@"?__sdr_fn_(__inst_std\$control\$Foldable_List_std\.control\.foldl|std\.control\.listFoldLoop)_Int_Int"?\('; then
+    echo "FAIL [std_list_fold_spec_ir]: main should expand or specialize Foldable List foldl (no unspecialized call)" >&2
     exit 1
 fi
 echo "PASS [hof_combinator_and_loop_spec_ir]: zero-alloc combinator fusion & tail-recursive HOF specialization verified"
@@ -10988,8 +10988,7 @@ fi
 python3 - <<PYEOF > "$TMP_DIR/t50_anf_agg_inline.sdr"
 print("""use std.str.intToStr
 use std.option.{Some, None}
-use std.list.listLen
-use std.control.foldl
+use std.control.{foldl, len}
 
 data ItemKind { KAlpha, KBeta, KGamma }
 data Item { Item { ik: ItemKind, iname: String, ival: Int } }
@@ -11020,7 +11019,7 @@ def mixedOrderTest(): String = {
 def main(): Void = {
     let items = bigItems();
     let total = foldl(items, 0, (acc, it) -> acc + it.ival);
-    printLn(intToStr(listLen(items)) + ":" + intToStr(total) + "|" + mixedOrderTest())
+    printLn(intToStr(len(items)) + ":" + intToStr(total) + "|" + mixedOrderTest())
 }
 """)
 PYEOF
@@ -11392,7 +11391,7 @@ esac
 cat > "$TMP_DIR/t51_api_compat.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.result.{Ok, Err}
-use std.list.listLen
+use std.control.len
 use std.buf.{StringBuf, bufNew, bufPushStr, bufToString}
 use std.str.{intToStr, i64ToStr}
 use ast.{ModDef}
@@ -11434,7 +11433,7 @@ def main(): Void = {
     let pendRes = match parseFileModule(dsrc, Nil) {
         Err(e) -> e,
         Ok(fm) -> match fm.items {
-            Cons(ModDef(_, d), rest) -> d.ident + ":" + intToStr(listLen(rest)),
+            Cons(ModDef(_, d), rest) -> d.ident + ":" + intToStr(len(rest)),
             _ -> "bad",
         },
     };
@@ -11451,7 +11450,7 @@ def main(): Void = {
     buildDefsLoop(mb, 512, 0);
     let incRes = match parseFileModule(bufToString(mb), Nil) {
         Err(e) -> e,
-        Ok(fm) -> intToStr(listLen(fm.items)),
+        Ok(fm) -> intToStr(len(fm.items)),
     };
     let c1 = runDiscardedBatch(64);
     collectNow();
@@ -11473,7 +11472,7 @@ fi
 # 510a2. Lossless trivia lexer round-trip, diag nested SpecBuf, call_graph.recursiveFns, fast_hash parity
 cat > "$TMP_DIR/t51_pr03a_hygiene.sdr" << 'EOF'
 use std.option.{Some, None}
-use std.list.listLen
+use std.control.len
 use std.vec.{vecLen, vecGetOr}
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
 use std.map.{Map, mapNew, mapInsert, mapContains}
@@ -11515,7 +11514,7 @@ def main(): Void = {
     diagCommitSpeculativeWarnings();
     let ws = diagTakeCapturedWarnings();
     let ds = diagTakeDeniedErrors();
-    let diagOk = intToStr(vecLen(ws)) + ":" + intToStr(listLen(ds));
+    let diagOk = intToStr(vecLen(ws)) + ":" + intToStr(len(ds));
 
     // 3. call_graph.recursiveFns order independence: self-loop, 2-cycle, diamond DAG, external leaf
     let g1: Map String (List String) = mapNew();
@@ -20044,7 +20043,7 @@ use std.conc.{
     mvarEmpty, mvarPut, mvarTake,
     actorSpawn, actorCall, actorAsk, actorStop
 }
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 use sys.time.sleepMs
 
@@ -20144,7 +20143,7 @@ use std.conc.{
     mvarEmpty, mvarPut, mvarTake,
     actorSpawn, actorCall, actorStop
 }
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 use sys.time.sleepMs
 
@@ -20182,7 +20181,7 @@ def main(): Void = {
         let r1 = await(fastReply1);
         let _ = atomicAdd(routerStage, 1);
         let (ready, _) = waitAny([fastReply2], 1, -1);
-        r1 + listLen(ready) + await(fastReply2)
+        r1 + len(ready) + await(fastReply2)
     });
 
     // Wait until router is ACTUALLY registered inside await(fastReply1) slow path!
@@ -20225,7 +20224,7 @@ assert_eq "conc_router_no_hijack_strict_wmax2" "router_no_hijack_ok" "$T78F_OUT"
 # in tests/conc_monitor_eval.c under controlled timestamps.
 cat > "$TMP_DIR/t78b_conc_fragmented_and_p1.sdr" << 'EOF'
 use std.conc.{spawn, await, waitAny}
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
@@ -20237,7 +20236,7 @@ def main(): Void = {
         for () {
             if (!@done) {
                 let (ready, _) = waitAny([inner], 1, 1);
-                if (listLen(ready) >= 1) done <- true else ();
+                if (len(ready) >= 1) done <- true else ();
                 continue()
             }
         };
@@ -21409,8 +21408,7 @@ entry = "src/main.sdr"
 EOF
 cat > "$T80_UNIT/src/main.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.{listMap}
-use std.control.forEach
+use std.control.{forEach, map}
 use std.str.intToStr
 use ast.{Type, TyVoid, TyCon, ScmMono, VarDecl, emptySpan, mkForm, ExAbs, ExVar}
 use ast.walk.{FormMapper, AemMap, AemDropOnRebuild, mapFormOpt}
@@ -21549,7 +21547,7 @@ def checkMode(sub: TySubst): String = {
 
     // Snapshot & double-restore
     let tracked = [".1", ".01", ".$m1", ".99"];
-    let snap = listMap(tracked, v -> (v, substGet(sub, v)));
+    let snap = map(tracked, v -> (v, substGet(sub, v)));
     substInsert(sub, ".1", TyVoid);
     substInsert(sub, ".99", TyCon("Temp"));
     substRemove(sub, ".01");
@@ -21588,7 +21586,7 @@ PASS=$((PASS + 1))
 # 81. P2.4 WasmGC compact release optimization & unused escape-analysis skip (with --dump-core invariance)
 cat > "$TMP_DIR/t81_wasmgc_compact.sdr" << 'EOF'
 use std.str.intToStr
-use std.list.{listMap}
+use std.control.map
 
 data Node {
     Leaf(Int, String),
@@ -21626,7 +21624,7 @@ pub def evalUi(seed: Int): Int = {
     let b3 = wrapNode("card", b2);
     let b4 = wrapNode("panel", b3);
     let tree = b4(seed);
-    let xs = listMap([1, 2, 3, 4], (k: Int) -> foldNode(b3(k + seed), (a, b) -> a + b, 0));
+    let xs = map([1, 2, 3, 4], (k: Int) -> foldNode(b3(k + seed), (a, b) -> a + b, 0));
     let sum = cell foldNode(tree, (a, b) -> a + b, 0);
     let it = cell xs;
     for () {
@@ -22012,15 +22010,15 @@ name = "dep"
 version = "0.1.0"
 EOF
 cat > "$T83_ROOT/dep/src/lib.sdr" << 'EOF'
-use std.list.{listMap, listFold}
+use std.control.{map, foldl}
 
 pub concept PureTag a {
     def tagVal(x: a): Int
 }
 
 pub def addSum(x: Int): Int = {
-    let xs = listMap([1, 2, 3], v -> v + x);
-    listFold(xs, 0, (a, b) -> a + b)
+    let xs = map([1, 2, 3], v -> v + x);
+    foldl(xs, 0, (a, b) -> a + b)
 }
 
 pub def implicitEq(x: a, y: a): Bool = x == y
@@ -28030,7 +28028,7 @@ out = [
     "use std.vec.{Vec, vecNew, vecPush, vecLen}",
     "use std.map.{Map, mapNew, mapInsert, mapGet}",
     "use std.option.{Option, Some, None}",
-    "use std.list.{listMap, listLen}",
+    "use std.control.{map, len}",
     "use std.str.intToStr",
     "data Pair a { Pair { px: a, py: a } }",
     "def pairSum(p: Pair Int): Int = p.px + p.py",
@@ -29125,7 +29123,8 @@ mkdir -p "$T93_DIR"
 
 cat > "$T93_DIR/dedup.sdr" << 'EOF'
 use std.str.intToStr
-use std.list.{listRev, listLen}
+use std.control.len
+use std.list.listRev
 
 // Three distinct boxed ADTs (9 fields > unbox threshold -> all 8B GC pointers)
 data BoxA { BoxA { a0: Int, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int, a8: Int } }
@@ -29201,7 +29200,7 @@ def main(): Void = {
     let headP = match lp { Cons((x, y), _) -> x + y, Nil -> 0 };
     let literalGuard = "@useCls1 @useCls2 @__SELF__ @std.list.listRev";
     let res = headA + headB + headC + headI + headP
-        + listLen(la) + listLen(lb) + listLen(lc) + listLen(li) + listLen(lp)
+        + len(la) + len(lb) + len(lc) + len(li) + len(lp)
         + useCls1(1) + useCls2(1)
         + recCount(mkA(0), 4) + callSelfNamed(mkA(0), 4);
     printLn(intToStr(res) + "|" + literalGuard)
@@ -31011,7 +31010,7 @@ for fn in zero_cls_fns:
 assert "$flat$" in fn_body("listLargeClosure"), "listLargeClosure expected $flat$ devirtualized call inside expanded loop"
 
 for bad in [
-    "listForEachLoop", "listAny", "listAll", "listFold", "listTryFoldl", "listFindMapLoop",
+    "listForEachLoop", "listAnyLoop", "listAllLoop", "listFoldLoop", "listTryFoldl", "listFindMapLoop",
     "mapLoop", "filterLoop", "forEachIndexed", "foldIndexed", "anyIndexed"
 ]:
     for fn in zero_cls_fns:
@@ -31096,7 +31095,7 @@ fi
 # Cross-function mutual tail call (`left -> right -> left`, 200k steps on 512 KiB stack, runtime `argCount()` cut)
 cat > "$T100_DIR/trmc_mutual_tail.sdr" << 'EOF'
 use sys.env.{argCount}
-use std.list.{listLen}
+use std.control.len
 use std.str.{intToStr}
 
 def left(n: Int, cut: Int, acc: Int): List Int =
@@ -31115,7 +31114,7 @@ def main(): Void = {
     let b = left(5, 5, 0);
     let aHead = match a { Cons(h, _) -> h, Nil -> -1 };
     let bSum = match b { Cons(h1, Cons(h2, Nil)) -> h1 * 100 + h2, _ -> -1 };
-    printLn(if (listLen(a) == 1 && aHead == 200000 && bSum == 505) "TRMC_MUTUAL_TAIL_OK" else ("FAIL:" + intToStr(aHead) + ":" + intToStr(bSum)))
+    printLn(if (len(a) == 1 && aHead == 200000 && bSum == 505) "TRMC_MUTUAL_TAIL_OK" else ("FAIL:" + intToStr(aHead) + ":" + intToStr(bSum)))
 }
 EOF
 "$SIDRA_BIN" -e "$T100_DIR/trmc_mutual_tail.sdr" -o "$T100_DIR/trmc_mutual_tail.ll"
@@ -31581,7 +31580,8 @@ fi
 
 # Forced evacuating major GC + old-gen write barrier stress inside TRMC mapping closure
 cat > "$T100_DIR/trmc_gc_evac.sdr" << 'EOF'
-use std.list.{listLen, listMap, listFilter, listAppend}
+use std.control.{len, map, filter}
+use std.list.listAppend
 use std.str.{intToStr}
 use sys.gc.{trim}
 
@@ -31633,11 +31633,11 @@ def main(): Void = {
     let xs = buildRange(n, Nil);
     // Force major evacuating GC (`sys.gc.trim()`) inside the mapping closure while `head`/`prev`
     // are live across nursery->old promotion and patched by TRMC write barriers!
-    let mapped = listMap(xs, (h: Int) -> {
+    let mapped = map(xs, (h: Int) -> {
         if (h % 64 == 0) trim();
         "v-" + intToStr(h) + "-" + intToStr(h * 7)
     });
-    let filtered = listFilter(xs, (h: Int) -> {
+    let filtered = filter(xs, (h: Int) -> {
         if (h % 256 == 0) trim();
         h % 2 == 0
     });
@@ -31645,10 +31645,10 @@ def main(): Void = {
     let ch = buildGcChain(2000);
     let chMapped = mapGcChain(ch);
     trim();
-    let ok = listLen(mapped) == n
+    let ok = len(mapped) == n
         && verifyStrList(mapped, 1, n)
-        && listLen(filtered) == n / 2
-        && listLen(appended) == n / 2 + 1
+        && len(filtered) == n / 2
+        && len(appended) == n / 2 + 1
         && verifyGcChain(chMapped, 2000);
     printLn(if (ok) "TRMC_GC_EVAC_OK" else "TRMC_GC_EVAC_FAIL")
 }
@@ -31686,8 +31686,8 @@ for substr in ["keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRig
         self_calls = len(re.findall(r'\bcall\b[^\n]*@' + re.escape(name) + r'\(', body))
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
 
-# `std.list.{listMap, listFilter, listAppend}` are unconditionally O(1)-stack iterative loops (may be inlined into callers; any out-of-line copy has 0 self-calls and 0 legacy WBs)
-for substr in ["std.list.listMap_Int_Int", "std.list.listFilter_Int", "std.list.listAppend_Int"]:
+# `Mappable List`, `Filterable (List a) a`, and `std.list.listAppend` are unconditionally O(1)-stack iterative loops (may be inlined into callers; any out-of-line copy has 0 self-calls and 0 legacy WBs)
+for substr in ["Mappable_List_std.control.map", "Filterable_List", "std.list.listAppend_Int"]:
     for name, body in [(k, v) for k, v in fns.items() if substr in k]:
         if ".closure." in name:
             continue
@@ -31771,7 +31771,7 @@ PYEOF
 #    local stack promotion and never be degraded by `tryLowerTailRecFn` into non-tail recursion.
 # 3) `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` must emit identical Core & LLVM IR.
 cat > "$T100_DIR/trmc_escape_unboxed.sdr" << 'EOF'
-use std.list.{listFilter, listMap, listLen}
+use std.control.{filter, map, len}
 use std.conc.{spawn, await}
 use std.str.{intToStr}
 
@@ -31811,10 +31811,10 @@ def wrapEscaping(n: Int): SmallUnboxed = {
 }
 
 def filterRole(xs: List Entry, seen: Int): List Entry =
-    listFilter(xs, (e: Entry) -> e.role != RUser || e.seq <= seen)
+    filter(xs, (e: Entry) -> e.role != RUser || e.seq <= seen)
 
 def filterLocalAlloc(xs: List Entry, seen: Int): List Entry =
-    listFilter(xs, (e: Entry) -> {
+    filter(xs, (e: Entry) -> {
         let c = cell e.seq;
         let tmp = LargeBox { f0: @c, f1: 1, f2: 2, f3: 3, f4: 4, f5: 5, f6: 6, f7: 7, f8: 8 };
         checkBox(tmp) && e.seq <= seen
@@ -31838,7 +31838,7 @@ def customFilterLocalAlloc(xs: List Entry, seen: Int): List Entry = match xs {
 }
 
 def mapLocalCell(xs: List Entry): List Int =
-    listMap(xs, (e: Entry) -> {
+    map(xs, (e: Entry) -> {
         let c = cell e.seq;
         @c + 1
     })
@@ -31859,8 +31859,8 @@ def main(): Void = {
         let y3 = mapLocalCell(list0);
         let y4 = customFilterRole(list0, 25000);
         let y5 = customFilterLocalAlloc(list0, 25000);
-        intToStr(w.bx.f0) + "," + intToStr(listLen(y1)) + "," + intToStr(listLen(y2)) + "," + intToStr(listLen(y3))
-            + "," + intToStr(listLen(y4)) + "," + intToStr(listLen(y5))
+        intToStr(w.bx.f0) + "," + intToStr(len(y1)) + "," + intToStr(len(y2)) + "," + intToStr(len(y3))
+            + "," + intToStr(len(y4)) + "," + intToStr(len(y5))
     });
     printLn(await(t))
 }
@@ -31898,10 +31898,10 @@ all_fns = {}
 for m in re.finditer(r'^define [^\n]*@"?([^"\s(]+)"?\([^\n]*\n(.*?^\})', ir_txt, re.M | re.S):
     all_fns[m.group(1)] = m.group(2)
 
-# Verify each `listFilter` / `listMap` wrapper either inlines an iterative loop (`joinrec` or `trmc.loop`)
-# with zero self-calls or calls a `std.list.listFilter*` / `listMap*` callee that itself has an iterative
+# Verify each `filter` / `map` wrapper either inlines an iterative loop (`joinrec` or `trmc.loop`)
+# with zero self-calls or calls a `Filterable` / `Mappable` List callee that itself has an iterative
 # loop with zero self-calls.
-def check_iterative_or_callee(wrapper_sym: str, callee_prefix: str) -> None:
+def check_iterative_or_callee(wrapper_sym: str, callee_substr: str) -> None:
     assert wrapper_sym in all_fns, f"missing {wrapper_sym} in trmc_esc_j1.ll"
     wbody = all_fns[wrapper_sym]
     assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(wrapper_sym), wbody) is None, (
@@ -31911,9 +31911,9 @@ def check_iterative_or_callee(wrapper_sym: str, callee_prefix: str) -> None:
         return
     callees = [
         c for c in re.findall(r'\bcall\b[^\n]*@"?([^"\s(]+)"?\(', wbody)
-        if c.startswith(callee_prefix)
+        if callee_substr in c
     ]
-    assert callees, f"{wrapper_sym} neither inlined a loop nor called {callee_prefix}*:\n{wbody}"
+    assert callees, f"{wrapper_sym} neither inlined a loop nor called *{callee_substr}*:\n{wbody}"
     for c in callees:
         assert c in all_fns, f"missing callee {c} called by {wrapper_sym}"
         cbody = all_fns[c]
@@ -31922,13 +31922,13 @@ def check_iterative_or_callee(wrapper_sym: str, callee_prefix: str) -> None:
             f"{c} still has recursive self-call:\n{cbody}"
         )
 
-check_iterative_or_callee("__sdr_fn_filterRole", "__sdr_fn_std.list.listFilter")
-check_iterative_or_callee("__sdr_fn_filterLocalAlloc", "__sdr_fn_std.list.listFilter")
-check_iterative_or_callee("__sdr_fn_mapLocalCell", "__sdr_fn_std.list.listMap")
+check_iterative_or_callee("__sdr_fn_filterRole", "__inst_std$control$Filterable_")
+check_iterative_or_callee("__sdr_fn_filterLocalAlloc", "__inst_std$control$Filterable_")
+check_iterative_or_callee("__sdr_fn_mapLocalCell", "__inst_std$control$Mappable_List_std.control.map")
 
-# Any remaining standalone `std.list.listFilter*` definitions must also be O(1)-stack iterative loops with 0 self-calls.
+# Any remaining standalone `Filterable` List definitions must also be O(1)-stack iterative loops with 0 self-calls.
 for name, body in all_fns.items():
-    if name.startswith("__sdr_fn_std.list.listFilter"):
+    if "__inst_std$control$Filterable_" in name and "std.control.filter" in name:
         assert ("joinrec" in body or "trmc.loop" in body), f"{name} missing iterative loop:\n{body}"
         assert re.search(r'\bcall\b[^\n]*@"?%s"?\(' % re.escape(name), body) is None, (
             f"{name} still has recursive self-call:\n{body}"
@@ -32018,8 +32018,8 @@ for name in fp_rev_loops:
     assert cyc is None, f"pre-O2 {name} has call cycle: {cyc}"
 
 # After LLVM -O2, build the full direct call graph (including `.cold.*` split functions) and
-# verify EVERY surviving `std.list.{revLoop,listRev,listMap,listFilter,listAppend}*` and
-# `std.conc.concatChunkLists*` helper has 0 call cycles.
+# verify EVERY surviving `std.list.{revLoop,listRev,listAppend}*`, `Mappable List` / `Filterable List`,
+# and `std.conc.concatChunkLists*` helper has 0 call cycles.
 opt_targets = [
     name for name in opt_fns
     if any(
@@ -32028,8 +32028,8 @@ opt_targets = [
         for sym in (
             "std.list.revLoop",
             "std.list.listRev",
-            "std.list.listMap",
-            "std.list.listFilter",
+            "__inst_std$control$Mappable_List_std.control.map",
+            "__inst_std$control$Filterable_",
             "std.list.listAppend",
             "std.conc.concatChunkLists",
         )
@@ -32072,7 +32072,8 @@ int64_t fp_rev_freed_count(void) {
 }
 EOF
 cat > "$T100_DIR/fp_rev_timing.sdr" << 'EOF'
-use std.list.{listMap, listFilter, listAppend, listRev}
+use std.control.{map, filter}
+use std.list.{listAppend, listRev}
 use std.conc.{fiberSpawn, fiberAwait}
 use std.str.{intToStr}
 use sys.ffi.{foreignNew, withForeign, readI32Le}
@@ -32141,13 +32142,13 @@ def runPhaseHandles(n: Int): Bool = {
     let xs = for (i = n, acc: List Int = Nil) {
         if (i > 0) continue(i - 1, Cons(i, acc)) else acc
     };
-    let mapped = listMap(xs, i -> mkFp(i));
+    let mapped = map(xs, i -> mkFp(i));
     let freedBeforeMapRead = fpFreedCount();
     let (mSum, mFirst, mLast) = sumHandles(mapped);
     let revHandles = listRev(mapped);
     let freedBeforeRevRead = fpFreedCount();
     let (rvSum, rvFirst, rvLast) = sumHandles(revHandles);
-    let filtered = listFilter(mapped, h -> readFp(h) > 0);
+    let filtered = filter(mapped, h -> readFp(h) > 0);
     let appended = listAppend(filtered, [mkFp(n + 1)]);
     let freedBeforeAppRead = fpFreedCount();
     let (aSum, aFirst, aLast) = sumHandles(appended);
@@ -32164,8 +32165,8 @@ def runPhaseRawBoxes(n: Int, baseFreed: Int): Bool = {
     let xs = for (i = n, acc: List Int = Nil) {
         if (i > 0) continue(i - 1, Cons(i, acc)) else acc
     };
-    let rawMapped = listMap(xs, i -> mkRawFp(i));
-    let rawAppended = listAppend(listFilter(rawMapped, b -> readI32Le(b.raw, 0) > 0), [mkRawFp(n + 1)]);
+    let rawMapped = map(xs, i -> mkRawFp(i));
+    let rawAppended = listAppend(filter(rawMapped, b -> readI32Le(b.raw, 0) > 0), [mkRawFp(n + 1)]);
     let freedBeforeRawRead = fpFreedCount();
     let (rSum, rFirst, rLast) = sumRawBoxes(rawAppended);
     let expected = n * (n + 1) / 2;
@@ -32475,7 +32476,7 @@ assert_eq "p65_scc_fp_graph" "SCC_FP_GRAPH_OK" "$("$T100_DIR/scc_fp_graph$EXE_EX
 # P1-1 generic IR deduplication regression:
 # 1) Terminating-branch-only match on an invariant `ForeignPtr`-bearing parameter (`inspectList`)
 #    must NOT trigger `joinrec` lowering (String and Bytes specializations merge into 1 IR def).
-# 2) Read-only borrowed traversal of a varying `ForeignPtr`-bearing parameter (`std.list.lenLoop`)
+# 2) Read-only borrowed traversal of a varying `ForeignPtr`-bearing parameter (`std.control.listLenLoop`)
 #    must NOT trigger `joinrec` lowering under `-O2` (String and Bytes merge into 1 IR def).
 cat > "$T100_DIR/dedup_term_branch.sdr" << 'EOF'
 use std.bytes.{bytesNew}
@@ -32492,9 +32493,9 @@ EOF
 cat > "$T100_DIR/dedup_borrowed_len.sdr" << 'EOF'
 use std.bytes.{bytesNew}
 use std.str.{intToStr}
-use std.list.{listLen}
+use std.control.len
 pub def main(): Void =
-    printLn(intToStr(listLen(["x"]) + listLen([bytesNew()])))
+    printLn(intToStr(len(["x"]) + len([bytesNew()])))
 EOF
 "$SIDRA_BIN" --no-project --no-cache -O2 -e -o "$T100_DIR/dedup_term_branch.ll" "$T100_DIR/dedup_term_branch.sdr"
 "$SIDRA_BIN" --no-project --no-cache -O2 --contracts=check -e -o "$T100_DIR/dedup_term_branch_chk.ll" "$T100_DIR/dedup_term_branch.sdr"
@@ -32783,7 +32784,7 @@ import re, sys
 for path, sym in [
     (sys.argv[1], "inspectList"),
     (sys.argv[2], "inspectList"),
-    (sys.argv[3], "std.list.lenLoop"),
+    (sys.argv[3], "std.control.listLenLoop"),
     (sys.argv[4], "seek"),
     (sys.argv[5], "seek"),
     (sys.argv[6], "seekPair"),

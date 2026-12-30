@@ -262,7 +262,7 @@ def test_incremental_dev_pruned_refs_and_fast_hit(sidra: str, runtime: str, exe_
         alpha_p = src_dir / "alpha.sdr"
         alpha_v1 = (
             "use beta.{liveBeta, deadBetaFn}\n"
-            "use std.list.{listMap}\n"
+            "use std.control.{map}\n"
             "def deadAlphaConst: Int = 999\n"
             "def deadAlphaFn(x: Int): Int = deadBetaFn(x)\n"
             "pub def compute(x: Int): Int = liveBeta(x)\n"
@@ -307,9 +307,9 @@ def test_incremental_dev_pruned_refs_and_fast_hit(sidra: str, runtime: str, exe_
         must_ok("inc_revive_cross_glob", [sidra, "build", "--dev", "--runtime", runtime, "-o", str(out_bin)], cwd=str(root), env_extra=env)
         assert must_ok("inc_revive_cross_glob_run", [str(out_bin)]).stdout.strip() == str(565 + sum(range(1, 18)))
 
-        # 4. Edit alpha.compute to instantiate previously-uninstantiated std.list.listMap -> must cleanly fall back and link!
+        # 4. Edit alpha.compute to instantiate previously-uninstantiated std.control.map -> must cleanly fall back and link!
         alpha_p.write_text(
-            alpha_v1.replace("liveBeta(x)", "match listMap([x], n -> n + 7) { Cons(h, _) -> h, Nil -> 0 }"),
+            alpha_v1.replace("liveBeta(x)", "match map([x], n -> n + 7) { Cons(h, _) -> h, Nil -> 0 }"),
             encoding="utf-8",
         )
         must_ok("inc_revive_mono", [sidra, "build", "--dev", "--runtime", runtime, "-o", str(out_bin)], cwd=str(root), env_extra=env)

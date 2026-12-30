@@ -629,8 +629,8 @@ assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_
 cat > "$TMP_DIR/e0_rec_l1.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.control.{forEach, foldl, any}
-use std.list.{listLen, listRev}
+use std.control.{forEach, foldl, any, len}
+use std.list.listRev
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.intToStr
 
@@ -799,8 +799,8 @@ def lintTerm18(jenv: List JoinEnvEntry, venv: List String, tm: CTerm, inTail: Bo
                 else match lookupJoin(jenv, lbl) {
                     None -> DiagSink.emitDiag(0, "jump to out-of-scope join '" + lbl + "'"),
                     Some(e) -> {
-                        if (listLen(args) != e.jeParamCount)
-                            DiagSink.emitDiag(0, "jump to '" + lbl + "' arity mismatch: expected " + intToStr(e.jeParamCount) + ", got " + intToStr(listLen(args)))
+                        if (len(args) != e.jeParamCount)
+                            DiagSink.emitDiag(0, "jump to '" + lbl + "' arity mismatch: expected " + intToStr(e.jeParamCount) + ", got " + intToStr(len(args)))
                         else checkJumpArgs(0, lbl, args, 0, venv)
                     },
                 }
@@ -813,7 +813,7 @@ def lintTerm18(jenv: List JoinEnvEntry, venv: List String, tm: CTerm, inTail: Bo
                 };
                 checkExpected18(0, 12, exp, "join '" + jnm + "'");
                 let rhsVenv = bindValNames(venv, params);
-                let e = JoinEnvEntry { jeName: jnm, jeParamCount: listLen(params), jeIsRec: isRec };
+                let e = JoinEnvEntry { jeName: jnm, jeParamCount: len(params), jeIsRec: isRec };
                 let ext = Cons(e, jenv);
                 let rhsJenv = if (isRec) ext else jenv;
                 eachOptTerm(cOpt, c -> lintTerm18(Nil, rhsVenv, c, false, None));
@@ -961,7 +961,7 @@ def main(): Void = {
     let nd = runNestedDiag(CBin("+", CLit(4), CLit(5)));
     printLn(
         s1 + "|" + s2
-        + "|" + (if (w1) "T" else "F") + ":" + intToStr(listLen(cs)) + ":" + (if (w2) "T" else "F")
+        + "|" + (if (w1) "T" else "F") + ":" + intToStr(len(cs)) + ":" + (if (w2) "T" else "F")
         + "|" + intToStr(mr) + ":" + (match me { Some(s) -> s, None -> "ok" })
         + "|" + nd
     )

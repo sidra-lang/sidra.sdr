@@ -606,10 +606,10 @@ class Project(unittest.TestCase):
             ),
             (
                 "stdlib_unimported",
-                "pub def get(): Int = std.list.listLen([1, 2])\n",
-                "use helper.get\ndef main(): Int = get()\n",
+                "pub def get(): List Int = std.list.listRev([1, 2])\n",
+                "use helper.get\ndef main(): List Int = get()\n",
                 "module 'std.list' is not imported",
-                "hint: add 'use std.list' or 'use std.list.listLen'",
+                "hint: add 'use std.list' or 'use std.list.listRev'",
             ),
             (
                 "qual_type_unimported",
@@ -650,16 +650,16 @@ class Project(unittest.TestCase):
                 self.assertEqual(rc, 42)
 
         # 3. Cross-mode parity: `check`, `build -e`, and `eval` all reject unimported module paths identically.
-        (self.src / "helper.sdr").write_text("pub def get(): Int = std.list.listLen([1, 2])\n")
-        self.main.write_text("use helper.get\ndef main(): Int = get()\n")
+        (self.src / "helper.sdr").write_text("pub def get(): List Int = std.list.listRev([1, 2])\n")
+        self.main.write_text("use helper.get\ndef main(): List Int = get()\n")
         for cmd in (["check", "--no-cache"], ["build", "--no-cache", "-e", "-o", str(self.app / "out.ll")]):
             with self.subTest(cross_mode=cmd[0]):
                 err = self.cli(*cmd, status=1).stderr
                 self.assertIn("module 'std.list' is not imported", err)
-                self.assertIn("hint: add 'use std.list' or 'use std.list.listLen'", err)
-        ev = self.cli("eval", "std.list.listLen([1, 2])", status=1)
+                self.assertIn("hint: add 'use std.list' or 'use std.list.listRev'", err)
+        ev = self.cli("eval", "std.list.listRev([1, 2])", status=1)
         self.assertIn("module 'std.list' is not imported", ev.stderr)
-        self.assertIn("hint: add 'use std.list' or 'use std.list.listLen'", ev.stderr)
+        self.assertIn("hint: add 'use std.list' or 'use std.list.listRev'", ev.stderr)
 
         # 4. Local uppercase constructors/functions shadow cleanly instead of hijacking to State.sdr.
         for kind, decl, exp_err in [

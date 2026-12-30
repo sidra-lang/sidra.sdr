@@ -136,7 +136,7 @@ PY
 # 3. D3-1 + D3-2: 5-state LLVM purity lattice + immutable pointer `!invariant.group` + TRMC/FBIP reuse safety
 cat > "$TMP_DIR/d3_purity_inv.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.{listMap}
+use std.control.map
 use std.str.intToStr
 
 pub def pureLoopDiv(a0: Int, b0: Int): Int = {

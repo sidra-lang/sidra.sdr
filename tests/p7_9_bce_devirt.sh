@@ -565,7 +565,7 @@ entry = "src/main.sdr"
 EOF
 
 cat > "$HOF_DIR/src/mod_hof.sdr" << 'EOF'
-use std.list.listMap
+use std.control.map
 
 // Non-recursive HOF wrapper (>28 cost or medium size, with 1-4 FV closures)
 pub def applyPairStep(n: Int, f: Int -> Int, g: Int -> Int): Int = {
@@ -594,7 +594,7 @@ pub def foldRangeRec(cur: Int, end: Int, acc: Int, step: (Int, Int) -> Int): Int
     else foldRangeRec(cur + 1, end, step(acc, cur), step)
 
 pub def mapSumList(xs: List Int, f: Int -> Int): Int = {
-    let ys = listMap(xs, f);
+    let ys = map(xs, f);
     let cur = cell ys;
     let sum = cell 0;
     for () {

@@ -23,7 +23,7 @@ import sys
 
 out = [
     "use std.option.{Option, Some, None}",
-    "use std.list.{listLen, listMap}",
+    "use std.control.{len, map}",
     "use std.str.intToStr",
     "use std.bits.{leadingZeros, trailingZeros}",
     "use sys.io.print",

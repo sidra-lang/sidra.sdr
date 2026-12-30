@@ -143,7 +143,7 @@ use std.eff.{
     Fail, runFail,
     Yield, takeYield, collectYield
 }
-use std.list.{listMap, listFilter, listFold, listAny, listAll, listLen}
+use std.control.{map, filter, foldl, any, all, len}
 use std.option.{Option, Some, None, mapOption, andThenOption}
 use std.result.{Result, Ok, Err, mapResult, mapErr}
 use std.map.{Map, mapNew, mapInsert, mapGet, mapMapValues, mapFilter, mapLen}
@@ -159,7 +159,7 @@ def main(): Void = {
     // L1 (State + Ask) across listMap, Mappable.map, Foldable, Option/Result/Map/Vec/Arrays
     let (l1Sum, l1Count) = runState(0, () -> runAsk(10, () -> {
         let base = [1, 2, 3];
-        let m1 = listMap(base, x -> { State.put(State.get() + 1); x + Ask.ask() });
+        let m1 = map(base, x -> { State.put(State.get() + 1); x + Ask.ask() });
         let m2 = map(m1, x -> { State.put(State.get() + 1); x * 2 });
         let fSum = foldl(m2, 0, (acc, x) -> { State.put(State.get() + 1); acc + x });
         let feCell = cell 0;
@@ -220,7 +220,7 @@ def main(): Void = {
         let s = foldl(ys, 0, (acc, x) -> { Yield.yield(acc + x); acc + x });
         Yield.yield(s)
     });
-    let l3FiberStr = intToStr(listFold(y1, 0, (a, x) -> a + x)) + "," + intToStr(listFold(y2, 0, (a, x) -> a + x));
+    let l3FiberStr = intToStr(foldl(y1, 0, (a, x) -> a + x)) + "," + intToStr(foldl(y2, 0, (a, x) -> a + x));
 
     printLn(
         intToStr(l1Sum) + "|" + intToStr(l1Count) + "|"
@@ -324,7 +324,7 @@ use std.codec.{
 }
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 data User {
@@ -362,7 +362,7 @@ def main(): Void = {
     let s2 = match run(pairDecoder(), v2) { Ok(n) -> intToStr(n), Err(_) -> "err" };
     let s3 = match run(chainDecoder(), v2) { Ok(n) -> intToStr(n), Err(_) -> "err" };
     let s4 = match run(list(int), VArr([VInt(1), VInt(2), VInt(3)])) {
-        Ok(xs) -> intToStr(listLen(xs)),
+        Ok(xs) -> intToStr(len(xs)),
         Err(_) -> "err",
     };
     let s5 = match runDecode(v2, () -> directPair()) { Ok(n) -> intToStr(n), Err(_) -> "err" };
@@ -379,7 +379,7 @@ use std.eff.{
     Yield, collectYield, takeYield
 }
 use sys.ffi.{foreignAlloc, withForeign, withStack, writeI64Le, readI64Le}
-use std.list.{listFold, listLen}
+use std.control.{foldl, len}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
 
@@ -408,7 +408,7 @@ def main(): Void = {
         Yield.yield(readI64Le(p, 0));
         ()
     }));
-    let ySum = listFold(ys, 0, (a, x) -> a + x);
+    let ySum = foldl(ys, 0, (a, x) -> a + x);
 
     // withStack + L1 (State)
     let (ws1, wst1) = runState(3, () -> withStack(16, p -> {
@@ -450,7 +450,7 @@ assert_eq "t05_ffi_gc_stress" "57,7|fp-abort|33|10,4|2000" "$out"
 #    - Single-shot L3-Fiber (`Yield`) succeeds on native fiber stacks and rejects on CPS-only targets (JS/WasmGC)
 cat > "$TMP_DIR/t06a_withstack_fiber.sdr" << 'EOF'
 use std.eff.{Yield, takeYield}
-use std.list.listFold
+use std.control.foldl
 use std.str.intToStr
 use sys.ffi.{withStack, writeI32Le, readI32Le}
 
@@ -462,7 +462,7 @@ def main(): Void = {
         Yield.yield(readI32Le(p, 0));
         ()
     }));
-    printLn(intToStr(listFold(xs, 0, (a, b) -> a + b)))
+    printLn(intToStr(foldl(xs, 0, (a, b) -> a + b)))
 }
 EOF
 "$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -O2 "$TMP_DIR/t06a_withstack_fiber.sdr" -o "$TMP_DIR/t06a_withstack_fiber$EXE_EXT"
@@ -483,14 +483,14 @@ fi
 # Shadowing invariant (#3): user-defined `withAlloca` is NOT rejected as builtin
 cat > "$TMP_DIR/t06d_shadow_withalloca.sdr" << 'EOF'
 use std.eff.{Yield, collectYield}
-use std.list.listFold
+use std.control.foldl
 use std.str.intToStr
 
 def withAlloca(n: Int, cb: Int -> Void / e): Void / e = cb(n)
 
 def main(): Void = {
     let xs = collectYield(() -> withAlloca(10, x -> { Yield.yield(x + 1); Yield.yield(x + 2); () }));
-    printLn(intToStr(listFold(xs, 0, (a, b) -> a + b)))
+    printLn(intToStr(foldl(xs, 0, (a, b) -> a + b)))
 }
 EOF
 run_all_modes "t06d_shadow_withalloca" "$TMP_DIR/t06d_shadow_withalloca.sdr" "23"
@@ -525,7 +525,7 @@ use std.bytes.{bytesFromString, bytesWithPtr}
 use sys.ffi.{byteAt}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listFold, listLen}
+use std.control.{foldl, len}
 use std.str.intToStr
 
 def main(): Void = {
@@ -588,10 +588,10 @@ def main(): Void = {
     }));
     printLn(
         abortTag + ":" + closedAfterAbort + "|"
-        + intToStr(listLen(ys)) + ":" + closedAfterDisc + "|"
+        + intToStr(len(ys)) + ":" + closedAfterDisc + "|"
         + intToStr(@loopCount) + "|"
         + (match bAbort { Err(s) -> s, Ok(_) -> "ok" }) + "|"
-        + intToStr(listFold(bFiber, 0, (a, x) -> a + x))
+        + intToStr(foldl(bFiber, 0, (a, x) -> a + x))
     )
 }
 EOF
@@ -602,12 +602,11 @@ assert_eq "t08_defer_resources_gc_stress" "abort-poller:closed|1:closed|200|byte
 
 # 9. Zero-overhead `e = {}` LLVM IR check (no effect evidence/res/cps/fiber artifacts on pure HOFs)
 cat > "$TMP_DIR/t09_pure_zero_overhead.sdr" << 'EOF'
-use std.list.{listLen, listMap, listFold}
-use std.control.{Foldable, Mappable, foldl, forEach, map}
+use std.control.{Foldable, Mappable, foldl, forEach, map, len}
 use std.vec.{Vec, vecNew, vecPush}
 use std.str.intToStr
 
-pub def pureListMap(xs: List Int): List Int = listMap(xs, x -> x * 2 + 1)
+pub def pureListMap(xs: List Int): List Int = map(xs, x -> x * 2 + 1)
 pub def pureFoldl(xs: List Int): Int = foldl(xs, 0, (a, x) -> a + x)
 pub def pureForEach(xs: List Int): Int = { let s = cell 0; forEach(xs, x -> s <- @s + x); @s }
 pub def pureMapList(xs: List Int): List Int = map(xs, x -> x + 3)
@@ -712,10 +711,9 @@ assert_eq "t10_order_indep" "37|3" "$("$TMP_DIR/t10_b$EXE_EXT")"
 
 # 11. Invariant #2 (Diamond DAG / e chain) & Invariant #5 (verified def HOF callers pass sidra verify)
 cat > "$TMP_DIR/t11_dag_and_verify.sdr" << 'EOF'
-use std.list.{listLen, listMap, listFold}
 use std.option.{Option, Some, None, isSome, mapOption}
 use std.result.{Result, Ok, Err, isOk, mapResult}
-use std.control.{(|>)}
+use std.control.{(|>), len, map, foldl}
 use std.str.intToStr
 
 pub verified def pipeCheck(x: Int): Int
@@ -731,8 +729,8 @@ pub verified def resCheck(x: Int): Bool =
 pub verified def listCheck(xs: List Int): Int
     ensures r -> r >= 0
 = {
-    let ys = listMap(xs, v -> v + 1);
-    listLen(ys)
+    let ys = map(xs, v -> v + 1);
+    len(ys)
 }
 
 def dagStep(x: Int, f: Int -> Int / e): Int / e = f(x) + f(x)
@@ -743,7 +741,7 @@ def dag3(x: Int, f: Int -> Int / e): Int / e = dag2(x, y -> dag2(y, f))
 def main(): Void = {
     let a = pipeCheck(5) + (if (optCheck(5)) 1 else 0) + (if (resCheck(5)) 1 else 0) + listCheck([1, 2, 3]);
     let b = dag3(1, x -> x);
-    let c = listFold(listMap([1, 2, 3], x -> x + 1), 0, (acc, x) -> acc + x);
+    let c = foldl(map([1, 2, 3], x -> x + 1), 0, (acc, x) -> acc + x);
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
 }
 EOF
@@ -785,11 +783,10 @@ run_all_modes "t12_multishot_collections" "$TMP_DIR/t12_multishot_collections.sd
 # 13. Constant-stack O(1) deep traversals across Pure, L2 (runFail), and L3-Fiber (Yield)
 # (3,000 items across all 7 modes incl. eval + 100,000 items on Native --dev with 1 MiB stack and -O2)
 cat > "$TMP_DIR/t13_deep_const_stack_eval.sdr" << 'EOF'
-use std.control.{Foldable, foldl, forEach, any, all, findMap}
+use std.control.{Foldable, foldl, forEach, any, all, findMap, len}
 use std.eff.{Fail, runFail, Yield, collectYield}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.listLen
 use std.vec.{Vec, vecWithCap, vecPush}
 use std.str.intToStr
 
@@ -845,7 +842,7 @@ def main(): Void = {
         + "|" + intToStr(rEarly) + "|" + intToStr(rAccV)
         + "|" + intToStr(rL2Ma) + "|" + intToStr(rL2Ia) + "|" + intToStr(rL2V)
         + "|" + intToStr(rL2First) + "|" + intToStr(rL2Last)
-        + "|" + intToStr(listLen(ys)) + ":" + intToStr(@fibSum)
+        + "|" + intToStr(len(ys)) + ":" + intToStr(@fibSum)
     )
 }
 EOF

@@ -3132,7 +3132,7 @@ cat > "$TMP_DIR/p17c_core_joinrec_and_dirty.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapLen}
 use std.vec.{vecNew, vecPush}
-use std.list.{listLen}
+use std.control.len
 use std.str.{intToStr}
 use ast.{
     Type, TyCon, TyArr, TyVoid, ScmMono, LitInt, LitBool, LitStr,
@@ -3411,7 +3411,7 @@ def main(): Void = {
                 None -> true,
             };
             let dHasClear = !mapContains(dProg.coreEscape.escFnHasStack, "join_fn");
-            let pinParity = listLen(dSum.dirFnPinnedParams) == listLen(summary.dirFnPinnedParams)
+            let pinParity = len(dSum.dirFnPinnedParams) == len(summary.dirFnPinnedParams)
                 && dSum.dirHasConc == summary.dirHasConc
                 && dSum.dirHasGcPin == summary.dirHasGcPin;
             dClsDem && dStackClear && dHasClear && pinParity

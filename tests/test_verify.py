@@ -7674,11 +7674,11 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         # ------------------------------------------------------------------
         e19_alias_pos = tmp / "e19_alias_pos.sdr"
         e19_alias_pos.write_text(
-            "use std.list.listMap\n"
+            "use std.control.map\n"
             "use std.bytes.{Bytes, bytesPushByte}\n"
             "use std.vec.{Vec, vecLen}\n"
             "\n"
-            "verified def mapInc(xs: List Int): List Int = listMap(xs, (x: Int) -> x + 1)\n"
+            "verified def mapInc(xs: List Int): List Int = map(xs, (x: Int) -> x + 1)\n"
             "\n"
             "verified def pushTwice(b: Bytes, ch: Int): Void = {\n"
             "    bytesPushByte(b, ch);\n"
@@ -8665,8 +8665,8 @@ def _run_solver_invariants(sidra: str, z3: str) -> None:
 
 def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
     # Use the source file to select generic list functions as verification roots.
-    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/list.sdr"),
-               "--fn", "listNth", "--fn", "dropPrefix"])
+    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/control.sdr"),
+               "--fn", "listDropPrefix", "--fn", "listLenLoop"])
     assert nth.returncode == 0, (nth.stdout, nth.stderr)
     data = json.loads(nth.stdout)
     kinds = {o["kind"] for o in data["obligations"] if o["status"] == "proved"}
@@ -9134,7 +9134,8 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
         ok_src = tmp / "b1_tailrec_ok.sdr"
         ok_src.write_text(
             "use std.str.{intToStr}\n"
-            "use std.list.{listLen, listRev, listFold}\n"
+            "use std.list.listRev\n"
+            "use std.control.{len, foldl}\n"
             "\n"
             "def sumAcc(n: Int, acc: Int): Int\n"
             "    requires n >= 0\n"
@@ -9156,10 +9157,10 @@ def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
             "    let s = sumAcc(200000, 10);\n"
             "    let sw = swapLoop(200000, 42, 99);\n"
             "    let xs = buildListLoop(120000, Nil);\n"
-            "    let n = listLen(xs);\n"
+            "    let n = len(xs);\n"
             "    let rev = listRev(xs);\n"
-            "    let revLen = listLen(rev);\n"
-            "    let tot = listFold(rev, 0, (acc: Int, _: Int) -> acc + 1);\n"
+            "    let revLen = len(rev);\n"
+            "    let tot = foldl(rev, 0, (acc: Int, _: Int) -> acc + 1);\n"
             "    printLn(intToStr(s) + \",\" + intToStr(sw) + \",\" + intToStr(n) + \",\" + intToStr(revLen) + \",\" + intToStr(tot))\n"
             "}\n",
             encoding="utf-8",
