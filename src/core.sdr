@@ -2,11 +2,11 @@
 // Demand-Driven Worklist Monomorphization, Static Concept Dispatch,
 // Concurrent `Send` Closure Verification, and Escape Analysis (`core`)
 
-use std.control.{Foldable, Lookup, lookup, forEach, any, all, len, map}
+use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all, len, map}
 use std.option.{Option, Some, None}
 use std.list.listRev
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strContains, strIndexOfByte}
 use builtins.{isInlineSafeIntrinsic}
 use ast.{
     Type, TyVoid, TyCon, TyArr, TyTuple,
@@ -20,6 +20,7 @@ use ast.{
 }
 pub use core.walk.{
     leafPatOk, lookupInlineEnv, resolveInlineAlias, fvsIdentityMapped,
+    termAndPatNodeCount, bindCallArgsForInline,
     CoreCloneOps, alphaRenamePattern, coreCloneTerm
 }
 pub use core.ir.{
@@ -50,7 +51,9 @@ pub use core.ir.{
     coComputeDirectCallees, sumChildCosts, anyTailTerm, anyTailTermWith,
     mapTermChildrenScoped, anyTermChildScoped,
     isUnitLitTerm, isTermAlreadyConstTree, isSimpleTerm, isVarTermNamed, distinctParams, wrapCoreLets, listElemTypeOpt, coreBuildReservedSyms,
-    typeContainsBlocked, typeBlocksOpt, typeBlocksCell, termNodeCountBounded, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar,
+    typeContainsBlocked, typeBlocksOpt, typeBlocksCell, termNodeCountBounded, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
+}
+pub use core.purity.{
     coreTermMayHaveSideEffects,
     coreTermMayHaveSideEffectsWithMemo
 }
@@ -194,6 +197,18 @@ pub verified def coreNeedsDevTailRecLowering(
 pub def isConcSpawnIntrinsic(callee: String): Bool =
     callee == "__concTaskSpawn" || callee == "__concFiberSpawn" || callee == "__concFiberSpawnScoped" || callee == "__concActorSpawn"
     || callee == "__concActorCall" || callee == "__concActorSend" || callee == "parTabulate"
+
+pub def isSynthOptFnName(fnName: String): Bool =
+    match strIndexOfByte(fnName, 36, 0) {
+        None -> false,
+        Some(_) ->
+            strContains(fnName, "$icls$")
+            || strContains(fnName, "$cprop$")
+            || strContains(fnName, "$spec$")
+            || strContains(fnName, "$effspec$")
+            || strContains(fnName, "$flat$")
+            || strContains(fnName, "$fus$"),
+    }
 
 pub def listNthTerm(es: List TaggedTerm, idx: Int): Option TaggedTerm =
     lookup(es, idx)
@@ -382,6 +397,94 @@ pub def inlineParamsMatchArgs(ps: List VarDecl, args: List TaggedTerm): Bool = m
     (Cons(p, pr), Cons(a, ar)) ->
         typesEqual(schemeBody(p.vscm), schemeBody(a.tscm)) && inlineParamsMatchArgs(pr, ar),
     _ -> false,
+}
+
+def bodyIsSafeToInlineRec(
+    tm: TaggedTerm,
+    externs: Map String ExternDef,
+    allowLocalJoins: Bool,
+    localJoins: List String
+): Bool = {
+    let ty = schemeBody(tm.tscm);
+    if (!isTypeConcrete(ty) || typeBlocksOpt(ty)) false
+    else match tm.tnode {
+        TmWhile(_, _) -> false,
+        TmJoin(js, entry) ->
+            allowLocalJoins
+            && !varDeclsBlockOpt(js.jsParams)
+            && (match js.jsContract { None -> true, Some(_) -> false })
+            && bodyIsSafeToInlineRec(entry, externs, true, Cons(js.jsName, localJoins))
+            && bodyIsSafeToInlineRec(js.jsBody, externs, true, if (js.jsIsRec) Cons(js.jsName, localJoins) else localJoins),
+        TmJump(lbl, args) ->
+            allowLocalJoins
+            && listContainsStr(localJoins, lbl)
+            && all(args, a -> bodyIsSafeToInlineRec(a, externs, true, localJoins)),
+        TmMakeCls(vd, cls, body) -> match cls.clsFvs {
+            Cons(_, _) -> false,
+            Nil -> !typeBlocksOpt(schemeBody(vd.vscm)) && bodyIsSafeToInlineRec(body, externs, allowLocalJoins, localJoins),
+        },
+        TmApplyDir(vd, args) ->
+            if (
+                vd.vname == "$gs$contract_fail"
+                || strStartsWith(vd.vname, "__rt")
+                || isConcSpawnIntrinsic(vd.vname)
+                || mapContains(externs, vd.vname)
+            ) false
+            else all(args, a -> bodyIsSafeToInlineRec(a, externs, allowLocalJoins, localJoins)),
+        TmLet(vd, v, b) ->
+            !typeBlocksOpt(schemeBody(vd.vscm))
+            && bodyIsSafeToInlineRec(v, externs, allowLocalJoins, localJoins)
+            && bodyIsSafeToInlineRec(b, externs, allowLocalJoins, localJoins),
+        TmMatch(s, arms) ->
+            all(arms, (a: CoreArm) -> leafPatOk(a.caPat))
+            && bodyIsSafeToInlineRec(s, externs, allowLocalJoins, localJoins)
+            && all(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> bodyIsSafeToInlineRec(g, externs, allowLocalJoins, localJoins), None -> true })
+                && bodyIsSafeToInlineRec(a.caBody, externs, allowLocalJoins, localJoins)
+            ),
+        TmMakeData(_, _, fs, fTys, tArgs) ->
+            !any(fTys, typeBlocksOpt)
+            && !any(tArgs, typeBlocksOpt)
+            && all(fs, f -> bodyIsSafeToInlineRec(f, externs, allowLocalJoins, localJoins)),
+        _ -> !anyChild(tm, c -> !bodyIsSafeToInlineRec(c, externs, allowLocalJoins, localJoins)),
+    }
+}
+
+pub def bodyIsSafeToInline(tm: TaggedTerm, externs: Map String ExternDef, allowLocalJoins: Bool): Bool =
+    bodyIsSafeToInlineRec(tm, externs, allowLocalJoins, Nil)
+
+pub def inlineDirectCallMatches(calleeFd: FunDef, callTm: TaggedTerm, args: List TaggedTerm): Bool =
+    len(calleeFd.fnParams) == len(args)
+    && inlineParamsMatchArgs(calleeFd.fnParams, args)
+    && typesEqual(schemeBody(calleeFd.fnBody.tscm), schemeBody(callTm.tscm))
+
+pub def buildInlinedDirectCall(
+    calleeFd: FunDef,
+    args: List TaggedTerm,
+    sp: Span,
+    resScm: Scheme,
+    nextBinderId: Cell Int,
+    tag: String
+): TaggedTerm = {
+    let (env, letsRev) = bindCallArgsForInline(
+        calleeFd.fnParams, args, Nil, hint -> allocFreshCoreBinder(nextBinderId, tag, hint)
+    );
+    let cloned = coreCloneTerm(
+        CoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: (hint) -> allocFreshCoreBinder(nextBinderId, tag, hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                TaggedTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        calleeFd.fnBody,
+        env
+    );
+    foldl(letsRev, cloned, (acc, entry) -> {
+        let (vd, rhs) = entry;
+        TaggedTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, rhs, acc) }
+    })
 }
 
 def allocParamInlineBinders(

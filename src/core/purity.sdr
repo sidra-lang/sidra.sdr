@@ -9,21 +9,28 @@ use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRe
 use diag.diagGetFile
 use builtins.{isFreestandingMode, isMutableAllocCallee, isTotalPureIntrinsic, isReadOnlyPureIntrinsic, isNonAllocLeafIntrinsic}
 use ast.{
-    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp, VarDecl,
+    Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, VarDecl,
     Pattern, PatVar, PatCtor,
     schemeBody, typeToString, listContainsStr, addUniqueStr, isOpaqueCapName,
     patBoundNames, patHasStrLit, parseSimdShape,
-    LitInt, LitInt32, LitPendingInt,
+    LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32,
     BinOp, OpAdd, OpDiv, OpRem, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     anyChild, eachChild
 }
-use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
+use infer.{AdtInfo, VariantInfo}
 use core.ir.{
     TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
-    TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag, TmRcReset,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+    TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     FunDef, ExternDef,
-    adtHeadAndArgs, isTypeConcrete, isShadowedBuiltin, typeContainsBlocked, eachJoinContract
+    typeHeadName, extractTypeArgs, isTypeConcrete, isShadowedBuiltin, typeContainsBlocked,
+    eachJoinContract, isVarTermNamed, anyTermChildScoped
+}
+use core.layout.{isBuiltinUInt16Con, isBuiltinSimdCon}
+use core.purity.scc_kernel.{
+    deepImmMaxDepth, DeepImmDfsStep, DeepImmSccAcc,
+    deepImmTarjanEdgeStep, deepImmSccInit, deepImmSccMergeMember, deepImmSccMergeEdge
 }
 
 // ============================================================================
@@ -58,82 +65,286 @@ pub verified def purityIsPure(p: Purity): Bool
     ensures r -> r == (p != Impure) && r == (purityRank(p) < 2)
 = purityRank(p) < 2
 
+pub def isUnsafeOrMutableConName(n: String): Bool =
+    isOpaqueCapName(n)
+    || n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr"
+    || n == "AtomicInt" || n == "CancelHandle" || n == "$EffCont"
+    || n == "MVar" || n == "Chan" || n == "Task" || n == "Actor"
+    || n == "GCHandle" || n == "CFnPtr" || n == "CArray"
+
 pub def typeBlocksPureOpt(ty: Type): Bool =
-    typeContainsBlocked(ty, true, false, n ->
-        isOpaqueCapName(n)
-        || n == "CArray" || n == "Task" || n == "Ptr" || n == "ForeignPtr"
-        || n == "AtomicInt" || n == "CancelHandle" || n == "MVar" || n == "Chan" || n == "Actor"
-        || n == "Cell" || n == "MutArray"
-    )
+    typeContainsBlocked(ty, true, false, isUnsafeOrMutableConName)
 
-def typeIsImmutablePrim(name: String): Bool =
-    name == "Int" || name == "Int32" || name == "Int64"
-    || name == "Float" || name == "Float32"
-    || name == "Bool" || name == "Char" || name == "String"
+def isDeepImmScalarConName(adtReg: Map String AdtInfo, n: String): Bool =
+    n == "Int" || n == "Int32" || n == "Int64"
+    || isBuiltinUInt16Con(adtReg, isFreestandingMode(), n)
+    || n == "Float" || n == "Float32"
+    || n == "Bool" || n == "Char" || n == "String" || n == "Void"
 
-def adtHasMutableOrUnsafe(
-    adtReg: Map String AdtInfo,
-    cache: Map String Bool,
-    adtNm: String,
-    targs: List Type,
-    visited: List String,
-    depth: Int
-): Bool = match mapGet(adtReg, adtNm) {
-    None -> true,
-    Some(ainfo) ->
-        if (ainfo.isCStruct) true
-        else if (listContainsStr(visited, adtNm)) false
-        else {
-            let sub = match targs { Nil -> mapNew(), _ -> buildPairMap(ainfo.typeParams, targs) };
-            let nextVis = Cons(adtNm, visited);
-            any(ainfo.variants, (vi: VariantInfo) ->
-                any(vi.fieldTypes, ft -> {
-                    let effFt = match targs { Nil -> ft, _ -> applyExplicitSubst(ft, sub) };
-                    typeHasMutableOrUnsafeRec(adtReg, cache, effFt, nextVis, depth + 1)
-                })
-            )
-        },
+data DeepImmEdge {
+    DeepImmEdge {
+        dieTarget: String,
+        dieDepth: Int,
+    },
 }
 
-def typeHasMutableOrUnsafeRec(
+data DeepImmScan {
+    DeepImmScan {
+        disOk: Bool,
+        disHeight: Int,
+        disEdges: List DeepImmEdge,
+    },
+}
+
+data DeepImmTarjanState {
+    DeepImmTarjanState {
+        dtsAdtReg: Map String AdtInfo,
+        dtsUnwrapOpt: Option ((Type, Int) -> Type),
+        dtsScans: Map String DeepImmScan,
+        dtsSettled: Map String DeepImmSccAcc,
+        dtsOnStack: Map String Int,
+        dtsStack: Cell (List String),
+        dtsNextIdx: Cell Int,
+    },
+}
+
+// Pure syntactic scan of one type expression (either the root query at `synDepth = 0`
+// or one ADT field at `synDepth = 1`). Never short-circuits across sibling elements so
+// `(disOk, disHeight)` and the outgoing nominal-ADT edge set are completely independent
+// of field order, variant order, and DFS discovery order.
+def scanDeepImmTypeRec(
     adtReg: Map String AdtInfo,
-    cache: Map String Bool,
-    ty: Type,
-    visited: List String,
-    depth: Int
-): Bool =
-    if (depth > 16 || typeBlocksPureOpt(ty)) true
-    else match ty {
-        TyVoid -> false,
-        TyTuple(es) -> any(es, e -> typeHasMutableOrUnsafeRec(adtReg, cache, e, visited, depth + 1)),
-        TyCon(n) ->
-            if (typeIsImmutablePrim(n)) false
-            else adtHasMutableOrUnsafe(adtReg, cache, n, Nil, visited, depth),
-        TyComp(_, _) -> {
-            let (hOpt, targs) = adtHeadAndArgs(ty);
-            match hOpt {
-                Some("Simd") -> match parseSimdShape(ty) { Some(_) -> false, None -> true },
-                Some("ImmArray") -> any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1)),
-                Some(adtNm) ->
-                    any(targs, ta -> typeHasMutableOrUnsafeRec(adtReg, cache, ta, visited, depth + 1))
-                    || adtHasMutableOrUnsafe(adtReg, cache, adtNm, targs, visited, depth),
-                None -> true,
-            }
-        },
-        _ -> true,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    ty0: Type,
+    boundParams: List String,
+    synDepth: Int,
+    okCell: Cell Bool,
+    maxHCell: Cell Int,
+    edgesRevCell: Cell (List DeepImmEdge)
+): Void =
+    if (synDepth >= deepImmMaxDepth()) {
+        okCell <- false;
+        maxHCell <- deepImmMaxDepth()
+    } else {
+        if (synDepth > @maxHCell) maxHCell <- synDepth;
+        let ty = match unwrapOpt {
+            Some(unwrapFn) -> unwrapFn(ty0, synDepth),
+            None -> ty0,
+        };
+        match ty {
+            TyVoid -> (),
+            TyVar(v) -> if (!listContainsStr(boundParams, v)) okCell <- false,
+            TyFresh(_) -> okCell <- false,
+            TyArr(_, _, _, _) -> okCell <- false,
+            TyTuple(es) ->
+                forEach(es, e -> scanDeepImmTypeRec(adtReg, unwrapOpt, e, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell)),
+            TyCon(n) ->
+                if (isDeepImmScalarConName(adtReg, n)) ()
+                else if (isUnsafeOrMutableConName(n)) okCell <- false
+                else match mapGet(adtReg, n) {
+                    Some(ai) if (!ai.isCStruct && len(ai.typeParams) == 0) ->
+                        edgesRevCell <- Cons(DeepImmEdge { dieTarget: n, dieDepth: synDepth }, @edgesRevCell),
+                    _ -> okCell <- false,
+                },
+            TyComp(_, _) -> {
+                let bn = typeHeadName(ty) ?? "";
+                let targs = extractTypeArgs(ty);
+                if (bn == "Simd" && isBuiltinSimdCon(adtReg, bn)) {
+                    let simdOk = match parseSimdShape(ty) {
+                        Some(_) -> true,
+                        None -> match boundParams {
+                            Nil -> false,
+                            _ -> all(targs, ta -> match ta {
+                                TyVar(v) -> listContainsStr(boundParams, v),
+                                TyCon(_) -> true,
+                                _ -> false,
+                            }),
+                        },
+                    };
+                    if (!simdOk) okCell <- false
+                } else if (bn == "ImmArray") {
+                    forEach(targs, ta -> scanDeepImmTypeRec(adtReg, unwrapOpt, ta, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell))
+                } else if (bn == "" || isUnsafeOrMutableConName(bn)) {
+                    okCell <- false
+                } else {
+                    forEach(targs, ta -> scanDeepImmTypeRec(adtReg, unwrapOpt, ta, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell));
+                    match mapGet(adtReg, bn) {
+                        Some(ai) if (!ai.isCStruct && len(ai.typeParams) == len(targs)) ->
+                            edgesRevCell <- Cons(DeepImmEdge { dieTarget: bn, dieDepth: synDepth }, @edgesRevCell),
+                        _ -> okCell <- false,
+                    }
+                }
+            },
+        }
     }
 
-pub def typeHasMutableOrUnsafe(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {
+def scanDeepImmTypeExpr(
+    adtReg: Map String AdtInfo,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    ty: Type
+): DeepImmScan = {
+    let ok = cell true;
+    let maxH = cell 0;
+    let edgesRev = cell Nil;
+    scanDeepImmTypeRec(adtReg, unwrapOpt, ty, Nil, 0, ok, maxH, edgesRev);
+    DeepImmScan { disOk: @ok, disHeight: @maxH, disEdges: listRev(@edgesRev) }
+}
+
+def scanDeepImmAdtBody(
+    adtReg: Map String AdtInfo,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    adtNm: String
+): DeepImmScan = match mapGet(adtReg, adtNm) {
+    Some(ai) if (!ai.isCStruct) -> {
+        let ok = cell true;
+        let maxH = cell 0;
+        let edgesRev = cell Nil;
+        forEach(ai.variants, (vi: VariantInfo) ->
+            forEach(vi.fieldTypes, ft ->
+                scanDeepImmTypeRec(adtReg, unwrapOpt, ft, ai.typeParams, 1, ok, maxH, edgesRev)
+            )
+        );
+        DeepImmScan { disOk: @ok, disHeight: @maxH, disEdges: listRev(@edgesRev) }
+    },
+    _ -> DeepImmScan { disOk: false, disHeight: deepImmMaxDepth(), disEdges: Nil },
+}
+
+def popTarjanScc(
+    stackRef: Cell (List String),
+    onStack: Map String Int,
+    inScc: Map String Bool,
+    root: String
+): List String =
+    for (stk = @stackRef, acc = Nil) {
+        match stk {
+            Nil -> {
+                stackRef <- Nil;
+                acc
+            },
+            Cons(m, rest) -> {
+                let _ = mapRemove(onStack, m);
+                mapInsert(inScc, m, true);
+                let nextAcc = Cons(m, acc);
+                if (m == root) {
+                    stackRef <- rest;
+                    nextAcc
+                } else continue(rest, nextAcc)
+            },
+        }
+    }
+
+// Single-pass Tarjan SCC settlement on the nominal ADT graph. Every reachable ADT is
+// scanned at most once (`O(|V| + |E|)`), and each SCC settles jointly via the verified
+// commutative kernels `deepImmSccMergeMember` and `deepImmSccMergeEdge`:
+//   H(C) = max(max_{u in C} localHeight(u), max_{cross-SCC (u->w, ed)} (ed + H(w)))
+// On acyclic graphs (trees and diamond DAGs) this matches exact `< 32` depth; on cyclic
+// SCCs all mutually reachable members receive one order-independent `(disaOk, disaHeight)`.
+def deepImmTarjanDfs(st: DeepImmTarjanState, u: String): Int = {
+    let uIdx = @st.dtsNextIdx;
+    st.dtsNextIdx <- uIdx + 1;
+    let uLow = cell uIdx;
+    mapInsert(st.dtsOnStack, u, uIdx);
+    st.dtsStack <- Cons(u, @st.dtsStack);
+
+    let sc = scanDeepImmAdtBody(st.dtsAdtReg, st.dtsUnwrapOpt, u);
+    mapInsert(st.dtsScans, u, sc);
+
+    forEach(sc.disEdges, (e: DeepImmEdge) -> {
+        let v = e.dieTarget;
+        let isSettled = mapContains(st.dtsSettled, v);
+        let (onStk, stkIdx) = match mapGet(st.dtsOnStack, v) {
+            Some(idx) -> (true, idx),
+            None -> (false, 0),
+        };
+        let step = deepImmTarjanEdgeStep(@uLow, isSettled, onStk, stkIdx);
+        uLow <- step.didsNextLow;
+        if (step.didsExpand) {
+            let vLow = deepImmTarjanDfs(st, v);
+            if (vLow < @uLow) uLow <- vLow
+        }
+    });
+
+    if (@uLow == uIdx) {
+        let inScc: Map String Bool = mapNew();
+        let members = popTarjanScc(st.dtsStack, st.dtsOnStack, inScc, u);
+        let acc = cell deepImmSccInit();
+        forEach(members, m -> match mapGet(st.dtsScans, m) {
+            Some(msc) -> acc <- deepImmSccMergeMember(@acc, msc.disOk, msc.disHeight),
+            None -> acc <- deepImmSccMergeMember(@acc, false, deepImmMaxDepth()),
+        });
+        forEach(members, m -> match mapGet(st.dtsScans, m) {
+            Some(msc) -> forEach(msc.disEdges, (e: DeepImmEdge) -> {
+                let isCross = !mapContains(inScc, e.dieTarget);
+                let (tSettled, tOk, tH) = match mapGet(st.dtsSettled, e.dieTarget) {
+                    Some(sa) -> (true, sa.disaOk, sa.disaHeight),
+                    None -> (false, false, deepImmMaxDepth()),
+                };
+                acc <- deepImmSccMergeEdge(@acc, isCross, tSettled, tOk, tH, e.dieDepth)
+            }),
+            None -> (),
+        });
+        let finalAcc = @acc;
+        forEach(members, m -> mapInsert(st.dtsSettled, m, finalAcc))
+    };
+    @uLow
+}
+
+// Order-independent, linear-time `O(|V| + |E|)` deep-immutability SSOT shared across
+// `core.purity`, `core.ctfe`, and `core.rc.classify`. Uses single-pass Tarjan SCC
+// settlement over the nominal ADT graph driven by the verified kernels
+// `deepImmTarjanEdgeStep`, `deepImmSccMergeMember`, and `deepImmSccMergeEdge`.
+pub def typeIsDeeplyImmutablePureWith(
+    adtReg: Map String AdtInfo,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    ty: Type
+): Bool = {
+    let rootScan = scanDeepImmTypeExpr(adtReg, unwrapOpt, ty);
+    if (!rootScan.disOk) false
+    else match rootScan.disEdges {
+        Nil -> rootScan.disHeight < deepImmMaxDepth(),
+        _ -> {
+            let st = DeepImmTarjanState {
+                dtsAdtReg: adtReg,
+                dtsUnwrapOpt: unwrapOpt,
+                dtsScans: mapNew(),
+                dtsSettled: mapNew(),
+                dtsOnStack: mapNew(),
+                dtsStack: cell Nil,
+                dtsNextIdx: cell 0,
+            };
+            let rootAcc = cell deepImmSccMergeMember(deepImmSccInit(), rootScan.disOk, rootScan.disHeight);
+            forEach(rootScan.disEdges, (e: DeepImmEdge) -> {
+                let target = e.dieTarget;
+                let step = deepImmTarjanEdgeStep(0, mapContains(st.dtsSettled, target), false, 0);
+                if (step.didsExpand) {
+                    let _ = deepImmTarjanDfs(st, target);
+                    ()
+                };
+                let (tSettled, tOk, tH) = match mapGet(st.dtsSettled, target) {
+                    Some(sa) -> (true, sa.disaOk, sa.disaHeight),
+                    None -> (false, false, deepImmMaxDepth()),
+                };
+                rootAcc <- deepImmSccMergeEdge(@rootAcc, true, tSettled, tOk, tH, e.dieDepth)
+            });
+            (@rootAcc).disaOk
+        },
+    }
+}
+
+pub def typeIsDeeplyImmutable(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {
     let key = typeToString(ty);
     match mapGet(cache, key) {
         Some(b) -> b,
         None -> {
-            let res = typeHasMutableOrUnsafeRec(adtReg, cache, ty, Nil, 0);
+            let res = typeIsDeeplyImmutablePureWith(adtReg, None, ty);
             mapInsert(cache, key, res);
             res
         },
     }
 }
+
+pub def typeHasMutableOrUnsafe(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool =
+    !typeIsDeeplyImmutable(adtReg, cache, ty)
 
 // ============================================================================
 // Cell & Intrinsic Classification Helpers
@@ -186,19 +397,38 @@ pub def isHeapAllocBuiltinName(nm: String, fns: Map String FunDef, externs: Map 
         nm == "strConcat" || nm == "strSlice" || nm == "__floatToStr" || isMutableAllocCallee(nm)
     ))
 
-pub def termLocallyAllocates(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
+pub def termAllocatesWith(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    fnAllocatesOpt: Option (Map String Bool)
+): Bool = match tm.tnode {
     TmMakeData(_, _, Cons(_, _), _, _) -> true,
     TmTuple(Cons(_, _)) -> true,
     TmMakeCls(_, _, _) -> true,
     TmBin(OpAdd, l, r) ->
         (match schemeBody(tm.tscm) { TyCon("String") -> true, _ -> false })
-        || termLocallyAllocates(l, fns, externs) || termLocallyAllocates(r, fns, externs),
+        || termAllocatesWith(l, fns, externs, fnAllocatesOpt)
+        || termAllocatesWith(r, fns, externs, fnAllocatesOpt),
     TmApplyDir(vd, args) ->
-        isHeapAllocBuiltinName(vd.vname, fns, externs)
-        || (match mapGet(fns, vd.vname) { Some(fd) -> isPureStdlibFormatter(vd.vname, fd), None -> false })
-        || any(args, a -> termLocallyAllocates(a, fns, externs)),
-    _ -> anyChild(tm, c -> termLocallyAllocates(c, fns, externs)),
+        if (isHeapAllocBuiltinName(vd.vname, fns, externs)) true
+        else {
+            let calleeAlloc = match fnAllocatesOpt {
+                None -> match mapGet(fns, vd.vname) { Some(fd) -> isPureStdlibFormatter(vd.vname, fd), None -> false },
+                Some(fnAllocates) ->
+                    if (mapContains(externs, vd.vname)) true
+                    else match mapGet(fns, vd.vname) {
+                        Some(fd) -> isPureStdlibFormatter(vd.vname, fd) || (mapGet(fnAllocates, vd.vname) ?? true),
+                        None -> false,
+                    },
+            };
+            calleeAlloc || any(args, a -> termAllocatesWith(a, fns, externs, fnAllocatesOpt))
+        },
+    _ -> anyChild(tm, c -> termAllocatesWith(c, fns, externs, fnAllocatesOpt)),
 }
+
+pub def termLocallyAllocates(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    termAllocatesWith(tm, fns, externs, None)
 
 def isStringCmpOp(op: BinOp): Bool = match op {
     OpEq -> true, OpNe -> true, OpLt -> true, OpLe -> true, OpGt -> true, OpGe -> true,
@@ -473,6 +703,23 @@ pub data StdContainerFieldRead {
     scfrGetVd: VarDecl,
 }
 
+/// Match a `std.vec.Vec` (fields 0..1) or `std.bytes.Bytes` (fields 0..2)
+/// destructuring pattern against a scrutinee type, returning `(isVec, boundFields)`
+/// where each entry in `boundFields` is `(fieldIdx, boundVarName)`.
+pub def matchStdContainerPat(ty: Type, pat: Pattern): Option (Bool, List (Int, String)) = {
+    let addIfVar = (idx: Int, p: Pattern, acc: List (Int, String)) -> match p {
+        PatVar(vn, _) -> Cons((idx, vn), acc),
+        _ -> acc,
+    };
+    match (ty, pat) {
+        (TyComp(TyCon("std.vec.Vec"), _), PatCtor("std.vec.Vec", Cons(p0, Cons(p1, Nil)))) ->
+            Some((true, addIfVar(1, p1, addIfVar(0, p0, Nil)))),
+        (TyCon("std.bytes.Bytes"), PatCtor("std.bytes.Bytes", Cons(p0, Cons(p1, Cons(p2, _))))) ->
+            Some((false, addIfVar(2, p2, addIfVar(1, p1, addIfVar(0, p0, Nil))))),
+        _ -> None,
+    }
+}
+
 pub def matchStdContainerFieldRead(
     tm: TaggedTerm,
     fns: Map String FunDef,
@@ -482,22 +729,18 @@ pub def matchStdContainerFieldRead(
         match arm.caBody.tnode {
             TmApplyDir(gvd, Cons(ga0, Nil)) if (isCellGetName(gvd.vname, fns, externs)) ->
                 match ga0.tnode {
-                    TmVar(cn) -> match (schemeBody(scrut.tscm), arm.caPat) {
-                        (TyComp(TyCon("std.vec.Vec"), _), PatCtor("std.vec.Vec", Cons(p0, Cons(p1, Nil)))) ->
-                            if (match p0 { PatVar(vn, _) -> vn == cn, _ -> false })
-                                Some(StdContainerFieldRead { scfrIsVec: true, scfrScrut: scrut, scfrFieldIdx: 0, scfrGetVd: gvd })
-                            else if (match p1 { PatVar(vn, _) -> vn == cn, _ -> false })
-                                Some(StdContainerFieldRead { scfrIsVec: true, scfrScrut: scrut, scfrFieldIdx: 1, scfrGetVd: gvd })
-                            else None,
-                        (TyCon("std.bytes.Bytes"), PatCtor("std.bytes.Bytes", Cons(p0, Cons(p1, Cons(p2, _))))) ->
-                            if (match p0 { PatVar(vn, _) -> vn == cn, _ -> false })
-                                Some(StdContainerFieldRead { scfrIsVec: false, scfrScrut: scrut, scfrFieldIdx: 0, scfrGetVd: gvd })
-                            else if (match p1 { PatVar(vn, _) -> vn == cn, _ -> false })
-                                Some(StdContainerFieldRead { scfrIsVec: false, scfrScrut: scrut, scfrFieldIdx: 1, scfrGetVd: gvd })
-                            else if (match p2 { PatVar(vn, _) -> vn == cn, _ -> false })
-                                Some(StdContainerFieldRead { scfrIsVec: false, scfrScrut: scrut, scfrFieldIdx: 2, scfrGetVd: gvd })
-                            else None,
-                        _ -> None,
+                    TmVar(cn) -> match matchStdContainerPat(schemeBody(scrut.tscm), arm.caPat) {
+                        Some((isVec, boundFields)) -> {
+                            let hit: Cell (Option Int) = cell None;
+                            forEach(boundFields, ((idx, vn)) -> if (vn == cn) hit <- Some(idx));
+                            match @hit {
+                                Some(fidx) -> Some(StdContainerFieldRead {
+                                    scfrIsVec: isVec, scfrScrut: scrut, scfrFieldIdx: fidx, scfrGetVd: gvd,
+                                }),
+                                None -> None,
+                            }
+                        },
+                        None -> None,
                     },
                     _ -> None,
                 },
@@ -506,10 +749,54 @@ pub def matchStdContainerFieldRead(
     _ -> None,
 }
 
-def incCellBindCount(counts: Map String Int, nm: String): Void = {
+pub def incBindCount(counts: Map String Int, nm: String): Void = {
     let prev = match mapGet(counts, nm) { Some(n) -> n, None -> 0 };
     mapInsert(counts, nm, prev + 1)
 }
+
+def collectTermBindCountsRec(
+    tm: TaggedTerm,
+    counts: Map String Int,
+    cellCandsOpt: Option (Map String FunDef, Map String ExternDef, Map String Type)
+): Void = match tm.tnode {
+    TmLet(vd, val, exp) -> {
+        incBindCount(counts, vd.vname);
+        forEach(cellCandsOpt, ((fns, externs, cands)) -> match val.tnode {
+            TmApplyDir(fvd, Cons(_, Nil)) if (isCellNewName(fvd.vname, fns, externs)) ->
+                mapInsert(cands, vd.vname, schemeBody(vd.vscm)),
+            _ -> (),
+        });
+        collectTermBindCountsRec(val, counts, cellCandsOpt);
+        collectTermBindCountsRec(exp, counts, cellCandsOpt)
+    },
+    TmMakeCls(vd, _, body) -> {
+        incBindCount(counts, vd.vname);
+        collectTermBindCountsRec(body, counts, cellCandsOpt)
+    },
+    TmJoin(js, entry) -> {
+        forEach(js.jsParams, (p: VarDecl) -> incBindCount(counts, p.vname));
+        eachJoinContract(js.jsContract, c -> collectTermBindCountsRec(c, counts, cellCandsOpt));
+        collectTermBindCountsRec(entry, counts, cellCandsOpt);
+        collectTermBindCountsRec(js.jsBody, counts, cellCandsOpt)
+    },
+    TmMatch(scrut, arms) -> {
+        collectTermBindCountsRec(scrut, counts, cellCandsOpt);
+        forEach(arms, (arm: CoreArm) -> {
+            forEach(patBoundNames(arm.caPat, Nil), nm -> incBindCount(counts, nm));
+            forEach(arm.caGuard, g -> collectTermBindCountsRec(g, counts, cellCandsOpt));
+            collectTermBindCountsRec(arm.caBody, counts, cellCandsOpt)
+        })
+    },
+    TmRcReset(tok, scrut, _, _, _, body) -> {
+        incBindCount(counts, tok);
+        collectTermBindCountsRec(scrut, counts, cellCandsOpt);
+        collectTermBindCountsRec(body, counts, cellCandsOpt)
+    },
+    _ -> eachChild(tm, c -> collectTermBindCountsRec(c, counts, cellCandsOpt)),
+}
+
+pub def collectTermBindCounts(tm: TaggedTerm, counts: Map String Int): Void =
+    collectTermBindCountsRec(tm, counts, None)
 
 def collectLocalCellBinds(
     tm: TaggedTerm,
@@ -517,41 +804,36 @@ def collectLocalCellBinds(
     externs: Map String ExternDef,
     bindCounts: Map String Int,
     cands: Map String Type
-): Void = match tm.tnode {
-    TmLet(vd, val, exp) -> {
-        incCellBindCount(bindCounts, vd.vname);
-        match val.tnode {
-            TmApplyDir(fvd, Cons(_, Nil)) if (isCellNewName(fvd.vname, fns, externs)) ->
-                mapInsert(cands, vd.vname, schemeBody(vd.vscm)),
-            _ -> (),
-        };
-        collectLocalCellBinds(val, fns, externs, bindCounts, cands);
-        collectLocalCellBinds(exp, fns, externs, bindCounts, cands)
+): Void =
+    collectTermBindCountsRec(tm, bindCounts, Some((fns, externs, cands)))
+
+/// Check whether every free occurrence of `cellNm` in `tm` is exclusively a direct
+/// `cellGet(cellNm)` or `cellSet(cellNm, _)` call (respecting all lexical binders,
+/// including `TmJoin` parameters/contracts and `TmRcReset` tokens), recording whether
+/// any direct get or set was observed.
+pub def isDirectOnlyCellInTerm(
+    tm: TaggedTerm,
+    cellNm: String,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    sawGet: Cell Bool,
+    sawSet: Cell Bool
+): Bool = match tm.tnode {
+    TmVar(v) -> v != cellNm,
+    TmMakeCls(vd, cls, body) ->
+        !listContainsStr(cls.clsFvs, cellNm)
+        && (vd.vname == cellNm || isDirectOnlyCellInTerm(body, cellNm, fns, externs, sawGet, sawSet)),
+    TmApplyDir(vd, Cons(arg0, Nil)) if (isCellGetName(vd.vname, fns, externs) && isVarTermNamed(arg0, cellNm)) -> {
+        sawGet <- true;
+        true
     },
-    TmMakeCls(vd, _, body) -> {
-        incCellBindCount(bindCounts, vd.vname);
-        collectLocalCellBinds(body, fns, externs, bindCounts, cands)
+    TmApplyDir(vd, Cons(arg0, Cons(valTm, Nil))) if (isCellSetName(vd.vname, fns, externs) && isVarTermNamed(arg0, cellNm)) -> {
+        sawSet <- true;
+        isDirectOnlyCellInTerm(valTm, cellNm, fns, externs, sawGet, sawSet)
     },
-    TmJoin(js, entry) -> {
-        forEach(js.jsParams, (p: VarDecl) -> incCellBindCount(bindCounts, p.vname));
-        eachJoinContract(js.jsContract, c -> collectLocalCellBinds(c, fns, externs, bindCounts, cands));
-        collectLocalCellBinds(entry, fns, externs, bindCounts, cands);
-        collectLocalCellBinds(js.jsBody, fns, externs, bindCounts, cands)
-    },
-    TmMatch(scrut, arms) -> {
-        collectLocalCellBinds(scrut, fns, externs, bindCounts, cands);
-        forEach(arms, (arm: CoreArm) -> {
-            forEach(patBoundNames(arm.caPat, Nil), nm -> incCellBindCount(bindCounts, nm));
-            forEach(arm.caGuard, g -> collectLocalCellBinds(g, fns, externs, bindCounts, cands));
-            collectLocalCellBinds(arm.caBody, fns, externs, bindCounts, cands)
-        })
-    },
-    TmRcReset(tok, scrut, _, _, _, body) -> {
-        incCellBindCount(bindCounts, tok);
-        collectLocalCellBinds(scrut, fns, externs, bindCounts, cands);
-        collectLocalCellBinds(body, fns, externs, bindCounts, cands)
-    },
-    _ -> eachChild(tm, c -> collectLocalCellBinds(c, fns, externs, bindCounts, cands)),
+    _ -> !anyTermChildScoped(tm, Nil, (c, sh) ->
+        !listContainsStr(sh, cellNm) && !isDirectOnlyCellInTerm(c, cellNm, fns, externs, sawGet, sawSet)
+    ),
 }
 
 def markEscapedLocalCells(
@@ -591,8 +873,8 @@ pub def collectNonEscapingLocalCellTypes(
     externs: Map String ExternDef
 ): Map String Type = {
     let bindCounts: Map String Int = mapNew();
-    forEach(params, (vd: VarDecl) -> incCellBindCount(bindCounts, vd.vname));
-    forEach(fvs, (vd: VarDecl) -> incCellBindCount(bindCounts, vd.vname));
+    forEach(params, (vd: VarDecl) -> incBindCount(bindCounts, vd.vname));
+    forEach(fvs, (vd: VarDecl) -> incBindCount(bindCounts, vd.vname));
     let cands: Map String Type = mapNew();
     collectLocalCellBinds(body, fns, externs, bindCounts, cands);
     if (mapLen(cands) == 0) mapNew()
@@ -799,33 +1081,23 @@ pub verified def divConstIsTotal(posOnly: Bool, isInt32: Bool, divisor: Int64): 
   else divisor != 0 && divisor != -1
 
 def divSafeByPolicy(pol: DivZeroPolicy, op: BinOp, resTy: Type, rhs: TaggedTerm): Bool = match op {
-    OpDiv -> match pol {
-        DivPosOnly -> match resTy {
-            TyCon("Float") -> true,
-            TyCon("Float32") -> true,
-            _ -> match rhs.tnode {
-                TmLit(LitInt(k)) -> divConstIsTotal(true, false, k),
-                TmLit(LitInt32(k)) -> divConstIsTotal(true, true, k),
-                _ -> false,
-            },
-        },
-        DivNonZeroInt64 -> match rhs.tnode {
-            TmLit(LitInt(dv)) -> divConstIsTotal(false, false, dv),
-            TmLit(LitInt32(dv)) -> divConstIsTotal(false, true, dv),
+    OpDiv -> match resTy {
+        TyCon("Float") -> true,
+        TyCon("Float32") -> true,
+        _ -> match rhs.tnode {
+            TmLit(LitFloat(_)) -> true,
+            TmLit(LitFloat32(_)) -> true,
+            TmLit(LitInt(k)) -> divConstIsTotal(match pol { DivPosOnly -> true, DivNonZeroInt64 -> false }, false, k),
+            TmLit(LitInt32(k)) -> divConstIsTotal(match pol { DivPosOnly -> true, DivNonZeroInt64 -> false }, true, k),
             _ -> false,
         },
     },
-    OpRem -> match pol {
-        DivPosOnly -> match rhs.tnode {
-            TmLit(LitInt(k)) -> divConstIsTotal(true, false, k),
-            TmLit(LitInt32(k)) -> divConstIsTotal(true, true, k),
-            _ -> false,
-        },
-        DivNonZeroInt64 -> match rhs.tnode {
-            TmLit(LitInt(dv)) -> divConstIsTotal(false, false, dv),
-            TmLit(LitInt32(dv)) -> divConstIsTotal(false, true, dv),
-            _ -> false,
-        },
+    OpRem -> match rhs.tnode {
+        TmLit(LitFloat(_)) if (match pol { DivNonZeroInt64 -> true, DivPosOnly -> false }) -> true,
+        TmLit(LitFloat32(_)) if (match pol { DivNonZeroInt64 -> true, DivPosOnly -> false }) -> true,
+        TmLit(LitInt(k)) -> divConstIsTotal(match pol { DivPosOnly -> true, DivNonZeroInt64 -> false }, false, k),
+        TmLit(LitInt32(k)) -> divConstIsTotal(match pol { DivPosOnly -> true, DivNonZeroInt64 -> false }, true, k),
+        _ -> false,
     },
     _ -> true,
 }
@@ -841,6 +1113,10 @@ pub def isTermTotalPure(
     if (depth > pol.tpMaxTermDepth) { forEach(hitLimitOpt, c -> c <- true); false }
     else match tm.tnode {
         TmWhile(_, _) -> false,
+        TmRcDup(_, _) -> false,
+        TmRcDrop(_, _) -> false,
+        TmRcReset(_, _, _, _, _, _) -> false,
+        TmRcReuse(_, _, _, _, _, _, _) -> false,
         TmJoin(js, body) ->
             !js.jsIsRec
             && isTermTotalPure(pol, js.jsBody, memoOpt, visiting, depth, hitLimitOpt)
@@ -906,3 +1182,46 @@ pub def isFnTotalPure(
                 },
         },
     }
+
+pub def pureTotalIntrinsicNames(): List String = [
+    "cellNew", "$gs$cellNew", "$gs$localCellNew", "$gs$localData",
+    "strConcat", "strLen",
+    "intToFloat",
+    "i32ToInt", "intToI32",
+    "f32ToFloat", "floatToF32",
+    "charToInt"
+]
+
+/// Conservative structural purity check for dead-global elimination across native, WasmGC, and JS backends.
+/// Returns `false` only when evaluating `tm` is guaranteed to terminate without observable side effects or traps.
+/// Delegates directly to `isTermTotalPure` and verified `divConstIsTotal`.
+pub def coreTermMayHaveSideEffectsWithMemo(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef,
+    memo: Map String Bool
+): Bool = {
+    let pol = TotalPurityPolicy {
+        tpAllowMakeCls: true,
+        tpAllowMatch: true,
+        tpAllowMatchGuards: true,
+        tpRejectStringAdd: false,
+        tpStrCmpPure: true,
+        tpDivPolicy: DivNonZeroInt64,
+        tpMaxTermDepth: 64,
+        tpMaxFnDepth: 64,
+        tpRequireNoFvs: false,
+        tpCheckCycle: true,
+        tpIsTotalIntrinsic: nm -> !isShadowedBuiltin(nm, fns, externs) && listContainsStr(pureTotalIntrinsicNames(), nm),
+        tpIsExtern: nm -> mapContains(externs, nm),
+        tpLookupFn: nm -> mapGet(fns, nm),
+    };
+    !isTermTotalPure(pol, tm, Some(memo), mapNew(), 0, Some(cell false))
+}
+
+pub def coreTermMayHaveSideEffects(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    externs: Map String ExternDef
+): Bool =
+    coreTermMayHaveSideEffectsWithMemo(tm, fns, externs, mapNew())
