@@ -200,12 +200,29 @@ with tempfile.TemporaryDirectory(prefix="sidra_wb_fcas_") as tmp_s:
     r_ce = run_cmd([str(sidra_bin), "check"], cwd=wts[0], env=env)
     assert "check=hit" in r_ce.stderr, f"expected default --contracts=erase still hitting, got: {r_ce.stderr}"
 
-    # 4b. Cross-generation isolation (distinct compiler binary copy -> new genId, zero cross-gen stale hit)
+    # 4b. Content-hash generation unification & cross-generation isolation:
+    #     - byte-identical copy shares the same genId and hits `check=hit`
+    #     - distinct-content compiler binary creates a new genId with zero cross-gen stale hit
+    same_bin = tmp / f"sidra_same{exe_ext}"
+    shutil.copy2(sidra_bin, same_bin)
+    os.chmod(same_bin, 0o755)
+    r_same = run_cmd([str(same_bin), "check"], cwd=wts[0], env=env)
+    assert "check=hit" in r_same.stderr, f"expected same-content compiler copy to share genId and hit, got: {r_same.stderr}"
+
     alt_bin = tmp / f"sidra_alt{exe_ext}"
     shutil.copy2(sidra_bin, alt_bin)
     os.chmod(alt_bin, 0o755)
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--identifier", "com.sidra.test.mwt_alt", str(alt_bin)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        with open(alt_bin, "ab") as fh:
+            fh.write(b"\n#SIDRA_TEST_MWT_ALT\n")
     r_alt = run_cmd([str(alt_bin), "check"], cwd=wts[0], env=env)
-    assert "check=miss" in r_alt.stderr, f"expected cross-generation miss for copied compiler binary, got: {r_alt.stderr}"
+    assert "check=miss" in r_alt.stderr, f"expected cross-generation miss for distinct-content compiler binary, got: {r_alt.stderr}"
     gen_dirs = [p for p in (cas / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
     assert len(gen_dirs) >= 2, f"expected >=2 isolated compiler generation dirs, got: {gen_dirs}"
 

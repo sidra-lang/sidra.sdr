@@ -924,4 +924,345 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         lines = [ln.strip() for ln in ap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert "compile=True" in lines and "link=True" in lines, f"P1-2 regression: expected slot_0 busy during BOTH compile and link, got {lines}"
         print(f"PASS [apple_link_jobserver_probe]: macos-app slot_0 busy verified on compile & link ({lines})")
+
+    # =========================================================================
+    # 6. Wave 1: Cross-$HOME Jobserver Sharing via XDG_CACHE_HOME (+ Fallback Isolation)
+    # =========================================================================
+    w1_xdg = tmp / "w1_shared_xdg"
+    w1_js_state = tmp / "w1_js_state.json"
+    w1_js_lock = tmp / "w1_js.lock"
+    w1_js_state.write_text('{"active": 0, "max": 0, "total": 0}', encoding="utf-8")
+
+    def run_xdg_js_agent(idx: int):
+        agent_home = tmp / f"w1_agent_home_{idx}"
+        agent_home.mkdir(exist_ok=True)
+        env = dict(os.environ)
+        env["HOME"] = str(agent_home)
+        env["SIDRA_HOME"] = str(agent_home / ".sidra")
+        env["XDG_CACHE_HOME"] = str(w1_xdg)
+        env.pop("SIDRA_JOBSERVER_DIR", None)
+        env.pop("SIDRA_CACHE_DIR", None)
+        env.pop("SIDRA_NO_CAS", None)
+        env["SIDRA_MAX_GLOBAL_JOBS"] = "1"
+        env["SIDRA_JOBS"] = "1"
+        env["JS_LOCK"] = str(w1_js_lock)
+        env["JS_STATE"] = str(w1_js_state)
+        env["METER_MODE"] = "normal"
+        env["METER_SLEEP"] = "0.22"
+        r = run_cmd(
+            [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(z3_meter), str(js_src)],
+            cwd=tmp, env=env, timeout=90,
+        )
+        d = json.loads(r.stdout)
+        assert d["ok"] is True and d["proved"] == 8, d
+        return agent_home
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        ah0, ah1 = [f.result() for f in [pool.submit(run_xdg_js_agent, 0), pool.submit(run_xdg_js_agent, 1)]]
+    w1_st = json.loads(w1_js_state.read_text(encoding="utf-8"))
+    assert w1_st["max"] == 1 and w1_st["total"] == 2 and w1_st["active"] == 0, f"cross-HOME XDG jobserver over-subscribed: {w1_st}"
+    assert (w1_xdg / "sidra" / "jobserver" / "slot_0.lock").is_file(), "expected slot_0.lock under $XDG_CACHE_HOME/sidra/jobserver"
+    assert not (ah0 / ".sidra" / "jobserver").exists() and not (ah1 / ".sidra" / "jobserver").exists(), (
+        "must not split jobserver into per-agent $SIDRA_HOME/jobserver when XDG_CACHE_HOME is set"
+    )
+
+    # Fallback without XDG_CACHE_HOME & without SIDRA_HOME -> $HOME/.cache/sidra/jobserver
+    fb_home = tmp / "w1_fb_home"
+    fb_home.mkdir()
+    fb_env = dict(os.environ, HOME=str(fb_home), SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1")
+    for k in ("XDG_CACHE_HOME", "SIDRA_HOME", "SIDRA_JOBSERVER_DIR", "SIDRA_CACHE_DIR", "SIDRA_NO_CAS"):
+        fb_env.pop(k, None)
+    run_cmd([str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", real_z3, str(js_src)], cwd=tmp, env=fb_env)
+    assert (fb_home / ".cache" / "sidra" / "jobserver" / "slot_0.lock").is_file(), "expected fallback slot_0.lock under $HOME/.cache/sidra/jobserver"
+    assert not (fb_home / ".sidra" / "jobserver").exists(), "deprecated $HOME/.sidra/jobserver must not be created"
+    print("PASS [w1_cross_home_jobserver_sharing]: XDG_CACHE_HOME/sidra/jobserver cap=1 across distinct HOMEs + ~/.cache fallback OK")
+
+    # =========================================================================
+    # 7. Wave 1: Same-Content Different-Path Binary Fingerprint Unification & Multi-Exe Liveness
+    # =========================================================================
+    fp_cache = tmp / "w1_fp_cache"
+    fp_home = tmp / "w1_fp_home"
+    copy_a = tmp / "w1_copy_a" / f"sidra{exe_ext}"
+    copy_b = tmp / "w1_copy_b" / f"sidra{exe_ext}"
+    copy_a.parent.mkdir()
+    copy_b.parent.mkdir()
+    shutil.copy2(sidra_bin, copy_a)
+    shutil.copy2(sidra_bin, copy_b)
+    fp_env = dict(os.environ, HOME=str(fp_home), SIDRA_HOME=str(fp_home / ".sidra"), SIDRA_CACHE_DIR=str(fp_cache),
+                  SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1")
+    fp_env.pop("XDG_CACHE_HOME", None)
+    fp_env.pop("SIDRA_NO_CAS", None)
+
+    run_cmd([str(copy_a), "check"], cwd=wts[0], env=fp_env)
+    r_copy_b = run_cmd([str(copy_b), "check"], cwd=wts[1], env=fp_env)
+    assert "check=hit" in r_copy_b.stderr, f"byte-identical compiler at different path must hit check=hit: {r_copy_b.stderr}"
+    fp_gens = [p for p in (fp_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(fp_gens) == 1, f"byte-identical compiler copies must share 1 genId, got {fp_gens}"
+    meta_txt = (fp_gens[0] / ".meta").read_text(encoding="utf-8")
+    assert str(copy_a) in meta_txt and str(copy_b) in meta_txt, f".meta must track both paths:\n{meta_txt}"
+
+    # Create a distinct-content compiler to inspect status/gc after deleting copy_a (must stay [live] via copy_b!)
+    other_bin = tmp / "w1_other_bin" / f"sidra{exe_ext}"
+    other_bin.parent.mkdir()
+    shutil.copy2(sidra_bin, other_bin)
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "com.sidra.test.w1other", str(other_bin)], check=True, capture_output=True)
+    else:
+        with open(other_bin, "ab") as fh:
+            fh.write(b"\n#SIDRA_TEST_W1_OTHER\n")
+    copy_a.unlink()
+    st_still_live = run_cmd([str(other_bin), "cache", "status"], env=fp_env).stdout
+    assert "0 dead" in st_still_live and "[live]" in st_still_live, f"gen must stay [live] via copy_b after copy_a deleted:\n{st_still_live}"
+    copy_b.unlink()
+    st_now_dead = run_cmd([str(other_bin), "cache", "status"], env=fp_env).stdout
+    assert "1 dead" in st_now_dead and "[dead]" in st_now_dead, f"gen must become [dead] once all copies deleted:\n{st_now_dead}"
+    print("PASS [w1_content_fingerprint_unification]: same-content copies share 1 genId, hit check=hit & multi-exe liveness OK")
+
+    # =========================================================================
+    # 8. 8-Way Concurrent `.meta` Zero Lost Updates + Protected Installed Path + Byte Cap
+    # =========================================================================
+    import threading
+    for rnd in range(3):
+        c8_cache = tmp / f"meta_conc_{rnd}"
+        c8_home = tmp / f"meta_home_{rnd}"
+        c8_bins = []
+        for idx in range(8):
+            bp = tmp / f"meta_c{rnd}_{idx}" / f"sidra{exe_ext}"
+            bp.parent.mkdir()
+            shutil.copy2(sidra_bin, bp)
+            c8_bins.append(bp)
+        barrier = threading.Barrier(8)
+        c8_env = dict(os.environ, HOME=str(c8_home), SIDRA_HOME=str(c8_home / ".sidra"),
+                      SIDRA_CACHE_DIR=str(c8_cache), SIDRA_CACHE_NO_AUTO_GC="1")
+        c8_env.pop("XDG_CACHE_HOME", None)
+        c8_env.pop("SIDRA_NO_CAS", None)
+
+        def run_c8(bp: Path):
+            barrier.wait()
+            run_cmd([str(bp), "check"], cwd=wts[0], env=c8_env)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for f in [pool.submit(run_c8, bp) for bp in c8_bins]:
+                f.result()
+
+        c8_gens = [p for p in (c8_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+        assert len(c8_gens) == 1, f"round {rnd}: expected 1 shared gen, got {c8_gens}"
+        meta_lines = (c8_gens[0] / ".meta").read_text(encoding="utf-8").splitlines()
+        recorded = {ln.split("\t", 1)[1] for ln in meta_lines if ln.startswith("exe\t")}
+        for bp in c8_bins:
+            assert str(bp) in recorded, f"concurrent round {rnd}: lost path {bp} in .meta (recorded {len(recorded)}/8)"
+
+    # (8b) Installed path protection against 18 temporary non-installed copies
+    inst_home = tmp / "meta_inst_home"
+    inst_cache = tmp / "meta_inst_cache"
+    inst_bin = inst_home / ".sidra" / "bin" / f"sidra{exe_ext}"
+    inst_bin.parent.mkdir(parents=True)
+    shutil.copy2(sidra_bin, inst_bin)
+    inst_env = dict(os.environ, HOME=str(inst_home), SIDRA_HOME=str(inst_home / ".sidra"),
+                    SIDRA_CACHE_DIR=str(inst_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                    SIDRA_CACHE_GEN_GRACE_SECS="0")
+    inst_env.pop("XDG_CACHE_HOME", None)
+    inst_env.pop("SIDRA_NO_CAS", None)
+    run_cmd([str(inst_bin), "check"], cwd=wts[0], env=inst_env)
+
+    temp_copies = []
+    for k in range(18):
+        # Also test moderately long directory paths (~160 chars) for byte-cap readability
+        tp = tmp / f"meta_tmp_{k:02d}_{'x' * 120}" / f"sidra{exe_ext}"
+        tp.parent.mkdir(parents=True)
+        shutil.copy2(sidra_bin, tp)
+        temp_copies.append(tp)
+        run_cmd([str(tp), "check"], cwd=wts[0], env=inst_env)
+
+    # Delete all 18 temporary copies; installed binary remains!
+    for tp in temp_copies:
+        tp.unlink()
+
+    inst_gens = [p for p in (inst_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(inst_gens) == 1
+    meta_bytes = (inst_gens[0] / ".meta").read_bytes()
+    assert len(meta_bytes) <= 32768, f".meta exceeded 32768 bytes ({len(meta_bytes)})"
+    assert str(inst_bin) in meta_bytes.decode("utf-8"), "18 temp copies evicted installed binary path from .meta!"
+
+    st_inst = run_cmd([str(other_bin), "cache", "status"], env=inst_env).stdout
+    assert "0 dead" in st_inst and "[live,installed]" in st_inst, (
+        f"installed generation must remain [live,installed] after 18 temp copies deleted:\n{st_inst}"
+    )
+    run_cmd([str(other_bin), "cache", "gc", "--keep-gens", "1"], env=inst_env)
+    assert inst_gens[0].exists(), "cache gc deleted live installed generation!"
+    run_cmd([str(other_bin), "cache", "clean"], env=inst_env)
+    assert not (inst_cache / "gen").exists(), "cache clean left behind gen/ or .meta.lock!"
+    print("PASS [meta_concurrent_and_installed_retention]: 3x 8-way concurrent zero-loss + 18 temp copies never evict installed + byte-cap & clean OK")
+
+    # =========================================================================
+    # 9. Cross-HOME Installed Preservation + Read-Only `.meta.lock` Fail-Closed
+    # =========================================================================
+    xh_cache = tmp / "meta_xh_cache"
+    home_a = tmp / "meta_home_a"
+    home_b = tmp / "meta_home_b"
+    inst_bin_a = home_a / ".sidra" / "bin" / f"sidra{exe_ext}"
+    inst_bin_a.parent.mkdir(parents=True)
+    shutil.copy2(sidra_bin, inst_bin_a)
+
+    env_home_a = dict(os.environ, HOME=str(home_a), SIDRA_HOME=str(home_a / ".sidra"),
+                      SIDRA_CACHE_DIR=str(xh_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                      SIDRA_CACHE_GEN_GRACE_SECS="0")
+    env_home_b = dict(os.environ, HOME=str(home_b), SIDRA_HOME=str(home_b / ".sidra"),
+                      SIDRA_CACHE_DIR=str(xh_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                      SIDRA_CACHE_GEN_GRACE_SECS="0")
+    for e in (env_home_a, env_home_b):
+        e.pop("XDG_CACHE_HOME", None)
+        e.pop("SIDRA_NO_CAS", None)
+
+    run_cmd([str(inst_bin_a), "check"], cwd=wts[0], env=env_home_a)
+    xh_temps = []
+    for k in range(18):
+        tp = tmp / f"meta_homeb_tmp_{k:02d}" / f"sidra{exe_ext}"
+        tp.parent.mkdir(parents=True)
+        shutil.copy2(sidra_bin, tp)
+        xh_temps.append(tp)
+        run_cmd([str(tp), "check"], cwd=wts[0], env=env_home_b)
+    for tp in xh_temps:
+        tp.unlink()
+
+    xh_gens = [p for p in (xh_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(xh_gens) == 1
+    xh_meta = (xh_gens[0] / ".meta").read_text(encoding="utf-8")
+    assert f"exe_inst\t{inst_bin_a}" in xh_meta, f"homeB downgraded/evicted homeA's installed record:\n{xh_meta}"
+    st_from_b = run_cmd([str(other_bin), "cache", "status"], env=env_home_b).stdout
+    assert "0 dead" in st_from_b and "[live,installed]" in st_from_b, (
+        f"homeB status must still see homeA's generation as [live,installed]:\n{st_from_b}"
+    )
+    run_cmd([str(other_bin), "cache", "gc", "--keep-gens", "1"], env=env_home_b)
+    assert xh_gens[0].exists(), "homeB cache gc deleted homeA's live installed generation!"
+
+    # (9b) Read-only `.meta.lock` (0400) must fail closed without lockless overwrite / lost update
+    ro_cache = tmp / "meta_ro_cache"
+    ro_home = tmp / "meta_ro_home"
+    ro_env = dict(os.environ, HOME=str(ro_home), SIDRA_HOME=str(ro_home / ".sidra"),
+                  SIDRA_CACHE_DIR=str(ro_cache), SIDRA_CACHE_NO_AUTO_GC="1")
+    ro_env.pop("XDG_CACHE_HOME", None)
+    ro_env.pop("SIDRA_NO_CAS", None)
+    ro_seed_bin = tmp / "meta_ro_seed" / f"sidra{exe_ext}"
+    ro_seed_bin.parent.mkdir()
+    shutil.copy2(sidra_bin, ro_seed_bin)
+    run_cmd([str(ro_seed_bin), "check"], cwd=wts[0], env=ro_env)
+    ro_gen = [p for p in (ro_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")][0]
+    ro_lock = ro_gen / ".meta.lock"
+    meta_before_ro = (ro_gen / ".meta").read_text(encoding="utf-8")
+    assert str(ro_seed_bin) in meta_before_ro
+    ro_lock.chmod(0o400)
+    try:
+        ro_peers = []
+        for idx in range(6):
+            bp = tmp / f"meta_ro_peer_{idx}" / f"sidra{exe_ext}"
+            bp.parent.mkdir()
+            shutil.copy2(sidra_bin, bp)
+            ro_peers.append(bp)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for f in [pool.submit(run_cmd, [str(bp), "check"], wts[0], ro_env) for bp in ro_peers]:
+                f.result()
+        meta_after_ro = (ro_gen / ".meta").read_text(encoding="utf-8")
+        assert meta_after_ro == meta_before_ro, (
+            f"read-only .meta.lock allowed lockless .meta overwrite!\nbefore:\n{meta_before_ro}\nafter:\n{meta_after_ro}"
+        )
+    finally:
+        ro_lock.chmod(0o644)
+    print("PASS [cross_home_installed_and_ro_lock]: cross-HOME installed preserved across 18 temp copies & 0400 .meta.lock fail-closed OK")
+
+    # =========================================================================
+    # 10. Deterministic Cross-Machine Sharding & Unified Stale IR Rejection (+ Sub-Second Alignment)
+    # =========================================================================
+    repo_root_dir = Path.cwd()
+    sys.path.insert(0, str(repo_root_dir / "tests"))
+    import run_tests_parallel as rtp
+
+    # (10a) Freshness helper prefers stage3.ll over stale stage2.ll, rejects both when older than sidra_bin,
+    #       and aligns strictly (`st_mtime_ns >= sidra_bin_mtime_ns`) with POSIX `[ ! "$SIDRA_BIN" -nt "$cand" ]`
+    #       even within a 1-second sub-second window!
+    ir_probe_root = tmp / "ir_probe"
+    (ir_probe_root / "build").mkdir(parents=True)
+    fake_bin = ir_probe_root / "build" / "sidra2"
+    fake_s2 = ir_probe_root / "build" / "stage2.ll"
+    fake_s3 = ir_probe_root / "build" / "stage3.ll"
+    fake_bin.write_bytes(b"bin")
+    fake_s2.write_text("; s2\n", encoding="utf-8")
+    fake_s3.write_text("; s3\n", encoding="utf-8")
+    t_base = int(time.time())
+    os.utime(fake_bin, ns=(t_base * 1_000_000_000 + 100_000_000, t_base * 1_000_000_000 + 100_000_000))
+    os.utime(fake_s2, ns=((t_base - 120) * 1_000_000_000, (t_base - 120) * 1_000_000_000))
+    os.utime(fake_s3, ns=((t_base - 60) * 1_000_000_000, (t_base - 60) * 1_000_000_000))
+    assert rtp.select_prebuilt_stage2_ll(str(ir_probe_root), str(fake_bin), "") is None, (
+        "both stale stage2.ll and stage3.ll must be rejected"
+    )
+    # Sub-second check: stage3 is 0.5s older than sidra_bin, stage2 is 0.5s newer -> BOTH Python and shell select stage2!
+    os.utime(fake_s3, ns=(t_base * 1_000_000_000 - 400_000_000, t_base * 1_000_000_000 - 400_000_000))
+    os.utime(fake_s2, ns=(t_base * 1_000_000_000 + 600_000_000, t_base * 1_000_000_000 + 600_000_000))
+    sel_subsec = rtp.select_prebuilt_stage2_ll(str(ir_probe_root), str(fake_bin), "")
+    assert sel_subsec == str(fake_s2.resolve()), f"sub-second freshness mismatch: expected stage2.ll, got {sel_subsec}"
+    os.utime(fake_s3, ns=((t_base + 5) * 1_000_000_000, (t_base + 5) * 1_000_000_000))
+    sel_s3 = rtp.select_prebuilt_stage2_ll(str(ir_probe_root), str(fake_bin), "")
+    assert sel_s3 == str(fake_s3.resolve()), f"expected fresh stage3.ll, got {sel_s3}"
+
+    # (10b) Real 4-shard `run_tests_parallel.py` execution with divergent `SIDRA_STAGE2_LL` / local freshness
+    rtp_path = repo_root_dir / "tests" / "run_tests_parallel.py"
+    list_base_env = dict(os.environ,
+        SIDRA_BIN=str(sidra_bin), SIDRA_RUNTIME=str(sidra_rt),
+        SIDRA_SKIP_VERIFY="1", SIDRA_TEST_LIST_SHARD="1",
+    )
+    list_base_env.pop("SIDRA_TEST_FILTER", None)
+    list_base_env.pop("SIDRA_TEST_SUBSET", None)
+    list_base_env.pop("SIDRA_TEST_SHARD", None)
+    list_base_env.pop("SIDRA_STAGE2_LL", None)
+
+    def list_shard_titles(env_extra: dict):
+        e = dict(list_base_env)
+        e.update(env_extra)
+        r = run_cmd([sys.executable, str(rtp_path)], cwd=repo_root_dir, env=e)
+        return [ln.split("\t", 1)[1] for ln in r.stdout.splitlines() if ln.startswith("__SHARD_SECTION__\t")]
+
+    all_titles = list_shard_titles({})
+    assert len(all_titles) > 100
+    s1 = list_shard_titles({"SIDRA_TEST_SHARD": "1/4", "SIDRA_STAGE2_LL": str(fake_s2)})
+    s2 = list_shard_titles({"SIDRA_TEST_SHARD": "2/4", "SIDRA_STAGE2_LL": ""})
+    s3 = list_shard_titles({"SIDRA_TEST_SHARD": "3/4", "SIDRA_STAGE2_LL": str(fake_s3)})
+    s4 = list_shard_titles({"SIDRA_TEST_SHARD": "4/4", "SIDRA_STAGE2_LL": str(tmp / "nonexistent.ll")})
+    combined = s1 + s2 + s3 + s4
+    assert len(combined) == len(set(combined)) == len(all_titles) and set(combined) == set(all_titles), (
+        f"4-shard partition mismatch across divergent stage2.ll states "
+        f"(all={len(all_titles)}, combined={len(combined)}, unique={len(set(combined))})"
+    )
+
+    # (10c) Stale-IR rejection guards in stack_lifetime_ir_tv.sh and lexical_boundary_let_else.sh
+    for script_name in ("stack_lifetime_ir_tv.sh", "lexical_boundary_let_else.sh"):
+        sc_txt = (repo_root_dir / "tests" / script_name).read_text(encoding="utf-8")
+        assert "SIDRA_REJECT_STALE_STAGE2_LL" in sc_txt and "-nt" in sc_txt, (
+            f"{script_name} missing unified stale-IR rejection guard"
+        )
+    stale_probe_dir = tmp / "ir_stale_probe"
+    (stale_probe_dir / "build").mkdir(parents=True)
+    (stale_probe_dir / "build" / "stage2.ll").write_text("; stale s2\n", encoding="utf-8")
+    (stale_probe_dir / "build" / "stage3.ll").write_text("; stale s3\n", encoding="utf-8")
+    os.utime(stale_probe_dir / "build" / "stage2.ll", (t_base - 300, t_base - 300))
+    os.utime(stale_probe_dir / "build" / "stage3.ll", (t_base - 300, t_base - 300))
+    stale_bin = stale_probe_dir / "build" / "sidra2"
+    stale_bin.write_text("#!/bin/sh\necho FRESH_EMIT_CALLED\nexit 0\n", encoding="utf-8")
+    stale_bin.chmod(0o755)
+    os.utime(stale_bin, (t_base, t_base))
+    for rej_val in ("0", "1"):
+        r_rej = run_cmd(
+            ["sh", "-c",
+             'STAGE2_LL=""\n'
+             'if [ -n "${SIDRA_STAGE2_LL:-}" ] && [ -f "$SIDRA_STAGE2_LL" ]; then STAGE2_LL="$SIDRA_STAGE2_LL"\n'
+             'elif [ "${SIDRA_REJECT_STALE_STAGE2_LL:-0}" != "1" ]; then\n'
+             '  if [ -f "build/stage3.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage3.ll" ]; then STAGE2_LL="build/stage3.ll"\n'
+             '  elif [ -f "build/stage2.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage2.ll" ]; then STAGE2_LL="build/stage2.ll"\n'
+             '  fi\n'
+             'fi\n'
+             'if [ -z "$STAGE2_LL" ]; then "$SIDRA_BIN" build -e -o "$TMP_DIR/stage2.ll"; fi\n'],
+            cwd=stale_probe_dir,
+            env=dict(os.environ, SIDRA_BIN=str(stale_bin), SIDRA_STAGE2_LL="", SIDRA_REJECT_STALE_STAGE2_LL=rej_val, TMP_DIR=str(tmp)),
+        )
+        assert "FRESH_EMIT_CALLED" in r_rej.stdout, f"stale stage2/stage3.ll was reused (SIDRA_REJECT_STALE_STAGE2_LL={rej_val})!"
+    print("PASS [deterministic_sharding_and_stale_ir]: exact nanosecond stage3>stage2 freshness, real 4-shard 0-gap/0-dup & stale-IR guards OK")
 PYEOF
