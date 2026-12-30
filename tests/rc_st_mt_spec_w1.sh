@@ -1343,4 +1343,73 @@ PY
     fi
 done
 
-echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D, R3 P1-1..P1-3, R4 P1-1..P1-2 + P2-1/P2-2 regressions OK"
+# 25. Wave 2 P1-1: RC structural type-size budget (`TyArr` excludes erased mode atom)
+# 6 callbacks (81 nodes <= 96) and 7 callbacks (94 nodes <= 96) MUST preserve `!Send` ST-only
+# specialization for `State Hooks` (0 `rc_mark_mt_managed`, 0 `rc_mt_cycle_lock` in both `-O2`
+# and `--dev`), while 8 callbacks (107 nodes > 96) fail closed to MT.
+for NCB in 6 7 8; do
+    "$PYTHON" - "$NCB" "$TMP_DIR/p1_w2_cb_budget_${NCB}.sdr" << 'PY'
+import sys
+n = int(sys.argv[1])
+hooks_ty = "(" + ",".join(["F"] * n) + ")"
+hooks_val = "(" + ",".join(["f"] * n) + ")"
+src = f"""use std.conc.{{mvarNew, mvarTake}}
+use std.str.intToStr
+type Point = (Int, Int)
+type Rect = (Point, Point)
+type F = (Rect, Point, Int) -> Bool
+type Hooks = {hooks_ty}
+data State a {{ current: Cell String, hooks: a, count: Int }}
+def make(n: Int): State Hooks = {{
+    let f = (r: Rect, p: Point, z: Int) -> {{ let (x, y) = p; x + y + z == n }};
+    State {{ current: cell ("initial-" + intToStr(n)), hooks: {hooks_val}, count: n }}
+}}
+def g: State Hooks = make(8)
+def update(c: Cell String, a: String, b: String, n: Int): Void = {{
+    for (i = 0) {{
+        if (i < n) {{
+            c <- if ((i & 1) == 0) a else b;
+            continue(i + 1)
+        }}
+    }}
+}}
+def main(): Void = {{
+    let n = mvarTake(mvarNew(5));
+    let c = g.current;
+    update(c, "a-" + intToStr(n), "b-" + intToStr(n), 200);
+    printLn(@c)
+}}
+"""
+open(sys.argv[2], "w", encoding="utf-8").write(src)
+PY
+    for MODE_TAG in o2 dev; do
+        if [ "$MODE_TAG" = "o2" ]; then
+            MODE_FLAG="-O2"
+        else
+            MODE_FLAG="--dev"
+        fi
+        LL_CB="$TMP_DIR/p1_w2_cb_${NCB}_${MODE_TAG}.ll"
+        "$SIDRA_BIN" build --no-project --no-cache "$MODE_FLAG" -e -o "$LL_CB" "$TMP_DIR/p1_w2_cb_budget_${NCB}.sdr"
+        MARK_CNT="$(grep -cE 'call .*@rc_mark_mt_managed\(' "$LL_CB" || true)"
+        LOCK_CNT="$(grep -cE 'call .*@rc_mt_cycle_lock\(' "$LL_CB" || true)"
+        if [ "$NCB" -le 7 ]; then
+            if [ "$MARK_CNT" -ne 0 ] || [ "$LOCK_CNT" -ne 0 ]; then
+                echo "FAIL [p1_w2_cb_${NCB}_${MODE_TAG}]: expected 0 MT mark/lock calls under 96-node RC budget, got mark=$MARK_CNT lock=$LOCK_CNT"
+                exit 1
+            fi
+        else
+            if [ "$MARK_CNT" -eq 0 ] || [ "$LOCK_CNT" -eq 0 ]; then
+                echo "FAIL [p1_w2_cb_${NCB}_${MODE_TAG}]: expected fail-closed MT promotion above 96-node RC budget, got mark=$MARK_CNT lock=$LOCK_CNT"
+                exit 1
+            fi
+        fi
+    done
+    "$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p1_w2_cb_${NCB}$EXE_EXT" "$TMP_DIR/p1_w2_cb_budget_${NCB}.sdr"
+    OUT_CB=$("$TMP_DIR/p1_w2_cb_${NCB}$EXE_EXT")
+    if [ "$OUT_CB" != "b-5" ]; then
+        echo "FAIL [p1_w2_cb_${NCB}_run]: expected b-5, got $OUT_CB"
+        exit 1
+    fi
+done
+
+echo "PASS [rc_st_mt_spec_w1]: ST/MT specialization, !Send slot sync elim, P1-1..P1-8, P1-A..P1-D, R3 P1-1..P1-3, R4 P1-1..P1-2, Wave2 P1-1 + P2-1/P2-2 regressions OK"

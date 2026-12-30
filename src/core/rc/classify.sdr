@@ -26,7 +26,6 @@ use core.ir.{
     TaggedTerm, TmVar, TmApplyDir, TmMakeCls, TmMakeData,
     typeHeadName, extractTypeArgs
 }
-use core.walk.{typeFitsBudget}
 use core.layout.{
     LayoutEnv, newLayoutEnv,
     isAdtSidraTypeIn, isBuiltinUInt16Con, unboxedAdtSpecIn, unwrapTransparentTypeIn, adtInstKey,
@@ -37,6 +36,7 @@ use core.layout.{
 use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
 use core.rc.kernel.{
     RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack,
+    RcProgFlags, rcProgFlagsInit, rcProgFlagsStep, rcProgFlagsCanStop,
     TypeGraphNodeAction, TgReturn, TgExpand,
     rcTypeGraphCanCache, rcTypeGraphClassifyNode, rcTypeGraphMergeChild
 }
@@ -132,59 +132,53 @@ def isL3EffIntrinsic(nm: String): Bool =
 def isGcPinIntrinsicName(nm: String): Bool =
     nm == "gcPin" || nm == "$gs$gcPin"
 
-def scanTermRcFlags(
-    tm: TaggedTerm,
-    hasExportsOrCbs: Cell Bool,
-    hasConc: Cell Bool,
-    hasGcPin: Cell Bool,
-    hasL3Eff: Cell Bool
-): Void =
-    if (!(@hasExportsOrCbs && @hasConc && @hasGcPin && @hasL3Eff)) {
+def scanTermRcFlags(tm: TaggedTerm, stCell: Cell RcProgFlags): Void = {
+    let cur = @stCell;
+    if (!rcProgFlagsCanStop(cur)) {
         match tm.tnode {
             TmApplyDir(vd, _) -> {
                 let nm = vd.vname;
-                if (!@hasExportsOrCbs && isCFnPtrTypedIntrinsic(nm)) {
-                    hasExportsOrCbs <- true;
-                    hasConc <- true
-                };
-                if (!@hasConc && isConcBoundaryIntrinsic(nm)) hasConc <- true;
-                if (!@hasGcPin && isGcPinIntrinsicName(nm)) hasGcPin <- true;
-                if (!@hasL3Eff && isL3EffIntrinsic(nm)) hasL3Eff <- true
+                let seenCFnPtr = !cur.rpfHasExportsOrCbs && isCFnPtrTypedIntrinsic(nm);
+                let seenConc = !cur.rpfHasConc && !seenCFnPtr && isConcBoundaryIntrinsic(nm);
+                let seenGcPin = !cur.rpfHasGcPin && isGcPinIntrinsicName(nm);
+                let seenL3Eff = !cur.rpfHasL3Eff && isL3EffIntrinsic(nm);
+                if (seenCFnPtr || seenConc || seenGcPin || seenL3Eff) {
+                    stCell <- rcProgFlagsStep(cur, seenCFnPtr, seenConc, seenGcPin, seenL3Eff)
+                }
             },
             _ -> (),
         };
-        if (!(@hasExportsOrCbs && @hasConc && @hasGcPin && @hasL3Eff)) {
-            eachChild(tm, c -> scanTermRcFlags(c, hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff))
+        if (!rcProgFlagsCanStop(@stCell)) {
+            eachChild(tm, c -> scanTermRcFlags(c, stCell))
         }
     }
+}
 
-/// Single-pass program scan collecting `(hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff)`
-/// with early short-circuit once all four flags are set.
+/// Single-pass program scan collecting `RcProgFlags` via verified `rcProgFlagsInit`,
+/// `rcProgFlagsStep`, and `rcProgFlagsCanStop` (with early short-circuit only at the
+/// proven absorbing fixed point).
 pub def scanProgramRcFlags(
     prog: CoreProgram,
     initExportsOrCbs: Bool,
     initConc: Bool,
     initGcPin: Bool,
     initL3Eff: Bool
-): (Bool, Bool, Bool, Bool) = {
+): RcProgFlags = {
     let hasCExports = match prog.coreCExports { Nil -> false, _ -> true };
-    let hasExportsOrCbs = cell (initExportsOrCbs || hasCExports);
-    let hasConc = cell (initConc || initExportsOrCbs || hasCExports);
-    let hasGcPin = cell initGcPin;
-    let hasL3Eff = cell initL3Eff;
+    let stCell = cell rcProgFlagsInit(initExportsOrCbs, initConc, initGcPin, initL3Eff, hasCExports);
     forEach(prog.coreFnNames, fnm ->
-        if (!(@hasExportsOrCbs && @hasConc && @hasGcPin && @hasL3Eff)) {
+        if (!rcProgFlagsCanStop(@stCell)) {
             forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
-                scanTermRcFlags(fd.fnBody, hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff)
+                scanTermRcFlags(fd.fnBody, stCell)
             )
         }
     );
     forEach(prog.coreGlobals, (g: GlobalValDef) ->
-        if (!(@hasExportsOrCbs && @hasConc && @hasGcPin && @hasL3Eff)) {
-            scanTermRcFlags(g.gvInit, hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff)
+        if (!rcProgFlagsCanStop(@stCell)) {
+            scanTermRcFlags(g.gvInit, stCell)
         }
     );
-    (@hasExportsOrCbs, @hasConc, @hasGcPin, @hasL3Eff)
+    @stCell
 }
 
 // Shared builtin non-RC scalar check delegating `"UInt16"` directly to
@@ -871,13 +865,14 @@ def computeTrustedSendPublishedFields(
 pub def buildRcClassifyCtxFromFlags(
     prog: CoreProgram,
     enableInlineCells: Bool,
-    hasExportsOrCbs: Bool,
-    hasConc: Bool,
-    hasGcPin: Bool,
-    hasL3Eff: Bool,
+    flags: RcProgFlags,
     isIncrementalDev: Bool,
     hasExternalExports: Bool
 ): RcClassifyCtx = {
+    let hasExportsOrCbs = flags.rpfHasExportsOrCbs;
+    let hasConc = flags.rpfHasConc;
+    let hasGcPin = flags.rpfHasGcPin;
+    let hasL3Eff = flags.rpfHasL3Eff;
     let inlinePlan =
         if (enableInlineCells && !isFreestandingMode()) computeInlineCellPlan(prog)
         else emptyInlineCellPlan();
@@ -944,11 +939,8 @@ pub def buildRcClassifyCtxWithOverrides(
     isIncrementalDev: Bool,
     hasExternalExports: Bool
 ): RcClassifyCtx = {
-    let (hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff) =
-        scanProgramRcFlags(prog, hasExternalExports, forceHasConc, forceHasGcPin, forceHasL3Eff);
-    buildRcClassifyCtxFromFlags(
-        prog, enableInlineCells, hasExportsOrCbs, hasConc, hasGcPin, hasL3Eff, isIncrementalDev, hasExternalExports
-    )
+    let flags = scanProgramRcFlags(prog, hasExternalExports, forceHasConc, forceHasGcPin, forceHasL3Eff);
+    buildRcClassifyCtxFromFlags(prog, enableInlineCells, flags, isIncrementalDev, hasExternalExports)
 }
 
 pub def buildRcClassifyCtxWithMode(prog: CoreProgram, enableInlineCells: Bool, isIncrementalDev: Bool): RcClassifyCtx =
@@ -965,8 +957,22 @@ def isNullableBoxedAdtLayout(layout: LayoutEnv, _adtReg: Map String AdtInfo, ty:
 
 // O(budget) structural type-size guard checked BEFORE `adtInstKey(ty)` or expanding
 // children, preventing exponential blowup on non-regular ADTs like `data Tree a { Node(Tree (a, a)) }`.
+// Counts only RC-visible structural nodes (excluding erased `TyArr` mode atoms) so callback
+// signatures charge exact `1 + |params| + |ret|` nodes consistently across the 64/96/512 budgets.
+def typeSizeWithinBudgetRec(ty: Type, rem: Cell Int): Bool =
+    if (@rem <= 0) false
+    else {
+        rem <- @rem - 1;
+        match ty {
+            TyComp(b, a) -> typeSizeWithinBudgetRec(b, rem) && typeSizeWithinBudgetRec(a, rem),
+            TyTuple(es) -> all(es, e -> typeSizeWithinBudgetRec(e, rem)),
+            TyArr(_, _, ps, r) -> all(ps, p -> typeSizeWithinBudgetRec(p, rem)) && typeSizeWithinBudgetRec(r, rem),
+            _ -> true,
+        }
+    }
+
 def typeSizeWithinBudget(ty: Type, maxNodes: Int): Bool =
-    typeFitsBudget(ty, cell maxNodes)
+    typeSizeWithinBudgetRec(ty, cell maxNodes)
 
 def classifyRcTypeKindLayoutRec(layout: LayoutEnv, adtReg: Map String AdtInfo, ty0: Type, visiting: List String, depth: Int): RcTypeKind = {
     let ty = semanticUnwrapTransparentIn(layout, adtReg, ty0);
