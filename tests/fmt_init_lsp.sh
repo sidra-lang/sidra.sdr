@@ -803,6 +803,89 @@ for name, src in cases:
     assert chk.returncode == 0, f"FAIL [{name}] fmt --check:\n{chk.stderr}"
 PY
 
+# R3 P1-1 regressions: `instance` value member RHS AST facts + nested `if` outer branchEnd preservation
+cat > "$TMP_DIR/r3_instance_nested_if.sdr" << 'EOF'
+concept Limit a {
+  def limit: a
+}
+
+instance Limit Int {
+  def limit = if (true)
+    -1
+  else 0
+}
+
+concept LimitParen a {
+  def limitParen: a
+}
+
+instance LimitParen Int {
+  def limitParen = if (true) (1 + 2) else 0
+}
+
+def nestedIfOuterBranchEnd(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    if (b)
+      x
+      .toStr()
+    else
+      "b"
+  else
+    "a"
+
+def nestedIfOuterBranchBlock(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    (if (b)
+      x
+    else 0)
+    .toStr()
+  else "a"
+
+def main(): Void = {
+  let _ = nestedIfOuterBranchEnd(true, true, 1);
+  let _ = nestedIfOuterBranchBlock(true, true, 1);
+  ()
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r3_instance_nested_if.sdr" >/dev/null
+"$SIDRA_ABS" fmt --write "$TMP_DIR/r3_instance_nested_if.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r3_instance_nested_if.sdr"
+cp "$TMP_DIR/r3_instance_nested_if.sdr" "$TMP_DIR/r3_instance_nested_if_p1.sdr"
+"$SIDRA_ABS" fmt --write "$TMP_DIR/r3_instance_nested_if.sdr"
+diff -u "$TMP_DIR/r3_instance_nested_if_p1.sdr" "$TMP_DIR/r3_instance_nested_if.sdr"
+"$PYTHON" - "$TMP_DIR/r3_instance_nested_if.sdr" << 'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+expected = [
+    """instance Limit Int {
+  def limit = if (true)
+    -1
+  else 0
+}""",
+    """instance LimitParen Int {
+  def limitParen = if (true) (1 + 2) else 0
+}""",
+    """def nestedIfOuterBranchEnd(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    if (b)
+      x
+      .toStr()
+    else
+      "b"
+  else
+    "a\"""",
+    """def nestedIfOuterBranchBlock(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    (if (b)
+      x
+      else 0)
+    .toStr()
+  else "a\"""",
+]
+for block in expected:
+    assert block in src, f"missing expected R3 block:\n{block}\n--- GOT ---\n{src}"
+PY
+
 echo "PASS [fmt_unary_minus_and_multiline_cond]: unary minus, contextual keywords, AST cond parens, branch restore, script tail, & idempotency verified"
 PASS=$((PASS + 1))
 
@@ -1237,6 +1320,7 @@ with tempfile.TemporaryDirectory() as td:
         (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (role == FmrUnaryPrefix && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_unary_spaced_neg"),
         (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_neg_lit_space"),
         (root / "src/fmt/kernel.sdr", "    classifyFmtMinusRole(hasAstRole, astRole, prevClosedCond, unaryPrefixCtx),", "    classifyFmtMinusRole(false, astRole, prevClosedCond, unaryPrefixCtx),", "fmtResolvedSpaceBefore", "fmt_resolved_drops_ast"),
+        (root / "src/fmt/kernel.sdr", "    trailingMinusRole\n  )", "    FmrUnaryNeg\n  )", "fmtResolvedSpaceBefore", "fmt_resolved_prefix_tight"),
         (root / "src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
         (root / "src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
         (root / "src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
