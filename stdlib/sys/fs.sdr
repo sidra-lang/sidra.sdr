@@ -40,7 +40,8 @@ extern "sdr_sys_fw_flush_raw" def c_fw_flush_raw(fw: local Ptr, count: Int, outW
 extern "sdr_sys_fw_write_raw" def c_fw_write_ptr_raw(fw: local Ptr, buf: local Ptr, srcOff: Int, len: Int): Int32
 extern "sdr_sys_fw_write_raw" def c_fw_write_str_raw(fw: local Ptr, buf: String, srcOff: Int, len: Int): Int32
 extern "sdr_sys_fw_sync_raw" def c_fw_sync_raw(fw: local Ptr): Int32
-extern "sdr_sys_fw_close_raw" def c_fw_close_raw(fw: local Ptr, nextUsed: Int): Int32
+extern "sdr_sys_fw_close_os" def c_fw_close_os(fw: local Ptr): Int32
+extern "sdr_sys_fw_set_state" def c_fw_set_state(fw: local Ptr, nextClosed: Int32, nextUsed: Int): Void
 extern "sdr_sys_fw_buffered" def c_fw_buffered(fw: local Ptr): Int
 extern "sdr_sys_fw_is_closed" def c_fw_is_closed(fw: local Ptr): Int32
 extern "sdr_sys_fw_drop_fn" def c_fw_drop_fn(): Ptr
@@ -692,16 +693,41 @@ pub verified def fileWriterFlushAfterWrite(bufUsed: Int, written: Int): (Int, In
     if (rem == 0) (0, 0) else (written, rem)
 }
 
-/// Verified post-close state transition: closing unconditionally leaves `(closed = true, bufUsed = 0)`
-/// and `fileWriterWritePlan` rejects every subsequent write (including 0-byte writes).
-pub verified def fileWriterCloseState(): (Bool, Int)
+/// Verified close state transition for `FileWriter`:
+/// Given `(alreadyClosed, remBufAfterFlush, flushOk, osCloseOk)` with `0 <= remBufAfterFlush <= 65536`,
+/// `alreadyClosed ==> remBufAfterFlush == 0`, and `flushOk ==> remBufAfterFlush == 0`:
+/// returns `(nextClosed, nextUsed, lostBytes, closeOk)` where:
+///   - `nextClosed` is unconditionally `true` and `nextUsed` is unconditionally `0`;
+///   - if `alreadyClosed`: idempotent no-op (`lostBytes == 0 && closeOk == true`);
+///   - otherwise: `lostBytes == remBufAfterFlush` and `closeOk <==> (flushOk && osCloseOk && remBufAfterFlush == 0)`,
+///     proving any unwritten bytes remaining after flush (`remBufAfterFlush > 0`) MUST yield `closeOk == false`
+///     with exact unwritten accounting `lostBytes == remBufAfterFlush`, while a successful first close guarantees
+///     zero lost bytes (`lostBytes == 0`), and every post-close write (including 0-byte writes) is rejected.
+pub verified def fileWriterCloseState(
+    alreadyClosed: Bool,
+    remBufAfterFlush: Int,
+    flushOk: Bool,
+    osCloseOk: Bool
+): (Bool, Int, Int, Bool)
+    requires 0 <= remBufAfterFlush && remBufAfterFlush <= 65536
+    requires alreadyClosed ==> remBufAfterFlush == 0
+    requires flushOk ==> remBufAfterFlush == 0
     ensures res -> match res {
-        (isClosed, nextUsed) ->
-            isClosed && nextUsed == 0
-            && match fileWriterWritePlan(isClosed, nextUsed, 65536, 0) { (act, _, _, _) -> act == 0 }
-            && match fileWriterWritePlan(isClosed, nextUsed, 65536, 1) { (act, _, _, _) -> act == 0 },
+        (nextClosed, nextUsed, lostBytes, closeOk) ->
+            nextClosed && nextUsed == 0
+            && 0 <= lostBytes && lostBytes <= 65536
+            && (alreadyClosed ==> (lostBytes == 0 && closeOk))
+            && (!alreadyClosed ==> (
+                lostBytes == remBufAfterFlush
+                && (closeOk <==> (flushOk && osCloseOk && remBufAfterFlush == 0))
+                && (remBufAfterFlush > 0 ==> !closeOk)
+                && (closeOk ==> lostBytes == 0)
+            ))
+            && match fileWriterWritePlan(nextClosed, nextUsed, 65536, 0) { (act, _, _, _) -> act == 0 }
+            && match fileWriterWritePlan(nextClosed, nextUsed, 65536, 1) { (act, _, _, _) -> act == 0 },
     }
-= (true, 0)
+= if (alreadyClosed) (true, 0, 0, true)
+    else (true, 0, remBufAfterFlush, flushOk && osCloseOk && remBufAfterFlush == 0)
 
 /// Verified optional POSIX mode gate for `fileWriterOpenNew`: accepts `-1` (default umask-applied `0o666`)
 /// or an explicit 12-bit POSIX mode (`0 .. 0o7777`).
@@ -914,16 +940,24 @@ pub def fileWriterSync(w: FileWriter): Result Void String = {
 
 /// Flush remaining buffered bytes and close the underlying OS handle (idempotent; returns `Ok(())` if already closed).
 pub def fileWriterClose(w: FileWriter): Result Void String = {
-    let rc = withForeignPtr(w.handle, fwPtr ->
-        if (c_fw_is_closed(fwPtr) != 0i32) 0i32
-        else {
-            let frc = fileWriterFlushRawPtr(fwPtr);
-            let (_, nextUsed) = fileWriterCloseState();
-            let crc = c_fw_close_raw(fwPtr, nextUsed);
-            if (frc == 0i32 && crc == 0i32) 0i32 else -1i32
+    let closeOk = withForeignPtr(w.handle, fwPtr -> {
+        let alreadyClosed = c_fw_is_closed(fwPtr) != 0i32;
+        if (alreadyClosed) {
+            let (_, _, _, ok) = fileWriterCloseState(true, 0, true, true);
+            ok
+        } else {
+            let cap = fileWriterBufCap();
+            let flushOk = fileWriterFlushRawPtr(fwPtr) == 0i32;
+            let rawRem = c_fw_buffered(fwPtr);
+            let remBuf = if (rawRem < 0) 0 else if (rawRem > cap) cap else rawRem;
+            let effectiveFlushOk = flushOk && remBuf == 0;
+            let osCloseOk = c_fw_close_os(fwPtr) == 0i32;
+            let (nextClosed, nextUsed, _, ok) = fileWriterCloseState(false, remBuf, effectiveFlushOk, osCloseOk);
+            c_fw_set_state(fwPtr, if (nextClosed) 1i32 else 0i32, nextUsed);
+            ok
         }
-    );
-    if (rc == 0i32) Ok(())
+    });
+    if (closeOk) Ok(())
     else Err("fileWriterClose failed")
 }
 

@@ -776,8 +776,38 @@ def main(): Void = {
         Ok(got) -> bytesLen(got) == 65536 && sha256HexBytes(got) == sha256HexBytes(fullExp),
     };
     let _ = removeFile(p);
-    if (ok && okContent) printLn("SHORT_WRITE_RETRY_OK")
-    else printLn(f"SHORT_WRITE_RETRY_FAIL ok={ok} content={okContent}")
+
+    // Case 2: Close directly under short-write failure (write 6B "abcdef" -> RLIMIT_FSIZE=3 -> close returns Err,
+    //         handle enters closed=true & buffered=0, disk holds "abc", lift limit -> flush fails, 2nd close Ok).
+    let pClose = p + ".close_short";
+    let okCloseShort = match fileWriterOpen(pClose) {
+        Err(_) -> false,
+        Ok(w) -> {
+            let w6 = fileWriterWriteStr(w, "abcdef");
+            let b6 = fileWriterBuffered(w);
+            let limOk = c_set_fsize_limit(3) == 0i32;
+            let c1Err = match fileWriterClose(w) { Err(_) -> true, Ok(()) -> false };
+            let closedNow = sys.fs.fileWriterIsClosed(w);
+            let bAfterClose = fileWriterBuffered(w);
+            let unlimOk = c_set_fsize_limit(-1) == 0i32;
+            let flushAfterCloseErr = match fileWriterFlush(w) { Err(_) -> true, Ok(()) -> false };
+            let c2Ok = match fileWriterClose(w) { Ok(()) -> true, Err(_) -> false };
+            match w6 {
+                Ok(()) ->
+                    b6 == 6 && limOk && c1Err && closedNow && bAfterClose == 0
+                    && unlimOk && flushAfterCloseErr && c2Ok,
+                Err(_) -> false,
+            }
+        },
+    };
+    let okCloseShortContent = match sys.fs.readFile(pClose) {
+        Ok(s) -> s == "abc",
+        Err(_) -> false,
+    };
+    let _ = removeFile(pClose);
+
+    if (ok && okContent && okCloseShort && okCloseShortContent) printLn("SHORT_WRITE_RETRY_OK")
+    else printLn(f"SHORT_WRITE_RETRY_FAIL ok={ok} content={okContent} closeShort={okCloseShort} closeContent={okCloseShortContent}")
 }
 EOF
     (cd "$SW_PROJ" && "$ABS_SIDRA" build --contracts=check --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/fw_short_write$EXE_EXT")
@@ -912,7 +942,9 @@ mutants = [
     ("mut_fw_plan_closed_ok", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "if (closed) (0, 0, 0, 0)", "if (closed) (1, 0, 0, 0)")),
     ("mut_fw_flush_shift0", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "else (written, rem)", "else (0, rem)")),
     ("mut_fw_flush_drop1", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "let rem = bufUsed - written;", "let rem = if (bufUsed > written) bufUsed - written - 1 else 0;")),
-    ("mut_fw_close_used1", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "= (true, 0)", "= (true, 1)", "use sys.fs.fileWriterWritePlan")),
+    ("mut_fw_close_used1", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 1, remBufAfterFlush,", "use sys.fs.fileWriterWritePlan")),
+    ("mut_fw_close_drop_lost", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 0, 0,", "use sys.fs.fileWriterWritePlan")),
+    ("mut_fw_close_ok_on_rem", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "flushOk && osCloseOk && remBufAfterFlush == 0)", "osCloseOk)", "use sys.fs.fileWriterWritePlan")),
     ("mut_fw_mode", "fileWriterModeValid", make_mutant(fs_src, "fileWriterModeValid", "mode <= 4095", "mode <= 4096")),
     ("mut_fw_expmode", "fileWriterExplicitModeValid", make_mutant(fs_src, "fileWriterExplicitModeValid", "mode >= 0", "mode >= -1")),
     ("mut_fw_slice", "fileWriterSliceValid", make_mutant(fs_src, "fileWriterSliceValid", "= bytesRangeValid(totalLen, off, count)", "= off >= 0 && count >= 0 && off <= totalLen", "use std.bytes.bytesRangeValid")),
@@ -939,19 +971,22 @@ PY
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Portable JS backend parity smoke for new std.simd & std.bytes helpers
+# 4. Portable 3-backend (Native / JS / WasmGC) parity for 16B direct, 64B cross-segment,
+#    bit 63, high-classMask, SimdByteSet, and 16,321 consecutive newlines (> 4032 & > 16320)
 # ---------------------------------------------------------------------------
-if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/js_simd_parity.sdr" << 'EOF'
-use std.bytes.{bytesFromString, bytesToImm, immBytesSliceToBytes, bytesToString}
+cat > "$TMP_DIR/portable_simd_parity.sdr" << 'EOF'
+use std.bytes.{bytesZeroed, bytesSet, bytesFromString, bytesToImm, immBytesSliceToBytes, bytesToString}
 use std.simd.{
-    u8x16FromBytes, bytesEqMask64, immBytesEqMask64, strEqMask64,
-    bytesLut16Classify64, strLut16Classify64,
+    U8x16, u8x16FromBytes, byteSetFromStr, extract,
+    simdLoadBytes, simdLoadBytes4x16, simdEqMask16, simdLut16Classify16, simdLut16Mask16, simdByteSetMask64,
+    bytesEqMask64, immBytesEqMask64, strEqMask64,
+    bytesLut16Classify64, immBytesLut16Classify64, strLut16Classify64,
+    bytesCountByte, strCountByte,
     bytesFindNthByte, immBytesFindNthByte, strFindNthByte,
-    bytesScanNewlinesUtf16, immBytesScanNewlinesUtf16, strScanNewlinesUtf16,
-    strCountByte
+    bytesScanNewlinesUtf16, immBytesScanNewlinesUtf16, strScanNewlinesUtf16
 }
 def main(): Void = {
+    // 1. UTF-8 multi-byte + 16B direct + tail masking
     let s = "hello\n世界\n🚀!\n";
     let b = bytesFromString(s);
     let imm = bytesToImm(b);
@@ -964,23 +999,92 @@ def main(): Void = {
     let m2 = immBytesEqMask64(imm, 0, 10);
     let m3 = strEqMask64(s, 0, 10);
     let l1 = bytesLut16Classify64(b, 0, lo, hi, 1);
-    let l2 = strLut16Classify64(s, 0, lo, hi, 1);
+    let l2 = immBytesLut16Classify64(imm, 0, lo, hi, 1);
+    let l3 = strLut16Classify64(s, 0, lo, hi, 1);
     let f1 = bytesFindNthByte(b, 10, 1);
     let f2 = immBytesFindNthByte(imm, 10, 1);
     let f3 = strFindNthByte(s, 10, 1);
     let sl = bytesToString(immBytesSliceToBytes(imm, 0, 5));
-    // "hello"(5) + "\n"(1) + "世界"(2) + "\n"(1) + "🚀"(2) + "!"(1) + "\n"(1) = 13 UTF-16 units, 3 newlines
-    if (nl1 == 3 && u161 == 13 && nl2 == 3 && u162 == 13 && nl3 == 3 && u163 == 13
-        && strCountByte(s, 10) == 3 && m1 == m2 && m1 == m3 && m1 == l1 && l1 == l2
-        && f1 == f2 && f1 == f3 && f1 == 12 && sl == "hello") {
-        printLn("JS_SIMD_PARITY_OK")
+    let okSmall = nl1 == 3 && u161 == 13 && nl2 == 3 && u162 == 13 && nl3 == 3 && u163 == 13
+        && strCountByte(s, 10) == 3 && m1 == m2 && m1 == m3 && m1 == l1 && l1 == l2 && l1 == l3
+        && f1 == f2 && f1 == f3 && f1 == 12 && sl == "hello";
+
+    // 2. 64-byte cross-segment (0..15, 16..31, 32..47, 48..63), bit 63, classMask=0x80, 16B direct, SimdByteSet
+    let seg = bytesZeroed(64);
+    bytesSet(seg, 0, 88);   // 'X' = 0x58
+    bytesSet(seg, 15, 88);
+    bytesSet(seg, 16, 88);
+    bytesSet(seg, 32, 88);
+    bytesSet(seg, 48, 88);
+    bytesSet(seg, 63, 88);
+    let segImm = bytesToImm(seg);
+    let segStr = bytesToString(seg);
+    let segExp = 1 | (1 << 15) | (1 << 16) | (1 << 32) | (1 << 48) | (1 << 63);
+    let hiBitLo = u8x16FromBytes(0,0,0,0,0,0,0,0,0x80,0,0,0,0,0,0,0);
+    let hiBitHi = u8x16FromBytes(0,0,0,0,0,0x80,0,0,0,0,0,0,0,0,0,0);
+    let v0Direct: U8x16 = simdLoadBytes(seg, 0);
+    let eq16 = simdEqMask16(v0Direct, 88);
+    let cls16 = simdLut16Classify16(hiBitLo, hiBitHi, v0Direct);
+    let lm16 = simdLut16Mask16(hiBitLo, hiBitHi, v0Direct, 0x80);
+    let (sv0, sv1, sv2, sv3) = simdLoadBytes4x16(seg, 0);
+    let bs64 = simdByteSetMask64(byteSetFromStr("X"), sv0, sv1, sv2, sv3);
+    let okSeg = eq16 == (1 | (1 << 15))
+        && extract(cls16, 0) == 0x80 && extract(cls16, 1) == 0 && extract(cls16, 15) == 0x80
+        && lm16 == (1 | (1 << 15))
+        && bs64 == segExp
+        && bytesEqMask64(seg, 0, 88) == segExp
+        && immBytesEqMask64(segImm, 0, 88) == segExp
+        && strEqMask64(segStr, 0, 88) == segExp
+        && bytesLut16Classify64(seg, 0, hiBitLo, hiBitHi, 0x80) == segExp
+        && strLut16Classify64(segStr, 0, hiBitLo, hiBitHi, 0x80) == segExp
+        && bytesFindNthByte(seg, 88, 0) == 0
+        && bytesFindNthByte(seg, 88, 2) == 16
+        && bytesFindNthByte(seg, 88, 3) == 32
+        && bytesFindNthByte(seg, 88, 4) == 48
+        && bytesFindNthByte(seg, 88, 5) == 63
+        && strFindNthByte(segStr, 88, 5) == 63
+        && bytesFindNthByte(seg, 88, 6) == -1;
+
+    // 3. 16,321 consecutive '\n' bytes (exceeds both 4,032-byte and 16,320-byte vertical accumulator batches)
+    let nBig = 16321;
+    let bigNl = bytesZeroed(nBig);
+    for (i = 0) {
+        if (i < nBig) {
+            bytesSet(bigNl, i, 10);
+            continue(i + 1)
+        }
+    };
+    let bigImm = bytesToImm(bigNl);
+    let bigStr = bytesToString(bigNl);
+    let (bnl1, bu161) = bytesScanNewlinesUtf16(bigNl);
+    let (bnl2, bu162) = immBytesScanNewlinesUtf16(bigImm);
+    let (bnl3, bu163) = strScanNewlinesUtf16(bigStr);
+    let okBig = bytesCountByte(bigNl, 10) == nBig
+        && strCountByte(bigStr, 10) == nBig
+        && bnl1 == nBig && bu161 == nBig
+        && bnl2 == nBig && bu162 == nBig
+        && bnl3 == nBig && bu163 == nBig
+        && bytesFindNthByte(bigNl, 10, 0) == 0
+        && bytesFindNthByte(bigNl, 10, 4032) == 4032
+        && bytesFindNthByte(bigNl, 10, 16320) == 16320
+        && immBytesFindNthByte(bigImm, 10, 16320) == 16320
+        && strFindNthByte(bigStr, 10, 16320) == 16320
+        && bytesFindNthByte(bigNl, 10, 16321) == -1;
+
+    if (okSmall && okSeg && okBig) {
+        printLn("PORTABLE_SIMD_PARITY_OK")
     } else {
-        printLn("JS_SIMD_PARITY_FAIL")
+        printLn(f"PORTABLE_SIMD_PARITY_FAIL small={okSmall} seg={okSeg} big={okBig}")
     }
 }
 EOF
-    "$ABS_SIDRA" --target js -o "$TMP_DIR/js_simd_parity.mjs" "$TMP_DIR/js_simd_parity.sdr"
-    assert_eq "js_simd_parity" "JS_SIMD_PARITY_OK" "$(node "$TMP_DIR/js_simd_parity.mjs")"
+"$ABS_SIDRA" --contracts=check --runtime "$ABS_RT" -O2 -o "$TMP_DIR/portable_simd_native$EXE_EXT" "$TMP_DIR/portable_simd_parity.sdr"
+assert_eq "portable_simd_native" "PORTABLE_SIMD_PARITY_OK" "$("$TMP_DIR/portable_simd_native$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$ABS_SIDRA" --contracts=check --target js -o "$TMP_DIR/portable_simd_js.mjs" "$TMP_DIR/portable_simd_parity.sdr"
+    assert_eq "portable_simd_js" "PORTABLE_SIMD_PARITY_OK" "$(node "$TMP_DIR/portable_simd_js.mjs")"
+    "$ABS_SIDRA" --contracts=check --target wasm-gc -o "$TMP_DIR/portable_simd_gc.wasm" "$TMP_DIR/portable_simd_parity.sdr"
+    assert_eq "portable_simd_wasmgc" "PORTABLE_SIMD_PARITY_OK" "$(node "$TMP_DIR/portable_simd_gc.mjs")"
 fi
 
 echo "PASS [mmap_fs_simd_mem_args]: FileWriter, Mmap/SIMD equivalence, sys.mem, owns_main sdr_set_args, and Z3 negative mutants verified"

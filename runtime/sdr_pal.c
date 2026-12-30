@@ -1001,14 +1001,6 @@ int64_t sdr_os_process_phys_bytes(void)
     }
     return sdr_os_process_rss_bytes();
 #elif defined(_WIN32)
-    PROCESS_MEMORY_COUNTERS_EX pmcex;
-    memset(&pmcex, 0, sizeof(pmcex));
-    pmcex.cb = (DWORD)sizeof(pmcex);
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmcex, (DWORD)sizeof(pmcex))) {
-        SIZE_T v = (pmcex.PrivateUsage > 0) ? pmcex.PrivateUsage : pmcex.WorkingSetSize;
-        if ((uint64_t)v > (uint64_t)INT64_MAX) return INT64_MAX;
-        return (int64_t)v;
-    }
     return sdr_os_process_rss_bytes();
 #elif defined(__linux__)
     return sdr_linux_statm_rss_bytes();

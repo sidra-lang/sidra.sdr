@@ -2176,11 +2176,10 @@ int32_t sdr_sys_fw_sync_raw(void *raw)
 #endif
 }
 
-int32_t sdr_sys_fw_close_raw(void *raw, int64_t next_used)
+int32_t sdr_sys_fw_close_os(void *raw)
 {
     if (raw == NULL) return -1;
     sdr_fw_t *fw = (sdr_fw_t *)raw;
-    if (fw->closed != 0) return 0;
     int32_t close_rc = 0;
 #if defined(_WIN32)
     if (fw->hFile != INVALID_HANDLE_VALUE) {
@@ -2193,9 +2192,15 @@ int32_t sdr_sys_fw_close_raw(void *raw, int64_t next_used)
         fw->fd = -1;
     }
 #endif
-    fw->buf_used = (next_used >= 0 && (uint64_t)next_used <= SDR_FW_BUF_SIZE) ? (size_t)next_used : 0u;
-    fw->closed = 1;
     return close_rc;
+}
+
+void sdr_sys_fw_set_state(void *raw, int32_t next_closed, int64_t next_used)
+{
+    if (raw == NULL) return;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    fw->buf_used = (next_used >= 0 && (uint64_t)next_used <= SDR_FW_BUF_SIZE) ? (size_t)next_used : 0u;
+    fw->closed = (next_closed != 0) ? 1 : 0;
 }
 
 int64_t sdr_sys_fw_buffered(void *raw)
@@ -2221,7 +2226,8 @@ void sdr_sys_fw_drop(void *raw)
             size_t written = 0;
             (void)sdr_fw_write_raw_partial(fw, fw->buf, fw->buf_used, &written);
         }
-        (void)sdr_sys_fw_close_raw(raw, 0);
+        (void)sdr_sys_fw_close_os(raw);
+        sdr_sys_fw_set_state(raw, 1, 0);
     }
     free(fw);
 }
