@@ -15,7 +15,7 @@ use ast.{
   Def, ItAlg, ItConcept, ItEffect, ItInstance, ItForm, ItAlias, ItExtern,
   Form, MatchArm, EffectArm, MethodDecl, MethodImpl, InterpPart, IpLit, IpExpr,
   ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock,
-  ExApply, ExAbs, ExBin, ExUn, UnNeg, UnNot, UnBitNot, ExLet, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor,
+  ExApply, ExAbs, ExBin, OpSub, ExUn, UnNeg, UnNot, UnBitNot, ExLet, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor,
   ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField,
   ExTry, ExLocal, ExContract, ExLoopContract
 }
@@ -36,7 +36,13 @@ use host_path.collectSdrFilesRec
 use fmt.ast_eq.astFileModulesStructEq
 use fmt.kernel.{
   FmtBraceAnchor, FbaHeaderBody, FbaStandalone, FbaUnknown,
-  fmtIndentColumns, shouldFoldLeadingLBrace
+  fmtIndentColumns, shouldFoldLeadingLBrace,
+  FmtCondKind, FckNone, FckWhile, FckIf,
+  FmtCondClose, fmtCondCloseEffect,
+  FmtHangingAction, FhaKeep, FhaClearBranch, FhaClearAll,
+  fmtPostLineHangingAction,
+  FmtMinusRole, FmrBinary, FmrNegLit, FmrUnaryNeg, FmrUnaryPrefix,
+  classifyFmtMinusRole, fmtUnaryNeedsSpaceBefore
 }
 
 // ============================================================================
@@ -545,6 +551,8 @@ def isUnaryPrefixSymStart(raw: String): Bool =
 
 data FmtAstFacts {
   foldableLBraces: Map Int Bool,
+  condParenKind: Map Int FmtCondKind,
+  binSubOffsets: Map Int Bool,
   negLitOffsets: Map Int Bool,
   unaryNegOffsets: Map Int Bool,
   unaryPrefixOffsets: Map Int Bool,
@@ -552,6 +560,8 @@ data FmtAstFacts {
 
 def emptyFmtAstFacts(): FmtAstFacts = FmtAstFacts {
   foldableLBraces: mapNew(),
+  condParenKind: mapNew(),
+  binSubOffsets: mapNew(),
   negLitOffsets: mapNew(),
   unaryNegOffsets: mapNew(),
   unaryPrefixOffsets: mapNew(),
@@ -559,9 +569,12 @@ def emptyFmtAstFacts(): FmtAstFacts = FmtAstFacts {
 
 def isAstUnarySym(facts: FmtAstFacts, t: LosslessTok): Bool = match t.ltKind {
   LtSym ->
-    mapContains(facts.negLitOffsets, t.ltStart)
-    || mapContains(facts.unaryNegOffsets, t.ltStart)
-    || mapContains(facts.unaryPrefixOffsets, t.ltStart),
+    !mapContains(facts.binSubOffsets, t.ltStart)
+    && (
+      mapContains(facts.negLitOffsets, t.ltStart)
+      || mapContains(facts.unaryNegOffsets, t.ltStart)
+      || mapContains(facts.unaryPrefixOffsets, t.ltStart)
+    ),
   _ -> false,
 }
 
@@ -619,12 +632,13 @@ def isMatchGuardIf(prevOpt: Option LosslessTok, prevWasClosedCond: Bool): Bool =
 def formatLineTokens(
   line: Vec LosslessTok,
   topFrame: IndentFrame,
+  hasAst: Bool,
   astFacts: FmtAstFacts,
   prevLineEndedWithValue: Bool,
-  expectCondKind: Cell Int,
-  condParenStack: Vec Int,
+  expectCondKind: Cell FmtCondKind,
+  condParenStack: Vec FmtCondKind,
   out: Bytes
-): Int = {
+): FmtCondClose = {
   let n = vecLen(line);
   let inUse = topFrame.isUseBrace || lineStartsWithHeaderKw(line, "use");
   let isDataLine = lineStartsWithHeaderKw(line, "data");
@@ -645,9 +659,15 @@ def formatLineTokens(
   let parenDepth = cell 0;
   let bracketDepth = cell 0;
   let prevClosedCond = cell false;
-  let lastCodeCondKind = cell 0;
+  let lastCodeCondClose: Cell FmtCondClose = cell fmtCondCloseEffect(false, FckNone, false);
   let prevCodeOpt: Cell (Option LosslessTok) = cell None;
-  for (prevTokOpt: (Option LosslessTok) = None, prevWasUnary = false, prevWasSpacedUnaryNeg = false, prevWasForallDot = false, i = 0) {
+  for (
+    prevTokOpt: (Option LosslessTok) = None,
+    prevMinusRole: FmtMinusRole = FmrBinary,
+    prevWasSpacedUnaryNeg = false,
+    prevWasForallDot = false,
+    i = 0
+  ) {
     if (i < n) {
       let idx = i;
       let cur = vecGetOr(line, idx, emptyFTok());
@@ -668,21 +688,25 @@ def formatLineTokens(
         _ -> false,
       };
 
-      // Determine if current token is unary prefix (`!`, `~`, `@`, unary `-`, or pure prefix chain like `~-` / `!!`).
-      // Prefer exact AST-derived unary/negative-literal positions when available so contextual
-      // keywords (`invariant -1`, `requires -1`, `exit done -1`) and multiline conditions stay exact.
-      let curIsUnary =
-        if (curIsParenOp) false
+      // Classify `-` / unary prefix chain using AST facts first via the verified kernel.
+      let curMinusRole =
+        if (curIsParenOp) FmrBinary
         else match cur.ltKind {
           LtSym ->
-            if (cur.ltRaw == "!" || cur.ltRaw == "~" || cur.ltRaw == "@") true
+            if (cur.ltRaw == "!" || cur.ltRaw == "~" || cur.ltRaw == "@") FmrUnaryPrefix
             else if (isPureUnaryChain(cur.ltRaw)) {
-              isAstUnarySym(astFacts, cur)
-                || @prevClosedCond
-                || isUnaryPrefixContext(@prevCodeOpt, prevLineEndedWithValue)
-            } else false,
-          _ -> false,
+              classifyFmtMinusRole(
+                mapContains(astFacts.binSubOffsets, cur.ltStart),
+                mapContains(astFacts.negLitOffsets, cur.ltStart),
+                mapContains(astFacts.unaryNegOffsets, cur.ltStart),
+                mapContains(astFacts.unaryPrefixOffsets, cur.ltStart),
+                @prevClosedCond,
+                isUnaryPrefixContext(@prevCodeOpt, prevLineEndedWithValue)
+              )
+            } else FmrBinary,
+          _ -> FmrBinary,
         };
+      let curIsUnary = curMinusRole != FmrBinary;
       let curIsSpacedUnaryNeg =
         curIsUnary
         && match cur.ltKind {
@@ -711,15 +735,13 @@ def formatLineTokens(
         Some(prev) ->
           if (isEnsuresPipeOpen || isEnsuresPipeClose) {
             false
-          } else if (prevWasUnary) {
-            // Keep space between consecutive unary prefix operators (e.g. `~ -x`, `- -x`, `! !b`)
-            // and preserve `- <num>` spacing when parsed as `ExUn(UnNeg, ExLit(...))`.
-            match cur.ltKind {
-              LtSym -> true,
-              LtInt -> prevWasSpacedUnaryNeg,
-              LtFloat -> prevWasSpacedUnaryNeg,
-              _ -> false,
-            }
+          } else if (prevMinusRole != FmrBinary) {
+            fmtUnaryNeedsSpaceBefore(
+              prevMinusRole,
+              match cur.ltKind { LtSym -> true, _ -> false },
+              match cur.ltKind { LtInt -> true, LtFloat -> true, _ -> false },
+              prevWasSpacedUnaryNeg
+            )
           } else if (prevWasForallDot) {
             true
           } else if (curIsParenOp || prevIsParenOp) {
@@ -848,13 +870,13 @@ def formatLineTokens(
       let prevWasForallDot = isForallDot;
       if (isForallDot) seenForall <- false;
 
-      let justClosedCondKind = cell 0;
-      if (@expectCondKind != 0) {
+      let curCondClose: Cell FmtCondClose = cell fmtCondCloseEffect(false, FckNone, isValueEndingTok(cur));
+      if (!hasAst && @expectCondKind != FckNone) {
         match cur.ltKind {
           LtLParen -> (),
           LtLineComment -> (),
           LtBlockComment -> (),
-          _ -> expectCondKind <- 0,
+          _ -> expectCondKind <- FckNone,
         }
       };
       match cur.ltKind {
@@ -867,10 +889,12 @@ def formatLineTokens(
             seenForall <- true
           },
         LtKeyword ->
-          if (cur.ltRaw == "while") {
-            expectCondKind <- 1
-          } else if (cur.ltRaw == "if" && !isMatchGuardIf(@prevCodeOpt, @prevClosedCond)) {
-            expectCondKind <- 2
+          if (!hasAst) {
+            if (cur.ltRaw == "while") {
+              expectCondKind <- FckWhile
+            } else if (cur.ltRaw == "if" && !isMatchGuardIf(@prevCodeOpt, @prevClosedCond)) {
+              expectCondKind <- FckIf
+            }
           },
         LtLBrace -> {
           braceDepth <- @braceDepth + 1;
@@ -881,19 +905,22 @@ def formatLineTokens(
           if (@braceDepth > 0) braceDepth <- @braceDepth - 1
         },
         LtLParen -> {
-          vecPush(condParenStack, @expectCondKind);
-          expectCondKind <- 0;
+          let openKind =
+            if (hasAst) match mapGet(astFacts.condParenKind, cur.ltStart) {
+              Some(k) -> k,
+              None -> FckNone,
+            } else @expectCondKind;
+          vecPush(condParenStack, openKind);
+          expectCondKind <- FckNone;
           parenDepth <- @parenDepth + 1
         },
         LtRParen -> {
           if (@parenDepth > 0) parenDepth <- @parenDepth - 1;
-          let poppedKind = match vecPop(condParenStack) {
-            Some(k) -> k,
-            None -> 0,
+          let (hasEntry, poppedKind) = match vecPop(condParenStack) {
+            Some(k) -> (true, k),
+            None -> (false, FckNone),
           };
-          if (poppedKind != 0) {
-            justClosedCondKind <- poppedKind
-          };
+          curCondClose <- fmtCondCloseEffect(hasEntry, poppedKind, isValueEndingTok(cur));
           if (@inTypeParenDepth >= 0 && @parenDepth < @inTypeParenDepth) {
             inType <- false;
             inTypeParenDepth <- -1
@@ -964,18 +991,19 @@ def formatLineTokens(
         _ -> (),
       };
 
-      let prevWasUnary = curIsUnary;
+      let prevMinusRole = curMinusRole;
       let prevWasSpacedUnaryNeg = curIsSpacedUnaryNeg;
       let prevTokOpt = Some(cur);
       if (!isTriviaTok(cur)) {
-        prevClosedCond <- @justClosedCondKind != 0;
-        lastCodeCondKind <- @justClosedCondKind;
+        let cc = @curCondClose;
+        prevClosedCond <- cc.fccIsCond;
+        lastCodeCondClose <- cc;
         prevCodeOpt <- Some(cur)
       };
-      continue(prevTokOpt, prevWasUnary, prevWasSpacedUnaryNeg, prevWasForallDot, idx + 1)
+      continue(prevTokOpt, prevMinusRole, prevWasSpacedUnaryNeg, prevWasForallDot, idx + 1)
     }
   };
-  @lastCodeCondKind
+  @lastCodeCondClose
 }
 
 def pushIndent(out: Bytes, level: Int): Void = {
@@ -1179,6 +1207,102 @@ def markBlockStart(
   }
 }
 
+def firstCodeIdxAfterLParens(
+  toks: Vec LosslessTok,
+  startOff: Int,
+  endOff: Int
+): Int = {
+  let n = vecLen(toks);
+  let i0 = firstTokIdxAtOrAfter(toks, startOff);
+  for (i = i0, found = (-1)) {
+    if (i < n && found < 0) {
+      let t = vecGetOr(toks, i, emptyFTok());
+      if (t.ltStart >= endOff) (-1)
+      else if (isTriviaTok(t)) continue(i + 1, -1)
+      else match t.ltKind {
+        LtLParen -> continue(i + 1, -1),
+        _ -> i,
+      }
+    } else found
+  }
+}
+
+def firstCodeOffAfterLParens(
+  toks: Vec LosslessTok,
+  startOff: Int,
+  endOff: Int
+): Int = {
+  // Preserve sub-token offsets inside fused unary operator chains (e.g. `~- 1`).
+  let i0 = firstTokIdxAtOrAfter(toks, startOff);
+  let insideTok =
+    i0 > 0 && {
+      let prev = vecGetOr(toks, i0 - 1, emptyFTok());
+      prev.ltStart < startOff && startOff < prev.ltEnd
+    };
+  if (insideTok) startOff
+  else {
+    let idx = firstCodeIdxAfterLParens(toks, startOff, endOff);
+    if (idx >= 0) vecGetOr(toks, idx, emptyFTok()).ltStart else startOff
+  }
+}
+
+def markCondLParen(
+  toks: Vec LosslessTok,
+  condParenKind: Map Int FmtCondKind,
+  startOff: Int,
+  endOff: Int,
+  kw: String,
+  kind: FmtCondKind
+): Void = {
+  let n = vecLen(toks);
+  let kwIdx = firstCodeIdxAfterLParens(toks, startOff, endOff);
+  if (kwIdx >= 0 && vecGetOr(toks, kwIdx, emptyFTok()).ltRaw == kw) {
+    for (j = kwIdx + 1, done = false) {
+      if (j < n && !done) {
+        let t = vecGetOr(toks, j, emptyFTok());
+        if (t.ltStart >= endOff) {
+          continue(j, true)
+        } else if (isTriviaTok(t)) {
+          continue(j + 1, false)
+        } else match t.ltKind {
+          LtLParen -> {
+            mapInsert(condParenKind, t.ltStart, kind);
+            continue(j, true)
+          },
+          _ -> continue(j, true),
+        }
+      }
+    }
+  }
+}
+
+def markBinSubOp(
+  toks: Vec LosslessTok,
+  binSubOffsets: Map Int Bool,
+  lEndOff: Int,
+  rStartOff: Int
+): Void = {
+  let n = vecLen(toks);
+  let i0 = firstTokIdxAtOrAfter(toks, lEndOff);
+  for (i = i0, done = false) {
+    if (i < n && !done) {
+      let t = vecGetOr(toks, i, emptyFTok());
+      if (t.ltStart >= rStartOff) {
+        continue(i, true)
+      } else if (isTriviaTok(t)) {
+        continue(i + 1, false)
+      } else match t.ltKind {
+        LtRParen -> continue(i + 1, false),
+        LtSym if (t.ltRaw == "-") -> {
+          mapInsert(binSubOffsets, t.ltStart, true);
+          continue(i, true)
+        },
+        _ -> continue(i, true),
+      }
+    }
+  }
+}
+
 def collectFmtAstFactsInForm(
   toks: Vec LosslessTok,
   tokIdxMap: Map Int Int,
@@ -1187,10 +1311,12 @@ def collectFmtAstFactsInForm(
 ): Void = {
   let out = facts.foldableLBraces;
   match f.node {
-    ExLit(_) ->
-      if (isUnaryPrefixSymStart(tokRawAt(toks, tokIdxMap, f.pos.start))) {
-        mapInsert(facts.negLitOffsets, f.pos.start, true)
-      },
+    ExLit(_) -> {
+      let litOff = firstCodeOffAfterLParens(toks, f.pos.start, f.pos.end);
+      if (isUnaryPrefixSymStart(tokRawAt(toks, tokIdxMap, litOff))) {
+        mapInsert(facts.negLitOffsets, litOff, true)
+      }
+    },
     ExVar(_) -> (),
     ExBreak -> (),
     ExContinue -> (),
@@ -1224,9 +1350,10 @@ def collectFmtAstFactsInForm(
     ExApply(callee, args) -> {
       match callee.node {
         ExVar("$gs$cellGet") -> {
-          let raw = tokRawAt(toks, tokIdxMap, callee.pos.start);
+          let opOff = firstCodeOffAfterLParens(toks, callee.pos.start, callee.pos.end);
+          let raw = tokRawAt(toks, tokIdxMap, opOff);
           if (strLen(raw) > 0 && strByteAt(raw, 0) == 64) {
-            mapInsert(facts.unaryPrefixOffsets, callee.pos.start, true)
+            mapInsert(facts.unaryPrefixOffsets, opOff, true)
           }
         },
         _ -> (),
@@ -1238,15 +1365,20 @@ def collectFmtAstFactsInForm(
       markBlockStart(toks, tokIdxMap, out, body);
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, body)
     },
-    ExBin(_, l, r) -> {
+    ExBin(op, l, r) -> {
+      match op {
+        OpSub -> markBinSubOp(toks, facts.binSubOffsets, l.pos.end, r.pos.start),
+        _ -> (),
+      };
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, l);
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, r)
     },
     ExUn(op, e) -> {
+      let opOff = firstCodeOffAfterLParens(toks, f.pos.start, f.pos.end);
       match op {
-        UnNeg -> mapInsert(facts.unaryNegOffsets, f.pos.start, true),
-        UnNot -> mapInsert(facts.unaryPrefixOffsets, f.pos.start, true),
-        UnBitNot -> mapInsert(facts.unaryPrefixOffsets, f.pos.start, true),
+        UnNeg -> mapInsert(facts.unaryNegOffsets, opOff, true),
+        UnNot -> mapInsert(facts.unaryPrefixOffsets, opOff, true),
+        UnBitNot -> mapInsert(facts.unaryPrefixOffsets, opOff, true),
       };
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, e)
     },
@@ -1273,6 +1405,7 @@ def collectFmtAstFactsInForm(
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, body)
     },
     ExIf(cond, thenE, elseE) -> {
+      markCondLParen(toks, facts.condParenKind, f.pos.start, f.pos.end, "if", FckIf);
       markBlockStart(toks, tokIdxMap, out, thenE);
       markBlockStart(toks, tokIdxMap, out, elseE);
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, cond);
@@ -1280,6 +1413,7 @@ def collectFmtAstFactsInForm(
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, elseE)
     },
     ExWhile(cond, body) -> {
+      markCondLParen(toks, facts.condParenKind, f.pos.start, f.pos.end, "while", FckWhile);
       markBlockStart(toks, tokIdxMap, out, body);
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, cond);
       collectFmtAstFactsInForm(toks, tokIdxMap, facts, body)
@@ -1533,8 +1667,8 @@ def formatSourceWithModule(
     vecPush(stack, mkRootFrame());
     let emptyLine: Vec LosslessTok = vecNew();
     let prevLineEndedWithValue = cell false;
-    let expectCondKind = cell 0;
-    let condParenStack: Vec Int = vecNew();
+    let expectCondKind: Cell FmtCondKind = cell FckNone;
+    let condParenStack: Vec FmtCondKind = vecNew();
 
     for (li = 0) {
       if (li < total) {
@@ -1544,7 +1678,7 @@ def formatSourceWithModule(
           if (vecLen(stack) == 1) {
             clearHanging(stackTop(stack));
             prevLineEndedWithValue <- false;
-            expectCondKind <- 0
+            expectCondKind <- FckNone
           };
           bytesPushByte(out, 10)
         } else if (isCommentOnlyLine(ln)) {
@@ -1568,7 +1702,7 @@ def formatSourceWithModule(
               };
               let indent = frameIndent(stackTop(stack));
               pushIndent(out, indent);
-              let _ = formatLineTokens(ln, stackTop(stack), astFacts, @prevLineEndedWithValue, expectCondKind, condParenStack, out);
+              let _ = formatLineTokens(ln, stackTop(stack), hasAst, astFacts, @prevLineEndedWithValue, expectCondKind, condParenStack, out);
               bytesPushByte(out, 10)
             },
           }
@@ -1620,7 +1754,7 @@ def formatSourceWithModule(
             };
 
           pushIndent(out, lineIndent);
-          let endedCondKind = formatLineTokens(ln, top, astFacts, @prevLineEndedWithValue, expectCondKind, condParenStack, out);
+          let condCloseAtEnd = formatLineTokens(ln, top, hasAst, astFacts, @prevLineEndedWithValue, expectCondKind, condParenStack, out);
           bytesPushByte(out, 10);
 
           // Update delimiter stack for remaining tokens on this line
@@ -1669,77 +1803,92 @@ def formatSourceWithModule(
           let newTop = stackTop(stack);
           let lc = lineLastCodeIdx(ln);
           let lastCode = vecGetOr(ln, lc, emptyFTok());
-          prevLineEndedWithValue <- isValueEndingTok(lastCode) && endedCondKind == 0;
+          prevLineEndedWithValue <- condCloseAtEnd.fccEndsValue;
 
           if (newTop.openedLine != idx) {
             if (@sawEqOnLine && !isTypeLine) {
               newTop.typeHanging <- false
             };
+            let wasIfHanging = @newTop.ifHanging;
             let wasDeferHanging = @newTop.deferHanging;
-            let deferContinues = cell false;
+            let lineOpensNewHanging = cell false;
             match lastCode.ltKind {
-              LtSemi -> clearHanging(newTop),
+              LtSemi -> {
+                clearHanging(newTop);
+                lineOpensNewHanging <- true
+              },
               LtComma ->
-                if (newTop.delim != 0) clearHanging(newTop),
+                if (newTop.delim != 0) {
+                  clearHanging(newTop);
+                  lineOpensNewHanging <- true
+                },
               LtSym ->
                 if (lastCode.ltRaw == "=") {
                   newTop.eqHanging <- true;
                   newTop.ifHanging <- false;
                   newTop.contHanging <- false;
                   newTop.typeHanging <- isTypeLine;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 } else if (lastCode.ltRaw == "->") {
                   newTop.eqHanging <- true;
                   newTop.ifHanging <- false;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 } else if (lastCode.ltRaw == ":") {
                   newTop.eqHanging <- true;
                   newTop.ifHanging <- false;
                   newTop.contHanging <- false;
                   newTop.typeHanging <- true;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 } else if (isTrailingBinOpTok(lastCode)) {
                   if ((newTop.delim == 0 || newTop.delim == 123) && !@newTop.eqHanging && !@newTop.ifHanging) {
                     newTop.contHanging <- true
                   };
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 },
               LtKeyword ->
                 if (lastCode.ltRaw == "else") {
                   newTop.ifHanging <- true;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 } else if (lastCode.ltRaw == "defer") {
                   newTop.deferHanging <- true;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 },
               LtRParen ->
-                if (endedCondKind == 2) {
+                if (condCloseAtEnd.fccOpensIfBody) {
                   newTop.ifHanging <- true;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 } else if (lineHasUnclosedInlineIf(ln)) {
                   newTop.eqHanging <- true;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 },
               _ ->
                 if (lineHasUnclosedInlineIf(ln)) {
                   newTop.eqHanging <- true;
                   newTop.contHanging <- false;
-                  deferContinues <- true
+                  lineOpensNewHanging <- true
                 },
             };
-            if (wasDeferHanging && !@deferContinues) {
-              let nextContinues = match nextCodeLineFirstTok(lines, idx + 1) {
-                Some(nt) -> nt.ltRaw == "else" || (!isAstUnarySym(astFacts, nt) && isBinaryContStartTok(nt, @prevLineEndedWithValue)),
-                None -> false,
-              };
-              if (!nextContinues) {
-                clearHanging(newTop)
-              }
+            let nextTokOpt = nextCodeLineFirstTok(lines, idx + 1);
+            let nextIsElse = match nextTokOpt {
+              Some(nt) -> nt.ltRaw == "else",
+              None -> false,
+            };
+            let nextContinuesExpr = match nextTokOpt {
+              Some(nt) -> !isAstUnarySym(astFacts, nt) && isBinaryContStartTok(nt, @prevLineEndedWithValue),
+              None -> false,
+            };
+            match fmtPostLineHangingAction(wasIfHanging, wasDeferHanging, @lineOpensNewHanging, nextContinuesExpr, nextIsElse) {
+              FhaKeep -> (),
+              FhaClearBranch -> {
+                newTop.ifHanging <- false;
+                newTop.contHanging <- false
+              },
+              FhaClearAll -> clearHanging(newTop),
             }
           }
         };
