@@ -18675,6 +18675,9 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             ("mut_select_nth_plus1", "simdSelectNthBit16", make_mutant(simd_src, "simdSelectNthBit16", "trailingZeros(cur)", "trailingZeros(cur) + 1", "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16")),
             ("mut_select4x16_off", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
             ("mut_select4x16_rank", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
+            ("mut_nth_step_drop_seen", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "seen + blockCount", "blockCount")),
+            ("mut_nth_step_bad_rank", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "(true, rem, relOff, seen)", "(true, nth, relOff, seen)")),
+            ("mut_nth_step_bad_adv", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "relOff + width", "relOff + 1")),
             # Core -Oz inline budget & dev tailrec lowering: compact overriding sizeOnly, constant cost 1, enabling WasmGC -Oz joinrec
             ("mut_dir_max_cost_compact_override", "coEffectiveDirMaxCost", make_mutant(core_src, "coEffectiveDirMaxCost", "= if (isSizeOnly) 2 else if (isCompact) 8 else maxCostNonCompact", "= if (isCompact) 8 else if (isSizeOnly) 2 else maxCostNonCompact")),
             ("mut_dir_inline_const_cost_1", "coDirInlineBudgetAllows", make_mutant(core_src, "coDirInlineBudgetAllows", "= coInlineBudgetAllows(\n    cost,", "= coInlineBudgetAllows(\n    1,", co_budget_prefix)),

@@ -408,6 +408,36 @@ def testSimdEquivalence(tmpDir: String): Bool = {
         ok <- false
     } else ();
 
+    // 6b. Cross-block empty-middle-64B (129B hits at 0, 128 -> nth=1 == 128) & 64/16/1 boundary transition
+    let gap129 = bytesZeroed(129);
+    bytesSet(gap129, 0, 88);
+    bytesSet(gap129, 128, 88);
+    let gap129Imm = bytesToImm(gap129);
+    let gap129Str = bytesToString(gap129);
+    let _ = writeFileBytes(mmPath, gap129);
+    let gap129Mm1 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 129, 88, 1)) { Ok(v) -> v, Err(_) -> -99 };
+    let gap129Mm2 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 129, 88, 2)) { Ok(v) -> v, Err(_) -> -99 };
+    let mix147 = bytesZeroed(147); // 2x64B + 1x16B + 3x1B: hits at 0 (64B #0), empty 64B #1, 130 (16B), 145 (1B)
+    bytesSet(mix147, 0, 89);
+    bytesSet(mix147, 130, 89);
+    bytesSet(mix147, 145, 89);
+    let mix147Imm = bytesToImm(mix147);
+    let mix147Str = bytesToString(mix147);
+    let _ = writeFileBytes(mmPath, mix147);
+    let mix147Mm1 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 147, 89, 1)) { Ok(v) -> v, Err(_) -> -99 };
+    let mix147Mm2 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 147, 89, 2)) { Ok(v) -> v, Err(_) -> -99 };
+    if (bytesFindNthByte(gap129, 88, 0) != 0 || bytesFindNthByte(gap129, 88, 1) != 128
+        || bytesFindNthByte(gap129, 88, 2) != -1 || bytesFindNthByte(gap129, 88, 9223372036854775807) != -1
+        || immBytesFindNthByte(gap129Imm, 88, 1) != 128 || strFindNthByte(gap129Str, 88, 1) != 128
+        || strFindNthByte(gap129Str, 88, 9223372036854775807) != -1
+        || gap129Mm1 != 128 || gap129Mm2 != -1
+        || bytesFindNthByte(mix147, 89, 0) != 0 || bytesFindNthByte(mix147, 89, 1) != 130
+        || bytesFindNthByte(mix147, 89, 2) != 145 || bytesFindNthByte(mix147, 89, 3) != -1
+        || immBytesFindNthByte(mix147Imm, 89, 2) != 145 || strFindNthByte(mix147Str, 89, 2) != 145
+        || mix147Mm1 != 130 || mix147Mm2 != 145) {
+        ok <- false
+    } else ();
+
     let _ = removeFile(mmPath);
     @ok
 }
@@ -458,6 +488,8 @@ fi
 
 # ---------------------------------------------------------------------------
 # 2. owns_main = true + boot_symbol + sdr_set_args -> sys.env.args()
+#    Uses a separate `reader` module so default `--release` actually emits multiple CGUs (`cgu_total > 1`)
+#    and `--single-cgu` emits `cgu_total == 1`.
 # ---------------------------------------------------------------------------
 OWN_PROJ="$TMP_DIR/owns_main_args_proj"
 mkdir -p "$OWN_PROJ/src"
@@ -470,19 +502,24 @@ owns_main = true
 boot_symbol = "__sidra_custom_host_boot"
 c_sources = ["host.c"]
 EOF
-cat > "$OWN_PROJ/src/main.sdr" << 'EOF'
+cat > "$OWN_PROJ/src/reader.sdr" << 'EOF'
 use sys.env.{argCount, argAt, args}
 use std.str.strJoin
 
-def main(): Void = {
+pub def formatArgsSummary(): String = {
     let n = argCount();
     let tail = match args() {
         Nil -> "",
         Cons(_, rest) -> strJoin(rest, "|"),
     };
     let a1 = if (n > 1) argAt(1) else "<none>";
-    printLn(f"ARGC={n};A1={a1};TAIL={tail}")
+    f"ARGC={n};A1={a1};TAIL={tail}"
 }
+EOF
+cat > "$OWN_PROJ/src/main.sdr" << 'EOF'
+use reader.formatArgsSummary
+
+def main(): Void = printLn(formatArgsSummary())
 EOF
 cat > "$OWN_PROJ/host.c" << 'EOF'
 #include <stdint.h>
@@ -497,10 +534,22 @@ int main(int argc, char **argv) {
 }
 EOF
 
-(cd "$OWN_PROJ" && "$ABS_SIDRA" build --release --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_args_mcgu$EXE_EXT")
-(cd "$OWN_PROJ" && "$ABS_SIDRA" build --release --single-cgu --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_args_scgu$EXE_EXT")
-assert_eq "owns_main_args_mcgu" "ARGC=4;A1=alpha;TAIL=alpha|beta gamma|42" "$("$TMP_DIR/owns_args_mcgu$EXE_EXT" alpha "beta gamma" 42)"
-assert_eq "owns_main_args_scgu" "ARGC=4;A1=alpha;TAIL=alpha|beta gamma|42" "$("$TMP_DIR/owns_args_scgu$EXE_EXT" alpha "beta gamma" 42)"
+MCGU_LOG="$(cd "$OWN_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --release --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_args_mcgu$EXE_EXT" 2>&1)"
+SCGU_LOG="$(cd "$OWN_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA" build --release --single-cgu --no-cache --runtime "$ABS_RT" -o "$TMP_DIR/owns_args_scgu$EXE_EXT" 2>&1)"
+"$PYTHON" - "$MCGU_LOG" "$SCGU_LOG" << 'PY'
+import re, sys
+mcgu_log, scgu_log = sys.argv[1], sys.argv[2]
+m_mcgu = re.search(r"cgu_total=(\d+)", mcgu_log)
+m_scgu = re.search(r"cgu_total=(\d+)", scgu_log)
+assert m_mcgu, f"missing cgu_total in multi-CGU build output:\n{mcgu_log}"
+assert m_scgu, f"missing cgu_total in single-CGU build output:\n{scgu_log}"
+mcgu_n, scgu_n = int(m_mcgu.group(1)), int(m_scgu.group(1))
+assert mcgu_n > 1, f"expected multi-CGU build to emit > 1 CGU, got cgu_total={mcgu_n}:\n{mcgu_log}"
+assert scgu_n == 1, f"expected --single-cgu build to emit 1 CGU, got cgu_total={scgu_n}:\n{scgu_log}"
+print(f"PASS [owns_main_cgu_count]: multi_cgu={mcgu_n} single_cgu={scgu_n}")
+PY
+assert_eq "owns_main_args_mcgu" "ARGC=5;A1=alpha;TAIL=alpha|beta gamma||42" "$("$TMP_DIR/owns_args_mcgu$EXE_EXT" alpha "beta gamma" "" 42)"
+assert_eq "owns_main_args_scgu" "ARGC=5;A1=alpha;TAIL=alpha|beta gamma||42" "$("$TMP_DIR/owns_args_scgu$EXE_EXT" alpha "beta gamma" "" 42)"
 
 # Backward compatibility: owns_main host calling zero-arg boot_symbol WITHOUT sdr_set_args
 OWN_COMPAT="$TMP_DIR/owns_main_compat_proj"
@@ -578,6 +627,9 @@ mutants = [
     ("mut_select_nth_rem2", "simdSelectNthBit16", "invariant_preserve", "popCount(m ^ cur) + rem == target", make_mutant(simd_src, "simdSelectNthBit16", "rem - 1", "rem - 2", "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16")),
     ("mut_select4x16_off", "simdSelectBlock4x16", "ensures", "", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
     ("mut_select4x16_rank", "simdSelectBlock4x16", "ensures", "", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
+    ("mut_nth_step_drop_seen", "simdFindNthStep", "ensures", "", make_mutant(simd_src, "simdFindNthStep", "seen + blockCount", "blockCount")),
+    ("mut_nth_step_bad_rank", "simdFindNthStep", "ensures", "", make_mutant(simd_src, "simdFindNthStep", "(true, rem, relOff, seen)", "(true, nth, relOff, seen)")),
+    ("mut_nth_step_bad_adv", "simdFindNthStep", "ensures", "", make_mutant(simd_src, "simdFindNthStep", "relOff + width", "relOff + 1")),
 ]
 
 for mname, fn_name, exp_kind, exp_substr, src in mutants:
@@ -707,6 +759,17 @@ def main(): Void = {
     bytesSet(sub75, 5 + 63, 88);
     let sub75Imm = bytesToImm(sub75);
     let sub75Str = bytesToString(sub75);
+    let gap129 = bytesZeroed(129);
+    bytesSet(gap129, 0, 88);
+    bytesSet(gap129, 128, 88);
+    let gap129Imm = bytesToImm(gap129);
+    let gap129Str = bytesToString(gap129);
+    let mix147 = bytesZeroed(147);
+    bytesSet(mix147, 0, 89);
+    bytesSet(mix147, 130, 89);
+    bytesSet(mix147, 145, 89);
+    let mix147Imm = bytesToImm(mix147);
+    let mix147Str = bytesToString(mix147);
     let okNthEdge = bytesFindNthByte(sp64, 88, 0) == 48
         && bytesFindNthByte(sp64, 88, 1) == 53
         && bytesFindNthByte(sp64, 88, 2) == 63
@@ -720,7 +783,16 @@ def main(): Void = {
         && bytesFindNthByteRange(sub75, 5, 64, 88, 2) == 63
         && immBytesFindNthByteRange(sub75Imm, 5, 64, 88, 2) == 63
         && strFindNthByteRange(sub75Str, 5, 64, 88, 2) == 63
-        && bytesFindNthByteRange(sub75, 5, 64, 88, 3) == -1;
+        && bytesFindNthByteRange(sub75, 5, 64, 88, 3) == -1
+        && bytesFindNthByte(gap129, 88, 1) == 128
+        && immBytesFindNthByte(gap129Imm, 88, 1) == 128
+        && strFindNthByte(gap129Str, 88, 1) == 128
+        && bytesFindNthByte(gap129, 88, 9223372036854775807) == -1
+        && bytesFindNthByte(mix147, 89, 1) == 130
+        && bytesFindNthByte(mix147, 89, 2) == 145
+        && immBytesFindNthByte(mix147Imm, 89, 2) == 145
+        && strFindNthByte(mix147Str, 89, 2) == 145
+        && bytesFindNthByte(mix147, 89, 3) == -1;
 
     // 2b. High-byte values (0x80/0xBF continuations, 0xF0/0xFF 4-byte leads, split UTF-8 subranges)
     let hiBuf = bytesZeroed(64);
