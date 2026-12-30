@@ -14404,7 +14404,7 @@ def main(): Void = {
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_show$EXE_EXT" "$TMP_DIR/t_wave2a_show.sdr"
-EXPECTED_SHOW="-42|10000000000|3.5|1.5|true,false|Z|hi|()|None,Some(42)|Ok(7),Err(oops)|[],[1, 2, 3]|[],[10, 20, 30]|(9, ok)|[Some((1, a)), None, Some((2, b))]|<#sidra>"
+EXPECTED_SHOW='-42|10000000000|3.5|1.5|true,false|'\''Z'\''|"hi"|()|None,Some(42)|Ok(7),Err("oops")|[],[1, 2, 3]|[],[10, 20, 30]|(9, "ok")|[Some((1, "a")), None, Some((2, "b"))]|<#sidra>'
 assert_eq "wave2a_show_native" "$EXPECTED_SHOW" "$("$TMP_DIR/t_wave2a_show$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2a_show.mjs" "$TMP_DIR/t_wave2a_show.sdr"
@@ -14561,18 +14561,24 @@ def main(): Void = {
     vecPush(vNan2, 1.0); vecPush(vNan2, nan64);
     let vecNan = show(compare(vNan, vFin)) + "," + show(compare(vFin, vNan)) + "," + show(compare(vNan, vNan2));
 
-    // Show Char: NUL -> "\0" (len 2), newline -> len 1 byte 10, ASCII 'A' -> "A" (len 1)
+    // Show Char (quoted/escaped debug) vs prelude toStr Char (raw 1-byte text)
     let sNul = show(intToChar(0));
     let sNl = show('\n');
     let sA = show('A');
-    let charRes = sNul + ":" + show(strLen(sNul)) + ":" + b(sNul == "\\0")
-        + "," + show(strLen(sNl)) + ":" + show(strByteAt(sNl, 0))
-        + "," + sA + ":" + show(strLen(sA));
+    let tNul = toStr(intToChar(0));
+    let tNl = toStr('\n');
+    let tA = toStr('A');
+    let charRes = sNul + ":" + show(strLen(sNul)) + ":" + b(sNul == "'\\0'")
+        + "," + sNl + ":" + show(strLen(sNl)) + ":" + b(sNl == "'\\n'")
+        + "," + sA + ":" + show(strLen(sA))
+        + "|" + toStr(strLen(tNul)) + ":" + toStr(strByteAt(tNul, 0))
+        + "," + toStr(strLen(tNl)) + ":" + toStr(strByteAt(tNl, 0))
+        + "," + tA + ":" + toStr(strLen(tA));
 
     printLn(f64Cmp + "|" + f32Cmp + "|" + optNan + "|" + resNan + "|" + listNan + "|" + vecNan + "|" + charRes)
 }
 EOF
-EXPECTED_NAN_NUL='1,-1,0|1,-1,0|1,-1,0,101|1,-1,0|1,-1,0|1,-1,0|\0:2:1,1:10,A:1'
+EXPECTED_NAN_NUL='1,-1,0|1,-1,0|1,-1,0,101|1,-1,0|1,-1,0|1,-1,0|'\''\0'\'':4:1,'\''\n'\'':4:1,'\''A'\'':3|1:0,1:10,A:1'
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_nan_nul$EXE_EXT" "$TMP_DIR/t_wave2a_nan_nul.sdr"
 assert_eq "wave2a_nan_nul_native" "$EXPECTED_NAN_NUL" "$("$TMP_DIR/t_wave2a_nan_nul$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
@@ -14581,6 +14587,8 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2a_nan_nul_wgc.wasm" "$TMP_DIR/t_wave2a_nan_nul.sdr"
     assert_eq "wave2a_nan_nul_wasmgc" "$EXPECTED_NAN_NUL" "$(node "$TMP_DIR/t_wave2a_nan_nul_wgc.mjs")"
 fi
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/tostr_show_split.sh
+PASS=$((PASS + 1))
 
 # 58. Wave 1B Astra review regressions (#85/#86/#88)
 # (1) Int64 hex/radix masks in expressions & patterns + bidirectional numeric literals (native / JS / WasmGC)

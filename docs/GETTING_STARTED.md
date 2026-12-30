@@ -28,18 +28,17 @@ Sidra supports standalone script mode—no `sidra.toml` or `def main()` required
 
 ```sh
 # Evaluate an inline snippet
-sidra eval 'printLn("Hello from Sidra! 2 + 3 = " + std.str.intToStr(2 + 3))'
+sidra eval 'printLn("Hello from Sidra! 2 + 3 = " + toStr(2 + 3))'
 ```
 
 Or save a file `hello.sdr`:
 
 ```sidra
 #!/usr/bin/env -S sidra run
-use std.str.intToStr
 
 let name = "Sidra";
 let n = 7;
-printLn("Hello, " + name + "! Answer = " + intToStr(n * 6))
+printLn("Hello, " + name + "! Answer = " + toStr(n * 6))
 ```
 
 Run it directly:
@@ -77,8 +76,6 @@ sidra init --lib my_lib
 Bindings with `let` are immutable. In a state loop, each iteration sees a fresh set of immutable bindings. Here `acc + i` uses the current `i`, and the final `acc` becomes the result.
 
 ```sidra
-use std.str.intToStr
-
 def sumTo(n: Int): Int = for (i: Int = 1, acc = 0) {
     if (i <= n) continue(i + 1, acc + i) else acc
 }
@@ -86,7 +83,7 @@ def sumTo(n: Int): Int = for (i: Int = 1, acc = 0) {
 def main(): Void = {
     let s = sumTo(10);
     if (s == 55) {
-        printLn("ok: " + intToStr(s))
+        printLn("ok: " + toStr(s))
     } else {
         printLn("unexpected")
     }
@@ -120,7 +117,7 @@ pub data User : Eq, Ord {
 }
 ```
 
-Use `sidra doc std.generic`, `sidra doc std.show`, or `sidra doc std.codec` to inspect standard concepts and derivable traits.
+Use `sidra doc std.fmt`, `sidra doc std.show`, `sidra doc std.generic`, or `sidra doc std.codec` to inspect standard concepts (use prelude `toStr(x)` or `f"{x}"` for natural text, and `std.show.show(x)` / `f"{x:?}"` for unambiguous Debug output).
 
 ### Error Handling with `Result`, `Option`, and `?`
 
