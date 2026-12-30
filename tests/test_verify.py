@@ -5179,6 +5179,37 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
         assert rm8.returncode != 0 and json.loads(rm8.stdout).get("failed", 0) > 0, (
             f"rcWorkerQuiesceWithMtStep skips-pending mutant unexpectedly passed:\n{rm8.stdout}\n{rm8.stderr}"
         )
+        old_nonheap_line = "= cls >= rcClassImmortal()"
+        assert rt_src.count(old_nonheap_line) == 1, "missing unique rcClassIsNonHeap body in runtime/src/rc_types/kernel.sdr"
+        for mname, mut_line, cls_pred in [
+            ("large_skipped", "= cls >= rcClassLarge()", lambda c: c == 31),
+            ("immortal_missed", "= cls > rcClassImmortal()", lambda c: c == 32),
+            ("region_missed", "= cls >= rcClassImmortal() && cls != rcClassRegion()", lambda c: c == 33),
+            ("reserved_missed", "= cls >= rcClassImmortal() && !(cls > rcClassRegion() && cls <= 63)", lambda c: 34 <= c <= 63),
+        ]:
+            mp_nh = Path(td) / f"kernel_nonheap_{mname}.sdr"
+            mp_nh.write_text(rt_src.replace(old_nonheap_line, mut_line, 1), encoding="utf-8")
+            rm_nh = run([
+                sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                "--fn", "rcClassIsNonHeap", "--json", "--solver", z3_bin, str(mp_nh),
+            ])
+            assert rm_nh.returncode == 1, f"rcClassIsNonHeap {mname} mutant expected rc=1, got {rm_nh.returncode}:\n{rm_nh.stdout}\n{rm_nh.stderr}"
+            mj = json.loads(rm_nh.stdout)
+            assert mj["ok"] is False and mj["failed"] >= 1 and mj["unknown"] == 0, (mname, mj)
+            refuted = [
+                o for o in mj.get("obligations", [])
+                if (o.get("fn") == "rcClassIsNonHeap" or str(o.get("fn", "")).endswith(".rcClassIsNonHeap"))
+                and o.get("verdict") == "refuted"
+                and o.get("reason") == "counterexample_found"
+            ]
+            assert refuted, f"rcClassIsNonHeap {mname} mutant missing counterexample_found: {mj}"
+            ce = refuted[0].get("counterexample")
+            assert isinstance(ce, str) and "cls" in ce or isinstance(ce, dict), (mname, refuted[0])
+            if isinstance(ce, dict) and "cls" in ce:
+                assert cls_pred(int(ce["cls"])), f"rcClassIsNonHeap {mname} counterexample cls={ce['cls']} outside target domain"
+            elif isinstance(ce, str):
+                m_cls = re.search(r'\bcls\s*=\s*(-?\d+)\b', ce)
+                assert m_cls and cls_pred(int(m_cls.group(1))), f"rcClassIsNonHeap {mname} counterexample {ce!r} outside target domain"
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
@@ -5268,8 +5299,8 @@ def _submit_d1_rc_region_v2(
         kernel_mutants = [
             (
                 "pack_nonzero_rc",
-                "    let fCls = 33 << 32;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    fCls | fDtor | fDesc",
-                "    let fCls = 33 << 32;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    1 | fCls | fDtor | fDesc",
+                "    fCls | fDtor | fDesc",
+                "    1 | fCls | fDtor | fDesc",
                 "rcPackRegionHeader",
             ),
             (
