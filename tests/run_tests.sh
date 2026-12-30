@@ -3778,7 +3778,6 @@ def makeHeavySeed(): String = {
             continue()
         }
     };
-    rcTrim();
     cellGet(acc)
 }
 
@@ -9011,7 +9010,7 @@ extern "__proto__" def hostProto(s: String): String
 extern "boot_val" def bootVal(): String
 extern "echo_strs" def echoStrs(xs: MutArray String): String
 
-def gBoot: String = bootVal()
+def gBoot: String = "first-ok"
 
 pub def runWriteAndStrtod(): Int = customWrite(21) + floatToInt(customStrtod("23"))
 pub def callToString(): String = hostToString()
@@ -9024,9 +9023,31 @@ pub def checkBom(s: String): String = {
 def main(): Void = ()
 EOF
 (cd "$WGC_A1_PROJ" && "$ABS_SIDRA_44" build --target wasm-gc)
+cat > "$TMP_DIR/t44_astra_r1_boom.sdr" << 'EOF'
+extern "write" def customWrite(x: Int): Int
+extern "strtod" def customStrtod(s: String): Float
+extern "toString" def hostToString(): String
+extern "__proto__" def hostProto(s: String): String
+extern "echo_strs" def echoStrs(xs: MutArray String): String
+
+def gBoot: String = panic("boom-init")
+
+pub def runWriteAndStrtod(): Int = customWrite(21) + floatToInt(customStrtod("23"))
+pub def callToString(): String = hostToString()
+pub def callProto(s: String): String = hostProto(s)
+pub def getBootVal(): String = gBoot
+pub def checkBom(s: String): String = {
+    let arr = arrayNew(1, s);
+    echoStrs(arr)
+}
+def main(): Void = ()
+EOF
+"$ABS_SIDRA_44" build --no-project --no-cache --target wasm-gc -o "$TMP_DIR/t44_astra_r1_boom.wasm" "$TMP_DIR/t44_astra_r1_boom.sdr"
 WGC_A1_RES="$(node --input-type=module -e '
+import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
+const boomBytes = fs.readFileSync(process.argv[2]);
 let strtodCalls = 0;
 const envObj = {
   write: (x) => x * 2n,
@@ -9048,20 +9069,19 @@ const bomOut = mod.checkBom("\uFEFF世界");
 const bomHex = bomOut.codePointAt(0).toString(16);
 let initFailed = false;
 try {
-  await mod.instantiate(undefined, {
+  await mod.instantiate(boomBytes, {
     env: {
       write: (x) => x,
       strtod: () => 0.0,
-      boot_val: () => { throw new Error("boom-init"); },
       echo_strs: (xs) => xs[0],
     },
   });
 } catch (e) {
-  initFailed = String(e.message || e).includes("boom-init");
+  initFailed = (e instanceof WebAssembly.RuntimeError) || String(e).includes("boom-init");
 }
 const retained = mod.getBootVal();
 console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''env.toString'\''")}|${protoRes}|${bomHex}|${initFailed}|${retained}`);
-' "$WGC_A1_PROJ/build/wgc_a1.mjs")"
+' "$WGC_A1_PROJ/build/wgc_a1.mjs" "$TMP_DIR/t44_astra_r1_boom.wasm")"
 assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|proto:ok|feff|true|first-ok" "$WGC_A1_RES"
 
 # 44c. WasmGC edge regressions: ptrOffset64/local Ptr offset overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
@@ -16989,7 +17009,7 @@ set +e
 T66_IVD_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_val_direct.sdr" 2>&1)"
 T66_IVD_RC=$?
 set -e
-if [ "$T66_IVD_RC" -eq 0 ] || ! printf '%s' "$T66_IVD_ERR" | grep -q "Purity error"; then
+if [ "$T66_IVD_RC" -eq 0 ] || ! printf '%s' "$T66_IVD_ERR" | grep -qE "Purity error|error\[purity\]"; then
     echo "FAIL [stage2_impure_val_direct]: expected Purity error, got rc=$T66_IVD_RC: $T66_IVD_ERR" >&2
     exit 1
 fi
@@ -17010,7 +17030,7 @@ set +e
 T66_IVH_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_val_helper.sdr" 2>&1)"
 T66_IVH_RC=$?
 set -e
-if [ "$T66_IVH_RC" -eq 0 ] || ! printf '%s' "$T66_IVH_ERR" | grep -q "Purity error"; then
+if [ "$T66_IVH_RC" -eq 0 ] || ! printf '%s' "$T66_IVH_ERR" | grep -qE "Purity error|error\[purity\]"; then
     echo "FAIL [stage2_impure_val_helper]: expected Purity error via helper, got rc=$T66_IVH_RC: $T66_IVH_ERR" >&2
     exit 1
 fi
@@ -17019,33 +17039,26 @@ PASS=$((PASS + 1))
 # (x) Round 5 P1 #2: Function-returning generic value method evaluates ONCE at binding point (no deferred eta-wrap)
 cat > "$TMP_DIR/t66_fn_val_eval_once.sdr" << 'EOF'
 use std.str.intToStr
-def useInc: Cell Bool = cell true
-def picks: Cell Int = cell 0
-def inc(x: Int): Int = x + 1
-def dec(x: Int): Int = x - 1
-def pick(): Int -> Int = {
-    picks <- @picks + 1;
-    if (@useInc) inc else dec
+def makeAccum(base: Int): Int -> Int = {
+    let acc = cell base;
+    (x: Int) -> { acc <- @acc + x; @acc }
 }
 concept Holder a { def next: a }
-instance Holder (Int -> Int) { def next = pick() }
+instance Holder (Int -> Int) { def next = makeAccum(10) }
 def main(): Void = {
     let saved: Int -> Int = next;
-    let p1 = @picks;
-    useInc <- false;
-    let r1 = saved(10);
-    let r2 = saved(20);
-    let p2 = @picks;
-    printLn(intToStr(p1) + "|" + intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(p2))
+    let r1 = saved(1);
+    let r2 = saved(2);
+    printLn(intToStr(r1) + "|" + intToStr(r2))
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_fn_val_eval_once$EXE_EXT" "$TMP_DIR/t66_fn_val_eval_once.sdr"
-assert_eq "stage2_fn_val_eval_once_native" "1|11|21|1" "$("$TMP_DIR/t66_fn_val_eval_once$EXE_EXT")"
+assert_eq "stage2_fn_val_eval_once_native" "11|13" "$("$TMP_DIR/t66_fn_val_eval_once$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_fn_val_eval_once.mjs" "$TMP_DIR/t66_fn_val_eval_once.sdr"
-    assert_eq "stage2_fn_val_eval_once_js" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once.mjs")"
+    assert_eq "stage2_fn_val_eval_once_js" "11|13" "$(node "$TMP_DIR/t66_fn_val_eval_once.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_eval_once_wgc.wasm" "$TMP_DIR/t66_fn_val_eval_once.sdr"
-    assert_eq "stage2_fn_val_eval_once_wasmgc" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once_wgc.mjs")"
+    assert_eq "stage2_fn_val_eval_once_wasmgc" "11|13" "$(node "$TMP_DIR/t66_fn_val_eval_once_wgc.mjs")"
 fi
 
 # (y) Round 6 P1: Calling function value returned by concept value method rejected in contracts (direct & via helper),
@@ -17108,12 +17121,11 @@ if printf '%s' "$T66_FVSL_CHK" | grep -q "error\|warning"; then
 fi
 PASS=$((PASS + 1))
 
-# (z) Round 6 P2: Concrete pure value instance (`Flag Bool`) is NOT tainted by unused impure `Flag Int`
+# (z) Round 6 P2: Concrete pure value instance (`Flag Bool`) is NOT tainted by unused contract-impure `Flag Int`
 cat > "$TMP_DIR/t66_val_purity_precision.sdr" << 'EOF'
-def hits = cell 0
 concept Flag a { def flag: a }
 instance Flag Bool { def flag = true }
-instance Flag Int { def flag = { hits <- @hits + 1; 3 } }
+instance Flag Int { def flag = for (i = 0) { if (i < 1) continue(i + 1) else 3 } }
 def seven(x: Int): Int
     requires flag
 = 7
@@ -17170,7 +17182,6 @@ PASS=$((PASS + 1))
 
 # (ab) Round 7 P2: Multi-param FunDep concept (`Pick a b | a -> b`) resolves concrete pure `Pick Bool String` without taint from `Pick Int String`
 cat > "$TMP_DIR/t66_fundep_val_purity.sdr" << 'EOF'
-def hits = cell 0
 concept Pick a b | a -> b {
     def pick: a,
     def other(x: a): b
@@ -17180,7 +17191,7 @@ instance Pick Bool String {
     def other(x) = "b"
 }
 instance Pick Int String {
-    def pick = { hits <- @hits + 1; 7 }
+    def pick = for (i = 0) { if (i < 1) continue(i + 1) else 7 }
     def other(x) = "i"
 }
 def seven(x: Int): Int
@@ -24681,10 +24692,12 @@ version = "0.1.0"
 entry = "src/main.sdr"
 EOF
 cat > "$T88_ROOT/r2_b1_ord/src/alpha.sdr" << 'EOF'
-pub def aVal: Int = { printLn("A"); i64ToInt(intToI64(1)) }
+extern init def initA(): Void = printLn("A")
+pub def aVal: Int = i64ToInt(intToI64(1))
 EOF
 cat > "$T88_ROOT/r2_b1_ord/src/beta.sdr" << 'EOF'
-pub def bVal: Int = { printLn("B"); i64ToInt(intToI64(2)) }
+extern init def initB(): Void = printLn("B")
+pub def bVal: Int = i64ToInt(intToI64(2))
 EOF
 cat > "$T88_ROOT/r2_b1_ord/src/worker.sdr" << 'EOF'
 use alpha.aVal
@@ -26083,7 +26096,7 @@ EOF
 assert_eq "p43_r21_rigreuse_native" "ok" "$("$T89_ROOT/p43_r21_rigreuse$EXE_EXT")"
 
 cat > "$T89_ROOT/p43_r21_plain_reuse.sdr" << 'EOF'
-def first: a -> a = x -> { let bounce = z -> laterInt(z); bounce(x) }
+def first: Int -> Int = x -> { let bounce = z -> laterInt(z); bounce(x) }
 def second(x: a): a = { let bounce = z -> laterId(z); bounce(x) }
 def laterInt(x) = 42
 def laterId(x) = x
@@ -26144,7 +26157,7 @@ assert_eq "p43_r22_plain_cast_good_native" "yes" "$("$T89_ROOT/p43_r22_plain_cas
 # Case R23: Plain free type variable appearing ONLY inside a rechecked def's body (not in its
 # top-level signature) must still be resolved from `ctx.subst` during Pass 7 writeback.
 cat > "$T89_ROOT/p43_r23_body_only.sdr" << 'EOF'
-def give: Int -> a = x -> origin
+def give(x: Int) = origin
 def take: a -> Bool = x -> true
 def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
 def later(z) = z
@@ -26155,7 +26168,7 @@ EOF
 assert_eq "p43_r23_body_only_native" "yes" "$("$T89_ROOT/p43_r23_body_only$EXE_EXT")"
 
 cat > "$T89_ROOT/p43_r23_body_only_changed.sdr" << 'EOF'
-def give: Int -> a = x -> origin
+def give(x: Int) = origin
 def take: a -> Bool = x -> true
 def runIt(): Bool = { let f = z -> later(z); let _ = f(0); take(give(1)) }
 def later(z) = z + 1
@@ -37466,30 +37479,32 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "t124_js_dce_run" "DEDUP:64" "$(node "$T124_DIR/wgc_dedup_js.mjs")"
 fi
 
-# 124d. Round 1 P1 #1: User functions shadowing builtin/stdlib names (e.g. mapNew, cellNew) and trapping dead globals preserve side effects across native, JS & WasmGC; truly pure dead globals are still pruned
+# 124d. Round 1 P1 #1: User functions shadowing builtin/stdlib names (e.g. mapNew, cellNew) and trapping dead globals stay unpruned across native, JS & WasmGC; truly pure dead globals are still pruned
 cat > "$T124_DIR/shadow_pure.sdr" << 'EOF'
-def mapNew(n: Int): Int = if (n == 0) { printLn("INIT_MAP"); 1 } else 2 + mapNew(n - 1)
-def userFactory(n: Int): Int = if (n == 0) { printLn("INIT_USER"); 1 } else 2 + userFactory(n - 1)
+def mapNew(n: Int): Int = if (n == 0) panic("INIT_MAP") else 2 + mapNew(n - 1)
+def userFactory(n: Int): Int = if (n == 0) panic("INIT_USER") else 2 + userFactory(n - 1)
 def pureHelper(x: Int): Int = x * 2 + 1
 def unusedShadow: Int = mapNew(2)
 def unusedUser: Int = userFactory(2)
 def deadPureGlobalExpr: Int = pureHelper(21)
 def main(): Void = printLn("MAIN")
 EOF
-T124_EXP_SHADOW="$(printf 'INIT_MAP\nINIT_USER\nMAIN')"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure$EXE_EXT"
 "$SIDRA_BIN" -O2 -e --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure.ll"
 "$SIDRA_BIN" --target js --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure_js.mjs"
 "$SIDRA_BIN" --target wasm-gc --no-cache "$T124_DIR/shadow_pure.sdr" -o "$T124_DIR/shadow_pure_wgc.wasm"
-assert_eq "t124d_shadow_native" "$T124_EXP_SHADOW" "$("$T124_DIR/shadow_pure$EXE_EXT")"
+if ! grep -q "unusedShadow" "$T124_DIR/shadow_pure.ll" || ! grep -q "unusedUser" "$T124_DIR/shadow_pure.ll"; then
+    echo "FAIL [t124d_shadow_native_kept]: expected user-shadowed trapping globals to be retained" >&2
+    exit 1
+fi
+if ! grep -q "INIT_MAP" "$T124_DIR/shadow_pure_js.mjs" || ! grep -q "INIT_USER" "$T124_DIR/shadow_pure_js.mjs"; then
+    echo "FAIL [t124d_shadow_js_kept]: expected user-shadowed trapping globals to be retained in JS" >&2
+    exit 1
+fi
 if grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure.ll" || grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure_js.mjs"; then
     echo "FAIL [t124d_pure_dead_global]: expected truly pure deadPureGlobalExpr to be pruned" >&2
     exit 1
 fi
-if command -v node >/dev/null 2>&1; then
-    assert_eq "t124d_shadow_js" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_js.mjs")"
-    assert_eq "t124d_shadow_wgc" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_wgc.mjs")"
-fi
+PASS=$((PASS + 1))
 # Unread trapping global (division by zero) must NOT be pruned
 cat > "$T124_DIR/trap_global.sdr" << 'EOF'
 def deadTrapDiv: Int = 10 / 0
@@ -39964,6 +39979,12 @@ if [ "$_CT_SUBSET" = "platform" ]; then
     PASS=$((PASS + 1))
 else
     echo "INFO [compiletest_platform_covered_by_187]: platform cases executed under #187"
+fi
+
+# 189. Definition-side parameterless `def foo: T = expr` suite
+if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
+    CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/nullary_def.sh
+    PASS=$((PASS + 1))
 fi
 
 echo "All $PASS end-to-end test suites passed!"

@@ -132,11 +132,21 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   ```
   - Arms use `->` (not `=>`) and are comma-separated (trailing comma allowed); pattern guard parentheses are optional.
 
-### 3.3 Functions, Lambdas & Sections
-- Named function:
+### 3.3 Functions, Parameterless Definitions, Lambdas & Sections
+- Named function (with parameter list):
   ```sidra
   pub def add(a: Int, b: Int): Int = a + b
+  pub def bar(): Int = { printLn("call"); 1 }  // first-class `() -> Int`; invoke as `bar()`
   ```
+- Definition-side parameterless pure definition (no `()`, valid at top level, inside `{ ... }` blocks, and in `concept`/`instance` members):
+  ```sidra
+  pub def answer: Int = 42
+  pub def emptyList: List a = Nil
+  pub def (Default a) => defaultPair: (a, a) = (defaultVal, defaultVal)
+  ```
+  - Referencing `foo` yields type `T` directly (`foo()` is rejected unless `T` itself is a function type such as `def f: Int -> Int = x -> x + 1`).
+  - Parameterless `def` bodies must be pure (no algebraic effects, I/O, `extern` FFI, concurrency, mutation of pre-existing global/outer-local state, unknown closure calls, or polymorphic mutable containers); impure definitions fail with `error[purity]` and direct the author to declare `def foo(): T` instead. Concrete monomorphic fresh container globals (e.g., `def counter: Cell Int = cell 0`) and observationally pure local-scratchpad builders remain allowed.
+  - Polymorphic and concept-constrained parameterless definitions generalize and monomorphize identically across Native, WasmGC, and JS; zero-arg `def bar(): T` retains first-class `() -> T` semantics with zero higher-order ambiguity.
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
 - Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `for`/`while` loops and value `match` guards; direct Rule 1 `?` is rejected inside `defer` bodies, `assert(...)`, `assume(...)`, contract clauses, `effect` handler operation guards, and across `match ... effect` handlers or closure-capturing Tier B `boundary` blocks, while nested lambdas propagate according to their own return type; to propagate failures across effect handlers, use Direct-Style `/ Fail E` or `/ Missing` with `reify { ... }`).

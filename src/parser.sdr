@@ -26,13 +26,13 @@ use ast.{
     FmtKind, FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
     FmtSpec, InterpPart, IpLit, IpExpr,
     ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
+    ExAbs, ExBin, ExUn, ExLet, ExLocalDef, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
     ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
     FunDep,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived, hasAttrOpaque,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived, AttrNullary, hasAttrOpaque,
     TypeInvariantClause,
     Def, UseSpec, UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule,
@@ -1147,6 +1147,7 @@ data BlockStmtItem {
     BsLetVar(Span, VarDecl, Form),
     BsLetPat(Span, Pattern, Form),
     BsLetElse(Span, Pattern, Form, Form),
+    BsLocalDef(Span, VarDecl, Bool, Form),
     BsDefer(Span, Form),
     BsExpr(Form),
 }
@@ -1157,6 +1158,7 @@ def blockStmtSpan(st: BlockStmtItem): Span = match st {
     BsLetVar(sp, _, _) -> sp,
     BsLetPat(sp, _, _) -> sp,
     BsLetElse(sp, _, _, _) -> sp,
+    BsLocalDef(sp, _, _, _) -> sp,
 }
 
 def wrapBlockTail(curTail: List Form, tailExpr: Form): Form = match curTail {
@@ -1173,6 +1175,7 @@ def foldBlockRevLoop(revItems: List BlockStmtItem, curTail: List Form, tailExpr:
         let wrapped = match stmt {
             BsDefer(sp, cleanup) -> mkForm(unionSpan(sp, bodyForm.pos), ExDefer(cleanup, bodyForm)),
             BsLetVar(sp, vd, val) -> mkForm(unionSpan(sp, bodyForm.pos), ExLet(vd, val, bodyForm)),
+            BsLocalDef(sp, vd, isNullary, val) -> mkForm(unionSpan(sp, bodyForm.pos), ExLocalDef(vd, isNullary, val, bodyForm)),
             BsLetPat(sp, pat, val) -> mkForm(unionSpan(sp, bodyForm.pos), ExMatch(val, [MatchArm { pat: pat, guard: None, body: bodyForm }])),
             BsLetElse(sp, pat, val, elseBody) -> mkForm(unionSpan(sp, bodyForm.pos), ExLetElse(pat, val, elseBody, bodyForm)),
             BsExpr(e) -> e,
@@ -1449,6 +1452,74 @@ def parseDeferBlockStmt(s: SdrCursor, state: ParseState, doCommit: Bool): SdrRes
     Ok(BsDefer(unionSpan(deferSp, cleanup.pos), cleanup))
 }
 
+def parseLocalDefBlockStmt(s: SdrCursor, state: ParseState): SdrResult BlockStmtItem = {
+    let defSp = toAstSpan(eatTok(s, TkDef)?);
+    commit(s);
+    let prefixCs = optOr(backtrackWithState(state, parseConstraintPrefix), Nil)(s)?;
+    let name = parseCallableIdent(s)?;
+    if (atTok(s, TkLParen)) {
+        let sigSp = match peekTok(s) { Some(t) -> toAstSpan(t.span), None -> defSp };
+        let sig = parseFnSignature(s, state, true, false, false, true)?;
+        let (ps, patBinds) = materializeFnParams(state, sig.pfsParams, true);
+        let effForArr = match sig.pfsEffOpt { Some(e) -> e, None -> TyVoid };
+        let _ = eatSym(s, "=")?;
+        let rawBody = parseExprCur(s, state)?;
+        let body = wrapBodyAndContractWithParamPats(state, patBinds, sig.pfsContract, rawBody);
+        let (retTy, fnScmAnn) = match prefixCs {
+            Nil -> (sig.pfsRetOpt, None),
+            _ -> match collectExplicitParamTypes(ps) {
+                None -> {
+                    failSpanMsgHint(
+                        s,
+                        defSp,
+                        "functions with prefix constraints (`def (C) => ...`) must annotate all parameter types",
+                        "add explicit parameter types, e.g. `def (Eq a) => same(x: a, y: a): Bool = ...`"
+                    )?;
+                    (None, None)
+                },
+                Some(paramTys) -> match sig.pfsRetOpt {
+                    Some(t) ->
+                        (Some(t), Some(buildConstrainedScheme(Nil, prefixCs, TyArr(TyVoid, effForArr, paramTys, t)))),
+                    None -> {
+                        failSpanMsgHint(
+                            s,
+                            defSp,
+                            "functions with prefix constraints (`def (C) => ...`) must include an explicit return type",
+                            "add `: <RetType>` before `=`, e.g. `def (Eq a) => same(x: a, y: a): Bool = ...`"
+                        )?;
+                        (None, None)
+                    },
+                },
+            },
+        };
+        let fnForm = Form { pos: unionSpan(sigSp, rawBody.pos), ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, sig.pfsEffOpt, body) };
+        let vd = VarDecl { vname: name, vscm: fnScmAnn ?? ScmSlot };
+        Ok(BsLocalDef(unionSpan(defSp, rawBody.pos), vd, false, fnForm))
+    } else {
+        let valTyOpt = if (tryEatSym(s, ":")) Some(parseAnnotatedTypeExpr(s, state)?) else None;
+        let valAnn = match prefixCs {
+            Nil -> match valTyOpt { Some(t) -> Some(buildConstrainedScheme(Nil, Nil, t)), None -> None },
+            _ -> match valTyOpt {
+                Some(t) -> Some(buildConstrainedScheme(Nil, prefixCs, t)),
+                None -> {
+                    failSpanMsgHint(
+                        s,
+                        defSp,
+                        "value bindings with prefix constraints (`def (C) => ...`) must include an explicit type annotation",
+                        "add `: <Type>` before `=`, e.g. `def (Monoid a) => emptyVal: a = ...`"
+                    )?;
+                    None
+                },
+            },
+        };
+        let _ = eatSym(s, "=")?;
+        let val = parseExprCur(s, state)?;
+        let annotatedVal = Form { pos: val.pos, ty: val.ty, annot: valAnn, node: val.node };
+        let vd = VarDecl { vname: name, vscm: valAnn ?? ScmSlot };
+        Ok(BsLocalDef(unionSpan(defSp, val.pos), vd, true, annotatedVal))
+    }
+}
+
 def eatSemisTrackSpan(s: SdrCursor, curOpt: Option Span): Option Span =
     if (atTok(s, TkSemi)) {
         match bumpTok(s) {
@@ -1468,6 +1539,7 @@ def parseBlockItemsLoop(
     else {
         let item =
             if (atTok(s, TkLet)) parseLetBlockStmt(s, state, false)?
+            else if (atTok(s, TkDef)) parseLocalDefBlockStmt(s, state)?
             else if (atTok(s, TkDefer)) parseDeferBlockStmt(s, state, false)?
             else BsExpr(parseExprCur(s, state)?);
         if (atTok(s, TkRBrace) || curAtEnd(s)) {
@@ -2861,7 +2933,7 @@ def parseFormDefBody(s: SdrCursor, state: ParseState, vis: Visibility, startSp: 
     } else {
         let valTyOpt = if (tryEatSym(s, ":")) Some(parseAnnotatedTypeExpr(s, state)?) else None;
         let valAnn = match prefixCs {
-            Nil -> match valTyOpt { Some(t) -> Some(ScmMono(t)), None -> None },
+            Nil -> match valTyOpt { Some(t) -> Some(buildConstrainedScheme(Nil, Nil, t)), None -> None },
             _ -> match valTyOpt {
                 Some(t) -> Some(buildConstrainedScheme(Nil, prefixCs, t)),
                 None -> {
@@ -2878,7 +2950,7 @@ def parseFormDefBody(s: SdrCursor, state: ParseState, vis: Visibility, startSp: 
         let _ = eatSym(s, "=")?;
         let val = parseExprCur(s, state)?;
         let annotatedVal = Form { pos: val.pos, ty: val.ty, annot: valAnn, node: val.node };
-        Ok(Def { ident: name, dpos: unionSpan(startSp, val.pos), vis: vis, attrs: Nil, item: ItForm(annotatedVal) })
+        Ok(Def { ident: name, dpos: unionSpan(startSp, val.pos), vis: vis, attrs: [AttrNullary], item: ItForm(annotatedVal) })
     }
 }
 
@@ -3206,7 +3278,7 @@ def parseConceptMethodsLoop(s: SdrCursor, state: ParseState, accRev: List Method
                 };
             let _ = tryEatTok(s, TkComma);
             skipSemis(s)?;
-            parseConceptMethodsLoop(s, state, Cons(MethodDecl { mname: mname, mty: mscm, mdefault: mdefault, mparams: listRev(@paramNamesRev), mpos: mSp }, accRev))
+            parseConceptMethodsLoop(s, state, Cons(MethodDecl { mname: mname, mty: mscm, mdefault: mdefault, mparams: listRev(@paramNamesRev), mIsNullary: false, mpos: mSp }, accRev))
         } else {
             let _ = eatSym(s, ":")?;
             let valTy = parseAnnotatedTypeExpr(s, state)?;
@@ -3219,7 +3291,7 @@ def parseConceptMethodsLoop(s: SdrCursor, state: ParseState, accRev: List Method
                 else None;
             let _ = tryEatTok(s, TkComma);
             skipSemis(s)?;
-            parseConceptMethodsLoop(s, state, Cons(MethodDecl { mname: mname, mty: mscm, mdefault: mdefault, mparams: Nil, mpos: mSp }, accRev))
+            parseConceptMethodsLoop(s, state, Cons(MethodDecl { mname: mname, mty: mscm, mdefault: mdefault, mparams: Nil, mIsNullary: true, mpos: mSp }, accRev))
         }
     } else failMsgHint(
         s,
@@ -3253,7 +3325,7 @@ def parseInstanceImplsLoop(s: SdrCursor, state: ParseState, accRev: List MethodI
             let lam = mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(mps, sig.pfsRetOpt, sig.pfsEffOpt, mbody));
             let _ = tryEatTok(s, TkComma);
             skipSemis(s)?;
-            parseInstanceImplsLoop(s, state, Cons(MethodImpl { implName: mname, implBody: lam }, accRev))
+            parseInstanceImplsLoop(s, state, Cons(MethodImpl { implName: mname, implBody: lam, implIsNullary: false }, accRev))
         } else {
             let mAnn = if (tryEatSym(s, ":")) Some(ScmMono(parseAnnotatedTypeExpr(s, state)?)) else None;
             let _ = eatSym(s, "=")?;
@@ -3261,7 +3333,7 @@ def parseInstanceImplsLoop(s: SdrCursor, state: ParseState, accRev: List MethodI
             let valForm = Form { pos: unionSpan(mSp, rawVal.pos), ty: rawVal.ty, annot: mAnn, node: rawVal.node };
             let _ = tryEatTok(s, TkComma);
             skipSemis(s)?;
-            parseInstanceImplsLoop(s, state, Cons(MethodImpl { implName: mname, implBody: valForm }, accRev))
+            parseInstanceImplsLoop(s, state, Cons(MethodImpl { implName: mname, implBody: valForm, implIsNullary: true }, accRev))
         }
     } else failMsg(s, "expected 'def' or '}' inside instance block")
 }
@@ -3612,6 +3684,7 @@ def stmtsContainDirectTry(stmts: List BlockStmtItem): Bool =
         BsExpr(e) -> formContainsDirectTry(e),
         BsDefer(_, c) -> formContainsDirectTry(c),
         BsLetVar(_, _, v) -> formContainsDirectTry(v),
+        BsLocalDef(_, _, _, v) -> formContainsDirectTry(v),
         BsLetPat(_, _, v) -> formContainsDirectTry(v),
         BsLetElse(_, _, v, e) -> formContainsDirectTry(v) || formContainsDirectTry(e),
     })

@@ -905,9 +905,10 @@ data Triple { a: Int, b: Int, c: Int }
 
 def gCounter: Cell Int = cell 0
 def gInitFn: Int -> Int = {
-    let base = { gCounter <- @gCounter + 10; @gCounter };
-    let unused = { gCounter <- @gCounter + 5; 999 };
-    (x: Int) -> x + base
+    let c = cell 0;
+    let base = { c <- @c + 10; @c };
+    let unused = { c <- @c + 5; 999 };
+    (x: Int) -> x + base + @c
 }
 
 def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
@@ -1139,9 +1140,10 @@ use std.str.{intToStr}
 data Triple { a: Int, b: Int, c: Int }
 def gCounter: Cell Int = cell 0
 def gInitFn: Int -> Int = {
-    let base = { gCounter <- @gCounter + 10; @gCounter };
-    let unused = { gCounter <- @gCounter + 5; 999 };
-    (x: Int) -> x + base
+    let c = cell 0;
+    let base = { c <- @c + 10; @c };
+    let unused = { c <- @c + 5; 999 };
+    (x: Int) -> x + base + @c
 }
 def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))
 def selfRecPass(f: Int -> Int, n: Int): Int = if (n <= 0) 0 else f(n)

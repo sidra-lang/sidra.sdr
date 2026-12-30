@@ -2149,7 +2149,7 @@ def decode_sdrbuild_qdeps(path: Path):
     raw = path.read_bytes()
     nl = raw.index(b"\n")
     hdr = raw[:nl].decode("utf-8").split("\t")
-    assert hdr[0] == "#sdrbuild-v6", f"unexpected header: {hdr}"
+    assert hdr[0] == "#sdrbuild-v9", f"unexpected header: {hdr}"
     buf = raw[nl + 1:]
     pos = 0
     def uvar():
@@ -2471,11 +2471,11 @@ probe_src.write_text(
     "    ctx.mutAutoConceptOk <- Some(cache);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    mapInsert(ctx.mutConceptReg, \"Mark\", ConceptInfo {\n"
     "        conceptName: \"Mark\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: false, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: false, isBuiltinAuto: false,\n"
     "    });\n"
     "    registerInstanceAppend(ctx, mkInst(\"Mark\", \"Int\", Nil, true));\n"
     "    registerInstanceAppend(ctx, mkInst(\"Pod\", \"Inner\", [ConstraintSpec { conceptName: \"Mark\", typeArgs: [TyCon(\"Int\")] }], false));\n"
@@ -2658,7 +2658,7 @@ qprobe.write_text(
     "    ctx.queryLogRev <- Some(qlog);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    let rootName = \"D\" + intToStr(n);\n"
     "    mapInsert(ctx.mutAdtReg, \"D0\", AdtInfo {\n"
@@ -2810,7 +2810,7 @@ mprobe.write_text(
     "    ctx.queryLogRev <- Some(qlog);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    let vs = cell [VariantInfo { vname: \"End\", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: ScmMono(TyVoid) }];\n"
     "    for (b = n) {\n"
@@ -2974,7 +2974,7 @@ mkprobe.write_text(
     "    ctx.queryLogRev <- Some(qlog);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    registerInstanceAppend(ctx, InstanceInfo {\n"
     "        conceptName: \"Pod\", typeParams: Nil, constraints: [ConstraintSpec { conceptName: \"Pod\", typeArgs: [TyCon(\"Int\")] }],\n"
@@ -3141,7 +3141,7 @@ ring_probe.write_text(
     "    ctx.mutAutoConceptOk <- Some(cache);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    for (i = 1) {\n"
     "        if (i <= n) {\n"
@@ -3219,7 +3219,7 @@ ngpairs_probe.write_text(
     "    ctx.mutAutoConceptOk <- Some(cache);\n"
     "    mapInsert(ctx.mutConceptReg, \"Pod\", ConceptInfo {\n"
     "        conceptName: \"Pod\", typeParams: [\"a\"], paramKinds: [KStar], superclasses: Nil, fundeps: Nil, methods: Nil,\n"
-    "        defaultImpls: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
+    "        defaultImpls: mapNew(), nullaryMethods: mapNew(), isAuto: true, isBuiltinAuto: false,\n"
     "    });\n"
     "    for (i = 1) {\n"
     "        if (i <= n) {\n"

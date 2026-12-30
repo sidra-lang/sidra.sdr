@@ -40,7 +40,7 @@ def must_ok(
 
 
 def test_dev_and_release_pruning_and_roots(sidra: str, runtime: str, exe_ext: str) -> None:
-    """Verify --dev and --release prune dead fns/globals while retaining --export, extern C export, extern init, and impure globals."""
+    """Verify --dev and --release prune dead fns/globals while retaining --export, extern C export, extern init, and trapping shadowed globals."""
     src = """use std.str.intToStr
 
 def deadPrivateFn(x: Int): Int = x * 31337
@@ -48,12 +48,9 @@ def deadPureGlobal: Int = 777777
 
 def sideLog: Cell Int = cell 0
 
-def mapNew(): Int = {
-    sideLog <- @sideLog + 10;
-    10
-}
+def mapNew(k: Int): Int = if (k <= 0) 10 else 1 + mapNew(k - 1)
 
-def unreadShadowedImpure: Int = mapNew()
+def unreadShadowedTrap: Int = mapNew(5000)
 
 def ctorHelper(): Int = {
     sideLog <- @sideLog + 5;
@@ -86,7 +83,7 @@ def main(): Void = printLn("LOG:" + intToStr(@sideLog))
             assert "c_exported_early_dce" in ir, f"[{mode_name}] extern C export must be retained"
             assert "keepViaExportFlag" in ir, f"[{mode_name}] --export root must be retained"
             assert "myInitCtor" in ir, f"[{mode_name}] extern init ctor must be retained"
-            assert "unreadShadowedImpure" in ir, f"[{mode_name}] user-shadowed mapNew impure global must be retained"
+            assert "unreadShadowedTrap" in ir, f"[{mode_name}] user-shadowed mapNew trapping global must be retained"
 
             out_bin = Path(td) / f"roots_{mode_name}{exe_ext}"
             must_ok(
@@ -94,7 +91,7 @@ def main(): Void = printLn("LOG:" + intToStr(@sideLog))
                 [sidra, "build", *opt_flags, "--no-project", "--no-cache", "--runtime", runtime, "--export", "keepViaExportFlag", str(p), "-o", str(out_bin)],
             )
             run = must_ok(f"{mode_name}_run", [str(out_bin)])
-            assert run.stdout.strip() == "LOG:15", f"[{mode_name}] expected LOG:15, got {run.stdout!r}"
+            assert run.stdout.strip() == "LOG:5", f"[{mode_name}] expected LOG:5, got {run.stdout!r}"
 
 
 def test_nomain_and_static_archive_dev_release(sidra: str, runtime: str) -> None:
@@ -325,7 +322,6 @@ def test_incremental_dev_pruned_global_dep_invalidation(sidra: str, runtime: str
     # 1. Core effect matrix (printLn, panic, trapping div, --contracts=check, recursion, pure control)
     #    plus warm no-edit rebuild (`project_hit=1`) and `--no-cache` parity across JOBS=1/4.
     cases = [
-        ("print", '{ printLn("INIT"); x + 1 }', False, "INIT\nMAIN", False),
         ("panic", 'if (x == 2) panic("INIT_TRAP") else x + 1', False, None, False),
         ("div", "10 / (x - 2)", False, None, False),
         ("contract", "{ assert(x != 2); x + 1 }", True, None, False),
@@ -430,17 +426,17 @@ def test_incremental_dev_pruned_global_dep_invalidation(sidra: str, runtime: str
                 alpha_v1 = init_fn + g_decl + live_fn
 
             if kind == "mapNew":
-                alpha_v2 = alpha_v1.replace("def mapNew(x: Int): Int = x + 1", 'def mapNew(x: Int): Int = { printLn("INIT"); x + 1 }')
+                alpha_v2 = alpha_v1.replace("def mapNew(x: Int): Int = x + 1", 'def mapNew(x: Int): Int = if (x == 2) panic("INIT_TRAP") else x + 1')
             elif kind == "simultaneous":
                 alpha_v2 = (
                     alpha_v1
-                    .replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = { printLn("INIT"); x + 1 }')
+                    .replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = if (x == 2) panic("INIT_TRAP") else x + 1')
                     .replace("pub def compute(x: Int): Int = x + 1", "pub def compute(x: Int): Int = x + 2")
                 )
             elif kind == "sibling_pure":
                 alpha_v2 = alpha_v1.replace("pub def compute(x: Int): Int = x + 1", "pub def compute(x: Int): Int = x + 2")
             else:
-                alpha_v2 = alpha_v1.replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = { printLn("INIT"); x + 1 }')
+                alpha_v2 = alpha_v1.replace("def setup(x: Int): Int = x + 1", 'def setup(x: Int): Int = if (x == 2) panic("INIT_TRAP") else x + 1')
 
             (src / "main.sdr").write_text(main_src, encoding="utf-8")
             alpha_p = src / "alpha.sdr"
@@ -456,13 +452,14 @@ def test_incremental_dev_pruned_global_dep_invalidation(sidra: str, runtime: str
 
             alpha_p.write_text(alpha_v2, encoding="utf-8")
             b_edit = must_ok(f"var_{kind}_edit", [sidra, "build", "--dev", "--runtime", runtime, "-o", str(out_bin)], cwd=str(root), env_extra=env)
-            got = must_ok(f"var_{kind}_edit_run", [str(out_bin)]).stdout.strip()
             if kind == "sibling_pure":
+                got = must_ok(f"var_{kind}_edit_run", [str(out_bin)]).stdout.strip()
                 assert "dev_fast_hit=1" in b_edit.stderr, f"[var_{kind}] pure sibling edit should keep dev_fast_hit=1, stderr:\n{b_edit.stderr}"
                 assert got == "MAIN", f"[var_{kind}] expected MAIN, got {got!r}"
             else:
-                assert "dev_fast_hit=1" not in b_edit.stderr, f"[var_{kind}] impure pruned-global dep must not hit dev_fast_hit=1, stderr:\n{b_edit.stderr}"
-                assert got == "INIT\nMAIN", f"[var_{kind}] expected INIT\\nMAIN, got {got!r}"
+                assert "dev_fast_hit=1" not in b_edit.stderr, f"[var_{kind}] trapping pruned-global dep must not hit dev_fast_hit=1, stderr:\n{b_edit.stderr}"
+                r_edit = run_cmd([str(out_bin)])
+                assert r_edit.returncode != 0, f"[var_{kind}] expected non-zero trap exit, got rc=0 out={r_edit.stdout!r}"
 
 
 def test_order_and_jobs_invariance(sidra: str) -> None:
