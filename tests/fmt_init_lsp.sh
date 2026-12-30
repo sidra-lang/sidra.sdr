@@ -12,6 +12,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+if [ -n "${SIDRA_RUNTIME:-}" ] && [ -f "$SIDRA_RUNTIME" ]; then
+    SIDRA_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+    export SIDRA_RUNTIME
+fi
 PASS=0
 
 # Fully isolate Git environment so hooks and `git init` never touch the caller's repo or config.
@@ -213,6 +217,100 @@ if grep -q 'exit done {' "$TMP_DIR/p1_exit_block_fmt.sdr"; then
     exit 1
 fi
 
+# R2 P1-1 regression (c): `for x in if (go) [1, 2] else exit done` with two blocks
+cat > "$TMP_DIR/r2_p1_for_two.sdr" << 'EOF'
+def work(go: Bool): Void = boundary done {
+  for x in if (go) [1, 2] else exit done
+  {
+    printLn("body")
+  }
+  {
+    printLn("after")
+  }
+}
+
+def main(): Void = {
+  work(true);
+  work(false)
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r2_p1_for_two.sdr" >/dev/null
+R2_TWO_ORIG="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_for_two.sdr)"
+"$SIDRA_ABS" fmt --stdout "$TMP_DIR/r2_p1_for_two.sdr" > "$TMP_DIR/r2_p1_for_two_fmt.sdr"
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r2_p1_for_two_fmt.sdr" >/dev/null
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r2_p1_for_two_fmt.sdr"
+R2_TWO_FMT="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_for_two_fmt.sdr)"
+if [ "$R2_TWO_ORIG" != "$R2_TWO_FMT" ]; then
+    echo "FAIL [r2_p1_for_two]: orig='$R2_TWO_ORIG' fmt='$R2_TWO_FMT'" >&2
+    exit 1
+fi
+if grep -q 'exit done {' "$TMP_DIR/r2_p1_for_two_fmt.sdr"; then
+    echo "FAIL [r2_p1_for_two_folded]: for body folded onto 'exit done'" >&2
+    exit 1
+fi
+
+# R2 P1-1 regression (d): `for x in if (go) [1, 2] else exit done` with single block
+cat > "$TMP_DIR/r2_p1_for_one.sdr" << 'EOF'
+def work(go: Bool): Void = boundary done {
+  for x in if (go) [1, 2] else exit done
+  {
+    printLn("body")
+  }
+}
+
+def main(): Void = {
+  work(true);
+  work(false)
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r2_p1_for_one.sdr" >/dev/null
+R2_ONE_ORIG="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_for_one.sdr)"
+"$SIDRA_ABS" fmt --stdout "$TMP_DIR/r2_p1_for_one.sdr" > "$TMP_DIR/r2_p1_for_one_fmt.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r2_p1_for_one_fmt.sdr"
+R2_ONE_FMT="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_for_one_fmt.sdr)"
+if [ "$R2_ONE_ORIG" != "$R2_ONE_FMT" ]; then
+    echo "FAIL [r2_p1_for_one]: orig='$R2_ONE_ORIG' fmt='$R2_ONE_FMT'" >&2
+    exit 1
+fi
+
+# R2 P1-1 regression (e): `match ... else exit done` followed by match body
+cat > "$TMP_DIR/r2_p1_match_exit.sdr" << 'EOF'
+def work(stop: Bool): Void = boundary done {
+  match if (stop) printLn("going") else exit done
+  {
+    _ -> printLn("body"),
+  }
+}
+
+def main(): Void = {
+  work(true);
+  work(false)
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r2_p1_match_exit.sdr" >/dev/null
+R2_MATCH_ORIG="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_match_exit.sdr)"
+"$SIDRA_ABS" fmt --stdout "$TMP_DIR/r2_p1_match_exit.sdr" > "$TMP_DIR/r2_p1_match_exit_fmt.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r2_p1_match_exit_fmt.sdr"
+R2_MATCH_FMT="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project r2_p1_match_exit_fmt.sdr)"
+if [ "$R2_MATCH_ORIG" != "$R2_MATCH_FMT" ]; then
+    echo "FAIL [r2_p1_match_exit]: orig='$R2_MATCH_ORIG' fmt='$R2_MATCH_FMT'" >&2
+    exit 1
+fi
+
+# R2 P2-1 regression: top-level script standalone block must NOT fold onto previous `def` line
+cat > "$TMP_DIR/r2_p2_script_block.sdr" << 'EOF'
+def work(): Void = printLn("start")
+{
+  work()
+}
+EOF
+"$SIDRA_ABS" fmt --stdout "$TMP_DIR/r2_p2_script_block.sdr" > "$TMP_DIR/r2_p2_script_block_fmt.sdr"
+if grep -q 'printLn("start") {' "$TMP_DIR/r2_p2_script_block_fmt.sdr"; then
+    echo "FAIL [r2_p2_script_block_folded]: standalone top-level block folded onto def line" >&2
+    exit 1
+fi
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r2_p2_script_block_fmt.sdr"
+
 # P1-1 regression (b): call followed by newline-separated standalone `{ ... }` must NOT fold
 cat > "$TMP_DIR/p1_stmt_block.sdr" << 'EOF'
 def main(): Void = {
@@ -357,7 +455,34 @@ git -C "$APP_DIR" add -- "src/-dash.sdr"
 git -C "$APP_DIR" reset -q -- "src/-dash.sdr"
 rm -f "$APP_DIR/src/-dash.sdr"
 
-# (e) Cleanly staged dirty file is formatted and re-staged on actual `git commit`
+# (e) R2 P1-2: `--assume-unchanged` (`h`) and `--skip-worktree` (`S`) MUST fail preflight with zero worktree rewrite
+for flag in --assume-unchanged --skip-worktree; do
+    FLAG_DIR="$TMP_DIR/flag_${flag#--}"
+    "$SIDRA_ABS" init "$FLAG_DIR" >/dev/null
+    git -C "$FLAG_DIR" config user.email "test@example.com"
+    git -C "$FLAG_DIR" config user.name "Sidra Test"
+    printf 'def f(): Int = 0\n' > "$FLAG_DIR/a.sdr"
+    git -C "$FLAG_DIR" add a.sdr
+    (cd "$FLAG_DIR" && PATH="$HOOK_BIN:$PATH" git commit -q -m "initial")
+    printf 'def f():Int=1\n' > "$FLAG_DIR/a.sdr"
+    git -C "$FLAG_DIR" add a.sdr
+    git -C "$FLAG_DIR" update-index "$flag" a.sdr
+    printf 'def localChange():Int=2\n' >> "$FLAG_DIR/a.sdr"
+    WT_BEFORE="$(cat "$FLAG_DIR/a.sdr")"
+    IDX_BEFORE="$(git -C "$FLAG_DIR" show ':a.sdr')"
+    if (cd "$FLAG_DIR" && PATH="$HOOK_BIN:$PATH" git commit -q -m "should fail" >/dev/null 2>&1); then
+        echo "FAIL [r2_p1_2_${flag}]: commit should have been blocked by pre-commit hook" >&2
+        exit 1
+    fi
+    WT_AFTER="$(cat "$FLAG_DIR/a.sdr")"
+    IDX_AFTER="$(git -C "$FLAG_DIR" show ':a.sdr')"
+    if [ "$WT_BEFORE" != "$WT_AFTER" ] || [ "$IDX_BEFORE" != "$IDX_AFTER" ]; then
+        echo "FAIL [r2_p1_2_${flag}_mutated]: hook rewrote worktree or index under $flag" >&2
+        exit 1
+    fi
+done
+
+# (f) Cleanly staged dirty file is formatted and re-staged on actual `git commit`
 cat > "$APP_DIR/src/main.sdr" << 'EOF'
 def main(): Void =
 {
@@ -391,6 +516,37 @@ if [ -n "$(ls -A "$SHARED_HOOKS")" ]; then
     exit 1
 fi
 
+# R2 P1-3: dangling symlink at .git/hooks/pre-commit pointing into parent repo MUST NOT create target file
+DANGLING_OUTER="$TMP_DIR/dangling_outer"
+mkdir -p "$DANGLING_OUTER/nested"
+git -C "$DANGLING_OUTER" init -q
+git -C "$DANGLING_OUTER/nested" init -q
+ln -s "$DANGLING_OUTER/.git/hooks/pre-commit" "$DANGLING_OUTER/nested/.git/hooks/pre-commit"
+"$SIDRA_ABS" init "$DANGLING_OUTER/nested" >/dev/null
+if [ -e "$DANGLING_OUTER/.git/hooks/pre-commit" ] || [ -L "$DANGLING_OUTER/.git/hooks/pre-commit" ]; then
+    echo "FAIL [r2_p1_3_dangling_symlink]: sidra init wrote through dangling pre-commit symlink into parent repo" >&2
+    exit 1
+fi
+
+# R2 P1-5: fresh `sidra init` in a dir with existing `tests/main.sdr` MUST NOT create shadowing `tests/spec.sdr`
+EXISTING_TEST_DIR="$TMP_DIR/existing_test_app"
+mkdir -p "$EXISTING_TEST_DIR/tests"
+printf 'def main(): Int = 1\n' > "$EXISTING_TEST_DIR/tests/main.sdr"
+"$SIDRA_ABS" init "$EXISTING_TEST_DIR" >/dev/null
+if [ -e "$EXISTING_TEST_DIR/tests/spec.sdr" ]; then
+    echo "FAIL [r2_p1_5_shadowed_spec]: sidra init created tests/spec.sdr over existing tests/main.sdr" >&2
+    exit 1
+fi
+LIST_OUT="$(cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test --list)"
+if ! printf '%s\n' "$LIST_OUT" | grep -q 'tests/main.sdr'; then
+    echo "FAIL [r2_p1_5_test_list]: expected tests/main.sdr in test --list, got: $LIST_OUT" >&2
+    exit 1
+fi
+if (cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test >/dev/null 2>&1); then
+    echo "FAIL [r2_p1_5_test_exit]: expected existing failing tests/main.sdr to fail sidra test" >&2
+    exit 1
+fi
+
 # Library starter kit + P1-5 re-run preserves existing library entry & diagnostics
 LIB_DIR="$TMP_DIR/starter_lib"
 "$SIDRA_ABS" init --lib "$LIB_DIR" >/dev/null
@@ -417,5 +573,41 @@ fi
 
 echo "PASS [init_starter_kit]: app/--lib layout, [lints], AGENTS.md, scoped git hook, P1-2/3/4/5, sh -n, & fmt/check verified"
 PASS=$((PASS + 1))
+
+# ============================================================================
+# 3. Persistent negative mutants for verified fmt / init / LSP kernels
+# ============================================================================
+if command -v z3 >/dev/null 2>&1 || command -v bitwuzla >/dev/null 2>&1; then
+    REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+    "$PYTHON" - "$SIDRA_ABS" "$REPO_ROOT" << 'PY'
+import pathlib, subprocess, sys, tempfile
+
+sidra = sys.argv[1]
+root = pathlib.Path(sys.argv[2])
+cases = [
+    ("src/fmt/kernel.sdr", "    && !newlineSensitive\n", "", "shouldFoldLeadingLBrace", "fmt_nl_guard"),
+    ("src/fmt/kernel.sdr", "    && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
+    ("src/fmt/kernel.sdr", "    && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
+    ("src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing\n", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
+    ("src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
+    ("src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
+    ("src/pkg/init_kernel.sdr", "&& !hasExistingDiscoverableTest ", "", "shouldCreateStarterTest", "init_test_existing"),
+    ("src/pkg/init_kernel.sdr", "&& testDiscoveryOk", "", "shouldCreateStarterTest", "init_test_discovery_ok"),
+    ("src/pkg/init_kernel.sdr", "else if (code == 3) FekSymlink", "else if (code == 3) FekMissing", "classifyLstatKind", "init_lstat_symlink"),
+    ("src/lsp/protocol.sdr", "else if (b == 13 || b == 10) (1, line + 1, 0)", "else if (b == 10) (1, line + 1, 0)", "lspAdvancePosStep", "lsp_cr_newline"),
+]
+with tempfile.TemporaryDirectory() as td:
+    for rel, needle, repl, fn, label in cases:
+        raw = (root / rel).read_text(encoding="utf-8")
+        mut = raw.replace(needle, repl, 1)
+        assert mut != raw, f"mutant needle missing for {label}"
+        mp = pathlib.Path(td) / f"{label}.sdr"
+        mp.write_text(mut, encoding="utf-8")
+        r = subprocess.run([sidra, "verify", "--no-cache", "--no-project", "--fn", fn, str(mp)], capture_output=True, text=True)
+        assert r.returncode != 0, f"mutant {label} unexpectedly passed!\n{r.stdout}\n{r.stderr}"
+print("PASS [kernel_mutants]: 10/10 negative mutants refuted")
+PY
+    PASS=$((PASS + 1))
+fi
 
 echo "PASS [fmt_init_lsp]: all $PASS regression checks passed!"

@@ -30,9 +30,10 @@ use lexer.{
     tokenizeLossless
 }
 use diag.{diagReset, diagRegisterFile}
-use parser.parseFileModuleInFile
+use parser.{parseFileModuleInFile, parseFileModuleForFmt}
 use pkg.findProjectRoot
 use host_path.collectSdrFilesRec
+use fmt.ast_eq.astFileModulesStructEq
 use fmt.kernel.{
     FmtBraceAnchor, FbaHeaderBody, FbaStandalone, FbaUnknown,
     fmtIndentColumns, shouldFoldLeadingLBrace
@@ -1236,8 +1237,11 @@ def collectFoldableInForm(
         // Never mark a sibling block following a newline-terminated `exit label`.
         collectFoldableInForm(toks, tokIdxMap, out, val)
     },
-    ExLet(_, rhs, body) -> {
-        markBlockStart(toks, tokIdxMap, out, rhs);
+    ExLet(vd, rhs, body) -> {
+        // Synthetic `.script_last` binding wraps a top-level standalone expression/block.
+        if (vd.vname != ".script_last") {
+            markBlockStart(toks, tokIdxMap, out, rhs)
+        };
         collectFoldableInForm(toks, tokIdxMap, out, rhs);
         collectFoldableInForm(toks, tokIdxMap, out, body)
     },
@@ -1384,8 +1388,18 @@ def collectFoldableLBraces(toks: Vec LosslessTok, fm: FileModule): Map Int Bool 
                     }
                 },
                 ItForm(f) -> {
-                    markBlockStart(toks, tokIdxMap, out, f);
-                    collectFoldableInForm(toks, tokIdxMap, out, f)
+                    // Do not treat top-level script synthesis (`d.dpos.start == f.pos.start` at `{`)
+                    // as a function header owning the first standalone block (P2-1).
+                    let isSynthScript = d.dpos.start == f.pos.start && tokRawAt(toks, tokIdxMap, d.dpos.start) == "{";
+                    if (isSynthScript) {
+                        match f.node {
+                            ExAbs(_, _, _, body) -> collectFoldableInForm(toks, tokIdxMap, out, body),
+                            _ -> collectFoldableInForm(toks, tokIdxMap, out, f),
+                        }
+                    } else {
+                        markBlockStart(toks, tokIdxMap, out, f);
+                        collectFoldableInForm(toks, tokIdxMap, out, f)
+                    }
                 },
                 ItAlias(_, _) -> (),
                 ItExtern(_, _, _, _) -> (),
@@ -1406,7 +1420,8 @@ def lineStartsWithLeadingLBrace(line: Vec LosslessTok): Bool =
 def foldLeadingBraceLines(
     lines: Vec (Vec LosslessTok),
     hasAst: Bool,
-    foldableLBraces: Map Int Bool
+    foldableLBraces: Map Int Bool,
+    nlGuards: Map Int Bool
 ): Vec (Vec LosslessTok) = {
     let out: Vec (Vec LosslessTok) = vecNew();
     let emptyLine: Vec LosslessTok = vecNew();
@@ -1420,15 +1435,18 @@ def foldLeadingBraceLines(
                 else {
                     let prev = vecGetOr(out, outLen - 1, emptyLine);
                     let curStartsBrace = lineStartsWithLeadingLBrace(cur);
+                    let curStartOff = if (curStartsBrace) vecGetOr(cur, 0, emptyFTok()).ltStart else -1;
+                    let newlineSensitive = curStartsBrace && mapContains(nlGuards, curStartOff);
                     let anchor =
                         if (!hasAst) FbaUnknown
-                        else if (curStartsBrace && mapContains(foldableLBraces, vecGetOr(cur, 0, emptyFTok()).ltStart)) FbaHeaderBody
+                        else if (curStartsBrace && mapContains(foldableLBraces, curStartOff)) FbaHeaderBody
                         else FbaStandalone;
                     shouldFoldLeadingLBrace(
                         vecLen(prev) > 0,
                         isCommentOnlyLine(prev),
                         lineEndsWithLineComment(prev),
                         lineStartsWithContractClause(prev),
+                        newlineSensitive,
                         anchor,
                         curStartsBrace
                     )
@@ -1467,13 +1485,16 @@ def nextCodeLineFirstTok(lines: Vec (Vec LosslessTok), fromIdx: Int): Option Los
     found
 }
 
-def formatSourceWithModule(src: String, fmOpt: Option FileModule): String = {
+def formatSourceWithModule(
+    src: String,
+    parsedOpt: Option (FileModule, Map Int Bool)
+): String = {
     let toks = lexForFmt(src);
-    let (hasAst, foldableLBraces) = match fmOpt {
-        Some(fm) -> (true, collectFoldableLBraces(toks, fm)),
-        None -> (false, mapNew()),
+    let (hasAst, foldableLBraces, nlGuards) = match parsedOpt {
+        Some((fm, guards)) -> (true, collectFoldableLBraces(toks, fm), guards),
+        None -> (false, mapNew(), mapNew()),
     };
-    let lines = foldLeadingBraceLines(splitAndNormalizeLines(toks), hasAst, foldableLBraces);
+    let lines = foldLeadingBraceLines(splitAndNormalizeLines(toks), hasAst, foldableLBraces, nlGuards);
     let total = vecLen(lines);
     if (total == 0) ""
     else {
@@ -1727,25 +1748,33 @@ def collectTargetFiles(paths: List String): Result (List String) String = {
 }
 
 /// Format a syntactically valid Sidra source string canonically.
-pub def formatSource(src: String): String = {
-    let fmOpt = match parseFileModuleInFile(src, Nil, 0) {
-        Ok(fm) -> Some(fm),
-        Err(_) -> None,
-    };
-    formatSourceWithModule(src, fmOpt)
-}
+/// Falls back to indentation-only (no brace folding) if parsing fails or if
+/// folding would change AST structure.
+pub def formatSource(src: String): String =
+    match parseFileModuleForFmt(src, 0) {
+        Err(_) -> formatSourceWithModule(src, None),
+        Ok((fm, guards)) -> {
+            let candidate = formatSourceWithModule(src, Some((fm, guards)));
+            match parseFileModuleInFile(candidate, Nil, 0) {
+                Ok(fm2) if (astFileModulesStructEq(fm, fm2)) -> candidate,
+                _ -> formatSourceWithModule(src, None),
+            }
+        },
+    }
 
-/// Parse, format, and re-verify a Sidra source string.
-/// Returns `Err` if either the input or formatted output fails to parse.
+/// Parse, format, and re-verify both syntax and span-erasing AST equivalence.
+/// Returns `Err` if the input or formatted output fails to parse or changes AST structure.
 pub def formatSourceChecked(path: String, src: String): Result String String = {
     diagReset();
     let fid = diagRegisterFile(path, src);
-    let fm = parseFileModuleInFile(src, Nil, fid)?;
-    let formatted = formatSourceWithModule(src, Some(fm));
+    let (fm, guards) = parseFileModuleForFmt(src, fid)?;
+    let formatted = formatSourceWithModule(src, Some((fm, guards)));
     diagReset();
     let fid2 = diagRegisterFile(path, formatted);
     match parseFileModuleInFile(formatted, Nil, fid2) {
-        Ok(_) -> Ok(formatted),
+        Ok(fm2) ->
+            if (astFileModulesStructEq(fm, fm2)) Ok(formatted)
+            else Err("internal formatter error: formatted output for '" + path + "' changed AST structure"),
         Err(e) -> Err("internal formatter error: formatted output for '" + path + "' failed to parse:\n" + e),
     }
 }
