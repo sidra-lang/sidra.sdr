@@ -9,13 +9,22 @@ use std.option.{Option, Some, None}
 use std.control.len
 use std.str.intToStr
 use std.conc.{Task, MVar, spawn, await, waitAll, mvarNew, mvarPut, mvarTake}
+use sys.ffi.{foreignAlloc, foreignNew, withForeign, fnPtrTyped, fnPtrRaw, ptrFromInt, toInt, byteAt, setByte}
 use sys.rc.{markImmortal, liveBytes, pendingDropCount, trim}
+use sys.env.getEnv
 use sys.time.sleepMs
 use sys.io.print
 
 data StCycleNode {
     scNext: Cell (Option StCycleNode),
     scTail: List Int,
+}
+
+def reentrantFinalizer(p: Ptr): Void = {
+    let x = byteAt(p, 0);
+    let child = spawn(() -> x + 1);
+    let y = await(child);
+    setByte(p, 0, x + y)
 }
 
 data SnapTree {
@@ -177,7 +186,7 @@ def main(): Void = {
 
     // 4. Quiescent MT -> Immortal transition: publish `sharedMt2` across a thread so every node
     //    is MT (`rc < 0`), wait until all worker threads have joined (`mt_active_count == 0`),
-    //    call `markImmortal(sharedMt2)` while strictly quiescent, then hammer concurrently across 4 threads.
+    //    call `markImmortal(sharedMt2)` while strictly quiescent, then read concurrently across 4 threads.
     let arr3 = arrayNew(8, "");
     let k = cell 0;
     while (@k < 8) {
@@ -223,37 +232,56 @@ def main(): Void = {
     };
 
     // 5. Elastic-worker retirement & fire-and-forget teardown quiescence regression:
-    //    Spawn a fire-and-forget task that allocates a 2000-node list (exceeding the default
-    //    1024 deferred-drop step budget) attached to a shared MT tail AND an ST cycle pointing
-    //    to the same tail; verify the worker drains both drop_q and purple_buf BEFORE releasing
-    //    `mt_active_count`, leaving 0 pending drops on parked workers and zero data race when
-    //    the elastic worker retires while main performs quiescent `markImmortal` + reads.
-    let rGate: MVar Int = mvarNew(0);
-    let rSignal: MVar Int = mvarNew(0);
-    let rRelease: MVar Int = mvarNew(0);
-    let rShared = [mvarTake(rGate), mvarTake(rSignal)];
-    let _ = mvarTake(rRelease);
-    let rFirst = spawn(() -> mvarTake(rRelease));
-    let _ = spawn(() -> {
-        let n = mvarTake(rGate);
-        let xs = for (ri = 0, ys = rShared) {
-            if (ri < n) continue(ri + 1, Cons(ri, ys)) else ys
-        };
-        let cycA = StCycleNode { scNext: cell None, scTail: rShared };
-        let cycB = StCycleNode { scNext: cell Some(cycA), scTail: rShared };
-        cycA.scNext <- Some(cycB);
-        mvarPut(rSignal, n);
-        xs
+    //    Requires >= 2 max workers (worker 1 holds `rRelease` so worker 2 spawns elastically).
+    //    Skipped only when explicitly constrained to `SIDRA_MAX_THREADS=1` (used for Part 6).
+    let (rCount, rFirstVal, rPending, rTailLen) = match getEnv("SIDRA_MAX_THREADS") {
+        Some("1") -> (2000, 1, 0, 2),
+        _ -> {
+            let rGate: MVar Int = mvarNew(0);
+            let rSignal: MVar Int = mvarNew(0);
+            let rRelease: MVar Int = mvarNew(0);
+            let rShared = [mvarTake(rGate), mvarTake(rSignal)];
+            let _ = mvarTake(rRelease);
+            let rFirst = spawn(() -> mvarTake(rRelease));
+            let _ = spawn(() -> {
+                let n = mvarTake(rGate);
+                let xs = for (ri = 0, ys = rShared) {
+                    if (ri < n) continue(ri + 1, Cons(ri, ys)) else ys
+                };
+                let cycA = StCycleNode { scNext: cell None, scTail: rShared };
+                let cycB = StCycleNode { scNext: cell Some(cycA), scTail: rShared };
+                cycA.scNext <- Some(cycB);
+                mvarPut(rSignal, n);
+                xs
+            });
+            mvarPut(rGate, 2000);
+            let rc0 = mvarTake(rSignal);
+            sleepMs(80);
+            mvarPut(rRelease, 1);
+            let rf0 = await(rFirst);
+            let rp0 = await(spawn(() -> pendingDropCount()));
+            markImmortal(rShared);
+            sleepMs(350);
+            (rc0, rf0, rp0, len(rShared))
+        },
+    };
+
+    // 6. Re-entrant ForeignPtr finalizer spawning and awaiting a nested task on a single worker:
+    //    Verifies `rc_quiesce_thread_queues` defers cleanly when `drop_draining != 0` instead of
+    //    looping while the outer drain frame completes after the finalizer returns.
+    let reentBacking = foreignAlloc(8);
+    let reentRawAddr = withForeign(reentBacking, p -> {
+        setByte(p, 0, 42);
+        toInt(p)
     });
-    mvarPut(rGate, 2000);
-    let rCount = mvarTake(rSignal);
-    sleepMs(80);
-    mvarPut(rRelease, 1);
-    let rFirstVal = await(rFirst);
-    let rPending = await(spawn(() -> pendingDropCount()));
-    markImmortal(rShared);
-    sleepMs(350);
-    let rTailLen = len(rShared);
+    let reentOuter = await(spawn(() -> match ptrFromInt(reentRawAddr) {
+        Some(raw) -> {
+            let fp = foreignNew(raw, fnPtrRaw(fnPtrTyped(reentrantFinalizer)), 0);
+            withForeign(fp, p -> byteAt(p, 0))
+        },
+        None -> 0,
+    }));
+    let reentFinal = withForeign(reentBacking, p -> byteAt(p, 0));
 
     if (@total == 4 * 64 * (expectedOne + 1)
         && mutSum > 0
@@ -265,9 +293,11 @@ def main(): Void = {
         && rCount == 2000
         && rFirstVal == 1
         && rPending == 0
-        && rTailLen == 2) {
+        && rTailLen == 2
+        && reentOuter == 42
+        && reentFinal == 85) {
         print("MARK_IMMORTAL_SAN_OK")
     } else {
-        print("MARK_IMMORTAL_SAN_FAIL:" + intToStr(@total) + ":" + intToStr(mutDelta) + ":" + intToStr(@mtTotal) + ":" + intToStr(@qTotal) + ":" + intToStr(rPending))
+        print("MARK_IMMORTAL_SAN_FAIL:" + intToStr(@total) + ":" + intToStr(mutDelta) + ":" + intToStr(@mtTotal) + ":" + intToStr(@qTotal) + ":" + intToStr(rPending) + ":" + intToStr(reentFinal))
     }
 }

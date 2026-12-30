@@ -1240,4 +1240,18 @@ if [ "$OUT_MI_RETIRE_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
 fi
 echo "PASS [tsan_rc_mark_immortal_retire]: $OUT_MI_RETIRE_TSAN (TSan elastic worker retirement + fire-and-forget quiescence)"
 
+OUT_MI_REENT_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/san_rc_mark_immortal_asan")"
+if [ "$OUT_MI_REENT_ASAN" != "MARK_IMMORTAL_SAN_OK" ]; then
+    echo "FAIL [asan_rc_mark_immortal_reenter]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_REENT_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_rc_mark_immortal_reenter]: $OUT_MI_REENT_ASAN (ASan+UBSan single-worker re-entrant finalizer spawn+await)"
+
+OUT_MI_REENT_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/san_rc_mark_immortal_tsan")"
+if [ "$OUT_MI_REENT_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
+    echo "FAIL [tsan_rc_mark_immortal_reenter]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_REENT_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_rc_mark_immortal_reenter]: $OUT_MI_REENT_TSAN (TSan single-worker re-entrant finalizer spawn+await)"
+
 echo "All ASan + UBSan + TSan pure Perceus RC runtime & LLVM IR stress checks passed with zero diagnostics!"
