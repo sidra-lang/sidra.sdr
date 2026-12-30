@@ -24666,8 +24666,10 @@ if ! cmp -s "$T88_ROOT/mlit_warm.err" "$T88_ROOT/mlit_cold.err"; then
     diff -u "$T88_ROOT/mlit_cold.err" "$T88_ROOT/mlit_warm.err" >&2 || true
     exit 1
 fi
-if [ -f "$T88_ROOT/shared_cache/stat_v1.idx" ]; then
-    printf 'corrupted-stat-index-payload\n' > "$T88_ROOT/shared_cache/stat_v1.idx"
+if [ -d "$T88_ROOT/shared_cache/stat_v2" ]; then
+    for sf in "$T88_ROOT/shared_cache/stat_v2"/*/st_*.idx; do
+        [ -f "$sf" ] && printf 'invalid-stat-index-payload\n' > "$sf"
+    done
     (cd "$T88_ROOT/wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" check >/dev/null 2>&1)
 fi
 
@@ -35829,11 +35831,13 @@ if os.name == "posix":
         uenv = dict(os.environ, SIDRA_CACHE_DIR=str(umask_cache), SIDRA_HOME=str(umask_home), SIDRA_JOBS="1")
         ur = subprocess.run([sidra, "check", "--json"], cwd=proj, env=uenv, preexec_fn=lambda m=uval: os.umask(m), text=True, capture_output=True)
         assert ur.returncode == 0, f"umask test failed ({oct(uval)}): {ur.stderr}"
-        idx = umask_cache / "stat_v1.idx"
-        assert idx.exists(), f"missing stat_v1.idx at {idx}"
-        assert marker in idx.read_bytes(), f"expected {marker!r} recorded in {idx}"
-        got_mode = stat.S_IMODE(idx.stat().st_mode)
-        assert got_mode == exp_mode, f"stat_v1.idx mode mismatch under umask {oct(uval)}: got {oct(got_mode)}, expected {oct(exp_mode)}"
+        stat_root = umask_cache / "stat_v2"
+        shards = sorted(stat_root.glob("*/st_*.idx")) if stat_root.is_dir() else []
+        assert shards, f"missing stat_v2 shard files under {stat_root}"
+        matched = [p for p in shards if marker in p.read_bytes()]
+        assert matched, f"expected {marker!r} recorded in one of {shards}"
+        got_mode = stat.S_IMODE(matched[0].stat().st_mode)
+        assert got_mode == exp_mode, f"stat_v2 shard mode mismatch under umask {oct(uval)}: got {oct(got_mode)}, expected {oct(exp_mode)}"
 
 print("PR191_P0_P1_REGRESSIONS_OK")
 PYEOF

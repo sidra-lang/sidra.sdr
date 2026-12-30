@@ -10,7 +10,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapRemove, mapClear, mapContains, mapEntries, mapKeys, mapForEach, mapLen}
 use std.vec.{vecToList}
-use par_pool.{computeChunkLayout, parMapChunksWithInit, immortalizeParReadOnly}
+use par_pool.{parBatchWavePlan, parMapChunksWithInit, immortalizeParReadOnly}
 use host_ffi.resolveWorkerMaxJobs
 use builtins.{isFreestandingMode}
 use ast.{sortUniqueStrings, anyChild}
@@ -100,14 +100,8 @@ data ParPerceusSnapshot {
     ppsFnNames: List String,
     ppsRecAdts: List String,
     ppsInlineCycleAdts: List String,
-    ppsFnStackVars: List (String, List String),
-    ppsFnScopedAllocs: List (String, List (String, ScopedAllocPlan)),
-    ppsRegionScopes: List (String, List (String, ScopeRegion)),
-    ppsContainerPlans: List (String, FrozenContainerPlan),
     ppsRegionCallees: List (String, ScopeRegion),
     ppsInlineSpecs: List (String, InlineCellAdtSpec),
-    ppsInlineDeferredCells: List (String, List String),
-    ppsFnHasStack: List String,
     ppsGlobalDeepImm: List (String, Bool),
     ppsGlobalNonSend: List (String, Bool),
     ppsMtReachable: Option (List String),
@@ -120,42 +114,96 @@ data ParPerceusSnapshot {
     ppsIsIncDev: Bool,
     ppsHasL3Eff: Bool,
     ppsFnParamModes: List (String, List BorrowMode),
-    ppsFnPinnedBorrowed: List (String, List Bool),
     ppsClosureEntries: List String,
     ppsFnWritesRcCell: List String,
     ppsCyclicFns: List String,
-    ppsFnDirectLocalCells: List (String, List String),
+    ppsTypeKindMemo: List (String, RcTypeKind),
+    ppsTypeModeMemo: List (String, RcMode),
+    ppsNonSendMemo: List (String, Bool),
+    ppsForeignPtrMemo: List (String, Bool),
+}
+
+data ParPerceusTask {
+    pptFd: FunDef,
+    pptStackVars: List String,
+    pptHasStack: Bool,
+    pptScopedAllocs: List (String, ScopedAllocPlan),
+    pptRegionScopes: Option (List (String, ScopeRegion)),
+    pptContainerPlan: Option FrozenContainerPlan,
+    pptDeferredCells: List String,
+    pptDirectLocalCells: List String,
+    pptPinnedBorrowed: Option (List Bool),
+}
+
+def freezeContainerPlan(cp: ContainerPlan): FrozenContainerPlan =
+    FrozenContainerPlan {
+        fcpGroups: cp.cpGroups,
+        fcpBorrowParam: cp.cpBorrowParam,
+        fcpStackCells: vecToList(mapKeys(cp.cpStackCells)),
+        fcpBufferField: cp.cpBufferField,
+        fcpOwnedCells: vecToList(mapKeys(cp.cpOwnedCells)),
+        fcpOwnedValues: vecToList(mapKeys(cp.cpOwnedValues)),
+        fcpStackNames: cp.cpStackNames,
+        fcpOwnedNames: cp.cpOwnedNames,
+        fcpMoveNames: cp.cpMoveNames,
+    }
+
+def thawContainerPlan(fcp: FrozenContainerPlan): ContainerPlan = {
+    let sc: Map String Bool = mapNew();
+    forEach(fcp.fcpStackCells, k -> mapInsert(sc, k, true));
+    let oc: Map String Bool = mapNew();
+    forEach(fcp.fcpOwnedCells, k -> mapInsert(oc, k, true));
+    let ov: Map String Bool = mapNew();
+    forEach(fcp.fcpOwnedValues, k -> mapInsert(ov, k, true));
+    ContainerPlan {
+        cpGroups: fcp.fcpGroups,
+        cpBorrowParam: fcp.fcpBorrowParam,
+        cpStackCells: sc,
+        cpBufferField: fcp.fcpBufferField,
+        cpOwnedCells: oc,
+        cpOwnedValues: ov,
+        cpStackNames: fcp.fcpStackNames,
+        cpOwnedNames: fcp.fcpOwnedNames,
+        cpMoveNames: fcp.fcpMoveNames,
+    }
+}
+
+def buildParPerceusTasks(clsCtx: RcClassifyCtx, borrows: RcBorrowTable, fds: List FunDef): List ParPerceusTask = {
+    let esc = clsCtx.rccProg.coreEscape;
+    map(fds, (fd: FunDef) -> {
+        let fnm = fd.fnName;
+        ParPerceusTask {
+            pptFd: fd,
+            pptStackVars: match mapGet(esc.escFnStackVars, fnm) {
+                Some(m) if (mapLen(m) > 0) -> vecToList(mapKeys(m)),
+                _ -> Nil,
+            },
+            pptHasStack: mapContains(esc.escFnHasStack, fnm),
+            pptScopedAllocs: match mapGet(esc.escFnScopedAllocs, fnm) {
+                Some(m) if (mapLen(m) > 0) -> vecToList(mapEntries(m)),
+                _ -> Nil,
+            },
+            pptRegionScopes: mapGet(esc.escRegionScopes, fnm),
+            pptContainerPlan: match mapGet(esc.escContainerPlans, fnm) {
+                Some(cp) -> Some(freezeContainerPlan(cp)),
+                None -> None,
+            },
+            pptDeferredCells: match mapGet(clsCtx.rccInlinePlan.icpDeferredCells, fnm) {
+                Some(m) if (mapLen(m) > 0) -> vecToList(mapKeys(m)),
+                _ -> Nil,
+            },
+            pptDirectLocalCells: match mapGet(borrows.rbtFnDirectLocalCells, fnm) {
+                Some(m) if (mapLen(m) > 0) -> vecToList(mapKeys(m)),
+                _ -> Nil,
+            },
+            pptPinnedBorrowed: mapGet(borrows.rbtFnPinnedBorrowed, fnm),
+        }
+    })
 }
 
 def buildParPerceusSnapshot(clsCtx: RcClassifyCtx, borrows: RcBorrowTable): ParPerceusSnapshot = {
     let prog = clsCtx.rccProg;
     let esc = prog.coreEscape;
-    let fnStackRev: Cell (List (String, List String)) = cell Nil;
-    mapForEach(esc.escFnStackVars, (fnm, m) -> fnStackRev <- Cons((fnm, vecToList(mapKeys(m))), @fnStackRev));
-    let fnScopedRev: Cell (List (String, List (String, ScopedAllocPlan))) = cell Nil;
-    mapForEach(esc.escFnScopedAllocs, (fnm, m) -> fnScopedRev <- Cons((fnm, vecToList(mapEntries(m))), @fnScopedRev));
-    let contRev: Cell (List (String, FrozenContainerPlan)) = cell Nil;
-    mapForEach(esc.escContainerPlans, (fnm, cp: ContainerPlan) ->
-        contRev <- Cons((fnm, FrozenContainerPlan {
-            fcpGroups: cp.cpGroups,
-            fcpBorrowParam: cp.cpBorrowParam,
-            fcpStackCells: vecToList(mapKeys(cp.cpStackCells)),
-            fcpBufferField: cp.cpBufferField,
-            fcpOwnedCells: vecToList(mapKeys(cp.cpOwnedCells)),
-            fcpOwnedValues: vecToList(mapKeys(cp.cpOwnedValues)),
-            fcpStackNames: cp.cpStackNames,
-            fcpOwnedNames: cp.cpOwnedNames,
-            fcpMoveNames: cp.cpMoveNames,
-        }), @contRev)
-    );
-    let directCellsRev: Cell (List (String, List String)) = cell Nil;
-    mapForEach(borrows.rbtFnDirectLocalCells, (fnm, m) ->
-        if (mapLen(m) > 0) directCellsRev <- Cons((fnm, vecToList(mapKeys(m))), @directCellsRev)
-    );
-    let defCellsRev: Cell (List (String, List String)) = cell Nil;
-    mapForEach(clsCtx.rccInlinePlan.icpDeferredCells, (fnm, m) ->
-        if (mapLen(m) > 0) defCellsRev <- Cons((fnm, vecToList(mapKeys(m))), @defCellsRev)
-    );
     ParPerceusSnapshot {
         ppsAdtReg: vecToList(mapEntries(prog.coreAdtReg)),
         ppsExterns: vecToList(mapEntries(prog.coreExterns)),
@@ -163,14 +211,8 @@ def buildParPerceusSnapshot(clsCtx: RcClassifyCtx, borrows: RcBorrowTable): ParP
         ppsFnNames: vecToList(mapKeys(clsCtx.rccFnNameSet)),
         ppsRecAdts: vecToList(mapKeys(esc.escRecAdts)),
         ppsInlineCycleAdts: vecToList(mapKeys(esc.escInlineCycleAdts)),
-        ppsFnStackVars: listRev(@fnStackRev),
-        ppsFnScopedAllocs: listRev(@fnScopedRev),
-        ppsRegionScopes: vecToList(mapEntries(esc.escRegionScopes)),
-        ppsContainerPlans: listRev(@contRev),
         ppsRegionCallees: vecToList(mapEntries(clsCtx.rccRegionFns)),
         ppsInlineSpecs: vecToList(mapEntries(clsCtx.rccInlinePlan.icpSpecs)),
-        ppsInlineDeferredCells: listRev(@defCellsRev),
-        ppsFnHasStack: vecToList(mapKeys(esc.escFnHasStack)),
         ppsGlobalDeepImm: vecToList(mapEntries(clsCtx.rccGlobalDeepImm)),
         ppsGlobalNonSend: vecToList(mapEntries(clsCtx.rccGlobalNonSend)),
         ppsMtReachable: match clsCtx.rccMtReachable { Some(m) -> Some(vecToList(mapKeys(m))), None -> None },
@@ -183,11 +225,13 @@ def buildParPerceusSnapshot(clsCtx: RcClassifyCtx, borrows: RcBorrowTable): ParP
         ppsIsIncDev: clsCtx.rccIsIncrementalDev,
         ppsHasL3Eff: clsCtx.rccProgramHasL3Eff,
         ppsFnParamModes: vecToList(mapEntries(borrows.rbtFnParamModes)),
-        ppsFnPinnedBorrowed: vecToList(mapEntries(borrows.rbtFnPinnedBorrowed)),
         ppsClosureEntries: vecToList(mapKeys(borrows.rbtClosureEntries)),
         ppsFnWritesRcCell: vecToList(mapKeys(borrows.rbtFnWritesRcCell)),
         ppsCyclicFns: vecToList(mapKeys(borrows.rbtCyclicFns)),
-        ppsFnDirectLocalCells: listRev(@directCellsRev),
+        ppsTypeKindMemo: vecToList(mapEntries(clsCtx.rccTypeKindMemo)),
+        ppsTypeModeMemo: vecToList(mapEntries(clsCtx.rccTypeModeMemo)),
+        ppsNonSendMemo: vecToList(mapEntries(clsCtx.rccNonSendMemo)),
+        ppsForeignPtrMemo: vecToList(mapEntries(clsCtx.rccForeignPtrMemo)),
     }
 }
 
@@ -204,52 +248,10 @@ def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTabl
     forEach(snap.ppsRecAdts, k -> mapInsert(wRecAdts, k, true));
     let wInlineCycle: Map String Bool = mapWithCapacity(len(snap.ppsInlineCycleAdts) + 16);
     forEach(snap.ppsInlineCycleAdts, k -> mapInsert(wInlineCycle, k, true));
-    let wFnStackVars: Map String (Map String Bool) = mapWithCapacity(len(snap.ppsFnStackVars) + 16);
-    forEach(snap.ppsFnStackVars, ((fnm, ks)) -> {
-        let m: Map String Bool = mapWithCapacity(len(ks) + 4);
-        forEach(ks, k -> mapInsert(m, k, true));
-        mapInsert(wFnStackVars, fnm, m)
-    });
-    let wFnScopedAllocs: Map String (Map String ScopedAllocPlan) = mapWithCapacity(len(snap.ppsFnScopedAllocs) + 16);
-    forEach(snap.ppsFnScopedAllocs, ((fnm, es)) -> {
-        let m: Map String ScopedAllocPlan = mapWithCapacity(len(es) + 4);
-        forEach(es, ((k, v)) -> mapInsert(m, k, v));
-        mapInsert(wFnScopedAllocs, fnm, m)
-    });
-    let wRegionScopes: Map String (List (String, ScopeRegion)) = mapWithCapacity(len(snap.ppsRegionScopes) + 8);
-    forEach(snap.ppsRegionScopes, ((k, v)) -> mapInsert(wRegionScopes, k, v));
-    let wContPlans: Map String ContainerPlan = mapWithCapacity(len(snap.ppsContainerPlans) + 8);
-    forEach(snap.ppsContainerPlans, ((fnm, fcp)) -> {
-        let sc: Map String Bool = mapNew();
-        forEach(fcp.fcpStackCells, k -> mapInsert(sc, k, true));
-        let oc: Map String Bool = mapNew();
-        forEach(fcp.fcpOwnedCells, k -> mapInsert(oc, k, true));
-        let ov: Map String Bool = mapNew();
-        forEach(fcp.fcpOwnedValues, k -> mapInsert(ov, k, true));
-        mapInsert(wContPlans, fnm, ContainerPlan {
-            cpGroups: fcp.fcpGroups,
-            cpBorrowParam: fcp.fcpBorrowParam,
-            cpStackCells: sc,
-            cpBufferField: fcp.fcpBufferField,
-            cpOwnedCells: oc,
-            cpOwnedValues: ov,
-            cpStackNames: fcp.fcpStackNames,
-            cpOwnedNames: fcp.fcpOwnedNames,
-            cpMoveNames: fcp.fcpMoveNames,
-        })
-    });
     let wRegionCallees: Map String ScopeRegion = mapWithCapacity(len(snap.ppsRegionCallees) + 8);
     forEach(snap.ppsRegionCallees, ((k, v)) -> mapInsert(wRegionCallees, k, v));
     let wInlineSpecs: Map String InlineCellAdtSpec = mapWithCapacity(len(snap.ppsInlineSpecs) + 8);
     forEach(snap.ppsInlineSpecs, ((k, v)) -> mapInsert(wInlineSpecs, k, v));
-    let wInlineDefCells: Map String (Map String Bool) = mapWithCapacity(len(snap.ppsInlineDeferredCells) + 8);
-    forEach(snap.ppsInlineDeferredCells, ((fnm, ks)) -> {
-        let m: Map String Bool = mapWithCapacity(len(ks) + 4);
-        forEach(ks, k -> mapInsert(m, k, true));
-        mapInsert(wInlineDefCells, fnm, m)
-    });
-    let wFnHasStack: Map String Bool = mapWithCapacity(len(snap.ppsFnHasStack) + 8);
-    forEach(snap.ppsFnHasStack, k -> mapInsert(wFnHasStack, k, true));
     let wGlobalDeepImm: Map String Bool = mapWithCapacity(len(snap.ppsGlobalDeepImm) + 8);
     forEach(snap.ppsGlobalDeepImm, ((k, v)) -> mapInsert(wGlobalDeepImm, k, v));
     let wGlobalNonSend: Map String Bool = mapWithCapacity(len(snap.ppsGlobalNonSend) + 8);
@@ -271,11 +273,11 @@ def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTabl
     let wEsc = EscapeInfo {
         escRecAdts: wRecAdts,
         escInlineCycleAdts: wInlineCycle,
-        escFnStackVars: wFnStackVars,
-        escFnHasStack: wFnHasStack,
-        escFnScopedAllocs: wFnScopedAllocs,
-        escContainerPlans: wContPlans,
-        escRegionScopes: wRegionScopes,
+        escFnStackVars: mapNew(),
+        escFnHasStack: mapNew(),
+        escFnScopedAllocs: mapNew(),
+        escContainerPlans: mapNew(),
+        escRegionScopes: mapNew(),
         escRegionCallees: wRegionCallees,
     };
     let wProg = CoreProgram {
@@ -303,11 +305,19 @@ def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTabl
         coreCtfeFolded: 0,
         corePrunedGlobDeps: Nil,
     };
+    let wTypeKindMemo: Map String RcTypeKind = mapWithCapacity(len(snap.ppsTypeKindMemo) + 64);
+    forEach(snap.ppsTypeKindMemo, ((k, v)) -> mapInsert(wTypeKindMemo, k, v));
+    let wTypeModeMemo: Map String RcMode = mapWithCapacity(len(snap.ppsTypeModeMemo) + 64);
+    forEach(snap.ppsTypeModeMemo, ((k, v)) -> mapInsert(wTypeModeMemo, k, v));
+    let wNonSendMemo: Map String Bool = mapWithCapacity(len(snap.ppsNonSendMemo) + 64);
+    forEach(snap.ppsNonSendMemo, ((k, v)) -> mapInsert(wNonSendMemo, k, v));
+    let wForeignPtrMemo: Map String Bool = mapWithCapacity(len(snap.ppsForeignPtrMemo) + 64);
+    forEach(snap.ppsForeignPtrMemo, ((k, v)) -> mapInsert(wForeignPtrMemo, k, v));
     let wCls = RcClassifyCtx {
         rccProg: wProg,
         rccFnNameSet: wFnNameSet,
         rccLayout: wLayout,
-        rccInlinePlan: InlineCellPlan { icpSpecs: wInlineSpecs, icpDeferredCells: wInlineDefCells },
+        rccInlinePlan: InlineCellPlan { icpSpecs: wInlineSpecs, icpDeferredCells: mapNew() },
         rccProgramHasConc: snap.ppsHasConc,
         rccProgramHasGcPin: snap.ppsHasGcPin,
         rccProgramHasMtGlobal: snap.ppsHasMtGlobal,
@@ -319,37 +329,83 @@ def initParPerceusWorker(snap: ParPerceusSnapshot): (RcClassifyCtx, RcBorrowTabl
         rccMtReachable: wMtReach,
         rccTrustedSendFieldKeys: wTrustedSendFields,
         rccTrustedSendFieldBailout: snap.ppsTrustedSendFieldBailout,
-        rccTypeKindMemo: mapWithCapacity(256),
-        rccTypeModeMemo: mapWithCapacity(256),
-        rccNonSendMemo: mapWithCapacity(256),
-        rccForeignPtrMemo: mapWithCapacity(256),
+        rccTypeKindMemo: wTypeKindMemo,
+        rccTypeModeMemo: wTypeModeMemo,
+        rccNonSendMemo: wNonSendMemo,
+        rccForeignPtrMemo: wForeignPtrMemo,
         rccRegionFns: wRegionCallees,
     };
     let wParamModes: Map String (List BorrowMode) = mapWithCapacity(len(snap.ppsFnParamModes) + 16);
     forEach(snap.ppsFnParamModes, ((k, v)) -> mapInsert(wParamModes, k, v));
-    let wPinned: Map String (List Bool) = mapWithCapacity(len(snap.ppsFnPinnedBorrowed) + 16);
-    forEach(snap.ppsFnPinnedBorrowed, ((k, v)) -> mapInsert(wPinned, k, v));
     let wClsEntries: Map String Bool = mapWithCapacity(len(snap.ppsClosureEntries) + 16);
     forEach(snap.ppsClosureEntries, k -> mapInsert(wClsEntries, k, true));
     let wWritesCell: Map String Bool = mapWithCapacity(len(snap.ppsFnWritesRcCell) + 16);
     forEach(snap.ppsFnWritesRcCell, k -> mapInsert(wWritesCell, k, true));
     let wCyclic: Map String Bool = mapWithCapacity(len(snap.ppsCyclicFns) + 16);
     forEach(snap.ppsCyclicFns, k -> mapInsert(wCyclic, k, true));
-    let wDirectCells: Map String (Map String Bool) = mapWithCapacity(len(snap.ppsFnDirectLocalCells) + 16);
-    forEach(snap.ppsFnDirectLocalCells, ((fnm, ks)) -> {
-        let m: Map String Bool = mapWithCapacity(len(ks) + 4);
-        forEach(ks, k -> mapInsert(m, k, true));
-        mapInsert(wDirectCells, fnm, m)
-    });
     let wBorrows = RcBorrowTable {
         rbtFnParamModes: wParamModes,
-        rbtFnPinnedBorrowed: wPinned,
+        rbtFnPinnedBorrowed: mapNew(),
         rbtClosureEntries: wClsEntries,
         rbtFnWritesRcCell: wWritesCell,
         rbtCyclicFns: wCyclic,
-        rbtFnDirectLocalCells: wDirectCells,
+        rbtFnDirectLocalCells: mapNew(),
     };
     (wCls, wBorrows)
+}
+
+def runParPerceusTask(wState: (RcClassifyCtx, RcBorrowTable), task: ParPerceusTask): (String, FunDef, List String) = {
+    let (wCls, wBorrows) = wState;
+    let fd = task.pptFd;
+    let fnm = fd.fnName;
+    let wEsc = wCls.rccProg.coreEscape;
+    match task.pptStackVars {
+        Nil -> (),
+        ks -> {
+            let m: Map String Bool = mapWithCapacity(len(ks) + 4);
+            forEach(ks, k -> mapInsert(m, k, true));
+            mapInsert(wEsc.escFnStackVars, fnm, m)
+        },
+    };
+    if (task.pptHasStack) mapInsert(wEsc.escFnHasStack, fnm, true);
+    match task.pptScopedAllocs {
+        Nil -> (),
+        es -> {
+            let m: Map String ScopedAllocPlan = mapWithCapacity(len(es) + 4);
+            forEach(es, ((k, v)) -> mapInsert(m, k, v));
+            mapInsert(wEsc.escFnScopedAllocs, fnm, m)
+        },
+    };
+    forEach(task.pptRegionScopes, rs -> mapInsert(wEsc.escRegionScopes, fnm, rs));
+    forEach(task.pptContainerPlan, fcp -> mapInsert(wEsc.escContainerPlans, fnm, thawContainerPlan(fcp)));
+    match task.pptDeferredCells {
+        Nil -> (),
+        ks -> {
+            let m: Map String Bool = mapWithCapacity(len(ks) + 4);
+            forEach(ks, k -> mapInsert(m, k, true));
+            mapInsert(wCls.rccInlinePlan.icpDeferredCells, fnm, m)
+        },
+    };
+    match task.pptDirectLocalCells {
+        Nil -> (),
+        ks -> {
+            let m: Map String Bool = mapWithCapacity(len(ks) + 4);
+            forEach(ks, k -> mapInsert(m, k, true));
+            mapInsert(wBorrows.rbtFnDirectLocalCells, fnm, m)
+        },
+    };
+    forEach(task.pptPinnedBorrowed, pb -> mapInsert(wBorrows.rbtFnPinnedBorrowed, fnm, pb));
+    let fnSkip: Map String Bool = mapNew();
+    let fd2 = perceusTransformFn(wCls, wBorrows, fd, fnSkip);
+    let _ = mapRemove(wEsc.escFnStackVars, fnm);
+    let _ = mapRemove(wEsc.escFnHasStack, fnm);
+    let _ = mapRemove(wEsc.escFnScopedAllocs, fnm);
+    let _ = mapRemove(wEsc.escRegionScopes, fnm);
+    let _ = mapRemove(wEsc.escContainerPlans, fnm);
+    let _ = mapRemove(wCls.rccInlinePlan.icpDeferredCells, fnm);
+    let _ = mapRemove(wBorrows.rbtFnDirectLocalCells, fnm);
+    let _ = mapRemove(wBorrows.rbtFnPinnedBorrowed, fnm);
+    (fnm, fd2, if (mapLen(fnSkip) == 0) Nil else vecToList(mapKeys(fnSkip)))
 }
 
 def collectOwnedParamFns(fns: Map String FunDef, borrows: RcBorrowTable): Map String Bool = {
@@ -433,21 +489,17 @@ def runPerceusOnFnTasks(
     let nTasks = len(tasks);
     if (nTasks > 0) {
         let maxJobs = resolveWorkerMaxJobs();
-        let (effWorkers, chunkSz) = computeChunkLayout(nTasks, maxJobs);
-        if (effWorkers > 1 && nTasks >= 64) {
+        let (enablePar, effWorkers, chunkSz) = parBatchWavePlan(nTasks, maxJobs, 2048);
+        if (enablePar) {
             let snap = buildParPerceusSnapshot(clsCtx, borrows);
             immortalizeParReadOnly(snap);
+            let parTasks = buildParPerceusTasks(clsCtx, borrows, tasks);
             parMapChunksWithInit(
-                tasks,
+                parTasks,
                 effWorkers,
                 chunkSz,
                 _ -> initParPerceusWorker(snap),
-                (wState, fd) -> {
-                    let (wCls, wBorrows) = wState;
-                    let fnSkip: Map String Bool = mapNew();
-                    let fd2 = perceusTransformFn(wCls, wBorrows, fd, fnSkip);
-                    (fd.fnName, fd2, if (mapLen(fnSkip) == 0) Nil else vecToList(mapKeys(fnSkip)))
-                },
+                runParPerceusTask,
                 (_, _) -> (),
                 res -> {
                     let (fnm, fd2, skips) = res;
@@ -644,7 +696,7 @@ pub def runCoreRcPassWithExports(
         let fnSkipLists: Map String (List String) = mapWithCapacity(nFns + 16);
 
         // Wave 1: Under `-O2` (`!devAllOwned`), run Perceus ONLY on direct self-tail-recursive
-        // functions first (parallel when `>= 64`), so non-self-tail-recursive callers (such as
+        // functions first (parallel when `>= 2048`), so non-self-tail-recursive callers (such as
         // large `main` closures) never run twice when a leaf self-tail-recursive function lowers.
         // Under `devAllOwned`, transform all functions in a single pass.
         let wave1TasksRev: Cell (List FunDef) = cell Nil;
@@ -671,8 +723,8 @@ pub def runCoreRcPassWithExports(
                     let wave2 = collectDirtyPerceusTasks(
                         prog2, newFns, loweredSet, clsCtx2, borrows0, mapNew(), clsCtx2, borrows0
                     );
-                    runPerceusOnFnTasks(clsCtx2, borrows0, wave2, newFns, fnSkipLists);
                     mapClear(prog2.coreFns);
+                    runPerceusOnFnTasks(clsCtx2, borrows0, wave2, newFns, fnSkipLists);
                     (prog2, clsCtx2, borrows0)
                 } else {
                     let oldEsc = prog2.coreEscape;
@@ -699,8 +751,8 @@ pub def runCoreRcPassWithExports(
                     let wave2 = collectDirtyPerceusTasks(
                         progTr2, newFns, loweredSet, clsCtx2, borrows0, oldEscSnap, clsCtxTr2, borrowsTr
                     );
-                    runPerceusOnFnTasks(clsCtxTr2, borrowsTr, wave2, newFns, fnSkipLists);
                     mapClear(progTr2.coreFns);
+                    runPerceusOnFnTasks(clsCtxTr2, borrowsTr, wave2, newFns, fnSkipLists);
                     (progTr2, clsCtxTr2, borrowsTr)
                 }
             };

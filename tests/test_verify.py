@@ -2227,6 +2227,76 @@ def _submit_d1_tasks(
             ["--fn", "modCasCanPublish"],
         ),
         (
+            "buildCacheNeedsInferSnapshot_drop_missed_deps",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= (needCallerSnap || hasWatchedTargets || hasExpectedMissedDeps, needCallerSnap)",
+            "= (needCallerSnap || hasWatchedTargets, needCallerSnap)",
+            ["--fn", "buildCacheNeedsInferSnapshot"],
+        ),
+        (
+            "buildCacheNeedsInferSnapshot_always_cap_snap",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= (needCallerSnap || hasWatchedTargets || hasExpectedMissedDeps, needCallerSnap)",
+            "= (needCallerSnap || hasWatchedTargets || hasExpectedMissedDeps, true)",
+            ["--fn", "buildCacheNeedsInferSnapshot"],
+        ),
+        (
+            "statShardShouldAdmit_ignore_cap",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            "= identitySafe && !alreadyMatches",
+            ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "statShardShouldAdmit_ignore_identity_safe",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            "= !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "statShardShouldAdmit_reject_existing_at_cap",
+            repo_root / "src" / "cache_store" / "frontend_kernel.sdr",
+            "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
+            "= identitySafe && !alreadyMatches && curShardEntries < maxShardEntries",
+            ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "parCodegenPlan_clamp_chunk_to_16",
+            repo_root / "src" / "codegen" / "par_kernel.sdr",
+            "          (true, effW0, chunkSz)",
+            "          (true, effW0, 16)",
+            ["--fn", "parCodegenPlan"],
+        ),
+        (
+            "parCodegenPlan_cap_chunk_to_4096",
+            repo_root / "src" / "codegen" / "par_kernel.sdr",
+            "          (true, effW0, chunkSz)",
+            "          (true, effW0, 4096)",
+            ["--fn", "parCodegenPlan"],
+        ),
+        (
+            "parCodegenPlan_invert_chunk_to_4096",
+            repo_root / "src" / "codegen" / "par_kernel.sdr",
+            "                  if (rawChunk < 16) 16 else rawChunk",
+            "                  if (rawChunk > 16) 4096 else rawChunk",
+            ["--fn", "parCodegenPlan"],
+        ),
+        (
+            "parBatchWavePlan_enable_below_min_tasks",
+            repo_root / "src" / "par_pool.sdr",
+            "= if (maxJobs <= 1 || nTasks < minTasks) (false, 1, 16)",
+            "= if (maxJobs <= 1) (false, 1, 16)",
+            ["--fn", "parBatchWavePlan"],
+        ),
+        (
+            "parBatchWavePlan_enable_single_job",
+            repo_root / "src" / "par_pool.sdr",
+            "      if (effW <= 1) (false, 1, 16)",
+            "      if (effW < 1) (false, 1, 16)",
+            ["--fn", "parBatchWavePlan"],
+        ),
+        (
             "vacDecideNextStep_drop_unk_retry",
             repo_root / "src" / "verify" / "protocol.sdr",
             "  else if (executedDepth < escalateSteps) (VsdEscalate, vacCount + unkCount, nextVacuityDepth(executedDepth, escalateSteps))",
@@ -2540,6 +2610,20 @@ def _submit_d1_tasks(
             "= hasMonoAnnot && !hasNonModeTyVar && !hasArrowType",
             "= false",
             ["--fn", "preShapePlaceholderParam"],
+        ),
+        (
+            "pass6DefIsSkippedOrStub_gate_stub_on_pkg_tag",
+            repo_root / "src" / "infer" / "pass6_kernel.sdr",
+            "= inStubDefs || (inSkipDefs && hasFilePkgTag && !pkgHasUnann)",
+            "= (inStubDefs || inSkipDefs) && hasFilePkgTag && !pkgHasUnann",
+            ["--fn", "pass6DefIsSkippedOrStub"],
+        ),
+        (
+            "pass6DefIsSkippedOrStub_ignore_pkg_unann",
+            repo_root / "src" / "infer" / "pass6_kernel.sdr",
+            "= inStubDefs || (inSkipDefs && hasFilePkgTag && !pkgHasUnann)",
+            "= inStubDefs || (inSkipDefs && hasFilePkgTag)",
+            ["--fn", "pass6DefIsSkippedOrStub"],
         ),
         (
             "stdlibSliceBoundsValid_allow_inverted_range",
@@ -2940,6 +3024,16 @@ def _submit_d1_rc_w1_w3(
             "rc_hdr_drop_breaks_sat",
             "    let (nextRc, shouldFree) = rcStepDrop(s.rc);",
             "    let (nextRc0, shouldFree) = rcStepDrop(s.rc);\n    let nextRc = if (s.rc == 2147483647) 2147483646 else nextRc0;",
+        ),
+        (
+            "rc_hdr_release_before_quiesce",
+            "        mtActiveCount: s.mtActiveCount,\n        workerDropQ: 0,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,",
+            "        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,",
+        ),
+        (
+            "rc_hdr_defer_reentry_drops_last_lease",
+            "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 2) RcHeaderProtoState {",
+            "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 1) RcHeaderProtoState {",
         ),
     ]
     def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
@@ -4581,10 +4675,13 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     assert r_rtk.returncode == 0, f"D1 runtime rc_types/kernel.sdr verify failed:\n{r_rtk.stdout}\n{r_rtk.stderr}"
     rtk_json = json.loads(r_rtk.stdout)
     assert rtk_json["ok"] is True and rtk_json["failed"] == 0 and rtk_json["unknown"] == 0, rtk_json
-    # Negative mutant: pre-publish immortalization must not overwrite already-MT (`rc < 0`) headers.
+    # Negative mutants: pre-publish and mode-aware immortalization must preserve MT isolation
+    # when concurrent and transition MT when strictly quiescent.
     rt_src = rt_kernel_path.read_text(encoding="utf-8")
     old_line = "= if (rc > 0) (0, true) else (rc, false)"
     assert old_line in rt_src, "missing rcStepMarkImmortalPrePublish body in runtime/src/rc_types/kernel.sdr"
+    old_mode_line = "= if (isQuiescent) rcStepMarkImmortal(rc) else rcStepMarkImmortalPrePublish(rc)"
+    assert old_mode_line in rt_src, "missing rcStepMarkImmortalForMode body in runtime/src/rc_types/kernel.sdr"
     with tempfile.TemporaryDirectory(prefix="sidra_w2a_prepub_mut_") as td:
         mp = Path(td) / "kernel.sdr"
         mp.write_text(rt_src.replace(old_line, "= if (rc != 0) (0, true) else (0, false)", 1), encoding="utf-8")
@@ -4593,6 +4690,46 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
             "--fn", "rcStepMarkImmortalPrePublish", "--json", "--solver", z3_bin, str(mp),
         ])
         assert rm.returncode != 0, f"rcStepMarkImmortalPrePublish MT-overwrite mutant unexpectedly passed:\n{rm.stdout}"
+        mp2 = Path(td) / "kernel_mode_conc.sdr"
+        mp2.write_text(rt_src.replace(old_mode_line, "= rcStepMarkImmortal(rc)", 1), encoding="utf-8")
+        rm2 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcStepMarkImmortalForMode", "--json", "--solver", z3_bin, str(mp2),
+        ])
+        assert rm2.returncode != 0, f"rcStepMarkImmortalForMode concurrent-MT-overwrite mutant unexpectedly passed:\n{rm2.stdout}"
+        mp3 = Path(td) / "kernel_mode_quiesc.sdr"
+        mp3.write_text(rt_src.replace(old_mode_line, "= rcStepMarkImmortalPrePublish(rc)", 1), encoding="utf-8")
+        rm3 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcStepMarkImmortalForMode", "--json", "--solver", z3_bin, str(mp3),
+        ])
+        assert rm3.returncode != 0, f"rcStepMarkImmortalForMode quiescent-MT-skip mutant unexpectedly passed:\n{rm3.stdout}"
+        old_quiesce_line = "= if (dropDraining) WqsDeferReentry"
+        assert old_quiesce_line in rt_src, "missing rcWorkerQuiesceStep body in runtime/src/rc_types/kernel.sdr"
+        mp4 = Path(td) / "kernel_quiesce_ignore_draining.sdr"
+        mp4.write_text(rt_src.replace(old_quiesce_line, "= if (false) WqsDeferReentry", 1), encoding="utf-8")
+        rm4 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp4),
+        ])
+        assert rm4.returncode != 0, f"rcWorkerQuiesceStep ignore-draining mutant unexpectedly passed:\n{rm4.stdout}"
+        mp5 = Path(td) / "kernel_quiesce_skip_drops.sdr"
+        mp5.write_text(rt_src.replace("  else if (dropQLen > 0) WqsDrainDrops", "  else if (dropQLen < 0) WqsDrainDrops", 1), encoding="utf-8")
+        rm5 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp5),
+        ])
+        assert rm5.returncode != 0, f"rcWorkerQuiesceStep skip-drops mutant unexpectedly passed:\n{rm5.stdout}"
+        mp6 = Path(td) / "kernel_quiesce_skip_purple.sdr"
+        mp6.write_text(
+            rt_src.replace("      if (cycleCollecting) WqsDeferReentry else WqsCollectCycles", "      WqsReadyForRelease", 1),
+            encoding="utf-8",
+        )
+        rm6 = run([
+            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp6),
+        ])
+        assert rm6.returncode != 0, f"rcWorkerQuiesceStep skip-purple mutant unexpectedly passed:\n{rm6.stdout}"
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 

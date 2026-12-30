@@ -11,7 +11,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecToList, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapKeys}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapKeys, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{strStartsWith, strIndexOfByte, strSplitChar, strJoin, intToStr}
 use std.codec.{VStr, VArr}
@@ -38,7 +38,7 @@ use cache_store.{
     modCasEligibility,
     ModCasProbeOutcome, MpoIneligible, MpoHit, MpoMiss, classifyModCasProbe,
     ModCasPostAction, MpaFallbackUncached, MpaCommitClean, MpaReturnError, decideModCasPostAction,
-    modCasCanPublish
+    modCasCanPublish, buildCacheNeedsInferSnapshot
 }
 use fast_hash.{
     fastHash128Hex, isBadLineField,
@@ -804,6 +804,11 @@ def probeClosureScopedBuildPkgs(
     insts: List InstanceInfo, allDefs: List Def, topGlobalDeps: Map String (List String),
     adtReg: Map String AdtInfo, adtNamesVec: Vec String, conceptReg: Map String ConceptInfo
 ): BuildPkgProbeResult = {
+    let hasPrebakedBuiltin = isAllBuiltinPkgPrebaked(g);
+    let noExtSpecs = match extSpecs { Nil -> true, _ -> false };
+    if (hasPrebakedBuiltin && noExtSpecs) {
+        BuildPkgProbeResult { bprTags: Nil, bprClosureHashes: mapNew(), bprHits: mapNew(), bprExtBlocked: mapNew() }
+    } else {
     let pkgClosureHashes: Map String String = mapNew();
     let pkgEnvFpMemo: Map String String = mapNew();
     let closureFidsFor = (pt: String) -> {
@@ -822,13 +827,12 @@ def probeClosureScopedBuildPkgs(
     };
     let tags = computePkgClosureHashes(g, extSpecs, "sdrbuild-pkg-v4|$builtin", "sdrmeta-pkg-v5|dep", compilerFp, envFpForPkg, pkgClosureHashes);
     let pkgHasExtRef: Map String Bool = mapNew();
-    forEach(tags, pt -> {
+    forEach(tags, pt -> if (!(pt == "$builtin" && hasPrebakedBuiltin)) {
         let ownFids: Map Int Bool = mapNew();
         forEach(mapGet(g.pfgPkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(ownFids, fid, true)));
         if (pkgHasExternalRef(allDefs, ownFids, closureFidsFor(pt))) mapInsert(pkgHasExtRef, pt, true)
     });
     let extRefMemo: Map String Bool = mapNew();
-    let hasPrebakedBuiltin = isAllBuiltinPkgPrebaked(g);
     let pkgHitCands: Map String (Bool, List Int, List CachedBuildDef) = mapNew();
     let pkgMissedSet: Map String Bool = mapNew();
     let pkgExtBlockedSet: Map String Bool = mapNew();
@@ -855,6 +859,7 @@ def probeClosureScopedBuildPkgs(
         if (!depMissed) mapInsert(verifiedHits, pt, entry)
     }));
     BuildPkgProbeResult { bprTags: tags, bprClosureHashes: pkgClosureHashes, bprHits: verifiedHits, bprExtBlocked: pkgExtBlockedSet }
+    }
 }
 
 def recheckGlobalCaptures(
@@ -891,6 +896,12 @@ def recordWatchPkgMiss(cc: CheckCacheCtx, pt: String, trackQueries: Bool): Void 
 pub def storeInferWithPkgCache(
     store: QueryArtifactStore, exePath: String, mode: QueryInferMode,
     rawDefs: List Def, extSpecs: List PkgSpec
+): Result (InferOutput, Option LastSnapCache) String =
+    storeInferWithPkgCacheEx(store, exePath, mode, rawDefs, extSpecs, true)
+
+pub def storeInferWithPkgCacheEx(
+    store: QueryArtifactStore, exePath: String, mode: QueryInferMode,
+    rawDefs: List Def, extSpecs: List PkgSpec, needCallerSnap: Bool
 ): Result (InferOutput, Option LastSnapCache) String = {
     let isBuildMode = match mode { QimBuildTyped -> true, QimCheckMeta -> false };
     if (!store.qasUseCache || isFreestandingMode()) {
@@ -937,10 +948,10 @@ pub def storeInferWithPkgCache(
         let requiredStage = if (isBuildMode) McsTypedOnly else McsCoreChecked;
 
         let hasPrebakedBuiltin = isAllBuiltinPkgPrebaked(graph);
-        let onInstancesReady = (instEncoding: String, insts: List InstanceInfo) -> {
-            let instFp = fastHash128Hex(instEncoding);
+        let onInstancesReady = (mkInstEncoding: () -> String, insts: List InstanceInfo) -> {
             instListCell <- insts;
             if (!isBuildMode) {
+                let instFp = fastHash128Hex(mkInstEncoding());
                 let tags = computePkgClosureHashes(
                     graph, extSpecs, "sdrmeta-pkg-v4|$builtin", "sdrmeta-pkg-v4|dep",
                     metaCompilerFp, _ -> instFp, pkgClosureHashes
@@ -1206,14 +1217,20 @@ pub def storeInferWithPkgCache(
                 });
                 probeRootModClosures(allDefs, expandedAnnots, topGlobalDeps, adtReg, conceptReg, upPkgContentHashes);
                 captureRechecks <- recheckGlobalCaptures(topGlobalDeps, baseCc, true)
-            }
+            };
+            let hasWatched = mapLen(baseCc.ccWatchPkgs) > 0;
+            let hasMissedDeps = mapLen(expectedMissedDepPubFp) > 0;
+            let (needPubSigs, needCapSnap) = buildCacheNeedsInferSnapshot(needCallerSnap, hasWatched, hasMissedDeps);
+            baseCc.ccNeedPubSigs <- needPubSigs;
+            baseCc.ccNeedCapSnap <- needCapSnap
         };
 
         let cc = CheckCacheCtx {
             ..baseCc,
+            ccRecordAllPurity: needCallerSnap,
             ccOnInstancesReady: onInstancesReady,
             ccOnPass5Ready: onPass5Ready,
-            ccOnErasedDefs: if (isBuildMode) (edefs -> forEach(edefs, (d: Def) -> match d.item {
+            ccOnErasedDefs: if (isBuildMode) (edefs -> if (mapLen(baseCc.ccWatchPkgs) > 0) forEach(edefs, (d: Def) -> match d.item {
                 ItForm(fm) ->
                     if (mapContains(erasedFormsByIdent, d.ident)) mapInsert(dupErasedIdents, d.ident, true)
                     else mapInsert(erasedFormsByIdent, d.ident, fm),

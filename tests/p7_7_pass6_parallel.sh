@@ -972,4 +972,45 @@ for name, body, main_needle, note_needle in r2_chain_cases:
                 blank_prior.append(norm_loc(runs[0][0] + runs[0][1], fp))
         assert blank_prior[0] == blank_prior[1], f"{name} {mode} DIFF between blank and prior:\nBLANK:\n{blank_prior[0]}\nPRIOR:\n{blank_prior[1]}"
 print("p7_7_diag_var_norm_ok")
+
+# Regression: prebaked stdlib stubs (fileId=-1) under `--no-cache` with SIDRA_JOBS=8
+# must NEVER trigger `refUnann` cascade, and must emit byte-identical LLVM IR vs SIDRA_JOBS=1.
+stub_proj = diag_dir.parent / "stub_par_reg"
+(stub_proj / "src").mkdir(parents=True)
+(stub_proj / "sidra.toml").write_text('name = "stub_par_reg"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+fns_src = [
+    "use std.control.{map, filter, len}",
+    "use std.list.{listRev, listAppend}",
+    "use std.str.{intToStr, strJoin}",
+    "use std.option.{Option, Some, None}",
+    "use std.map.{Map, mapNew, mapInsert, mapGet}",
+    "use sys.io.print",
+]
+for idx in range(72):
+    fns_src.append(
+        f"pub def worker{idx}(xs: List Int): Int = {{\n"
+        f"    let ys = map(filter(xs, x -> x > {idx % 5}), x -> x + {idx});\n"
+        f"    let s = strJoin(map(ys, intToStr), \",\");\n"
+        f"    len(listRev(listAppend(ys, [strLen(s)])))\n"
+        f"}}"
+    )
+fns_src.append("def main(): Void = print(intToStr(worker0([1, 2, 3, 4]) + worker71([5, 6, 7])))")
+(stub_proj / "src" / "main.sdr").write_text("\n".join(fns_src) + "\n", encoding="utf-8")
+ll1 = diag_dir.parent / "stub_par_j1.ll"
+ll8 = diag_dir.parent / "stub_par_j8.ll"
+p1 = subprocess.run(
+    [SIDRA_BIN, "build", "--no-cache", "-e", "-o", str(ll1)],
+    cwd=stub_proj, env=dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_JOBS="1"),
+    text=True, capture_output=True,
+)
+assert p1.returncode == 0, f"stub_par J1 failed:\n{p1.stdout}\n{p1.stderr}"
+p8 = subprocess.run(
+    [SIDRA_BIN, "build", "--no-cache", "-e", "-o", str(ll8)],
+    cwd=stub_proj, env=dict(os.environ, SIDRA_CACHE_DIR=str(cache_dir), SIDRA_JOBS="8", SIDRA_TIME_PHASES="1"),
+    text=True, capture_output=True,
+)
+assert p8.returncode == 0, f"stub_par J8 failed:\n{p8.stdout}\n{p8.stderr}"
+assert "refUnann=0" in p8.stderr, f"expected refUnann=0 under --no-cache J8, got:\n{p8.stderr}"
+assert ll1.read_bytes() == ll8.read_bytes(), "stub_par_reg J1 != J8 LLVM IR"
+print("p7_7_prebaked_stub_par_ok")
 PYEOF
