@@ -39930,6 +39930,10 @@ fi
 echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
 
+# 186b. FileWriter + fsync, 64B SIMD/Mmap equivalence, sys.mem, owns_main sdr_set_args, and verified kernels
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/mmap_fs_simd_mem_args.sh
+PASS=$((PASS + 1))
+
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
     CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
