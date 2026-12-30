@@ -34,6 +34,7 @@ use core.ir.{
     TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
     collectTermFreeVars, typeHeadName, extractTypeArgs
 }
+use core.purity.{collectNonEscapingLocalCells}
 use core.rc.kernel.{
     RcMode, RcNone, BorrowMode, BmNone, BmBorrowed, BmOwned,
     ValueOrigin, VoImmortal, VoInvariantOuter, VoOwnedLocal,
@@ -62,93 +63,9 @@ pub data RcBorrowTable {
 }
 
 // Purely syntactic zero-alias direct-local `Cell` detector shared by `borrow.sdr` and
-// `perceus.sdr`: a binding `c` is included iff it is bound exactly once in `fd` via
-// `cellNew`/`$gs$cellNew`/`$gs$localCellNew`, does not shadow any param/fv/local, is
-// never captured by any closure, and every syntactic use of `c` in `fd.fnBody` is solely
-// as argument 0 of `cellGet`/`$gs$cellGet`/`$rc_borrow_cell_get` or `cellSet`/`$gs$cellSet`.
-pub def collectDirectLocalCells(prog: CoreProgram, fd: FunDef): Map String Bool = {
-    let cellNewUnshadowed = !mapContains(prog.coreFns, "cellNew") && !mapContains(prog.coreExterns, "cellNew");
-    let cellGetUnshadowed = !mapContains(prog.coreFns, "cellGet") && !mapContains(prog.coreExterns, "cellGet");
-    let cellSetUnshadowed = !mapContains(prog.coreFns, "cellSet") && !mapContains(prog.coreExterns, "cellSet");
-    let isCellNewName = (nm: String) ->
-        nm == "$gs$cellNew" || nm == "$gs$localCellNew" || (cellNewUnshadowed && nm == "cellNew");
-    let isCellGetName = (nm: String) ->
-        nm == "$gs$cellGet" || nm == "$rc_borrow_cell_get" || (cellGetUnshadowed && nm == "cellGet");
-    let isCellSetName = (nm: String) ->
-        nm == "$gs$cellSet" || (cellSetUnshadowed && nm == "cellSet");
-
-    let bindCounts: Map String Int = mapNew();
-    let bumpBind = (nm: String) -> mapInsert(bindCounts, nm, (mapGet(bindCounts, nm) ?? 0) + 1);
-    forEach(fd.fnParams, (p: VarDecl) -> bumpBind(p.vname));
-    forEach(fd.fnFvs, (fv: VarDecl) -> bumpBind(fv.vname));
-
-    let cands: Map String Bool = mapNew();
-    let collectBinds = (tm: TaggedTerm) -> {
-        let rec = (t: TaggedTerm) -> {
-            match t.tnode {
-                TmLet(vd, val, _) -> {
-                    bumpBind(vd.vname);
-                    match val.tnode {
-                        TmApplyDir(fvd, Cons(_, Nil)) if (isCellNewName(fvd.vname)) ->
-                            mapInsert(cands, vd.vname, true),
-                        _ -> (),
-                    }
-                },
-                TmMakeCls(vd, _, _) -> bumpBind(vd.vname),
-                TmJoin(js, _) -> forEach(js.jsParams, (p: VarDecl) -> bumpBind(p.vname)),
-                TmMatch(_, arms) -> forEach(arms, (a: CoreArm) ->
-                    forEach(patBoundNames(a.caPat, Nil), pv -> bumpBind(pv))
-                ),
-                TmRcReset(tok, _, _, _, _, _) -> bumpBind(tok),
-                _ -> (),
-            };
-            eachChild(t, rec)
-        };
-        rec(tm)
-    };
-    collectBinds(fd.fnBody);
-
-    if (mapLen(cands) == 0) mapNew()
-    else {
-        let bad: Map String Bool = mapNew();
-        mapForEach(cands, (nm, _) ->
-            if ((mapGet(bindCounts, nm) ?? 0) != 1) mapInsert(bad, nm, true)
-        );
-        let markIfCand = (nm: String) -> if (mapContains(cands, nm)) mapInsert(bad, nm, true);
-        let checkUses = (tm: TaggedTerm) -> {
-            let rec = (t: TaggedTerm) -> match t.tnode {
-                TmVar(v) -> markIfCand(v),
-                TmMakeCls(_, cls, cont) -> {
-                    forEach(cls.clsFvs, markIfCand);
-                    rec(cont)
-                },
-                TmApplyDir(vd, args) if (isCellGetName(vd.vname)) -> match args {
-                    Cons(a0, Nil) -> match a0.tnode {
-                        TmVar(_) -> (),
-                        _ -> rec(a0),
-                    },
-                    _ -> forEach(args, rec),
-                },
-                TmApplyDir(vd, args) if (isCellSetName(vd.vname)) -> match args {
-                    Cons(a0, Cons(a1, Nil)) -> {
-                        match a0.tnode {
-                            TmVar(_) -> (),
-                            _ -> rec(a0),
-                        };
-                        rec(a1)
-                    },
-                    _ -> forEach(args, rec),
-                },
-                _ -> eachChild(t, rec),
-            };
-            rec(tm)
-        };
-        checkUses(fd.fnBody);
-        let out: Map String Bool = mapNew();
-        mapForEach(cands, (nm, _) -> if (!mapContains(bad, nm)) mapInsert(out, nm, true));
-        out
-    }
-}
+// `perceus.sdr`, delegating directly to the single-source-of-truth implementation in `core.purity`.
+pub def collectDirectLocalCells(prog: CoreProgram, fd: FunDef): Map String Bool =
+    collectNonEscapingLocalCells(fd.fnBody, fd.fnParams, fd.fnFvs, prog.coreFns, prog.coreExterns)
 
 // Canonical ownership demand for compiler builtins and runtime intrinsics.
 // `true` = Owned (callee consumes/stores the value), `false` = Borrowed.
@@ -459,80 +376,23 @@ def collectDirectCalleesForScc(
     eachChild(tm, c -> collectDirectCalleesForScc(c, fnSyms, out, seen))
 }
 
-def listNthBorrowMode(ms: List BorrowMode, idx: Int): BorrowMode = {
-    let cur = cell ms;
-    let i = cell 0;
-    let res = cell BmBorrowed;
-    let done = cell false;
-    for () {
-        if (!@done) {
-            match @cur {
-                Nil -> { done <- true },
-                Cons(m, rest) ->
-                    if (@i == idx) {
-                        res <- m;
-                        done <- true
-                    } else {
-                        cur <- rest;
-                        i <- @i + 1
-                    },
-            };
-            continue()
-        }
-    };
-    @res
-}
-
-def listNthBool(bs: List Bool, idx: Int): Bool = {
-    let cur = cell bs;
-    let i = cell 0;
-    let res = cell false;
-    let done = cell false;
-    for () {
-        if (!@done) {
-            match @cur {
-                Nil -> { done <- true },
-                Cons(b, rest) ->
-                    if (@i == idx) {
-                        res <- b;
-                        done <- true
-                    } else {
-                        cur <- rest;
-                        i <- @i + 1
-                    },
-            };
-            continue()
-        }
-    };
-    @res
-}
-
-def walkPatNamesB(pat: Pattern, f: String -> Void): Void = match pat {
+pub def walkPatNames(pat: Pattern, f: String -> Void): Void = match pat {
     PatWild -> (),
     PatLit(_) -> (),
     PatVar(nm, _) -> f(nm),
-    PatTuple(ps) -> forEach(ps, p -> walkPatNamesB(p, f)),
-    PatCtor(_, ps) -> forEach(ps, p -> walkPatNamesB(p, f)),
-    PatStruct(_, fs) -> forEach(fs, ((_, fp, _, _)) -> walkPatNamesB(fp, f)),
+    PatTuple(ps) -> forEach(ps, p -> walkPatNames(p, f)),
+    PatCtor(_, ps) -> forEach(ps, p -> walkPatNames(p, f)),
+    PatStruct(_, fs) -> forEach(fs, ((_, fp, _, _)) -> walkPatNames(fp, f)),
 }
 
 def patShadowMaskB(pat: Pattern, paramIdxMap: Map String Int): Int = {
     let m = cell 0;
-    walkPatNamesB(pat, nm -> match mapGet(paramIdxMap, nm) {
+    walkPatNames(pat, nm -> match mapGet(paramIdxMap, nm) {
         Some(idx) if (idx >= 0 && idx < 62) -> m <- @m | (1 << idx),
         _ -> (),
     });
     @m
 }
-
-def varBitInMap(paramIdxMap: Map String Int, shadowMask: Int, v: String): Int =
-    match mapGet(paramIdxMap, v) {
-        Some(idx) if (idx >= 0 && idx < 62) -> {
-            let bit = 1 << idx;
-            if ((shadowMask & bit) == 0) bit else 0
-        },
-        _ -> 0,
-    }
 
 data JoinBorrowInfo {
     jbiParamReuseMask: Int,
@@ -866,7 +726,7 @@ def scanParamDemandsMaskRec(
                 let sh2 = shadowMask | patShadowMaskB(a.caPat, paramIdxMap);
                 let savedArmAlRev: Cell (List (String, Int)) = cell Nil;
                 if (mapLen(aliasIdxMap) > 0) {
-                    walkPatNamesB(a.caPat, nm -> match mapGet(aliasIdxMap, nm) {
+                    walkPatNames(a.caPat, nm -> match mapGet(aliasIdxMap, nm) {
                         Some(oldIdx) -> {
                             savedArmAlRev <- Cons((nm, oldIdx), @savedArmAlRev);
                             let _ = mapRemove(aliasIdxMap, nm);

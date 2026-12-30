@@ -16,7 +16,7 @@ use std.list.{listRev, listAppend}
 use std.str.{intToStr}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapEntries}
 use std.vec.{vecToList}
-use ast.{Span, VarDecl, Scheme}
+use ast.{Span, VarDecl, Scheme, mapChildren}
 use core.ir.{
     CoreProgram, FunDef, GlobalValDef, CoreArm, JoinSpec, TaggedTerm, Term,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
@@ -32,12 +32,7 @@ def freshNormName(nextId: Cell Int, pfx: String): String = {
     pfx + intToStr(n)
 }
 
-def isDirectLocalAllocCall(tm: TaggedTerm): Bool = match tm.tnode {
-    TmApplyDir(avd, Cons(_, Nil)) -> avd.vname == "$gs$localCellNew" || avd.vname == "$gs$localData",
-    _ -> false,
-}
-
-def isPureAtomicArg(tm: TaggedTerm): Bool = match tm.tnode {
+pub def isAtomicCoreArg(tm: TaggedTerm): Bool = match tm.tnode {
     TmVar(_) -> true,
     TmLit(_) -> true,
     TmGlobalVar(_) -> true,
@@ -54,56 +49,45 @@ def wrapHoistedLets(sp: Span, lets: List (VarDecl, TaggedTerm), body: TaggedTerm
         },
     }
 
-// Peel arbitrarily nested `TmLet`s wrapping a bare `TmMakeData(...)` inside `$gs$localData(...)`
-// (produced by `-O2` `hof.sdr` inlining field expressions like `foreignNew(...)` into a `local`
-// constructor). Alpha-renames every peeled binder to a fresh collision-free `$rc_prearg$N`.
-def peelNestedLetsAroundMakeData(
+// Peel arbitrarily nested `TmLet`s wrapping a target subterm matching `isTarget`,
+// alpha-renaming every peeled binder to a fresh collision-free `$rc_prearg$N`.
+def peelNestedLetsMatching(
     nextId: Cell Int,
-    tm: TaggedTerm
+    tm: TaggedTerm,
+    isTarget: TaggedTerm -> Bool
 ): Option (List (VarDecl, TaggedTerm), TaggedTerm) =
-    match tm.tnode {
-        TmBlock(Cons(only, Nil)) -> peelNestedLetsAroundMakeData(nextId, only),
-        TmMakeData(_, _, _, _, _) -> Some((Nil, tm)),
-        TmLet(ivd, ival, ibody) -> match peelNestedLetsAroundMakeData(nextId, ibody) {
+    if (isTarget(tm)) Some((Nil, tm))
+    else match tm.tnode {
+        TmBlock(Cons(only, Nil)) -> peelNestedLetsMatching(nextId, only, isTarget),
+        TmLet(ivd, ival, ibody) -> match peelNestedLetsMatching(nextId, ibody, isTarget) {
             None -> None,
-            Some((moreLets, mkData)) -> {
+            Some((moreLets, targetTm)) -> {
                 let nm = freshNormName(nextId, "$rc_prearg$");
                 let freshIvd = VarDecl { vname: nm, vscm: ivd.vscm };
                 let subst1 = (t: TaggedTerm) ->
                     if (ivd.vname == "_") t
                     else substFreeVars(t, [(ivd.vname, nm)], Nil, false);
                 let moreLets2 = map(moreLets, ((vd2, rhs2)) -> (vd2, subst1(rhs2)));
-                Some((Cons((freshIvd, ival), moreLets2), subst1(mkData)))
+                Some((Cons((freshIvd, ival), moreLets2), subst1(targetTm)))
             },
         },
         _ -> None,
     }
 
-// Peel arbitrarily nested `TmLet`s wrapping a bare `$gs$localCellNew`/`$gs$localData` call
-// (e.g. after `-O2` inlining of `foreignNew(...)` into a `local BigBox` field), alpha-renaming
-// every peeled binder to a fresh collision-free `$rc_prearg$N`.
+def peelNestedLetsAroundMakeData(
+    nextId: Cell Int,
+    tm: TaggedTerm
+): Option (List (VarDecl, TaggedTerm), TaggedTerm) =
+    peelNestedLetsMatching(nextId, tm, t -> match t.tnode { TmMakeData(_, _, _, _, _) -> true, _ -> false })
+
 def peelNestedLetsAroundLocalAlloc(
     nextId: Cell Int,
     tm: TaggedTerm
 ): Option (List (VarDecl, TaggedTerm), TaggedTerm) =
-    match tm.tnode {
-        TmBlock(Cons(only, Nil)) -> peelNestedLetsAroundLocalAlloc(nextId, only),
-        TmApplyDir(avd, Cons(_, Nil)) if (avd.vname == "$gs$localCellNew" || avd.vname == "$gs$localData") ->
-            Some((Nil, tm)),
-        TmLet(ivd, ival, ibody) -> match peelNestedLetsAroundLocalAlloc(nextId, ibody) {
-            None -> None,
-            Some((moreLets, localCall)) -> {
-                let nm = freshNormName(nextId, "$rc_prearg$");
-                let freshIvd = VarDecl { vname: nm, vscm: ivd.vscm };
-                let subst1 = (t: TaggedTerm) ->
-                    if (ivd.vname == "_") t
-                    else substFreeVars(t, [(ivd.vname, nm)], Nil, false);
-                let moreLets2 = map(moreLets, ((vd2, rhs2)) -> (vd2, subst1(rhs2)));
-                Some((Cons((freshIvd, ival), moreLets2), subst1(localCall)))
-            },
-        },
-        _ -> None,
-    }
+    peelNestedLetsMatching(nextId, tm, t -> match t.tnode {
+        TmApplyDir(avd, Cons(_, Nil)) -> avd.vname == "$gs$localCellNew" || avd.vname == "$gs$localData",
+        _ -> false,
+    })
 
 // Peel any direct `$gs$localCellNew` / `$gs$localData` allocation (including arbitrarily nested
 // `TmLet`s wrapping it after `-O2` inlining, or leading `TmLet(v, localAlloc, body)` bindings)
@@ -162,27 +146,14 @@ def hoistLocalArgs(
         let i = cell 0;
         forEach(peeled, ((pLets, coreArg)) -> {
             let k = @i;
-            match pLets {
-                Cons(_, _) -> {
-                    forEach(pLets, pair -> letsRev <- Cons(pair, @letsRev));
-                    if (k < stopIdx && !isPureAtomicArg(coreArg)) {
-                        let nm = freshNormName(nextId, "$rc_prearg$");
-                        let vd = VarDecl { vname: nm, vscm: coreArg.tscm };
-                        letsRev <- Cons((vd, coreArg), @letsRev);
-                        outArgsRev <- Cons(TaggedTerm { tspan: coreArg.tspan, tscm: coreArg.tscm, tnode: TmVar(nm) }, @outArgsRev)
-                    } else {
-                        outArgsRev <- Cons(coreArg, @outArgsRev)
-                    }
-                },
-                Nil ->
-                    if (k < stopIdx && !isPureAtomicArg(coreArg)) {
-                        let nm = freshNormName(nextId, "$rc_prearg$");
-                        let vd = VarDecl { vname: nm, vscm: coreArg.tscm };
-                        letsRev <- Cons((vd, coreArg), @letsRev);
-                        outArgsRev <- Cons(TaggedTerm { tspan: coreArg.tspan, tscm: coreArg.tscm, tnode: TmVar(nm) }, @outArgsRev)
-                    } else {
-                        outArgsRev <- Cons(coreArg, @outArgsRev)
-                    },
+            forEach(pLets, pair -> letsRev <- Cons(pair, @letsRev));
+            if (k < stopIdx && !isAtomicCoreArg(coreArg)) {
+                let nm = freshNormName(nextId, "$rc_prearg$");
+                let vd = VarDecl { vname: nm, vscm: coreArg.tscm };
+                letsRev <- Cons((vd, coreArg), @letsRev);
+                outArgsRev <- Cons(TaggedTerm { tspan: coreArg.tspan, tscm: coreArg.tscm, tnode: TmVar(nm) }, @outArgsRev)
+            } else {
+                outArgsRev <- Cons(coreArg, @outArgsRev)
             };
             i <- k + 1
         });
@@ -195,19 +166,12 @@ pub def normalizeDirectLocalArgsInTerm(nextId: Cell Int, tm: TaggedTerm): Tagged
     let scm = tm.tscm;
     let rec = (sub: TaggedTerm) -> normalizeDirectLocalArgsInTerm(nextId, sub);
     match tm.tnode {
-        TmLit(_) -> tm,
-        TmVar(_) -> tm,
-        TmGlobalVar(_) -> tm,
         TmTuple(fs) -> {
             let fs1 = map(fs, rec);
             let (lets, fs2) = hoistLocalArgs(nextId, fs1);
             let built = TaggedTerm { tspan: sp, tscm: scm, tnode: TmTuple(fs2) };
             wrapHoistedLets(sp, lets, built)
         },
-        TmBlock(es) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmBlock(map(es, rec)) },
-        TmMakeCls(vd, cls, cont) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmMakeCls(vd, cls, rec(cont)) },
         TmApplyCls(clsTm, args) -> {
             let cls1 = rec(clsTm);
             let args1 = map(args, rec);
@@ -215,7 +179,7 @@ pub def normalizeDirectLocalArgsInTerm(nextId: Cell Int, tm: TaggedTerm): Tagged
             match argLets {
                 Nil -> TaggedTerm { tspan: sp, tscm: scm, tnode: TmApplyCls(cls1, args2) },
                 _ ->
-                    if (isPureAtomicArg(cls1)) {
+                    if (isAtomicCoreArg(cls1)) {
                         let built = TaggedTerm { tspan: sp, tscm: scm, tnode: TmApplyCls(cls1, args2) };
                         wrapHoistedLets(sp, argLets, built)
                     } else {
@@ -257,10 +221,6 @@ pub def normalizeDirectLocalArgsInTerm(nextId: Cell Int, tm: TaggedTerm): Tagged
                 let built = TaggedTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, args2) };
                 wrapHoistedLets(sp, argLets, built)
             },
-        TmBin(op, l, r) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmBin(op, rec(l), rec(r)) },
-        TmUn(op, e) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmUn(op, rec(e)) },
         TmLet(vd, val, body) -> {
             let val1 = rec(val);
             let body1 = rec(body);
@@ -276,21 +236,6 @@ pub def normalizeDirectLocalArgsInTerm(nextId: Cell Int, tm: TaggedTerm): Tagged
                 _ -> TaggedTerm { tspan: sp, tscm: scm, tnode: TmLet(vd, val1, body1) },
             }
         },
-        TmIf(c, t, e) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmIf(rec(c), rec(t), rec(e)) },
-        TmWhile(c, b) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmWhile(rec(c), rec(b)) },
-        TmJoin(js, entry) ->
-            TaggedTerm {
-                tspan: sp, tscm: scm,
-                tnode: TmJoin(JoinSpec {
-                    jsName: js.jsName,
-                    jsParams: js.jsParams,
-                    jsBody: rec(js.jsBody),
-                    jsIsRec: js.jsIsRec,
-                    jsContract: js.jsContract,
-                }, rec(entry)),
-            },
         TmJump(lbl, args) -> {
             let args1 = map(args, rec);
             let (argLets, args2) = hoistLocalArgs(nextId, args1);
@@ -315,20 +260,13 @@ pub def normalizeDirectLocalArgsInTerm(nextId: Cell Int, tm: TaggedTerm): Tagged
             let built = TaggedTerm { tspan: sp, tscm: scm, tnode: TmMakeData(tn, tag, fs2, ftys, targs) };
             wrapHoistedLets(sp, lets, built)
         },
-        TmGetTag(e) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmGetTag(rec(e)) },
-        TmRcDup(e, m) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmRcDup(rec(e), m) },
-        TmRcDrop(e, m) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmRcDrop(rec(e), m) },
-        TmRcReset(tok, scrut, tag, m, kept, body) ->
-            TaggedTerm { tspan: sp, tscm: scm, tnode: TmRcReset(tok, rec(scrut), tag, m, kept, rec(body)) },
         TmRcReuse(tok, tn, tag, fs, ftys, targs, skip) -> {
             let fs1 = map(fs, rec);
             let (lets, fs2) = hoistLocalArgs(nextId, fs1);
             let built = TaggedTerm { tspan: sp, tscm: scm, tnode: TmRcReuse(tok, tn, tag, fs2, ftys, targs, skip) };
             wrapHoistedLets(sp, lets, built)
         },
+        _ -> mapChildren(tm, rec),
     }
 }
 
