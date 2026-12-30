@@ -263,6 +263,24 @@ static void *detach_cache_worker(void *arg) {
     return NULL;
 }
 
+static int g_leaf_outer_calls = 0;
+static int g_leaf_local_calls = 0;
+static int g_leaf_use_reset = 0;
+
+static void cb_leaf_local_fp(void *arg) {
+    (void)arg;
+    g_leaf_local_calls++;
+}
+
+static void cb_leaf_outer(void *arg) {
+    g_leaf_outer_calls++;
+    if (g_leaf_use_reset) {
+        sdr_region_v2_reset((sdr_region_v2_t *)arg);
+    } else {
+        sdr_region_v2_release((sdr_region_v2_t *)arg);
+    }
+}
+
 int main(void) {
     /* 1. Exact 64-byte C-ABI layout check */
     assert(sdr_region_v2_sizeof() == 64);
@@ -547,6 +565,53 @@ int main(void) {
             }
             rc_trim();
             assert(rc_live_bytes() == 0);
+        }
+    }
+    /* 14b. Outer step-budget isolation across direct heap-leaf frees (`public.c` & `leaf.c`
+     * regressions): under `rc_drain_drops(2)`, freeing exclusive 8B or 8192B `RC_DESC_NOSCAN`
+     * heap leaves (or `ForeignPtr`s) tracked on a region during `reset` or `release` MUST NOT
+     * charge the enclosing `rc_drain_drops` budget or `drop_nodes_done` — both when `n == 1`
+     * (outer queue already empty at callback entry) and when `n == 2` (1 sibling waiting). */
+    rc_set_drop_step_budget(1);
+    for (g_leaf_use_reset = 0; g_leaf_use_reset <= 1; g_leaf_use_reset++) {
+        for (int n = 1; n <= 2; n++) {
+            /* mode 0: empty, 1: ForeignPtr, 2: 8B small leaf, 3: 8192B large leaf */
+            for (int mode = 0; mode <= 3; mode++) {
+                sdr_region_v2_t lframes[2];
+                rc_ptr_array_t *arr = (rc_ptr_array_t *)rc_alloc(
+                    (int64_t)(sizeof(rc_ptr_array_t) + (size_t)n * sizeof(void *)),
+                    1LL | (1LL << 44)
+                );
+                arr->count = n;
+                for (int i = 0; i < n; i++) {
+                    sdr_region_v2_init(&lframes[i]);
+                    if (mode == 1) {
+                        sdr_region_v2_track_foreign(&lframes[i], rc_foreign_ptr_new(&lframes[i], cb_leaf_local_fp, 0));
+                    } else if (mode == 2) {
+                        sdr_region_v2_track_foreign(&lframes[i], rc_alloc(8, 1));
+                    } else if (mode == 3) {
+                        sdr_region_v2_track_foreign(&lframes[i], rc_alloc(8192, 1));
+                    }
+                    arr->children[i] = rc_foreign_ptr_new(&lframes[i], cb_leaf_outer, 0);
+                }
+                g_leaf_outer_calls = 0;
+                g_leaf_local_calls = 0;
+                rc_drop(arr);
+                assert(g_leaf_outer_calls == 0 && rc_pending_drop_count() == n);
+
+                int64_t reported = rc_drain_drops(2);
+                assert(reported == n);
+                assert(g_leaf_outer_calls == n);
+                assert(rc_pending_drop_count() == 0);
+                if (mode == 1) {
+                    assert(g_leaf_local_calls == n);
+                }
+                for (int i = 0; i < n; i++) {
+                    sdr_region_v2_release(&lframes[i]);
+                }
+                rc_trim();
+                assert(rc_live_bytes() == 0);
+            }
         }
     }
     rc_set_drop_step_budget(saved_budget);

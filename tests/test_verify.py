@@ -4618,14 +4618,20 @@ def _submit_d1_rc_region_v2(
             ),
             (
                 "scope_enter_skips_depth_inc",
-                "= if (outerLen > 0) (true, outerLen, scopedDepth + 1)",
-                "= if (outerLen > 0) (true, outerLen, scopedDepth)",
+                "= if (outerLen > 0) (true, outerLen, scopedDepth + 1, 1, true)",
+                "= if (outerLen > 0) (true, outerLen, scopedDepth, 1, true)",
                 "rcDropQueueScopeEnter",
             ),
             (
                 "scope_exit_drops_saved_len",
-                "= if (hadOuter) (savedLen, scopedDepth - 1)",
-                "= if (hadOuter) (0, scopedDepth - 1)",
+                "= if (hadOuter) (savedLen, scopedDepth - 1, savedDraining, savedBudget, savedDone)",
+                "= if (hadOuter) (0, scopedDepth - 1, savedDraining, savedBudget, savedDone)",
+                "rcDropQueueScopeExit",
+            ),
+            (
+                "scope_exit_zeroes_budget",
+                "= if (hadOuter) (savedLen, scopedDepth - 1, savedDraining, savedBudget, savedDone)\n    else (0, scopedDepth, savedDraining, savedBudget, savedDone)",
+                "= if (hadOuter) (savedLen, scopedDepth - 1, savedDraining, 0, savedDone)\n    else (0, scopedDepth, savedDraining, 0, savedDone)",
                 "rcDropQueueScopeExit",
             ),
             (
@@ -4698,6 +4704,12 @@ def _submit_d1_rc_region_v2(
                 "finishTeardown",
             ),
             (
+                "direct_leaf_charges_outer_budget",
+                "    foreignTracked: s.foreignTracked - 1,\n    foreignLiveHeap: s.foreignLiveHeap - 1,\n    trackChunkLen: if (s.dtorCount == 0 && s.foreignTracked == 1) 0 else s.trackChunkLen,",
+                "    foreignTracked: s.foreignTracked - 1,\n    foreignLiveHeap: s.foreignLiveHeap - 1,\n    outerBudget: if (s.outerBudget > 0) s.outerBudget - 1 else 0,\n    outerNodesDone: s.outerNodesDone + 1,\n    trackChunkLen: if (s.dtorCount == 0 && s.foreignTracked == 1) 0 else s.trackChunkLen,",
+                "drainForeignDirectLeaf",
+            ),
+            (
                 "flush_consumes_outer_queue",
                 "        localDeferredDrops: s.localDeferredDrops - 1,\n        foreignLiveHeap: s.foreignLiveHeap - 1,",
                 "        localDeferredDrops: s.localDeferredDrops - 1,\n        foreignLiveHeap: s.foreignLiveHeap - 1,\n        stashedOuterDrops: if (s.stashedOuterDrops > 0) s.stashedOuterDrops - 1 else 0,",
@@ -4705,8 +4717,14 @@ def _submit_d1_rc_region_v2(
             ),
             (
                 "finish_loses_outer_queue",
-                "                outerDeferredDrops: restoredOuter,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                drainOuterSaved: 0,\n                drainOuterBudget: 0,\n                flags: 0,\n                releaseRequested: false,",
-                "                outerDeferredDrops: 0,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                drainOuterSaved: 0,\n                drainOuterBudget: 0,\n                flags: 0,\n                releaseRequested: false,",
+                "                outerDeferredDrops: restoredOuter,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                outerBudget: restoredBudget,\n                outerNodesDone: restoredDone,\n                flags: 0,\n                releaseRequested: false,",
+                "                outerDeferredDrops: 0,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                outerBudget: restoredBudget,\n                outerNodesDone: restoredDone,\n                flags: 0,\n                releaseRequested: false,",
+                "finishTeardown",
+            ),
+            (
+                "finish_zeroes_outer_budget",
+                "                outerDeferredDrops: restoredOuter,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                outerBudget: restoredBudget,\n                outerNodesDone: restoredDone,\n                flags: 0,\n                releaseRequested: false,",
+                "                outerDeferredDrops: restoredOuter,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                outerBudget: 0,\n                outerNodesDone: restoredDone,\n                flags: 0,\n                releaseRequested: false,",
                 "finishTeardown",
             ),
             (
