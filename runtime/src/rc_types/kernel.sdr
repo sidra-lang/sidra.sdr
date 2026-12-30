@@ -1262,6 +1262,45 @@ pub verified def rcWorkerQuiesceStep(
       if (cycleCollecting) WqsDeferReentry else WqsCollectCycles
   } else WqsReadyForRelease
 
+/// Full worker quiescence step prior to releasing a pool worker's `mt_active`
+/// lease (`rc_mt_active_dec`), composing `rcWorkerQuiesceStep` with pending
+/// automatic MT cycle collection so zero shared-edge drops or cycle scans can
+/// execute after `mt_active` reaches 0.
+pub data WorkerFullQuiesceStep {
+    WfqDrainDrops,
+    WfqCollectCycles,
+    WfqCollectMtCycles,
+    WfqDeferReentry,
+    WfqReadyForRelease,
+} : Eq
+
+pub verified def rcWorkerQuiesceWithMtStep(
+    dropQLen: Int,
+    purpleLen: Int,
+    dropDraining: Bool,
+    cycleCollecting: Bool,
+    mtCycleCollecting: Bool,
+    mtAutoPending: Bool
+): WorkerFullQuiesceStep
+    requires dropQLen >= 0 && purpleLen >= 0
+    ensures r -> ((dropDraining || mtCycleCollecting) ==> r == WfqDeferReentry)
+    ensures r -> ((!dropDraining && !mtCycleCollecting && dropQLen > 0) ==> r == WfqDrainDrops)
+    ensures r -> ((!dropDraining && !mtCycleCollecting && dropQLen == 0 && purpleLen > 0 && !cycleCollecting) ==> r == WfqCollectCycles)
+    ensures r -> ((!dropDraining && !mtCycleCollecting && dropQLen == 0 && purpleLen > 0 && cycleCollecting) ==> r == WfqDeferReentry)
+    ensures r -> ((!dropDraining && !mtCycleCollecting && dropQLen == 0 && purpleLen == 0 && mtAutoPending && !cycleCollecting) ==> r == WfqCollectMtCycles)
+    ensures r -> ((!dropDraining && !mtCycleCollecting && dropQLen == 0 && purpleLen == 0 && mtAutoPending && cycleCollecting) ==> r == WfqDeferReentry)
+    ensures r -> ((r == WfqReadyForRelease) <==> (!dropDraining && !mtCycleCollecting && dropQLen == 0 && purpleLen == 0 && !mtAutoPending))
+= if (mtCycleCollecting) WfqDeferReentry
+  else match rcWorkerQuiesceStep(dropQLen, purpleLen, dropDraining, cycleCollecting) {
+      WqsDrainDrops -> WfqDrainDrops,
+      WqsCollectCycles -> WfqCollectCycles,
+      WqsDeferReentry -> WfqDeferReentry,
+      WqsReadyForRelease ->
+          if (!mtAutoPending) WfqReadyForRelease
+          else if (cycleCollecting) WfqDeferReentry
+          else WfqCollectMtCycles,
+  }
+
 // ============================================================================
 // 12. Cross-Thread Remote-Free Harvest, Idle Trim Backoff & Page Advise Kernels
 // ============================================================================
@@ -1269,6 +1308,7 @@ pub verified def rcWorkerQuiesceStep(
 pub def rcRemoteHarvestBatchLimit(): Int = 32
 pub def rcRemoteSweepClassesPerStep(): Int = 4
 pub def rcRemoteSweepPagesPerStep(): Int = 16
+pub def rcRemoteSweepVisitedPagesPerStep(): Int = 32
 
 // Bounded remote-free harvest continuation predicate for `rcAllocSmallSlow`:
 // caps the number of pages drained per refill at `limit` so slow-path latency stays O(1)
@@ -1278,6 +1318,75 @@ pub verified def rcRemoteHarvestCanContinue(harvestedPages: Int, limit: Int): Bo
     ensures r -> (r <==> harvestedPages < limit)
         && (harvestedPages >= limit ==> !r)
 = harvestedPages < limit
+
+// Dual-budget continuation predicate for cross-class remote-free sweeping:
+// bounds BOTH total page headers visited (`visitedPages < visitLimit`) AND pages harvested
+// (`harvestedPages < harvestLimit`) per slow-path refill so large live heaps never incur O(N)
+// header scans even when every inspected page has `remote_free == 0`.
+pub verified def rcRemoteSweepCanVisitMore(
+    visitedPages: Int,
+    harvestedPages: Int,
+    visitLimit: Int,
+    harvestLimit: Int
+): Bool
+    requires visitedPages >= 0 && harvestedPages >= 0
+    requires visitLimit >= 1 && visitLimit <= 1024
+    requires harvestLimit >= 1 && harvestLimit <= visitLimit
+    ensures r -> (r <==> (visitedPages < visitLimit && harvestedPages < harvestLimit))
+        && (visitedPages >= visitLimit ==> !r)
+        && (harvestedPages >= harvestLimit ==> !r)
+= visitedPages < visitLimit && harvestedPages < harvestLimit
+
+// Per-class incremental sweep phase action (`phase`: 0=ClassStart, 1=FullList, 2=PartialList).
+pub data RemoteSweepClassAction {
+    RscSkipClass,
+    RscEnterFullList,
+    RscVisitPage,
+    RscEnterPartialList,
+    RscCompleteClass,
+    RscPauseBudget,
+} : Eq
+
+// Pure transition kernel for one incremental step inside size class `c` of a cross-class sweep:
+//   - `phase == 0` with `clsGlobalSeq == clsConfirmedGen` -> `RscSkipClass` (O(1), 0 page reads).
+//   - `phase == 0` with `clsGlobalSeq != clsConfirmedGen` -> `RscEnterFullList`.
+//   - `phase == 1` with `!hasPage` -> `RscEnterPartialList`.
+//   - `phase == 2` with `!hasPage` -> `RscCompleteClass`.
+//   - `phase > 0` with `hasPage`: `RscVisitPage` iff both visited & harvested budgets allow,
+//     else `RscPauseBudget` (pinning the in-class `remote_sweep_page` resume cursor in place).
+pub verified def rcRemoteSweepClassPhaseStep(
+    phase: Int,
+    clsGlobalSeq: Int,
+    clsConfirmedGen: Int,
+    hasPage: Bool,
+    visitedPages: Int,
+    harvestedPages: Int,
+    visitLimit: Int,
+    harvestLimit: Int
+): RemoteSweepClassAction
+    requires phase >= 0 && phase <= 2
+    requires clsGlobalSeq >= 0 && clsConfirmedGen >= 0
+    requires visitedPages >= 0 && harvestedPages >= 0
+    requires visitLimit >= 1 && visitLimit <= 1024
+    requires harvestLimit >= 1 && harvestLimit <= visitLimit
+    ensures r ->
+        ((phase == 0 && clsGlobalSeq == clsConfirmedGen) ==> r == RscSkipClass)
+        && ((phase == 0 && clsGlobalSeq != clsConfirmedGen) ==> r == RscEnterFullList)
+        && ((phase == 1 && !hasPage) ==> r == RscEnterPartialList)
+        && ((phase == 2 && !hasPage) ==> r == RscCompleteClass)
+        && ((phase > 0 && hasPage && !rcRemoteSweepCanVisitMore(visitedPages, harvestedPages, visitLimit, harvestLimit))
+            ==> r == RscPauseBudget)
+        && ((phase > 0 && hasPage && rcRemoteSweepCanVisitMore(visitedPages, harvestedPages, visitLimit, harvestLimit))
+            ==> r == RscVisitPage)
+= if (phase == 0) {
+    if (clsGlobalSeq == clsConfirmedGen) RscSkipClass else RscEnterFullList
+} else if (!hasPage) {
+    if (phase == 1) RscEnterPartialList else RscCompleteClass
+} else if (rcRemoteSweepCanVisitMore(visitedPages, harvestedPages, visitLimit, harvestLimit)) {
+    RscVisitPage
+} else {
+    RscPauseBudget
+}
 
 // Start a new full 31-class remote-free sweep round or resume an active one.
 // Returns `(shouldSweep, nextTargetGen, nextCursor, nextRemClasses)`:

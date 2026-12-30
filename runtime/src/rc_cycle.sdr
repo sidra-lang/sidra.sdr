@@ -641,12 +641,6 @@ def rcQuiesceThreadQueues(t: Cell RcThreadState): Void =
         }
     }
 
-pub extern "rc_quiesce_thread_queues" def rt_rc_quiesce_thread_queues(): Void =
-    match @tlsRcThreadState() {
-        Some(t) -> rcQuiesceThreadQueues(t),
-        None -> (),
-    }
-
 pub def rcDetachThreadQueuesHook(t: Cell RcThreadState): Void = {
     rcQuiesceThreadQueues(t);
     rcDropFreeCachedChunks(t);
@@ -1550,6 +1544,18 @@ pub def rcMtShrinkHighWaterIfNeeded(): Void =
         }
     }
 
+def rcMtAutoCollectShouldRunNow(t: Cell RcThreadState): Bool = {
+    rcCycleEnsureConfig();
+    let total = rcMtTotalRootCount();
+    let hwRaw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+    let hw = if (hwRaw >= 1) hwRaw else 1;
+    let isCol = __rtAtomicLoad(gRcMtCycleCollecting(), rcOrdAcquire()) != 0i32;
+    @t.mt_cycle_collecting == 0i32
+        && rcMtCycleShouldAutoTrigger(
+            total, hw, isCol, @t.drop_draining != 0i32, @t.cycle_collecting != 0i32
+        )
+}
+
 pub def rcMaybeAutoCollectMt(): Void = {
     rcCycleEnsureConfig();
     let total = rcMtTotalRootCount();
@@ -1563,6 +1569,51 @@ pub def rcMaybeAutoCollectMt(): Void = {
     if (!mtCol && rcMtCycleShouldAutoTrigger(total, hw, isCol, drpDrn, stCol)) {
         let _ = rcRunMtCycleCollect(false);
         ()
+    }
+}
+
+// Complete all deferred-drop, ST cycle, and pending automatic MT cycle work strictly
+// BEFORE releasing a worker's `mt_active` lease (`rc_mt_active_dec`), driven by verified
+// `rcWorkerQuiesceWithMtStep`. Any post-quiescence idle trim touches only local slab pages.
+def rcQuiesceThreadQueuesWithMt(t: Cell RcThreadState): Void = {
+    let mtRan = cell false;
+    for () {
+        let mtPending = !@mtRan && rcMtAutoCollectShouldRunNow(t);
+        match rcWorkerQuiesceWithMtStep(
+            @t.drop_q_len,
+            @t.purple_len,
+            @t.drop_draining != 0i32,
+            @t.cycle_collecting != 0i32,
+            @t.mt_cycle_collecting != 0i32,
+            mtPending
+        ) {
+            WfqDrainDrops -> {
+                let _ = rcDropDrainAll(t);
+                continue()
+            },
+            WfqCollectCycles -> {
+                let prevLen = @t.purple_len;
+                let reclaimed = rcCollectCyclesLocal(t, true);
+                if (reclaimed > 0 || @t.purple_len < prevLen || @t.drop_q_len > 0) {
+                    continue()
+                }
+            },
+            WfqCollectMtCycles -> {
+                mtRan <- true;
+                let _ = rcRunMtCycleCollect(false);
+                continue()
+            },
+            WfqDeferReentry -> (),
+            WfqReadyForRelease -> (),
+        }
+    }
+}
+
+pub extern "rc_quiesce_thread_queues" def rt_rc_quiesce_thread_queues(): Void = {
+    rcEnsureRuntimeHooks();
+    match @tlsRcThreadState() {
+        Some(t) -> rcQuiesceThreadQueuesWithMt(t),
+        None -> rcMaybeAutoCollectMt(),
     }
 }
 
@@ -1602,18 +1653,14 @@ pub extern "rc_thread_idle_reclaim" def rt_rc_thread_idle_reclaim(fullCycles: In
     rcEnsureRuntimeHooks();
     match @tlsRcThreadState() {
         Some(t) -> {
-            if (@t.drop_q_len > 0) {
-                let _ = rcDropDrainAll(t);
-                ()
-            };
-            if (@t.purple_len > 0) {
-                if (fullCycles != 0i32) {
-                    let _ = rcCollectCyclesLocal(t, true);
-                    if (@t.drop_q_len > 0) {
-                        let _ = rcDropDrainAll(t);
-                        ()
-                    }
-                } else {
+            if (fullCycles != 0i32) {
+                rcQuiesceThreadQueuesWithMt(t)
+            } else {
+                if (@t.drop_q_len > 0) {
+                    let _ = rcDropDrainAll(t);
+                    ()
+                };
+                if (@t.purple_len > 0) {
                     let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
                     let nSince =
                         if (@t.purple_new_since_cc < 0) 0
@@ -1632,12 +1679,12 @@ pub extern "rc_thread_idle_reclaim" def rt_rc_thread_idle_reclaim(fullCycles: In
                             ()
                         }
                     }
+                };
+                rcMaybeAutoCollectMt();
+                if (@t.drop_q_len > 0) {
+                    let _ = rcDropDrainAll(t);
+                    ()
                 }
-            };
-            rcMaybeAutoCollectMt();
-            if (@t.drop_q_len > 0) {
-                let _ = rcDropDrainAll(t);
-                ()
             };
             rcTrimLocalPages(t)
         },

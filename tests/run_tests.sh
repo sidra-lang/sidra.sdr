@@ -27474,6 +27474,18 @@ pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
     __rtIndex(outArr, 24) <- __rtPtrToInt(__rtCellToPtr(fp.ext_bytes)) - fpBase;
     __rtIndex(outArr, 25) <- __rtPtrToInt(__rtCellToPtr(th.purple_new_since_cc)) - thBase;
     __rtIndex(outArr, 26) <- __rtPtrToInt(__rtCellToPtr(th.cycle_next_wait)) - thBase;
+    __rtIndex(outArr, 27) <- __rtPtrToInt(__rtCellToPtr(th.region_slab_head)) - thBase;
+    __rtIndex(outArr, 28) <- __rtPtrToInt(__rtCellToPtr(th.region_slab_count)) - thBase;
+    __rtIndex(outArr, 29) <- __rtPtrToInt(__rtCellToPtr(th.mt_cycle_collecting)) - thBase;
+    __rtIndex(outArr, 30) <- __rtPtrToInt(__rtCellToPtr(th.cycle_last_excess_live)) - thBase;
+    __rtIndex(outArr, 31) <- __rtPtrToInt(__rtCellToPtr(th.owned_page_count)) - thBase;
+    __rtIndex(outArr, 32) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_gen)) - thBase;
+    __rtIndex(outArr, 33) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_target_gen)) - thBase;
+    __rtIndex(outArr, 34) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_cls_target)) - thBase;
+    __rtIndex(outArr, 35) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_cursor)) - thBase;
+    __rtIndex(outArr, 36) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_rem)) - thBase;
+    __rtIndex(outArr, 37) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_phase)) - thBase;
+    __rtIndex(outArr, 38) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_page)) - thBase;
 
     pg.slot_size <- __rtIntToU16(4096);
     pg.capacity <- __rtIntToU16(65535);
@@ -27575,8 +27587,12 @@ typedef struct {
     int64_t owned_page_count;
     int64_t remote_sweep_gen;
     int64_t remote_sweep_target_gen;
+    int64_t remote_sweep_cls_target;
     int64_t remote_sweep_cursor;
     int64_t remote_sweep_rem;
+    int32_t remote_sweep_phase;
+    int32_t pad_rs;
+    void *remote_sweep_page;
 } rc_thread_state_t;
 
 typedef struct {
@@ -27707,7 +27723,7 @@ int main(void) {
     void *fp = calloc(1, sizeof(rc_foreign_ptr_box_t));
     assert(pg && seg && lh && dc && th && td && fp);
 
-    int64_t out[27] = {0};
+    int64_t out[39] = {0};
     int64_t sum = sdr_a3_verify_layouts(pg, seg, lh, dc, th, td, fp, out);
     assert(sum == 4096 + 65535 + 123456789);
     assert(out[0] == 64 && out[0] == (int64_t)sizeof(rc_page_t));
@@ -27737,6 +27753,18 @@ int main(void) {
     assert(out[24] == (int64_t)offsetof(rc_foreign_ptr_box_t, ext_bytes));
     assert(out[25] == (int64_t)offsetof(rc_thread_state_t, purple_new_since_cc));
     assert(out[26] == (int64_t)offsetof(rc_thread_state_t, cycle_next_wait));
+    assert(out[27] == (int64_t)offsetof(rc_thread_state_t, region_slab_head));
+    assert(out[28] == (int64_t)offsetof(rc_thread_state_t, region_slab_count));
+    assert(out[29] == (int64_t)offsetof(rc_thread_state_t, mt_cycle_collecting));
+    assert(out[30] == (int64_t)offsetof(rc_thread_state_t, cycle_last_excess_live));
+    assert(out[31] == (int64_t)offsetof(rc_thread_state_t, owned_page_count));
+    assert(out[32] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_gen));
+    assert(out[33] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_target_gen));
+    assert(out[34] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_cls_target));
+    assert(out[35] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_cursor));
+    assert(out[36] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_rem));
+    assert(out[37] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_phase));
+    assert(out[38] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_page));
     free(pg); free(seg); free(lh); free(dc); free(th); free(td); free(fp);
     puts("FREESTANDING_A3_OK");
     return 0;

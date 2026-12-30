@@ -3105,6 +3105,11 @@ def _submit_d1_rc_w1_w3(
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 2) RcHeaderProtoState {",
             "    WqsDeferReentry ->\n        if (s.mtActiveCount >= 1) RcHeaderProtoState {",
         ),
+        (
+            "rc_hdr_release_before_mt_auto_quiesce",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: false,",
+            "    WfqCollectMtCycles -> RcHeaderProtoState {\n        born: s.born,\n        rc: s.rc,\n        liveRefs: s.liveRefs,\n        isImmortal: s.isImmortal,\n        isSaturated: s.isSaturated,\n        isMt: s.isMt,\n        isFreed: s.isFreed,\n        noUaf: s.noUaf,\n        noDoubleFree: s.noDoubleFree,\n        mtActiveCount: s.mtActiveCount - 1,\n        workerDropQ: s.workerDropQ,\n        workerPurple: s.workerPurple,\n        workerDropDraining: s.workerDropDraining,\n        quiesceSafe: s.quiesceSafe,\n        workerMtAutoPending: s.workerMtAutoPending,",
+        ),
     ]
     def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
         assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
@@ -4702,13 +4707,13 @@ def _submit_d1_rc_w4_w5(
     rc_rs_mutants = [
         (
             "rc_rs_cap_skips_class",
-            "        let classesCompleted =\n            if (hitCap) s.pendingClass - roundCur\n            else classBudget;",
-            "        let classesCompleted = classBudget;",
+            "                let classesCompleted =\n                    if (hitCap) s.pendingClass - roundCur\n                    else classBudget;",
+            "                let classesCompleted = classBudget;",
         ),
         (
             "rc_rs_midpass_confirms_global_seq",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, roundCur, roundRem, classesCompleted, hitCap);",
+            "            let (nextConf, nextCur, nextRem) =\n                rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+            "            let (nextConf, nextCur, nextRem) =\n                rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, roundCur, roundRem, classBudget, false);",
         ),
         (
             "rc_rs_during_trim_confirms_post_seq",
@@ -4717,8 +4722,23 @@ def _submit_d1_rc_w4_w5(
         ),
         (
             "rc_rs_cap_clears_hitcap_flag",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+        ),
+        (
+            "rc_rs_visited_budget_ignored",
+            "                let liveVisited = if (remLive > visitLim) visitLim else remLive;",
+            "                let liveVisited = remLive;",
+        ),
+        (
+            "rc_rs_pause_restarts_from_head",
+            "                let outInClassPos = if (hitCap) nextInClassPos else 0;",
+            "                let outInClassPos = 0;",
+        ),
+        (
+            "rc_rs_skip_untouched_class_reads_pages",
+            "            let skipAct = rcRemoteSweepClassPhaseStep(0, 0, 0, false, 0, 0, visitLim, harvestLim);",
+            "            let skipAct = RscEnterFullList;",
         ),
     ]
     if run_mutants:

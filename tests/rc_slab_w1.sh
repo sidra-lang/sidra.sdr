@@ -1172,6 +1172,60 @@ static void run_cross_class_sweep_case(int midpass) {
 static void test_cross_class_remote_sweep_cap_and_midpass(void) {
     run_cross_class_sweep_case(0);
     run_cross_class_sweep_case(1);
+
+    /* Tail progress behind many live pages in the SAME class:
+       512 live pages (~8 MiB) sit ahead of 128 remotely-freed tail pages in class 26.
+       Bounded 32-page visited steps must resume in-place across class-22 allocations
+       without restarting from list head, reclaiming the tail pages before trim. */
+    const int kTailCount = 128 * 8;
+    const int kLiveHeadCount = 512 * 8;
+    const int kOtherAlloc = 2048; /* 128 class-22 slow refills > (512 + 128) / 32 */
+    void **tail = (void **)malloc((size_t)kTailCount * sizeof(void *));
+    void **head = (void **)malloc((size_t)kLiveHeadCount * sizeof(void *));
+    void **other = (void **)malloc((size_t)kOtherAlloc * sizeof(void *));
+    assert(tail != NULL && head != NULL && other != NULL);
+
+    /* Allocate tail first so it ends up deeper in full_pages[26] (LIFO push). */
+    for (int i = 0; i < kTailCount; i++) {
+        tail[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(tail[i] != NULL);
+    }
+    for (int i = 0; i < kLiveHeadCount; i++) {
+        head[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(head[i] != NULL);
+        memset(head[i], 0x3c, 2040);
+    }
+    int64_t segs_with_both = rc_segment_count();
+    SweepFreeArg tail_arg = { tail, kTailCount };
+    pthread_t tt;
+    assert(pthread_create(&tt, NULL, sweep_remote_free_worker, &tail_arg) == 0);
+    pthread_join(tt, NULL);
+
+    for (int i = 0; i < kOtherAlloc; i++) {
+        other[i] = rc_alloc(1016, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(other[i] != NULL);
+        memset(other[i], 0x6b, 1016);
+    }
+    /* Tail pages (~0.5 segment) were reclaimed and reused for class-22 pages before trim. */
+    assert(rc_segment_count() <= segs_with_both + 1);
+    for (int i = 0; i < kLiveHeadCount; i++) {
+        const uint8_t *b = (const uint8_t *)head[i];
+        assert(b[0] == 0x3c && b[2039] == 0x3c);
+        rc_free_raw(head[i]);
+    }
+    for (int i = 0; i < kOtherAlloc; i++) {
+        const uint8_t *b = (const uint8_t *)other[i];
+        assert(b[0] == 0x6b && b[1015] == 0x6b);
+        rc_free_raw(other[i]);
+    }
+    rc_thread_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+    free(tail);
+    free(head);
+    free(other);
+
     printf("PASS [test_cross_class_remote_sweep_cap_and_midpass]\n");
 }
 

@@ -981,7 +981,7 @@ cat > "$TMP_DIR/w5_mt_auto_reclaim.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesPushStr, bytesToString}
-use std.conc.{spawn, await, chanNew, chanSend, chanRecv, mvarEmpty, mvarPut, actorSpawn, actorAsk, actorStop}
+use std.conc.{spawn, await, chanNew, chanSend, chanRecv, mvarNew, mvarRead, mvarEmpty, mvarPut, actorSpawn, actorAsk, actorStop}
 use sys.time.sleepMs
 use sys.rc
 
@@ -998,6 +998,11 @@ data ChCycle {
 data LocalCycle {
     payload: String,
     next: Cell (Option LocalCycle),
+}
+
+data SharedEdgeLink {
+    shared: MVar Int,
+    next: Cell (Option SharedEdgeLink),
 }
 
 def make32K(): String = {
@@ -1136,6 +1141,24 @@ def main(): Void = {
     };
     let segsAfter = sys.rc.segmentCount();
     if (segsAfter > 3) panic("parked worker segments retained: segs=" + intToStr(segsAfter));
+
+    // 7. Spawn task creating a local ST cycle holding an external edge to a main-thread MVar:
+    //    worker must collect the local cycle & drop the shared edge BEFORE releasing `mt_active`.
+    let sharedAcc = cell 0;
+    for (si = 0) {
+        if (si < 40) {
+            let mv = mvarNew(27);
+            let tEdge = spawn(() -> {
+                let lk = SharedEdgeLink { shared: mv, next: cell None };
+                lk.next <- Some(lk);
+                1
+            });
+            let rv = await(tEdge);
+            sharedAcc <- @sharedAcc + mvarRead(mv) + rv;
+            continue(si + 1)
+        }
+    };
+    if (@sharedAcc != 40 * 28) panic("shared-edge spawn quiesce mismatch: " + intToStr(@sharedAcc));
 
     let _ = sys.rc.collectCycles();
     sys.rc.trim();
