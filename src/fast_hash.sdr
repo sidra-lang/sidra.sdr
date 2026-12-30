@@ -10,8 +10,8 @@ use std.vec.{vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapKeys, mapLen}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use std.str.{strStartsWith, strIndexOfByte, strSplitChar, parseInt}
-use std.path.pathJoin
-use sys.fs.{readFile, fileSize}
+use std.path.{pathJoin, pathDirname}
+use sys.fs.{readFile, fileSize, mkdirAll}
 use sys.ffi.{foreignAlloc, withForeign, byteAt as ptrByteAt}
 use sys.env.hostOs
 use sys.time.nowMs
@@ -19,6 +19,7 @@ use host_ffi.{hostFileIdentity, hostFopen, hostFread, hostFerror, hostFclose, wr
 use host_path.{toForwardSep, stripTrailingSep}
 use diag.hexDigitLowerByte
 use loader.loaderCanonicalPath
+use cache_store.frontend_kernel.statShardShouldAdmit
 
 // ============================================================================
 // Pure-Sidra 128-Bit Fast Non-Cryptographic Hash (Dual 64-Bit SplitMix/XXH Lanes)
@@ -283,19 +284,75 @@ pub def fastHash128FileBinary(path: String): Option String =
     }
 
 // ============================================================================
-// Racy-Mtime-Safe Persistent `stat` Content-Hash Index (`stat_v1.idx`)
+// Racy-Mtime-Safe Lazy Per-Directory Sharded `stat` Content-Hash Index (`stat_v2`)
 // ============================================================================
 
+def kStatShardMaxEntries: Int = 512
+
 def gStatIdxLoaded: Cell Bool = cell false
-def gStatIdxPath: Cell String = cell ""
-def gStatIdxDirty: Cell Bool = cell false
-def gStatIdxMap: Cell (Map String (String, String)) = cell mapNew()
+def gStatCacheDir: Cell String = cell ""
+def gStatShards: Cell (Map String (Map String (String, String))) = cell mapNew()
+def gStatDirtyShards: Cell (Map String Bool) = cell mapNew()
 def gStatMemoRun: Cell (Map String String) = cell mapNew()
 def gStatProcStartMs: Cell Int = cell 0
 
 def fhFileIdentity(path: String): String = match hostFileIdentity(path) {
     None -> "",
     Some(s) -> s,
+}
+
+def statShardHexForCanon(canonPath: String): String = {
+    let dirKey = toForwardSep(pathDirname(canonPath));
+    strSlice(fastHash128Hex("stat-shard-v2|" + dirKey), 0, 24)
+}
+
+def statShardBucketDir(cacheBaseDir: String, shardHex: String): String =
+    pathJoin(pathJoin(cacheBaseDir, "stat_v2"), strSlice(shardHex, 0, 2))
+
+def statShardPath(cacheBaseDir: String, shardHex: String): String =
+    pathJoin(statShardBucketDir(cacheBaseDir, shardHex), "st_" + shardHex + ".idx")
+
+def loadOrGetStatShard(canonPath: String): (String, Map String (String, String)) = {
+    let shardHex = statShardHexForCanon(canonPath);
+    let shards = @gStatShards;
+    match mapGet(shards, shardHex) {
+        Some(mp) -> (shardHex, mp),
+        None -> {
+            let mp: Map String (String, String) = mapNew();
+            mapInsert(shards, shardHex, mp);
+            let idxPath = statShardPath(@gStatCacheDir, shardHex);
+            match fileSize(idxPath) {
+                Some(sz) if (sz > 0 && sz <= 1048576) -> match readFile(idxPath) {
+                    Ok(raw) -> match strIndexOfByte(raw, 10, 0) {
+                        Some(nl) -> {
+                            let hdr = strSlice(raw, 0, nl);
+                            let body = strSlice(raw, nl + 1, strLen(raw));
+                            match strSplitChar(hdr, '\t') {
+                                Cons("#stat-v2", Cons(storedHash, Nil))
+                                    if (isHex32(storedHash) && fastHash128PairHex("stat-v2\n", body) == storedHash) -> {
+                                    forEach(strSplitChar(body, '\n'), ln -> {
+                                        if (strLen(ln) > 0) {
+                                            match strSplitChar(ln, '\t') {
+                                                Cons(fid, Cons(h, Cons(cp, Nil)))
+                                                    if (strLen(fid) > 0 && isHex32(h) && strLen(cp) > 0) ->
+                                                    mapInsert(mp, cp, (fid, h)),
+                                                _ -> (),
+                                            }
+                                        }
+                                    })
+                                },
+                                _ -> (),
+                            }
+                        },
+                        None -> (),
+                    },
+                    Err(_) -> (),
+                },
+                _ -> (),
+            };
+            (shardHex, mp)
+        },
+    }
 }
 
 // Parse POSIX `sec.nsec` into Unix milliseconds, or Win32 100ns FILETIME ticks into Unix milliseconds.
@@ -373,99 +430,79 @@ pub def isBadLineField(s: String): Bool = {
 }
 
 pub def statCacheInit(cacheBaseDir: String): Void = {
-    let idxPath = pathJoin(cacheBaseDir, "stat_v1.idx");
-    if (@gStatIdxLoaded && @gStatIdxPath == idxPath) ()
+    if (@gStatIdxLoaded && @gStatCacheDir == cacheBaseDir) ()
     else {
         gStatIdxLoaded <- true;
-        gStatIdxPath <- idxPath;
-        gStatIdxDirty <- false;
-        gStatProcStartMs <- nowMs();
-        let mp: Map String (String, String) = mapNew();
-        gStatIdxMap <- mp;
-        match fileSize(idxPath) {
-            Some(sz) if (sz > 0 && sz <= 8388608) -> match readFile(idxPath) {
-                Ok(raw) -> match strIndexOfByte(raw, 10, 0) {
-                    Some(nl) -> {
-                        let hdr = strSlice(raw, 0, nl);
-                        let body = strSlice(raw, nl + 1, strLen(raw));
-                        match strSplitChar(hdr, '\t') {
-                            Cons("#stat-v2", Cons(storedHash, Nil))
-                                if (isHex32(storedHash) && fastHash128PairHex("stat-v2\n", body) == storedHash) -> {
-                                forEach(strSplitChar(body, '\n'), ln -> {
-                                    if (strLen(ln) > 0) {
-                                        match strSplitChar(ln, '\t') {
-                                            Cons(fid, Cons(h, Cons(cp, Nil)))
-                                                if (strLen(fid) > 0 && isHex32(h) && strLen(cp) > 0) ->
-                                                mapInsert(mp, cp, (fid, h)),
-                                            _ -> (),
-                                        }
-                                    }
-                                })
-                            },
-                            _ -> (),
-                        }
-                    },
-                    None -> (),
-                },
-                Err(_) -> (),
-            },
-            _ -> (),
-        }
+        gStatCacheDir <- cacheBaseDir;
+        gStatShards <- mapNew();
+        gStatDirtyShards <- mapNew();
+        gStatProcStartMs <- nowMs()
     }
 }
 
 pub def statCacheFlush(): Void =
-    if (!@gStatIdxDirty || strLen(@gStatIdxPath) == 0) ()
+    if (!@gStatIdxLoaded || strLen(@gStatCacheDir) == 0 || mapLen(@gStatDirtyShards) == 0) ()
     else {
-        let mp = @gStatIdxMap;
-        let idxPath = @gStatIdxPath;
-        gStatIdxDirty <- false;
-        let bodyBuf = bytesWithCap(4096);
-        let written = cell 0;
-        forEach(vecToList(mapKeys(mp)), cp -> {
-            if (@written < 8192) {
-                match mapGet(mp, cp) {
-                    Some((fid, h)) if (!isBadLineField(fid) && !isBadLineField(cp) && isHex32(h)) -> {
-                        bytesPushStr(bodyBuf, fid);
-                        bytesPushByte(bodyBuf, 9);
-                        bytesPushStr(bodyBuf, h);
-                        bytesPushByte(bodyBuf, 9);
-                        bytesPushStr(bodyBuf, cp);
-                        bytesPushByte(bodyBuf, 10);
-                        written <- @written + 1
-                    },
-                    _ -> (),
-                }
+        let baseDir = @gStatCacheDir;
+        let shards = @gStatShards;
+        let dirtyKeys = vecToList(mapKeys(@gStatDirtyShards));
+        gStatDirtyShards <- mapNew();
+        forEach(dirtyKeys, shardHex ->
+            match mapGet(shards, shardHex) {
+                Some(mp) -> {
+                    let bdir = statShardBucketDir(baseDir, shardHex);
+                    let _ = mkdirAll(bdir);
+                    let idxPath = statShardPath(baseDir, shardHex);
+                    let bodyBuf = bytesWithCap(1024);
+                    let written = cell 0;
+                    forEach(vecToList(mapKeys(mp)), cp -> {
+                        if (@written < kStatShardMaxEntries) {
+                            match mapGet(mp, cp) {
+                                Some((fid, h)) if (!isBadLineField(fid) && !isBadLineField(cp) && isHex32(h)) -> {
+                                    bytesPushStr(bodyBuf, fid);
+                                    bytesPushByte(bodyBuf, 9);
+                                    bytesPushStr(bodyBuf, h);
+                                    bytesPushByte(bodyBuf, 9);
+                                    bytesPushStr(bodyBuf, cp);
+                                    bytesPushByte(bodyBuf, 10);
+                                    written <- @written + 1
+                                },
+                                _ -> (),
+                            }
+                        }
+                    });
+                    let body = bytesToString(bodyBuf);
+                    let chk = fastHash128PairHex("stat-v2\n", body);
+                    let out = bytesWithCap(strLen(body) + 64);
+                    bytesPushStr(out, "#stat-v2\t");
+                    bytesPushStr(out, chk);
+                    bytesPushByte(out, 10);
+                    bytesPushStr(out, body);
+                    writeFileAtomicQuiet(idxPath, bytesToString(out))
+                },
+                None -> (),
             }
-        });
-        let body = bytesToString(bodyBuf);
-        let chk = fastHash128PairHex("stat-v2\n", body);
-        let out = bytesWithCap(strLen(body) + 64);
-        bytesPushStr(out, "#stat-v2\t");
-        bytesPushStr(out, chk);
-        bytesPushByte(out, 10);
-        bytesPushStr(out, body);
-        writeFileAtomicQuiet(idxPath, bytesToString(out))
+        )
     }
 
-/// Record a known `(path, contentHash)` into the persistent stat index ONLY if its mtime/ctime
-/// were already at least 2 seconds older than process startup (`gStatProcStartMs`), preventing
-/// TOCTOU races where the file changed between reading its contents and statting it here.
+/// Record a known `(path, contentHash)` into the lazy per-directory stat shard ONLY if its
+/// mtime/ctime were already at least 2 seconds older than process startup (`gStatProcStartMs`),
+/// preventing TOCTOU races where the file changed between reading its contents and statting it.
 pub def statCacheRecordContentHash(path: String, canonPath: String, contentHash: String, useCache: Bool): Void = {
     if (strLen(canonPath) > 0 && isHex32(contentHash)) {
         mapInsert(@gStatMemoRun, canonPath, contentHash);
         if (useCache && @gStatIdxLoaded) {
             let curId = fhFileIdentity(path);
-            let startMs = @gStatProcStartMs;
-            if (isStatIdentitySafeForCache(curId, startMs)) {
-                let mp = @gStatIdxMap;
+            let idSafe = isStatIdentitySafeForCache(curId, @gStatProcStartMs);
+            if (idSafe) {
+                let (shardHex, mp) = loadOrGetStatShard(canonPath);
                 let alreadySame = match mapGet(mp, canonPath) {
                     Some((oldId, oldH)) -> oldId == curId && oldH == contentHash,
                     None -> false,
                 };
-                if (!alreadySame && mapLen(mp) < 8192) {
+                if (statShardShouldAdmit(mapLen(mp), kStatShardMaxEntries, alreadySame, idSafe)) {
                     mapInsert(mp, canonPath, (curId, contentHash));
-                    gStatIdxDirty <- true
+                    mapInsert(@gStatDirtyShards, shardHex, true)
                 }
             }
         }
@@ -478,18 +515,21 @@ def statCachedFileHashWith(path: String, useCache: Bool, computeHash: () -> Opti
         let idBefore = fhFileIdentity(path);
         let nowBefore = nowMs();
         if (isStatIdentitySafeForCache(idBefore, nowBefore)) {
-            match mapGet(@gStatIdxMap, canon) {
+            let (shardHex, mp) = loadOrGetStatShard(canon);
+            match mapGet(mp, canon) {
                 Some((storedId, storedH)) if (storedId == idBefore) -> Some(storedH),
                 _ -> match computeHash() {
                     Some(h) -> {
                         let idAfter = fhFileIdentity(path);
                         let nowAfter = nowMs();
-                        if (idAfter == idBefore && isStatIdentitySafeForCache(idAfter, nowAfter)) {
-                            let mp = @gStatIdxMap;
-                            if (mapLen(mp) < 8192) {
-                                mapInsert(mp, canon, (idAfter, h));
-                                gStatIdxDirty <- true
-                            }
+                        let idSafe = idAfter == idBefore && isStatIdentitySafeForCache(idAfter, nowAfter);
+                        let alreadySame = match mapGet(mp, canon) {
+                            Some((oldId, oldH)) -> oldId == idAfter && oldH == h,
+                            None -> false,
+                        };
+                        if (statShardShouldAdmit(mapLen(mp), kStatShardMaxEntries, alreadySame, idSafe)) {
+                            mapInsert(mp, canon, (idAfter, h));
+                            mapInsert(@gStatDirtyShards, shardHex, true)
                         };
                         Some(h)
                     },

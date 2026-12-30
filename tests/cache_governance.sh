@@ -110,7 +110,10 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     g0 = gen_dirs[0]
     assert (g0 / ".meta").is_file(), "missing .meta in generation dir"
     assert (g0 / ".heartbeat").is_file(), "missing .heartbeat in generation dir"
-    assert (cache1 / "stat_v1.idx").is_file(), "missing stat_v1.idx at build cache root"
+    stat_v2_dir = cache1 / "stat_v2"
+    assert stat_v2_dir.is_dir(), f"missing sharded stat_v2 dir at {stat_v2_dir}"
+    stat_shards = [f for sd in stat_v2_dir.iterdir() if sd.is_dir() and SHARD_RE.match(sd.name) for f in sd.iterdir() if f.is_file() and f.name.startswith("st_") and f.name.endswith(".idx")]
+    assert stat_shards, f"expected at least one sharded stat_v2/*.idx file in {stat_v2_dir}"
 
     sharded_roots = [
         g0 / "cgu",
@@ -119,6 +122,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         g0 / "proj" / "sdri",
         g0 / "proj" / "sdrmeta",
         cache1 / "native",
+        stat_v2_dir,
     ]
     for sr in sharded_roots:
         assert sr.is_dir(), f"expected sharded root {sr}"
@@ -131,7 +135,12 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
             for f in sd.iterdir():
                 assert f.is_file(), f"unexpected nested dir in shard {sd}: {f}"
 
-    # Verify warm check hit + warm project build hit + warm native hit
+    # Verify warm check hit + warm project build hit + warm native hit + cold/warm `-e` parity
+    ll_cold = tmp / "emit_cold.ll"
+    ll_warm = tmp / "emit_warm.ll"
+    run_cmd([str(sidra_bin), "build", "--no-cache", "-e", "-o", str(ll_cold)], cwd=proj, env=env1)
+    run_cmd([str(sidra_bin), "build", "-e", "-o", str(ll_warm)], cwd=proj, env=env1)
+    assert ll_cold.read_bytes() == ll_warm.read_bytes(), "cold vs warm `build -e` LLVM IR mismatch"
     r_warm_chk = run_cmd([str(sidra_bin), "check"], cwd=proj, env=env1)
     assert "check=hit" in r_warm_chk.stderr, f"expected check=hit, got: {r_warm_chk.stderr}"
     r_warm_bld = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(bin1)], cwd=proj, env=env1)
@@ -424,6 +433,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     assert "Cleaned " in r_cln, f"unexpected clean output: {r_cln}"
     assert pkg_file.exists(), "default cache clean must preserve cache/p/"
     assert not (leg_build / "gen").exists(), "default cache clean must remove build/gen when only Sidra gens existed"
+    assert not (leg_build / "stat_v2").exists(), "default cache clean must remove build/stat_v2 shards"
     run_cmd([str(sidra_bin), "cache", "clean", "--all"], env=env_leg)
     assert not pkg_file.exists(), "cache clean --all must remove cache/p/"
 
