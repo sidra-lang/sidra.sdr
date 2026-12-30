@@ -1165,7 +1165,7 @@ def _submit_d1_tasks(
         conc_fn_names = [
             "rngToNonNeg", "ringSlotIdx", "stealStartIdx",
             "stealWorkerIdx", "deadlineAddMsSat", "deadlineRemMsClamped",
-            "rcIdleTrimNextWaitMs", "rcSchedIdleTrimAction",
+            "rcIdleTrimNextWaitMs", "rcSchedIdleTrimAction", "rcFiberEffectiveWaitMs",
         ]
         conc_fn_args: list[str] = []
         for fn_nm in conc_fn_names:
@@ -4701,6 +4701,11 @@ def _submit_d1_rc_w4_w5(
             "rc_rs_busy_trim_runs_full_scan",
             "    let ctx = if (isSustainedIdle) TctxSustainedIdle else TctxBusyEmptyQueue;",
             "    let ctx = TctxSustainedIdle;",
+        ),
+        (
+            "rc_rs_busy_trim_releases_empty_direct",
+            "    let scope = rcTrimScopeDecision(ctx, s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);",
+            "    let scope =\n        if (!isSustainedIdle && s.hasEmptyDirect) TsEmptyDirectOnly\n        else rcTrimScopeDecision(ctx, s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);",
         ),
     ]
     if run_mutants:

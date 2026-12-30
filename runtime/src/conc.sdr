@@ -188,36 +188,56 @@ pub verified def rcIdleTrimNextWaitMs(
     }
 
 // Unified scheduler idle-loop trim dispatch shared by pool workers, actors, and fibers:
-//   - Busy momentary empty queue (`!idleWaited`): runs at most ONE O(1) bounded step
-//     (`SitBusyStep` -> `c_rc_thread_trim_step()`), NEVER triggering an unbounded full scan.
-//   - Sustained idle (`idleWaited`, after waking from an idle wait with no new work): runs
-//     full trim (`SitSustainedFull` -> `c_rc_thread_trim()`) up to 2 attempts so concurrent
-//     remote frees arriving mid-scan are reclaimed immediately without another wait cycle.
+//   - Busy momentary empty queue (`!idleWaited`): ALWAYS returns `SitNone` so busy serial RPCs
+//     never release hot local `direct_pages` or run full-heap scans between messages.
+//   - Sustained idle (`idleWaited`, after waking from an actual idle wait with no new work):
+//     runs `SitSustainedFull` (`c_rc_thread_trim()`) up to 2 attempts so concurrent remote frees
+//     arriving mid-scan are reclaimed immediately without another wait cycle.
 pub data SchedIdleTrimAction {
     SitNone,
-    SitBusyStep,
     SitSustainedFull,
 } : Eq
 
 pub verified def rcSchedIdleTrimAction(
     idleWaited: Bool,
-    busyStepped: Bool,
     trimRetries: Int,
     needsTrim: Bool
 ): SchedIdleTrimAction
     requires trimRetries >= 0
     ensures r ->
         (!needsTrim ==> r == SitNone)
-        && ((!idleWaited && busyStepped) ==> r == SitNone)
-        && ((!idleWaited && !busyStepped && needsTrim) ==> r == SitBusyStep)
-        && (!idleWaited ==> r != SitSustainedFull)
+        && (!idleWaited ==> r == SitNone)
         && ((idleWaited && trimRetries < 2 && needsTrim) ==> r == SitSustainedFull)
         && ((idleWaited && trimRetries >= 2) ==> r == SitNone)
-= if (!needsTrim) SitNone
-  else if (!idleWaited) {
-      if (busyStepped) SitNone else SitBusyStep
+= if (!idleWaited || !needsTrim) SitNone
+  else if (trimRetries < 2) SitSustainedFull
+  else SitNone
+
+// Final blocking wait deadline shared by BOTH fiber condvar wait AND fiber netpoll wait
+// (after re-reading `fiberNextTimerTimeoutMs()`):
+//   - `timerWaitMs == 0`: timer already due -> return `0` immediately (do not sleep).
+//   - `timerWaitMs < 0`: no pending timer; if `trimCapMs > 0` cap at `trimCapMs` (NEVER
+//     block indefinitely when the worker owns pages), else `-1` (indefinite wait).
+//   - `timerWaitMs > 0`: return `min(timerWaitMs, trimCapMs)` when `trimCapMs > 0` (NEVER
+//     delay an earlier timer and NEVER exceed `trimCapMs`), else `timerWaitMs`.
+pub verified def rcFiberEffectiveWaitMs(timerWaitMs: Int, trimCapMs: Int): Int
+    requires trimCapMs >= 0 && trimCapMs <= 60000
+    ensures r ->
+        (timerWaitMs == 0 ==> r == 0)
+        && ((timerWaitMs < 0 && trimCapMs == 0) ==> r == -1)
+        && ((timerWaitMs < 0 && trimCapMs > 0) ==> r == trimCapMs)
+        && ((timerWaitMs > 0 && trimCapMs == 0) ==> r == timerWaitMs)
+        && ((timerWaitMs > 0 && trimCapMs > 0 && trimCapMs < timerWaitMs) ==> r == trimCapMs)
+        && ((timerWaitMs > 0 && trimCapMs > 0 && trimCapMs >= timerWaitMs) ==> r == timerWaitMs)
+        && (trimCapMs > 0 ==> (r >= 0 && r <= trimCapMs))
+        && (timerWaitMs > 0 ==> (r > 0 && r <= timerWaitMs))
+= if (timerWaitMs == 0) 0
+  else if (timerWaitMs < 0) {
+      if (trimCapMs > 0) trimCapMs else -1
+  } else if (trimCapMs > 0 && trimCapMs < timerWaitMs) {
+      trimCapMs
   } else {
-      if (trimRetries < 2) SitSustainedFull else SitNone
+      timerWaitMs
   }
 
 def getenvLit(name: String): Option Ptr = {
@@ -2359,7 +2379,6 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
 
         let idleSinceNs = cell 0;
         let idleWaited = cell false;
-        let busyStepped = cell false;
         let trimRetries = cell 0;
         let idleWaitMs = cell 0;
         let retired = cell false;
@@ -2369,7 +2388,6 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                     Some(t) -> {
                         idleSinceNs <- 0;
                         idleWaited <- false;
-                        busyStepped <- false;
                         trimRetries <- 0;
                         idleWaitMs <- 0;
                         let hasMore = match @gPoolQHead() { Some(_) -> true, None -> false };
@@ -2389,17 +2407,9 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         executeTask(t);
                         c_mutex_lock(muPool())
                     },
-                    None ->
-                        match rcSchedIdleTrimAction(
-                            @idleWaited, @busyStepped, @trimRetries,
-                            c_rc_thread_needs_trim_for_ctx(if (@idleWaited) 1i32 else 0i32) != 0i32
-                        ) {
-                            SitBusyStep -> {
-                                busyStepped <- true;
-                                c_mutex_unlock(muPool());
-                                c_rc_thread_trim_step();
-                                c_mutex_lock(muPool())
-                            },
+                    None -> {
+                        let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                        match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
                             SitSustainedFull -> {
                                 trimRetries <- @trimRetries + 1;
                                 idleWaitMs <- 0;
@@ -2461,7 +2471,8 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                                     trimRetries <- 0
                                 }
                             },
-                        },
+                        }
+                    },
                 };
                 continue()
             }
@@ -3478,7 +3489,6 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         a.mut_ver <- @a.mut_ver + 1;
 
         let idleWaited = cell false;
-        let busyStepped = cell false;
         let trimRetries = cell 0;
         let idleWaitMs = cell 0;
         let stopped = cell false;
@@ -3494,7 +3504,6 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         };
                         a.mut_ver <- @a.mut_ver + 1;
                         idleWaited <- false;
-                        busyStepped <- false;
                         trimRetries <- 0;
                         idleWaitMs <- 0;
                         c_mutex_unlock(@a.mu);
@@ -3525,40 +3534,34 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                     None ->
                         if (@a.stop_requested) {
                             stopped <- true
-                        } else match rcSchedIdleTrimAction(
-                            @idleWaited, @busyStepped, @trimRetries,
-                            c_rc_thread_needs_trim_for_ctx(if (@idleWaited) 1i32 else 0i32) != 0i32
-                        ) {
-                            SitBusyStep -> {
-                                busyStepped <- true;
-                                c_mutex_unlock(@a.mu);
-                                c_rc_thread_trim_step();
-                                c_mutex_lock(@a.mu)
-                            },
-                            SitSustainedFull -> {
-                                trimRetries <- @trimRetries + 1;
-                                idleWaitMs <- 0;
-                                c_mutex_unlock(@a.mu);
-                                c_rc_thread_trim();
-                                c_mutex_lock(@a.mu)
-                            },
-                            SitNone -> {
-                                let nextTrimWait = rcIdleTrimNextWaitMs(
-                                    c_rc_thread_has_owned_pages() != 0i32,
-                                    @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
-                                );
-                                idleWaitMs <- nextTrimWait;
-                                a.waiters <- @a.waiters + 1i32;
-                                if (nextTrimWait > 0) {
-                                    let _ = condTimedwaitMs(@a.cv, @a.mu, intToI32(nextTrimWait));
-                                    ()
-                                } else {
-                                    condWait(@a.cv, @a.mu)
-                                };
-                                a.waiters <- @a.waiters - 1i32;
-                                idleWaited <- true;
-                                trimRetries <- 0
-                            },
+                        } else {
+                            let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                            match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
+                                SitSustainedFull -> {
+                                    trimRetries <- @trimRetries + 1;
+                                    idleWaitMs <- 0;
+                                    c_mutex_unlock(@a.mu);
+                                    c_rc_thread_trim();
+                                    c_mutex_lock(@a.mu)
+                                },
+                                SitNone -> {
+                                    let nextTrimWait = rcIdleTrimNextWaitMs(
+                                        c_rc_thread_has_owned_pages() != 0i32,
+                                        @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
+                                    );
+                                    idleWaitMs <- nextTrimWait;
+                                    a.waiters <- @a.waiters + 1i32;
+                                    if (nextTrimWait > 0) {
+                                        let _ = condTimedwaitMs(@a.cv, @a.mu, intToI32(nextTrimWait));
+                                        ()
+                                    } else {
+                                        condWait(@a.cv, @a.mu)
+                                    };
+                                    a.waiters <- @a.waiters - 1i32;
+                                    idleWaited <- true;
+                                    trimRetries <- 0
+                                },
+                            }
                         },
                 };
                 continue()
@@ -5030,42 +5033,54 @@ def pollHandleReadyEvents(evBuf: Cell RtPollEvent, count: Int): Void = {
     wtFlushBatch(@wakeHead)
 }
 
-def fiberNetpollTryPoll(w: Cell FiberWorker, evBuf: Cell RtPollEvent, timeoutMs: Int, enterIdle: Bool): Int = {
+def fiberNetpollTryPoll(
+    w: Cell FiberWorker,
+    evBuf: Cell RtPollEvent,
+    nonBlocking: Bool,
+    trimCapMs: Int
+): (Int, Bool) = {
     let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
-    if (h <= 0) 0
+    if (h <= 0) (0, false)
     else match @gPollFnWait() {
-        None -> 0,
+        None -> (0, false),
         Some(waitFn) ->
-            if (!__rtAtomicCas(gNetpollActive(), 0i32, 1i32, ordSeqCst(), ordAcquire())) 0
+            if (!__rtAtomicCas(gNetpollActive(), 0i32, 1i32, ordSeqCst(), ordAcquire())) (0, false)
             else {
                 // Re-check work and earliest timer AFTER publishing `gNetpollActive = 1` (SeqCst)
                 // so a concurrent `fiberTimerInsertNode`, `workerLocalPush`, or `workerPinnedPush` cannot be missed.
+                // Merge the re-read timer deadline with `trimCapMs` via verified `rcFiberEffectiveWaitMs`
+                // so a positive idle-trim cap is never dropped to `-1` (indefinite wait) and an earlier
+                // timer is never delayed.
+                let safeCap =
+                    if (trimCapMs < 0) 0
+                    else if (trimCapMs > 60000) 60000
+                    else trimCapMs;
                 let effToMs =
-                    if (timeoutMs == 0) 0
-                    else fiberNextTimerTimeoutMs();
+                    if (nonBlocking) 0
+                    else rcFiberEffectiveWaitMs(fiberNextTimerTimeoutMs(), safeCap);
                 let doWait =
-                    if (timeoutMs == 0) true
+                    if (nonBlocking) true
                     else if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) != 0i32) false
                     else if (effToMs == 0) false
                     else !workerHasAvailableWork(w);
                 if (!doWait) {
                     __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
-                    0
+                    (0, false)
                 } else {
-                    let _ = enterIdle;
                     let n32 = callPollWait(waitFn, h, __rtCellToPtr(evBuf), intToI32(pollBatchCap()), effToMs);
                     __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
                     let n = i32ToInt(n32);
+                    let didBlock = !nonBlocking && n >= 0;
                     if (n > 0) {
                         pollHandleReadyEvents(evBuf, n);
-                        n
+                        (n, didBlock)
                     } else if (n < 0) {
                         // Hard poll failure (e.g. closed poller): avoid tight spin
                         if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32) {
                             c_thread_yield()
                         };
-                        0
-                    } else 0
+                        (0, false)
+                    } else (0, didBlock)
                 }
             },
     }
@@ -5935,7 +5950,7 @@ def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell S
     //    - Every 32 ticks (tick & 31 == 16): reserved pinned-queue turn (never shadowed by local!)
     let fairPick: Option (Cell SdrFiber) =
         if ((tick & 63) == 0) {
-            let _ = fiberNetpollTryPoll(w, evBuf, 0, false);
+            let _ = fiberNetpollTryPoll(w, evBuf, true, 0);
             fiberGlobalPopOne()
         } else if ((tick & 31) == 0) {
             fiberGlobalPopOne()
@@ -5952,7 +5967,7 @@ def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell S
                 None -> match fiberGlobalPopBatch(w) {
                     Some(f) -> Some(f),
                     None -> {
-                        let polled = fiberNetpollTryPoll(w, evBuf, 0, false);
+                        let (polled, _) = fiberNetpollTryPoll(w, evBuf, true, 0);
                         let afterPoll =
                             if (polled > 0) {
                                 match workerLocalPop(w) {
@@ -5986,7 +6001,6 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         let evBuf: Cell RtPollEvent = __rtPtrToCell(evBufRaw);
 
         let idleWaited = cell false;
-        let busyStepped = cell false;
         let trimRetries = cell 0;
         let idleWaitMs = cell 0;
         let running = cell true;
@@ -5995,7 +6009,6 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                 match workerFindWork(w, evBuf) {
                     Some(f) -> {
                         idleWaited <- false;
-                        busyStepped <- false;
                         trimRetries <- 0;
                         idleWaitMs <- 0;
                         fiberSwitchIn(w, f);
@@ -6007,14 +6020,8 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         } else {
                             let _ = fiberTimersDrain(c_time_mono_ns());
                             if (!workerHasAvailableWork(w)) {
-                                match rcSchedIdleTrimAction(
-                                    @idleWaited, @busyStepped, @trimRetries,
-                                    c_rc_thread_needs_trim_for_ctx(if (@idleWaited) 1i32 else 0i32) != 0i32
-                                ) {
-                                    SitBusyStep -> {
-                                        busyStepped <- true;
-                                        c_rc_thread_trim_step()
-                                    },
+                                let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                                match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
                                     SitSustainedFull -> {
                                         trimRetries <- @trimRetries + 1;
                                         idleWaitMs <- 0;
@@ -6028,25 +6035,19 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                                                 @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
                                             );
                                             idleWaitMs <- trimWait;
-                                            let effPollMs =
-                                                if (trimWait > 0 && (toMs < 0 || trimWait < toMs)) trimWait
-                                                else toMs;
                                             let netpollH = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
                                             let didNetpoll =
                                                 if (netpollH > 0 && __rtAtomicLoad(gNetpollActive(), ordAcquire()) == 0i32) {
-                                                    let _ = fiberNetpollTryPoll(w, evBuf, effPollMs, true);
-                                                    true
+                                                    let (_, waited) = fiberNetpollTryPoll(w, evBuf, false, trimWait);
+                                                    waited
                                                 } else false;
                                             let slept = cell false;
-                                            if (!didNetpoll) {
+                                            if (!didNetpoll && __rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
                                                 c_mutex_lock(muFiberSched());
                                                 let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), 1i32, ordSeqCst());
                                                 if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
-                                                    let toMs2 = fiberNextTimerTimeoutMs();
-                                                    if (toMs2 != 0) {
-                                                        let effWaitMs =
-                                                            if (trimWait > 0 && (toMs2 < 0 || trimWait < toMs2)) trimWait
-                                                            else toMs2;
+                                                    let effWaitMs = rcFiberEffectiveWaitMs(fiberNextTimerTimeoutMs(), trimWait);
+                                                    if (effWaitMs != 0) {
                                                         match @gFiberWorkCv() {
                                                             Some(cv) -> {
                                                                 if (effWaitMs > 0) {
