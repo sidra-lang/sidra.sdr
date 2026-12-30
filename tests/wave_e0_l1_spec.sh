@@ -612,7 +612,7 @@ fn = fns[0]
 assert "alloca { ptr," not in fn, f"hybridWorker$effspec$ stack-allocated surviving $ev$heap$ closure:\n{fn}"
 assert fn.count("@rc_alloc_small") >= 2, f"hybridWorker$effspec$ must heap-allocate surviving $ev$heap$ closures:\n{fn}"
 PYEOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ev_heap$EXE_EXT" "$TMP_DIR/e0_ev_heap.sdr"
 assert_eq "e0_hybrid_ev_heap_gc_verify" "133" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e0_ev_heap$EXE_EXT")"
 
 # ============================================================================

@@ -125,7 +125,7 @@ def main(): Void = {
 EOF
 
 CTFE_STATS_LOG="$TMP_DIR/pos_stats.log"
-SIDRA_CTFE_STATS=1 "$ABS_SIDRA_BIN" -O2 --gc-verify --no-cache -e "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos.ll" 2> "$CTFE_STATS_LOG"
+SIDRA_CTFE_STATS=1 "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/pos.sdr" -o "$TMP_DIR/pos.ll" 2> "$CTFE_STATS_LOG"
 verify_ir "$TMP_DIR/pos.ll"
 
 "$PYTHON" - "$TMP_DIR/pos.ll" "$CTFE_STATS_LOG" << 'PYEOF'
@@ -537,7 +537,7 @@ EOF
 sed 's/gI2NegFix/gI32Neg/' "$TMP_DIR/tiny_rodata.sdr" > "$TMP_DIR/tiny_rodata_fixed.sdr"
 mv "$TMP_DIR/tiny_rodata_fixed.sdr" "$TMP_DIR/tiny_rodata.sdr"
 
-"$ABS_SIDRA_BIN" -O2 --gc-verify --no-cache -e "$TMP_DIR/tiny_rodata.sdr" -o "$TMP_DIR/tiny_rodata.ll"
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/tiny_rodata.sdr" -o "$TMP_DIR/tiny_rodata.ll"
 verify_ir "$TMP_DIR/tiny_rodata.ll"
 
 "$PYTHON" - "$TMP_DIR/tiny_rodata.ll" "$OPT_BIN" << 'PYEOF'

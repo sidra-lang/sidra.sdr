@@ -777,7 +777,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" build --no-project --no-cache --gc-verify --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_l2_l3_heap$EXE_EXT" "$TMP_DIR/e1_l2_l3_heap.sdr"
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_l2_l3_heap$EXE_EXT" "$TMP_DIR/e1_l2_l3_heap.sdr"
 assert_eq "e1_l2_l3_heap_gc_verify" "E:-13" "$(SIDRA_GC_STRESS=1 "$TMP_DIR/e1_l2_l3_heap$EXE_EXT")"
 
 echo "PASS [wave_e1_l2_zero_cost]: all L2 zero-cost optimization & soundness checks passed!"
