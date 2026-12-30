@@ -958,12 +958,16 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
     };
 
     // 3. Only if another thread remotely freed into this size class since our last check,
-    //    harvest `full_pages[cls]` via verified two-phase `rcSameClassPreReadStep` +
-    //    `rcSameClassPostReadStep`:
-    //      - Checks visit/harvest budget STRICTLY BEFORE reading `pg.remote_free` (`<= 32` loads).
+    //    harvest `full_pages[cls]` via verified `rcSameClassPreReadStep`,
+    //    `rcSameClassPostReadStep`, and `rcSameClassConfirmGen`:
+    //      - Step 3 checks visit/harvest budget STRICTLY BEFORE reading `pg.remote_free`
+    //        (`<= 32` probe loads for this step; Step 4 cross-class sweep has its own `<= 32`
+    //        probe budget, and `rcExchangeRemoteFree` CAS retries are separate).
     //      - Once a usable slot is obtained (`hasRes == true`), stops immediately on the first
-    //        page without pending remote frees (`ScqStopAfterResult`), matching single-slot reuse
-    //        latency while batch-reclaiming consecutive completely-empty remotely-freed pages.
+    //        page without pending remote frees (`ScqStopAfterResult`).
+    //      - Commits ONLY the pre-walk snapshot `safeStart` via `rcSameClassConfirmGen` and
+    //        ONLY on `ScfoComplete`, so any concurrent remote free arriving on an already-visited
+    //        page during the walk leaves `remote_harvest_gen[cls] < remote_frees_by_class[cls]`.
     match @res {
         Some(_) -> (),
         None -> {
@@ -971,11 +975,14 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
             let curRemGen = __rtAtomicLoad(__rtIndex(rcGlobalRemoteFreesByClass(g), cls), rcOrdAcquire());
             let genSlot = __rtIndex(rcThrRemoteHarvestGen(t), cls);
             if (curRemGen != @genSlot) {
+                let safeStart = if (curRemGen > 0) curRemGen else 0;
+                let safePrev = if (@genSlot > 0) @genSlot else 0;
                 let cur: Cell (Option (Cell RcPage)) = cell @fullSlot;
                 let visited = cell 0;
                 let harvested = cell 0;
                 let batchLim = rcRemoteHarvestBatchLimit();
                 let walking = cell true;
+                let finishOutcome: Cell SameClassFinishOutcome = cell ScfoBudgetPaused;
                 for () {
                     if (@walking) {
                         let curOpt = @cur;
@@ -984,16 +991,18 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
                             rcSameClassPreReadStep(hasPg, @visited, @harvested, batchLim, batchLim);
                         match preAct {
                             ScpCompleteConfirm -> {
-                                let safeCur = if (curRemGen > 0) curRemGen else 0;
-                                let safePrev = if (@genSlot > 0) @genSlot else 0;
-                                genSlot <- rcRemoteTrimConfirmGen(safeCur, safePrev);
+                                finishOutcome <- ScfoComplete;
                                 walking <- false
                             },
                             ScpPauseBudget -> {
+                                finishOutcome <- ScfoBudgetPaused;
                                 walking <- false
                             },
                             ScpReadHeader -> match curOpt {
-                                None -> { walking <- false },
+                                None -> {
+                                    finishOutcome <- ScfoComplete;
+                                    walking <- false
+                                },
                                 Some(pg) -> {
                                     visited <- nextVis;
                                     let nxtOpt: Option (Cell RcPage) = match @pg.next_page {
@@ -1004,6 +1013,7 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
                                     let hasRes = match @res { Some(_) -> true, None -> false };
                                     match rcSameClassPostReadStep(hasRes, pgHasRem) {
                                         ScqStopAfterResult -> {
+                                            finishOutcome <- ScfoStoppedAfterResult;
                                             walking <- false
                                         },
                                         ScqSkipLiveContinue -> {
@@ -1047,7 +1057,8 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
                         };
                         continue()
                     }
-                }
+                };
+                genSlot <- rcSameClassConfirmGen(@finishOutcome, safeStart, safePrev)
             }
         },
     };
@@ -1512,7 +1523,7 @@ def rcTrimEmptyDirectPages(t: Cell RcThreadState): Void = {
     }
 }
 
-pub def rcTrimLocalPages(t: Cell RcThreadState, forceFull: Bool): Void = {
+pub def rcTrimLocalPages(t: Cell RcThreadState, ctx: TrimContext): Void = {
     let g = rcGlobal();
     let preScanSeq = __rtAtomicLoad(g.total_remote_frees, rcOrdAcquire());
     let safePre = if (preScanSeq > 0) preScanSeq else 0;
@@ -1522,7 +1533,7 @@ pub def rcTrimLocalPages(t: Cell RcThreadState, forceFull: Bool): Void = {
         if (rawRem < 0) 0
         else if (rawRem > rcNumSmallClasses()) rcNumSmallClasses()
         else rawRem;
-    match rcTrimScopeDecision(forceFull, safePrev, safeRem, safePre, @t.has_empty_direct != 0i32) {
+    match rcTrimScopeDecision(ctx, safePrev, safeRem, safePre, @t.has_empty_direct != 0i32) {
         TsNone -> (),
         TsEmptyDirectOnly -> rcTrimEmptyDirectPages(t),
         TsFullScan -> {
@@ -1558,13 +1569,36 @@ pub def rcTrimLocalPages(t: Cell RcThreadState, forceFull: Bool): Void = {
 
 pub extern "rc_thread_trim" def rt_rc_thread_trim(): Void =
     match @tlsRcState() {
-        Some(t) -> rcTrimLocalPages(t, false),
+        Some(t) -> rcTrimLocalPages(t, TctxSustainedIdle),
+        None -> (),
+    }
+
+pub extern "rc_thread_trim_step" def rt_rc_thread_trim_step(): Void =
+    match @tlsRcState() {
+        Some(t) -> rcTrimLocalPages(t, TctxBusyEmptyQueue),
         None -> (),
     }
 
 pub extern "rc_thread_has_owned_pages" def rt_rc_thread_has_owned_pages(): Int32 =
     match @tlsRcState() {
         Some(t) -> if (@t.owned_page_count > 0) 1i32 else 0i32,
+        None -> 0i32,
+    }
+
+def rcThreadNeedsTrimCtx(ctx: TrimContext): Int32 =
+    match @tlsRcState() {
+        Some(t) -> {
+            let owned = if (@t.owned_page_count > 0) @t.owned_page_count else 0;
+            let conf = if (@t.remote_sweep_gen > 0) @t.remote_sweep_gen else 0;
+            let rawRem = @t.remote_sweep_rem;
+            let rem =
+                if (rawRem < 0) 0
+                else if (rawRem > rcNumSmallClasses()) rcNumSmallClasses()
+                else rawRem;
+            let curSeq = __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdAcquire());
+            let cur = if (curSeq > 0) curSeq else 0;
+            if (rcTrimNeededForContext(ctx, owned, conf, rem, cur, @t.has_empty_direct != 0i32)) 1i32 else 0i32
+        },
         None -> 0i32,
     }
 
@@ -1585,12 +1619,15 @@ pub extern "rc_thread_needs_remote_trim" def rt_rc_thread_needs_remote_trim(): I
         None -> 0i32,
     }
 
+pub extern "rc_thread_needs_trim_for_ctx" def rt_rc_thread_needs_trim_for_ctx(sustainedIdle: Int32): Int32 =
+    rcThreadNeedsTrimCtx(if (sustainedIdle != 0i32) TctxSustainedIdle else TctxBusyEmptyQueue)
+
 pub extern "rc_global_remote_free_seq" def rt_rc_global_remote_free_seq(): Int =
     __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdAcquire())
 
 pub def rcTrimSlabMemory(): Void = {
     match @tlsRcState() {
-        Some(t) -> rcTrimLocalPages(t, true),
+        Some(t) -> rcTrimLocalPages(t, TctxExplicit),
         None -> (),
     };
     let g = rcGlobal();

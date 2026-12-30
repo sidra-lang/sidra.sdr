@@ -1,42 +1,53 @@
 // Unbounded inductive protocol proof for Same-Class & Cross-Class Remote-Free Sweep,
-// Cursor Unlink Preservation, and Idle Trim Scoping
-// (`runtime/src/rc_alloc.sdr` + `runtime/src/rc_types/kernel.sdr` + `runtime/src/conc.sdr`):
+// Cursor Unlink Preservation, Same-Class Entry-Snapshot Confirmation, and Busy vs
+// Sustained-Idle Trim Scoping (`runtime/src/rc_alloc.sdr` + `runtime/src/rc_types/kernel.sdr`
+// + `runtime/src/conc.sdr`):
 //   sidra verify --protocol --induction --src-root . verify/rc_remote_sweep_protocol.sdr
 //
 // Directly executes the production pure transition kernels in `runtime/src/rc_types/kernel.sdr`:
-//   `rcSameClassPreReadStep`, `rcSameClassPostReadStep`,
+//   `rcSameClassPreReadStep`, `rcSameClassPostReadStep`, `rcSameClassConfirmGen`,
 //   `rcRemoteSweepBeginOrContinue`, `rcRemoteSweepClassTransition`, `rcSweepCursorOnUnlink`,
 //   `rcRemoteSweepStepFinish`, `rcRemoteTrimConfirmGen`, `rcTrimScopeDecision`,
 //   `rcRemoteTrimIsNeeded`, `rcPageShouldAdviseOnReturn`
 // across 8 production-wired protocol actions:
 //   1. `protocolStep_beginOrContinueRound`: starts/resumes a 31-class round and resets refill budget
-//   2. `protocolStep_classStep`: executes ONE production `rcRemoteSweepClassTransition` step across
-//      all 3 phases (`0` ClassStart -> `1` FullList -> `2` PartialList -> `0` Complete/Skip)
+//   2. `protocolStep_classStep`: executes ONE production `rcRemoteSweepClassTransition` step
+//      (supporting 1..4 skipped unchanged classes via `rcRemoteSweepClassesPerStep()`, then
+//      entering or pausing mid-class across all 3 phases: `0` -> `1` FullList -> `2` PartialList -> `0`)
 //   3. `protocolStep_remoteFree`: concurrent remote free into `full_pages` or `partial_pages`
-//      (permitted even while `phase == 1` or `phase == 2` is actively scanning the tracked class!)
+//      of the tracked class, INCLUDING landing on an already-visited page behind the active
+//      same-class Step 3 cursor (`sameVisitedPending`)
 //   4. `protocolStep_unlinkLivePage`: owner-thread unlink/move (`rcSweepCursorOnUnlink`) on a page
 //      before (`0`), at (`1`, matching pinned cursor), or after (`2`) the cursor in `full` or `partial`
 //   5. `protocolStep_allocLivePage`: grows `fullLive` or `partLive` dynamically (and optionally
 //      marks a locally emptied parked direct page `hasEmptyDirect`)
-//   6. `protocolStep_trimIdle`: executes `rcTrimScopeDecision` (`TsNone` / `TsEmptyDirectOnly` /
-//      `TsFullScan`) + `rcRemoteTrimConfirmGen` + `rcRemoteTrimIsNeeded`
-//   7. `protocolStep_trimWithConcurrentRemoteFree`: full 31-class idle trim raced by mid-scan frees
+//   6. `protocolStep_trimIdle`: executes `rcTrimScopeDecision` & `rcTrimNeededForContext` for
+//      BOTH `TctxBusyEmptyQueue` (`TsNone` / `TsEmptyDirectOnly`, NEVER `TsFullScan`, leaving
+//      pending remote generations unconfirmed for `TctxSustainedIdle`) and `TctxSustainedIdle`
+//      (`TsNone` / `TsEmptyDirectOnly` / `TsFullScan`)
+//   7. `protocolStep_trimWithConcurrentRemoteFree`: sustained-idle full 31-class trim raced by
+//      mid-scan remote frees
 //   8. `protocolStep_sameClassStep`: two-phase Step 3 harvest (`rcSameClassPreReadStep` BEFORE
-//      header read, `rcSameClassPostReadStep` AFTER header read) with real stateful `samePos`,
-//      `sameVisited`, `sameHarvested`, `sameHasResult` progression (`sameVisited <= 32` strictly!)
+//      header read, `rcSameClassPostReadStep` AFTER header read) + production `rcSameClassConfirmGen`
+//      with explicit entry snapshot `sameStartGen` and behind-cursor arrivals `sameVisitedPending`
 //
 // Proves unboundedly via 1-induction (with full action non-vacuity checking):
 //   1. Cursor unlink soundness: unlinking/moving the pinned cursor (`targetRel == 1`) follows its
-//      successor (`SucaFollowNext`) or list end (`SucaReachListEnd`), keeping `cursorDetached == false`
-//      and all remaining tail pages reachable.
-//   2. Strict pre-read budget bound: `sameVisited <= 32` and `stepVisited <= 32` checked BEFORE
-//      every page-header read; early pause never confirms `clsConfirmedGen` or `confirmedGen`.
-//   3. Zero-scan idle scope: unchanged momentary empty queues select `TsNone`; local empty direct
-//      pages select `TsEmptyDirectOnly` (O(31)) without full-heap traversal; new remote frees or
-//      unfinished sweeps select `TsFullScan` and never swallow mid-trim arrivals.
+//      successor (`SucaFollowNext`) or list end (`SucaReachListEnd`), keeping `cursorDetached == false`.
+//   2. Strict pre-read budget bounds: same-class Step 3 visits `<= 32` headers (`sameVisited <= 32`)
+//      and cross-class Step 4 visits `<= 32` headers (`stepVisited <= 32`) across `<= 4` classes
+//      (`stepClassesDone <= 4`) per slow-path step; CAS retries in `rcExchangeRemoteFree` are separate.
+//   3. Entry-snapshot confirmation soundness: even if a page already visited behind the Step 3
+//      cursor receives a concurrent remote free (`sameVisitedPending > 0`), reaching list end
+//      (`ScfoComplete`) commits only `sameStartGen`, preserving `clsConfirmedGen < clsGlobalSeq`.
+//   4. Busy vs sustained-idle trim separation: `TctxBusyEmptyQueue` NEVER runs `TsFullScan`
+//      (at most O(31) `TsEmptyDirectOnly` when `hasEmptyDirect`, else O(1) `TsNone`), leaving
+//      pending generations unconfirmed so `rcTrimNeededForContext(TctxSustainedIdle, ...)` stays
+//      true until sustained idle completes full reclamation without swallowing mid-scan frees.
 
 use runtime.src.rc_types.kernel.{
     rcRemoteHarvestBatchLimit,
+    rcRemoteSweepClassesPerStep,
     rcRemoteSweepPagesPerStep,
     rcRemoteSweepVisitedPagesPerStep,
     SameClassPreReadAction,
@@ -49,6 +60,11 @@ use runtime.src.rc_types.kernel.{
     ScqSkipLiveContinue,
     ScqStopAfterResult,
     rcSameClassPostReadStep,
+    SameClassFinishOutcome,
+    ScfoComplete,
+    ScfoBudgetPaused,
+    ScfoStoppedAfterResult,
+    rcSameClassConfirmGen,
     SweepCursorOp,
     ScoClear,
     ScoLoadFull,
@@ -64,11 +80,16 @@ use runtime.src.rc_types.kernel.{
     rcRemoteSweepBeginOrContinue,
     rcRemoteSweepStepFinish,
     rcRemoteTrimConfirmGen,
+    TrimContext,
+    TctxBusyEmptyQueue,
+    TctxSustainedIdle,
+    TctxExplicit,
     TrimScope,
     TsNone,
     TsEmptyDirectOnly,
     TsFullScan,
     rcTrimScopeDecision,
+    rcTrimNeededForContext,
     rcRemoteTrimIsNeeded,
     PageReturnOrigin,
     ProLocalEmpty,
@@ -98,6 +119,10 @@ data RemoteSweepProtoState {
     phase: Int,
     stepVisited: Int,
     stepHarvested: Int,
+    stepClassesDone: Int,
+    sameActive: Bool,
+    sameStartGen: Int,
+    sameVisitedPending: Int,
     samePos: Int,
     sameVisited: Int,
     sameHarvested: Int,
@@ -108,7 +133,10 @@ data RemoteSweepProtoState {
 }
 
 def totalOwned(s: RemoteSweepProtoState): Int =
-    s.fullLive + s.fullPending + s.partLive + s.partPending + s.extraOwned
+    s.fullLive + s.fullPending + s.sameVisitedPending + s.partLive + s.partPending + s.extraOwned
+
+def totalPending(s: RemoteSweepProtoState): Int =
+    s.fullPending + s.sameVisitedPending + s.partPending
 
 def classAlreadyPassed(cursor: Int, remClasses: Int, cls: Int): Bool =
     remClasses > 0 && cls < cursor
@@ -134,6 +162,10 @@ def protocolInit(): RemoteSweepProtoState = RemoteSweepProtoState {
     phase: 0,
     stepVisited: 0,
     stepHarvested: 0,
+    stepClassesDone: 0,
+    sameActive: false,
+    sameStartGen: 0,
+    sameVisitedPending: 0,
     samePos: 0,
     sameVisited: 0,
     sameHarvested: 0,
@@ -164,28 +196,42 @@ def protocolInvariant(s: RemoteSweepProtoState): Bool =
     && s.phase >= 0 && s.phase <= 2
     && s.stepVisited >= 0 && s.stepVisited <= rcRemoteSweepVisitedPagesPerStep()
     && s.stepHarvested >= 0 && s.stepHarvested <= rcRemoteSweepPagesPerStep()
+    && s.stepClassesDone >= 0 && s.stepClassesDone <= rcRemoteSweepClassesPerStep()
+    && s.sameStartGen >= 0 && s.sameStartGen <= s.clsGlobalSeq
+    && s.sameVisitedPending >= 0 && s.sameVisitedPending <= 32768
+    && s.fullPending + s.sameVisitedPending <= 32768
     && s.samePos >= 0 && s.samePos <= s.fullLive
     && s.sameVisited >= 0 && s.sameVisited <= rcRemoteHarvestBatchLimit()
     && s.sameHarvested >= 0 && s.sameHarvested <= s.sameVisited
+    && (!s.sameActive ==> (
+        s.samePos == 0 && s.sameVisited == 0 && s.sameHarvested == 0
+        && !s.sameHasResult && s.sameVisitedPending == 0
+    ))
+    && (s.sameVisitedPending > 0 ==> (
+        s.sameActive && s.sameStartGen < s.clsGlobalSeq && s.clsConfirmedGen < s.clsGlobalSeq
+    ))
     && !s.cursorDetached
     && (s.remClasses == 0 ==> (s.cursor == 0 && s.phase == 0 && s.fullPos == 0 && s.partPos == 0))
     && (s.remClasses > 0 ==> (s.cursor + s.remClasses == 31 && s.targetGen >= s.confirmedGen))
     && (s.phase == 0 ==> (s.fullPos == 0 && s.partPos == 0))
     && (s.phase == 1 ==> (s.remClasses > 0 && s.cursor == s.pendingClass && s.partPos == 0))
     && (s.phase == 2 ==> (s.remClasses > 0 && s.cursor == s.pendingClass && s.fullPos == 0))
-    && ((s.fullPending + s.partPending > 0) ==> (
+    && (totalPending(s) > 0 ==> (
         s.pendingSeq > 0
         && s.confirmedGen < s.pendingSeq
         && s.clsConfirmedGen < s.clsGlobalSeq
         && (classAlreadyPassed(s.cursor, s.remClasses, s.pendingClass) ==> s.targetGen < s.pendingSeq)
-        && ((s.phase == 2 && s.fullPending > 0) ==> (s.clsTargetGen < s.clsGlobalSeq && s.targetGen < s.pendingSeq))
-        && rcRemoteTrimIsNeeded(totalOwned(s), s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect)
+        && ((s.phase == 2 && (s.fullPending + s.sameVisitedPending) > 0) ==>
+            (s.clsTargetGen < s.clsGlobalSeq && s.targetGen < s.pendingSeq))
+        && totalOwned(s) > 0
+        && (s.globalSeq != s.confirmedGen || s.remClasses > 0)
     ))
     && s.contractOk
 
-// Action 1: Start a new 31-class sweep round or resume an active one at slow-path refill entry.
+// Action 1: Start a new 31-class sweep round or resume an active one at slow-path Step 4 entry
+// (executes only after Step 3 same-class harvest has exited, so `!s.sameActive`).
 def protocolStep_beginOrContinueRound(s: RemoteSweepProtoState): RemoteSweepProtoState
-    requires totalOwned(s) > 0
+    requires !s.sameActive && totalOwned(s) > 0
 = {
     let (active, roundTarget, roundCur, roundRem) =
         rcRemoteSweepBeginOrContinue(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, s.globalSeq);
@@ -211,19 +257,37 @@ def protocolStep_beginOrContinueRound(s: RemoteSweepProtoState): RemoteSweepProt
         phase: if (!active || startingFresh) 0 else s.phase,
         stepVisited: 0,
         stepHarvested: 0,
+        stepClassesDone: 0,
+        sameActive: false,
+        sameStartGen: s.sameStartGen,
+        sameVisitedPending: 0,
         samePos: 0,
         sameVisited: 0,
         sameHarvested: 0,
         sameHasResult: false,
         hasEmptyDirect: s.hasEmptyDirect,
         cursorDetached: s.cursorDetached,
-        contractOk: s.contractOk && (active || (s.fullPending + s.partPending == 0)),
+        contractOk: s.contractOk && (active || totalPending(s) == 0),
     }
 }
 
-// Action 2: Execute ONE iteration of the production `rcRemoteSweepClassTransition` kernel.
-def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
-    requires s.remClasses > 0
+// Action 2: Execute ONE production `rcRemoteSweepClassTransition` step inside an active
+// cross-class sweep round, bounded by `rcRemoteSweepClassesPerStep()` (`<= 4` classes/step).
+// When `s.cursor != s.pendingClass`, `skipBatch` (1..4) models skipping 1..4 unchanged classes
+// in one step (including 1..3 completed classes followed by pausing mid-class on `pendingClass`).
+def protocolStep_classStep(
+    s: RemoteSweepProtoState,
+    skipBatch: Int
+): RemoteSweepProtoState
+    requires !s.sameActive && s.remClasses > 0
+    requires s.stepClassesDone < rcRemoteSweepClassesPerStep()
+    requires skipBatch >= 1 && skipBatch <= rcRemoteSweepClassesPerStep()
+    requires (s.cursor == s.pendingClass) ==> skipBatch == 1
+    requires (s.cursor != s.pendingClass) ==> (
+        skipBatch <= s.remClasses
+        && s.stepClassesDone + skipBatch <= rcRemoteSweepClassesPerStep()
+        && (s.pendingClass < s.cursor || s.pendingClass >= s.cursor + skipBatch)
+    )
 = {
     let visitLim = rcRemoteSweepVisitedPagesPerStep();
     let harvestLim = rcRemoteSweepPagesPerStep();
@@ -232,7 +296,7 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
             0, 0, 0, false, s.stepVisited, s.stepHarvested, visitLim, harvestLim
         );
         let (nextConf, nextCur, nextRem) =
-            rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 1, false);
+            rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, skipBatch, false);
         let stepOk = nextPh == 0 && curOp == ScoClear && nextVis == s.stepVisited && !confirmCls && doneCls && !paused;
         RemoteSweepProtoState {
             globalSeq: s.globalSeq,
@@ -255,10 +319,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
             phase: nextPh,
             stepVisited: nextVis,
             stepHarvested: s.stepHarvested,
-            samePos: s.samePos,
-            sameVisited: s.sameVisited,
-            sameHarvested: s.sameHarvested,
-            sameHasResult: s.sameHasResult,
+            stepClassesDone: s.stepClassesDone + skipBatch,
+            sameActive: false,
+            sameStartGen: s.sameStartGen,
+            sameVisitedPending: 0,
+            samePos: 0,
+            sameVisited: 0,
+            sameHarvested: 0,
+            sameHasResult: false,
             hasEmptyDirect: s.hasEmptyDirect,
             cursorDetached: s.cursorDetached,
             contractOk: s.contractOk && stepOk,
@@ -283,7 +351,7 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                 RemoteSweepProtoState {
                     globalSeq: s.globalSeq,
                     pendingClass: s.pendingClass,
-                    pendingSeq: if (s.fullPending + s.partPending == 0) 0 else s.pendingSeq,
+                    pendingSeq: if (totalPending(s) == 0) 0 else s.pendingSeq,
                     clsGlobalSeq: s.clsGlobalSeq,
                     clsConfirmedGen: nextClsConf,
                     clsTargetGen: s.clsTargetGen,
@@ -301,10 +369,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: nextPh,
                     stepVisited: nextVis,
                     stepHarvested: s.stepHarvested,
-                    samePos: s.samePos,
-                    sameVisited: s.sameVisited,
-                    sameHarvested: s.sameHarvested,
-                    sameHasResult: s.sameHasResult,
+                    stepClassesDone: s.stepClassesDone + 1,
+                    sameActive: false,
+                    sameStartGen: s.sameStartGen,
+                    sameVisitedPending: 0,
+                    samePos: 0,
+                    sameVisited: 0,
+                    sameHarvested: 0,
+                    sameHasResult: false,
                     hasEmptyDirect: s.hasEmptyDirect,
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && clrOk,
@@ -333,10 +405,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: nextPh,
                     stepVisited: nextVis,
                     stepHarvested: s.stepHarvested,
-                    samePos: s.samePos,
-                    sameVisited: s.sameVisited,
-                    sameHarvested: s.sameHarvested,
-                    sameHasResult: s.sameHasResult,
+                    stepClassesDone: s.stepClassesDone,
+                    sameActive: false,
+                    sameStartGen: s.sameStartGen,
+                    sameVisitedPending: 0,
+                    samePos: 0,
+                    sameVisited: 0,
+                    sameHarvested: 0,
+                    sameHasResult: false,
                     hasEmptyDirect: s.hasEmptyDirect,
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && loadOk,
@@ -365,10 +441,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: nextPh,
                     stepVisited: nextVis,
                     stepHarvested: s.stepHarvested,
-                    samePos: s.samePos,
-                    sameVisited: s.sameVisited,
-                    sameHarvested: s.sameHarvested,
-                    sameHasResult: s.sameHasResult,
+                    stepClassesDone: s.stepClassesDone,
+                    sameActive: false,
+                    sameStartGen: s.sameStartGen,
+                    sameVisitedPending: 0,
+                    samePos: 0,
+                    sameVisited: 0,
+                    sameHarvested: 0,
+                    sameHasResult: false,
                     hasEmptyDirect: s.hasEmptyDirect,
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && partOk,
@@ -405,10 +485,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: nextPh,
                     stepVisited: nextVis,
                     stepHarvested: nextHarv,
-                    samePos: s.samePos,
-                    sameVisited: s.sameVisited,
-                    sameHarvested: s.sameHarvested,
-                    sameHasResult: s.sameHasResult,
+                    stepClassesDone: s.stepClassesDone,
+                    sameActive: false,
+                    sameStartGen: s.sameStartGen,
+                    sameVisitedPending: 0,
+                    samePos: 0,
+                    sameVisited: 0,
+                    sameHarvested: 0,
+                    sameHasResult: false,
                     hasEmptyDirect: s.hasEmptyDirect,
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && advOk,
@@ -440,10 +524,14 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: nextPh,
                     stepVisited: 0,
                     stepHarvested: 0,
-                    samePos: s.samePos,
-                    sameVisited: s.sameVisited,
-                    sameHarvested: s.sameHarvested,
-                    sameHasResult: s.sameHasResult,
+                    stepClassesDone: 0,
+                    sameActive: false,
+                    sameStartGen: s.sameStartGen,
+                    sameVisitedPending: 0,
+                    samePos: 0,
+                    sameVisited: 0,
+                    sameHarvested: 0,
+                    sameHasResult: false,
                     hasEmptyDirect: s.hasEmptyDirect,
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && pinOk,
@@ -454,20 +542,30 @@ def protocolStep_classStep(s: RemoteSweepProtoState): RemoteSweepProtoState
 }
 
 // Action 3: Concurrent remote free into `full_pages` or `partial_pages` of the tracked class.
+// When `onVisitedSame == true` (permitted whenever a Step 3 same-class scan is active and has
+// already visited at least one live page), models a remote free landing on an ALREADY-VISITED
+// page behind the same-class cursor (`sameVisitedPending`).
 def protocolStep_remoteFree(
     s: RemoteSweepProtoState,
     pages: Int,
-    intoPartial: Bool
+    intoPartial: Bool,
+    onVisitedSame: Bool
 ): RemoteSweepProtoState
     requires pages >= 1 && pages <= 1024
-    requires s.fullPending + pages <= 32768
+    requires s.fullPending + s.sameVisitedPending + pages <= 32768
     requires s.partPending + pages <= 32768
     requires s.globalSeq + pages <= 1073741824
+    requires onVisitedSame ==> (!intoPartial && s.sameActive && s.samePos > 0)
 = {
     let nextSeq = s.globalSeq + pages;
     let nextClsSeq = s.clsGlobalSeq + pages;
     let nextOwned = totalOwned(s) + pages;
-    let nextFullPend = if (intoPartial) s.fullPending else s.fullPending + pages;
+    let nextFullPend =
+        if (intoPartial || onVisitedSame) s.fullPending
+        else s.fullPending + pages;
+    let nextVisPend =
+        if (onVisitedSame) s.sameVisitedPending + pages
+        else s.sameVisitedPending;
     let nextPartPend = if (intoPartial) s.partPending + pages else s.partPending;
     let needsTrim = rcRemoteTrimIsNeeded(nextOwned, s.confirmedGen, s.remClasses, nextSeq, s.hasEmptyDirect);
     RemoteSweepProtoState {
@@ -491,6 +589,10 @@ def protocolStep_remoteFree(
         phase: s.phase,
         stepVisited: s.stepVisited,
         stepHarvested: s.stepHarvested,
+        stepClassesDone: s.stepClassesDone,
+        sameActive: s.sameActive,
+        sameStartGen: s.sameStartGen,
+        sameVisitedPending: nextVisPend,
         samePos: s.samePos,
         sameVisited: s.sameVisited,
         sameHarvested: s.sameHarvested,
@@ -504,14 +606,14 @@ def protocolStep_remoteFree(
 // Action 4: Owner thread unlinks or moves a live page in `full_pages` (`!fromPartial`) or
 // `partial_pages` (`fromPartial`), executing the production `rcSweepCursorOnUnlink` kernel.
 // `targetRel`: `0` = strictly before cursor, `1` = AT the pinned cursor (`cursorMatches`),
-// `2` = strictly after cursor. Proves `cursorDetached` stays false and tail stays reachable;
-// local-empty return also asserts `rcPageShouldAdviseOnReturn(ProLocalEmpty, 2) == false`.
+// `2` = strictly after cursor.
 def protocolStep_unlinkLivePage(
     s: RemoteSweepProtoState,
     fromPartial: Bool,
     targetRel: Int,
     moveFullToPartial: Bool
 ): RemoteSweepProtoState
+    requires !s.sameActive
     requires targetRel >= 0 && targetRel <= 2
     requires if (fromPartial) s.partLive > 0 else s.fullLive > 0
     requires (!fromPartial && moveFullToPartial) ==> s.partLive < 16384
@@ -548,7 +650,6 @@ def protocolStep_unlinkLivePage(
             SucaReachListEnd -> nextPartLive,
             SucaKeepCursor -> s.partPos,
         } else s.partPos;
-    let nextSamePos = if (s.samePos > nextFullLive) nextFullLive else s.samePos;
     let detachedNow = cursorMatches && (act == SucaKeepCursor);
     let localNoAdvise = !rcPageShouldAdviseOnReturn(ProLocalEmpty, 2);
     let tailReachable =
@@ -576,10 +677,14 @@ def protocolStep_unlinkLivePage(
         phase: s.phase,
         stepVisited: s.stepVisited,
         stepHarvested: s.stepHarvested,
-        samePos: nextSamePos,
-        sameVisited: s.sameVisited,
-        sameHarvested: s.sameHarvested,
-        sameHasResult: s.sameHasResult,
+        stepClassesDone: s.stepClassesDone,
+        sameActive: false,
+        sameStartGen: s.sameStartGen,
+        sameVisitedPending: 0,
+        samePos: 0,
+        sameVisited: 0,
+        sameHarvested: 0,
+        sameHasResult: false,
         hasEmptyDirect: s.hasEmptyDirect,
         cursorDetached: s.cursorDetached || detachedNow,
         contractOk: s.contractOk && localNoAdvise && tailReachable,
@@ -593,6 +698,7 @@ def protocolStep_allocLivePage(
     intoPartial: Bool,
     markEmptyDirect: Bool
 ): RemoteSweepProtoState
+    requires !s.sameActive
     requires if (intoPartial) s.partLive < 16384 else s.fullLive < 16384
 = RemoteSweepProtoState {
     globalSeq: s.globalSeq,
@@ -615,24 +721,45 @@ def protocolStep_allocLivePage(
     phase: s.phase,
     stepVisited: s.stepVisited,
     stepHarvested: s.stepHarvested,
-    samePos: s.samePos,
-    sameVisited: s.sameVisited,
-    sameHarvested: s.sameHarvested,
-    sameHasResult: s.sameHasResult,
+    stepClassesDone: s.stepClassesDone,
+    sameActive: false,
+    sameStartGen: s.sameStartGen,
+    sameVisitedPending: 0,
+    samePos: 0,
+    sameVisited: 0,
+    sameHarvested: 0,
+    sameHasResult: false,
     hasEmptyDirect: s.hasEmptyDirect || markEmptyDirect,
     cursorDetached: s.cursorDetached,
     contractOk: s.contractOk,
 }
 
-// Action 6: Idle trim scoped via `rcTrimScopeDecision`:
-//   - `TsNone`: O(1) zero-scan no-op (no remote change, no unfinished sweep, no empty direct page).
-//   - `TsEmptyDirectOnly`: O(31) direct-slot release clearing `hasEmptyDirect` without scanning full lists.
-//   - `TsFullScan`: full 31-class scan confirming pre-scan `preScanSeq` & `preClsSeq`.
-def protocolStep_trimIdle(s: RemoteSweepProtoState): RemoteSweepProtoState = {
-    let scope = rcTrimScopeDecision(false, s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);
+// Action 6: Busy (`!isSustainedIdle`) vs Sustained-Idle (`isSustainedIdle`) trim dispatch
+// via `rcTrimScopeDecision` and `rcTrimNeededForContext`:
+//   - `TsNone`: O(1) zero-scan no-op (for busy empty queues with `!hasEmptyDirect`, leaves
+//     pending remote generations visible to `TctxSustainedIdle`).
+//   - `TsEmptyDirectOnly`: O(31) empty-direct release without walking `full_pages` (and leaves
+//     any pending remote generations visible to `TctxSustainedIdle`).
+//   - `TsFullScan`: strictly sustained idle (`isSustainedIdle`) full 31-class scan confirming
+//     pre-scan `preScanSeq` & `preClsSeq`.
+def protocolStep_trimIdle(
+    s: RemoteSweepProtoState,
+    isSustainedIdle: Bool
+): RemoteSweepProtoState
+    requires !s.sameActive
+= {
+    let ctx = if (isSustainedIdle) TctxSustainedIdle else TctxBusyEmptyQueue;
+    let owned = totalOwned(s);
+    let scope = rcTrimScopeDecision(ctx, s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);
+    let neededForCtx = rcTrimNeededForContext(ctx, owned, s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);
+    let sustainedStillNeeded =
+        if (totalPending(s) > 0)
+            rcRemoteTrimIsNeeded(owned, s.confirmedGen, s.remClasses, s.globalSeq, false)
+        else true;
     match scope {
         TsNone -> {
-            let needsNow = rcRemoteTrimIsNeeded(totalOwned(s), s.confirmedGen, s.remClasses, s.globalSeq, s.hasEmptyDirect);
+            let noneOk = !neededForCtx
+                && (if (isSustainedIdle) totalPending(s) == 0 else sustainedStillNeeded);
             RemoteSweepProtoState {
                 globalSeq: s.globalSeq,
                 pendingClass: s.pendingClass,
@@ -654,18 +781,23 @@ def protocolStep_trimIdle(s: RemoteSweepProtoState): RemoteSweepProtoState = {
                 phase: s.phase,
                 stepVisited: s.stepVisited,
                 stepHarvested: s.stepHarvested,
-                samePos: s.samePos,
-                sameVisited: s.sameVisited,
-                sameHarvested: s.sameHarvested,
-                sameHasResult: s.sameHasResult,
+                stepClassesDone: s.stepClassesDone,
+                sameActive: false,
+                sameStartGen: s.sameStartGen,
+                sameVisitedPending: 0,
+                samePos: 0,
+                sameVisited: 0,
+                sameHarvested: 0,
+                sameHasResult: false,
                 hasEmptyDirect: false,
                 cursorDetached: s.cursorDetached,
-                contractOk: s.contractOk && !needsNow && (s.fullPending + s.partPending == 0),
+                contractOk: s.contractOk && noneOk,
             }
         },
         TsEmptyDirectOnly -> {
             let trimAdv = rcPageShouldAdviseOnReturn(ProTrimOrDetach, 1);
-            let needsAfter = rcRemoteTrimIsNeeded(totalOwned(s), s.confirmedGen, s.remClasses, s.globalSeq, false);
+            let dirOk = trimAdv && (owned == 0 || neededForCtx)
+                && (if (isSustainedIdle) totalPending(s) == 0 else sustainedStillNeeded);
             RemoteSweepProtoState {
                 globalSeq: s.globalSeq,
                 pendingClass: s.pendingClass,
@@ -687,13 +819,17 @@ def protocolStep_trimIdle(s: RemoteSweepProtoState): RemoteSweepProtoState = {
                 phase: s.phase,
                 stepVisited: s.stepVisited,
                 stepHarvested: s.stepHarvested,
-                samePos: s.samePos,
-                sameVisited: s.sameVisited,
-                sameHarvested: s.sameHarvested,
-                sameHasResult: s.sameHasResult,
+                stepClassesDone: s.stepClassesDone,
+                sameActive: false,
+                sameStartGen: s.sameStartGen,
+                sameVisitedPending: 0,
+                samePos: 0,
+                sameVisited: 0,
+                sameHarvested: 0,
+                sameHasResult: false,
                 hasEmptyDirect: false,
                 cursorDetached: s.cursorDetached,
-                contractOk: s.contractOk && trimAdv && !needsAfter && (s.fullPending + s.partPending == 0),
+                contractOk: s.contractOk && dirOk,
             }
         },
         TsFullScan -> {
@@ -724,23 +860,28 @@ def protocolStep_trimIdle(s: RemoteSweepProtoState): RemoteSweepProtoState = {
                 phase: 0,
                 stepVisited: 0,
                 stepHarvested: 0,
+                stepClassesDone: 0,
+                sameActive: false,
+                sameStartGen: s.sameStartGen,
+                sameVisitedPending: 0,
                 samePos: 0,
                 sameVisited: 0,
                 sameHarvested: 0,
                 sameHasResult: false,
                 hasEmptyDirect: false,
                 cursorDetached: s.cursorDetached,
-                contractOk: s.contractOk && !needsAfter,
+                contractOk: s.contractOk && isSustainedIdle && !needsAfter,
             }
         },
     }
 }
 
-// Action 7: Full 31-class idle trim raced by mid-scan remote frees on a class already scanned.
+// Action 7: Sustained-idle full 31-class trim raced by mid-scan remote frees on a class already scanned.
 def protocolStep_trimWithConcurrentRemoteFree(
     s: RemoteSweepProtoState,
     pages: Int
 ): RemoteSweepProtoState
+    requires !s.sameActive
     requires pages >= 1 && pages <= 1024
     requires s.globalSeq + pages <= 1073741824
 = {
@@ -773,6 +914,10 @@ def protocolStep_trimWithConcurrentRemoteFree(
         phase: 0,
         stepVisited: 0,
         stepHarvested: 0,
+        stepClassesDone: 0,
+        sameActive: false,
+        sameStartGen: s.sameStartGen,
+        sameVisitedPending: 0,
         samePos: 0,
         sameVisited: 0,
         sameHarvested: 0,
@@ -784,27 +929,34 @@ def protocolStep_trimWithConcurrentRemoteFree(
 }
 
 // Action 8: Two-phase same-class Step 3 harvest (`rcSameClassPreReadStep` BEFORE reading
-// `pg.remote_free`, then `rcSameClassPostReadStep` AFTER reading) with real stateful progression.
-// Production entry precondition: Step 2 already drained `partial_pages[cls]` (`partPending == 0`).
+// `pg.remote_free`, then `rcSameClassPostReadStep` AFTER reading) + production confirmation
+// kernel `rcSameClassConfirmGen` carrying the entry snapshot `entryStartGen`.
+// Proves that even when an already-visited page receives a concurrent remote free mid-walk
+// (`sameVisitedPending > 0`), reaching list end (`ScpCompleteConfirm`) commits only `entryStartGen`,
+// preserving `clsConfirmedGen < clsGlobalSeq` so the class is never skipped prematurely.
 def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
     requires s.partPending == 0
+    requires (!s.sameActive) ==> (s.clsGlobalSeq != s.clsConfirmedGen)
 = {
     let lim = rcRemoteHarvestBatchLimit();
+    let entryStartGen = if (s.sameActive) s.sameStartGen else s.clsGlobalSeq;
     let hasPage = s.samePos < s.fullLive || s.fullPending > 0;
     let (preAct, nextVis) = rcSameClassPreReadStep(hasPage, s.sameVisited, s.sameHarvested, lim, lim);
     match preAct {
         ScpCompleteConfirm -> {
-            let nextClsConf = rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen);
-            let doneOk = !hasPage && s.fullPending == 0 && nextVis == s.sameVisited;
+            let nextClsConf = rcSameClassConfirmGen(ScfoComplete, entryStartGen, s.clsConfirmedGen);
+            let nextFullPend = s.sameVisitedPending;
+            let doneOk = !hasPage && s.fullPending == 0 && nextVis == s.sameVisited
+                && (nextFullPend == 0 || nextClsConf < s.clsGlobalSeq);
             RemoteSweepProtoState {
                 globalSeq: s.globalSeq,
                 pendingClass: s.pendingClass,
-                pendingSeq: 0,
+                pendingSeq: if (nextFullPend == 0) 0 else s.pendingSeq,
                 clsGlobalSeq: s.clsGlobalSeq,
                 clsConfirmedGen: nextClsConf,
                 clsTargetGen: s.clsTargetGen,
                 fullLive: s.fullLive,
-                fullPending: 0,
+                fullPending: nextFullPend,
                 fullPos: s.fullPos,
                 partLive: s.partLive,
                 partPending: 0,
@@ -817,6 +969,10 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                 phase: s.phase,
                 stepVisited: s.stepVisited,
                 stepHarvested: s.stepHarvested,
+                stepClassesDone: s.stepClassesDone,
+                sameActive: false,
+                sameStartGen: entryStartGen,
+                sameVisitedPending: 0,
                 samePos: 0,
                 sameVisited: 0,
                 sameHarvested: 0,
@@ -827,16 +983,18 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
             }
         },
         ScpPauseBudget -> {
+            let nextClsConf = rcSameClassConfirmGen(ScfoBudgetPaused, entryStartGen, s.clsConfirmedGen);
+            let nextFullPend = s.fullPending + s.sameVisitedPending;
             let pauseOk = hasPage && nextVis == s.sameVisited && nextVis <= lim;
             RemoteSweepProtoState {
                 globalSeq: s.globalSeq,
                 pendingClass: s.pendingClass,
-                pendingSeq: s.pendingSeq,
+                pendingSeq: if (nextFullPend == 0) 0 else s.pendingSeq,
                 clsGlobalSeq: s.clsGlobalSeq,
-                clsConfirmedGen: s.clsConfirmedGen,
+                clsConfirmedGen: nextClsConf,
                 clsTargetGen: s.clsTargetGen,
                 fullLive: s.fullLive,
-                fullPending: s.fullPending,
+                fullPending: nextFullPend,
                 fullPos: s.fullPos,
                 partLive: s.partLive,
                 partPending: 0,
@@ -849,6 +1007,10 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                 phase: s.phase,
                 stepVisited: s.stepVisited,
                 stepHarvested: s.stepHarvested,
+                stepClassesDone: s.stepClassesDone,
+                sameActive: false,
+                sameStartGen: entryStartGen,
+                sameVisitedPending: 0,
                 samePos: 0,
                 sameVisited: 0,
                 sameHarvested: 0,
@@ -868,7 +1030,7 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     RemoteSweepProtoState {
                         globalSeq: s.globalSeq,
                         pendingClass: s.pendingClass,
-                        pendingSeq: if (nextFullPend == 0) 0 else s.pendingSeq,
+                        pendingSeq: if (nextFullPend + s.sameVisitedPending == 0) 0 else s.pendingSeq,
                         clsGlobalSeq: s.clsGlobalSeq,
                         clsConfirmedGen: s.clsConfirmedGen,
                         clsTargetGen: s.clsTargetGen,
@@ -886,6 +1048,10 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                         phase: s.phase,
                         stepVisited: s.stepVisited,
                         stepHarvested: s.stepHarvested,
+                        stepClassesDone: s.stepClassesDone,
+                        sameActive: true,
+                        sameStartGen: entryStartGen,
+                        sameVisitedPending: s.sameVisitedPending,
                         samePos: s.samePos,
                         sameVisited: nextVis,
                         sameHarvested: s.sameHarvested + 1,
@@ -916,6 +1082,10 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     phase: s.phase,
                     stepVisited: s.stepVisited,
                     stepHarvested: s.stepHarvested,
+                    stepClassesDone: s.stepClassesDone,
+                    sameActive: true,
+                    sameStartGen: entryStartGen,
+                    sameVisitedPending: s.sameVisitedPending,
                     samePos: s.samePos + 1,
                     sameVisited: nextVis,
                     sameHarvested: s.sameHarvested,
@@ -924,34 +1094,42 @@ def protocolStep_sameClassStep(s: RemoteSweepProtoState): RemoteSweepProtoState
                     cursorDetached: s.cursorDetached,
                     contractOk: s.contractOk && readOk,
                 },
-                ScqStopAfterResult -> RemoteSweepProtoState {
-                    globalSeq: s.globalSeq,
-                    pendingClass: s.pendingClass,
-                    pendingSeq: s.pendingSeq,
-                    clsGlobalSeq: s.clsGlobalSeq,
-                    clsConfirmedGen: s.clsConfirmedGen,
-                    clsTargetGen: s.clsTargetGen,
-                    fullLive: s.fullLive,
-                    fullPending: s.fullPending,
-                    fullPos: s.fullPos,
-                    partLive: s.partLive,
-                    partPending: 0,
-                    partPos: s.partPos,
-                    extraOwned: s.extraOwned,
-                    confirmedGen: s.confirmedGen,
-                    targetGen: s.targetGen,
-                    cursor: s.cursor,
-                    remClasses: s.remClasses,
-                    phase: s.phase,
-                    stepVisited: s.stepVisited,
-                    stepHarvested: s.stepHarvested,
-                    samePos: 0,
-                    sameVisited: 0,
-                    sameHarvested: 0,
-                    sameHasResult: false,
-                    hasEmptyDirect: s.hasEmptyDirect,
-                    cursorDetached: s.cursorDetached,
-                    contractOk: s.contractOk && readOk,
+                ScqStopAfterResult -> {
+                    let nextClsConf = rcSameClassConfirmGen(ScfoStoppedAfterResult, entryStartGen, s.clsConfirmedGen);
+                    let nextFullPend = s.fullPending + s.sameVisitedPending;
+                    RemoteSweepProtoState {
+                        globalSeq: s.globalSeq,
+                        pendingClass: s.pendingClass,
+                        pendingSeq: if (nextFullPend == 0) 0 else s.pendingSeq,
+                        clsGlobalSeq: s.clsGlobalSeq,
+                        clsConfirmedGen: nextClsConf,
+                        clsTargetGen: s.clsTargetGen,
+                        fullLive: s.fullLive,
+                        fullPending: nextFullPend,
+                        fullPos: s.fullPos,
+                        partLive: s.partLive,
+                        partPending: 0,
+                        partPos: s.partPos,
+                        extraOwned: s.extraOwned,
+                        confirmedGen: s.confirmedGen,
+                        targetGen: s.targetGen,
+                        cursor: s.cursor,
+                        remClasses: s.remClasses,
+                        phase: s.phase,
+                        stepVisited: s.stepVisited,
+                        stepHarvested: s.stepHarvested,
+                        stepClassesDone: s.stepClassesDone,
+                        sameActive: false,
+                        sameStartGen: entryStartGen,
+                        sameVisitedPending: 0,
+                        samePos: 0,
+                        sameVisited: 0,
+                        sameHarvested: 0,
+                        sameHasResult: false,
+                        hasEmptyDirect: s.hasEmptyDirect,
+                        cursorDetached: s.cursorDetached,
+                        contractOk: s.contractOk && readOk,
+                    }
                 },
             }
         },

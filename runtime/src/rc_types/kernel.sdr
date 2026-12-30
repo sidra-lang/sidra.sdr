@@ -1497,13 +1497,55 @@ pub verified def rcRemoteTrimConfirmGen(preScanSeq: Int, prevConfirmedGen: Int):
         && (preScanSeq >= prevConfirmedGen ==> r == preScanSeq)
 = if (preScanSeq >= prevConfirmedGen) preScanSeq else prevConfirmedGen
 
-// Scope decision for thread-local idle trim (`rcTrimLocalPages` & idle worker/actor/fiber checks):
-//   - `TsNone`: no remote frees since confirmed snapshot, no unfinished sweep, and no locally
-//     emptied direct page -> O(1) zero-scan no-op regardless of resident live heap size.
-//   - `TsEmptyDirectOnly`: only locally emptied parked `direct_pages[0..30]` exist -> O(31)
-//     direct-slot scan without walking resident `full_pages` or non-direct `partial_pages`.
-//   - `TsFullScan`: explicit `forceFull`, new remote frees (`curGlobalSeq != confirmedGen`), or
-//     an unfinished cross-class sweep (`remClasses > 0`) -> full 31-class scan.
+// Loop exit outcome for same-class `full_pages[cls]` remote harvesting (Step 3).
+pub data SameClassFinishOutcome {
+    ScfoComplete,
+    ScfoBudgetPaused,
+    ScfoStoppedAfterResult,
+} : Eq
+
+// Single-source-of-truth production confirmation kernel for same-class Step 3:
+// commits ONLY the entry snapshot `startGen` sampled BEFORE scanning `full_pages[cls]`
+// and ONLY when the full list was traversed without truncation (`ScfoComplete`).
+// Never commits past `max(startGen, prevConfirmedGen)`, so any remote free arriving on
+// an already-visited page during the walk keeps `confirmedGen < curClsGlobal`.
+pub verified def rcSameClassConfirmGen(
+    outcome: SameClassFinishOutcome,
+    startGen: Int,
+    prevConfirmedGen: Int
+): Int
+    requires startGen >= 0 && prevConfirmedGen >= 0
+    ensures r -> r >= prevConfirmedGen
+        && (outcome == ScfoComplete ==> r == rcRemoteTrimConfirmGen(startGen, prevConfirmedGen))
+        && (outcome != ScfoComplete ==> r == prevConfirmedGen)
+        && (r <= startGen || r <= prevConfirmedGen)
+= match outcome {
+    ScfoComplete -> rcRemoteTrimConfirmGen(startGen, prevConfirmedGen),
+    ScfoBudgetPaused -> prevConfirmedGen,
+    ScfoStoppedAfterResult -> prevConfirmedGen,
+}
+
+// Call context for thread-local slab trimming:
+//   - `TctxBusyEmptyQueue`: worker/actor/fiber just finished work and sees a momentarily empty queue.
+//   - `TctxSustainedIdle`: worker/actor/fiber woke from an idle wait with no new work (or retrying
+//     immediately after a sustained-idle full scan was raced by mid-scan remote frees).
+//   - `TctxExplicit`: explicit synchronous `rc_trim()` / thread detach request.
+pub data TrimContext {
+    TctxBusyEmptyQueue,
+    TctxSustainedIdle,
+    TctxExplicit,
+} : Eq
+
+// Scope decision for thread-local trimming (`rcTrimLocalPages` & idle worker/actor/fiber checks):
+//   - `TsNone`: zero-scan no-op (O(1), no mutex unlock/lock in schedulers).
+//     Always selected on `TctxBusyEmptyQueue` when `!hasEmptyDirect`, keeping busy serial RPCs
+//     free of per-message heap walks while leaving pending generations unconfirmed for
+//     `TctxSustainedIdle`.
+//   - `TsEmptyDirectOnly`: O(31) direct-slot release of locally emptied parked `direct_pages[0..30]`
+//     without walking resident `full_pages` or non-direct `partial_pages`; preserves unconfirmed
+//     remote-free generations and unfinished cross-class sweep progress.
+//   - `TsFullScan`: explicit `TctxExplicit` or sustained idle `TctxSustainedIdle` with remote work
+//     or an unfinished sweep -> full 31-class scan confirming pre-scan generations.
 pub data TrimScope {
     TsNone,
     TsEmptyDirectOnly,
@@ -1511,7 +1553,7 @@ pub data TrimScope {
 } : Eq
 
 pub verified def rcTrimScopeDecision(
-    forceFull: Bool,
+    ctx: TrimContext,
     confirmedGen: Int,
     remClasses: Int,
     curGlobalSeq: Int,
@@ -1520,14 +1562,40 @@ pub verified def rcTrimScopeDecision(
     requires confirmedGen >= 0 && curGlobalSeq >= 0
     requires remClasses >= 0 && remClasses <= 31
     ensures r ->
-        ((forceFull || curGlobalSeq != confirmedGen || remClasses > 0) <==> r == TsFullScan)
-        && ((!forceFull && curGlobalSeq == confirmedGen && remClasses == 0 && hasEmptyDirect) <==> r == TsEmptyDirectOnly)
-        && ((!forceFull && curGlobalSeq == confirmedGen && remClasses == 0 && !hasEmptyDirect) <==> r == TsNone)
-= if (forceFull || curGlobalSeq != confirmedGen || remClasses > 0) TsFullScan
-  else if (hasEmptyDirect) TsEmptyDirectOnly
-  else TsNone
+        (ctx == TctxExplicit ==> r == TsFullScan)
+        && (ctx == TctxBusyEmptyQueue ==> r != TsFullScan)
+        && ((ctx == TctxBusyEmptyQueue && !hasEmptyDirect) ==> r == TsNone)
+        && ((ctx == TctxBusyEmptyQueue && hasEmptyDirect) ==> r == TsEmptyDirectOnly)
+        && ((ctx == TctxSustainedIdle && (curGlobalSeq != confirmedGen || remClasses > 0)) ==> r == TsFullScan)
+        && ((ctx == TctxSustainedIdle && curGlobalSeq == confirmedGen && remClasses == 0 && hasEmptyDirect) ==> r == TsEmptyDirectOnly)
+        && ((ctx == TctxSustainedIdle && curGlobalSeq == confirmedGen && remClasses == 0 && !hasEmptyDirect) ==> r == TsNone)
+= match ctx {
+    TctxExplicit -> TsFullScan,
+    TctxBusyEmptyQueue -> if (hasEmptyDirect) TsEmptyDirectOnly else TsNone,
+    TctxSustainedIdle ->
+        if (curGlobalSeq != confirmedGen || remClasses > 0) TsFullScan
+        else if (hasEmptyDirect) TsEmptyDirectOnly
+        else TsNone,
+}
 
-// Single-source-of-truth idle trim predicate shared by pool workers, actors, and fibers.
+// Single-source-of-truth context-aware trim predicate shared by pool workers, actors, and fibers.
+pub verified def rcTrimNeededForContext(
+    ctx: TrimContext,
+    ownedPageCount: Int,
+    confirmedGen: Int,
+    remClasses: Int,
+    curGlobalSeq: Int,
+    hasEmptyDirect: Bool
+): Bool
+    requires ownedPageCount >= 0 && confirmedGen >= 0 && curGlobalSeq >= 0
+    requires remClasses >= 0 && remClasses <= 31
+    ensures r ->
+        (ownedPageCount == 0 ==> !r)
+        && (ownedPageCount > 0 ==> (r <==> (rcTrimScopeDecision(ctx, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone)))
+= ownedPageCount > 0
+    && rcTrimScopeDecision(ctx, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone
+
+// Sustained-idle trim predicate (exported via `rc_thread_needs_remote_trim`).
 pub verified def rcRemoteTrimIsNeeded(
     ownedPageCount: Int,
     confirmedGen: Int,
@@ -1539,9 +1607,8 @@ pub verified def rcRemoteTrimIsNeeded(
     requires remClasses >= 0 && remClasses <= 31
     ensures r ->
         (ownedPageCount == 0 ==> !r)
-        && (ownedPageCount > 0 ==> (r <==> (rcTrimScopeDecision(false, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone)))
-= ownedPageCount > 0
-    && rcTrimScopeDecision(false, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone
+        && (ownedPageCount > 0 ==> (r <==> (rcTrimScopeDecision(TctxSustainedIdle, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone)))
+= rcTrimNeededForContext(TctxSustainedIdle, ownedPageCount, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect)
 
 // Reclamation origin when returning an emptied 16 KiB data page back to its 4 MiB Segment.
 pub data PageReturnOrigin {

@@ -1264,11 +1264,104 @@ static void run_pinned_cursor_unlink_phase(int partial_phase) {
     assert(rc_segment_count() == 0);
 }
 
+static void run_multi_class_step_then_pause(void) {
+    /* Multi-class cross-class step: 2 completed classes (24, 25) followed by a mid-class
+       pause inside class 26 (`cursor == 26`, `phase == 1`, `rem == 5`) in ONE sweep step,
+       verifying `rcRemoteSweepStepFinish` advances past the 2 completed classes without
+       skipping the truncated 3rd class or prematurely confirming `remote_sweep_gen`. */
+    rc_thread_trim();
+    rc_trim();
+
+    /* Class 24: 1016 B payload (16 slots/page), 2 pages; Class 25: 1528 B (10 slots/page), 2 pages;
+       Class 26: 2040 B (8 slots/page), 64 pages (page 0 remotely freed tail, pages 1..63 live). */
+    void *c24[32];
+    void *c25[20];
+    enum { kC26Pages = 64 };
+    void *c26[kC26Pages * 8];
+    void *rem_ptrs[32];
+    int rem_cnt = 0;
+
+    for (int i = 0; i < 32; i++) {
+        c24[i] = rc_alloc(1016, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(c24[i] != NULL);
+    }
+    for (int i = 0; i < 20; i++) {
+        c25[i] = rc_alloc(1528, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(c25[i] != NULL);
+    }
+    for (int i = 0; i < kC26Pages * 8; i++) {
+        c26[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(c26[i] != NULL);
+    }
+    MirrorRcPage *c24_pg0 = page_meta_of(c24[0]);
+    MirrorRcPage *c25_pg0 = page_meta_of(c25[0]);
+    MirrorRcPage *c26_tail = page_meta_of(c26[0]);
+
+    rem_ptrs[rem_cnt++] = c24[0]; c24[0] = NULL;
+    rem_ptrs[rem_cnt++] = c25[0]; c25[0] = NULL;
+    rem_ptrs[rem_cnt++] = c26[0]; c26[0] = NULL;
+    SweepFreeArg arg = { rem_ptrs, rem_cnt };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, sweep_remote_free_worker, &arg) == 0);
+    pthread_join(th, NULL);
+    assert(c24_pg0->remote_free != 0 && c25_pg0->remote_free != 0 && c26_tail->remote_free != 0);
+
+    /* Exact offsets in RcThreadState (verified by t89):
+       remote_sweep_cursor = 5360, remote_sweep_rem = 5368, remote_sweep_phase = 5376. */
+    char *tls = (char *)__sdr_rc_tls;
+    assert(tls != NULL);
+    int64_t *cur_ptr = (int64_t *)(tls + 5360);
+    int64_t *rem_ptr = (int64_t *)(tls + 5368);
+    int32_t *phase_ptr = (int32_t *)(tls + 5376);
+
+    /* Drive class-30 allocations until cursor reaches 24 (6 steps x 4 classes: 0..23). */
+    void *w[128];
+    int k = 0;
+    while (*cur_ptr != 24 && k < 64) {
+        w[k++] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[k - 1] != NULL);
+    }
+    assert(*cur_ptr == 24 && *rem_ptr == 7 && *phase_ptr == 0);
+
+    /* Next Step 4 trigger MUST complete classes 24 and 25 in ONE step and pause mid-class on 26! */
+    int hit_pause = 0;
+    for (int step = 0; step < 8 && k < 128; step++) {
+        w[k++] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[k - 1] != NULL);
+        if (*cur_ptr == 26 && *phase_ptr == 1) {
+            hit_pause = 1;
+            break;
+        }
+    }
+    assert(hit_pause == 1);
+    assert(*rem_ptr == 5);
+    assert(c24_pg0->remote_free == 0 && c25_pg0->remote_free == 0);
+    assert(rc_thread_needs_remote_trim() != 0);
+
+    /* Subsequent allocations resume class 26 from pinned cursor and finish the round cleanly. */
+    for (; k < 128; k++) {
+        w[k] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[k] != NULL);
+    }
+    assert(c26_tail->remote_free == 0);
+    assert(rc_thread_needs_remote_trim() == 0);
+
+    for (int i = 0; i < 32; i++) if (c24[i]) rc_free_raw(c24[i]);
+    for (int i = 0; i < 20; i++) if (c25[i]) rc_free_raw(c25[i]);
+    for (int i = 0; i < kC26Pages * 8; i++) if (c26[i]) rc_free_raw(c26[i]);
+    for (int i = 0; i < k; i++) rc_free_raw(w[i]);
+    rc_thread_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+}
+
 static void test_cross_class_remote_sweep_cap_and_midpass(void) {
     run_cross_class_sweep_case(0);
     run_cross_class_sweep_case(1);
     run_pinned_cursor_unlink_phase(0);
     run_pinned_cursor_unlink_phase(1);
+    run_multi_class_step_then_pause();
 
     /* 1. Strict tail progress behind 512 live pages in the SAME class:
           640 pages (3 segments) before release; releasing 128 tail pages and allocating
@@ -1711,6 +1804,8 @@ HOSTFIRSTEOF
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
@@ -1720,16 +1815,33 @@ extern void rc_thread_detach(void);
 extern int64_t rc_segment_count(void);
 extern int64_t rc_global_remote_free_seq(void);
 extern void *sdr_actor_spawn(void *(*init_fn)(void *), void *init_cls);
+extern void *sdr_actor_call(void *actor, void *(*runner)(void *, void *), void *cls);
+extern void *sdr_task_await(void *task);
 extern void sdr_actor_stop(void *actor);
 extern void pal_real_advise(void *addr, size_t len, int32_t aggressive);
 extern int32_t pal_real_timedwait(void *cv, void *mu, int32_t ms);
 
-enum { kObjs = 8192 };
+enum { kObjs = 8192, kRes128 = 32768 };
 static void *g_objs[kObjs];
+static void *g_res128[kRes128];
+static void *g_trigger_obj = NULL;
 static atomic_int g_phase = 0;
 static atomic_int g_page_advice = 0;
 static atomic_int g_timed_waits = 0;
+static atomic_long g_trim_visits = 0;
+static atomic_long g_sweep_visits = 0;
 static uintptr_t g_gate_page = 0;
+static int g_rpc_reply_bytes = 24;
+
+void on_trim_visit(int64_t cls) {
+    (void)cls;
+    atomic_fetch_add(&g_trim_visits, 1);
+}
+
+void on_sweep_visit(int64_t cls) {
+    (void)cls;
+    atomic_fetch_add(&g_sweep_visits, 1);
+}
 
 int32_t sdr_os_cond_timedwait_ms(void *cv, void *mu, int32_t ms) {
     atomic_fetch_add(&g_timed_waits, 1);
@@ -1749,7 +1861,7 @@ void sdr_os_vm_advise_release(void *addr, size_t len, int32_t aggressive) {
     pal_real_advise(addr, len, aggressive);
 }
 
-static void *actor_init(void *unused) {
+static void *actor_init_busy_gate(void *unused) {
     (void)unused;
     for (int i = 0; i < kObjs; i++) {
         g_objs[i] = rc_alloc(2040, 1);
@@ -1761,6 +1873,58 @@ static void *actor_init(void *unused) {
     rc_free_raw(p);
     atomic_store(&g_phase, 1);
     return NULL;
+}
+
+static void *actor_init_sustained_gate(void *unused) {
+    (void)unused;
+    for (int i = 0; i < kObjs; i++) {
+        g_objs[i] = rc_alloc(2040, 1);
+        assert(g_objs[i] != NULL);
+    }
+    /* Allocate a single class-30 trigger object to be freed remotely (so busy path does NOT
+       advise it; sustained-idle TsFullScan advises it after the first 250 ms idle wait). */
+    void *p = rc_alloc(4088, 1);
+    assert(p != NULL);
+    g_trigger_obj = p;
+    g_gate_page = (uintptr_t)p & ~(uintptr_t)16383u;
+    atomic_store(&g_phase, 1);
+    return NULL;
+}
+
+static void *actor_init_128m(void *unused) {
+    (void)unused;
+    for (int i = 0; i < kRes128; i++) {
+        g_res128[i] = rc_alloc(4088, 1);
+        assert(g_res128[i] != NULL);
+        ((unsigned char *)g_res128[i])[0] = 1;
+    }
+    return NULL;
+}
+
+static void *actor_rpc_work(void *st, void *cls) {
+    (void)st; (void)cls;
+    void *p = rc_alloc(g_rpc_reply_bytes, 1);
+    assert(p != NULL);
+    memset(p, 0x2a, (size_t)g_rpc_reply_bytes);
+    return p;
+}
+
+static void *actor_rpc_cleanup(void *st, void *cls) {
+    (void)st; (void)cls;
+    for (int i = 0; i < kRes128; i++) {
+        rc_free_raw(g_res128[i]);
+        g_res128[i] = NULL;
+    }
+    return NULL;
+}
+
+static void run_rpc_call(void *actor, void *(*fn)(void *, void *)) {
+    void *t = sdr_actor_call(actor, fn, NULL);
+    void *p = sdr_task_await(t);
+    if (fn == actor_rpc_work) {
+        assert(p != NULL && *(unsigned char *)p == 0x2a);
+    }
+    rc_drop(t);
 }
 
 int main(void) {
@@ -1778,43 +1942,212 @@ int main(void) {
     assert(atomic_load(&g_page_advice) == adv_before_local);
     for (int i = 0; i < 3072; i++) rc_free_raw(res[i]);
     rc_thread_detach();
+
+    /* 2. 128 MiB resident + 300 serial RPCs with 24 B (cross-class) and 4088 B (same-class)
+          replies: busy empty queues MUST NEVER trigger full-heap scans (full_trim_visits == 0,
+          sweep_visits == 0 during hot serial RPCs), and sustained idle still reclaims cleanly. */
+    void *rpc_actor = sdr_actor_spawn(actor_init_128m, NULL);
+    assert(rpc_actor != NULL);
+    int reply_sizes[2] = { 24, 4088 };
+    for (int s = 0; s < 2; s++) {
+        g_rpc_reply_bytes = reply_sizes[s];
+        for (int i = 0; i < 32; i++) run_rpc_call(rpc_actor, actor_rpc_work);
+        atomic_store(&g_trim_visits, 0);
+        atomic_store(&g_sweep_visits, 0);
+        for (int i = 0; i < 300; i++) run_rpc_call(rpc_actor, actor_rpc_work);
+        long tv = atomic_load(&g_trim_visits);
+        long sv = atomic_load(&g_sweep_visits);
+        assert(tv == 0 && "busy actor RPC unexpectedly ran full-heap trim scan");
+        assert(sv <= 300 * 32 && "busy actor RPC exceeded bounded sweep visit budget");
+    }
+    run_rpc_call(rpc_actor, actor_rpc_cleanup);
+    sdr_actor_stop(rpc_actor);
+    rc_drop(rpc_actor);
+    rc_thread_detach();
+
+    /* 3. Busy empty-direct trim followed by mid-trim remote free:
+          Sustained-idle follow-up MUST reclaim all 1024 pages cleanly within < 1s. */
+    atomic_store(&g_phase, 0);
     atomic_store(&g_page_advice, 0);
     atomic_store(&g_timed_waits, 0);
-
-    /* 2. Actor concurrent-during-trim remote-free barrier test:
-          Pre-scan confirmation MUST trigger immediate follow-up trim strictly BEFORE any
-          timed wait (`g_timed_waits == 0`). */
-    void *a = sdr_actor_spawn(actor_init, NULL);
-    assert(a != NULL);
+    void *a1 = sdr_actor_spawn(actor_init_busy_gate, NULL);
+    assert(a1 != NULL);
     for (int i = 0; i < 50000 && atomic_load(&g_phase) != 2; i++) usleep(100);
     assert(atomic_load(&g_phase) == 2);
     for (int i = 0; i < kObjs; i++) rc_free_raw(g_objs[i]);
     atomic_store(&g_phase, 3);
-    int ok = 0;
+    int ok1 = 0;
     for (int i = 0; i < 200; i++) {
         if (rc_segment_count() <= 1 && atomic_load(&g_page_advice) >= 1025) {
-            ok = 1;
+            ok1 = 1;
             break;
         }
         usleep(10000);
     }
-    assert(ok && "actor failed to reclaim mid-trim concurrent remote frees");
-    assert(atomic_load(&g_timed_waits) == 0);
-    sdr_actor_stop(a);
-    rc_drop(a);
+    assert(ok1 && "actor failed to reclaim remote frees arriving during busy empty-direct trim");
+    sdr_actor_stop(a1);
+    rc_drop(a1);
+    rc_thread_detach();
+
+    /* 4. Sustained-idle full-scan mid-scan remote-free barrier:
+          Trigger 1 remote free so sustained-idle TsFullScan fires vm_advise on gate_page,
+          then release 1024 class-26 pages inside that sustained-idle scan. Pre-scan
+          confirmation MUST re-run TsFullScan immediately with ZERO additional timed waits. */
+    atomic_store(&g_phase, 0);
+    atomic_store(&g_page_advice, 0);
+    atomic_store(&g_timed_waits, 0);
+    g_trigger_obj = NULL;
+    void *a2 = sdr_actor_spawn(actor_init_sustained_gate, NULL);
+    assert(a2 != NULL);
+    for (int i = 0; i < 50000 && atomic_load(&g_phase) != 1; i++) usleep(100);
+    assert(atomic_load(&g_phase) == 1 && g_trigger_obj != NULL);
+    rc_free_raw(g_trigger_obj);
+    for (int i = 0; i < 50000 && atomic_load(&g_phase) != 2; i++) usleep(100);
+    assert(atomic_load(&g_phase) == 2);
+    int waits_at_gate = atomic_load(&g_timed_waits);
+    for (int i = 0; i < kObjs; i++) rc_free_raw(g_objs[i]);
+    atomic_store(&g_phase, 3);
+    int ok2 = 0;
+    for (int i = 0; i < 200; i++) {
+        if (rc_segment_count() <= 1 && atomic_load(&g_page_advice) >= 1025) {
+            ok2 = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(ok2 && "actor failed to reclaim remote frees arriving during sustained-idle full scan");
+    assert(atomic_load(&g_timed_waits) == waits_at_gate);
+    sdr_actor_stop(a2);
+    rc_drop(a2);
     rc_thread_detach();
     printf("ACTOR_CONCURRENT_TRIM_OK\n");
     return 0;
 }
 ACTTRIMEOF
+        # Instrument runtime.ll with page-visit counters (`on_trim_visit`, `on_sweep_visit`)
+        # and compile conc.ll + hooked PAL for the Actor RPC visit-bound & concurrent-trim check.
+        python3 - "$TMP_DIR/rc_w1.ll" "$TMP_DIR/rc_runtime_visit.ll" << 'PYEOF'
+import re, sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text(encoding="utf-8")
+def instr_fn(src, fn_name, hook_name, cls_expr):
+    i = src.index(f"define internal fastcc void @__sdr_fn_rc_alloc.{fn_name}(")
+    end = src.index("\n}", i)
+    body = src[i:end]
+    matches = list(re.finditer(r"(%[A-Za-z0-9_.]+)\s*=\s*load atomic i64, ptr (%[A-Za-z0-9_.]+) acquire, align 8", body))
+    assert len(matches) >= 1, f"no acquire loads found in {fn_name}"
+    out = body
+    for idx, m in reversed(list(enumerate(matches))):
+        if fn_name == "rcTrimOwnedList" or idx == len(matches) - 1:
+            pos = m.start()
+            out = out[:pos] + f"call void @{hook_name}({cls_expr})\n" + out[pos:]
+    return src[:i] + out + src[end:]
+s2 = instr_fn(s, "rcTrimOwnedList", "on_trim_visit", "i64 %arg1")
+s2 = instr_fn(s2, "rcSweepOtherClassesRemote", "on_sweep_visit", "i64 0")
+s2 += "\ndeclare void @on_trim_visit(i64)\ndeclare void @on_sweep_visit(i64)\n"
+Path(sys.argv[2]).write_text(s2, encoding="utf-8")
+PYEOF
+        "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -e runtime/src/conc.sdr -o "$TMP_DIR/rc_conc.ll"
+        "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/rc_runtime_visit.ll" -o "$TMP_DIR/rc_runtime_visit.o"
+        "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/rc_conc.ll" -o "$TMP_DIR/rc_conc.o"
         "$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Dsdr_os_vm_advise_release=pal_real_advise -Dsdr_os_cond_timedwait_ms=pal_real_timedwait -c runtime/sdr_pal.c -o "$TMP_DIR/pal_hook.o"
-        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra $HOST_PTHREAD "$TMP_DIR/actor_trim_concurrent_remote.c" "$TMP_DIR/pal_hook.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/actor_trim_concurrent_remote"
+        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra $HOST_PTHREAD "$TMP_DIR/actor_trim_concurrent_remote.c" "$TMP_DIR/rc_runtime_visit.o" "$TMP_DIR/rc_conc.o" "$TMP_DIR/pal_hook.o" $HOST_CC_LIBS -o "$TMP_DIR/actor_trim_concurrent_remote"
         OUT_AT="$("$TMP_DIR/actor_trim_concurrent_remote")"
         if [ "$OUT_AT" != "ACTOR_CONCURRENT_TRIM_OK" ]; then
             echo "FAIL [actor_concurrent_trim]: expected ACTOR_CONCURRENT_TRIM_OK, got '$OUT_AT'" >&2
             exit 1
         fi
         echo "PASS [actor_concurrent_trim]: $OUT_AT"
+
+        # Same-class Step 3 end-of-walk sync-point regression:
+        # Fires `@at_end()` right before `rcSameClassConfirmGen` in `rcAllocSmallSlow` so a remote
+        # free lands on an ALREADY-VISITED page (`v[16]`) before confirmation. Verifies the entry
+        # snapshot is committed (never the post-walk class counter) and cross-class sweep drains it.
+        cat > "$TMP_DIR/same_class_sync.c" << 'SCSYNCEOF'
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern void *rc_alloc(int64_t payload_bytes, int64_t hdr_imm);
+extern void rc_free_raw(void *payload);
+extern void rc_thread_detach(void);
+extern void rc_trim(void);
+extern int32_t rc_thread_needs_remote_trim(void);
+
+static void *g_v[24];
+static void *g_w[128];
+static int g_armed = 0;
+
+static void *rem_worker(void *ptr) {
+    rc_free_raw(ptr);
+    rc_thread_detach();
+    return NULL;
+}
+
+static void join_remote_free(void *p) {
+    pthread_t t;
+    assert(pthread_create(&t, NULL, rem_worker, p) == 0);
+    pthread_join(t, NULL);
+}
+
+void on_same_class_confirm_sync(void) {
+    if (g_armed) {
+        g_armed = 0;
+        join_remote_free(g_v[16]);
+        g_v[16] = NULL;
+    }
+}
+
+int main(void) {
+    for (int i = 0; i < 24; i++) {
+        g_v[i] = rc_alloc(2040, 1);
+        assert(g_v[i] != NULL);
+    }
+    uintptr_t a = (uintptr_t)g_v[16];
+    int64_t *rf = (int64_t *)((a & ~4194303ul) + 16384u + ((a & 4194303ul) >> 14) * 64u + 16u);
+    join_remote_free(g_v[0]);
+    g_armed = 1;
+    g_v[0] = rc_alloc(2040, 1);
+    assert(g_armed == 0 && *rf != 0);
+    for (int i = 0; i < 128; i++) {
+        g_w[i] = rc_alloc(4088, 1);
+        assert(g_w[i] != NULL);
+    }
+    assert(*rf == 0 && "head page remote free behind Step 3 cursor was swallowed by confirmation");
+    assert(rc_thread_needs_remote_trim() == 0);
+    for (int i = 0; i < 24; i++) if (g_v[i]) rc_free_raw(g_v[i]);
+    for (int i = 0; i < 128; i++) rc_free_raw(g_w[i]);
+    rc_trim();
+    rc_thread_detach();
+    printf("SAME_CLASS_SYNC_OK\n");
+    return 0;
+}
+SCSYNCEOF
+        python3 - "$TMP_DIR/rc_w1.ll" "$TMP_DIR/rc_runtime_sync.ll" << 'PYEOF'
+import re, sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text(encoding="utf-8")
+i = s.index("define internal fastcc ptr @__sdr_fn_rc_alloc.rcAllocSmallSlow(")
+end = s.index("\n}", i)
+body = s[i:end]
+sw_pos = body.index("call fastcc void @__sdr_fn_rc_alloc.rcSweepOtherClassesRemote(")
+stores = list(re.finditer(r"store i64\s*%[A-Za-z0-9_.]+,\s*ptr\s*%[A-Za-z0-9_.]+", body[:sw_pos]))
+assert stores, "Step 3 genSlot confirm store not found before rcSweepOtherClassesRemote"
+m = stores[-1]
+line_start = body.rfind("\n", 0, m.start()) + 1
+body2 = body[:line_start] + "call void @on_same_class_confirm_sync()\n" + body[line_start:]
+s2 = s[:i] + body2 + s[end:] + "\ndeclare void @on_same_class_confirm_sync()\n"
+Path(sys.argv[2]).write_text(s2, encoding="utf-8")
+PYEOF
+        "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/rc_runtime_sync.ll" -o "$TMP_DIR/rc_runtime_sync.o"
+        "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra $HOST_PTHREAD "$TMP_DIR/same_class_sync.c" "$TMP_DIR/rc_runtime_sync.o" "$TMP_DIR/rel_pal.o" $HOST_CC_LIBS -o "$TMP_DIR/same_class_sync"
+        OUT_SC="$("$TMP_DIR/same_class_sync")"
+        if [ "$OUT_SC" != "SAME_CLASS_SYNC_OK" ]; then
+            echo "FAIL [same_class_sync]: expected SAME_CLASS_SYNC_OK, got '$OUT_SC'" >&2
+            exit 1
+        fi
+        echo "PASS [same_class_sync]: $OUT_SC"
     fi
 else
     echo "WARN: libsidra_runtime.a not found; skipped Sidra link smoke test"

@@ -1165,6 +1165,7 @@ def _submit_d1_tasks(
         conc_fn_names = [
             "rngToNonNeg", "ringSlotIdx", "stealStartIdx",
             "stealWorkerIdx", "deadlineAddMsSat", "deadlineRemMsClamped",
+            "rcIdleTrimNextWaitMs", "rcSchedIdleTrimAction",
         ]
         conc_fn_args: list[str] = []
         for fn_nm in conc_fn_names:
@@ -4653,8 +4654,8 @@ def _submit_d1_rc_w4_w5(
     rc_rs_mutants = [
         (
             "rc_rs_midpass_confirms_global_seq",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 1, false);",
-            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, s.cursor, s.remClasses, 1, false);",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, skipBatch, false);",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, s.cursor, s.remClasses, skipBatch, false);",
         ),
         (
             "rc_rs_during_trim_confirms_post_seq",
@@ -4663,8 +4664,8 @@ def _submit_d1_rc_w4_w5(
         ),
         (
             "rc_rs_pause_resets_phase_to_zero",
-            "                    phase: nextPh,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    samePos: s.samePos,",
-            "                    phase: 0,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    samePos: s.samePos,",
+            "                    phase: nextPh,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    stepClassesDone: 0,",
+            "                    phase: 0,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    stepClassesDone: 0,",
         ),
         (
             "rc_rs_pause_clears_hitcap_and_skips",
@@ -4678,8 +4679,13 @@ def _submit_d1_rc_w4_w5(
         ),
         (
             "rc_rs_same_class_pause_confirms_cls_gen",
-            "        ScpPauseBudget -> {\n            let pauseOk = hasPage && nextVis == s.sameVisited && nextVis <= lim;\n            RemoteSweepProtoState {\n                globalSeq: s.globalSeq,\n                pendingClass: s.pendingClass,\n                pendingSeq: s.pendingSeq,\n                clsGlobalSeq: s.clsGlobalSeq,\n                clsConfirmedGen: s.clsConfirmedGen,",
-            "        ScpPauseBudget -> {\n            let pauseOk = hasPage && nextVis == s.sameVisited && nextVis <= lim;\n            RemoteSweepProtoState {\n                globalSeq: s.globalSeq,\n                pendingClass: s.pendingClass,\n                pendingSeq: s.pendingSeq,\n                clsGlobalSeq: s.clsGlobalSeq,\n                clsConfirmedGen: rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen),",
+            "            let nextClsConf = rcSameClassConfirmGen(ScfoBudgetPaused, entryStartGen, s.clsConfirmedGen);",
+            "            let nextClsConf = rcSameClassConfirmGen(ScfoComplete, s.clsGlobalSeq, s.clsConfirmedGen);",
+        ),
+        (
+            "rc_rs_same_class_confirms_post_scan_seq",
+            "            let nextClsConf = rcSameClassConfirmGen(ScfoComplete, entryStartGen, s.clsConfirmedGen);",
+            "            let nextClsConf = rcSameClassConfirmGen(ScfoComplete, s.clsGlobalSeq, s.clsConfirmedGen);",
         ),
         (
             "rc_rs_same_class_reads_past_budget",
@@ -4690,6 +4696,11 @@ def _submit_d1_rc_w4_w5(
             "rc_rs_phase2_confirms_global_cls_seq",
             "                let nextClsConf =\n                    if (confirmCls) rcRemoteTrimConfirmGen(s.clsTargetGen, s.clsConfirmedGen)\n                    else s.clsConfirmedGen;",
             "                let nextClsConf =\n                    if (confirmCls) rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen)\n                    else s.clsConfirmedGen;",
+        ),
+        (
+            "rc_rs_busy_trim_runs_full_scan",
+            "    let ctx = if (isSustainedIdle) TctxSustainedIdle else TctxBusyEmptyQueue;",
+            "    let ctx = TctxSustainedIdle;",
         ),
     ]
     if run_mutants:
