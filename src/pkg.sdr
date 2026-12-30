@@ -42,6 +42,7 @@ use ast.{
 }
 use parser.parseFileModuleInFile
 use loader.{PkgSpec, discoverFileTestFnInfoChecked}
+use pkg.init_kernel.{shouldInstallPreCommitHook, shouldCreateStarterEntry}
 use pkg.test_runner_kernel.{
     TestExecStatus, TesPass, TesFailExit, TesFailSignal, TesTimeout, TesSpawnErr,
     TestTargetAction, TtaUseManifest, TtaUseAdhocFile, TtaNotFound,
@@ -2351,66 +2352,167 @@ def starterAgentsMd(pkgName: String): String =
 
 def preCommitHookScript(): String =
     "#!/bin/sh\n"
-    + "# Managed by sidra init — auto-format staged .sdr files before commit.\n"
+    + "# Managed by sidra init — auto-format cleanly staged .sdr files before commit.\n"
     + "set -eu\n\n"
     + "if ! command -v sidra >/dev/null 2>&1; then\n"
     + "  exit 0\n"
     + "fi\n\n"
-    + "FILES=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR -- '*.sdr')\n"
-    + "if [ -z \"$FILES\" ]; then\n"
+    + "REPO_ROOT=$(git rev-parse --show-toplevel)\n"
+    + "cd \"$REPO_ROOT\"\n\n"
+    + "if [ -z \"$(git diff --cached --name-only --diff-filter=ACMR)\" ]; then\n"
     + "  exit 0\n"
     + "fi\n\n"
-    + "printf '%s\\n' \"$FILES\" | while IFS= read -r file; do\n"
-    + "  [ -n \"$file\" ] || continue\n"
-    + "  [ -f \"$file\" ] || continue\n"
-    + "  sidra fmt --write \"$file\"\n"
-    + "  git add -- \"$file\"\n"
-    + "done\n"
+    + "# Pass 1 (preflight): abort without modifying index or worktree if any staged regular .sdr file has unstaged changes.\n"
+    + "git diff --cached -z --name-only --diff-filter=ACMR | xargs -0 sh -c '\n"
+    + "  set -eu\n"
+    + "  dirty=0\n"
+    + "  for file in \"$@\"; do\n"
+    + "    [ -n \"$file\" ] || continue\n"
+    + "    case \"$file\" in\n"
+    + "      *.sdr) ;;\n"
+    + "      *) continue ;;\n"
+    + "    esac\n"
+    + "    mode=$(GIT_LITERAL_PATHSPECS=1 git ls-files --stage -- \"$file\" | awk \"{print \\$1; exit}\")\n"
+    + "    if [ \"$mode\" != \"100644\" ] && [ \"$mode\" != \"100755\" ]; then\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    if ! GIT_LITERAL_PATHSPECS=1 git diff-files --quiet -- \"$file\"; then\n"
+    + "      printf \"pre-commit: %s has unstaged changes; stage or stash them before committing (left index and worktree untouched).\\n\" \"$file\" >&2\n"
+    + "      dirty=1\n"
+    + "    fi\n"
+    + "  done\n"
+    + "  exit \"$dirty\"\n"
+    + "' _\n\n"
+    + "# Pass 2 (format & re-stage): only runs when every staged regular .sdr file matches the worktree.\n"
+    + "git diff --cached -z --name-only --diff-filter=ACMR | xargs -0 sh -c '\n"
+    + "  set -eu\n"
+    + "  for file in \"$@\"; do\n"
+    + "    [ -n \"$file\" ] || continue\n"
+    + "    case \"$file\" in\n"
+    + "      *.sdr) ;;\n"
+    + "      *) continue ;;\n"
+    + "    esac\n"
+    + "    mode=$(GIT_LITERAL_PATHSPECS=1 git ls-files --stage -- \"$file\" | awk \"{print \\$1; exit}\")\n"
+    + "    if [ \"$mode\" != \"100644\" ] && [ \"$mode\" != \"100755\" ]; then\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    [ -f \"./$file\" ] || continue\n"
+    + "    sidra fmt --write \"./$file\"\n"
+    + "    GIT_LITERAL_PATHSPECS=1 git add -- \"$file\"\n"
+    + "  done\n"
+    + "' _\n"
+
+def canonPathForInit(p: String): String = {
+    let a = absPath(p);
+    let r = match hostRealpath(a) {
+        Some(rp) -> rp,
+        None -> {
+            let parent = pathDirname(a);
+            match hostRealpath(parent) {
+                Some(pr) -> pathJoin(pr, pathBasename(a)),
+                None -> a,
+            }
+        },
+    };
+    let fwd = toForwardSep(r);
+    if (strLen(fwd) > 1 && strEndsWith(fwd, "/")) strSlice(fwd, 0, strLen(fwd) - 1) else fwd
+}
+
+def resolveGitPathCanon(projDir: String, raw: String): String = {
+    let trimmed = strTrim(raw);
+    let full = if (isAbsPath(trimmed)) trimmed else pathJoin(projDir, trimmed);
+    canonPathForInit(full)
+}
 
 def installGitPreCommitHook(projDir: String): Result Void String = {
-    let inGit = isOkResult(runCmdCapture("git", ["rev-parse", "--is-inside-work-tree"], Nil, Some(projDir)));
+    let projCanon = canonPathForInit(projDir);
+    let inGit = isOkResult(runCmdCapture("git", ["rev-parse", "--show-toplevel"], Nil, Some(projDir)));
     let gitReady =
         if (inGit) true
         else isOkResult(runCmdCapture("git", ["init"], Nil, Some(projDir)));
     if (!gitReady) {
         Ok(())
     } else {
-        match runCmdCapture("git", ["rev-parse", "--git-path", "hooks/pre-commit"], Nil, Some(projDir)) {
-            Err(_) -> Ok(()),
-            Ok(rawHookOut) -> {
-                let rawHook = strTrim(rawHookOut);
-                if (strLen(rawHook) == 0) Ok(())
-                else {
-                    let hookPath = if (isAbsPath(rawHook)) rawHook else pathJoin(projDir, rawHook);
-                    if (fileExists(hookPath)) {
-                        Ok(())
-                    } else {
-                        let hooksDir = pathDirname(hookPath);
-                        if (!isDir(hooksDir)) mkdirAll(hooksDir)?;
-                        writeFile(hookPath, preCommitHookScript())?;
-                        if (hostOs() != "windows") {
-                            chmod(hookPath, 0o755)?
-                        };
-                        Ok(())
-                    }
-                }
+        let topOpt = match runCmdCapture("git", ["rev-parse", "--show-toplevel"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let gitDirOpt = match runCmdCapture("git", ["rev-parse", "--git-dir"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let commonDirOpt = match runCmdCapture("git", ["rev-parse", "--git-common-dir"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let rawHookOpt = match runCmdCapture("git", ["rev-parse", "--git-path", "hooks/pre-commit"], Nil, Some(projDir)) {
+            Ok(s) -> {
+                let t = strTrim(s);
+                if (strLen(t) > 0) Some(resolveGitPathCanon(projDir, t)) else None
             },
+            Err(_) -> None,
+        };
+        let expectedGitDir = pathJoin(projCanon, ".git");
+        let expectedHookPath = pathJoin(expectedGitDir, "hooks/pre-commit");
+        let isRepoRootEqProj = match topOpt { Some(t) -> t == projCanon, None -> false };
+        let isStandardWorkTree = match (gitDirOpt, commonDirOpt) {
+            (Some(gd), Some(cd)) -> gd == expectedGitDir && cd == expectedGitDir,
+            _ -> false,
+        };
+        let hasCustomHooksPath = isOkResult(runCmdCapture("git", ["config", "--show-origin", "--get", "core.hooksPath"], Nil, Some(projDir)));
+        let hookInProjectGitDir = match rawHookOpt { Some(hp) -> hp == expectedHookPath, None -> false };
+        let hookAlreadyExists = fileExists(expectedHookPath);
+        if (shouldInstallPreCommitHook(isRepoRootEqProj, isStandardWorkTree, hasCustomHooksPath, hookInProjectGitDir, hookAlreadyExists)) {
+            let hooksDir = pathDirname(expectedHookPath);
+            if (!isDir(hooksDir)) mkdirAll(hooksDir)?;
+            writeFile(expectedHookPath, preCommitHookScript())?;
+            if (hostOs() != "windows") {
+                chmod(expectedHookPath, 0o755)?
+            };
+            Ok(())
+        } else {
+            if (!hookAlreadyExists) {
+                if (!isRepoRootEqProj) {
+                    printLn("note: skipped pre-commit hook (target is inside a parent git repository)")
+                } else if (hasCustomHooksPath) {
+                    printLn("note: skipped pre-commit hook (core.hooksPath is configured)")
+                } else if (!isStandardWorkTree || !hookInProjectGitDir) {
+                    printLn("note: skipped pre-commit hook (git hooks path is outside project .git)")
+                }
+            };
+            Ok(())
         }
     }
 }
 
-def scaffoldProjectFiles(projDir: String, srcDir: String, pkgName: String, isLib: Bool): Result Void String = {
-    let testsDir = pathJoin(projDir, "tests");
-    mkdirAll(testsDir)?;
-    let specPath = pathJoin(testsDir, "spec.sdr");
-    if (isLib) {
-        let libEntry = pathJoin(srcDir, pkgName + ".sdr");
-        writeFileIfMissing(libEntry, "// " + pkgName + " library root module\n\npub def hello(name: String): String = \"Hello, \" + name + \"!\"\n")?;
-        writeFileIfMissing(specPath, "use " + pkgName + ".hello\nuse sys.io\nuse sys.proc\n\ndef main(): Void = {\n  if (hello(\"Sidra\") == \"Hello, Sidra!\") {\n    printLn(\"ok\")\n  } else {\n    sys.io.eprintLn(\"test failed\");\n    sys.proc.exit(1)\n  }\n}\n")
+def hasDefaultEntryInSrcDir(srcDir: String, pkgName: String): Bool =
+    fileExists(pathJoin(srcDir, "main.sdr"))
+    || fileExists(pathJoin(srcDir, pkgName + ".sdr"))
+    || fileExists(pathJoin(srcDir, "app.sdr"))
+
+def scaffoldProjectFiles(
+    projDir: String,
+    srcDir: String,
+    pkgName: String,
+    isLib: Bool,
+    manifestExisted: Bool
+): Result Void String = {
+    let hasEntry = hasDefaultEntryInSrcDir(srcDir, pkgName);
+    if (!shouldCreateStarterEntry(manifestExisted, hasEntry)) {
+        Ok(())
     } else {
-        let mainEntry = pathJoin(srcDir, "main.sdr");
-        writeFileIfMissing(mainEntry, "def main(): Void = {\n  printLn(\"Hello from " + pkgName + "!\")\n}\n")?;
-        writeFileIfMissing(specPath, "def main(): Void = {\n  printLn(\"ok\")\n}\n")
+        let testsDir = pathJoin(projDir, "tests");
+        mkdirAll(testsDir)?;
+        let specPath = pathJoin(testsDir, "spec.sdr");
+        if (isLib) {
+            let libEntry = pathJoin(srcDir, pkgName + ".sdr");
+            writeFileIfMissing(libEntry, "// " + pkgName + " library root module\n\npub def hello(name: String): String = \"Hello, \" + name + \"!\"\n")?;
+            writeFileIfMissing(specPath, "use " + pkgName + ".hello\nuse sys.io\nuse sys.proc\n\ndef main(): Void = {\n  if (hello(\"Sidra\") == \"Hello, Sidra!\") {\n    printLn(\"ok\")\n  } else {\n    sys.io.eprintLn(\"test failed\");\n    sys.proc.exit(1)\n  }\n}\n")
+        } else {
+            let mainEntry = pathJoin(srcDir, "main.sdr");
+            writeFileIfMissing(mainEntry, "def main(): Void = {\n  printLn(\"Hello from " + pkgName + "!\")\n}\n")?;
+            writeFileIfMissing(specPath, "def main(): Void = {\n  printLn(\"ok\")\n}\n")
+        }
     }
 }
 
@@ -2431,29 +2533,37 @@ pub def cmdInit(args: List String): Result Void String = {
     };
 
     let mfPath = pathJoin(projDir, "sidra.toml");
-    let srcDir = pathJoin(projDir, "src");
-    mkdirAll(srcDir)?;
     let existedManifest = fileExists(mfPath);
-    let mfContent =
-        "name = \"" + pkgName + "\"\n"
-        + "version = \"0.1.0\"\n\n"
-        + "[deps]\n\n"
-        + "[lints]\n"
-        + "deprecated = \"warn\"\n"
-        + "style = \"warn\"\n"
-        + "unused-result = \"warn\"\n"
-        + "effect-accidental-l3 = \"warn\"\n";
-    writeFileIfMissing(mfPath, mfContent)?;
-    writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
-    writeFileIfMissing(pathJoin(projDir, "AGENTS.md"), starterAgentsMd(pkgName))?;
-    scaffoldProjectFiles(projDir, srcDir, pkgName, @isLib)?;
-    installGitPreCommitHook(projDir)?;
     if (existedManifest) {
-        printLn("Updated Sidra starter kit for '" + pkgName + "' (existing files preserved) in " + projDir)
+        let rawMf = readFile(mfPath)?;
+        let mf = parseManifestToml(rawMf, pkgName)?;
+        let srcDir = pathJoin(projDir, mf.mfSrcDir);
+        writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
+        writeFileIfMissing(pathJoin(projDir, "AGENTS.md"), starterAgentsMd(mf.mfName))?;
+        scaffoldProjectFiles(projDir, srcDir, mf.mfName, @isLib, true)?;
+        installGitPreCommitHook(projDir)?;
+        printLn("Updated Sidra starter kit for '" + mf.mfName + "' (existing manifest and entry layout preserved) in " + projDir);
+        Ok(())
     } else {
-        printLn("Initialized Sidra " + (if (@isLib) "library" else "package") + " '" + pkgName + "' in " + mfPath)
-    };
-    Ok(())
+        let srcDir = pathJoin(projDir, "src");
+        mkdirAll(srcDir)?;
+        let mfContent =
+            "name = \"" + pkgName + "\"\n"
+            + "version = \"0.1.0\"\n\n"
+            + "[deps]\n\n"
+            + "[lints]\n"
+            + "deprecated = \"warn\"\n"
+            + "style = \"warn\"\n"
+            + "unused-result = \"warn\"\n"
+            + "effect-accidental-l3 = \"warn\"\n";
+        writeFileIfMissing(mfPath, mfContent)?;
+        writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
+        writeFileIfMissing(pathJoin(projDir, "AGENTS.md"), starterAgentsMd(pkgName))?;
+        scaffoldProjectFiles(projDir, srcDir, pkgName, @isLib, false)?;
+        installGitPreCommitHook(projDir)?;
+        printLn("Initialized Sidra " + (if (@isLib) "library" else "package") + " '" + pkgName + "' in " + mfPath);
+        Ok(())
+    }
 }
 
 pub def requireProjectRoot(hintMsg: String): Result String String = match findProjectRoot(".") {

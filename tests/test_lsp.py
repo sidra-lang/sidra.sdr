@@ -2542,6 +2542,41 @@ def main() -> int:
         })
         assert fmt_empty["result"] == [], f"expected [] for empty document, got: {fmt_empty}"
 
+        # CRLF + UTF-16 emoji + trailing-newline-less last line ranges
+        crlf_fmt_uri = path_to_uri(root / "crlf_fmt.sdr")
+        crlf_cases = [
+            ("def a():Int=1\r\ndef b():Int=2\r\n", {"line": 2, "character": 0}, "def a(): Int = 1\ndef b(): Int = 2\n"),
+            ("def a():Int=1\r\n\"中文😀\"", {"line": 1, "character": 6}, "def a(): Int = 1\n\"中文😀\"\n"),
+            ("def x():String=\"中文😀\"", {"line": 0, "character": 21}, "def x(): String = \"中文😀\"\n"),
+        ]
+        for idx, (csrc, exp_end, exp_text) in enumerate(crlf_cases, start=1):
+            client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": crlf_fmt_uri, "languageId": "sidra", "version": idx, "text": csrc},
+            })
+            cres = client.request("textDocument/formatting", {
+                "textDocument": {"uri": crlf_fmt_uri},
+                "options": {"tabSize": 2, "insertSpaces": True},
+            })
+            cedits = cres["result"]
+            assert isinstance(cedits, list) and len(cedits) == 1, f"crlf case {idx}: expected 1 edit, got {cres}"
+            assert cedits[0]["range"]["end"] == exp_end, f"crlf case {idx}: bad end {cedits[0]['range']['end']} != {exp_end}"
+            assert cedits[0]["newText"] == exp_text, f"crlf case {idx}: bad text {cedits[0]['newText']!r} != {exp_text!r}"
+
+        # P1-1: `exit done` followed by standalone `{ ... }` and call followed by standalone `{ ... }`
+        for idx, p1_src in enumerate([
+            "def work(stop: Bool): Void = boundary done {\n  if (stop) exit done\n  {\n    printLn(\"work\")\n  }\n}\n",
+            "def main(): Void = {\n  printLn(\"first\")\n  {\n    printLn(\"second\")\n  }\n}\n",
+        ], start=1):
+            p1_uri = path_to_uri(root / f"fmt_p1_{idx}.sdr")
+            client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": p1_uri, "languageId": "sidra", "version": 1, "text": p1_src},
+            })
+            p1_res = client.request("textDocument/formatting", {
+                "textDocument": {"uri": p1_uri},
+                "options": {"tabSize": 2, "insertSpaces": True},
+            })
+            assert p1_res["result"] == [], f"p1_1 lsp case {idx} unexpectedly modified standalone block: {p1_res}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

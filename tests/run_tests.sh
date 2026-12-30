@@ -38609,19 +38609,18 @@ assert_eq "defer_script_mode" "BODY,D2,D1" "$T129_SCRIPT_OUT"
 diff -u "$T129_DIR/fmt1.sdr" "$T129_DIR/fmt2.sdr"
 cat > "$T129_DIR/fmt_multiline_defer.sdr" << 'EOF'
 def main(): Void = {
-    defer
-        printLn("A")
-    defer printLn("B")
-    defer
-        {
-            printLn("C")
-        }
-    defer
-        if (true)
-            printLn("D")
-        else
-            printLn("E")
-    printLn("F")
+  defer
+    printLn("A")
+  defer printLn("B")
+  defer {
+    printLn("C")
+  }
+  defer
+    if (true)
+      printLn("D")
+    else
+      printLn("E")
+  printLn("F")
 }
 EOF
 "$SIDRA_BIN" fmt --stdout "$T129_DIR/fmt_multiline_defer.sdr" > "$T129_DIR/fmt_ml1.sdr"
