@@ -28,6 +28,10 @@ use core.ir.{
     eachJoinContract, isVarTermNamed, anyTermChildScoped
 }
 use core.layout.{isBuiltinUInt16Con, isBuiltinSimdCon}
+use core.purity.scc_kernel.{
+    deepImmMaxDepth, DeepImmDfsStep, DeepImmSccAcc,
+    deepImmTarjanEdgeStep, deepImmSccInit, deepImmSccMergeMember, deepImmSccMergeEdge
+}
 
 // ============================================================================
 // 3-Level Graded Purity Lattice & Type Safety Predicates
@@ -77,121 +81,71 @@ def isDeepImmScalarConName(adtReg: Map String AdtInfo, n: String): Bool =
     || n == "Float" || n == "Float32"
     || n == "Bool" || n == "Char" || n == "String" || n == "Void"
 
-def maxInt2(a: Int, b: Int): Int = if (a >= b) a else b
-
-def deepImmNoAnc(): Int = 999999
-
-def deepImmTypeList(
-    adtReg: Map String AdtInfo,
-    unwrapOpt: Option ((Type, Int) -> Type),
-    localMemo: Map String (Bool, Int),
-    provMemo: Map String (Int, Int, Int, String),
-    ts: List Type,
-    visiting: Map String Int,
-    boundParams: List String,
-    depth: Int
-): (Bool, Int, String, Bool, Int) = {
-    let ok = cell true;
-    let lowAnc = cell deepImmNoAnc();
-    let lowNm = cell "";
-    let dep = cell false;
-    let maxH = cell 0;
-    forEach(ts, t -> if (@ok) {
-        let (r, l, ln, d, h) = typeIsDeeplyImmutablePureRec(adtReg, unwrapOpt, localMemo, provMemo, t, visiting, boundParams, depth + 1);
-        if (!r) ok <- false;
-        if (l < @lowAnc) { lowAnc <- l; lowNm <- ln };
-        if (d) dep <- true;
-        maxH <- maxInt2(@maxH, h + 1)
-    });
-    (@ok, @lowAnc, @lowNm, @dep, @maxH)
+data DeepImmEdge {
+    DeepImmEdge {
+        dieTarget: String,
+        dieDepth: Int,
+    },
 }
 
-def deepImmAdtBody(
-    adtReg: Map String AdtInfo,
-    unwrapOpt: Option ((Type, Int) -> Type),
-    localMemo: Map String (Bool, Int),
-    provMemo: Map String (Int, Int, Int, String),
-    adtNm: String,
-    expectedArity: Int,
-    visiting: Map String Int,
-    depth: Int
-): (Bool, Int, String, Bool, Int) =
-    match mapGet(adtReg, adtNm) {
-        Some(ai) if (!ai.isCStruct && len(ai.typeParams) == expectedArity) -> match mapGet(localMemo, adtNm) {
-            Some((v, h)) ->
-                if (v && depth + h >= 32) (false, deepImmNoAnc(), "", true, h)
-                else (v, deepImmNoAnc(), "", false, h),
-            None -> match mapGet(visiting, adtNm) {
-                Some(ancDepth) -> (true, ancDepth, adtNm, false, 0),
-                None -> match mapGet(provMemo, adtNm) {
-                    Some((savedD, savedH, savedLow, savedAncNm))
-                        if (depth <= savedD && match mapGet(visiting, savedAncNm) { Some(d) -> d == savedLow, None -> false }) ->
-                        (true, savedLow, savedAncNm, false, savedH),
-                    _ -> {
-                        mapInsert(visiting, adtNm, depth);
-                        let ok = cell true;
-                        let lowAnc = cell deepImmNoAnc();
-                        let lowNm = cell "";
-                        let dep = cell false;
-                        let maxH = cell 0;
-                        forEach(ai.variants, (vi: VariantInfo) -> if (@ok) {
-                            let (r, l, ln, d, h) = deepImmTypeList(adtReg, unwrapOpt, localMemo, provMemo, vi.fieldTypes, visiting, ai.typeParams, depth);
-                            if (!r) ok <- false;
-                            if (l < @lowAnc) { lowAnc <- l; lowNm <- ln };
-                            if (d) dep <- true;
-                            maxH <- maxInt2(@maxH, h)
-                        });
-                        let _ = mapRemove(visiting, adtNm);
-                        let res = @ok;
-                        let finalLow = if (@lowAnc == depth) deepImmNoAnc() else @lowAnc;
-                        let finalLowNm = if (@lowAnc == depth) "" else @lowNm;
-                        if (!@dep) {
-                            if (!res || finalLow >= depth) {
-                                mapInsert(localMemo, adtNm, (res, @maxH))
-                            } else {
-                                mapInsert(provMemo, adtNm, (depth, @maxH, finalLow, finalLowNm))
-                            }
-                        };
-                        (res, finalLow, finalLowNm, @dep, @maxH)
-                    },
-                },
-            },
-        },
-        _ -> (false, deepImmNoAnc(), "", false, 0),
-    }
+data DeepImmScan {
+    DeepImmScan {
+        disOk: Bool,
+        disHeight: Int,
+        disEdges: List DeepImmEdge,
+    },
+}
 
-// Order-independent, field-order-independent deep-immutability SSOT shared across
-// `core.purity`, `core.ctfe`, and `core.rc.classify`. Uses a fresh per-query `localMemo`
-// storing `(isDeepImm, subtreeHeight)` plus ancestor-validated `provMemo` lowlink entries
-// so both acyclic and cyclic diamond DAGs remain O(|V|+|E|), rejects cached `(true, h)`
-// when `depth + h >= 32`, and never commits depth-truncated or ancestor-dependent entries
-// into `localMemo`.
-def typeIsDeeplyImmutablePureRec(
+data DeepImmTarjanState {
+    DeepImmTarjanState {
+        dtsAdtReg: Map String AdtInfo,
+        dtsUnwrapOpt: Option ((Type, Int) -> Type),
+        dtsScans: Map String DeepImmScan,
+        dtsSettled: Map String DeepImmSccAcc,
+        dtsOnStack: Map String Int,
+        dtsStack: Cell (List String),
+        dtsNextIdx: Cell Int,
+    },
+}
+
+// Pure syntactic scan of one type expression (either the root query at `synDepth = 0`
+// or one ADT field at `synDepth = 1`). Never short-circuits across sibling elements so
+// `(disOk, disHeight)` and the outgoing nominal-ADT edge set are completely independent
+// of field order, variant order, and DFS discovery order.
+def scanDeepImmTypeRec(
     adtReg: Map String AdtInfo,
     unwrapOpt: Option ((Type, Int) -> Type),
-    localMemo: Map String (Bool, Int),
-    provMemo: Map String (Int, Int, Int, String),
     ty0: Type,
-    visiting: Map String Int,
     boundParams: List String,
-    depth: Int
-): (Bool, Int, String, Bool, Int) =
-    if (depth >= 32) (false, deepImmNoAnc(), "", true, 0)
-    else {
+    synDepth: Int,
+    okCell: Cell Bool,
+    maxHCell: Cell Int,
+    edgesRevCell: Cell (List DeepImmEdge)
+): Void =
+    if (synDepth >= deepImmMaxDepth()) {
+        okCell <- false;
+        maxHCell <- deepImmMaxDepth()
+    } else {
+        if (synDepth > @maxHCell) maxHCell <- synDepth;
         let ty = match unwrapOpt {
-            Some(unwrapFn) -> unwrapFn(ty0, depth),
+            Some(unwrapFn) -> unwrapFn(ty0, synDepth),
             None -> ty0,
         };
         match ty {
-            TyVoid -> (true, deepImmNoAnc(), "", false, 0),
-            TyVar(v) -> (listContainsStr(boundParams, v), deepImmNoAnc(), "", false, 0),
-            TyFresh(_) -> (false, deepImmNoAnc(), "", false, 0),
-            TyArr(_, _, _, _) -> (false, deepImmNoAnc(), "", false, 0),
-            TyTuple(es) -> deepImmTypeList(adtReg, unwrapOpt, localMemo, provMemo, es, visiting, boundParams, depth),
+            TyVoid -> (),
+            TyVar(v) -> if (!listContainsStr(boundParams, v)) okCell <- false,
+            TyFresh(_) -> okCell <- false,
+            TyArr(_, _, _, _) -> okCell <- false,
+            TyTuple(es) ->
+                forEach(es, e -> scanDeepImmTypeRec(adtReg, unwrapOpt, e, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell)),
             TyCon(n) ->
-                if (isDeepImmScalarConName(adtReg, n)) (true, deepImmNoAnc(), "", false, 0)
-                else if (isUnsafeOrMutableConName(n)) (false, deepImmNoAnc(), "", false, 0)
-                else deepImmAdtBody(adtReg, unwrapOpt, localMemo, provMemo, n, 0, visiting, depth),
+                if (isDeepImmScalarConName(adtReg, n)) ()
+                else if (isUnsafeOrMutableConName(n)) okCell <- false
+                else match mapGet(adtReg, n) {
+                    Some(ai) if (!ai.isCStruct && len(ai.typeParams) == 0) ->
+                        edgesRevCell <- Cons(DeepImmEdge { dieTarget: n, dieDepth: synDepth }, @edgesRevCell),
+                    _ -> okCell <- false,
+                },
             TyComp(_, _) -> {
                 let bn = typeHeadName(ty) ?? "";
                 let targs = extractTypeArgs(ty);
@@ -207,34 +161,174 @@ def typeIsDeeplyImmutablePureRec(
                             }),
                         },
                     };
-                    (simdOk, deepImmNoAnc(), "", false, 0)
+                    if (!simdOk) okCell <- false
                 } else if (bn == "ImmArray") {
-                    deepImmTypeList(adtReg, unwrapOpt, localMemo, provMemo, targs, visiting, boundParams, depth)
+                    forEach(targs, ta -> scanDeepImmTypeRec(adtReg, unwrapOpt, ta, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell))
                 } else if (bn == "" || isUnsafeOrMutableConName(bn)) {
-                    (false, deepImmNoAnc(), "", false, 0)
+                    okCell <- false
                 } else {
-                    let (argsOk, argsLow, argsLowNm, argsDep, argsH) =
-                        deepImmTypeList(adtReg, unwrapOpt, localMemo, provMemo, targs, visiting, boundParams, depth);
-                    if (!argsOk) (false, deepImmNoAnc(), "", argsDep, argsH)
-                    else {
-                        let (res, bodyLow, bodyLowNm, dep, bodyH) =
-                            deepImmAdtBody(adtReg, unwrapOpt, localMemo, provMemo, bn, len(targs), visiting, depth);
-                        let (combLow, combLowNm) =
-                            if (argsLow <= bodyLow) (argsLow, argsLowNm) else (bodyLow, bodyLowNm);
-                        (res, combLow, combLowNm, argsDep || dep, maxInt2(argsH, bodyH))
+                    forEach(targs, ta -> scanDeepImmTypeRec(adtReg, unwrapOpt, ta, boundParams, synDepth + 1, okCell, maxHCell, edgesRevCell));
+                    match mapGet(adtReg, bn) {
+                        Some(ai) if (!ai.isCStruct && len(ai.typeParams) == len(targs)) ->
+                            edgesRevCell <- Cons(DeepImmEdge { dieTarget: bn, dieDepth: synDepth }, @edgesRevCell),
+                        _ -> okCell <- false,
                     }
                 }
             },
         }
     }
 
+def scanDeepImmTypeExpr(
+    adtReg: Map String AdtInfo,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    ty: Type
+): DeepImmScan = {
+    let ok = cell true;
+    let maxH = cell 0;
+    let edgesRev = cell Nil;
+    scanDeepImmTypeRec(adtReg, unwrapOpt, ty, Nil, 0, ok, maxH, edgesRev);
+    DeepImmScan { disOk: @ok, disHeight: @maxH, disEdges: listRev(@edgesRev) }
+}
+
+def scanDeepImmAdtBody(
+    adtReg: Map String AdtInfo,
+    unwrapOpt: Option ((Type, Int) -> Type),
+    adtNm: String
+): DeepImmScan = match mapGet(adtReg, adtNm) {
+    Some(ai) if (!ai.isCStruct) -> {
+        let ok = cell true;
+        let maxH = cell 0;
+        let edgesRev = cell Nil;
+        forEach(ai.variants, (vi: VariantInfo) ->
+            forEach(vi.fieldTypes, ft ->
+                scanDeepImmTypeRec(adtReg, unwrapOpt, ft, ai.typeParams, 1, ok, maxH, edgesRev)
+            )
+        );
+        DeepImmScan { disOk: @ok, disHeight: @maxH, disEdges: listRev(@edgesRev) }
+    },
+    _ -> DeepImmScan { disOk: false, disHeight: deepImmMaxDepth(), disEdges: Nil },
+}
+
+def popTarjanScc(
+    stackRef: Cell (List String),
+    onStack: Map String Int,
+    inScc: Map String Bool,
+    root: String
+): List String =
+    for (stk = @stackRef, acc = Nil) {
+        match stk {
+            Nil -> {
+                stackRef <- Nil;
+                acc
+            },
+            Cons(m, rest) -> {
+                let _ = mapRemove(onStack, m);
+                mapInsert(inScc, m, true);
+                let nextAcc = Cons(m, acc);
+                if (m == root) {
+                    stackRef <- rest;
+                    nextAcc
+                } else continue(rest, nextAcc)
+            },
+        }
+    }
+
+// Single-pass Tarjan SCC settlement on the nominal ADT graph. Every reachable ADT is
+// scanned at most once (`O(|V| + |E|)`), and each SCC settles jointly via the verified
+// commutative kernels `deepImmSccMergeMember` and `deepImmSccMergeEdge`:
+//   H(C) = max(max_{u in C} localHeight(u), max_{cross-SCC (u->w, ed)} (ed + H(w)))
+// On acyclic graphs (trees and diamond DAGs) this matches exact `< 32` depth; on cyclic
+// SCCs all mutually reachable members receive one order-independent `(disaOk, disaHeight)`.
+def deepImmTarjanDfs(st: DeepImmTarjanState, u: String): Int = {
+    let uIdx = @st.dtsNextIdx;
+    st.dtsNextIdx <- uIdx + 1;
+    let uLow = cell uIdx;
+    mapInsert(st.dtsOnStack, u, uIdx);
+    st.dtsStack <- Cons(u, @st.dtsStack);
+
+    let sc = scanDeepImmAdtBody(st.dtsAdtReg, st.dtsUnwrapOpt, u);
+    mapInsert(st.dtsScans, u, sc);
+
+    forEach(sc.disEdges, (e: DeepImmEdge) -> {
+        let v = e.dieTarget;
+        let isSettled = mapContains(st.dtsSettled, v);
+        let (onStk, stkIdx) = match mapGet(st.dtsOnStack, v) {
+            Some(idx) -> (true, idx),
+            None -> (false, 0),
+        };
+        let step = deepImmTarjanEdgeStep(@uLow, isSettled, onStk, stkIdx);
+        uLow <- step.didsNextLow;
+        if (step.didsExpand) {
+            let vLow = deepImmTarjanDfs(st, v);
+            if (vLow < @uLow) uLow <- vLow
+        }
+    });
+
+    if (@uLow == uIdx) {
+        let inScc: Map String Bool = mapNew();
+        let members = popTarjanScc(st.dtsStack, st.dtsOnStack, inScc, u);
+        let acc = cell deepImmSccInit();
+        forEach(members, m -> match mapGet(st.dtsScans, m) {
+            Some(msc) -> acc <- deepImmSccMergeMember(@acc, msc.disOk, msc.disHeight),
+            None -> acc <- deepImmSccMergeMember(@acc, false, deepImmMaxDepth()),
+        });
+        forEach(members, m -> match mapGet(st.dtsScans, m) {
+            Some(msc) -> forEach(msc.disEdges, (e: DeepImmEdge) -> {
+                let isCross = !mapContains(inScc, e.dieTarget);
+                let (tSettled, tOk, tH) = match mapGet(st.dtsSettled, e.dieTarget) {
+                    Some(sa) -> (true, sa.disaOk, sa.disaHeight),
+                    None -> (false, false, deepImmMaxDepth()),
+                };
+                acc <- deepImmSccMergeEdge(@acc, isCross, tSettled, tOk, tH, e.dieDepth)
+            }),
+            None -> (),
+        });
+        let finalAcc = @acc;
+        forEach(members, m -> mapInsert(st.dtsSettled, m, finalAcc))
+    };
+    @uLow
+}
+
+// Order-independent, linear-time `O(|V| + |E|)` deep-immutability SSOT shared across
+// `core.purity`, `core.ctfe`, and `core.rc.classify`. Uses single-pass Tarjan SCC
+// settlement over the nominal ADT graph driven by the verified kernels
+// `deepImmTarjanEdgeStep`, `deepImmSccMergeMember`, and `deepImmSccMergeEdge`.
 pub def typeIsDeeplyImmutablePureWith(
     adtReg: Map String AdtInfo,
     unwrapOpt: Option ((Type, Int) -> Type),
     ty: Type
 ): Bool = {
-    let (deepImm, _, _, _, _) = typeIsDeeplyImmutablePureRec(adtReg, unwrapOpt, mapNew(), mapNew(), ty, mapNew(), Nil, 0);
-    deepImm
+    let rootScan = scanDeepImmTypeExpr(adtReg, unwrapOpt, ty);
+    if (!rootScan.disOk) false
+    else match rootScan.disEdges {
+        Nil -> rootScan.disHeight < deepImmMaxDepth(),
+        _ -> {
+            let st = DeepImmTarjanState {
+                dtsAdtReg: adtReg,
+                dtsUnwrapOpt: unwrapOpt,
+                dtsScans: mapNew(),
+                dtsSettled: mapNew(),
+                dtsOnStack: mapNew(),
+                dtsStack: cell Nil,
+                dtsNextIdx: cell 0,
+            };
+            let rootAcc = cell deepImmSccMergeMember(deepImmSccInit(), rootScan.disOk, rootScan.disHeight);
+            forEach(rootScan.disEdges, (e: DeepImmEdge) -> {
+                let target = e.dieTarget;
+                let step = deepImmTarjanEdgeStep(0, mapContains(st.dtsSettled, target), false, 0);
+                if (step.didsExpand) {
+                    let _ = deepImmTarjanDfs(st, target);
+                    ()
+                };
+                let (tSettled, tOk, tH) = match mapGet(st.dtsSettled, target) {
+                    Some(sa) -> (true, sa.disaOk, sa.disaHeight),
+                    None -> (false, false, deepImmMaxDepth()),
+                };
+                rootAcc <- deepImmSccMergeEdge(@rootAcc, true, tSettled, tOk, tH, e.dieDepth)
+            });
+            (@rootAcc).disaOk
+        },
+    }
 }
 
 pub def typeIsDeeplyImmutable(adtReg: Map String AdtInfo, cache: Map String Bool, ty: Type): Bool = {

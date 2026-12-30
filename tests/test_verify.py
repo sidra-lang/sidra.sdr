@@ -1398,6 +1398,9 @@ def _submit_d1_tasks(
             "tyIsZonkFixedLeaf", "tyIsZonkFixedC1", "tyIsZonkFixedPoint",
             "tySubstGroundSlotStep",
         ], 4),
+        (repo_root / "src" / "core" / "purity" / "scc_kernel.sdr", [
+            "deepImmTarjanEdgeStep", "deepImmSccMergeMember", "deepImmSccMergeEdge",
+        ], 18),
         (repo_root / "src" / "codegen" / "rc_layout.sdr", [
             "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
             "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcPtrSiteInlineStep",
@@ -1417,6 +1420,7 @@ def _submit_d1_tasks(
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
     sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
     fcas_proto_path = repo_root / "verify" / "frontend_cas_protocol.sdr"
+    purity_scc_proto_path = repo_root / "verify" / "purity_scc_protocol.sdr"
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
@@ -1427,6 +1431,7 @@ def _submit_d1_tasks(
         ("loop_entry_protocol", le_proto, ["--src-root", str(repo_root)], True),
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
+        ("purity_scc_protocol", purity_scc_proto_path, ["--src-root", str(repo_root / "src")], True),
     ]:
         futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 
@@ -1905,6 +1910,41 @@ def _submit_d1_tasks(
             "= if (isInt32 && (divisor < -2147483648 || divisor > 2147483647)) false\n  else if (posOnly) divisor > 0\n  else divisor != 0 && divisor != -1",
             "= false",
             ["--fn", "divConstIsTotal"],
+        ),
+        (
+            "deepImmTarjanEdgeStep_reexpand_settled",
+            repo_root / "src" / "core" / "purity" / "scc_kernel.sdr",
+            "= if (isSettled) DeepImmDfsStep { didsExpand: false, didsNextLow: curLow }",
+            "= if (isSettled) DeepImmDfsStep { didsExpand: true, didsNextLow: curLow }",
+            ["--fn", "deepImmTarjanEdgeStep"],
+        ),
+        (
+            "deepImmTarjanEdgeStep_settled_lowers_low",
+            repo_root / "src" / "core" / "purity" / "scc_kernel.sdr",
+            "= if (isSettled) DeepImmDfsStep { didsExpand: false, didsNextLow: curLow }",
+            "= if (isSettled) DeepImmDfsStep { didsExpand: false, didsNextLow: if (targetIdx < curLow) targetIdx else curLow }",
+            ["--fn", "deepImmTarjanEdgeStep"],
+        ),
+        (
+            "deepImmSccMergeMember_relax_32",
+            repo_root / "src" / "core" / "purity" / "scc_kernel.sdr",
+            "    let nextOk = acc.disaOk && localOk && nextH < 32;",
+            "    let nextOk = acc.disaOk && localOk && nextH <= 32;",
+            ["--fn", "deepImmSccMergeMember"],
+        ),
+        (
+            "deepImmSccMergeEdge_drop_unsettled",
+            repo_root / "src" / "core" / "purity" / "scc_kernel.sdr",
+            "else if (!targetSettled) DeepImmSccAcc { disaOk: false, disaHeight: 32 }",
+            "else if (!targetSettled) acc",
+            ["--fn", "deepImmSccMergeEdge"],
+        ),
+        (
+            "deepImmSccMergeEdge_relax_32",
+            repo_root / "src" / "core" / "purity" / "scc_kernel.sdr",
+            "    let nextOk = acc.disaOk && targetOk && nextH < 32;",
+            "    let nextOk = acc.disaOk && targetOk && nextH <= 32;",
+            ["--fn", "deepImmSccMergeEdge"],
         ),
         (
             "patBindsTarget_drop_tuple",

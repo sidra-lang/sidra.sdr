@@ -1137,7 +1137,9 @@ PYEOF
 
 for TAG in a b; do
     "$ABS_SIDRA_BIN" check --no-project "$TMP_DIR/w3_dag_${TAG}.sdr" > /dev/null
-    "$ABS_SIDRA_BIN" verify --no-project --fn dagCheck "$TMP_DIR/w3_dag_${TAG}.sdr" > /dev/null
+    if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ] && command -v z3 >/dev/null 2>&1; then
+        "$ABS_SIDRA_BIN" verify --no-project --fn dagCheck "$TMP_DIR/w3_dag_${TAG}.sdr" > /dev/null
+    fi
     for JOBS in 1 4; do
         SIDRA_JOBS="$JOBS" "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/w3_dag_${TAG}.sdr" -o "$TMP_DIR/w3_dag_${TAG}_j${JOBS}.ll"
         verify_ir "$TMP_DIR/w3_dag_${TAG}_j${JOBS}.ll"
@@ -1152,5 +1154,234 @@ PYEOF
         -x ir "$TMP_DIR/w3_dag_${TAG}_j4.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/w3_dag_${TAG}$EXE_EXT"
     assert_eq "w3_dag_${TAG}" "16:16" "$("$TMP_DIR/w3_dag_${TAG}$EXE_EXT")"
 done
+
+# Wave 3 Tarjan SCC deep-immutability SSOT regressions:
+# (1) Mutual-recursion field-order independence (`Pair(A, B)` vs `Pair(B, A)`) at
+#     depth boundaries T29 / T30 / T31 for both CTFE baking and RC mark classification.
+"$PYTHON" - "$TMP_DIR" << 'PYEOF'
+import os, sys
+
+tmp = sys.argv[1]
+
+def mk_imm_chain(n: int) -> str:
+    t = "Int"
+    for _ in range(n):
+        t = f"ImmArray ({t})"
+    return t
+
+for depth in (29, 30, 31):
+    t_str = mk_imm_chain(depth)
+    for tag, fields in (("ab", "A, B"), ("ba", "B, A")):
+        ct_src = (
+            "use std.str.intToStr\n"
+            f"data Root {{ Leaf(Int), Pair({fields}) }}\n"
+            f"data A {{ NodeA(B, {t_str}) }}\n"
+            "data B { NodeB(A, Root) }\n"
+            "def build(n: Int): Root = if (n <= 0) Leaf(7) else build(n - 1)\n"
+            "def g: Root = build(3)\n"
+            "def main(): Void = match g { Leaf(x) -> printLn(intToStr(x)), Pair(_, _) -> printLn(\"0\") }\n"
+        )
+        rc_src = (
+            "use std.str.intToStr\n"
+            "use std.conc.{mvarNew, mvarTake}\n"
+            f"data Root {{ Leaf(Int), Pair({fields}) }}\n"
+            f"data A {{ NodeA(B, {t_str}) }}\n"
+            "data B { NodeB(A, Root) }\n"
+            "def build(n: Int): Root = if (n <= 0) Leaf(7) else build(n - 1)\n"
+            "def g: Root = build(mvarTake(mvarNew(3)))\n"
+            "def main(): Void = match g { Leaf(x) -> printLn(intToStr(x)), Pair(_, _) -> printLn(\"0\") }\n"
+        )
+        open(os.path.join(tmp, f"w3_scc_ct_{depth}_{tag}.sdr"), "w", encoding="utf-8").write(ct_src)
+        open(os.path.join(tmp, f"w3_scc_rc_{depth}_{tag}.sdr"), "w", encoding="utf-8").write(rc_src)
+PYEOF
+
+for DEPTH in 29 30 31; do
+    for TAG in ab ba; do
+        "$ABS_SIDRA_BIN" -O2 --no-project --no-cache -e "$TMP_DIR/w3_scc_ct_${DEPTH}_${TAG}.sdr" -o "$TMP_DIR/w3_scc_ct_${DEPTH}_${TAG}.ll"
+        verify_ir "$TMP_DIR/w3_scc_ct_${DEPTH}_${TAG}.ll"
+        "$ABS_SIDRA_BIN" -O2 --no-project --no-cache -e "$TMP_DIR/w3_scc_rc_${DEPTH}_${TAG}.sdr" -o "$TMP_DIR/w3_scc_rc_${DEPTH}_${TAG}.ll"
+        verify_ir "$TMP_DIR/w3_scc_rc_${DEPTH}_${TAG}.ll"
+    done
+    "$PYTHON" - "$TMP_DIR" "$DEPTH" << 'PYEOF'
+import os, re, sys
+
+tmp, depth_s = sys.argv[1], sys.argv[2]
+depth = int(depth_s)
+want_deep = depth <= 30
+
+def ct_baked(path: str) -> bool:
+    ir = open(path, encoding="utf-8").read()
+    return bool(re.search(r'@__gval_[^\s=]*g\s*=\s*(?:internal|hidden)\s+constant\b', ir))
+
+def rc_marks(path: str):
+    ir = open(path, encoding="utf-8").read()
+    return sorted(set(re.findall(r'call void @(rc_mark_(?:shell_)?immortal)\(', ir)))
+
+ct_ab = ct_baked(os.path.join(tmp, f"w3_scc_ct_{depth}_ab.ll"))
+ct_ba = ct_baked(os.path.join(tmp, f"w3_scc_ct_{depth}_ba.ll"))
+assert ct_ab == ct_ba == want_deep, f"CTFE order mismatch at T{depth}: ab={ct_ab} ba={ct_ba} want={want_deep}"
+
+rc_ab = rc_marks(os.path.join(tmp, f"w3_scc_rc_{depth}_ab.ll"))
+rc_ba = rc_marks(os.path.join(tmp, f"w3_scc_rc_{depth}_ba.ll"))
+assert rc_ab == rc_ba, f"RC mark order mismatch at T{depth}: ab={rc_ab} ba={rc_ba}"
+if want_deep:
+    assert "rc_mark_immortal" in rc_ab and "rc_mark_shell_immortal" not in rc_ab, f"expected deep immortal at T{depth}: {rc_ab}"
+else:
+    assert "rc_mark_shell_immortal" in rc_ab and "rc_mark_immortal" not in rc_ab, f"expected shell immortal at T{depth}: {rc_ab}"
+PYEOF
+done
+
+# (2) 30 overlapping-cycle ADTs: verify strictly linear visit count in production
+#     `core.purity.typeIsDeeplyImmutablePureWith` and identical classification in both field orders.
+cat > "$TMP_DIR/w3_overlap30_probe.sdr" <<'EOF'
+use std.str.intToStr
+use std.option.{Some, None}
+use std.map.{Map, mapNew, mapInsert}
+use ast.{Type, TyCon, ScmMono}
+use infer.{AdtInfo, VariantInfo}
+use core.purity.typeIsDeeplyImmutablePureWith
+
+def mkOverlapReg(n: Int, swapFwd: Bool): Map String AdtInfo = {
+    let reg: Map String AdtInfo = mapNew();
+    for (i = 0) {
+        if (i >= n) reg
+        else {
+            let nm = "D" + intToStr(i);
+            let f2: List Type = if (i + 2 < n) Cons(TyCon("D" + intToStr(i + 2)), Nil) else Nil;
+            let fwd: List Type =
+                if (!swapFwd) {
+                    if (i + 1 < n) Cons(TyCon("D" + intToStr(i + 1)), f2) else f2
+                } else {
+                    let f1: List Type = if (i + 1 < n) Cons(TyCon("D" + intToStr(i + 1)), Nil) else Nil;
+                    if (i + 2 < n) Cons(TyCon("D" + intToStr(i + 2)), f1) else f1
+                };
+            let fields: List Type = if (i > 0) Cons(TyCon("D" + intToStr(i - 1)), fwd) else fwd;
+            let v = VariantInfo {
+                vname: "N" + intToStr(i),
+                tag: 0,
+                fieldNames: None,
+                fieldTypes: fields,
+                ctorScm: ScmMono(TyCon(nm)),
+            };
+            mapInsert(reg, nm, AdtInfo {
+                adtName: nm,
+                typeParams: Nil,
+                variants: Cons(v, Nil),
+                isCStruct: false,
+                isOpaque: false,
+            });
+            continue(i + 1)
+        }
+    }
+}
+
+def main(): Void = {
+    let regA = mkOverlapReg(30, false);
+    let regB = mkOverlapReg(30, true);
+    let cA = cell 0;
+    let cB = cell 0;
+    let rA = typeIsDeeplyImmutablePureWith(regA, Some((t, _) -> { cA <- @cA + 1; t }), TyCon("D0"));
+    let rB = typeIsDeeplyImmutablePureWith(regB, Some((t, _) -> { cB <- @cB + 1; t }), TyCon("D0"));
+    let ok = rA && rB && @cA <= 200 && @cB <= 200 && @cA == @cB;
+    printLn((if (ok) "OK" else "BAD") + ":" + intToStr(@cA) + ":" + intToStr(@cB))
+}
+EOF
+"$PYTHON" - "$TMP_DIR/w3_overlap30_a.sdr" "$TMP_DIR/w3_overlap30_b.sdr" << 'PYEOF'
+import sys
+
+def mk_overlap_src(n: int, swap_fwd: bool) -> str:
+    lines = ["use std.str.intToStr"]
+    for i in range(n):
+        fields = []
+        if i > 0:
+            fields.append(f"D{i - 1}")
+        fwd = []
+        if i + 1 < n:
+            fwd.append(f"D{i + 1}")
+        if i + 2 < n:
+            fwd.append(f"D{i + 2}")
+        if swap_fwd:
+            fwd.reverse()
+        fields.extend(fwd)
+        lines.append(f"data D{i} {{ Z{i}, N{i}({', '.join(fields)}) }}")
+    lines.append("pub def f(x: D0): Int = match x { Z0 -> 7, N0(_, _) -> 0 }")
+    lines.append("def main(): Void = printLn(intToStr(f(Z0)))")
+    return "\n".join(lines) + "\n"
+
+open(sys.argv[1], "w", encoding="utf-8").write(mk_overlap_src(30, False))
+open(sys.argv[2], "w", encoding="utf-8").write(mk_overlap_src(30, True))
+PYEOF
+for TAG in a b; do
+    "$ABS_SIDRA_BIN" -O2 --no-project --no-cache -e "$TMP_DIR/w3_overlap30_${TAG}.sdr" -o "$TMP_DIR/w3_overlap30_${TAG}.ll"
+    verify_ir "$TMP_DIR/w3_overlap30_${TAG}.ll"
+    link_ir -O2 "$TMP_DIR/w3_overlap30_${TAG}.ll" "$TMP_DIR/w3_overlap30_${TAG}$EXE_EXT"
+    assert_eq "w3_overlap30_${TAG}" "7" "$("$TMP_DIR/w3_overlap30_${TAG}$EXE_EXT")"
+done
+
+W3_REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+W3_PARSEC_SRC="${PARSEC_PKG_SRC:-}"
+if [ -z "$W3_PARSEC_SRC" ] && [ -f "$W3_REPO_ROOT/sidra.lock" ]; then
+    W3_PARSEC_HASH="$("$PYTHON" - "$W3_REPO_ROOT/sidra.lock" <<'PY'
+import sys
+cur = None
+for line in open(sys.argv[1], encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur = None
+    elif s.startswith("name = "):
+        cur = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur == "parsec":
+        print(s.split('"', 2)[1][:12])
+        break
+PY
+)"
+    for cand in "${SIDRA_HOME:-$HOME/.sidra}"/cache/p/parsec-*"$W3_PARSEC_HASH"/src; do
+        if [ -d "$cand" ]; then
+            W3_PARSEC_SRC="$cand"
+            break
+        fi
+    done
+    if [ "${IS_WIN:-0}" = "1" ] && [ -n "$W3_PARSEC_SRC" ] && command -v cygpath >/dev/null 2>&1; then
+        W3_PARSEC_SRC="$(cygpath -m "$W3_PARSEC_SRC")"
+    fi
+fi
+if [ -z "$W3_PARSEC_SRC" ]; then
+    echo "FAIL [w3_overlap30_probe]: could not locate cached parsec src" >&2
+    exit 1
+fi
+"$ABS_SIDRA_BIN" build --dev --no-project --no-cache --src-root "$W3_REPO_ROOT/src" --pkg "parsec=$W3_PARSEC_SRC" --runtime "$SIDRA_RUNTIME" "$TMP_DIR/w3_overlap30_probe.sdr" -o "$TMP_DIR/w3_overlap30_probe$EXE_EXT"
+OVERLAP_OUT="$("$TMP_DIR/w3_overlap30_probe$EXE_EXT")"
+case "$OVERLAP_OUT" in
+    OK:*) echo "PASS [w3_overlap30_probe]: $OVERLAP_OUT" ;;
+    *) echo "FAIL [w3_overlap30_probe]: expected linear visit count (<=200) and order parity, got: $OVERLAP_OUT" >&2; exit 1 ;;
+esac
+
+# (3) Label-folding string-literal comparison budget parity (16384 folds, 16385 stays runtime).
+"$PYTHON" - "$TMP_DIR/w3_label_16384.sdr" "$TMP_DIR/w3_label_16385.sdr" << 'PYEOF'
+import sys
+
+def mk_label_src(n: int) -> str:
+    big = "a" * n
+    return (
+        "use std.str.intToStr\n"
+        f'def classify(s: String): Int = if (s == "{big}") 1 else if (s == "B") 2 else if (s == "C") 3 else if (s == "D") 4 else if (s == "E") 5 else if (s == "F") 6 else 7\n'
+        'def main(): Void = printLn(intToStr(classify("C")))\n'
+    )
+
+open(sys.argv[1], "w", encoding="utf-8").write(mk_label_src(16384))
+open(sys.argv[2], "w", encoding="utf-8").write(mk_label_src(16385))
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/w3_label_16384.sdr" -o "$TMP_DIR/w3_label_16384.ll"
+verify_ir "$TMP_DIR/w3_label_16384.ll"
+if grep -q '__sdr_fn_classify(' "$TMP_DIR/w3_label_16384.ll"; then
+    echo "FAIL [w3_label_16384]: 16384-byte comparison literal should fold" >&2
+    exit 1
+fi
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/w3_label_16385.sdr" -o "$TMP_DIR/w3_label_16385.ll"
+verify_ir "$TMP_DIR/w3_label_16385.ll"
+if ! grep -q '__sdr_fn_classify(' "$TMP_DIR/w3_label_16385.ll"; then
+    echo "FAIL [w3_label_16385]: 16385-byte comparison literal must exceed ctfeMaxStrBytes and stay runtime" >&2
+    exit 1
+fi
 
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"
