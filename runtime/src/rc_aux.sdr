@@ -19,13 +19,6 @@ use rc_cycle.*
 
 extern ptr def callRcVoidFn(fn: Ptr): Void
 extern ptr def callRcRegionDtorFn(fn: Ptr, arg: Option Ptr): Void
-extern ptr def callRcRegionEvacElemFn(
-    fn: Ptr,
-    elem: Option Ptr,
-    exitDepth: Int32,
-    targetRegion: Option (Cell RcRegionV2)
-): Option Ptr
-extern ptr def callRcRegionWriteEvacFn(fn: Ptr, val: Option Ptr, curDepth: Int32): Option Ptr
 
 // ============================================================================
 // 1. Auxiliary Global State & Lazy Hook Registration
@@ -836,7 +829,7 @@ pub extern "sdr_region_trim" def rt_sdr_region_trim(): Void = {
 }
 
 // ============================================================================
-// 6. Auto-Region Runtime (`RcRegionV2`: 16 KiB Bump Slab, O(1) Reset & Evac)
+// 6. Static No-Evacuation `RcRegionV2` (16 KiB Bump Slab + O(1) Loop Reset)
 // ============================================================================
 
 // Exact 64-byte stack-allocatable region frame (1 cache line):
@@ -844,8 +837,8 @@ pub extern "sdr_region_trim" def rt_sdr_region_trim(): Void = {
 //   off  8: `end`      — current slab byte end (`base + 16384`, 0 when no slab active)
 //   off 16: `head`     — most recently acquired 16 KiB slab
 //   off 24: `tail`     — oldest slab in chain
-//   off 32: `depth`    — lexical nesting depth (`1..15`)
-//   off 36: `slab_cnt` — number of slabs in chain (`>= 0`)
+//   off 32: `slab_cnt` — number of slabs in chain (`>= 0`)
+//   off 36: `flags`    — teardown re-entrancy bitmask (`1` = draining, `2` = pending release)
 //   off 40: `large`    — singly-linked `RcLargeHdr` list (`>4088 B` allocations)
 //   off 48: `foreign`  — singly-linked `RcRegionForeignChunk` list (`rc_drop` on reset/release)
 //   off 56: `dtors`    — singly-linked `RcRegionDtorChunk` list (LIFO finalizers on reset/release)
@@ -854,8 +847,8 @@ pub extern data RcRegionV2 {
     end:      Int,
     head:     Option (Cell RcRegionSlab),
     tail:     Option (Cell RcRegionSlab),
-    depth:    Int32,
     slab_cnt: Int32,
+    flags:    Int32,
     large:    Option Ptr,
     foreign:  Option Ptr,
     dtors:    Option Ptr,
@@ -888,11 +881,6 @@ def rcRegionDtorChunkBytes(): Int = {
     let dummy: Cell RcRegionDtorChunk = __rtPtrToCell(__rtIntToPtr(0));
     __rtSizeOf(dummy)
 }
-
-def rcRegionClampDepthVal(d: Int): Int =
-    if (d < 1) 1
-    else if (d > rcRegionMaxDepth()) rcRegionMaxDepth()
-    else d
 
 def rcDetachRegionCacheHook(t: Cell RcThreadState): Void =
     match @t.region_slab_head {
@@ -1081,6 +1069,18 @@ def rcRegionV2DrainForeign(region: Cell RcRegionV2): Void = {
     }
 }
 
+def rcRegionV2DrainAux(region: Cell RcRegionV2): Void = {
+    for () {
+        let hasD = match @region.dtors { Some(_) -> true, None -> false };
+        let hasF = match @region.foreign { Some(_) -> true, None -> false };
+        if (hasD || hasF) {
+            rcRegionV2DrainDtors(region);
+            rcRegionV2DrainForeign(region);
+            continue()
+        }
+    }
+}
+
 def rcRegionV2DrainLarge(region: Cell RcRegionV2): Void = {
     for () {
         match @region.large {
@@ -1110,35 +1110,16 @@ def rcRegionV2DrainLarge(region: Cell RcRegionV2): Void = {
 pub extern "sdr_region_v2_sizeof" def rt_sdr_region_v2_sizeof(): Int =
     rcRegionV2SizeOf()
 
-pub extern "sdr_region_v2_init" def rt_sdr_region_v2_init(region: Cell RcRegionV2, depth: Int32): Void = {
+pub extern "sdr_region_v2_init" def rt_sdr_region_v2_init(region: Cell RcRegionV2): Void = {
     region.cur <- 0;
     region.end <- 0;
     region.head <- None;
     region.tail <- None;
-    region.depth <- intToI32(rcRegionClampDepthVal(i32ToInt(depth)));
     region.slab_cnt <- 0i32;
+    region.flags <- 0i32;
     region.large <- None;
     region.foreign <- None;
     region.dtors <- None
-}
-
-// Enter a top-level (`parentOpt == None`) or nested (`parentOpt == Some(parent)`) region.
-// Returns `1` if `child` owns a fresh lexical frame (`depth = parentDepth + 1`), or `0`
-// when nesting depth reached the 4-bit ceiling (`15`), signaling the caller to reuse `parent`.
-pub extern "sdr_region_v2_enter" def rt_sdr_region_v2_enter(
-    parentOpt: Option (Cell RcRegionV2),
-    child: Cell RcRegionV2
-): Int32 = {
-    let parentDepth = match parentOpt {
-        None -> 0,
-        Some(p) -> {
-            let d = i32ToInt(@p.depth);
-            if (d < 0) 0 else if (d > rcRegionMaxDepth()) rcRegionMaxDepth() else d
-        },
-    };
-    let (nextDepth, ownsFrame) = rcRegionNestEnterStep(parentDepth);
-    rt_sdr_region_v2_init(child, intToI32(nextDepth));
-    if (ownsFrame) 1i32 else 0i32
 }
 
 // Slow path invoked when inline bump `reg.cur + totalBytes > reg.end` (or on first alloc).
@@ -1258,10 +1239,9 @@ pub extern "sdr_region_v2_alloc" def rt_sdr_region_v2_alloc(
     descId: Int32,
     hasDtor: Int32
 ): Ptr = {
-    let d = rcRegionClampDepthVal(i32ToInt(@region.depth));
     let rawDesc = i32ToInt(descId);
     let safeDesc = if (rawDesc < 0 || rawDesc > rcDescIdMask()) 0 else rawDesc;
-    let hdrImm = rcPackRegionHeader(d, hasDtor != 0i32, safeDesc);
+    let hdrImm = rcPackRegionHeader(hasDtor != 0i32, safeDesc);
     rcRegionV2AllocHdrImpl(region, payloadBytes, hdrImm, false)
 }
 
@@ -1356,306 +1336,104 @@ pub extern "sdr_region_v2_track_dtor" def rt_sdr_region_v2_track_dtor(
         _ -> (),
     }
 
-// Slow path for loop-iteration reset: drains dtors -> foreign -> large, returns any
-// overflow slabs (`slab_cnt - 1`) to TLS/global pool, and keeps the hottest slab pinned.
-pub extern "sdr_region_v2_reset_slow" def rt_sdr_region_v2_reset_slow(region: Cell RcRegionV2): Void = {
-    rcRegionV2DrainDtors(region);
-    rcRegionV2DrainForeign(region);
-    rcRegionV2DrainLarge(region);
-    match @region.head {
-        None -> {
-            region.cur <- 0;
-            region.end <- 0;
-            region.tail <- None;
-            region.slab_cnt <- 0i32
-        },
-        Some(head) -> {
-            let nSlabs = i32ToInt(@region.slab_cnt);
-            let extraOpt = @head.next;
-            let oldTailOpt = @region.tail;
-            head.next <- None;
-            head.used <- 0;
-            region.tail <- Some(head);
-            region.slab_cnt <- 1i32;
-            let baseAddr = __rtPtrToInt(__rtCellToPtr(rcRegionSlabWords(head)));
-            region.cur <- baseAddr;
-            region.end <- baseAddr + rcRegionSlabPayloadBytes();
-            match (extraOpt, oldTailOpt) {
-                (Some(extraHead), Some(oldTail)) if (nSlabs > 1) ->
-                    rcRegionReturnSlabsToTlsOrPool(extraHead, oldTail, nSlabs - 1),
-                (Some(extraHead), _) ->
-                    rcRegionReturnChainToGlobalPool(extraHead, None),
-                _ -> (),
+// Shared re-entrancy-safe teardown for `sdr_region_v2_reset_slow` and `sdr_region_v2_release`:
+//   1. Calls `rcRegionTeardownEnter(flags, isRelease)` to prevent nested callbacks from
+//      rewinding `cur` or releasing `large`/slabs while outer callbacks are still running
+//      (and upgrades an outer `reset` to full `release` if a callback calls `release`).
+//   2. Repeatedly drains `dtors` and `foreign` via `rcRegionV2DrainAux` until BOTH are empty.
+//   3. Drains `large` and then either returns all slabs (`release`) or returns `slab_cnt - 1`
+//      overflow slabs while keeping the hottest single slab pinned (`reset`).
+def rcRegionV2TeardownImpl(region: Cell RcRegionV2, isRelease: Bool): Void = {
+    let curFlags = i32ToInt(@region.flags) & (rcRegionFlagDraining() | rcRegionFlagPendingRelease());
+    let (shouldRun, nextFlags) = rcRegionTeardownEnter(curFlags, isRelease);
+    region.flags <- intToI32(nextFlags);
+    if (shouldRun) {
+        rcRegionV2DrainAux(region);
+        rcRegionV2DrainLarge(region);
+        let finalFlags = i32ToInt(@region.flags);
+        let doRelease = isRelease || ((finalFlags & rcRegionFlagPendingRelease()) != 0);
+        if (doRelease) {
+            match @region.head {
+                None -> {
+                    region.cur <- 0;
+                    region.end <- 0;
+                    region.tail <- None;
+                    region.slab_cnt <- 0i32
+                },
+                Some(head) -> {
+                    let tailOpt = @region.tail;
+                    let nSlabs = i32ToInt(@region.slab_cnt);
+                    region.cur <- 0;
+                    region.end <- 0;
+                    region.head <- None;
+                    region.tail <- None;
+                    region.slab_cnt <- 0i32;
+                    match tailOpt {
+                        Some(tail) if (nSlabs > 0) ->
+                            rcRegionReturnSlabsToTlsOrPool(head, tail, nSlabs),
+                        _ ->
+                            rcRegionReturnChainToGlobalPool(head, tailOpt),
+                    }
+                },
             }
-        },
+        } else {
+            match @region.head {
+                None -> {
+                    region.cur <- 0;
+                    region.end <- 0;
+                    region.tail <- None;
+                    region.slab_cnt <- 0i32
+                },
+                Some(head) -> {
+                    let nSlabs = i32ToInt(@region.slab_cnt);
+                    let extraOpt = @head.next;
+                    let oldTailOpt = @region.tail;
+                    head.next <- None;
+                    head.used <- 0;
+                    region.tail <- Some(head);
+                    region.slab_cnt <- 1i32;
+                    let baseAddr = __rtPtrToInt(__rtCellToPtr(rcRegionSlabWords(head)));
+                    region.cur <- baseAddr;
+                    region.end <- baseAddr + rcRegionSlabPayloadBytes();
+                    match (extraOpt, oldTailOpt) {
+                        (Some(extraHead), Some(oldTail)) if (nSlabs > 1) ->
+                            rcRegionReturnSlabsToTlsOrPool(extraHead, oldTail, nSlabs - 1),
+                        (Some(extraHead), _) ->
+                            rcRegionReturnChainToGlobalPool(extraHead, None),
+                        _ -> (),
+                    }
+                },
+            }
+        };
+        region.flags <- 0i32
     }
 }
 
+// Slow path for loop-iteration reset: drains dtors & foreign until both are empty,
+// drains large allocations, returns overflow slabs, and keeps 1 slab pinned.
+pub extern "sdr_region_v2_reset_slow" def rt_sdr_region_v2_reset_slow(region: Cell RcRegionV2): Void =
+    rcRegionV2TeardownImpl(region, false)
+
 // O(1) loop-iteration reset (`reg.cur = reg.end - 16384` on single-slab fast path).
 pub extern "sdr_region_v2_reset" def rt_sdr_region_v2_reset(region: Cell RcRegionV2): Void = {
+    let isDraining = (i32ToInt(@region.flags) & rcRegionFlagDraining()) != 0;
     let nSlabs = i32ToInt(@region.slab_cnt);
     let safeSlabs = if (nSlabs < 0) 0 else nSlabs;
     let hasLarge = match @region.large { Some(_) -> true, None -> false };
     let hasForeign = match @region.foreign { Some(_) -> true, None -> false };
     let hasDtors = match @region.dtors { Some(_) -> true, None -> false };
-    match rcRegionResetPlan(safeSlabs, hasLarge, hasForeign, hasDtors) {
+    match rcRegionResetPlan(safeSlabs, hasLarge, hasForeign, hasDtors, isDraining) {
         RraNoOp -> (),
+        RraDeferReentry -> (),
         RraFastCursorRewind -> {
             region.cur <- @region.end - rcRegionSlabPayloadBytes()
         },
-        RraSlowDrainKeepOne -> rt_sdr_region_v2_reset_slow(region),
+        RraSlowDrainKeepOne -> rcRegionV2TeardownImpl(region, false),
     }
 }
 
-// Bulk teardown on region scope exit:
-// drains dtors -> foreign -> large in dependency-safe order, then returns all slabs
-// to the lock-free TLS cache (overflowing cleanly to the bounded global pool).
-pub extern "sdr_region_v2_release" def rt_sdr_region_v2_release(region: Cell RcRegionV2): Void = {
-    rcRegionV2DrainDtors(region);
-    rcRegionV2DrainForeign(region);
-    rcRegionV2DrainLarge(region);
-    match @region.head {
-        None -> {
-            region.cur <- 0;
-            region.end <- 0;
-            region.tail <- None;
-            region.slab_cnt <- 0i32
-        },
-        Some(head) -> {
-            let tailOpt = @region.tail;
-            let nSlabs = i32ToInt(@region.slab_cnt);
-            region.cur <- 0;
-            region.end <- 0;
-            region.head <- None;
-            region.tail <- None;
-            region.slab_cnt <- 0i32;
-            match tailOpt {
-                Some(tail) if (nSlabs > 0) ->
-                    rcRegionReturnSlabsToTlsOrPool(head, tail, nSlabs),
-                _ ->
-                    rcRegionReturnChainToGlobalPool(head, tailOpt),
-            }
-        },
-    }
-}
-
-// Classify evacuation action for `payloadOpt` exiting region depth `exitDepth`:
-//   0 = EvaKeepNoOp, 1 = EvaDupOuterHeap, 2 = EvaCopyToHeap, 3 = EvaCopyToOuterRegion
-pub extern "sdr_region_v2_evac_action" def rt_sdr_region_v2_evac_action(
-    payloadOpt: Option Ptr,
-    exitDepth: Int32,
-    targetIsOuter: Int32
-): Int32 =
-    match payloadOpt {
-        Some(p) if (rcIsValidHeapPtr(p)) -> {
-            let meta = rcLoadMetaRelaxed(p);
-            let cls = rcMetaUnpackSizeClass(meta);
-            let objDepth = rcMetaUnpackRegionDepth(meta);
-            let exD = rcRegionClampDepthVal(i32ToInt(exitDepth));
-            if (cls > rcClassRegion() || (cls == rcClassRegion() && (objDepth < 1 || objDepth > exD))) 0i32
-            else match rcRegionEvacAction(cls, objDepth, exD, targetIsOuter != 0i32) {
-                EvaKeepNoOp -> 0i32,
-                EvaDupOuterHeap -> 1i32,
-                EvaCopyToHeap -> 2i32,
-                EvaCopyToOuterRegion -> 3i32,
-            }
-        },
-        _ -> 0i32,
-    }
-
-// Promote a leaf / flat-byte object (String, ImmBytes, scalar array, noscan ADT) from an
-// exiting region (`exitDepth`) into global heap (`targetRegionOpt == None`) or an outer
-// region (`targetRegionOpt == Some(outerReg)`), preserving `desc_id` and `has_dtor`.
-pub extern "sdr_region_v2_evac_leaf" def rt_sdr_region_v2_evac_leaf(
-    payloadOpt: Option Ptr,
-    payloadBytes: Int,
-    exitDepth: Int32,
-    targetRegionOpt: Option (Cell RcRegionV2)
-): Option Ptr =
-    match payloadOpt {
-        Some(p) if (rcIsValidHeapPtr(p)) -> {
-            let meta = rcLoadMetaRelaxed(p);
-            let cls = rcMetaUnpackSizeClass(meta);
-            let objDepth = rcMetaUnpackRegionDepth(meta);
-            let exD = rcRegionClampDepthVal(i32ToInt(exitDepth));
-            let targetIsOuter = match targetRegionOpt { Some(_) -> true, None -> false };
-            if (cls > rcClassRegion() || (cls == rcClassRegion() && (objDepth < 1 || objDepth > exD))) {
-                payloadOpt
-            } else match rcRegionEvacAction(cls, objDepth, exD, targetIsOuter) {
-                EvaKeepNoOp -> payloadOpt,
-                EvaDupOuterHeap -> {
-                    rt_rc_dup(Some(p));
-                    payloadOpt
-                },
-                EvaCopyToHeap -> {
-                    let effBytes = if (payloadBytes < 1) 1 else payloadBytes;
-                    let hasDtor = rcMetaUnpackHasDtor(meta);
-                    let descId = rcMetaUnpackDescId(meta);
-                    let hdrImm = rcPackHeader(1, 0, rcColorBlack(), false, false, hasDtor, false, descId);
-                    let dst = rt_rc_alloc(effBytes, hdrImm);
-                    let _ = c_memcpy(dst, p, effBytes);
-                    Some(dst)
-                },
-                EvaCopyToOuterRegion -> match targetRegionOpt {
-                    Some(outerReg) -> {
-                        let effBytes = if (payloadBytes < 1) 1 else payloadBytes;
-                        let hasDtor = rcMetaUnpackHasDtor(meta);
-                        let descId = rcMetaUnpackDescId(meta);
-                        let outerDepth = rcRegionClampDepthVal(i32ToInt(@outerReg.depth));
-                        let hdrImm = rcPackRegionHeader(outerDepth, hasDtor, descId);
-                        let dst = rcRegionV2AllocHdrImpl(outerReg, effBytes, hdrImm, false);
-                        let _ = c_memcpy(dst, p, effBytes);
-                        Some(dst)
-                    },
-                    None -> payloadOpt,
-                },
-            }
-        },
-        _ -> payloadOpt,
-    }
-
-// Promote a pointer array (`RcDescPtrArray`: `[len: i64, elems: Ptr[len]]`) from an
-// exiting region into global heap or an outer region, evacuating each element via
-// `elemEvacFnOpt` (or retaining outer-heap elements when `elemEvacFnOpt == None`).
-pub extern "sdr_region_v2_evac_ptr_array" def rt_sdr_region_v2_evac_ptr_array(
-    payloadOpt: Option Ptr,
-    exitDepth: Int32,
-    targetRegionOpt: Option (Cell RcRegionV2),
-    elemEvacFnOpt: Option Ptr
-): Option Ptr =
-    match payloadOpt {
-        Some(p) if (rcIsValidHeapPtr(p)) -> {
-            let meta = rcLoadMetaRelaxed(p);
-            let cls = rcMetaUnpackSizeClass(meta);
-            let objDepth = rcMetaUnpackRegionDepth(meta);
-            let exD = rcRegionClampDepthVal(i32ToInt(exitDepth));
-            let targetIsOuter = match targetRegionOpt { Some(_) -> true, None -> false };
-            if (cls > rcClassRegion() || (cls == rcClassRegion() && (objDepth < 1 || objDepth > exD))) {
-                payloadOpt
-            } else match rcRegionEvacAction(cls, objDepth, exD, targetIsOuter) {
-                EvaKeepNoOp -> payloadOpt,
-                EvaDupOuterHeap -> {
-                    rt_rc_dup(Some(p));
-                    payloadOpt
-                },
-                EvaCopyToHeap -> {
-                    let lenCell: Cell Int = __rtPtrToCell(p);
-                    let len = @lenCell;
-                    let totalBytes = rcRegionPtrArrayPayloadBytes(len);
-                    if (totalBytes == 0) {
-                        c_abort();
-                        None
-                    } else {
-                        let hdrImm = rcPackHeader(1, 0, rcColorBlack(), false, false, false, false, rcDescPtrArray());
-                        let dst = rt_rc_alloc(totalBytes, hdrImm);
-                        let dstLen: Cell Int = __rtPtrToCell(dst);
-                        dstLen <- len;
-                        let srcElems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(p) + 8));
-                        let dstElems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(dst) + 8));
-                        for (i = 0) {
-                            if (i < len) {
-                                let k = i;
-                                let elem = @__rtIndex(srcElems, k);
-                                let promoted = match elemEvacFnOpt {
-                                    Some(efn) -> callRcRegionEvacElemFn(efn, elem, intToI32(exD), None),
-                                    None -> {
-                                        match elem {
-                                            Some(ep) if (rcIsValidHeapPtr(ep)) -> {
-                                                let eCls = rcLoadSizeClass(ep);
-                                                if (eCls <= rcClassLarge()) rt_rc_dup(Some(ep))
-                                            },
-                                            _ -> (),
-                                        };
-                                        elem
-                                    },
-                                };
-                                __rtIndex(dstElems, k) <- promoted;
-                                continue(k + 1)
-                            }
-                        };
-                        Some(dst)
-                    }
-                },
-                EvaCopyToOuterRegion -> match targetRegionOpt {
-                    Some(outerReg) -> {
-                        let lenCell: Cell Int = __rtPtrToCell(p);
-                        let len = @lenCell;
-                        let totalBytes = rcRegionPtrArrayPayloadBytes(len);
-                        if (totalBytes == 0) {
-                            c_abort();
-                            None
-                        } else {
-                            let outerDepth = rcRegionClampDepthVal(i32ToInt(@outerReg.depth));
-                            let hdrImm = rcPackRegionHeader(outerDepth, false, rcDescPtrArray());
-                            let dst = rcRegionV2AllocHdrImpl(outerReg, totalBytes, hdrImm, false);
-                            let dstLen: Cell Int = __rtPtrToCell(dst);
-                            dstLen <- len;
-                            let srcElems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(p) + 8));
-                            let dstElems: Cell (Option Ptr) = __rtPtrToCell(__rtIntToPtr(__rtPtrToInt(dst) + 8));
-                            for (i = 0) {
-                                if (i < len) {
-                                    let k = i;
-                                    let elem = @__rtIndex(srcElems, k);
-                                    let promoted = match elemEvacFnOpt {
-                                        Some(efn) -> callRcRegionEvacElemFn(efn, elem, intToI32(exD), targetRegionOpt),
-                                        None -> elem,
-                                    };
-                                    __rtIndex(dstElems, k) <- promoted;
-                                    continue(k + 1)
-                                }
-                            };
-                            Some(dst)
-                        }
-                    },
-                    None -> payloadOpt,
-                },
-            }
-        },
-        _ -> payloadOpt,
-    }
-
-// Outer-heap write-boundary promotion helper:
-// promotes `newValOpt` to global heap (using `evacFnOpt` for region objects, `rc_dup` for
-// outer-heap objects), stores the promoted value into `slot`, and then drops the previous
-// slot occupant iff its RC was non-zero.
-pub extern "sdr_region_v2_write_slot" def rt_sdr_region_v2_write_slot(
-    slot: Cell (Option Ptr),
-    newValOpt: Option Ptr,
-    curDepth: Int32,
-    evacFnOpt: Option Ptr
-): Void = {
-    let oldOpt = @slot;
-    let oldRc = match oldOpt {
-        Some(op) if (rcIsValidHeapPtr(op)) -> rcLoadCountRelaxed(op),
-        _ -> 0,
-    };
-    let curD = rcRegionClampDepthVal(i32ToInt(curDepth));
-    let (newCls, newDepth) = match newValOpt {
-        Some(np) if (rcIsValidHeapPtr(np)) -> {
-            let meta = rcLoadMetaRelaxed(np);
-            let cls = rcMetaUnpackSizeClass(meta);
-            let dep = rcMetaUnpackRegionDepth(meta);
-            if (cls > rcClassRegion()) (rcClassImmortal(), 0)
-            else if (cls == rcClassRegion()) (cls, if (dep < 1) 1 else if (dep > curD) curD else dep)
-            else (cls, 0)
-        },
-        _ -> (rcClassImmortal(), 0),
-    };
-    let (dropOld, act) = rcRegionWritePromoteDecision(oldRc, newCls, newDepth, curD);
-    let promoted = match act {
-        EvaKeepNoOp -> newValOpt,
-        EvaDupOuterHeap -> {
-            rt_rc_dup(newValOpt);
-            newValOpt
-        },
-        EvaCopyToHeap -> match evacFnOpt {
-            Some(efn) -> callRcRegionWriteEvacFn(efn, newValOpt, intToI32(curD)),
-            None -> { c_abort(); None },
-        },
-        EvaCopyToOuterRegion -> newValOpt,
-    };
-    slot <- promoted;
-    if (dropOld) {
-        rt_rc_drop(oldOpt)
-    }
-}
+// Bulk teardown on region scope exit: drains dtors & foreign until both are empty,
+// drains large allocations, then returns all slabs to the lock-free TLS cache
+// (overflowing cleanly to the bounded global pool).
+pub extern "sdr_region_v2_release" def rt_sdr_region_v2_release(region: Cell RcRegionV2): Void =
+    rcRegionV2TeardownImpl(region, true)

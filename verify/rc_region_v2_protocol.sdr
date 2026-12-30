@@ -1,50 +1,50 @@
-// Unbounded inductive protocol proof for `RcRegionV2` 16 KiB bump slab, O(1) reset,
-// bounded TLS/global slab pool conservation, nested evacuation, and outer-slot write promotion:
+// Unbounded inductive protocol proof for static No-Evacuation `RcRegionV2`
+// (16 KiB bump slab, O(1) cursor reset, bounded TLS/global slab pool conservation,
+// fixpoint dtor/foreign drain loop, and re-entrant reset/release teardown guard):
 //   sidra verify --protocol --induction --no-cache --src-root . verify/rc_region_v2_protocol.sdr
 //
 // Directly executes the production pure transition kernels in `runtime/src/rc_types/kernel.sdr`
 // and proves unboundedly via 1-induction (with full action non-vacuity checking):
 //   1. Exact slab conservation: `slabCount + tlsSlabs + globalSlabs == allocatedSlabs`,
 //      `0 <= tlsSlabs <= 8`, and deterministic reclamation to `0` on `trimCaches`.
-//   2. Bump-slab word safety: `0 <= usedWords <= 2048` and `slabCount == 0 ==> usedWords == 0`.
-//   3. Exact outer-heap RC conservation (`outerRc == outerLiveRefs`) across O(1) fast reset,
-//      slow drain-and-keep-one reset, nested inner-to-outer exit (zero premature dup),
-//      top-level exit evacuation, and outer-slot write promotion (including nested depth 2
-//      storing an outer-region depth-1 value into a global heap cell).
-//   4. Exact auxiliary cleanup conservation (`foreignLiveHeap == foreignTracked`, all auxiliary
-//      lists empty at depth 0) and zero out-of-scope references (`invalidOuterRefs == 0`).
+//   2. Bump-slab word geometry: `0 <= usedWords <= 2048` and `slabCount == 0 ==> usedWords == 0`.
+//   3. Exact reset-clean completeness (`iterResetClean`): after O(1) fast reset or slow
+//      drain-and-keep-one reset, `usedWords == 0`, `slabCount <= 1`, `largeCount == 0`,
+//      `dtorCount == 0`, `foreignTracked == 0`, `foreignLiveHeap == 0`, and `flags == 0`.
+//   4. Re-entrant teardown safety (`flags`: bit 0 = draining, bit 1 = pending-release):
+//      re-entrant `reset`/`release` inside a callback defers without rewinding `usedWords`
+//      or releasing `large`/slabs while callbacks are still running (`prematureRewind == 0`),
+//      and a re-entrant `release` inside an outer `reset` upgrades teardown to full release.
+//   5. Fixpoint dtor/foreign drain completeness: a foreign cleanup callback registering a
+//      new dtor keeps teardown draining until BOTH `dtorCount == 0 && foreignTracked == 0`.
 
 use runtime.src.rc_types.kernel.{
     RegionBumpResult, RbrFit, RbrGrow,
-    RegionResetAction, RraNoOp, RraFastCursorRewind, RraSlowDrainKeepOne,
-    RegionEvacAction, EvaKeepNoOp, EvaDupOuterHeap, EvaCopyToHeap, EvaCopyToOuterRegion,
-    rcRegionNestEnterStep, rcRegionAllocWords, rcRegionBumpStep,
-    rcRegionResetPlan, rcRegionSlabReturnSplit,
-    rcRegionEvacAction, rcRegionWritePromoteDecision,
-    rcRegionTrackChunkPushIdx
+    RegionResetAction, RraNoOp, RraFastCursorRewind, RraSlowDrainKeepOne, RraDeferReentry,
+    rcRegionAllocWords, rcRegionBumpStep,
+    rcRegionResetPlan, rcRegionTeardownEnter,
+    rcRegionSlabReturnSplit, rcRegionTrackChunkPushIdx
 }
 
 data RcRegionV2ProtoState {
-    depth: Int,              // 0 = global heap, 1..15 = active region nesting depth
-    usedWords: Int,          // bump cursor in current depth-1 slab (0..2048)
-    slabCount: Int,          // active slabs in depth-1 region (>= 0)
-    tlsSlabs: Int,           // slabs cached in thread-local pool (0..8)
-    globalSlabs: Int,        // slabs cached in global pool (>= 0)
-    allocatedSlabs: Int,     // total live malloc'd slabs (exact conservation witness)
-    largeCount: Int,         // active >4088B large allocations in depth-1 region
-    dtorCount: Int,          // registered finalizer entries in depth-1 region
-    trackChunkLen: Int,      // occupancy of head 64-slot tracking chunk (0..64)
-    foreignTracked: Int,     // tracked external RC objects in depth-1 region
-    foreignLiveHeap: Int,    // live external heap objects awaiting region cleanup
-    outerRc: Int,            // actual RC of tracked outer heap object (cls = 5)
-    outerLiveRefs: Int,      // logical global-heap refs to tracked outer object (>= 1)
-    outerCellHoldsObj: Bool, // whether an outer heap Cell currently holds the outer object
-    regRefsToOuter: Int,     // uncounted region references to tracked outer object
-    invalidOuterRefs: Int,   // global-heap refs pointing to region memory (must stay 0)
+    active: Bool,          // whether the region frame is live
+    usedWords: Int,        // bump cursor in current top slab (0..2048)
+    slabCount: Int,        // active slabs held by region (>= 0)
+    tlsSlabs: Int,         // slabs cached in thread-local pool (0..8)
+    globalSlabs: Int,      // slabs cached in global pool (>= 0)
+    allocatedSlabs: Int,   // total live malloc'd slabs (exact conservation witness)
+    largeCount: Int,       // active >4088B large allocations
+    dtorCount: Int,        // registered finalizer entries awaiting drain
+    trackChunkLen: Int,    // occupancy of head 64-slot tracking chunk (0..64)
+    foreignTracked: Int,   // tracked external RC objects awaiting `rc_drop`
+    foreignLiveHeap: Int,  // live external heap objects owned by this region
+    flags: Int,            // 0 = idle, 1 = draining (reset), 3 = draining (release / upgraded)
+    iterResetClean: Bool,  // true immediately after `resetFast` or reset `finishTeardown`
+    prematureRewind: Int,  // counts any re-entrant rewind/drain during active callbacks (must stay 0)
 }
 
 def protocolInit(): RcRegionV2ProtoState = RcRegionV2ProtoState {
-    depth: 0,
+    active: false,
     usedWords: 0,
     slabCount: 0,
     tlsSlabs: 0,
@@ -55,26 +55,23 @@ def protocolInit(): RcRegionV2ProtoState = RcRegionV2ProtoState {
     trackChunkLen: 0,
     foreignTracked: 0,
     foreignLiveHeap: 0,
-    outerRc: 1,
-    outerLiveRefs: 1,
-    outerCellHoldsObj: false,
-    regRefsToOuter: 0,
-    invalidOuterRefs: 0,
+    flags: 0,
+    iterResetClean: false,
+    prematureRewind: 0,
 }
 
-// Enter a top-level or nested region (fail-closed ceiling at depth 15).
-def protocolStep_enterRegion(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth >= 0 && s.depth <= 15
-= {
-    let (nextD, _) = rcRegionNestEnterStep(s.depth);
-    RcRegionV2ProtoState { ..s, depth: nextD }
+// Initialize a fresh region frame (`sdr_region_v2_init`).
+def protocolStep_initRegion(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires !s.active
+= RcRegionV2ProtoState {
+    ..s,
+    active: true,
+    iterResetClean: false,
 }
 
-// Small allocation (`<= 4088 B`, e.g., 24 B -> 4 words) in depth-1 region:
-// bumps within current slab via `rcRegionBumpStep`, or acquires a fresh slab from
-// TLS -> global pool -> malloc on `RbrGrow` / empty region.
+// Small allocation (`24 B -> 4 words`) bumping in current slab or extending slab chain.
 def protocolStep_bumpSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1 && s.slabCount < 64 && s.allocatedSlabs < 1000000 && s.regRefsToOuter < 100
+    requires s.active && (s.flags & 1) == 0 && s.slabCount < 64 && s.allocatedSlabs < 1000000
 = {
     let reqWords = rcRegionAllocWords(24);
     if (s.slabCount > 0) {
@@ -82,7 +79,7 @@ def protocolStep_bumpSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
             RbrFit(_, nextUsed) -> RcRegionV2ProtoState {
                 ..s,
                 usedWords: nextUsed,
-                regRefsToOuter: s.regRefsToOuter + 1,
+                iterResetClean: false,
             },
             RbrGrow -> {
                 let fromTls = s.tlsSlabs > 0;
@@ -94,7 +91,7 @@ def protocolStep_bumpSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
                     tlsSlabs: if (fromTls) s.tlsSlabs - 1 else s.tlsSlabs,
                     globalSlabs: if (fromGlobal) s.globalSlabs - 1 else s.globalSlabs,
                     allocatedSlabs: if (!fromTls && !fromGlobal) s.allocatedSlabs + 1 else s.allocatedSlabs,
-                    regRefsToOuter: s.regRefsToOuter + 1,
+                    iterResetClean: false,
                 }
             },
         }
@@ -108,18 +105,18 @@ def protocolStep_bumpSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
             tlsSlabs: if (fromTls) s.tlsSlabs - 1 else s.tlsSlabs,
             globalSlabs: if (fromGlobal) s.globalSlabs - 1 else s.globalSlabs,
             allocatedSlabs: if (!fromTls && !fromGlobal) s.allocatedSlabs + 1 else s.allocatedSlabs,
-            regRefsToOuter: s.regRefsToOuter + 1,
+            iterResetClean: false,
         }
     }
 }
 
-// Max-small (4088 B -> 512 words) allocation exercising multi-slab `RbrGrow` extension.
+// Max-small allocation (`4088 B -> 512 words`) exercising multi-slab `RbrGrow` extension.
 def protocolStep_bumpMaxSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1 && s.slabCount >= 1 && s.slabCount < 64 && s.allocatedSlabs < 1000000
+    requires s.active && (s.flags & 1) == 0 && s.slabCount >= 1 && s.slabCount < 64 && s.allocatedSlabs < 1000000
 = {
     let reqWords = rcRegionAllocWords(4088);
     match rcRegionBumpStep(s.usedWords, reqWords, 2048) {
-        RbrFit(_, nextUsed) -> RcRegionV2ProtoState { ..s, usedWords: nextUsed },
+        RbrFit(_, nextUsed) -> RcRegionV2ProtoState { ..s, usedWords: nextUsed, iterResetClean: false },
         RbrGrow -> {
             let fromTls = s.tlsSlabs > 0;
             let fromGlobal = !fromTls && s.globalSlabs > 0;
@@ -130,6 +127,7 @@ def protocolStep_bumpMaxSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
                 tlsSlabs: if (fromTls) s.tlsSlabs - 1 else s.tlsSlabs,
                 globalSlabs: if (fromGlobal) s.globalSlabs - 1 else s.globalSlabs,
                 allocatedSlabs: if (!fromTls && !fromGlobal) s.allocatedSlabs + 1 else s.allocatedSlabs,
+                iterResetClean: false,
             }
         },
     }
@@ -137,12 +135,12 @@ def protocolStep_bumpMaxSmall(s: RcRegionV2ProtoState): RcRegionV2ProtoState
 
 // Allocate a >4088 B large region object tracked on `region.large`.
 def protocolStep_allocLarge(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1 && s.largeCount < 100
-= RcRegionV2ProtoState { ..s, largeCount: s.largeCount + 1 }
+    requires s.active && (s.flags & 1) == 0 && s.largeCount < 100
+= RcRegionV2ProtoState { ..s, largeCount: s.largeCount + 1, iterResetClean: false }
 
-// Track an external RC heap object (`rc == 1`) and finalizer on 64-slot tracking chunks.
+// Track an external RC object and a region finalizer on 64-slot tracking chunks.
 def protocolStep_trackForeignAndDtor(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1 && s.foreignLiveHeap < 100 && s.dtorCount < 100
+    requires s.active && (s.flags & 1) == 0 && s.foreignLiveHeap < 100 && s.dtorCount < 100
 = {
     let (idx, _) = rcRegionTrackChunkPushIdx(s.trackChunkLen);
     RcRegionV2ProtoState {
@@ -151,141 +149,165 @@ def protocolStep_trackForeignAndDtor(s: RcRegionV2ProtoState): RcRegionV2ProtoSt
         foreignTracked: s.foreignTracked + 1,
         foreignLiveHeap: s.foreignLiveHeap + 1,
         dtorCount: s.dtorCount + 1,
+        iterResetClean: false,
     }
 }
 
 // O(1) 2-instruction loop-iteration cursor rewind (`reg.cur = reg.end - 16384`):
-// permitted ONLY when `rcRegionResetPlan` selects `RraFastCursorRewind`.
+// permitted ONLY when `rcRegionResetPlan` returns `RraFastCursorRewind`.
 def protocolStep_resetFast(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1
-    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, s.foreignTracked > 0, s.dtorCount > 0) == RraFastCursorRewind
+    requires s.active
+    requires rcRegionResetPlan(
+        s.slabCount,
+        s.largeCount > 0,
+        s.foreignTracked > 0,
+        s.dtorCount > 0,
+        (s.flags & 1) != 0
+    ) == RraFastCursorRewind
 = RcRegionV2ProtoState {
     ..s,
     usedWords: 0,
-    regRefsToOuter: 0,
+    iterResetClean: true,
 }
 
-// Slow loop-iteration reset (`sdr_region_v2_reset_slow`):
-// drains dtors -> foreign -> large, returns `slabCount - 1` overflow slabs to TLS/global pool
-// via `rcRegionSlabReturnSplit`, and keeps 1 slab pinned at `usedWords == 0`.
-def protocolStep_resetSlow(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1
-    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, s.foreignTracked > 0, s.dtorCount > 0) == RraSlowDrainKeepOne
+// Enter slow reset teardown (`sdr_region_v2_reset_slow`): latches `DRAINING` via `rcRegionTeardownEnter`.
+def protocolStep_beginResetSlow(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active
+    requires rcRegionResetPlan(
+        s.slabCount,
+        s.largeCount > 0,
+        s.foreignTracked > 0,
+        s.dtorCount > 0,
+        (s.flags & 1) != 0
+    ) == RraSlowDrainKeepOne
 = {
-    let extra = if (s.slabCount > 1) s.slabCount - 1 else 0;
-    let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, extra, 8);
-    let nextSlabs = if (s.slabCount >= 1) 1 else 0;
+    let (shouldRun, nextFlags) = rcRegionTeardownEnter(s.flags, false);
     RcRegionV2ProtoState {
         ..s,
-        usedWords: 0,
-        slabCount: nextSlabs,
-        tlsSlabs: s.tlsSlabs + keepTls,
-        globalSlabs: s.globalSlabs + spillGlobal,
-        largeCount: 0,
-        dtorCount: 0,
-        trackChunkLen: 0,
-        foreignTracked: 0,
-        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,
-        regRefsToOuter: 0,
+        flags: nextFlags,
+        iterResetClean: false,
+        prematureRewind: s.prematureRewind + (if (shouldRun) 0 else 1),
     }
 }
 
-// Outer-slot write promotion from depth >= 1 (including nested depth >= 2 writing a
-// depth-1 outer-region node into a global heap cell):
-// `rcRegionWritePromoteDecision` drops the old slot iff occupied, copies ANY region
-// node (`cls == 33`) to global heap, and dups its outer-heap child (`cls == 5`).
-def protocolStep_writePromoteOuterCell(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth >= 1 && s.regRefsToOuter >= 1 && s.outerRc < 1000
+// Enter full release teardown (`sdr_region_v2_release`): latches `DRAINING | PENDING_RELEASE`.
+def protocolStep_beginRelease(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && (s.flags & 1) == 0
 = {
-    let oldRc = if (s.outerCellHoldsObj) s.outerRc else 0;
-    let (dropOld, nodeAct) = rcRegionWritePromoteDecision(oldRc, 33, 1, s.depth);
-    let (_, childAct) = rcRegionWritePromoteDecision(0, 5, 0, s.depth);
-    let badNode = if (nodeAct == EvaCopyToHeap) 0 else 1;
-    let dropDelta = if (dropOld) -1 else 0;
-    let dupDelta = if (childAct == EvaDupOuterHeap) 1 else 0;
-    let liveDelta = (if (s.outerCellHoldsObj) -1 else 0) + 1;
+    let (shouldRun, nextFlags) = rcRegionTeardownEnter(s.flags, true);
     RcRegionV2ProtoState {
         ..s,
-        outerRc: s.outerRc + dropDelta + dupDelta,
-        outerLiveRefs: s.outerLiveRefs + liveDelta,
-        outerCellHoldsObj: true,
-        invalidOuterRefs: s.invalidOuterRefs + badNode,
+        flags: nextFlags,
+        iterResetClean: false,
+        prematureRewind: s.prematureRewind + (if (shouldRun) 0 else 1),
     }
 }
 
-// Nested inner-to-outer region exit (`depth >= 2 -> depth - 1`):
-// inner node (`objDepth == depth`) copies to outer region; outer-region node
-// (`objDepth == 1 < depth`) and outer-heap child (`cls == 5`) are zero-cost `EvaKeepNoOp`.
-def protocolStep_exitInnerToOuter(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth >= 2
+// Re-entrant `sdr_region_v2_reset` invoked from inside a dtor/foreign callback:
+// `rcRegionResetPlan(..., true)` returns `RraDeferReentry`, leaving cursor/large/slabs intact!
+def protocolStep_reentrantResetDuringDrain(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && (s.flags & 1) != 0
 = {
-    let innerNodeAct = rcRegionEvacAction(33, s.depth, s.depth, true);
-    let outerNodeAct = rcRegionEvacAction(33, 1, s.depth, true);
-    let heapChildAct = rcRegionEvacAction(5, 0, s.depth, true);
-    let badInner = if (innerNodeAct == EvaCopyToOuterRegion) 0 else 1;
-    let badOuter = if (outerNodeAct == EvaKeepNoOp) 0 else 1;
-    let dupDelta = if (heapChildAct == EvaDupOuterHeap) 1 else 0;
+    let act = rcRegionResetPlan(
+        s.slabCount,
+        s.largeCount > 0,
+        s.foreignTracked > 0,
+        s.dtorCount > 0,
+        (s.flags & 1) != 0
+    );
+    let bad = if (act == RraDeferReentry) 0 else 1;
     RcRegionV2ProtoState {
         ..s,
-        depth: s.depth - 1,
-        outerRc: s.outerRc + dupDelta,
-        invalidOuterRefs: s.invalidOuterRefs + badInner + badOuter,
+        prematureRewind: s.prematureRewind + bad,
     }
 }
 
-// Top-level region exit (`depth == 1 -> 0`) with scalar / no-evac return:
-// drains dtors -> foreign -> large and returns all slabs via `rcRegionSlabReturnSplit`.
-def protocolStep_exitTopScalar(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1
+// Re-entrant `sdr_region_v2_release` invoked from inside an outer `reset_slow` callback:
+// `rcRegionTeardownEnter` defers execution (`shouldRun == false`) and latches `PENDING_RELEASE`.
+def protocolStep_reentrantReleaseDuringDrain(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && s.flags == 1
 = {
-    let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, s.slabCount, 8);
+    let (shouldRun, nextFlags) = rcRegionTeardownEnter(s.flags, true);
+    let bad = if (!shouldRun && nextFlags == 3) 0 else 1;
     RcRegionV2ProtoState {
         ..s,
-        depth: 0,
-        usedWords: 0,
-        slabCount: 0,
-        tlsSlabs: s.tlsSlabs + keepTls,
-        globalSlabs: s.globalSlabs + spillGlobal,
-        largeCount: 0,
-        dtorCount: 0,
-        trackChunkLen: 0,
-        foreignTracked: 0,
-        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,
-        regRefsToOuter: 0,
+        flags: nextFlags,
+        prematureRewind: s.prematureRewind + bad,
     }
 }
 
-// Top-level region exit (`depth == 1 -> 0`) evacuating a region node with an outer-heap child.
-def protocolStep_exitTopEvacWithOuterChild(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 1 && s.regRefsToOuter >= 1 && s.outerRc < 1000
+// Fixpoint drain step: a foreign drop callback completes and registers a late dtor,
+// keeping `rcRegionV2DrainAux` looping until both `dtorCount == 0 && foreignTracked == 0`.
+def protocolStep_drainForeignRegistersDtor(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && (s.flags & 1) != 0 && s.foreignTracked > 0 && s.dtorCount < 100
 = {
-    let nodeAct = rcRegionEvacAction(33, 1, 1, false);
-    let childAct = rcRegionEvacAction(5, 0, 1, false);
-    let badNode = if (nodeAct == EvaCopyToHeap) 0 else 1;
-    let dupDelta = if (childAct == EvaDupOuterHeap) 1 else 0;
-    let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, s.slabCount, 8);
+    let (idx, _) = rcRegionTrackChunkPushIdx(s.trackChunkLen);
     RcRegionV2ProtoState {
         ..s,
-        depth: 0,
-        usedWords: 0,
-        slabCount: 0,
-        tlsSlabs: s.tlsSlabs + keepTls,
-        globalSlabs: s.globalSlabs + spillGlobal,
-        largeCount: 0,
-        dtorCount: 0,
-        trackChunkLen: 0,
-        foreignTracked: 0,
-        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,
-        outerRc: s.outerRc + dupDelta,
-        outerLiveRefs: s.outerLiveRefs + 1,
-        regRefsToOuter: 0,
-        invalidOuterRefs: s.invalidOuterRefs + badNode,
+        foreignTracked: s.foreignTracked - 1,
+        foreignLiveHeap: s.foreignLiveHeap - 1,
+        dtorCount: s.dtorCount + 1,
+        trackChunkLen: idx + 1,
     }
 }
 
-// Trim TLS + global slab caches at quiescence (`depth == 0`) -> `allocatedSlabs == 0`.
+// Drain one pending dtor entry during active teardown (while slabs & large remain live).
+def protocolStep_drainDtorOne(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && (s.flags & 1) != 0 && s.dtorCount > 0
+= RcRegionV2ProtoState {
+    ..s,
+    dtorCount: s.dtorCount - 1,
+    trackChunkLen: if (s.dtorCount == 1 && s.foreignTracked == 0) 0 else s.trackChunkLen,
+}
+
+// Complete teardown after fixpoint drain reaches `dtorCount == 0 && foreignTracked == 0`:
+// drains `large`, returns slabs via `rcRegionSlabReturnSplit` (all on release / `slabCount - 1`
+// on reset), clears `flags = 0`, and establishes `iterResetClean` (reset) or `!active` (release).
+def protocolStep_finishTeardown(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires s.active && (s.flags & 1) != 0 && s.dtorCount == 0 && s.foreignTracked == 0
+= {
+    let doRelease = (s.flags & 2) != 0;
+    if (doRelease) {
+        let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, s.slabCount, 8);
+        RcRegionV2ProtoState {
+            ..s,
+            active: false,
+            usedWords: 0,
+            slabCount: 0,
+            tlsSlabs: s.tlsSlabs + keepTls,
+            globalSlabs: s.globalSlabs + spillGlobal,
+            largeCount: 0,
+            dtorCount: 0,
+            trackChunkLen: 0,
+            foreignTracked: 0,
+            foreignLiveHeap: 0,
+            flags: 0,
+            iterResetClean: false,
+        }
+    } else {
+        let extra = if (s.slabCount > 1) s.slabCount - 1 else 0;
+        let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, extra, 8);
+        let nextSlabs = if (s.slabCount >= 1) 1 else 0;
+        RcRegionV2ProtoState {
+            ..s,
+            usedWords: 0,
+            slabCount: nextSlabs,
+            tlsSlabs: s.tlsSlabs + keepTls,
+            globalSlabs: s.globalSlabs + spillGlobal,
+            largeCount: 0,
+            dtorCount: 0,
+            trackChunkLen: 0,
+            foreignTracked: 0,
+            foreignLiveHeap: 0,
+            flags: 0,
+            iterResetClean: true,
+        }
+    }
+}
+
+// Trim TLS + global slab caches at quiescence (`!active`) -> `allocatedSlabs == 0`.
 def protocolStep_trimCaches(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 0 && (s.tlsSlabs > 0 || s.globalSlabs > 0)
+    requires !s.active && (s.tlsSlabs > 0 || s.globalSlabs > 0)
 = RcRegionV2ProtoState {
     ..s,
     tlsSlabs: 0,
@@ -293,18 +315,8 @@ def protocolStep_trimCaches(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     allocatedSlabs: s.allocatedSlabs - s.tlsSlabs - s.globalSlabs,
 }
 
-// Global heap drops an extra reference to the tracked outer object.
-def protocolStep_outerDropRef(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.depth == 0 && s.outerLiveRefs > (if (s.outerCellHoldsObj) 2 else 1)
-= RcRegionV2ProtoState {
-    ..s,
-    outerRc: s.outerRc - 1,
-    outerLiveRefs: s.outerLiveRefs - 1,
-}
-
 def protocolInvariant(s: RcRegionV2ProtoState): Bool =
-    s.depth >= 0 && s.depth <= 15
-    && s.usedWords >= 0 && s.usedWords <= 2048
+    s.usedWords >= 0 && s.usedWords <= 2048
     && s.slabCount >= 0 && s.slabCount <= 1000000
     && (s.slabCount == 0 ==> s.usedWords == 0)
     && s.tlsSlabs >= 0 && s.tlsSlabs <= 8
@@ -314,10 +326,12 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
     && s.largeCount >= 0
     && s.dtorCount >= 0
     && s.trackChunkLen >= 0 && s.trackChunkLen <= 64
+    && ((s.dtorCount == 0 && s.foreignTracked == 0) ==> s.trackChunkLen == 0)
     && s.foreignTracked >= 0 && s.foreignTracked <= 1000000
     && s.foreignLiveHeap == s.foreignTracked
-    && s.regRefsToOuter >= 0
-    && (s.depth == 0 ==> (
+    && (s.flags == 0 || s.flags == 1 || s.flags == 3)
+    && s.prematureRewind == 0
+    && (!s.active ==> (
         s.slabCount == 0
         && s.usedWords == 0
         && s.largeCount == 0
@@ -325,9 +339,17 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
         && s.trackChunkLen == 0
         && s.foreignTracked == 0
         && s.foreignLiveHeap == 0
-        && s.regRefsToOuter == 0
+        && s.flags == 0
+        && !s.iterResetClean
     ))
-    && s.outerLiveRefs >= (if (s.outerCellHoldsObj) 2 else 1)
-    && s.outerLiveRefs <= 1000000
-    && s.outerRc == s.outerLiveRefs
-    && s.invalidOuterRefs == 0
+    && (s.iterResetClean ==> (
+        s.active
+        && s.flags == 0
+        && s.usedWords == 0
+        && s.slabCount <= 1
+        && s.largeCount == 0
+        && s.dtorCount == 0
+        && s.trackChunkLen == 0
+        && s.foreignTracked == 0
+        && s.foreignLiveHeap == 0
+    ))

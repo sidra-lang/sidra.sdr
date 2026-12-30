@@ -1182,7 +1182,7 @@ if [ "$OUT_MI_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
 fi
 echo "PASS [tsan_rc_mark_immortal]: $OUT_MI_TSAN (TSan sys.rc.markImmortal 4T snapshot + mutable Send EidNoop)"
 
-# Workload Q: `RcRegionV2` 16 KiB Bump Slab + O(1) Reset + Nested Evac + Write-Slot + 4T TLS Detach (C-ABI & Sidra)
+# Workload Q: Static No-Evacuation `RcRegionV2` 16 KiB Bump Slab + O(1) Reset + Fixpoint Drain + 4T TLS Detach (C-ABI & Sidra)
 "$CC" $RT_CFLAGS $ASAN_FLAGS "tests/rc_region_v2_cabi_test.c" "$TMP_DIR/libsidra_rt_asan.a" -pthread $HOST_CC_LIBS \
     -o "$TMP_DIR/san_rc_region_v2_cabi_asan"
 "$CC" $RT_CFLAGS $TSAN_FLAGS "tests/rc_region_v2_cabi_test.c" "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS \
@@ -1193,14 +1193,14 @@ if [ "$OUT_RV2C_ASAN" != "RC_REGION_V2_CABI_OK" ]; then
     echo "FAIL [asan_rc_region_v2_cabi]: expected RC_REGION_V2_CABI_OK, got '$OUT_RV2C_ASAN'" >&2
     exit 1
 fi
-echo "PASS [asan_rc_region_v2_cabi]: $OUT_RV2C_ASAN (ASan+UBSan RcRegionV2 16 KiB bump slab, O(1) reset, nested evac, write-slot, 4T detach)"
+echo "PASS [asan_rc_region_v2_cabi]: $OUT_RV2C_ASAN (ASan+UBSan RcRegionV2 16 KiB bump slab, O(1) reset, fixpoint drain, re-entrant guard, 4T detach)"
 
 OUT_RV2C_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" "$TMP_DIR/san_rc_region_v2_cabi_tsan")"
 if [ "$OUT_RV2C_TSAN" != "RC_REGION_V2_CABI_OK" ]; then
     echo "FAIL [tsan_rc_region_v2_cabi]: expected RC_REGION_V2_CABI_OK, got '$OUT_RV2C_TSAN'" >&2
     exit 1
 fi
-echo "PASS [tsan_rc_region_v2_cabi]: $OUT_RV2C_TSAN (TSan RcRegionV2 16 KiB bump slab, O(1) reset, nested evac, write-slot, 4T detach)"
+echo "PASS [tsan_rc_region_v2_cabi]: $OUT_RV2C_TSAN (TSan RcRegionV2 16 KiB bump slab, O(1) reset, fixpoint drain, re-entrant guard, 4T detach)"
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/san_rc_region_v2_sdr.ll" "tests/rc_region_v2_sanitizer_test.sdr"
 sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_address\2{/" "$TMP_DIR/san_rc_region_v2_sdr.ll" \

@@ -26935,7 +26935,7 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/rc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_rc_aux_cabi$EXE_EXT"
 assert_eq "t89_rc_aux_cabi" "RC_AUX_CABI_OK" "$("$T89_DIR/t89_rc_aux_cabi$EXE_EXT")"
 
-# 89aa2. `RcRegionV2` 16 KiB bump slab, O(1) cursor reset, nested evacuation, write-slot promotion, TLS slab cache & detach
+# 89aa2. Static No-Evacuation `RcRegionV2`: 16 KiB bump slab, O(1) cursor reset, fixpoint drain, re-entrant guard, TLS slab cache & detach
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "tests/rc_region_v2_cabi_test.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_rc_region_v2_cabi$EXE_EXT"
 assert_eq "t89_rc_region_v2_cabi" "RC_REGION_V2_CABI_OK" "$("$T89_DIR/t89_rc_region_v2_cabi$EXE_EXT")"
 

@@ -4547,16 +4547,12 @@ def _submit_d1_rc_region_v2(
         wj = json.loads(rw.stdout)
         orphans = set(wj.get("orphan_kernels", []))
         region_kernels = {
-            "rc_types.kernel.rcMetaUnpackRegionDepth",
             "rc_types.kernel.rcPackRegionHeader",
-            "rc_types.kernel.rcRegionNestEnterStep",
             "rc_types.kernel.rcRegionAllocWords",
             "rc_types.kernel.rcRegionBumpStep",
             "rc_types.kernel.rcRegionResetPlan",
+            "rc_types.kernel.rcRegionTeardownEnter",
             "rc_types.kernel.rcRegionSlabReturnSplit",
-            "rc_types.kernel.rcRegionEvacAction",
-            "rc_types.kernel.rcRegionWritePromoteDecision",
-            "rc_types.kernel.rcRegionPtrArrayPayloadBytes",
             "rc_types.kernel.rcRegionTrackChunkPushIdx",
         }
         unwired = sorted(region_kernels & orphans)
@@ -4571,21 +4567,21 @@ def _submit_d1_rc_region_v2(
         kernel_mutants = [
             (
                 "pack_nonzero_rc",
-                "    let fCls = 33 << 32;\n    let fDep = depth << 38;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    fCls | fDep | fDtor | fDesc",
-                "    let fCls = 33 << 32;\n    let fDep = depth << 38;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    1 | fCls | fDep | fDtor | fDesc",
+                "    let fCls = 33 << 32;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    fCls | fDtor | fDesc",
+                "    let fCls = 33 << 32;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    1 | fCls | fDtor | fDesc",
                 "rcPackRegionHeader",
             ),
             (
                 "reset_fast_with_foreign",
-                "= if (hasLarge || hasForeign || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
-                "= if (hasLarge || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
+                "    else if (hasLarge || hasForeign || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
+                "    else if (hasLarge || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
                 "rcRegionResetPlan",
             ),
             (
-                "evac_nested_outer_to_heap_noop",
-                "= if (cls == 33 && !targetIsOuterRegion) {\n    EvaCopyToHeap\n  } else if (cls == 33 && objDepth == exitDepth) {\n    EvaCopyToOuterRegion",
-                "= if (cls == 33 && objDepth == exitDepth && !targetIsOuterRegion) {\n    EvaCopyToHeap\n  } else if (cls == 33 && objDepth == exitDepth) {\n    EvaCopyToOuterRegion",
-                "rcRegionEvacAction",
+                "teardown_reentry_allows_overlap",
+                "    (!alreadyDraining, 1 | relBit)",
+                "    (true, 1 | relBit)",
+                "rcRegionTeardownEnter",
             ),
             (
                 "slab_split_drops_one",
@@ -4613,23 +4609,23 @@ def _submit_d1_rc_region_v2(
         proto_mutants = [
             (
                 "fast_reset_leaks_foreign",
-                "    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, s.foreignTracked > 0, s.dtorCount > 0) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    regRefsToOuter: 0,",
-                "    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, false, s.dtorCount > 0) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    foreignTracked: 0,\n    regRefsToOuter: 0,",
+                "    requires rcRegionResetPlan(\n        s.slabCount,\n        s.largeCount > 0,\n        s.foreignTracked > 0,\n        s.dtorCount > 0,\n        (s.flags & 1) != 0\n    ) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    iterResetClean: true,",
+                "    requires rcRegionResetPlan(\n        s.slabCount,\n        s.largeCount > 0,\n        false,\n        s.dtorCount > 0,\n        (s.flags & 1) != 0\n    ) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    foreignTracked: 0,\n    iterResetClean: true,",
             ),
             (
-                "inner_exit_dups_outer_heap",
-                "    let dupDelta = if (heapChildAct == EvaDupOuterHeap) 1 else 0;",
-                "    let dupDelta = 1;",
+                "slow_reset_skips_drain",
+                "            largeCount: 0,\n            dtorCount: 0,\n            trackChunkLen: 0,\n            foreignTracked: 0,\n            foreignLiveHeap: 0,\n            flags: 0,\n            iterResetClean: true,",
+                "            largeCount: s.largeCount,\n            dtorCount: s.dtorCount,\n            trackChunkLen: s.trackChunkLen,\n            foreignTracked: s.foreignTracked,\n            foreignLiveHeap: s.foreignLiveHeap,\n            flags: 0,\n            iterResetClean: true,",
             ),
             (
-                "write_promote_skips_old_drop",
-                "    let dropDelta = if (dropOld) -1 else 0;",
-                "    let dropDelta = 0;",
+                "reentrant_reset_rewinds_during_drain",
+                "    let bad = if (act == RraDeferReentry) 0 else 1;\n    RcRegionV2ProtoState {\n        ..s,\n        prematureRewind: s.prematureRewind + bad,\n    }",
+                "    RcRegionV2ProtoState {\n        ..s,\n        usedWords: 0,\n        iterResetClean: true,\n        prematureRewind: s.prematureRewind,\n    }",
             ),
             (
-                "exit_top_loses_slab",
-                "        depth: 0,\n        usedWords: 0,\n        slabCount: 0,\n        tlsSlabs: s.tlsSlabs + keepTls,\n        globalSlabs: s.globalSlabs + spillGlobal,\n        largeCount: 0,\n        dtorCount: 0,\n        trackChunkLen: 0,\n        foreignTracked: 0,\n        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,\n        regRefsToOuter: 0,\n    }",
-                "        depth: 0,\n        usedWords: 0,\n        slabCount: 0,\n        tlsSlabs: s.tlsSlabs + keepTls,\n        globalSlabs: s.globalSlabs,\n        largeCount: 0,\n        dtorCount: 0,\n        trackChunkLen: 0,\n        foreignTracked: 0,\n        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,\n        regRefsToOuter: 0,\n    }",
+                "release_loses_slab",
+                "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs + spillGlobal,",
+                "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs,",
             ),
         ]
 
