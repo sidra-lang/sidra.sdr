@@ -452,15 +452,20 @@ sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/san_c
 ASAN_ENV="detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1"
 UBSAN_ENV="print_stacktrace=1:halt_on_error=1"
 TSAN_ENV="halt_on_error=1:second_deadlock_stack=1"
+SAN_CMD_TIMEOUT="${SAN_CMD_TIMEOUT:-90}"
+SAN_RUN=""
+if command -v timeout >/dev/null 2>&1; then
+    SAN_RUN="timeout -k 5 $SAN_CMD_TIMEOUT"
+fi
 
-OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_heap_asan")"
+OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_heap_asan")"
 if [ "$OUT_A1" != "ASAN_HEAP_OK" ]; then
     echo "FAIL [asan_heap_stress]: expected ASAN_HEAP_OK, got '$OUT_A1'" >&2
     exit 1
 fi
 echo "PASS [asan_ubsan_heap_stress]: $OUT_A1"
 
-OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_conc_asan")"
+OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_conc_asan")"
 if [ "$OUT_A2" != "CONC_SAN_OK" ]; then
     echo "FAIL [asan_conc_stress]: expected CONC_SAN_OK, got '$OUT_A2'" >&2
     exit 1
@@ -473,7 +478,7 @@ echo "[4/5] Compiling & running TSan concurrency + scope/region + SIMD stress su
     -x none "$TMP_DIR/libsidra_rt_tsan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_tsan"
 
-OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
+OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_conc_tsan")"
 if [ "$OUT_T1" != "CONC_SAN_OK" ]; then
     echo "FAIL [tsan_conc_stress]: expected CONC_SAN_OK, got '$OUT_T1'" >&2
     exit 1
@@ -568,7 +573,7 @@ sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_
     -x ir "$TMP_DIR/san_b3_span_asan.ll" \
     -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_b3_span_asan"
-OUT_B3="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_span_asan")"
+OUT_B3="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_b3_span_asan")"
 if [ "$OUT_B3" != "ASAN_B3_SPAN_OK" ]; then
     echo "FAIL [asan_b3_span]: expected ASAN_B3_SPAN_OK, got '$OUT_B3'" >&2
     exit 1
@@ -589,7 +594,7 @@ sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_
     -x ir "$TMP_DIR/san_b3_oob_asan.ll" \
     -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_b3_oob_asan"
-if ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_oob_asan" > "$TMP_DIR/san_b3_oob.out" 2>&1; then
+if ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_b3_oob_asan" > "$TMP_DIR/san_b3_oob.out" 2>&1; then
     echo "FAIL [asan_b3_oob]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
     exit 1
 fi
@@ -675,7 +680,7 @@ sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_
     -x ir "$TMP_DIR/san_simd_arr_masked_asan.ll" \
     -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_simd_arr_masked_asan"
-OUT_SIMD_ARR="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_simd_arr_masked_asan")"
+OUT_SIMD_ARR="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_simd_arr_masked_asan")"
 if [ "$OUT_SIMD_ARR" != "ASAN_SIMD_ARR_MASKED_OK" ]; then
     echo "FAIL [asan_simd_arr_masked]: expected ASAN_SIMD_ARR_MASKED_OK, got '$OUT_SIMD_ARR'" >&2
     exit 1
@@ -785,7 +790,7 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_c
 
 OUT_EL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
     SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=40 \
-    "$TMP_DIR/san_conc_elastic_asan")"
+    $SAN_RUN "$TMP_DIR/san_conc_elastic_asan")"
 if [ "$OUT_EL_ASAN" != "SAN_CONC_ELASTIC_OK" ]; then
     echo "FAIL [asan_conc_elastic]: expected SAN_CONC_ELASTIC_OK, got '$OUT_EL_ASAN'" >&2
     exit 1
@@ -794,7 +799,7 @@ echo "PASS [asan_conc_elastic]: $OUT_EL_ASAN"
 
 OUT_EL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
     SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 SIDRA_POOL_IDLE_MS=40 \
-    "$TMP_DIR/san_conc_elastic_tsan")"
+    $SAN_RUN "$TMP_DIR/san_conc_elastic_tsan")"
 if [ "$OUT_EL_TSAN" != "SAN_CONC_ELASTIC_OK" ]; then
     echo "FAIL [tsan_conc_elastic]: expected SAN_CONC_ELASTIC_OK, got '$OUT_EL_TSAN'" >&2
     exit 1
@@ -812,14 +817,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_s
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_sys_poll_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_sys_poll_tsan"
 
-OUT_POLL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_sys_poll_asan")"
+OUT_POLL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_sys_poll_asan")"
 if [ "$OUT_POLL_ASAN" != "SYS_POLL_ALL_OK" ]; then
     echo "FAIL [asan_sys_poll]: expected SYS_POLL_ALL_OK, got '$OUT_POLL_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_sys_poll]: $OUT_POLL_ASAN"
 
-OUT_POLL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_sys_poll_tsan")"
+OUT_POLL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_sys_poll_tsan")"
 if [ "$OUT_POLL_TSAN" != "SYS_POLL_ALL_OK" ]; then
     echo "FAIL [tsan_sys_poll]: expected SYS_POLL_ALL_OK, got '$OUT_POLL_TSAN'" >&2
     exit 1
@@ -837,14 +842,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_f
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_runtime_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_runtime_tsan"
 
-OUT_FIBER_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_fiber_runtime_asan")"
+OUT_FIBER_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_fiber_runtime_asan")"
 if [ "$OUT_FIBER_ASAN" != "FIBER_RUNTIME_ALL_OK" ]; then
     echo "FAIL [asan_fiber_runtime]: expected FIBER_RUNTIME_ALL_OK, got '$OUT_FIBER_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_fiber_runtime]: $OUT_FIBER_ASAN"
 
-OUT_FIBER_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_fiber_runtime_tsan")"
+OUT_FIBER_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_fiber_runtime_tsan")"
 if [ "$OUT_FIBER_TSAN" != "FIBER_RUNTIME_ALL_OK" ]; then
     echo "FAIL [tsan_fiber_runtime]: expected FIBER_RUNTIME_ALL_OK, got '$OUT_FIBER_TSAN'" >&2
     exit 1
@@ -862,14 +867,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_f
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_fiber_phase2_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_fiber_phase2_tsan"
 
-OUT_P2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_fiber_phase2_asan")"
+OUT_P2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_fiber_phase2_asan")"
 if [ "$OUT_P2_ASAN" != "FIBER_PHASE2_ALL_OK" ]; then
     echo "FAIL [asan_fiber_phase2]: expected FIBER_PHASE2_ALL_OK, got '$OUT_P2_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_fiber_phase2]: $OUT_P2_ASAN"
 
-OUT_P2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_fiber_phase2_tsan")"
+OUT_P2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_fiber_phase2_tsan")"
 if [ "$OUT_P2_TSAN" != "FIBER_PHASE2_ALL_OK" ]; then
     echo "FAIL [tsan_fiber_phase2]: expected FIBER_PHASE2_ALL_OK, got '$OUT_P2_TSAN'" >&2
     exit 1
@@ -905,14 +910,14 @@ echo "PASS [asan_no_tailcall_effects_l3]: zero sibling tail-calls to sdr_eff_* b
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_effects_l3_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_effects_l3_tsan"
 
-OUT_EFF3_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_effects_l3_asan")"
+OUT_EFF3_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_effects_l3_asan")"
 if [ "$OUT_EFF3_ASAN" != "EFFECTS_LAYER3_SAN_ALL_OK" ]; then
     echo "FAIL [asan_effects_l3]: expected EFFECTS_LAYER3_SAN_ALL_OK, got '$OUT_EFF3_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_effects_l3]: $OUT_EFF3_ASAN"
 
-OUT_EFF3_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_effects_l3_tsan")"
+OUT_EFF3_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_effects_l3_tsan")"
 if [ "$OUT_EFF3_TSAN" != "EFFECTS_LAYER3_SAN_ALL_OK" ]; then
     echo "FAIL [tsan_effects_l3]: expected EFFECTS_LAYER3_SAN_ALL_OK, got '$OUT_EFF3_TSAN'" >&2
     exit 1
@@ -930,7 +935,7 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_zero_leak_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_zero_leak_tsan"
 
-OUT_ZL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_rc_zero_leak_asan")"
+OUT_ZL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_rc_zero_leak_asan")"
 case "$OUT_ZL_ASAN" in
     "PASS [rc_perceus_effects_zero_leak]:"*"heapDelta=0 extDelta=0") ;;
     *)
@@ -940,7 +945,7 @@ case "$OUT_ZL_ASAN" in
 esac
 echo "PASS [asan_rc_zero_leak]: $OUT_ZL_ASAN"
 
-OUT_ZL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" "$TMP_DIR/san_rc_zero_leak_tsan")"
+OUT_ZL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" $SAN_RUN "$TMP_DIR/san_rc_zero_leak_tsan")"
 case "$OUT_ZL_TSAN" in
     "PASS [rc_perceus_effects_zero_leak]:"*"heapDelta=0 extDelta=0") ;;
     *)
@@ -1005,14 +1010,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_mt_handoff_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_mt_handoff_tsan"
 
-OUT_MT_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_rc_mt_handoff_asan")"
+OUT_MT_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_mt_handoff_asan")"
 if [ "$OUT_MT_ASAN" != "RC_MT_HANDOFF_ALL_OK" ]; then
     echo "FAIL [asan_rc_mt_handoff]: expected RC_MT_HANDOFF_ALL_OK, got '$OUT_MT_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_mt_handoff]: $OUT_MT_ASAN (ASan+UBSan Biased ST->MT handoff + concurrent MVar read/take + global Send closure + cancel drop-before-fire + L3 cancel abandon)"
 
-OUT_MT_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 SIDRA_FIBER_THREADS=4 "$TMP_DIR/san_rc_mt_handoff_tsan")"
+OUT_MT_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 SIDRA_FIBER_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_mt_handoff_tsan")"
 if [ "$OUT_MT_TSAN" != "RC_MT_HANDOFF_ALL_OK" ]; then
     echo "FAIL [tsan_rc_mt_handoff]: expected RC_MT_HANDOFF_ALL_OK, got '$OUT_MT_TSAN'" >&2
     exit 1
@@ -1031,14 +1036,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_reuse_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_reuse_tsan"
 
-OUT_REUSE_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_reuse_asan")"
+OUT_REUSE_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_reuse_asan")"
 if [ "$OUT_REUSE_ASAN" != "RC_REUSE_SAN_ALL_OK" ]; then
     echo "FAIL [asan_rc_reuse]: expected RC_REUSE_SAN_ALL_OK, got '$OUT_REUSE_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_reuse]: $OUT_REUSE_ASAN (ASan+UBSan FBIP + TRMC 0-alloc + cross-type + L2 EffAbort + MT Acquire reuse)"
 
-OUT_REUSE_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_reuse_tsan")"
+OUT_REUSE_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_reuse_tsan")"
 if [ "$OUT_REUSE_TSAN" != "RC_REUSE_SAN_ALL_OK" ]; then
     echo "FAIL [tsan_rc_reuse]: expected RC_REUSE_SAN_ALL_OK, got '$OUT_REUSE_TSAN'" >&2
     exit 1
@@ -1057,14 +1062,14 @@ sed "s/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_cycle_drop_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_cycle_drop_tsan"
 
-OUT_W5_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_cycle_drop_asan")"
+OUT_W5_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_cycle_drop_asan")"
 if [ "$OUT_W5_ASAN" != "W5_SAN_OK:201:19900" ]; then
     echo "FAIL [asan_rc_cycle_drop]: expected W5_SAN_OK:201:19900, got '$OUT_W5_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_cycle_drop]: $OUT_W5_ASAN (ASan+UBSan ST/MT Bacon-Rajan cycles + 200k O(1)-stack deferred drop + thread detach)"
 
-OUT_W5_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_cycle_drop_tsan")"
+OUT_W5_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_cycle_drop_tsan")"
 if [ "$OUT_W5_TSAN" != "W5_SAN_OK:201:19900" ]; then
     echo "FAIL [tsan_rc_cycle_drop]: expected W5_SAN_OK:201:19900, got '$OUT_W5_TSAN'" >&2
     exit 1
@@ -1093,14 +1098,14 @@ PY
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan"
 
-OUT_W2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_w2_flat_drop_zero_asan")"
+OUT_W2_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_w2_flat_drop_zero_asan")"
 if [ "$OUT_W2_ASAN" != "W2_FLAT_DROP_ZERO_OK" ]; then
     echo "FAIL [asan_rc_w2_flat_drop_zero]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_W2_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_w2_flat_drop_zero]: $OUT_W2_ASAN (ASan+UBSan reused-slab/cached-large/fresh-OS zero-init + flat drop + cycles + 4T stress)"
 
-OUT_W2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan")"
+OUT_W2_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_w2_flat_drop_zero_tsan")"
 if [ "$OUT_W2_TSAN" != "W2_FLAT_DROP_ZERO_OK" ]; then
     echo "FAIL [tsan_rc_w2_flat_drop_zero]: expected W2_FLAT_DROP_ZERO_OK, got '$OUT_W2_TSAN'" >&2
     exit 1
@@ -1118,14 +1123,14 @@ sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_m
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_mmap_zc_mt_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_mmap_zc_mt_tsan"
 
-OUT_ZC_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_asan.txt" SIDRA_THREADS=4 "$TMP_DIR/san_mmap_zc_mt_asan")"
+OUT_ZC_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_asan.txt" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_mmap_zc_mt_asan")"
 if [ "$OUT_ZC_ASAN" != "MMAP_ZEROCOPY_MT_OK" ]; then
     echo "FAIL [asan_mmap_zerocopy_mt]: expected MMAP_ZEROCOPY_MT_OK, got '$OUT_ZC_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_mmap_zerocopy_mt]: $OUT_ZC_ASAN (ASan+UBSan zero-copy Mmap + Send ImmBytes + 64B SIMD + SHA-256)"
 
-OUT_ZC_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_tsan.txt" SIDRA_THREADS=4 "$TMP_DIR/san_mmap_zc_mt_tsan")"
+OUT_ZC_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_MMAP_TEST_FILE="$TMP_DIR/san_mmap_tsan.txt" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_mmap_zc_mt_tsan")"
 if [ "$OUT_ZC_TSAN" != "MMAP_ZEROCOPY_MT_OK" ]; then
     echo "FAIL [tsan_mmap_zerocopy_mt]: expected MMAP_ZEROCOPY_MT_OK, got '$OUT_ZC_TSAN'" >&2
     exit 1
@@ -1143,14 +1148,14 @@ sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_implicit_local_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_implicit_local_tsan"
 
-OUT_IL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_implicit_local_asan")"
+OUT_IL_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_implicit_local_asan")"
 if [ "$OUT_IL_ASAN" != "IMPLICIT_LOCAL_SAN_OK" ]; then
     echo "FAIL [asan_rc_implicit_local]: expected IMPLICIT_LOCAL_SAN_OK, got '$OUT_IL_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_implicit_local]: $OUT_IL_ASAN (ASan+UBSan L2 stack closures + fail-closed capture + HOF stack closures + local-cell isolation + 4T stress)"
 
-OUT_IL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_implicit_local_tsan")"
+OUT_IL_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_implicit_local_tsan")"
 if [ "$OUT_IL_TSAN" != "IMPLICIT_LOCAL_SAN_OK" ]; then
     echo "FAIL [tsan_rc_implicit_local]: expected IMPLICIT_LOCAL_SAN_OK, got '$OUT_IL_TSAN'" >&2
     exit 1
@@ -1168,14 +1173,14 @@ sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_mark_immortal_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_mark_immortal_tsan"
 
-OUT_MI_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_mark_immortal_asan")"
+OUT_MI_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_asan")"
 if [ "$OUT_MI_ASAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [asan_rc_mark_immortal]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_mark_immortal]: $OUT_MI_ASAN (ASan+UBSan sys.rc.markImmortal 4T snapshot + mutable Send EidNoop)"
 
-OUT_MI_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_mark_immortal_tsan")"
+OUT_MI_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_tsan")"
 if [ "$OUT_MI_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [tsan_rc_mark_immortal]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_TSAN'" >&2
     exit 1
@@ -1188,14 +1193,14 @@ echo "PASS [tsan_rc_mark_immortal]: $OUT_MI_TSAN (TSan sys.rc.markImmortal 4T sn
 "$CC" $RT_CFLAGS $TSAN_FLAGS "tests/rc_region_v2_cabi_test.c" "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS \
     -o "$TMP_DIR/san_rc_region_v2_cabi_tsan"
 
-OUT_RV2C_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_rc_region_v2_cabi_asan")"
+OUT_RV2C_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" $SAN_RUN "$TMP_DIR/san_rc_region_v2_cabi_asan")"
 if [ "$OUT_RV2C_ASAN" != "RC_REGION_V2_CABI_OK" ]; then
     echo "FAIL [asan_rc_region_v2_cabi]: expected RC_REGION_V2_CABI_OK, got '$OUT_RV2C_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_region_v2_cabi]: $OUT_RV2C_ASAN (ASan+UBSan RcRegionV2 16 KiB bump slab, O(1) reset, fixpoint drain, re-entrant guard, 4T detach)"
 
-OUT_RV2C_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" "$TMP_DIR/san_rc_region_v2_cabi_tsan")"
+OUT_RV2C_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" $SAN_RUN "$TMP_DIR/san_rc_region_v2_cabi_tsan")"
 if [ "$OUT_RV2C_TSAN" != "RC_REGION_V2_CABI_OK" ]; then
     echo "FAIL [tsan_rc_region_v2_cabi]: expected RC_REGION_V2_CABI_OK, got '$OUT_RV2C_TSAN'" >&2
     exit 1
@@ -1212,42 +1217,42 @@ sed "s/^\(define .* nounwind\)\([^{]*\){/\1 sanitize_thread\2{/" "$TMP_DIR/san_r
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -x ir "$TMP_DIR/san_rc_region_v2_sdr_tsan.ll" -x none \
     "$TMP_DIR/libsidra_rt_tsan.a" -pthread $HOST_CC_LIBS -o "$TMP_DIR/san_rc_region_v2_sdr_tsan"
 
-OUT_RV2S_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_region_v2_sdr_asan")"
+OUT_RV2S_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_region_v2_sdr_asan")"
 if [ "$OUT_RV2S_ASAN" != "RC_REGION_V2_SAN_OK" ]; then
     echo "FAIL [asan_rc_region_v2_sdr]: expected RC_REGION_V2_SAN_OK, got '$OUT_RV2S_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_region_v2_sdr]: $OUT_RV2S_ASAN (ASan+UBSan Sidra 4T Task + RcRegionV2 stress)"
 
-OUT_RV2S_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 "$TMP_DIR/san_rc_region_v2_sdr_tsan")"
+OUT_RV2S_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=4 $SAN_RUN "$TMP_DIR/san_rc_region_v2_sdr_tsan")"
 if [ "$OUT_RV2S_TSAN" != "RC_REGION_V2_SAN_OK" ]; then
     echo "FAIL [tsan_rc_region_v2_sdr]: expected RC_REGION_V2_SAN_OK, got '$OUT_RV2S_TSAN'" >&2
     exit 1
 fi
 echo "PASS [tsan_rc_region_v2_sdr]: $OUT_RV2S_TSAN (TSan Sidra 4T Task + RcRegionV2 stress)"
 
-OUT_MI_RETIRE_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 SIDRA_POOL_IDLE_MS=200 "$TMP_DIR/san_rc_mark_immortal_asan")"
+OUT_MI_RETIRE_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 SIDRA_POOL_IDLE_MS=200 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_asan")"
 if [ "$OUT_MI_RETIRE_ASAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [asan_rc_mark_immortal_retire]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_RETIRE_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_mark_immortal_retire]: $OUT_MI_RETIRE_ASAN (ASan+UBSan elastic worker retirement + fire-and-forget quiescence)"
 
-OUT_MI_RETIRE_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 SIDRA_POOL_IDLE_MS=200 "$TMP_DIR/san_rc_mark_immortal_tsan")"
+OUT_MI_RETIRE_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=2 SIDRA_POOL_IDLE_MS=200 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_tsan")"
 if [ "$OUT_MI_RETIRE_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [tsan_rc_mark_immortal_retire]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_RETIRE_TSAN'" >&2
     exit 1
 fi
 echo "PASS [tsan_rc_mark_immortal_retire]: $OUT_MI_RETIRE_TSAN (TSan elastic worker retirement + fire-and-forget quiescence)"
 
-OUT_MI_REENT_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/san_rc_mark_immortal_asan")"
+OUT_MI_REENT_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_asan")"
 if [ "$OUT_MI_REENT_ASAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [asan_rc_mark_immortal_reenter]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_REENT_ASAN'" >&2
     exit 1
 fi
 echo "PASS [asan_rc_mark_immortal_reenter]: $OUT_MI_REENT_ASAN (ASan+UBSan single-worker re-entrant finalizer spawn+await)"
 
-OUT_MI_REENT_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 "$TMP_DIR/san_rc_mark_immortal_tsan")"
+OUT_MI_REENT_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_THREADS=1 SIDRA_MAX_THREADS=1 $SAN_RUN "$TMP_DIR/san_rc_mark_immortal_tsan")"
 if [ "$OUT_MI_REENT_TSAN" != "MARK_IMMORTAL_SAN_OK" ]; then
     echo "FAIL [tsan_rc_mark_immortal_reenter]: expected MARK_IMMORTAL_SAN_OK, got '$OUT_MI_REENT_TSAN'" >&2
     exit 1
