@@ -2628,6 +2628,48 @@ def _submit_d1_tasks(
             ["--fn", "interpSpecNeedsDefaultAlign"],
         ),
         (
+            "show_classifyDebugByte_drop_str_quote",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "    else if (!isChar && b == 34) DbeNamed(34)",
+            "    else if (false) DbeNamed(34)",
+            ["--fn", "classifyDebugByte"],
+        ),
+        (
+            "show_classifyDebugByte_drop_char_quote",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "    else if (isChar && b == 39) DbeNamed(39)",
+            "    else if (false) DbeNamed(39)",
+            ["--fn", "classifyDebugByte"],
+        ),
+        (
+            "show_classifyDebugByte_drop_backslash",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "    else if (b == 92) DbeNamed(92)",
+            "    else if (false) DbeNamed(92)",
+            ["--fn", "classifyDebugByte"],
+        ),
+        (
+            "show_classifyDebugByte_drop_del_and_high_char",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "    else if (b < 32 || b == 127 || (isChar && b >= 128)) DbeHex",
+            "    else if (b < 32) DbeHex",
+            ["--fn", "classifyDebugByte"],
+        ),
+        (
+            "show_classifyDebugByte_hex_utf8_in_str",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "    else if (b < 32 || b == 127 || (isChar && b >= 128)) DbeHex",
+            "    else if (b < 32 || b >= 127) DbeHex",
+            ["--fn", "classifyDebugByte"],
+        ),
+        (
+            "show_hexLowerDigit_uppercase_alpha",
+            repo_root / "stdlib" / "std" / "show.sdr",
+            "= if (nib < 10) 48 + nib else 87 + nib",
+            "= if (nib < 10) 48 + nib else 55 + nib",
+            ["--fn", "hexLowerDigit"],
+        ),
+        (
             "windowSymbolicSafeSound_drop_xNonNeg",
             repo_root / "verify" / "wave2a_arith_theorems.sdr",
             "    requires !xNonNeg || x >= 0",
@@ -6762,9 +6804,9 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
         e8_oob.write_text("def badFirst(s: String): Int = strByteAt(s, 0)\ndef main() = ()\n", encoding="utf-8")
         assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e8_oob)]).returncode == 1
 
-        # Verify `stdlib/std/char.sdr` and `stdlib/std/bits.sdr` directly!
-        for std_rel in ["stdlib/std/char.sdr", "stdlib/std/bits.sdr"]:
-            r_std = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / std_rel)])
+        # Verify `stdlib/std/char.sdr`, `stdlib/std/bits.sdr`, and `stdlib/std/show.sdr` directly!
+        for std_rel in ["stdlib/std/char.sdr", "stdlib/std/bits.sdr", "stdlib/std/show.sdr"]:
+            r_std = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, str(repo_root / std_rel)])
             assert r_std.returncode == 0 and json.loads(r_std.stdout)["ok"] is True, (
                 f"E8 stdlib `{std_rel}` verify failed:\n{r_std.stdout}\n{r_std.stderr}"
             )

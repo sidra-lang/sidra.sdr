@@ -1043,7 +1043,7 @@ def main(): Void = {
     )
 }
 EOF
-T4G_EXP="BF|BF:Some(5),None/BF|BF:Ok(5),Err(bad)/BF|BF/BF|BF/Some(2),None/BF|BF:5,99"
+T4G_EXP='BF|BF:Some(5),None/BF|BF:Ok(5),Err("bad")/BF|BF/BF|BF/Some(2),None/BF|BF:5,99'
 run_all_backends "t4g_struct_update_eval_order" "$TMP_DIR/t4g_struct_update_eval_order.sdr" "$T4G_EXP"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --no-project --target js -O0 "$TMP_DIR/t4g_struct_update_eval_order.sdr" -o "$TMP_DIR/t4g_js_o0.mjs"

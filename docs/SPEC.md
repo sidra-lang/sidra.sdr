@@ -79,6 +79,7 @@ Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
   - `std.option`: `Option`, `Some`, `None`
   - `std.result`: `Result`, `Ok`, `Err` (also compatibility re-export of `std.convert.{From, from}`)
   - `std.convert`: `From`, `from` (used automatically by `?` when error types differ)
+  - `std.fmt`: `ToStr` (`toStr`, natural text conversion for scalar types) and `Display` (`fmt`, single-buffer formatting powering `f"..."`)
   - `std.iter`: `Iterable`, `Cursor`, `Range`, `range`, `iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`
   - `std.control`: `Len` (`len`, `isEmpty`), `Mappable` (`map`), `Filterable` (`filter`), `Foldable` (`foldl`), and forward pipe `(|>)`
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
