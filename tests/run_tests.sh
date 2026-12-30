@@ -11728,6 +11728,37 @@ EOF
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$TMP_DIR/t51_overlap_i16_rc.ll" -o "$TMP_DIR/t51_overlap_i16_rc.o"
 fi
 
+# 510c. JS backend preserves `extern "gc_handle_try_get"` parity with `extern "rc_deref"` across -O0 and -O2
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t51_js_handle_compat.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use sys.gc.{pin, raw, unpin}
+
+extern "gc_handle_try_get" def tryLegacy(h: Int): Option Ptr
+extern "rc_deref" def tryCurrent(h: Int): Option Ptr
+
+def showOpt(o: Option Ptr): String = match o {
+    Some(_) -> "present",
+    None -> "absent",
+}
+
+def main(): Void = {
+    let h = pin("payload");
+    let r = raw(h);
+    let a1 = showOpt(tryLegacy(r));
+    let b1 = showOpt(tryCurrent(r));
+    unpin(h);
+    let a2 = showOpt(tryLegacy(r));
+    let b2 = showOpt(tryCurrent(r));
+    printLn(a1 + ":" + a2 + "|" + b1 + ":" + b2)
+}
+EOF
+    for JS_OPT in -O0 -O2; do
+        "$SIDRA_BIN" build --no-project --no-cache --target js "$JS_OPT" "$TMP_DIR/t51_js_handle_compat.sdr" -o "$TMP_DIR/t51_js_handle_compat${JS_OPT}.mjs"
+        assert_eq "js_handle_try_get_compat_${JS_OPT}" "present:absent|present:absent" "$(node "$TMP_DIR/t51_js_handle_compat${JS_OPT}.mjs" | tr -d '\r')"
+    done
+fi
+
 # 510c. (Retired in pure Perceus RC: conservative SysV stack-root scan test replaced by deterministic RC tests.)
 
 # Cold `SIDRA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `sidra.lock`

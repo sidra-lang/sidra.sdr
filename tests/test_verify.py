@@ -16865,6 +16865,72 @@ def main(): Void = ()
         r_eh, d_eh, _ = verify_json("p1_5_equiv_helper", equiv_helper_src, ["--bound-adt", "2", "--equiv", "callerFast=callerSpec"])
         assert r_eh.returncode == 1 and d_eh["ok"] is False and d_eh["failed"] == 1, d_eh
 
+        # Mixed-leaf ADT (`Empty` + `Leaf(Int)` + `Next(Tree)`): `--bound-adt 1` must keep `Leaf(Int)`
+        # in the depth-0 leaf set and refute `Next(Leaf(_))` (guarding `boundAdtReachBudgetFailClosed`
+        # against returning `true` while budget > 0 && depth <= maxDepth).
+        mixed_leaf_src = """
+data MixTree {
+    MtEmpty,
+    MtLeaf(Int),
+    MtNext(MixTree),
+}
+
+verified def goodMix(t: MixTree): Bool
+    ensures r -> r
+= match t {
+    MtNext(MtLeaf(_)) -> false,
+    _ -> true,
+}
+
+def main(): Void = ()
+"""
+        r_ml, d_ml, _ = verify_json("p1_5_mixed_leaf", mixed_leaf_src, ["--bound-adt", "1"])
+        assert r_ml.returncode == 1 and d_ml["ok"] is False and d_ml["failed"] == 1, d_ml
+
+        # Unbounded proved helper reading a Cell must remain trusted by `--equiv`
+        # (guarding `equivHelperIsProved` against returning `false` when !usedBounded && allObsProved).
+        equiv_cell_src = """
+verified def readOne(c: Cell Int): Int
+    modifies nothing
+    ensures r -> r == @c
+= @c
+
+def fastRead(c: Cell Int): Int = readOne(c)
+def specRead(c: Cell Int): Int = @c
+
+def main(): Void = ()
+"""
+        r_ec, d_ec, _ = verify_json("p1_5_equiv_cell", equiv_cell_src, ["--equiv", "fastRead=specRead"])
+        assert r_ec.returncode == 0 and d_ec["ok"] is True and d_ec["failed"] == 0 and d_ec["unknown"] == 0, d_ec
+
+        # Direct negative mutation tests against production `boundAdtReachBudgetFailClosed` and
+        # `equivHelperIsProved` contracts in `src/verify/solver.sdr`.
+        solver_src = (Path(__file__).resolve().parent.parent / "src" / "verify" / "solver.sdr").read_text(encoding="utf-8")
+
+        def extract_verified_fn(src_text: str, fn_name: str) -> str:
+            marker = f"pub verified def {fn_name}("
+            start = src_text.index(marker)
+            end = src_text.index("\n\n", start)
+            return src_text[start:end]
+
+        budget_fn = extract_verified_fn(solver_src, "boundAdtReachBudgetFailClosed")
+        equiv_fn = extract_verified_fn(solver_src, "equivHelperIsProved")
+        r_kpos, d_kpos, _ = verify_json("solver_gate_pos", budget_fn + "\n\n" + equiv_fn + "\n\ndef main(): Void = ()\n")
+        assert r_kpos.returncode == 0 and d_kpos["ok"] is True and d_kpos["failed"] == 0, d_kpos
+
+        for mname, fn_src, old_body, new_body in [
+            ("budget_const_true", budget_fn, "= budget <= 0 || depth > maxDepth", "= true"),
+            ("budget_ge_depth", budget_fn, "= budget <= 0 || depth > maxDepth", "= budget <= 0 || depth >= maxDepth"),
+            ("budget_lt_zero", budget_fn, "= budget <= 0 || depth > maxDepth", "= budget < 0 || depth > maxDepth"),
+            ("equiv_const_false", equiv_fn, "= !usedBounded && allObsProved", "= false"),
+            ("equiv_drop_obs", equiv_fn, "= !usedBounded && allObsProved", "= !usedBounded"),
+            ("equiv_drop_bounded", equiv_fn, "= !usedBounded && allObsProved", "= allObsProved"),
+        ]:
+            assert old_body in fn_src, f"missing expected body in {mname}"
+            mut_src = fn_src.replace(old_body, new_body, 1) + "\n\ndef main(): Void = ()\n"
+            r_m, d_m, _ = verify_json(f"solver_gate_mut_{mname}", mut_src)
+            assert r_m.returncode == 1 and d_m["ok"] is False and d_m["failed"] >= 1, (mname, d_m)
+
     print("PASS [verify_bound_adt]: --bound-adt CLI guards, proved_bounded TCB isolation, List/Expr/Type/Tree equiv + native repro, nested regular generics, wrapCons, and all fail-closed edge cases verified")
 
 
