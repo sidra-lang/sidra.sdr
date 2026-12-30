@@ -39977,5 +39977,9 @@ fi
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/simd_mmap_owns_main.sh
 PASS=$((PASS + 1))
 
+# 190. sys.fs FileWriter + fsync (incl. RLIMIT_FSIZE=3 direct/cross/exact-fill retry & open-mode fchmod preservation) and sys.mem
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/filewriter_and_sys_mem.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

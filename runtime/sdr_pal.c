@@ -13,6 +13,10 @@
 #if defined(_WIN32)
 
 #include "include/sdr_win32_internal.h"
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <psapi.h>
 #include <bcrypt.h>
 #include <fcntl.h>
 #include <io.h>
@@ -349,6 +353,10 @@ int64_t sdr_sys_rand_seed(void)
 #endif
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#endif
 
 const char *sdr_sys_host_os(void)
 {
@@ -911,6 +919,133 @@ int32_t sdr_get_argc(void)
 char **sdr_get_argv(void)
 {
     return __atomic_load_n(&g_sdr_argv, __ATOMIC_ACQUIRE);
+}
+
+/* ---- Process Physical & Resident Memory Probes (`sys.mem`) ----
+ *
+ * Probe status codes returned by `sdr_os_process_phys_probe` and
+ * `sdr_os_process_rss_probe`:
+ *   0 = OS query succeeded and required metric field is present (*out_bytes >= 0)
+ *   1 = OS query succeeded but required metric field is unavailable (e.g. Apple
+ *       `TASK_VM_INFO` count < `TASK_VM_INFO_REV1_COUNT` or `MACH_TASK_BASIC_INFO`
+ *       count < `MACH_TASK_BASIC_INFO_COUNT`)
+ *  -1 = OS query failed or unsupported platform
+ *
+ * Apple `processPhysicalBytes` strictly reports `TASK_VM_INFO.phys_footprint`
+ * and never substitutes `MACH_TASK_BASIC_INFO.resident_size` (RSS) on failure.
+ */
+
+#if defined(__linux__)
+static int64_t sdr_linux_statm_rss_bytes(void)
+{
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[256];
+    size_t used = 0;
+    while (used + 1u < sizeof(buf)) {
+        ssize_t n = read(fd, buf + used, sizeof(buf) - 1u - used);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = '\0';
+
+    /* Format: "<size_pages> <resident_pages> ..." */
+    const char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return -1;
+
+    uint64_t rss_pages = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t d = (uint64_t)(*p - '0');
+        if (rss_pages > (UINT64_MAX - d) / 10u) return -1;
+        rss_pages = rss_pages * 10u + d;
+        p++;
+    }
+    uint64_t ps = (uint64_t)sdr_os_page_size();
+    if (ps == 0u || rss_pages > (uint64_t)INT64_MAX / ps) return -1;
+    return (int64_t)(rss_pages * ps);
+}
+#endif
+
+int32_t sdr_os_process_rss_probe(int64_t *out_bytes)
+{
+    if (out_bytes != NULL) *out_bytes = -1;
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t basic;
+    memset(&basic, 0, sizeof(basic));
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&basic, &count);
+    if (kr != KERN_SUCCESS) return -1;
+    if (count < MACH_TASK_BASIC_INFO_COUNT) return 1;
+    int64_t val = (basic.resident_size > (mach_vm_size_t)INT64_MAX)
+        ? INT64_MAX
+        : (int64_t)basic.resident_size;
+    if (out_bytes != NULL) *out_bytes = val;
+    return 0;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = (DWORD)sizeof(pmc);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, (DWORD)sizeof(pmc))) return -1;
+    if (pmc.cb < (DWORD)sizeof(PROCESS_MEMORY_COUNTERS)) return 1;
+    int64_t val = ((uint64_t)pmc.WorkingSetSize > (uint64_t)INT64_MAX)
+        ? INT64_MAX
+        : (int64_t)pmc.WorkingSetSize;
+    if (out_bytes != NULL) *out_bytes = val;
+    return 0;
+#elif defined(__linux__)
+    int64_t v = sdr_linux_statm_rss_bytes();
+    if (v < 0) return -1;
+    if (out_bytes != NULL) *out_bytes = v;
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+int32_t sdr_os_process_phys_probe(int64_t *out_bytes)
+{
+    if (out_bytes != NULL) *out_bytes = -1;
+#if defined(__APPLE__)
+    task_vm_info_data_t vm_info;
+    memset(&vm_info, 0, sizeof(vm_info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count);
+    if (kr != KERN_SUCCESS) return -1;
+    if (count < TASK_VM_INFO_REV1_COUNT) return 1;
+    int64_t val = (vm_info.phys_footprint > (mach_vm_size_t)INT64_MAX)
+        ? INT64_MAX
+        : (int64_t)vm_info.phys_footprint;
+    if (out_bytes != NULL) *out_bytes = val;
+    return 0;
+#elif defined(_WIN32)
+    return sdr_os_process_rss_probe(out_bytes);
+#elif defined(__linux__)
+    return sdr_os_process_rss_probe(out_bytes);
+#else
+    return -1;
+#endif
+}
+
+int64_t sdr_os_process_rss_bytes(void)
+{
+    int64_t val = -1;
+    return (sdr_os_process_rss_probe(&val) == 0) ? val : -1;
+}
+
+int64_t sdr_os_process_phys_bytes(void)
+{
+    int64_t val = -1;
+    return (sdr_os_process_phys_probe(&val) == 0) ? val : -1;
 }
 
 void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t aggressive)
