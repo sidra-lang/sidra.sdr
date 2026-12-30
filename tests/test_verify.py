@@ -4554,6 +4554,8 @@ def _submit_d1_rc_region_v2(
             "rc_types.kernel.rcRegionBumpStep",
             "rc_types.kernel.rcRegionResetPlan",
             "rc_types.kernel.rcRegionTeardownEnter",
+            "rc_types.kernel.rcDropQueueScopeEnter",
+            "rc_types.kernel.rcDropQueueScopeExit",
             "rc_types.kernel.rcRegionDrainStep",
             "rc_types.kernel.rcRegionTeardownExitMode",
             "rc_types.kernel.rcRegionSlabReturnSplit",
@@ -4615,6 +4617,18 @@ def _submit_d1_rc_region_v2(
                 "rcRegionTeardownEnter",
             ),
             (
+                "scope_enter_skips_depth_inc",
+                "= if (outerLen > 0) (true, outerLen, scopedDepth + 1)",
+                "= if (outerLen > 0) (true, outerLen, scopedDepth)",
+                "rcDropQueueScopeEnter",
+            ),
+            (
+                "scope_exit_drops_saved_len",
+                "= if (hadOuter) (savedLen, scopedDepth - 1)",
+                "= if (hadOuter) (0, scopedDepth - 1)",
+                "rcDropQueueScopeExit",
+            ),
+            (
                 "drain_step_done_with_deferred",
                 "    else if (hasDeferred) RdaFlushDeferred",
                 "    else if (false && hasDeferred) RdaFlushDeferred",
@@ -4667,20 +4681,32 @@ def _submit_d1_rc_region_v2(
             ),
             (
                 "finish_skips_dtor_check",
-                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
-                "    requires rcRegionDrainStep(false, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
+                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDone",
+                "    requires rcRegionDrainStep(false, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDone",
                 "finishTeardown",
             ),
             (
                 "finish_skips_deferred_check",
-                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
+                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDone",
                 "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, false) == RdaDone",
                 "finishTeardown",
             ),
             (
                 "finish_ignores_release_upgrade",
-                "= match rcRegionTeardownExitMode(false, s.flags) {",
-                "= match rcRegionTeardownExitMode(false, 0) {",
+                "    match rcRegionTeardownExitMode(false, s.flags) {",
+                "    match rcRegionTeardownExitMode(false, 0) {",
+                "finishTeardown",
+            ),
+            (
+                "flush_consumes_outer_queue",
+                "        localDeferredDrops: s.localDeferredDrops - 1,\n        foreignLiveHeap: s.foreignLiveHeap - 1,",
+                "        localDeferredDrops: s.localDeferredDrops - 1,\n        foreignLiveHeap: s.foreignLiveHeap - 1,\n        stashedOuterDrops: if (s.stashedOuterDrops > 0) s.stashedOuterDrops - 1 else 0,",
+                "flushDeferredRegistersDtor",
+            ),
+            (
+                "finish_loses_outer_queue",
+                "                outerDeferredDrops: restoredOuter,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                drainOuterSaved: 0,\n                drainOuterBudget: 0,\n                flags: 0,\n                releaseRequested: false,",
+                "                outerDeferredDrops: 0,\n                stashedOuterDrops: 0,\n                scopedDepth: nextDepth,\n                drainOuterSaved: 0,\n                drainOuterBudget: 0,\n                flags: 0,\n                releaseRequested: false,",
                 "finishTeardown",
             ),
             (
@@ -4691,8 +4717,8 @@ def _submit_d1_rc_region_v2(
             ),
             (
                 "release_loses_slab",
-                "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs + spillGlobal,",
-                "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs,",
+                "                active: false,\n                usedWords: 0,\n                slabCount: 0,\n                tlsSlabs: s.tlsSlabs + keepTls,\n                globalSlabs: s.globalSlabs + spillGlobal,",
+                "                active: false,\n                usedWords: 0,\n                slabCount: 0,\n                tlsSlabs: s.tlsSlabs + keepTls,\n                globalSlabs: s.globalSlabs,",
                 "finishTeardown",
             ),
         ]

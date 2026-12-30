@@ -27535,7 +27535,7 @@ typedef struct {
     int32_t drop_draining;
     int32_t cycle_collecting;
     int32_t drop_force_all;
-    int32_t pad_drop_b;
+    int32_t drop_scoped_depth;
     int64_t alloc_bytes_local;
     int64_t alloc_small_pending;
     int64_t alloc_count_total;

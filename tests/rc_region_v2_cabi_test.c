@@ -46,10 +46,12 @@ extern void    rc_mark_mt(void *p);
 extern int32_t rc_load_count(void *p);
 extern void    rc_set_drop_step_budget(int64_t steps);
 extern int64_t rc_drop_step_budget(void);
+extern int64_t rc_drain_drops(int64_t max_steps);
 extern int64_t rc_pending_drop_count(void);
 extern void    rc_trim(void);
 extern int64_t rc_live_bytes(void);
 extern int64_t rc_live_large_bytes(void);
+extern int64_t __sdr_rc_region_pool_count;
 
 extern void   *sdr_os_thread_spawn(void *(*fn)(void *), void *arg, int32_t detached);
 extern void    sdr_os_thread_join(void *t);
@@ -191,6 +193,73 @@ static void *mt_worker_fn(void *arg) {
     }
     /* Exit thread without calling sdr_region_trim():
      * OS TLS detach hook returns all cached TLS slabs cleanly with zero leaks. */
+    return NULL;
+}
+
+/* R3 regression state: outer sibling ForeignPtr callbacks isolating local region teardown
+ * from pre-existing outer Perceus deferred-drop queues and single-step budgets. */
+typedef struct {
+    int64_t count;
+    void   *children[];
+} rc_ptr_array_t;
+
+static int g_sib_calls = 0;
+static int g_sib_owned = 0;
+static int g_sib_late = 0;
+static int g_sib_depth = 0;
+static int g_sib_peak = 0;
+static int g_sib_mode = 0;
+
+static void cb_sib_late_dtor(void *arg) {
+    sdr_region_v2_t *r = (sdr_region_v2_t *)arg;
+    assert(r->flags == 3);
+    g_sib_late++;
+}
+
+static void cb_sib_inner(void *arg) {
+    sdr_region_v2_t *r = (sdr_region_v2_t *)arg;
+    assert(r->flags == 3);
+    g_sib_owned++;
+    sdr_region_v2_track_dtor(r, cb_sib_late_dtor, r);
+}
+
+static void cb_sib_nested_inner(void *arg) {
+    sdr_region_v2_t *r = (sdr_region_v2_t *)arg;
+    assert(r->flags == 3);
+    g_sib_owned++;
+    /* Nested second region release inside a region foreign callback while outer siblings wait */
+    sdr_region_v2_t sub;
+    sdr_region_v2_init(&sub);
+    (void)sdr_region_v2_alloc(&sub, 24, 0, 0);
+    sdr_region_v2_track_dtor(&sub, cb_sib_late_dtor, &sub);
+    sdr_region_v2_release(&sub);
+    assert(sub.dtors == NULL && sub.foreign == NULL && sub.flags == 0);
+}
+
+static void cb_sib_outer(void *arg) {
+    g_sib_calls++;
+    g_sib_depth++;
+    if (g_sib_depth > g_sib_peak) g_sib_peak = g_sib_depth;
+    if (g_sib_mode >= 1) {
+        sdr_region_v2_release((sdr_region_v2_t *)arg);
+    }
+    g_sib_depth--;
+}
+
+/* Deterministic thread-detach slab-return worker:
+ * acquires 9 slabs (8 retained in TLS cache on release + 1 spilled to global pool),
+ * then exits so `rcDetachThreadState` returns all 8 TLS slabs to the global pool (total 9). */
+static void *detach_cache_worker(void *arg) {
+    (void)arg;
+    sdr_region_v2_t r;
+    sdr_region_v2_init(&r);
+    for (int i = 0; i < 9; i++) {
+        void *p = sdr_region_v2_grow(&r, 16384, pack_region_hdr(0, 0));
+        assert(p != NULL);
+    }
+    assert(r.slab_cnt == 9);
+    sdr_region_v2_release(&r);
+    assert(r.slab_cnt == 0);
     return NULL;
 }
 
@@ -427,7 +496,71 @@ int main(void) {
     rc_trim();
     assert(rc_live_bytes() == 0);
 
-    /* 14. Multi-threaded stress across 4 worker threads (TLS slab cache + global pool + detach) */
+    /* 14. Scoped Perceus deferred-drop isolation (`siblings.c` & `scope.c` regressions):
+     * With `budget == 1` and N in {2, 8, 32} sibling ForeignPtrs queued on the outer thread
+     * deferred-drop queue, `rc_drain_drops(1)` MUST run strictly 1 outer callback (peak depth 1)
+     * and leave `N - 1` outer items untouched — whether each callback releases an empty region,
+     * a bump-allocated region, a region tracking its own ForeignPtr + late dtor, or a 2-level
+     * nested region teardown. */
+    rc_set_drop_step_budget(1);
+    int sib_counts[3] = { 2, 8, 32 };
+    for (int ci = 0; ci < 3; ci++) {
+        int n = sib_counts[ci];
+        for (g_sib_mode = 0; g_sib_mode <= 4; g_sib_mode++) {
+            sdr_region_v2_t frames[32];
+            rc_ptr_array_t *arr = (rc_ptr_array_t *)rc_alloc(
+                (int64_t)(sizeof(rc_ptr_array_t) + (size_t)n * sizeof(void *)),
+                1LL | (1LL << 44)
+            );
+            arr->count = n;
+            for (int i = 0; i < n; i++) {
+                sdr_region_v2_init(&frames[i]);
+                if (g_sib_mode >= 2) {
+                    (void)sdr_region_v2_alloc(&frames[i], 24, 0, 0);
+                }
+                if (g_sib_mode == 3) {
+                    sdr_region_v2_track_foreign(&frames[i], rc_foreign_ptr_new(&frames[i], cb_sib_inner, 0));
+                } else if (g_sib_mode == 4) {
+                    sdr_region_v2_track_foreign(&frames[i], rc_foreign_ptr_new(&frames[i], cb_sib_nested_inner, 0));
+                }
+                arr->children[i] = rc_foreign_ptr_new(&frames[i], cb_sib_outer, 0);
+            }
+            g_sib_calls = g_sib_owned = g_sib_late = g_sib_depth = g_sib_peak = 0;
+            rc_drop(arr);
+            assert(rc_pending_drop_count() == n && g_sib_calls == 0 && g_sib_owned == 0 && g_sib_late == 0);
+
+            int64_t reported = rc_drain_drops(1);
+            assert(reported == 1);
+            assert(g_sib_calls == 1);
+            assert(g_sib_peak == 1);
+            assert(g_sib_depth == 0);
+            assert(rc_pending_drop_count() == n - 1);
+            if (g_sib_mode >= 3) {
+                assert(g_sib_owned == 1 && g_sib_late == 1);
+            }
+
+            (void)rc_drain_drops(0);
+            assert(g_sib_calls == n && g_sib_peak == 1 && g_sib_depth == 0);
+            assert(rc_pending_drop_count() == 0);
+            if (g_sib_mode >= 3) {
+                assert(g_sib_owned == n && g_sib_late == n);
+            }
+            rc_trim();
+            assert(rc_live_bytes() == 0);
+        }
+    }
+    rc_set_drop_step_budget(saved_budget);
+
+    /* 15. Deterministic thread-detach TLS slab return assertion + 4-thread concurrent stress */
+    rc_trim();
+    assert(__sdr_rc_region_pool_count == 0);
+    void *det_worker = sdr_os_thread_spawn(detach_cache_worker, NULL, 0);
+    assert(det_worker != NULL);
+    sdr_os_thread_join(det_worker);
+    assert(__sdr_rc_region_pool_count == 9);
+    rc_trim();
+    assert(__sdr_rc_region_pool_count == 0);
+
     enum { N_WORKERS = 4 };
     void *threads[N_WORKERS];
     for (int i = 0; i < N_WORKERS; i++) {
@@ -438,6 +571,7 @@ int main(void) {
         sdr_os_thread_join(threads[i]);
     }
     rc_trim();
+    assert(__sdr_rc_region_pool_count == 0);
     assert(rc_live_bytes() == 0);
 
     puts("RC_REGION_V2_CABI_OK");

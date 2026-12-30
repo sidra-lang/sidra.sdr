@@ -1,26 +1,30 @@
 // Unbounded inductive protocol proof for static No-Evacuation `RcRegionV2`
 // (16 KiB bump slab, O(1) cursor reset, bounded TLS/global slab pool conservation,
-// unified Perceus deferred-drop + dtor/foreign fixpoint drain, and re-entrant teardown):
+// scoped Perceus deferred-drop isolation + dtor/foreign fixpoint drain, and re-entrant teardown):
 //   sidra verify --protocol --induction --no-cache --src-root . verify/rc_region_v2_protocol.sdr
 //
 // Directly executes ALL production state-transition kernels in `runtime/src/rc_types/kernel.sdr`
 // (`rcRegionAllocWords`, `rcRegionBumpStep`, `rcRegionResetPlan`, `rcRegionTeardownEnter`,
-// `rcRegionDrainStep`, `rcRegionTeardownExitMode`, `rcRegionSlabReturnSplit`,
-// `rcRegionTrackChunkPushIdx`) and proves unboundedly via 1-induction (with full action
-// non-vacuity checking):
+// `rcDropQueueScopeEnter`, `rcDropQueueScopeExit`, `rcRegionDrainStep`,
+// `rcRegionTeardownExitMode`, `rcRegionSlabReturnSplit`, `rcRegionTrackChunkPushIdx`)
+// and proves unboundedly via 1-induction (with full action non-vacuity checking):
 //   1. Exact slab conservation: `slabCount + tlsSlabs + globalSlabs == allocatedSlabs`,
 //      `0 <= tlsSlabs <= 8`, and deterministic reclamation to `0` on `trimCaches`.
 //   2. Exact callback/foreign conservation: `dtorCount == dtorsRegistered - dtorsExecuted`
-//      and `foreignLiveHeap == foreignTracked + deferredDrops`. `finishTeardown` is gated
-//      by `rcRegionDrainStep == RdaDone` and NEVER blindly clears pending work counters.
-//   3. Resource preservation during active drain (`flags & 1 != 0`): snapshotted
+//      and `foreignLiveHeap == foreignTracked + localDeferredDrops`. `finishTeardown` is
+//      gated by `rcRegionDrainStep == RdaDone` and NEVER blindly clears pending counters.
+//   3. Outer deferred-drop queue & step-budget isolation: pre-existing `outerDeferredDrops`
+//      and `outerBudget` are stashed via `rcDropQueueScopeEnter` before teardown and
+//      restored verbatim via `rcDropQueueScopeExit` once `localDeferredDrops == 0`;
+//      inner region teardown NEVER consumes outer items or alters `outerBudget`.
+//   4. Resource preservation during active drain (`flags & 1 != 0`): snapshotted
 //      `drainMinWords`, `drainMinLarge`, and `drainMinSlabs` forbid any re-entrant cursor
 //      rewind or premature large/slab release before all callbacks finish.
-//   4. Release-upgrade monotonicity: `releaseRequested` stays latched across re-entrant
+//   5. Release-upgrade monotonicity: `releaseRequested` stays latched across re-entrant
 //      callbacks and forces `rcRegionTeardownExitMode` to select `RtmReleaseAllSlabs`.
-//   5. Exact post-reset cleanliness (`iterResetClean`): `usedWords == 0`, `slabCount <= 1`,
-//      `largeCount == 0`, `dtorCount == 0`, `foreignTracked == 0`, `deferredDrops == 0`,
-//      `foreignLiveHeap == 0`, `flags == 0`, `!releaseRequested`.
+//   6. Exact post-reset cleanliness (`iterResetClean`): `usedWords == 0`, `slabCount <= 1`,
+//      `largeCount == 0`, `dtorCount == 0`, `foreignTracked == 0`, `localDeferredDrops == 0`,
+//      `foreignLiveHeap == 0`, `stashedOuterDrops == 0`, `scopedDepth == 0`, `flags == 0`.
 
 use runtime.src.rc_types.kernel.{
     RegionBumpResult, RbrFit, RbrGrow,
@@ -29,31 +33,39 @@ use runtime.src.rc_types.kernel.{
     RegionTeardownMode, RtmKeepOneSlab, RtmReleaseAllSlabs,
     rcRegionAllocWords, rcRegionBumpStep,
     rcRegionResetPlan, rcRegionTeardownEnter,
+    rcDropQueueScopeEnter, rcDropQueueScopeExit,
     rcRegionDrainStep, rcRegionTeardownExitMode,
     rcRegionSlabReturnSplit, rcRegionTrackChunkPushIdx
 }
 
 data RcRegionV2ProtoState {
-    active: Bool,           // whether the region frame is live
-    usedWords: Int,         // bump cursor in current top slab (0..2048)
-    slabCount: Int,         // active slabs held by region (0..64)
-    tlsSlabs: Int,          // slabs cached in thread-local pool (0..8)
-    globalSlabs: Int,       // slabs cached in global pool (0..128)
-    allocatedSlabs: Int,    // total live malloc'd slabs (exact conservation witness)
-    largeCount: Int,        // active >4088B large allocations (0..64)
-    dtorsRegistered: Int,   // cumulative dtors registered in current lifecycle
-    dtorsExecuted: Int,     // cumulative dtors executed in current lifecycle
-    dtorCount: Int,         // pending dtors (`dtorsRegistered - dtorsExecuted`)
-    trackChunkLen: Int,     // occupancy of head 64-slot tracking chunk (0..64)
-    foreignTracked: Int,    // foreign RC objects still on `region.foreign`
-    deferredDrops: Int,     // Perceus deferred-drop queue items awaiting flush
-    foreignLiveHeap: Int,   // live external heap objects (`foreignTracked + deferredDrops`)
-    flags: Int,             // 0 = idle, 1 = draining (reset), 3 = draining (release / upgraded)
-    releaseRequested: Bool, // true once `release` was requested (directly or via callback)
-    drainMinWords: Int,     // cursor snapshot at teardown entry (must not drop during drain)
-    drainMinLarge: Int,     // largeCount snapshot at teardown entry (must not drop during drain)
-    drainMinSlabs: Int,     // slabCount snapshot at teardown entry (must not drop during drain)
-    iterResetClean: Bool,   // true immediately after `resetFast` or `RtmKeepOneSlab` finish
+    active: Bool,             // whether the region frame is live
+    usedWords: Int,           // bump cursor in current top slab (0..2048)
+    slabCount: Int,           // active slabs held by region (0..64)
+    tlsSlabs: Int,            // slabs cached in thread-local pool (0..8)
+    globalSlabs: Int,         // slabs cached in global pool (0..128)
+    allocatedSlabs: Int,      // total live malloc'd slabs (exact conservation witness)
+    largeCount: Int,          // active >4088B large allocations (0..64)
+    dtorsRegistered: Int,     // cumulative dtors registered in current lifecycle
+    dtorsExecuted: Int,       // cumulative dtors executed in current lifecycle
+    dtorCount: Int,           // pending dtors (`dtorsRegistered - dtorsExecuted`)
+    trackChunkLen: Int,       // occupancy of head 64-slot tracking chunk (0..64)
+    foreignTracked: Int,      // foreign RC objects still on `region.foreign`
+    localDeferredDrops: Int,  // Perceus deferred-drop items produced by THIS region
+    foreignLiveHeap: Int,     // live region-tracked external objects (`foreignTracked + localDeferredDrops`)
+    outerDeferredDrops: Int,  // pre-existing outer thread Perceus queue items (`0..64`)
+    stashedOuterDrops: Int,   // outer items stashed in `RcDropSavedQueue` during drain (`0..64`)
+    totalOuterDrops: Int,     // conservation witness (`outerDeferredDrops + stashedOuterDrops`)
+    scopedDepth: Int,         // `RcThreadState.drop_scoped_depth` (`0..1`)
+    outerBudget: Int,         // enclosing `rc_drain_drops` step budget (`0..64`)
+    drainOuterSaved: Int,     // snapshot of `outerDeferredDrops` at teardown entry
+    drainOuterBudget: Int,    // snapshot of `outerBudget` at teardown entry
+    flags: Int,               // 0 = idle, 1 = draining (reset), 3 = draining (release / upgraded)
+    releaseRequested: Bool,   // true once `release` was requested (directly or via callback)
+    drainMinWords: Int,       // cursor snapshot at teardown entry (must not drop during drain)
+    drainMinLarge: Int,       // largeCount snapshot at teardown entry (must not drop during drain)
+    drainMinSlabs: Int,       // slabCount snapshot at teardown entry (must not drop during drain)
+    iterResetClean: Bool,     // true immediately after `resetFast` or `RtmKeepOneSlab` finish
 }
 
 def protocolInit(): RcRegionV2ProtoState = RcRegionV2ProtoState {
@@ -69,8 +81,15 @@ def protocolInit(): RcRegionV2ProtoState = RcRegionV2ProtoState {
     dtorCount: 0,
     trackChunkLen: 0,
     foreignTracked: 0,
-    deferredDrops: 0,
+    localDeferredDrops: 0,
     foreignLiveHeap: 0,
+    outerDeferredDrops: 0,
+    stashedOuterDrops: 0,
+    totalOuterDrops: 0,
+    scopedDepth: 0,
+    outerBudget: 8,
+    drainOuterSaved: 0,
+    drainOuterBudget: 0,
     flags: 0,
     releaseRequested: false,
     drainMinWords: 0,
@@ -86,6 +105,25 @@ def protocolStep_initRegion(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     ..s,
     active: true,
     iterResetClean: false,
+}
+
+// Unrelated outer thread Perceus deferred drop enqueued while region is not draining.
+def protocolStep_outerEnqueue(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires (s.flags & 1) == 0 && s.outerDeferredDrops < 64 && s.totalOuterDrops < 64
+= RcRegionV2ProtoState {
+    ..s,
+    outerDeferredDrops: s.outerDeferredDrops + 1,
+    totalOuterDrops: s.totalOuterDrops + 1,
+}
+
+// Enclosing thread drains one step of its outer Perceus queue (`rc_drain_drops(1)`).
+def protocolStep_outerDrainOne(s: RcRegionV2ProtoState): RcRegionV2ProtoState
+    requires (s.flags & 1) == 0 && s.outerDeferredDrops > 0 && s.outerBudget > 0
+= RcRegionV2ProtoState {
+    ..s,
+    outerDeferredDrops: s.outerDeferredDrops - 1,
+    totalOuterDrops: s.totalOuterDrops - 1,
+    outerBudget: s.outerBudget - 1,
 }
 
 // Small allocation (`24 B -> 4 words`) bumping in current slab or extending slab chain.
@@ -164,8 +202,9 @@ def protocolStep_trackDtor(s: RcRegionV2ProtoState): RcRegionV2ProtoState
 
 // O(1) 2-instruction loop-iteration cursor rewind (`reg.cur = reg.end - 16384`):
 // permitted ONLY when `rcRegionResetPlan` selects `RraFastCursorRewind`.
+// Leaves `outerDeferredDrops` and `outerBudget` completely untouched.
 def protocolStep_resetFast(s: RcRegionV2ProtoState): RcRegionV2ProtoState
-    requires s.active && s.deferredDrops == 0
+    requires s.active && s.localDeferredDrops == 0
     requires rcRegionResetPlan(
         s.slabCount,
         s.largeCount > 0,
@@ -179,8 +218,8 @@ def protocolStep_resetFast(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     iterResetClean: true,
 }
 
-// Enter slow reset teardown (`sdr_region_v2_reset_slow`): snapshots active resources and
-// latches `DRAINING` via `rcRegionTeardownEnter`.
+// Enter slow reset teardown (`sdr_region_v2_reset_slow`): snapshots active resources,
+// isolates any outer Perceus deferred queue via `rcDropQueueScopeEnter`, and latches `DRAINING`.
 def protocolStep_beginResetSlow(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active
     requires rcRegionResetPlan(
@@ -193,8 +232,14 @@ def protocolStep_beginResetSlow(s: RcRegionV2ProtoState): RcRegionV2ProtoState
 = {
     let (shouldRun, nextFlags) = rcRegionTeardownEnter(s.flags, false);
     if (shouldRun) {
+        let (_, savedLen, nextDepth) = rcDropQueueScopeEnter(s.outerDeferredDrops, s.scopedDepth);
         RcRegionV2ProtoState {
             ..s,
+            outerDeferredDrops: 0,
+            stashedOuterDrops: savedLen,
+            scopedDepth: nextDepth,
+            drainOuterSaved: savedLen,
+            drainOuterBudget: s.outerBudget,
             flags: nextFlags,
             drainMinWords: s.usedWords,
             drainMinLarge: s.largeCount,
@@ -204,15 +249,22 @@ def protocolStep_beginResetSlow(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     } else s
 }
 
-// Enter full release teardown (`sdr_region_v2_release`): snapshots active resources and
-// latches `DRAINING | PENDING_RELEASE` via `rcRegionTeardownEnter`.
+// Enter full release teardown (`sdr_region_v2_release`): snapshots active resources,
+// isolates any outer Perceus deferred queue via `rcDropQueueScopeEnter`, and latches
+// `DRAINING | PENDING_RELEASE`.
 def protocolStep_beginRelease(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active && (s.flags & 1) == 0
 = {
     let (shouldRun, nextFlags) = rcRegionTeardownEnter(s.flags, true);
     if (shouldRun) {
+        let (_, savedLen, nextDepth) = rcDropQueueScopeEnter(s.outerDeferredDrops, s.scopedDepth);
         RcRegionV2ProtoState {
             ..s,
+            outerDeferredDrops: 0,
+            stashedOuterDrops: savedLen,
+            scopedDepth: nextDepth,
+            drainOuterSaved: savedLen,
+            drainOuterBudget: s.outerBudget,
             flags: nextFlags,
             releaseRequested: true,
             drainMinWords: s.usedWords,
@@ -256,7 +308,7 @@ def protocolStep_reentrantReleaseDuringDrain(s: RcRegionV2ProtoState): RcRegionV
 // Fixpoint drain step 1 (`RdaDrainDtors`): executes one pending dtor while resources stay live.
 def protocolStep_drainDtorOne(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active && (s.flags & 1) != 0
-    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDrainDtors
+    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDrainDtors
 = RcRegionV2ProtoState {
     ..s,
     dtorsExecuted: s.dtorsExecuted + 1,
@@ -265,27 +317,28 @@ def protocolStep_drainDtorOne(s: RcRegionV2ProtoState): RcRegionV2ProtoState
 }
 
 // Fixpoint drain step 2 (`RdaDrainForeign`): `rt_rc_drop` moves a foreign object into
-// Perceus's deferred-drop queue (modeling nested `drop_draining` or budget=1 deferral).
+// THIS region's isolated local Perceus deferred-drop queue.
 def protocolStep_drainForeignToDeferred(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active && (s.flags & 1) != 0
-    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDrainForeign
+    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDrainForeign
 = RcRegionV2ProtoState {
     ..s,
     foreignTracked: s.foreignTracked - 1,
-    deferredDrops: s.deferredDrops + 1,
+    localDeferredDrops: s.localDeferredDrops + 1,
     trackChunkLen: if (s.dtorCount == 0 && s.foreignTracked == 1) 0 else s.trackChunkLen,
 }
 
-// Fixpoint drain step 3 (`RdaFlushDeferred`): `rcDropFlushPendingNow` executes the deferred
-// callback synchronously while the region is still live, optionally registering a late dtor!
+// Fixpoint drain step 3 (`RdaFlushDeferred`): `rcDropFlushPendingNow` executes ONLY a
+// locally deferred callback synchronously (never touching `stashedOuterDrops` or `outerBudget`),
+// optionally registering a late dtor on this region.
 def protocolStep_flushDeferredRegistersDtor(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active && (s.flags & 1) != 0 && s.dtorCount < 64 && s.dtorsRegistered < 1000
-    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaFlushDeferred
+    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaFlushDeferred
 = {
     let (idx, _) = rcRegionTrackChunkPushIdx(s.trackChunkLen);
     RcRegionV2ProtoState {
         ..s,
-        deferredDrops: s.deferredDrops - 1,
+        localDeferredDrops: s.localDeferredDrops - 1,
         foreignLiveHeap: s.foreignLiveHeap - 1,
         dtorsRegistered: s.dtorsRegistered + 1,
         dtorCount: s.dtorCount + 1,
@@ -294,51 +347,66 @@ def protocolStep_flushDeferredRegistersDtor(s: RcRegionV2ProtoState): RcRegionV2
 }
 
 // Complete teardown ONLY once `rcRegionDrainStep` returns `RdaDone` (dtors == 0 && foreign == 0
-// && deferred == 0), using `rcRegionTeardownExitMode(false, s.flags)` to select slab disposition.
-// Preserves `dtorCount`, `foreignTracked`, `deferredDrops`, and `foreignLiveHeap` verbatim so
-// skipping any drain guard immediately violates `protocolInvariant`.
+// && localDeferred == 0), restoring the stashed outer Perceus queue verbatim via
+// `rcDropQueueScopeExit` and selecting slab disposition via `rcRegionTeardownExitMode`.
+// Preserves `dtorCount`, `foreignTracked`, `localDeferredDrops`, `foreignLiveHeap`, and
+// `outerBudget` verbatim so skipping any drain guard immediately violates `protocolInvariant`.
 def protocolStep_finishTeardown(s: RcRegionV2ProtoState): RcRegionV2ProtoState
     requires s.active && (s.flags & 1) != 0
-    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone
-= match rcRegionTeardownExitMode(false, s.flags) {
-    RtmReleaseAllSlabs -> {
-        let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, s.slabCount, 8);
-        RcRegionV2ProtoState {
-            ..s,
-            active: false,
-            usedWords: 0,
-            slabCount: 0,
-            tlsSlabs: s.tlsSlabs + keepTls,
-            globalSlabs: s.globalSlabs + spillGlobal,
-            largeCount: 0,
-            trackChunkLen: 0,
-            flags: 0,
-            releaseRequested: false,
-            drainMinWords: 0,
-            drainMinLarge: 0,
-            drainMinSlabs: 0,
-            iterResetClean: false,
-        }
-    },
-    RtmKeepOneSlab -> {
-        let extra = if (s.slabCount > 1) s.slabCount - 1 else 0;
-        let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, extra, 8);
-        let nextSlabs = if (s.slabCount >= 1) 1 else 0;
-        RcRegionV2ProtoState {
-            ..s,
-            usedWords: 0,
-            slabCount: nextSlabs,
-            tlsSlabs: s.tlsSlabs + keepTls,
-            globalSlabs: s.globalSlabs + spillGlobal,
-            largeCount: 0,
-            trackChunkLen: 0,
-            flags: 0,
-            drainMinWords: 0,
-            drainMinLarge: 0,
-            drainMinSlabs: 0,
-            iterResetClean: true,
-        }
-    },
+    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.localDeferredDrops > 0) == RdaDone
+= {
+    let (restoredOuter, nextDepth) =
+        rcDropQueueScopeExit(s.stashedOuterDrops, s.stashedOuterDrops > 0, 0, s.scopedDepth);
+    match rcRegionTeardownExitMode(false, s.flags) {
+        RtmReleaseAllSlabs -> {
+            let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, s.slabCount, 8);
+            RcRegionV2ProtoState {
+                ..s,
+                active: false,
+                usedWords: 0,
+                slabCount: 0,
+                tlsSlabs: s.tlsSlabs + keepTls,
+                globalSlabs: s.globalSlabs + spillGlobal,
+                largeCount: 0,
+                trackChunkLen: 0,
+                outerDeferredDrops: restoredOuter,
+                stashedOuterDrops: 0,
+                scopedDepth: nextDepth,
+                drainOuterSaved: 0,
+                drainOuterBudget: 0,
+                flags: 0,
+                releaseRequested: false,
+                drainMinWords: 0,
+                drainMinLarge: 0,
+                drainMinSlabs: 0,
+                iterResetClean: false,
+            }
+        },
+        RtmKeepOneSlab -> {
+            let extra = if (s.slabCount > 1) s.slabCount - 1 else 0;
+            let (keepTls, spillGlobal) = rcRegionSlabReturnSplit(s.tlsSlabs, extra, 8);
+            let nextSlabs = if (s.slabCount >= 1) 1 else 0;
+            RcRegionV2ProtoState {
+                ..s,
+                usedWords: 0,
+                slabCount: nextSlabs,
+                tlsSlabs: s.tlsSlabs + keepTls,
+                globalSlabs: s.globalSlabs + spillGlobal,
+                largeCount: 0,
+                trackChunkLen: 0,
+                outerDeferredDrops: restoredOuter,
+                stashedOuterDrops: 0,
+                scopedDepth: nextDepth,
+                drainOuterSaved: 0,
+                drainOuterBudget: 0,
+                flags: 0,
+                drainMinWords: 0,
+                drainMinLarge: 0,
+                drainMinSlabs: 0,
+                iterResetClean: true,
+            }
+        },
+    }
 }
 
 // Trim TLS + global slab caches at quiescence (`!active`) -> `allocatedSlabs == 0`.
@@ -367,9 +435,17 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
     && s.trackChunkLen >= 0 && s.trackChunkLen <= 64
     && ((s.dtorCount == 0 && s.foreignTracked == 0) ==> s.trackChunkLen == 0)
     && s.foreignTracked >= 0 && s.foreignTracked <= 64
-    && s.deferredDrops >= 0 && s.deferredDrops <= 64
+    && s.localDeferredDrops >= 0 && s.localDeferredDrops <= 64
     && s.foreignLiveHeap >= 0 && s.foreignLiveHeap <= 64
-    && s.foreignLiveHeap == s.foreignTracked + s.deferredDrops
+    && s.foreignLiveHeap == s.foreignTracked + s.localDeferredDrops
+    && s.outerDeferredDrops >= 0 && s.outerDeferredDrops <= 64
+    && s.stashedOuterDrops >= 0 && s.stashedOuterDrops <= 64
+    && s.totalOuterDrops >= 0 && s.totalOuterDrops <= 64
+    && s.totalOuterDrops == s.outerDeferredDrops + s.stashedOuterDrops
+    && s.scopedDepth >= 0 && s.scopedDepth <= 1
+    && s.outerBudget >= 0 && s.outerBudget <= 64
+    && s.drainOuterSaved >= 0 && s.drainOuterSaved <= 64
+    && s.drainOuterBudget >= 0 && s.drainOuterBudget <= 64
     && (s.flags == 0 || s.flags == 1 || s.flags == 3)
     && (s.releaseRequested <==> (s.flags == 3))
     && s.drainMinWords >= 0 && s.drainMinWords <= 2048
@@ -378,12 +454,21 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
     && ((s.flags & 1) != 0 ==> (
         s.active
         && !s.iterResetClean
+        && s.outerDeferredDrops == 0
+        && s.stashedOuterDrops == s.drainOuterSaved
+        && s.outerBudget == s.drainOuterBudget
+        && ((s.stashedOuterDrops > 0) <==> (s.scopedDepth == 1))
         && s.usedWords >= s.drainMinWords
         && s.largeCount >= s.drainMinLarge
         && s.slabCount >= s.drainMinSlabs
     ))
     && ((s.flags & 1) == 0 ==> (
-        s.drainMinWords == 0
+        s.localDeferredDrops == 0
+        && s.stashedOuterDrops == 0
+        && s.scopedDepth == 0
+        && s.drainOuterSaved == 0
+        && s.drainOuterBudget == 0
+        && s.drainMinWords == 0
         && s.drainMinLarge == 0
         && s.drainMinSlabs == 0
     ))
@@ -394,8 +479,10 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
         && s.dtorCount == 0
         && s.trackChunkLen == 0
         && s.foreignTracked == 0
-        && s.deferredDrops == 0
+        && s.localDeferredDrops == 0
         && s.foreignLiveHeap == 0
+        && s.stashedOuterDrops == 0
+        && s.scopedDepth == 0
         && s.flags == 0
         && !s.releaseRequested
         && !s.iterResetClean
@@ -410,6 +497,8 @@ def protocolInvariant(s: RcRegionV2ProtoState): Bool =
         && s.dtorCount == 0
         && s.trackChunkLen == 0
         && s.foreignTracked == 0
-        && s.deferredDrops == 0
+        && s.localDeferredDrops == 0
         && s.foreignLiveHeap == 0
+        && s.stashedOuterDrops == 0
+        && s.scopedDepth == 0
     ))
