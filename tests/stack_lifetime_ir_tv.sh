@@ -26,8 +26,8 @@ if grep -q "warning\[" "$TMP_DIR/check.out"; then
 fi
 echo "PASS [ir_stack_verify_check_clean]: zero errors/warnings"
 
-. "$(dirname "$0")/lib_tool_cache.sh"
-build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify TV_BIN
+TV_BIN="$TMP_DIR/ir_stack_verify$EXE_EXT"
+"$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$TV_BIN" tools/ir_stack_verify.sdr
 echo "PASS [ir_stack_verify_build]: built pure Sidra native validator"
 
 assert_tv_ok() {

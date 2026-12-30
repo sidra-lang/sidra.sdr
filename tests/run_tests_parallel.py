@@ -189,12 +189,12 @@ def select_prebuilt_stage2_ll(repo_root: str, sidra_bin_path: str, explicit_stag
     explicit = (explicit_stage2_ll or "").strip()
     if explicit and os.path.isfile(explicit):
         return os.path.abspath(explicit)
-    sidra_bin_mtime = os.path.getmtime(sidra_bin_path) if os.path.isfile(sidra_bin_path) else 0.0
+    sidra_bin_mtime_ns = os.stat(sidra_bin_path).st_mtime_ns if os.path.isfile(sidra_bin_path) else 0
     for cand in (
         os.path.join(repo_root, "build", "stage3.ll"),
         os.path.join(repo_root, "build", "stage2.ll"),
     ):
-        if os.path.isfile(cand) and os.path.getmtime(cand) + 1.0 >= sidra_bin_mtime:
+        if os.path.isfile(cand) and os.stat(cand).st_mtime_ns >= sidra_bin_mtime_ns:
             return os.path.abspath(cand)
     return None
 

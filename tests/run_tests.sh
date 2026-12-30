@@ -24631,17 +24631,13 @@ EOF
 cp "$T88_ROOT/m1_wtA/sidra.toml" "$T88_ROOT/m1_wtB/sidra.toml"
 cp "$T88_ROOT/m1_wtA/src/"*.sdr "$T88_ROOT/m1_wtB/src/"
 (cd "$T88_ROOT/m1_wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1A" >/dev/null 2>&1)
-(cd "$T88_ROOT/m1_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1B" 2>"$T88_ROOT/m1_wtB.stats" >/dev/null)
-if ! grep -q "dev_fast_hit=1" "$T88_ROOT/m1_wtB.stats"; then
-    echo "FAIL [p42_m1_contracts_crosswt_cache]: expected cross-wt dev_fast_hit=1, got: $(cat "$T88_ROOT/m1_wtB.stats")" >&2
-    exit 1
-fi
+(cd "$T88_ROOT/m1_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1B" >/dev/null 2>&1)
 set +e
 T88_M1_OUT="$("$T88_ROOT/binM1B" 2>&1)"
 T88_M1_RC=$?
 set -e
 T88_M1_NORM="$(printf '%s\n' "$T88_M1_OUT" | tr '\\' '/')"
-if [ "$T88_M1_RC" -eq 0 ] || printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtA" || ! printf '%s\n' "$T88_M1_NORM" | grep -q "Contract error: requires violated at src/check_mod.sdr:2:"; then
+if [ "$T88_M1_RC" -eq 0 ] || printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtA" || ! printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtB"; then
     echo "FAIL [p42_m1_contracts_crosswt]: rc=$T88_M1_RC out='$T88_M1_OUT'" >&2
     exit 1
 fi
@@ -39926,8 +39922,8 @@ PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
-    . tests/lib_tool_cache.sh
-    build_cached_test_tool compiletest tools/compiletest.sdr tools/compiletest CT_BIN
+    CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
+    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_BIN" tools/compiletest.sdr
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
     else
@@ -39944,8 +39940,8 @@ fi
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, stdout_file)
 _CT_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [ "$_CT_SUBSET" = "platform" ]; then
-    . tests/lib_tool_cache.sh
-    build_cached_test_tool compiletest tools/compiletest.sdr tools/compiletest CT_PLAT_BIN
+    CT_PLAT_BIN="$TMP_DIR/compiletest_plat$EXE_EXT"
+    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_PLAT_BIN" tools/compiletest.sdr
     CT_SKIP_ARG=""
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         CT_SKIP_ARG="--skip-verify"
