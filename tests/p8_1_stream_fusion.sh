@@ -533,7 +533,7 @@ for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectFo
     assert "vecToList" not in fn_ir, f"{fn_name} still calls vecToList!"
     assert "mapKeys" not in fn_ir, f"{fn_name} still calls mapKeys!"
     assert "Mappable_List_std.control.map" not in fn_ir, f"{fn_name} still calls Mappable List map!"
-    assert "Filterable_List" not in fn_ir, f"{fn_name} still calls Filterable List filter!"
+    assert not re.search(r"Filterable_[^(\s]*List[^(\s]*std[._]control[._]filter", fn_ir), f"{fn_name} still calls Filterable List filter!"
 
 print(f"PASS [p8_1_ir_fusion_verified]: {m.group(1)}")
 PYEOF

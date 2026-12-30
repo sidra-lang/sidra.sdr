@@ -156,7 +156,7 @@ ir = open(sys.argv[1]).read()
 m_dir = re.search(r"define [^\n]*@\"?__sdr_fn_fusedDirect\"?\([^\n]*\n(.*?)\n\}\n", ir, re.S)
 assert m_dir, "fusedDirect not found in LLVM IR"
 body_dir = m_dir.group(1)
-assert "Filterable_List" not in body_dir and "Mappable_List_std.control.map" not in body_dir, f"expected fused direct pipeline without Filterable/Mappable List calls:\n{body_dir}"
+assert not re.search(r"Filterable_[^(\s]*List[^(\s]*std[._]control[._]filter", body_dir) and "Mappable_List_std.control.map" not in body_dir, f"expected fused direct pipeline without Filterable/Mappable List calls:\n{body_dir}"
 m_pipe = re.search(r"define [^\n]*@\"?__sdr_fn_fusedPipeline\"?\([^\n]*\n(.*?)\n\}\n", ir, re.S)
 assert m_pipe, "fusedPipeline not found in LLVM IR"
 body_pipe = m_pipe.group(1)

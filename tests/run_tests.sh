@@ -31687,7 +31687,7 @@ for substr in ["keepEvenDouble", "buildHeteroChain", "mapHeteroChain", "buildRig
         assert self_calls == 0, f"{name} expected 0 self-calls, got {self_calls}"
 
 # `Mappable List`, `Filterable (List a) a`, and `std.list.listAppend` are unconditionally O(1)-stack iterative loops (may be inlined into callers; any out-of-line copy has 0 self-calls and 0 legacy WBs)
-for substr in ["Mappable_List_std.control.map", "Filterable_List", "std.list.listAppend_Int"]:
+for substr in ["Mappable_List_std.control.map", "Filterable_$A$List", "std.list.listAppend_Int"]:
     for name, body in [(k, v) for k, v in fns.items() if substr in k]:
         if ".closure." in name:
             continue
@@ -32029,7 +32029,9 @@ opt_targets = [
             "std.list.revLoop",
             "std.list.listRev",
             "__inst_std$control$Mappable_List_std.control.map",
+            "__inst_std_control_Mappable_List_std_control_map",
             "__inst_std$control$Filterable_",
+            "__inst_std_control_Filterable_",
             "std.list.listAppend",
             "std.conc.concatChunkLists",
         )

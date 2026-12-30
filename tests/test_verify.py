@@ -8664,14 +8664,100 @@ def _run_solver_invariants(sidra: str, z3: str) -> None:
 
 
 def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None:
-    # Use the source file to select generic list functions as verification roots.
-    nth = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / "stdlib/std/control.sdr"),
-               "--fn", "listDropPrefix", "--fn", "listLenLoop"])
-    assert nth.returncode == 0, (nth.stdout, nth.stderr)
-    data = json.loads(nth.stdout)
-    kinds = {o["kind"] for o in data["obligations"] if o["status"] == "proved"}
-    assert {"decreases", "requires", "ensures"} <= kinds, nth.stdout
-    assert data["failed"] == 0 and data["unknown"] == 0, nth.stdout
+    # Verify real `stdlib/std/control.sdr` with concrete `List Int` entry points so all
+    # `List` instance methods (`Len.len`, `Len.isEmpty`, `Lookup.lookup`), their verified
+    # helpers (`listLenLoop`, `listDropPrefix`), and `Filterable String Char` are all
+    # instantiated and proved end-to-end with zero orphans under `--all --no-cache --check-wired`.
+    control_src = (repo_root / "stdlib/std/control.sdr").read_text(encoding="utf-8")
+    seed_tail = (
+        "\npub def seedListControl(xs: List Int, i: Int): (Int, Bool, Option Int) =\n"
+        "    (len(xs), isEmpty(xs), lookup(xs, i))\n"
+        "def main(): Void = { let _ = seedListControl([1], -1); () }\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="sidra_stdlib_ctrl_ver_") as td:
+        seeded = Path(td) / "control_seeded.sdr"
+        seeded.write_text(control_src + seed_tail, encoding="utf-8")
+        res = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache",
+                   "--all", "--check-wired", str(seeded)])
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        data = json.loads(res.stdout)
+        assert data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, res.stdout
+        assert data["orphans"] == 0 and data["proved"] == 13, res.stdout
+        obs_by_fn: dict[str, set[str]] = {}
+        for o in data["obligations"]:
+            assert o["status"] == "proved", res.stdout
+            obs_by_fn.setdefault(o["fn"], set()).add(o["kind"])
+
+        def _find_kinds(pred) -> set[str]:
+            matched = [ks for fn, ks in obs_by_fn.items() if pred(fn)]
+            assert len(matched) == 1, f"expected 1 matching fn in {obs_by_fn}"
+            return matched[0]
+
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn), obs_by_fn
+        assert {"ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn), obs_by_fn
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn), obs_by_fn
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: fn == "listLenLoop_Int"), obs_by_fn
+        assert {"decreases", "requires"} <= _find_kinds(lambda fn: fn == "listDropPrefix_Int"), obs_by_fn
+        assert {"invariant_init", "invariant_preserve", "bounds"} <= _find_kinds(lambda fn: "Filterable_String_Char_filter" in fn), obs_by_fn
+
+        # Six behavioral negative mutants against real `stdlib/std/control.sdr` instances & helpers:
+        # every mutant must be refuted by Z3 on the expected function and obligation kind(s).
+        mutants = [
+            (
+                "len_neg_return",
+                "    def len(xs)\n        ensures r -> r >= 0\n    = listLenLoop(xs, 0)",
+                "    def len(xs)\n        ensures r -> r >= 0\n    = -1",
+                lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn,
+                {"ensures"},
+            ),
+            (
+                "isempty_nil_false",
+                "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> true,",
+                "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> false,",
+                lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn,
+                {"ensures"},
+            ),
+            (
+                "lookup_bad_neg_guard",
+                "        if (idx < 0) None\n        else match listDropPrefix(xs, idx) {",
+                "        if (idx == 0) None\n        else match listDropPrefix(xs, idx) {",
+                lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
+                {"ensures", "requires"},
+            ),
+            (
+                "lookup_neg_drop_arg",
+                "        else match listDropPrefix(xs, idx) {",
+                "        else match listDropPrefix(xs, idx - 1) {",
+                lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
+                {"requires"},
+            ),
+            (
+                "len_loop_nil_neg",
+                "= match xs {\n    Nil -> acc,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
+                "= match xs {\n    Nil -> -1,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
+                lambda fn: fn == "listLenLoop_Int",
+                {"ensures"},
+            ),
+            (
+                "drop_prefix_no_dec",
+                "        Cons(_, tail) -> listDropPrefix(tail, count - 1),",
+                "        Cons(_, tail) -> listDropPrefix(tail, count),",
+                lambda fn: fn == "listDropPrefix_Int",
+                {"decreases"},
+            ),
+        ]
+        for label, old_snip, new_snip, fn_pred, want_kinds in mutants:
+            assert old_snip in control_src, f"mutant {label} target snippet missing from control.sdr"
+            mut_path = Path(td) / f"control_{label}.sdr"
+            mut_path.write_text(control_src.replace(old_snip, new_snip, 1) + seed_tail, encoding="utf-8")
+            mr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", "--all", str(mut_path)])
+            assert mr.returncode != 0, f"mutant {label} unexpectedly succeeded:\n{mr.stdout}\n{mr.stderr}"
+            mdata = json.loads(mr.stdout)
+            failed_kinds = {
+                o["kind"] for o in mdata["obligations"]
+                if o["status"] == "failed" and fn_pred(o["fn"])
+            }
+            assert want_kinds <= failed_kinds, f"mutant {label}: expected failed kinds {want_kinds}, got {failed_kinds}\n{mr.stdout}"
     # Also verify a while-loop fixture retains `invariant_init` and `invariant_preserve`.
     with tempfile.TemporaryDirectory(prefix="sidra_while_inv_") as td:
         wf = Path(td) / "while_inv.sdr"
