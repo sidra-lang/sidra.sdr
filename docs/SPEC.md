@@ -328,7 +328,7 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 ## 8. Modules, Visibility & Resolution
 
 - **Path-as-Module**: Every `.sdr` file maps directly to its dotted path relative to the source root (`foo/bar.sdr` → `foo.bar`, `foo/mod.sdr` → `foo.mod`). `use pkg.sub.item.{sym1, sym2 as s2}` resolves `pkg/sub/item.sdr` on demand.
-- **Explicit `use` Only**: All cross-module references (in expressions, types, concepts, capabilities, and effect arms) require an explicit `use` declaration in the current file (except prelude symbols such as `Option`/`Result`/`From`/`Iterable`/`Mappable`/`Reflect`/`Reify`). Unimported module paths (e.g., calling `std.list.listLen(xs)` or `helper.run()` without `use`) are rejected with `error[import]` and a `hint: add 'use ...'` diagnostic rather than implicitly loading modules from expressions.
+- **Explicit `use` Only**: All cross-module references (in expressions, types, concepts, capabilities, and effect arms) require an explicit `use` declaration in the current file (except prelude symbols such as `Option`/`Result`/`From`/`Iterable`/`Mappable`/`Reflect`/`Reify`). Unimported module paths (e.g., calling `std.list.listRev(xs)` or `helper.run()` without `use`) are rejected with `error[import]` and a `hint: add 'use ...'` diagnostic rather than implicitly loading modules from expressions.
 - **Umbrella Modules**: `foo.sdr` may coexist with `foo/*.sdr`.
 - **Imports**:
   - `use foo.bar` — qualified module import (`bar.sym` and `foo.bar.sym`)

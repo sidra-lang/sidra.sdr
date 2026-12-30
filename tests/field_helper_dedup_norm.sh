@@ -13,7 +13,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 # 1. Physical offset sharing, distinct offset/type isolation, and cascade dedup
 #    of polymorphic list loops.
 cat > "$TMPDIR/helpers_and_dedup.sdr" << 'EOF'
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 data SmallPair { SmallPair(Int32, Int32) }
@@ -59,17 +59,17 @@ def main(): Int = {
     let la: List BoxA = Cons(BA1(1, BA0), Cons(BA0, Nil));
     let lb: List BoxB = Cons(BB1(1, "x", BB0), Nil);
     let wn: WideNode = WCons(1, 2, WCons(3, 4, WCons(5, 6, WNil)));
-    let (sa, sb) = identityPair("hi", "there", listLen(li));
+    let (sa, sb) = identityPair("hi", "there", len(li));
     let c1: Cell Int = cell 10;
     let c2: Cell Int = cell 20;
-    let (ca, cb) = identityPair(c1, c2, listLen(ls));
+    let (ca, cb) = identityPair(c1, c2, len(ls));
     let sp = sumSmall(SmallPair(3i32, 4i32));
     let bp = sumBig(BigPair(5, 6));
     let ti = tagISnd(TagI1(100, 7i32));
     let ts = tagSSnd(TagS1("ok", 8i32));
     let ba2 = match BA1(1, BA0) { BA0 -> 0, BA1(x, _) -> x + 1 };
     let bb2 = match BB1(1, "n", BB0) { BB0 -> 0, BB1(x, s, _) -> x + 2 + strLen(s) };
-    let total = listLen(li) + listLen(ls) + listLen(la) + listLen(lb)
+    let total = len(li) + len(ls) + len(la) + len(lb)
         + wideLen(wn, 0) + strLen(sa) + strLen(sb) + @ca + @cb
         + sp + bp + ti + ts + ba2 + bb2;
     printLn(intToStr(total));
@@ -87,7 +87,7 @@ fi
 
 # 2. Order-independence test: swap declaration order and call order.
 cat > "$TMPDIR/order_swapped.sdr" << 'EOF'
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 data BoxB { BB0, BB1(Int, String, BoxB) }
@@ -131,8 +131,8 @@ def main(): Int = {
     let li: List Int = Cons(1, Cons(2, Cons(3, Nil)));
     let c1: Cell Int = cell 10;
     let c2: Cell Int = cell 20;
-    let (ca, cb) = identityPair(c1, c2, listLen(ls));
-    let (sa, sb) = identityPair("hi", "there", listLen(li));
+    let (ca, cb) = identityPair(c1, c2, len(ls));
+    let (sa, sb) = identityPair("hi", "there", len(li));
     let wn: WideNode = WCons(1, 2, WCons(3, 4, WCons(5, 6, WNil)));
     let ts = tagSSnd(TagS1("ok", 8i32));
     let ti = tagISnd(TagI1(100, 7i32));
@@ -140,7 +140,7 @@ def main(): Int = {
     let sp = sumSmall(SmallPair(3i32, 4i32));
     let ba2 = match BA1(1, BA0) { BA0 -> 0, BA1(x, _) -> x + 1 };
     let bb2 = match BB1(1, "n", BB0) { BB0 -> 0, BB1(x, s, _) -> x + 2 + strLen(s) };
-    let total = listLen(li) + listLen(ls) + listLen(la) + listLen(lb)
+    let total = len(li) + len(ls) + len(la) + len(lb)
         + wideLen(wn, 0) + strLen(sa) + strLen(sb) + @ca + @cb
         + sp + bp + ti + ts + ba2 + bb2;
     printLn(intToStr(total));
@@ -392,9 +392,9 @@ def check_ir(path, label):
     assert 16 in load_offsets, f"[{label}] expected offset-16 physical load helper for WideNode, got {load_offsets}"
 
     # (c) Cascade dedup: List String, List BoxA, List BoxB all have tail at offset 8
-    #     and MUST collapse into ONE surviving pointer-generic `std.list.lenLoop`
+    #     and MUST collapse into ONE surviving pointer-generic `std.control.listLenLoop`
     #     (while scalar `List Int` may have a separate pure-scalar region specialization)!
-    len_loops = [(sym, hdr) for sym, (hdr, _) in fns.items() if "std.list.lenLoop" in sym and "$gs$region$" not in sym]
+    len_loops = [(sym, hdr) for sym, (hdr, _) in fns.items() if "std.control.listLenLoop" in sym and "$gs$region$" not in sym]
     assert len(len_loops) == 1, f"[{label}] expected non-region lenLoop to cascade-dedup to 1, got {len(len_loops)}: {len_loops}"
 
     # (e) `identityPair` merged String (readonly) and Cell Int (mutable): verify params strictly!

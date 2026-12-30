@@ -95,7 +95,7 @@ run_native_only() {
 # ============================================================================
 
 cat > "$TMP_DIR/t01_core_l2.sdr" << 'EOF'
-use std.list.{listMap, listLen}
+use std.control.{map, len}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr}
@@ -316,7 +316,7 @@ run_all_5_modes "t01_core_l2" "$TMP_DIR/t01_core_l2.sdr" "$EXPECTED_T01"
 # ============================================================================
 
 cat > "$TMP_DIR/t02_edge_l2.sdr" << 'EOF'
-use std.list.{listMap, listLen}
+use std.control.{map, len}
 use std.str.{intToStr}
 
 effect Fail e { def fail(err: e): Never }
@@ -379,8 +379,8 @@ def main(): Void = {
         v -> "ok:" + intToStr(v),
         effect Fail.fail(m) -> "co:" + m,
     };
-    let fcRes = match listMap(["e1", "e2"], Fail.fail) {
-        xs -> "ok:" + intToStr(listLen(xs)),
+    let fcRes = match map(["e1", "e2"], Fail.fail) {
+        xs -> "ok:" + intToStr(len(xs)),
         effect Fail.fail(m) -> "fc:" + m,
     };
     let widened: () -> Int / {Clock, Fail String} = fFail;

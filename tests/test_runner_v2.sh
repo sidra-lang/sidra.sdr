@@ -273,7 +273,7 @@ mkdir -p "$P4/active" "$P4/peak"
 cat > "$P4/tests/p1.sdr" << 'EOF'
 use sys.fs.{writeFile, fileExists, readDir, removeFile}
 use sys.time.sleepMs
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 def main(): Void = {
     let _ = writeFile("active/p1", "1");
@@ -281,12 +281,12 @@ def main(): Void = {
     let maxSeen = cell 1;
     for (i = 0) {
         if (i < 200 && !fileExists("p2.ready")) {
-            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            match readDir("active") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
             sleepMs(15);
             continue(i + 1)
         }
     };
-    match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+    match readDir("active") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
     let _ = writeFile("peak/p1", intToStr(@maxSeen));
     let _ = removeFile("active/p1");
     assert(fileExists("p2.ready"));
@@ -296,7 +296,7 @@ EOF
 cat > "$P4/tests/p2.sdr" << 'EOF'
 use sys.fs.{writeFile, fileExists, readDir, removeFile}
 use sys.time.sleepMs
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 def main(): Void = {
     let _ = writeFile("active/p2", "1");
@@ -304,12 +304,12 @@ def main(): Void = {
     let maxSeen = cell 1;
     for (i = 0) {
         if (i < 200 && !fileExists("p1.ready")) {
-            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            match readDir("active") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
             sleepMs(15);
             continue(i + 1)
         }
     };
-    match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+    match readDir("active") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
     let _ = writeFile("peak/p2", intToStr(@maxSeen));
     let _ = removeFile("active/p2");
     assert(fileExists("p1.ready"));
@@ -320,14 +320,14 @@ for i in 3 4; do
     cat > "$P4/tests/p${i}.sdr" << EOF
 use sys.fs.{writeFile, readDir, removeFile}
 use sys.time.sleepMs
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 def main(): Void = {
     let _ = writeFile("active/p${i}", "1");
     let maxSeen = cell 1;
     for (k = 0) {
         if (k < 10) {
-            match readDir("active") { Ok(es) -> { let n = listLen(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
+            match readDir("active") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };
             sleepMs(15);
             continue(k + 1)
         }

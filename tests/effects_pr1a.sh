@@ -420,12 +420,12 @@ pub def fwdHof1(f: Int -> Int, x: Int): Int = f(x)
 EOF
 
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
-use std.list.{listMap}
+use std.control.map
 use hofs.{myMap, fwdHof0}
 
 def main(): Int = {
     let a = myMap([1, 2], x -> x + 1);
-    let b = listMap(a, x -> x * 2);
+    let b = map(a, x -> x * 2);
     let c = fwdHof0(x -> x + 1, 5);
     match b { Cons(h, _) -> h + c, Nil -> c }
 }
@@ -434,7 +434,7 @@ EOF
 (cd "$TMP_DIR/poison_pkg" && SIDRA_CACHE_DIR="$TMP_DIR/poison_cache" SIDRA_JOBS=4 "$SIDRA_ABS" check >/dev/null)
 
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
-use std.list.{listMap}
+use std.control.map
 use hofs.{myMap, fwdHof0}
 
 effect Clock {
@@ -444,7 +444,7 @@ effect Clock {
 def runWithClock(): List Int / Clock = {
     let a = myMap([1, 2], x -> x + Clock.nowMs());
     let _ = fwdHof0(x -> x + Clock.nowMs(), 1);
-    listMap(a, x -> x + Clock.nowMs())
+    map(a, x -> x + Clock.nowMs())
 }
 
 def main(): Int = match runWithClock() {
@@ -465,7 +465,7 @@ PASS=$((PASS + 1))
 
 # Step 9b: Now edit ONLY `main.sdr` body (leaving clean zero-effect `hofs.sdr` untouched in `.sdri` v10!)
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
-use std.list.{listMap}
+use std.control.map
 use hofs.{myMap, fwdHof0}
 
 effect Clock {
@@ -475,7 +475,7 @@ effect Clock {
 def runWithClock(): List Int / Clock = {
     let a = myMap([1, 2, 3], x -> x + Clock.nowMs());
     let _ = fwdHof0(x -> x + Clock.nowMs(), 2);
-    listMap(a, x -> x + Clock.nowMs())
+    map(a, x -> x + Clock.nowMs())
 }
 
 def main(): Int = match runWithClock() {
@@ -496,7 +496,7 @@ PASS=$((PASS + 1))
 
 # Step 9c: Must-reject on cached `.sdri` v10 hit (editing ONLY `main` body so `hofs.sdr` hits `.sdri` v10!)
 cat > "$TMP_DIR/poison_pkg/src/main.sdr" << 'EOF'
-use std.list.{listMap}
+use std.control.map
 use hofs.{myMap, fwdHof0}
 
 effect Clock {
@@ -506,13 +506,13 @@ effect Clock {
 def runWithClock(): List Int / Clock = {
     let a = myMap([1, 2, 3], x -> x + Clock.nowMs());
     let _ = fwdHof0(x -> x + Clock.nowMs(), 2);
-    listMap(a, x -> x + Clock.nowMs())
+    map(a, x -> x + Clock.nowMs())
 }
 
 def main(): Int = {
     let _ = fwdHof0(x -> x + Clock.nowMs(), 1);
     let _ = myMap([1, 2], x -> x + Clock.nowMs());
-    let _ = listMap([1, 2], x -> x + Clock.nowMs());
+    let _ = map([1, 2], x -> x + Clock.nowMs());
     0
 }
 EOF

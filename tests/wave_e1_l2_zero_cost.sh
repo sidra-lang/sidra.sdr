@@ -28,7 +28,7 @@ cat > "$TMP_DIR/e1_core.sdr" << 'EOF'
 use std.eff.{State, Ask, Emit, Fail, Yield, runState, runAsk, forEachEmit, runFail, mapFail, takeYield}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 effect Check {
@@ -316,7 +316,7 @@ def testL1L2AndL2L3(): String = {
             Yield.yield(2);
             Fail.fail(77)
         });
-        listLen(ys)
+        len(ys)
     });
     let showPair = (r: Result (Int, Int) Int) -> match r { Ok((v, s)) -> intToStr(v) + "/" + intToStr(s), Err(e) -> "E" + intToStr(e) };
     let showY = match yRes { Ok(v) -> "O" + intToStr(v), Err(e) -> "E" + intToStr(e) };

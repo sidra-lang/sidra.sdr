@@ -24,7 +24,7 @@ cat > "$TMP_DIR/unary_chain.sdr" << 'EOF'
 use ast.{TyCon, TyComp, TyArr, TyVoid, TyTuple, tyEffEmpty}
 use infer.unify.{CceStr, CceUnary, CceObl}
 use infer.concepts.residual.conceptChainToNotes
-use std.list.listMap
+use std.control.map
 use std.str.strJoin
 
 def main(): Void = {
@@ -34,8 +34,8 @@ def main(): Void = {
     let t = TyTuple([b, f]);
     let unary = [CceStr("origin"), CceUnary("Pod", a), CceUnary("pkg.Pod", b), CceUnary("Send", f), CceUnary("Send", t)];
     let general = [CceStr("origin"), CceObl("Pod", [a]), CceObl("pkg.Pod", [b]), CceObl("Send", [f]), CceObl("Send", [t])];
-    let got = strJoin(listMap(conceptChainToNotes(unary), n -> n.dnMsg), "|");
-    let expected = strJoin(listMap(conceptChainToNotes(general), n -> n.dnMsg), "|");
+    let got = strJoin(map(conceptChainToNotes(unary), n -> n.dnMsg), "|");
+    let expected = strJoin(map(conceptChainToNotes(general), n -> n.dnMsg), "|");
     printLn(if (got == expected) "ok" else "changed")
 }
 EOF
@@ -52,7 +52,7 @@ assert_eq "unary_chain" "ok" "$("$TMP_DIR/unary_chain$EXE_EXT")"
 cat > "$TMP_DIR/positive_e2e.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.listMap
+use std.control.map
 use std.str.intToStr
 use std.conc.{spawn, await}
 
@@ -102,8 +102,8 @@ def testParam(cond: Bool, sendFn: () ->[Send] Int): Int = {
     // 3. List literals (both orders)
     let xs1 = [sendFn, localFn];
     let xs2 = [localFn, sendFn];
-    let ys = listMap(xs1, g -> g());
-    let _ = listMap(xs2, g -> g());
+    let ys = map(xs1, g -> g());
+    let _ = map(xs2, g -> g());
 
     // 4. Option / Result / Tuple
     let opt = if (cond) Some(sendFn) else Some(localFn);
@@ -2448,7 +2448,7 @@ probe_src = d / "r2_nested_inst_purity_probe.sdr"
 probe_src.write_text(
     "use std.option.{Some, None, Option}\n"
     "use std.map.{mapNew, mapInsert, mapGet}\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.str.intToStr\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{ConstraintSpec, TyCon, emptySpan}\n"
@@ -2487,14 +2487,14 @@ probe_src.write_text(
     "    arraySet(logs, 1, Some(l1));\n"
     "    let ws = if (warm) [mkWanted(\"Inner\", 0), mkWanted(\"Outer\", 0), mkWanted(\"Outer\", 1)] else [mkWanted(\"Outer\", 0), mkWanted(\"Outer\", 1)];\n"
     "    let res = if (routed) dischargeWantedFixedPointRouted(ctx, ws, Nil, Nil, logs) else dischargeWantedFixedPoint(ctx, ws, Nil, Nil);\n"
-    "    let r0 = match res { Err(e) -> \"ERR:\" + e, Ok(xs) -> intToStr(listLen(xs)) + \"/\" + intToStr(listLen(@ctx.curDefMatchedInsts)) };\n"
+    "    let r0 = match res { Err(e) -> \"ERR:\" + e, Ok(xs) -> intToStr(len(xs)) + \"/\" + intToStr(len(@ctx.curDefMatchedInsts)) };\n"
     "    let cachedOuter = match mapGet(cache, \"Pod#C:Outer\") { None -> \"absent\", Some(_) -> \"LEAKED\" };\n"
     "    ctx.curDefMatchedInsts <- Nil;\n"
     "    let r1 = match dischargeWantedFixedPoint(ctx, [mkWanted(\"Outer\", 0)], Nil, Nil) {\n"
     "        Err(e) -> \"ERR:\" + e,\n"
-    "        Ok(xs) -> intToStr(listLen(xs)) + \"/\" + intToStr(listLen(@ctx.curDefMatchedInsts)),\n"
+    "        Ok(xs) -> intToStr(len(xs)) + \"/\" + intToStr(len(@ctx.curDefMatchedInsts)),\n"
     "    };\n"
-    "    printLn(r0 + \"|\" + cachedOuter + \"|\" + r1 + \"|\" + intToStr(listLen(@l0)) + \",\" + intToStr(listLen(@l1)))\n"
+    "    printLn(r0 + \"|\" + cachedOuter + \"|\" + r1 + \"|\" + intToStr(len(@l0)) + \",\" + intToStr(len(@l1)))\n"
     "}\n"
     "def main(): Void = { runCase(false, false); runCase(true, false); runCase(false, true); runCase(true, true) }\n"
 )
@@ -2645,7 +2645,7 @@ qprobe = d / "r3_cyclic_diamond_qcount.sdr"
 qprobe.write_text(
     "use std.option.{Some, None}\n"
     "use std.map.{mapNew, mapInsert}\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.str.intToStr\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{TyCon, TyVoid, ScmMono, emptySpan}\n"
@@ -2682,7 +2682,7 @@ qprobe.write_text(
     "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(rootName)], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
     "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
     "        Err(_) -> -1,\n"
-    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(Nil) -> len(@qlog),\n"
     "        Ok(_) -> -2,\n"
     "    }\n"
     "}\n"
@@ -2797,7 +2797,7 @@ mprobe = d / "r4_multi_diamond_qcount.sdr"
 mprobe.write_text(
     "use std.option.{Some, None}\n"
     "use std.map.{mapNew, mapInsert}\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.str.intToStr\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{TyCon, TyVoid, ScmMono, emptySpan}\n"
@@ -2842,7 +2842,7 @@ mprobe.write_text(
     "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(\"D\" + intToStr(n))], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
     "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
     "        Err(_) -> -1,\n"
-    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(Nil) -> len(@qlog),\n"
     "        Ok(_) -> -2,\n"
     "    }\n"
     "}\n"
@@ -2961,7 +2961,7 @@ mkprobe = d / "r5_cyc_mark_qcount.sdr"
 mkprobe.write_text(
     "use std.option.{Some, None}\n"
     "use std.map.{mapNew, mapInsert}\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.str.intToStr\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{ConstraintSpec, TyCon, TyVoid, ScmMono, emptySpan}\n"
@@ -3003,7 +3003,7 @@ mkprobe.write_text(
     "    let wc = WantedConstraint { wcConcept: \"Pod\", wcArgs: [TyCon(rootName)], wcSpan: emptySpan(), wcChain: Nil, wcOrigin: 0, wcEnclosingCaps: Nil };\n"
     "    match dischargeWantedFixedPoint(ctx, [wc], Nil, Nil) {\n"
     "        Err(_) -> -1,\n"
-    "        Ok(Nil) -> listLen(@qlog),\n"
+    "        Ok(Nil) -> len(@qlog),\n"
     "        Ok(_) -> -2,\n"
     "    }\n"
     "}\n"
@@ -3125,7 +3125,7 @@ ring_probe.write_text(
     "use std.option.{Some, None}\n"
     "use std.map.{mapNew, mapInsert, mapGet, mapLen}\n"
     "use std.str.intToStr\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{TyCon, Type, ScmMono, emptySpan}\n"
     "use infer.unify.{InferCtx, initInferCtx, ConceptInfo, AdtInfo, VariantInfo, KStar, mkWanted, ConceptQueryDep}\n"
@@ -3158,17 +3158,17 @@ ring_probe.write_text(
     "    match res {\n"
     "        Err(e) -> printLn(\"ERR:\" + e),\n"
     "        Ok(xs) -> {\n"
-    "            let rootOwn = match mapGet(cache, \"Pod#C:D1\") { Some(e) -> listLen(e.aoeOwnQDeps), None -> -1 };\n"
-    "            let memOwn = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> listLen(e.aoeOwnQDeps), None -> -1 };\n"
-    "            let memCh = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> listLen(e.aoeChildEntries), None -> -1 };\n"
+    "            let rootOwn = match mapGet(cache, \"Pod#C:D1\") { Some(e) -> len(e.aoeOwnQDeps), None -> -1 };\n"
+    "            let memOwn = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> len(e.aoeOwnQDeps), None -> -1 };\n"
+    "            let memCh = match mapGet(cache, \"Pod#C:D2\") { Some(e) -> len(e.aoeChildEntries), None -> -1 };\n"
     "            let log2: Cell (List ConceptQueryDep) = cell Nil;\n"
     "            ctx.queryLogRev <- Some(log2);\n"
     "            ctx.queryLogReplayedAuto <- mapNew();\n"
     "            let replayOk = match dischargeWantedFixedPoint(ctx, [mkWanted(\"Pod\", [TyCon(\"D2\")], emptySpan())], Nil, Nil) {\n"
-    "                Ok(Nil) -> listLen(@log2),\n"
+    "                Ok(Nil) -> len(@log2),\n"
     "                _ -> -1,\n"
     "            };\n"
-    "            printLn(intToStr(n) + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(listLen(@log)) + \"|\" + intToStr(rootOwn) + \"|\" + intToStr(memOwn) + \"|\" + intToStr(memCh) + \"|\" + intToStr(listLen(xs)) + \"|\" + intToStr(replayOk))\n"
+    "            printLn(intToStr(n) + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(len(@log)) + \"|\" + intToStr(rootOwn) + \"|\" + intToStr(memOwn) + \"|\" + intToStr(memCh) + \"|\" + intToStr(len(xs)) + \"|\" + intToStr(replayOk))\n"
     "        },\n"
     "    }\n"
     "}\n"
@@ -3203,7 +3203,7 @@ ngpairs_probe.write_text(
     "use std.option.{Some, None}\n"
     "use std.map.{mapNew, mapInsert, mapLen}\n"
     "use std.str.intToStr\n"
-    "use std.list.listLen\n"
+    "use std.control.len\n"
     "use std.result.{Ok, Err}\n"
     "use ast.{TyComp, TyVar, TyCon, Type, ScmMono, emptySpan}\n"
     "use infer.unify.{InferCtx, initInferCtx, ConceptInfo, AdtInfo, VariantInfo, KStar, mkWanted, ConceptQueryDep}\n"
@@ -3237,7 +3237,7 @@ ngpairs_probe.write_text(
     "    let dtUs = (monotonicNanos() - t0) / 1000;\n"
     "    match res {\n"
     "        Err(e) -> printLn(\"ERR:\" + e),\n"
-    "        Ok(xs) -> printLn(intToStr(n) + \"|\" + (if (logging) \"1\" else \"0\") + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(listLen(@log)) + \"|\" + intToStr(listLen(xs))),\n"
+    "        Ok(xs) -> printLn(intToStr(n) + \"|\" + (if (logging) \"1\" else \"0\") + \"|\" + intToStr(dtUs) + \"|\" + intToStr(mapLen(cache)) + \"|\" + intToStr(len(@log)) + \"|\" + intToStr(len(xs))),\n"
     "    }\n"
     "}\n"
     "def main(): Void = {\n"

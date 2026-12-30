@@ -173,7 +173,7 @@ PY
 
 cat > "$TMP_DIR/t1_rsp_unit.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.listLen
+use std.control.len
 use std.str.strJoin
 use std.path.pathJoin
 use sys.env.{argAt, hostOs}
@@ -182,7 +182,7 @@ use pkg.{ExpandedFlags, expandRspFlags, isAbsFlagPath, isAbsFlagPathForOs, resol
 def checkFlags(res: Option ExpandedFlags, wantJoined: String, wantRspCount: Int): Bool =
     match res {
         None -> false,
-        Some(ef) -> strJoin(ef.efFlags, "|") == wantJoined && listLen(ef.efRspFiles) == wantRspCount,
+        Some(ef) -> strJoin(ef.efFlags, "|") == wantJoined && len(ef.efRspFiles) == wantRspCount,
     }
 
 def isNoneOpt(res: Option ExpandedFlags): Bool = match res {

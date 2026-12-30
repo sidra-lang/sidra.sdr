@@ -611,7 +611,7 @@ version = "0.1.0"
 entry = "src/main.sdr"
 EOF
 cat > "$FOR_SHADOW_DIR/src/main.sdr" << 'EOF'
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 
 def item: Cell Int = cell 99
@@ -625,7 +625,7 @@ def sumShadowed(xs: List Int): Int = {
 }
 
 def main(): Void = {
-    let _ = listLen([1, 2]);
+    let _ = len([1, 2]);
     let s = sumShadowed([10, 20, 12]);
     let g = @item;
     printLn(intToStr(s) + ":" + intToStr(g))

@@ -106,8 +106,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_eff_tier_") as td:
     lsp_src = """use std.eff.{State, Fail, Yield, Missing}
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
-use std.list.{listAppend, listMap, listLen}
-use std.control.forEach
+use std.list.listAppend
+use std.control.{forEach, map, len}
 
 def hL1(f: () -> Int / State Int): Int =
     match f() {
@@ -252,7 +252,7 @@ def useBoundaryAbort(xs: List Int): Int =
     rep_dir = root / "rep_proj"
     rep_dir.mkdir()
     rep_src = """use std.eff.{State, Fail, Yield, runState, runFail, collectYield}
-use std.list.listLen
+use std.control.len
 
 effect AskFiber {
     def fetch(): Int,
@@ -269,7 +269,7 @@ def main(): Int = {
     let _ = runFail(() -> { if (a < 0) Fail.fail("neg"); a });
     let f1 = runAskFiber(() -> AskFiber.fetch() + 1);
     let ys = collectYield(() -> { Yield.yield("hi"); Yield.yield("lo") });
-    a + f1 + listLen(ys)
+    a + f1 + len(ys)
 }
 """
     rep_file = rep_dir / "report_demo.sdr"

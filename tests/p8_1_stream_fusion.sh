@@ -9,19 +9,19 @@ SIDRA_TEST_PREFIX="sidra_p8_1_tests"
 # 1. Adversarial Semantic Red-Line Tests (MUST NOT mis-fuse!)
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/adversarial.sdr" << 'EOF'
-use std.control.{Foldable, forEach, foldl, any, all}
-use std.list.{listMap, listFilter, listLen, listRev}
+use std.control.{Foldable, forEach, foldl, any, all, map, filter, len}
+use std.list.listRev
 use std.vec.{Vec, vecNew, vecPush, vecSet, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapInsert, mapRemove, mapClear, mapLen, mapKeys, mapValues, mapEntries}
 use std.str.intToStr
 
-// Local shadowing of `listMap` / `forEach` must NOT be confused with `std.list.listMap` / `std.control.forEach`
+// Local shadowing of `map` / `forEach` must NOT be confused with `std.control.map` / `std.control.forEach`
 def customShadowListMap(xs: List Int, f: Int -> Int): List Int = Cons(999, xs)
 
 def testImpureMapOrder(): String = {
     let log = cell "";
     let xs = [1, 2, 3];
-    let ys = std.list.listMap(xs, x -> {
+    let ys = std.control.map(xs, x -> {
         log <- @log + "f:" + intToStr(x) + "|";
         x * 2
     });
@@ -70,8 +70,8 @@ def testMapMutSnapshot(): String = {
 
 def testMultiConsumer(): String = {
     let xs = [1, 2, 3];
-    let ys = std.list.listMap(xs, x -> x * 10);
-    let n = listLen(ys);
+    let ys = std.control.map(xs, x -> x * 10);
+    let n = len(ys);
     let s = foldl(ys, 0, (a, b) -> a + b);
     let h = match ys { Cons(v, _) -> v, Nil -> -1 };
     intToStr(n) + ":" + intToStr(s) + ":" + intToStr(h)
@@ -79,9 +79,9 @@ def testMultiConsumer(): String = {
 
 def testShadowing(): String = {
     let xs = [1, 2];
-    let listMap = (ls: List Int, f: Int -> Int) -> Cons(999, ls);
+    let map = (ls: List Int, f: Int -> Int) -> Cons(999, ls);
     let forEach = (ls: List Int, f: Int -> Void) -> ();
-    let a = listMap(xs, x -> x + 1);
+    let a = map(xs, x -> x + 1);
     forEach(a, x -> ());
     let b = customShadowListMap(xs, x -> x + 1);
     let ha = match a { Cons(v, _) -> v, Nil -> -1 };
@@ -105,7 +105,7 @@ def testClosureShadowCapture(): String = {
     let f = (x: Int) -> x + k;
     let k = 20;
     let sum = cell 0;
-    forEach(std.list.listMap([1, 2], f), y -> sum <- @sum + y);
+    forEach(std.control.map([1, 2], f), y -> sum <- @sum + y);
     intToStr(@sum)
 }
 
@@ -161,7 +161,7 @@ def testArgEvalOrderAndSnap(): String = {
 
 def testAnfShadowAndEffectCls(): String = {
     let xs = [1, 2, 3];
-    let tmp = std.list.listMap(xs, x -> x * 10);
+    let tmp = std.control.map(xs, x -> x * 10);
     let xs = [100, 200];
     let s1 = cell 0;
     forEach(tmp, y -> s1 <- @s1 + y);
@@ -172,7 +172,7 @@ def testAnfShadowAndEffectCls(): String = {
     let snap = vecToList(v);
     let fnCell = { vecPush(v, 50); (z: Int) -> z };
     let s2 = foldl(snap, fnCell(0), (a, x) -> a + x);
-    intToStr(@s1) + ":" + intToStr(s2) + ":lenxs=" + intToStr(listLen(xs))
+    intToStr(@s1) + ":" + intToStr(s2) + ":lenxs=" + intToStr(len(xs))
 }
 
 def testMapClearAndMutualRec(): String = {
@@ -245,10 +245,10 @@ def testMapTraversal(): String = {
         let (k, v) = pair;
         sum <- @sum + k + v
     });
-    let reversedBuild = listMap(vecToList(mapKeys(m)), k -> k + 1);
+    let reversedBuild = map(vecToList(mapKeys(m)), k -> k + 1);
     let head = match reversedBuild { Cons(h, _) -> h, Nil -> -1 };
     let n = vecLen(mapValues(m));
-    let saved = listLen(vecToList(mapEntries(m)));
+    let saved = len(vecToList(mapEntries(m)));
     let snap = cell 0;
     forEach(mapValues(m), v -> { mapClear(m); snap <- @snap + v });
     intToStr(n) + ":" + intToStr(saved) + ":" + intToStr(vs) + ":" + intToStr(@sum)
@@ -297,13 +297,12 @@ echo "PASS [p8_1_adversarial_native]: all red-line non-fusion & snapshot tests p
 # 1b. Panic-before-consumer adversarial tests (div-by-zero, bounds, explicit panic)
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/panic_div.sdr" << 'EOF'
-use std.control.{Foldable, forEach}
-use std.list.listMap
+use std.control.{Foldable, forEach, map}
 use std.str.intToStr
 
 def main(): Void = {
     let xs = [1, 2, 0];
-    forEach(listMap(xs, x -> 10 / x), y -> printLn("G:" + intToStr(y)))
+    forEach(map(xs, x -> 10 / x), y -> printLn("G:" + intToStr(y)))
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 -o "$TMP_DIR/panic_div$EXE_EXT" "$TMP_DIR/panic_div.sdr"
@@ -319,15 +318,14 @@ fi
 echo "PASS [p8_1_panic_div]: consumer never executed before div-by-zero panic"
 
 cat > "$TMP_DIR/panic_bounds.sdr" << 'EOF'
-use std.control.{Foldable, forEach}
-use std.list.listMap
+use std.control.{Foldable, forEach, map}
 use std.str.intToStr
 
 def main(): Void = {
     let arr = arrayNewZeroed(2);
     arraySet(arr, 0, 10);
     arraySet(arr, 1, 20);
-    forEach(listMap([0, 1, 5], i -> arrayGet(arr, i)), y -> printLn("G:" + intToStr(y)))
+    forEach(map([0, 1, 5], i -> arrayGet(arr, i)), y -> printLn("G:" + intToStr(y)))
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 -o "$TMP_DIR/panic_bounds$EXE_EXT" "$TMP_DIR/panic_bounds.sdr"
@@ -343,12 +341,11 @@ fi
 echo "PASS [p8_1_panic_bounds]: consumer never executed before bounds panic"
 
 cat > "$TMP_DIR/panic_explicit.sdr" << 'EOF'
-use std.control.{Foldable, forEach}
-use std.list.listMap
+use std.control.{Foldable, forEach, map}
 use std.str.intToStr
 
 def main(): Void = {
-    forEach(listMap([1, 2, 3], x -> if (x == 2) panic("boom") else x), y -> printLn("G:" + intToStr(y)))
+    forEach(map([1, 2, 3], x -> if (x == 2) panic("boom") else x), y -> printLn("G:" + intToStr(y)))
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 -o "$TMP_DIR/panic_explicit$EXE_EXT" "$TMP_DIR/panic_explicit.sdr"
@@ -367,8 +364,8 @@ echo "PASS [p8_1_panic_explicit]: consumer never executed before explicit panic"
 # 2. Fusion Showcase, Zero Intermediate Allocation, LLVM IR & Core Verification
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/fusion_ok.sdr" << 'EOF'
-use std.control.{Foldable, forEach, foldl, any, all, findMap}
-use std.list.{listMap, listFilter, listLen, listRev}
+use std.control.{Foldable, forEach, foldl, any, all, findMap, map, filter, len}
+use std.list.listRev
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}
 use std.map.{Map, mapNew, mapInsert, mapKeys, mapValues}
 use std.option.{Option, Some, None}
@@ -406,24 +403,24 @@ def testMapKeysForEach(): Int = {
 
 def testPureMapEffectForEach(xs: List Int): Int = {
     let acc = cell 0;
-    forEach(listMap(xs, x -> x * 3 + 1), y -> acc <- @acc + y);
+    forEach(map(xs, x -> x * 3 + 1), y -> acc <- @acc + y);
     @acc
 }
 
 def testMapMapSum(xs: List Int): Int = {
-    let ys = listMap(listMap(xs, x -> x + 1), y -> y * 2);
+    let ys = map(map(xs, x -> x + 1), y -> y * 2);
     foldl(ys, 0, (a, b) -> a + b)
 }
 
 def testLenFilter(xs: List Int): Int =
-    listLen(listFilter(xs, x -> (x & 1) == 0))
+    len(filter(xs, x -> (x & 1) == 0))
 
 def testLenMap(xs: List Int): Int =
-    listLen(listMap(xs, x -> intToStr(x)))
+    len(map(xs, x -> intToStr(x)))
 
 def testFoldFilterMapEffect(xs: List Int): Int = {
     let ticks = cell 0;
-    let res = foldl(listFilter(listMap(xs, x -> x + 1), y -> y > 2), 0, (acc, z) -> {
+    let res = foldl(filter(map(xs, x -> x + 1), y -> y > 2), 0, (acc, z) -> {
         ticks <- @ticks + 1;
         acc + z
     });
@@ -431,15 +428,15 @@ def testFoldFilterMapEffect(xs: List Int): Int = {
 }
 
 def testAnyAllFindMap(xs: List Int): String = {
-    let a1 = any(listMap(xs, x -> x * 2), y -> y == 6);
-    let a2 = all(listFilter(xs, x -> x > 1), y -> y >= 2);
-    let fm = findMap(listMap(xs, x -> x + 10), y -> if (y == 13) Some(y) else None);
+    let a1 = any(map(xs, x -> x * 2), y -> y == 6);
+    let a2 = all(filter(xs, x -> x > 1), y -> y >= 2);
+    let fm = findMap(map(xs, x -> x + 10), y -> if (y == 13) Some(y) else None);
     let fv = match fm { Some(v) -> v, None -> -1 };
     (if (a1) "1" else "0") + ":" + (if (a2) "1" else "0") + ":" + intToStr(fv)
 }
 
 def testAnfSingleUse(xs: List Int): Int = {
-    let tmp = listMap(xs, x -> x * 5);
+    let tmp = map(xs, x -> x * 5);
     let sum = cell 0;
     forEach(tmp, y -> sum <- @sum + y);
     @sum
@@ -451,17 +448,17 @@ def testVecMapFilter(): String = {
     vecPush(v, 2);
     vecPush(v, 3);
     vecPush(v, 4);
-    let ms = foldl(listMap(vecToList(v), x -> x * 10), 0, (a, b) -> a + b);
-    let fs = foldl(listFilter(vecToList(v), x -> x >= 3), 0, (a, b) -> a + b);
+    let ms = foldl(map(vecToList(v), x -> x * 10), 0, (a, b) -> a + b);
+    let fs = foldl(filter(vecToList(v), x -> x >= 3), 0, (a, b) -> a + b);
     intToStr(ms) + ":" + intToStr(fs)
 }
 
 def makeMappedList(xs: List Int): List Int =
-    listMap(listMap(xs, x -> x + 1), y -> y * 10)
+    map(map(xs, x -> x + 1), y -> y * 10)
 
 def testListPipeReturn(xs: List Int): String = {
     let ys = makeMappedList(xs);
-    let n = listLen(listRev(ys));
+    let n = len(listRev(ys));
     let has40 = any(listRev(ys), x -> x == 40);
     let headVal = match ys { Cons(v, _) -> v, Nil -> -1 };
     intToStr(n) + ":" + (if (has40) "1" else "0") + ":" + intToStr(headVal)
@@ -480,8 +477,8 @@ def testZeroAllocPipeline(): String = {
     let liveBefore = gcHeapLiveBytes();
     let total = for (total = 0, r = 0) {
         if (r < 200) {
-            let s1 = foldl(listFilter(listMap(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b);
-            let s2 = listLen(listFilter(xs, x -> x < 100));
+            let s1 = foldl(filter(map(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b);
+            let s2 = len(filter(xs, x -> x < 100));
             let s3 = cell 0;
             forEach(vecToList(mapKeys(m)), k -> s3 <- @s3 + k);
             let total = total + s1 + s2 + @s3;
@@ -535,8 +532,8 @@ for fn_name in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectFo
     fn_ir = fn_m.group(0)
     assert "vecToList" not in fn_ir, f"{fn_name} still calls vecToList!"
     assert "mapKeys" not in fn_ir, f"{fn_name} still calls mapKeys!"
-    assert "listMap" not in fn_ir, f"{fn_name} still calls listMap!"
-    assert "listFilter" not in fn_ir, f"{fn_name} still calls listFilter!"
+    assert "Mappable_List_std.control.map" not in fn_ir, f"{fn_name} still calls Mappable List map!"
+    assert not re.search(r"Filterable_[^(\s]*List[^(\s]*std[._]control[._]filter", fn_ir), f"{fn_name} still calls Filterable List filter!"
 
 print(f"PASS [p8_1_ir_fusion_verified]: {m.group(1)}")
 PYEOF
@@ -592,18 +589,18 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$TMP_DIR/ext_clash"
 cat > "$TMP_DIR/ext_clash/probe.sdr" << 'EOF'
-use std.list.{listMap, listFilter, listLen}
+use std.control.{map, filter, len}
 use std.str.intToStr
 
 def sample(xs: List Int): List Int =
-    listFilter(listMap(xs, x -> x + 1), x -> x > 1)
+    filter(map(xs, x -> x + 1), x -> x > 1)
 
 extern "ordinaryRegion" def externalValue(): Int
 
 def main(): Void = {
     let sink: Cell (List Int) = cell [];
     sink <- sample([1, 2, 3]);
-    printLn(intToStr(listLen(sample([1, 2, 3])) + listLen(@sink) - 3 + externalValue()))
+    printLn(intToStr(len(sample([1, 2, 3])) + len(@sink) - 3 + externalValue()))
 }
 EOF
 "$ABS_SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/ext_clash/probe.ll" "$TMP_DIR/ext_clash/probe.sdr"

@@ -13,7 +13,7 @@ SIDRA_TEST_PREFIX="sidra_wave2b_ground_tls_slim"
 cat > "$TMP_DIR/w2b_test.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen, listMap}
+use std.control.{len, map}
 use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.str.intToStr
 use sys.io.print

@@ -31,7 +31,6 @@ use std.vec.{vecNew, vecPush, vecLen}
 use std.bytes.{bytesFromString, bytesLen, bytesGet}
 use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.str.{intToStr, isDigit}
-use std.list.{listLen, listMap}
 use std.eff.{State, runState}
 use std.len.{Len as LegacyLen}
 
@@ -42,8 +41,8 @@ def main(): Void = {
         |> (s -> filter(s, x -> x % 2 == 0))
         |> (s -> map(s, x -> x * 10))
         |> (s -> foldl(s, 0, (acc, x) -> acc + x));
-    let listLenOk = (xs |> len) == 6 && listLen(xs) == 6 && !(xs |> isEmpty) && ([] |> isEmpty);
-    let legacyMapSum = foldl(listMap([1, 2, 3], x -> x + 1), 0, (a, x) -> a + x);
+    let listLenOk = (xs |> len) == 6 && len(xs) == 6 && !(xs |> isEmpty) && ([] |> isEmpty);
+    let legacyMapSum = foldl(map([1, 2, 3], x -> x + 1), 0, (a, x) -> a + x);
 
     // 2. Vec: len, isEmpty, filter, map, foldl, |>
     let v = vecNew();
@@ -157,7 +156,7 @@ ir = open(sys.argv[1]).read()
 m_dir = re.search(r"define [^\n]*@\"?__sdr_fn_fusedDirect\"?\([^\n]*\n(.*?)\n\}\n", ir, re.S)
 assert m_dir, "fusedDirect not found in LLVM IR"
 body_dir = m_dir.group(1)
-assert "listFilter" not in body_dir and "listMap" not in body_dir, f"expected fused direct pipeline without listFilter/listMap:\n{body_dir}"
+assert not re.search(r"Filterable_[^(\s]*List[^(\s]*std[._]control[._]filter", body_dir) and "Mappable_List_std.control.map" not in body_dir, f"expected fused direct pipeline without Filterable/Mappable List calls:\n{body_dir}"
 m_pipe = re.search(r"define [^\n]*@\"?__sdr_fn_fusedPipeline\"?\([^\n]*\n(.*?)\n\}\n", ir, re.S)
 assert m_pipe, "fusedPipeline not found in LLVM IR"
 body_pipe = m_pipe.group(1)
@@ -788,7 +787,7 @@ echo "PASS [r1_p1_2_side_import_sdri]: constraint-only dependency preserved afte
 # P1-3: Open user `Mappable` mutating `Vec` & mutating `Hash` in `filter(Map)` must NOT skip mutability analysis!
 cat > "$TMP_DIR/r1_fusion_user_functor.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush, vecSet, vecToList}
-use std.list.listFold
+use std.control.foldl
 use std.map.{Map, mapNew, mapInsert}
 use std.hash.Hash
 use std.str.intToStr
@@ -801,7 +800,7 @@ instance Mappable Touch {
 }
 
 pub def totalUserFunctor(v: Vec Int): Int =
-    listFold(vecToList(v), 0, (acc, x) -> {
+    foldl(vecToList(v), 0, (acc, x) -> {
         let _ = map(Touch(v, x), y -> y);
         acc + x
     })
@@ -821,7 +820,7 @@ pub def totalMutHashFilter(v: Vec Int): Int = {
     let m: Map MutKey Int = mapNew();
     mapInsert(m, MutKey(1, v), 10);
     vecSet(v, 1, 2);
-    listFold(vecToList(v), 0, (acc, x) -> {
+    foldl(vecToList(v), 0, (acc, x) -> {
         let _ = filter(m, _ -> true);
         acc + x
     })

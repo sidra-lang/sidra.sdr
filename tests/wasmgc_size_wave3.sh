@@ -42,7 +42,8 @@ assert_eq() {
 cat > "$TMP_DIR/wave3_poly_a.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen, listRev, listMap, listAppend, listFilter}
+use std.control.{len, map, filter}
+use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.str.{intToStr}
@@ -164,13 +165,13 @@ pub def runWave3Suite(): String = {
     let lu = Cons(u1, Cons(u2, Nil));
     let li = Cons(i1, Cons(i2, Nil));
     let lt = Cons(t1, Cons(t2, Nil));
-    let lLenSum = listLen(ls) + listLen(lu) + listLen(li) + listLen(lt);
+    let lLenSum = len(ls) + len(lu) + len(li) + len(lt);
     let luRev = listRev(lu);
     let liRev = listRev(li);
-    let luMapped = listMap(luRev, bumpUser);
-    let liMapped = listMap(liRev, bumpItem);
+    let luMapped = map(luRev, bumpUser);
+    let liMapped = map(liRev, bumpItem);
     let luApp = listAppend(luMapped, lu);
-    let luFilt = listFilter(luApp, (u: User) -> u.uId >= 5);
+    let luFilt = filter(luApp, (u: User) -> u.uId >= 5);
 
     let mu: Map String User = mapNew();
     mapInsert(mu, "k1", u1);
@@ -211,8 +212,8 @@ pub def runWave3Suite(): String = {
     let big = for (k = 0, acc = Nil) {
         if (k < 4000) continue(k + 1, Cons("a", acc)) else acc
     };
-    let bigMapped = listMap(big, (s: String) -> s);
-    let bigLen = listLen(bigMapped);
+    let bigMapped = map(big, (s: String) -> s);
+    let bigLen = len(bigMapped);
     let pScore = pathScore(buildPath(20));
 
     // 5. Mutually recursive ADT + Rose tree + unit enum i31ref
@@ -239,7 +240,7 @@ pub def runWave3Suite(): String = {
 
     // 7. Entry-narrowed multi-field reads & let-narrowed reads
     let multiScore = scoreUserMulti(uGot) + scoreItemMulti(iGot) + scoreUserMulti(tGot.tbUser);
-    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + listLen(luFilt);
+    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + len(luFilt);
 
     intToStr(lLenSum) + "|"
         + intToStr(vSum) + "|"
@@ -256,7 +257,7 @@ pub def runWave3Suite(): String = {
         + intToStr(colOk) + "|"
         + intToStr(ptrScore) + "|"
         + intToStr(multiScore) + "|"
-        + intToStr(listLen(liMapped))
+        + intToStr(len(liMapped))
 }
 
 def main(): Void = printLn(runWave3Suite())
@@ -266,7 +267,8 @@ EOF
 cat > "$TMP_DIR/wave3_poly_b.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listLen, listRev, listMap, listAppend, listFilter}
+use std.control.{len, map, filter}
+use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.str.{intToStr}
@@ -380,13 +382,13 @@ pub def runWave3Suite(): String = {
     let lu = Cons(u1, Cons(u2, Nil));
     let li = Cons(i1, Cons(i2, Nil));
     let lt = Cons(t1, Cons(t2, Nil));
-    let lLenSum = listLen(ls) + listLen(lu) + listLen(li) + listLen(lt);
+    let lLenSum = len(ls) + len(lu) + len(li) + len(lt);
     let luRev = listRev(lu);
     let liRev = listRev(li);
-    let luMapped = listMap(luRev, bumpUser);
-    let liMapped = listMap(liRev, bumpItem);
+    let luMapped = map(luRev, bumpUser);
+    let liMapped = map(liRev, bumpItem);
     let luApp = listAppend(luMapped, lu);
-    let luFilt = listFilter(luApp, (u: User) -> u.uId >= 5);
+    let luFilt = filter(luApp, (u: User) -> u.uId >= 5);
 
     let mu: Map String User = mapNew();
     mapInsert(mu, "k1", u1);
@@ -424,8 +426,8 @@ pub def runWave3Suite(): String = {
     let big = for (k = 0, acc = Nil) {
         if (k < 4000) continue(k + 1, Cons("a", acc)) else acc
     };
-    let bigMapped = listMap(big, (s: String) -> s);
-    let bigLen = listLen(bigMapped);
+    let bigMapped = map(big, (s: String) -> s);
+    let bigLen = len(bigMapped);
     let pScore = pathScore(buildPath(20));
 
     let expr = EStmt(SLet("xy", ELit(10)), EStmt(SNoop, EStr("hello")));
@@ -449,7 +451,7 @@ pub def runWave3Suite(): String = {
         });
 
     let multiScore = scoreUserMulti(uGot) + scoreItemMulti(iGot) + scoreUserMulti(tGot.tbUser);
-    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + listLen(luFilt);
+    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + len(luFilt);
 
     intToStr(lLenSum) + "|"
         + intToStr(vSum) + "|"
@@ -466,7 +468,7 @@ pub def runWave3Suite(): String = {
         + intToStr(colOk) + "|"
         + intToStr(ptrScore) + "|"
         + intToStr(multiScore) + "|"
-        + intToStr(listLen(liMapped))
+        + intToStr(len(liMapped))
 }
 
 def main(): Void = printLn(runWave3Suite())

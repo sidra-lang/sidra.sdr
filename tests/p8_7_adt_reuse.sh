@@ -369,7 +369,7 @@ PASS=$((PASS + 1))
 # ==============================================================================
 cat > "$TMP_DIR/p87_trmc_fbip.sdr" << 'EOF'
 use std.str.intToStr
-use std.list.{listLen}
+use std.control.len
 use sys.gc.trim as rcTrim
 
 extern "rc_total_alloc_count" def rcTotalAllocs(): Int64
@@ -535,7 +535,7 @@ def main(): Void = {
     // 2h: Borrowed-list cross-size-class TRMC (`postLet` `TmRcDup` regression — must never store null in field 0!)
     let kcSrc = ["alpha", "beta", "gamma"];
     let kc = buildKindChain(kcSrc, KcOther(7));
-    let kcSum = sumKindChain(kc) + listLen(kcSrc);
+    let kcSum = sumKindChain(kc) + len(kcSrc);
 
     printLn(
         "vals=" + intToStr(sum1) + ":" + intToStr(sum2) + ":" + intToStr(sumFilter)

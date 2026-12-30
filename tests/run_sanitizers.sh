@@ -159,7 +159,8 @@ EOF
 # Workload A: Pure ST-Only Heap + Large Object + ForeignPtr + Arena + SIMD + TRMC + Closure Stress
 cat > "$TMP_DIR/san_heap_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.list.{listLen, listMap, listFilter, listAppend}
+use std.control.{len, map, filter}
+use std.list.listAppend
 use std.str.intToStr
 use std.simd.{U8x16, U8x32, splat, iota, extract, concatHalves, simdLoadStrTail, (==~), firstTrue}
 use sys.ffi.{foreignAlloc, withForeign, withStack, writeI32Le}
@@ -260,13 +261,13 @@ def main(): Void = {
             continue(trmcSeed, v - 1)
         } else trmcSeed
     };
-    let trmcMapped = listMap(trmcSeed, (x: Int) -> {
+    let trmcMapped = map(trmcSeed, (x: Int) -> {
         if (x % 50 == 0) rcTrim();
         "trmc-" + intToStr(x)
     });
-    let trmcFiltered = listFilter(trmcSeed, (x: Int) -> x % 2 == 0);
+    let trmcFiltered = filter(trmcSeed, (x: Int) -> x % 2 == 0);
     let trmcAppended = listAppend(trmcFiltered, [1001, 1002]);
-    let trmcOk = listLen(trmcMapped) == 1000 && listLen(trmcAppended) == 502;
+    let trmcOk = len(trmcMapped) == 1000 && len(trmcAppended) == 502;
 
     let clsAcc = for (clsAcc = 0, ci = 0) {
         if (ci < 40) {
@@ -280,12 +281,12 @@ def main(): Void = {
             let s6 = "sc6-" + intToStr(k + 6);
             let tr = buildTree(3, k);
             let n0 = k + 7;
-            let parts = listMap([1, 2, 3], (m: Int) -> {
+            let parts = map([1, 2, 3], (m: Int) -> {
                 if (m == 2 && k % 4 == 0) rcTrim();
                 let _ = n0 + treeLen(tr);
                 s0 + s1 + s2 + s3 + s4 + s5 + s6
             });
-            let clsAcc = clsAcc + listLen(parts);
+            let clsAcc = clsAcc + len(parts);
             continue(clsAcc, k + 1)
         } else clsAcc
     };
@@ -691,7 +692,7 @@ use std.conc.{
     mvarEmpty, mvarPut, mvarTake,
     actorSpawn, actorCall, actorStop
 }
-use std.list.listLen
+use std.control.len
 use std.str.intToStr
 use sys.ffi.{fnPtrRaw, fnPtrTyped}
 use sys.time.sleepMs
@@ -751,7 +752,7 @@ def main(): Void = {
         for () {
             if (!@done) {
                 let (rd, _) = waitAny([fast], 1, 1);
-                if (listLen(rd) >= 1) done <- true else ();
+                if (len(rd) >= 1) done <- true else ();
                 continue()
             }
         };

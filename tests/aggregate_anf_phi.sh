@@ -244,8 +244,7 @@ fi
 # 2) Committed rounds (pfInlined > 0) across consecutive callers must keep
 #    distinct resolvable $icls$ entries with no binder/function-name collision.
 cat > "$TMP_DIR/pf_rollback_core.sdr" <<'EOF'
-use std.control.{forEach, all}
-use std.list.listLen
+use std.control.{forEach, all, len}
 use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapKeys}
 use std.option.{Option, Some, None}
 use std.str.{intToStr, strContains}
@@ -400,12 +399,12 @@ def testZeroInlineRollback(): String = {
             continue(i + 1)
         }
     };
-    assert(listLen(outNames) == listLen(inNames));
+    assert(len(outNames) == len(inNames));
     assert(noIclsOut);
-    assert(keyCnt == listLen(inNames));
+    assert(keyCnt == len(inNames));
     assert(@nextId == 100);
     assert(@recBCalls == 1);
-    intToStr(listLen(outNames)) + ":" + intToStr(keyCnt) + ":" + intToStr(@nextId) + ":" + intToStr(@recBCalls)
+    intToStr(len(outNames)) + ":" + intToStr(keyCnt) + ":" + intToStr(@nextId) + ":" + intToStr(@recBCalls)
 }
 
 def mkInstProdFn(name: String): FunDef = {
