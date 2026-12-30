@@ -357,19 +357,19 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         r_js = run([sidra, "--contracts=check", "--target", "js", "--no-dts", "-o", str(js_out), str(rt_fail)])
         assert r_js.returncode == 0 and "Contract error:" in js_out.read_text(encoding="utf-8"), f"--contracts=check --target js failed:\n{r_js.stderr}"
 
-        # sidra fmt preserves 4-space contract indent & `ensures r ->` idempotently
+        # sidra fmt preserves 2-space contract indent & `ensures r ->` idempotently
         fmt_src = tmp / "fmt_contracts.sdr"
         fmt_src.write_text(
             "pub def clampNonNeg(x: Int): Int\n"
-            "    requires x > -100\n"
-            "    ensures r -> r >= 0\n"
+            "  requires x > -100\n"
+            "  ensures r -> r >= 0\n"
             "= if (x < 0) 0 else x\n",
             encoding="utf-8",
             newline="\n",
         )
         r_fmt = run([sidra, "fmt", "--stdout", str(fmt_src)])
         assert r_fmt.returncode == 0, f"fmt failed: {r_fmt.stderr}"
-        assert "    requires x > -100\n    ensures r -> r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
+        assert "  requires x > -100\n  ensures r -> r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
         r_fmt_chk = run([sidra, "fmt", "--check", str(fmt_src)])
         assert r_fmt_chk.returncode == 0, f"fmt not idempotent on contracts:\n{r_fmt.stdout}"
 
@@ -1040,7 +1040,7 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             newline="\n",
         )
         r_fmt1 = run([sidra, "fmt", "--stdout", str(a6_fmt)])
-        assert r_fmt1.returncode == 0 and "        invariant cellGet(i) >= 0" in r_fmt1.stdout, f"A6 fmt indent wrong:\n{r_fmt1.stdout}\n{r_fmt1.stderr}"
+        assert r_fmt1.returncode == 0 and "    invariant cellGet(i) >= 0" in r_fmt1.stdout, f"A6 fmt indent wrong:\n{r_fmt1.stdout}\n{r_fmt1.stderr}"
         a6_fmt2 = tmp / "a6_fmt2.sdr"
         a6_fmt2.write_text(r_fmt1.stdout, encoding="utf-8", newline="\n")
         r_fmt2 = run([sidra, "fmt", "--stdout", str(a6_fmt2)])

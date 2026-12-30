@@ -224,6 +224,7 @@ def main() -> int:
         assert caps["inlayHintProvider"] is True
         assert "quickfix" in caps["codeActionProvider"]["codeActionKinds"]
         assert caps["documentSymbolProvider"] is True
+        assert caps["documentFormattingProvider"] is True
         assert caps["completionProvider"]["triggerCharacters"] == ["."]
         assert init_resp["result"]["serverInfo"]["name"] == "sidra-lsp"
         client.notify("initialized", {})
@@ -2469,6 +2470,162 @@ def main() -> int:
             assert not leaked, (
                 f"[s1_comp:{fname}] leaked forbidden/deprecated completion labels {sorted(leaked)} in {sorted(clabels)}"
             )
+
+        # 11b. textDocument/formatting (2-space + same-line `{`, clean [], syntax error null, empty [])
+        fmt_uri = path_to_uri(root / "fmt_lsp.sdr")
+        dirty_fmt_src = (
+            "def add(x: Int,y: Int): Int =\n"
+            "{\n"
+            "    if (x>0)\n"
+            "    {\n"
+            "        x+y\n"
+            "    }\n"
+            "    else\n"
+            "    {\n"
+            "        y\n"
+            "    }\n"
+            "}\n"
+        )
+        expected_fmt_src = (
+            "def add(x: Int, y: Int): Int = {\n"
+            "  if (x > 0) {\n"
+            "    x + y\n"
+            "  }\n"
+            "  else {\n"
+            "    y\n"
+            "  }\n"
+            "}\n"
+        )
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": fmt_uri, "languageId": "sidra", "version": 1, "text": dirty_fmt_src},
+        })
+        fmt_res = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        edits = fmt_res["result"]
+        assert isinstance(edits, list) and len(edits) == 1, f"expected single TextEdit, got: {fmt_res}"
+        assert edits[0]["newText"] == expected_fmt_src, f"unexpected formatting output:\n{edits[0]['newText']!r}"
+        assert edits[0]["range"]["start"] == {"line": 0, "character": 0}
+        assert edits[0]["range"]["end"] == {"line": 11, "character": 0}
+
+        # Already formatted document returns []
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": fmt_uri, "version": 2},
+            "contentChanges": [{"text": expected_fmt_src}],
+        })
+        fmt_clean = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_clean["result"] == [], f"expected [] for clean document, got: {fmt_clean}"
+
+        # Syntax-broken document safely returns null
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": fmt_uri, "version": 3},
+            "contentChanges": [{"text": "def broken(x: Int = {\n"}],
+        })
+        fmt_bad = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_bad["result"] is None, f"expected null for syntax-error document, got: {fmt_bad}"
+
+        # Empty document returns []
+        empty_uri = path_to_uri(root / "empty_fmt.sdr")
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": empty_uri, "languageId": "sidra", "version": 1, "text": ""},
+        })
+        fmt_empty = client.request("textDocument/formatting", {
+            "textDocument": {"uri": empty_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_empty["result"] == [], f"expected [] for empty document, got: {fmt_empty}"
+
+        # CRLF + lone CR + LF + mixed + UTF-16 emoji + LSP 3.17 applyEdit semantics
+        def apply_lsp_edit(doc_text: str, edit: dict) -> str:
+            # Build line-start offsets per LSP 3.17 (\r\n, \r, \n)
+            line_starts = [0]
+            i = 0
+            n = len(doc_text)
+            while i < n:
+                ch = doc_text[i]
+                if ch == "\r":
+                    if i + 1 < n and doc_text[i + 1] == "\n":
+                        i += 2
+                    else:
+                        i += 1
+                    line_starts.append(i)
+                elif ch == "\n":
+                    i += 1
+                    line_starts.append(i)
+                else:
+                    i += 1
+
+            def pos_to_idx(pos: dict) -> int:
+                ln = pos["line"]
+                ch_u16 = pos["character"]
+                if ln >= len(line_starts):
+                    return n
+                start = line_starts[ln]
+                limit = line_starts[ln + 1] if ln + 1 < len(line_starts) else n
+                # Exclude line terminator from line content clamp
+                if limit > start and doc_text[limit - 1] == "\n":
+                    limit -= 1
+                    if limit > start and doc_text[limit - 1] == "\r":
+                        limit -= 1
+                elif limit > start and doc_text[limit - 1] == "\r":
+                    limit -= 1
+                idx = start
+                u16 = 0
+                while idx < limit and u16 < ch_u16:
+                    w = 2 if ord(doc_text[idx]) > 0xFFFF else 1
+                    u16 += w
+                    idx += 1
+                return idx
+
+            s = pos_to_idx(edit["range"]["start"])
+            e = pos_to_idx(edit["range"]["end"])
+            return doc_text[:s] + edit["newText"] + doc_text[e:]
+
+        crlf_fmt_uri = path_to_uri(root / "crlf_fmt.sdr")
+        crlf_cases = [
+            ("def a():Int=1\r\ndef b():Int=2\r\n", {"line": 2, "character": 0}, "def a(): Int = 1\ndef b(): Int = 2\n"),
+            ("def a():Int=1\r\n\"中文😀\"", {"line": 1, "character": 6}, "def a(): Int = 1\n\"中文😀\"\n"),
+            ("def x():String=\"中文😀\"", {"line": 0, "character": 21}, "def x(): String = \"中文😀\"\n"),
+            ("def a():Int=1\rprintLn(\"once\")", {"line": 1, "character": 15}, "def a(): Int = 1 printLn(\"once\")\n"),
+            ("def a():Int=1\r\ndef b():Int=2\rdef c():String=\"😀中\"\ndef d():Int=4", {"line": 3, "character": 13}, "def a(): Int = 1\ndef b(): Int = 2 def c(): String = \"😀中\"\ndef d(): Int = 4\n"),
+        ]
+        for idx, (csrc, exp_end, exp_text) in enumerate(crlf_cases, start=1):
+            client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": crlf_fmt_uri, "languageId": "sidra", "version": idx, "text": csrc},
+            })
+            cres = client.request("textDocument/formatting", {
+                "textDocument": {"uri": crlf_fmt_uri},
+                "options": {"tabSize": 2, "insertSpaces": True},
+            })
+            cedits = cres["result"]
+            assert isinstance(cedits, list) and len(cedits) == 1, f"crlf case {idx}: expected 1 edit, got {cres}"
+            assert cedits[0]["range"]["end"] == exp_end, f"crlf case {idx}: bad end {cedits[0]['range']['end']} != {exp_end}"
+            assert cedits[0]["newText"] == exp_text, f"crlf case {idx}: bad text {cedits[0]['newText']!r} != {exp_text!r}"
+            assert apply_lsp_edit(csrc, cedits[0]) == exp_text, f"crlf case {idx}: applyEdit left stale suffix!"
+
+        # P1-1: `exit done` followed by standalone `{ ... }`, `for/match ... else exit done`, & call followed by standalone `{ ... }`
+        for idx, p1_src in enumerate([
+            "def work(stop: Bool): Void = boundary done {\n  if (stop) exit done\n  {\n    printLn(\"work\")\n  }\n}\n",
+            "def main(): Void = {\n  printLn(\"first\")\n  {\n    printLn(\"second\")\n  }\n}\n",
+            "def work(go: Bool): Void = boundary done {\n  for x in if (go) [1, 2] else exit done\n  {\n    printLn(\"body\")\n  }\n  {\n    printLn(\"after\")\n  }\n}\n",
+            "def work(stop: Bool): Void = boundary done {\n  match if (stop) printLn(\"going\") else exit done\n  {\n    _ -> printLn(\"body\"),\n  }\n}\n",
+        ], start=1):
+            p1_uri = path_to_uri(root / f"fmt_p1_{idx}.sdr")
+            client.notify("textDocument/didOpen", {
+                "textDocument": {"uri": p1_uri, "languageId": "sidra", "version": 1, "text": p1_src},
+            })
+            p1_res = client.request("textDocument/formatting", {
+                "textDocument": {"uri": p1_uri},
+                "options": {"tabSize": 2, "insertSpaces": True},
+            })
+            assert p1_res["result"] == [], f"p1_1 lsp case {idx} unexpectedly modified newline-sensitive block: {p1_res}"
 
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")

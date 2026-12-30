@@ -34,7 +34,7 @@ use sys.proc.{
     childPid, childWait, childWaitTimeout
 }
 use sys.time.{monotonicMs, sleepMs}
-use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity, hostProcSignalGroupOnly, hostProcPollExitedNoReap}
+use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity, hostWriteExcl, hostProcSignalGroupOnly, hostProcPollExitedNoReap}
 use host_path.{userHomeDir, sidraHomeDir, absPath, toForwardSep, toForwardSepAlways}
 use diag.{hexNibbleVal, hexDigitUpperByte, diagLintKnown, diagParseLintLevel, diagValidLintsStr, diagApplyManifestLints, diagLintFingerprint, diagReset, diagRegisterFile}
 use ast.{
@@ -42,6 +42,11 @@ use ast.{
 }
 use parser.parseFileModuleInFile
 use loader.{PkgSpec, discoverFileTestFnInfoChecked}
+use pkg.init_kernel.{
+    FsEntryKind, FekMissing, FekFile, FekDir, FekSymlink, FekOther, FekError,
+    RequiredPathState, RpsCreated, RpsExistingFile, RpsBlocked,
+    classifyLstatKind, classifyRequiredPath, shouldInstallPreCommitHook, shouldCreateStarterEntry, shouldCreateStarterTest
+}
 use pkg.test_runner_kernel.{
     TestExecStatus, TesPass, TesFailExit, TesFailSignal, TesTimeout, TesSpawnErr,
     TestTargetAction, TtaUseManifest, TtaUseAdhocFile, TtaNotFound,
@@ -2326,24 +2331,310 @@ pub def resolveDefaultEntryFile(projectDir: String, mf: Manifest): Result String
 // Subcommand Implementations (`init`, `add`, `remove`, `fetch`, `update`, `build`, `run`, `test`)
 // ============================================================================
 
-def writeFileIfMissing(path: String, content: String): Result Void String =
-    if (!fileExists(path)) writeFile(path, content) else Ok(())
+def writeFileExclIfMissingMode(path: String, content: String, mode: Int): Result Bool String =
+    match classifyLstatKind(hostLstatKind(path)) {
+        FekMissing -> {
+            let rc = hostWriteExcl(path, content, strLen(content), mode);
+            if (rc == 0) Ok(true)
+            else if (rc == 1) Ok(false)
+            else Err("failed to create file exclusively: '" + path + "'")
+        },
+        FekError -> Err("failed to inspect path: '" + path + "'"),
+        _ -> Ok(false),
+    }
+
+def writeFileIfMissing(path: String, content: String): Result Void String = {
+    let _ = writeFileExclIfMissingMode(path, content, 0o644)?;
+    Ok(())
+}
 
 def mkdirIfMissing(raw: String): Result Void String =
     if (!isDir(raw) && !fileExists(raw)) mkdirAll(raw) else Ok(())
 
-def scaffoldProjectFiles(projDir: String, srcDir: String, pkgName: String, isLib: Bool): Result Void String =
-    if (isLib) {
-        let libEntry = pathJoin(srcDir, pkgName + ".sdr");
-        writeFileIfMissing(libEntry, "// " + pkgName + " library root module\n\npub def hello(name: String): String =\n    \"Hello, \" + name + \"!\"\n")?;
-        let testsDir = pathJoin(projDir, "tests");
-        mkdirAll(testsDir)?;
-        let specPath = pathJoin(testsDir, "spec.sdr");
-        writeFileIfMissing(specPath, "use " + pkgName + ".hello\nuse sys.io\nuse sys.proc\n\ndef main(): Void = {\n    if (hello(\"Sidra\") == \"Hello, Sidra!\") {\n        printLn(\"ok\")\n    } else {\n        sys.io.eprintLn(\"test failed\");\n        sys.proc.exit(1)\n    }\n}\n")
+def starterAgentsMd(pkgName: String): String =
+    "# AGENTS.md — " + pkgName + "\n\n"
+    + "This project is written in pure **Sidra** (`.sdr`). Run `sidra guide` for the up-to-date language reference and `sidra doc <module>` to inspect stdlib or module APIs before writing code.\n\n"
+    + "## Coding Conventions\n\n"
+    + "- Pure Sidra; prefer `for (i = 0, acc = seed) { ... continue(nextI, nextAcc) }` state loops and `for x in items { ... }` traversal. Zero `while` loops.\n"
+    + "- Canonical formatting: **2-space indentation** with same-line opening braces (`code {`).\n"
+    + "- Use explicit `use` imports, exhaustive `match`, `cell` / `@` / `<-` for local mutable state, and `pub opaque data` for invariant-bearing types.\n"
+    + "- Do not add `Mk` prefixes to ADT constructors.\n\n"
+    + "## Standard Workflow\n\n"
+    + "```sh\n"
+    + "sidra fmt --check             # check formatting (staged .sdr files are auto-formatted on commit)\n"
+    + "sidra check                   # fast typecheck & lint check\n"
+    + "sidra verify --check-wired .  # prove verified def contracts & confirm no orphan kernels\n"
+    + "sidra test                    # run tests (defaults to --contracts=check)\n"
+    + "```\n\n"
+    + "Resolve any `warning[deprecated]`, `warning[style]`, `warning[unused-result]`, or `warning[effect-accidental-l3]` reported by `sidra check`.\n"
+
+def preCommitHookScript(): String =
+    "#!/bin/sh\n"
+    + "# Managed by sidra init — auto-format cleanly staged .sdr files before commit.\n"
+    + "set -eu\n\n"
+    + "if ! command -v sidra >/dev/null 2>&1; then\n"
+    + "  exit 0\n"
+    + "fi\n\n"
+    + "REPO_ROOT=$(git rev-parse --show-toplevel)\n"
+    + "cd \"$REPO_ROOT\"\n\n"
+    + "if [ -z \"$(git diff --cached --name-only --diff-filter=ACMR)\" ]; then\n"
+    + "  exit 0\n"
+    + "fi\n\n"
+    + "# Pass 1 (strict preflight): verify every staged regular .sdr file has normal index tag 'H',\n"
+    + "# no symlinked parent directory components, no unstaged content/mode diff (respecting core.fileMode),\n"
+    + "# is a regular non-symlink worktree file, and matches the index blob OID exactly.\n"
+    + "git diff --cached -z --name-only --diff-filter=ACMR | xargs -0 sh -c '\n"
+    + "  set -eu\n"
+    + "  dirty=0\n"
+    + "  for file in \"$@\"; do\n"
+    + "    [ -n \"$file\" ] || continue\n"
+    + "    case \"$file\" in\n"
+    + "      *.sdr) ;;\n"
+    + "      *) continue ;;\n"
+    + "    esac\n"
+    + "    entry=$(GIT_LITERAL_PATHSPECS=1 git ls-files -v --stage -- \"$file\" | head -n 1)\n"
+    + "    if [ -z \"$entry\" ]; then\n"
+    + "      printf \"pre-commit: %s is missing from git index (left index and worktree untouched).\\n\" \"$file\" >&2\n"
+    + "      dirty=1\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    tag=$(printf \"%s\\n\" \"$entry\" | awk \"{print \\$1}\")\n"
+    + "    mode=$(printf \"%s\\n\" \"$entry\" | awk \"{print \\$2}\")\n"
+    + "    idx_oid=$(printf \"%s\\n\" \"$entry\" | awk \"{print \\$3}\")\n"
+    + "    if [ \"$mode\" != \"100644\" ] && [ \"$mode\" != \"100755\" ]; then\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    if [ \"$tag\" != \"H\" ]; then\n"
+    + "      printf \"pre-commit: %s has non-normal index flag (%s, e.g. assume-unchanged/skip-worktree); refusing to rewrite worktree.\\n\" \"$file\" \"$tag\" >&2\n"
+    + "      dirty=1\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    parent=\"$file\"\n"
+    + "    bad_parent=0\n"
+    + "    while :; do\n"
+    + "      case \"$parent\" in\n"
+    + "        */*)\n"
+    + "          parent=${parent%/*}\n"
+    + "          if [ -L \"./$parent\" ] || [ ! -d \"./$parent\" ]; then\n"
+    + "            printf \"pre-commit: %s traverses symlink or non-directory parent (%s); refusing to rewrite.\\n\" \"$file\" \"$parent\" >&2\n"
+    + "            bad_parent=1\n"
+    + "            break\n"
+    + "          fi\n"
+    + "          ;;\n"
+    + "        *) break ;;\n"
+    + "      esac\n"
+    + "    done\n"
+    + "    if [ \"$bad_parent\" -ne 0 ]; then\n"
+    + "      dirty=1\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    if [ ! -f \"./$file\" ] || [ -L \"./$file\" ]; then\n"
+    + "      printf \"pre-commit: %s is not a regular file in the worktree (left index and worktree untouched).\\n\" \"$file\" >&2\n"
+    + "      dirty=1\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    if ! GIT_LITERAL_PATHSPECS=1 git diff-files --quiet -- \"$file\"; then\n"
+    + "      printf \"pre-commit: %s has unstaged content or mode changes; stage or stash them before committing (left index and worktree untouched).\\n\" \"$file\" >&2\n"
+    + "      dirty=1\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    wt_oid=$(git hash-object --path=\"$file\" -- \"./$file\")\n"
+    + "    if [ \"$wt_oid\" != \"$idx_oid\" ]; then\n"
+    + "      printf \"pre-commit: %s has unstaged changes; stage or stash them before committing (left index and worktree untouched).\\n\" \"$file\" >&2\n"
+    + "      dirty=1\n"
+    + "    fi\n"
+    + "  done\n"
+    + "  exit \"$dirty\"\n"
+    + "' _\n\n"
+    + "# Pass 2 (format & re-stage): only runs after Pass 1 confirmed every staged regular .sdr file\n"
+    + "# is safe, non-symlinked across all path components, and matches its index blob & mode.\n"
+    + "git diff --cached -z --name-only --diff-filter=ACMR | xargs -0 sh -c '\n"
+    + "  set -eu\n"
+    + "  for file in \"$@\"; do\n"
+    + "    [ -n \"$file\" ] || continue\n"
+    + "    case \"$file\" in\n"
+    + "      *.sdr) ;;\n"
+    + "      *) continue ;;\n"
+    + "    esac\n"
+    + "    entry=$(GIT_LITERAL_PATHSPECS=1 git ls-files -v --stage -- \"$file\" | head -n 1)\n"
+    + "    mode=$(printf \"%s\\n\" \"$entry\" | awk \"{print \\$2}\")\n"
+    + "    idx_oid=$(printf \"%s\\n\" \"$entry\" | awk \"{print \\$3}\")\n"
+    + "    if [ \"$mode\" != \"100644\" ] && [ \"$mode\" != \"100755\" ]; then\n"
+    + "      continue\n"
+    + "    fi\n"
+    + "    [ -f \"./$file\" ] && [ ! -L \"./$file\" ] || continue\n"
+    + "    sidra fmt --write \"./$file\"\n"
+    + "    new_oid=$(git hash-object --path=\"$file\" -- \"./$file\")\n"
+    + "    if [ \"$new_oid\" != \"$idx_oid\" ]; then\n"
+    + "      GIT_LITERAL_PATHSPECS=1 git add -- \"$file\"\n"
+    + "      if [ \"$mode\" = \"100755\" ]; then\n"
+    + "        GIT_LITERAL_PATHSPECS=1 git update-index --chmod=+x -- \"$file\"\n"
+    + "      else\n"
+    + "        GIT_LITERAL_PATHSPECS=1 git update-index --chmod=-x -- \"$file\"\n"
+    + "      fi\n"
+    + "    fi\n"
+    + "  done\n"
+    + "' _\n"
+
+def canonPathForInit(p: String): String = {
+    let a = absPath(p);
+    let r = match hostRealpath(a) {
+        Some(rp) -> rp,
+        None -> {
+            let parent = pathDirname(a);
+            match hostRealpath(parent) {
+                Some(pr) -> pathJoin(pr, pathBasename(a)),
+                None -> a,
+            }
+        },
+    };
+    let fwd = toForwardSep(r);
+    if (strLen(fwd) > 1 && strEndsWith(fwd, "/")) strSlice(fwd, 0, strLen(fwd) - 1) else fwd
+}
+
+def resolveGitPathCanon(projDir: String, raw: String): String = {
+    let trimmed = strTrim(raw);
+    let full = if (isAbsPath(trimmed)) trimmed else pathJoin(projDir, trimmed);
+    canonPathForInit(full)
+}
+
+def installGitPreCommitHook(projDir: String): Result Void String = {
+    let projCanon = canonPathForInit(projDir);
+    let inGit = isOkResult(runCmdCapture("git", ["rev-parse", "--show-toplevel"], Nil, Some(projDir)));
+    let gitReady =
+        if (inGit) true
+        else isOkResult(runCmdCapture("git", ["init"], Nil, Some(projDir)));
+    if (!gitReady) {
+        Ok(())
     } else {
-        let mainEntry = pathJoin(srcDir, "main.sdr");
-        writeFileIfMissing(mainEntry, "def main(): Void =\n    printLn(\"Hello from " + pkgName + "!\")\n")
+        let topOpt = match runCmdCapture("git", ["rev-parse", "--show-toplevel"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let gitDirOpt = match runCmdCapture("git", ["rev-parse", "--git-dir"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let commonDirOpt = match runCmdCapture("git", ["rev-parse", "--git-common-dir"], Nil, Some(projDir)) {
+            Ok(s) -> Some(resolveGitPathCanon(projDir, s)),
+            Err(_) -> None,
+        };
+        let rawHookOpt = match runCmdCapture("git", ["rev-parse", "--git-path", "hooks/pre-commit"], Nil, Some(projDir)) {
+            Ok(s) -> {
+                let t = strTrim(s);
+                if (strLen(t) > 0) Some(resolveGitPathCanon(projDir, t)) else None
+            },
+            Err(_) -> None,
+        };
+        let expectedGitDir = pathJoin(projCanon, ".git");
+        let expectedHookPath = pathJoin(expectedGitDir, "hooks/pre-commit");
+        let isRepoRootEqProj = match topOpt { Some(t) -> t == projCanon, None -> false };
+        let isStandardWorkTree = match (gitDirOpt, commonDirOpt) {
+            (Some(gd), Some(cd)) -> gd == expectedGitDir && cd == expectedGitDir,
+            _ -> false,
+        };
+        let hasCustomHooksPath = isOkResult(runCmdCapture("git", ["config", "--show-origin", "--get", "core.hooksPath"], Nil, Some(projDir)));
+        let hookInProjectGitDir = match rawHookOpt { Some(hp) -> hp == expectedHookPath, None -> false };
+        let hookEntryKind = classifyLstatKind(hostLstatKind(expectedHookPath));
+        if (shouldInstallPreCommitHook(isRepoRootEqProj, isStandardWorkTree, hasCustomHooksPath, hookInProjectGitDir, hookEntryKind)) {
+            let hooksDir = pathDirname(expectedHookPath);
+            match classifyLstatKind(hostLstatKind(hooksDir)) {
+                FekMissing -> {
+                    mkdirAll(hooksDir)?;
+                    let _ = writeFileExclIfMissingMode(expectedHookPath, preCommitHookScript(), 0o755)?;
+                    Ok(())
+                },
+                FekDir -> {
+                    let _ = writeFileExclIfMissingMode(expectedHookPath, preCommitHookScript(), 0o755)?;
+                    Ok(())
+                },
+                _ -> {
+                    printLn("note: skipped pre-commit hook (hooks directory is not a regular directory)");
+                    Ok(())
+                },
+            }
+        } else {
+            if (hookEntryKind == FekMissing) {
+                if (!isRepoRootEqProj) {
+                    printLn("note: skipped pre-commit hook (target is inside a parent git repository)")
+                } else if (hasCustomHooksPath) {
+                    printLn("note: skipped pre-commit hook (core.hooksPath is configured)")
+                } else if (!isStandardWorkTree || !hookInProjectGitDir) {
+                    printLn("note: skipped pre-commit hook (git hooks path is outside project .git)")
+                }
+            } else if (hookEntryKind == FekSymlink) {
+                printLn("note: skipped pre-commit hook (existing pre-commit path is a symlink)")
+            };
+            Ok(())
+        }
     }
+}
+
+def hasDefaultEntryInSrcDir(srcDir: String, pkgName: String): Bool =
+    classifyLstatKind(hostLstatKind(pathJoin(srcDir, "main.sdr"))) == FekFile
+    || classifyLstatKind(hostLstatKind(pathJoin(srcDir, pkgName + ".sdr"))) == FekFile
+    || classifyLstatKind(hostLstatKind(pathJoin(srcDir, "app.sdr"))) == FekFile
+
+def inspectExistingTestsForInit(projDir: String, pkgName: String): (Bool, Bool) = {
+    let testsDir = pathJoin(projDir, "tests");
+    match classifyLstatKind(hostLstatKind(testsDir)) {
+        FekMissing -> (false, true),
+        FekDir -> {
+            let mf = emptyManifest(pkgName);
+            match discoverTestFiles(projDir, mf) {
+                Ok(Nil) -> (false, true),
+                Ok(Cons(_, _)) -> (true, true),
+                Err(msg) ->
+                    if (strStartsWith(msg, "no .sdr test files found")) (false, true)
+                    else (false, false),
+            }
+        },
+        _ -> (false, false),
+    }
+}
+
+def scaffoldProjectFiles(
+    projDir: String,
+    srcDir: String,
+    pkgName: String,
+    isLib: Bool,
+    manifestExisted: Bool
+): Result Void String = {
+    let hasEntry = hasDefaultEntryInSrcDir(srcDir, pkgName);
+    let targetEntryPath = if (isLib) pathJoin(srcDir, pkgName + ".sdr") else pathJoin(srcDir, "main.sdr");
+    let targetEntryKind = classifyLstatKind(hostLstatKind(targetEntryPath));
+    let createdEntry =
+        if (shouldCreateStarterEntry(manifestExisted, hasEntry)) {
+            let content =
+                if (isLib) "// " + pkgName + " library root module\n\npub def hello(name: String): String = \"Hello, \" + name + \"!\"\n"
+                else "def main(): Void = {\n  printLn(\"Hello from " + pkgName + "!\")\n}\n";
+            let wrote = writeFileExclIfMissingMode(targetEntryPath, content, 0o644)?;
+            match classifyRequiredPath(targetEntryKind, wrote) {
+                RpsCreated -> true,
+                RpsExistingFile -> false,
+                RpsBlocked -> Err("refusing to initialize: required entry path '" + targetEntryPath + "' is occupied by a non-regular entry or symlink")?,
+            }
+        } else {
+            false
+        };
+    let (hasExistingTest, testDiscoveryOk) = inspectExistingTestsForInit(projDir, pkgName);
+    if (shouldCreateStarterTest(manifestExisted, hasExistingTest, testDiscoveryOk)) {
+        let testsDir = pathJoin(projDir, "tests");
+        match classifyLstatKind(hostLstatKind(testsDir)) {
+            FekMissing -> mkdirAll(testsDir)?,
+            FekDir -> (),
+            _ -> Err("refusing to initialize: 'tests' path is not a regular directory")?,
+        };
+        let specPath = pathJoin(testsDir, "spec.sdr");
+        if (isLib && createdEntry) {
+            writeFileIfMissing(specPath, "use " + pkgName + ".hello\nuse sys.io\nuse sys.proc\n\ndef main(): Void = {\n  if (hello(\"Sidra\") == \"Hello, Sidra!\") {\n    printLn(\"ok\")\n  } else {\n    sys.io.eprintLn(\"test failed\");\n    sys.proc.exit(1)\n  }\n}\n")
+        } else {
+            writeFileIfMissing(specPath, "def main(): Void = {\n  printLn(\"ok\")\n}\n")
+        }
+    } else {
+        Ok(())
+    }
+}
 
 pub def cmdInit(args: List String): Result Void String = {
     let isLib = cell false;
@@ -2362,20 +2653,57 @@ pub def cmdInit(args: List String): Result Void String = {
     };
 
     let mfPath = pathJoin(projDir, "sidra.toml");
-    if (fileExists(mfPath)) {
-        Err("sidra.toml already exists in '" + projDir + "'")
-    } else {
-        let srcDir = pathJoin(projDir, "src");
-        mkdirAll(srcDir)?;
-        let mfContent =
-            "name = \"" + pkgName + "\"\n"
-            + "version = \"0.1.0\"\n\n"
-            + "[deps]\n";
-        writeFile(mfPath, mfContent)?;
-        writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
-        scaffoldProjectFiles(projDir, srcDir, pkgName, @isLib)?;
-        printLn("Initialized Sidra " + (if (@isLib) "library" else "package") + " '" + pkgName + "' in " + mfPath);
-        Ok(())
+    let mfKind = classifyLstatKind(hostLstatKind(mfPath));
+    match mfKind {
+        FekFile -> {
+            let rawMf = readFile(mfPath)?;
+            let mf = parseManifestToml(rawMf, pkgName)?;
+            let srcDir = pathJoin(projDir, mf.mfSrcDir);
+            writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
+            writeFileIfMissing(pathJoin(projDir, "AGENTS.md"), starterAgentsMd(mf.mfName))?;
+            scaffoldProjectFiles(projDir, srcDir, mf.mfName, @isLib, true)?;
+            installGitPreCommitHook(projDir)?;
+            printLn("Updated Sidra starter kit for '" + mf.mfName + "' (existing manifest and entry layout preserved) in " + projDir);
+            Ok(())
+        },
+        FekMissing -> {
+            let srcDir = pathJoin(projDir, "src");
+            let srcKind = classifyLstatKind(hostLstatKind(srcDir));
+            match srcKind {
+                FekMissing -> (),
+                FekDir -> (),
+                _ -> Err("refusing to initialize: 'src' path is not a regular directory")?,
+            };
+            let targetEntryPath = if (@isLib) pathJoin(srcDir, pkgName + ".sdr") else pathJoin(srcDir, "main.sdr");
+            let entryKindPre = classifyLstatKind(hostLstatKind(targetEntryPath));
+            if (entryKindPre != FekMissing && entryKindPre != FekFile) {
+                Err("refusing to initialize: required entry path '" + targetEntryPath + "' is occupied by a non-regular entry or symlink")
+            } else {
+                let mfContent =
+                    "name = \"" + pkgName + "\"\n"
+                    + "version = \"0.1.0\"\n\n"
+                    + "[deps]\n\n"
+                    + "[lints]\n"
+                    + "deprecated = \"warn\"\n"
+                    + "style = \"warn\"\n"
+                    + "unused-result = \"warn\"\n"
+                    + "effect-accidental-l3 = \"warn\"\n";
+                let mfCreated = writeFileExclIfMissingMode(mfPath, mfContent, 0o644)?;
+                match classifyRequiredPath(mfKind, mfCreated) {
+                    RpsBlocked -> Err("refusing to initialize: failed to create 'sidra.toml' exclusively (entry appeared or conflicted)"),
+                    _ -> {
+                        if (srcKind == FekMissing) mkdirAll(srcDir)?;
+                        scaffoldProjectFiles(projDir, srcDir, pkgName, @isLib, false)?;
+                        writeFileIfMissing(pathJoin(projDir, ".gitignore"), "build/\nsidra.local.toml\n")?;
+                        writeFileIfMissing(pathJoin(projDir, "AGENTS.md"), starterAgentsMd(pkgName))?;
+                        installGitPreCommitHook(projDir)?;
+                        printLn("Initialized Sidra " + (if (@isLib) "library" else "package") + " '" + pkgName + "' in " + mfPath);
+                        Ok(())
+                    },
+                }
+            }
+        },
+        _ -> Err("refusing to initialize: 'sidra.toml' is occupied by a non-regular entry or symlink"),
     }
 }
 
