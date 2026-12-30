@@ -4663,8 +4663,8 @@ def _submit_d1_rc_w4_w5(
         ),
         (
             "rc_rs_pause_resets_phase_to_zero",
-            "                    phase: nextPh,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    contractOk: s.contractOk && pinOk,",
-            "                    phase: 0,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    contractOk: s.contractOk && pinOk,",
+            "                    phase: nextPh,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    samePos: s.samePos,",
+            "                    phase: 0,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    samePos: s.samePos,",
         ),
         (
             "rc_rs_pause_clears_hitcap_and_skips",
@@ -4672,9 +4672,19 @@ def _submit_d1_rc_w4_w5(
             "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 1, false);",
         ),
         (
+            "rc_rs_unlink_keeps_detached_cursor",
+            "    let act = rcSweepCursorOnUnlink(cursorMatches, hasNext);",
+            "    let act = SucaKeepCursor;",
+        ),
+        (
             "rc_rs_same_class_pause_confirms_cls_gen",
-            "        SchPauseUnconfirmed -> s.clsConfirmedGen,",
-            "        SchPauseUnconfirmed -> rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen),",
+            "        ScpPauseBudget -> {\n            let pauseOk = hasPage && nextVis == s.sameVisited && nextVis <= lim;\n            RemoteSweepProtoState {\n                globalSeq: s.globalSeq,\n                pendingClass: s.pendingClass,\n                pendingSeq: s.pendingSeq,\n                clsGlobalSeq: s.clsGlobalSeq,\n                clsConfirmedGen: s.clsConfirmedGen,",
+            "        ScpPauseBudget -> {\n            let pauseOk = hasPage && nextVis == s.sameVisited && nextVis <= lim;\n            RemoteSweepProtoState {\n                globalSeq: s.globalSeq,\n                pendingClass: s.pendingClass,\n                pendingSeq: s.pendingSeq,\n                clsGlobalSeq: s.clsGlobalSeq,\n                clsConfirmedGen: rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen),",
+        ),
+        (
+            "rc_rs_same_class_reads_past_budget",
+            "            let readOk = nextVis == s.sameVisited + 1 && nextVis <= lim;",
+            "            let readOk = true;\n            let nextVis = s.sameVisited + 2;",
         ),
         (
             "rc_rs_phase2_confirms_global_cls_seq",

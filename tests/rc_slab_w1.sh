@@ -1170,9 +1170,105 @@ static void run_cross_class_sweep_case(int midpass) {
     free(w);
 }
 
+static MirrorRcPage *page_meta_of(void *payload) {
+    uintptr_t a = (uintptr_t)payload;
+    return (MirrorRcPage *)((a & ~(uintptr_t)4194303u) + 16384u + 64u * ((a & 4194303u) >> 14));
+}
+
+/* Exact pinned-cursor unlink regression for BOTH phase 1 (full -> partial) and
+   phase 2 (partial -> unlink): asserts that detaching the exact pinned cursor page
+   immediately follows its original `next_page` AND still harvests the tail page
+   before explicit trim (making a no-op rcSweepDetachCursorIfMatch abort immediately). */
+static void run_pinned_cursor_unlink_phase(int partial_phase) {
+    enum { kN = 81 };
+    void *p[kN * 8];
+    void *w[256];
+    for (int i = 0; i < kN * 8; i++) {
+        p[i] = rc_alloc(2040, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(p[i] != NULL);
+    }
+    if (partial_phase) {
+        for (int j = 0; j < kN - 1; j++) {
+            rc_free_raw(p[j * 8]);
+            p[j * 8] = NULL;
+        }
+    }
+    MirrorRcPage *tail = page_meta_of(p[1]);
+    void *rem_ptrs[8];
+    int rem_cnt = 0;
+    for (int i = partial_phase ? 1 : 0; i < 8; i++) {
+        rem_ptrs[rem_cnt++] = p[i];
+        p[i] = NULL;
+    }
+    SweepFreeArg arg = { rem_ptrs, rem_cnt };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, sweep_remote_free_worker, &arg) == 0);
+    pthread_join(th, NULL);
+
+    /* Exact offsets in RcThreadState (verified by t89):
+       remote_sweep_phase = 5376, remote_sweep_page = 5384. */
+    char *tls = (char *)__sdr_rc_tls;
+    assert(tls != NULL);
+    int32_t *phase_ptr = (int32_t *)(tls + 5376);
+    MirrorRcPage **page_ptr = (MirrorRcPage **)(tls + 5384);
+
+    int k = 0;
+    int want_phase = 1 + partial_phase;
+    while (*phase_ptr != want_phase && k < 128) {
+        w[k++] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[k - 1] != NULL);
+    }
+    assert(*phase_ptr == want_phase);
+    MirrorRcPage *pin = *page_ptr;
+    assert(pin != NULL);
+    void *orig_next = pin->next_page;
+    assert(orig_next != NULL);
+
+    int hit_j = -1;
+    for (int j = 1; j < kN - 1; j++) {
+        if (page_meta_of(p[j * 8 + 1]) == pin) {
+            hit_j = j;
+            break;
+        }
+    }
+    assert(hit_j > 0 && hit_j < kN - 1);
+
+    /* Detach the EXACT pinned cursor page from its current list. */
+    if (partial_phase) {
+        for (int i = 1; i < 8; i++) {
+            rc_free_raw(p[hit_j * 8 + i]);
+            p[hit_j * 8 + i] = NULL;
+        }
+    } else {
+        rc_free_raw(p[hit_j * 8]);
+        p[hit_j * 8] = NULL;
+    }
+    /* Cursor MUST immediately point at `orig_next`, never stay on the detached/moved page. */
+    assert((void *)(*page_ptr) == orig_next);
+
+    /* Finish the sweep round via class-30 allocations and verify tail reclamation BEFORE trim. */
+    for (; k < 256; k++) {
+        w[k] = rc_alloc(4088, pack_hdr(1, 0, RC_DESC_NOSCAN));
+        assert(w[k] != NULL);
+    }
+    assert(tail->remote_free == 0);
+    assert(rc_thread_needs_remote_trim() == 0);
+
+    for (int i = 0; i < kN * 8; i++) {
+        if (p[i]) rc_free_raw(p[i]);
+    }
+    for (int i = 0; i < k; i++) rc_free_raw(w[i]);
+    rc_thread_trim();
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+    assert(rc_segment_count() == 0);
+}
+
 static void test_cross_class_remote_sweep_cap_and_midpass(void) {
     run_cross_class_sweep_case(0);
     run_cross_class_sweep_case(1);
+    run_pinned_cursor_unlink_phase(0);
+    run_pinned_cursor_unlink_phase(1);
 
     /* 1. Strict tail progress behind 512 live pages in the SAME class:
           640 pages (3 segments) before release; releasing 128 tail pages and allocating
@@ -1303,8 +1399,9 @@ static void test_cross_class_remote_sweep_cap_and_midpass(void) {
     free(p2);
     free(p2_rem);
 
-    /* 3. Same-class alternating slot reuse with resident live heap (8 MiB = 2,048 class-30 pages):
-          Verifies exact slot reuse and zero segment growth via rcSameClassHarvestStep. */
+    /* 3. Same-class alternating slot reuse with resident live heap (8 MiB = 514 class-30 pages,
+          2,056 objects of 4,096 B slot size): verifies exact slot reuse and zero segment growth
+          via two-phase rcSameClassPreReadStep + rcSameClassPostReadStep. */
     const int kResN = 2048 + 8;
     void **res_objs = (void **)malloc((size_t)kResN * sizeof(void *));
     assert(res_objs != NULL);
@@ -1625,12 +1722,19 @@ extern int64_t rc_global_remote_free_seq(void);
 extern void *sdr_actor_spawn(void *(*init_fn)(void *), void *init_cls);
 extern void sdr_actor_stop(void *actor);
 extern void pal_real_advise(void *addr, size_t len, int32_t aggressive);
+extern int32_t pal_real_timedwait(void *cv, void *mu, int32_t ms);
 
 enum { kObjs = 8192 };
 static void *g_objs[kObjs];
 static atomic_int g_phase = 0;
 static atomic_int g_page_advice = 0;
+static atomic_int g_timed_waits = 0;
 static uintptr_t g_gate_page = 0;
+
+int32_t sdr_os_cond_timedwait_ms(void *cv, void *mu, int32_t ms) {
+    atomic_fetch_add(&g_timed_waits, 1);
+    return pal_real_timedwait(cv, mu, ms);
+}
 
 void sdr_os_vm_advise_release(void *addr, size_t len, int32_t aggressive) {
     if (len == 16384) {
@@ -1660,14 +1764,32 @@ static void *actor_init(void *unused) {
 }
 
 int main(void) {
+    /* 1. Verify hot local alloc/free reuse under unrelated multi-segment residency invokes
+          ZERO 16 KiB per-page OS advice calls (ProLocalEmpty contract). */
+    void *res[3072];
+    void *batch[64];
+    for (int i = 0; i < 3072; i++) res[i] = rc_alloc(2040, 1);
+    assert(rc_segment_count() >= 2);
+    int adv_before_local = atomic_load(&g_page_advice);
+    for (int r = 0; r < 200; r++) {
+        for (int i = 0; i < 64; i++) batch[i] = rc_alloc(4088, 1);
+        for (int i = 0; i < 64; i++) rc_free_raw(batch[i]);
+    }
+    assert(atomic_load(&g_page_advice) == adv_before_local);
+    for (int i = 0; i < 3072; i++) rc_free_raw(res[i]);
+    rc_thread_detach();
+    atomic_store(&g_page_advice, 0);
+    atomic_store(&g_timed_waits, 0);
+
+    /* 2. Actor concurrent-during-trim remote-free barrier test:
+          Pre-scan confirmation MUST trigger immediate follow-up trim strictly BEFORE any
+          timed wait (`g_timed_waits == 0`). */
     void *a = sdr_actor_spawn(actor_init, NULL);
     assert(a != NULL);
     for (int i = 0; i < 50000 && atomic_load(&g_phase) != 2; i++) usleep(100);
     assert(atomic_load(&g_phase) == 2);
-    /* Remotely release all 1,024 class-26 pages while actor is mid-trim on class 30. */
     for (int i = 0; i < kObjs; i++) rc_free_raw(g_objs[i]);
     atomic_store(&g_phase, 3);
-    /* Pre-scan confirmation must trigger immediate follow-up trim within 1s. */
     int ok = 0;
     for (int i = 0; i < 200; i++) {
         if (rc_segment_count() <= 1 && atomic_load(&g_page_advice) >= 1025) {
@@ -1677,6 +1799,7 @@ int main(void) {
         usleep(10000);
     }
     assert(ok && "actor failed to reclaim mid-trim concurrent remote frees");
+    assert(atomic_load(&g_timed_waits) == 0);
     sdr_actor_stop(a);
     rc_drop(a);
     rc_thread_detach();
@@ -1684,7 +1807,7 @@ int main(void) {
     return 0;
 }
 ACTTRIMEOF
-        "$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Dsdr_os_vm_advise_release=pal_real_advise -c runtime/sdr_pal.c -o "$TMP_DIR/pal_hook.o"
+        "$CC" $HOST_CC_TARGET -O2 -Iruntime/include -Dsdr_os_vm_advise_release=pal_real_advise -Dsdr_os_cond_timedwait_ms=pal_real_timedwait -c runtime/sdr_pal.c -o "$TMP_DIR/pal_hook.o"
         "$CC" $HOST_CC_TARGET -O2 -Wall -Wextra $HOST_PTHREAD "$TMP_DIR/actor_trim_concurrent_remote.c" "$TMP_DIR/pal_hook.o" "$RT_LIB" $HOST_CC_LIBS -o "$TMP_DIR/actor_trim_concurrent_remote"
         OUT_AT="$("$TMP_DIR/actor_trim_concurrent_remote")"
         if [ "$OUT_AT" != "ACTOR_CONCURRENT_TRIM_OK" ]; then

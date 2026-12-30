@@ -27483,7 +27483,8 @@ pub extern "sdr_a3_verify_layouts" def a3VerifyLayouts(
     __rtIndex(outArr, 33) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_cursor)) - thBase;
     __rtIndex(outArr, 34) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_rem)) - thBase;
     __rtIndex(outArr, 35) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_phase)) - thBase;
-    __rtIndex(outArr, 36) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_page)) - thBase;
+    __rtIndex(outArr, 36) <- __rtPtrToInt(__rtCellToPtr(th.has_empty_direct)) - thBase;
+    __rtIndex(outArr, 37) <- __rtPtrToInt(__rtCellToPtr(th.remote_sweep_page)) - thBase;
 
     pg.slot_size <- __rtIntToU16(4096);
     pg.capacity <- __rtIntToU16(65535);
@@ -27587,7 +27588,7 @@ typedef struct {
     int64_t remote_sweep_cursor;
     int64_t remote_sweep_rem;
     int32_t remote_sweep_phase;
-    int32_t pad_rs;
+    int32_t has_empty_direct;
     void *remote_sweep_page;
 } rc_thread_state_t;
 
@@ -27719,7 +27720,7 @@ int main(void) {
     void *fp = calloc(1, sizeof(rc_foreign_ptr_box_t));
     assert(pg && seg && lh && dc && th && td && fp);
 
-    int64_t out[37] = {0};
+    int64_t out[38] = {0};
     int64_t sum = sdr_a3_verify_layouts(pg, seg, lh, dc, th, td, fp, out);
     assert(sum == 4096 + 65535 + 123456789);
     assert(out[0] == 64 && out[0] == (int64_t)sizeof(rc_page_t));
@@ -27758,7 +27759,8 @@ int main(void) {
     assert(out[33] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_cursor));
     assert(out[34] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_rem));
     assert(out[35] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_phase));
-    assert(out[36] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_page));
+    assert(out[36] == (int64_t)offsetof(rc_thread_state_t, has_empty_direct));
+    assert(out[37] == (int64_t)offsetof(rc_thread_state_t, remote_sweep_page));
     free(pg); free(seg); free(lh); free(dc); free(th); free(td); free(fp);
     puts("FREESTANDING_A3_OK");
     return 0;

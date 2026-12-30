@@ -1271,45 +1271,60 @@ pub def rcRemoteSweepClassesPerStep(): Int = 4
 pub def rcRemoteSweepPagesPerStep(): Int = 16
 pub def rcRemoteSweepVisitedPagesPerStep(): Int = 32
 
-// Action for one iteration of same-class `full_pages[cls]` remote harvesting in `rcAllocSmallSlow`.
-pub data SameClassHarvestAction {
-    SchInspectPage,
-    SchCompleteConfirm,
-    SchPauseUnconfirmed,
+// Pre-read decision for one iteration of same-class `full_pages[cls]` remote harvesting.
+// Checked STRICTLY BEFORE reading `pg.remote_free` so total header loads never exceed `visitLimit`.
+pub data SameClassPreReadAction {
+    ScpReadHeader,
+    ScpCompleteConfirm,
+    ScpPauseBudget,
 } : Eq
 
-// Verified decision kernel for same-class `full_pages[cls]` remote harvesting:
-//   - Bounds inspected pages strictly by `visitLimit` and drained pages by `harvestLimit`.
-//   - Once a usable allocation slot has been obtained (`hasResult == true`), pauses immediately
-//     on the first page with `!pageHasRemote`, avoiding O(N) scans across resident live pages
-//     while still batch-reclaiming consecutive remotely-freed empty pages up to `visitLimit`/`harvestLimit`.
-//   - Permits confirming `remote_harvest_gen[cls]` (`SchCompleteConfirm`) iff `!hasPage`.
-pub verified def rcSameClassHarvestStep(
+pub verified def rcSameClassPreReadStep(
     hasPage: Bool,
-    hasResult: Bool,
-    pageHasRemote: Bool,
     visitedPages: Int,
     harvestedPages: Int,
     visitLimit: Int,
     harvestLimit: Int
-): SameClassHarvestAction
-    requires visitedPages >= 0 && harvestedPages >= 0
+): (SameClassPreReadAction, Int)
+    requires visitedPages >= 0 && visitedPages <= visitLimit
+    requires harvestedPages >= 0
     requires visitLimit >= 1 && visitLimit <= 1024
     requires harvestLimit >= 1 && harvestLimit <= visitLimit
+    ensures res -> match res {
+        (act, nextVisited) ->
+            nextVisited >= visitedPages && nextVisited <= visitLimit
+            && (!hasPage <==> act == ScpCompleteConfirm)
+            && ((hasPage && (visitedPages >= visitLimit || harvestedPages >= harvestLimit)) <==> act == ScpPauseBudget)
+            && ((hasPage && visitedPages < visitLimit && harvestedPages < harvestLimit) <==> act == ScpReadHeader)
+            && (act == ScpReadHeader ==> nextVisited == visitedPages + 1)
+            && (act != ScpReadHeader ==> nextVisited == visitedPages)
+    }
+= if (!hasPage) (ScpCompleteConfirm, visitedPages)
+  else if (visitedPages >= visitLimit || harvestedPages >= harvestLimit) (ScpPauseBudget, visitedPages)
+  else (ScpReadHeader, visitedPages + 1)
+
+// Post-read decision for same-class `full_pages[cls]` remote harvesting (called ONLY after `ScpReadHeader`):
+//   - If `pageHasRemote`: drain the page (`ScqDrainPage`).
+//   - Else if `hasResult`: already acquired a usable slot -> pause immediately (`ScqStopAfterResult`)
+//     without confirming `remote_harvest_gen[cls]` and without scanning remaining resident live pages.
+//   - Else: continue searching for a usable slot (`ScqSkipLiveContinue`).
+pub data SameClassPostReadAction {
+    ScqDrainPage,
+    ScqSkipLiveContinue,
+    ScqStopAfterResult,
+} : Eq
+
+pub verified def rcSameClassPostReadStep(
+    hasResult: Bool,
+    pageHasRemote: Bool
+): SameClassPostReadAction
     ensures r ->
-        (!hasPage <==> r == SchCompleteConfirm)
-        && ((hasPage && (visitedPages >= visitLimit || harvestedPages >= harvestLimit)) ==> r == SchPauseUnconfirmed)
-        && ((hasPage && hasResult && !pageHasRemote) ==> r == SchPauseUnconfirmed)
-        && ((r == SchInspectPage) <==> (
-            hasPage
-            && visitedPages < visitLimit
-            && harvestedPages < harvestLimit
-            && (!hasResult || pageHasRemote)
-        ))
-= if (!hasPage) SchCompleteConfirm
-  else if (visitedPages >= visitLimit || harvestedPages >= harvestLimit) SchPauseUnconfirmed
-  else if (hasResult && !pageHasRemote) SchPauseUnconfirmed
-  else SchInspectPage
+        (pageHasRemote <==> r == ScqDrainPage)
+        && ((!hasResult && !pageHasRemote) <==> r == ScqSkipLiveContinue)
+        && ((hasResult && !pageHasRemote) <==> r == ScqStopAfterResult)
+= if (pageHasRemote) ScqDrainPage
+  else if (hasResult) ScqStopAfterResult
+  else ScqSkipLiveContinue
 
 // Dual-budget continuation predicate for cross-class remote-free sweeping:
 // bounds BOTH total page headers visited (`visitedPages < visitLimit`) AND pages harvested
@@ -1341,13 +1356,6 @@ pub data SweepCursorOp {
 // Single-source-of-truth production transition kernel for one iteration inside size class `c`
 // of `rcSweepOtherClassesRemote` (executed verbatim by `runtime/src/rc_alloc.sdr` and
 // `verify/rc_remote_sweep_protocol.sdr`).
-// Returns `(nextPhase, cursorOp, nextVisited, confirmCls, classDone, hitCap)`:
-//   - `phase == 0` with `clsGlobalSeq == clsConfirmedGen`: skips class in O(1) with 0 visits.
-//   - `phase == 0` with `clsGlobalSeq != clsConfirmedGen`: enters `full_pages[c]` (`phase = 1`).
-//   - `phase == 1` with `!hasPage`: enters `partial_pages[c]` (`phase = 2`).
-//   - `phase == 2` with `!hasPage`: completes class (`phase = 0`, `confirmCls = true`, `classDone = true`).
-//   - `phase > 0` with `hasPage`: advances one page (`ScoAdvanceNext`, `nextVisited = visitedPages + 1`)
-//     iff both budgets allow, else pauses in place (`ScoKeepPinned`, `nextPhase == phase`, `hitCap = true`).
 pub verified def rcRemoteSweepClassTransition(
     phase: Int,
     clsGlobalSeq: Int,
@@ -1394,6 +1402,29 @@ pub verified def rcRemoteSweepClassTransition(
 } else {
     (phase, ScoKeepPinned, visitedPages, false, false, true)
 }
+
+// Cursor update action when an owned page `pg` is unlinked or moved out of its current list
+// (`rcMovePartialToFull`, `rcMoveFullToPartial`, `rcUnlinkOwnedPage`).
+pub data SweepUnlinkCursorAction {
+    SucaKeepCursor,
+    SucaFollowNext,
+    SucaReachListEnd,
+} : Eq
+
+// Single-source-of-truth production decision kernel for `rcSweepDetachCursorIfMatch`
+// (shared verbatim by `runtime/src/rc_alloc.sdr` and `verify/rc_remote_sweep_protocol.sdr`):
+// guarantees a detached/moved page never stays pinned as `t.remote_sweep_page`.
+pub verified def rcSweepCursorOnUnlink(
+    cursorMatches: Bool,
+    hasNextPage: Bool
+): SweepUnlinkCursorAction
+    ensures r ->
+        (!cursorMatches <==> r == SucaKeepCursor)
+        && ((cursorMatches && hasNextPage) <==> r == SucaFollowNext)
+        && ((cursorMatches && !hasNextPage) <==> r == SucaReachListEnd)
+= if (!cursorMatches) SucaKeepCursor
+  else if (hasNextPage) SucaFollowNext
+  else SucaReachListEnd
 
 // Start a new full 31-class remote-free sweep round or resume an active one.
 pub verified def rcRemoteSweepBeginOrContinue(
@@ -1466,26 +1497,75 @@ pub verified def rcRemoteTrimConfirmGen(preScanSeq: Int, prevConfirmedGen: Int):
         && (preScanSeq >= prevConfirmedGen ==> r == preScanSeq)
 = if (preScanSeq >= prevConfirmedGen) preScanSeq else prevConfirmedGen
 
-// Single-source-of-truth idle remote-trim predicate shared by pool workers, actors, and fibers.
+// Scope decision for thread-local idle trim (`rcTrimLocalPages` & idle worker/actor/fiber checks):
+//   - `TsNone`: no remote frees since confirmed snapshot, no unfinished sweep, and no locally
+//     emptied direct page -> O(1) zero-scan no-op regardless of resident live heap size.
+//   - `TsEmptyDirectOnly`: only locally emptied parked `direct_pages[0..30]` exist -> O(31)
+//     direct-slot scan without walking resident `full_pages` or non-direct `partial_pages`.
+//   - `TsFullScan`: explicit `forceFull`, new remote frees (`curGlobalSeq != confirmedGen`), or
+//     an unfinished cross-class sweep (`remClasses > 0`) -> full 31-class scan.
+pub data TrimScope {
+    TsNone,
+    TsEmptyDirectOnly,
+    TsFullScan,
+} : Eq
+
+pub verified def rcTrimScopeDecision(
+    forceFull: Bool,
+    confirmedGen: Int,
+    remClasses: Int,
+    curGlobalSeq: Int,
+    hasEmptyDirect: Bool
+): TrimScope
+    requires confirmedGen >= 0 && curGlobalSeq >= 0
+    requires remClasses >= 0 && remClasses <= 31
+    ensures r ->
+        ((forceFull || curGlobalSeq != confirmedGen || remClasses > 0) <==> r == TsFullScan)
+        && ((!forceFull && curGlobalSeq == confirmedGen && remClasses == 0 && hasEmptyDirect) <==> r == TsEmptyDirectOnly)
+        && ((!forceFull && curGlobalSeq == confirmedGen && remClasses == 0 && !hasEmptyDirect) <==> r == TsNone)
+= if (forceFull || curGlobalSeq != confirmedGen || remClasses > 0) TsFullScan
+  else if (hasEmptyDirect) TsEmptyDirectOnly
+  else TsNone
+
+// Single-source-of-truth idle trim predicate shared by pool workers, actors, and fibers.
 pub verified def rcRemoteTrimIsNeeded(
     ownedPageCount: Int,
     confirmedGen: Int,
     remClasses: Int,
-    curGlobalSeq: Int
+    curGlobalSeq: Int,
+    hasEmptyDirect: Bool
 ): Bool
     requires ownedPageCount >= 0 && confirmedGen >= 0 && curGlobalSeq >= 0
     requires remClasses >= 0 && remClasses <= 31
     ensures r ->
         (ownedPageCount == 0 ==> !r)
-        && (ownedPageCount > 0 ==> (r <==> (curGlobalSeq != confirmedGen || remClasses > 0)))
-= ownedPageCount > 0 && (curGlobalSeq != confirmedGen || remClasses > 0)
+        && (ownedPageCount > 0 ==> (r <==> (rcTrimScopeDecision(false, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone)))
+= ownedPageCount > 0
+    && rcTrimScopeDecision(false, confirmedGen, remClasses, curGlobalSeq, hasEmptyDirect) != TsNone
 
-// Decide whether returning a freed 16 KiB data page to a partially-used 4 MiB Segment
-// should invoke OS `madvise` page release (`vmReleasePages`).
-pub verified def rcPageShouldAdviseOnReturn(isTrimOrDetach: Bool, activeSegments: Int): Bool
+// Reclamation origin when returning an emptied 16 KiB data page back to its 4 MiB Segment.
+pub data PageReturnOrigin {
+    ProLocalEmpty,
+    ProRemoteReclaim,
+    ProTrimOrDetach,
+} : Eq
+
+// Decide whether returning an emptied 16 KiB data page to a partially-used 4 MiB Segment
+// should invoke OS `madvise` page release (`vmReleasePages`):
+//   - `ProLocalEmpty`: NEVER advises per-page (preserves hot local alloc/free reuse without
+//     syscall/soft-fault overhead even when unrelated live segments keep `activeSegments > 1`).
+//   - `ProTrimOrDetach`: ALWAYS advises (explicit trim, idle trim, or OS thread detach).
+//   - `ProRemoteReclaim`: advises when `activeSegments > 1` (reclaims cold cross-thread pages
+//     under multi-segment fragmentation while keeping single-segment loops syscall-free).
+pub verified def rcPageShouldAdviseOnReturn(origin: PageReturnOrigin, activeSegments: Int): Bool
     requires activeSegments >= 0
     ensures r ->
-        (isTrimOrDetach ==> r)
-        && ((!isTrimOrDetach && activeSegments <= 1) ==> !r)
-        && (r <==> (isTrimOrDetach || activeSegments > 1))
-= isTrimOrDetach || activeSegments > 1
+        (origin == ProLocalEmpty ==> !r)
+        && (origin == ProTrimOrDetach ==> r)
+        && ((origin == ProRemoteReclaim && activeSegments <= 1) ==> !r)
+        && ((origin == ProRemoteReclaim && activeSegments > 1) ==> r)
+= match origin {
+    ProLocalEmpty -> false,
+    ProTrimOrDetach -> true,
+    ProRemoteReclaim -> activeSegments > 1,
+}
