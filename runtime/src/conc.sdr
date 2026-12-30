@@ -157,6 +157,89 @@ pub data ActorEnqueueAction {
 pub def actorEnqueueDecision(stopRequested: Bool): ActorEnqueueAction =
     if (stopRequested) AeRejectStopped else AeAccept
 
+// Exponential backoff wait schedule for parked worker/actor/fiber idle slab trimming.
+// Returns `0` (indefinite wait) when the thread owns zero slab pages; otherwise doubles
+// from `initWaitMs` (250 ms) up to `maxWaitMs` (5,000 ms).
+pub def rcIdleTrimInitWaitMs(): Int = 250
+pub def rcIdleTrimMaxWaitMs(): Int = 5000
+
+pub verified def rcIdleTrimNextWaitMs(
+    hasOwnedPages: Bool,
+    curWaitMs: Int,
+    initWaitMs: Int,
+    maxWaitMs: Int
+): Int
+    requires initWaitMs >= 1 && maxWaitMs >= initWaitMs && maxWaitMs <= 60000
+    requires curWaitMs >= 0 && curWaitMs <= maxWaitMs
+    ensures r ->
+        (!hasOwnedPages <==> r == 0)
+        && (hasOwnedPages ==> (r >= initWaitMs && r <= maxWaitMs))
+        && ((hasOwnedPages && curWaitMs == 0) ==> r == initWaitMs)
+        && ((hasOwnedPages && curWaitMs > 0 && curWaitMs * 2 >= initWaitMs && curWaitMs * 2 <= maxWaitMs) ==> r == curWaitMs * 2)
+        && ((hasOwnedPages && curWaitMs > 0 && curWaitMs * 2 > maxWaitMs) ==> r == maxWaitMs)
+        && ((hasOwnedPages && curWaitMs > 0 && curWaitMs * 2 < initWaitMs) ==> r == initWaitMs)
+= if (!hasOwnedPages) 0
+    else if (curWaitMs <= 0) initWaitMs
+    else {
+        let doubled = curWaitMs * 2;
+        if (doubled > maxWaitMs) maxWaitMs
+        else if (doubled < initWaitMs) initWaitMs
+        else doubled
+    }
+
+// Unified scheduler idle-loop trim dispatch shared by pool workers, actors, and fibers:
+//   - Busy momentary empty queue (`!idleWaited`): ALWAYS returns `SitNone` so busy serial RPCs
+//     never release hot local `direct_pages` or run full-heap scans between messages.
+//   - Sustained idle (`idleWaited`, after waking from an actual idle wait with no new work):
+//     runs `SitSustainedFull` (`c_rc_thread_trim()`) up to 2 attempts so concurrent remote frees
+//     arriving mid-scan are reclaimed immediately without another wait cycle.
+pub data SchedIdleTrimAction {
+    SitNone,
+    SitSustainedFull,
+} : Eq
+
+pub verified def rcSchedIdleTrimAction(
+    idleWaited: Bool,
+    trimRetries: Int,
+    needsTrim: Bool
+): SchedIdleTrimAction
+    requires trimRetries >= 0
+    ensures r ->
+        (!needsTrim ==> r == SitNone)
+        && (!idleWaited ==> r == SitNone)
+        && ((idleWaited && trimRetries < 2 && needsTrim) ==> r == SitSustainedFull)
+        && ((idleWaited && trimRetries >= 2) ==> r == SitNone)
+= if (!idleWaited || !needsTrim) SitNone
+  else if (trimRetries < 2) SitSustainedFull
+  else SitNone
+
+// Final blocking wait deadline shared by BOTH fiber condvar wait AND fiber netpoll wait
+// (after re-reading `fiberNextTimerTimeoutMs()`):
+//   - `timerWaitMs == 0`: timer already due -> return `0` immediately (do not sleep).
+//   - `timerWaitMs < 0`: no pending timer; if `trimCapMs > 0` cap at `trimCapMs` (NEVER
+//     block indefinitely when the worker owns pages), else `-1` (indefinite wait).
+//   - `timerWaitMs > 0`: return `min(timerWaitMs, trimCapMs)` when `trimCapMs > 0` (NEVER
+//     delay an earlier timer and NEVER exceed `trimCapMs`), else `timerWaitMs`.
+pub verified def rcFiberEffectiveWaitMs(timerWaitMs: Int, trimCapMs: Int): Int
+    requires trimCapMs >= 0 && trimCapMs <= 60000
+    ensures r ->
+        (timerWaitMs == 0 ==> r == 0)
+        && ((timerWaitMs < 0 && trimCapMs == 0) ==> r == -1)
+        && ((timerWaitMs < 0 && trimCapMs > 0) ==> r == trimCapMs)
+        && ((timerWaitMs > 0 && trimCapMs == 0) ==> r == timerWaitMs)
+        && ((timerWaitMs > 0 && trimCapMs > 0 && trimCapMs < timerWaitMs) ==> r == trimCapMs)
+        && ((timerWaitMs > 0 && trimCapMs > 0 && trimCapMs >= timerWaitMs) ==> r == timerWaitMs)
+        && (trimCapMs > 0 ==> (r >= 0 && r <= trimCapMs))
+        && (timerWaitMs > 0 ==> (r > 0 && r <= timerWaitMs))
+= if (timerWaitMs == 0) 0
+  else if (timerWaitMs < 0) {
+      if (trimCapMs > 0) trimCapMs else -1
+  } else if (trimCapMs > 0 && trimCapMs < timerWaitMs) {
+      trimCapMs
+  } else {
+      timerWaitMs
+  }
+
 def getenvLit(name: String): Option Ptr = {
     let n = strLen(name);
     let buf: Cell Char = __rtAllocaArray(64);
@@ -2295,14 +2378,18 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         if (@gPoolWorkersStarting() > 0i32) gPoolWorkersStarting() <- @gPoolWorkersStarting() - 1i32;
 
         let idleSinceNs = cell 0;
-        let needTrim = cell false;
+        let idleWaited = cell false;
+        let trimRetries = cell 0;
+        let idleWaitMs = cell 0;
         let retired = cell false;
         for () {
             if (!@retired) {
                 match poolPopLocked() {
                     Some(t) -> {
                         idleSinceNs <- 0;
-                        needTrim <- true;
+                        idleWaited <- false;
+                        trimRetries <- 0;
+                        idleWaitMs <- 0;
                         let hasMore = match @gPoolQHead() { Some(_) -> true, None -> false };
                         if (hasMore) {
                             if (@gPoolIdleCount() > 0i32) {
@@ -2320,54 +2407,72 @@ def poolWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         executeTask(t);
                         c_mutex_lock(muPool())
                     },
-                    None ->
-                        if (@needTrim) {
-                            needTrim <- false;
-                            c_mutex_unlock(muPool());
-                            c_rc_thread_trim();
-                            c_mutex_lock(muPool())
-                        } else {
-                        let nowNs = c_time_mono_ns();
-                        if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
-                            if (@idleSinceNs == 0) {
-                                idleSinceNs <- nowNs
-                            } else if (nowNs - @idleSinceNs >= @gPoolIdleRetireNs()) {
-                                slot.active <- false;
-                                slot.in_use <- false;
-                                slot.idle <- false;
-                                slot.sched_word <- None;
-                                match @tlsWorkerWait() {
-                                    Some(tw) -> zeroWorkerWait(tw),
-                                    None -> (),
-                                };
-                                tlsWorkerWait() <- None;
-                                gPoolWorkersTotal() <- @gPoolWorkersTotal() - 1i32;
+                    None -> {
+                        let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                        match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
+                            SitSustainedFull -> {
+                                trimRetries <- @trimRetries + 1;
+                                idleWaitMs <- 0;
                                 c_mutex_unlock(muPool());
-                                tlsIsPoolWorker() <- false;
-                                c_rc_thread_detach();
-                                let _ = __rtAtomicFetchAdd(gPoolStatRetireCompleted(), 1, ordRelease());
-                                retired <- true
-                            }
-                        } else {
-                            idleSinceNs <- 0
-                        };
-                        if (!@retired) {
-                            slot.idle <- true;
-                            gPoolIdleCount() <- @gPoolIdleCount() + 1i32;
-                            match @gPoolWorkCv() {
-                                Some(workCv) ->
-                                    if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
-                                        let remNs = @gPoolIdleRetireNs() - (nowNs - @idleSinceNs);
-                                        let waitMs = if (remNs <= 0) 1i32 else deadlineRemMsClamped(remNs, 0);
-                                        let clampedMs = if (waitMs > 5000i32) 5000i32 else waitMs;
-                                        condTimedwaitIdleSlot(workCv, muPool(), slot, clampedMs)
-                                    } else {
-                                        condWaitIdleSlot(workCv, muPool(), slot)
-                                    },
-                                None -> (),
-                            }
+                                c_rc_thread_trim();
+                                c_mutex_lock(muPool())
+                            },
+                            SitNone -> {
+                                let nowNs = c_time_mono_ns();
+                                if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
+                                    if (@idleSinceNs == 0) {
+                                        idleSinceNs <- nowNs
+                                    } else if (nowNs - @idleSinceNs >= @gPoolIdleRetireNs()) {
+                                        slot.active <- false;
+                                        slot.in_use <- false;
+                                        slot.idle <- false;
+                                        slot.sched_word <- None;
+                                        match @tlsWorkerWait() {
+                                            Some(tw) -> zeroWorkerWait(tw),
+                                            None -> (),
+                                        };
+                                        tlsWorkerWait() <- None;
+                                        gPoolWorkersTotal() <- @gPoolWorkersTotal() - 1i32;
+                                        c_mutex_unlock(muPool());
+                                        tlsIsPoolWorker() <- false;
+                                        c_rc_thread_detach();
+                                        let _ = __rtAtomicFetchAdd(gPoolStatRetireCompleted(), 1, ordRelease());
+                                        retired <- true
+                                    }
+                                } else {
+                                    idleSinceNs <- 0
+                                };
+                                if (!@retired) {
+                                    let hasOwned = c_rc_thread_has_owned_pages() != 0i32;
+                                    let nextTrimWait = rcIdleTrimNextWaitMs(
+                                        hasOwned, @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
+                                    );
+                                    idleWaitMs <- nextTrimWait;
+                                    slot.idle <- true;
+                                    gPoolIdleCount() <- @gPoolIdleCount() + 1i32;
+                                    match @gPoolWorkCv() {
+                                        Some(workCv) ->
+                                            if (@gPoolWorkersTotal() > @gPoolCoreWorkers()) {
+                                                let remNs = @gPoolIdleRetireNs() - (nowNs - @idleSinceNs);
+                                                let waitMs = if (remNs <= 0) 1i32 else deadlineRemMsClamped(remNs, 0);
+                                                let clampedMs = if (waitMs > 5000i32) 5000i32 else waitMs;
+                                                let effMs =
+                                                    if (nextTrimWait > 0 && nextTrimWait < i32ToInt(clampedMs)) intToI32(nextTrimWait)
+                                                    else clampedMs;
+                                                condTimedwaitIdleSlot(workCv, muPool(), slot, effMs)
+                                            } else if (nextTrimWait > 0) {
+                                                condTimedwaitIdleSlot(workCv, muPool(), slot, intToI32(nextTrimWait))
+                                            } else {
+                                                condWaitIdleSlot(workCv, muPool(), slot)
+                                            },
+                                        None -> (),
+                                    };
+                                    idleWaited <- true;
+                                    trimRetries <- 0
+                                }
+                            },
                         }
-                        },
+                    },
                 };
                 continue()
             }
@@ -3383,6 +3488,9 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         a.state_box <- stBox;
         a.mut_ver <- @a.mut_ver + 1;
 
+        let idleWaited = cell false;
+        let trimRetries = cell 0;
+        let idleWaitMs = cell 0;
         let stopped = cell false;
         for () {
             if (!@stopped) {
@@ -3395,6 +3503,9 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                             Some(_) -> (),
                         };
                         a.mut_ver <- @a.mut_ver + 1;
+                        idleWaited <- false;
+                        trimRetries <- 0;
+                        idleWaitMs <- 0;
                         c_mutex_unlock(@a.mu);
 
                         let hCls = @msg.handler_cls;
@@ -3424,9 +3535,33 @@ def actorThreadMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         if (@a.stop_requested) {
                             stopped <- true
                         } else {
-                            a.waiters <- @a.waiters + 1i32;
-                            condWait(@a.cv, @a.mu);
-                            a.waiters <- @a.waiters - 1i32
+                            let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                            match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
+                                SitSustainedFull -> {
+                                    trimRetries <- @trimRetries + 1;
+                                    idleWaitMs <- 0;
+                                    c_mutex_unlock(@a.mu);
+                                    c_rc_thread_trim();
+                                    c_mutex_lock(@a.mu)
+                                },
+                                SitNone -> {
+                                    let nextTrimWait = rcIdleTrimNextWaitMs(
+                                        c_rc_thread_has_owned_pages() != 0i32,
+                                        @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
+                                    );
+                                    idleWaitMs <- nextTrimWait;
+                                    a.waiters <- @a.waiters + 1i32;
+                                    if (nextTrimWait > 0) {
+                                        let _ = condTimedwaitMs(@a.cv, @a.mu, intToI32(nextTrimWait));
+                                        ()
+                                    } else {
+                                        condWait(@a.cv, @a.mu)
+                                    };
+                                    a.waiters <- @a.waiters - 1i32;
+                                    idleWaited <- true;
+                                    trimRetries <- 0
+                                },
+                            }
                         },
                 };
                 continue()
@@ -4898,42 +5033,54 @@ def pollHandleReadyEvents(evBuf: Cell RtPollEvent, count: Int): Void = {
     wtFlushBatch(@wakeHead)
 }
 
-def fiberNetpollTryPoll(w: Cell FiberWorker, evBuf: Cell RtPollEvent, timeoutMs: Int, enterIdle: Bool): Int = {
+def fiberNetpollTryPoll(
+    w: Cell FiberWorker,
+    evBuf: Cell RtPollEvent,
+    nonBlocking: Bool,
+    trimCapMs: Int
+): (Int, Bool) = {
     let h = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
-    if (h <= 0) 0
+    if (h <= 0) (0, false)
     else match @gPollFnWait() {
-        None -> 0,
+        None -> (0, false),
         Some(waitFn) ->
-            if (!__rtAtomicCas(gNetpollActive(), 0i32, 1i32, ordSeqCst(), ordAcquire())) 0
+            if (!__rtAtomicCas(gNetpollActive(), 0i32, 1i32, ordSeqCst(), ordAcquire())) (0, false)
             else {
                 // Re-check work and earliest timer AFTER publishing `gNetpollActive = 1` (SeqCst)
                 // so a concurrent `fiberTimerInsertNode`, `workerLocalPush`, or `workerPinnedPush` cannot be missed.
+                // Merge the re-read timer deadline with `trimCapMs` via verified `rcFiberEffectiveWaitMs`
+                // so a positive idle-trim cap is never dropped to `-1` (indefinite wait) and an earlier
+                // timer is never delayed.
+                let safeCap =
+                    if (trimCapMs < 0) 0
+                    else if (trimCapMs > 60000) 60000
+                    else trimCapMs;
                 let effToMs =
-                    if (timeoutMs == 0) 0
-                    else fiberNextTimerTimeoutMs();
+                    if (nonBlocking) 0
+                    else rcFiberEffectiveWaitMs(fiberNextTimerTimeoutMs(), safeCap);
                 let doWait =
-                    if (timeoutMs == 0) true
+                    if (nonBlocking) true
                     else if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) != 0i32) false
                     else if (effToMs == 0) false
                     else !workerHasAvailableWork(w);
                 if (!doWait) {
                     __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
-                    0
+                    (0, false)
                 } else {
-                    let _ = enterIdle;
                     let n32 = callPollWait(waitFn, h, __rtCellToPtr(evBuf), intToI32(pollBatchCap()), effToMs);
                     __rtAtomicStore(gNetpollActive(), 0i32, ordRelease());
                     let n = i32ToInt(n32);
+                    let didBlock = !nonBlocking && n >= 0;
                     if (n > 0) {
                         pollHandleReadyEvents(evBuf, n);
-                        n
+                        (n, didBlock)
                     } else if (n < 0) {
                         // Hard poll failure (e.g. closed poller): avoid tight spin
                         if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32) {
                             c_thread_yield()
                         };
-                        0
-                    } else 0
+                        (0, false)
+                    } else (0, didBlock)
                 }
             },
     }
@@ -5803,7 +5950,7 @@ def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell S
     //    - Every 32 ticks (tick & 31 == 16): reserved pinned-queue turn (never shadowed by local!)
     let fairPick: Option (Cell SdrFiber) =
         if ((tick & 63) == 0) {
-            let _ = fiberNetpollTryPoll(w, evBuf, 0, false);
+            let _ = fiberNetpollTryPoll(w, evBuf, true, 0);
             fiberGlobalPopOne()
         } else if ((tick & 31) == 0) {
             fiberGlobalPopOne()
@@ -5820,7 +5967,7 @@ def workerFindWork(w: Cell FiberWorker, evBuf: Cell RtPollEvent): Option (Cell S
                 None -> match fiberGlobalPopBatch(w) {
                     Some(f) -> Some(f),
                     None -> {
-                        let polled = fiberNetpollTryPoll(w, evBuf, 0, false);
+                        let (polled, _) = fiberNetpollTryPoll(w, evBuf, true, 0);
                         let afterPoll =
                             if (polled > 0) {
                                 match workerLocalPop(w) {
@@ -5853,11 +6000,17 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
         let evBufRaw = callocOrAbort(pollBatchCap(), __rtSizeOf(dummyEv), "Sidra runtime error: out of memory allocating fiber poll buffer\n");
         let evBuf: Cell RtPollEvent = __rtPtrToCell(evBufRaw);
 
+        let idleWaited = cell false;
+        let trimRetries = cell 0;
+        let idleWaitMs = cell 0;
         let running = cell true;
         for () {
             if (@running) {
                 match workerFindWork(w, evBuf) {
                     Some(f) -> {
+                        idleWaited <- false;
+                        trimRetries <- 0;
+                        idleWaitMs <- 0;
                         fiberSwitchIn(w, f);
                         fiberPostSwitch(w, f)
                     },
@@ -5867,44 +6020,62 @@ def fiberWorkerMain(argOpt: Option Ptr): Option Ptr = match argOpt {
                         } else {
                             let _ = fiberTimersDrain(c_time_mono_ns());
                             if (!workerHasAvailableWork(w)) {
-                                c_rc_thread_trim();
-                                let toMs = fiberNextTimerTimeoutMs();
-                                if (toMs != 0) {
-                                    let netpollH = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
-                                    let didNetpoll =
-                                        if (netpollH > 0 && __rtAtomicLoad(gNetpollActive(), ordAcquire()) == 0i32) {
-                                            let _ = fiberNetpollTryPoll(w, evBuf, toMs, true);
-                                            true
-                                        } else false;
-                                    if (!didNetpoll) {
-                                        c_mutex_lock(muFiberSched());
-                                        let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), 1i32, ordSeqCst());
-                                        let slept = cell false;
-                                        if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
-                                            let toMs2 = fiberNextTimerTimeoutMs();
-                                            if (toMs2 != 0) {
-                                                match @gFiberWorkCv() {
-                                                    Some(cv) -> {
-                                                        if (toMs2 > 0) {
-                                                            let clamped = if (toMs2 > 2147483647) 2147483647i32 else intToI32(toMs2);
-                                                            let _ = c_mono_cond_timedwait_ms(cv, muFiberSched(), clamped);
-                                                            ()
-                                                        } else {
-                                                            c_mono_cond_wait(cv, muFiberSched())
-                                                        };
-                                                        let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
-                                                        c_mutex_unlock(muFiberSched());
-                                                        slept <- true
-                                                    },
-                                                    None -> (),
+                                let needsTrim = if (@idleWaited) c_rc_thread_needs_remote_trim() != 0i32 else false;
+                                match rcSchedIdleTrimAction(@idleWaited, @trimRetries, needsTrim) {
+                                    SitSustainedFull -> {
+                                        trimRetries <- @trimRetries + 1;
+                                        idleWaitMs <- 0;
+                                        c_rc_thread_trim()
+                                    },
+                                    SitNone -> {
+                                        let toMs = fiberNextTimerTimeoutMs();
+                                        if (toMs != 0) {
+                                            let trimWait = rcIdleTrimNextWaitMs(
+                                                c_rc_thread_has_owned_pages() != 0i32,
+                                                @idleWaitMs, rcIdleTrimInitWaitMs(), rcIdleTrimMaxWaitMs()
+                                            );
+                                            idleWaitMs <- trimWait;
+                                            let netpollH = __rtAtomicLoad(gNetpollHandle(), ordAcquire());
+                                            let didNetpoll =
+                                                if (netpollH > 0 && __rtAtomicLoad(gNetpollActive(), ordAcquire()) == 0i32) {
+                                                    let (_, waited) = fiberNetpollTryPoll(w, evBuf, false, trimWait);
+                                                    waited
+                                                } else false;
+                                            let slept = cell false;
+                                            if (!didNetpoll && __rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
+                                                c_mutex_lock(muFiberSched());
+                                                let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), 1i32, ordSeqCst());
+                                                if (__rtAtomicLoad(gFiberShuttingDown(), ordAcquire()) == 0i32 && !workerHasAvailableWork(w)) {
+                                                    let effWaitMs = rcFiberEffectiveWaitMs(fiberNextTimerTimeoutMs(), trimWait);
+                                                    if (effWaitMs != 0) {
+                                                        match @gFiberWorkCv() {
+                                                            Some(cv) -> {
+                                                                if (effWaitMs > 0) {
+                                                                    let clamped = if (effWaitMs > 2147483647) 2147483647i32 else intToI32(effWaitMs);
+                                                                    let _ = c_mono_cond_timedwait_ms(cv, muFiberSched(), clamped);
+                                                                    ()
+                                                                } else {
+                                                                    c_mono_cond_wait(cv, muFiberSched())
+                                                                };
+                                                                let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
+                                                                c_mutex_unlock(muFiberSched());
+                                                                slept <- true
+                                                            },
+                                                            None -> (),
+                                                        }
+                                                    }
+                                                };
+                                                if (!@slept) {
+                                                    let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
+                                                    c_mutex_unlock(muFiberSched())
                                                 }
+                                            };
+                                            if (didNetpoll || @slept) {
+                                                idleWaited <- true;
+                                                trimRetries <- 0
                                             }
-                                        };
-                                        if (!@slept) {
-                                            let _ = __rtAtomicFetchAdd(gFiberIdleWorkers(), -1i32, ordSeqCst());
-                                            c_mutex_unlock(muFiberSched())
                                         }
-                                    }
+                                    },
                                 }
                             }
                         }
