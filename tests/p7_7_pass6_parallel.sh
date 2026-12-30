@@ -654,7 +654,7 @@ data PairBox { val: Int }
 
 def gAcc: Cell Int = cell 0
 
-def runTopFor: Void =
+def runTopFor(): Void =
     for x in [10, 20, 12] {
         gAcc <- @gAcc + bumpFwd(x)
     }
@@ -669,7 +669,7 @@ def sccEven = (n, b) -> if (n <= 0) b.val else sccOdd(n - 1, PairBox { val: b.va
 def sccOdd = (n, b) -> if (n <= 0) b.val else sccEven(n - 1, PairBox { val: b.val + 1 })
 
 def main(): Void = {
-    let _ = runTopFor;
+    runTopFor();
     printLn(intToStr(@gAcc))
 }
 EOF
@@ -694,13 +694,13 @@ def bumpFwd = n -> {
     sccEven(n, PairBox { val: 0 })
 }
 
-def runTopFor: Void =
+def runTopFor(): Void =
     for x in [10, 20, 12] {
         gAcc <- @gAcc + bumpFwd(x)
     }
 
 def main(): Void = {
-    let _ = runTopFor;
+    runTopFor();
     printLn(intToStr(@gAcc))
 }
 EOF

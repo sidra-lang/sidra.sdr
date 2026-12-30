@@ -16,9 +16,10 @@ use loader.stdlib_sdri_kernel.{
 use stdlib_sdri.types.{interpFmtKindTag, interpFmtAlignIsNone}
 use ast.{
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
-    tyEffEmpty, isEffEmptyType, composeTypes, isModeLocalType, typeContainsConcreteLocal, stripAllModesDeep,
+    tyEffEmpty, isEffEmptyType, composeTypes, isModeLocalType, isModeVarName, typeContainsConcreteLocal, stripAllModesDeep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody, schemeTypeParams, listContainsStr, sortUniqueStrings, isFnScheme, typesEqual,
+    ConstraintSpec,
+    schemeBody, schemeTypeParams, schemeConstraints, listContainsStr, sortUniqueStrings, isFnScheme, typesEqual,
     addUniqueStr, ftvOrdered,
     assocLookup, findStrIndex, forEachZip, patBoundNames, patBindsName,
     LitInt, LitStr, LitBool, LitUnit,
@@ -31,7 +32,7 @@ use ast.{
     FmtKindDefault, FmtKindDebug, FmtKindHexLower, FmtKindHexUpper, FmtKindBin, FmtKindOct, FmtKindDec,
     FmtSpec, InterpPart, IpLit, IpExpr,
     ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
+    ExAbs, ExBin, ExUn, ExLet, ExLocalDef, ExLetElse, ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer, ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
     ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
     Plate, eachChild, anyChild, mapChildren
@@ -274,15 +275,78 @@ def composeCaptureRenames(
     listAppend(capRenameMap, updatedSaved)
 }
 
+def preparePolyLiftCaptures(
+    ctx: KCtx,
+    outerEnv: List (String, Scheme),
+    savedDirect: List (String, String),
+    allPolyForFvs: List (String, (String, List VarDecl, Scheme)),
+    savedRenames: List (String, String),
+    astRoot: Form,
+    initBound: List String
+): (List (VarDecl, VarDecl), List VarDecl, List (String, Scheme), List (String, String)) = {
+    let seenAstFv: Map String Bool = mapNew();
+    let rawAstFvs = cell Nil;
+    collectAstFreeLocals(outerEnv, allPolyForFvs, savedRenames, astRoot, initBound, seenAstFv, rawAstFvs);
+    let fvDeclsRev = cell Nil;
+    forEach(sortUniqueStrings(@rawAstFvs), fvn ->
+        forEach(assocLookup(outerEnv, fvn), fscm -> fvDeclsRev <- Cons(vds(fvn, fscm), @fvDeclsRev))
+    );
+    let fvDecls = listRev(@fvDeclsRev);
+    let capPairs = map(fvDecls, (fvd: VarDecl) -> (fvd, vds(".pfv" + intToStr(kUnique(ctx)), fvd.vscm)));
+    let capDecls = map(capPairs, (pair: (VarDecl, VarDecl)) -> { let (_, capVd) = pair; capVd });
+    let envWithCaps = foldl(capDecls, outerEnv, (acc, cvd: VarDecl) -> Cons((cvd.vname, cvd.vscm), acc));
+    let directWithCaps = foldl(capDecls, savedDirect, (acc, cvd: VarDecl) -> Cons((cvd.vname, ""), acc));
+    (capPairs, capDecls, envWithCaps, directWithCaps)
+}
+
+def verifyPolyLiftBodyClosed(
+    ctx: KCtx,
+    sp: Span,
+    clsFnId: String,
+    outerEnv: List (String, Scheme),
+    capDecls: List VarDecl,
+    extraParams: List VarDecl,
+    bodyTerm: TaggedTerm
+): Void = {
+    let boundNames = foldl(
+        extraParams,
+        map(capDecls, (vd: VarDecl) -> vd.vname),
+        (acc, vd: VarDecl) -> Cons(vd.vname, acc)
+    );
+    let seen: Map String Bool = mapNew();
+    let leaked = cell Nil;
+    collectFvWithBound(outerEnv, bodyTerm, boundNames, seen, leaked);
+    match @leaked {
+        Cons(fv, _) -> setKCtxErrOnce(
+            ctx,
+            formatSpanDiag("internal", sp, "internal error: lifted polymorphic local '" + clsFnId + "' retained uncaptured free local '" + fv + "'")
+        ),
+        Nil -> (),
+    }
+}
+
+def wrapPolyLiftCapLets(
+    pos: Span,
+    valPos: Span,
+    capPairs: List (VarDecl, VarDecl),
+    bodyTerm: TaggedTerm
+): TaggedTerm =
+    foldl(listRev(capPairs), bodyTerm, (acc, pair: (VarDecl, VarDecl)) -> {
+        let (origFvd, capVd) = pair;
+        tt(pos, acc.tscm, TmLet(capVd, tmVarS(valPos, origFvd.vscm, origFvd.vname), acc))
+    })
+
 def withSavedScope(ctx: KCtx, f: () -> a): a = {
     let savedEnv = @ctx.kLocalEnv;
     let savedDirect = @ctx.kLocalDirect;
     let savedPoly = @ctx.kPolyLifted;
+    let savedPolyNullary = @ctx.kPolyNullaryLifted;
     let savedRenames = @ctx.kLocalRenames;
     let res = f();
     ctx.kLocalEnv <- savedEnv;
     ctx.kLocalDirect <- savedDirect;
     ctx.kPolyLifted <- savedPoly;
+    ctx.kPolyNullaryLifted <- savedPolyNullary;
     ctx.kLocalRenames <- savedRenames;
     res
 }
@@ -293,6 +357,7 @@ def withExtendedLocals(ctx: KCtx, binds: List (String, Scheme), f: () -> a): a =
         ctx.kLocalEnv <- listAppend(binds, @ctx.kLocalEnv);
         ctx.kLocalDirect <- listAppend(map(bindNames, bn -> (bn, "")), @ctx.kLocalDirect);
         ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, bindNames);
+        ctx.kPolyNullaryLifted <- shadowPolyNames(@ctx.kPolyNullaryLifted, bindNames);
         ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, bindNames);
         f()
     })
@@ -302,6 +367,7 @@ def withDirectBinding(ctx: KCtx, vname: String, scm: Scheme, target: String, f: 
         ctx.kLocalEnv <- Cons((vname, scm), @ctx.kLocalEnv);
         ctx.kLocalDirect <- Cons((vname, target), @ctx.kLocalDirect);
         ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, [vname]);
+        ctx.kPolyNullaryLifted <- shadowPolyNames(@ctx.kPolyNullaryLifted, [vname]);
         ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, [vname]);
         f()
     })
@@ -399,6 +465,7 @@ pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool
         ctx.kLocalEnv <- @innerEnv;
         ctx.kLocalDirect <- @innerDirect;
         ctx.kPolyLifted <- shadowPolyNames(@ctx.kPolyLifted, @paramNames);
+        ctx.kPolyNullaryLifted <- shadowPolyNames(@ctx.kPolyNullaryLifted, @paramNames);
         ctx.kLocalRenames <- shadowStrPairs(@ctx.kLocalRenames, @paramNames);
         withStackBytesRegion(ctx, bodyForm.pos, () -> transformForm(ctx, bodyForm))
     });
@@ -472,11 +539,14 @@ def transformFormList(ctx: KCtx, fs: List Form): List TaggedTerm =
 def resolveDirectCallee(ctx: KCtx, calleeExpr: Expr): Option String = match calleeExpr {
     ExVar(n) ->
         if (n == "$builtin.withForeignPtr") Some("$builtin.withForeignPtr")
-        else match assocLookup(@ctx.kLocalEnv, n) {
-            None -> Some(n),
-            Some(_) -> match assocLookup(@ctx.kLocalDirect, n) {
-                Some(t) if (strLen(t) > 0) -> Some(t),
-                _ -> None,
+        else match assocLookup(@ctx.kPolyNullaryLifted, n) {
+            Some(_) -> None,
+            None -> match assocLookup(@ctx.kLocalEnv, n) {
+                None -> if (mapContains(ctx.kPolyNullaryVals, n)) None else Some(n),
+                Some(_) -> match assocLookup(@ctx.kLocalDirect, n) {
+                    Some(t) if (strLen(t) > 0) -> Some(t),
+                    _ -> None,
+                },
             },
         },
     _ -> None,
@@ -513,6 +583,15 @@ def collectAstFreeLocals(
         collectAstFreeLocals(localEnv, polyLifted, localRenames, b, boundNames, seen, outKeys)
     },
     ExLet(vd, val, body) -> {
+        let nextBound = Cons(vd.vname, boundNames);
+        let valBound = match val.node {
+            ExAbs(_, _, _, _) -> nextBound,
+            _ -> boundNames,
+        };
+        collectAstFreeLocals(localEnv, polyLifted, localRenames, val, valBound, seen, outKeys);
+        collectAstFreeLocals(localEnv, polyLifted, localRenames, body, nextBound, seen, outKeys)
+    },
+    ExLocalDef(vd, _, val, body) -> {
         let nextBound = Cons(vd.vname, boundNames);
         let valBound = match val.node {
             ExAbs(_, _, _, _) -> nextBound,
@@ -710,13 +789,7 @@ def isConceptValueMethod(ctx: KCtx, name: String): Bool =
     && !mapContains(ctx.kGlobalValSet, name)
     && match mapGet(ctx.kConceptMethods, name) {
         Some((cname, _)) -> match mapGet(ctx.kConceptReg, cname) {
-            Some(cinfo) -> match assocLookup(cinfo.methods, name) {
-                Some(mscm) -> match schemeBody(mscm) {
-                    TyArr(_, _, _, _) -> false,
-                    _ -> true,
-                },
-                None -> false,
-            },
+            Some(cinfo) -> mapContains(cinfo.nullaryMethods, name),
             None -> false,
         },
         None -> false,
@@ -1780,6 +1853,7 @@ def formNodesWithin(f: Form, limit: Int): Bool = {
 def collectFormBoundNames(f: Form, acc: Cell (List String)): Void = {
     match f.node {
         ExLet(vd, _, _) -> acc <- addUniqueStr(@acc, vd.vname),
+        ExLocalDef(vd, _, _, _) -> acc <- addUniqueStr(@acc, vd.vname),
         ExLetElse(pat, _, _, _) -> forEach(patBoundNames(pat, Nil), bn -> acc <- addUniqueStr(@acc, bn)),
         ExAbs(ps, _, _, _) -> forEach(ps, (p: VarDecl) -> acc <- addUniqueStr(@acc, p.vname)),
         ExStateFor(ps, _, _) -> forEach(ps, (p: VarDecl) -> acc <- addUniqueStr(@acc, p.vname)),
@@ -1956,6 +2030,11 @@ def rewriteMixedAbortsToExits(
             let nv = rewriteMixedAbortsToExits(ctx, val, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
             let nb = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, Cons(vd.vname, boundInner), exitsRev, okOut);
             Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, nv, nb) }
+        },
+        ExLocalDef(vd, isNullary, val, body) -> {
+            let nv = rewriteMixedAbortsToExits(ctx, val, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
+            let nb = rewriteMixedAbortsToExits(ctx, body, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, Cons(vd.vname, boundInner), exitsRev, okOut);
+            Form { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLocalDef(vd, isNullary, nv, nb) }
         },
         ExLetElse(pat, val, elseF, body) -> {
             let nv = rewriteMixedAbortsToExits(ctx, val, slotVarName, pidVarName, armParams, aliasParams, armParamTys, payTy, boundInner, exitsRev, okOut);
@@ -2570,7 +2649,15 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                             _ -> tmVarS(form.pos, tform, varName),
                         },
                     },
-                None -> match assocLookup(@ctx.kPolyLifted, varName) {
+                None -> match assocLookup(@ctx.kPolyNullaryLifted, varName) {
+                    Some((liftedFnId, fvDecls, _)) -> {
+                        let ren = @ctx.kLocalRenames;
+                        let fvArgs = map(fvDecls, (fvd: VarDecl) -> tmVarS(form.pos, fvd.vscm, resolveRenamedLocal(ren, fvd.vname)));
+                        let fvTys = map(fvDecls, (fvd: VarDecl) -> schemeBody(fvd.vscm));
+                        let callScm = ScmMono(TyArr(TyVoid, tyEffEmpty(), fvTys, schemeBody(tform)));
+                        tmDir(form.pos, tform, liftedFnId, callScm, fvArgs)
+                    },
+                    None -> match assocLookup(@ctx.kPolyLifted, varName) {
                     Some((liftedFnId, fvDecls, liftedScm)) -> match schemeBody(tform) {
                         TyArr(_, _, paramTys, retTy) -> {
                             let etaId = makeClsName(ctx, "poly_eta");
@@ -2588,11 +2675,14 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     None -> match assocLookup(@ctx.kLocalEnv, varName) {
                         Some(_) -> tmVarS(form.pos, tform, resolveRenamedLocal(@ctx.kLocalRenames, varName)),
                         None ->
-                            if (mapContains(ctx.kGlobalValSet, varName)) tmGlobS(form.pos, tform, varName)
+                            if (mapContains(ctx.kPolyNullaryVals, varName))
+                                tmDir(form.pos, tform, varName, ScmMono(TyArr(TyVoid, tyEffEmpty(), Nil, schemeBody(tform))), Nil)
+                            else if (mapContains(ctx.kGlobalValSet, varName)) tmGlobS(form.pos, tform, varName)
                             else if (isFnScheme(tform) && !isConceptValueMethod(ctx, varName))
                                 tt(form.pos, tform, etaWrapGlobalFn(ctx, form.pos, lookupDirectTarget(ctx, varName) ?? varName, tform))
                             else tmVarS(form.pos, tform, varName),
                     },
+                },
                 },
             }
         },
@@ -2639,6 +2729,61 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
             }
         },
 
+        ExLocalDef(vd, _, val, exp) -> {
+            let vname = vd.vname;
+            let scm = stripSchemeModes(vd.vscm);
+            let isAbsVal = match val.node { ExAbs(_, _, _, _) -> true, _ -> false };
+            let isPolyNonAbs =
+                !isAbsVal
+                && (any(schemeTypeParams(scm), tv -> !isModeVarName(tv))
+                    || any(schemeConstraints(scm), (c: ConstraintSpec) -> c.conceptName != "$builtin.Cap"));
+            if (isPolyNonAbs) {
+                let clsFnId = makeClsName(ctx, vname);
+                let parentFn = @ctx.kCurrentFn;
+                removeLiftedClosure(ctx, parentFn, clsFnId);
+
+                let outerEnv = @ctx.kLocalEnv;
+                let savedDirect = @ctx.kLocalDirect;
+                let savedPoly = @ctx.kPolyLifted;
+                let savedPolyNullary = @ctx.kPolyNullaryLifted;
+                let savedRenames = @ctx.kLocalRenames;
+                let allPolyForFvs = listAppend(savedPolyNullary, savedPoly);
+                // Non-lambda local `def x = rhs` does NOT bind `x` inside `rhs` (matches `loader.sdr` & `infer.sdr`),
+                // so occurrences of `x` in `rhs` refer to the outer binding and must be captured.
+                let rhsBound: List String = Nil;
+                let (capPairs, capDecls, envWithCaps, directWithCaps) = preparePolyLiftCaptures(
+                    ctx, outerEnv, savedDirect, allPolyForFvs, savedRenames, val, rhsBound
+                );
+                let fvTys = map(capDecls, (fvd: VarDecl) -> schemeBody(fvd.vscm));
+                let newBody = TyArr(TyVoid, tyEffEmpty(), fvTys, schemeBody(scm));
+                let liftedScm = match scm {
+                    ScmPoly(vs, _) -> ScmPoly(foldl(ftvOrdered(newBody), vs, addUniqueStr), newBody),
+                    ScmPolyConstrained(vs, cs, _) -> ScmPolyConstrained(foldl(ftvOrdered(newBody), vs, addUniqueStr), cs, newBody),
+                    ScmMono(_) -> ScmPoly(ftvOrdered(newBody), newBody),
+                    ScmSlot -> ScmMono(newBody),
+                };
+                let rawExpTerm = withSavedScope(ctx, () -> {
+                    ctx.kLocalEnv <- envWithCaps;
+                    ctx.kLocalDirect <- directWithCaps;
+                    ctx.kLocalRenames <- composeCaptureRenames(shadowStrPairs(savedRenames, rhsBound), capPairs);
+                    ctx.kCurrentFn <- clsFnId;
+                    let monoVal = Form { pos: val.pos, ty: ScmMono(schemeBody(val.ty)), annot: val.annot, node: val.node };
+                    let lbd = withStackBytesRegion(ctx, val.pos, () -> transformForm(ctx, monoVal));
+                    ctx.kCurrentFn <- parentFn;
+                    verifyPolyLiftBodyClosed(ctx, val.pos, clsFnId, outerEnv, capDecls, Nil, lbd);
+                    let _ = defineFn(ctx, clsFnId, val.pos, liftedScm, capDecls, Nil, lbd);
+                    ctx.kLocalEnv <- envWithCaps;
+                    ctx.kLocalDirect <- directWithCaps;
+                    ctx.kLocalRenames <- shadowStrPairs(savedRenames, [vname]);
+                    ctx.kPolyLifted <- shadowPolyNames(savedPoly, [vname]);
+                    ctx.kPolyNullaryLifted <- Cons((vname, (clsFnId, capDecls, liftedScm)), shadowPolyNames(savedPolyNullary, [vname]));
+                    transformForm(ctx, exp)
+                });
+                wrapPolyLiftCapLets(form.pos, val.pos, capPairs, rawExpTerm)
+            } else {
+                transformForm(ctx, Form { pos: form.pos, ty: form.ty, annot: form.annot, node: ExLet(vd, val, exp) })
+            }
+        },
         ExLet(vd, val, exp) -> {
             let vname = vd.vname;
             let scm = stripSchemeModes(vd.vscm);
@@ -2657,18 +2802,12 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                         let outerEnv = @ctx.kLocalEnv;
                         let savedDirect = @ctx.kLocalDirect;
                         let savedPoly = @ctx.kPolyLifted;
+                        let savedPolyNullary = @ctx.kPolyNullaryLifted;
                         let savedRenames = @ctx.kLocalRenames;
                         let initBound = foldl(ps, [vname], (acc, pvd: VarDecl) -> Cons(pvd.vname, acc));
-                        let seenAstFv: Map String Bool = mapNew();
-                        let rawAstFvs = cell Nil;
-                        collectAstFreeLocals(outerEnv, savedPoly, savedRenames, bd, initBound, seenAstFv, rawAstFvs);
-                        let fvDeclsRev = cell Nil;
-                        forEach(sortUniqueStrings(@rawAstFvs), fvn ->
-                            forEach(assocLookup(outerEnv, fvn), fscm -> fvDeclsRev <- Cons(vds(fvn, fscm), @fvDeclsRev))
+                        let (capPairs, capDecls, envWithCaps, directWithCaps) = preparePolyLiftCaptures(
+                            ctx, outerEnv, savedDirect, listAppend(savedPolyNullary, savedPoly), savedRenames, bd, initBound
                         );
-                        let fvDecls = listRev(@fvDeclsRev);
-                        let capPairs = map(fvDecls, (fvd: VarDecl) -> (fvd, vds(".pfv" + intToStr(kUnique(ctx)), fvd.vscm)));
-                        let capDecls = map(capPairs, (pair: (VarDecl, VarDecl)) -> { let (_, capVd) = pair; capVd });
                         let newBody = match capDecls {
                             Nil -> schemeBody(scm),
                             _ -> {
@@ -2682,21 +2821,20 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                             other -> other,
                         };
                         let rawExpTerm = withSavedScope(ctx, () -> {
-                            ctx.kLocalEnv <- foldl(capDecls, outerEnv, (acc, cvd: VarDecl) -> Cons((cvd.vname, cvd.vscm), acc));
-                            ctx.kLocalDirect <- foldl(capDecls, savedDirect, (acc, cvd: VarDecl) -> Cons((cvd.vname, ""), acc));
-                            ctx.kPolyLifted <- Cons((vname, (clsFnId, capDecls, liftedScm)), savedPoly);
+                            ctx.kLocalEnv <- envWithCaps;
+                            ctx.kLocalDirect <- directWithCaps;
+                            ctx.kPolyLifted <- Cons((vname, (clsFnId, capDecls, liftedScm)), shadowPolyNames(savedPoly, [vname]));
+                            ctx.kPolyNullaryLifted <- shadowPolyNames(savedPolyNullary, [vname]);
                             ctx.kLocalRenames <- composeCaptureRenames(shadowStrPairs(savedRenames, initBound), capPairs);
                             ctx.kCurrentFn <- clsFnId;
                             let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
                             ctx.kCurrentFn <- parentFn;
+                            verifyPolyLiftBodyClosed(ctx, val.pos, clsFnId, outerEnv, capDecls, lps, lbd);
                             let _ = defineFn(ctx, clsFnId, val.pos, liftedScm, listAppend(capDecls, lps), Nil, lbd);
-                            ctx.kLocalRenames <- savedRenames;
+                            ctx.kLocalRenames <- shadowStrPairs(savedRenames, [vname]);
                             transformForm(ctx, exp)
                         });
-                        foldl(listRev(capPairs), rawExpTerm, (acc, pair: (VarDecl, VarDecl)) -> {
-                            let (origFvd, capVd) = pair;
-                            tt(form.pos, acc.tscm, TmLet(capVd, tmVarS(val.pos, origFvd.vscm, origFvd.vname), acc))
-                        })
+                        wrapPolyLiftCapLets(form.pos, val.pos, capPairs, rawExpTerm)
                     },
                     _ -> transformForm(ctx, exp),
                 }

@@ -211,10 +211,7 @@ def gMap: Map String Int = {
 }
 def gMutBox: MutCellBox = MutCellBox(cell 33)
 
-def gSide1: Int = { printLn("side1"); 100 }
 def gPureBetween: Int = 6 * 7
-def gDepOnSide: Int = gSide1 + 5
-def gSide2: Int = { printLn("side2"); 200 }
 
 def sumDeep(n: Int): Int = if (n <= 0) 0 else n + sumDeep(n - 1)
 def gOverFuel: Int = sumDeep(5000)
@@ -241,7 +238,7 @@ def main(): Void = {
     let i32MinOk = i32ToInt(gI32MinDiv) == (-2147483648) && i32ToInt(gI32MinRem) == 0;
 
     printLn("mut=" + intToStr(@gCell) + ":" + intToStr(arrayGet(gArr, 1)) + ":" + intToStr(vg1) + ":" + intToStr(vecLen(gVec)) + ":" + intToStr(m1 + m2) + ":" + intToStr(b));
-    printLn("vals=" + intToStr(gPureBetween) + ":" + intToStr(gDepOnSide) + ":" + intToStr(gSide2) + ":" + intToStr(gOverFuel) + ":" + intToStr(gCondSafePanic));
+    printLn("vals=" + intToStr(gPureBetween) + ":" + intToStr(gOverFuel) + ":" + intToStr(gCondSafePanic));
     printLn("ov=" + boolToStr(iMinOk) + ":" + boolToStr(i32MinOk))
 }
 EOF
@@ -252,7 +249,7 @@ verify_ir "$TMP_DIR/neg_safe.ll"
 "$PYTHON" - "$TMP_DIR/neg_safe.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-for name in ["gCell", "gArr", "gVec", "gMap", "gMutBox", "gSide1", "gDepOnSide", "gSide2", "gOverFuel", "gIntMinDiv", "gI32MinDiv"]:
+for name in ["gCell", "gArr", "gVec", "gMap", "gMutBox", "gOverFuel", "gIntMinDiv", "gI32MinDiv"]:
     assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+global\b', ir), f"{name} MUST stay writable global!"
 for name in ["gPureBetween", "gCondSafePanic"]:
     assert re.search(rf'@__gval_[^\s=]*{name}\s*=\s*(?:internal|hidden)\s+constant\b', ir), f"{name} should be constant!"
@@ -261,10 +258,8 @@ PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/neg_safe.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/neg_safe$EXE_EXT"
 
-EXP_NEG="side1
-side2
-mut=15:99:12:2:45:34
-vals=42:105:200:12502500:77
+EXP_NEG="mut=15:99:12:2:45:34
+vals=42:12502500:77
 ov=true:true"
 
 assert_eq "neg_safe_o2" "$EXP_NEG" "$("$TMP_DIR/neg_safe$EXE_EXT")"
@@ -782,11 +777,7 @@ cat > "$TMP_DIR/init_order.sdr" << 'EOF'
 use std.str.intToStr
 
 def readLater(): Int = later
-def observeLater(): Int = {
-    let a = readLater();
-    printLn(intToStr(a));
-    a
-}
+def observeLater(): Int = readLater()
 
 def gObserve: Int = observeLater()
 def later: Int = 42
@@ -810,8 +801,7 @@ PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/init_order.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_o2$EXE_EXT"
 "$ABS_SIDRA_BIN" -O0 --no-cache "$TMP_DIR/init_order.sdr" -o "$TMP_DIR/init_order_o0$EXE_EXT"
-EXP_ORDER="0
-0:42:50"
+EXP_ORDER="0:42:50"
 assert_eq "init_order_o2" "$EXP_ORDER" "$("$TMP_DIR/init_order_o2$EXE_EXT")"
 assert_eq "init_order_o0" "$EXP_ORDER" "$("$TMP_DIR/init_order_o0$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
@@ -841,50 +831,46 @@ PYEOF
 assert_eq "init_order_boxed_o2" "0:60" "$("$TMP_DIR/init_order_boxed_o2$EXE_EXT")"
 assert_eq "init_order_boxed_o0" "0:60" "$("$TMP_DIR/init_order_boxed_o0$EXE_EXT")"
 
-# Also check conservative halt of later constant baking after user extern / closure call
+# Calling extern FFI or concurrent spawn in a parameterless def is rejected by nullary purity
 cat > "$TMP_DIR/init_order_extern.sdr" << 'EOF'
 use std.str.intToStr
 pub extern "p86_ext_cb_check" def extCheck(): Int
-
-pub extern "p86_read_cb_later" def readCbLater(): Int = cbLater
-
 def gExtFirst: Int = extCheck()
-def cbLater: Int = 77
-
-def main(): Void = printLn(intToStr(gExtFirst) + ":" + intToStr(cbLater))
+def main(): Void = printLn(intToStr(gExtFirst))
 EOF
-"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_extern.sdr" -o "$TMP_DIR/init_order_extern.ll"
-verify_ir "$TMP_DIR/init_order_extern.ll"
-"$PYTHON" - "$TMP_DIR/init_order_extern.ll" << 'PYEOF'
-import re, sys
-ir = open(sys.argv[1], encoding="utf-8").read()
-assert re.search(r'@__gval_[^\s=]*cbLater\s*=\s*(?:internal|hidden)\s+global\b', ir), "cbLater after user extern + @c_export MUST remain runtime global!"
-PYEOF
+set +e
+EXT_PUR_ERR="$("$ABS_SIDRA_BIN" check --no-cache "$TMP_DIR/init_order_extern.sdr" 2>&1)"
+EXT_PUR_RC=$?
+set -e
+if [ "$EXT_PUR_RC" -eq 0 ] || ! printf '%s' "$EXT_PUR_ERR" | grep -q "error\[purity\]"; then
+    echo "FAIL [init_order_extern_purity]: expected error[purity], got rc=$EXT_PUR_RC: $EXT_PUR_ERR" >&2
+    exit 1
+fi
 
-# Closure passed to spawn (await(spawn(() -> observeLater()))) must trace cls.clsEntry and preserve later init order
-cat > "$TMP_DIR/init_order_spawn.sdr" << 'EOF'
+# Pure higher-order closure call (applyThunk(() -> observeLater())) must trace cls.clsEntry and preserve later init order
+cat > "$TMP_DIR/init_order_closure.sdr" << 'EOF'
 use std.str.intToStr
-use std.conc.{spawn, await}
 
 def observeLater(): Int = later
-def first: Int = await(spawn(() -> observeLater()))
+def applyThunk(f: () -> Int): Int = f()
+def first: Int = applyThunk(() -> observeLater())
 def later: Int = 42
 
 def main(): Void = printLn(intToStr(first) + ":" + intToStr(later))
 EOF
 
-"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_spawn.sdr" -o "$TMP_DIR/init_order_spawn.ll"
-verify_ir "$TMP_DIR/init_order_spawn.ll"
-"$PYTHON" - "$TMP_DIR/init_order_spawn.ll" << 'PYEOF'
+"$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/init_order_closure.sdr" -o "$TMP_DIR/init_order_closure.ll"
+verify_ir "$TMP_DIR/init_order_closure.ll"
+"$PYTHON" - "$TMP_DIR/init_order_closure.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1], encoding="utf-8").read()
-assert re.search(r'@__gval_[^\s=]*later\s*=\s*(?:internal|hidden)\s+global\b', ir), "later observed via spawn(cls) MUST remain internal/hidden global!"
+assert re.search(r'@__gval_[^\s=]*later\s*=\s*(?:internal|hidden)\s+global\b', ir), "later observed via closure MUST remain internal/hidden global!"
 PYEOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/init_order_spawn.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_spawn_o2$EXE_EXT"
-"$ABS_SIDRA_BIN" -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/init_order_spawn.sdr" -o "$TMP_DIR/init_order_spawn_o0$EXE_EXT"
-assert_eq "init_order_spawn_o2" "0:42" "$("$TMP_DIR/init_order_spawn_o2$EXE_EXT")"
-assert_eq "init_order_spawn_o0" "0:42" "$("$TMP_DIR/init_order_spawn_o0$EXE_EXT")"
+    -x ir "$TMP_DIR/init_order_closure.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/init_order_closure_o2$EXE_EXT"
+"$ABS_SIDRA_BIN" -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/init_order_closure.sdr" -o "$TMP_DIR/init_order_closure_o0$EXE_EXT"
+assert_eq "init_order_closure_o2" "0:42" "$("$TMP_DIR/init_order_closure_o2$EXE_EXT")"
+assert_eq "init_order_closure_o0" "0:42" "$("$TMP_DIR/init_order_closure_o0$EXE_EXT")"
 
 # ---------------------------------------------------------------------------
 # 9. P0-2 Regression: `@.rodata.N` Collision Avoidance with `extern ".rodata.0"`
@@ -999,15 +985,11 @@ assert_eq "cgu_flip_1" "50" "$("$TMP_DIR/cgu_flip/app1$EXE_EXT")"
 
 # Flip gSharedVal from baked constant (42) to runtime-initialized (same Int type!) without touching reader.sdr
 cat > "$TMP_DIR/cgu_flip/src/defs.sdr" << 'EOF'
-pub def gSharedVal: Int = {
-    printLn("init-rt");
-    99
-}
+def sumDeep(n: Int): Int = if (n <= 0) 0 else n + sumDeep(n - 1)
+pub def gSharedVal: Int = if (sumDeep(5000) > 0) 99 else 0
 EOF
 (cd "$TMP_DIR/cgu_flip" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/cgu_flip_cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cgu_flip/app2$EXE_EXT")
-EXP_FLIP2="init-rt
-107"
-assert_eq "cgu_flip_2" "$EXP_FLIP2" "$("$TMP_DIR/cgu_flip/app2$EXE_EXT")"
+assert_eq "cgu_flip_2" "107" "$("$TMP_DIR/cgu_flip/app2$EXE_EXT")"
 
 # ---------------------------------------------------------------------------
 # 12. P1-2 Regression: 600-Element Wide Tuple Intermediate -> Scalar Int Aborts (>512 Nodes)
@@ -1183,12 +1165,11 @@ for depth in (29, 30, 31):
         )
         rc_src = (
             "use std.str.intToStr\n"
-            "use std.conc.{mvarNew, mvarTake}\n"
             f"data Root {{ Leaf(Int), Pair({fields}) }}\n"
             f"data A {{ NodeA(B, {t_str}) }}\n"
             "data B { NodeB(A, Root) }\n"
             "def build(n: Int): Root = if (n <= 0) Leaf(7) else build(n - 1)\n"
-            "def g: Root = build(mvarTake(mvarNew(3)))\n"
+            "def g: Root = { let c = cell 3; build(@c) }\n"
             "def main(): Void = match g { Leaf(x) -> printLn(intToStr(x)), Pair(_, _) -> printLn(\"0\") }\n"
         )
         open(os.path.join(tmp, f"w3_scc_ct_{depth}_{tag}.sdr"), "w", encoding="utf-8").write(ct_src)

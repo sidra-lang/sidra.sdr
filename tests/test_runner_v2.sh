@@ -583,8 +583,8 @@ pub def counter: Cell Int = cell 0
 EOF
 cat > "$P8_STATE/tests/a.sdr" << 'EOF'
 use iso_state.counter
-def initA: Int = { counter <- 1; 42 }
-def main(): Void = { assert(initA == 42); assert(@counter == 1); printLn("RUN:ISO_A") }
+extern init def initA(): Void = { counter <- 1 }
+def main(): Void = { assert(@counter == 1); printLn("RUN:ISO_A") }
 EOF
 cat > "$P8_STATE/tests/b.sdr" << 'EOF'
 use iso_state.counter

@@ -1,0 +1,307 @@
+// Verified Pure Decision, Scope-Substitution, Slot-Projection, Cell-Store,
+// Calling-Convention & Monotone-Worklist Kernels for Parameterless `def` (`infer.nullary_kernel`).
+//
+// Zero internal module dependencies so standalone cold SMT + mutant verification runs in
+// milliseconds while remaining directly wired into `infer.sdr` and `core/pipeline.sdr`
+// as the single source of truth.
+
+use std.list
+
+/// Verified purity verdict for parameterless `def foo[: T] = expr` (top-level, local, or concept instance).
+/// (Algebraic effect rows `/ Eff` are enforced by the effect typechecker with `error[effect]`.)
+pub data NullaryPurityVerdict {
+    NpvOk,
+    NpvImpureIo,
+    NpvImpureMutGlobal,
+    NpvImpureMutOuter,
+    NpvImpureUnknownCall,
+    NpvPolyMutableContainer,
+} : Eq
+
+/// Single source of truth deciding whether a parameterless `def` satisfies Sidra's purity &
+/// value-restriction rules.
+pub verified def decideNullaryPurity(
+    hasIoOrExtern: Bool,
+    mutatesGlobal: Bool,
+    mutatesOuterLocal: Bool,
+    callsUnknownClosure: Bool,
+    isPoly: Bool,
+    hasMutContainerType: Bool
+): NullaryPurityVerdict
+    ensures r ->
+        (hasIoOrExtern ==> r == NpvImpureIo)
+        && ((!hasIoOrExtern && mutatesGlobal) ==> r == NpvImpureMutGlobal)
+        && ((!hasIoOrExtern && !mutatesGlobal && mutatesOuterLocal) ==> r == NpvImpureMutOuter)
+        && ((!hasIoOrExtern && !mutatesGlobal && !mutatesOuterLocal && callsUnknownClosure) ==> r == NpvImpureUnknownCall)
+        && ((!hasIoOrExtern && !mutatesGlobal && !mutatesOuterLocal && !callsUnknownClosure && isPoly && hasMutContainerType) ==> r == NpvPolyMutableContainer)
+        && (r == NpvOk <==> (!hasIoOrExtern && !mutatesGlobal && !mutatesOuterLocal && !callsUnknownClosure && !(isPoly && hasMutContainerType)))
+= if (hasIoOrExtern) NpvImpureIo
+  else if (mutatesGlobal) NpvImpureMutGlobal
+  else if (mutatesOuterLocal) NpvImpureMutOuter
+  else if (callsUnknownClosure) NpvImpureUnknownCall
+  else if (isPoly && hasMutContainerType) NpvPolyMutableContainer
+  else NpvOk
+
+/// Scope-aware origin mask base seeding for instantiating a callee of scope `calleeScope`:
+///   - bits 0..7:  parameter slots 0..7 of `atomScope`
+///   - bit 8 (256): overflow param (>= 8) or outer local
+///   - bit 9 (512): pre-existing global mutable state
+///
+/// Guarantees:
+/// 1. When `atomScope != calleeScope` (outer lexical capture or global `atomScope == 0`),
+///    ALL bits of `rawOrig` are preserved verbatim (`r == rawOrig`), even on zero-arg calls.
+/// 2. When `atomScope == calleeScope`, bit 9 (global `512`) is ALWAYS preserved unconditionally,
+///    bit 8 (`256`) is substituted with `overflowArgOrig` (or preserved if `!substOverflow`),
+///    and callee parameter bits 0..7 are cleared in the seed so only explicit per-slot
+///    substitution via `projectSelectedSlotOrigin` populates them.
+pub verified def seedScopedOriginSubst(
+    rawOrig: Int,
+    atomScope: Int,
+    calleeScope: Int,
+    substOverflow: Bool,
+    overflowArgOrig: Int
+): Int
+    requires 0 <= rawOrig && rawOrig < 1024
+    requires atomScope >= 0
+    requires calleeScope > 0
+    requires 0 <= overflowArgOrig && overflowArgOrig < 1024
+    ensures r ->
+        0 <= r && r < 1024
+        && ((atomScope != calleeScope) ==> r == rawOrig)
+        && (((rawOrig & 512) != 0) ==> ((r & 512) != 0))
+        && ((atomScope == calleeScope) ==> (
+            (((r & 512) != 0) <==> (((rawOrig & 512) != 0) || (substOverflow && ((rawOrig & 256) != 0) && ((overflowArgOrig & 512) != 0))))
+            && ((!substOverflow) ==> ((((r & 256) != 0) <==> ((rawOrig & 256) != 0)) && ((r & 255) == 0)))
+            && ((substOverflow && ((rawOrig & 256) == 0)) ==> (((r & 256) == 0) && ((r & 255) == 0)))
+            && ((substOverflow && ((rawOrig & 256) != 0)) ==> (r == ((rawOrig & 512) | overflowArgOrig)))
+        ))
+= if (atomScope != calleeScope) rawOrig
+  else {
+      let gBit = rawOrig & 512;
+      let ovPart =
+          if ((rawOrig & 256) != 0) {
+              if (substOverflow) overflowArgOrig else 256
+          } else 0;
+      gBit | ovPart
+  }
+
+/// Exact per-slot projection of a single call argument's 10-bit origin mask (`argOrig`) into
+/// an accumulated write, callback-arg, or return-alias origin mask (`accOrig`).
+/// - Slots 0..7 are selected strictly by bit `slotIdx` of `slotMask`.
+/// - Slots >= 8 are selected strictly by `overflowSelected`.
+/// - Unselected slots never modify `accOrig` (read-only slots never leak writes; non-returned
+///   slots never invent return aliases).
+pub verified def projectSelectedSlotOrigin(
+    slotIdx: Int,
+    slotMask: Int,
+    overflowSelected: Bool,
+    argOrig: Int,
+    accOrig: Int
+): Int
+    requires 0 <= slotIdx
+    requires 0 <= slotMask && slotMask < 256
+    requires 0 <= argOrig && argOrig < 1024
+    requires 0 <= accOrig && accOrig < 1024
+    ensures r ->
+        0 <= r && r < 1024
+        && (r & accOrig) == accOrig
+        && ((slotIdx < 8 && (((slotMask >>> slotIdx) & 1) != 0)) ==> r == (accOrig | argOrig))
+        && ((slotIdx < 8 && (((slotMask >>> slotIdx) & 1) == 0)) ==> r == accOrig)
+        && ((slotIdx >= 8 && overflowSelected) ==> r == (accOrig | argOrig))
+        && ((slotIdx >= 8 && !overflowSelected) ==> r == accOrig)
+= {
+    let selected =
+        if (slotIdx < 8) (((slotMask >>> slotIdx) & 1) != 0)
+        else overflowSelected;
+    if (selected) accOrig | argOrig else accOrig
+}
+
+/// Flow-sensitive local `Cell` content update rule:
+/// - Strong update (`r == writtenContent`) is permitted ONLY when the target is a unique,
+///   non-aliased fresh local cell.
+/// - Otherwise weak update (`r == prevContent | writtenContent`) monotonically preserves all
+///   previous content origins and joins the newly written origin.
+pub verified def cellStoreWriteStep(
+    targetIsUniqueLocal: Bool,
+    targetIsAliased: Bool,
+    prevContent: Int,
+    writtenContent: Int
+): Int
+    requires 0 <= prevContent && prevContent < 1024
+    requires 0 <= writtenContent && writtenContent < 1024
+    ensures r ->
+        0 <= r && r < 1024
+        && ((targetIsUniqueLocal && !targetIsAliased) ==> r == writtenContent)
+        && ((!targetIsUniqueLocal || targetIsAliased) ==> (
+            r == (prevContent | writtenContent)
+            && (prevContent & r) == prevContent
+            && (writtenContent & r) == writtenContent
+        ))
+= if (targetIsUniqueLocal && !targetIsAliased) writtenContent
+  else prevContent | writtenContent
+
+/// Exact 5-bit effect flag combination for a call site after exact per-slot write projection
+/// and exact per-callback instantiation:
+///   bit 0 (1):  hasIo
+///   bit 1 (2):  mutatesGlobal
+///   bit 2 (4):  mutatesOuter
+///   bit 3 (8):  forwardsParamCb (always 0 at a nullary root, where surviving param calls escalate to unknown)
+///   bit 4 (16): callsUnknownClosure
+pub verified def combineCallEffectFlags(
+    calleeIo: Bool,
+    calleeMutGlob: Bool,
+    calleeUnk: Bool,
+    writeHasGlob: Bool,
+    writeHasOuter: Bool,
+    cbIo: Bool,
+    cbMutGlob: Bool,
+    cbMutOuter: Bool,
+    cbUnk: Bool,
+    cbForwardsParam: Bool,
+    isNullaryRoot: Bool
+): Int
+    ensures r ->
+        0 <= r && r < 32
+        && (((r & 1) != 0) <==> (calleeIo || cbIo))
+        && (((r & 2) != 0) <==> (calleeMutGlob || writeHasGlob || cbMutGlob))
+        && (((r & 4) != 0) <==> (writeHasOuter || cbMutOuter))
+        && (((r & 8) != 0) <==> (cbForwardsParam && !isNullaryRoot))
+        && (((r & 16) != 0) <==> (calleeUnk || cbUnk || (cbForwardsParam && isNullaryRoot)))
+= {
+    let b0 = if (calleeIo || cbIo) 1 else 0;
+    let b1 = if (calleeMutGlob || writeHasGlob || cbMutGlob) 2 else 0;
+    let b2 = if (writeHasOuter || cbMutOuter) 4 else 0;
+    let b3 = if (cbForwardsParam && !isNullaryRoot) 8 else 0;
+    let b4 = if (calleeUnk || cbUnk || (cbForwardsParam && isNullaryRoot)) 16 else 0;
+    b0 | b1 | b2 | b3 | b4
+}
+
+/// Verified monotone bitset lattice join for worklist fixpoint convergence.
+/// Guarantees every scheduled update strictly increases the bitset and preserves all prior bits.
+pub verified def nullaryWorklistMerge(prevMask: Int, nextMask: Int): (Int, Bool)
+    requires 0 <= prevMask && prevMask < 1073741824
+    requires 0 <= nextMask && nextMask < 1073741824
+    ensures r -> match r {
+        (merged, changed) ->
+            0 <= merged && merged < 1073741824
+            && merged == (prevMask | nextMask)
+            && (prevMask & merged) == prevMask
+            && (nextMask & merged) == nextMask
+            && (changed <==> merged != prevMask),
+    }
+= {
+    let merged = prevMask | nextMask;
+    (merged, merged != prevMask)
+}
+
+/// Core lowering classification for top-level `ItForm` definitions (`core/pipeline.sdr` SSOT).
+pub data NullaryTopLowering {
+    NtlDirectFn,
+    NtlPolyFnAlias,
+    NtlPolyNullaryThunk,
+    NtlGlobalVal,
+} : Eq
+
+/// Decide how a top-level `ItForm` lowers to Core IR.
+pub verified def decideNullaryTopLowering(
+    isAbs: Bool,
+    isPolyFnAlias: Bool,
+    hasNonModeTypeParams: Bool,
+    hasUserConstraints: Bool
+): NullaryTopLowering
+    ensures r ->
+        (isAbs ==> r == NtlDirectFn)
+        && ((!isAbs && isPolyFnAlias) ==> r == NtlPolyFnAlias)
+        && ((!isAbs && !isPolyFnAlias && (hasNonModeTypeParams || hasUserConstraints)) ==> r == NtlPolyNullaryThunk)
+        && ((!isAbs && !isPolyFnAlias && !hasNonModeTypeParams && !hasUserConstraints) ==> r == NtlGlobalVal)
+= if (isAbs) NtlDirectFn
+  else if (isPolyFnAlias) NtlPolyFnAlias
+  else if (hasNonModeTypeParams || hasUserConstraints) NtlPolyNullaryThunk
+  else NtlGlobalVal
+
+/// Calling convention for lowering a polymorphic function alias `def alias: A -> B = target`.
+pub data PolyFnAliasCallKind {
+    PfacDirectCall,
+    PfacEvalThenApplyCls,
+} : Eq
+
+/// Decide whether a polymorphic function alias may emit a direct call `TmApplyDir(target, args)`
+/// or must first evaluate `target` (e.g. a zero-arg polymorphic nullary thunk `target()`) and
+/// then apply user `args` via `TmApplyCls`.
+pub verified def decidePolyFnAliasCallKind(
+    inTopDirect: Bool,
+    inPolyNullaryVals: Bool
+): PolyFnAliasCallKind
+    ensures r ->
+        (inPolyNullaryVals ==> r == PfacEvalThenApplyCls)
+        && ((!inTopDirect) ==> r == PfacEvalThenApplyCls)
+        && ((inTopDirect && !inPolyNullaryVals) ==> r == PfacDirectCall)
+        && (r == PfacDirectCall <==> (inTopDirect && !inPolyNullaryVals))
+= if (inTopDirect && !inPolyNullaryVals) PfacDirectCall
+  else PfacEvalThenApplyCls
+
+/// Sound value-restriction gate deciding whether an unannotated parameterless `def name = expr`
+/// may generalize free non-mode type variables and concept constraints.
+pub verified def decideNullaryUnannGeneralize(
+    isAbs: Bool,
+    hasMutContainerType: Bool,
+    isDirectExternCall: Bool
+): Bool
+    ensures r ->
+        (isAbs ==> r)
+        && ((!isAbs && hasMutContainerType) ==> !r)
+        && ((!isAbs && isDirectExternCall) ==> !r)
+        && ((!isAbs && !hasMutContainerType && !isDirectExternCall) ==> r)
+        && (r == (isAbs || (!hasMutContainerType && !isDirectExternCall)))
+= isAbs || (!hasMutContainerType && !isDirectExternCall)
+
+// ============================================================================
+// Structured Top-Level Callable Purity Summary (Shared by `infer` & All Caches)
+// ============================================================================
+
+/// Function-typed argument passed into a callback parameter slot by a top-level HOF:
+/// - `TcafSummary(cbArgSlot, flags, mutParams, retOrigin, retFromCbMask)`: inline closure summary
+/// - `TcafParam(cbArgSlot, callerParamSlot)`: forwards one of the caller's own function parameters
+pub data TopCbArgFn {
+    TcafSummary(Int, Int, Int, Int, Int),
+    TcafParam(Int, Int),
+} : Eq
+
+/// Exact per-callback-slot invocation recorded in a top-level function's summary.
+/// Preserves which callback parameter slot (`tccFnSlot`) is invoked and the exact per-slot
+/// argument origins (`tccArgOrigins`) and function-argument specs (`tccArgFns`) passed to it.
+pub data TopCbCall {
+    TopCbCall {
+        tccFnSlot: Int,
+        tccArgOrigins: List Int,
+        tccArgFns: List TopCbArgFn,
+    },
+} : Eq
+
+/// Structured top-level callable purity & mutable-origin summary persisted across
+/// `.sdri`, `.sdrbuild`, `.sdrmeta`, and pre-baked `stdlib_sdri_bundle.sdr`.
+///
+/// `tfsFlags` 5-bit layout:
+///   bit 0 (1):  direct or transitive IO / extern / concurrency
+///   bit 1 (2):  direct or transitive mutation of pre-existing global mutable state
+///   bit 2 (4):  mutates parameter at slot >= 8 (overflow)
+///   bit 3 (8):  return value may come from callback parameter at slot >= 8 (overflow)
+///   bit 4 (16): invokes an unknown closure
+pub data TopFnSummary {
+    TopFnSummary {
+        tfsFlags: Int,
+        tfsMutParams: Int,
+        tfsRetOrigin: Int,
+        tfsRetFromCbMask: Int,
+        tfsCbCalls: List TopCbCall,
+    },
+} : Eq
+
+pub def emptyTopFnSummary(): TopFnSummary = TopFnSummary {
+    tfsFlags: 0,
+    tfsMutParams: 0,
+    tfsRetOrigin: 0,
+    tfsRetFromCbMask: 0,
+    tfsCbCalls: Nil,
+}
+

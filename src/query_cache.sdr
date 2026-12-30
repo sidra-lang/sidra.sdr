@@ -1,8 +1,8 @@
 // Unified Incremental Query & Artifact Cache Kernel (`query_cache`).
 //
 // Consolidates dependency-graph invalidation, worktree path relocation, and snapshot
-// persistence across all 7 compiler cache formats (`#sdrmeta-check-v6`, `#sdrmeta-pkg-v4`,
-// `#sdrbuild-v5`, `#sdrpub-v2`, `#sdri-v10`, `#sdrcgu-v10`, `#sdrcore-bkt-v3`, `#devman-v1`)
+// persistence across all compiler cache formats (`#sdrmeta-check-v6`, `#sdrmeta-pkg-v6`,
+// `#sdrmeta-mod-v4`, `#sdrbuild-v9`/`#sdrbuild-v10`, `#sdri-v15`, `#sdrcgu-v10`, `#sdrcore-bkt-v3`, `#devman-v1`)
 // plus project/native/script `.deps` manifests while preserving 100% byte-identical on-disk
 // formats, 4-level caching, and `O_NOFOLLOW`/worktree security boundaries.
 
@@ -60,6 +60,7 @@ use infer.{
     AdtInfo, ConceptInfo, InstanceInfo, canonicalUnifyPath, cachedPkgPrefix
 }
 use infer.unify.ConceptQueryDep
+use infer.nullary_kernel.TopFnSummary
 use core.ir.CoreProgram
 use core.pipeline.{lowerToCoreForCheck, lowerToCoreForCheckWithLinted, lowerToCoreOptMode}
 use core.effects.arm.checkEffectTierLintsCollect
@@ -70,7 +71,9 @@ use cache_bin.{
     prLogical, prCanon, prExpand, prEncodeWarn, prDecodeWarn,
     writeHeaderFramed, readHeaderFieldsFramed,
     writeKeyedSignedFrame, writeKeyedSignedFrameCa, readKeyedSignedFrame, readKeyedSignedFrameCa,
-    sortedMapKeys, parseNonNegInt, consumeCountedLines, hasOnlyTrailingEmpty
+    sortedMapKeys, parseNonNegInt, consumeCountedLines, hasOnlyTrailingEmpty,
+    newCacheWriter, cwFinishStrPoolPayload, openCachePoolReader,
+    putSym, putUvarint, putBin, putList, getSym, getUvarint, getBin, getList
 }
 use build_cache.{
     CachedBuildDef, formAllSpansAllowed, writeBuildCacheFile, tryReadBuildCacheFile,
@@ -122,7 +125,7 @@ pub data LastSnapCache {
     lscInstCaps: Map String (List (String, Type)),
     lscImpure: Map String Bool,
     lscPubSigs: Map Int (List (String, String)),
-    lscPurity: Map String (Bool, List String),
+    lscPurity: Map String (Int, List String, TopFnSummary),
     lscSchemes: Map String Scheme,
 }
 
@@ -132,11 +135,11 @@ pub data QueryInferMode {
 }
 
 def chkMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chk_", asExt: ".sdrmeta", asMagic: "sdrmeta-check-v6", asMaxBytes: 67108864 }
-def pkgMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "pkg_", asExt: ".sdrmeta", asMagic: "sdrmeta-pkg-v4", asMaxBytes: 67108864 }
-def cmodMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "cmod_", asExt: ".sdrmeta", asMagic: "sdrmeta-mod-v1", asMaxBytes: 67108864 }
-def bpkgSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bpkg_", asExt: ".sdrbuild", asMagic: "sdrbuild-v6", asMaxBytes: 67108864 }
-def bmodSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bmod_", asExt: ".sdrbuild", asMagic: "sdrbuild-v7", asMaxBytes: 67108864 }
-def sdriCheckSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "sdri_", asExt: ".sdri", asMagic: "sdri-v12", asMaxBytes: 67108864 }
+def pkgMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "pkg_", asExt: ".sdrmeta", asMagic: "sdrmeta-pkg-v6", asMaxBytes: 67108864 }
+def cmodMetaSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "cmod_", asExt: ".sdrmeta", asMagic: "sdrmeta-mod-v4", asMaxBytes: 67108864 }
+def bpkgSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bpkg_", asExt: ".sdrbuild", asMagic: "sdrbuild-v9", asMaxBytes: 67108864 }
+def bmodSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "bmod_", asExt: ".sdrbuild", asMagic: "sdrbuild-v10", asMaxBytes: 67108864 }
+def sdriCheckSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "sdri_", asExt: ".sdri", asMagic: "sdri-v15", asMaxBytes: 67108864 }
 def chkRingSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chkring_", asExt: ".ring", asMagic: "chkring-v1", asMaxBytes: 65536 }
 def chkTipSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "chktip_", asExt: ".tip", asMagic: "chktip-v1", asMaxBytes: 4096 }
 def devRingSpec(): ArtifactSpec = ArtifactSpec { asPrefix: "devring_", asExt: ".ring", asMagic: "devring-v1", asMaxBytes: 65536 }
@@ -555,25 +558,14 @@ def parseJsonStringList(jtxt: String): Option (List String) = match jsonParse(jt
     _ -> None,
 }
 
-def tryReadPkgSdrmeta(cachePath: String, expectedHash: String): Option (Bool, List (String, Bool, List String)) =
-    readKeyedSignedFrame(cachePath, "sdrmeta-pkg-v4", expectedHash, 67108864, (meta, body) -> match meta {
-        Cons(cCleanStr, Cons(defCntStr, Nil)) if (cCleanStr == "0" || cCleanStr == "1") ->
-            match parseNonNegInt(defCntStr) {
-                Some(defCnt) -> {
-                    let cur = cell (if (strLen(body) == 0) Nil else strSplitChar(body, '\n'));
-                    let defsOpt = consumeCountedLines(cur, defCnt, ln -> match strSplitChar(ln, '\t') {
-                        Cons("S", Cons(dnm, Cons(impStr, Cons(calleesJson, Nil))))
-                            if (strLen(dnm) > 0 && (impStr == "0" || impStr == "1")) ->
-                            match parseJsonStringList(calleesJson) {
-                                Some(callees) -> Some((dnm, impStr == "1", callees)),
-                                None -> None,
-                            },
-                        _ -> None,
-                    });
-                    match defsOpt {
-                        Some(defs) if (hasOnlyTrailingEmpty(cur)) -> Some((cCleanStr == "1", defs)),
-                        _ -> None,
-                    }
+def tryReadPkgSdrmeta(cachePath: String, expectedHash: String): Option (Bool, List (String, Int, List String, TopFnSummary)) =
+    readKeyedSignedFrame(cachePath, "sdrmeta-pkg-v6", expectedHash, 67108864, (meta, payload) -> match meta {
+        Cons(cCleanStr, Nil) if (cCleanStr == "0" || cCleanStr == "1") ->
+            match openCachePoolReader(payload, 2000000) {
+                Some(r) -> {
+                    let defs = getList(r, () -> { let id = getSym(r); let m = getUvarint(r); let cs = getBin(r); (id, m, cs, getBin(r)) });
+                    if (@r.crOk && @r.crPos == r.crLen) Some((cCleanStr == "1", defs))
+                    else None
                 },
                 None -> None,
             },
@@ -582,20 +574,22 @@ def tryReadPkgSdrmeta(cachePath: String, expectedHash: String): Option (Bool, Li
 
 def writePkgSdrmeta(
     cachePath: String, pkgHash: String, conceptClean: Bool,
-    defNames: List String, recordedPurity: Map String (Bool, List String)
+    defNames: List String, recordedPurity: Map String (Int, List String, TopFnSummary)
 ): Void = {
     let sortedDefs = sortUniqueStrings(defNames);
-    if (all(sortedDefs, nm -> !isBadLineField(nm) && mapContains(recordedPurity, nm))) {
-        let bodyBuf = bytesNew();
-        forEach(sortedDefs, nm -> forEach(mapGet(recordedPurity, nm), ((isImp, callees)) ->
-            bytesPushStr(bodyBuf, "S\t" + nm + "\t" + (if (isImp) "1" else "0") + "\t"
-                + jsonStringify(VArr(map(callees, c -> VStr(c)))) + "\n")
-        ));
-        writeKeyedSignedFrame(
-            cachePath, "sdrmeta-pkg-v4", pkgHash,
-            [if (conceptClean) "1" else "0", intToStr(len(sortedDefs))],
-            bytesToString(bodyBuf)
-        )
+    if (all(sortedDefs, nm -> mapContains(recordedPurity, nm))) {
+        let w = newCacheWriter();
+        putList(w, sortedDefs, nm -> forEach(mapGet(recordedPurity, nm), ((impMask, callees, tfs)) -> {
+            putSym(w, nm); putUvarint(w, impMask); putBin(w, callees); putBin(w, tfs)
+        }));
+        if (@w.cwOk) {
+            let payload = cwFinishStrPoolPayload(w, 1024);
+            writeKeyedSignedFrame(
+                cachePath, "sdrmeta-pkg-v6", pkgHash,
+                [if (conceptClean) "1" else "0"],
+                payload
+            )
+        }
     }
 }
 
@@ -825,7 +819,7 @@ def probeClosureScopedBuildPkgs(
             fp
         },
     };
-    let tags = computePkgClosureHashes(g, extSpecs, "sdrbuild-pkg-v4|$builtin", "sdrmeta-pkg-v5|dep", compilerFp, envFpForPkg, pkgClosureHashes);
+    let tags = computePkgClosureHashes(g, extSpecs, "sdrbuild-pkg-v5|$builtin", "sdrmeta-pkg-v6|dep", compilerFp, envFpForPkg, pkgClosureHashes);
     let pkgHasExtRef: Map String Bool = mapNew();
     forEach(tags, pt -> if (!(pt == "$builtin" && hasPrebakedBuiltin)) {
         let ownFids: Map Int Bool = mapNew();
@@ -878,7 +872,7 @@ def recheckGlobalCaptures(
 def applyBuildCacheHit(cc: CheckCacheCtx, cClean: Bool, sFids: List Int, cdefs: List CachedBuildDef, storeForms: Bool): Void = {
     forEach(cdefs, (cd: CachedBuildDef) -> {
         mapInsert(cc.ccSkipDefs, cd.cbdIdent, true);
-        mapInsert(cc.ccSkipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees));
+        mapInsert(cc.ccSkipPurity, cd.cbdIdent, (cd.cbdIsImpure, cd.cbdCallees, cd.cbdNullary));
         if (storeForms) mapInsert(cc.ccCachedForms, cd.cbdIdent, cd.cbdForm)
     });
     if (cClean) forEach(sFids, fid -> mapInsert(cc.ccSkipConceptFiles, fid, true))
@@ -953,7 +947,7 @@ pub def storeInferWithPkgCacheEx(
             if (!isBuildMode) {
                 let instFp = fastHash128Hex(mkInstEncoding());
                 let tags = computePkgClosureHashes(
-                    graph, extSpecs, "sdrmeta-pkg-v4|$builtin", "sdrmeta-pkg-v4|dep",
+                    graph, extSpecs, "sdrmeta-pkg-v6|$builtin", "sdrmeta-pkg-v6|dep",
                     metaCompilerFp, _ -> instFp, pkgClosureHashes
                 );
                 pkgTagsCell <- tags;
@@ -962,9 +956,9 @@ pub def storeInferWithPkgCacheEx(
                         Some((cClean, defsWithPurity)) -> {
                             mapInsert(sdrmetaHitPkgs, pt, true);
                             pkgHits <- @pkgHits + 1;
-                            forEach(defsWithPurity, ((dn, isImp, callees)) -> {
+                            forEach(defsWithPurity, ((dn, isImp, callees, tfs)) -> {
                                 mapInsert(baseCc.ccSkipDefs, dn, true);
-                                mapInsert(baseCc.ccSkipPurity, dn, (isImp, callees))
+                                mapInsert(baseCc.ccSkipPurity, dn, (isImp, callees, tfs))
                             });
                             if (cClean) forEach(mapGet(graph.pfgPkgFileIds, pt), fc -> forEach(@fc, fid -> mapInsert(baseCc.ccSkipConceptFiles, fid, true)))
                         },
@@ -994,7 +988,7 @@ pub def storeInferWithPkgCacheEx(
                     let modFoundByFid: Map Int Bool = mapNew();
                     let modArtStageByFid: Map Int ModCasStage = mapNew();
                     let modQOkByFid: Map Int Bool = mapNew();
-                    let rawMetaHits: Map Int (Bool, String, List (String, String), List (String, Bool, List String)) = mapNew();
+                    let rawMetaHits: Map Int (Bool, String, List (String, String), List (String, Int, List String, TopFnSummary)) = mapNew();
                     let rawBuildHits: Map Int (Bool, String, List (String, String), List CachedBuildDef) = mapNew();
                     let candValid: Map Int Bool = mapNew();
                     let candFidsRev: Cell (List Int) = cell Nil;
@@ -1150,9 +1144,9 @@ pub def storeInferWithPkgCacheEx(
                                     forEach(mapGet(candOwnPubFp, fid), fp -> mapInsert(modHitOwnPubFp, fid, fp));
                                     match mapGet(rawMetaHits, fid) {
                                         Some((cClean, _, _, defsWithPurity)) -> {
-                                            forEach(defsWithPurity, ((dn, isImp, callees)) -> {
+                                            forEach(defsWithPurity, ((dn, isImp, callees, tfs)) -> {
                                                 mapInsert(baseCc.ccSkipDefs, dn, true);
-                                                mapInsert(baseCc.ccSkipPurity, dn, (isImp, callees))
+                                                mapInsert(baseCc.ccSkipPurity, dn, (isImp, callees, tfs))
                                             });
                                             if (cClean) mapInsert(baseCc.ccSkipConceptFiles, fid, true)
                                         },
@@ -1263,7 +1257,7 @@ pub def storeInferWithPkgCacheEx(
             (Ok(_), Some(snap)) ->
                 forEach(vecToList(mapKeys(expectedMissedDepPubFp)), dfid ->
                     if (!@missedDepPubDiverged) {
-                        let actualFp = computeModPubSigsFp(mapGet(snap.lscPubSigs, dfid) ?? Nil);
+                        let actualFp = computeModPubSigsFp(mapGet(snap.lscPubSigs, dfid) ?? Nil, snap.lscImpure, snap.lscPurity);
                         if (mapGet(expectedMissedDepPubFp, dfid) != Some(actualFp)) {
                             missedDepPubDiverged <- true
                         }
@@ -1343,7 +1337,7 @@ pub def storeInferWithPkgCacheEx(
                     forEach(graph.pfgRootFiles, ((fid, _, _, _, _)) -> {
                         let fp = match mapGet(modHitOwnPubFp, fid) {
                             Some(h) -> h,
-                            None -> computeModPubSigsFp(mapGet(snap.lscPubSigs, fid) ?? Nil),
+                            None -> computeModPubSigsFp(mapGet(snap.lscPubSigs, fid) ?? Nil, snap.lscImpure, snap.lscPurity),
                         };
                         mapInsert(ownPubFpByFid, fid, fp)
                     })
@@ -1381,11 +1375,11 @@ pub def storeInferWithPkgCacheEx(
                             match (mapGet(cc.ccRecordedDefs, modTag), mapGet(cc.ccConceptClean, modTag), mapGet(ownPubFpByFid, fid), buildDepPubFpsFor(info)) {
                                 (Some(recCell), Some(cleanCell), Some(ownPubFp), Some(depPubFps)) -> {
                                     let cleanNames = sortUniqueStrings(filter(@recCell, nm -> !mapContains(lintedDefs, nm)));
-                                    let defsRev: Cell (List (String, Bool, List String)) = cell Nil;
+                                    let defsRev: Cell (List (String, Int, List String, TopFnSummary)) = cell Nil;
                                     let defsOk = cell true;
                                     forEach(cleanNames, nm -> if (@defsOk) {
                                         match mapGet(cc.ccRecordedPurity, nm) {
-                                            Some((isImp, callees)) -> defsRev <- Cons((nm, isImp, callees), @defsRev),
+                                            Some((isImp, callees, tfs)) -> defsRev <- Cons((nm, isImp, callees, tfs), @defsRev),
                                             None -> defsOk <- false,
                                         }
                                     });
@@ -1418,8 +1412,8 @@ pub def storeInferWithPkgCacheEx(
                         forEach(sortUniqueStrings(recNames), nm ->
                             if (!mapContains(dupErasedIdents, nm) && !mapContains(lintedDefs, nm)) {
                                 match (mapGet(cc.ccRecordedPurity, nm), mapGet(erasedFormsByIdent, nm)) {
-                                    (Some((isImp, callees)), Some(fm)) if (formAllSpansAllowed(fm, fidSet)) ->
-                                        outRev <- Cons(CachedBuildDef { cbdIdent: nm, cbdIsImpure: isImp, cbdCallees: callees, cbdForm: fm }, @outRev),
+                                    (Some((isImp, callees, tfs)), Some(fm)) if (formAllSpansAllowed(fm, fidSet)) ->
+                                        outRev <- Cons(CachedBuildDef { cbdIdent: nm, cbdIsImpure: isImp, cbdCallees: callees, cbdNullary: tfs, cbdForm: fm }, @outRev),
                                     _ -> (),
                                 }
                             }

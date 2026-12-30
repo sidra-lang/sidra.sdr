@@ -10,11 +10,11 @@ use par_pool.{computeChunkLayout, parMapChunksWithInit}
 use host_ffi.resolveWorkerMaxJobs
 use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
-    Span, Type, TyVoid, TyArr, VisPublic, stripAllModesDeep,
-    ScmMono, ScmPoly, ScmPolyConstrained,
-    schemeBody, schemeTypeParams, sortUniqueStrings, listContainsStr, patBoundNames,
+    Span, Type, TyVoid, TyArr, VisPublic, stripAllModesDeep, tyEffEmpty, isModeVarName,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ConstraintSpec,
+    schemeBody, schemeTypeParams, schemeConstraints, sortUniqueStrings, listContainsStr, patBoundNames,
     LitStr, LitUnit,
-    ItForm, ItExtern, ItAlias, ItEffect, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExHandle, ExContract, EnsuresClause,
+    ItForm, ItExtern, ItAlias, ItEffect, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExLocalDef, ExMatch, ExHandle, ExContract, EnsuresClause,
     AttrExport, AttrCtor, AttrVerified,
     VarDecl,
     Plate, eachChild, anyChild
@@ -23,6 +23,10 @@ use diag.{diagGetFile, diagTakeDeniedErrors, diagSetErrors, diagFormatErrorList}
 use sym.{SymTable, SymId, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, TypeInvMeta, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
+use infer.nullary_kernel.{
+    NullaryTopLowering, NtlDirectFn, NtlPolyFnAlias, NtlPolyNullaryThunk, NtlGlobalVal, decideNullaryTopLowering,
+    PolyFnAliasCallKind, PfacDirectCall, PfacEvalThenApplyCls, decidePolyFnAliasCallKind
+}
 use core.ir.{TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, extractTrustedSendAdts}
 use core.purity.{pureTotalIntrinsicNames, coreTermMayHaveSideEffectsWithMemo}
 use core.{
@@ -141,6 +145,7 @@ def newKCtx(
     currentFn: String,
     globalFns: Map String FunDef,
     globalValSet: Map String Bool,
+    polyNullaryVals: Map String Bool,
     externs: Map String ExternDef,
     topDirect: Map String String,
     liftedFnSet: Map String Bool,
@@ -168,12 +173,14 @@ def newKCtx(
     kLocalEnv: cell Nil,
     kLocalDirect: cell Nil,
     kPolyLifted: cell Nil,
+    kPolyNullaryLifted: cell Nil,
     kLocalRenames: cell Nil,
     kStackRegions: cell Nil,
     kGlobalFns: globalFns,
     kAllFnNames: vecNew(),
     kGlobalValsRev: cell Nil,
     kGlobalValSet: globalValSet,
+    kPolyNullaryVals: polyNullaryVals,
     kExterns: externs,
     kExternNamesRev: cell Nil,
     kTopDirect: topDirect,
@@ -479,23 +486,40 @@ def isPolyFnAliasForm(f: Form): Bool = match (f.node, f.ty) {
     _ -> false,
 }
 
+def classifyTopItFormLowering(f: Form): NullaryTopLowering = {
+    let isAbs = match f.node { ExAbs(_, _, _, _) -> true, _ -> false };
+    let hasNonModeTps = any(schemeTypeParams(f.ty), tv -> !isModeVarName(tv));
+    let hasUserCs = any(schemeConstraints(f.ty), (c: ConstraintSpec) -> c.conceptName != "$builtin.Cap");
+    decideNullaryTopLowering(isAbs, isPolyFnAliasForm(f), hasNonModeTps, hasUserCs)
+}
+
+def wrapPolyNullaryThunkScheme(scm: Scheme): Scheme = {
+    let thunkBody = TyArr(TyVoid, tyEffEmpty(), Nil, stripAllModesDeep(schemeBody(scm)));
+    match scm {
+        ScmPoly(vs, _) -> ScmPoly(vs, thunkBody),
+        ScmPolyConstrained(vs, cs, _) -> ScmPolyConstrained(vs, cs, thunkBody),
+        _ -> ScmMono(thunkBody),
+    }
+}
+
 def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = match schemeBody(f.ty) {
     TyArr(_, _, paramTys, retTy) -> {
         let (params, args) = mkEtaParamsAndArgs(d.dpos, ".alias_arg", paramTys);
-        let callBody =
-            if (mapContains(ctx.kTopDirect, targetNm)) {
+        let callBody = match decidePolyFnAliasCallKind(mapContains(ctx.kTopDirect, targetNm), mapContains(ctx.kPolyNullaryVals, targetNm)) {
+            PfacDirectCall -> TaggedTerm {
+                tspan: d.dpos,
+                tscm: ScmMono(retTy),
+                tnode: TmApplyDir(VarDecl { vname: targetNm, vscm: f.ty }, args),
+            },
+            PfacEvalThenApplyCls -> {
+                let monoF = Form { pos: f.pos, ty: ScmMono(schemeBody(f.ty)), annot: f.annot, node: f.node };
                 TaggedTerm {
                     tspan: d.dpos,
                     tscm: ScmMono(retTy),
-                    tnode: TmApplyDir(VarDecl { vname: targetNm, vscm: f.ty }, args),
+                    tnode: TmApplyCls(transformForm(ctx, monoF), args),
                 }
-            } else {
-                TaggedTerm {
-                    tspan: d.dpos,
-                    tscm: ScmMono(retTy),
-                    tnode: TmApplyCls(transformForm(ctx, f), args),
-                }
-            };
+            },
+        };
         let _ = defineFn(ctx, d.ident, d.dpos, f.ty, params, Nil, callBody);
         ()
     },
@@ -521,6 +545,7 @@ data ParLowerTask {
 data ParLowerSnapshot {
     ParLowerSnapshot {
         plsGlobalVals: List String,
+        plsPolyNullaryVals: List String,
         plsExterns: List (String, ExternDef),
         plsTopDirect: List (String, String),
         plsAdtReg: List (String, AdtInfo),
@@ -538,6 +563,7 @@ data ParLowerSnapshot {
 data ParLowerWorkerEnv {
     ParLowerWorkerEnv {
         plwGlobalValSet: Map String Bool,
+        plwPolyNullaryVals: Map String Bool,
         plwExterns: Map String ExternDef,
         plwTopDirect: Map String String,
         plwAdtReg: Map String AdtInfo,
@@ -573,17 +599,30 @@ def lowerSingleTopDef(ctx: KCtx, d: Def, f0: Form, allowGlobal: Bool): Bool = {
     ctx.kCurrentFn <- d.ident;
     ctx.kCount <- 0;
     let f = lowerFormBoundariesAndTries(f0, ctx.kErr);
-    match f.node {
-        ExAbs(ps, _, _, bd) -> {
-            let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
-            let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+    match classifyTopItFormLowering(f) {
+        NtlDirectFn -> match f.node {
+            ExAbs(ps, _, _, bd) -> {
+                let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+                true
+            },
+            _ -> false,
+        },
+        NtlPolyFnAlias -> match f.node {
+            ExVar(targetNm) -> {
+                lowerPolyFnAliasDef(ctx, d, f, targetNm);
+                true
+            },
+            _ -> false,
+        },
+        NtlPolyNullaryThunk -> {
+            let monoForm = Form { pos: f.pos, ty: ScmMono(schemeBody(f.ty)), annot: f.annot, node: f.node };
+            let bodyTerm = transformForm(ctx, monoForm);
+            let thunkScm = wrapPolyNullaryThunkScheme(f.ty);
+            let _ = defineFn(ctx, d.ident, d.dpos, thunkScm, Nil, Nil, bodyTerm);
             true
         },
-        ExVar(targetNm) if (isPolyFnAliasForm(f)) -> {
-            lowerPolyFnAliasDef(ctx, d, f, targetNm);
-            true
-        },
-        _ ->
+        NtlGlobalVal ->
             if (allowGlobal) {
                 let initTerm = transformForm(ctx, f);
                 ctx.kGlobalValsRev <- Cons(GlobalValDef {
@@ -608,6 +647,7 @@ def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
             pcsSuperclasses: ci.superclasses,
             pcsFundeps: ci.fundeps,
             pcsMethods: ci.methods,
+            pcsNullaryMethods: vecToList(mapEntries(ci.nullaryMethods)),
             pcsDefaultImpls: vecToList(mapEntries(ci.defaultImpls)),
             pcsIsAuto: ci.isAuto,
             pcsIsBuiltinAuto: ci.isBuiltinAuto,
@@ -628,6 +668,7 @@ def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
     );
     ParLowerSnapshot {
         plsGlobalVals: vecToList(mapKeys(ctx.kGlobalValSet)),
+        plsPolyNullaryVals: vecToList(mapKeys(ctx.kPolyNullaryVals)),
         plsExterns: vecToList(mapEntries(ctx.kExterns)),
         plsTopDirect: vecToList(mapEntries(ctx.kTopDirect)),
         plsAdtReg: vecToList(mapEntries(ctx.kAdtReg)),
@@ -644,6 +685,7 @@ def buildParLowerSnapshot(ctx: KCtx): ParLowerSnapshot = {
 
 def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
     let globalValSet = setFromKeys(snap.plsGlobalVals, len(snap.plsGlobalVals) + 16);
+    let polyNullaryVals = setFromKeys(snap.plsPolyNullaryVals, len(snap.plsPolyNullaryVals) + 8);
     let externs = mapFromEntries(snap.plsExterns, len(snap.plsExterns) + 16);
     let topDirect = mapFromEntries(snap.plsTopDirect, len(snap.plsTopDirect) + 16);
     let adtReg = mapFromEntries(snap.plsAdtReg, len(snap.plsAdtReg) + 16);
@@ -658,6 +700,7 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
             superclasses: cs.pcsSuperclasses,
             fundeps: cs.pcsFundeps,
             methods: cs.pcsMethods,
+            nullaryMethods: mapFromEntries(cs.pcsNullaryMethods, len(cs.pcsNullaryMethods) + 4),
             defaultImpls: mapFromEntries(cs.pcsDefaultImpls, len(cs.pcsDefaultImpls) + 4),
             isAuto: cs.pcsIsAuto,
             isBuiltinAuto: cs.pcsIsBuiltinAuto,
@@ -677,6 +720,7 @@ def initParLowerWorkerEnv(snap: ParLowerSnapshot): ParLowerWorkerEnv = {
     let (syms, instByConcept) = buildInstanceTable(instReg);
     ParLowerWorkerEnv {
         plwGlobalValSet: globalValSet,
+        plwPolyNullaryVals: polyNullaryVals,
         plwExterns: externs,
         plwTopDirect: topDirect,
         plwAdtReg: adtReg,
@@ -699,7 +743,7 @@ def parLowerOneDef(wEnv: ParLowerWorkerEnv, task: ParLowerTask): ParLowerDefResu
     let wModMap: Map String String = mapNew();
     forEach(mapGet(wEnv.plwFnModOwner, d.ident), om -> mapInsert(wModMap, d.ident, om));
     let wCtx = newKCtx(
-        d.ident, mapNew(), wEnv.plwGlobalValSet, wEnv.plwExterns, wEnv.plwTopDirect, mapNew(),
+        d.ident, mapNew(), wEnv.plwGlobalValSet, wEnv.plwPolyNullaryVals, wEnv.plwExterns, wEnv.plwTopDirect, mapNew(),
         wEnv.plwAdtReg, wEnv.plwAdtNames, mapNew(), mapNew(), wModMap, wEnv.plwCtorMap, wEnv.plwConceptReg, wEnv.plwInstanceReg,
         Nil, mapNew(), wEnv.plwSyms, wEnv.plwInstanceByConcept, wEnv.plwConceptMethods,
         wEnv.plwEffectReg, wEnv.plwContractMode, wEnv.plwVerifiedFns, mapNew(), None
@@ -833,17 +877,19 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     let (ctorMap, _) = buildCtorMap(inf.adtReg, vecToList(inf.adtNames));
 
     let globalValSet: Map String Bool = mapWithCapacity(if (nDefs > 64) nDefs / 4 else 16);
+    let polyNullaryVals: Map String Bool = mapNew();
     forEach(inf.defs, (d: Def) -> match d.item {
-        ItForm(f) -> match f.node {
-            ExAbs(_, _, _, _) -> (),
-            _ -> if (!isPolyFnAliasForm(f)) { mapInsert(globalValSet, d.ident, true) },
+        ItForm(f) -> match classifyTopItFormLowering(f) {
+            NtlGlobalVal -> mapInsert(globalValSet, d.ident, true),
+            NtlPolyNullaryThunk -> mapInsert(polyNullaryVals, d.ident, true),
+            _ -> (),
         },
         _ -> (),
     });
 
     let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
     let ctx = newKCtx(
-        "", mapWithCapacity(nDefs), globalValSet, mapNew(), mapWithCapacity(nDefs),
+        "", mapWithCapacity(nDefs), globalValSet, polyNullaryVals, mapNew(), mapWithCapacity(nDefs),
         mapWithCapacity(if (nDefs > 64) nDefs / 2 else 16),
         inf.adtReg, inf.adtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
         inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
@@ -1258,6 +1304,15 @@ def checkFormFastScan(
                 checkFormFastScan(val, valLocals, topDirect, extFnPtrs, errOut, hasLocalStack);
                 checkFormFastScan(body, nextLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
             },
+            ExLocalDef(vd, _, val, body) -> {
+                let nextLocals = Cons(vd.vname, locals);
+                let valLocals = match val.node {
+                    ExAbs(_, _, _, _) -> nextLocals,
+                    _ -> locals,
+                };
+                checkFormFastScan(val, valLocals, topDirect, extFnPtrs, errOut, hasLocalStack);
+                checkFormFastScan(body, nextLocals, topDirect, extFnPtrs, errOut, hasLocalStack)
+            },
             ExContract(fc, bd) -> {
                 forEach(fc.fcRequires, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut, hasLocalStack) });
                 forEach(fc.fcDecreases, entry -> { let (_, e) = entry; checkFormFastScan(e, locals, topDirect, extFnPtrs, errOut, hasLocalStack) });
@@ -1472,12 +1527,16 @@ pub def lowerDirtyDefsToCoreIncremental(
         mapInsert(globalValSet, g.gvName, true)
     });
     let topDefFnSet: Map String Bool = mapWithCapacity(len(inf.defs) + 32);
+    let polyNullaryVals: Map String Bool = mapNew();
     forEach(inf.defs, (d: Def) -> match d.item {
-        ItForm(f) -> match f.node {
-            ExAbs(_, _, _, _) -> mapInsert(topDefFnSet, d.ident, true),
-            _ ->
-                if (isPolyFnAliasForm(f)) mapInsert(topDefFnSet, d.ident, true)
-                else mapInsert(globalValSet, d.ident, true),
+        ItForm(f) -> match classifyTopItFormLowering(f) {
+            NtlDirectFn -> mapInsert(topDefFnSet, d.ident, true),
+            NtlPolyFnAlias -> mapInsert(topDefFnSet, d.ident, true),
+            NtlPolyNullaryThunk -> {
+                mapInsert(topDefFnSet, d.ident, true);
+                mapInsert(polyNullaryVals, d.ident, true)
+            },
+            NtlGlobalVal -> mapInsert(globalValSet, d.ident, true),
         },
         _ -> (),
     });
@@ -1529,7 +1588,9 @@ pub def lowerDirtyDefsToCoreIncremental(
             if (!mapContains(globalValSet, d.ident)) {
                 mapInsert(kTopDirect, d.ident, d.ident);
                 if (!mapContains(dirtyIdentSet, d.ident) && !mapContains(kGlobalFns, d.ident)) {
-                    let cleanTy = stripSchemeModes(f.ty);
+                    let cleanTy =
+                        if (mapContains(polyNullaryVals, d.ident)) wrapPolyNullaryThunkScheme(stripSchemeModes(f.ty))
+                        else stripSchemeModes(f.ty);
                     let stubPs = match schemeBody(cleanTy) {
                         TyArr(_, _, pTys, _) -> {
                             let (ps, _) = mkEtaParamsAndArgs(d.dpos, ".p", pTys);
@@ -1553,7 +1614,7 @@ pub def lowerDirtyDefsToCoreIncremental(
 
     let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
     let ctx = newKCtx(
-        "", kGlobalFns, globalValSet, savedExterns, kTopDirect, mapNew(),
+        "", kGlobalFns, globalValSet, polyNullaryVals, savedExterns, kTopDirect, mapNew(),
         inf.adtReg, inf.adtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
         inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
         inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapNew(), None
