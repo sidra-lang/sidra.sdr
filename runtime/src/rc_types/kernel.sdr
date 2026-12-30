@@ -924,3 +924,281 @@ pub verified def rcStepMtDropQuiescent(rc: Int, mtActiveCount: Int): (Int, Bool,
     let (nextRc, shouldFree) = rcStepDrop(rc);
     (nextRc, shouldFree, rcMtUseAtomicOp(mtActiveCount))
 }
+
+// ============================================================================
+// 11. No-Evacuation `RcRegionV2` 16 KiB Bump-Slab, O(1) Reset & Pool Kernels
+// ============================================================================
+
+pub def rcClassRegion(): Int = 33
+pub def rcRegionSlabCapWords(): Int = 2048
+pub def rcRegionSlabPayloadBytes(): Int = 16384
+pub def rcRegionMaxInlinePayloadBytes(): Int = 4088
+pub def rcRegionTlsCacheLimit(): Int = 8
+pub def rcRegionTrackChunkCap(): Int = 64
+pub def rcRegionFlagDraining(): Int = 1
+pub def rcRegionFlagPendingRelease(): Int = 2
+
+pub def rcClassIsNonHeap(cls: Int): Bool =
+    cls == rcClassImmortal() || cls == rcClassRegion()
+
+pub data RegionBumpResult {
+    RbrFit(Int, Int),
+    RbrGrow,
+} : Eq
+
+pub data RegionResetAction {
+    RraNoOp,
+    RraFastCursorRewind,
+    RraSlowDrainKeepOne,
+    RraDeferReentry,
+} : Eq
+
+pub data RegionDrainAction {
+    RdaDone,
+    RdaDrainDtors,
+    RdaDrainForeign,
+    RdaFlushDeferred,
+} : Eq
+
+pub data RegionTeardownMode {
+    RtmKeepOneSlab,
+    RtmReleaseAllSlabs,
+} : Eq
+
+// Pack an 8-byte `RcHeader` for a static No-Evacuation region object
+// (`rc == 0`, `size_class == 33`, `color/buffered/may_cycle` bits `[41:38]` strictly `0`,
+// preserving `has_dtor` & `desc_id`). Proves bijective field round-trip, Perceus
+// `dup`/`drop`/`mark_mt` no-op behavior, and exclusion from small-slab fast-destroy masks.
+pub verified def rcPackRegionHeader(hasDtor: Bool, descId: Int): Int
+    requires descId >= 0 && descId <= 1048575
+    ensures hdr -> rcUnpackRc(hdr) == 0
+        && rcUnpackSizeClass(hdr) == 33
+        && rcMetaUnpackSizeClass((hdr >>> 32) & 4294967295) == 33
+        && rcUnpackColor(hdr) == 0
+        && !rcUnpackBuffered(hdr)
+        && !rcUnpackMayCycle(hdr)
+        && rcUnpackHasDtor(hdr) == hasDtor
+        && !rcUnpackDeferred(hdr)
+        && rcUnpackDescId(hdr) == descId
+        && rcMetaUnpackDescId((hdr >>> 32) & 4294967295) == descId
+        && !rcIsStFastInc(rcUnpackRc(hdr))
+        && !rcIsStFastDec(rcUnpackRc(hdr))
+        && !rcIsMtActive(rcUnpackRc(hdr))
+        && rcStepDup(rcUnpackRc(hdr)) == 0
+        && rcStepUpgradeMt(rcUnpackRc(hdr)) == 0
+        && ((hdr >>> 32) & 4294967295) >= 31
+        && (((hdr >>> 32) & 4294967295) & 4095) >= 31
+= {
+    let fCls = 33 << 32;
+    let fDtor = if (hasDtor) (1 << 42) else 0;
+    let fDesc = descId << 44;
+    fCls | fDtor | fDesc
+}
+
+// Exact 8-byte word count (including 8B `RcHeader`) for small region payloads (`1..4088` B).
+pub verified def rcRegionAllocWords(payloadBytes: Int): Int
+    requires payloadBytes >= 1 && payloadBytes <= 4088
+    ensures w -> w >= 2 && w <= 512
+        && (w - 1) * 8 >= payloadBytes
+        && (w - 1) * 8 < payloadBytes + 8
+        && w * 8 <= 4096
+= 1 + ((payloadBytes + 7) >>> 3)
+
+// Overflow-safe 16 KiB bump-slab step (`capWords == 2048`):
+// returns `RbrFit(hdrWordOff, nextUsedWords)` iff `reqWords` fits in remaining words,
+// otherwise `RbrGrow` to trigger slab chain extension.
+pub verified def rcRegionBumpStep(usedWords: Int, reqWords: Int, capWords: Int): RegionBumpResult
+    requires capWords == 2048
+    requires usedWords >= 0 && usedWords <= capWords
+    requires reqWords >= 2 && reqWords <= 512
+    ensures r -> match r {
+        RbrFit(hdrOff, nextUsed) ->
+            hdrOff == usedWords
+            && nextUsed == usedWords + reqWords
+            && nextUsed <= capWords
+            && hdrOff + 1 < nextUsed
+            && reqWords <= capWords - usedWords,
+        RbrGrow -> reqWords > capWords - usedWords,
+    }
+= if (reqWords <= capWords - usedWords) RbrFit(usedWords, usedWords + reqWords)
+    else RbrGrow
+
+// O(1) loop-iteration reset dispatcher:
+//   - `RraDeferReentry`: teardown drain already active on this frame -> defer re-entrant reset
+//   - `RraNoOp`: empty region (0 slabs, 0 auxiliary entries)
+//   - `RraFastCursorRewind`: single 16 KiB slab with zero large/foreign/dtor entries
+//     -> 2-instruction `reg.cur = reg.end - 16384` rewind
+//   - `RraSlowDrainKeepOne`: drain dtors/foreign/large, return excess slabs, keep 1 slab pinned
+pub verified def rcRegionResetPlan(
+    slabCount: Int,
+    hasLarge: Bool,
+    hasForeign: Bool,
+    hasDtors: Bool,
+    isDraining: Bool
+): RegionResetAction
+    requires slabCount >= 0
+    ensures a ->
+        (a == RraDeferReentry <==> isDraining)
+        && (a == RraNoOp <==> (!isDraining && slabCount == 0 && !hasLarge && !hasForeign && !hasDtors))
+        && (a == RraFastCursorRewind <==> (!isDraining && slabCount == 1 && !hasLarge && !hasForeign && !hasDtors))
+        && (a == RraSlowDrainKeepOne <==> (!isDraining && (slabCount > 1 || hasLarge || hasForeign || hasDtors)))
+= if (isDraining) RraDeferReentry
+    else if (hasLarge || hasForeign || hasDtors || slabCount > 1) RraSlowDrainKeepOne
+    else if (slabCount == 1) RraFastCursorRewind
+    else RraNoOp
+
+// Re-entrant teardown entry state transition on `RcRegionV2.flags`:
+//   bit 0 (`1`) = `DRAINING` — callbacks cannot prematurely rewind cursor or free slabs/large
+//   bit 1 (`2`) = `PENDING_RELEASE` — re-entrant `release` upgrades an outer `reset` to full release
+pub verified def rcRegionTeardownEnter(flags: Int, isRelease: Bool): (Bool, Int)
+    requires flags >= 0 && flags <= 3
+    ensures res -> match res {
+        (shouldRun, nextFlags) ->
+            nextFlags >= 1 && nextFlags <= 3
+            && (nextFlags & 1) != 0
+            && (shouldRun <==> ((flags & 1) == 0))
+            && (((nextFlags & 2) != 0) <==> (isRelease || (flags & 2) != 0))
+    }
+= {
+    let alreadyDraining = (flags & 1) != 0;
+    let relBit = if (isRelease || (flags & 2) != 0) 2 else 0;
+    (!alreadyDraining, 1 | relBit)
+}
+
+// Scope-isolation entry for the Perceus deferred-drop queue and step frame during
+// `RcRegionV2` teardown:
+//   - Always isolates the enclosing step frame (`outerDraining`, `outerBudget`,
+//     `outerDone`) even when `outerLen == 0` (e.g., last outer item already popped
+//     by `rc_drain_drops`), installing a local forced O(1)-stack drain frame
+//     (`localDraining == 1`, `localForce == true`).
+//   - Stashes any pre-existing outer queue (`outerLen > 0`) and increments
+//     `scopedDepth` so local pushes allocate separate chunks instead of
+//     overwriting `drop_first_chunk`.
+// Returns `(shouldStashQueue, savedLen, nextScopedDepth, localDraining, localForce)`.
+pub verified def rcDropQueueScopeEnter(
+    outerLen: Int,
+    scopedDepth: Int,
+    outerDraining: Int,
+    outerBudget: Int,
+    outerDone: Int
+): (Bool, Int, Int, Int, Bool)
+    requires outerLen >= 0
+    requires scopedDepth >= 0 && scopedDepth < 1000000
+    requires outerDraining >= 0
+    requires outerBudget >= 0
+    requires outerDone >= 0
+    ensures res -> match res {
+        (shouldStash, savedLen, nextDepth, localDraining, localForce) ->
+            (shouldStash <==> outerLen > 0)
+            && savedLen == outerLen
+            && (shouldStash ==> nextDepth == scopedDepth + 1)
+            && (!shouldStash ==> nextDepth == scopedDepth)
+            && nextDepth >= scopedDepth
+            && (outerLen > 0 ==> nextDepth > 0)
+            && localDraining == 1
+            && localForce
+    }
+= if (outerLen > 0) (true, outerLen, scopedDepth + 1, 1, true)
+    else (false, 0, scopedDepth, 1, true)
+
+// Scope-isolation exit restoring a stashed outer Perceus deferred-drop queue and
+// outer step frame (`savedDraining`, `savedBudget`, `savedDone`) once the local
+// teardown queue has been flushed empty (`localLen == 0`).
+// Returns `(restoredLen, nextScopedDepth, restoredDraining, restoredBudget, restoredDone)`.
+pub verified def rcDropQueueScopeExit(
+    savedLen: Int,
+    hadOuter: Bool,
+    localLen: Int,
+    scopedDepth: Int,
+    savedDraining: Int,
+    savedBudget: Int,
+    savedDone: Int
+): (Int, Int, Int, Int, Int)
+    requires savedLen >= 0
+    requires localLen == 0
+    requires scopedDepth >= 0 && scopedDepth <= 1000000
+    requires hadOuter ==> (savedLen > 0 && scopedDepth > 0)
+    requires savedDraining >= 0
+    requires savedBudget >= 0
+    requires savedDone >= 0
+    ensures res -> match res {
+        (restoredLen, nextDepth, restoredDraining, restoredBudget, restoredDone) ->
+            (hadOuter ==> (restoredLen == savedLen && nextDepth == scopedDepth - 1))
+            && (!hadOuter ==> (restoredLen == 0 && nextDepth == scopedDepth))
+            && nextDepth >= 0
+            && restoredDraining == savedDraining
+            && restoredBudget == savedBudget
+            && restoredDone == savedDone
+    }
+= if (hadOuter) (savedLen, scopedDepth - 1, savedDraining, savedBudget, savedDone)
+    else (0, scopedDepth, savedDraining, savedBudget, savedDone)
+
+// Single source of truth for `RcRegionV2` fixpoint teardown draining (`rcRegionV2DrainAux`):
+//   - `RdaDrainDtors`    whenever `hasDtors`
+//   - `RdaDrainForeign`  whenever `!hasDtors && hasForeign`
+//   - `RdaFlushDeferred` whenever `!hasDtors && !hasForeign && hasDeferred` (flushes Perceus
+//                        deferred-drop queue synchronously so nested/budget-deferred callbacks
+//                        finish before `large`/slab teardown and may re-enter the loop)
+//   - `RdaDone`          ONLY when all three (`!hasDtors && !hasForeign && !hasDeferred`) hold.
+pub verified def rcRegionDrainStep(
+    hasDtors: Bool,
+    hasForeign: Bool,
+    hasDeferred: Bool
+): RegionDrainAction
+    ensures a ->
+        (a == RdaDone <==> (!hasDtors && !hasForeign && !hasDeferred))
+        && (a == RdaDrainDtors <==> hasDtors)
+        && (a == RdaDrainForeign <==> (!hasDtors && hasForeign))
+        && (a == RdaFlushDeferred <==> (!hasDtors && !hasForeign && hasDeferred))
+        && ((hasDtors || hasForeign || hasDeferred) ==> a != RdaDone)
+= if (hasDtors) RdaDrainDtors
+    else if (hasForeign) RdaDrainForeign
+    else if (hasDeferred) RdaFlushDeferred
+    else RdaDone
+
+// Single source of truth for final slab disposition in `rcRegionV2TeardownImpl`:
+// releases all slabs if either the outer entry was `release` (`isRelease`) OR a nested
+// callback latched `PENDING_RELEASE` (`(finalFlags & 2) != 0`); otherwise keeps 1 slab pinned.
+pub verified def rcRegionTeardownExitMode(
+    isRelease: Bool,
+    finalFlags: Int
+): RegionTeardownMode
+    requires finalFlags >= 0 && finalFlags <= 3
+    ensures m ->
+        (m == RtmReleaseAllSlabs <==> (isRelease || (finalFlags & 2) != 0))
+        && (m == RtmKeepOneSlab <==> (!isRelease && (finalFlags & 2) == 0))
+        && (((finalFlags & 2) != 0) ==> m == RtmReleaseAllSlabs)
+= if (isRelease || (finalFlags & 2) != 0) RtmReleaseAllSlabs else RtmKeepOneSlab
+
+// Exact slab conservation split when returning `nSlabs` slabs to a bounded per-thread
+// cache (`tlsCount <= tlsLimit`): returns `(keepInTls, spillToGlobal)`.
+pub verified def rcRegionSlabReturnSplit(tlsCount: Int, nSlabs: Int, tlsLimit: Int): (Int, Int)
+    requires tlsLimit >= 1 && tlsLimit <= 64
+    requires tlsCount >= 0 && tlsCount <= tlsLimit
+    requires nSlabs >= 0
+    ensures res -> match res {
+        (keepTls, spillGlobal) ->
+            keepTls >= 0
+            && spillGlobal >= 0
+            && keepTls + spillGlobal == nSlabs
+            && tlsCount + keepTls <= tlsLimit
+            && (spillGlobal > 0 ==> tlsCount + keepTls == tlsLimit)
+            && (spillGlobal == 0 ==> keepTls == nSlabs)
+    }
+= {
+    let room = tlsLimit - tlsCount;
+    let keep = if (nSlabs <= room) nSlabs else room;
+    (keep, nSlabs - keep)
+}
+
+// Push-slot index and new-chunk trigger for 64-entry region foreign/dtor tracking chunks.
+pub verified def rcRegionTrackChunkPushIdx(curLen: Int): (Int, Bool)
+    requires curLen >= 0 && curLen <= 64
+    ensures res -> match res {
+        (idx, needNew) ->
+            idx >= 0 && idx < 64
+            && (needNew <==> curLen == 64)
+            && (needNew ==> idx == 0)
+            && (!needNew ==> idx == curLen)
+    }
+= if (curLen >= 64) (0, true) else (curLen, false)

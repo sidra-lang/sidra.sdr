@@ -26943,6 +26943,10 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include "$T89_DIR/rc_aux_cabi.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_rc_aux_cabi$EXE_EXT"
 assert_eq "t89_rc_aux_cabi" "RC_AUX_CABI_OK" "$("$T89_DIR/t89_rc_aux_cabi$EXE_EXT")"
 
+# 89aa2. Static No-Evacuation `RcRegionV2`: 16 KiB bump slab, O(1) cursor reset, fixpoint drain, re-entrant guard, TLS slab cache & detach
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include "tests/rc_region_v2_cabi_test.c" "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$T89_DIR/t89_rc_region_v2_cabi$EXE_EXT"
+assert_eq "t89_rc_region_v2_cabi" "RC_REGION_V2_CABI_OK" "$("$T89_DIR/t89_rc_region_v2_cabi$EXE_EXT")"
+
 # 89ab. RcHandle invalid/UAF abort diagnostics match exact runtime error strings
 for mode in trap_get_null trap_uaf; do
     set +e
@@ -27539,7 +27543,7 @@ typedef struct {
     int32_t drop_draining;
     int32_t cycle_collecting;
     int32_t drop_force_all;
-    int32_t pad_drop_b;
+    int32_t drop_scoped_depth;
     int64_t alloc_bytes_local;
     int64_t alloc_small_pending;
     int64_t alloc_count_total;
@@ -27562,6 +27566,8 @@ typedef struct {
     rc_drop_chunk_t drop_first_chunk;
     int64_t purple_new_since_cc;
     int64_t cycle_next_wait;
+    void *region_slab_head;
+    int64_t region_slab_count;
 } rc_thread_state_t;
 
 typedef struct {
