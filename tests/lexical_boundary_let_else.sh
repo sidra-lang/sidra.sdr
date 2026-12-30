@@ -510,7 +510,9 @@ PY
 PASS=$((PASS + 1))
 
 # Dogfood check: verify compiled `core.layout.validateTypeLayoutRec` has zero EffRes/EffSlot
-if [ -f "build/stage3.ll" ]; then
+if [ -n "${SIDRA_STAGE2_LL:-}" ] && [ -f "$SIDRA_STAGE2_LL" ]; then
+    LAYOUT_LL="$SIDRA_STAGE2_LL"
+elif [ -f "build/stage3.ll" ]; then
     LAYOUT_LL="build/stage3.ll"
 elif [ -f "build/stage2.ll" ]; then
     LAYOUT_LL="build/stage2.ll"

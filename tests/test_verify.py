@@ -1963,6 +1963,13 @@ def _submit_d1_tasks(
             ["--fn", "classifySolverAnswer"],
         ),
         (
+            "resolveGlobalCacheRootOrigin_sidra_home_beats_xdg",
+            repo_root / "src" / "cache_store" / "cas_kernel.sdr",
+            "= if (hasAbsXdg) {\n    GcrXdgCache\n} else if (hasExplicitSidraHome) {\n    GcrSidraHomeCache",
+            "= if (hasExplicitSidraHome) {\n    GcrSidraHomeCache\n} else if (hasAbsXdg) {\n    GcrXdgCache",
+            ["--fn", "resolveGlobalCacheRootOrigin"],
+        ),
+        (
             "planPreLockKeyClaim_off_by_one_le",
             repo_root / "src" / "cache_store" / "cas_kernel.sdr",
             "} else if (heldStripeCount < maxHeldStripes) {\n    PlaTryAcquireNewStripe",
@@ -8281,14 +8288,17 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
 def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = False) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_d2_") as td2:
         tmp2 = Path(td2)
-        d2_env = os.environ.copy()
-        d2_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
-        if (concurrent_pool or d2_env.get("SIDRA_VERIFY_CONCURRENT") == "1") and not d2_env.get("SIDRA_JOBS"):
+        d2_build_env = os.environ.copy()
+        # Skip ThinLTO for this ephemeral checked compiler binary (`-O1` per-CGU optimization
+        # already preserves LLVM TCO) and reuse the caller/global shared CGU cache so unchanged
+        # `--contracts=check` CGUs hit `build/cgu/` across runs, worktrees, and compiler binaries.
+        d2_build_env["SIDRA_LTO"] = "0"
+        if (concurrent_pool or d2_build_env.get("SIDRA_VERIFY_CONCURRENT") == "1") and not d2_build_env.get("SIDRA_JOBS"):
             # Use up to 4 CGU clang jobs on >=4-core hosts so _run_d2 finishes fast
             # without saturating all cores during Z3 verification.
             cpus = os.cpu_count() or 4
             d2_jobs = 1 if cpus <= 2 else min(4, max(2, cpus // 2))
-            d2_env["SIDRA_JOBS"] = str(d2_jobs)
+            d2_build_env["SIDRA_JOBS"] = str(d2_jobs)
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
         # `-O1` preserves LLVM TCO (no stack overflow on self-check) while skipping
         # heavy `-O2` IPO/inlining passes (~2-3x faster compiler build).
@@ -8296,13 +8306,17 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
             sidra, "--contracts=check", "--src-root", str(repo_root),
             "--runtime", runtime, "-O1", "-o", str(checked_bin),
             str(repo_root / "src" / "sidra.sdr"),
-        ], env=d2_env)
+        ], env=d2_build_env)
         assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
         # Verify contracts are genuinely live (not erased) in sidra_checked
         bin_bytes = checked_bin.read_bytes()
         assert b"Contract error:" in bin_bytes, "D2 sidra_checked binary missing live 'Contract error:' strings!"
+        # Isolate the ephemeral checked binary's own cache so self-check genuinely executes live
+        # runtime contracts cold without leaving a throwaway generation in the global cache.
+        d2_run_env = d2_build_env.copy()
+        d2_run_env["SIDRA_CACHE_DIR"] = str(tmp2 / "cache")
         # Self-check the entire compiler under live runtime contracts
-        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")], env=d2_env)
+        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")], env=d2_run_env)
         assert r_self.returncode == 0, f"D2 sidra_checked self-check failed:\n{r_self.stdout}\n{r_self.stderr}"
         # Multi-backend codegen under live runtime contracts (native IR, wasm-gc, js),
         # exercising HOF combinator opt, `$spec$`, `$flat$`, and known-match reduction live!
@@ -8327,15 +8341,15 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
             encoding="utf-8",
             newline="\n",
         )
-        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)], env=d2_env)
+        r_nat = run([str(checked_bin), "-O2", "-e", "-o", str(tmp2 / "mini.ll"), str(mini)], env=d2_run_env)
         assert r_nat.returncode == 0, f"D2 native codegen failed:\n{r_nat.stdout}\n{r_nat.stderr}"
         mini_ll_txt = (tmp2 / "mini.ll").read_text(encoding="utf-8")
         assert "foldLoop$spec$" in mini_ll_txt and "$flat$" in mini_ll_txt, (
             "D2 sidra_checked -O2 missing live $spec$ / $flat$ optimization!"
         )
-        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)], env=d2_env)
+        r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)], env=d2_run_env)
         assert r_wgc.returncode == 0, f"D2 wasm-gc codegen failed:\n{r_wgc.stdout}\n{r_wgc.stderr}"
-        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)], env=d2_env)
+        r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)], env=d2_run_env)
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
         print("PASS [d2_sidra_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
 

@@ -24611,7 +24611,7 @@ EOF
     fi
 fi
 
-# 88k. Cross-worktree `build --dev --contracts=check` must report contract failure paths under wtB (NEVER wtA!)
+# 88k. Cross-worktree `build --dev --contracts=check` hits cross-wt cache & reports worktree-relative paths (NEVER wtA!)
 mkdir -p "$T88_ROOT/m1_wtA/src" "$T88_ROOT/m1_wtB/src"
 cat > "$T88_ROOT/m1_wtA/sidra.toml" << 'EOF'
 name = "p42_m1_contracts"
@@ -24631,13 +24631,17 @@ EOF
 cp "$T88_ROOT/m1_wtA/sidra.toml" "$T88_ROOT/m1_wtB/sidra.toml"
 cp "$T88_ROOT/m1_wtA/src/"*.sdr "$T88_ROOT/m1_wtB/src/"
 (cd "$T88_ROOT/m1_wtA" && SIDRA_HOME="$T88_ROOT/homeA" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1A" >/dev/null 2>&1)
-(cd "$T88_ROOT/m1_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1B" >/dev/null 2>&1)
+(cd "$T88_ROOT/m1_wtB" && SIDRA_HOME="$T88_ROOT/homeB" SIDRA_CACHE_DIR="$T88_ROOT/shared_cache" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_88" build --dev --contracts=check --runtime "$ABS_RT_88" -o "$T88_ROOT/binM1B" 2>"$T88_ROOT/m1_wtB.stats" >/dev/null)
+if ! grep -q "dev_fast_hit=1" "$T88_ROOT/m1_wtB.stats"; then
+    echo "FAIL [p42_m1_contracts_crosswt_cache]: expected cross-wt dev_fast_hit=1, got: $(cat "$T88_ROOT/m1_wtB.stats")" >&2
+    exit 1
+fi
 set +e
 T88_M1_OUT="$("$T88_ROOT/binM1B" 2>&1)"
 T88_M1_RC=$?
 set -e
 T88_M1_NORM="$(printf '%s\n' "$T88_M1_OUT" | tr '\\' '/')"
-if [ "$T88_M1_RC" -eq 0 ] || printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtA" || ! printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtB"; then
+if [ "$T88_M1_RC" -eq 0 ] || printf '%s\n' "$T88_M1_NORM" | grep -qi "m1_wtA" || ! printf '%s\n' "$T88_M1_NORM" | grep -q "Contract error: requires violated at src/check_mod.sdr:2:"; then
     echo "FAIL [p42_m1_contracts_crosswt]: rc=$T88_M1_RC out='$T88_M1_OUT'" >&2
     exit 1
 fi
@@ -36486,7 +36490,7 @@ EOF
 assert_eq "bce_persistent_paths" "ok" "$("$TMP_DIR/bce_paths$EXE_EXT")"
 
 # 114. P8.7 Local Exclusive ADT In-Place Reuse (FBIP)
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_7_adt_reuse.sh
 PASS=$((PASS + 1))
 
 # 115. P8.6 Restricted CTFE & .rodata Static Data Baking
@@ -39176,16 +39180,39 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
 PASS=$((PASS + 1))
 
-# 161. Pure Perceus RC Slab, FBIP Reuse & Wave R5 Cycle Collection + Bounded Deferred Drop Suites
+# 161. Pure Perceus RC Slab Allocation Suite
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/p8_7_adt_reuse.sh
+PASS=$((PASS + 1))
+
+# 1611. Pure Perceus Wave R5 Cycle Collection & Bounded Deferred Drop Suite
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_cycle_deferred_drop.sh
+PASS=$((PASS + 1))
+
+# 1612. Pure Perceus RC PR #421 R1 Regressions
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_pr421_r1_regressions.sh
+PASS=$((PASS + 1))
+
+# 1613. Pure Perceus RC ST/MT Specialization Wave 1
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_st_mt_spec_w1.sh
+PASS=$((PASS + 1))
+
+# 1614. Pure Perceus Static RC Elimination Track A
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/static_elim_track_a.sh
+PASS=$((PASS + 1))
+
+# 1615. Pure Perceus Borrow Inference & FBIP Reuse Wave 3
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/rc_borrow_fbip_w3.sh
+PASS=$((PASS + 1))
+
+# 1616. Pure Perceus Implicit Local RC Elimination
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_implicit_local_elim.sh
+PASS=$((PASS + 1))
+
+# 1617. Wave 2a Parallel Backend Determinism
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2a_par_backend_determinism.sh
+PASS=$((PASS + 1))
+
+# 1618. Wave 2b Ground TLS Slimming
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2b_ground_tls_slim.sh
 PASS=$((PASS + 1))
 
@@ -39899,8 +39926,27 @@ PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
-    CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
-    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_BIN" tools/compiletest.sdr
+    CT_CACHE_DIR="build/.test_tools"
+    mkdir -p "$CT_CACHE_DIR"
+    CT_KEY="$("$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$CC" << 'PY'
+import hashlib, pathlib, sys
+h = hashlib.sha256()
+h.update(b"compiletest-v1|lto=0|-O2|")
+h.update(sys.argv[3].encode("utf-8"))
+for p in sorted([pathlib.Path("tools/compiletest.sdr"), *pathlib.Path("tools/compiletest").glob("*.sdr"), pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])]):
+    h.update(b"\0")
+    h.update(str(p).encode("utf-8"))
+    h.update(b"\0")
+    h.update(p.read_bytes())
+print(h.hexdigest()[:16])
+PY
+)"
+    CT_BIN="$CT_CACHE_DIR/compiletest_${CT_KEY}$EXE_EXT"
+    if [ ! -x "$CT_BIN" ]; then
+        CT_TMP="$CT_CACHE_DIR/compiletest_${CT_KEY}.tmp.$$$EXE_EXT"
+        SIDRA_LTO=0 CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_TMP" tools/compiletest.sdr
+        mv -f "$CT_TMP" "$CT_BIN"
+    fi
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
     else
@@ -39917,8 +39963,27 @@ fi
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, stdout_file)
 _CT_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [ "$_CT_SUBSET" = "platform" ]; then
-    CT_PLAT_BIN="$TMP_DIR/compiletest_plat$EXE_EXT"
-    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_PLAT_BIN" tools/compiletest.sdr
+    CT_CACHE_DIR="build/.test_tools"
+    mkdir -p "$CT_CACHE_DIR"
+    CT_KEY="$("$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$CC" << 'PY'
+import hashlib, pathlib, sys
+h = hashlib.sha256()
+h.update(b"compiletest-v1|lto=0|-O2|")
+h.update(sys.argv[3].encode("utf-8"))
+for p in sorted([pathlib.Path("tools/compiletest.sdr"), *pathlib.Path("tools/compiletest").glob("*.sdr"), pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])]):
+    h.update(b"\0")
+    h.update(str(p).encode("utf-8"))
+    h.update(b"\0")
+    h.update(p.read_bytes())
+print(h.hexdigest()[:16])
+PY
+)"
+    CT_PLAT_BIN="$CT_CACHE_DIR/compiletest_${CT_KEY}$EXE_EXT"
+    if [ ! -x "$CT_PLAT_BIN" ]; then
+        CT_TMP="$CT_CACHE_DIR/compiletest_${CT_KEY}.tmp.$$$EXE_EXT"
+        SIDRA_LTO=0 CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_TMP" tools/compiletest.sdr
+        mv -f "$CT_TMP" "$CT_PLAT_BIN"
+    fi
     CT_SKIP_ARG=""
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         CT_SKIP_ARG="--skip-verify"

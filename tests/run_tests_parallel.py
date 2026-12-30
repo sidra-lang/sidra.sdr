@@ -226,7 +226,7 @@ def main():
             r"blocking|embed|noalloc|write.?barrier|safepoint|card.?table|symlink|junction|"
             r"cache.?governance|c_sources|thinlto|response\.rsp|pal|partabulate|immarray|"
             r"thread|mutex|socket|tcp|udp|mmap)\b"
-            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|122|128|139|140|161|168|173|177|178|183|1243)\."
+            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|114|122|128|139|140|161|1611|1612|1613|1614|1615|1616|1617|1618|168|173|177|178|183|1243)\."
             r")",
             re.IGNORECASE,
         )
@@ -481,21 +481,37 @@ def main():
             w += min(n_comp_imports, 4) * 1800
             return w
 
-        has_prebuilt_stage2_ll = os.path.isfile(os.path.join(repo_root, "build", "stage2.ll"))
+        prebuilt_stage2_ll = None
+        for cand in (
+            os.environ.get("SIDRA_STAGE2_LL") or "",
+            os.path.join(repo_root, "build", "stage2.ll"),
+            os.path.join(repo_root, "build", "stage3.ll"),
+        ):
+            if cand and os.path.isfile(cand):
+                prebuilt_stage2_ll = os.path.abspath(cand)
+                break
+        has_prebuilt_stage2_ll = prebuilt_stage2_ll is not None
+        if prebuilt_stage2_ll is not None:
+            base_env["SIDRA_STAGE2_LL"] = prebuilt_stage2_ll
         # Measured lower-bound weights (approx. 500 pts/sec) from Linux x86_64 CI
-        # timings (PR #430) so heavy sections that under-score under static regexes
-        # never collide on the same shard.
+        # timings (PR #430) & M5 multi-worker profiling so heavy sections that
+        # under-score under static regexes never stall the tail or collide on the same shard.
         measured_slow_weights = {
-            "# 161. ": 68000,   # 135.7s
             "# 1322. ": 67000,  # 133.5s
             "# 138. ": 47000,   # 93.1s
             "# 100. ": 34000,   # 68.2s
             "# 4133. ": 33000,  # 65.4s
             "# 4135. ": 25000,  # 48.9s
+            "# 1243. ": 24000,  # Build Cache Part 4/4 (tail-drag guard)
+            "# 156. ": 24000,   # lexical_boundary_let_else (with shared stage2.ll; boosted below if cold)
             "# 167. ": 22000,   # 43.1s
             "# 166. ": 22000,   # 42.6s
             "# 142. ": 22000,   # 42.6s
+            "# 139. ": 20000,   # 3-tier sharded cache governance (tail-drag guard)
             "# 4136. ": 19000,  # 38.2s
+            "# 1612. ": 19000,  # rc_pr421_r1_regressions.sh (split from #161)
+            "# 1613. ": 18000,  # rc_st_mt_spec_w1.sh (split from #161)
+            "# 1615. ": 18000,  # rc_borrow_fbip_w3.sh (split from #161)
             "# 181. ": 17000,   # 33.4s (with prebuilt stage2.ll)
             "# 152. ": 17000,   # 33.1s
             "# 178. ": 16000,   # 31.1s
@@ -505,10 +521,13 @@ def main():
             "# 39. ": 14500,    # 28.6s
             "# 510. ": 14500,   # 28.5s
             "# 114. ": 14000,   # 27.3s
+            "# 161. ": 14000,   # rc_slab_w1.sh (split from #161)
             "# 185. ": 13500,   # 26.8s
             "# 4134. ": 13500,  # 26.5s
             "# 115. ": 13000,   # 26.3s
             "# 173. ": 13000,   # 25.5s
+            "# 137. ": 13000,   # sidra test --filter matrix
+            "# 1616. ": 13000,  # rc_implicit_local_elim.sh (split from #161)
             "# 30. ": 12000,    # 24.2s
             "# 101. ": 12000,   # 24.2s
             "# 4. ": 11500,     # 23.1s
@@ -535,6 +554,8 @@ def main():
                 if title.startswith(prefix):
                     w = max(w, floor_w)
                     break
+            if (title.startswith("# 156.") or title.startswith("# 181.")) and not has_prebuilt_stage2_ll:
+                w = max(w, 42000)
             return w
 
         section_weights = {item[0]: _est_weight(item) for item in parallel_sections}
@@ -588,14 +609,57 @@ def main():
             # without starving behind sibling sections or hitting the 600s section cap.
             return max(1, min(5, max(2, (jobs + 1) // 2)))
 
-        def _env_for_section(body, cost):
+        def _needs_stage2_ll(title: str) -> bool:
+            return title.startswith("# 156.") or title.startswith("# 181.")
+
+        stage2_consumers = [item for item in parallel_sections if _needs_stage2_ll(item[1])]
+        shared_stage2_lock = threading.Lock()
+        shared_stage2_path = [prebuilt_stage2_ll]
+        shared_stage2_attempted = [prebuilt_stage2_ll is not None]
+
+        def _ensure_shared_stage2_ll():
+            if len(stage2_consumers) < 2 or shared_stage2_path[0] is not None:
+                return shared_stage2_path[0]
+            with shared_stage2_lock:
+                if shared_stage2_attempted[0]:
+                    return shared_stage2_path[0]
+                shared_stage2_attempted[0] = True
+                dst = os.path.join(work_dir, "shared_stage2.ll")
+                tmp_dst = dst + ".tmp"
+                sidra_bin = base_env.get("SIDRA_BIN") or os.path.join(repo_root, "build", "sidra2")
+                res = subprocess.run(
+                    [sidra_bin, "build", "-e", "-o", tmp_dst],
+                    cwd=repo_root,
+                    env=base_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and os.path.isfile(tmp_dst):
+                    os.replace(tmp_dst, dst)
+                    shared_stage2_path[0] = dst
+                else:
+                    try:
+                        if os.path.exists(tmp_dst):
+                            os.unlink(tmp_dst)
+                    except OSError:
+                        pass
+                return shared_stage2_path[0]
+
+        def _env_for_section(title, body, cost):
+            sec_env = None
             if _is_verify_section(body) and len(parallel_sections) > 1:
                 sec_env = base_env.copy()
                 sec_env["SIDRA_VERIFY_CONCURRENT"] = "1"
                 if not sec_env.get("SIDRA_VERIFY_JOBS"):
                     sec_env["SIDRA_VERIFY_JOBS"] = str(cost)
-                return sec_env
-            return base_env
+            if _needs_stage2_ll(title):
+                ll_path = _ensure_shared_stage2_ll()
+                if ll_path:
+                    if sec_env is None:
+                        sec_env = base_env.copy()
+                    sec_env["SIDRA_STAGE2_LL"] = ll_path
+            return sec_env if sec_env is not None else base_env
 
         # Weighted CPU-token gate: `# 47` reserves `verify_tokens` slots while
         # running its internal Z3/compiler pool, then returns all tokens immediately
@@ -609,7 +673,7 @@ def main():
                     token_cv.wait()
                 avail_tokens[0] -= cost
             try:
-                return run_section(idx, title, body, work_dir, _env_for_section(body, cost))
+                return run_section(idx, title, body, work_dir, _env_for_section(title, body, cost))
             finally:
                 with token_cv:
                     avail_tokens[0] += cost

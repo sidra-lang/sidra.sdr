@@ -77,6 +77,19 @@ def create_project(root: Path, with_c_helper: bool = False):
         )
     (root / "src" / "main.sdr").write_text(main_src, encoding="utf-8")
 
+def make_distinct_compiler_copy(src: Path, dst: Path, tag: str) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", "--identifier", f"com.sidra.test.{tag}", str(dst)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        with open(dst, "ab") as fh:
+            fh.write(f"\n#SIDRA_TEST_GEN_{tag}\n".encode("ascii"))
+
 SHARD_RE = re.compile(r"^[0-9a-f]{2}$")
 GEN_RE = re.compile(r"^g_[0-9a-f]{16}$")
 
@@ -118,6 +131,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         g0 / "proj" / "sdrbuild",
         g0 / "proj" / "sdri",
         g0 / "proj" / "sdrmeta",
+        cache1 / "cgu",
         cache1 / "native",
     ]
     for sr in sharded_roots:
@@ -177,8 +191,8 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     bin_wt_a.parent.mkdir(parents=True, exist_ok=True)
     bin_wt_b.parent.mkdir(parents=True, exist_ok=True)
     bin_wt_c.parent.mkdir(parents=True, exist_ok=True)
-    for dst in (bin_installed, bin_wt_a, bin_wt_b, bin_wt_c):
-        shutil.copy2(sidra_bin, dst)
+    for tag, dst in (("installed", bin_installed), ("wta", bin_wt_a), ("wtb", bin_wt_b), ("wtc", bin_wt_c)):
+        make_distinct_compiler_copy(sidra_bin, dst, tag)
 
     env_g = make_env(home_gen, None, {"SIDRA_CACHE_NO_AUTO_GC": "1"})
     for b in (bin_installed, bin_wt_a, bin_wt_b, bin_wt_c):
@@ -197,9 +211,9 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
                 exe_to_gen[Path(ln.split("\t", 1)[1]).resolve()] = gd
     assert len(exe_to_gen) == 4, f"expected 4 mapped gens, got {exe_to_gen}"
 
-    # Verify status shows [current], [live,installed], [live]
+    # Verify status shows [current], [live,installed], [live] and shared cgu line
     st_out = run_cmd([str(bin_wt_c), "cache", "status"], env=env_g).stdout
-    assert "[current]" in st_out and "[live,installed]" in st_out and "[live]" in st_out, (
+    assert "[current]" in st_out and "[live,installed]" in st_out and "[live]" in st_out and "  cgu: " in st_out, (
         f"unexpected status output:\n{st_out}"
     )
 
@@ -563,8 +577,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         bins_r = []
         for tag in ("ra", "rb", "rc", "rd"):
             bp = tmp / f"rbin_{tag}" / f"sidra{exe_ext}"
-            bp.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(sidra_bin, bp)
+            make_distinct_compiler_copy(sidra_bin, bp, f"race_{tag}")
             bins_r.append(bp)
 
         # (11a) 4 non-installed generations: A pauses mid-link, B/C/D trigger auto-GC -> A must finish cleanly!

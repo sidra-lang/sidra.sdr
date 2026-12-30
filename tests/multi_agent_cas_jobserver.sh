@@ -924,4 +924,199 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         lines = [ln.strip() for ln in ap_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert "compile=True" in lines and "link=True" in lines, f"P1-2 regression: expected slot_0 busy during BOTH compile and link, got {lines}"
         print(f"PASS [apple_link_jobserver_probe]: macos-app slot_0 busy verified on compile & link ({lines})")
+
+    # =========================================================================
+    # 6. Wave 1: Cross-$HOME Jobserver Sharing via XDG_CACHE_HOME (+ Fallback Isolation)
+    # =========================================================================
+    w1_xdg = tmp / "w1_shared_xdg"
+    w1_js_state = tmp / "w1_js_state.json"
+    w1_js_lock = tmp / "w1_js.lock"
+    w1_js_state.write_text('{"active": 0, "max": 0, "total": 0}', encoding="utf-8")
+
+    def run_xdg_js_agent(idx: int):
+        agent_home = tmp / f"w1_agent_home_{idx}"
+        agent_home.mkdir(exist_ok=True)
+        env = dict(os.environ)
+        env["HOME"] = str(agent_home)
+        env["SIDRA_HOME"] = str(agent_home / ".sidra")
+        env["XDG_CACHE_HOME"] = str(w1_xdg)
+        env.pop("SIDRA_JOBSERVER_DIR", None)
+        env.pop("SIDRA_CACHE_DIR", None)
+        env.pop("SIDRA_NO_CAS", None)
+        env["SIDRA_MAX_GLOBAL_JOBS"] = "1"
+        env["SIDRA_JOBS"] = "1"
+        env["JS_LOCK"] = str(w1_js_lock)
+        env["JS_STATE"] = str(w1_js_state)
+        env["METER_MODE"] = "normal"
+        env["METER_SLEEP"] = "0.22"
+        r = run_cmd(
+            [str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", str(z3_meter), str(js_src)],
+            cwd=tmp, env=env, timeout=90,
+        )
+        d = json.loads(r.stdout)
+        assert d["ok"] is True and d["proved"] == 8, d
+        return agent_home
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        ah0, ah1 = [f.result() for f in [pool.submit(run_xdg_js_agent, 0), pool.submit(run_xdg_js_agent, 1)]]
+    w1_st = json.loads(w1_js_state.read_text(encoding="utf-8"))
+    assert w1_st["max"] == 1 and w1_st["total"] == 2 and w1_st["active"] == 0, f"cross-HOME XDG jobserver over-subscribed: {w1_st}"
+    assert (w1_xdg / "sidra" / "jobserver" / "slot_0.lock").is_file(), "expected slot_0.lock under $XDG_CACHE_HOME/sidra/jobserver"
+    assert not (ah0 / ".sidra" / "jobserver").exists() and not (ah1 / ".sidra" / "jobserver").exists(), (
+        "must not split jobserver into per-agent $SIDRA_HOME/jobserver when XDG_CACHE_HOME is set"
+    )
+
+    # Fallback without XDG_CACHE_HOME & without SIDRA_HOME -> $HOME/.cache/sidra/jobserver
+    fb_home = tmp / "w1_fb_home"
+    fb_home.mkdir()
+    fb_env = dict(os.environ, HOME=str(fb_home), SIDRA_MAX_GLOBAL_JOBS="1", SIDRA_JOBS="1")
+    for k in ("XDG_CACHE_HOME", "SIDRA_HOME", "SIDRA_JOBSERVER_DIR", "SIDRA_CACHE_DIR", "SIDRA_NO_CAS"):
+        fb_env.pop(k, None)
+    run_cmd([str(sidra_bin), "verify", "--no-project", "--no-cache", "--json", "--solver", real_z3, str(js_src)], cwd=tmp, env=fb_env)
+    assert (fb_home / ".cache" / "sidra" / "jobserver" / "slot_0.lock").is_file(), "expected fallback slot_0.lock under $HOME/.cache/sidra/jobserver"
+    assert not (fb_home / ".sidra" / "jobserver").exists(), "deprecated $HOME/.sidra/jobserver must not be created"
+    print("PASS [w1_cross_home_jobserver_sharing]: XDG_CACHE_HOME/sidra/jobserver cap=1 across distinct HOMEs + ~/.cache fallback OK")
+
+    # =========================================================================
+    # 7. Wave 1: Same-Content Different-Path Binary Fingerprint Unification & Multi-Exe Liveness
+    # =========================================================================
+    fp_cache = tmp / "w1_fp_cache"
+    fp_home = tmp / "w1_fp_home"
+    copy_a = tmp / "w1_copy_a" / f"sidra{exe_ext}"
+    copy_b = tmp / "w1_copy_b" / f"sidra{exe_ext}"
+    copy_a.parent.mkdir()
+    copy_b.parent.mkdir()
+    shutil.copy2(sidra_bin, copy_a)
+    shutil.copy2(sidra_bin, copy_b)
+    fp_env = dict(os.environ, HOME=str(fp_home), SIDRA_HOME=str(fp_home / ".sidra"), SIDRA_CACHE_DIR=str(fp_cache),
+                  SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1")
+    fp_env.pop("XDG_CACHE_HOME", None)
+    fp_env.pop("SIDRA_NO_CAS", None)
+
+    run_cmd([str(copy_a), "check"], cwd=wts[0], env=fp_env)
+    r_copy_b = run_cmd([str(copy_b), "check"], cwd=wts[1], env=fp_env)
+    assert "check=hit" in r_copy_b.stderr, f"byte-identical compiler at different path must hit check=hit: {r_copy_b.stderr}"
+    fp_gens = [p for p in (fp_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(fp_gens) == 1, f"byte-identical compiler copies must share 1 genId, got {fp_gens}"
+    meta_txt = (fp_gens[0] / ".meta").read_text(encoding="utf-8")
+    assert str(copy_a) in meta_txt and str(copy_b) in meta_txt, f".meta must track both paths:\n{meta_txt}"
+
+    # Create a distinct-content compiler to inspect status/gc after deleting copy_a (must stay [live] via copy_b!)
+    other_bin = tmp / "w1_other_bin" / f"sidra{exe_ext}"
+    other_bin.parent.mkdir()
+    shutil.copy2(sidra_bin, other_bin)
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "com.sidra.test.w1other", str(other_bin)], check=True, capture_output=True)
+    else:
+        with open(other_bin, "ab") as fh:
+            fh.write(b"\n#SIDRA_TEST_W1_OTHER\n")
+    copy_a.unlink()
+    st_still_live = run_cmd([str(other_bin), "cache", "status"], env=fp_env).stdout
+    assert "0 dead" in st_still_live and "[live]" in st_still_live, f"gen must stay [live] via copy_b after copy_a deleted:\n{st_still_live}"
+    copy_b.unlink()
+    st_now_dead = run_cmd([str(other_bin), "cache", "status"], env=fp_env).stdout
+    assert "1 dead" in st_now_dead and "[dead]" in st_now_dead, f"gen must become [dead] once all copies deleted:\n{st_now_dead}"
+    print("PASS [w1_content_fingerprint_unification]: same-content copies share 1 genId, hit check=hit & multi-exe liveness OK")
+
+    # =========================================================================
+    # 8. Wave 1: Cross-Different-Binary Shared `build/cgu/` Object Reuse
+    # =========================================================================
+    xb_cache = tmp / "w1_xbin_cache"
+    xb_cc_logs = tmp / "w1_xbin_cc_logs"
+    xb_cc_logs.mkdir()
+    bin_x1 = tmp / "w1_xbin_1" / f"sidra{exe_ext}"
+    bin_x2 = tmp / "w1_xbin_2" / f"sidra{exe_ext}"
+    bin_x1.parent.mkdir()
+    bin_x2.parent.mkdir()
+    shutil.copy2(sidra_bin, bin_x1)
+    shutil.copy2(sidra_bin, bin_x2)
+    if sys.platform == "darwin":
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "com.sidra.test.w1x1", str(bin_x1)], check=True, capture_output=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "com.sidra.test.w1x2", str(bin_x2)], check=True, capture_output=True)
+    else:
+        with open(bin_x1, "ab") as fh:
+            fh.write(b"\n#SIDRA_TEST_W1_X1\n")
+        with open(bin_x2, "ab") as fh:
+            fh.write(b"\n#SIDRA_TEST_W1_X2\n")
+
+    xb_env = dict(os.environ, SIDRA_CACHE_DIR=str(xb_cache), SIDRA_JOBSERVER_DIR=str(shared_js),
+                  SIDRA_MAX_GLOBAL_JOBS="4", SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+                  CC=str(cc_wrap), CC_LOG_DIR=str(xb_cc_logs))
+    xb_env.pop("XDG_CACHE_HOME", None)
+    xb_env.pop("SIDRA_NO_CAS", None)
+
+    out_x1 = tmp / f"xbin_app1{exe_ext}"
+    out_x2 = tmp / f"xbin_app2{exe_ext}"
+    run_cmd([str(bin_x1), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_x1)], cwd=wts[0], env=xb_env)
+    assert run_cmd([str(out_x1)], cwd=wts[0]).stdout.strip() == "640"
+    assert len(list((xb_cache / "cgu").rglob("cgu_*.o"))) >= 4, "expected shared cgu_*.o files under build/cgu/"
+    for p in xb_cc_logs.glob("cc_*.log"):
+        p.unlink()
+
+    r_x2 = run_cmd([str(bin_x2), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_x2)], cwd=wts[1], env=xb_env)
+    assert run_cmd([str(out_x2)], cwd=wts[1]).stdout.strip() == "640"
+    xb_gens = [p for p in (xb_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(xb_gens) == 2, f"expected 2 distinct compiler gens for distinct binaries, got {xb_gens}"
+    xb_cc_calls = len(list(xb_cc_logs.glob("cc_*.log")))
+    assert xb_cc_calls == 0 and "cgu_miss=0" in r_x2.stderr, (
+        f"different compiler binary emitting identical IR must hit shared build/cgu/ with 0 clang -c calls, got calls={xb_cc_calls}, stderr={r_x2.stderr}"
+    )
+    print("PASS [w1_cross_binary_cgu_reuse]: distinct compiler binaries (2 gens) reused 100% shared build/cgu/ objects (0 clang -c)")
+
+    # =========================================================================
+    # 9. Wave 1: `--contracts=check` Cross-Worktree Cache Hit + Relative-Path Diagnostic
+    # =========================================================================
+    cc_chk_cache = tmp / "w1_contracts_cache"
+    cc_chk_logs = tmp / "w1_contracts_cc_logs"
+    cc_chk_logs.mkdir()
+    cwt_a = tmp / "w1_contracts_wt_a"
+    cwt_b = tmp / "w1_contracts_wt_b"
+    for cwt in (cwt_a, cwt_b):
+        (cwt / "src").mkdir(parents=True)
+        (cwt / "sidra.toml").write_text('name = "cchk_demo"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+        (cwt / "src" / "lib.sdr").write_text(
+            "pub def requirePos(x: Int): Int\n"
+            "    requires x > 0\n"
+            "= x + 1\n",
+            encoding="utf-8",
+        )
+        (cwt / "src" / "main.sdr").write_text(
+            "use sys.env.getEnv\n"
+            "use std.str.intToStr\n"
+            "use lib.requirePos\n"
+            "def main(): Void = {\n"
+            "    let x = match getEnv(\"FAIL_CONTRACT\") { Some(\"1\") -> -5, _ -> 10 };\n"
+            "    printLn(intToStr(requirePos(x)))\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+    cchk_env = dict(os.environ, SIDRA_CACHE_DIR=str(cc_chk_cache), SIDRA_JOBSERVER_DIR=str(shared_js),
+                    SIDRA_MAX_GLOBAL_JOBS="4", SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+                    CC=str(cc_wrap), CC_LOG_DIR=str(cc_chk_logs))
+    cchk_env.pop("XDG_CACHE_HOME", None)
+    cchk_env.pop("SIDRA_NO_CAS", None)
+
+    cbin_a = cwt_a / f"cchk_a{exe_ext}"
+    cbin_b = cwt_b / f"cchk_b{exe_ext}"
+    run_cmd([str(sidra_bin), "build", "--dev", "--contracts=check", "--runtime", str(sidra_rt), "-o", str(cbin_a)], cwd=cwt_a, env=cchk_env)
+    assert run_cmd([str(cbin_a)], cwd=cwt_a).stdout.strip() == "11"
+    for p in cc_chk_logs.glob("cc_*.log"):
+        p.unlink()
+
+    r_cwt_b = run_cmd([str(sidra_bin), "build", "--dev", "--contracts=check", "--runtime", str(sidra_rt), "-o", str(cbin_b)], cwd=cwt_b, env=cchk_env)
+    assert run_cmd([str(cbin_b)], cwd=cwt_b).stdout.strip() == "11"
+    cchk_calls = len(list(cc_chk_logs.glob("cc_*.log")))
+    assert cchk_calls == 0 and "cgu_miss=0" in r_cwt_b.stderr and "dev_fast_hit=1" in r_cwt_b.stderr, (
+        f"--contracts=check cross-worktree must hit dev_fast_hit=1 & 0 clang -c calls, got calls={cchk_calls}, stderr={r_cwt_b.stderr}"
+    )
+    r_fail_b = run_cmd([str(cbin_b)], cwd=cwt_b, env=dict(os.environ, FAIL_CONTRACT="1"), check=False)
+    diag_txt = r_fail_b.stdout + r_fail_b.stderr
+    assert r_fail_b.returncode != 0 and "Contract error: requires violated at src/lib.sdr:2:" in diag_txt, (
+        f"expected relative-path contract diagnostic, got rc={r_fail_b.returncode}: {diag_txt!r}"
+    )
+    assert str(cwt_a) not in diag_txt and cwt_a.name not in diag_txt, (
+        f"contract diagnostic leaked sibling worktree absolute path: {diag_txt!r}"
+    )
+    print("PASS [w1_contracts_check_cross_wt]: --contracts=check cross-wt dev_fast_hit=1, 0 clang -c & relative src/lib.sdr:2 diagnostic OK")
 PYEOF

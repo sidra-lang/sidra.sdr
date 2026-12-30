@@ -1,18 +1,24 @@
 // Policy defaults, artifact names, sharding and active generation setup (`cache_store.layout`).
 
+use std.control.forEach
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
+use std.list.listRev
 use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
-use std.str.{intToStr, parseInt, strStartsWith, strEndsWith, strIndexOfByte}
+use std.str.{intToStr, parseInt, strStartsWith, strEndsWith, strIndexOfByte, strSplitChar}
 use std.path.pathJoin
 use sys.env.getEnv
-use sys.fs.{fileExists, fileSize, mkdirAll}
+use sys.fs.{fileExists, fileSize, mkdirAll, readFile}
 use sys.time.nowMs
 use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, hostLstatMeta, hostTouchFile, isAbsOrDrivePath, writeFileAtomicQuiet}
 use host_path.{userHomeDir, toForwardSep, stripTrailingSep}
 use diag.{hexNibbleVal, hexDigitLowerByte}
-use fast_hash.fastHash128Hex
-use cache_store.cas_kernel.{VerifyRootKind, VrkUnderBuildOverride, VrkUnderGlobalDefault, resolveVerifyRootKind}
+use fast_hash.{fastHash128Hex, statCachedFileHash128Binary}
+use cache_store.cas_kernel.{
+    GlobalCacheRootOrigin, GcrXdgCache, GcrSidraHomeCache, GcrUserHomeCache, GcrTempFallback,
+    resolveGlobalCacheRootOrigin,
+    VerifyRootKind, VrkUnderBuildOverride, VrkUnderGlobalDefault, resolveVerifyRootKind
+}
 
 // ============================================================================
 // Constants, Overflow-Safe Arithmetic & Policy Defaults
@@ -88,30 +94,38 @@ pub def cacheMaxBytesDefault(): Int =
         None -> fallbackMaxBytesFromGbOrDefault(),
     }
 
-def defaultXdgFallbackCacheDir(): String =
-    match userHomeDir() {
-        Some(home) -> pathJoin(pathJoin(home, ".cache"), "sidra"),
-        None -> match getEnv("TEMP") {
-            Some(tmp) if (strLen(tmp) > 0) -> pathJoin(pathJoin(tmp, ".cache"), "sidra"),
-            _ -> "/tmp/.cache/sidra",
-        },
+def defaultTempFallbackCacheDir(): String =
+    match getEnv("TEMP") {
+        Some(tmp) if (strLen(tmp) > 0) -> pathJoin(pathJoin(tmp, ".cache"), "sidra"),
+        _ -> "/tmp/.cache/sidra",
     }
 
-/// Resolve Sidra's global disposable cache root (`build/`, `scripts/`, `benches/`, `watch-live/`):
+/// Resolve Sidra's global disposable cache root (`build/`, `scripts/`, `benches/`, `watch-live/`, `jobserver/`):
 ///   1. `$XDG_CACHE_HOME/sidra` when `XDG_CACHE_HOME` is an absolute path (XDG Base Directory Spec);
 ///   2. `$SIDRA_HOME/cache` when `SIDRA_HOME` is explicitly set (preserves isolated `SIDRA_HOME` sandboxes);
 ///   3. `$HOME/.cache/sidra` (standard XDG fallback; `$USERPROFILE/.cache/sidra` on Windows).
 /// Note: `SIDRA_CACHE_DIR` overrides the build cache root at highest priority in `sidraBuildCacheDir()`.
-pub def sidraGlobalCacheDir(): String =
-    normalizeSlashPath(
-        match getEnv("XDG_CACHE_HOME") {
-            Some(xdg) if (isAbsOrDrivePath(xdg)) -> pathJoin(xdg, "sidra"),
-            _ -> match getEnv("SIDRA_HOME") {
-                Some(sh) if (strLen(sh) > 0) -> pathJoin(sh, "cache"),
-                _ -> defaultXdgFallbackCacheDir(),
-            },
-        }
-    )
+pub def sidraGlobalCacheDir(): String = {
+    let xdgOpt = match getEnv("XDG_CACHE_HOME") {
+        Some(xdg) if (isAbsOrDrivePath(xdg)) -> Some(xdg),
+        _ -> None,
+    };
+    let shOpt = match getEnv("SIDRA_HOME") {
+        Some(sh) if (strLen(sh) > 0) -> Some(sh),
+        _ -> None,
+    };
+    let homeOpt = userHomeDir();
+    let hasAbsXdg = match xdgOpt { Some(_) -> true, None -> false };
+    let hasSh = match shOpt { Some(_) -> true, None -> false };
+    let hasHome = match homeOpt { Some(_) -> true, None -> false };
+    let rawRoot = match resolveGlobalCacheRootOrigin(hasAbsXdg, hasSh, hasHome) {
+        GcrXdgCache -> match xdgOpt { Some(xdg) -> pathJoin(xdg, "sidra"), None -> defaultTempFallbackCacheDir() },
+        GcrSidraHomeCache -> match shOpt { Some(sh) -> pathJoin(sh, "cache"), None -> defaultTempFallbackCacheDir() },
+        GcrUserHomeCache -> match homeOpt { Some(home) -> pathJoin(pathJoin(home, ".cache"), "sidra"), None -> defaultTempFallbackCacheDir() },
+        GcrTempFallback -> defaultTempFallbackCacheDir(),
+    };
+    normalizeSlashPath(rawRoot)
+}
 
 /// Resolve Sidra's build cache root:
 ///   `SIDRA_CACHE_DIR` > `$XDG_CACHE_HOME/sidra/build` > (`$SIDRA_HOME/cache/build` if set) > `$HOME/.cache/sidra/build`.
@@ -416,14 +430,22 @@ pub def isStrictGenTrashName(nm: String): Bool =
 // Compiler Generation Identity & Layout Helpers
 // ============================================================================
 
-/// Compute the canonical compiler binary fingerprint for `exeP`.
-/// Single source of truth shared with `sdrmeta`, `sdrbuild`, `sdri`, `cgu`, and generation GC.
-pub def compilerFingerprintForExe(exeP: String): String = {
-    let sz = match fileSize(exeP) { Some(n) -> n, None -> -1 };
-    let mt = hostFileMtimeMsOrNeg(exeP);
-    let id = match hostFileIdentity(exeP) { Some(s) -> s, None -> "" };
-    "sdrmeta-v5|" + exeP + "|" + intToStr(sz) + "|" + intToStr(mt) + "|" + id
-}
+/// Compute the canonical compiler binary fingerprint for `exeP` from its file content
+/// (backed by the racy-mtime-safe `stat_v1.idx` index when initialized).
+/// Byte-identical compiler copies at different paths share the same fingerprint and generation.
+pub def compilerFingerprintForExe(exeP: String): String =
+    match statCachedFileHash128Binary(exeP, true) {
+        Some(contentHash) -> {
+            let sz = match fileSize(exeP) { Some(n) -> n, None -> -1 };
+            "sdrmeta-v6|" + intToStr(sz) + "|" + contentHash
+        },
+        None -> {
+            let sz = match fileSize(exeP) { Some(n) -> n, None -> -1 };
+            let mt = hostFileMtimeMsOrNeg(exeP);
+            let id = match hostFileIdentity(exeP) { Some(s) -> s, None -> "" };
+            "sdrmeta-v6|missing|" + exeP + "|" + intToStr(sz) + "|" + intToStr(mt) + "|" + id
+        },
+    }
 
 /// Deterministic 18-char generation directory name (`"g_<16hex>"`) for `compilerFp`.
 pub def compilerGenIdForFp(compilerFp: String): String =
@@ -435,8 +457,14 @@ pub def genParentDir(buildCacheDir: String): String =
 pub def genRootDir(buildCacheDir: String, genId: String): String =
     pathJoin(genParentDir(buildCacheDir), genId)
 
+/// Per-generation CGU pre-emit reference directory (`build/gen/<genId>/cgu/<xx>/cgu_s_*.ref`).
 pub def genCguDir(buildCacheDir: String, genId: String): String =
     pathJoin(genRootDir(buildCacheDir, genId), "cgu")
+
+/// Cross-generation shared CGU compiled object directory (`build/cgu/<xx>/cgu_<24hex>.o`).
+/// Keyed strictly by full LLVM IR bytes, target, opt/debug/LTO/contract flags, and C toolchain identity.
+pub def sharedCguDir(buildCacheDir: String): String =
+    pathJoin(buildCacheDir, "cgu")
 
 pub def genProjDir(buildCacheDir: String, genId: String): String =
     pathJoin(genRootDir(buildCacheDir, genId), "proj")
@@ -470,8 +498,64 @@ def hasControlLineBreak(s: String): Bool = {
     bad
 }
 
-/// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor and a fresh `.heartbeat`
-/// marker (refreshed if older than `kHeartbeatRefreshMs` = 60s, well below the 600s grace period,
+def listContainsStrLayout(xs: List String, target: String): Bool =
+    match xs {
+        Nil -> false,
+        Cons(h, t) -> if (h == target) true else listContainsStrLayout(t, target),
+    }
+
+def formatGenMetaBody(genId: String, exePaths: List String, safeFp: String): String = {
+    let out = cell ("#sidra-gen-v1\ngen\t" + genId + "\n");
+    forEach(exePaths, p -> {
+        if (strLen(p) > 0 && !hasControlLineBreak(p)) {
+            out <- @out + "exe\t" + p + "\n"
+        }
+    });
+    @out + "fp\t" + safeFp + "\n"
+}
+
+def extractMetaExePathsIfMatching(raw: String, expectedGenId: String, expectedFp: String): Option (List String) =
+    match strSplitChar(raw, '\n') {
+        Cons("#sidra-gen-v1", rest) -> {
+            let gid = cell "";
+            let fp = cell "";
+            let exesRev: Cell (List String) = cell Nil;
+            forEach(rest, ln ->
+                match strIndexOfByte(ln, 9, 0) {
+                    Some(tab) if (tab > 0 && tab + 1 <= strLen(ln)) -> {
+                        let k = strSlice(ln, 0, tab);
+                        let v = strSlice(ln, tab + 1, strLen(ln));
+                        if (k == "gen") gid <- v
+                        else if (k == "fp") fp <- v
+                        else if (k == "exe" && strLen(v) > 0 && !listContainsStrLayout(@exesRev, v))
+                            exesRev <- Cons(v, @exesRev)
+                    },
+                    _ -> (),
+                }
+            );
+            if (@gid == expectedGenId && @fp == expectedFp) Some(listRev(@exesRev))
+            else None
+        },
+        _ -> None,
+    }
+
+def addExePathBounded(existing: List String, newExe: String): Option (List String) =
+    if (strLen(newExe) == 0 || listContainsStrLayout(existing, newExe)) None
+    else {
+        let keptRev: Cell (List String) = cell [newExe];
+        let count = cell 1;
+        forEach(existing, p -> {
+            if (@count < 16 && fileExists(p) && !listContainsStrLayout(@keptRev, p)) {
+                keptRev <- Cons(p, @keptRev);
+                count <- @count + 1
+            }
+        });
+        Some(listRev(@keptRev))
+    }
+
+/// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor (recording all observed
+/// executable paths sharing this content fingerprint) and a fresh `.heartbeat` marker
+/// (refreshed if older than `kHeartbeatRefreshMs` = 60s, well below the 600s grace period,
 /// and memoized once per process).
 pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, compilerFp: String): Void = {
     let memoKey = buildCacheDir + "\n" + genId;
@@ -481,7 +565,22 @@ pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, comp
         let metaPath = pathJoin(gDir, ".meta");
         let hbPath = pathJoin(gDir, ".heartbeat");
         let now = nowMs();
-        let needMeta = !fileExists(metaPath);
+        let safeExe = if (hasControlLineBreak(exeP)) "" else exeP;
+        let safeFp = if (hasControlLineBreak(compilerFp)) "" else compilerFp;
+        let metaUpdateOpt =
+            if (!fileExists(metaPath)) Some(if (strLen(safeExe) > 0) [safeExe] else Nil)
+            else if (strLen(safeExe) == 0) None
+            else match fileSize(metaPath) {
+                Some(sz) if (sz > 0 && sz <= 8192) -> match readFile(metaPath) {
+                    Ok(raw) -> match extractMetaExePathsIfMatching(raw, genId, safeFp) {
+                        Some(existing) -> addExePathBounded(existing, safeExe),
+                        None -> None,
+                    },
+                    Err(_) -> None,
+                },
+                _ -> None,
+            };
+        let needMeta = match metaUpdateOpt { Some(_) -> true, None -> false };
         let hbMt = hostFileMtimeMsOrNeg(hbPath);
         let needHbCreate = hbMt <= 0;
         let needHbTouch = !needHbCreate && now - hbMt >= kHeartbeatRefreshMs;
@@ -489,15 +588,10 @@ pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, comp
             match mkdirAll(gDir) {
                 Err(_) -> (),
                 Ok(()) -> {
-                    if (needMeta) {
-                        let safeExe = if (hasControlLineBreak(exeP)) "" else exeP;
-                        let safeFp = if (hasControlLineBreak(compilerFp)) "" else compilerFp;
-                        let metaBody =
-                            "#sidra-gen-v1\n"
-                            + "gen\t" + genId + "\n"
-                            + "exe\t" + safeExe + "\n"
-                            + "fp\t" + safeFp + "\n";
-                        writeFileAtomicQuiet(metaPath, metaBody)
+                    match metaUpdateOpt {
+                        Some(exePaths) ->
+                            writeFileAtomicQuiet(metaPath, formatGenMetaBody(genId, exePaths, safeFp)),
+                        None -> (),
                     };
                     if (needHbCreate) {
                         writeFileAtomicQuiet(hbPath, "")
