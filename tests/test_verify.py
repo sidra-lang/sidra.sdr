@@ -4647,6 +4647,46 @@ def _submit_d1_rc_w4_w5(
         for mname, old_s, new_s in rc_cp_mutants:
             pool.submit(_run_proto_mut, rc_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:cp_mut:{mname}", weight=15)
 
+    rc_rs_proto_path = repo_root / "verify" / "rc_remote_sweep_protocol.sdr"
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:rs_proto_no_vac", weight=35)
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=45)
+    rc_rs_mutants = [
+        (
+            "rc_rs_midpass_confirms_global_seq",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 1, false);",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, s.cursor, s.remClasses, 1, false);",
+        ),
+        (
+            "rc_rs_during_trim_confirms_post_seq",
+            "    let nextOwned = s.fullLive + s.partLive + s.extraOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(preScanSeq, s.confirmedGen);",
+            "    let nextOwned = s.fullLive + s.partLive + s.extraOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(nextSeq, s.confirmedGen);",
+        ),
+        (
+            "rc_rs_pause_resets_phase_to_zero",
+            "                    phase: nextPh,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    contractOk: s.contractOk && pinOk,",
+            "                    phase: 0,\n                    stepVisited: 0,\n                    stepHarvested: 0,\n                    contractOk: s.contractOk && pinOk,",
+        ),
+        (
+            "rc_rs_pause_clears_hitcap_and_skips",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 0, paused);",
+            "                let (nextConf, nextCur, nextRem) =\n                    rcRemoteSweepStepFinish(s.confirmedGen, s.targetGen, s.cursor, s.remClasses, 1, false);",
+        ),
+        (
+            "rc_rs_same_class_pause_confirms_cls_gen",
+            "        SchPauseUnconfirmed -> s.clsConfirmedGen,",
+            "        SchPauseUnconfirmed -> rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen),",
+        ),
+        (
+            "rc_rs_phase2_confirms_global_cls_seq",
+            "                let nextClsConf =\n                    if (confirmCls) rcRemoteTrimConfirmGen(s.clsTargetGen, s.clsConfirmedGen)\n                    else s.clsConfirmedGen;",
+            "                let nextClsConf =\n                    if (confirmCls) rcRemoteTrimConfirmGen(s.clsGlobalSeq, s.clsConfirmedGen)\n                    else s.clsConfirmedGen;",
+        ),
+    ]
+    if run_mutants:
+        rc_rs_base = rc_rs_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_rs_mutants:
+            pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
+
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)
     rc_dd_mutants = [
