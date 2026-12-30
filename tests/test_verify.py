@@ -4514,6 +4514,142 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
+def _submit_d1_rc_region_v2(
+    pool: _TaskScheduler, sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
+) -> None:
+    proto_path = repo_root / "verify" / "rc_region_v2_protocol.sdr"
+    assert proto_path.exists(), f"Missing {proto_path}"
+    rt_kernel_path = repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr"
+    assert rt_kernel_path.exists(), f"Missing {rt_kernel_path}"
+    rt_entry_path = repo_root / "runtime" / "src" / "runtime.sdr"
+    assert rt_entry_path.exists(), f"Missing {rt_entry_path}"
+
+    def _run_region_proto(extra_flags: list[str], expect_vac: bool) -> None:
+        rp = run([
+            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction", *extra_flags,
+            "--json", "--solver", z3_bin, str(proto_path),
+        ])
+        assert rp.returncode == 0, f"D1 rc_region_v2_protocol verify failed ({extra_flags}):\n{rp.stdout}\n{rp.stderr}"
+        pj = json.loads(rp.stdout)
+        assert pj["ok"] is True and pj["failed"] == 0 and pj["unknown"] == 0, pj
+        assert pj["obligations"][0]["reason"] == "protocol_proved_inductive", pj
+        assert pj["vacuity_checked"] is expect_vac and pj["vacuous_actions"] == [], pj
+        print(f"PASS [d1_rc_region_v2]: rc_region_v2_protocol.sdr (1-induction INF, vacuity={expect_vac})")
+
+    def _run_region_wiring() -> None:
+        rw = run([
+            sidra, "verify", "--freestanding", "--check-wired", "--no-project",
+            "--src-root", str(repo_root / "runtime" / "src"),
+            "--json", "--solver", z3_bin, str(rt_entry_path),
+        ])
+        wj = json.loads(rw.stdout)
+        orphans = set(wj.get("orphan_kernels", []))
+        region_kernels = {
+            "rc_types.kernel.rcMetaUnpackRegionDepth",
+            "rc_types.kernel.rcPackRegionHeader",
+            "rc_types.kernel.rcRegionNestEnterStep",
+            "rc_types.kernel.rcRegionAllocWords",
+            "rc_types.kernel.rcRegionBumpStep",
+            "rc_types.kernel.rcRegionResetPlan",
+            "rc_types.kernel.rcRegionSlabReturnSplit",
+            "rc_types.kernel.rcRegionEvacAction",
+            "rc_types.kernel.rcRegionWritePromoteDecision",
+            "rc_types.kernel.rcRegionPtrArrayPayloadBytes",
+            "rc_types.kernel.rcRegionTrackChunkPushIdx",
+        }
+        unwired = sorted(region_kernels & orphans)
+        assert not unwired, f"RcRegionV2 kernels unexpectedly unwired in runtime.sdr: {unwired}"
+        print(f"PASS [d1_rc_region_v2]: all {len(region_kernels)} RcRegionV2 kernels wired in runtime.sdr")
+
+    pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=30)
+    pool.submit(_run_region_wiring, name="d1_rc_region_v2:wiring", weight=15)
+
+    if run_mutants:
+        rt_src = rt_kernel_path.read_text(encoding="utf-8")
+        kernel_mutants = [
+            (
+                "pack_nonzero_rc",
+                "    let fCls = 33 << 32;\n    let fDep = depth << 38;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    fCls | fDep | fDtor | fDesc",
+                "    let fCls = 33 << 32;\n    let fDep = depth << 38;\n    let fDtor = if (hasDtor) (1 << 42) else 0;\n    let fDesc = descId << 44;\n    1 | fCls | fDep | fDtor | fDesc",
+                "rcPackRegionHeader",
+            ),
+            (
+                "reset_fast_with_foreign",
+                "= if (hasLarge || hasForeign || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
+                "= if (hasLarge || hasDtors || slabCount > 1) RraSlowDrainKeepOne",
+                "rcRegionResetPlan",
+            ),
+            (
+                "evac_nested_outer_to_heap_noop",
+                "= if (cls == 33 && !targetIsOuterRegion) {\n    EvaCopyToHeap\n  } else if (cls == 33 && objDepth == exitDepth) {\n    EvaCopyToOuterRegion",
+                "= if (cls == 33 && objDepth == exitDepth && !targetIsOuterRegion) {\n    EvaCopyToHeap\n  } else if (cls == 33 && objDepth == exitDepth) {\n    EvaCopyToOuterRegion",
+                "rcRegionEvacAction",
+            ),
+            (
+                "slab_split_drops_one",
+                "    (keep, nSlabs - keep)",
+                "    (keep, if (nSlabs > keep) nSlabs - keep - 1 else 0)",
+                "rcRegionSlabReturnSplit",
+            ),
+        ]
+
+        def _run_region_kernel_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
+            assert rt_src.count(old_s) == 1, f"RcRegionV2 kernel mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_regv2_kmut_{mname}_") as td:
+                mp = Path(td) / "kernel.sdr"
+                mp.write_text(rt_src.replace(old_s, new_s, 1), encoding="utf-8")
+                rm = run([
+                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
+                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode != 0, f"RcRegionV2 kernel mutant {mname} unexpectedly passed:\n{rm.stdout}"
+
+        for mname, old_s, new_s, fn_nm in kernel_mutants:
+            pool.submit(_run_region_kernel_mut, mname, old_s, new_s, fn_nm, name=f"d1_rc_region_v2:kmut:{mname}", weight=10)
+
+        proto_base = proto_path.read_text(encoding="utf-8")
+        proto_mutants = [
+            (
+                "fast_reset_leaks_foreign",
+                "    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, s.foreignTracked > 0, s.dtorCount > 0) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    regRefsToOuter: 0,",
+                "    requires rcRegionResetPlan(s.slabCount, s.largeCount > 0, false, s.dtorCount > 0) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    foreignTracked: 0,\n    regRefsToOuter: 0,",
+            ),
+            (
+                "inner_exit_dups_outer_heap",
+                "    let dupDelta = if (heapChildAct == EvaDupOuterHeap) 1 else 0;",
+                "    let dupDelta = 1;",
+            ),
+            (
+                "write_promote_skips_old_drop",
+                "    let dropDelta = if (dropOld) -1 else 0;",
+                "    let dropDelta = 0;",
+            ),
+            (
+                "exit_top_loses_slab",
+                "        depth: 0,\n        usedWords: 0,\n        slabCount: 0,\n        tlsSlabs: s.tlsSlabs + keepTls,\n        globalSlabs: s.globalSlabs + spillGlobal,\n        largeCount: 0,\n        dtorCount: 0,\n        trackChunkLen: 0,\n        foreignTracked: 0,\n        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,\n        regRefsToOuter: 0,\n    }",
+                "        depth: 0,\n        usedWords: 0,\n        slabCount: 0,\n        tlsSlabs: s.tlsSlabs + keepTls,\n        globalSlabs: s.globalSlabs,\n        largeCount: 0,\n        dtorCount: 0,\n        trackChunkLen: 0,\n        foreignTracked: 0,\n        foreignLiveHeap: s.foreignLiveHeap - s.foreignTracked,\n        regRefsToOuter: 0,\n    }",
+            ),
+        ]
+
+        def _run_region_proto_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert proto_base.count(old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_regv2_pmut_{mname}_") as td:
+                mp = Path(td) / "rc_region_v2_protocol.sdr"
+                mp.write_text(proto_base.replace(old_s, new_s, 1), encoding="utf-8")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode != 0, f"RcRegionV2 protocol mutant {mname} unexpectedly passed:\n{rm.stdout}"
+
+        for mname, old_s, new_s in proto_mutants:
+            pool.submit(_run_region_proto_mut, mname, old_s, new_s, name=f"d1_rc_region_v2:pmut:{mname}", weight=15)
+
+
 def _submit_d1_rc_scope_demote(
     pool: _TaskScheduler, sidra: str, repo_root: Path, z3_bin: str, run_mutants: bool = True
 ) -> None:
@@ -9107,6 +9243,7 @@ def main() -> int:
     _submit_d1_rc_w1_w3(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_rc_w4_w5(sched, sidra, repo_root, z3_bin, run_mutants)
     sched.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin, name="d1_rc_w6", weight=25)
+    _submit_d1_rc_region_v2(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_rc_scope_demote(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_tasks(sched, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
     sched.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e9_e18", weight=65)

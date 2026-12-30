@@ -1,0 +1,102 @@
+// Concurrent Sidra-level `RcRegionV2` + `Task` sanitizer stress test (ASan+UBSan & TSan).
+// Exercises stack-allocated 64B `RcRegionV2` frames via `withStack`, fast bump allocation,
+// multi-slab overflow, O(1) cursor resets, large allocations, nested region evacuation,
+// and concurrent thread-pool execution with zero leaks.
+
+use std.conc.{Task, spawn, await}
+use std.option.{Option, Some, None}
+use sys.ffi.{withStack, writeI64Le, readI64Le}
+
+extern "sdr_region_v2_sizeof" def rt_reg_sizeof(): Int
+extern "sdr_region_v2_init" def rt_reg_init(reg: local Ptr, depth: Int32): Void
+extern "sdr_region_v2_enter" def rt_reg_enter_child(parent: local Ptr, child: local Ptr): Int32
+extern "sdr_region_v2_alloc" def rt_reg_alloc(reg: local Ptr, payloadBytes: Int, descId: Int32, hasDtor: Int32): Ptr
+extern "sdr_region_v2_reset" def rt_reg_reset(reg: local Ptr): Void
+extern "sdr_region_v2_release" def rt_reg_release(reg: local Ptr): Void
+extern "sdr_region_v2_evac_leaf" def rt_reg_evac_leaf_to_region(
+    payload: Ptr,
+    payloadBytes: Int,
+    exitDepth: Int32,
+    targetReg: local Ptr
+): Option Ptr
+extern "sdr_region_v2_evac_leaf" def rt_reg_evac_leaf_to_heap(
+    payload: Ptr,
+    payloadBytes: Int,
+    exitDepth: Int32,
+    targetRegOpt: Option Ptr
+): Option Ptr
+extern "rc_drop" def rt_rc_drop(p: Option Ptr): Void
+extern "rc_trim" def rt_rc_trim(): Void
+
+def runWorkerRounds(workerId: Int): Int = {
+    let sz = rt_reg_sizeof();
+    if (sz != 64) panic("unexpected RcRegionV2 sizeof");
+    withStack(64, (outerReg) -> {
+        rt_reg_init(outerReg, 1i32);
+        let acc = for (acc = 0, round = 0) {
+            if (round < 40) {
+                let r = round;
+                // Allocate across multiple slabs and reset back to 1 pinned slab
+                let sum0 = for (s = 0, k = 0) {
+                    if (k < 20) {
+                        let p = rt_reg_alloc(outerReg, 1024, 0i32, 0i32);
+                        let v = workerId * 1000 + r * 32 + k;
+                        writeI64Le(p, 0, v);
+                        continue(s + readI64Le(p, 0), k + 1)
+                    } else s
+                };
+                // Large (>4088B) allocation drained cleanly on reset
+                let big = rt_reg_alloc(outerReg, 8192, 0i32, 0i32);
+                writeI64Le(big, 0, r + 7);
+                let bigV = readI64Le(big, 0);
+                rt_reg_reset(outerReg);
+
+                // 50 O(1) fast resets on pinned single slab
+                let fastSum = for (fs = 0, it = 0) {
+                    if (it < 50) {
+                        let p = rt_reg_alloc(outerReg, 64, 0i32, 0i32);
+                        writeI64Le(p, 0, it + 1);
+                        let got = readI64Le(p, 0);
+                        rt_reg_reset(outerReg);
+                        continue(fs + got, it + 1)
+                    } else fs
+                };
+
+                // Nested inner region -> evacuate leaf to outer -> evacuate leaf to global heap
+                let evacV = withStack(64, (innerReg) -> {
+                    let ownsInner = rt_reg_enter_child(outerReg, innerReg);
+                    if (ownsInner != 1i32) panic("inner enter failed");
+                    let inLeaf = rt_reg_alloc(innerReg, 16, 0i32, 0i32);
+                    writeI64Le(inLeaf, 0, workerId + r);
+                    let promotedOuter = match rt_reg_evac_leaf_to_region(inLeaf, 16, 2i32, outerReg) {
+                        Some(p) -> p,
+                        None -> panic("inner->outer evac returned None"),
+                    };
+                    rt_reg_release(innerReg);
+                    let promotedHeap = match rt_reg_evac_leaf_to_heap(promotedOuter, 16, 1i32, None) {
+                        Some(p) -> p,
+                        None -> panic("outer->heap evac returned None"),
+                    };
+                    let v = readI64Le(promotedHeap, 0);
+                    rt_rc_drop(Some(promotedHeap));
+                    v
+                });
+                rt_reg_reset(outerReg);
+                continue(acc + sum0 + bigV + fastSum + evacV, r + 1)
+            } else acc
+        };
+        rt_reg_release(outerReg);
+        acc
+    })
+}
+
+def main(): Void = {
+    let t1: Task Int = spawn(() -> runWorkerRounds(1));
+    let t2: Task Int = spawn(() -> runWorkerRounds(2));
+    let t3: Task Int = spawn(() -> runWorkerRounds(3));
+    let t4: Task Int = spawn(() -> runWorkerRounds(4));
+    let total = await(t1) + await(t2) + await(t3) + await(t4);
+    rt_rc_trim();
+    if (total <= 0) panic("unexpected total");
+    printLn("RC_REGION_V2_SAN_OK")
+}

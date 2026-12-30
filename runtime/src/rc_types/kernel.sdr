@@ -924,3 +924,245 @@ pub verified def rcStepMtDropQuiescent(rc: Int, mtActiveCount: Int): (Int, Bool,
     let (nextRc, shouldFree) = rcStepDrop(rc);
     (nextRc, shouldFree, rcMtUseAtomicOp(mtActiveCount))
 }
+
+// ============================================================================
+// 11. `RcRegionV2` 16 KiB Bump-Slab, O(1) Reset, Pool & Evacuation Kernels
+// ============================================================================
+
+pub def rcClassRegion(): Int = 33
+pub def rcRegionMaxDepth(): Int = 15
+pub def rcRegionSlabCapWords(): Int = 2048
+pub def rcRegionSlabPayloadBytes(): Int = 16384
+pub def rcRegionMaxInlinePayloadBytes(): Int = 4088
+pub def rcRegionTlsCacheLimit(): Int = 8
+pub def rcRegionTrackChunkCap(): Int = 64
+
+pub def rcClassIsNonHeap(cls: Int): Bool =
+    cls == rcClassImmortal() || cls == rcClassRegion()
+
+pub data RegionBumpResult {
+    RbrFit(Int, Int),
+    RbrGrow,
+} : Eq
+
+pub data RegionResetAction {
+    RraNoOp,
+    RraFastCursorRewind,
+    RraSlowDrainKeepOne,
+} : Eq
+
+pub data RegionEvacAction {
+    EvaKeepNoOp,
+    EvaDupOuterHeap,
+    EvaCopyToHeap,
+    EvaCopyToOuterRegion,
+} : Eq
+
+pub def rcUnpackRegionDepth(hdr: Int): Int =
+    (hdr >>> 38) & 15
+
+// Upper-32-bit (`payload - 4`) region nesting depth unpacker (disjoint from `rc` at `payload - 8`).
+pub verified def rcMetaUnpackRegionDepth(meta: Int): Int
+    ensures r -> r >= 0 && r <= 15 && r == ((meta >>> 6) & 15)
+= (meta >>> 6) & 15
+
+// Pack an 8-byte `RcHeader` for a region-allocated object (`rc == 0`, `size_class == 33`,
+// 4-bit lexical depth `1..15` in bits `[41:38]`, preserving `has_dtor` & `desc_id`).
+// Proves bijective field round-trip, Perceus `dup`/`drop`/`mark_mt` no-op behavior, and
+// exclusion from small-slab leaf/node fast-destroy bitmasks (`meta >= 31`, `(meta & 4095) >= 31`).
+pub verified def rcPackRegionHeader(depth: Int, hasDtor: Bool, descId: Int): Int
+    requires depth >= 1 && depth <= 15
+    requires descId >= 0 && descId <= 1048575
+    ensures hdr -> rcUnpackRc(hdr) == 0
+        && rcUnpackSizeClass(hdr) == 33
+        && rcMetaUnpackSizeClass((hdr >>> 32) & 4294967295) == 33
+        && rcUnpackRegionDepth(hdr) == depth
+        && rcMetaUnpackRegionDepth((hdr >>> 32) & 4294967295) == depth
+        && rcUnpackHasDtor(hdr) == hasDtor
+        && !rcUnpackDeferred(hdr)
+        && rcUnpackDescId(hdr) == descId
+        && rcMetaUnpackDescId((hdr >>> 32) & 4294967295) == descId
+        && !rcIsStFastInc(rcUnpackRc(hdr))
+        && !rcIsStFastDec(rcUnpackRc(hdr))
+        && !rcIsMtActive(rcUnpackRc(hdr))
+        && rcStepDup(rcUnpackRc(hdr)) == 0
+        && rcStepUpgradeMt(rcUnpackRc(hdr)) == 0
+        && ((hdr >>> 32) & 4294967295) >= 31
+        && (((hdr >>> 32) & 4294967295) & 4095) >= 31
+= {
+    let fCls = 33 << 32;
+    let fDep = depth << 38;
+    let fDtor = if (hasDtor) (1 << 42) else 0;
+    let fDesc = descId << 44;
+    fCls | fDep | fDtor | fDesc
+}
+
+// Lexical nesting depth transition when entering a top-level (`curDepth == 0`) or
+// nested region (`curDepth in 1..15`). Beyond depth 15, reuses depth 15 fail-closed
+// with `ownsFrame == false`.
+pub verified def rcRegionNestEnterStep(curDepth: Int): (Int, Bool)
+    requires curDepth >= 0 && curDepth <= 15
+    ensures res -> match res {
+        (nextDepth, ownsFrame) ->
+            nextDepth >= 1 && nextDepth <= 15
+            && (curDepth < 15 <==> (ownsFrame && nextDepth == curDepth + 1))
+            && (curDepth == 15 <==> (!ownsFrame && nextDepth == 15))
+    }
+= if (curDepth < 15) (curDepth + 1, true) else (15, false)
+
+// Exact 8-byte word count (including 8B `RcHeader`) for small region payloads (`1..4088` B).
+pub verified def rcRegionAllocWords(payloadBytes: Int): Int
+    requires payloadBytes >= 1 && payloadBytes <= 4088
+    ensures w -> w >= 2 && w <= 512
+        && (w - 1) * 8 >= payloadBytes
+        && (w - 1) * 8 < payloadBytes + 8
+        && w * 8 <= 4096
+= 1 + ((payloadBytes + 7) >>> 3)
+
+// Overflow-safe 16 KiB bump-slab step (`capWords == 2048`):
+// returns `RbrFit(hdrWordOff, nextUsedWords)` iff `reqWords` fits in remaining words,
+// otherwise `RbrGrow` to trigger slab chain extension.
+pub verified def rcRegionBumpStep(usedWords: Int, reqWords: Int, capWords: Int): RegionBumpResult
+    requires capWords == 2048
+    requires usedWords >= 0 && usedWords <= capWords
+    requires reqWords >= 2 && reqWords <= 512
+    ensures r -> match r {
+        RbrFit(hdrOff, nextUsed) ->
+            hdrOff == usedWords
+            && nextUsed == usedWords + reqWords
+            && nextUsed <= capWords
+            && hdrOff + 1 < nextUsed
+            && reqWords <= capWords - usedWords,
+        RbrGrow -> reqWords > capWords - usedWords,
+    }
+= if (reqWords <= capWords - usedWords) RbrFit(usedWords, usedWords + reqWords)
+    else RbrGrow
+
+// O(1) loop-iteration reset dispatcher:
+//   - `RraNoOp`: empty region (0 slabs, 0 auxiliary entries)
+//   - `RraFastCursorRewind`: single 16 KiB slab with zero large/foreign/dtor entries
+//     -> 2-instruction `reg.cur = reg.end - 16384` rewind
+//   - `RraSlowDrainKeepOne`: drain dtors/foreign/large, return excess slabs, keep 1 slab pinned
+pub verified def rcRegionResetPlan(
+    slabCount: Int,
+    hasLarge: Bool,
+    hasForeign: Bool,
+    hasDtors: Bool
+): RegionResetAction
+    requires slabCount >= 0
+    ensures a ->
+        (a == RraNoOp <==> (slabCount == 0 && !hasLarge && !hasForeign && !hasDtors))
+        && (a == RraFastCursorRewind <==> (slabCount == 1 && !hasLarge && !hasForeign && !hasDtors))
+        && (a == RraSlowDrainKeepOne <==> (slabCount > 1 || hasLarge || hasForeign || hasDtors))
+= if (hasLarge || hasForeign || hasDtors || slabCount > 1) RraSlowDrainKeepOne
+    else if (slabCount == 1) RraFastCursorRewind
+    else RraNoOp
+
+// Exact slab conservation split when returning `nSlabs` slabs to a bounded per-thread
+// cache (`tlsCount <= tlsLimit`): returns `(keepInTls, spillToGlobal)`.
+pub verified def rcRegionSlabReturnSplit(tlsCount: Int, nSlabs: Int, tlsLimit: Int): (Int, Int)
+    requires tlsLimit >= 1 && tlsLimit <= 64
+    requires tlsCount >= 0 && tlsCount <= tlsLimit
+    requires nSlabs >= 0
+    ensures res -> match res {
+        (keepTls, spillGlobal) ->
+            keepTls >= 0
+            && spillGlobal >= 0
+            && keepTls + spillGlobal == nSlabs
+            && tlsCount + keepTls <= tlsLimit
+            && (spillGlobal > 0 ==> tlsCount + keepTls == tlsLimit)
+            && (spillGlobal == 0 ==> keepTls == nSlabs)
+    }
+= {
+    let room = tlsLimit - tlsCount;
+    let keep = if (nSlabs <= room) nSlabs else room;
+    (keep, nSlabs - keep)
+}
+
+// Four-way nested-region evacuation decision matrix:
+//   - Any region object (`cls == 33`) promoted to global heap (`!targetIsOuterRegion`):
+//     MUST copy to global heap (`EvaCopyToHeap`), including outer-region objects written
+//     from a nested region into a global heap cell.
+//   - Current-depth region object (`cls == 33 && objDepth == exitDepth`) promoted into an
+//     outer region (`targetIsOuterRegion`): copy to outer region (`EvaCopyToOuterRegion`).
+//   - Heap object (`cls <= 31`) promoted to global heap: `+1 rc_dup` (`EvaDupOuterHeap`).
+//   - Immortal (`cls == 32`), outer-region object promoted to outer region
+//     (`cls == 33 && objDepth < exitDepth && targetIsOuterRegion`), or heap object promoted
+//     into an outer region (`cls <= 31 && targetIsOuterRegion`): zero-cost `EvaKeepNoOp`.
+pub verified def rcRegionEvacAction(
+    cls: Int,
+    objDepth: Int,
+    exitDepth: Int,
+    targetIsOuterRegion: Bool
+): RegionEvacAction
+    requires cls >= 0 && cls <= 33
+    requires exitDepth >= 1 && exitDepth <= 15
+    requires objDepth >= 0 && objDepth <= 15
+    requires cls == 33 ==> (objDepth >= 1 && objDepth <= exitDepth)
+    ensures a ->
+        ((cls == 33 && !targetIsOuterRegion) <==> a == EvaCopyToHeap)
+        && ((cls == 33 && objDepth == exitDepth && targetIsOuterRegion) <==> a == EvaCopyToOuterRegion)
+        && ((cls <= 31 && !targetIsOuterRegion) <==> a == EvaDupOuterHeap)
+        && (((cls == 32) || (cls == 33 && objDepth < exitDepth && targetIsOuterRegion) || (cls <= 31 && targetIsOuterRegion)) <==> a == EvaKeepNoOp)
+        && (targetIsOuterRegion ==> a != EvaDupOuterHeap)
+        && ((!targetIsOuterRegion && cls == 33) ==> a == EvaCopyToHeap)
+= if (cls == 33 && !targetIsOuterRegion) {
+    EvaCopyToHeap
+  } else if (cls == 33 && objDepth == exitDepth) {
+    EvaCopyToOuterRegion
+  } else if (cls <= 31 && !targetIsOuterRegion) {
+    EvaDupOuterHeap
+  } else {
+    EvaKeepNoOp
+  }
+
+// Outer-slot write-boundary promotion decision:
+// returns `(mustDropOldSlot, newValEvacAction)` ensuring old heap slots are dropped iff
+// non-zero RC and ANY region-resident value (`cls == 33`, at current or enclosing depth)
+// is promoted to global heap before storing.
+pub verified def rcRegionWritePromoteDecision(
+    oldSlotRc: Int,
+    newValCls: Int,
+    newValDepth: Int,
+    curDepth: Int
+): (Bool, RegionEvacAction)
+    requires oldSlotRc >= -2147483648 && oldSlotRc <= 2147483647
+    requires newValCls >= 0 && newValCls <= 33
+    requires curDepth >= 1 && curDepth <= 15
+    requires newValDepth >= 0 && newValDepth <= 15
+    requires newValCls == 33 ==> (newValDepth >= 1 && newValDepth <= curDepth)
+    ensures res -> match res {
+        (dropOld, act) ->
+            (dropOld <==> oldSlotRc != 0)
+            && (act == rcRegionEvacAction(newValCls, newValDepth, curDepth, false))
+            && (newValCls == 33 ==> act == EvaCopyToHeap)
+            && (newValCls <= 31 ==> act == EvaDupOuterHeap)
+            && (act != EvaCopyToOuterRegion)
+    }
+= (oldSlotRc != 0, rcRegionEvacAction(newValCls, newValDepth, curDepth, false))
+
+// Overflow-safe byte size `8 + len * 8` for pointer-array (`RcDescPtrArray`) evacuation.
+// Returns `0` on negative length or 64-bit signed overflow.
+pub verified def rcRegionPtrArrayPayloadBytes(len: Int): Int
+    ensures r ->
+        ((len < 0 || len > 1152921504606846974) ==> r == 0)
+        && ((len >= 0 && len <= 1152921504606846974) ==> (
+            r == 8 + len * 8
+            && r >= 8
+            && (r & 7) == 0
+            && ((r - 8) >>> 3) == len
+        ))
+= if (len < 0 || len > 1152921504606846974) 0
+    else 8 + (len << 3)
+
+// Push-slot index and new-chunk trigger for 64-entry region foreign/dtor tracking chunks.
+pub verified def rcRegionTrackChunkPushIdx(curLen: Int): (Int, Bool)
+    requires curLen >= 0 && curLen <= 64
+    ensures res -> match res {
+        (idx, needNew) ->
+            idx >= 0 && idx < 64
+            && (needNew <==> curLen == 64)
+            && (needNew ==> idx == 0)
+            && (!needNew ==> idx == curLen)
+    }
+= if (curLen >= 64) (0, true) else (curLen, false)
