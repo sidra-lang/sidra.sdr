@@ -510,13 +510,17 @@ PY
 PASS=$((PASS + 1))
 
 # Dogfood check: verify compiled `core.layout.validateTypeLayoutRec` has zero EffRes/EffSlot
+LAYOUT_LL=""
 if [ -n "${SIDRA_STAGE2_LL:-}" ] && [ -f "$SIDRA_STAGE2_LL" ]; then
     LAYOUT_LL="$SIDRA_STAGE2_LL"
-elif [ -f "build/stage3.ll" ]; then
-    LAYOUT_LL="build/stage3.ll"
-elif [ -f "build/stage2.ll" ]; then
-    LAYOUT_LL="build/stage2.ll"
-else
+elif [ "${SIDRA_REJECT_STALE_STAGE2_LL:-0}" != "1" ]; then
+    if [ -f "build/stage3.ll" ] && [ ! "$ABS_SIDRA_BIN" -nt "build/stage3.ll" ]; then
+        LAYOUT_LL="build/stage3.ll"
+    elif [ -f "build/stage2.ll" ] && [ ! "$ABS_SIDRA_BIN" -nt "build/stage2.ll" ]; then
+        LAYOUT_LL="build/stage2.ll"
+    fi
+fi
+if [ -z "$LAYOUT_LL" ]; then
     LAYOUT_LL="$TMP_DIR/compiler_layout_check.ll"
     "$ABS_SIDRA_BIN" build -e -o "$LAYOUT_LL"
 fi

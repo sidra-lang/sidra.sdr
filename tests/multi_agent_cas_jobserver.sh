@@ -225,23 +225,58 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     shared_js = tmp / "shared_js"
     cc_log_dir = tmp / "cc_logs"
     cc_log_dir.mkdir()
+
+    def build_native_cc_spy(dst: Path, tag: str):
+        src = tmp / f"cc_spy_{tag}.c"
+        src.write_text(
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#include <time.h>\n"
+            "#include <unistd.h>\n"
+            "int main(int argc, char **argv) {\n"
+            "  int is_compile = 0;\n"
+            "  for (int i = 1; i < argc; i++) {\n"
+            "    if (strcmp(argv[i], \"-c\") == 0) { is_compile = 1; break; }\n"
+            "  }\n"
+            "  const char *tag_log = getenv(\"CC_TAG_LOG\");\n"
+            "  if (tag_log && *tag_log) {\n"
+            "    FILE *tf = fopen(tag_log, \"a\");\n"
+            "    if (tf) { fprintf(tf, \"%s\\n\", SPY_TAG); fclose(tf); }\n"
+            "  }\n"
+            "  const char *ready = getenv(\"CC_WAIT_READY\");\n"
+            "  const char *go = getenv(\"CC_WAIT_GO\");\n"
+            "  if (ready && *ready && go && *go) {\n"
+            "    FILE *rf = fopen(ready, \"w\");\n"
+            "    if (rf) { fprintf(rf, \"%s\\n\", SPY_TAG); fclose(rf); }\n"
+            "    while (access(go, F_OK) != 0) usleep(25000);\n"
+            "  }\n"
+            "  const char *log_dir = getenv(\"CC_LOG_DIR\");\n"
+            "  if (is_compile && log_dir && *log_dir) {\n"
+            "    struct timespec ts;\n"
+            "    clock_gettime(CLOCK_REALTIME, &ts);\n"
+            "    char path[1024];\n"
+            "    snprintf(path, sizeof(path), \"%s/cc_%ld_%ld_%ld.log\", log_dir, (long)getpid(), (long)ts.tv_sec, (long)ts.tv_nsec);\n"
+            "    FILE *lf = fopen(path, \"w\");\n"
+            "    if (lf) { fprintf(lf, \"%s\\n\", SPY_TAG); fclose(lf); }\n"
+            "    const char *sl = getenv(\"CC_SLEEP_MS\");\n"
+            "    long ms = (sl && *sl) ? strtol(sl, NULL, 10) : 180;\n"
+            "    if (ms > 0) usleep((useconds_t)(ms * 1000));\n"
+            "  }\n"
+            "  char **nargv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));\n"
+            "  nargv[0] = (char *)REAL_CC;\n"
+            "  for (int i = 1; i < argc; i++) nargv[i] = argv[i];\n"
+            "  nargv[argc] = NULL;\n"
+            "  execvp(REAL_CC, nargv);\n"
+            "  perror(\"execvp\");\n"
+            "  return 127;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        run_cmd([real_cc, "-O0", f'-DREAL_CC="{real_cc}"', f'-DSPY_TAG="{tag}"', str(src), "-o", str(dst)])
+
     cc_wrap = tmp / "cc_spy"
-    cc_wrap.write_text(
-        f"#!/bin/sh\n"
-        f"is_compile=0\n"
-        f"for arg in \"$@\"; do\n"
-        f"  if [ \"$arg\" = \"-c\" ]; then is_compile=1; break; fi\n"
-        f"done\n"
-        f"if [ \"$is_compile\" = \"1\" ]; then\n"
-        f"  \"{sys.executable}\" -c 'import os, time, pathlib; "
-        f"d = pathlib.Path(os.environ[\"CC_LOG_DIR\"]); "
-        f"(d / f\"cc_{{os.getpid()}}_{{time.time_ns()}}.log\").write_text(\"c\"); "
-        f"time.sleep(0.18)'\n"
-        f"fi\n"
-        f"exec \"{real_cc}\" \"$@\"\n",
-        encoding="utf-8",
-    )
-    cc_wrap.chmod(0o755)
+    build_native_cc_spy(cc_wrap, "spy_v1")
 
     wts = []
     for i in range(5):
@@ -1246,64 +1281,400 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
     print("PASS [r1_p1_2_meta_concurrent_and_installed_retention]: 3x 8-way concurrent zero-loss + 18 temp copies never evict installed + byte-cap & clean OK")
 
     # =========================================================================
-    # 12. R1 P1-3: `tests/lib_tool_cache.sh` Invalidates On In-Place CC Content Mutation
+    # 12. R1 & R2 P1-3: `tests/lib_tool_cache.sh` Native-Binary Validation, Lock-Scoped Keying & Isolation
     # =========================================================================
-    tool_cc = tmp / "tool_cc_wrap"
+    tool_cc_v1 = tmp / "tool_cc_v1"
+    tool_cc_v2 = tmp / "tool_cc_v2"
+    build_native_cc_spy(tool_cc_v1, "v1")
+    build_native_cc_spy(tool_cc_v2, "v2")
+    tool_cc = tmp / "tool_cc_live"
+    shutil.copy2(tool_cc_v1, tool_cc)
     tool_log = tmp / "tool_cc_invocations.log"
-    tool_cc.write_text(
-        f"#!/bin/sh\n"
-        f"echo v1 >> \"{tool_log}\"\n"
-        f"exec \"{real_cc}\" \"$@\"\n",
-        encoding="utf-8",
-    )
-    tool_cc.chmod(0o755)
     repo_root_dir = Path.cwd()
-    # Run inside a tiny temp workdir that points to repo's tools/ and lib_tool_cache.sh
     t12_work = tmp / "r1_p1_3_work"
     t12_work.mkdir()
     (t12_work / "tools").symlink_to(repo_root_dir / "tools", target_is_directory=True)
     lib_tc = repo_root_dir / "tests" / "lib_tool_cache.sh"
     t12_env = dict(os.environ,
         SIDRA_BIN=str(sidra_bin), SIDRA_RUNTIME=str(sidra_rt),
-        CC=str(tool_cc), PYTHON=sys.executable, EXE_EXT=exe_ext,
-        TMP_DIR=str(t12_work), SIDRA_CACHE_DIR=str(tmp / "r1_p1_3_cas"),
+        CC=str(tool_cc), CC_TAG_LOG=str(tool_log), PYTHON=sys.executable, EXE_EXT=exe_ext,
+        TMP_DIR=str(t12_work / "tmp_uncached"), SIDRA_CACHE_DIR=str(tmp / "r1_p1_3_cas"),
         SIDRA_CACHE_NO_AUTO_GC="1",
     )
+    (t12_work / "tmp_uncached").mkdir()
     t12_env.pop("XDG_CACHE_HOME", None)
     t12_env.pop("SIDRA_NO_CAS", None)
+    t12_env.pop("SIDRA_TARGET_ARCH", None)
 
-    r_t1 = run_cmd(
-        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
-        cwd=t12_work, env=t12_env,
-    )
-    bin_v1 = r_t1.stdout.strip().splitlines()[-1]
-    assert (t12_work / bin_v1).is_file(), f"P1-3: expected cached tool binary at {t12_work / bin_v1}"
+    def invoke_tool_cache(cwd: Path, env: dict):
+        r = run_cmd(
+            ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
+            cwd=cwd, env=env,
+        )
+        return r.stdout.strip().splitlines()[-1]
+
+    # (12a) Native CC warm hit (0 CC calls) + in-place native binary replacement invalidates cache
+    bin_v1 = invoke_tool_cache(t12_work, t12_env)
+    assert bin_v1.startswith("build/.test_tools/") and (t12_work / bin_v1).is_file(), f"P1-3: expected cached tool binary at {bin_v1}"
     calls_after_v1 = len(tool_log.read_text(encoding="utf-8").splitlines())
     assert calls_after_v1 > 0
 
-    # Warm hit with unchanged CC -> same binary path, 0 CC invocations
-    r_t1_warm = run_cmd(
-        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
-        cwd=t12_work, env=t12_env,
-    )
-    bin_v1_warm = r_t1_warm.stdout.strip().splitlines()[-1]
+    bin_v1_warm = invoke_tool_cache(t12_work, t12_env)
     assert bin_v1_warm == bin_v1, f"P1-3: expected warm hit path {bin_v1}, got {bin_v1_warm}"
     assert len(tool_log.read_text(encoding="utf-8").splitlines()) == calls_after_v1, "P1-3: warm tool hit unexpectedly invoked CC!"
 
-    # Mutate CC wrapper IN-PLACE (same path!) -> must invalidate tool cache and produce new binary path!
-    tool_cc.write_text(
-        f"#!/bin/sh\n"
-        f"echo v2 >> \"{tool_log}\"\n"
-        f"exec \"{real_cc}\" \"$@\"\n",
+    shutil.copy2(tool_cc_v2, tmp / "tool_cc_live.new")
+    os.replace(tmp / "tool_cc_live.new", tool_cc)
+    bin_v2 = invoke_tool_cache(t12_work, t12_env)
+    assert bin_v2 != bin_v1 and bin_v2.startswith("build/.test_tools/") and (t12_work / bin_v2).is_file(), (
+        f"P1-3: in-place native CC mutation reused stale tool binary {bin_v1}!"
+    )
+    assert "v2" in tool_log.read_text(encoding="utf-8"), "P1-3: in-place CC mutation did not rebuild with updated CC!"
+
+    # (12b) R2 P1-3: Script wrapper (`#!`) fails closed to TMP_DIR and never writes to build/.test_tools/
+    script_cc = tmp / "tool_cc_script.sh"
+    script_cc.write_text(f"#!/bin/sh\nexec \"{real_cc}\" \"$@\"\n", encoding="utf-8")
+    script_cc.chmod(0o755)
+    before_tools = set((t12_work / "build" / ".test_tools").iterdir())
+    t12_script_env = dict(t12_env, CC=str(script_cc))
+    t12_script_env.pop("CC_TAG_LOG", None)
+    bin_script = invoke_tool_cache(t12_work, t12_script_env)
+    assert str(t12_work / "tmp_uncached") in bin_script and Path(bin_script).is_file(), (
+        f"R2 P1-3: script CC must build uncached in TMP_DIR, got {bin_script}"
+    )
+    after_tools = {p for p in (t12_work / "build" / ".test_tools").iterdir() if not p.name.endswith(".lock")}
+    assert after_tools == {p for p in before_tools if not p.name.endswith(".lock")}, (
+        "R2 P1-3: script CC published artifact into build/.test_tools/!"
+    )
+
+    # (12c) R2 P1-3: Bare `CC` name ignores non-executable CWD decoy and resolves via PATH
+    decoy_path_dir = tmp / "decoy_bin_dir"
+    decoy_path_dir.mkdir()
+    real_in_path = decoy_path_dir / "sidra_bare_cc_probe"
+    shutil.copy2(tool_cc_v2, real_in_path)
+    (t12_work / "sidra_bare_cc_probe").write_text("not an executable\n", encoding="utf-8")
+    (t12_work / "sidra_bare_cc_probe").chmod(0o644)
+    t12_bare_env = dict(t12_env, CC="sidra_bare_cc_probe", PATH=f"{decoy_path_dir}:{os.environ.get('PATH', '')}")
+    t12_bare_env.pop("CC_TAG_LOG", None)
+    bin_bare = invoke_tool_cache(t12_work, t12_bare_env)
+    assert bin_bare.startswith("build/.test_tools/") and (t12_work / bin_bare).is_file(), (
+        f"R2 P1-3: bare CC should resolve executable from PATH and ignore CWD decoy, got {bin_bare}"
+    )
+
+    # (12d) R2 P1-3: `SIDRA_TARGET_ARCH` changes the tool cache key
+    host_arch_str = os.uname().machine
+    t12_arch_env = dict(t12_env, SIDRA_TARGET_ARCH=host_arch_str)
+    t12_arch_env.pop("CC_TAG_LOG", None)
+    bin_arch = invoke_tool_cache(t12_work, t12_arch_env)
+    assert bin_arch != bin_v2 and bin_arch.startswith("build/.test_tools/") and (t12_work / bin_arch).is_file(), (
+        f"R2 P1-3: explicit SIDRA_TARGET_ARCH={host_arch_str} must produce distinct tool key from unset ({bin_v2} vs {bin_arch})"
+    )
+
+    # (12e) R2 P1-3: Mid-build in-place CC mutation while lock is held NEVER publishes mutated output under stale key
+    t12_race_work = tmp / "r2_p1_3_race_work"
+    t12_race_work.mkdir()
+    (t12_race_work / "tools").symlink_to(repo_root_dir / "tools", target_is_directory=True)
+    (t12_race_work / "tmp_uncached").mkdir()
+    race_cc = tmp / "race_tool_cc"
+    shutil.copy2(tool_cc_v1, race_cc)
+    wait_ready = tmp / "race_cc_ready"
+    wait_go = tmp / "race_cc_go"
+    # Pre-compute the key for tool_cc_v1 by running a read-only check on a separate workdir or recording key via python
+    race_env = dict(t12_env,
+        CC=str(race_cc),
+        CC_WAIT_READY=str(wait_ready),
+        CC_WAIT_GO=str(wait_go),
+        TMP_DIR=str(t12_race_work / "tmp_uncached"),
+    )
+    race_env.pop("CC_TAG_LOG", None)
+    proc_tc = subprocess.Popen(
+        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
+        cwd=t12_race_work, env=race_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    t_dl = time.monotonic() + 30.0
+    while not wait_ready.exists():
+        assert proc_tc.poll() is None, f"R2 P1-3 race builder exited early: {proc_tc.communicate()}"
+        assert time.monotonic() < t_dl, "R2 P1-3 timed out waiting for tool build CC invocation"
+        time.sleep(0.05)
+    # Replace native race_cc in-place with tool_cc_v2 while builder holds the lock mid-compile!
+    shutil.copy2(tool_cc_v2, tmp / "race_tool_cc.new")
+    os.replace(tmp / "race_tool_cc.new", race_cc)
+    wait_go.touch()
+    out_tc, err_tc = proc_tc.communicate(timeout=60)
+    assert proc_tc.returncode == 0, f"R2 P1-3 race build failed: {out_tc}\n{err_tc}"
+    published_after_race = [p for p in (t12_race_work / "build" / ".test_tools").iterdir() if p.is_file() and not p.name.endswith(".lock")]
+    # Subsequent warm build with race_cc (now v2) must match the ONLY published key (never stale v1 key)!
+    race_env_v2 = dict(race_env)
+    race_env_v2.pop("CC_WAIT_READY", None)
+    race_env_v2.pop("CC_WAIT_GO", None)
+    bin_race_v2 = invoke_tool_cache(t12_race_work, race_env_v2)
+    assert len(published_after_race) == 1 and published_after_race[0].name == Path(bin_race_v2).name, (
+        f"R2 P1-3: stale v1 key was published during in-flight CC mutation! published={published_after_race}, v2={bin_race_v2}"
+    )
+    print(f"PASS [r1_r2_p1_3_tool_cache]: native mutation, script fail-closed, PATH bare-CC, SIDRA_TARGET_ARCH & lock-held mutation guard OK")
+
+    # =========================================================================
+    # 13. R2 P1-1: Forwarding Script Wrapper Fail-Closed + Archive `@missing.rsp` + `DYLD_FALLBACK_*`
+    # =========================================================================
+    fwd_cache = tmp / "r2_p1_1_fwd_cache"
+    fwd_wrap = tmp / "cc_fwd_wrap.sh"
+    fwd_wrap.write_text("#!/bin/sh\nexec clang \"$@\"\n", encoding="utf-8")
+    fwd_wrap.chmod(0o755)
+    # Create two downstream PATH directories (`dir_a/clang` injects a distinct define / flag, `dir_b/clang` is normal)
+    fwd_dir_a = tmp / "fwd_path_a"
+    fwd_dir_b = tmp / "fwd_path_b"
+    fwd_dir_a.mkdir()
+    fwd_dir_b.mkdir()
+    fwd_log = tmp / "fwd_path_log.txt"
+    (fwd_dir_a / "clang").write_text(f"#!/bin/sh\necho A >> \"{fwd_log}\"\nexec \"{real_cc}\" \"$@\"\n", encoding="utf-8")
+    (fwd_dir_b / "clang").write_text(f"#!/bin/sh\necho B >> \"{fwd_log}\"\nexec \"{real_cc}\" \"$@\"\n", encoding="utf-8")
+    (fwd_dir_a / "clang").chmod(0o755)
+    (fwd_dir_b / "clang").chmod(0o755)
+
+    fwd_base_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(fwd_cache), SIDRA_JOBSERVER_DIR=str(shared_js),
+        SIDRA_LTO="0", SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+        CC=str(fwd_wrap),
+    )
+    for k in ("XDG_CACHE_HOME", "SIDRA_NO_CAS", "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH"):
+        fwd_base_env.pop(k, None)
+
+    out_fwd_a = tmp / f"fwd_a{exe_ext}"
+    out_fwd_b = tmp / f"fwd_b{exe_ext}"
+    r_fwd_a = run_cmd([str(bin_x1), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_fwd_a)],
+                      cwd=env_iso_proj, env=dict(fwd_base_env, PATH=f"{fwd_dir_a}:{os.environ.get('PATH', '')}"))
+    assert run_cmd([str(out_fwd_a)], cwd=env_iso_proj).stdout.strip() == "ok"
+    assert not (fwd_cache / "cgu").exists() or not any((fwd_cache / "cgu").rglob("cgu_*.o")), (
+        "R2 P1-1: script forwarding wrapper CC must NOT publish into shared build/cgu/!"
+    )
+    r_fwd_b = run_cmd([str(bin_x2), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_fwd_b)],
+                      cwd=env_iso_proj, env=dict(fwd_base_env, PATH=f"{fwd_dir_b}:{os.environ.get('PATH', '')}"))
+    assert run_cmd([str(out_fwd_b)], cwd=env_iso_proj).stdout.strip() == "ok"
+    assert "cgu_hit=0" in r_fwd_b.stderr and "B" in fwd_log.read_text(encoding="utf-8"), (
+        f"R2 P1-1: downstream PATH switch under script CC unexpectedly reused cache: {r_fwd_b.stderr}"
+    )
+
+    # (13b) `--no-main -o libprobe.a` with unverified `@missing.rsp` in `c_flags` must NOT publish CGU or proj_deps!
+    arc_proj = tmp / "r2_p1_1_arc_rsp"
+    (arc_proj / "src").mkdir(parents=True)
+    (arc_proj / "sidra.toml").write_text(
+        'name = "arc_rsp_probe"\nversion = "0.1.0"\nentry = "src/main.sdr"\n'
+        '[target.native]\nc_flags = ["@missing.rsp"]\n',
         encoding="utf-8",
     )
-    tool_cc.chmod(0o755)
-    r_t2 = run_cmd(
-        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
-        cwd=t12_work, env=t12_env,
+    (arc_proj / "src" / "main.sdr").write_text('pub def probeVal(): Int = 7\n', encoding="utf-8")
+    arc_cache = tmp / "r2_p1_1_arc_cache"
+    arc_env = dict(base_p11_env, SIDRA_CACHE_DIR=str(arc_cache))
+    out_arc = tmp / "libprobe.a"
+    r_arc = run_cmd(
+        [str(sidra_bin), "build", "--no-main", "--runtime", str(sidra_rt), "-o", str(out_arc)],
+        cwd=arc_proj, env=arc_env,
     )
-    bin_v2 = r_t2.stdout.strip().splitlines()[-1]
-    assert bin_v2 != bin_v1 and (t12_work / bin_v2).is_file(), f"P1-3: in-place CC mutation reused stale tool binary {bin_v1}!"
-    assert "v2" in tool_log.read_text(encoding="utf-8"), "P1-3: in-place CC mutation did not rebuild with updated CC!"
-    print(f"PASS [r1_p1_3_tool_cache_cc_in_place_mutation]: warm hit=0 CC calls, in-place CC mutation invalidated {Path(bin_v1).name} -> {Path(bin_v2).name}")
+    assert out_arc.is_file() and out_arc.stat().st_size > 0
+    assert not (arc_cache / "cgu").exists() or not any((arc_cache / "cgu").rglob("cgu_*.o")), (
+        "R2 P1-1: archive build with @missing.rsp published into shared build/cgu/!"
+    )
+    assert not any(arc_cache.rglob("pa_*.deps")), (
+        "R2 P1-1: archive build with @missing.rsp published into proj_deps!"
+    )
+
+    # (13c) `DYLD_FALLBACK_LIBRARY_PATH` / `DYLD_FALLBACK_FRAMEWORK_PATH` fail closed
+    for dvar in ("DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH"):
+        d_cache = tmp / f"r2_p1_1_{dvar.lower()}"
+        d_env = dict(base_p11_env, SIDRA_CACHE_DIR=str(d_cache), **{dvar: str(tmp)})
+        out_d = tmp / f"out_{dvar.lower()}{exe_ext}"
+        r_d = run_cmd([str(sidra_bin), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_d)], cwd=env_iso_proj, env=d_env)
+        assert "cgu_hit=0" in r_d.stderr
+        assert not (d_cache / "cgu").exists() or not any((d_cache / "cgu").rglob("cgu_*.o")), (
+            f"R2 P1-1: {dvar} published into shared build/cgu/!"
+        )
+    print("PASS [r2_p1_1_forwarder_rsp_and_dyld_fallback]: script forwarder, archive @missing.rsp & DYLD_FALLBACK_* fail-closed OK")
+
+    # =========================================================================
+    # 14. R2 P1-2: Cross-HOME Installed Preservation + Read-Only `.meta.lock` Fail-Closed
+    # =========================================================================
+    xh_cache = tmp / "r2_p1_2_xh_cache"
+    home_a = tmp / "r2_p1_2_home_a"
+    home_b = tmp / "r2_p1_2_home_b"
+    inst_bin_a = home_a / ".sidra" / "bin" / f"sidra{exe_ext}"
+    inst_bin_a.parent.mkdir(parents=True)
+    shutil.copy2(sidra_bin, inst_bin_a)
+
+    env_home_a = dict(os.environ, HOME=str(home_a), SIDRA_HOME=str(home_a / ".sidra"),
+                      SIDRA_CACHE_DIR=str(xh_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                      SIDRA_CACHE_GEN_GRACE_SECS="0")
+    env_home_b = dict(os.environ, HOME=str(home_b), SIDRA_HOME=str(home_b / ".sidra"),
+                      SIDRA_CACHE_DIR=str(xh_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                      SIDRA_CACHE_GEN_GRACE_SECS="0")
+    for e in (env_home_a, env_home_b):
+        e.pop("XDG_CACHE_HOME", None)
+        e.pop("SIDRA_NO_CAS", None)
+
+    run_cmd([str(inst_bin_a), "check"], cwd=wts[0], env=env_home_a)
+    xh_temps = []
+    for k in range(18):
+        tp = tmp / f"r2_p1_2_homeb_tmp_{k:02d}" / f"sidra{exe_ext}"
+        tp.parent.mkdir(parents=True)
+        shutil.copy2(sidra_bin, tp)
+        xh_temps.append(tp)
+        run_cmd([str(tp), "check"], cwd=wts[0], env=env_home_b)
+    for tp in xh_temps:
+        tp.unlink()
+
+    xh_gens = [p for p in (xh_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(xh_gens) == 1
+    xh_meta = (xh_gens[0] / ".meta").read_text(encoding="utf-8")
+    assert f"exe_inst\t{inst_bin_a}" in xh_meta, f"R2 P1-2: homeB downgraded/evicted homeA's installed record:\n{xh_meta}"
+    st_from_b = run_cmd([str(bin_x1), "cache", "status"], env=env_home_b).stdout
+    assert "0 dead" in st_from_b and "[live,installed]" in st_from_b, (
+        f"R2 P1-2: homeB status must still see homeA's generation as [live,installed]:\n{st_from_b}"
+    )
+    run_cmd([str(bin_x1), "cache", "gc", "--keep-gens", "1"], env=env_home_b)
+    assert xh_gens[0].exists(), "R2 P1-2: homeB cache gc deleted homeA's live installed generation!"
+
+    # (14b) Read-only `.meta.lock` (0400) must fail closed without lockless overwrite / lost update
+    ro_cache = tmp / "r2_p1_2_ro_cache"
+    ro_home = tmp / "r2_p1_2_ro_home"
+    ro_env = dict(os.environ, HOME=str(ro_home), SIDRA_HOME=str(ro_home / ".sidra"),
+                  SIDRA_CACHE_DIR=str(ro_cache), SIDRA_CACHE_NO_AUTO_GC="1")
+    ro_env.pop("XDG_CACHE_HOME", None)
+    ro_env.pop("SIDRA_NO_CAS", None)
+    ro_seed_bin = tmp / "r2_p1_2_ro_seed" / f"sidra{exe_ext}"
+    ro_seed_bin.parent.mkdir()
+    shutil.copy2(sidra_bin, ro_seed_bin)
+    run_cmd([str(ro_seed_bin), "check"], cwd=wts[0], env=ro_env)
+    ro_gen = [p for p in (ro_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")][0]
+    ro_lock = ro_gen / ".meta.lock"
+    meta_before_ro = (ro_gen / ".meta").read_text(encoding="utf-8")
+    assert str(ro_seed_bin) in meta_before_ro
+    ro_lock.chmod(0o400)
+    try:
+        ro_peers = []
+        for idx in range(6):
+            bp = tmp / f"r2_p1_2_ro_peer_{idx}" / f"sidra{exe_ext}"
+            bp.parent.mkdir()
+            shutil.copy2(sidra_bin, bp)
+            ro_peers.append(bp)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for f in [pool.submit(run_cmd, [str(bp), "check"], wts[0], ro_env) for bp in ro_peers]:
+                f.result()
+        meta_after_ro = (ro_gen / ".meta").read_text(encoding="utf-8")
+        assert meta_after_ro == meta_before_ro, (
+            f"R2 P1-2: read-only .meta.lock allowed lockless .meta overwrite!\nbefore:\n{meta_before_ro}\nafter:\n{meta_after_ro}"
+        )
+    finally:
+        ro_lock.chmod(0o644)
+    print("PASS [r2_p1_2_cross_home_installed_and_ro_lock]: cross-HOME installed preserved across 18 temp copies & 0400 .meta.lock fail-closed OK")
+
+    # =========================================================================
+    # 15. R2 P1-4: Deterministic Cross-Machine Sharding & Unified Stale IR Rejection
+    # =========================================================================
+    sys.path.insert(0, str(repo_root_dir / "tests"))
+    import run_tests_parallel as rtp
+
+    # (15a) Freshness helper prefers stage3.ll over stale stage2.ll and rejects both when older than sidra_bin
+    ir_probe_root = tmp / "r2_p1_4_ir_probe"
+    (ir_probe_root / "build").mkdir(parents=True)
+    fake_bin = ir_probe_root / "build" / "sidra2"
+    fake_s2 = ir_probe_root / "build" / "stage2.ll"
+    fake_s3 = ir_probe_root / "build" / "stage3.ll"
+    fake_bin.write_bytes(b"bin")
+    fake_s2.write_text("; s2\n", encoding="utf-8")
+    fake_s3.write_text("; s3\n", encoding="utf-8")
+    t_now = time.time()
+    os.utime(fake_bin, (t_now, t_now))
+    os.utime(fake_s2, (t_now - 120, t_now - 120))
+    os.utime(fake_s3, (t_now - 60, t_now - 60))
+    assert rtp.select_prebuilt_stage2_ll(str(ir_probe_root), str(fake_bin), "") is None, (
+        "R2 P1-4: both stale stage2.ll and stage3.ll must be rejected"
+    )
+    os.utime(fake_s3, (t_now + 5, t_now + 5))
+    sel_s3 = rtp.select_prebuilt_stage2_ll(str(ir_probe_root), str(fake_bin), "")
+    assert sel_s3 == str(fake_s3.resolve()), f"R2 P1-4: expected fresh stage3.ll, got {sel_s3}"
+
+    # (15b) Real 4-shard `run_tests_parallel.py` execution with divergent `SIDRA_STAGE2_LL` / local freshness:
+    #       shard 1/4: explicit fresh stage2.ll; shard 2/4: unset (local); shard 3/4: explicit fresh stage3.ll;
+    #       shard 4/4: explicit nonexistent path -> union across all 4 shards must have 0 missing and 0 duplicates!
+    rtp_path = repo_root_dir / "tests" / "run_tests_parallel.py"
+    list_base_env = dict(os.environ,
+        SIDRA_BIN=str(sidra_bin), SIDRA_RUNTIME=str(sidra_rt),
+        SIDRA_SKIP_VERIFY="1", SIDRA_TEST_LIST_SHARD="1",
+    )
+    list_base_env.pop("SIDRA_TEST_FILTER", None)
+    list_base_env.pop("SIDRA_TEST_SUBSET", None)
+    list_base_env.pop("SIDRA_TEST_SHARD", None)
+    list_base_env.pop("SIDRA_STAGE2_LL", None)
+
+    def list_shard_titles(env_extra: dict):
+        e = dict(list_base_env)
+        e.update(env_extra)
+        r = run_cmd([sys.executable, str(rtp_path)], cwd=repo_root_dir, env=e)
+        return [ln.split("\t", 1)[1] for ln in r.stdout.splitlines() if ln.startswith("__SHARD_SECTION__\t")]
+
+    all_titles = list_shard_titles({})
+    assert len(all_titles) > 100
+    s1 = list_shard_titles({"SIDRA_TEST_SHARD": "1/4", "SIDRA_STAGE2_LL": str(fake_s2)})
+    s2 = list_shard_titles({"SIDRA_TEST_SHARD": "2/4", "SIDRA_STAGE2_LL": ""})
+    s3 = list_shard_titles({"SIDRA_TEST_SHARD": "3/4", "SIDRA_STAGE2_LL": str(fake_s3)})
+    s4 = list_shard_titles({"SIDRA_TEST_SHARD": "4/4", "SIDRA_STAGE2_LL": str(tmp / "nonexistent.ll")})
+    combined = s1 + s2 + s3 + s4
+    assert len(combined) == len(set(combined)) == len(all_titles) and set(combined) == set(all_titles), (
+        f"R2 P1-4: 4-shard partition mismatch across divergent stage2.ll states "
+        f"(all={len(all_titles)}, combined={len(combined)}, unique={len(set(combined))})"
+    )
+
+    # (15c) Stale-IR rejection & shared-IR failure propagation in real scripts and runner
+    for script_name in ("stack_lifetime_ir_tv.sh", "lexical_boundary_let_else.sh"):
+        sc_txt = (repo_root_dir / "tests" / script_name).read_text(encoding="utf-8")
+        assert "SIDRA_REJECT_STALE_STAGE2_LL" in sc_txt and "-nt" in sc_txt, (
+            f"R2 P1-4: {script_name} missing unified stale-IR rejection guard"
+        )
+    # Run the exact selection shell logic from stack_lifetime_ir_tv.sh under SIDRA_REJECT_STALE_STAGE2_LL=1
+    # against a stale build/stage2.ll & build/stage3.ll: must reject both and attempt fresh emission!
+    stale_probe_dir = tmp / "r2_p1_4_stale_probe"
+    (stale_probe_dir / "build").mkdir(parents=True)
+    (stale_probe_dir / "build" / "stage2.ll").write_text("; stale s2\n", encoding="utf-8")
+    (stale_probe_dir / "build" / "stage3.ll").write_text("; stale s3\n", encoding="utf-8")
+    os.utime(stale_probe_dir / "build" / "stage2.ll", (t_now - 300, t_now - 300))
+    os.utime(stale_probe_dir / "build" / "stage3.ll", (t_now - 300, t_now - 300))
+    stale_bin = stale_probe_dir / "build" / "sidra2"
+    stale_bin.write_text("#!/bin/sh\necho FRESH_EMIT_CALLED\nexit 0\n", encoding="utf-8")
+    stale_bin.chmod(0o755)
+    os.utime(stale_bin, (t_now, t_now))
+    for rej_val in ("0", "1"):
+        r_rej = run_cmd(
+            ["sh", "-c",
+             'STAGE2_LL=""\n'
+             'if [ -n "${SIDRA_STAGE2_LL:-}" ] && [ -f "$SIDRA_STAGE2_LL" ]; then STAGE2_LL="$SIDRA_STAGE2_LL"\n'
+             'elif [ "${SIDRA_REJECT_STALE_STAGE2_LL:-0}" != "1" ]; then\n'
+             '  if [ -f "build/stage3.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage3.ll" ]; then STAGE2_LL="build/stage3.ll"\n'
+             '  elif [ -f "build/stage2.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage2.ll" ]; then STAGE2_LL="build/stage2.ll"\n'
+             '  fi\n'
+             'fi\n'
+             'if [ -z "$STAGE2_LL" ]; then "$SIDRA_BIN" build -e -o "$TMP_DIR/stage2.ll"; fi\n'],
+            cwd=stale_probe_dir,
+            env=dict(os.environ, SIDRA_BIN=str(stale_bin), SIDRA_STAGE2_LL="", SIDRA_REJECT_STALE_STAGE2_LL=rej_val, TMP_DIR=str(tmp)),
+        )
+        assert "FRESH_EMIT_CALLED" in r_rej.stdout, f"R2 P1-4: stale stage2/stage3.ll was reused (SIDRA_REJECT_STALE_STAGE2_LL={rej_val})!"
+    print("PASS [r2_p1_4_deterministic_sharding_and_stale_ir]: stage3>stage2 freshness, real 4-shard 0-gap/0-dup & stale-IR guards OK")
+
+    # =========================================================================
+    # 16. R2 P1-5: Pure Frontend `sidra check` Never Opens or Hashes `CC`
+    # =========================================================================
+    cc_fifo = tmp / "never_open_cc_fifo"
+    os.mkfifo(cc_fifo)
+    p15_env = dict(os.environ,
+        CC=str(cc_fifo),
+        SIDRA_CACHE_DIR=str(tmp / "r2_p1_5_cache"),
+        SIDRA_CACHE_NO_AUTO_GC="1",
+    )
+    p15_env.pop("XDG_CACHE_HOME", None)
+    p15_env.pop("SIDRA_NO_CAS", None)
+    # If `sidra check` tried to open(CC, "rb") to check magic or hash CC, opening the FIFO would block until timeout!
+    run_cmd([str(sidra_bin), "check"], cwd=wts[0], env=p15_env, timeout=15)
+    t_chk0 = time.monotonic()
+    r_p15_warm = run_cmd([str(sidra_bin), "check"], cwd=wts[0], env=dict(p15_env, SIDRA_CACHE_STATS="1"), timeout=15)
+    dt_p15_ms = (time.monotonic() - t_chk0) * 1000.0
+    assert "check=hit" in r_p15_warm.stderr, f"R2 P1-5: expected warm check=hit, got {r_p15_warm.stderr}"
+    print(f"PASS [r2_p1_5_lazy_cc_check]: warm `sidra check` with blocking FIFO CC completed in {dt_p15_ms:.1f}ms (zero CC open/hash)")
 PYEOF

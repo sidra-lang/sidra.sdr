@@ -180,6 +180,38 @@ def run_section(idx, title, body_lines, work_dir, base_env):
     return idx, title, rc, dt, pass_count, "\n".join(out_lines), err_raw
 
 
+def select_prebuilt_stage2_ll(repo_root: str, sidra_bin_path: str, explicit_stage2_ll: str):
+    """Return an explicit or fresh local compiler LLVM IR path, or None if missing/stale.
+
+    Checks `build/stage3.ll` before `build/stage2.ll` because 3-stage bootstrap emits
+    `stage2.ll` before linking `build/sidra2` and emits `stage3.ll` after linking it.
+    """
+    explicit = (explicit_stage2_ll or "").strip()
+    if explicit and os.path.isfile(explicit):
+        return os.path.abspath(explicit)
+    sidra_bin_mtime = os.path.getmtime(sidra_bin_path) if os.path.isfile(sidra_bin_path) else 0.0
+    for cand in (
+        os.path.join(repo_root, "build", "stage3.ll"),
+        os.path.join(repo_root, "build", "stage2.ll"),
+    ):
+        if os.path.isfile(cand) and os.path.getmtime(cand) + 1.0 >= sidra_bin_mtime:
+            return os.path.abspath(cand)
+    return None
+
+
+def assign_shard_sections(sorted_sections, shard_weights, shard_idx: int, shard_total: int):
+    """Deterministic greedy LPT shard assignment using strictly static weights."""
+    if shard_total <= 1:
+        return list(sorted_sections)
+    bucket_loads = [0] * shard_total
+    buckets = [[] for _ in range(shard_total)]
+    for item in sorted_sections:
+        b = min(range(shard_total), key=lambda k: bucket_loads[k])
+        buckets[b].append(item)
+        bucket_loads[b] += shard_weights[item[0]]
+    return buckets[shard_idx - 1]
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -482,22 +514,17 @@ def main():
             return w
 
         sidra_bin_path = base_env.get("SIDRA_BIN") or os.path.join(repo_root, "build", "sidra2")
-        sidra_bin_mtime = os.path.getmtime(sidra_bin_path) if os.path.isfile(sidra_bin_path) else 0.0
         explicit_stage2_ll = (os.environ.get("SIDRA_STAGE2_LL") or "").strip()
-        prebuilt_stage2_ll = None
-        if explicit_stage2_ll and os.path.isfile(explicit_stage2_ll):
-            prebuilt_stage2_ll = os.path.abspath(explicit_stage2_ll)
-        else:
-            for cand in (
-                os.path.join(repo_root, "build", "stage2.ll"),
-                os.path.join(repo_root, "build", "stage3.ll"),
-            ):
-                if os.path.isfile(cand) and os.path.getmtime(cand) + 1.0 >= sidra_bin_mtime:
-                    prebuilt_stage2_ll = os.path.abspath(cand)
-                    break
+        prebuilt_stage2_ll = select_prebuilt_stage2_ll(repo_root, sidra_bin_path, explicit_stage2_ll)
         has_prebuilt_stage2_ll = prebuilt_stage2_ll is not None
         if prebuilt_stage2_ll is not None:
             base_env["SIDRA_STAGE2_LL"] = prebuilt_stage2_ll
+            base_env.pop("SIDRA_REJECT_STALE_STAGE2_LL", None)
+        else:
+            # Unified stale-IR rejection across both single-consumer and dual-consumer runs:
+            # sub-scripts must not silently reuse an older local build/stage{2,3}.ll.
+            base_env.pop("SIDRA_STAGE2_LL", None)
+            base_env["SIDRA_REJECT_STALE_STAGE2_LL"] = "1"
         # Measured lower-bound weights (approx. 500 pts/sec) from Linux x86_64 CI
         # timings (PR #430) & M5 multi-worker profiling so heavy sections that
         # under-score under static regexes never stall the tail or collide on the same shard.
@@ -508,7 +535,7 @@ def main():
             "# 4133. ": 33000,  # 65.4s
             "# 4135. ": 25000,  # 48.9s
             "# 1243. ": 24000,  # Build Cache Part 4/4 (tail-drag guard)
-            "# 156. ": 24000,   # lexical_boundary_let_else (with shared stage2.ll; boosted below if cold)
+            "# 156. ": 24000,   # lexical_boundary_let_else (static shard weight)
             "# 167. ": 22000,   # 43.1s
             "# 166. ": 22000,   # 42.6s
             "# 142. ": 22000,   # 42.6s
@@ -517,7 +544,7 @@ def main():
             "# 1612. ": 19000,  # rc_pr421_r1_regressions.sh (split from #161)
             "# 1613. ": 18000,  # rc_st_mt_spec_w1.sh (split from #161)
             "# 1615. ": 18000,  # rc_borrow_fbip_w3.sh (split from #161)
-            "# 181. ": 17000,   # 33.4s (with prebuilt stage2.ll)
+            "# 181. ": 17000,   # stack_lifetime_ir_tv (static shard weight)
             "# 152. ": 17000,   # 33.1s
             "# 178. ": 16000,   # 31.1s
             "# 113. ": 16000,   # 30.7s
@@ -538,7 +565,9 @@ def main():
             "# 4. ": 11500,     # 23.1s
         }
 
-        def _est_weight(item):
+        def _est_static_shard_weight(item):
+            # Strictly independent of local build artifact existence/mtime so every CI
+            # shard computes identical shard membership with zero gaps or duplicates.
             title, body = item[1], item[2]
             seen = set()
             w = 0
@@ -551,21 +580,15 @@ def main():
                     sh_h, py_h = _get_file_helpers(rel)
                     w += _score_lines(sl, sh_h, py_h, st_off, seen, 0)
             w += _score_lines(body, {}, {}, 0, seen, 0)
-            # When CI/local build already provides `build/stage2.ll`, `# 181` skips
-            # regenerating the 38MB compiler IR and finishes in ~33s instead of ~160s.
-            if title.startswith("# 181.") and has_prebuilt_stage2_ll:
-                w = max(1200, w // 3)
             for prefix, floor_w in measured_slow_weights.items():
                 if title.startswith(prefix):
                     w = max(w, floor_w)
                     break
-            if (title.startswith("# 156.") or title.startswith("# 181.")) and not has_prebuilt_stage2_ll:
-                w = max(w, 42000)
             return w
 
-        section_weights = {item[0]: _est_weight(item) for item in parallel_sections}
+        shard_weights = {item[0]: _est_static_shard_weight(item) for item in parallel_sections}
         parallel_sections.sort(
-            key=lambda item: (_is_verify_section(item[2]), section_weights[item[0]]),
+            key=lambda item: (_is_verify_section(item[2]), shard_weights[item[0]], -item[0]),
             reverse=True,
         )
 
@@ -585,19 +608,30 @@ def main():
                 )
                 sys.exit(1)
             if shard_total > 1:
-                # Greedy LPT bin-packing across shards using realistic section weights.
-                # Verify (`# 47`) is still sorted first within whichever shard owns it.
-                bucket_loads = [0] * shard_total
-                buckets = [[] for _ in range(shard_total)]
-                for item in parallel_sections:
-                    b = min(range(shard_total), key=lambda k: bucket_loads[k])
-                    buckets[b].append(item)
-                    bucket_loads[b] += section_weights[item[0]]
-                parallel_sections = buckets[shard_idx - 1]
+                parallel_sections = assign_shard_sections(parallel_sections, shard_weights, shard_idx, shard_total)
                 print(
                     f"Shard {shard_idx}/{shard_total}: selected {len(parallel_sections)} test section(s)."
                 )
                 sys.stdout.flush()
+
+        # Intra-shard scheduling order MAY prioritize cold compiler-IR consumers without
+        # altering cross-machine shard membership.
+        def _local_run_weight(item):
+            w = shard_weights[item[0]]
+            title = item[1]
+            if not has_prebuilt_stage2_ll and (title.startswith("# 156.") or title.startswith("# 181.")):
+                w = max(w, 42000)
+            return w
+
+        parallel_sections.sort(
+            key=lambda item: (_is_verify_section(item[2]), _local_run_weight(item), -item[0]),
+            reverse=True,
+        )
+
+        if os.environ.get("SIDRA_TEST_LIST_SHARD") == "1":
+            for _, title, _ in parallel_sections:
+                print(f"__SHARD_SECTION__\t{title}")
+            return
 
         print_lock = threading.Lock()
         total_pass = 0
@@ -620,14 +654,15 @@ def main():
         stage2_consumers = [item for item in parallel_sections if _needs_stage2_ll(item[1])]
         shared_stage2_lock = threading.Lock()
         shared_stage2_path = [prebuilt_stage2_ll]
+        shared_stage2_err = [None]
         shared_stage2_attempted = [prebuilt_stage2_ll is not None]
 
         def _ensure_shared_stage2_ll():
-            if len(stage2_consumers) < 2 or shared_stage2_path[0] is not None:
-                return shared_stage2_path[0]
+            if len(stage2_consumers) < 2 or shared_stage2_path[0] is not None or shared_stage2_err[0] is not None:
+                return shared_stage2_path[0], shared_stage2_err[0]
             with shared_stage2_lock:
                 if shared_stage2_attempted[0]:
-                    return shared_stage2_path[0]
+                    return shared_stage2_path[0], shared_stage2_err[0]
                 shared_stage2_attempted[0] = True
                 dst = os.path.join(work_dir, "shared_stage2.ll")
                 tmp_dst = dst + ".tmp"
@@ -643,19 +678,25 @@ def main():
                         text=True,
                         timeout=sec_timeout,
                     )
-                    ok = res.returncode == 0 and os.path.isfile(tmp_dst)
+                    if res.returncode == 0 and os.path.isfile(tmp_dst):
+                        os.replace(tmp_dst, dst)
+                        shared_stage2_path[0] = dst
+                    else:
+                        detail = (res.stderr or res.stdout or "").strip()
+                        shared_stage2_err[0] = (
+                            f"[run_tests_parallel] shared compiler IR emission failed (rc={res.returncode}): {detail}\n"
+                        )
                 except subprocess.TimeoutExpired:
-                    ok = False
-                if ok:
-                    os.replace(tmp_dst, dst)
-                    shared_stage2_path[0] = dst
-                else:
+                    shared_stage2_err[0] = (
+                        f"[run_tests_parallel] shared compiler IR emission timed out after {sec_timeout}s\n"
+                    )
+                if shared_stage2_path[0] is None:
                     try:
                         if os.path.exists(tmp_dst):
                             os.unlink(tmp_dst)
                     except OSError:
                         pass
-                return shared_stage2_path[0]
+                return shared_stage2_path[0], shared_stage2_err[0]
 
         def _env_for_section(title, body, cost):
             sec_env = None
@@ -665,12 +706,15 @@ def main():
                 if not sec_env.get("SIDRA_VERIFY_JOBS"):
                     sec_env["SIDRA_VERIFY_JOBS"] = str(cost)
             if _needs_stage2_ll(title):
-                ll_path = _ensure_shared_stage2_ll()
+                ll_path, ll_err = _ensure_shared_stage2_ll()
+                if ll_err is not None:
+                    return None, ll_err
                 if ll_path:
                     if sec_env is None:
                         sec_env = base_env.copy()
                     sec_env["SIDRA_STAGE2_LL"] = ll_path
-            return sec_env if sec_env is not None else base_env
+                    sec_env.pop("SIDRA_REJECT_STALE_STAGE2_LL", None)
+            return (sec_env if sec_env is not None else base_env), None
 
         # Weighted CPU-token gate: `# 47` reserves `verify_tokens` slots while
         # running its internal Z3/compiler pool, then returns all tokens immediately
@@ -684,7 +728,11 @@ def main():
                     token_cv.wait()
                 avail_tokens[0] -= cost
             try:
-                return run_section(idx, title, body, work_dir, _env_for_section(title, body, cost))
+                t_prep = time.monotonic()
+                sec_env, prep_err = _env_for_section(title, body, cost)
+                if prep_err is not None:
+                    return idx, title, 1, time.monotonic() - t_prep, 0, "", prep_err
+                return run_section(idx, title, body, work_dir, sec_env)
             finally:
                 with token_cv:
                     avail_tokens[0] += cost

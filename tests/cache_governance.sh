@@ -207,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
     for gd in all_gens:
         meta_txt = (gd / ".meta").read_text(encoding="utf-8")
         for ln in meta_txt.splitlines():
-            if ln.startswith("exe\t"):
+            if ln.startswith(("exe\t", "exe_inst\t")):
                 exe_to_gen[Path(ln.split("\t", 1)[1]).resolve()] = gd
     assert len(exe_to_gen) == 4, f"expected 4 mapped gens, got {exe_to_gen}"
 
@@ -557,22 +557,36 @@ with tempfile.TemporaryDirectory(prefix="sidra_cache_gov_") as tmp_s:
         race_home = tmp / "race_home"
         race_cache = tmp / "race_cache"
         real_cc = os.environ.get("CC", "clang")
-        cc_wrap = tmp / "cc_pause_wrap.sh"
-        cc_wrap.write_text(
-            "#!/bin/sh\n"
-            "# Pause ONLY on link step (no `-c` flag) when PAUSE_READY/PAUSE_GO are set\n"
-            "is_compile=0\n"
-            'for a in "$@"; do\n'
-            '  if [ "$a" = "-c" ]; then is_compile=1; fi\n'
-            "done\n"
-            'if [ "$is_compile" -eq 0 ] && [ -n "${PAUSE_READY:-}" ] && [ -n "${PAUSE_GO:-}" ]; then\n'
-            '  touch "$PAUSE_READY"\n'
-            '  while [ ! -f "$PAUSE_GO" ]; do sleep 0.05; done\n'
-            "fi\n"
-            f'exec "{real_cc}" "$@"\n',
+        cc_wrap_src = tmp / "cc_pause_wrap.c"
+        cc_wrap = tmp / "cc_pause_wrap"
+        cc_wrap_src.write_text(
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#include <unistd.h>\n"
+            "int main(int argc, char **argv) {\n"
+            "  int is_compile = 0;\n"
+            "  for (int i = 1; i < argc; i++) {\n"
+            "    if (strcmp(argv[i], \"-c\") == 0) { is_compile = 1; break; }\n"
+            "  }\n"
+            "  const char *ready = getenv(\"PAUSE_READY\");\n"
+            "  const char *go = getenv(\"PAUSE_GO\");\n"
+            "  if (!is_compile && ready && *ready && go && *go) {\n"
+            "    FILE *f = fopen(ready, \"w\");\n"
+            "    if (f) fclose(f);\n"
+            "    while (access(go, F_OK) != 0) usleep(50000);\n"
+            "  }\n"
+            "  char **nargv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));\n"
+            "  nargv[0] = (char *)REAL_CC;\n"
+            "  for (int i = 1; i < argc; i++) nargv[i] = argv[i];\n"
+            "  nargv[argc] = NULL;\n"
+            "  execvp(REAL_CC, nargv);\n"
+            "  perror(\"execvp\");\n"
+            "  return 127;\n"
+            "}\n",
             encoding="utf-8",
         )
-        cc_wrap.chmod(0o755)
+        run_cmd([real_cc, "-O0", f'-DREAL_CC="{real_cc}"', str(cc_wrap_src), "-o", str(cc_wrap)])
 
         bins_r = []
         for tag in ("ra", "rb", "rc", "rd"):

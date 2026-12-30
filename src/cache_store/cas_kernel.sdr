@@ -97,26 +97,40 @@ pub verified def resolveGlobalCacheRootOrigin(
     GcrTempFallback
 }
 
-/// Single source of truth for whether compiled CGU / dev-fast / native-project caches
+/// Classification of the resolved backend C/LLVM driver executable.
+pub data BackendDriverKind {
+    /// Resolved directly to a native executable binary (ELF / Mach-O / PE) with verified identity & hash.
+    BdkDirectNative,
+    /// Verified forwarding wrapper whose effective target binary and flags are completely accounted for.
+    BdkForwardedVerified,
+    /// Script or unknown forwarding wrapper (e.g. `#!` script dispatching via `PATH`) — fail-closed.
+    BdkForwardedUnknown,
+    /// Driver path could not be resolved or read as a single file (e.g. multi-word command) — fail-closed.
+    BdkUnresolved,
+} : Eq
+
+/// Single source of truth for whether compiled CGU / dev-fast / archive / native-project caches
 /// may read from or publish to the shared build cache.
 /// Fail-closed invariants:
 ///   1. Disabled cache (`!cacheEnabled`) -> false.
-///   2. Missing or unreadable compiler binary identity (`!hasCompilerIdentity`) -> false.
-///   3. Any unmodeled backend/linker override env (`hasBackendEnvOverride`, e.g.
-///      `CCC_OVERRIDE_OPTIONS`, `CLANG_CONFIG_FILE*`, `LIBRARY_PATH`, `DYLD_*`, `LD_PRELOAD`) -> false.
+///   2. Unresolved driver or unknown forwarding script (`BdkForwardedUnknown`, `BdkUnresolved`) -> false.
+///   3. Any unmodeled backend/linker override env (`hasBackendEnvOverride`) -> false.
 ///   4. Unverified response-file flags (`hasUnverifiedFlags`) -> false.
 pub verified def backendObjCacheAdmissible(
     cacheEnabled: Bool,
-    hasCompilerIdentity: Bool,
+    driverKind: BackendDriverKind,
     hasBackendEnvOverride: Bool,
     hasUnverifiedFlags: Bool
 ): Bool
     ensures r -> (!cacheEnabled ==> !r)
-    ensures r -> (!hasCompilerIdentity ==> !r)
+    ensures r -> ((driverKind == BdkForwardedUnknown || driverKind == BdkUnresolved) ==> !r)
     ensures r -> (hasBackendEnvOverride ==> !r)
     ensures r -> (hasUnverifiedFlags ==> !r)
-    ensures r -> ((cacheEnabled && hasCompilerIdentity && !hasBackendEnvOverride && !hasUnverifiedFlags) ==> r)
-= cacheEnabled && hasCompilerIdentity && !hasBackendEnvOverride && !hasUnverifiedFlags
+    ensures r -> ((cacheEnabled && (driverKind == BdkDirectNative || driverKind == BdkForwardedVerified) && !hasBackendEnvOverride && !hasUnverifiedFlags) ==> r)
+= cacheEnabled
+  && (driverKind == BdkDirectNative || driverKind == BdkForwardedVerified)
+  && !hasBackendEnvOverride
+  && !hasUnverifiedFlags
 
 /// Retention action for one candidate executable path while merging a generation `.meta` descriptor.
 pub data GenMetaSlotAction {
@@ -130,18 +144,30 @@ pub data GenMetaSlotAction {
     GmsDropBudget,
 } : Eq
 
-/// Single source of truth for per-entry retention and byte-budget gating during `.meta` merge.
+/// Complete next-state transition returned by `decideGenMetaEntryRetention`.
+pub data GenMetaRetentionStep {
+    gmrAction: GenMetaSlotAction,
+    gmrKeepAsInstalled: Bool,
+    gmrNextInstalled: Int,
+    gmrNextNonInst: Int,
+    gmrNextUsedBytes: Int,
+}
+
+/// Single source of truth for per-entry retention, cross-HOME installed preservation, and
+/// next-state count/byte accounting during generation `.meta` merge.
 /// Proves:
-///   1. Dead or duplicate entries are always skipped (`GmsSkip`).
-///   2. Adding any retained entry strictly respects `usedBytes + entryBytes <= maxBytes`,
-///      guaranteeing the written `.meta` never exceeds the reader's `kGenMetaMaxBytes` cap.
-///   3. Live installed paths (`isInstalled`) use their own `maxInstalled` quota and are NEVER
-///      evicted by non-installed copies filling `nonInstCount >= maxNonInst`.
-///   4. Non-installed live paths never exceed `maxNonInst`.
+///   1. Cross-HOME monotonicity: a live path previously confirmed installed (`prevInstalled`)
+///      is NEVER downgraded to non-installed by another HOME's write (`!matchesCurBinDir`).
+///   2. Dead or duplicate entries always yield `GmsSkip` with unchanged counts and `usedBytes`.
+///   3. Exceeding `maxBytes` always yields `GmsDropBudget` with unchanged counts and `usedBytes`.
+///   4. Live installed paths use the dedicated `maxInstalled` quota independently of `nonInstCount`,
+///      strictly increment `installedCount` by 1 and `usedBytes` by `entryBytes <= maxBytes`.
+///   5. Live non-installed paths strictly increment `nonInstCount` by 1 and `usedBytes` by `entryBytes <= maxBytes`.
 pub verified def decideGenMetaEntryRetention(
     isLive: Bool,
     isDuplicate: Bool,
-    isInstalled: Bool,
+    prevInstalled: Bool,
+    matchesCurBinDir: Bool,
     installedCount: Int,
     maxInstalled: Int,
     nonInstCount: Int,
@@ -149,7 +175,7 @@ pub verified def decideGenMetaEntryRetention(
     usedBytes: Int,
     entryBytes: Int,
     maxBytes: Int
-): GenMetaSlotAction
+): GenMetaRetentionStep
     requires installedCount >= 0 && installedCount <= 1024
     requires maxInstalled >= 1 && maxInstalled <= 64
     requires nonInstCount >= 0 && nonInstCount <= 1024
@@ -157,20 +183,104 @@ pub verified def decideGenMetaEntryRetention(
     requires usedBytes >= 0 && usedBytes <= 1048576
     requires entryBytes >= 1 && entryBytes <= 65536
     requires maxBytes >= 1 && maxBytes <= 1048576
-    ensures r -> ((!isLive || isDuplicate) ==> r == GmsSkip)
-    ensures r -> ((isLive && !isDuplicate && usedBytes + entryBytes > maxBytes) ==> r == GmsDropBudget)
-    ensures r -> ((isLive && !isDuplicate && isInstalled && installedCount < maxInstalled && usedBytes + entryBytes <= maxBytes) ==> r == GmsKeepInstalled)
-    ensures r -> ((isLive && !isDuplicate && !isInstalled && nonInstCount < maxNonInst && usedBytes + entryBytes <= maxBytes) ==> r == GmsKeepLive)
-    ensures r -> ((r == GmsKeepInstalled) ==> (isLive && !isDuplicate && isInstalled && installedCount < maxInstalled && usedBytes + entryBytes <= maxBytes))
-    ensures r -> ((r == GmsKeepLive) ==> (isLive && !isDuplicate && !isInstalled && nonInstCount < maxNonInst && usedBytes + entryBytes <= maxBytes))
+    ensures r -> ((!isLive || isDuplicate) ==> (
+        r.gmrAction == GmsSkip
+        && r.gmrNextInstalled == installedCount
+        && r.gmrNextNonInst == nonInstCount
+        && r.gmrNextUsedBytes == usedBytes
+    ))
+    ensures r -> ((isLive && !isDuplicate && usedBytes + entryBytes > maxBytes) ==> (
+        r.gmrAction == GmsDropBudget
+        && r.gmrNextInstalled == installedCount
+        && r.gmrNextNonInst == nonInstCount
+        && r.gmrNextUsedBytes == usedBytes
+    ))
+    ensures r -> ((isLive && !isDuplicate && (prevInstalled || matchesCurBinDir) && installedCount < maxInstalled && usedBytes + entryBytes <= maxBytes) ==> (
+        r.gmrAction == GmsKeepInstalled
+        && r.gmrKeepAsInstalled
+        && r.gmrNextInstalled == installedCount + 1
+        && r.gmrNextNonInst == nonInstCount
+        && r.gmrNextUsedBytes == usedBytes + entryBytes
+        && r.gmrNextUsedBytes <= maxBytes
+    ))
+    ensures r -> ((isLive && !isDuplicate && !prevInstalled && !matchesCurBinDir && nonInstCount < maxNonInst && usedBytes + entryBytes <= maxBytes) ==> (
+        r.gmrAction == GmsKeepLive
+        && !r.gmrKeepAsInstalled
+        && r.gmrNextInstalled == installedCount
+        && r.gmrNextNonInst == nonInstCount + 1
+        && r.gmrNextUsedBytes == usedBytes + entryBytes
+        && r.gmrNextUsedBytes <= maxBytes
+    ))
+    ensures r -> ((r.gmrAction == GmsKeepInstalled) ==> (
+        isLive && !isDuplicate && (prevInstalled || matchesCurBinDir)
+        && r.gmrKeepAsInstalled
+        && installedCount < maxInstalled
+        && r.gmrNextInstalled == installedCount + 1
+        && r.gmrNextNonInst == nonInstCount
+        && r.gmrNextUsedBytes == usedBytes + entryBytes
+        && r.gmrNextUsedBytes <= maxBytes
+    ))
+    ensures r -> ((r.gmrAction == GmsKeepLive) ==> (
+        isLive && !isDuplicate && !prevInstalled && !matchesCurBinDir
+        && !r.gmrKeepAsInstalled
+        && nonInstCount < maxNonInst
+        && r.gmrNextInstalled == installedCount
+        && r.gmrNextNonInst == nonInstCount + 1
+        && r.gmrNextUsedBytes == usedBytes + entryBytes
+        && r.gmrNextUsedBytes <= maxBytes
+    ))
 = if (!isLive || isDuplicate) {
-    GmsSkip
+    GenMetaRetentionStep {
+        gmrAction: GmsSkip,
+        gmrKeepAsInstalled: false,
+        gmrNextInstalled: installedCount,
+        gmrNextNonInst: nonInstCount,
+        gmrNextUsedBytes: usedBytes,
+    }
 } else if (usedBytes + entryBytes > maxBytes) {
-    GmsDropBudget
-} else if (isInstalled) {
-    if (installedCount < maxInstalled) GmsKeepInstalled else GmsDropBudget
+    GenMetaRetentionStep {
+        gmrAction: GmsDropBudget,
+        gmrKeepAsInstalled: false,
+        gmrNextInstalled: installedCount,
+        gmrNextNonInst: nonInstCount,
+        gmrNextUsedBytes: usedBytes,
+    }
+} else if (prevInstalled || matchesCurBinDir) {
+    if (installedCount < maxInstalled) {
+        GenMetaRetentionStep {
+            gmrAction: GmsKeepInstalled,
+            gmrKeepAsInstalled: true,
+            gmrNextInstalled: installedCount + 1,
+            gmrNextNonInst: nonInstCount,
+            gmrNextUsedBytes: usedBytes + entryBytes,
+        }
+    } else {
+        GenMetaRetentionStep {
+            gmrAction: GmsDropBudget,
+            gmrKeepAsInstalled: false,
+            gmrNextInstalled: installedCount,
+            gmrNextNonInst: nonInstCount,
+            gmrNextUsedBytes: usedBytes,
+        }
+    }
 } else {
-    if (nonInstCount < maxNonInst) GmsKeepLive else GmsDropBudget
+    if (nonInstCount < maxNonInst) {
+        GenMetaRetentionStep {
+            gmrAction: GmsKeepLive,
+            gmrKeepAsInstalled: false,
+            gmrNextInstalled: installedCount,
+            gmrNextNonInst: nonInstCount + 1,
+            gmrNextUsedBytes: usedBytes + entryBytes,
+        }
+    } else {
+        GenMetaRetentionStep {
+            gmrAction: GmsDropBudget,
+            gmrKeepAsInstalled: false,
+            gmrNextInstalled: installedCount,
+            gmrNextNonInst: nonInstCount,
+            gmrNextUsedBytes: usedBytes,
+        }
+    }
 }
 
 /// Parent directory selection for `verify/` and `sf_locks/` shared across solver, status, gc, and clean.

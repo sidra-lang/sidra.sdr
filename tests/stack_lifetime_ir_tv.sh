@@ -70,11 +70,14 @@ assert_tv_err() {
 STAGE2_LL=""
 if [ -n "${SIDRA_STAGE2_LL:-}" ] && [ -f "$SIDRA_STAGE2_LL" ]; then
     STAGE2_LL="$SIDRA_STAGE2_LL"
-elif [ -f "build/stage2.ll" ]; then
-    STAGE2_LL="build/stage2.ll"
-elif [ -f "build/stage3.ll" ]; then
-    STAGE2_LL="build/stage3.ll"
-else
+elif [ "${SIDRA_REJECT_STALE_STAGE2_LL:-0}" != "1" ]; then
+    if [ -f "build/stage3.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage3.ll" ]; then
+        STAGE2_LL="build/stage3.ll"
+    elif [ -f "build/stage2.ll" ] && [ ! "$SIDRA_BIN" -nt "build/stage2.ll" ]; then
+        STAGE2_LL="build/stage2.ll"
+    fi
+fi
+if [ -z "$STAGE2_LL" ]; then
     STAGE2_LL="$TMP_DIR/stage2.ll"
     "$SIDRA_BIN" build -e -o "$STAGE2_LL"
 fi

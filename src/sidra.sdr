@@ -16,7 +16,8 @@ use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, strTrim, intToStr, parseInt}
 use fast_hash.{
     fastHash128Hex, fastHash128PairHex, fastHash128PairPrefix24, isBadLineField,
-    statCacheInit, statCachedFileHash128Binary, setActiveCacheWorktreeRoot, getActiveCacheWorktreeRootCanon
+    statCacheInit, statCachedFileHash128Binary, isNativeExecutableBinary,
+    setActiveCacheWorktreeRoot, getActiveCacheWorktreeRootCanon
 }
 use host_path.{sidraHomeDir, absPath, toForwardSep}
 use std.conc.{
@@ -39,7 +40,9 @@ use cache_store.{
     genCguDir, sharedCguDir, genProjDepsDir, sharedNativeDir,
     ensureActiveGen, lazyTouchCacheFile,
     sidraGlobalCacheDir, sidraBuildCacheDir, sidraBuildLockDir, casDisabledByEnv,
-    casCacheEnabled, backendObjCacheAdmissible, SfHit, SfComputed, withSingleFlight,
+    casCacheEnabled, BackendDriverKind, BdkDirectNative, BdkForwardedVerified,
+    BdkForwardedUnknown, BdkUnresolved, backendObjCacheAdmissible,
+    SfHit, SfComputed, withSingleFlight,
     cacheMaxBytesDefault, evictScriptCacheSafe,
     printCacheStatus, runCacheGcCli, runCacheCleanCli
 }
@@ -3909,19 +3912,44 @@ def hasUnmodeledBackendOverrideEnv(): Bool =
             "LIBRARY_PATH",
             "DYLD_FRAMEWORK_PATH",
             "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "DYLD_FALLBACK_FRAMEWORK_PATH",
             "LD_PRELOAD"
         ],
         k -> strLen(envOrEmpty(k)) > 0
     )
 
+def gBackendToolchainMemo: MVar (List (String, BackendDriverKind, String)) = mvarNew(Nil)
+
+def classifyBackendDriver(binPath: String): (BackendDriverKind, String, String) =
+    if (strLen(binPath) == 0 || !fileExists(binPath) || isDir(binPath)) {
+        (BdkUnresolved, "", "")
+    } else {
+        let id = fileIdentityOrEmpty(binPath);
+        if (strLen(id) == 0) {
+            (BdkUnresolved, "", "")
+        } else if (!isNativeExecutableBinary(binPath)) {
+            // Script (`#!`) or non-native forwarding wrapper — fail-closed without hashing.
+            (BdkForwardedUnknown, id, "")
+        } else {
+            match statCachedFileHash128Binary(binPath, true) {
+                Some(h) -> (BdkDirectNative, id, h),
+                None -> (BdkUnresolved, id, ""),
+            }
+        }
+    }
+
 /// Single source of truth for the backend C/LLVM toolchain identity used across CGU objects,
 /// `cgu_s_*.ref` pre-emit refs, `dev_cgu` fast-path keys, and native/archive project keys.
-/// Returns `(hasExactCompilerIdentity, toolchainFp)`.
+/// Memoized per `(target, effBin, fileIdentity, env)` inside the active process; call inside
+/// `withCacheReadScope` so `stat_v1.idx` hits in O(1) without re-reading large native binaries.
 def resolveBackendToolchainIdentity(
     target: String, ccBin: String, iosDevDir: String, iosSdk: String, iosClangBin: String,
     hostOsStr: String, hostArchStr: String
-): (Bool, String) = {
+): (BackendDriverKind, String) = {
     let isIosTgt = target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app";
+    let effBin = if (isIosTgt) iosClangBin else ccBin;
+    let effId = if (strLen(effBin) > 0) fileIdentityOrEmpty(effBin) else "";
     let trackedEnv =
         "|sdk:" + envOrEmpty("SDKROOT")
         + "|dev:" + envOrEmpty("DEVELOPER_DIR")
@@ -3933,31 +3961,46 @@ def resolveBackendToolchainIdentity(
         + "|scf:" + envOrEmpty("SIDRA_CFLAGS")
         + "|zad:" + envOrEmpty("ZERO_AR_DATE")
         + "|sde:" + envOrEmpty("SOURCE_DATE_EPOCH");
-    if (isIosTgt) {
-        let id = fileIdentityOrEmpty(iosClangBin);
-        let hashOpt = if (strLen(iosClangBin) > 0 && strLen(id) > 0) statCachedFileHash128Binary(iosClangBin, true) else None;
-        let ok = match hashOpt { Some(_) -> true, None -> false };
-        let hStr = hashOpt ?? "";
-        (ok, "ios:" + iosDevDir + "|" + iosSdk + "|" + iosClangBin + "|" + id + "|" + hStr + trackedEnv)
-    } else {
-        let id = fileIdentityOrEmpty(ccBin);
-        let hashOpt = if (strLen(ccBin) > 0 && strLen(id) > 0) statCachedFileHash128Binary(ccBin, true) else None;
-        let ok = match hashOpt { Some(_) -> true, None -> false };
-        let hStr = hashOpt ?? "";
-        (ok, ccBin + "|" + id + "|" + hStr + "|" + hostOsStr + "|" + hostArchStr + trackedEnv)
+    let memoKey = target + "\t" + effBin + "\t" + effId + "\t" + iosDevDir + "\t" + iosSdk + "\t" + hostOsStr + "\t" + hostArchStr + "\t" + trackedEnv;
+    let m0 = mvarTake(gBackendToolchainMemo);
+    let cachedOpt = findMap(m0, ((k, dk, fp)) -> if (k == memoKey) Some((dk, fp)) else None);
+    mvarPut(gBackendToolchainMemo, m0);
+    match cachedOpt {
+        Some(cached) -> cached,
+        None -> {
+            let (kind, id, hStr) = classifyBackendDriver(effBin);
+            let fp =
+                if (isIosTgt) "ios:" + iosDevDir + "|" + iosSdk + "|" + iosClangBin + "|" + id + "|" + hStr + trackedEnv
+                else ccBin + "|" + id + "|" + hStr + "|" + hostOsStr + "|" + hostArchStr + trackedEnv;
+            let m1 = mvarTake(gBackendToolchainMemo);
+            mvarPut(gBackendToolchainMemo, Cons((memoKey, kind, fp), m1));
+            (kind, fp)
+        },
     }
 }
 
-def isBackendObjCacheAdmissibleFor(target: String, cacheEnabled: Bool, hasUnverifiedFlags: Bool): Bool =
-    if (!cacheEnabled || hasUnverifiedFlags) {
-        backendObjCacheAdmissible(cacheEnabled, false, false, hasUnverifiedFlags)
+/// Lazy single source of truth for backend/object/dev/archive/project cache authorization.
+/// Short-circuits before reading or hashing `CC` when caching is disabled, response-file flags
+/// are unverified, or an unmodeled backend environment override is active.
+def resolveBackendCacheAuth(
+    target: String,
+    cacheEnabled: Bool,
+    hasUnverifiedFlags: Bool
+): (Bool, String) = {
+    let hasEnvOverride = hasUnmodeledBackendOverrideEnv();
+    if (!cacheEnabled || hasUnverifiedFlags || hasEnvOverride) {
+        (backendObjCacheAdmissible(cacheEnabled, BdkUnresolved, hasEnvOverride, hasUnverifiedFlags), "")
     } else {
         let ccBin = resolveNativeCcBin();
         let isIosTgt = target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app";
         let (iosDevDir, iosSdk, iosClangBin) = if (isIosTgt) resolveIosClangInfo(target) else ("", "", "");
-        let (hasCcId, _) = resolveBackendToolchainIdentity(target, ccBin, iosDevDir, iosSdk, iosClangBin, hostOs(), resolveNativeTargetArch());
-        backendObjCacheAdmissible(cacheEnabled, hasCcId, hasUnmodeledBackendOverrideEnv(), hasUnverifiedFlags)
+        let (driverKind, ccFp) = resolveBackendToolchainIdentity(
+            target, ccBin, iosDevDir, iosSdk, iosClangBin, hostOs(), resolveNativeTargetArch()
+        );
+        let admissible = backendObjCacheAdmissible(cacheEnabled, driverKind, hasEnvOverride, hasUnverifiedFlags);
+        (admissible, if (admissible) ccFp else "")
     }
+}
 
 def cguCacheKeyPrefix(
     target: String, targetArch: String, targetOs: String, optLevel: String, optDebug: Bool,
@@ -3969,7 +4012,7 @@ def cguCacheKeyPrefix(
     let fsTag = if (isFreestandingMode()) "1" else "0";
     let fmtTag = if (useThinLto) "bc-thinlto" else "obj";
     let wtScope = if (optDebug) "|" + getActiveCacheWorktreeRootCanon() else "";
-    "cgu-v12|" + target + "|arch:" + targetArch + "|os:" + targetOs + "|ptr:8|fs:" + fsTag + "|fmt:" + fmtTag
+    "cgu-v13|" + target + "|arch:" + targetArch + "|os:" + targetOs + "|ptr:8|fs:" + fsTag + "|fmt:" + fmtTag
         + "|cpu:" + resolveTargetCpuMode() + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0")
         + "|contracts:" + @gContractMode + wtScope
         + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n"
@@ -4003,10 +4046,12 @@ def compileCoreProgToCachedObjs(
             let targetOsStr = resolveTargetOs(target);
             let isIosTgt = target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app";
             let (iosDevDir, iosSdk, iosClangBin) = if (isIosTgt) resolveIosClangInfo(target) else ("", "", "");
-            let keyPrefix = cguCacheKeyPrefix(
-                target, targetArch, targetOsStr, optLevel, optDebug, useThinLto, minOs, isExt,
-                ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
-            );
+            let keyPrefix =
+                if (noCache) "cgu-nocache\n"
+                else cguCacheKeyPrefix(
+                    target, targetArch, targetOsStr, optLevel, optDebug, useThinLto, minOs, isExt,
+                    ccBin, iosDevDir, iosSdk, iosClangBin, hostOsStr, hostArchStr
+                );
             let preKeyPrefix = sdrmetaCompilerFingerprint() + "\n" + keyPrefix;
             let pidStr = intToStr(currentPid());
             let maxJobs = clampWorkersToJobserver(resolveMaxJobs());
@@ -4212,7 +4257,7 @@ def compileNativeUnitCached(
         Some(ef) -> (ef.efFlags, ef.efRspFiles, true),
         None -> (effFlags, Nil, false),
     };
-    let canDep = compilerSupportsDepfile(compiler) && rspOk;
+    let canDep = compilerSupportsDepfile(compiler) && rspOk && !noCache && isNativeExecutableBinary(compiler) && !hasUnmodeledBackendOverrideEnv();
     if (!canDep) {
         let tmpObj = pathJoin(natDir, "uncached_" + intToStr(currentPid()) + "_" + intToStr(idx) + ".o");
         let argsU = listAppend(effFlags, ["-c", srcPath, "-o", tmpObj]);
@@ -4422,10 +4467,12 @@ def emitStaticLibFromCoreProgCached(
     cacheDir: String,
     optLevel: String,
     optDebug: Bool,
-    noCache: Bool
+    noCache: Bool,
+    hasUnverifiedFlags: Bool
 ): Result Void String = {
     let minOs = if (target == "ios" || target == "ios-sim") "16.0" else "14.0";
-    let effNoCache = !isBackendObjCacheAdmissibleFor(target, !noCache, false);
+    let (useObjCache, _) = resolveBackendCacheAuth(target, !noCache, hasUnverifiedFlags);
+    let effNoCache = !useObjCache;
     let effCacheDir = if (effNoCache) makeNoCacheWorkDir() else cacheDir;
     let res = match compileCoreProgToCachedObjs(
         lowered, targetArch, exports, true, bootSymOpt, singleCgu, false,
@@ -4458,7 +4505,7 @@ def emitNativeExecutableFromCoreProg(
     noCache: Bool
 ): Result (Bool, List String, List (String, String)) String = {
     let rtArchive = resolveRuntimeArchiveForLink(rtOverrideOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, resolveNativeCcBin())?;
-    let useObjCache = isBackendObjCacheAdmissibleFor("native", !noCache, tc.tcRspUnverified);
+    let (useObjCache, _) = resolveBackendCacheAuth("native", !noCache, tc.tcRspUnverified);
     let effNoCache = !useObjCache;
     let effCacheDir = if (effNoCache) makeNoCacheWorkDir() else cacheDir;
     let res = match compileCoreProgToCachedObjs(
@@ -4551,7 +4598,7 @@ def appleProjectKey(
 
 // Unknown driver flags can supply files, search paths, or additional commands.
 def appleFlagsTracked(links: List String): Bool =
-    all(["LIBRARY_PATH", "CCC_OVERRIDE_OPTIONS", "DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"], k -> envOrEmpty(k) == "")
+    !hasUnmodeledBackendOverrideEnv()
     && appleSystemLinks(links)
 
 // Only publish receipts for supported driver options.
@@ -4689,7 +4736,8 @@ def emitAppleBundleFromCoreProg(
     noCache: Bool
 ): Result String String = {
     let optFlag = optFlagForLevel(optLevel);
-    let effNoCache = !isBackendObjCacheAdmissibleFor(target, !noCache, false);
+    let (useObjCache, _) = resolveBackendCacheAuth(target, !noCache, tc.tcRspUnverified);
+    let effNoCache = !useObjCache;
     let effCacheDir = if (effNoCache) work else cacheDir;
     match compileCoreProgToCachedObjs(
         lowered, targetArch, exports, noMain, bootSymOpt, singleCgu, false, effCacheDir, effNoCache, target, optLevel, optDebug, lay.ablMinOs, lay.ablIsExt
@@ -4816,9 +4864,11 @@ def emitSingleDirtyBucketForDev(
     bootSymOpt: Option String,
     cacheDir: String,
     optLevel: String,
-    debugInfo: Bool
-): Result (Option (String, Bool)) String =
-    if (!isBackendObjCacheAdmissibleFor("native", true, false)) Ok(None)
+    debugInfo: Bool,
+    hasUnverifiedFlags: Bool
+): Result (Option (String, Bool)) String = {
+    let (useObjCache, _) = resolveBackendCacheAuth("native", true, hasUnverifiedFlags);
+    if (!useObjCache) Ok(None)
     else {
     let cguDir = sharedCguDir(cacheDir);
     mkdirAll(cguDir)?;
@@ -4865,6 +4915,7 @@ def emitSingleDirtyBucketForDev(
     match @errOpt {
         Some(e) -> Err(e),
         None -> Ok(@resultOpt),
+    }
     }
 }
 
@@ -4923,10 +4974,12 @@ def makeCompileCallbacksEx(
     allowProjectCache: Bool,
     libPaths: List String
 ): CompileCallbacks = {
-    let allowWholeProjCache = isBackendObjCacheAdmissibleFor(
-        "native", !noCache && allowProjectCache && match libPaths { Nil -> true, _ -> false }, false
-    );
+    // Keep callback construction pure/lazy: never touch `CC` or `stat_v1.idx` here so
+    // frontend-only subcommands (`sidra check`, `verify`, `doc`, `fmt`) incur zero CC I/O.
+    let baseProjCacheAllowed = !noCache && allowProjectCache && match libPaths { Nil -> true, _ -> false };
     let computeProjKey = (
+        allowWholeProjCache: Bool,
+        ccFp: String,
         entryFile: String,
         outBin: String,
         effOpt: String,
@@ -4937,11 +4990,9 @@ def makeCompileCallbacksEx(
         tc: TargetCfg,
         testFnsTag: String
     ) -> if (allowWholeProjCache) {
-        let ccBin = resolveNativeCcBin();
-        let (_, ccFp) = resolveBackendToolchainIdentity("native", ccBin, "", "", "", hostOs(), resolveNativeTargetArch());
         strSlice(
             fastHash128Hex(
-                "proj-native-v12|fs:" + (if (isFreestandingMode()) "1" else "0") + "|" + scriptCompilerFingerprint(rtArchive)
+                "proj-native-v13|fs:" + (if (isFreestandingMode()) "1" else "0") + "|" + scriptCompilerFingerprint(rtArchive)
                 + "|" + ccFp
                 + "|" + resolveNativeTargetArch() + "|cpu:" + resolveTargetCpuMode()
                 + "|O" + effOpt
@@ -4972,8 +5023,8 @@ def makeCompileCallbacksEx(
         cacheDirOpt: Option String
     ) -> {
         let needsRunCopy = match runBinOpt { Some(_) -> true, None -> false };
-        let cacheEnabled =
-            allowWholeProjCache && !tc.tcRspUnverified
+        let preCacheEnabled =
+            baseProjCacheAllowed && !tc.tcRspUnverified && !hasUnmodeledBackendOverrideEnv()
             && match @gReportEffects { None -> true, Some(_) -> false }
             && !(debugInfo && hostOs() == "macos" && needsRunCopy);
         let dsymReady =
@@ -4981,12 +5032,12 @@ def makeCompileCallbacksEx(
                 fileExists(cacheBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(cacheBin))
             } else true;
         let binReadOpt =
-            if (cacheEnabled && fileExists(cacheBin) && dsymReady) {
+            if (preCacheEnabled && fileExists(cacheBin) && dsymReady) {
                 match readFile(cacheBin) { Ok(b) -> Some(b), Err(_) -> None }
             } else None;
         let binPresent = match binReadOpt { Some(_) -> true, None -> false };
-        let (depsAndDigestOk, entryRecordVerified, effOptUsed, projDepsPathUsed) = match binReadOpt {
-            None -> (false, false, optLevel, ""),
+        let (cacheEnabled, depsAndDigestOk, entryRecordVerified, effOptUsed, projDepsPathUsed) = match binReadOpt {
+            None -> (preCacheEnabled, false, false, optLevel, ""),
             Some(binBytes) -> {
                 let inMemHash = fastHash128Hex(binBytes);
                 let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
@@ -4994,19 +5045,23 @@ def makeCompileCallbacksEx(
                 let testFnsTag = serializeTestFnsForKey(testFnNames);
                 setWorktreeRootForEntry(entryFile, useProjectLoader);
                 withCacheReadScope(true, cacheDir, () -> {
-                    let ccBinForPlan = resolveNativeCcBin();
-                    let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
-                    match resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan) {
-                        Err(_) -> (false, false, effOpt, ""),
-                        Ok(rtArchive) -> {
-                            let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
-                            let projKey = computeProjKey(entryFile, cacheBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
-                            let projDepsPath = shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps");
-                            let (okDeps, okEntry) = verifyProjectDepsWithInMemOutput(
-                                projDepsPath, projKey, cacheBin, inMemHash, entryFile, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths)
-                            );
-                            (okDeps, okEntry, effOpt, projDepsPath)
-                        },
+                    let (allowWholeProjCache, ccFp) = resolveBackendCacheAuth("native", preCacheEnabled, tc.tcRspUnverified);
+                    if (!allowWholeProjCache) (false, false, false, effOpt, "")
+                    else {
+                        let ccBinForPlan = resolveNativeCcBin();
+                        let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
+                        match resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan) {
+                            Err(_) -> (true, false, false, effOpt, ""),
+                            Ok(rtArchive) -> {
+                                let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
+                                let projKey = computeProjKey(true, ccFp, entryFile, cacheBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
+                                let projDepsPath = shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps");
+                                let (okDeps, okEntry) = verifyProjectDepsWithInMemOutput(
+                                    projDepsPath, projKey, cacheBin, inMemHash, entryFile, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths)
+                                );
+                                (true, okDeps, okEntry, effOpt, projDepsPath)
+                            },
+                        }
                     }
                 })
             },
@@ -5052,11 +5107,12 @@ def makeCompileCallbacksEx(
         let testFnsTag = serializeTestFnsForKey(testFnNames);
         setWorktreeRootForEntry(entryFile, useProjectLoader);
         withCacheReadScope(!noCache, cacheDir, () -> {
+        let (allowWholeProjCache, ccFp) = resolveBackendCacheAuth("native", baseProjCacheAllowed, tc.tcRspUnverified);
         let ccBinForPlan = resolveNativeCcBin();
         let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
         let rtArchive = resolveRuntimeArchiveForLink(rtOpt, linkerPlan.lpUseThinLto, tc.tcLinkFlags, ccBinForPlan)?;
         let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
-        let projKey = computeProjKey(entryFile, keyBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
+        let projKey = computeProjKey(allowWholeProjCache, ccFp, entryFile, keyBin, effOpt, rtArchive, linkerPlan, rootSpec, extSpecs, tc, testFnsTag);
         let projDepsPath = if (allowWholeProjCache) shardedPath(projCacheDir, projKey, "p_" + projKey + ".deps") else "";
         let runPrePublishDriftCheck = () -> match verifyBeforePublishOpt {
             Some(chk) -> chk(),
@@ -5239,7 +5295,7 @@ def makeCompileCallbacksEx(
                                 })),
                             };
                             match emitSingleDirtyBucketForDev(
-                                rcPartialProg, rcMeta, targetBkt, devSnap.dcsCallbackFns, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, cacheDir, effOpt, debugInfo
+                                rcPartialProg, rcMeta, targetBkt, devSnap.dcsCallbackFns, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, cacheDir, effOpt, debugInfo, tc.tcRspUnverified
                             ) {
                                 Err(e) -> Some(Err(e)),
                                 Ok(None) -> None,
@@ -5425,20 +5481,12 @@ def makeCompileCallbacksEx(
         let cacheDir = defaultBuildCacheDir();
         withCacheReadScope(!noCache, cacheDir, () -> {
             let rtArchive = resolveRuntimeArchiveForTarget(target, rtOpt)?;
-            let isIosTgt = target == "ios" || target == "ios-sim";
-            let (iosDevDir, iosSdk, iosClangBin) = if (isIosTgt) resolveIosClangInfo(target) else ("", "", "");
-            let (hasArcCcId, ccFp) = resolveBackendToolchainIdentity(target, resolveNativeCcBin(), iosDevDir, iosSdk, iosClangBin, hostOs(), resolveNativeTargetArch());
-            let allowArcProjCache = backendObjCacheAdmissible(
-                !noCache && allowProjectCache && match libPaths { Nil -> true, _ -> false },
-                hasArcCcId,
-                hasUnmodeledBackendOverrideEnv(),
-                tc.tcRspUnverified
-            );
+            let (allowArcProjCache, ccFp) = resolveBackendCacheAuth(target, baseProjCacheAllowed, tc.tcRspUnverified);
             if (!noCache) ensureActiveBuildCacheGen(cacheDir);
             let projCacheDir = genProjDepsDir(cacheDir, activeGenId());
             let projKey = if (allowArcProjCache) strSlice(
                 fastHash128Hex(
-                    "proj-arc-v3|" + target + "|arch:" + arch + "|os:" + targetOs + "|ptr:8|fs:" + (if (isFreestandingMode()) "1" else "0")
+                    "proj-arc-v4|" + target + "|arch:" + arch + "|os:" + targetOs + "|ptr:8|fs:" + (if (isFreestandingMode()) "1" else "0")
                     + "|" + scriptCompilerFingerprint(rtArchive)
                     + "|" + ccFp
                     + "|cpu:" + resolveTargetCpuMode()
@@ -5466,7 +5514,7 @@ def makeCompileCallbacksEx(
                     )?;
                     emitStaticLibFromCoreProgCached(
                         lowered, arch, tc.tcExports, tc.tcBootSymbol, singleCgu,
-                        outArc, target, rtArchive, cacheDir, effLvl, debugInfo, noCache
+                        outArc, target, rtArchive, cacheDir, effLvl, debugInfo, noCache, tc.tcRspUnverified
                     )?;
                     if (allowArcProjCache && match dumpCoreOpt { None -> true, Some(_) -> false }) {
                         mkdirAll(projCacheDir)?;
