@@ -1,0 +1,460 @@
+// Unbounded-step inductive protocol proof for `sys.fs.FileWriter` buffering, direct streaming, flush, and close:
+//   sidra verify --no-project --protocol --induction verify/file_writer_protocol.sdr
+//
+// Directly executes the production pure transition kernels in `stdlib/sys/fs.sdr`:
+//   - `fileWriterBufCap`
+//   - `fileWriterWritePlan`
+//   - `fileWriterPostFlushAction` (gates direct write / tail copy before side effects)
+//   - `fileWriterStageObs` (canonical stage observation matching production `fileWriterExecutePlan`)
+//   - `fileWriterFlushAfterWrite`
+//   - `fileWriterWriteOutcome` (invokes `fileWriterWritePlan`, `fileWriterFlushAfterWrite`, `fileWriterDirectWriteResult`)
+//   - `fileWriterCloseState`
+//
+// Scope of induction & input domain:
+//   - Step count is unbounded (∞ steps via 1-induction with full action non-vacuity checking).
+//   - Per-write length and cumulative accepted byte counters cover the full non-overflowing
+//     signed 64-bit byte domain (`0 <= writeLen <= 2^62 - 1`, `s.acceptedBytes <= 2^62 - 1`
+//     so `s.acceptedBytes + writeLen <= 2^63 - 2 < INT64_MAX`).
+//
+// Proves across every reachable step:
+//   1. Capacity safety: `0 <= bufUsed <= 65536` across every write, exact-fill auto-flush failure,
+//      cross-boundary split (success, mid-flush failure, tail-copy failure), direct streaming
+//      (full success, pre-flush failure, partial direct-write failure), explicit flush, clean close,
+//      short-write close, and idempotent re-close.
+//   2. Exact byte accounting across ALL states (driven directly by production `fileWriterPostFlushAction`,
+//      `fileWriterStageObs`, and `fileWriterWriteOutcome`, with independent expected `bufUsed` and
+//      `persistedDelta` checks):
+//      `persistedBytes + bufUsed + lostOnCloseBytes == acceptedBytes`, with `lostOnCloseBytes == 0`
+//      while open and `lostOnCloseBytes == 0` whenever the first close reports success.
+//   3. Post-flush continuation gating & failure/resume split: partial direct write, exact-fill
+//      auto-flush failure, direct pre-flush failure, cross-boundary mid-flush failure, and
+//      cross-boundary tail-copy failure all respect `fileWriterPostFlushAction`, report `writeOk == false`,
+//      and expose exact `(acceptedLen, remainingLen)` summing to `writeLen`.
+//   4. Error reporting & closed absorption: closing with any unwritten bytes (`remBuf > 0`) MUST
+//      report `closeOk == false`, clear `bufUsed` to `0`, enter `closed == true`, reject every
+//      subsequent write (`!writeOk && acceptedLen == 0`), and treat repeated close as idempotent.
+
+use sys.fs.{
+    fileWriterBufCap,
+    fileWriterWritePlan,
+    fileWriterPostFlushAction,
+    fileWriterStageObs,
+    fileWriterFlushAfterWrite,
+    fileWriterWriteOutcome,
+    fileWriterCloseState,
+}
+
+data FileWriterProtoState {
+    closed: Bool,
+    bufUsed: Int,
+    persistedBytes: Int,
+    lostOnCloseBytes: Int,
+    acceptedBytes: Int,
+    writeOutcomeAccountingOk: Bool,
+    closeErrReportedOk: Bool,
+    rejectedClosedOk: Bool,
+}
+
+def protocolInit(): FileWriterProtoState = FileWriterProtoState {
+    closed: false,
+    bufUsed: 0,
+    persistedBytes: 0,
+    lostOnCloseBytes: 0,
+    acceptedBytes: 0,
+    writeOutcomeAccountingOk: true,
+    closeErrReportedOk: true,
+    rejectedClosedOk: true,
+}
+
+// General successful write step across full non-overflowing 64-bit domain (covers act 1/2/3/4:
+// zero, small, exact 64 KiB fill, cross-boundary split, and >= 64 KiB direct streaming).
+// Uses `fileWriterPostFlushAction` + `fileWriterStageObs` + `fileWriterWriteOutcome` just like
+// production `fileWriterExecutePlan`, and independently checks expected `nextUsed` and `persistedDelta`.
+def protocolStep_write(s: FileWriterProtoState, writeLen: Int): FileWriterProtoState
+    requires !s.closed
+    requires 0 <= writeLen && writeLen <= 4611686018427387903
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let (act, _, fillNextUsed, directLen, tailLen) = fileWriterWritePlan(s.closed, s.bufUsed, cap, writeLen);
+    let rawFlushOk = (act == 2 && fillNextUsed == cap) || (act == 3 && s.bufUsed > 0) || act == 4;
+    let rawFlushW = if (act == 3) s.bufUsed else if (act == 2 && fillNextUsed == cap) cap else if (act == 4) cap else 0;
+    let postAct = fileWriterPostFlushAction(act, s.bufUsed, cap, act == 2 || act == 4, rawFlushOk, rawFlushW);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        act, s.bufUsed, fillNextUsed, cap,
+        act == 2 || act == 4, rawFlushOk, rawFlushW, postAct == 1, if (postAct == 1) directLen else 0, postAct == 2
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    let expNextUsed =
+        if (act == 1) s.bufUsed
+        else if (act == 2) (if (fillNextUsed == cap) 0 else fillNextUsed)
+        else if (act == 3) 0
+        else tailLen;
+    let expPersistedDelta =
+        if (act == 1) 0
+        else if (act == 2) (if (fillNextUsed == cap) cap else 0)
+        else if (act == 3) s.bufUsed + writeLen
+        else cap;
+    let expPostAct = if (act == 3) 1 else if (act == 4) 2 else 0;
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == expPostAct
+            && writeOk
+            && accLen == writeLen
+            && remLen == 0
+            && nextUsed == expNextUsed
+            && persistedDelta == expPersistedDelta,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Exact-fill write (`act == 2`, `s.bufUsed + writeLen == 65536`) whose auto-flush only persists
+// `partialWritten < 65536` bytes: uses shared `fileWriterPostFlushAction` + `fileWriterStageObs`
+// + `fileWriterWriteOutcome`, verifying `!writeOk`, `acceptedLen == writeLen`, `remainingLen == 0`,
+// and `65536 - partialWritten` bytes retained in buffer.
+def protocolStep_writeExactFillFlushFail(
+    s: FileWriterProtoState,
+    writeLen: Int,
+    partialWritten: Int
+): FileWriterProtoState
+    requires !s.closed
+    requires 1 <= writeLen && writeLen < 65536
+    requires s.bufUsed + writeLen == 65536
+    requires 0 <= partialWritten && partialWritten < 65536
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let postAct = fileWriterPostFlushAction(2, s.bufUsed, cap, true, false, partialWritten);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        2, s.bufUsed, cap, cap,
+        true, false, partialWritten, false, 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == 0
+            && !writeOk
+            && accLen == writeLen
+            && remLen == 0
+            && nextUsed == cap - partialWritten
+            && persistedDelta == partialWritten,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Large direct write (`act == 3`, `writeLen >= 65536`) whose pre-flush of buffered bytes fails
+// after persisting `partialWritten < s.bufUsed` bytes: `fileWriterPostFlushAction` returns `0`
+// (forbidding direct write), `fileWriterStageObs` + `fileWriterWriteOutcome` retain
+// `s.bufUsed - partialWritten` in buffer and report `acceptedLen == 0`, `remainingLen == writeLen`.
+def protocolStep_writeDirectPreFlushFail(
+    s: FileWriterProtoState,
+    writeLen: Int,
+    partialWritten: Int
+): FileWriterProtoState
+    requires !s.closed
+    requires s.bufUsed > 0
+    requires 65536 <= writeLen && writeLen <= 4611686018427387903
+    requires 0 <= partialWritten && partialWritten < s.bufUsed
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let postAct = fileWriterPostFlushAction(3, s.bufUsed, cap, false, false, partialWritten);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        3, s.bufUsed, s.bufUsed, cap,
+        false, false, partialWritten, false, 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == 0
+            && !writeOk
+            && accLen == 0
+            && remLen == writeLen
+            && nextUsed == s.bufUsed - partialWritten
+            && persistedDelta == partialWritten,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Large direct write (`act == 3`, `writeLen >= 65536`) after pre-flush succeeds (`postAct == 1`),
+// where direct OS write persists only `directWritten < writeLen` bytes (e.g. `RLIMIT_FSIZE=3` on 65,536 B):
+// reports `!writeOk`, `acceptedLen == directWritten`, `remainingLen == writeLen - directWritten > 0`,
+// `nextUsed == 0`, and `persistedDelta == s.bufUsed + directWritten`.
+def protocolStep_writeDirectPartialFail(
+    s: FileWriterProtoState,
+    writeLen: Int,
+    directWritten: Int
+): FileWriterProtoState
+    requires !s.closed
+    requires 65536 <= writeLen && writeLen <= 4611686018427387903
+    requires 0 <= directWritten && directWritten < writeLen
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let preFlushOk = s.bufUsed > 0;
+    let postAct = fileWriterPostFlushAction(3, s.bufUsed, cap, false, preFlushOk, s.bufUsed);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        3, s.bufUsed, s.bufUsed, cap,
+        false, preFlushOk, s.bufUsed, false, if (postAct == 1) directWritten else 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == 1
+            && !writeOk
+            && nextUsed == 0
+            && persistedDelta == s.bufUsed + directWritten
+            && accLen == directWritten
+            && remLen == writeLen - directWritten
+            && remLen > 0
+            && accLen + remLen == writeLen,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Cross-boundary write (`act == 4`) whose mid-write flush only persists `partialWritten < 65536` bytes:
+// `fileWriterPostFlushAction` returns `0` (forbidding tail copy so retained buffered bytes are never
+// overwritten), retains `65536 - partialWritten` in buffer, and reports `acceptedLen == 65536 - s.bufUsed`.
+def protocolStep_writeCrossFlushFail(
+    s: FileWriterProtoState,
+    writeLen: Int,
+    partialWritten: Int
+): FileWriterProtoState
+    requires !s.closed
+    requires 1 <= writeLen && writeLen < 65536
+    requires s.bufUsed + writeLen > 65536
+    requires 0 <= partialWritten && partialWritten < 65536
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let postAct = fileWriterPostFlushAction(4, s.bufUsed, cap, true, false, partialWritten);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        4, s.bufUsed, cap, cap,
+        true, false, partialWritten, false, 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == 0
+            && !writeOk
+            && accLen == cap - s.bufUsed
+            && remLen == writeLen - (cap - s.bufUsed)
+            && remLen > 0
+            && nextUsed == cap - partialWritten
+            && persistedDelta == partialWritten,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Cross-boundary write (`act == 4`) whose mid-write flush succeeds (`postAct == 2` permits tail copy)
+// and tail copy subsequently fails: `bufUsed == 0`, `persistedDelta == 65536`, `acceptedLen == 65536 - s.bufUsed`.
+def protocolStep_writeCrossTailCopyFail(
+    s: FileWriterProtoState,
+    writeLen: Int
+): FileWriterProtoState
+    requires !s.closed
+    requires 1 <= writeLen && writeLen < 65536
+    requires s.bufUsed + writeLen > 65536
+    requires s.acceptedBytes <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let postAct = fileWriterPostFlushAction(4, s.bufUsed, cap, true, true, cap);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        4, s.bufUsed, cap, cap,
+        true, true, cap, false, 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk:
+            s.writeOutcomeAccountingOk
+            && postAct == 2
+            && !writeOk
+            && nextUsed == 0
+            && persistedDelta == cap
+            && accLen == cap - s.bufUsed
+            && remLen == writeLen - (cap - s.bufUsed)
+            && remLen > 0,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Explicit flush (covers full flush and partial short-write flush with suffix retention).
+def protocolStep_flush(s: FileWriterProtoState, written: Int): FileWriterProtoState
+    requires !s.closed
+    requires 0 <= written && written <= s.bufUsed
+= {
+    let (_, nextUsed) = fileWriterFlushAfterWrite(s.bufUsed, written);
+    FileWriterProtoState {
+        closed: false,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + written,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes,
+        writeOutcomeAccountingOk: s.writeOutcomeAccountingOk,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Close on an open handle covering clean flush+close (`written == s.bufUsed && osCloseOk`) AND
+// OS close failure with full flush (`written == s.bufUsed && !osCloseOk`).
+def protocolStep_closeClean(s: FileWriterProtoState, osCloseOk: Bool): FileWriterProtoState
+    requires !s.closed
+= {
+    let (_, remUsed) = fileWriterFlushAfterWrite(s.bufUsed, s.bufUsed);
+    let (nextClosed, nextUsed, lostBytes, closeOk) = fileWriterCloseState(false, remUsed, true, osCloseOk);
+    FileWriterProtoState {
+        closed: nextClosed,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + s.bufUsed,
+        lostOnCloseBytes: s.lostOnCloseBytes + lostBytes,
+        acceptedBytes: s.acceptedBytes,
+        writeOutcomeAccountingOk: s.writeOutcomeAccountingOk,
+        closeErrReportedOk: s.closeErrReportedOk && (closeOk == osCloseOk) && (lostBytes == 0),
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Close when final flush hits a short write / error (`0 <= written < s.bufUsed`):
+// consumes production `fileWriterFlushAfterWrite` + `fileWriterCloseState`, verifying that
+// `closeOk == false`, `lostBytes == s.bufUsed - written`, `bufUsed == 0`, and `closed == true`.
+def protocolStep_closeShortFlushFail(
+    s: FileWriterProtoState,
+    written: Int,
+    osCloseOk: Bool
+): FileWriterProtoState
+    requires !s.closed
+    requires s.bufUsed > 0
+    requires 0 <= written && written < s.bufUsed
+= {
+    let (_, remUsed) = fileWriterFlushAfterWrite(s.bufUsed, written);
+    let (nextClosed, nextUsed, lostBytes, closeOk) = fileWriterCloseState(false, remUsed, false, osCloseOk);
+    FileWriterProtoState {
+        closed: nextClosed,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + written,
+        lostOnCloseBytes: s.lostOnCloseBytes + lostBytes,
+        acceptedBytes: s.acceptedBytes,
+        writeOutcomeAccountingOk: s.writeOutcomeAccountingOk,
+        closeErrReportedOk: s.closeErrReportedOk && !closeOk && lostBytes == remUsed && lostBytes > 0,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Idempotent close on an already-closed handle: `closeOk == true`, `lostBytes == 0`, state unchanged.
+def protocolStep_closeIdempotent(s: FileWriterProtoState): FileWriterProtoState
+    requires s.closed
+= {
+    let (nextClosed, nextUsed, lostBytes, closeOk) = fileWriterCloseState(true, 0, true, true);
+    FileWriterProtoState {
+        closed: nextClosed,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes,
+        lostOnCloseBytes: s.lostOnCloseBytes + lostBytes,
+        acceptedBytes: s.acceptedBytes,
+        writeOutcomeAccountingOk: s.writeOutcomeAccountingOk,
+        closeErrReportedOk: s.closeErrReportedOk && closeOk && lostBytes == 0,
+        rejectedClosedOk: s.rejectedClosedOk,
+    }
+}
+
+// Write attempted after close (including 0-byte writes) must be rejected via `fileWriterStageObs` + `fileWriterWriteOutcome`.
+def protocolStep_writeAfterClose(s: FileWriterProtoState, writeLen: Int): FileWriterProtoState
+    requires s.closed
+    requires 0 <= writeLen && writeLen <= 4611686018427387903
+= {
+    let cap = fileWriterBufCap();
+    let postAct = fileWriterPostFlushAction(0, s.bufUsed, cap, false, false, 0);
+    let (cFill, fOk, fW, dOk, dW, cTail) = fileWriterStageObs(
+        0, s.bufUsed, s.bufUsed, cap,
+        false, false, 0, false, 0, false
+    );
+    let (nextUsed, persistedDelta, accLen, remLen, writeOk) = fileWriterWriteOutcome(
+        s.closed, s.bufUsed, cap, writeLen,
+        cFill, fOk, fW, dOk, dW, cTail
+    );
+    FileWriterProtoState {
+        closed: s.closed,
+        bufUsed: nextUsed,
+        persistedBytes: s.persistedBytes + persistedDelta,
+        lostOnCloseBytes: s.lostOnCloseBytes,
+        acceptedBytes: s.acceptedBytes + accLen,
+        writeOutcomeAccountingOk: s.writeOutcomeAccountingOk,
+        closeErrReportedOk: s.closeErrReportedOk,
+        rejectedClosedOk:
+            s.rejectedClosedOk
+            && postAct == 0
+            && !writeOk && nextUsed == 0 && persistedDelta == 0 && accLen == 0 && remLen == writeLen,
+    }
+}
+
+def protocolInvariant(s: FileWriterProtoState): Bool =
+    0 <= s.bufUsed && s.bufUsed <= 65536
+    && s.persistedBytes >= 0
+    && s.lostOnCloseBytes >= 0
+    && s.acceptedBytes >= 0
+    && s.persistedBytes + s.bufUsed + s.lostOnCloseBytes == s.acceptedBytes
+    && s.writeOutcomeAccountingOk
+    && s.closeErrReportedOk
+    && s.rejectedClosedOk
+    && (!s.closed ==> s.lostOnCloseBytes == 0)
+    && (s.closed ==> s.bufUsed == 0)

@@ -9893,6 +9893,7 @@ def main() -> int:
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
     sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
+    sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=20)
     sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=22)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
@@ -19312,6 +19313,170 @@ def main(): Void = printLn(f"{probe(0)}")
 
     pos_fn_count = dv_pos.get("functions", 0)
     print(f"PASS [verify_state_for_entry_soundness]: {len(neg_cases)} neg + {pos_fn_count} pos cases (static + --contracts=check parity) + unmodeled_cond + {len(proto_mutants)} real protocol transition mutants verified")
+
+
+def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative kernel & protocol transition mutants for
+    `sys.fs.FileWriter` (including direct-write partial progress) and `sys.mem`."""
+    def extract_prod_fn(src_text: str, fn_name: str) -> str:
+        marker = f"pub verified def {fn_name}("
+        start = src_text.index(marker)
+        lines = src_text[start:].splitlines()
+        out = []
+        for idx, line in enumerate(lines):
+            if idx > 0 and line == "":
+                break
+            out.append(line)
+        return "\n".join(out)
+
+    def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
+        block = extract_prod_fn(prod_src, fn_name)
+        eq_idx = block.index("\n= ")
+        contract_hdr = block[:eq_idx]
+        body_part = block[eq_idx:]
+        assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
+        mutated_body = body_part.replace(old_body, new_body, 1)
+        assert mutated_body != body_part, f"body mutation was a no-op in {fn_name}"
+        mutated = contract_hdr + mutated_body
+        assert mutated[:eq_idx] == contract_hdr, f"contract header unexpectedly modified in {fn_name}"
+        return (prefix + "\n" + mutated if prefix else mutated).strip() + "\n"
+
+    fs_src = (repo_root / "stdlib" / "sys" / "fs.sdr").read_text(encoding="utf-8")
+    mem_src = (repo_root / "stdlib" / "sys" / "mem.sdr").read_text(encoding="utf-8")
+    proto_path = repo_root / "verify" / "file_writer_protocol.sdr"
+    proto_src = proto_path.read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_fw_mem_") as td:
+        tmp = Path(td)
+
+        # 1. Production sys.fs, sys.mem, and FileWriter inductive protocol verify cold with zero unknowns
+        for mod_name in ("sys.fs", "sys.mem"):
+            r_mod = run([sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, mod_name])
+            assert r_mod.returncode == 0, f"{mod_name} verify failed:\n{r_mod.stdout}\n{r_mod.stderr}"
+            d_mod = json.loads(r_mod.stdout)
+            assert d_mod["ok"] is True and d_mod["failed"] == 0 and d_mod["unknown"] == 0, (mod_name, d_mod)
+
+        r_proto = run([
+            sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
+            "--timeout", "60000", "--json", "--solver", z3_bin, str(proto_path),
+        ])
+        assert r_proto.returncode == 0, f"file_writer_protocol verify failed:\n{r_proto.stdout}\n{r_proto.stderr}"
+        d_proto = json.loads(r_proto.stdout)
+        assert d_proto["ok"] is True and d_proto["failed"] == 0 and d_proto["unknown"] == 0 and d_proto["vacuous_actions"] == [], d_proto
+
+        # 2. Negative kernel mutants (body mutated, production contract preserved verbatim)
+        outcome_prefix = (
+            "use sys.fs.{fileWriterWritePlan, fileWriterFlushAfterWrite, fileWriterDirectWriteResult}"
+        )
+        open_plan_prefix = (
+            "use sys.fs.{fileWriterModeValid, fileWriterExplicitModeValid}"
+        )
+        mutants = [
+            ("mut_fw_plan_drop_tail", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "(4, fill, bufCap, 0, writeLen - fill)", "(4, fill, bufCap, 0, writeLen - fill - 1)")),
+            ("mut_fw_plan_closed_ok", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "if (closed) (0, 0, bufUsed, 0, 0)", "if (closed) (1, 0, bufUsed, 0, 0)")),
+            ("mut_fw_flush_shift0", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "else (written, rem)", "else (0, rem)")),
+            ("mut_fw_flush_drop1", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "let rem = bufUsed - written;", "let rem = if (bufUsed > written) bufUsed - written - 1 else 0;")),
+            ("mut_fw_direct_full_acc", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "(written, directLen - written,", "(directLen, 0,")),
+            ("mut_fw_direct_drop_acc", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "(written, directLen - written,", "(0, directLen,")),
+            ("mut_fw_direct_short_ok", "fileWriterDirectWriteResult", make_mutant(fs_src, "fileWriterDirectWriteResult", "osOk && written == directLen)", "osOk)")),
+            # Production post-flush continuation kernel mutants:
+            # - cross-boundary flush partial fail (e.g. 40000+30000 flushing 3 B) erroneously permitting tail copy
+            # - direct pre-flush partial fail erroneously permitting out-of-order direct write
+            ("mut_fw_postflush_cross_tail_on_short", "fileWriterPostFlushAction", make_mutant(fs_src, "fileWriterPostFlushAction", "if (copyFillOk && flushOk && flushWritten == bufCap) 2 else 0", "if (copyFillOk) 2 else 0")),
+            ("mut_fw_postflush_direct_on_preflush_fail", "fileWriterPostFlushAction", make_mutant(fs_src, "fileWriterPostFlushAction", "if (bufUsed == 0 || (flushOk && flushWritten == bufUsed)) 1 else 0", "1")),
+            # Production stage-obs kernel mutant: passing unexecuted flushOk=true on unfull act==2
+            ("mut_fw_stageobs_small_flush_leak", "fileWriterStageObs", make_mutant(fs_src, "fileWriterStageObs", "if (!copyFillOk || fillNextUsed < bufCap) (copyFillOk, false, 0, false, 0, false)", "if (!copyFillOk || fillNextUsed < bufCap) (copyFillOk, flushOk, 0, false, 0, false)")),
+            # Production unified write-outcome kernel mutants:
+            # - unfull act==2 depending on unexecuted flushOk
+            # - exact-fill act==2 depending on unexecuted directOsOk
+            # - cross-boundary overcount, exact-fill ok-on-fail, pre-flush overcount, tail-copy overcount
+            ("mut_fw_outcome_small_dep_flush", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "} else (fillNextUsed, 0, fillLen, 0, true)", "} else if (flushOk) (fillNextUsed, 0, fillLen, 0, true) else (bufUsed, 0, 0, writeLen, false)", outcome_prefix)),
+            ("mut_fw_outcome_exact_dep_direct", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "(remUsed, flushWritten, fillLen, 0, flushOk && remUsed == 0)", "(remUsed, flushWritten, fillLen, 0, flushOk && remUsed == 0 && directOsOk)", outcome_prefix)),
+            ("mut_fw_outcome_cross_overcount", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "if (!flushOk || remUsed > 0) (remUsed, flushWritten, fillLen, tailLen, false)", "if (!flushOk || remUsed > 0) (remUsed, flushWritten, writeLen, 0, false)", outcome_prefix)),
+            ("mut_fw_outcome_exact_fill_ok", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "(remUsed, flushWritten, fillLen, 0, flushOk && remUsed == 0)", "(remUsed, flushWritten, fillLen, 0, true)", outcome_prefix)),
+            ("mut_fw_outcome_preflush_overcount", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "(remUsed, flushWritten, 0, writeLen, false)", "(remUsed, flushWritten, writeLen, 0, false)", outcome_prefix)),
+            ("mut_fw_outcome_tail_copy_full", "fileWriterWriteOutcome", make_mutant(fs_src, "fileWriterWriteOutcome", "else if (!copyTailOk) (0, fillNextUsed, fillLen, tailLen, false)", "else if (!copyTailOk) (0, fillNextUsed, writeLen, 0, false)", outcome_prefix)),
+            # Production open-phase plan kernel mutants (O_TRUNC before fchmod, exclusive truncation, exclusive explicit mode skipping private temp staging)
+            ("mut_fw_open_trunc_before_fchmod", "fileWriterOpenPlan", make_mutant(fs_src, "fileWriterOpenPlan", "else if (mode >= 0) (true, false, true, true, false)", "else if (mode >= 0) (true, true, true, false, false)", open_plan_prefix)),
+            ("mut_fw_open_excl_trunc", "fileWriterOpenPlan", make_mutant(fs_src, "fileWriterOpenPlan", "else if (exclusive) (true, false, mode >= 0, false, mode >= 0)", "else if (exclusive) (true, true, mode >= 0, false, mode >= 0)", open_plan_prefix)),
+            ("mut_fw_open_excl_no_private_tmp", "fileWriterOpenPlan", make_mutant(fs_src, "fileWriterOpenPlan", "else if (exclusive) (true, false, mode >= 0, false, mode >= 0)", "else if (exclusive) (true, false, mode >= 0, false, false)", open_plan_prefix)),
+            ("mut_fw_close_used1", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 1, remBufAfterFlush,", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_close_drop_lost", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 0, 0,", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_close_ok_on_rem", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "flushOk && osCloseOk && remBufAfterFlush == 0)", "osCloseOk)", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_mode_oob", "fileWriterModeValid", make_mutant(fs_src, "fileWriterModeValid", "mode <= 4095", "mode <= 4096")),
+            ("mut_fw_expmode_neg", "fileWriterExplicitModeValid", make_mutant(fs_src, "fileWriterExplicitModeValid", "mode >= 0", "mode >= -1")),
+            ("mut_fw_slice_no_count", "fileWriterSliceValid", make_mutant(fs_src, "fileWriterSliceValid", "= bytesRangeValid(totalLen, off, count)", "= off >= 0 && count >= 0 && off <= totalLen", "use std.bytes.bytesRangeValid")),
+            ("mut_mem_probe_zero", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (status == 0 && rawBytes >= 0) Some(rawBytes) else None", "if (status == 0 && rawBytes > 0) Some(rawBytes) else None", "use std.option.{Option, Some, None}")),
+            ("mut_mem_probe_field_unavail", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (status == 0 && rawBytes >= 0) Some(rawBytes) else None", "if (status >= 0 && rawBytes >= 0) Some(rawBytes) else None", "use std.option.{Option, Some, None}")),
+            ("mut_mem_probe_ignore_status", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (status == 0 && rawBytes >= 0) Some(rawBytes) else None", "if (rawBytes >= 0) Some(rawBytes) else None", "use std.option.{Option, Some, None}")),
+            ("mut_mem_pagesize_low", "memNormalizePageSize", make_mutant(mem_src, "memNormalizePageSize", "if (raw < 4096) 4096 else raw", "if (raw <= 0) 4096 else raw")),
+        ]
+        for mname, target_fn, src in mutants:
+            p = tmp / f"{mname}.sdr"
+            p.write_text(src, encoding="utf-8")
+            rm = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
+            assert rm.returncode != 0, f"Mutant {mname} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == target_fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Mutant {mname} did not cleanly refute ensures on {target_fn}: {dm}"
+
+        # 3. Negative inductive protocol transition mutants (verifying exact protocolInvariant/refuted verdict & action)
+        proto_mutants = [
+            (
+                "proto_direct_partial_drop_progress",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "writeDirectPartialFail",
+            ),
+            (
+                "proto_direct_partial_count_full",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 1\n            && !writeOk\n            && nextUsed == 0",
+                "writeDirectPartialFail",
+            ),
+            (
+                "proto_exact_fill_drop_buf",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == writeLen",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: 0,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == writeLen",
+                "writeExactFillFlushFail",
+            ),
+            (
+                "proto_cross_count_full",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + accLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == cap - s.bufUsed",
+                "    FileWriterProtoState {\n        closed: false,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + persistedDelta,\n        lostOnCloseBytes: s.lostOnCloseBytes,\n        acceptedBytes: s.acceptedBytes + writeLen,\n        writeOutcomeAccountingOk:\n            s.writeOutcomeAccountingOk\n            && postAct == 0\n            && !writeOk\n            && accLen == cap - s.bufUsed",
+                "writeCrossFlushFail",
+            ),
+            (
+                "proto_close_drop_lost",
+                "    let (nextClosed, nextUsed, lostBytes, closeOk) = fileWriterCloseState(false, remUsed, false, osCloseOk);\n    FileWriterProtoState {\n        closed: nextClosed,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + written,\n        lostOnCloseBytes: s.lostOnCloseBytes + lostBytes,",
+                "    let (nextClosed, nextUsed, lostBytes, closeOk) = fileWriterCloseState(false, remUsed, false, osCloseOk);\n    FileWriterProtoState {\n        closed: nextClosed,\n        bufUsed: nextUsed,\n        persistedBytes: s.persistedBytes + written,\n        lostOnCloseBytes: s.lostOnCloseBytes,",
+                "closeShortFlushFail",
+            ),
+        ]
+        for pm_name, old_s, new_s, expected_action in proto_mutants:
+            assert proto_src.count(old_s) == 1, f"anchor count != 1 for {pm_name}"
+            mp = tmp / f"{pm_name}.sdr"
+            mp.write_text(proto_src.replace(old_s, new_s, 1), encoding="utf-8")
+            rm = run([
+                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--no-vacuity",
+                "--timeout", "30000", "--json", "--solver", z3_bin, str(mp),
+            ])
+            assert rm.returncode != 0, f"Protocol mutant {pm_name} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
+            dm = json.loads(rm.stdout)
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == "protocolInvariant"
+                and o.get("kind") in ("protocol_invariant", "protocol_inductive_step")
+                and o.get("verdict") == "refuted"
+                and o.get("reason") in ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant")
+            ]
+            assert refuted and dm.get("ok") is False and dm.get("unknown", 0) == 0, (pm_name, dm)
+            assert refuted[0].get("failed_action") == expected_action or expected_action in str(refuted[0]), (pm_name, expected_action, refuted[0])
+
+    print(f"PASS [verify_filewriter_and_sys_mem]: sys.fs + sys.mem + file_writer_protocol + {len(mutants)} kernel mutants + {len(proto_mutants)} protocol mutants verified")
 
 
 if __name__ == "__main__":

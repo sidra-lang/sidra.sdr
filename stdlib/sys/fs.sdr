@@ -2,7 +2,7 @@
 // including single-shot `fstat` `readFile` and zero-copy read-only `Mmap` views.
 
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr, bytesFillFrom, bytesFillRequestValid, immBytesEmpty, immBytesFromForeignPtr, bytesIndexValid, bytesRangeValid}
+use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesLen, bytesPushPtr, bytesPushBytes, bytesPushSlice, bytesToString, bytesWithPtr, __immBytesWithReadPtr, bytesFillFrom, bytesFillRequestValid, immBytesEmpty, immBytesFromForeignPtr, bytesIndexValid, bytesRangeValid}
 use std.simd.{U8x16, SimdByteSet, simdBlockOffsetValid, simdCountBytePtr, simdFindBytePtr, simdFindByteSet16Ptr, simdFindNthBytePtr, simdScanNewlinesUtf16Ptr, simdEqMask64Ptr, simdLut16Classify64Ptr}
 use std.list.listRev
 use std.path.{isWinHost, isSepByte, hasDrivePrefix, trimTrailingSlashStyle}
@@ -32,6 +32,29 @@ extern "sdr_sys_mmap_unmap_fn" def c_mmap_unmap_fn(): Ptr
 extern "sdr_sys_rfd_open" def c_rfd_open(path: String, outSize: local Ptr): Option Ptr
 extern "sdr_sys_rfd_read_at" def c_rfd_read_at(rfd: local Ptr, off: Int, dst: local Ptr, count: Int): Int
 extern "sdr_sys_rfd_close_fn" def c_rfd_close_fn(): Ptr
+extern "sdr_sys_fw_open" def c_fw_open(
+    path: String,
+    mode: Int32,
+    excl: Int32,
+    openTrunc: Int32,
+    needFchmod: Int32,
+    postFchmodTrunc: Int32,
+    stageViaPrivateTmp: Int32
+): Option Ptr
+extern "sdr_sys_fw_buf_copy_in" def c_fw_buf_copy_ptr(fw: local Ptr, dstOff: Int, buf: local Ptr, srcOff: Int, len: Int, nextUsed: Int): Int32
+extern "sdr_sys_fw_buf_copy_in" def c_fw_buf_copy_str(fw: local Ptr, dstOff: Int, buf: String, srcOff: Int, len: Int, nextUsed: Int): Int32
+extern "sdr_sys_fw_buf_shift" def c_fw_buf_shift(fw: local Ptr, shiftOff: Int, nextUsed: Int): Void
+extern "sdr_sys_fw_flush_raw" def c_fw_flush_raw(fw: local Ptr, count: Int, outWritten: local Ptr): Int32
+extern "sdr_sys_fw_write_raw" def c_fw_write_ptr_raw(fw: local Ptr, buf: local Ptr, srcOff: Int, len: Int, outWritten: local Ptr): Int32
+extern "sdr_sys_fw_write_raw" def c_fw_write_str_raw(fw: local Ptr, buf: String, srcOff: Int, len: Int, outWritten: local Ptr): Int32
+extern "sdr_sys_fw_sync_raw" def c_fw_sync_raw(fw: local Ptr): Int32
+extern "sdr_sys_fw_close_os" def c_fw_close_os(fw: local Ptr): Int32
+extern "sdr_sys_fw_set_state" def c_fw_set_state(fw: local Ptr, nextClosed: Int32, nextUsed: Int): Void
+extern "sdr_sys_fw_set_last_accepted" def c_fw_set_last_accepted(fw: local Ptr, accepted: Int): Void
+extern "sdr_sys_fw_last_accepted" def c_fw_last_accepted(fw: local Ptr): Int
+extern "sdr_sys_fw_buffered" def c_fw_buffered(fw: local Ptr): Int
+extern "sdr_sys_fw_is_closed" def c_fw_is_closed(fw: local Ptr): Int32
+extern "sdr_sys_fw_drop_fn" def c_fw_drop_fn(): Ptr
 extern "sdr_sys_write_atomic" def c_write_atomic(path: String, buf: String, len: Int, mode: Int32): Int32
 extern "sdr_sys_rename" def c_rename(src: String, dst: String): Int32
 extern "sdr_sys_chmod" def c_chmod(path: String, mode: Int32): Int32
@@ -599,3 +622,723 @@ pub def readFdReadAt(fd: ReadFd, off: Int, dst: Bytes, maxBytes: Int): Result In
         if (n < 0) Err("readFdReadAt failed")
         else Ok(n)
     }
+
+// ---- Streaming 64 KiB Buffered FileWriter + fsync (`FileWriter`) ----
+
+/// Staging buffer capacity in bytes for `FileWriter` (64 KiB).
+pub verified def fileWriterBufCap(): Int
+    ensures c -> c == 65536
+= 65536
+
+/// Verified write-plan decision for `FileWriter`:
+/// Given `(closed, bufUsed, bufCap, writeLen)` with `0 <= bufUsed <= bufCap` and `writeLen >= 0`:
+/// returns `(action, fillLen, fillNextUsed, directLen, tailLen)` where:
+///   - `action == 0`: reject (`closed == true`); `(0, 0, bufUsed, 0, 0)`
+///   - `action == 1`: no-op (`writeLen == 0`); `(1, 0, bufUsed, 0, 0)`
+///   - `action == 2`: append all `writeLen` bytes into staging buffer reaching `fillNextUsed = bufUsed + fillLen`
+///                    (auto-flush iff `fillNextUsed == bufCap`)
+///   - `action == 3`: flush staging buffer first, then stream all `writeLen` bytes directly (`writeLen >= bufCap`)
+///   - `action == 4`: fill remaining `fillLen = bufCap - bufUsed` bytes into staging buffer (`fillNextUsed == bufCap`),
+///                    flush full `bufCap`, then stage remaining `tailLen = writeLen - fillLen` bytes (`1 <= tailLen < bufCap`)
+/// Proves exact byte conservation (`fillLen + directLen + tailLen == writeLen` whenever accepted),
+/// exact target usage (`fillNextUsed == bufUsed + fillLen <= bufCap`), `0 <= tailLen < bufCap`, and closed rejection.
+pub verified def fileWriterWritePlan(
+    closed: Bool,
+    bufUsed: Int,
+    bufCap: Int,
+    writeLen: Int
+): (Int, Int, Int, Int, Int)
+    requires bufCap == 65536
+    requires 0 <= bufUsed && bufUsed <= bufCap
+    requires 0 <= writeLen && writeLen <= 4611686018427387903
+    ensures res -> match res {
+        (act, fillLen, fillNextUsed, directLen, tailLen) ->
+            (closed <==> act == 0)
+            && ((!closed && writeLen == 0) <==> act == 1)
+            && (act >= 0 && act <= 4)
+            && (fillLen >= 0 && directLen >= 0 && tailLen >= 0)
+            && (0 <= fillNextUsed && fillNextUsed <= bufCap)
+            && (fillNextUsed == bufUsed + fillLen)
+            && ((act == 0 || act == 1) ==> (fillLen == 0 && fillNextUsed == bufUsed && directLen == 0 && tailLen == 0))
+            && ((act == 2) ==> (
+                !closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen <= bufCap
+                && fillLen == writeLen && fillNextUsed == bufUsed + writeLen && directLen == 0 && tailLen == 0
+            ))
+            && ((act == 3) ==> (
+                !closed && writeLen >= bufCap
+                && fillLen == 0 && fillNextUsed == bufUsed && directLen == writeLen && tailLen == 0
+            ))
+            && ((act == 4) ==> (
+                !closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen > bufCap
+                && fillLen == bufCap - bufUsed
+                && fillNextUsed == bufCap
+                && directLen == 0
+                && tailLen == writeLen - fillLen
+                && 1 <= tailLen && tailLen < bufCap
+            ))
+            && ((!closed) ==> (fillLen + directLen + tailLen == writeLen)),
+    }
+= if (closed) (0, 0, bufUsed, 0, 0)
+    else if (writeLen == 0) (1, 0, bufUsed, 0, 0)
+    else if (writeLen >= bufCap) (3, 0, bufUsed, writeLen, 0)
+    else if (bufUsed + writeLen <= bufCap) (2, writeLen, bufUsed + writeLen, 0, 0)
+    else {
+        let fill = bufCap - bufUsed;
+        (4, fill, bufCap, 0, writeLen - fill)
+    }
+
+/// Verified buffer suffix retention after flushing `written` bytes from `buf[0 .. bufUsed)`:
+/// returns `(shiftOff, nextUsed)` proving exact conservation (`written + nextUsed == bufUsed`),
+/// bounds (`0 <= nextUsed <= bufUsed`), full drain (`written == bufUsed ==> nextUsed == 0`),
+/// and exact suffix start offset (`shiftOff == written && shiftOff + nextUsed == bufUsed` when `nextUsed > 0`,
+/// `shiftOff == 0` when drained).
+pub verified def fileWriterFlushAfterWrite(bufUsed: Int, written: Int): (Int, Int)
+    requires 0 <= bufUsed && bufUsed <= 65536
+    requires 0 <= written && written <= bufUsed
+    ensures res -> match res {
+        (shiftOff, nextUsed) ->
+            nextUsed == bufUsed - written
+            && written + nextUsed == bufUsed
+            && 0 <= nextUsed && nextUsed <= bufUsed
+            && ((nextUsed == 0) ==> shiftOff == 0)
+            && ((nextUsed > 0) ==> (shiftOff == written && shiftOff + nextUsed == bufUsed)),
+    }
+= {
+    let rem = bufUsed - written;
+    if (rem == 0) (0, 0) else (written, rem)
+}
+
+/// Verified outcome accounting for a direct OS write of `directLen` bytes that persisted `written` bytes:
+/// returns `(acceptedLen, remainingLen, writeOk)` proving:
+///   - exact byte conservation: `acceptedLen + remainingLen == directLen`,
+///   - exact resume split: `acceptedLen == written` (already persisted to OS) and
+///     `remainingLen == directLen - written` (unaccepted suffix starting at `off + acceptedLen`),
+///   - strict short-write rejection: `writeOk <==> (osOk && written == directLen)`, so any partial
+///     direct write (`written < directLen`) MUST report `writeOk == false` with `remainingLen > 0`,
+///     while `writeOk == true` guarantees `acceptedLen == directLen && remainingLen == 0`.
+pub verified def fileWriterDirectWriteResult(
+    directLen: Int,
+    written: Int,
+    osOk: Bool
+): (Int, Int, Bool)
+    requires 0 <= directLen && directLen <= 4611686018427387903
+    requires 0 <= written && written <= directLen
+    ensures res -> match res {
+        (acceptedLen, remainingLen, writeOk) ->
+            acceptedLen == written
+            && remainingLen == directLen - written
+            && acceptedLen + remainingLen == directLen
+            && 0 <= acceptedLen && acceptedLen <= directLen
+            && 0 <= remainingLen && remainingLen <= directLen
+            && (writeOk <==> (osOk && written == directLen))
+            && (written < directLen ==> (!writeOk && remainingLen > 0))
+            && (writeOk ==> (acceptedLen == directLen && remainingLen == 0)),
+    }
+= (written, directLen - written, osOk && written == directLen)
+
+/// Verified post-flush continuation decision shared by production `fileWriterExecutePlan`
+/// and `verify/file_writer_protocol.sdr`:
+/// Given `(act, bufUsed, bufCap, copyFillOk, flushOk, flushWritten)` after the optional fill
+/// copy and flush stage, decides the next I/O step before any side effect is issued:
+///   - `0`: stop (do not issue a direct write or tail copy)
+///   - `1`: proceed with direct OS write (`act == 3` and staging buffer is completely drained)
+///   - `2`: proceed with tail copy into staging buffer (`act == 4`, fill copy succeeded,
+///          and the full 64 KiB staging buffer was completely flushed)
+/// Proves fail-closed gating so a partial or failed flush NEVER permits an out-of-order direct
+/// write (`act == 3`) or a tail copy that would overwrite retained buffered bytes (`act == 4`).
+pub verified def fileWriterPostFlushAction(
+    act: Int,
+    bufUsed: Int,
+    bufCap: Int,
+    copyFillOk: Bool,
+    flushOk: Bool,
+    flushWritten: Int
+): Int
+    requires bufCap == 65536
+    requires 0 <= act && act <= 4
+    requires 0 <= bufUsed && bufUsed <= bufCap
+    requires 0 <= flushWritten && flushWritten <= bufCap
+    ensures nextAct ->
+        (nextAct >= 0 && nextAct <= 2)
+        && ((nextAct == 1) <==> (act == 3 && (bufUsed == 0 || (flushOk && flushWritten == bufUsed))))
+        && ((nextAct == 2) <==> (act == 4 && copyFillOk && flushOk && flushWritten == bufCap))
+        && ((act == 4 && (!copyFillOk || !flushOk || flushWritten < bufCap)) ==> nextAct == 0)
+        && ((act == 3 && bufUsed > 0 && (!flushOk || flushWritten < bufUsed)) ==> nextAct == 0)
+        && ((act == 0 || act == 1 || act == 2) ==> nextAct == 0)
+= if (act == 3) {
+        if (bufUsed == 0 || (flushOk && flushWritten == bufUsed)) 1 else 0
+    } else if (act == 4) {
+        if (copyFillOk && flushOk && flushWritten == bufCap) 2 else 0
+    } else 0
+
+/// Canonical stage-observation constructor shared by production `fileWriterExecutePlan`
+/// and `verify/file_writer_protocol.sdr`.
+/// Normalizes `(copyFillOk, flushOk, flushWritten, directOsOk, directWritten, copyTailOk)`
+/// for `(act, bufUsed, fillNextUsed, bufCap)` by forcing every unexecuted stage to `false` / `0`,
+/// guaranteeing protocol and production feed identical stage observations into `fileWriterWriteOutcome`.
+pub verified def fileWriterStageObs(
+    act: Int,
+    bufUsed: Int,
+    fillNextUsed: Int,
+    bufCap: Int,
+    copyFillOk: Bool,
+    flushOk: Bool,
+    flushWritten: Int,
+    directOsOk: Bool,
+    directWritten: Int,
+    copyTailOk: Bool
+): (Bool, Bool, Int, Bool, Int, Bool)
+    requires bufCap == 65536
+    requires 0 <= act && act <= 4
+    requires 0 <= bufUsed && bufUsed <= bufCap
+    requires 0 <= fillNextUsed && fillNextUsed <= bufCap
+    requires 0 <= flushWritten && flushWritten <= bufCap
+    requires 0 <= directWritten
+    ensures res -> match res {
+        (cFill, fOk, fW, dOk, dW, cTail) ->
+            ((act == 0 || act == 1) ==> (!cFill && !fOk && fW == 0 && !dOk && dW == 0 && !cTail))
+            && ((act == 2 && (!copyFillOk || fillNextUsed < bufCap)) ==> (
+                cFill == copyFillOk && !fOk && fW == 0 && !dOk && dW == 0 && !cTail
+            ))
+            && ((act == 2 && copyFillOk && fillNextUsed == bufCap) ==> (
+                cFill && fOk == flushOk && fW == flushWritten && !dOk && dW == 0 && !cTail
+            )),
+    }
+    ensures res -> match res {
+        (cFill, fOk, fW, dOk, dW, cTail) ->
+            ((act == 3 && bufUsed > 0 && (!flushOk || flushWritten < bufUsed)) ==> (
+                !cFill && !fOk && fW == flushWritten && !dOk && dW == 0 && !cTail
+            ))
+            && ((act == 3 && (bufUsed == 0 || (flushOk && flushWritten == bufUsed))) ==> (
+                !cFill
+                && (if (bufUsed > 0) (fOk && fW == bufUsed) else (!fOk && fW == 0))
+                && dOk == directOsOk && dW == directWritten && !cTail
+            ))
+            && ((act == 4 && !copyFillOk) ==> (!cFill && !fOk && fW == 0 && !dOk && dW == 0 && !cTail))
+            && ((act == 4 && copyFillOk && (!flushOk || flushWritten < bufCap)) ==> (
+                cFill && !fOk && fW == flushWritten && !dOk && dW == 0 && !cTail
+            ))
+            && ((act == 4 && copyFillOk && flushOk && flushWritten == bufCap) ==> (
+                cFill && fOk && fW == bufCap && !dOk && dW == 0 && cTail == copyTailOk
+            )),
+    }
+= if (act == 0 || act == 1) (false, false, 0, false, 0, false)
+    else if (act == 2) {
+        if (!copyFillOk || fillNextUsed < bufCap) (copyFillOk, false, 0, false, 0, false)
+        else (true, flushOk, flushWritten, false, 0, false)
+    } else if (act == 3) {
+        if (bufUsed > 0 && (!flushOk || flushWritten < bufUsed)) (false, false, flushWritten, false, 0, false)
+        else (false, bufUsed > 0, if (bufUsed > 0) bufUsed else 0, directOsOk, directWritten, false)
+    } else {
+        if (!copyFillOk) (false, false, 0, false, 0, false)
+        else if (!flushOk || flushWritten < bufCap) (true, false, flushWritten, false, 0, false)
+        else (true, true, bufCap, false, 0, copyTailOk)
+    }
+
+/// Unified verified write transition and outcome accounting for `FileWriter`:
+/// Consumes `fileWriterWritePlan`, `fileWriterFlushAfterWrite`, and `fileWriterDirectWriteResult`
+/// to compute `(nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk)` from pre-state
+/// `(closed, bufUsed, bufCap, writeLen)` and observed stage outcomes
+/// `(copyFillOk, flushOk, flushWritten, directOsOk, directWritten, copyTailOk)`.
+///
+/// Serves as the single source of truth shared by production `fileWriterExecutePlan` and
+/// `verify/file_writer_protocol.sdr`. Proves across all actions (`0..4`):
+///   - strict capacity safety (`0 <= nextUsed <= bufCap`),
+///   - exact request partition (`acceptedLen + remainingLen == writeLen`),
+///   - exact per-step byte conservation (`persistedDelta + nextUsed == bufUsed + acceptedLen`),
+///   - exact 5-tuple results for unfull staging append (`act == 2, bufUsed + writeLen < bufCap`)
+///     and exact-fill successful flush (`act == 2, bufUsed + writeLen == bufCap, flushOk`) independent
+///     of unexecuted stage flags,
+///   - exact failure/resume split across fill copy failure, exact-fill auto-flush failure,
+///     direct pre-flush failure, direct partial-write failure, cross-boundary mid-flush failure,
+///     and tail copy failure.
+pub verified def fileWriterWriteOutcome(
+    closed: Bool,
+    bufUsed: Int,
+    bufCap: Int,
+    writeLen: Int,
+    copyFillOk: Bool,
+    flushOk: Bool,
+    flushWritten: Int,
+    directOsOk: Bool,
+    directWritten: Int,
+    copyTailOk: Bool
+): (Int, Int, Int, Int, Bool)
+    requires bufCap == 65536
+    requires 0 <= bufUsed && bufUsed <= bufCap
+    requires 0 <= writeLen && writeLen <= 4611686018427387903
+    requires 0 <= flushWritten && flushWritten <= bufCap
+    requires (writeLen >= bufCap) ==> (flushWritten <= bufUsed)
+    requires (writeLen < bufCap && bufUsed + writeLen == bufCap && copyFillOk && flushOk) ==> (flushWritten == bufCap)
+    requires (writeLen >= bufCap && bufUsed > 0 && flushOk) ==> (flushWritten == bufUsed)
+    requires (writeLen < bufCap && bufUsed + writeLen > bufCap && copyFillOk && flushOk) ==> (flushWritten == bufCap)
+    requires 0 <= directWritten && directWritten <= writeLen
+    ensures res -> match res {
+        (nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk) ->
+            0 <= nextUsed && nextUsed <= bufCap
+            && 0 <= persistedDelta
+            && 0 <= acceptedLen && acceptedLen <= writeLen
+            && 0 <= remainingLen && remainingLen <= writeLen
+            && acceptedLen + remainingLen == writeLen
+            && persistedDelta + nextUsed == bufUsed + acceptedLen
+            && (writeOk ==> (acceptedLen == writeLen && remainingLen == 0)),
+    }
+    ensures res -> match res {
+        (nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk) ->
+            (closed ==> (!writeOk && nextUsed == bufUsed && persistedDelta == 0 && acceptedLen == 0 && remainingLen == writeLen))
+            && ((!closed && writeLen == 0) ==> (writeOk && nextUsed == bufUsed && persistedDelta == 0 && acceptedLen == 0 && remainingLen == 0))
+            && ((!closed && writeLen > 0 && writeLen < bufCap && !copyFillOk) ==> (
+                !writeOk && nextUsed == bufUsed && persistedDelta == 0 && acceptedLen == 0 && remainingLen == writeLen
+            )),
+    }
+    ensures res -> match res {
+        (nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk) ->
+            ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen < bufCap && copyFillOk) ==> (
+                writeOk && nextUsed == bufUsed + writeLen && persistedDelta == 0 && acceptedLen == writeLen && remainingLen == 0
+            ))
+            && ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen == bufCap && copyFillOk && flushOk && flushWritten == bufCap) ==> (
+                writeOk && nextUsed == 0 && persistedDelta == bufCap && acceptedLen == writeLen && remainingLen == 0
+            ))
+            && ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen == bufCap && copyFillOk && (!flushOk || flushWritten < bufCap)) ==> (
+                !writeOk && acceptedLen == writeLen && remainingLen == 0 && persistedDelta == flushWritten && nextUsed == bufCap - flushWritten
+            )),
+    }
+    ensures res -> match res {
+        (nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk) ->
+            ((!closed && writeLen >= bufCap && bufUsed > 0 && (!flushOk || flushWritten < bufUsed)) ==> (
+                !writeOk && acceptedLen == 0 && remainingLen == writeLen && persistedDelta == flushWritten && nextUsed == bufUsed - flushWritten
+            ))
+            && ((!closed && writeLen >= bufCap && (bufUsed == 0 || (flushOk && flushWritten == bufUsed))) ==> (
+                nextUsed == 0
+                && persistedDelta == bufUsed + directWritten
+                && acceptedLen == directWritten
+                && remainingLen == writeLen - directWritten
+                && (writeOk <==> (directOsOk && directWritten == writeLen))
+            )),
+    }
+    ensures res -> match res {
+        (nextUsed, persistedDelta, acceptedLen, remainingLen, writeOk) ->
+            ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen > bufCap && copyFillOk && (!flushOk || flushWritten < bufCap)) ==> (
+                !writeOk
+                && acceptedLen == bufCap - bufUsed
+                && remainingLen == writeLen - (bufCap - bufUsed)
+                && remainingLen > 0
+                && persistedDelta == flushWritten
+                && nextUsed == bufCap - flushWritten
+            ))
+            && ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen > bufCap && copyFillOk && flushOk && flushWritten == bufCap && !copyTailOk) ==> (
+                !writeOk
+                && nextUsed == 0
+                && persistedDelta == bufCap
+                && acceptedLen == bufCap - bufUsed
+                && remainingLen == writeLen - (bufCap - bufUsed)
+            ))
+            && ((!closed && writeLen > 0 && writeLen < bufCap && bufUsed + writeLen > bufCap && copyFillOk && flushOk && flushWritten == bufCap && copyTailOk) ==> (
+                writeOk
+                && nextUsed == writeLen - (bufCap - bufUsed)
+                && persistedDelta == bufCap
+                && acceptedLen == writeLen
+                && remainingLen == 0
+            )),
+    }
+= {
+    let (act, fillLen, fillNextUsed, directLen, tailLen) = fileWriterWritePlan(closed, bufUsed, bufCap, writeLen);
+    if (act == 0) (bufUsed, 0, 0, writeLen, false)
+    else if (act == 1) (bufUsed, 0, 0, 0, true)
+    else if (act == 2) {
+        if (!copyFillOk) (bufUsed, 0, 0, writeLen, false)
+        else if (fillNextUsed == bufCap) {
+            let (_, remUsed) = fileWriterFlushAfterWrite(bufCap, flushWritten);
+            (remUsed, flushWritten, fillLen, 0, flushOk && remUsed == 0)
+        } else (fillNextUsed, 0, fillLen, 0, true)
+    } else if (act == 3) {
+        if (bufUsed > 0 && (!flushOk || flushWritten < bufUsed)) {
+            let (_, remUsed) = fileWriterFlushAfterWrite(bufUsed, flushWritten);
+            (remUsed, flushWritten, 0, writeLen, false)
+        } else {
+            let (accLen, remLen, directOk) = fileWriterDirectWriteResult(directLen, directWritten, directOsOk);
+            (0, bufUsed + accLen, accLen, remLen, directOk)
+        }
+    } else {
+        if (!copyFillOk) (bufUsed, 0, 0, writeLen, false)
+        else {
+            let (_, remUsed) = fileWriterFlushAfterWrite(fillNextUsed, flushWritten);
+            if (!flushOk || remUsed > 0) (remUsed, flushWritten, fillLen, tailLen, false)
+            else if (!copyTailOk) (0, fillNextUsed, fillLen, tailLen, false)
+            else (tailLen, fillNextUsed, fillLen + tailLen, 0, true)
+        }
+    }
+}
+
+/// Verified close state transition for `FileWriter`:
+/// Given `(alreadyClosed, remBufAfterFlush, flushOk, osCloseOk)` with `0 <= remBufAfterFlush <= 65536`,
+/// `alreadyClosed ==> remBufAfterFlush == 0`, and `flushOk ==> remBufAfterFlush == 0`:
+/// returns `(nextClosed, nextUsed, lostBytes, closeOk)` where:
+///   - `nextClosed` is unconditionally `true` and `nextUsed` is unconditionally `0`;
+///   - if `alreadyClosed`: idempotent no-op (`lostBytes == 0 && closeOk == true`);
+///   - otherwise: `lostBytes == remBufAfterFlush` and `closeOk <==> (flushOk && osCloseOk && remBufAfterFlush == 0)`,
+///     proving any unwritten bytes remaining after flush (`remBufAfterFlush > 0`) MUST yield `closeOk == false`
+///     with exact unwritten accounting `lostBytes == remBufAfterFlush`, while a successful first close guarantees
+///     zero lost bytes (`lostBytes == 0`), and every post-close write (including 0-byte writes) is rejected.
+pub verified def fileWriterCloseState(
+    alreadyClosed: Bool,
+    remBufAfterFlush: Int,
+    flushOk: Bool,
+    osCloseOk: Bool
+): (Bool, Int, Int, Bool)
+    requires 0 <= remBufAfterFlush && remBufAfterFlush <= 65536
+    requires alreadyClosed ==> remBufAfterFlush == 0
+    requires flushOk ==> remBufAfterFlush == 0
+    ensures res -> match res {
+        (nextClosed, nextUsed, lostBytes, closeOk) ->
+            nextClosed && nextUsed == 0
+            && 0 <= lostBytes && lostBytes <= 65536
+            && (alreadyClosed ==> (lostBytes == 0 && closeOk))
+            && (!alreadyClosed ==> (
+                lostBytes == remBufAfterFlush
+                && (closeOk <==> (flushOk && osCloseOk && remBufAfterFlush == 0))
+                && (remBufAfterFlush > 0 ==> !closeOk)
+                && (closeOk ==> lostBytes == 0)
+            ))
+            && match fileWriterWritePlan(nextClosed, nextUsed, 65536, 0) { (act, _, _, _, _) -> act == 0 }
+            && match fileWriterWritePlan(nextClosed, nextUsed, 65536, 1) { (act, _, _, _, _) -> act == 0 },
+    }
+= if (alreadyClosed) (true, 0, 0, true)
+    else (true, 0, remBufAfterFlush, flushOk && osCloseOk && remBufAfterFlush == 0)
+
+/// Verified optional POSIX mode gate for `fileWriterOpenNew`: accepts `-1` (default umask-applied `0o666`)
+/// or an explicit 12-bit POSIX mode (`0 .. 0o7777`).
+pub verified def fileWriterModeValid(mode: Int): Bool
+    ensures r -> r <==> (mode == -1 || (0 <= mode && mode <= 4095))
+= mode == -1 || (mode >= 0 && mode <= 4095)
+
+/// Verified explicit POSIX mode gate for `fileWriterOpenMode`: accepts `0 .. 0o7777`.
+pub verified def fileWriterExplicitModeValid(mode: Int): Bool
+    ensures r -> r <==> (0 <= mode && mode <= 4095)
+= mode >= 0 && mode <= 4095
+
+/// Verified open-phase sequencing plan for `FileWriter`:
+/// Given `(exclusive, requireExplicitMode, mode)`, returns
+/// `(modeValid, openTrunc, needFchmod, postFchmodTrunc, stageViaPrivateTmp)`.
+/// Proves:
+///   - explicit-mode non-exclusive open NEVER sets `O_TRUNC` at `open(2)` time (`needFchmod ==> !openTrunc`),
+///     deferring truncation to `ftruncate(fd, 0)` on the opened regular file only after `fchmod` succeeds;
+///   - explicit-mode exclusive open ALWAYS stages in a private temp file in the target directory
+///     (`stageViaPrivateTmp <==> (modeValid && exclusive && needFchmod)`), runs `fchmod` on the
+///     private `fd`, and publishes atomically via `link(tmp, path)` + `unlink(tmp)` so target `path`
+///     is never unlinked on initialization failure;
+///   - exclusive open NEVER truncates (`exclusive ==> (!openTrunc && !postFchmodTrunc)`);
+///   - `openTrunc` and `postFchmodTrunc` are mutually exclusive;
+///   - invalid mode clears every flag.
+pub verified def fileWriterOpenPlan(
+    exclusive: Bool,
+    requireExplicitMode: Bool,
+    mode: Int
+): (Bool, Bool, Bool, Bool, Bool)
+    ensures res -> match res {
+        (modeValid, openTrunc, needFchmod, postFchmodTrunc, stageViaPrivateTmp) ->
+            (modeValid <==> (if (requireExplicitMode) fileWriterExplicitModeValid(mode) else fileWriterModeValid(mode)))
+            && (!modeValid ==> (!openTrunc && !needFchmod && !postFchmodTrunc && !stageViaPrivateTmp))
+            && (needFchmod ==> !openTrunc)
+            && (exclusive ==> (!openTrunc && !postFchmodTrunc))
+            && !(openTrunc && postFchmodTrunc)
+            && (modeValid ==> (needFchmod <==> (mode >= 0)))
+            && (stageViaPrivateTmp <==> (modeValid && exclusive && needFchmod))
+            && (stageViaPrivateTmp ==> (!openTrunc && !postFchmodTrunc && exclusive && needFchmod))
+            && ((modeValid && !exclusive) ==> (
+                !stageViaPrivateTmp
+                && (needFchmod ==> (!openTrunc && postFchmodTrunc))
+                && (!needFchmod ==> (openTrunc && !postFchmodTrunc))
+            )),
+    }
+= {
+    let valid = if (requireExplicitMode) fileWriterExplicitModeValid(mode) else fileWriterModeValid(mode);
+    if (!valid) (false, false, false, false, false)
+    else if (exclusive) (true, false, mode >= 0, false, mode >= 0)
+    else if (mode >= 0) (true, false, true, true, false)
+    else (true, true, false, false, false)
+}
+
+/// Verified slice bounds check shared across all `FileWriter` slice write APIs:
+/// proves non-negative `(off, count)` and overflow-free `off + count <= totalLen`.
+pub verified def fileWriterSliceValid(totalLen: Int, off: Int, count: Int): Bool
+    ensures r ->
+        (r <==> bytesRangeValid(totalLen, off, count))
+        && (r ==> (off >= 0 && count >= 0 && off + count <= totalLen))
+= bytesRangeValid(totalLen, off, count)
+
+/// Streaming 64 KiB buffered file writer backed by an RC-managed `ForeignPtr`.
+/// Small writes batch into an internal 64 KiB staging buffer; large writes (`>= 64 KiB`)
+/// flush buffered bytes and stream directly to the OS handle with zero extra heap growth.
+/// Combine with `fileWriterSync` + `fileWriterClose` + `renameFile` for zero-bloat GB-scale
+/// atomic saves. Automatically flushes and closes on Perceus RC drop if not explicitly closed.
+pub opaque data FileWriter {
+    handle: ForeignPtr,
+}
+
+instance !Send FileWriter
+
+def fileWriterFlushRawPtrWithCount(fwPtr: local Ptr): (Bool, Int) =
+    if (c_fw_is_closed(fwPtr) != 0i32) (false, 0)
+    else {
+        let cap = fileWriterBufCap();
+        let rawUsed = c_fw_buffered(fwPtr);
+        let used = if (rawUsed < 0) 0 else if (rawUsed > cap) cap else rawUsed;
+        if (used == 0) (true, 0)
+        else {
+            let writtenPtr = local stackBytes(8);
+            ptrWriteI64Le(writtenPtr, 0, 0);
+            let rc = c_fw_flush_raw(fwPtr, used, writtenPtr);
+            let rawW = ptrReadI64Le(writtenPtr, 0);
+            let safeW = if (rawW < 0) 0 else if (rawW > used) used else rawW;
+            let (shiftOff, nextUsed) = fileWriterFlushAfterWrite(used, safeW);
+            c_fw_buf_shift(fwPtr, shiftOff, nextUsed);
+            (rc == 0i32 && nextUsed == 0, safeW)
+        }
+    }
+
+def fileWriterFlushRawPtr(fwPtr: local Ptr): Int32 = {
+    let (ok, _) = fileWriterFlushRawPtrWithCount(fwPtr);
+    if (ok) 0i32 else -1i32
+}
+
+def fileWriterExecutePlan(
+    fwPtr: local Ptr,
+    off: Int,
+    count: Int,
+    copyIn: (Int, Int, Int, Int) ->[local] Int32 / e,
+    writeDirect: (Int, Int, local Ptr) ->[local] Int32 / e
+): Bool / e = {
+    let cap = fileWriterBufCap();
+    let closed = c_fw_is_closed(fwPtr) != 0i32;
+    let rawUsed = c_fw_buffered(fwPtr);
+    let used = if (rawUsed < 0) 0 else if (rawUsed > cap) cap else rawUsed;
+    let (act, fillLen, fillNextUsed, directLen, tailLen) = fileWriterWritePlan(closed, used, cap, count);
+    let (rawCopyFillOk, rawFlushOk, rawFlushW, rawDirectOk, rawDirectW, rawCopyTailOk) =
+        if (act == 0 || act == 1) (false, false, 0, false, 0, false)
+        else if (act == 2) {
+            let cOk = copyIn(used, off, fillLen, fillNextUsed) == 0i32;
+            if (cOk && fillNextUsed == cap) {
+                let (fOk, fW) = fileWriterFlushRawPtrWithCount(fwPtr);
+                (true, fOk, fW, false, 0, false)
+            } else (cOk, false, 0, false, 0, false)
+        } else if (act == 3) {
+            let (fOk, fW) = if (used > 0) fileWriterFlushRawPtrWithCount(fwPtr) else (false, 0);
+            let postAct = fileWriterPostFlushAction(act, used, cap, false, fOk, fW);
+            if (postAct == 1) {
+                let writtenPtr = local stackBytes(8);
+                ptrWriteI64Le(writtenPtr, 0, 0);
+                let wrc = writeDirect(off, directLen, writtenPtr);
+                let rawW = ptrReadI64Le(writtenPtr, 0);
+                let safeW = if (rawW < 0) 0 else if (rawW > directLen) directLen else rawW;
+                (false, fOk, fW, wrc == 0i32, safeW, false)
+            } else (false, fOk, fW, false, 0, false)
+        } else {
+            let cFillOk = if (fillLen > 0) copyIn(used, off, fillLen, fillNextUsed) == 0i32 else true;
+            if (!cFillOk) (false, false, 0, false, 0, false)
+            else {
+                let (fOk, fW) = fileWriterFlushRawPtrWithCount(fwPtr);
+                let postAct = fileWriterPostFlushAction(act, used, cap, true, fOk, fW);
+                if (postAct == 2) {
+                    let cTailOk = copyIn(0, off + fillLen, tailLen, tailLen) == 0i32;
+                    (true, fOk, fW, false, 0, cTailOk)
+                } else (true, fOk, fW, false, 0, false)
+            }
+        };
+    let (copyFillOk, flushOk, flushWritten, directOsOk, directWritten, copyTailOk) = fileWriterStageObs(
+        act, used, fillNextUsed, cap,
+        rawCopyFillOk, rawFlushOk, rawFlushW, rawDirectOk, rawDirectW, rawCopyTailOk
+    );
+    let (expectedNextUsed, _, acceptedLen, _, writeOk) = fileWriterWriteOutcome(
+        closed, used, cap, count,
+        copyFillOk, flushOk, flushWritten, directOsOk, directWritten, copyTailOk
+    );
+    c_fw_set_last_accepted(fwPtr, acceptedLen);
+    writeOk && c_fw_buffered(fwPtr) == expectedNextUsed
+}
+
+def fileWriterResetLastAccepted(w: FileWriter): Void =
+    withForeignPtr(w.handle, fwPtr -> c_fw_set_last_accepted(fwPtr, 0))
+
+def fileWriterWritePtrSliceCore(w: FileWriter, srcPtr: local Ptr, off: Int, count: Int): Bool =
+    withForeignPtr(w.handle, fwPtr ->
+        fileWriterExecutePlan(
+            fwPtr,
+            off,
+            count,
+            (dstOff, srcOff, len, nextUsed) -> c_fw_buf_copy_ptr(fwPtr, dstOff, srcPtr, srcOff, len, nextUsed),
+            (srcOff, len, outWritten) -> c_fw_write_ptr_raw(fwPtr, srcPtr, srcOff, len, outWritten)
+        )
+    )
+
+def fileWriterOpenWithPlan(
+    path: String,
+    exclusive: Bool,
+    requireExplicitMode: Bool,
+    mode: Int,
+    openErrPrefix: String
+): Result FileWriter String = {
+    let (valid, openTrunc, needFchmod, postFchmodTrunc, stageViaPrivateTmp) =
+        fileWriterOpenPlan(exclusive, requireExplicitMode, mode);
+    if (!valid) Err(strConcat("invalid file mode for FileWriter: ", path))
+    else match c_fw_open(
+        path,
+        intToI32(mode),
+        if (exclusive) 1i32 else 0i32,
+        if (openTrunc) 1i32 else 0i32,
+        if (needFchmod) 1i32 else 0i32,
+        if (postFchmodTrunc) 1i32 else 0i32,
+        if (stageViaPrivateTmp) 1i32 else 0i32
+    ) {
+        None -> Err(strConcat(openErrPrefix, path)),
+        Some(p) -> Ok(FileWriter { handle: foreignPtrNew(p, c_fw_drop_fn(), fileWriterBufCap()) }),
+    }
+}
+
+/// Open or create `path` for streaming buffered writes (truncating any existing file).
+pub def fileWriterOpen(path: String): Result FileWriter String =
+    fileWriterOpenWithPlan(path, false, false, -1, "failed to open FileWriter for: ")
+
+/// Open or create `path` for streaming buffered writes with an explicit POSIX mode (`0..0o7777`).
+/// On POSIX, opens without `O_TRUNC`, applies `fchmod`, and truncates an existing regular file
+/// via `ftruncate(fd, 0)` only after `fchmod` succeeds so an `EPERM` failure preserves existing contents.
+pub def fileWriterOpenMode(path: String, mode: Int): Result FileWriter String =
+    fileWriterOpenWithPlan(path, false, true, mode, "failed to open FileWriter for: ")
+
+/// Exclusively create a brand-new file at `path` (`O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX,
+/// `CREATE_NEW` on Windows) for streaming buffered writes. Pass `mode = -1` for default
+/// umask-applied permissions or `0..0o7777` for explicit POSIX permissions (on POSIX, explicit
+/// modes initialize on a private temporary file in the target directory, apply `fchmod`, and
+/// publish atomically via `link` so target `path` is never unlinked on initialization failure).
+pub def fileWriterOpenNew(path: String, mode: Int): Result FileWriter String =
+    fileWriterOpenWithPlan(path, true, false, mode, "failed to exclusively create FileWriter for: ")
+
+/// Stream `b[off .. off + count)` to `w` with zero intermediate copy.
+/// On `Err`, inspect `fileWriterLastWriteAccepted(w)` to determine the exact prefix
+/// already accepted (persisted or buffered) and resume from `off + accepted` for `count - accepted`.
+pub def fileWriterWriteSlice(w: FileWriter, b: Bytes, off: Int, count: Int): Result Void String =
+    bytesWithPtr(b, (srcPtr, totalLen) ->
+        if (!fileWriterSliceValid(totalLen, off, count)) {
+            fileWriterResetLastAccepted(w);
+            Err("fileWriterWriteSlice: slice out of bounds")
+        } else {
+            if (fileWriterWritePtrSliceCore(w, srcPtr, off, count)) Ok(())
+            else Err("fileWriterWriteSlice failed")
+        }
+    )
+
+/// Stream all bytes of `b` to `w`.
+pub def fileWriterWriteBytes(w: FileWriter, b: Bytes): Result Void String =
+    fileWriterWriteSlice(w, b, 0, bytesLen(b))
+
+/// Stream `b[off .. off + count)` from an immutable `ImmBytes` (including `mmapBytes`) to `w` with zero copy.
+pub def fileWriterWriteImmSlice(w: FileWriter, b: ImmBytes, off: Int, count: Int): Result Void String =
+    __immBytesWithReadPtr(b, (srcPtr, totalLen) ->
+        if (!fileWriterSliceValid(totalLen, off, count)) {
+            fileWriterResetLastAccepted(w);
+            Err("fileWriterWriteImmSlice: slice out of bounds")
+        } else {
+            if (fileWriterWritePtrSliceCore(w, srcPtr, off, count)) Ok(())
+            else Err("fileWriterWriteImmSlice failed")
+        }
+    )
+
+/// Stream all bytes of an immutable `ImmBytes` (including `mmapBytes`) to `w` with zero copy.
+pub def fileWriterWriteImmBytes(w: FileWriter, b: ImmBytes): Result Void String =
+    __immBytesWithReadPtr(b, (srcPtr, totalLen) ->
+        if (fileWriterWritePtrSliceCore(w, srcPtr, 0, totalLen)) Ok(())
+        else Err("fileWriterWriteImmBytes failed")
+    )
+
+/// Stream `m[off .. off + count)` directly from a scoped `local Mmap` view to `w` with zero copy.
+pub def fileWriterWriteMmap(w: FileWriter, m: local Mmap, off: Int, count: Int): Result Void String =
+    mmapWithPtr(m, (srcPtr, totalLen) ->
+        if (!fileWriterSliceValid(totalLen, off, count)) {
+            fileWriterResetLastAccepted(w);
+            Err("fileWriterWriteMmap: slice out of bounds")
+        } else {
+            if (fileWriterWritePtrSliceCore(w, srcPtr, off, count)) Ok(())
+            else Err("fileWriterWriteMmap failed")
+        }
+    )
+
+/// Stream `s[off .. off + count)` to `w` with zero intermediate copy (preserving embedded NUL bytes).
+pub def fileWriterWriteStrSlice(w: FileWriter, s: String, off: Int, count: Int): Result Void String =
+    if (!fileWriterSliceValid(strLen(s), off, count)) {
+        fileWriterResetLastAccepted(w);
+        Err("fileWriterWriteStrSlice: slice out of bounds")
+    } else {
+        let ok = withForeignPtr(w.handle, fwPtr ->
+            fileWriterExecutePlan(
+                fwPtr,
+                off,
+                count,
+                (dstOff, srcOff, len, nextUsed) -> c_fw_buf_copy_str(fwPtr, dstOff, s, srcOff, len, nextUsed),
+                (srcOff, len, outWritten) -> c_fw_write_str_raw(fwPtr, s, srcOff, len, outWritten)
+            )
+        );
+        if (ok) Ok(())
+        else Err("fileWriterWriteStrSlice failed")
+    }
+
+/// Stream all bytes of `s` to `w` with zero intermediate copy.
+pub def fileWriterWriteStr(w: FileWriter, s: String): Result Void String =
+    fileWriterWriteStrSlice(w, s, 0, strLen(s))
+
+/// Flush all internally buffered bytes of `w` to the operating system.
+pub def fileWriterFlush(w: FileWriter): Result Void String = {
+    let rc = withForeignPtr(w.handle, fwPtr -> fileWriterFlushRawPtr(fwPtr));
+    if (rc == 0i32) Ok(())
+    else Err("fileWriterFlush failed")
+}
+
+/// Flush all buffered bytes of `w` and force OS durability (`fsync` on POSIX, `FlushFileBuffers` on Windows).
+pub def fileWriterSync(w: FileWriter): Result Void String = {
+    let rc = withForeignPtr(w.handle, fwPtr -> {
+        let frc = fileWriterFlushRawPtr(fwPtr);
+        if (frc != 0i32) frc else c_fw_sync_raw(fwPtr)
+    });
+    if (rc == 0i32) Ok(())
+    else Err("fileWriterSync failed")
+}
+
+/// Flush remaining buffered bytes and close the underlying OS handle (idempotent; returns `Ok(())` if already closed).
+/// Always transitions `w` to the closed state (`fileWriterBuffered(w) == 0`); if recovery of buffered bytes on
+/// flush failure is required, call `fileWriterFlush(w)` and check its result before calling `fileWriterClose(w)`.
+pub def fileWriterClose(w: FileWriter): Result Void String = {
+    let closeOk = withForeignPtr(w.handle, fwPtr -> {
+        let alreadyClosed = c_fw_is_closed(fwPtr) != 0i32;
+        if (alreadyClosed) {
+            let (_, _, _, ok) = fileWriterCloseState(true, 0, true, true);
+            ok
+        } else {
+            let cap = fileWriterBufCap();
+            let flushOk = fileWriterFlushRawPtr(fwPtr) == 0i32;
+            let rawRem = c_fw_buffered(fwPtr);
+            let remBuf = if (rawRem < 0) 0 else if (rawRem > cap) cap else rawRem;
+            let effectiveFlushOk = flushOk && remBuf == 0;
+            let osCloseOk = c_fw_close_os(fwPtr) == 0i32;
+            let (nextClosed, nextUsed, _, ok) = fileWriterCloseState(false, remBuf, effectiveFlushOk, osCloseOk);
+            c_fw_set_state(fwPtr, if (nextClosed) 1i32 else 0i32, nextUsed);
+            ok
+        }
+    });
+    if (closeOk) Ok(())
+    else Err("fileWriterClose failed")
+}
+
+/// Return the number of bytes currently staged in `w`'s 64 KiB write buffer (`0` when flushed or closed).
+pub def fileWriterBuffered(w: FileWriter): Int =
+    withForeignPtr(w.handle, fwPtr -> c_fw_buffered(fwPtr))
+
+/// Return the exact number of bytes accepted from the most recent `fileWriterWrite*` call
+/// (`0..count`, either persisted directly to the OS or staged in the 64 KiB buffer).
+/// On partial write failure (`Err`), flush any retained `fileWriterBuffered(w)` bytes if needed
+/// and resume writing the unaccepted suffix from `off + accepted` for `count - accepted` bytes.
+/// Returns `0` before any write, on rejected slice/closed writes, or after `fileWriterClose`.
+pub def fileWriterLastWriteAccepted(w: FileWriter): Int =
+    withForeignPtr(w.handle, fwPtr -> c_fw_last_accepted(fwPtr))
+
+/// Return `true` if `w` has been closed.
+pub def fileWriterIsClosed(w: FileWriter): Bool =
+    withForeignPtr(w.handle, fwPtr -> c_fw_is_closed(fwPtr)) != 0i32
