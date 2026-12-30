@@ -482,6 +482,84 @@ for flag in --assume-unchanged --skip-worktree; do
     fi
 done
 
+# R3 P1-1: parent directory replaced with symlink MUST abort pre-commit before modifying target outside repo
+R3_LINK_BASE="$TMP_DIR/r3_parent_symlink"
+mkdir -p "$R3_LINK_BASE"
+"$SIDRA_ABS" init "$R3_LINK_BASE/linked" >/dev/null
+git -C "$R3_LINK_BASE/linked" config user.email "test@example.com"
+git -C "$R3_LINK_BASE/linked" config user.name "Sidra Test"
+mkdir -p "$R3_LINK_BASE/linked/group"
+printf 'def f():Int=1\n' > "$R3_LINK_BASE/linked/group/item.sdr"
+git -C "$R3_LINK_BASE/linked" add group/item.sdr
+mv "$R3_LINK_BASE/linked/group" "$R3_LINK_BASE/other"
+ln -s ../other "$R3_LINK_BASE/linked/group"
+IDX_LINK_BEFORE="$(git -C "$R3_LINK_BASE/linked" show ':group/item.sdr')"
+EXT_LINK_BEFORE="$(cat "$R3_LINK_BASE/other/item.sdr")"
+if (cd "$R3_LINK_BASE/linked" && PATH="$HOOK_BIN:$PATH" git commit -q -m "linked" >/dev/null 2>&1); then
+    echo "FAIL [r3_p1_1_parent_symlink_accepted]: hook must reject symlinked parent directory" >&2
+    exit 1
+fi
+IDX_LINK_AFTER="$(git -C "$R3_LINK_BASE/linked" show ':group/item.sdr')"
+EXT_LINK_AFTER="$(cat "$R3_LINK_BASE/other/item.sdr")"
+if [ "$IDX_LINK_BEFORE" != "$IDX_LINK_AFTER" ] || [ "$EXT_LINK_BEFORE" != "$EXT_LINK_AFTER" ]; then
+    echo "FAIL [r3_p1_1_parent_symlink_mutated]: hook modified external file or index via symlinked parent" >&2
+    exit 1
+fi
+
+# R3 P1-2: exec mode mismatch (both directions) must fail preflight under core.fileMode=true;
+# under core.fileMode=false, staged +x mode must be preserved when formatting.
+R3_MODE_A="$TMP_DIR/r3_mode_a"
+"$SIDRA_ABS" init "$R3_MODE_A" >/dev/null
+git -C "$R3_MODE_A" config user.email "test@example.com"
+git -C "$R3_MODE_A" config user.name "Sidra Test"
+git -C "$R3_MODE_A" config core.fileMode true
+printf 'def f(): Int = 1\n' > "$R3_MODE_A/a.sdr"
+chmod 644 "$R3_MODE_A/a.sdr"
+git -C "$R3_MODE_A" add a.sdr
+chmod +x "$R3_MODE_A/a.sdr"
+if (cd "$R3_MODE_A" && PATH="$HOOK_BIN:$PATH" git commit -q -m "mode" >/dev/null 2>&1); then
+    echo "FAIL [r3_p1_2_mode_unstaged_exec_accepted]: hook allowed unstaged +x mode change" >&2
+    exit 1
+fi
+MODE_IDX_A="$(git -C "$R3_MODE_A" ls-files --stage a.sdr | awk '{print $1}')"
+if [ "$MODE_IDX_A" != "100644" ]; then
+    echo "FAIL [r3_p1_2_mode_unstaged_exec_mutated]: expected index mode 100644, got $MODE_IDX_A" >&2
+    exit 1
+fi
+
+R3_MODE_B="$TMP_DIR/r3_mode_b"
+"$SIDRA_ABS" init "$R3_MODE_B" >/dev/null
+git -C "$R3_MODE_B" config user.email "test@example.com"
+git -C "$R3_MODE_B" config user.name "Sidra Test"
+git -C "$R3_MODE_B" config core.fileMode true
+printf 'def f():Int=1\n' > "$R3_MODE_B/a.sdr"
+chmod 644 "$R3_MODE_B/a.sdr"
+git -C "$R3_MODE_B" add --chmod=+x a.sdr
+if (cd "$R3_MODE_B" && PATH="$HOOK_BIN:$PATH" git commit -q -m "mode_rev" >/dev/null 2>&1); then
+    echo "FAIL [r3_p1_2_mode_staged_exec_accepted]: hook allowed staged +x mismatch with worktree 644" >&2
+    exit 1
+fi
+MODE_IDX_B="$(git -C "$R3_MODE_B" ls-files --stage a.sdr | awk '{print $1}')"
+if [ "$MODE_IDX_B" != "100755" ]; then
+    echo "FAIL [r3_p1_2_mode_staged_exec_mutated]: expected index mode 100755, got $MODE_IDX_B" >&2
+    exit 1
+fi
+
+R3_MODE_C="$TMP_DIR/r3_mode_c"
+"$SIDRA_ABS" init "$R3_MODE_C" >/dev/null
+git -C "$R3_MODE_C" config user.email "test@example.com"
+git -C "$R3_MODE_C" config user.name "Sidra Test"
+git -C "$R3_MODE_C" config core.fileMode false
+printf 'def f():Int=1\n' > "$R3_MODE_C/a.sdr"
+chmod 644 "$R3_MODE_C/a.sdr"
+git -C "$R3_MODE_C" add --chmod=+x a.sdr
+(cd "$R3_MODE_C" && PATH="$HOOK_BIN:$PATH" git commit -q -m "mode_preserve")
+MODE_HEAD_C="$(git -C "$R3_MODE_C" ls-tree HEAD a.sdr | awk '{print $1}')"
+if [ "$MODE_HEAD_C" != "100755" ]; then
+    echo "FAIL [r3_p1_2_mode_lost_filemode_false]: expected HEAD mode 100755 preserved, got $MODE_HEAD_C" >&2
+    exit 1
+fi
+
 # (f) Cleanly staged dirty file is formatted and re-staged on actual `git commit`
 cat > "$APP_DIR/src/main.sdr" << 'EOF'
 def main(): Void =
@@ -547,6 +625,50 @@ if (cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test >/dev/null 2>&1); then
     exit 1
 fi
 
+# R3 P1-3: dangling symlinks on required paths (sidra.toml, src/<lib>.sdr, src/main.sdr) must fail cleanly
+# without creating dependent files or hooks, while preserving the dangling links.
+R3_DANG_TOML="$TMP_DIR/r3_dang_toml"
+mkdir -p "$R3_DANG_TOML"
+ln -s ../missing.toml "$R3_DANG_TOML/sidra.toml"
+if "$SIDRA_ABS" init "$R3_DANG_TOML" >/dev/null 2>&1; then
+    echo "FAIL [r3_p1_3_dangling_toml]: sidra init must reject dangling sidra.toml symlink" >&2
+    exit 1
+fi
+[ -L "$R3_DANG_TOML/sidra.toml" ] || { echo "FAIL [r3_p1_3_dangling_toml_removed]: symlink removed" >&2; exit 1; }
+if [ -e "$R3_DANG_TOML/src" ] || [ -e "$R3_DANG_TOML/tests" ] || [ -e "$R3_DANG_TOML/.git" ]; then
+    echo "FAIL [r3_p1_3_dangling_toml_side_effects]: created dependent dirs/git on failed init" >&2
+    exit 1
+fi
+
+R3_DANG_LIB="$TMP_DIR/r3_dang_lib"
+mkdir -p "$R3_DANG_LIB/src"
+ln -s ../../missing.sdr "$R3_DANG_LIB/src/r3_dang_lib.sdr"
+if "$SIDRA_ABS" init --lib "$R3_DANG_LIB" >/dev/null 2>&1; then
+    echo "FAIL [r3_p1_3_dangling_lib]: sidra init --lib must reject dangling library entry symlink" >&2
+    exit 1
+fi
+[ -L "$R3_DANG_LIB/src/r3_dang_lib.sdr" ] || { echo "FAIL [r3_p1_3_dangling_lib_removed]: symlink removed" >&2; exit 1; }
+if [ -e "$R3_DANG_LIB/tests/spec.sdr" ] || [ -e "$R3_DANG_LIB/sidra.toml" ]; then
+    echo "FAIL [r3_p1_3_dangling_lib_side_effects]: created manifest/spec.sdr for blocked lib entry" >&2
+    exit 1
+fi
+
+R3_DANG_MAIN="$TMP_DIR/r3_dang_main"
+mkdir -p "$R3_DANG_MAIN/src"
+ln -s ../../missing.sdr "$R3_DANG_MAIN/src/main.sdr"
+if "$SIDRA_ABS" init "$R3_DANG_MAIN" >/dev/null 2>&1; then
+    echo "FAIL [r3_p1_3_dangling_main]: sidra init must reject dangling src/main.sdr symlink" >&2
+    exit 1
+fi
+[ -L "$R3_DANG_MAIN/src/main.sdr" ] || { echo "FAIL [r3_p1_3_dangling_main_removed]: symlink removed" >&2; exit 1; }
+
+# R3 P2-2: POSIX FIFO at optional AGENTS.md must be preserved cleanly without failing inspect
+R3_FIFO_DIR="$TMP_DIR/r3_fifo"
+mkdir -p "$R3_FIFO_DIR"
+mkfifo "$R3_FIFO_DIR/AGENTS.md"
+"$SIDRA_ABS" init "$R3_FIFO_DIR" >/dev/null
+[ -p "$R3_FIFO_DIR/AGENTS.md" ] || { echo "FAIL [r3_p2_2_fifo]: FIFO AGENTS.md was modified or removed" >&2; exit 1; }
+
 # Library starter kit + P1-5 re-run preserves existing library entry & diagnostics
 LIB_DIR="$TMP_DIR/starter_lib"
 "$SIDRA_ABS" init --lib "$LIB_DIR" >/dev/null
@@ -576,36 +698,79 @@ PASS=$((PASS + 1))
 
 # ============================================================================
 # 3. Persistent negative mutants for verified fmt / init / LSP kernels
+#    (Runs unmutated positive baseline first, mutates strictly inside body,
+#     and asserts `error[verify]` for the target function.)
 # ============================================================================
 if command -v z3 >/dev/null 2>&1 || command -v bitwuzla >/dev/null 2>&1; then
     REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
     "$PYTHON" - "$SIDRA_ABS" "$REPO_ROOT" << 'PY'
-import pathlib, subprocess, sys, tempfile
+import pathlib, re, subprocess, sys, tempfile
 
 sidra = sys.argv[1]
 root = pathlib.Path(sys.argv[2])
-cases = [
-    ("src/fmt/kernel.sdr", "    && !newlineSensitive\n", "", "shouldFoldLeadingLBrace", "fmt_nl_guard"),
-    ("src/fmt/kernel.sdr", "    && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
-    ("src/fmt/kernel.sdr", "    && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
-    ("src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing\n", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
-    ("src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
-    ("src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
-    ("src/pkg/init_kernel.sdr", "&& !hasExistingDiscoverableTest ", "", "shouldCreateStarterTest", "init_test_existing"),
-    ("src/pkg/init_kernel.sdr", "&& testDiscoveryOk", "", "shouldCreateStarterTest", "init_test_discovery_ok"),
-    ("src/pkg/init_kernel.sdr", "else if (code == 3) FekSymlink", "else if (code == 3) FekMissing", "classifyLstatKind", "init_lstat_symlink"),
-    ("src/lsp/protocol.sdr", "else if (b == 13 || b == 10) (1, line + 1, 0)", "else if (b == 10) (1, line + 1, 0)", "lspAdvancePosStep", "lsp_cr_newline"),
-]
+
+def extract_fn(src: str, fn_name: str) -> str:
+    m = re.search(rf"pub verified def {re.escape(fn_name)}\(", src)
+    assert m, f"missing function {fn_name}"
+    start = m.start()
+    nxt = re.search(r"\n(?:pub |///|def )", src[m.end():])
+    end = m.end() + nxt.start() if nxt else len(src)
+    return src[start:end]
+
+def mutate_body_only(src: str, fn_name: str, needle: str, repl: str) -> str:
+    m = re.search(rf"pub verified def {re.escape(fn_name)}\(", src)
+    assert m, f"missing function {fn_name}"
+    eq_pos = src.find("\n=", m.start())
+    assert eq_pos >= 0, f"missing body marker for {fn_name}"
+    nxt = re.search(r"\n(?:pub |///|def )", src[eq_pos + 2:])
+    end = eq_pos + 2 + nxt.start() if nxt else len(src)
+    body = src[eq_pos:end]
+    assert needle in body, f"mutant needle not in body of {fn_name}: {needle!r}"
+    return src[:eq_pos] + body.replace(needle, repl, 1) + src[end:]
+
 with tempfile.TemporaryDirectory() as td:
-    for rel, needle, repl, fn, label in cases:
-        raw = (root / rel).read_text(encoding="utf-8")
-        mut = raw.replace(needle, repl, 1)
-        assert mut != raw, f"mutant needle missing for {label}"
-        mp = pathlib.Path(td) / f"{label}.sdr"
+    td_p = pathlib.Path(td)
+    proto_src = (root / "src/lsp/protocol.sdr").read_text(encoding="utf-8")
+    lsp_step_standalone = extract_fn(proto_src, "lspAdvancePosStep") + "\n"
+    lsp_pos_file = td_p / "lsp_step_only.sdr"
+    lsp_pos_file.write_text(lsp_step_standalone, encoding="utf-8")
+
+    # Unmutated positive baselines in exact same invocation mode.
+    for path, fn in [
+        (root / "src/fmt/kernel.sdr", "shouldFoldLeadingLBrace"),
+        (root / "src/pkg/init_kernel.sdr", "classifyLstatKind"),
+        (root / "src/pkg/init_kernel.sdr", "classifyRequiredPath"),
+        (root / "src/pkg/init_kernel.sdr", "shouldInstallPreCommitHook"),
+        (root / "src/pkg/init_kernel.sdr", "shouldCreateStarterTest"),
+        (lsp_pos_file, "lspAdvancePosStep"),
+    ]:
+        ok = subprocess.run([sidra, "verify", "--no-cache", "--no-project", "--fn", fn, str(path)], capture_output=True, text=True)
+        assert ok.returncode == 0, f"positive baseline failed for {fn}:\n{ok.stdout}\n{ok.stderr}"
+
+    cases = [
+        (root / "src/fmt/kernel.sdr", "    && !newlineSensitive\n", "", "shouldFoldLeadingLBrace", "fmt_nl_guard"),
+        (root / "src/fmt/kernel.sdr", "    && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
+        (root / "src/fmt/kernel.sdr", "    && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
+        (root / "src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
+        (root / "src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
+        (root / "src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
+        (root / "src/pkg/init_kernel.sdr", "&& !hasExistingDiscoverableTest ", "", "shouldCreateStarterTest", "init_test_existing"),
+        (root / "src/pkg/init_kernel.sdr", "&& testDiscoveryOk", "", "shouldCreateStarterTest", "init_test_discovery_ok"),
+        (root / "src/pkg/init_kernel.sdr", "else if (code == 3 || code == 4) FekSymlink", "else if (code == 3 || code == 4) FekMissing", "classifyLstatKind", "init_lstat_symlink"),
+        (root / "src/pkg/init_kernel.sdr", "else if (kind == FekMissing && writeCreated) RpsCreated", "else if (kind == FekMissing) RpsCreated", "classifyRequiredPath", "init_required_created"),
+        (lsp_pos_file, "else if (b == 13 || b == 10) (1, line + 1, 0)", "else if (b == 10) (1, line + 1, 0)", "lspAdvancePosStep", "lsp_cr_newline"),
+    ]
+    for src_path, needle, repl, fn, label in cases:
+        raw = src_path.read_text(encoding="utf-8")
+        mut = mutate_body_only(raw, fn, needle, repl)
+        mp = td_p / f"{label}.sdr"
         mp.write_text(mut, encoding="utf-8")
         r = subprocess.run([sidra, "verify", "--no-cache", "--no-project", "--fn", fn, str(mp)], capture_output=True, text=True)
-        assert r.returncode != 0, f"mutant {label} unexpectedly passed!\n{r.stdout}\n{r.stderr}"
-print("PASS [kernel_mutants]: 10/10 negative mutants refuted")
+        combined = r.stdout + r.stderr
+        assert r.returncode != 0 and "error[verify]" in combined and fn in combined and "error[import]" not in combined, (
+            f"mutant {label} did not trigger error[verify] for {fn} (rc={r.returncode}):\n{combined}"
+        )
+print("PASS [kernel_mutants]: 11/11 body-only negative mutants triggered error[verify]")
 PY
     PASS=$((PASS + 1))
 fi
