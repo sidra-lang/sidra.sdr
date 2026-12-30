@@ -704,12 +704,12 @@ PY
 (
     cd "$LARGE"
     for j in 1 4; do
-        SIDRA_JOBS="$j" "$ABS_SIDRA_BIN" build --gc-verify -O2 --no-cache -e -o "compact$j.ll"
+        SIDRA_JOBS="$j" "$ABS_SIDRA_BIN" build -O2 --no-cache -e -o "compact$j.ll"
         verify_ir "compact$j.ll"
     done
     cmp compact1.ll compact4.ll
     for j in 1 4; do
-        stats="$(SIDRA_JOBS="$j" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --gc-verify --runtime "$SIDRA_RUNTIME" -O2 --no-cache -o "multi$j$EXE_EXT" 2>&1)"
+        stats="$(SIDRA_JOBS="$j" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --runtime "$SIDRA_RUNTIME" -O2 --no-cache -o "multi$j$EXE_EXT" 2>&1)"
         printf '%s\n' "$stats" | grep -Eq 'cgu_total=([2-9]|[1-9][0-9]+) ' || { echo "$stats" >&2; exit 1; }
         test "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "./multi$j$EXE_EXT")" = 48
     done

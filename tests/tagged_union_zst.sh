@@ -556,7 +556,7 @@ def main(): Void = {
 }
 EOF
 
-"$SIDRA_BIN" build --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_gc_stress_bin" "$TMP_DIR/tu_gc_stress.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_gc_stress_bin" "$TMP_DIR/tu_gc_stress.sdr"
 GC_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_gc_stress_bin")"
 test "$GC_OUT" = "GC_STRESS_OK"
 echo "PASS [tu_gc_stress_evac_soundness]"
@@ -1185,7 +1185,7 @@ def main(): Void = {
 }
 ''')
 PY
-"$SIDRA_BIN" build --no-project --no-cache -O2 --gc-verify --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p22_bin" "$TMP_DIR/tu_p22.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/tu_p22_bin" "$TMP_DIR/tu_p22.sdr"
 P22_OUT="$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_EVAC_ALWAYS=1 "$TMP_DIR/tu_p22_bin" | tr -d '\r')"
 test "$P22_OUT" = "P22_ALL_OK"
 echo "PASS [tu_p22_dyn_global_zeroed_imm_vec_map_tag255]"

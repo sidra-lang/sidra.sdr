@@ -7,11 +7,6 @@
 #include <string.h>
 #include <setjmp.h>
 
-/* The collector scans the full register snapshot. Clear bytes that setjmp
- * may leave untouched (e.g. the saved signal mask after glibc _setjmp). */
-#define SDR_ZERO_JMPBUF(jbp) ((void)memset((void *)(jbp), 0, sizeof(jmp_buf)))
-/* `SDR_SAVE_REGS(jb)` evaluates `jb` exactly once (via `&(jb)`); `jb` must be a `jmp_buf` lvalue. */
-
 #if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -34,11 +29,6 @@ typedef DWORD sdr_thread_id_t;
 typedef DWORD sdr_tls_key_t;
 
 #define SDR_TLS_DTOR_CC WINAPI
-#define SDR_SAVE_REGS(jb) do {                                            \
-    jmp_buf *_sdr_jbp = &(jb);                                            \
-    SDR_ZERO_JMPBUF(_sdr_jbp);                                            \
-    (void)setjmp(*_sdr_jbp);                                              \
-} while (0)
 
 static inline void sdr_mutex_init(sdr_mutex_t *m) { InitializeSRWLock(m); }
 static inline void sdr_mutex_destroy(sdr_mutex_t *m) { (void)m; }
@@ -195,34 +185,6 @@ typedef pthread_t sdr_thread_id_t;
 typedef pthread_key_t sdr_tls_key_t;
 
 #define SDR_TLS_DTOR_CC
-#if defined(__x86_64__)
-/* On Linux x86_64 glibc, `_setjmp` applies `PTR_MANGLE` to `%rbp`, which hides a live
- * heap pointer in `%rbp` whenever a small safepoint wrapper omits a frame-pointer spill.
- * Keep `_setjmp` for its `returns_twice` register-spill barrier, then record the raw
- * unmangled SysV callee-saved GPRs in the first 6 words of `jb` (never `longjmp`'d). */
-#define SDR_SAVE_REGS(jb) do {                                            \
-    jmp_buf *_sdr_jbp = &(jb);                                            \
-    void *_sdr_jb = (void *)_sdr_jbp;                                     \
-    SDR_ZERO_JMPBUF(_sdr_jbp);                                            \
-    (void)_setjmp(*_sdr_jbp);                                             \
-    __asm__ volatile(                                                     \
-        "movq %%rbx,  0(%0)\n\t"                                          \
-        "movq %%rbp,  8(%0)\n\t"                                          \
-        "movq %%r12, 16(%0)\n\t"                                          \
-        "movq %%r13, 24(%0)\n\t"                                          \
-        "movq %%r14, 32(%0)\n\t"                                          \
-        "movq %%r15, 40(%0)\n\t"                                          \
-        :                                                                 \
-        : "r"(_sdr_jb)                                                    \
-        : "memory");                                                      \
-} while (0)
-#else
-#define SDR_SAVE_REGS(jb) do {                                            \
-    jmp_buf *_sdr_jbp = &(jb);                                            \
-    SDR_ZERO_JMPBUF(_sdr_jbp);                                            \
-    (void)_setjmp(*_sdr_jbp);                                             \
-} while (0)
-#endif
 
 static inline void sdr_mutex_init(sdr_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static inline void sdr_mutex_destroy(sdr_mutex_t *m) { pthread_mutex_destroy(m); }
