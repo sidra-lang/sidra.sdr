@@ -47,6 +47,10 @@ extern ptr def callMtClearContFn(
 
 def gRcCycleBudget(): Cell Int = __rtGlobal("__sdr_rc_cycle_budget")
 def gRcCycleThreshold(): Cell Int = __rtGlobal("__sdr_rc_cycle_threshold")
+def gRcMtCycleBaseThreshold(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_base_thresh")
+def gRcMtCycleHighWater(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_high_water")
+def gRcMtCycleCollecting(): Cell Int32 = __rtGlobal("__sdr_rc_mt_cc_collecting")
+def gRcConcCycleMirror(): Cell Int = __rtGlobal("__sdr_rc_conc_cycle_mirror")
 def gRcCyclesCollectedCount(): Cell Int = __rtGlobal("__sdr_rc_cycles_collected_count")
 def gRcCycleCfgInited(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_cfg_inited")
 def gRcHooksBound(): Cell Int32 = __rtGlobal("__sdr_rc_hooks_bound")
@@ -60,8 +64,13 @@ def rcCycleConfigInitOnce(): Void = {
     let initThresh =
         if (envGetI64("SIDRA_RC_CC_THRESHOLD", envVal)) rcCycleThresholdClamp(@envVal)
         else rcCycleDefaultThreshold();
+    let initMtThresh =
+        if (envGetI64("SIDRA_RC_MT_CC_THRESHOLD", envVal)) rcMtCycleThresholdClamp(@envVal)
+        else rcMtCycleDefaultThreshold();
     __rtAtomicStore(gRcCycleBudget(), initBudget, rcOrdRelaxed());
     __rtAtomicStore(gRcCycleThreshold(), initThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCycleBaseThreshold(), initMtThresh, rcOrdRelaxed());
+    __rtAtomicStore(gRcMtCycleHighWater(), initMtThresh, rcOrdRelaxed());
     __rtAtomicStore(gRcCycleCfgInited(), 1i32, rcOrdRelease())
 }
 
@@ -69,6 +78,20 @@ def rcCycleEnsureConfig(): Void =
     if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) == 0i32) {
         c_static_once(2i32, __rtFnPtr(rcCycleConfigInitOnce))
     }
+
+def rcGetMtCycleBaseThreshold(): Int = {
+    rcCycleEnsureConfig();
+    rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()))
+}
+
+def rcMtTotalRootCount(): Int = {
+    let concCnt = __rtAtomicLoad(gRcConcCycleMirror(), rcOrdAcquire());
+    let mtCnt = rcMtCycleCount();
+    let cPos = if (concCnt > 0) concCnt else 0;
+    let mPos = if (mtCnt > 0) mtCnt else 0;
+    let sum = cPos + mPos;
+    if (sum < 0) 1073741824 else if (sum > 1073741824) 1073741824 else sum
+}
 
 pub def rcGetCycleBudget(): Int = {
     rcCycleEnsureConfig();
@@ -528,6 +551,8 @@ pub def rcCollectCyclesLocal(t: Cell RcThreadState, fullCollect: Bool): Int = {
                 thAfter, bgAfter, remAfter,
                 totalScanBlackSteps, totalLogicalWhite
             );
+        t.cycle_last_excess_live <-
+            if (pass > 0 && totalScanBlackSteps > totalLogicalWhite * 4) 1i32 else 0i32;
         if (totalReclaimed > 0) {
             let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), totalReclaimed, rcOrdRelaxed());
             ()
@@ -626,24 +651,6 @@ pub def rcDetachThreadQueuesHook(t: Cell RcThreadState): Void = {
     rcQuiesceThreadQueues(t);
     rcDropFreeCachedChunks(t);
     rcPurpleFreeBuf(t)
-}
-
-def rcBindRuntimeHooksOnce(): Void = {
-    rcDropEnsureConfig();
-    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
-    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
-    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
-    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
-}
-
-pub def rcEnsureRuntimeHooks(): Void =
-    if (__rtExpect(__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32, false)) {
-        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
-    }
-
-pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
-    rcEnsureRuntimeHooks();
-    rcPossibleRootImpl(payloadOpt)
 }
 
 // Swap a migrating Fiber's ST purple-candidate buffer AND pacing state (`purple_new_since_cc`,
@@ -1371,7 +1378,7 @@ def rcCollectMtGraphImpl(
                                         && @__rtIndex(compBroke, ufFind(wi)) == 0
                                         && rcMtCycleCanDirectFreeDesc(i32ToInt(@nd.desc_id))) {
                                         let p = __rtIntToPtr(@nd.addr);
-                                        rcMtCycleUnregisterLocked(p);
+                                        let _ = rcMtCycleUnregisterLocked(p);
                                         nd.in_dead_free <- 1i32;
                                         rcWorkPush(deadWs, p);
                                         let pn0 = @pinWs.len;
@@ -1485,16 +1492,166 @@ def rcCollectMtCellCyclesStandalone(): Int = {
     rcCollectMtGraphImpl(false, z, z, z, z, z, z)
 }
 
+def rcRunMtCycleCollect(blocking: Bool): Int = {
+    rcCycleEnsureConfig();
+    let t = rcGetTls();
+    if (@t.mt_cycle_collecting != 0i32) 0
+    else if (!blocking && (@t.drop_draining != 0i32 || @t.cycle_collecting != 0i32)) 0
+    else {
+        let acquired =
+            if (!blocking) {
+                __rtAtomicCas(gRcMtCycleCollecting(), 0i32, 1i32, rcOrdAcqRel(), rcOrdAcquire())
+            } else {
+                let got = cell false;
+                for () {
+                    if (!@got) {
+                        if (__rtAtomicCas(gRcMtCycleCollecting(), 0i32, 1i32, rcOrdAcqRel(), rcOrdAcquire())) {
+                            got <- true
+                        } else {
+                            c_thread_yield()
+                        };
+                        continue()
+                    }
+                };
+                true
+            };
+        if (!acquired) 0
+        else {
+            t.mt_cycle_collecting <- 1i32;
+            let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
+            let mtReclaimed =
+                if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
+                else rcCollectMtCellCyclesStandalone();
+            let liveRoots = rcMtTotalRootCount();
+            let nextHw = rcMtCycleHighWaterAfterCollect(rcGetMtCycleBaseThreshold(), liveRoots);
+            __rtAtomicStore(gRcMtCycleHighWater(), nextHw, rcOrdRelease());
+            t.mt_cycle_collecting <- 0i32;
+            __rtAtomicStore(gRcMtCycleCollecting(), 0i32, rcOrdRelease());
+            if (mtReclaimed > 0) {
+                let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), mtReclaimed, rcOrdRelaxed());
+                ()
+            };
+            mtReclaimed
+        }
+    }
+}
+
+pub def rcMtShrinkHighWaterIfNeeded(): Void =
+    if (__rtAtomicLoad(gRcCycleCfgInited(), rcOrdAcquire()) != 0i32) {
+        let base = rcMtCycleThresholdClamp(__rtAtomicLoad(gRcMtCycleBaseThreshold(), rcOrdRelaxed()));
+        let curRoots = rcMtTotalRootCount();
+        let curHw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+        if (curHw >= base && curHw <= 1074790400) {
+            let nextHw = rcMtCycleHighWaterOnShrink(base, curRoots, curHw);
+            if (nextHw < curHw) {
+                let _ = __rtAtomicCas(gRcMtCycleHighWater(), curHw, nextHw, rcOrdAcqRel(), rcOrdRelaxed());
+                ()
+            }
+        }
+    }
+
+pub def rcMaybeAutoCollectMt(): Void = {
+    rcCycleEnsureConfig();
+    let total = rcMtTotalRootCount();
+    let hwRaw = __rtAtomicLoad(gRcMtCycleHighWater(), rcOrdAcquire());
+    let hw = if (hwRaw >= 1) hwRaw else 1;
+    let isCol = __rtAtomicLoad(gRcMtCycleCollecting(), rcOrdAcquire()) != 0i32;
+    let (drpDrn, stCol, mtCol) = match @tlsRcThreadState() {
+        Some(t) -> (@t.drop_draining != 0i32, @t.cycle_collecting != 0i32, @t.mt_cycle_collecting != 0i32),
+        None -> (false, false, false),
+    };
+    if (!mtCol && rcMtCycleShouldAutoTrigger(total, hw, isCol, drpDrn, stCol)) {
+        let _ = rcRunMtCycleCollect(false);
+        ()
+    }
+}
+
+def rcBindRuntimeHooksOnce(): Void = {
+    rcDropEnsureConfig();
+    rcCycleEnsureConfig();
+    __rtAtomicStore(gRcDropAllocStepHook(), rcFnPtrToAddr(__rtFnPtr(rcDropOnAllocSlowHook)), rcOrdRelease());
+    __rtAtomicStore(gRcDetachQueuesHook(), rcFnPtrToAddr(__rtFnPtr(rcDetachThreadQueuesHook)), rcOrdRelease());
+    __rtAtomicStore(gRcPossibleRootHook(), rcFnPtrToAddr(__rtFnPtr(rcPossibleRootImpl)), rcOrdRelease());
+    __rtAtomicStore(gRcMtAutoCheckHook(), rcFnPtrToAddr(__rtFnPtr(rcMaybeAutoCollectMt)), rcOrdRelease());
+    __rtAtomicStore(gRcMtShrinkHook(), rcFnPtrToAddr(__rtFnPtr(rcMtShrinkHighWaterIfNeeded)), rcOrdRelease());
+    __rtAtomicStore(gRcHooksBound(), 1i32, rcOrdRelease())
+}
+
+pub def rcEnsureRuntimeHooks(): Void =
+    if (__rtExpect(__rtAtomicLoad(gRcHooksBound(), rcOrdAcquire()) == 0i32, false)) {
+        c_static_once(4i32, __rtFnPtr(rcBindRuntimeHooksOnce))
+    }
+
+pub extern "rc_possible_root" def rt_rc_possible_root(payloadOpt: Option Ptr): Void = {
+    rcEnsureRuntimeHooks();
+    rcPossibleRootImpl(payloadOpt)
+}
+
+pub extern "rc_mt_note_conc_root_added" def rt_rc_mt_note_conc_root_added(): Void = {
+    rcEnsureRuntimeHooks();
+    let _ = __rtAtomicFetchAdd(gRcConcCycleMirror(), 1, rcOrdAcqRel());
+    rcMaybeAutoCollectMt()
+}
+
+pub extern "rc_mt_note_conc_root_removed" def rt_rc_mt_note_conc_root_removed(): Void = {
+    let _ = __rtAtomicFetchAdd(gRcConcCycleMirror(), -1, rcOrdAcqRel());
+    rcMtShrinkHighWaterIfNeeded()
+}
+
+pub extern "rc_thread_idle_reclaim" def rt_rc_thread_idle_reclaim(fullCycles: Int32): Void = {
+    rcEnsureRuntimeHooks();
+    match @tlsRcThreadState() {
+        Some(t) -> {
+            if (@t.drop_q_len > 0) {
+                let _ = rcDropDrainAll(t);
+                ()
+            };
+            if (@t.purple_len > 0) {
+                if (fullCycles != 0i32) {
+                    let _ = rcCollectCyclesLocal(t, true);
+                    if (@t.drop_q_len > 0) {
+                        let _ = rcDropDrainAll(t);
+                        ()
+                    }
+                } else {
+                    let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
+                    let nSince =
+                        if (@t.purple_new_since_cc < 0) 0
+                        else if (@t.purple_new_since_cc > rcCycleMaxBudget()) rcCycleMaxBudget()
+                        else @t.purple_new_since_cc;
+                    let nWait =
+                        if (@t.cycle_next_wait < 0) 0
+                        else if (@t.cycle_next_wait > rcCycleMaxBudget()) rcCycleMaxBudget()
+                        else @t.cycle_next_wait;
+                    let dqLen = if (@t.drop_q_len > 0) @t.drop_q_len else 0;
+                    let lastExcess = @t.cycle_last_excess_live != 0i32;
+                    if (rcCycleShouldIdleStep(pLen, nSince, nWait, lastExcess, @t.cycle_collecting != 0i32, @t.drop_draining != 0i32, dqLen)) {
+                        let _ = rcCollectCyclesLocal(t, false);
+                        if (@t.drop_q_len > 0) {
+                            let _ = rcDropDrainAll(t);
+                            ()
+                        }
+                    }
+                }
+            };
+            rcMaybeAutoCollectMt();
+            if (@t.drop_q_len > 0) {
+                let _ = rcDropDrainAll(t);
+                ()
+            };
+            rcTrimLocalPages(t)
+        },
+        None -> rcMaybeAutoCollectMt(),
+    }
+}
+
 pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
     rcEnsureRuntimeHooks();
     let stReclaimed = match @tlsRcThreadState() {
         Some(t) -> rcCollectCyclesLocal(t, true),
         None -> 0,
     };
-    let concHook = __rtAtomicLoad(gRcConcCycleHookAddr(), rcOrdAcquire());
-    let mtReclaimed =
-        if (concHook != 0) callRcConcCycleHook(__rtIntToPtr(concHook))
-        else rcCollectMtCellCyclesStandalone();
+    let mtReclaimed = rcRunMtCycleCollect(true);
     let extraSt =
         if (mtReclaimed > 0) {
             match @tlsRcThreadState() {
@@ -1505,10 +1662,6 @@ pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
                 None -> 0,
             }
         } else 0;
-    if (mtReclaimed > 0) {
-        let _ = __rtAtomicFetchAdd(gRcCyclesCollectedCount(), mtReclaimed, rcOrdRelaxed());
-        ()
-    };
     stReclaimed + mtReclaimed + extraSt
 }
 

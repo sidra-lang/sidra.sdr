@@ -17,7 +17,9 @@ use rt_externs.*
 use rc_types.*
 use rc_types.kernel.*
 use rc_cycle_kernel.{rcMetaUnpackBufferedK, rcMetaUnpackColor, rcMetaUnpackMayCycle}
-use rc_alloc.{gRcMtActiveCount, rcUnbufferFromTlsPurple, rt_rc_mt_active_inc}
+use rc_alloc.{gRcMtActiveCount, rcUnbufferFromTlsPurple, rt_rc_mt_active_inc, gRcMtAutoCheckHook, gRcMtShrinkHook}
+
+extern ptr def callRcMtZeroArgHook(fn: Ptr): Void
 
 extern ptr def callRcVisitChildrenFn(
     fn: Ptr,
@@ -276,13 +278,14 @@ def gRcMtSlotMutVer(): Cell Int = __rtGlobal("__sdr_rc_mt_slot_mut_ver")
 pub def rcMtCycleCount(): Int =
     __rtAtomicLoad(gRcMtRootsLen(), rcOrdAcquire())
 
-pub def rcMtCycleRegister(p: Ptr): Void = {
+pub def rcMtCycleRegister(p: Ptr): Bool = {
     let addr = __rtPtrToInt(p);
-    if (addr == 0) ()
+    if (addr == 0) false
     else {
         c_mutex_lock(muRcMtCycle());
-        let len = @gRcMtRootsLen();
+        let len = __rtAtomicLoad(gRcMtRootsLen(), rcOrdRelaxed());
         let found = cell false;
+        let inserted = cell false;
         match @gRcMtRootsItems() {
             Some(arr) -> {
                 for (i = 0) {
@@ -322,23 +325,25 @@ pub def rcMtCycleRegister(p: Ptr): Void = {
             match @gRcMtRootsItems() {
                 Some(arr) if (len < @gRcMtRootsCap()) -> {
                     __rtIndex(arr, len) <- addr;
-                    __rtAtomicStore(gRcMtRootsLen(), len + 1, rcOrdRelease())
+                    __rtAtomicStore(gRcMtRootsLen(), len + 1, rcOrdRelease());
+                    inserted <- true
                 },
                 _ -> (),
             }
         };
-        c_mutex_unlock(muRcMtCycle())
+        c_mutex_unlock(muRcMtCycle());
+        @inserted
     }
 }
 
-pub def rcMtCycleUnregisterLocked(p: Ptr): Void =
-    if (__rtAtomicLoad(gRcMtRootsLen(), rcOrdAcquire()) <= 0) ()
+pub def rcMtCycleUnregisterLocked(p: Ptr): Bool =
+    if (__rtAtomicLoad(gRcMtRootsLen(), rcOrdAcquire()) <= 0) false
     else {
         let addr = __rtPtrToInt(p);
-        let len = @gRcMtRootsLen();
+        let len = __rtAtomicLoad(gRcMtRootsLen(), rcOrdRelaxed());
+        let done = cell false;
         match @gRcMtRootsItems() {
             Some(arr) -> {
-                let done = cell false;
                 for (i = 0) {
                     if (i < len && !@done) {
                         if (@__rtIndex(arr, i) == addr) {
@@ -353,18 +358,27 @@ pub def rcMtCycleUnregisterLocked(p: Ptr): Void =
                 }
             },
             None -> (),
-        }
+        };
+        @done
     }
 
-pub extern "rc_mt_cycle_unregister_locked" def rt_rc_mt_cycle_unregister_locked(p: Ptr): Void =
-    rcMtCycleUnregisterLocked(p)
+pub extern "rc_mt_cycle_unregister_locked" def rt_rc_mt_cycle_unregister_locked(p: Ptr): Void = {
+    let _ = rcMtCycleUnregisterLocked(p);
+    ()
+}
 
 pub def rcMtCycleUnregister(p: Ptr): Void =
     if (__rtAtomicLoad(gRcMtRootsLen(), rcOrdAcquire()) <= 0) ()
     else {
         c_mutex_lock(muRcMtCycle());
-        rcMtCycleUnregisterLocked(p);
-        c_mutex_unlock(muRcMtCycle())
+        let removed = rcMtCycleUnregisterLocked(p);
+        c_mutex_unlock(muRcMtCycle());
+        if (removed) {
+            let shrinkHook = __rtAtomicLoad(gRcMtShrinkHook(), rcOrdAcquire());
+            if (shrinkHook != 0) {
+                callRcMtZeroArgHook(__rtIntToPtr(shrinkHook))
+            }
+        }
     }
 
 // Snapshot all currently registered MT `mayCycle` roots into a newly allocated buffer (caller frees).
@@ -707,6 +721,7 @@ pub def rcMarkMtInternal(payloadOpt: Option Ptr): Void =
                     ws.cap <- 64;
                     ws.on_heap <- 0i32;
                     rcWorkPush(ws, root);
+                    let registeredAny = cell false;
                     for () {
                         if (@ws.len > 0) {
                             let topIdx = @ws.len - 1;
@@ -723,7 +738,9 @@ pub def rcMarkMtInternal(payloadOpt: Option Ptr): Void =
                                 let mtRc = rcStepUpgradeMt(rc);
                                 rcStoreCountRelease(cur, mtRc);
                                 if (rcMetaUnpackMayCycle(meta)) {
-                                    rcMtCycleRegister(cur)
+                                    if (rcMtCycleRegister(cur)) {
+                                        registeredAny <- true
+                                    }
                                 };
                                 let descId = rcLoadDescId(cur);
                                 rcPushChildren(ws, cur, descId)
@@ -731,7 +748,13 @@ pub def rcMarkMtInternal(payloadOpt: Option Ptr): Void =
                             continue()
                         }
                     };
-                    rcWorkFree(ws)
+                    rcWorkFree(ws);
+                    if (@registeredAny) {
+                        let checkHook = __rtAtomicLoad(gRcMtAutoCheckHook(), rcOrdAcquire());
+                        if (checkHook != 0) {
+                            callRcMtZeroArgHook(__rtIntToPtr(checkHook))
+                        }
+                    }
                 }
             }
         },

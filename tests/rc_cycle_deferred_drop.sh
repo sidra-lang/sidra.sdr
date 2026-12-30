@@ -972,3 +972,181 @@ check_ext_unpin disabled   "disabled:1/67108865/0->0/0/1"
 check_ext_unpin race_eq    "race_eq:0/0/1->0/0/1"
 check_ext_unpin race_above "race_above:0/0/1->0/0/1"
 echo "PASS [w5_ext_unpin_soft_limit]: below/eq/above/disabled/race_eq/race_above all verified"
+
+# ---------------------------------------------------------------------------
+# Case 12: Automatic MT cycle collection, worker/actor idle ST cycle reclaim,
+#          and parked-worker / cross-class 4 MiB RcSegment reclamation
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/w5_mt_auto_reclaim.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushStr, bytesToString}
+use std.conc.{spawn, await, chanNew, chanSend, chanRecv, mvarEmpty, mvarPut, actorSpawn, actorAsk, actorStop}
+use sys.time.sleepMs
+use sys.rc
+
+data MvCycle {
+    payload: String,
+    mv: MVar (Option MvCycle),
+}
+
+data ChCycle {
+    payload: String,
+    ch: Chan (Option ChCycle),
+}
+
+data LocalCycle {
+    payload: String,
+    next: Cell (Option LocalCycle),
+}
+
+def make32K(): String = {
+    let b = bytesNew();
+    for (i = 0) {
+        if (i < 512) {
+            bytesPushStr(b, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            continue(i + 1)
+        }
+    };
+    bytesToString(b)
+}
+
+def main(): Void = {
+    // 1. 400 MVar cycles (~19 MB raw) without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 400) {
+            let mv: MVar (Option MvCycle) = mvarEmpty();
+            let h = MvCycle { payload: make32K(), mv: mv };
+            mvarPut(mv, Some(h));
+            continue(i + 1)
+        }
+    };
+    let liveMvKb = sys.rc.liveBytes() / 1024;
+    if (liveMvKb > 5000) panic("MVar auto-collect failed: liveKb=" + intToStr(liveMvKb));
+
+    // 2. 250 Chan cycles (~12 MB raw) without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 250) {
+            let ch: Chan (Option ChCycle) = chanNew(2);
+            let h = ChCycle { payload: make32K(), ch: ch };
+            let _ = chanSend(ch, Some(h));
+            continue(i + 1)
+        }
+    };
+    let liveChKb = sys.rc.liveBytes() / 1024;
+    if (liveChKb > 5000) panic("Chan auto-collect failed: liveKb=" + intToStr(liveChKb));
+
+    // 3. 200 MT-promoted Cell cycles via pin/unpin without any explicit collectCycles()
+    for (i = 0) {
+        if (i < 200) {
+            let c1 = LocalCycle { payload: make32K(), next: cell None };
+            let c2 = LocalCycle { payload: "peer", next: cell Some(c1) };
+            c1.next <- Some(c2);
+            let h = sys.rc.pin(c1);
+            sys.rc.unpin(h);
+            continue(i + 1)
+        }
+    };
+    let livePinKb = sys.rc.liveBytes() / 1024;
+    if (livePinKb > 6000) panic("MT-pinned Cell auto-collect failed: liveKb=" + intToStr(livePinKb));
+
+    // 4. 200 spawn() tasks creating local ST Cell + closure cycles (poolWorkerMain idle reclaim)
+    let spTasks = for (i = 0, acc = Nil) {
+        if (i < 200) {
+            let t = spawn(() -> {
+                let c = LocalCycle { payload: make32K(), next: cell None };
+                c.next <- Some(c);
+                let cb: Cell (Option (() -> Void)) = cell None;
+                let s = make32K();
+                cb <- Some(() -> { let _ = strLen(s); match @cb { Some(_) -> (), None -> () } });
+                ()
+            });
+            continue(i + 1, Cons(t, acc))
+        } else acc
+    };
+    for (cur = spTasks) {
+        match cur {
+            Nil -> (),
+            Cons(t, rest) -> { let _ = await(t); continue(rest) },
+        }
+    };
+    sleepMs(100);
+    let liveSpKb = sys.rc.liveBytes() / 1024;
+    if (liveSpKb > 6000) panic("spawn worker idle cycle reclaim failed: liveKb=" + intToStr(liveSpKb));
+
+    // 5. Long-lived Actor creating local ST cycles in handlers while staying alive
+    let act = actorSpawn(() -> cell 0);
+    for (i = 0) {
+        if (i < 150) {
+            let _ = actorAsk(act, (st) -> {
+                st <- @st + 1;
+                let c = LocalCycle { payload: make32K(), next: cell None };
+                c.next <- Some(c);
+                @st
+            });
+            continue(i + 1)
+        }
+    };
+    sleepMs(100);
+    let liveActKb = sys.rc.liveBytes() / 1024;
+    if (liveActKb > 6000) panic("actor idle cycle reclaim failed: liveKb=" + intToStr(liveActKb));
+    actorStop(act);
+
+    // 6. Parked core workers cross-thread remote_free 4 MiB RcSegment reclamation
+    let chSeg = chanNew(32);
+    let segTasks = for (w = 0, acc = Nil) {
+        if (w < 6) {
+            let wid = w;
+            let t = spawn(() -> {
+                let lst = cell Nil;
+                for (i = 0) {
+                    if (i < 50000) {
+                        lst <- Cons("seg-worker-" + intToStr(wid) + "-item-" + intToStr(i), @lst);
+                        continue(i + 1)
+                    }
+                };
+                let payload = @lst;
+                lst <- Nil;
+                let _ = chanSend(chSeg, payload);
+                ()
+            });
+            continue(w + 1, Cons(t, acc))
+        } else acc
+    };
+    for (cur = segTasks) {
+        match cur {
+            Nil -> (),
+            Cons(t, rest) -> { let _ = await(t); continue(rest) },
+        }
+    };
+    sleepMs(80);
+    for (k = 0) {
+        if (k < 6) {
+            let _ = chanRecv(chSeg);
+            continue(k + 1)
+        }
+    };
+    let _ = sys.rc.drainDrops(0);
+    // Poll up to 2s for parked core workers' idle-trim wakeup to harvest remote_free pages
+    for (tries = 0) {
+        if (tries < 20 && sys.rc.segmentCount() > 3) {
+            sleepMs(100);
+            continue(tries + 1)
+        }
+    };
+    let segsAfter = sys.rc.segmentCount();
+    if (segsAfter > 3) panic("parked worker segments retained: segs=" + intToStr(segsAfter));
+
+    let _ = sys.rc.collectCycles();
+    sys.rc.trim();
+    if (sys.rc.liveBytes() != 0) panic("final liveBytes != 0: " + intToStr(sys.rc.liveBytes()));
+    printLn("W5_MT_AUTO_RECLAIM_OK")
+}
+EOF
+"$SIDRA_BIN" --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w5_mt_auto_reclaim$EXE_EXT" "$TMP_DIR/w5_mt_auto_reclaim.sdr"
+OUT_MT_AUTO="$("$TMP_DIR/w5_mt_auto_reclaim$EXE_EXT")"
+if [ "$OUT_MT_AUTO" != "W5_MT_AUTO_RECLAIM_OK" ]; then
+    echo "FAIL [w5_mt_auto_reclaim]: expected W5_MT_AUTO_RECLAIM_OK, got '$OUT_MT_AUTO'" >&2
+    exit 1
+fi
+echo "PASS [w5_mt_auto_reclaim]: MT auto-collection, worker/actor idle ST cycle reclaim, and parked segment release verified"
