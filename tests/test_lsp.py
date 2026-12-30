@@ -224,6 +224,7 @@ def main() -> int:
         assert caps["inlayHintProvider"] is True
         assert "quickfix" in caps["codeActionProvider"]["codeActionKinds"]
         assert caps["documentSymbolProvider"] is True
+        assert caps["documentFormattingProvider"] is True
         assert caps["completionProvider"]["triggerCharacters"] == ["."]
         assert init_resp["result"]["serverInfo"]["name"] == "sidra-lsp"
         client.notify("initialized", {})
@@ -2469,6 +2470,77 @@ def main() -> int:
             assert not leaked, (
                 f"[s1_comp:{fname}] leaked forbidden/deprecated completion labels {sorted(leaked)} in {sorted(clabels)}"
             )
+
+        # 11b. textDocument/formatting (2-space + same-line `{`, clean [], syntax error null, empty [])
+        fmt_uri = path_to_uri(root / "fmt_lsp.sdr")
+        dirty_fmt_src = (
+            "def add(x: Int,y: Int): Int =\n"
+            "{\n"
+            "    if (x>0)\n"
+            "    {\n"
+            "        x+y\n"
+            "    }\n"
+            "    else\n"
+            "    {\n"
+            "        y\n"
+            "    }\n"
+            "}\n"
+        )
+        expected_fmt_src = (
+            "def add(x: Int, y: Int): Int = {\n"
+            "  if (x > 0) {\n"
+            "    x + y\n"
+            "  }\n"
+            "  else {\n"
+            "    y\n"
+            "  }\n"
+            "}\n"
+        )
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": fmt_uri, "languageId": "sidra", "version": 1, "text": dirty_fmt_src},
+        })
+        fmt_res = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        edits = fmt_res["result"]
+        assert isinstance(edits, list) and len(edits) == 1, f"expected single TextEdit, got: {fmt_res}"
+        assert edits[0]["newText"] == expected_fmt_src, f"unexpected formatting output:\n{edits[0]['newText']!r}"
+        assert edits[0]["range"]["start"] == {"line": 0, "character": 0}
+        assert edits[0]["range"]["end"] == {"line": 11, "character": 0}
+
+        # Already formatted document returns []
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": fmt_uri, "version": 2},
+            "contentChanges": [{"text": expected_fmt_src}],
+        })
+        fmt_clean = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_clean["result"] == [], f"expected [] for clean document, got: {fmt_clean}"
+
+        # Syntax-broken document safely returns null
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": fmt_uri, "version": 3},
+            "contentChanges": [{"text": "def broken(x: Int = {\n"}],
+        })
+        fmt_bad = client.request("textDocument/formatting", {
+            "textDocument": {"uri": fmt_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_bad["result"] is None, f"expected null for syntax-error document, got: {fmt_bad}"
+
+        # Empty document returns []
+        empty_uri = path_to_uri(root / "empty_fmt.sdr")
+        client.notify("textDocument/didOpen", {
+            "textDocument": {"uri": empty_uri, "languageId": "sidra", "version": 1, "text": ""},
+        })
+        fmt_empty = client.request("textDocument/formatting", {
+            "textDocument": {"uri": empty_uri},
+            "options": {"tabSize": 2, "insertSpaces": True},
+        })
+        assert fmt_empty["result"] == [], f"expected [] for empty document, got: {fmt_empty}"
 
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")

@@ -4285,8 +4285,8 @@ def caller(): Int =
 def main(): Void = ()
 EOF
 FMT_OPEN_MOD="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t34b_fmt_open_mod.sdr")"
-if ! printf '%s\n' "$FMT_OPEN_MOD" | grep -q '^    open(1)$'; then
-    echo "FAIL [fmt_open_indent]: expected indented '    open(1)', got: $FMT_OPEN_MOD" >&2
+if ! printf '%s\n' "$FMT_OPEN_MOD" | grep -q '^  open(1)$'; then
+    echo "FAIL [fmt_open_indent]: expected indented '  open(1)', got: $FMT_OPEN_MOD" >&2
     exit 1
 fi
 
@@ -6106,17 +6106,17 @@ required_main = [
     "pub data Wrapper a (a)",
     "pub data Pipe(Int) : Eq",
     "pub concept (Eq a) => Combinable a {",
-    "    def (<+>)(x: a, y: a): a",
-    "    xs: List (Int, String),",
+    "  def (<+>)(x: a, y: a): a",
+    "  xs: List (Int, String),",
     "): Result Int String = {",
-    "    let acc = cellNew(0x0A_00); // trailing comment",
-    "    let (a, b) = (1_000, 0o10);",
-    "    let mask = 0b1010_0101;",
-    "    let f = (v: Int) -> v * 2;",
-    "    for (i: Int = 0) {",
-    "            continue(i + 1)",
-    "    let cond = if (a > b) (if (!false) s else 0) else -1;",
-    "    Ok(cellGet(acc) + a + b + mask + v + cond + c_abs(-5) + (3 <+> 4) + u.age)",
+    "  let acc = cellNew(0x0A_00); // trailing comment",
+    "  let (a, b) = (1_000, 0o10);",
+    "  let mask = 0b1010_0101;",
+    "  let f = (v: Int) -> v * 2;",
+    "  for (i: Int = 0) {",
+    "      continue(i + 1)",
+    "  let cond = if (a > b) (if (!false) s else 0) else -1;",
+    "  Ok(cellGet(acc) + a + b + mask + v + cond + c_abs(-5) + (3 <+> 4) + u.age)",
 ]
 for needle in required_main:
     assert needle in main_src, f"missing expected formatted snippet in main.sdr: {needle!r}\n---\n{main_src}"
@@ -6227,16 +6227,16 @@ if os.name != "nt":
     assert mode == "0o755", f"expected 0o755 preserved via writeFileAtomic, got {mode}"
 required = [
     "pub data Database { Database(Int64) }",
-    "        Option (List Int),\n",
-    "pub type MultiAlias =\n    List (Int, String)\n",
-    "    if (flag)\n        -2147483648\n    else 0\n",
-    "    (~ -x, - -x, ! !b, ~-x, !!b)\n",
+    "    Option (List Int),\n",
+    "pub type MultiAlias =\n  List (Int, String)\n",
+    "  if (flag)\n    -2147483648\n  else 0\n",
+    "  (~ -x, - -x, ! !b, ~-x, !!b)\n",
     "def (Eq a) => constrainedRet(x: a): Option (List a) = Some([x])",
-    "    f: Int -> Option (List Int),\n",
+    "  f: Int -> Option (List Int),\n",
     "def singleDefLambda(x: Int): Int = ((v: Int) -> inc(v))(x)",
-    "def crossLineRet(x: Int):\n    Option (List Int) = Some([x])\n",
-    "def blockLet(x: Int): Int = {\n    let y = x + 1;\n    y * 2\n}\n",
-    "    let pick = if (flag) 1\n        else 2;\n",
+    "def crossLineRet(x: Int):\n  Option (List Int) = Some([x])\n",
+    "def blockLet(x: Int): Int = {\n  let y = x + 1;\n  y * 2\n}\n",
+    "  let pick = if (flag) 1\n    else 2;\n",
 ]
 for needle in required:
     assert needle in src, f"missing expected formatted edge case: {needle!r}\n---\n{src}"
@@ -39064,6 +39064,10 @@ PASS=$((PASS + 1))
 
 # 1330. Dot-syntax UFCS calls (lexer, priority, higher-order receivers, fmt, LSP, verify, incremental cache)
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ufcs_dot_postfix.sh
+PASS=$((PASS + 1))
+
+# 1331. Formatter 2-space + same-line `{`, `sidra init` Starter Kit, & LSP `textDocument/formatting`
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/fmt_init_lsp.sh
 PASS=$((PASS + 1))
 
 # 134. Algebraic Effects PR 1b (Layer 1 Evidence Passing across 4 targets, mangleType, 5 invariants)
