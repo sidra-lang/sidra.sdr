@@ -334,6 +334,150 @@ fi
 echo "PASS [fmt_2sp_fold_and_guards]: 2-space indent, AST-verified '{' folding, P1-1 exit/stmt guards, & idempotency verified"
 PASS=$((PASS + 1))
 
+# Unary-minus, contextual-keyword, and multiline condition-paren regressions
+cat > "$TMP_DIR/unary_minus_cases.sdr" << 'EOF'
+pub opaque data Pos {
+  x: Int,
+}
+  invariant r -> -1 <= r.x
+
+def whileInvNeg(r: Int): Int = {
+  let k = cell (r - 1);
+  while (@k >= 0)
+    invariant -1 <= @k
+    decreases @k + 1
+  { k <- @k - 1 };
+  @k
+}
+
+def contractNeg(x: Int): Int
+  requires -1 <= x
+  ensures -1 <= x
+  decreases -x
+= x
+
+def exitNeg(): Int = boundary done {
+  exit done -1
+}
+
+def multiLineIfNeg(a: Int): Int =
+  if (a <= 0) -1
+  else if (a == 2 ||
+           a == 3) -3
+  else {
+    0
+  }
+
+def multiLineIfNegNext(a: Int): Int =
+  if (a == 2 ||
+      a == 3)
+    -3
+  else 0
+
+def multiLineIfCommentNeg(a: Int): Int =
+  if (a == 2 ||
+      a == 3) // note
+    -3
+  else 0
+
+def multiLineIfParenRhs(a: Int): Int =
+  if (a == 2 ||
+      a == 3) (1 + 2)
+  else 0
+
+def multiLineIfNested(a: Int, b: Int): Int =
+  if (a == 1 &&
+      (if (b == 1) true else false)) -3
+  else 0
+
+def openParenNewlineIf(a: Int): Int =
+  if (
+    a == 2
+  ) -3
+  else 0
+
+def unaryVsBinaryEdges(invariant: Int, x: Int): Int = {
+  let a = - 1;
+  let b = - 1.5;
+  let c = -0.0;
+  let d = -9223372036854775808;
+  let e = ~-1;
+  let f = ~- 1;
+  let g = - -1;
+  let h = - - 1;
+  let i = invariant - 1;
+  let j = x -1;
+  let _ = (b, c, d, e, f, g, h, i, j);
+  a
+}
+
+def identSubBlock(invariant: Int): Int = {
+  invariant - 1
+}
+
+def parenSubNewline(a: Int, b: Int): Int = (a
+  + b)
+  - 1
+
+def main(): Void = {
+  let _ = whileInvNeg(2);
+  let _ = contractNeg(0);
+  let _ = exitNeg();
+  let _ = multiLineIfNeg(3);
+  let _ = multiLineIfNegNext(3);
+  let _ = multiLineIfCommentNeg(3);
+  let _ = multiLineIfParenRhs(3);
+  let _ = multiLineIfNested(1, 1);
+  let _ = openParenNewlineIf(2);
+  let _ = unaryVsBinaryEdges(5, 3);
+  let _ = identSubBlock(4);
+  let _ = parenSubNewline(1, 2);
+  ()
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/unary_minus_cases.sdr" >/dev/null
+"$SIDRA_ABS" fmt --write "$TMP_DIR/unary_minus_cases.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/unary_minus_cases.sdr"
+"$SIDRA_ABS" check --no-project "$TMP_DIR/unary_minus_cases.sdr" >/dev/null
+cp "$TMP_DIR/unary_minus_cases.sdr" "$TMP_DIR/unary_minus_pass1.sdr"
+"$SIDRA_ABS" fmt --write "$TMP_DIR/unary_minus_cases.sdr"
+diff -u "$TMP_DIR/unary_minus_pass1.sdr" "$TMP_DIR/unary_minus_cases.sdr"
+
+"$PYTHON" - "$TMP_DIR/unary_minus_cases.sdr" << 'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+must_have = [
+    "invariant r -> -1 <= r.x",
+    "invariant -1 <= @k",
+    "requires -1 <= x",
+    "ensures -1 <= x",
+    "decreases -x",
+    "exit done -1",
+    "a == 3) -3",
+    "    -3\n  else 0",
+    "a == 3) (1 + 2)",
+    "else false)) -3",
+    ") -3",
+    "let a = - 1;",
+    "let b = - 1.5;",
+    "let c = -0.0;",
+    "let d = -9223372036854775808;",
+    "let e = ~-1;",
+    "let f = ~- 1;",
+    "let g = - -1;",
+    "let h = - - 1;",
+    "let i = invariant - 1;",
+    "let j = x - 1;",
+    "  invariant - 1\n}",
+    "  - 1\n",
+]
+for needle in must_have:
+    assert needle in src, f"missing expected formatted snippet:\n{needle!r}\n--- GOT ---\n{src}"
+PY
+
+echo "PASS [fmt_unary_minus_and_multiline_cond]: unary minus, contextual keywords, multiline if conds, & idempotency verified"
+PASS=$((PASS + 1))
+
 # ============================================================================
 # 2. `sidra init` Starter Kit + P1-2, P1-3, P1-4, P1-5 regressions
 # ============================================================================
