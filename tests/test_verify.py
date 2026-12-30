@@ -18664,14 +18664,15 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             # simdStridedRangeValid: short lane count & always-rejecting multi-lane completeness failure
             ("mut_strided_range_short_count", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "(count - 1) * stride <= len - width - base)", "(count - 2) * stride <= len - width - base)")),
             ("mut_strided_range_always_false_multi", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "= stride >= 0 && base >= 0 && len >= width && base <= len - width\n    && (count == 1 || (stride <= 144115188075855871 && (count - 1) * stride <= len - width - base))", "= count == 1 && stride >= 0 && base >= 0 && len >= width && base <= len - width")),
-            # 64B SIMD bitmask, batch, UTF-8/UTF-16, lowest-bit order & 4x16 segment-rank kernels
+            # 64B SIMD bitmask, batch, UTF-8/UTF-16, lowest-bit order, Nth-bit rank conservation & 4x16 segment-rank kernels
             ("mut_pack_4u16_shift", "simdPack4U16ToI64", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
-            ("mut_tail_mask64_short", "simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1")),
+            ("mut_tail_mask64_short", "simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1", "use std.bits.popCount")),
             ("mut_scan_batch63_wrap", "simdScanBatchEnd63", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
             ("mut_utf8_u16_sign", "simdUtf8ToUtf16Units", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
-            ("mut_blk_off_strict", "simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "off <= len", "off < len")),
+            ("mut_blk_off_strict", "simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "bytesRangeValid(len, off, 0)", "bytesRangeValid(len, off, 1)", "use std.bytes.bytesRangeValid")),
             ("mut_clear_low16_mask", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
             ("mut_clear_low16_bit1_first", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "= mask16 & (mask16 - 1)", "= if ((mask16 & 2) != 0) mask16 ^ 2 else mask16 & (mask16 - 1)")),
+            ("mut_select_nth_plus1", "simdSelectNthBit16", make_mutant(simd_src, "simdSelectNthBit16", "trailingZeros(cur)", "trailingZeros(cur) + 1", "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16")),
             ("mut_select4x16_off", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
             ("mut_select4x16_rank", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
             # Core -Oz inline budget & dev tailrec lowering: compact overriding sizeOnly, constant cost 1, enabling WasmGC -Oz joinrec
@@ -18692,7 +18693,30 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             ]
             assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
 
-    print(f"PASS [verify_simd_and_oz_kernels]: production std.simd + 3 Core kernels + {len(mutants)} negative mutants (all ensures/refuted) verified")
+        # Loop rank-conservation mutant (`rem - 1 -> rem - 2` in simdSelectNthBit16): must refute rank-conservation `invariant_preserve`
+        nth_rem2_src = make_mutant(
+            simd_src,
+            "simdSelectNthBit16",
+            "rem - 1",
+            "rem - 2",
+            "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16",
+        )
+        p_rem2 = tmp / "mut_select_nth_rem2.sdr"
+        p_rem2.write_text(nth_rem2_src, encoding="utf-8")
+        rm_rem2 = run([sidra, "verify", "--no-project", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, str(p_rem2)])
+        assert rm_rem2.returncode != 0, f"Mutant mut_select_nth_rem2 unexpectedly verified:\n{rm_rem2.stdout}\n{rm_rem2.stderr}"
+        dm_rem2 = json.loads(rm_rem2.stdout)
+        assert dm_rem2.get("unknown", 0) == 0, dm_rem2
+        refuted_rank = [
+            o for o in dm_rem2.get("obligations", [])
+            if o.get("fn") == "simdSelectNthBit16"
+            and o.get("kind") == "invariant_preserve"
+            and o.get("verdict") == "refuted"
+            and "popCount(m ^ cur) + rem == target" in o.get("source_line", "")
+        ]
+        assert refuted_rank, f"Mutant mut_select_nth_rem2 did not refute rank-conservation invariant_preserve: {dm_rem2}"
+
+    print(f"PASS [verify_simd_and_oz_kernels]: production std.simd + 3 Core kernels + {len(mutants) + 1} negative mutants (ensures & rank-invariant refuted) verified")
 
 
 def test_verify_state_for_entry_soundness(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:

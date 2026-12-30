@@ -302,13 +302,17 @@ def testSimdEquivalence(tmpDir: String): Bool = {
                 }
             };
 
-            // 4. Range + sub-sliced ImmBytes equivalence
+            // 4. Range + nested non-zero sub-sliced ImmBytes + zero-length copy equivalence
             if (n >= 10) {
                 let rOff = 3;
                 let rCnt = n - 7;
                 let (expRNl, expRU16) = scalarScanNlUtf16(b, rOff, rCnt);
                 let sub = immBytesSlice(imm, rOff, rOff + rCnt);
                 let subCopy = immBytesSliceToBytes(imm, rOff, rCnt);
+                let nestedSub = immBytesSlice(sub, 1, rCnt);
+                let nestedCopy = immBytesSliceToBytes(nestedSub, 1, rCnt - 2);
+                let zeroCopy = immBytesSliceToBytes(sub, rCnt, 0);
+                let expectedNested = immBytesSlice(imm, rOff + 2, rOff + rCnt);
                 let (rbNl, rbU16) = bytesScanNewlinesUtf16Range(b, rOff, rCnt);
                 let (riNl, riU16) = immBytesScanNewlinesUtf16Range(imm, rOff, rCnt);
                 let (rsNl, rsU16) = strScanNewlinesUtf16Range(s, rOff, rCnt);
@@ -334,7 +338,9 @@ def testSimdEquivalence(tmpDir: String): Bool = {
                     || subNl != expRNl || subU16 != expRU16
                     || rcB != expRNl || rcI != expRNl || rcS != expRNl || rcM != expRNl
                     || rfB != expR0 || rfI != expR0 || rfS != expR0 || rfSub != expR0
-                    || bytesLen(subCopy) != rCnt || bytesToString(subCopy) != immBytesToString(sub)) {
+                    || bytesLen(subCopy) != rCnt || bytesToString(subCopy) != immBytesToString(sub)
+                    || bytesLen(nestedCopy) != rCnt - 2 || bytesToString(nestedCopy) != immBytesToString(expectedNested)
+                    || bytesLen(zeroCopy) != 0) {
                     ok <- false
                 } else ()
             } else ()
@@ -359,6 +365,46 @@ def testSimdEquivalence(tmpDir: String): Bool = {
     let hiBitHi = u8x16FromBytes(0,0,0,0,0,0x80,0,0,0,0,0,0,0,0,0,0); // hi nibble 5 ('X'=0x58)
     let segHiCls = bytesLut16Classify64(segBuf, 0, hiBitLo, hiBitHi, 0x80);
     if (segBs != segExp || segEqX != ((1 << 48) | (1 << 63)) || segEqFF != (1 << 32) || segHiCls != ((1 << 48) | (1 << 63))) {
+        ok <- false
+    } else ();
+
+    // 6. Sparse 64B 3rd hit (offsets 48/53/63 -> segMask 0x8021, nth=2 -> 63),
+    //    16B all-matches (16th hit -> 15), and non-zero subrange findNth across Bytes/ImmBytes/String/Mmap
+    let sp64 = bytesZeroed(64);
+    bytesSet(sp64, 48, 88);
+    bytesSet(sp64, 53, 88);
+    bytesSet(sp64, 63, 88);
+    let sp64Imm = bytesToImm(sp64);
+    let sp64Str = bytesToString(sp64);
+    let _ = writeFileBytes(mmPath, sp64);
+    let sp64Mm2 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 64, 88, 2)) { Ok(v) -> v, Err(_) -> -99 };
+    let sp64Mm3 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 64, 88, 3)) { Ok(v) -> v, Err(_) -> -99 };
+    let all16 = bytesZeroed(16);
+    for (k = 0) { if (k < 16) { bytesSet(all16, k, 90); continue(k + 1) } };
+    let all16Imm = bytesToImm(all16);
+    let all16Str = bytesToString(all16);
+    let _ = writeFileBytes(mmPath, all16);
+    let all16Mm15 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 16, 90, 15)) { Ok(v) -> v, Err(_) -> -99 };
+    let all16Mm16 = match withMmap(mmPath, m -> mmapFindNthByte(m, 0, 16, 90, 16)) { Ok(v) -> v, Err(_) -> -99 };
+    let sub75 = bytesZeroed(75);
+    bytesSet(sub75, 5 + 48, 88);
+    bytesSet(sub75, 5 + 53, 88);
+    bytesSet(sub75, 5 + 63, 88);
+    let sub75Imm = bytesToImm(sub75);
+    let sub75Str = bytesToString(sub75);
+    let _ = writeFileBytes(mmPath, sub75);
+    let sub75Mm2 = match withMmap(mmPath, m -> mmapFindNthByte(m, 5, 64, 88, 2)) { Ok(v) -> v, Err(_) -> -99 };
+    if (bytesFindNthByte(sp64, 88, 0) != 48 || bytesFindNthByte(sp64, 88, 1) != 53
+        || bytesFindNthByte(sp64, 88, 2) != 63 || bytesFindNthByte(sp64, 88, 3) != -1
+        || immBytesFindNthByte(sp64Imm, 88, 2) != 63 || strFindNthByte(sp64Str, 88, 2) != 63
+        || sp64Mm2 != 63 || sp64Mm3 != -1
+        || bytesFindNthByte(all16, 90, 15) != 15 || bytesFindNthByte(all16, 90, 16) != -1
+        || immBytesFindNthByte(all16Imm, 90, 15) != 15 || strFindNthByte(all16Str, 90, 15) != 15
+        || all16Mm15 != 15 || all16Mm16 != -1
+        || bytesFindNthByteRange(sub75, 5, 64, 88, 2) != 63
+        || immBytesFindNthByteRange(sub75Imm, 5, 64, 88, 2) != 63
+        || strFindNthByteRange(sub75Str, 5, 64, 88, 2) != 63
+        || sub75Mm2 != 63) {
         ok <- false
     } else ();
 
@@ -488,6 +534,7 @@ assert_eq "owns_main_zero_arg_compat" "COMPAT_ARGC=0;EMPTY=true" "$("$TMP_DIR/ow
 # ---------------------------------------------------------------------------
 # 3. Cold Z3 verification + negative mutants for all newly added std.simd kernels
 # ---------------------------------------------------------------------------
+VERIFY_STATUS="SKIP"
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
     "$ABS_SIDRA" verify --no-cache --timeout 15000 --json std.simd >/dev/null
 
@@ -520,52 +567,65 @@ def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefi
     return src.strip() + "\n"
 
 mutants = [
-    ("mut_pack4u16", "simdPack4U16ToI64", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
-    ("mut_tailmask64", "simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1")),
-    ("mut_batch63", "simdScanBatchEnd63", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
-    ("mut_utf8u16", "simdUtf8ToUtf16Units", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
-    ("mut_blkoff", "simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "off <= len", "off < len")),
-    ("mut_clear_mask", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
-    ("mut_clear_bit1_order", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "= mask16 & (mask16 - 1)", "= if ((mask16 & 2) != 0) mask16 ^ 2 else mask16 & (mask16 - 1)")),
-    ("mut_select4x16_off", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
-    ("mut_select4x16_rank", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
+    ("mut_pack4u16", "simdPack4U16ToI64", "ensures", "", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
+    ("mut_tailmask64", "simdTailMask64", "ensures", "", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1", "use std.bits.popCount")),
+    ("mut_batch63", "simdScanBatchEnd63", "ensures", "", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
+    ("mut_utf8u16", "simdUtf8ToUtf16Units", "ensures", "", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
+    ("mut_blkoff", "simdBlockOffsetValid", "ensures", "", make_mutant(simd_src, "simdBlockOffsetValid", "bytesRangeValid(len, off, 0)", "bytesRangeValid(len, off, 1)", "use std.bytes.bytesRangeValid")),
+    ("mut_clear_mask", "simdClearLowestBit16", "ensures", "", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
+    ("mut_clear_bit1_order", "simdClearLowestBit16", "ensures", "", make_mutant(simd_src, "simdClearLowestBit16", "= mask16 & (mask16 - 1)", "= if ((mask16 & 2) != 0) mask16 ^ 2 else mask16 & (mask16 - 1)")),
+    ("mut_select_nth_plus1", "simdSelectNthBit16", "ensures", "", make_mutant(simd_src, "simdSelectNthBit16", "trailingZeros(cur)", "trailingZeros(cur) + 1", "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16")),
+    ("mut_select_nth_rem2", "simdSelectNthBit16", "invariant_preserve", "popCount(m ^ cur) + rem == target", make_mutant(simd_src, "simdSelectNthBit16", "rem - 1", "rem - 2", "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16")),
+    ("mut_select4x16_off", "simdSelectBlock4x16", "ensures", "", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
+    ("mut_select4x16_rank", "simdSelectBlock4x16", "ensures", "", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
 ]
 
-for mname, fn_name, src in mutants:
+for mname, fn_name, exp_kind, exp_substr, src in mutants:
     p = tmp_dir / f"{mname}.sdr"
     p.write_text(src, encoding="utf-8")
-    res = subprocess.run([sidra_bin, "verify", "--no-project", "--no-cache", "--json", str(p)], capture_output=True, text=True)
+    res = subprocess.run([sidra_bin, "verify", "--no-project", "--no-cache", "--timeout", "15000", "--json", str(p)], capture_output=True, text=True)
     if res.returncode == 0:
         raise SystemExit(f"FAIL [mutant:{mname}]: unexpectedly verified:\n{res.stdout}")
     data = json.loads(res.stdout)
     refuted = [
         o for o in data.get("obligations", [])
-        if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+        if o.get("fn") == fn_name
+        and o.get("kind") == exp_kind
+        and o.get("verdict") == "refuted"
+        and (not exp_substr or exp_substr in o.get("source_line", ""))
     ]
     if not refuted or data.get("unknown", 0) != 0:
-        raise SystemExit(f"FAIL [mutant:{mname}]: expected ensures/refuted with 0 unknown, got:\n{res.stdout}")
+        raise SystemExit(f"FAIL [mutant:{mname}]: expected {exp_kind}/refuted with 0 unknown, got:\n{res.stdout}")
 
 print(f"PASS [verify_mutants]: {len(mutants)} negative mutants refuted by Z3")
 PY
+    VERIFY_STATUS="PASS"
+else
+    echo "SKIP [verify_mutants]: SIDRA_SKIP_VERIFY=1"
 fi
 
 # ---------------------------------------------------------------------------
 # 4. Portable 3-backend (Native / JS / WasmGC) parity for 16B direct, 64B cross-segment,
-#    bit 63, high bytes (0x80/0x8F/0xF0/0xFF), high-classMask, SimdByteSet, and 16,321 consecutive newlines
+#    sparse 3rd hit (48/53/63), 16B full-match (nth=15), non-zero subrange, bit 63,
+#    high-byte UTF-16 byte-class classification, split UTF-8, nested/zero-len ImmBytes copy,
+#    high-classMask, SimdByteSet, and 16,321 consecutive newlines
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/portable_simd_parity.sdr" << 'EOF'
-use std.bytes.{bytesZeroed, bytesSet, bytesFromString, bytesToImm, immBytesSliceToBytes, bytesToString}
+use std.bytes.{bytesZeroed, bytesSet, bytesLen, bytesFromString, bytesToImm, immBytesSlice, immBytesSliceToBytes, bytesToString}
 use std.simd.{
     U8x16, u8x16FromBytes, byteSetEmpty, byteSetAdd, byteSetFromStr, extract,
     simdLoadBytes, simdLoadBytes4x16, simdEqMask16, simdLut16Classify16, simdLut16Mask16, simdByteSetMask64,
     bytesEqMask64, immBytesEqMask64, strEqMask64,
     bytesLut16Classify64, immBytesLut16Classify64, strLut16Classify64,
     bytesCountByte, strCountByte,
-    bytesFindNthByte, immBytesFindNthByte, strFindNthByte,
-    bytesScanNewlinesUtf16, immBytesScanNewlinesUtf16, strScanNewlinesUtf16
+    bytesFindNthByte, bytesFindNthByteRange, immBytesFindNthByte, immBytesFindNthByteRange,
+    strFindNthByte, strFindNthByteRange,
+    bytesScanNewlinesUtf16, bytesScanNewlinesUtf16Range,
+    immBytesScanNewlinesUtf16, immBytesScanNewlinesUtf16Range,
+    strScanNewlinesUtf16, strScanNewlinesUtf16Range
 }
 def main(): Void = {
-    // 1. UTF-8 multi-byte + 16B direct + tail masking
+    // 1. UTF-8 multi-byte + 16B direct + tail masking + nested non-zero & zero-length ImmBytes copy
     let s = "hello\n世界\n🚀!\n";
     let b = bytesFromString(s);
     let imm = bytesToImm(b);
@@ -584,9 +644,14 @@ def main(): Void = {
     let f2 = immBytesFindNthByte(imm, 10, 1);
     let f3 = strFindNthByte(s, 10, 1);
     let sl = bytesToString(immBytesSliceToBytes(imm, 0, 5));
+    let sub1 = immBytesSlice(imm, 1, 6); // "ello\n"
+    let sub2 = immBytesSlice(sub1, 1, 4); // "llo"
+    let slNested = bytesToString(immBytesSliceToBytes(sub2, 1, 2)); // "lo"
+    let slZero = immBytesSliceToBytes(sub2, 2, 0);
     let okSmall = nl1 == 3 && u161 == 13 && nl2 == 3 && u162 == 13 && nl3 == 3 && u163 == 13
         && strCountByte(s, 10) == 3 && m1 == m2 && m1 == m3 && m1 == l1 && l1 == l2 && l1 == l3
-        && f1 == f2 && f1 == f3 && f1 == 12 && sl == "hello";
+        && f1 == f2 && f1 == f3 && f1 == 12 && sl == "hello"
+        && slNested == "lo" && bytesLen(slZero) == 0;
 
     // 2. 64-byte cross-segment (0..15, 16..31, 32..47, 48..63), bit 63, classMask=0x80, 16B direct, SimdByteSet
     let seg = bytesZeroed(64);
@@ -624,7 +689,40 @@ def main(): Void = {
         && strFindNthByte(segStr, 88, 5) == 63
         && bytesFindNthByte(seg, 88, 6) == -1;
 
-    // 2b. High-byte values (0x80, 0x8F, 0xF0, 0xFF) across SimdByteSet, eqMask64, countByte, findNthByte
+    // 2a. Sparse 64B 3rd hit (48/53/63 -> segMask 0x8021, nth=2 -> 63),
+    //     16B all-matches (16th hit -> 15), and non-zero subrange FindNthByteRange
+    let sp64 = bytesZeroed(64);
+    bytesSet(sp64, 48, 88);
+    bytesSet(sp64, 53, 88);
+    bytesSet(sp64, 63, 88);
+    let sp64Imm = bytesToImm(sp64);
+    let sp64Str = bytesToString(sp64);
+    let all16 = bytesZeroed(16);
+    for (k = 0) { if (k < 16) { bytesSet(all16, k, 90); continue(k + 1) } };
+    let all16Imm = bytesToImm(all16);
+    let all16Str = bytesToString(all16);
+    let sub75 = bytesZeroed(75);
+    bytesSet(sub75, 5 + 48, 88);
+    bytesSet(sub75, 5 + 53, 88);
+    bytesSet(sub75, 5 + 63, 88);
+    let sub75Imm = bytesToImm(sub75);
+    let sub75Str = bytesToString(sub75);
+    let okNthEdge = bytesFindNthByte(sp64, 88, 0) == 48
+        && bytesFindNthByte(sp64, 88, 1) == 53
+        && bytesFindNthByte(sp64, 88, 2) == 63
+        && bytesFindNthByte(sp64, 88, 3) == -1
+        && immBytesFindNthByte(sp64Imm, 88, 2) == 63
+        && strFindNthByte(sp64Str, 88, 2) == 63
+        && bytesFindNthByte(all16, 90, 15) == 15
+        && bytesFindNthByte(all16, 90, 16) == -1
+        && immBytesFindNthByte(all16Imm, 90, 15) == 15
+        && strFindNthByte(all16Str, 90, 15) == 15
+        && bytesFindNthByteRange(sub75, 5, 64, 88, 2) == 63
+        && immBytesFindNthByteRange(sub75Imm, 5, 64, 88, 2) == 63
+        && strFindNthByteRange(sub75Str, 5, 64, 88, 2) == 63
+        && bytesFindNthByteRange(sub75, 5, 64, 88, 3) == -1;
+
+    // 2b. High-byte values (0x80/0xBF continuations, 0xF0/0xFF 4-byte leads, split UTF-8 subranges)
     let hiBuf = bytesZeroed(64);
     bytesSet(hiBuf, 0, 0x80);
     bytesSet(hiBuf, 15, 0x8F);
@@ -634,11 +732,38 @@ def main(): Void = {
     let (hv0, hv1, hv2, hv3) = simdLoadBytes4x16(hiBuf, 0);
     let hiBs = simdByteSetMask64(hiSet, hv0, hv1, hv2, hv3);
     let hiExp = 1 | (1 << 15) | (1 << 16) | (1 << 63);
+    // 64B all-continuation (0x80/0xBF alternating -> 0 UTF-16 units) & 64B all-lead4 (0xF0/0xFF -> 128 UTF-16 units)
+    let cont64 = bytesZeroed(64);
+    let lead64 = bytesZeroed(64);
+    for (k = 0) {
+        if (k < 64) {
+            bytesSet(cont64, k, if ((k & 1) == 0) 0x80 else 0xBF);
+            bytesSet(lead64, k, if ((k & 1) == 0) 0xF0 else 0xFF);
+            continue(k + 1)
+        }
+    };
+    let (cNlB, cU16B) = bytesScanNewlinesUtf16(cont64);
+    let (cNlI, cU16I) = immBytesScanNewlinesUtf16(bytesToImm(cont64));
+    let (lNlB, lU16B) = bytesScanNewlinesUtf16(lead64);
+    let (lNlI, lU16I) = immBytesScanNewlinesUtf16(bytesToImm(lead64));
+    // Split UTF-8 subranges inside "hello\n世界\n🚀!\n" (bytes: 6..12="世界", 13..17="🚀"=[0xF0,0x9F,0x9A,0x80])
+    // Range [13, 2) = [0xF0, 0x9F] -> 1 lead4 (+2), 1 cont (+0) -> 2 UTF-16 units
+    // Range [14, 3) = [0x9F, 0x9A, 0x80] -> 3 cont -> 0 UTF-16 units
+    let (spNlB1, spU16B1) = bytesScanNewlinesUtf16Range(b, 13, 2);
+    let (spNlI1, spU16I1) = immBytesScanNewlinesUtf16Range(imm, 13, 2);
+    let (spNlS1, spU16S1) = strScanNewlinesUtf16Range(s, 13, 2);
+    let (spNlB2, spU16B2) = bytesScanNewlinesUtf16Range(b, 14, 3);
+    let (spNlI2, spU16I2) = immBytesScanNewlinesUtf16Range(imm, 14, 3);
+    let (spNlS2, spU16S2) = strScanNewlinesUtf16Range(s, 14, 3);
     let okHi = hiBs == hiExp
         && bytesEqMask64(hiBuf, 0, 0x80) == 1
         && bytesEqMask64(hiBuf, 0, 0xFF) == (1 << 63)
         && bytesCountByte(hiBuf, 0xF0) == 1
-        && bytesFindNthByte(hiBuf, 0xFF, 0) == 63;
+        && bytesFindNthByte(hiBuf, 0xFF, 0) == 63
+        && cNlB == 0 && cU16B == 0 && cNlI == 0 && cU16I == 0
+        && lNlB == 0 && lU16B == 128 && lNlI == 0 && lU16I == 128
+        && spNlB1 == 0 && spU16B1 == 2 && spNlI1 == 0 && spU16I1 == 2 && spNlS1 == 0 && spU16S1 == 2
+        && spNlB2 == 0 && spU16B2 == 0 && spNlI2 == 0 && spU16I2 == 0 && spNlS2 == 0 && spU16S2 == 0;
 
     // 3. 16,321 consecutive '\n' bytes (exceeds both 4,032-byte and 16,320-byte vertical accumulator batches)
     let nBig = 16321;
@@ -666,20 +791,24 @@ def main(): Void = {
         && strFindNthByte(bigStr, 10, 16320) == 16320
         && bytesFindNthByte(bigNl, 10, 16321) == -1;
 
-    if (okSmall && okSeg && okHi && okBig) {
+    if (okSmall && okSeg && okNthEdge && okHi && okBig) {
         printLn("PORTABLE_SIMD_PARITY_OK")
     } else {
-        printLn(f"PORTABLE_SIMD_PARITY_FAIL small={okSmall} seg={okSeg} hi={okHi} big={okBig}")
+        printLn(f"PORTABLE_SIMD_PARITY_FAIL small={okSmall} seg={okSeg} nth={okNthEdge} hi={okHi} big={okBig}")
     }
 }
 EOF
 "$ABS_SIDRA" --contracts=check --runtime "$ABS_RT" -O2 -o "$TMP_DIR/portable_simd_native$EXE_EXT" "$TMP_DIR/portable_simd_parity.sdr"
 assert_eq "portable_simd_native" "PORTABLE_SIMD_PARITY_OK" "$("$TMP_DIR/portable_simd_native$EXE_EXT")"
+JS_WASM_STATUS="SKIP"
 if command -v node >/dev/null 2>&1; then
     "$ABS_SIDRA" --contracts=check --target js -o "$TMP_DIR/portable_simd_js.mjs" "$TMP_DIR/portable_simd_parity.sdr"
     assert_eq "portable_simd_js" "PORTABLE_SIMD_PARITY_OK" "$(node "$TMP_DIR/portable_simd_js.mjs")"
     "$ABS_SIDRA" --contracts=check --target wasm-gc -o "$TMP_DIR/portable_simd_gc.wasm" "$TMP_DIR/portable_simd_parity.sdr"
     assert_eq "portable_simd_wasmgc" "PORTABLE_SIMD_PARITY_OK" "$(node "$TMP_DIR/portable_simd_gc.mjs")"
+    JS_WASM_STATUS="PASS"
+else
+    echo "SKIP [portable_simd_js_wasmgc]: node not found in PATH"
 fi
 
-echo "PASS [simd_mmap_owns_main]: 64B SIMD/Mmap equivalence, owns_main sdr_set_args, 3-backend parity, and Z3 negative mutants verified"
+echo "PASS [simd_mmap_owns_main]: native=PASS owns_main=PASS js_wasmgc=${JS_WASM_STATUS} verify=${VERIFY_STATUS}"
