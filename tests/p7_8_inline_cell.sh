@@ -870,4 +870,35 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "p78_wasmgc_equiv" "$EXP_ADV" "$(node "$TMP_DIR/p78_adv_wgc.mjs")"
 fi
 
+# Wave 3 regression: colliding local cell binder with `for (c = ...)` TmJoin parameter
+# shadowing (ensures `renameCollidingCellsInTerm` and `collectBindCountsAndCells` respect
+# `TmJoin` parameter scopes and do not rewrite inner loop param `c: Int` to `c$sc$1: Cell Int`).
+cat > "$TMP_DIR/p78_join_cell_shadow.sdr" << 'EOF'
+use std.str.intToStr
+
+def compute(n: Int): Int = {
+    let c = cell 100;
+    let first = {
+        let c = 5;
+        c + 1
+    };
+    let loopSum = for (c = n, acc = 0) {
+        if (c > 0) {
+            let f = () -> c * 2;
+            continue(c - 1, acc + f())
+        } else acc
+    };
+    c <- @c + first + loopSum;
+    @c
+}
+
+def main(): Void = printLn(intToStr(compute(4)))
+EOF
+"$SIDRA_BIN" -O2 --no-cache -e -o "$TMP_DIR/p78_join_cell_shadow.ll" "$TMP_DIR/p78_join_cell_shadow.sdr"
+verify_ir "$TMP_DIR/p78_join_cell_shadow.ll"
+link_ir "-O2" "$TMP_DIR/p78_join_cell_shadow.ll" "$TMP_DIR/p78_join_cell_shadow_o2$EXE_EXT"
+assert_eq "p78_join_cell_shadow_o2" "126" "$("$TMP_DIR/p78_join_cell_shadow_o2$EXE_EXT")"
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/p78_join_cell_shadow_dev$EXE_EXT" "$TMP_DIR/p78_join_cell_shadow.sdr"
+assert_eq "p78_join_cell_shadow_dev" "126" "$("$TMP_DIR/p78_join_cell_shadow_dev$EXE_EXT")"
+
 echo "All $PASS P7.8 Inline Cell tests passed!"

@@ -3,6 +3,7 @@
 
 use std.control.{Foldable, forEach, foldl, any, all, len, map, filter}
 use std.option.{Option, Some, None, mapOption}
+use std.result.{Ok, Err}
 use std.list.{listRev, listAppend}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strStartsWith, strContains, strJoin, strIndexOfByte}
@@ -34,11 +35,12 @@ use core.walk.{
     mkCoreVar, mkCoreIntLit, mkCoreLet, mkCoreDirCall,
     termHasWhile, litsEqual, typesEqMod,
     termAndPatNodesBounded, termAndPatNodesWithin, termPatNodesWithin,
+    bindCallArgsForInline,
     CloneClosureEnv, cloneClosureEntryForEnv, cloneTermWithClosures, tryCloneTermWithClosures,
     TermCostConfig, termCostBounded
 }
-use core.purity.{isSyntacticallyPureValue}
-use core.pure_eval.{isPureBuiltinName}
+use core.purity.{isSyntacticallyPureValue, isCellNewName, isCellGetName, isCellSetName, isDirectOnlyCellInTerm}
+use core.pure_eval.{PureVal, PvInt, PvBool, PvChar, PvStr, evalPureUn, evalPureBin, isPureBuiltinName}
 use core.ir.{JoinSpec, distinctParams, collectTermFreeVars, eachJoinContract, mapJoinContract, termHasJumpTo}
 use core.loop_ir.{
     collectScrutVarsInTerm, markReachFn, drainReachWorklist,
@@ -898,18 +900,9 @@ def coBuildCallArgsInline(
     resScm: Scheme,
     bodyToClone: TaggedTerm
 ): TaggedTerm = {
-    let envCell: Cell (List (String, String)) = cell baseEnv;
-    let letsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-    forEachZip(ps, args, (p: VarDecl, a: TaggedTerm) -> match a.tnode {
-        TmVar(v) -> envCell <- Cons((p.vname, v), @envCell),
-        _ -> {
-            let fv = coFreshBinder(cctx, p.vname);
-            envCell <- Cons((p.vname, fv), @envCell);
-            letsRev <- Cons((VarDecl { vname: fv, vscm: ScmMono(schemeBody(a.tscm)) }, a), @letsRev)
-        },
-    });
-    let cloned = coCloneTerm(cctx, bodyToClone, @envCell, sp);
-    foldl(@letsRev, cloned, (acc, entry) -> {
+    let (env, letsRev) = bindCallArgsForInline(ps, args, baseEnv, hint -> coFreshBinder(cctx, hint));
+    let cloned = coCloneTerm(cctx, bodyToClone, env, sp);
+    foldl(letsRev, cloned, (acc, entry) -> {
         let (vd, rhs) = entry;
         TaggedTerm { tspan: sp, tscm: resScm, tnode: TmLet(vd, rhs, acc) }
     })
@@ -4201,68 +4194,49 @@ def coOptMatchWithFloatedScrut(
     _ -> coOptMatchFallback(cctx, callerName, scrut, arms0, cenv, cExportSet, depth, sp, sc),
 }
 
-def coTryFoldUn(op: UnOp, e: TaggedTerm, cenv: CoEnv, sp: Span, sc: Scheme): Option TaggedTerm =
-    if (!isSyntacticallyPureValue(e)) None
-    else match (op, coResolveTermKnownVal(e, cenv)) {
-        (UnNot, Some(CoValLit(LitBool(b)))) ->
-            Some(TaggedTerm { tspan: sp, tscm: sc, tnode: TmLit(LitBool(!b)) }),
-        (UnNeg, Some(CoValLit(LitInt(n)))) if (isInt64Type(schemeBody(e.tscm))) ->
-            Some(TaggedTerm { tspan: sp, tscm: sc, tnode: TmLit(LitInt(0 - n)) }),
-        _ -> None,
-    }
-
-def coFoldInt64Op(op: BinOp, a: Int64, b: Int64, wrapInt: Int64 -> Lit): Option Lit = match op {
-    OpEq -> Some(LitBool(a == b)),
-    OpNe -> Some(LitBool(a != b)),
-    OpLt -> Some(LitBool(a < b)),
-    OpLe -> Some(LitBool(a <= b)),
-    OpGt -> Some(LitBool(a > b)),
-    OpGe -> Some(LitBool(a >= b)),
-    OpAdd -> Some(wrapInt(a + b)),
-    OpSub -> Some(wrapInt(a - b)),
-    OpMul -> Some(wrapInt(a * b)),
-    OpBitAnd -> Some(wrapInt(a & b)),
-    OpBitOr -> Some(wrapInt(a | b)),
-    OpBitXor -> Some(wrapInt(a ^ b)),
+def coLitToPureVal(lit: Lit, ty: Type): Option PureVal = match lit {
+    LitBool(b) -> Some(PvBool(b)),
+    LitInt(n) if (isInt64Type(ty)) -> Some(PvInt(n)),
+    LitChar(c) -> Some(PvChar(c)),
+    LitStr(s) -> Some(PvStr(s)),
     _ -> None,
 }
 
+def coPureValToLit(pv: PureVal): Option Lit = match pv {
+    PvBool(b) -> Some(LitBool(b)),
+    PvInt(n) -> Some(LitInt(n)),
+    PvChar(c) -> Some(LitChar(c)),
+    _ -> None,
+}
+
+def coTryFoldUn(op: UnOp, e: TaggedTerm, cenv: CoEnv, sp: Span, sc: Scheme): Option TaggedTerm =
+    if (!isSyntacticallyPureValue(e)) None
+    else match coResolveTermKnownVal(e, cenv) {
+        Some(CoValLit(lit)) -> match coLitToPureVal(lit, schemeBody(e.tscm)) {
+            Some(pv) -> match evalPureUn(true, op, pv) {
+                Ok(res) -> mapOption(coPureValToLit(res), outLit -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmLit(outLit) }),
+                Err(_) -> None,
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+
 def coTryFoldBin(cctx: CombOptCtx, op: BinOp, l: TaggedTerm, r: TaggedTerm, cenv: CoEnv, sp: Span, sc: Scheme): Option TaggedTerm =
     if (!isSyntacticallyPureValue(l) || !isSyntacticallyPureValue(r)) None
-    else {
-        let litOpt = match (coResolveTermKnownVal(l, cenv), coResolveTermKnownVal(r, cenv)) {
-            // Tiny classifiers may already have been inlined. The pipeline
-            // enables both paths only when string comparison is intrinsic.
-            (Some(CoValLit(LitStr(a))), Some(CoValLit(LitStr(b)))) -> match (op, cctx.coLabelFolder) {
-                (OpEq, Some(_)) -> Some(LitBool(a == b)),
+    else match (coResolveTermKnownVal(l, cenv), coResolveTermKnownVal(r, cenv)) {
+        (Some(CoValLit(ll)), Some(CoValLit(rl))) ->
+            match (coLitToPureVal(ll, schemeBody(l.tscm)), coLitToPureVal(rl, schemeBody(r.tscm))) {
+                (Some(lp), Some(rp)) -> {
+                    let strCmpPure = match cctx.coLabelFolder { Some(_) -> true, None -> false };
+                    match evalPureBin(true, strCmpPure, op, lp, rp) {
+                        Ok(res) -> mapOption(coPureValToLit(res), outLit -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmLit(outLit) }),
+                        Err(_) -> None,
+                    }
+                },
                 _ -> None,
             },
-            (Some(CoValLit(LitBool(a))), Some(CoValLit(LitBool(b)))) -> match op {
-                OpEq -> Some(LitBool(a == b)),
-                OpNe -> Some(LitBool(a != b)),
-                OpAnd -> Some(LitBool(a && b)),
-                OpOr -> Some(LitBool(a || b)),
-                _ -> None,
-            },
-            (Some(CoValLit(LitInt(a))), Some(CoValLit(LitInt(b))))
-                if (isInt64Type(schemeBody(l.tscm)) && isInt64Type(schemeBody(r.tscm))) ->
-                coFoldInt64Op(op, a, b, v -> LitInt(v)),
-            (Some(CoValLit(LitChar(a))), Some(CoValLit(LitChar(b)))) -> {
-                let ua = a & 255;
-                let ub = b & 255;
-                match op {
-                    OpEq -> Some(LitBool(ua == ub)),
-                    OpNe -> Some(LitBool(ua != ub)),
-                    OpLt -> Some(LitBool(ua < ub)),
-                    OpLe -> Some(LitBool(ua <= ub)),
-                    OpGt -> Some(LitBool(ua > ub)),
-                    OpGe -> Some(LitBool(ua >= ub)),
-                    _ -> None,
-                }
-            },
-            _ -> None,
-        };
-        mapOption(litOpt, lit -> TaggedTerm { tspan: sp, tscm: sc, tnode: TmLit(lit) })
+        _ -> None,
     }
 
 def coFoldLabel(cctx: CombOptCtx, caller: String, fd: FunDef, args: List TaggedTerm, env: CoEnv): Option Lit =
@@ -4363,55 +4337,25 @@ def coMakeProdOps(
 
 // ---- Local Direct-Only Cell Store-to-Load Forwarding & Dead Write-Only Cell Elimination ----
 
-def coIsUnshadowedCellOp(cctx: CombOptCtx, nm: String, base: String): Bool =
-    (nm == "$gs$" + base || nm == base) && !isShadowedBuiltin(nm, cctx.coFns, cctx.coExterns)
-
 def coIsCellNewInit(cctx: CombOptCtx, rhs: TaggedTerm): Option TaggedTerm = match rhs.tnode {
-    TmApplyDir(vd, Cons(init, Nil)) if (coIsUnshadowedCellOp(cctx, vd.vname, "cellNew")) -> Some(init),
+    TmApplyDir(vd, Cons(init, Nil)) if (isCellNewName(vd.vname, cctx.coFns, cctx.coExterns)) -> Some(init),
     _ -> None,
 }
 
 def coIsCellGetOf(cctx: CombOptCtx, tm: TaggedTerm, cellNm: String): Bool = match tm.tnode {
-    TmApplyDir(vd, Cons(arg0, Nil)) if (coIsUnshadowedCellOp(cctx, vd.vname, "cellGet")) ->
-        match arg0.tnode { TmVar(v) -> v == cellNm, _ -> false },
+    TmApplyDir(vd, Cons(arg0, Nil)) if (isCellGetName(vd.vname, cctx.coFns, cctx.coExterns)) ->
+        isVarTermNamed(arg0, cellNm),
     _ -> false,
 }
 
 def coMatchCellSetOf(cctx: CombOptCtx, tm: TaggedTerm, cellNm: String): Option (VarDecl, TaggedTerm, TaggedTerm) = match tm.tnode {
-    TmApplyDir(vd, Cons(arg0, Cons(valTm, Nil))) if (coIsUnshadowedCellOp(cctx, vd.vname, "cellSet")) ->
-        match arg0.tnode { TmVar(v) if (v == cellNm) -> Some((vd, arg0, valTm)), _ -> None },
+    TmApplyDir(vd, Cons(arg0, Cons(valTm, Nil))) if (isCellSetName(vd.vname, cctx.coFns, cctx.coExterns) && isVarTermNamed(arg0, cellNm)) ->
+        Some((vd, arg0, valTm)),
     _ -> None,
 }
 
-def coIsDirectOnlyCellInTerm(cctx: CombOptCtx, tm: TaggedTerm, cellNm: String, sawGet: Cell Bool, sawSet: Cell Bool): Bool = match tm.tnode {
-    TmVar(v) -> v != cellNm,
-    TmMakeCls(vd, cls, body) ->
-        !listContainsStr(cls.clsFvs, cellNm)
-        && (vd.vname == cellNm || coIsDirectOnlyCellInTerm(cctx, body, cellNm, sawGet, sawSet)),
-    TmLet(vd, rhs, body) ->
-        coIsDirectOnlyCellInTerm(cctx, rhs, cellNm, sawGet, sawSet)
-        && (vd.vname == cellNm || coIsDirectOnlyCellInTerm(cctx, body, cellNm, sawGet, sawSet)),
-    TmJoin(js, entry) ->
-        coIsDirectOnlyCellInTerm(cctx, entry, cellNm, sawGet, sawSet)
-        && (any(js.jsParams, (p: VarDecl) -> p.vname == cellNm)
-            || coIsDirectOnlyCellInTerm(cctx, js.jsBody, cellNm, sawGet, sawSet)),
-    TmMatch(s, arms) ->
-        coIsDirectOnlyCellInTerm(cctx, s, cellNm, sawGet, sawSet)
-        && all(arms, (a: CoreArm) ->
-            patBindsName(a.caPat, cellNm)
-            || ((match a.caGuard { Some(g) -> coIsDirectOnlyCellInTerm(cctx, g, cellNm, sawGet, sawSet), None -> true })
-                && coIsDirectOnlyCellInTerm(cctx, a.caBody, cellNm, sawGet, sawSet))
-        ),
-    TmApplyDir(vd, Cons(arg0, Nil)) if (coIsUnshadowedCellOp(cctx, vd.vname, "cellGet") && match arg0.tnode { TmVar(v) -> v == cellNm, _ -> false }) -> {
-        sawGet <- true;
-        true
-    },
-    TmApplyDir(vd, Cons(arg0, Cons(valTm, Nil))) if (coIsUnshadowedCellOp(cctx, vd.vname, "cellSet") && match arg0.tnode { TmVar(v) -> v == cellNm, _ -> false }) -> {
-        sawSet <- true;
-        coIsDirectOnlyCellInTerm(cctx, valTm, cellNm, sawGet, sawSet)
-    },
-    _ -> !anyChild(tm, c -> !coIsDirectOnlyCellInTerm(cctx, c, cellNm, sawGet, sawSet)),
-}
+def coIsDirectOnlyCellInTerm(cctx: CombOptCtx, tm: TaggedTerm, cellNm: String, sawGet: Cell Bool, sawSet: Cell Bool): Bool =
+    isDirectOnlyCellInTerm(tm, cellNm, cctx.coFns, cctx.coExterns, sawGet, sawSet)
 
 def coReplaceLeadingCellGet(cctx: CombOptCtx, tm: TaggedTerm, cellNm: String, repl: TaggedTerm): Option TaggedTerm =
     if (coIsCellGetOf(cctx, tm, cellNm)) Some(repl)

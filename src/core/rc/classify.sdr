@@ -33,6 +33,7 @@ use core.layout.{
     UnboxedAdtSpec, UnboxedVariantSlice,
     UaZst, UaEnum, UaTransparent, UaNullNiche, UaScalarNiche, UaFieldNiche, UaStruct, UaTaggedFlat, UaTaggedOverlap
 }
+use core.purity.{typeIsDeeplyImmutablePureWith}
 use core.escape.inline_cell.{InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, computeInlineCellPlan}
 use core.rc.kernel.{
     RcMode, RcNone, RcStOnly, RcBiasedMt, rcModeJoin, rcClassifyMode, rcLocalDataUsesStack,
@@ -415,155 +416,15 @@ pub def rcTypeCacheKeyIn(layout: LayoutEnv, adtReg: Map String AdtInfo, ty: Type
         },
 }
 
-// Order-independent, field-order-independent deep-immutability check for a single global type.
-// Uses a fresh per-call `localMemo` storing `(isDeepImm, subtreeHeight)` and rejects any
-// cached `(true, h)` when `depth + h >= 32`, while never caching depth-truncated results
-// (`hitDepth == true`). Thus neither global declaration order nor sibling field order can
-// alter the decision, while diamond DAGs remain O(|V|+|E|). Computed once per global in
-// `buildRcClassifyCtxWithOverrides` and shared identically with `computeMtReachableTypes`
-// and `emitRcMarkGlobalImmortal`.
-def maxInt2(a: Int, b: Int): Int = if (a >= b) a else b
-
-def typeIsDeeplyImmutablePureRec(
-    layout: LayoutEnv,
-    adtReg: Map String AdtInfo,
-    localMemo: Map String (Bool, Int),
-    ty0: Type,
-    visiting: List String,
-    boundParams: List String,
-    depth: Int
-): (Bool, Bool, Bool, Int) =
-    if (depth >= 32) (false, false, true, 0)
-    else {
-        let ty = semanticUnwrapTransparentRec(layout, adtReg, ty0, depth);
-        match ty {
-            TyVoid -> (true, false, false, 0),
-            TyVar(v) ->
-                if (listContainsStr(boundParams, v)) (true, false, false, 0)
-                else (false, false, false, 0),
-            TyFresh(_) -> (false, false, false, 0),
-            TyArr(_, _, _, _) -> (false, false, false, 0),
-            TyTuple(es) -> {
-                let ok = cell true;
-                let cyc = cell false;
-                let dep = cell false;
-                let maxH = cell 0;
-                forEach(es, e -> if (@ok) {
-                    let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, e, visiting, boundParams, depth + 1);
-                    if (!r) ok <- false;
-                    if (c) cyc <- true;
-                    if (d) dep <- true;
-                    maxH <- maxInt2(@maxH, h + 1)
-                });
-                (@ok, @cyc, @dep, @maxH)
-            },
-            TyCon(n) ->
-                if (n == "String" || (n != "Ptr" && n != "ScopedPtr" && isBuiltinScalarConName(adtReg, n))) (true, false, false, 0)
-                else match mapGet(localMemo, n) {
-                    Some((v, h)) ->
-                        if (v && depth + h >= 32) (false, false, true, h)
-                        else (v, false, false, h),
-                    None ->
-                        if (listContainsStr(visiting, n)) (true, true, false, 0)
-                        else if (isAdtSidraTypeIn(layout, ty)) match mapGet(adtReg, n) {
-                            Some(ai) if (!ai.isCStruct) -> {
-                                let nextVis = Cons(n, visiting);
-                                let ok = cell true;
-                                let cyc = cell false;
-                                let dep = cell false;
-                                let maxH = cell 0;
-                                forEach(ai.variants, (vi: VariantInfo) -> if (@ok) {
-                                    forEach(vi.fieldTypes, ft -> if (@ok) {
-                                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, Nil, depth + 1);
-                                        if (!r) ok <- false;
-                                        if (c) cyc <- true;
-                                        if (d) dep <- true;
-                                        maxH <- maxInt2(@maxH, h + 1)
-                                    })
-                                });
-                                let res = @ok;
-                                if (!@dep && (!res || !@cyc)) mapInsert(localMemo, n, (res, @maxH));
-                                (res, @cyc, @dep, @maxH)
-                            },
-                            _ -> (false, false, false, 0),
-                        } else (false, false, false, 0),
-                },
-            TyComp(_, _) -> {
-                let bn = typeHeadName(ty) ?? "";
-                let targs = extractTypeArgs(ty);
-                if (bn == "Simd") (true, false, false, 0)
-                else if (bn == "ImmArray") {
-                    let ok = cell true;
-                    let cyc = cell false;
-                    let dep = cell false;
-                    let maxH = cell 0;
-                    forEach(targs, ta -> if (@ok) {
-                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, boundParams, depth + 1);
-                        if (!r) ok <- false;
-                        if (c) cyc <- true;
-                        if (d) dep <- true;
-                        maxH <- maxInt2(@maxH, h + 1)
-                    });
-                    (@ok, @cyc, @dep, @maxH)
-                } else if (bn == "Cell" || bn == "MutArray" || bn == "MVar" || bn == "Chan"
-                    || bn == "Task" || bn == "Actor" || bn == "GCHandle" || bn == "CFnPtr" || bn == "CArray") (false, false, false, 0)
-                else if (isAdtSidraTypeIn(layout, ty)) {
-                    let argsOk = cell true;
-                    let argsCyc = cell false;
-                    let argsDep = cell false;
-                    let argsH = cell 0;
-                    forEach(targs, ta -> if (@argsOk) {
-                        let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ta, visiting, boundParams, depth + 1);
-                        if (!r) argsOk <- false;
-                        if (c) argsCyc <- true;
-                        if (d) argsDep <- true;
-                        argsH <- maxInt2(@argsH, h + 1)
-                    });
-                    if (!@argsOk) (false, false, @argsDep, @argsH)
-                    else match mapGet(localMemo, bn) {
-                        Some((v, h)) ->
-                            if (v && depth + h >= 32) (false, false, true, maxInt2(@argsH, h))
-                            else (v, @argsCyc, @argsDep, maxInt2(@argsH, h)),
-                        None ->
-                            if (listContainsStr(visiting, bn)) (true, true, @argsDep, @argsH)
-                            else match mapGet(adtReg, bn) {
-                                Some(ai) if (!ai.isCStruct) -> {
-                                    let nextVis = Cons(bn, visiting);
-                                    let ok = cell true;
-                                    let cyc = cell false;
-                                    let dep = cell false;
-                                    let maxH = cell 0;
-                                    forEach(ai.variants, (vi: VariantInfo) -> if (@ok) {
-                                        forEach(vi.fieldTypes, ft -> if (@ok) {
-                                            let (r, c, d, h) = typeIsDeeplyImmutablePureRec(layout, adtReg, localMemo, ft, nextVis, ai.typeParams, depth + 1);
-                                            if (!r) ok <- false;
-                                            if (c) cyc <- true;
-                                            if (d) dep <- true;
-                                            maxH <- maxInt2(@maxH, h + 1)
-                                        })
-                                    });
-                                    let res = @ok;
-                                    if (!@dep && (!res || !@cyc)) mapInsert(localMemo, bn, (res, @maxH));
-                                    (res, @argsCyc || @cyc, @argsDep || @dep, maxInt2(@argsH, @maxH))
-                                },
-                                _ -> (false, false, @argsDep, @argsH),
-                            },
-                    }
-                } else (false, false, false, 0)
-            },
-        }
-    }
-
-// Pure per-global deep-immutability decision with a fresh local memo (zero cross-global
-// cache sharing, completely independent of global declaration order and field order).
+// Pure per-global deep-immutability decision delegating to the unified
+// height-tracked DAG-memoized SSOT in `core.purity` (zero cross-global cache
+// sharing, independent of global declaration order and field order).
 pub def rcTypeIsDeeplyImmutablePureIn(
     layout: LayoutEnv,
     adtReg: Map String AdtInfo,
     ty: Type
-): Bool = {
-    let (deepImm, _, _, _) = typeIsDeeplyImmutablePureRec(layout, adtReg, mapNew(), ty, Nil, Nil, 0);
-    deepImm
-}
+): Bool =
+    typeIsDeeplyImmutablePureWith(adtReg, Some((t, d) -> semanticUnwrapTransparentRec(layout, adtReg, t, d)), ty)
 
 // Closed-world publish-boundary MT type-reachability analysis:
 // Computes the exact transitive closure of heap types reachable from ALL runtime MT

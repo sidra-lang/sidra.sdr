@@ -1087,4 +1087,70 @@ if ! grep -q 'call .*@__sdr_fn_classId(' "$TMP_DIR/label_shadow.ll"; then
     exit 1
 fi
 
+# Wave 3 unified `typeIsDeeplyImmutable` SSOT invariants:
+# (a) declaration/field order independence + 18-level diamond DAG linearity
+# (b) user-defined `Simd` ADT shadowing is NOT misclassified as deeply immutable
+# (c) `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` and `check`/`-e`/`verify` consistency
+"$PYTHON" - "$TMP_DIR/w3_dag_a.sdr" "$TMP_DIR/w3_dag_b.sdr" << 'PYEOF'
+import sys
+
+def build_src(swap_order: bool) -> str:
+    lines = ["use std.str.intToStr", "data D0 { v0: Int }"]
+    for i in range(1, 19):
+        if swap_order:
+            lines.append(f"data D{i} {{ r{i}: D{i-1}, l{i}: D{i-1} }}")
+        else:
+            lines.append(f"data D{i} {{ l{i}: D{i-1}, r{i}: D{i-1} }}")
+    # User-defined `Simd` ADT carrying a mutable Cell must stay runtime-initialized.
+    lines.append("data Simd a { slot: Cell a }")
+    lines.append("def mkLeaf(n: Int): D0 = D0 { v0: n }")
+    lines.append("def mkDag(): D6 = {")
+    lines.append("    let d0 = mkLeaf(7);")
+    for i in range(1, 7):
+        lines.append(f"    let d{i} = D{i} {{ l{i}: d{i-1}, r{i}: d{i-1} }};")
+    lines.append("    d6")
+    lines.append("}")
+    lines.append("def mkDeepOpt(): Option D18 = None")
+    if swap_order:
+        lines.append("def gUserSimd: Simd Int = Simd { slot: cell 9 }")
+        lines.append("def gDeepOpt: Option D18 = mkDeepOpt()")
+        lines.append("def gDag: D6 = mkDag()")
+    else:
+        lines.append("def gDag: D6 = mkDag()")
+        lines.append("def gDeepOpt: Option D18 = mkDeepOpt()")
+        lines.append("def gUserSimd: Simd Int = Simd { slot: cell 9 }")
+    lines.append("verified def dagCheck(x: Int): Int")
+    lines.append("    requires x == 7")
+    lines.append("    ensures r -> r == 16")
+    lines.append("= x + 9")
+    lines.append("def main(): Void = {")
+    lines.append("    let leaf = gDag.l6.r5.l4.r3.l2.r1.v0;")
+    lines.append("    let optBonus = match gDeepOpt { None -> 0, Some(_) -> 1 };")
+    lines.append("    gUserSimd.slot <- @gUserSimd.slot + leaf + optBonus;")
+    lines.append('    printLn(intToStr(dagCheck(leaf)) + ":" + intToStr(@gUserSimd.slot))')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+open(sys.argv[1], "w", encoding="utf-8").write(build_src(False))
+open(sys.argv[2], "w", encoding="utf-8").write(build_src(True))
+PYEOF
+
+for TAG in a b; do
+    "$ABS_SIDRA_BIN" check --no-project "$TMP_DIR/w3_dag_${TAG}.sdr" > /dev/null
+    "$ABS_SIDRA_BIN" verify --no-project --fn dagCheck "$TMP_DIR/w3_dag_${TAG}.sdr" > /dev/null
+    for JOBS in 1 4; do
+        SIDRA_JOBS="$JOBS" "$ABS_SIDRA_BIN" -O2 --no-cache -e "$TMP_DIR/w3_dag_${TAG}.sdr" -o "$TMP_DIR/w3_dag_${TAG}_j${JOBS}.ll"
+        verify_ir "$TMP_DIR/w3_dag_${TAG}_j${JOBS}.ll"
+        "$PYTHON" - "$TMP_DIR/w3_dag_${TAG}_j${JOBS}.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+assert re.search(r'@__gval_[^\s=]*gDag\s*=\s*(?:internal|hidden)\s+constant\b', ir), "gDag diamond DAG should bake as constant!"
+assert re.search(r'@__gval_[^\s=]*gUserSimd\s*=\s*(?:internal|hidden)\s+global\b', ir), "user-defined Simd with Cell MUST remain runtime global!"
+PYEOF
+    done
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/w3_dag_${TAG}_j4.ll" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/w3_dag_${TAG}$EXE_EXT"
+    assert_eq "w3_dag_${TAG}" "16:16" "$("$TMP_DIR/w3_dag_${TAG}$EXE_EXT")"
+done
+
 echo "PASS [p8_6_ctfe_rodata]: all P8.6 CTFE & .rodata static constant baking tests passed"

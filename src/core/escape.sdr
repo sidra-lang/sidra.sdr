@@ -24,11 +24,12 @@ use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, unwrapTranspa
 use core.modes.kernel.localAllocAllowsStack
 use core.rc.kernel.{rcClsApplyArgEscapeRank, rcParamSeedReusable, rcClsSigInvalidated, rcClsSigRankFold, rcEscapeUpdateNeedsWorklist, rcJoinFixpointStep}
 use core.{
-    TaggedTerm, CoreArm, FunDef, GlobalValDef, ExternDef, ClosureSpec,
+    TaggedTerm, CoreArm, FunDef, GlobalValDef, ExternDef, ClosureSpec, JoinSpec,
     withFunBody,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
-    eachJoinContract,
+    TmRcReset, TmRcReuse,
+    eachJoinContract, mapJoinContract, anyTermChildScoped,
     AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
     ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
     ScopedAllocPlan, EscapeInfo, CoreProgram,
@@ -39,7 +40,7 @@ use core.{
 use call_graph.foldScc
 use sym.{SymTable, symTableNew, symIntern, symResolve, symLookupOrInvalid, symIdIsValid, symIdRaw, symIdOf, symCount}
 use core.ir.eachDirectCallee
-use core.purity.{isCellNewAllowed, isCellGetAllowed, isCellSetAllowed}
+use core.purity.{isCellNewAllowed, isCellGetAllowed, isCellSetAllowed, incBindCount}
 use core.layout.{LayoutEnv, newLayoutEnv, unboxedAdtSpecIn, inlineTyHeadName, computeRecursiveAdts, computeInlineCycleAdts}
 pub use core.escape.inline_cell.{
     InlineCellAdtSpec, InlineCellPlan, emptyInlineCellPlan, adtInstKey, computeInlineCellPlan
@@ -710,31 +711,31 @@ def isKnownClosureFreeHead(n: String): Bool =
     || n == "MutArray" || n == "ImmArray"
     || n == "MVar" || n == "Chan" || n == "GCHandle" || n == "CFnPtr"
 
-def fieldTypeMayHaveClosure(knownAdts: Map String Bool, closureAdts: Map String Bool, ty: Type): Bool = match ty {
+def typeMayContainClosureWith(
+    knownAdts: Map String Bool,
+    closureAdts: Map String Bool,
+    tyVarMayContain: Bool,
+    ty: Type
+): Bool = match ty {
     TyVoid -> false,
-    TyVar(_) -> false,
+    TyVar(_) -> tyVarMayContain,
     TyFresh(_) -> true,
     TyArr(_, _, _, _) -> true,
     TyCon(n) ->
         if (isKnownClosureFreeHead(n)) false
         else if (mapContains(knownAdts, n)) mapContains(closureAdts, n)
         else true,
-    TyComp(b, a) -> fieldTypeMayHaveClosure(knownAdts, closureAdts, b) || fieldTypeMayHaveClosure(knownAdts, closureAdts, a),
-    TyTuple(es) -> any(es, e -> fieldTypeMayHaveClosure(knownAdts, closureAdts, e)),
+    TyComp(b, a) ->
+        typeMayContainClosureWith(knownAdts, closureAdts, tyVarMayContain, b)
+        || typeMayContainClosureWith(knownAdts, closureAdts, tyVarMayContain, a),
+    TyTuple(es) -> any(es, e -> typeMayContainClosureWith(knownAdts, closureAdts, tyVarMayContain, e)),
 }
 
-def typeMayContainClosure(hints: EscapeAdtHints, ty: Type): Bool = match ty {
-    TyVoid -> false,
-    TyArr(_, _, _, _) -> true,
-    TyVar(_) -> true,
-    TyFresh(_) -> true,
-    TyCon(n) ->
-        if (isKnownClosureFreeHead(n)) false
-        else if (mapContains(hints.ahKnownAdts, n)) mapContains(hints.ahClosureAdts, n)
-        else true,
-    TyComp(b, a) -> typeMayContainClosure(hints, b) || typeMayContainClosure(hints, a),
-    TyTuple(es) -> any(es, e -> typeMayContainClosure(hints, e)),
-}
+def fieldTypeMayHaveClosure(knownAdts: Map String Bool, closureAdts: Map String Bool, ty: Type): Bool =
+    typeMayContainClosureWith(knownAdts, closureAdts, false, ty)
+
+def typeMayContainClosure(hints: EscapeAdtHints, ty: Type): Bool =
+    typeMayContainClosureWith(hints.ahKnownAdts, hints.ahClosureAdts, true, ty)
 
 def buildEscapeAdtHints(
     adtReg: Map String AdtInfo,
@@ -3007,12 +3008,6 @@ def runEscapePhase2Parallel(
     }
 }
 
-def bumpBinderCount(counts: Map String Int, name: String): Void =
-    match mapGet(counts, name) {
-        Some(n) -> mapInsert(counts, name, n + 1),
-        None -> mapInsert(counts, name, 1),
-    }
-
 def isCellNewTerm(tm: TaggedTerm, allowCellOps: Bool): Bool = match tm.tnode {
     TmApplyDir(fvd, Cons(_, Nil)) -> isCellNewAllowed(allowCellOps, fvd.vname),
     _ -> false,
@@ -3028,22 +3023,32 @@ def collectBindCountsAndCells(
     match tm.tnode {
         TmVar(v) -> mapInsert(usedNames, v, true),
         TmLet(vd, val, _) -> {
-            bumpBinderCount(counts, vd.vname);
+            incBindCount(counts, vd.vname);
             mapInsert(usedNames, vd.vname, true);
             if (isCellNewTerm(val, allowCellOps)) mapInsert(cellBinds, vd.vname, true)
         },
         TmMakeCls(vd, cls, _) -> {
-            bumpBinderCount(counts, vd.vname);
+            incBindCount(counts, vd.vname);
             mapInsert(usedNames, vd.vname, true);
             forEach(cls.clsFvs, fv -> mapInsert(usedNames, fv, true))
         },
+        TmJoin(js, _) ->
+            forEach(js.jsParams, (p: VarDecl) -> {
+                incBindCount(counts, p.vname);
+                mapInsert(usedNames, p.vname, true)
+            }),
         TmMatch(_, arms) ->
             forEach(arms, (a: CoreArm) ->
                 forEach(collectPatVarsList(a.caPat, Nil), pv -> {
-                    bumpBinderCount(counts, pv);
+                    incBindCount(counts, pv);
                     mapInsert(usedNames, pv, true)
                 })
             ),
+        TmRcReset(tok, _, _, _, _, _) -> {
+            incBindCount(counts, tok);
+            mapInsert(usedNames, tok, true)
+        },
+        TmRcReuse(tok, _, _, _, _, _, _) -> mapInsert(usedNames, tok, true),
         _ -> (),
     };
     eachChild(tm, c -> collectBindCountsAndCells(c, allowCellOps, counts, cellBinds, usedNames))
@@ -3053,17 +3058,7 @@ def termClosureFvsMention(tm: TaggedTerm, name: String): Bool = match tm.tnode {
     TmMakeCls(vd, cls, body) ->
         listContainsStr(cls.clsFvs, name)
         || (vd.vname != name && termClosureFvsMention(body, name)),
-    TmLet(vd, e1, e2) ->
-        termClosureFvsMention(e1, name)
-        || (vd.vname != name && termClosureFvsMention(e2, name)),
-    TmMatch(s, arms) ->
-        termClosureFvsMention(s, name)
-        || any(arms, (a: CoreArm) ->
-            !patBindsName(a.caPat, name)
-            && ((match a.caGuard { Some(g) -> termClosureFvsMention(g, name), None -> false })
-                || termClosureFvsMention(a.caBody, name))
-        ),
-    _ -> anyChild(tm, c -> termClosureFvsMention(c, name)),
+    _ -> anyTermChildScoped(tm, Nil, (c, sh) -> !listContainsStr(sh, name) && termClosureFvsMention(c, name)),
 }
 
 def allocFreshCellBinderName(base: String, usedNames: Map String Bool, counter: Cell Int): String = {
@@ -3118,6 +3113,28 @@ def renameCollidingCellsInTerm(
         let bodyR = renameCollidingCellsInTerm(body, allowCellOps, counts, usedNames, counter, Cons((vd.vname, vd.vname), subst));
         TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, bodyR) }
     },
+    TmJoin(js, entry) -> {
+        let entryR = renameCollidingCellsInTerm(entry, allowCellOps, counts, usedNames, counter, subst);
+        let jSubst = foldl(js.jsParams, subst, (acc, p: VarDecl) -> Cons((p.vname, p.vname), acc));
+        let contractR = mapJoinContract(js.jsContract, c -> renameCollidingCellsInTerm(c, allowCellOps, counts, usedNames, counter, jSubst));
+        let bodyR = renameCollidingCellsInTerm(js.jsBody, allowCellOps, counts, usedNames, counter, jSubst);
+        TaggedTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmJoin(JoinSpec {
+                jsName: js.jsName,
+                jsParams: js.jsParams,
+                jsBody: bodyR,
+                jsIsRec: js.jsIsRec,
+                jsContract: contractR,
+            }, entryR),
+        }
+    },
+    TmRcReset(tok, s, srcTag, srcMode, kept, body) -> {
+        let sr = renameCollidingCellsInTerm(s, allowCellOps, counts, usedNames, counter, subst);
+        let bodyR = renameCollidingCellsInTerm(body, allowCellOps, counts, usedNames, counter, Cons((tok, tok), subst));
+        TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmRcReset(tok, sr, srcTag, srcMode, kept, bodyR) }
+    },
     TmMatch(s, arms) -> {
         let sr = renameCollidingCellsInTerm(s, allowCellOps, counts, usedNames, counter, subst);
         let armsR = map(arms, (a: CoreArm) -> {
@@ -3151,11 +3168,11 @@ pub def uniquifyCollidingCellBinders(
             let cellBinds: Map String Bool = mapNew();
             let usedNames: Map String Bool = mapNew();
             forEach(fd.fnParams, (pvd: VarDecl) -> {
-                bumpBinderCount(counts, pvd.vname);
+                incBindCount(counts, pvd.vname);
                 mapInsert(usedNames, pvd.vname, true)
             });
             forEach(fd.fnFvs, (fvd: VarDecl) -> {
-                bumpBinderCount(counts, fvd.vname);
+                incBindCount(counts, fvd.vname);
                 mapInsert(usedNames, fvd.vname, true)
             });
             collectBindCountsAndCells(fd.fnBody, allowCellOps, counts, cellBinds, usedNames);
