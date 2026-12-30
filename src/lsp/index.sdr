@@ -1,6 +1,6 @@
 // Sidra LSP: Symbol resolution, workspace indexing, references & rename
 
-use std.control.{forEach, foldl, any, findMap, map}
+use std.control.{forEach, foldl, any, findMap, map, len}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.listRev
@@ -19,8 +19,10 @@ use std.codec.{Value, VNull, VStr, VArr, VObj}
 use sys.fs.{fileExists, isDir, readFile}
 use ast.{
     Span,
+    Type,
     isPublicVis,
     headTypeConName,
+    stripModeType,
     ScmSlot,
     schemeBody,
     Pattern,
@@ -29,6 +31,7 @@ use ast.{
     PatStruct,
     Form,
     ExVar,
+    ExApply,
     ExStructInit,
     ExStructUpdate,
     ExAbs,
@@ -74,7 +77,11 @@ use diag.{SourceFile, diagReset, diagRegisterFile, diagRegisteredFiles}
 use lexer.{Token, TkIdent, TkDot, TkLBrace, TkLParen, TkRParen, TkComma, TkDef, TkSym, TkEof, tokenizeInFile, isKeywordWord}
 use parser.parseFileModuleInFile
 use loader.{NameInfo, loaderCanonicalPath, loaderLastPublicExports}
-use infer.{InferOutput}
+use infer.{InferOutput, AdtInfo, VariantInfo}
+use infer.ufcs_kernel.{
+    DrkRecordHasField, DrkRecordNoField, DrkUnresolvedVar,
+    UckCallable, DcaUfcsCall, decideDotCallResolve
+}
 use stdlib_bundle.{builtinModuleSource}
 use pkg.{findProjectRoot, asBoolOr}
 use lsp.protocol.{
@@ -513,7 +520,7 @@ pub def resolveTargetAtOffset(doc: DocState, off: Int): Option (SymTarget, Int, 
                                         Some(lb) -> Some(makeLocalTarget(docCanon, lb)),
                                         None -> mapOption(lookupDefExact(inf.defs, qname), d -> makeTopDefTarget(doc, d, qname, defIsTypeDecl(d, qname))),
                                     },
-                                    ExField(base, fname) if (fname == word) ->
+                                    ExField(base, fname, _) if (fname == word) ->
                                         match headTypeConName(schemeBody(base.ty)) {
                                             Some(adtName) -> mapOption(lookupDefExact(inf.defs, adtName), adtDef -> makeFieldTarget(doc, adtDef, fname)),
                                             None -> None,
@@ -843,6 +850,8 @@ def collectLocalOccsInPatBinds(
 def collectLocalOccsInMatchArms(
     uri: String,
     src: String,
+    inf: InferOutput,
+    curMod: String,
     fPos: Span,
     arms: List MatchArm,
     fileId: Int,
@@ -860,13 +869,124 @@ def collectLocalOccsInMatchArms(
             uri, src, fileId, arm.pat, fPos.start, fPos.end, locals, targetDefSpan,
             includeDecl, newNameOpt, dupMsgOpt, conflict, seen, outRev
         );
-        forEach(arm.guard, g -> collectLocalOccsInForm(uri, src, g, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
-        collectLocalOccsInForm(uri, src, arm.body, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+        forEach(arm.guard, g -> collectLocalOccsInForm(uri, src, inf, curMod, g, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+        collectLocalOccsInForm(uri, src, inf, curMod, arm.body, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
     })
+
+def lspUfcsSpanKey(sp: Span): String =
+    intToStr(sp.fileId) + ":" + intToStr(sp.start) + ":" + intToStr(sp.end)
+
+def ufcsCallWasUnresolved(inf: InferOutput, sp: Span): Bool =
+    mapContains(inf.ufcsUnresolvedSpans, lspUfcsSpanKey(sp))
+
+def isVisibleSingleVariantStruct(inf: InferOutput, curMod: String, adtName: String): Bool =
+    match mapGet(inf.adtReg, adtName) {
+        Some(ai) if (len(ai.variants) == 1 && !(ai.isOpaque && qnameModulePrefix(ai.adtName) != curMod)) ->
+            match ai.variants {
+                Cons(vi, _) -> match vi.fieldNames {
+                    Some(_) -> true,
+                    None -> false,
+                },
+                Nil -> false,
+            },
+        _ -> false,
+    }
+
+def anyVisibleStructHasFieldNamed(inf: InferOutput, curMod: String, fieldName: String): Option String = {
+    let n = vecLen(inf.adtNames);
+    let found: Cell (Option String) = cell None;
+    for (k = 0) {
+        if (k < n && match @found { None -> true, Some(_) -> false }) {
+            let anm = vecGetOr(inf.adtNames, k, "");
+            match mapGet(inf.adtReg, anm) {
+                Some(ai) if (len(ai.variants) == 1 && !(ai.isOpaque && qnameModulePrefix(ai.adtName) != curMod)) ->
+                    match ai.variants {
+                        Cons(vi, _) -> match vi.fieldNames {
+                            Some(fns) if (any(fns, fn0 -> fn0 == fieldName)) -> found <- Some(ai.adtName),
+                            _ -> (),
+                        },
+                        Nil -> (),
+                    },
+                _ -> (),
+            };
+            continue(k + 1)
+        }
+    };
+    @found
+}
+
+def recvHasVisibleFieldNamed(inf: InferOutput, curMod: String, recvTy: Type, fieldName: String): Option String =
+    match headTypeConName(stripModeType(recvTy)) {
+        Some(adtName) -> match mapGet(inf.adtReg, adtName) {
+            Some(ai) if (len(ai.variants) == 1 && !(ai.isOpaque && qnameModulePrefix(ai.adtName) != curMod)) ->
+                match ai.variants {
+                    Cons(vi, _) -> match vi.fieldNames {
+                        Some(fns) if (any(fns, fn0 -> fn0 == fieldName)) -> Some(ai.adtName),
+                        _ -> None,
+                    },
+                    Nil -> None,
+                },
+            _ -> None,
+        },
+        None -> None,
+    }
+
+def checkUfcsRenameToFieldConflict(
+    inf: InferOutput,
+    curMod: String,
+    calleePos: Span,
+    recvTy: Type,
+    oldName: String,
+    newName: String
+): Option String =
+    if (ufcsCallWasUnresolved(inf, calleePos)) {
+        let visOpt = anyVisibleStructHasFieldNamed(inf, curMod, newName);
+        let hasVis = match visOpt { Some(_) -> true, None -> false };
+        match decideDotCallResolve(DrkUnresolvedVar, UckCallable, hasVis) {
+            DcaUfcsCall -> None,
+            _ -> Some("Renaming '" + oldName + "' to '" + newName + "' would create an ambiguous dot call '." + newName + "(...)' matching visible struct field on '" + shortSymName(visOpt ?? "") + "'"),
+        }
+    } else {
+        let recvFieldOpt = recvHasVisibleFieldNamed(inf, curMod, recvTy, newName);
+        let rk = match recvFieldOpt { Some(_) -> DrkRecordHasField, None -> DrkRecordNoField };
+        match decideDotCallResolve(rk, UckCallable, false) {
+            DcaUfcsCall -> None,
+            _ -> Some("Renaming '" + oldName + "' to '" + newName + "' would be shadowed by field '." + newName + "' on '" + shortSymName(recvFieldOpt ?? "") + "' at UFCS call"),
+        }
+    }
+
+def checkFieldRenameToUfcsConflict(
+    inf: InferOutput,
+    curMod: String,
+    calleePos: Span,
+    recvTy: Type,
+    targetAdtQn: String,
+    oldFieldName: String,
+    newFieldName: String
+): Option String =
+    if (ufcsCallWasUnresolved(inf, calleePos)) {
+        let isVis = isVisibleSingleVariantStruct(inf, curMod, targetAdtQn);
+        match decideDotCallResolve(DrkUnresolvedVar, UckCallable, isVis) {
+            DcaUfcsCall -> None,
+            _ -> Some("Renaming field '" + oldFieldName + "' to '" + newFieldName + "' would create an ambiguous dot call '." + newFieldName + "(...)' on unannotated receiver (visible struct '" + shortSymName(targetAdtQn) + "')"),
+        }
+    } else {
+        let isSameAdt = match headTypeConName(stripModeType(recvTy)) {
+            Some(an) -> an == targetAdtQn,
+            None -> false,
+        };
+        let rk = if (isSameAdt && isVisibleSingleVariantStruct(inf, curMod, targetAdtQn)) DrkRecordHasField else DrkRecordNoField;
+        match decideDotCallResolve(rk, UckCallable, false) {
+            DcaUfcsCall -> None,
+            _ -> Some("Renaming field '" + oldFieldName + "' to '" + newFieldName + "' would shadow UFCS call '." + newFieldName + "(...)' on '" + shortSymName(targetAdtQn) + "'"),
+        }
+    }
 
 def collectLocalOccsInForm(
     uri: String,
     src: String,
+    inf: InferOutput,
+    curMod: String,
     f: Form,
     fileId: Int,
     locals: List LocalBind,
@@ -878,6 +998,22 @@ def collectLocalOccsInForm(
     outRev: Cell (List OccSpan)
 ): Void = {
     match f.node {
+        ExApply(callee, args) -> {
+            match (newNameOpt, callee.node, args) {
+                (Some(nn), ExVar(name), Cons(recv, _))
+                    if (nn != name && callee.pos.fileId == fileId && recv.pos.fileId == fileId && recv.pos.end < callee.pos.start) ->
+                    match lookupLocalBind(locals, name) {
+                        Some(lb) if (spanEq(lb.lbSpan, targetDefSpan)) ->
+                            forEach(checkUfcsRenameToFieldConflict(inf, curMod, callee.pos, schemeBody(recv.ty), name, nn), msg ->
+                                conflict <- Some(msg)
+                            ),
+                        _ -> (),
+                    },
+                _ -> (),
+            };
+            collectLocalOccsInForm(uri, src, inf, curMod, callee, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            forEach(args, a -> collectLocalOccsInForm(uri, src, inf, curMod, a, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev))
+        },
         ExVar(name) ->
             if (f.pos.fileId == fileId) {
                 match lookupLocalBind(locals, name) {
@@ -905,10 +1041,10 @@ def collectLocalOccsInForm(
                 if (f.pos.fileId == fileId && f.pos.start < rawStart)
                     bindParamsForLocalOccs(ps, uri, src, fileId, f.pos.start, rawStart, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                 else locals;
-            collectLocalOccsInForm(uri, src, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+            collectLocalOccsInForm(uri, src, inf, curMod, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
         },
         ExStateFor(ps, xs, body) -> {
-            forEach(xs, x -> collectLocalOccsInForm(uri, src, x, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+            forEach(xs, x -> collectLocalOccsInForm(uri, src, inf, curMod, x, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
             let bs = stateBindings(src, fileId, f.pos.start, ps, xs);
             let inner = foldl(bs, locals, (acc, lb: LocalBind) -> {
                 if (spanEq(lb.lbSpan, targetDefSpan)) {
@@ -918,21 +1054,21 @@ def collectLocalOccsInForm(
                 };
                 Cons(lb, acc)
             });
-            collectLocalOccsInForm(uri, src, body, fileId, inner, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+            collectLocalOccsInForm(uri, src, inf, curMod, body, fileId, inner, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
         },
         ExLet(vd, rhs, body) -> {
-            collectLocalOccsInForm(uri, src, rhs, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            collectLocalOccsInForm(uri, src, inf, curMod, rhs, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
             let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
             let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, bindEnd);
             if (includeDecl && spanEq(bsp, targetDefSpan)) {
                 pushOcc(seen, outRev, uri, src, bsp.start, bsp.end)
             };
             let nextLocals = Cons(LocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, locals);
-            collectLocalOccsInForm(uri, src, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+            collectLocalOccsInForm(uri, src, inf, curMod, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
         },
         ExFor(pat, iter, body, stopOpt) -> {
-            collectLocalOccsInForm(uri, src, iter, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
-            forEach(stopOpt, sc -> collectLocalOccsInForm(uri, src, sc, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+            collectLocalOccsInForm(uri, src, inf, curMod, iter, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            forEach(stopOpt, sc -> collectLocalOccsInForm(uri, src, inf, curMod, sc, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
             let loopLocals = collectLocalOccsInPatBinds(
                 uri, src, fileId, pat, f.pos.start, body.pos.start, locals, targetDefSpan,
                 includeDecl, newNameOpt, Some("`for` pattern"), conflict, seen, outRev
@@ -941,36 +1077,36 @@ def collectLocalOccsInForm(
                 ExLoopContract(invs, decs, innerBody) -> {
                     forEach(invs, e -> {
                         let (_, invF) = e;
-                        collectLocalOccsInForm(uri, src, invF, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                        collectLocalOccsInForm(uri, src, inf, curMod, invF, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                     });
                     forEach(decs, e -> {
                         let (_, decF) = e;
-                        collectLocalOccsInForm(uri, src, decF, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                        collectLocalOccsInForm(uri, src, inf, curMod, decF, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                     });
-                    collectLocalOccsInForm(uri, src, innerBody, fileId, loopLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                    collectLocalOccsInForm(uri, src, inf, curMod, innerBody, fileId, loopLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                 },
-                _ -> collectLocalOccsInForm(uri, src, body, fileId, loopLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev),
+                _ -> collectLocalOccsInForm(uri, src, inf, curMod, body, fileId, loopLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev),
             }
         },
         ExMatch(scrut, arms) -> {
-            collectLocalOccsInForm(uri, src, scrut, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
-            collectLocalOccsInMatchArms(uri, src, f.pos, arms, fileId, locals, targetDefSpan, includeDecl, newNameOpt, Some("match arm"), conflict, seen, outRev)
+            collectLocalOccsInForm(uri, src, inf, curMod, scrut, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            collectLocalOccsInMatchArms(uri, src, inf, curMod, f.pos, arms, fileId, locals, targetDefSpan, includeDecl, newNameOpt, Some("match arm"), conflict, seen, outRev)
         },
         ExHandle(scrut, valArms, effArms) -> {
-            collectLocalOccsInForm(uri, src, scrut, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
-            collectLocalOccsInMatchArms(uri, src, f.pos, valArms, fileId, locals, targetDefSpan, includeDecl, newNameOpt, None, conflict, seen, outRev);
+            collectLocalOccsInForm(uri, src, inf, curMod, scrut, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            collectLocalOccsInMatchArms(uri, src, inf, curMod, f.pos, valArms, fileId, locals, targetDefSpan, includeDecl, newNameOpt, None, conflict, seen, outRev);
             forEach(effArms, (ea: EffectArm) -> {
                 let al = extendEffArmLocalBinds(src, fileId, ea, locals, lb ->
                     if (includeDecl && lb.lbSpan.end > lb.lbSpan.start && spanEq(lb.lbSpan, targetDefSpan)) {
                         pushOcc(seen, outRev, uri, src, lb.lbSpan.start, lb.lbSpan.end)
                     }
                 );
-                forEach(ea.eaGuard, g -> collectLocalOccsInForm(uri, src, g, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
-                collectLocalOccsInForm(uri, src, ea.eaBody, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                forEach(ea.eaGuard, g -> collectLocalOccsInForm(uri, src, inf, curMod, g, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+                collectLocalOccsInForm(uri, src, inf, curMod, ea.eaBody, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
             })
         },
         ExContract(fc, b) -> {
-            forEach(contractNonEnsForms(fc, b), h -> collectLocalOccsInForm(uri, src, h, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+            forEach(contractNonEnsForms(fc, b), h -> collectLocalOccsInForm(uri, src, inf, curMod, h, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
             forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
                 let elocals = match ec.ecBind {
                     Some(bn) -> {
@@ -982,10 +1118,10 @@ def collectLocalOccsInForm(
                     },
                     None -> locals,
                 };
-                collectLocalOccsInForm(uri, src, ec.ecExpr, fileId, elocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                collectLocalOccsInForm(uri, src, inf, curMod, ec.ecExpr, fileId, elocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
             })
         },
-        _ -> eachChild(f, c -> collectLocalOccsInForm(uri, src, c, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)),
+        _ -> eachChild(f, c -> collectLocalOccsInForm(uri, src, inf, curMod, c, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)),
     }
 }
 
@@ -1001,6 +1137,7 @@ pub data RenameScope {
     rsItems: List ModuleItem,
     rsAllowUnaliased: Bool,
     rsToks: Vec Token,
+    rsCurMod: String,
 }
 
 def dummyEofTok(): Token = Token { kind: TkEof, span: Span { fileId: 0, start: 0, end: 0 }, hadNewline: false }
@@ -1235,7 +1372,7 @@ def collectPatFieldOccsFromAst(
     _ -> (),
 }
 
-def extractQualBeforeTokIdx(toks: Vec Token, idx: Int): Option String = {
+def extractQualBeforeTokIdx(toks: Vec Token, idx: Int, minByteStart: Int): Option String = {
     let d = dummyEofTok();
     let j = cell (idx - 1);
     let segs: Cell (List String) = cell Nil;
@@ -1244,16 +1381,20 @@ def extractQualBeforeTokIdx(toks: Vec Token, idx: Int): Option String = {
     for () {
         if (!@done && @j >= 1) {
             let cur = @j;
-            let isDot = match vecGetOr(toks, cur, d).kind { TkDot -> true, _ -> false };
+            let dotTok = vecGetOr(toks, cur, d);
+            let isDot = dotTok.span.start >= minByteStart && match dotTok.kind { TkDot -> true, _ -> false };
             if (isDot) {
-                match vecGetOr(toks, cur - 1, d).kind {
-                    TkIdent(seg) -> {
-                        sawDot <- true;
-                        segs <- Cons(seg, @segs);
-                        j <- cur - 2
-                    },
-                    _ -> done <- true,
-                }
+                let prevTok = vecGetOr(toks, cur - 1, d);
+                if (prevTok.span.start >= minByteStart) {
+                    match prevTok.kind {
+                        TkIdent(seg) -> {
+                            sawDot <- true;
+                            segs <- Cons(seg, @segs);
+                            j <- cur - 2
+                        },
+                        _ -> done <- true,
+                    }
+                } else done <- true
             } else done <- true;
             continue()
         }
@@ -1266,15 +1407,18 @@ def extractQualBeforeTokIdx(toks: Vec Token, idx: Int): Option String = {
     } else None
 }
 
-def allowTokIdxRename(rscope: RenameScope, idx: Int, origName: String, targetQn: String, forRename: Bool): Bool =
+def allowTokIdxRenameAt(rscope: RenameScope, idx: Int, minByteStart: Int, origName: String, targetQn: String, forRename: Bool): Bool =
     if (!forRename) true
-    else match extractQualBeforeTokIdx(rscope.rsToks, idx) {
+    else match extractQualBeforeTokIdx(rscope.rsToks, idx, minByteStart) {
         Some(qual) -> {
             let canonMod = resolveModAliasInItems(rscope.rsItems, qual);
             modExportsTargetAsOrigName(rscope.rsExports, canonMod, origName, targetQn)
         },
         None -> rscope.rsAllowUnaliased,
     }
+
+def allowTokIdxRename(rscope: RenameScope, idx: Int, origName: String, targetQn: String, forRename: Bool): Bool =
+    allowTokIdxRenameAt(rscope, idx, 0, origName, targetQn, forRename)
 
 def findEnclosingScopeItems(items: List ModuleItem, posStart: Int, posEnd: Int): List ModuleItem =
     items
@@ -1362,6 +1506,45 @@ def collectTopDefOccsInForm(
         forEach(fields, entry -> { let (_, fv) = entry; collectTopDefOccsInForm(uri, src, inf, fv, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev) })
     };
     match f.node {
+        ExApply(callee, args) -> {
+            match (newNameOpt, callee.node, args) {
+                (Some(nn), ExVar(qn), Cons(recv, _))
+                    if (nn != target.stName && callee.pos.fileId == fileId && recv.pos.fileId == fileId && recv.pos.end < callee.pos.start) ->
+                    match target.stKind {
+                        SkTopDef if (qn == targetQn) -> {
+                            let shadowed = match lookupLocalBind(locals, qn) { Some(_) -> true, None -> false };
+                            if (!shadowed) {
+                                let tidx = findTokIdxForSpanLastIdent(rscope.rsToks, callee.pos.start, callee.pos.end);
+                                if (tidx >= 0) {
+                                    let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                                    let exactNameMatch = match tok.kind { TkIdent(nm) -> nm == target.stName, _ -> false };
+                                    if (exactNameMatch && allowTokIdxRenameAt(rscope, tidx, callee.pos.start, target.stName, targetQn, true)) {
+                                        forEach(checkUfcsRenameToFieldConflict(inf, rscope.rsCurMod, callee.pos, schemeBody(recv.ty), target.stName, nn), msg ->
+                                            conflict <- Some(msg)
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        SkField -> {
+                            let tidx = findTokIdxForSpanLastIdent(rscope.rsToks, callee.pos.start, callee.pos.end);
+                            if (tidx >= 0) {
+                                let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                                let callsNewName = match tok.kind { TkIdent(nm) -> nm == nn, _ -> false };
+                                if (callsNewName) {
+                                    forEach(checkFieldRenameToUfcsConflict(inf, rscope.rsCurMod, callee.pos, schemeBody(recv.ty), targetQn, target.stName, nn), msg ->
+                                        conflict <- Some(msg)
+                                    )
+                                }
+                            }
+                        },
+                        _ -> (),
+                    },
+                _ -> (),
+            };
+            collectTopDefOccsInForm(uri, src, inf, callee, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev);
+            forEach(args, a -> collectTopDefOccsInForm(uri, src, inf, a, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev))
+        },
         ExVar(qn) ->
             if (f.pos.fileId == fileId) {
                 match target.stKind {
@@ -1373,7 +1556,7 @@ def collectTopDefOccsInForm(
                                 let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
                                 let exactNameMatch = match tok.kind { TkIdent(nm) -> nm == target.stName, _ -> false };
                                 if (exactNameMatch) {
-                                    if (allowTokIdxRename(rscope, tidx, target.stName, targetQn, forRename)) {
+                                    if (allowTokIdxRenameAt(rscope, tidx, f.pos.start, target.stName, targetQn, forRename)) {
                                         forEach(newNameOpt, nn -> if (nn != target.stName) {
                                             forEach(lookupLocalBind(locals, nn), _ ->
                                                 conflict <- Some("Renaming '" + target.stName + "' to '" + nn + "' would be shadowed by a local binding")
@@ -1392,7 +1575,7 @@ def collectTopDefOccsInForm(
                     _ -> (),
                 }
             },
-        ExField(base, fname) -> {
+        ExField(base, fname, _) -> {
             collectTopDefOccsInForm(uri, src, inf, base, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev);
             if (f.pos.fileId == fileId) {
                 match target.stKind {
@@ -1780,11 +1963,11 @@ pub def collectSymbolOccurrences(
                                     },
                                     _ -> Nil,
                                 };
-                                collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, f, currentDoc.dsFileId, defLocals, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                                collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, inf, qnameModulePrefix(d.ident), f, currentDoc.dsFileId, defLocals, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                             },
                             ItInstance(_, _, _, _, impls) ->
                                 forEach(impls, (mi: MethodImpl) ->
-                                    collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, mi.implBody, currentDoc.dsFileId, Nil, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                                    collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, inf, qnameModulePrefix(d.ident), mi.implBody, currentDoc.dsFileId, Nil, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
                                 ),
                             _ -> (),
                         }
@@ -1855,6 +2038,7 @@ pub def collectSymbolOccurrences(
                                     rsItems: scopeItems,
                                     rsAllowUnaliased: allowUnaliased,
                                     rsToks: wdToks,
+                                    rsCurMod: qnameModulePrefix(d.ident),
                                 };
                                 // If target is a type/concept, scan AST type-annotation & declaration regions (per-site alias check)
                                 if (target.stIsType) {

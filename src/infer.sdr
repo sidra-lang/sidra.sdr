@@ -89,12 +89,12 @@ pub use infer.unify.{
 }
 use infer.unify.{
     ConceptChainEntry, CceStr,
-    Kind, KStar, KMode, KEff, WantedConstraint, mkWanted, mkWantedWithCaps, PendingFieldConstraint, PendingNumLit, EoNone, EoAt, EoAtType,
+    Kind, KStar, KMode, KEff, WantedConstraint, mkWanted, mkWantedWithCaps, PendingFieldConstraint, PendingFwdUfcsAmbig, PendingNumLit, EoNone, EoAt, EoAtType,
     TtNone, TtScope, TtDefer, TtContract, TtAssert, PendingTryResolve,
     EffConstraint, EffSub, EffSubMinus, BoundaryScope, BoundaryEscapeCheck,
     ConceptQueryDep, recordConceptQuery, TySubst, tySubstNew,
     substGet, substGetSlot, substInsert, substRemove, substHasNamedLeak, substHasGlobalModeLeak, typeHasNonModeOrFreshVar, renameGlobalModeVarsForPar, tySubstSetWatched, tySubstWatchSlot, tySubstTakeTouchedSlots, tySubstWatchNamed, tySubstTakeTouchedNamed, tySubstResetFast,
-    tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit,
+    tySubstBeginTxn, tySubstCommitTxn, tySubstRollbackTxn, tySubstMarkNumLit, tySubstIsNumLit,
     OwnerRope, OrEmpty, OrOne, OrCat, OrList, ownerRopeCat, forEachOwnerRope, anyOwnerRope, ownerRopeCompactFind,
     UnannFtvTracker, PendingWarn,
     FrozenMap, freezeMap, freezeMapWithOverlay, freezeSet, frozenMapEmpty, frozenSetEmpty,
@@ -107,7 +107,7 @@ use infer.unify.{
     quantifyModeVarsInScheme, expandPolyScheme, expandPolySchemeWithRetCaps, isModeTypeArg, extractArrowCapConceptNames, desugarTypeAliasesBestEffort, clearAdtMutCaches, isTypeArgMutableBoundaryAtApp, collectAdtModeFieldCaps, sealMutableModesInScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint,
     inferTypeKind, checkTypeKindStar, checkTypeKindEff, checkConstraintsKinds, checkSchemeKinds, checkSchemeKindsWithMap, buildPreludeBaseMapFor, returnPatErr,
     unrollTyComp, peelTransparentNewtypeStep,
-    ctxGetAdt, ctxGetCtorAdt, ctxIsModeAdt, ctxIsUnresolvedGlobal,
+    ctxGetAdt, ctxGetCtorAdt, ctxAdtCount, ctxAdtNameAt, ctxIsModeAdt, ctxIsUnresolvedGlobal,
     ctxIsGlobalVal, ctxGetGlobalValType, ctxGetTopGlobalDeps, ctxGetDefExtraGlobalCaps, ctxIsExtern, ctxGetConceptMethod, ctxGetConceptSpec, ctxIsAutoConcept, ctxGetDefModOwner, ctxContainsDefModOwner,
     ctxPeelTransparentNewtypeStep, ctxUnwrapTransparentNewtype,
     tyError, isTyError, typeContainsError
@@ -119,6 +119,13 @@ use infer.ctx.{
     resetDefScratchpad, resetDefSccMemberScratchpad, resetDefControlScratchpad, clearDefPostScratchpad
 }
 use infer.pass6_kernel.{preShapePlaceholderParam, pass6DefIsSkippedOrStub}
+use infer.ufcs_kernel.{
+    DotReceiverKind, DrkError, DrkRecordHasField, DrkRecordNoField, DrkOpaqueStruct, DrkNonRecord, DrkUnresolvedVar,
+    UfcsCandKind, UckNone, UckNonCallable, UckCallable, UckUnresolvedFn, UckPendingFwd, ufcsCandIsUsable,
+    DotRecvExprShape, DresSyntaxNonRecord, DresCallReturnsFn, DresCallReturnsParam, DresMayBeRecord, recvShapeIsNonRecord,
+    DotCallAction, DcaErrorProp, DcaRecordField, DcaUfcsCall, DcaDeferPending, DcaDeferPendingFwd, DcaAmbiguousUnresolved, DcaFieldError,
+    canDeferUfcsReceiver, decideDotCallResolve, finalizePendingFwdDotCall
+}
 use infer.pass6_core.{
     isFlexEffVarType, isFlexibleModeType, isAnyModeType,
     renameConstraintList, collectModeAndEffFtvsInType, typeListsExactEqual,
@@ -1196,7 +1203,7 @@ def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, vis
                     let instFt = zonkType(ctx.subst, instFt0);
                     let step = match vi.fieldNames {
                         Some(Cons(fnm, Nil)) ->
-                            mkTypedForm(sp, ScmMono(instFt), ExField(expr, fnm)),
+                            mkTypedForm(sp, ScmMono(instFt), ExField(expr, fnm, None)),
                         _ -> {
                             let tmpNm = freshAutoBorrowName(ctx, "$ab_u");
                             let bodyForm = mkTypedForm(sp, ScmMono(instFt), ExVar(tmpNm));
@@ -2382,7 +2389,7 @@ def markStateTail(f: Form): Form = {
         ExUn(_, _) -> f.node,
         ExBreak -> f.node,
         ExContinue -> f.node,
-        ExField(_, _) -> f.node,
+        ExField(_, _, _) -> f.node,
         ExTry(_) -> f.node,
         ExContract(_, _) -> f.node,
     };
@@ -2452,6 +2459,812 @@ def inferStateFor(ctx: InferCtx, env: TypeEnv, f: Form, ps: List VarDecl, xs: Li
     ctx.inLoop <- saved;
     let b = res?;
     Ok(Form { pos: f.pos, ty: b.ty, annot: f.annot, node: ExStateFor(decls, listRev(@inits), b) })
+}
+
+def fieldNameSpanOf(calleePos: Span, fieldName: String): Span = {
+    let flen = strLen(fieldName);
+    if (flen > 0 && calleePos.end >= calleePos.start + flen) {
+        Span { fileId: calleePos.fileId, start: calleePos.end - flen, end: calleePos.end }
+    } else calleePos
+}
+
+def findVisibleStructNamesWithField(ctx: InferCtx, fileId: Int, fieldName: String): List String = {
+    mapInsert(ctx.usedGlobalFieldInferFids, fileId, true);
+    let outRev: Cell (List String) = cell Nil;
+    let adtCnt = ctxAdtCount(ctx);
+    for (k = 0) {
+        if (k < adtCnt) {
+            let anm = ctxAdtNameAt(ctx, k);
+            match ctxGetAdt(ctx, anm) {
+                Some(ai) if (len(ai.variants) == 1 && !isOpaqueOutsideMod(ctx, ai.adtName, ai.isOpaque)) ->
+                    match ai.variants {
+                        Cons(vi, _) -> match vi.fieldNames {
+                            Some(fns) -> match findStrIndex(fns, fieldName) {
+                                Some(_) -> outRev <- Cons(prettySymbolName(ai.adtName), @outRev),
+                                None -> (),
+                            },
+                            None -> (),
+                        },
+                        Nil -> (),
+                    },
+                _ -> (),
+            };
+            continue(k + 1)
+        }
+    };
+    listRev(@outRev)
+}
+
+def classifyDotReceiver(ctx: InferCtx, targetStructTy: Type, isCellProj: Bool, fieldName: String): DotReceiverKind =
+    if (isTyError(targetStructTy)) DrkError
+    else match ctxDecomposeAdtType(ctx, targetStructTy) {
+        Some((adtName, _)) -> match ctxGetAdt(ctx, adtName) {
+            None -> DrkNonRecord,
+            Some(ainfo) ->
+                if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) DrkOpaqueStruct
+                else if (isCellProj && !ainfo.isCStruct) DrkNonRecord
+                else if (len(ainfo.variants) != 1) DrkNonRecord
+                else match ainfo.variants {
+                    Cons(vinfo, _) -> match vinfo.fieldNames {
+                        None -> DrkNonRecord,
+                        Some(declNames) -> match findStrIndex(declNames, fieldName) {
+                            Some(_) -> DrkRecordHasField,
+                            None -> DrkRecordNoField,
+                        },
+                    },
+                    Nil -> DrkNonRecord,
+                },
+        },
+        None ->
+            if (tySubstIsNumLit(ctx.subst, targetStructTy)) DrkNonRecord
+            else match targetStructTy {
+                TyFresh(_) -> DrkUnresolvedVar,
+                TyVar(v) -> if (isRigVarName(v)) DrkNonRecord else DrkUnresolvedVar,
+                _ -> DrkNonRecord,
+            },
+    }
+
+def ufcsSpanKey(sp: Span): String =
+    intToStr(sp.fileId) + ":" + intToStr(sp.start) + ":" + intToStr(sp.end)
+
+def formIsGuaranteedNonCallable(f: Form): Bool = match f.node {
+    ExLit(_) -> true,
+    ExInterpStr(_) -> true,
+    ExTuple(_) -> true,
+    ExList(_) -> true,
+    ExStructInit(_, _) -> true,
+    ExStructUpdate(_, _, _) -> true,
+    ExLocal(b) -> formIsGuaranteedNonCallable(b),
+    ExContract(_, b) -> formIsGuaranteedNonCallable(b),
+    ExLoopContract(_, _, b) -> formIsGuaranteedNonCallable(b),
+    ExLet(_, _, b) -> formIsGuaranteedNonCallable(b),
+    ExLetElse(_, _, _, b) -> formIsGuaranteedNonCallable(b),
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> formIsGuaranteedNonCallable(last),
+        Nil -> true,
+    },
+    _ -> false,
+}
+
+def classifyResolvedTypeCallability(ctx: InferCtx, ty: Type): UfcsCandKind = {
+    let z = stripModeType(zonkType(ctx.subst, ty));
+    if (tySubstIsNumLit(ctx.subst, z)) UckNonCallable
+    else match z {
+        TyArr(_, _, _, _) -> UckCallable,
+        TyFresh(_) -> UckUnresolvedFn,
+        TyVar(_) -> UckUnresolvedFn,
+        TyCon("$Error") -> UckNone,
+        _ -> UckNonCallable,
+    }
+}
+
+def classifyDotUfcsCandidate(ctx: InferCtx, env: TypeEnv, ufcsCandOpt: Option String): (UfcsCandKind, Option String, Option Type) =
+    match ufcsCandOpt {
+        Some(qn) -> match assocLookup(env.locals, qn) {
+            Some(lscm) -> {
+                let z = stripModeType(zonkType(ctx.subst, schemeBody(lscm)));
+                (classifyResolvedTypeCallability(ctx, z), Some(qn), Some(z))
+            },
+            None -> match envLookup(env, qn) {
+                Some(scm) -> {
+                    let z = stripModeType(zonkType(ctx.subst, schemeBody(scm)));
+                    let ck =
+                        if (tySubstIsNumLit(ctx.subst, z)) UckNonCallable
+                        else match z {
+                            TyArr(_, _, _, _) -> UckCallable,
+                            TyFresh(s) -> match @ctx.unannTracker {
+                                Some(tr) -> match mapGet(tr.utActivePhOwner, s) {
+                                    Some(ownerNm) -> match mapGet(tr.utDefByIdent, ownerNm) {
+                                        Some(od) -> match od.item {
+                                            ItForm(of) ->
+                                                if (defFormIsAbs(of)) UckCallable
+                                                else if (formIsGuaranteedNonCallable(of)) UckNonCallable
+                                                else UckPendingFwd,
+                                            _ -> UckPendingFwd,
+                                        },
+                                        None -> UckPendingFwd,
+                                    },
+                                    None -> UckUnresolvedFn,
+                                },
+                                None -> UckUnresolvedFn,
+                            },
+                            TyVar(_) -> UckUnresolvedFn,
+                            TyCon("$Error") -> UckNone,
+                            _ -> UckNonCallable,
+                        };
+                    (ck, Some(qn), Some(z))
+                },
+                None -> (UckNone, None, None),
+            },
+        },
+        None -> (UckNone, None, None),
+    }
+
+def typeIsKnownNonRecord(ty: Type): Bool = match ty {
+    TyArr(_, _, _, _) -> true,
+    TyVoid -> true,
+    TyTuple(_) -> true,
+    TyCon("Int") -> true,
+    TyCon("Int32") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Float") -> true,
+    TyCon("Float32") -> true,
+    TyCon("Bool") -> true,
+    TyCon("Char") -> true,
+    TyCon("String") -> true,
+    TyComp(TyCon("List"), _) -> true,
+    _ -> false,
+}
+
+def envShadowNamesWithError(env: TypeEnv, names: List String): TypeEnv = match names {
+    Nil -> env,
+    _ -> {
+        let pairs = map(names, nm -> (nm, ScmMono(tyError())));
+        envExtendManyAt(env, pairs, 0)
+    },
+}
+
+def classifyCallReturnShape(
+    ctx: InferCtx,
+    env: TypeEnv,
+    fnNm: String,
+    allArgs: List Form,
+    depth: Int
+): DotRecvExprShape =
+    match envLookup(env, fnNm) {
+        Some(scm) -> {
+            let z = stripModeType(zonkType(ctx.subst, schemeBody(scm)));
+            match z {
+                TyArr(_, _, paramTys, retTy) if (len(paramTys) == len(allArgs)) -> {
+                    let zRet = stripModeType(zonkType(ctx.subst, retTy));
+                    if (typeIsKnownNonRecord(zRet)) DresCallReturnsFn
+                    else match zRet {
+                        TyVar(rv) -> {
+                            let psCell = cell paramTys;
+                            let asCell = cell allArgs;
+                            let matched = cell false;
+                            for () {
+                                if (!@matched) {
+                                    match (@psCell, @asCell) {
+                                        (Cons(pt, psRest), Cons(arg, asRest)) -> {
+                                            psCell <- psRest;
+                                            asCell <- asRest;
+                                            let zPt = stripModeType(zonkType(ctx.subst, pt));
+                                            match zPt {
+                                                TyVar(pv) if (pv == rv) ->
+                                                    if (recvShapeIsNonRecord(classifyDotRecvExprShape(ctx, env, arg, depth - 1))) {
+                                                        matched <- true
+                                                    },
+                                                _ -> (),
+                                            };
+                                            continue()
+                                        },
+                                        _ -> (),
+                                    }
+                                }
+                            };
+                            if (@matched) DresCallReturnsParam else DresMayBeRecord
+                        },
+                        _ -> DresMayBeRecord,
+                    }
+                },
+                _ -> DresMayBeRecord,
+            }
+        },
+        None -> DresMayBeRecord,
+    }
+
+def classifyDotRecvExprShape(ctx: InferCtx, env: TypeEnv, f: Form, depth: Int): DotRecvExprShape =
+    if (depth <= 0) DresMayBeRecord
+    else match f.node {
+        ExAbs(_, _, _, _) -> DresSyntaxNonRecord,
+        ExLit(_) -> DresSyntaxNonRecord,
+        ExInterpStr(_) -> DresSyntaxNonRecord,
+        ExTuple(_) -> DresSyntaxNonRecord,
+        ExList(_) -> DresSyntaxNonRecord,
+        ExIf(_, t, e) -> {
+            let st = classifyDotRecvExprShape(ctx, env, t, depth - 1);
+            if (recvShapeIsNonRecord(st)) st else classifyDotRecvExprShape(ctx, env, e, depth - 1)
+        },
+        ExLet(vd, _, b) ->
+            classifyDotRecvExprShape(ctx, envExtendAt(env, vd.vname, ScmMono(tyError()), 0), b, depth - 1),
+        ExLetElse(pat, _, _, b) ->
+            classifyDotRecvExprShape(ctx, envShadowNamesWithError(env, patBoundNames(pat, Nil)), b, depth - 1),
+        ExBlock(es) -> match listRev(es) {
+            Cons(last, _) -> classifyDotRecvExprShape(ctx, env, last, depth - 1),
+            Nil -> DresSyntaxNonRecord,
+        },
+        ExMatch(_, arms) -> {
+            let rem = cell arms;
+            let res = cell DresMayBeRecord;
+            for () {
+                if (!recvShapeIsNonRecord(@res)) {
+                    match @rem {
+                        Cons(a, rest) -> {
+                            rem <- rest;
+                            let armEnv = envShadowNamesWithError(env, patBoundNames(a.pat, Nil));
+                            let s = classifyDotRecvExprShape(ctx, armEnv, a.body, depth - 1);
+                            if (recvShapeIsNonRecord(s)) res <- s;
+                            continue()
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            @res
+        },
+        ExHandle(_, arms, earms) -> {
+            let remA = cell arms;
+            let res = cell DresMayBeRecord;
+            for () {
+                if (!recvShapeIsNonRecord(@res)) {
+                    match @remA {
+                        Cons(a, rest) -> {
+                            remA <- rest;
+                            let armEnv = envShadowNamesWithError(env, patBoundNames(a.pat, Nil));
+                            let s = classifyDotRecvExprShape(ctx, armEnv, a.body, depth - 1);
+                            if (recvShapeIsNonRecord(s)) res <- s;
+                            continue()
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            let remE = cell earms;
+            for () {
+                if (!recvShapeIsNonRecord(@res)) {
+                    match @remE {
+                        Cons(ea, rest) -> {
+                            remE <- rest;
+                            let boundRev = cell (match ea.eaContVar { Some(kv) -> [kv], None -> Nil });
+                            forEach(ea.eaArgPats, p -> forEach(patBoundNames(p, Nil), bn -> boundRev <- Cons(bn, @boundRev)));
+                            let armEnv = envShadowNamesWithError(env, @boundRev);
+                            let s = classifyDotRecvExprShape(ctx, armEnv, ea.eaBody, depth - 1);
+                            if (recvShapeIsNonRecord(s)) res <- s;
+                            continue()
+                        },
+                        Nil -> (),
+                    }
+                }
+            };
+            @res
+        },
+        ExLocal(b) -> classifyDotRecvExprShape(ctx, env, b, depth - 1),
+        ExContract(_, b) -> classifyDotRecvExprShape(ctx, env, b, depth - 1),
+        ExLoopContract(_, _, b) -> classifyDotRecvExprShape(ctx, env, b, depth - 1),
+        ExApply(callee, args) -> match callee.node {
+            ExVar(fnNm) -> classifyCallReturnShape(ctx, env, fnNm, args, depth),
+            ExField(innerBase, _, innerUfcsOpt) -> {
+                let innerShape = classifyDotRecvExprShape(ctx, env, innerBase, depth - 1);
+                let (innerCandKind, innerTargetOpt, _) = classifyDotUfcsCandidate(ctx, env, innerUfcsOpt);
+                if (canDeferUfcsReceiver(innerShape, innerCandKind)) {
+                    match innerTargetOpt {
+                        Some(qInner) -> classifyCallReturnShape(ctx, env, qInner, Cons(innerBase, args), depth),
+                        None -> DresMayBeRecord,
+                    }
+                } else DresMayBeRecord
+            },
+            _ -> DresMayBeRecord,
+        },
+        _ -> DresMayBeRecord,
+    }
+
+def formHasTailAbs(f: Form): Bool = match f.node {
+    ExAbs(_, _, _, _) -> true,
+    ExApply(c, args) -> formHasTailAbs(c) || any(args, formHasTailAbs),
+    ExField(b, _, _) -> formHasTailAbs(b),
+    ExIf(_, t, e) -> formHasTailAbs(t) || formHasTailAbs(e),
+    ExLet(_, _, b) -> formHasTailAbs(b),
+    ExLetElse(_, _, _, b) -> formHasTailAbs(b),
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> formHasTailAbs(last),
+        Nil -> false,
+    },
+    ExMatch(_, arms) -> any(arms, (a: MatchArm) -> formHasTailAbs(a.body)),
+    ExHandle(_, arms, earms) ->
+        any(arms, (a: MatchArm) -> formHasTailAbs(a.body))
+        || any(earms, (ea: EffectArm) -> formHasTailAbs(ea.eaBody)),
+    ExLocal(b) -> formHasTailAbs(b),
+    _ -> false,
+}
+
+def inferConcreteRecordFieldOnBase(
+    ctx: InferCtx,
+    sp: Span,
+    annot: Option Scheme,
+    ib: Form,
+    fieldName: String,
+    baseModeOpt: Option Type,
+    isCellProj: Bool,
+    targetStructTy: Type
+): Result Form String = {
+    let wrapFieldLocal = (ty: Type) -> match baseModeOpt {
+        Some(bm) -> wrapTypeWithOuterModeFlow(ctx, bm, ty, sp),
+        None -> Ok(ty),
+    };
+    match ctxDecomposeAdtType(ctx, targetStructTy) {
+        Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
+            Some(ainfo) -> match ainfo.variants {
+                Cons(vinfo, _) -> match vinfo.fieldNames {
+                    Some(declNames) -> match findStrIndex(declNames, fieldName) {
+                        Some(idx) -> {
+                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                            let fty = zonkType(ctx.subst, applyExplicitSubst(lookup(vinfo.fieldTypes, idx) ?? TyVoid, sub));
+                            let resTy = wrapFieldLocal(if (isCellProj) TyComp(TyCon("Cell"), fty) else fty)?;
+                            Ok(Form { pos: sp, ty: ScmMono(resTy), annot: annot, node: ExField(ib, fieldName, None) })
+                        },
+                        None -> Err(typeErrHint(sp, "struct `" + adtName + "` has no field `" + fieldName + "`", fieldNotFoundHint(fieldName, declNames))),
+                    },
+                    None -> Err(typeErr(sp, "Type '" + adtName + "' is not a struct variant")),
+                },
+                Nil -> Err(typeErr(sp, "Empty ADT '" + adtName + "'")),
+            },
+            None -> Err(typeErr(sp, "Unknown struct type '" + adtName + "'")),
+        },
+        None -> Err(typeErr(sp, "Cannot access field '." + fieldName + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(targetStructTy)) + "'")),
+    }
+}
+
+def enqueuePendingDotFieldOnBase(
+    ctx: InferCtx,
+    sp: Span,
+    annot: Option Scheme,
+    ib: Form,
+    fieldName: String,
+    isCellProj: Bool,
+    targetStructTy: Type
+): Form = {
+    let resTy = freshVar(ctx);
+    ctx.pendingFields <- Cons(PendingFieldConstraint {
+        pfcBaseTy: targetStructTy,
+        pfcField: fieldName,
+        pfcResTy: resTy,
+        pfcSpan: sp,
+        pfcBaseSpan: ib.pos,
+        pfcCurMod: @ctx.curMod,
+        pfcIsCellProj: isCellProj,
+    }, @ctx.pendingFields);
+    Form { pos: sp, ty: ScmMono(resTy), annot: annot, node: ExField(ib, fieldName, None) }
+}
+
+def dotRecordFieldErr(
+    ctx: InferCtx,
+    sp: Span,
+    fieldName: String,
+    isCellProj: Bool,
+    targetStructTy: Type
+): String =
+    match ctxDecomposeAdtType(ctx, targetStructTy) {
+        Some((adtName, _)) -> match ctxGetAdt(ctx, adtName) {
+            None -> typeErr(sp, "Unknown struct type '" + adtName + "'"),
+            Some(ainfo) ->
+                if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                    typeErr(sp, "cannot access field '." + fieldName + "' of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")
+                } else if (isCellProj && !ainfo.isCStruct) {
+                    typeErr(sp, "Cell field projection '." + fieldName + "' requires an 'extern data' struct, got '" + adtName + "'")
+                } else if (len(ainfo.variants) != 1) {
+                    typeErr(sp, "Dot field access '." + fieldName + "' requires a single-variant struct, got '" + adtName + "'")
+                } else match ainfo.variants {
+                    Cons(vinfo, _) -> match vinfo.fieldNames {
+                        None -> typeErr(sp, "Type '" + adtName + "' is not a struct variant"),
+                        Some(declNames) -> typeErrHint(sp, "struct `" + adtName + "` has no field `" + fieldName + "`", fieldNotFoundHint(fieldName, declNames)),
+                    },
+                    Nil -> typeErr(sp, "Empty ADT '" + adtName + "'"),
+                },
+        },
+        None ->
+            if (tySubstIsNumLit(ctx.subst, targetStructTy)) {
+                typeErr(sp, "Cannot access field '." + fieldName + "' on non-struct numeric type")
+            } else {
+                typeErr(sp, "Cannot access field '." + fieldName + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(targetStructTy)) + "'")
+            },
+    }
+
+def ambiguousDotAccessErr(sp: Span, fieldName: String, qTarget: String, structNames: List String): String =
+    typeErrHint(
+        sp,
+        "ambiguous dot access '." + fieldName + "' on expression of unknown type: matches both struct field '." + fieldName + "' (" + strJoin(structNames, ", ") + ") and function '" + prettySymbolName(qTarget) + "'",
+        "add a type annotation on the receiver, or call '" + prettySymbolName(qTarget) + "(...)' explicitly"
+    )
+
+def inferCalleeFormForCall(ctx: InferCtx, env: TypeEnv, callee: Form, callArity: Int): Result Form String =
+    match callee.node {
+        ExVar(fnNm) if (isCFnPtrTypedIntrinsic(fnNm)) -> {
+            let (foundOpt, localDepth) = envLookupWithDepth(env, fnNm);
+            match foundOpt {
+                Some(scm) -> {
+                    let isLocSh = localDepth >= 0;
+                    let isTopSh = !strContains(fnNm, ".") && ctxContainsDefModOwner(ctx, fnNm);
+                    if (!isLocSh && !isTopSh) {
+                        match deprecatedSymbolHint(fnNm) {
+                            Some((msg, hint)) -> warnDeprecatedOnce(ctx, callee.pos, fnNm, msg, hint),
+                            None -> (),
+                        }
+                    };
+                    let instTy = instantiateSchemeAt(ctx, scm, callee.pos, localDepth < 0);
+                    recordClosureVarCapture(ctx, fnNm, instTy, localDepth, callee.pos);
+                    Ok(Form { pos: callee.pos, ty: ScmMono(instTy), annot: callee.annot, node: ExVar(fnNm) })
+                },
+                None -> Err(undefinedNameErr(ctx, env, callee.pos, fnNm)),
+            }
+        },
+        ExVar(_) -> {
+            ctx.directCallArity <- callArity;
+            let res = inferForm(ctx, env, callee);
+            ctx.directCallArity <- -1;
+            res
+        },
+        _ -> inferForm(ctx, env, callee),
+    }
+
+def applyFunDepsForNewCallWanted(ctx: InferCtx, prevWantedLen: Int): Result Void String = {
+    let curWanted = @ctx.wanted;
+    let delta = len(curWanted) - prevWantedLen;
+    if (delta <= 0) Ok(())
+    else {
+        let givenCl = expandGivenClosure(ctx, @ctx.curGiven);
+        let cur = cell curWanted;
+        let rem = cell delta;
+        for () {
+            if (@rem > 0) {
+                match @cur {
+                    Cons(wc, rest) -> {
+                        let _ = applyFunDeps(ctx, wc.wcConcept, wc.wcArgs, givenCl, wc.wcSpan)?;
+                        cur <- rest;
+                        rem <- @rem - 1
+                    },
+                    Nil -> rem <- 0,
+                };
+                continue()
+            }
+        };
+        Ok(())
+    }
+}
+
+def inferApplyCore(
+    ctx: InferCtx,
+    env: TypeEnv,
+    sp: Span,
+    fAnnot: Option Scheme,
+    ic: Form,
+    preInferredFirstOpt: Option Form,
+    restArgs: List Form,
+    expectedOpt: Option Type,
+    prevWantedLenForCall: Int
+): Result Form String = {
+    let hasFirst = match preInferredFirstOpt { Some(_) -> true, None -> false };
+    let nArgs = (if (hasFirst) 1 else 0) + len(restArgs);
+    let expArgSub: Map String Type = mapNew();
+    match (resolveExpectedType(ctx, expectedOpt), zonkType(ctx.subst, schemeBody(ic.ty))) {
+        (Some(expTy), TyArr(_, _, _, fnRetTy)) if (!isTyError(expTy)) -> {
+            collectExpectedBindings(fnRetTy, expTy, expArgSub)
+        },
+        _ -> (),
+    };
+    let expArgTysOpt = match zonkType(ctx.subst, schemeBody(ic.ty)) {
+        TyArr(_, _, fnParamTys, _) if (len(fnParamTys) == nArgs) -> Some(fnParamTys),
+        _ -> None,
+    };
+    let calleeLabel = match ic.node {
+        ExVar(fnNm) -> prettySymbolName(fnNm),
+        _ -> "function",
+    };
+    let isShadowedAssertArg = (nm: String) ->
+        (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
+        || (!strContains(nm, ".") && ctxContainsDefModOwner(ctx, nm));
+    let isPureCtorCall = match ic.node {
+        ExVar(fnNm) -> match ctxGetCtorAdt(ctx, fnNm) { Some(_) -> true, None -> false },
+        _ -> false,
+    };
+    let isExtCallEarly = match ic.node {
+        ExVar(fnNm) -> ctxIsExtern(ctx, fnNm),
+        _ -> false,
+    };
+    let callJoinedLocalMode = cell TyVoid;
+    let inAssertName = match ic.node {
+        ExVar(anm) ->
+            if (anm == "$gs$assert" || (anm == "assert" && !isShadowedAssertArg(anm))) "assert"
+            else if (anm == "$gs$assume" || (anm == "assume" && !isShadowedAssertArg(anm))) "assume"
+            else "",
+        _ -> "",
+    };
+    let preResolvedFlags = arrayNew(nArgs, false);
+    let savedInContract = @ctx.inContract;
+    let savedTryTargetAssert = @ctx.tryTarget;
+    if (inAssertName != "") {
+        ctx.inContract <- true;
+        ctx.tryTarget <- TtAssert(inAssertName)
+    };
+    let argsInferRes: Result (List Form, List Type) String = match expArgTysOpt {
+        Some(fnParamTys) -> {
+            let argsArr = arrayNewZeroed(nArgs);
+            let paramTysArr = arrayNewZeroed(nArgs);
+            let ai0 = cell (if (hasFirst) 1 else 0);
+            forEach(restArgs, a -> { let k = @ai0; arraySet(argsArr, k, a); ai0 <- k + 1 });
+            let pi0 = cell 0;
+            forEach(fnParamTys, pt -> { let k = @pi0; arraySet(paramTysArr, k, pt); pi0 <- k + 1 });
+            let iargsArr: MutArray (Option Form) = arrayNew(nArgs, None);
+            let flowInferredArg = (idx: Int, ia: Form) -> {
+                arraySet(iargsArr, idx, Some(ia));
+                let pt = arrayGet(paramTysArr, idx);
+                let zpt = zonkType(ctx.subst, pt);
+                let zat = zonkType(ctx.subst, schemeBody(ia.ty));
+                let (argModeOpt, argInnerTy) = splitModeType(zat);
+                let (ptModeOpt, ptInnerTy) = splitModeType(zpt);
+                let isFpArg = match ctxUnwrapTransparentNewtype(ctx, argInnerTy) {
+                    TyCon("ForeignPtr") -> true,
+                    _ -> false,
+                };
+                let ptIsLocal = match ptModeOpt { Some(pm) -> isModeLocalType(pm), None -> false };
+                let unwrappedPt = ctxUnwrapTransparentNewtype(ctx, ptInnerTy);
+                let ptInnerIsPtr = match unwrappedPt { TyCon("Ptr") -> true, _ -> false };
+                let paramCouldBorrow =
+                    autoBorrowLocalPtrAllowed(ptIsLocal, ptInnerIsPtr, true)
+                    || isUnresolvedHeadType(unwrappedPt);
+                let isExtLocalCellArg = isExtCallEarly && match (argModeOpt, argInnerTy, stripModeType(zpt)) {
+                    (Some(am), TyComp(TyCon("Cell"), _), TyComp(TyCon("Cell"), _)) if (isModeLocalType(am)) -> true,
+                    _ -> false,
+                };
+                if (isExtLocalCellArg) {
+                    let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
+                    flowTypesWithOrigin(ctx, stripModeType(zpt), argInnerTy, 1, ia.pos, argOrigin)?;
+                    arraySet(preResolvedFlags, idx, true);
+                    let _ = solvePendingFieldsStep(ctx)?;
+                    ()
+                } else if (isPureCtorCall && match argModeOpt { Some(am) -> isModeLocalType(am) && !hasExplicitMode(zpt) && !isScalarGlobalType(ctx, argInnerTy), None -> false }) {
+                    match argModeOpt {
+                        Some(am) -> callJoinedLocalMode <- modeJoinConcrete(@callJoinedLocalMode, am),
+                        None -> (),
+                    };
+                    let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
+                    flowTypesWithOrigin(ctx, pt, argInnerTy, 1, ia.pos, argOrigin)?;
+                    arraySet(preResolvedFlags, idx, true);
+                    let _ = solvePendingFieldsStep(ctx)?;
+                    ()
+                } else if (!(isFpArg && paramCouldBorrow)) {
+                    let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
+                    flowTypesWithOrigin(ctx, pt, schemeBody(ia.ty), 1, ia.pos, argOrigin)?;
+                    arraySet(preResolvedFlags, idx, true);
+                    let _ = solvePendingFieldsStep(ctx)?;
+                    ()
+                };
+                Ok(())
+            };
+            let inferOneArg = (idx: Int) -> {
+                let a = arrayGet(argsArr, idx);
+                let pt = arrayGet(paramTysArr, idx);
+                let zpt0 = zonkType(ctx.subst, pt);
+                let eOpt = Some(applyExplicitSubst(zpt0, expArgSub));
+                let ia = inferFormExpected(ctx, env, a, eOpt)?;
+                flowInferredArg(idx, ia)
+            };
+            let isDeferredArg = (idx: Int) -> {
+                let a = arrayGet(argsArr, idx);
+                if (formHasTailAbs(a)) true
+                else if (isUnsuffixedNumExpr(a)) {
+                    let zpt = zonkType(ctx.subst, applyExplicitSubst(zonkType(ctx.subst, arrayGet(paramTysArr, idx)), expArgSub));
+                    match zpt { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }
+                } else false
+            };
+            match preInferredFirstOpt {
+                Some(firstInf) -> flowInferredArg(0, firstInf)?,
+                None -> (),
+            };
+            let startIdx = if (hasFirst) 1 else 0;
+            let hasAnyDeferred = cell false;
+            for (w1 = startIdx) {
+                if (w1 < nArgs) {
+                    let idx = w1;
+                    if (isDeferredArg(idx)) { hasAnyDeferred <- true }
+                    else { inferOneArg(idx)? };
+                    continue(idx + 1)
+                }
+            };
+            if (@hasAnyDeferred) {
+                applyFunDepsForNewCallWanted(ctx, prevWantedLenForCall)?
+            };
+            for (w2 = startIdx) {
+                if (w2 < nArgs) {
+                    let idx = w2;
+                    match arrayGet(iargsArr, idx) {
+                        Some(_) -> (),
+                        None -> inferOneArg(idx)?,
+                    };
+                    continue(idx + 1)
+                }
+            };
+            let outFormsRev: Cell (List Form) = cell Nil;
+            let outTysRev: Cell (List Type) = cell Nil;
+            for (oi = 0) {
+                if (oi < nArgs) {
+                    let idx = oi;
+                    match arrayGet(iargsArr, idx) {
+                        Some(ia) -> {
+                            outFormsRev <- Cons(ia, @outFormsRev);
+                            outTysRev <- Cons(schemeBody(ia.ty), @outTysRev)
+                        },
+                        None -> (),
+                    };
+                    continue(idx + 1)
+                }
+            };
+            Ok((listRev(@outFormsRev), listRev(@outTysRev)))
+        },
+        None -> {
+            let iargsRev = cell (match preInferredFirstOpt { Some(firstInf) -> [firstInf], None -> Nil });
+            let argTysRev = cell (match preInferredFirstOpt { Some(firstInf) -> [schemeBody(firstInf.ty)], None -> Nil });
+            { for a in restArgs { let _ = {
+                let ia = inferFormExpected(ctx, env, a, None)?;
+                iargsRev <- Cons(ia, @iargsRev);
+                argTysRev <- Cons(schemeBody(ia.ty), @argTysRev);
+                Ok(())
+            }?; }; () };
+            Ok((listRev(@iargsRev), listRev(@argTysRev)))
+        },
+    };
+    ctx.inContract <- savedInContract;
+    ctx.tryTarget <- savedTryTargetAssert;
+    let (iargsList, argTysList) = argsInferRes?;
+    let callMode = freshModeVar(ctx);
+    let retVar = freshVar(ctx);
+    let isExtCall = match ic.node {
+        ExVar(fnNm) -> ctxIsExtern(ctx, fnNm),
+        _ -> false,
+    };
+    let hasAutoBorrow = cell false;
+    let autoBorrowFlagsRev = cell Nil;
+    let autoBorrowParamTys = cell Nil;
+    match zonkType(ctx.subst, schemeBody(ic.ty)) {
+        TyCon("$Error") -> unifyTypes(ctx.subst, retVar, tyError(), sp)?,
+        TyArr(fnMode, fnEff, fnParamTys, fnRetTy) if (len(fnParamTys) == len(argTysList)) -> {
+            autoBorrowParamTys <- fnParamTys;
+            unifyTypes(ctx.subst, fnMode, callMode, sp)?;
+            flowEff(ctx, @ctx.curEffRow, fnEff, 1, sp)?;
+            let resolvedFlags = preResolvedFlags;
+            let borrowFlagsArr = arrayNew(nArgs, false);
+            let cp1 = cell fnParamTys;
+            let ca1 = cell argTysList;
+            let cf1 = cell iargsList;
+            let i1 = cell 0;
+            for () {
+                if (match (@cp1, @ca1) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                    match (@cp1, @ca1, @cf1) {
+                        (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                            let idx = @i1;
+                            if (!arrayGet(resolvedFlags, idx)) {
+                                let zpt = zonkType(ctx.subst, pt);
+                                let zat = zonkType(ctx.subst, at);
+                                let (_, argInnerTy) = splitModeType(zat);
+                                let (ptModeOpt, ptInnerTy) = splitModeType(zpt);
+                                let isFpArg = match ctxUnwrapTransparentNewtype(ctx, argInnerTy) {
+                                    TyCon("ForeignPtr") -> true,
+                                    _ -> false,
+                                };
+                                let ptIsLocal = match ptModeOpt { Some(pm) -> isModeLocalType(pm), None -> false };
+                                let unwrappedPt = ctxUnwrapTransparentNewtype(ctx, ptInnerTy);
+                                let ptInnerIsPtr = match unwrappedPt { TyCon("Ptr") -> true, _ -> false };
+                                let paramCouldBorrow =
+                                    autoBorrowLocalPtrAllowed(ptIsLocal, ptInnerIsPtr, true)
+                                    || isUnresolvedHeadType(unwrappedPt);
+                                if (!(isFpArg && paramCouldBorrow)) {
+                                    let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
+                                    flowTypesWithOrigin(ctx, pt, at, 1, af.pos, argOrigin)?;
+                                    arraySet(resolvedFlags, idx, true)
+                                }
+                            };
+                            i1 <- idx + 1;
+                            cp1 <- rp;
+                            ca1 <- ra;
+                            cf1 <- rf
+                        },
+                        _ -> { cp1 <- Nil; ca1 <- Nil },
+                    };
+                    continue()
+                }
+            };
+            let trackedVars = collectReachableSubstVars(ctx.subst, listAppend(fnParamTys, argTysList));
+            let budget = cell 256;
+            let hitBudget = cell false;
+            let finalBorrowArr = match solveDeferredAutoBorrow(
+                ctx,
+                ctx.subst,
+                trackedVars,
+                fnParamTys,
+                argTysList,
+                iargsList,
+                resolvedFlags,
+                borrowFlagsArr,
+                nArgs,
+                sp,
+                budget,
+                hitBudget
+            ) {
+                Ok(arr) -> Ok(arr),
+                Err(e) ->
+                    if (@hitBudget) Err(typeErr(sp, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
+                    else Err(e),
+            }?;
+            for (bi = 0) {
+                if (bi < nArgs) {
+                    let b = arrayGet(finalBorrowArr, bi);
+                    if (b) { hasAutoBorrow <- true };
+                    autoBorrowFlagsRev <- Cons(b, @autoBorrowFlagsRev);
+                    continue(bi + 1)
+                }
+            };
+            unifyTypes(ctx.subst, fnRetTy, retVar, sp)?
+        },
+        _ -> {
+            let calleeTyZ = zonkType(ctx.subst, schemeBody(ic.ty));
+            let callEff = match calleeTyZ {
+                TyArr(_, fnEff, _, _) -> {
+                    let zFnEff = zonkType(ctx.subst, fnEff);
+                    if (isEffEmptyType(zFnEff)) tyEffEmpty()
+                    else {
+                        flowEff(ctx, @ctx.curEffRow, zFnEff, 1, sp)?;
+                        zFnEff
+                    }
+                },
+                _ ->
+                    if (!isEffEmptyType(@ctx.curEffRow) || @ctx.curEffAllowOnlyParamVars || match @ctx.effParamVarsRev { Cons(_, _) -> true, Nil -> false } || ctxHasEffects(ctx)) {
+                        let ce = freshEffVar(ctx);
+                        flowEff(ctx, @ctx.curEffRow, ce, 1, sp)?;
+                        ce
+                    } else tyEffEmpty(),
+            };
+            flowTypes(ctx, calleeTyZ, TyArr(callMode, callEff, argTysList, retVar), -1, sp)?
+        },
+    };
+    applyFunDepsForNewCallWanted(ctx, prevWantedLenForCall)?;
+    let resZ0 = zonkType(ctx.subst, retVar);
+    let isShadowedCompileTimePrim = (nm: String) ->
+        (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
+        || (!strContains(nm, ".") && ctxContainsDefModOwner(ctx, nm));
+    let _ = match ic.node {
+        ExVar(fnNm) if (isCFnPtrTypedIntrinsic(fnNm) && !isShadowedCompileTimePrim(fnNm)) -> checkCFnPtrCall(ctx, env, sp, iargsList, resZ0),
+        _ -> Ok(()),
+    }?;
+    let resZ = mkModeType(@callJoinedLocalMode, zonkType(ctx.subst, retVar));
+    if (@hasAutoBorrow) {
+        ctx.wanted <- Cons(mkWanted("$builtin.Cap", [TyCon("$Global"), resZ], sp), @ctx.wanted);
+        if (isExtCall) {
+            Ok(Form { pos: sp, ty: ScmMono(resZ), annot: fAnnot, node: ExApply(ic, iargsList) })
+        } else {
+            Ok(desugarAutoBorrowApply(
+                ctx,
+                sp,
+                ic,
+                iargsList,
+                @autoBorrowParamTys,
+                listRev(@autoBorrowFlagsRev),
+                resZ,
+                fAnnot
+            ))
+        }
+    } else {
+        Ok(Form { pos: sp, ty: ScmMono(resZ), annot: fAnnot, node: ExApply(ic, iargsList) })
+    }
 }
 
 def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option Type): Result Form String = {
@@ -3279,336 +4092,100 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     },
                     _ -> Err(typeErr(sp, "internal error: malformed script return wrapper")),
                 }
-            } else {
-            let prevWantedLenForCall = len(@ctx.wanted);
-            let ic = match callee.node {
-                ExVar(fnNm) if (isCFnPtrTypedIntrinsic(fnNm)) -> {
-                    let (foundOpt, localDepth) = envLookupWithDepth(env, fnNm);
-                    match foundOpt {
-                        Some(scm) -> {
-                            let isLocSh = localDepth >= 0;
-                            let isTopSh = !strContains(fnNm, ".") && ctxContainsDefModOwner(ctx, fnNm);
-                            if (!isLocSh && !isTopSh) {
-                                match deprecatedSymbolHint(fnNm) {
-                                    Some((msg, hint)) -> warnDeprecatedOnce(ctx, callee.pos, fnNm, msg, hint),
-                                    None -> (),
-                                }
-                            };
-                            let instTy = instantiateSchemeAt(ctx, scm, callee.pos, localDepth < 0);
-                            recordClosureVarCapture(ctx, fnNm, instTy, localDepth, callee.pos);
-                            Ok(Form { pos: callee.pos, ty: ScmMono(instTy), annot: callee.annot, node: ExVar(fnNm) })
-                        },
-                        None -> Err(undefinedNameErr(ctx, env, callee.pos, fnNm)),
+            } else match callee.node {
+                ExField(base, fieldName, ufcsCandOpt) -> {
+                    let (candKind, ufcsOpt, candTyOpt) = classifyDotUfcsCandidate(ctx, env, ufcsCandOpt);
+                    let recvShape = classifyDotRecvExprShape(ctx, env, base, 8);
+                    if (canDeferUfcsReceiver(recvShape, candKind)) {
+                        match ufcsOpt {
+                            Some(qTarget) -> {
+                                let prevWantedLenForCall = len(@ctx.wanted);
+                                let ufcsCalleeForm = Form {
+                                    pos: fieldNameSpanOf(callee.pos, fieldName),
+                                    ty: ScmSlot,
+                                    annot: None,
+                                    node: ExVar(qTarget),
+                                };
+                                let ic = inferCalleeFormForCall(ctx, env, ufcsCalleeForm, 1 + len(args))?;
+                                inferApplyCore(ctx, env, sp, f.annot, ic, None, Cons(base, args), expectedOpt, prevWantedLenForCall)
+                            },
+                            None -> Err(typeErr(sp, "internal error: missing UFCS target")),
+                        }
+                    } else {
+                        let ib = inferForm(ctx, env, base)?;
+                        let resolvedBase0 = zonkType(ctx.subst, schemeBody(ib.ty));
+                        let (baseModeOpt, resolvedBase) = splitModeType(resolvedBase0);
+                        let (isCellProj, targetStructTy) =
+                            if (isFreestandingMode()) match resolvedBase {
+                                TyComp(TyCon("Cell"), innerTy) -> (true, zonkType(ctx.subst, innerTy)),
+                                _ -> (false, resolvedBase),
+                            } else (false, resolvedBase);
+                        let rk = classifyDotReceiver(ctx, targetStructTy, isCellProj, fieldName);
+                        let visStructs = if (rk == DrkUnresolvedVar && ufcsCandIsUsable(candKind)) findVisibleStructNamesWithField(ctx, callee.pos.fileId, fieldName) else Nil;
+                        let hasVisField = match visStructs { Cons(_, _) -> true, Nil -> false };
+                        match decideDotCallResolve(rk, candKind, hasVisField) {
+                            DcaErrorProp -> {
+                                let prevWantedLenForCall = len(@ctx.wanted);
+                                let ic = Form { pos: callee.pos, ty: ScmMono(tyError()), annot: callee.annot, node: ExField(ib, fieldName, None) };
+                                inferApplyCore(ctx, env, sp, f.annot, ic, None, args, expectedOpt, prevWantedLenForCall)
+                            },
+                            DcaRecordField -> {
+                                let prevWantedLenForCall = len(@ctx.wanted);
+                                let ic = inferConcreteRecordFieldOnBase(ctx, callee.pos, callee.annot, ib, fieldName, baseModeOpt, isCellProj, targetStructTy)?;
+                                inferApplyCore(ctx, env, sp, f.annot, ic, None, args, expectedOpt, prevWantedLenForCall)
+                            },
+                            DcaUfcsCall -> match ufcsOpt {
+                                Some(qTarget) -> {
+                                    let prevWantedLenForCall = len(@ctx.wanted);
+                                    let ufcsSpan = fieldNameSpanOf(callee.pos, fieldName);
+                                    if (rk == DrkUnresolvedVar) {
+                                        mapInsert(ctx.ufcsUnresolvedSpans, ufcsSpanKey(ufcsSpan), true)
+                                    };
+                                    let ufcsCalleeForm = Form {
+                                        pos: ufcsSpan,
+                                        ty: ScmSlot,
+                                        annot: None,
+                                        node: ExVar(qTarget),
+                                    };
+                                    let ic = inferCalleeFormForCall(ctx, env, ufcsCalleeForm, 1 + len(args))?;
+                                    inferApplyCore(ctx, env, sp, f.annot, ic, Some(ib), args, expectedOpt, prevWantedLenForCall)
+                                },
+                                None -> Err(typeErr(sp, "internal error: missing UFCS target")),
+                            },
+                            DcaDeferPending -> {
+                                let prevWantedLenForCall = len(@ctx.wanted);
+                                let ic = enqueuePendingDotFieldOnBase(ctx, callee.pos, callee.annot, ib, fieldName, isCellProj, targetStructTy);
+                                inferApplyCore(ctx, env, sp, f.annot, ic, None, args, expectedOpt, prevWantedLenForCall)
+                            },
+                            DcaDeferPendingFwd -> match (ufcsOpt, candTyOpt) {
+                                (Some(qTarget), Some(candTy)) -> {
+                                    ctx.pendingFwdUfcsAmbigsRev <- Cons(PendingFwdUfcsAmbig {
+                                        pfuaSpan: callee.pos,
+                                        pfuaField: fieldName,
+                                        pfuaTarget: qTarget,
+                                        pfuaTargetTy: candTy,
+                                        pfuaStructs: visStructs,
+                                    }, @ctx.pendingFwdUfcsAmbigsRev);
+                                    let prevWantedLenForCall = len(@ctx.wanted);
+                                    let ic = enqueuePendingDotFieldOnBase(ctx, callee.pos, callee.annot, ib, fieldName, isCellProj, targetStructTy);
+                                    inferApplyCore(ctx, env, sp, f.annot, ic, None, args, expectedOpt, prevWantedLenForCall)
+                                },
+                                _ -> Err(typeErr(sp, "internal error: missing forward UFCS target")),
+                            },
+                            DcaAmbiguousUnresolved -> match ufcsOpt {
+                                Some(qTarget) -> Err(ambiguousDotAccessErr(callee.pos, fieldName, qTarget, visStructs)),
+                                None -> Err(typeErr(sp, "internal error: missing UFCS target")),
+                            },
+                            DcaFieldError ->
+                                Err(dotRecordFieldErr(ctx, callee.pos, fieldName, isCellProj, targetStructTy)),
+                        }
                     }
                 },
-                ExVar(_) -> {
-                    ctx.directCallArity <- len(args);
-                    let res = inferForm(ctx, env, callee);
-                    ctx.directCallArity <- -1;
-                    res
-                },
-                _ -> inferForm(ctx, env, callee),
-            }?;
-            let expArgSub: Map String Type = mapNew();
-            match (resolveExpectedType(ctx, expectedOpt), zonkType(ctx.subst, schemeBody(ic.ty))) {
-                (Some(expTy), TyArr(_, _, _, fnRetTy)) if (!isTyError(expTy)) -> {
-                    collectExpectedBindings(fnRetTy, expTy, expArgSub)
-                },
-                _ -> (),
-            };
-            let expArgTysOpt = match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                TyArr(_, _, fnParamTys, _) if (len(fnParamTys) == len(args)) -> Some(fnParamTys),
-                _ -> None,
-            };
-            let calleeLabel = match ic.node {
-                ExVar(fnNm) -> prettySymbolName(fnNm),
-                _ -> "function",
-            };
-            let isShadowedAssertArg = (nm: String) ->
-                (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
-                || (!strContains(nm, ".") && ctxContainsDefModOwner(ctx, nm));
-            let isPureCtorCall = match ic.node {
-                ExVar(fnNm) -> match ctxGetCtorAdt(ctx, fnNm) { Some(_) -> true, None -> false },
-                _ -> false,
-            };
-            let isExtCallEarly = match ic.node {
-                ExVar(fnNm) -> ctxIsExtern(ctx, fnNm),
-                _ -> false,
-            };
-            let callJoinedLocalMode = cell TyVoid;
-            let inAssertName = match ic.node {
-                ExVar(anm) ->
-                    if (anm == "$gs$assert" || (anm == "assert" && !isShadowedAssertArg(anm))) "assert"
-                    else if (anm == "$gs$assume" || (anm == "assume" && !isShadowedAssertArg(anm))) "assume"
-                    else "",
-                _ -> "",
-            };
-            let nArgs = len(args);
-            let preResolvedFlags = arrayNew(nArgs, false);
-            let savedInContract = @ctx.inContract;
-            let savedTryTargetAssert = @ctx.tryTarget;
-            if (inAssertName != "") {
-                ctx.inContract <- true;
-                ctx.tryTarget <- TtAssert(inAssertName)
-            };
-            let argsInferRes: Result (List Form, List Type) String = match expArgTysOpt {
-                Some(fnParamTys) -> {
-                    let argsArr = arrayNewZeroed(nArgs);
-                    let paramTysArr = arrayNewZeroed(nArgs);
-                    let ai0 = cell 0;
-                    forEach(args, a -> { let k = @ai0; arraySet(argsArr, k, a); ai0 <- k + 1 });
-                    let pi0 = cell 0;
-                    forEach(fnParamTys, pt -> { let k = @pi0; arraySet(paramTysArr, k, pt); pi0 <- k + 1 });
-                    let iargsArr: MutArray (Option Form) = arrayNew(nArgs, None);
-                    let inferOneArg = (idx: Int) -> {
-                        let a = arrayGet(argsArr, idx);
-                        let pt = arrayGet(paramTysArr, idx);
-                        let zpt0 = zonkType(ctx.subst, pt);
-                        let eOpt = Some(applyExplicitSubst(zpt0, expArgSub));
-                        let ia = inferFormExpected(ctx, env, a, eOpt)?;
-                        arraySet(iargsArr, idx, Some(ia));
-                        let zpt = zonkType(ctx.subst, pt);
-                        let zat = zonkType(ctx.subst, schemeBody(ia.ty));
-                        let (argModeOpt, argInnerTy) = splitModeType(zat);
-                        let (ptModeOpt, ptInnerTy) = splitModeType(zpt);
-                        let isFpArg = match ctxUnwrapTransparentNewtype(ctx, argInnerTy) {
-                            TyCon("ForeignPtr") -> true,
-                            _ -> false,
-                        };
-                        let ptIsLocal = match ptModeOpt { Some(pm) -> isModeLocalType(pm), None -> false };
-                        let unwrappedPt = ctxUnwrapTransparentNewtype(ctx, ptInnerTy);
-                        let ptInnerIsPtr = match unwrappedPt { TyCon("Ptr") -> true, _ -> false };
-                        let paramCouldBorrow =
-                            autoBorrowLocalPtrAllowed(ptIsLocal, ptInnerIsPtr, true)
-                            || isUnresolvedHeadType(unwrappedPt);
-                        let isExtLocalCellArg = isExtCallEarly && match (argModeOpt, argInnerTy, stripModeType(zpt)) {
-                            (Some(am), TyComp(TyCon("Cell"), _), TyComp(TyCon("Cell"), _)) if (isModeLocalType(am)) -> true,
-                            _ -> false,
-                        };
-                        if (isExtLocalCellArg) {
-                            let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
-                            flowTypesWithOrigin(ctx, stripModeType(zpt), argInnerTy, 1, ia.pos, argOrigin)?;
-                            arraySet(preResolvedFlags, idx, true);
-                            let _ = solvePendingFieldsStep(ctx)?;
-                            ()
-                        } else if (isPureCtorCall && match argModeOpt { Some(am) -> isModeLocalType(am) && !hasExplicitMode(zpt) && !isScalarGlobalType(ctx, argInnerTy), None -> false }) {
-                            match argModeOpt {
-                                Some(am) -> callJoinedLocalMode <- modeJoinConcrete(@callJoinedLocalMode, am),
-                                None -> (),
-                            };
-                            let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
-                            flowTypesWithOrigin(ctx, pt, argInnerTy, 1, ia.pos, argOrigin)?;
-                            arraySet(preResolvedFlags, idx, true);
-                            let _ = solvePendingFieldsStep(ctx)?;
-                            ()
-                        } else if (!(isFpArg && paramCouldBorrow)) {
-                            let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
-                            flowTypesWithOrigin(ctx, pt, schemeBody(ia.ty), 1, ia.pos, argOrigin)?;
-                            arraySet(preResolvedFlags, idx, true);
-                            let _ = solvePendingFieldsStep(ctx)?;
-                            ()
-                        };
-                        Ok(())
-                    };
-                    let isDeferredArg = (idx: Int) -> {
-                        let a = arrayGet(argsArr, idx);
-                        match a.node {
-                            ExAbs(_, _, _, _) -> true,
-                            _ ->
-                                if (isUnsuffixedNumExpr(a)) {
-                                    let zpt = zonkType(ctx.subst, applyExplicitSubst(zonkType(ctx.subst, arrayGet(paramTysArr, idx)), expArgSub));
-                                    match zpt { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }
-                                } else false,
-                        }
-                    };
-                    for (w1 = 0) {
-                        if (w1 < nArgs) {
-                            let idx = w1;
-                            if (!isDeferredArg(idx)) { inferOneArg(idx)? };
-                            continue(idx + 1)
-                        }
-                    };
-                    for (w2 = 0) {
-                        if (w2 < nArgs) {
-                            let idx = w2;
-                            match arrayGet(iargsArr, idx) {
-                                Some(_) -> (),
-                                None -> inferOneArg(idx)?,
-                            };
-                            continue(idx + 1)
-                        }
-                    };
-                    let outFormsRev: Cell (List Form) = cell Nil;
-                    let outTysRev: Cell (List Type) = cell Nil;
-                    for (oi = 0) {
-                        if (oi < nArgs) {
-                            let idx = oi;
-                            match arrayGet(iargsArr, idx) {
-                                Some(ia) -> {
-                                    outFormsRev <- Cons(ia, @outFormsRev);
-                                    outTysRev <- Cons(schemeBody(ia.ty), @outTysRev)
-                                },
-                                None -> (),
-                            };
-                            continue(idx + 1)
-                        }
-                    };
-                    Ok((listRev(@outFormsRev), listRev(@outTysRev)))
-                },
-                None -> {
-                    let iargsRev = cell Nil;
-                    let argTysRev = cell Nil;
-                    { for a in args { let _ = {
-                        let ia = inferFormExpected(ctx, env, a, None)?;
-                        iargsRev <- Cons(ia, @iargsRev);
-                        argTysRev <- Cons(schemeBody(ia.ty), @argTysRev);
-                        Ok(())
-                    }?; }; () };
-                    Ok((listRev(@iargsRev), listRev(@argTysRev)))
-                },
-            };
-            ctx.inContract <- savedInContract;
-            ctx.tryTarget <- savedTryTargetAssert;
-            let (iargsList, argTysList) = argsInferRes?;
-            let callMode = freshModeVar(ctx);
-            let retVar = freshVar(ctx);
-            let isExtCall = match ic.node {
-                ExVar(fnNm) -> ctxIsExtern(ctx, fnNm),
-                _ -> false,
-            };
-            let hasAutoBorrow = cell false;
-            let autoBorrowFlagsRev = cell Nil;
-            let autoBorrowParamTys = cell Nil;
-            match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                TyCon("$Error") -> unifyTypes(ctx.subst, retVar, tyError(), sp)?,
-                TyArr(fnMode, fnEff, fnParamTys, fnRetTy) if (len(fnParamTys) == len(argTysList)) -> {
-                    autoBorrowParamTys <- fnParamTys;
-                    unifyTypes(ctx.subst, fnMode, callMode, sp)?;
-                    flowEff(ctx, @ctx.curEffRow, fnEff, 1, sp)?;
-                    let resolvedFlags = preResolvedFlags;
-                    let borrowFlagsArr = arrayNew(nArgs, false);
-                    // Pass 1: unify any remaining arguments that cannot possibly be auto-borrowed.
-                    let cp1 = cell fnParamTys;
-                    let ca1 = cell argTysList;
-                    let cf1 = cell iargsList;
-                    let i1 = cell 0;
-                    for () {
-                        if (match (@cp1, @ca1) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                            match (@cp1, @ca1, @cf1) {
-                                (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                    let idx = @i1;
-                                    if (!arrayGet(resolvedFlags, idx)) {
-                                        let zpt = zonkType(ctx.subst, pt);
-                                        let zat = zonkType(ctx.subst, at);
-                                        let (_, argInnerTy) = splitModeType(zat);
-                                        let (ptModeOpt, ptInnerTy) = splitModeType(zpt);
-                                        let isFpArg = match ctxUnwrapTransparentNewtype(ctx, argInnerTy) {
-                                            TyCon("ForeignPtr") -> true,
-                                            _ -> false,
-                                        };
-                                        let ptIsLocal = match ptModeOpt { Some(pm) -> isModeLocalType(pm), None -> false };
-                                        let unwrappedPt = ctxUnwrapTransparentNewtype(ctx, ptInnerTy);
-                                        let ptInnerIsPtr = match unwrappedPt { TyCon("Ptr") -> true, _ -> false };
-                                        let paramCouldBorrow =
-                                            autoBorrowLocalPtrAllowed(ptIsLocal, ptInnerIsPtr, true)
-                                            || isUnresolvedHeadType(unwrappedPt);
-                                        if (!(isFpArg && paramCouldBorrow)) {
-                                            let argOrigin = EoAt(ic.pos, "argument " + intToStr(idx + 1) + " in call to `" + calleeLabel + "`");
-                                            flowTypesWithOrigin(ctx, pt, at, 1, af.pos, argOrigin)?;
-                                            arraySet(resolvedFlags, idx, true)
-                                        }
-                                    };
-                                    i1 <- idx + 1;
-                                    cp1 <- rp;
-                                    ca1 <- ra;
-                                    cf1 <- rf
-                                },
-                                _ -> { cp1 <- Nil; ca1 <- Nil },
-                            };
-                            continue()
-                        }
-                    };
-                    let trackedVars = collectReachableSubstVars(ctx.subst, listAppend(fnParamTys, argTysList));
-                    let budget = cell 256;
-                    let hitBudget = cell false;
-                    let finalBorrowArr = match solveDeferredAutoBorrow(
-                        ctx,
-                        ctx.subst,
-                        trackedVars,
-                        fnParamTys,
-                        argTysList,
-                        iargsList,
-                        resolvedFlags,
-                        borrowFlagsArr,
-                        nArgs,
-                        sp,
-                        budget,
-                        hitBudget
-                    ) {
-                        Ok(arr) -> Ok(arr),
-                        Err(e) ->
-                            if (@hitBudget) Err(typeErr(sp, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
-                            else Err(e),
-                    }?;
-                    for (bi = 0) {
-                        if (bi < nArgs) {
-                            let b = arrayGet(finalBorrowArr, bi);
-                            if (b) { hasAutoBorrow <- true };
-                            autoBorrowFlagsRev <- Cons(b, @autoBorrowFlagsRev);
-                            continue(bi + 1)
-                        }
-                    };
-                    unifyTypes(ctx.subst, fnRetTy, retVar, sp)?
-                },
                 _ -> {
-                    let calleeTyZ = zonkType(ctx.subst, schemeBody(ic.ty));
-                    let callEff = match calleeTyZ {
-                        TyArr(_, fnEff, _, _) -> {
-                            let zFnEff = zonkType(ctx.subst, fnEff);
-                            if (isEffEmptyType(zFnEff)) tyEffEmpty()
-                            else {
-                                flowEff(ctx, @ctx.curEffRow, zFnEff, 1, sp)?;
-                                zFnEff
-                            }
-                        },
-                        _ ->
-                            if (!isEffEmptyType(@ctx.curEffRow) || @ctx.curEffAllowOnlyParamVars || match @ctx.effParamVarsRev { Cons(_, _) -> true, Nil -> false } || ctxHasEffects(ctx)) {
-                                let ce = freshEffVar(ctx);
-                                flowEff(ctx, @ctx.curEffRow, ce, 1, sp)?;
-                                ce
-                            } else tyEffEmpty(),
-                    };
-                    flowTypes(ctx, calleeTyZ, TyArr(callMode, callEff, argTysList, retVar), -1, sp)?
+                    let prevWantedLenForCall = len(@ctx.wanted);
+                    let ic = inferCalleeFormForCall(ctx, env, callee, len(args))?;
+                    inferApplyCore(ctx, env, sp, f.annot, ic, None, args, expectedOpt, prevWantedLenForCall)
                 },
-            };
-            let resZ0 = zonkType(ctx.subst, retVar);
-            let isShadowedCompileTimePrim = (nm: String) ->
-                (match assocLookup(env.locals, nm) { Some(_) -> true, None -> false })
-                || (!strContains(nm, ".") && ctxContainsDefModOwner(ctx, nm));
-            let _ = match ic.node {
-                ExVar(fnNm) if (isCFnPtrTypedIntrinsic(fnNm) && !isShadowedCompileTimePrim(fnNm)) -> checkCFnPtrCall(ctx, env, sp, iargsList, resZ0),
-                _ -> Ok(()),
-            }?;
-            let resZ = mkModeType(@callJoinedLocalMode, zonkType(ctx.subst, retVar));
-            if (@hasAutoBorrow) {
-                ctx.wanted <- Cons(mkWanted("$builtin.Cap", [TyCon("$Global"), resZ], sp), @ctx.wanted);
-                if (isExtCall) {
-                    Ok(Form { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, iargsList) })
-                } else {
-                    Ok(desugarAutoBorrowApply(
-                        ctx,
-                        sp,
-                        ic,
-                        iargsList,
-                        @autoBorrowParamTys,
-                        listRev(@autoBorrowFlagsRev),
-                        resZ,
-                        f.annot
-                    ))
-                }
-            } else {
-                Ok(Form { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, iargsList) })
-            }
             }
         },
         ExBin(op, left, right) -> {
@@ -3754,7 +4331,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExUn(op, io) })
         },
-        ExField(base, fieldName) -> {
+        ExField(base, fieldName, _) -> {
             let ib = inferForm(ctx, env, base)?;
             let resolvedBase0 = zonkType(ctx.subst, schemeBody(ib.ty));
             let (baseModeOpt, resolvedBase) = splitModeType(resolvedBase0);
@@ -3763,53 +4340,15 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     TyComp(TyCon("Cell"), innerTy) -> (true, zonkType(ctx.subst, innerTy)),
                     _ -> (false, resolvedBase),
                 } else (false, resolvedBase);
-            let wrapFieldLocal = (ty: Type) -> match baseModeOpt {
-                Some(bm) -> wrapTypeWithOuterModeFlow(ctx, bm, ty, sp),
-                None -> Ok(ty),
-            };
-            if (isTyError(targetStructTy)) {
-                Ok(Form { pos: sp, ty: ScmMono(tyError()), annot: f.annot, node: ExField(ib, fieldName) })
-            } else match ctxDecomposeAdtType(ctx, targetStructTy) {
-                Some((adtName, typeArgs)) -> match ctxGetAdt(ctx, adtName) {
-                    None -> Err(typeErr(sp, "Unknown struct type '" + adtName + "'")),
-                    Some(ainfo) ->
-                        if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
-                            Err(typeErr(sp, "cannot access field '." + fieldName + "' of opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
-                        } else if (isCellProj && !ainfo.isCStruct) {
-                            Err(typeErr(sp, "Cell field projection '." + fieldName + "' requires an 'extern data' struct, got '" + adtName + "'"))
-                        } else if (len(ainfo.variants) != 1) {
-                            Err(typeErr(sp, "Dot field access '." + fieldName + "' requires a single-variant struct, got '" + adtName + "'"))
-                        } else match ainfo.variants {
-                            Cons(vinfo, _) -> match vinfo.fieldNames {
-                                None -> Err(typeErr(sp, "Type '" + adtName + "' is not a struct variant")),
-                                Some(declNames) -> match findStrIndex(declNames, fieldName) {
-                                    None -> Err(typeErrHint(sp, "struct `" + adtName + "` has no field `" + fieldName + "`", fieldNotFoundHint(fieldName, declNames))),
-                                    Some(idx) -> {
-                                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                                        let fty = zonkType(ctx.subst, applyExplicitSubst(lookup(vinfo.fieldTypes, idx) ?? TyVoid, sub));
-                                        let resTy = wrapFieldLocal(if (isCellProj) TyComp(TyCon("Cell"), fty) else fty)?;
-                                        Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExField(ib, fieldName) })
-                                    },
-                                },
-                            },
-                            Nil -> Err(typeErr(sp, "Empty ADT '" + adtName + "'")),
-                        },
-                },
-                None -> if (match targetStructTy { TyVar(_) -> true, TyFresh(_) -> true, _ -> false }) {
-                    let resTy = freshVar(ctx);
-                    ctx.pendingFields <- Cons(PendingFieldConstraint {
-                        pfcBaseTy: targetStructTy,
-                        pfcField: fieldName,
-                        pfcResTy: resTy,
-                        pfcSpan: sp,
-                        pfcBaseSpan: ib.pos,
-                        pfcCurMod: @ctx.curMod,
-                        pfcIsCellProj: isCellProj,
-                    }, @ctx.pendingFields);
-                    Ok(Form { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExField(ib, fieldName) })
-                } else {
-                    Err(typeErr(sp, "Cannot access field '." + fieldName + "' on non-struct type '" + typeToString(normalizeDiagTypeVars(targetStructTy)) + "'"))
-                },
+            let rk = classifyDotReceiver(ctx, targetStructTy, isCellProj, fieldName);
+            match decideDotCallResolve(rk, UckNone, false) {
+                DcaErrorProp -> Ok(Form { pos: sp, ty: ScmMono(tyError()), annot: f.annot, node: ExField(ib, fieldName, None) }),
+                DcaRecordField -> inferConcreteRecordFieldOnBase(ctx, sp, f.annot, ib, fieldName, baseModeOpt, isCellProj, targetStructTy),
+                DcaDeferPending -> Ok(enqueuePendingDotFieldOnBase(ctx, sp, f.annot, ib, fieldName, isCellProj, targetStructTy)),
+                DcaFieldError -> Err(dotRecordFieldErr(ctx, sp, fieldName, isCellProj, targetStructTy)),
+                DcaUfcsCall -> Err(dotRecordFieldErr(ctx, sp, fieldName, isCellProj, targetStructTy)),
+                DcaDeferPendingFwd -> Err(dotRecordFieldErr(ctx, sp, fieldName, isCellProj, targetStructTy)),
+                DcaAmbiguousUnresolved -> Err(dotRecordFieldErr(ctx, sp, fieldName, isCellProj, targetStructTy)),
             }
         },
         ExLet(vd, val, body) -> {
@@ -6557,7 +7096,7 @@ def checkContractExprCtx(
         checkContractExprCtx(env, entryVars, mode, bound, t)?;
         checkContractExprCtx(env, entryVars, mode, bound, e)
     },
-    ExField(e, _) -> checkContractExprCtx(env, entryVars, mode, bound, e),
+    ExField(e, _, _) -> checkContractExprCtx(env, entryVars, mode, bound, e),
     ExTry(e) -> checkContractExprCtx(env, entryVars, mode, bound, e),
     ExLocal(e) -> checkContractExprCtx(env, entryVars, mode, bound, e),
 }
@@ -6710,7 +7249,7 @@ def checkTypeInvImmutableExpr(
                 "type-level `invariant` expressions may only reference immutable value fields"
             ))
         } else Ok(()),
-    ExField(base, fld) ->
+    ExField(base, fld, _) ->
         if (typeHasMutContainerInfer(ctx, schemeBody(f.ty), Nil)) {
             Err(formatSpanDiagHint(
                 "Purity error", f.pos,
@@ -9891,9 +10430,16 @@ def collectFormTopRefs(
             };
             SaContinue
         },
-        ExField(_, fld) -> {
+        ExField(_, fld, ufcsCand) -> {
             forEach(mapGet(methodToConcepts, fld), cs ->
                 forEach(cs, cn -> recordConceptCaller(cn, caller, seenConcept, conceptCallers))
+            );
+            forEach(ufcsCand, qn ->
+                if (qn != fld) {
+                    forEach(mapGet(methodToConcepts, qn), cs ->
+                        forEach(cs, cn -> recordConceptCaller(cn, caller, seenConcept, conceptCallers))
+                    )
+                }
             );
             SaContinue
         },
@@ -11266,6 +11812,7 @@ def eraseInferOutputWithSkip(ctx: InferCtx, rawSrcDefs: List Def, rawOutDefs: Li
         preEraseDefSchemes: preEraseSchemes,
         skippedDefs: skipDefs,
         effectLintsChecked: cell false,
+        ufcsUnresolvedSpans: ctx.ufcsUnresolvedSpans,
     }
 }
 
@@ -11922,6 +12469,7 @@ data ParInferDefOk {
         pdiWarns: List PendingWarn,
         pdiPass7Warns: List PendingWarn,
         pdiFieldInferFids: List Int,
+        pdiUfcsUnresolvedSpans: List String,
         pdiQueryDeps: List ConceptQueryDep,
         pdiDeferredInstAutoChecks: List (String, String, Span, List ConceptChainEntry),
         pdiMatchedInsts: List String,
@@ -12006,6 +12554,9 @@ def parInferOneDef(
     wCtx.curTvKinds <- parTvKinds;
     if (mapLen(wCtx.warnedDep) > 0) {
         forEach(vecToList(mapKeys(wCtx.warnedDep)), k -> { let _ = mapRemove(wCtx.warnedDep, k); () })
+    };
+    if (mapLen(wCtx.ufcsUnresolvedSpans) > 0) {
+        mapClear(wCtx.ufcsUnresolvedSpans)
     };
     match wCtx.pendingWarnsRev {
         Some(buf) -> buf <- Nil,
@@ -12128,6 +12679,7 @@ def parInferOneDef(
                             pdiWarns: pass6Warns,
                             pdiPass7Warns: pass7Warns,
                             pdiFieldInferFids: collectParNewFids(),
+                            pdiUfcsUnresolvedSpans: if (mapLen(wCtx.ufcsUnresolvedSpans) == 0) Nil else vecToList(mapKeys(wCtx.ufcsUnresolvedSpans)),
                             pdiQueryDeps: listRev(@parQLog),
                             pdiDeferredInstAutoChecks: listRev(@wCtx.deferredInstAutoChecksRev),
                             pdiMatchedInsts: @wCtx.curDefMatchedInsts,
@@ -12357,7 +12909,15 @@ def scanFormRecForPar(
             },
             _ -> SaContinue,
         },
-        ExField(_, _) -> { hasField <- true; SaContinue },
+        ExField(_, _, ufcsCand) -> {
+            hasField <- true;
+            forEach(ufcsCand, qn ->
+                if (!boundMapIsBound(bnd, qn)) {
+                    mapInsert(refsMap, qn, true)
+                }
+            );
+            SaContinue
+        },
         _ -> SaContinue,
     })
 
@@ -14843,6 +15403,7 @@ def inferProgramPass6And7(
                     let warnSeqBefore = diagWarnSeq();
                     replayPendingWarns(ctx, ok.pdiWarns);
                     forEach(ok.pdiFieldInferFids, fid -> mapInsert(ctx.usedGlobalFieldInferFids, fid, true));
+                    forEach(ok.pdiUfcsUnresolvedSpans, sk -> mapInsert(ctx.ufcsUnresolvedSpans, sk, true));
                     forEach(ok.pdiDeferredInstAutoChecks, chk ->
                         ctx.deferredInstAutoChecksRev <- Cons(chk, @ctx.deferredInstAutoChecksRev)
                     );
@@ -15680,6 +16241,29 @@ def inferProgramPass6And7(
     diagClearParallelRecords();
     parResults <- None;
     ctx.unannTracker <- None;
+    match @ctx.pendingFwdUfcsAmbigsRev {
+        Nil -> (),
+        pfuasRev -> {
+            ctx.pendingFwdUfcsAmbigsRev <- Nil;
+            { for pfua in listRev(pfuasRev) { let pfua: PendingFwdUfcsAmbig = pfua; let _ = {
+                let resolvedTy = match mapGet(baseMap, pfua.pfuaTarget) {
+                    Some(scm) -> schemeBody(scm),
+                    None -> pfua.pfuaTargetTy,
+                };
+                let resolvedCk = classifyResolvedTypeCallability(ctx, resolvedTy);
+                match finalizePendingFwdDotCall(resolvedCk) {
+                    DcaAmbiguousUnresolved ->
+                        Err(ambiguousDotAccessErr(pfua.pfuaSpan, pfua.pfuaField, pfua.pfuaTarget, pfua.pfuaStructs)),
+                    DcaRecordField -> Ok(()),
+                    DcaErrorProp -> Ok(()),
+                    DcaUfcsCall -> Ok(()),
+                    DcaDeferPending -> Ok(()),
+                    DcaDeferPendingFwd -> Ok(()),
+                    DcaFieldError -> Ok(()),
+                }
+            }?; }; () }
+        },
+    };
     forEach(vecToList(mapKeys(ctx.mutGlobalValTypes)), gn ->
         forEach(mapGet(ctx.mutGlobalValTypes, gn), gv ->
             mapInsert(ctx.mutGlobalValTypes, gn, zonkType(ctx.subst, gv))

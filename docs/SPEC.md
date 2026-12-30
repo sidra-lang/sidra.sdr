@@ -146,7 +146,14 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - Tuple: `(a, b, c)`
 - List literal: `[1, 2, 3]`, empty `[]` or `Nil`
 - Record construction & update: `Point { x: 1.0, y: 2.0 }`, field shorthand `Point { x, y }`, and functional update `Point { ..p, x: 2.0 }` or `Point { x: 2.0, ..p }` (`..base` may appear in any position with at least one overridden field).
-- Static field projection: `p.x` (resolved statically by record type, with deferred constraint solving for unannotated lambdas; Sidra does **not** use `obj.method()` syntax).
+- Static field projection & Dot-syntax UFCS:
+  - Bare `p.x` is strictly static record field projection (with deferred constraint solving for unannotated lambdas).
+  - Resolution order for parenthesized dot calls `recv.f(a1, ..., an)` is strictly:
+    1. **Module-qualified symbols & effect operations** (`mod.fn(...)`, `Eff.op(...)`).
+    2. **Visible record field closures** (`r.cb(a)`): if `recv` has a known visible single-variant record type containing field `f`, record field lookup always wins and is never overridden by functions in scope (private fields of cross-module `pub opaque data` are not visible and do not shadow public UFCS functions; definite non-callable bindings such as a local `size: Int` never participate in UFCS or block deferred field inference).
+    3. **Parenthesized UFCS** (`recv.f(a1, ..., an)`): resolves a callable function or concept method `f` in lexical scope (local/imported/prelude/current-module) and desugars directly to `f(recv, a1, ..., an)` (e.g., `xs.map(x -> x + 1).filter(x -> x > 0).len()`, `42.toStr()`, `1.5.floor()`, `(if (c) (x -> x.size) else (x -> x.size)).apply()`).
+  - Integer literals followed by `.ident` (e.g., `500.ms()`, `42.toStr()`) lex as `TkInt` + `TkDot` + `TkIdent` while `.digit` (`5.0`, `1.5`, `1.5e-3`) remains a float literal and `..` remains `TkDotDot`. Unary `-` has lower precedence than postfix `.`, so `-500.ms()` parses as `-(500.ms())` consistent with `-x.ms()` (write `(-500).ms()` to negate the argument).
+  - If `recv` has an unresolved flexible type variable in `recv.f(...)` and `f` matches both a visible struct field and an in-scope callable function, the compiler reports an ambiguity error requiring a receiver type annotation or explicit `f(recv, ...)` call.
 
 ### 3.5 Operator Precedence & Associativity
 Infix operators have 15 precedence levels (1 = lowest, 15 = highest). `==>` and operators ending in `:` are **right-associative**; all others are **left-associative**.
