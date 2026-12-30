@@ -10,13 +10,18 @@ use std.path.pathJoin
 use sys.env.getEnv
 use sys.fs.{fileExists, fileSize, mkdirAll, readFile}
 use sys.time.nowMs
-use host_ffi.{hostFileIdentity, hostFileMtimeMsOrNeg, hostLstatMeta, hostTouchFile, isAbsOrDrivePath, writeFileAtomicQuiet}
+use host_ffi.{
+    hostFileIdentity, hostFileMtimeMsOrNeg, hostLstatMeta, hostTouchFile, isAbsOrDrivePath,
+    writeFileAtomicQuiet, hostFlockOpen, hostFlockClose
+}
 use host_path.{userHomeDir, toForwardSep, stripTrailingSep}
 use diag.{hexNibbleVal, hexDigitLowerByte}
 use fast_hash.{fastHash128Hex, statCachedFileHash128Binary}
 use cache_store.cas_kernel.{
     GlobalCacheRootOrigin, GcrXdgCache, GcrSidraHomeCache, GcrUserHomeCache, GcrTempFallback,
     resolveGlobalCacheRootOrigin,
+    GenMetaSlotAction, GmsSkip, GmsKeepInstalled, GmsKeepLive, GmsDropBudget,
+    decideGenMetaEntryRetention,
     VerifyRootKind, VrkUnderBuildOverride, VrkUnderGlobalDefault, resolveVerifyRootKind
 }
 
@@ -35,6 +40,9 @@ def kDefaultMinFreeGb: Int = 10
 def kHeartbeatRefreshMs: Int = 60000
 pub def kStaleTmpAgeMs: Int = 600000
 pub def kScriptStaleTmpAgeMs: Int = 86400000
+pub def kGenMetaMaxBytes: Int = 32768
+def kGenMetaMaxInstalled: Int = 8
+def kGenMetaMaxNonInstalled: Int = 16
 
 pub def checkedMulPos(a: Int, b: Int): Option Int =
     if (a < 0 || b <= 0) None
@@ -498,23 +506,27 @@ def hasControlLineBreak(s: String): Bool = {
     bad
 }
 
+pub data GenMeta {
+    gmGenId: String,
+    gmExePaths: List String,
+    gmCompilerFp: String,
+}
+
 def listContainsStrLayout(xs: List String, target: String): Bool =
     match xs {
         Nil -> false,
         Cons(h, t) -> if (h == target) true else listContainsStrLayout(t, target),
     }
 
-def formatGenMetaBody(genId: String, exePaths: List String, safeFp: String): String = {
-    let out = cell ("#sidra-gen-v1\ngen\t" + genId + "\n");
-    forEach(exePaths, p -> {
-        if (strLen(p) > 0 && !hasControlLineBreak(p)) {
-            out <- @out + "exe\t" + p + "\n"
-        }
-    });
-    @out + "fp\t" + safeFp + "\n"
+def isExeUnderInstalledBinDir(exeP: String, binDir: String): Bool = {
+    let np = normalizeSlashPath(exeP);
+    let nd = normalizeSlashPath(binDir);
+    strLen(nd) > 0 && strStartsWith(np, nd + "/")
 }
 
-def extractMetaExePathsIfMatching(raw: String, expectedGenId: String, expectedFp: String): Option (List String) =
+/// Shared single-source-of-truth parser for `#sidra-gen-v1` generation `.meta` descriptors.
+/// Used by both `ensureActiveGen` (read-modify-write merge) and `listVerifiedGenerations` (GC/status).
+pub def parseGenMetaText(raw: String, expectedGenId: String): Option GenMeta =
     match strSplitChar(raw, '\n') {
         Cons("#sidra-gen-v1", rest) -> {
             let gid = cell "";
@@ -533,31 +545,136 @@ def extractMetaExePathsIfMatching(raw: String, expectedGenId: String, expectedFp
                     _ -> (),
                 }
             );
-            if (@gid == expectedGenId && @fp == expectedFp) Some(listRev(@exesRev))
-            else None
+            if (@gid == expectedGenId && strLen(@fp) > 0) {
+                Some(GenMeta { gmGenId: @gid, gmExePaths: listRev(@exesRev), gmCompilerFp: @fp })
+            } else None
         },
         _ -> None,
     }
 
-def addExePathBounded(existing: List String, newExe: String): Option (List String) =
-    if (strLen(newExe) == 0 || listContainsStrLayout(existing, newExe)) None
-    else {
-        let keptRev: Cell (List String) = cell [newExe];
-        let count = cell 1;
-        forEach(existing, p -> {
-            if (@count < 16 && fileExists(p) && !listContainsStrLayout(@keptRev, p)) {
-                keptRev <- Cons(p, @keptRev);
-                count <- @count + 1
-            }
-        });
-        Some(listRev(@keptRev))
+def formatGenMetaBody(genId: String, exePaths: List String, safeFp: String): String = {
+    let out = cell ("#sidra-gen-v1\ngen\t" + genId + "\n");
+    forEach(exePaths, p -> {
+        if (strLen(p) > 0 && !hasControlLineBreak(p)) {
+            out <- @out + "exe\t" + p + "\n"
+        }
+    });
+    @out + "fp\t" + safeFp + "\n"
+}
+
+def readMatchingGenMetaPaths(metaPath: String, genId: String, safeFp: String): Option (List String) =
+    match fileSize(metaPath) {
+        Some(sz) if (sz > 0 && sz <= kGenMetaMaxBytes) -> match readFile(metaPath) {
+            Ok(raw) -> match parseGenMetaText(raw, genId) {
+                Some(meta) if (meta.gmCompilerFp == safeFp) -> Some(meta.gmExePaths),
+                _ -> None,
+            },
+            Err(_) -> None,
+        },
+        _ -> None,
     }
 
-/// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor (recording all observed
-/// executable paths sharing this content fingerprint) and a fresh `.heartbeat` marker
-/// (refreshed if older than `kHeartbeatRefreshMs` = 60s, well below the 600s grace period,
-/// and memoized once per process).
-pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, compilerFp: String): Void = {
+/// Merge `newExe` into `existing` while:
+///   1. Checking live content fingerprints so dead/stale paths are pruned before evicting anything live;
+///   2. Processing installed (`$SIDRA_HOME/bin/*`) live paths in Pass 1 under a dedicated protected
+///      quota (`kGenMetaMaxInstalled`) so temporary non-installed copies can NEVER evict them;
+///   3. Enforcing the exact `kGenMetaMaxBytes` budget on every retained entry via the verified
+///      `decideGenMetaEntryRetention` kernel so written `.meta` files are always readable.
+def mergeGenMetaExePaths(
+    genId: String,
+    safeFp: String,
+    existing: List String,
+    newExe: String,
+    sidraHome: String
+): List String = {
+    let binDir = if (strLen(sidraHome) > 0) pathJoin(sidraHome, "bin") else "";
+    // Base framing bytes: "#sidra-gen-v1\ngen\t<genId>\nfp\t<safeFp>\n"
+    let baseBytes = 23 + strLen(genId) + strLen(safeFp);
+    let usedBytes = cell (if (baseBytes > kGenMetaMaxBytes) kGenMetaMaxBytes else baseBytes);
+    let instCnt = cell 0;
+    let nonInstCnt = cell 0;
+    let keptRev: Cell (List String) = cell Nil;
+
+    let candidates = if (strLen(newExe) > 0) Cons(newExe, existing) else existing;
+    let consider = (p: String, isNew: Bool, wantInstalled: Bool) -> {
+        if (strLen(p) > 0 && !hasControlLineBreak(p)) {
+            let isInst = strLen(binDir) > 0 && isExeUnderInstalledBinDir(p, binDir);
+            if (isInst == wantInstalled) {
+                let isDup = listContainsStrLayout(@keptRev, p);
+                let isLive =
+                    if (isDup) false
+                    else if (isNew) true
+                    else fileExists(p) && compilerFingerprintForExe(p) == safeFp;
+                // Line bytes: "exe\t" (4) + p + "\n" (1)
+                let rawEntryBytes = 5 + strLen(p);
+                let clampedEntryBytes = if (rawEntryBytes > 65536) 65536 else rawEntryBytes;
+                if (rawEntryBytes <= 65536) {
+                    match decideGenMetaEntryRetention(
+                        isLive, isDup, isInst,
+                        @instCnt, kGenMetaMaxInstalled,
+                        @nonInstCnt, kGenMetaMaxNonInstalled,
+                        @usedBytes, clampedEntryBytes, kGenMetaMaxBytes
+                    ) {
+                        GmsKeepInstalled -> {
+                            keptRev <- Cons(p, @keptRev);
+                            instCnt <- @instCnt + 1;
+                            usedBytes <- @usedBytes + clampedEntryBytes
+                        },
+                        GmsKeepLive -> {
+                            keptRev <- Cons(p, @keptRev);
+                            nonInstCnt <- @nonInstCnt + 1;
+                            usedBytes <- @usedBytes + clampedEntryBytes
+                        },
+                        GmsSkip -> (),
+                        GmsDropBudget -> (),
+                    }
+                }
+            }
+        }
+    };
+
+    // Pass 1: Retain live installed paths first (protected quota, never displaced by temp copies)
+    if (strLen(newExe) > 0) consider(newExe, true, true);
+    forEach(existing, p -> consider(p, false, true));
+    // Pass 2: Retain current non-installed path and remaining live non-installed paths within budget
+    if (strLen(newExe) > 0) consider(newExe, true, false);
+    forEach(candidates, p -> if (p != newExe) consider(p, false, false));
+    listRev(@keptRev)
+}
+
+def updateGenMetaLocked(
+    gDir: String,
+    metaPath: String,
+    genId: String,
+    safeExe: String,
+    safeFp: String,
+    sidraHome: String
+): Void = {
+    let lockPath = pathJoin(gDir, ".meta.lock");
+    let lk = hostFlockOpen(lockPath, 2);
+    let existing = match readMatchingGenMetaPaths(metaPath, genId, safeFp) {
+        Some(xs) -> xs,
+        None -> Nil,
+    };
+    let needWrite =
+        !fileExists(metaPath)
+        || (strLen(safeExe) > 0 && !listContainsStrLayout(existing, safeExe));
+    if (needWrite) {
+        let merged = mergeGenMetaExePaths(genId, safeFp, existing, safeExe, sidraHome);
+        writeFileAtomicQuiet(metaPath, formatGenMetaBody(genId, merged, safeFp))
+    };
+    if (lk > 0) {
+        let _ = hostFlockClose(lk);
+        ()
+    }
+}
+
+/// Ensure `<buildCacheDir>/gen/<genId>` has its `.meta` descriptor (recording live executable
+/// paths sharing this content fingerprint under a short per-generation `.meta.lock`, with
+/// protected retention for installed `$SIDRA_HOME/bin/*` paths and unified byte budgeting)
+/// and a fresh `.heartbeat` marker (refreshed if older than `kHeartbeatRefreshMs` = 60s,
+/// well below the 600s grace period, and memoized once per process).
+pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, compilerFp: String, sidraHome: String): Void = {
     let memoKey = buildCacheDir + "\n" + genId;
     if (@gPreparedGenKey == memoKey) ()
     else {
@@ -567,20 +684,14 @@ pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, comp
         let now = nowMs();
         let safeExe = if (hasControlLineBreak(exeP)) "" else exeP;
         let safeFp = if (hasControlLineBreak(compilerFp)) "" else compilerFp;
-        let metaUpdateOpt =
-            if (!fileExists(metaPath)) Some(if (strLen(safeExe) > 0) [safeExe] else Nil)
-            else if (strLen(safeExe) == 0) None
-            else match fileSize(metaPath) {
-                Some(sz) if (sz > 0 && sz <= 8192) -> match readFile(metaPath) {
-                    Ok(raw) -> match extractMetaExePathsIfMatching(raw, genId, safeFp) {
-                        Some(existing) -> addExePathBounded(existing, safeExe),
-                        None -> None,
-                    },
-                    Err(_) -> None,
-                },
-                _ -> None,
+        let alreadyRecorded =
+            if (!fileExists(metaPath)) false
+            else if (strLen(safeExe) == 0) true
+            else match readMatchingGenMetaPaths(metaPath, genId, safeFp) {
+                Some(existing) -> listContainsStrLayout(existing, safeExe),
+                None -> false,
             };
-        let needMeta = match metaUpdateOpt { Some(_) -> true, None -> false };
+        let needMeta = !alreadyRecorded;
         let hbMt = hostFileMtimeMsOrNeg(hbPath);
         let needHbCreate = hbMt <= 0;
         let needHbTouch = !needHbCreate && now - hbMt >= kHeartbeatRefreshMs;
@@ -588,10 +699,8 @@ pub def ensureActiveGen(buildCacheDir: String, genId: String, exeP: String, comp
             match mkdirAll(gDir) {
                 Err(_) -> (),
                 Ok(()) -> {
-                    match metaUpdateOpt {
-                        Some(exePaths) ->
-                            writeFileAtomicQuiet(metaPath, formatGenMetaBody(genId, exePaths, safeFp)),
-                        None -> (),
+                    if (needMeta) {
+                        updateGenMetaLocked(gDir, metaPath, genId, safeExe, safeFp, sidraHome)
                     };
                     if (needHbCreate) {
                         writeFileAtomicQuiet(hbPath, "")

@@ -481,15 +481,20 @@ def main():
             w += min(n_comp_imports, 4) * 1800
             return w
 
+        sidra_bin_path = base_env.get("SIDRA_BIN") or os.path.join(repo_root, "build", "sidra2")
+        sidra_bin_mtime = os.path.getmtime(sidra_bin_path) if os.path.isfile(sidra_bin_path) else 0.0
+        explicit_stage2_ll = (os.environ.get("SIDRA_STAGE2_LL") or "").strip()
         prebuilt_stage2_ll = None
-        for cand in (
-            os.environ.get("SIDRA_STAGE2_LL") or "",
-            os.path.join(repo_root, "build", "stage2.ll"),
-            os.path.join(repo_root, "build", "stage3.ll"),
-        ):
-            if cand and os.path.isfile(cand):
-                prebuilt_stage2_ll = os.path.abspath(cand)
-                break
+        if explicit_stage2_ll and os.path.isfile(explicit_stage2_ll):
+            prebuilt_stage2_ll = os.path.abspath(explicit_stage2_ll)
+        else:
+            for cand in (
+                os.path.join(repo_root, "build", "stage2.ll"),
+                os.path.join(repo_root, "build", "stage3.ll"),
+            ):
+                if os.path.isfile(cand) and os.path.getmtime(cand) + 1.0 >= sidra_bin_mtime:
+                    prebuilt_stage2_ll = os.path.abspath(cand)
+                    break
         has_prebuilt_stage2_ll = prebuilt_stage2_ll is not None
         if prebuilt_stage2_ll is not None:
             base_env["SIDRA_STAGE2_LL"] = prebuilt_stage2_ll
@@ -627,15 +632,21 @@ def main():
                 dst = os.path.join(work_dir, "shared_stage2.ll")
                 tmp_dst = dst + ".tmp"
                 sidra_bin = base_env.get("SIDRA_BIN") or os.path.join(repo_root, "build", "sidra2")
-                res = subprocess.run(
-                    [sidra_bin, "build", "-e", "-o", tmp_dst],
-                    cwd=repo_root,
-                    env=base_env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode == 0 and os.path.isfile(tmp_dst):
+                sec_timeout = int(os.environ.get("SIDRA_SECTION_TIMEOUT") or 600)
+                try:
+                    res = subprocess.run(
+                        [sidra_bin, "build", "-e", "-o", tmp_dst],
+                        cwd=repo_root,
+                        env=base_env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=sec_timeout,
+                    )
+                    ok = res.returncode == 0 and os.path.isfile(tmp_dst)
+                except subprocess.TimeoutExpired:
+                    ok = False
+                if ok:
                     os.replace(tmp_dst, dst)
                     shared_stage2_path[0] = dst
                 else:

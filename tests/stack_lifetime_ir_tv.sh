@@ -26,27 +26,8 @@ if grep -q "warning\[" "$TMP_DIR/check.out"; then
 fi
 echo "PASS [ir_stack_verify_check_clean]: zero errors/warnings"
 
-TV_CACHE_DIR="build/.test_tools"
-mkdir -p "$TV_CACHE_DIR"
-TV_KEY="$("${PYTHON:-python3}" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "${CC:-clang}" << 'PY'
-import hashlib, pathlib, sys
-h = hashlib.sha256()
-h.update(b"ir_stack_verify-v1|lto=0|-O2|")
-h.update(sys.argv[3].encode("utf-8"))
-for p in sorted([pathlib.Path("tools/ir_stack_verify.sdr"), *pathlib.Path("tools/ir_stack_verify").glob("*.sdr"), pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])]):
-    h.update(b"\0")
-    h.update(str(p).encode("utf-8"))
-    h.update(b"\0")
-    h.update(p.read_bytes())
-print(h.hexdigest()[:16])
-PY
-)"
-TV_BIN="$TV_CACHE_DIR/ir_stack_verify_${TV_KEY}$EXE_EXT"
-if [ ! -x "$TV_BIN" ]; then
-    TV_TMP="$TV_CACHE_DIR/ir_stack_verify_${TV_KEY}.tmp.$$$EXE_EXT"
-    SIDRA_LTO=0 "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$TV_TMP" tools/ir_stack_verify.sdr
-    mv -f "$TV_TMP" "$TV_BIN"
-fi
+. "$(dirname "$0")/lib_tool_cache.sh"
+build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify TV_BIN
 echo "PASS [ir_stack_verify_build]: built pure Sidra native validator"
 
 assert_tv_ok() {

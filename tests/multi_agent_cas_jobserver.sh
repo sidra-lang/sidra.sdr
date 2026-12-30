@@ -1119,4 +1119,191 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         f"contract diagnostic leaked sibling worktree absolute path: {diag_txt!r}"
     )
     print("PASS [w1_contracts_check_cross_wt]: --contracts=check cross-wt dev_fast_hit=1, 0 clang -c & relative src/lib.sdr:2 diagnostic OK")
+
+    # =========================================================================
+    # 10. R1 P1-1: Shared `build/cgu/` Isolation Under `CCC_OVERRIDE_OPTIONS` (Both Directions)
+    # =========================================================================
+    env_iso_cache = tmp / "r1_p1_1_cache"
+    env_iso_proj = tmp / "r1_p1_1_proj"
+    (env_iso_proj / "src").mkdir(parents=True)
+    (env_iso_proj / "sidra.toml").write_text('name = "p1_1_env"\nversion = "0.1.0"\nentry = "src/main.sdr"\n', encoding="utf-8")
+    (env_iso_proj / "src" / "main.sdr").write_text('def main(): Void = printLn("ok")\n', encoding="utf-8")
+
+    # Direction A->B: compiler bin_x1 builds with CCC_OVERRIDE_OPTIONS=+-fsanitize=address,
+    # then distinct compiler bin_x2 builds WITHOUT it sharing the same SIDRA_CACHE_DIR.
+    base_p11_env = dict(os.environ,
+        SIDRA_CACHE_DIR=str(env_iso_cache), SIDRA_JOBSERVER_DIR=str(shared_js),
+        SIDRA_LTO="0", SIDRA_CACHE_STATS="1", SIDRA_CACHE_NO_AUTO_GC="1",
+        CC=real_cc,
+    )
+    for k in ("XDG_CACHE_HOME", "SIDRA_NO_CAS", "CCC_OVERRIDE_OPTIONS", "CFLAGS", "LDFLAGS"):
+        base_p11_env.pop(k, None)
+
+    asan_env = dict(base_p11_env, CCC_OVERRIDE_OPTIONS="+-fsanitize=address")
+    out_asan_1 = tmp / f"p11_asan_1{exe_ext}"
+    r_asan_1 = run_cmd([str(bin_x1), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_asan_1)], cwd=env_iso_proj, env=asan_env, check=False)
+    if r_asan_1.returncode == 0:
+        assert run_cmd([str(out_asan_1)], cwd=env_iso_proj).stdout.strip() == "ok"
+        assert not (env_iso_cache / "cgu").exists() or not any((env_iso_cache / "cgu").rglob("cgu_*.o")), (
+            "P1-1: build with CCC_OVERRIDE_OPTIONS must NOT publish objects into shared build/cgu/!"
+        )
+        out_norm = tmp / f"p11_norm{exe_ext}"
+        r_norm = run_cmd([str(bin_x2), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_norm)], cwd=env_iso_proj, env=base_p11_env)
+        assert run_cmd([str(out_norm)], cwd=env_iso_proj).stdout.strip() == "ok"
+        assert "cgu_hit=0" in r_norm.stderr, f"P1-1: normal build unexpectedly hit ASan CGU: {r_norm.stderr}"
+
+        # Direction B->A: now build/cgu/ is populated with normal objects; running with CCC_OVERRIDE_OPTIONS must NOT reuse them
+        out_asan_2 = tmp / f"p11_asan_2{exe_ext}"
+        r_asan_2 = run_cmd([str(bin_x1), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_asan_2)], cwd=env_iso_proj, env=asan_env)
+        assert "cgu_hit=0" in r_asan_2.stderr and "dev_fast_hit=1" not in r_asan_2.stderr, (
+            f"P1-1: CCC_OVERRIDE_OPTIONS build unexpectedly reused normal cached objects: {r_asan_2.stderr}"
+        )
+        assert run_cmd([str(out_asan_2)], cwd=env_iso_proj).stdout.strip() == "ok"
+        print("PASS [r1_p1_1_backend_env_isolation]: CCC_OVERRIDE_OPTIONS isolated in both A->B and B->A directions")
+    else:
+        # Fallback if host CC lacks ASan runtime (e.g. non-clang): test with harmless -D override or dummy CCC_OVERRIDE_OPTIONS
+        ov_env = dict(base_p11_env, CCC_OVERRIDE_OPTIONS="+-D_SIDRA_TEST_OV=1")
+        out_ov = tmp / f"p11_ov{exe_ext}"
+        r_ov = run_cmd([str(bin_x1), "build", "--dev", "--runtime", str(sidra_rt), "-o", str(out_ov)], cwd=env_iso_proj, env=ov_env)
+        assert "cgu_hit=0" in r_ov.stderr
+        assert not (env_iso_cache / "cgu").exists() or not any((env_iso_cache / "cgu").rglob("cgu_*.o"))
+        print("PASS [r1_p1_1_backend_env_isolation]: CCC_OVERRIDE_OPTIONS fail-closed isolation verified")
+
+    # =========================================================================
+    # 11. R1 P1-2 & P2-1: 8-Way Concurrent `.meta` Zero Lost Updates + Protected Installed Path + Byte Cap
+    # =========================================================================
+    import threading
+    for rnd in range(3):
+        c8_cache = tmp / f"r1_p1_2_conc_{rnd}"
+        c8_home = tmp / f"r1_p1_2_home_{rnd}"
+        c8_bins = []
+        for idx in range(8):
+            bp = tmp / f"r1_p1_2_c{rnd}_{idx}" / f"sidra{exe_ext}"
+            bp.parent.mkdir()
+            shutil.copy2(sidra_bin, bp)
+            c8_bins.append(bp)
+        barrier = threading.Barrier(8)
+        c8_env = dict(os.environ, HOME=str(c8_home), SIDRA_HOME=str(c8_home / ".sidra"),
+                      SIDRA_CACHE_DIR=str(c8_cache), SIDRA_CACHE_NO_AUTO_GC="1")
+        c8_env.pop("XDG_CACHE_HOME", None)
+        c8_env.pop("SIDRA_NO_CAS", None)
+
+        def run_c8(bp: Path):
+            barrier.wait()
+            run_cmd([str(bp), "check"], cwd=wts[0], env=c8_env)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for f in [pool.submit(run_c8, bp) for bp in c8_bins]:
+                f.result()
+
+        c8_gens = [p for p in (c8_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+        assert len(c8_gens) == 1, f"round {rnd}: expected 1 shared gen, got {c8_gens}"
+        meta_lines = (c8_gens[0] / ".meta").read_text(encoding="utf-8").splitlines()
+        recorded = {ln.split("\t", 1)[1] for ln in meta_lines if ln.startswith("exe\t")}
+        for bp in c8_bins:
+            assert str(bp) in recorded, f"P1-2 concurrent round {rnd}: lost path {bp} in .meta (recorded {len(recorded)}/8)"
+
+    # (11b) Installed path protection against 18 temporary non-installed copies
+    inst_home = tmp / "r1_p1_2_inst_home"
+    inst_cache = tmp / "r1_p1_2_inst_cache"
+    inst_bin = inst_home / ".sidra" / "bin" / f"sidra{exe_ext}"
+    inst_bin.parent.mkdir(parents=True)
+    shutil.copy2(sidra_bin, inst_bin)
+    inst_env = dict(os.environ, HOME=str(inst_home), SIDRA_HOME=str(inst_home / ".sidra"),
+                    SIDRA_CACHE_DIR=str(inst_cache), SIDRA_CACHE_NO_AUTO_GC="1",
+                    SIDRA_CACHE_GEN_GRACE_SECS="0")
+    inst_env.pop("XDG_CACHE_HOME", None)
+    inst_env.pop("SIDRA_NO_CAS", None)
+    run_cmd([str(inst_bin), "check"], cwd=wts[0], env=inst_env)
+
+    temp_copies = []
+    for k in range(18):
+        # Also test moderately long directory paths (~160 chars) for P2-1 byte-cap readability
+        tp = tmp / f"r1_p1_2_tmp_{k:02d}_{'x' * 120}" / f"sidra{exe_ext}"
+        tp.parent.mkdir(parents=True)
+        shutil.copy2(sidra_bin, tp)
+        temp_copies.append(tp)
+        run_cmd([str(tp), "check"], cwd=wts[0], env=inst_env)
+
+    # Delete all 18 temporary copies; installed binary remains!
+    for tp in temp_copies:
+        tp.unlink()
+
+    inst_gens = [p for p in (inst_cache / "gen").iterdir() if p.is_dir() and p.name.startswith("g_")]
+    assert len(inst_gens) == 1
+    meta_bytes = (inst_gens[0] / ".meta").read_bytes()
+    assert len(meta_bytes) <= 32768, f"P2-1: .meta exceeded 32768 bytes ({len(meta_bytes)})"
+    assert str(inst_bin) in meta_bytes.decode("utf-8"), "P1-2: 18 temp copies evicted installed binary path from .meta!"
+
+    st_inst = run_cmd([str(bin_x1), "cache", "status"], env=inst_env).stdout
+    assert "0 dead" in st_inst and "[live,installed]" in st_inst, (
+        f"P1-2: installed generation must remain [live,installed] after 18 temp copies deleted:\n{st_inst}"
+    )
+    run_cmd([str(bin_x1), "cache", "gc", "--keep-gens", "1"], env=inst_env)
+    assert inst_gens[0].exists(), "P1-2: cache gc deleted live installed generation!"
+    run_cmd([str(bin_x1), "cache", "clean"], env=inst_env)
+    assert not (inst_cache / "gen").exists(), "P1-2/P2-1: cache clean left behind gen/ or .meta.lock!"
+    print("PASS [r1_p1_2_meta_concurrent_and_installed_retention]: 3x 8-way concurrent zero-loss + 18 temp copies never evict installed + byte-cap & clean OK")
+
+    # =========================================================================
+    # 12. R1 P1-3: `tests/lib_tool_cache.sh` Invalidates On In-Place CC Content Mutation
+    # =========================================================================
+    tool_cc = tmp / "tool_cc_wrap"
+    tool_log = tmp / "tool_cc_invocations.log"
+    tool_cc.write_text(
+        f"#!/bin/sh\n"
+        f"echo v1 >> \"{tool_log}\"\n"
+        f"exec \"{real_cc}\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    tool_cc.chmod(0o755)
+    repo_root_dir = Path.cwd()
+    # Run inside a tiny temp workdir that points to repo's tools/ and lib_tool_cache.sh
+    t12_work = tmp / "r1_p1_3_work"
+    t12_work.mkdir()
+    (t12_work / "tools").symlink_to(repo_root_dir / "tools", target_is_directory=True)
+    lib_tc = repo_root_dir / "tests" / "lib_tool_cache.sh"
+    t12_env = dict(os.environ,
+        SIDRA_BIN=str(sidra_bin), SIDRA_RUNTIME=str(sidra_rt),
+        CC=str(tool_cc), PYTHON=sys.executable, EXE_EXT=exe_ext,
+        TMP_DIR=str(t12_work), SIDRA_CACHE_DIR=str(tmp / "r1_p1_3_cas"),
+        SIDRA_CACHE_NO_AUTO_GC="1",
+    )
+    t12_env.pop("XDG_CACHE_HOME", None)
+    t12_env.pop("SIDRA_NO_CAS", None)
+
+    r_t1 = run_cmd(
+        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
+        cwd=t12_work, env=t12_env,
+    )
+    bin_v1 = r_t1.stdout.strip().splitlines()[-1]
+    assert (t12_work / bin_v1).is_file(), f"P1-3: expected cached tool binary at {t12_work / bin_v1}"
+    calls_after_v1 = len(tool_log.read_text(encoding="utf-8").splitlines())
+    assert calls_after_v1 > 0
+
+    # Warm hit with unchanged CC -> same binary path, 0 CC invocations
+    r_t1_warm = run_cmd(
+        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
+        cwd=t12_work, env=t12_env,
+    )
+    bin_v1_warm = r_t1_warm.stdout.strip().splitlines()[-1]
+    assert bin_v1_warm == bin_v1, f"P1-3: expected warm hit path {bin_v1}, got {bin_v1_warm}"
+    assert len(tool_log.read_text(encoding="utf-8").splitlines()) == calls_after_v1, "P1-3: warm tool hit unexpectedly invoked CC!"
+
+    # Mutate CC wrapper IN-PLACE (same path!) -> must invalidate tool cache and produce new binary path!
+    tool_cc.write_text(
+        f"#!/bin/sh\n"
+        f"echo v2 >> \"{tool_log}\"\n"
+        f"exec \"{real_cc}\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    tool_cc.chmod(0o755)
+    r_t2 = run_cmd(
+        ["sh", "-c", f'. "{lib_tc}" && build_cached_test_tool ir_stack_verify tools/ir_stack_verify.sdr tools/ir_stack_verify OUT && printf "%s\\n" "$OUT"'],
+        cwd=t12_work, env=t12_env,
+    )
+    bin_v2 = r_t2.stdout.strip().splitlines()[-1]
+    assert bin_v2 != bin_v1 and (t12_work / bin_v2).is_file(), f"P1-3: in-place CC mutation reused stale tool binary {bin_v1}!"
+    assert "v2" in tool_log.read_text(encoding="utf-8"), "P1-3: in-place CC mutation did not rebuild with updated CC!"
+    print(f"PASS [r1_p1_3_tool_cache_cc_in_place_mutation]: warm hit=0 CC calls, in-place CC mutation invalidated {Path(bin_v1).name} -> {Path(bin_v2).name}")
 PYEOF

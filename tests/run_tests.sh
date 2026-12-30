@@ -39926,27 +39926,8 @@ PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
-    CT_CACHE_DIR="build/.test_tools"
-    mkdir -p "$CT_CACHE_DIR"
-    CT_KEY="$("$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$CC" << 'PY'
-import hashlib, pathlib, sys
-h = hashlib.sha256()
-h.update(b"compiletest-v1|lto=0|-O2|")
-h.update(sys.argv[3].encode("utf-8"))
-for p in sorted([pathlib.Path("tools/compiletest.sdr"), *pathlib.Path("tools/compiletest").glob("*.sdr"), pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])]):
-    h.update(b"\0")
-    h.update(str(p).encode("utf-8"))
-    h.update(b"\0")
-    h.update(p.read_bytes())
-print(h.hexdigest()[:16])
-PY
-)"
-    CT_BIN="$CT_CACHE_DIR/compiletest_${CT_KEY}$EXE_EXT"
-    if [ ! -x "$CT_BIN" ]; then
-        CT_TMP="$CT_CACHE_DIR/compiletest_${CT_KEY}.tmp.$$$EXE_EXT"
-        SIDRA_LTO=0 CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_TMP" tools/compiletest.sdr
-        mv -f "$CT_TMP" "$CT_BIN"
-    fi
+    . tests/lib_tool_cache.sh
+    build_cached_test_tool compiletest tools/compiletest.sdr tools/compiletest CT_BIN
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
     else
@@ -39963,27 +39944,8 @@ fi
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, stdout_file)
 _CT_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [ "$_CT_SUBSET" = "platform" ]; then
-    CT_CACHE_DIR="build/.test_tools"
-    mkdir -p "$CT_CACHE_DIR"
-    CT_KEY="$("$PYTHON" - "$SIDRA_BIN" "$SIDRA_RUNTIME" "$CC" << 'PY'
-import hashlib, pathlib, sys
-h = hashlib.sha256()
-h.update(b"compiletest-v1|lto=0|-O2|")
-h.update(sys.argv[3].encode("utf-8"))
-for p in sorted([pathlib.Path("tools/compiletest.sdr"), *pathlib.Path("tools/compiletest").glob("*.sdr"), pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])]):
-    h.update(b"\0")
-    h.update(str(p).encode("utf-8"))
-    h.update(b"\0")
-    h.update(p.read_bytes())
-print(h.hexdigest()[:16])
-PY
-)"
-    CT_PLAT_BIN="$CT_CACHE_DIR/compiletest_${CT_KEY}$EXE_EXT"
-    if [ ! -x "$CT_PLAT_BIN" ]; then
-        CT_TMP="$CT_CACHE_DIR/compiletest_${CT_KEY}.tmp.$$$EXE_EXT"
-        SIDRA_LTO=0 CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_TMP" tools/compiletest.sdr
-        mv -f "$CT_TMP" "$CT_PLAT_BIN"
-    fi
+    . tests/lib_tool_cache.sh
+    build_cached_test_tool compiletest tools/compiletest.sdr tools/compiletest CT_PLAT_BIN
     CT_SKIP_ARG=""
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         CT_SKIP_ARG="--skip-verify"
