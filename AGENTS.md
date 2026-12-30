@@ -53,7 +53,7 @@ Separate day-to-day compiler iteration from heavy release/review gates so multi-
      1. **Layout / alignment / index offset**: `alignUp`, `Simd`/tagged-union sizes, header/payload offsets, slice/bitmap indices.
      2. **Arithmetic / bitwise / overflow bounds**: signed/unsigned wraparound, `i64Min`/`-1` edges, division/remainder guards, loop finite-step bounds, ID/capacity allocators.
      3. **ABI / type-classification decision matrices**: C ABI Import/Export/Callback legality, atomic op/ordering eligibility, scalar/newtype unwrapping classifications, explicit variant decision tables.
-     4. **State machines / cache invalidation / multi-phase ordering**: container facts invalidation, fresh-alloc write-barrier elimination, multi-phase eval-before-unbox ordering — model as pure transition kernels and prove unboundedly with `sidra verify --protocol --induction` (include vacuity checks and negative mutation tests).
+     4. **State machines / cache invalidation / multi-phase ordering**: container facts invalidation, Perceus RC borrow/reuse/drop transitions, multi-phase eval-before-unbox ordering — model as pure transition kernels and prove unboundedly with `sidra verify --protocol --induction` (include vacuity checks and negative mutation tests).
      5. **Recursive ADT traversals & fast-path vs. spec equivalence**: recursive `Type`/`Pattern`/AST traversals (`sidra verify --bound-adt D`) and incremental/fused/optimized kernels vs. canonical reference implementations (`sidra verify --equiv fast=spec`).
    - Thin IO / FFI / glue wrappers with no decision logic do not need artificial contracts.
 

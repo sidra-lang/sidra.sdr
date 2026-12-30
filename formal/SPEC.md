@@ -1,6 +1,6 @@
 # Core Sidra Formal Semantics & Machine-Checked Metatheory
 
-This directory contains the complete machine-checked formal semantics and safety proofs of **Core Sidra** in **Lean 4** (`v4.36.0`), corresponding to the post-monomorphization Core IR (`src/core.sdr`), codegen layout (`src/codegen.sdr`, `src/codegen/ir.sdr`), pure Sidra `--freestanding` generational bitmap GC & VM runtime (`runtime/src/rt_core.sdr`, `runtime/src/rt_vm.sdr`, `runtime/src/gc_*.sdr`), and concurrency runtime (`runtime/src/conc.sdr`) of the self-hosted compiler `sidra.sdr`.
+This directory contains the complete machine-checked formal semantics and safety proofs of **Core Sidra** in **Lean 4** (`v4.36.0`), corresponding to the post-monomorphization Core IR (`src/core.sdr`), codegen layout (`src/codegen.sdr`, `src/codegen/ir.sdr`), pure Sidra `--freestanding` Perceus RC & VM runtime (`runtime/src/rc_*.sdr`, `runtime/src/rt_vm.sdr`), and concurrency runtime (`runtime/src/conc.sdr`) of the self-hosted compiler `sidra.sdr`.
 
 ## 1. Module Overview
 
