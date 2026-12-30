@@ -48,7 +48,7 @@ Run it directly:
 sidra run hello.sdr
 ```
 
-Scripts are compiled once and cached by content hash under `~/.sidra/cache/scripts/`.
+Scripts are compiled once and cached by content hash under `$XDG_CACHE_HOME/sidra/scripts/` (default `~/.cache/sidra/scripts/`).
 
 ---
 
@@ -114,10 +114,10 @@ Missing a variant in `match` is a compile-time error.
 ### Concepts & Zero-Keyword Deriving
 
 ```sidra
-pub data User : Eq, Ord {
+pub data User {
     name: String,
     age: Int,
-}
+} : Eq, Ord
 ```
 
 Use `sidra doc std.generic`, `sidra doc std.show`, or `sidra doc std.codec` to inspect standard concepts and derivable traits.
@@ -140,7 +140,7 @@ def parsePair(a: String, b: String): Result Int String = {
 
 ### Safe Concurrency (`Task`, `Actor`, `parTabulate`)
 
-- **Data parallelism**: `parTabulate(n, i -> i * i)` computes an `ImmArray Int` in parallel; the compiler statically verifies that the closure captures no `Cell`/`MutArray` (`$Shared`) and the result type is `Send`.
+- **Data parallelism**: `parTabulate(n, i -> i * i)` computes an `ImmArray Int` in parallel; the compiler statically verifies that the closure captures only `Send` values (no `Cell`/`MutArray`) and the result type is `Send`.
 - **Actors**: `Actor s` encapsulates `!Send` mutable state `s` behind a sequential mailbox, while `Actor s` itself is `Send`.
 
 ### Zero-Copy Scoped FFI (`ForeignPtr` & `local Ptr`)

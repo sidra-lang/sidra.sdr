@@ -1,6 +1,6 @@
 # The Sidra Language Specification
 
-**Version:** `0.6` (matches `sidra.sdr` `v0.6.x`)
+**Version:** `0.9` (matches `sidra.sdr` `v0.9.x`)
 **Status:** Living normative reference for the Sidra programming language, type system, memory & concurrency model, package manager, and compiler targets.
 **Formal Core:** See [`formal/SPEC.md`](../formal/SPEC.md) for the machine-checked Lean 4 formalization of Core Sidra.
 
@@ -33,7 +33,7 @@ Sidra is built around five core invariants:
 1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, and open Concepts/Instances, paired with explicit `Cell a` / `MutArray a` mutability and C-style `while` loops.
 2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture mode variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` into ordinary prelude declarations (`Send => global`), preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` global state safely.
 3. **Zero-Copy Scoped Regions & Deterministic Stack Allocation**: `ForeignPtr` and erased `local` modes (`local Ptr`, `local stackBytes`, `local cell`, `local[m] T`, `->[local]`) provide deterministic, zero-copy FFI/stack-scratch access whose lexical region lifetimes are enforced statically via the 2-axis mode lattice (`Send × local`) and `Cap(c, T)` closure capture constraints.
-4. **Low-Overhead Generational Runtime + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to the stack; escaping heap objects use a generational bitmap GC (256 KB thread-local nursery + 31 size classes) with exact 40-bit pointer masks.
+4. **Perceus Reference Counting + Static Stack/Scope Allocation**: Interprocedural borrow inference, FBIP in-place reuse, 2-phase escape analysis, and `local`/`ScopeRegion` stack allocation keep hot paths allocation-free; heap values use a pure-Sidra `--freestanding` Perceus RC runtime (4 MiB TLS slab allocator, bounded O(1)-stack deferred drops, incremental mutable-container cycle collection, and zero stop-the-world pauses).
 5. **Zero-Server Decentralized Packages**: Dependencies are addressed directly by Git URL (or `$SIDRA_INDEX` short names), resolved deterministically with Minimal Version Selection (MVS), and pinned by SHA-256 in `sidra.lock`.
 
 ---
@@ -79,8 +79,10 @@ Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
   - `std.option`: `Option`, `Some`, `None`
   - `std.result`: `Result`, `Ok`, `Err` (also compatibility re-export of `std.convert.{From, from}`)
   - `std.convert`: `From`, `from` (used automatically by `?` when error types differ)
+  - `std.fmt`: `Display`, `fmt` (single-buffer formatting powering `f"..."` string interpolation)
   - `std.iter`: `Iterable`, `Cursor`, `Range`, `range`, `iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`
-  - `std.control`: `Len` (`len`, `isEmpty`), `Mappable` (`map`), `Filterable` (`filter`), `Foldable` (`foldl`), and forward pipe `(|>)`
+  - `std.pipe`: forward pipe `(|>)`
+  - `std.control`: `Len` (`len`, `isEmpty`), `Mappable` (`map`), `Filterable` (`filter`), `Foldable` (`foldl`), `Lookup` (`lookup`), and re-exported `(|>)`
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
 
 ---
@@ -138,7 +140,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   ```
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
-- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `for`/`while` loops and value `match` guards; direct Rule 1 `?` is rejected inside `defer` bodies, `assert(...)`, `assume(...)`, contract clauses, `effect` handler operation guards, and across `match ... effect` handlers or closure-capturing Tier B `boundary` blocks, while nested lambdas propagate according to their own return type; to propagate failures across effect handlers, use Direct-Style `/ Fail E` or `/ Missing` with `reify { ... }`).
+- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `for`/`while` loops and value `match` guards; direct Rule 1 `?` is rejected inside `defer` bodies, `assert(...)`, `assume(...)`, contract clauses, `effect` handler operation guards, and across `match ... effect` handlers or closure-capturing Tier B `boundary` blocks, while nested lambdas propagate according to their own return type; to propagate failures across effect handlers, use Direct-Style `/ Fail E` or `/ Missing`).
 - `Cell` syntax: `cell` is a prefix keyword (`cell e`, `cell(e)`, `cell (e)` all construct a `Cell` with unary argument precedence), `@c` reads, and `c <- e` writes; all three desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts (legacy `cellNew`/`cellGet`/`cellSet` are deprecated).
 
 ### 3.4 Data Construction & Field Projection
@@ -190,7 +192,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 Sidra supports two execution forms:
 1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated WasmGC modules expose `main`/`__sidra_init` directly to the host).
 2. **Script Mode**: Standalone `.sdr` files (including `#!/usr/bin/env -S sidra run`), `sidra run -`, or `sidra eval '<code>'|'-'` may contain top-level `let` bindings, statements, and top-level `?` error propagation without `def main()`.
-   - `sidra run file.sdr [args...]` and `sidra eval` default to `-O0`, automatically attach any enclosing `sidra.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `~/.sidra/cache/scripts/` with bounded LRU eviction (`SIDRA_SCRIPT_CACHE_MAX`, default 256).
+   - `sidra run file.sdr [args...]` and `sidra eval` default to `-O0`, automatically attach any enclosing `sidra.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `$XDG_CACHE_HOME/sidra/scripts/` (default `~/.cache/sidra/scripts/`) with bounded LRU eviction (`SIDRA_SCRIPT_CACHE_MAX`, default 256).
 
 ---
 
@@ -328,7 +330,7 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 ## 8. Modules, Visibility & Resolution
 
 - **Path-as-Module**: Every `.sdr` file maps directly to its dotted path relative to the source root (`foo/bar.sdr` → `foo.bar`, `foo/mod.sdr` → `foo.mod`). `use pkg.sub.item.{sym1, sym2 as s2}` resolves `pkg/sub/item.sdr` on demand.
-- **Explicit `use` Only**: All cross-module references (in expressions, types, concepts, capabilities, and effect arms) require an explicit `use` declaration in the current file (except prelude symbols such as `Option`/`Result`/`From`/`Iterable`/`Mappable`/`Reflect`/`Reify`). Unimported module paths (e.g., calling `std.list.listRev(xs)` or `helper.run()` without `use`) are rejected with `error[import]` and a `hint: add 'use ...'` diagnostic rather than implicitly loading modules from expressions.
+- **Explicit `use` Only**: All cross-module references (in expressions, types, concepts, capabilities, and effect arms) require an explicit `use` declaration in the current file (except prelude symbols such as `Option`/`Result`/`From`/`Display`/`Iterable`/`Mappable`/`(|>)`). Unimported module paths (e.g., calling `std.list.listRev(xs)` or `helper.run()` without `use`) are rejected with `error[import]` and a `hint: add 'use ...'` diagnostic rather than implicitly loading modules from expressions.
 - **Umbrella Modules**: `foo.sdr` may coexist with `foo/*.sdr`.
 - **Imports**:
   - `use foo.bar` — qualified module import (`bar.sym` and `foo.bar.sym`)
@@ -343,19 +345,20 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 
 ## 9. Memory Model, Escape Analysis & Scoped Regions
 
-### 9.1 Escape Analysis
-Before codegen, `src/core.sdr` runs a **2-phase interprocedural escape analysis**. Non-escaping `Cell` allocations (including loop-local cells) are promoted to stack slots and freed on frame return, eliminating heap allocation and write barriers.
+### 9.1 Static Stack & Scope Allocation (Escape Analysis, `local`, `ScopeRegion`)
+Before native codegen, `src/core/` and `src/scope_region.sdr` run **2-phase interprocedural escape analysis**, implicit scoped-region certification (`ScopeRegion`), and `local` stack lowering. Non-escaping `Cell` allocations, `local stackBytes(n)`, `local cell`, `local Adt`, and non-escaping closures are promoted directly to stack slots and freed deterministically on frame exit, eliminating heap allocation and reference-counting traffic.
 
-### 9.2 Generational Bitmap GC
-Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime (`runtime/src/rt_core.sdr`, `runtime/src/gc_*.sdr`):
-- **Nursery**: 256 KB thread-local allocation buffer (TLAB) with fast bump-pointer allocation; minor GC sweeps young objects.
-- **Old Generation**: 31 segregated size classes (16 B to 4096 B) + size-classed large-object cache, with sticky-mark generational write barriers and major mark-sweep collection for cyclic old-gen graphs.
-- **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.sdr`), preventing scalar values from being misinterpreted as pointers.
-- **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
+### 9.2 Perceus Reference Counting, Borrow Inference & FBIP Reuse
+Escaping heap objects on native/Apple targets are managed by the pure Sidra `--freestanding` **Perceus RC** runtime (`runtime/src/rc_*.sdr`) paired with the compile-time Perceus pass (`src/core/rc.sdr`) and FBIP reuse pass (`src/core/reuse.sdr`):
+- **Borrow Inference & Precise Drops**: Interprocedural borrow inference (`core/rc/borrow.sdr`) eliminates redundant reference-count increments/decrements on borrowed parameters and read-only traversals; remaining values are dropped deterministically at their exact last use.
+- **FBIP In-Place Reuse**: When a uniquely owned constructor/cell is deconstructed and rebuilt along the same path, `core/reuse.sdr` reuses the allocation in place without touching the allocator.
+- **Zero-STW Allocator & Deferred Drops**: Small objects (`classes 0..30`, 16 B to 4096 B) allocate from a zero-lock thread-local 4 MiB Segment / 64 B `RcPage` slab allocator with lock-free MPSC cross-thread frees, plus a 64-bucket 8 MiB large-object page cache. Drops use a bounded O(1)-C-stack deferred drop queue (`runtime/src/rc_drop.sdr`) so freeing arbitrarily deep structures never overflows the stack and never triggers stop-the-world pauses.
+- **Biased ST/MT Specialization & Incremental Cycle Collection**: Single-threaded objects use non-atomic RC operations and upgrade monotonically to atomic MT counts only when published across threads (`runtime/src/rc_mt.sdr`); read-only graphs can be immortalized (`sys.rc.markImmortal`). Mutable-container reference cycles are reclaimed incrementally by a bounded thread-local Bacon-Rajan cycle collector (`runtime/src/rc_cycle.sdr`) with zero STW pauses.
+- **Runtime Controls**: `sys.rc.{pin, deref, tryDeref, unpin, markImmortal, trim, liveBytes, collectCycles, setCycleBudget, setDropStepBudget, drainDrops, ...}` (backward-compatible `sys.gc.*` facade remains available).
 
 ### 9.3 Scoped Regions (`ForeignPtr`, `local` Modes & Deterministic Stack Allocation)
 - `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int): Option Ptr`.
-- `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
+- `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) whose C finalizer runs deterministically when its Perceus reference count reaches zero, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
 - `sys.ffi.withForeign(fp, p -> ...)` borrows a `local Ptr` while keeping `fp` alive across the callback (including normal return, effect abort, and continuation suspension/resumption). All `sys.ffi.*` read/write/copy helpers accept `local Ptr` directly (and global `Ptr` via mode subtyping `global <: local`); `sys.ffi.offset` has mode-polymorphic type `(local[m] Ptr, Int) -> local[m] Ptr` so global pointers stay global and local pointers preserve their lexical depth even when passed as first-class values (`readF32Le` / `writeF32Le` use `Float32`).
 - `local stackBytes(bytes)` and `sys.ffi.withStack(bytes, p -> ...)` allocate deterministic stack-scoped scratch memory (`local Ptr`); `local cell x`, `local Adt { ... }`, and `local x -> ...` allocate non-escaping values within the current lexical region.
 - Lexical region depth tracking (`global <: local:1 <: local:2 <: ...`) statically forbids `local` values, containers holding `local` values, or `->[local]` closures from escaping their lexical scope, crossing a `Send` boundary (`Send => global`), or being stored in heap containers (`Cell`, `MutArray`, `GCHandle`, or `Actor` state).
@@ -382,10 +385,10 @@ Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime 
 ### 10.3 Algebraic Effects & Handlers
 - **Declarations & Operations**: `[pub] effect Name tparams { def op(args): Ret, ... }` introduces a scoped algebraic effect (`effect` is contextual, zero new hard keywords). Operations are invoked as `Effect.op(args)` (supporting first-class references and `: Never` abortive operations with HM polymorphic call-site return).
 - **Effect Rows**: Function arrows and `def` signatures accept an orthogonal `/ EffRow` clause (`/ {}`, `/ Clock`, `/ {Clock, Fail e}`, `/ {Clock | e}`) solved by directional effect flow (`EffIn` / `EffSub` / `EffSubMinus`) with unique effect heads per row and HOF effect polymorphism.
-- **Deep Handlers (`match ... { pat -> ..., effect Op(args)[, [multi] k] -> ... }`)**: Compiled in three semantic layers (with on-demand multi-shot Selective CPS) across all four targets (`native`, `wasm-gc`, `js`, `sidra eval`):
+- **Deep Handlers (`match ... { pat -> ..., effect Op(args)[, k] -> ... }`)**: Compiled in three semantic layers across all four targets (`native`, `wasm-gc`, `js`, `sidra eval`):
   1. **Layer 1 (Tail-Resumptive)**: Evidence Passing with stack allocation and devirtualization.
   2. **Layer 2 (Abortive / `Never`)**: Unboxed `$EffRes` bubbling + local `abortSlot` with strict LIFO `defer` cleanup.
-  3. **Layer 3 (One-Shot Fiber & Multi-Shot Selective CPS `Resume a r e` + `resumeWith`/`discontinue`/`tryDiscontinue`)**: One-shot Layer 3 compiles onto pooled guard-paged stack segments (`sdr_fiber_switch_raw`) with GC-driven scanning on `native`, and Selective CPS (`$EffCpsStep` trampoline with `$CpsMore` and native WasmGC `return_call`/`return_call_ref`) on `wasm-gc`, `js`, and `sidra eval`. Multi-shot handlers (automatic on multi-use/loop/captured implicit `resume`, or explicit contextual `, multi k` for first-class continuations) and inner Layer 3 handlers nested inside them compile via Selective CPS on all four targets (including `native`, leaving pure / L1 / L2 / one-shot Fiber paths untouched), running `defer` cleanups in strict LIFO order once per resumed branch and once via `tryDiscontinue` on 0-shot pruning. On Selective CPS paths, every statically type-visible `Resume` tail path (direct handler arm, effect-guarded `match`, `let f = resumeWith` alias, generic helper, ADT unpacking, explicit `Resume` parameter passing) guarantees O(1) trampoline stack depth; capturing `Resume` as a free variable inside an ordinary pure closure whose static type erases `Resume` (e.g. `() -> resumeWith(k, ())`) bridges synchronously and is constrained by host stack depth under deep recursive suspension (the `native` Fiber backend is not subject to this bound). Standard effects live in `std.eff` (`State`, `Ask`, `Fail`, `Emit`, `Yield`, `Clock`, `Choice`).
+  3. **Layer 3 (One-Shot Fiber & Selective CPS `Resume a r e` + `resumeWith`/`discontinue`/`tryDiscontinue`)**: One-shot Layer 3 compiles onto pooled guard-paged stack segments (`sdr_fiber_switch_raw`) with zero STW pauses on `native`, and Selective CPS (`$EffCpsStep` trampoline with `$CpsMore` and native WasmGC `return_call`/`return_call_ref`) on `wasm-gc`, `js`, and `sidra eval`. Continuations are strictly one-shot (a second `resume`/`resumeWith` or `discontinue` panics; `tryDiscontinue` is idempotent), running `defer` cleanups in strict LIFO order on both resumption and discontinuation. Standard effects live in `std.eff` (`State`, `Ask`, `Fail`, `Missing`, `Emit`, `Yield`, `Clock`).
 
 ---
 
@@ -408,15 +411,15 @@ extern init def registerRuntimeClasses(): Void = ()
 ```
 - Multiple `extern` imports may alias the same C symbol (such as `"objc_msgSend"`) with distinct non-variadic signatures.
 - `extern ptr [noalloc] def ...` invokes parameter 0 (`Ptr`) as a typed C function pointer.
-- `extern ["sym"] def ... = body` emits a pure C ABI symbol without a trailing closure-environment parameter, automatically wrapped in `gc_host_enter`/`gc_host_leave`.
-- `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Sidra function (`cFnPtrRaw` downgrades to `Ptr`).
+- `extern ["sym"] def ... = body` emits a pure C ABI symbol without a trailing closure-environment parameter, with zero STW host-enter/leave wrappers under pure Perceus RC.
+- `sys.ffi.fnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Sidra function (`sys.ffi.fnPtrRaw` downgrades to `Ptr`).
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
 - `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
 - Stable C ABI (`extern` / `pub extern` / `--export`) applies only to C FFI types: primitives, `Ptr`, `Option Ptr`, `local Ptr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data` value structs, and single-constructor 1-field transparent newtypes over them. Non-`extern data` Sidra ADTs (including sentinel-niched `Option` over GC pointers and unboxed pure nullary enums) and `MutArray`/`ImmArray` use compiler-chosen internal layouts.
 - Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
 - `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `local Ptr` with compiler-inserted keep-alives (lexical `local` mode prevents escape).
-- `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.
+- `sys.rc.{pin, deref, tryDeref, unpin, isValid, raw}` (and backward-compatible `sys.gc.*`) pin RC-managed values across C callbacks via typed `GCHandle a` with generation-tagged UAF/double-free checks.
 
 ### 11.2 Targets
 - `native` (default): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).
@@ -482,7 +485,7 @@ web_assets = ["host/web/index.html"]
 - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).
 - `sidra doc [module|file] [--all] [--html [--out <dir>]] [--json]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules, emits JSON metadata (`--json`), or generates a static searchable HTML documentation site (`--html`).
 - `sidra fmt [--check] [--write] [--stdout] [paths...]`: Formats `.sdr` source files consistently.
-- `sidra cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]`: Inspects or cleans `~/.sidra/cache/`.
+- `sidra cache [status | gc | clean [--scripts|--cgu|--native|--proj|--verify|--packages|--all]]`: Inspects, garbage-collects, or cleans Sidra's XDG build/verify/script cache (`~/.cache/sidra/`, with downloaded packages in `~/.sidra/cache/p/`).
 - `sidra guide`: Prints the built-in [`AGENT_GUIDE.md`](../AGENT_GUIDE.md).
 - `sidra lsp`: Starts the built-in JSON-RPC 2.0 Language Server over stdio (live diagnostics, hover with inferred types and `///` docs, go-to-definition, find references, scope-aware rename, inlay hints, quick-fix code actions, document symbols, and completion).
 - `sidra build --dump-core <file.sdrcore>`: Emits Core Sidra S-expressions for translation validation against the Lean 4 checker (`make verify-core`).
