@@ -4696,6 +4696,36 @@ def _submit_d1_rc_w4_w5(
         for mname, old_s, new_s in rc_mt_cp_mutants:
             pool.submit(_run_proto_mut, rc_mt_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:mt_cp_mut:{mname}", weight=15)
 
+    rc_rs_proto_path = repo_root / "verify" / "rc_remote_sweep_protocol.sdr"
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:rs_proto_no_vac", weight=35)
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=45)
+    rc_rs_mutants = [
+        (
+            "rc_rs_cap_skips_class",
+            "        let classesCompleted =\n            if (hitCap) s.pendingClass - roundCur\n            else classBudget;",
+            "        let classesCompleted = classBudget;",
+        ),
+        (
+            "rc_rs_midpass_confirms_global_seq",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, s.globalSeq, roundCur, roundRem, classesCompleted, hitCap);",
+        ),
+        (
+            "rc_rs_during_trim_confirms_post_seq",
+            "    let nextOwned = afterPriorDrainOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(preScanSeq, true, s.confirmedGen);",
+            "    let nextOwned = afterPriorDrainOwned + pages;\n    let confirmed = rcRemoteTrimConfirmGen(nextSeq, true, s.confirmedGen);",
+        ),
+        (
+            "rc_rs_cap_clears_hitcap_flag",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classesCompleted, hitCap);",
+            "        let (nextConf, nextCur, nextRem) =\n            rcRemoteSweepStepFinish(s.confirmedGen, roundTarget, roundCur, roundRem, classBudget, false);",
+        ),
+    ]
+    if run_mutants:
+        rc_rs_base = rc_rs_proto_path.read_text(encoding="utf-8")
+        for mname, old_s, new_s in rc_rs_mutants:
+            pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
+
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
     pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)
     rc_dd_mutants = [

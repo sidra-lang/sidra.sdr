@@ -27570,6 +27570,13 @@ typedef struct {
     int64_t cycle_next_wait;
     void *region_slab_head;
     int64_t region_slab_count;
+    int32_t mt_cycle_collecting;
+    int32_t cycle_last_excess_live;
+    int64_t owned_page_count;
+    int64_t remote_sweep_gen;
+    int64_t remote_sweep_target_gen;
+    int64_t remote_sweep_cursor;
+    int64_t remote_sweep_rem;
 } rc_thread_state_t;
 
 typedef struct {

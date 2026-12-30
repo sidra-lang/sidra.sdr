@@ -1279,24 +1279,110 @@ pub verified def rcRemoteHarvestCanContinue(harvestedPages: Int, limit: Int): Bo
         && (harvestedPages >= limit ==> !r)
 = harvestedPages < limit
 
-// Round-robin cross-class remote-free sweep cursor over the 31 small size classes (`0..30`).
-// Returns `(nextCursor, wrappedAround)` proving `0 <= nextCursor < 31` and exact wraparound detection.
-pub verified def rcRemoteSweepNextCursor(cursor: Int, classesStep: Int, numClasses: Int): (Int, Bool)
-    requires numClasses == 31
-    requires classesStep >= 1 && classesStep <= 31
+// Start a new full 31-class remote-free sweep round or resume an active one.
+// Returns `(shouldSweep, nextTargetGen, nextCursor, nextRemClasses)`:
+//   - When idle (`remClasses == 0`) and `curGlobalSeq == confirmedGen`: stays idle `(false, targetGen, 0, 0)`.
+//   - When idle (`remClasses == 0`) and `curGlobalSeq != confirmedGen`: captures `curGlobalSeq` as the
+//     round's fixed pre-scan snapshot `nextTargetGen`, starting at `cursor = 0` with `remClasses = 31`.
+//   - When active (`remClasses > 0`): resumes strictly with the existing `targetGen`, `cursor`, `remClasses`
+//     without advancing `targetGen` to any newer concurrent `curGlobalSeq`.
+pub verified def rcRemoteSweepBeginOrContinue(
+    confirmedGen: Int,
+    targetGen: Int,
+    cursor: Int,
+    remClasses: Int,
+    curGlobalSeq: Int
+): (Bool, Int, Int, Int)
+    requires confirmedGen >= 0 && targetGen >= 0 && curGlobalSeq >= 0
     requires cursor >= 0 && cursor < 31
+    requires remClasses >= 0 && remClasses <= 31
     ensures res -> match res {
-        (nextCursor, wrapped) ->
-            nextCursor >= 0 && nextCursor < 31
-            && (wrapped <==> (cursor + classesStep >= 31))
-            && (!wrapped ==> nextCursor == cursor + classesStep)
-            && (wrapped ==> nextCursor == (cursor + classesStep) - 31)
+        (active, nextTarget, nextCur, nextRem) ->
+            nextTarget >= 0
+            && nextCur >= 0 && nextCur < 31
+            && nextRem >= 0 && nextRem <= 31
+            && (active <==> nextRem > 0)
+            && ((remClasses == 0 && curGlobalSeq == confirmedGen) ==> (!active && nextRem == 0 && nextCur == 0))
+            && ((remClasses == 0 && curGlobalSeq != confirmedGen) ==>
+                (active && nextTarget == curGlobalSeq && nextCur == 0 && nextRem == 31))
+            && (remClasses > 0 ==>
+                (active && nextTarget == targetGen && nextCur == cursor && nextRem == remClasses))
     }
-= {
-    let raw = cursor + classesStep;
-    if (raw >= numClasses) (raw - numClasses, true)
-    else (raw, false)
+= if (remClasses > 0) (true, targetGen, cursor, remClasses)
+    else if (curGlobalSeq != confirmedGen) (true, curGlobalSeq, 0, 31)
+    else (false, targetGen, 0, 0)
+
+// Advance an active cross-class remote-free sweep round after one bounded step.
+// `classesCompleted` is the exact count of size classes whose lists were completely drained
+// without hitting the per-step page cap. When `hitCap` is true, the truncated class is NOT
+// counted in `classesCompleted`, so `nextCursor` stays pinned at that exact class and
+// `nextConfirmedGen` stays unchanged. Only when `!hitCap && classesCompleted == remClasses`
+// (full 31-class pass completed) does `nextConfirmedGen` advance to the round's pre-scan
+// `targetGen` (never a newer concurrent sequence).
+pub verified def rcRemoteSweepStepFinish(
+    confirmedGen: Int,
+    targetGen: Int,
+    cursor: Int,
+    remClasses: Int,
+    classesCompleted: Int,
+    hitCap: Bool
+): (Int, Int, Int)
+    requires confirmedGen >= 0 && targetGen >= 0
+    requires cursor >= 0 && cursor < 31
+    requires remClasses >= 1 && remClasses <= 31
+    requires classesCompleted >= 0 && classesCompleted <= remClasses
+    requires hitCap ==> classesCompleted < remClasses
+    ensures res -> match res {
+        (nextConfirmed, nextCur, nextRem) ->
+            nextConfirmed >= 0
+            && nextCur >= 0 && nextCur < 31
+            && nextRem >= 0 && nextRem <= 31
+            && (nextRem == 0 <==> (!hitCap && classesCompleted == remClasses))
+            && (nextRem == 0 ==> (nextConfirmed == targetGen && nextCur == 0))
+            && (nextRem > 0 ==> (nextConfirmed == confirmedGen && nextRem == remClasses - classesCompleted))
+            && (hitCap ==> (nextConfirmed == confirmedGen && nextRem >= 1))
+            && ((nextRem > 0 && cursor + classesCompleted < 31) ==> nextCur == cursor + classesCompleted)
+            && ((nextRem > 0 && cursor + classesCompleted >= 31) ==> nextCur == cursor + classesCompleted - 31)
+    }
+= if (!hitCap && classesCompleted == remClasses) {
+    (targetGen, 0, 0)
+} else {
+    let raw = cursor + classesCompleted;
+    let nextCur = if (raw >= 31) raw - 31 else raw;
+    (confirmedGen, nextCur, remClasses - classesCompleted)
 }
+
+// Pre-scan confirmation rule for full 31-class `rcTrimLocalPages` / idle worker trim:
+// `preScanSeq` must be sampled with Acquire ordering BEFORE scanning classes `0..30`.
+// Only an untruncated full scan may advance `confirmedGen` to `preScanSeq`; any concurrent
+// remote free arriving during the scan (`curGlobalSeq > preScanSeq`) remains strictly unconfirmed.
+pub verified def rcRemoteTrimConfirmGen(
+    preScanSeq: Int,
+    completedFullScan: Bool,
+    prevConfirmedGen: Int
+): Int
+    requires preScanSeq >= 0 && prevConfirmedGen >= 0
+    ensures r -> r >= 0
+        && (completedFullScan ==> r == preScanSeq)
+        && (!completedFullScan ==> r == prevConfirmedGen)
+        && ((completedFullScan && preScanSeq >= prevConfirmedGen) ==> r >= prevConfirmedGen)
+= if (completedFullScan) preScanSeq else prevConfirmedGen
+
+// Single-source-of-truth idle remote-trim predicate shared by pool workers, actors, and fibers.
+// Returns `true` iff this thread still owns pages AND either a new remote free arrived since
+// its last confirmed pre-scan snapshot or an incremental cross-class sweep round is unfinished.
+pub verified def rcRemoteTrimIsNeeded(
+    ownedPageCount: Int,
+    confirmedGen: Int,
+    remClasses: Int,
+    curGlobalSeq: Int
+): Bool
+    requires ownedPageCount >= 0 && confirmedGen >= 0 && curGlobalSeq >= 0
+    requires remClasses >= 0 && remClasses <= 31
+    ensures r ->
+        (ownedPageCount == 0 ==> !r)
+        && (ownedPageCount > 0 ==> (r <==> (curGlobalSeq != confirmedGen || remClasses > 0)))
+= ownedPageCount > 0 && (curGlobalSeq != confirmedGen || remClasses > 0)
 
 // Decide whether returning a freed 16 KiB data page to a partially-used 4 MiB Segment
 // should invoke OS `madvise` page release (`vmReleasePages`):

@@ -742,26 +742,42 @@ def rcPageRefillLocal(t: Cell RcThreadState, pg: Cell RcPage): Bool =
         },
     }
 
-// Round-robin cross-class harvest of remotely-freed pages on other size classes (`!= skipCls`)
-// so a thread that burst-allocated in one class and then switched classes still reclaims empty pages.
-def rcSweepOtherClassesRemote(t: Cell RcThreadState, skipCls: Int): Void = {
-    let g = rcGlobal();
-    let curGlobalRem = __rtAtomicLoad(g.total_remote_frees, rcOrdAcquire());
-    if (curGlobalRem != @t.remote_sweep_gen && @t.owned_page_count > 0) {
+// Round-robin cross-class harvest of remotely-freed pages across all 31 small size classes (`0..30`)
+// so a thread that burst-allocated in one class and switched classes still reclaims empty pages.
+// Driven strictly by verified `rcRemoteSweepBeginOrContinue` and `rcRemoteSweepStepFinish`:
+//   - Captures `remote_sweep_target_gen` at round start and never overwrites it mid-round.
+//   - When the 16-page per-step cap triggers (`hitCap`), pauses in place at that exact class
+//     without skipping remaining pages or confirming the round.
+def rcSweepOtherClassesRemote(t: Cell RcThreadState): Void = {
+    if (@t.owned_page_count > 0) {
+        let g = rcGlobal();
+        let curGlobalRem = __rtAtomicLoad(g.total_remote_frees, rcOrdAcquire());
+        let curSeq = if (curGlobalRem > 0) curGlobalRem else 0;
+        let confGen = if (@t.remote_sweep_gen > 0) @t.remote_sweep_gen else 0;
+        let tgtGen = if (@t.remote_sweep_target_gen > 0) @t.remote_sweep_target_gen else 0;
         let rawCur = @t.remote_sweep_cursor;
         let startCur = if (rawCur >= 0 && rawCur < rcNumSmallClasses()) rawCur else 0;
-        let fulls = rcThrFullPages(t);
-        let partials = rcThrPartialPages(t);
-        let directs = rcThrDirectPages(t);
-        let harvested = cell 0;
-        let hitCap = cell false;
-        let sweepLim = rcRemoteSweepPagesPerStep();
-        let classesStep = rcRemoteSweepClassesPerStep();
-        for (step = 0) {
-            if (step < classesStep && !@hitCap) {
-                let rawC = startCur + step;
-                let c = if (rawC >= rcNumSmallClasses()) rawC - rcNumSmallClasses() else rawC;
-                if (c != skipCls) {
+        let rawRem = @t.remote_sweep_rem;
+        let startRem =
+            if (rawRem < 0) 0
+            else if (rawRem > rcNumSmallClasses()) rcNumSmallClasses()
+            else rawRem;
+        let (shouldSweep, roundTarget, roundCur, roundRem) =
+            rcRemoteSweepBeginOrContinue(confGen, tgtGen, startCur, startRem, curSeq);
+        if (shouldSweep) {
+            t.remote_sweep_target_gen <- roundTarget;
+            let fulls = rcThrFullPages(t);
+            let partials = rcThrPartialPages(t);
+            let harvested = cell 0;
+            let hitCap = cell false;
+            let classesDone = cell 0;
+            let sweepLim = rcRemoteSweepPagesPerStep();
+            let stepMax = rcRemoteSweepClassesPerStep();
+            let classBudget = if (roundRem < stepMax) roundRem else stepMax;
+            for (step = 0) {
+                if (step < classBudget && !@hitCap) {
+                    let rawC = roundCur + step;
+                    let c = if (rawC >= rcNumSmallClasses()) rawC - rcNumSmallClasses() else rawC;
                     // Drain `full_pages[c]` first, returning completely-empty pages to segments.
                     let curF: Cell (Option (Cell RcPage)) = cell @__rtIndex(fulls, c);
                     for () {
@@ -792,18 +808,14 @@ def rcSweepOtherClassesRemote(t: Cell RcThreadState, skipCls: Int): Void = {
                                             }
                                         }
                                     };
-                                    curF <- nxtOpt
+                                    if (!@hitCap) { curF <- nxtOpt }
                                 },
                             };
                             continue()
                         }
                     };
-                    // Also drain non-direct `partial_pages[c]` that became empty via remote frees.
+                    // Also drain `partial_pages[c]` pages that became completely empty via remote frees.
                     let curP: Cell (Option (Cell RcPage)) = cell @__rtIndex(partials, c);
-                    let dirAddr = match @__rtIndex(directs, c) {
-                        Some(dp) -> __rtPtrToInt(__rtCellToPtr(dp)),
-                        None -> 0,
-                    };
                     for () {
                         if (!@hitCap && match @curP { Some(_) -> true, None -> false }) {
                             match @curP {
@@ -815,7 +827,7 @@ def rcSweepOtherClassesRemote(t: Cell RcThreadState, skipCls: Int): Void = {
                                     };
                                     if (!rcRemoteHarvestCanContinue(@harvested, sweepLim)) {
                                         hitCap <- true
-                                    } else if (__rtPtrToInt(__rtCellToPtr(pg)) != dirAddr) {
+                                    } else {
                                         let rfCur = __rtAtomicLoad(pg.remote_free, rcOrdAcquire());
                                         if (rcPageRemoteHeadAddr(rfCur) != 0) {
                                             let oldRf = rcExchangeRemoteFree(pg, 0);
@@ -830,20 +842,23 @@ def rcSweepOtherClassesRemote(t: Cell RcThreadState, skipCls: Int): Void = {
                                             }
                                         }
                                     };
-                                    curP <- nxtOpt
+                                    if (!@hitCap) { curP <- nxtOpt }
                                 },
                             };
                             continue()
                         }
-                    }
-                };
-                continue(step + 1)
-            }
-        };
-        let (nextCur, wrapped) = rcRemoteSweepNextCursor(startCur, classesStep, rcNumSmallClasses());
-        t.remote_sweep_cursor <- nextCur;
-        if (wrapped && !@hitCap) {
-            t.remote_sweep_gen <- curGlobalRem
+                    };
+                    if (!@hitCap) {
+                        classesDone <- @classesDone + 1
+                    };
+                    continue(step + 1)
+                }
+            };
+            let (nextConf, nextCur, nextRem) =
+                rcRemoteSweepStepFinish(confGen, roundTarget, roundCur, roundRem, @classesDone, @hitCap);
+            t.remote_sweep_gen <- nextConf;
+            t.remote_sweep_cursor <- nextCur;
+            t.remote_sweep_rem <- nextRem
         }
     }
 }
@@ -985,7 +1000,7 @@ def rcAllocSmallSlow(t: Cell RcThreadState, cls: Int, hdrImm: Int): Ptr = {
     match @res {
         Some(p) -> p,
         None -> {
-            rcSweepOtherClassesRemote(t, cls);
+            rcSweepOtherClassesRemote(t);
             let g = rcGlobal();
             rcLock();
             let abSlot = __rtIndex(rcGlobalAbandonedPages(g), cls);
@@ -1113,7 +1128,7 @@ def rcFreeSmallRemote(tOpt: Option (Cell RcThreadState), hdrAddr: Int, pg: Cell 
                     // (`oldRf == 0`), avoiding per-object global cache-line contention on 8+ cores
                     // while guaranteeing every page with pending remote frees is harvested.
                     if (oldRf == 0) {
-                        let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelaxed());
+                        let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelease());
                         let _ = __rtAtomicFetchAdd(__rtIndex(rcGlobalRemoteFreesByClass(g), cls), 1, rcOrdRelease());
                         ()
                     };
@@ -1133,7 +1148,7 @@ def rcFreeSmallRemote(tOpt: Option (Cell RcThreadState), hdrAddr: Int, pg: Cell 
                     rcSlotNextOptCell(hdrAddr) <- @pg.local_free;
                     pg.local_free <- Some(__rtIntToPtr(hdrAddr));
                     let _ = __rtAtomicFetchAdd(g.live_small_bytes, 0 - slotSz, rcOrdRelaxed());
-                    let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelaxed());
+                    let _ = __rtAtomicFetchAdd(g.total_remote_frees, 1, rcOrdRelease());
                     let rem = rcPageUsedCount(pg) - 1;
                     rcPageSetUsedCount(pg, rem);
                     let unmapOpt: Cell (Option (Ptr, Option Ptr)) = cell None;
@@ -1419,6 +1434,7 @@ def rcTrimOwnedList(t: Cell RcThreadState, cls: Int, headSlot: Cell (Option (Cel
 }
 
 pub def rcTrimLocalPages(t: Cell RcThreadState): Void = {
+    let preScanSeq = __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdAcquire());
     let partials = rcThrPartialPages(t);
     let fulls = rcThrFullPages(t);
     for (cls = 0) {
@@ -1429,7 +1445,13 @@ pub def rcTrimLocalPages(t: Cell RcThreadState): Void = {
             continue(c + 1)
         }
     };
-    t.remote_sweep_gen <- __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdAcquire());
+    let safePre = if (preScanSeq > 0) preScanSeq else 0;
+    let safePrev = if (@t.remote_sweep_gen > 0) @t.remote_sweep_gen else 0;
+    let confirmed = rcRemoteTrimConfirmGen(safePre, true, safePrev);
+    t.remote_sweep_gen <- confirmed;
+    t.remote_sweep_target_gen <- confirmed;
+    t.remote_sweep_cursor <- 0;
+    t.remote_sweep_rem <- 0;
     rcFlushLocalBytes(t)
 }
 
@@ -1442,6 +1464,23 @@ pub extern "rc_thread_trim" def rt_rc_thread_trim(): Void =
 pub extern "rc_thread_has_owned_pages" def rt_rc_thread_has_owned_pages(): Int32 =
     match @tlsRcState() {
         Some(t) -> if (@t.owned_page_count > 0) 1i32 else 0i32,
+        None -> 0i32,
+    }
+
+pub extern "rc_thread_needs_remote_trim" def rt_rc_thread_needs_remote_trim(): Int32 =
+    match @tlsRcState() {
+        Some(t) -> {
+            let owned = if (@t.owned_page_count > 0) @t.owned_page_count else 0;
+            let conf = if (@t.remote_sweep_gen > 0) @t.remote_sweep_gen else 0;
+            let rawRem = @t.remote_sweep_rem;
+            let rem =
+                if (rawRem < 0) 0
+                else if (rawRem > rcNumSmallClasses()) rcNumSmallClasses()
+                else rawRem;
+            let curSeq = __rtAtomicLoad(rcGlobal().total_remote_frees, rcOrdAcquire());
+            let cur = if (curSeq > 0) curSeq else 0;
+            if (rcRemoteTrimIsNeeded(owned, conf, rem, cur)) 1i32 else 0i32
+        },
         None -> 0i32,
     }
 
