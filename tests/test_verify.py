@@ -4521,7 +4521,13 @@ def _submit_d1_rc_scope_demote(
     assert rc_kernel_path.exists(), f"Missing {rc_kernel_path}"
     sd_proto_path = repo_root / "verify" / "rc_scope_demote_protocol.sdr"
     assert sd_proto_path.exists(), f"Missing {sd_proto_path}"
+    pf_proto_path = repo_root / "verify" / "rc_prog_flags_protocol.sdr"
+    assert pf_proto_path.exists(), f"Missing {pf_proto_path}"
     sd_fns = [
+        "rcProgFlagsInit",
+        "rcProgFlagsStep",
+        "rcProgFlagsCanStop",
+        "rcIncMergeCachedFlags",
         "rcCallResultPropagatesBorrowDeps",
         "rcStackClosureEscapesCaptureScope",
         "rcScopeChildDepths",
@@ -4586,14 +4592,53 @@ def _submit_d1_rc_scope_demote(
         assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
         assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
 
+    def _run_pf_proto(extra_flags: list[str], expect_vac: bool) -> None:
+        r_pfp = run([
+            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
+            "--src-root", str(repo_root),
+            "--protocol", "--induction", *extra_flags,
+            "--json", "--solver", z3_bin, str(pf_proto_path),
+        ])
+        assert r_pfp.returncode == 0, f"D1 rc_prog_flags_protocol verify failed ({extra_flags}):\n{r_pfp.stdout}\n{r_pfp.stderr}"
+        pfp_json = json.loads(r_pfp.stdout)
+        assert pfp_json["ok"] is True and pfp_json["failed"] == 0 and pfp_json["unknown"] == 0, pfp_json
+        assert pfp_json["obligations"][0]["reason"] == "protocol_proved_inductive", pfp_json
+        assert pfp_json["vacuity_checked"] is expect_vac and pfp_json["vacuous_actions"] == [], pfp_json
+
     pool.submit(_run_sd_kernels, name="d1_rc_scope_demote:kernels", weight=15)
     pool.submit(_run_sd_proto, ["--no-vacuity"], False, name="d1_rc_scope_demote:proto_no_vac", weight=20)
     pool.submit(_run_sd_proto, [], True, name="d1_rc_scope_demote:proto_vac", weight=30)
+    pool.submit(_run_pf_proto, ["--no-vacuity"], False, name="d1_rc_prog_flags:proto_no_vac", weight=15)
+    pool.submit(_run_pf_proto, [], True, name="d1_rc_prog_flags:proto_vac", weight=20)
 
     # Negative kernel mutants covering depth allocation (incl. P2-1 branch depth),
     # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
     # and call-result borrow propagation.
     sd_kernel_mutants = [
+        (
+            "prog_flags_stop_drops_l3",
+            "= st.rpfHasExportsOrCbs && st.rpfHasConc && st.rpfHasGcPin && st.rpfHasL3Eff",
+            "= st.rpfHasExportsOrCbs && st.rpfHasConc && st.rpfHasGcPin",
+            "rcProgFlagsCanStop",
+        ),
+        (
+            "prog_flags_step_drops_cb_implies_conc",
+            "    rpfHasConc: st.rpfHasConc || seenCFnPtr || seenConc,",
+            "    rpfHasConc: st.rpfHasConc || seenConc,",
+            "rcProgFlagsStep",
+        ),
+        (
+            "prog_flags_init_drops_cexport_conc",
+            "        rpfHasConc: initConc || exp,",
+            "        rpfHasConc: initConc,",
+            "rcProgFlagsInit",
+        ),
+        (
+            "inc_merge_flags_clobbers_exports_with_cached_conc",
+            "        rpfHasExportsOrCbs: dirty.rpfHasExportsOrCbs,",
+            "        rpfHasExportsOrCbs: cachedHasConc || dirty.rpfHasExportsOrCbs,",
+            "rcIncMergeCachedFlags",
+        ),
         (
             "let_borrow_rec_ignore_body_rec",
             "= !(ownerIsOwnedLocal && ownerDeadAfterLet && bodyHasRecTail)",
@@ -5040,6 +5085,40 @@ def _submit_d1_rc_scope_demote(
             pool.submit(_run_sd_k_mut, mname, old_s, new_s, target_fn, name=f"d1_rc_scope_demote:km:{mname}", weight=8)
         for mname, old_s, new_s in sd_proto_mutants:
             pool.submit(_run_sd_p_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pm:{mname}", weight=15)
+
+        pf_base = pf_proto_path.read_text(encoding="utf-8")
+        pf_proto_mutants = [
+            (
+                "proto_stop_drops_l3",
+                "        stopped: rcProgFlagsCanStop(nextSt),",
+                "        stopped: nextSt.rpfHasExportsOrCbs && nextSt.rpfHasConc && nextSt.rpfHasGcPin,",
+            ),
+            (
+                "proto_init_stop_drops_l3",
+                "        stopped: rcProgFlagsCanStop(st0),",
+                "        stopped: st0.rpfHasExportsOrCbs && st0.rpfHasConc && st0.rpfHasGcPin,",
+            ),
+        ]
+
+        def _run_pf_p_mut(mname: str, old_s: str, new_s: str) -> None:
+            assert pf_base.count(old_s) == 1, f"rc_prog_flags proto mutant anchor count!=1 for {mname}"
+            with tempfile.TemporaryDirectory(prefix=f"sidra_pfpm_{mname}_") as td:
+                mp = Path(td) / f"pm_{mname}.sdr"
+                mp.write_text(pf_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
+                rm = run([
+                    sidra, "verify", "--no-project", "--no-cache",
+                    "--src-root", str(repo_root),
+                    "--protocol", "--induction", "--no-vacuity",
+                    "--json", "--solver", z3_bin, str(mp),
+                ])
+                assert rm.returncode == 1, f"rc_prog_flags proto mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+                dm = json.loads(rm.stdout)
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+
+        for mname, old_s, new_s in pf_proto_mutants:
+            pool.submit(_run_pf_p_mut, mname, old_s, new_s, name=f"d1_rc_prog_flags:pm:{mname}", weight=10)
 
     # Unbounded structural induction proof over the real post-Perceus production kernels
     # (covering unit literals, TmRcDrop, $rc_free_tok, nested blocks, conditionals, tail truncation,
