@@ -46,6 +46,7 @@ MODULES = [
     ("sys.poll", "sys/poll.sdr"),
     ("sys.net", "sys/net.sdr"),
     ("sys.ffi", "sys/ffi.sdr"),
+    ("sys.mem", "sys/mem.sdr"),
     ("sys.gc", "sys/gc.sdr"),
     ("sys.rc", "sys/rc.sdr"),
 ]

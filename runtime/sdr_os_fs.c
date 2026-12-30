@@ -1996,3 +1996,243 @@ int32_t sdr_sys_lstat_meta(const char *path, int64_t *out_pair)
     }
     return st.kind;
 }
+
+/* ============================================================================
+ * Thin OS Primitives for Streaming 64 KiB Buffered FileWriter (`sys.fs.FileWriter`)
+ *
+ * All staging, split, shift, capacity, and state-transition arithmetic is owned
+ * by the verified Sidra kernels in `stdlib/sys/fs.sdr` (`fileWriterWritePlan`,
+ * `fileWriterFlushAfterWrite`, `fileWriterCloseState`). This C layer provides
+ * only OS handle open/write/fsync/close, raw buffer copy/shift, and RC drop.
+ * ============================================================================ */
+
+#define SDR_FW_BUF_SIZE 65536u
+
+typedef struct sdr_fw {
+    size_t buf_used;
+    int32_t closed;
+#if defined(_WIN32)
+    HANDLE hFile;
+#else
+    int fd;
+#endif
+    uint8_t buf[SDR_FW_BUF_SIZE];
+} sdr_fw_t;
+
+static int32_t sdr_fw_write_raw_partial(sdr_fw_t *fw, const uint8_t *data, size_t len, size_t *out_written)
+{
+    size_t off = 0;
+    while (off < len) {
+#if defined(_WIN32)
+        DWORD chunk = (len - off > (size_t)0x40000000u) ? (DWORD)0x40000000u : (DWORD)(len - off);
+        DWORD got = 0;
+        if (!WriteFile(fw->hFile, data + off, chunk, &got, NULL) || got == 0) {
+            if (out_written != NULL) *out_written = off;
+            return -1;
+        }
+        off += (size_t)got;
+#else
+        size_t chunk = (len - off > (size_t)0x40000000u) ? (size_t)0x40000000u : (len - off);
+        ssize_t n = write(fw->fd, data + off, chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (out_written != NULL) *out_written = off;
+            return -1;
+        }
+        if (n == 0) {
+            if (out_written != NULL) *out_written = off;
+            return -1;
+        }
+        off += (size_t)n;
+#endif
+    }
+    if (out_written != NULL) *out_written = off;
+    return 0;
+}
+
+void *sdr_sys_fw_open(const char *path, int32_t mode, int32_t excl)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    sdr_fw_t *fw = (sdr_fw_t *)malloc(sizeof(sdr_fw_t));
+    if (fw == NULL) return NULL;
+    fw->buf_used = 0u;
+    fw->closed = 0;
+
+#if defined(_WIN32)
+    (void)mode;
+    wchar_t *wp = sdr_utf8_to_wide(path);
+    if (wp == NULL) {
+        free(fw);
+        return NULL;
+    }
+    DWORD disp = (excl != 0) ? CREATE_NEW : CREATE_ALWAYS;
+    HANDLE h = CreateFileW(
+        wp,
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+        NULL,
+        disp,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(fw);
+        return NULL;
+    }
+    fw->hFile = h;
+    return (void *)fw;
+#else
+    int flags = O_WRONLY | O_CREAT | O_CLOEXEC | ((excl != 0) ? (O_EXCL | O_NOFOLLOW) : O_TRUNC);
+    int has_explicit = (mode >= 0);
+    mode_t open_mode = has_explicit
+        ? (mode_t)0600
+        : (mode_t)0666;
+    int fd = open(path, flags, open_mode);
+    if (fd < 0) {
+        free(fw);
+        return NULL;
+    }
+    if (has_explicit && fchmod(fd, (mode_t)(mode & 07777)) != 0) {
+        close(fd);
+        if (excl != 0) (void)unlink(path);
+        free(fw);
+        return NULL;
+    }
+    fw->fd = fd;
+    return (void *)fw;
+#endif
+}
+
+int32_t sdr_sys_fw_buf_copy_in(
+    void *raw,
+    int64_t dst_off,
+    const uint8_t *src,
+    int64_t src_off,
+    int64_t len,
+    int64_t next_used
+)
+{
+    if (raw == NULL || dst_off < 0 || src_off < 0 || len < 0 || next_used < 0) return -1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if (fw->closed != 0) return -1;
+    if ((uint64_t)dst_off > SDR_FW_BUF_SIZE || (uint64_t)len > SDR_FW_BUF_SIZE - (uint64_t)dst_off) return -1;
+    if ((uint64_t)next_used > SDR_FW_BUF_SIZE) return -1;
+    if (len > 0) {
+        if (src == NULL) return -1;
+        memcpy(fw->buf + (size_t)dst_off, src + (size_t)src_off, (size_t)len);
+    }
+    fw->buf_used = (size_t)next_used;
+    return 0;
+}
+
+void sdr_sys_fw_buf_shift(void *raw, int64_t shift_off, int64_t next_used)
+{
+    if (raw == NULL || shift_off < 0 || next_used < 0) return;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if ((uint64_t)shift_off > SDR_FW_BUF_SIZE || (uint64_t)next_used > SDR_FW_BUF_SIZE - (uint64_t)shift_off) return;
+    if (shift_off > 0 && next_used > 0) {
+        memmove(fw->buf, fw->buf + (size_t)shift_off, (size_t)next_used);
+    }
+    fw->buf_used = (size_t)next_used;
+}
+
+int32_t sdr_sys_fw_flush_raw(void *raw, int64_t count, int64_t *out_written)
+{
+    if (out_written != NULL) *out_written = 0;
+    if (raw == NULL || count < 0 || (uint64_t)count > SDR_FW_BUF_SIZE) return -1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if (fw->closed != 0) return -1;
+    if (count == 0) return 0;
+    size_t written = 0;
+    int32_t rc = sdr_fw_write_raw_partial(fw, fw->buf, (size_t)count, &written);
+    if (out_written != NULL) *out_written = (int64_t)written;
+    return rc;
+}
+
+int32_t sdr_sys_fw_write_raw(void *raw, const uint8_t *src, int64_t src_off, int64_t len)
+{
+    if (raw == NULL || src_off < 0 || len < 0) return -1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if (fw->closed != 0) return -1;
+    if (len == 0) return 0;
+    if (src == NULL) return -1;
+    size_t written = 0;
+    return sdr_fw_write_raw_partial(fw, src + (size_t)src_off, (size_t)len, &written);
+}
+
+int32_t sdr_sys_fw_sync_raw(void *raw)
+{
+    if (raw == NULL) return -1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if (fw->closed != 0) return -1;
+#if defined(_WIN32)
+    return FlushFileBuffers(fw->hFile) ? 0 : -1;
+#else
+    for (;;) {
+        if (fsync(fw->fd) == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+#endif
+}
+
+int32_t sdr_sys_fw_close_os(void *raw)
+{
+    if (raw == NULL) return -1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    int32_t close_rc = 0;
+#if defined(_WIN32)
+    if (fw->hFile != INVALID_HANDLE_VALUE) {
+        if (!CloseHandle(fw->hFile)) close_rc = -1;
+        fw->hFile = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fw->fd >= 0) {
+        if (close(fw->fd) != 0) close_rc = -1;
+        fw->fd = -1;
+    }
+#endif
+    return close_rc;
+}
+
+void sdr_sys_fw_set_state(void *raw, int32_t next_closed, int64_t next_used)
+{
+    if (raw == NULL) return;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    fw->buf_used = (next_used >= 0 && (uint64_t)next_used <= SDR_FW_BUF_SIZE) ? (size_t)next_used : 0u;
+    fw->closed = (next_closed != 0) ? 1 : 0;
+}
+
+int64_t sdr_sys_fw_buffered(void *raw)
+{
+    if (raw == NULL) return 0;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    return (fw->closed != 0) ? 0 : (int64_t)fw->buf_used;
+}
+
+int32_t sdr_sys_fw_is_closed(void *raw)
+{
+    if (raw == NULL) return 1;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    return (fw->closed != 0) ? 1 : 0;
+}
+
+void sdr_sys_fw_drop(void *raw)
+{
+    if (raw == NULL) return;
+    sdr_fw_t *fw = (sdr_fw_t *)raw;
+    if (fw->closed == 0) {
+        if (fw->buf_used > 0u) {
+            size_t written = 0;
+            (void)sdr_fw_write_raw_partial(fw, fw->buf, fw->buf_used, &written);
+        }
+        (void)sdr_sys_fw_close_os(raw);
+        sdr_sys_fw_set_state(raw, 1, 0);
+    }
+    free(fw);
+}
+
+void *sdr_sys_fw_drop_fn(void)
+{
+    return (void *)(uintptr_t)&sdr_sys_fw_drop;
+}

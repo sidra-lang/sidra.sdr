@@ -18536,16 +18536,24 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
         return "\n".join(out)
 
     simd_src = (repo_root / "stdlib" / "std" / "simd.sdr").read_text(encoding="utf-8")
+    fs_src = (repo_root / "stdlib" / "sys" / "fs.sdr").read_text(encoding="utf-8")
+    mem_src = (repo_root / "stdlib" / "sys" / "mem.sdr").read_text(encoding="utf-8")
     core_src = (repo_root / "src" / "core.sdr").read_text(encoding="utf-8")
 
     with tempfile.TemporaryDirectory(prefix="sidra_verify_simd_oz_") as td:
         tmp = Path(td)
 
-        # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns/orphans
-        r_simd = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, "std.simd"])
-        assert r_simd.returncode == 0, f"std.simd verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
-        d_simd = json.loads(r_simd.stdout)
-        assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
+        # 1. Production std.simd, sys.fs, sys.mem, FileWriter inductive protocol & Core -Oz decision kernels verify cleanly
+        for mod_name in ("std.simd", "sys.fs", "sys.mem"):
+            r_mod = run([sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, mod_name])
+            assert r_mod.returncode == 0, f"{mod_name} verify failed:\n{r_mod.stdout}\n{r_mod.stderr}"
+            d_mod = json.loads(r_mod.stdout)
+            assert d_mod["ok"] is True and d_mod["failed"] == 0 and d_mod["unknown"] == 0, (mod_name, d_mod)
+
+        r_fw_proto = run([sidra, "verify", "--no-cache", "--protocol", "--induction", "--timeout", "15000", "--json", "--solver", z3_bin, "verify/file_writer_protocol.sdr"], cwd=repo_root)
+        assert r_fw_proto.returncode == 0, f"file_writer_protocol verify failed:\n{r_fw_proto.stdout}\n{r_fw_proto.stderr}"
+        d_fw_proto = json.loads(r_fw_proto.stdout)
+        assert d_fw_proto["ok"] is True and d_fw_proto["failed"] == 0 and d_fw_proto["unknown"] == 0, d_fw_proto
 
         for core_fn in ("coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"):
             r_cfn = run([sidra, "verify", "--no-cache", "--check-wired", "--fn", core_fn, "--json", "--solver", z3_bin, "."], cwd=repo_root)
@@ -18587,6 +18595,29 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             # simdStridedRangeValid: short lane count & always-rejecting multi-lane completeness failure
             ("mut_strided_range_short_count", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "(count - 1) * stride <= len - width - base)", "(count - 2) * stride <= len - width - base)")),
             ("mut_strided_range_always_false_multi", "simdStridedRangeValid", make_mutant(simd_src, "simdStridedRangeValid", "= stride >= 0 && base >= 0 && len >= width && base <= len - width\n    && (count == 1 || (stride <= 144115188075855871 && (count - 1) * stride <= len - width - base))", "= count == 1 && stride >= 0 && base >= 0 && len >= width && base <= len - width")),
+            # PR #472 64B SIMD bitmask, batch, UTF-8/UTF-16, lowest-bit order & 4x16 segment-rank kernels
+            ("mut_pack_4u16_shift", "simdPack4U16ToI64", make_mutant(simd_src, "simdPack4U16ToI64", "<< 48", "<< 47")),
+            ("mut_tail_mask64_short", "simdTailMask64", make_mutant(simd_src, "simdTailMask64", "(1 << rem) - 1", "(1 << (rem - 1)) - 1")),
+            ("mut_scan_batch63_wrap", "simdScanBatchEnd63", make_mutant(simd_src, "simdScanBatchEnd63", "if (groups > 63) 63", "if (groups > 64) 64")),
+            ("mut_utf8_u16_sign", "simdUtf8ToUtf16Units", make_mutant(simd_src, "simdUtf8ToUtf16Units", "+ lead4Count", "- lead4Count")),
+            ("mut_blk_off_strict", "simdBlockOffsetValid", make_mutant(simd_src, "simdBlockOffsetValid", "off <= len", "off < len")),
+            ("mut_clear_low16_mask", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "mask16 & (mask16 - 1)", "mask16 & (mask16 - 2)")),
+            ("mut_clear_low16_bit1_first", "simdClearLowestBit16", make_mutant(simd_src, "simdClearLowestBit16", "= mask16 & (mask16 - 1)", "= if ((mask16 & 2) != 0) mask16 ^ 2 else mask16 & (mask16 - 1)")),
+            ("mut_select4x16_off", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(2, 32, r2)", "(2, 16, r2)")),
+            ("mut_select4x16_rank", "simdSelectBlock4x16", make_mutant(simd_src, "simdSelectBlock4x16", "(3, 48, r2 - c2)", "(3, 48, r2)")),
+            # PR #472 FileWriter transition & sys.mem probe kernels
+            ("mut_fw_plan_drop_tail", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "(4, fill, 0, writeLen - fill)", "(4, fill, 0, writeLen - fill - 1)")),
+            ("mut_fw_plan_closed_ok", "fileWriterWritePlan", make_mutant(fs_src, "fileWriterWritePlan", "if (closed) (0, 0, 0, 0)", "if (closed) (1, 0, 0, 0)")),
+            ("mut_fw_flush_shift0", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "else (written, rem)", "else (0, rem)")),
+            ("mut_fw_flush_drop1", "fileWriterFlushAfterWrite", make_mutant(fs_src, "fileWriterFlushAfterWrite", "let rem = bufUsed - written;", "let rem = if (bufUsed > written) bufUsed - written - 1 else 0;")),
+            ("mut_fw_close_used1", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 1, remBufAfterFlush,", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_close_drop_lost", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "else (true, 0, remBufAfterFlush,", "else (true, 0, 0,", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_close_ok_on_rem", "fileWriterCloseState", make_mutant(fs_src, "fileWriterCloseState", "flushOk && osCloseOk && remBufAfterFlush == 0)", "osCloseOk)", "use sys.fs.fileWriterWritePlan")),
+            ("mut_fw_mode_oob", "fileWriterModeValid", make_mutant(fs_src, "fileWriterModeValid", "mode <= 4095", "mode <= 4096")),
+            ("mut_fw_expmode_neg", "fileWriterExplicitModeValid", make_mutant(fs_src, "fileWriterExplicitModeValid", "mode >= 0", "mode >= -1")),
+            ("mut_fw_slice_no_count", "fileWriterSliceValid", make_mutant(fs_src, "fileWriterSliceValid", "= bytesRangeValid(totalLen, off, count)", "= off >= 0 && count >= 0 && off <= totalLen", "use std.bytes.bytesRangeValid")),
+            ("mut_mem_probe_zero", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (raw < 0) None else Some(raw)", "if (raw <= 0) None else Some(raw)", "use std.option.{Option, Some, None}")),
+            ("mut_mem_pagesize_low", "memNormalizePageSize", make_mutant(mem_src, "memNormalizePageSize", "if (raw < 4096) 4096 else raw", "if (raw <= 0) 4096 else raw")),
             # Core -Oz inline budget & dev tailrec lowering: compact overriding sizeOnly, constant cost 1, enabling WasmGC -Oz joinrec
             ("mut_dir_max_cost_compact_override", "coEffectiveDirMaxCost", make_mutant(core_src, "coEffectiveDirMaxCost", "= if (isSizeOnly) 2 else if (isCompact) 8 else maxCostNonCompact", "= if (isCompact) 8 else if (isSizeOnly) 2 else maxCostNonCompact")),
             ("mut_dir_inline_const_cost_1", "coDirInlineBudgetAllows", make_mutant(core_src, "coDirInlineBudgetAllows", "= coInlineBudgetAllows(\n    cost,", "= coInlineBudgetAllows(\n    1,", co_budget_prefix)),
