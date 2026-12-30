@@ -39970,5 +39970,9 @@ else
     echo "INFO [compiletest_platform_covered_by_187]: platform cases executed under #187"
 fi
 
+# 189. 64B SIMD/mmap equivalence (std.simd, sys.fs Mmap, std.bytes) and owns_main sdr_set_args
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/simd_mmap_owns_main.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

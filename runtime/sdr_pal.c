@@ -862,6 +862,57 @@ size_t sdr_os_page_size(void)
     return ps;
 }
 
+/* ---- Runtime Command-Line Arguments (`sdr_set_args` / `sys.env.args`) ---- */
+
+static int32_t g_sdr_argc = 0;
+static char **g_sdr_argv = NULL;
+#if defined(_WIN32)
+static int32_t g_sdr_norm_argc = 0;
+static char **g_sdr_norm_argv = NULL;
+#endif
+
+void sdr_set_args(int32_t argc, char **argv)
+{
+    int32_t n = 0;
+    if (argc > 0 && argv != NULL) {
+        while (n < argc && argv[n] != NULL) n++;
+    }
+    int32_t next_argc = n;
+    char **next_argv = (n > 0) ? argv : NULL;
+#if defined(_WIN32)
+    int32_t prev_norm_argc = g_sdr_norm_argc;
+    char **prev_norm_argv = g_sdr_norm_argv;
+    char **before_norm = next_argv;
+    sdr_sys_normalize_args(&next_argc, &next_argv);
+    __atomic_store_n(&g_sdr_argv, next_argv, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sdr_argc, next_argc, __ATOMIC_RELEASE);
+    if (next_argv != before_norm && next_argv != NULL) {
+        g_sdr_norm_argc = next_argc;
+        g_sdr_norm_argv = next_argv;
+    } else {
+        g_sdr_norm_argc = 0;
+        g_sdr_norm_argv = NULL;
+    }
+    if (prev_norm_argv != NULL && prev_norm_argv != next_argv) {
+        for (int32_t i = 0; i < prev_norm_argc; i++) free(prev_norm_argv[i]);
+        free(prev_norm_argv);
+    }
+#else
+    __atomic_store_n(&g_sdr_argv, next_argv, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sdr_argc, next_argc, __ATOMIC_RELEASE);
+#endif
+}
+
+int32_t sdr_get_argc(void)
+{
+    return __atomic_load_n(&g_sdr_argc, __ATOMIC_ACQUIRE);
+}
+
+char **sdr_get_argv(void)
+{
+    return __atomic_load_n(&g_sdr_argv, __ATOMIC_ACQUIRE);
+}
+
 void sdr_os_vm_advise_release(void *aligned_addr, size_t aligned_len, int32_t aggressive)
 {
 #if defined(_WIN32)
