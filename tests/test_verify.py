@@ -4545,19 +4545,50 @@ def _submit_d1_rc_region_v2(
             "--json", "--solver", z3_bin, str(rt_entry_path),
         ])
         wj = json.loads(rw.stdout)
+        assert wj.get("check_wired") is True and wj.get("unknown") == 0, wj
         orphans = set(wj.get("orphan_kernels", []))
+        fn_map = {s["fn"]: s for s in wj.get("fn_summaries", [])}
         region_kernels = {
             "rc_types.kernel.rcPackRegionHeader",
             "rc_types.kernel.rcRegionAllocWords",
             "rc_types.kernel.rcRegionBumpStep",
             "rc_types.kernel.rcRegionResetPlan",
             "rc_types.kernel.rcRegionTeardownEnter",
+            "rc_types.kernel.rcRegionDrainStep",
+            "rc_types.kernel.rcRegionTeardownExitMode",
             "rc_types.kernel.rcRegionSlabReturnSplit",
             "rc_types.kernel.rcRegionTrackChunkPushIdx",
         }
-        unwired = sorted(region_kernels & orphans)
-        assert not unwired, f"RcRegionV2 kernels unexpectedly unwired in runtime.sdr: {unwired}"
-        print(f"PASS [d1_rc_region_v2]: all {len(region_kernels)} RcRegionV2 kernels wired in runtime.sdr")
+        baseline_orphans = {
+            "rc_cycle_kernel.rcDropAllocDrainSteps",
+            "rc_types.kernel.rcChanCanEnqueue",
+            "rc_types.kernel.rcChanRecvActionLocked",
+            "rc_types.kernel.rcChanSendActionLocked",
+            "rc_types.kernel.rcChanShouldRelaySendOnCancel",
+            "rc_types.kernel.rcChanStepClearLocked",
+            "rc_types.kernel.rcChanStepCloseLocked",
+            "rc_types.kernel.rcChanStepDequeueLocked",
+            "rc_types.kernel.rcChanStepEnqueueLocked",
+            "rc_types.kernel.rcRingNextIdx",
+            "rc_types.kernel.rcRingTailIdx",
+            "rc_types.kernel.rcUnpackColor",
+            "rc_types.kernel.rcUnpackDescId",
+            "rc_types.kernel.rcUnpackRc",
+            "rc_types.kernel.rcUnpackSizeClass",
+        }
+        for k in sorted(region_kernels):
+            assert k in fn_map, f"RcRegionV2 kernel {k} missing from fn_summaries (unverified?)"
+            summary = fn_map[k]
+            assert (
+                summary.get("status") == "proved"
+                and summary.get("proved", 0) >= 1
+                and summary.get("failed", 0) == 0
+                and summary.get("unknown", 0) == 0
+            ), f"RcRegionV2 kernel {k} not cleanly proved: {summary}"
+            assert k not in orphans, f"RcRegionV2 kernel {k} unexpectedly unwired in runtime.sdr"
+        extra_orphans = sorted(orphans - baseline_orphans)
+        assert not extra_orphans, f"Unexpected new orphan kernels in runtime.sdr: {extra_orphans}"
+        print(f"PASS [d1_rc_region_v2]: all {len(region_kernels)} RcRegionV2 kernels proved & wired in runtime.sdr")
 
     pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=30)
     pool.submit(_run_region_wiring, name="d1_rc_region_v2:wiring", weight=15)
@@ -4584,6 +4615,18 @@ def _submit_d1_rc_region_v2(
                 "rcRegionTeardownEnter",
             ),
             (
+                "drain_step_done_with_deferred",
+                "    else if (hasDeferred) RdaFlushDeferred",
+                "    else if (false && hasDeferred) RdaFlushDeferred",
+                "rcRegionDrainStep",
+            ),
+            (
+                "exit_mode_ignores_pending_release",
+                "= if (isRelease || (finalFlags & 2) != 0) RtmReleaseAllSlabs else RtmKeepOneSlab",
+                "= if (isRelease) RtmReleaseAllSlabs else RtmKeepOneSlab",
+                "rcRegionTeardownExitMode",
+            ),
+            (
                 "slab_split_drops_one",
                 "    (keep, nSlabs - keep)",
                 "    (keep, if (nSlabs > keep) nSlabs - keep - 1 else 0)",
@@ -4600,7 +4643,16 @@ def _submit_d1_rc_region_v2(
                     sidra, "verify", "--freestanding", "--no-project", "--no-cache",
                     "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
                 ])
-                assert rm.returncode != 0, f"RcRegionV2 kernel mutant {mname} unexpectedly passed:\n{rm.stdout}"
+                assert rm.returncode == 1, f"RcRegionV2 kernel mutant {mname} expected rc=1, got {rm.returncode}:\n{rm.stdout}\n{rm.stderr}"
+                mj = json.loads(rm.stdout)
+                assert mj["ok"] is False and mj["failed"] >= 1 and mj["unknown"] == 0, (mname, mj)
+                refuted = [
+                    o for o in mj.get("obligations", [])
+                    if (o.get("fn") == fn_nm or str(o.get("fn", "")).endswith(f".{fn_nm}"))
+                    and o.get("verdict") == "refuted"
+                    and o.get("reason") == "counterexample_found"
+                ]
+                assert refuted, f"RcRegionV2 kernel mutant {mname} missing refuted counterexample for {fn_nm}: {mj}"
 
         for mname, old_s, new_s, fn_nm in kernel_mutants:
             pool.submit(_run_region_kernel_mut, mname, old_s, new_s, fn_nm, name=f"d1_rc_region_v2:kmut:{mname}", weight=10)
@@ -4611,25 +4663,41 @@ def _submit_d1_rc_region_v2(
                 "fast_reset_leaks_foreign",
                 "    requires rcRegionResetPlan(\n        s.slabCount,\n        s.largeCount > 0,\n        s.foreignTracked > 0,\n        s.dtorCount > 0,\n        (s.flags & 1) != 0\n    ) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    iterResetClean: true,",
                 "    requires rcRegionResetPlan(\n        s.slabCount,\n        s.largeCount > 0,\n        false,\n        s.dtorCount > 0,\n        (s.flags & 1) != 0\n    ) == RraFastCursorRewind\n= RcRegionV2ProtoState {\n    ..s,\n    usedWords: 0,\n    foreignTracked: 0,\n    iterResetClean: true,",
+                "resetFast",
             ),
             (
-                "slow_reset_skips_drain",
-                "            largeCount: 0,\n            dtorCount: 0,\n            trackChunkLen: 0,\n            foreignTracked: 0,\n            foreignLiveHeap: 0,\n            flags: 0,\n            iterResetClean: true,",
-                "            largeCount: s.largeCount,\n            dtorCount: s.dtorCount,\n            trackChunkLen: s.trackChunkLen,\n            foreignTracked: s.foreignTracked,\n            foreignLiveHeap: s.foreignLiveHeap,\n            flags: 0,\n            iterResetClean: true,",
+                "finish_skips_dtor_check",
+                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
+                "    requires rcRegionDrainStep(false, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
+                "finishTeardown",
             ),
             (
-                "reentrant_reset_rewinds_during_drain",
-                "    let bad = if (act == RraDeferReentry) 0 else 1;\n    RcRegionV2ProtoState {\n        ..s,\n        prematureRewind: s.prematureRewind + bad,\n    }",
-                "    RcRegionV2ProtoState {\n        ..s,\n        usedWords: 0,\n        iterResetClean: true,\n        prematureRewind: s.prematureRewind,\n    }",
+                "finish_skips_deferred_check",
+                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, s.deferredDrops > 0) == RdaDone",
+                "    requires rcRegionDrainStep(s.dtorCount > 0, s.foreignTracked > 0, false) == RdaDone",
+                "finishTeardown",
+            ),
+            (
+                "finish_ignores_release_upgrade",
+                "= match rcRegionTeardownExitMode(false, s.flags) {",
+                "= match rcRegionTeardownExitMode(false, 0) {",
+                "finishTeardown",
+            ),
+            (
+                "reentrant_reset_rewinds_cursor",
+                "    RraDeferReentry -> s,",
+                "    RraDeferReentry -> RcRegionV2ProtoState { ..s, usedWords: 0 },",
+                "reentrantResetDuringDrain",
             ),
             (
                 "release_loses_slab",
                 "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs + spillGlobal,",
                 "            active: false,\n            usedWords: 0,\n            slabCount: 0,\n            tlsSlabs: s.tlsSlabs + keepTls,\n            globalSlabs: s.globalSlabs,",
+                "finishTeardown",
             ),
         ]
 
-        def _run_region_proto_mut(mname: str, old_s: str, new_s: str) -> None:
+        def _run_region_proto_mut(mname: str, old_s: str, new_s: str, expected_action: str) -> None:
             assert proto_base.count(old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
             with tempfile.TemporaryDirectory(prefix=f"sidra_regv2_pmut_{mname}_") as td:
                 mp = Path(td) / "rc_region_v2_protocol.sdr"
@@ -4640,10 +4708,15 @@ def _submit_d1_rc_region_v2(
                     "--protocol", "--induction", "--no-vacuity",
                     "--json", "--solver", z3_bin, str(mp),
                 ])
-                assert rm.returncode != 0, f"RcRegionV2 protocol mutant {mname} unexpectedly passed:\n{rm.stdout}"
+                assert rm.returncode == 1, f"RcRegionV2 protocol mutant {mname} expected rc=1, got {rm.returncode}:\n{rm.stdout}\n{rm.stderr}"
+                pj = json.loads(rm.stdout)
+                assert pj["ok"] is False and pj["failed"] >= 1 and pj["unknown"] == 0, (mname, pj)
+                ob0 = pj["obligations"][0]
+                assert ob0.get("verdict") == "refuted" and ob0.get("reason") == "inductive_step_failed", (mname, pj)
+                assert pj.get("failed_action") == expected_action, (mname, expected_action, pj)
 
-        for mname, old_s, new_s in proto_mutants:
-            pool.submit(_run_region_proto_mut, mname, old_s, new_s, name=f"d1_rc_region_v2:pmut:{mname}", weight=15)
+        for mname, old_s, new_s, expected_action in proto_mutants:
+            pool.submit(_run_region_proto_mut, mname, old_s, new_s, expected_action, name=f"d1_rc_region_v2:pmut:{mname}", weight=15)
 
 
 def _submit_d1_rc_scope_demote(

@@ -43,6 +43,10 @@ extern void    rc_drop(void *p);
 extern void    rc_free_raw(void *p);
 extern void    rc_destroy_obj(void *p);
 extern void    rc_mark_mt(void *p);
+extern int32_t rc_load_count(void *p);
+extern void    rc_set_drop_step_budget(int64_t steps);
+extern int64_t rc_drop_step_budget(void);
+extern int64_t rc_pending_drop_count(void);
 extern void    rc_trim(void);
 extern int64_t rc_live_bytes(void);
 extern int64_t rc_live_large_bytes(void);
@@ -112,6 +116,29 @@ static void cb_check_intact_during_drain(void *arg) {
     assert(r->large != NULL);
     assert(r->slab_cnt >= 1);
     g_reent_seen_intact++;
+}
+
+/* Nested Perceus callback (`reentry.c`) regression state */
+static int g_nest_mode = 0;
+static int g_nest_finished = 0;
+static int g_nest_ran = 0;
+static int g_nest_late = 0;
+static int g_nest_intact = 0;
+static int g_nest_inside = 0;
+static int g_nest_flags = 0;
+static void cb_nest_after(void *arg) { (void)arg; g_nest_late++; }
+static void cb_nest_last_owner(void *arg) {
+    sdr_region_v2_t *r = (sdr_region_v2_t *)arg;
+    g_nest_ran++;
+    g_nest_inside = !g_nest_finished;
+    g_nest_flags = r->flags;
+    g_nest_intact = (r->large != NULL && r->cur != 0) ? 1 : 0;
+    sdr_region_v2_track_dtor(r, cb_nest_after, r);
+}
+static void cb_nest_stop(void *arg) {
+    if (g_nest_mode) sdr_region_v2_release((sdr_region_v2_t *)arg);
+    else sdr_region_v2_reset((sdr_region_v2_t *)arg);
+    g_nest_finished = 1;
 }
 
 static void *mt_worker_fn(void *arg) {
@@ -340,7 +367,67 @@ int main(void) {
     assert(r1.cur == 0 && r1.end == 0 && r1.slab_cnt == 0 && r1.large == NULL && r1.flags == 0);
     assert(rc_live_large_bytes() == 0);
 
-    /* 12. Multi-threaded stress across 4 worker threads (TLS slab cache + global pool + detach) */
+    /* 12. Nested Perceus callback (`reentry.c` regression): calling `reset` / `release`
+     * from inside an outer ForeignPtr destructor (`drop_draining != 0`) MUST flush the
+     * region's foreign drops & late dtors synchronously BEFORE returning or freeing large/slabs! */
+    for (int nested = 0; nested < 2; nested++) {
+        for (g_nest_mode = 0; g_nest_mode < 2; g_nest_mode++) {
+            sdr_region_v2_t rn;
+            g_nest_finished = g_nest_ran = g_nest_late = g_nest_intact = g_nest_inside = g_nest_flags = 0;
+            sdr_region_v2_init(&rn);
+            (void)sdr_region_v2_alloc(&rn, 24, 0, 0);
+            (void)sdr_region_v2_alloc(&rn, 4089, 0, 0);
+            sdr_region_v2_track_foreign(&rn, rc_foreign_ptr_new(&rn, cb_nest_last_owner, 0));
+            if (nested) {
+                rc_drop(rc_foreign_ptr_new(&rn, cb_nest_stop, 0));
+            } else {
+                cb_nest_stop(&rn);
+            }
+            assert(g_nest_ran == 1);
+            assert(g_nest_inside == 1);
+            assert(g_nest_flags == (g_nest_mode ? 3 : 1));
+            assert(g_nest_intact == 1);
+            assert(g_nest_late == 1);
+            assert(rn.dtors == NULL && rn.foreign == NULL && rn.large == NULL && rn.flags == 0);
+            assert(rc_pending_drop_count() == 0);
+            sdr_region_v2_release(&rn);
+            assert(g_nest_late == 1);
+        }
+    }
+
+    /* 13. Bounded Perceus step-budget (`budget.c` regression) + shared reference exactness:
+     *   (a) PtrCell (desc 2) -> ForeignPtr under `budget == 1` must flush synchronously inside
+     *       `release` so both the ForeignPtr callback and its newly registered dtor finish
+     *       before `release` returns (`pending_drop_count == 0`, `dtors == NULL`).
+     *   (b) A shared outer heap object (`rc == 2`) tracked in `region.foreign` is decremented
+     *       exactly once (`rc == 1`, not finalized prematurely). */
+    int64_t saved_budget = rc_drop_step_budget();
+    for (int64_t b = 2; b >= 1; --b) {
+        rc_set_drop_step_budget(b);
+        sdr_region_v2_t rb;
+        sdr_region_v2_init(&rb);
+        g_seq_len = 0;
+        void **box = (void **)rc_alloc(8, 1LL | (2LL << 44));
+        *box = rc_foreign_ptr_new(&rb, cb_enqueue_late_dtor, 0);
+        sdr_region_v2_track_foreign(&rb, box);
+        /* Also track a shared RC=2 object to confirm exact single decrement */
+        void *shared = rc_alloc(24, 1);
+        rc_dup(shared);
+        assert(rc_load_count(shared) == 2);
+        sdr_region_v2_track_foreign(&rb, shared);
+
+        sdr_region_v2_release(&rb);
+        assert(g_seq_len == 2 && g_seq[0] == 2 && g_seq[1] == 3);
+        assert(rc_pending_drop_count() == 0);
+        assert(rb.dtors == NULL && rb.foreign == NULL && rb.flags == 0);
+        assert(rc_load_count(shared) == 1);
+        rc_drop(shared);
+    }
+    rc_set_drop_step_budget(saved_budget);
+    rc_trim();
+    assert(rc_live_bytes() == 0);
+
+    /* 14. Multi-threaded stress across 4 worker threads (TLS slab cache + global pool + detach) */
     enum { N_WORKERS = 4 };
     void *threads[N_WORKERS];
     for (int i = 0; i < N_WORKERS; i++) {
