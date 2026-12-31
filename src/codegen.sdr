@@ -7233,6 +7233,68 @@ def scanReachableFiberUsage(
     }
   }
 
+def computeGlobalBakingPlan(
+  envLayout: CodegenLayoutCtx,
+  prog: CoreProgram,
+  rodataBadAdts: Map String Bool,
+  freeMode: Bool
+): (Map String Bool, Bool) = {
+  let bakedGlobals: Map String Bool = mapNew();
+  let hasRuntimeGlobals = cell false;
+  let earlierRuntimeObserved: Map String Bool = mapNew();
+  let earlierCanObserveAny = cell false;
+  let visitedInitFns: Map String Bool = mapNew();
+  forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+    let safeOrder = !@earlierCanObserveAny && !mapContains(earlierRuntimeObserved, g.gvName);
+    if (!freeMode && safeOrder && canBakeGlobalToRodata(envLayout, prog.coreAdtReg, rodataBadAdts, g)) {
+      mapInsert(bakedGlobals, g.gvName, true)
+    } else {
+      hasRuntimeGlobals <- true;
+      if (!freeMode) {
+        scanGlobalRuntimeInitEffects(prog, g.gvInit, visitedInitFns, earlierRuntimeObserved, earlierCanObserveAny)
+      }
+    }
+  });
+  (bakedGlobals, @hasRuntimeGlobals)
+}
+
+/// Computes whole-program codegen metadata (`bakedGlobals`, `useGlobalsOnce`, `usesFibers`)
+/// using the exact same helpers as `initCodegenModuleEnv`, for persistence in `DevCguSnapshot`.
+pub def computeDevWholeProgCodegenMeta(
+  prog: CoreProgram,
+  noMain: Bool,
+  exports: List String,
+  callbackFnsList: List String
+): (List String, Bool, Bool) = {
+  let freeMode = isFreestandingMode();
+  let envFs = newFreestandingState();
+  let envLayout = newCodegenLayoutCtxWithFs(prog, 8, mapNew(), envFs);
+  let rodataBadAdts = if (freeMode) mapNew() else buildRodataBadAdtsMap(envLayout, prog.coreAdtReg, prog.coreAdtNames);
+  let (bakedGlobals, hasRuntimeGlobals) = computeGlobalBakingPlan(envLayout, prog, rodataBadAdts, freeMode);
+  let cbMap: Map String Bool = mapNew();
+  forEach(callbackFnsList, cb -> mapInsert(cbMap, cb, true));
+  let usesFibers = if (freeMode) false else progUsesFibers(prog, noMain, exports, cbMap);
+  (sortUniqueStrings(vecToList(mapKeys(bakedGlobals))), hasRuntimeGlobals, usesFibers)
+}
+
+/// Returns true if any function in `dirtyNames` directly references a fiber runtime operation.
+pub def dirtyFnsUseFibers(prog: CoreProgram, dirtyNames: List String): Bool =
+  if (isFreestandingMode()) false
+  else {
+    let visitedFns: Map String Bool = mapNew();
+    let workRev: Cell (List String) = cell Nil;
+    let foundFiber = cell false;
+    forEach(dirtyNames, fnm ->
+      if (!@foundFiber) {
+        mapInsert(visitedFns, fnm, true);
+        forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) ->
+          scanReachableFiberUsage(fd.fnBody, prog, mapNew(), visitedFns, workRev, foundFiber)
+        )
+      }
+    );
+    @foundFiber
+  }
+
 def progUsesFibers(prog: CoreProgram, noMain: Bool, exports: List String, callbackFns: Map String Bool): Bool =
   if (noMain || len(exports) > 0 || len(prog.coreCExports) > 0) true
   else {
@@ -7550,29 +7612,21 @@ def initCodegenModuleEnv(
   let freeMode = isFreestandingMode();
   if (freeMode) collectFreestandingRtStorageSyms(prog, reservedExtSyms);
   let rodataBadAdts = if (freeMode) mapNew() else buildRodataBadAdtsMap(envLayout, prog.coreAdtReg, prog.coreAdtNames);
-  let bakedGlobals: Map String Bool = mapNew();
-  let hasRuntimeGlobals = cell false;
-  let earlierRuntimeObserved: Map String Bool = mapNew();
-  let earlierCanObserveAny = cell false;
-  let visitedInitFns: Map String Bool = mapNew();
-  forEach(prog.coreGlobals, (g: GlobalValDef) -> {
-    let safeOrder = !@earlierCanObserveAny && !mapContains(earlierRuntimeObserved, g.gvName);
-    if (!freeMode && safeOrder && canBakeGlobalToRodata(envLayout, prog.coreAdtReg, rodataBadAdts, g)) {
-      mapInsert(bakedGlobals, g.gvName, true)
-    } else {
-      hasRuntimeGlobals <- true;
-      if (!freeMode) {
-        scanGlobalRuntimeInitEffects(prog, g.gvInit, visitedInitFns, earlierRuntimeObserved, earlierCanObserveAny)
-      }
-    }
-  });
-  let hasGlobals = @hasRuntimeGlobals;
+  let (bakedGlobals, hasGlobals) = match (opts.coDevBakedGlobalsOpt, opts.coDevUseGlobalsOnceOpt) {
+    (Some(bg), Some(ugo)) -> (bg, ugo),
+    _ -> computeGlobalBakingPlan(envLayout, prog, rodataBadAdts, freeMode),
+  };
   let dbgCwd = if (debugInfo) resolveDbgCwd() else ".";
   let paramEscapes =
     if (isLayoutOnly) mapNew()
     else finalParamEscapeTables(prog, seed);
   let callbackFns = collectCallbackFnsInProgMap(prog, opts.coExtraCallbackFns);
-  let usesFibers = if (freeMode) false else progUsesFibers(prog, noMain, exports, callbackFns);
+  let usesFibers =
+    if (freeMode) false
+    else match opts.coDevUsesFibersOpt {
+      Some(uf) -> uf,
+      None -> progUsesFibers(prog, noMain, exports, callbackFns),
+    };
   let (maySuspendFns, interprocEffsOpt, interprocCondEffsOpt, cyclicScc) =
     if (!isLayoutOnly) {
       let hasExports = noMain || mapLen(exportMap) > 0 || mapLen(cExportFnMap) > 0 || len(prog.coreCExports) > 0;
@@ -8694,6 +8748,9 @@ def thawCodegenOpts(f: FrozenCodegenOpts): CodegenOpts =
     coRcTrustedSendFieldBailout: f.fcoRcTrustedSendFieldBailout,
     coRcNonSendGlobals: thawStrMap(f.fcoRcNonSendGlobals),
     coReleaseBodies: false,
+    coDevBakedGlobalsOpt: None,
+    coDevUseGlobalsOnceOpt: None,
+    coDevUsesFibersOpt: None,
   }
 
 def freezeNativeTrmcPlan(p: NativeTrmcPlan): FrozenNativeTrmcPlan =

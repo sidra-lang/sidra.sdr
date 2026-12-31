@@ -1,0 +1,154 @@
+// Inductive protocol proof directly driving the production `dev_cgu_cache.kernel` transitions.
+//
+// Proves unboundedly via `sidra verify --protocol --induction` that across any sequence of
+// cold `--dev` builds and warm single-bucket incremental edits:
+//   1. An admitted warm bucket ALWAYS uses the persisted post-Core ADT registry whose count
+//      covers every frontend ADT (`dpSnapCoreAdts >= dpInferAdts`), never dropping synthetic
+//      post-Core ADTs (`dpDroppedSynthAdts == false`);
+//   2. Whole-program fiber mode stays monotone across warm commits: clean CGUs compiled with
+//      `usesFibers == false` are NEVER linked with a dirty bucket introducing fiber usage
+//      (`dpMixedFiberLink == false`);
+//   3. Dirty edits introducing effects/`Resume`, cross-bucket `$pco_fast` staleness, or
+//      saved-function Core ABI drift NEVER pass incremental admission (`dpBadDirtyLowering == false`);
+//   4. Dirty modules crossing the coalescing weight threshold (`8000`) NEVER pass bucket
+//      stability (`dpWeightDriftAdmitted == false`).
+
+use dev_cgu_cache.kernel.{
+  DevAdtRegistryDecision, DarpUseSnapshot, DarpFallbackFull,
+  DevDirtyLoweringDecision, DdlProceed, DdlFallbackFull,
+  DevWholeProgEnvDecision, DwpeUseSnapshot, DwpeFallbackFull,
+  devCoreAdtRegistryPlan, devDirtyLoweringDecision, devBucketWeightStable,
+  devWholeProgEnvDecision, devDirtyBucketPlanAllowed
+}
+
+pub data DevCguProtoState {
+  dpHasSnap: Bool,
+  dpInferAdts: Int,
+  dpSnapCoreAdts: Int,
+  dpSnapUsesFibers: Bool,
+  dpCoalesceSmall: Bool,
+  dpWarmCommits: Int,
+  dpDroppedSynthAdts: Bool,
+  dpMixedFiberLink: Bool,
+  dpBadDirtyLowering: Bool,
+  dpWeightDriftAdmitted: Bool,
+}
+
+def protocolInit(): DevCguProtoState = DevCguProtoState {
+  dpHasSnap: false,
+  dpInferAdts: 0,
+  dpSnapCoreAdts: 0,
+  dpSnapUsesFibers: false,
+  dpCoalesceSmall: false,
+  dpWarmCommits: 0,
+  dpDroppedSynthAdts: false,
+  dpMixedFiberLink: false,
+  dpBadDirtyLowering: false,
+  dpWeightDriftAdmitted: false,
+}
+
+def protocolInvariant(s: DevCguProtoState): Bool =
+  s.dpInferAdts >= 0
+  && s.dpSnapCoreAdts >= 0
+  && s.dpWarmCommits >= 0
+  && (s.dpHasSnap ==> (s.dpSnapCoreAdts >= s.dpInferAdts))
+  && !s.dpDroppedSynthAdts
+  && !s.dpMixedFiberLink
+  && !s.dpBadDirtyLowering
+  && !s.dpWeightDriftAdmitted
+
+/// Cold `--dev` build publishes a fresh snapshot whose post-Core ADT registry is a superset
+/// of the frontend ADT registry (`synthAdtCount >= 0`).
+def protocolStep_coldPublish(
+  s: DevCguProtoState,
+  inferAdts: Int,
+  synthAdtCount: Int,
+  usesFibers: Bool,
+  coalesceSmall: Bool
+): DevCguProtoState
+  requires inferAdts >= 0 && inferAdts <= 10000
+  requires synthAdtCount >= 0 && synthAdtCount <= 1000
+= DevCguProtoState {
+  ..s,
+  dpHasSnap: true,
+  dpInferAdts: inferAdts,
+  dpSnapCoreAdts: inferAdts + synthAdtCount,
+  dpSnapUsesFibers: usesFibers,
+  dpCoalesceSmall: coalesceSmall,
+  dpWarmCommits: 0,
+}
+
+/// Warm `--dev` single-bucket edit: drives the exact production admission kernels.
+/// If admitted, commits the warm bucket while preserving the snapshot's post-Core ADT
+/// registry and whole-program fiber mode.
+def protocolStep_warmEdit(
+  s: DevCguProtoState,
+  allInferInSnap: Bool,
+  dirtyUsesEffects: Bool,
+  hasCrossBucketPcoFast: Bool,
+  existingSigDrifted: Bool,
+  prunedGlobDepImpure: Bool,
+  hasMissingRef: Bool,
+  dirtyUsesFibers: Bool,
+  needNewExtCallback: Bool,
+  isCoalescedBucket: Bool,
+  hasModWeight: Bool,
+  modWeight: Int,
+  mergeOk: Bool,
+  mergedFnCount: Int
+): DevCguProtoState
+  requires s.dpHasSnap
+  requires modWeight >= 0 && modWeight <= 100000
+  requires mergedFnCount >= 0 && mergedFnCount <= 10000
+= {
+  let adtDec = devCoreAdtRegistryPlan(s.dpInferAdts, s.dpSnapCoreAdts, allInferInSnap);
+  let lowDec = devDirtyLoweringDecision(
+    dirtyUsesEffects, hasCrossBucketPcoFast, existingSigDrifted, prunedGlobDepImpure, hasMissingRef
+  );
+  let envDec = devWholeProgEnvDecision(s.dpHasSnap, s.dpSnapUsesFibers, dirtyUsesFibers, needNewExtCallback);
+  let wStable = devBucketWeightStable(s.dpCoalesceSmall, isCoalescedBucket, hasModWeight, modWeight, 8000);
+  let allowed = devDirtyBucketPlanAllowed(adtDec, lowDec, envDec, mergeOk, wStable, mergedFnCount);
+
+  let droppedSynth = allowed && (!allInferInSnap || s.dpSnapCoreAdts < s.dpInferAdts);
+  let mixedFiber = allowed && (dirtyUsesFibers && !s.dpSnapUsesFibers);
+  let badLowering = allowed && (
+    dirtyUsesEffects || hasCrossBucketPcoFast || existingSigDrifted || prunedGlobDepImpure || hasMissingRef
+  );
+  let weightDrift = allowed && s.dpCoalesceSmall && (
+    (isCoalescedBucket && hasModWeight && modWeight >= 8000)
+    || (!isCoalescedBucket && (!hasModWeight || modWeight < 8000))
+  );
+  let nextFibers = match envDec {
+    DwpeUseSnapshot(eff) -> if (allowed) eff else s.dpSnapUsesFibers,
+    DwpeFallbackFull -> s.dpSnapUsesFibers,
+  };
+  DevCguProtoState {
+    ..s,
+    dpSnapUsesFibers: nextFibers,
+    dpWarmCommits: if (allowed && s.dpWarmCommits < 1000000) s.dpWarmCommits + 1 else s.dpWarmCommits,
+    dpDroppedSynthAdts: s.dpDroppedSynthAdts || droppedSynth,
+    dpMixedFiberLink: s.dpMixedFiberLink || mixedFiber,
+    dpBadDirtyLowering: s.dpBadDirtyLowering || badLowering,
+    dpWeightDriftAdmitted: s.dpWeightDriftAdmitted || weightDrift,
+  }
+}
+
+/// Regression probe: if an incomplete snapshot (missing post-Core ADTs, `snapCoreAdts < inferAdts`)
+/// is presented, `devCoreAdtRegistryPlan` + `devDirtyBucketPlanAllowed` MUST reject it.
+def protocolStep_incompleteSnapRejected(
+  s: DevCguProtoState,
+  inferAdts: Int,
+  missingCount: Int
+): DevCguProtoState
+  requires inferAdts >= 1 && inferAdts <= 10000
+  requires missingCount >= 1 && missingCount <= inferAdts
+= {
+  let adtDec = devCoreAdtRegistryPlan(inferAdts, inferAdts - missingCount, true);
+  let lowDec = devDirtyLoweringDecision(false, false, false, false, false);
+  let envDec = devWholeProgEnvDecision(true, false, false, false);
+  let allowed = devDirtyBucketPlanAllowed(adtDec, lowDec, envDec, true, true, 1);
+  DevCguProtoState {
+    ..s,
+    dpDroppedSynthAdts: s.dpDroppedSynthAdts || allowed,
+  }
+}

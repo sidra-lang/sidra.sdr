@@ -1734,6 +1734,7 @@ def _submit_d1_tasks(
     cfa_fields_proto_path = repo_root / "verify" / "wiring_cfa_fields_protocol.sdr"
     sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
     fcas_proto_path = repo_root / "verify" / "frontend_cas_protocol.sdr"
+    dev_cgu_proto_path = repo_root / "verify" / "dev_cgu_cache_protocol.sdr"
     purity_scc_proto_path = repo_root / "verify" / "purity_scc_protocol.sdr"
     pco_arg_eval_proto_path = repo_root / "verify" / "pco_arg_eval_protocol.sdr"
 
@@ -1747,6 +1748,7 @@ def _submit_d1_tasks(
         "wiring_cfa_fields_protocol": 2,
         "purity_scc_protocol": 2,
         "frontend_cas_protocol": 2,
+        "dev_cgu_cache_protocol": 2,
         "single_flight_protocol": 2,
     }
     for p_name, p_path, extra_cli, also_nv in [
@@ -1758,6 +1760,7 @@ def _submit_d1_tasks(
         ("loop_entry_protocol", le_proto, ["--src-root", str(repo_root)], True),
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
+        ("dev_cgu_cache_protocol", dev_cgu_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("purity_scc_protocol", purity_scc_proto_path, ["--src-root", str(repo_root / "src")], True),
         ("pco_arg_eval_protocol", pco_arg_eval_proto_path, ["--src-root", str(repo_root / "src"), "--steps", "3"], True),
     ]:
@@ -2670,6 +2673,41 @@ def _submit_d1_tasks(
             "= identitySafe && !alreadyMatches && (keyExists || curShardEntries < maxShardEntries)",
             "= identitySafe && !alreadyMatches && curShardEntries < maxShardEntries",
             ["--fn", "statShardShouldAdmit"],
+        ),
+        (
+            "devCoreAdtRegistryPlan_drop_count_bound",
+            repo_root / "src" / "dev_cgu_cache" / "kernel.sdr",
+            "= if (allInferAdtsInSnap && snapCoreAdtCount >= inferAdtCount) DarpUseSnapshot else DarpFallbackFull",
+            "= if (allInferAdtsInSnap) DarpUseSnapshot else DarpFallbackFull",
+            ["--fn", "devCoreAdtRegistryPlan"],
+        ),
+        (
+            "devDirtyLoweringDecision_ignore_effects",
+            repo_root / "src" / "dev_cgu_cache" / "kernel.sdr",
+            "= if (dirtyUsesEffects || hasCrossBucketPcoFast || existingSigDrifted || prunedGlobDepImpure || hasMissingRef)",
+            "= if (hasCrossBucketPcoFast || existingSigDrifted || prunedGlobDepImpure || hasMissingRef)",
+            ["--fn", "devDirtyLoweringDecision"],
+        ),
+        (
+            "devDirtyLoweringDecision_ignore_sig_drift",
+            repo_root / "src" / "dev_cgu_cache" / "kernel.sdr",
+            "= if (dirtyUsesEffects || hasCrossBucketPcoFast || existingSigDrifted || prunedGlobDepImpure || hasMissingRef)",
+            "= if (dirtyUsesEffects || hasCrossBucketPcoFast || prunedGlobDepImpure || hasMissingRef)",
+            ["--fn", "devDirtyLoweringDecision"],
+        ),
+        (
+            "devBucketWeightStable_le_boundary",
+            repo_root / "src" / "dev_cgu_cache" / "kernel.sdr",
+            "  else if (isCoalescedBucket) !hasModWeight || modWeight < smallThreshold",
+            "  else if (isCoalescedBucket) !hasModWeight || modWeight <= smallThreshold",
+            ["--fn", "devBucketWeightStable"],
+        ),
+        (
+            "devWholeProgEnvDecision_ignore_fiber_expansion",
+            repo_root / "src" / "dev_cgu_cache" / "kernel.sdr",
+            "= if (!hasSnapMeta || needNewExtCallback || (dirtyUsesFibers && !snapUsesFibers))",
+            "= if (!hasSnapMeta || needNewExtCallback)",
+            ["--fn", "devWholeProgEnvDecision"],
         ),
         (
             "parCodegenPlan_clamp_chunk_to_16",
