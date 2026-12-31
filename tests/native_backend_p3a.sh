@@ -280,7 +280,10 @@ def verify_mutants(group_name, base_src, mutants):
         mut_path = os.path.join(tmpdir, f"p3a_mut_{group_name}_{m_name}.sdr")
         pathlib.Path(mut_path).write_text(mut_src, encoding="utf-8")
         r = subprocess.run([sidra, "verify", "--no-cache", "--fn", fn_name, mut_path], capture_output=True, text=True)
+        out_all = (r.stdout + "\n" + r.stderr)
         assert r.returncode != 0, f"Mutant {group_name}/{m_name} ({fn_name}) NOT refuted by Z3!"
+        assert fn_name in out_all and ("FAIL" in out_all or "postcondition" in out_all or "refuted" in out_all.lower() or "could not prove" in out_all.lower()), \
+            f"Mutant {group_name}/{m_name} ({fn_name}) failed without a named verification refutation:\n{out_all}"
 
 # Group 1: target.sdr
 target_pure = slice_between("src/backend/target.sdr", "pub data TargetArch", "/// Format an object-level", extra_prefix="use std.option.{Option, Some, None}\n")
@@ -300,6 +303,7 @@ verify_mutants("elf", elf_pure, [
     ("rela_info_shift", "elfPackRelaInfo", "(symIdx << 32) | (rType & 4294967295)", "(symIdx << 16) | (rType & 4294967295)"),
     ("reloc_plt32", "elfRelocTypeCode", "(TaX86_64, OrkX64Plt32) -> 4,", "(TaX86_64, OrkX64Plt32) -> 2,"),
     ("reloc_call26", "elfRelocTypeCode", "(TaArm64, OrkArm64Branch26) -> 283,", "(TaArm64, OrkArm64Branch26) -> 282,"),
+    ("reloc_mismatch_nonzero", "elfRelocTypeCode", "_ -> 0,", "_ -> 42,"),
     ("layout_shnum", "elfPlanLayout", "+ (if (initFuncCount > 0) 2 else 0)", "+ (if (initFuncCount > 0) 1 else 0)"),
 ])
 
@@ -312,24 +316,36 @@ verify_mutants("x64_enc", x64_pure, [
     ("rbp_disp0_trap", "x64PlanMemMod", "if (disp == 0 && baseLow3 != 5)", "if (disp == 0)"),
     ("rsp_sib_missing", "x64PlanMemMod", "let needsSib = baseLow3 == 4;", "let needsSib = false;"),
     ("sysv_arg0_rdi", "x64SysVGpArgReg", "if (idx == 0) 7", "if (idx == 0) 6"),
+    ("sysv_ret_rdx", "sysvX64StructSlotRegs", "else (if (eb0IsFp) 0 else 2)", "else (if (eb0IsFp) 0 else 1)"),
+    ("sysv_arg_eb1_collision", "sysvX64StructSlotRegs", "x64SysVGpArgReg(if (eb0IsFp) gpBase else gpBase + 1)", "x64SysVGpArgReg(gpBase)"),
     ("frame_align16", "x64FramePreservesAlign16", "((8 + 8 + frameBytes) & 15) == 0", "((8 + frameBytes) & 15) == 0"),
 ])
 
-# Group 4: SysV AMD64 struct classifier + placement
+# Group 4: SysV AMD64 struct classifier + placement + sret init SSOT
 abi_sysv = slice_between("src/backend/lir/abi.sdr", "/// SysV AMD64", "/// Unified `Cell T`")
 verify_mutants("abi_sysv", abi_sysv, [
     ("eb_int_dom", "mergeSysVAmd64EightbyteClass", "else if (acc == 1 || leaf == 1) 1", "else if (acc == 2 || leaf == 2) 2"),
     ("struct_gt16_mem", "classifySysVAmd64Struct", "if (byteSz > 16) SacMemory(byteSz, align)", "if (byteSz > 32) SacMemory(byteSz, align)"),
 ])
 
-ra_sysv = slice_between("src/backend/regalloc.sdr", "/// Unified SysV AMD64", "/// Verified spill-slot reuse")
+ra_sysv = slice_between("src/backend/regalloc.sdr", "/// Unified SysV AMD64", "/// Place a `CallArgKind` through the verified `sysvX64PlaceArg`")
 verify_mutants("ra_sysv", ra_sysv, [
     ("sysv_struct_partial_consume", "sysvX64PlaceArg", "sxpNextGp: curGp, sxpNextFp: curFp, sxpNextStackOff: curStackOff + sSz,", "sxpNextGp: 6, sxpNextFp: curFp, sxpNextStackOff: curStackOff + sSz,"),
     ("sysv_gp_bound", "sysvX64PlaceArg", "if (curGp < 6) {", "if (curGp < 8) {"),
+    ("sysv_sret_cursor_zero", "sysvX64PlanCallInit", "scipStartGpIdx: 1,", "scipStartGpIdx: 0,"),
+    ("sysv_sret_reg_wrong", "sysvX64PlanCallInit", "scipSretPhysReg: 7,", "scipSretPhysReg: 0,"),
+])
+
+# Group 5: SIMD scalar unary load & roundeven sign-bit masks
+simd_p3a = slice_between("src/backend/lir/simd.sdr", "/// Verified load-width selector for scalar SIMD unary", "/// Mutually exclusive destination-initialization")
+verify_mutants("simd_p3a", simd_p3a, [
+    ("simd_abs_raw_load", "planSimdScalarUnaryLoad", "if (elemBytes == 1) SsulSigned8", "if (elemBytes == 1) SsulRaw8"),
+    ("simd_round_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: -9223372036854775807 - 1,", "fsbmSignMask: 0,"),
+    ("simd_round_f32_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: 2147483648,", "fsbmSignMask: 0,"),
 ])
 PY
     then
-        echo "[PASS] 02_phase3a_verified_mutants (21/21 target, ELF64, x86_64 & SysV ABI mutants refuted by Z3)"
+        echo "[PASS] 02_phase3a_verified_mutants (29/29 target, ELF64, x86_64, SysV ABI & SIMD mutants refuted by Z3)"
         PASS=$((PASS + 1))
     else
         echo "[FAIL] 02_phase3a_verified_mutants"
@@ -457,15 +473,18 @@ def main(): Void = {
     let r1 = runWork();
     let r2 = runWork();
     let after = gcHeapLiveBytes();
-    printLn(intToStr(r1) + "|" + intToStr(r2) + "|leak=" + intToStr(after - base))
+    let leak = after - base;
+    if (leak != 0) panic("unexpected RC heap leak: " + intToStr(leak));
+    printLn(intToStr(r1) + "|" + intToStr(r2) + "|leak=" + intToStr(leak))
 }
 EOF
 
-# 6. Full C ABI FFI: mixed GP/FP stack args, <=16B int/float/mixed structs, >16B sret structs, Cell out-param, callbacks, exports, variadic snprintf
+# 6. Full C ABI FFI: mixed GP/FP stack args, <=16B int/float/mixed structs, >16B sret structs (incl. 5 & 6 explicit GP args direct + indirect), Cell out-param, callbacks, exports, variadic
 cat > "$TMPDIR_P3A/06_ffi_c.c" <<'EOF'
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 
 typedef struct { int64_t a; double b; } MixIntDbl;
@@ -498,6 +517,16 @@ Big32 c_add_big32(Big32 x, Big32 y, int64_t k) {
     return r;
 }
 
+Big32 c_big32_5gp(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) {
+    Big32 r = { a + b, c + d, e, a + e * 10 };
+    return r;
+}
+
+Big32 c_big32_6gp(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f) {
+    Big32 r = { a + f, b + e, c + d, f * 100 + e * 10 + a };
+    return r;
+}
+
 void c_fill_out(int64_t *pi, int32_t *pi32, MixIntDbl *pm) {
     *pi = *pi + 100;
     *pi32 = *pi32 - 7;
@@ -511,10 +540,26 @@ int64_t c_invoke_big_cb(big_cb_t cb, MixIntDbl m, int64_t k) {
     return r.a + r.b * 10 + r.c * 100 + r.d * 1000;
 }
 
+typedef Big32 (*big6_cb_t)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+int64_t c_invoke_big6_cb(big6_cb_t cb) {
+    Big32 r = cb(1, 2, 3, 4, 5, 6);
+    return r.a + r.b * 10 + r.c * 100 + r.d * 1000;
+}
+
 int64_t c_fmt_variadic(double x, double y, int64_t k) {
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "%.1f:%.1f:%lld", x, y, (long long)k);
     return (int64_t)n + (int64_t)(unsigned char)buf[0];
+}
+
+int64_t c_direct_variadic(int64_t count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    double d1 = va_arg(ap, double);
+    double d2 = va_arg(ap, double);
+    int64_t k = va_arg(ap, int64_t);
+    va_end(ap);
+    return count * 1000 + (int64_t)(d1 * 10.0 + d2 * 10.0) + k;
 }
 
 extern int64_t sidra_exported_mix(MixIntDbl m, Big32 b);
@@ -541,13 +586,20 @@ extern "c_many_args" def cManyArgs(
 extern "c_swap_mix" def cSwapMix(x: MixDblInt, delta: Int): MixIntDbl
 extern "c_scale_vec3f" def cScaleVec3f(v: Vec3f, s: Float32): Vec3f
 extern "c_add_big32" def cAddBig32(x: Big32, y: Big32, k: Int): Big32
+extern "c_big32_5gp" def cBig32_5gp(a: Int, b: Int, c: Int, d: Int, e: Int): Big32
+extern "c_big32_6gp" def cBig32_6gp(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Big32
+extern ptr def callBig6Ind(fp: CFnPtr ((Int, Int, Int, Int, Int, Int) -> Big32), a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Big32
 extern "c_fill_out" def cFillOut(pi: Cell Int, pi32: Cell Int32, pm: Cell MixIntDbl): Void
 extern "c_invoke_big_cb" def cInvokeBigCb(cb: CFnPtr ((MixIntDbl, Int) -> Big32), m: MixIntDbl, k: Int): Int
+extern "c_invoke_big6_cb" def cInvokeBig6Cb(cb: CFnPtr ((Int, Int, Int, Int, Int, Int) -> Big32)): Int
 extern "c_fmt_variadic" def cFmtVariadic(x: Float, y: Float, k: Int): Int
 extern "c_call_sidra_export" def cCallSidraExport(): Int
 
 def makeBigCb(m: MixIntDbl, k: Int): Big32 =
     Big32 { a: m.a + k, b: floatToInt(m.b) + 1, c: k * 2, d: 3 }
+
+def makeBig6Cb(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int): Big32 =
+    Big32 { a: a + f, b: b + e, c: c + d, d: f * 100 + e * 10 + a }
 
 pub extern "sidra_exported_mix" def sidraExportedMix(m: MixIntDbl, b: Big32): Int =
     m.a + floatToInt(m.b * 2.0) + b.a + b.b * 2 + b.c * 3 + b.d * 4
@@ -557,6 +609,10 @@ def main(): Void = {
     let sw = cSwapMix(MixDblInt { a: 4.25, b: 10 }, 5);
     let v3 = cScaleVec3f(Vec3f { x: 1.0f32, y: 2.0f32, z: 3.0f32 }, 2.5f32);
     let b32 = cAddBig32(Big32 { a: 1, b: 2, c: 3, d: 4 }, Big32 { a: 10, b: 20, c: 30, d: 40 }, 5);
+    let b5 = cBig32_5gp(1, 2, 3, 4, 5);
+    let b6 = cBig32_6gp(1, 2, 3, 4, 5, 6);
+    let b6i = callBig6Ind(fnPtrTyped(cBig32_6gp), 1, 2, 3, 4, 5, 6);
+    let cb6 = cInvokeBig6Cb(fnPtrTyped(makeBig6Cb));
     let ci: Cell Int = cell 23;
     let ci32: Cell Int32 = cell 50i32;
     let cm: Cell MixIntDbl = cell MixIntDbl { a: 11, b: 2.5 };
@@ -569,6 +625,7 @@ def main(): Void = {
         intToStr(r1) + "|" + intToStr(sw.a) + ":" + floatToStr(sw.b)
         + "|" + floatToStr(f32ToFloat(v3.x + v3.y + v3.z))
         + "|" + intToStr(b32.a + b32.b + b32.c + b32.d)
+        + "|" + intToStr(b5.a + b5.b + b5.c + b5.d) + ":" + intToStr(b6.d) + ":" + intToStr(b6i.d) + ":" + intToStr(cb6)
         + "|" + intToStr(@ci) + ":" + intToStr(i32ToInt(@ci32)) + ":" + intToStr(mOut.a) + ":" + floatToStr(mOut.b)
         + "|" + intToStr(cbRes) + "|" + intToStr(varRes) + "|" + intToStr(expRes)
     )
@@ -588,6 +645,25 @@ if [ "$OUT_L" = "$OUT_N" ]; then
 else
     echo "[FAIL] 06_c_abi_structs_sret_cb_variadic: llvm='$OUT_L' nat='$OUT_N'"
     FAIL=$((FAIL + 1))
+fi
+
+# 6b. Linux direct variadic C callee (`va_arg` double + int64 -> verifies SysV AMD64 `al` XMM count directly)
+if [ "$UNAME_S" = "Linux" ]; then
+    cat > "$TMPDIR_P3A/06b_va.sdr" <<'EOF'
+use std.str.intToStr
+extern "c_direct_variadic" def cDirectVariadic(count: Int, d1: Float, d2: Float, k: Int): Int
+def main(): Void = printLn(intToStr(cDirectVariadic(3, 1.5, 2.5, 7)))
+EOF
+    "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3A/06b_va.o" "$TMPDIR_P3A/06b_va.sdr"
+    "$CC" "$TMPDIR_P3A/06b_va.o" "$TMPDIR_P3A/06_ffi_c.o" "$RUNTIME" -lm -pthread -o "$TMPDIR_P3A/06b_va"
+    VA_OUT=$("$TMPDIR_P3A/06b_va")
+    if [ "$VA_OUT" = "3047" ]; then
+        echo "[PASS] 06b_linux_direct_variadic_al ($VA_OUT)"
+        PASS=$((PASS + 1))
+    else
+        echo "[FAIL] 06b_linux_direct_variadic_al: expected 3047, got '$VA_OUT'"
+        FAIL=$((FAIL + 1))
+    fi
 fi
 
 # 7. `.init_array` / `__mod_init_func` + C constructor in both link orders
@@ -737,6 +813,24 @@ def main(): Void = {
     let v8b = (v8 + splat(1)) * splat(3);
     let f32s: F32x4 = splat(1.5f32);
     let castV: I32x4 = castSimd(replace(f32s, 0, 0.0f32 / 0.0f32));
+    // R1 regressions: unsigned narrow `simdAbs` (128-bit & 256-bit) and `simdRound` IEEE -0.0 sign-bit preservation
+    let absU8: U8x16 = simdAbs(splat(254));
+    let absU8Min: U8x16 = simdAbs(splat(128));
+    let absU16: U16x8 = simdAbs(splat(65534));
+    let absU32: U32x4 = simdAbs(splat(4294967294));
+    let absU8w: U8x32 = simdAbs(splat(254));
+    let absU16w: U16x16 = simdAbs(splat(65534));
+    let absU32w: U32x8 = simdAbs(splat(4294967294));
+    let r64a: F64x2 = simdRound(splat(-0.25));
+    let r64b: F64x2 = simdRound(splat(-0.5));
+    let r64c: F64x2 = simdRound(splat(-0.0));
+    let r64d: F64x2 = simdRound(splat(0.5));
+    let r64e: F64x2 = simdRound(splat(-1.5));
+    let r32a: F32x4 = simdRound(splat(-0.25f32));
+    let r32b: F32x4 = simdRound(splat(-0.5f32));
+    let r32c: F32x4 = simdRound(splat(-0.0f32));
+    let r32d: F32x4 = simdRound(splat(0.5f32));
+    let r32e: F32x4 = simdRound(splat(-1.5f32));
     printLn(
         intToStr(reduceAdd(sel)) + "|" + intToStr(reduceAdd(mn)) + "|" + intToStr(reduceAdd(mx)) + "|"
         + intToStr(bitmask(mask)) + "|" + intToStr(reduceAdd(su)) + "|" + intToStr(reduceAdd(sd)) + "|"
@@ -744,11 +838,21 @@ def main(): Void = {
         + floatToStr(reduceAdd(fm)) + "|" + floatToStr(reduceAdd(fr)) + "|"
         + floatToStr(extract(fs, 0)) + "|" + floatToStr(extract(fnan, 0)) + "|" + floatToStr(extract(fmax, 0)) + "|"
         + intToStr(reduceAdd(v8b)) + "|" + intToStr(reduceAdd(castV))
+    );
+    printLn(
+        intToStr(extract(absU8, 0)) + ":" + intToStr(extract(absU8Min, 0)) + ":" + intToStr(extract(absU16, 0)) + ":" + intToStr(extract(absU32, 0))
+        + "|" + intToStr(extract(absU8w, 0)) + ":" + intToStr(extract(absU16w, 0)) + ":" + intToStr(extract(absU32w, 0))
+    );
+    printLn(
+        intToStr(floatToBits64(extract(r64a, 0))) + ":" + intToStr(floatToBits64(extract(r64b, 0))) + ":" + intToStr(floatToBits64(extract(r64c, 0)))
+        + ":" + intToStr(floatToBits64(extract(r64d, 0))) + ":" + intToStr(floatToBits64(extract(r64e, 0)))
+        + "|" + intToStr(f32ToBits32(extract(r32a, 0))) + ":" + intToStr(f32ToBits32(extract(r32b, 0))) + ":" + intToStr(f32ToBits32(extract(r32c, 0)))
+        + ":" + intToStr(f32ToBits32(extract(r32d, 0))) + ":" + intToStr(f32ToBits32(extract(r32e, 0)))
     )
 }
 EOF
 
-# 11. Multi-CGU native `.o` build + warm cache hit + 1-module incremental rebuild
+# 11. Multi-CGU native `.o` build + warm cache hit + 1-module incremental rebuild (chained assertions + cache-hit check)
 PROJ_DIR="$TMPDIR_P3A/mcgu_proj"
 CACHE_DIR="$TMPDIR_P3A/mcgu_cache"
 mkdir -p "$PROJ_DIR/src"
@@ -769,25 +873,27 @@ use mod_b.valB
 def main(): Void = printLn(intToStr(valA(10) + valB(10)))
 EOF
 
+MCGU_OK=0
 if (
-    cd "$PROJ_DIR"
-    SIDRA_CACHE_DIR="$CACHE_DIR" "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >/dev/null
-    O1=$("$PROJ_DIR/app1")
-    [ "$O1" = "83" ]
-    SIDRA_CACHE_DIR="$CACHE_DIR" "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >/dev/null
-    O2=$("$PROJ_DIR/app2")
-    [ "$O2" = "83" ]
-    cat > "$PROJ_DIR/src/mod_a.sdr" <<'EOF'
-pub def valA(x: Int): Int = x * 4 + 1
-EOF
-    SIDRA_CACHE_DIR="$CACHE_DIR" "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >/dev/null
-    O3=$("$PROJ_DIR/app3")
-    [ "$O3" = "93" ]
+    cd "$PROJ_DIR" \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >"$TMPDIR_P3A/mcgu_b1.log" 2>&1 \
+    && O1="$("$PROJ_DIR/app1")" && [ "$O1" = "83" ] \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >"$TMPDIR_P3A/mcgu_b2.log" 2>&1 \
+    && O2="$("$PROJ_DIR/app2")" && [ "$O2" = "83" ] \
+    && grep -qE "project_hit=1|cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b2.log" \
+    && printf 'pub def valA(x: Int): Int = x * 4 + 1\n' > "$PROJ_DIR/src/mod_a.sdr" \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >"$TMPDIR_P3A/mcgu_b3.log" 2>&1 \
+    && O3="$("$PROJ_DIR/app3")" && [ "$O3" = "93" ] \
+    && grep -qE "cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b3.log"
 ); then
-    echo "[PASS] 11_multi_cgu_native_incremental (83 -> 83 -> 93)"
+    MCGU_OK=1
+fi
+if [ "$MCGU_OK" -eq 1 ]; then
+    echo "[PASS] 11_multi_cgu_native_incremental (83 -> 83 [warm hit] -> 93 [incremental cgu hit])"
     PASS=$((PASS + 1))
 else
     echo "[FAIL] 11_multi_cgu_native_incremental"
+    cat "$TMPDIR_P3A/mcgu_b1.log" "$TMPDIR_P3A/mcgu_b2.log" "$TMPDIR_P3A/mcgu_b3.log" 2>/dev/null || true
     FAIL=$((FAIL + 1))
 fi
 
