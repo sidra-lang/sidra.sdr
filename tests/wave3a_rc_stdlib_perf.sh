@@ -651,9 +651,9 @@ def dead(k: Int): Void = { let a = Node { tag: k, peer: cell None }; a.peer <- S
 def touch(n: Node): Void = { n.peer <- Some(n) }
 
 def main(): Void = {
-    let interleave = argCount() > 1 && argAt(1) == "interleave";
+    let mode = if (argCount() > 1) argAt(1) else "serial";
     let baseC = sys.rc.cyclesCollectedCount();
-    if (interleave) {
+    if (mode == "interleave") {
         let tHi = spawn(() -> {
             for (i = 0) {
                 if (i < 64) {
@@ -687,10 +687,23 @@ def main(): Void = {
     touch(n);
     touch(n);
     if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseC != 0) fail(90);
-    let tDrop = spawn(() -> { sys.rc.setCycleThreshold(8); 0 });
-    let _ = await(tDrop);
-    for (i = 0) { if (i < 11) { touch(n); continue(i + 1) } };
-    if (sys.rc.purpleCount() != 7 || sys.rc.cyclesCollectedCount() - baseC != 6) fail(91);
+    if (mode == "compete") {
+        let tA = spawn(() -> { sys.rc.setCycleThreshold(9); 0 });
+        let tB = spawn(() -> { sys.rc.setCycleThreshold(8); 0 });
+        let _ = await(tA);
+        let _ = await(tB);
+        let finalTh = sys.rc.cycleThreshold();
+        if (finalTh != 8 && finalTh != 9) fail(93);
+        for (i = 0) { if (i < 11) { touch(n); continue(i + 1) } };
+        if (sys.rc.purpleCount() != finalTh - 1 || sys.rc.cyclesCollectedCount() - baseC != 14 - finalTh) fail(94);
+        ()
+    } else {
+        let tDrop = spawn(() -> { sys.rc.setCycleThreshold(8); 0 });
+        let _ = await(tDrop);
+        for (i = 0) { if (i < 11) { touch(n); continue(i + 1) } };
+        if (sys.rc.purpleCount() != 7 || sys.rc.cyclesCollectedCount() - baseC != 6) fail(91);
+        ()
+    };
     if (n.tag != 99) fail(92);
     n.peer <- None;
     printLn("W3A_CONC_THRESH_OK")
@@ -699,8 +712,9 @@ EOF
 "$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w3a_conc_thresh$EXE_EXT" "$TMP_DIR/w3a_conc_thresh.sdr"
 CONC_TH_SER="$(strip_cr "$(SIDRA_RC_CC_THRESHOLD=2 SIDRA_RC_CC_BUDGET=1 "$TMP_DIR/w3a_conc_thresh$EXE_EXT" serial)")"
 CONC_TH_INT="$(strip_cr "$(SIDRA_RC_CC_THRESHOLD=2 SIDRA_RC_CC_BUDGET=1 "$TMP_DIR/w3a_conc_thresh$EXE_EXT" interleave)")"
-if [ "$CONC_TH_SER" != "W3A_CONC_THRESH_OK" ] || [ "$CONC_TH_INT" != "W3A_CONC_THRESH_OK" ]; then
-    echo "FAIL [wave3a_conc_thresh]: serial='$CONC_TH_SER' interleave='$CONC_TH_INT'" >&2
+CONC_TH_CMP="$(strip_cr "$(SIDRA_RC_CC_THRESHOLD=2 SIDRA_RC_CC_BUDGET=1 "$TMP_DIR/w3a_conc_thresh$EXE_EXT" compete)")"
+if [ "$CONC_TH_SER" != "W3A_CONC_THRESH_OK" ] || [ "$CONC_TH_INT" != "W3A_CONC_THRESH_OK" ] || [ "$CONC_TH_CMP" != "W3A_CONC_THRESH_OK" ]; then
+    echo "FAIL [wave3a_conc_thresh]: serial='$CONC_TH_SER' interleave='$CONC_TH_INT' compete='$CONC_TH_CMP'" >&2
     exit 1
 fi
 
@@ -712,7 +726,7 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
     "$SIDRA_BIN" verify --no-cache std.map >/dev/null
     "$SIDRA_BIN" verify --no-cache std.sha256 >/dev/null
     "$SIDRA_BIN" verify --no-cache std.sort >/dev/null
-    "$SIDRA_BIN" verify --freestanding --no-cache --fn rcCycleDropFastAction --fn rcCycleFastDrainArmed --fn rcCycleDrainArmedDelta --fn rcCycleThreshShouldLatchMt runtime/src/rc_cycle_kernel.sdr >/dev/null
+    "$SIDRA_BIN" verify --freestanding --no-cache --fn rcCycleDropFastAction --fn rcCycleFastDrainArmed --fn rcCycleDrainArmedDelta --fn rcCycleThreshShouldLatchMt --fn rcCycleDrainPendingSetMtLatch runtime/src/rc_cycle_kernel.sdr >/dev/null
     "$SIDRA_BIN" verify --protocol --induction --no-cache --timeout 20000 --src-root . verify/rc_cycle_pacing_protocol.sdr >/dev/null
 
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
@@ -814,6 +828,7 @@ rc_drain_arm_src = "\n".join([
     extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleFastDrainArmed"),
     extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleDrainArmedDelta"),
     extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleThreshShouldLatchMt"),
+    extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleDrainPendingSetMtLatch"),
 ])
 check_mutant(
     "rc_fast_drain_armed_wrong_wait",
@@ -845,6 +860,22 @@ check_mutant(
     "= mtActive && newThresh < actualPrevThresh",
     "= mtActive && newThresh > actualPrevThresh",
     "rcCycleThreshShouldLatchMt",
+    freestanding=True,
+)
+check_mutant(
+    "rc_drain_set_mt_latch_noop",
+    rc_drain_arm_src,
+    "= cur | 4611686018427387904",
+    "= cur",
+    "rcCycleDrainPendingSetMtLatch",
+    freestanding=True,
+)
+check_mutant(
+    "rc_drain_set_mt_latch_clobber_count",
+    rc_drain_arm_src,
+    "= cur | 4611686018427387904",
+    "= 4611686018427387904",
+    "rcCycleDrainPendingSetMtLatch",
     freestanding=True,
 )
 
@@ -997,7 +1028,7 @@ check_mutant(
     "sortSelectStrategy",
 )
 
-print("Z3_WAVE3A_MUTANTS_OK (13 kernels, 24 mutants refuted, unknown=0)")
+print("Z3_WAVE3A_MUTANTS_OK (14 kernels, 26 mutants refuted, unknown=0)")
 PY
     VERIFY_STATUS="PASS"
 fi
