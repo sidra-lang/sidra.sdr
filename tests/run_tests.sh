@@ -40041,5 +40041,9 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave2b_stdlib_perf.sh
 PASS=$((PASS + 1))
 
+# 194. Proof-Carrying Optimization (PCO) Layer 1-2 clean architecture (SSA FactId anti-shadowing, strict FQN, IEEE-754 NaN isolation, Cell eval-order, Layer 2 $pco_fast, CGU cache, Z3 mutants)
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/pco_l12_soundness.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

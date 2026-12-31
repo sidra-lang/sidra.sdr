@@ -1,0 +1,541 @@
+// Spec-First Proof-Carrying Optimization (PCO) Layer 1-2 Decision & State-Machine Kernels
+// (`core.pco.kernel`)
+//
+// Zero-dependency pure decision, arithmetic, lattice, and left-to-right argument-evaluation
+// state-machine kernels. Every `verified def` here is directly wired into the production
+// PCO analyzer (`core.pco`), contract lowering (`core.contracts`), fact engine (`core.facts`),
+// and LLVM codegen (`codegen`, `codegen.ir`) as the single source of truth (0 orphans).
+
+use std.option.{Option, Some, None}
+
+// ============================================================================
+// 1. IEEE-754 Float NaN Isolation & Type Classification Matrix
+// ============================================================================
+
+/// Explicit closed type classification for PCO facts and comparison narrowing.
+/// `PtkFloat64` and `PtkFloat32` are strictly isolated from order, reflexivity,
+/// and trichotomy rules because IEEE-754 `NaN != NaN` and `!(x < y)` does NOT
+/// imply `x >= y`.
+pub data PcoTypeKind {
+  PtkInt64,
+  PtkInt32,
+  PtkBool,
+  PtkFloat64,
+  PtkFloat32,
+  PtkAdt,
+  PtkOther,
+} : Eq
+
+/// Returns `true` iff values of `tk` form a total order under `<`/`<=`/`>`/`>=`
+/// with sound negation (`!(x < y) <==> x >= y`) and integer interval bounds.
+pub verified def pcoTypeAllowsOrderFacts(tk: PcoTypeKind): Bool
+  ensures ok ->
+  (ok <==> (tk == PtkInt64 || tk == PtkInt32))
+  && (tk == PtkFloat64 ==> !ok)
+  && (tk == PtkFloat32 ==> !ok)
+  && (tk == PtkBool ==> !ok)
+  && (tk == PtkAdt ==> !ok)
+  && (tk == PtkOther ==> !ok)
+  = match tk {
+    PtkInt64 -> true,
+    PtkInt32 -> true,
+    PtkBool -> false,
+    PtkFloat64 -> false,
+    PtkFloat32 -> false,
+    PtkAdt -> false,
+    PtkOther -> false,
+  }
+
+/// Returns `true` iff `==` is reflexive (`x == x` always `true`) on `tk`.
+/// Strictly `false` for `PtkFloat64`/`PtkFloat32` (NaN is not equal to itself)
+/// and composite/opaque types.
+pub verified def pcoTypeAllowsEqRefl(tk: PcoTypeKind): Bool
+  ensures ok ->
+  (ok <==> (tk == PtkInt64 || tk == PtkInt32 || tk == PtkBool))
+  && (pcoTypeAllowsOrderFacts(tk) ==> ok)
+  && (tk == PtkFloat64 ==> !ok)
+  && (tk == PtkFloat32 ==> !ok)
+  = match tk {
+    PtkInt64 -> true,
+    PtkInt32 -> true,
+    PtkBool -> true,
+    PtkFloat64 -> false,
+    PtkFloat32 -> false,
+    PtkAdt -> false,
+    PtkOther -> false,
+  }
+
+// ============================================================================
+// 2. Unique SSA Value-ID Formal Parameter Attribution (Anti-Shadowing)
+// ============================================================================
+
+/// Maps a unique SSA `FactId` integer (`>= 1`) back to a formal parameter index
+/// `0 .. paramCount - 1`. Formal parameters occupy `[1, paramCount]`; every `let`,
+/// match-pattern, join-parameter, or local binder allocates an ID strictly greater
+/// than `paramCount`, making shadowing of a parameter by a same-named local variable
+/// mathematically impossible to confuse with the original parameter.
+pub verified def pcoParamIndexOfId(valId: Int, paramCount: Int): Option Int
+  requires paramCount >= 0
+  ensures r -> match r {
+    Some(idx) -> 0 <= idx && idx < paramCount && valId == idx + 1,
+    None -> valId < 1 || valId > paramCount,
+  }
+= if (valId >= 1 && valId <= paramCount) Some(valId - 1) else None
+
+// ============================================================================
+// 3. Bitvector-Exact Arithmetic, Division Lowering, & LLVM `!range` Bounds
+// ============================================================================
+
+/// Proves that subtracting positive constant `k >= 1` from an integer with lower
+/// bound `aMinOpt` cannot wrap below `wMin`, guaranteeing `a - k < a` in exact
+/// two's-complement arithmetic for width `is32` (`Int32`) or `Int64`.
+pub verified def pcoSubConstStrictlyLt(is32: Bool, aMinOpt: Option Int64, k: Int64): Bool
+  ensures ok -> {
+    let wMin: Int64 = if (is32) -2147483648 else (-9223372036854775807) - 1;
+    let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+    match aMinOpt {
+      Some(aMin) ->
+        ok <==> (k >= 1 && k <= wMax && aMin >= wMin + k && aMin <= wMax),
+      None -> !ok,
+    }
+  }
+= {
+  let wMin: Int64 = if (is32) -2147483648 else (-9223372036854775807) - 1;
+  let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+  match aMinOpt {
+    Some(aMin) -> k >= 1 && k <= wMax && aMin >= wMin + k && aMin <= wMax,
+    None -> false,
+  }
+}
+
+pub data PcoDivPlan {
+  pdpUseUnsigned: Bool,
+  pdpElideZeroCheck: Bool,
+  pdpElideOvCheck: Bool,
+} : Eq
+
+/// Decision kernel for integer division/remainder lowering (`sdiv`/`srem` vs `udiv`/`urem`
+/// and zero/overflow-check elision). Guarantees `pdpUseUnsigned` is `true` iff `isIntType` holds
+/// and both `lhs >= 0` and `rhs >= 1` are statically proven, which simultaneously
+/// proves `rhs != 0` and overflow impossibility (`!(lhs == wMin && rhs == -1)`).
+pub verified def pcoDivLoweringDecision(
+  isIntType: Bool,
+  is32: Bool,
+  lhsMinOpt: Option Int64,
+  rhsMinOpt: Option Int64,
+  rhsNonZero: Bool,
+  ovImpossible: Bool
+): PcoDivPlan
+  ensures plan -> {
+    let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+    let lhsNonNeg = match lhsMinOpt { Some(m) -> m >= 0 && m <= wMax, None -> false };
+    let rhsPos = match rhsMinOpt { Some(m) -> m >= 1 && m <= wMax, None -> false };
+    (plan.pdpUseUnsigned <==> (isIntType && lhsNonNeg && rhsPos))
+      && (plan.pdpUseUnsigned ==> (plan.pdpElideZeroCheck && plan.pdpElideOvCheck))
+      && (!isIntType ==> (!plan.pdpUseUnsigned && !plan.pdpElideZeroCheck && !plan.pdpElideOvCheck))
+      && (plan.pdpElideZeroCheck <==> (isIntType && (rhsNonZero || plan.pdpUseUnsigned)))
+      && (plan.pdpElideOvCheck <==> (isIntType && (ovImpossible || plan.pdpUseUnsigned)))
+  }
+= if (!isIntType) {
+  PcoDivPlan { pdpUseUnsigned: false, pdpElideZeroCheck: false, pdpElideOvCheck: false }
+} else {
+  let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+  let lhsNonNeg = match lhsMinOpt { Some(m) -> m >= 0 && m <= wMax, None -> false };
+  let rhsPos = match rhsMinOpt { Some(m) -> m >= 1 && m <= wMax, None -> false };
+  let useUnsigned = lhsNonNeg && rhsPos;
+  PcoDivPlan {
+    pdpUseUnsigned: useUnsigned,
+    pdpElideZeroCheck: rhsNonZero || useUnsigned,
+    pdpElideOvCheck: ovImpossible || useUnsigned,
+  }
+}
+
+/// Computes valid LLVM `!range !{iW lo, iW hiExcl}` half-open modular interval bounds.
+/// Rejects empty intervals (`mn > mx`), out-of-width bounds, and the full-width set
+/// (`mn == wMin && mx == wMax`, which LLVM IR forbids as invalid `!range` metadata).
+pub verified def pcoIntervalRangeMetaBounds(
+  is32: Bool,
+  mnOpt: Option Int64,
+  mxOpt: Option Int64
+): Option (Int64, Int64)
+  ensures r -> {
+    let wMin: Int64 = if (is32) -2147483648 else (-9223372036854775807) - 1;
+    let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+    let lo = match mnOpt { Some(v) -> v, None -> wMin };
+    let hi = match mxOpt { Some(v) -> v, None -> wMax };
+    let validStrict = wMin <= lo && lo <= hi && hi <= wMax && !(lo == wMin && hi == wMax);
+    match r {
+      Some((outLo, outHiExcl)) ->
+        validStrict
+        && outLo == lo
+        && wMin <= outLo && outLo <= wMax
+        && wMin <= outHiExcl && outHiExcl <= wMax
+        && outLo != outHiExcl
+        && (if (hi == wMax) outHiExcl == wMin && outLo > wMin else outHiExcl == hi + 1 && outLo < outHiExcl),
+      None -> !validStrict,
+    }
+  }
+= {
+  let wMin: Int64 = if (is32) -2147483648 else (-9223372036854775807) - 1;
+  let wMax: Int64 = if (is32) 2147483647 else 9223372036854775807;
+  let lo = match mnOpt { Some(v) -> v, None -> wMin };
+  let hi = match mxOpt { Some(v) -> v, None -> wMax };
+  if (lo < wMin || hi > wMax || lo > hi || (lo == wMin && hi == wMax)) None
+  else if (hi == wMax) Some((lo, wMin))
+  else Some((lo, hi + 1))
+}
+
+// ============================================================================
+// 4. Shared PCO Precondition, Relational Return, & Eligibility / Stripping Plans
+// ============================================================================
+
+pub data PcoReqCmpOp {
+  PrLt,
+  PrLe,
+  PrGt,
+  PrGe,
+  PrEq,
+  PrNe,
+} : Eq
+
+pub data PcoContainerKind {
+  PckFixedLen,
+  PckMutVec,
+  PckMutBytes,
+} : Eq
+
+pub verified def pcoContainerIsMutable(ck: PcoContainerKind): Bool
+  ensures m -> m <==> (ck == PckMutVec || ck == PckMutBytes)
+= match ck {
+  PckFixedLen -> false,
+  PckMutVec -> true,
+  PckMutBytes -> true,
+}
+
+pub data PcoRetParamRel {
+  PprLt(Int),
+  PprLe(Int),
+  PprGt(Int),
+  PprGe(Int),
+  PprEq(Int),
+} : Eq
+
+/// Plan-First call-site decision governing Layer 1 summary application (`!range`, `@llvm.assume`,
+/// `FactEnv` fact recording) and Layer 2 `$pco_fast` routing.
+pub data PcoCallPlan {
+  pcpApplySummary: Bool,
+  pcpRouteFastEntry: Bool,
+  pcpEmitRange: Bool,
+  pcpEmitAssume: Bool,
+} : Eq
+
+pub verified def pcoCallApplyPlan(
+  calleeSound: Bool,
+  hasRequires: Bool,
+  allReqsRepresentable: Bool,
+  callProvesAllReqs: Bool,
+  isCheckMode: Bool,
+  hasFastEntry: Bool,
+  fastEntryAbiMatches: Bool
+): PcoCallPlan
+  ensures p -> {
+    let reqsSatisfied = !hasRequires || (allReqsRepresentable && callProvesAllReqs);
+    let applySummary = calleeSound && reqsSatisfied;
+    let routeFast = calleeSound && isCheckMode && hasFastEntry && fastEntryAbiMatches
+      && hasRequires && allReqsRepresentable && callProvesAllReqs;
+    p.pcpApplySummary == applySummary
+      && p.pcpRouteFastEntry == routeFast
+      && p.pcpEmitRange == applySummary
+      && p.pcpEmitAssume == applySummary
+      && (p.pcpRouteFastEntry ==> p.pcpApplySummary)
+      && (!calleeSound ==> (!p.pcpApplySummary && !p.pcpRouteFastEntry && !p.pcpEmitRange && !p.pcpEmitAssume))
+      && ((hasRequires && !allReqsRepresentable) ==> (!p.pcpApplySummary && !p.pcpRouteFastEntry))
+      && (!isCheckMode ==> !p.pcpRouteFastEntry)
+      && (!fastEntryAbiMatches ==> !p.pcpRouteFastEntry)
+  }
+= {
+  let reqsSatisfied = !hasRequires || (allReqsRepresentable && callProvesAllReqs);
+  let applySummary = calleeSound && reqsSatisfied;
+  let routeFast = calleeSound && isCheckMode && hasFastEntry && fastEntryAbiMatches
+    && hasRequires && allReqsRepresentable && callProvesAllReqs;
+  PcoCallPlan {
+    pcpApplySummary: applySummary,
+    pcpRouteFastEntry: routeFast,
+    pcpEmitRange: applySummary,
+    pcpEmitAssume: applySummary,
+  }
+}
+
+/// Decides whether `ContractErase` lowering should unwrap the leading `__sdr_requires`
+/// prefix preserved exclusively for `verified def` functions during PCO analysis.
+/// Non-verified functions, `ContractCheck` mode, and user-shadowed marker names are
+/// never stripped here.
+pub verified def pcoEraseLeadingRequiresStrip(
+  isCheckMode: Bool,
+  isVerifiedFn: Bool,
+  hasLeadingRequires: Bool,
+  markerShadowed: Bool
+): Bool
+  ensures strip ->
+  (strip <==> (!isCheckMode && isVerifiedFn && hasLeadingRequires && !markerShadowed))
+  && (isCheckMode ==> !strip)
+  && (!isVerifiedFn ==> !strip)
+  && (markerShadowed ==> !strip)
+  = !isCheckMode && isVerifiedFn && hasLeadingRequires && !markerShadowed
+
+/// Decides whether PCO analysis may unwrap an outer compiler-synthesized
+/// `let __sdr_res = valT; { __sdr_ensures(...); __sdr_res }` wrapper to analyze `valT`,
+/// or must fail closed and analyze the full `cand` term as ordinary user code.
+/// Prevents user-written `let __sdr_res = ...; <expr>` (under either `erase` or `check`)
+/// and user-shadowed `__sdr_ensures` from ever being misread as an `ensures` wrapper.
+pub verified def pcoCanUnwrapEnsuresWrapper(
+  isCheckMode: Bool,
+  hasCompilerEnsShape: Bool,
+  ensClauseCount: Int,
+  ensMarkerShadowed: Bool
+): Bool
+  requires ensClauseCount >= 0
+  ensures unwrap ->
+  (unwrap <==> (isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed))
+  && (!isCheckMode ==> !unwrap)
+  && (!hasCompilerEnsShape ==> !unwrap)
+  && (ensClauseCount == 0 ==> !unwrap)
+  && (ensMarkerShadowed ==> !unwrap)
+  = isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed
+
+/// Syntactic shape of an expression with respect to `PcoCallOutcome` ownership.
+/// Only a direct user call (or a transparent `TmRcDup` wrapper around one) may
+/// transfer a `PcoCallOutcome` to its enclosing consumer (`TmLet`, `TmMatch`, arg).
+/// Compound arithmetic/unary ops, `if`/`match` merges, blocks, and builtins must
+/// never pass an inner sub-call's outcome to an outer binding.
+pub data PcoExprOutcomeKind {
+  PeokDirectCall,
+  PeokRcDup,
+  PeokCompoundOrMerge,
+} : Eq
+
+pub verified def pcoExprPreservesCallOutcome(kind: PcoExprOutcomeKind): Bool
+  ensures ok ->
+  (ok <==> (kind == PeokDirectCall || kind == PeokRcDup))
+  && (kind == PeokCompoundOrMerge ==> !ok)
+  = match kind {
+    PeokDirectCall -> true,
+    PeokRcDup -> true,
+    PeokCompoundOrMerge -> false,
+  }
+
+/// Sound divergence decision for short-circuit boolean operators (`&&` / `||`).
+/// Because the RHS executes conditionally, an unknown LHS (`lhsConst == None`)
+/// never turns a diverging RHS into an unconditionally diverging whole expression.
+pub verified def pcoShortCircuitDiverges(
+  isAnd: Bool,
+  lhsConst: Option Bool,
+  lhsDiv: Bool,
+  rhsDiv: Bool
+): Bool
+  ensures div ->
+  (lhsDiv ==> div)
+  && (!lhsDiv ==> match lhsConst {
+    None -> !div,
+    Some(b) ->
+      ((isAnd && !b) ==> !div)
+      && ((!isAnd && b) ==> !div)
+      && (((isAnd && b) || (!isAnd && !b)) ==> (div == rhsDiv)),
+  })
+  = if (lhsDiv) true
+  else match lhsConst {
+    None -> false,
+    Some(b) -> if (isAnd) (if (b) rhsDiv else false) else (if (b) false else rhsDiv),
+  }
+
+/// Plan-First Layer 2 fast-entry contract-stripping plan.
+/// Every field is consumed directly by `core.contracts::lowerContractsInProgramFnsWithPco`:
+/// guarantees that `$pco_fast` is ONLY generated in `--contracts=check` for eligible
+/// `verified` functions with complete, top-level-only `requires`, preserves `decreases`
+/// whenever present, and ALWAYS lowers `sp.fcsCand` under `ContractCheck` (retaining
+/// `ensures`, `old(...)`, `assert`, `invariant`, nested pattern checks, and return type invariants).
+pub data PcoFastStripPlan {
+  pfspGenerate: Bool,
+  pfspStripLeadingReqs: Bool,
+  pfspKeepDecreases: Bool,
+  pfspLowerWithCheckMode: Bool,
+} : Eq
+
+pub verified def pcoFastEntryPlan(
+  isCheckMode: Bool,
+  calleeSound: Bool,
+  hasLeadingRequires: Bool,
+  allReqsRepresentable: Bool,
+  hasHiddenBodyRequires: Bool,
+  hasDecreases: Bool
+): PcoFastStripPlan
+  ensures pl -> {
+    let gen = isCheckMode && calleeSound && hasLeadingRequires && allReqsRepresentable && !hasHiddenBodyRequires;
+    pl.pfspGenerate == gen
+      && pl.pfspStripLeadingReqs == gen
+      && (gen ==> pl.pfspLowerWithCheckMode)
+      && (pl.pfspKeepDecreases == (gen && hasDecreases))
+      && (!isCheckMode ==> !pl.pfspGenerate)
+      && (!calleeSound ==> !pl.pfspGenerate)
+      && (hasHiddenBodyRequires ==> !pl.pfspGenerate)
+  }
+= {
+  let gen = isCheckMode && calleeSound && hasLeadingRequires && allReqsRepresentable && !hasHiddenBodyRequires;
+  PcoFastStripPlan {
+    pfspGenerate: gen,
+    pfspStripLeadingReqs: gen,
+    pfspKeepDecreases: gen && hasDecreases,
+    pfspLowerWithCheckMode: gen,
+  }
+}
+
+// ============================================================================
+// 5. ADT Constructor Tag Pruning Decision Kernel
+// ============================================================================
+
+pub data PcoMatchArmAction {
+  PmaSkipUnreachable,
+  PmaTakeUnconditional,
+  PmaKeepChecked,
+} : Eq
+
+/// Decision kernel for pruning unreachable ADT constructor arms when the scrutinee
+/// has a proven constructor tag. Never skips nested sub-pattern checks (`Some(0)`),
+/// match guards, or null-pointer-niche ADTs (`Option Ptr`, `Ref { Empty, Full { raw: Ptr } }`),
+/// and always fails closed to `PmaKeepChecked` when the scrutinee evaluation had writes
+/// (`scrutDirty`) or no proven tag exists.
+pub verified def pcoMatchArmDecision(
+  hasProvenTag: Bool,
+  provenTag: Int,
+  armIsCtor: Bool,
+  armTag: Int,
+  armHasSubPatCheck: Bool,
+  armHasGuard: Bool,
+  scrutDirty: Bool,
+  adtUsesNullNiche: Bool
+): PcoMatchArmAction
+  ensures act ->
+  ((scrutDirty || !hasProvenTag || adtUsesNullNiche) ==> act == PmaKeepChecked)
+  && ((hasProvenTag && !scrutDirty && !adtUsesNullNiche && armIsCtor && armTag != provenTag) ==> act == PmaSkipUnreachable)
+  && ((armHasSubPatCheck || armHasGuard) ==> act != PmaTakeUnconditional)
+  && ((act == PmaTakeUnconditional) ==> (hasProvenTag && !scrutDirty && !adtUsesNullNiche && !armHasSubPatCheck && !armHasGuard && (!armIsCtor || armTag == provenTag)))
+  = if (scrutDirty || !hasProvenTag || adtUsesNullNiche) PmaKeepChecked
+  else if (armIsCtor && armTag != provenTag) PmaSkipUnreachable
+  else if (armHasSubPatCheck || armHasGuard) PmaKeepChecked
+  else PmaTakeUnconditional
+
+// ============================================================================
+// 6. Strict Left-to-Right Argument Evaluation & Snapshot State Machine
+//    (Proved Unboundedly via `verify/pco_arg_eval_protocol.sdr`)
+// ============================================================================
+
+pub data PcoArgEvalState {
+  paeArgCount: Int,
+  paeWriteEpoch: Int,
+  paeMutEpoch: Int,
+} : Eq
+
+pub data PcoArgSnapMeta {
+  pasWriteClean: Bool,
+  pasContainerClean: Bool,
+  pasIsImmutableVar: Bool,
+  pasStartWriteEpoch: Int,
+  pasEndWriteEpoch: Int,
+  pasStartMutEpoch: Int,
+  pasEndMutEpoch: Int,
+} : Eq
+
+pub verified def pcoArgEvalInit(initWriteEpoch: Int, initMutEpoch: Int): PcoArgEvalState
+  requires initWriteEpoch >= 0 && initMutEpoch >= 0
+  ensures st -> st.paeArgCount == 0 && st.paeWriteEpoch == initWriteEpoch && st.paeMutEpoch == initMutEpoch
+= PcoArgEvalState {
+  paeArgCount: 0,
+  paeWriteEpoch: initWriteEpoch,
+  paeMutEpoch: initMutEpoch,
+}
+
+/// Advances left-to-right call argument evaluation by one argument, capturing its
+/// immutable evaluation-point snapshot metadata BEFORE any subsequent argument runs.
+pub verified def pcoArgEvalStep(
+  st: PcoArgEvalState,
+  endWriteEpoch: Int,
+  endMutEpoch: Int,
+  argIsImmutableVar: Bool
+): (PcoArgEvalState, PcoArgSnapMeta)
+  requires st.paeArgCount >= 0 && st.paeArgCount < 1000000
+  requires st.paeWriteEpoch >= 0 && endWriteEpoch >= st.paeWriteEpoch
+  requires st.paeMutEpoch >= 0 && endMutEpoch >= st.paeMutEpoch
+  ensures res -> {
+    let (nextSt, snap) = res;
+    nextSt.paeArgCount == st.paeArgCount + 1
+      && nextSt.paeWriteEpoch == endWriteEpoch
+      && nextSt.paeMutEpoch == endMutEpoch
+      && snap.pasWriteClean == (endWriteEpoch == st.paeWriteEpoch)
+      && snap.pasContainerClean == (endMutEpoch == st.paeMutEpoch)
+      && snap.pasIsImmutableVar == argIsImmutableVar
+      && snap.pasStartWriteEpoch == st.paeWriteEpoch
+      && snap.pasEndWriteEpoch == endWriteEpoch
+      && snap.pasStartMutEpoch == st.paeMutEpoch
+      && snap.pasEndMutEpoch == endMutEpoch
+  }
+= {
+  let nextSt = PcoArgEvalState {
+    paeArgCount: st.paeArgCount + 1,
+    paeWriteEpoch: endWriteEpoch,
+    paeMutEpoch: endMutEpoch,
+  };
+  let snap = PcoArgSnapMeta {
+    pasWriteClean: endWriteEpoch == st.paeWriteEpoch,
+    pasContainerClean: endMutEpoch == st.paeMutEpoch,
+    pasIsImmutableVar: argIsImmutableVar,
+    pasStartWriteEpoch: st.paeWriteEpoch,
+    pasEndWriteEpoch: endWriteEpoch,
+    pasStartMutEpoch: st.paeMutEpoch,
+    pasEndMutEpoch: endMutEpoch,
+  };
+  (nextSt, snap)
+}
+
+/// A scalar fact captured at `arg_i`'s evaluation point is sound iff evaluating `arg_i`
+/// itself performed no cell writes or container mutations (later arguments `j > i`
+/// cannot retroactively validate or invalidate an already-evaluated scalar value).
+pub verified def pcoArgSnapUsableForScalar(snap: PcoArgSnapMeta): Bool
+  ensures ok -> ok <==> (snap.pasWriteClean && snap.pasContainerClean)
+= snap.pasWriteClean && snap.pasContainerClean
+
+/// A container length fact (e.g. `vecLen(arg_i) > 0`) is sound at call entry iff:
+///   - evaluating `arg_i` itself did not mutate containers (`pasContainerClean`), AND
+///   - for mutable containers (`Vec`, `Bytes`), NO later argument mutated containers
+///     (`snap.pasEndMutEpoch == finalMutEpoch`).
+pub verified def pcoArgSnapUsableForContainer(
+  snap: PcoArgSnapMeta,
+  ck: PcoContainerKind,
+  finalMutEpoch: Int
+): Bool
+  requires snap.pasEndMutEpoch >= 0 && finalMutEpoch >= snap.pasEndMutEpoch
+  ensures ok ->
+  (ok <==> (snap.pasContainerClean && (!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch == finalMutEpoch)))
+  && ((pcoContainerIsMutable(ck) && finalMutEpoch > snap.pasEndMutEpoch) ==> !ok)
+  && (!snap.pasContainerClean ==> !ok)
+  = snap.pasContainerClean && (!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch == finalMutEpoch)
+
+/// A relational comparison between two call arguments `arg_i` and `arg_j` is sound iff:
+///   - both resolve to immutable local/parameter SSA bindings (`pasIsImmutableVar`), OR
+///   - both evaluated cleanly at the exact same write & container mutation epoch
+///     (zero intervening writes between their evaluation points).
+pub verified def pcoArgSnapUsableForRel(snapA: PcoArgSnapMeta, snapB: PcoArgSnapMeta): Bool
+  ensures ok ->
+  (ok <==> (
+    (snapA.pasIsImmutableVar && snapB.pasIsImmutableVar)
+    || (snapA.pasWriteClean && snapB.pasWriteClean
+      && snapA.pasContainerClean && snapB.pasContainerClean
+      && snapA.pasEndWriteEpoch == snapB.pasEndWriteEpoch
+      && snapA.pasEndMutEpoch == snapB.pasEndMutEpoch)
+  ))
+  && ((!snapA.pasIsImmutableVar && snapA.pasEndWriteEpoch != snapB.pasEndWriteEpoch) ==> !ok)
+  && ((!snapB.pasIsImmutableVar && snapA.pasEndWriteEpoch != snapB.pasEndWriteEpoch) ==> !ok)
+  = (snapA.pasIsImmutableVar && snapB.pasIsImmutableVar)
+  || (snapA.pasWriteClean && snapB.pasWriteClean
+    && snapA.pasContainerClean && snapB.pasContainerClean
+    && snapA.pasEndWriteEpoch == snapB.pasEndWriteEpoch
+    && snapA.pasEndMutEpoch == snapB.pasEndMutEpoch)
