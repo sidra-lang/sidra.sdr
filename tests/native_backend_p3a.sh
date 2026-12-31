@@ -552,16 +552,6 @@ int64_t c_fmt_variadic(double x, double y, int64_t k) {
     return (int64_t)n + (int64_t)(unsigned char)buf[0];
 }
 
-int64_t c_direct_variadic(int64_t count, ...) {
-    va_list ap;
-    va_start(ap, count);
-    double d1 = va_arg(ap, double);
-    double d2 = va_arg(ap, double);
-    int64_t k = va_arg(ap, int64_t);
-    va_end(ap);
-    return count * 1000 + (int64_t)(d1 * 10.0 + d2 * 10.0) + k;
-}
-
 extern int64_t sidra_exported_mix(MixIntDbl m, Big32 b);
 int64_t c_call_sidra_export(void) {
     MixIntDbl m = { 7, 3.5 };
@@ -649,19 +639,37 @@ fi
 
 # 6b. Linux direct variadic C callee (`va_arg` double + int64 -> verifies SysV AMD64 `al` XMM count directly)
 if [ "$UNAME_S" = "Linux" ]; then
+    cat > "$TMPDIR_P3A/06b_va_c.c" <<'EOF'
+#include <stdint.h>
+#include <stdarg.h>
+
+int64_t c_direct_variadic(int64_t count, ...) {
+    va_list ap;
+    va_start(ap, count);
+    double d1 = va_arg(ap, double);
+    double d2 = va_arg(ap, double);
+    int64_t k = va_arg(ap, int64_t);
+    va_end(ap);
+    return count * 1000 + (int64_t)(d1 * 10.0 + d2 * 10.0) + k;
+}
+EOF
     cat > "$TMPDIR_P3A/06b_va.sdr" <<'EOF'
 use std.str.intToStr
 extern "c_direct_variadic" def cDirectVariadic(count: Int, d1: Float, d2: Float, k: Int): Int
 def main(): Void = printLn(intToStr(cDirectVariadic(3, 1.5, 2.5, 7)))
 EOF
-    "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3A/06b_va.o" "$TMPDIR_P3A/06b_va.sdr"
-    "$CC" "$TMPDIR_P3A/06b_va.o" "$TMPDIR_P3A/06_ffi_c.o" "$RUNTIME" -lm -pthread -o "$TMPDIR_P3A/06b_va"
-    VA_OUT=$("$TMPDIR_P3A/06b_va")
-    if [ "$VA_OUT" = "3047" ]; then
-        echo "[PASS] 06b_linux_direct_variadic_al ($VA_OUT)"
+    "$CC" -c "$TMPDIR_P3A/06b_va_c.c" -o "$TMPDIR_P3A/06b_va_c.o"
+    "$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P3A/06b_va_llvm.o" "$TMPDIR_P3A/06b_va.sdr"
+    "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3A/06b_va_nat.o" "$TMPDIR_P3A/06b_va.sdr"
+    "$CC" "$TMPDIR_P3A/06b_va_llvm.o" "$TMPDIR_P3A/06b_va_c.o" "$RUNTIME" -lm -pthread -o "$TMPDIR_P3A/06b_va_llvm"
+    "$CC" "$TMPDIR_P3A/06b_va_nat.o" "$TMPDIR_P3A/06b_va_c.o" "$RUNTIME" -lm -pthread -o "$TMPDIR_P3A/06b_va_nat"
+    VA_OUT_L=$("$TMPDIR_P3A/06b_va_llvm")
+    VA_OUT_N=$("$TMPDIR_P3A/06b_va_nat")
+    if [ "$VA_OUT_L" = "3047" ] && [ "$VA_OUT_N" = "3047" ]; then
+        echo "[PASS] 06b_linux_direct_variadic_al ($VA_OUT_N)"
         PASS=$((PASS + 1))
     else
-        echo "[FAIL] 06b_linux_direct_variadic_al: expected 3047, got '$VA_OUT'"
+        echo "[FAIL] 06b_linux_direct_variadic_al: expected 3047, got llvm='$VA_OUT_L' nat='$VA_OUT_N'"
         FAIL=$((FAIL + 1))
     fi
 fi
