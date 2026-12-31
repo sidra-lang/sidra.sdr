@@ -1087,8 +1087,9 @@ import re, sys
 for path, attr in ((sys.argv[1], "sanitize_address"), (sys.argv[2], "sanitize_thread")):
     with open(path, "r", encoding="utf-8") as f:
         lines = [ln for ln in f if re.match(r"^define .*@__sdr_rc_drop_desc_\w+", ln)]
-    if len(lines) < 5:
-        raise SystemExit(f"FAIL [workload_m_san_coverage]: expected >=5 drop_desc defs in {path}, found {len(lines)}")
+    # Expected >=4 custom drop_desc defs (Chain, Tree, spawn closure, CycNode; Bytes is flattened).
+    if len(lines) < 4:
+        raise SystemExit(f"FAIL [workload_m_san_coverage]: expected >=4 drop_desc defs in {path}, found {len(lines)}")
     missing = [ln.strip() for ln in lines if attr not in ln]
     if missing:
         raise SystemExit(f"FAIL [workload_m_san_coverage]: missing {attr} on {len(missing)}/{len(lines)} drop_desc defs in {path}: {missing[0]}")

@@ -11,7 +11,8 @@ use std.str.{intToStr, strStartsWith}
 use core.modes.kernel.localAllocConstStackBound
 use loader.stdlib_sdri_kernel.{
   IfdDisplay, IfdDebugShow, IfdFmtInt, IfdFmtFloat, IfdFmtZeroPad,
-  interpStrNeedsBuffer, classifyInterpSpecDispatch, interpSpecNeedsAlign, interpSpecNeedsDefaultAlign
+  interpStrNeedsBuffer, classifyInterpSpecDispatch, interpSpecNeedsAlign, interpSpecNeedsDefaultAlign,
+  interpPartCanFuseDirectToBytes, interpBytesPushCanFuse
 }
 use stdlib_sdri.types.{interpFmtKindTag, interpFmtAlignIsNone}
 use ast.{
@@ -42,7 +43,7 @@ use infer.{
 }
 use infer.unify.modulePrefixOf
 use builtins.{isCFnPtrTypedIntrinsic}
-use diag.{formatSpanDiag, formatSpanDiagHint}
+use diag.{diagGetFile, formatSpanDiag, formatSpanDiagHint}
 use core.ir.{
   ClosureSpec, TaggedTerm, CoreArm, JoinContract, JoinSpec,
   Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
@@ -2191,14 +2192,7 @@ def foldPureLitsOpt(parts: List InterpPart): Option String = {
   }
 }
 
-// Unified two-phase single-buffer lowering:
-// 1. Evaluate every interpolated expression `{e1}`, ..., `{ek}` strictly left-to-right into
-//    local bindings BEFORE allocating the mutable `Bytes` buffer (so multi-shot L3 resumptions
-//    never alias or corrupt a shared buffer).
-// 2. Allocate ONE pre-sized `Bytes` buffer and write every static chunk and `Display.fmt` call
-//    left-to-right, guaranteeing O(N) single-buffer allocation and identical `bytesLen(buf)`
-//    semantics across pure, L1, L2, L3, and polymorphic effectful call sites.
-def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPart): TaggedTerm = {
+def interpPartsSummary(parts: List InterpPart): (Bool, Int, Int, Option (Form, Option FmtSpec), Bool) = {
   let hasExpr = cell false;
   let exprCount = cell 0;
   let nonEmptyLitCount = cell 0;
@@ -2215,14 +2209,124 @@ def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPar
     Some((e, None)) -> match schemeBody(e.ty) { TyCon("String") -> true, _ -> false },
     _ -> false,
   };
-  if (!interpStrNeedsBuffer(@hasExpr, @exprCount, @nonEmptyLitCount, singleUnfmtStr)) {
-    if (!@hasExpr) {
+  (@hasExpr, @exprCount, @nonEmptyLitCount, @singleExprOpt, singleUnfmtStr)
+}
+
+def isBuiltinInterpPrimTy(ctx: KCtx, ty: Type): Bool = match ty {
+  TyCon(n) ->
+    !mapContains(ctx.kAdtReg, n)
+    && (n == "Int" || n == "Int32" || n == "Float" || n == "Float32"
+      || n == "Bool" || n == "Char" || n == "String"),
+  _ -> false,
+}
+
+def isBuiltinStdBytesPushFn(ctx: KCtx, directName: String, target: String, calleeTy: Type): Bool =
+  (target == "std.bytes.bytesPushStr" || target == "std.bytes.bytesPushLine")
+  && (match assocLookup(@ctx.kLocalEnv, directName) { None -> true, Some(_) -> false })
+  && !mapContains(ctx.kExterns, target)
+  && mapContains(ctx.kTopDirect, target)
+  && (match mapGet(ctx.kAdtReg, "std.bytes.Bytes") { Some(ai) -> ai.isOpaque, None -> false })
+  && (match calleeTy {
+    TyArr(_, _, Cons(TyCon(bNm), Cons(TyCon("String"), Nil)), retTy) ->
+      (bNm == "std.bytes.Bytes" || bNm == "Bytes")
+      && (match retTy { TyVoid -> true, TyCon("Void") -> true, _ -> false }),
+    _ -> false,
+  })
+
+def tryLowerBytesPushInterpStr(
+  ctx: KCtx,
+  sp: Span,
+  tform: Scheme,
+  directName: String,
+  target: String,
+  calleeTy: Type,
+  args: List Form
+): Option TaggedTerm = match args {
+  Cons(bufForm, Cons(strForm, Nil)) -> match strForm.node {
+    ExInterpStr(parts) -> {
+      let isBuiltinPushFn = isBuiltinStdBytesPushFn(ctx, directName, target, calleeTy);
+      let (hasExpr, exprCount, nonEmptyLitCount, _, singleUnfmtStr) = interpPartsSummary(parts);
+      let needsBuf = interpStrNeedsBuffer(hasExpr, exprCount, nonEmptyLitCount, singleUnfmtStr);
+      let allPartsSafe = all(parts, (p: InterpPart) -> match p {
+        IpLit(_) -> true,
+        IpExpr(e, spOpt) -> {
+          let (hasSpec, kindTag, hasPrec, zeroPad) = match spOpt {
+            None -> (false, 0, false, false),
+            Some(spec) -> (
+              true,
+              interpFmtKindTag(spec.fsKind),
+              match spec.fsPrec { Some(_) -> true, None -> false },
+              spec.fsZeroPad
+            ),
+          };
+          let disp = classifyInterpSpecDispatch(hasSpec, kindTag, hasPrec, zeroPad);
+          interpPartCanFuseDirectToBytes(disp, isBuiltinInterpPrimTy(ctx, schemeBody(e.ty)))
+        },
+      });
+      if (!interpBytesPushCanFuse(isBuiltinPushFn, needsBuf, allPartsSafe)) None
+      else {
+        let bytesTy = TyCon("std.bytes.Bytes");
+        let strTy = TyCon("String");
+        let intTy = TyCon("Int");
+        let bufName = ".fstr_dst_" + intToStr(kUnique(ctx));
+        let bufVar = tmVar(bufForm.pos, bytesTy, bufName);
+        let bufTm = transformForm(ctx, bufForm);
+        // Phase 1: evaluate destination `buf` then every `{e_i}` strictly left-to-right
+        // BEFORE any write mutates `buf` (preserving aliasing, mutation, and L3 multi-shot order).
+        let evalBindsRev: Cell (List (Span, String, Type, TaggedTerm)) = cell Nil;
+        let writeStmtsRev: Cell (List TaggedTerm) = cell Nil;
+        forEach(parts, (p: InterpPart) -> match p {
+          IpLit(s) ->
+            if (strLen(s) > 0) {
+              let sLit = tt(sp, ScmMono(strTy), TmLit(LitStr(s)));
+              writeStmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sLit]), @writeStmtsRev)
+            },
+          IpExpr(e, spOpt) -> {
+            let eTy = schemeBody(e.ty);
+            let eTm = transformForm(ctx, e);
+            let vName = ".fstr_v_" + intToStr(kUnique(ctx));
+            let vVar = tmVar(e.pos, eTy, vName);
+            evalBindsRev <- Cons((e.pos, vName, eTy, eTm), @evalBindsRev);
+            writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+          },
+        });
+        if (target == "std.bytes.bytesPushLine") {
+          writeStmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushByte", [bytesTy, intTy], [bufVar, tmIntLit(sp, 10)]), @writeStmtsRev)
+        };
+        let writes = match listRev(@writeStmtsRev) {
+          Nil -> tmUnit(sp),
+          Cons(single, Nil) -> single,
+          stmts -> tmBlock(sp, tform, stmts),
+        };
+        let withExprs = foldl(@evalBindsRev, writes, (acc, bind) -> {
+          let (bPos, bName, bTy, bTm) = bind;
+          tmLet(bPos, bName, bTy, bTm, acc)
+        });
+        Some(tmLet(bufForm.pos, bufName, bytesTy, bufTm, withExprs))
+      }
+    },
+    _ -> None,
+  },
+  _ -> None,
+}
+
+// Unified two-phase single-buffer lowering:
+// 1. Evaluate every interpolated expression `{e1}`, ..., `{ek}` strictly left-to-right into
+//    local bindings BEFORE allocating the mutable `Bytes` buffer (so multi-shot L3 resumptions
+//    never alias or corrupt a shared buffer).
+// 2. Allocate ONE pre-sized `Bytes` buffer and write every static chunk and `Display.fmt` call
+//    left-to-right, guaranteeing O(N) single-buffer allocation and identical `bytesLen(buf)`
+//    semantics across pure, L1, L2, L3, and polymorphic effectful call sites.
+def lowerInterpStrExpr(ctx: KCtx, sp: Span, tform: Scheme, parts: List InterpPart): TaggedTerm = {
+  let (hasExpr, exprCount, nonEmptyLitCount, singleExprOpt, singleUnfmtStr) = interpPartsSummary(parts);
+  if (!interpStrNeedsBuffer(hasExpr, exprCount, nonEmptyLitCount, singleUnfmtStr)) {
+    if (!hasExpr) {
       // Pure static f-string: fold directly to string literal (zero allocation)
       let folded = match foldPureLitsOpt(parts) { Some(s) -> s, None -> "" };
       tt(sp, tform, TmLit(LitStr(folded)))
     } else {
       // Single String interpolation without format spec: `f"{s}"` == `s` (zero allocation)
-      match @singleExprOpt {
+      match singleExprOpt {
         Some((e, _)) -> transformForm(ctx, e),
         None -> tt(sp, tform, TmLit(LitStr(""))),
       }
@@ -2871,7 +2975,11 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     tmDir(form.pos, tform, "withForeignPtr", stripSchemeModes(callee.ty), transformFormList(ctx, args))
                   } else if (!mapContains(ctx.kGlobalValSet, directName)) {
                     let target = lookupDirectTarget(ctx, directName) ?? directName;
-                    tmDir(form.pos, tform, target, stripSchemeModes(callee.ty), transformFormList(ctx, args))
+                    let cleanCalleeScm = stripSchemeModes(callee.ty);
+                    match tryLowerBytesPushInterpStr(ctx, form.pos, tform, directName, target, schemeBody(cleanCalleeScm), args) {
+                      Some(fused) -> fused,
+                      None -> tmDir(form.pos, tform, target, cleanCalleeScm, transformFormList(ctx, args)),
+                    }
                   } else tt(form.pos, tform, TmApplyCls(transformForm(ctx, callee), transformFormList(ctx, args))),
                 None -> tt(form.pos, tform, TmApplyCls(transformForm(ctx, callee), transformFormList(ctx, args))),
               },
