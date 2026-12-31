@@ -46,7 +46,6 @@ extern ptr def callMtClearContFn(
 // ============================================================================
 
 def gRcCycleBudget(): Cell Int = __rtGlobal("__sdr_rc_cycle_budget")
-def gRcCycleThreshold(): Cell Int = __rtGlobal("__sdr_rc_cycle_threshold")
 def gRcMtCycleBaseThreshold(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_base_thresh")
 def gRcMtCycleHighWater(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_high_water")
 def gRcMtCycleLiveWorkFloor(): Cell Int = __rtGlobal("__sdr_rc_mt_cc_live_work_floor")
@@ -60,19 +59,12 @@ def gRcCycleCfgInited(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_cfg_inited")
 def gRcCycleMtThreshLatch(): Cell Int32 = __rtGlobal("__sdr_rc_cycle_mt_thresh_latch")
 def gRcHooksBound(): Cell Int32 = __rtGlobal("__sdr_rc_hooks_bound")
 
-pub def rcCycleSyncDrainArmed(t: Cell RcThreadState): Void = {
-    let pLen = if (@t.purple_len > 0) @t.purple_len else 0;
-    let nxtWait = @t.cycle_next_wait;
-    let clampedWait =
-        if (nxtWait < 0) 0
-        else if (nxtWait > rcCycleMaxBudget()) rcCycleMaxBudget()
-        else nxtWait;
-    let armed = rcCycleFastDrainArmed(pLen, rcGetCycleThreshold(), clampedWait);
-    let prev = @t.cycle_drain_armed != 0i32;
-    let delta = rcCycleDrainArmedDelta(prev, armed);
-    if (delta != 0) {
-        t.cycle_drain_armed <- if (armed) 1i32 else 0i32;
-        let _ = __rtAtomicFetchAdd(gRcCycleDrainPending(), if (delta > 0) 1i32 else -1i32, rcOrdRelease());
+pub def rcCycleSyncDrainArmed(t: Cell RcThreadState): Void =
+    rcCycleSyncDrainArmedWithThresh(t, rcGetCycleThreshold())
+
+def rcCycleLatchMtDrainOnce(): Void = {
+    if (__rtAtomicFetchAdd(gRcCycleMtThreshLatch(), 1i32, rcOrdAcqRel()) == 0i32) {
+        let _ = __rtAtomicFetchAdd(gRcCycleDrainPending(), 1i32, rcOrdRelease());
         ()
     }
 }
@@ -140,7 +132,7 @@ pub def rcGetCycleBudget(): Int = {
 
 pub def rcGetCycleThreshold(): Int = {
     rcCycleEnsureConfig();
-    rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()))
+    rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdAcquire()))
 }
 
 pub extern "rc_register_conc_cycle_hook" def rt_rc_register_conc_cycle_hook(fnOpt: Option Ptr): Void = {
@@ -1988,10 +1980,14 @@ pub extern "rc_collect_cycles" def rt_rc_collect_cycles(): Int = {
 
 pub extern "rc_set_cycle_budget" def rt_rc_set_cycle_budget(budget: Int): Void = {
     rcCycleEnsureConfig();
-    let oldThresh = rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()));
-    let oldBudget = rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()));
+    let oldThresh = rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdAcquire()));
     let newBudget = rcCycleBudgetClamp(budget);
-    __rtAtomicStore(gRcCycleBudget(), newBudget, rcOrdRelaxed());
+    let oldBudget = for () {
+        let curRaw = __rtAtomicLoad(gRcCycleBudget(), rcOrdAcquire());
+        if (__rtAtomicCas(gRcCycleBudget(), curRaw, newBudget, rcOrdAcqRel(), rcOrdAcquire())) {
+            rcCycleBudgetClamp(curRaw)
+        } else continue()
+    };
     match @tlsRcThreadState() {
         Some(t) -> {
             let curNew =
@@ -2016,15 +2012,22 @@ pub extern "rc_cycle_budget" def rt_rc_cycle_budget(): Int =
 
 pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int): Void = {
     rcCycleEnsureConfig();
-    let oldThresh = rcCycleThresholdClamp(__rtAtomicLoad(gRcCycleThreshold(), rcOrdRelaxed()));
-    let oldBudget = rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdRelaxed()));
+    let oldBudget = rcCycleBudgetClamp(__rtAtomicLoad(gRcCycleBudget(), rcOrdAcquire()));
     let newThresh = rcCycleThresholdClamp(threshold);
-    __rtAtomicStore(gRcCycleThreshold(), newThresh, rcOrdRelaxed());
-    if (newThresh < oldThresh && __rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()) > 0i32) {
-        if (__rtAtomicFetchAdd(gRcCycleMtThreshLatch(), 1i32, rcOrdRelaxed()) == 0i32) {
-            let _ = __rtAtomicFetchAdd(gRcCycleDrainPending(), 1i32, rcOrdRelease());
-            ()
-        }
+    let actualPrev = for () {
+        let curRaw = __rtAtomicLoad(gRcCycleThreshold(), rcOrdAcquire());
+        let cur = rcCycleThresholdClamp(curRaw);
+        let mtActivePre = __rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()) > 0i32;
+        if (rcCycleThreshShouldLatchMt(cur, newThresh, mtActivePre)) {
+            rcCycleLatchMtDrainOnce()
+        };
+        if (__rtAtomicCas(gRcCycleThreshold(), curRaw, newThresh, rcOrdAcqRel(), rcOrdAcquire())) {
+            cur
+        } else continue()
+    };
+    let mtActivePost = __rtAtomicLoad(gRcMtActiveCount(), rcOrdAcquire()) > 0i32;
+    if (rcCycleThreshShouldLatchMt(actualPrev, newThresh, mtActivePost)) {
+        rcCycleLatchMtDrainOnce()
     };
     match @tlsRcThreadState() {
         Some(t) -> {
@@ -2036,7 +2039,7 @@ pub extern "rc_set_cycle_threshold" def rt_rc_set_cycle_threshold(threshold: Int
                 if (@t.cycle_next_wait < 0) 0
                 else if (@t.cycle_next_wait > rcCycleMaxBudget()) rcCycleMaxBudget()
                 else @t.cycle_next_wait;
-            let (nextNew, nextWait) = rcCycleReconfigStep(oldThresh, oldBudget, newThresh, oldBudget, curNew, curWait);
+            let (nextNew, nextWait) = rcCycleReconfigStep(actualPrev, oldBudget, newThresh, oldBudget, curNew, curWait);
             t.purple_new_since_cc <- nextNew;
             t.cycle_next_wait <- nextWait;
             rcCycleSyncDrainArmed(t)
