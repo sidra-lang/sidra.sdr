@@ -11,7 +11,7 @@
 //      `pcoTypeAllowsEqRefl`. Zero float reflexivity or trichotomy rewrites.
 //   4. Fail-closed soundness gate (bottom-up Tarjan SCC via `call_graph.foldScc`): rejects
 //      cycles, `assume`, `ExternDef`, indirect calls, non-verified user callees, and
-//      unmodeled globals; derives ALL summary facts strictly from the body (never trusting
+//      unmodeled globals; derives ALL summary facts strictly from the body (never relying on
 //      unproved `ensures` text).
 
 use call_graph.foldScc
@@ -46,7 +46,8 @@ use core.pco.kernel.{
   PcoContainerKind, PckFixedLen, PckMutVec, PckMutBytes,
   PcoRetParamRel, PprLt, PprLe, PprGt, PprGe, PprEq,
   pcoCallApplyPlan,
-  pcoShortCircuitDiverges
+  pcoShortCircuitDiverges,
+  pcoCanUnwrapEnsuresWrapper
 }
 use core.facts.env.{
   FactId, factIdRaw, factMapGet, factMapSet,
@@ -67,9 +68,11 @@ use core.facts.scalar.refShlInterval
 // 1. Strict FQN & Pure Intrinsic Recognizers
 // ============================================================================
 
-def isPcoContractMarker(nm: String): Bool =
-  nm == "__sdr_requires" || nm == "__sdr_ensures" || nm == "__sdr_decreases"
-  || nm == "__sdr_invariant" || nm == "__sdr_assert" || nm == "$gs$assert"
+def isPcoContractMarker(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+  !isShadowedBuiltin(nm, fns, externs) && (
+    nm == "__sdr_requires" || nm == "__sdr_ensures" || nm == "__sdr_decreases"
+    || nm == "__sdr_invariant" || nm == "__sdr_assert" || nm == "$gs$assert"
+  )
 
 def isPcoAssumeCall(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
   nm == "$gs$assume" || (nm == "assume" && !isShadowedBuiltin(nm, fns, externs))
@@ -125,11 +128,11 @@ def findOptionCtorTag(adtReg: Map String AdtInfo, ctorName: String): Option (Str
 // 2. Fail-Closed Eligibility, Call-Graph, & Hidden-Requires Scanner
 // ============================================================================
 
-pub def termHasAnyRequires(tm: TaggedTerm): Bool = match tm.tnode {
-  TmApplyDir(vd, _) -> vd.vname == "__sdr_requires",
+pub def termHasAnyRequires(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
+  TmApplyDir(vd, _) -> vd.vname == "__sdr_requires" && !isShadowedBuiltin(vd.vname, fns, externs),
   _ -> {
     let hit = cell false;
-    eachChild(tm, c -> if (!@hit && termHasAnyRequires(c)) hit <- true);
+    eachChild(tm, c -> if (!@hit && termHasAnyRequires(c, fns, externs)) hit <- true);
     @hit
   },
 }
@@ -151,7 +154,7 @@ def scanPcoBodyEligibility(
       let nm = vd.vname;
       if (isPcoAssumeCall(nm, fns, externs)) {
         ineligible <- true
-      } else if (isPcoContractMarker(nm) || isPcoTrapCall(nm, fns, externs)) {
+      } else if (isPcoContractMarker(nm, fns, externs) || isPcoTrapCall(nm, fns, externs)) {
         forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, ineligible))
       } else if (mapContains(externs, nm)) {
         ineligible <- true
@@ -1152,7 +1155,7 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
       });
       if (@anyDiv) divergedAbsVal()
       else if (isPcoTrapCall(nm, ctx.pacFns, ctx.pacExterns)) divergedAbsVal()
-      else if (isPcoContractMarker(nm)) topAbsVal()
+      else if (isPcoContractMarker(nm, ctx.pacFns, ctx.pacExterns)) topAbsVal()
       else {
         let argVals = listRev(@argValsRev);
         let isShad = isShadowedBuiltin(nm, ctx.pacFns, ctx.pacExterns);
@@ -1204,8 +1207,12 @@ pub def analyzePcoProgram(
   externs: Map String ExternDef,
   verifiedFns: Map String Bool,
   origFnNames: Map String String,
-  adtReg: Map String AdtInfo
+  adtReg: Map String AdtInfo,
+  isCheckMode: Bool
 ): Map String VerifiedRetSummary = {
+  let reqMarkerShadowed = isShadowedBuiltin("__sdr_requires", fns, externs);
+  let ensMarkerShadowed = isShadowedBuiltin("__sdr_ensures", fns, externs);
+  let decMarkerShadowed = isShadowedBuiltin("__sdr_decreases", fns, externs);
   // 1. Collect candidate `verified def` top-level functions (zero free vars).
   let candNamesRev: Cell (List String) = cell Nil;
   let candIdx: Map String Int = mapNew();
@@ -1285,10 +1292,10 @@ pub def analyzePcoProgram(
                   pIdx <- pi + 1
                 });
                 let sp = extractFnContractSpec(fd.fnBody);
-                let hasHiddenReqs = termHasAnyRequires(sp.fcsCand);
+                let hasHiddenReqs = termHasAnyRequires(sp.fcsCand, fns, externs);
                 let hasReqs = (match sp.fcsReqs { Cons(_, _) -> true, Nil -> false }) || hasHiddenReqs;
                 let reqsRev: Cell (List PcoReqClause) = cell Nil;
-                let allReqsOk = cell (!hasHiddenReqs);
+                let allReqsOk = cell (!hasHiddenReqs && !reqMarkerShadowed && !decMarkerShadowed);
                 forEach(sp.fcsReqs, ((_, reqExpr)) ->
                   if (@allReqsOk && !extractPcoReqExpr(reqExpr, @entryVarIds, paramCount, fns, externs, origFnNames, adtReg, reqsRev)) {
                     allReqsOk <- false
@@ -1319,7 +1326,13 @@ pub def analyzePcoProgram(
                   pacAdtReg: adtReg,
                   pacSummaries: out,
                 };
-                let resVal = evalPcoAbs(absCtx, @initEnv, sp.fcsValBody);
+                let analysisBody =
+                  if (pcoCanUnwrapEnsuresWrapper(isCheckMode, sp.fcsHasEnsWrapper, len(sp.fcsEnsClauses), ensMarkerShadowed)) {
+                    sp.fcsValBody
+                  } else {
+                    sp.fcsCand
+                  };
+                let resVal = evalPcoAbs(absCtx, @initEnv, analysisBody);
                 let effFact = match (retWOpt, resVal.pavScalar) {
                   (Some(rw), Some(sf)) if (refWidthEqual(sf.rfWidth, rw)) -> refNormalizeFact(sf),
                   (Some(rw), _) -> emptyRefFact(rw),

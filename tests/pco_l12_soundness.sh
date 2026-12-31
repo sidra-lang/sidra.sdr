@@ -14,7 +14,8 @@
 #   6. Layer 2 $pco_fast preservation of ensures, nested patterns, decreases, assert, and eligibility gates.
 #   7. Multi-CGU incremental cache invalidation & SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency.
 #   8. Compound arithmetic / if / match merge call-outcome isolation, short-circuit RHS panic
-#      reachability, and null-pointer-niche ADT tag-check preservation (R1 + CI regressions).
+#      reachability, null-pointer-niche ADT tag-check preservation, and user `let __sdr_res`
+#      / shadowed contract-marker isolation (R1 + R2 + CI regressions).
 #   9. Cold Z3 (--no-cache) proofs + body-only negative mutants for all core.pco.kernel
 #      verified defs, universal bitvector theorems, and 3-induction arg-eval protocol.
 set -eu
@@ -932,6 +933,76 @@ if [ "$NN_OUT" != "0|0" ]; then
     exit 1
 fi
 
+# R2 regression: user-written `let __sdr_res = ...` must never be mistaken for a
+# compiler-synthesized ensures wrapper under either --contracts=erase or --contracts=check.
+cat > "$TMP_DIR/user_sdr_res_match.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+def opaque(x: Int): Int = {
+    let c = cell x;
+    for (i = 0) { if (i < 1) { c <- @c + 0; continue(i + 1) } };
+    @c
+}
+pub verified def chooseMatch(x: Int): Int = {
+    let __sdr_res = if (x > 1) 1 else 2;
+    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }
+}
+pub verified def chooseIf(x: Int): Int = {
+    let __sdr_res = if (x > 1) 1 else 2;
+    if (x == 11) -22 else if (x == 15) -32 else if (x == 3) -1 else if (x == 9) -7 else if (x == 5) -8 else if (x == 6) -9 else -__sdr_res
+}
+pub verified def chooseTag(x: Int): Option Int = {
+    let __sdr_res: Option Int = None;
+    match x { 1 -> Some(1), 2 -> Some(2), 3 -> Some(3), 4 -> Some(4), 5 -> Some(5), 6 -> Some(6), 7 -> Some(7), _ -> __sdr_res }
+}
+pub verified def chooseWithEns(x: Int): Int
+    ensures r -> r < 0
+= {
+    let __sdr_res = if (x > 1) 1 else 2;
+    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }
+}
+def main(): Void = {
+    let v1 = chooseMatch(opaque(7));
+    let v2 = chooseIf(opaque(9));
+    let v3 = match chooseTag(opaque(7)) { None -> 0, Some(v) -> v };
+    let v4 = chooseWithEns(opaque(7));
+    printLn(intToStr(v1) + ":" + intToStr(v1 / 2) + "|" + intToStr(v2) + ":" + intToStr(v2 / 2) + "|" + intToStr(v3) + "|" + intToStr(v4) + ":" + intToStr(v4 / 2))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/usr_res_e$EXE_EXT" "$TMP_DIR/user_sdr_res_match.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/usr_res_c$EXE_EXT" "$TMP_DIR/user_sdr_res_match.sdr"
+UR_E="$(strip_cr "$("$TMP_DIR/usr_res_e$EXE_EXT")")"
+UR_C="$(strip_cr "$("$TMP_DIR/usr_res_c$EXE_EXT")")"
+UR_I="$(strip_cr "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/user_sdr_res_match.sdr")")"
+if [ "$UR_E" != "-7:-3|-7:-3|7|-7:-3" ] || [ "$UR_C" != "-7:-3|-7:-3|7|-7:-3" ] || [ "$UR_I" != "-7:-3|-7:-3|7|-7:-3" ]; then
+    echo "FAIL [user_sdr_res_match]: erase='$UR_E' check='$UR_C' eval='$UR_I' expected='-7:-3|-7:-3|7|-7:-3'" >&2
+    exit 1
+fi
+if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "arm64" ]; then
+    "$SIDRA_BIN" build --no-project --no-cache -O2 --backend=native --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/usr_res_n$EXE_EXT" "$TMP_DIR/user_sdr_res_match.sdr"
+    UR_N="$(strip_cr "$("$TMP_DIR/usr_res_n$EXE_EXT")")"
+    if [ "$UR_N" != "-7:-3|-7:-3|7|-7:-3" ]; then
+        echo "FAIL [user_sdr_res_native]: got='$UR_N' expected='-7:-3|-7:-3|7|-7:-3'" >&2
+        exit 1
+    fi
+fi
+
+cat > "$TMP_DIR/user_sdr_res_check_trap.sdr" << 'EOF'
+use std.str.intToStr
+pub verified def choose(x: Int): Int = {
+    let __sdr_res = if (x > 1) 1 else 2;
+    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }
+}
+pub verified def accept(x: Int): Int
+    requires x > 0
+= 42
+def main(): Void = {
+    let v = choose(7);
+    printLn(intToStr(accept(v)))
+}
+EOF
+expect_check_trap "user_sdr_res_check_trap" "$TMP_DIR/user_sdr_res_check_trap.sdr" "requires violated"
+
 # ---------------------------------------------------------------------------
 # 9. Cold Z3 Proofs + Body-Only Negative Mutants for core.pco.kernel
 # ---------------------------------------------------------------------------
@@ -962,8 +1033,14 @@ mutants = [
     ("call_plan_applies_unsound", "pcoCallApplyPlan",
         "let applySummary = calleeSound && reqsSatisfied;", "let applySummary = reqsSatisfied;"),
     ("erase_strip_ignores_verified", "pcoEraseLeadingRequiresStrip",
-        "!isCheckMode && isVerifiedFn && hasLeadingRequires",
-        "!isCheckMode && hasLeadingRequires"),
+        "!isCheckMode && isVerifiedFn && hasLeadingRequires && !markerShadowed",
+        "!isCheckMode && hasLeadingRequires && !markerShadowed"),
+    ("unwrap_ens_allows_erase_mode", "pcoCanUnwrapEnsuresWrapper",
+        "isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed",
+        "hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed"),
+    ("unwrap_ens_ignores_shape", "pcoCanUnwrapEnsuresWrapper",
+        "isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed",
+        "isCheckMode && ensClauseCount >= 1 && !ensMarkerShadowed"),
     ("expr_outcome_allows_compound", "pcoExprPreservesCallOutcome",
         "PeokCompoundOrMerge -> false,", "PeokCompoundOrMerge -> true,"),
     ("short_circuit_unknown_lhs_diverges", "pcoShortCircuitDiverges",
