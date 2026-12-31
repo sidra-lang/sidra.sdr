@@ -354,6 +354,7 @@ int64_t sdr_sys_rand_seed(void)
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
 #endif
@@ -361,7 +362,11 @@ int64_t sdr_sys_rand_seed(void)
 const char *sdr_sys_host_os(void)
 {
 #if defined(__APPLE__)
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    return "ios";
+#else
     return "macos";
+#endif
 #elif defined(__linux__)
     return "linux";
 #else
