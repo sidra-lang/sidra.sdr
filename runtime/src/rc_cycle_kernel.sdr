@@ -57,6 +57,11 @@ pub def rcCollectActWhite(): Int = 1
 pub def rcCollectActDropMt(): Int = 2
 pub def rcCollectActDropAcyclic(): Int = 3
 
+// Action codes for ST non-zero cyclic drop fast path (`rcCycleDropFastAction`)
+pub def rcDropCycActNone(): Int = 0
+pub def rcDropCycActMarkPurple(): Int = 1
+pub def rcDropCycActCallPossibleRoot(): Int = 2
+
 // Deferred Drop chunk & default budget constants
 pub def rcDropChunkCap(): Int = 512
 pub def rcDropFreeChunkLimit(): Int = 2
@@ -183,6 +188,35 @@ pub verified def rcCycleShouldPushPurple(rcAfterDec: Int, mayCycle: Bool, buffer
         (buffered ==> !r)
         && (r <==> (rcCycleEligibleOnDrop(rcAfterDec, mayCycle) && !buffered))
 = !buffered && rcCycleEligibleOnDrop(rcAfterDec, mayCycle)
+
+// Fast-path decision for ST non-zero decrement (`rc >= 2 -> rc - 1`) on `meta32`
+// and process-wide buffered-drain gate `drainPending` (`@__sdr_rc_cycle_drain_pending != 0`):
+//   - `!may_cycle` -> `None (0)` (no-op)
+//   - `may_cycle && !buffered` -> `CallPossibleRoot (2)` (cold call to enqueue in `purple_buf`)
+//   - `may_cycle && buffered && drainPending` -> `CallPossibleRoot (2)` (cold call so
+//     `rc_possible_root` evaluates `rcCycleShouldTriggerOnBufferedTouch` & drains when due)
+//   - `may_cycle && buffered && !drainPending && color != PURPLE` -> `MarkPurple (1)`
+//     (inline `color <- PURPLE`, 0 calls)
+//   - `may_cycle && buffered && !drainPending && color == PURPLE` -> `None (0)`
+//     (already queued and purple, no drain pending, 0 stores/calls)
+pub verified def rcCycleDropFastAction(meta: Int, drainPending: Bool): Int
+    requires meta >= 0 && meta <= 4294967295
+    ensures r -> r >= 0 && r <= 2
+        && (!rcMetaUnpackMayCycle(meta) ==> r == 0)
+        && ((rcMetaUnpackMayCycle(meta) && (!rcMetaUnpackBufferedK(meta) || drainPending)) <==> r == 2)
+        && ((rcMetaUnpackMayCycle(meta) && rcMetaUnpackBufferedK(meta) && !drainPending && rcMetaUnpackColor(meta) != 1) <==> r == 1)
+        && ((rcMetaUnpackMayCycle(meta) && rcMetaUnpackBufferedK(meta) && !drainPending && rcMetaUnpackColor(meta) == 1) ==> r == 0)
+        && (r == 1 ==> (
+            rcMetaUnpackColor(rcMetaSetColor(meta, 1)) == 1
+            && rcMetaUnpackBufferedK(rcMetaSetColor(meta, 1))
+            && rcMetaUnpackMayCycle(rcMetaSetColor(meta, 1))
+            && rcMetaUnpackSizeClassK(rcMetaSetColor(meta, 1)) == rcMetaUnpackSizeClassK(meta)
+            && rcMetaUnpackDescIdK(rcMetaSetColor(meta, 1)) == rcMetaUnpackDescIdK(meta)
+        ))
+= if ((meta & 512) == 0) 0
+  else if ((meta & 256) == 0 || drainPending) 2
+  else if ((meta & 192) != 64) 1
+  else 0
 
 // Whether `rc_dup` on an ST object needs to reset `PURPLE -> BLACK` (`buffered` preserved).
 pub verified def rcCycleDupShouldClearPurple(rcAfterInc: Int, color: Int): Bool
@@ -413,6 +447,69 @@ pub verified def rcCycleShouldTriggerOnBufferedTouch(
     && dropQLen == 0
     && curLen >= baseThreshold
     && nextWait == 0
+
+// Sound conservative fast-path arming predicate for `@__sdr_rc_cycle_drain_pending`:
+// True whenever the thread/fiber may trigger an automatic pass on a buffered touch
+// (`curLen >= baseThreshold && nextWait == 0`). Strictly implies every triggerable
+// `rcCycleShouldTriggerOnBufferedTouch` state (`shouldTrig ==> armed`).
+pub verified def rcCycleFastDrainArmed(
+    curLen: Int,
+    baseThreshold: Int,
+    nextWait: Int
+): Bool
+    requires curLen >= 0
+    requires baseThreshold >= 1 && baseThreshold <= 1048576
+    requires nextWait >= 0 && nextWait <= 1048576
+    ensures r ->
+        (r <==> (curLen >= baseThreshold && nextWait == 0))
+        && (rcCycleShouldTriggerOnBufferedTouch(curLen, baseThreshold, nextWait, false, false, 0) ==> r)
+        && (curLen < baseThreshold ==> !r)
+        && (nextWait > 0 ==> !r)
+= curLen >= baseThreshold && nextWait == 0
+
+// Atomic delta (`-1`, `0`, or `+1`) applied to `@__sdr_rc_cycle_drain_pending`
+// when a thread's `cycle_drain_armed` bit transitions from `prevArmed` to `nextArmed`.
+pub verified def rcCycleDrainArmedDelta(prevArmed: Bool, nextArmed: Bool): Int
+    ensures r -> r >= -1 && r <= 1
+        && ((prevArmed == nextArmed) <==> r == 0)
+        && ((!prevArmed && nextArmed) <==> r == 1)
+        && ((prevArmed && !nextArmed) <==> r == -1)
+        && ((if (prevArmed) 1 else 0) + r == (if (nextArmed) 1 else 0))
+= if (prevArmed == nextArmed) 0
+  else if (nextArmed) 1
+  else -1
+
+// Conservative multi-thread latch gate when `gRcCycleThreshold` atomically transitions
+// from its actual committed predecessor `actualPrevThresh` to `newThresh` via CAS:
+// Whenever `mtActive` is true and a queue of length `newThresh` with `nextWait == 0`
+// transitions from unarmed under `actualPrevThresh` to armed under `newThresh`
+// (`newThresh < actualPrevThresh`), the process-wide buffered-touch gate MUST latch.
+pub verified def rcCycleThreshShouldLatchMt(
+    actualPrevThresh: Int,
+    newThresh: Int,
+    mtActive: Bool
+): Bool
+    requires actualPrevThresh >= 1 && actualPrevThresh <= 1048576
+    requires newThresh >= 1 && newThresh <= 1048576
+    ensures r ->
+        (!mtActive ==> !r)
+        && (newThresh >= actualPrevThresh ==> !r)
+        && ((mtActive && !rcCycleFastDrainArmed(newThresh, actualPrevThresh, 0)
+             && rcCycleFastDrainArmed(newThresh, newThresh, 0)) ==> r)
+        && (r <==> (mtActive && newThresh < actualPrevThresh))
+= mtActive && newThresh < actualPrevThresh
+
+// Idempotent single-word sticky MT-latch transition on 64-bit `@__sdr_rc_cycle_drain_pending`:
+// Bit 62 (`4611686018427387904`) holds the sticky MT latch while bits [61:0] hold the active
+// armed-thread count. Setting bit 62 guarantees `r > 0` (non-zero fast-path gate) while
+// preserving the exact low-bit armed count `[61:0]`.
+pub verified def rcCycleDrainPendingSetMtLatch(cur: Int): Int
+    requires cur >= 0
+    ensures r -> r > 0
+        && (r & 4611686018427387904) != 0
+        && (r & 4611686018427387903) == (cur & 4611686018427387903)
+        && ((cur & 4611686018427387904) != 0 ==> r == cur)
+= cur | 4611686018427387904
 
 // Single-source-of-truth new-push transition (`rcPossibleRootImpl` + `verify/rc_cycle_pacing_protocol.sdr`):
 // Atomically accounts for one newly buffered root (`purpleLen + 1`, saturated `newSince + 1`)

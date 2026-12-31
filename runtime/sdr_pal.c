@@ -1989,6 +1989,41 @@ void sdr_sha256_compress_blocks(int32_t *state_i32, const uint8_t *data, int64_t
 #endif
 }
 
+void sdr_sha256_oneshot(const uint8_t *data, int64_t len, uint8_t *out32)
+{
+    if (out32 == NULL) return;
+    if (len < 0) len = 0;
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    int64_t full = len / 64;
+    if (full > 0 && data != NULL) {
+        sdr_sha256_compress_blocks((int32_t *)state, data, full);
+    }
+    int64_t rem = len - full * 64;
+    uint8_t pad[128];
+    memset(pad, 0, sizeof(pad));
+    if (rem > 0 && data != NULL) {
+        memcpy(pad, data + full * 64, (size_t)rem);
+    }
+    pad[rem] = 0x80u;
+    int64_t pad_blocks = (rem >= 56) ? 2 : 1;
+    uint64_t bit_len = (uint64_t)len * 8u;
+    uint8_t *len_dst = pad + pad_blocks * 64 - 8;
+    for (int i = 0; i < 8; i++) {
+        len_dst[i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xffu);
+    }
+    sdr_sha256_compress_blocks((int32_t *)state, pad, pad_blocks);
+    for (int i = 0; i < 8; i++) {
+        uint32_t w = state[i];
+        out32[i * 4 + 0] = (uint8_t)(w >> 24);
+        out32[i * 4 + 1] = (uint8_t)(w >> 16);
+        out32[i * 4 + 2] = (uint8_t)(w >> 8);
+        out32[i * 4 + 3] = (uint8_t)(w & 0xffu);
+    }
+}
+
 /* ============================================================================
  * Hardware-Accelerated Castagnoli CRC-32C (RFC 3720, poly 0x82F63B78)
  * 3-way parallel striping (3 x 1024 B) + GF(2) zero-shift combine across:
