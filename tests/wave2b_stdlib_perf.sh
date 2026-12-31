@@ -3,12 +3,14 @@
 #   1. `std.vec` cold OOB helper (`vecOobFail`), cold `!prof` branch weights, and shadowed-`panic` safety.
 #   2. `std.map` interleaved unboxed `MapSlot { msKey, msVal }` layout + single-miss `lookupVal`:
 #      full primitive (`Int -> Int`) and RC-managed (`String -> Option String`) coverage, duplicate-key
-#      update preserves existing `msKey`, and zero `arr.oob_trap` in `lookupVal_Int_Int`.
+#      update preserves existing `msKey`, `mapForEach` callback removal of sibling keys across native,
+#      eval, JS, and WasmGC, and zero `arr.oob_trap` / `sdr_bounds_fail64` in `lookupVal`/`putSlot`/`mapInsertFast`.
 #   3. `std.crc32` hardware-dispatched Castagnoli CRC-32C: RFC 3720 check value, 23 boundary lengths
 #      across scalar/8B/3-way 3072B parallel/GF(2) combine paths, streaming split-chunk parity,
-#      OOB slice trap, native `@sdr_crc32c_update` dispatch IR check, and interpreter fallback parity.
-#   4. Cold Z3 (`--no-cache`) proofs + body-only `error[verify]` negative mutants for all 3 new
-#      stdlib `verified def` kernels (`mapSlotMasked`, `crc32cMask32`, `crc32cRangeValid`).
+#      OOB slice trap, native `call i64 @sdr_crc32c_update(` dispatch IR check, and interpreter fallback parity.
+#   4. Cold Z3 (`--no-cache`) proofs + JSON `refuted` (`unknown == 0`) body-only negative mutants
+#      extracted directly from `stdlib/std/{map,crc32}.sdr` for all 4 new stdlib `verified def` kernels
+#      (`mapSlotMasked`, `mapLaneIsOccupied`, `crc32cMask32`, `crc32cRangeValid`).
 set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
@@ -177,14 +179,69 @@ def get_fn(pat):
     assert m, f"Missing function matching {pat}"
     return m.group(0)
 
-mv = get_fn(r"@__sdr_fn_multiVecRead\(")
-assert "!prof " in mv, "Expected cold !prof branch weight on Vec OOB panic branch"
+oob_fn = get_fn(r"std\.vec\.vecOobFail_Int\(")
+oob_hdr = oob_fn.splitlines()[0]
+for attr in ("cold", "noinline", "noreturn"):
+    assert attr in oob_hdr, f"Expected `{attr}` on vecOobFail_Int header: {oob_hdr}"
 
-lv = get_fn(r"lookupVal_Int_Int")
-assert "arr.oob_trap" not in lv, "Expected zero arr.oob_trap in std.map.lookupVal_Int_Int"
+mv = get_fn(r"@__sdr_fn_multiVecRead\(")
+assert "@__sdr_fn_std.vec.vecOobFail_Int(" in mv, "Expected multiVecRead to call outlined vecOobFail_Int"
+assert "@sdr_panic_len(" not in mv, "Expected zero inlined @sdr_panic_len calls in multiVecRead"
+# Verify the branch guarding each vecOobFail_Int block carries !prof metadata
+oob_blocks = set(re.findall(r"^([A-Za-z0-9_.]+):\n[^\n]*@__sdr_fn_std\.vec\.vecOobFail_Int\(", mv, re.M))
+assert oob_blocks, "Expected at least one OOB basic block calling vecOobFail_Int"
+for blk in oob_blocks:
+    m_br = re.search(r"br i1 [^\n]*label\s*%" + re.escape(blk) + r"(?:,|\s)[^\n]*!prof ", mv)
+    assert m_br, f"Expected !prof branch weight on branch targeting OOB block %{blk}"
+
+for pat in (r"lookupVal_Int_Int", r"putSlot_Int_Int", r"mapInsertFast_Int_Int"):
+    fn_ir = get_fn(pat)
+    assert "arr.oob_trap" not in fn_ir, f"Expected zero arr.oob_trap in {pat}"
+    assert "sdr_bounds_fail64" not in fn_ir, f"Expected zero sdr_bounds_fail64 in {pat}"
 
 print("VEC_MAP_IR_OK")
 PY
+
+# mapForEach callback removing a sibling key in the same 8-lane group must skip
+# the cleared slot across native, eval, JS, and WasmGC without reading cleared MapSlot.
+cat > "$TMP_DIR/map_foreach_del.sdr" << 'EOF'
+use std.map.{Map, mapNew, mapInsert, mapRemove, mapForEach}
+use std.str.intToStr
+
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    mapInsert(m, "a", 1);
+    mapInsert(m, "b", 2);
+    let seen = cell 0;
+    mapForEach(m, (k, _) -> {
+        seen <- @seen + 1;
+        let _ = mapRemove(m, if (k == "a") "b" else "a")
+    });
+    printLn(intToStr(@seen))
+}
+EOF
+
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/map_foreach_del$EXE_EXT" "$TMP_DIR/map_foreach_del.sdr"
+FE_NAT="$(strip_cr "$("$TMP_DIR/map_foreach_del$EXE_EXT")")"
+FE_EVAL="$(strip_cr "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/map_foreach_del.sdr")")"
+if [ "$FE_NAT" != "1" ] || [ "$FE_EVAL" != "1" ]; then
+    echo "FAIL [wave2b1_map_foreach_del]: expected '1' (native='$FE_NAT', eval='$FE_EVAL')" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" build --no-project --no-cache --target js -o "$TMP_DIR/map_foreach_del.mjs" "$TMP_DIR/map_foreach_del.sdr"
+    FE_JS="$(strip_cr "$(node "$TMP_DIR/map_foreach_del.mjs")")"
+    if [ "$FE_JS" != "1" ]; then
+        echo "FAIL [wave2b1_map_foreach_del_js]: expected '1', got '$FE_JS'" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/map_foreach_del_wgc.wasm" "$TMP_DIR/map_foreach_del.sdr"
+    FE_WASM="$(strip_cr "$(node "$TMP_DIR/map_foreach_del_wgc.mjs")")"
+    if [ "$FE_WASM" != "1" ]; then
+        echo "FAIL [wave2b1_map_foreach_del_wasmgc]: expected '1', got '$FE_WASM'" >&2
+        exit 1
+    fi
+fi
 
 # Vec OOB trap test
 cat > "$TMP_DIR/vec_oob.sdr" << 'EOF'
@@ -325,8 +382,8 @@ if ! printf '%s' "$CRC_NATIVE" | grep -q "^CRC32_OK:3808858755:"; then
     echo "FAIL [wave2b1_crc32_native]: got '$CRC_NATIVE'" >&2
     exit 1
 fi
-if ! grep -q "@sdr_crc32c_update" "$TMP_DIR/crc32_test.ll"; then
-    echo "FAIL [wave2b1_crc32_ir]: expected native hardware dispatch call @sdr_crc32c_update in LLVM IR" >&2
+if ! grep -q "call i64 @sdr_crc32c_update(" "$TMP_DIR/crc32_test.ll"; then
+    echo "FAIL [wave2b1_crc32_ir]: expected native hardware dispatch instruction 'call i64 @sdr_crc32c_update(' in LLVM IR" >&2
     exit 1
 fi
 
@@ -375,8 +432,9 @@ if [ "$OOB_RC" -eq 0 ] || printf '%s' "$OOB_OUT" | grep -q "SHOULD_NOT_REACH"; t
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Cold Z3 proofs + body-only `error[verify]` negative mutants for all 3
-#    new stdlib `verified def` kernels (`mapSlotMasked`, `crc32cMask32`, `crc32cRangeValid`).
+# 3. Cold Z3 proofs + JSON `refuted` (`unknown == 0`) body-only negative mutants
+#    extracted directly from `stdlib/std/{map,crc32}.sdr` for all 4 new stdlib
+#    `verified def` kernels (`mapSlotMasked`, `mapLaneIsOccupied`, `crc32cMask32`, `crc32cRangeValid`).
 # ---------------------------------------------------------------------------
 VERIFY_STATUS="SKIP"
 if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
@@ -385,95 +443,110 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
     "$SIDRA_BIN" verify --no-cache std.crc32 >/dev/null
 
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
-import pathlib, subprocess, sys
+import json, pathlib, re, subprocess, sys
 
 sidra_bin = sys.argv[1]
 tmp_dir = pathlib.Path(sys.argv[2])
 
-map_kernel_src = """
-pub verified def mapSlotMasked(slot: Int, cap: Int): Int
-    requires cap >= 1
-    ensures r -> 0 <= r && r < cap && r == (slot & (cap - 1))
-= slot & (cap - 1)
-"""
+def extract_kernel(path, fn_name):
+    txt = pathlib.Path(path).read_text(encoding="utf-8")
+    m = re.search(
+        r"^pub verified def " + re.escape(fn_name) + r"\b.*?(?=\n\n|\Z)",
+        txt,
+        re.M | re.S,
+    )
+    assert m, f"Could not extract `pub verified def {fn_name}` from {path}"
+    return m.group(0) + "\n"
 
-crc_kernel_src = """
-pub verified def crc32cMask32(x: Int): Int
-    ensures r -> 0 <= r && r <= 4294967295 && r == (x & 4294967295)
-= x & 4294967295
-
-pub verified def crc32cRangeValid(totalLen: Int, off: Int, count: Int): Bool
-    ensures r ->
-        (r <==> (totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count))
-        && (r ==> (off + count >= off && off + count <= totalLen))
-        && ((totalLen < 0 || off < 0 || count < 0 || off > totalLen || count > totalLen) ==> !r)
-= totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count
-"""
+map_slot_src = extract_kernel("stdlib/std/map.sdr", "mapSlotMasked")
+map_lane_src = extract_kernel("stdlib/std/map.sdr", "mapLaneIsOccupied")
+crc_mask_src = extract_kernel("stdlib/std/crc32.sdr", "crc32cMask32")
+crc_range_src = extract_kernel("stdlib/std/crc32.sdr", "crc32cRangeValid")
 
 def check_mutant(name, src, old, new, fn_name):
-    assert old in src, f"[{name}] pattern not found: {old!r}"
+    assert old in src, f"[{name}] pattern not found: {old!r}\nsrc:\n{src}"
     mutated = src.replace(old, new, 1)
     assert mutated != src, f"[{name}] mutation was a no-op"
     mfile = tmp_dir / f"mut_{name}.sdr"
-    mfile.write_text(mutated)
-    cmd = [sidra_bin, "verify", "--no-cache", "--no-project", "--fn", fn_name, str(mfile)]
+    mfile.write_text(mutated, encoding="utf-8")
+    cmd = [sidra_bin, "verify", "--no-cache", "--no-project", "--json", "--fn", fn_name, str(mfile)]
     res = subprocess.run(cmd, capture_output=True, text=True)
-    combined = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode == 0 or "error[verify]" not in combined:
+    if res.returncode == 0:
+        raise AssertionError(f"Mutant {name} unexpectedly succeeded!\nstdout={res.stdout}\nstderr={res.stderr}")
+    data = json.loads(res.stdout)
+    obs = data.get("obligations", [])
+    refuted = [o for o in obs if o.get("verdict") == "refuted"]
+    if data.get("ok") is not False or data.get("unknown", 0) != 0 or not refuted:
         raise AssertionError(
-            f"Mutant {name} was NOT rejected by Z3 with error[verify]!\n"
-            f"rc={res.returncode}\n{combined}"
+            f"Mutant {name} did not produce clean Z3 refutation (unknown must be 0)!\n"
+            f"data={json.dumps(data, indent=2)}"
         )
 
 # 1. std.map mapSlotMasked (2 mutants)
 check_mutant(
     "map_slot_masked_wrong_mask",
-    map_kernel_src,
+    map_slot_src,
     "= slot & (cap - 1)",
     "= slot & cap",
     "mapSlotMasked",
 )
 check_mutant(
     "map_slot_masked_unmasked",
-    map_kernel_src,
+    map_slot_src,
     "= slot & (cap - 1)",
     "= slot",
     "mapSlotMasked",
 )
 
-# 2. std.crc32 crc32cMask32 (2 mutants)
+# 2. std.map mapLaneIsOccupied (2 mutants)
+check_mutant(
+    "map_lane_occupied_match_deleted",
+    map_lane_src,
+    "= ((ctrlWord >>> (lane << 3)) & 128) != 0",
+    "= ((ctrlWord >>> (lane << 3)) & 255) != 0",
+    "mapLaneIsOccupied",
+)
+check_mutant(
+    "map_lane_occupied_wrong_shift",
+    map_lane_src,
+    "= ((ctrlWord >>> (lane << 3)) & 128) != 0",
+    "= ((ctrlWord >>> (lane << 2)) & 128) != 0",
+    "mapLaneIsOccupied",
+)
+
+# 3. std.crc32 crc32cMask32 (2 mutants)
 check_mutant(
     "crc32_mask31",
-    crc_kernel_src,
+    crc_mask_src,
     "= x & 4294967295",
     "= x & 2147483647",
     "crc32cMask32",
 )
 check_mutant(
     "crc32_unmasked",
-    crc_kernel_src,
+    crc_mask_src,
     "= x & 4294967295",
     "= x",
     "crc32cMask32",
 )
 
-# 3. std.crc32 crc32cRangeValid (2 mutants)
+# 4. std.crc32 crc32cRangeValid (2 mutants)
 check_mutant(
     "crc32_range_ignore_neg_off",
-    crc_kernel_src,
+    crc_range_src,
     "= totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count",
     "= totalLen >= 0 && count >= 0 && off <= totalLen - count",
     "crc32cRangeValid",
 )
 check_mutant(
     "crc32_range_overflow_add",
-    crc_kernel_src,
+    crc_range_src,
     "= totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count",
     "= totalLen >= 0 && off >= 0 && count >= 0 && off + count <= totalLen",
     "crc32cRangeValid",
 )
 
-print("Z3_WAVE2B1_MUTANTS_OK (3 kernels, 6 mutants refuted)")
+print("Z3_WAVE2B1_MUTANTS_OK (4 kernels, 8 mutants refuted, unknown=0)")
 PY
     VERIFY_STATUS="PASS"
 fi
