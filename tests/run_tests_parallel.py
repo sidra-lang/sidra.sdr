@@ -258,7 +258,7 @@ def main():
             r"blocking|embed|noalloc|write.?barrier|safepoint|card.?table|symlink|junction|"
             r"cache.?governance|c_sources|thinlto|response\.rsp|pal|partabulate|immarray|"
             r"thread|mutex|socket|tcp|udp|mmap)\b"
-            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|114|122|128|139|140|161|1611|1612|1613|1614|1615|1616|1617|1618|168|173|177|178|183|1243)\."
+            r"|^# (?:3|5|8|9|14|19|20|21|22|25|26|28|29|33|34|35|36|37|38|41|414|89|114|122|128|139|140|161|1612|1613|1614|1615|1616|1617|1618|168|173|177|178|183|1243)\."
             r")",
             re.IGNORECASE,
         )
@@ -559,7 +559,6 @@ def main():
             "# 115. ": 13000,   # 26.3s
             "# 173. ": 13000,   # 25.5s
             "# 137. ": 13000,   # sidra test --filter matrix
-            "# 1616. ": 13000,  # rc_implicit_local_elim.sh (split from #161)
             "# 30. ": 12000,    # 24.2s
             "# 101. ": 12000,   # 24.2s
             "# 4. ": 11500,     # 23.1s

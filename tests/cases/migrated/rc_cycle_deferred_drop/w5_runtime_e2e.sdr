@@ -1,0 +1,740 @@
+// @mode: run
+// @flags: -O2 --no-cache
+// @expect-stdout: W5_OK
+
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGet}
+use std.conc.{MVar, mvarEmpty, mvarPut, mvarTake, mvarRead, Chan, chanNew, chanSend, chanRecv, fiberSpawn, fiberAwait, fiberYield, isInFiber}
+use sys.ffi.{foreignAlloc}
+use sys.time.{monotonicMs}
+use sys.rc
+
+data CycCell {
+    tag: Int,
+    peer: Cell (Option CycCell),
+    ext: Option ForeignPtr,
+}
+
+data SharedAnchorNode {
+    sid: Int,
+    peer: Cell (Option SharedAnchorNode),
+    parent: Option SharedAnchorNode,
+}
+
+data CycArrNode {
+    label: String,
+    kids: MutArray (Option CycArrNode),
+}
+
+data GraphNode {
+    gid: Int,
+    edges: Vec GraphNode,
+}
+
+data ClsHolder {
+    base: Int,
+    f: Cell (Option (Int -> Int)),
+    ext: Option ForeignPtr,
+}
+
+data DeepList {
+    DNil,
+    DCons(Int, DeepList),
+}
+
+data DeepTree {
+    DLeaf(Int),
+    DBranch(DeepTree, DeepTree),
+}
+
+data MVarRing {
+    rid: Int,
+    next: MVar (Option MVarRing),
+}
+
+data ChanRing {
+    cid: Int,
+    ch: Chan (Option ChanRing),
+}
+
+def makeOneDeadSelf(k: Int): Void = {
+    let a = CycCell { tag: k, peer: cell None, ext: None };
+    a.peer <- Some(a)
+}
+
+def makeOneMarkedHead(): Void = {
+    let h = CycCell { tag: 9999, peer: cell None, ext: Some(foreignAlloc(16384)) };
+    h.peer <- Some(h)
+}
+
+def makeSelfCellCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let a = CycCell { tag: i, peer: cell None, ext: Some(foreignAlloc(1024)) };
+            let b = CycCell { tag: i + 1, peer: cell None, ext: Some(foreignAlloc(1024)) };
+            a.peer <- Some(b);
+            b.peer <- Some(a);
+            continue(i + 1)
+        }
+    }
+}
+
+def makeMutArrayCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let arrA: MutArray (Option CycArrNode) = arrayNew(2, None);
+            let arrB: MutArray (Option CycArrNode) = arrayNew(2, None);
+            let a = CycArrNode { label: "A" + intToStr(i), kids: arrA };
+            let b = CycArrNode { label: "B" + intToStr(i), kids: arrB };
+            arraySet(arrA, 0, Some(b));
+            arraySet(arrA, 1, Some(a));
+            arraySet(arrB, 0, Some(a));
+            continue(i + 1)
+        }
+    }
+}
+
+def makeVecGraphCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let g1 = GraphNode { gid: i * 2, edges: vecNew() };
+            let g2 = GraphNode { gid: i * 2 + 1, edges: vecNew() };
+            vecPush(g1.edges, g2);
+            vecPush(g2.edges, g1);
+            continue(i + 1)
+        }
+    }
+}
+
+def makeClosureCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let k = i;
+            let h = ClsHolder { base: k, f: cell None, ext: Some(foreignAlloc(512)) };
+            let cl = (x: Int) -> match @h.f {
+                Some(_) -> x + h.base + k,
+                None -> x + k,
+            };
+            h.f <- Some(cl);
+            continue(k + 1)
+        }
+    }
+}
+
+def makeLiveAndDeadMixed(): CycCell = {
+    // Live cycle returned to caller (must survive collection intact!)
+    let liveA = CycCell { tag: 777, peer: cell None, ext: Some(foreignAlloc(256)) };
+    let liveB = CycCell { tag: 888, peer: cell None, ext: None };
+    liveA.peer <- Some(liveB);
+    liveB.peer <- Some(liveA);
+    // Dead cycles that share no live external root
+    makeSelfCellCycles(25);
+    liveA
+}
+
+def makeMtMVarCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let m1: MVar (Option MVarRing) = mvarEmpty();
+            let m2: MVar (Option MVarRing) = mvarEmpty();
+            let r1 = MVarRing { rid: i * 2, next: m1 };
+            let r2 = MVarRing { rid: i * 2 + 1, next: m2 };
+            mvarPut(m1, Some(r2));
+            mvarPut(m2, Some(r1));
+            continue(i + 1)
+        }
+    }
+}
+
+def makeMtChanCycles(count: Int): Void = {
+    for (i = 0) {
+        if (i < count) {
+            let c1: Chan (Option ChanRing) = chanNew(4);
+            let c2: Chan (Option ChanRing) = chanNew(4);
+            let r1 = ChanRing { cid: i * 2, ch: c1 };
+            let r2 = ChanRing { cid: i * 2 + 1, ch: c2 };
+            let _ = chanSend(c1, Some(r2));
+            let _ = chanSend(c2, Some(r1));
+            continue(i + 1)
+        }
+    }
+}
+
+def buildDeepList(n: Int): DeepList = {
+    let acc = for (acc = DNil, i = 0) {
+        if (i < n) {
+            let acc = DCons(i, acc);
+            continue(acc, i + 1)
+        } else acc
+    };
+    acc
+}
+
+def buildDeepTree(depth: Int): DeepTree = {
+    // Skewed left spine of length `depth` (would instantly overflow C stack if dropped recursively!)
+    let t = for (t = DLeaf(0), i = 0) {
+        if (i < depth) {
+            let t = DBranch(t, DLeaf(i));
+            continue(t, i + 1)
+        } else t
+    };
+    t
+}
+
+def dropInScope(n: Int): Int = {
+    let xs = buildDeepList(n);
+    match xs {
+        DNil -> 0,
+        DCons(h, _) -> h,
+    }
+}
+
+def dropTreeInScope(n: Int): Int = {
+    let tr = buildDeepTree(n);
+    match tr {
+        DLeaf(v) -> v,
+        DBranch(_, _) -> n,
+    }
+}
+
+def main(): Void = {
+    // 0. Check `sys.rc` tuning APIs & defaults
+    if (sys.rc.dropStepBudget() != 1024) panic("unexpected default dropStepBudget");
+    if (sys.rc.cycleBudget() != 256) panic("unexpected default cycleBudget");
+    if (sys.rc.cycleThreshold() != 1024) panic("unexpected default cycleThreshold");
+    sys.rc.setCycleBudget(16);
+    if (sys.rc.cycleBudget() != 16) panic("cycleBudget did not update");
+    sys.rc.setCycleThreshold(64);
+    if (sys.rc.cycleThreshold() != 64) panic("cycleThreshold did not update");
+
+    // 1. Pinned handle smoke via `sys.rc`
+    let h = sys.rc.pin("hello-rc");
+    if (!sys.rc.isValid(h) || sys.rc.deref(h) != "hello-rc" || sys.rc.pinnedCount() != 1) {
+        panic("sys.rc pin/deref failed")
+    };
+    sys.rc.unpin(h);
+    if (sys.rc.isValid(h) || sys.rc.pinnedCount() != 0) panic("sys.rc unpin failed");
+
+    // 2. ST Cycles: Cell + ForeignPtr, MutArray, Vec Graph, Closure cycles -> 0 leak!
+    sys.rc.trim();
+    let baseLive = sys.rc.liveBytes();
+    let baseExt = sys.rc.externalLiveBytes();
+
+    makeSelfCellCycles(40);
+    makeMutArrayCycles(30);
+    makeVecGraphCycles(30);
+    makeClosureCycles(30);
+    let reclaimedSt = sys.rc.collectCycles();
+    sys.rc.trim();
+    if (reclaimedSt <= 0) panic("expected ST cycle reclamation > 0");
+    if (sys.rc.externalLiveBytes() != baseExt) {
+        panic("ST cycle ForeignPtr leaked: " + intToStr(sys.rc.externalLiveBytes() - baseExt))
+    };
+    if (sys.rc.liveBytes() != baseLive) {
+        panic("ST cycle heap leaked bytes: " + intToStr(sys.rc.liveBytes() - baseLive))
+    };
+
+    // 3. Live cycle preservation alongside dead cycle reclamation (with partial budget!)
+    let liveNode = makeLiveAndDeadMixed();
+    sys.rc.setCycleBudget(8);
+    let _ = sys.rc.collectCycles();
+    let checkTag = match @liveNode.peer {
+        Some(p) -> p.tag,
+        None -> -1,
+    };
+    if (liveNode.tag != 777 || checkTag != 888) panic("live cycle corrupted during collection!");
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    // `liveNode` is now dead after its last use above; collect it before snapshotting `mtBase`.
+    let _ = sys.rc.collectCycles();
+
+    // 4. MT Side-Table Cycles (`MVar` <-> `MVar` and `Chan` <-> `Chan`) + live `MVar` preserved
+    let liveM: MVar Int = mvarEmpty();
+    mvarPut(liveM, 42);
+    sys.rc.trim();
+    let mtBase = sys.rc.liveBytes();
+    makeMtMVarCycles(15);
+    makeMtChanCycles(15);
+    let reclaimedMt = sys.rc.collectCycles();
+    sys.rc.trim();
+    let mtAfter = sys.rc.liveBytes();
+    if (reclaimedMt <= 0) panic("expected MT side-table cycle reclamation > 0");
+    if (mvarRead(liveM) != 42) panic("live MVar corrupted by MT cycle collector!");
+    if (mtAfter != mtBase) {
+        panic("MT cycle heap leaked bytes: " + intToStr(mtAfter - mtBase))
+    };
+
+    // 5. Real-time bounded deferred drop (`setDropStepBudget(32)`) + explicit `drainDrops`
+    sys.rc.trim();
+    let ddBase = sys.rc.liveBytes();
+    sys.rc.setDropStepBudget(32);
+    if (sys.rc.dropStepBudget() != 32) panic("dropStepBudget did not update to 32");
+    let headVal = dropInScope(10000);
+    if (headVal != 9999) panic("bad deep list head");
+    let pend1 = sys.rc.pendingDropCount();
+    if (pend1 <= 0) panic("expected pendingDropCount > 0 after bounded drop of 10k list with budget=32");
+    let drained1 = sys.rc.drainDrops(500);
+    if (drained1 != 500) panic("expected drainDrops(500) == 500, got " + intToStr(drained1));
+    let _ = sys.rc.drainDrops(0);
+    if (sys.rc.pendingDropCount() != 0) panic("expected pendingDropCount == 0 after full drain");
+    sys.rc.trim();
+    if (sys.rc.liveBytes() != ddBase) {
+        panic("bounded drop leaked bytes: " + intToStr(sys.rc.liveBytes() - ddBase))
+    };
+
+    // 6. 1,000,000-node deep list & 300,000-node skewed deep tree drop -> 0 stack overflow!
+    sys.rc.setDropStepBudget(1024);
+    let millionHead = dropInScope(1000000);
+    if (millionHead != 999999) panic("1M list head mismatch");
+    let treeOk = dropTreeInScope(300000);
+    if (treeOk != 300000) panic("300k skewed tree mismatch");
+    sys.rc.trim();
+    if (sys.rc.liveBytes() != ddBase) {
+        panic("1M deep drop leaked bytes: " + intToStr(sys.rc.liveBytes() - ddBase))
+    };
+
+    // 7. Credit-proportional RSS stability: 80 rounds of 5,000-node list churn without manual `trim()`
+    let peakLive = for (r = 0, peakLive = 0) {
+        if (r < 80) {
+            let _ = dropInScope(5000);
+            let cur = sys.rc.liveBytes();
+            let peakLive = if (cur > peakLive)  cur else peakLive;
+            continue(r + 1, peakLive)
+        } else peakLive
+    };
+    // 5000 * 24B = 120 KB; with credit-proportional catchup, peak must stay tiny (< 4 MB, never 10 MB+ drift!)
+    if (peakLive > 4194304) {
+        panic("credit-proportional stepping drifted: peakLive=" + intToStr(peakLive))
+    };
+    sys.rc.trim();
+
+    // 8. Adaptive Fair-FIFO ST Cycle Collector Regressions (anti-thrash with wall-clock bound,
+    //    strictly discriminating FIFO vs LIFO test, dead-cycle RC heap + external ForeignPtr
+    //    boundedness, P1-1 Fiber yield & idempotent setter progress preservation, and P1-2
+    //    strict `takeN <= budget` first-trigger incremental enforcement):
+    // 8a. Large live connected cyclic graph (6,000 nodes) + hot tail working-set churn
+    //     under BOTH default `(1024, 256)` AND tight `(32, 8)` with explicit elapsed-time upper bound!
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    let gNodes: Vec GraphNode = vecNew();
+    for (gi = 0) {
+        if (gi < 6000) {
+            vecPush(gNodes, GraphNode { gid: gi, edges: vecNew() });
+            continue(gi + 1)
+        }
+    };
+    let gRootOpt = vecGet(gNodes, 0);
+    for (gj = 0) {
+        if (gj < 6000) {
+            match (vecGet(gNodes, gj), vecGet(gNodes, (gj + 1) % 6000), gRootOpt) {
+                (Some(cur), Some(nxt), Some(rt)) -> {
+                    vecPush(cur.edges, nxt);
+                    vecPush(cur.edges, rt)
+                },
+                _ -> (),
+            };
+            continue(gj + 1)
+        }
+    };
+    let hotSum = cell 0;
+    let t8aStart = monotonicMs();
+    for (hr = 0) {
+        if (hr < 1500) {
+            for (hi = 5700) {
+                if (hi < 6000) {
+                    match vecGet(gNodes, hi) {
+                        Some(nd) -> { hotSum <- @hotSum + nd.gid },
+                        None -> (),
+                    };
+                    continue(hi + 1)
+                }
+            };
+            continue(hr + 1)
+        }
+    };
+    let t8aDefaultMs = monotonicMs() - t8aStart;
+    if (@hotSum <= 0 || t8aDefaultMs > 3000) {
+        panic("8a default live-graph thrashing detected: hotSum=" + intToStr(@hotSum) + " ms=" + intToStr(t8aDefaultMs))
+    };
+    // Repeat with tight budget=8, threshold=32 to ensure adaptive pacing prevents live-graph thrashing too
+    sys.rc.setCycleBudget(8);
+    sys.rc.setCycleThreshold(32);
+    let t8aTightStart = monotonicMs();
+    for (hr2 = 0) {
+        if (hr2 < 400) {
+            for (hi = 5700) {
+                if (hi < 6000) {
+                    match vecGet(gNodes, hi) {
+                        Some(nd) -> { hotSum <- @hotSum + nd.gid },
+                        None -> (),
+                    };
+                    continue(hi + 1)
+                }
+            };
+            continue(hr2 + 1)
+        }
+    };
+    let t8aTightMs = monotonicMs() - t8aTightStart;
+    if (t8aTightMs > 3000) {
+        panic("8a tight-budget live-graph thrashing detected: ms=" + intToStr(t8aTightMs))
+    };
+    match vecGet(gNodes, 5999) {
+        Some(lastNd) if (lastNd.gid == 5999 && vecLen(lastNd.edges) == 2) -> (),
+        _ -> panic("8a live cyclic graph corrupted during adaptive pacing"),
+    };
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+
+    // 8b. Strictly discriminating FIFO vs LIFO fairness test (`threshold=32, budget=8`):
+    //     Insert 1 marked dead self-cycle (carrying a 16 KiB ForeignPtr) at index 0,
+    //     verify it is still queued at `purpleCount == 1` and `purpleCount == 31` after 30
+    //     live tail entries, then trigger ONE 8-root partial pass on entry #32:
+    //       - FIFO pops `[0..7]` -> head dead cycle reclaimed (`extBytes == extBase`), tail 24 remain!
+    //       - LIFO pops `[24..31]` -> head dead cycle stranded (`extBytes == extBase + 16384`) -> FAIL!
+    sys.rc.trim();
+    sys.rc.setCycleBudget(8);
+    sys.rc.setCycleThreshold(32);
+    let extBase8b = sys.rc.externalLiveBytes();
+    makeOneMarkedHead();
+    let headQ = sys.rc.purpleCount();
+    if (headQ < 1 || headQ > 2 || sys.rc.externalLiveBytes() != extBase8b + 16384) {
+        panic("8b head dead cycle not buffered before tail pushes: purple=" + intToStr(headQ) + " extDelta=" + intToStr(sys.rc.externalLiveBytes() - extBase8b))
+    };
+    let liveTail8b: MutArray (Option CycCell) = arrayNew(32, None);
+    for (ti = 0) {
+        if (sys.rc.purpleCount() < 31 && ti < 31) {
+            let c = CycCell { tag: ti, peer: cell None, ext: None };
+            c.peer <- Some(c);
+            arraySet(liveTail8b, ti, Some(c));
+            continue(ti + 1)
+        }
+    };
+    if (sys.rc.purpleCount() != 31 || sys.rc.externalLiveBytes() != extBase8b + 16384) {
+        panic("8b unexpected pre-trigger state: purple=" + intToStr(sys.rc.purpleCount()) + " extDelta=" + intToStr(sys.rc.externalLiveBytes() - extBase8b))
+    };
+    // Next push hits threshold=32 and triggers a single `budget = 8` pass:
+    // FIFO pops indices `[0..7]` (reclaiming head dead cycle -> `extDelta == 0`, leaving 24 buffered);
+    // old LIFO pops `[24..31]` (stranding head dead cycle -> `extDelta == 16384` -> FAIL!).
+    makeOneDeadSelf(9000);
+    if (sys.rc.externalLiveBytes() != extBase8b) {
+        panic("8b FIFO starvation: head dead cycle at index 0 was NOT reclaimed on partial budget=8 pass! purple=" + intToStr(sys.rc.purpleCount()) + " extDelta=" + intToStr(sys.rc.externalLiveBytes() - extBase8b))
+    };
+    if (sys.rc.purpleCount() != 24) {
+        panic("8b expected 24 tail entries remaining after budget=8 FIFO pop, got " + intToStr(sys.rc.purpleCount()))
+    };
+    match arrayGet(liveTail8b, 0) {
+        Some(n) if (n.tag == 0) -> (),
+        _ -> panic("8b liveTail8b corrupted"),
+    };
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    sys.rc.trim();
+
+    // 8c. Dead-cycle automatic RC-heap & ForeignPtr-external boundedness (zero backoff on pure dead cycles):
+    //     20,000 dead 2-node cycles (each holding 2x 1 KiB ForeignPtr) created WITHOUT manual `collectCycles()`/`trim()`.
+    let cycBeforeDead = sys.rc.cyclesCollectedCount();
+    let (deadHeapPeak, deadExtPeak) = for (deadHeapPeak = 0, deadExtPeak = 0, di = 0) {
+        if (di < 100) {
+            makeSelfCellCycles(200);
+            let curHeap = sys.rc.liveBytes();
+            let curExt = sys.rc.externalLiveBytes();
+            let deadHeapPeak = if (curHeap > deadHeapPeak)  curHeap else deadHeapPeak;
+            let deadExtPeak = if (curExt > deadExtPeak)  curExt else deadExtPeak;
+            continue(deadHeapPeak, deadExtPeak, di + 1)
+        } else (deadHeapPeak, deadExtPeak)
+    };
+    let cycAfterDead = sys.rc.cyclesCollectedCount();
+    if (cycAfterDead - cycBeforeDead < 10000) {
+        panic("8c automatic dead-cycle reclamation stalled: reclaimed=" + intToStr(cycAfterDead - cycBeforeDead))
+    };
+    if (deadHeapPeak > 8388608 || deadExtPeak > 8388608) {
+        panic("8c dead-cycle automatic memory drifted: deadHeapPeak=" + intToStr(deadHeapPeak) + " deadExtPeak=" + intToStr(deadExtPeak))
+    };
+    sys.rc.trim();
+
+    // 8d. P1-1 regressions: Real M:N Fiber `fiberSpawn`/`fiberYield()` (`isInFiber() == true`)
+    //     and idempotent `setCycleBudget`/`setCycleThreshold` MUST preserve BOTH
+    //     `purple_new_since_cc` and adaptive `cycle_next_wait` across yields & reconfigs!
+    let checkFiberYieldProgress = (th: Int, bg: Int, rounds: Int) -> {
+        let fib = fiberSpawn(() -> {
+            if (!isInFiber()) {
+                panic("8d checkFiberYieldProgress did not execute inside a real Fiber!")
+            };
+            sys.rc.trim();
+            sys.rc.setCycleThreshold(th);
+            sys.rc.setCycleBudget(bg);
+            let baseC = sys.rc.cyclesCollectedCount();
+            for (i = 0) {
+                if (i < rounds) {
+                    makeOneDeadSelf(i);
+                    fiberYield();
+                    continue(i + 1)
+                }
+            };
+            let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+            let qLen = sys.rc.purpleCount();
+            let manRec = sys.rc.collectCycles();
+            let expectAuto = rounds - (th - bg);
+            if (autoRec != expectAuto || qLen != (th - bg) || manRec != (th - bg)) {
+                panic("8d fiberYield lost cycle progress: auto=" + intToStr(autoRec) + " expect=" + intToStr(expectAuto) + " qLen=" + intToStr(qLen))
+            };
+            autoRec
+        });
+        fiberAwait(fib)
+    };
+    let _ = checkFiberYieldProgress(32, 8, 256);
+    let _ = checkFiberYieldProgress(1024, 256, 2048);
+    // Same-value setter calls every iteration MUST NOT zero accumulated progress
+    sys.rc.trim();
+    sys.rc.setCycleThreshold(32);
+    sys.rc.setCycleBudget(8);
+    let baseIdem = sys.rc.cyclesCollectedCount();
+    for (ii = 0) {
+        if (ii < 256) {
+            makeOneDeadSelf(ii);
+            sys.rc.setCycleBudget(8);
+            sys.rc.setCycleThreshold(32);
+            continue(ii + 1)
+        }
+    };
+    if (sys.rc.cyclesCollectedCount() - baseIdem != 232 || sys.rc.purpleCount() != 24) {
+        panic("8d idempotent setter stalled auto collection: auto=" + intToStr(sys.rc.cyclesCollectedCount() - baseIdem) + " qLen=" + intToStr(sys.rc.purpleCount()))
+    };
+    // Deterministic queue-length proof that BOTH real `fiberYield()` AND same-value setters
+    // preserve adaptive `cycle_next_wait > 1` after scanning a surviving live self-cycle (`T=1, B=1`):
+    //   - `collectCycles()` scans the live self-cycle -> sets `cycle_next_wait >= 4`.
+    //   - After `fiberYield()` (mode 1) or same-value setters (mode 2), pushing 1 dead self-cycle
+    //     MUST NOT trigger (`purpleCount() == 1`, whereas losing `cycle_next_wait` would trigger -> `0`).
+    let checkAdaptiveWaitPreserved = (sameSetterMode: Bool) -> {
+        let fib = fiberSpawn(() -> {
+            if (!isInFiber()) {
+                panic("8d checkAdaptiveWaitPreserved did not execute inside a real Fiber!")
+            };
+            sys.rc.trim();
+            sys.rc.setCycleThreshold(32);
+            sys.rc.setCycleBudget(8);
+            let roots: MutArray (Option CycCell) = arrayNew(1, None);
+            let live = CycCell { tag: 42, peer: cell None, ext: None };
+            live.peer <- Some(live);
+            arraySet(roots, 0, Some(live));
+            let acc = cell 0;
+            match arrayGet(roots, 0) {
+                Some(n) -> { acc <- @acc + n.tag },
+                None -> panic("8d live root missing before scan"),
+            };
+            let preQ = sys.rc.purpleCount();
+            if (preQ < 1) {
+                panic("8d live self-cycle not buffered before scan: preQ=" + intToStr(preQ))
+            };
+            sys.rc.setCycleThreshold(1);
+            sys.rc.setCycleBudget(1);
+            let _ = sys.rc.collectCycles();
+            if (sameSetterMode) {
+                sys.rc.setCycleBudget(1);
+                sys.rc.setCycleThreshold(1)
+            } else {
+                fiberYield()
+            };
+            makeOneDeadSelf(777);
+            let qAfter = sys.rc.purpleCount();
+            if (qAfter != 1) {
+                panic("8d adaptive cycle_next_wait lost (sameSetter=" + (if (sameSetterMode) "true" else "false") + "): qAfter=" + intToStr(qAfter))
+            };
+            let _ = sys.rc.collectCycles();
+            match arrayGet(roots, 0) {
+                Some(n) if (n.tag == 42 && @acc == 42) -> n.tag,
+                _ -> panic("8d live root corrupted"),
+            }
+        });
+        fiberAwait(fib)
+    };
+    let _ = checkAdaptiveWaitPreserved(false);
+    let _ = checkAdaptiveWaitPreserved(true);
+
+    // 8e. P1-2 regressions: automatic first-trigger MUST strictly obey `takeN <= budget`!
+    let checkFirstTriggerBudget = (th: Int, bg: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let baseC = sys.rc.cyclesCollectedCount();
+        for (i = 0) {
+            if (i < th - 1) {
+                makeOneDeadSelf(i);
+                continue(i + 1)
+            }
+        };
+        if (sys.rc.cyclesCollectedCount() - baseC != 0 || sys.rc.purpleCount() != th - 1) {
+            panic("8e pre-trigger mismatch for T=" + intToStr(th) + " B=" + intToStr(bg))
+        };
+        makeOneDeadSelf(th);
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let remQ = sys.rc.purpleCount();
+        let expect = if (th < bg) th else bg;
+        if (autoRec != expect || remQ != th - expect) {
+            panic("8e first-trigger violated budget for T=" + intToStr(th) + " B=" + intToStr(bg) + ": got auto=" + intToStr(autoRec) + " expect=" + intToStr(expect) + " remQ=" + intToStr(remQ))
+        };
+        let _ = sys.rc.collectCycles();
+        ()
+    };
+    checkFirstTriggerBudget(32, 8);
+    checkFirstTriggerBudget(1024, 256);
+    checkFirstTriggerBudget(32, 1);
+    checkFirstTriggerBudget(1, 1);
+    checkFirstTriggerBudget(32, 32);
+
+    // 8f. Mixed live+dead 65,536-round regression (`T=1/B=1`, `T=32/B=1`, `T=32/B=8`):
+    //     Keep 1 reachable live self-cycle read every round + create 1 dead self-cycle every round.
+    //     Tracks BOTH full-run peak `peakQ` (every iteration!) and final `endQ` to ensure
+    //     Drain Mode keeps `purpleCount()` strictly bounded without violating `takeN <= budget`.
+    let checkMixedLiveDeadBounded = (th: Int, bg: Int, maxAllowedQ: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let roots: MutArray (Option CycCell) = arrayNew(1, None);
+        let live = CycCell { tag: 42, peer: cell None, ext: None };
+        live.peer <- Some(live);
+        arraySet(roots, 0, Some(live));
+        let _ = sys.rc.collectCycles();
+        let acc = cell 0;
+        let baseC = sys.rc.cyclesCollectedCount();
+        let peakQ = for (i = 0, peakQ = 0) {
+            if (i < 65536) {
+                match arrayGet(roots, 0) {
+                    Some(n) -> { acc <- @acc + n.tag },
+                    None -> panic("8f mixed live root missing"),
+                };
+                makeOneDeadSelf(i);
+                let q = sys.rc.purpleCount();
+                let peakQ = if (q > peakQ)  q else peakQ;
+                continue(i + 1, peakQ)
+            } else peakQ
+        };
+        let endQ = sys.rc.purpleCount();
+        if (peakQ > maxAllowedQ || endQ > maxAllowedQ) {
+            panic("8f mixed workload backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " peakQ=" + intToStr(peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedQ))
+        };
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let manualRec = sys.rc.collectCycles();
+        if (@acc != 42 * 65536) {
+            panic("8f mixed acc mismatch")
+        };
+        if (autoRec < 65536 - maxAllowedQ || manualRec > maxAllowedQ) {
+            panic("8f mixed reclaim mismatch for T=" + intToStr(th) + " B=" + intToStr(bg) + " auto=" + intToStr(autoRec) + " manual=" + intToStr(manualRec))
+        };
+        match arrayGet(roots, 0) {
+            Some(n) if (n.tag == 42) -> (),
+            _ -> panic("8f mixed live root lost"),
+        }
+    };
+    checkMixedLiveDeadBounded(1, 1, 32);
+    checkMixedLiveDeadBounded(32, 1, 128);
+    checkMixedLiveDeadBounded(32, 8, 128);
+
+    // 8g. Shared live-root regression (`shared_default` / `shared`):
+    //     1 long-lived self-cycle `root`; every round allocates a dead self-cycle `x` with
+    //     `x.parent = Some(root)` (so each batch touches `root` in `ScanBlack` while reclaiming
+    //     all dead `x` via `CollectWhite`). Amortized `excessLive = max(0, scanBlack - 4 * freed)`
+    //     MUST keep `peakQ` and `endQ` strictly bounded (zero linear drift at default `1024/256`
+    //     as well as `1/1`, `32/1`, `32/8`!).
+    let makeDeadWithSharedAnchor = (n: Int, anchor: SharedAnchorNode) -> {
+        let x = SharedAnchorNode { sid: n, peer: cell None, parent: Some(anchor) };
+        x.peer <- Some(x)
+    };
+    let checkSharedLiveRootBounded = (th: Int, bg: Int, rounds: Int, maxAllowedQ: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let root = SharedAnchorNode { sid: 42, peer: cell None, parent: None };
+        root.peer <- Some(root);
+        let _ = sys.rc.collectCycles();
+        let baseC = sys.rc.cyclesCollectedCount();
+        let peakQ = for (i = 0, peakQ = 0) {
+            if (i < rounds) {
+                makeDeadWithSharedAnchor(i, root);
+                let q = sys.rc.purpleCount();
+                let peakQ = if (q > peakQ)  q else peakQ;
+                continue(i + 1, peakQ)
+            } else peakQ
+        };
+        let endQ = sys.rc.purpleCount();
+        if (peakQ > maxAllowedQ || endQ > maxAllowedQ) {
+            panic("8g shared-root backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " peakQ=" + intToStr(peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedQ))
+        };
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let manualRec = sys.rc.collectCycles();
+        if (autoRec + manualRec != rounds || manualRec > maxAllowedQ) {
+            panic("8g shared-root reclaim mismatch for T=" + intToStr(th) + " B=" + intToStr(bg) + " auto=" + intToStr(autoRec) + " manual=" + intToStr(manualRec))
+        };
+        match @root.peer {
+            Some(n) if (n.sid == 42) -> (),
+            _ -> panic("8g shared live root lost"),
+        }
+    };
+    checkSharedLiveRootBounded(1024, 256, 65536, 1032);
+    checkSharedLiveRootBounded(1, 1, 16384, 8);
+    checkSharedLiveRootBounded(32, 1, 16384, 40);
+    checkSharedLiveRootBounded(32, 8, 16384, 40);
+
+    // 8h. Fixed shared live-chain regression (`fixed.sdr` — wait-matched adaptive batch size):
+    //     Keep a fixed live chain of `depth` self-cycles (`parent` linked); every round allocates
+    //     a dead self-cycle pointing to the chain head. Covers adjacent `D <= B` and `D > B`
+    //     points across `T=1/B=1` (`depth=1,2,3`), `T=32/B=8` (`depth=16,20`), and
+    //     `T=1024/B=256` (`depth=512,640`), verifying full-run `peakQ` and `endQ` stay strictly
+    //     bounded with zero linear drift and intact live chain head!
+    let makeLiveChain = (depth: Int) -> {
+        let first = SharedAnchorNode { sid: 1, peer: cell None, parent: None };
+        first.peer <- Some(first);
+        let top = for (top = first, k = 1) {
+            if (k < depth) {
+                let nxt = SharedAnchorNode { sid: k + 1, peer: cell None, parent: Some(top) };
+                nxt.peer <- Some(nxt);
+                let top = nxt;
+                continue(top, k + 1)
+            } else top
+        };
+        top
+    };
+    let checkFixedLiveChainBounded = (th: Int, bg: Int, depth: Int, rounds: Int, maxAllowedPeak: Int) -> {
+        sys.rc.trim();
+        sys.rc.setCycleThreshold(1048576);
+        let root = makeLiveChain(depth);
+        let _ = sys.rc.collectCycles();
+        sys.rc.setCycleThreshold(th);
+        sys.rc.setCycleBudget(bg);
+        let baseC = sys.rc.cyclesCollectedCount();
+        let peakQ = for (i = 0, peakQ = 0) {
+            if (i < rounds) {
+                makeDeadWithSharedAnchor(i, root);
+                let q = sys.rc.purpleCount();
+                let peakQ = if (q > peakQ)  q else peakQ;
+                continue(i + 1, peakQ)
+            } else peakQ
+        };
+        let endQ = sys.rc.purpleCount();
+        let autoRec = sys.rc.cyclesCollectedCount() - baseC;
+        let manualRec = sys.rc.collectCycles();
+        if (peakQ > maxAllowedPeak || endQ > maxAllowedPeak) {
+            panic("8h fixed live chain backlog drifted for T=" + intToStr(th) + " B=" + intToStr(bg) + " depth=" + intToStr(depth) + " peakQ=" + intToStr(peakQ) + " endQ=" + intToStr(endQ) + " maxAllowed=" + intToStr(maxAllowedPeak))
+        };
+        if (autoRec + manualRec != rounds || manualRec > maxAllowedPeak) {
+            panic("8h fixed live chain reclaim mismatch for T=" + intToStr(th) + " B=" + intToStr(bg) + " depth=" + intToStr(depth) + " auto=" + intToStr(autoRec) + " manual=" + intToStr(manualRec))
+        };
+        match @root.peer {
+            Some(n) if (n.sid == depth) -> (),
+            _ -> panic("8h fixed live chain root corrupted for depth=" + intToStr(depth)),
+        }
+    };
+    checkFixedLiveChainBounded(1, 1, 1, 16384, 16);
+    checkFixedLiveChainBounded(1, 1, 2, 16384, 32);
+    checkFixedLiveChainBounded(1, 1, 3, 16384, 64);
+    checkFixedLiveChainBounded(32, 8, 16, 16384, 128);
+    checkFixedLiveChainBounded(32, 8, 20, 16384, 256);
+    checkFixedLiveChainBounded(1024, 256, 512, 65536, 2048);
+    checkFixedLiveChainBounded(1024, 256, 640, 65536, 4096);
+    sys.rc.setCycleBudget(256);
+    sys.rc.setCycleThreshold(1024);
+    sys.rc.trim();
+
+    printLn("W5_OK")
+}

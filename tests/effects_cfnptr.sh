@@ -81,36 +81,7 @@ run_native() {
 # ============================================================================
 # 1. Positive: Pure program with `GCHandle (() -> Void)` trampolines (objc/juxu pattern)
 # ============================================================================
-cat > "$TMP_DIR/p01_pure_tramp.sdr" <<'EOF'
-use sys.ffi.{fnPtrTyped, fnPtrRaw}
-use sys.gc.{pin, deref, unpin, raw}
-use std.str.intToStr
-
-extern ptr def invoke_tramp0_typed(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
-extern ptr def invoke_tramp1_raw(fp: Ptr, h: Int64, x: Int64): Void
-
-def __tramp0(h: GCHandle (() -> Void)): Void = {
-    let f = deref(h);
-    f()
-}
-
-def __tramp1I64(h: GCHandle (Int64 -> Void), a0: Int64): Void = {
-    let f = deref(h);
-    f(a0)
-}
-
-def main(): Void = {
-    let acc = cell 0;
-    let h0 = pin(() -> acc <- @acc + 10);
-    invoke_tramp0_typed(fnPtrTyped(__tramp0), h0);
-    unpin(h0);
-    let h1 = pin((x: Int64) -> acc <- @acc + x);
-    invoke_tramp1_raw(fnPtrRaw(fnPtrTyped(__tramp1I64)), raw(h1), 32);
-    unpin(h1);
-    printLn(intToStr(@acc))
-}
-EOF
-run_native "p01_pure_tramp" "$TMP_DIR/p01_pure_tramp.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p01_pure_tramp)
 
 # ============================================================================
 # 2. Positive: Effectful program (`keepEffs == true`) with omitted-effect & explicit KEff
@@ -229,47 +200,7 @@ PASS=$((PASS + 1))
 # ============================================================================
 # 3. Positive: Order independence (swapped trampoline order & unordered effect row in extern ptr)
 # ============================================================================
-cat > "$TMP_DIR/p03_order_indep.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.{pin, deref, unpin}
-use std.str.intToStr
-
-effect Log { def log(n: Int): Void }
-effect Ask { def ask(): Int }
-
-extern ptr def invoke_tramp_b(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
-extern ptr def invoke_tramp_a(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
-extern ptr def invoke_handled_pair(fp: CFnPtr ((() -> Int / {Ask, Log}) -> Int), f: () -> Int / {Log, Ask}): Int
-
-def __trampB(h: GCHandle (() -> Void)): Void = {
-    let f = deref(h);
-    f()
-}
-
-def __trampA(h: GCHandle (() -> Void)): Void = {
-    let f = deref(h);
-    f()
-}
-
-def handlePair(f: () -> Int / {Ask, Log}): Int =
-    match f() {
-        effect Ask.ask() -> resume(12),
-        effect Log.log(_) -> resume(()),
-    }
-
-def main(): Void = {
-    let c = cell 0;
-    let hb = pin(() -> c <- @c + 10);
-    let ha = pin(() -> c <- @c + 20);
-    invoke_tramp_b(fnPtrTyped(__trampB), hb);
-    invoke_tramp_a(fnPtrTyped(__trampA), ha);
-    unpin(hb);
-    unpin(ha);
-    let p = invoke_handled_pair(fnPtrTyped(handlePair), () -> { Log.log(1); Ask.ask() });
-    printLn(intToStr(@c + p))
-}
-EOF
-run_native "p03_order_indep" "$TMP_DIR/p03_order_indep.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p03_order_indep)
 
 # ============================================================================
 # 3b. Astra R1 P1 Regressions:
@@ -280,170 +211,30 @@ run_native "p03_order_indep" "$TMP_DIR/p03_order_indep.sdr" "42"
 # ============================================================================
 
 # P1 #1a: all 4 combinations of {Ask, Log} vs {Log, Ask} across target and CFnPtr parameter
-for pair in "Ask, Log|Log, Ask|p04a_al_la" "Ask, Log|Ask, Log|p04b_al_al" "Log, Ask|Log, Ask|p04c_la_la" "Log, Ask|Ask, Log|p04d_la_al"; do
-    t_row="$(printf '%s' "$pair" | cut -d'|' -f1)"
-    fp_row="$(printf '%s' "$pair" | cut -d'|' -f2)"
-    cname="$(printf '%s' "$pair" | cut -d'|' -f3)"
-    cat > "$TMP_DIR/$cname.sdr" <<EOF
-use std.str.intToStr
-use sys.ffi.fnPtrTyped
-effect Ask { def ask(): Int }
-effect Log { def log(): Int }
-extern ptr def invoke(fp: CFnPtr ((() -> Int / {$fp_row}) -> Int), f: () -> Int / {Ask, Log}): Int
-def handled(f: () -> Int / {$t_row}): Int =
-    match f() {
-        effect Ask.ask() -> resume(12),
-        effect Log.log() -> resume(30),
-    }
-def main(): Void = {
-    let p = invoke(fnPtrTyped(handled), () -> Ask.ask() + Log.log());
-    printLn(intToStr(p))
-}
-EOF
-    run_native "$cname" "$TMP_DIR/$cname.sdr" "42"
-done
+# Migrated 4 case(s) to tests/cases/migrated/effects_cfnptr/ (p04a_al_la, p04b_al_al, p04c_la_la, p04d_la_al)
 
 # P1 #1b: open effect row `{Ask | e}` instantiated with `e = {}` must match single closed `Ask`
-cat > "$TMP_DIR/p05_open_row_inst_single.sdr" <<'EOF'
-use std.str.intToStr
-use sys.ffi.fnPtrTyped
-effect Ask { def ask(): Int }
-extern ptr def invoke(fp: CFnPtr ((() -> Int / Ask) -> Int), f: () -> Int / Ask): Int
-def t(f: () -> Int / {Ask | e}): Int / e = match f() { effect Ask.ask() -> resume(42) }
-def main(): Void = printLn(intToStr(invoke(fnPtrTyped(t), () -> Ask.ask())))
-EOF
-run_native "p05_open_row_inst_single" "$TMP_DIR/p05_open_row_inst_single.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p05_open_row_inst_single)
 
 # P1 #2a: parameterized effect carrying higher-order KEff arrow (`Emit (() -> Int / e)`)
-cat > "$TMP_DIR/p06_param_eff_inner_keff.sdr" <<'EOF'
-use std.str.intToStr
-use sys.ffi.fnPtrTyped
-effect Emit a { def emit(x: a): Void }
-extern ptr def invoke_emit(fp: CFnPtr ((() -> Void / Emit (() -> Int)) -> Int), f: () -> Void / Emit (() -> Int)): Int
-def t(f: () -> Void / Emit (() -> Int / e)): Int / {} = {
-    let out = cell 0;
-    match f() {
-        effect Emit.emit(g) -> { out <- @out + 42; let _ = g; resume(()) },
-    };
-    @out
-}
-def main(): Void = {
-    let r = invoke_emit(fnPtrTyped(t), () -> Emit.emit(() -> 1));
-    printLn(intToStr(r))
-}
-EOF
-run_native "p06_param_eff_inner_keff" "$TMP_DIR/p06_param_eff_inner_keff.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p06_param_eff_inner_keff)
 
 # P1 #2b: ADT with KEff parameter (`data Box e`) in a program with ZERO `effect` declarations
-cat > "$TMP_DIR/p07a_box_keff_pure_prog.sdr" <<'EOF'
-use sys.ffi.{fnPtrTyped, fnPtrRaw}
-use sys.gc.{pin, deref, unpin, raw}
-use std.str.intToStr
-data Box e { f: () -> Int / e, x: Int }
-extern ptr def go(fp: Ptr, h: Int64): Int
-def t(h: GCHandle (Box e)): Int / {} = deref(h).x
-def main(): Void = {
-    let b: Box {} = Box { f: () -> 7, x: 42 };
-    let h = pin(b);
-    printLn(intToStr(go(fnPtrRaw(fnPtrTyped(t)), raw(h))));
-    unpin(h)
-}
-EOF
-run_native "p07a_box_keff_pure_prog" "$TMP_DIR/p07a_box_keff_pure_prog.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p07a_box_keff_pure_prog)
 
 # Same `Box e` program WITH an unused `effect Tag` must behave identically
-cat > "$TMP_DIR/p07b_box_keff_with_tag.sdr" <<'EOF'
-use sys.ffi.{fnPtrTyped, fnPtrRaw}
-use sys.gc.{pin, deref, unpin, raw}
-use std.str.intToStr
-effect Tag { def ping(): Void }
-data Box e { f: () -> Int / e, x: Int }
-extern ptr def go(fp: Ptr, h: Int64): Int
-def t(h: GCHandle (Box e)): Int / {} = deref(h).x
-def main(): Void = {
-    let b: Box {} = Box { f: () -> 7, x: 42 };
-    let h = pin(b);
-    printLn(intToStr(go(fnPtrRaw(fnPtrTyped(t)), raw(h))));
-    unpin(h)
-}
-EOF
-run_native "p07b_box_keff_with_tag" "$TMP_DIR/p07b_box_keff_with_tag.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p07b_box_keff_with_tag)
 
 # P1 #3: caller local type variable with the same name `e` must not capture `t`'s bound `KEff` var `e`
-cat > "$TMP_DIR/p08_no_scheme_var_capture.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use std.str.intToStr
-extern ptr def invoke(fp: CFnPtr ((() -> Int) -> Int), f: () -> Int): Int
-def t(f: () -> Int / e): Int / e = f()
-def main(): Void = {
-    let v: e = true;
-    let fp = fnPtrTyped(t);
-    let r = invoke(fp, () -> if (v) 42 else 0);
-    printLn(intToStr(r))
-}
-EOF
-run_native "p08_no_scheme_var_capture" "$TMP_DIR/p08_no_scheme_var_capture.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p08_no_scheme_var_capture)
 
 # Common parameterized effect label unification (closed row order-independence + single open row)
-cat > "$TMP_DIR/p09a_common_param_eff_closed.sdr" <<'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-effect Emit a { def emit(x: a): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkLeft(): Cell (() -> Int / {Emit a, Ask}) = cell (() -> Ask.ask())
-def mkRight(): Cell (() -> Int / {Ask, Emit Int}) = cell (() -> { Emit.emit(12); 30 })
-def runBoth(): Int / {Ask, Emit Int} = {
-    let (c1, c2) = pairSame(mkLeft(), mkRight());
-    (@c1)() + (@c2)()
-}
-def main(): Void = {
-    let acc = cell 0;
-    let res = match runBoth() {
-        effect Ask.ask() -> resume(0),
-        effect Emit.emit(v) -> { acc <- @acc + v; resume(()) },
-    };
-    printLn(intToStr(res + @acc))
-}
-EOF
-run_native "p09a_common_param_eff_closed" "$TMP_DIR/p09a_common_param_eff_closed.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p09a_common_param_eff_closed)
 
-cat > "$TMP_DIR/p09b_common_param_eff_single_open.sdr" <<'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-effect Emit a { def emit(x: a): Void }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mkOpen(): Cell (() -> Int / {Emit a | e}) = cell (() -> 10)
-def mkClosed(): Cell (() -> Int / {Ask, Emit Int}) = cell (() -> { Emit.emit(12); Ask.ask() })
-def runBoth(): Int / {Ask, Emit Int} = {
-    let (c1, c2) = pairSame(mkOpen(), mkClosed());
-    let (c3, c4) = pairSame(mkClosed(), mkOpen());
-    (@c1)() + (@c2)() + (@c3)() + (@c4)()
-}
-def main(): Void = {
-    let acc = cell 0;
-    let res = match runBoth() {
-        effect Ask.ask() -> resume(1),
-        effect Emit.emit(v) -> { acc <- @acc + v; resume(()) },
-    };
-    printLn(intToStr(res + @acc))
-}
-EOF
-run_native "p09b_common_param_eff_single_open" "$TMP_DIR/p09b_common_param_eff_single_open.sdr" "46"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p09b_common_param_eff_single_open)
 
 # R2 P1-2 control: when `e = f = {Ask, Log}` are bound before `{Ask | e} ~ {Log | f}`, both collapse to closed `{Ask, Log}`
-cat > "$TMP_DIR/p09c_r2_p1_2_closed_tails_first.sdr" <<'EOF'
-use std.str.intToStr
-effect Ask { def ask(): Int }
-effect Log { def log(): Int }
-def pairSame(a: x, b: x): (x, x) = (a, b)
-def mka(): (Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / e) -> Int)), Option (CFnPtr ((() -> Int / {Ask | e}) -> Int))) = (None, None, None)
-def mkb(): (Option (CFnPtr ((() -> Int / f) -> Int)), Option (CFnPtr ((() -> Int / {Ask, Log}) -> Int)), Option (CFnPtr ((() -> Int / {Log | f}) -> Int))) = (None, None, None)
-def main(): Void = {
-    let _ = pairSame(mka(), mkb());
-    printLn(intToStr(42))
-}
-EOF
-run_native "p09c_r2_p1_2_closed_tails_first" "$TMP_DIR/p09c_r2_p1_2_closed_tails_first.sdr" "42"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (p09c_r2_p1_2_closed_tails_first)
 
 # ============================================================================
 # 4. Negative checks: effects, rigid KEff, type smuggling, KStar polymorphism, extern boundaries
@@ -459,68 +250,18 @@ run_native "p09c_r2_p1_2_closed_tails_first" "$TMP_DIR/p09c_r2_p1_2_closed_tails
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n03_open_concrete)
 
 # 4d. Attempting to type-annotate fnPtrTyped(tramp) with an effectful CFnPtr signature
-cat > "$TMP_DIR/n04_smuggle_cfnptr.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.deref
-effect Ask { def ask(): Int }
-def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
-def main(): Void = {
-    let _fp: CFnPtr (GCHandle (() -> Void / Ask) -> Void / Ask) = fnPtrTyped(__tramp);
-    ()
-}
-EOF
-expect_check_err "n04_smuggle_cfnptr" "$TMP_DIR/n04_smuggle_cfnptr.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n04_smuggle_cfnptr)
 
 # 4e. Attempting to type-annotate fnPtrTyped(tramp) with an effectful outer arrow
-cat > "$TMP_DIR/n05_smuggle_outer.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.deref
-effect Ask { def ask(): Int }
-def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
-def main(): Void = {
-    let _fp: CFnPtr (GCHandle (() -> Void) -> Void / Ask) = fnPtrTyped(__tramp);
-    ()
-}
-EOF
-expect_check_err "n05_smuggle_outer" "$TMP_DIR/n05_smuggle_outer.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n05_smuggle_outer)
 
 # 4f. Attempting to return CFnPtr carrying a rigid enclosing KEff variable (or instantiate it at Ask)
-cat > "$TMP_DIR/n06a_rigid_eff.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.deref
-def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
-def (Eq a) => badCaller(x: a): CFnPtr (GCHandle (() -> Void / e) -> Void / e) / e = {
-    let _ = x == x;
-    fnPtrTyped(__tramp)
-}
-def main(): Void = ()
-EOF
-expect_check_err "n06a_rigid_eff" "$TMP_DIR/n06a_rigid_eff.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n06a_rigid_eff)
 
-cat > "$TMP_DIR/n06b_inst_eff.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.deref
-effect Ask { def ask(): Int }
-def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
-def badCaller(): CFnPtr (GCHandle (() -> Void / e) -> Void / e) / e = fnPtrTyped(__tramp)
-def main(): Void = {
-    let _fp: CFnPtr (GCHandle (() -> Void / Ask) -> Void / Ask) = match badCaller() { effect Ask.ask() -> resume(1) };
-    ()
-}
-EOF
-expect_check_err "n06b_inst_eff" "$TMP_DIR/n06b_inst_eff.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n06b_inst_eff)
 
 # 4g. Attempting to pass an effectful closure into a typed CFnPtr trampoline call
-cat > "$TMP_DIR/n07_pass_eff_closure.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-use sys.gc.{pin, deref}
-effect Ask { def ask(): Int }
-extern ptr def call_t(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void
-def __tramp(h: GCHandle (() -> Void)): Void = { let f = deref(h); f() }
-def bad(): Void / Ask = call_t(fnPtrTyped(__tramp), pin(() -> { let _ = Ask.ask(); () }))
-def main(): Void = ()
-EOF
-expect_check_err "n07_pass_eff_closure" "$TMP_DIR/n07_pass_eff_closure.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n07_pass_eff_closure)
 
 # 4h. True KStar value-type polymorphism must still be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n08_value_poly)
@@ -529,13 +270,7 @@ expect_check_err "n07_pass_eff_closure" "$TMP_DIR/n07_pass_eff_closure.sdr" "err
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n09_mixed_poly)
 
 # 4j. Parameterized effect with KStar type parameter must be rejected
-cat > "$TMP_DIR/n10_param_eff_kstar.sdr" <<'EOF'
-use sys.ffi.fnPtrTyped
-effect ParamEff a { def emit(x: a): Void }
-def polyParamEff(f: () -> Void / ParamEff a): Void / ParamEff a = f()
-def main(): Void = { let _ = fnPtrTyped(polyParamEff); () }
-EOF
-expect_check_err "n10_param_eff_kstar" "$TMP_DIR/n10_param_eff_kstar.sdr" "error\[(type|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n10_param_eff_kstar)
 
 # 4k. `extern` export performing an unhandled effect must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n11_extern_export_eff)
@@ -546,12 +281,7 @@ expect_check_err "n10_param_eff_kstar" "$TMP_DIR/n10_param_eff_kstar.sdr" "error
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n12b_extern_init_explicit_eff)
 
 # 4m. `extern` import with effect row must be rejected
-cat > "$TMP_DIR/n13_extern_import_eff.sdr" <<'EOF'
-effect Ask { def ask(): Int }
-extern "c_bad" def c_bad(): Void / Ask
-def main(): Void = ()
-EOF
-expect_check_err "n13_extern_import_eff" "$TMP_DIR/n13_extern_import_eff.sdr" "error\[(syntax|effect)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n13_extern_import_eff)
 
 # 4n. `extern ptr` with effectful CFnPtr must be rejected
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n14_extern_ptr_eff)
@@ -587,33 +317,15 @@ expect_check_err "n13_extern_import_eff" "$TMP_DIR/n13_extern_import_eff.sdr" "e
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n21_multi_tail_row)
 
 # 4v. Cross-kind isolation: `Void` (`KStar`) and `{}` / `$EffEmpty` (`KEff`) must never unify
-cat > "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" <<'EOF'
-def bad(): Int / Void = 1
-def main(): Void = ()
-EOF
-expect_check_err "n22_cross_kind_void_in_eff_row" "$TMP_DIR/n22_cross_kind_void_in_eff_row.sdr" "error\[(syntax|type)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n22_cross_kind_void_in_eff_row)
 
-cat > "$TMP_DIR/n23_cross_kind_void_in_keff.sdr" <<'EOF'
-data EffBox e { f: () -> Int / e }
-def bad(b: EffBox Void): Void = ()
-def main(): Void = ()
-EOF
-expect_check_err "n23_cross_kind_void_in_keff" "$TMP_DIR/n23_cross_kind_void_in_keff.sdr" "error\[type\].*[Kk]ind"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n23_cross_kind_void_in_keff)
 
-cat > "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" <<'EOF'
-type PureRow = {}
-def bad(x: PureRow): Void = x
-def main(): Void = ()
-EOF
-expect_check_err "n24_cross_kind_effempty_alias" "$TMP_DIR/n24_cross_kind_effempty_alias.sdr" "error\[(syntax|type)\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n24_cross_kind_effempty_alias)
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n25_cross_kind_void_vs_effempty_hkt)
 
-cat > "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" <<'EOF'
-def bad(x: a, f: () -> Int / a): Void = ()
-def main(): Void = ()
-EOF
-expect_check_err "n26_cross_kind_shared_tyvar" "$TMP_DIR/n26_cross_kind_shared_tyvar.sdr" "error\[type\].*[Kk]ind"
+# Migrated 1 case(s) to tests/cases/migrated/effects_cfnptr/ (n26_cross_kind_shared_tyvar)
 
 # ============================================================================
 # 5. Compiler Invariant: Multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`

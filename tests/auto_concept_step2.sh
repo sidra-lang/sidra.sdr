@@ -49,143 +49,7 @@ assert_eq "unary_chain" "ok" "$("$TMP_DIR/unary_chain$EXE_EXT")"
 #    ModeAdt struct init & update, slot <- sendFn, cell sendFn + overwrite,
 #    polymorphic pick, unannotated HOF, contravariant HOF & ADT, custom auto concepts.
 # ============================================================================
-cat > "$TMP_DIR/positive_e2e.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.control.map
-use std.str.intToStr
-use std.conc.{spawn, await}
-
-pub auto concept Base a {}
-pub auto concept (Base a) => Derived a {}
-pub auto concept Pod a {}
-
-instance !Pod String
-instance !Base String
-
-pub data Handler {
-    run: () -> Int,
-    aux: () -> Int,
-}
-
-pub data Contra a {
-    consume: a -> Int,
-}
-
-def pick(cond: Bool, a: t, b: t): t = if (cond) a else b
-
-def runLocal(f: () -> Int): Int = f()
-
-def callWithSend(hof: (() ->[Send] Int) -> Int): Int = hof(() -> 10)
-def takesAny(f: () -> Int): Int = f()
-
-def useContra(c: Contra (() ->[Send] Int)): Int = (c.consume)(() -> 7)
-
-def testParam(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let c = cell 100;
-    let localFn = () -> @c;
-
-    // 1. Both branch orders of `if` without polluting `sendFn`
-    let f1 = if (cond) sendFn else localFn;
-    let f2 = if (!cond) localFn else sendFn;
-
-    // 2. `match` arms mixing strong & weak (both orders)
-    let f3 = match cond {
-        true -> sendFn,
-        false -> localFn,
-    };
-    let f4 = match cond {
-        true -> localFn,
-        false -> sendFn,
-    };
-
-    // 3. List literals (both orders)
-    let xs1 = [sendFn, localFn];
-    let xs2 = [localFn, sendFn];
-    let ys = map(xs1, g -> g());
-    let _ = map(xs2, g -> g());
-
-    // 4. Option / Result / Tuple
-    let opt = if (cond) Some(sendFn) else Some(localFn);
-    let oVal = match opt {
-        Some(g) -> g(),
-        None -> 0,
-    };
-    let res: Result (() -> Int) String = if (cond) Ok(sendFn) else Ok(localFn);
-    let rVal = match res {
-        Ok(g) -> g(),
-        Err(_) -> 0,
-    };
-    let tup = if (cond) (sendFn, 1) else (localFn, 2);
-    let (tf, _) = tup;
-
-    // 5. `let` weakening & `slot <- sendFn` & `let slot = cell sendFn; slot <- localFn`
-    let weak: () -> Int = sendFn;
-    let slot = cell localFn;
-    slot <- sendFn;
-    let s2 = cell sendFn;
-    s2 <- localFn;
-
-    // 6. Polymorphic `pick` & higher-order `runLocal` & unannotated HOF
-    let p = pick(cond, sendFn, localFn);
-    let rl = runLocal(sendFn);
-    let applyBoth = h -> h(sendFn) + h(localFn);
-    let ab = applyBoth(g -> g());
-
-    // 7. Covariant `ModeAdt` construction, `if`, and record update
-    let sendH = Handler { run: sendFn, aux: () -> 1 };
-    let localH = Handler { run: localFn, aux: () -> 2 };
-    let mixedH = if (cond) sendH else localH;
-    let updH = Handler { ..sendH, aux: localFn };
-    let hVal = (mixedH.run)() + (updH.aux)();
-
-    // 8. `sendFn` and `sendH` remain unpolluted `Send`!
-    let t1 = spawn(sendFn);
-    let t2 = spawn(() -> (sendH.run)());
-    let headY = match ys {
-        Cons(h, _) -> h,
-        Nil -> 0,
-    };
-    f1() + f2() + f3() + f4() + headY + oVal + rVal + tf() + weak() + (@slot)() + (@s2)() + p() + rl + ab + hVal + await(t1) + await(t2)
-}
-
-def testFreshSymmetry(cond: Bool, x) = {
-    let c = cell 5;
-    let localFn = () -> @c;
-    let g = if (cond) x else localFn;
-    await(spawn(x)) + g()
-}
-
-def testPendingField(cond: Bool, f: Handler -> Int): Int = f(Handler { run: () -> 9, aux: () -> 1 })
-
-def testCustomAuto(cond: Bool, dFn: () ->[Derived] Int): Int = {
-    let s = "non-base";
-    let weakFn = () -> strLen(s);
-    let chosen = if (cond) dFn else weakFn;
-    let asBase: () ->[Base] Int = dFn;
-    chosen() + asBase()
-}
-
-def main(): Void = {
-    let r1 = testParam(true, () -> 1);
-    let r2 = testFreshSymmetry(true, () -> 3);
-    let cLocal = cell 2;
-    let localFn = () -> @cLocal;
-    let r3 = testPendingField(true, h -> {
-        let g = if (true) h.run else localFn;
-        g() + await(spawn(h.run))
-    });
-    let r4 = callWithSend(takesAny);
-    let anyContra: Contra (() -> Int) = Contra { consume: f -> f() + 1 };
-    let r5 = useContra(anyContra);
-    let r6 = testCustomAuto(true, () -> 4);
-    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4) + ":" + intToStr(r5) + ":" + intToStr(r6))
-}
-EOF
-assert_check_ok "positive_e2e" "$TMP_DIR/positive_e2e.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/positive_e2e$EXE_EXT" "$TMP_DIR/positive_e2e.sdr"
-out="$("$TMP_DIR/positive_e2e$EXE_EXT")"
-assert_eq "positive_e2e_run" "415:6:18:10:8:8" "$out"
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (positive_e2e_j1, positive_e2e_j4, positive_e2e_run)
 
 # ============================================================================
 # 2. Weak -> Strong Soundness Rejection (MUST FAIL!)
@@ -270,36 +134,7 @@ assert_eq "positive_e2e_run" "415:6:18:10:8:8" "$out"
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_chan_inv_j1, neg_chan_inv_j4)
 
 # 3.15 ImmArray, Task, GCHandle covariance + monomorphic makeSendFn()
-cat > "$TMP_DIR/pos_cov_builtins_mono.sdr" << 'EOF'
-use std.conc.{Task, spawn, await}
-use sys.gc.{pin, deref, unpin}
-
-def makeSendFn(): () ->[Send] Int = () -> 17
-
-def test(cond: Bool): Int = {
-    let c = cell 3;
-    let localFn = () -> @c;
-    let sendFn = makeSendFn();
-    let f = if (cond) sendFn else localFn;
-    let aSend: ImmArray (() ->[Send] Int) = arrayFreeze(arrayNew(1, sendFn));
-    let aLocal: ImmArray (() -> Int) = arrayFreeze(arrayNew(1, localFn));
-    let aMix = if (cond) aSend else aLocal;
-    let hSend = pin(sendFn);
-    let hLocal = pin(localFn);
-    let hMix = if (cond) hSend else hLocal;
-    let v = f() + (immArrayGet(aMix, 0))() + (deref(hMix))() + await(spawn(sendFn)) + await(spawn(immArrayGet(aSend, 0)));
-    unpin(hSend);
-    unpin(hLocal);
-    v
-}
-def main(): Void = {
-    if (test(true) != 85) panic("bad cov builtins") else ()
-}
-EOF
-assert_check_ok "pos_cov_builtins_mono" "$TMP_DIR/pos_cov_builtins_mono.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pos_cov_builtins_mono$EXE_EXT" "$TMP_DIR/pos_cov_builtins_mono.sdr"
-"$TMP_DIR/pos_cov_builtins_mono$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (pos_cov_builtins_mono_j1, pos_cov_builtins_mono_j4, pos_cov_builtins_mono_run)
 
 # 3.16 ImmArray / Task weak -> strong MUST FAIL
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (neg_immarray_weak_to_strong_j1, neg_immarray_weak_to_strong_j4)
@@ -507,28 +342,7 @@ done
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_expcov_bad2_j1, r1_p1_2_expcov_bad2_j4)
 
-cat > "$TMP_DIR/r1_p1_2_onlyc_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-data Box c { fn: () ->[c] Int }
-def join1(cond: Bool, a: Box c1, b: Box c2): Int = {
-    let y = if (cond) a else b;
-    (y.fn)() + await(spawn(a.fn))
-}
-def join2(cond: Bool, a: Box c1, b: Box c2): Int = {
-    let y = if (cond) b else a;
-    (y.fn)() + await(spawn(a.fn))
-}
-def main(): Void = {
-    let x = cell 5;
-    let r1 = join1(true, Box { fn: () -> 2 }, Box { fn: () -> @x });
-    let r2 = join2(false, Box { fn: () -> 2 }, Box { fn: () -> @x });
-    if (r1 + r2 != 8) panic("bad onlyc") else ()
-}
-EOF
-assert_check_ok "r1_p1_2_onlyc_ok" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_2_onlyc_ok$EXE_EXT" "$TMP_DIR/r1_p1_2_onlyc_ok.sdr"
-"$TMP_DIR/r1_p1_2_onlyc_ok$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_onlyc_ok_j1, r1_p1_2_onlyc_ok_j4, r1_p1_2_onlyc_ok_run)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_onlyc_bad_j1, r1_p1_2_onlyc_bad_j4)
 
@@ -593,20 +407,7 @@ if _lt_want_part 2; then
 # ---------------------------------------------------------------------------
 
 # 8.1 Case A: Instantiated higher-kinded constructor in `given` auto-concept constraint
-cat > "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub def (Send (Apply List (() ->[c] Int))) => demo(x: Apply List (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_a_apply_list_bad" "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" "No instance of 'Send'"
-if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_a_apply_list_bad.ll" "$TMP_DIR/r2_p1_a_apply_list_bad.sdr" >/dev/null 2>&1; then
-    echo "FAIL [r2_p1_a_apply_list_bad_ir]: expected -e to reject contradictory pub def" >&2
-    exit 1
-fi
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_list_bad_j1, r2_p1_a_apply_list_bad_j4, r2_p1_a_apply_list_bad_bfail)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_apply_list_pure_ok_j1, r2_p1_a_apply_list_pure_ok_j4)
 
@@ -625,24 +426,7 @@ PASS=$((PASS + 1))
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_a_partial_hkt_cap_bad_j1, r2_p1_a_partial_hkt_cap_bad_j4)
 
 # 8.2 Case B: Specialized positive instance that cannot unify with instantiated field
-cat > "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner Int)
-pub data Outer a { inner: Inner a }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r2_p1_b_spec_pos_inst_bad" "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" "excluded by 'instance !Pod'"
-if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.ll" "$TMP_DIR/r2_p1_b_spec_pos_inst_bad.sdr" >/dev/null 2>&1; then
-    echo "FAIL [r2_p1_b_spec_pos_inst_bad_ir]: expected -e to reject contradictory pub def" >&2
-    exit 1
-fi
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_spec_pos_inst_bad_j1, r2_p1_b_spec_pos_inst_bad_j4, r2_p1_b_spec_pos_inst_bad_bfail)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_b_spec_pos_inst_pure_ok_j1, r2_p1_b_spec_pos_inst_pure_ok_j4)
 
@@ -747,24 +531,7 @@ assert_check_err "r2_dag32_apply_list_overflow" "$TMP_DIR/r2_dag32_apply_list_ov
 # ---------------------------------------------------------------------------
 
 # 9.1 P1-1: Non-linear positive instance (`Pair a a`) must not falsely match disjoint types
-cat > "$TMP_DIR/r3_p1_1_nl_pair_int_bad.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Outer a { field: Pair a Int }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r3_p1_1_nl_pair_int_bad" "$TMP_DIR/r3_p1_1_nl_pair_int_bad.sdr" "excluded by 'instance !Pod'"
-if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/r3_p1_1_nl_pair_int_bad.ll" "$TMP_DIR/r3_p1_1_nl_pair_int_bad.sdr" >/dev/null 2>&1; then
-    echo "FAIL [r3_p1_1_nl_pair_int_bad_ir]: expected -e to reject" >&2
-    exit 1
-fi
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_int_bad_j1, r3_p1_1_nl_pair_int_bad_j4, r3_p1_1_nl_pair_int_bad_bfail)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_list_bool_bad_j1, r3_p1_1_nl_pair_list_bool_bad_j4)
 
@@ -853,7 +620,7 @@ pub def (Send (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): 
 }
 def main(): Void = ()
 EOF
-assert_check_err "r3_p2_1_grow4_overflow" "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" "exceeded expansion limit"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_grow4_overflow_j1, r3_p2_1_grow4_overflow_j4)
 
 cat > "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" << 'EOF'
 data Comp f0 f1 f2 f3 a { val: f3 (f2 (f1 (f0 (a)))) }
@@ -864,7 +631,7 @@ pub def (Send (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): 
 }
 def main(): Void = ()
 EOF
-assert_check_err "r3_p2_1_grow4_via_after_bad" "$TMP_DIR/r3_p2_1_grow4_via_after_bad.sdr" "No instance of 'Send'"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_grow4_via_after_bad_j1, r3_p2_1_grow4_via_after_bad_j4)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p2_1_grow4_via_before_bad_j1, r3_p2_1_grow4_via_before_bad_j4)
 
@@ -961,41 +728,9 @@ if _lt_want_part 3; then
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_a_quad_bad_j1, r4_p1_1_a_quad_bad_j4)
 
 # 10.2 P1-1 B & P1-2: Valid programs with exact positive instance match must compile & run
-cat > "$TMP_DIR/r4_p1_1_b_valid.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Mid a b { m: Pair a (List b) }
-pub data Outer a { o: Mid (List a) a }
-pub def (Pod (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Outer { o: Mid { m: Pair { fst: [() -> 1], snd: [() -> 1] } } }); () }
-EOF
-assert_check_ok "r4_p1_1_b_valid" "$TMP_DIR/r4_p1_1_b_valid.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_1_b_valid$EXE_EXT" "$TMP_DIR/r4_p1_1_b_valid.sdr"
-"$TMP_DIR/r4_p1_1_b_valid$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_1_b_valid_j1, r4_p1_1_b_valid_j4, r4_p1_1_b_valid_run)
 
-cat > "$TMP_DIR/r4_p1_2_valid.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Inner a { item: a }
-instance Pod (Inner (List a))
-pub data Wrap a { inner: Inner a }
-pub data Apply f a { item: f a }
-pub def (Pod (Apply Wrap (List (() ->[c] Int)))) => demo(x: Apply Wrap (List (() ->[c] Int))): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Apply { item: Wrap { inner: Inner { item: [() -> 1] } } }); () }
-EOF
-assert_check_ok "r4_p1_2_valid" "$TMP_DIR/r4_p1_2_valid.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_2_valid$EXE_EXT" "$TMP_DIR/r4_p1_2_valid.sdr"
-"$TMP_DIR/r4_p1_2_valid$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_2_valid_j1, r4_p1_2_valid_j4, r4_p1_2_valid_run)
 
 # 10.3 P1-3: 1/2/4-layer nested partial Apply around Pair T with non-matching vs matching instance
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested1_bad_j1, r4_p1_3_nested1_bad_j4)
@@ -1004,22 +739,7 @@ PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_nested4_bad_j1, r4_p1_3_nested4_bad_j4)
 
-cat > "$TMP_DIR/r4_p1_3_matching_valid.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-pub data Apply f a { item: f a }
-instance Pod (Pair a Int)
-pub def (Pod (Apply (Apply (Pair (() ->[c] Int))) Int)) => demo(x: Apply (Apply (Pair (() ->[c] Int))) Int): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Apply { item: Apply { item: Pair { fst: () -> 1, snd: 1 } } }); () }
-EOF
-assert_check_ok "r4_p1_3_matching_valid" "$TMP_DIR/r4_p1_3_matching_valid.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_p1_3_matching_valid$EXE_EXT" "$TMP_DIR/r4_p1_3_matching_valid.sdr"
-"$TMP_DIR/r4_p1_3_matching_valid$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_matching_valid_j1, r4_p1_3_matching_valid_j4, r4_p1_3_matching_valid_run)
 
 # 10.4 P1-4: Non-regular infinite HKT growth emits fast explicit overflow diagnostic; shallow Via(f a) in both orders rejects normally
 cat > "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" << 'EOF'
@@ -1169,110 +889,16 @@ done
 # ---------------------------------------------------------------------------
 
 # 11.1 P1-1: Large irrelevant constant fields and fields referencing only irrelevant params must not overflow
-cat > "$TMP_DIR/r5_p1_1_const_field_ok.sdr" << 'EOF'
-type T0 = Int
-type T1 = (T0, T0)
-type T2 = (T1, T1)
-type T3 = (T2, T2)
-type T4 = (T3, T3)
-type T5 = (T4, T4)
-type T6 = (T5, T5)
-type T7 = (T6, T6)
-type T8 = (T7, T7)
-type T9 = (T8, T8)
-type T10 = (T9, T9)
-pub data Box a { Empty, Hold((T10, Int)) }
-pub def (Send (Box (() ->[c] Int))) => demo(x: Box (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Empty); () }
-EOF
-assert_check_ok "r5_p1_1_const_field_ok" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_1_const_field_ok$EXE_EXT" "$TMP_DIR/r5_p1_1_const_field_ok.sdr"
-"$TMP_DIR/r5_p1_1_const_field_ok$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_const_field_ok_j1, r5_p1_1_const_field_ok_j4, r5_p1_1_const_field_ok_run)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_phantom_and_const_ok_j1, r5_p1_1_phantom_and_const_ok_j4)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_used_and_const_bad_j1, r5_p1_1_used_and_const_bad_j4)
 
-cat > "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr" << 'EOF'
-type T0 = Int
-type T1 = (T0, T0)
-type T2 = (T1, T1)
-type T3 = (T2, T2)
-type T4 = (T3, T3)
-type T5 = (T4, T4)
-type T6 = (T5, T5)
-type T7 = (T6, T6)
-type T8 = (T7, T7)
-type T9 = (T8, T8)
-pub data Box a b { Empty, Hold((b, b, Int, Int)) }
-pub def (Send (Box (() ->[c] Int) T9)) => demo(x: Box (() ->[c] Int) T9): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = { let _ = demo(Empty); () }
-EOF
-assert_check_ok "r5_p1_1_irrel_param_ok" "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_1_irrel_param_ok$EXE_EXT" "$TMP_DIR/r5_p1_1_irrel_param_ok.sdr"
-"$TMP_DIR/r5_p1_1_irrel_param_ok$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_1_irrel_param_ok_j1, r5_p1_1_irrel_param_ok_j4, r5_p1_1_irrel_param_ok_run)
 
 # 11.2 P1-2: Field-order invariance on finite non-recursive ADTs (31 & 32 variants × both orders × pure & Cell)
-python3 - "$TMP_DIR" << 'PY'
-import sys
-from pathlib import Path
-d = Path(sys.argv[1])
-ts = "type T0 = Int\n" + "".join(f"type T{i} = (T{i-1}, T{i-1})\n" for i in range(1, 10))
-for n in (31, 32):
-    fields = []
-    for i in range(n):
-        bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
-        fields.append(f"P{i}(Pad a (T9, " + ", ".join(bits) + "))")
-    defs = ts + "data Pad a b { Tag }\ndata Noise a { " + ", ".join(fields) + " }\n"
-    for j, fs in enumerate(("noise: Noise a, hit: a", "hit: a, noise: Noise a")):
-        (d / f"r5_p1_2_order{n}_{j}_pure.sdr").write_text(
-            defs + f"data Outer a {{ {fs} }}\n"
-            "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
-            "    let k = 42;\n    () -> k\n}\n"
-            "def main(): Void = { let _ = demo(Outer { noise: P0(Tag), hit: () -> 1 }); () }\n"
-        )
-        (d / f"r5_p1_2_order{n}_{j}_cell.sdr").write_text(
-            defs + f"data Outer a {{ {fs} }}\n"
-            "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
-            "    let k = cell 0;\n    () -> @k\n}\n"
-            "def main(): Void = ()\n"
-        )
-# Also test Pad1 holding field `b` (1-field ADT not using `a`) with 32 variants
-fields32 = []
-for i in range(32):
-    bits = ["Bool" if (i >> j) & 1 else "Int" for j in range(5)]
-    fields32.append(f"P{i}(Pad1 a (T9, " + ", ".join(bits) + "))")
-defs_pad1 = ts + "data Pad1 a b { Tag1(b) }\ndata Noise a { " + ", ".join(fields32) + " }\n"
-for j, fs in enumerate(("noise: Noise a, hit: a", "hit: a, noise: Noise a")):
-    (d / f"r5_p1_2_pad1_32_{j}_cell.sdr").write_text(
-        defs_pad1 + f"data Outer a {{ {fs} }}\n"
-        "pub def (Send (Outer (() ->[c] Int))) => demo(x: Outer (() ->[c] Int)): () ->[c] Int = {\n"
-        "    let k = cell 0;\n    () -> @k\n}\n"
-        "def main(): Void = ()\n"
-    )
-PY
-for n in 31 32; do
-    for j in 0 1; do
-        assert_check_ok "r5_p1_2_order${n}_${j}_pure" "$TMP_DIR/r5_p1_2_order${n}_${j}_pure.sdr"
-        assert_check_err "r5_p1_2_order${n}_${j}_cell" "$TMP_DIR/r5_p1_2_order${n}_${j}_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
-    done
-done
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_2_order32_0_pure$EXE_EXT" "$TMP_DIR/r5_p1_2_order32_0_pure.sdr"
-"$TMP_DIR/r5_p1_2_order32_0_pure$EXE_EXT"
-PASS=$((PASS + 1))
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r5_p1_2_order32_1_pure$EXE_EXT" "$TMP_DIR/r5_p1_2_order32_1_pure.sdr"
-"$TMP_DIR/r5_p1_2_order32_1_pure$EXE_EXT"
-PASS=$((PASS + 1))
-assert_check_err "r5_p1_2_pad1_32_0_cell" "$TMP_DIR/r5_p1_2_pad1_32_0_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
-assert_check_err "r5_p1_2_pad1_32_1_cell" "$TMP_DIR/r5_p1_2_pad1_32_1_cell.sdr" "No instance of 'Send' for non-thread-safe type 'Cell Int'"
+# Migrated 22 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_2_order{31,32}_{0,1}_{pure,cell}_j{1,4}, r5_p1_2_order32_{0,1}_pure_run, r5_p1_2_pad1_32_{0,1}_cell_j{1,4})
 
 # 11.3 P2-1: Overflow diagnostic reports exact budget item/counts and omits illegal positive-instance hint for builtin Send
 python3 - "$SIDRA_BIN" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'PY'
@@ -1311,21 +937,7 @@ PASS=$((PASS + 1))
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_neg_pod_void_wrap_bad_j1, r6_neg_pod_void_wrap_bad_j4)
 
-cat > "$TMP_DIR/r6_pos_pod_void_ok.sdr" << 'EOF'
-pub auto concept Pod a {}
-pub data Wrap a { item: a }
-pub def (Pod (Wrap (() ->[c] Int))) => ok(x: Wrap (() ->[c] Int), u: Void): () ->[c] Int =
-    () -> { let _ = u; 42 }
-def main(): Void = {
-    let f = ok(Wrap { item: () -> 1 }, ());
-    let _ = f();
-    ()
-}
-EOF
-assert_check_ok "r6_pos_pod_void_ok" "$TMP_DIR/r6_pos_pod_void_ok.sdr"
-"$SIDRA_BIN" --no-project --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r6_pos_pod_void_ok$EXE_EXT" "$TMP_DIR/r6_pos_pod_void_ok.sdr"
-"$TMP_DIR/r6_pos_pod_void_ok$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r6_pos_pod_void_ok_j1, r6_pos_pod_void_ok_j4, r6_pos_pod_void_ok_run)
 
 # 12.2 Capturing non-regular exponential `Tree (a, a)` must terminate in milliseconds (no pre-budget blowup)
 cat > "$TMP_DIR/r6_tree_phantom_ok.sdr" << 'EOF'

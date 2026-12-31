@@ -39241,9 +39241,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
 PASS=$((PASS + 1))
 
-# 1611. Pure Perceus Wave R5 Cycle Collection & Bounded Deferred Drop Suite
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_cycle_deferred_drop.sh
-PASS=$((PASS + 1))
+# 1611. Pure Perceus Wave R5 Cycle Collection & Bounded Deferred Drop Suite (migrated to tests/cases/migrated/rc_cycle_deferred_drop/)
 
 # 1612. Pure Perceus RC PR #421 R1 Regressions
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_pr421_r1_regressions.sh
@@ -39366,9 +39364,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/conc_runtime_w5a.sh
 PASS=$((PASS + 1))
 
-# 184. Wave 2b: Complete removal of legacy `ScopedPtr` / `NoScoped` / `RawPtr` / `withAlloca` / `scopedPtr*`
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_wave2b_drop_scoped.sh
-PASS=$((PASS + 1))
+# 184. Wave 2b: Complete removal of legacy `ScopedPtr` / `NoScoped` / `RawPtr` / `withAlloca` / `scopedPtr*` (migrated to tests/suites/modes_wave2b.sdr + tests/cases/migrated/modes_wave2b_drop_scoped/)
 
 # 185. Spec-First Wave 2A: radix Int32 sign extension, div -1 purity, join param pre-shadowing & array alloc overflow guard
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/spec_first_wave2a_arith.sh
@@ -40011,7 +40007,7 @@ if [ "$_CT_SUBSET" = "platform" ]; then
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         CT_SKIP_ARG="--skip-verify"
     fi
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a; do
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop; do
         "$CT_PLAT_BIN" --dir "tests/cases/migrated/$_plat_suite" --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
     done
     "$CT_PLAT_BIN" --dir tests/cases/run --filter stdout_file.sdr --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
@@ -40043,6 +40039,10 @@ PASS=$((PASS + 1))
 
 # 194. Proof-Carrying Optimization (PCO) Layer 1-2 clean architecture (SSA FactId anti-shadowing, strict FQN, IEEE-754 NaN isolation, Cell eval-order, Layer 2 $pco_fast, CGU cache, Z3 mutants)
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/pco_l12_soundness.sh
+PASS=$((PASS + 1))
+
+# 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration)
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
