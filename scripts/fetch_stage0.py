@@ -33,6 +33,16 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
 EXPECTED_PLATFORMS = (
     "darwin-arm64",
     "darwin-x86_64",
@@ -123,37 +133,86 @@ def asset_for_platform(lock: dict, plat: str) -> tuple[str, str, str, str]:
     return repo, tag, filename, expected_sha
 
 
-def expected_stamp(repo: str, tag: str, plat: str, filename: str, sha256: str) -> str:
-    return f"{repo}|{tag}|{plat}|{filename}|{sha256}\n"
-
-
-def stage0_bin_path(dest: Path, plat: str) -> Path:
-    return dest / "bin" / ("sidra.exe" if plat.startswith("windows-") else "sidra")
-
-
-def stage0_rt_path(dest: Path) -> Path:
-    return dest / "lib" / "libsidra_runtime.a"
-
-
-def is_valid_install(dest: Path, stamp: str, plat: str) -> bool:
+def _verify_install_files(dest: Path, expected_meta: dict, plat: str) -> bool:
     stamp_file = dest / STAMP_NAME
-    if not stamp_file.is_file():
+    if not stamp_file.is_file() or stamp_file.is_symlink():
         return False
     try:
-        if stamp_file.read_text(encoding="utf-8") != stamp:
+        actual = json.loads(stamp_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(actual, dict) or actual.get("schema_version") != 1:
+        return False
+    for key in ("repo", "tag", "platform", "file", "archive_sha256"):
+        if actual.get(key) != expected_meta[key]:
             return False
-    except OSError:
+
+    files = actual.get("files")
+    if not isinstance(files, dict):
         return False
 
-    bin_path = stage0_bin_path(dest, plat)
-    rt_path = stage0_rt_path(dest)
-    if not bin_path.is_file() or bin_path.stat().st_size == 0:
+    bin_rel = f"bin/{'sidra.exe' if plat.startswith('windows-') else 'sidra'}"
+    rt_rel = "lib/libsidra_runtime.a"
+    if bin_rel not in files or rt_rel not in files:
         return False
+
+    dest_resolved = dest.resolve()
+    for rel, expected_digest in files.items():
+        if not isinstance(rel, str) or not isinstance(expected_digest, str) or not SHA256_RE.match(expected_digest):
+            return False
+        parts = _validate_relative_parts(rel)
+        if not parts:
+            return False
+        p = dest.joinpath(*parts)
+        if not p.is_file() or p.is_symlink():
+            return False
+        try:
+            if not p.resolve().is_relative_to(dest_resolved):
+                return False
+        except OSError:
+            return False
+        if sha256_file(p) != expected_digest:
+            return False
+
+    bin_path = dest / bin_rel
     if not plat.startswith("windows-") and not os.access(bin_path, os.X_OK):
         return False
-    if not rt_path.is_file() or rt_path.stat().st_size == 0:
-        return False
     return True
+
+
+def _validate_relative_parts(rel_posix: str) -> list[str] | None:
+    if "\x00" in rel_posix:
+        return None
+    if rel_posix.startswith("/") or rel_posix.startswith("//") or re.match(r"^[A-Za-z]:", rel_posix):
+        return None
+    parts = [p for p in rel_posix.split("/") if p]
+    if not parts:
+        return None
+    for p in parts:
+        if p in (".", ".."):
+            return None
+        if re.match(r"^[A-Za-z]:", p):
+            return None
+    return parts
+
+
+def _record_installed_files(staging_dir: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for base, dirs, files in os.walk(staging_dir):
+        dirs.sort()
+        for fn in sorted(files):
+            if fn == STAMP_NAME and Path(base) == staging_dir:
+                continue
+            full = Path(base) / fn
+            if full.is_symlink() or not full.is_file():
+                continue
+            rel = full.relative_to(staging_dir).as_posix()
+            digests[rel] = sha256_file(full)
+    return digests
+
+
+def is_valid_install(dest: Path, expected_meta: dict, plat: str) -> bool:
+    return _verify_install_files(dest, expected_meta, plat)
 
 
 def asset_base_url(repo: str, tag: str) -> str:
@@ -193,34 +252,57 @@ def fetch_text(url: str) -> str:
         return tmp.read_text(encoding="utf-8")
 
 
-def _safe_strip_top(member_name: str) -> str | None:
-    norm = posixpath.normpath(member_name.replace("\\", "/"))
+def stage0_bin_path(dest: Path, plat: str) -> Path:
+    return dest / "bin" / ("sidra.exe" if plat.startswith("windows-") else "sidra")
+
+
+def stage0_rt_path(dest: Path) -> Path:
+    return dest / "lib" / "libsidra_runtime.a"
+
+
+def _safe_strip_top(member_name: str) -> list[str] | None:
+    if "\x00" in member_name:
+        raise SystemExit(f"fetch_stage0.py: refusing NUL byte in archive member '{member_name!r}'")
+    raw = member_name.replace("\\", "/")
+    if raw.startswith("/") or raw.startswith("//") or re.match(r"^[A-Za-z]:", raw):
+        raise SystemExit(f"fetch_stage0.py: refusing absolute archive member '{member_name}'")
+    raw_parts = raw.split("/")
+    if any(p == ".." for p in raw_parts):
+        raise SystemExit(f"fetch_stage0.py: refusing path traversal archive member '{member_name}'")
+    norm = posixpath.normpath(raw)
     while norm.startswith("./"):
         norm = norm[2:]
     if norm in ("", "."):
         return None
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         raise SystemExit(f"fetch_stage0.py: refusing absolute archive member '{member_name}'")
-    parts = norm.split("/")
-    if any(p == ".." for p in parts):
-        raise SystemExit(f"fetch_stage0.py: refusing path traversal archive member '{member_name}'")
-    if len(parts) == 1:
+    parts = [p for p in norm.split("/") if p]
+    if any(p == ".." or re.match(r"^[A-Za-z]:", p) for p in parts):
+        raise SystemExit(f"fetch_stage0.py: refusing unsafe archive member '{member_name}'")
+    if len(parts) <= 1:
         return None
-    return "/".join(parts[1:])
+    stripped = parts[1:]
+    validated = _validate_relative_parts("/".join(stripped))
+    if validated is None:
+        raise SystemExit(f"fetch_stage0.py: refusing unsafe archive member '{member_name}'")
+    return validated
 
 
 def extract_archive_safe(archive: Path, out_dir: Path, plat: str) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive, "r") as zf:
             for info in zf.infolist():
                 unix_mode = (info.external_attr >> 16) & 0o170000
                 if unix_mode == 0o120000:
                     raise SystemExit(f"fetch_stage0.py: refusing symlink in zip archive: '{info.filename}'")
-                rel = _safe_strip_top(info.filename)
-                if rel is None:
+                parts = _safe_strip_top(info.filename)
+                if parts is None:
                     continue
-                target = out_dir.joinpath(*rel.split("/"))
+                target = out_dir.joinpath(*parts)
+                if not target.resolve().is_relative_to(out_resolved):
+                    raise SystemExit(f"fetch_stage0.py: archive member escapes destination: '{info.filename}'")
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                 else:
@@ -232,10 +314,12 @@ def extract_archive_safe(archive: Path, out_dir: Path, plat: str) -> None:
             for member in tf.getmembers():
                 if member.issym() or member.islnk() or member.isdev() or member.isfifo():
                     raise SystemExit(f"fetch_stage0.py: refusing unsafe tar member '{member.name}'")
-                rel = _safe_strip_top(member.name)
-                if rel is None:
+                parts = _safe_strip_top(member.name)
+                if parts is None:
                     continue
-                target = out_dir.joinpath(*rel.split("/"))
+                target = out_dir.joinpath(*parts)
+                if not target.resolve().is_relative_to(out_resolved):
+                    raise SystemExit(f"fetch_stage0.py: archive member escapes destination: '{member.name}'")
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                 elif member.isfile():
@@ -263,52 +347,80 @@ def extract_archive_safe(archive: Path, out_dir: Path, plat: str) -> None:
 
 @contextlib.contextmanager
 def file_lock(lock_path: Path, timeout_sec: float = 300.0):
+    """Process-scoped OS advisory lock released automatically by the kernel on exit."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout_sec
-    fd = None
-    while fd is None:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-        except FileExistsError:
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-                if age > timeout_sec:
-                    lock_path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                continue
-            if time.monotonic() >= deadline:
-                raise SystemExit(f"fetch_stage0.py: timed out waiting for lock '{lock_path}'")
-            time.sleep(0.1)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    locked = False
     try:
+        if fcntl is not None:
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SystemExit(f"fetch_stage0.py: timed out waiting for lock '{lock_path}'")
+                    time.sleep(0.05)
+        elif msvcrt is not None:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SystemExit(f"fetch_stage0.py: timed out waiting for lock '{lock_path}'")
+                    time.sleep(0.05)
+        else:
+            raise SystemExit("fetch_stage0.py: no supported OS file-locking primitive on this platform")
         yield
     finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
         try:
             os.close(fd)
         except OSError:
             pass
-        lock_path.unlink(missing_ok=True)
 
 
 def install_stage0(lock_path: Path, dest: Path, plat: str, *, use_cache: bool, verify_only: bool) -> int:
     lock = load_lock(lock_path)
     repo, tag, filename, expected_sha = asset_for_platform(lock, plat)
-    stamp = expected_stamp(repo, tag, plat, filename, expected_sha)
+    expected_meta = {
+        "schema_version": 1,
+        "repo": repo,
+        "tag": tag,
+        "platform": plat,
+        "file": filename,
+        "archive_sha256": expected_sha,
+    }
 
     if verify_only:
-        if is_valid_install(dest, stamp, plat):
+        if is_valid_install(dest, expected_meta, plat):
             print(f"Stage-0 verified: {tag} ({plat}) at {dest}")
             return 0
-        sys.stderr.write(f"fetch_stage0.py: Stage-0 at '{dest}' is missing or does not match lock '{lock_path}' ({tag}, {plat})\n")
+        sys.stderr.write(f"fetch_stage0.py: Stage-0 at '{dest}' is missing, corrupt, or does not match lock '{lock_path}' ({tag}, {plat})\n")
         return 1
 
-    if is_valid_install(dest, stamp, plat):
+    if is_valid_install(dest, expected_meta, plat):
         return 0
 
     lock_file = dest.parent / f".{dest.name}.lock"
     with file_lock(lock_file):
-        if is_valid_install(dest, stamp, plat):
+        if is_valid_install(dest, expected_meta, plat):
             return 0
 
         cache_dir = default_cache_dir() if use_cache else None
@@ -359,7 +471,14 @@ def install_stage0(lock_path: Path, dest: Path, plat: str, *, use_cache: bool, v
                 shutil.rmtree(staging_dir, ignore_errors=True)
             try:
                 extract_archive_safe(archive_path, staging_dir, plat)
-                (staging_dir / STAMP_NAME).write_text(stamp, encoding="utf-8")
+                stamp_payload = {
+                    **expected_meta,
+                    "files": _record_installed_files(staging_dir),
+                }
+                (staging_dir / STAMP_NAME).write_text(
+                    json.dumps(stamp_payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
 
                 backup_dir = dest.parent / f".{dest.name}.old.{os.getpid()}"
                 if backup_dir.exists():

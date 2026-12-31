@@ -82,9 +82,12 @@ DEV_LTO    ?= 0
 HOST_SIDRA ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(STAGE0_DIR)/bin/sidra$(EXE_EXT)"; fi)
 DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(STAGE0_DIR)/lib/libsidra_runtime.a))
 
+STAGE0_CHECK_CMD   := $(PYTHON) scripts/fetch_stage0.py --lock $(BOOTSTRAP_LOCK) --dest $(STAGE0_DIR) --platform $(HOST_OS)-$(HOST_ARCH)
+
 ifeq ($(origin STAGE0),undefined)
   STAGE0     := $(STAGE0_DIR)/bin/sidra$(EXE_EXT)
   STAGE0_DEP := $(STAGE0_STAMP)
+  STAGE0_NEEDS_FETCH := 1
   ifeq ($(origin STAGE0_RUNTIME),undefined)
     STAGE0_RUNTIME     := $(STAGE0_DIR)/lib/libsidra_runtime.a
     STAGE0_RUNTIME_DEP := $(STAGE0_STAMP)
@@ -94,16 +97,19 @@ ifeq ($(origin STAGE0),undefined)
 else
   STAGE0_DEP :=
   ifeq ($(origin STAGE0_RUNTIME),undefined)
-    STAGE0_SIBLING_RT := $(firstword $(wildcard $(dir $(STAGE0))../lib/libsidra_runtime.a))
+    STAGE0_SIBLING_RT := $(shell $(PYTHON) -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]).parent.parent / "lib" / "libsidra_runtime.a"; print(p if p.is_file() else "")' "$(STAGE0)")
     ifneq ($(STAGE0_SIBLING_RT),)
       STAGE0_RUNTIME     := $(STAGE0_SIBLING_RT)
       STAGE0_RUNTIME_DEP :=
+      STAGE0_NEEDS_FETCH := 0
     else
       STAGE0_RUNTIME     := $(STAGE0_DIR)/lib/libsidra_runtime.a
       STAGE0_RUNTIME_DEP := $(STAGE0_STAMP)
+      STAGE0_NEEDS_FETCH := 1
     endif
   else
     STAGE0_RUNTIME_DEP :=
+    STAGE0_NEEDS_FETCH := 0
   endif
 endif
 
@@ -112,12 +118,13 @@ endif
 all: stage2
 
 # Fast 1-stage local development compiler build (~8s warm incremental; skips
-# ThinLTO and 3-stage fixed-point verification, which remain enforced by `make bootstrap`,
-# PR CI, and `make update-bootstrap`). Always delegates to `$(HOST_SIDRA) build` so
+# ThinLTO and 3-stage fixed-point verification, which remain enforced by `make bootstrap`
+# and PR CI). Always delegates to `$(HOST_SIDRA) build` so
 # Sidra's own content-hash cache handles sub-second edits and zero-change hits.
 dev: | $(BUILD_DIR)
-	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
-	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) stage0; fi
+	@if [ "$(HOST_SIDRA)" = "$(STAGE0_DIR)/bin/sidra$(EXE_EXT)" ] || [ "$(DEV_RUNTIME)" = "$(STAGE0_DIR)/lib/libsidra_runtime.a" ] || [ ! -x "$(HOST_SIDRA)" ] || [ ! -f "$(DEV_RUNTIME)" ]; then \
+		$(STAGE0_CHECK_CMD); \
+	fi
 	@$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT) || { \
 		rc=$$?; \
 		if [ "$(HOST_SIDRA)" != "$(STAGE0_DIR)/bin/sidra$(EXE_EXT)" ] && [ -f "$(BOOTSTRAP_LOCK)" ] && [ "$(BOOTSTRAP_LOCK)" -nt "$(HOST_SIDRA)" ]; then \
@@ -221,18 +228,21 @@ stdlib-sdri-bundle:
 check-docs:
 	$(PYTHON) scripts/check_agent_docs.py
 
-stage0: $(STAGE0_STAMP)
+stage0: | $(BUILD_DIR)
+	$(STAGE0_CHECK_CMD)
 
 $(STAGE0_STAMP): $(BOOTSTRAP_LOCK) scripts/fetch_stage0.py | $(BUILD_DIR)
-	$(PYTHON) scripts/fetch_stage0.py --lock $(BOOTSTRAP_LOCK) --dest $(STAGE0_DIR) --platform $(HOST_OS)-$(HOST_ARCH)
+	$(STAGE0_CHECK_CMD)
 
 stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
 $(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock scripts/stage0_build.py | $(BUILD_DIR)
+	@if [ "$(STAGE0_NEEDS_FETCH)" = "1" ]; then $(STAGE0_CHECK_CMD); fi
 	$(PYTHON) scripts/stage0_build.py "$(STAGE0)" build -e -o $(BUILD_DIR)/stage1.ll
 
 $(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(STAGE0_RUNTIME_DEP) $(COMPILER_SRCS) sidra.toml sidra.lock scripts/stage0_build.py | $(BUILD_DIR)
-	$(HOST_ENV) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(STAGE0)" build --runtime $(STAGE0_RUNTIME) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
+	@if [ "$(STAGE0_NEEDS_FETCH)" = "1" ]; then $(STAGE0_CHECK_CMD); fi
+	$(HOST_ENV) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(STAGE0)" build --runtime "$(STAGE0_RUNTIME)" $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 

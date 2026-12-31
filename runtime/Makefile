@@ -10,12 +10,23 @@ IR_CFLAGS_COLD = $(IR_CFLAGS) -Oz
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
 STAGE0_DIR ?= ../build/stage0
-STAGE0_SIDRA ?= $(STAGE0_DIR)/bin/sidra
+ifeq ($(origin STAGE0_SIDRA),undefined)
+  STAGE0_SIDRA := $(STAGE0_DIR)/bin/sidra
+  STAGE0_SIDRA_EXPLICIT := 0
+else
+  STAGE0_SIDRA_EXPLICIT := 1
+endif
 STAGE0_LOCK ?= ../bootstrap/stage0.json
 FETCH_STAGE0 ?= ../scripts/fetch_stage0.py
 PYTHON ?= python3
-STAGE0_STAMP := $(STAGE0_DIR)/.stage0_lock_stamp
-RUNTIME_COMPILER_DEP := $(if $(filter 1,$(shell test -x "$(SIDRA)" && echo 1)),$(SIDRA),$(if $(filter 1,$(shell test -x "$(STAGE0_SIDRA)" && echo 1)),$(STAGE0_SIDRA),$(STAGE0_STAMP)))
+SIDRA_READY := $(if $(filter 1,$(shell test -x "$(SIDRA)" && echo 1)),1,0)
+ifeq ($(SIDRA_READY),1)
+  RUNTIME_COMPILER_DEP := $(SIDRA)
+else ifeq ($(STAGE0_SIDRA_EXPLICIT),1)
+  RUNTIME_COMPILER_DEP := $(STAGE0_SIDRA)
+else
+  RUNTIME_COMPILER_DEP := ensure-stage0
+endif
 RUNTIME_SRCS := $(wildcard src/*.sdr src/*/*.sdr)
 
 # Source files
@@ -25,11 +36,11 @@ OBJS = runtime_sdr.o conc_sdr.o sys_fs_sdr.o sdr_pal.o sdr_os_fs.o sdr_os_net.o 
 # Output directory (project root)
 OUT_DIR = ../..
 
-.PHONY: all clean debug
+.PHONY: all clean debug ensure-stage0
 
 all: $(OUT_DIR)/runtime.o
 
-$(STAGE0_STAMP): $(STAGE0_LOCK) $(FETCH_STAGE0)
+ensure-stage0:
 	$(PYTHON) "$(FETCH_STAGE0)" --lock "$(STAGE0_LOCK)" --dest "$(STAGE0_DIR)"
 
 # Emit freestanding IR from the unified pure Sidra runtime package (fallback to Stage-0 binary if sidra2 is absent)

@@ -24,8 +24,19 @@ if [ "$IS_WIN" != "1" ]; then
     mkdir -p "$WORK_DIR/build/stage0/bin" "$OUT_DIR"
     cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
     cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
-    cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/stage0/bin/sidra"
+    CALL_LOG="$TMP_DIR/compiler_calls.log"
+    cat > "$WORK_DIR/build/stage0/bin/sidra" <<EOF
+#!/bin/sh
+echo "stage0" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
     chmod 755 "$WORK_DIR/build/stage0/bin/sidra"
+    cat > "$WORK_DIR/sidra2_wrapper" <<EOF
+#!/bin/sh
+echo "sidra2" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$WORK_DIR/sidra2_wrapper"
 
     check_rt_symbols() {
         _label="$1"
@@ -52,35 +63,47 @@ print(f"PASS [{label}]: {len(counts)} unique global symbols, all 7 required RC/P
 PY
     }
 
-    # 1. Clean build WITHOUT sidra2 (stage0 seed)
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    # 1. Clean build WITHOUT sidra2 (explicit offline STAGE0_SIDRA fallback)
+    : > "$CALL_LOG"
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_clean_stage0" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 2. Incremental switch stage0 -> sidra2 (copy without preserving old mtime, matching a real build)
-    cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/sidra2"
+    : > "$CALL_LOG"
+    cp "$WORK_DIR/sidra2_wrapper" "$WORK_DIR/build/sidra2"
     chmod 755 "$WORK_DIR/build/sidra2"
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_stage0_to_sidra2" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 3. Clean switch sidra2 -> stage0 (remove sidra2, rebuild cleanly)
+    : > "$CALL_LOG"
     rm -f "$WORK_DIR/build/sidra2"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_sidra2_to_stage0" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
-    # 4. Non-executable SIDRA path (chmod 644) must still succeed via seed fallback
+    # 4. Non-executable SIDRA path (chmod 644) must still succeed via STAGE0_SIDRA fallback
+    : > "$CALL_LOG"
     touch "$WORK_DIR/build/sidra2_nonexec"
     chmod 644 "$WORK_DIR/build/sidra2_nonexec"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_nonexec_sidra_fallback" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 5. CFLAGS="-fsanitize=address" + quoted macro value propagation across ALL 5 C objects incl. CFLAGS_COLD

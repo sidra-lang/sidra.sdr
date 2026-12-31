@@ -28,7 +28,7 @@
 
 Download a prebuilt **`v0.11.0`** archive (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) from [Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest), unpack `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to `PATH`.
 
-Or build from source (requires `clang`, `llvm`, and `python3`; auto-fetches the SHA-256-verified Stage-0 binary locked in `bootstrap/stage0.json`, or pass `STAGE0=/path/to/sidra` for offline builds):
+Or build from source (requires `clang`, `llvm`, and `python3`; auto-fetches the SHA-256-verified Stage-0 binary locked in `bootstrap/stage0.json`, or pass `STAGE0=/path/to/sidra` with a sibling `../lib/libsidra_runtime.a` or explicit `STAGE0_RUNTIME=/path/to/libsidra_runtime.a` for offline builds):
 
 ```sh
 git clone https://github.com/sidra-lang/sidra.sdr.git && cd sidra.sdr
