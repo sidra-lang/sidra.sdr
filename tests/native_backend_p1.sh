@@ -644,8 +644,146 @@ use sys.env.{argAt, argCount}
 def main(): Void = printLn(argAt(argCount()))
 EOF
 
-# 18. Z3 negative mutation checks on ARM64 encoding kernels (4 `enc_blind` bitfield mutants)
-#     plus Darwin stack-step and null-niche selector kernels
+# 18. Unified `pin`/`deref`/`tryDeref` handle boxing and unboxing across scalars, strings, tuples, and options
+run_oracle "18_gc_try_deref_unbox" <<'EOF'
+use sys.gc.{pin, deref, tryDeref, unpin}
+use std.option.{Option, Some, None}
+use std.str.{intToStr, floatToStr}
+
+def main(): Void = {
+    let hi = pin(42);
+    let ri = match tryDeref(hi) { Some(x) -> intToStr(x), None -> "none" };
+    let di = intToStr(deref(hi));
+    unpin(hi);
+    let afterI = match tryDeref(hi) { Some(_) -> "live", None -> "gone" };
+    printLn(ri + "|" + di + "|" + afterI);
+
+    let hf = pin(3.5);
+    let rf = match tryDeref(hf) { Some(x) -> floatToStr(x), None -> "none" };
+    unpin(hf);
+    printLn(rf);
+
+    let hb = pin(true);
+    let rb = match tryDeref(hb) { Some(b) -> if (b) "true" else "false", None -> "none" };
+    unpin(hb);
+    printLn(rb);
+
+    let hc = pin('Z');
+    let rc = match tryDeref(hc) { Some(c) -> intToStr(charToInt(c)), None -> "none" };
+    unpin(hc);
+    printLn(rc);
+
+    let hs = pin("hello-handle");
+    let rs = match tryDeref(hs) { Some(s) -> s, None -> "none" };
+    unpin(hs);
+    printLn(rs);
+
+    let ht = pin((11, "pair"));
+    let rt = match tryDeref(ht) { Some((a, b)) -> intToStr(a) + ":" + b, None -> "none" };
+    unpin(ht);
+    printLn(rt);
+
+    let ho: GCHandle (Option Int) = pin(Some(99));
+    let ro = match tryDeref(ho) { Some(Some(n)) -> intToStr(n), _ -> "bad" };
+    unpin(ho);
+    printLn(ro)
+}
+EOF
+
+# 19. Stack-shell `local cell` and `local data` zero heap/external retention (including loop-exit jumps)
+run_oracle "19_local_cell_zero_retention" <<'EOF'
+use sys.gc.{trim, heapLiveBytes, externalLiveBytes}
+use sys.ffi.{foreignAlloc, withForeign}
+use std.str.intToStr
+
+data LocalHolder { LocalHolder(ForeignPtr, Int) }
+
+def stepCell(): Int = {
+    let x = local cell (foreignAlloc(64));
+    withForeign(@x, _p -> 1)
+}
+
+def stepLoopCell(n: Int): Int =
+    for (i = 0, acc = 0) {
+        if (i < n) {
+            let x = local cell (foreignAlloc(64));
+            let v = withForeign(@x, _p -> 1);
+            continue(i + 1, acc + v)
+        } else acc
+    }
+
+def stepLocalData(): Int = {
+    let h = local LocalHolder(foreignAlloc(64), 3);
+    match h { LocalHolder(_, n) -> n }
+}
+
+def main(): Void = {
+    trim();
+    let h0 = heapLiveBytes();
+    let e0 = externalLiveBytes();
+    let s1 = for (i = 0, acc = 0) {
+        if (i < 100) continue(i + 1, acc + stepCell())
+        else acc
+    };
+    let s2 = stepLoopCell(100);
+    let s3 = for (i = 0, acc = 0) {
+        if (i < 100) continue(i + 1, acc + stepLocalData())
+        else acc
+    };
+    trim(); trim();
+    let h1 = heapLiveBytes();
+    let e1 = externalLiveBytes();
+    printLn(intToStr(s1) + "|" + intToStr(s2) + "|" + intToStr(s3));
+    printLn(intToStr(h1 - h0));
+    printLn(intToStr(e1 - e0))
+}
+EOF
+
+# 20. Unified C FFI pointer marshaling: `ForeignPtr`, `Bytes`, and `String` passed to `extern` `local Ptr`
+cat > "$TMPDIR_P1/aux_borrow.c" <<'EOF'
+#include <stdint.h>
+#include <string.h>
+int64_t same_buffer(const void *p, const void *q) { return p == q ? 0 : 1; }
+int64_t check_prefix_buf(const void *p, const char *lit, int64_t n) {
+    return memcmp(p, lit, (size_t)n) == 0 ? 0 : 1;
+}
+EOF
+clang -c "$TMPDIR_P1/aux_borrow.c" -o "$TMPDIR_P1/aux_borrow.o"
+
+cat > "$TMPDIR_P1/20_ffi_local_ptr.sdr" <<'EOF'
+use sys.ffi.{foreignAlloc, withForeign}
+use std.bytes.{Bytes, bytesNew, bytesPushStr}
+use std.str.intToStr
+
+extern "same_buffer" def sameBuf(p: local Ptr, q: local Ptr): Int
+extern "check_prefix_buf" def checkPrefix(p: Bytes, lit: String, n: Int): Int
+
+def main(): Void = {
+    let fp = foreignAlloc(16);
+    let r1 = withForeign(fp, p -> sameBuf(p, fp));
+    let b = bytesNew();
+    bytesPushStr(b, "native!");
+    let r2 = checkPrefix(b, "native!", 7);
+    printLn(intToStr(r1) + "|" + intToStr(r2))
+}
+EOF
+"$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P1/20_llvm.o" "$TMPDIR_P1/20_ffi_local_ptr.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/20_nat.o" "$TMPDIR_P1/20_ffi_local_ptr.sdr"
+clang "$TMPDIR_P1/20_llvm.o" "$TMPDIR_P1/aux_borrow.o" "$RUNTIME" -lm -o "$TMPDIR_P1/20_llvm"
+clang "$TMPDIR_P1/20_nat.o" "$TMPDIR_P1/aux_borrow.o" "$RUNTIME" -lm -o "$TMPDIR_P1/20_nat"
+"$TMPDIR_P1/20_llvm" > "$TMPDIR_P1/20_llvm.out"
+"$TMPDIR_P1/20_nat" > "$TMPDIR_P1/20_nat.out"
+
+if cmp -s "$TMPDIR_P1/20_llvm.out" "$TMPDIR_P1/20_nat.out" \
+   && [ "$(cat "$TMPDIR_P1/20_nat.out")" = "0|0" ]; then
+    echo "[PASS] 20_ffi_local_ptr_marshal ($(cat "$TMPDIR_P1/20_nat.out"))"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 20_ffi_local_ptr_marshal (llvm='$(cat "$TMPDIR_P1/20_llvm.out")' nat='$(cat "$TMPDIR_P1/20_nat.out")')"
+    FAIL=$((FAIL + 1))
+fi
+
+# 21. Z3 negative mutation checks on ARM64 encoding, ABI, handle-box, and FFI marshaling kernels
 MUT_FAIL=0
 check_mutant_rejected() {
     mname="$1"
@@ -655,7 +793,7 @@ check_mutant_rejected() {
     mrc=$?
     set -e
     if [ "$mrc" -eq 0 ]; then
-        echo "[FAIL] 18_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
+        echo "[FAIL] 21_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
         MUT_FAIL=1
     fi
 }
@@ -706,14 +844,48 @@ pub verified def selectNicheCheckKind(sentCount: Int, nicheBase: Int): NicheChec
     && ((sentCount > 1 && nicheBase > 0) <==> (k == NckShiftedRange))
   = if (nicheBase == 0) NckZeroBasedRange else NckShiftedRange
 """)
+
+# Standalone mutant for gcHandleNeedsBox (omits scalar boxing when !isHeapPtr)
+(tmp / "mut_gc_box.sdr").write_text("""
+pub verified def gcHandleNeedsBox(isHeapPtr: Bool, isNullable: Bool, isVoid: Bool): Bool
+  ensures needsBox ->
+  (isVoid ==> needsBox)
+  && (isNullable ==> needsBox)
+  && (!isHeapPtr ==> needsBox)
+  && ((isHeapPtr && !isNullable && !isVoid) ==> !needsBox)
+  && (needsBox <==> (!isHeapPtr || isNullable || isVoid))
+  = isNullable || isVoid
+""")
+
+# Standalone mutant for classifyNativeFfiArgMarshal (omits ForeignPtr -> Ptr unwrap)
+(tmp / "mut_ffi_marshal.sdr").write_text("""
+pub data NativeCAbiKind { CakVoid, CakInt64, CakInt32, CakBool, CakChar, CakFloat64, CakFloat32, CakPtr, CakOptionPtr, CakString, CakForeignPtr, CakBytes, CakUnsupported } : Eq
+pub data NativeFfiArgMarshal { FfmDirect, FfmStrToCStr, FfmForeignPtrRaw, FfmBytesRawBuf, FfmReject } : Eq
+pub verified def nativeCAbiKindAllowed(kind: NativeCAbiKind, isParam: Bool): Bool
+  ensures ok -> (kind == CakUnsupported ==> !ok) && (kind == CakVoid ==> (ok <==> !isParam)) && (kind == CakBytes ==> (ok <==> isParam)) && ((kind != CakUnsupported && kind != CakVoid && kind != CakBytes) ==> ok)
+  = match kind { CakUnsupported -> false, CakVoid -> !isParam, CakBytes -> isParam, _ -> true }
+pub verified def classifyNativeFfiArgMarshal(expKind: NativeCAbiKind, actKind: NativeCAbiKind, isForeignBoxLink: Bool): NativeFfiArgMarshal
+  ensures m ->
+  ((!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) ==> m == FfmReject)
+  && ((expKind == CakPtr && actKind == CakForeignPtr) ==> m == FfmForeignPtrRaw)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && isForeignBoxLink) ==> m == FfmDirect)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && !isForeignBoxLink) ==> m == FfmForeignPtrRaw)
+  = if (!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) FfmReject
+  else match (expKind, actKind) {
+    (CakForeignPtr, CakForeignPtr) -> if (isForeignBoxLink) FfmDirect else FfmForeignPtrRaw,
+    (CakBytes, _) -> FfmBytesRawBuf,
+    (CakString, _) -> FfmStrToCStr,
+    _ -> FfmDirect,
+  }
+""")
 PY
 
-for m in enc_addsub_imm6 enc_logical_imm6 enc_ldur_mode enc_csel_op mut_darwin_step mut_niche_kind; do
+for m in enc_addsub_imm6 enc_logical_imm6 enc_ldur_mode enc_csel_op mut_darwin_step mut_niche_kind mut_gc_box mut_ffi_marshal; do
     check_mutant_rejected "$m" "$TMPDIR_P1/${m}.sdr"
 done
 
 if [ "$MUT_FAIL" -eq 0 ]; then
-    echo "[PASS] 18_verified_mutants (6/6 encoding & ABI mutants refuted by Z3)"
+    echo "[PASS] 21_verified_mutants (8/8 encoding, ABI, handle-box & FFI mutants refuted by Z3)"
     PASS=$((PASS + 1))
 else
     FAIL=$((FAIL + 1))

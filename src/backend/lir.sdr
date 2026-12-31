@@ -43,7 +43,7 @@ use core.layout.{
   unboxedAdtSpecIn, nullableBoxedAdtSpecIn, unwrapTransparentTypeIn, findNullNicheSentinel
 }
 use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKindIn, typeMayFormCycleIn}
-use core.rc.kernel.{RcMode, RcNone}
+use core.rc.kernel.{RcMode, RcNone, rcLocalBindingStorageClass, rcLocalDataUsesStack, rcExternIsForeignBoxLink}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{
   rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
@@ -124,6 +124,63 @@ pub verified def selectNicheCheckKind(sentCount: Int, nicheBase: Int): NicheChec
   = if (sentCount == 1) NckSingleSentinel
   else if (nicheBase == 0) NckZeroBasedRange
   else NckShiftedRange
+
+/// Pure GC handle boxing predicate shared by `gcPin`, `gcDeref`, and `__gcUnboxHandlePtr`
+/// (`tryDeref`): direct non-null heap RC pointers are pinned directly via `rc_pin`;
+/// scalars, `Void`, nullable pointers, and unboxed aggregates use an owned RC wrapper box.
+pub verified def gcHandleNeedsBox(isHeapPtr: Bool, isNullable: Bool, isVoid: Bool): Bool
+  ensures needsBox ->
+  (isVoid ==> needsBox)
+  && (isNullable ==> needsBox)
+  && (!isHeapPtr ==> needsBox)
+  && ((isHeapPtr && !isNullable && !isVoid) ==> !needsBox)
+  && (needsBox <==> (!isHeapPtr || isNullable || isVoid))
+  = !isHeapPtr || isNullable || isVoid
+
+/// Unified C FFI argument marshaling action for Phase 1 native backend.
+pub data NativeFfiArgMarshal {
+  FfmDirect,
+  FfmStrToCStr,
+  FfmForeignPtrRaw,
+  FfmBytesRawBuf,
+  FfmReject,
+} : Eq
+
+/// Single-source C FFI argument marshaling decision aligning with LLVM's `(expected, actual)`
+/// extern lowering (`src/codegen.sdr`):
+///   - Rejects any unsupported expected or actual ABI kind (including `Void` parameters).
+///   - `ForeignPtr` passed to `Ptr` (including `local Ptr` / `ScopedPtr`), `Option Ptr`,
+///     or non-box `ForeignPtr` externs extracts the backing pointer via `rc_foreign_ptr_get`.
+///   - `ForeignPtr` passed to `rc_foreign_ptr_*` / `gc_foreign_ptr_*` keeps the box pointer.
+///   - `std.bytes.Bytes` passed to `Bytes`, `Ptr`, or `Option Ptr` extracts its backing buffer.
+///   - `String` (as expected or actual) converts to NUL-terminated C `char*` (`+8` when `> 15`).
+pub verified def classifyNativeFfiArgMarshal(
+  expKind: NativeCAbiKind,
+  actKind: NativeCAbiKind,
+  isForeignBoxLink: Bool
+): NativeFfiArgMarshal
+  ensures m ->
+  ((!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) ==> m == FfmReject)
+  && ((expKind == CakPtr && actKind == CakForeignPtr) ==> m == FfmForeignPtrRaw)
+  && ((expKind == CakOptionPtr && actKind == CakForeignPtr) ==> m == FfmForeignPtrRaw)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && isForeignBoxLink) ==> m == FfmDirect)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && !isForeignBoxLink) ==> m == FfmForeignPtrRaw)
+  && (((expKind == CakBytes || (expKind == CakPtr && actKind == CakBytes) || (expKind == CakOptionPtr && actKind == CakBytes)) && nativeCAbiKindAllowed(actKind, true)) ==> m == FfmBytesRawBuf)
+  && (((expKind == CakString || (expKind == CakPtr && actKind == CakString) || (expKind == CakOptionPtr && actKind == CakString)) && nativeCAbiKindAllowed(actKind, true)) ==> m == FfmStrToCStr)
+  && ((expKind == CakPtr && actKind == CakPtr) ==> m == FfmDirect)
+  = if (!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) FfmReject
+  else match (expKind, actKind) {
+    (CakPtr, CakForeignPtr) -> FfmForeignPtrRaw,
+    (CakOptionPtr, CakForeignPtr) -> FfmForeignPtrRaw,
+    (CakForeignPtr, CakForeignPtr) -> if (isForeignBoxLink) FfmDirect else FfmForeignPtrRaw,
+    (CakBytes, _) -> FfmBytesRawBuf,
+    (CakPtr, CakBytes) -> FfmBytesRawBuf,
+    (CakOptionPtr, CakBytes) -> FfmBytesRawBuf,
+    (CakString, _) -> FfmStrToCStr,
+    (CakPtr, CakString) -> FfmStrToCStr,
+    (CakOptionPtr, CakString) -> FfmStrToCStr,
+    _ -> FfmDirect,
+  }
 
 // ============================================================================
 // 2. Thin Sidra LIR Types (~30 Basic Operations)
@@ -347,10 +404,16 @@ data LowerModCtx {
   lmErr: Cell (Option String),
 }
 
+data NativeJoinCleanup {
+  NjcDropCell(Int, Type),
+  NjcDropStackAdt(Int, Type),
+}
+
 data JoinTarget {
   jtBlock: Int,
   // `(vreg, regClass, aggWordsOpt)` — when `aggWordsOpt == Some(w)`, `vreg` holds the address of a `w*8` stack slot.
   jtParamVRegs: List (Int, RegClass, Option Int),
+  jtCleanupDepth: Int,
 }
 
 data LowerFnCtx {
@@ -362,6 +425,7 @@ data LowerFnCtx {
   lfcLocalBytes: Cell Int,
   lfcJoins: Map String JoinTarget,
   lfcReuseToks: Map String (Type, Int),
+  lfcJoinCleanups: Cell (List NativeJoinCleanup),
 }
 
 def setLowerErr(mc: LowerModCtx, msg: String): Void =
@@ -485,6 +549,7 @@ def newLowerFnCtx(mc: LowerModCtx, name: String): LowerFnCtx = {
     lfcLocalBytes: cell 0,
     lfcJoins: mapNew(),
     lfcReuseToks: mapNew(),
+    lfcJoinCleanups: cell Nil,
   }
 }
 
@@ -1688,6 +1753,160 @@ def emitMakeDataLir(
   }
 }
 
+/// Allocate a stack-resident shell preceded by an 8-byte immortal RC header (`[slot + 0]`),
+/// returning the payload pointer (`slot + 8`). Matches Perceus stack-shell lifecycle where
+/// shell `rc_dup`/`rc_drop` is a no-op and RC fields are released once at lexical scope exit.
+def emitStackShellWithImmortalHeader(fc: LowerFnCtx, payloadBytes: Int): Int = {
+  let effBytes = if (payloadBytes < 8) 8 else payloadBytes;
+  let rawSlot = emitStackSlotAddr(fc, 8 + effBytes);
+  emit(fc, LiStore(emitConstI64(fc, rcImmortalHeaderWord()), rawSlot, 0, Lw64));
+  emitIntBin(fc, IbAdd, rawSlot, emitConstI64(fc, 8), false)
+}
+
+def emitDropStackAdtFields(fc: LowerFnCtx, adtPtr: Int, adtTy: Type): Void = {
+  let mc = fc.lfcMod;
+  match resolveAdtRepr(mc, unwrapTy(mc, adtTy)) {
+    Some(NarSingleStruct(ftys, true)) -> emitRcFieldsDupOrDrop(fc, adtPtr, 0, ftys, true),
+    Some(NarNullableBoxed(nb)) -> emitRcFieldsDupOrDrop(fc, adtPtr, 0, nb.nbPayloadFields, true),
+    Some(NarTagged(ai, targs, true)) -> {
+      let tagReg = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(tagReg, adtPtr, 0, Lw64));
+      let doneBlk = newBlock(fc);
+      let sub = buildPairMap(ai.typeParams, targs);
+      forEach(ai.variants, (vi: VariantInfo) -> {
+        let ftys = substTypeList(vi.fieldTypes, sub);
+        if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+          let eq = emitIntCmp(fc, IcEq, tagReg, emitConstI64(fc, vi.tag), false);
+          let hitBlk = newBlock(fc);
+          let nextBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+          setBlock(fc, hitBlk);
+          emitRcFieldsDupOrDrop(fc, adtPtr, 8, ftys, true);
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, nextBlk)
+        }
+      });
+      emitTerm(fc, LtJump(doneBlk));
+      setBlock(fc, doneBlk)
+    },
+    _ -> emitRcDupOrDropVal(fc, adtPtr, adtTy, true),
+  }
+}
+
+def emitSingleNativeCleanup(fc: LowerFnCtx, cleanup: NativeJoinCleanup): Void = match cleanup {
+  NjcDropCell(cellPtr, elemTy) -> {
+    let curV = emitLoadFieldInline(fc, elemTy, cellPtr, 0);
+    emitRcDupOrDropVal(fc, curV, elemTy, true)
+  },
+  NjcDropStackAdt(adtPtr, adtTy) -> emitDropStackAdtFields(fc, adtPtr, adtTy),
+}
+
+def emitNativeCleanupsTo(fc: LowerFnCtx, targetDepth: Int): Void = {
+  let rec = (xs: List NativeJoinCleanup, remLen: Int) ->
+    if (remLen <= targetDepth) ()
+    else match xs {
+      Nil -> (),
+      Cons(c, rest) -> {
+        emitSingleNativeCleanup(fc, c);
+        rec(rest, remLen - 1)
+      },
+    };
+  let cur = @fc.lfcJoinCleanups;
+  rec(cur, len(cur))
+}
+
+def isNativeLocalDataStackAllocable(mc: LowerModCtx, innerVal: TaggedTerm): Bool = match innerVal.tnode {
+  TmMakeData(adtNm, _, fs, _, _) -> {
+    let isNonNullary = match fs { Cons(_, _) -> true, Nil -> false };
+    let isRec = mapContains(mc.lmProg.coreEscape.escRecAdts, adtNm);
+    let isUnboxed = match unboxedAdtSpecIn(mc.lmLayout, schemeBody(innerVal.tscm)) {
+      Some(_) -> true,
+      None -> false,
+    };
+    rcLocalDataUsesStack(isNonNullary, isRec, isUnboxed)
+  },
+  _ -> false,
+}
+
+def emitStackMakeDataLir(
+  fc: LowerFnCtx,
+  resTy: Type,
+  adtName: String,
+  tag: Int,
+  fieldVals: List Int,
+  fieldTys: List Type
+): Int = {
+  let mc = fc.lfcMod;
+  match resolveAdtRepr(mc, resTy) {
+    Some(NarSingleStruct(_, true)) -> {
+      let byteSz = fieldListTotalWords(mc, fieldTys) * 8;
+      let ptr = emitStackShellWithImmortalHeader(fc, byteSz);
+      emitStoreFieldList(fc, ptr, 0, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarNullableBoxed(nb)) ->
+      if (tag == nb.nbNullTag) emitConstI64(fc, 0)
+      else {
+        let byteSz = fieldListTotalWords(mc, fieldTys) * 8;
+        let ptr = emitStackShellWithImmortalHeader(fc, byteSz);
+        emitStoreFieldList(fc, ptr, 0, fieldVals, fieldTys);
+        ptr
+      },
+    Some(NarTagged(_, _, true)) -> {
+      let totalWords = fieldListTotalWords(mc, fieldTys);
+      if (totalWords == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
+      else {
+        let ptr = emitStackShellWithImmortalHeader(fc, 8 + totalWords * 8);
+        emit(fc, LiStore(emitConstI64(fc, tag), ptr, 0, Lw64));
+        emitStoreFieldList(fc, ptr, 8, fieldVals, fieldTys);
+        ptr
+      }
+    },
+    _ -> emitMakeDataLir(fc, resTy, adtName, tag, fieldVals, fieldTys),
+  }
+}
+
+def tyNeedsGcHandleBox(mc: LowerModCtx, ty: Type): Bool = {
+  let isV = isVoidTy(ty);
+  let (isHp, isNull) = match rcKindOf(mc, ty) {
+    RtkHeapPtr(nullable, _) -> (true, nullable),
+    _ -> (false, false),
+  };
+  gcHandleNeedsBox(isHp, isNull, isV)
+}
+
+def emitGcPinVal(fc: LowerFnCtx, v: Int, aTy: Type): Int = {
+  let mc = fc.lfcMod;
+  if (!tyNeedsGcHandleBox(mc, aTy)) {
+    emitCall(fc, "rc_pin", [(v, RcGp)], RcGp)
+  } else if (isVoidTy(aTy)) {
+    let boxPtr = emitRcAllocFixed(fc, 8, rcDescNoscan(), false, false);
+    emitCall(fc, "rc_pin_owned", [(boxPtr, RcGp)], RcGp)
+  } else {
+    let byteSz = aggWordCount(mc, aTy) * 8;
+    let descId = ensureCellDesc(mc, aTy);
+    emitRcDupOrDropVal(fc, v, aTy, false);
+    let boxPtr = emitRcAllocFixed(fc, byteSz, descId, false, false);
+    emitStoreFieldInline(fc, v, aTy, boxPtr, 0);
+    emitCall(fc, "rc_pin_owned", [(boxPtr, RcGp)], RcGp)
+  }
+}
+
+def emitGcUnboxHandlePtr(fc: LowerFnCtx, rawPtr: Int, retTy: Type): Int = {
+  let mc = fc.lfcMod;
+  if (!tyNeedsGcHandleBox(mc, retTy)) {
+    rawPtr
+  } else if (isVoidTy(retTy)) {
+    emitVoidCall(fc, "rc_drop", [(rawPtr, RcGp)]);
+    emitConstI64(fc, 0)
+  } else {
+    let v = emitLoadFieldInline(fc, retTy, rawPtr, 0);
+    emitRcDupOrDropVal(fc, v, retTy, false);
+    emitVoidCall(fc, "rc_drop", [(rawPtr, RcGp)]);
+    v
+  }
+}
+
 def normalizeBuiltinName(rawName: String): String =
   if (rawName == "$rc_free_tok" || rawName == "$rc_borrow_cell_get"
     || rawName == "$rc_borrow_array_get" || rawName == "$rc_borrow_imm_array_get") rawName
@@ -1853,9 +2072,7 @@ def tryLowerBuiltinCall(
             let v = ea(0);
             let elemTy = argTy(0);
             let byteSz = aggWordCount(mc, elemTy) * 8;
-            let descId = ensureCellDesc(mc, elemTy);
-            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
-            let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+            let ptr = emitStackShellWithImmortalHeader(fc, byteSz);
             emitStoreFieldInline(fc, v, elemTy, ptr, 0);
             Some(ptr)
           },
@@ -2373,34 +2590,10 @@ def tryLowerBuiltinCall(
           BiGcSetThresholds -> { let _ = ea(0); let _ = ea(1); Some(emitConstI64(fc, 0)) },
           BiGcHeapLiveBytes -> Some(emitCall(fc, "rc_live_bytes", Nil, RcGp)),
           BiGcExternalLiveBytes -> Some(emitCall(fc, "rc_external_live_bytes", Nil, RcGp)),
-          BiGcPin -> {
-            let aTy = argTy(0);
-            let v = ea(0);
-            match rcKindOf(mc, aTy) {
-              RtkHeapPtr(false, _) -> Some(emitCall(fc, "rc_pin", [(v, RcGp)], RcGp)),
-              _ -> {
-                // Non-heap or nullable value: wrap in an RC box and pin ownership (`rc_pin_owned`).
-                let byteSz = aggWordCount(mc, aTy) * 8;
-                let descId = ensureCellDesc(mc, aTy);
-                emitRcDupOrDropVal(fc, v, aTy, false);
-                let boxPtr = emitRcAllocFixed(fc, byteSz, descId, false, false);
-                emitStoreFieldInline(fc, v, aTy, boxPtr, 0);
-                Some(emitCall(fc, "rc_pin_owned", [(boxPtr, RcGp)], RcGp))
-              },
-            }
-          },
+          BiGcPin -> Some(emitGcPinVal(fc, ea(0), argTy(0))),
           BiGcDeref -> {
-            let h = ea(0);
-            let rawPtr = emitCall(fc, "rc_deref_checked", [(h, RcGp)], RcGp);
-            match rcKindOf(mc, retTy) {
-              RtkHeapPtr(false, _) -> Some(rawPtr),
-              _ -> {
-                let v = emitLoadFieldInline(fc, retTy, rawPtr, 0);
-                emitRcDupOrDropVal(fc, v, retTy, false);
-                emitVoidCall(fc, "rc_drop", [(rawPtr, RcGp)]);
-                Some(v)
-              },
-            }
+            let rawPtr = emitCall(fc, "rc_deref_checked", [(ea(0), RcGp)], RcGp);
+            Some(emitGcUnboxHandlePtr(fc, rawPtr, retTy))
           },
           BiGcUnpin -> { emitVoidCall(fc, "rc_unpin", [(ea(0), RcGp)]); Some(emitConstI64(fc, 0)) },
           BiGcHandleIsValid -> {
@@ -2408,7 +2601,7 @@ def tryLowerBuiltinCall(
             Some(emitIntCmp(fc, IcNe, v, emitConstI64(fc, 0), true))
           },
           BiGcHandleRaw -> Some(ea(0)),
-          BiGcUnboxHandlePtr -> Some(ea(0)),
+          BiGcUnboxHandlePtr -> Some(emitGcUnboxHandlePtr(fc, ea(0), retTy)),
           BiSysArgc -> {
             let v = emitCall(fc, "sdr_get_argc", Nil, RcGp);
             let r = freshVReg(fc, RcGp);
@@ -2470,6 +2663,34 @@ def callArgKindForCAbi(k: NativeCAbiKind): CallArgKind = match k {
   _ -> CakArgGp64,
 }
 
+def emitMarshalExternArg(
+  fc: LowerFnCtx,
+  v: Int,
+  expKind: NativeCAbiKind,
+  actKind: NativeCAbiKind,
+  isForeignBoxLink: Bool,
+  extLink: String
+): Int = {
+  let mc = fc.lfcMod;
+  match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
+    FfmDirect -> v,
+    FfmStrToCStr -> emitSidraStrToCStr(fc, v),
+    FfmForeignPtrRaw -> emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
+    FfmBytesRawBuf -> {
+      // `std.bytes.Bytes` field 0 is `dataCell: Cell ForeignPtr`
+      let dataCell = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(dataCell, v, 0, Lw64));
+      let fp = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(fp, dataCell, 0, Lw64));
+      emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp)
+    },
+    FfmReject -> {
+      setLowerErr(mc, "native backend Phase 1: unsupported C FFI parameter ABI type in extern '" + extLink + "'");
+      emitConstI64(fc, 0)
+    },
+  }
+}
+
 def lowerExternCall(
   fc: LowerFnCtx,
   ext: ExternDef,
@@ -2491,29 +2712,22 @@ def lowerExternCall(
       setLowerErr(mc, "native backend Phase 1: unsupported C FFI return ABI type in extern '" + ext.extLink + "'");
       emitConstI64(fc, 0)
     } else {
+      let isForeignBoxLink = rcExternIsForeignBoxLink(
+        strStartsWith(ext.extLink, "rc_foreign_ptr_"),
+        strStartsWith(ext.extLink, "gc_foreign_ptr_")
+      );
       let cArgsRev: Cell (List (Int, CallArgKind)) = cell Nil;
       eachZippedIndexed(args, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
-        let pKind = classifyCAbiType(mc, pty);
-        if (!nativeCAbiKindAllowed(pKind, true)) {
-          setLowerErr(mc, "native backend Phase 1: unsupported C FFI parameter ABI type in extern '" + ext.extLink + "'")
-        } else {
-          let v = lowerTerm(fc, a, locals);
-          let cVal = match pKind {
-            CakString -> emitSidraStrToCStr(fc, v),
-            CakForeignPtr ->
-              if (strStartsWith(ext.extLink, "rc_foreign_ptr_")) v
-              else emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
-            CakBytes -> {
-              // `std.bytes.Bytes` field 0 is `dataCell: Cell ForeignPtr`
-              let dataCell = freshVReg(fc, RcGp);
-              emit(fc, LiLoad(dataCell, v, 0, Lw64));
-              let fp = freshVReg(fc, RcGp);
-              emit(fc, LiLoad(fp, dataCell, 0, Lw64));
-              emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp)
-            },
-            _ -> v,
-          };
-          cArgsRev <- Cons((cVal, callArgKindForCAbi(pKind)), @cArgsRev)
+        let expKind = classifyCAbiType(mc, pty);
+        let actKind = classifyCAbiType(mc, schemeBody(a.tscm));
+        match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
+          FfmReject ->
+            setLowerErr(mc, "native backend Phase 1: unsupported C FFI parameter ABI type in extern '" + ext.extLink + "'"),
+          _ -> {
+            let v = lowerTerm(fc, a, locals);
+            let cVal = emitMarshalExternArg(fc, v, expKind, actKind, isForeignBoxLink, ext.extLink);
+            cArgsRev <- Cons((cVal, callArgKindForCAbi(expKind)), @cArgsRev)
+          },
         }
       });
       let cArgs = listRev(@cArgsRev);
@@ -2624,8 +2838,38 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
 
     TmLet(vd, valTm, bodyTm) -> {
       let vTy = schemeBody(vd.vscm);
-      let vReg = lowerTerm(fc, valTm, locals);
-      lowerTerm(fc, bodyTm, Cons((vd.vname, (vReg, vTy)), locals))
+      let (vReg, cleanupOpt) = match valTm.tnode {
+        TmApplyDir(avd, Cons(initTm, Nil)) if (avd.vname == "$gs$localCellNew") -> {
+          let initV = lowerTerm(fc, initTm, locals);
+          let elemTy = schemeBody(initTm.tscm);
+          let cellPtr = emitStackShellWithImmortalHeader(fc, aggWordCount(mc, elemTy) * 8);
+          emitStoreFieldInline(fc, initV, elemTy, cellPtr, 0);
+          let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(mc, elemTy) != RtkNone);
+          (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None)
+        },
+        TmApplyDir(avd, Cons(innerVal, Nil)) if (avd.vname == "$gs$localData" && isNativeLocalDataStackAllocable(mc, innerVal)) ->
+          match innerVal.tnode {
+            TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) -> {
+              let fvals = map(fieldExprs, e -> lowerTerm(fc, e, locals));
+              let adtPtr = emitStackMakeDataLir(fc, vTy, adtName, tag, fvals, fieldTys);
+              let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(mc, vTy) != RtkNone);
+              (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None)
+            },
+            _ -> (lowerTerm(fc, valTm, locals), None),
+          },
+        _ -> (lowerTerm(fc, valTm, locals), None),
+      };
+      match cleanupOpt {
+        None -> lowerTerm(fc, bodyTm, Cons((vd.vname, (vReg, vTy)), locals)),
+        Some(cleanup) -> {
+          let savedCleanups = @fc.lfcJoinCleanups;
+          fc.lfcJoinCleanups <- Cons(cleanup, savedCleanups);
+          let bodyV = lowerTerm(fc, bodyTm, Cons((vd.vname, (vReg, vTy)), locals));
+          fc.lfcJoinCleanups <- savedCleanups;
+          if (!curTerminated(fc)) emitSingleNativeCleanup(fc, cleanup);
+          bodyV
+        },
+      }
     },
 
     TmBin(OpAnd, lhs, rhs) -> {
@@ -2816,7 +3060,11 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       });
       let jParams = listRev(@jParamsRev);
       let prevJoin = mapGet(fc.lfcJoins, js.jsName);
-      mapInsert(fc.lfcJoins, js.jsName, JoinTarget { jtBlock: joinBlk, jtParamVRegs: jParams });
+      mapInsert(fc.lfcJoins, js.jsName, JoinTarget {
+        jtBlock: joinBlk,
+        jtParamVRegs: jParams,
+        jtCleanupDepth: len(@fc.lfcJoinCleanups),
+      });
 
       let bv = lowerTerm(fc, bodyTm, locals);
       if (!curTerminated(fc)) {
@@ -2865,6 +3113,7 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
               },
             }
           });
+          emitNativeCleanupsTo(fc, jt.jtCleanupDepth);
           forEach(listRev(@tmps), ((tmp, pv, rc, aggWOpt)) ->
             match aggWOpt {
               Some(w) -> emitCopyWords(fc, pv, tmp, w),
