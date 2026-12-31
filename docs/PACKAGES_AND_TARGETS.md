@@ -1,6 +1,6 @@
 # Packages, Targets & FFI Interop
 
-This document covers Sidra's decentralized Git/MVS package manager (`sidra.toml`), local overrides (`sidra.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
+This document covers Sidra **`v0.11.0`**'s decentralized Git/MVS package manager (`sidra.toml`), local overrides (`sidra.local.toml`), native compilation (`--backend=llvm` default and pure Sidra ARM64 `--backend=native` Phases 1–2, plus `--cpu`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
 
 ---
 
@@ -56,7 +56,14 @@ codesign = "Apple Development"
 
 ---
 
-## 2. Native Target & C/ObjC/CUDA Interop (`[target.native]`)
+## 2. Native Target, Backends & C/ObjC/CUDA Interop (`[target.native]`)
+
+Native builds default to `--backend=llvm` (LLVM 20 with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`). On macOS arm64, `--backend=native` selects the pure Sidra ARM64 Mach-O backend (Phases 1–2, bypassing LLVM IR emission and `clang -c` compilation) for `sidra build` and project `sidra run`:
+
+```sh
+sidra build --backend=native -o build/app src/main.sdr
+sidra build --backend=llvm --cpu=v3 --release
+```
 
 ```toml
 [target.native]

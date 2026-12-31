@@ -1,6 +1,6 @@
 # The Sidra Language Specification
 
-**Version:** `0.6` (matches `sidra.sdr` `v0.6.x`)
+**Version:** `0.11` (matches `sidra.sdr` `v0.11.x`)
 **Status:** Living normative reference for the Sidra programming language, type system, memory & concurrency model, package manager, and compiler targets.
 **Formal Core:** See [`formal/SPEC.md`](../formal/SPEC.md) for the machine-checked Lean 4 formalization of Core Sidra.
 
@@ -26,14 +26,14 @@
 
 ## 1. Overview & Design Philosophy
 
-**Sidra** (`.sdr`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
+**Sidra** (`.sdr`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** (default `--backend=llvm`) or the **pure Sidra ARM64 Mach-O backend** (`--backend=native`, Phases 1–2) to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
 
 Sidra is built around five core invariants:
 
-1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, and open Concepts/Instances, paired with explicit `Cell a` / `MutArray a` mutability and C-style `while` loops.
+1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, open Concepts/Instances, and dot-syntax UFCS (`recv.f(...)`), paired with explicit `Cell a` / `MutArray a` mutability and immutable `for (i = 0, acc = 0)` state loops (`while` is retained for compatibility).
 2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture mode variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` into ordinary prelude declarations (`Send => global`), preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` global state safely.
 3. **Zero-Copy Scoped Regions & Deterministic Stack Allocation**: `ForeignPtr` and erased `local` modes (`local Ptr`, `local stackBytes`, `local cell`, `local[m] T`, `->[local]`) provide deterministic, zero-copy FFI/stack-scratch access whose lexical region lifetimes are enforced statically via the 2-axis mode lattice (`Send × local`) and `Cap(c, T)` closure capture constraints.
-4. **Low-Overhead Generational Runtime + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to the stack; escaping heap objects use a generational bitmap GC (256 KB thread-local nursery + 31 size classes) with exact 40-bit pointer masks.
+4. **Perceus Reference Counting + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to stack slots; escaping heap objects use a pure-Sidra Perceus RC runtime (4 MiB TLS slab allocator, borrow inference, FBIP in-place reuse, static no-evacuation `RcRegionV2` 16 KiB bump slabs, and two-phase multi-threaded cycle collection) with zero stop-the-world pauses.
 5. **Zero-Server Decentralized Packages**: Dependencies are addressed directly by Git URL (or `$SIDRA_INDEX` short names), resolved deterministically with Minimal Version Selection (MVS), and pinned by SHA-256 in `sidra.lock`.
 
 ---
@@ -354,12 +354,13 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 ### 9.1 Escape Analysis
 Before codegen, `src/core.sdr` runs a **2-phase interprocedural escape analysis**. Non-escaping `Cell` allocations (including loop-local cells) are promoted to stack slots and freed on frame return, eliminating heap allocation and write barriers.
 
-### 9.2 Generational Bitmap GC
-Escaping heap objects are managed by the pure Sidra `--freestanding` GC runtime (`runtime/src/rt_core.sdr`, `runtime/src/gc_*.sdr`):
-- **Nursery**: 256 KB thread-local allocation buffer (TLAB) with fast bump-pointer allocation; minor GC sweeps young objects.
-- **Old Generation**: 31 segregated size classes (16 B to 4096 B) + size-classed large-object cache, with sticky-mark generational write barriers and major mark-sweep collection for cyclic old-gen graphs.
-- **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.sdr`), preventing scalar values from being misinterpreted as pointers.
-- **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
+### 9.2 Perceus Reference Counting & Slab Allocator
+Escaping heap objects are managed by the pure Sidra `--freestanding` Perceus RC runtime (`runtime/src/rc_*.sdr`):
+- **4 MiB TLS Slab Allocator**: Naturally aligned 4 MiB segments with 64 B `RcPage` descriptors and 254 × 16 KiB data pages covering 31 segregated size classes (16 B to 4096 B), with lock-free thread-local freelist/bump fast paths and bounded same-class/cross-class remote slab sweep.
+- **Large Objects & Reuse Cache**: Objects `> 4096 B` use a dedicated large-object header with OS-zeroed `sdr_os_aligned_calloc64` and a bounded 2-slot oversize reuse cache `(1 MiB, 16 MiB]` (`16 MiB` cap).
+- **Static `RcRegionV2` & FBIP Reuse**: Uniquely owned ADTs reuse memory in place via FBIP; scoped arenas use a static no-evacuation `RcRegionV2` (64 B stack frame, 16 KiB bump slab, per-thread 8-slab lock-free cache, O(1) cursor reset, re-entrancy-safe deferred drops).
+- **Zero-STW Cycle Collection**: Two-phase multi-threaded cycle collection separates per-component graph breaking from user `ForeignPtr` finalizer drops with epoch-guarded pacing.
+- **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}`, `sys.rc`, and `sys.mem` (physical/resident memory and page-size probes).
 
 ### 9.3 Scoped Regions (`ForeignPtr`, `local` Modes & Deterministic Stack Allocation)
 - `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int): Option Ptr`.
@@ -427,7 +428,8 @@ extern init def registerRuntimeClasses(): Void = ()
 - `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.
 
 ### 11.2 Targets
-- `native` (default): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).
+- `native` (default, `--backend=llvm`): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`), with `-O0..-O3`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`.
+- `native` (`--backend=native`, Phases 1–2): Pure Sidra ARM64 Mach-O backend on macOS arm64 bypassing LLVM IR emission and `clang -c` (supports `__DATA,__mod_init_func`, AAPCS64 C struct/HFA by-value FFI, `--no-main`/`--boot-sym`/`--export`/`.a`, `std.conc`/Fiber/Actor/L3 effects, NEON `std.simd`, and isolated multi-CGU caching).
 - `wasm-gc`: Native WebAssembly GC (`.wasm`, zero linear-memory GC runtime) with companion `.mjs` host glue and `.d.ts` TypeScript declarations (`[target.wasm-gc]`).
 - `js`: Zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` declarations (`[target.js]`).
 - `ios` / `ios-sim`: ARM64 iOS device (`arm64-apple-ios16.0`) and simulator (`arm64-apple-ios16.0-simulator`) static archives (`libsidra_runtime_ios.a` / `libsidra_runtime_ios_sim.a`) for embedding into Xcode/Swift hosts.
@@ -485,11 +487,12 @@ web_assets = ["host/web/index.html"]
 ## 13. Compiler Diagnostics & Agent Tooling
 
 - `sidra check [file.sdr] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, `Send`, contract purity, and lint checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + secondary `note:` provenance/derivation chains + `hint:` (including Levenshtein "did you mean" spelling suggestions).
-- `sidra verify [file.sdr] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]`: Runs Z3-backed SMT static verification on `verified def` functions (or all functions with `--all`) for `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero, and bounds safety.
+- `sidra verify [file.sdr|dir] [--all] [--fn <name> ...] [--check-wired] [--protocol [--steps N] [--induction]] [--equiv fast=spec] [--bound-adt D] [--float-model ieee|real] [--json] [--solver z3] [--timeout 5000] [--no-implicit]`: Runs Z3-backed SMT static verification on `verified def` functions (or all functions with `--all`) for `requires`/`ensures`/`invariant`/`decreases`/`modifies`/`assert`, division-by-zero, bounds safety, and 0-CFA kernel wiring.
+- `sidra version` / `--version` / `-V`: Prints the installed Sidra version (`sidra 0.11.0`).
 - `sidra test [--watch] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase]`: Runs `tests/*.sdr` or fenced `///` doctests (`--doc`) with `--contracts=check` enabled by default.
 - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).
 - `sidra doc [module|file] [--all] [--html [--out <dir>]] [--json]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules, emits JSON metadata (`--json`), or generates a static searchable HTML documentation site (`--html`).
-- `sidra fmt [--check] [--write] [--stdout] [paths...]`: Formats `.sdr` source files consistently.
+- `sidra fmt [--check] [--write] [--stdout] [paths...]`: Formats `.sdr` source files in canonical 2-space indentation and same-line `{` braces (verified structurally against the AST; also powers LSP document formatting).
 - `sidra cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]`: Inspects or cleans `~/.sidra/cache/`.
 - `sidra guide`: Prints the built-in [`AGENT_GUIDE.md`](../AGENT_GUIDE.md).
 - `sidra lsp`: Starts the built-in JSON-RPC 2.0 Language Server over stdio (live diagnostics, hover with inferred types and `///` docs, go-to-definition, find references, scope-aware rename, inlay hints, quick-fix code actions, document symbols, and completion).
