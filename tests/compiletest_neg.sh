@@ -14,9 +14,8 @@ CASES_DIR="${CASES_DIR:-tests/cases}"
 ABS_SIDRA="$(realpath "$SIDRA_BIN")"
 ABS_RT="$(realpath "$SIDRA_RUNTIME")"
 
-if [ -n "${COMPILETEST_BIN:-}" ]; then
-    ABS_CT="$(realpath "$COMPILETEST_BIN")"
-    run_ct() { "$ABS_CT" "$@"; }
+if [ "${COMPILETEST_SUBPROCESS:-0}" = "1" ]; then
+    run_ct() { "$ABS_SIDRA" compiletest --subprocess "$@"; }
 else
     run_ct() { "$ABS_SIDRA" compiletest "$@"; }
 fi
