@@ -63,7 +63,7 @@ strip_cr() {
     printf '%s' "$1" | tr -d '\r'
 }
 
-expect_check_trap() {
+expect_contract_fail() {
     name="$1"
     src="$2"
     want_substr="$3"
@@ -74,7 +74,7 @@ expect_check_trap() {
     rc=$?
     set -e
     if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected non-zero contract trap under --contracts=check, got rc=0 out='$out'" >&2
+        echo "FAIL [$name]: expected non-zero contract check exit under --contracts=check, got rc=0 out='$out'" >&2
         exit 1
     fi
     if ! printf '%s' "$out" | grep -q "$want_substr"; then
@@ -352,7 +352,7 @@ PY
 # ---------------------------------------------------------------------------
 # 3. Strict FQN Whitelist vs User-Defined Same-Name Functions
 # ---------------------------------------------------------------------------
-cat > "$TMP_DIR/shadow_issome_trap.sdr" << 'EOF'
+cat > "$TMP_DIR/shadow_issome_fail.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.option.isSome as stdIsSome
 use std.str.intToStr
@@ -373,7 +373,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "shadow_issome_trap" "$TMP_DIR/shadow_issome_trap.sdr" "requires violated"
+expect_contract_fail "shadow_issome_fail" "$TMP_DIR/shadow_issome_fail.sdr" "requires violated"
 
 cat > "$TMP_DIR/genuine_issome_fast.sdr" << 'EOF'
 use std.option.{Option, Some, None, isSome}
@@ -411,7 +411,7 @@ if ! grep -q 'needSome\$pco_fast' "$TMP_DIR/genuine_issome.ll"; then
     exit 1
 fi
 
-cat > "$TMP_DIR/shadow_veclen_trap.sdr" << 'EOF'
+cat > "$TMP_DIR/shadow_veclen_fail.sdr" << 'EOF'
 use std.vec.{Vec, vecNew}
 use std.vec.vecLen as stdVecLen
 use std.str.intToStr
@@ -429,7 +429,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "shadow_veclen_trap" "$TMP_DIR/shadow_veclen_trap.sdr" "requires violated"
+expect_contract_fail "shadow_veclen_fail" "$TMP_DIR/shadow_veclen_fail.sdr" "requires violated"
 
 # ---------------------------------------------------------------------------
 # 4. IEEE-754 Float / Float32 NaN and Signed-Zero Isolation
@@ -452,7 +452,7 @@ def main(): Void = {
     printLn(intToStr(requireEqSelf(nan)))
 }
 EOF
-expect_check_trap "float_nan_refl" "$TMP_DIR/float_nan_refl.sdr" "requires violated"
+expect_contract_fail "float_nan_refl" "$TMP_DIR/float_nan_refl.sdr" "requires violated"
 
 cat > "$TMP_DIR/float_nan_trichotomy.sdr" << 'EOF'
 use std.str.intToStr
@@ -474,7 +474,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "float_nan_trichotomy" "$TMP_DIR/float_nan_trichotomy.sdr" "requires violated"
+expect_contract_fail "float_nan_trichotomy" "$TMP_DIR/float_nan_trichotomy.sdr" "requires violated"
 
 cat > "$TMP_DIR/float_signed_zero.sdr" << 'EOF'
 use std.str.intToStr
@@ -518,7 +518,7 @@ def main(): Void = {
     printLn(intToStr(accept(@c, { c <- 4; 0 })))
 }
 EOF
-expect_check_trap "probe_args" "$TMP_DIR/probe_args.sdr" "requires violated"
+expect_contract_fail "probe_args" "$TMP_DIR/probe_args.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_erase.sdr" << 'EOF'
 use std.str.intToStr
@@ -557,7 +557,7 @@ def main(): Void = {
     printLn(intToStr(accept(@c, 0)))
 }
 EOF
-expect_check_trap "probe_branch" "$TMP_DIR/probe_branch.sdr" "requires violated"
+expect_contract_fail "probe_branch" "$TMP_DIR/probe_branch.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_letwrite.sdr" << 'EOF'
 use std.str.intToStr
@@ -571,7 +571,7 @@ def main(): Void = {
     printLn(intToStr(accept(@c, 0)))
 }
 EOF
-expect_check_trap "probe_letwrite" "$TMP_DIR/probe_letwrite.sdr" "requires violated"
+expect_contract_fail "probe_letwrite" "$TMP_DIR/probe_letwrite.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_guard.sdr" << 'EOF'
 use std.str.intToStr
@@ -587,7 +587,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "probe_guard" "$TMP_DIR/probe_guard.sdr" "requires violated"
+expect_contract_fail "probe_guard" "$TMP_DIR/probe_guard.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_guard_lit.sdr" << 'EOF'
 use std.str.intToStr
@@ -604,7 +604,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "probe_guard_lit" "$TMP_DIR/probe_guard_lit.sdr" "requires violated"
+expect_contract_fail "probe_guard_lit" "$TMP_DIR/probe_guard_lit.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_short.sdr" << 'EOF'
 use std.str.intToStr
@@ -618,7 +618,7 @@ def main(): Void = {
     printLn(intToStr(accept(@c, 0)))
 }
 EOF
-expect_check_trap "probe_short" "$TMP_DIR/probe_short.sdr" "requires violated"
+expect_contract_fail "probe_short" "$TMP_DIR/probe_short.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_loops.sdr" << 'EOF'
 use std.str.intToStr
@@ -637,7 +637,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "probe_loops" "$TMP_DIR/probe_loops.sdr" "requires violated"
+expect_contract_fail "probe_loops" "$TMP_DIR/probe_loops.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_alias.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecLen, vecClear, vecPush}
@@ -655,7 +655,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "probe_alias" "$TMP_DIR/probe_alias.sdr" "requires violated"
+expect_contract_fail "probe_alias" "$TMP_DIR/probe_alias.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_alias_arg.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecLen, vecClear, vecPush}
@@ -672,7 +672,7 @@ def main(): Void = {
     }
 }
 EOF
-expect_check_trap "probe_alias_arg" "$TMP_DIR/probe_alias_arg.sdr" "requires violated"
+expect_contract_fail "probe_alias_arg" "$TMP_DIR/probe_alias_arg.sdr" "requires violated"
 
 # ---------------------------------------------------------------------------
 # 6. Layer 2 $pco_fast Preservation of ensures / nested / decreases / assert / eligibility gates
@@ -685,7 +685,7 @@ pub verified def wrap(x: Int): Option Int
 = Some(x)
 def main(): Void = { let _ = wrap(4); printLn("returned") }
 EOF
-expect_check_trap "probe_nested_ensures" "$TMP_DIR/probe_nested_ensures.sdr" "ensures violated"
+expect_contract_fail "probe_nested_ensures" "$TMP_DIR/probe_nested_ensures.sdr" "ensures violated"
 
 cat > "$TMP_DIR/probe_decreases.sdr" << 'EOF'
 use std.str.intToStr
@@ -696,7 +696,7 @@ pub verified def accept(x: Int, y: Int): Int
 = x
 def main(): Void = printLn(intToStr(accept(4, 0)))
 EOF
-expect_check_trap "probe_decreases" "$TMP_DIR/probe_decreases.sdr" "decreases"
+expect_contract_fail "probe_decreases" "$TMP_DIR/probe_decreases.sdr" "decreases"
 
 cat > "$TMP_DIR/probe_assert.sdr" << 'EOF'
 use std.str.intToStr
@@ -706,7 +706,7 @@ pub verified def accept(x: Int, y: Int): Int
 = { assert(x != 4); x }
 def main(): Void = printLn(intToStr(accept(4, 0)))
 EOF
-expect_check_trap "probe_assert" "$TMP_DIR/probe_assert.sdr" "assert violated"
+expect_contract_fail "probe_assert" "$TMP_DIR/probe_assert.sdr" "assert violated"
 
 cat > "$TMP_DIR/probe_public.sdr" << 'EOF'
 use std.str.intToStr
@@ -716,7 +716,7 @@ pub verified def accept(x: Int, y: Int): Int
 = x
 def main(): Void = printLn(intToStr(accept(-7, 0)))
 EOF
-expect_check_trap "probe_public" "$TMP_DIR/probe_public.sdr" "requires violated"
+expect_contract_fail "probe_public" "$TMP_DIR/probe_public.sdr" "requires violated"
 
 cat > "$TMP_DIR/probe_ineligible.sdr" << 'EOF'
 use std.str.intToStr
@@ -847,7 +847,7 @@ if [ "$CMO_E" != "-7:-3|-7:-3|-7:-3" ] || [ "$CMO_C" != "-7:-3|-7:-3|-7:-3" ] ||
     exit 1
 fi
 
-cat > "$TMP_DIR/compound_fast_entry_trap.sdr" << 'EOF'
+cat > "$TMP_DIR/compound_fast_entry_fail.sdr" << 'EOF'
 use std.str.intToStr
 def opaqueInt(x: Int): Int = {
     let acc = cell x;
@@ -871,7 +871,7 @@ def main(): Void = {
     printLn(intToStr(accept(v)))
 }
 EOF
-expect_check_trap "compound_fast_entry_trap" "$TMP_DIR/compound_fast_entry_trap.sdr" "requires violated"
+expect_contract_fail "compound_fast_entry_fail" "$TMP_DIR/compound_fast_entry_fail.sdr" "requires violated"
 
 cat > "$TMP_DIR/short_circuit_rhs_panic.sdr" << 'EOF'
 use std.str.intToStr
@@ -987,7 +987,7 @@ if [ "$UNAME_S" = "Darwin" ] && [ "$UNAME_M" = "arm64" ]; then
     fi
 fi
 
-cat > "$TMP_DIR/user_sdr_res_check_trap.sdr" << 'EOF'
+cat > "$TMP_DIR/user_sdr_res_check_fail.sdr" << 'EOF'
 use std.str.intToStr
 pub verified def choose(x: Int): Int = {
     let __sdr_res = if (x > 1) 1 else 2;
@@ -1001,7 +1001,7 @@ def main(): Void = {
     printLn(intToStr(accept(v)))
 }
 EOF
-expect_check_trap "user_sdr_res_check_trap" "$TMP_DIR/user_sdr_res_check_trap.sdr" "requires violated"
+expect_contract_fail "user_sdr_res_check_fail" "$TMP_DIR/user_sdr_res_check_fail.sdr" "requires violated"
 
 # ---------------------------------------------------------------------------
 # 9. Cold Z3 Proofs + Body-Only Negative Mutants for core.pco.kernel
