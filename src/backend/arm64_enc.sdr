@@ -1,0 +1,722 @@
+// Pure Sidra ARM64 (AArch64) Binary Instruction Encoder & Verified Bitfield Kernels
+// (`backend.arm64_enc`)
+//
+// Spec-first verified bitfield encoders for AArch64 instructions and 16-byte aligned
+// AAPCS64 stack frames. Every `verified def` kernel is proven with Z3 (`sidra verify`)
+// and invoked directly by `backend.arm64_codegen` (zero orphan kernels).
+
+use std.vec.{Vec, vecPush}
+
+// ============================================================================
+// 1. ARM64 Condition Codes & Register Constants
+// ============================================================================
+
+pub def ccEq(): Int = 0 // EQ: Z == 1
+pub def ccNe(): Int = 1 // NE: Z == 0
+pub def ccCs(): Int = 2 // CS/HS: C == 1 (unsigned >=)
+pub def ccCc(): Int = 3 // CC/LO: C == 0 (unsigned <)
+pub def ccMi(): Int = 4 // MI: N == 1 (FP <)
+pub def ccPl(): Int = 5 // PL: N == 0
+pub def ccVs(): Int = 6 // VS: V == 1 (FP unordered)
+pub def ccVc(): Int = 7 // VC: V == 0 (FP ordered)
+pub def ccHi(): Int = 8 // HI: C == 1 && Z == 0 (unsigned >, FP >)
+pub def ccLs(): Int = 9 // LS: C == 0 || Z == 1 (unsigned <=, FP <=)
+pub def ccGe(): Int = 10 // GE: N == V (signed >=, FP >=)
+pub def ccLt(): Int = 11 // LT: N != V (signed <)
+pub def ccGt(): Int = 12 // GT: Z == 0 && N == V (signed >, FP >)
+pub def ccLe(): Int = 13 // LE: Z == 1 || N != V (signed <=)
+
+pub def regFp(): Int = 29
+pub def regLr(): Int = 30
+pub def regSp(): Int = 31
+pub def regZr(): Int = 31
+
+// Scratch registers reserved exclusively for codegen materialization / spill reloads.
+pub def regScratch0(): Int = 16
+pub def regScratch1(): Int = 17
+pub def regFpScratch0(): Int = 16
+pub def regFpScratch1(): Int = 17
+
+// ============================================================================
+// 2. Verified Stack Frame Alignment & Immediate Range Kernels
+// ============================================================================
+
+/// Round `rawBytes` up to the tightest 16-byte multiple (AAPCS64 SP invariant).
+pub verified def arm64Align16(rawBytes: Int): Int
+  requires 0 <= rawBytes && rawBytes <= 1073741808
+  ensures r -> r >= rawBytes && (r & 15) == 0 && (r - rawBytes) < 16
+= (rawBytes + 15) & (0 - 16)
+
+/// Exact check whether a byte offset `off` fits in an unsigned scaled 12-bit
+/// `LDR`/`STR` immediate for access width `1 << scaleLog2` (`scaleLog2` in `0..3`).
+pub verified def arm64UImm12Fits(off: Int, scaleLog2: Int): Bool
+  requires 0 <= scaleLog2 && scaleLog2 <= 3
+  ensures ok -> ok <==> (
+    off >= 0
+    && (off & ((1 << scaleLog2) - 1)) == 0
+    && (off >>> scaleLog2) <= 4095
+  )
+= {
+  let alignMask = (1 << scaleLog2) - 1;
+  off >= 0 && (off & alignMask) == 0 && (off >>> scaleLog2) <= 4095
+}
+
+/// Exact check whether a signed byte offset `off` fits in a 9-bit `LDUR`/`STUR` immediate.
+pub verified def arm64SImm9Fits(off: Int): Bool
+  ensures ok -> ok <==> (off >= -256 && off <= 255)
+= off >= -256 && off <= 255
+
+/// Exact check whether a signed byte offset `off` fits in a 7-bit 8-byte-scaled `LDP`/`STP` immediate.
+pub verified def arm64LdpOffFits(off: Int): Bool
+  ensures ok -> ok <==> (off >= -512 && off <= 504 && (off & 7) == 0)
+= off >= -512 && off <= 504 && (off & 7) == 0
+
+/// Exact check whether `imm` fits in an unshifted 12-bit `ADD`/`SUB` immediate (`0..4095`).
+pub verified def arm64AddSubImm12Fits(imm: Int): Bool
+  ensures ok -> ok <==> (imm >= 0 && imm <= 4095)
+= imm >= 0 && imm <= 4095
+
+// ============================================================================
+// 3. Verified ARM64 Instruction Bit-Encoding Kernels
+// ============================================================================
+
+/// Encode `ADD`/`SUB`/`ADDS`/`SUBS (immediate, sh=0)` into a 32-bit AArch64 word.
+pub verified def arm64EncAddSubImm(
+  is64: Bool,
+  isSub: Bool,
+  setFlags: Bool,
+  imm12: Int,
+  rn: Int,
+  rd: Int
+): Int
+  requires 0 <= imm12 && imm12 <= 4095
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 30) & 1) == (if (isSub) 1 else 0))
+  && (((w >>> 29) & 1) == (if (setFlags) 1 else 0))
+  && (((w >>> 24) & 31) == 17)
+  && (((w >>> 22) & 3) == 0)
+  && (((w >>> 10) & 4095) == imm12)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | ((if (isSub) 1 else 0) << 30)
+  | ((if (setFlags) 1 else 0) << 29)
+  | (17 << 24)
+  | (imm12 << 10)
+  | (rn << 5)
+  | rd
+
+/// Encode `ADD`/`SUB`/`ADDS`/`SUBS (shifted register, shift=0)` into a 32-bit AArch64 word.
+pub verified def arm64EncAddSubReg(
+  is64: Bool,
+  isSub: Bool,
+  setFlags: Bool,
+  rm: Int,
+  rn: Int,
+  rd: Int
+): Int
+  requires 0 <= rm && rm <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 30) & 1) == (if (isSub) 1 else 0))
+  && (((w >>> 29) & 1) == (if (setFlags) 1 else 0))
+  && (((w >>> 24) & 31) == 11)
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | ((if (isSub) 1 else 0) << 30)
+  | ((if (setFlags) 1 else 0) << 29)
+  | (11 << 24)
+  | (rm << 16)
+  | (rn << 5)
+  | rd
+
+/// Encode `AND`/`ORR`/`EOR`/`ANDS` (and `BIC`/`ORN`/`EON` when `invertN`) (shifted register, shift=0).
+/// `opc`: `0=AND`, `1=ORR`, `2=EOR`, `3=ANDS`.
+pub verified def arm64EncLogicalReg(
+  is64: Bool,
+  opc: Int,
+  invertN: Bool,
+  rm: Int,
+  rn: Int,
+  rd: Int
+): Int
+  requires 0 <= opc && opc <= 3
+  requires 0 <= rm && rm <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 29) & 3) == opc)
+  && (((w >>> 24) & 31) == 10)
+  && (((w >>> 21) & 1) == (if (invertN) 1 else 0))
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | (opc << 29)
+  | (10 << 24)
+  | ((if (invertN) 1 else 0) << 21)
+  | (rm << 16)
+  | (rn << 5)
+  | rd
+
+/// Encode `MOVN` (`opc=0`), `MOVZ` (`opc=2`), or `MOVK` (`opc=3`).
+pub verified def arm64EncMoveWide(
+  is64: Bool,
+  opc: Int,
+  hw: Int,
+  imm16: Int,
+  rd: Int
+): Int
+  requires opc == 0 || opc == 2 || opc == 3
+  requires 0 <= hw && hw <= (if (is64) 3 else 1)
+  requires 0 <= imm16 && imm16 <= 65535
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 29) & 3) == opc)
+  && (((w >>> 23) & 63) == 37)
+  && (((w >>> 21) & 3) == hw)
+  && (((w >>> 5) & 65535) == imm16)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | (opc << 29)
+  | (37 << 23)
+  | (hw << 21)
+  | (imm16 << 5)
+  | rd
+
+/// Encode unsigned-offset `LDR`/`STR`/`LDRSB`/`LDRSH`/`LDRSW` (GP and FP).
+/// `sizeLog2`: `0=8b, 1=16b, 2=32b, 3=64b`; `opc`: `0=STR, 1=LDR(unsigned), 2=LDR(signed->64b)`.
+pub verified def arm64EncLdrStrUImm(
+  sizeLog2: Int,
+  isFp: Bool,
+  opc: Int,
+  scaledImm12: Int,
+  rn: Int,
+  rt: Int
+): Int
+  requires 0 <= sizeLog2 && sizeLog2 <= 3
+  requires 0 <= opc && opc <= 2
+  requires !(isFp && opc == 2)
+  requires 0 <= scaledImm12 && scaledImm12 <= 4095
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rt && rt <= 31
+  ensures w ->
+  (((w >>> 30) & 3) == sizeLog2)
+  && (((w >>> 27) & 7) == 7)
+  && (((w >>> 26) & 1) == (if (isFp) 1 else 0))
+  && (((w >>> 24) & 3) == 1)
+  && (((w >>> 22) & 3) == opc)
+  && (((w >>> 10) & 4095) == scaledImm12)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rt)
+  = (sizeLog2 << 30)
+  | (7 << 27)
+  | ((if (isFp) 1 else 0) << 26)
+  | (1 << 24)
+  | (opc << 22)
+  | (scaledImm12 << 10)
+  | (rn << 5)
+  | rt
+
+/// Encode unscaled signed-9-bit `LDUR`/`STUR` (GP and FP).
+pub verified def arm64EncLdurStur(
+  sizeLog2: Int,
+  isFp: Bool,
+  opc: Int,
+  simm9: Int,
+  rn: Int,
+  rt: Int
+): Int
+  requires 0 <= sizeLog2 && sizeLog2 <= 3
+  requires 0 <= opc && opc <= 2
+  requires !(isFp && opc == 2)
+  requires -256 <= simm9 && simm9 <= 255
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rt && rt <= 31
+  ensures w ->
+  (((w >>> 30) & 3) == sizeLog2)
+  && (((w >>> 27) & 7) == 7)
+  && (((w >>> 26) & 1) == (if (isFp) 1 else 0))
+  && (((w >>> 24) & 3) == 0)
+  && (((w >>> 22) & 3) == opc)
+  && (((w >>> 12) & 511) == (simm9 & 511))
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rt)
+  = (sizeLog2 << 30)
+  | (7 << 27)
+  | ((if (isFp) 1 else 0) << 26)
+  | (opc << 22)
+  | ((simm9 & 511) << 12)
+  | (rn << 5)
+  | rt
+
+/// Encode 64-bit `LDP`/`STP` (GP `xN` or FP `dN`).
+/// `mode`: `1=post-index`, `2=signed-offset`, `3=pre-index`; `imm7` in `-64..63` (scaled by 8).
+pub verified def arm64EncLdpStp64(
+  isFp: Bool,
+  mode: Int,
+  isLoad: Bool,
+  imm7: Int,
+  rt2: Int,
+  rn: Int,
+  rt: Int
+): Int
+  requires mode == 1 || mode == 2 || mode == 3
+  requires -64 <= imm7 && imm7 <= 63
+  requires 0 <= rt2 && rt2 <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rt && rt <= 31
+  ensures w ->
+  (((w >>> 30) & 3) == (if (isFp) 1 else 2))
+  && (((w >>> 27) & 7) == 5)
+  && (((w >>> 26) & 1) == (if (isFp) 1 else 0))
+  && (((w >>> 23) & 7) == mode)
+  && (((w >>> 22) & 1) == (if (isLoad) 1 else 0))
+  && (((w >>> 15) & 127) == (imm7 & 127))
+  && (((w >>> 10) & 31) == rt2)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rt)
+  = ((if (isFp) 1 else 2) << 30)
+  | (5 << 27)
+  | ((if (isFp) 1 else 0) << 26)
+  | (mode << 23)
+  | ((if (isLoad) 1 else 0) << 22)
+  | ((imm7 & 127) << 15)
+  | (rt2 << 10)
+  | (rn << 5)
+  | rt
+
+/// Encode `B` (`isLink=false`) or `BL` (`isLink=true`) with signed 26-bit word delta.
+pub verified def arm64EncBranch26(isLink: Bool, imm26: Int): Int
+  requires -33554432 <= imm26 && imm26 <= 33554431
+  ensures w ->
+  (((w >>> 31) & 1) == (if (isLink) 1 else 0))
+  && (((w >>> 26) & 31) == 5)
+  && ((w & 67108863) == (imm26 & 67108863))
+  = ((if (isLink) 1 else 0) << 31)
+  | (5 << 26)
+  | (imm26 & 67108863)
+
+/// Encode `B.cond` with signed 19-bit word delta.
+pub verified def arm64EncBCond(cond: Int, imm19: Int): Int
+  requires 0 <= cond && cond <= 15
+  requires -262144 <= imm19 && imm19 <= 262143
+  ensures w ->
+  (((w >>> 24) & 255) == 84)
+  && (((w >>> 5) & 524287) == (imm19 & 524287))
+  && (((w >>> 4) & 1) == 0)
+  && ((w & 15) == cond)
+  = (84 << 24)
+  | ((imm19 & 524287) << 5)
+  | cond
+
+/// Encode `CBZ` (`isNonZero=false`) or `CBNZ` (`isNonZero=true`) with signed 19-bit word delta.
+pub verified def arm64EncCbzCbnz(is64: Bool, isNonZero: Bool, imm19: Int, rt: Int): Int
+  requires -262144 <= imm19 && imm19 <= 262143
+  requires 0 <= rt && rt <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 25) & 63) == 26)
+  && (((w >>> 24) & 1) == (if (isNonZero) 1 else 0))
+  && (((w >>> 5) & 524287) == (imm19 & 524287))
+  && ((w & 31) == rt)
+  = ((if (is64) 1 else 0) << 31)
+  | (26 << 25)
+  | ((if (isNonZero) 1 else 0) << 24)
+  | ((imm19 & 524287) << 5)
+  | rt
+
+/// Encode `ADRP Xd, #page` splitting `imm21` into `immlo` (bits 30:29) and `immhi` (bits 23:5).
+pub verified def arm64EncAdrp(imm21: Int, rd: Int): Int
+  requires -1048576 <= imm21 && imm21 <= 1048575
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == 1)
+  && (((w >>> 29) & 3) == (imm21 & 3))
+  && (((w >>> 24) & 31) == 16)
+  && (((w >>> 5) & 524287) == ((imm21 >>> 2) & 524287))
+  && ((w & 31) == rd)
+  = (1 << 31)
+  | ((imm21 & 3) << 29)
+  | (16 << 24)
+  | (((imm21 >>> 2) & 524287) << 5)
+  | rd
+
+/// Encode `CSEL` (`isInc=false`) or `CSINC` (`isInc=true`).
+pub verified def arm64EncCsel(is64: Bool, isInc: Bool, cond: Int, rm: Int, rn: Int, rd: Int): Int
+  requires 0 <= cond && cond <= 15
+  requires 0 <= rm && rm <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 21) & 255) == 212)
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 12) & 15) == cond)
+  && (((w >>> 10) & 3) == (if (isInc) 1 else 0))
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | (212 << 21)
+  | (rm << 16)
+  | (cond << 12)
+  | ((if (isInc) 1 else 0) << 10)
+  | (rn << 5)
+  | rd
+
+/// Encode `MADD` (`isSub=false`, `MUL` when `ra==31`) or `MSUB` (`isSub=true`).
+pub verified def arm64EncMaddMsub(is64: Bool, isSub: Bool, rm: Int, ra: Int, rn: Int, rd: Int): Int
+  requires 0 <= rm && rm <= 31
+  requires 0 <= ra && ra <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 21) & 1023) == 216)
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 15) & 1) == (if (isSub) 1 else 0))
+  && (((w >>> 10) & 31) == ra)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | (216 << 21)
+  | (rm << 16)
+  | ((if (isSub) 1 else 0) << 15)
+  | (ra << 10)
+  | (rn << 5)
+  | rd
+
+/// Encode 2-source integer ops: `op6 = 2 (UDIV), 3 (SDIV), 8 (LSLV), 9 (LSRV), 10 (ASRV)`.
+pub verified def arm64EncDataProc2Src(is64: Bool, op6: Int, rm: Int, rn: Int, rd: Int): Int
+  requires op6 == 2 || op6 == 3 || op6 == 8 || op6 == 9 || op6 == 10
+  requires 0 <= rm && rm <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 31) & 1) == (if (is64) 1 else 0))
+  && (((w >>> 21) & 1023) == 214)
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 10) & 63) == op6)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = ((if (is64) 1 else 0) << 31)
+  | (214 << 21)
+  | (rm << 16)
+  | (op6 << 10)
+  | (rn << 5)
+  | rd
+
+/// Encode scalar IEEE-754 binary FP ops (`FMUL=0, FDIV=1, FADD=2, FSUB=3` -> `op4`).
+pub verified def arm64EncFpBin(isF64: Bool, op4: Int, rm: Int, rn: Int, rd: Int): Int
+  requires 0 <= op4 && op4 <= 3
+  requires 0 <= rm && rm <= 31
+  requires 0 <= rn && rn <= 31
+  requires 0 <= rd && rd <= 31
+  ensures w ->
+  (((w >>> 24) & 255) == 30)
+  && (((w >>> 22) & 3) == (if (isF64) 1 else 0))
+  && (((w >>> 21) & 1) == 1)
+  && (((w >>> 16) & 31) == rm)
+  && (((w >>> 12) & 15) == op4)
+  && (((w >>> 10) & 3) == 2)
+  && (((w >>> 5) & 31) == rn)
+  && ((w & 31) == rd)
+  = (30 << 24)
+  | ((if (isF64) 1 else 0) << 22)
+  | (1 << 21)
+  | (rm << 16)
+  | (op4 << 12)
+  | (2 << 10)
+  | (rn << 5)
+  | rd
+
+// ============================================================================
+// 4. Thin Instruction Emission Helpers (Direct Consumers of Verified Kernels)
+// ============================================================================
+
+pub def emitWord(buf: Vec Int, w: Int): Void =
+  vecPush(buf, w & 4294967295)
+
+pub def emitNop(buf: Vec Int): Void = emitWord(buf, 3573751839) // 0xD503201F
+pub def emitRet(buf: Vec Int): Void = emitWord(buf, 3596551104) // 0xD65F03C0
+pub def emitBrk(buf: Vec Int, imm16: Int): Void = emitWord(buf, 3558866944 | ((imm16 & 65535) << 5)) // 0xD4200000
+pub def emitBr(buf: Vec Int, rn: Int): Void = emitWord(buf, 3592355840 | ((rn & 31) << 5)) // 0xD61F0000
+pub def emitBlr(buf: Vec Int, rn: Int): Void = emitWord(buf, 3594452992 | ((rn & 31) << 5)) // 0xD63F0000
+
+pub def emitB(buf: Vec Int, imm26: Int): Void =
+  emitWord(buf, arm64EncBranch26(false, imm26))
+
+pub def emitBl(buf: Vec Int, imm26: Int): Void =
+  emitWord(buf, arm64EncBranch26(true, imm26))
+
+pub def emitBCond(buf: Vec Int, cond: Int, imm19: Int): Void =
+  emitWord(buf, arm64EncBCond(cond, imm19))
+
+pub def emitCbz(buf: Vec Int, is64: Bool, rt: Int, imm19: Int): Void =
+  emitWord(buf, arm64EncCbzCbnz(is64, false, imm19, rt))
+
+pub def emitCbnz(buf: Vec Int, is64: Bool, rt: Int, imm19: Int): Void =
+  emitWord(buf, arm64EncCbzCbnz(is64, true, imm19, rt))
+
+pub def emitAdrp(buf: Vec Int, rd: Int, imm21: Int): Void =
+  emitWord(buf, arm64EncAdrp(imm21, rd))
+
+pub def emitAddImm(buf: Vec Int, is64: Bool, rd: Int, rn: Int, imm12: Int): Void =
+  emitWord(buf, arm64EncAddSubImm(is64, false, false, imm12, rn, rd))
+
+pub def emitSubImm(buf: Vec Int, is64: Bool, rd: Int, rn: Int, imm12: Int): Void =
+  emitWord(buf, arm64EncAddSubImm(is64, true, false, imm12, rn, rd))
+
+pub def emitCmpImm(buf: Vec Int, is64: Bool, rn: Int, imm12: Int): Void =
+  emitWord(buf, arm64EncAddSubImm(is64, true, true, imm12, rn, 31))
+
+pub def emitAddReg(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncAddSubReg(is64, false, false, rm, rn, rd))
+
+pub def emitSubReg(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncAddSubReg(is64, true, false, rm, rn, rd))
+
+pub def emitCmpReg(buf: Vec Int, is64: Bool, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncAddSubReg(is64, true, true, rm, rn, 31))
+
+pub def emitNegReg(buf: Vec Int, is64: Bool, rd: Int, rm: Int): Void =
+  emitWord(buf, arm64EncAddSubReg(is64, true, false, rm, 31, rd))
+
+pub def emitAndReg(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncLogicalReg(is64, 0, false, rm, rn, rd))
+
+pub def emitOrrReg(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncLogicalReg(is64, 1, false, rm, rn, rd))
+
+pub def emitEorReg(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncLogicalReg(is64, 2, false, rm, rn, rd))
+
+pub def emitMvnReg(buf: Vec Int, is64: Bool, rd: Int, rm: Int): Void =
+  emitWord(buf, arm64EncLogicalReg(is64, 1, true, rm, 31, rd))
+
+pub def emitMovReg(buf: Vec Int, is64: Bool, rd: Int, rm: Int): Void =
+  if (rd != rm || !is64) emitWord(buf, arm64EncLogicalReg(is64, 1, false, rm, 31, rd)) else ()
+
+pub def emitMovSp(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, arm64EncAddSubImm(true, false, false, 0, rn, rd))
+
+pub def emitMul(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncMaddMsub(is64, false, rm, 31, rn, rd))
+
+pub def emitMsub(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int, ra: Int): Void =
+  emitWord(buf, arm64EncMaddMsub(is64, true, rm, ra, rn, rd))
+
+pub def emitUdiv(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncDataProc2Src(is64, 2, rm, rn, rd))
+
+pub def emitSdiv(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncDataProc2Src(is64, 3, rm, rn, rd))
+
+pub def emitLslv(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncDataProc2Src(is64, 8, rm, rn, rd))
+
+pub def emitLsrv(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncDataProc2Src(is64, 9, rm, rn, rd))
+
+pub def emitAsrv(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncDataProc2Src(is64, 10, rm, rn, rd))
+
+pub def emitCsel(buf: Vec Int, is64: Bool, rd: Int, rn: Int, rm: Int, cond: Int): Void =
+  emitWord(buf, arm64EncCsel(is64, false, cond, rm, rn, rd))
+
+pub def emitCset(buf: Vec Int, is64: Bool, rd: Int, cond: Int): Void =
+  emitWord(buf, arm64EncCsel(is64, true, cond ^ 1, 31, 31, rd))
+
+pub def emitClz(buf: Vec Int, is64: Bool, rd: Int, rn: Int): Void =
+  emitWord(buf, ((if (is64) 1 else 0) << 31) | 1522536448 | ((rn & 31) << 5) | (rd & 31)) // 0x5AC01000 | sf
+
+pub def emitRbit(buf: Vec Int, is64: Bool, rd: Int, rn: Int): Void =
+  emitWord(buf, ((if (is64) 1 else 0) << 31) | 1522532352 | ((rn & 31) << 5) | (rd & 31)) // 0x5AC00000 | sf
+
+// Sign / zero extensions (SBFM / UBFM)
+pub def emitSxtw(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, 2470476800 | ((rn & 31) << 5) | (rd & 31)) // 0x93407C00
+pub def emitSxth(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, 2470460416 | ((rn & 31) << 5) | (rd & 31)) // 0x93403C00
+pub def emitSxtb(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, 2470452224 | ((rn & 31) << 5) | (rd & 31)) // 0x93401C00
+pub def emitUxtb(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, 1392516096 | ((rn & 31) << 5) | (rd & 31)) // 0x53001C00
+pub def emitUxth(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitWord(buf, 1392524288 | ((rn & 31) << 5) | (rd & 31)) // 0x53003C00
+pub def emitUxtw(buf: Vec Int, rd: Int, rn: Int): Void =
+  emitMovReg(buf, false, rd, rn) // MOV Wd, Wn zero-extends bits 63:32
+
+// Materialize an arbitrary 64-bit immediate into `rd` using minimal MOVZ/MOVN + MOVK sequence.
+pub def emitMovImm64(buf: Vec Int, rd: Int, imm: Int): Void = {
+  if (imm == 0) {
+    emitWord(buf, arm64EncMoveWide(true, 2, 0, 0, rd))
+  } else if (imm == -1) {
+    emitWord(buf, arm64EncMoveWide(true, 0, 0, 0, rd))
+  } else if (imm < 0 && imm >= -65536) {
+    let inv = (~imm) & 65535;
+    emitWord(buf, arm64EncMoveWide(true, 0, 0, inv, rd))
+  } else {
+    let h0 = imm & 65535;
+    let h1 = (imm >>> 16) & 65535;
+    let h2 = (imm >>> 32) & 65535;
+    let h3 = (imm >>> 48) & 65535;
+    let emitted = cell false;
+    let emitChunk = (hw: Int, val16: Int) ->
+      if (val16 != 0) {
+        if (!@emitted) {
+          emitWord(buf, arm64EncMoveWide(true, 2, hw, val16, rd));
+          emitted <- true
+        } else {
+          emitWord(buf, arm64EncMoveWide(true, 3, hw, val16, rd))
+        }
+      };
+    emitChunk(0, h0);
+    emitChunk(1, h1);
+    emitChunk(2, h2);
+    emitChunk(3, h3);
+    if (!@emitted) emitWord(buf, arm64EncMoveWide(true, 2, 0, 0, rd))
+  }
+}
+
+/// Add a signed byte offset `off` to `rn`, placing result in `rd` (using `scratch` if needed).
+/// Safe when `rn == sp` or `rd == sp`.
+pub def emitAddOffset(buf: Vec Int, rd: Int, rn: Int, off: Int, scratch: Int): Void =
+  if (off == 0) {
+    if (rd != rn) emitMovSp(buf, rd, rn) else ()
+  } else if (arm64AddSubImm12Fits(off)) {
+    emitAddImm(buf, true, rd, rn, off)
+  } else if (off < 0 && arm64AddSubImm12Fits(0 - off)) {
+    emitSubImm(buf, true, rd, rn, 0 - off)
+  } else {
+    emitMovImm64(buf, scratch, off);
+    // Extended register ADD (UXTX) supports SP as Rn and Rd: 0x8B206000
+    emitWord(buf, 2334154752 | ((scratch & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+  }
+
+/// Load GP/FP register from `[base + off]` for any signed `off` (`scratch` used only if `off` out of range).
+pub def emitMemLoad(
+  buf: Vec Int,
+  sizeLog2: Int,
+  isFp: Bool,
+  isSigned: Bool,
+  rt: Int,
+  base: Int,
+  off: Int,
+  scratch: Int
+): Void = {
+  let opc = if (isSigned && !isFp && sizeLog2 < 3) 2 else 1;
+  if (arm64UImm12Fits(off, sizeLog2)) {
+    emitWord(buf, arm64EncLdrStrUImm(sizeLog2, isFp, opc, off >>> sizeLog2, base, rt))
+  } else if (arm64SImm9Fits(off)) {
+    emitWord(buf, arm64EncLdurStur(sizeLog2, isFp, opc, off, base, rt))
+  } else {
+    emitAddOffset(buf, scratch, base, off, scratch);
+    emitWord(buf, arm64EncLdrStrUImm(sizeLog2, isFp, opc, 0, scratch, rt))
+  }
+}
+
+/// Store GP/FP register to `[base + off]` for any signed `off` (`scratch` used only if `off` out of range).
+pub def emitMemStore(
+  buf: Vec Int,
+  sizeLog2: Int,
+  isFp: Bool,
+  rt: Int,
+  base: Int,
+  off: Int,
+  scratch: Int
+): Void =
+  if (arm64UImm12Fits(off, sizeLog2)) {
+    emitWord(buf, arm64EncLdrStrUImm(sizeLog2, isFp, 0, off >>> sizeLog2, base, rt))
+  } else if (arm64SImm9Fits(off)) {
+    emitWord(buf, arm64EncLdurStur(sizeLog2, isFp, 0, off, base, rt))
+  } else {
+    emitAddOffset(buf, scratch, base, off, scratch);
+    emitWord(buf, arm64EncLdrStrUImm(sizeLog2, isFp, 0, 0, scratch, rt))
+  }
+
+pub def emitStpPre(buf: Vec Int, isFp: Bool, rt: Int, rt2: Int, rn: Int, off: Int): Void =
+  emitWord(buf, arm64EncLdpStp64(isFp, 3, false, off >> 3, rt2, rn, rt))
+
+pub def emitLdpPost(buf: Vec Int, isFp: Bool, rt: Int, rt2: Int, rn: Int, off: Int): Void =
+  emitWord(buf, arm64EncLdpStp64(isFp, 1, true, off >> 3, rt2, rn, rt))
+
+pub def emitStpSigned(buf: Vec Int, isFp: Bool, rt: Int, rt2: Int, rn: Int, off: Int): Void =
+  if (arm64LdpOffFits(off)) {
+    emitWord(buf, arm64EncLdpStp64(isFp, 2, false, off >> 3, rt2, rn, rt))
+  } else {
+    emitMemStore(buf, 3, isFp, rt, rn, off, regScratch0());
+    emitMemStore(buf, 3, isFp, rt2, rn, off + 8, regScratch0())
+  }
+
+pub def emitLdpSigned(buf: Vec Int, isFp: Bool, rt: Int, rt2: Int, rn: Int, off: Int): Void =
+  if (arm64LdpOffFits(off)) {
+    emitWord(buf, arm64EncLdpStp64(isFp, 2, true, off >> 3, rt2, rn, rt))
+  } else {
+    emitMemLoad(buf, 3, isFp, false, rt, rn, off, regScratch0());
+    emitMemLoad(buf, 3, isFp, false, rt2, rn, off + 8, regScratch0())
+  }
+
+// ============================================================================
+// 5. Scalar Floating-Point & SIMD PopCount Emission Helpers
+// ============================================================================
+
+pub def emitFadd(buf: Vec Int, isF64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncFpBin(isF64, 2, rm, rn, rd))
+
+pub def emitFsub(buf: Vec Int, isF64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncFpBin(isF64, 3, rm, rn, rd))
+
+pub def emitFmul(buf: Vec Int, isF64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncFpBin(isF64, 0, rm, rn, rd))
+
+pub def emitFdiv(buf: Vec Int, isF64: Bool, rd: Int, rn: Int, rm: Int): Void =
+  emitWord(buf, arm64EncFpBin(isF64, 1, rm, rn, rd))
+
+pub def emitFmovReg(buf: Vec Int, isF64: Bool, rd: Int, rn: Int): Void =
+  if (rd != rn) emitWord(buf, (if (isF64) 509624320 else 505430016) | ((rn & 31) << 5) | (rd & 31)) else () // 0x1E604000 / 0x1E204000
+
+pub def emitFabs(buf: Vec Int, isF64: Bool, rd: Int, rn: Int): Void =
+  emitWord(buf, (if (isF64) 509657088 else 505462784) | ((rn & 31) << 5) | (rd & 31)) // 0x1E60C000 / 0x1E20C000
+
+pub def emitFneg(buf: Vec Int, isF64: Bool, rd: Int, rn: Int): Void =
+  emitWord(buf, (if (isF64) 509689856 else 505495552) | ((rn & 31) << 5) | (rd & 31)) // 0x1E614000 / 0x1E214000
+
+pub def emitFsqrt(buf: Vec Int, isF64: Bool, rd: Int, rn: Int): Void =
+  emitWord(buf, (if (isF64) 509722624 else 505528320) | ((rn & 31) << 5) | (rd & 31)) // 0x1E61C000 / 0x1E21C000
+
+pub def emitFcmp(buf: Vec Int, isF64: Bool, rn: Int, rm: Int): Void =
+  emitWord(buf, (if (isF64) 509616128 else 505421824) | ((rm & 31) << 16) | ((rn & 31) << 5)) // 0x1E602000 / 0x1E202000
+
+pub def emitFcsel(buf: Vec Int, isF64: Bool, rd: Int, rn: Int, rm: Int, cond: Int): Void =
+  emitWord(buf, (if (isF64) 509611008 else 505416704) | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)) // 0x1E600C00 / 0x1E200C00
+
+pub def emitScvtfI64ToF64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2657222656 | ((rn & 31) << 5) | (rd & 31)) // 0x9E620000
+pub def emitScvtfI64ToF32(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2653028352 | ((rn & 31) << 5) | (rd & 31)) // 0x9E220000
+pub def emitScvtfI32ToF64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 509739008 | ((rn & 31) << 5) | (rd & 31)) // 0x1E620000
+pub def emitFcvtzsF64ToI64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2658664448 | ((rn & 31) << 5) | (rd & 31)) // 0x9E780000
+pub def emitFcvtzsF32ToI64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2654470144 | ((rn & 31) << 5) | (rd & 31)) // 0x9E380000
+pub def emitFcvtzsF64ToI32(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 511180800 | ((rn & 31) << 5) | (rd & 31)) // 0x1E780000
+pub def emitFcvtF64ToF32(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 509755392 | ((rn & 31) << 5) | (rd & 31)) // 0x1E624000
+pub def emitFcvtF32ToF64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 505593856 | ((rn & 31) << 5) | (rd & 31)) // 0x1E22C000
+pub def emitFmovGpToF64(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2657550336 | ((rn & 31) << 5) | (rd & 31)) // 0x9E670000
+pub def emitFmovF64ToGp(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 2657484800 | ((rn & 31) << 5) | (rd & 31)) // 0x9E660000
+pub def emitFmovGpToF32(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 505872384 | ((rn & 31) << 5) | (rd & 31)) // 0x1E270000
+pub def emitFmovF32ToGp(buf: Vec Int, rd: Int, rn: Int): Void = emitWord(buf, 505806848 | ((rn & 31) << 5) | (rd & 31)) // 0x1E260000
+
+// Hardware 64-bit popcount via NEON `CNT` + `ADDV` + `UMOV` using `fpTmp` (d16).
+pub def emitPopCount64(buf: Vec Int, rd: Int, rn: Int, fpTmp: Int): Void = {
+  emitFmovGpToF64(buf, fpTmp, rn);
+  emitWord(buf, 237000704 | ((fpTmp & 31) << 5) | (fpTmp & 31)); // CNT Vtmp.8B, Vtmp.8B  (0x0E205800)
+  emitWord(buf, 238139392 | ((fpTmp & 31) << 5) | (fpTmp & 31)); // ADDV Btmp, Vtmp.8B    (0x0E31B800)
+  emitWord(buf, 234961920 | ((fpTmp & 31) << 5) | (rd & 31)) // UMOV Wd, Vtmp.B[0]    (0x0E013C00)
+}

@@ -1,0 +1,2851 @@
+// Thin Sidra LIR & Core IR -> LIR Lowering (`backend.lir`)
+//
+// Runs strictly AFTER monomorphization, L1/L2 effect lowering, layout/escape,
+// and Perceus RC (`core.rc`). Lowers `CoreProgram` into a minimal ~30-op typed
+// instruction-level IR (`LirModule`) with explicit basic blocks and virtual
+// registers, completely independent of LLVM text IR.
+
+use std.control.{forEach, any, all, len, map, lookup}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecToList}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesLen}
+use std.str.{intToStr, strStartsWith, strJoin}
+use ast.{
+  Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
+  schemeBody, assocLookup,
+  Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+  BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+  OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+  OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+  UnOp, UnNot, UnNeg, UnBitNot,
+  VarDecl,
+  Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, findVariantByName}
+use core.ir.{
+  TaggedTerm, CoreArm, ClosureSpec, JoinSpec,
+  TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+  TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+  TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
+  FunDef, GlobalValDef, ExternDef, CoreProgram, extractTypeArgs
+}
+use core.layout.{
+  LayoutEnv, newLayoutEnvFromCoreProgram,
+  UnboxedAdtKind, UaZst, UaTransparent, UaNullNiche, UaScalarNiche, UaFieldNiche, UaEnum, UaStruct, UaTaggedFlat, UaTaggedOverlap,
+  UnboxedAdtSpec, NullableBoxedSpec,
+  unboxedAdtSpecIn, nullableBoxedAdtSpecIn, unwrapTransparentTypeIn, findNullNicheSentinel
+}
+use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKindIn, typeMayFormCycleIn}
+use core.rc.kernel.{RcMode, RcNone}
+use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
+use codegen.rc_layout.{
+  rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
+  rcCodegenPackHeader
+}
+use codegen.shared.{eachListIndexed, eachZippedIndexed, isVoidTy, tyConName, substTypeList, extractAdtNameAndArgs, findVariantByTag}
+use builtins.{
+  lookupBuiltinId, stripRuntimeIntrinsicSuffix, lookupMathOp, lookupPtrMemOp,
+  BuiltinId,
+  BiCellNew, BiCellGet, BiCellSet, BiArrayNew, BiArrayNewZeroed, BiArrayLen, BiArrayGet, BiArraySet, BiArrayClearSlot, BiArrayFreeze, BiImmArrayLen, BiImmArrayGet,
+  BiBitAnd, BiBitOr, BiBitXor, BiBitNot, BiBitShl, BiBitShr, BiBitUshr, BiBitPopCount, BiBitCtz, BiBitClz,
+  BiCharToInt, BiIntToChar, BiIntToI32, BiI32ToInt, BiI32ToFloat, BiFloatToI32, BiIntToI64, BiFloatToBits64, BiBits64ToFloat, BiIntToFloat, BiFloatToInt, BiFloatToF32, BiF32ToFloat, BiIntToF32, BiF32ToInt, BiF32ToBits32, BiBits32ToF32,
+  BiStrLen, BiStrByteAt, BiStrSlice, BiStrConcat, BiFloatToStr, BiParseFloatRaw, BiRandSeed, BiHostOs,
+  BiPtrOffset, BiPtrToInt, BiPtrSize, BiPtrAllocBytes, BiPtrAllocBytes64, BiPtrCopyBytes, BiPtrCopyBytes64, BiPtrFillBytes, BiPtrCopyFromStr, BiPtrSliceFromStr, BiPtrSliceToString, BiPtrToString,
+  BiForeignPtrAlloc, BiForeignPtrNew, BiForeignPtrBorrowed, BiWithForeignPtr,
+  BiGcPin, BiGcDeref, BiGcUnpin, BiGcHandleIsValid, BiGcHandleRaw, BiGcUnboxHandlePtr, BiBlackBox, BiGcKeepAlive,
+  BiAssert, BiAssume, BiGcTrim, BiGcSetThresholds, BiGcHeapLiveBytes, BiGcExternalLiveBytes, BiSysArgc, BiSysArgv, BiPanic,
+  BiGsPtrIsNull, BiGsContractFail, BiGsForeignPtrRaw, BiGsForeignPtrTouch, BiGsLocalCellNew, BiGsLocalData,
+  BiSdrRequires, BiSdrEnsures, BiSdrInvariant, BiSdrDecreases, BiSdrMainReportErr
+}
+
+// ============================================================================
+// 1. Thin Sidra LIR Types (~30 Basic Operations)
+// ============================================================================
+
+pub data RegClass {
+  RcGp,
+  RcFp64,
+  RcFp32,
+} : Eq
+
+pub data LoadWidth {
+  Lw8S,
+  Lw8U,
+  Lw16S,
+  Lw16U,
+  Lw32S,
+  Lw32U,
+  Lw64,
+  LwF32,
+  LwF64,
+} : Eq
+
+pub data IntBinOp {
+  IbAdd,
+  IbSub,
+  IbMul,
+  IbSDiv,
+  IbUDiv,
+  IbSRem,
+  IbURem,
+  IbAnd,
+  IbOr,
+  IbXor,
+  IbShl,
+  IbAShr,
+  IbLShr,
+} : Eq
+
+pub data IntUnOp {
+  IuNeg,
+  IuNot,
+  IuClz,
+  IuCtz,
+  IuPopCnt,
+  IuSext32,
+  IuZext32,
+  IuZext8,
+  IuZext16,
+  IuSext8,
+  IuSext16,
+} : Eq
+
+pub data IntCmpCond {
+  IcEq,
+  IcNe,
+  IcSLt,
+  IcSLe,
+  IcSGt,
+  IcSGe,
+  IcULt,
+  IcULe,
+  IcUGt,
+  IcUGe,
+} : Eq
+
+pub data FpBinOp {
+  FbAdd,
+  FbSub,
+  FbMul,
+  FbDiv,
+} : Eq
+
+pub data FpUnOp {
+  FuNeg,
+  FuAbs,
+  FuSqrt,
+} : Eq
+
+pub data FpCmpCond {
+  FcEq,
+  FcNe,
+  FcLt,
+  FcLe,
+  FcGt,
+  FcGe,
+} : Eq
+
+pub data ConvOp {
+  CvI64ToF64,
+  CvF64ToI64,
+  CvI64ToF32,
+  CvF32ToI64,
+  CvI32ToF64,
+  CvF64ToI32,
+  CvF64ToF32,
+  CvF32ToF64,
+  CvF64ToBits,
+  CvBitsToF64,
+  CvF32ToBits,
+  CvBitsToF32,
+} : Eq
+
+pub data LirInst {
+  LiMov(Int, Int, RegClass),
+  LiConstI64(Int, Int),
+  LiConstF64(Int, Int),
+  LiConstF32(Int, Int),
+  LiSymAddr(Int, String),
+  LiStackAddr(Int, Int),
+  LiLoad(Int, Int, Int, LoadWidth),
+  LiStore(Int, Int, Int, LoadWidth),
+  LiIntBin(Int, IntBinOp, Int, Int, Bool),
+  LiIntUn(Int, IntUnOp, Int, Bool),
+  LiIntCmp(Int, IntCmpCond, Int, Int, Bool),
+  LiFpBin(Int, FpBinOp, Int, Int, Bool),
+  LiFpUn(Int, FpUnOp, Int, Bool),
+  LiFpCmp(Int, FpCmpCond, Int, Int, Bool),
+  LiConv(Int, ConvOp, Int),
+  LiCallDir(Option Int, String, List (Int, RegClass), Option RegClass),
+  LiCallInd(Option Int, Int, List (Int, RegClass), Option RegClass),
+  LiSelect(Int, Int, Int, Int, RegClass),
+}
+
+pub data LirTerm {
+  LtJump(Int),
+  LtBranch(Int, Int, Int),
+  LtRet(Option (Int, RegClass)),
+  LtUnreachable,
+}
+
+pub data LirBlock {
+  lbId: Int,
+  lbInsts: Vec LirInst,
+  lbTerm: Cell LirTerm,
+  lbHasTerm: Cell Bool,
+}
+
+pub data LirFn {
+  lfName: String,
+  lfGlobal: Bool,
+  lfParams: List (Int, RegClass),
+  lfRetClass: Option RegClass,
+  lfBlocks: Vec LirBlock,
+  lfNextVReg: Int,
+  lfVRegClasses: Vec RegClass,
+  lfLocalBytes: Int,
+}
+
+pub data LirConstBlob {
+  lcbSym: String,
+  lcbPayloadOff: Int,
+  lcbBytes: Bytes,
+}
+
+pub data LirDataItem {
+  LdiZero(String, Int),
+  LdiStaticClosure(String, String),
+  LdiRcDescTable(String, List (String, String, Int)),
+}
+
+pub data LirModule {
+  lmFns: List LirFn,
+  lmConsts: List LirConstBlob,
+  lmData: List LirDataItem,
+}
+
+// ============================================================================
+// 2. Module & Function Lowering Context
+// ============================================================================
+
+data NativeDescEntry {
+  ndeIdx: Int,
+  ndeDropSym: String,
+  ndeVisitSym: String,
+  ndeBytes: Int,
+}
+
+data LowerModCtx {
+  lmProg: CoreProgram,
+  lmLayout: LayoutEnv,
+  lmRcKindMemo: Map String RcTypeKind,
+  lmRcReachMutMemo: Map String (Bool, Bool),
+  lmRcMayCycleMemo: Map String Bool,
+  lmFnSymMap: Map String String,
+  lmUsedSyms: Map String Bool,
+  lmStrPool: Map String String,
+  lmNullaryPool: Map Int String,
+  lmStaticClsPool: Map String String,
+  lmGlobalSymMap: Map String String,
+  lmGlobalTyMap: Map String Type,
+  lmConstsRev: Cell (List LirConstBlob),
+  lmDataRev: Cell (List LirDataItem),
+  lmSynthFnsRev: Cell (List LirFn),
+  lmRcDescsRev: Cell (List NativeDescEntry),
+  lmRcDescKeyMap: Map String Int,
+  lmSymSeq: Cell Int,
+  lmErr: Cell (Option String),
+}
+
+data JoinTarget {
+  jtBlock: Int,
+  jtParamVRegs: List (Int, RegClass),
+}
+
+data LowerFnCtx {
+  lfcMod: LowerModCtx,
+  lfcName: String,
+  lfcBlocks: Vec LirBlock,
+  lfcCurBlk: Cell Int,
+  lfcVRegClasses: Vec RegClass,
+  lfcLocalBytes: Cell Int,
+  lfcJoins: Map String JoinTarget,
+  lfcReuseToks: Map String (Type, Int),
+}
+
+def setLowerErr(mc: LowerModCtx, msg: String): Void =
+  match @mc.lmErr {
+    None -> mc.lmErr <- Some(msg),
+    Some(_) -> (),
+  }
+
+def nextSymId(mc: LowerModCtx): Int = {
+  let id = @mc.lmSymSeq;
+  mc.lmSymSeq <- id + 1;
+  id
+}
+
+def sanitizeIdent(raw: String): String = {
+  let n = strLen(raw);
+  let b = bytesWithCap(n + 16);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(raw, i);
+      let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+      if (ok) bytesPushByte(b, c)
+      else {
+        bytesPushByte(b, 95);
+        bytesPushStr(b, intToStr(c));
+        bytesPushByte(b, 95)
+      };
+      continue(i + 1)
+    }
+  };
+  std.bytes.bytesToString(b)
+}
+
+def allocUniqueFnSym(mc: LowerModCtx, sidraName: String): String =
+  match mapGet(mc.lmFnSymMap, sidraName) {
+    Some(s) -> s,
+    None -> {
+      let base = "__sdr_nfn_" + sanitizeIdent(sidraName);
+      let sym = if (!mapContains(mc.lmUsedSyms, base)) base else base + "_" + intToStr(nextSymId(mc));
+      mapInsert(mc.lmUsedSyms, sym, true);
+      mapInsert(mc.lmFnSymMap, sidraName, sym);
+      sym
+    },
+  }
+
+def pushU64LeBytes(b: Bytes, v: Int): Void = {
+  for (i = 0) {
+    if (i < 8) {
+      bytesPushByte(b, (v >>> (i * 8)) & 255);
+      continue(i + 1)
+    }
+  }
+}
+
+def internStringLit(mc: LowerModCtx, s: String): String =
+  match mapGet(mc.lmStrPool, s) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L_str_" + intToStr(nextSymId(mc));
+      let slen = strLen(s);
+      let b = bytesWithCap(16 + slen + 1);
+      pushU64LeBytes(b, rcImmortalHeaderWord());
+      pushU64LeBytes(b, slen);
+      bytesPushStr(b, s);
+      bytesPushByte(b, 0);
+      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mapInsert(mc.lmStrPool, s, sym);
+      sym
+    },
+  }
+
+def internNullaryTagConst(mc: LowerModCtx, tag: Int): String =
+  match mapGet(mc.lmNullaryPool, tag) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L_nullary_" + intToStr(tag);
+      let b = bytesWithCap(16);
+      pushU64LeBytes(b, rcImmortalHeaderWord());
+      pushU64LeBytes(b, tag);
+      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mapInsert(mc.lmNullaryPool, tag, sym);
+      sym
+    },
+  }
+
+def internStaticClosure(mc: LowerModCtx, fnSym: String): String =
+  match mapGet(mc.lmStaticClsPool, fnSym) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L_scls_" + intToStr(nextSymId(mc));
+      mc.lmDataRev <- Cons(LdiStaticClosure(sym, fnSym), @mc.lmDataRev);
+      mapInsert(mc.lmStaticClsPool, fnSym, sym);
+      sym
+    },
+  }
+
+def allocGlobalSlot(mc: LowerModCtx, gname: String): String =
+  match mapGet(mc.lmGlobalSymMap, gname) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L_glob_" + intToStr(nextSymId(mc));
+      mc.lmDataRev <- Cons(LdiZero(sym, 8), @mc.lmDataRev);
+      mapInsert(mc.lmGlobalSymMap, gname, sym);
+      sym
+    },
+  }
+
+// ============================================================================
+// 3. Function Builder Primitives
+// ============================================================================
+
+def newLowerFnCtx(mc: LowerModCtx, name: String): LowerFnCtx = {
+  let blocks: Vec LirBlock = vecNew();
+  vecPush(blocks, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  LowerFnCtx {
+    lfcMod: mc,
+    lfcName: name,
+    lfcBlocks: blocks,
+    lfcCurBlk: cell 0,
+    lfcVRegClasses: vecNew(),
+    lfcLocalBytes: cell 0,
+    lfcJoins: mapNew(),
+    lfcReuseToks: mapNew(),
+  }
+}
+
+def freshVReg(fc: LowerFnCtx, rc: RegClass): Int = {
+  let id = vecLen(fc.lfcVRegClasses);
+  vecPush(fc.lfcVRegClasses, rc);
+  id
+}
+
+def vregClass(fc: LowerFnCtx, v: Int): RegClass =
+  vecGetOr(fc.lfcVRegClasses, v, RcGp)
+
+def newBlock(fc: LowerFnCtx): Int = {
+  let id = vecLen(fc.lfcBlocks);
+  vecPush(fc.lfcBlocks, LirBlock { lbId: id, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  id
+}
+
+def curBlock(fc: LowerFnCtx): LirBlock =
+  vecGetOr(fc.lfcBlocks, @fc.lfcCurBlk, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false })
+
+def setBlock(fc: LowerFnCtx, blkId: Int): Void = {
+  fc.lfcCurBlk <- blkId
+}
+
+def curTerminated(fc: LowerFnCtx): Bool = @(curBlock(fc).lbHasTerm)
+
+def emit(fc: LowerFnCtx, inst: LirInst): Void =
+  if (!curTerminated(fc)) vecPush(curBlock(fc).lbInsts, inst) else ()
+
+def emitTerm(fc: LowerFnCtx, term: LirTerm): Void = {
+  let blk = curBlock(fc);
+  if (!@blk.lbHasTerm) {
+    blk.lbTerm <- term;
+    blk.lbHasTerm <- true
+  }
+}
+
+def allocStackSlot(fc: LowerFnCtx, sizeBytes: Int): Int = {
+  let cur = @fc.lfcLocalBytes;
+  let aligned = (sizeBytes + 7) & (0 - 8);
+  fc.lfcLocalBytes <- cur + aligned;
+  cur
+}
+
+def emitConstI64(fc: LowerFnCtx, imm: Int): Int = {
+  let r = freshVReg(fc, RcGp);
+  emit(fc, LiConstI64(r, imm));
+  r
+}
+
+def emitConstF64(fc: LowerFnCtx, d: Float): Int = {
+  let r = freshVReg(fc, RcFp64);
+  emit(fc, LiConstF64(r, floatToBits64(d)));
+  r
+}
+
+def emitConstF32(fc: LowerFnCtx, f: Float32): Int = {
+  let r = freshVReg(fc, RcFp32);
+  emit(fc, LiConstF32(r, f32ToBits32(f)));
+  r
+}
+
+def emitSymAddr(fc: LowerFnCtx, sym: String): Int = {
+  let r = freshVReg(fc, RcGp);
+  emit(fc, LiSymAddr(r, sym));
+  r
+}
+
+def emitIntBin(fc: LowerFnCtx, op: IntBinOp, lhs: Int, rhs: Int, is32: Bool): Int = {
+  let r = freshVReg(fc, RcGp);
+  emit(fc, LiIntBin(r, op, lhs, rhs, is32));
+  r
+}
+
+def emitIntCmp(fc: LowerFnCtx, cond: IntCmpCond, lhs: Int, rhs: Int, is32: Bool): Int = {
+  let r = freshVReg(fc, RcGp);
+  emit(fc, LiIntCmp(r, cond, lhs, rhs, is32));
+  r
+}
+
+def emitVoidCall(fc: LowerFnCtx, sym: String, args: List (Int, RegClass)): Void =
+  emit(fc, LiCallDir(None, sym, args, None))
+
+def emitCall(fc: LowerFnCtx, sym: String, args: List (Int, RegClass), retRc: RegClass): Int = {
+  let r = freshVReg(fc, retRc);
+  emit(fc, LiCallDir(Some(r), sym, args, Some(retRc)));
+  r
+}
+
+def finishFn(fc: LowerFnCtx, isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): LirFn = {
+  if (!curTerminated(fc)) {
+    match retRcOpt {
+      None -> emitTerm(fc, LtRet(None)),
+      Some(RcGp) -> {
+        let z = emitConstI64(fc, 0);
+        emitTerm(fc, LtRet(Some((z, RcGp))))
+      },
+      Some(RcFp64) -> {
+        let z = emitConstF64(fc, 0.0);
+        emitTerm(fc, LtRet(Some((z, RcFp64))))
+      },
+      Some(RcFp32) -> {
+        let z = emitConstF32(fc, 0.0f32);
+        emitTerm(fc, LtRet(Some((z, RcFp32))))
+      },
+    }
+  };
+  LirFn {
+    lfName: fc.lfcName,
+    lfGlobal: isGlobal,
+    lfParams: params,
+    lfRetClass: retRcOpt,
+    lfBlocks: fc.lfcBlocks,
+    lfNextVReg: vecLen(fc.lfcVRegClasses),
+    lfVRegClasses: fc.lfcVRegClasses,
+    lfLocalBytes: @fc.lfcLocalBytes,
+  }
+}
+
+// ============================================================================
+// 4. Type Classification & Uniform Native Representation Queries
+// ============================================================================
+
+def unwrapTy(mc: LowerModCtx, ty: Type): Type =
+  unwrapTransparentTypeIn(mc.lmLayout, ty)
+
+def regClassOfTy(mc: LowerModCtx, ty: Type): RegClass =
+  match unwrapTy(mc, ty) {
+    TyCon("Float") -> RcFp64,
+    TyCon("Float32") -> RcFp32,
+    _ -> RcGp,
+  }
+
+def retClassOfTy(mc: LowerModCtx, ty: Type): Option RegClass =
+  if (isVoidTy(ty)) None
+  else match unboxedAdtSpecIn(mc.lmLayout, ty) {
+    Some(spec) if (spec.uaKind == UaZst) -> None,
+    _ -> Some(regClassOfTy(mc, ty)),
+  }
+
+def slotLoadWidthOfTy(mc: LowerModCtx, ty: Type): LoadWidth =
+  match regClassOfTy(mc, ty) {
+    RcFp64 -> LwF64,
+    RcFp32 -> LwF32,
+    RcGp -> Lw64,
+  }
+
+def isInt32Ty(mc: LowerModCtx, ty: Type): Bool =
+  match unwrapTy(mc, ty) { TyCon("Int32") -> true, _ -> false }
+
+def isFloat64Ty(mc: LowerModCtx, ty: Type): Bool =
+  match unwrapTy(mc, ty) { TyCon("Float") -> true, _ -> false }
+
+def isFloat32Ty(mc: LowerModCtx, ty: Type): Bool =
+  match unwrapTy(mc, ty) { TyCon("Float32") -> true, _ -> false }
+
+def isStringTy(mc: LowerModCtx, ty: Type): Bool =
+  match unwrapTy(mc, ty) { TyCon("String") -> true, _ -> false }
+
+def rcKindOf(mc: LowerModCtx, ty: Type): RcTypeKind =
+  classifyRcTypeKindIn(mc.lmLayout, mc.lmProg.coreAdtReg, mc.lmRcKindMemo, ty)
+
+def rcMayCycleOf(mc: LowerModCtx, ty: Type): Bool =
+  typeMayFormCycleIn(mc.lmLayout, mc.lmProg.coreAdtReg, mc.lmRcReachMutMemo, mc.lmRcMayCycleMemo, ty)
+
+// Unified ADT layout view for the Phase 1 native backend.
+data NativeAdtRepr {
+  NarZst,
+  NarTransparent(Type),
+  NarEnum,
+  NarNullNiche(UnboxedAdtSpec, Type),
+  NarNullableBoxed(NullableBoxedSpec),
+  NarSingleStruct(List Type, Bool), // (fieldTypes, isBoxedHeapPtr)
+  NarTagged(AdtInfo, List Type, Bool), // (adtInfo, typeArgs, isBoxedHeapPtr)
+}
+
+def resolveAdtRepr(mc: LowerModCtx, ty: Type): Option NativeAdtRepr =
+  match unboxedAdtSpecIn(mc.lmLayout, ty) {
+    Some(spec) -> match spec.uaKind {
+      UaZst -> Some(NarZst),
+      UaTransparent -> Some(NarTransparent(unwrapTransparentTypeIn(mc.lmLayout, ty))),
+      UaEnum -> Some(NarEnum),
+      UaNullNiche -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        let payTy = match mapGet(mc.lmProg.coreAdtReg, adtName) {
+          Some(ai) -> match findVariantByTag(ai.variants, spec.uaSomeTag) {
+            Some(vi) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              match substTypeList(vi.fieldTypes, sub) {
+                Cons(ft, _) -> ft,
+                Nil -> TyVoid,
+              }
+            },
+            None -> TyVoid,
+          },
+          None -> TyVoid,
+        };
+        Some(NarNullNiche(spec, payTy))
+      },
+      UaStruct -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mapGet(mc.lmProg.coreAdtReg, adtName) {
+          Some(ai) -> match ai.variants {
+            Cons(vi, Nil) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              Some(NarSingleStruct(substTypeList(vi.fieldTypes, sub), false))
+            },
+            _ -> Some(NarTagged(ai, targs, false)),
+          },
+          None -> None,
+        }
+      },
+      _ -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mapGet(mc.lmProg.coreAdtReg, adtName) {
+          Some(ai) -> Some(NarTagged(ai, targs, false)),
+          None -> None,
+        }
+      },
+    },
+    None -> match nullableBoxedAdtSpecIn(mc.lmLayout, ty) {
+      Some(nb) -> Some(NarNullableBoxed(nb)),
+      None -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mapGet(mc.lmProg.coreAdtReg, adtName) {
+          Some(ai) -> match ai.variants {
+            Cons(vi, Nil) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              Some(NarSingleStruct(substTypeList(vi.fieldTypes, sub), true))
+            },
+            _ -> Some(NarTagged(ai, targs, true)),
+          },
+          None -> None,
+        }
+      },
+    },
+  }
+
+// ============================================================================
+// 5. Perceus RC Value Dup / Drop & Descriptor Generation
+// ============================================================================
+
+def emitRcDupOrDropVal(fc: LowerFnCtx, valReg: Int, ty: Type, isDrop: Bool): Void = {
+  let mc = fc.lfcMod;
+  match rcKindOf(mc, ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> {
+      let sym = if (isDrop) "rc_drop" else "rc_dup";
+      emitVoidCall(fc, sym, [(valReg, RcGp)])
+    },
+    RtkAggregate -> match ty {
+      TyTuple(es) -> emitRcFieldsDupOrDrop(fc, valReg, 0, es, isDrop),
+      _ -> match resolveAdtRepr(mc, ty) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
+        Some(NarTransparent(inner)) -> emitRcDupOrDropVal(fc, valReg, inner, isDrop),
+        Some(NarNullNiche(_, payTy)) -> emitRcDupOrDropVal(fc, valReg, payTy, isDrop),
+        Some(NarSingleStruct(ftys, false)) -> emitRcFieldsDupOrDrop(fc, valReg, 0, ftys, isDrop),
+        Some(NarTagged(ai, targs, false)) -> {
+          // Guard against nullary or invalid pointer (<= 15)
+          let lim = emitConstI64(fc, 15);
+          let valid = emitIntCmp(fc, IcUGt, valReg, lim, false);
+          let bodyBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(valid, bodyBlk, doneBlk));
+          setBlock(fc, bodyBlk);
+          let tagReg = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(tagReg, valReg, 0, Lw64));
+          let sub = buildPairMap(ai.typeParams, targs);
+          forEach(ai.variants, (vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+              let tv = emitConstI64(fc, vi.tag);
+              let eq = emitIntCmp(fc, IcEq, tagReg, tv, false);
+              let hitBlk = newBlock(fc);
+              let nextBlk = newBlock(fc);
+              emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+              setBlock(fc, hitBlk);
+              emitRcFieldsDupOrDrop(fc, valReg, 8, ftys, isDrop);
+              emitTerm(fc, LtJump(doneBlk));
+              setBlock(fc, nextBlk)
+            }
+          });
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        _ -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(fc, sym, [(valReg, RcGp)])
+        },
+      },
+    },
+  }
+}
+
+def emitRcFieldsDupOrDrop(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List Type, isDrop: Bool): Void = {
+  let mc = fc.lfcMod;
+  // Guard against null aggregate pointer (e.g. zero-initialized array slot)
+  let hasRc = any(ftys, ft -> rcKindOf(mc, ft) != RtkNone);
+  if (!hasRc) ()
+  else {
+    let zero = emitConstI64(fc, 0);
+    let nonNull = emitIntCmp(fc, IcNe, baseReg, zero, false);
+    let doBlk = newBlock(fc);
+    let doneBlk = newBlock(fc);
+    emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
+    setBlock(fc, doBlk);
+    eachListIndexed(ftys, (i: Int, ft: Type) ->
+      if (rcKindOf(mc, ft) != RtkNone) {
+        let fv = freshVReg(fc, RcGp);
+        emit(fc, LiLoad(fv, baseReg, baseOff + i * 8, Lw64));
+        emitRcDupOrDropVal(fc, fv, ft, isDrop)
+      }
+    );
+    emitTerm(fc, LtJump(doneBlk));
+    setBlock(fc, doneBlk)
+  }
+}
+
+// Register a user RcTypeDesc (`drop_children(p, tls)` & `visit_children(p, cb, ctx)`)
+// and return its static descId (`16 + idx`).
+def registerCustomRcDesc(
+  mc: LowerModCtx,
+  key: String,
+  fixedBytes: Int,
+  emitDropBody: (LowerFnCtx, Int, Int) -> Void,
+  emitVisitBody: (LowerFnCtx, Int, Int, Int) -> Void
+): Int =
+  match mapGet(mc.lmRcDescKeyMap, key) {
+    Some(descId) -> descId,
+    None -> {
+      let idx = len(@mc.lmRcDescsRev);
+      let descId = rcDescFirstUser() + idx;
+      mapInsert(mc.lmRcDescKeyMap, key, descId);
+      let dropSym = "__sdr_ndesc_drop_" + intToStr(idx);
+      let visitSym = "__sdr_ndesc_visit_" + intToStr(idx);
+
+      let dfc = newLowerFnCtx(mc, dropSym);
+      let dp = freshVReg(dfc, RcGp);
+      let dtls = freshVReg(dfc, RcGp);
+      emitDropBody(dfc, dp, dtls);
+      mc.lmSynthFnsRev <- Cons(finishFn(dfc, false, [(dp, RcGp), (dtls, RcGp)], None), @mc.lmSynthFnsRev);
+
+      let vfc = newLowerFnCtx(mc, visitSym);
+      let vp = freshVReg(vfc, RcGp);
+      let vcb = freshVReg(vfc, RcGp);
+      let vctx = freshVReg(vfc, RcGp);
+      emitVisitBody(vfc, vp, vcb, vctx);
+      mc.lmSynthFnsRev <- Cons(finishFn(vfc, false, [(vp, RcGp), (vcb, RcGp), (vctx, RcGp)], None), @mc.lmSynthFnsRev);
+
+      mc.lmRcDescsRev <- Cons(NativeDescEntry {
+        ndeIdx: idx,
+        ndeDropSym: dropSym,
+        ndeVisitSym: visitSym,
+        ndeBytes: fixedBytes,
+      }, @mc.lmRcDescsRev);
+      descId
+    },
+  }
+
+def emitVisitChildVal(fc: LowerFnCtx, valReg: Int, ty: Type, cbReg: Int, ctxReg: Int): Void = {
+  let mc = fc.lfcMod;
+  match rcKindOf(mc, ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> emit(fc, LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+    RtkAggregate -> match ty {
+      TyTuple(es) -> emitVisitFields(fc, valReg, 0, es, cbReg, ctxReg),
+      _ -> match resolveAdtRepr(mc, ty) {
+        Some(NarTransparent(inner)) -> emitVisitChildVal(fc, valReg, inner, cbReg, ctxReg),
+        Some(NarNullNiche(_, payTy)) -> emitVisitChildVal(fc, valReg, payTy, cbReg, ctxReg),
+        Some(NarSingleStruct(ftys, false)) -> emitVisitFields(fc, valReg, 0, ftys, cbReg, ctxReg),
+        _ -> (),
+      },
+    },
+  }
+}
+
+def emitVisitFields(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List Type, cbReg: Int, ctxReg: Int): Void = {
+  let mc = fc.lfcMod;
+  if (!any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) ()
+  else {
+    let zero = emitConstI64(fc, 0);
+    let nonNull = emitIntCmp(fc, IcNe, baseReg, zero, false);
+    let doBlk = newBlock(fc);
+    let doneBlk = newBlock(fc);
+    emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
+    setBlock(fc, doBlk);
+    eachListIndexed(ftys, (i: Int, ft: Type) ->
+      if (rcKindOf(mc, ft) != RtkNone) {
+        let fv = freshVReg(fc, RcGp);
+        emit(fc, LiLoad(fv, baseReg, baseOff + i * 8, Lw64));
+        emitVisitChildVal(fc, fv, ft, cbReg, ctxReg)
+      }
+    );
+    emitTerm(fc, LtJump(doneBlk));
+    setBlock(fc, doneBlk)
+  }
+}
+
+def ensureBoxedAdtDesc(mc: LowerModCtx, adtTy: Type, byteSz: Int): Int =
+  match resolveAdtRepr(mc, adtTy) {
+    Some(NarNullableBoxed(nb)) ->
+      if (!any(nb.nbPayloadFields, ft -> rcKindOf(mc, ft) != RtkNone)) rcDescNoscan()
+      else {
+        let key = "adt_nb:" + core.layout.adtInstKey(adtTy);
+        registerCustomRcDesc(
+          mc, key, byteSz,
+          (fc, p, _tls) -> emitRcFieldsDupOrDrop(fc, p, 0, nb.nbPayloadFields, true),
+          (fc, p, cb, ctx) -> emitVisitFields(fc, p, 0, nb.nbPayloadFields, cb, ctx)
+        )
+      },
+    Some(NarSingleStruct(ftys, true)) ->
+      if (!any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) rcDescNoscan()
+      else {
+        let key = "adt_s:" + core.layout.adtInstKey(adtTy);
+        registerCustomRcDesc(
+          mc, key, byteSz,
+          (fc, p, _tls) -> emitRcFieldsDupOrDrop(fc, p, 0, ftys, true),
+          (fc, p, cb, ctx) -> emitVisitFields(fc, p, 0, ftys, cb, ctx)
+        )
+      },
+    Some(NarTagged(ai, targs, true)) -> {
+      let sub = buildPairMap(ai.typeParams, targs);
+      let anyRc = any(ai.variants, (vi: VariantInfo) ->
+        any(substTypeList(vi.fieldTypes, sub), ft -> rcKindOf(mc, ft) != RtkNone)
+      );
+      if (!anyRc) rcDescNoscan()
+      else {
+        let key = "adt_t:" + core.layout.adtInstKey(adtTy);
+        registerCustomRcDesc(
+          mc, key, byteSz,
+          (fc, p, _tls) -> {
+            let tagReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(tagReg, p, 0, Lw64));
+            let doneBlk = newBlock(fc);
+            forEach(ai.variants, (vi: VariantInfo) -> {
+              let ftys = substTypeList(vi.fieldTypes, sub);
+              if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+                let tv = emitConstI64(fc, vi.tag);
+                let eq = emitIntCmp(fc, IcEq, tagReg, tv, false);
+                let hitBlk = newBlock(fc);
+                let nextBlk = newBlock(fc);
+                emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+                setBlock(fc, hitBlk);
+                emitRcFieldsDupOrDrop(fc, p, 8, ftys, true);
+                emitTerm(fc, LtJump(doneBlk));
+                setBlock(fc, nextBlk)
+              }
+            });
+            emitTerm(fc, LtJump(doneBlk));
+            setBlock(fc, doneBlk)
+          },
+          (fc, p, cb, ctx) -> {
+            let tagReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(tagReg, p, 0, Lw64));
+            let doneBlk = newBlock(fc);
+            forEach(ai.variants, (vi: VariantInfo) -> {
+              let ftys = substTypeList(vi.fieldTypes, sub);
+              if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+                let tv = emitConstI64(fc, vi.tag);
+                let eq = emitIntCmp(fc, IcEq, tagReg, tv, false);
+                let hitBlk = newBlock(fc);
+                let nextBlk = newBlock(fc);
+                emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+                setBlock(fc, hitBlk);
+                emitVisitFields(fc, p, 8, ftys, cb, ctx);
+                emitTerm(fc, LtJump(doneBlk));
+                setBlock(fc, nextBlk)
+              }
+            });
+            emitTerm(fc, LtJump(doneBlk));
+            setBlock(fc, doneBlk)
+          }
+        )
+      }
+    },
+    _ -> rcDescNoscan(),
+  }
+
+def ensureClosureDesc(mc: LowerModCtx, entryName: String, fvTys: List Type, selfFlags: List Bool, byteSz: Int): Int = {
+  let anyRc = cell false;
+  eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) ->
+    if (!isSelf && rcKindOf(mc, ft) != RtkNone) anyRc <- true
+  );
+  if (!@anyRc) rcDescNoscan()
+  else {
+    let key = "cls:" + entryName;
+    registerCustomRcDesc(
+      mc, key, byteSz,
+      (fc, p, _tls) ->
+        eachZippedIndexed(fvTys, selfFlags, (i: Int, ft: Type, isSelf: Bool) ->
+          if (!isSelf && rcKindOf(mc, ft) != RtkNone) {
+            let fv = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(fv, p, 8 + i * 8, Lw64));
+            emitRcDupOrDropVal(fc, fv, ft, true)
+          }
+        ),
+      (fc, p, cb, ctx) ->
+        eachZippedIndexed(fvTys, selfFlags, (i: Int, ft: Type, isSelf: Bool) ->
+          if (!isSelf && rcKindOf(mc, ft) != RtkNone) {
+            let fv = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(fv, p, 8 + i * 8, Lw64));
+            emitVisitChildVal(fc, fv, ft, cb, ctx)
+          }
+        )
+    )
+  }
+}
+
+def ensureArrayDesc(mc: LowerModCtx, elemTy: Type): Int =
+  match rcKindOf(mc, elemTy) {
+    RtkNone -> rcDescNoscan(),
+    RtkHeapPtr(_, _) -> rcDescPtrArray(),
+    RtkAggregate -> {
+      let key = "arr_agg:" + core.layout.adtInstKey(elemTy);
+      registerCustomRcDesc(
+        mc, key, 0,
+        (fc, p, _tls) -> {
+          let lenReg = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(lenReg, p, 0, Lw64));
+          let iReg = emitConstI64(fc, 0);
+          let condBlk = newBlock(fc);
+          let bodyBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtJump(condBlk));
+          setBlock(fc, condBlk);
+          let more = emitIntCmp(fc, IcSLt, iReg, lenReg, false);
+          emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
+          setBlock(fc, bodyBlk);
+          let c8 = emitConstI64(fc, 8);
+          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+          let slotPtr = emitIntBin(fc, IbAdd, p, off, false);
+          let elemVal = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
+          emitRcDupOrDropVal(fc, elemVal, elemTy, true);
+          let one = emitConstI64(fc, 1);
+          let nextI = emitIntBin(fc, IbAdd, iReg, one, false);
+          emit(fc, LiMov(iReg, nextI, RcGp));
+          emitTerm(fc, LtJump(condBlk));
+          setBlock(fc, doneBlk)
+        },
+        (fc, p, cb, ctx) -> {
+          let lenReg = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(lenReg, p, 0, Lw64));
+          let iReg = emitConstI64(fc, 0);
+          let condBlk = newBlock(fc);
+          let bodyBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtJump(condBlk));
+          setBlock(fc, condBlk);
+          let more = emitIntCmp(fc, IcSLt, iReg, lenReg, false);
+          emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
+          setBlock(fc, bodyBlk);
+          let c8 = emitConstI64(fc, 8);
+          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+          let slotPtr = emitIntBin(fc, IbAdd, p, off, false);
+          let elemVal = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
+          emitVisitChildVal(fc, elemVal, elemTy, cb, ctx);
+          let one = emitConstI64(fc, 1);
+          let nextI = emitIntBin(fc, IbAdd, iReg, one, false);
+          emit(fc, LiMov(iReg, nextI, RcGp));
+          emitTerm(fc, LtJump(condBlk));
+          setBlock(fc, doneBlk)
+        }
+      )
+    },
+  }
+
+def ensureCellDesc(mc: LowerModCtx, elemTy: Type): Int =
+  match rcKindOf(mc, elemTy) {
+    RtkNone -> rcDescNoscan(),
+    RtkHeapPtr(_, _) -> rcDescPtrCell(),
+    RtkAggregate -> {
+      let key = "cell_agg:" + core.layout.adtInstKey(elemTy);
+      registerCustomRcDesc(
+        mc, key, 8,
+        (fc, p, _tls) -> {
+          let v = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(v, p, 0, Lw64));
+          emitRcDupOrDropVal(fc, v, elemTy, true)
+        },
+        (fc, p, cb, ctx) -> {
+          let v = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(v, p, 0, Lw64));
+          emitVisitChildVal(fc, v, elemTy, cb, ctx)
+        }
+      )
+    },
+  }
+
+def emitRcAllocFixed(fc: LowerFnCtx, byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int = {
+  let effBytes = if (byteSz < 8) 8 else byteSz;
+  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
+  let szReg = emitConstI64(fc, effBytes);
+  let hdrReg = emitConstI64(fc, hdr);
+  let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
+  emitCall(fc, fnSym, [(szReg, RcGp), (hdrReg, RcGp)], RcGp)
+}
+
+def emitRcAllocDyn(fc: LowerFnCtx, byteSzReg: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int = {
+  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
+  let hdrReg = emitConstI64(fc, hdr);
+  let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
+  emitCall(fc, fnSym, [(byteSzReg, RcGp), (hdrReg, RcGp)], RcGp)
+}
+
+// ============================================================================
+// 6. Pattern Matching Lowering (`TmMatch`)
+// ============================================================================
+
+def lookupLocal(locals: List (String, (Int, Type)), name: String): Option (Int, Type) =
+  assocLookup(locals, name)
+
+def emitBoundsCheck(fc: LowerFnCtx, idxReg: Int, lenReg: Int): Void = {
+  // Unsigned compare: `idx >=u len` catches both `idx < 0` and `idx >= len` in 1 compare!
+  let oob = emitIntCmp(fc, IcUGe, idxReg, lenReg, false);
+  let failBlk = newBlock(fc);
+  let okBlk = newBlock(fc);
+  emitTerm(fc, LtBranch(oob, failBlk, okBlk));
+  setBlock(fc, failBlk);
+  emitVoidCall(fc, "sdr_bounds_fail64", [(idxReg, RcGp), (lenReg, RcGp)]);
+  emitTerm(fc, LtUnreachable);
+  setBlock(fc, okBlk)
+}
+
+def emitPatCheckAndBind(
+  fc: LowerFnCtx,
+  valReg: Int,
+  valTy: Type,
+  pat: Pattern,
+  locals: List (String, (Int, Type)),
+  failBlk: Int
+): List (String, (Int, Type)) = {
+  let mc = fc.lfcMod;
+  match pat {
+    PatWild -> locals,
+    PatVar(nm, _) -> Cons((nm, (valReg, valTy)), locals),
+    PatLit(lit) -> {
+      let eqReg = match lit {
+        LitInt(n) -> emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, n), false),
+        LitInt32(n) -> emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, n), true),
+        LitPendingInt(_, n, _) -> emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, n), false),
+        LitChar(c) -> emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, c), false),
+        LitBool(b) -> emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, if (b) 1 else 0), false),
+        LitFloat(d) -> {
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiFpCmp(r, FcEq, valReg, emitConstF64(fc, d), true));
+          r
+        },
+        LitFloat32(f) -> {
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiFpCmp(r, FcEq, valReg, emitConstF32(fc, f), false));
+          r
+        },
+        LitStr(s) -> {
+          let litPtr = emitSymAddr(fc, internStringLit(mc, s));
+          let cmp = emitCall(fc, "sdr_str_cmp_len", [(valReg, RcGp), (litPtr, RcGp)], RcGp);
+          emitIntCmp(fc, IcEq, cmp, emitConstI64(fc, 0), true)
+        },
+        LitUnit -> emitConstI64(fc, 1),
+      };
+      let okBlk = newBlock(fc);
+      emitTerm(fc, LtBranch(eqReg, okBlk, failBlk));
+      setBlock(fc, okBlk);
+      locals
+    },
+    PatTuple(subPats) -> {
+      let elemTys = match unwrapTy(mc, valTy) {
+        TyTuple(es) -> es,
+        _ -> Nil,
+      };
+      let curLocs = cell locals;
+      eachZippedIndexed(subPats, elemTys, (i: Int, sp: Pattern, et: Type) -> {
+        let lw = slotLoadWidthOfTy(mc, et);
+        let fv = freshVReg(fc, regClassOfTy(mc, et));
+        emit(fc, LiLoad(fv, valReg, i * 8, lw));
+        curLocs <- emitPatCheckAndBind(fc, fv, et, sp, @curLocs, failBlk)
+      });
+      @curLocs
+    },
+    PatCtor(ctorName, subPats) -> {
+      let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, valTy, ctorName);
+      match mapGet(mc.lmProg.coreAdtReg, adtName) {
+        None -> {
+          setLowerErr(mc, "unknown ADT '" + adtName + "' in pattern '" + ctorName + "'");
+          locals
+        },
+        Some(ai) -> match findVariantByName(ai.variants, ctorName) {
+          None -> {
+            setLowerErr(mc, "unknown ctor '" + ctorName + "' in ADT '" + adtName + "'");
+            locals
+          },
+          Some(vi) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            match resolveAdtRepr(mc, valTy) {
+              Some(NarZst) -> locals,
+              Some(NarTransparent(inner)) ->
+                match subPats {
+                  Cons(sp, Nil) -> emitPatCheckAndBind(fc, valReg, inner, sp, locals, failBlk),
+                  _ -> locals,
+                },
+              Some(NarEnum) -> {
+                let eq = emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, vi.tag), false);
+                let okBlk = newBlock(fc);
+                emitTerm(fc, LtBranch(eq, okBlk, failBlk));
+                setBlock(fc, okBlk);
+                locals
+              },
+              Some(NarNullNiche(spec, payTy)) ->
+                if (vi.tag == spec.uaSomeTag) {
+                  let isPay = emitIntCmp(fc, IcUGt, valReg, emitConstI64(fc, 15), false);
+                  let okBlk = newBlock(fc);
+                  emitTerm(fc, LtBranch(isPay, okBlk, failBlk));
+                  setBlock(fc, okBlk);
+                  match subPats {
+                    Cons(sp, Nil) -> emitPatCheckAndBind(fc, valReg, payTy, sp, locals, failBlk),
+                    _ -> locals,
+                  }
+                } else {
+                  let sent = match findNullNicheSentinel(spec, vi.tag) {
+                    Some(s) -> s,
+                    None -> 0,
+                  };
+                  let eq = emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, sent), false);
+                  let okBlk = newBlock(fc);
+                  emitTerm(fc, LtBranch(eq, okBlk, failBlk));
+                  setBlock(fc, okBlk);
+                  locals
+                },
+              Some(NarNullableBoxed(nb)) ->
+                if (vi.tag == nb.nbNullTag) {
+                  let isNull = emitIntCmp(fc, IcEq, valReg, emitConstI64(fc, 0), false);
+                  let okBlk = newBlock(fc);
+                  emitTerm(fc, LtBranch(isNull, okBlk, failBlk));
+                  setBlock(fc, okBlk);
+                  locals
+                } else {
+                  let isNonNull = emitIntCmp(fc, IcNe, valReg, emitConstI64(fc, 0), false);
+                  let okBlk = newBlock(fc);
+                  emitTerm(fc, LtBranch(isNonNull, okBlk, failBlk));
+                  setBlock(fc, okBlk);
+                  let curLocs = cell locals;
+                  eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
+                    let fv = freshVReg(fc, regClassOfTy(mc, ft));
+                    emit(fc, LiLoad(fv, valReg, i * 8, slotLoadWidthOfTy(mc, ft)));
+                    curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
+                  });
+                  @curLocs
+                },
+              Some(NarSingleStruct(_, _)) -> {
+                let curLocs = cell locals;
+                eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
+                  let fv = freshVReg(fc, regClassOfTy(mc, ft));
+                  emit(fc, LiLoad(fv, valReg, i * 8, slotLoadWidthOfTy(mc, ft)));
+                  curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
+                });
+                @curLocs
+              },
+              Some(NarTagged(_, _, _)) -> {
+                let tagReg = freshVReg(fc, RcGp);
+                emit(fc, LiLoad(tagReg, valReg, 0, Lw64));
+                let eq = emitIntCmp(fc, IcEq, tagReg, emitConstI64(fc, vi.tag), false);
+                let okBlk = newBlock(fc);
+                emitTerm(fc, LtBranch(eq, okBlk, failBlk));
+                setBlock(fc, okBlk);
+                let curLocs = cell locals;
+                eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
+                  let fv = freshVReg(fc, regClassOfTy(mc, ft));
+                  emit(fc, LiLoad(fv, valReg, 8 + i * 8, slotLoadWidthOfTy(mc, ft)));
+                  curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
+                });
+                @curLocs
+              },
+              None -> locals,
+            }
+          },
+        },
+      }
+    },
+    PatStruct(ctorName, fieldPats) -> {
+      let (adtName, _) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, valTy, ctorName);
+      match mapGet(mc.lmProg.coreAdtReg, adtName) {
+        Some(ai) -> match findVariantByName(ai.variants, ctorName) {
+          Some(vi) -> {
+            let fnames = match vi.fieldNames { Some(ns) -> ns, None -> Nil };
+            let orderedPats = map(fnames, fnm -> {
+              let found = cell PatWild;
+              forEach(fieldPats, ((pfn, pp, _, _)) ->
+                if (pfn == fnm) found <- pp
+              );
+              @found
+            });
+            emitPatCheckAndBind(fc, valReg, valTy, PatCtor(ctorName, orderedPats), locals, failBlk)
+          },
+          None -> locals,
+        },
+        None -> locals,
+      }
+    },
+  }
+}
+
+// ============================================================================
+// 7. String Concatenation, Builtins & C FFI Lowering
+// ============================================================================
+
+def emitStrConcat2(fc: LowerFnCtx, s1: Int, s2: Int): Int = {
+  let l1 = freshVReg(fc, RcGp);
+  let l2 = freshVReg(fc, RcGp);
+  emit(fc, LiLoad(l1, s1, 0, Lw64));
+  emit(fc, LiLoad(l2, s2, 0, Lw64));
+  let tot = emitIntBin(fc, IbAdd, l1, l2, false);
+  let c9 = emitConstI64(fc, 9);
+  let allocSz = emitIntBin(fc, IbAdd, tot, c9, false);
+  let dst = emitRcAllocDyn(fc, allocSz, rcDescNoscan(), false, false);
+  emit(fc, LiStore(tot, dst, 0, Lw64));
+  let c8 = emitConstI64(fc, 8);
+  let dstData = emitIntBin(fc, IbAdd, dst, c8, false);
+  let s1Data = emitIntBin(fc, IbAdd, s1, c8, false);
+  let s2Data = emitIntBin(fc, IbAdd, s2, c8, false);
+  let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (s1Data, RcGp), (l1, RcGp)], RcGp);
+  let dstData2 = emitIntBin(fc, IbAdd, dstData, l1, false);
+  let _ = emitCall(fc, "memcpy", [(dstData2, RcGp), (s2Data, RcGp), (l2, RcGp)], RcGp);
+  let nulAddr = emitIntBin(fc, IbAdd, dstData, tot, false);
+  let zero = emitConstI64(fc, 0);
+  emit(fc, LiStore(zero, nulAddr, 0, Lw8U));
+  dst
+}
+
+def emitSidraStrToCStr(fc: LowerFnCtx, strReg: Int): Int = {
+  let zero = emitConstI64(fc, 0);
+  let isNull = emitIntCmp(fc, IcEq, strReg, zero, false);
+  let dataPtr = emitIntBin(fc, IbAdd, strReg, emitConstI64(fc, 8), false);
+  let res = freshVReg(fc, RcGp);
+  emit(fc, LiSelect(res, isNull, zero, dataPtr, RcGp));
+  res
+}
+
+def emitCStrToSidraStr(fc: LowerFnCtx, cstrReg: Int): Int = {
+  let zero = emitConstI64(fc, 0);
+  let isNull = emitIntCmp(fc, IcEq, cstrReg, zero, false);
+  let nullBlk = newBlock(fc);
+  let nonNullBlk = newBlock(fc);
+  let mergeBlk = newBlock(fc);
+  let res = freshVReg(fc, RcGp);
+  emitTerm(fc, LtBranch(isNull, nullBlk, nonNullBlk));
+  setBlock(fc, nullBlk);
+  let emptyStr = emitSymAddr(fc, internStringLit(fc.lfcMod, ""));
+  emit(fc, LiMov(res, emptyStr, RcGp));
+  emitTerm(fc, LtJump(mergeBlk));
+  setBlock(fc, nonNullBlk);
+  let n = emitCall(fc, "strlen", [(cstrReg, RcGp)], RcGp);
+  let allocSz = emitIntBin(fc, IbAdd, n, emitConstI64(fc, 9), false);
+  let dst = emitRcAllocDyn(fc, allocSz, rcDescNoscan(), false, false);
+  emit(fc, LiStore(n, dst, 0, Lw64));
+  let dstData = emitIntBin(fc, IbAdd, dst, emitConstI64(fc, 8), false);
+  let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (cstrReg, RcGp), (n, RcGp)], RcGp);
+  let nulAddr = emitIntBin(fc, IbAdd, dstData, n, false);
+  emit(fc, LiStore(zero, nulAddr, 0, Lw8U));
+  emit(fc, LiMov(res, dst, RcGp));
+  emitTerm(fc, LtJump(mergeBlk));
+  setBlock(fc, mergeBlk);
+  res
+}
+
+def emitDivZeroGuard(fc: LowerFnCtx, rhsReg: Int, is32: Bool): Void = {
+  let zero = emitConstI64(fc, 0);
+  let isZero = emitIntCmp(fc, IcEq, rhsReg, zero, is32);
+  let failBlk = newBlock(fc);
+  let okBlk = newBlock(fc);
+  emitTerm(fc, LtBranch(isZero, failBlk, okBlk));
+  setBlock(fc, failBlk);
+  emitVoidCall(fc, "sdr_div_zero_fail", Nil);
+  emitTerm(fc, LtUnreachable);
+  setBlock(fc, okBlk)
+}
+
+def emitMakeDataLir(
+  fc: LowerFnCtx,
+  resTy: Type,
+  adtName: String,
+  tag: Int,
+  fieldVals: List Int,
+  fieldTys: List Type
+): Int = {
+  let mc = fc.lfcMod;
+  match resolveAdtRepr(mc, resTy) {
+    Some(NarZst) -> emitConstI64(fc, 0),
+    Some(NarTransparent(_)) ->
+      match fieldVals { Cons(v, _) -> v, Nil -> emitConstI64(fc, 0) },
+    Some(NarEnum) -> emitConstI64(fc, tag),
+    Some(NarNullNiche(spec, _)) ->
+      if (tag == spec.uaSomeTag) {
+        match fieldVals { Cons(v, _) -> v, Nil -> emitConstI64(fc, 0) }
+      } else {
+        let sent = match findNullNicheSentinel(spec, tag) { Some(s) -> s, None -> 0 };
+        emitConstI64(fc, sent)
+      },
+    Some(NarNullableBoxed(nb)) ->
+      if (tag == nb.nbNullTag) emitConstI64(fc, 0)
+      else {
+        let n = len(fieldVals);
+        let byteSz = if (n == 0) 8 else n * 8;
+        let descId = ensureBoxedAdtDesc(mc, resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
+          emit(fc, LiStore(fv, ptr, i * 8, slotLoadWidthOfTy(mc, ft)))
+        );
+        ptr
+      },
+    Some(NarSingleStruct(_, isBoxed)) -> {
+      let n = len(fieldVals);
+      if (n == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
+      else {
+        let byteSz = n * 8;
+        let descId = if (isBoxed) ensureBoxedAdtDesc(mc, resTy, byteSz) else rcDescNoscan();
+        let mayCyc = isBoxed && rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
+          emit(fc, LiStore(fv, ptr, i * 8, slotLoadWidthOfTy(mc, ft)))
+        );
+        ptr
+      }
+    },
+    Some(NarTagged(_, _, isBoxed)) -> {
+      let n = len(fieldVals);
+      if (n == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
+      else {
+        let byteSz = 8 + n * 8;
+        let descId = if (isBoxed) ensureBoxedAdtDesc(mc, resTy, byteSz) else rcDescNoscan();
+        let mayCyc = isBoxed && rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+        let tagReg = emitConstI64(fc, tag);
+        emit(fc, LiStore(tagReg, ptr, 0, Lw64));
+        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
+          emit(fc, LiStore(fv, ptr, 8 + i * 8, slotLoadWidthOfTy(mc, ft)))
+        );
+        ptr
+      }
+    },
+    None -> {
+      setLowerErr(mc, "cannot resolve ADT layout for '" + adtName + "'");
+      emitConstI64(fc, 0)
+    },
+  }
+}
+
+def normalizeBuiltinName(rawName: String): String =
+  if (rawName == "$rc_free_tok" || rawName == "$rc_borrow_cell_get"
+    || rawName == "$rc_borrow_array_get" || rawName == "$rc_borrow_imm_array_get") rawName
+  else if (strStartsWith(rawName, "$gs$scope$")) {
+    let rest = strSlice(rawName, 10, strLen(rawName));
+    stripRuntimeIntrinsicSuffix(rest)
+  } else if (strStartsWith(rawName, "$gs$")) {
+    match lookupBuiltinId(rawName) {
+      Some(_) -> rawName,
+      None -> {
+        let rest = strSlice(rawName, 4, strLen(rawName));
+        stripRuntimeIntrinsicSuffix(rest)
+      },
+    }
+  } else if (strStartsWith(rawName, "__sdr_")) {
+    rawName
+  } else {
+    stripRuntimeIntrinsicSuffix(rawName)
+  }
+
+def tryLowerBuiltinCall(
+  fc: LowerFnCtx,
+  rawName: String,
+  args: List TaggedTerm,
+  retTy: Type,
+  locals: List (String, (Int, Type))
+): Option Int = {
+  let mc = fc.lfcMod;
+  let baseName = normalizeBuiltinName(rawName);
+  let ea = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> lowerTerm(fc, a, locals),
+    None -> emitConstI64(fc, 0),
+  };
+  let argTy = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> schemeBody(a.tscm),
+    None -> TyVoid,
+  };
+
+  // Special internal names handled directly
+  if (baseName == "$rc_free_tok") {
+    let tok = ea(0);
+    let zero = emitConstI64(fc, 0);
+    let nonNull = emitIntCmp(fc, IcNe, tok, zero, false);
+    let freeBlk = newBlock(fc);
+    let doneBlk = newBlock(fc);
+    emitTerm(fc, LtBranch(nonNull, freeBlk, doneBlk));
+    setBlock(fc, freeBlk);
+    emitVoidCall(fc, "rc_free_raw", [(tok, RcGp)]);
+    emitTerm(fc, LtJump(doneBlk));
+    setBlock(fc, doneBlk);
+    Some(emitConstI64(fc, 0))
+  } else if (baseName == "$rc_borrow_cell_get") {
+    let c = ea(0);
+    let dst = freshVReg(fc, regClassOfTy(mc, retTy));
+    emit(fc, LiLoad(dst, c, 0, slotLoadWidthOfTy(mc, retTy)));
+    Some(dst)
+  } else if (baseName == "$rc_borrow_array_get" || baseName == "$rc_borrow_imm_array_get") {
+    let arr = ea(0);
+    let idx = ea(1);
+    let lenReg = freshVReg(fc, RcGp);
+    emit(fc, LiLoad(lenReg, arr, 0, Lw64));
+    emitBoundsCheck(fc, idx, lenReg);
+    let c8 = emitConstI64(fc, 8);
+    let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+    let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+    let dst = freshVReg(fc, regClassOfTy(mc, retTy));
+    emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
+    Some(dst)
+  } else if (baseName == "printLn") {
+    let s = ea(0);
+    let nul = emitConstI64(fc, 0);
+    emitVoidCall(fc, "sdr_print_ln", [(s, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(fc, 0))
+  } else if (baseName == "putNumber") {
+    let n = ea(0);
+    let nul = emitConstI64(fc, 0);
+    emitVoidCall(fc, "putNumber", [(n, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(fc, 0))
+  } else if (baseName == "putFloat") {
+    let d = ea(0);
+    let nul = emitConstI64(fc, 0);
+    emitVoidCall(fc, "putFloat", [(d, RcFp64), (nul, RcGp)]);
+    Some(emitConstI64(fc, 0))
+  } else if (baseName == "putF32") {
+    let f = ea(0);
+    let nul = emitConstI64(fc, 0);
+    emitVoidCall(fc, "putF32", [(f, RcFp32), (nul, RcGp)]);
+    Some(emitConstI64(fc, 0))
+  } else if (baseName == "putChar") {
+    let c = ea(0);
+    let nul = emitConstI64(fc, 0);
+    emitVoidCall(fc, "putChar", [(c, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(fc, 0))
+  } else match lookupMathOp(baseName) {
+    Some((mathSym, isF32, arity)) -> {
+      let rc = if (isF32) RcFp32 else RcFp64;
+      let cSym = if (isF32) mathSym + "f" else mathSym;
+      if (mathSym == "sqrt" && arity == 1) {
+        let x = ea(0);
+        let dst = freshVReg(fc, rc);
+        emit(fc, LiFpUn(dst, FuSqrt, x, !isF32));
+        Some(dst)
+      } else if ((mathSym == "abs" || mathSym == "fabs") && arity == 1) {
+        let x = ea(0);
+        let dst = freshVReg(fc, rc);
+        emit(fc, LiFpUn(dst, FuAbs, x, !isF32));
+        Some(dst)
+      } else {
+        let callArgs = map(args, a -> (lowerTerm(fc, a, locals), rc));
+        Some(emitCall(fc, cSym, callArgs, rc))
+      }
+    },
+    None -> match lookupPtrMemOp(baseName) {
+      Some((isWrite, wk, _)) -> {
+        let p = ea(0);
+        let off = ea(1);
+        let addr = emitIntBin(fc, IbAdd, p, off, false);
+        let lw =
+          if (wk == 1) Lw8U
+          else if (wk == 2) Lw8S
+          else if (wk == 3) Lw16U
+          else if (wk == 4) Lw32U
+          else if (wk == 7 || wk == 8) LwF32
+          else if (wk == 9) LwF64
+          else Lw64;
+        if (isWrite) {
+          let v = ea(2);
+          emit(fc, LiStore(v, addr, 0, lw));
+          Some(emitConstI64(fc, 0))
+        } else {
+          let rc =
+            if (wk == 7 || wk == 8) RcFp32
+            else if (wk == 9) RcFp64
+            else RcGp;
+          let dst = freshVReg(fc, rc);
+          emit(fc, LiLoad(dst, addr, 0, lw));
+          Some(dst)
+        }
+      },
+      None -> match lookupBuiltinId(baseName) {
+        None -> None,
+        Some(bi) -> match bi {
+          BiCellNew -> {
+            let v = ea(0);
+            let elemTy = argTy(0);
+            let descId = ensureCellDesc(mc, elemTy);
+            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
+            let ptr = emitRcAllocFixed(fc, 8, descId, mayCyc, false);
+            emit(fc, LiStore(v, ptr, 0, slotLoadWidthOfTy(mc, elemTy)));
+            Some(ptr)
+          },
+          BiGsLocalCellNew -> {
+            let v = ea(0);
+            let elemTy = argTy(0);
+            let descId = ensureCellDesc(mc, elemTy);
+            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
+            let ptr = emitRcAllocFixed(fc, 8, descId, mayCyc, false);
+            emit(fc, LiStore(v, ptr, 0, slotLoadWidthOfTy(mc, elemTy)));
+            Some(ptr)
+          },
+          BiGsLocalData -> Some(ea(0)),
+          BiCellGet -> {
+            let c = ea(0);
+            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
+            emit(fc, LiLoad(dst, c, 0, slotLoadWidthOfTy(mc, retTy)));
+            emitRcDupOrDropVal(fc, dst, retTy, false);
+            Some(dst)
+          },
+          BiCellSet -> {
+            let c = ea(0);
+            let nv = ea(1);
+            let elemTy = argTy(1);
+            let lw = slotLoadWidthOfTy(mc, elemTy);
+            if (rcKindOf(mc, elemTy) != RtkNone) {
+              let oldV = freshVReg(fc, regClassOfTy(mc, elemTy));
+              emit(fc, LiLoad(oldV, c, 0, lw));
+              emit(fc, LiStore(nv, c, 0, lw));
+              emitRcDupOrDropVal(fc, oldV, elemTy, true)
+            } else {
+              emit(fc, LiStore(nv, c, 0, lw))
+            };
+            Some(emitConstI64(fc, 0))
+          },
+          BiArrayNew -> {
+            let lenReg = ea(0);
+            let initVal = ea(1);
+            let elemTy = argTy(1);
+            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let zero = emitConstI64(fc, 0);
+            let badLen = emitIntCmp(fc, IcSLt, lenReg, zero, false);
+            let failBlk = newBlock(fc);
+            let okBlk = newBlock(fc);
+            emitTerm(fc, LtBranch(badLen, failBlk, okBlk));
+            setBlock(fc, failBlk);
+            emitVoidCall(fc, "sdr_bounds_fail64", [(lenReg, RcGp), (zero, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            setBlock(fc, okBlk);
+
+            let c8 = emitConstI64(fc, 8);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let descId = ensureArrayDesc(mc, elemTy);
+            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
+            let arr = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, false);
+            emit(fc, LiStore(lenReg, arr, 0, Lw64));
+
+            let iReg = emitConstI64(fc, 0);
+            let condBlk = newBlock(fc);
+            let bodyBlk = newBlock(fc);
+            let doneBlk = newBlock(fc);
+            emitTerm(fc, LtJump(condBlk));
+            setBlock(fc, condBlk);
+            let more = emitIntCmp(fc, IcSLt, iReg, lenReg, false);
+            emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
+            setBlock(fc, bodyBlk);
+            emitRcDupOrDropVal(fc, initVal, elemTy, false);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+            let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+            emit(fc, LiStore(initVal, slotPtr, 0, lw));
+            let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
+            emit(fc, LiMov(iReg, nextI, RcGp));
+            emitTerm(fc, LtJump(condBlk));
+            setBlock(fc, doneBlk);
+            Some(arr)
+          },
+          BiArrayNewZeroed -> {
+            let lenReg = ea(0);
+            let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+            let zero = emitConstI64(fc, 0);
+            let badLen = emitIntCmp(fc, IcSLt, lenReg, zero, false);
+            let failBlk = newBlock(fc);
+            let okBlk = newBlock(fc);
+            emitTerm(fc, LtBranch(badLen, failBlk, okBlk));
+            setBlock(fc, failBlk);
+            emitVoidCall(fc, "sdr_bounds_fail64", [(lenReg, RcGp), (zero, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            setBlock(fc, okBlk);
+
+            let c8 = emitConstI64(fc, 8);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let descId = ensureArrayDesc(mc, elemTy);
+            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
+            let arr = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, true);
+            emit(fc, LiStore(lenReg, arr, 0, Lw64));
+            Some(arr)
+          },
+          BiArrayLen -> {
+            let arr = ea(0);
+            let dst = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(dst, arr, 0, Lw64));
+            Some(dst)
+          },
+          BiImmArrayLen -> {
+            let arr = ea(0);
+            let dst = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(dst, arr, 0, Lw64));
+            Some(dst)
+          },
+          BiArrayGet -> {
+            let arr = ea(0);
+            let idx = ea(1);
+            let lenReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(lenReg, arr, 0, Lw64));
+            emitBoundsCheck(fc, idx, lenReg);
+            let c8 = emitConstI64(fc, 8);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
+            emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
+            emitRcDupOrDropVal(fc, dst, retTy, false);
+            Some(dst)
+          },
+          BiImmArrayGet -> {
+            let arr = ea(0);
+            let idx = ea(1);
+            let lenReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(lenReg, arr, 0, Lw64));
+            emitBoundsCheck(fc, idx, lenReg);
+            let c8 = emitConstI64(fc, 8);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
+            emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
+            emitRcDupOrDropVal(fc, dst, retTy, false);
+            Some(dst)
+          },
+          BiArraySet -> {
+            let arr = ea(0);
+            let idx = ea(1);
+            let nv = ea(2);
+            let elemTy = argTy(2);
+            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let lenReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(lenReg, arr, 0, Lw64));
+            emitBoundsCheck(fc, idx, lenReg);
+            let c8 = emitConstI64(fc, 8);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+            if (rcKindOf(mc, elemTy) != RtkNone) {
+              let oldV = freshVReg(fc, regClassOfTy(mc, elemTy));
+              emit(fc, LiLoad(oldV, slotPtr, 0, lw));
+              emit(fc, LiStore(nv, slotPtr, 0, lw));
+              emitRcDupOrDropVal(fc, oldV, elemTy, true)
+            } else {
+              emit(fc, LiStore(nv, slotPtr, 0, lw))
+            };
+            Some(emitConstI64(fc, 0))
+          },
+          BiArrayClearSlot -> {
+            let arr = ea(0);
+            let idx = ea(1);
+            let elemTy = match argTy(0) { TyComp(_, et) -> et, _ -> TyVoid };
+            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let lenReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(lenReg, arr, 0, Lw64));
+            emitBoundsCheck(fc, idx, lenReg);
+            let c8 = emitConstI64(fc, 8);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
+            let zero = emitConstI64(fc, 0);
+            if (rcKindOf(mc, elemTy) != RtkNone) {
+              let oldV = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(oldV, slotPtr, 0, Lw64));
+              emit(fc, LiStore(zero, slotPtr, 0, Lw64));
+              emitRcDupOrDropVal(fc, oldV, elemTy, true)
+            } else {
+              emit(fc, LiStore(zero, slotPtr, 0, lw))
+            };
+            Some(zero)
+          },
+          BiArrayFreeze -> {
+            let src = ea(0);
+            let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+            let lenReg = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(lenReg, src, 0, Lw64));
+            let c8 = emitConstI64(fc, 8);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let descId = ensureArrayDesc(mc, elemTy);
+            let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
+            let dst = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, false);
+            let _ = emitCall(fc, "memcpy", [(dst, RcGp), (src, RcGp), (totalBytes, RcGp)], RcGp);
+            if (rcKindOf(mc, elemTy) != RtkNone) {
+              let iReg = emitConstI64(fc, 0);
+              let condBlk = newBlock(fc);
+              let bodyBlk = newBlock(fc);
+              let doneBlk = newBlock(fc);
+              emitTerm(fc, LtJump(condBlk));
+              setBlock(fc, condBlk);
+              let more = emitIntCmp(fc, IcSLt, iReg, lenReg, false);
+              emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
+              setBlock(fc, bodyBlk);
+              let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+              let slotPtr = emitIntBin(fc, IbAdd, dst, off, false);
+              let ev = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(ev, slotPtr, 0, Lw64));
+              emitRcDupOrDropVal(fc, ev, elemTy, false);
+              let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
+              emit(fc, LiMov(iReg, nextI, RcGp));
+              emitTerm(fc, LtJump(condBlk));
+              setBlock(fc, doneBlk)
+            };
+            Some(dst)
+          },
+          BiBitAnd -> Some(emitIntBin(fc, IbAnd, ea(0), ea(1), false)),
+          BiBitOr -> Some(emitIntBin(fc, IbOr, ea(0), ea(1), false)),
+          BiBitXor -> Some(emitIntBin(fc, IbXor, ea(0), ea(1), false)),
+          BiBitNot -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuNot, ea(0), false));
+            Some(r)
+          },
+          BiBitShl -> Some(emitIntBin(fc, IbShl, ea(0), ea(1), false)),
+          BiBitShr -> Some(emitIntBin(fc, IbAShr, ea(0), ea(1), false)),
+          BiBitUshr -> Some(emitIntBin(fc, IbLShr, ea(0), ea(1), false)),
+          BiBitPopCount -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuPopCnt, ea(0), false));
+            Some(r)
+          },
+          BiBitCtz -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuCtz, ea(0), false));
+            Some(r)
+          },
+          BiBitClz -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuClz, ea(0), false));
+            Some(r)
+          },
+          BiCharToInt -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuZext8, ea(0), false));
+            Some(r)
+          },
+          BiIntToChar -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuZext8, ea(0), false));
+            Some(r)
+          },
+          BiIntToI32 -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuSext32, ea(0), false));
+            Some(r)
+          },
+          BiI32ToInt -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuSext32, ea(0), false));
+            Some(r)
+          },
+          BiIntToI64 -> Some(ea(0)),
+          BiIntToFloat -> {
+            let r = freshVReg(fc, RcFp64);
+            emit(fc, LiConv(r, CvI64ToF64, ea(0)));
+            Some(r)
+          },
+          BiFloatToInt -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiConv(r, CvF64ToI64, ea(0)));
+            Some(r)
+          },
+          BiI32ToFloat -> {
+            let r = freshVReg(fc, RcFp64);
+            emit(fc, LiConv(r, CvI32ToF64, ea(0)));
+            Some(r)
+          },
+          BiFloatToI32 -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiConv(r, CvF64ToI32, ea(0)));
+            Some(r)
+          },
+          BiFloatToF32 -> {
+            let r = freshVReg(fc, RcFp32);
+            emit(fc, LiConv(r, CvF64ToF32, ea(0)));
+            Some(r)
+          },
+          BiF32ToFloat -> {
+            let r = freshVReg(fc, RcFp64);
+            emit(fc, LiConv(r, CvF32ToF64, ea(0)));
+            Some(r)
+          },
+          BiIntToF32 -> {
+            let r = freshVReg(fc, RcFp32);
+            emit(fc, LiConv(r, CvI64ToF32, ea(0)));
+            Some(r)
+          },
+          BiF32ToInt -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiConv(r, CvF32ToI64, ea(0)));
+            Some(r)
+          },
+          BiFloatToBits64 -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiConv(r, CvF64ToBits, ea(0)));
+            Some(r)
+          },
+          BiBits64ToFloat -> {
+            let r = freshVReg(fc, RcFp64);
+            emit(fc, LiConv(r, CvBitsToF64, ea(0)));
+            Some(r)
+          },
+          BiF32ToBits32 -> {
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiConv(r, CvF32ToBits, ea(0)));
+            Some(r)
+          },
+          BiBits32ToF32 -> {
+            let r = freshVReg(fc, RcFp32);
+            emit(fc, LiConv(r, CvBitsToF32, ea(0)));
+            Some(r)
+          },
+          BiStrLen -> {
+            let s = ea(0);
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(r, s, 0, Lw64));
+            Some(r)
+          },
+          BiStrByteAt -> {
+            let s = ea(0);
+            let idx = ea(1);
+            let slen = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(slen, s, 0, Lw64));
+            emitBoundsCheck(fc, idx, slen);
+            let addr = emitIntBin(fc, IbAdd, emitIntBin(fc, IbAdd, s, emitConstI64(fc, 8), false), idx, false);
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(r, addr, 0, Lw8U));
+            Some(r)
+          },
+          BiStrConcat -> Some(emitStrConcat2(fc, ea(0), ea(1))),
+          BiStrSlice -> {
+            let s = ea(0);
+            let st = ea(1);
+            let en = ea(2);
+            let slen = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(slen, s, 0, Lw64));
+            let bad1 = emitIntCmp(fc, IcSLt, st, emitConstI64(fc, 0), false);
+            let bad2 = emitIntCmp(fc, IcSLt, en, st, false);
+            let bad3 = emitIntCmp(fc, IcSGt, en, slen, false);
+            let bad = emitIntBin(fc, IbOr, bad1, emitIntBin(fc, IbOr, bad2, bad3, false), false);
+            let failBlk = newBlock(fc);
+            let okBlk = newBlock(fc);
+            emitTerm(fc, LtBranch(bad, failBlk, okBlk));
+            setBlock(fc, failBlk);
+            emitVoidCall(fc, "sdr_bounds_fail64", [(en, RcGp), (slen, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            setBlock(fc, okBlk);
+            let n = emitIntBin(fc, IbSub, en, st, false);
+            let dst = emitRcAllocDyn(fc, emitIntBin(fc, IbAdd, n, emitConstI64(fc, 9), false), rcDescNoscan(), false, false);
+            emit(fc, LiStore(n, dst, 0, Lw64));
+            let c8 = emitConstI64(fc, 8);
+            let dstData = emitIntBin(fc, IbAdd, dst, c8, false);
+            let srcData = emitIntBin(fc, IbAdd, emitIntBin(fc, IbAdd, s, c8, false), st, false);
+            let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (srcData, RcGp), (n, RcGp)], RcGp);
+            let nulAddr = emitIntBin(fc, IbAdd, dstData, n, false);
+            emit(fc, LiStore(emitConstI64(fc, 0), nulAddr, 0, Lw8U));
+            Some(dst)
+          },
+          BiFloatToStr -> {
+            let d = ea(0);
+            let slotOff = allocStackSlot(fc, 64);
+            let buf = freshVReg(fc, RcGp);
+            emit(fc, LiStackAddr(buf, slotOff));
+            let cap = emitConstI64(fc, 64);
+            let n32 = emitCall(fc, "sdr_fmt_f64", [(d, RcFp64), (buf, RcGp), (cap, RcGp)], RcGp);
+            let n = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(n, IuSext32, n32, false));
+            let dst = emitRcAllocDyn(fc, emitIntBin(fc, IbAdd, n, emitConstI64(fc, 9), false), rcDescNoscan(), false, false);
+            emit(fc, LiStore(n, dst, 0, Lw64));
+            let dstData = emitIntBin(fc, IbAdd, dst, emitConstI64(fc, 8), false);
+            let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (buf, RcGp), (n, RcGp)], RcGp);
+            let nulAddr = emitIntBin(fc, IbAdd, dstData, n, false);
+            emit(fc, LiStore(emitConstI64(fc, 0), nulAddr, 0, Lw8U));
+            Some(dst)
+          },
+          BiParseFloatRaw -> {
+            let s = ea(0);
+            let cstr = emitSidraStrToCStr(fc, s);
+            let nul = emitConstI64(fc, 0);
+            Some(emitCall(fc, "strtod", [(cstr, RcGp), (nul, RcGp)], RcFp64))
+          },
+          BiRandSeed -> Some(emitCall(fc, "sdr_sys_rand_seed", Nil, RcGp)),
+          BiHostOs -> {
+            let cstr = emitCall(fc, "sdr_sys_host_os", Nil, RcGp);
+            Some(emitCStrToSidraStr(fc, cstr))
+          },
+          BiPtrOffset -> Some(emitIntBin(fc, IbAdd, ea(0), ea(1), false)),
+          BiPtrToInt -> Some(ea(0)),
+          BiPtrSize -> Some(emitConstI64(fc, 8)),
+          BiPtrAllocBytes -> Some(emitRcAllocDyn(fc, ea(0), rcDescNoscan(), false, false)),
+          BiPtrAllocBytes64 -> Some(emitRcAllocDyn(fc, ea(0), rcDescNoscan(), false, false)),
+          BiPtrCopyBytes -> {
+            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
+            let src = emitIntBin(fc, IbAdd, ea(2), ea(3), false);
+            let n = ea(4);
+            let _ = emitCall(fc, "memmove", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPtrCopyBytes64 -> {
+            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
+            let src = emitIntBin(fc, IbAdd, ea(2), ea(3), false);
+            let n = ea(4);
+            let _ = emitCall(fc, "memmove", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPtrFillBytes -> {
+            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
+            let bval = ea(2);
+            let n = ea(3);
+            let _ = emitCall(fc, "memset", [(dst, RcGp), (bval, RcGp), (n, RcGp)], RcGp);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPtrCopyFromStr -> {
+            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
+            let s = ea(2);
+            let n = ea(3);
+            let src = emitIntBin(fc, IbAdd, s, emitConstI64(fc, 8), false);
+            let _ = emitCall(fc, "memcpy", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPtrSliceFromStr -> {
+            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
+            let s = ea(2);
+            let soff = ea(3);
+            let n = ea(4);
+            let src = emitIntBin(fc, IbAdd, emitIntBin(fc, IbAdd, s, emitConstI64(fc, 8), false), soff, false);
+            let _ = emitCall(fc, "memcpy", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPtrSliceToString -> {
+            let src = ea(0);
+            let n = ea(1);
+            let dst = emitRcAllocDyn(fc, emitIntBin(fc, IbAdd, n, emitConstI64(fc, 9), false), rcDescNoscan(), false, false);
+            emit(fc, LiStore(n, dst, 0, Lw64));
+            let dstData = emitIntBin(fc, IbAdd, dst, emitConstI64(fc, 8), false);
+            let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+            let nulAddr = emitIntBin(fc, IbAdd, dstData, n, false);
+            emit(fc, LiStore(emitConstI64(fc, 0), nulAddr, 0, Lw8U));
+            Some(dst)
+          },
+          BiPtrToString -> Some(emitCStrToSidraStr(fc, ea(0))),
+          BiForeignPtrAlloc -> Some(emitCall(fc, "rc_foreign_ptr_alloc", [(ea(0), RcGp)], RcGp)),
+          BiForeignPtrNew -> Some(emitCall(fc, "rc_foreign_ptr_new", [(ea(0), RcGp), (ea(1), RcGp), (ea(2), RcGp)], RcGp)),
+          BiForeignPtrBorrowed -> Some(emitCall(fc, "rc_foreign_ptr_new", [(ea(0), RcGp), (emitConstI64(fc, 0), RcGp), (emitConstI64(fc, 0), RcGp)], RcGp)),
+          BiGsForeignPtrRaw -> Some(emitCall(fc, "rc_foreign_ptr_get", [(ea(0), RcGp)], RcGp)),
+          BiGsForeignPtrTouch -> { let _ = ea(0); Some(emitConstI64(fc, 0)) },
+          BiWithForeignPtr -> {
+            let fp = ea(0);
+            let cls = ea(1);
+            let raw = emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp);
+            let fnPtr = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(fnPtr, cls, 0, Lw64));
+            let retRcOpt = retClassOfTy(mc, retTy);
+            let res = match retRcOpt {
+              None -> {
+                emit(fc, LiCallInd(None, fnPtr, [(raw, RcGp), (cls, RcGp)], None));
+                emitConstI64(fc, 0)
+              },
+              Some(rc) -> {
+                let r = freshVReg(fc, rc);
+                emit(fc, LiCallInd(Some(r), fnPtr, [(raw, RcGp), (cls, RcGp)], Some(rc)));
+                r
+              },
+            };
+            Some(res)
+          },
+          BiGsPtrIsNull -> Some(emitIntCmp(fc, IcEq, ea(0), emitConstI64(fc, 0), false)),
+          BiGsContractFail -> {
+            let s = ea(0);
+            emitVoidCall(fc, "sdr_contract_fail_len", [(s, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            Some(emitConstI64(fc, 0))
+          },
+          BiPanic -> {
+            let s = ea(0);
+            emitVoidCall(fc, "sdr_panic_len", [(s, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            Some(emitConstI64(fc, 0))
+          },
+          BiSdrMainReportErr -> {
+            let s = ea(0);
+            emitVoidCall(fc, "sdr_main_report_err_len", [(s, RcGp)]);
+            Some(emitConstI64(fc, 0))
+          },
+          BiAssert -> {
+            let cond = ea(0);
+            let failBlk = newBlock(fc);
+            let okBlk = newBlock(fc);
+            emitTerm(fc, LtBranch(cond, okBlk, failBlk));
+            setBlock(fc, failBlk);
+            let msg = emitSymAddr(fc, internStringLit(mc, "assertion failed"));
+            emitVoidCall(fc, "sdr_panic_len", [(msg, RcGp)]);
+            emitTerm(fc, LtUnreachable);
+            setBlock(fc, okBlk);
+            Some(emitConstI64(fc, 0))
+          },
+          BiAssume -> Some(emitConstI64(fc, 0)),
+          BiSdrRequires -> Some(emitConstI64(fc, 0)),
+          BiSdrEnsures -> Some(emitConstI64(fc, 0)),
+          BiSdrInvariant -> Some(emitConstI64(fc, 0)),
+          BiSdrDecreases -> Some(emitConstI64(fc, 0)),
+          BiBlackBox -> Some(ea(0)),
+          BiGcKeepAlive -> { let _ = ea(0); Some(emitConstI64(fc, 0)) },
+          BiGcTrim -> { emitVoidCall(fc, "rc_trim", Nil); Some(emitConstI64(fc, 0)) },
+          BiGcSetThresholds -> { let _ = ea(0); let _ = ea(1); Some(emitConstI64(fc, 0)) },
+          BiGcHeapLiveBytes -> Some(emitCall(fc, "rc_live_bytes", Nil, RcGp)),
+          BiGcExternalLiveBytes -> Some(emitCall(fc, "rc_external_live_bytes", Nil, RcGp)),
+          BiGcPin -> Some(emitCall(fc, "rc_pin", [(ea(0), RcGp)], RcGp)),
+          BiGcDeref -> Some(emitCall(fc, "rc_deref", [(ea(0), RcGp)], RcGp)),
+          BiGcUnpin -> { emitVoidCall(fc, "rc_unpin", [(ea(0), RcGp)]); Some(emitConstI64(fc, 0)) },
+          BiGcHandleIsValid -> {
+            let v = emitCall(fc, "rc_handle_is_valid", [(ea(0), RcGp)], RcGp);
+            Some(emitIntCmp(fc, IcNe, v, emitConstI64(fc, 0), true))
+          },
+          BiGcHandleRaw -> Some(ea(0)),
+          BiGcUnboxHandlePtr -> Some(ea(0)),
+          BiSysArgc -> {
+            let v = emitCall(fc, "sdr_get_argc", Nil, RcGp);
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuSext32, v, false));
+            Some(r)
+          },
+          BiSysArgv -> {
+            let idx = ea(0);
+            let argv = emitCall(fc, "sdr_get_argv", Nil, RcGp);
+            let off = emitIntBin(fc, IbMul, idx, emitConstI64(fc, 8), false);
+            let slot = emitIntBin(fc, IbAdd, argv, off, false);
+            let cstr = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(cstr, slot, 0, Lw64));
+            Some(emitCStrToSidraStr(fc, cstr))
+          },
+          _ -> None,
+        },
+      },
+    },
+  }
+}
+
+def lowerExternCall(
+  fc: LowerFnCtx,
+  ext: ExternDef,
+  args: List TaggedTerm,
+  retTy: Type,
+  locals: List (String, (Int, Type))
+): Int = {
+  let mc = fc.lfcMod;
+  let (paramTys, extRetTy) = match ext.extTy {
+    TyArr(_, _, ps, r) -> (ps, r),
+    _ -> (Nil, retTy),
+  };
+  let cArgsRev: Cell (List (Int, RegClass)) = cell Nil;
+  eachZippedIndexed(args, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
+    let v = lowerTerm(fc, a, locals);
+    let up = unwrapTy(mc, pty);
+    let cVal = match up {
+      TyCon("String") -> emitSidraStrToCStr(fc, v),
+      TyCon("ForeignPtr") ->
+        if (strStartsWith(ext.extLink, "rc_foreign_ptr_")) v
+        else emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
+      _ -> v,
+    };
+    cArgsRev <- Cons((cVal, regClassOfTy(mc, up)), @cArgsRev)
+  });
+  let cArgs = listRev(@cArgsRev);
+  let retRcOpt = retClassOfTy(mc, extRetTy);
+  let rawRes = match retRcOpt {
+    None -> {
+      emitVoidCall(fc, ext.extLink, cArgs);
+      emitConstI64(fc, 0)
+    },
+    Some(rc) -> emitCall(fc, ext.extLink, cArgs, rc),
+  };
+  match unwrapTy(mc, extRetTy) {
+    TyCon("String") -> emitCStrToSidraStr(fc, rawRes),
+    TyCon("Int32") -> {
+      let r = freshVReg(fc, RcGp);
+      emit(fc, LiIntUn(r, IuSext32, rawRes, false));
+      r
+    },
+    TyCon("Bool") -> emitIntCmp(fc, IcNe, emitIntBin(fc, IbAnd, rawRes, emitConstI64(fc, 255), false), emitConstI64(fc, 0), false),
+    _ -> rawRes,
+  }
+}
+
+// ============================================================================
+// 8. Core Term -> LIR Expression Lowering
+// ============================================================================
+
+def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))): Int = {
+  let mc = fc.lfcMod;
+  let resTy = schemeBody(tm.tscm);
+  match tm.tnode {
+    TmLit(lit) -> match lit {
+      LitInt(n) -> emitConstI64(fc, n),
+      LitInt32(n) -> emitConstI64(fc, n),
+      LitPendingInt(_, n, _) -> emitConstI64(fc, n),
+      LitChar(c) -> emitConstI64(fc, c),
+      LitBool(b) -> emitConstI64(fc, if (b) 1 else 0),
+      LitUnit -> emitConstI64(fc, 0),
+      LitFloat(d) -> emitConstF64(fc, d),
+      LitFloat32(f) -> emitConstF32(fc, f),
+      LitStr(s) -> emitSymAddr(fc, internStringLit(mc, s)),
+    },
+
+    TmVar(nm) -> match lookupLocal(locals, nm) {
+      Some((vreg, _)) -> vreg,
+      None -> match mapGet(mc.lmGlobalSymMap, nm) {
+        Some(gsym) -> {
+          let gty = match mapGet(mc.lmGlobalTyMap, nm) { Some(t) -> t, None -> resTy };
+          let addr = emitSymAddr(fc, gsym);
+          let r = freshVReg(fc, regClassOfTy(mc, gty));
+          emit(fc, LiLoad(r, addr, 0, slotLoadWidthOfTy(mc, gty)));
+          r
+        },
+        None -> match mapGet(mc.lmProg.coreFns, nm) {
+          Some(_) -> {
+            let fnSym = allocUniqueFnSym(mc, nm);
+            emitSymAddr(fc, internStaticClosure(mc, fnSym))
+          },
+          None -> {
+            setLowerErr(mc, "unbound variable '" + nm + "' in '" + fc.lfcName + "'");
+            emitConstI64(fc, 0)
+          },
+        },
+      },
+    },
+
+    TmGlobalVar(nm) -> {
+      let gsym = allocGlobalSlot(mc, nm);
+      let gty = match mapGet(mc.lmGlobalTyMap, nm) { Some(t) -> t, None -> resTy };
+      let addr = emitSymAddr(fc, gsym);
+      let r = freshVReg(fc, regClassOfTy(mc, gty));
+      emit(fc, LiLoad(r, addr, 0, slotLoadWidthOfTy(mc, gty)));
+      r
+    },
+
+    TmTuple(es) -> {
+      let n = len(es);
+      if (n == 0) emitConstI64(fc, 0)
+      else {
+        let vals = map(es, e -> lowerTerm(fc, e, locals));
+        let tys = map(es, e -> schemeBody(e.tscm));
+        let ptr = emitRcAllocFixed(fc, n * 8, rcDescNoscan(), false, false);
+        eachZippedIndexed(vals, tys, (i: Int, v: Int, t: Type) ->
+          emit(fc, LiStore(v, ptr, i * 8, slotLoadWidthOfTy(mc, t)))
+        );
+        ptr
+      }
+    },
+
+    TmBlock(items) -> {
+      let lastReg = cell emitConstI64(fc, 0);
+      forEach(items, it -> {
+        if (!curTerminated(fc)) lastReg <- lowerTerm(fc, it, locals)
+      });
+      @lastReg
+    },
+
+    TmLet(vd, valTm, bodyTm) -> {
+      let vTy = schemeBody(vd.vscm);
+      let vReg = lowerTerm(fc, valTm, locals);
+      lowerTerm(fc, bodyTm, Cons((vd.vname, (vReg, vTy)), locals))
+    },
+
+    TmBin(OpAnd, lhs, rhs) -> {
+      let lv = lowerTerm(fc, lhs, locals);
+      let rhsBlk = newBlock(fc);
+      let falseBlk = newBlock(fc);
+      let mergeBlk = newBlock(fc);
+      let res = freshVReg(fc, RcGp);
+      emitTerm(fc, LtBranch(lv, rhsBlk, falseBlk));
+      setBlock(fc, falseBlk);
+      emit(fc, LiConstI64(res, 0));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, rhsBlk);
+      let rv = lowerTerm(fc, rhs, locals);
+      emit(fc, LiMov(res, rv, RcGp));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, mergeBlk);
+      res
+    },
+
+    TmBin(OpOr, lhs, rhs) -> {
+      let lv = lowerTerm(fc, lhs, locals);
+      let trueBlk = newBlock(fc);
+      let rhsBlk = newBlock(fc);
+      let mergeBlk = newBlock(fc);
+      let res = freshVReg(fc, RcGp);
+      emitTerm(fc, LtBranch(lv, trueBlk, rhsBlk));
+      setBlock(fc, trueBlk);
+      emit(fc, LiConstI64(res, 1));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, rhsBlk);
+      let rv = lowerTerm(fc, rhs, locals);
+      emit(fc, LiMov(res, rv, RcGp));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, mergeBlk);
+      res
+    },
+
+    TmBin(op, lhs, rhs) -> {
+      let opTy = schemeBody(lhs.tscm);
+      let lv = lowerTerm(fc, lhs, locals);
+      let rv = lowerTerm(fc, rhs, locals);
+      if (isStringTy(mc, opTy)) {
+        match op {
+          OpAdd -> emitStrConcat2(fc, lv, rv),
+          _ -> {
+            let cmp = emitCall(fc, "sdr_str_cmp_len", [(lv, RcGp), (rv, RcGp)], RcGp);
+            let z = emitConstI64(fc, 0);
+            let cond = match op {
+              OpEq -> IcEq, OpNe -> IcNe, OpLt -> IcSLt, OpLe -> IcSLe, OpGt -> IcSGt, _ -> IcSGe,
+            };
+            emitIntCmp(fc, cond, cmp, z, true)
+          },
+        }
+      } else if (isFloat64Ty(mc, opTy) || isFloat32Ty(mc, opTy)) {
+        let isF64 = isFloat64Ty(mc, opTy);
+        let rc = if (isF64) RcFp64 else RcFp32;
+        match op {
+          OpAdd -> { let r = freshVReg(fc, rc); emit(fc, LiFpBin(r, FbAdd, lv, rv, isF64)); r },
+          OpSub -> { let r = freshVReg(fc, rc); emit(fc, LiFpBin(r, FbSub, lv, rv, isF64)); r },
+          OpMul -> { let r = freshVReg(fc, rc); emit(fc, LiFpBin(r, FbMul, lv, rv, isF64)); r },
+          OpDiv -> { let r = freshVReg(fc, rc); emit(fc, LiFpBin(r, FbDiv, lv, rv, isF64)); r },
+          OpEq -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcEq, lv, rv, isF64)); r },
+          OpNe -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcNe, lv, rv, isF64)); r },
+          OpLt -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcLt, lv, rv, isF64)); r },
+          OpLe -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcLe, lv, rv, isF64)); r },
+          OpGt -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcGt, lv, rv, isF64)); r },
+          OpGe -> { let r = freshVReg(fc, RcGp); emit(fc, LiFpCmp(r, FcGe, lv, rv, isF64)); r },
+          _ -> emitConstI64(fc, 0),
+        }
+      } else {
+        let is32 = isInt32Ty(mc, opTy);
+        match op {
+          OpAdd -> emitIntBin(fc, IbAdd, lv, rv, is32),
+          OpSub -> emitIntBin(fc, IbSub, lv, rv, is32),
+          OpMul -> emitIntBin(fc, IbMul, lv, rv, is32),
+          OpDiv -> { emitDivZeroGuard(fc, rv, is32); emitIntBin(fc, IbSDiv, lv, rv, is32) },
+          OpRem -> { emitDivZeroGuard(fc, rv, is32); emitIntBin(fc, IbSRem, lv, rv, is32) },
+          OpBitAnd -> emitIntBin(fc, IbAnd, lv, rv, is32),
+          OpBitOr -> emitIntBin(fc, IbOr, lv, rv, is32),
+          OpBitXor -> emitIntBin(fc, IbXor, lv, rv, is32),
+          OpShl -> emitIntBin(fc, IbShl, lv, rv, is32),
+          OpShr -> emitIntBin(fc, IbAShr, lv, rv, is32),
+          OpUshr -> emitIntBin(fc, IbLShr, lv, rv, is32),
+          OpEq -> emitIntCmp(fc, IcEq, lv, rv, is32),
+          OpNe -> emitIntCmp(fc, IcNe, lv, rv, is32),
+          OpLt -> emitIntCmp(fc, IcSLt, lv, rv, is32),
+          OpLe -> emitIntCmp(fc, IcSLe, lv, rv, is32),
+          OpGt -> emitIntCmp(fc, IcSGt, lv, rv, is32),
+          OpGe -> emitIntCmp(fc, IcSGe, lv, rv, is32),
+          _ -> emitConstI64(fc, 0),
+        }
+      }
+    },
+
+    TmUn(uop, inner) -> {
+      let opTy = schemeBody(inner.tscm);
+      let v = lowerTerm(fc, inner, locals);
+      match uop {
+        UnNot -> emitIntBin(fc, IbXor, v, emitConstI64(fc, 1), false),
+        UnBitNot -> {
+          let is32 = isInt32Ty(mc, opTy);
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiIntUn(r, IuNot, v, is32));
+          r
+        },
+        UnNeg ->
+          if (isFloat64Ty(mc, opTy) || isFloat32Ty(mc, opTy)) {
+            let isF64 = isFloat64Ty(mc, opTy);
+            let r = freshVReg(fc, if (isF64) RcFp64 else RcFp32);
+            emit(fc, LiFpUn(r, FuNeg, v, isF64));
+            r
+          } else {
+            let is32 = isInt32Ty(mc, opTy);
+            let r = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(r, IuNeg, v, is32));
+            r
+          },
+      }
+    },
+
+    TmIf(condTm, thenTm, elseTm) -> {
+      let condV = lowerTerm(fc, condTm, locals);
+      let thenBlk = newBlock(fc);
+      let elseBlk = newBlock(fc);
+      let mergeBlk = newBlock(fc);
+      let resRc = regClassOfTy(mc, resTy);
+      let res = freshVReg(fc, resRc);
+      emitTerm(fc, LtBranch(condV, thenBlk, elseBlk));
+
+      setBlock(fc, thenBlk);
+      let tv = lowerTerm(fc, thenTm, locals);
+      if (!curTerminated(fc)) {
+        emit(fc, LiMov(res, tv, resRc));
+        emitTerm(fc, LtJump(mergeBlk))
+      };
+
+      setBlock(fc, elseBlk);
+      let ev = lowerTerm(fc, elseTm, locals);
+      if (!curTerminated(fc)) {
+        emit(fc, LiMov(res, ev, resRc));
+        emitTerm(fc, LtJump(mergeBlk))
+      };
+
+      setBlock(fc, mergeBlk);
+      res
+    },
+
+    TmWhile(condTm, bodyTm) -> {
+      let condBlk = newBlock(fc);
+      let bodyBlk = newBlock(fc);
+      let doneBlk = newBlock(fc);
+      emitTerm(fc, LtJump(condBlk));
+      setBlock(fc, condBlk);
+      let cv = lowerTerm(fc, condTm, locals);
+      emitTerm(fc, LtBranch(cv, bodyBlk, doneBlk));
+      setBlock(fc, bodyBlk);
+      let _ = lowerTerm(fc, bodyTm, locals);
+      if (!curTerminated(fc)) emitTerm(fc, LtJump(condBlk));
+      setBlock(fc, doneBlk);
+      emitConstI64(fc, 0)
+    },
+
+    TmJoin(js, bodyTm) -> {
+      let joinBlk = newBlock(fc);
+      let mergeBlk = newBlock(fc);
+      let resRc = regClassOfTy(mc, resTy);
+      let res = freshVReg(fc, resRc);
+      let jParamsRev: Cell (List (Int, RegClass)) = cell Nil;
+      let jLocals = cell locals;
+      forEach(js.jsParams, (vd: VarDecl) -> {
+        let pty = schemeBody(vd.vscm);
+        let prc = regClassOfTy(mc, pty);
+        let pv = freshVReg(fc, prc);
+        jParamsRev <- Cons((pv, prc), @jParamsRev);
+        jLocals <- Cons((vd.vname, (pv, pty)), @jLocals)
+      });
+      let jParams = listRev(@jParamsRev);
+      let prevJoin = mapGet(fc.lfcJoins, js.jsName);
+      mapInsert(fc.lfcJoins, js.jsName, JoinTarget { jtBlock: joinBlk, jtParamVRegs: jParams });
+
+      let bv = lowerTerm(fc, bodyTm, locals);
+      if (!curTerminated(fc)) {
+        emit(fc, LiMov(res, bv, resRc));
+        emitTerm(fc, LtJump(mergeBlk))
+      };
+
+      setBlock(fc, joinBlk);
+      let jv = lowerTerm(fc, js.jsBody, @jLocals);
+      if (!curTerminated(fc)) {
+        emit(fc, LiMov(res, jv, resRc));
+        emitTerm(fc, LtJump(mergeBlk))
+      };
+
+      match prevJoin {
+        Some(oldJt) -> mapInsert(fc.lfcJoins, js.jsName, oldJt),
+        None -> (),
+      };
+      setBlock(fc, mergeBlk);
+      res
+    },
+
+    TmJump(jname, args) -> {
+      match mapGet(fc.lfcJoins, jname) {
+        None -> {
+          setLowerErr(mc, "unknown join target '" + jname + "'");
+          emitConstI64(fc, 0)
+        },
+        Some(jt) -> {
+          // Evaluate all jump arguments into temporaries BEFORE writing join param VRegs
+          // so self-recursive `continue(b, a)` parallel swaps never clobber!
+          let argVals = map(args, a -> lowerTerm(fc, a, locals));
+          let tmps = cell Nil;
+          eachZippedIndexed(argVals, jt.jtParamVRegs, (_i: Int, av: Int, pr: (Int, RegClass)) -> {
+            let (_, rc) = pr;
+            let tmp = freshVReg(fc, rc);
+            emit(fc, LiMov(tmp, av, rc));
+            tmps <- Cons((tmp, pr), @tmps)
+          });
+          forEach(listRev(@tmps), ((tmp, (pv, rc))) ->
+            emit(fc, LiMov(pv, tmp, rc))
+          );
+          emitTerm(fc, LtJump(jt.jtBlock));
+          emitConstI64(fc, 0)
+        },
+      }
+    },
+
+    TmMatch(scrutTm, arms) -> {
+      let scrutTy = schemeBody(scrutTm.tscm);
+      let scrutV = lowerTerm(fc, scrutTm, locals);
+      let resRc = regClassOfTy(mc, resTy);
+      let res = freshVReg(fc, resRc);
+      let mergeBlk = newBlock(fc);
+      let anyReachableMerge = cell false;
+
+      forEach(arms, (arm: CoreArm) -> {
+        if (!curTerminated(fc)) {
+          let nextArmBlk = newBlock(fc);
+          let armLocals = emitPatCheckAndBind(fc, scrutV, scrutTy, arm.caPat, locals, nextArmBlk);
+          match arm.caGuard {
+            Some(gTm) -> {
+              let gv = lowerTerm(fc, gTm, armLocals);
+              let bodyBlk = newBlock(fc);
+              emitTerm(fc, LtBranch(gv, bodyBlk, nextArmBlk));
+              setBlock(fc, bodyBlk)
+            },
+            None -> (),
+          };
+          let av = lowerTerm(fc, arm.caBody, armLocals);
+          if (!curTerminated(fc)) {
+            emit(fc, LiMov(res, av, resRc));
+            emitTerm(fc, LtJump(mergeBlk));
+            anyReachableMerge <- true
+          };
+          setBlock(fc, nextArmBlk)
+        }
+      });
+
+      if (!curTerminated(fc)) {
+        emitVoidCall(fc, "sdr_match_fail", Nil);
+        emitTerm(fc, LtUnreachable)
+      };
+      setBlock(fc, mergeBlk);
+      res
+    },
+
+    TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) -> {
+      let fvals = map(fieldExprs, e -> lowerTerm(fc, e, locals));
+      emitMakeDataLir(fc, resTy, adtName, tag, fvals, fieldTys)
+    },
+
+    TmGetTag(innerTm) -> {
+      let ity = schemeBody(innerTm.tscm);
+      let iv = lowerTerm(fc, innerTm, locals);
+      match resolveAdtRepr(mc, ity) {
+        Some(NarZst) -> emitConstI64(fc, 0),
+        Some(NarEnum) -> iv,
+        Some(NarSingleStruct(_, _)) -> emitConstI64(fc, 0),
+        Some(NarNullableBoxed(nb)) -> {
+          let isNull = emitIntCmp(fc, IcEq, iv, emitConstI64(fc, 0), false);
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiSelect(r, isNull, emitConstI64(fc, nb.nbNullTag), emitConstI64(fc, nb.nbPayloadTag), RcGp));
+          r
+        },
+        Some(NarNullNiche(spec, _)) -> {
+          let isPay = emitIntCmp(fc, IcUGt, iv, emitConstI64(fc, 15), false);
+          let payTag = emitConstI64(fc, spec.uaSomeTag);
+          let nullTag = emitConstI64(fc, spec.uaNullTag);
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiSelect(r, isPay, payTag, nullTag, RcGp));
+          r
+        },
+        _ -> {
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(r, iv, 0, Lw64));
+          r
+        },
+      }
+    },
+
+    TmMakeCls(vd, cls, bodyTm) -> {
+      let fnSym = allocUniqueFnSym(mc, cls.clsEntry);
+      let clsTy = schemeBody(vd.vscm);
+      let clsPtr = match cls.clsFvs {
+        Nil -> emitSymAddr(fc, internStaticClosure(mc, fnSym)),
+        fvs -> {
+          let nFvs = len(fvs);
+          let byteSz = 8 + nFvs * 8;
+          let fvTysRev: Cell (List Type) = cell Nil;
+          let selfFlagsRev: Cell (List Bool) = cell Nil;
+          let fvRegsRev: Cell (List (Int, Type, Bool)) = cell Nil;
+          forEach(fvs, fvName -> {
+            let isSelf = fvName == vd.vname;
+            selfFlagsRev <- Cons(isSelf, @selfFlagsRev);
+            if (isSelf) {
+              fvTysRev <- Cons(clsTy, @fvTysRev);
+              fvRegsRev <- Cons((0, clsTy, true), @fvRegsRev)
+            } else match lookupLocal(locals, fvName) {
+              Some((r, t)) -> {
+                fvTysRev <- Cons(t, @fvTysRev);
+                fvRegsRev <- Cons((r, t, false), @fvRegsRev)
+              },
+              None -> {
+                setLowerErr(mc, "closure capture '" + fvName + "' not found in '" + fc.lfcName + "'");
+                fvTysRev <- Cons(TyVoid, @fvTysRev);
+                fvRegsRev <- Cons((emitConstI64(fc, 0), TyVoid, false), @fvRegsRev)
+              },
+            }
+          });
+          let fvTys = listRev(@fvTysRev);
+          let selfFlags = listRev(@selfFlagsRev);
+          let fvRegs = listRev(@fvRegsRev);
+          let descId = ensureClosureDesc(mc, cls.clsEntry, fvTys, selfFlags, byteSz);
+          let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, CdStLocal);
+          let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+          let fnAddr = emitSymAddr(fc, fnSym);
+          emit(fc, LiStore(fnAddr, ptr, 0, Lw64));
+          eachListIndexed(fvRegs, (i: Int, entry: (Int, Type, Bool)) -> {
+            let (r, ft, isSelf) = entry;
+            let storeVal = if (isSelf) ptr else r;
+            emit(fc, LiStore(storeVal, ptr, 8 + i * 8, slotLoadWidthOfTy(mc, ft)))
+          });
+          ptr
+        },
+      };
+      lowerTerm(fc, bodyTm, Cons((vd.vname, (clsPtr, clsTy)), locals))
+    },
+
+    TmApplyCls(calleeTm, args) -> {
+      let clsPtr = lowerTerm(fc, calleeTm, locals);
+      let argPairs = map(args, a -> {
+        let v = lowerTerm(fc, a, locals);
+        (v, regClassOfTy(mc, schemeBody(a.tscm)))
+      });
+      let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]);
+      let fnPtr = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(fnPtr, clsPtr, 0, Lw64));
+      match retClassOfTy(mc, resTy) {
+        None -> {
+          emit(fc, LiCallInd(None, fnPtr, fullArgs, None));
+          emitConstI64(fc, 0)
+        },
+        Some(rc) -> {
+          let r = freshVReg(fc, rc);
+          emit(fc, LiCallInd(Some(r), fnPtr, fullArgs, Some(rc)));
+          r
+        },
+      }
+    },
+
+    TmApplyDir(vd, args) -> {
+      let nm = vd.vname;
+      match mapGet(mc.lmProg.coreFns, nm) {
+        Some(targetFd) -> {
+          let fnSym = allocUniqueFnSym(mc, nm);
+          let argPairs = map(args, a -> {
+            let v = lowerTerm(fc, a, locals);
+            (v, regClassOfTy(mc, schemeBody(a.tscm)))
+          });
+          let fnRetTy = match schemeBody(targetFd.fnScm) {
+            TyArr(_, _, _, r) -> r,
+            _ -> resTy,
+          };
+          match retClassOfTy(mc, fnRetTy) {
+            None -> {
+              emitVoidCall(fc, fnSym, argPairs);
+              emitConstI64(fc, 0)
+            },
+            Some(rc) -> emitCall(fc, fnSym, argPairs, rc),
+          }
+        },
+        None -> match mapGet(mc.lmProg.coreExterns, nm) {
+          Some(ext) -> lowerExternCall(fc, ext, args, resTy, locals),
+          None -> match tryLowerBuiltinCall(fc, nm, args, resTy, locals) {
+            Some(r) -> r,
+            None -> {
+              setLowerErr(mc, "native backend Phase 1: unsupported direct call '" + nm + "'");
+              emitConstI64(fc, 0)
+            },
+          },
+        },
+      }
+    },
+
+    TmRcDup(innerTm, mode) -> {
+      let v = lowerTerm(fc, innerTm, locals);
+      if (mode != RcNone) emitRcDupOrDropVal(fc, v, schemeBody(innerTm.tscm), false);
+      v
+    },
+
+    TmRcDrop(innerTm, mode) -> {
+      if (mode == RcNone) emitConstI64(fc, 0)
+      else {
+        let v = lowerTerm(fc, innerTm, locals);
+        emitRcDupOrDropVal(fc, v, schemeBody(innerTm.tscm), true);
+        emitConstI64(fc, 0)
+      }
+    },
+
+    TmRcReset(tokName, scrutTm, srcTag, srcMode, keptFields, bodyTm) -> {
+      let scrutTy = schemeBody(scrutTm.tscm);
+      let scrutV = lowerTerm(fc, scrutTm, locals);
+      let tokReg = freshVReg(fc, RcGp);
+      if (srcMode == RcNone) {
+        emit(fc, LiConstI64(tokReg, 0))
+      } else {
+        // Safe Perceus reset: dup kept fields, drop scrutinee, yield null token (always sound;
+        // Phase 1B can add in-place unique fast path with zero semantic difference).
+        let isKept = (idx: Int) -> any(keptFields, k -> k == idx);
+        match resolveAdtRepr(mc, scrutTy) {
+          Some(NarNullableBoxed(nb)) ->
+            if (srcTag == nb.nbPayloadTag) {
+              let nonNull = emitIntCmp(fc, IcNe, scrutV, emitConstI64(fc, 0), false);
+              let doBlk = newBlock(fc);
+              let doneBlk = newBlock(fc);
+              emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
+              setBlock(fc, doBlk);
+              eachListIndexed(nb.nbPayloadFields, (i: Int, ft: Type) ->
+                if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
+                  let fv = freshVReg(fc, RcGp);
+                  emit(fc, LiLoad(fv, scrutV, i * 8, Lw64));
+                  emitRcDupOrDropVal(fc, fv, ft, false)
+                }
+              );
+              emitTerm(fc, LtJump(doneBlk));
+              setBlock(fc, doneBlk)
+            },
+          Some(NarSingleStruct(ftys, true)) ->
+            eachListIndexed(ftys, (i: Int, ft: Type) ->
+              if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
+                let fv = freshVReg(fc, RcGp);
+                emit(fc, LiLoad(fv, scrutV, i * 8, Lw64));
+                emitRcDupOrDropVal(fc, fv, ft, false)
+              }
+            ),
+          Some(NarTagged(ai, targs, true)) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            match findVariantByTag(ai.variants, srcTag) {
+              Some(vi) -> {
+                let ftys = substTypeList(vi.fieldTypes, sub);
+                eachListIndexed(ftys, (i: Int, ft: Type) ->
+                  if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
+                    let fv = freshVReg(fc, RcGp);
+                    emit(fc, LiLoad(fv, scrutV, 8 + i * 8, Lw64));
+                    emitRcDupOrDropVal(fc, fv, ft, false)
+                  }
+                )
+              },
+              None -> (),
+            }
+          },
+          _ -> (),
+        };
+        emitRcDupOrDropVal(fc, scrutV, scrutTy, true);
+        emit(fc, LiConstI64(tokReg, 0))
+      };
+      mapInsert(fc.lfcReuseToks, tokName, (scrutTy, srcTag));
+      lowerTerm(fc, bodyTm, Cons((tokName, (tokReg, TyCon("Ptr"))), locals))
+    },
+
+    TmRcReuse(_tokName, adtName, dstTag, fieldExprs, fieldTys, _targs, _skipFields) -> {
+      let fvals = map(fieldExprs, e -> lowerTerm(fc, e, locals));
+      emitMakeDataLir(fc, resTy, adtName, dstTag, fvals, fieldTys)
+    },
+  }
+}
+
+// ============================================================================
+// 9. Program-Level Lowering (`lowerCoreToLir`)
+// ============================================================================
+
+def lowerFunDef(mc: LowerModCtx, fd: FunDef): LirFn = {
+  let fnSym = allocUniqueFnSym(mc, fd.fnName);
+  let fc = newLowerFnCtx(mc, fnSym);
+  let paramsRev: Cell (List (Int, RegClass)) = cell Nil;
+  let locals = cell Nil;
+  forEach(fd.fnParams, (vd: VarDecl) -> {
+    let pty = schemeBody(vd.vscm);
+    let prc = regClassOfTy(mc, pty);
+    let pv = freshVReg(fc, prc);
+    paramsRev <- Cons((pv, prc), @paramsRev);
+    locals <- Cons((vd.vname, (pv, pty)), @locals)
+  });
+  match fd.fnFvs {
+    Nil -> (),
+    fvs -> {
+      let envReg = freshVReg(fc, RcGp);
+      paramsRev <- Cons((envReg, RcGp), @paramsRev);
+      eachListIndexed(fvs, (i: Int, fv: VarDecl) -> {
+        let fty = schemeBody(fv.vscm);
+        let frc = regClassOfTy(mc, fty);
+        let fr = freshVReg(fc, frc);
+        emit(fc, LiLoad(fr, envReg, 8 + i * 8, slotLoadWidthOfTy(mc, fty)));
+        locals <- Cons((fv.vname, (fr, fty)), @locals)
+      })
+    },
+  };
+  let fnRetTy = match schemeBody(fd.fnScm) {
+    TyArr(_, _, _, r) -> r,
+    _ -> schemeBody(fd.fnBody.tscm),
+  };
+  let retRcOpt = retClassOfTy(mc, fnRetTy);
+  let bodyV = lowerTerm(fc, fd.fnBody, @locals);
+  if (!curTerminated(fc)) {
+    match retRcOpt {
+      None -> emitTerm(fc, LtRet(None)),
+      Some(rc) -> emitTerm(fc, LtRet(Some((bodyV, rc)))),
+    }
+  };
+  finishFn(fc, false, listRev(@paramsRev), retRcOpt)
+}
+
+def emitCMainEntry(mc: LowerModCtx, mainFd: FunDef, descTableSymOpt: Option (String, Int)): LirFn = {
+  let fc = newLowerFnCtx(mc, "main");
+  let argcReg = freshVReg(fc, RcGp);
+  let argvReg = freshVReg(fc, RcGp);
+
+  // 1. Initialize CLI args in runtime
+  emitVoidCall(fc, "sdr_set_args", [(argcReg, RcGp), (argvReg, RcGp)]);
+
+  // 2. Register static RC descriptor table if any custom descriptors exist
+  match descTableSymOpt {
+    Some((tblSym, nDescs)) -> {
+      let tblPtr = emitSymAddr(fc, tblSym);
+      let cnt = emitConstI64(fc, nDescs);
+      emitVoidCall(fc, "rc_set_static_desc_table", [(tblPtr, RcGp), (cnt, RcGp)])
+    },
+    None -> (),
+  };
+
+  // 3. Initialize top-level globals in dependency order
+  forEach(mc.lmProg.coreGlobals, (gv: GlobalValDef) -> {
+    let gsym = allocGlobalSlot(mc, gv.gvName);
+    let initV = lowerTerm(fc, gv.gvInit, Nil);
+    let addr = emitSymAddr(fc, gsym);
+    emit(fc, LiStore(initV, addr, 0, slotLoadWidthOfTy(mc, gv.gvTy)));
+    match rcKindOf(mc, gv.gvTy) {
+      RtkHeapPtr(_, _) -> emitVoidCall(fc, "rc_mark_immortal", [(initV, RcGp)]),
+      _ -> (),
+    }
+  });
+
+  // 4. Invoke Sidra `main` and compute exit code
+  let mainSym = allocUniqueFnSym(mc, mainFd.fnName);
+  let mainRetTy = match schemeBody(mainFd.fnScm) {
+    TyArr(_, _, _, r) -> r,
+    _ -> schemeBody(mainFd.fnBody.tscm),
+  };
+  let exitCodeReg = match mainRetTy {
+    TyCon("Int") -> emitCall(fc, mainSym, Nil, RcGp),
+    TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+      let rv = emitCall(fc, mainSym, Nil, RcGp);
+      let okBlk = newBlock(fc);
+      let errBlk = newBlock(fc);
+      let mergeBlk = newBlock(fc);
+      let rcOut = freshVReg(fc, RcGp);
+      let tagReg = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(tagReg, rv, 0, Lw64));
+      let isOk = emitIntCmp(fc, IcEq, tagReg, emitConstI64(fc, 0), false);
+      emitTerm(fc, LtBranch(isOk, okBlk, errBlk));
+      setBlock(fc, okBlk);
+      emit(fc, LiConstI64(rcOut, 0));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, errBlk);
+      let errMsg = match errTy {
+        TyCon("String") -> {
+          let s = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(s, rv, 8, Lw64));
+          s
+        },
+        _ -> emitSymAddr(fc, internStringLit(mc, "main returned Err")),
+      };
+      emitVoidCall(fc, "sdr_main_report_err_len", [(errMsg, RcGp)]);
+      emit(fc, LiConstI64(rcOut, 1));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, mergeBlk);
+      rcOut
+    },
+    _ -> {
+      emitVoidCall(fc, mainSym, Nil);
+      emitConstI64(fc, 0)
+    },
+  };
+
+  emitTerm(fc, LtRet(Some((exitCodeReg, RcGp))));
+  finishFn(fc, true, [(argcReg, RcGp), (argvReg, RcGp)], Some(RcGp))
+}
+
+pub def lowerCoreToLir(prog: CoreProgram): Result LirModule String = {
+  let layout = newLayoutEnvFromCoreProgram(prog, false);
+  let mc = LowerModCtx {
+    lmProg: prog,
+    lmLayout: layout,
+    lmRcKindMemo: mapNew(),
+    lmRcReachMutMemo: mapNew(),
+    lmRcMayCycleMemo: mapNew(),
+    lmFnSymMap: mapNew(),
+    lmUsedSyms: mapNew(),
+    lmStrPool: mapNew(),
+    lmNullaryPool: mapNew(),
+    lmStaticClsPool: mapNew(),
+    lmGlobalSymMap: mapNew(),
+    lmGlobalTyMap: mapNew(),
+    lmConstsRev: cell Nil,
+    lmDataRev: cell Nil,
+    lmSynthFnsRev: cell Nil,
+    lmRcDescsRev: cell Nil,
+    lmRcDescKeyMap: mapNew(),
+    lmSymSeq: cell 0,
+    lmErr: cell None,
+  };
+
+  // Pre-register global variable slots and types
+  forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+    let _ = allocGlobalSlot(mc, gv.gvName);
+    mapInsert(mc.lmGlobalTyMap, gv.gvName, gv.gvTy)
+  });
+
+  // Pre-allocate unique symbols for all functions
+  forEach(prog.coreFnNames, fnm -> { let _ = allocUniqueFnSym(mc, fnm); () });
+
+  // Lower every Core function to LIR
+  let fnsRev: Cell (List LirFn) = cell Nil;
+  forEach(prog.coreFnNames, fnm ->
+    match mapGet(prog.coreFns, fnm) {
+      Some(fd) -> fnsRev <- Cons(lowerFunDef(mc, fd), @fnsRev),
+      None -> (),
+    }
+  );
+
+  // Build static RC descriptor table if any custom descriptors were generated
+  let descs = listRev(@mc.lmRcDescsRev);
+  let descTableOpt = match descs {
+    Nil -> None,
+    _ -> {
+      let tblSym = "L_sdr_rc_desc_table";
+      let entries = map(descs, (e: NativeDescEntry) -> (e.ndeDropSym, e.ndeVisitSym, e.ndeBytes));
+      mc.lmDataRev <- Cons(LdiRcDescTable(tblSym, entries), @mc.lmDataRev);
+      Some((tblSym, len(descs)))
+    },
+  };
+
+  // Emit C `main(argc, argv)` entry point
+  let mainFdOpt = match mapGet(prog.coreFns, "main") {
+    Some(fd) -> Some(fd),
+    None -> mapGet(prog.coreFns, "$root.main"),
+  };
+  match mainFdOpt {
+    Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mc, mfd, descTableOpt), @fnsRev),
+    None -> setLowerErr(mc, "native backend Phase 1 requires a 'main' entry function"),
+  };
+
+  match @mc.lmErr {
+    Some(err) -> Err(err),
+    None -> Ok(LirModule {
+      lmFns: listAppend(listRev(@mc.lmSynthFnsRev), listRev(@fnsRev)),
+      lmConsts: listRev(@mc.lmConstsRev),
+      lmData: listRev(@mc.lmDataRev),
+    }),
+  }
+}

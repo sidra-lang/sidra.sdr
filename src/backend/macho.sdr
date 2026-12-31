@@ -1,0 +1,434 @@
+// Pure Sidra ARM64 Mach-O Relocatable Object (`.o`) Emitter (`backend.macho`)
+//
+// Emits standard 64-bit little-endian Mach-O (`MH_OBJECT`, `CPU_TYPE_ARM64`) files
+// directly from assembled `__TEXT,__text`, `__TEXT,__const`, and `__DATA,__data`
+// sections plus relocations and symbol tables, ready to link with `libsidra_runtime.a`.
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.list.listRev
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.bytes.{Bytes, bytesWithCap, bytesLen, bytesPushByte, bytesPushBytes, bytesPushStr}
+use std.str.strStartsWith
+
+// ============================================================================
+// 1. Mach-O ARM64 Relocation Constants & Verified Bit-Packing Kernels
+// ============================================================================
+
+pub def machoRelocUnsigned(): Int = 0
+pub def machoRelocBranch26(): Int = 2
+pub def machoRelocPage21(): Int = 3
+pub def machoRelocPageOff12(): Int = 4
+
+pub def machoSectText(): Int = 1
+pub def machoSectConst(): Int = 2
+pub def machoSectData(): Int = 3
+
+/// Round `off` up to a multiple of `1 << alignPow2` (`alignPow2` in `0..12`).
+pub verified def machoAlignUp(off: Int, alignPow2: Int): Int
+  requires 0 <= off && off <= 1073741824
+  requires 0 <= alignPow2 && alignPow2 <= 12
+  ensures r -> r >= off
+  && (r & ((1 << alignPow2) - 1)) == 0
+  && (r - off) < (1 << alignPow2)
+  = {
+    let a = 1 << alignPow2;
+    (off + a - 1) & (0 - a)
+  }
+
+/// Pack the second 32-bit word of Mach-O `struct relocation_info`:
+///   bits 23:0  = `r_symbolnum`
+///   bit  24    = `r_pcrel`
+///   bits 26:25 = `r_length` (`2` = 4 bytes, `3` = 8 bytes)
+///   bit  27    = `r_extern`
+///   bits 31:28 = `r_type`
+pub verified def machoPackRelocWord1(
+  symIdx: Int,
+  pcrel: Bool,
+  logLen: Int,
+  isExtern: Bool,
+  rType: Int
+): Int
+  requires 0 <= symIdx && symIdx <= 16777215
+  requires 0 <= logLen && logLen <= 3
+  requires 0 <= rType && rType <= 15
+  ensures w ->
+  ((w & 16777215) == symIdx)
+  && (((w >>> 24) & 1) == (if (pcrel) 1 else 0))
+  && (((w >>> 25) & 3) == logLen)
+  && (((w >>> 27) & 1) == (if (isExtern) 1 else 0))
+  && (((w >>> 28) & 15) == rType)
+  = symIdx
+  | ((if (pcrel) 1 else 0) << 24)
+  | (logLen << 25)
+  | ((if (isExtern) 1 else 0) << 27)
+  | (rType << 28)
+
+/// Compute exact Mach-O `n_type` byte (`N_UNDF|N_EXT = 1`, `N_SECT = 14`, `N_SECT|N_EXT = 15`).
+pub verified def machoSymTypeByte(isDefined: Bool, isGlobal: Bool): Int
+  ensures t ->
+  (!isDefined ==> (t == 1))
+  && (isDefined && !isGlobal ==> (t == 14))
+  && (isDefined && isGlobal ==> (t == 15))
+  = if (!isDefined) 1 else if (isGlobal) 15 else 14
+
+/// Verified Mach-O header + 4 load commands byte size (`mach_header_64` 32 +
+/// `LC_SEGMENT_64` (72 + nSects*80) + `LC_BUILD_VERSION` 24 + `LC_SYMTAB` 24 + `LC_DYSYMTAB` 80).
+pub verified def machoHeaderAndCmdsBytes(nSects: Int): Int
+  requires 1 <= nSects && nSects <= 16
+  ensures total -> total == 32 + (72 + nSects * 80) + 24 + 24 + 80 && (total & 7) == 0
+= 32 + (72 + nSects * 80) + 24 + 24 + 80
+
+// ============================================================================
+// 2. Object Section / Symbol / Relocation Descriptors
+// ============================================================================
+
+pub data MachOSymDef {
+  msdName: String,
+  msdSect: Int, // 1 = __text, 2 = __const, 3 = __data
+  msdOff: Int, // byte offset within section
+  msdGlobal: Bool, // true -> N_EXT (exported), false -> local
+}
+
+pub data MachOReloc {
+  mrSect: Int, // 1 = __text, 3 = __data
+  mrOff: Int, // byte offset within section
+  mrSym: String, // raw Mach-O symbol name (already `_`-prefixed or `L...`)
+  mrType: Int, // machoRelocBranch26 / Page21 / PageOff12 / Unsigned
+}
+
+pub data MachOObjectInput {
+  moiTextBytes: Bytes,
+  moiConstBytes: Bytes,
+  moiDataBytes: Bytes,
+  moiDefs: List MachOSymDef,
+  moiRelocs: List MachOReloc,
+}
+
+// ============================================================================
+// 3. Little-Endian Binary Serialization Helpers
+// ============================================================================
+
+def pushU16Le(b: Bytes, v: Int): Void = {
+  bytesPushByte(b, v & 255);
+  bytesPushByte(b, (v >>> 8) & 255)
+}
+
+def pushU32Le(b: Bytes, v: Int): Void = {
+  bytesPushByte(b, v & 255);
+  bytesPushByte(b, (v >>> 8) & 255);
+  bytesPushByte(b, (v >>> 16) & 255);
+  bytesPushByte(b, (v >>> 24) & 255)
+}
+
+def pushU64Le(b: Bytes, v: Int): Void = {
+  pushU32Le(b, v & 4294967295);
+  pushU32Le(b, (v >>> 32) & 4294967295)
+}
+
+def pushFixedStr16(b: Bytes, s: String): Void = {
+  let n = strLen(s);
+  let lim = if (n > 16) 16 else n;
+  for (i = 0) {
+    if (i < lim) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  };
+  for (i = lim) {
+    if (i < 16) {
+      bytesPushByte(b, 0);
+      continue(i + 1)
+    }
+  }
+}
+
+def pushZeroBytes(b: Bytes, count: Int): Void =
+  for (i = 0) {
+    if (i < count) {
+      bytesPushByte(b, 0);
+      continue(i + 1)
+    }
+  }
+
+/// Darwin Mach-O C/global symbol prefixing: local labels (`L...`) stay unprefixed;
+/// all other symbols receive a leading `_`.
+pub def machoSymName(raw: String): String =
+  if (strStartsWith(raw, "L")) raw else "_" + raw
+
+// ============================================================================
+// 4. Complete Mach-O 64-bit Relocatable Object Writer
+// ============================================================================
+
+data SymEntry {
+  seName: String,
+  seDefined: Bool,
+  seGlobal: Bool,
+  seSect: Int,
+  seValue: Int,
+  seStrx: Int,
+}
+
+pub def emitMachOObject(inp: MachOObjectInput): Bytes = {
+  let textLen = bytesLen(inp.moiTextBytes);
+  let constLen = bytesLen(inp.moiConstBytes);
+  let dataLen = bytesLen(inp.moiDataBytes);
+
+  // 1. Compute section addresses (relative to segment vmaddr = 0) & file offsets.
+  // Header (32) + LC_SEGMENT_64 (72 + 3*80 = 312) + LC_BUILD_VERSION (24) + LC_SYMTAB (24) + LC_DYSYMTAB (80) = 472 bytes
+  let segCmdSize = 72 + 3 * 80;
+  let buildVerCmdSize = 24;
+  let symtabCmdSize = 24;
+  let dysymtabCmdSize = 80;
+  let sizeofCmds = segCmdSize + buildVerCmdSize + symtabCmdSize + dysymtabCmdSize;
+  let rawSectStart = machoHeaderAndCmdsBytes(3); // 472 (verified 8-byte aligned)
+
+  let textFileOff = machoAlignUp(rawSectStart, 3); // 8-byte aligned (472)
+  let textVmAddr = 0;
+
+  let constVmAddr = machoAlignUp(textVmAddr + textLen, 3);
+  let constPad = constVmAddr - (textVmAddr + textLen);
+  let constFileOff = textFileOff + textLen + constPad;
+
+  let dataVmAddr = machoAlignUp(constVmAddr + constLen, 3);
+  let dataPad = dataVmAddr - (constVmAddr + constLen);
+  let dataFileOff = constFileOff + constLen + dataPad;
+
+  let segFileSize = (dataVmAddr + dataLen) - textVmAddr;
+
+  // 2. Partition relocations by section (__text vs __data).
+  let textRelocsRev: Cell (List MachOReloc) = cell Nil;
+  let dataRelocsRev: Cell (List MachOReloc) = cell Nil;
+  forEach(inp.moiRelocs, (r: MachOReloc) ->
+    if (r.mrSect == machoSectText()) textRelocsRev <- Cons(r, @textRelocsRev)
+    else if (r.mrSect == machoSectData()) dataRelocsRev <- Cons(r, @dataRelocsRev)
+  );
+  let textRelocs = listRev(@textRelocsRev);
+  let dataRelocs = listRev(@dataRelocsRev);
+  let nTextRelocs = len(textRelocs);
+  let nDataRelocs = len(dataRelocs);
+
+  // 3. Build Mach-O sorted symbol table (1: locals, 2: extdefs, 3: undefs).
+  let defMap: Map String Bool = mapNew();
+  let localsRev: Cell (List MachOSymDef) = cell Nil;
+  let extDefsRev: Cell (List MachOSymDef) = cell Nil;
+  forEach(inp.moiDefs, (d: MachOSymDef) -> {
+    if (!mapContains(defMap, d.msdName)) {
+      mapInsert(defMap, d.msdName, true);
+      if (d.msdGlobal) extDefsRev <- Cons(d, @extDefsRev)
+      else localsRev <- Cons(d, @localsRev)
+    }
+  });
+  let undefMap: Map String Bool = mapNew();
+  let undefsRev: Cell (List String) = cell Nil;
+  forEach(inp.moiRelocs, (r: MachOReloc) -> {
+    if (!mapContains(defMap, r.mrSym) && !mapContains(undefMap, r.mrSym)) {
+      mapInsert(undefMap, r.mrSym, true);
+      undefsRev <- Cons(r.mrSym, @undefsRev)
+    }
+  });
+
+  let locals = listRev(@localsRev);
+  let extDefs = listRev(@extDefsRev);
+  let undefs = listRev(@undefsRev);
+  let nLocals = len(locals);
+  let nExtDefs = len(extDefs);
+  let nUndefs = len(undefs);
+  let nSyms = nLocals + nExtDefs + nUndefs;
+
+  let strtab = bytesWithCap(4096);
+  bytesPushByte(strtab, 0); // offset 0 = empty string
+  let symIdxMap: Map String Int = mapNew();
+  let symEntries: Vec SymEntry = vecNew();
+
+  let sectBaseAddr = (s: Int) ->
+    if (s == machoSectText()) textVmAddr
+    else if (s == machoSectConst()) constVmAddr
+    else dataVmAddr;
+
+  let addDefSym = (d: MachOSymDef) -> {
+    let idx = vecLen(symEntries);
+    mapInsert(symIdxMap, d.msdName, idx);
+    let strx = bytesLen(strtab);
+    bytesPushStr(strtab, d.msdName);
+    bytesPushByte(strtab, 0);
+    vecPush(symEntries, SymEntry {
+      seName: d.msdName,
+      seDefined: true,
+      seGlobal: d.msdGlobal,
+      seSect: d.msdSect,
+      seValue: sectBaseAddr(d.msdSect) + d.msdOff,
+      seStrx: strx,
+    })
+  };
+  forEach(locals, addDefSym);
+  forEach(extDefs, addDefSym);
+  forEach(undefs, (nm: String) -> {
+    let idx = vecLen(symEntries);
+    mapInsert(symIdxMap, nm, idx);
+    let strx = bytesLen(strtab);
+    bytesPushStr(strtab, nm);
+    bytesPushByte(strtab, 0);
+    vecPush(symEntries, SymEntry {
+      seName: nm,
+      seDefined: false,
+      seGlobal: true,
+      seSect: 0,
+      seValue: 0,
+      seStrx: strx,
+    })
+  });
+  // Pad string table to 8-byte alignment
+  let strtabPad = machoAlignUp(bytesLen(strtab), 3) - bytesLen(strtab);
+  pushZeroBytes(strtab, strtabPad);
+  let strSize = bytesLen(strtab);
+
+  // 4. Compute file offsets for relocations, symtab, strtab.
+  let afterSects = textFileOff + segFileSize;
+  let relBaseOff = machoAlignUp(afterSects, 3);
+  let relBasePad = relBaseOff - afterSects;
+  let textRelOff = if (nTextRelocs > 0) relBaseOff else 0;
+  let dataRelOff = if (nDataRelocs > 0) relBaseOff + nTextRelocs * 8 else 0;
+  let afterRelocs = relBaseOff + (nTextRelocs + nDataRelocs) * 8;
+  let symOff = machoAlignUp(afterRelocs, 3);
+  let symPad = symOff - afterRelocs;
+  let strOff = symOff + nSyms * 16;
+
+  let out = bytesWithCap(strOff + strSize + 64);
+
+  // 5. Write mach_header_64 (32 bytes)
+  pushU32Le(out, 4277009103); // MH_MAGIC_64 = 0xFEEDFACF
+  pushU32Le(out, 16777228); // CPU_TYPE_ARM64 = 0x0100000C
+  pushU32Le(out, 0); // CPU_SUBTYPE_ARM64_ALL
+  pushU32Le(out, 1); // MH_OBJECT
+  pushU32Le(out, 4); // ncmds
+  pushU32Le(out, sizeofCmds);
+  pushU32Le(out, 0); // flags = 0 (preserve header-before-payload adjacency in __const)
+  pushU32Le(out, 0); // reserved
+
+  // 6. Write LC_SEGMENT_64 (72 + 3*80 = 312 bytes)
+  pushU32Le(out, 25); // LC_SEGMENT_64 = 0x19
+  pushU32Le(out, segCmdSize);
+  pushFixedStr16(out, ""); // unnamed segment for MH_OBJECT
+  pushU64Le(out, 0); // vmaddr
+  pushU64Le(out, segFileSize); // vmsize
+  pushU64Le(out, textFileOff); // fileoff
+  pushU64Le(out, segFileSize); // filesize
+  pushU32Le(out, 7); // maxprot (rwx)
+  pushU32Le(out, 7); // initprot (rwx)
+  pushU32Le(out, 3); // nsects
+  pushU32Le(out, 0); // flags
+
+  // Section 1: __TEXT,__text
+  pushFixedStr16(out, "__text");
+  pushFixedStr16(out, "__TEXT");
+  pushU64Le(out, textVmAddr);
+  pushU64Le(out, textLen);
+  pushU32Le(out, textFileOff);
+  pushU32Le(out, 2); // align 2^2 = 4
+  pushU32Le(out, textRelOff);
+  pushU32Le(out, nTextRelocs);
+  pushU32Le(out, 2147484672); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS (0x80000400)
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+
+  // Section 2: __TEXT,__const
+  pushFixedStr16(out, "__const");
+  pushFixedStr16(out, "__TEXT");
+  pushU64Le(out, constVmAddr);
+  pushU64Le(out, constLen);
+  pushU32Le(out, constFileOff);
+  pushU32Le(out, 3); // align 2^3 = 8
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+  pushU32Le(out, 0); // S_REGULAR
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+
+  // Section 3: __DATA,__data
+  pushFixedStr16(out, "__data");
+  pushFixedStr16(out, "__DATA");
+  pushU64Le(out, dataVmAddr);
+  pushU64Le(out, dataLen);
+  pushU32Le(out, dataFileOff);
+  pushU32Le(out, 3); // align 2^3 = 8
+  pushU32Le(out, dataRelOff);
+  pushU32Le(out, nDataRelocs);
+  pushU32Le(out, 0); // S_REGULAR
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+  pushU32Le(out, 0);
+
+  // 7. Write LC_BUILD_VERSION (24 bytes)
+  pushU32Le(out, 50); // LC_BUILD_VERSION = 0x32
+  pushU32Le(out, 24);
+  pushU32Le(out, 1); // PLATFORM_MACOS
+  pushU32Le(out, 917504); // minos = 14.0.0 (14 << 16)
+  pushU32Le(out, 917504); // sdk   = 14.0.0
+  pushU32Le(out, 0); // ntools = 0
+
+  // 8. Write LC_SYMTAB (24 bytes)
+  pushU32Le(out, 2); // LC_SYMTAB
+  pushU32Le(out, 24);
+  pushU32Le(out, symOff);
+  pushU32Le(out, nSyms);
+  pushU32Le(out, strOff);
+  pushU32Le(out, strSize);
+
+  // 9. Write LC_DYSYMTAB (80 bytes = 20 x u32: 2 header + 6 sym indices + 12 zero fields)
+  pushU32Le(out, 11); // LC_DYSYMTAB = 0x0B
+  pushU32Le(out, 80);
+  pushU32Le(out, 0); // ilocalsym
+  pushU32Le(out, nLocals); // nlocalsym
+  pushU32Le(out, nLocals); // iextdefsym
+  pushU32Le(out, nExtDefs); // nextdefsym
+  pushU32Le(out, nLocals + nExtDefs); // iundefsym
+  pushU32Le(out, nUndefs); // nundefsym
+  for (i = 0) {
+    if (i < 12) {
+      pushU32Le(out, 0);
+      continue(i + 1)
+    }
+  };
+
+  // 10. Write section payloads
+  pushZeroBytes(out, textFileOff - rawSectStart);
+  bytesPushBytes(out, inp.moiTextBytes);
+  pushZeroBytes(out, constPad);
+  bytesPushBytes(out, inp.moiConstBytes);
+  pushZeroBytes(out, dataPad);
+  bytesPushBytes(out, inp.moiDataBytes);
+
+  // 11. Write relocation entries
+  pushZeroBytes(out, relBasePad);
+  let writeReloc = (r: MachOReloc) -> {
+    let symIdx = match mapGet(symIdxMap, r.mrSym) { Some(i) -> i, None -> 0 };
+    let isPcRel = r.mrType == machoRelocBranch26() || r.mrType == machoRelocPage21();
+    let logLen = if (r.mrType == machoRelocUnsigned()) 3 else 2;
+    pushU32Le(out, r.mrOff);
+    pushU32Le(out, machoPackRelocWord1(symIdx, isPcRel, logLen, true, r.mrType))
+  };
+  forEach(textRelocs, writeReloc);
+  forEach(dataRelocs, writeReloc);
+
+  // 12. Write nlist_64 symbol table
+  pushZeroBytes(out, symPad);
+  for (i = 0) {
+    if (i < nSyms) {
+      let e = vecGetOr(symEntries, i, SymEntry { seName: "", seDefined: false, seGlobal: false, seSect: 0, seValue: 0, seStrx: 0 });
+      pushU32Le(out, e.seStrx);
+      bytesPushByte(out, machoSymTypeByte(e.seDefined, e.seGlobal));
+      bytesPushByte(out, e.seSect & 255);
+      pushU16Le(out, 0);
+      pushU64Le(out, e.seValue);
+      continue(i + 1)
+    }
+  };
+
+  // 13. Write string table
+  bytesPushBytes(out, strtab);
+  out
+}
