@@ -596,6 +596,7 @@ verify_mutants("abi", abi_pure, [
     ("classify_struct_gt16", "classifyAapcs64Struct", "else AacIndirect(byteSz, align)", "else AacIntRegs(2, byteSz)"),
     ("cell_i32_direct", "planCellStorageLayout", "CakInt32 -> CellStoragePlan { cspMode: CsmScalarI32, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },", "CakInt32 -> CellStoragePlan { cspMode: CsmSidraInline, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: false },"),
     ("cell_struct_zero", "planCellStorageLayout", "CellStoragePlan { cspMode: CsmPackedCStruct, cspAllocBytes: allocSz, cspZeroInit: true, cspDirectCOutPtr: true }", "CellStoragePlan { cspMode: CsmPackedCStruct, cspAllocBytes: allocSz, cspZeroInit: false, cspDirectCOutPtr: true }"),
+    ("cell_has_rc_inline", "planCellStorageLayout", "= if (innerHasRc) {", "= if (false) {"),
 ])
 
 # Group E: lir/conc.sdr verbatim (concConsumerUnboxMode + nativeConcFastMoveSentinels + classifyNativeConcUnbox)
