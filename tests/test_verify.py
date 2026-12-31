@@ -205,9 +205,18 @@ def _run_verify_batch(
     cwd: str | Path | None = None,
     env: dict[str, str] | None = None,
     timeout: float | None = None,
+    allow_error_ids: set[str] | frozenset[str] | None = None,
 ) -> dict[str, tuple[int, dict]]:
-    """Run multiple `sidra verify` jobs in one process via `sidra verify --batch --json -`."""
+    """Run multiple `sidra verify` jobs in one process via `sidra verify --batch --json -`.
+
+    Enforces strict batch envelope & exit-code consistency and rejects `result.error`
+    wrappers by default so frontend/type/parse errors can never masquerade as verification
+    refutations. Pass `allow_error_ids` only for jobs that explicitly assert an error wrapper.
+    """
     assert jobs, "_run_verify_batch requires at least one job"
+    expected_ids = [j["id"] for j in jobs]
+    assert len(set(expected_ids)) == len(expected_ids), f"duplicate requested batch job ids: {expected_ids}"
+    allowed_errors = set(allow_error_ids or ())
     cmd = [sidra, "verify", "--batch", "--json", "--solver", z3_bin]
     c_flags = list(common_flags or [])
     if "--timeout" not in c_flags:
@@ -224,6 +233,9 @@ def _run_verify_batch(
         cwd=cwd,
         timeout=timeout,
     )
+    assert r.returncode in (0, 1), (
+        f"verify --batch exited abnormally (rc={r.returncode}):\nstdout:\n{r.stdout[:2000]}\nstderr:\n{r.stderr[:2000]}"
+    )
     assert r.stdout.strip().startswith("{"), (
         f"verify --batch produced non-JSON output (rc={r.returncode}):\nstdout:\n{r.stdout[:2000]}\nstderr:\n{r.stderr[:2000]}"
     )
@@ -231,13 +243,47 @@ def _run_verify_batch(
     assert payload.get("batch") is True and payload.get("total") == len(jobs), (
         f"verify --batch summary mismatch: expected total={len(jobs)}, got {payload}"
     )
-    results = payload.get("results", [])
-    assert len(results) == len(jobs), f"verify --batch results length mismatch: {len(results)} != {len(jobs)}"
+    results = payload.get("results")
+    assert isinstance(results, list) and len(results) == len(jobs), (
+        f"verify --batch results length mismatch: {len(results) if isinstance(results, list) else type(results)} != {len(jobs)}"
+    )
+    got_ids = [item.get("id") for item in results]
+    assert got_ids == expected_ids, f"verify --batch result id/order mismatch: {got_ids} != {expected_ids}"
+    passed_cnt = 0
+    failed_cnt = 0
     out: dict[str, tuple[int, dict]] = {}
     for item in results:
         jid = item["id"]
         assert jid not in out, f"duplicate verify --batch job id: {jid}"
-        out[jid] = (int(item["exit_code"]), item["result"])
+        ec = int(item["exit_code"])
+        assert ec in (0, 1), f"unexpected verify --batch item exit_code={ec} for {jid!r}: {item}"
+        res_obj = item.get("result")
+        assert isinstance(res_obj, dict), f"missing verify --batch result object for {jid!r}: {item}"
+        assert bool(res_obj.get("ok")) == (ec == 0), (
+            f"verify --batch ok/exit_code mismatch for {jid!r}: ec={ec}, result={res_obj}"
+        )
+        err_msg = res_obj.get("error")
+        if err_msg is not None and err_msg != "":
+            assert jid in allowed_errors, (
+                f"unexpected verify --batch item error for {jid!r} (not in allow_error_ids): {err_msg!r}\nresult={res_obj}"
+            )
+        else:
+            assert isinstance(res_obj.get("obligations"), list), (
+                f"verify --batch non-error item missing obligations list for {jid!r}: {res_obj}"
+            )
+        if ec == 0:
+            passed_cnt += 1
+        else:
+            failed_cnt += 1
+        out[jid] = (ec, res_obj)
+    assert payload.get("passed") == passed_cnt and payload.get("failed") == failed_cnt, (
+        f"verify --batch tally mismatch: summary=({payload.get('passed')},{payload.get('failed')}) vs actual=({passed_cnt},{failed_cnt})"
+    )
+    expected_rc = 0 if failed_cnt == 0 else 1
+    assert r.returncode == expected_rc, (
+        f"verify --batch process rc={r.returncode} disagrees with summary expected_rc={expected_rc} "
+        f"(passed={passed_cnt}, failed={failed_cnt}):\nstderr:\n{r.stderr[:2000]}"
+    )
     return out
 
 
@@ -1301,6 +1347,7 @@ def _submit_d1_tasks(
                 },
             ],
             cwd=repo_root,
+            allow_error_ids={"diag_miss"},
         )
         ec_tv, tv_wired_json = res["tv_wired"]
         assert ec_tv == 0, f"D1 tools/ir_stack_verify.sdr --check-wired failed:\n{tv_wired_json}"
@@ -1319,7 +1366,9 @@ def _submit_d1_tasks(
         assert ec_sub == 0, f"D1 --fn clampOffset failed:\n{vk_sub_json}"
         assert vk_sub_json["ok"] is True and vk_sub_json["functions"] == 1 and vk_sub_json["proved"] >= 1
         ec_miss, vk_miss_json = res["diag_miss"]
-        assert ec_miss != 0, f"D1 --fn nonexistent should fail, got 0:\n{vk_miss_json}"
+        assert ec_miss != 0 and "no user functions matched --fn filter" in vk_miss_json.get("error", ""), (
+            f"D1 --fn nonexistent should fail with unmatched --fn filter error:\n{vk_miss_json}"
+        )
         print(f"PASS [d1_tv_wired]: {tv_wired_json['proved']} obligations proved across {tv_wired_json['functions']} tools/ir_stack_verify kernels (0 orphans)")
 
     def _d1_conc() -> None:
@@ -10612,14 +10661,14 @@ def main() -> int:
     sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=2)
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=49)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=2)
-    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=13)
+    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=17)
     sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=40)
     sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=58)
     from test_verify_wave1_engine import test_verify_wave1_smt_engine
-    sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=15)
+    sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=19)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
-    # Pack stdlib modules into 4 balanced batches (1 per CI shard) so stdlib `.sdri`
-    # and persistent `z3 -in` workers are amortized across ~10 modules per process.
+    # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
+    # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
     # Place heavier modules first so round-robin balances load across the 4 batches.
     _heavy_stdlib = {"std.simd": 0, "std.str": 1, "std.bits": 2, "std.bytes": 3, "std.vec": 4, "std.map": 5, "sys.fs": 6}
     ordered_stdlib = sorted(stdlib_mod_keys, key=lambda mk: (_heavy_stdlib.get(mk, 100), mk))
@@ -12012,7 +12061,7 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             newline="\n",
         )
         rt_bin = tmp / ("fp_rt.exe" if sys.platform == "win32" else "fp_rt")
-        rb_rt = run([sidra, "build", "--dev", "--no-project", "--contracts=check", "--runtime", runtime, "-o", str(rt_bin), str(rt_f)])
+        rb_rt = run([sidra, "build", "--no-project", "--contracts=check", "--runtime", runtime, "-o", str(rt_bin), str(rt_f)])
         assert rb_rt.returncode == 0, f"fp_runtime_consistency build failed:\n{rb_rt.stdout}\n{rb_rt.stderr}"
         rr_rt = run([str(rt_bin)])
         assert rr_rt.returncode == 0 and rr_rt.stdout.strip() == "FP_OK", f"fp_runtime_consistency run failed:\n{rr_rt.stdout}\n{rr_rt.stderr}"
@@ -12401,7 +12450,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             rf = tmp / f"rt_inv_{cname}.sdr"
             rf.write_text(rt_hdr + f"def main(): Void = {{ {body} }}\n", encoding="utf-8", newline="\n")
             bin_chk = tmp / (f"rt_inv_{cname}_chk.exe" if sys.platform == "win32" else f"rt_inv_{cname}_chk")
-            r_b = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bin_chk), str(rf)])
+            r_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(bin_chk), str(rf)])
             assert r_b.returncode == 0, f"build failed for {cname}:\n{r_b.stderr}"
             r_r = run([str(bin_chk)])
             if should_trap:
@@ -12410,7 +12459,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
                 assert r_r.returncode == 0 and r_r.stdout.strip() == "OK", (cname, r_r.returncode, r_r.stdout, r_r.stderr)
         # Under `--contracts=erase`, invalid value does not trap (zero runtime overhead)
         bin_era = tmp / ("rt_inv_era.exe" if sys.platform == "win32" else "rt_inv_era")
-        assert run([sidra, "--dev", "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
+        assert run([sidra, "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
         assert run([str(bin_era)]).returncode == 0
 
         # 7. Pre-Round-1 Invariants:
@@ -12565,7 +12614,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
                 newline="\n",
             )
             p5_bin = tmp / (f"r1_p5_{tag}.exe" if sys.platform == "win32" else f"r1_p5_{tag}")
-            r_b5 = run([sidra, "build", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
+            r_b5 = run([sidra, "build", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
             assert r_b5.returncode == 0, (tag, r_b5.stderr)
             r_r5 = run([str(p5_bin)])
             assert r_r5.returncode != 0 and "type invariant violated" in r_r5.stderr and "m.sdr" in r_r5.stderr, (tag, r_r5.returncode, r_r5.stderr)
@@ -12710,7 +12759,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             newline="\n",
         )
         deep_bin = tmp / ("r1_deep_rec.exe" if sys.platform == "win32" else "r1_deep_rec")
-        assert run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
         t0 = time.monotonic()
         r_deep = run([str(deep_bin)])
         dt = time.monotonic() - t0
@@ -14332,7 +14381,7 @@ def main(): Void = ()
         ec, d = res["priv_diamond"]
         assert ec == 0 and d["ok"], d
         ec, d = res["pub_diamond"]
-        assert ec == 1 and not d["ok"], d
+        assert ec == 1 and not d["ok"] and any(o["verdict"] in ("refuted", "unknown") for o in d["obligations"]), d
 
         det_outs = []
         for jobs_env in ("1", "4"):
@@ -14346,11 +14395,31 @@ def main(): Void = ()
             ec, d = res[bname]
             assert ec == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), (bname, d)
         ec, d = res["r1_p2_1_loop_assert"]
-        assert ec == 1 and not d["ok"], d
+        assert ec == 1 and not d["ok"] and any(o["verdict"] in ("refuted", "unknown") for o in d["obligations"]), d
         assert not any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]), d
         ec, d = res["r1_boundaries"]
         assert ec == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
         assert not any(o["fn"] == "continueNoStep" and o["kind"] == "decreases" for o in d["obligations"]), d
+
+        # Guard `_run_verify_batch` error-wrapper handling: a frontend/type error MUST fail
+        # loudly by default and only pass when explicitly listed in `allow_error_ids`.
+        err_probe_job = [{
+            "id": "batch_err_guard",
+            "file": str(tmp / "batch_err_guard.sdr"),
+            "no_project": True,
+            "no_cache": True,
+            "overlays": [{"path": str(tmp / "batch_err_guard.sdr"), "content": "verified def bad(): Int = undefinedIdent123\ndef main(): Void = ()\n"}],
+        }]
+        saw_err_reject = False
+        try:
+            _run_verify_batch(sidra, z3_bin, err_probe_job)
+        except AssertionError as exc:
+            assert "unexpected verify --batch item error" in str(exc), str(exc)
+            saw_err_reject = True
+        assert saw_err_reject, "_run_verify_batch failed to reject result.error by default"
+        err_allowed = _run_verify_batch(sidra, z3_bin, err_probe_job, allow_error_ids={"batch_err_guard"})
+        ec_eg, d_eg = err_allowed["batch_err_guard"]
+        assert ec_eg == 1 and d_eg["ok"] is False and "undefinedIdent123" in d_eg.get("error", ""), d_eg
 
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
 
@@ -15316,9 +15385,26 @@ def protocolStep_good(s: PrioSt): PrioSt = PrioSt { x: s.x }
 def protocolInvariant(s: PrioSt): Bool = s.x >= 0
 def main(): Void = ()
 """
+        # 4) Only the LAST non-prioritized action fails (with distinct parameter signature):
+        #    prioritizing `good` must still scan through healthy middle action `okMid(s, delta)`
+        #    and catch `badLast(s, magic)` with exact counterexample argument `17`!
+        prio_only_last_src = """
+data PrioLastSt { x: Int }
+def protocolInit(): PrioLastSt = PrioLastSt { x: 0 }
+def protocolStep_good(s: PrioLastSt): PrioLastSt = PrioLastSt { x: s.x }
+def protocolStep_okMid(s: PrioLastSt, delta: Int): PrioLastSt
+    requires delta >= 0 && delta <= 10 && s.x <= 1000
+= PrioLastSt { x: s.x + delta }
+def protocolStep_badLast(s: PrioLastSt, magic: Int): PrioLastSt
+    requires s.x > 0 && magic == 17
+= PrioLastSt { x: -1 }
+def protocolInvariant(s: PrioLastSt): Bool = s.x >= 0
+def main(): Void = ()
+"""
         add_proto("proto_fn_prio_badB", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "badB"])
         add_proto("proto_fn_prio_badA", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "badA"])
         add_proto("proto_fn_prio_sound_fallback", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "good"])
+        add_proto("proto_fn_prio_only_last_fails", prio_only_last_src, ["--induction", "--no-vacuity", "--fn", "good"])
 
         v4b_res = _run_verify_batch(sidra, z3_bin, v4b_jobs, timeout=120)
 
@@ -15554,9 +15640,14 @@ exit $rc
             ("proto_fn_prio_badB", "badB"),
             ("proto_fn_prio_badA", "badA"),
             ("proto_fn_prio_sound_fallback", "badA"),
+            ("proto_fn_prio_only_last_fails", "badLast"),
         ):
             ec, dp = v4b_res[pname]
             assert ec == 1 and dp["ok"] is False and dp["obligations"][0]["reason"] == "inductive_step_failed" and dp.get("failed_action") == want_act, (pname, want_act, dp)
+        _, dp_last = v4b_res["proto_fn_prio_only_last_fails"]
+        ce_last = dp_last.get("protocol_counterexample") or []
+        assert len(ce_last) == 2 and ce_last[1].get("op") == "badLast", dp_last
+        assert any(str(a) == "17" for a in (ce_last[1].get("args") or [])), dp_last
 
     print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
 
@@ -17315,7 +17406,12 @@ def main(): Void = ()
 
         for jid in ("bad_eq_newtype", "bad_hash_newtype", "impure_eq_newtype", "multilet_hash_newtype", "divzero_hash_newtype", "strbyte_hash_newtype"):
             ec_b, d_b = res[jid]
-            assert ec_b == 1 and d_b["proved"] == 0, (jid, d_b)
+            assert (
+                ec_b == 1
+                and d_b["ok"] is False
+                and d_b["proved"] == 0
+                and any(o["verdict"] in ("refuted", "unknown") for o in d_b["obligations"])
+            ), (jid, d_b)
 
         # Also verify `sidra check` rejects impure Hash Newtype in `requires`!
         bad_hash_req = tmp / "bad_hash_req.sdr"
@@ -19201,26 +19297,38 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
         tmp = Path(td)
 
         # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns.
-        #    (Whole-repo `--check-wired .` wiring & 0-orphan coverage for these 3 Core kernels is
-        #     explicitly asserted in `d1_whole_repo_wired`; here we verify `src/core.sdr` directly
-        #     so this test avoids reloading the full 40k-line repo twice while staying self-contained.)
+        #    Preserve all 3 filtered repo-root `--check-wired --fn <cfn> .` checks in the same
+        #    batch (`coreCache` loads `.` once and reuses it across all 3 filtered wiring passes).
         core_fns = ["coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"]
         pos_jobs: list[dict] = [
             {"id": "std.simd", "file": "std.simd", "no_cache": True, "timeout": 60000},
-            {"id": "core_oz", "file": "src/core.sdr", "no_cache": True, "fn": core_fns},
+            *(
+                {
+                    "id": f"core_oz:{cfn}",
+                    "file": ".",
+                    "no_cache": True,
+                    "check_wired": True,
+                    "fn": [cfn],
+                }
+                for cfn in core_fns
+            ),
         ]
         pos_res = _run_verify_batch(sidra, z3_bin, pos_jobs, cwd=repo_root)
         ec_simd, d_simd = pos_res["std.simd"]
         assert ec_simd == 0, f"std.simd verify failed:\n{d_simd}"
         assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
-        ec_cfn, d_cfn = pos_res["core_oz"]
-        assert ec_cfn == 0, f"core -Oz kernels verify failed:\n{d_cfn}"
-        assert (
-            d_cfn["ok"] is True
-            and d_cfn["failed"] == 0
-            and d_cfn["unknown"] == 0
-            and d_cfn["functions"] == len(core_fns)
-        ), d_cfn
+        for cfn in core_fns:
+            ec_cfn, d_cfn = pos_res[f"core_oz:{cfn}"]
+            assert ec_cfn == 0, f"{cfn} --check-wired failed:\n{d_cfn}"
+            assert (
+                d_cfn["ok"] is True
+                and d_cfn["failed"] == 0
+                and d_cfn["unknown"] == 0
+                and d_cfn["functions"] == 1
+                and d_cfn.get("check_wired") is True
+                and d_cfn.get("orphans") == 0
+                and d_cfn.get("orphan_kernels") == []
+            ), (cfn, d_cfn)
 
         # 2. Negative mutants reusing exact production contracts (strictly mutating body after `\n= `, preserving contract header verbatim)
         def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
@@ -19780,7 +19888,7 @@ def main(): Void = printLn(f"{probe(0)}")
             assert refuted, f"{name} did not refute {expected_kind}: {dv}"
 
             exe = tmp / f"{name}_checked"
-            rb = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
+            rb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
             assert rb.returncode == 0, f"{name} --contracts=check build failed:\n{rb.stdout}\n{rb.stderr}"
             rr = run([str(exe)])
             assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
@@ -19810,7 +19918,7 @@ def main(): Void = printLn(f"{probe(0)}")
         assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 30, dv_pos
 
         exe_pos = tmp / "state_for_entry_pos_checked"
-        rb_pos = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
+        rb_pos = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
         assert rb_pos.returncode == 0, f"positive --contracts=check build failed:\n{rb_pos.stdout}\n{rb_pos.stderr}"
         rr_pos = run([str(exe_pos)])
         assert rr_pos.returncode == 0 and rr_pos.stdout.strip() == "STATE_FOR_ENTRY_OK", (rr_pos.returncode, rr_pos.stdout, rr_pos.stderr)
