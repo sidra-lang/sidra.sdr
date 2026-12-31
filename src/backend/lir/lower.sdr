@@ -1,0 +1,1383 @@
+// Core IR Term & Program Lowering to Thin Sidra LIR (`backend.lir.lower`)
+//
+// Lowers `CoreProgram` expressions, functions, globals, C exports, RC descriptor
+// tables, and `main` entry points into `LirModule` using L1 `LirMod` / `LirFnBuild`.
+
+use std.control.{forEach, any, len, map}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecToList as toList}
+use std.map.{mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use std.str.{strStartsWith, intToStr}
+use ast.{
+  Type, TyVoid, TyCon, TyArr, TyComp, schemeBody, sortUniqueStrings,
+  LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+  OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+  OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+  OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+  UnNot, UnNeg, UnBitNot,
+  VarDecl, PatVar, PatWild, PatCtor, emptySpan, eachChild
+}
+use infer.{buildPairMap}
+use core.ir.{
+  TaggedTerm, CoreArm,
+  TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+  TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+  TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
+  FunDef, GlobalValDef, CoreProgram
+}
+use core.layout.{newLayoutEnvFromCoreProgram}
+use core.rc.classify.{RtkNone}
+use core.rc.kernel.{RcNone, rcLocalBindingStorageClass}
+use core.rc.cycle_kernel.{CdStLocal, rcHeaderMayCycleBit}
+use codegen.rc_layout.{rcDescNoscan}
+use codegen.shared.{eachListIndexed, eachZippedIndexed, substTypeList, findVariantByTag}
+use builtins.{lookupBuiltinId, BiCFnPtrTyped}
+use backend.lir.types.{
+  RegClass, RcGp, RcFp64, RcFp32, Lw64,
+  callArgFromRegClass, LrkVoid, LrkScalar,
+  NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts,
+  NativeBootDepSummary, NativeModInitPlan, CallbackTrampPlan,
+  IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IuNeg, IuNot,
+  IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe,
+  FbAdd, FbSub, FbMul, FbDiv, FuNeg,
+  FcEq, FcNe, FcLt, FcLe, FcGt, FcGe,
+  LiMov, LiConstI64, LiLoad, LiLoadAcquire, LiStore, LiIntUn, LiFpBin, LiFpUn, LiFpCmp, LiCallInd, LiSelect,
+  LtJump, LtBranch, LtRet, LtUnreachable,
+  LirFn, LdiZero, LdiRcDescTable, LirModule,
+  NativeDescEntry, LowerModCtx, NjcDropCell, NjcDropStackAdt, JoinTarget,
+  NarZst, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged,
+  lookupLocal
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild, withLirMod, withLirFn, curMod, curFn,
+  setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, internStringLit, internStaticClosure, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx,
+  freshVReg, newBlock, setBlock, curTerminated, emit, emitTerm,
+  emitStackSlotAddr, emitConstI64, emitConstF64, emitConstF32, emitSymAddr,
+  emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitZeroWords, emitCopyWords, finishFn
+}
+use backend.lir.abi.{
+  regClassOfTy, isInt32Ty, isFloat64Ty, isFloat32Ty, isStringTy,
+  rcKindOf, resolveAdtRepr, isStackAggTy, aggWordCount, fieldListTotalWords, retClassOfTy,
+  emitStoreFieldInline, emitLoadFieldInline, emitStoreFieldList, emitNichePayloadCheck
+}
+use backend.lir.rc.{
+  emitRcDupOrDropVal, emitRcMarkShellImmortalVal, ensureClosureDesc,
+  emitRcAllocFixed, emitMakeDataLir, emitStackShellWithImmortalHeader,
+  emitSingleNativeCleanup, emitNativeCleanupsTo, isNativeLocalDataStackAllocable, emitStackMakeDataLir
+}
+use backend.lir.pat.{emitPatCheckAndBind}
+use backend.lir.ffi.{
+  emitStrConcat2, emitDivZeroGuard, lowerExternCall, lowerCExportWrapper, lowerCAbiWrapperEx,
+  cellStoragePlanOf, emitStoreCellPayload
+}
+use backend.lir.builtins.{tryLowerBuiltinCall}
+
+// ============================================================================
+// 1. Core Term -> LIR Expression Lowering
+// ============================================================================
+
+def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { LirMod, LirFnBuild } = {
+  let mc = curMod();
+  let fc = curFn();
+  let resTy = schemeBody(tm.tscm);
+  match tm.tnode {
+    TmLit(lit) -> match lit {
+      LitInt(n) -> emitConstI64(n),
+      LitInt32(n) -> emitConstI64(n),
+      LitPendingInt(_, n, _) -> emitConstI64(n),
+      LitChar(c) -> emitConstI64(c),
+      LitBool(b) -> emitConstI64(if (b) 1 else 0),
+      LitUnit -> emitConstI64(0),
+      LitFloat(d) -> emitConstF64(d),
+      LitFloat32(f) -> emitConstF32(f),
+      LitStr(s) -> emitSymAddr(internStringLit(s)),
+    },
+
+    TmVar(nm) -> match lookupLocal(locals, nm) {
+      Some((vreg, _)) -> vreg,
+      None -> match mc.lmGlobalSymMap.get(nm) {
+        Some(gsym) -> {
+          let gty = match mc.lmGlobalTyMap.get(nm) { Some(t) -> t, None -> resTy };
+          let addr = emitSymAddr(gsym);
+          emitLoadFieldInline(gty, addr, 0)
+        },
+        None -> match mc.lmProg.coreFns.get(nm) {
+          Some(_) -> {
+            let fnSym = allocUniqueFnSym(nm);
+            emitSymAddr(internStaticClosure(fnSym))
+          },
+          None -> {
+            setLowerErr("unbound variable '" + nm + "' in '" + fc.lfcName + "'");
+            emitConstI64(0)
+          },
+        },
+      },
+    },
+
+    TmGlobalVar(nm) -> {
+      let gty = match mc.lmGlobalTyMap.get(nm) { Some(t) -> t, None -> resTy };
+      let gsym = allocGlobalSlot(nm, aggWordCount(gty) * 8);
+      let addr = emitSymAddr(gsym);
+      emitLoadFieldInline(gty, addr, 0)
+    },
+
+    TmTuple(es) ->
+      if (es.len() == 0) emitConstI64(0)
+      else {
+        let vals = es.map(e -> lowerTerm(e, locals));
+        let tys = es.map(e -> schemeBody(e.tscm));
+        let words = aggWordCount(resTy);
+        let ptr = emitStackSlotAddr(words * 8);
+        emitStoreFieldList(ptr, 0, vals, tys);
+        ptr
+      },
+
+    TmBlock(items) -> {
+      let lastReg = cell emitConstI64(0);
+      items.forEach(it -> {
+        if (!curTerminated()) lastReg <- lowerTerm(it, locals)
+      });
+      @lastReg
+    },
+
+    TmLet(vd, valTm, bodyTm) -> {
+      let vTy = schemeBody(vd.vscm);
+      let (vReg, cleanupOpt) = match valTm.tnode {
+        TmApplyDir(avd, Cons(initTm, Nil)) if (avd.vname == "$gs$localCellNew") -> {
+          let initV = lowerTerm(initTm, locals);
+          let elemTy = schemeBody(initTm.tscm);
+          let cellPlan = cellStoragePlanOf(elemTy);
+          let cellPtr = emitStackShellWithImmortalHeader(cellPlan.cspAllocBytes);
+          if (cellPlan.cspZeroInit) {
+            emitZeroWords(cellPtr, cellPlan.cspAllocBytes >>> 3)
+          };
+          emitStoreCellPayload(initV, elemTy, cellPtr);
+          let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(elemTy) != RtkNone);
+          (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None)
+        },
+        TmApplyDir(avd, Cons(innerVal, Nil)) if (avd.vname == "$gs$localData" && isNativeLocalDataStackAllocable(innerVal)) ->
+          match innerVal.tnode {
+            TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) -> {
+              let fvals = fieldExprs.map(e -> lowerTerm(e, locals));
+              let adtPtr = emitStackMakeDataLir(vTy, adtName, tag, fvals, fieldTys);
+              let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(vTy) != RtkNone);
+              (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None)
+            },
+            _ -> (lowerTerm(valTm, locals), None),
+          },
+        _ -> (lowerTerm(valTm, locals), None),
+      };
+      match cleanupOpt {
+        None -> lowerTerm(bodyTm, Cons((vd.vname, (vReg, vTy)), locals)),
+        Some(cleanup) -> {
+          let savedCleanups = @fc.lfcJoinCleanups;
+          fc.lfcJoinCleanups <- Cons(cleanup, savedCleanups);
+          let bodyV = lowerTerm(bodyTm, Cons((vd.vname, (vReg, vTy)), locals));
+          fc.lfcJoinCleanups <- savedCleanups;
+          if (!curTerminated()) emitSingleNativeCleanup(cleanup);
+          bodyV
+        },
+      }
+    },
+
+    TmBin(OpAnd, lhs, rhs) -> {
+      let lv = lowerTerm(lhs, locals);
+      let rhsBlk = newBlock();
+      let falseBlk = newBlock();
+      let mergeBlk = newBlock();
+      let res = freshVReg(RcGp);
+      emitTerm(LtBranch(lv, rhsBlk, falseBlk));
+      setBlock(falseBlk);
+      emit(LiConstI64(res, 0));
+      emitTerm(LtJump(mergeBlk));
+      setBlock(rhsBlk);
+      let rv = lowerTerm(rhs, locals);
+      emit(LiMov(res, rv, RcGp));
+      emitTerm(LtJump(mergeBlk));
+      setBlock(mergeBlk);
+      res
+    },
+
+    TmBin(OpOr, lhs, rhs) -> {
+      let lv = lowerTerm(lhs, locals);
+      let trueBlk = newBlock();
+      let rhsBlk = newBlock();
+      let mergeBlk = newBlock();
+      let res = freshVReg(RcGp);
+      emitTerm(LtBranch(lv, trueBlk, rhsBlk));
+      setBlock(trueBlk);
+      emit(LiConstI64(res, 1));
+      emitTerm(LtJump(mergeBlk));
+      setBlock(rhsBlk);
+      let rv = lowerTerm(rhs, locals);
+      emit(LiMov(res, rv, RcGp));
+      emitTerm(LtJump(mergeBlk));
+      setBlock(mergeBlk);
+      res
+    },
+
+    TmBin(op, lhs, rhs) -> {
+      let opTy = schemeBody(lhs.tscm);
+      let lv = lowerTerm(lhs, locals);
+      let rv = lowerTerm(rhs, locals);
+      if (isStringTy(opTy)) {
+        match op {
+          OpAdd -> emitStrConcat2(lv, rv),
+          _ -> {
+            let cmp = emitCall("sdr_str_cmp_len", [(lv, RcGp), (rv, RcGp)], RcGp);
+            let z = emitConstI64(0);
+            let cond = match op {
+              OpEq -> IcEq, OpNe -> IcNe, OpLt -> IcSLt, OpLe -> IcSLe, OpGt -> IcSGt, _ -> IcSGe,
+            };
+            emitIntCmp(cond, cmp, z, true)
+          },
+        }
+      } else if (isFloat64Ty(opTy) || isFloat32Ty(opTy)) {
+        let isF64 = isFloat64Ty(opTy);
+        let rc = if (isF64) RcFp64 else RcFp32;
+        match op {
+          OpAdd -> { let r = freshVReg(rc); emit(LiFpBin(r, FbAdd, lv, rv, isF64)); r },
+          OpSub -> { let r = freshVReg(rc); emit(LiFpBin(r, FbSub, lv, rv, isF64)); r },
+          OpMul -> { let r = freshVReg(rc); emit(LiFpBin(r, FbMul, lv, rv, isF64)); r },
+          OpDiv -> { let r = freshVReg(rc); emit(LiFpBin(r, FbDiv, lv, rv, isF64)); r },
+          OpEq -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcEq, lv, rv, isF64)); r },
+          OpNe -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcNe, lv, rv, isF64)); r },
+          OpLt -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcLt, lv, rv, isF64)); r },
+          OpLe -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcLe, lv, rv, isF64)); r },
+          OpGt -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcGt, lv, rv, isF64)); r },
+          OpGe -> { let r = freshVReg(RcGp); emit(LiFpCmp(r, FcGe, lv, rv, isF64)); r },
+          _ -> emitConstI64(0),
+        }
+      } else {
+        let is32 = isInt32Ty(opTy);
+        match op {
+          OpAdd -> emitIntBin(IbAdd, lv, rv, is32),
+          OpSub -> emitIntBin(IbSub, lv, rv, is32),
+          OpMul -> emitIntBin(IbMul, lv, rv, is32),
+          OpDiv -> { emitDivZeroGuard(rv, is32); emitIntBin(IbSDiv, lv, rv, is32) },
+          OpRem -> { emitDivZeroGuard(rv, is32); emitIntBin(IbSRem, lv, rv, is32) },
+          OpBitAnd -> emitIntBin(IbAnd, lv, rv, is32),
+          OpBitOr -> emitIntBin(IbOr, lv, rv, is32),
+          OpBitXor -> emitIntBin(IbXor, lv, rv, is32),
+          OpShl -> emitIntBin(IbShl, lv, rv, is32),
+          OpShr -> emitIntBin(IbAShr, lv, rv, is32),
+          OpUshr -> emitIntBin(IbLShr, lv, rv, is32),
+          OpEq -> emitIntCmp(IcEq, lv, rv, is32),
+          OpNe -> emitIntCmp(IcNe, lv, rv, is32),
+          OpLt -> emitIntCmp(IcSLt, lv, rv, is32),
+          OpLe -> emitIntCmp(IcSLe, lv, rv, is32),
+          OpGt -> emitIntCmp(IcSGt, lv, rv, is32),
+          OpGe -> emitIntCmp(IcSGe, lv, rv, is32),
+          _ -> emitConstI64(0),
+        }
+      }
+    },
+
+    TmUn(uop, inner) -> {
+      let opTy = schemeBody(inner.tscm);
+      let v = lowerTerm(inner, locals);
+      match uop {
+        UnNot -> emitIntBin(IbXor, v, emitConstI64(1), false),
+        UnBitNot -> {
+          let is32 = isInt32Ty(opTy);
+          let r = freshVReg(RcGp);
+          emit(LiIntUn(r, IuNot, v, is32));
+          r
+        },
+        UnNeg ->
+          if (isFloat64Ty(opTy) || isFloat32Ty(opTy)) {
+            let isF64 = isFloat64Ty(opTy);
+            let r = freshVReg(if (isF64) RcFp64 else RcFp32);
+            emit(LiFpUn(r, FuNeg, v, isF64));
+            r
+          } else {
+            let is32 = isInt32Ty(opTy);
+            let r = freshVReg(RcGp);
+            emit(LiIntUn(r, IuNeg, v, is32));
+            r
+          },
+      }
+    },
+
+    TmIf(condTm, thenTm, elseTm) -> {
+      let condV = lowerTerm(condTm, locals);
+      let thenBlk = newBlock();
+      let elseBlk = newBlock();
+      let mergeBlk = newBlock();
+      let isAgg = isStackAggTy(resTy);
+      let resWords = if (isAgg) aggWordCount(resTy) else 0;
+      let resRc = regClassOfTy(resTy);
+      let res = if (isAgg) emitStackSlotAddr(resWords * 8) else freshVReg(resRc);
+      emitTerm(LtBranch(condV, thenBlk, elseBlk));
+
+      setBlock(thenBlk);
+      let tv = lowerTerm(thenTm, locals);
+      if (!curTerminated()) {
+        if (isAgg) emitCopyWords(res, tv, resWords) else emit(LiMov(res, tv, resRc));
+        emitTerm(LtJump(mergeBlk))
+      };
+
+      setBlock(elseBlk);
+      let ev = lowerTerm(elseTm, locals);
+      if (!curTerminated()) {
+        if (isAgg) emitCopyWords(res, ev, resWords) else emit(LiMov(res, ev, resRc));
+        emitTerm(LtJump(mergeBlk))
+      };
+
+      setBlock(mergeBlk);
+      res
+    },
+
+    TmWhile(condTm, bodyTm) -> {
+      let condBlk = newBlock();
+      let bodyBlk = newBlock();
+      let doneBlk = newBlock();
+      emitTerm(LtJump(condBlk));
+      setBlock(condBlk);
+      let cv = lowerTerm(condTm, locals);
+      emitTerm(LtBranch(cv, bodyBlk, doneBlk));
+      setBlock(bodyBlk);
+      let _ = lowerTerm(bodyTm, locals);
+      if (!curTerminated()) emitTerm(LtJump(condBlk));
+      setBlock(doneBlk);
+      emitConstI64(0)
+    },
+
+    TmJoin(js, bodyTm) -> {
+      let joinBlk = newBlock();
+      let mergeBlk = newBlock();
+      let isAgg = isStackAggTy(resTy);
+      let resWords = if (isAgg) aggWordCount(resTy) else 0;
+      let resRc = regClassOfTy(resTy);
+      let res = if (isAgg) emitStackSlotAddr(resWords * 8) else freshVReg(resRc);
+      let jParamsRev: Cell (List (Int, RegClass, Option Int)) = cell Nil;
+      let jLocals = cell locals;
+      js.jsParams.forEach((vd: VarDecl) -> {
+        let pty = schemeBody(vd.vscm);
+        if (isStackAggTy(pty)) {
+          let w = aggWordCount(pty);
+          let slotPtr = emitStackSlotAddr(w * 8);
+          jParamsRev <- Cons((slotPtr, RcGp, Some(w)), @jParamsRev);
+          jLocals <- Cons((vd.vname, (slotPtr, pty)), @jLocals)
+        } else {
+          let prc = regClassOfTy(pty);
+          let pv = freshVReg(prc);
+          jParamsRev <- Cons((pv, prc, None), @jParamsRev);
+          jLocals <- Cons((vd.vname, (pv, pty)), @jLocals)
+        }
+      });
+      let jParams = (@jParamsRev).listRev();
+      let prevJoin = fc.lfcJoins.get(js.jsName);
+      fc.lfcJoins.insert(js.jsName, JoinTarget {
+        jtBlock: joinBlk,
+        jtParamVRegs: jParams,
+        jtCleanupDepth: (@fc.lfcJoinCleanups).len(),
+      });
+
+      let bv = lowerTerm(bodyTm, locals);
+      if (!curTerminated()) {
+        if (isAgg) emitCopyWords(res, bv, resWords) else emit(LiMov(res, bv, resRc));
+        emitTerm(LtJump(mergeBlk))
+      };
+
+      setBlock(joinBlk);
+      let jv = lowerTerm(js.jsBody, @jLocals);
+      if (!curTerminated()) {
+        if (isAgg) emitCopyWords(res, jv, resWords) else emit(LiMov(res, jv, resRc));
+        emitTerm(LtJump(mergeBlk))
+      };
+
+      match prevJoin {
+        Some(oldJt) -> fc.lfcJoins.insert(js.jsName, oldJt),
+        None -> (),
+      };
+      setBlock(mergeBlk);
+      res
+    },
+
+    TmJump(jname, args) ->
+      match fc.lfcJoins.get(jname) {
+        None -> {
+          setLowerErr("unknown join target '" + jname + "'");
+          emitConstI64(0)
+        },
+        Some(jt) -> {
+          let argVals = args.map(a -> lowerTerm(a, locals));
+          let tmps: Cell (List (Int, Int, RegClass, Option Int)) = cell Nil;
+          eachZippedIndexed(argVals, jt.jtParamVRegs, (_i: Int, av: Int, pr: (Int, RegClass, Option Int)) -> {
+            let (pv, rc, aggWOpt) = pr;
+            match aggWOpt {
+              Some(w) -> {
+                let tmpSlot = emitStackSlotAddr(w * 8);
+                emitCopyWords(tmpSlot, av, w);
+                tmps <- Cons((tmpSlot, pv, RcGp, Some(w)), @tmps)
+              },
+              None -> {
+                let tmp = freshVReg(rc);
+                emit(LiMov(tmp, av, rc));
+                tmps <- Cons((tmp, pv, rc, None), @tmps)
+              },
+            }
+          });
+          emitNativeCleanupsTo(jt.jtCleanupDepth);
+          (@tmps).listRev().forEach(((tmp, pv, rc, aggWOpt)) ->
+            match aggWOpt {
+              Some(w) -> emitCopyWords(pv, tmp, w),
+              None -> emit(LiMov(pv, tmp, rc)),
+            }
+          );
+          emitTerm(LtJump(jt.jtBlock));
+          emitConstI64(0)
+        },
+      },
+
+    TmMatch(scrutTm, arms) -> {
+      let scrutTy = schemeBody(scrutTm.tscm);
+      let scrutV = lowerTerm(scrutTm, locals);
+      let isAgg = isStackAggTy(resTy);
+      let resWords = if (isAgg) aggWordCount(resTy) else 0;
+      let resRc = regClassOfTy(resTy);
+      let res = if (isAgg) emitStackSlotAddr(resWords * 8) else freshVReg(resRc);
+      let mergeBlk = newBlock();
+
+      arms.forEach((arm: CoreArm) -> {
+        if (!curTerminated()) {
+          let nextArmBlk = newBlock();
+          let armLocals = emitPatCheckAndBind(scrutV, scrutTy, arm.caPat, locals, nextArmBlk);
+          match arm.caGuard {
+            Some(gTm) -> {
+              let gv = lowerTerm(gTm, armLocals);
+              let bodyBlk = newBlock();
+              emitTerm(LtBranch(gv, bodyBlk, nextArmBlk));
+              setBlock(bodyBlk)
+            },
+            None -> (),
+          };
+          let av = lowerTerm(arm.caBody, armLocals);
+          if (!curTerminated()) {
+            if (isAgg) emitCopyWords(res, av, resWords) else emit(LiMov(res, av, resRc));
+            emitTerm(LtJump(mergeBlk))
+          };
+          setBlock(nextArmBlk)
+        }
+      });
+
+      if (!curTerminated()) {
+        emitVoidCall("sdr_match_fail", Nil);
+        emitTerm(LtUnreachable)
+      };
+      setBlock(mergeBlk);
+      res
+    },
+
+    TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) -> {
+      let fvals = fieldExprs.map(e -> lowerTerm(e, locals));
+      emitMakeDataLir(resTy, adtName, tag, fvals, fieldTys)
+    },
+
+    TmGetTag(innerTm) -> {
+      let ity = schemeBody(innerTm.tscm);
+      let iv = lowerTerm(innerTm, locals);
+      match resolveAdtRepr(ity) {
+        Some(NarZst) -> emitConstI64(0),
+        Some(NarEnum) -> iv,
+        Some(NarSingleStruct(_, _)) -> emitConstI64(0),
+        Some(NarNullableBoxed(nb)) -> {
+          let isNull = emitIntCmp(IcEq, iv, emitConstI64(0), false);
+          let r = freshVReg(RcGp);
+          emit(LiSelect(r, isNull, emitConstI64(nb.nbNullTag), emitConstI64(nb.nbPayloadTag), RcGp));
+          r
+        },
+        Some(NarNullNiche(spec, _)) -> {
+          let isPay = emitNichePayloadCheck(spec, iv);
+          let payTag = emitConstI64(spec.uaSomeTag);
+          let nullTag = emitConstI64(spec.uaNullTag);
+          let r = freshVReg(RcGp);
+          emit(LiSelect(r, isPay, payTag, nullTag, RcGp));
+          r
+        },
+        _ -> {
+          let r = freshVReg(RcGp);
+          emit(LiLoad(r, iv, 0, Lw64));
+          r
+        },
+      }
+    },
+
+    TmMakeCls(vd, cls, bodyTm) -> {
+      let fnSym = allocUniqueFnSym(cls.clsEntry);
+      let clsTy = schemeBody(vd.vscm);
+      let clsPtr = match cls.clsFvs {
+        Nil -> emitSymAddr(internStaticClosure(fnSym)),
+        fvs -> {
+          let fvTysRev: Cell (List Type) = cell Nil;
+          let selfFlagsRev: Cell (List Bool) = cell Nil;
+          let fvRegsRev: Cell (List (Int, Type, Bool)) = cell Nil;
+          fvs.forEach(fvName -> {
+            let isSelf = fvName == vd.vname;
+            selfFlagsRev <- Cons(isSelf, @selfFlagsRev);
+            if (isSelf) {
+              fvTysRev <- Cons(clsTy, @fvTysRev);
+              fvRegsRev <- Cons((0, clsTy, true), @fvRegsRev)
+            } else match lookupLocal(locals, fvName) {
+              Some((r, t)) -> {
+                fvTysRev <- Cons(t, @fvTysRev);
+                fvRegsRev <- Cons((r, t, false), @fvRegsRev)
+              },
+              None -> {
+                setLowerErr("closure capture '" + fvName + "' not found in '" + fc.lfcName + "'");
+                fvTysRev <- Cons(TyVoid, @fvTysRev);
+                fvRegsRev <- Cons((emitConstI64(0), TyVoid, false), @fvRegsRev)
+              },
+            }
+          });
+          let fvTys = (@fvTysRev).listRev();
+          let selfFlags = (@selfFlagsRev).listRev();
+          let fvRegs = (@fvRegsRev).listRev();
+          let byteSz = 8 + fieldListTotalWords(fvTys) * 8;
+          let descId = ensureClosureDesc(cls.clsEntry, fvTys, selfFlags, byteSz);
+          let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, CdStLocal);
+          let ptr = emitRcAllocFixed(byteSz, descId, mayCyc, false);
+          let fnAddr = emitSymAddr(fnSym);
+          emit(LiStore(fnAddr, ptr, 0, Lw64));
+          let curOff = cell 8;
+          fvRegs.forEach((entry: (Int, Type, Bool)) -> {
+            let (r, ft, isSelf) = entry;
+            let off = @curOff;
+            if (isSelf) emit(LiStore(ptr, ptr, off, Lw64))
+            else emitStoreFieldInline(r, ft, ptr, off);
+            curOff <- off + aggWordCount(ft) * 8
+          });
+          ptr
+        },
+      };
+      lowerTerm(bodyTm, Cons((vd.vname, (clsPtr, clsTy)), locals))
+    },
+
+    TmApplyCls(calleeTm, args) -> {
+      let clsPtr = lowerTerm(calleeTm, locals);
+      let argPairs = args.map(a -> {
+        let v = lowerTerm(a, locals);
+        (v, regClassOfTy(schemeBody(a.tscm)))
+      });
+      let fnPtr = freshVReg(RcGp);
+      emit(LiLoad(fnPtr, clsPtr, 0, Lw64));
+      if (isStackAggTy(resTy)) {
+        let sret = emitStackSlotAddr(aggWordCount(resTy) * 8);
+        let fullArgs = Cons((sret, RcGp), listAppend(argPairs, [(clsPtr, RcGp)])).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
+        emit(LiCallInd(None, fnPtr, fullArgs, LrkVoid, None, false));
+        sret
+      } else {
+        let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
+        match retClassOfTy(resTy) {
+          None -> {
+            emit(LiCallInd(None, fnPtr, fullArgs, LrkVoid, None, false));
+            emitConstI64(0)
+          },
+          Some(rc) -> {
+            let r = freshVReg(rc);
+            emit(LiCallInd(Some(r), fnPtr, fullArgs, LrkScalar(rc), None, false));
+            r
+          },
+        }
+      }
+    },
+
+    TmApplyDir(vd, args) -> {
+      let nm = vd.vname;
+      match mc.lmProg.coreFns.get(nm) {
+        Some(targetFd) -> {
+          let fnSym = allocUniqueFnSym(nm);
+          let argPairs = args.map(a -> {
+            let v = lowerTerm(a, locals);
+            (v, regClassOfTy(schemeBody(a.tscm)))
+          });
+          let fnRetTy = match schemeBody(targetFd.fnScm) {
+            TyArr(_, _, _, r) -> r,
+            _ -> resTy,
+          };
+          if (isStackAggTy(fnRetTy)) {
+            let sret = emitStackSlotAddr(aggWordCount(fnRetTy) * 8);
+            emitVoidCall(fnSym, Cons((sret, RcGp), argPairs));
+            sret
+          } else match retClassOfTy(fnRetTy) {
+            None -> {
+              emitVoidCall(fnSym, argPairs);
+              emitConstI64(0)
+            },
+            Some(rc) -> emitCall(fnSym, argPairs, rc),
+          }
+        },
+        None -> match mc.lmProg.coreExterns.get(nm) {
+          Some(ext) -> lowerExternCall(ext, args, resTy, locals, lowerTerm),
+          None -> match tryLowerBuiltinCall(nm, args, resTy, locals, lowerTerm) {
+            Some(r) -> r,
+            None -> {
+              setLowerErr("native backend: unsupported direct call '" + nm + "'");
+              emitConstI64(0)
+            },
+          },
+        },
+      }
+    },
+
+    TmRcDup(innerTm, mode) -> {
+      let v = lowerTerm(innerTm, locals);
+      if (mode != RcNone) emitRcDupOrDropVal(v, schemeBody(innerTm.tscm), false);
+      v
+    },
+
+    TmRcDrop(innerTm, mode) ->
+      if (mode == RcNone) emitConstI64(0)
+      else {
+        let v = lowerTerm(innerTm, locals);
+        emitRcDupOrDropVal(v, schemeBody(innerTm.tscm), true);
+        emitConstI64(0)
+      },
+
+    TmRcReset(tokName, scrutTm, srcTag, srcMode, keptFields, bodyTm) -> {
+      let scrutTy = schemeBody(scrutTm.tscm);
+      let scrutV = lowerTerm(scrutTm, locals);
+      let tokReg = freshVReg(RcGp);
+      if (srcMode == RcNone) {
+        emit(LiConstI64(tokReg, 0))
+      } else {
+        let isKept = (idx: Int) -> keptFields.any(k -> k == idx);
+        let dupKeptFields = (baseOff: Int, ftys: List Type) -> {
+          let curOff = cell baseOff;
+          eachListIndexed(ftys, (i: Int, ft: Type) -> {
+            let off = @curOff;
+            let w = aggWordCount(ft);
+            if (isKept(i) && rcKindOf(ft) != RtkNone) {
+              if (isStackAggTy(ft)) {
+                let fAddr = if (off == 0) scrutV else emitIntBin(IbAdd, scrutV, emitConstI64(off), false);
+                emitRcDupOrDropVal(fAddr, ft, false)
+              } else {
+                let fv = freshVReg(RcGp);
+                emit(LiLoad(fv, scrutV, off, Lw64));
+                emitRcDupOrDropVal(fv, ft, false)
+              }
+            };
+            curOff <- off + w * 8
+          })
+        };
+        match resolveAdtRepr(scrutTy) {
+          Some(NarNullableBoxed(nb)) ->
+            if (srcTag == nb.nbPayloadTag) {
+              let nonNull = emitIntCmp(IcNe, scrutV, emitConstI64(0), false);
+              let doBlk = newBlock();
+              let doneBlk = newBlock();
+              emitTerm(LtBranch(nonNull, doBlk, doneBlk));
+              setBlock(doBlk);
+              dupKeptFields(0, nb.nbPayloadFields);
+              emitTerm(LtJump(doneBlk));
+              setBlock(doneBlk)
+            },
+          Some(NarSingleStruct(ftys, true)) -> dupKeptFields(0, ftys),
+          Some(NarTagged(ai, targs, true)) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            match findVariantByTag(ai.variants, srcTag) {
+              Some(vi) -> dupKeptFields(8, substTypeList(vi.fieldTypes, sub)),
+              None -> (),
+            }
+          },
+          _ -> (),
+        };
+        emitRcDupOrDropVal(scrutV, scrutTy, true);
+        emit(LiConstI64(tokReg, 0))
+      };
+      fc.lfcReuseToks.insert(tokName, (scrutTy, srcTag));
+      lowerTerm(bodyTm, Cons((tokName, (tokReg, TyCon("Ptr"))), locals))
+    },
+
+    TmRcReuse(_tokName, adtName, dstTag, fieldExprs, fieldTys, _targs, _skipFields) -> {
+      let fvals = fieldExprs.map(e -> lowerTerm(e, locals));
+      emitMakeDataLir(resTy, adtName, dstTag, fvals, fieldTys)
+    },
+  }
+}
+
+// ============================================================================
+// 2. Program-Level Lowering (`lowerCoreToLir`)
+// ============================================================================
+
+def lowerFunDef(fd: FunDef): LirFn / LirMod = {
+  let fnSym = allocUniqueFnSym(fd.fnName);
+  let fc = newLowerFnCtx(fnSym);
+  withLirFn(fc, () -> {
+    let fnRetTy = match schemeBody(fd.fnScm) {
+      TyArr(_, _, _, r) -> r,
+      _ -> schemeBody(fd.fnBody.tscm),
+    };
+    let retIsAgg = isStackAggTy(fnRetTy);
+    let paramsRev: Cell (List (Int, RegClass)) = cell Nil;
+    let sretOpt: Cell (Option Int) = cell None;
+    if (retIsAgg) {
+      let sr = freshVReg(RcGp);
+      paramsRev <- Cons((sr, RcGp), @paramsRev);
+      sretOpt <- Some(sr)
+    };
+    let locals = cell Nil;
+    fd.fnParams.forEach((vd: VarDecl) -> {
+      let pty = schemeBody(vd.vscm);
+      let prc = regClassOfTy(pty);
+      let pv = freshVReg(prc);
+      paramsRev <- Cons((pv, prc), @paramsRev);
+      locals <- Cons((vd.vname, (pv, pty)), @locals)
+    });
+    match fd.fnFvs {
+      Nil -> (),
+      fvs -> {
+        let envReg = freshVReg(RcGp);
+        paramsRev <- Cons((envReg, RcGp), @paramsRev);
+        let curOff = cell 8;
+        fvs.forEach((fv: VarDecl) -> {
+          let fty = schemeBody(fv.vscm);
+          let off = @curOff;
+          let fr = emitLoadFieldInline(fty, envReg, off);
+          locals <- Cons((fv.vname, (fr, fty)), @locals);
+          curOff <- off + aggWordCount(fty) * 8
+        })
+      },
+    };
+    let retRcOpt = if (retIsAgg) None else retClassOfTy(fnRetTy);
+    let bodyV = lowerTerm(fd.fnBody, @locals);
+    if (!curTerminated()) {
+      match @sretOpt {
+        Some(sr) -> {
+          emitCopyWords(sr, bodyV, aggWordCount(fnRetTy));
+          emitTerm(LtRet(None))
+        },
+        None -> match retRcOpt {
+          None -> emitTerm(LtRet(None)),
+          Some(rc) -> emitTerm(LtRet(Some((bodyV, LrkScalar(rc))))),
+        },
+      }
+    };
+    finishFn(curMod().lmIsMultiCgu, (@paramsRev).listRev(), retRcOpt)
+  })
+}
+
+def lowerGlobalsInitFn(): Option LirFn / LirMod =
+  match curMod().lmProg.coreGlobals {
+    Nil -> None,
+    globs -> {
+      let fc = newLowerFnCtx("__sdr_ninit_globals");
+      Some(withLirFn(fc, () -> {
+        globs.forEach((gv: GlobalValDef) -> {
+          let gsym = allocGlobalSlot(gv.gvName, aggWordCount(gv.gvTy) * 8);
+          let initV = lowerTerm(gv.gvInit, Nil);
+          let addr = emitSymAddr(gsym);
+          emitStoreFieldInline(initV, gv.gvTy, addr, 0);
+          emitRcMarkShellImmortalVal(initV, gv.gvTy)
+        });
+        emitTerm(LtRet(None));
+        finishFn(false, Nil, None)
+      }))
+    },
+  }
+
+def sortCtorsByPriority(ctors: List (String, Int)): List (String, Int) = {
+  let v: Vec (String, Int) = vecNew();
+  ctors.forEach(c -> v.push(c));
+  let n = v.len();
+  for (i = 1) {
+    if (i < n) {
+      let key = v.getOr(i, ("", 0));
+      let (_, kp) = key;
+      let j = cell (i - 1);
+      for () {
+        if (@j >= 0) {
+          let cur = v.getOr(@j, ("", 0));
+          let (_, cp) = cur;
+          if (cp > kp) {
+            v.set(@j + 1, cur);
+            j <- @j - 1;
+            continue()
+          }
+        }
+      };
+      v.set(@j + 1, key);
+      continue(i + 1)
+    }
+  };
+  v.toList()
+}
+
+def emitModInitOnceFns(
+  descTableSymOpt: Option (String, Int),
+  enableMtActive: Bool,
+  hasGlobalsInit: Bool,
+  exportInitOnce: Bool
+): (LirFn, LirFn) / LirMod = {
+  let mc = curMod();
+  let stateSym = "L$sdr_nglobals_init_state";
+  mc.lmDataRev <- Cons(LdiZero(stateSym, 8), @mc.lmDataRev);
+
+  let bodyFc = newLowerFnCtx("__sdr_ninit_body");
+  let bodyFn = withLirFn(bodyFc, () -> {
+    match descTableSymOpt {
+      Some((tblSym, nDescs)) -> {
+        let tblPtr = emitSymAddr(tblSym);
+        let cnt = emitConstI64(nDescs);
+        emitVoidCall("rc_set_static_desc_table", [(tblPtr, RcGp), (cnt, RcGp)])
+      },
+      None -> (),
+    };
+    if (enableMtActive) emitVoidCall("rc_mt_active_inc", Nil);
+    if (hasGlobalsInit) emitVoidCall("__sdr_ninit_globals", Nil);
+    sortCtorsByPriority(mc.lmProg.coreCtors).forEach(((fnName, _prio)) ->
+      match mc.lmProg.coreFns.get(fnName) {
+        Some(_) -> emitVoidCall(allocUniqueFnSym(fnName), Nil),
+        None -> (),
+      }
+    );
+    emitTerm(LtRet(None));
+    finishFn(false, Nil, None)
+  });
+
+  let onceFc = newLowerFnCtx("__sdr_ninit_once");
+  let onceFn = withLirFn(onceFc, () -> {
+    let statePtr = emitSymAddr(stateSym);
+    let st = freshVReg(RcGp);
+    emit(LiLoadAcquire(st, statePtr, false));
+    let isDone = emitIntCmp(IcEq, st, emitConstI64(2), true);
+    let doneBlk = newBlock();
+    let slowBlk = newBlock();
+    emitTerm(LtBranch(isDone, doneBlk, slowBlk));
+    setBlock(slowBlk);
+    let bodyPtr = emitSymAddr("__sdr_ninit_body");
+    emitVoidCall("rc_run_globals_init_once", [(statePtr, RcGp), (bodyPtr, RcGp)]);
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk);
+    emitTerm(LtRet(None));
+    finishFn(exportInitOnce, Nil, None)
+  });
+
+  (bodyFn, onceFn)
+}
+
+def emitCMainEntry(
+  mainFd: FunDef,
+  hasModInit: Bool
+): LirFn / LirMod = {
+  let fc = newLowerFnCtx("main");
+  withLirFn(fc, () -> {
+    let argcReg = freshVReg(RcGp);
+    let argvReg = freshVReg(RcGp);
+
+    emitVoidCall("sdr_set_args", [(argcReg, RcGp), (argvReg, RcGp)]);
+    if (hasModInit) emitVoidCall("__sdr_ninit_once", Nil);
+
+    let mainSym = allocUniqueFnSym(mainFd.fnName);
+    let mainRetTy = match schemeBody(mainFd.fnScm) {
+      TyArr(_, _, _, r) -> r,
+      _ -> schemeBody(mainFd.fnBody.tscm),
+    };
+    let callMainVal = () ->
+      if (isStackAggTy(mainRetTy)) {
+        let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
+        emitVoidCall(mainSym, [(sret, RcGp)]);
+        sret
+      } else match retClassOfTy(mainRetTy) {
+        None -> { emitVoidCall(mainSym, Nil); emitConstI64(0) },
+        Some(rc) -> emitCall(mainSym, Nil, rc),
+      };
+
+    let sp = emptySpan();
+    let exitCodeReg = match mainRetTy {
+      TyCon("Int") -> callMainVal(),
+      TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+        let rv = callMainVal();
+        let rcOut = freshVReg(RcGp);
+        let mergeBlk = newBlock();
+        let errArmBlk = newBlock();
+        let _ = emitPatCheckAndBind(rv, mainRetTy, PatCtor("std.result.Ok", [PatWild]), Nil, errArmBlk);
+        emit(LiConstI64(rcOut, 0));
+        emitTerm(LtJump(mergeBlk));
+        setBlock(errArmBlk);
+        let failBlk = newBlock();
+        let errLocs = emitPatCheckAndBind(rv, mainRetTy, PatCtor("std.result.Err", [PatVar(".main_err", sp)]), Nil, failBlk);
+        let errMsg = match errTy {
+          TyCon("String") -> match lookupLocal(errLocs, ".main_err") {
+            Some((er, _)) -> er,
+            None -> emitSymAddr(internStringLit("main returned Err")),
+          },
+          _ -> emitSymAddr(internStringLit("main returned Err")),
+        };
+        emitVoidCall("sdr_main_report_err_len", [(errMsg, RcGp)]);
+        emit(LiConstI64(rcOut, 1));
+        emitTerm(LtJump(mergeBlk));
+        setBlock(failBlk);
+        emitVoidCall("sdr_match_fail", Nil);
+        emitTerm(LtUnreachable);
+        setBlock(mergeBlk);
+        rcOut
+      },
+      TyComp(TyCon("std.option.Option"), _) -> {
+        let rv = callMainVal();
+        let rcOut = freshVReg(RcGp);
+        let mergeBlk = newBlock();
+        let noneArmBlk = newBlock();
+        let _ = emitPatCheckAndBind(rv, mainRetTy, PatCtor("std.option.Some", [PatWild]), Nil, noneArmBlk);
+        emit(LiConstI64(rcOut, 0));
+        emitTerm(LtJump(mergeBlk));
+        setBlock(noneArmBlk);
+        let failBlk = newBlock();
+        let _ = emitPatCheckAndBind(rv, mainRetTy, PatCtor("std.option.None", Nil), Nil, failBlk);
+        let msg = emitSymAddr(internStringLit("main returned None"));
+        emitVoidCall("sdr_main_report_err_len", [(msg, RcGp)]);
+        emit(LiConstI64(rcOut, 1));
+        emitTerm(LtJump(mergeBlk));
+        setBlock(failBlk);
+        emitVoidCall("sdr_match_fail", Nil);
+        emitTerm(LtUnreachable);
+        setBlock(mergeBlk);
+        rcOut
+      },
+      _ -> {
+        let _ = callMainVal();
+        emitConstI64(0)
+      },
+    };
+
+    emitTerm(LtRet(Some((exitCodeReg, LrkScalar(RcGp)))));
+    finishFn(true, [(argcReg, RcGp), (argvReg, RcGp)], Some(RcGp))
+  })
+}
+
+def emitNativeCustomBootFns(
+  mainOpt: Option FunDef,
+  bootSymOpt: Option String,
+  hasModInit: Bool
+): List LirFn / LirMod = {
+  let initFc = newLowerFnCtx("__sidra_init");
+  let initFn = withLirFn(initFc, () -> {
+    if (hasModInit) emitVoidCall("__sdr_ninit_once", Nil);
+    match mainOpt {
+      Some(mfd) -> {
+        let mainSym = allocUniqueFnSym(mfd.fnName);
+        let mainRetTy = match schemeBody(mfd.fnScm) {
+          TyArr(_, _, _, r) -> r,
+          _ -> schemeBody(mfd.fnBody.tscm),
+        };
+        if (isStackAggTy(mainRetTy)) {
+          let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
+          emitVoidCall(mainSym, [(sret, RcGp)])
+        } else match retClassOfTy(mainRetTy) {
+          None -> emitVoidCall(mainSym, Nil),
+          Some(rc) -> { let _ = emitCall(mainSym, Nil, rc); () },
+        }
+      },
+      None -> (),
+    };
+    emitTerm(LtRet(None));
+    finishFn(true, Nil, None)
+  });
+  match bootSymOpt {
+    Some(bsym) if (strLen(bsym) > 0 && bsym != "__sidra_init") -> {
+      let bfc = newLowerFnCtx(bsym);
+      let bfn = withLirFn(bfc, () -> {
+        emitVoidCall("__sidra_init", Nil);
+        emitTerm(LtRet(None));
+        finishFn(true, Nil, None)
+      });
+      [initFn, bfn]
+    },
+    _ -> [initFn],
+  }
+}
+
+def stripRootExportPrefix(fnName: String): String =
+  if (fnName.strStartsWith("$root.")) strSlice(fnName, 6, strLen(fnName)) else fnName
+
+/// Verified byte offset of entry `idx` inside a contiguous 24-byte `RcTypeDesc` table
+/// (`8B drop_fn + 8B visit_fn + 4B flags + 4B fixed_size`). Proves 8-byte alignment,
+/// non-negativity, strict monotonicity, and overflow freedom across the full dynamic
+/// descriptor capacity `[0, 524288)`.
+pub verified def nativeRcDescEntryByteOffset(idx: Int): Int
+  requires idx >= 0 && idx < 524288
+  ensures off ->
+  off == idx * 24
+  && off >= 0
+  && (off & 7) == 0
+  && (idx == 0 ==> off == 0)
+  && (idx > 0 ==> off >= 24)
+  = idx * 24
+
+def emitCguDynRcInitFns(tblSym: String, nDescs: Int): (LirFn, LirFn) / LirMod = {
+  let mc = curMod();
+  let stateSym = "L$sdr_cgu_rc_state";
+  mc.lmDataRev <- Cons(LdiZero(stateSym, 8), @mc.lmDataRev);
+
+  let bodyFc = newLowerFnCtx("__sdr_ncgu_rc_init_body");
+  let bodyFn = withLirFn(bodyFc, () -> {
+    let tblPtr = emitSymAddr(tblSym);
+    let mask20 = emitConstI64(1048575);
+    for (idx = 0) {
+      if (idx < nDescs && idx < 524288) {
+        let byteOff = nativeRcDescEntryByteOffset(idx);
+        let entryPtr =
+          if (byteOff == 0) tblPtr
+          else emitIntBin(IbAdd, tblPtr, emitConstI64(byteOff), false);
+        let rawId = emitCall("rc_register_desc", [(entryPtr, RcGp)], RcGp);
+        let id64 = emitIntBin(IbAnd, rawId, mask20, false);
+        let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
+        emit(LiStore(id64, slotPtr, 0, Lw64));
+        continue(idx + 1)
+      }
+    };
+    emitTerm(LtRet(None));
+    finishFn(false, Nil, None)
+  });
+
+  let onceFc = newLowerFnCtx("__sdr_ncgu_rc_init_once");
+  let onceFn = withLirFn(onceFc, () -> {
+    let statePtr = emitSymAddr(stateSym);
+    let st = freshVReg(RcGp);
+    emit(LiLoadAcquire(st, statePtr, false));
+    let isDone = emitIntCmp(IcEq, st, emitConstI64(2), true);
+    let doneBlk = newBlock();
+    let slowBlk = newBlock();
+    emitTerm(LtBranch(isDone, doneBlk, slowBlk));
+    setBlock(slowBlk);
+    let bodyPtr = emitSymAddr("__sdr_ncgu_rc_init_body");
+    emitVoidCall("rc_run_globals_init_once", [(statePtr, RcGp), (bodyPtr, RcGp)]);
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk);
+    emitTerm(LtRet(None));
+    finishFn(false, Nil, None)
+  });
+
+  (bodyFn, onceFn)
+}
+
+/// Verified 7-bit bijective digest word over `NativeBootDepSummary`.
+/// Shared by both `__boot` code emission (`planNativeModInitVisibility`) and `__boot` CGU
+/// cache keying (`computeNativeCguBucketKey`), guaranteeing that flipping any boot dependency
+/// flag (including `nbdsHasAnyCallback`) deterministically changes the boot cache key input.
+pub verified def nativeBootKeyDepsWord(dep: NativeBootDepSummary): Int
+  ensures w ->
+  0 <= w && w <= 127
+  && ((w & 1) == (if (dep.nbdsIsMultiCgu) 1 else 0))
+  && (((w >>> 1) & 1) == (if (dep.nbdsHasGlobalsInit) 1 else 0))
+  && (((w >>> 2) & 1) == (if (dep.nbdsHasCtors) 1 else 0))
+  && (((w >>> 3) & 1) == (if (dep.nbdsHasCExports) 1 else 0))
+  && (((w >>> 4) & 1) == (if (dep.nbdsHasCliExports) 1 else 0))
+  && (((w >>> 5) & 1) == (if (dep.nbdsNoMain) 1 else 0))
+  && (((w >>> 6) & 1) == (if (dep.nbdsHasAnyCallback) 1 else 0))
+  = (if (dep.nbdsIsMultiCgu) 1 else 0)
+  | (if (dep.nbdsHasGlobalsInit) 2 else 0)
+  | (if (dep.nbdsHasCtors) 4 else 0)
+  | (if (dep.nbdsHasCExports) 8 else 0)
+  | (if (dep.nbdsHasCliExports) 16 else 0)
+  | (if (dep.nbdsNoMain) 32 else 0)
+  | (if (dep.nbdsHasAnyCallback) 64 else 0)
+
+/// Verified program-level Mach-O `__mod_init_func` and `__sdr_ninit_once` startup-phase
+/// and visibility planner.
+/// Separates:
+///   - `nmipEmitInitOnce`: whether `__sdr_ninit_once` exists;
+///   - `nmipRegisterModInit`: whether `__sdr_ninit_once` is registered in Mach-O `__mod_init_func`
+///     (ONLY when early pre-`main` entry is required: `extern init` ctors, C exports, or `--no-main`);
+///   - `nmipCallInitInMainAfterArgs`: whether C `main` invokes `__sdr_ninit_once` AFTER `sdr_set_args`
+///     (so ordinary executables without early entry ALWAYS observe process `argc`/`argv` in top-level defs);
+///   - `nmipExportInitOnce` / `nmipWorkerCanRefInitOnce` / `nmipEnableMtActive`.
+pub verified def planNativeModInitVisibility(
+  dep: NativeBootDepSummary,
+  hasStaticDescs: Bool
+): NativeModInitPlan
+  ensures p ->
+  (p.nmipEnableMtActive <==> (dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback))
+  && (p.nmipRegisterModInit <==> (dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain))
+  && (p.nmipEmitInitOnce <==> (hasStaticDescs || dep.nbdsHasGlobalsInit || dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback))
+  && (p.nmipCallInitInMainAfterArgs <==> (p.nmipEmitInitOnce && !dep.nbdsNoMain))
+  && (p.nmipExportInitOnce <==> (p.nmipEmitInitOnce && dep.nbdsIsMultiCgu))
+  && (p.nmipWorkerCanRefInitOnce <==> (p.nmipEmitInitOnce && (!dep.nbdsIsMultiCgu || p.nmipExportInitOnce)))
+  && ((!dep.nbdsHasCtors && !dep.nbdsHasCExports && !dep.nbdsHasCliExports && !dep.nbdsNoMain) ==> !p.nmipRegisterModInit)
+  && ((dep.nbdsHasGlobalsInit && !dep.nbdsHasCtors && !dep.nbdsHasCExports && !dep.nbdsHasCliExports && !dep.nbdsNoMain) ==> (
+    p.nmipEmitInitOnce && !p.nmipRegisterModInit && p.nmipCallInitInMainAfterArgs
+  ))
+  && ((dep.nbdsHasAnyCallback || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain) ==> (
+    p.nmipEmitInitOnce && p.nmipWorkerCanRefInitOnce && p.nmipEnableMtActive
+  ))
+  && ((dep.nbdsIsMultiCgu && dep.nbdsHasAnyCallback) ==> (p.nmipEmitInitOnce && p.nmipExportInitOnce))
+  = {
+    let hasEarly = dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain;
+    let needMt = dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback;
+    let needInit = hasStaticDescs || dep.nbdsHasGlobalsInit || hasEarly || needMt;
+    let exportOnce = needInit && dep.nbdsIsMultiCgu;
+    NativeModInitPlan {
+      nmipEmitInitOnce: needInit,
+      nmipRegisterModInit: hasEarly,
+      nmipCallInitInMainAfterArgs: needInit && !dep.nbdsNoMain,
+      nmipExportInitOnce: exportOnce,
+      nmipWorkerCanRefInitOnce: needInit && (!dep.nbdsIsMultiCgu || exportOnce),
+      nmipEnableMtActive: needMt,
+    }
+  }
+
+/// Verified single-owner callback trampoline placement kernel:
+///   - A callback trampoline for target Sidra function `F` is emitted in a CGU iff `F` is
+///     referenced by `fnPtrTyped(F)` anywhere in the program AND this CGU owns `F`'s definition
+///     (or single-CGU mode).
+///   - Non-owning CGUs never emit a private duplicate (`isMultiCgu && !targetIsLocalDef ==> !ctpEmitDef`),
+///     ensuring one unique runtime function pointer address across all CGUs.
+pub verified def planCallbackTrampolineEmission(
+  isMultiCgu: Bool,
+  targetIsLocalDef: Bool,
+  targetIsCallbackUsed: Bool
+): CallbackTrampPlan
+  ensures p ->
+  (p.ctpEmitDef <==> (targetIsCallbackUsed && (!isMultiCgu || targetIsLocalDef)))
+  && (p.ctpGlobalLinkage <==> (p.ctpEmitDef && isMultiCgu))
+  && (!targetIsCallbackUsed ==> (!p.ctpEmitDef && !p.ctpGlobalLinkage))
+  && ((isMultiCgu && !targetIsLocalDef) ==> (!p.ctpEmitDef && !p.ctpGlobalLinkage))
+  && ((isMultiCgu && targetIsLocalDef && targetIsCallbackUsed) ==> (p.ctpEmitDef && p.ctpGlobalLinkage))
+  = {
+    let emitDef = targetIsCallbackUsed && (!isMultiCgu || targetIsLocalDef);
+    CallbackTrampPlan {
+      ctpEmitDef: emitDef,
+      ctpGlobalLinkage: emitDef && isMultiCgu,
+    }
+  }
+
+def collectTermCallbackTargets(prog: CoreProgram, tm: TaggedTerm, outRev: Cell (List String)): Void = {
+  match tm.tnode {
+    TmApplyDir(vd, Cons(a0, _)) ->
+      if (vd.vname == "cFnPtrTyped" || match lookupBuiltinId(vd.vname) { Some(BiCFnPtrTyped) -> true, _ -> false }) {
+        match a0.tnode {
+          TmLit(LitStr(targetName)) ->
+            if (!prog.coreExterns.has(targetName) && prog.coreFns.has(targetName)) {
+              outRev <- Cons(targetName, @outRev)
+            },
+          _ -> (),
+        }
+      },
+    _ -> (),
+  };
+  eachChild(tm, c -> collectTermCallbackTargets(prog, c, outRev))
+}
+
+/// Scan the whole `CoreProgram` once and return the sorted unique list of Sidra function names
+/// whose address is taken via `fnPtrTyped` (excluding `extern` C symbols).
+pub def collectNativeCallbackTargets(prog: CoreProgram): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  prog.coreFnNames.forEach((fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> collectTermCallbackTargets(prog, fd.fnBody, outRev),
+      None -> (),
+    }
+  );
+  prog.coreGlobals.forEach((gv: GlobalValDef) ->
+    collectTermCallbackTargets(prog, gv.gvInit, outRev)
+  );
+  sortUniqueStrings((@outRev).listRev())
+}
+
+/// True iff any function or global initializer synthesizes a Sidra C callback trampoline.
+pub def programHasNativeCallbacks(prog: CoreProgram): Bool =
+  match collectNativeCallbackTargets(prog) {
+    Nil -> false,
+    _ -> true,
+  }
+
+def programHasCliExports(prog: CoreProgram, cliExports: List String): Bool =
+  match cliExports {
+    Nil -> false,
+    _ -> {
+      let cExportSymSet = mapNew();
+      prog.coreCExports.forEach(((_sidraFn, cSym)) -> cExportSymSet.insert(cSym, true));
+      let cliExpSet = mapNew();
+      cliExports.forEach(e -> cliExpSet.insert(e, true));
+      let found = cell false;
+      prog.coreFnNames.forEach(fnm -> {
+        let pubNm = stripRootExportPrefix(fnm);
+        if (fnm != "main" && !cExportSymSet.has(pubNm) && (cliExpSet.has(fnm) || cliExpSet.has(pubNm))) {
+          found <- true
+        }
+      });
+      @found
+    },
+  }
+
+/// Build the shared program-level boot dependency summary consumed identically by
+/// `lowerCoreToLirEx` and `computeNativeCguBucketKey`.
+pub def buildNativeBootDepSummary(
+  prog: CoreProgram,
+  opts: NativeEmitOpts,
+  isMultiCgu: Bool,
+  hasAnyCallback: Bool
+): NativeBootDepSummary = NativeBootDepSummary {
+  nbdsIsMultiCgu: isMultiCgu,
+  nbdsHasGlobalsInit: match prog.coreGlobals { Nil -> false, _ -> true },
+  nbdsHasCtors: match prog.coreCtors { Nil -> false, _ -> true },
+  nbdsHasCExports: match prog.coreCExports { Nil -> false, _ -> true },
+  nbdsHasCliExports: programHasCliExports(prog, opts.neoExports),
+  nbdsNoMain: opts.neoNoMain,
+  nbdsHasAnyCallback: hasAnyCallback,
+}
+
+pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirModule String = {
+  let layout = newLayoutEnvFromCoreProgram(prog, false);
+  let (isMultiCgu, isBootUnit, targetFnNames) = match opts.neoCguUnitOpt {
+    None -> (false, true, prog.coreFnNames),
+    Some(unit) -> (true, unit.ncuIsBoot, unit.ncuFns),
+  };
+  let cbTargets = collectNativeCallbackTargets(prog);
+  let cbTargetSet = mapNew();
+  cbTargets.forEach(t -> cbTargetSet.insert(t, true));
+  let hasAnyCallbackProg = match cbTargets { Nil -> false, _ -> true };
+  let bootDep = buildNativeBootDepSummary(prog, opts, isMultiCgu, hasAnyCallbackProg);
+  let preModInitPlan = planNativeModInitVisibility(bootDep, false);
+  let mc = LowerModCtx {
+    lmProg: prog,
+    lmLayout: layout,
+    lmIsMultiCgu: isMultiCgu,
+    lmModInitPlan: preModInitPlan,
+    lmRcKindMemo: mapNew(),
+    lmRcReachMutMemo: mapNew(),
+    lmRcMayCycleMemo: mapNew(),
+    lmFnSymMap: mapNew(),
+    lmUsedSyms: mapNew(),
+    lmStrPool: mapNew(),
+    lmNullaryPool: mapNew(),
+    lmStaticClsPool: mapNew(),
+    lmSynthRunnerPool: mapNew(),
+    lmGlobalSymMap: mapNew(),
+    lmGlobalTyMap: mapNew(),
+    lmConstsRev: cell Nil,
+    lmDataRev: cell Nil,
+    lmSynthFnsRev: cell Nil,
+    lmRcDescsRev: cell Nil,
+    lmRcDescKeyMap: mapNew(),
+    lmSymSeq: cell 0,
+    lmErr: cell None,
+  };
+
+  withLirMod(mc, () -> {
+    prog.coreGlobals.forEach((gv: GlobalValDef) -> {
+      let _ = allocGlobalSlotEx(gv.gvName, aggWordCount(gv.gvTy) * 8, isBootUnit);
+      mc.lmGlobalTyMap.insert(gv.gvName, gv.gvTy)
+    });
+
+    if (!isMultiCgu) {
+      prog.coreFnNames.forEach(fnm -> { let _ = allocUniqueFnSym(fnm); () })
+    };
+
+    let fnsRev: Cell (List LirFn) = cell Nil;
+    targetFnNames.forEach(fnm ->
+      match prog.coreFns.get(fnm) {
+        Some(fd) -> {
+          fnsRev <- Cons(lowerFunDef(fd), @fnsRev);
+          let cbPlan = planCallbackTrampolineEmission(isMultiCgu, true, cbTargetSet.has(fnm));
+          if (cbPlan.ctpEmitDef) {
+            match lowerCAbiWrapperEx(fnm, canonicalCbTrampSym(fnm), cbPlan.ctpGlobalLinkage, mc.lmModInitPlan.nmipWorkerCanRefInitOnce) {
+              Some(cbFn) -> fnsRev <- Cons(cbFn, @fnsRev),
+              None -> (),
+            }
+          }
+        },
+        None -> (),
+      }
+    );
+
+    let hasGlobalsInit = if (isBootUnit) {
+      match lowerGlobalsInitFn() {
+        Some(gfn) -> { fnsRev <- Cons(gfn, @fnsRev); true },
+        None -> false,
+      }
+    } else false;
+
+    if (isBootUnit) {
+      let cExportSymSet = mapNew();
+      prog.coreCExports.forEach(((sidraFn, cSym)) -> {
+        cExportSymSet.insert(cSym, true);
+        match lowerCExportWrapper(sidraFn, cSym) {
+          Some(wfn) -> fnsRev <- Cons(wfn, @fnsRev),
+          None -> (),
+        }
+      });
+
+      // Emit `--export <fn>` C host entry wrappers (skipping symbols already exported via `pub extern`).
+      let cliExpSet = mapNew();
+      opts.neoExports.forEach(e -> cliExpSet.insert(e, true));
+      prog.coreFnNames.forEach(fnm -> {
+        let pubNm = stripRootExportPrefix(fnm);
+        if (fnm != "main" && !cExportSymSet.has(pubNm) && (cliExpSet.has(fnm) || cliExpSet.has(pubNm))) {
+          match lowerCExportWrapper(fnm, pubNm) {
+            Some(wfn) -> fnsRev <- Cons(wfn, @fnsRev),
+            None -> (),
+          }
+        }
+      })
+    };
+
+    let descs = (@mc.lmRcDescsRev).listRev();
+    let descTableOpt = match descs {
+      Nil -> None,
+      _ -> {
+        let tblSym = "L$sdr_rc_desc_table";
+        let entries = descs.map((e: NativeDescEntry) -> (e.ndeDropSym, e.ndeVisitSym, e.ndeBytes));
+        mc.lmDataRev <- Cons(LdiRcDescTable(tblSym, entries), @mc.lmDataRev);
+        Some((tblSym, descs.len()))
+      },
+    };
+
+    let initFuncsRev: Cell (List String) = cell Nil;
+    if (isMultiCgu) {
+      match descTableOpt {
+        Some((tblSym, nDescs)) -> {
+          let (rcBodyFn, rcOnceFn) = emitCguDynRcInitFns(tblSym, nDescs);
+          fnsRev <- Cons(rcBodyFn, @fnsRev);
+          fnsRev <- Cons(rcOnceFn, @fnsRev);
+          initFuncsRev <- Cons("__sdr_ncgu_rc_init_once", @initFuncsRev)
+        },
+        None -> (),
+      }
+    };
+
+    if (isBootUnit) {
+      let staticDescOpt = if (isMultiCgu) None else descTableOpt;
+      let hasStaticDescs = match staticDescOpt { Some(_) -> true, None -> false };
+      let bootPlan = planNativeModInitVisibility(bootDep, hasStaticDescs);
+      if (bootPlan.nmipEmitInitOnce) {
+        let (bodyFn, onceFn) = emitModInitOnceFns(
+          staticDescOpt, bootPlan.nmipEnableMtActive, hasGlobalsInit, bootPlan.nmipExportInitOnce
+        );
+        fnsRev <- Cons(bodyFn, @fnsRev);
+        fnsRev <- Cons(onceFn, @fnsRev);
+        if (bootPlan.nmipRegisterModInit) {
+          initFuncsRev <- Cons("__sdr_ninit_once", @initFuncsRev)
+        }
+      };
+
+      let mainFdOpt = match prog.coreFns.get("main") {
+        Some(fd) -> Some(fd),
+        None -> prog.coreFns.get("$root.main"),
+      };
+      if (opts.neoNoMain) {
+        emitNativeCustomBootFns(mainFdOpt, opts.neoBootSymOpt, bootPlan.nmipEmitInitOnce).forEach(bf -> fnsRev <- Cons(bf, @fnsRev))
+      } else match mainFdOpt {
+        Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mfd, bootPlan.nmipCallInitInMainAfterArgs), @fnsRev),
+        None -> setLowerErr("native backend requires a 'main' entry function (or pass '--no-main')"),
+      }
+    };
+
+    match @mc.lmErr {
+      Some(err) -> Err(err),
+      None -> Ok(LirModule {
+        lmFns: listAppend((@mc.lmSynthFnsRev).listRev(), (@fnsRev).listRev()),
+        lmConsts: (@mc.lmConstsRev).listRev(),
+        lmData: (@mc.lmDataRev).listRev(),
+        lmInitFuncs: (@initFuncsRev).listRev(),
+      }),
+    }
+  })
+}
+
+pub def lowerCoreToLir(prog: CoreProgram): Result LirModule String =
+  lowerCoreToLirEx(prog, defaultNativeEmitOpts())

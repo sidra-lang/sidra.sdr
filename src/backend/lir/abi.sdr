@@ -1,0 +1,680 @@
+// Verified C ABI / Niche / GC Handle Decision Kernels & Type Layout Helpers (`backend.lir.abi`)
+//
+// Single source of truth for native backend ABI classification, null-niche sentinel
+// checks, GC handle boxing decisions, and stack-aggregate field layout/loading/storing.
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.map.{mapGet as get}
+use ast.{Type, TyVoid, TyCon, TyTuple, TyComp}
+use infer.{VariantInfo, buildPairMap}
+use core.layout.{
+  UnboxedAdtSpec, UaZst, UaTransparent, UaNullNiche, UaEnum, UaStruct,
+  unboxedAdtSpecIn, nullableBoxedAdtSpecIn, unwrapTransparentTypeIn, typeSizeAndAlignIn
+}
+use core.rc.classify.{RcTypeKind, RtkNone, classifyRcTypeKindIn, typeMayFormCycleIn}
+use codegen.shared.{eachZippedIndexed, isVoidTy, tyConName, substTypeList, extractAdtNameAndArgs, findVariantByTag, parseSimdShape}
+use backend.lir.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
+  LoadWidth, Lw64, LwF32, LwF64,
+  IntBinOp, IbAdd, IbSub,
+  IntCmpCond, IcNe, IcUGe,
+  LirInst, LiLoad, LiStore,
+  NativeAdtRepr, NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild, curMod,
+  freshVReg, emit, emitStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp, emitCopyWords
+}
+
+// ============================================================================
+// 1. Verified C ABI, Null-Niche & GC Handle Decision Kernels
+// ============================================================================
+
+/// Native C FFI ABI type classification.
+pub data NativeCAbiKind {
+  CakVoid,
+  CakInt64,
+  CakInt32,
+  CakBool,
+  CakChar,
+  CakFloat64,
+  CakFloat32,
+  CakPtr,
+  CakOptionPtr,
+  CakString,
+  CakForeignPtr,
+  CakBytes,
+  CakCStruct,
+  CakCellOut,
+  CakCFnPtr,
+  CakUnsupported,
+} : Eq
+
+/// Pure C FFI ABI eligibility matrix:
+/// allows scalars, pointers, strings, `ForeignPtr`, `CFnPtr`, by-value `extern data`
+/// C structs/HFAs, plus `Bytes` and `Cell` out-params (as parameters only), and rejects
+/// unsupported kinds fail-closed.
+pub verified def nativeCAbiKindAllowed(kind: NativeCAbiKind, isParam: Bool): Bool
+  ensures ok ->
+  (kind == CakUnsupported ==> !ok)
+  && (kind == CakVoid ==> (ok <==> !isParam))
+  && (kind == CakBytes ==> (ok <==> isParam))
+  && (kind == CakCellOut ==> (ok <==> isParam))
+  && ((kind != CakUnsupported && kind != CakVoid && kind != CakBytes && kind != CakCellOut) ==> ok)
+  = match kind {
+    CakUnsupported -> false,
+    CakVoid -> !isParam,
+    CakBytes -> isParam,
+    CakCellOut -> isParam,
+    _ -> true,
+  }
+
+/// AAPCS64 (Darwin ARM64) composite (`extern data` C struct) ABI classification.
+pub data Aapcs64AggClass {
+  AacIntRegs(Int, Int), // (nGpRegs: 1|2, byteSz: 0..16)
+  AacHfaF64(Int), // (count: 1..4) -> d0..d(count-1)
+  AacHfaF32(Int), // (count: 1..4) -> s0..s(count-1)
+  AacIndirect(Int, Int), // (byteSz, align) -> indirect pointer param / x8 sret return
+} : Eq
+
+/// Homogeneous Floating-point Aggregate (HFA) leaf summary (`kind`: `0=empty, 1=f64, 2=f32, 3=non-hfa`).
+pub data HfaLeafSummary {
+  hlsCount: Int,
+  hlsKind: Int,
+} : Eq
+
+/// Verified leaf-merging recurrence for AAPCS64 HFA classification over nested `extern data` structs.
+/// Preserves exact leaf count (capped at 5 to detect the 4/5 HFA cutoff cleanly), marks any
+/// mixed leaf types (`f64` + `f32` or float + integer) as non-HFA (`kind = 3`), and saturates
+/// non-HFA summaries monotonically.
+pub verified def mergeAapcs64LeafSummary(
+  accCount: Int,
+  accKind: Int,
+  leafKind: Int
+): HfaLeafSummary
+  requires 0 <= accCount && accCount <= 5
+  requires 0 <= accKind && accKind <= 3
+  requires(accCount == 0) <==> (accKind == 0)
+  requires 1 <= leafKind && leafKind <= 3
+  ensures s ->
+  (s.hlsCount == (if (accCount < 5) accCount + 1 else 5))
+  && (1 <= s.hlsCount && s.hlsCount <= 5)
+  && (1 <= s.hlsKind && s.hlsKind <= 3)
+  && ((accKind == 0) ==> (s.hlsKind == leafKind))
+  && ((accKind != 0 && accKind == leafKind && leafKind != 3) ==> (s.hlsKind == leafKind))
+  && ((accKind == 3 || leafKind == 3 || (accKind != 0 && accKind != leafKind)) ==> (s.hlsKind == 3))
+  = {
+    let nxtCount = if (accCount < 5) accCount + 1 else 5;
+    let nxtKind =
+      if (accKind == 0) leafKind
+      else if (accKind == leafKind && leafKind != 3) leafKind
+      else 3;
+    HfaLeafSummary { hlsCount: nxtCount, hlsKind: nxtKind }
+  }
+
+pub data CStructFieldLayout {
+  csflOff: Int,
+  csflNext: Int,
+} : Eq
+
+/// Verified C struct field offset alignment recurrence shared by `emitPackSidraToCBuf` and
+/// `emitUnpackCBufToSidra`: aligns `curOff` up to power-of-two `fieldAlign` (`1|2|4|8|16`)
+/// and advances monotonically by `fieldSize`.
+pub verified def cStructFieldStep(curOff: Int, fieldSize: Int, fieldAlign: Int): CStructFieldLayout
+  requires 0 <= curOff && curOff <= 1048576
+  requires 0 <= fieldSize && fieldSize <= 1048576
+  requires fieldAlign == 1 || fieldAlign == 2 || fieldAlign == 4 || fieldAlign == 8 || fieldAlign == 16
+  ensures r ->
+  r.csflOff >= curOff
+  && r.csflOff - curOff < fieldAlign
+  && (r.csflOff & (fieldAlign - 1)) == 0
+  && r.csflNext == r.csflOff + fieldSize
+  && r.csflNext >= r.csflOff
+  = {
+    let aligned = (curOff + fieldAlign - 1) & (0 - fieldAlign);
+    CStructFieldLayout { csflOff: aligned, csflNext: aligned + fieldSize }
+  }
+
+/// Verified AAPCS64 composite classification kernel:
+///   - 1..4 homogeneous `double` leaves with exact packed size `leafCount * 8` -> `AacHfaF64(leafCount)`.
+///   - 1..4 homogeneous `float` leaves with exact packed size `leafCount * 4`  -> `AacHfaF32(leafCount)`.
+///   - Non-HFA composite `<= 16B` -> `AacIntRegs(1|2, byteSz)` (`x0[, x1]`).
+///   - Non-HFA composite `> 16B`  -> `AacIndirect(byteSz, align)` (indirect pointer / `x8` sret).
+pub verified def classifyAapcs64Struct(
+  byteSz: Int,
+  align: Int,
+  leafCount: Int,
+  allF64: Bool,
+  allF32: Bool
+): Aapcs64AggClass
+  requires 0 <= byteSz && byteSz <= 1048576
+  requires 1 <= align && align <= 64
+  requires 0 <= leafCount && leafCount <= 65536
+  requires !(allF64 && allF32)
+  requires(allF64 || allF32) ==> (leafCount >= 1)
+  ensures cls ->
+  ((leafCount >= 1 && leafCount <= 4 && allF64 && byteSz == leafCount * 8) <==> (cls == AacHfaF64(leafCount)))
+  && ((leafCount >= 1 && leafCount <= 4 && allF32 && byteSz == leafCount * 4) <==> (cls == AacHfaF32(leafCount)))
+  && ((!(leafCount >= 1 && leafCount <= 4 && ((allF64 && byteSz == leafCount * 8) || (allF32 && byteSz == leafCount * 4))) && byteSz <= 8) ==> (cls == AacIntRegs(1, byteSz)))
+  && ((!(leafCount >= 1 && leafCount <= 4 && ((allF64 && byteSz == leafCount * 8) || (allF32 && byteSz == leafCount * 4))) && byteSz > 8 && byteSz <= 16) ==> (cls == AacIntRegs(2, byteSz)))
+  && ((!(leafCount >= 1 && leafCount <= 4 && ((allF64 && byteSz == leafCount * 8) || (allF32 && byteSz == leafCount * 4))) && byteSz > 16) ==> (cls == AacIndirect(byteSz, align)))
+  = if (leafCount >= 1 && leafCount <= 4 && allF64 && byteSz == leafCount * 8) AacHfaF64(leafCount)
+  else if (leafCount >= 1 && leafCount <= 4 && allF32 && byteSz == leafCount * 4) AacHfaF32(leafCount)
+  else if (byteSz <= 8) AacIntRegs(1, byteSz)
+  else if (byteSz <= 16) AacIntRegs(2, byteSz)
+  else AacIndirect(byteSz, align)
+
+/// Unified `Cell T` payload storage mode shared identically by Sidra (`cell`, `@c`, `c <- v`)
+/// and C FFI out-parameters (`Cell T` -> `T *`).
+/// Every C-compatible non-RC payload (`Int64`, `Float64`, `Ptr`, `Option Ptr`, `CFnPtr`, `Int32`,
+/// `Float32`, `Bool`, `Char`, and non-RC `extern data` structs) is stored directly in its native
+/// C ABI memory layout inside the `Cell` payload, eliminating out-param staging/writeback and
+/// guaranteeing real-time shared state across C, Sidra, aliased parameters, and reentrant callbacks.
+pub data CellStorageMode {
+  CsmScalar64,
+  CsmScalarI32,
+  CsmScalarF32,
+  CsmScalarBool,
+  CsmScalarChar,
+  CsmPackedCStruct,
+  CsmSidraInline,
+} : Eq
+
+pub data CellStoragePlan {
+  cspMode: CellStorageMode,
+  cspAllocBytes: Int,
+  cspZeroInit: Bool,
+  cspDirectCOutPtr: Bool,
+} : Eq
+
+/// Verified `Cell T` storage & C out-parameter eligibility kernel.
+pub verified def planCellStorageLayout(
+  innerKind: NativeCAbiKind,
+  innerHasRc: Bool,
+  cStructBytes: Int,
+  sidraWords: Int
+): CellStoragePlan
+  requires cStructBytes >= 0 && cStructBytes <= 65536
+  requires sidraWords >= 1 && sidraWords <= 8192
+  requires innerKind == CakCStruct ==> cStructBytes >= 1
+  ensures p ->
+  p.cspAllocBytes >= 8
+  && (p.cspAllocBytes & 7) == 0
+  && ((innerKind == CakInt32 && !innerHasRc) <==> (p.cspMode == CsmScalarI32 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakFloat32 && !innerHasRc) <==> (p.cspMode == CsmScalarF32 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakBool && !innerHasRc) <==> (p.cspMode == CsmScalarBool && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakChar && !innerHasRc) <==> (p.cspMode == CsmScalarChar && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakCStruct && !innerHasRc) <==> (
+    p.cspMode == CsmPackedCStruct
+    && p.cspAllocBytes >= cStructBytes
+    && p.cspAllocBytes - cStructBytes < 8
+    && p.cspZeroInit
+    && p.cspDirectCOutPtr
+  ))
+  && (((innerKind == CakInt64 || innerKind == CakFloat64 || innerKind == CakPtr || innerKind == CakOptionPtr || innerKind == CakCFnPtr) && !innerHasRc) <==> (
+    p.cspMode == CsmScalar64 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr
+  ))
+  && (innerHasRc ==> (p.cspMode == CsmSidraInline && p.cspAllocBytes == sidraWords * 8 && !p.cspZeroInit && !p.cspDirectCOutPtr))
+  && (p.cspDirectCOutPtr <==> (p.cspMode != CsmSidraInline))
+  && ((p.cspMode == CsmSidraInline) ==> (p.cspAllocBytes == sidraWords * 8 && !p.cspZeroInit && !p.cspDirectCOutPtr))
+  = if (innerHasRc) {
+    CellStoragePlan { cspMode: CsmSidraInline, cspAllocBytes: sidraWords * 8, cspZeroInit: false, cspDirectCOutPtr: false }
+  } else match innerKind {
+    CakInt64 -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakFloat64 -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakOptionPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakCFnPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakInt32 -> CellStoragePlan { cspMode: CsmScalarI32, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakFloat32 -> CellStoragePlan { cspMode: CsmScalarF32, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakBool -> CellStoragePlan { cspMode: CsmScalarBool, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakChar -> CellStoragePlan { cspMode: CsmScalarChar, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakCStruct -> {
+      let aligned = (cStructBytes + 7) & (0 - 8);
+      let allocSz = if (aligned < 8) 8 else aligned;
+      CellStoragePlan { cspMode: CsmPackedCStruct, cspAllocBytes: allocSz, cspZeroInit: true, cspDirectCOutPtr: true }
+    },
+    _ -> CellStoragePlan { cspMode: CsmSidraInline, cspAllocBytes: sidraWords * 8, cspZeroInit: false, cspDirectCOutPtr: false },
+  }
+
+/// Pure null-niche runtime check strategy selector, matching `codegen.emitNichePtrIsPayload`.
+pub data NicheCheckKind {
+  NckSingleSentinel,
+  NckZeroBasedRange,
+  NckShiftedRange,
+} : Eq
+
+pub verified def selectNicheCheckKind(sentCount: Int, nicheBase: Int): NicheCheckKind
+  requires 1 <= sentCount && sentCount <= 16
+  requires 0 <= nicheBase && nicheBase <= 16
+  ensures k ->
+  ((sentCount == 1) <==> (k == NckSingleSentinel))
+  && ((sentCount > 1 && nicheBase == 0) <==> (k == NckZeroBasedRange))
+  && ((sentCount > 1 && nicheBase > 0) <==> (k == NckShiftedRange))
+  = if (sentCount == 1) NckSingleSentinel
+  else if (nicheBase == 0) NckZeroBasedRange
+  else NckShiftedRange
+
+/// Pure GC handle boxing predicate shared by `gcPin`, `gcDeref`, and `__gcUnboxHandlePtr`
+/// (`tryDeref`): direct non-null heap RC pointers are pinned directly via `rc_pin`;
+/// scalars, `Void`, nullable pointers, and unboxed aggregates use an owned RC wrapper box.
+pub verified def gcHandleNeedsBox(isHeapPtr: Bool, isNullable: Bool, isVoid: Bool): Bool
+  ensures needsBox ->
+  (isVoid ==> needsBox)
+  && (isNullable ==> needsBox)
+  && (!isHeapPtr ==> needsBox)
+  && ((isHeapPtr && !isNullable && !isVoid) ==> !needsBox)
+  && (needsBox <==> (!isHeapPtr || isNullable || isVoid))
+  = !isHeapPtr || isNullable || isVoid
+
+/// Unified C FFI argument marshaling action.
+pub data NativeFfiArgMarshal {
+  FfmDirect,
+  FfmStrToCStr,
+  FfmForeignPtrRaw,
+  FfmBytesRawBuf,
+  FfmCStructByVal,
+  FfmCellOutPtr,
+  FfmReject,
+} : Eq
+
+/// Single-source C FFI argument marshaling decision aligning with LLVM's `(expected, actual)`
+/// extern lowering (`src/codegen.sdr`).
+pub verified def classifyNativeFfiArgMarshal(
+  expKind: NativeCAbiKind,
+  actKind: NativeCAbiKind,
+  isForeignBoxLink: Bool
+): NativeFfiArgMarshal
+  ensures m ->
+  ((!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) ==> m == FfmReject)
+  && ((expKind == CakCStruct && actKind == CakCStruct) ==> m == FfmCStructByVal)
+  && ((expKind == CakCStruct && actKind != CakCStruct) ==> m == FfmReject)
+  && ((expKind != CakCStruct && actKind == CakCStruct) ==> m == FfmReject)
+  && ((expKind == CakCellOut && actKind == CakCellOut) ==> m == FfmCellOutPtr)
+  && ((expKind == CakCellOut && actKind != CakCellOut) ==> m == FfmReject)
+  && ((expKind != CakCellOut && actKind == CakCellOut) ==> m == FfmReject)
+  && ((expKind == CakPtr && actKind == CakForeignPtr) ==> m == FfmForeignPtrRaw)
+  && ((expKind == CakOptionPtr && actKind == CakForeignPtr) ==> m == FfmForeignPtrRaw)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && isForeignBoxLink) ==> m == FfmDirect)
+  && ((expKind == CakForeignPtr && actKind == CakForeignPtr && !isForeignBoxLink) ==> m == FfmForeignPtrRaw)
+  && (((expKind == CakBytes || (expKind == CakPtr && actKind == CakBytes) || (expKind == CakOptionPtr && actKind == CakBytes)) && nativeCAbiKindAllowed(actKind, true) && actKind != CakCStruct && actKind != CakCellOut) ==> m == FfmBytesRawBuf)
+  && (((expKind == CakString || (expKind == CakPtr && actKind == CakString) || (expKind == CakOptionPtr && actKind == CakString)) && nativeCAbiKindAllowed(actKind, true) && actKind != CakCStruct && actKind != CakCellOut) ==> m == FfmStrToCStr)
+  && (((expKind == CakPtr || expKind == CakOptionPtr) && (actKind == CakPtr || actKind == CakOptionPtr)) ==> m == FfmDirect)
+  && ((nativeCAbiKindAllowed(expKind, true) && nativeCAbiKindAllowed(actKind, true)
+    && expKind != CakBytes && expKind != CakString && expKind != CakPtr && expKind != CakOptionPtr && expKind != CakForeignPtr && expKind != CakCStruct && expKind != CakCellOut
+    && actKind != CakCStruct && actKind != CakCellOut) ==> m == FfmDirect)
+  = if (!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) FfmReject
+  else match (expKind, actKind) {
+    (CakCStruct, CakCStruct) -> FfmCStructByVal,
+    (CakCStruct, _) -> FfmReject,
+    (_, CakCStruct) -> FfmReject,
+    (CakCellOut, CakCellOut) -> FfmCellOutPtr,
+    (CakCellOut, _) -> FfmReject,
+    (_, CakCellOut) -> FfmReject,
+    (CakPtr, CakForeignPtr) -> FfmForeignPtrRaw,
+    (CakOptionPtr, CakForeignPtr) -> FfmForeignPtrRaw,
+    (CakForeignPtr, CakForeignPtr) -> if (isForeignBoxLink) FfmDirect else FfmForeignPtrRaw,
+    (CakBytes, _) -> FfmBytesRawBuf,
+    (CakPtr, CakBytes) -> FfmBytesRawBuf,
+    (CakOptionPtr, CakBytes) -> FfmBytesRawBuf,
+    (CakString, _) -> FfmStrToCStr,
+    (CakPtr, CakString) -> FfmStrToCStr,
+    (CakOptionPtr, CakString) -> FfmStrToCStr,
+    _ -> FfmDirect,
+  }
+
+// ============================================================================
+// 2. Type Classification, Stack-Aggregate Layout & Inline Accessors
+// ============================================================================
+
+pub def unwrapTy(ty: Type): Type / LirMod =
+  unwrapTransparentTypeIn(curMod().lmLayout, ty)
+
+pub def regClassOfTy(ty: Type): RegClass / LirMod =
+  match unwrapTy(ty) {
+    TyCon("Float") -> RcFp64,
+    TyCon("Float32") -> RcFp32,
+    _ -> RcGp,
+  }
+
+pub def slotLoadWidthOfTy(ty: Type): LoadWidth / LirMod =
+  match regClassOfTy(ty) {
+    RcFp64 -> LwF64,
+    RcFp32 -> LwF32,
+    RcGp -> Lw64,
+  }
+
+pub def isInt32Ty(ty: Type): Bool / LirMod =
+  match unwrapTy(ty) { TyCon("Int32") -> true, _ -> false }
+
+pub def isFloat64Ty(ty: Type): Bool / LirMod =
+  match unwrapTy(ty) { TyCon("Float") -> true, _ -> false }
+
+pub def isFloat32Ty(ty: Type): Bool / LirMod =
+  match unwrapTy(ty) { TyCon("Float32") -> true, _ -> false }
+
+pub def isStringTy(ty: Type): Bool / LirMod =
+  match unwrapTy(ty) { TyCon("String") -> true, _ -> false }
+
+pub def rcKindOf(ty: Type): RcTypeKind / LirMod = {
+  let mc = curMod();
+  classifyRcTypeKindIn(mc.lmLayout, mc.lmProg.coreAdtReg, mc.lmRcKindMemo, ty)
+}
+
+pub def rcMayCycleOf(ty: Type): Bool / LirMod = {
+  let mc = curMod();
+  typeMayFormCycleIn(mc.lmLayout, mc.lmProg.coreAdtReg, mc.lmRcReachMutMemo, mc.lmRcMayCycleMemo, ty)
+}
+
+pub def resolveAdtRepr(ty: Type): Option NativeAdtRepr / LirMod = {
+  let mc = curMod();
+  match unboxedAdtSpecIn(mc.lmLayout, ty) {
+    Some(spec) -> match spec.uaKind {
+      UaZst -> Some(NarZst),
+      UaTransparent -> Some(NarTransparent(unwrapTransparentTypeIn(mc.lmLayout, ty))),
+      UaEnum -> Some(NarEnum),
+      UaNullNiche -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        let payTy = match mc.lmProg.coreAdtReg.get(adtName) {
+          Some(ai) -> match findVariantByTag(ai.variants, spec.uaSomeTag) {
+            Some(vi) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              match substTypeList(vi.fieldTypes, sub) {
+                Cons(ft, _) -> ft,
+                Nil -> TyVoid,
+              }
+            },
+            None -> TyVoid,
+          },
+          None -> TyVoid,
+        };
+        Some(NarNullNiche(spec, payTy))
+      },
+      UaStruct -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mc.lmProg.coreAdtReg.get(adtName) {
+          Some(ai) -> match ai.variants {
+            Cons(vi, Nil) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              Some(NarSingleStruct(substTypeList(vi.fieldTypes, sub), false))
+            },
+            _ -> Some(NarTagged(ai, targs, false)),
+          },
+          None -> None,
+        }
+      },
+      _ -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mc.lmProg.coreAdtReg.get(adtName) {
+          Some(ai) -> Some(NarTagged(ai, targs, false)),
+          None -> None,
+        }
+      },
+    },
+    None -> match nullableBoxedAdtSpecIn(mc.lmLayout, ty) {
+      Some(nb) -> Some(NarNullableBoxed(nb)),
+      None -> {
+        let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, ty, "");
+        match mc.lmProg.coreAdtReg.get(adtName) {
+          Some(ai) -> match ai.variants {
+            Cons(vi, Nil) -> {
+              let sub = buildPairMap(ai.typeParams, targs);
+              Some(NarSingleStruct(substTypeList(vi.fieldTypes, sub), true))
+            },
+            _ -> Some(NarTagged(ai, targs, true)),
+          },
+          None -> None,
+        }
+      },
+    },
+  }
+}
+
+/// True iff `ty` is an unboxed multi-word aggregate stored in a static stack slot
+/// (or inline inside a parent container) and returned via hidden `sret` pointer.
+pub def isStackAggTy(ty: Type): Bool / LirMod =
+  match unwrapTy(ty) {
+    TyTuple(es) -> match es { Nil -> false, Cons(_, _) -> true },
+    u -> match parseSimdShape(u) {
+      Some(_) -> true,
+      None -> match resolveAdtRepr(u) {
+        Some(NarSingleStruct(ftys, false)) -> match ftys { Nil -> false, Cons(_, _) -> true },
+        Some(NarTagged(_, _, false)) -> true,
+        _ -> false,
+      },
+    },
+  }
+
+/// Number of 8-byte words required to store `ty` inline (`1` for scalars/pointers/enums).
+pub def aggWordCount(ty: Type): Int / LirMod =
+  match unwrapTy(ty) {
+    TyTuple(es) -> {
+      let tot = cell 0;
+      es.forEach(e -> tot <- @tot + aggWordCount(e));
+      if (@tot < 1) 1 else @tot
+    },
+    u -> match parseSimdShape(u) {
+      Some(sh) -> if (sh.ssTotalBytes >= 32) 4 else 2,
+      None -> match resolveAdtRepr(u) {
+        Some(NarSingleStruct(ftys, false)) -> {
+          let tot = cell 0;
+          ftys.forEach(ft -> tot <- @tot + aggWordCount(ft));
+          if (@tot < 1) 1 else @tot
+        },
+        Some(NarTagged(ai, targs, false)) -> {
+          let sub = buildPairMap(ai.typeParams, targs);
+          let maxPay = cell 0;
+          ai.variants.forEach((vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            let w = cell 0;
+            ftys.forEach(ft -> w <- @w + aggWordCount(ft));
+            if (@w > @maxPay) maxPay <- @w
+          });
+          1 + @maxPay
+        },
+        _ -> 1,
+      },
+    },
+  }
+
+pub def fieldListTotalWords(ftys: List Type): Int / LirMod = {
+  let tot = cell 0;
+  ftys.forEach(ft -> tot <- @tot + aggWordCount(ft));
+  @tot
+}
+
+pub def retClassOfTy(ty: Type): Option RegClass / LirMod =
+  if (isVoidTy(ty) || isStackAggTy(ty)) None
+  else match unboxedAdtSpecIn(curMod().lmLayout, ty) {
+    Some(spec) if (spec.uaKind == UaZst) -> None,
+    _ -> Some(regClassOfTy(ty)),
+  }
+
+pub def emitStoreFieldInline(valReg: Int, fieldTy: Type, basePtr: Int, byteOff: Int): Void / { LirMod, LirFnBuild } =
+  if (isStackAggTy(fieldTy)) {
+    let dst = if (byteOff == 0) basePtr else emitIntBin(IbAdd, basePtr, emitConstI64(byteOff), false);
+    emitCopyWords(dst, valReg, aggWordCount(fieldTy))
+  } else {
+    emit(LiStore(valReg, basePtr, byteOff, slotLoadWidthOfTy(fieldTy)))
+  }
+
+pub def emitLoadFieldInline(fieldTy: Type, basePtr: Int, byteOff: Int): Int / { LirMod, LirFnBuild } =
+  if (isStackAggTy(fieldTy)) {
+    let words = aggWordCount(fieldTy);
+    let dst = emitStackSlotAddr(words * 8);
+    let src = if (byteOff == 0) basePtr else emitIntBin(IbAdd, basePtr, emitConstI64(byteOff), false);
+    emitCopyWords(dst, src, words);
+    dst
+  } else {
+    let r = freshVReg(regClassOfTy(fieldTy));
+    emit(LiLoad(r, basePtr, byteOff, slotLoadWidthOfTy(fieldTy)));
+    r
+  }
+
+pub def emitStoreFieldList(ptr: Int, baseOff: Int, fvals: List Int, ftys: List Type): Void / { LirMod, LirFnBuild } = {
+  let curOff = cell baseOff;
+  eachZippedIndexed(fvals, ftys, (_i: Int, fv: Int, ft: Type) -> {
+    let off = @curOff;
+    emitStoreFieldInline(fv, ft, ptr, off);
+    curOff <- off + aggWordCount(ft) * 8
+  })
+}
+
+pub def emitNichePayloadCheck(spec: UnboxedAdtSpec, ptrReg: Int): Int / LirFnBuild = {
+  let nSents = spec.uaNullSentinels.len();
+  let effSents = if (nSents > 0) nSents else 1;
+  let base = spec.uaNicheBase;
+  match selectNicheCheckKind(effSents, base) {
+    NckSingleSentinel -> {
+      let s0 = match spec.uaNullSentinels { Cons((_, s), _) -> s, Nil -> base };
+      emitIntCmp(IcNe, ptrReg, emitConstI64(s0), false)
+    },
+    NckZeroBasedRange ->
+      emitIntCmp(IcUGe, ptrReg, emitConstI64(effSents), false),
+    NckShiftedRange -> {
+      let shifted = emitIntBin(IbSub, ptrReg, emitConstI64(base), false);
+      emitIntCmp(IcUGe, shifted, emitConstI64(effSents), false)
+    },
+  }
+}
+
+pub def isStdBytesAdt(name: String): Bool / LirMod =
+  name == "std.bytes.Bytes"
+  && match curMod().lmProg.coreAdtReg.get(name) {
+    Some(ai) -> match ai.variants {
+      Cons(vi, Nil) -> match vi.fieldTypes {
+        Cons(TyComp(TyCon("Cell"), TyCon("ForeignPtr")), _) -> true,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    None -> false,
+  }
+
+pub def stdBytesHasMetaField(): Bool / LirMod =
+  match curMod().lmProg.coreAdtReg.get("std.bytes.Bytes") {
+    Some(ai) -> match ai.variants {
+      Cons(vi, Nil) -> match vi.fieldTypes {
+        Cons(_, Cons(_, Cons(_, Cons(TyComp(TyCon("Cell"), TyCon("Int")), _)))) -> true,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    None -> false,
+  }
+
+pub def isCStructTy(ty: Type): Bool / LirMod = {
+  let u = unwrapTy(ty);
+  let nm = tyConName(u);
+  if (strLen(nm) == 0) false
+  else match curMod().lmProg.coreAdtReg.get(nm) {
+    Some(ai) -> ai.isCStruct,
+    None -> false,
+  }
+}
+
+pub def cStructSizeAlign(ty: Type): (Int, Int) / LirMod = {
+  let (sz, al, _) = typeSizeAndAlignIn(curMod().lmLayout, ty, 8);
+  (sz, if (al < 1) 1 else al)
+}
+
+def flattenCStructLeavesSummaryRec(ty: Type, cur: HfaLeafSummary): HfaLeafSummary / LirMod = {
+  let mc = curMod();
+  let u = unwrapTy(ty);
+  match u {
+    TyCon("Float") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 1),
+    TyCon("Float32") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 2),
+    TyCon("Int") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("Int64") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("Int32") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("Char") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("Bool") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("Ptr") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("ScopedPtr") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    TyCon("CFnPtr") -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+    _ -> {
+      let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, u, "");
+      match mc.lmProg.coreAdtReg.get(adtName) {
+        Some(ai) if (ai.isCStruct) -> match ai.variants {
+          Cons(vi, Nil) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            let st = cell cur;
+            substTypeList(vi.fieldTypes, sub).forEach(ft ->
+              st <- flattenCStructLeavesSummaryRec(ft, @st)
+            );
+            @st
+          },
+          _ -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+        },
+        _ -> mergeAapcs64LeafSummary(cur.hlsCount, cur.hlsKind, 3),
+      }
+    },
+  }
+}
+
+pub def classifyAapcs64CStructTy(ty: Type): Aapcs64AggClass / LirMod = {
+  let (sz, al) = cStructSizeAlign(ty);
+  let summary =
+    if (sz <= 32) flattenCStructLeavesSummaryRec(ty, HfaLeafSummary { hlsCount: 0, hlsKind: 0 })
+    else HfaLeafSummary { hlsCount: 5, hlsKind: 3 };
+  let allF64 = summary.hlsCount >= 1 && summary.hlsKind == 1;
+  let allF32 = summary.hlsCount >= 1 && summary.hlsKind == 2;
+  classifyAapcs64Struct(sz, al, summary.hlsCount, allF64, allF32)
+}
+
+pub def classifyCAbiType(ty: Type): NativeCAbiKind / LirMod =
+  if (isVoidTy(ty)) CakVoid
+  else match unwrapTy(ty) {
+    TyVoid -> CakVoid,
+    TyCon("Int") -> CakInt64,
+    TyCon("Int64") -> CakInt64,
+    TyCon("Int32") -> CakInt32,
+    TyCon("Bool") -> CakBool,
+    TyCon("Char") -> CakChar,
+    TyCon("Float") -> CakFloat64,
+    TyCon("Float32") -> CakFloat32,
+    TyCon("Ptr") -> CakPtr,
+    TyCon("ScopedPtr") -> CakPtr,
+    TyCon("CFnPtr") -> CakCFnPtr,
+    TyComp(TyCon("CFnPtr"), _) -> CakCFnPtr,
+    TyCon("GCHandle") -> CakInt64,
+    TyCon("String") -> CakString,
+    TyCon("ForeignPtr") -> CakForeignPtr,
+    TyCon(n) if (isStdBytesAdt(n)) -> CakBytes,
+    TyComp(TyCon("Cell"), inner) ->
+      if (rcKindOf(inner) != RtkNone) CakUnsupported
+      else match classifyCAbiType(inner) {
+        CakInt64 -> CakCellOut,
+        CakInt32 -> CakCellOut,
+        CakBool -> CakCellOut,
+        CakChar -> CakCellOut,
+        CakFloat64 -> CakCellOut,
+        CakFloat32 -> CakCellOut,
+        CakPtr -> CakCellOut,
+        CakOptionPtr -> CakCellOut,
+        CakCFnPtr -> CakCellOut,
+        CakCStruct -> CakCellOut,
+        _ -> CakUnsupported,
+      },
+    TyComp(TyCon(optNm), inner) if (optNm == "std.option.Option" || optNm == "Option") ->
+      match unwrapTy(inner) {
+        TyCon("Ptr") -> CakOptionPtr,
+        TyCon("ScopedPtr") -> CakOptionPtr,
+        TyCon("CFnPtr") -> CakOptionPtr,
+        TyComp(TyCon("CFnPtr"), _) -> CakOptionPtr,
+        _ -> CakUnsupported,
+      },
+    u -> if (isCStructTy(u)) CakCStruct else CakUnsupported,
+  }
+
+pub def callArgKindForCAbi(k: NativeCAbiKind): CallArgKind = match k {
+  CakInt32 -> CakArgGp32,
+  CakBool -> CakArgGp8,
+  CakChar -> CakArgGp8,
+  CakFloat64 -> CakArgFp64,
+  CakFloat32 -> CakArgFp32,
+  _ -> CakArgGp64,
+}

@@ -439,9 +439,6 @@ for spec in \
     "emit_llvm|build --no-project --emit-llvm --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
     "freestanding|build --no-project --freestanding --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
     "target_js|build --no-project --target js --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
-    "no_main|build --no-project -c --no-main --backend=native -o $TMPDIR_P1/bad3.o $TMPDIR_P1/01_int_bitwise.sdr" \
-    "boot_sym|build --no-project -c --boot-sym customBoot --backend=native -o $TMPDIR_P1/bad4.o $TMPDIR_P1/01_int_bitwise.sdr" \
-    "export_cli|build --no-project -c --export main --backend=native -o $TMPDIR_P1/bad5.o $TMPDIR_P1/01_int_bitwise.sdr" \
     "run_script|run --backend=native $TMPDIR_P1/01_int_bitwise.sdr"
 do
     fname=${spec%%|*}
@@ -456,7 +453,7 @@ do
     fi
 done
 if [ "$FLAG_FAIL" -eq 0 ]; then
-    echo "[PASS] 11_cli_flag_rejection (9 unsupported flag combinations fail-fast)"
+    echo "[PASS] 11_cli_flag_rejection (6 unsupported flag combinations fail-fast)"
     PASS=$((PASS + 1))
 else
     FAIL=$((FAIL + 1))
@@ -502,23 +499,23 @@ clang "$TMPDIR_P1/12_nat.o" "$TMPDIR_P1/aux_abi.o" "$RUNTIME" -lm -o "$TMPDIR_P1
 "$TMPDIR_P1/12_llvm" > "$TMPDIR_P1/12_llvm.out"
 "$TMPDIR_P1/12_nat" > "$TMPDIR_P1/12_nat.out"
 
-cat > "$TMPDIR_P1/12_struct_fail.sdr" <<'EOF'
-extern data Pair { x: Float, y: Float }
-extern "sum_pair" def sumPair(p: Pair): Float
-def main(): Int = floatToInt(sumPair(Pair { x: 3.0, y: 4.0 }))
+cat > "$TMPDIR_P1/12_adt_fail.sdr" <<'EOF'
+data BadAdt { A(Int), B(String) }
+extern "take_bad" def takeBad(x: BadAdt): Int
+def main(): Int = takeBad(A(1))
 EOF
 set +e
-"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/12_struct.o" "$TMPDIR_P1/12_struct_fail.sdr" >/dev/null 2>&1
-STRUCT_RC=$?
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/12_adt.o" "$TMPDIR_P1/12_adt_fail.sdr" >/dev/null 2>&1
+ADT_RC=$?
 set -e
 
 if cmp -s "$TMPDIR_P1/12_llvm.out" "$TMPDIR_P1/12_nat.out" \
    && nm "$TMPDIR_P1/12_nat.o" | grep -q " T _answer_from_sidra" \
-   && [ "$STRUCT_RC" -ne 0 ]; then
-    echo "[PASS] 12_darwin_c_abi_ffi ($(cat "$TMPDIR_P1/12_nat.out"), T _answer_from_sidra, struct fail-fast)"
+   && [ "$ADT_RC" -ne 0 ]; then
+    echo "[PASS] 12_darwin_c_abi_ffi ($(cat "$TMPDIR_P1/12_nat.out"), T _answer_from_sidra, unsupported ADT fail-fast)"
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] 12_darwin_c_abi_ffi (llvm='$(cat "$TMPDIR_P1/12_llvm.out")' nat='$(cat "$TMPDIR_P1/12_nat.out")' struct_rc=$STRUCT_RC)"
+    echo "[FAIL] 12_darwin_c_abi_ffi (llvm='$(cat "$TMPDIR_P1/12_llvm.out")' nat='$(cat "$TMPDIR_P1/12_nat.out")' adt_rc=$ADT_RC)"
     FAIL=$((FAIL + 1))
 fi
 
@@ -791,21 +788,30 @@ def readOuter(x: Outer): Int = match x { Outer(Inner(n)) -> n }
 def main(): Int = readOuter(Outer(Inner(42)))
 EOF
 
-# 22. User-defined `extern data Bytes` fail-closed rejection (must not alias `std.bytes.Bytes`)
-cat > "$TMPDIR_P1/22_user_bytes_fail.sdr" <<'EOF'
+# 22. User-defined `extern data Bytes` is marshaled as an AAPCS64 HFA struct (must not alias `std.bytes.Bytes`)
+cat > "$TMPDIR_P1/aux_user_bytes.c" <<'EOF'
+typedef struct { double x; double y; } UserBytes;
+double sum_bytes(UserBytes b) { return b.x + b.y; }
+EOF
+clang -c "$TMPDIR_P1/aux_user_bytes.c" -o "$TMPDIR_P1/aux_user_bytes.o"
+cat > "$TMPDIR_P1/22_user_bytes.sdr" <<'EOF'
 extern data Bytes { x: Float, y: Float }
 extern "sum_bytes" def sumBytes(b: Bytes): Float
 def main(): Int = floatToInt(sumBytes(Bytes { x: 1.0, y: 2.0 }))
 EOF
+"$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P1/22_llvm.o" "$TMPDIR_P1/22_user_bytes.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/22_nat.o" "$TMPDIR_P1/22_user_bytes.sdr"
+clang "$TMPDIR_P1/22_llvm.o" "$TMPDIR_P1/aux_user_bytes.o" "$RUNTIME" -lm -o "$TMPDIR_P1/22_llvm"
+clang "$TMPDIR_P1/22_nat.o" "$TMPDIR_P1/aux_user_bytes.o" "$RUNTIME" -lm -o "$TMPDIR_P1/22_nat"
 set +e
-"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/22_user_bytes.o" "$TMPDIR_P1/22_user_bytes_fail.sdr" >/dev/null 2>&1
-USER_BYTES_RC=$?
+"$TMPDIR_P1/22_llvm"; RC22_L=$?
+"$TMPDIR_P1/22_nat"; RC22_N=$?
 set -e
-if [ "$USER_BYTES_RC" -ne 0 ]; then
-    echo "[PASS] 22_user_extern_bytes_fail_closed (rejected rc=$USER_BYTES_RC)"
+if [ "$RC22_L" -eq 3 ] && [ "$RC22_N" -eq 3 ]; then
+    echo "[PASS] 22_user_extern_bytes_hfa (distinct from std.bytes.Bytes, exit=$RC22_N)"
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] 22_user_extern_bytes_fail_closed: user extern data Bytes was not rejected"
+    echo "[FAIL] 22_user_extern_bytes_hfa (llvm_rc=$RC22_L nat_rc=$RC22_N)"
     FAIL=$((FAIL + 1))
 fi
 

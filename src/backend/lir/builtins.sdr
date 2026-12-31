@@ -1,0 +1,913 @@
+// Builtin & Runtime Intrinsic Lowering (`backend.lir.builtins`)
+//
+// Lowers Sidra standard builtins (`Cell`, `MutArray`/`ImmArray`, bitwise, numeric
+// conversions, strings, raw `Ptr`/`ForeignPtr`, `GCHandle`, math, CLI args) over
+// L1 `LirMod` / `LirFnBuild`.
+
+use std.control.{map, lookup}
+use std.option.{Option, Some, None}
+use std.str.{strStartsWith}
+use ast.{Type, TyVoid, TyComp, LitInt, LitStr, schemeBody}
+use core.ir.{TaggedTerm, TmLit}
+use core.rc.classify.{RtkNone, RtkHeapPtr}
+use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
+use codegen.rc_layout.{rcDescNoscan}
+use codegen.shared.{isVoidTy}
+use builtins.{
+  lookupBuiltinId, stripRuntimeIntrinsicSuffix, lookupMathOp, lookupPtrMemOp,
+  BiCellNew, BiCellGet, BiCellSet, BiArrayNew, BiArrayNewZeroed, BiArrayLen, BiArrayGet, BiArraySet, BiArrayClearSlot, BiArrayFreeze, BiImmArrayLen, BiImmArrayGet,
+  BiBitAnd, BiBitOr, BiBitXor, BiBitNot, BiBitShl, BiBitShr, BiBitUshr, BiBitPopCount, BiBitCtz, BiBitClz,
+  BiCharToInt, BiIntToChar, BiIntToI32, BiI32ToInt, BiI32ToFloat, BiFloatToI32, BiIntToI64, BiFloatToBits64, BiBits64ToFloat, BiIntToFloat, BiFloatToInt, BiFloatToF32, BiF32ToFloat, BiIntToF32, BiF32ToInt, BiF32ToBits32, BiBits32ToF32,
+  BiStrLen, BiStrByteAt, BiStrSlice, BiStrConcat, BiFloatToStr, BiParseFloatRaw, BiRandSeed, BiHostOs,
+  BiPtrOffset, BiPtrToInt, BiPtrSize, BiPtrAllocBytes, BiPtrAllocBytes64, BiPtrCopyBytes, BiPtrCopyBytes64, BiPtrFillBytes, BiPtrCopyFromStr, BiPtrSliceFromStr, BiPtrSliceToString, BiPtrToString,
+  BiForeignPtrAlloc, BiForeignPtrNew, BiForeignPtrBorrowed, BiWithForeignPtr,
+  BiCFnPtrRaw, BiCFnPtrTyped,
+  BiGcPin, BiGcDeref, BiGcUnpin, BiGcHandleIsValid, BiGcHandleRaw, BiGcUnboxHandlePtr, BiBlackBox, BiGcKeepAlive,
+  BiAssert, BiAssume, BiGcTrim, BiGcSetThresholds, BiGcHeapLiveBytes, BiGcExternalLiveBytes, BiSysArgc, BiSysArgv, BiPanic,
+  BiGsPtrIsNull, BiGsContractFail, BiGsForeignPtrRaw, BiGsForeignPtrTouch, BiGsLocalCellNew, BiGsLocalData,
+  BiGsStackSave, BiGsStackAlloca, BiGsStackRestore, BiGsStackAllocaConst, BiGsStackEndConst,
+  BiSdrRequires, BiSdrEnsures, BiSdrInvariant, BiSdrDecreases, BiSdrMainReportErr
+}
+use backend.lir.types.{
+  RcGp, RcFp64, RcFp32,
+  CakArgGp64, LrkVoid, LrkScalar,
+  Lw8S, Lw8U, Lw16U, Lw32U, Lw64, LwF32, LwF64,
+  IbAdd, IbSub, IbMul, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext8,
+  IcEq, IcNe, IcSLt, IcSGt,
+  FuAbs, FuSqrt,
+  CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvI32ToF64, CvF64ToI32,
+  CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
+  LiMov, LiStackAddr, LiLoad, LiStore, LiIntUn, LiFpUn, LiConv, LiCallInd,
+  LtJump, LtBranch, LtUnreachable
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild,
+  internStringLit,
+  freshVReg, newBlock, setBlock, emit, emitTerm, ensureDynAllocaHeadSlot,
+  emitStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
+  emitVoidCall, emitCall, emitZeroWords
+}
+use backend.lir.abi.{
+  gcHandleNeedsBox, rcKindOf, rcMayCycleOf, isStackAggTy, aggWordCount, retClassOfTy,
+  emitStoreFieldInline, emitLoadFieldInline
+}
+use backend.lir.rc.{
+  emitRcDupOrDropVal, ensureArrayDesc, ensureCellDesc,
+  emitRcAllocFixed, emitRcAllocDyn, emitStackShellWithImmortalHeader
+}
+use backend.lir.pat.{emitBoundsCheck}
+use backend.lir.ffi.{
+  emitStrConcat2, emitSidraStrToCStr, emitCStrToSidraStr, ensureCCallbackTrampolineNative,
+  cellStoragePlanOf, emitStoreCellPayload, emitLoadCellPayload
+}
+use backend.lir.conc.{tryLowerConcOrEffBuiltin}
+use backend.lir.simd.{tryLowerSimdBuiltin}
+
+// ============================================================================
+// 1. GC Handle Boxing & Name Normalization
+// ============================================================================
+
+def tyNeedsGcHandleBox(ty: Type): Bool / LirMod = {
+  let isV = isVoidTy(ty);
+  let (isHp, isNull) = match rcKindOf(ty) {
+    RtkHeapPtr(nullable, _) -> (true, nullable),
+    _ -> (false, false),
+  };
+  gcHandleNeedsBox(isHp, isNull, isV)
+}
+
+def emitGcPinVal(v: Int, aTy: Type): Int / { LirMod, LirFnBuild } =
+  if (!tyNeedsGcHandleBox(aTy)) {
+    emitCall("rc_pin", [(v, RcGp)], RcGp)
+  } else if (isVoidTy(aTy)) {
+    let boxPtr = emitRcAllocFixed(8, rcDescNoscan(), false, false);
+    emitCall("rc_pin_owned", [(boxPtr, RcGp)], RcGp)
+  } else {
+    let byteSz = aggWordCount(aTy) * 8;
+    let descId = ensureCellDesc(aTy);
+    emitRcDupOrDropVal(v, aTy, false);
+    let boxPtr = emitRcAllocFixed(byteSz, descId, false, false);
+    emitStoreFieldInline(v, aTy, boxPtr, 0);
+    emitCall("rc_pin_owned", [(boxPtr, RcGp)], RcGp)
+  }
+
+def emitGcUnboxHandlePtr(rawPtr: Int, retTy: Type): Int / { LirMod, LirFnBuild } =
+  if (!tyNeedsGcHandleBox(retTy)) {
+    rawPtr
+  } else if (isVoidTy(retTy)) {
+    emitVoidCall("rc_drop", [(rawPtr, RcGp)]);
+    emitConstI64(0)
+  } else {
+    let v = emitLoadFieldInline(retTy, rawPtr, 0);
+    emitRcDupOrDropVal(v, retTy, false);
+    emitVoidCall("rc_drop", [(rawPtr, RcGp)]);
+    v
+  }
+
+pub def normalizeBuiltinName(rawName: String): String =
+  if (rawName == "$rc_free_tok" || rawName == "$rc_borrow_cell_get"
+    || rawName == "$rc_borrow_array_get" || rawName == "$rc_borrow_imm_array_get") rawName
+  else if (rawName.strStartsWith("$gs$scope$")) {
+    let rest = strSlice(rawName, 10, strLen(rawName));
+    stripRuntimeIntrinsicSuffix(rest)
+  } else if (rawName.strStartsWith("$gs$")) {
+    match lookupBuiltinId(rawName) {
+      Some(_) -> rawName,
+      None -> {
+        let rest = strSlice(rawName, 4, strLen(rawName));
+        stripRuntimeIntrinsicSuffix(rest)
+      },
+    }
+  } else if (rawName.strStartsWith("__sdr_")) {
+    rawName
+  } else {
+    stripRuntimeIntrinsicSuffix(rawName)
+  }
+
+// ============================================================================
+// 2. Builtin Direct Call Dispatcher
+// ============================================================================
+
+pub def tryLowerBuiltinCall(
+  rawName: String,
+  args: List TaggedTerm,
+  retTy: Type,
+  locals: List (String, (Int, Type)),
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { LirMod, LirFnBuild }
+): Option Int / { LirMod, LirFnBuild } = {
+  let baseName = normalizeBuiltinName(rawName);
+  let ea = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> lowerTermFn(a, locals),
+    None -> emitConstI64(0),
+  };
+  let argTy = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> schemeBody(a.tscm),
+    None -> TyVoid,
+  };
+
+  if (baseName == "$rc_free_tok") {
+    let tok = ea(0);
+    let zero = emitConstI64(0);
+    let nonNull = emitIntCmp(IcNe, tok, zero, false);
+    let freeBlk = newBlock();
+    let doneBlk = newBlock();
+    emitTerm(LtBranch(nonNull, freeBlk, doneBlk));
+    setBlock(freeBlk);
+    emitVoidCall("rc_free_raw", [(tok, RcGp)]);
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk);
+    Some(emitConstI64(0))
+  } else if (baseName == "$rc_borrow_cell_get") {
+    let c = ea(0);
+    Some(emitLoadFieldInline(retTy, c, 0))
+  } else if (baseName == "$rc_borrow_array_get" || baseName == "$rc_borrow_imm_array_get") {
+    let arr = ea(0);
+    let idx = ea(1);
+    let lenReg = freshVReg(RcGp);
+    emit(LiLoad(lenReg, arr, 0, Lw64));
+    emitBoundsCheck(idx, lenReg);
+    let elemBytes = aggWordCount(retTy) * 8;
+    let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
+    let slotPtr = emitIntBin(IbAdd, arr, off, false);
+    Some(emitLoadFieldInline(retTy, slotPtr, 0))
+  } else if (baseName == "printLn") {
+    let s = ea(0);
+    let nul = emitConstI64(0);
+    emitVoidCall("sdr_print_ln", [(s, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(0))
+  } else if (baseName == "putNumber") {
+    let n = ea(0);
+    let nul = emitConstI64(0);
+    emitVoidCall("putNumber", [(n, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(0))
+  } else if (baseName == "putFloat") {
+    let d = ea(0);
+    let nul = emitConstI64(0);
+    emitVoidCall("putFloat", [(d, RcFp64), (nul, RcGp)]);
+    Some(emitConstI64(0))
+  } else if (baseName == "putF32") {
+    let f = ea(0);
+    let nul = emitConstI64(0);
+    emitVoidCall("putF32", [(f, RcFp32), (nul, RcGp)]);
+    Some(emitConstI64(0))
+  } else if (baseName == "putChar") {
+    let c = ea(0);
+    let nul = emitConstI64(0);
+    emitVoidCall("putChar", [(c, RcGp), (nul, RcGp)]);
+    Some(emitConstI64(0))
+  } else match lookupMathOp(baseName) {
+    Some((mathSym, isF32, arity)) -> {
+      let rc = if (isF32) RcFp32 else RcFp64;
+      let cSym = if (isF32) mathSym + "f" else mathSym;
+      if (mathSym == "sqrt" && arity == 1) {
+        let x = ea(0);
+        let dst = freshVReg(rc);
+        emit(LiFpUn(dst, FuSqrt, x, !isF32));
+        Some(dst)
+      } else if ((mathSym == "abs" || mathSym == "fabs") && arity == 1) {
+        let x = ea(0);
+        let dst = freshVReg(rc);
+        emit(LiFpUn(dst, FuAbs, x, !isF32));
+        Some(dst)
+      } else {
+        let callArgs = args.map(a -> (lowerTermFn(a, locals), rc));
+        Some(emitCall(cSym, callArgs, rc))
+      }
+    },
+    None -> match lookupPtrMemOp(baseName) {
+      Some((isWrite, wk, _)) -> {
+        let p = ea(0);
+        let off = ea(1);
+        let addr = emitIntBin(IbAdd, p, off, false);
+        let lw =
+          if (wk == 1) Lw8U
+          else if (wk == 2) Lw8S
+          else if (wk == 3) Lw16U
+          else if (wk == 4) Lw32U
+          else if (wk == 7 || wk == 8) LwF32
+          else if (wk == 9) LwF64
+          else Lw64;
+        if (isWrite) {
+          let v = ea(2);
+          if (wk == 7) {
+            let f32v = freshVReg(RcFp32);
+            emit(LiConv(f32v, CvF64ToF32, v));
+            emit(LiStore(f32v, addr, 0, LwF32))
+          } else {
+            emit(LiStore(v, addr, 0, lw))
+          };
+          Some(emitConstI64(0))
+        } else if (wk == 7) {
+          let f32v = freshVReg(RcFp32);
+          emit(LiLoad(f32v, addr, 0, LwF32));
+          let f64v = freshVReg(RcFp64);
+          emit(LiConv(f64v, CvF32ToF64, f32v));
+          Some(f64v)
+        } else {
+          let rc =
+            if (wk == 8) RcFp32
+            else if (wk == 9) RcFp64
+            else RcGp;
+          let dst = freshVReg(rc);
+          emit(LiLoad(dst, addr, 0, lw));
+          Some(dst)
+        }
+      },
+      None -> match tryLowerSimdBuiltin(baseName, args, retTy, locals, lowerTermFn) {
+        Some(r) -> Some(r),
+        None -> match tryLowerConcOrEffBuiltin(baseName, args, retTy, locals, lowerTermFn) {
+          Some(r) -> Some(r),
+          None -> match lookupBuiltinId(baseName) {
+            None -> None,
+            Some(bi) -> match bi {
+              BiCellNew -> {
+                let v = ea(0);
+                let elemTy = argTy(0);
+                let cellPlan = cellStoragePlanOf(elemTy);
+                let descId = ensureCellDesc(elemTy);
+                let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(retTy)) CdStLocal else CdNone);
+                let ptr = emitRcAllocFixed(cellPlan.cspAllocBytes, descId, mayCyc, cellPlan.cspZeroInit);
+                emitStoreCellPayload(v, elemTy, ptr);
+                Some(ptr)
+              },
+              BiGsLocalCellNew -> {
+                let v = ea(0);
+                let elemTy = argTy(0);
+                let cellPlan = cellStoragePlanOf(elemTy);
+                let ptr = emitStackShellWithImmortalHeader(cellPlan.cspAllocBytes);
+                if (cellPlan.cspZeroInit) {
+                  emitZeroWords(ptr, cellPlan.cspAllocBytes >>> 3)
+                };
+                emitStoreCellPayload(v, elemTy, ptr);
+                Some(ptr)
+              },
+              BiGsLocalData -> Some(ea(0)),
+              BiCellGet -> {
+                let c = ea(0);
+                let dst = emitLoadCellPayload(retTy, c);
+                emitRcDupOrDropVal(dst, retTy, false);
+                Some(dst)
+              },
+              BiCellSet -> {
+                let c = ea(0);
+                let nv = ea(1);
+                let elemTy = argTy(1);
+                if (rcKindOf(elemTy) != RtkNone) {
+                  let oldV = emitLoadCellPayload(elemTy, c);
+                  emitStoreCellPayload(nv, elemTy, c);
+                  emitRcDupOrDropVal(oldV, elemTy, true)
+                } else {
+                  emitStoreCellPayload(nv, elemTy, c)
+                };
+                Some(emitConstI64(0))
+              },
+              BiArrayNew -> {
+                let lenReg = ea(0);
+                let initVal = ea(1);
+                let elemTy = argTy(1);
+                let elemBytes = aggWordCount(elemTy) * 8;
+                let zero = emitConstI64(0);
+                let badLen = emitIntCmp(IcSLt, lenReg, zero, false);
+                let failBlk = newBlock();
+                let okBlk = newBlock();
+                emitTerm(LtBranch(badLen, failBlk, okBlk));
+                setBlock(failBlk);
+                emitVoidCall("sdr_bounds_fail64", [(lenReg, RcGp), (zero, RcGp)]);
+                emitTerm(LtUnreachable);
+                setBlock(okBlk);
+
+                let c8 = emitConstI64(8);
+                let stride = emitConstI64(elemBytes);
+                let totalBytes = emitIntBin(IbAdd, c8, emitIntBin(IbMul, lenReg, stride, false), false);
+                let descId = ensureArrayDesc(elemTy);
+                let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(retTy)) CdStLocal else CdNone);
+                let arr = emitRcAllocDyn(totalBytes, descId, mayCyc, false);
+                emit(LiStore(lenReg, arr, 0, Lw64));
+
+                let iReg = emitConstI64(0);
+                let condBlk = newBlock();
+                let bodyBlk = newBlock();
+                let doneBlk = newBlock();
+                emitTerm(LtJump(condBlk));
+                setBlock(condBlk);
+                let more = emitIntCmp(IcSLt, iReg, lenReg, false);
+                emitTerm(LtBranch(more, bodyBlk, doneBlk));
+                setBlock(bodyBlk);
+                emitRcDupOrDropVal(initVal, elemTy, false);
+                let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
+                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                emitStoreFieldInline(initVal, elemTy, slotPtr, 0);
+                let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
+                emit(LiMov(iReg, nextI, RcGp));
+                emitTerm(LtJump(condBlk));
+                setBlock(doneBlk);
+                Some(arr)
+              },
+              BiArrayNewZeroed -> {
+                let lenReg = ea(0);
+                let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+                let elemBytes = aggWordCount(elemTy) * 8;
+                let zero = emitConstI64(0);
+                let badLen = emitIntCmp(IcSLt, lenReg, zero, false);
+                let failBlk = newBlock();
+                let okBlk = newBlock();
+                emitTerm(LtBranch(badLen, failBlk, okBlk));
+                setBlock(failBlk);
+                emitVoidCall("sdr_bounds_fail64", [(lenReg, RcGp), (zero, RcGp)]);
+                emitTerm(LtUnreachable);
+                setBlock(okBlk);
+
+                let c8 = emitConstI64(8);
+                let totalBytes = emitIntBin(IbAdd, c8, emitIntBin(IbMul, lenReg, emitConstI64(elemBytes), false), false);
+                let descId = ensureArrayDesc(elemTy);
+                let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(retTy)) CdStLocal else CdNone);
+                let arr = emitRcAllocDyn(totalBytes, descId, mayCyc, true);
+                emit(LiStore(lenReg, arr, 0, Lw64));
+                Some(arr)
+              },
+              BiArrayLen -> {
+                let arr = ea(0);
+                let dst = freshVReg(RcGp);
+                emit(LiLoad(dst, arr, 0, Lw64));
+                Some(dst)
+              },
+              BiImmArrayLen -> {
+                let arr = ea(0);
+                let dst = freshVReg(RcGp);
+                emit(LiLoad(dst, arr, 0, Lw64));
+                Some(dst)
+              },
+              BiArrayGet -> {
+                let arr = ea(0);
+                let idx = ea(1);
+                let lenReg = freshVReg(RcGp);
+                emit(LiLoad(lenReg, arr, 0, Lw64));
+                emitBoundsCheck(idx, lenReg);
+                let elemBytes = aggWordCount(retTy) * 8;
+                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
+                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                let dst = emitLoadFieldInline(retTy, slotPtr, 0);
+                emitRcDupOrDropVal(dst, retTy, false);
+                Some(dst)
+              },
+              BiImmArrayGet -> {
+                let arr = ea(0);
+                let idx = ea(1);
+                let lenReg = freshVReg(RcGp);
+                emit(LiLoad(lenReg, arr, 0, Lw64));
+                emitBoundsCheck(idx, lenReg);
+                let elemBytes = aggWordCount(retTy) * 8;
+                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
+                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                let dst = emitLoadFieldInline(retTy, slotPtr, 0);
+                emitRcDupOrDropVal(dst, retTy, false);
+                Some(dst)
+              },
+              BiArraySet -> {
+                let arr = ea(0);
+                let idx = ea(1);
+                let nv = ea(2);
+                let elemTy = argTy(2);
+                let elemBytes = aggWordCount(elemTy) * 8;
+                let lenReg = freshVReg(RcGp);
+                emit(LiLoad(lenReg, arr, 0, Lw64));
+                emitBoundsCheck(idx, lenReg);
+                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
+                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                if (rcKindOf(elemTy) != RtkNone) {
+                  let oldV = emitLoadFieldInline(elemTy, slotPtr, 0);
+                  emitStoreFieldInline(nv, elemTy, slotPtr, 0);
+                  emitRcDupOrDropVal(oldV, elemTy, true)
+                } else {
+                  emitStoreFieldInline(nv, elemTy, slotPtr, 0)
+                };
+                Some(emitConstI64(0))
+              },
+              BiArrayClearSlot -> {
+                let arr = ea(0);
+                let idx = ea(1);
+                let elemTy = match argTy(0) { TyComp(_, et) -> et, _ -> TyVoid };
+                let words = aggWordCount(elemTy);
+                let elemBytes = words * 8;
+                let lenReg = freshVReg(RcGp);
+                emit(LiLoad(lenReg, arr, 0, Lw64));
+                emitBoundsCheck(idx, lenReg);
+                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
+                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                if (rcKindOf(elemTy) != RtkNone) {
+                  let oldV = emitLoadFieldInline(elemTy, slotPtr, 0);
+                  emitZeroWords(slotPtr, words);
+                  emitRcDupOrDropVal(oldV, elemTy, true)
+                } else {
+                  emitZeroWords(slotPtr, words)
+                };
+                Some(emitConstI64(0))
+              },
+              BiArrayFreeze -> {
+                let src = ea(0);
+                let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+                let elemBytes = aggWordCount(elemTy) * 8;
+                let isAgg = isStackAggTy(elemTy);
+                let lenReg = freshVReg(RcGp);
+                emit(LiLoad(lenReg, src, 0, Lw64));
+                let c8 = emitConstI64(8);
+                let stride = emitConstI64(elemBytes);
+                let totalBytes = emitIntBin(IbAdd, c8, emitIntBin(IbMul, lenReg, stride, false), false);
+                let descId = ensureArrayDesc(elemTy);
+                let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(retTy)) CdStLocal else CdNone);
+                let dst = emitRcAllocDyn(totalBytes, descId, mayCyc, false);
+                let _ = emitCall("memcpy", [(dst, RcGp), (src, RcGp), (totalBytes, RcGp)], RcGp);
+                if (rcKindOf(elemTy) != RtkNone) {
+                  let iReg = emitConstI64(0);
+                  let condBlk = newBlock();
+                  let bodyBlk = newBlock();
+                  let doneBlk = newBlock();
+                  emitTerm(LtJump(condBlk));
+                  setBlock(condBlk);
+                  let more = emitIntCmp(IcSLt, iReg, lenReg, false);
+                  emitTerm(LtBranch(more, bodyBlk, doneBlk));
+                  setBlock(bodyBlk);
+                  let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
+                  let slotPtr = emitIntBin(IbAdd, dst, off, false);
+                  if (isAgg) {
+                    emitRcDupOrDropVal(slotPtr, elemTy, false)
+                  } else {
+                    let ev = freshVReg(RcGp);
+                    emit(LiLoad(ev, slotPtr, 0, Lw64));
+                    emitRcDupOrDropVal(ev, elemTy, false)
+                  };
+                  let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
+                  emit(LiMov(iReg, nextI, RcGp));
+                  emitTerm(LtJump(condBlk));
+                  setBlock(doneBlk)
+                };
+                Some(dst)
+              },
+              BiBitAnd -> Some(emitIntBin(IbAnd, ea(0), ea(1), false)),
+              BiBitOr -> Some(emitIntBin(IbOr, ea(0), ea(1), false)),
+              BiBitXor -> Some(emitIntBin(IbXor, ea(0), ea(1), false)),
+              BiBitNot -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuNot, ea(0), false));
+                Some(r)
+              },
+              BiBitShl -> Some(emitIntBin(IbShl, ea(0), ea(1), false)),
+              BiBitShr -> Some(emitIntBin(IbAShr, ea(0), ea(1), false)),
+              BiBitUshr -> Some(emitIntBin(IbLShr, ea(0), ea(1), false)),
+              BiBitPopCount -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuPopCnt, ea(0), false));
+                Some(r)
+              },
+              BiBitCtz -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuCtz, ea(0), false));
+                Some(r)
+              },
+              BiBitClz -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuClz, ea(0), false));
+                Some(r)
+              },
+              BiCharToInt -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuZext8, ea(0), false));
+                Some(r)
+              },
+              BiIntToChar -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuZext8, ea(0), false));
+                Some(r)
+              },
+              BiIntToI32 -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuSext32, ea(0), false));
+                Some(r)
+              },
+              BiI32ToInt -> {
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuSext32, ea(0), false));
+                Some(r)
+              },
+              BiIntToI64 -> Some(ea(0)),
+              BiIntToFloat -> {
+                let r = freshVReg(RcFp64);
+                emit(LiConv(r, CvI64ToF64, ea(0)));
+                Some(r)
+              },
+              BiFloatToInt -> {
+                let r = freshVReg(RcGp);
+                emit(LiConv(r, CvF64ToI64, ea(0)));
+                Some(r)
+              },
+              BiI32ToFloat -> {
+                let r = freshVReg(RcFp64);
+                emit(LiConv(r, CvI32ToF64, ea(0)));
+                Some(r)
+              },
+              BiFloatToI32 -> {
+                let r = freshVReg(RcGp);
+                emit(LiConv(r, CvF64ToI32, ea(0)));
+                Some(r)
+              },
+              BiFloatToF32 -> {
+                let r = freshVReg(RcFp32);
+                emit(LiConv(r, CvF64ToF32, ea(0)));
+                Some(r)
+              },
+              BiF32ToFloat -> {
+                let r = freshVReg(RcFp64);
+                emit(LiConv(r, CvF32ToF64, ea(0)));
+                Some(r)
+              },
+              BiIntToF32 -> {
+                let r = freshVReg(RcFp32);
+                emit(LiConv(r, CvI64ToF32, ea(0)));
+                Some(r)
+              },
+              BiF32ToInt -> {
+                let r = freshVReg(RcGp);
+                emit(LiConv(r, CvF32ToI64, ea(0)));
+                Some(r)
+              },
+              BiFloatToBits64 -> {
+                let r = freshVReg(RcGp);
+                emit(LiConv(r, CvF64ToBits, ea(0)));
+                Some(r)
+              },
+              BiBits64ToFloat -> {
+                let r = freshVReg(RcFp64);
+                emit(LiConv(r, CvBitsToF64, ea(0)));
+                Some(r)
+              },
+              BiF32ToBits32 -> {
+                let r = freshVReg(RcGp);
+                emit(LiConv(r, CvF32ToBits, ea(0)));
+                Some(r)
+              },
+              BiBits32ToF32 -> {
+                let r = freshVReg(RcFp32);
+                emit(LiConv(r, CvBitsToF32, ea(0)));
+                Some(r)
+              },
+              BiStrLen -> {
+                let s = ea(0);
+                let r = freshVReg(RcGp);
+                emit(LiLoad(r, s, 0, Lw64));
+                Some(r)
+              },
+              BiStrByteAt -> {
+                let s = ea(0);
+                let idx = ea(1);
+                let slen = freshVReg(RcGp);
+                emit(LiLoad(slen, s, 0, Lw64));
+                emitBoundsCheck(idx, slen);
+                let addr = emitIntBin(IbAdd, emitIntBin(IbAdd, s, emitConstI64(8), false), idx, false);
+                let r = freshVReg(RcGp);
+                emit(LiLoad(r, addr, 0, Lw8U));
+                Some(r)
+              },
+              BiStrConcat -> Some(emitStrConcat2(ea(0), ea(1))),
+              BiStrSlice -> {
+                let s = ea(0);
+                let st = ea(1);
+                let en = ea(2);
+                let slen = freshVReg(RcGp);
+                emit(LiLoad(slen, s, 0, Lw64));
+                let bad1 = emitIntCmp(IcSLt, st, emitConstI64(0), false);
+                let bad2 = emitIntCmp(IcSLt, en, st, false);
+                let bad3 = emitIntCmp(IcSGt, en, slen, false);
+                let bad = emitIntBin(IbOr, bad1, emitIntBin(IbOr, bad2, bad3, false), false);
+                let failBlk = newBlock();
+                let okBlk = newBlock();
+                emitTerm(LtBranch(bad, failBlk, okBlk));
+                setBlock(failBlk);
+                emitVoidCall("sdr_bounds_fail64", [(en, RcGp), (slen, RcGp)]);
+                emitTerm(LtUnreachable);
+                setBlock(okBlk);
+                let n = emitIntBin(IbSub, en, st, false);
+                let dst = emitRcAllocDyn(emitIntBin(IbAdd, n, emitConstI64(9), false), rcDescNoscan(), false, false);
+                emit(LiStore(n, dst, 0, Lw64));
+                let c8 = emitConstI64(8);
+                let dstData = emitIntBin(IbAdd, dst, c8, false);
+                let srcData = emitIntBin(IbAdd, emitIntBin(IbAdd, s, c8, false), st, false);
+                let _ = emitCall("memcpy", [(dstData, RcGp), (srcData, RcGp), (n, RcGp)], RcGp);
+                let nulAddr = emitIntBin(IbAdd, dstData, n, false);
+                emit(LiStore(emitConstI64(0), nulAddr, 0, Lw8U));
+                Some(dst)
+              },
+              BiFloatToStr -> {
+                let d = ea(0);
+                let buf = emitStackSlotAddr(64);
+                let cap = emitConstI64(64);
+                let n32 = emitCall("sdr_fmt_f64", [(d, RcFp64), (buf, RcGp), (cap, RcGp)], RcGp);
+                let n = freshVReg(RcGp);
+                emit(LiIntUn(n, IuSext32, n32, false));
+                let dst = emitRcAllocDyn(emitIntBin(IbAdd, n, emitConstI64(9), false), rcDescNoscan(), false, false);
+                emit(LiStore(n, dst, 0, Lw64));
+                let dstData = emitIntBin(IbAdd, dst, emitConstI64(8), false);
+                let _ = emitCall("memcpy", [(dstData, RcGp), (buf, RcGp), (n, RcGp)], RcGp);
+                let nulAddr = emitIntBin(IbAdd, dstData, n, false);
+                emit(LiStore(emitConstI64(0), nulAddr, 0, Lw8U));
+                Some(dst)
+              },
+              BiParseFloatRaw -> {
+                let s = ea(0);
+                let cstr = emitSidraStrToCStr(s);
+                let nul = emitConstI64(0);
+                Some(emitCall("strtod", [(cstr, RcGp), (nul, RcGp)], RcFp64))
+              },
+              BiRandSeed -> Some(emitCall("sdr_sys_rand_seed", Nil, RcGp)),
+              BiHostOs -> {
+                let cstr = emitCall("sdr_sys_host_os", Nil, RcGp);
+                Some(emitCStrToSidraStr(cstr))
+              },
+              BiPtrOffset -> Some(emitIntBin(IbAdd, ea(0), ea(1), false)),
+              BiPtrToInt -> Some(ea(0)),
+              BiPtrSize -> Some(emitConstI64(8)),
+              BiPtrAllocBytes -> Some(emitRcAllocDyn(ea(0), rcDescNoscan(), false, false)),
+              BiPtrAllocBytes64 -> Some(emitRcAllocDyn(ea(0), rcDescNoscan(), false, false)),
+              BiPtrCopyBytes -> {
+                let dst = emitIntBin(IbAdd, ea(0), ea(1), false);
+                let src = emitIntBin(IbAdd, ea(2), ea(3), false);
+                let n = ea(4);
+                let _ = emitCall("memmove", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+                Some(emitConstI64(0))
+              },
+              BiPtrCopyBytes64 -> {
+                let dst = emitIntBin(IbAdd, ea(0), ea(1), false);
+                let src = emitIntBin(IbAdd, ea(2), ea(3), false);
+                let n = ea(4);
+                let _ = emitCall("memmove", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+                Some(emitConstI64(0))
+              },
+              BiPtrFillBytes -> {
+                let dst = emitIntBin(IbAdd, ea(0), ea(1), false);
+                let bval = ea(2);
+                let n = ea(3);
+                let _ = emitCall("memset", [(dst, RcGp), (bval, RcGp), (n, RcGp)], RcGp);
+                Some(emitConstI64(0))
+              },
+              BiPtrCopyFromStr -> {
+                let dst = emitIntBin(IbAdd, ea(0), ea(1), false);
+                let s = ea(2);
+                let n = ea(3);
+                let src = emitIntBin(IbAdd, s, emitConstI64(8), false);
+                let _ = emitCall("memcpy", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+                Some(emitConstI64(0))
+              },
+              BiPtrSliceFromStr -> {
+                let s = ea(0);
+                let start64 = ea(1);
+                let n = ea(2);
+                let dst = emitRcAllocDyn(emitIntBin(IbAdd, n, emitConstI64(9), false), rcDescNoscan(), false, false);
+                emit(LiStore(n, dst, 0, Lw64));
+                let c8 = emitConstI64(8);
+                let dstData = emitIntBin(IbAdd, dst, c8, false);
+                let srcData = emitIntBin(IbAdd, emitIntBin(IbAdd, s, c8, false), start64, false);
+                let _ = emitCall("memcpy", [(dstData, RcGp), (srcData, RcGp), (n, RcGp)], RcGp);
+                let nulAddr = emitIntBin(IbAdd, dstData, n, false);
+                emit(LiStore(emitConstI64(0), nulAddr, 0, Lw8U));
+                Some(dst)
+              },
+              BiPtrSliceToString -> {
+                let src = ea(0);
+                let n = ea(1);
+                let dst = emitRcAllocDyn(emitIntBin(IbAdd, n, emitConstI64(9), false), rcDescNoscan(), false, false);
+                emit(LiStore(n, dst, 0, Lw64));
+                let dstData = emitIntBin(IbAdd, dst, emitConstI64(8), false);
+                let _ = emitCall("memcpy", [(dstData, RcGp), (src, RcGp), (n, RcGp)], RcGp);
+                let nulAddr = emitIntBin(IbAdd, dstData, n, false);
+                emit(LiStore(emitConstI64(0), nulAddr, 0, Lw8U));
+                Some(dst)
+              },
+              BiPtrToString -> Some(emitCStrToSidraStr(ea(0))),
+              BiForeignPtrAlloc -> Some(emitCall("rc_foreign_ptr_alloc", [(ea(0), RcGp)], RcGp)),
+              BiForeignPtrNew -> Some(emitCall("rc_foreign_ptr_new", [(ea(0), RcGp), (ea(1), RcGp), (ea(2), RcGp)], RcGp)),
+              BiForeignPtrBorrowed -> Some(emitCall("rc_foreign_ptr_new", [(ea(0), RcGp), (emitConstI64(0), RcGp), (emitConstI64(0), RcGp)], RcGp)),
+              BiGsForeignPtrRaw -> Some(emitCall("rc_foreign_ptr_get", [(ea(0), RcGp)], RcGp)),
+              BiGsForeignPtrTouch -> { let _ = ea(0); Some(emitConstI64(0)) },
+              BiGsStackSave -> {
+                let slotAddr = freshVReg(RcGp);
+                emit(LiStackAddr(slotAddr, ensureDynAllocaHeadSlot()));
+                let curHead = freshVReg(RcGp);
+                emit(LiLoad(curHead, slotAddr, 0, Lw64));
+                Some(curHead)
+              },
+              BiGsStackAlloca -> {
+                let nReq = ea(0);
+                let zero = emitConstI64(0);
+                let isNeg = emitIntCmp(IcSLt, nReq, zero, false);
+                let nNonNeg = freshVReg(RcGp);
+                let posBlk = newBlock();
+                let negBlk = newBlock();
+                let allocBlk = newBlock();
+                emitTerm(LtBranch(isNeg, negBlk, posBlk));
+                setBlock(negBlk);
+                emit(LiMov(nNonNeg, zero, RcGp));
+                emitTerm(LtJump(allocBlk));
+                setBlock(posBlk);
+                emit(LiMov(nNonNeg, nReq, RcGp));
+                emitTerm(LtJump(allocBlk));
+                setBlock(allocBlk);
+                let totalSz = emitIntBin(IbAdd, nNonNeg, emitConstI64(16), false);
+                let node = emitCall("malloc", [(totalSz, RcGp)], RcGp);
+                let slotAddr = freshVReg(RcGp);
+                emit(LiStackAddr(slotAddr, ensureDynAllocaHeadSlot()));
+                let oldHead = freshVReg(RcGp);
+                emit(LiLoad(oldHead, slotAddr, 0, Lw64));
+                emit(LiStore(oldHead, node, 0, Lw64));
+                emit(LiStore(node, slotAddr, 0, Lw64));
+                Some(emitIntBin(IbAdd, node, emitConstI64(16), false))
+              },
+              BiGsStackRestore -> {
+                let savedHead = ea(0);
+                let slotAddr = freshVReg(RcGp);
+                emit(LiStackAddr(slotAddr, ensureDynAllocaHeadSlot()));
+                let cur = freshVReg(RcGp);
+                emit(LiLoad(cur, slotAddr, 0, Lw64));
+                let loopBlk = newBlock();
+                let checkNullBlk = newBlock();
+                let bodyBlk = newBlock();
+                let doneBlk = newBlock();
+                emitTerm(LtJump(loopBlk));
+                setBlock(loopBlk);
+                let eqSaved = emitIntCmp(IcEq, cur, savedHead, false);
+                emitTerm(LtBranch(eqSaved, doneBlk, checkNullBlk));
+                setBlock(checkNullBlk);
+                let isNull = emitIntCmp(IcEq, cur, emitConstI64(0), false);
+                emitTerm(LtBranch(isNull, doneBlk, bodyBlk));
+                setBlock(bodyBlk);
+                let nextNode = freshVReg(RcGp);
+                emit(LiLoad(nextNode, cur, 0, Lw64));
+                emitVoidCall("free", [(cur, RcGp)]);
+                emit(LiMov(cur, nextNode, RcGp));
+                emitTerm(LtJump(loopBlk));
+                setBlock(doneBlk);
+                emit(LiStore(savedHead, slotAddr, 0, Lw64));
+                Some(emitConstI64(0))
+              },
+              BiGsStackAllocaConst -> match lookup(args, 0) {
+                Some(a0) -> match a0.tnode {
+                  TmLit(LitInt(n)) if (n >= 0 && n <= 4096) ->
+                    Some(emitStackSlotAddr(if (n < 8) 8 else n)),
+                  _ -> None,
+                },
+                None -> None,
+              },
+              BiGsStackEndConst -> Some(emitConstI64(0)),
+              BiCFnPtrRaw -> Some(ea(0)),
+              BiCFnPtrTyped -> match lookup(args, 0) {
+                Some(a0) -> match a0.tnode {
+                  TmLit(LitStr(targetName)) -> Some(ensureCCallbackTrampolineNative(targetName)),
+                  _ -> Some(emitConstI64(0)),
+                },
+                None -> Some(emitConstI64(0)),
+              },
+              BiWithForeignPtr -> {
+                let fp = ea(0);
+                let cls = ea(1);
+                let raw = emitCall("rc_foreign_ptr_get", [(fp, RcGp)], RcGp);
+                let fnPtr = freshVReg(RcGp);
+                emit(LiLoad(fnPtr, cls, 0, Lw64));
+                if (isStackAggTy(retTy)) {
+                  let sret = emitStackSlotAddr(aggWordCount(retTy) * 8);
+                  emit(LiCallInd(None, fnPtr, [(sret, CakArgGp64), (raw, CakArgGp64), (cls, CakArgGp64)], LrkVoid, None, false));
+                  Some(sret)
+                } else {
+                  let retRcOpt = retClassOfTy(retTy);
+                  let res = match retRcOpt {
+                    None -> {
+                      emit(LiCallInd(None, fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], LrkVoid, None, false));
+                      emitConstI64(0)
+                    },
+                    Some(rc) -> {
+                      let r = freshVReg(rc);
+                      emit(LiCallInd(Some(r), fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], LrkScalar(rc), None, false));
+                      r
+                    },
+                  };
+                  Some(res)
+                }
+              },
+              BiGsPtrIsNull -> Some(emitIntCmp(IcEq, ea(0), emitConstI64(0), false)),
+              BiGsContractFail -> {
+                let s = ea(0);
+                emitVoidCall("sdr_contract_fail_len", [(s, RcGp)]);
+                emitTerm(LtUnreachable);
+                Some(emitConstI64(0))
+              },
+              BiPanic -> {
+                let s = ea(0);
+                emitVoidCall("sdr_panic_len", [(s, RcGp)]);
+                emitTerm(LtUnreachable);
+                Some(emitConstI64(0))
+              },
+              BiSdrMainReportErr -> {
+                let s = ea(0);
+                emitVoidCall("sdr_main_report_err_len", [(s, RcGp)]);
+                Some(emitConstI64(0))
+              },
+              BiAssert -> {
+                let cond = ea(0);
+                let failBlk = newBlock();
+                let okBlk = newBlock();
+                emitTerm(LtBranch(cond, okBlk, failBlk));
+                setBlock(failBlk);
+                let msg = emitSymAddr(internStringLit("assertion failed"));
+                emitVoidCall("sdr_panic_len", [(msg, RcGp)]);
+                emitTerm(LtUnreachable);
+                setBlock(okBlk);
+                Some(emitConstI64(0))
+              },
+              BiAssume -> Some(emitConstI64(0)),
+              BiSdrRequires -> Some(emitConstI64(0)),
+              BiSdrEnsures -> Some(emitConstI64(0)),
+              BiSdrInvariant -> Some(emitConstI64(0)),
+              BiSdrDecreases -> Some(emitConstI64(0)),
+              BiBlackBox -> Some(ea(0)),
+              BiGcKeepAlive -> { let _ = ea(0); Some(emitConstI64(0)) },
+              BiGcTrim -> { emitVoidCall("rc_trim", Nil); Some(emitConstI64(0)) },
+              BiGcSetThresholds -> { let _ = ea(0); let _ = ea(1); Some(emitConstI64(0)) },
+              BiGcHeapLiveBytes -> Some(emitCall("rc_live_bytes", Nil, RcGp)),
+              BiGcExternalLiveBytes -> Some(emitCall("rc_external_live_bytes", Nil, RcGp)),
+              BiGcPin -> Some(emitGcPinVal(ea(0), argTy(0))),
+              BiGcDeref -> {
+                let rawPtr = emitCall("rc_deref_checked", [(ea(0), RcGp)], RcGp);
+                Some(emitGcUnboxHandlePtr(rawPtr, retTy))
+              },
+              BiGcUnpin -> { emitVoidCall("rc_unpin", [(ea(0), RcGp)]); Some(emitConstI64(0)) },
+              BiGcHandleIsValid -> {
+                let v = emitCall("rc_handle_is_valid", [(ea(0), RcGp)], RcGp);
+                Some(emitIntCmp(IcNe, v, emitConstI64(0), true))
+              },
+              BiGcHandleRaw -> Some(ea(0)),
+              BiGcUnboxHandlePtr -> Some(emitGcUnboxHandlePtr(ea(0), retTy)),
+              BiSysArgc -> {
+                let v = emitCall("sdr_get_argc", Nil, RcGp);
+                let r = freshVReg(RcGp);
+                emit(LiIntUn(r, IuSext32, v, false));
+                Some(r)
+              },
+              BiSysArgv -> {
+                let idx = ea(0);
+                let argc32 = emitCall("sdr_get_argc", Nil, RcGp);
+                let argc = freshVReg(RcGp);
+                emit(LiIntUn(argc, IuSext32, argc32, false));
+                emitBoundsCheck(idx, argc);
+                let argv = emitCall("sdr_get_argv", Nil, RcGp);
+                let off = emitIntBin(IbMul, idx, emitConstI64(8), false);
+                let slot = emitIntBin(IbAdd, argv, off, false);
+                let cstr = freshVReg(RcGp);
+                emit(LiLoad(cstr, slot, 0, Lw64));
+                Some(emitCStrToSidraStr(cstr))
+              },
+              _ -> None,
+            },
+          },
+        },
+      },
+    },
+  }
+}
