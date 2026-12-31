@@ -7931,7 +7931,7 @@ def main(): Void = {
                 strContains(irVer1, "\"target-features\"=\"+sse4.2,+popcnt\"")
                 && !strContains(irVer1, "call void @sdr_div_zero_fail()");
             let okDef =
-                strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
+                strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+bmi,+bmi2,+lzcnt,+f16c,+movbe\"")
                 && strContains(irDef1, "call void @sdr_div_zero_fail()");
             let okPort =
                 !strContains(irPort, "\"target-features\"=");

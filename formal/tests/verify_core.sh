@@ -501,8 +501,16 @@ core = (root / "pointer_arrays.sdrcore").read_text()
 # Pure Perceus RC manages aggregate pointer arrays via RC (`let "slots"`), while
 # still emitting verified container borrow/group certificates and noscan array layouts.
 assert '(let "slots"' in core
-assert '(container "$gs$borrow$0$std.vec.vecPush_String" (params 0)' in core
-assert '(container "$gs$borrow$0$std.vec.vecPush_Token" (params 0)' in core
+for fn_name in (
+    "$gs$borrow$0$std.vec.vecPushFast_String",
+    "$gs$borrow$0$std.vec.vecPushGrow_String",
+    "$gs$borrow$0$std.vec.vecPushFast_Token",
+    "$gs$borrow$0$std.vec.vecPushGrow_Token",
+):
+    assert re.search(
+        rf'\(container "{re.escape(fn_name)}" \(params 0\)[^\n]*\(slots "arrCell" "lenCell"\)',
+        core,
+    ), f"missing borrow certificate for {fn_name}"
 assert '(group "basket" (cell "contents") (cell "count"))' in core
 noscan = re.search(r'^    \(array-layout "\$gs\$scope\$arrayNewZeroed[^"]*" noscan-array 8 \(slots\)\)$', core, re.M)
 assert noscan, "expected native noscan array layout"

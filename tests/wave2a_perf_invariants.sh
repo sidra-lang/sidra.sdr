@@ -714,7 +714,7 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
         runtime/src/rc_types/kernel.sdr >/dev/null
 
     "$SIDRA_BIN" verify --no-project --no-cache \
-        --fn vecNextCap --fn vecPushGrowSpec \
+        --fn vecNextCap --fn vecPushPlan \
         std.vec >/dev/null
 
     "$SIDRA_BIN" verify --no-project --no-cache \
@@ -754,7 +754,9 @@ def extract_block(src: str, sig_prefix: str) -> str:
 vec_kernels_src = (
     extract_block(vec_src, "pub verified def vecNextCap(")
     + "\n"
-    + extract_block(vec_src, "pub verified def vecPushGrowSpec(")
+    + extract_block(vec_src, "pub data VecPushAction {")
+    + "\n"
+    + extract_block(vec_src, "pub verified def vecPushPlan(")
 )
 map_kernels_src = (
     extract_block(map_src, "pub data MapInsertAction {")
@@ -771,7 +773,7 @@ vec_assume_src = (
 
 # Confirm extracted production std.vec, std.map & core.facts.env kernels prove cold cleanly
 for fname, content, fn_flags in [
-    ("vec_kernels_ok.sdr", vec_kernels_src, ["--fn", "vecNextCap", "--fn", "vecPushGrowSpec"]),
+    ("vec_kernels_ok.sdr", vec_kernels_src, ["--fn", "vecNextCap", "--fn", "vecPushPlan"]),
     ("map_kernels_ok.sdr", map_kernels_src, ["--fn", "mapInsertFastPlan"]),
     ("vec_assume_ok.sdr", vec_assume_src, ["--fn", "vecAssumeMatchEntry"]),
 ]:
@@ -889,11 +891,19 @@ check_mutant(
     [],
 )
 check_mutant(
+    "vec_push_fast_len_plus_two",
+    vec_kernels_src,
+    "else if (curLen < curCap) (VpaWriteInPlace, curCap, curLen + 1)",
+    "else if (curLen < curCap) (VpaWriteInPlace, curCap, curLen + 2)",
+    "vecPushPlan",
+    [],
+)
+check_mutant(
     "vec_push_grow_wrong_len",
     vec_kernels_src,
-    "(vecNextCap(baseCap), curLen + 1)",
-    "(vecNextCap(baseCap), curLen)",
-    "vecPushGrowSpec",
+    "(VpaGrow, vecNextCap(baseCap), curLen + 1)",
+    "(VpaGrow, vecNextCap(baseCap), curLen)",
+    "vecPushPlan",
     [],
 )
 
@@ -959,7 +969,7 @@ check_mutant(
     [],
 )
 
-print("Z3_WAVE2A_MUTANTS_OK (11 kernels, 19 mutants refuted)")
+print("Z3_WAVE2A_MUTANTS_OK (11 kernels, 20 mutants refuted)")
 PY
     VERIFY_STATUS="PASS"
 fi
