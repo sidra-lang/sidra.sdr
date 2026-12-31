@@ -455,6 +455,42 @@ pub def main(): Void = {
         checkAllScans(path, b, wsSet, hiSet, jsonStop)
     };
     checkMemmemAndBit63Edges(path);
+    // Middle-byte mismatch & match across scalar tail (4B), 16B block (19B), and 64B block (68B)
+    // covering String / Bytes / ImmBytes / Mmap (verifies ptrEqStrMiddle & strEqStrMiddle via simdForwardStep)
+    for totalLen in [4, 19, 68] {
+        let bm = bytesZeroed(totalLen);
+        for (i = 0) {
+            if (i < totalLen) { bytesSet(bm, i, 126); continue(i + 1) } // '~'
+        };
+        // "abxd" + "~" * (totalLen - 4): first ('a') and last ('d') match, interior 'x' != 'c' -> -1
+        bytesSet(bm, 0, 97); bytesSet(bm, 1, 98); bytesSet(bm, 2, 120); bytesSet(bm, 3, 100);
+        let sm = bytesToString(bm);
+        let im = bytesToImm(bm);
+        match writeFileBytes(path, bm) { Err(e) -> panic(e), Ok(_) -> () };
+        match withMmap(path, mm -> {
+            assertEqInt(f"mid-mismatch({totalLen}) S", -1, sm.findBytes(0, "abcd"));
+            assertEqInt(f"mid-mismatch({totalLen}) B", -1, bm.findBytes(0, "abcd"));
+            assertEqInt(f"mid-mismatch({totalLen}) I", -1, im.findBytes(0, "abcd"));
+            assertEqInt(f"mid-mismatch({totalLen}) M", -1, mmapFindBytes(mm, 0, "abcd"))
+        }) {
+            Err(e) -> panic("withMmap failed in mid-mismatch: " + e),
+            Ok(_) -> (),
+        };
+        // Positive control: "abcd" + "~" * (totalLen - 4) -> 0
+        bytesSet(bm, 2, 99);
+        let sm2 = bytesToString(bm);
+        let im2 = bytesToImm(bm);
+        match writeFileBytes(path, bm) { Err(e) -> panic(e), Ok(_) -> () };
+        match withMmap(path, mm -> {
+            assertEqInt(f"mid-match({totalLen}) S", 0, sm2.findBytes(0, "abcd"));
+            assertEqInt(f"mid-match({totalLen}) B", 0, bm.findBytes(0, "abcd"));
+            assertEqInt(f"mid-match({totalLen}) I", 0, im2.findBytes(0, "abcd"));
+            assertEqInt(f"mid-match({totalLen}) M", 0, mmapFindBytes(mm, 0, "abcd"))
+        }) {
+            Err(e) -> panic("withMmap failed in mid-match: " + e),
+            Ok(_) -> (),
+        }
+    };
     let _ = removeFile(path);
     printLn("NATIVE_BYTE_SCAN_OK")
 }
@@ -621,6 +657,80 @@ r = subprocess.run(cmd, capture_output=True, text=True)
 assert r.returncode == 0, f"cold verify failed:\n{r.stdout}\n{r.stderr}"
 d = json.loads(r.stdout)
 assert d["ok"] and d["failed"] == 0 and d["unknown"] == 0 and d.get("orphans", 0) == 0, d
+
+# 1b. Strict private-wiring probe: extract all 11 new kernels (demoted to private) together with
+#     the exact production String host callers from stdlib/std/simd.sdr (using only public std.simd
+#     APIs, zero internal __simd* primitives), then run --check-wired without --allow-pub-unwired
+#     to prove all 11 kernels are genuinely reachable from production hosts (0 orphans) AND that
+#     disconnecting a kernel call site is accurately caught as an orphan.
+def extract_any_fn(fn_sig_prefix: str) -> str:
+    start = simd_src.index(fn_sig_prefix)
+    lines = simd_src[start:].splitlines()
+    out = []
+    for idx, line in enumerate(lines):
+        if idx > 0 and line == "":
+            break
+        out.append(line)
+    return "\n".join(out)
+
+priv_header = (
+    "use std.bits.{popCount, trailingZeros, leadingZeros}\n"
+    "use std.bytes.bytesRangeValid\n"
+    "use std.simd.{\n"
+    "    U8x16, SimdByteSet, splat, bitmask, any, firstTrue, lastTrue,\n"
+    "    simdLoadStr, simdPack4U16ToI64, simdBitmask64,\n"
+    "    matchByteSet16, byteSetContains, (==~), (!=~), (<~), (>=~)\n"
+    "}\n\n"
+)
+priv_kernels_src = "\n\n".join(
+    extract_prod_fn(fn).replace(f"pub verified def {fn}(", f"verified def {fn}(", 1)
+    for fn in new_fns
+)
+host_prefixes = [
+    "pub def strFindByte(",
+    "pub def strFindByteSet16(",
+    "def strFindAny2Core(",
+    "def strFindAny2(",
+    "def strFindAny3(",
+    "def strFindByteLt(",
+    "def strFindByteGe(",
+    "def strFindNotByte(",
+    "def strFindNotByteSet16(",
+    "def strFindByteRev(",
+    "def strEqStrMiddle(",
+    "def strFindBytes(",
+]
+hosts_src = "\n\n".join(extract_any_fn(pfx) for pfx in host_prefixes)
+priv_main = (
+    "\npub def main(s: String, bs: SimdByteSet): Int =\n"
+    "    strFindByte(s, 0, 10) + strFindByteSet16(s, 0, bs)\n"
+    "    + strFindAny2(s, 0, 34, 92) + strFindAny3(s, 0, 34, 92, 10)\n"
+    "    + strFindByteLt(s, 0, 32) + strFindByteGe(s, 0, 128)\n"
+    "    + strFindNotByte(s, 0, 32) + strFindNotByteSet16(s, 0, bs)\n"
+    "    + strFindByteRev(s, 64, 10) + strFindBytes(s, 0, \"abcd\")\n"
+)
+priv_src = priv_header + priv_kernels_src + "\n\n" + hosts_src + "\n" + priv_main
+priv_path = tmp_dir / "simd_priv_wiring.sdr"
+priv_path.write_text(priv_src, encoding="utf-8")
+r_priv = subprocess.run(
+    [sidra, "verify", "--no-project", "--timeout", "15000", "--check-wired", "--json", "--solver", z3_bin, str(priv_path)],
+    capture_output=True, text=True,
+)
+assert r_priv.returncode == 0, f"private wiring verify failed:\n{r_priv.stdout}\n{r_priv.stderr}"
+d_priv = json.loads(r_priv.stdout)
+assert d_priv["ok"] and d_priv["failed"] == 0 and d_priv["unknown"] == 0 and d_priv.get("orphans", -1) == 0, d_priv
+
+orphan_src = priv_src.replace("simdDrainMask64Step(bits)", "(trailingZeros(bits), bits & (bits - 1))")
+assert orphan_src != priv_src
+orphan_path = tmp_dir / "simd_priv_orphan.sdr"
+orphan_path.write_text(orphan_src, encoding="utf-8")
+r_orph = subprocess.run(
+    [sidra, "verify", "--no-project", "--timeout", "15000", "--check-wired", "--json", "--solver", z3_bin, str(orphan_path)],
+    capture_output=True, text=True,
+)
+assert r_orph.returncode != 0, f"disconnected private kernel unexpectedly passed --check-wired:\n{r_orph.stdout}"
+d_orph = json.loads(r_orph.stdout)
+assert d_orph.get("orphans", 0) >= 1 and ("simdDrainMask64Step" in str(d_orph)), d_orph
 
 # 2. 22 body-only negative mutants (exact production contract headers preserved)
 p_first = "use std.bits.trailingZeros\nuse std.simd.simdPack4U16ToI64"
