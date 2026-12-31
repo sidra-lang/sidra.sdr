@@ -29,6 +29,7 @@ use ast.{
   VarDecl, Pattern, PatLit, PatVar, PatWild, PatCtor
 }
 use infer.{AdtInfo, VariantInfo}
+use codegen.shared.findNullNiche
 use core.ir.{
   TaggedTerm, CoreArm, FunDef, ExternDef,
   TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
@@ -44,7 +45,8 @@ use core.pco.kernel.{
   PcoReqCmpOp, PrLt, PrLe, PrGt, PrGe, PrEq, PrNe,
   PcoContainerKind, PckFixedLen, PckMutVec, PckMutBytes,
   PcoRetParamRel, PprLt, PprLe, PprGt, PprGe, PprEq,
-  pcoCallTrustPlan
+  pcoCallApplyPlan,
+  pcoShortCircuitDiverges
 }
 use core.facts.env.{
   FactId, factIdRaw, factMapGet, factMapSet,
@@ -120,7 +122,7 @@ def findOptionCtorTag(adtReg: Map String AdtInfo, ctorName: String): Option (Str
   }
 
 // ============================================================================
-// 2. Fail-Closed Taint, Call-Graph, & Hidden-Requires Scanner
+// 2. Fail-Closed Eligibility, Call-Graph, & Hidden-Requires Scanner
 // ============================================================================
 
 pub def termHasAnyRequires(tm: TaggedTerm): Bool = match tm.tnode {
@@ -139,30 +141,30 @@ def scanPcoBodyEligibility(
   origFnNames: Map String String,
   verifiedFns: Map String Bool,
   calleesOut: Cell (List String),
-  tainted: Cell Bool
+  ineligible: Cell Bool
 ): Void =
-  if (@tainted) ()
+  if (@ineligible) ()
   else match tm.tnode {
-    TmGlobalVar(_) -> tainted <- true,
-    TmApplyCls(_, _) -> tainted <- true,
+    TmGlobalVar(_) -> ineligible <- true,
+    TmApplyCls(_, _) -> ineligible <- true,
     TmApplyDir(vd, args) -> {
       let nm = vd.vname;
       if (isPcoAssumeCall(nm, fns, externs)) {
-        tainted <- true
+        ineligible <- true
       } else if (isPcoContractMarker(nm) || isPcoTrapCall(nm, fns, externs)) {
-        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, tainted))
+        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, ineligible))
       } else if (mapContains(externs, nm)) {
-        tainted <- true
+        ineligible <- true
       } else if (isPcoAllowedPureIntrinsic(nm, fns, externs) || isPcoAllowedStdlibCall(fns, origFnNames, nm)) {
-        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, tainted))
+        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, ineligible))
       } else if (mapContains(fns, nm) && mapContains(verifiedFns, nm)) {
         calleesOut <- Cons(nm, @calleesOut);
-        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, tainted))
+        forEach(args, a -> scanPcoBodyEligibility(a, fns, externs, origFnNames, verifiedFns, calleesOut, ineligible))
       } else {
-        tainted <- true
+        ineligible <- true
       }
     },
-    _ -> eachChild(tm, c -> scanPcoBodyEligibility(c, fns, externs, origFnNames, verifiedFns, calleesOut, tainted)),
+    _ -> eachChild(tm, c -> scanPcoBodyEligibility(c, fns, externs, origFnNames, verifiedFns, calleesOut, ineligible)),
   }
 
 // ============================================================================
@@ -332,6 +334,7 @@ data PcoAbsCtx {
   pacFns: Map String FunDef,
   pacExterns: Map String ExternDef,
   pacOrigFnNames: Map String String,
+  pacAdtReg: Map String AdtInfo,
   pacSummaries: Map String VerifiedRetSummary,
 }
 
@@ -915,7 +918,13 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
       let anyDiv = cell false;
       forEach(fields, f -> if (!@anyDiv && evalPcoAbs(ctx, env, f).pavDiverged) anyDiv <- true);
       if (@anyDiv) divergedAbsVal()
-      else PcoAbsVal { ..topAbsVal(), pavCtorTag: Some((adtName, tag)) }
+      else {
+        let isNullNiche = match findNullNiche(ctx.pacAdtReg, schemeBody(tm.tscm)) {
+          Some(_) -> true,
+          None -> false,
+        };
+        PcoAbsVal { ..topAbsVal(), pavCtorTag: if (isNullNiche) None else Some((adtName, tag)) }
+      }
     },
     TmUn(UnNeg, inner) -> {
       let tk = classifyPcoType(schemeBody(tm.tscm));
@@ -950,88 +959,102 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         },
       }
     },
-    TmBin(op, l, r) -> {
-      let lv = evalPcoAbs(ctx, env, l);
-      if (lv.pavDiverged) divergedAbsVal()
-      else {
-        let rv = evalPcoAbs(ctx, env, r);
-        if (rv.pavDiverged) divergedAbsVal()
+    TmBin(op, l, r) ->
+      if (match op { OpAnd -> true, OpOr -> true, _ -> false }) {
+        let isAnd = match op { OpAnd -> true, _ -> false };
+        let lv = evalPcoAbs(ctx, env, l);
+        let lhsConst = if (lv.pavDiverged) None else evalPcoCondConst(ctx, env, l);
+        let rhsSkipped = match lhsConst {
+          Some(b) -> (isAnd && !b) || (!isAnd && b),
+          None -> false,
+        };
+        let rhsDiv =
+          if (lv.pavDiverged || rhsSkipped) false
+          else evalPcoAbs(ctx, narrowPcoEnvByCond(ctx, env, l, isAnd), r).pavDiverged;
+        if (pcoShortCircuitDiverges(isAnd, lhsConst, lv.pavDiverged, rhsDiv)) divergedAbsVal()
+        else topAbsVal()
+      } else {
+        let lv = evalPcoAbs(ctx, env, l);
+        if (lv.pavDiverged) divergedAbsVal()
         else {
-          let tk = classifyPcoType(schemeBody(tm.tscm));
-          let ltk = classifyPcoType(schemeBody(l.tscm));
-          if (!pcoTypeAllowsOrderFacts(tk) || tk != ltk) topAbsVal()
-          else match refWidthOfType(schemeBody(tm.tscm)) {
-            None -> topAbsVal(),
-            Some(w) -> {
-              let is32 = refWidthEqual(w, RefW32);
-              let lf = lv.pavScalar ?? emptyRefFact(w);
-              let rf = rv.pavScalar ?? emptyRefFact(w);
-              let sf: RefFact = match op {
-                OpAdd -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
-                  (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
-                    match (refCheckedAdd(w, lmn, rmn), refCheckedAdd(w, lmx, rmx)) {
+          let rv = evalPcoAbs(ctx, env, r);
+          if (rv.pavDiverged) divergedAbsVal()
+          else {
+            let tk = classifyPcoType(schemeBody(tm.tscm));
+            let ltk = classifyPcoType(schemeBody(l.tscm));
+            if (!pcoTypeAllowsOrderFacts(tk) || tk != ltk) topAbsVal()
+            else match refWidthOfType(schemeBody(tm.tscm)) {
+              None -> topAbsVal(),
+              Some(w) -> {
+                let is32 = refWidthEqual(w, RefW32);
+                let lf = lv.pavScalar ?? emptyRefFact(w);
+                let rf = rv.pavScalar ?? emptyRefFact(w);
+                let sf: RefFact = match op {
+                  OpAdd -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
+                    (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
+                      match (refCheckedAdd(w, lmn, rmn), refCheckedAdd(w, lmx, rmx)) {
+                        (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
+                        _ -> emptyRefFact(w),
+                      },
+                    _ -> emptyRefFact(w),
+                  },
+                  OpSub -> {
+                    let wMin = refMinBound(w);
+                    let wMax = refMaxBound(w);
+                    let lmn = match lf.rfMin { Some(m) -> m, None -> wMin };
+                    let lmx = match lf.rfMax { Some(m) -> m, None -> wMax };
+                    let rmn = match rf.rfMin { Some(m) -> m, None -> wMin };
+                    let rmx = match rf.rfMax { Some(m) -> m, None -> wMax };
+                    match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
                       (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
                       _ -> emptyRefFact(w),
-                    },
-                  _ -> emptyRefFact(w),
-                },
-                OpSub -> {
-                  let wMin = refMinBound(w);
-                  let wMax = refMaxBound(w);
-                  let lmn = match lf.rfMin { Some(m) -> m, None -> wMin };
-                  let lmx = match lf.rfMax { Some(m) -> m, None -> wMax };
-                  let rmn = match rf.rfMin { Some(m) -> m, None -> wMin };
-                  let rmx = match rf.rfMax { Some(m) -> m, None -> wMax };
-                  match (refCheckedSub(w, lmn, rmx), refCheckedSub(w, lmx, rmn)) {
-                    (Some(nmn), Some(nmx)) -> refRangeFact(w, nmn, nmx),
-                    _ -> emptyRefFact(w),
-                  }
-                },
-                OpDiv ->
-                  if (refFactIsNonNeg(lf) && match rf.rfMin { Some(rmn) -> rmn >= 1, None -> false }) {
-                    let mx = match (lf.rfMax, rf.rfMin) {
-                      (Some(lmx), Some(rmn)) if (rmn >= 1) -> Some(lmx / rmn),
-                      _ -> lf.rfMax,
+                    }
+                  },
+                  OpDiv ->
+                    if (refFactIsNonNeg(lf) && match rf.rfMin { Some(rmn) -> rmn >= 1, None -> false }) {
+                      let mx = match (lf.rfMax, rf.rfMin) {
+                        (Some(lmx), Some(rmn)) if (rmn >= 1) -> Some(lmx / rmn),
+                        _ -> lf.rfMax,
+                      };
+                      refNormalizeFact(RefFact { rfWidth: w, rfMin: Some(0), rfMax: mx, rfNeZero: false, rfNeNeg1: true, rfNeMin: true })
+                    } else emptyRefFact(w),
+                  OpRem -> {
+                    let rBound = match (rf.rfMin, rf.rfMax) {
+                      (Some(rmn), Some(rmx)) if (rmn >= 1 && rmx > 0) -> Some(rmx - 1),
+                      _ -> None,
                     };
-                    refNormalizeFact(RefFact { rfWidth: w, rfMin: Some(0), rfMax: mx, rfNeZero: false, rfNeNeg1: true, rfNeMin: true })
-                  } else emptyRefFact(w),
-                OpRem -> {
-                  let rBound = match (rf.rfMin, rf.rfMax) {
-                    (Some(rmn), Some(rmx)) if (rmn >= 1 && rmx > 0) -> Some(rmx - 1),
-                    _ -> None,
-                  };
-                  let mn = if (refFactIsNonNeg(lf)) Some(0) else match rBound { Some(b) -> Some(0 - b), None -> None };
-                  refNormalizeFact(RefFact { rfWidth: w, rfMin: mn, rfMax: rBound, rfNeZero: false, rfNeNeg1: refFactIsNonNeg(lf), rfNeMin: true })
-                },
-                OpBitAnd -> evalPcoBitBin(w, op, lf, rf),
-                OpBitOr -> evalPcoBitBin(w, op, lf, rf),
-                OpShl -> evalPcoBitBin(w, op, lf, rf),
-                OpShr -> evalPcoBitBin(w, op, lf, rf),
-                OpUshr -> evalPcoBitBin(w, op, lf, rf),
-                _ -> emptyRefFact(w),
-              };
-              let relsRev: Cell (List PcoRetParamRel) = cell Nil;
-              match (op, lv.pavId, extractIntLit(r, w)) {
-                (OpSub, Some(lid), Some(k)) if (pcoSubConstStrictlyLt(is32, lf.rfMin, k)) ->
-                  forEach(deriveParamRelsForId(env, ctx.pacParamCount, lid), pr -> match pr {
-                    PprEq(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
-                    PprLe(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
-                    PprLt(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
-                    _ -> (),
-                  }),
-                _ -> (),
-              };
-              let sfOpt = if (refFactIsEmpty(sf)) None else Some(sf);
-              PcoAbsVal {
-                ..topAbsVal(),
-                pavScalar: sfOpt,
-                pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, @relsRev),
-              }
-            },
+                    let mn = if (refFactIsNonNeg(lf)) Some(0) else match rBound { Some(b) -> Some(0 - b), None -> None };
+                    refNormalizeFact(RefFact { rfWidth: w, rfMin: mn, rfMax: rBound, rfNeZero: false, rfNeNeg1: refFactIsNonNeg(lf), rfNeMin: true })
+                  },
+                  OpBitAnd -> evalPcoBitBin(w, op, lf, rf),
+                  OpBitOr -> evalPcoBitBin(w, op, lf, rf),
+                  OpShl -> evalPcoBitBin(w, op, lf, rf),
+                  OpShr -> evalPcoBitBin(w, op, lf, rf),
+                  OpUshr -> evalPcoBitBin(w, op, lf, rf),
+                  _ -> emptyRefFact(w),
+                };
+                let relsRev: Cell (List PcoRetParamRel) = cell Nil;
+                match (op, lv.pavId, extractIntLit(r, w)) {
+                  (OpSub, Some(lid), Some(k)) if (pcoSubConstStrictlyLt(is32, lf.rfMin, k)) ->
+                    forEach(deriveParamRelsForId(env, ctx.pacParamCount, lid), pr -> match pr {
+                      PprEq(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
+                      PprLe(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
+                      PprLt(pIdx) -> relsRev <- addUniqueParamRel(@relsRev, PprLt(pIdx)),
+                      _ -> (),
+                    }),
+                  _ -> (),
+                };
+                let sfOpt = if (refFactIsEmpty(sf)) None else Some(sf);
+                PcoAbsVal {
+                  ..topAbsVal(),
+                  pavScalar: sfOpt,
+                  pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, @relsRev),
+                }
+              },
+            }
           }
         }
-      }
-    },
+      },
     TmLet(vd, val, body) -> {
       let vv = evalPcoAbs(ctx, env, val);
       if (vv.pavDiverged) divergedAbsVal()
@@ -1148,8 +1171,8 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         } else match mapGet(ctx.pacSummaries, nm) {
           Some(vrs) if (len(args) == vrs.vrsParamCount) -> {
             let reqsOk = !vrs.vrsHasRequires || (vrs.vrsAllReqsRepresentable && evalPcoCalleeReqsSatisfied(vrs.vrsReqs, argVals));
-            let plan = pcoCallTrustPlan(vrs.vrsSound, vrs.vrsHasRequires, vrs.vrsAllReqsRepresentable, reqsOk, false, false, false);
-            if (!plan.pcpTrustSummary) topAbsVal()
+            let plan = pcoCallApplyPlan(vrs.vrsSound, vrs.vrsHasRequires, vrs.vrsAllReqsRepresentable, reqsOk, false, false, false);
+            if (!plan.pcpApplySummary) topAbsVal()
             else {
               let sfOpt = match retWOpt {
                 Some(w) if (refWidthEqual(vrs.vrsFact.rfWidth, w) && !refFactIsEmpty(vrs.vrsFact)) -> Some(vrs.vrsFact),
@@ -1207,7 +1230,7 @@ pub def analyzePcoProgram(
   if (nCand == 0) out
   else {
     let nameArr: MutArray String = arrayNew(nCand, "");
-    let taintedArr: MutArray Bool = arrayNew(nCand, false);
+    let ineligibleArr: MutArray Bool = arrayNew(nCand, false);
     let selfRecArr: MutArray Bool = arrayNew(nCand, false);
     let adj: MutArray (List Int) = arrayNew(nCand, Nil);
     let idx = cell (nCand - 1);
@@ -1220,17 +1243,17 @@ pub def analyzePcoProgram(
         let nm = arrayGet(nameArr, i);
         forEach(mapGet(fns, nm), (fd: FunDef) -> {
           let calleesRev: Cell (List String) = cell Nil;
-          let tainted = cell false;
-          scanPcoBodyEligibility(fd.fnBody, fns, externs, origFnNames, verifiedFns, calleesRev, tainted);
+          let ineligible = cell false;
+          scanPcoBodyEligibility(fd.fnBody, fns, externs, origFnNames, verifiedFns, calleesRev, ineligible);
           let edgesRev: Cell (List Int) = cell Nil;
           forEach(@calleesRev, cnm -> match mapGet(candIdx, cnm) {
             Some(ci) -> {
               if (ci == i) arraySet(selfRecArr, i, true);
               edgesRev <- Cons(ci, @edgesRev)
             },
-            None -> tainted <- true,
+            None -> ineligible <- true,
           });
-          arraySet(taintedArr, i, @tainted);
+          arraySet(ineligibleArr, i, @ineligible);
           arraySet(adj, i, @edgesRev)
         });
         continue(i + 1)
@@ -1244,14 +1267,14 @@ pub def analyzePcoProgram(
           Cons(u, Nil) -> {
             let nm = arrayGet(nameArr, u);
             let isSelfRec = arrayGet(selfRecArr, u);
-            let isTainted = arrayGet(taintedArr, u);
+            let isIneligible = arrayGet(ineligibleArr, u);
             let allCalleesSound = all(arrayGet(adj, u), v ->
               match mapGet(out, arrayGet(nameArr, v)) {
                 Some(vs) -> vs.vrsSound,
                 None -> false,
               }
             );
-            if (!isSelfRec && !isTainted && allCalleesSound) {
+            if (!isSelfRec && !isIneligible && allCalleesSound) {
               forEach(mapGet(fns, nm), (fd: FunDef) -> {
                 let paramCount = len(fd.fnParams);
                 let entryVarIds = cell bceStrMapEmpty();
@@ -1293,6 +1316,7 @@ pub def analyzePcoProgram(
                   pacFns: fns,
                   pacExterns: externs,
                   pacOrigFnNames: origFnNames,
+                  pacAdtReg: adtReg,
                   pacSummaries: out,
                 };
                 let resVal = evalPcoAbs(absCtx, @initEnv, sp.fcsValBody);

@@ -27,7 +27,9 @@ use core.pco.kernel.{
   PcoReqCmpOp, PrLt, PrLe, PrGt, PrGe, PrEq, PrNe,
   PcoContainerKind, PckFixedLen, PckMutVec, PckMutBytes,
   PcoRetParamRel, PprLt, PprLe, PprGt, PprGe, PprEq,
-  PcoCallPlan, pcoCallTrustPlan,
+  PcoCallPlan, pcoCallApplyPlan,
+  PcoExprOutcomeKind, PeokDirectCall, PeokRcDup, PeokCompoundOrMerge,
+  pcoExprPreservesCallOutcome,
   PcoArgSnapMeta,
   pcoArgSnapUsableForScalar, pcoArgSnapUsableForContainer, pcoArgSnapUsableForRel
 }
@@ -729,6 +731,17 @@ pub def factBindLet(st: FactFnState, varName: String, varTy: Type, val: TaggedTe
 /// matching `ssaRegOpt`, pair it against active dominating `FactEnv.feVecFields` via the verified
 /// `vecAssumeMatchEntry` kernel. Returns `Some((lenReg, arrReg))` iff emitting `@llvm.assume(len <= cap)`
 /// is proven valid for the current container, mutation epoch, and scope.
+/// Classifies a Core term's syntactic outcome-ownership kind for `PcoCallOutcome` transfer.
+def classifyPcoTermOutcomeKind(tm: TaggedTerm): PcoExprOutcomeKind = match tm.tnode {
+  TmApplyDir(_, _) -> PeokDirectCall,
+  TmRcDup(inner, _) -> match classifyPcoTermOutcomeKind(inner) {
+    PeokDirectCall -> PeokRcDup,
+    PeokRcDup -> PeokRcDup,
+    PeokCompoundOrMerge -> PeokCompoundOrMerge,
+  },
+  _ -> PeokCompoundOrMerge,
+}
+
 pub def factBindLetWithVecAssume(
   st: FactFnState,
   varName: String,
@@ -736,29 +749,37 @@ pub def factBindLetWithVecAssume(
   val: TaggedTerm,
   dirtyInVal: BceWriteSummary,
   ssaRegOpt: Option (String, String),
-  callOutcomeOpt: Option PcoCallOutcome
+  callOutcomeOpt: Option PcoCallOutcome,
+  valUsesNullNiche: Bool
 ): Option (String, String) = {
   bindLetWithDirty(st, varName, varTy, val, bceMakeDirtyCells(dirtyInVal));
-  // Attach direct constructor tag for `let x = Some(...)` or PCO call outcome facts.
+  // Attach direct constructor tag (never for null-niche ADTs) or direct-call PCO outcome facts.
+  let allowCallOutcome = pcoExprPreservesCallOutcome(classifyPcoTermOutcomeKind(val));
   match bceStrMapGet((@st.ffEnv).feVarIds, varName) {
     Some(boundId) -> {
       let eRef = cell @st.ffEnv;
       let rawVal = match val.tnode { TmRcDup(inner, _) -> inner, _ -> val };
-      match rawVal.tnode {
-        TmMakeData(adtNm, tag, _, _, _) -> eRef <- setIdCtorTag(@eRef, boundId, adtNm, tag),
-        _ -> (),
+      if (!valUsesNullNiche) {
+        match rawVal.tnode {
+          TmMakeData(adtNm, tag, _, _, _) -> eRef <- setIdCtorTag(@eRef, boundId, adtNm, tag),
+          _ -> (),
+        }
       };
-      forEach(callOutcomeOpt, (out: PcoCallOutcome) -> {
-        forEach(out.pcoScalar, sf -> eRef <- setIdFact(@eRef, boundId, sf));
-        forEach(out.pcoCtorTag, ((adtNm, tag)) -> eRef <- setIdCtorTag(@eRef, boundId, adtNm, tag));
-        forEach(out.pcoIdRels, ((rel, tgtId)) -> match rel {
-          PprLt(_) -> eRef <- addLt(@eRef, boundId, tgtId),
-          PprLe(_) -> eRef <- addLe(@eRef, boundId, tgtId),
-          PprGt(_) -> eRef <- addLt(@eRef, tgtId, boundId),
-          PprGe(_) -> eRef <- addLe(@eRef, tgtId, boundId),
-          PprEq(_) -> eRef <- addEq(@eRef, boundId, tgtId),
+      if (allowCallOutcome) {
+        forEach(callOutcomeOpt, (out: PcoCallOutcome) -> {
+          forEach(out.pcoScalar, sf -> eRef <- setIdFact(@eRef, boundId, sf));
+          if (!valUsesNullNiche) {
+            forEach(out.pcoCtorTag, ((adtNm, tag)) -> eRef <- setIdCtorTag(@eRef, boundId, adtNm, tag))
+          };
+          forEach(out.pcoIdRels, ((rel, tgtId)) -> match rel {
+            PprLt(_) -> eRef <- addLt(@eRef, boundId, tgtId),
+            PprLe(_) -> eRef <- addLe(@eRef, boundId, tgtId),
+            PprGt(_) -> eRef <- addLt(@eRef, tgtId, boundId),
+            PprGe(_) -> eRef <- addLe(@eRef, tgtId, boundId),
+            PprEq(_) -> eRef <- addEq(@eRef, boundId, tgtId),
+          })
         })
-      });
+      };
       st.ffEnv <- @eRef
     },
     None -> (),
@@ -957,7 +978,8 @@ pub def factCaptureCallArgSnap(
   argTm: TaggedTerm,
   argLlvmReg: String,
   meta: PcoArgSnapMeta,
-  argCallOutcomeOpt: Option PcoCallOutcome
+  argCallOutcomeOpt: Option PcoCallOutcome,
+  argUsesNullNiche: Bool
 ): PcoCallArgSnap = {
   let env = @st.ffEnv;
   let cells = @st.ffCells;
@@ -965,6 +987,9 @@ pub def factCaptureCallArgSnap(
   let argTy = schemeBody(rawArg.tscm);
   let wOpt = refWidthOfType(argTy);
   let scalarClean = pcoArgSnapUsableForScalar(meta);
+  let effArgOutcome =
+    if (pcoExprPreservesCallOutcome(classifyPcoTermOutcomeKind(argTm))) argCallOutcomeOpt
+    else None;
   let factIdOpt = match rawArg.tnode {
     TmVar(vn) -> bceStrMapGet(env.feVarIds, vn),
     _ -> None,
@@ -975,7 +1000,7 @@ pub def factCaptureCallArgSnap(
       None -> None,
       Some(w) -> {
         let f0 = evalFactRec(st, env, cells, BceDirtyNone, rawArg, w, 0);
-        let f1 = match argCallOutcomeOpt {
+        let f1 = match effArgOutcome {
           Some(out) -> match out.pcoScalar {
             Some(cs) if (refWidthEqual(cs.rfWidth, w)) ->
               if (refFactIsEmpty(f0)) cs else refMeetFact(f0, cs),
@@ -994,11 +1019,11 @@ pub def factCaptureCallArgSnap(
     };
   let ctorTagOpt: Option (String, Int) =
     if (!scalarClean) None
-    else match argCallOutcomeOpt {
-      Some(out) if (match out.pcoCtorTag { Some(_) -> true, None -> false }) -> out.pcoCtorTag,
+    else match effArgOutcome {
+      Some(out) if (!argUsesNullNiche && match out.pcoCtorTag { Some(_) -> true, None -> false }) -> out.pcoCtorTag,
       _ -> match rawArg.tnode {
         TmVar(vn) -> getVarCtorTag(env, vn),
-        TmMakeData(adtNm, tag, _, _, _) -> Some((adtNm, tag)),
+        TmMakeData(adtNm, tag, _, _, _) if (!argUsesNullNiche) -> Some((adtNm, tag)),
         _ -> None,
       },
     };
@@ -1159,7 +1184,7 @@ def checkSinglePcoReqClause(
   },
 }
 
-/// Evaluates PCO Layer 1-2 call-site trust and `$pco_fast` routing against the immutable
+/// Evaluates PCO Layer 1-2 call-site eligibility and `$pco_fast` routing against the immutable
 /// left-to-right per-argument snapshots `argSnaps`.
 /// Returns `(PcoCallPlan, Option PcoCallOutcome, List (PcoRetParamRel, String, RefWidth))`.
 pub def factEvaluatePcoCallSite(
@@ -1171,7 +1196,7 @@ pub def factEvaluatePcoCallSite(
   fastEntryExists: Bool,
   fastEntryAbiMatches: Bool
 ): (PcoCallPlan, Option PcoCallOutcome, List (PcoRetParamRel, String, RefWidth)) = {
-  let emptyPlan = pcoCallTrustPlan(false, false, false, false, isCheckMode, false, false);
+  let emptyPlan = pcoCallApplyPlan(false, false, false, false, isCheckMode, false, false);
   match mapGet(st.ffVerifiedSummaries, calleeName) {
     None -> (emptyPlan, None, Nil),
     Some(vrs) ->
@@ -1182,7 +1207,7 @@ pub def factEvaluatePcoCallSite(
           if (!vrs.vrsHasRequires) true
           else if (!vrs.vrsAllReqsRepresentable) false
           else all(vrs.vrsReqs, cl -> checkSinglePcoReqClause(env, argSnaps, finalMutEpoch, cl));
-        let plan = pcoCallTrustPlan(
+        let plan = pcoCallApplyPlan(
           vrs.vrsSound,
           vrs.vrsHasRequires,
           vrs.vrsAllReqsRepresentable,
@@ -1191,7 +1216,7 @@ pub def factEvaluatePcoCallSite(
           fastEntryExists,
           fastEntryAbiMatches
         );
-        if (!plan.pcpTrustSummary) (plan, None, Nil)
+        if (!plan.pcpApplySummary) (plan, None, Nil)
         else {
           let scalarCell: Cell (Option RefFact) = cell (match vrs.vrsRetWidth {
             Some(rw) if (refWidthEqual(vrs.vrsFact.rfWidth, rw) && !refFactIsEmpty(vrs.vrsFact)) -> Some(vrs.vrsFact),
@@ -1249,26 +1274,35 @@ pub def factEvaluatePcoCallSite(
   }
 }
 
-/// Queries a proven ADT `(adtName, tag)` for a `TmMatch` scrutinee (fail-closed if dirty).
+/// Queries a proven ADT `(adtName, tag)` for a `TmMatch` scrutinee (fail-closed if dirty
+/// or if the scrutinee type uses a null-pointer niche representation).
 pub def factGetScrutCtorTag(
   stOpt: Option FactFnState,
   scrutTm: TaggedTerm,
   callOutcomeOpt: Option PcoCallOutcome,
-  dirtyScrut: BceWriteSummary
-): Option (String, Int) = match dirtyScrut {
-  BceWritesList(Nil) -> match callOutcomeOpt {
-    Some(out) if (match out.pcoCtorTag { Some(_) -> true, None -> false }) -> out.pcoCtorTag,
-    _ -> {
-      let raw = match scrutTm.tnode { TmRcDup(inner, _) -> inner, _ -> scrutTm };
-      match raw.tnode {
-        TmMakeData(adtNm, tag, _, _, _) -> Some((adtNm, tag)),
-        TmVar(vn) -> match stOpt {
-          Some(st) -> getVarCtorTag(@st.ffEnv, vn),
-          None -> None,
+  dirtyScrut: BceWriteSummary,
+  scrutUsesNullNiche: Bool
+): Option (String, Int) =
+  if (scrutUsesNullNiche) None
+  else match dirtyScrut {
+    BceWritesList(Nil) -> {
+      let effOut =
+        if (pcoExprPreservesCallOutcome(classifyPcoTermOutcomeKind(scrutTm))) callOutcomeOpt
+        else None;
+      match effOut {
+        Some(out) if (match out.pcoCtorTag { Some(_) -> true, None -> false }) -> out.pcoCtorTag,
+        _ -> {
+          let raw = match scrutTm.tnode { TmRcDup(inner, _) -> inner, _ -> scrutTm };
+          match raw.tnode {
+            TmMakeData(adtNm, tag, _, _, _) -> Some((adtNm, tag)),
+            TmVar(vn) -> match stOpt {
+              Some(st) -> getVarCtorTag(@st.ffEnv, vn),
+              None -> None,
+            },
+            _ -> None,
+          }
         },
-        _ -> None,
       }
     },
-  },
-  _ -> None,
-}
+    _ -> None,
+  }

@@ -2450,8 +2450,8 @@ def _submit_d1_tasks(
         (
             "arrayLenMaxForElemBytes_drop_div",
             repo_root / "src" / "core" / "facts" / "env.sdr",
-            "    if (elemBytes <= 0) cap else cap / elemBytes",
-            "    cap",
+            "  if (elemBytes <= 0) cap else cap / elemBytes",
+            "  cap",
             ["--fn", "arrayLenMaxForElemBytes"],
         ),
         (
@@ -2464,8 +2464,8 @@ def _submit_d1_tasks(
         (
             "strSliceCheckDecision_drop_a2Clean_on_endLeLen",
             repo_root / "src" / "core" / "facts" / "rel.sdr",
-            "    let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;",
-            "    let elideEndLeLen = sLenKnown && endLeLenPostA1;",
+            "  let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;",
+            "  let elideEndLeLen = sLenKnown && endLeLenPostA1;",
             ["--fn", "strSliceCheckDecision"],
         ),
         (

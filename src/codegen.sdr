@@ -59,7 +59,7 @@ use codegen.purity_kernel.{
   FskImmutableAdt, FskClosureFv, FskMutableCell, FskTrmcHole
 }
 use codegen.shared.{
-  strLastIndexOfByte, eachListIndexed, eachZippedIndexed, extractAdtNameAndArgs,
+  strLastIndexOfByte, eachListIndexed, eachZippedIndexed, extractAdtNameAndArgs, findNullNiche,
   cguHashStr, resolveFnOwnerName, cguUserModKey, estimateTermWeight,
   sidraImplRawSymWithReserved, bootCtorsAnchorRawSym, collectFreestandingRtStorageSyms,
   termMayUseFreshOutsideContainerIn, termReturnsFreshUnescapedPtrIn
@@ -96,6 +96,7 @@ use core.pco.kernel.{
   pcoDivLoweringDecision,
   PcoRetParamRel, PprLt, PprLe, PprGt, PprGe, PprEq,
   PcoMatchArmAction, PmaSkipUnreachable, PmaTakeUnconditional, PmaKeepChecked, pcoMatchArmDecision,
+  PcoExprOutcomeKind, PeokDirectCall, PeokRcDup, PeokCompoundOrMerge, pcoExprPreservesCallOutcome,
   pcoArgEvalInit, pcoArgEvalStep
 }
 pub use codegen.ir.{
@@ -2810,6 +2811,13 @@ def patIsAlwaysInfallibleBinder(pat: Pattern): Bool = match pat {
   _ -> false,
 }
 
+def adtUsesNullNiche(mctx: ModEmitCtx, ty: Type): Bool =
+  (match findNullNiche(mctx.mcAdtReg, ty) { Some(_) -> true, None -> false })
+  || match unboxedAdtSpec(mctx.mcLayout, ty) {
+    Some(spec) -> match spec.uaKind { UaNullNiche -> true, _ -> false },
+    None -> false,
+  }
+
 def tryPruneMatchArmsByProvenTag(
   mctx: ModEmitCtx,
   scrutTy: Type,
@@ -2819,6 +2827,7 @@ def tryPruneMatchArmsByProvenTag(
   scrutDirty: Bool
 ): (List CoreArm, Bool, Bool) = {
   let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
+  let isNullNiche = adtUsesNullNiche(mctx, scrutTy);
   if (adtName != provenAdt) (arms, false, false)
   else match mapGet(mctx.mcAdtReg, adtName) {
     None -> (arms, false, false),
@@ -2839,7 +2848,7 @@ def tryPruneMatchArmsByProvenTag(
             },
             _ -> (false, -1, !patIsAlwaysInfallibleBinder(arm.caPat)),
           };
-          match pcoMatchArmDecision(true, provenTag, armIsCtor, armTag, armHasSubPatCheck, hasGuard, scrutDirty) {
+          match pcoMatchArmDecision(true, provenTag, armIsCtor, armTag, armHasSubPatCheck, hasGuard, scrutDirty, isNullNiche) {
             PmaSkipUnreachable -> prunedAny <- true,
             PmaTakeUnconditional -> {
               keptRev <- Cons(arm, @keptRev);
@@ -2927,6 +2936,7 @@ def genExprCore(
   let effInTail = if (isTrmc) false else inTail;
   // Clear any unconsumed PCO call outcome before evaluating a fresh expression.
   factClearLastCallOutcomeOpt(@fctx.fcRefState);
+  let didSetDirectOutcome = cell false;
   // Consume `fcPendingLet` immediately so subexpressions never inherit outer strategy!
   let directLetVar = @fctx.fcPendingLet;
   fctx.fcPendingLet <- None;
@@ -3241,7 +3251,7 @@ def genExprCore(
                           _ -> None,
                         }
                       } else None;
-                    match factBindLetWithVecAssume(st, vd.vname, vSidraTy, val, factWritesSince(st, factLogBeforeVal), ssaOpt, valCallOutcome) {
+                    match factBindLetWithVecAssume(st, vd.vname, vSidraTy, val, factWritesSince(st, factLogBeforeVal), ssaOpt, valCallOutcome, adtUsesNullNiche(mctx, vSidraTy)) {
                       Some((lenVal, arrVal)) -> {
                         let cap64 = emitInvariantLoadMeta(fctx, "i64", arrVal, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
                         let ok = emitAssign4(fctx, "icmp ule i64 ", lenVal, ", ", cap64);
@@ -3687,7 +3697,7 @@ def genExprCore(
                           };
                           let (nextSt, snapMeta) = pcoArgEvalStep(@argEvalSt, endW, endM, isImm);
                           argEvalSt <- nextSt;
-                          argSnapsRev <- Cons(factCaptureCallArgSnap(st, a, av, snapMeta, argOut), @argSnapsRev)
+                          argSnapsRev <- Cons(factCaptureCallArgSnap(st, a, av, snapMeta, argOut, adtUsesNullNiche(mctx, schemeBody(a.tscm))), @argSnapsRev)
                         })
                       } else {
                         factClearLastCallOutcomeOpt(@fctx.fcRefState)
@@ -3793,6 +3803,7 @@ def genExprCore(
                     };
                     if (!calleeNonMut) factOnContainerMutationOpt(@fctx.fcRefState);
                     factSetLastCallOutcomeOpt(@fctx.fcRefState, pcoOutcomeOpt);
+                    didSetDirectOutcome <- true;
                     dirRes
                   },
                 },
@@ -4609,9 +4620,10 @@ def genExprCore(
             let scrutTy = schemeBody(scrut.tscm);
             let borrowedContainer = isContainerBorrowedScrut(fctx, mctx, scrut);
             let scrutIsDirty = match dirtyScrut { BceWritesList(Nil) -> false, _ -> true };
+            let scrutIsNullNiche = adtUsesNullNiche(mctx, scrutTy);
             let (effArms, singleProvenUncond, prunedByTag) =
-              if (mctx.mcIsLayoutOnly) (arms, false, false)
-              else match factGetScrutCtorTag(@fctx.fcRefState, scrut, scrutCallOutcome, dirtyScrut) {
+              if (mctx.mcIsLayoutOnly || scrutIsNullNiche) (arms, false, false)
+              else match factGetScrutCtorTag(@fctx.fcRefState, scrut, scrutCallOutcome, dirtyScrut, scrutIsNullNiche) {
                 Some((provenAdt, provenTag)) ->
                   tryPruneMatchArmsByProvenTag(mctx, scrutTy, arms, provenAdt, provenTag, scrutIsDirty),
                 None -> (arms, false, false),
@@ -4793,6 +4805,17 @@ def genExprCore(
         }
       },
     },
+  };
+  let exprOutcomeKind: PcoExprOutcomeKind = match inlinedFmtOpt {
+    Some(_) -> PeokCompoundOrMerge,
+    None -> match tm.tnode {
+      TmApplyDir(_, _) -> if (@didSetDirectOutcome) PeokDirectCall else PeokCompoundOrMerge,
+      TmRcDup(_, _) -> PeokRcDup,
+      _ -> PeokCompoundOrMerge,
+    },
+  };
+  if (!pcoExprPreservesCallOutcome(exprOutcomeKind)) {
+    factClearLastCallOutcomeOpt(@fctx.fcRefState)
   };
   match trmcOpt {
     Some(tctx) -> emitTrmcBaseReturn(fctx, tctx, exprRes),

@@ -3,7 +3,7 @@
 # and cold Z3 negative-mutant regression suite for Proof-Carrying Optimization (PCO) Layer 1-2:
 #   1. Layer 1-2 positive IR checks (!range, @llvm.assume, udiv/urem, zero arr.oob_trap,
 #      zero unreachable Option::None panic branch, Layer 2 $pco_fast routing in --contracts=check)
-#      and fail-closed negative controls (unproved ensures, assume-tainted, extern-tainted,
+#      and fail-closed negative controls (unproved ensures, assume-guarded, extern-backed,
 #      unproven precondition call sites) with erase/check/eval/native parity.
 #   2. Formal parameter shadowing via unique SSA FactId attribution (let/match/rebind)
 #      under both --contracts=erase and --contracts=check.
@@ -11,9 +11,11 @@
 #   4. IEEE-754 Float/Float32 NaN and signed-zero isolation (no reflexivity/trichotomy rewrites).
 #   5. Cell / mutable container side-effect & left-to-right evaluation-order probes
 #      (args, erase, branch, letwrite, guard, guard+literal, short-circuit, loops, Vec alias).
-#   6. Layer 2 $pco_fast preservation of ensures, nested patterns, decreases, assert, and taint gates.
+#   6. Layer 2 $pco_fast preservation of ensures, nested patterns, decreases, assert, and eligibility gates.
 #   7. Multi-CGU incremental cache invalidation & SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency.
-#   8. Cold Z3 (--no-cache) proofs + body-only negative mutants for all core.pco.kernel
+#   8. Compound arithmetic / if / match merge call-outcome isolation, short-circuit RHS panic
+#      reachability, and null-pointer-niche ADT tag-check preservation (R1 + CI regressions).
+#   9. Cold Z3 (--no-cache) proofs + body-only negative mutants for all core.pco.kernel
 #      verified defs, universal bitvector theorems, and 3-induction arg-eval protocol.
 set -eu
 
@@ -32,13 +34,25 @@ case "$SIDRA_RUNTIME" in
     *) SIDRA_RUNTIME="$REPO_ROOT/$SIDRA_RUNTIME" ;;
 esac
 
+CC="${CC:-clang}"
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
+HOST_CC_TARGET=""
+HOST_CC_LIBS=""
+HOST_CC_PTHREAD="-pthread"
 EXE_EXT=""
 if [ "${OS:-}" = "Windows_NT" ] || case "$UNAME_S" in MINGW*|MSYS*|CYGWIN*) true ;; *) false ;; esac; then
+    HOST_CC_LIBS="-lws2_32 -lbcrypt -Wl,/STACK:16777216"
+    HOST_CC_PTHREAD=""
     EXE_EXT=".exe"
 elif [ "$UNAME_S" = "Darwin" ]; then
     export MACOSX_DEPLOYMENT_TARGET=14.0
+    case "$UNAME_M" in
+        arm64|aarch64) HOST_CC_TARGET="-target arm64-apple-macosx14.0" ;;
+        x86_64|amd64)  HOST_CC_TARGET="-target x86_64-apple-macosx14.0" ;;
+    esac
+else
+    HOST_CC_LIBS="-lm"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_pco_l12.XXXXXX")"
@@ -136,7 +150,7 @@ pub verified def unprovedEnsures(x: Int): Int
     d
 }
 
-pub verified def assumeTainted(x: Int): Int
+pub verified def assumeGuarded(x: Int): Int
     ensures r -> r >= 0
 = {
     assume(x >= 0);
@@ -147,7 +161,7 @@ pub verified def assumeTainted(x: Int): Int
     d
 }
 
-pub verified def externTainted(x: Int): Int
+pub verified def externBacked(x: Int): Int
     ensures r -> r >= 0
 = {
     let a = extAbs(x);
@@ -186,12 +200,12 @@ def main(): Void = {
     let uy = unprovedEnsures(opaqueInt(3));
     let uq = if (uy > 0) ux / uy else 0;
 
-    let ax = assumeTainted(opaqueInt(10));
-    let ay = assumeTainted(opaqueInt(3));
+    let ax = assumeGuarded(opaqueInt(10));
+    let ay = assumeGuarded(opaqueInt(3));
     let aq = if (ay > 0) ax / ay else 0;
 
-    let ex = externTainted(opaqueInt(-10));
-    let ey = externTainted(opaqueInt(3));
+    let ex = externBacked(opaqueInt(-10));
+    let ey = externBacked(opaqueInt(3));
     let eq = if (ey > 0) ex / ey else 0;
 
     let unp = clampPosSafe(opaqueInt(7));
@@ -243,7 +257,7 @@ for mode, ir in [("erase", erase_ir), ("check", check_ir)]:
     assert "urem i64 " in main_fn, f"[{mode}] expected srem -> urem lowering"
     assert "arr.oob_trap" not in main_fn, f"[{mode}] expected arr.oob_trap eliminated by cross-function clampIdx"
     assert "unreachable_none_marker" not in ir, f"[{mode}] expected Option::None panic branch pruned"
-    for bad in ["unprovedEnsures", "assumeTainted", "externTainted"]:
+    for bad in ["unprovedEnsures", "assumeGuarded", "externBacked"]:
         assert not re.search(r"call [^\n]*@__sdr_fn_" + bad + r"\([^\n]+!range", main_fn), f"[{mode}] unexpected !range on {bad}"
     # Unproven clampPosSafe(opaqueInt(7)) must never receive !range;
     # in erase mode there are 2 direct calls (proven b0 gets !range, unproven gets none);
@@ -660,7 +674,7 @@ EOF
 expect_check_trap "probe_alias_arg" "$TMP_DIR/probe_alias_arg.sdr" "requires violated"
 
 # ---------------------------------------------------------------------------
-# 6. Layer 2 $pco_fast Preservation of ensures / nested / decreases / assert / taint gates
+# 6. Layer 2 $pco_fast Preservation of ensures / nested / decreases / assert / eligibility gates
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/probe_nested_ensures.sdr" << 'EOF'
 use std.option.{Option, Some, None}
@@ -703,10 +717,10 @@ def main(): Void = printLn(intToStr(accept(-7, 0)))
 EOF
 expect_check_trap "probe_public" "$TMP_DIR/probe_public.sdr" "requires violated"
 
-cat > "$TMP_DIR/probe_taints.sdr" << 'EOF'
+cat > "$TMP_DIR/probe_ineligible.sdr" << 'EOF'
 use std.str.intToStr
 def plain(x: Int): Int = if (x < 0) 0 else x
-pub verified def taint(x: Int): Int
+pub verified def assumeFn(x: Int): Int
     requires x >= 0
 = { assume(x != 77); x }
 pub verified def wrapper(x: Int): Int
@@ -724,11 +738,11 @@ pub verified def even(x: Int): Int
 pub verified def odd(x: Int): Int
     requires x >= 0
 = if (x == 0) 0 else even(x - 1)
-def main(): Void = printLn(intToStr(taint(4) + wrapper(4) + indirect(4, plain) + rec(4) + even(4)))
+def main(): Void = printLn(intToStr(assumeFn(4) + wrapper(4) + indirect(4, plain) + rec(4) + even(4)))
 EOF
-"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=check --emit-llvm -o "$TMP_DIR/taints.ll" "$TMP_DIR/probe_taints.sdr"
-if grep -q '\$pco_fast' "$TMP_DIR/taints.ll"; then
-    echo "FAIL [probe_taints]: tainted/cyclic/wrapper/indirect functions must never emit \$pco_fast" >&2
+"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=check --emit-llvm -o "$TMP_DIR/ineligible.ll" "$TMP_DIR/probe_ineligible.sdr"
+if grep -q '\$pco_fast' "$TMP_DIR/ineligible.ll"; then
+    echo "FAIL [probe_ineligible]: ineligible/cyclic/wrapper/indirect functions must never emit \$pco_fast" >&2
     exit 1
 fi
 
@@ -796,7 +810,130 @@ if [ "$C2" != "222" ] || [ "$CC_OUT" != "222" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 8. Cold Z3 Proofs + Body-Only Negative Mutants for core.pco.kernel
+# 8. R1 & CI Regressions: Compound / Merge Outcome Isolation, Short-Circuit
+#    RHS Panic Reachability, and Null-Pointer-Niche ADT Parity
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/compound_merge_outcome.sdr" << 'EOF'
+use std.str.intToStr
+def opaqueInt(x: Int): Int = {
+    let acc = cell x;
+    for (i = 0) {
+        if (i < 1) { acc <- @acc + 0; continue(i + 1) }
+    };
+    @acc
+}
+pub verified def clip(x: Int): Int = {
+    let a = if (x < 0) 0 else x;
+    let b = if (a > 99) 99 else a;
+    let c = if (b < 0) 0 else b;
+    let d = if (c > 90) 90 else c;
+    if (d > 80) 80 else d
+}
+def main(): Void = {
+    let v1 = -10 + clip(opaqueInt(3));
+    let v2 = if (opaqueInt(1) > 0) -7 else clip(opaqueInt(3));
+    let v3 = match opaqueInt(1) { 1 -> -7, _ -> clip(opaqueInt(3)) };
+    printLn(intToStr(v1) + ":" + intToStr(v1 / 2) + "|" + intToStr(v2) + ":" + intToStr(v2 / 2) + "|" + intToStr(v3) + ":" + intToStr(v3 / 2))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cmo_e$EXE_EXT" "$TMP_DIR/compound_merge_outcome.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/cmo_c$EXE_EXT" "$TMP_DIR/compound_merge_outcome.sdr"
+CMO_E="$(strip_cr "$("$TMP_DIR/cmo_e$EXE_EXT")")"
+CMO_C="$(strip_cr "$("$TMP_DIR/cmo_c$EXE_EXT")")"
+CMO_I="$(strip_cr "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/compound_merge_outcome.sdr")")"
+if [ "$CMO_E" != "-7:-3|-7:-3|-7:-3" ] || [ "$CMO_C" != "-7:-3|-7:-3|-7:-3" ] || [ "$CMO_I" != "-7:-3|-7:-3|-7:-3" ]; then
+    echo "FAIL [compound_merge_outcome]: erase='$CMO_E' check='$CMO_C' eval='$CMO_I' expected='-7:-3|-7:-3|-7:-3'" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/compound_fast_entry_trap.sdr" << 'EOF'
+use std.str.intToStr
+def opaqueInt(x: Int): Int = {
+    let acc = cell x;
+    for (i = 0) {
+        if (i < 1) { acc <- @acc + 0; continue(i + 1) }
+    };
+    @acc
+}
+pub verified def clip(x: Int): Int = {
+    let a = if (x < 0) 0 else x;
+    let b = if (a > 99) 99 else a;
+    let c = if (b < 0) 0 else b;
+    let d = if (c > 90) 90 else c;
+    if (d > 80) 80 else d
+}
+pub verified def accept(x: Int): Int
+    requires x >= 0
+= x
+def main(): Void = {
+    let v = -10 + clip(opaqueInt(3));
+    printLn(intToStr(accept(v)))
+}
+EOF
+expect_check_trap "compound_fast_entry_trap" "$TMP_DIR/compound_fast_entry_trap.sdr" "requires violated"
+
+cat > "$TMP_DIR/short_circuit_rhs_panic.sdr" << 'EOF'
+use std.str.intToStr
+def opaqueInt(x: Int): Int = {
+    let acc = cell x;
+    for (i = 0) {
+        if (i < 1) { acc <- @acc + 0; continue(i + 1) }
+    };
+    @acc
+}
+pub verified def selectAnd(x: Int, b: Bool): Int = {
+    if (x >= 0) { let a = if (x > 10) 10 else x; let c = if (a < 0) 0 else a; if (c > 5) 5 else c } else {
+        let ok = b && panic("rhs");
+        if (ok) 0 else -7
+    }
+}
+pub verified def selectOr(x: Int, b: Bool): Int = {
+    if (x >= 0) { let a = if (x > 10) 10 else x; let c = if (a < 0) 0 else a; if (c > 5) 5 else c } else {
+        let ok = b || panic("rhs");
+        if (ok) -7 else 0
+    }
+}
+def main(): Void = {
+    let v1 = selectAnd(opaqueInt(-1), opaqueInt(0) > 0);
+    let v2 = selectOr(opaqueInt(-1), opaqueInt(1) > 0);
+    printLn(intToStr(v1) + ":" + intToStr(v1 / 2) + "|" + intToStr(v2) + ":" + intToStr(v2 / 2))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scrp_e$EXE_EXT" "$TMP_DIR/short_circuit_rhs_panic.sdr"
+"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scrp_c$EXE_EXT" "$TMP_DIR/short_circuit_rhs_panic.sdr"
+SCRP_E="$(strip_cr "$("$TMP_DIR/scrp_e$EXE_EXT")")"
+SCRP_C="$(strip_cr "$("$TMP_DIR/scrp_c$EXE_EXT")")"
+SCRP_I="$(strip_cr "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/short_circuit_rhs_panic.sdr")")"
+if [ "$SCRP_E" != "-7:-3|-7:-3" ] || [ "$SCRP_C" != "-7:-3|-7:-3" ] || [ "$SCRP_I" != "-7:-3|-7:-3" ]; then
+    echo "FAIL [short_circuit_rhs_panic]: erase='$SCRP_E' check='$SCRP_C' eval='$SCRP_I' expected='-7:-3|-7:-3'" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/null_niche_shim.c" << 'EOF'
+void *sdr_pco_test_null_ptr(void) { return 0; }
+EOF
+cat > "$TMP_DIR/null_niche_erase.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+data PtrRef { Empty, Full { raw: Ptr } }
+extern "sdr_pco_test_null_ptr" def getNull(): Ptr
+def wrap(x: a): Option a = Some(x)
+def main(): Void = {
+    let a = match wrap(getNull()) { Some(_) -> 1, None -> 0 };
+    let b = match Full { raw: getNull() } { Full { raw: _ } -> 1, Empty -> 0 };
+    printLn(intToStr(a) + "|" + intToStr(b))
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache -O2 --contracts=erase --emit-llvm -o "$TMP_DIR/null_niche.ll" "$TMP_DIR/null_niche_erase.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_niche.ll" -x c "$TMP_DIR/null_niche_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_niche$EXE_EXT"
+NN_OUT="$(strip_cr "$("$TMP_DIR/null_niche$EXE_EXT")")"
+if [ "$NN_OUT" != "0|0" ]; then
+    echo "FAIL [null_niche_erase]: got='$NN_OUT' expected='0|0'" >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Cold Z3 Proofs + Body-Only Negative Mutants for core.pco.kernel
 # ---------------------------------------------------------------------------
 VERIFY_STATUS="SKIPPED"
 if [ "$SIDRA_SKIP_VERIFY" != "1" ] && command -v z3 >/dev/null 2>&1; then
@@ -822,13 +959,23 @@ mutants = [
         "Some(m) -> m >= 1 && m <= wMax", "Some(m) -> m >= 0 && m <= wMax"),
     ("range_meta_allows_full_set", "pcoIntervalRangeMetaBounds",
         "|| (lo == wMin && hi == wMax)) None", ") None"),
-    ("call_plan_trusts_unsound", "pcoCallTrustPlan",
-        "let trust = calleeSound && reqsSatisfied;", "let trust = reqsSatisfied;"),
+    ("call_plan_applies_unsound", "pcoCallApplyPlan",
+        "let applySummary = calleeSound && reqsSatisfied;", "let applySummary = reqsSatisfied;"),
+    ("erase_strip_ignores_verified", "pcoEraseLeadingRequiresStrip",
+        "!isCheckMode && isVerifiedFn && hasLeadingRequires",
+        "!isCheckMode && hasLeadingRequires"),
+    ("expr_outcome_allows_compound", "pcoExprPreservesCallOutcome",
+        "PeokCompoundOrMerge -> false,", "PeokCompoundOrMerge -> true,"),
+    ("short_circuit_unknown_lhs_diverges", "pcoShortCircuitDiverges",
+        "None -> false,", "None -> rhsDiv,"),
     ("fast_entry_allows_hidden_reqs", "pcoFastEntryPlan",
         "&& !hasHiddenBodyRequires;", ";"),
     ("match_arm_skips_nested_check", "pcoMatchArmDecision",
         "else if (armHasSubPatCheck || armHasGuard) PmaKeepChecked",
         "else if (armHasGuard) PmaKeepChecked"),
+    ("match_arm_ignores_null_niche", "pcoMatchArmDecision",
+        "if (scrutDirty || !hasProvenTag || adtUsesNullNiche) PmaKeepChecked",
+        "if (scrutDirty || !hasProvenTag) PmaKeepChecked"),
     ("arg_snap_ignores_mut_epoch", "pcoArgSnapUsableForContainer",
         "(!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch == finalMutEpoch)",
         "(!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch <= finalMutEpoch)"),
