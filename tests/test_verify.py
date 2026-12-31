@@ -1206,11 +1206,33 @@ def _submit_d1_tasks(
             "--fn", "pcoDivLoweringUnsignedSound64", "--fn", "pcoIntervalRangeMetaSound64",
             "--fn", "pcoShadowedLocalNeverMapsToParam", "--fn", "pcoFloatNanIsolation",
             "--fn", "pcoMatchArmNestedAndGuardSound",
+            "--fn", "pcoTotalPureFailClosedSound", "--fn", "pcoCorePurityUpgradeSound",
+            "--fn", "pcoDceSound", "--fn", "pcoLlvmAttrPlansSound",
+            "--fn", "pcoPeFloatIsolationSound", "--fn", "pcoPeDivRemSound64",
+            "--fn", "pcoPeDivRemSound32", "--fn", "pcoPeShiftBoundsSound",
+            "--fn", "pcoPeBudgetMonotoneSound", "--fn", "pcoPeEvalInt64DivRemSound",
+            "--fn", "pcoPeEvalInt64ShiftSound",
             str(pco_thms),
         ])
         assert r_pco.returncode == 0, f"D1 pco_soundness_theorems failed:\n{r_pco.stdout}\n{r_pco.stderr}"
         pco_json = json.loads(r_pco.stdout)
-        assert pco_json["ok"] is True and pco_json["failed"] == 0 and pco_json["unknown"] == 0 and pco_json["proved"] >= 11, pco_json
+        assert pco_json["ok"] is True and pco_json["failed"] == 0 and pco_json["unknown"] == 0 and pco_json["proved"] >= 22, pco_json
+        pco_equiv = repo_root / "verify" / "pco_l34_equiv.sdr"
+        assert pco_equiv.exists(), f"Missing {pco_equiv}"
+        r_eq = run([
+            sidra, "verify", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root),
+            "--equiv", "peEvalDivSafeImpl=peEvalDivSafeSpec",
+            "--equiv", "peEvalRemSafeImpl=peEvalRemSafeSpec",
+            "--equiv", "peEvalShiftMaskImpl=peEvalShiftMaskSpec",
+            "--equiv", "clampRangeFast0_100=clampRangeSpec0_100",
+            "--equiv", "safeDivPairConstFoldFast=safeDivPairConstFoldSpec",
+            "--equiv", "optScoreConstFast=optScoreConstSpec",
+            str(pco_equiv),
+        ])
+        assert r_eq.returncode == 0, f"D1 pco_l34_equiv failed:\n{r_eq.stdout}\n{r_eq.stderr}"
+        eq_json = json.loads(r_eq.stdout)
+        assert eq_json["ok"] is True and eq_json["failed"] == 0 and eq_json["unknown"] == 0 and eq_json["proved"] >= 6, eq_json
 
     def _d1_pat_binds_target() -> None:
         r_pat = run([

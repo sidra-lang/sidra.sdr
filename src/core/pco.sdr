@@ -25,7 +25,7 @@ use ast.{
   LitInt, LitInt32, LitPendingInt, LitBool,
   BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShl, OpShr, OpUshr,
   OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
-  UnNot, UnNeg,
+  UnNot, UnNeg, UnBitNot,
   VarDecl, Pattern, PatLit, PatVar, PatWild, PatCtor
 }
 use infer.{AdtInfo, VariantInfo}
@@ -39,23 +39,26 @@ use core.ir.{
 }
 use core.walk.extractFnContractSpec
 use core.pco.kernel.{
-  PcoTypeKind, PtkInt64, PtkInt32, PtkBool,
+  PcoTypeKind, PtkInt64, PtkInt32, PtkBool, PtkFloat64, PtkFloat32,
   pcoTypeAllowsOrderFacts, pcoTypeAllowsEqRefl,
   pcoParamIndexOfId, pcoSubConstStrictlyLt,
+  pcoDivLoweringDecision,
   PcoReqCmpOp, PrLt, PrLe, PrGt, PrGe, PrEq, PrNe,
   PcoContainerKind, PckFixedLen, PckMutVec, PckMutBytes,
   PcoRetParamRel, PprLt, PprLe, PprGt, PprGe, PprEq,
   pcoCallApplyPlan,
   pcoShortCircuitDiverges,
-  pcoCanUnwrapEnsuresWrapper
+  pcoCanUnwrapEnsuresWrapper,
+  pcoTotalPureDecision
 }
+use core.purity.typeHasMutableOrUnsafe
 use core.facts.env.{
   FactId, factIdRaw, factMapGet, factMapSet,
   BceIntMap, BceINil, BceStrMap, bceStrMapEmpty, bceStrMapGet, bceStrMapSet,
   RefWidth, RefW64, RefW32, refWidthEqual, refMinBound, refMaxBound, refWidthOfType, classifyPcoType,
   RefFact, emptyRefFact, minFact, maxFact, nonNegI64Fact, arrayLenFactForContainerTy,
   refFactIsEmpty, refNormalizeFact, refMeetFact, refJoinFact, refConstFact, refRangeFact,
-  refFactIsNonNeg, refFactIsConst, refFactProvesNonZero, refFactProvesNotMin,
+  refFactIsNonNeg, refFactIsConst, refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
   refCheckedAdd, refCheckedSub,
   PcoReqAtom, PraParam, PraConst, PraContainerLen,
   PcoReqClause, PrcCmp, PrcParamBool, PrcParamCtor,
@@ -98,6 +101,33 @@ def isPcoAllowedPureIntrinsic(nm: String, fns: Map String FunDef, externs: Map S
     || nm == "panic"
   )
 
+def isPcoTotalPureIntrinsic(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+  !isShadowedBuiltin(nm, fns, externs) && (
+    nm == "immArrayLen" || nm == "strLen"
+    || nm == "charToInt" || nm == "intToChar"
+    || nm == "bitAnd" || nm == "bitAnd64"
+    || nm == "bitOr" || nm == "bitOr64"
+    || nm == "bitXor" || nm == "bitXor64"
+    || nm == "bitShl" || nm == "bitShl64"
+    || nm == "bitShr" || nm == "bitShr64"
+    || nm == "bitUshr" || nm == "bitUshr64"
+    || nm == "bitPopCount" || nm == "bitPopCount64"
+    || nm == "bitCtz" || nm == "bitCtz64"
+    || nm == "bitClz" || nm == "bitClz64"
+    || nm == "i32ToInt" || nm == "i32ToI64"
+    || nm == "intToI32" || nm == "i64ToI32"
+    || nm == "intToI64" || nm == "i64ToInt"
+  )
+
+def isPcoTotalPureStdlibCall(
+  fns: Map String FunDef,
+  origFnNames: Map String String,
+  nm: String
+): Bool =
+  isBuiltinStdlibFn(fns, origFnNames, nm, "std.bytes.immBytesLen", "<builtin>/std.bytes")
+  || isBuiltinStdlibFn(fns, origFnNames, nm, "std.option.isSome", "<builtin>/std.option")
+  || isBuiltinStdlibFn(fns, origFnNames, nm, "std.option.isNone", "<builtin>/std.option")
+
 def isPcoAllowedStdlibCall(
   fns: Map String FunDef,
   origFnNames: Map String String,
@@ -105,9 +135,7 @@ def isPcoAllowedStdlibCall(
 ): Bool =
   isBuiltinStdlibFn(fns, origFnNames, nm, "std.vec.vecLen", "<builtin>/std.vec")
   || isBuiltinStdlibFn(fns, origFnNames, nm, "std.bytes.bytesLen", "<builtin>/std.bytes")
-  || isBuiltinStdlibFn(fns, origFnNames, nm, "std.bytes.immBytesLen", "<builtin>/std.bytes")
-  || isBuiltinStdlibFn(fns, origFnNames, nm, "std.option.isSome", "<builtin>/std.option")
-  || isBuiltinStdlibFn(fns, origFnNames, nm, "std.option.isNone", "<builtin>/std.option")
+  || isPcoTotalPureStdlibCall(fns, origFnNames, nm)
 
 def findOptionCtorTag(adtReg: Map String AdtInfo, ctorName: String): Option (String, Int) =
   match mapGet(adtReg, "std.option.Option") {
@@ -129,12 +157,71 @@ def findOptionCtorTag(adtReg: Map String AdtInfo, ctorName: String): Option (Str
 // ============================================================================
 
 pub def termHasAnyRequires(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
-  TmApplyDir(vd, _) -> vd.vname == "__sdr_requires" && !isShadowedBuiltin(vd.vname, fns, externs),
+  TmApplyDir(vd, args) ->
+    (vd.vname == "__sdr_requires" && !isShadowedBuiltin(vd.vname, fns, externs))
+    || any(args, a -> termHasAnyRequires(a, fns, externs)),
   _ -> {
     let hit = cell false;
     eachChild(tm, c -> if (!@hit && termHasAnyRequires(c, fns, externs)) hit <- true);
     @hit
   },
+}
+
+def scanPcoTotalPureFlags(
+  tm: TaggedTerm,
+  fns: Map String FunDef,
+  externs: Map String ExternDef,
+  origFnNames: Map String String,
+  verifiedFns: Map String Bool,
+  hasLoop: Cell Bool,
+  hasAbort: Cell Bool,
+  hasMutOrImpure: Cell Bool,
+  hasAnyContract: Cell Bool,
+  hasDivOrRem: Cell Bool,
+  nodeCount: Cell Int
+): Void = {
+  if (@nodeCount < 1024) nodeCount <- @nodeCount + 1;
+  match tm.tnode {
+    TmWhile(_, _) -> hasLoop <- true,
+    TmJoin(js, _) -> {
+      if (js.jsIsRec) hasLoop <- true
+    },
+    TmGlobalVar(_) -> hasMutOrImpure <- true,
+    TmMakeCls(_, _, _) -> hasMutOrImpure <- true,
+    TmApplyCls(_, _) -> hasMutOrImpure <- true,
+    TmRcDup(_, _) -> hasMutOrImpure <- true,
+    TmRcDrop(_, _) -> hasMutOrImpure <- true,
+    TmRcReset(_, _, _, _, _, _) -> hasMutOrImpure <- true,
+    TmRcReuse(_, _, _, _, _, _, _) -> hasMutOrImpure <- true,
+    TmBin(OpDiv, _, _) -> hasDivOrRem <- true,
+    TmBin(OpRem, _, _) -> hasDivOrRem <- true,
+    TmBin(OpAdd, _, _) -> match schemeBody(tm.tscm) {
+      TyCon("String") -> hasMutOrImpure <- true,
+      _ -> (),
+    },
+    TmMatch(_, Nil) -> hasAbort <- true,
+    TmApplyDir(vd, _) -> {
+      let nm = vd.vname;
+      if (isPcoContractMarker(nm, fns, externs)) {
+        hasAnyContract <- true
+      } else if (isPcoAbortCall(nm, fns, externs)) {
+        hasAbort <- true
+      } else if (isPcoAssumeCall(nm, fns, externs) || mapContains(externs, nm)) {
+        hasMutOrImpure <- true
+      } else if (isPcoTotalPureIntrinsic(nm, fns, externs) || isPcoTotalPureStdlibCall(fns, origFnNames, nm)) {
+        ()
+      } else if (mapContains(fns, nm) && mapContains(verifiedFns, nm)) {
+        ()
+      } else {
+        hasMutOrImpure <- true
+      }
+    },
+    _ -> (),
+  };
+  eachChild(tm, c -> scanPcoTotalPureFlags(
+    c, fns, externs, origFnNames, verifiedFns,
+    hasLoop, hasAbort, hasMutOrImpure, hasAnyContract, hasDivOrRem, nodeCount
+  ))
 }
 
 def scanPcoBodyEligibility(
@@ -334,6 +421,10 @@ data PcoAbsCtx {
   pacNextId: Cell Int,
   pacParamCount: Int,
   pacBudget: Cell Int,
+  pacBudgetExhausted: Cell Bool,
+  pacHasUnmodeledTerm: Cell Bool,
+  pacHasUnsafeDiv: Cell Bool,
+  pacHasUnprovenCondCallee: Cell Bool,
   pacFns: Map String FunDef,
   pacExterns: Map String ExternDef,
   pacOrigFnNames: Map String String,
@@ -382,8 +473,10 @@ def allocPcoId(ctx: PcoAbsCtx): FactId = {
 
 def consumePcoBudget(ctx: PcoAbsCtx): Bool = {
   let b = @ctx.pacBudget;
-  if (b <= 0) false
-  else { ctx.pacBudget <- b - 1; true }
+  if (b <= 0) {
+    ctx.pacBudgetExhausted <- true;
+    false
+  } else { ctx.pacBudget <- b - 1; true }
 }
 
 def paeSetFact(env: PcoAbsEnv, id: FactId, f: RefFact): PcoAbsEnv =
@@ -916,7 +1009,42 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         }
       },
     },
+    TmGlobalVar(_) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      topAbsVal()
+    },
+    TmTuple(elems) -> {
+      let anyDiv = cell false;
+      forEach(elems, e -> if (!@anyDiv && evalPcoAbs(ctx, env, e).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
+    TmGetTag(inner) -> {
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal() else topAbsVal()
+    },
     TmRcDup(inner, _) -> evalPcoAbs(ctx, env, inner),
+    TmRcDrop(inner, _) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal() else topAbsVal()
+    },
+    TmRcReset(tok, scrut, _, _, _, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let sv = evalPcoAbs(ctx, env, scrut);
+      if (sv.pavDiverged) divergedAbsVal()
+      else {
+        let tid = allocPcoId(ctx);
+        let e1 = PcoAbsEnv { ..env, paeVarIds: bceStrMapSet(env.paeVarIds, tok, tid) };
+        let bv = evalPcoAbs(ctx, e1, body);
+        if (bv.pavDiverged) divergedAbsVal() else topAbsVal()
+      }
+    },
+    TmRcReuse(_, _, _, fields, _, _, _) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let anyDiv = cell false;
+      forEach(fields, f -> if (!@anyDiv && evalPcoAbs(ctx, env, f).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
     TmMakeData(adtName, tag, fields, _, _) -> {
       let anyDiv = cell false;
       forEach(fields, f -> if (!@anyDiv && evalPcoAbs(ctx, env, f).pavDiverged) anyDiv <- true);
@@ -929,35 +1057,39 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         PcoAbsVal { ..topAbsVal(), pavCtorTag: if (isNullNiche) None else Some((adtName, tag)) }
       }
     },
-    TmUn(UnNeg, inner) -> {
-      let tk = classifyPcoType(schemeBody(tm.tscm));
-      if (!pcoTypeAllowsOrderFacts(tk)) topAbsVal()
-      else match refWidthOfType(schemeBody(tm.tscm)) {
-        None -> topAbsVal(),
-        Some(w) -> {
-          let iv = evalPcoAbs(ctx, env, inner);
-          if (iv.pavDiverged) divergedAbsVal()
-          else {
-            let wMin = refMinBound(w);
-            let sfOpt = match iv.pavScalar {
-              Some(f) -> match f.rfMin {
-                Some(mn) if (mn > wMin) -> {
-                  let newMin = match f.rfMax { Some(mx) -> Some(0 - mx), None -> Some(wMin + 1) };
-                  let neNeg1 = (mn > 1) || (match f.rfMax { Some(mx) -> mx < 1, None -> false });
-                  Some(refNormalizeFact(RefFact {
-                    rfWidth: w, rfMin: newMin, rfMax: Some(0 - mn),
-                    rfNeZero: f.rfNeZero, rfNeNeg1: neNeg1, rfNeMin: true,
-                  }))
+    TmUn(op, inner) -> {
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal()
+      else match op {
+        UnNot -> topAbsVal(),
+        UnBitNot -> topAbsVal(),
+        UnNeg -> {
+          let tk = classifyPcoType(schemeBody(tm.tscm));
+          if (!pcoTypeAllowsOrderFacts(tk)) topAbsVal()
+          else match refWidthOfType(schemeBody(tm.tscm)) {
+            None -> topAbsVal(),
+            Some(w) -> {
+              let wMin = refMinBound(w);
+              let sfOpt = match iv.pavScalar {
+                Some(f) -> match f.rfMin {
+                  Some(mn) if (mn > wMin) -> {
+                    let newMin = match f.rfMax { Some(mx) -> Some(0 - mx), None -> Some(wMin + 1) };
+                    let neNeg1 = (mn > 1) || (match f.rfMax { Some(mx) -> mx < 1, None -> false });
+                    Some(refNormalizeFact(RefFact {
+                      rfWidth: w, rfMin: newMin, rfMax: Some(0 - mn),
+                      rfNeZero: f.rfNeZero, rfNeNeg1: neNeg1, rfNeMin: true,
+                    }))
+                  },
+                  _ -> None,
                 },
-                _ -> None,
-              },
-              None -> None,
-            };
-            PcoAbsVal {
-              ..topAbsVal(),
-              pavScalar: sfOpt,
-              pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, Nil),
-            }
+                None -> None,
+              };
+              PcoAbsVal {
+                ..topAbsVal(),
+                pavScalar: sfOpt,
+                pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, Nil),
+              }
+            },
           }
         },
       }
@@ -985,13 +1117,29 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
           else {
             let tk = classifyPcoType(schemeBody(tm.tscm));
             let ltk = classifyPcoType(schemeBody(l.tscm));
-            if (!pcoTypeAllowsOrderFacts(tk) || tk != ltk) topAbsVal()
-            else match refWidthOfType(schemeBody(tm.tscm)) {
-              None -> topAbsVal(),
+            let isDivOrRemOp = match op { OpDiv -> true, OpRem -> true, _ -> false };
+            if (!pcoTypeAllowsOrderFacts(tk) || tk != ltk) {
+              if (isDivOrRemOp && tk != PtkFloat64 && tk != PtkFloat32) {
+                ctx.pacHasUnsafeDiv <- true
+              };
+              topAbsVal()
+            } else match refWidthOfType(schemeBody(tm.tscm)) {
+              None -> {
+                if (isDivOrRemOp) ctx.pacHasUnsafeDiv <- true;
+                topAbsVal()
+              },
               Some(w) -> {
                 let is32 = refWidthEqual(w, RefW32);
                 let lf = lv.pavScalar ?? emptyRefFact(w);
                 let rf = rv.pavScalar ?? emptyRefFact(w);
+                if (isDivOrRemOp) {
+                  let nz = refFactProvesNonZero(rf);
+                  let ov = refFactProvesNotMin(lf) || refFactProvesNotNeg1(rf);
+                  let dp = pcoDivLoweringDecision(true, is32, lf.rfMin, rf.rfMin, nz, ov);
+                  if (!(dp.pdpElideZeroCheck && dp.pdpElideOvCheck)) {
+                    ctx.pacHasUnsafeDiv <- true
+                  }
+                };
                 let sf: RefFact = match op {
                   OpAdd -> match (lf.rfMin, lf.rfMax, rf.rfMin, rf.rfMax) {
                     (Some(lmn), Some(lmx), Some(rmn), Some(rmx)) ->
@@ -1129,7 +1277,11 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
               },
               _ -> armEnv0,
             };
-            let av = evalPcoAbs(ctx, armEnv, arm.caBody);
+            let guardDiv = match arm.caGuard {
+              Some(g) -> evalPcoAbs(ctx, armEnv, g).pavDiverged,
+              None -> false,
+            };
+            let av = if (guardDiv) divergedAbsVal() else evalPcoAbs(ctx, armEnv, arm.caBody);
             joinedOpt <- match @joinedOpt {
               None -> Some(av),
               Some(prev) -> Some(joinPcoAbsVal(prev, av)),
@@ -1139,10 +1291,44 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         },
       }
     },
+    TmWhile(cond, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let _ = evalPcoAbs(ctx, env, cond);
+      let _ = evalPcoAbs(ctx, env, body);
+      topAbsVal()
+    },
+    TmJoin(js, entry) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let _ = evalPcoAbs(ctx, env, entry);
+      let jVarIds = cell env.paeVarIds;
+      forEach(js.jsParams, (pvd: VarDecl) ->
+        jVarIds <- bceStrMapSet(@jVarIds, pvd.vname, allocPcoId(ctx))
+      );
+      let jEnv = PcoAbsEnv { ..env, paeVarIds: @jVarIds };
+      let _ = evalPcoAbs(ctx, jEnv, js.jsBody);
+      topAbsVal()
+    },
+    TmJump(_, args) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let anyDiv = cell false;
+      forEach(args, a -> if (!@anyDiv && evalPcoAbs(ctx, env, a).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
     TmMakeCls(vd, _, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
       let cid = allocPcoId(ctx);
       let e1 = PcoAbsEnv { ..env, paeVarIds: bceStrMapSet(env.paeVarIds, vd.vname, cid) };
       evalPcoAbs(ctx, e1, body)
+    },
+    TmApplyCls(cls, args) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let cv = evalPcoAbs(ctx, env, cls);
+      if (cv.pavDiverged) divergedAbsVal()
+      else {
+        let anyDiv = cell false;
+        forEach(args, a -> if (!@anyDiv && evalPcoAbs(ctx, env, a).pavDiverged) anyDiv <- true);
+        if (@anyDiv) divergedAbsVal() else topAbsVal()
+      }
     },
     TmApplyDir(vd, args) -> {
       let nm = vd.vname;
@@ -1175,6 +1361,9 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
           Some(vrs) if (len(args) == vrs.vrsParamCount) -> {
             let reqsOk = !vrs.vrsHasRequires || (vrs.vrsAllReqsRepresentable && evalPcoCalleeReqsSatisfied(vrs.vrsReqs, argVals));
             let plan = pcoCallApplyPlan(vrs.vrsSound, vrs.vrsHasRequires, vrs.vrsAllReqsRepresentable, reqsOk, false, false, false);
+            if (!vrs.vrsTotalPure && !(vrs.vrsCondTotalPure && plan.pcpApplySummary)) {
+              ctx.pacHasUnprovenCondCallee <- true
+            };
             if (!plan.pcpApplySummary) topAbsVal()
             else {
               let sfOpt = match retWOpt {
@@ -1190,11 +1379,13 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
               }
             }
           },
-          _ -> topAbsVal(),
+          _ -> {
+            if (mapContains(ctx.pacFns, nm)) ctx.pacHasUnprovenCondCallee <- true;
+            topAbsVal()
+          },
         }
       }
     },
-    _ -> topAbsVal(),
   }
 
 // ============================================================================
@@ -1208,11 +1399,13 @@ pub def analyzePcoProgram(
   verifiedFns: Map String Bool,
   origFnNames: Map String String,
   adtReg: Map String AdtInfo,
-  isCheckMode: Bool
+  isCheckMode: Bool,
+  hasTypeInvs: Bool
 ): Map String VerifiedRetSummary = {
   let reqMarkerShadowed = isShadowedBuiltin("__sdr_requires", fns, externs);
   let ensMarkerShadowed = isShadowedBuiltin("__sdr_ensures", fns, externs);
   let decMarkerShadowed = isShadowedBuiltin("__sdr_decreases", fns, externs);
+  let tyCache: Map String Bool = mapNew();
   // 1. Collect candidate `verified def` top-level functions (zero free vars).
   let candNamesRev: Cell (List String) = cell Nil;
   let candIdx: Map String Int = mapNew();
@@ -1307,19 +1500,24 @@ pub def analyzePcoProgram(
                   other -> other,
                 };
                 let retWOpt = refWidthOfType(retTy);
-                let initEnv = cell (PcoAbsEnv {
+                let emptyInitEnv = PcoAbsEnv {
                   paeVarIds: @entryVarIds,
                   paeFacts: BceINil,
                   paeLt: Nil,
                   paeLe: Nil,
                   paeEq: Nil,
                   paeCtorTags: BceINil,
-                });
+                };
+                let initEnv = cell emptyInitEnv;
                 forEach(reqs, cl -> initEnv <- applyPcoReqClauseToEnv(@initEnv, cl));
                 let absCtx = PcoAbsCtx {
                   pacNextId: cell (paramCount + 1),
                   pacParamCount: paramCount,
                   pacBudget: cell 2048,
+                  pacBudgetExhausted: cell false,
+                  pacHasUnmodeledTerm: cell false,
+                  pacHasUnsafeDiv: cell false,
+                  pacHasUnprovenCondCallee: cell false,
                   pacFns: fns,
                   pacExterns: externs,
                   pacOrigFnNames: origFnNames,
@@ -1342,6 +1540,76 @@ pub def analyzePcoProgram(
                   Some(_) -> resVal.pavParamRels,
                   None -> Nil,
                 };
+                // Layer 3: Strict bottom-up Total-Pure summary analysis.
+                let tpHasLoop = cell false;
+                let tpHasAbort = cell false;
+                let tpHasMutOrImpure = cell false;
+                let tpHasAnyContract = cell false;
+                let tpHasDivOrRem = cell false;
+                let tpBodyNodes = cell 0;
+                scanPcoTotalPureFlags(
+                  analysisBody, fns, externs, origFnNames, verifiedFns,
+                  tpHasLoop, tpHasAbort, tpHasMutOrImpure, tpHasAnyContract, tpHasDivOrRem, tpBodyNodes
+                );
+                let hasAnyFnContract = @tpHasAnyContract || hasReqs
+                  || (match sp.fcsEnsClauses { Cons(_, _) -> true, Nil -> false })
+                  || (match sp.fcsDecStmts { Cons(_, _) -> true, Nil -> false });
+                let hasActiveCheckContracts = isCheckMode && (hasAnyFnContract || hasTypeInvs);
+                let hasMutOrUnsafeSig =
+                  typeHasMutableOrUnsafe(adtReg, tyCache, retTy)
+                  || any(fd.fnParams, (pvd: VarDecl) -> typeHasMutableOrUnsafe(adtReg, tyCache, schemeBody(pvd.vscm)));
+                let allCalleesUncondTotal = all(arrayGet(adj, u), v ->
+                  match mapGet(out, arrayGet(nameArr, v)) {
+                    Some(vs) -> vs.vrsTotalPure,
+                    None -> false,
+                  }
+                );
+                let allCalleesCondTotal = all(arrayGet(adj, u), v ->
+                  match mapGet(out, arrayGet(nameArr, v)) {
+                    Some(vs) -> vs.vrsCondTotalPure,
+                    None -> false,
+                  }
+                );
+                let condDivSafe = !@absCtx.pacHasUnsafeDiv && !@absCtx.pacHasUnprovenCondCallee;
+                let condAllChecked = !@absCtx.pacBudgetExhausted && !@absCtx.pacHasUnmodeledTerm;
+                let (uncondDivSafe, uncondAllChecked) =
+                  if (!hasReqs) {
+                    (condDivSafe, condAllChecked)
+                  } else {
+                    let uncondCtx = PcoAbsCtx {
+                      pacNextId: cell (paramCount + 1),
+                      pacParamCount: paramCount,
+                      pacBudget: cell 2048,
+                      pacBudgetExhausted: cell false,
+                      pacHasUnmodeledTerm: cell false,
+                      pacHasUnsafeDiv: cell false,
+                      pacHasUnprovenCondCallee: cell false,
+                      pacFns: fns,
+                      pacExterns: externs,
+                      pacOrigFnNames: origFnNames,
+                      pacAdtReg: adtReg,
+                      pacSummaries: out,
+                    };
+                    let _ = evalPcoAbs(uncondCtx, emptyInitEnv, analysisBody);
+                    (
+                      !@uncondCtx.pacHasUnsafeDiv && !@uncondCtx.pacHasUnprovenCondCallee,
+                      !@uncondCtx.pacBudgetExhausted && !@uncondCtx.pacHasUnmodeledTerm
+                    )
+                  };
+                let tpPlan = pcoTotalPureDecision(
+                  true,
+                  @tpHasLoop,
+                  @tpHasAbort,
+                  @tpHasMutOrImpure,
+                  hasMutOrUnsafeSig,
+                  hasActiveCheckContracts,
+                  uncondDivSafe,
+                  condDivSafe,
+                  condAllChecked && uncondAllChecked,
+                  allCalleesUncondTotal,
+                  allCalleesCondTotal,
+                  @allReqsOk
+                );
                 mapInsert(out, nm, VerifiedRetSummary {
                   vrsSound: true,
                   vrsParamCount: paramCount,
@@ -1354,6 +1622,10 @@ pub def analyzePcoProgram(
                   vrsParamRels: effRels,
                   vrsCtorTag: resVal.pavCtorTag,
                   vrsFastEntryName: None,
+                  vrsTotalPure: tpPlan.ptppTotalPure,
+                  vrsCondTotalPure: tpPlan.ptppCondTotalPure,
+                  vrsHasActiveCheckContracts: hasActiveCheckContracts,
+                  vrsBodyNodes: @tpBodyNodes,
                 })
               })
             }
@@ -1404,6 +1676,9 @@ pub def verifiedRetSummaryEntryFp(vrs: VerifiedRetSummary): String = {
     + (if (vrs.vrsHasRequires) "R" else "N")
     + (if (vrs.vrsAllReqsRepresentable) "A" else "X")
     + (if (vrs.vrsHasHiddenBodyReqs) "H" else "C")
+    + (if (vrs.vrsTotalPure) "T" else "P")
+    + (if (vrs.vrsCondTotalPure) "Q" else "D")
+    + (if (vrs.vrsHasActiveCheckContracts) "K" else "E")
     + (if (f.rfNeZero) "Z" else "")
     + (if (f.rfNeNeg1) "O" else "")
     + (if (f.rfNeMin) "M" else "");
@@ -1411,7 +1686,7 @@ pub def verifiedRetSummaryEntryFp(vrs: VerifiedRetSummary): String = {
   let relsStr = strJoin(map(vrs.vrsParamRels, pcoParamRelFp), ";");
   let ctorStr = match vrs.vrsCtorTag { Some((an, t)) -> an + "#" + intToStr(t), None -> "_" };
   let fastStr = match vrs.vrsFastEntryName { Some(fnm) -> fnm, None -> "_" };
-  "pco2|" + intToStr(vrs.vrsParamCount) + "|" + wTag + "|" + mnTag + ":" + mxTag + "|" + flags
+  "pco3|" + intToStr(vrs.vrsParamCount) + "|" + intToStr(vrs.vrsBodyNodes) + "|" + wTag + "|" + mnTag + ":" + mxTag + "|" + flags
     + "|" + reqsStr + "|" + relsStr + "|" + ctorStr + "|" + fastStr
 }
 

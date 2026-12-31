@@ -1,0 +1,830 @@
+// Core IR Layer 4: Verified Partial Evaluation & Specialization (`core.pco.pe`)
+//
+// Evaluates constant-argument calls to small, verified Total-Pure (or precondition-satisfied
+// conditional Total-Pure) `verified def` functions in Core IR under strict step, depth, body-size,
+// and output-node budgets. Every admission, arithmetic safety, shift masking, and budget decision
+// is driven directly by verified kernels in `core.pco.kernel`:
+//   - `pcoPeTypeAllowed`              (strictly isolates IEEE-754 Float/Float32 and mutable types)
+//   - `pcoPeDivRemSafe`               (exact two's-complement zero and wMin/-1 checks)
+//   - `pcoPeShiftAmount`              (exact masked shift counts matching native runtime)
+//   - `pcoPeCallBudgetOk`             (strict budget, depth, and active-contract fail-closed gate)
+//   - `pcoPeStepTransition`           (strictly decreasing step budget)
+//   - `pcoPeOutNodeBudget`          (bounded constant tree materialization budget)
+//   - `pcoPeSpecializationAllowed`  (production PE specialization admission gate)
+//   - `pcoPeEvalInt64DivRem`        (verified 64-bit checked div/rem evaluator)
+//   - `pcoPeEvalInt64Shift`         (verified 64-bit masked-shift evaluator)
+
+use std.control.{forEach, any, all, len, map}
+use std.option.{Option, Some, None}
+use std.list.listRev
+use std.map.{Map, mapLen, mapNew, mapGet, mapInsert, mapRemove, mapContains}
+use std.str.intToStr
+use sys.env.getEnv
+use sys.io.eprintLn
+use ast.{
+  Type, TyCon, TyTuple, TyComp,
+  ScmMono, schemeBody, Span, patBoundNames, anyChild,
+  Lit, LitInt, LitInt32, LitPendingInt, LitBool,
+  BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+  OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+  OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+  UnOp, UnNot, UnNeg, UnBitNot,
+  VarDecl
+}
+use infer.AdtInfo
+use infer.unify.findVariantByName
+use core.ir.{
+  TaggedTerm, CoreArm, JoinSpec, FunDef, GlobalValDef, ExternDef,
+  TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+  TmBin, TmUn, TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+  TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
+  withFunBody, isTypeConcrete, isShadowedBuiltin
+}
+use core.purity.typeIsDeeplyImmutable
+use core.pure_eval.{
+  wrapI32, PurePatHooks, PprMatch, PprNoMatch, PprAbort, matchCorePat
+}
+use core.pco.kernel.{
+  PcoReqCmpOp, PrLt, PrLe, PrGt, PrGe, PrEq, PrNe,
+  PcoPeShiftKind, PskShl, PskShr, PskUshr,
+  pcoPeTypeAllowed, pcoPeDivRemSafe, pcoPeShiftAmount,
+  pcoPeCallBudgetOk, pcoPeStepTransition, pcoPeOutNodeBudget,
+  pcoPeSpecializationAllowed, pcoPeEvalInt64DivRem, pcoPeEvalInt64Shift
+}
+use core.facts.env.{
+  RefWidth, RefW64, RefW32, refWidthEqual, classifyPcoType,
+  PcoReqAtom, PraParam, PraConst, PraContainerLen,
+  PcoReqClause, PrcCmp, PrcParamBool, PrcParamCtor,
+  VerifiedRetSummary
+}
+
+// ============================================================================
+// 1. Value Domain, Budgets, & Type Isolation
+// ============================================================================
+
+data PeVal {
+  PeInt(Int64, Type),
+  PeInt32(Int, Type),
+  PeBool(Bool, Type),
+  PeTuple(List PeVal, Type),
+  PeData(String, Int, List PeVal, List Type, List Type, Type),
+}
+
+data PeCtx {
+  peFns: Map String FunDef,
+  peExterns: Map String ExternDef,
+  peAdtReg: Map String AdtInfo,
+  peTyCache: Map String Bool,
+  peSummaries: Map String VerifiedRetSummary,
+  peIsCheckMode: Bool,
+  peStepsLeft: Cell Int,
+  peFoldedCount: Cell Int,
+}
+
+def peMaxBodyNodes(): Int = 64
+def peMaxDepth(): Int = 8
+def peMaxSteps(): Int = 256
+def peMaxOutNodes(): Int = 32
+
+def peTickStep(ctx: PeCtx): Bool = {
+  let (ok, nextSteps) = pcoPeStepTransition(@ctx.peStepsLeft);
+  ctx.peStepsLeft <- nextSteps;
+  ok
+}
+
+def peTypeAllowedRec(adtReg: Map String AdtInfo, tyCache: Map String Bool, ty: Type): Bool =
+  isTypeConcrete(ty)
+  && typeIsDeeplyImmutable(adtReg, tyCache, ty)
+  && match ty {
+    TyTuple(es) -> all(es, e -> peTypeAllowedRec(adtReg, tyCache, e)),
+    TyComp(a, b) ->
+      pcoPeTypeAllowed(classifyPcoType(ty))
+      && peTypeAllowedRec(adtReg, tyCache, b)
+      && match a {
+        TyCon(_) -> true,
+        _ -> peTypeAllowedRec(adtReg, tyCache, a),
+      },
+    _ -> pcoPeTypeAllowed(classifyPcoType(ty)),
+  }
+
+// ============================================================================
+// 2. Concrete Precondition Verification & Arithmetic Primitives
+// ============================================================================
+
+def peGetArg(args: List PeVal, idx: Int): Option PeVal = {
+  let cur = cell args;
+  let rem = cell idx;
+  let out: Cell (Option PeVal) = cell None;
+  for () {
+    match @cur {
+      Nil -> (),
+      Cons(h, t) ->
+        if (@rem == 0) out <- Some(h)
+        else { cur <- t; rem <- @rem - 1; continue() },
+    }
+  };
+  @out
+}
+
+def peEvalCmpOp(cop: PcoReqCmpOp, a: Int64, b: Int64): Bool = match cop {
+  PrLt -> a < b,
+  PrLe -> a <= b,
+  PrGt -> a > b,
+  PrGe -> a >= b,
+  PrEq -> a == b,
+  PrNe -> a != b,
+}
+
+def peCheckReqClauses(reqs: List PcoReqClause, argVals: List PeVal): Bool =
+  all(reqs, (cl: PcoReqClause) -> match cl {
+    PrcParamBool(pIdx, wantB) -> match peGetArg(argVals, pIdx) {
+      Some(PeBool(b, _)) -> b == wantB,
+      _ -> false,
+    },
+    PrcParamCtor(pIdx, adtNm, wantTag) -> match peGetArg(argVals, pIdx) {
+      Some(PeData(an, tag, _, _, _, _)) -> an == adtNm && tag == wantTag,
+      _ -> false,
+    },
+    PrcCmp(cop, w, la, ra) -> {
+      let resolveAtom = (a: PcoReqAtom) -> match a {
+        PraConst(k, aw) if (refWidthEqual(aw, w)) -> Some(k),
+        PraParam(pIdx, aw) if (refWidthEqual(aw, w)) -> match (w, peGetArg(argVals, pIdx)) {
+          (RefW64, Some(PeInt(v, _))) -> Some(v),
+          (RefW32, Some(PeInt32(v, _))) -> Some(wrapI32(v)),
+          _ -> None,
+        },
+        _ -> None,
+      };
+      match (resolveAtom(la), resolveAtom(ra)) {
+        (Some(lv), Some(rv)) -> peEvalCmpOp(cop, lv, rv),
+        _ -> false,
+      }
+    },
+  })
+
+def peEvalUn(op: UnOp, v: PeVal, resTy: Type): Option PeVal = match (op, v) {
+  (UnNot, PeBool(b, _)) -> Some(PeBool(!b, resTy)),
+  (UnNeg, PeInt(n, _)) -> Some(PeInt(0 - n, resTy)),
+  (UnBitNot, PeInt(n, _)) -> Some(PeInt(n ^ (-1), resTy)),
+  (UnNeg, PeInt32(n, _)) -> Some(PeInt32(wrapI32(0 - n), resTy)),
+  (UnBitNot, PeInt32(n, _)) -> Some(PeInt32(wrapI32(n ^ (-1)), resTy)),
+  _ -> None,
+}
+
+def peEvalInt64Bin(op: BinOp, a: Int64, b: Int64, resTy: Type): Option PeVal = match op {
+  OpAdd -> Some(PeInt(a + b, resTy)),
+  OpSub -> Some(PeInt(a - b, resTy)),
+  OpMul -> Some(PeInt(a * b, resTy)),
+  OpDiv -> match pcoPeEvalInt64DivRem(false, a, b) { Some(v) -> Some(PeInt(v, resTy)), None -> None },
+  OpRem -> match pcoPeEvalInt64DivRem(true, a, b) { Some(v) -> Some(PeInt(v, resTy)), None -> None },
+  OpBitAnd -> Some(PeInt(a & b, resTy)),
+  OpBitOr -> Some(PeInt(a | b, resTy)),
+  OpBitXor -> Some(PeInt(a ^ b, resTy)),
+  OpShl -> Some(PeInt(pcoPeEvalInt64Shift(PskShl, a, b), resTy)),
+  OpShr -> Some(PeInt(pcoPeEvalInt64Shift(PskShr, a, b), resTy)),
+  OpUshr -> Some(PeInt(pcoPeEvalInt64Shift(PskUshr, a, b), resTy)),
+  OpEq -> Some(PeBool(a == b, resTy)),
+  OpNe -> Some(PeBool(a != b, resTy)),
+  OpLt -> Some(PeBool(a < b, resTy)),
+  OpLe -> Some(PeBool(a <= b, resTy)),
+  OpGt -> Some(PeBool(a > b, resTy)),
+  OpGe -> Some(PeBool(a >= b, resTy)),
+  _ -> None,
+}
+
+def peEvalInt32Bin(op: BinOp, a0: Int, b0: Int, resTy: Type): Option PeVal = {
+  let a = wrapI32(a0);
+  let b = wrapI32(b0);
+  match op {
+    OpAdd -> Some(PeInt32(wrapI32(a + b), resTy)),
+    OpSub -> Some(PeInt32(wrapI32(a - b), resTy)),
+    OpMul -> Some(PeInt32(wrapI32(a * b), resTy)),
+    OpDiv -> if (pcoPeDivRemSafe(true, a, b)) Some(PeInt32(wrapI32(a / b), resTy)) else None,
+    OpRem -> if (pcoPeDivRemSafe(true, a, b)) Some(PeInt32(wrapI32(a % b), resTy)) else None,
+    OpBitAnd -> Some(PeInt32(wrapI32(a & b), resTy)),
+    OpBitOr -> Some(PeInt32(wrapI32(a | b), resTy)),
+    OpBitXor -> Some(PeInt32(wrapI32(a ^ b), resTy)),
+    OpShl -> Some(PeInt32(wrapI32(a << pcoPeShiftAmount(true, b)), resTy)),
+    OpShr -> Some(PeInt32(wrapI32(a >> pcoPeShiftAmount(true, b)), resTy)),
+    OpUshr -> Some(PeInt32(wrapI32((a & 4294967295) >>> pcoPeShiftAmount(true, b)), resTy)),
+    OpEq -> Some(PeBool(a == b, resTy)),
+    OpNe -> Some(PeBool(a != b, resTy)),
+    OpLt -> Some(PeBool(a < b, resTy)),
+    OpLe -> Some(PeBool(a <= b, resTy)),
+    OpGt -> Some(PeBool(a > b, resTy)),
+    OpGe -> Some(PeBool(a >= b, resTy)),
+    _ -> None,
+  }
+}
+
+def peEvalBin(op: BinOp, lv: PeVal, rv: PeVal, resTy: Type): Option PeVal = match (lv, rv) {
+  (PeInt(a, _), PeInt(b, _)) -> peEvalInt64Bin(op, a, b, resTy),
+  (PeInt32(a, _), PeInt32(b, _)) -> peEvalInt32Bin(op, a, b, resTy),
+  (PeInt32(a0, _), PeInt(b, _)) -> {
+    let a = wrapI32(a0);
+    let cnt = pcoPeShiftAmount(true, b);
+    match op {
+      OpShl -> Some(PeInt32(wrapI32(a << cnt), resTy)),
+      OpShr -> Some(PeInt32(wrapI32(a >> cnt), resTy)),
+      OpUshr -> Some(PeInt32(wrapI32((a & 4294967295) >>> cnt), resTy)),
+      _ -> None,
+    }
+  },
+  (PeBool(a, _), PeBool(b, _)) -> match op {
+    OpEq -> Some(PeBool(a == b, resTy)),
+    OpNe -> Some(PeBool(a != b, resTy)),
+    OpAnd -> Some(PeBool(a && b, resTy)),
+    OpOr -> Some(PeBool(a || b, resTy)),
+    OpBitAnd -> Some(PeBool(a && b, resTy)),
+    OpBitOr -> Some(PeBool(a || b, resTy)),
+    OpBitXor -> Some(PeBool(a != b, resTy)),
+    _ -> None,
+  },
+  _ -> None,
+}
+
+def peEvalScalarIntrinsic(name: String, argVals: List PeVal, resTy: Type): Option PeVal =
+  if (name == "intToI32" || name == "i64ToI32") match argVals {
+    Cons(PeInt(n, _), Nil) -> Some(PeInt32(wrapI32(n), resTy)),
+    _ -> None,
+  } else if (name == "i32ToInt" || name == "i32ToI64") match argVals {
+    Cons(PeInt32(n, _), Nil) -> Some(PeInt(wrapI32(n), resTy)),
+    _ -> None,
+  } else if (name == "intToI64" || name == "i64ToInt") match argVals {
+    Cons(PeInt(n, _), Nil) -> Some(PeInt(n, resTy)),
+    _ -> None,
+  } else if (name == "bitAnd" || name == "bitAnd64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a & b, resTy)),
+    _ -> None,
+  } else if (name == "bitOr" || name == "bitOr64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a | b, resTy)),
+    _ -> None,
+  } else if (name == "bitXor" || name == "bitXor64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a ^ b, resTy)),
+    _ -> None,
+  } else if (name == "bitShl" || name == "bitShl64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a << pcoPeShiftAmount(false, b), resTy)),
+    _ -> None,
+  } else if (name == "bitShr" || name == "bitShr64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a >> pcoPeShiftAmount(false, b), resTy)),
+    _ -> None,
+  } else if (name == "bitUshr" || name == "bitUshr64") match argVals {
+    Cons(PeInt(a, _), Cons(PeInt(b, _), Nil)) -> Some(PeInt(a >>> pcoPeShiftAmount(false, b), resTy)),
+    _ -> None,
+  } else None
+
+// ============================================================================
+// 3. Bounded Core IR Evaluator (Zero Floats, Zero Loops, Zero Side Effects)
+// ============================================================================
+
+def pePatHooks(ctx: PeCtx): PurePatHooks PeVal = PurePatHooks {
+  pphStrict: true,
+  pphTick: () -> peTickStep(ctx),
+  pphAsLit: v -> match v {
+    PeInt(n, _) -> Some(LitInt(n)),
+    PeInt32(n, _) -> Some(LitInt32(wrapI32(n))),
+    PeBool(b, _) -> Some(LitBool(b)),
+    _ -> None,
+  },
+  pphAsTuple: v -> match v { PeTuple(es, _) -> Some(es), _ -> None },
+  pphAsData: v -> match v { PeData(nm, tag, fs, _, _, _) -> Some((nm, tag, fs)), _ -> None },
+  pphMatchCtor: (adtName, ctorName, tag, _) -> match mapGet(ctx.peAdtReg, adtName) {
+    None -> None,
+    Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
+      None -> None,
+      Some(vinfo) -> Some(vinfo.tag == tag),
+    },
+  },
+  pphLookupStructFields: (_, _, _) -> None,
+}
+
+def pePushBindings(env: Map String PeVal, bindings: List (String, PeVal)): List (String, Option PeVal) = {
+  let savedRev: Cell (List (String, Option PeVal)) = cell Nil;
+  forEach(bindings, ((k, v)) -> {
+    let prev = mapGet(env, k);
+    mapInsert(env, k, v);
+    savedRev <- Cons((k, prev), @savedRev)
+  });
+  @savedRev
+}
+
+def pePopBindings(env: Map String PeVal, savedLifo: List (String, Option PeVal)): Void =
+  forEach(savedLifo, ((k, prevOpt)) -> match prevOpt {
+    Some(pv) -> mapInsert(env, k, pv),
+    None -> { let _ = mapRemove(env, k); () },
+  })
+
+def peBindParams(params: List VarDecl, argVals: List PeVal, fnEnv: Map String PeVal): Bool =
+  match (params, argVals) {
+    (Nil, Nil) -> true,
+    (Cons(p, rp), Cons(v, rv)) -> {
+      mapInsert(fnEnv, p.vname, v);
+      peBindParams(rp, rv, fnEnv)
+    },
+    _ -> false,
+  }
+
+def peEvalTermList(ctx: PeCtx, terms: List TaggedTerm, env: Map String PeVal, depth: Int): Option (List PeVal) = {
+  let rev: Cell (List PeVal) = cell Nil;
+  let ok = cell true;
+  forEach(terms, t -> if (@ok) {
+    match peEvalTerm(ctx, t, env, depth) {
+      Some(v) -> rev <- Cons(v, @rev),
+      None -> ok <- false,
+    }
+  });
+  if (@ok) Some(listRev(@rev)) else None
+}
+
+def peEvalArms(ctx: PeCtx, arms: List CoreArm, sv: PeVal, env: Map String PeVal, depth: Int): Option PeVal =
+  if (!peTickStep(ctx)) None
+  else match arms {
+    Nil -> None,
+    Cons(arm, rest) -> match matchCorePat(pePatHooks(ctx), arm.caPat, sv, Nil) {
+      PprAbort -> None,
+      PprNoMatch -> peEvalArms(ctx, rest, sv, env, depth),
+      PprMatch(armBindsRev) -> {
+        let saved = pePushBindings(env, listRev(armBindsRev));
+        match arm.caGuard {
+          None -> {
+            let out = peEvalTerm(ctx, arm.caBody, env, depth);
+            pePopBindings(env, saved);
+            out
+          },
+          Some(gTm) -> match peEvalTerm(ctx, gTm, env, depth) {
+            Some(PeBool(true, _)) -> {
+              let out = peEvalTerm(ctx, arm.caBody, env, depth);
+              pePopBindings(env, saved);
+              out
+            },
+            Some(PeBool(false, _)) -> {
+              pePopBindings(env, saved);
+              peEvalArms(ctx, rest, sv, env, depth)
+            },
+            _ -> {
+              pePopBindings(env, saved);
+              None
+            },
+          },
+        }
+      },
+    },
+  }
+
+def peTryCallVerified(ctx: PeCtx, fnName: String, argVals: List PeVal, retTy: Type, depth: Int): Option PeVal =
+  if (mapContains(ctx.peExterns, fnName)) None
+  else match (mapGet(ctx.peSummaries, fnName), mapGet(ctx.peFns, fnName)) {
+    (Some(vrs), Some(fd)) -> match fd.fnFvs {
+      Cons(_, _) -> None,
+      Nil -> {
+        let reqsSat = !vrs.vrsHasRequires || (vrs.vrsAllReqsRepresentable && peCheckReqClauses(vrs.vrsReqs, argVals));
+        let activeCheck = ctx.peIsCheckMode || vrs.vrsHasActiveCheckContracts;
+        let retTypeOk = peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, retTy);
+        let argsConstOk = len(argVals) == len(fd.fnParams)
+          && all(fd.fnParams, (pvd: VarDecl) -> peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, schemeBody(pvd.vscm)));
+        let budgetOk = pcoPeCallBudgetOk(
+          vrs.vrsSound,
+          vrs.vrsTotalPure,
+          vrs.vrsCondTotalPure,
+          activeCheck,
+          reqsSat,
+          vrs.vrsBodyNodes,
+          peMaxBodyNodes(),
+          depth,
+          peMaxDepth(),
+          @ctx.peStepsLeft
+        );
+        let specOk = pcoPeSpecializationAllowed(
+          vrs.vrsTotalPure || (vrs.vrsCondTotalPure && reqsSat),
+          argsConstOk,
+          retTypeOk,
+          activeCheck,
+          budgetOk
+        );
+        if (!specOk) None
+        else {
+          let fnEnv: Map String PeVal = mapNew();
+          if (!peBindParams(fd.fnParams, argVals, fnEnv)) None
+          else peEvalTerm(ctx, fd.fnBody, fnEnv, depth + 1)
+        }
+      },
+    },
+    _ -> None,
+  }
+
+def peEvalTerm(ctx: PeCtx, tm: TaggedTerm, env: Map String PeVal, depth: Int): Option PeVal =
+  if (!peTickStep(ctx)) None
+  else {
+    let resTy = schemeBody(tm.tscm);
+    if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, resTy)) None
+    else match tm.tnode {
+      TmLit(lit) -> match lit {
+        LitInt(n) -> Some(PeInt(n, resTy)),
+        LitInt32(n) -> Some(PeInt32(wrapI32(n), resTy)),
+        LitPendingInt(_, n, _) -> match resTy {
+          TyCon("Int32") -> Some(PeInt32(wrapI32(n), resTy)),
+          _ -> Some(PeInt(n, resTy)),
+        },
+        LitBool(b) -> Some(PeBool(b, resTy)),
+        _ -> None,
+      },
+      TmVar(vn) -> mapGet(env, vn),
+      TmTuple(es) -> match peEvalTermList(ctx, es, env, depth) {
+        Some(vs) -> Some(PeTuple(vs, resTy)),
+        None -> None,
+      },
+      TmMakeData(adtNm, tag, fs, ftys, targs) ->
+        if (len(fs) != len(ftys)
+          || !all(ftys, ft -> peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ft))
+          || !all(targs, ta -> isTypeConcrete(ta))) None
+        else match peEvalTermList(ctx, fs, env, depth) {
+          Some(fvs) -> Some(PeData(adtNm, tag, fvs, ftys, targs, resTy)),
+          None -> None,
+        },
+      TmGetTag(inner) -> match peEvalTerm(ctx, inner, env, depth) {
+        Some(PeData(_, tag, _, _, _, _)) -> match resTy {
+          TyCon("Int") -> Some(PeInt(tag, resTy)),
+          TyCon("Int64") -> Some(PeInt(tag, resTy)),
+          TyCon("Int32") -> Some(PeInt32(wrapI32(tag), resTy)),
+          _ -> None,
+        },
+        _ -> None,
+      },
+      TmBlock(es) -> match es {
+        Nil -> None,
+        _ -> {
+          let lastOpt: Cell (Option PeVal) = cell None;
+          let ok = cell true;
+          forEach(es, st -> if (@ok) {
+            match peEvalTerm(ctx, st, env, depth) {
+              Some(v) -> lastOpt <- Some(v),
+              None -> ok <- false,
+            }
+          });
+          if (@ok) @lastOpt else None
+        },
+      },
+      TmLet(vd, valTm, bodyTm) ->
+        if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, schemeBody(vd.vscm))) None
+        else match peEvalTerm(ctx, valTm, env, depth) {
+          Some(v) -> {
+            let prev = mapGet(env, vd.vname);
+            mapInsert(env, vd.vname, v);
+            let out = peEvalTerm(ctx, bodyTm, env, depth);
+            match prev {
+              Some(pv) -> mapInsert(env, vd.vname, pv),
+              None -> { let _ = mapRemove(env, vd.vname); () },
+            };
+            out
+          },
+          None -> None,
+        },
+      TmIf(cTm, tTm, eTm) -> match peEvalTerm(ctx, cTm, env, depth) {
+        Some(PeBool(true, _)) -> peEvalTerm(ctx, tTm, env, depth),
+        Some(PeBool(false, _)) -> peEvalTerm(ctx, eTm, env, depth),
+        _ -> None,
+      },
+      TmUn(op, operand) -> match peEvalTerm(ctx, operand, env, depth) {
+        Some(v) -> peEvalUn(op, v, resTy),
+        None -> None,
+      },
+      TmBin(OpAnd, lTm, rTm) -> match peEvalTerm(ctx, lTm, env, depth) {
+        Some(PeBool(false, _)) -> Some(PeBool(false, resTy)),
+        Some(PeBool(true, _)) -> match peEvalTerm(ctx, rTm, env, depth) {
+          Some(PeBool(rb, _)) -> Some(PeBool(rb, resTy)),
+          _ -> None,
+        },
+        _ -> None,
+      },
+      TmBin(OpOr, lTm, rTm) -> match peEvalTerm(ctx, lTm, env, depth) {
+        Some(PeBool(true, _)) -> Some(PeBool(true, resTy)),
+        Some(PeBool(false, _)) -> match peEvalTerm(ctx, rTm, env, depth) {
+          Some(PeBool(rb, _)) -> Some(PeBool(rb, resTy)),
+          _ -> None,
+        },
+        _ -> None,
+      },
+      TmBin(op, lTm, rTm) -> match peEvalTerm(ctx, lTm, env, depth) {
+        None -> None,
+        Some(lv) -> match peEvalTerm(ctx, rTm, env, depth) {
+          None -> None,
+          Some(rv) -> peEvalBin(op, lv, rv, resTy),
+        },
+      },
+      TmMatch(scrutTm, arms) -> match peEvalTerm(ctx, scrutTm, env, depth) {
+        None -> None,
+        Some(sv) -> peEvalArms(ctx, arms, sv, env, depth),
+      },
+      TmApplyDir(vd, args) -> {
+        let nm = vd.vname;
+        if (mapContains(ctx.peExterns, nm)) None
+        else match peEvalTermList(ctx, args, env, depth) {
+          None -> None,
+          Some(argVals) ->
+            if (mapContains(ctx.peFns, nm)) peTryCallVerified(ctx, nm, argVals, resTy, depth)
+            else if (!isShadowedBuiltin(nm, ctx.peFns, ctx.peExterns)) peEvalScalarIntrinsic(nm, argVals, resTy)
+            else None,
+        }
+      },
+      _ -> None,
+    }
+  }
+
+// ============================================================================
+// 4. Output-Budget Materialization & Constant-Argument Extraction
+// ============================================================================
+
+def peCheckOutNodes(v: PeVal, outLeft: Cell Int): Bool = {
+  let (ok, nextLeft) = pcoPeOutNodeBudget(@outLeft, 1);
+  outLeft <- nextLeft;
+  if (!ok) false
+  else match v {
+    PeInt(_, _) -> true,
+    PeInt32(_, _) -> true,
+    PeBool(_, _) -> true,
+    PeTuple(es, _) -> all(es, e -> peCheckOutNodes(e, outLeft)),
+    PeData(_, _, fs, _, _, _) -> all(fs, f -> peCheckOutNodes(f, outLeft)),
+  }
+}
+
+def peValToCoreTerm(sp: Span, v: PeVal): TaggedTerm = match v {
+  PeInt(n, ty) -> TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitInt(n)) },
+  PeInt32(n, ty) -> TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitInt32(wrapI32(n))) },
+  PeBool(b, ty) -> TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitBool(b)) },
+  PeTuple(es, ty) -> TaggedTerm {
+    tspan: sp,
+    tscm: ScmMono(ty),
+    tnode: TmTuple(map(es, e -> peValToCoreTerm(sp, e))),
+  },
+  PeData(adtNm, tag, fs, ftys, targs, ty) -> TaggedTerm {
+    tspan: sp,
+    tscm: ScmMono(ty),
+    tnode: TmMakeData(adtNm, tag, map(fs, f -> peValToCoreTerm(sp, f)), ftys, targs),
+  },
+}
+
+/// Pure, side-effect-free extraction of a known constant argument from a Core term
+/// under the lexically-scoped `constEnv`. Never invokes calls or touches mutable state.
+def peExtractConstArg(ctx: PeCtx, constEnv: Map String PeVal, tm: TaggedTerm): Option PeVal =
+  match tm.tnode {
+    TmLit(LitInt(n)) -> {
+      let ty = schemeBody(tm.tscm);
+      if (peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) Some(PeInt(n, ty)) else None
+    },
+    TmLit(LitInt32(n)) -> {
+      let ty = schemeBody(tm.tscm);
+      if (peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) Some(PeInt32(wrapI32(n), ty)) else None
+    },
+    TmLit(LitPendingInt(_, n, _)) -> {
+      let ty = schemeBody(tm.tscm);
+      if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) None
+      else match ty {
+        TyCon("Int32") -> Some(PeInt32(wrapI32(n), ty)),
+        _ -> Some(PeInt(n, ty)),
+      }
+    },
+    TmLit(LitBool(b)) -> {
+      let ty = schemeBody(tm.tscm);
+      if (peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) Some(PeBool(b, ty)) else None
+    },
+    TmUn(op, inner) -> {
+      let ty = schemeBody(tm.tscm);
+      if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) None
+      else match peExtractConstArg(ctx, constEnv, inner) {
+        Some(iv) -> peEvalUn(op, iv, ty),
+        None -> None,
+      }
+    },
+    TmVar(vn) -> mapGet(constEnv, vn),
+    TmTuple(es) -> {
+      let ty = schemeBody(tm.tscm);
+      if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)) None
+      else {
+        let rev: Cell (List PeVal) = cell Nil;
+        let ok = cell true;
+        forEach(es, e -> if (@ok) {
+          match peExtractConstArg(ctx, constEnv, e) {
+            Some(v) -> rev <- Cons(v, @rev),
+            None -> ok <- false,
+          }
+        });
+        if (@ok) Some(PeTuple(listRev(@rev), ty)) else None
+      }
+    },
+    TmMakeData(adtNm, tag, fs, ftys, targs) -> {
+      let ty = schemeBody(tm.tscm);
+      if (!peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ty)
+        || len(fs) != len(ftys)
+        || !all(ftys, ft -> peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, ft))
+        || !all(targs, ta -> isTypeConcrete(ta))) None
+      else {
+        let rev: Cell (List PeVal) = cell Nil;
+        let ok = cell true;
+        forEach(fs, f -> if (@ok) {
+          match peExtractConstArg(ctx, constEnv, f) {
+            Some(v) -> rev <- Cons(v, @rev),
+            None -> ok <- false,
+          }
+        });
+        if (@ok) Some(PeData(adtNm, tag, listRev(@rev), ftys, targs, ty)) else None
+      }
+    },
+    _ -> None,
+  }
+
+// ============================================================================
+// 5. Lexically-Scoped Function Body & Global Rewriter
+// ============================================================================
+
+def peEvictNames(constEnv: Map String PeVal, names: List String): List (String, Option PeVal) = {
+  let savedRev: Cell (List (String, Option PeVal)) = cell Nil;
+  forEach(names, nm -> {
+    let prev = mapGet(constEnv, nm);
+    if (match prev { Some(_) -> true, None -> false }) {
+      savedRev <- Cons((nm, prev), @savedRev);
+      let _ = mapRemove(constEnv, nm);
+      ()
+    }
+  });
+  @savedRev
+}
+
+def peRewriteTerm(ctx: PeCtx, constEnv: Map String PeVal, tm: TaggedTerm): TaggedTerm =
+  match tm.tnode {
+    TmLit(_) -> tm,
+    TmVar(_) -> tm,
+    TmGlobalVar(_) -> tm,
+    TmLet(vd, valTm, bodyTm) -> {
+      let val2 = peRewriteTerm(ctx, constEnv, valTm);
+      let prev = mapGet(constEnv, vd.vname);
+      match peExtractConstArg(ctx, constEnv, val2) {
+        Some(cv) -> mapInsert(constEnv, vd.vname, cv),
+        None -> if (match prev { Some(_) -> true, None -> false }) { let _ = mapRemove(constEnv, vd.vname); () },
+      };
+      let body2 = peRewriteTerm(ctx, constEnv, bodyTm);
+      match prev {
+        Some(pv) -> mapInsert(constEnv, vd.vname, pv),
+        None -> { let _ = mapRemove(constEnv, vd.vname); () },
+      };
+      TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(vd, val2, body2) }
+    },
+    TmMakeCls(vd, cls, bodyTm) -> {
+      let saved = peEvictNames(constEnv, [vd.vname]);
+      let body2 = peRewriteTerm(ctx, constEnv, bodyTm);
+      pePopBindings(constEnv, saved);
+      TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, body2) }
+    },
+    TmJoin(js, entryTm) -> {
+      let entry2 = peRewriteTerm(ctx, constEnv, entryTm);
+      let saved = peEvictNames(constEnv, map(js.jsParams, (p: VarDecl) -> p.vname));
+      let jbody2 = peRewriteTerm(ctx, constEnv, js.jsBody);
+      pePopBindings(constEnv, saved);
+      TaggedTerm {
+        tspan: tm.tspan,
+        tscm: tm.tscm,
+        tnode: TmJoin(JoinSpec {
+          jsName: js.jsName,
+          jsParams: js.jsParams,
+          jsBody: jbody2,
+          jsIsRec: js.jsIsRec,
+          jsContract: js.jsContract,
+        }, entry2),
+      }
+    },
+    TmMatch(scrutTm, arms) -> {
+      let scrut2 = peRewriteTerm(ctx, constEnv, scrutTm);
+      let arms2 = map(arms, (arm: CoreArm) -> {
+        let saved = peEvictNames(constEnv, patBoundNames(arm.caPat, Nil));
+        let g2 = match arm.caGuard { Some(g) -> Some(peRewriteTerm(ctx, constEnv, g)), None -> None };
+        let b2 = peRewriteTerm(ctx, constEnv, arm.caBody);
+        pePopBindings(constEnv, saved);
+        CoreArm { caPat: arm.caPat, caGuard: g2, caBody: b2 }
+      });
+      TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(scrut2, arms2) }
+    },
+    TmRcReset(tok, scrut, adtNm, tag, ftys, bodyTm) -> {
+      let scrut2 = peRewriteTerm(ctx, constEnv, scrut);
+      let saved = peEvictNames(constEnv, [tok]);
+      let body2 = peRewriteTerm(ctx, constEnv, bodyTm);
+      pePopBindings(constEnv, saved);
+      TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmRcReset(tok, scrut2, adtNm, tag, ftys, body2) }
+    },
+    TmApplyDir(vd, args) -> {
+      let args2 = map(args, a -> peRewriteTerm(ctx, constEnv, a));
+      let rebuilt = TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, args2) };
+      let retTy = schemeBody(tm.tscm);
+      if (ctx.peIsCheckMode
+        || !mapContains(ctx.peSummaries, vd.vname)
+        || !peTypeAllowedRec(ctx.peAdtReg, ctx.peTyCache, retTy)) {
+        rebuilt
+      } else {
+        let argValsRev: Cell (List PeVal) = cell Nil;
+        let allConst = cell true;
+        forEach(args2, a -> if (@allConst) {
+          match peExtractConstArg(ctx, constEnv, a) {
+            Some(cv) -> argValsRev <- Cons(cv, @argValsRev),
+            None -> allConst <- false,
+          }
+        });
+        if (!@allConst) rebuilt
+        else {
+          ctx.peStepsLeft <- peMaxSteps();
+          match peTryCallVerified(ctx, vd.vname, listRev(@argValsRev), retTy, 0) {
+            None -> rebuilt,
+            Some(resVal) -> {
+              let outLeft = cell peMaxOutNodes();
+              if (!peCheckOutNodes(resVal, outLeft)) rebuilt
+              else {
+                ctx.peFoldedCount <- @ctx.peFoldedCount + 1;
+                peValToCoreTerm(tm.tspan, resVal)
+              }
+            },
+          }
+        }
+      }
+    },
+    TmBlock(es) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(map(es, e -> peRewriteTerm(ctx, constEnv, e))) },
+    TmTuple(es) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(map(es, e -> peRewriteTerm(ctx, constEnv, e))) },
+    TmMakeData(an, tg, fs, ftys, targs) -> TaggedTerm {
+      tspan: tm.tspan, tscm: tm.tscm,
+      tnode: TmMakeData(an, tg, map(fs, f -> peRewriteTerm(ctx, constEnv, f)), ftys, targs),
+    },
+    TmGetTag(e) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(peRewriteTerm(ctx, constEnv, e)) },
+    TmUn(op, e) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, peRewriteTerm(ctx, constEnv, e)) },
+    TmBin(op, l, r) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, peRewriteTerm(ctx, constEnv, l), peRewriteTerm(ctx, constEnv, r)) },
+    TmIf(c, t, e) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(peRewriteTerm(ctx, constEnv, c), peRewriteTerm(ctx, constEnv, t), peRewriteTerm(ctx, constEnv, e)) },
+    TmWhile(c, b) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmWhile(peRewriteTerm(ctx, constEnv, c), peRewriteTerm(ctx, constEnv, b)) },
+    TmJump(lbl, args) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmJump(lbl, map(args, a -> peRewriteTerm(ctx, constEnv, a))) },
+    TmApplyCls(c, args) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(peRewriteTerm(ctx, constEnv, c), map(args, a -> peRewriteTerm(ctx, constEnv, a))) },
+    TmRcDup(e, m) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmRcDup(peRewriteTerm(ctx, constEnv, e), m) },
+    TmRcDrop(e, m) -> TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmRcDrop(peRewriteTerm(ctx, constEnv, e), m) },
+    TmRcReuse(tok, an, tg, fs, ftys, targs, cyc) -> TaggedTerm {
+      tspan: tm.tspan, tscm: tm.tscm,
+      tnode: TmRcReuse(tok, an, tg, map(fs, f -> peRewriteTerm(ctx, constEnv, f)), ftys, targs, cyc),
+    },
+  }
+
+// ============================================================================
+// 6. Top-Level Pass Entry Point
+// ============================================================================
+
+def termHasPeCandidateCall(tm: TaggedTerm, summaries: Map String VerifiedRetSummary): Bool =
+  match tm.tnode {
+    TmApplyDir(vd, args) ->
+      mapContains(summaries, vd.vname) || any(args, a -> termHasPeCandidateCall(a, summaries)),
+    _ -> anyChild(tm, c -> termHasPeCandidateCall(c, summaries)),
+  }
+
+pub def optimizeCorePcoPartialEval(
+  fns: Map String FunDef,
+  fnNames: List String,
+  globals: List GlobalValDef,
+  externs: Map String ExternDef,
+  adtReg: Map String AdtInfo,
+  pcoSummaries: Map String VerifiedRetSummary,
+  isCheckMode: Bool
+): List GlobalValDef =
+  if (isCheckMode || mapLen(pcoSummaries) == 0) globals
+  else {
+    let ctx = PeCtx {
+      peFns: fns,
+      peExterns: externs,
+      peAdtReg: adtReg,
+      peTyCache: mapNew(),
+      peSummaries: pcoSummaries,
+      peIsCheckMode: isCheckMode,
+      peStepsLeft: cell peMaxSteps(),
+      peFoldedCount: cell 0,
+    };
+    let updatesRev: Cell (List (String, FunDef)) = cell Nil;
+    forEach(fnNames, fnm ->
+      forEach(mapGet(fns, fnm), (fd: FunDef) ->
+        if (termHasPeCandidateCall(fd.fnBody, pcoSummaries)) {
+          let constEnv: Map String PeVal = mapNew();
+          let before = @ctx.peFoldedCount;
+          let newBody = peRewriteTerm(ctx, constEnv, fd.fnBody);
+          if (@ctx.peFoldedCount > before) {
+            updatesRev <- Cons((fnm, withFunBody(fd, newBody)), @updatesRev)
+          }
+        }
+      )
+    );
+    forEach(@updatesRev, ((fnm, newFd)) -> mapInsert(fns, fnm, newFd));
+    let outGlobals = map(globals, (gv: GlobalValDef) ->
+      if (!termHasPeCandidateCall(gv.gvInit, pcoSummaries)) gv
+      else {
+        let constEnv: Map String PeVal = mapNew();
+        GlobalValDef {
+          gvName: gv.gvName,
+          gvSpan: gv.gvSpan,
+          gvTy: gv.gvTy,
+          gvInit: peRewriteTerm(ctx, constEnv, gv.gvInit),
+        }
+      }
+    );
+    match getEnv("SIDRA_PCO_STATS") {
+      Some("1") -> eprintLn("[sidra-pco] pe_folded=" + intToStr(@ctx.peFoldedCount)),
+      _ -> (),
+    };
+    outGlobals
+  }
