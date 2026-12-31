@@ -393,6 +393,83 @@ pub verified def fpRoundEvenSignMask(isF64: Bool): FpSignBitMask
     FpSignBitMask { fsbmSignMask: 2147483648, fsbmMagMask: 2147483647 }
   }
 
+/// Verified scalar-to-SIMD-lane conversion plan shared by `BiSimdSplat` and `BiSimdReplace`
+/// before target dispatch (NEON `DUP` vs scalar lane stores).
+/// `srcKind`: `0 = Int/Int64`, `1 = Int32`, `2 = Char/Bool/U8`, `3 = Float32`, `4 = Float`.
+/// Mirrors LLVM `coerceScalarToSimdElem` so integer scalars (such as `simdMaskFirst(count)`'s
+/// `Int` count) undergo numeric `sitofp` conversion into `Float32`/`Float` lanes instead of
+/// writing raw integer bit patterns, while preserving explicit `BiSimdConvert(0, ...)` bitcasts.
+pub data SimdScalarToLaneCast {
+  SslcIdentity,
+  SslcFpTrunc,
+  SslcFpExt,
+  SslcI64ToF32,
+  SslcI32ToF32,
+  SslcU8ToF32,
+  SslcI64ToF64,
+  SslcI32ToF64,
+  SslcU8ToF64,
+  SslcZext8,
+  SslcZext32,
+  SslcSext32,
+  SslcF32ToI64,
+  SslcF64ToI64,
+} : Eq
+
+pub verified def planSimdScalarToLaneCast(
+  srcKind: Int,
+  dstFloat: Bool,
+  dstUnsigned: Bool,
+  dstBytes: Int
+): SimdScalarToLaneCast
+  requires 0 <= srcKind && srcKind <= 4
+  requires dstBytes == 1 || dstBytes == 2 || dstBytes == 4 || dstBytes == 8
+  requires dstFloat ==> (dstBytes == 4 || dstBytes == 8)
+  ensures p ->
+  ((dstFloat && dstBytes == 4 && srcKind == 3) <==> (dstFloat && dstBytes == 4 && p == SslcIdentity))
+  && ((dstFloat && dstBytes == 4 && srcKind == 4) <==> (p == SslcFpTrunc))
+  && ((dstFloat && dstBytes == 4 && srcKind == 0) <==> (p == SslcI64ToF32))
+  && ((dstFloat && dstBytes == 4 && srcKind == 1) <==> (p == SslcI32ToF32))
+  && ((dstFloat && dstBytes == 4 && srcKind == 2) <==> (p == SslcU8ToF32))
+  && ((dstFloat && dstBytes == 8 && srcKind == 4) <==> (dstFloat && dstBytes == 8 && p == SslcIdentity))
+  && ((dstFloat && dstBytes == 8 && srcKind == 3) <==> (p == SslcFpExt))
+  && ((dstFloat && dstBytes == 8 && srcKind == 0) <==> (p == SslcI64ToF64))
+  && ((dstFloat && dstBytes == 8 && srcKind == 1) <==> (p == SslcI32ToF64))
+  && ((dstFloat && dstBytes == 8 && srcKind == 2) <==> (p == SslcU8ToF64))
+  && ((dstFloat && srcKind <= 2) ==> (p != SslcIdentity))
+  && ((!dstFloat && srcKind == 0) ==> (p == SslcIdentity))
+  && ((!dstFloat && srcKind == 1 && dstBytes == 8 && dstUnsigned) <==> (p == SslcZext32))
+  && ((!dstFloat && srcKind == 1 && dstBytes == 8 && !dstUnsigned) <==> (p == SslcSext32))
+  && ((!dstFloat && srcKind == 1 && dstBytes <= 4) ==> (p == SslcIdentity))
+  && ((!dstFloat && srcKind == 2 && dstBytes > 1) <==> (p == SslcZext8))
+  && ((!dstFloat && srcKind == 2 && dstBytes == 1) ==> (p == SslcIdentity))
+  && ((!dstFloat && srcKind == 3) <==> (p == SslcF32ToI64))
+  && ((!dstFloat && srcKind == 4) <==> (p == SslcF64ToI64))
+  = if (dstFloat) {
+    if (dstBytes == 4) {
+      if (srcKind == 3) SslcIdentity
+      else if (srcKind == 4) SslcFpTrunc
+      else if (srcKind == 0) SslcI64ToF32
+      else if (srcKind == 1) SslcI32ToF32
+      else SslcU8ToF32
+    } else {
+      if (srcKind == 4) SslcIdentity
+      else if (srcKind == 3) SslcFpExt
+      else if (srcKind == 0) SslcI64ToF64
+      else if (srcKind == 1) SslcI32ToF64
+      else SslcU8ToF64
+    }
+  } else {
+    if (srcKind == 0) SslcIdentity
+    else if (srcKind == 1) {
+      if (dstBytes == 8) (if (dstUnsigned) SslcZext32 else SslcSext32)
+      else SslcIdentity
+    } else if (srcKind == 2) {
+      if (dstBytes > 1) SslcZext8 else SslcIdentity
+    } else if (srcKind == 3) SslcF32ToI64
+    else SslcF64ToI64
+  }
+
 /// Mutually exclusive destination-initialization action for masked SIMD loads.
 pub data SimdMaskInitAction {
   SmiaZeroDst,
@@ -527,6 +604,95 @@ def loadLaneConstOff(basePtr: Int, byteOff: Int, sh: SimdShape): Int / LirFnBuil
 
 def storeLaneConstOff(valReg: Int, basePtr: Int, byteOff: Int, sh: SimdShape): Void / LirFnBuild =
   emit(LiStore(valReg, basePtr, byteOff, simdLaneStoreWidth(sh)))
+
+def simdScalarKindOf(ty: Type): Int / LirMod = match unwrapTy(ty) {
+  TyCon("Float32") -> 3,
+  TyCon("Float") -> 4,
+  TyCon("Int32") -> 1,
+  TyCon("Char") -> 2,
+  TyCon("Bool") -> 2,
+  TyCon("Void") -> 2,
+  TyVoid -> 2,
+  _ -> 0,
+}
+
+def emitCoerceScalarToSimdLane(valReg: Int, srcTy: Type, sh: SimdShape): Int / { LirMod, LirFnBuild } =
+  match planSimdScalarToLaneCast(simdScalarKindOf(srcTy), sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes) {
+    SslcIdentity -> valReg,
+    SslcFpTrunc -> {
+      let r = freshVReg(RcFp32);
+      emit(LiConv(r, CvF64ToF32, valReg));
+      r
+    },
+    SslcFpExt -> {
+      let r = freshVReg(RcFp64);
+      emit(LiConv(r, CvF32ToF64, valReg));
+      r
+    },
+    SslcI64ToF32 -> {
+      let r = freshVReg(RcFp32);
+      emit(LiConv(r, CvI64ToF32, valReg));
+      r
+    },
+    SslcI32ToF32 -> {
+      let s64 = freshVReg(RcGp);
+      emit(LiIntUn(s64, IuSext32, valReg, false));
+      let r = freshVReg(RcFp32);
+      emit(LiConv(r, CvI64ToF32, s64));
+      r
+    },
+    SslcU8ToF32 -> {
+      let u8 = freshVReg(RcGp);
+      emit(LiIntUn(u8, IuZext8, valReg, false));
+      let r = freshVReg(RcFp32);
+      emit(LiConv(r, CvI64ToF32, u8));
+      r
+    },
+    SslcI64ToF64 -> {
+      let r = freshVReg(RcFp64);
+      emit(LiConv(r, CvI64ToF64, valReg));
+      r
+    },
+    SslcI32ToF64 -> {
+      let s64 = freshVReg(RcGp);
+      emit(LiIntUn(s64, IuSext32, valReg, false));
+      let r = freshVReg(RcFp64);
+      emit(LiConv(r, CvI64ToF64, s64));
+      r
+    },
+    SslcU8ToF64 -> {
+      let u8 = freshVReg(RcGp);
+      emit(LiIntUn(u8, IuZext8, valReg, false));
+      let r = freshVReg(RcFp64);
+      emit(LiConv(r, CvI64ToF64, u8));
+      r
+    },
+    SslcZext8 -> {
+      let r = freshVReg(RcGp);
+      emit(LiIntUn(r, IuZext8, valReg, false));
+      r
+    },
+    SslcZext32 -> {
+      let r = freshVReg(RcGp);
+      emit(LiIntUn(r, IuZext32, valReg, false));
+      r
+    },
+    SslcSext32 -> {
+      let r = freshVReg(RcGp);
+      emit(LiIntUn(r, IuSext32, valReg, false));
+      r
+    },
+    SslcF32ToI64 -> {
+      let r = freshVReg(RcGp);
+      emit(LiConv(r, CvF32ToI64, valReg));
+      r
+    },
+    SslcF64ToI64 -> {
+      let r = freshVReg(RcGp);
+      emit(LiConv(r, CvF64ToI64, valReg));
+      r
+    },
+  }
 
 def scalarToGpBits(valReg: Int, sh: SimdShape): Int / LirFnBuild =
   if (sh.ssFloat) {
@@ -1243,15 +1409,15 @@ pub def tryLowerSimdBuiltin(
     Some(BiSimdSplat) -> match parseSimdShape(unwrapTy(retTy)) {
       None -> Some(emitConstI64(0)),
       Some(sh) -> {
-        let sVal = ea(0);
+        let laneVal = emitCoerceScalarToSimdLane(ea(0), argTy(0), sh);
         let dst = emitStackSlotAddr(sh.ssTotalBytes);
         if (curTargetSpec().tsUseNeonSimd) {
-          let gpVal = scalarToGpBits(sVal, sh);
+          let gpVal = scalarToGpBits(laneVal, sh);
           forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonDupGp128(dst, gpVal, off, sh.ssElemBytes)))
         } else {
           for (i = 0) {
             if (i < sh.ssLanes) {
-              storeLaneConstOff(sVal, dst, i * sh.ssElemBytes, sh);
+              storeLaneConstOff(laneVal, dst, i * sh.ssElemBytes, sh);
               continue(i + 1)
             }
           }
@@ -1297,13 +1463,13 @@ pub def tryLowerSimdBuiltin(
       Some(sh) -> {
         let vecPtr = ea(0);
         let idx = ea(1);
-        let sVal = ea(2);
+        let laneVal = emitCoerceScalarToSimdLane(ea(2), argTy(2), sh);
         let dst = emitStackSlotAddr(sh.ssTotalBytes);
         emitCopyWords(dst, vecPtr, sh.ssTotalBytes >>> 3);
         let masked = emitIntBin(IbAnd, idx, emitConstI64(sh.ssLanes - 1), false);
         let byteOff = emitIntBin(IbMul, masked, emitConstI64(sh.ssElemBytes), false);
         let addr = emitIntBin(IbAdd, dst, byteOff, false);
-        emit(LiStore(sVal, addr, 0, simdLaneStoreWidth(sh)));
+        emit(LiStore(laneVal, addr, 0, simdLaneStoreWidth(sh)));
         Some(dst)
       },
     },

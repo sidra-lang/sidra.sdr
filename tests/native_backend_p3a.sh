@@ -304,7 +304,7 @@ verify_mutants("elf", elf_pure, [
     ("reloc_plt32", "elfRelocTypeCode", "(TaX86_64, OrkX64Plt32) -> 4,", "(TaX86_64, OrkX64Plt32) -> 2,"),
     ("reloc_call26", "elfRelocTypeCode", "(TaArm64, OrkArm64Branch26) -> 283,", "(TaArm64, OrkArm64Branch26) -> 282,"),
     ("reloc_mismatch_nonzero", "elfRelocTypeCode", "_ -> 0,", "_ -> 42,"),
-    ("layout_shnum", "elfPlanLayout", "+ (if (initFuncCount > 0) 2 else 0)", "+ (if (initFuncCount > 0) 1 else 0)"),
+    ("layout_shnum", "elfPlanLayout", "let shnum = 9\n      + (if (initFuncCount > 0) 2 else 0)", "let shnum = 9\n      + (if (initFuncCount > 0) 1 else 0)"),
 ])
 
 # Group 3: x86_64_enc.sdr
@@ -336,16 +336,20 @@ verify_mutants("ra_sysv", ra_sysv, [
     ("sysv_sret_reg_wrong", "sysvX64PlanCallInit", "scipSretPhysReg: 7,", "scipSretPhysReg: 0,"),
 ])
 
-# Group 5: SIMD scalar unary load & roundeven sign-bit masks
+# Group 5: SIMD scalar unary load, roundeven sign-bit masks, and scalar-to-lane cast
 simd_p3a = slice_between("src/backend/lir/simd.sdr", "/// Verified load-width selector for scalar SIMD unary", "/// Mutually exclusive destination-initialization")
 verify_mutants("simd_p3a", simd_p3a, [
     ("simd_abs_raw_load", "planSimdScalarUnaryLoad", "if (elemBytes == 1) SsulSigned8", "if (elemBytes == 1) SsulRaw8"),
     ("simd_round_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: -9223372036854775807 - 1,", "fsbmSignMask: 0,"),
     ("simd_round_f32_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: 2147483648,", "fsbmSignMask: 0,"),
+    ("simd_splat_int_to_f32_identity", "planSimdScalarToLaneCast", "else if (srcKind == 0) SslcI64ToF32", "else if (srcKind == 0) SslcIdentity"),
+    ("simd_splat_int_to_f64_identity", "planSimdScalarToLaneCast", "else if (srcKind == 0) SslcI64ToF64", "else if (srcKind == 0) SslcIdentity"),
+    ("simd_splat_f64_to_f32_identity", "planSimdScalarToLaneCast", "else if (srcKind == 4) SslcFpTrunc", "else if (srcKind == 4) SslcIdentity"),
+    ("simd_splat_i32_to_u64_sext", "planSimdScalarToLaneCast", "(if (dstUnsigned) SslcZext32 else SslcSext32)", "SslcSext32"),
 ])
 PY
     then
-        echo "[PASS] 02_phase3a_verified_mutants (29/29 target, ELF64, x86_64, SysV ABI & SIMD mutants refuted by Z3)"
+        echo "[PASS] 02_phase3a_verified_mutants (33/33 target, ELF64, x86_64, SysV ABI & SIMD mutants refuted by Z3)"
         PASS=$((PASS + 1))
     else
         echo "[FAIL] 02_phase3a_verified_mutants"
@@ -839,6 +843,27 @@ def main(): Void = {
     let r32c: F32x4 = simdRound(splat(-0.0f32));
     let r32d: F32x4 = simdRound(splat(0.5f32));
     let r32e: F32x4 = simdRound(splat(-1.5f32));
+    // R2 regressions: `simdMaskFirst(0..4)` on F32x4 & F64x4 (Int -> FP scalar splat sitofp) + tail sum
+    let f32Vals: F32x4 = splat(3.0f32);
+    let f64Vals: F64x4 = splat(3.0);
+    let f32Bms = for (n = 0, s = "") {
+        if (n <= 4) {
+            let m: Mask L4 Float32 = simdMaskFirst(n);
+            let sum = f32ToInt(reduceAdd(select(m, f32Vals, zero())));
+            let part = intToStr(bitmask(m)) + "/" + intToStr(sum);
+            continue(n + 1, if (n == 0) part else s + ":" + part)
+        } else s
+    };
+    let f64Bms = for (n = 0, s = "") {
+        if (n <= 4) {
+            let m: Mask L4 Float = simdMaskFirst(n);
+            let sum = floatToInt(reduceAdd(select(m, f64Vals, zero())));
+            let part = intToStr(bitmask(m)) + "/" + intToStr(sum);
+            continue(n + 1, if (n == 0) part else s + ":" + part)
+        } else s
+    };
+    let m64x2: Mask L2 Float = simdMaskFirst(1);
+    let m32x8: Mask L8 Float32 = simdMaskFirst(5);
     printLn(
         intToStr(reduceAdd(sel)) + "|" + intToStr(reduceAdd(mn)) + "|" + intToStr(reduceAdd(mx)) + "|"
         + intToStr(bitmask(mask)) + "|" + intToStr(reduceAdd(su)) + "|" + intToStr(reduceAdd(sd)) + "|"
@@ -856,7 +881,8 @@ def main(): Void = {
         + ":" + intToStr(floatToBits64(extract(r64d, 0))) + ":" + intToStr(floatToBits64(extract(r64e, 0)))
         + "|" + intToStr(f32ToBits32(extract(r32a, 0))) + ":" + intToStr(f32ToBits32(extract(r32b, 0))) + ":" + intToStr(f32ToBits32(extract(r32c, 0)))
         + ":" + intToStr(f32ToBits32(extract(r32d, 0))) + ":" + intToStr(f32ToBits32(extract(r32e, 0)))
-    )
+    );
+    printLn(f32Bms + "|" + f64Bms + "|" + intToStr(bitmask(m64x2)) + ":" + intToStr(bitmask(m32x8)))
 }
 EOF
 
