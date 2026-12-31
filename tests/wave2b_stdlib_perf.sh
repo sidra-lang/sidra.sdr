@@ -9,8 +9,9 @@
 #      across scalar/8B/3-way 3072B parallel/GF(2) combine paths, streaming split-chunk parity,
 #      OOB slice trap, native `call i64 @sdr_crc32c_update(` dispatch IR check, and interpreter fallback parity.
 #   4. Cold Z3 (`--no-cache`) proofs + JSON `refuted` (`unknown == 0`) body-only negative mutants
-#      extracted directly from `stdlib/std/{map,crc32}.sdr` for all 4 new stdlib `verified def` kernels
-#      (`mapSlotMasked`, `mapLaneIsOccupied`, `crc32cMask32`, `crc32cRangeValid`).
+#      extracted directly from `stdlib/std/{map,crc32}.sdr` for all new stdlib `verified def`
+#      kernels (`mapSlotMasked`, `mapLaneIsOccupied`, `mapNextHitSlot`, `crc32cMask32`,
+#      `crc32cRangeValid`, `crc32cTableEntry`, `crc32cTableIndex`, `crc32cApplyTableEntry`).
 set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
@@ -433,8 +434,10 @@ fi
 
 # ---------------------------------------------------------------------------
 # 3. Cold Z3 proofs + JSON `refuted` (`unknown == 0`) body-only negative mutants
-#    extracted directly from `stdlib/std/{map,crc32}.sdr` for all 4 new stdlib
-#    `verified def` kernels (`mapSlotMasked`, `mapLaneIsOccupied`, `crc32cMask32`, `crc32cRangeValid`).
+#    extracted directly from `stdlib/std/{map,crc32}.sdr` for all new stdlib
+#    `verified def` kernels (`mapSlotMasked`, `mapLaneIsOccupied`, `mapNextHitSlot`,
+#    `crc32cMask32`, `crc32cRangeValid`, `crc32cTableEntry`, `crc32cTableIndex`,
+#    `crc32cApplyTableEntry`).
 # ---------------------------------------------------------------------------
 VERIFY_STATUS="SKIP"
 if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
@@ -448,20 +451,35 @@ import json, pathlib, re, subprocess, sys
 sidra_bin = sys.argv[1]
 tmp_dir = pathlib.Path(sys.argv[2])
 
-def extract_kernel(path, fn_name):
+def extract_def(path, fn_name):
     txt = pathlib.Path(path).read_text(encoding="utf-8")
     m = re.search(
-        r"^pub verified def " + re.escape(fn_name) + r"\b.*?(?=\n\n|\Z)",
+        r"^(?:pub )?verified def " + re.escape(fn_name) + r"\b.*?(?=\n\n|\Z)",
         txt,
         re.M | re.S,
     )
-    assert m, f"Could not extract `pub verified def {fn_name}` from {path}"
+    assert m, f"Could not extract `verified def {fn_name}` from {path}"
     return m.group(0) + "\n"
 
-map_slot_src = extract_kernel("stdlib/std/map.sdr", "mapSlotMasked")
-map_lane_src = extract_kernel("stdlib/std/map.sdr", "mapLaneIsOccupied")
-crc_mask_src = extract_kernel("stdlib/std/crc32.sdr", "crc32cMask32")
-crc_range_src = extract_kernel("stdlib/std/crc32.sdr", "crc32cRangeValid")
+map_slot_src = extract_def("stdlib/std/map.sdr", "mapSlotMasked")
+map_lane_src = extract_def("stdlib/std/map.sdr", "mapLaneIsOccupied")
+map_next_hit_src = (
+    "use std.bits.trailingZeros\n"
+    + extract_def("stdlib/std/map.sdr", "ctrlLow7")
+    + "\n"
+    + extract_def("stdlib/std/map.sdr", "mapNextHitSlot")
+)
+
+crc_mask_src = extract_def("stdlib/std/crc32.sdr", "crc32cMask32")
+crc_range_src = extract_def("stdlib/std/crc32.sdr", "crc32cRangeValid")
+crc_step_bundle_src = "\n".join([
+    extract_def("stdlib/std/crc32.sdr", "crc32cMask32"),
+    extract_def("stdlib/std/crc32.sdr", "crc32cBitStep"),
+    extract_def("stdlib/std/crc32.sdr", "crc32cStepByteRef"),
+    extract_def("stdlib/std/crc32.sdr", "crc32cTableEntry"),
+    extract_def("stdlib/std/crc32.sdr", "crc32cTableIndex"),
+    extract_def("stdlib/std/crc32.sdr", "crc32cApplyTableEntry"),
+])
 
 def check_mutant(name, src, old, new, fn_name):
     assert old in src, f"[{name}] pattern not found: {old!r}\nsrc:\n{src}"
@@ -514,7 +532,30 @@ check_mutant(
     "mapLaneIsOccupied",
 )
 
-# 3. std.crc32 crc32cMask32 (2 mutants)
+# 3. std.map mapNextHitSlot (3 mutants, including R2 trailingZeros >>> 4 regression)
+check_mutant(
+    "map_next_hit_wrong_tz_shift",
+    map_next_hit_src,
+    "let lane = trailingZeros(hits) >>> 3;",
+    "let lane = trailingZeros(hits) >>> 4;",
+    "mapNextHitSlot",
+)
+check_mutant(
+    "map_next_hit_no_clear_bit",
+    map_next_hit_src,
+    "((group << 3) | lane, hits & (hits - 1))",
+    "((group << 3) | lane, hits)",
+    "mapNextHitSlot",
+)
+check_mutant(
+    "map_next_hit_wrong_group_shift",
+    map_next_hit_src,
+    "((group << 3) | lane, hits & (hits - 1))",
+    "((group << 2) | lane, hits & (hits - 1))",
+    "mapNextHitSlot",
+)
+
+# 4. std.crc32 crc32cMask32 (2 mutants)
 check_mutant(
     "crc32_mask31",
     crc_mask_src,
@@ -530,7 +571,7 @@ check_mutant(
     "crc32cMask32",
 )
 
-# 4. std.crc32 crc32cRangeValid (2 mutants)
+# 5. std.crc32 crc32cRangeValid (2 mutants)
 check_mutant(
     "crc32_range_ignore_neg_off",
     crc_range_src,
@@ -546,7 +587,30 @@ check_mutant(
     "crc32cRangeValid",
 )
 
-print("Z3_WAVE2B1_MUTANTS_OK (4 kernels, 8 mutants refuted, unknown=0)")
+# 6. std.crc32 crc32cTableIndex & crc32cApplyTableEntry (3 mutants, including R2 & 127 regression)
+check_mutant(
+    "crc32_table_idx_mask127",
+    crc_step_bundle_src,
+    "= (crc ^ byteVal) & 255",
+    "= (crc ^ byteVal) & 127",
+    "crc32cTableIndex",
+)
+check_mutant(
+    "crc32_table_idx_drop_byte",
+    crc_step_bundle_src,
+    "= (crc ^ byteVal) & 255",
+    "= crc & 255",
+    "crc32cTableIndex",
+)
+check_mutant(
+    "crc32_apply_wrong_shift",
+    crc_step_bundle_src,
+    "= tableVal ^ (crc >>> 8)",
+    "= tableVal ^ (crc >>> 7)",
+    "crc32cApplyTableEntry",
+)
+
+print("Z3_WAVE2B1_MUTANTS_OK (7 kernels, 14 mutants refuted, unknown=0)")
 PY
     VERIFY_STATUS="PASS"
 fi
