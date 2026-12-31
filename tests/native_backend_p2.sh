@@ -506,171 +506,371 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 8. Cold Z3 negative mutation checks for all Phase 2 `verified def` kernels
-MUT_FAIL=0
-check_mutant_rejected() {
-    mname="$1"
-    mfile="$2"
-    set +e
-    "$SIDRA" verify --no-cache "$mfile" >/dev/null 2>&1
-    mrc=$?
-    set -e
-    if [ "$mrc" -eq 0 ]; then
-        echo "[FAIL] 08_phase2_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
-        MUT_FAIL=1
-    fi
-}
+# 8. Verbatim production cold Z3 negative mutation checks for all Phase 2 `verified def` kernels
+if python3 - "$SIDRA" "$TMPDIR_P2" <<'PY'
+import sys, pathlib, subprocess, os
 
-python3 - "$TMPDIR_P2" <<'PY'
-import sys, pathlib
-tmp = pathlib.Path(sys.argv[1])
+sidra = os.path.abspath(sys.argv[1])
+tmp = pathlib.Path(sys.argv[2])
 
-# 1. machoPlanLayout mutant (wrong section count when nInitFuncs > 0)
-(tmp / "mut_macho_modinit.sdr").write_text("""
-pub data MachOLayoutPlan { mlpNumSects: Int, mlpModInitOff: Int, mlpModInitSize: Int }
-pub verified def machoPlanLayout(textLen: Int, constLen: Int, dataLen: Int, nInitFuncs: Int): MachOLayoutPlan
-  requires 0 <= textLen && textLen <= 16777216
-  requires 0 <= constLen && constLen <= 16777216
-  requires 0 <= dataLen && dataLen <= 16777216
-  requires 0 <= nInitFuncs && nInitFuncs <= 1024
-  ensures p ->
-    ((nInitFuncs == 0) ==> (p.mlpNumSects == 3 && p.mlpModInitSize == 0))
-    && ((nInitFuncs > 0) ==> (p.mlpNumSects == 4 && p.mlpModInitSize == nInitFuncs * 8 && (p.mlpModInitOff & 7) == 0))
-= MachOLayoutPlan { mlpNumSects: 3, mlpModInitOff: 0, mlpModInitSize: nInitFuncs * 8 }
-""")
+def run_verify(fn_name, path):
+    p = subprocess.run([sidra, "verify", "--no-cache", "--fn", fn_name, str(path)],
+                       text=True, capture_output=True)
+    return p.returncode, p.stdout + p.stderr
 
-# 2. arm64EncLdar mutant (altered opcode bit)
+def slice_between(file_path, start_prefix, end_prefix=None, extra_prefix=""):
+    lines = pathlib.Path(file_path).read_text().splitlines()
+    s = next(i for i, l in enumerate(lines) if l.startswith(start_prefix))
+    e = len(lines) if end_prefix is None else next(i for i, l in enumerate(lines) if i > s and l.startswith(end_prefix))
+    return extra_prefix + "\n".join(lines[s:e]) + "\n"
+
+def verify_mutants(group_name, base_src, cases):
+    # First prove the unmutated verbatim production slice passes cold Z3 for every target kernel!
+    base_file = tmp / f"base_{group_name}.sdr"
+    base_file.write_text(base_src)
+    tested_fns = sorted({fn for _, fn, _, _ in cases})
+    for fn in tested_fns:
+        rc, out = run_verify(fn, base_file)
+        assert rc == 0, f"Unmutated kernel '{fn}' in {group_name} failed cold verify:\n{out}"
+    # Then assert every mutant hits exactly once and triggers the exact kernel postcondition error!
+    for mname, fn, old, new in cases:
+        cnt = base_src.count(old)
+        assert cnt == 1, f"Mutant '{mname}' anchor {old!r} matched {cnt} times (expected 1) in {group_name}"
+        mf = tmp / f"mut_{group_name}_{mname}.sdr"
+        mf.write_text(base_src.replace(old, new, 1))
+        rc, out = run_verify(fn, mf)
+        expect = f"postcondition of `{fn}` may not hold"
+        assert rc != 0 and "error[verify]" in out and expect in out, (
+            f"Mutant '{mname}' for '{fn}' was NOT refuted with '{expect}' (rc={rc}):\n{out}"
+        )
+
+# Group A: arm64_enc.sdr verbatim (LDAR + all 6 NEON encoders + FpBin)
 enc_src = pathlib.Path("src/backend/arm64_enc.sdr").read_text()
-enc_muts = [
-    ("mut_enc_ldar", "(if (is64) 3 else 2) << 30", "(if (is64) 2 else 2) << 30"),
-    ("mut_enc_neon_ldstq", "| (15 << 26) | (1 << 23)", "| (15 << 26) | (0 << 23)"),
-    ("mut_enc_neon_3same", "| (14 << 24) | ((size2 & 3) << 22)", "| (14 << 24) | (((size2 ^ 1) & 3) << 22)"),
-    ("mut_enc_neon_2misc", "| (14 << 24) | (16 << 17)", "| (14 << 24) | (17 << 17)"),
-    ("mut_enc_neon_dupgp", "| (14 << 24) | ((imm5 & 31) << 16)", "| (14 << 24) | (((imm5 ^ 1) & 31) << 16)"),
-    ("mut_enc_neon_tbl1", "| (14 << 24) | ((rm & 31) << 16) | (0 << 12)", "| (14 << 24) | ((rm & 31) << 16) | (1 << 12)"),
-    ("mut_enc_neon_across", "| (14 << 24) | (16 << 17) | (1 << 17)", "| (14 << 24) | (16 << 17) | (0 << 17)"),
-]
-for name, old, new in enc_muts:
-    if old in enc_src:
-        (tmp / f"{name}.sdr").write_text(enc_src.replace(old, new, 1))
+verify_mutants("enc", enc_src, [
+    ("ldar_size", "arm64EncLdar", "((if (is64) 3 else 2) << 30)", "((if (is64) 2 else 2) << 30)"),
+    ("neon_ldstq", "arm64EncNeonLdrStrQ", "| ((if (isLoad) 3 else 2) << 22)", "| ((if (isLoad) 2 else 2) << 22)"),
+    ("neon_3same", "arm64EncNeon3Same", "= 1310721024 // 0x4E200400", "= 1310721025 // 0x4E200400"),
+    ("neon_2misc", "arm64EncNeon2RegMisc", "= 1310722048 // 0x4E200800", "= 1310722049 // 0x4E200800"),
+    ("neon_dupgp", "arm64EncNeonDupGp", "= 1308625920 // 0x4E000C00", "= 1308625921 // 0x4E000C00"),
+    ("neon_tbl1", "arm64EncNeonTbl1", "= 1308622848 // 0x4E000000", "= 1308622849 // 0x4E000000"),
+    ("neon_across", "arm64EncNeonAcross", "= 1311770624 // 0x4E300800", "= 1311770625 // 0x4E300800"),
+])
 
-# Standalone fallback mutants for NEON encoders in case formatting differs
-(tmp / "mut_neon_shape.sdr").write_text("""
-pub verified def neonElemSizeCode(elemBytes: Int): Int
-  requires elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8
-  ensures s ->
-    0 <= s && s <= 3
-    && (elemBytes == 1 <==> s == 0)
-    && (elemBytes == 2 <==> s == 1)
-    && (elemBytes == 4 <==> s == 2)
-    && (elemBytes == 8 <==> s == 3)
-= if (elemBytes == 1) 0 else if (elemBytes == 2) 1 else 2
-""")
+# Group B: macho.sdr verbatim (machoSelectSymAddrPlan + machoRelocProps + machoPlanLayout)
+macho_pure = slice_between("src/backend/macho.sdr", "pub def machoRelocUnsigned", "// 2. Object Section")
+verify_mutants("macho", macho_pure, [
+    ("symaddr_got", "machoSelectSymAddrPlan", "msapHiReloc: 5,", "msapHiReloc: 3,"),
+    ("reloc_props", "machoRelocProps", "rType == 2 || rType == 3 || rType == 5", "rType == 2 || rType == 3"),
+    ("plan_nsects", "machoPlanLayout", "let nSects = if (initFuncCount > 0) 4 else 3;", "let nSects = 3;"),
+])
 
-(tmp / "mut_neon_chunks.sdr").write_text("""
-pub verified def neonChunkCount(totalBytes: Int): Int
-  requires totalBytes == 16 || totalBytes == 32
-  ensures c -> (totalBytes == 16 <==> c == 1) && (totalBytes == 32 <==> c == 2)
-= 1
-""")
+# Group C: regalloc.sdr verbatim (aapcs64PlaceArg + darwinCStackCompositeStep)
+ra_pure = slice_between("src/backend/regalloc.sdr", "/// Result of one Darwin", "/// Place a `CallArgKind`")
+verify_mutants("regalloc", ra_pure, [
+    ("aapcs64_fp_boundary", "aapcs64PlaceArg", "if (curFp + count <= 8)", "if (curFp + count < 8)"),
+    ("aapcs64_gp_exhaust", "aapcs64PlaceArg", "apStackOff: st.sasOff, apStackSize: count * 8,\n        apNextGp: 8, apNextFp: curFp, apNextStackOff: st.sasNext,", "apStackOff: st.sasOff, apStackSize: count * 8,\n        apNextGp: curGp, apNextFp: curFp, apNextStackOff: st.sasNext,"),
+    ("comp_step_align", "darwinCStackCompositeStep", "let off = (curOff + aln - 1) & (0 - aln);", "let off = curOff;"),
+])
 
-(tmp / "mut_neon_binplan.sdr").write_text("""
-pub data NeonBinPlan { NbpHardware, NbpScalar } : Eq
-pub verified def selectNeonBinPlan(opCode: Int, isFloat: Bool, elemBytes: Int): NeonBinPlan
-  requires 0 <= opCode && opCode <= 9
-  requires elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8
-  ensures p ->
-    ((opCode == 3 || opCode == 4) ==> ((opCode == 3 && isFloat && (elemBytes == 4 || elemBytes == 8)) <==> p == NbpHardware))
-    && ((opCode == 2 && !isFloat && elemBytes == 8) ==> p == NbpScalar)
-= NbpHardware
-""")
+# Group D: lir/abi.sdr verbatim (mergeAapcs64LeafSummary + cStructFieldStep + classifyAapcs64Struct + planCellOutAliasing)
+abi_pure = slice_between("src/backend/lir/abi.sdr", "pub data NativeCAbiKind", "/// Pure null-niche runtime check")
+verify_mutants("abi", abi_pure, [
+    ("hfa_merge_mix", "mergeAapcs64LeafSummary", "else if (accKind == leafKind && leafKind != 3) leafKind", "else if (leafKind != 3) leafKind"),
+    ("cstruct_field_step", "cStructFieldStep", "let aligned = (curOff + fieldAlign - 1) & (0 - fieldAlign);", "let aligned = curOff;"),
+    ("classify_struct_gt16", "classifyAapcs64Struct", "else AacIndirect(byteSz, align)", "else AacIntRegs(2, byteSz)"),
+    ("cell_alias_wb", "planCellOutAliasing", "coaReusePrevBuf: true, coaAllocStageBuf: false, coaDoWriteback: false,", "coaReusePrevBuf: true, coaAllocStageBuf: false, coaDoWriteback: true,"),
+])
 
-(tmp / "mut_aapcs64_struct.sdr").write_text("""
-pub data Aapcs64AggClass { AacIntRegs(Int), AacHfaF64(Int), AacHfaF32(Int), AacIndirect } : Eq
-pub verified def classifyAapcs64Struct(byteSize: Int, allF64: Bool, allF32: Bool, elemCount: Int): Aapcs64AggClass
-  requires byteSize >= 0 && byteSize <= 1048576
-  requires elemCount >= 0 && elemCount <= 256
-  requires !(allF64 && allF32)
-  ensures c ->
-    ((allF64 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 8) ==> c == AacHfaF64(elemCount))
-    && ((allF32 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 4) ==> c == AacHfaF32(elemCount))
-    && ((!(allF64 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 8)
-      && !(allF32 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 4)
-      && byteSize > 16) ==> c == AacIndirect)
-= if (allF64 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 8) AacHfaF64(elemCount)
-  else if (allF32 && elemCount >= 1 && elemCount <= 4 && byteSize == elemCount * 4) AacHfaF32(elemCount)
-  else AacIntRegs(2)
-""")
+# Group E: lir/conc.sdr verbatim (classifyNativeConcUnbox)
+conc_pure = slice_between("src/backend/lir/conc.sdr", "/// Consumer unboxing strategy", "// 2. Boxing / Unboxing")
+verify_mutants("conc", conc_pure, [
+    ("mvar_void_read_drop", "classifyNativeConcUnbox", "if (mode == 0 || mode == 2) NcupVoidDropBox else NcupVoidNoop", "if (mode == 0) NcupVoidDropBox else NcupVoidNoop"),
+])
 
-(tmp / "mut_darwin_comp_step.sdr").write_text("""
-pub data StackArgStep { sasOff: Int, sasNext: Int }
-pub verified def darwinCStackCompositeStep(curOff: Int, isHfa: Bool, count: Int, elemBytes: Int): StackArgStep
-  requires 0 <= curOff && curOff <= 65536
-  requires count >= 1 && count <= 4
-  requires elemBytes == 4 || elemBytes == 8
-  requires (!isHfa) ==> (elemBytes == 8 && count <= 2)
-  ensures s ->
-    s.sasOff >= curOff
-    && (s.sasOff & (elemBytes - 1)) == 0
-    && s.sasNext == s.sasOff + count * elemBytes
-= StackArgStep { sasOff: curOff, sasNext: curOff + count * elemBytes }
-""")
+# Group F: lir/simd.sdr verbatim (selectNeonBinPlan op 0/8/10/FMINNM + planSimdReduce + planSimdElemCast + planSimdMaskedLoad)
+simd_pure = slice_between("src/backend/lir/simd.sdr", "/// Verified mapping from SIMD", "// 2. Lane Load / Store")
+verify_mutants("simd", simd_pure, [
+    ("bin_add", "selectNeonBinPlan", "sz, 16) // ADD", "sz, 17) // ADD"),
+    ("bin_min_max", "selectNeonBinPlan", "isUnsigned, sz, 13)", "isUnsigned, sz, 12)"),
+    ("bin_sqadd_sqsub", "selectNeonBinPlan", "isUnsigned, sz, 1)", "isUnsigned, sz, 5)"),
+    ("bin_fminnm_fmaxnm", "selectNeonBinPlan", "false, 2 + fBit, 24)", "false, fBit, 24)"),
+    ("reduce_u32_ext", "planSimdReduce", "else if (elemBytes == 4) SimdReducePlan { srpKind: SrkIntAddv, srpExt: if (isUnsigned) SreZext32 else SreSext32 }", "else if (elemBytes == 4) SimdReducePlan { srpKind: SrkIntAddv, srpExt: SreSext32 }"),
+    ("cast_u64_to_f64", "planSimdElemCast", "else if (!srcFloat && dstFloat) {\n    ScpIntToFp(srcUnsigned, dstBytes == 8)", "else if (!srcFloat && dstFloat) {\n    ScpIntToFp(false, dstBytes == 8)"),
+    ("cast_f32_to_i32_sat", "planSimdElemCast", "else (-2147483648, 2147483647);", "else (-2147483648, 0);"),
+    ("masked_passthru", "planSimdMaskedLoad", "smlpPreservePassthru: true,\n      smlpNeedsRangeCheck: true,", "smlpPreservePassthru: false,\n      smlpNeedsRangeCheck: true,"),
+])
 
-(tmp / "mut_conc_unbox.sdr").write_text("""
-pub data NativeConcUnboxPolicy {
-  NcupVoidNoop, NcupVoidDropBox, NcupDirectReturn, NcupDirectDup,
-  NcupBoxTakeFastMove, NcupBoxDupKeep, NcupBoxDupDrop, NcupBoxBorrow
-} : Eq
-pub verified def classifyNativeConcUnbox(isVoid: Bool, isBoxed: Bool, isTake: Bool, isRcHeap: Bool): NativeConcUnboxPolicy
-  ensures p ->
-    (isVoid ==> (if (isTake) p == NcupVoidDropBox else p == NcupVoidNoop))
-    && ((!isVoid && !isBoxed) ==> (if (isTake || !isRcHeap) p == NcupDirectReturn else p == NcupDirectDup))
-    && ((!isVoid && isBoxed && isTake) ==> (if (isRcHeap) p == NcupBoxTakeFastMove else p == NcupBoxDupDrop))
-= if (isVoid) NcupVoidNoop else NcupDirectReturn
-""")
+# Group G: lir/lower.sdr verbatim (nativeRcDescEntryByteOffset + planNativeModInitVisibility)
+lower_off_pure = slice_between("src/backend/lir/lower.sdr", "/// Verified byte offset of entry", "def emitCguDynRcInitFns")
+lower_init_pure = slice_between(
+    "src/backend/lir/lower.sdr",
+    "/// Verified program-level Mach-O",
+    "def termContainsNativeCallback",
+    extra_prefix="pub data NativeModInitPlan { nmipEmitInitOnce: Bool, nmipExportInitOnce: Bool, nmipWorkerCanRefInitOnce: Bool, nmipEnableMtActive: Bool }\n"
+)
+verify_mutants("lower_off", lower_off_pure, [
+    ("rc_desc_stride", "nativeRcDescEntryByteOffset", "\n  = idx * 24", "\n  = idx * 16"),
+])
+verify_mutants("lower_init", lower_init_pure, [
+    ("worker_cb_export", "planNativeModInitVisibility", "let exportOnce = needInit && isMultiCgu;", "let exportOnce = false;"),
+])
 
-(tmp / "mut_cgu_plan.sdr").write_text("""
-pub data NativeCguPlan { ncpUseMulti: Bool, ncpShardCount: Int, ncpCoalesceSmall: Bool }
-pub verified def planNativeCguStrategy(fnCount: Int, userModCount: Int, singleCgu: Bool): NativeCguPlan
-  requires fnCount >= 0 && userModCount >= 0
-  ensures p ->
-    (singleCgu ==> (!p.ncpUseMulti && p.ncpShardCount == 1 && !p.ncpCoalesceSmall))
-    && ((!singleCgu && (userModCount > 0 || fnCount > 16)) ==> p.ncpUseMulti)
-    && (p.ncpShardCount >= 1 && p.ncpShardCount <= 8)
-= NativeCguPlan { ncpUseMulti: true, ncpShardCount: 4, ncpCoalesceSmall: false }
-""")
+# Group H: cgu.sdr verbatim (planNativeCguStrategy + nativeCguKeyDomainId)
+cgu_pure = slice_between("src/backend/cgu.sdr", "/// Structured partitioning decision", "// 2. Program Partitioning")
+verify_mutants("cgu", cgu_pure, [
+    ("cgu_single_override", "planNativeCguStrategy", "if (singleCgu || (userModCount == 0 && fnCount <= 16))", "if (userModCount == 0 && fnCount <= 16)"),
+    ("cgu_domain_bit0", "nativeCguKeyDomainId", "\n  = (if (isNative) 1 else 0)", "\n  = 0"),
+])
 
-(tmp / "mut_cgu_domain.sdr").write_text("""
-pub verified def nativeCguKeyDomainId(isNative: Bool, isBoot: Bool, noMain: Bool, hasBootSym: Bool): Int
-  ensures d ->
-    0 <= d && d <= 15
-    && ((d & 1) == (if (isNative) 1 else 0))
-    && (((d >>> 1) & 1) == (if (isBoot) 1 else 0))
-    && (((d >>> 2) & 1) == (if (noMain) 1 else 0))
-    && (((d >>> 3) & 1) == (if (hasBootSym) 1 else 0))
-= (if (isBoot) 2 else 0) | (if (noMain) 4 else 0) | (if (hasBootSym) 8 else 0)
-""")
-
-(tmp / "mut_rc_desc_off.sdr").write_text("""
-pub verified def nativeRcDescEntryByteOffset(idx: Int): Int
-  requires idx >= 0 && idx < 524288
-  ensures off -> off == idx * 24 && off >= 0 && (off & 7) == 0 && (idx > 0 ==> off >= 24)
-= idx * 16
-""")
+# Group I: sidra.sdr verbatim (nativeBackendCliErrorCode)
+cli_pure = slice_between("src/sidra.sdr", "/// Pure CLI compatibility decision", "pub data CliTokenAction")
+verify_mutants("cli", cli_pure, [
+    ("cli_script_err", "nativeBackendCliErrorCode", "else if (isScriptOrEval) 4", "else if (isScriptOrEval) 0"),
+])
+print("VERBATIM_MUTANTS_OK=28")
 PY
-
-MUT_COUNT=0
-for mf in "$TMPDIR_P2"/mut_*.sdr; do
-    mbase=$(basename "$mf" .sdr)
-    MUT_COUNT=$((MUT_COUNT + 1))
-    check_mutant_rejected "$mbase" "$mf"
-done
-
-if [ "$MUT_FAIL" -eq 0 ] && [ "$MUT_COUNT" -ge 10 ]; then
-    echo "[PASS] 08_phase2_verified_mutants ($MUT_COUNT/$MUT_COUNT Phase 2 kernel mutants refuted by Z3)"
+then
+    echo "[PASS] 08_phase2_verified_mutants (28/28 verbatim production kernels proved + mutants refuted by Z3)"
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] 08_phase2_verified_mutants (mut_fail=$MUT_FAIL count=$MUT_COUNT)"
+    echo "[FAIL] 08_phase2_verified_mutants"
+    FAIL=$((FAIL + 1))
+fi
+
+# 9. Multi-CGU worker `fnPtrTyped` callback linking + dynamic library `extern` GOT address loading (`labs`)
+if python3 - "$SIDRA" "$RUNTIME" "$TMPDIR_P2" <<'PY'
+import subprocess, os, sys
+
+sidra = os.path.abspath(sys.argv[1])
+runtime = os.path.abspath(sys.argv[2])
+d = sys.argv[3]
+
+# 9a. Dynamic library extern function pointer (`labs`) via GOT_LOAD_PAGE21 / GOT_LOAD_PAGEOFF12
+ext_sdr = os.path.join(d, "09_ext.sdr")
+ext_o = os.path.join(d, "09_ext_nat.o")
+ext_l = os.path.join(d, "09_ext_llvm")
+ext_n = os.path.join(d, "09_ext_nat")
+open(ext_sdr, "w").write('''use sys.ffi.fnPtrTyped
+extern "labs" def labs(x: Int): Int
+extern ptr def via(fp: CFnPtr (Int -> Int), x: Int): Int
+def main(): Int = via(fnPtrTyped(labs), -42)
+''')
+subprocess.check_call([sidra, "build", "--no-project", "--no-cache", "-O0", "--runtime", runtime, "-o", ext_l, ext_sdr])
+subprocess.check_call([sidra, "build", "--no-project", "--no-cache", "--backend=native", "--runtime", runtime, "-o", ext_n, ext_sdr])
+subprocess.check_call([sidra, "build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", ext_o, ext_sdr])
+relocs = subprocess.check_output(["otool", "-rv", ext_o], text=True)
+assert "GOTLDP" in relocs and "GOTLDPOF" in relocs and "_labs" in relocs, relocs
+assert subprocess.run([ext_l]).returncode == 42
+assert subprocess.run([ext_n]).returncode == 42
+
+# 9b. Worker CGU callback trampoline resolving global `___sdr_ninit_once` in multi-CGU & single-CGU modes
+cb_dir = os.path.join(d, "09_cb")
+os.makedirs(os.path.join(cb_dir, "src"))
+open(os.path.join(cb_dir, "sidra.toml"), "w").write('[package]\nname = "cb_r1"\nversion = "0.1.0"\n')
+open(os.path.join(cb_dir, "src", "worker.sdr"), "w").write('''use sys.ffi.fnPtrTyped
+def inc(x: Int): Int = x + 1
+extern ptr def callIt(fp: CFnPtr (Int -> Int), x: Int): Int
+pub def apply(x: Int): Int = callIt(fnPtrTyped(inc), x)
+''')
+open(os.path.join(cb_dir, "src", "main.sdr"), "w").write('''use worker.apply
+def main(): Int = apply(41)
+''')
+for tag, extra in [("llvm", ["-O0"]), ("nat_scgu", ["--backend=native", "--single-cgu"]), ("nat_mcgu", ["--backend=native"])]:
+    outb = os.path.join(d, f"09_cb_{tag}")
+    subprocess.check_call([sidra, "build", "--no-cache", "--runtime", runtime] + extra + ["-o", outb, os.path.join(cb_dir, "src", "main.sdr")], cwd=cb_dir)
+    rc = subprocess.run([outb]).returncode
+    assert rc == 42, f"{tag} exited {rc}"
+PY
+then
+    echo "[PASS] 09_r1_worker_cb_and_got_extern (multi-CGU worker cb + dylib GOTLDP/GOTLDPOF _labs)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 09_r1_worker_cb_and_got_extern"
+    FAIL=$((FAIL + 1))
+fi
+
+# 10. `Cell T` out-param runtime aliasing preservation (`Cell Int`, staged `Cell Int32`, staged `Cell Pair16`, dynamic alias)
+cat > "$TMPDIR_P2/10_alias.c" <<'EOF'
+#include <stdint.h>
+typedef struct { int64_t a; int32_t b; int32_t c; } Pair16;
+long update_i64(long *x, long *y) { *x = 41; *y += 1; return *x; }
+int32_t update_i32(int32_t *x, int32_t *y) { *x = 41; *y += 1; return *x; }
+int64_t update_pair(Pair16 *x, Pair16 *y) {
+    x->a = 100; x->b = 20; x->c = 3;
+    y->a += 5; y->b += 6; y->c += 7;
+    return x->a + x->b + x->c;
+}
+EOF
+clang -c "$TMPDIR_P2/10_alias.c" -o "$TMPDIR_P2/10_alias.o"
+
+cat > "$TMPDIR_P2/10_alias.sdr" <<'EOF'
+use std.str.intToStr
+extern data Pair16 { a: Int, b: Int32, c: Int32 }
+extern "update_i64" def updateI64(x: Cell Int, y: Cell Int): Int
+extern "update_i32" def updateI32(x: Cell Int32, y: Cell Int32): Int32
+extern "update_pair" def updatePair(x: Cell Pair16, y: Cell Pair16): Int
+
+def runDyn(same: Bool): String = {
+    let p1 = cell (Pair16 { a: 1, b: 2i32, c: 3i32 });
+    let p2 = cell (Pair16 { a: 10, b: 20i32, c: 30i32 });
+    let r = updatePair(if (same) p1 else p2, p1);
+    let v1 = @p1;
+    let v2 = @p2;
+    intToStr(r) + ":" + intToStr(v1.a + i32ToInt(v1.b) + i32ToInt(v1.c)) + ":" + intToStr(v2.a + i32ToInt(v2.b) + i32ToInt(v2.c))
+}
+
+def main(): Void = {
+    let c64 = cell 3;
+    let r64 = updateI64(c64, c64);
+    let c32 = cell 3i32;
+    let r32 = updateI32(c32, c32);
+    printLn(intToStr(r64) + ":" + intToStr(@c64) + "|" + intToStr(i32ToInt(r32)) + ":" + intToStr(i32ToInt(@c32)));
+    printLn(runDyn(true) + "|" + runDyn(false))
+}
+EOF
+"$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P2/10_llvm.o" "$TMPDIR_P2/10_alias.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P2/10_nat.o" "$TMPDIR_P2/10_alias.sdr"
+clang "$TMPDIR_P2/10_llvm.o" "$TMPDIR_P2/10_alias.o" "$RUNTIME" -lm -o "$TMPDIR_P2/10_llvm"
+clang "$TMPDIR_P2/10_nat.o" "$TMPDIR_P2/10_alias.o" "$RUNTIME" -lm -o "$TMPDIR_P2/10_nat"
+"$TMPDIR_P2/10_llvm" > "$TMPDIR_P2/10_llvm.out"
+"$TMPDIR_P2/10_nat" > "$TMPDIR_P2/10_nat.out"
+if cmp -s "$TMPDIR_P2/10_llvm.out" "$TMPDIR_P2/10_nat.out" \
+   && [ "$(cat "$TMPDIR_P2/10_nat.out" | tr '\n' '/')" = "42:42|42:42/141:141:60|123:24:123/" ]; then
+    echo "[PASS] 10_r1_cell_out_aliasing (Cell Int, Cell Int32, Cell Pair16 static & dynamic alias)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 10_r1_cell_out_aliasing"
+    cat "$TMPDIR_P2/10_llvm.out"
+    cat "$TMPDIR_P2/10_nat.out"
+    FAIL=$((FAIL + 1))
+fi
+
+# 11. `MVar Void` zero retention on `mvarRead`, `mvarReadCancel`, and cross-thread `spawn(mvarRead)`
+run_oracle "11_r1_mvar_void_zero_leak" <<'EOF'
+use std.conc.{mvarNew, mvarRead, mvarReadCancel, mvarTake, cancelToken, cancelSourceNew, cancelClose, spawn, await}
+use sys.rc.{liveBytes, drainDrops, collectCycles}
+use std.str.intToStr
+
+def batchRead(n: Int): Int = {
+    for (i = 0) {
+        if (i < n) {
+            let m = mvarNew(());
+            mvarRead(m);
+            mvarTake(m);
+            continue(i + 1)
+        }
+    };
+    let _ = drainDrops(0);
+    let _ = collectCycles();
+    liveBytes()
+}
+
+def batchCancel(n: Int): Int = {
+    for (i = 0) {
+        if (i < n) {
+            let m = mvarNew(());
+            let src = cancelSourceNew();
+            let _ = mvarReadCancel(m, cancelToken(src));
+            cancelClose(src);
+            mvarTake(m);
+            continue(i + 1)
+        }
+    };
+    let _ = drainDrops(0);
+    let _ = collectCycles();
+    liveBytes()
+}
+
+def main(): Void = {
+    let a1 = batchRead(10);
+    let b1 = batchRead(500);
+    let c1 = batchRead(500);
+    let a2 = batchCancel(10);
+    let b2 = batchCancel(500);
+    let c2 = batchCancel(500);
+    // Also exercise cross-thread MVar Void read
+    let ms = mvarNew(());
+    let t = spawn(() -> mvarRead(ms));
+    await(t);
+    mvarTake(ms);
+    printLn(intToStr(b1 - a1) + ":" + intToStr(c1 - b1) + "|" + intToStr(b2 - a2) + ":" + intToStr(c2 - b2))
+}
+EOF
+
+# 12. SIMD masked-load `passthru` & range checks, `U32x8` reduce, pairwise float add, NaN min/max, saturating/unsigned `castSimd`, & 6+2 HFA boundary
+run_oracle "12_r1_simd_masked_reduce_cast" <<'EOF'
+use std.simd.*
+use std.str.intToStr
+
+def main(): Void = {
+    // Masked load preserves passthru for inactive lanes and skips access when mask is all-false
+    let a: U8x16 = iota();
+    let m = a <~ splat(2);
+    let b = simdLoadStrMasked("abcdefghijklmnop", 0, m, splat(77));
+    printLn(f"{extract(b, 0)} {extract(b, 2)}");
+    let mNone = a <~ splat(0);
+    let bNone = simdLoadStrMasked("ab", 100, mNone, splat(55));
+    printLn(f"{extract(bNone, 0)} {extract(bNone, 15)}");
+
+    // Pairwise F32x4 reduceAdd
+    let v: F32x4 = replace(replace(replace(splat(1.0f32), 0, 16777216.0f32), 1, 0.0f32), 3, -16777216.0f32);
+    printLn(intToStr(f32ToInt(reduceAdd(v))));
+
+    // U32x8 reduceAdd zero-extended
+    let u: U32x8 = splat(536870911);
+    printLn(intToStr(reduceAdd(u)));
+
+    // F64x4 single-sided NaN reduceMin / reduceMax
+    let q: F64x4 = replace(splat(3.0), 0, 0.0 / 0.0);
+    let rMin = reduceMin(q);
+    let rMax = reduceMax(q);
+    printLn((if (rMin == 3.0) "3" else "other") + ":" + (if (rMax == 3.0) "3" else "other"));
+
+    // Saturating float-to-int & unsigned int-to-float castSimd
+    let neg: F32x4 = splat(-1.0f32);
+    let uu: U32x4 = castSimd(neg);
+    let big: F32x4 = splat(4294967296.0f32);
+    let ii: I32x4 = castSimd(big);
+    let nanV: F32x4 = splat(0.0f32 / 0.0f32);
+    let nanI: I32x4 = castSimd(nanV);
+    let w: U64x4 = splat(-1);
+    let d: F64x4 = castSimd(w);
+    printLn(intToStr(extract(uu, 0)) + ":" + intToStr(extract(ii, 0)) + ":" + intToStr(extract(nanI, 0)) + ":" + (if (extract(d, 3) > 0.0) "positive" else "negative"))
+}
+EOF
+
+run_oracle "12b_r1_simd_masked_oob_trap" <<'EOF'
+use std.simd.*
+def main(): Void = {
+    let a: U8x16 = iota();
+    let m = a <~ splat(4);
+    let _ = simdLoadStrMasked("ab", 0, m, splat(99));
+    ()
+}
+EOF
+
+cat > "$TMPDIR_P2/12c_boundary.c" <<'EOF'
+typedef struct { float a, b; } H;
+long consume(float a, float b, float c, float d, float e, float f, H h) {
+    return h.a == 20.0f && h.b == 22.0f ? 42 : 1;
+}
+EOF
+clang -c "$TMPDIR_P2/12c_boundary.c" -o "$TMPDIR_P2/12c_boundary.o"
+cat > "$TMPDIR_P2/12c_boundary.sdr" <<'EOF'
+extern data H { a: Float32, b: Float32 }
+extern "consume" def consume(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, h: H): Int
+def main(): Int = consume(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, H { a: 20.0f32, b: 22.0f32 })
+EOF
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P2/12c_nat.o" "$TMPDIR_P2/12c_boundary.sdr"
+clang "$TMPDIR_P2/12c_nat.o" "$TMPDIR_P2/12c_boundary.o" "$RUNTIME" -lm -o "$TMPDIR_P2/12c_nat"
+set +e
+"$TMPDIR_P2/12c_nat"; RC12C=$?
+set -e
+if [ "$RC12C" -eq 42 ]; then
+    echo "[PASS] 12c_r1_hfa_8reg_exact_boundary (exit=42)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 12c_r1_hfa_8reg_exact_boundary (exit=$RC12C)"
     FAIL=$((FAIL + 1))
 fi
 

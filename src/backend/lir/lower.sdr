@@ -17,7 +17,7 @@ use ast.{
   OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
   OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
   UnNot, UnNeg, UnBitNot,
-  VarDecl, PatVar, PatWild, PatCtor, emptySpan
+  VarDecl, PatVar, PatWild, PatCtor, emptySpan, eachChild
 }
 use infer.{buildPairMap}
 use core.ir.{
@@ -33,10 +33,11 @@ use core.rc.kernel.{RcNone, rcLocalBindingStorageClass}
 use core.rc.cycle_kernel.{CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{rcDescNoscan}
 use codegen.shared.{eachListIndexed, eachZippedIndexed, substTypeList, findVariantByTag}
+use builtins.{lookupBuiltinId, BiCFnPtrTyped}
 use backend.lir.types.{
   RegClass, RcGp, RcFp64, RcFp32, Lw64,
   callArgFromRegClass, LrkVoid, LrkScalar,
-  NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts,
+  NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts, NativeModInitPlan,
   IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNeg, IuNot,
   IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe,
@@ -800,8 +801,9 @@ def sortCtorsByPriority(ctors: List (String, Int)): List (String, Int) = {
 
 def emitModInitOnceFns(
   descTableSymOpt: Option (String, Int),
-  hasExports: Bool,
-  hasGlobalsInit: Bool
+  enableMtActive: Bool,
+  hasGlobalsInit: Bool,
+  exportInitOnce: Bool
 ): (LirFn, LirFn) / LirMod = {
   let mc = curMod();
   let stateSym = "L$sdr_nglobals_init_state";
@@ -817,7 +819,7 @@ def emitModInitOnceFns(
       },
       None -> (),
     };
-    if (hasExports) emitVoidCall("rc_mt_active_inc", Nil);
+    if (enableMtActive) emitVoidCall("rc_mt_active_inc", Nil);
     if (hasGlobalsInit) emitVoidCall("__sdr_ninit_globals", Nil);
     sortCtorsByPriority(mc.lmProg.coreCtors).forEach(((fnName, _prio)) ->
       match mc.lmProg.coreFns.get(fnName) {
@@ -844,7 +846,7 @@ def emitModInitOnceFns(
     emitTerm(LtJump(doneBlk));
     setBlock(doneBlk);
     emitTerm(LtRet(None));
-    finishFn(false, Nil, None)
+    finishFn(exportInitOnce, Nil, None)
   });
 
   (bodyFn, onceFn)
@@ -1045,16 +1047,108 @@ def emitCguDynRcInitFns(tblSym: String, nDescs: Int): (LirFn, LirFn) / LirMod = 
   (bodyFn, onceFn)
 }
 
+/// Verified program-level Mach-O `__mod_init_func` and `__sdr_ninit_once` visibility planner.
+/// Unifies boot definition, cross-CGU global export visibility, MT-active activation, and
+/// worker callback referenceability so every synthesized C callback trampoline resolves to a
+/// unique visible `__sdr_ninit_once` entry in both single-CGU and multi-CGU builds.
+pub verified def planNativeModInitVisibility(
+  isMultiCgu: Bool,
+  hasStaticDescs: Bool,
+  hasGlobalsInit: Bool,
+  hasCtors: Bool,
+  hasCExports: Bool,
+  hasCliExports: Bool,
+  noMain: Bool,
+  hasAnyCallback: Bool
+): NativeModInitPlan
+  ensures p ->
+  (p.nmipEnableMtActive <==> (hasCExports || hasCliExports || noMain || hasAnyCallback))
+  && (p.nmipEmitInitOnce <==> (hasStaticDescs || hasGlobalsInit || hasCtors || hasCExports || hasCliExports || noMain || hasAnyCallback))
+  && (p.nmipExportInitOnce <==> (p.nmipEmitInitOnce && isMultiCgu))
+  && (p.nmipWorkerCanRefInitOnce <==> (p.nmipEmitInitOnce && (!isMultiCgu || p.nmipExportInitOnce)))
+  && ((hasAnyCallback || hasCExports || hasCliExports || noMain) ==> (p.nmipEmitInitOnce && p.nmipWorkerCanRefInitOnce && p.nmipEnableMtActive))
+  && ((isMultiCgu && hasAnyCallback) ==> (p.nmipEmitInitOnce && p.nmipExportInitOnce))
+  = {
+    let needMt = hasCExports || hasCliExports || noMain || hasAnyCallback;
+    let needInit = hasStaticDescs || hasGlobalsInit || hasCtors || needMt;
+    let exportOnce = needInit && isMultiCgu;
+    NativeModInitPlan {
+      nmipEmitInitOnce: needInit,
+      nmipExportInitOnce: exportOnce,
+      nmipWorkerCanRefInitOnce: needInit && (!isMultiCgu || exportOnce),
+      nmipEnableMtActive: needMt,
+    }
+  }
+
+def termContainsNativeCallback(tm: TaggedTerm, found: Cell Bool): Void =
+  if (!@found) {
+    match tm.tnode {
+      TmApplyDir(vd, _) ->
+        if (vd.vname == "cFnPtrTyped" || match lookupBuiltinId(vd.vname) { Some(BiCFnPtrTyped) -> true, _ -> false }) {
+          found <- true
+        },
+      _ -> (),
+    };
+    if (!@found) eachChild(tm, c -> termContainsNativeCallback(c, found))
+  }
+
+/// Scan the whole `CoreProgram` once to determine whether any function or global initializer
+/// synthesizes a C callback trampoline via `fnPtrTyped`.
+pub def programHasNativeCallbacks(prog: CoreProgram): Bool = {
+  let found = cell false;
+  prog.coreFnNames.forEach((fnm: String) ->
+    if (!@found) {
+      match prog.coreFns.get(fnm) {
+        Some(fd) -> termContainsNativeCallback(fd.fnBody, found),
+        None -> (),
+      }
+    }
+  );
+  prog.coreGlobals.forEach((gv: GlobalValDef) ->
+    if (!@found) termContainsNativeCallback(gv.gvInit, found)
+  );
+  @found
+}
+
+def programHasCliExports(prog: CoreProgram, cliExports: List String): Bool =
+  match cliExports {
+    Nil -> false,
+    _ -> {
+      let cExportSymSet = mapNew();
+      prog.coreCExports.forEach(((_sidraFn, cSym)) -> cExportSymSet.insert(cSym, true));
+      let cliExpSet = mapNew();
+      cliExports.forEach(e -> cliExpSet.insert(e, true));
+      let found = cell false;
+      prog.coreFnNames.forEach(fnm -> {
+        let pubNm = stripRootExportPrefix(fnm);
+        if (fnm != "main" && !cExportSymSet.has(pubNm) && (cliExpSet.has(fnm) || cliExpSet.has(pubNm))) {
+          found <- true
+        }
+      });
+      @found
+    },
+  }
+
 pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirModule String = {
   let layout = newLayoutEnvFromCoreProgram(prog, false);
   let (isMultiCgu, isBootUnit, targetFnNames) = match opts.neoCguUnitOpt {
     None -> (false, true, prog.coreFnNames),
     Some(unit) -> (true, unit.ncuIsBoot, unit.ncuFns),
   };
+  let hasGlobalsInitProg = match prog.coreGlobals { Nil -> false, _ -> true };
+  let hasCtorsProg = match prog.coreCtors { Nil -> false, _ -> true };
+  let hasCExportsProg = match prog.coreCExports { Nil -> false, _ -> true };
+  let hasCliExportsProg = programHasCliExports(prog, opts.neoExports);
+  let hasAnyCallbackProg = programHasNativeCallbacks(prog);
+  let preModInitPlan = planNativeModInitVisibility(
+    isMultiCgu, false, hasGlobalsInitProg, hasCtorsProg,
+    hasCExportsProg, hasCliExportsProg, opts.neoNoMain, hasAnyCallbackProg
+  );
   let mc = LowerModCtx {
     lmProg: prog,
     lmLayout: layout,
     lmIsMultiCgu: isMultiCgu,
+    lmModInitPlan: preModInitPlan,
     lmRcKindMemo: mapNew(),
     lmRcReachMutMemo: mapNew(),
     lmRcMayCycleMemo: mapNew(),
@@ -1101,7 +1195,6 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
       }
     } else false;
 
-    let hasCliExports = cell false;
     if (isBootUnit) {
       let cExportSymSet = mapNew();
       prog.coreCExports.forEach(((sidraFn, cSym)) -> {
@@ -1118,7 +1211,6 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
       prog.coreFnNames.forEach(fnm -> {
         let pubNm = stripRootExportPrefix(fnm);
         if (fnm != "main" && !cExportSymSet.has(pubNm) && (cliExpSet.has(fnm) || cliExpSet.has(pubNm))) {
-          hasCliExports <- true;
           match lowerCExportWrapper(fnm, pubNm) {
             Some(wfn) -> fnsRev <- Cons(wfn, @fnsRev),
             None -> (),
@@ -1152,15 +1244,16 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
     };
 
     if (isBootUnit) {
-      let hasCExports = match prog.coreCExports { Nil -> false, _ -> true };
-      let hasCallbacks = match (@mc.lmSynthFnsRev) { Nil -> false, _ -> true };
-      let hasExports = hasCExports || @hasCliExports || opts.neoNoMain || hasCallbacks;
-      let hasCtors = match prog.coreCtors { Nil -> false, _ -> true };
       let staticDescOpt = if (isMultiCgu) None else descTableOpt;
       let hasStaticDescs = match staticDescOpt { Some(_) -> true, None -> false };
-      let hasModInit = hasStaticDescs || hasGlobalsInit || hasCtors || hasExports;
-      if (hasModInit) {
-        let (bodyFn, onceFn) = emitModInitOnceFns(staticDescOpt, hasExports, hasGlobalsInit);
+      let bootPlan = planNativeModInitVisibility(
+        isMultiCgu, hasStaticDescs, hasGlobalsInit, hasCtorsProg,
+        hasCExportsProg, hasCliExportsProg, opts.neoNoMain, hasAnyCallbackProg
+      );
+      if (bootPlan.nmipEmitInitOnce) {
+        let (bodyFn, onceFn) = emitModInitOnceFns(
+          staticDescOpt, bootPlan.nmipEnableMtActive, hasGlobalsInit, bootPlan.nmipExportInitOnce
+        );
         fnsRev <- Cons(bodyFn, @fnsRev);
         fnsRev <- Cons(onceFn, @fnsRev);
         initFuncsRev <- Cons("__sdr_ninit_once", @initFuncsRev)
@@ -1171,9 +1264,9 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
         None -> prog.coreFns.get("$root.main"),
       };
       if (opts.neoNoMain) {
-        emitNativeCustomBootFns(mainFdOpt, opts.neoBootSymOpt, hasModInit).forEach(bf -> fnsRev <- Cons(bf, @fnsRev))
+        emitNativeCustomBootFns(mainFdOpt, opts.neoBootSymOpt, bootPlan.nmipEmitInitOnce).forEach(bf -> fnsRev <- Cons(bf, @fnsRev))
       } else match mainFdOpt {
-        Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mfd, hasModInit), @fnsRev),
+        Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mfd, bootPlan.nmipEmitInitOnce), @fnsRev),
         None -> setLowerErr("native backend requires a 'main' entry function (or pass '--no-main')"),
       }
     };
