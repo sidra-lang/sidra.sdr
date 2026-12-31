@@ -1765,4 +1765,80 @@ PYEOF
 "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_withfp_guard$EXE_EXT" "$TMP_DIR/e0_withfp_guard.sdr"
 assert_eq "e0_withfp_guard" "352:348" "$("$TMP_DIR/e0_withfp_guard$EXE_EXT")"
 
+# 10d. P1-1 regression: deferred closure visited-key must distinguish capture
+#      environments across A/B call order, `invoke` forwarding, and `withForeign`.
+"$PYTHON" - "$TMP_DIR/e0_defcls_env_dir" "$ABS_SIDRA_BIN" "$ABS_RUNTIME" "$EXE_EXT" << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+
+out_dir, sidra_bin, runtime_lib, exe_ext = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+out_dir.mkdir(parents=True, exist_ok=True)
+arms = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+
+def run_case(tag, extra_defs, wrapper_body, a_call, b_call, exp_specs, exp_vals):
+    tmpl = f"""use std.str.intToStr
+use sys.ffi.{{foreignAlloc, withForeign}}
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+def localStop(n: Int): Int / Stop = if (n < 0) localStop(n + 1) else if (n % 2 == 0) Stop.stop() else n
+pub def finishL2(n: Int): Int = match localStop(n) {{
+    v -> v,
+    effect Stop.stop() -> 7,
+}}
+{extra_defs}
+def wrapper(n: Int, cb: Int -> Int): Int / Step = {{
+{wrapper_body}
+}}
+def aMixed(n: Int, tag: Int, acc: Int, f: Int -> Int): Int / Step = {{
+    let bias = match tag {{
+{arms}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixed(n - 1, tag + 1, acc + bias + PAIR + Step.step(n), f)
+}}
+pub def runMixed(n: Int, t: Int, f: Int -> Int): Int =
+    match aMixed(n, t, 0, f) {{ effect Step.step(x) -> resume(x + 1) }}
+def main(): Void = printLn(intToStr(runMixed(4, 1, finishL2)))
+"""
+    for label, calls in [("A", a_call), ("B", b_call), ("AB", a_call + " + " + b_call), ("BA", b_call + " + " + a_call)]:
+        sdr = out_dir / f"{tag}_{label}.sdr"
+        ll = out_dir / f"{tag}_{label}.ll"
+        exe = out_dir / f"{tag}_{label}{exe_ext}"
+        sdr.write_text(tmpl.replace("PAIR", calls), encoding="utf-8")
+        subprocess.run([sidra_bin, "build", "--no-project", "--no-cache", "-O2", "-e", "-o", str(ll), str(sdr)], check=True)
+        n_specs = len(re.findall(r'^define [^\n]*@"?__sdr_fn_aMixed\$effspec\$[^"\s(]*"?\(', ll.read_text(encoding="utf-8"), re.M))
+        assert n_specs == exp_specs[label], f"{tag}/{label}: expected {exp_specs[label]} aMixed$effspec$, got {n_specs}"
+        subprocess.run([sidra_bin, "build", "--no-project", "--no-cache", "--runtime", runtime_lib, "-O2", "-o", str(exe), str(sdr)], check=True)
+        got = subprocess.check_output([str(exe)], text=True).strip()
+        assert got == exp_vals[label], f"{tag}/{label}: expected output {exp_vals[label]}, got {got}"
+    print(f"PASS [e0_defcls_env_{tag}]")
+
+a, b = "wrapper(n, x -> x + n)", "wrapper(n, f)"
+run_case(
+    "direct",
+    "",
+    "    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> cb(Step.step(n));\n    g() + g() + a",
+    a, b,
+    {"A": 1, "B": 0, "AB": 0, "BA": 0},
+    {"A": "400", "B": "396", "AB": "472", "BA": "472"},
+)
+run_case(
+    "invoke_fwd",
+    "def invoke(n: Int, body: () -> Int / Step): Int / Step = if (n > 0) body() + body() else body()",
+    "    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> cb(Step.step(n));\n    invoke(n, g) + a",
+    a, b,
+    {"A": 1, "B": 0, "AB": 0, "BA": 0},
+    {"A": "400", "B": "396", "AB": "472", "BA": "472"},
+)
+run_case(
+    "with_foreign",
+    "",
+    "    let fp = foreignAlloc(8);\n    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> withForeign(fp, _p -> cb(n)) + Step.step(n);\n    g() + g() + a",
+    a, b,
+    {"A": 1, "B": 0, "AB": 0, "BA": 0},
+    {"A": "420", "B": "416", "AB": "512", "BA": "512"},
+)
+PYEOF
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
