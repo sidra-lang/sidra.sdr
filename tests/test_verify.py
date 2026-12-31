@@ -5514,6 +5514,7 @@ def _submit_d1_rc_scope_demote(
         "rcUseNeedsLiveAfter",
         "rcJoinEntryArgPinsOuter",
         "rcSubstFreeVarName",
+        "rcScopedConcatResultPlan",
     ]
 
     def _run_sd_kernels() -> None:
@@ -5568,6 +5569,18 @@ def _submit_d1_rc_scope_demote(
     # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
     # and call-result borrow propagation.
     sd_kernel_mutants = [
+        (
+            "scoped_concat_entry_drop_on_hoisted_alias",
+            "    (ScpTransferTempOwner, false, true, true)",
+            "    (ScpTransferTempOwner, true, false, false)",
+            "rcScopedConcatResultPlan",
+        ),
+        (
+            "scoped_concat_transfer_without_pin",
+            "    (ScpTransferTempOwner, false, true, true)",
+            "    (ScpTransferTempOwner, false, true, false)",
+            "rcScopedConcatResultPlan",
+        ),
         (
             "prog_flags_stop_drops_l3",
             "= st.rpfHasExportsOrCbs && st.rpfHasConc && st.rpfHasGcPin && st.rpfHasL3Eff",
