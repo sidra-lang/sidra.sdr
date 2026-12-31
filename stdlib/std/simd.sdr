@@ -5,7 +5,7 @@
 // WebAssembly SIMD128, and ES Module JavaScript (`DataView`).
 
 use std.bits.{popCount, trailingZeros, leadingZeros}
-use std.bytes.{Bytes, ImmBytes, bytesWithPtr, __immBytesWithReadPtr, immBytesLen, immBytesSlice, bytesRangeValid, bytesChunkCountClamp, bytesChunkNextEnd}
+use std.bytes.{Bytes, ImmBytes, bytesLen, bytesWithPtr, __immBytesWithReadPtr, immBytesLen, immBytesSlice, bytesRangeValid, bytesChunkCountClamp, bytesChunkNextEnd}
 use std.list.listRev
 
 // ============================================================================
@@ -1509,6 +1509,252 @@ pub verified def simdFindNthStep(
     else (false, 0, relOff + width, seen + blockCount)
 }
 
+/// Verified cursor clamp into `[0, len]` for both forward `start` and reverse `end` scans.
+pub verified def simdClampCursor(pos: Int, len: Int): Int
+    requires len >= 0
+    ensures r ->
+        0 <= r && r <= len
+        && (pos <= 0 ==> r == 0)
+        && (pos >= len ==> r == len)
+        && ((0 < pos && pos < len) ==> r == pos)
+= if (pos <= 0) 0 else if (pos >= len) len else pos
+
+/// Verified forward-scan block step for 64B / 16B / 1B forward scans:
+/// given cursor `0 <= off <= len` and `width in {64, 16, 1}`, returns `(canStep, nextOff)`
+/// proving overflow-free containment (`bytesRangeValid(len, off, width)`), strict contiguous
+/// advance (`nextOff == off + width <= len`, zero skipped bytes), and unchanged handoff cursor
+/// when fewer than `width` bytes remain.
+pub verified def simdForwardStep(off: Int, len: Int, width: Int): (Bool, Int)
+    requires 0 <= off && off <= len && (width == 64 || width == 16 || width == 1)
+    ensures res -> match res {
+        (canStep, nextOff) ->
+            (canStep <==> (len - off >= width))
+            && (canStep ==> (
+                nextOff == off + width
+                && nextOff > off
+                && nextOff <= len
+                && bytesRangeValid(len, off, width)
+                && (len - nextOff) == (len - off) - width
+            ))
+            && (!canStep ==> (nextOff == off && len - off < width)),
+    }
+= if (off <= len - width) (true, off + width) else (false, off)
+
+/// Verified 64-byte forward hit selector across four 16-bit lane bitmasks:
+/// returns `-1` when all four masks are zero, or the exact lowest set bit index `0..63`
+/// in `p64 = simdPack4U16ToI64(m0, m1, m2, m3)` proving membership and strict minimality
+/// (no bit strictly below `r` is set).
+pub verified def simdSelectFirst4x16(m0: Int, m1: Int, m2: Int, m3: Int): Int
+    ensures r -> {
+        let p64 = simdPack4U16ToI64(m0, m1, m2, m3);
+        (p64 == 0 <==> r == -1)
+        && (p64 != 0 ==> (
+            0 <= r && r < 64
+            && ((p64 & (1 << r)) != 0)
+            && ((p64 & ((1 << r) - 1)) == 0)
+        ))
+    }
+= {
+    let p64 = simdPack4U16ToI64(m0, m1, m2, m3);
+    if (p64 == 0) -1 else trailingZeros(p64)
+}
+
+/// Verified 64-byte reverse hit selector across four 16-bit lane bitmasks:
+/// returns `-1` when all four masks are zero, or the exact highest set bit index `0..63`
+/// in `p64 = simdPack4U16ToI64(m0, m1, m2, m3)` proving membership and strict maximality
+/// (no bit strictly above `r` is set).
+pub verified def simdSelectLast4x16(m0: Int, m1: Int, m2: Int, m3: Int): Int
+    ensures r -> {
+        let p64 = simdPack4U16ToI64(m0, m1, m2, m3);
+        (p64 == 0 <==> r == -1)
+        && (p64 != 0 ==> (
+            0 <= r && r < 64
+            && ((p64 & (1 << r)) != 0)
+            && (r == 63 || (p64 >>> (r + 1)) == 0)
+        ))
+    }
+= {
+    let p64 = simdPack4U16ToI64(m0, m1, m2, m3);
+    if (p64 == 0) -1 else 63 - leadingZeros(p64)
+}
+
+/// Verified 64-bit candidate bitmask drain step (`bits != 0`, including bit 63 / `i64Min`):
+/// returns `(bitIdx, remMask)` proving `bitIdx` is the exact lowest set bit (`0..63`),
+/// `remMask` is a strict subset of `bits` with ONLY bit `bitIdx` cleared (`(bits ^ remMask) == (1 << bitIdx)`),
+/// and `popCount(remMask) + 1 == popCount(bits)`.
+pub verified def simdDrainMask64Step(bits: Int): (Int, Int)
+    requires bits != 0
+    ensures res -> match res {
+        (bitIdx, remMask) ->
+            0 <= bitIdx && bitIdx < 64
+            && ((bits & (1 << bitIdx)) != 0)
+            && ((bits & ((1 << bitIdx) - 1)) == 0)
+            && ((remMask & bits) == remMask)
+            && ((bits ^ remMask) == (1 << bitIdx))
+            && (popCount(remMask) + 1 == popCount(bits)),
+    }
+= (trailingZeros(bits), bits & (bits - 1))
+
+/// Verified reverse-scan block step for 64B / 16B / 1B backward scans:
+/// given exclusive upper bound `curEnd >= 0` and `width in {64, 16, 1}`,
+/// returns `(canStep, blockStart)` proving `[blockStart, blockStart + width) == [curEnd - width, curEnd)`
+/// stays strictly within `[0, curEnd)` and strictly decreases the remaining bound.
+pub verified def simdRevStepBase(curEnd: Int, width: Int): (Bool, Int)
+    requires curEnd >= 0 && (width == 64 || width == 16 || width == 1)
+    ensures res -> match res {
+        (canStep, blockStart) ->
+            (canStep <==> curEnd >= width)
+            && (canStep ==> (
+                0 <= blockStart && blockStart < curEnd
+                && blockStart == curEnd - width
+                && blockStart + width == curEnd
+            ))
+            && (!canStep ==> blockStart == 0),
+    }
+= if (curEnd >= width) (true, curEnd - width) else (false, 0)
+
+/// Verified unsigned-byte threshold classifier for `findByteLt` (`isLt == true`) and `findByteGe` (`isLt == false`):
+/// returns `-1` when no byte in `0..255` can match, `1` when every byte in `0..255` matches,
+/// or `0` when `1 <= bound <= 255` so `U8x16` `splat(bound)` preserves `bound` without 8-bit truncation.
+pub verified def simdThresholdClass(bound: Int, isLt: Bool): Int
+    ensures cls ->
+        (cls == -1 || cls == 0 || cls == 1)
+        && (isLt ==> (
+            (cls == -1 <==> bound <= 0)
+            && (cls == 1 <==> bound > 255)
+            && (cls == 0 <==> (1 <= bound && bound <= 255 && (bound & 255) == bound))
+        ))
+        && (!isLt ==> (
+            (cls == 1 <==> bound <= 0)
+            && (cls == -1 <==> bound > 255)
+            && (cls == 0 <==> (1 <= bound && bound <= 255 && (bound & 255) == bound))
+        ))
+= if (bound <= 0) {
+    if (isLt) -1 else 1
+} else if (bound > 255) {
+    if (isLt) 1 else -1
+} else 0
+
+/// Verified 1/2/3-byte target normalizer for `findAny2` and `findAny3`:
+/// filters out-of-range targets (`< 0` or `> 255`) and deduplicates identical bytes,
+/// returning `(count, n1, n2, n3)` (`0 <= count <= 3`) with exact set equivalence over `0..255`
+/// so `U8x16` `splat(n_i)` never truncates out-of-range sentinels into false byte matches.
+pub verified def simdNormalizeAny3(b1: Int, b2: Int, b3: Int): (Int, Int, Int, Int)
+    ensures res -> match res {
+        (cnt, n1, n2, n3) ->
+            0 <= cnt && cnt <= 3
+            && ((cnt == 0) <==> ((b1 < 0 || b1 > 255) && (b2 < 0 || b2 > 255) && (b3 < 0 || b3 > 255)))
+            && ((0 <= b1 && b1 <= 255) ==> (cnt >= 1 && (b1 == n1 || (cnt >= 2 && b1 == n2) || (cnt == 3 && b1 == n3))))
+            && ((0 <= b2 && b2 <= 255) ==> (cnt >= 1 && (b2 == n1 || (cnt >= 2 && b2 == n2) || (cnt == 3 && b2 == n3))))
+            && ((0 <= b3 && b3 <= 255) ==> (cnt >= 1 && (b3 == n1 || (cnt >= 2 && b3 == n2) || (cnt == 3 && b3 == n3))))
+            && ((cnt >= 1) ==> (0 <= n1 && n1 <= 255 && (n1 & 255) == n1 && (n1 == b1 || n1 == b2 || n1 == b3)))
+            && ((cnt >= 2) ==> (0 <= n2 && n2 <= 255 && (n2 & 255) == n2 && n2 != n1 && (n2 == b1 || n2 == b2 || n2 == b3)))
+            && ((cnt == 3) ==> (0 <= n3 && n3 <= 255 && (n3 & 255) == n3 && n3 != n1 && n3 != n2 && (n3 == b1 || n3 == b2 || n3 == b3))),
+    }
+= {
+    let v1 = 0 <= b1 && b1 <= 255;
+    let v2 = 0 <= b2 && b2 <= 255;
+    let v3 = 0 <= b3 && b3 <= 255;
+    if (v1) {
+        let d2 = v2 && b2 != b1;
+        let d3 = v3 && b3 != b1 && (!d2 || b3 != b2);
+        if (d2 && d3) (3, b1, b2, b3)
+        else if (d2) (2, b1, b2, 0)
+        else if (d3) (2, b1, b3, 0)
+        else (1, b1, 0, 0)
+    } else if (v2) {
+        if (v3 && b3 != b2) (2, b2, b3, 0)
+        else (1, b2, 0, 0)
+    } else if (v3) {
+        (1, b3, 0, 0)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+/// Verified search-window planner for two-byte-anchored SIMD literal search (`findBytes` / `memmem`):
+/// returns `(kind, s0, maxPos)` with exact clamped first-candidate anchor `s0 == max(0, start)`:
+///   - `kind == -1`: impossible to match (`start > hayLen` or `needleLen > hayLen - s0` or `needleLen < 0`)
+///   - `kind == 0`: empty needle (`needleLen == 0`), immediate match at `s0` (`0 <= s0 <= hayLen`)
+///   - `kind == 1`: single-byte needle (`needleLen == 1`, `0 <= s0 < hayLen`), delegate to `findByte`
+///   - `kind == 2`: multi-byte needle (`needleLen >= 2`, `0 <= s0 <= maxPos`, `maxPos + needleLen == hayLen`)
+pub verified def simdMemmemPlan(hayLen: Int, start: Int, needleLen: Int): (Int, Int, Int)
+    requires hayLen >= 0
+    ensures res -> match res {
+        (kind, s0, maxPos) -> {
+            let effStart = if (start < 0) 0 else start;
+            (kind == -1 || kind == 0 || kind == 1 || kind == 2)
+            && ((kind == 0) <==> (needleLen == 0 && start <= hayLen))
+            && ((kind == 0) ==> (s0 == effStart && 0 <= s0 && s0 <= hayLen && maxPos == s0))
+            && ((kind == 1) <==> (needleLen == 1 && hayLen >= 1 && start < hayLen))
+            && ((kind == 1) ==> (s0 == effStart && 0 <= s0 && s0 < hayLen && maxPos == hayLen - 1))
+            && ((kind == 2) <==> (needleLen >= 2 && start <= hayLen && needleLen <= hayLen - effStart))
+            && ((kind == 2) ==> (
+                s0 == effStart
+                && 0 <= s0 && s0 <= maxPos
+                && maxPos == hayLen - needleLen
+                && maxPos + needleLen == hayLen
+                && maxPos + (needleLen - 1) < hayLen
+            ))
+            && ((kind == -1) ==> (s0 == -1 && maxPos == -1))
+        },
+    }
+= if (needleLen < 0 || start > hayLen) (-1, -1, -1)
+    else {
+        let s0 = simdClampCursor(start, hayLen);
+        if (needleLen == 0) (0, s0, s0)
+        else if (needleLen > hayLen - s0) (-1, -1, -1)
+        else if (needleLen == 1) (1, s0, hayLen - 1)
+        else (2, s0, hayLen - needleLen)
+    }
+
+/// Verified dual-load block validity gate for two-byte-anchored SIMD `memmem` (`blockWidth == 64 || blockWidth == 16`):
+/// proves BOTH first-byte load `[off, off + blockWidth)` AND last-byte load `[off + needleLen - 1, off + needleLen - 1 + blockWidth)`
+/// stay strictly within `[0, hayLen)` without overflow, and every lane `0..blockWidth-1` yields a valid
+/// full-needle candidate `off + lane <= hayLen - needleLen`.
+pub verified def simdMemmemBlockValid(
+    hayLen: Int, needleLen: Int, off: Int, blockWidth: Int
+): Bool
+    requires blockWidth == 64 || blockWidth == 16
+    ensures r ->
+        (r <==> (
+            hayLen >= 0 && needleLen >= 2 && off >= 0
+            && needleLen <= hayLen
+            && off <= hayLen - needleLen
+            && (blockWidth - 1) <= (hayLen - needleLen) - off
+        ))
+        && (r ==> (
+            bytesRangeValid(hayLen, off, blockWidth)
+            && bytesRangeValid(hayLen, off + (needleLen - 1), blockWidth)
+            && off + (blockWidth - 1) + needleLen <= hayLen
+        ))
+= hayLen >= 0 && needleLen >= 2 && off >= 0
+    && needleLen <= hayLen
+    && off <= hayLen - needleLen
+    && (blockWidth - 1) <= (hayLen - needleLen) - off
+
+/// Verified dual-load block step for two-byte-anchored SIMD `memmem` (`blockWidth == 64 || blockWidth == 16`):
+/// returns `(canStep, nextOff)` proving dual-load containment and contiguous non-skipping advance
+/// (`nextOff == off + blockWidth`), or unchanged handoff cursor `off` when fewer than `blockWidth` candidates remain.
+pub verified def simdMemmemBlockStep(
+    hayLen: Int, needleLen: Int, off: Int, blockWidth: Int
+): (Bool, Int)
+    requires hayLen >= 0 && needleLen >= 2 && off >= 0 && (blockWidth == 64 || blockWidth == 16)
+    ensures res -> match res {
+        (canStep, nextOff) ->
+            (canStep <==> simdMemmemBlockValid(hayLen, needleLen, off, blockWidth))
+            && (canStep ==> (
+                nextOff == off + blockWidth
+                && nextOff > off
+                && bytesRangeValid(hayLen, off, blockWidth)
+                && bytesRangeValid(hayLen, off + (needleLen - 1), blockWidth)
+                && off + (blockWidth - 1) + needleLen <= hayLen
+            ))
+            && (!canStep ==> nextOff == off),
+    }
+= if (simdMemmemBlockValid(hayLen, needleLen, off, blockWidth)) (true, off + blockWidth)
+    else (false, off)
+
 /// Verified 64-byte vertical-accumulator batch end offset for `simdCountBytePtr`:
 /// Consumes `1..255` complete 64-byte groups (`64..16320` bytes) starting at `curOff`
 /// so each `U8x16` lane sums at most 255 matches (zero 8-bit wraparound) and all four
@@ -1892,72 +2138,89 @@ pub verified def matchByteSet32(bs: SimdByteSet, v: U8x32): Mask8x32 = {
 }
 
 /// Find the first byte offset `>= start` in `s` equal to `b`, or `-1` if not found.
-/// Uses 16-byte SIMD (`U8x16`) loops with O(1) `strLen` and bounds-checked `simdLoadStr` / `simdLoadStrTail`.
+/// Uses 64-byte unrolled `U8x16` SIMD loops with O(1) `strLen` and bounds-checked `simdLoadStr`.
 pub def strFindByte(s: String, start: Int, b: Int): Int = {
     let n = strLen(s);
-    let s0 = if (start < 0) 0 else start;
-    if (b < 0 || b > 255 || s0 >= n) -1
+    if (b < 0 || b > 255 || n <= 0) -1
     else {
-        let i = cell s0;
-        let found = cell (-1);
-        for () {
-            if (@found < 0 && @i <= n - 16) {
-                let off = @i;
-                let v: U8x16 = simdLoadStr(s, off);
-                let m = v ==~ b;
-                if (any(m)) {
-                    found <- off + firstTrue(m)
-                } else {
-                    i <- off + 16
-                };
-                continue()
-            }
-        };
-        if (@found >= 0) @found
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
         else {
-            let off = @i;
-            let rem = n - off;
-            if (rem <= 0) -1
+            let needle: U8x16 = splat(b);
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, n, 64);
+                if (can64) {
+                    let m0 = simdLoadStr(s, off) ==~ needle;
+                    let m1 = simdLoadStr(s, off + 16) ==~ needle;
+                    let m2 = simdLoadStr(s, off + 32) ==~ needle;
+                    let m3 = simdLoadStr(s, off + 48) ==~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
             else {
-                let tail: U8x16 = simdLoadStrTail(s, off, rem);
-                let hit = firstTrue(tail ==~ b);
-                if (hit < rem) off + hit else -1
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, n, 16);
+                    if (can16) {
+                        let m = simdLoadStr(s, off) ==~ needle;
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, n, 1);
+                    if (can1) {
+                        if (strByteAt(s, off) == b) off
+                        else continue(nextOff)
+                    } else -1
+                }
             }
         }
     }
 }
 
 /// Find the first byte offset `>= start` in `s` matching `SimdByteSet` `bs`, or `-1` if not found.
-/// Uses 16-byte SIMD (`U8x16`) loops with O(1) `strLen` and bounds-checked `simdLoadStr` / `simdLoadStrTail`.
+/// Uses 64-byte unrolled `U8x16` SIMD loops with O(1) `strLen` and bounds-checked `simdLoadStr`.
 pub def strFindByteSet16(s: String, start: Int, bs: SimdByteSet): Int = {
     let n = strLen(s);
-    let s0 = if (start < 0) 0 else start;
-    if (s0 >= n) -1
+    if (n <= 0) -1
     else {
-        let i = cell s0;
-        let found = cell (-1);
-        for () {
-            if (@found < 0 && @i <= n - 16) {
-                let off = @i;
-                let v: U8x16 = simdLoadStr(s, off);
-                let m = matchByteSet16(bs, v);
-                if (any(m)) {
-                    found <- off + firstTrue(m)
-                } else {
-                    i <- off + 16
-                };
-                continue()
-            }
-        };
-        if (@found >= 0) @found
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
         else {
-            let off = @i;
-            let rem = n - off;
-            if (rem <= 0) -1
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, n, 64);
+                if (can64) {
+                    let m0 = matchByteSet16(bs, simdLoadStr(s, off));
+                    let m1 = matchByteSet16(bs, simdLoadStr(s, off + 16));
+                    let m2 = matchByteSet16(bs, simdLoadStr(s, off + 32));
+                    let m3 = matchByteSet16(bs, simdLoadStr(s, off + 48));
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
             else {
-                let tail: U8x16 = simdLoadStrTail(s, off, rem);
-                let hit = firstTrue(matchByteSet16(bs, tail));
-                if (hit < rem) off + hit else -1
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, n, 16);
+                    if (can16) {
+                        let m = matchByteSet16(bs, simdLoadStr(s, off));
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, n, 1);
+                    if (can1) {
+                        if (byteSetContains(bs, strByteAt(s, off))) off
+                        else continue(nextOff)
+                    } else -1
+                }
             }
         }
     }
@@ -2035,98 +2298,87 @@ pub def simdCountBytePtr(p: local Ptr, len: Int, byte: Int): Int =
 
 /// Find the first byte offset `>= start` in `p[0 .. len)` equal to `byte`, or `-1` if not found.
 /// Uses 64-byte unrolled `U8x16` SIMD with a single combined mask check per 64 bytes.
-pub def simdFindBytePtr(p: local Ptr, len: Int, start: Int, byte: Int): Int = {
-    let s0 = if (start < 0) 0 else start;
-    if (byte < 0 || byte > 255 || s0 >= len) -1
+pub def simdFindBytePtr(p: local Ptr, len: Int, start: Int, byte: Int): Int =
+    if (len <= 0 || byte < 0 || byte > 255) -1
     else {
-        let needle: U8x16 = splat(byte);
-        let i = cell s0;
-        let found = cell (-1);
-        for () {
-            if (@found < 0 && @i <= len - 64) {
-                let off = @i;
-                let m0 = simdLoadPtr(p, off) ==~ needle;
-                let m1 = simdLoadPtr(p, off + 16) ==~ needle;
-                let m2 = simdLoadPtr(p, off + 32) ==~ needle;
-                let m3 = simdLoadPtr(p, off + 48) ==~ needle;
-                let combined = (m0 | m1) | (m2 | m3);
-                if (any(combined)) {
-                    if (any(m0)) found <- off + firstTrue(m0)
-                    else if (any(m1)) found <- off + 16 + firstTrue(m1)
-                    else if (any(m2)) found <- off + 32 + firstTrue(m2)
-                    else found <- off + 48 + firstTrue(m3)
-                } else {
-                    i <- off + 64
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let needle: U8x16 = splat(byte);
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, len, 64);
+                if (can64) {
+                    let m0 = simdLoadPtr(p, off) ==~ needle;
+                    let m1 = simdLoadPtr(p, off + 16) ==~ needle;
+                    let m2 = simdLoadPtr(p, off + 32) ==~ needle;
+                    let m3 = simdLoadPtr(p, off + 48) ==~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, len, 16);
+                    if (can16) {
+                        let m = simdLoadPtr(p, off) ==~ needle;
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
                 };
-                continue()
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, len, 1);
+                    if (can1) {
+                        if (ptrByteAt(p, off) == byte) off
+                        else continue(nextOff)
+                    } else -1
+                }
             }
-        };
-        for () {
-            if (@found < 0 && @i <= len - 16) {
-                let off = @i;
-                let m = simdLoadPtr(p, off) ==~ needle;
-                if (any(m)) found <- off + firstTrue(m)
-                else i <- off + 16;
-                continue()
-            }
-        };
-        for () {
-            if (@found < 0 && @i < len) {
-                let off = @i;
-                if (ptrByteAt(p, off) == byte) found <- off
-                else i <- off + 1;
-                continue()
-            }
-        };
-        @found
+        }
     }
-}
 
 /// Find the first byte offset `>= start` in `p[0 .. len)` matching `SimdByteSet` `bs`, or `-1` if not found.
-pub def simdFindByteSet16Ptr(p: local Ptr, len: Int, start: Int, bs: SimdByteSet): Int = {
-    let s0 = if (start < 0) 0 else start;
-    if (s0 >= len) -1
+pub def simdFindByteSet16Ptr(p: local Ptr, len: Int, start: Int, bs: SimdByteSet): Int =
+    if (len <= 0) -1
     else {
-        let i = cell s0;
-        let found = cell (-1);
-        for () {
-            if (@found < 0 && @i <= len - 64) {
-                let off = @i;
-                let m0 = matchByteSet16(bs, simdLoadPtr(p, off));
-                let m1 = matchByteSet16(bs, simdLoadPtr(p, off + 16));
-                let m2 = matchByteSet16(bs, simdLoadPtr(p, off + 32));
-                let m3 = matchByteSet16(bs, simdLoadPtr(p, off + 48));
-                if (any((m0 | m1) | (m2 | m3))) {
-                    if (any(m0)) found <- off + firstTrue(m0)
-                    else if (any(m1)) found <- off + 16 + firstTrue(m1)
-                    else if (any(m2)) found <- off + 32 + firstTrue(m2)
-                    else found <- off + 48 + firstTrue(m3)
-                } else {
-                    i <- off + 64
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, len, 64);
+                if (can64) {
+                    let m0 = matchByteSet16(bs, simdLoadPtr(p, off));
+                    let m1 = matchByteSet16(bs, simdLoadPtr(p, off + 16));
+                    let m2 = matchByteSet16(bs, simdLoadPtr(p, off + 32));
+                    let m3 = matchByteSet16(bs, simdLoadPtr(p, off + 48));
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, len, 16);
+                    if (can16) {
+                        let m = matchByteSet16(bs, simdLoadPtr(p, off));
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
                 };
-                continue()
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, len, 1);
+                    if (can1) {
+                        if (byteSetContains(bs, ptrByteAt(p, off))) off
+                        else continue(nextOff)
+                    } else -1
+                }
             }
-        };
-        for () {
-            if (@found < 0 && @i <= len - 16) {
-                let off = @i;
-                let m = matchByteSet16(bs, simdLoadPtr(p, off));
-                if (any(m)) found <- off + firstTrue(m)
-                else i <- off + 16;
-                continue()
-            }
-        };
-        for () {
-            if (@found < 0 && @i < len) {
-                let off = @i;
-                if (byteSetContains(bs, ptrByteAt(p, off))) found <- off
-                else i <- off + 1;
-                continue()
-            }
-        };
-        @found
+        }
     }
-}
 
 /// Count occurrences of `byte` (`0..255`) in `Bytes` using 64-byte unrolled `U8x16` SIMD.
 pub def bytesCountByte(b: Bytes, byte: Int): Int =
@@ -2863,3 +3115,952 @@ pub def strScanNewlinesUtf16Range(s: String, off: Int, count: Int): (Int, Int) =
 /// Scan `String` with 64-byte SIMD to compute `(newlineCount, utf16CodeUnits)`.
 pub def strScanNewlinesUtf16(s: String): (Int, Int) =
     strScanNewlinesUtf16Range(s, 0, strLen(s))
+
+// ============================================================================
+// 12. High-Level Zero-Hand-Rolled SIMD Byte Scanning (`ByteScan` + `local Ptr` Kernels)
+// ============================================================================
+
+def simdFindAny2CorePtr(p: local Ptr, len: Int, s0: Int, b1: Int, b2: Int): Int = {
+    let v1: U8x16 = splat(b1);
+    let v2: U8x16 = splat(b2);
+    let (hit64, off16) = for (off = s0) {
+        let (can64, nextOff) = simdForwardStep(off, len, 64);
+        if (can64) {
+            let d0: U8x16 = simdLoadPtr(p, off);
+            let d1: U8x16 = simdLoadPtr(p, off + 16);
+            let d2: U8x16 = simdLoadPtr(p, off + 32);
+            let d3: U8x16 = simdLoadPtr(p, off + 48);
+            let m0 = (d0 ==~ v1) | (d0 ==~ v2);
+            let m1 = (d1 ==~ v1) | (d1 ==~ v2);
+            let m2 = (d2 ==~ v1) | (d2 ==~ v2);
+            let m3 = (d3 ==~ v1) | (d3 ==~ v2);
+            if (any((m0 | m1) | (m2 | m3)))
+                (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+            else continue(nextOff)
+        } else (-1, nextOff)
+    };
+    if (hit64 >= 0) hit64
+    else {
+        let (hit16, off1) = for (off = off16) {
+            let (can16, nextOff) = simdForwardStep(off, len, 16);
+            if (can16) {
+                let d: U8x16 = simdLoadPtr(p, off);
+                let m = (d ==~ v1) | (d ==~ v2);
+                if (any(m)) (off + firstTrue(m), off)
+                else continue(nextOff)
+            } else (-1, nextOff)
+        };
+        if (hit16 >= 0) hit16
+        else for (off = off1) {
+            let (can1, nextOff) = simdForwardStep(off, len, 1);
+            if (can1) {
+                let c = ptrByteAt(p, off);
+                if (c == b1 || c == b2) off
+                else continue(nextOff)
+            } else -1
+        }
+    }
+}
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` equal to `b1` or `b2` (`0..255`), or `-1`.
+pub def simdFindAny2Ptr(p: local Ptr, len: Int, start: Int, b1: Int, b2: Int): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let (cnt, n1, n2, _) = simdNormalizeAny3(b1, b2, -1);
+            if (cnt == 0) -1
+            else if (cnt == 1) simdFindBytePtr(p, len, s0, n1)
+            else simdFindAny2CorePtr(p, len, s0, n1, n2)
+        }
+    }
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` equal to `b1`, `b2`, or `b3` (`0..255`), or `-1`.
+pub def simdFindAny3Ptr(p: local Ptr, len: Int, start: Int, b1: Int, b2: Int, b3: Int): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let (cnt, n1, n2, n3) = simdNormalizeAny3(b1, b2, b3);
+            if (cnt == 0) -1
+            else if (cnt == 1) simdFindBytePtr(p, len, s0, n1)
+            else if (cnt == 2) simdFindAny2CorePtr(p, len, s0, n1, n2)
+            else {
+                let v1: U8x16 = splat(n1);
+                let v2: U8x16 = splat(n2);
+                let v3: U8x16 = splat(n3);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, len, 64);
+                    if (can64) {
+                        let d0: U8x16 = simdLoadPtr(p, off);
+                        let d1: U8x16 = simdLoadPtr(p, off + 16);
+                        let d2: U8x16 = simdLoadPtr(p, off + 32);
+                        let d3: U8x16 = simdLoadPtr(p, off + 48);
+                        let m0 = ((d0 ==~ v1) | (d0 ==~ v2)) | (d0 ==~ v3);
+                        let m1 = ((d1 ==~ v1) | (d1 ==~ v2)) | (d1 ==~ v3);
+                        let m2 = ((d2 ==~ v1) | (d2 ==~ v2)) | (d2 ==~ v3);
+                        let m3 = ((d3 ==~ v1) | (d3 ==~ v2)) | (d3 ==~ v3);
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, len, 16);
+                        if (can16) {
+                            let d: U8x16 = simdLoadPtr(p, off);
+                            let m = ((d ==~ v1) | (d ==~ v2)) | (d ==~ v3);
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, len, 1);
+                        if (can1) {
+                            let c = ptrByteAt(p, off);
+                            if (c == n1 || c == n2 || c == n3) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` with unsigned value `< bound`, or `-1`.
+pub def simdFindByteLtPtr(p: local Ptr, len: Int, start: Int, bound: Int): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let cls = simdThresholdClass(bound, true);
+            if (cls < 0) -1
+            else if (cls > 0) s0
+            else {
+                let vb: U8x16 = splat(bound);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, len, 64);
+                    if (can64) {
+                        let m0 = simdLoadPtr(p, off) <~ vb;
+                        let m1 = simdLoadPtr(p, off + 16) <~ vb;
+                        let m2 = simdLoadPtr(p, off + 32) <~ vb;
+                        let m3 = simdLoadPtr(p, off + 48) <~ vb;
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, len, 16);
+                        if (can16) {
+                            let m = simdLoadPtr(p, off) <~ vb;
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, len, 1);
+                        if (can1) {
+                            if (ptrByteAt(p, off) < bound) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` with unsigned value `>= bound`, or `-1`.
+pub def simdFindByteGePtr(p: local Ptr, len: Int, start: Int, bound: Int): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let cls = simdThresholdClass(bound, false);
+            if (cls < 0) -1
+            else if (cls > 0) s0
+            else {
+                let vb: U8x16 = splat(bound);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, len, 64);
+                    if (can64) {
+                        let m0 = simdLoadPtr(p, off) >=~ vb;
+                        let m1 = simdLoadPtr(p, off + 16) >=~ vb;
+                        let m2 = simdLoadPtr(p, off + 32) >=~ vb;
+                        let m3 = simdLoadPtr(p, off + 48) >=~ vb;
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, len, 16);
+                        if (can16) {
+                            let m = simdLoadPtr(p, off) >=~ vb;
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, len, 1);
+                        if (can1) {
+                            if (ptrByteAt(p, off) >= bound) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` NOT equal to `byte`, or `-1`.
+pub def simdFindNotBytePtr(p: local Ptr, len: Int, start: Int, byte: Int): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else if (byte < 0 || byte > 255) s0
+        else {
+            let needle: U8x16 = splat(byte);
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, len, 64);
+                if (can64) {
+                    let m0 = simdLoadPtr(p, off) !=~ needle;
+                    let m1 = simdLoadPtr(p, off + 16) !=~ needle;
+                    let m2 = simdLoadPtr(p, off + 32) !=~ needle;
+                    let m3 = simdLoadPtr(p, off + 48) !=~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, len, 16);
+                    if (can16) {
+                        let m = simdLoadPtr(p, off) !=~ needle;
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, len, 1);
+                    if (can1) {
+                        if (ptrByteAt(p, off) != byte) off
+                        else continue(nextOff)
+                    } else -1
+                }
+            }
+        }
+    }
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` NOT matching `SimdByteSet` `bs`, or `-1`.
+/// Negates `matchByteSet16` in-register so ASCII-only `SimdByteSet`s stay single-pass.
+pub def simdFindNotByteSet16Ptr(p: local Ptr, len: Int, start: Int, bs: SimdByteSet): Int =
+    if (len <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, len);
+        if (s0 >= len) -1
+        else {
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, len, 64);
+                if (can64) {
+                    let m0 = ~matchByteSet16(bs, simdLoadPtr(p, off));
+                    let m1 = ~matchByteSet16(bs, simdLoadPtr(p, off + 16));
+                    let m2 = ~matchByteSet16(bs, simdLoadPtr(p, off + 32));
+                    let m3 = ~matchByteSet16(bs, simdLoadPtr(p, off + 48));
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, len, 16);
+                    if (can16) {
+                        let m = ~matchByteSet16(bs, simdLoadPtr(p, off));
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, len, 1);
+                    if (can1) {
+                        if (!byteSetContains(bs, ptrByteAt(p, off))) off
+                        else continue(nextOff)
+                    } else -1
+                }
+            }
+        }
+    }
+
+/// Find the last byte offset `< end` in `p[0 .. len)` equal to `byte` (`0..255`), or `-1`.
+pub def simdFindByteRevPtr(p: local Ptr, len: Int, end: Int, byte: Int): Int =
+    if (len <= 0 || byte < 0 || byte > 255) -1
+    else {
+        let e0 = simdClampCursor(end, len);
+        if (e0 <= 0) -1
+        else {
+            let needle: U8x16 = splat(byte);
+            let (hit64, rem64) = for (curEnd = e0) {
+                let (can64, base) = simdRevStepBase(curEnd, 64);
+                if (can64) {
+                    let m0 = simdLoadPtr(p, base) ==~ needle;
+                    let m1 = simdLoadPtr(p, base + 16) ==~ needle;
+                    let m2 = simdLoadPtr(p, base + 32) ==~ needle;
+                    let m3 = simdLoadPtr(p, base + 48) ==~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (base + simdSelectLast4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), base)
+                    else continue(base)
+                } else (-1, curEnd)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, rem16) = for (curEnd = rem64) {
+                    let (can16, base) = simdRevStepBase(curEnd, 16);
+                    if (can16) {
+                        let m = simdLoadPtr(p, base) ==~ needle;
+                        if (any(m)) (base + lastTrue(m), base)
+                        else continue(base)
+                    } else (-1, curEnd)
+                };
+                if (hit16 >= 0) hit16
+                else for (curEnd = rem16) {
+                    let (can1, idx) = simdRevStepBase(curEnd, 1);
+                    if (can1) {
+                        if (ptrByteAt(p, idx) == byte) idx
+                        else continue(idx)
+                    } else -1
+                }
+            }
+        }
+    }
+
+def ptrEqStrMiddle(p: local Ptr, cand: Int, needle: String, needleLen: Int): Bool = {
+    let midEnd = needleLen - 1;
+    for (j = 1) {
+        let (canStep, nextJ) = simdForwardStep(j, midEnd, 1);
+        if (canStep) {
+            if (ptrByteAt(p, cand + j) != strByteAt(needle, j)) false
+            else continue(nextJ)
+        } else true
+    }
+}
+
+/// Find the first byte offset `>= start` in `p[0 .. len)` where literal `needle` matches, or `-1`.
+/// Uses two-byte-anchored 64B/16B `U8x16` SIMD (`first` & `last` byte filter) with exact verification.
+pub def simdFindBytesPtr(p: local Ptr, len: Int, start: Int, needle: String): Int =
+    if (len < 0) -1
+    else {
+        let nl = strLen(needle);
+        let (kind, s0, maxPos) = simdMemmemPlan(len, start, nl);
+        if (kind < 0) -1
+        else if (kind == 0) s0
+        else if (kind == 1) simdFindBytePtr(p, len, s0, strByteAt(needle, 0))
+        else {
+            let lastDelta = nl - 1;
+            let firstByte = strByteAt(needle, 0);
+            let lastByte = strByteAt(needle, lastDelta);
+            let vFirst: U8x16 = splat(firstByte);
+            let vLast: U8x16 = splat(lastByte);
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdMemmemBlockStep(len, nl, off, 64);
+                if (can64) {
+                    let m0 = (simdLoadPtr(p, off) ==~ vFirst) & (simdLoadPtr(p, off + lastDelta) ==~ vLast);
+                    let m1 = (simdLoadPtr(p, off + 16) ==~ vFirst) & (simdLoadPtr(p, off + 16 + lastDelta) ==~ vLast);
+                    let m2 = (simdLoadPtr(p, off + 32) ==~ vFirst) & (simdLoadPtr(p, off + 32 + lastDelta) ==~ vLast);
+                    let m3 = (simdLoadPtr(p, off + 48) ==~ vFirst) & (simdLoadPtr(p, off + 48 + lastDelta) ==~ vLast);
+                    if (any((m0 | m1) | (m2 | m3))) {
+                        let mask64 = simdBitmask64(m0, m1, m2, m3);
+                        let foundIn64 = for (bits = mask64) {
+                            if (bits != 0) {
+                                let (bitIdx, remMask) = simdDrainMask64Step(bits);
+                                let cand = off + bitIdx;
+                                if (ptrEqStrMiddle(p, cand, needle, nl)) cand
+                                else continue(remMask)
+                            } else -1
+                        };
+                        if (foundIn64 >= 0) (foundIn64, off)
+                        else continue(nextOff)
+                    } else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdMemmemBlockStep(len, nl, off, 16);
+                    if (can16) {
+                        let m = (simdLoadPtr(p, off) ==~ vFirst) & (simdLoadPtr(p, off + lastDelta) ==~ vLast);
+                        if (any(m)) {
+                            let foundIn16 = for (bits = bitmask(m)) {
+                                if (bits != 0) {
+                                    let (bitIdx, remMask) = simdDrainMask64Step(bits);
+                                    let cand = off + bitIdx;
+                                    if (ptrEqStrMiddle(p, cand, needle, nl)) cand
+                                    else continue(remMask)
+                                } else -1
+                            };
+                            if (foundIn16 >= 0) (foundIn16, off)
+                            else continue(nextOff)
+                        } else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else {
+                    let tailEnd = maxPos + 1;
+                    for (cand = off1) {
+                        let (can1, nextCand) = simdForwardStep(cand, tailEnd, 1);
+                        if (can1) {
+                            if (ptrByteAt(p, cand) == firstByte
+                                && ptrByteAt(p, cand + lastDelta) == lastByte
+                                && ptrEqStrMiddle(p, cand, needle, nl)) cand
+                            else continue(nextCand)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+
+def strFindAny2Core(s: String, n: Int, s0: Int, b1: Int, b2: Int): Int = {
+    let v1: U8x16 = splat(b1);
+    let v2: U8x16 = splat(b2);
+    let (hit64, off16) = for (off = s0) {
+        let (can64, nextOff) = simdForwardStep(off, n, 64);
+        if (can64) {
+            let d0: U8x16 = simdLoadStr(s, off);
+            let d1: U8x16 = simdLoadStr(s, off + 16);
+            let d2: U8x16 = simdLoadStr(s, off + 32);
+            let d3: U8x16 = simdLoadStr(s, off + 48);
+            let m0 = (d0 ==~ v1) | (d0 ==~ v2);
+            let m1 = (d1 ==~ v1) | (d1 ==~ v2);
+            let m2 = (d2 ==~ v1) | (d2 ==~ v2);
+            let m3 = (d3 ==~ v1) | (d3 ==~ v2);
+            if (any((m0 | m1) | (m2 | m3)))
+                (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+            else continue(nextOff)
+        } else (-1, nextOff)
+    };
+    if (hit64 >= 0) hit64
+    else {
+        let (hit16, off1) = for (off = off16) {
+            let (can16, nextOff) = simdForwardStep(off, n, 16);
+            if (can16) {
+                let d: U8x16 = simdLoadStr(s, off);
+                let m = (d ==~ v1) | (d ==~ v2);
+                if (any(m)) (off + firstTrue(m), off)
+                else continue(nextOff)
+            } else (-1, nextOff)
+        };
+        if (hit16 >= 0) hit16
+        else for (off = off1) {
+            let (can1, nextOff) = simdForwardStep(off, n, 1);
+            if (can1) {
+                let c = strByteAt(s, off);
+                if (c == b1 || c == b2) off
+                else continue(nextOff)
+            } else -1
+        }
+    }
+}
+
+def strFindAny2(s: String, start: Int, b1: Int, b2: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else {
+            let (cnt, n1, n2, _) = simdNormalizeAny3(b1, b2, -1);
+            if (cnt == 0) -1
+            else if (cnt == 1) strFindByte(s, s0, n1)
+            else strFindAny2Core(s, n, s0, n1, n2)
+        }
+    }
+}
+
+def strFindAny3(s: String, start: Int, b1: Int, b2: Int, b3: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else {
+            let (cnt, n1, n2, n3) = simdNormalizeAny3(b1, b2, b3);
+            if (cnt == 0) -1
+            else if (cnt == 1) strFindByte(s, s0, n1)
+            else if (cnt == 2) strFindAny2Core(s, n, s0, n1, n2)
+            else {
+                let v1: U8x16 = splat(n1);
+                let v2: U8x16 = splat(n2);
+                let v3: U8x16 = splat(n3);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, n, 64);
+                    if (can64) {
+                        let d0: U8x16 = simdLoadStr(s, off);
+                        let d1: U8x16 = simdLoadStr(s, off + 16);
+                        let d2: U8x16 = simdLoadStr(s, off + 32);
+                        let d3: U8x16 = simdLoadStr(s, off + 48);
+                        let m0 = ((d0 ==~ v1) | (d0 ==~ v2)) | (d0 ==~ v3);
+                        let m1 = ((d1 ==~ v1) | (d1 ==~ v2)) | (d1 ==~ v3);
+                        let m2 = ((d2 ==~ v1) | (d2 ==~ v2)) | (d2 ==~ v3);
+                        let m3 = ((d3 ==~ v1) | (d3 ==~ v2)) | (d3 ==~ v3);
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, n, 16);
+                        if (can16) {
+                            let d: U8x16 = simdLoadStr(s, off);
+                            let m = ((d ==~ v1) | (d ==~ v2)) | (d ==~ v3);
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, n, 1);
+                        if (can1) {
+                            let c = strByteAt(s, off);
+                            if (c == n1 || c == n2 || c == n3) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+}
+
+def strFindByteLt(s: String, start: Int, bound: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else {
+            let cls = simdThresholdClass(bound, true);
+            if (cls < 0) -1
+            else if (cls > 0) s0
+            else {
+                let vb: U8x16 = splat(bound);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, n, 64);
+                    if (can64) {
+                        let m0 = simdLoadStr(s, off) <~ vb;
+                        let m1 = simdLoadStr(s, off + 16) <~ vb;
+                        let m2 = simdLoadStr(s, off + 32) <~ vb;
+                        let m3 = simdLoadStr(s, off + 48) <~ vb;
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, n, 16);
+                        if (can16) {
+                            let m = simdLoadStr(s, off) <~ vb;
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, n, 1);
+                        if (can1) {
+                            if (strByteAt(s, off) < bound) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+}
+
+def strFindByteGe(s: String, start: Int, bound: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else {
+            let cls = simdThresholdClass(bound, false);
+            if (cls < 0) -1
+            else if (cls > 0) s0
+            else {
+                let vb: U8x16 = splat(bound);
+                let (hit64, off16) = for (off = s0) {
+                    let (can64, nextOff) = simdForwardStep(off, n, 64);
+                    if (can64) {
+                        let m0 = simdLoadStr(s, off) >=~ vb;
+                        let m1 = simdLoadStr(s, off + 16) >=~ vb;
+                        let m2 = simdLoadStr(s, off + 32) >=~ vb;
+                        let m3 = simdLoadStr(s, off + 48) >=~ vb;
+                        if (any((m0 | m1) | (m2 | m3)))
+                            (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit64 >= 0) hit64
+                else {
+                    let (hit16, off1) = for (off = off16) {
+                        let (can16, nextOff) = simdForwardStep(off, n, 16);
+                        if (can16) {
+                            let m = simdLoadStr(s, off) >=~ vb;
+                            if (any(m)) (off + firstTrue(m), off)
+                            else continue(nextOff)
+                        } else (-1, nextOff)
+                    };
+                    if (hit16 >= 0) hit16
+                    else for (off = off1) {
+                        let (can1, nextOff) = simdForwardStep(off, n, 1);
+                        if (can1) {
+                            if (strByteAt(s, off) >= bound) off
+                            else continue(nextOff)
+                        } else -1
+                    }
+                }
+            }
+        }
+    }
+}
+
+def strFindNotByte(s: String, start: Int, byte: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else if (byte < 0 || byte > 255) s0
+        else {
+            let needle: U8x16 = splat(byte);
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, n, 64);
+                if (can64) {
+                    let m0 = simdLoadStr(s, off) !=~ needle;
+                    let m1 = simdLoadStr(s, off + 16) !=~ needle;
+                    let m2 = simdLoadStr(s, off + 32) !=~ needle;
+                    let m3 = simdLoadStr(s, off + 48) !=~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, n, 16);
+                    if (can16) {
+                        let m = simdLoadStr(s, off) !=~ needle;
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, n, 1);
+                    if (can1) {
+                        if (strByteAt(s, off) != byte) off
+                        else continue(nextOff)
+                    } else -1
+                }
+            }
+        }
+    }
+}
+
+def strFindNotByteSet16(s: String, start: Int, bs: SimdByteSet): Int = {
+    let n = strLen(s);
+    if (n <= 0) -1
+    else {
+        let s0 = simdClampCursor(start, n);
+        if (s0 >= n) -1
+        else {
+            let (hit64, off16) = for (off = s0) {
+                let (can64, nextOff) = simdForwardStep(off, n, 64);
+                if (can64) {
+                    let m0 = ~matchByteSet16(bs, simdLoadStr(s, off));
+                    let m1 = ~matchByteSet16(bs, simdLoadStr(s, off + 16));
+                    let m2 = ~matchByteSet16(bs, simdLoadStr(s, off + 32));
+                    let m3 = ~matchByteSet16(bs, simdLoadStr(s, off + 48));
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (off + simdSelectFirst4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), off)
+                    else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, off1) = for (off = off16) {
+                    let (can16, nextOff) = simdForwardStep(off, n, 16);
+                    if (can16) {
+                        let m = ~matchByteSet16(bs, simdLoadStr(s, off));
+                        if (any(m)) (off + firstTrue(m), off)
+                        else continue(nextOff)
+                    } else (-1, nextOff)
+                };
+                if (hit16 >= 0) hit16
+                else for (off = off1) {
+                    let (can1, nextOff) = simdForwardStep(off, n, 1);
+                    if (can1) {
+                        if (!byteSetContains(bs, strByteAt(s, off))) off
+                        else continue(nextOff)
+                    } else -1
+                }
+            }
+        }
+    }
+}
+
+def strFindByteRev(s: String, end: Int, byte: Int): Int = {
+    let n = strLen(s);
+    if (n <= 0 || byte < 0 || byte > 255) -1
+    else {
+        let e0 = simdClampCursor(end, n);
+        if (e0 <= 0) -1
+        else {
+            let needle: U8x16 = splat(byte);
+            let (hit64, rem64) = for (curEnd = e0) {
+                let (can64, base) = simdRevStepBase(curEnd, 64);
+                if (can64) {
+                    let m0 = simdLoadStr(s, base) ==~ needle;
+                    let m1 = simdLoadStr(s, base + 16) ==~ needle;
+                    let m2 = simdLoadStr(s, base + 32) ==~ needle;
+                    let m3 = simdLoadStr(s, base + 48) ==~ needle;
+                    if (any((m0 | m1) | (m2 | m3)))
+                        (base + simdSelectLast4x16(bitmask(m0), bitmask(m1), bitmask(m2), bitmask(m3)), base)
+                    else continue(base)
+                } else (-1, curEnd)
+            };
+            if (hit64 >= 0) hit64
+            else {
+                let (hit16, rem16) = for (curEnd = rem64) {
+                    let (can16, base) = simdRevStepBase(curEnd, 16);
+                    if (can16) {
+                        let m = simdLoadStr(s, base) ==~ needle;
+                        if (any(m)) (base + lastTrue(m), base)
+                        else continue(base)
+                    } else (-1, curEnd)
+                };
+                if (hit16 >= 0) hit16
+                else for (curEnd = rem16) {
+                    let (can1, idx) = simdRevStepBase(curEnd, 1);
+                    if (can1) {
+                        if (strByteAt(s, idx) == byte) idx
+                        else continue(idx)
+                    } else -1
+                }
+            }
+        }
+    }
+}
+
+def strEqStrMiddle(hay: String, cand: Int, needle: String, needleLen: Int): Bool = {
+    let midEnd = needleLen - 1;
+    for (j = 1) {
+        let (canStep, nextJ) = simdForwardStep(j, midEnd, 1);
+        if (canStep) {
+            if (strByteAt(hay, cand + j) != strByteAt(needle, j)) false
+            else continue(nextJ)
+        } else true
+    }
+}
+
+def strFindBytes(hay: String, start: Int, needle: String): Int = {
+    let n = strLen(hay);
+    let nl = strLen(needle);
+    let (kind, s0, maxPos) = simdMemmemPlan(n, start, nl);
+    if (kind < 0) -1
+    else if (kind == 0) s0
+    else if (kind == 1) strFindByte(hay, s0, strByteAt(needle, 0))
+    else {
+        let lastDelta = nl - 1;
+        let firstByte = strByteAt(needle, 0);
+        let lastByte = strByteAt(needle, lastDelta);
+        let vFirst: U8x16 = splat(firstByte);
+        let vLast: U8x16 = splat(lastByte);
+        let (hit64, off16) = for (off = s0) {
+            let (can64, nextOff) = simdMemmemBlockStep(n, nl, off, 64);
+            if (can64) {
+                let m0 = (simdLoadStr(hay, off) ==~ vFirst) & (simdLoadStr(hay, off + lastDelta) ==~ vLast);
+                let m1 = (simdLoadStr(hay, off + 16) ==~ vFirst) & (simdLoadStr(hay, off + 16 + lastDelta) ==~ vLast);
+                let m2 = (simdLoadStr(hay, off + 32) ==~ vFirst) & (simdLoadStr(hay, off + 32 + lastDelta) ==~ vLast);
+                let m3 = (simdLoadStr(hay, off + 48) ==~ vFirst) & (simdLoadStr(hay, off + 48 + lastDelta) ==~ vLast);
+                if (any((m0 | m1) | (m2 | m3))) {
+                    let mask64 = simdBitmask64(m0, m1, m2, m3);
+                    let foundIn64 = for (bits = mask64) {
+                        if (bits != 0) {
+                            let (bitIdx, remMask) = simdDrainMask64Step(bits);
+                            let cand = off + bitIdx;
+                            if (strEqStrMiddle(hay, cand, needle, nl)) cand
+                            else continue(remMask)
+                        } else -1
+                    };
+                    if (foundIn64 >= 0) (foundIn64, off)
+                    else continue(nextOff)
+                } else continue(nextOff)
+            } else (-1, nextOff)
+        };
+        if (hit64 >= 0) hit64
+        else {
+            let (hit16, off1) = for (off = off16) {
+                let (can16, nextOff) = simdMemmemBlockStep(n, nl, off, 16);
+                if (can16) {
+                    let m = (simdLoadStr(hay, off) ==~ vFirst) & (simdLoadStr(hay, off + lastDelta) ==~ vLast);
+                    if (any(m)) {
+                        let foundIn16 = for (bits = bitmask(m)) {
+                            if (bits != 0) {
+                                let (bitIdx, remMask) = simdDrainMask64Step(bits);
+                                let cand = off + bitIdx;
+                                if (strEqStrMiddle(hay, cand, needle, nl)) cand
+                                else continue(remMask)
+                            } else -1
+                        };
+                        if (foundIn16 >= 0) (foundIn16, off)
+                        else continue(nextOff)
+                    } else continue(nextOff)
+                } else (-1, nextOff)
+            };
+            if (hit16 >= 0) hit16
+            else {
+                let tailEnd = maxPos + 1;
+                for (cand = off1) {
+                    let (can1, nextCand) = simdForwardStep(cand, tailEnd, 1);
+                    if (can1) {
+                        if (strByteAt(hay, cand) == firstByte
+                            && strByteAt(hay, cand + lastDelta) == lastByte
+                            && strEqStrMiddle(hay, cand, needle, nl)) cand
+                        else continue(nextCand)
+                    } else -1
+                }
+            }
+        }
+    }
+}
+
+/// High-level hardware-SIMD byte scanning interface (`String`, `Bytes`, `ImmBytes`).
+/// Call directly via dot-syntax UFCS (`src.findByte(pos, 10)`, `src.findAny2(pos, 34, 92)`,
+/// `src.findByteLt(pos, 32)`, `src.skipWhileByte(pos, 32)`, `src.findBytes(pos, "ERROR")`)
+/// instead of hand-writing `U8x16` scan loops.
+pub concept ByteScan a {
+    /// First byte offset `>= start` equal to `byte` (`0..255`), or `-1` if not found.
+    def findByte(src: a, start: Int, byte: Int): Int,
+    /// First byte offset `>= start` equal to `b1` or `b2` (`0..255`), or `-1` if not found.
+    def findAny2(src: a, start: Int, b1: Int, b2: Int): Int,
+    /// First byte offset `>= start` equal to `b1`, `b2`, or `b3` (`0..255`), or `-1` if not found.
+    def findAny3(src: a, start: Int, b1: Int, b2: Int, b3: Int): Int,
+    /// First byte offset `>= start` with unsigned byte value `< bound`, or `-1` if not found.
+    def findByteLt(src: a, start: Int, bound: Int): Int,
+    /// First byte offset `>= start` with unsigned byte value `>= bound`, or `-1` if not found.
+    def findByteGe(src: a, start: Int, bound: Int): Int,
+    /// First byte offset `>= start` NOT equal to `byte`, or `-1` if all remaining bytes equal `byte`.
+    def findNotByte(src: a, start: Int, byte: Int): Int,
+    /// First byte offset `>= start` matching `SimdByteSet` `bs`, or `-1` if not found.
+    def findByteSet(src: a, start: Int, bs: SimdByteSet): Int,
+    /// First byte offset `>= start` NOT matching `SimdByteSet` `bs`, or `-1` if all remaining bytes match `bs`.
+    def findNotByteSet(src: a, start: Int, bs: SimdByteSet): Int,
+    /// Last byte offset `< end` equal to `byte` (`0..255`), or `-1` if not found.
+    def findByteRev(src: a, end: Int, byte: Int): Int,
+    /// First byte offset `>= start` where literal `needle` matches, or `-1` if not found.
+    def findBytes(src: a, start: Int, needle: String): Int,
+    /// Count occurrences of `byte` (`0..255`) in `src`.
+    def countByte(src: a, byte: Int): Int,
+    /// 0-based byte offset of the `nth` (0-based) occurrence of `byte` (`0..255`), or `-1`.
+    def findNthByte(src: a, byte: Int, nth: Int): Int,
+    /// First byte offset `>= clamp(start, 0, len)` NOT equal to `byte`, or `len` if all remaining bytes equal `byte`.
+    def skipWhileByte(src: a, start: Int, byte: Int): Int,
+    /// First byte offset `>= clamp(start, 0, len)` NOT matching `bs`, or `len` if all remaining bytes match `bs`.
+    def skipWhileByteSet(src: a, start: Int, bs: SimdByteSet): Int
+}
+
+instance ByteScan String {
+    def findByte(s, start, byte) = strFindByte(s, start, byte)
+    def findAny2(s, start, b1, b2) = strFindAny2(s, start, b1, b2)
+    def findAny3(s, start, b1, b2, b3) = strFindAny3(s, start, b1, b2, b3)
+    def findByteLt(s, start, bound) = strFindByteLt(s, start, bound)
+    def findByteGe(s, start, bound) = strFindByteGe(s, start, bound)
+    def findNotByte(s, start, byte) = strFindNotByte(s, start, byte)
+    def findByteSet(s, start, bs) = strFindByteSet16(s, start, bs)
+    def findNotByteSet(s, start, bs) = strFindNotByteSet16(s, start, bs)
+    def findByteRev(s, end, byte) = strFindByteRev(s, end, byte)
+    def findBytes(s, start, needle) = strFindBytes(s, start, needle)
+    def countByte(s, byte) = strCountByte(s, byte)
+    def findNthByte(s, byte, nth) = strFindNthByte(s, byte, nth)
+    def skipWhileByte(s, start, byte) = {
+        let r = strFindNotByte(s, start, byte);
+        if (r < 0) strLen(s) else r
+    }
+    def skipWhileByteSet(s, start, bs) = {
+        let r = strFindNotByteSet16(s, start, bs);
+        if (r < 0) strLen(s) else r
+    }
+}
+
+instance ByteScan Bytes {
+    def findByte(b, start, byte) = bytesFindByte(b, start, byte)
+    def findAny2(b, start, b1, b2) = bytesWithPtr(b, (p, n) -> simdFindAny2Ptr(p, n, start, b1, b2))
+    def findAny3(b, start, b1, b2, b3) = bytesWithPtr(b, (p, n) -> simdFindAny3Ptr(p, n, start, b1, b2, b3))
+    def findByteLt(b, start, bound) = bytesWithPtr(b, (p, n) -> simdFindByteLtPtr(p, n, start, bound))
+    def findByteGe(b, start, bound) = bytesWithPtr(b, (p, n) -> simdFindByteGePtr(p, n, start, bound))
+    def findNotByte(b, start, byte) = bytesWithPtr(b, (p, n) -> simdFindNotBytePtr(p, n, start, byte))
+    def findByteSet(b, start, bs) = bytesFindByteSet16(b, start, bs)
+    def findNotByteSet(b, start, bs) = bytesWithPtr(b, (p, n) -> simdFindNotByteSet16Ptr(p, n, start, bs))
+    def findByteRev(b, end, byte) = bytesWithPtr(b, (p, n) -> simdFindByteRevPtr(p, n, end, byte))
+    def findBytes(b, start, needle) = bytesWithPtr(b, (p, n) -> simdFindBytesPtr(p, n, start, needle))
+    def countByte(b, byte) = bytesCountByte(b, byte)
+    def findNthByte(b, byte, nth) = bytesFindNthByte(b, byte, nth)
+    def skipWhileByte(b, start, byte) = {
+        let r = bytesWithPtr(b, (p, n) -> simdFindNotBytePtr(p, n, start, byte));
+        if (r < 0) bytesLen(b) else r
+    }
+    def skipWhileByteSet(b, start, bs) = {
+        let r = bytesWithPtr(b, (p, n) -> simdFindNotByteSet16Ptr(p, n, start, bs));
+        if (r < 0) bytesLen(b) else r
+    }
+}
+
+instance ByteScan ImmBytes {
+    def findByte(b, start, byte) = immBytesFindByte(b, start, byte)
+    def findAny2(b, start, b1, b2) = __immBytesWithReadPtr(b, (p, n) -> simdFindAny2Ptr(p, n, start, b1, b2))
+    def findAny3(b, start, b1, b2, b3) = __immBytesWithReadPtr(b, (p, n) -> simdFindAny3Ptr(p, n, start, b1, b2, b3))
+    def findByteLt(b, start, bound) = __immBytesWithReadPtr(b, (p, n) -> simdFindByteLtPtr(p, n, start, bound))
+    def findByteGe(b, start, bound) = __immBytesWithReadPtr(b, (p, n) -> simdFindByteGePtr(p, n, start, bound))
+    def findNotByte(b, start, byte) = __immBytesWithReadPtr(b, (p, n) -> simdFindNotBytePtr(p, n, start, byte))
+    def findByteSet(b, start, bs) = immBytesFindByteSet16(b, start, bs)
+    def findNotByteSet(b, start, bs) = __immBytesWithReadPtr(b, (p, n) -> simdFindNotByteSet16Ptr(p, n, start, bs))
+    def findByteRev(b, end, byte) = __immBytesWithReadPtr(b, (p, n) -> simdFindByteRevPtr(p, n, end, byte))
+    def findBytes(b, start, needle) = __immBytesWithReadPtr(b, (p, n) -> simdFindBytesPtr(p, n, start, needle))
+    def countByte(b, byte) = immBytesCountByte(b, byte)
+    def findNthByte(b, byte, nth) = immBytesFindNthByte(b, byte, nth)
+    def skipWhileByte(b, start, byte) = {
+        let r = __immBytesWithReadPtr(b, (p, n) -> simdFindNotBytePtr(p, n, start, byte));
+        if (r < 0) immBytesLen(b) else r
+    }
+    def skipWhileByteSet(b, start, bs) = {
+        let r = __immBytesWithReadPtr(b, (p, n) -> simdFindNotByteSet16Ptr(p, n, start, bs));
+        if (r < 0) immBytesLen(b) else r
+    }
+}

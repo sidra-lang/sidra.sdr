@@ -18967,7 +18967,9 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
         # 2. Negative mutants reusing exact production contracts (strictly mutating body after `\n= `, preserving contract header verbatim)
         def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
             block = extract_prod_fn(prod_src, fn_name)
-            eq_idx = block.index("\n= ")
+            m_eq = re.search(r"\n[ \t]*= ", block)
+            assert m_eq is not None, f"body separator not found in {fn_name}:\n{block}"
+            eq_idx = m_eq.start()
             contract_hdr = block[:eq_idx]
             body_part = block[eq_idx:]
             assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
@@ -19012,6 +19014,29 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             ("mut_nth_step_drop_seen", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "seen + blockCount", "blockCount")),
             ("mut_nth_step_bad_rank", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "(true, rem, relOff, seen)", "(true, nth, relOff, seen)")),
             ("mut_nth_step_bad_adv", "simdFindNthStep", make_mutant(simd_src, "simdFindNthStep", "relOff + width", "relOff + 1")),
+            # Wave 1 ByteScan kernels: cursor clamp, forward step, 4x16 first/last select, 64-bit drain, reverse step, U8 threshold, any3 normalizer, memmem window & dual-load step
+            ("mut_clamp_neg", "simdClampCursor", make_mutant(simd_src, "simdClampCursor", "if (pos <= 0) 0", "if (pos <= 0) -1")),
+            ("mut_clamp_hi", "simdClampCursor", make_mutant(simd_src, "simdClampCursor", "else if (pos >= len) len", "else if (pos > len) pos")),
+            ("mut_fwd_step_skip65", "simdForwardStep", make_mutant(simd_src, "simdForwardStep", "(true, off + width)", "(true, off + width + 1)", "use std.bytes.bytesRangeValid")),
+            ("mut_fwd_step_strict_lt", "simdForwardStep", make_mutant(simd_src, "simdForwardStep", "if (off <= len - width)", "if (off < len - width)", "use std.bytes.bytesRangeValid")),
+            ("mut_sel_first_plus1", "simdSelectFirst4x16", make_mutant(simd_src, "simdSelectFirst4x16", "else trailingZeros(p64)", "else trailingZeros(p64) + 1", "use std.bits.trailingZeros\nuse std.simd.simdPack4U16ToI64")),
+            ("mut_sel_first_zero", "simdSelectFirst4x16", make_mutant(simd_src, "simdSelectFirst4x16", "if (p64 == 0) -1", "if (p64 == 0) 0", "use std.bits.trailingZeros\nuse std.simd.simdPack4U16ToI64")),
+            ("mut_sel_last_off1", "simdSelectLast4x16", make_mutant(simd_src, "simdSelectLast4x16", "63 - leadingZeros(p64)", "62 - leadingZeros(p64)", "use std.bits.leadingZeros\nuse std.simd.simdPack4U16ToI64")),
+            ("mut_sel_last_tz", "simdSelectLast4x16", make_mutant(simd_src, "simdSelectLast4x16", "63 - leadingZeros(p64)", "trailingZeros(p64)", "use std.bits.{leadingZeros, trailingZeros}\nuse std.simd.simdPack4U16ToI64")),
+            ("mut_drain64_zero_rem", "simdDrainMask64Step", make_mutant(simd_src, "simdDrainMask64Step", "bits & (bits - 1)", "0", "use std.bits.{popCount, trailingZeros}")),
+            ("mut_drain64_plus1", "simdDrainMask64Step", make_mutant(simd_src, "simdDrainMask64Step", "trailingZeros(bits)", "trailingZeros(bits) + 1", "use std.bits.{popCount, trailingZeros}")),
+            ("mut_rev_strict_gt", "simdRevStepBase", make_mutant(simd_src, "simdRevStepBase", "if (curEnd >= width)", "if (curEnd > width)")),
+            ("mut_rev_plus1", "simdRevStepBase", make_mutant(simd_src, "simdRevStepBase", "(true, curEnd - width)", "(true, curEnd - width + 1)")),
+            ("mut_thresh_zero", "simdThresholdClass", make_mutant(simd_src, "simdThresholdClass", "if (bound <= 0)", "if (bound < 0)")),
+            ("mut_thresh_255", "simdThresholdClass", make_mutant(simd_src, "simdThresholdClass", "else if (bound > 255)", "else if (bound >= 255)")),
+            ("mut_norm3_drop_b3", "simdNormalizeAny3", make_mutant(simd_src, "simdNormalizeAny3", "else if (d3) (2, b1, b3, 0)", "else if (d3) (1, b1, 0, 0)")),
+            ("mut_norm3_no_dedup", "simdNormalizeAny3", make_mutant(simd_src, "simdNormalizeAny3", "let d2 = v2 && b2 != b1;", "let d2 = v2;")),
+            ("mut_memmem_plan_oob", "simdMemmemPlan", make_mutant(simd_src, "simdMemmemPlan", "if (needleLen < 0 || start > hayLen)", "if (needleLen < 0)", "use std.simd.simdClampCursor")),
+            ("mut_memmem_plan_shift0", "simdMemmemPlan", make_mutant(simd_src, "simdMemmemPlan", "(0, s0, s0)", "(0, hayLen, hayLen)", "use std.simd.simdClampCursor")),
+            ("mut_memmem_plan_shift1", "simdMemmemPlan", make_mutant(simd_src, "simdMemmemPlan", "(1, s0, hayLen - 1)", "(1, hayLen - 1, hayLen - 1)", "use std.simd.simdClampCursor")),
+            ("mut_memmem_plan_shift2", "simdMemmemPlan", make_mutant(simd_src, "simdMemmemPlan", "(2, s0, hayLen - needleLen)", "(2, hayLen - needleLen, hayLen - needleLen)", "use std.simd.simdClampCursor")),
+            ("mut_memmem_blk_oob", "simdMemmemBlockValid", make_mutant(simd_src, "simdMemmemBlockValid", "(blockWidth - 1) <= (hayLen - needleLen) - off", "(blockWidth - 2) <= (hayLen - needleLen) - off", "use std.bytes.bytesRangeValid")),
+            ("mut_memmem_step_skip", "simdMemmemBlockStep", make_mutant(simd_src, "simdMemmemBlockStep", "(true, off + blockWidth)", "(true, off + blockWidth + 1)", "use std.bytes.bytesRangeValid\nuse std.simd.simdMemmemBlockValid")),
             # Core -Oz inline budget & dev tailrec lowering: compact overriding sizeOnly, constant cost 1, enabling WasmGC -Oz joinrec
             ("mut_dir_max_cost_compact_override", "coEffectiveDirMaxCost", make_mutant(core_src, "coEffectiveDirMaxCost", "= if (isSizeOnly) 2 else if (isCompact) 8 else maxCostNonCompact", "= if (isCompact) 8 else if (isSizeOnly) 2 else maxCostNonCompact")),
             ("mut_dir_inline_const_cost_1", "coDirInlineBudgetAllows", make_mutant(core_src, "coDirInlineBudgetAllows", "= coInlineBudgetAllows(\n    cost,", "= coInlineBudgetAllows(\n    1,", co_budget_prefix)),
