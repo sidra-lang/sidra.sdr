@@ -559,14 +559,15 @@ assert r.returncode != 0 and "error[verify]" in combined_b and "0 unknown" in co
 digits_mut = tmp_dir / "digits_mut.sdr"
 digits_mut.write_text("""
 pub verified def bytesPosDecimalDigits(mag: Int): Int
-    requires mag >= 1
     ensures r ->
-        1 <= r && r <= 19
-        && ((mag < 10) <==> r == 1)
+        0 <= r && r <= 19
+        && ((mag <= 0) <==> r == 0)
+        && ((mag >= 1 && mag < 10) <==> r == 1)
         && ((mag >= 10 && mag < 100) <==> r == 2)
         && ((mag >= 100 && mag < 1000) <==> r == 3)
         && ((mag >= 1000 && mag < 10000) <==> r == 4)
-= if (mag < 10000) {
+= if (mag <= 0) 0
+  else if (mag < 10000) {
     if (mag < 100) { if (mag < 11) 1 else 2 }
     else { if (mag < 1000) 3 else 4 }
   } else 5
