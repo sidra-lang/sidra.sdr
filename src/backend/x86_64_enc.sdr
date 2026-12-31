@@ -1,0 +1,682 @@
+// Pure Sidra x86_64 Machine Code Encoder (`backend.x86_64_enc`)
+//
+// Provides Z3-verified x86_64 REX/ModRM/SIB/displacement encoding kernels and
+// baseline x86_64 + SSE2 scalar instruction emitters invoked directly by
+// `backend.x86_64_codegen` (zero orphan kernels).
+
+use std.vec.{Vec, vecPush as push, vecSet as set}
+
+// ============================================================================
+// 1. x86_64 Register & Condition Code Constants
+// ============================================================================
+
+pub def regRax(): Int = 0
+pub def regRcx(): Int = 1
+pub def regRdx(): Int = 2
+pub def regRbx(): Int = 3
+pub def regRsp(): Int = 4
+pub def regRbp(): Int = 5
+pub def regRsi(): Int = 6
+pub def regRdi(): Int = 7
+pub def regR8(): Int = 8
+pub def regR9(): Int = 9
+pub def regR10(): Int = 10
+pub def regR11(): Int = 11
+
+pub def x64Scratch0(): Int = 10 // r10 (never an arg/ret/div/shift reg)
+pub def x64Scratch1(): Int = 11 // r11 (never an arg/ret/div/shift reg)
+pub def x64FpScratch0(): Int = 14 // xmm14
+pub def x64FpScratch1(): Int = 15 // xmm15
+
+// x86_64 condition code low nibbles (for Jcc 0x70+cc / 0x0F 0x80+cc, SETcc 0x0F 0x90+cc, CMOVcc 0x0F 0x40+cc)
+pub def x64CcB(): Int = 2 // CF=1 (unsigned <)
+pub def x64CcAe(): Int = 3 // CF=0 (unsigned >=)
+pub def x64CcE(): Int = 4 // ZF=1 (==)
+pub def x64CcNe(): Int = 5 // ZF=0 (!=)
+pub def x64CcBe(): Int = 6 // CF=1 || ZF=1 (unsigned <=)
+pub def x64CcA(): Int = 7 // CF=0 && ZF=0 (unsigned >)
+pub def x64CcS(): Int = 8 // SF=1 (sign / negative)
+pub def x64CcNs(): Int = 9 // SF=0 (non-negative)
+pub def x64CcP(): Int = 10 // PF=1 (parity / NaN)
+pub def x64CcNp(): Int = 11 // PF=0 (not parity / ordered)
+pub def x64CcL(): Int = 12 // SF!=OF (signed <)
+pub def x64CcGe(): Int = 13 // SF==OF (signed >=)
+pub def x64CcLe(): Int = 14 // ZF=1 || SF!=OF (signed <=)
+pub def x64CcG(): Int = 15 // ZF=0 && SF==OF (signed >)
+
+// ============================================================================
+// 2. Verified x86_64 Binary Encoding Kernels
+// ============================================================================
+
+/// Round `n` up to a 16-byte multiple (SysV AMD64 stack frame alignment invariant).
+pub verified def x64Align16(n: Int): Int
+  requires 0 <= n && n <= 1073741824
+  ensures r -> r >= n && (r & 15) == 0 && (r - n) < 16
+= (n + 15) & (0 - 16)
+
+/// Verified x86_64 REX prefix byte (`0x40 | W<<3 | R<<2 | X<<1 | B`).
+pub verified def x64RexByte(w: Bool, r: Bool, x: Bool, b: Bool): Int
+  ensures rex ->
+  64 <= rex && rex <= 79
+  && ((rex >>> 4) == 4)
+  && (((rex >>> 3) & 1) == (if (w) 1 else 0))
+  && (((rex >>> 2) & 1) == (if (r) 1 else 0))
+  && (((rex >>> 1) & 1) == (if (x) 1 else 0))
+  && ((rex & 1) == (if (b) 1 else 0))
+  = 64
+  | (if (w) 8 else 0)
+  | (if (r) 4 else 0)
+  | (if (x) 2 else 0)
+  | (if (b) 1 else 0)
+
+/// Verified x86_64 ModR/M byte (`mod[7:6] | reg[5:3] | rm[2:0]`).
+pub verified def x64ModRmByte(modBits: Int, reg: Int, rm: Int): Int
+  requires 0 <= modBits && modBits <= 3
+  requires 0 <= reg && reg <= 15
+  requires 0 <= rm && rm <= 15
+  ensures b ->
+  0 <= b && b <= 255
+  && ((b >>> 6) == modBits)
+  && (((b >>> 3) & 7) == (reg & 7))
+  && ((b & 7) == (rm & 7))
+  = (modBits << 6) | ((reg & 7) << 3) | (rm & 7)
+
+/// Verified x86_64 SIB byte (`scale[7:6] | index[5:3] | base[2:0]`).
+pub verified def x64SibByte(scale: Int, index: Int, base: Int): Int
+  requires 0 <= scale && scale <= 3
+  requires 0 <= index && index <= 15
+  requires 0 <= base && base <= 15
+  ensures b ->
+  0 <= b && b <= 255
+  && ((b >>> 6) == scale)
+  && (((b >>> 3) & 7) == (index & 7))
+  && ((b & 7) == (base & 7))
+  = (scale << 6) | ((index & 7) << 3) | (base & 7)
+
+/// Verified predicate for whether a REX prefix byte must be emitted.
+/// Enforces the x86_64 byte-register rule: registers 4..7 (`spl`/`bpl`/`sil`/`dil`)
+/// require an explicit REX prefix (`0x40`) so they do not decode as `ah`/`ch`/`dh`/`bh`.
+pub verified def x64NeedsRex(w: Bool, reg: Int, rm: Int, isByteReg: Bool): Bool
+  requires 0 <= reg && reg <= 15
+  requires 0 <= rm && rm <= 15
+  ensures need ->
+  (w ==> need)
+  && ((reg >= 8 || rm >= 8) ==> need)
+  && ((isByteReg && (reg >= 4 || rm >= 4)) ==> need)
+  && (need <==> (w || reg >= 8 || rm >= 8 || (isByteReg && (reg >= 4 || rm >= 4))))
+  = w || reg >= 8 || rm >= 8 || (isByteReg && (reg >= 4 || rm >= 4))
+
+pub data X64MemModPlan {
+  xmmpMod: Int,
+  xmmpNeedsSib: Bool,
+  xmmpDispBytes: Int,
+} : Eq
+
+/// Verified x86_64 `[base + disp]` ModRM/SIB/displacement encoding plan.
+/// Enforces both mandatory x86_64 addressing-mode edge rules:
+///   1. `baseLow3 == 4` (`RSP`/`R12`) ALWAYS requires a SIB byte (`0x24`).
+///   2. `baseLow3 == 5` (`RBP`/`R13`) NEVER uses `mod == 0` (which encodes `[RIP + disp32]`);
+///      `disp == 0` uses `mod == 1` with 1-byte `0x00` displacement.
+pub verified def x64PlanMemMod(baseLow3: Int, disp: Int): X64MemModPlan
+  requires 0 <= baseLow3 && baseLow3 <= 7
+  requires -2147483648 <= disp && disp <= 2147483647
+  ensures p ->
+  (p.xmmpNeedsSib <==> (baseLow3 == 4))
+  && (!(p.xmmpMod == 0 && baseLow3 == 5))
+  && ((disp == 0 && baseLow3 != 5) <==> (p.xmmpMod == 0 && p.xmmpDispBytes == 0))
+  && (((disp != 0 || baseLow3 == 5) && -128 <= disp && disp <= 127) <==> (p.xmmpMod == 1 && p.xmmpDispBytes == 1))
+  && ((disp < -128 || disp > 127) <==> (p.xmmpMod == 2 && p.xmmpDispBytes == 4))
+  = {
+    let needsSib = baseLow3 == 4;
+    if (disp == 0 && baseLow3 != 5) {
+      X64MemModPlan { xmmpMod: 0, xmmpNeedsSib: needsSib, xmmpDispBytes: 0 }
+    } else if (-128 <= disp && disp <= 127) {
+      X64MemModPlan { xmmpMod: 1, xmmpNeedsSib: needsSib, xmmpDispBytes: 1 }
+    } else {
+      X64MemModPlan { xmmpMod: 2, xmmpNeedsSib: needsSib, xmmpDispBytes: 4 }
+    }
+  }
+
+/// Verified SysV AMD64 GP argument index (`0..5`) -> physical register number (`rdi, rsi, rdx, rcx, r8, r9`).
+pub verified def x64SysVGpArgReg(idx: Int): Int
+  requires 0 <= idx && idx <= 5
+  ensures r ->
+  ((idx == 0) <==> (r == 7))
+  && ((idx == 1) <==> (r == 6))
+  && ((idx == 2) <==> (r == 2))
+  && ((idx == 3) <==> (r == 1))
+  && ((idx == 4) <==> (r == 8))
+  && ((idx == 5) <==> (r == 9))
+  = if (idx == 0) 7
+  else if (idx == 1) 6
+  else if (idx == 2) 2
+  else if (idx == 3) 1
+  else if (idx == 4) 8
+  else 9
+
+/// Verified SysV AMD64 call-site stack alignment invariant:
+/// given caller `RSP % 16 == 0`, `CALL` pushes 8B retaddr (`RSP % 16 == 8`),
+/// `push rbp` aligns `RSP % 16 == 0`, and `sub rsp, frameBytes` preserves `RSP % 16 == 0`
+/// iff `frameBytes % 16 == 0`.
+pub verified def x64FramePreservesAlign16(frameBytes: Int): Bool
+  requires 0 <= frameBytes && frameBytes <= 1073741824
+  ensures ok -> (ok <==> ((frameBytes & 15) == 0))
+= ((8 + 8 + frameBytes) & 15) == 0
+
+// ============================================================================
+// 3. Low-Level Byte Emission Helpers
+// ============================================================================
+
+def emitB(code: Vec Int, b: Int): Void = code.push(b & 255)
+
+def emitI32Le(code: Vec Int, v: Int): Void = {
+  emitB(code, v & 255);
+  emitB(code, (v >>> 8) & 255);
+  emitB(code, (v >>> 16) & 255);
+  emitB(code, (v >>> 24) & 255)
+}
+
+def emitI64Le(code: Vec Int, v: Int): Void = {
+  emitI32Le(code, v & 4294967295);
+  emitI32Le(code, (v >>> 32) & 4294967295)
+}
+
+pub def patchRel32(code: Vec Int, patchOff: Int, delta: Int): Void = {
+  code.set(patchOff, delta & 255);
+  code.set(patchOff + 1, (delta >>> 8) & 255);
+  code.set(patchOff + 2, (delta >>> 16) & 255);
+  code.set(patchOff + 3, (delta >>> 24) & 255)
+}
+
+def emitOptRex(code: Vec Int, w: Bool, reg: Int, rm: Int, isByteReg: Bool): Void =
+  if (x64NeedsRex(w, reg, rm, isByteReg)) {
+    emitB(code, x64RexByte(w, reg >= 8, false, rm >= 8))
+  }
+
+def emitMemModRm(code: Vec Int, reg: Int, base: Int, disp: Int): Void = {
+  let pl = x64PlanMemMod(base & 7, disp);
+  emitB(code, x64ModRmByte(pl.xmmpMod, reg, base));
+  if (pl.xmmpNeedsSib) {
+    emitB(code, x64SibByte(0, 4, 4)) // scale=0, index=none(4), base=rsp/r12(4) -> 0x24
+  };
+  if (pl.xmmpDispBytes == 1) emitB(code, disp & 255)
+  else if (pl.xmmpDispBytes == 4) emitI32Le(code, disp)
+}
+
+// ============================================================================
+// 4. GP Instructions (Prologue, Moves, Loads, Stores, ALU, Shifts, Control Flow)
+// ============================================================================
+
+pub def emitPush(code: Vec Int, r: Int): Void = {
+  if (r >= 8) emitB(code, x64RexByte(false, false, false, true));
+  emitB(code, 80 + (r & 7))
+}
+
+pub def emitPop(code: Vec Int, r: Int): Void = {
+  if (r >= 8) emitB(code, x64RexByte(false, false, false, true));
+  emitB(code, 88 + (r & 7))
+}
+
+pub def emitRet(code: Vec Int): Void = emitB(code, 195) // 0xC3
+pub def emitUd2(code: Vec Int): Void = { emitB(code, 15); emitB(code, 11) } // 0F 0B
+pub def emitCqo(code: Vec Int): Void = { emitB(code, 72); emitB(code, 153) } // 48 99
+pub def emitCdq(code: Vec Int): Void = emitB(code, 153) // 99
+
+pub def emitMovRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 137); // 0x89 MOV r/m, r
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitXorRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 49); // 0x31 XOR r/m, r
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitMovImm64(code: Vec Int, dst: Int, imm: Int): Void =
+  if (imm == 0) {
+    emitXorRR(code, false, dst, dst)
+  } else if (imm > 0 && imm <= 2147483647) {
+    if (dst >= 8) emitB(code, x64RexByte(false, false, false, true));
+    emitB(code, 184 + (dst & 7)); // 0xB8 + rd (zero-extends to 64-bit)
+    emitI32Le(code, imm)
+  } else if (imm >= -2147483648 && imm < 0) {
+    emitB(code, x64RexByte(true, false, false, dst >= 8));
+    emitB(code, 199); // 0xC7 /0 (sign-extends imm32 to 64-bit)
+    emitB(code, x64ModRmByte(3, 0, dst));
+    emitI32Le(code, imm)
+  } else {
+    emitB(code, x64RexByte(true, false, false, dst >= 8));
+    emitB(code, 184 + (dst & 7)); // REX.W + 0xB8 + rd (movabs imm64)
+    emitI64Le(code, imm)
+  }
+
+pub def emitLeaMem(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, base >= 8));
+  emitB(code, 141); // 0x8D LEA r64, m
+  emitMemModRm(code, dst, base, disp)
+}
+
+/// Emit `lea dst, [rip + 0]` and return the byte offset of the 4-byte `disp32` (for `R_X86_64_PC32`, addend -4).
+pub def emitLeaRipRel(code: Vec Int, dst: Int): Int = {
+  emitB(code, x64RexByte(true, dst >= 8, false, false));
+  emitB(code, 141); // 0x8D
+  emitB(code, x64ModRmByte(0, dst, 5)); // mod=0, rm=5 -> [RIP + disp32]
+  let dispOff = code.len();
+  emitI32Le(code, 0);
+  dispOff
+}
+
+/// Emit `mov dst, qword ptr [rip + 0]` and return the byte offset of `disp32` (for `R_X86_64_GOTPCREL`, addend -4).
+pub def emitMovRipRel(code: Vec Int, dst: Int): Int = {
+  emitB(code, x64RexByte(true, dst >= 8, false, false));
+  emitB(code, 139); // 0x8B
+  emitB(code, x64ModRmByte(0, dst, 5));
+  let dispOff = code.len();
+  emitI32Le(code, 0);
+  dispOff
+}
+
+pub def emitLoadMem64(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, base >= 8));
+  emitB(code, 139); // 0x8B
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem32U(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitOptRex(code, false, dst, base, false);
+  emitB(code, 139); // 0x8B (zero-extends to 64-bit)
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem32S(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, base >= 8));
+  emitB(code, 99); // 0x63 MOVSXD
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem16U(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitOptRex(code, false, dst, base, false);
+  emitB(code, 15);
+  emitB(code, 183); // 0F B7 MOVZX r32, m16
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem16S(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, base >= 8));
+  emitB(code, 15);
+  emitB(code, 191); // 0F BF MOVSX r64, m16
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem8U(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitOptRex(code, false, dst, base, false);
+  emitB(code, 15);
+  emitB(code, 182); // 0F B6 MOVZX r32, m8
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitLoadMem8S(code: Vec Int, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, base >= 8));
+  emitB(code, 15);
+  emitB(code, 190); // 0F BE MOVSX r64, m8
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitStoreMem64(code: Vec Int, src: Int, base: Int, disp: Int): Void = {
+  emitB(code, x64RexByte(true, src >= 8, false, base >= 8));
+  emitB(code, 137); // 0x89
+  emitMemModRm(code, src, base, disp)
+}
+
+pub def emitStoreMem32(code: Vec Int, src: Int, base: Int, disp: Int): Void = {
+  emitOptRex(code, false, src, base, false);
+  emitB(code, 137); // 0x89
+  emitMemModRm(code, src, base, disp)
+}
+
+pub def emitStoreMem16(code: Vec Int, src: Int, base: Int, disp: Int): Void = {
+  emitB(code, 102); // 0x66
+  emitOptRex(code, false, src, base, false);
+  emitB(code, 137); // 0x89
+  emitMemModRm(code, src, base, disp)
+}
+
+pub def emitStoreMem8(code: Vec Int, src: Int, base: Int, disp: Int): Void = {
+  if (x64NeedsRex(false, src, base, src >= 4 && src <= 7)) {
+    emitB(code, x64RexByte(false, src >= 8, false, base >= 8))
+  };
+  emitB(code, 136); // 0x88
+  emitMemModRm(code, src, base, disp)
+}
+
+pub def emitAddRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 1); // 0x01
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitSubRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 41); // 0x29
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitAndRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 33); // 0x21
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitOrRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, src, dst, false);
+  emitB(code, 9); // 0x09
+  emitB(code, x64ModRmByte(3, src, dst))
+}
+
+pub def emitImulRR(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 175); // 0F AF IMUL r, r/m
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitAluRImm(code: Vec Int, is64: Bool, subOp: Int, dst: Int, imm: Int): Void = {
+  emitOptRex(code, is64, 0, dst, false);
+  if (-128 <= imm && imm <= 127) {
+    emitB(code, 131); // 0x83 /subOp imm8
+    emitB(code, x64ModRmByte(3, subOp, dst));
+    emitB(code, imm & 255)
+  } else {
+    emitB(code, 129); // 0x81 /subOp imm32
+    emitB(code, x64ModRmByte(3, subOp, dst));
+    emitI32Le(code, imm)
+  }
+}
+
+pub def emitAddRImm(code: Vec Int, is64: Bool, dst: Int, imm: Int): Void = emitAluRImm(code, is64, 0, dst, imm)
+pub def emitSubRImm(code: Vec Int, is64: Bool, dst: Int, imm: Int): Void = emitAluRImm(code, is64, 5, dst, imm)
+pub def emitXorRImm(code: Vec Int, is64: Bool, dst: Int, imm: Int): Void = emitAluRImm(code, is64, 6, dst, imm)
+pub def emitCmpRImm(code: Vec Int, is64: Bool, dst: Int, imm: Int): Void = emitAluRImm(code, is64, 7, dst, imm)
+
+pub def emitCmpRR(code: Vec Int, is64: Bool, lhs: Int, rhs: Int): Void = {
+  emitOptRex(code, is64, rhs, lhs, false);
+  emitB(code, 57); // 0x39 CMP r/m, r (lhs - rhs)
+  emitB(code, x64ModRmByte(3, rhs, lhs))
+}
+
+pub def emitTestRR(code: Vec Int, is64: Bool, lhs: Int, rhs: Int): Void = {
+  emitOptRex(code, is64, rhs, lhs, false);
+  emitB(code, 133); // 0x85 TEST r/m, r
+  emitB(code, x64ModRmByte(3, rhs, lhs))
+}
+
+pub def emitNegR(code: Vec Int, is64: Bool, dst: Int): Void = {
+  emitOptRex(code, is64, 0, dst, false);
+  emitB(code, 247); // 0xF7 /3
+  emitB(code, x64ModRmByte(3, 3, dst))
+}
+
+pub def emitNotR(code: Vec Int, is64: Bool, dst: Int): Void = {
+  emitOptRex(code, is64, 0, dst, false);
+  emitB(code, 247); // 0xF7 /2
+  emitB(code, x64ModRmByte(3, 2, dst))
+}
+
+pub def emitIdivR(code: Vec Int, is64: Bool, divisor: Int): Void = {
+  emitOptRex(code, is64, 0, divisor, false);
+  emitB(code, 247); // 0xF7 /7
+  emitB(code, x64ModRmByte(3, 7, divisor))
+}
+
+pub def emitDivR(code: Vec Int, is64: Bool, divisor: Int): Void = {
+  emitOptRex(code, is64, 0, divisor, false);
+  emitB(code, 247); // 0xF7 /6
+  emitB(code, x64ModRmByte(3, 6, divisor))
+}
+
+pub def emitShiftCl(code: Vec Int, is64: Bool, subOp: Int, dst: Int): Void = {
+  emitOptRex(code, is64, 0, dst, false);
+  emitB(code, 211); // 0xD3 /subOp (4=shl, 5=shr, 7=sar)
+  emitB(code, x64ModRmByte(3, subOp, dst))
+}
+
+pub def emitShiftImm(code: Vec Int, is64: Bool, subOp: Int, dst: Int, imm8: Int): Void = {
+  emitOptRex(code, is64, 0, dst, false);
+  emitB(code, 193); // 0xC1 /subOp imm8
+  emitB(code, x64ModRmByte(3, subOp, dst));
+  emitB(code, imm8 & 63)
+}
+
+pub def emitSetCc(code: Vec Int, cc: Int, dst: Int): Void = {
+  if (x64NeedsRex(false, 0, dst, true)) {
+    emitB(code, x64RexByte(false, false, false, dst >= 8))
+  };
+  emitB(code, 15);
+  emitB(code, 144 + (cc & 15)); // 0F 90+cc
+  emitB(code, x64ModRmByte(3, 0, dst))
+}
+
+pub def emitCmovCc(code: Vec Int, is64: Bool, cc: Int, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 64 + (cc & 15)); // 0F 40+cc
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitBsr(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 189); // 0F BD
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitBsf(code: Vec Int, is64: Bool, dst: Int, src: Int): Void = {
+  emitOptRex(code, is64, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 188); // 0F BC
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitMovsxdRR(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, src >= 8));
+  emitB(code, 99); // 0x63
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitMovzx8RR(code: Vec Int, dst: Int, src: Int): Void = {
+  if (x64NeedsRex(false, dst, src, src >= 4 && src <= 7)) {
+    emitB(code, x64RexByte(false, dst >= 8, false, src >= 8))
+  };
+  emitB(code, 15);
+  emitB(code, 182); // 0F B6
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitMovzx16RR(code: Vec Int, dst: Int, src: Int): Void = {
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 183); // 0F B7
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitMovsx8RR(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, src >= 8));
+  emitB(code, 15);
+  emitB(code, 190); // 0F BE
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitMovsx16RR(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, x64RexByte(true, dst >= 8, false, src >= 8));
+  emitB(code, 15);
+  emitB(code, 191); // 0F BF
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+/// Emit `call rel32` and return byte offset of `rel32` (for `R_X86_64_PLT32`, addend -4).
+pub def emitCallRel32(code: Vec Int): Int = {
+  emitB(code, 232); // 0xE8
+  let off = code.len();
+  emitI32Le(code, 0);
+  off
+}
+
+pub def emitCallReg(code: Vec Int, r: Int): Void = {
+  if (r >= 8) emitB(code, x64RexByte(false, false, false, true));
+  emitB(code, 255); // 0xFF /2
+  emitB(code, x64ModRmByte(3, 2, r))
+}
+
+pub def emitJmpRel32(code: Vec Int): Int = {
+  emitB(code, 233); // 0xE9
+  let off = code.len();
+  emitI32Le(code, 0);
+  off
+}
+
+pub def emitJccRel32(code: Vec Int, cc: Int): Int = {
+  emitB(code, 15);
+  emitB(code, 128 + (cc & 15)); // 0F 80+cc
+  let off = code.len();
+  emitI32Le(code, 0);
+  off
+}
+
+pub def emitJmpRel8(code: Vec Int, rel8: Int): Void = {
+  emitB(code, 235); // 0xEB
+  emitB(code, rel8 & 255)
+}
+
+pub def emitJccRel8(code: Vec Int, cc: Int, rel8: Int): Void = {
+  emitB(code, 112 + (cc & 15)); // 0x70+cc
+  emitB(code, rel8 & 255)
+}
+
+/// Patch a short forward jump whose `rel8` byte sits at `rel8Off` to target the current `code.len()`.
+pub def patchShortForward(code: Vec Int, rel8Off: Int): Void =
+  code.set(rel8Off, (code.len() - (rel8Off + 1)) & 255)
+
+pub def emitJmpShortPlaceholder(code: Vec Int): Int = {
+  emitB(code, 235);
+  let off = code.len();
+  emitB(code, 0);
+  off
+}
+
+pub def emitJccShortPlaceholder(code: Vec Int, cc: Int): Int = {
+  emitB(code, 112 + (cc & 15));
+  let off = code.len();
+  emitB(code, 0);
+  off
+}
+
+// ============================================================================
+// 5. SSE2 Scalar Floating-Point Instructions (F64 `sd` / F32 `ss`)
+// ============================================================================
+
+pub def emitLoadFpMem(code: Vec Int, isF64: Bool, dst: Int, base: Int, disp: Int): Void = {
+  emitB(code, if (isF64) 242 else 243); // F2 (sd) / F3 (ss)
+  emitOptRex(code, false, dst, base, false);
+  emitB(code, 15);
+  emitB(code, 16); // 0F 10
+  emitMemModRm(code, dst, base, disp)
+}
+
+pub def emitStoreFpMem(code: Vec Int, isF64: Bool, src: Int, base: Int, disp: Int): Void = {
+  emitB(code, if (isF64) 242 else 243); // F2 (sd) / F3 (ss)
+  emitOptRex(code, false, src, base, false);
+  emitB(code, 15);
+  emitB(code, 17); // 0F 11
+  emitMemModRm(code, src, base, disp)
+}
+
+pub def emitMovXmmRR(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, 102); // 66 0F 28 MOVAPD xmm, xmm (full 128-bit register copy, zero partial stall)
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 40);
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+def emitSseScalarOp(code: Vec Int, isF64: Bool, op2: Int, dst: Int, src: Int): Void = {
+  emitB(code, if (isF64) 242 else 243);
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, op2);
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitAddFp(code: Vec Int, isF64: Bool, dst: Int, src: Int): Void = emitSseScalarOp(code, isF64, 88, dst, src) // 58
+pub def emitSubFp(code: Vec Int, isF64: Bool, dst: Int, src: Int): Void = emitSseScalarOp(code, isF64, 92, dst, src) // 5C
+pub def emitMulFp(code: Vec Int, isF64: Bool, dst: Int, src: Int): Void = emitSseScalarOp(code, isF64, 89, dst, src) // 59
+pub def emitDivFp(code: Vec Int, isF64: Bool, dst: Int, src: Int): Void = emitSseScalarOp(code, isF64, 94, dst, src) // 5E
+pub def emitSqrtFp(code: Vec Int, isF64: Bool, dst: Int, src: Int): Void = emitSseScalarOp(code, isF64, 81, dst, src) // 51
+
+pub def emitUcomiFp(code: Vec Int, isF64: Bool, lhs: Int, rhs: Int): Void = {
+  if (isF64) emitB(code, 102); // 66 0F 2E (ucomisd) / 0F 2E (ucomiss)
+  emitOptRex(code, false, lhs, rhs, false);
+  emitB(code, 15);
+  emitB(code, 46); // 0x2E
+  emitB(code, x64ModRmByte(3, lhs, rhs))
+}
+
+pub def emitXorpd(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, 102);
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 87); // 0x57
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitAndpd(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, 102);
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 84); // 0x54
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitOrpd(code: Vec Int, dst: Int, src: Int): Void = {
+  emitB(code, 102);
+  emitOptRex(code, false, dst, src, false);
+  emitB(code, 15);
+  emitB(code, 86); // 0x56
+  emitB(code, x64ModRmByte(3, dst, src))
+}
+
+pub def emitCvtsi2Fp(code: Vec Int, isF64: Bool, isInt64: Bool, dstXmm: Int, srcGp: Int): Void = {
+  emitB(code, if (isF64) 242 else 243);
+  emitOptRex(code, isInt64, dstXmm, srcGp, false);
+  emitB(code, 15);
+  emitB(code, 42); // 0x2A
+  emitB(code, x64ModRmByte(3, dstXmm, srcGp))
+}
+
+pub def emitCvttFp2si(code: Vec Int, isF64: Bool, isInt64: Bool, dstGp: Int, srcXmm: Int): Void = {
+  emitB(code, if (isF64) 242 else 243);
+  emitOptRex(code, isInt64, dstGp, srcXmm, false);
+  emitB(code, 15);
+  emitB(code, 44); // 0x2C
+  emitB(code, x64ModRmByte(3, dstGp, srcXmm))
+}
+
+pub def emitCvtsd2ss(code: Vec Int, dst: Int, src: Int): Void = emitSseScalarOp(code, true, 90, dst, src) // F2 0F 5A
+pub def emitCvtss2sd(code: Vec Int, dst: Int, src: Int): Void = emitSseScalarOp(code, false, 90, dst, src) // F3 0F 5A
+
+pub def emitMovGpToXmm(code: Vec Int, is64: Bool, dstXmm: Int, srcGp: Int): Void = {
+  emitB(code, 102); // 0x66
+  emitOptRex(code, is64, dstXmm, srcGp, false);
+  emitB(code, 15);
+  emitB(code, 110); // 0x6E
+  emitB(code, x64ModRmByte(3, dstXmm, srcGp))
+}
+
+pub def emitMovXmmToGp(code: Vec Int, is64: Bool, dstGp: Int, srcXmm: Int): Void = {
+  emitB(code, 102); // 0x66
+  emitOptRex(code, is64, srcXmm, dstGp, false);
+  emitB(code, 15);
+  emitB(code, 126); // 0x7E
+  emitB(code, x64ModRmByte(3, srcXmm, dstGp))
+}
