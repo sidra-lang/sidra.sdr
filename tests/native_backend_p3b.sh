@@ -756,7 +756,6 @@ extern "c_s12" def cS12(x: S12, k: Int32): S12
 extern "c_s16_sret_mixed" def cS16SretMixed(d: Float, k: Int, inp: S16, m: Int): S16
 extern "c_s24_sret_many" def cS24SretMany(a: Int, b: Float, inp: S24, c: Int, d: Float): S24
 extern "c_cell_out_s16" def cCellOutS16(a: Int, b: Float, out: Cell S16): Void
-extern "c_check_win64_indirect_align" def cCheckWin64IndirectAlign(a: S24, b: S24, c: S16, d: Int, e: Int): Int
 extern "c_invoke_cb_check_xmm" def cInvokeCbCheckXmm(cb: CFnPtr ((Float, Int, S16, Int) -> S16), inp: S16): Int
 
 def sidraS16Cb(d: Float, k: Int, inp: S16, m: Int): S16 = {
@@ -785,7 +784,6 @@ def main(): Void = {
     let r16 = cS16SretMixed(1.5, 10, s16Orig, 20);
     let s24Orig = S24 { x: 10, y: 20, z: 30 };
     let r24 = cS24SretMany(5, 6.0, s24Orig, 7, 8.0);
-    let alignRes = cCheckWin64IndirectAlign(s24Orig, S24 { x: 40, y: 50, z: 60 }, s16Orig, 100, 200);
     let outCell: Cell S16 = cell (S16 { a: 0, b: 0.0 });
     cCellOutS16(9, 4.0, outCell);
     let outVal = @outCell;
@@ -800,7 +798,6 @@ def main(): Void = {
         + intToStr(i32ToInt(r12.a)) + "," + intToStr(i32ToInt(r12.b)) + "," + intToStr(i32ToInt(r12.c)) + "|"
         + intToStr(r16.a) + "," + floatToStr(r16.b) + ":" + intToStr(s16Orig.a) + "|"
         + intToStr(r24.x) + "," + intToStr(r24.y) + "," + intToStr(r24.z) + "|"
-        + intToStr(alignRes) + ":" + intToStr(s24Orig.x) + "|"
         + intToStr(outVal.a) + "," + floatToStr(outVal.b) + "|"
         + intToStr(cbRes)
     )
@@ -828,18 +825,25 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 6b. Win64 direct & indirect variadic C call (`va_arg` double in slots 1,3 + stack slot 5 -> verifies GP+XMM dual-pass)
+# 6b. Win64 direct & indirect variadic FP dual-pass (`225:225`) + 16B indirect aggregate copy alignment (`70447:10`)
 cat > "$TMPDIR_P3B/06b_win64_vararg.sdr" <<'EOF'
 use std.str.intToStr
 use sys.ffi.{fnPtrTyped}
 
+extern data S16 { a: Int, b: Float }
+extern data S24 { x: Int, y: Int, z: Int }
+
 extern "c_win64_vararg" def cWin64Vararg(tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
 extern ptr def callVarargFp(fp: CFnPtr ((Int, Float, Int, Float, Int, Float) -> Int), tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
+extern "c_check_win64_indirect_align" def cCheckWin64IndirectAlign(a: S24, b: S24, c: S16, d: Int, e: Int): Int
 
 def main(): Void = {
     let vaDir = cWin64Vararg(100, 1.5, 20, 2.5, 30, 3.5);
     let vaInd = callVarargFp(fnPtrTyped(cWin64Vararg), 100, 1.5, 20, 2.5, 30, 3.5);
-    printLn(intToStr(vaDir) + ":" + intToStr(vaInd))
+    let s24Orig = S24 { x: 10, y: 20, z: 30 };
+    let s16Orig = S16 { a: 7, b: 2.5 };
+    let alignRes = cCheckWin64IndirectAlign(s24Orig, S24 { x: 40, y: 50, z: 60 }, s16Orig, 100, 200);
+    printLn(intToStr(vaDir) + ":" + intToStr(vaInd) + "|" + intToStr(alignRes) + ":" + intToStr(s24Orig.x))
 }
 EOF
 
@@ -847,15 +851,15 @@ VA_OK=0
 if "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3B/06b_nat.o" "$TMPDIR_P3B/06b_win64_vararg.sdr" >/dev/null 2>"$TMPDIR_P3B/06b_nat.err" \
 && "$CC" "$TMPDIR_P3B/06b_nat.o" "$TMPDIR_P3B/win64_cabi_helper.o" "$RUNTIME" -lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216 -o "$TMPDIR_P3B/06b_nat${EXE_EXT}" 2>>"$TMPDIR_P3B/06b_nat.err"; then
     OUT_VA="$("$TMPDIR_P3B/06b_nat${EXE_EXT}")"
-    if [ "$OUT_VA" = "225:225" ]; then
+    if [ "$OUT_VA" = "225:225|70447:10" ]; then
         VA_OK=1
     fi
 fi
 if [ "$VA_OK" -eq 1 ]; then
-    echo "[PASS] 06b_win64_variadic_fp_dual_pass (225:225)"
+    echo "[PASS] 06b_win64_variadic_and_16b_indirect_align (225:225|70447:10)"
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] 06b_win64_variadic_fp_dual_pass (got '${OUT_VA:-}')"
+    echo "[FAIL] 06b_win64_variadic_and_16b_indirect_align (got '${OUT_VA:-}')"
     cat "$TMPDIR_P3B/06b_nat.err" 2>/dev/null || true
     FAIL=$((FAIL + 1))
 fi
