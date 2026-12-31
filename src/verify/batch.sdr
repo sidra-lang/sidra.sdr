@@ -27,16 +27,15 @@ use json.stringify as jsonStringify
 use sys.fs.readFile
 use sys.io.eprintLn
 use sys.time.monotonicMs
-use host_ffi.hostLstatMeta
 use core.CoreProgram
 use builtins.{isFreestandingMode, setFreestandingMode}
-use diag.{diagClearErrors, diagTakeDeniedErrors, diagResetToCliLints, diagGetFile}
+use diag.{diagClearErrors, diagTakeDeniedErrors, diagResetToCliLints}
 use fast_hash.fastHash128Hex
 use par_pool.setParLongLivedSession
 use loader.{
-    loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays, loaderHasOverlayForPath,
+    LoaderDepSnap, loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays,
     overlayFileExists, loaderSetParsedModCache, loaderClearParsedModCache,
-    loaderLastLoadedFileIds, loaderLastSnapMeta, loaderNegativeProbes
+    loaderLastLoadedDeps, loaderSnapshotDiskDep, loaderIsDiskDepFresh, loaderNegativeProbes
 }
 use verify.verifyCoreProgramWithOptionsJsonSink
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
@@ -47,7 +46,7 @@ use verify.batch_kernel.{
     VerifyBatchTally, classifyVerifyBatchSource, emptyVerifyBatchTally,
     stepVerifyBatchTally, verifyBatchAllOk, verifyBatchExitCode,
     WorkingSourceOrigin, WsoWorkingOverlay, WsoDiskFresh,
-    selectReplacementBaseOrigin, canReuseDiskBaseSource, canReuseVerifyCoreCache
+    selectReplacementBaseOrigin, canReuseVerifyCoreCache
 }
 use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr, jsonIsObj}
 
@@ -134,16 +133,8 @@ pub data PreparedVerifyLoad {
     pvlLoadThunk: () -> Result (CoreProgram, List Int) String,
 }
 
-data DepFileSnap {
-    dfsPath: String,
-    dfsKind: Int,
-    dfsSize: Int,
-    dfsMtime: Int,
-}
-
 data CachedDiskSource {
-    cdsSize: Int,
-    cdsMtime: Int,
+    cdsDep: LoaderDepSnap,
     cdsContent: String,
 }
 
@@ -154,7 +145,7 @@ data CachedVerifyCore {
     cvcOverlaySig: String,
     cvcCore: CoreProgram,
     cvcDetachedFileIds: List Int,
-    cvcDepSnaps: List DepFileSnap,
+    cvcDepSnaps: List LoaderDepSnap,
     cvcNegProbes: List String,
 }
 
@@ -622,26 +613,34 @@ def insertSortedStr(xs: List String, s: String): List String = match xs {
 }
 
 def readDiskBaseFresh(
-    cp: String,
     rawPath: String,
     baseSourceCache: Map String CachedDiskSource
 ): Result String String = {
-    let (kind, sz, mtime) = hostLstatMeta(cp);
-    match mapGet(baseSourceCache, cp) {
-        Some(ent) if (canReuseDiskBaseSource(kind, sz, mtime, ent.cdsSize, ent.cdsMtime)) ->
-            Ok(ent.cdsContent),
-        _ -> match readFile(cp) {
-            Ok(s) -> {
-                if (kind == 1 && sz >= 0) {
-                    mapInsert(baseSourceCache, cp, CachedDiskSource {
-                        cdsSize: sz,
-                        cdsMtime: mtime,
-                        cdsContent: s,
-                    })
-                };
-                Ok(s)
-            },
-            Err(e) -> Err(f"failed to read replacement base file '{rawPath}': {e}"),
+    let hitOpt = match mapGet(baseSourceCache, rawPath) {
+        Some(ent) -> {
+            let (_, fresh) = loaderIsDiskDepFresh(ent.cdsDep);
+            if (fresh && !ent.cdsDep.ldsWasOverlaid) Some(ent.cdsContent) else None
+        },
+        None -> None,
+    };
+    match hitOpt {
+        Some(cached) -> Ok(cached),
+        None -> {
+            let snapOpt = loaderSnapshotDiskDep(rawPath);
+            match readFile(rawPath) {
+                Ok(s) -> {
+                    match snapOpt {
+                        Some(dep) if (!dep.ldsWasOverlaid && dep.ldsKind == 1 && dep.ldsSize >= 0) ->
+                            mapInsert(baseSourceCache, rawPath, CachedDiskSource {
+                                cdsDep: dep,
+                                cdsContent: s,
+                            }),
+                        _ -> (),
+                    };
+                    Ok(s)
+                },
+                Err(e) -> Err(f"failed to read replacement base file '{rawPath}': {e}"),
+            }
         },
     }
 }
@@ -665,7 +664,7 @@ def applyJobOverlays(
 
     // 2. Apply exact single-occurrence replacements in order against the working source
     //    (preserving any earlier overlay or replacement on the same path, and validating
-    //    `(size, mtime)` before reusing any cached disk base file).
+    //    symlink binding + `(size, mtime)` via shared `loaderIsDiskDepFresh` before reuse).
     forEach(job.vbjReplacements, (rep: VerifyReplaceSpec) ->
         if (@errMsg == "") {
             let cp = loaderCanonicalPath(rep.vrsPath);
@@ -676,7 +675,7 @@ def applyJobOverlays(
                     Some(s) -> Ok(s),
                     None -> Err(f"internal error: missing working overlay for '{rep.vrsPath}'"),
                 },
-                WsoDiskFresh -> readDiskBaseFresh(cp, rep.vrsPath, baseSourceCache),
+                WsoDiskFresh -> readDiskBaseFresh(rep.vrsPath, baseSourceCache),
             };
             match curSrcRes {
                 Err(e) -> errMsg <- e,
@@ -713,50 +712,41 @@ def applyJobOverlays(
     }
 }
 
-def snapshotLoadedDiskFiles(manifestPaths: List String): List DepFileSnap = {
-    let seen: Map String Bool = mapNew();
-    let rev: Cell (List DepFileSnap) = cell Nil;
-    let recordPath = (rawPath: String) ->
-        if (strLen(rawPath) > 0 && !strStartsWith(rawPath, "<")) {
-            let cp = loaderCanonicalPath(rawPath);
-            if (!mapContains(seen, cp) && !loaderHasOverlayForPath(cp)) {
-                mapInsert(seen, cp, true);
-                let (kind, sz, mtime) = hostLstatMeta(cp);
-                rev <- Cons(DepFileSnap {
-                    dfsPath: cp,
-                    dfsKind: kind,
-                    dfsSize: sz,
-                    dfsMtime: mtime,
-                }, @rev)
-            }
-        };
-    forEach(loaderLastLoadedFileIds(), fid ->
-        match diagGetFile(fid) {
-            Some(sf) -> recordPath(sf.sfPath),
-            None -> (),
+def collectJobDepSnaps(manifestPaths: List String): List LoaderDepSnap = {
+    let seenLogical: Map String Bool = mapNew();
+    let rev: Cell (List LoaderDepSnap) = cell Nil;
+    forEach(loaderLastLoadedDeps(), (dep: LoaderDepSnap) ->
+        if (!mapContains(seenLogical, dep.ldsLogicalPath)) {
+            mapInsert(seenLogical, dep.ldsLogicalPath, true);
+            rev <- Cons(dep, @rev)
         }
     );
-    match loaderLastSnapMeta() {
-        Some(lsm) -> forEach(lsm.lsmMods, ms ->
-            match diagGetFile(ms.lmsFileId) {
-                Some(sf) -> recordPath(sf.sfPath),
+    forEach(manifestPaths, mp ->
+        if (!mapContains(seenLogical, mp)) {
+            match loaderSnapshotDiskDep(mp) {
+                Some(dep) -> {
+                    mapInsert(seenLogical, mp, true);
+                    rev <- Cons(dep, @rev)
+                },
                 None -> (),
             }
-        ),
-        None -> (),
-    };
-    forEach(manifestPaths, mp -> recordPath(mp));
+        }
+    );
     listRev(@rev)
 }
 
-def allDepFilesFresh(snaps: List DepFileSnap): Bool =
-    all(snaps, (snap: DepFileSnap) ->
-        !loaderHasOverlayForPath(snap.dfsPath)
-        && {
-            let (kind, sz, mtime) = hostLstatMeta(snap.dfsPath);
-            kind == snap.dfsKind && sz == snap.dfsSize && mtime == snap.dfsMtime
+def checkDepSnapsFresh(snaps: List LoaderDepSnap): (Bool, Bool) = {
+    let bindingsOk = cell true;
+    let metaOk = cell true;
+    forEach(snaps, (snap: LoaderDepSnap) ->
+        if (@bindingsOk && @metaOk) {
+            let (sameBinding, fresh) = loaderIsDiskDepFresh(snap);
+            if (!sameBinding) bindingsOk <- false;
+            if (!fresh) metaOk <- false
         }
-    )
+    );
+    (@bindingsOk, @metaOk)
+}
 
 def allNegProbesStillAbsent(probes: List String): Bool =
     all(probes, p -> !overlayFileExists(p))
@@ -891,18 +881,40 @@ pub def runVerifyBatch(
                     },
                     Ok(plan) -> {
                         let loadedRes = match mapGet(coreCache, plan.pvlLoadKey) {
-                            Some(ent) if (canReuseVerifyCoreCache(
-                                ent.cvcLoadKey == plan.pvlLoadKey,
-                                ent.cvcEffectiveGraphSig == plan.pvlEffectiveGraphSig,
-                                ent.cvcLintPolicyFp == plan.pvlLintPolicyFp,
-                                ent.cvcOverlaySig == overlaySig,
-                                allDepFilesFresh(ent.cvcDepSnaps),
-                                allNegProbesStillAbsent(ent.cvcNegProbes)
-                            )) -> Ok((ent.cvcCore, ent.cvcDetachedFileIds)),
-                            _ -> match (plan.pvlLoadThunk)() {
+                            Some(ent) -> {
+                                let (bindingsOk, metaOk) = checkDepSnapsFresh(ent.cvcDepSnaps);
+                                if (canReuseVerifyCoreCache(
+                                    ent.cvcLoadKey == plan.pvlLoadKey,
+                                    ent.cvcEffectiveGraphSig == plan.pvlEffectiveGraphSig,
+                                    ent.cvcLintPolicyFp == plan.pvlLintPolicyFp,
+                                    ent.cvcOverlaySig == overlaySig,
+                                    bindingsOk,
+                                    metaOk,
+                                    allNegProbesStillAbsent(ent.cvcNegProbes)
+                                )) Ok((ent.cvcCore, ent.cvcDetachedFileIds))
+                                else match (plan.pvlLoadThunk)() {
+                                    Err(e) -> Err(e),
+                                    Ok((coreProg, detachedFids)) -> {
+                                        let depSnaps = collectJobDepSnaps(plan.pvlManifestPaths);
+                                        let negProbes = loaderNegativeProbes();
+                                        mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
+                                            cvcLoadKey: plan.pvlLoadKey,
+                                            cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
+                                            cvcLintPolicyFp: plan.pvlLintPolicyFp,
+                                            cvcOverlaySig: overlaySig,
+                                            cvcCore: coreProg,
+                                            cvcDetachedFileIds: detachedFids,
+                                            cvcDepSnaps: depSnaps,
+                                            cvcNegProbes: negProbes,
+                                        });
+                                        Ok((coreProg, detachedFids))
+                                    },
+                                }
+                            },
+                            None -> match (plan.pvlLoadThunk)() {
                                 Err(e) -> Err(e),
                                 Ok((coreProg, detachedFids)) -> {
-                                    let depSnaps = snapshotLoadedDiskFiles(plan.pvlManifestPaths);
+                                    let depSnaps = collectJobDepSnaps(plan.pvlManifestPaths);
                                     let negProbes = loaderNegativeProbes();
                                     mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
                                         cvcLoadKey: plan.pvlLoadKey,

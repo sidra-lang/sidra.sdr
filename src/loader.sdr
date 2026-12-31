@@ -54,7 +54,7 @@ use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleIn
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
-use verify.batch_kernel.canUseParsedModMemCache
+use verify.batch_kernel.{canUseParsedModMemCache, isDiskDepBindingFresh}
 use stdlib_bundle.builtinModuleSource
 use loader.stdlib_sdri_kernel.{
     packAutoNameTrigger, unpackAutoNameAny, unpackAutoNameFree
@@ -136,11 +136,24 @@ data LoaderProbeSession {
     lpsRecordProbes: Bool,
 }
 
+/// Recorded logical->physical binding and metadata snapshot for one disk dependency.
+/// Preserves distinct logical aliases (`ldsLogicalPath`) rather than collapsing by physical path.
+pub data LoaderDepSnap {
+    ldsLogicalPath: String,
+    ldsResolvedPath: String,
+    ldsWasOverlaid: Bool,
+    ldsKind: Int,
+    ldsSize: Int,
+    ldsMtime: Int,
+}
+
 data LoaderLastRun {
     llrExports: Map String NameInfo,
     llrSnapMeta: Option LoaderSnapMeta,
     llrFilePkgOwners: Map Int String,
     llrNegProbes: List String,
+    llrLoadedDepSeen: Map String Bool,
+    llrLoadedDepsRev: Cell (List LoaderDepSnap),
 }
 
 def newLoaderProbeSession(recordProbes: Bool): LoaderProbeSession = LoaderProbeSession {
@@ -157,6 +170,8 @@ def gLoaderLastRun: Cell LoaderLastRun = cell LoaderLastRun {
     llrSnapMeta: None,
     llrFilePkgOwners: mapNew(),
     llrNegProbes: Nil,
+    llrLoadedDepSeen: mapNew(),
+    llrLoadedDepsRev: cell Nil,
 }
 
 def overlayListGet(xs: List (String, String), k: String): Option String = match xs {
@@ -188,8 +203,55 @@ pub def loaderFilePkgOwner(fileId: Int): String = match mapGet((@gLoaderLastRun)
 
 pub def loaderNegativeProbes(): List String = (@gLoaderLastRun).llrNegProbes
 
-pub def loaderLastLoadedFileIds(): List Int =
-    vecToList(mapKeys((@gLoaderLastRun).llrFilePkgOwners))
+pub def loaderLastLoadedDeps(): List LoaderDepSnap =
+    listRev(@((@gLoaderLastRun).llrLoadedDepsRev))
+
+/// Capture the current logical->physical symlink binding, overlay state, and disk metadata
+/// for `logicalPath` (skipping empty or virtual `<...>` paths).
+pub def loaderSnapshotDiskDep(logicalPath: String): Option LoaderDepSnap =
+    if (strLen(logicalPath) == 0 || strStartsWith(logicalPath, "<")) None
+    else {
+        let cp = loaderCanonicalPath(logicalPath);
+        let isOv = loaderHasOverlayForPath(logicalPath) || loaderHasOverlayForPath(cp);
+        let (kind, sz, mtime) = if (isOv) (0, 0, 0) else hostLstatMeta(cp);
+        Some(LoaderDepSnap {
+            ldsLogicalPath: logicalPath,
+            ldsResolvedPath: cp,
+            ldsWasOverlaid: isOv,
+            ldsKind: kind,
+            ldsSize: sz,
+            ldsMtime: mtime,
+        })
+    }
+
+/// Re-resolve `dep.ldsLogicalPath` and check both logical->physical target binding and disk
+/// metadata freshness via verified `isDiskDepBindingFresh`.
+/// Returns `(sameResolvedBinding, depBindingAndMetaFresh)`.
+pub def loaderIsDiskDepFresh(dep: LoaderDepSnap): (Bool, Bool) = {
+    let curResolved = loaderCanonicalPath(dep.ldsLogicalPath);
+    let sameBinding = curResolved == dep.ldsResolvedPath;
+    let curOv = loaderHasOverlayForPath(dep.ldsLogicalPath) || loaderHasOverlayForPath(curResolved);
+    let (kind, sz, mtime) = if (curOv) (0, 0, 0) else hostLstatMeta(curResolved);
+    let fresh = isDiskDepBindingFresh(
+        dep.ldsWasOverlaid, curOv, sameBinding,
+        kind, sz, mtime,
+        dep.ldsKind, dep.ldsSize, dep.ldsMtime
+    );
+    (sameBinding, fresh)
+}
+
+def recordLoaderDiskDep(logicalPath: String): Void = {
+    let cur = @gLoaderLastRun;
+    if (strLen(logicalPath) > 0 && !strStartsWith(logicalPath, "<") && !mapContains(cur.llrLoadedDepSeen, logicalPath)) {
+        match loaderSnapshotDiskDep(logicalPath) {
+            Some(snap) -> {
+                mapInsert(cur.llrLoadedDepSeen, logicalPath, true);
+                cur.llrLoadedDepsRev <- Cons(snap, @(cur.llrLoadedDepsRev))
+            },
+            None -> (),
+        }
+    }
+}
 
 def resetLoaderRunState(): LoaderProbeSession = {
     let prev = @gLoaderLastRun;
@@ -199,6 +261,8 @@ def resetLoaderRunState(): LoaderProbeSession = {
         llrSnapMeta: None,
         llrFilePkgOwners: mapNew(),
         llrNegProbes: Nil,
+        llrLoadedDepSeen: mapNew(),
+        llrLoadedDepsRev: cell Nil,
     };
     newLoaderProbeSession(true)
 }
@@ -210,6 +274,8 @@ def publishLoaderNegProbes(pstate: LoaderProbeSession): Void = {
         llrSnapMeta: cur.llrSnapMeta,
         llrFilePkgOwners: cur.llrFilePkgOwners,
         llrNegProbes: listRev(@pstate.lpsNegProbesRev),
+        llrLoadedDepSeen: cur.llrLoadedDepSeen,
+        llrLoadedDepsRev: cur.llrLoadedDepsRev,
     }
 }
 
@@ -295,13 +361,12 @@ pub def loaderGetOverlay(path: String): Option String =
     else overlayListGet(mvarRead(gLoaderOverlays), loaderCanonicalPath(path))
 
 // Opt-in in-process parsed-module memory cache for `sidra verify --batch`.
-// Keyed by `<canonicalPath>|<modKey>` and validated on every hit via single-syscall
-// `(size, mtimeMs)` lstat check; overlaid or virtual paths always skip cache lookup via
-// verified `canUseParsedModMemCache`.
+// Keyed by `<logicalPath>\n<modKey>` and validated on every hit via the shared
+// `LoaderDepSnap` + verified `isDiskDepBindingFresh` binding/metadata check;
+// overlaid or virtual paths always skip cache lookup via verified `canUseParsedModMemCache`.
 data CachedParsedMod {
     cpmFileId: Int,
-    cpmSize: Int,
-    cpmMtime: Int,
+    cpmDep: LoaderDepSnap,
     cpmMod: FileModule,
 }
 
@@ -316,21 +381,20 @@ pub def loaderClearParsedModCache(): Void = {
     gParsedModCache <- mapNew()
 }
 
-def parsedModCacheKey(logicalPath: String, canonPath: String, keySegs: List String): String =
-    logicalPath + "\n" + canonPath + "\n" + strJoin(keySegs, ".")
+def parsedModCacheKey(logicalPath: String, keySegs: List String): String =
+    logicalPath + "\n" + strJoin(keySegs, ".")
 
 def tryLoadCachedParsedMod(fpath: String, keySegs: List String): Option (Int, FileModule) = {
     let hasOv = loaderHasOverlayForPath(fpath);
     let isVirt = strStartsWith(fpath, "<");
     if (!canUseParsedModMemCache(@gParsedModCacheEnabled, hasOv, isVirt)) None
     else {
-        let cp = loaderCanonicalPath(fpath);
-        let ck = parsedModCacheKey(fpath, cp, keySegs);
+        let ck = parsedModCacheKey(fpath, keySegs);
         match mapGet(@gParsedModCache, ck) {
             None -> None,
             Some(ent) -> {
-                let (kind, sz, mtime) = hostLstatMeta(cp);
-                if (kind == 1 && sz == ent.cpmSize && mtime == ent.cpmMtime)
+                let (_, fresh) = loaderIsDiskDepFresh(ent.cpmDep);
+                if (fresh)
                     match diagGetFile(ent.cpmFileId) {
                         Some(_) -> Some((ent.cpmFileId, ent.cpmMod)),
                         None -> None,
@@ -345,17 +409,14 @@ def storeCachedParsedMod(fpath: String, keySegs: List String, fid: Int, fm: File
     let hasOv = loaderHasOverlayForPath(fpath);
     let isVirt = strStartsWith(fpath, "<");
     if (!canUseParsedModMemCache(@gParsedModCacheEnabled, hasOv, isVirt)) ()
-    else {
-        let cp = loaderCanonicalPath(fpath);
-        let (kind, sz, mtime) = hostLstatMeta(cp);
-        if (kind == 1 && sz >= 0) {
-            mapInsert(@gParsedModCache, parsedModCacheKey(fpath, cp, keySegs), CachedParsedMod {
+    else match loaderSnapshotDiskDep(fpath) {
+        Some(dep) if (!dep.ldsWasOverlaid && dep.ldsKind == 1 && dep.ldsSize >= 0) ->
+            mapInsert(@gParsedModCache, parsedModCacheKey(fpath, keySegs), CachedParsedMod {
                 cpmFileId: fid,
-                cpmSize: sz,
-                cpmMtime: mtime,
+                cpmDep: dep,
                 cpmMod: fm,
-            })
-        }
+            }),
+        _ -> (),
     }
 }
 
@@ -732,7 +793,7 @@ def registerParsedModule(
 
 data LoaderIoHooks {
     lihIsolated: Bool,
-    lihOnRecordPkgOwner: (Int, String) -> Void,
+    lihOnRecordPkgOwner: (Int, String, String) -> Void,
     lihTryParsedCache: (String, List String) -> Option (Int, FileModule),
     lihStoreParsedCache: (String, List String, Int, FileModule) -> Void,
     lihLoadPrebaked: String -> Option BuiltinModSdri,
@@ -742,7 +803,10 @@ data LoaderIoHooks {
 
 def defaultLoaderIoHooks(): LoaderIoHooks = LoaderIoHooks {
     lihIsolated: false,
-    lihOnRecordPkgOwner: (fid, owner) -> mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, owner),
+    lihOnRecordPkgOwner: (fid, owner, logicalPath) -> {
+        mapInsert((@gLoaderLastRun).llrFilePkgOwners, fid, owner);
+        recordLoaderDiskDep(logicalPath)
+    },
     lihTryParsedCache: tryLoadCachedParsedMod,
     lihStoreParsedCache: storeCachedParsedMod,
     lihLoadPrebaked: loadPrebakedBuiltinModViaHook,
@@ -752,7 +816,7 @@ def defaultLoaderIoHooks(): LoaderIoHooks = LoaderIoHooks {
 
 def isolatedLoaderIoHooks(loadPrebakedFn: String -> Option BuiltinModSdri): LoaderIoHooks = LoaderIoHooks {
     lihIsolated: true,
-    lihOnRecordPkgOwner: (_, _) -> (),
+    lihOnRecordPkgOwner: (_, _, _) -> (),
     lihTryParsedCache: (_, _) -> None,
     lihStoreParsedCache: (_, _, _, _) -> (),
     lihLoadPrebaked: loadPrebakedFn,
@@ -771,14 +835,14 @@ def loadEntryFileModCore(
     let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
     match (hooks.lihTryParsedCache)(fpath, keySegs) {
         Some((fid, fm)) -> {
-            (hooks.lihOnRecordPkgOwner)(fid, pkg.pkgId);
+            (hooks.lihOnRecordPkgOwner)(fid, pkg.pkgId, fpath);
             registerParsedModule(pkg.pkgId, fid, canonicalKey, keySegs, fm, cache, orderKeys);
             Ok(())
         },
         None -> {
             let src = overlayReadFile(fpath)?;
             let fid = diagRegisterFile(fpath, src);
-            (hooks.lihOnRecordPkgOwner)(fid, pkg.pkgId);
+            (hooks.lihOnRecordPkgOwner)(fid, pkg.pkgId, fpath);
             let fm = match parseFileModuleInFileMulti(src, keySegs, fid) {
                 Ok(m) -> Ok(m),
                 Err(errs) -> {
@@ -1397,7 +1461,7 @@ data WaveParseReq {
 data PreparedWaveItem {
     PwiBuiltin(String, List String, Int, Int),
     PwiFile(PkgSpec, String, String, List String, Int, Int),
-    PwiCachedFile(PkgSpec, String, List String, Int, FileModule),
+    PwiCachedFile(PkgSpec, String, String, List String, Int, FileModule),
     PwiReadErr(String),
 }
 
@@ -1521,13 +1585,13 @@ def loadAllReachableModulesCore(
                             let keySegs = if (tkey == "") Nil else strSplitChar(tkey, '.');
                             match (hooks.lihTryParsedCache)(fp, keySegs) {
                                 Some((cfid, cfm)) ->
-                                    preparedRev <- Cons(PwiCachedFile(tpkg, tkey, keySegs, cfid, cfm), @preparedRev),
+                                    preparedRev <- Cons(PwiCachedFile(tpkg, tkey, fp, keySegs, cfid, cfm), @preparedRev),
                                 None -> match overlayReadFile(fp) {
                                     Err(e) -> preparedRev <- Cons(PwiReadErr(e), @preparedRev),
                                     Ok(src) -> {
                                         let idx = @reqIdx;
                                         let fid = diagRegisterFile(fp, src);
-                                        (hooks.lihOnRecordPkgOwner)(fid, tpkg.pkgId);
+                                        (hooks.lihOnRecordPkgOwner)(fid, tpkg.pkgId, fp);
                                         reqIdx <- idx + 1;
                                         parseReqsRev <- Cons(WaveParseReq { wprIdx: idx, wprSrc: src, wprSegs: keySegs, wprFileId: fid }, @parseReqsRev);
                                         preparedRev <- Cons(PwiFile(tpkg, tkey, fp, keySegs, idx, fid), @preparedRev)
@@ -1585,9 +1649,9 @@ def loadAllReachableModulesCore(
                         );
                     forEach(listRev(@preparedRev), pwi -> match pwi {
                         PwiReadErr(e) -> appendWaveErrs([e]),
-                        PwiCachedFile(tpkg, tkey, keySegs, cfid, cfm) ->
+                        PwiCachedFile(tpkg, tkey, fp, keySegs, cfid, cfm) ->
                             if (!mapContains(cache, tkey)) {
-                                (hooks.lihOnRecordPkgOwner)(cfid, tpkg.pkgId);
+                                (hooks.lihOnRecordPkgOwner)(cfid, tpkg.pkgId, fp);
                                 registerParsedModule(tpkg.pkgId, cfid, tkey, keySegs, cfm, cache, orderKeys)
                             },
                         PwiBuiltin(bkey, bsegs, idx, bfid) ->
@@ -3743,6 +3807,8 @@ def compileLoadedCache(
             llrSnapMeta: match snapMetaOpt { Some(_) -> snapMetaOpt, None -> curRun.llrSnapMeta },
             llrFilePkgOwners: curRun.llrFilePkgOwners,
             llrNegProbes: curRun.llrNegProbes,
+            llrLoadedDepSeen: curRun.llrLoadedDepSeen,
+            llrLoadedDepsRev: curRun.llrLoadedDepsRev,
         };
         match sessOpt {
             Some(_) -> setActivePrebakedStdlibSession(sessOpt),
@@ -4031,6 +4097,7 @@ def loadSingleSourceProgramCore(
         else {
             let f = diagRegisterFile(entryName, src);
             mapInsert((@gLoaderLastRun).llrFilePkgOwners, f, "");
+            recordLoaderDiskDep(entryName);
             f
         };
     let fm = match parseFileModuleInFileMulti(src, Nil, fid) {

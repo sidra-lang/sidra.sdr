@@ -1216,6 +1216,43 @@ assert [r["exit_code"] for r in d["results"]] == [0, 0, 1, 0, 0], d
 assert "unused-result" in d["results"][2]["result"].get("error", ""), d
 PY
     echo "PASS [r1_manifest_lint_isolation]: project manifest [lints] never leak across batch items"
+
+    # R2 P1: Transitive symlink dependency retargeting + dual-alias separation
+    mkdir -p "$TMP_DIR/r2_retarget/entry"
+    cat > "$TMP_DIR/r2_retarget/entry/main.sdr" <<'EOF'
+use leaf1.leafValue as v1
+use leaf2.leafValue as v2
+pub verified def root(x: Int): Int
+    ensures r -> r == x
+= if (v1(x) == v2(x)) v1(x) else 0
+EOF
+    printf '%s\n' 'pub def leafValue(x: Int): Int = x' > "$TMP_DIR/r2_retarget/a"
+    printf '%s\n' 'pub def leafValue(x: Int): Int = 42' > "$TMP_DIR/r2_retarget/b"
+    ln -s a "$TMP_DIR/r2_retarget/leaf1.sdr"
+    ln -s a "$TMP_DIR/r2_retarget/leaf2.sdr"
+    cat > "$TMP_DIR/r2_retarget/retarget_z3.sh" <<EOF
+#!/bin/sh
+ln -sf b "$TMP_DIR/r2_retarget/leaf2.sdr"
+exec z3 "\$@"
+EOF
+    chmod +x "$TMP_DIR/r2_retarget/retarget_z3.sh"
+    cat > "$TMP_DIR/r2_retarget/jobs.jsonl" <<EOF
+{"id": "before_retarget", "file": "$TMP_DIR/r2_retarget/entry/main.sdr", "src_root": "$TMP_DIR/r2_retarget", "solver": "$TMP_DIR/r2_retarget/retarget_z3.sh"}
+{"id": "after_retarget", "file": "$TMP_DIR/r2_retarget/entry/main.sdr", "src_root": "$TMP_DIR/r2_retarget"}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r2_retarget/jobs.jsonl" > "$TMP_DIR/r2_retarget.json"; then
+        echo "FAIL [r2_symlink_retarget]: expected exit 1 after leaf2.sdr retargeted from a to b" >&2
+        cat "$TMP_DIR/r2_retarget.json" >&2
+        exit 1
+    fi
+    python3 - "$TMP_DIR/r2_retarget.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [r["exit_code"] for r in d["results"]] == [0, 1], d
+assert d["results"][0]["result"]["obligations"][0]["verdict"] == "proved", d
+assert d["results"][1]["result"]["obligations"][0]["verdict"] == "refuted", d
+PY
+    echo "PASS [r2_symlink_dep_retarget]: retargeting one of two aliased transitive symlinks invalidates Core & parsed cache"
 else
     echo "PASS [skip_verify_batch]: skipped real-Z3 verify --batch regression under SIDRA_SKIP_VERIFY=1"
 fi
