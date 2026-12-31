@@ -4,7 +4,8 @@
 #   2. CLI `--cpu[=]<native|v3|v2|portable>` parsing, validation, and codegen.
 #   3. `Vec` `@llvm.assume(len <= arrayLen(arr))` unlocking LLVM auto-vectorization on exported `Vec` loops,
 #      user-shadowed `Vec` safety, plus zero-RC `vecPushFast` / `mapInsertFast` / `mapRemove` semantics.
-#   4. `tbaaRawMem` aliasing soundness (byte write + SIMD/int64 read on same `Bytes`), `__bytesWithSyncPtr`
+#   4. Untyped raw `Ptr` TBAA soundness (C FFI `Cell Int` + `Ptr` and `MutArray Int` + `Ptr`
+#      `-O0` vs `-O2` parity, no narrow `!tbaa` on raw `Ptr` ops), `__bytesWithSyncPtr`
 #      stdlib-only restriction, and `noalias nonnull` on `__sdr_rc_alloc_fast`.
 #   5. Cold Z3 proofs + body-only `error[verify]` negative mutants for all 6 new `verified def` kernels.
 set -eu
@@ -349,7 +350,7 @@ if printf '%s\n' "$LV_REMARKS" | grep -q "loop not vectorized"; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Internal `__bytesWithSyncPtr` restriction & `tbaaRawMem` IR emission check
+# 4. Internal `__bytesWithSyncPtr` restriction & untyped raw `Ptr` TBAA soundness
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/bad_sync_ptr.sdr" << 'EOF'
 use std.bytes.{bytesZeroed, __bytesWithSyncPtr}
@@ -366,8 +367,8 @@ if "$SIDRA_BIN" check --no-project "$TMP_DIR/bad_sync_ptr.sdr" >/dev/null 2>&1; 
 fi
 
 "$SIDRA_BIN" --no-project -e "$TMP_DIR/functional.sdr" -O2 -o "$TMP_DIR/functional.ll"
-if ! grep -q "sidra_raw_mem" "$TMP_DIR/functional.ll"; then
-    echo "FAIL [wave2a_tbaa_raw_mem]: expected sidra_raw_mem TBAA node in functional.ll" >&2
+if grep -q "sidra_raw_mem" "$TMP_DIR/functional.ll"; then
+    echo "FAIL [wave2a_tbaa_raw_ptr]: unexpected narrow sidra_raw_mem TBAA node in functional.ll" >&2
     exit 1
 fi
 if ! grep -q "noalias nonnull ptr @__sdr_rc_alloc_fast" "$TMP_DIR/functional.ll"; then
@@ -375,9 +376,12 @@ if ! grep -q "noalias nonnull ptr @__sdr_rc_alloc_fast" "$TMP_DIR/functional.ll"
     exit 1
 fi
 
-# C FFI same-address `Cell Int` + `Ptr` aliasing parity (`-O0` vs `-O2` must both return 35).
-cat > "$TMP_DIR/cell_ptr_alias.sdr" << 'EOF'
+# C FFI same-address `Cell Int` + `Ptr` AND `MutArray Int` elem0 + `Ptr` aliasing parity
+# (`-O0` vs `-O2` must both return 35; raw `Ptr` stores must omit `!tbaa`).
+cat > "$TMP_DIR/ffi_ptr_alias.sdr" << 'EOF'
 use sys.ffi.writeI64Le
+
+extern "c_mutarr_elem0_ptr" def cMutArrElem0Ptr(a: MutArray Int): Ptr
 
 pub def cell_ptr_alias_diff(c: Cell Int, p: Ptr): Int = {
     let before = @c;
@@ -385,36 +389,51 @@ pub def cell_ptr_alias_diff(c: Cell Int, p: Ptr): Int = {
     let after = @c;
     after - before
 }
+
+pub def mutarr_ptr_alias_diff(): Int = {
+    let a = arrayNew(4, 7);
+    let p = cMutArrElem0Ptr(a);
+    let before = arrayGet(a, 0);
+    writeI64Le(p, 0, 42);
+    let after = arrayGet(a, 0);
+    after - before
+}
 EOF
-cat > "$TMP_DIR/cell_ptr_driver.c" << 'EOF'
+cat > "$TMP_DIR/ffi_ptr_driver.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
 
+void *c_mutarr_elem0_ptr(void *arr) {
+    return (void *)((char *)arr + 8);
+}
+
 extern int64_t cell_ptr_alias_diff(int64_t *c, void *p);
+extern int64_t mutarr_ptr_alias_diff(void);
 
 int main(void) {
     int64_t v = 7;
-    int64_t diff = cell_ptr_alias_diff(&v, (void *)&v);
-    printf("%lld\n", (long long)diff);
+    int64_t d1 = cell_ptr_alias_diff(&v, (void *)&v);
+    int64_t d2 = mutarr_ptr_alias_diff();
+    printf("%lld %lld\n", (long long)d1, (long long)d2);
     return 0;
 }
 EOF
-"$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff -e -O2 -o "$TMP_DIR/cell_ptr_alias.ll" "$TMP_DIR/cell_ptr_alias.sdr"
-"$PYTHON" - "$TMP_DIR/cell_ptr_alias.ll" << 'PY'
+"$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff --export mutarr_ptr_alias_diff -e -O2 -o "$TMP_DIR/ffi_ptr_alias.ll" "$TMP_DIR/ffi_ptr_alias.sdr"
+"$PYTHON" - "$TMP_DIR/ffi_ptr_alias.ll" << 'PY'
 import pathlib, re, sys
 ir = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-m_raw = re.search(r'(!\d+)\s*=\s*!\{!"sidra_raw_mem",', ir)
-assert m_raw, "missing sidra_raw_mem TBAA type node in cell_ptr_alias.ll"
-raw_id = m_raw.group(1)
-pat = rf'!\d+\s*=\s*!\{{!"sidra_cell_i64",\s*{re.escape(raw_id)},\s*i64\s+0\}}'
-assert re.search(pat, ir), f"sidra_cell_i64 must have {raw_id} (sidra_raw_mem) as TBAA parent"
+assert "sidra_raw_mem" not in ir, "raw Ptr accesses must not emit narrow sidra_raw_mem TBAA node"
+stores = [ln.strip() for ln in ir.splitlines() if "store i64 42," in ln]
+assert len(stores) >= 2, f"expected >=2 raw Ptr i64 42 stores in ffi_ptr_alias.ll, got {stores}"
+for st in stores:
+    assert "!tbaa" not in st, f"raw Ptr store must omit !tbaa: {st}"
 PY
 for opt_lvl in 0 2; do
-    "$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff -c "-O${opt_lvl}" -o "$TMP_DIR/cell_ptr_O${opt_lvl}.o" "$TMP_DIR/cell_ptr_alias.sdr"
-    "$CC" "-O${opt_lvl}" "$TMP_DIR/cell_ptr_driver.c" "$TMP_DIR/cell_ptr_O${opt_lvl}.o" "$SIDRA_RUNTIME" -lm -lpthread -o "$TMP_DIR/cell_ptr_O${opt_lvl}$EXE_EXT"
-    ALIAS_OUT="$("$TMP_DIR/cell_ptr_O${opt_lvl}$EXE_EXT")"
-    if [ "$ALIAS_OUT" != "35" ]; then
-        echo "FAIL [wave2a_cell_ptr_alias_O${opt_lvl}]: expected 35, got '$ALIAS_OUT'" >&2
+    "$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff --export mutarr_ptr_alias_diff -c "-O${opt_lvl}" -o "$TMP_DIR/ffi_ptr_O${opt_lvl}.o" "$TMP_DIR/ffi_ptr_alias.sdr"
+    "$CC" "-O${opt_lvl}" "$TMP_DIR/ffi_ptr_driver.c" "$TMP_DIR/ffi_ptr_O${opt_lvl}.o" "$SIDRA_RUNTIME" -lm -lpthread -o "$TMP_DIR/ffi_ptr_O${opt_lvl}$EXE_EXT"
+    ALIAS_OUT="$("$TMP_DIR/ffi_ptr_O${opt_lvl}$EXE_EXT")"
+    if [ "$ALIAS_OUT" != "35 35" ]; then
+        echo "FAIL [wave2a_ffi_ptr_alias_O${opt_lvl}]: expected '35 35', got '$ALIAS_OUT'" >&2
         exit 1
     fi
 done
@@ -432,7 +451,7 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
         std.vec >/dev/null
 
     "$SIDRA_BIN" verify --no-project --no-cache \
-        --fn tbaaParentTierForSlot \
+        --fn tbaaAllowsNarrowTag \
         src/codegen/purity_kernel.sdr >/dev/null
 
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
@@ -547,16 +566,24 @@ check_mutant(
     "vecNextCap",
     [],
 )
-# Codegen TBAA parent-tier kernel mutant (body-only)
+# Codegen TBAA narrow-tag admission kernel mutants (body-only)
 check_mutant(
-    "tbaa_cell_disjoint_from_raw_mem",
+    "tbaa_raw_ptr_narrow_tag",
     tbaa_src,
-    "    TskCell -> TptRawMem,",
-    "    TskCell -> TptChar,",
-    "tbaaParentTierForSlot",
+    "    TakRawPtr -> false,",
+    "    TakRawPtr -> true,",
+    "tbaaAllowsNarrowTag",
     [],
 )
-print("Z3_WAVE2A_MUTANTS_OK (6 kernels, 9 mutants refuted)")
+check_mutant(
+    "tbaa_cell_freestanding_narrow_tag",
+    tbaa_src,
+    "    TakCell -> !isFreestanding,",
+    "    TakCell -> true,",
+    "tbaaAllowsNarrowTag",
+    [],
+)
+print("Z3_WAVE2A_MUTANTS_OK (6 kernels, 10 mutants refuted)")
 PY
 fi
 
