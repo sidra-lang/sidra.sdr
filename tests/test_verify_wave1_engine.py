@@ -50,20 +50,64 @@ def _clean_cache_env(cache_home: Path, extra: dict[str, str] | None = None) -> d
     return env
 
 
+def _unpack_batch_json(
+    proc: subprocess.CompletedProcess[str],
+    jobs: list[dict],
+    *,
+    allow_error_ids: set[str] | frozenset[str] | None = None,
+) -> dict[str, tuple[int, dict]]:
+    """Strictly unpack `sidra verify --batch --json` output with full envelope validation."""
+    assert proc.returncode in (0, 1), (
+        f"verify --batch exited abnormally (rc={proc.returncode}):\nstdout:\n{proc.stdout[:2000]}\nstderr:\n{proc.stderr[:2000]}"
+    )
+    payload = json.loads(proc.stdout)
+    assert payload.get("batch") is True and payload.get("total") == len(jobs), payload
+    results = payload.get("results")
+    assert isinstance(results, list) and len(results) == len(jobs), (
+        f"batch row count mismatch ({len(results) if isinstance(results, list) else type(results)} vs {len(jobs)}):\n{proc.stderr}"
+    )
+    expected_ids = [j["id"] for j in jobs]
+    assert [item.get("id") for item in results] == expected_ids, (
+        f"batch id/order mismatch: {[item.get('id') for item in results]} != {expected_ids}"
+    )
+    allowed_errors = set(allow_error_ids or ())
+    rows: dict[str, tuple[int, dict]] = {}
+    passed = 0
+    failed = 0
+    for item in results:
+        jid = item["id"]
+        assert jid not in rows, f"duplicate batch id: {jid}"
+        raw_ec = item.get("exit_code")
+        assert isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec in (0, 1), item
+        ec = raw_ec
+        res = item.get("result")
+        assert isinstance(res, dict), item
+        raw_ok = res.get("ok")
+        assert isinstance(raw_ok, bool) and raw_ok is (ec == 0), (jid, ec, res)
+        if "error" in res:
+            err = res["error"]
+            assert jid in allowed_errors and isinstance(err, str) and err != "", (
+                f"unexpected batch item error for {jid!r}: {err!r}\n{res}"
+            )
+        else:
+            assert isinstance(res.get("obligations"), list), (jid, res)
+        if ec == 0:
+            passed += 1
+        else:
+            failed += 1
+        rows[jid] = (ec, res)
+    assert payload.get("passed") == passed and payload.get("failed") == failed, payload
+    assert isinstance(payload.get("ok"), bool) and payload["ok"] is (failed == 0), payload
+    expected_rc = 0 if failed == 0 else 1
+    assert proc.returncode == expected_rc, (proc.returncode, expected_rc, payload)
+    return rows
+
+
 def _check_route_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> int:
     kernel_path = repo_root / "src" / "verify" / "solver" / "route_kernel.sdr"
     orig_src = kernel_path.read_text(encoding="utf-8")
 
     # Cold positive check of the intact kernel module first.
-    r_pos = _run([
-        sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-        "--src-root", str(repo_root), str(kernel_path),
-    ])
-    assert r_pos.returncode == 0, f"route_kernel.sdr failed cold verify:\n{r_pos.stdout}\n{r_pos.stderr}"
-    d_pos = json.loads(r_pos.stdout)
-    assert d_pos["ok"] is True and d_pos["failed"] == 0 and d_pos["unknown"] == 0 and d_pos["proved"] >= 50, d_pos
-
-    # Body-only negative mutants (contracts preserved verbatim; each must be refuted).
     mutants = [
         (
             "decideArithRoute_allow_bitwuzla",
@@ -199,21 +243,45 @@ def _check_route_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> int
         ),
     ]
 
-    with tempfile.TemporaryDirectory(prefix="sidra_wave1_mut_") as td:
-        tmp = Path(td)
-        for name, fn_name, old_s, new_s in mutants:
-            assert old_s in orig_src, f"mutant anchor missing for {name}"
-            mutated = orig_src.replace(old_s, new_s, 1)
-            assert mutated != orig_src, f"no-op mutation for {name}"
-            mp = tmp / f"{name}.sdr"
-            mp.write_text(mutated, encoding="utf-8", newline="\n")
-            rm = _run([
-                sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-                "--src-root", str(repo_root), "--fn", fn_name, str(mp),
-            ])
-            assert rm.returncode == 1, f"route_kernel mutant {name} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["failed"] >= 1, (name, dm)
+    # Cold positive check + all 22 body-only negative mutants in one `verify --batch` process
+    # (sharing stdlib `.sdri`, ParsedModMemCache, and the persistent `z3 -in` worker pool).
+    batch_jobs: list[dict] = [
+        {
+            "id": "pos",
+            "file": str(kernel_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+        }
+    ]
+    for name, fn_name, old_s, new_s in mutants:
+        assert orig_src.count(old_s) == 1, f"mutant anchor count!=1 for {name}"
+        assert old_s != new_s, f"no-op mutation for {name}"
+        batch_jobs.append({
+            "id": f"mut:{name}",
+            "file": str(kernel_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+            "fn": [fn_name],
+            "replacements": [{"path": str(kernel_path), "old": old_s, "new": new_s}],
+        })
+    manifest = "\n".join(json.dumps(j) for j in batch_jobs) + "\n"
+    rb = subprocess.run(
+        [sidra, "verify", "--batch", "--json", "--solver", z3_bin, "-"],
+        input=manifest,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    rows = _unpack_batch_json(rb, batch_jobs)
+
+    ec_pos, d_pos = rows["pos"]
+    assert ec_pos == 0, f"route_kernel.sdr failed cold verify:\n{d_pos}"
+    assert d_pos["ok"] is True and d_pos["failed"] == 0 and d_pos["unknown"] == 0 and d_pos["proved"] >= 50, d_pos
+
+    for name, _fn_name, _old_s, _new_s in mutants:
+        ec_m, dm = rows[f"mut:{name}"]
+        assert ec_m == 1, f"route_kernel mutant {name} unexpectedly passed:\n{dm}"
+        assert dm["ok"] is False and dm["failed"] >= 1, (name, dm)
     return len(mutants)
 
 
@@ -977,6 +1045,331 @@ pub verified def mulId(x: Int, y: Int): Int
         assert "QF_LIA" not in logged and "QF_UFLIA" not in logged, f"QF_LIA leaked to pinned bitwuzla:\n{logged}"
 
 
+def _check_batch_persistent_pool_reuse(sidra: str, z3_bin: str) -> None:
+    """Verify `sidra verify --batch` keeps the persistent `z3 -in` worker pool alive across
+    multiple batch jobs (never closing the session after job 1) and cleanly reaps it on exit."""
+    if os.name != "posix":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sidra_batch_pool_") as td:
+        tmp = Path(td)
+        inv_log = tmp / "z3_invocations.log"
+        pid_log = tmp / "z3_pids.log"
+        wrapper = tmp / "z3_pool_probe"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+with open({str(inv_log)!r}, "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\\n")
+if "-in" in args:
+    with open({str(pid_log)!r}, "a", encoding="utf-8") as f:
+        f.write(str(os.getpid()) + "\\n")
+os.execv({z3_bin!r}, [{z3_bin!r}, *args])
+""", encoding="utf-8", newline="\n")
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+        jobs = []
+        for idx, (ok_case, rhs) in enumerate([
+            (True, "x + 1"),
+            (True, "x + 2"),
+            (False, "x + 99"),
+            (True, "x + 4"),
+        ], start=1):
+            fp = str(tmp / f"job_{idx}.sdr")
+            src = (
+                f"pub verified def f{idx}(x: Int): Int\n"
+                f"    requires x >= 0 && x <= 1000\n"
+                f"    ensures r -> r == x + {idx}\n"
+                f"= {rhs}\n"
+            )
+            jobs.append({
+                "id": f"j{idx}",
+                "file": fp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": fp, "content": src}],
+            })
+        manifest = "\n".join(json.dumps(j) for j in jobs) + "\n"
+        env = _clean_cache_env(tmp / "cache", {"SIDRA_JOBS": "1"})
+        rb = subprocess.run(
+            [sidra, "verify", "--batch", "--json", "--solver", str(wrapper), "-"],
+            input=manifest,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rb.returncode == 1, f"expected rc=1 (3 ok, 1 refuted), got {rb.returncode}:\n{rb.stdout}\n{rb.stderr}"
+        rows = _unpack_batch_json(rb, jobs)
+        assert rows["j1"][0] == 0 and rows["j2"][0] == 0 and rows["j3"][0] == 1 and rows["j4"][0] == 0, rows
+        assert any(o["verdict"] == "refuted" for o in rows["j3"][1]["obligations"]), rows["j3"]
+
+        invocations = [l.strip() for l in inv_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert invocations == ["--version", "-in -smt2"], (
+            f"expected strictly 1 version probe + 1 persistent `z3 -in` worker across 4 batch jobs, got: {invocations}"
+        )
+        pids = [int(l.strip()) for l in pid_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(pids) == 1, pids
+        # Confirm `defer closeSolverSession` reaped the persistent `z3 -in` worker cleanly on exit.
+        import time
+        reaped = False
+        for _ in range(50):
+            try:
+                os.kill(pids[0], 0)
+            except ProcessLookupError:
+                reaped = True
+                break
+            time.sleep(0.02)
+        assert reaped, f"persistent z3 -in worker pid {pids[0]} still alive after `verify --batch` exited"
+
+
+def _check_batch_low_fd_multi_session_switch(sidra: str, z3_bin: str) -> None:
+    """Verify `verify --batch` evicts & closes the prior `SolverSession` before creating a new
+    one when switching `(solver, no_cache)` keys, so:
+      1) Low-FD processes (`ulimit -n 132`, `SIDRA_JOBS=8`) never exhaust FDs across 4 distinct
+         session keys (2 solver paths × `no_cache` true/false);
+      2) Switching back to an earlier key (`A:cache -> A:nocache -> B:cache -> B:nocache -> A:cache`)
+         cleanly creates a fresh session rather than reusing a closed pool;
+      3) Earlier session worker PIDs are actively closed & exited on switch (not just on process EOF).
+    """
+    if os.name != "posix":
+        return
+    import resource
+    import time
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target_soft = 132
+    if soft < target_soft or (hard != resource.RLIM_INFINITY and hard < target_soft):
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sidra_wave3_fd_switch_") as td:
+        tmp = Path(td)
+        pid_log = tmp / "pids.log"
+        live_on_spawn_log = tmp / "live_on_spawn.log"
+
+        wrappers = []
+        for tag, other_tag in (("a", "b"), ("b", "a")):
+            w = tmp / f"z3_wrap_{tag}.sh"
+            w.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-in" ]; then\n'
+                f'  if [ -f "{pid_log}" ]; then\n'
+                '    other_alive=0\n'
+                f'    while IFS=: read -r ptag opid; do\n'
+                f'      if [ "$ptag" = "{other_tag}" ] && [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null; then other_alive=$((other_alive + 1)); fi\n'
+                f'    done < "{pid_log}"\n'
+                f'    printf "%s:%s\\n" "{tag}" "$other_alive" >> "{live_on_spawn_log}"\n'
+                '  fi\n'
+                f'  printf "%s:%s\\n" "{tag}" "$$" >> "{pid_log}"\n'
+                'fi\n'
+                f'exec "{z3_bin}" "$@"\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            w.chmod(w.stat().st_mode | stat.S_IXUSR)
+            wrappers.append(w)
+
+        def make_16_fns(prefix: str) -> str:
+            return "\n".join(
+                f"pub verified def {prefix}_{i}(x: Int): Int\n"
+                f"    requires x >= 0 && x <= 1000\n"
+                f"    ensures r -> r == x + {i}\n"
+                f"= x + {i}\n"
+                for i in range(1, 17)
+            )
+
+        # 5 jobs across 4 distinct keys, revisiting key 1 (`a:cache`) at the end!
+        specs = [
+            ("k1_a_cache", str(wrappers[0]), False),
+            ("k2_a_nocache", str(wrappers[0]), True),
+            ("k3_b_cache", str(wrappers[1]), False),
+            ("k4_b_nocache", str(wrappers[1]), True),
+            ("k5_a_cache_again", str(wrappers[0]), False),
+        ]
+        jobs = []
+        for idx, (jid, solver_path, no_cache) in enumerate(specs, start=1):
+            fp = str(tmp / f"fd_job_{idx}.sdr")
+            jobs.append({
+                "id": jid,
+                "file": fp,
+                "no_project": True,
+                "no_cache": no_cache,
+                "solver": solver_path,
+                "overlays": [{"path": fp, "content": make_16_fns(f"f{idx}")}],
+            })
+        manifest = "\n".join(json.dumps(j) for j in jobs) + "\n"
+        env = _clean_cache_env(tmp / "cache", {"SIDRA_JOBS": "8"})
+
+        def _set_low_fd() -> None:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
+
+        rb = subprocess.run(
+            [sidra, "verify", "--batch", "--json", "-"],
+            input=manifest,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            preexec_fn=_set_low_fd,
+        )
+        assert rb.returncode == 0, f"low-FD multi-session batch failed (rc={rb.returncode}):\nstdout:\n{rb.stdout[:2000]}\nstderr:\n{rb.stderr[:2000]}"
+        rows = _unpack_batch_json(rb, jobs)
+        for jid, _, _ in specs:
+            ec, d = rows[jid]
+            assert ec == 0 and d["ok"] is True and d["proved"] == 16 and d["failed"] == 0 and d["unknown"] == 0, (jid, d)
+
+        pid_rows = [l.strip().split(":") for l in pid_log.read_text(encoding="utf-8").splitlines() if ":" in l]
+        pids = [int(p) for _, p in pid_rows]
+        assert len(pids) >= 5, f"expected fresh workers across 5 distinct session acquisitions, got {len(pids)}"
+        # Confirm active eviction closed all prior-solver workers BEFORE spawning the next solver's
+        # workers (distinguishing active `closeSolverSession` eviction from exit-time EOF cleanup).
+        if live_on_spawn_log.exists():
+            spawn_checks = [l.strip() for l in live_on_spawn_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert all(entry.endswith(":0") for entry in spawn_checks), (
+                f"prior solver session still had live worker(s) when next solver spawned: {spawn_checks}"
+            )
+        # Confirm every spawned worker exited cleanly after `verify --batch` returned.
+        for pid in pids:
+            reaped = False
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    reaped = True
+                    break
+                time.sleep(0.02)
+            assert reaped, f"worker pid {pid} still alive after low-FD multi-session batch exited"
+
+
+def _check_r2_verified_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Verify production kernels & negative mutants for `batch_kernel.sdr` session slot
+    transitions and `protocol.sdr` two-phase inductive action scheduler completeness."""
+    bk_path = repo_root / "src" / "verify" / "batch_kernel.sdr"
+    bk_src = bk_path.read_text(encoding="utf-8")
+    pr_path = repo_root / "src" / "verify" / "protocol.sdr"
+    pr_src = pr_path.read_text(encoding="utf-8")
+
+    mutants = [
+        # batch_kernel.sdr: session slot lifecycle mutants
+        (
+            "bk_reuse_instead_of_evict",
+            bk_path,
+            bk_src,
+            "selectBatchSessionTransition",
+            "else if (sameKey) (BsaReuse, 1)\n  else (BsaEvictAndCreate, 1)",
+            "else if (sameKey) (BsaReuse, 1)\n  else (BsaReuse, 1)",
+        ),
+        (
+            "bk_next_active_two",
+            bk_path,
+            bk_src,
+            "selectBatchSessionTransition",
+            "else (BsaEvictAndCreate, 1)",
+            "else (BsaEvictAndCreate, 2)",
+        ),
+        (
+            "bk_release_leaks_active",
+            bk_path,
+            bk_src,
+            "releaseBatchSessionTransition",
+            "= if (activeSessions == 1) (true, 0) else (false, 0)",
+            "= if (activeSessions == 1) (false, 1) else (false, 0)",
+        ),
+        # protocol.sdr: two-phase inductive action scheduler completeness & liveness mutants
+        (
+            "pr_step_skip_index_check",
+            pr_path,
+            pr_src,
+            "indSchedStep",
+            "|| actIdx != st.issCursor)",
+            ")",
+        ),
+        (
+            "pr_step_drop_deferred_count",
+            pr_path,
+            pr_src,
+            "indSchedStep",
+            "issDeferred: st.issDeferred + 1,",
+            "issDeferred: st.issDeferred,",
+        ),
+        (
+            "pr_adv_allow_incomplete_phase1",
+            pr_path,
+            pr_src,
+            "indSchedAdvancePhase",
+            "else if (st.issPhase == 1 && st.issCursor == st.issTotal && st.issRestRun == st.issDeferred && st.issSkippedP1 == st.issPrioRun)",
+            "else if (st.issPhase == 1 && st.issCursor <= st.issTotal)",
+        ),
+        (
+            "pr_adv_refuse_with_prio",
+            pr_path,
+            pr_src,
+            "indSchedAdvancePhase",
+            "= if (st.issPhase == 0 && st.issCursor == st.issTotal) {",
+            "= if (st.issPhase == 0 && st.issCursor == st.issTotal && st.issPrioRun == 0) {",
+        ),
+        (
+            "pr_adv_swap_prio_deferred",
+            pr_path,
+            pr_src,
+            "indSchedAdvancePhase",
+            "    issPhase: 1,\n    issCursor: 0,\n    issTotal: st.issTotal,\n    issPrioRun: st.issPrioRun,\n    issDeferred: st.issDeferred,",
+            "    issPhase: 1,\n    issCursor: 0,\n    issTotal: st.issTotal,\n    issPrioRun: st.issDeferred,\n    issDeferred: st.issPrioRun,",
+        ),
+        (
+            "pr_prove_before_phase2",
+            pr_path,
+            pr_src,
+            "indSchedCanConcludeProved",
+            "= !hasOutcome && !hasUnknown && st.issPhase == 2 && st.issPrioRun + st.issRestRun == st.issTotal",
+            "= !hasOutcome && !hasUnknown && st.issPhase >= 1",
+        ),
+    ]
+
+    jobs: list[dict] = [
+        {
+            "id": "pos_bk",
+            "file": str(bk_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+            "fn": ["selectBatchSessionTransition", "releaseBatchSessionTransition"],
+        },
+        {
+            "id": "pos_pr",
+            "file": str(pr_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+            "fn": ["indSchedInit", "indSchedStep", "indSchedAdvancePhase", "indSchedCanConcludeProved"],
+        },
+    ]
+    for name, fpath, fsrc, fn_name, old_s, new_s in mutants:
+        assert fsrc.count(old_s) == 1, f"mutant anchor count!=1 for {name}: count={fsrc.count(old_s)}"
+        jobs.append({
+            "id": f"mut:{name}",
+            "file": str(fpath),
+            "no_cache": True,
+            "src_root": str(repo_root),
+            "fn": [fn_name],
+            "replacements": [{"path": str(fpath), "old": old_s, "new": new_s}],
+        })
+
+    manifest = "\n".join(json.dumps(j) for j in jobs) + "\n"
+    rb = subprocess.run(
+        [sidra, "verify", "--batch", "--json", "--solver", z3_bin, "-"],
+        input=manifest,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    rows = _unpack_batch_json(rb, jobs)
+    for pid in ("pos_bk", "pos_pr"):
+        ec, d = rows[pid]
+        assert ec == 0 and d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0 and d["proved"] >= 2, (pid, d)
+    for name, _fpath, _fsrc, _fn, _o, _n in mutants:
+        ec, d = rows[f"mut:{name}"]
+        assert ec == 1 and d["ok"] is False and d["failed"] >= 1, (name, d)
+
+
 def test_verify_wave1_smt_engine(sidra: str, z3_bin: str, repo_root: Path) -> None:
     n_muts = _check_route_kernel_mutants(sidra, z3_bin, repo_root)
     _check_bit_exact_twos_complement_and_coi(sidra, z3_bin)
@@ -987,9 +1380,12 @@ def test_verify_wave1_smt_engine(sidra: str, z3_bin: str, repo_root: Path) -> No
     _check_same_line_joined_sentinel_rejected(sidra)
     _check_persistent_poller_reuse_and_model_exchange(sidra, z3_bin)
     _check_bv_nia_fallback_and_pinned_bitwuzla(sidra, z3_bin)
+    _check_batch_persistent_pool_reuse(sidra, z3_bin)
+    _check_batch_low_fd_multi_session_switch(sidra, z3_bin)
+    _check_r2_verified_kernel_mutants(sidra, z3_bin, repo_root)
     print(
         f"PASS [verify_wave1_smt_engine]: route_kernel mutants ({n_muts}) + bit-exact QF_LIA/QF_NIA wraparound "
-        f"+ COI UF congruence/BV-fallback + Tseitin protocol + z3 -in pool Poller/sentinel/stderr/cap + BV->NIA fallback verified"
+        f"+ COI UF congruence/BV-fallback + Tseitin protocol + z3 -in pool Poller/sentinel/stderr/cap/batch-reuse + BV->NIA fallback verified"
     )
 
 
