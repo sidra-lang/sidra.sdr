@@ -6,7 +6,7 @@
 #      user-shadowed `Vec` safety, plus zero-RC `vecPushFast` / `mapInsertFast` / `mapRemove` semantics.
 #   4. `tbaaRawMem` aliasing soundness (byte write + SIMD/int64 read on same `Bytes`), `__bytesWithSyncPtr`
 #      stdlib-only restriction, and `noalias nonnull` on `__sdr_rc_alloc_fast`.
-#   5. Cold Z3 proofs + body-only `error[verify]` negative mutants for all 5 new `verified def` kernels.
+#   5. Cold Z3 proofs + body-only `error[verify]` negative mutants for all 6 new `verified def` kernels.
 set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
@@ -232,6 +232,78 @@ if "$SIDRA_BIN" build --no-project --cpu >/dev/null 2>&1; then
     exit 1
 fi
 
+# Verify `--cpu=native` forwards the backend CPU flag consistently across
+# `build -c`, `build --emit-bc`, `run -g`, and `test --no-run -j2` (both targets).
+HOST_ARCH="$(uname -m)"
+EXPECTED_CPU_FLAG=""
+case "$HOST_ARCH" in
+    arm64|aarch64) EXPECTED_CPU_FLAG="-mcpu=native" ;;
+    x86_64|amd64)  EXPECTED_CPU_FLAG="-march=native" ;;
+esac
+if [ -n "$EXPECTED_CPU_FLAG" ]; then
+    REAL_CC="$(command -v "$CC")"
+    CC_SPY="$TMP_DIR/cc_spy.sh"
+    cat > "$CC_SPY" << SPYEOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "\$SIDRA_CC_SPY_LOG"
+exec "$REAL_CC" "\$@"
+SPYEOF
+    chmod +x "$CC_SPY"
+
+    cat > "$TMP_DIR/cpu_tiny.sdr" << 'EOF'
+def main(): Void = printLn("CPU_TINY_OK")
+EOF
+    cat > "$TMP_DIR/test_a.sdr" << 'EOF'
+def test_a(): Void = if (1 + 1 != 2) panic("bad") else ()
+EOF
+    cat > "$TMP_DIR/test_b.sdr" << 'EOF'
+def test_b(): Void = if (2 + 2 != 4) panic("bad") else ()
+EOF
+
+    check_spy_cpu_log() {
+        _label="$1"
+        _log="$2"
+        _min_hits="$3"
+        "$PYTHON" - "$_label" "$_log" "$EXPECTED_CPU_FLAG" "$_min_hits" << 'PY'
+import pathlib, sys
+label, log_path, flag, min_hits = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+ir_lines = [ln for ln in lines if "-x ir" in ln]
+assert len(ir_lines) >= min_hits, f"{label}: expected >= {min_hits} IR clang calls, got {len(ir_lines)} (all={lines})"
+missing = [ln for ln in ir_lines if flag not in ln]
+assert not missing, f"{label}: clang IR invocation(s) missing {flag!r}: {missing}"
+PY
+    }
+
+    LOG_OBJ="$TMP_DIR/spy_obj.log"
+    : > "$LOG_OBJ"
+    CC="$CC_SPY" SIDRA_CC_SPY_LOG="$LOG_OBJ" \
+        "$SIDRA_BIN" build --no-project --no-cache -O2 --cpu=native -c -o "$TMP_DIR/cpu_tiny.o" "$TMP_DIR/cpu_tiny.sdr"
+    check_spy_cpu_log "build -c" "$LOG_OBJ" 1
+
+    LOG_BC="$TMP_DIR/spy_bc.log"
+    : > "$LOG_BC"
+    CC="$CC_SPY" SIDRA_CC_SPY_LOG="$LOG_BC" \
+        "$SIDRA_BIN" build --no-project --no-cache -O2 --cpu=native --emit-bc -o "$TMP_DIR/cpu_tiny.bc" "$TMP_DIR/cpu_tiny.sdr"
+    check_spy_cpu_log "build --emit-bc" "$LOG_BC" 1
+
+    LOG_RUNG="$TMP_DIR/spy_rung.log"
+    : > "$LOG_RUNG"
+    RUNG_OUT="$(CC="$CC_SPY" SIDRA_CC_SPY_LOG="$LOG_RUNG" \
+        "$SIDRA_BIN" run -g --no-project --no-cache --cpu=native --runtime "$SIDRA_RUNTIME" "$TMP_DIR/cpu_tiny.sdr")"
+    if [ "$RUNG_OUT" != "CPU_TINY_OK" ]; then
+        echo "FAIL [wave2a_cpu_run_g]: got '$RUNG_OUT'" >&2
+        exit 1
+    fi
+    check_spy_cpu_log "run -g" "$LOG_RUNG" 1
+
+    LOG_TESTJ2="$TMP_DIR/spy_testj2.log"
+    : > "$LOG_TESTJ2"
+    CC="$CC_SPY" SIDRA_CC_SPY_LOG="$LOG_TESTJ2" \
+        "$SIDRA_BIN" test --no-run --no-cache --cpu=native -j2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/test_a.sdr" "$TMP_DIR/test_b.sdr" >/dev/null
+    check_spy_cpu_log "test -j2" "$LOG_TESTJ2" 2
+fi
+
 # ---------------------------------------------------------------------------
 # 3. `Vec` `@llvm.assume` auto-vectorization check on exported `addVecF64`
 # ---------------------------------------------------------------------------
@@ -303,6 +375,50 @@ if ! grep -q "noalias nonnull ptr @__sdr_rc_alloc_fast" "$TMP_DIR/functional.ll"
     exit 1
 fi
 
+# C FFI same-address `Cell Int` + `Ptr` aliasing parity (`-O0` vs `-O2` must both return 35).
+cat > "$TMP_DIR/cell_ptr_alias.sdr" << 'EOF'
+use sys.ffi.writeI64Le
+
+pub def cell_ptr_alias_diff(c: Cell Int, p: Ptr): Int = {
+    let before = @c;
+    writeI64Le(p, 0, 42);
+    let after = @c;
+    after - before
+}
+EOF
+cat > "$TMP_DIR/cell_ptr_driver.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+
+extern int64_t cell_ptr_alias_diff(int64_t *c, void *p);
+
+int main(void) {
+    int64_t v = 7;
+    int64_t diff = cell_ptr_alias_diff(&v, (void *)&v);
+    printf("%lld\n", (long long)diff);
+    return 0;
+}
+EOF
+"$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff -e -O2 -o "$TMP_DIR/cell_ptr_alias.ll" "$TMP_DIR/cell_ptr_alias.sdr"
+"$PYTHON" - "$TMP_DIR/cell_ptr_alias.ll" << 'PY'
+import pathlib, re, sys
+ir = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m_raw = re.search(r'(!\d+)\s*=\s*!\{!"sidra_raw_mem",', ir)
+assert m_raw, "missing sidra_raw_mem TBAA type node in cell_ptr_alias.ll"
+raw_id = m_raw.group(1)
+pat = rf'!\d+\s*=\s*!\{{!"sidra_cell_i64",\s*{re.escape(raw_id)},\s*i64\s+0\}}'
+assert re.search(pat, ir), f"sidra_cell_i64 must have {raw_id} (sidra_raw_mem) as TBAA parent"
+PY
+for opt_lvl in 0 2; do
+    "$SIDRA_BIN" build --no-project --no-cache --no-main --export cell_ptr_alias_diff -c "-O${opt_lvl}" -o "$TMP_DIR/cell_ptr_O${opt_lvl}.o" "$TMP_DIR/cell_ptr_alias.sdr"
+    "$CC" "-O${opt_lvl}" "$TMP_DIR/cell_ptr_driver.c" "$TMP_DIR/cell_ptr_O${opt_lvl}.o" "$SIDRA_RUNTIME" -lm -lpthread -o "$TMP_DIR/cell_ptr_O${opt_lvl}$EXE_EXT"
+    ALIAS_OUT="$("$TMP_DIR/cell_ptr_O${opt_lvl}$EXE_EXT")"
+    if [ "$ALIAS_OUT" != "35" ]; then
+        echo "FAIL [wave2a_cell_ptr_alias_O${opt_lvl}]: expected 35, got '$ALIAS_OUT'" >&2
+        exit 1
+    fi
+done
+
 # ---------------------------------------------------------------------------
 # 5. Cold Z3 proofs + body-only `error[verify]` negative mutants for all 6 new kernels
 # ---------------------------------------------------------------------------
@@ -315,6 +431,10 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
         --fn vecNextCap \
         std.vec >/dev/null
 
+    "$SIDRA_BIN" verify --no-project --no-cache \
+        --fn tbaaParentTierForSlot \
+        src/codegen/purity_kernel.sdr >/dev/null
+
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
 import pathlib, subprocess, sys
 
@@ -323,6 +443,7 @@ tmp_dir = pathlib.Path(sys.argv[2])
 
 rt_src = pathlib.Path("runtime/src/rc_types/kernel.sdr").read_text(encoding="utf-8")
 vec_src = pathlib.Path("stdlib/std/vec.sdr").read_text(encoding="utf-8")
+tbaa_src = pathlib.Path("src/codegen/purity_kernel.sdr").read_text(encoding="utf-8")
 
 def extract_fn_block(src: str, sig_prefix: str) -> str:
     idx = src.index(sig_prefix)
@@ -426,7 +547,16 @@ check_mutant(
     "vecNextCap",
     [],
 )
-print("Z3_WAVE2A_MUTANTS_OK (5 kernels, 8 mutants refuted)")
+# Codegen TBAA parent-tier kernel mutant (body-only)
+check_mutant(
+    "tbaa_cell_disjoint_from_raw_mem",
+    tbaa_src,
+    "    TskCell -> TptRawMem,",
+    "    TskCell -> TptChar,",
+    "tbaaParentTierForSlot",
+    [],
+)
+print("Z3_WAVE2A_MUTANTS_OK (6 kernels, 9 mutants refuted)")
 PY
 fi
 
