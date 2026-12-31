@@ -21,9 +21,11 @@ if [ "$IS_WIN" != "1" ]; then
     RT_JOBS="$("$PYTHON" -c 'import os; print(max(2, min(os.cpu_count() or 4, 8)))')"
     WORK_DIR="$TMP_DIR/work"
     OUT_DIR="$TMP_DIR/out"
-    mkdir -p "$WORK_DIR/build" "$OUT_DIR"
+    mkdir -p "$WORK_DIR/build/stage0/bin" "$OUT_DIR"
     cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
     cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
+    cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/stage0/bin/sidra"
+    chmod 755 "$WORK_DIR/build/stage0/bin/sidra"
 
     check_rt_symbols() {
         _label="$1"
@@ -86,7 +88,6 @@ PY
     ASAN_OUT="$TMP_DIR/asan_out"
     mkdir -p "$ASAN_WORK/build" "$ASAN_OUT"
     cp -R "$REPO_ROOT/runtime" "$ASAN_WORK/runtime"
-    cp -R "$REPO_ROOT/bootstrap" "$ASAN_WORK/bootstrap"
     ASAN_SUPPORTED=0
     cat > "$TMP_DIR/asan_probe.c" <<'EOF'
 int main(void) { return 0; }

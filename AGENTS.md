@@ -93,7 +93,7 @@ You **MUST** in the same commit / PR:
 
 ## State loops
 
-Use `for (i = 0, acc = seed) { ... }` with a tail `continue(nextI, nextAcc)` for local induction variables and accumulators. Ordinary branches return the loop result. Reserve `for ()` for loops driven by external state, and `for pat in items` for traversal. Keep `while` compatibility during the locked dependency migration. A syntax cutover in the compiler sources requires refreshing the portable bootstrap seeds and verifying a clean bootstrap from those seeds.
+Use `for (i = 0, acc = seed) { ... }` with a tail `continue(nextI, nextAcc)` for local induction variables and accumulators. Ordinary branches return the loop result. Reserve `for ()` for loops driven by external state, and `for pat in items` for traversal. Keep `while` compatibility during the locked dependency migration. Stage-0 bootstrap seeds are locked to immutable prebuilt GitHub Release archives in `bootstrap/stage0.json` (fetched and SHA-256 verified automatically to `build/stage0/` by `scripts/fetch_stage0.py`; override with `STAGE0=/path/to/sidra`). Refresh `bootstrap/stage0.json` via `make update-bootstrap BOOTSTRAP_TAG=vX.Y.Z` after cutting a release and verify a clean bootstrap from the new lockfile (`rm -rf build/stage0 && make runtime bootstrap`).
 
 ## Module Organization & Splitting Convention
 

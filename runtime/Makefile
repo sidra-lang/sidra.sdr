@@ -9,12 +9,13 @@ IR_CFLAGS = -c -O2 -Wno-override-module -x ir
 IR_CFLAGS_COLD = $(IR_CFLAGS) -Oz
 DEBUG_FLAGS = -D__DEBUG
 SIDRA ?= ../build/sidra2
-RUNTIME_SEED ?= ../bootstrap/stage0_runtime.ll.xz
-CONC_SEED ?= ../bootstrap/stage0_conc.ll.xz
-SYS_FS_SEED ?= ../bootstrap/stage0_sys_fs.ll.xz
-RUNTIME_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(RUNTIME_SEED))
-CONC_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(CONC_SEED))
-SYS_FS_DEP := $(if $(wildcard $(SIDRA)),$(SIDRA),$(SYS_FS_SEED))
+STAGE0_DIR ?= ../build/stage0
+STAGE0_SIDRA ?= $(STAGE0_DIR)/bin/sidra
+STAGE0_LOCK ?= ../bootstrap/stage0.json
+FETCH_STAGE0 ?= ../scripts/fetch_stage0.py
+PYTHON ?= python3
+STAGE0_STAMP := $(STAGE0_DIR)/.stage0_lock_stamp
+RUNTIME_COMPILER_DEP := $(if $(filter 1,$(shell test -x "$(SIDRA)" && echo 1)),$(SIDRA),$(if $(filter 1,$(shell test -x "$(STAGE0_SIDRA)" && echo 1)),$(STAGE0_SIDRA),$(STAGE0_STAMP)))
 RUNTIME_SRCS := $(wildcard src/*.sdr src/*/*.sdr)
 
 # Source files
@@ -28,27 +29,24 @@ OUT_DIR = ../..
 
 all: $(OUT_DIR)/runtime.o
 
-# Emit freestanding IR from the unified pure Sidra runtime package (fallback to bootstrap seed if sidra2 is absent)
-runtime_sdr.ll: $(RUNTIME_SRCS) $(RUNTIME_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding --no-project --src-root src -e src/runtime.sdr -o $@; \
-	else \
-		xz -dc "$(RUNTIME_SEED)" > $@; \
-	fi
+$(STAGE0_STAMP): $(STAGE0_LOCK) $(FETCH_STAGE0)
+	$(PYTHON) "$(FETCH_STAGE0)" --lock "$(STAGE0_LOCK)" --dest "$(STAGE0_DIR)"
 
-conc_sdr.ll: src/conc.sdr src/rc_types.sdr src/rc_types/kernel.sdr src/rc_cycle_kernel.sdr src/rt_externs.sdr $(CONC_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding --no-project --src-root src -e src/conc.sdr -o $@; \
-	else \
-		xz -dc "$(CONC_SEED)" > $@; \
-	fi
+# Emit freestanding IR from the unified pure Sidra runtime package (fallback to Stage-0 binary if sidra2 is absent)
+runtime_sdr.ll: $(RUNTIME_SRCS) $(RUNTIME_COMPILER_DEP)
+	@COMP="$(SIDRA)"; \
+	if [ ! -x "$$COMP" ]; then COMP="$(STAGE0_SIDRA)"; fi; \
+	"$$COMP" --freestanding --no-project --src-root src -e src/runtime.sdr -o $@
 
-sys_fs_sdr.ll: src/sys_fs.sdr src/rt_externs.sdr $(SYS_FS_DEP)
-	@if [ -x "$(SIDRA)" ]; then \
-		"$(SIDRA)" --freestanding --no-project --src-root src -e src/sys_fs.sdr -o $@; \
-	else \
-		xz -dc "$(SYS_FS_SEED)" > $@; \
-	fi
+conc_sdr.ll: src/conc.sdr src/rc_types.sdr src/rc_types/kernel.sdr src/rc_cycle_kernel.sdr src/rt_externs.sdr $(RUNTIME_COMPILER_DEP)
+	@COMP="$(SIDRA)"; \
+	if [ ! -x "$$COMP" ]; then COMP="$(STAGE0_SIDRA)"; fi; \
+	"$$COMP" --freestanding --no-project --src-root src -e src/conc.sdr -o $@
+
+sys_fs_sdr.ll: src/sys_fs.sdr src/rt_externs.sdr $(RUNTIME_COMPILER_DEP)
+	@COMP="$(SIDRA)"; \
+	if [ ! -x "$$COMP" ]; then COMP="$(STAGE0_SIDRA)"; fi; \
+	"$$COMP" --freestanding --no-project --src-root src -e src/sys_fs.sdr -o $@
 
 sys_fs_sdr.o: sys_fs_sdr.ll
 	$(CC) $(IR_CFLAGS_COLD) -o $@ $<

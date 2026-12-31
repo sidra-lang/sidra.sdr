@@ -13,13 +13,12 @@ VERSION             ?= dev
 RUNTIME_LIB         := $(BUILD_DIR)/libsidra_runtime.a
 RUNTIME_BC_LIB      := $(BUILD_DIR)/libsidra_runtime_bc.a
 RUNTIME_BC_META     := $(BUILD_DIR)/libsidra_runtime_bc.meta
-RUNTIME_STAGE0_LIB  := $(BUILD_DIR)/libsidra_runtime_stage0.a
 RUNTIME_IOS_LIB     := $(BUILD_DIR)/libsidra_runtime_ios.a
 RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libsidra_runtime_ios_sim.a
-BOOTSTRAP_SEED           := bootstrap/stage0.ll.xz
-BOOTSTRAP_RUNTIME_SEED   := bootstrap/stage0_runtime.ll.xz
-BOOTSTRAP_CONC_SEED      := bootstrap/stage0_conc.ll.xz
-BOOTSTRAP_SYS_FS_SEED    := bootstrap/stage0_sys_fs.ll.xz
+BOOTSTRAP_LOCK      := bootstrap/stage0.json
+BOOTSTRAP_TAG       ?=
+STAGE0_DIR          := $(BUILD_DIR)/stage0
+STAGE0_STAMP        := $(STAGE0_DIR)/.stage0_lock_stamp
 COMPILER_SRCS            := $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr src/*/*/*/*.sdr)
 RUNTIME_SRCS             := $(wildcard runtime/src/*.sdr runtime/src/*/*.sdr)
 PAL_C_OBJS               := $(BUILD_DIR)/sdr_pal.o $(BUILD_DIR)/sdr_os_fs.o $(BUILD_DIR)/sdr_os_net.o $(BUILD_DIR)/sdr_os_poll.o $(BUILD_DIR)/sdr_os_proc.o
@@ -80,21 +79,32 @@ STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 DEV_OPT    ?= -O1
 DEV_LTO    ?= 0
-HOST_SIDRA ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(BUILD_DIR)/sidra0$(EXE_EXT)"; fi)
-DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(RUNTIME_STAGE0_LIB)))
+HOST_SIDRA ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(STAGE0_DIR)/bin/sidra$(EXE_EXT)"; fi)
+DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(STAGE0_DIR)/lib/libsidra_runtime.a))
 
 ifeq ($(origin STAGE0),undefined)
-  STAGE0     := $(BUILD_DIR)/sidra0$(EXE_EXT)
-  STAGE0_DEP := $(BUILD_DIR)/sidra0$(EXE_EXT)
+  STAGE0     := $(STAGE0_DIR)/bin/sidra$(EXE_EXT)
+  STAGE0_DEP := $(STAGE0_STAMP)
+  ifeq ($(origin STAGE0_RUNTIME),undefined)
+    STAGE0_RUNTIME     := $(STAGE0_DIR)/lib/libsidra_runtime.a
+    STAGE0_RUNTIME_DEP := $(STAGE0_STAMP)
+  else
+    STAGE0_RUNTIME_DEP :=
+  endif
 else
   STAGE0_DEP :=
-endif
-
-ifeq ($(origin STAGE0_RUNTIME),undefined)
-  STAGE0_RUNTIME     := $(RUNTIME_STAGE0_LIB)
-  STAGE0_RUNTIME_DEP := $(RUNTIME_STAGE0_LIB)
-else
-  STAGE0_RUNTIME_DEP :=
+  ifeq ($(origin STAGE0_RUNTIME),undefined)
+    STAGE0_SIBLING_RT := $(firstword $(wildcard $(dir $(STAGE0))../lib/libsidra_runtime.a))
+    ifneq ($(STAGE0_SIBLING_RT),)
+      STAGE0_RUNTIME     := $(STAGE0_SIBLING_RT)
+      STAGE0_RUNTIME_DEP :=
+    else
+      STAGE0_RUNTIME     := $(STAGE0_DIR)/lib/libsidra_runtime.a
+      STAGE0_RUNTIME_DEP := $(STAGE0_STAMP)
+    endif
+  else
+    STAGE0_RUNTIME_DEP :=
+  endif
 endif
 
 .PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install install-fast test test-compiletest test-sanitizers verify-core clean
@@ -107,11 +117,11 @@ all: stage2
 # Sidra's own content-hash cache handles sub-second edits and zero-change hits.
 dev: | $(BUILD_DIR)
 	@if [ ! -x "$(HOST_SIDRA)" ]; then $(MAKE) stage0; fi
-	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) $(RUNTIME_STAGE0_LIB); fi
+	@if [ ! -f "$(DEV_RUNTIME)" ]; then $(MAKE) stage0; fi
 	@$(HOST_ENV) SIDRA_LTO=$(DEV_LTO) CC="$(CC)" $(PYTHON) scripts/stage0_build.py "$(HOST_SIDRA)" build --runtime "$(DEV_RUNTIME)" $(DEV_OPT) -o $(BUILD_DIR)/sidra$(EXE_EXT) || { \
 		rc=$$?; \
-		if [ "$(HOST_SIDRA)" != "$(BUILD_DIR)/sidra0$(EXE_EXT)" ] && [ -f "$(BOOTSTRAP_SEED)" ] && [ "$(BOOTSTRAP_SEED)" -nt "$(HOST_SIDRA)" ]; then \
-			echo "hint: $(HOST_SIDRA) is older than $(BOOTSTRAP_SEED) (grammar/IR cutover?); run 'make stage0 && HOST_SIDRA=$(BUILD_DIR)/sidra0$(EXE_EXT) make dev' or roll 'make install-fast' on main" >&2; \
+		if [ "$(HOST_SIDRA)" != "$(STAGE0_DIR)/bin/sidra$(EXE_EXT)" ] && [ -f "$(BOOTSTRAP_LOCK)" ] && [ "$(BOOTSTRAP_LOCK)" -nt "$(HOST_SIDRA)" ]; then \
+			echo "hint: $(HOST_SIDRA) is older than $(BOOTSTRAP_LOCK) (grammar/IR cutover?); run 'make stage0 && HOST_SIDRA=$(STAGE0_DIR)/bin/sidra$(EXE_EXT) make dev' or roll 'make install-fast' on main" >&2; \
 		fi; \
 		exit $$rc; \
 	}
@@ -138,30 +148,6 @@ $(BUILD_DIR)/sdr_os_poll.o: runtime/sdr_os_poll.c runtime/include/*.h | $(BUILD_
 
 $(BUILD_DIR)/sdr_os_proc.o: runtime/sdr_os_proc.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS_COLD) -c runtime/sdr_os_proc.c -o $(BUILD_DIR)/sdr_os_proc.o
-
-$(BUILD_DIR)/stage0_runtime.ll: $(BOOTSTRAP_RUNTIME_SEED) | $(BUILD_DIR)
-	xz -dc $(BOOTSTRAP_RUNTIME_SEED) > $(BUILD_DIR)/stage0_runtime.ll
-
-$(BUILD_DIR)/stage0_runtime.o: $(BUILD_DIR)/stage0_runtime.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_runtime.ll -o $(BUILD_DIR)/stage0_runtime.o
-
-$(BUILD_DIR)/stage0_conc.ll: $(BOOTSTRAP_CONC_SEED) | $(BUILD_DIR)
-	xz -dc $(BOOTSTRAP_CONC_SEED) > $(BUILD_DIR)/stage0_conc.ll
-
-$(BUILD_DIR)/stage0_conc.o: $(BUILD_DIR)/stage0_conc.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_conc.ll -o $(BUILD_DIR)/stage0_conc.o
-
-$(BUILD_DIR)/stage0_sys_fs.ll: $(BOOTSTRAP_SYS_FS_SEED) | $(BUILD_DIR)
-	xz -dc $(BOOTSTRAP_SYS_FS_SEED) > $(BUILD_DIR)/stage0_sys_fs.ll
-
-$(BUILD_DIR)/stage0_sys_fs.o: $(BUILD_DIR)/stage0_sys_fs.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(HOST_SECTION_FLAGS) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0_sys_fs.ll -o $(BUILD_DIR)/stage0_sys_fs.o
-
-STAGE0_RT_OBJS := $(BUILD_DIR)/stage0_runtime.o $(if $(wildcard $(BOOTSTRAP_CONC_SEED)),$(BUILD_DIR)/stage0_conc.o,) $(BUILD_DIR)/stage0_sys_fs.o $(PAL_C_OBJS)
-
-$(RUNTIME_STAGE0_LIB): $(STAGE0_RT_OBJS) | $(BUILD_DIR)
-	rm -f $(RUNTIME_STAGE0_LIB)
-	$(AR) rcs $(RUNTIME_STAGE0_LIB) $(STAGE0_RT_OBJS)
 
 $(BUILD_DIR)/runtime.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_SRCS) | $(BUILD_DIR)
 	$(BUILD_DIR)/sidra1$(EXE_EXT) --freestanding --no-project --src-root runtime/src -e runtime/src/runtime.sdr -o $(BUILD_DIR)/runtime.ll
@@ -235,16 +221,10 @@ stdlib-sdri-bundle:
 check-docs:
 	$(PYTHON) scripts/check_agent_docs.py
 
-stage0: $(BUILD_DIR)/sidra0$(EXE_EXT)
+stage0: $(STAGE0_STAMP)
 
-$(BUILD_DIR)/stage0.ll: $(BOOTSTRAP_SEED) | $(BUILD_DIR)
-	xz -dc $(BOOTSTRAP_SEED) > $(BUILD_DIR)/stage0.ll
-
-$(BUILD_DIR)/stage0.o: $(BUILD_DIR)/stage0.ll | $(BUILD_DIR)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0.ll -o $(BUILD_DIR)/stage0.o
-
-$(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.o $(RUNTIME_STAGE0_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) $(HOST_PTHREAD) $(BUILD_DIR)/stage0.o $(RUNTIME_STAGE0_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra0$(EXE_EXT)
+$(STAGE0_STAMP): $(BOOTSTRAP_LOCK) scripts/fetch_stage0.py | $(BUILD_DIR)
+	$(PYTHON) scripts/fetch_stage0.py --lock $(BOOTSTRAP_LOCK) --dest $(STAGE0_DIR) --platform $(HOST_OS)-$(HOST_ARCH)
 
 stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
@@ -287,13 +267,17 @@ bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/runtime.ll
 	cp $(BUILD_DIR)/sidra2$(EXE_EXT) $(BUILD_DIR)/sidra3$(EXE_EXT)
 	@echo "Fixed-point verified: stage2.ll == stage3.ll, runtime.ll, conc.ll, and sys_fs.ll."
 
-update-bootstrap: bootstrap
-	@mkdir -p bootstrap
-	xz -9 -e -c $(BUILD_DIR)/stage3.ll > $(BOOTSTRAP_SEED)
-	xz -9 -e -c $(BUILD_DIR)/runtime_stage2.ll > $(BOOTSTRAP_RUNTIME_SEED)
-	xz -9 -e -c $(BUILD_DIR)/conc_stage2.ll > $(BOOTSTRAP_CONC_SEED)
-	xz -9 -e -c $(BUILD_DIR)/sys_fs_stage2.ll > $(BOOTSTRAP_SYS_FS_SEED)
-	@echo "Updated portable bootstrap seeds $(BOOTSTRAP_SEED), $(BOOTSTRAP_RUNTIME_SEED), $(BOOTSTRAP_CONC_SEED), and $(BOOTSTRAP_SYS_FS_SEED)"
+update-bootstrap:
+	@if [ -z "$(BOOTSTRAP_TAG)" ]; then \
+		echo "usage: make update-bootstrap BOOTSTRAP_TAG=vX.Y.Z" >&2; \
+		echo "Steps to refresh the Stage-0 bootstrap seed lockfile:" >&2; \
+		echo "  1. Publish a GitHub Release with all 5 platform archives + SHA256SUMS.txt." >&2; \
+		echo "  2. Run: make update-bootstrap BOOTSTRAP_TAG=<tag>" >&2; \
+		echo "  3. Verify a clean bootstrap: rm -rf $(STAGE0_DIR) && make runtime bootstrap" >&2; \
+		exit 2; \
+	fi
+	$(PYTHON) scripts/fetch_stage0.py --lock $(BOOTSTRAP_LOCK) --update-lock "$(BOOTSTRAP_TAG)"
+	@echo "Updated $(BOOTSTRAP_LOCK) to $(BOOTSTRAP_TAG). Run 'rm -rf $(STAGE0_DIR) && make runtime bootstrap' to verify."
 
 dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" SIDRA_BIN="$(BUILD_DIR)/sidra2$(EXE_EXT)" sh scripts/package_release.sh
