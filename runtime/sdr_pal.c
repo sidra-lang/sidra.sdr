@@ -778,6 +778,30 @@ void *sdr_os_aligned_alloc64(size_t n)
 #endif
 }
 
+void *sdr_os_aligned_calloc64(size_t n)
+{
+#if defined(_WIN32)
+    void *raw = _aligned_malloc(n, 64u);
+    if (raw != NULL) memset(raw, 0, n);
+    return raw;
+#else
+    /* For >= 16 KiB allocations, OS allocators typically satisfy `calloc` from
+     * page-aligned zero-fill-on-demand anonymous mappings, avoiding an eager
+     * user-space `memset` pass while still freeing cleanly via `free()`. */
+    if (n >= 16384u) {
+        void *p = calloc(1u, n);
+        if (p != NULL) {
+            if (((uintptr_t)p & 63u) == 0u) return p;
+            free(p);
+        }
+    }
+    void *raw = NULL;
+    if (posix_memalign(&raw, 64u, n) != 0) return NULL;
+    memset(raw, 0, n);
+    return raw;
+#endif
+}
+
 void sdr_os_aligned_free(void *p)
 {
 #if defined(_WIN32)

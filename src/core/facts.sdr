@@ -73,6 +73,7 @@ use core.facts.env.{
     bceTakeCap, bceDirtyContains,
     refWidthEqual, emptyRefFact, nonNegI64Fact, arrayLenFactForContainerTy, refFactIsEmpty,
     refMeetFact, refJoinFact, refConstFact, refRangeFact,
+    VecFieldKind, VfkArr, VfkLen, VecAssumeMatch, VamIgnore, VamSameField, VamComplementary, vecAssumeMatchEntry,
     emptyFactEnv, emptyFactCell, allocFactId,
     isCellNew, isCellGet, isLenBuiltin, isArrayAllocBuiltin,
     matchStdVecFieldRead, matchStdBytesLenRead, matchStdImmBytesLenRead, ensureImmBytesLenId,
@@ -119,6 +120,7 @@ def initFnStateCore(
         ffContainerLen: cell BceINil,
         ffContainerArr: cell BceINil,
         ffContainerMutCount: cell 0,
+        ffLastVecRead: cell None,
         ffWriteLog: cell Nil,
         ffWriteLen: cell 0,
         ffDiverged: cell false,
@@ -170,6 +172,10 @@ pub def factInitFnState(
 
 pub def factSnapshotEnv(st: FactFnState): FactEnv = @st.ffEnv
 pub def factRestoreEnv(st: FactFnState, env: FactEnv): Void = st.ffEnv <- env
+pub def factEnterNestedScope(st: FactFnState): Void = {
+    let e = @st.ffEnv;
+    st.ffEnv <- FactEnv { ..e, feVecScopeDepth: e.feVecScopeDepth + 1 }
+}
 pub def factSnapshotCells(st: FactFnState): BceStrMap FactCell = @st.ffCells
 pub def factRestoreCells(st: FactFnState, cells: BceStrMap FactCell): Void = st.ffCells <- cells
 
@@ -325,6 +331,9 @@ pub def factBindPatVars(st: FactFnState, pat: Pattern): Void =
 // ============================================================================
 
 def bindContainerLenForId(st: FactFnState, env0: FactEnv, varName: String, cId: FactId, linkVecArr: Bool): Void = {
+    if (linkVecArr && factIdIsValid(cId)) {
+        st.ffLastVecRead <- Some((factIdRaw(cId), @st.ffContainerMutCount, VfkLen))
+    };
     match factMapGet(@st.ffContainerLen, cId) {
         Some(existingLenId) ->
             st.ffEnv <- addVarId(env0, varName, existingLenId),
@@ -353,6 +362,9 @@ def bindContainerLenForId(st: FactFnState, env0: FactEnv, varName: String, cId: 
 }
 
 def bindVecArrForId(st: FactFnState, env0: FactEnv, varName: String, vecId: FactId): Void = {
+    if (factIdIsValid(vecId)) {
+        st.ffLastVecRead <- Some((factIdRaw(vecId), @st.ffContainerMutCount, VfkArr))
+    };
     match factMapGet(@st.ffContainerArr, vecId) {
         Some(existingArrId) ->
             st.ffEnv <- addVarId(env0, varName, existingArrId),
@@ -373,6 +385,7 @@ def bindVecArrForId(st: FactFnState, env0: FactEnv, varName: String, vecId: Fact
 }
 
 def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: TaggedTerm, dirty: BceDirtyCells): Void = {
+    st.ffLastVecRead <- None;
     let val = match rawVal.tnode {
         TmRcDup(inner, _) -> inner,
         _ -> rawVal,
@@ -654,8 +667,70 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
     }
 }
 
+def scanVecAssumeCandidates(
+    xs: List (Int, Int, Int, VecFieldKind, String),
+    vecId: Int,
+    mutCount: Int,
+    curDepth: Int,
+    kind: VecFieldKind,
+    compOpt: Option String
+): (Bool, Option String) = match xs {
+    Nil -> (false, compOpt),
+    Cons((cVec, cMc, cDepth, cKind, cReg), rest) ->
+        match vecAssumeMatchEntry(true, cVec, cMc, cDepth, cKind, vecId, mutCount, curDepth, kind) {
+            VamSameField -> (true, None),
+            VamComplementary ->
+                match compOpt {
+                    Some(_) -> scanVecAssumeCandidates(rest, vecId, mutCount, curDepth, kind, compOpt),
+                    None -> scanVecAssumeCandidates(rest, vecId, mutCount, curDepth, kind, Some(cReg)),
+                },
+            VamIgnore -> scanVecAssumeCandidates(rest, vecId, mutCount, curDepth, kind, compOpt),
+        },
+}
+
 pub def factBindLet(st: FactFnState, varName: String, varTy: Type, val: TaggedTerm, dirtyInVal: BceWriteSummary): Void =
     bindLetWithDirty(st, varName, varTy, val, bceMakeDirtyCells(dirtyInVal))
+
+/// Bind a `let` in `FactFnState` and, if `bindLetWithDirty` emitted a `std.vec.Vec` field-read event
+/// matching `ssaRegOpt`, pair it against active dominating `FactEnv.feVecFields` via the verified
+/// `vecAssumeMatchEntry` kernel. Returns `Some((lenReg, arrReg))` iff emitting `@llvm.assume(len <= cap)`
+/// is proven valid for the current container, mutation epoch, and scope.
+pub def factBindLetWithVecAssume(
+    st: FactFnState,
+    varName: String,
+    varTy: Type,
+    val: TaggedTerm,
+    dirtyInVal: BceWriteSummary,
+    ssaRegOpt: Option (String, String)
+): Option (String, String) = {
+    bindLetWithDirty(st, varName, varTy, val, bceMakeDirtyCells(dirtyInVal));
+    match (@st.ffLastVecRead, ssaRegOpt) {
+        (Some((vecId, mc, kind)), Some((ssaReg, llvmTy))) -> {
+            let expectedTy = match kind { VfkLen -> "i64", VfkArr -> "ptr" };
+            if (llvmTy != expectedTy) None
+            else {
+                let env1 = @st.ffEnv;
+                let curDepth = env1.feVecScopeDepth;
+                let (hasSame, compOpt) = scanVecAssumeCandidates(env1.feVecFields, vecId, mc, curDepth, kind, None);
+                if (hasSame) None
+                else {
+                    st.ffEnv <- FactEnv {
+                        ..env1,
+                        feVecFields: Cons((vecId, mc, curDepth, kind, ssaReg), env1.feVecFields),
+                    };
+                    match compOpt {
+                        Some(otherReg) -> match kind {
+                            VfkLen -> Some((ssaReg, otherReg)),
+                            VfkArr -> Some((otherReg, ssaReg)),
+                        },
+                        None -> None,
+                    }
+                }
+            }
+        },
+        _ -> None,
+    }
+}
 
 pub def factOnCellSet(st: FactFnState, cellName: String, newValTm: TaggedTerm, dirtyInVal: BceWriteSummary): Void =
     if (mapContains(st.ffSafeCells, cellName)) {

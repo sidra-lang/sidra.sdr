@@ -7931,7 +7931,7 @@ def main(): Void = {
                 strContains(irVer1, "\"target-features\"=\"+sse4.2,+popcnt\"")
                 && !strContains(irVer1, "call void @sdr_div_zero_fail()");
             let okDef =
-                strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
+                strContains(irDef1, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma,+bmi,+bmi2,+lzcnt,+f16c,+movbe\"")
                 && strContains(irDef1, "call void @sdr_div_zero_fail()");
             let okPort =
                 !strContains(irPort, "\"target-features\"=");
@@ -38033,7 +38033,8 @@ assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in testFillAndZeroPri
 assert "__inst_sys$ffi$RawPtr_" not in ir, "expected no RawPtr dictionary overhead in IR"
 
 f = get_fn("std.bytes.bytesZeroed")
-assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in std.bytes.bytesZeroed:\n{f}"
+assert "@rc_foreign_ptr_alloc(" in f, f"expected zero-initialized rc_foreign_ptr_alloc in std.bytes.bytesZeroed:\n{f}"
+assert "@llvm.memset" not in f, f"unexpected redundant llvm.memset in std.bytes.bytesZeroed:\n{f}"
 PYEOF
 # 124c. Multi-module cross-CGU inlining + Result/withForeign SROA verification
 T124_PROJ="$T124_DIR/cross_mod"
@@ -40020,6 +40021,10 @@ PASS=$((PASS + 1))
 
 # 191. Wave 1 high-level SIMD ByteScan UFCS API + Mmap wrappers + 3-backend parity + Z3 mutants
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/simd_byte_scan.sh
+PASS=$((PASS + 1))
+
+# 192. Wave 2A perf & safety invariants (oversize large cache, OS-zeroed ForeignPtr, --cpu, Vec @llvm.assume autovec, raw-Ptr TBAA soundness, zero-RC Vec/Map fast paths)
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave2a_perf_invariants.sh
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
