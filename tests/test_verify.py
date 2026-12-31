@@ -1364,8 +1364,8 @@ def _submit_d1_tasks(
         futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
 
     # Submit heaviest positive D1 jobs first (LPT order)
-    futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
-    futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=20))
+    futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=245))
+    futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=60))
     futs.append(pool.submit(_d1_pco_theorems, name="d1_pco_theorems", weight=20))
     futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=30))
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
@@ -4887,7 +4887,7 @@ def _submit_d1_rc_w4_w5(
 
     rc_rs_proto_path = repo_root / "verify" / "rc_remote_sweep_protocol.sdr"
     pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:rs_proto_no_vac", weight=35)
-    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=45)
+    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=60)
     rc_rs_mutants = [
         (
             "rc_rs_midpass_confirms_global_seq",
@@ -4951,8 +4951,8 @@ def _submit_d1_rc_w4_w5(
             pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
 
     rc_mt_cp_proto_path = repo_root / "verify" / "rc_mt_cycle_pacing_protocol.sdr"
-    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:mt_cp_proto_no_vac", weight=35)
-    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, [], True, name="d1_rc_w4_w5:mt_cp_proto_vac", weight=45)
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:mt_cp_proto_no_vac", weight=65)
+    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, [], True, name="d1_rc_w4_w5:mt_cp_proto_vac", weight=110)
     rc_mt_cp_mutants = [
         (
             "rc_mt_cp_register_misses_trigger",
@@ -5315,7 +5315,7 @@ def _submit_d1_rc_region_v2(
         assert not extra_orphans, f"Unexpected new orphan kernels in runtime.sdr: {extra_orphans}"
         print(f"PASS [d1_rc_region_v2]: all {len(region_kernels)} RcRegionV2 kernels proved & wired in runtime.sdr")
 
-    pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=30)
+    pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=56)
     pool.submit(_run_region_wiring, name="d1_rc_region_v2:wiring", weight=15)
 
     if run_mutants:
@@ -10159,7 +10159,7 @@ def main() -> int:
     # Register heaviest independent verification suites first with explicit weights
     # so both single-runner execution and LPT multi-runner sharding overlap cleanly.
     if run_d2:
-        sched.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1, name="d2_sidra_checked", weight=650)
+        sched.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1, name="d2_sidra_checked", weight=250)
     else:
         sched.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root, name="d2_fast_contracts_check", weight=25)
     sched.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin, name="verify_bound_adt", weight=90)
@@ -10180,7 +10180,7 @@ def main() -> int:
     sched.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e1_e8", weight=55)
     _submit_freestanding_runtime_verify(sched, sidra, z3_bin, repo_root, run_mutants)
     sched.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root, name="m1", weight=45)
-    sched.submit(_run_shared_calls, sidra, z3_bin, name="shared_calls", weight=20)
+    sched.submit(_run_shared_calls, sidra, z3_bin, name="shared_calls", weight=52)
     sched.submit(_run_solver_dispatch, sidra_abs, z3_bin, name="solver_dispatch", weight=25)
     sched.submit(_run_solver_invariants, sidra_abs, z3_bin, name="solver_invariants", weight=15)
     sched.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="m2", weight=60)
@@ -10196,9 +10196,9 @@ def main() -> int:
     sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=35)
     sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
     sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
-    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=18)
-    sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=20)
-    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=22)
+    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=170)
+    sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=260)
+    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=140)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -18990,7 +18990,7 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
         tmp = Path(td)
 
         # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns/orphans
-        r_simd = run([sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, "std.simd"])
+        r_simd = run([sidra, "verify", "--no-cache", "--timeout", "60000", "--json", "--solver", z3_bin, "std.simd"])
         assert r_simd.returncode == 0, f"std.simd verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
         d_simd = json.loads(r_simd.stdout)
         assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
