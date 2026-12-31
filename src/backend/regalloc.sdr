@@ -11,6 +11,7 @@ use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
 use backend.arm64_enc.{arm64Align16}
+use backend.x86_64_enc.{x64Win64GpArgReg}
 use backend.target.{
   TargetArch, TaArm64, TaX86_64, TargetAbi, TabiWin64, NativeTarget, NtDarwinArm64,
   TargetSpec, targetSpecOf
@@ -18,7 +19,7 @@ use backend.target.{
 use backend.lir.{
   RegClass, RcGp,
   CallArgKind, CakArgGp32, CakArgGp8, CakArgFp32, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32,
-  CakArgSysVStruct, CakArgStackMem,
+  CakArgSysVStruct, CakArgStackMem, CakArgWin64RegStruct,
   callArgRegClass,
   LirRetKind, LrkCSret,
   LirInst, LiMov, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
@@ -535,6 +536,152 @@ pub def placeSysVX64CallArgKind(
   },
 }
 
+/// Unified Win64 (`windows-x86_64`) positional argument placement result shared across
+/// frame sizing, outgoing call marshaling, and incoming parameter reception.
+pub data Win64ArgPlaceKind {
+  W64pGpReg, // positional GP reg (rcx/rdx/r8/r9) for scalar/ptr/indirect-struct-ptr
+  W64pFpReg, // positional XMM reg (xmm0..xmm3); mirrored to GP reg when `w64DualPassGp`
+  W64pStructReg, // 1/2/4/8B C struct word loaded from ptr into positional GP reg
+  W64pStackGp, // 8B GP scalar/ptr at [rsp + w64StackOff] / [rbp + 16 + w64StackOff]
+  W64pStackFp, // 8B FP scalar at [rsp + w64StackOff] / [rbp + 16 + w64StackOff]
+  W64pStackStruct, // 1/2/4/8B C struct word at [rsp + w64StackOff] / [rbp + 16 + w64StackOff]
+} : Eq
+
+pub data Win64ArgPlacement {
+  w64Kind: Win64ArgPlaceKind,
+  w64GpReg: Int, // physical GP reg (1/2/8/9) for reg slots (incl. variadic FP dual-pass), else -1
+  w64FpReg: Int, // physical XMM reg (0..3) when W64pFpReg, else -1
+  w64DualPassGp: Bool, // true iff W64pFpReg && isCAbi (variadic float dual-pass into GP + XMM)
+  w64StackOff: Int, // stack offset relative to RSP (outgoing) / RBP+16 (incoming), always >= 32
+  w64NextSlot: Int, // curSlot + 1 (shared positional cursor for both GP and FP)
+  w64NextStackOff: Int, // unchanged for slots 0..3; curStackOff + 8 for slots >= 4
+}
+
+/// Verified Win64 positional argument placement kernel (Microsoft x64 calling convention).
+///   `argClass`:
+///     0 = GP scalar / pointer / indirect (>8B or non-pow2) C struct pointer
+///     1 = FP scalar (`Float` / `Float32`)
+///     2 = 1/2/4/8-byte C struct passed by value in a single GP slot
+/// Proves positional slot sharing across GP/XMM (`0..3` -> `RCX/XMM0`, `RDX/XMM1`, `R8/XMM2`,
+/// `R9/XMM3`), variadic FP dual-passing (`isCAbi ==> w64DualPassGp`), mandatory 32-byte shadow
+/// space lower bound, and 8-byte stack slot advancement for slots `>= 4`.
+pub verified def win64PlaceArg(
+  curSlot: Int,
+  curStackOff: Int,
+  argClass: Int,
+  isCAbi: Bool
+): Win64ArgPlacement
+  requires 0 <= curSlot && curSlot <= 4096
+  requires 32 <= curStackOff && curStackOff <= 65536
+  requires(curStackOff & 7) == 0
+  requires 0 <= argClass && argClass <= 2
+  ensures p ->
+  (p.w64NextSlot == curSlot + 1)
+  && (32 <= p.w64NextStackOff && (p.w64NextStackOff & 7) == 0)
+  && ((curSlot < 4) ==> (
+    p.w64NextStackOff == curStackOff
+    && p.w64GpReg == x64Win64GpArgReg(curSlot)
+    && ((argClass == 0) ==> (p.w64Kind == W64pGpReg && p.w64FpReg == -1 && !p.w64DualPassGp))
+    && ((argClass == 1) ==> (p.w64Kind == W64pFpReg && p.w64FpReg == curSlot && (p.w64DualPassGp <==> isCAbi)))
+    && ((argClass == 2) ==> (p.w64Kind == W64pStructReg && p.w64FpReg == -1 && !p.w64DualPassGp))
+  ))
+  && ((curSlot >= 4) ==> (
+    p.w64GpReg == -1 && p.w64FpReg == -1 && !p.w64DualPassGp
+    && p.w64StackOff == curStackOff && p.w64NextStackOff == curStackOff + 8
+    && ((argClass == 0) ==> (p.w64Kind == W64pStackGp))
+    && ((argClass == 1) ==> (p.w64Kind == W64pStackFp))
+    && ((argClass == 2) ==> (p.w64Kind == W64pStackStruct))
+  ))
+  = if (curSlot < 4) {
+    let gpR = x64Win64GpArgReg(curSlot);
+    if (argClass == 0) {
+      Win64ArgPlacement {
+        w64Kind: W64pGpReg, w64GpReg: gpR, w64FpReg: -1, w64DualPassGp: false,
+        w64StackOff: curStackOff, w64NextSlot: curSlot + 1, w64NextStackOff: curStackOff,
+      }
+    } else if (argClass == 1) {
+      Win64ArgPlacement {
+        w64Kind: W64pFpReg, w64GpReg: gpR, w64FpReg: curSlot, w64DualPassGp: isCAbi,
+        w64StackOff: curStackOff, w64NextSlot: curSlot + 1, w64NextStackOff: curStackOff,
+      }
+    } else {
+      Win64ArgPlacement {
+        w64Kind: W64pStructReg, w64GpReg: gpR, w64FpReg: -1, w64DualPassGp: false,
+        w64StackOff: curStackOff, w64NextSlot: curSlot + 1, w64NextStackOff: curStackOff,
+      }
+    }
+  } else {
+    let k = if (argClass == 0) W64pStackGp else if (argClass == 1) W64pStackFp else W64pStackStruct;
+    Win64ArgPlacement {
+      w64Kind: k, w64GpReg: -1, w64FpReg: -1, w64DualPassGp: false,
+      w64StackOff: curStackOff, w64NextSlot: curSlot + 1, w64NextStackOff: curStackOff + 8,
+    }
+  }
+
+/// Unified Win64 call/entry initial cursor, 32-byte shadow space, and hidden `sret` plan.
+/// Single source of truth shared across frame sizing, outgoing call marshaling, and entry/return.
+pub data Win64CallInitPlan {
+  wcipHasSret: Bool,
+  wcipSretPhysReg: Int, // 1 (rcx) when hasSret, -1 otherwise
+  wcipStartSlotIdx: Int, // 1 when hasSret (slot 0 occupied by hidden sret in rcx), 0 otherwise
+  wcipShadowSpaceBytes: Int, // always 32 bytes (Win64 mandatory home space)
+  wcipRetSretInRax: Bool, // Win64 mandates returning the hidden sret pointer in rax
+} : Eq
+
+/// Verified Win64 hidden sret & 32-byte shadow-space initializer.
+/// Couples directly with `win64PlaceArg` to prove that when `hasSret == true`, `rcx` (slot 0)
+/// holds the hidden return pointer, the first explicit integer arg goes to `rdx (2)`, the first
+/// explicit float arg goes to `xmm1 (1)`, and the 4th explicit arg (slot 4) spills at `[rsp+32]`.
+pub verified def win64PlanCallInit(hasSret: Bool): Win64CallInitPlan
+  ensures p ->
+  (p.wcipHasSret == hasSret)
+  && (p.wcipShadowSpaceBytes == 32)
+  && (hasSret ==> (
+    p.wcipSretPhysReg == 1
+    && p.wcipStartSlotIdx == 1
+    && p.wcipRetSretInRax
+    && win64PlaceArg(p.wcipStartSlotIdx, p.wcipShadowSpaceBytes, 0, false).w64GpReg == 2
+    && win64PlaceArg(p.wcipStartSlotIdx, p.wcipShadowSpaceBytes, 1, false).w64FpReg == 1
+  ))
+  && (!hasSret ==> (
+    p.wcipSretPhysReg == -1
+    && p.wcipStartSlotIdx == 0
+    && !p.wcipRetSretInRax
+    && win64PlaceArg(p.wcipStartSlotIdx, p.wcipShadowSpaceBytes, 0, false).w64GpReg == 1
+    && win64PlaceArg(p.wcipStartSlotIdx, p.wcipShadowSpaceBytes, 1, false).w64FpReg == 0
+  ))
+  = if (hasSret) {
+    Win64CallInitPlan {
+      wcipHasSret: true,
+      wcipSretPhysReg: 1,
+      wcipStartSlotIdx: 1,
+      wcipShadowSpaceBytes: 32,
+      wcipRetSretInRax: true,
+    }
+  } else {
+    Win64CallInitPlan {
+      wcipHasSret: false,
+      wcipSretPhysReg: -1,
+      wcipStartSlotIdx: 0,
+      wcipShadowSpaceBytes: 32,
+      wcipRetSretInRax: false,
+    }
+  }
+
+/// Place a `CallArgKind` through the verified `win64PlaceArg` transition kernel.
+pub def placeWin64CallArgKind(
+  curSlot: Int,
+  curStackOff: Int,
+  cak: CallArgKind,
+  isCAbi: Bool
+): Win64ArgPlacement = match cak {
+  CakArgWin64RegStruct -> win64PlaceArg(curSlot, curStackOff, 2, isCAbi),
+  _ -> match callArgRegClass(cak) {
+    RcGp -> win64PlaceArg(curSlot, curStackOff, 0, isCAbi),
+    _ -> win64PlaceArg(curSlot, curStackOff, 1, isCAbi),
+  },
+}
+
 pub def callArgDarwinSize(k: CallArgKind): Int = match k {
   CakArgGp8 -> 1,
   CakArgGp32 -> 4,
@@ -554,12 +701,14 @@ pub verified def raPlanFrameLayout(
   spillSlots: Int,
   savedGpCount: Int,
   savedFpCount: Int,
+  fpSaveBytesEach: Int,
   maxOutStackBytes: Int
 ): FrameLayout
   requires 0 <= localBytes && localBytes <= 1048576
   requires 0 <= spillSlots && spillSlots <= 65536
   requires 0 <= savedGpCount && savedGpCount <= 10
-  requires 0 <= savedFpCount && savedFpCount <= 8
+  requires 0 <= savedFpCount && savedFpCount <= 10
+  requires fpSaveBytesEach == 8 || fpSaveBytesEach == 16
   requires 0 <= maxOutStackBytes && maxOutStackBytes <= 8192
   ensures fl ->
   fl.flOutArgsOff == 0
@@ -571,7 +720,8 @@ pub verified def raPlanFrameLayout(
   && (fl.flSavedGpOff & 15) == 0
   && fl.flSavedFpOff >= fl.flSavedGpOff + raPairCount(savedGpCount) * 16
   && (fl.flSavedFpOff & 15) == 0
-  && fl.flTotalBytes >= fl.flSavedFpOff + raPairCount(savedFpCount) * 16
+  && ((fpSaveBytesEach == 8) ==> (fl.flTotalBytes >= fl.flSavedFpOff + raPairCount(savedFpCount) * 16))
+  && ((fpSaveBytesEach == 16) ==> (fl.flTotalBytes >= fl.flSavedFpOff + savedFpCount * 16))
   && (fl.flTotalBytes & 15) == 0
   = {
     let localsOff = (maxOutStackBytes + 7) & (0 - 8);
@@ -579,7 +729,7 @@ pub verified def raPlanFrameLayout(
     let savedGpOff = arm64Align16(spillsOff + spillSlots * 8);
     let gpBytes = raPairCount(savedGpCount) * 16;
     let savedFpOff = savedGpOff + gpBytes;
-    let fpBytes = raPairCount(savedFpCount) * 16;
+    let fpBytes = if (fpSaveBytesEach == 16) savedFpCount * 16 else raPairCount(savedFpCount) * 16;
     let totalBytes = arm64Align16(savedFpOff + fpBytes);
     FrameLayout {
       flOutArgsOff: 0,
@@ -733,19 +883,30 @@ def countOutStackBytesForTarget(
     });
     @curOff
   },
-  TaX86_64 -> {
-    let initPlan = sysvX64PlanCallInit(match retKind { LrkCSret -> true, _ -> false });
-    let nGp = cell initPlan.scipStartGpIdx;
-    let nFp = cell initPlan.scipStartFpIdx;
-    let curOff = cell (if (spec.tsHasShadowSpace) 32 else 0);
-    args.forEach(((_, cak)) -> {
-      let pl = placeSysVX64CallArgKind(@nGp, @nFp, @curOff, cak);
-      nGp <- pl.sxpNextGp;
-      nFp <- pl.sxpNextFp;
-      curOff <- pl.sxpNextStackOff
-    });
-    @curOff
-  },
+  TaX86_64 ->
+    if (spec.tsAbi == TabiWin64) {
+      let initPlan = win64PlanCallInit(match retKind { LrkCSret -> true, _ -> false });
+      let slotIdx = cell initPlan.wcipStartSlotIdx;
+      let curOff = cell initPlan.wcipShadowSpaceBytes;
+      args.forEach(((_, cak)) -> {
+        let pl = placeWin64CallArgKind(@slotIdx, @curOff, cak, isCAbi);
+        slotIdx <- pl.w64NextSlot;
+        curOff <- pl.w64NextStackOff
+      });
+      @curOff
+    } else {
+      let initPlan = sysvX64PlanCallInit(match retKind { LrkCSret -> true, _ -> false });
+      let nGp = cell initPlan.scipStartGpIdx;
+      let nFp = cell initPlan.scipStartFpIdx;
+      let curOff = cell 0;
+      args.forEach(((_, cak)) -> {
+        let pl = placeSysVX64CallArgKind(@nGp, @nFp, @curOff, cak);
+        nGp <- pl.sxpNextGp;
+        nFp <- pl.sxpNextFp;
+        curOff <- pl.sxpNextStackOff
+      });
+      @curOff
+    },
 }
 
 // ============================================================================
@@ -1047,13 +1208,13 @@ pub def allocateRegistersForTarget(fn: LirFn, target: NativeTarget): RegAllocRes
   let calleeFpPool = match spec.tsArch {
     TaArm64 -> [8, 9, 10, 11, 12, 13, 14, 15],
     TaX86_64 ->
-      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13]
+      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
       else Nil,
   };
   let fullFpPool = match spec.tsArch {
     TaArm64 -> [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15],
     TaX86_64 ->
-      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13]
+      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
       else [8, 9, 10, 11, 12, 13],
   };
   let calleeGpSet: Map Int Bool = mapNew();
@@ -1185,7 +1346,8 @@ pub def allocateRegistersForTarget(fn: LirFn, target: NativeTarget): RegAllocRes
   let usedGp = (@usedGpRev).listRev();
   let usedFp = (@usedFpRev).listRev();
 
-  let frame = raPlanFrameLayout(fn.lfLocalBytes, @nextSpill, usedGp.len(), usedFp.len(), @maxOutBytes);
+  let fpSaveBytesEach = if (spec.tsAbi == TabiWin64) 16 else 8;
+  let frame = raPlanFrameLayout(fn.lfLocalBytes, @nextSpill, usedGp.len(), usedFp.len(), fpSaveBytesEach, @maxOutBytes);
   RegAllocResult {
     raRpoBlocks: rpo,
     raLocs: locs,

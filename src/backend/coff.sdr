@@ -1,0 +1,604 @@
+// Pure Sidra PE/COFF Relocatable Object (`.obj`) Emitter (`backend.coff`)
+//
+// Emits standard 64-bit little-endian PE/COFF (`IMAGE_FILE_MACHINE_AMD64`, `0x8664`)
+// relocatable object files for `windows-x86_64` with `.text`, `.rdata`, `.data`,
+// `.bss`, optional `.CRT$XCU` static initializer section, 10-byte COFF relocation
+// records (including `IMAGE_SCN_LNK_NRELOC_OVFL` extended counts when `>= 65535`),
+// 18-byte COFF symbol records (inline `<=8B` names and COFF string table offsets
+// for `>8B` names), and COFF string table.
+
+use std.control.{forEach, len}
+use std.option.{Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushBytes as pushBytes, bytesPushStr as pushStr}
+use backend.target.{
+  TargetArch, TaArm64, TaX86_64, targetSpecOf,
+  ObjSect, OsText, OsConst, OsData, OsBss, OsInitArray,
+  ObjRelocKind, OrkAbs64, OrkX64Plt32, OrkX64Pc32, OrkCoffAddr32Nb,
+  ObjSymDef, ObjReloc, ObjModuleInput
+}
+
+// ============================================================================
+// 1. Verified PE/COFF Constants, Encoding & Layout Kernels
+// ============================================================================
+
+/// Round `off` up to a multiple of `1 << alignPow2` (`alignPow2` in `0..12`).
+pub verified def coffAlignUp(off: Int, alignPow2: Int): Int
+  requires 0 <= off && off <= 1073741824
+  requires 0 <= alignPow2 && alignPow2 <= 12
+  ensures r -> r >= off
+  && (r & ((1 << alignPow2) - 1)) == 0
+  && (r - off) < (1 << alignPow2)
+  = {
+    let a = 1 << alignPow2;
+    (off + a - 1) & (0 - a)
+  }
+
+/// Verified PE/COFF `Machine` header field (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`, `IMAGE_FILE_MACHINE_ARM64 = 0xAA64`).
+pub verified def coffMachineId(arch: TargetArch): Int
+  ensures m ->
+  ((arch == TaX86_64) <==> (m == 34404))
+  && ((arch == TaArm64) <==> (m == 43620))
+  = match arch {
+    TaX86_64 -> 34404,
+    TaArm64 -> 43620,
+  }
+
+/// Verified COFF AMD64 relocation type code mapping:
+///   - `OrkAbs64`        -> `IMAGE_REL_AMD64_ADDR64`   (`1`)
+///   - `OrkCoffAddr32Nb` -> `IMAGE_REL_AMD64_ADDR32NB` (`3`)
+///   - `OrkX64Pc32`      -> `IMAGE_REL_AMD64_REL32`    (`4`)
+///   - `OrkX64Plt32`     -> `IMAGE_REL_AMD64_REL32`    (`4`)
+///   - unsupported kinds -> `IMAGE_REL_AMD64_ABSOLUTE` (`0`, fail-closed)
+pub verified def coffRelocTypeCode(kind: ObjRelocKind): Int
+  ensures code ->
+  0 <= code && code <= 16
+  && ((kind == OrkAbs64) <==> (code == 1))
+  && ((kind == OrkCoffAddr32Nb) <==> (code == 3))
+  && ((kind == OrkX64Pc32 || kind == OrkX64Plt32) <==> (code == 4))
+  && ((kind != OrkAbs64 && kind != OrkCoffAddr32Nb && kind != OrkX64Pc32 && kind != OrkX64Plt32) ==> (code == 0))
+  = match kind {
+    OrkAbs64 -> 1, // IMAGE_REL_AMD64_ADDR64
+    OrkCoffAddr32Nb -> 3, // IMAGE_REL_AMD64_ADDR32NB
+    OrkX64Pc32 -> 4, // IMAGE_REL_AMD64_REL32
+    OrkX64Plt32 -> 4, // IMAGE_REL_AMD64_REL32
+    _ -> 0, // IMAGE_REL_AMD64_ABSOLUTE
+  }
+
+/// Verified 1-based COFF section number mapping:
+///   1: `.text`, 2: `.rdata`, 3: `.data`, 4: `.bss`, 5: `.CRT$XCU` (when `hasInitSect`).
+pub verified def coffSectNumber(sect: ObjSect, hasInitSect: Bool): Int
+  ensures num ->
+  ((sect == OsText) ==> (num == 1))
+  && ((sect == OsConst) ==> (num == 2))
+  && ((sect == OsData) ==> (num == 3))
+  && ((sect == OsBss) ==> (num == 4))
+  && ((sect == OsInitArray && hasInitSect) ==> (num == 5))
+  && ((sect == OsInitArray && !hasInitSect) ==> (num == 0))
+  = match sect {
+    OsText -> 1,
+    OsConst -> 2,
+    OsData -> 3,
+    OsBss -> 4,
+    OsInitArray -> if (hasInitSect) 5 else 0,
+  }
+
+/// Verified PE/COFF section `Characteristics` flags (content kind, alignment, R/W/X permissions,
+/// and optional `IMAGE_SCN_LNK_NRELOC_OVFL = 0x01000000` when relocation count >= 65535).
+pub verified def coffSectCharacteristics(sect: ObjSect, hasExtendedRelocs: Bool): Int
+  ensures ch ->
+  (((ch >>> 24) & 1) == (if (hasExtendedRelocs) 1 else 0))
+  && ((sect == OsText) ==> (
+    ((ch & 32) == 32)
+    && (((ch >>> 20) & 15) == 5)
+    && (((ch >>> 29) & 1) == 1)
+    && (((ch >>> 30) & 1) == 1)
+    && (((ch >>> 31) & 1) == 0)
+  ))
+  && ((sect == OsConst || sect == OsInitArray) ==> (
+    ((ch & 64) == 64)
+    && (((ch >>> 20) & 15) == 4)
+    && (((ch >>> 29) & 1) == 0)
+    && (((ch >>> 30) & 1) == 1)
+    && (((ch >>> 31) & 1) == 0)
+  ))
+  && ((sect == OsData) ==> (
+    ((ch & 64) == 64)
+    && (((ch >>> 20) & 15) == 4)
+    && (((ch >>> 29) & 1) == 0)
+    && (((ch >>> 30) & 1) == 1)
+    && (((ch >>> 31) & 1) == 1)
+  ))
+  && ((sect == OsBss) ==> (
+    ((ch & 128) == 128)
+    && (((ch >>> 20) & 15) == 4)
+    && (((ch >>> 29) & 1) == 0)
+    && (((ch >>> 30) & 1) == 1)
+    && (((ch >>> 31) & 1) == 1)
+  ))
+  = {
+    let base = match sect {
+      OsText -> 1615855648, // 0x60500020: CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
+      OsConst -> 1077936192, // 0x40400040: INITIALIZED_DATA | ALIGN_8BYTES | MEM_READ
+      OsData -> 3225419840, // 0xC0400040: INITIALIZED_DATA | ALIGN_8BYTES | MEM_READ | MEM_WRITE
+      OsBss -> 3225419904, // 0xC0400080: UNINITIALIZED_DATA | ALIGN_8BYTES | MEM_READ | MEM_WRITE
+      OsInitArray -> 1077936192, // 0x40400040: INITIALIZED_DATA | ALIGN_8BYTES | MEM_READ
+    };
+    if (hasExtendedRelocs) base | 16777216 else base
+  }
+
+/// COFF relocation table header encoding plan handling the 16-bit `NumberOfRelocations` ceiling.
+pub data CoffRelocHeaderPlan {
+  crhpHasOverflow: Bool,
+  crhpHeaderCount: Int,
+  crhpStoredEntries: Int,
+  crhpByteSize: Int,
+} : Eq
+
+/// Verified COFF relocation count and byte-size planner:
+///   - `0 <= rawCount < 65535`: stored directly (`headerCount = rawCount`, `storedEntries = rawCount`).
+///   - `rawCount >= 65535`: sets `IMAGE_SCN_LNK_NRELOC_OVFL`, `headerCount = 65535`, and prepends
+///     1 synthetic 10-byte overflow count record (`storedEntries = rawCount + 1`).
+pub verified def coffPlanRelocHeader(rawCount: Int): CoffRelocHeaderPlan
+  requires 0 <= rawCount && rawCount <= 1048576
+  ensures p ->
+  (p.crhpHasOverflow <==> (rawCount >= 65535))
+  && (0 <= p.crhpHeaderCount && p.crhpHeaderCount <= 65535)
+  && ((rawCount < 65535) ==> (p.crhpHeaderCount == rawCount && p.crhpStoredEntries == rawCount))
+  && ((rawCount >= 65535) ==> (p.crhpHeaderCount == 65535 && p.crhpStoredEntries == rawCount + 1))
+  && (p.crhpByteSize == p.crhpStoredEntries * 10)
+  && ((rawCount == 0) <==> (p.crhpByteSize == 0))
+  = if (rawCount >= 65535) {
+    let entries = rawCount + 1;
+    CoffRelocHeaderPlan {
+      crhpHasOverflow: true,
+      crhpHeaderCount: 65535,
+      crhpStoredEntries: entries,
+      crhpByteSize: entries * 10,
+    }
+  } else {
+    CoffRelocHeaderPlan {
+      crhpHasOverflow: false,
+      crhpHeaderCount: rawCount,
+      crhpStoredEntries: rawCount,
+      crhpByteSize: rawCount * 10,
+    }
+  }
+
+/// COFF 18-byte symbol record metadata (`StorageClass`, `Type`, inline vs string-table name).
+pub data CoffSymMeta {
+  csmStorageClass: Int, // 2 = IMAGE_SYM_CLASS_EXTERNAL, 3 = IMAGE_SYM_CLASS_STATIC
+  csmType: Int, // 0x20 (32) = function, 0 = data/undef
+  csmUseStrTab: Bool, // true iff nameLen > 8
+} : Eq
+
+/// Verified COFF symbol record metadata planner.
+pub verified def coffPlanSymbolMeta(
+  isDefined: Bool,
+  isGlobal: Bool,
+  isFunc: Bool,
+  nameLen: Int
+): CoffSymMeta
+  requires 0 <= nameLen && nameLen <= 65536
+  ensures m ->
+  ((!isDefined || isGlobal) <==> (m.csmStorageClass == 2))
+  && ((isDefined && !isGlobal) <==> (m.csmStorageClass == 3))
+  && ((isDefined && isFunc) <==> (m.csmType == 32))
+  && ((!isDefined || !isFunc) <==> (m.csmType == 0))
+  && (m.csmUseStrTab <==> (nameLen > 8))
+  = CoffSymMeta {
+    csmStorageClass: if (!isDefined || isGlobal) 2 else 3,
+    csmType: if (isDefined && isFunc) 32 else 0,
+    csmUseStrTab: nameLen > 8,
+  }
+
+/// Complete PE/COFF file offset, section count, and table layout plan.
+pub data CoffLayoutPlan {
+  clpNumSections: Int,
+  clpTextOff: Int,
+  clpTextRelocOff: Int,
+  clpTextRelocBytes: Int,
+  clpRdataOff: Int,
+  clpDataOff: Int,
+  clpDataRelocOff: Int,
+  clpDataRelocBytes: Int,
+  clpInitOff: Int,
+  clpInitBytes: Int,
+  clpInitRelocOff: Int,
+  clpInitRelocBytes: Int,
+  clpSymtabOff: Int,
+  clpSymtabBytes: Int,
+  clpStrtabOff: Int,
+  clpStrtabTotalSize: Int,
+  clpTotalFileSize: Int,
+}
+
+/// Verified PE/COFF file layout planner.
+/// Proves 20-byte COFF file header + `40 * clpNumSections` section headers, 16-byte alignment
+/// for `.text`, 8-byte alignment for `.rdata`/`.data`/`.CRT$XCU`, 4-byte alignment for
+/// relocation tables and symbol table, strict non-overlapping monotonicity across every region,
+/// 18-byte symbol table record stride, 4-byte string-table size prefix, and exact total file size.
+pub verified def coffPlanLayout(
+  textLen: Int,
+  rdataLen: Int,
+  dataLen: Int,
+  initFuncCount: Int,
+  textRelocCount: Int,
+  dataRelocCount: Int,
+  symCount: Int,
+  strtabPayloadLen: Int
+): CoffLayoutPlan
+  requires 0 <= textLen && textLen <= 134217728
+  requires 0 <= rdataLen && rdataLen <= 134217728
+  requires 0 <= dataLen && dataLen <= 134217728
+  requires 0 <= initFuncCount && initFuncCount <= 4096
+  requires 0 <= textRelocCount && textRelocCount <= 1048576
+  requires 0 <= dataRelocCount && dataRelocCount <= 1048576
+  requires 0 <= symCount && symCount <= 1048576
+  requires 0 <= strtabPayloadLen && strtabPayloadLen <= 134217728
+  ensures lp ->
+  lp.clpNumSections == (if (initFuncCount > 0) 5 else 4)
+  && lp.clpTextOff >= 20 + lp.clpNumSections * 40
+  && (lp.clpTextOff & 15) == 0
+  && lp.clpTextRelocOff >= lp.clpTextOff + textLen && (lp.clpTextRelocOff & 3) == 0
+  && lp.clpTextRelocBytes == coffPlanRelocHeader(textRelocCount).crhpByteSize
+  && lp.clpRdataOff >= lp.clpTextRelocOff + lp.clpTextRelocBytes && (lp.clpRdataOff & 7) == 0
+  && lp.clpDataOff >= lp.clpRdataOff + rdataLen && (lp.clpDataOff & 7) == 0
+  && lp.clpDataRelocOff >= lp.clpDataOff + dataLen && (lp.clpDataRelocOff & 3) == 0
+  && lp.clpDataRelocBytes == coffPlanRelocHeader(dataRelocCount).crhpByteSize
+  && lp.clpInitOff >= lp.clpDataRelocOff + lp.clpDataRelocBytes && (lp.clpInitOff & 7) == 0
+  && lp.clpInitBytes == initFuncCount * 8
+  && lp.clpInitRelocOff >= lp.clpInitOff + lp.clpInitBytes && (lp.clpInitRelocOff & 3) == 0
+  && lp.clpInitRelocBytes == coffPlanRelocHeader(initFuncCount).crhpByteSize
+  && lp.clpSymtabOff >= lp.clpInitRelocOff + lp.clpInitRelocBytes && (lp.clpSymtabOff & 3) == 0
+  && lp.clpSymtabBytes == symCount * 18
+  && lp.clpStrtabOff == lp.clpSymtabOff + lp.clpSymtabBytes
+  && lp.clpStrtabTotalSize == 4 + strtabPayloadLen
+  && lp.clpStrtabTotalSize >= 4
+  && lp.clpTotalFileSize == lp.clpStrtabOff + lp.clpStrtabTotalSize
+  = {
+    let nSects = if (initFuncCount > 0) 5 else 4;
+    let hdrEnd = 20 + nSects * 40;
+    let textOff = coffAlignUp(hdrEnd, 4);
+    let textRelocOff = coffAlignUp(textOff + textLen, 2);
+    let textRelocBytes = coffPlanRelocHeader(textRelocCount).crhpByteSize;
+    let rdataOff = coffAlignUp(textRelocOff + textRelocBytes, 3);
+    let dataOff = coffAlignUp(rdataOff + rdataLen, 3);
+    let dataRelocOff = coffAlignUp(dataOff + dataLen, 2);
+    let dataRelocBytes = coffPlanRelocHeader(dataRelocCount).crhpByteSize;
+    let initOff = coffAlignUp(dataRelocOff + dataRelocBytes, 3);
+    let initBytes = initFuncCount * 8;
+    let initRelocOff = coffAlignUp(initOff + initBytes, 2);
+    let initRelocBytes = coffPlanRelocHeader(initFuncCount).crhpByteSize;
+    let symtabOff = coffAlignUp(initRelocOff + initRelocBytes, 2);
+    let symtabBytes = symCount * 18;
+    let strtabOff = symtabOff + symtabBytes;
+    let strtabTotal = 4 + strtabPayloadLen;
+    CoffLayoutPlan {
+      clpNumSections: nSects,
+      clpTextOff: textOff,
+      clpTextRelocOff: textRelocOff,
+      clpTextRelocBytes: textRelocBytes,
+      clpRdataOff: rdataOff,
+      clpDataOff: dataOff,
+      clpDataRelocOff: dataRelocOff,
+      clpDataRelocBytes: dataRelocBytes,
+      clpInitOff: initOff,
+      clpInitBytes: initBytes,
+      clpInitRelocOff: initRelocOff,
+      clpInitRelocBytes: initRelocBytes,
+      clpSymtabOff: symtabOff,
+      clpSymtabBytes: symtabBytes,
+      clpStrtabOff: strtabOff,
+      clpStrtabTotalSize: strtabTotal,
+      clpTotalFileSize: strtabOff + strtabTotal,
+    }
+  }
+
+// ============================================================================
+// 2. Little-Endian Serialization Helpers
+// ============================================================================
+
+def pushU16Le(b: Bytes, v: Int): Void = {
+  b.pushByte(v & 255);
+  b.pushByte((v >>> 8) & 255)
+}
+
+def pushU32Le(b: Bytes, v: Int): Void = {
+  b.pushByte(v & 255);
+  b.pushByte((v >>> 8) & 255);
+  b.pushByte((v >>> 16) & 255);
+  b.pushByte((v >>> 24) & 255)
+}
+
+def pushZeroBytes(b: Bytes, count: Int): Void =
+  for (i = 0) {
+    if (i < count) {
+      b.pushByte(0);
+      continue(i + 1)
+    }
+  }
+
+def padToOffset(b: Bytes, targetOff: Int): Void = {
+  let cur = b.len();
+  if (targetOff > cur) pushZeroBytes(b, targetOff - cur)
+}
+
+def pushFixedName8(b: Bytes, name: String): Void = {
+  let n = strLen(name);
+  let copyLen = if (n > 8) 8 else n;
+  for (i = 0) {
+    if (i < copyLen) {
+      b.pushByte(strByteAt(name, i) & 255);
+      continue(i + 1)
+    }
+  };
+  if (copyLen < 8) pushZeroBytes(b, 8 - copyLen)
+}
+
+def pushCoffSectHdr(
+  out: Bytes,
+  name: String,
+  sizeOfRawData: Int,
+  ptrToRawData: Int,
+  ptrToRelocs: Int,
+  numRelocs: Int,
+  characteristics: Int
+): Void = {
+  pushFixedName8(out, name);
+  pushU32Le(out, 0); // VirtualSize = 0 in object files
+  pushU32Le(out, 0); // VirtualAddress = 0 in object files
+  pushU32Le(out, sizeOfRawData);
+  pushU32Le(out, ptrToRawData);
+  pushU32Le(out, ptrToRelocs);
+  pushU32Le(out, 0); // PointerToLinenumbers
+  pushU16Le(out, numRelocs);
+  pushU16Le(out, 0); // NumberOfLinenumbers
+  pushU32Le(out, characteristics)
+}
+
+// ============================================================================
+// 3. Complete PE/COFF Relocatable Object Writer
+// ============================================================================
+
+data CoffSymEntry {
+  cseName: String,
+  cseStrTabOff: Int, // 0 if inline (<=8B), >= 4 if stored in COFF string table
+  cseValue: Int,
+  cseSectNum: Int, // 0 = IMAGE_SYM_UNDEFINED, 1..5 = 1-based section index
+  cseType: Int,
+  cseStorageClass: Int,
+}
+
+pub def emitCoff64Object(inp: ObjModuleInput): Bytes = {
+  let spec = targetSpecOf(inp.omiTarget);
+  let arch = spec.tsArch;
+  let textLen = inp.omiTextBytes.len();
+  let rdataLen = inp.omiConstBytes.len();
+  let dataLen = inp.omiDataBytes.len();
+  let bssSize = inp.omiBssSize;
+  let nInitFuncs = inp.omiInitFuncs.len();
+  let hasInit = nInitFuncs > 0;
+
+  // Partition relocations by target section
+  let textRelocsRev: Cell (List ObjReloc) = cell Nil;
+  let dataRelocsRev: Cell (List ObjReloc) = cell Nil;
+  inp.omiRelocs.forEach((r: ObjReloc) -> match r.orSect {
+    OsText -> textRelocsRev <- Cons(r, @textRelocsRev),
+    OsData -> dataRelocsRev <- Cons(r, @dataRelocsRev),
+    _ -> (),
+  });
+  let initRelocsRev: Cell (List ObjReloc) = cell Nil;
+  let initIdx = cell 0;
+  inp.omiInitFuncs.forEach((sym: String) -> {
+    initRelocsRev <- Cons(ObjReloc {
+      orSect: OsInitArray,
+      orOff: @initIdx * 8,
+      orSym: sym,
+      orKind: OrkAbs64,
+      orAddend: 0,
+    }, @initRelocsRev);
+    initIdx <- @initIdx + 1
+  });
+  let textRelocs = (@textRelocsRev).listRev();
+  let dataRelocs = (@dataRelocsRev).listRev();
+  let initRelocs = (@initRelocsRev).listRev();
+  let nTextRelocs = textRelocs.len();
+  let nDataRelocs = dataRelocs.len();
+
+  // Deduplicate defined symbols and collect undefined external symbols
+  let defMap: Map String Bool = mapNew();
+  let defsRev: Cell (List ObjSymDef) = cell Nil;
+  inp.omiDefs.forEach((d: ObjSymDef) -> {
+    if (!defMap.has(d.osdName)) {
+      defMap.insert(d.osdName, true);
+      defsRev <- Cons(d, @defsRev)
+    }
+  });
+  let undefMap: Map String Bool = mapNew();
+  let undefsRev: Cell (List String) = cell Nil;
+  let collectUndef = (r: ObjReloc) -> {
+    if (!defMap.has(r.orSym) && !undefMap.has(r.orSym)) {
+      undefMap.insert(r.orSym, true);
+      undefsRev <- Cons(r.orSym, @undefsRev)
+    }
+  };
+  textRelocs.forEach(collectUndef);
+  dataRelocs.forEach(collectUndef);
+  initRelocs.forEach(collectUndef);
+
+  let defs = (@defsRev).listRev();
+  let undefs = (@undefsRev).listRev();
+
+  // Build COFF symbol table and string table payload (offsets start at 4 past the 4-byte size prefix)
+  let strtabPayload = bytesWithCap(4096);
+  let symIdxMap: Map String Int = mapNew();
+  let syms: Vec CoffSymEntry = vecNew();
+
+  let internLongName = (nm: String, useStrTab: Bool) ->
+    if (useStrTab) {
+      let off = 4 + strtabPayload.len();
+      strtabPayload.pushStr(nm);
+      strtabPayload.pushByte(0);
+      off
+    } else 0;
+
+  defs.forEach((d: ObjSymDef) -> {
+    let idx = syms.len();
+    symIdxMap.insert(d.osdName, idx);
+    let meta = coffPlanSymbolMeta(true, d.osdGlobal, d.osdIsFunc, strLen(d.osdName));
+    let strOff = internLongName(d.osdName, meta.csmUseStrTab);
+    syms.push(CoffSymEntry {
+      cseName: d.osdName,
+      cseStrTabOff: strOff,
+      cseValue: d.osdOff,
+      cseSectNum: coffSectNumber(d.osdSect, hasInit),
+      cseType: meta.csmType,
+      cseStorageClass: meta.csmStorageClass,
+    })
+  });
+
+  undefs.forEach((nm: String) -> {
+    let idx = syms.len();
+    symIdxMap.insert(nm, idx);
+    let meta = coffPlanSymbolMeta(false, true, false, strLen(nm));
+    let strOff = internLongName(nm, meta.csmUseStrTab);
+    syms.push(CoffSymEntry {
+      cseName: nm,
+      cseStrTabOff: strOff,
+      cseValue: 0,
+      cseSectNum: 0, // IMAGE_SYM_UNDEFINED
+      cseType: meta.csmType,
+      cseStorageClass: meta.csmStorageClass,
+    })
+  });
+
+  let nSyms = syms.len();
+  let textRelPlan = coffPlanRelocHeader(nTextRelocs);
+  let dataRelPlan = coffPlanRelocHeader(nDataRelocs);
+  let initRelPlan = coffPlanRelocHeader(nInitFuncs);
+  let lp = coffPlanLayout(
+    textLen, rdataLen, dataLen, nInitFuncs,
+    nTextRelocs, nDataRelocs, nSyms, strtabPayload.len()
+  );
+
+  let out = bytesWithCap(lp.clpTotalFileSize + 64);
+
+  // 1. IMAGE_FILE_HEADER (20 bytes)
+  pushU16Le(out, coffMachineId(arch));
+  pushU16Le(out, lp.clpNumSections);
+  pushU32Le(out, 0); // TimeDateStamp (deterministic)
+  pushU32Le(out, lp.clpSymtabOff);
+  pushU32Le(out, nSyms);
+  pushU16Le(out, 0); // SizeOfOptionalHeader
+  pushU16Le(out, 0); // Characteristics
+
+  // 2. IMAGE_SECTION_HEADER table (40 bytes * clpNumSections)
+  pushCoffSectHdr(
+    out, ".text", textLen,
+    if (textLen > 0) lp.clpTextOff else 0,
+    if (nTextRelocs > 0) lp.clpTextRelocOff else 0,
+    textRelPlan.crhpHeaderCount,
+    coffSectCharacteristics(OsText, textRelPlan.crhpHasOverflow)
+  );
+  pushCoffSectHdr(
+    out, ".rdata", rdataLen,
+    if (rdataLen > 0) lp.clpRdataOff else 0,
+    0, 0,
+    coffSectCharacteristics(OsConst, false)
+  );
+  pushCoffSectHdr(
+    out, ".data", dataLen,
+    if (dataLen > 0) lp.clpDataOff else 0,
+    if (nDataRelocs > 0) lp.clpDataRelocOff else 0,
+    dataRelPlan.crhpHeaderCount,
+    coffSectCharacteristics(OsData, dataRelPlan.crhpHasOverflow)
+  );
+  pushCoffSectHdr(
+    out, ".bss", bssSize,
+    0, 0, 0,
+    coffSectCharacteristics(OsBss, false)
+  );
+  if (hasInit) {
+    pushCoffSectHdr(
+      out, ".CRT$XCU", lp.clpInitBytes,
+      lp.clpInitOff,
+      lp.clpInitRelocOff,
+      initRelPlan.crhpHeaderCount,
+      coffSectCharacteristics(OsInitArray, initRelPlan.crhpHasOverflow)
+    )
+  };
+
+  // Helper to emit a COFF relocation table (10 bytes per record, plus overflow prefix if >= 65535)
+  let writeRelocTable = (relocs: List ObjReloc, plan: CoffRelocHeaderPlan) -> {
+    if (plan.crhpHasOverflow) {
+      pushU32Le(out, plan.crhpStoredEntries);
+      pushU32Le(out, 0);
+      pushU16Le(out, 0)
+    };
+    relocs.forEach((r: ObjReloc) -> {
+      let symIdx = match symIdxMap.get(r.orSym) { Some(i) -> i, None -> 0 };
+      let rType = coffRelocTypeCode(r.orKind);
+      pushU32Le(out, r.orOff);
+      pushU32Le(out, symIdx);
+      pushU16Le(out, rType)
+    })
+  };
+
+  // 3. Section raw payloads and relocation tables
+  padToOffset(out, lp.clpTextOff);
+  out.pushBytes(inp.omiTextBytes);
+  if (nTextRelocs > 0) {
+    padToOffset(out, lp.clpTextRelocOff);
+    writeRelocTable(textRelocs, textRelPlan)
+  };
+
+  padToOffset(out, lp.clpRdataOff);
+  out.pushBytes(inp.omiConstBytes);
+
+  padToOffset(out, lp.clpDataOff);
+  out.pushBytes(inp.omiDataBytes);
+  if (nDataRelocs > 0) {
+    padToOffset(out, lp.clpDataRelocOff);
+    writeRelocTable(dataRelocs, dataRelPlan)
+  };
+
+  if (hasInit) {
+    padToOffset(out, lp.clpInitOff);
+    pushZeroBytes(out, lp.clpInitBytes);
+    padToOffset(out, lp.clpInitRelocOff);
+    writeRelocTable(initRelocs, initRelPlan)
+  };
+
+  // 4. COFF Symbol Table (18 bytes per record)
+  padToOffset(out, lp.clpSymtabOff);
+  let dummySym = CoffSymEntry {
+    cseName: "", cseStrTabOff: 0, cseValue: 0, cseSectNum: 0, cseType: 0, cseStorageClass: 0,
+  };
+  for (i = 0) {
+    if (i < nSyms) {
+      let e = syms.getOr(i, dummySym);
+      if (e.cseStrTabOff > 0) {
+        pushU32Le(out, 0);
+        pushU32Le(out, e.cseStrTabOff)
+      } else {
+        pushFixedName8(out, e.cseName)
+      };
+      pushU32Le(out, e.cseValue);
+      pushU16Le(out, e.cseSectNum);
+      pushU16Le(out, e.cseType);
+      out.pushByte(e.cseStorageClass & 255);
+      out.pushByte(0); // NumberOfAuxSymbols
+      continue(i + 1)
+    }
+  };
+
+  // 5. COFF String Table (4-byte total size prefix + NUL-terminated long names)
+  padToOffset(out, lp.clpStrtabOff);
+  pushU32Le(out, lp.clpStrtabTotalSize);
+  out.pushBytes(strtabPayload);
+
+  out
+}
