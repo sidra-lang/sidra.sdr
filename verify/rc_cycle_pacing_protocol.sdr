@@ -46,6 +46,8 @@
 use runtime.src.rc_cycle_kernel.{
     rcCycleBudgetClamp, rcCycleThresholdClamp, rcCycleIncNewSinceCc,
     rcCycleShouldAutoTrigger, rcCycleShouldTriggerOnBufferedTouch,
+    rcCycleFastDrainArmed, rcCycleDrainArmedDelta, rcCycleDropFastAction,
+    rcDropCycActCallPossibleRoot,
     rcCycleOnNewPushStep, rcCycleReconfigStep,
     rcCycleBatchTakeCount, rcCycleFifoPopSrcIdx, rcCycleFifoShiftSrcIdx,
     rcCycleNextWait, rcCycleAccumWorkSteps
@@ -82,6 +84,8 @@ data CyclePacingProtoState {
     progressPreservedOk: Bool,
     livePacingOk: Bool,
     fifoProgressOk: Bool,
+    // Per-thread fast-path drain-armed bit synced into `@__sdr_rc_cycle_drain_pending`
+    drainArmed: Bool,
 }
 
 def protocolInit(): CyclePacingProtoState = CyclePacingProtoState {
@@ -102,6 +106,7 @@ def protocolInit(): CyclePacingProtoState = CyclePacingProtoState {
     progressPreservedOk: true,
     livePacingOk: true,
     fifoProgressOk: true,
+    drainArmed: false,
 }
 
 // Pure independent specification of the expected post-collection `nextWait` from external
@@ -193,6 +198,9 @@ def applyFifoAutoCollect(
         takeN >= 1 && takeN <= curLen && takeN <= effBudget
         && (s.nextWait <= s.budget ==> takeN <= s.budget)
         && (curLen >= s.nextWait ==> takeN >= s.nextWait);
+    let nextArmed = rcCycleFastDrainArmed(rem, s.baseThreshold, newNextWait);
+    let armDelta = rcCycleDrainArmedDelta(s.drainArmed, nextArmed);
+    let armDeltaOk = ((if (s.drainArmed) 1 else 0) + armDelta) == (if (nextArmed) 1 else 0);
     CyclePacingProtoState {
         purpleLen: rem,
         newSinceCc: 0,
@@ -206,11 +214,12 @@ def applyFifoAutoCollect(
         unblockedRun: keepUnblockedRun,
         budgetBoundOk: s.budgetBoundOk && takeOk,
         noBurstLivelock: s.noBurstLivelock && noLivelockAfter,
-        drainStepOk: s.drainStepOk,
+        drainStepOk: s.drainStepOk && armDeltaOk,
         pushTriggerContractOk: s.pushTriggerContractOk,
         progressPreservedOk: s.progressPreservedOk,
         livePacingOk: s.livePacingOk && (excessLive > 0 ==> newNextWait >= 2),
         fifoProgressOk: s.fifoProgressOk && fifoOk,
+        drainArmed: nextArmed,
     }
 }
 
@@ -258,6 +267,7 @@ def protocolStep_pushNormal(
                 progressPreservedOk: s.progressPreservedOk && nextNew >= s.newSinceCc,
                 livePacingOk: s.livePacingOk,
                 fifoProgressOk: s.fifoProgressOk,
+                drainArmed: rcCycleFastDrainArmed(nextLen, s.baseThreshold, s.nextWait),
             }
         } else {
             let sPushed = CyclePacingProtoState {
@@ -278,6 +288,7 @@ def protocolStep_pushNormal(
                 progressPreservedOk: s.progressPreservedOk,
                 livePacingOk: s.livePacingOk,
                 fifoProgressOk: s.fifoProgressOk,
+                drainArmed: rcCycleFastDrainArmed(nextLen, s.baseThreshold, s.nextWait),
             };
             applyFifoAutoCollect(sPushed, nextLen, stepA, stepB, logicalWhiteCount, s.unblockedRun)
         };
@@ -313,6 +324,7 @@ def protocolStep_pushNormal(
         progressPreservedOk: post.progressPreservedOk,
         livePacingOk: post.livePacingOk,
         fifoProgressOk: post.fifoProgressOk,
+        drainArmed: post.drainArmed,
     }
 }
 
@@ -343,30 +355,38 @@ def protocolStep_pushWhileDropBlocked(s: CyclePacingProtoState): CyclePacingProt
         progressPreservedOk: s.progressPreservedOk && nextNew >= s.newSinceCc,
         livePacingOk: s.livePacingOk,
         fifoProgressOk: s.fifoProgressOk,
+        drainArmed: rcCycleFastDrainArmed(nextLen, s.baseThreshold, s.nextWait),
     }
 }
 
-// 3. Touch an already-buffered object (`rcPossibleRootImpl` buffered branch, 0 new pushes):
-//    Calls production `rcCycleShouldTriggerOnBufferedTouch`:
+// 3. Touch an already-buffered object (`__sdr_rc_drop_cyc_*` fast path -> `rcPossibleRootImpl`):
+//    Gates through production `rcCycleDropFastAction(meta, s.drainArmed)` before calling
+//    `rcCycleShouldTriggerOnBufferedTouch`:
 //    - In Zero-Excess-Live Drain Mode (`purpleLen >= baseThreshold && nextWait == 0`):
-//      MUST trigger one `<= budget` FIFO pass (`effBudget == budget` since `nextWait == 0`),
-//      strictly shrinking `purpleLen` and resetting `newSinceCc == 0`.
+//      `s.drainArmed` MUST be true, `rcCycleDropFastAction` MUST route to `CallPossibleRoot (2)`,
+//      and one `<= budget` FIFO pass MUST run, strictly shrinking `purpleLen` and resetting `newSinceCc == 0`.
 //    - In Cooldown (`nextWait > 0`) or under threshold (`purpleLen < baseThreshold`):
-//      MUST NOT trigger and MUST preserve `purpleLen`, `newSinceCc`, AND `nextWait` untouched!
+//      `s.drainArmed` MUST be false, fast path skips `rc_possible_root` with zero calls,
+//      and MUST preserve `purpleLen`, `newSinceCc`, AND `nextWait` untouched!
 def protocolStep_bufferedTouch(
     s: CyclePacingProtoState,
+    meta: Int,
     stepA: Int,
     stepB: Int,
     logicalWhiteCount: Int
 ): CyclePacingProtoState
+    requires meta >= 0 && meta <= 4294967295
+    requires (meta & 512) != 0 && (meta & 256) != 0
     requires stepA >= 0 && stepA <= 1048576
     requires stepB >= 0 && stepB <= 1048576
     requires logicalWhiteCount >= 0 && logicalWhiteCount <= 1048576
 = {
     let inDrainMode = s.purpleLen >= s.baseThreshold && s.nextWait == 0;
+    let fastAct = rcCycleDropFastAction(meta, s.drainArmed);
     let shouldTrig = rcCycleShouldTriggerOnBufferedTouch(
         s.purpleLen, s.baseThreshold, s.nextWait, false, false, 0
     );
+    let fastSkipMismatch = shouldTrig && fastAct != rcDropCycActCallPossibleRoot();
     let post =
         if (!shouldTrig) {
             CyclePacingProtoState {
@@ -387,20 +407,24 @@ def protocolStep_bufferedTouch(
                 progressPreservedOk: s.progressPreservedOk,
                 livePacingOk: s.livePacingOk,
                 fifoProgressOk: s.fifoProgressOk,
+                drainArmed: s.drainArmed,
             }
         } else {
             applyFifoAutoCollect(s, s.purpleLen, stepA, stepB, logicalWhiteCount, false)
         };
     let drainOk =
-        if (inDrainMode) {
-            post.purpleLen < s.purpleLen
+        !fastSkipMismatch
+        && (if (inDrainMode) {
+            fastAct == rcDropCycActCallPossibleRoot()
+            && post.purpleLen < s.purpleLen
             && s.purpleLen - post.purpleLen <= s.budget
             && post.newSinceCc == 0
         } else {
-            post.purpleLen == s.purpleLen
+            fastAct != rcDropCycActCallPossibleRoot()
+            && post.purpleLen == s.purpleLen
             && post.newSinceCc == s.newSinceCc
             && post.nextWait == s.nextWait
-        };
+        });
     let finalExpWait =
         if (inDrainMode) computeExpectedNextWait(s.baseThreshold, s.budget, post.purpleLen, stepA, stepB, logicalWhiteCount)
         else s.expectedNextWait;
@@ -422,6 +446,7 @@ def protocolStep_bufferedTouch(
         progressPreservedOk: post.progressPreservedOk,
         livePacingOk: post.livePacingOk,
         fifoProgressOk: post.fifoProgressOk,
+        drainArmed: post.drainArmed,
     }
 }
 
@@ -459,6 +484,7 @@ def protocolStep_reconfig(s: CyclePacingProtoState, reqThresh: Int, reqBudget: I
         progressPreservedOk: s.progressPreservedOk && preserved,
         livePacingOk: s.livePacingOk,
         fifoProgressOk: s.fifoProgressOk,
+        drainArmed: rcCycleFastDrainArmed(s.purpleLen, newTh, outWait),
     }
 }
 
@@ -500,6 +526,7 @@ def protocolStep_fullCollect(
         progressPreservedOk: s.progressPreservedOk,
         livePacingOk: s.livePacingOk && (excessLive > 0 ==> newNextWait >= 2),
         fifoProgressOk: s.fifoProgressOk && takeN == s.purpleLen,
+        drainArmed: rcCycleFastDrainArmed(rem, s.baseThreshold, newNextWait),
     }
 }
 
@@ -509,6 +536,7 @@ def protocolInvariant(s: CyclePacingProtoState): Bool =
     && s.nextWait >= 0 && s.nextWait <= 1048576
     && s.expectedNextWait >= 0 && s.expectedNextWait <= 1048576
     && s.nextWait == s.expectedNextWait
+    && (s.drainArmed <==> rcCycleFastDrainArmed(s.purpleLen, s.baseThreshold, s.nextWait))
     && s.baseThreshold >= 1 && s.baseThreshold <= 1048576
     && s.budget >= 1 && s.budget <= 1048576
     && (!s.trackedActive ==> s.trackedIdx == 0)

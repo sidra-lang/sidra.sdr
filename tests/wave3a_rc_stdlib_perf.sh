@@ -237,6 +237,30 @@ def checkMapSingleProbe(): Void = {
     };
     let _ = mapRemove(mr, 100);
 
+    // Empty, cleared, reserved, and nested same-key re-entrant mapModify returning None
+    let checkModifyNoneParity = (mt: Map Int Int, baseCode: Int) -> {
+        mapModify(mt, 7, _ -> {
+            mapInsert(mt, 7, 99);
+            None
+        });
+        if (mapLen(mt) != 0) fail(baseCode);
+        match mapGet(mt, 7) {
+            None -> (),
+            Some(_) -> fail(baseCode + 1),
+        };
+        mapModify(mt, 8, _ -> {
+            mapModify(mt, 8, _ -> Some(123));
+            None
+        });
+        if (mapLen(mt) != 0) fail(baseCode + 2)
+    };
+    checkModifyNoneParity(mapNew(), 70);
+    let mc: Map Int Int = mapWithCapacity(8);
+    mapInsert(mc, 1, 1);
+    mapClear(mc);
+    checkModifyNoneParity(mc, 73);
+    checkModifyNoneParity(mapWithCapacity(8), 76);
+
     // Interner single-probe check
     let pool = internerNew();
     let idA = intern(pool, "alpha");
@@ -296,8 +320,37 @@ def checkSha256(): Void = {
     }
 }
 
+data PaceNode { pTag: Int, pPeer: Cell (Option PaceNode) }
+def paceDead(k: Int): Void = { let a = PaceNode { pTag: k, pPeer: cell None }; a.pPeer <- Some(a) }
+def paceTouch(n: PaceNode): Void = { n.pPeer <- Some(n) }
+
+def checkBufferedTouchAutoDrain(): Void = {
+    sys.rc.trim();
+    let prevTh = sys.rc.cycleThreshold();
+    let prevBg = sys.rc.cycleBudget();
+    let baseCollected = sys.rc.cyclesCollectedCount();
+    sys.rc.setCycleThreshold(64);
+    sys.rc.setCycleBudget(1);
+    for (i = 0) { if (i < 12) { paceDead(i); continue(i + 1) } };
+    let n = PaceNode { pTag: 99, pPeer: cell None };
+    paceTouch(n);
+    paceTouch(n);
+    if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseCollected != 0) fail(80);
+    sys.rc.setCycleThreshold(2);
+    paceDead(13);
+    if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseCollected != 1) fail(81);
+    for (i = 0) { if (i < 11) { paceTouch(n); continue(i + 1) } };
+    if (sys.rc.purpleCount() != 2 || sys.rc.cyclesCollectedCount() - baseCollected != 12) fail(82);
+    if (n.pTag != 99) fail(83);
+    n.pPeer <- None;
+    sys.rc.setCycleThreshold(prevTh);
+    sys.rc.setCycleBudget(prevBg);
+    sys.rc.trim()
+}
+
 def main(): Void = {
     checkCycleFastPath();
+    checkBufferedTouchAutoDrain();
     checkMapSingleProbe();
     checkSha256();
     printLn("W3A_RC_MAP_SHA_OK")
@@ -321,10 +374,11 @@ def get_fn(pat):
     assert m, f"Missing function matching {pat}"
     return m.group(0)
 
-# 1. Cycle-RC drop helper checks buffered (256) and PURPLE (192 / 64) inline and tail-calls rc_possible_root
+# 1. Cycle-RC drop helper checks buffered (256), drain_pending gate, and PURPLE (192 / 64) inline and tail-calls rc_possible_root
 cyc_fn = get_fn(r"@__sdr_rc_drop_cyc_st\(")
 assert "and i32 " in cyc_fn and ", 512" in cyc_fn, "Missing may_cycle (512) check in __sdr_rc_drop_cyc_st"
 assert ", 256" in cyc_fn, "Missing inline buffered (256) check in __sdr_rc_drop_cyc_st"
+assert "@__sdr_rc_cycle_drain_pending" in cyc_fn, "Missing @__sdr_rc_cycle_drain_pending gate in __sdr_rc_drop_cyc_st"
 assert ", 192" in cyc_fn and ", 64" in cyc_fn, "Missing inline PURPLE (192/64) check in __sdr_rc_drop_cyc_st"
 assert "tail call void @rc_possible_root(" in cyc_fn, "Expected tail call to @rc_possible_root in __sdr_rc_drop_cyc_st"
 
@@ -488,7 +542,7 @@ fi
 # Cross-target parity (Native, Eval, JS, WasmGC) for map single-probe, sha256 oneshot, and sort
 cat > "$TMP_DIR/w3a_cross.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-use std.map.{Map, mapNew, mapInsert, mapGet, mapUpdate, mapModify, mapGetOrInsertWith, mapClear, mapLen}
+use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapUpdate, mapModify, mapGetOrInsertWith, mapClear, mapLen}
 use std.bytes.{bytesZeroed, bytesSet}
 use std.sha256.{sha256Hex, sha256HexBytes}
 use std.sort.{sortArrayByKey, isSortedArrayBy}
@@ -503,7 +557,15 @@ def main(): Void = {
     let _ = mapUpdate(m, "x", o -> { mapInsert(m, "y", 20); match o { Some(v) -> v + 5, None -> 0 } });
     let z = mapGetOrInsertWith(m, "z", () -> 30);
     mapModify(m, "y", _ -> None);
-    let mRes = intToStr((mapGet(m, "x") ?? 0) + z + mapLen(m));
+    let mEmpty: Map Int Int = mapNew();
+    mapModify(mEmpty, 7, _ -> { mapInsert(mEmpty, 7, 99); None });
+    let mClr: Map Int Int = mapWithCapacity(8);
+    mapInsert(mClr, 1, 1);
+    mapClear(mClr);
+    mapModify(mClr, 7, _ -> { mapInsert(mClr, 7, 99); None });
+    let mCap: Map Int Int = mapWithCapacity(8);
+    mapModify(mCap, 7, _ -> { mapInsert(mCap, 7, 99); None });
+    let mRes = intToStr((mapGet(m, "x") ?? 0) + z + mapLen(m) + mapLen(mEmpty) * 100 + mapLen(mClr) * 1000 + mapLen(mCap) * 10000);
 
     let b = bytesZeroed(64);
     for (i = 0) { if (i < 64) { bytesSet(b, i, (i * 17 + 3) & 255); continue(i + 1) } };
@@ -583,7 +645,8 @@ if [ "$SIDRA_SKIP_VERIFY" != "1" ]; then
     "$SIDRA_BIN" verify --no-cache std.map >/dev/null
     "$SIDRA_BIN" verify --no-cache std.sha256 >/dev/null
     "$SIDRA_BIN" verify --no-cache std.sort >/dev/null
-    "$SIDRA_BIN" verify --freestanding --no-cache --fn rcCycleDropFastAction runtime/src/rc_cycle_kernel.sdr >/dev/null
+    "$SIDRA_BIN" verify --freestanding --no-cache --fn rcCycleDropFastAction --fn rcCycleFastDrainArmed --fn rcCycleDrainArmedDelta runtime/src/rc_cycle_kernel.sdr >/dev/null
+    "$SIDRA_BIN" verify --protocol --induction --no-cache --timeout 20000 --src-root . verify/rc_cycle_pacing_protocol.sdr >/dev/null
 
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
 import json, pathlib, re, subprocess, sys
@@ -612,7 +675,8 @@ def extract_data(path, data_name):
     return m.group(0) + "\n"
 
 def check_mutant(name, src, old, new, fn_name, freestanding=False):
-    assert old in src, f"[{name}] pattern not found: {old!r}\nsrc:\n{src}"
+    cnt = src.count(old)
+    assert cnt == 1, f"[{name}] expected exactly 1 match for {old!r}, got {cnt}\nsrc:\n{src}"
     mutated = src.replace(old, new, 1)
     assert mutated != src, f"[{name}] mutation was a no-op"
     mfile = tmp_dir / f"mut_{name}.sdr"
@@ -633,7 +697,7 @@ def check_mutant(name, src, old, new, fn_name, freestanding=False):
             f"data={json.dumps(data, indent=2)}"
         )
 
-# 1. runtime/src/rc_cycle_kernel.sdr: rcCycleDropFastAction (3 mutants)
+# 1. runtime/src/rc_cycle_kernel.sdr: rcCycleDropFastAction, rcCycleFastDrainArmed, rcCycleDrainArmedDelta (6 mutants)
 rc_drop_fast_src = "\n".join([
     extract_def("runtime/src/rc_cycle_kernel.sdr", "rcMetaUnpackSizeClassK"),
     extract_def("runtime/src/rc_cycle_kernel.sdr", "rcMetaUnpackColor"),
@@ -648,8 +712,16 @@ rc_drop_fast_src = "\n".join([
 check_mutant(
     "rc_drop_fast_skip_unbuffered",
     rc_drop_fast_src,
+    "else if ((meta & 256) == 0 || drainPending) 2",
+    "else if ((meta & 256) == 0 || drainPending) 0",
+    "rcCycleDropFastAction",
+    freestanding=True,
+)
+check_mutant(
+    "rc_drop_fast_ignore_drain_pending",
+    rc_drop_fast_src,
+    "else if ((meta & 256) == 0 || drainPending) 2",
     "else if ((meta & 256) == 0) 2",
-    "else if ((meta & 256) == 0) 0",
     "rcCycleDropFastAction",
     freestanding=True,
 )
@@ -667,6 +739,28 @@ check_mutant(
     "else if ((meta & 192) != 64) 1",
     "else if ((meta & 192) != 128) 1",
     "rcCycleDropFastAction",
+    freestanding=True,
+)
+
+rc_drain_arm_src = "\n".join([
+    extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleShouldTriggerOnBufferedTouch"),
+    extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleFastDrainArmed"),
+    extract_def("runtime/src/rc_cycle_kernel.sdr", "rcCycleDrainArmedDelta"),
+])
+check_mutant(
+    "rc_fast_drain_armed_wrong_wait",
+    rc_drain_arm_src,
+    "= curLen >= baseThreshold && nextWait == 0",
+    "= curLen >= baseThreshold && nextWait == 1",
+    "rcCycleFastDrainArmed",
+    freestanding=True,
+)
+check_mutant(
+    "rc_drain_delta_wrong_dec",
+    rc_drain_arm_src,
+    "  else -1",
+    "  else 0",
+    "rcCycleDrainArmedDelta",
     freestanding=True,
 )
 
@@ -756,8 +850,8 @@ sort_mid_src = extract_def("stdlib/std/sort.sdr", "sortMidpoint")
 check_mutant(
     "sort_mid_off_by_one",
     sort_mid_src,
-    "= lo + ((hi - lo) >>> 1)",
-    "= lo + ((hi - lo) >>> 1) + 1",
+    "\n  = lo + ((hi - lo) >>> 1)",
+    "\n  = lo + ((hi - lo) >>> 1) + 1",
     "sortMidpoint",
 )
 
@@ -767,6 +861,13 @@ check_mutant(
     sort_log_src,
     "if (v > 1 && lg < 62) continue(v >>> 1, lg + 1)",
     "if (v > 2 && lg < 62) continue(v >>> 1, lg + 1)",
+    "sortFloorLog2",
+)
+check_mutant(
+    "sort_log_cap_lg_at_one",
+    sort_log_src,
+    "if (v > 1 && lg < 62) continue(v >>> 1, lg + 1)",
+    "if (v > 1 && lg < 1) continue(v >>> 1, lg + 1)",
     "sortFloorLog2",
 )
 
@@ -812,7 +913,7 @@ check_mutant(
     "sortSelectStrategy",
 )
 
-print("Z3_WAVE3A_MUTANTS_OK (10 kernels, 18 mutants refuted, unknown=0)")
+print("Z3_WAVE3A_MUTANTS_OK (12 kernels, 22 mutants refuted, unknown=0)")
 PY
     VERIFY_STATUS="PASS"
 fi
