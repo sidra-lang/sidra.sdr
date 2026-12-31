@@ -40027,5 +40027,9 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave2a_perf_invariants.sh
 PASS=$((PASS + 1))
 
+# 193. Wave 2B-1 general stdlib/runtime optimizations (std.vec cold OOB, std.map interleaved MapSlot, hardware std.crc32, Z3 mutants)
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave2b_stdlib_perf.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
