@@ -1,0 +1,336 @@
+// L1 Algebraic Effect Contexts (`LirMod`, `LirFnBuild`) & LIR Builder Primitives (`backend.lir.emit`)
+//
+// Provides two minimal, orthogonal Layer 1 Reader effects matching `codegen.emit`
+// (`EmitMod` / `EmitFn`), eliminating explicit `(mc, fc)` parameter threading across
+// all native LIR lowering modules while specializing to direct `ptr` parameters with
+// zero closure allocation or indirect dispatch under Wave E0 `$effspec$`.
+
+use std.control.{len, map}
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr}
+use std.map.{mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use std.bytes.{bytesWithCap, bytesPushByte as pushByte, bytesPushStr as pushStr}
+use std.str.{intToStr}
+use codegen.rc_layout.{rcImmortalHeaderWord}
+use backend.lir.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, callArgFromRegClass,
+  LoadWidth, Lw64,
+  IntBinOp, IntCmpCond,
+  LirInst, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
+  LiLoad, LiStore, LiIntBin, LiIntCmp, LiCallDir,
+  LirTerm, LtRet, LtUnreachable,
+  LirBlock, LirFn, LirConstBlob, LirDataItem, LdiZero, LdiStaticClosure,
+  LowerModCtx, LowerFnCtx,
+  sanitizeIdent, pushU64LeBytes
+}
+
+// ============================================================================
+// 1. Minimal Orthogonal L1 Reader Effects & Scoped Handlers
+// ============================================================================
+
+/// Module-level LIR lowering context Reader effect (`LowerModCtx`).
+pub effect LirMod {
+  def modCtx(): LowerModCtx,
+}
+
+/// Function-level LIR builder cursor Reader effect (`LowerFnCtx`).
+pub effect LirFnBuild {
+  def fnCtx(): LowerFnCtx,
+}
+
+/// Run `body` with `LirMod` bound to `mc`.
+pub def withLirMod(mc: LowerModCtx, body: () -> a / { LirMod | e }): a / e =
+  match body() {
+    effect LirMod.modCtx() -> resume(mc),
+  }
+
+/// Run `body` with `LirFnBuild` bound to `fc`.
+pub def withLirFn(fc: LowerFnCtx, body: () -> a / { LirFnBuild | e }): a / e =
+  match body() {
+    effect LirFnBuild.fnCtx() -> resume(fc),
+  }
+
+/// Run `body` with both `LirMod` and `LirFnBuild` bound to `(mc, fc)`.
+pub def withLirCtx(mc: LowerModCtx, fc: LowerFnCtx, body: () -> a / { LirMod, LirFnBuild | e }): a / e =
+  withLirMod(mc, () -> withLirFn(fc, body))
+
+/// Access the active `LowerModCtx`.
+pub def curMod(): LowerModCtx / LirMod = LirMod.modCtx()
+
+/// Access the active `LowerFnCtx`.
+pub def curFn(): LowerFnCtx / LirFnBuild = LirFnBuild.fnCtx()
+
+// ============================================================================
+// 2. Module-Level (`LirMod`) Symbol & Constant Pool Builders
+// ============================================================================
+
+pub def setLowerErr(msg: String): Void / LirMod = {
+  let mc = curMod();
+  match @mc.lmErr {
+    None -> mc.lmErr <- Some(msg),
+    Some(_) -> (),
+  }
+}
+
+pub def nextSymId(): Int / LirMod = {
+  let mc = curMod();
+  let id = @mc.lmSymSeq;
+  mc.lmSymSeq <- id + 1;
+  id
+}
+
+pub def allocUniqueFnSym(sidraName: String): String / LirMod = {
+  let mc = curMod();
+  match mc.lmFnSymMap.get(sidraName) {
+    Some(s) -> s,
+    None -> {
+      let base = "__sdr_nfn_" + sanitizeIdent(sidraName);
+      let sym = if (!mc.lmUsedSyms.has(base)) base else base + "_" + intToStr(nextSymId());
+      mc.lmUsedSyms.insert(sym, true);
+      mc.lmFnSymMap.insert(sidraName, sym);
+      sym
+    },
+  }
+}
+
+pub def internStringLit(s: String): String / LirMod = {
+  let mc = curMod();
+  match mc.lmStrPool.get(s) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L$str_" + intToStr(nextSymId());
+      let slen = strLen(s);
+      let b = bytesWithCap(16 + slen + 1);
+      pushU64LeBytes(b, rcImmortalHeaderWord());
+      pushU64LeBytes(b, slen);
+      b.pushStr(s);
+      b.pushByte(0);
+      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mc.lmStrPool.insert(s, sym);
+      sym
+    },
+  }
+}
+
+pub def internNullaryTagConst(tag: Int): String / LirMod = {
+  let mc = curMod();
+  match mc.lmNullaryPool.get(tag) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L$nullary_" + intToStr(tag);
+      let b = bytesWithCap(16);
+      pushU64LeBytes(b, rcImmortalHeaderWord());
+      pushU64LeBytes(b, tag);
+      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mc.lmNullaryPool.insert(tag, sym);
+      sym
+    },
+  }
+}
+
+pub def internStaticClosure(fnSym: String): String / LirMod = {
+  let mc = curMod();
+  match mc.lmStaticClsPool.get(fnSym) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L$scls_" + intToStr(nextSymId());
+      mc.lmDataRev <- Cons(LdiStaticClosure(sym, fnSym), @mc.lmDataRev);
+      mc.lmStaticClsPool.insert(fnSym, sym);
+      sym
+    },
+  }
+}
+
+pub def allocGlobalSlot(gname: String, byteSz: Int): String / LirMod = {
+  let mc = curMod();
+  match mc.lmGlobalSymMap.get(gname) {
+    Some(sym) -> sym,
+    None -> {
+      let sym = "L$glob_" + intToStr(nextSymId());
+      let effSz = if (byteSz < 8) 8 else byteSz;
+      mc.lmDataRev <- Cons(LdiZero(sym, effSz), @mc.lmDataRev);
+      mc.lmGlobalSymMap.insert(gname, sym);
+      sym
+    },
+  }
+}
+
+pub def newLowerFnCtx(name: String): LowerFnCtx = {
+  let blocks: Vec LirBlock = vecNew();
+  blocks.push(LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  LowerFnCtx {
+    lfcName: name,
+    lfcBlocks: blocks,
+    lfcCurBlk: cell 0,
+    lfcVRegClasses: vecNew(),
+    lfcLocalBytes: cell 0,
+    lfcJoins: mapNew(),
+    lfcReuseToks: mapNew(),
+    lfcJoinCleanups: cell Nil,
+  }
+}
+
+// ============================================================================
+// 3. Function-Level (`LirFnBuild`) Instruction & CFG Builders
+// ============================================================================
+
+pub def freshVReg(rc: RegClass): Int / LirFnBuild = {
+  let fc = curFn();
+  let id = fc.lfcVRegClasses.len();
+  fc.lfcVRegClasses.push(rc);
+  id
+}
+
+pub def newBlock(): Int / LirFnBuild = {
+  let fc = curFn();
+  let id = fc.lfcBlocks.len();
+  fc.lfcBlocks.push(LirBlock { lbId: id, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  id
+}
+
+pub def curBlock(): LirBlock / LirFnBuild = {
+  let fc = curFn();
+  fc.lfcBlocks.getOr(@fc.lfcCurBlk, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false })
+}
+
+pub def setBlock(blkId: Int): Void / LirFnBuild = {
+  curFn().lfcCurBlk <- blkId
+}
+
+pub def curTerminated(): Bool / LirFnBuild = @(curBlock().lbHasTerm)
+
+pub def emit(inst: LirInst): Void / LirFnBuild =
+  if (!curTerminated()) curBlock().lbInsts.push(inst) else ()
+
+pub def emitTerm(term: LirTerm): Void / LirFnBuild = {
+  let blk = curBlock();
+  if (!@blk.lbHasTerm) {
+    blk.lbTerm <- term;
+    blk.lbHasTerm <- true
+  }
+}
+
+pub def allocStackSlot(sizeBytes: Int): Int / LirFnBuild = {
+  let fc = curFn();
+  let cur = @fc.lfcLocalBytes;
+  let aligned = (sizeBytes + 7) & (0 - 8);
+  fc.lfcLocalBytes <- cur + aligned;
+  cur
+}
+
+pub def emitStackSlotAddr(sizeBytes: Int): Int / LirFnBuild = {
+  let off = allocStackSlot(sizeBytes);
+  let r = freshVReg(RcGp);
+  emit(LiStackAddr(r, off));
+  r
+}
+
+pub def emitConstI64(imm: Int): Int / LirFnBuild = {
+  let r = freshVReg(RcGp);
+  emit(LiConstI64(r, imm));
+  r
+}
+
+pub def emitConstF64(d: Float): Int / LirFnBuild = {
+  let r = freshVReg(RcFp64);
+  emit(LiConstF64(r, floatToBits64(d)));
+  r
+}
+
+pub def emitConstF32(f: Float32): Int / LirFnBuild = {
+  let r = freshVReg(RcFp32);
+  emit(LiConstF32(r, f32ToBits32(f)));
+  r
+}
+
+pub def emitSymAddr(sym: String): Int / LirFnBuild = {
+  let r = freshVReg(RcGp);
+  emit(LiSymAddr(r, sym));
+  r
+}
+
+pub def emitIntBin(op: IntBinOp, lhs: Int, rhs: Int, is32: Bool): Int / LirFnBuild = {
+  let r = freshVReg(RcGp);
+  emit(LiIntBin(r, op, lhs, rhs, is32));
+  r
+}
+
+pub def emitIntCmp(cond: IntCmpCond, lhs: Int, rhs: Int, is32: Bool): Int / LirFnBuild = {
+  let r = freshVReg(RcGp);
+  emit(LiIntCmp(r, cond, lhs, rhs, is32));
+  r
+}
+
+pub def mapSidraCallArgs(args: List (Int, RegClass)): List (Int, CallArgKind) =
+  args.map(((v, rc)) -> (v, callArgFromRegClass(rc)))
+
+pub def emitVoidCall(sym: String, args: List (Int, RegClass)): Void / LirFnBuild =
+  emit(LiCallDir(None, sym, mapSidraCallArgs(args), None, false))
+
+pub def emitCall(sym: String, args: List (Int, RegClass), retRc: RegClass): Int / LirFnBuild = {
+  let r = freshVReg(retRc);
+  emit(LiCallDir(Some(r), sym, mapSidraCallArgs(args), Some(retRc), false));
+  r
+}
+
+pub def emitCopyWords(dstPtr: Int, srcPtr: Int, nWords: Int): Void / LirFnBuild =
+  for (i = 0) {
+    if (i < nWords) {
+      let tmp = freshVReg(RcGp);
+      emit(LiLoad(tmp, srcPtr, i * 8, Lw64));
+      emit(LiStore(tmp, dstPtr, i * 8, Lw64));
+      continue(i + 1)
+    }
+  }
+
+pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / LirFnBuild =
+  if (nWords > 0) {
+    let z = emitConstI64(0);
+    for (i = 0) {
+      if (i < nWords) {
+        emit(LiStore(z, dstPtr, i * 8, Lw64));
+        continue(i + 1)
+      }
+    }
+  }
+
+pub def finishFnEx(
+  isGlobal: Bool,
+  params: List (Int, CallArgKind),
+  isDarwinCAbi: Bool,
+  retRcOpt: Option RegClass
+): LirFn / LirFnBuild = {
+  if (!curTerminated()) {
+    match retRcOpt {
+      None -> emitTerm(LtRet(None)),
+      Some(RcGp) -> {
+        let z = emitConstI64(0);
+        emitTerm(LtRet(Some((z, RcGp))))
+      },
+      Some(RcFp64) -> {
+        let z = emitConstF64(0.0);
+        emitTerm(LtRet(Some((z, RcFp64))))
+      },
+      Some(RcFp32) -> {
+        let z = emitConstF32(0.0f32);
+        emitTerm(LtRet(Some((z, RcFp32))))
+      },
+    }
+  };
+  let fc = curFn();
+  LirFn {
+    lfName: fc.lfcName,
+    lfGlobal: isGlobal,
+    lfParams: params,
+    lfIsDarwinCAbi: isDarwinCAbi,
+    lfRetClass: retRcOpt,
+    lfBlocks: fc.lfcBlocks,
+    lfNextVReg: fc.lfcVRegClasses.len(),
+    lfVRegClasses: fc.lfcVRegClasses,
+    lfLocalBytes: @fc.lfcLocalBytes,
+  }
+}
+
+pub def finishFn(isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): LirFn / LirFnBuild =
+  finishFnEx(isGlobal, mapSidraCallArgs(params), false, retRcOpt)

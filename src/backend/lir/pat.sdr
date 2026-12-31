@@ -1,0 +1,213 @@
+// Pattern Matching & Bounds Check Lowering (`backend.lir.pat`)
+//
+// Lowers Core `Pattern` trees (`PatWild`, `PatVar`, `PatLit`, `PatTuple`, `PatCtor`,
+// `PatStruct`) and array/string/CLI bounds checks over L1 `LirMod` / `LirFnBuild`.
+
+use std.control.{forEach, map}
+use std.option.{Option, Some, None}
+use std.map.{mapGet as get}
+use ast.{
+  Type, TyTuple,
+  LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+  Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+use infer.{buildPairMap, findVariantByName}
+use core.layout.{findNullNicheSentinel}
+use codegen.shared.{eachZippedIndexed, substTypeList, extractAdtNameAndArgs}
+use backend.lir.types.{
+  RcGp, Lw64, IcEq, IcNe, IcUGe, FcEq,
+  LiLoad, LiFpCmp, LtBranch, LtUnreachable,
+  NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild, curMod,
+  setLowerErr, internStringLit,
+  freshVReg, newBlock, setBlock, emit, emitTerm,
+  emitConstI64, emitConstF64, emitConstF32, emitSymAddr, emitIntCmp, emitVoidCall, emitCall
+}
+use backend.lir.abi.{
+  unwrapTy, resolveAdtRepr, aggWordCount, emitLoadFieldInline, emitNichePayloadCheck
+}
+
+pub def emitBoundsCheck(idxReg: Int, lenReg: Int): Void / LirFnBuild = {
+  let oob = emitIntCmp(IcUGe, idxReg, lenReg, false);
+  let failBlk = newBlock();
+  let okBlk = newBlock();
+  emitTerm(LtBranch(oob, failBlk, okBlk));
+  setBlock(failBlk);
+  emitVoidCall("sdr_bounds_fail64", [(idxReg, RcGp), (lenReg, RcGp)]);
+  emitTerm(LtUnreachable);
+  setBlock(okBlk)
+}
+
+pub def emitBindFieldPats(
+  baseReg: Int,
+  baseOff: Int,
+  subPats: List Pattern,
+  ftys: List Type,
+  locals: List (String, (Int, Type)),
+  failBlk: Int
+): List (String, (Int, Type)) / { LirMod, LirFnBuild } = {
+  let curLocs = cell locals;
+  let curOff = cell baseOff;
+  eachZippedIndexed(subPats, ftys, (_i: Int, sp: Pattern, ft: Type) -> {
+    let off = @curOff;
+    let w = aggWordCount(ft);
+    let fv = emitLoadFieldInline(ft, baseReg, off);
+    curLocs <- emitPatCheckAndBind(fv, ft, sp, @curLocs, failBlk);
+    curOff <- off + w * 8
+  });
+  @curLocs
+}
+
+pub def emitPatCheckAndBind(
+  valReg: Int,
+  valTy: Type,
+  pat: Pattern,
+  locals: List (String, (Int, Type)),
+  failBlk: Int
+): List (String, (Int, Type)) / { LirMod, LirFnBuild } = {
+  let mc = curMod();
+  match pat {
+    PatWild -> locals,
+    PatVar(nm, _) -> Cons((nm, (valReg, valTy)), locals),
+    PatLit(lit) -> {
+      let eqReg = match lit {
+        LitInt(n) -> emitIntCmp(IcEq, valReg, emitConstI64(n), false),
+        LitInt32(n) -> emitIntCmp(IcEq, valReg, emitConstI64(n), true),
+        LitPendingInt(_, n, _) -> emitIntCmp(IcEq, valReg, emitConstI64(n), false),
+        LitChar(c) -> emitIntCmp(IcEq, valReg, emitConstI64(c), false),
+        LitBool(b) -> emitIntCmp(IcEq, valReg, emitConstI64(if (b) 1 else 0), false),
+        LitFloat(d) -> {
+          let r = freshVReg(RcGp);
+          emit(LiFpCmp(r, FcEq, valReg, emitConstF64(d), true));
+          r
+        },
+        LitFloat32(f) -> {
+          let r = freshVReg(RcGp);
+          emit(LiFpCmp(r, FcEq, valReg, emitConstF32(f), false));
+          r
+        },
+        LitStr(s) -> {
+          let litPtr = emitSymAddr(internStringLit(s));
+          let cmp = emitCall("sdr_str_cmp_len", [(valReg, RcGp), (litPtr, RcGp)], RcGp);
+          emitIntCmp(IcEq, cmp, emitConstI64(0), true)
+        },
+        LitUnit -> emitConstI64(1),
+      };
+      let okBlk = newBlock();
+      emitTerm(LtBranch(eqReg, okBlk, failBlk));
+      setBlock(okBlk);
+      locals
+    },
+    PatTuple(subPats) -> {
+      let elemTys = match unwrapTy(valTy) {
+        TyTuple(es) -> es,
+        _ -> Nil,
+      };
+      emitBindFieldPats(valReg, 0, subPats, elemTys, locals, failBlk)
+    },
+    PatCtor(ctorName, subPats) -> {
+      let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, valTy, ctorName);
+      match mc.lmProg.coreAdtReg.get(adtName) {
+        None -> {
+          setLowerErr("unknown ADT '" + adtName + "' in pattern '" + ctorName + "'");
+          locals
+        },
+        Some(ai) -> match findVariantByName(ai.variants, ctorName) {
+          None -> {
+            setLowerErr("unknown ctor '" + ctorName + "' in ADT '" + adtName + "'");
+            locals
+          },
+          Some(vi) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            match resolveAdtRepr(valTy) {
+              Some(NarZst) -> locals,
+              Some(NarTransparent(inner)) ->
+                match (subPats, ftys) {
+                  (Cons(sp, Nil), Cons(ft, Nil)) -> emitPatCheckAndBind(valReg, ft, sp, locals, failBlk),
+                  (Cons(sp, Nil), _) -> emitPatCheckAndBind(valReg, inner, sp, locals, failBlk),
+                  _ -> locals,
+                },
+              Some(NarEnum) -> {
+                let eq = emitIntCmp(IcEq, valReg, emitConstI64(vi.tag), false);
+                let okBlk = newBlock();
+                emitTerm(LtBranch(eq, okBlk, failBlk));
+                setBlock(okBlk);
+                locals
+              },
+              Some(NarNullNiche(spec, payTy)) ->
+                if (vi.tag == spec.uaSomeTag) {
+                  let isPay = emitNichePayloadCheck(spec, valReg);
+                  let okBlk = newBlock();
+                  emitTerm(LtBranch(isPay, okBlk, failBlk));
+                  setBlock(okBlk);
+                  match subPats {
+                    Cons(sp, Nil) -> emitPatCheckAndBind(valReg, payTy, sp, locals, failBlk),
+                    _ -> locals,
+                  }
+                } else {
+                  let sent = match findNullNicheSentinel(spec, vi.tag) {
+                    Some(s) -> s,
+                    None -> 0,
+                  };
+                  let eq = emitIntCmp(IcEq, valReg, emitConstI64(sent), false);
+                  let okBlk = newBlock();
+                  emitTerm(LtBranch(eq, okBlk, failBlk));
+                  setBlock(okBlk);
+                  locals
+                },
+              Some(NarNullableBoxed(nb)) ->
+                if (vi.tag == nb.nbNullTag) {
+                  let isNull = emitIntCmp(IcEq, valReg, emitConstI64(0), false);
+                  let okBlk = newBlock();
+                  emitTerm(LtBranch(isNull, okBlk, failBlk));
+                  setBlock(okBlk);
+                  locals
+                } else {
+                  let isNonNull = emitIntCmp(IcNe, valReg, emitConstI64(0), false);
+                  let okBlk = newBlock();
+                  emitTerm(LtBranch(isNonNull, okBlk, failBlk));
+                  setBlock(okBlk);
+                  emitBindFieldPats(valReg, 0, subPats, ftys, locals, failBlk)
+                },
+              Some(NarSingleStruct(_, _)) ->
+                emitBindFieldPats(valReg, 0, subPats, ftys, locals, failBlk),
+              Some(NarTagged(_, _, _)) -> {
+                let tagReg = freshVReg(RcGp);
+                emit(LiLoad(tagReg, valReg, 0, Lw64));
+                let eq = emitIntCmp(IcEq, tagReg, emitConstI64(vi.tag), false);
+                let okBlk = newBlock();
+                emitTerm(LtBranch(eq, okBlk, failBlk));
+                setBlock(okBlk);
+                emitBindFieldPats(valReg, 8, subPats, ftys, locals, failBlk)
+              },
+              None -> locals,
+            }
+          },
+        },
+      }
+    },
+    PatStruct(ctorName, fieldPats) -> {
+      let (adtName, _) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, valTy, ctorName);
+      match mc.lmProg.coreAdtReg.get(adtName) {
+        Some(ai) -> match findVariantByName(ai.variants, ctorName) {
+          Some(vi) -> {
+            let fnames = match vi.fieldNames { Some(ns) -> ns, None -> Nil };
+            let orderedPats = fnames.map(fnm -> {
+              let found = cell PatWild;
+              fieldPats.forEach(((pfn, pp, _, _)) ->
+                if (pfn == fnm) found <- pp
+              );
+              @found
+            });
+            emitPatCheckAndBind(valReg, valTy, PatCtor(ctorName, orderedPats), locals, failBlk)
+          },
+          None -> locals,
+        },
+        None -> locals,
+      }
+    },
+  }
+}

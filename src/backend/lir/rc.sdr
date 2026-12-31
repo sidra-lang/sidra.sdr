@@ -1,0 +1,779 @@
+// Perceus RC Value Dup/Drop/Visit, Descriptors, Allocation & Stack-Shell Lifecycle (`backend.lir.rc`)
+//
+// Lowers Perceus RC operations, custom `RcTypeDesc` drop/visit functions, ADT
+// construction (heap & stack shells), and lexical/join cleanups over L1 `LirMod`/`LirFnBuild`.
+
+use std.control.{forEach, any, len}
+use std.option.{Option, Some, None}
+use std.map.{mapGet as get, mapInsert as insert, mapContains as has}
+use std.str.{intToStr}
+use ast.{Type, TyTuple, schemeBody}
+use infer.{VariantInfo, buildPairMap}
+use core.ir.{TaggedTerm, TmMakeData}
+use core.layout.{unboxedAdtSpecIn, findNullNicheSentinel, adtInstKey}
+use core.rc.classify.{RtkNone, RtkHeapPtr, RtkAggregate}
+use core.rc.kernel.{rcLocalDataUsesStack}
+use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
+use codegen.rc_layout.{
+  rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
+  rcCodegenPackHeader
+}
+use codegen.shared.{eachZippedIndexed, substTypeList}
+use backend.lir.types.{
+  RcGp, Lw64, IbAdd, IbMul, IcEq, IcNe, IcSLt,
+  LiMov, LiLoad, LiStore, LiCallInd,
+  LtJump, LtBranch,
+  NativeDescEntry, NativeJoinCleanup, NjcDropCell, NjcDropStackAdt,
+  NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild, withLirFn, curMod, curFn,
+  setLowerErr, internNullaryTagConst, newLowerFnCtx,
+  freshVReg, newBlock, setBlock, emit, emitTerm,
+  emitStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
+  emitVoidCall, emitCall, emitZeroWords, finishFn
+}
+use backend.lir.abi.{
+  unwrapTy, rcKindOf, rcMayCycleOf, resolveAdtRepr, isStackAggTy,
+  aggWordCount, fieldListTotalWords, emitLoadFieldInline, emitStoreFieldList, emitNichePayloadCheck
+}
+
+// ============================================================================
+// 1. Value-Level RC Dup / Drop / Visit / Immortal Marking
+// ============================================================================
+
+pub def emitRcDupOrDropVal(valReg: Int, ty: Type, isDrop: Bool): Void / { LirMod, LirFnBuild } =
+  match rcKindOf(ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> {
+      let sym = if (isDrop) "rc_drop" else "rc_dup";
+      emitVoidCall(sym, [(valReg, RcGp)])
+    },
+    RtkAggregate -> match unwrapTy(ty) {
+      TyTuple(es) -> emitRcFieldsDupOrDrop(valReg, 0, es, isDrop),
+      u -> match resolveAdtRepr(u) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
+        Some(NarTransparent(inner)) -> emitRcDupOrDropVal(valReg, inner, isDrop),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(spec, valReg);
+          let payBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtBranch(isPay, payBlk, doneBlk));
+          setBlock(payBlk);
+          emitRcDupOrDropVal(valReg, payTy, isDrop);
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(sym, [(valReg, RcGp)])
+        },
+        Some(NarSingleStruct(ftys, false)) -> emitRcFieldsDupOrDrop(valReg, 0, ftys, isDrop),
+        Some(NarSingleStruct(_, true)) -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(sym, [(valReg, RcGp)])
+        },
+        Some(NarTagged(ai, targs, false)) -> {
+          let zero = emitConstI64(0);
+          let valid = emitIntCmp(IcNe, valReg, zero, false);
+          let bodyBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtBranch(valid, bodyBlk, doneBlk));
+          setBlock(bodyBlk);
+          let tagReg = freshVReg(RcGp);
+          emit(LiLoad(tagReg, valReg, 0, Lw64));
+          let sub = buildPairMap(ai.typeParams, targs);
+          ai.variants.forEach((vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+              let tv = emitConstI64(vi.tag);
+              let eq = emitIntCmp(IcEq, tagReg, tv, false);
+              let hitBlk = newBlock();
+              let nextBlk = newBlock();
+              emitTerm(LtBranch(eq, hitBlk, nextBlk));
+              setBlock(hitBlk);
+              emitRcFieldsDupOrDrop(valReg, 8, ftys, isDrop);
+              emitTerm(LtJump(doneBlk));
+              setBlock(nextBlk)
+            }
+          });
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarTagged(_, _, true)) -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(sym, [(valReg, RcGp)])
+        },
+        None -> (),
+      },
+    },
+  }
+
+pub def emitRcFieldsDupOrDrop(baseReg: Int, baseOff: Int, ftys: List Type, isDrop: Bool): Void / { LirMod, LirFnBuild } =
+  if (!ftys.any(ft -> rcKindOf(ft) != RtkNone)) ()
+  else {
+    let zero = emitConstI64(0);
+    let nonNull = emitIntCmp(IcNe, baseReg, zero, false);
+    let doBlk = newBlock();
+    let doneBlk = newBlock();
+    emitTerm(LtBranch(nonNull, doBlk, doneBlk));
+    setBlock(doBlk);
+    let curOff = cell baseOff;
+    ftys.forEach((ft: Type) -> {
+      let off = @curOff;
+      let w = aggWordCount(ft);
+      if (rcKindOf(ft) != RtkNone) {
+        if (isStackAggTy(ft)) {
+          let fAddr = if (off == 0) baseReg else emitIntBin(IbAdd, baseReg, emitConstI64(off), false);
+          emitRcDupOrDropVal(fAddr, ft, isDrop)
+        } else {
+          let fv = freshVReg(RcGp);
+          emit(LiLoad(fv, baseReg, off, Lw64));
+          emitRcDupOrDropVal(fv, ft, isDrop)
+        }
+      };
+      curOff <- off + w * 8
+    });
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk)
+  }
+
+pub def emitVisitChildVal(valReg: Int, ty: Type, cbReg: Int, ctxReg: Int): Void / { LirMod, LirFnBuild } =
+  match rcKindOf(ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+    RtkAggregate -> match unwrapTy(ty) {
+      TyTuple(es) -> emitVisitFields(valReg, 0, es, cbReg, ctxReg),
+      u -> match resolveAdtRepr(u) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
+        Some(NarTransparent(inner)) -> emitVisitChildVal(valReg, inner, cbReg, ctxReg),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(spec, valReg);
+          let payBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtBranch(isPay, payBlk, doneBlk));
+          setBlock(payBlk);
+          emitVisitChildVal(valReg, payTy, cbReg, ctxReg);
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarSingleStruct(ftys, false)) -> emitVisitFields(valReg, 0, ftys, cbReg, ctxReg),
+        Some(NarSingleStruct(_, true)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarTagged(ai, targs, false)) -> {
+          let zero = emitConstI64(0);
+          let valid = emitIntCmp(IcNe, valReg, zero, false);
+          let bodyBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtBranch(valid, bodyBlk, doneBlk));
+          setBlock(bodyBlk);
+          let tagReg = freshVReg(RcGp);
+          emit(LiLoad(tagReg, valReg, 0, Lw64));
+          let sub = buildPairMap(ai.typeParams, targs);
+          ai.variants.forEach((vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+              let tv = emitConstI64(vi.tag);
+              let eq = emitIntCmp(IcEq, tagReg, tv, false);
+              let hitBlk = newBlock();
+              let nextBlk = newBlock();
+              emitTerm(LtBranch(eq, hitBlk, nextBlk));
+              setBlock(hitBlk);
+              emitVisitFields(valReg, 8, ftys, cbReg, ctxReg);
+              emitTerm(LtJump(doneBlk));
+              setBlock(nextBlk)
+            }
+          });
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarTagged(_, _, true)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        None -> (),
+      },
+    },
+  }
+
+pub def emitVisitFields(baseReg: Int, baseOff: Int, ftys: List Type, cbReg: Int, ctxReg: Int): Void / { LirMod, LirFnBuild } =
+  if (!ftys.any(ft -> rcKindOf(ft) != RtkNone)) ()
+  else {
+    let zero = emitConstI64(0);
+    let nonNull = emitIntCmp(IcNe, baseReg, zero, false);
+    let doBlk = newBlock();
+    let doneBlk = newBlock();
+    emitTerm(LtBranch(nonNull, doBlk, doneBlk));
+    setBlock(doBlk);
+    let curOff = cell baseOff;
+    ftys.forEach((ft: Type) -> {
+      let off = @curOff;
+      let w = aggWordCount(ft);
+      if (rcKindOf(ft) != RtkNone) {
+        if (isStackAggTy(ft)) {
+          let fAddr = if (off == 0) baseReg else emitIntBin(IbAdd, baseReg, emitConstI64(off), false);
+          emitVisitChildVal(fAddr, ft, cbReg, ctxReg)
+        } else {
+          let fv = freshVReg(RcGp);
+          emit(LiLoad(fv, baseReg, off, Lw64));
+          emitVisitChildVal(fv, ft, cbReg, ctxReg)
+        }
+      };
+      curOff <- off + w * 8
+    });
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk)
+  }
+
+pub def emitRcMarkShellImmortalVal(valReg: Int, ty: Type): Void / { LirMod, LirFnBuild } =
+  match rcKindOf(ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> emitVoidCall("rc_mark_shell_immortal", [(valReg, RcGp)]),
+    RtkAggregate -> match unwrapTy(ty) {
+      TyTuple(es) -> emitRcMarkShellImmortalFields(valReg, 0, es),
+      u -> match resolveAdtRepr(u) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
+        Some(NarTransparent(inner)) -> emitRcMarkShellImmortalVal(valReg, inner),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(spec, valReg);
+          let payBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtBranch(isPay, payBlk, doneBlk));
+          setBlock(payBlk);
+          emitRcMarkShellImmortalVal(valReg, payTy);
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> emitVoidCall("rc_mark_shell_immortal", [(valReg, RcGp)]),
+        Some(NarSingleStruct(ftys, false)) -> emitRcMarkShellImmortalFields(valReg, 0, ftys),
+        Some(NarSingleStruct(_, true)) -> emitVoidCall("rc_mark_shell_immortal", [(valReg, RcGp)]),
+        Some(NarTagged(ai, targs, false)) -> {
+          let tagReg = freshVReg(RcGp);
+          emit(LiLoad(tagReg, valReg, 0, Lw64));
+          let doneBlk = newBlock();
+          let sub = buildPairMap(ai.typeParams, targs);
+          ai.variants.forEach((vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+              let eq = emitIntCmp(IcEq, tagReg, emitConstI64(vi.tag), false);
+              let hitBlk = newBlock();
+              let nextBlk = newBlock();
+              emitTerm(LtBranch(eq, hitBlk, nextBlk));
+              setBlock(hitBlk);
+              emitRcMarkShellImmortalFields(valReg, 8, ftys);
+              emitTerm(LtJump(doneBlk));
+              setBlock(nextBlk)
+            }
+          });
+          emitTerm(LtJump(doneBlk));
+          setBlock(doneBlk)
+        },
+        Some(NarTagged(_, _, true)) -> emitVoidCall("rc_mark_shell_immortal", [(valReg, RcGp)]),
+        None -> (),
+      },
+    },
+  }
+
+pub def emitRcMarkShellImmortalFields(baseReg: Int, baseOff: Int, ftys: List Type): Void / { LirMod, LirFnBuild } = {
+  let curOff = cell baseOff;
+  ftys.forEach((ft: Type) -> {
+    let off = @curOff;
+    let w = aggWordCount(ft);
+    if (rcKindOf(ft) != RtkNone) {
+      if (isStackAggTy(ft)) {
+        let fAddr = if (off == 0) baseReg else emitIntBin(IbAdd, baseReg, emitConstI64(off), false);
+        emitRcMarkShellImmortalVal(fAddr, ft)
+      } else {
+        let fv = freshVReg(RcGp);
+        emit(LiLoad(fv, baseReg, off, Lw64));
+        emitRcMarkShellImmortalVal(fv, ft)
+      }
+    };
+    curOff <- off + w * 8
+  })
+}
+
+// ============================================================================
+// 2. Custom RcTypeDesc Descriptor Registration (`LirMod`)
+// ============================================================================
+
+/// Register a user `RcTypeDesc` (`drop_children(p, tls)` & `visit_children(p, cb, ctx)`)
+/// and return its static descId (`16 + idx`).
+pub def registerCustomRcDesc(
+  key: String,
+  fixedBytes: Int,
+  emitDropBody: (Int, Int) -> Void / { LirMod, LirFnBuild },
+  emitVisitBody: (Int, Int, Int) -> Void / { LirMod, LirFnBuild }
+): Int / LirMod = {
+  let mc = curMod();
+  match mc.lmRcDescKeyMap.get(key) {
+    Some(descId) -> descId,
+    None -> {
+      let idx = (@mc.lmRcDescsRev).len();
+      let descId = rcDescFirstUser() + idx;
+      mc.lmRcDescKeyMap.insert(key, descId);
+      let dropSym = "__sdr_ndesc_drop_" + intToStr(idx);
+      let visitSym = "__sdr_ndesc_visit_" + intToStr(idx);
+
+      let dfc = newLowerFnCtx(dropSym);
+      let dropFn = withLirFn(dfc, () -> {
+        let dp = freshVReg(RcGp);
+        let dtls = freshVReg(RcGp);
+        emitDropBody(dp, dtls);
+        finishFn(false, [(dp, RcGp), (dtls, RcGp)], None)
+      });
+      mc.lmSynthFnsRev <- Cons(dropFn, @mc.lmSynthFnsRev);
+
+      let vfc = newLowerFnCtx(visitSym);
+      let visitFn = withLirFn(vfc, () -> {
+        let vp = freshVReg(RcGp);
+        let vcb = freshVReg(RcGp);
+        let vctx = freshVReg(RcGp);
+        emitVisitBody(vp, vcb, vctx);
+        finishFn(false, [(vp, RcGp), (vcb, RcGp), (vctx, RcGp)], None)
+      });
+      mc.lmSynthFnsRev <- Cons(visitFn, @mc.lmSynthFnsRev);
+
+      mc.lmRcDescsRev <- Cons(NativeDescEntry {
+        ndeIdx: idx,
+        ndeDropSym: dropSym,
+        ndeVisitSym: visitSym,
+        ndeBytes: fixedBytes,
+      }, @mc.lmRcDescsRev);
+      descId
+    },
+  }
+}
+
+pub def ensureBoxedAdtDesc(adtTy: Type, byteSz: Int): Int / LirMod =
+  match resolveAdtRepr(adtTy) {
+    Some(NarNullableBoxed(nb)) ->
+      if (!nb.nbPayloadFields.any(ft -> rcKindOf(ft) != RtkNone)) rcDescNoscan()
+      else {
+        let key = "adt_nb:" + adtInstKey(adtTy);
+        registerCustomRcDesc(
+          key, byteSz,
+          (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, nb.nbPayloadFields, true),
+          (p, cb, ctx) -> emitVisitFields(p, 0, nb.nbPayloadFields, cb, ctx)
+        )
+      },
+    Some(NarSingleStruct(ftys, true)) ->
+      if (!ftys.any(ft -> rcKindOf(ft) != RtkNone)) rcDescNoscan()
+      else {
+        let key = "adt_s:" + adtInstKey(adtTy);
+        registerCustomRcDesc(
+          key, byteSz,
+          (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, ftys, true),
+          (p, cb, ctx) -> emitVisitFields(p, 0, ftys, cb, ctx)
+        )
+      },
+    Some(NarTagged(ai, targs, true)) -> {
+      let sub = buildPairMap(ai.typeParams, targs);
+      let anyRc = ai.variants.any((vi: VariantInfo) ->
+        substTypeList(vi.fieldTypes, sub).any(ft -> rcKindOf(ft) != RtkNone)
+      );
+      if (!anyRc) rcDescNoscan()
+      else {
+        let key = "adt_t:" + adtInstKey(adtTy);
+        registerCustomRcDesc(
+          key, byteSz,
+          (p, _tls) -> {
+            let tagReg = freshVReg(RcGp);
+            emit(LiLoad(tagReg, p, 0, Lw64));
+            let doneBlk = newBlock();
+            ai.variants.forEach((vi: VariantInfo) -> {
+              let ftys = substTypeList(vi.fieldTypes, sub);
+              if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+                let tv = emitConstI64(vi.tag);
+                let eq = emitIntCmp(IcEq, tagReg, tv, false);
+                let hitBlk = newBlock();
+                let nextBlk = newBlock();
+                emitTerm(LtBranch(eq, hitBlk, nextBlk));
+                setBlock(hitBlk);
+                emitRcFieldsDupOrDrop(p, 8, ftys, true);
+                emitTerm(LtJump(doneBlk));
+                setBlock(nextBlk)
+              }
+            });
+            emitTerm(LtJump(doneBlk));
+            setBlock(doneBlk)
+          },
+          (p, cb, ctx) -> {
+            let tagReg = freshVReg(RcGp);
+            emit(LiLoad(tagReg, p, 0, Lw64));
+            let doneBlk = newBlock();
+            ai.variants.forEach((vi: VariantInfo) -> {
+              let ftys = substTypeList(vi.fieldTypes, sub);
+              if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+                let tv = emitConstI64(vi.tag);
+                let eq = emitIntCmp(IcEq, tagReg, tv, false);
+                let hitBlk = newBlock();
+                let nextBlk = newBlock();
+                emitTerm(LtBranch(eq, hitBlk, nextBlk));
+                setBlock(hitBlk);
+                emitVisitFields(p, 8, ftys, cb, ctx);
+                emitTerm(LtJump(doneBlk));
+                setBlock(nextBlk)
+              }
+            });
+            emitTerm(LtJump(doneBlk));
+            setBlock(doneBlk)
+          }
+        )
+      }
+    },
+    _ -> rcDescNoscan(),
+  }
+
+pub def ensureClosureDesc(entryName: String, fvTys: List Type, selfFlags: List Bool, byteSz: Int): Int / LirMod = {
+  let anyRc = cell false;
+  eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) ->
+    if (!isSelf && rcKindOf(ft) != RtkNone) anyRc <- true
+  );
+  if (!@anyRc) rcDescNoscan()
+  else {
+    let key = "cls:" + entryName;
+    registerCustomRcDesc(
+      key, byteSz,
+      (p, _tls) -> {
+        let curOff = cell 8;
+        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+          let off = @curOff;
+          let w = aggWordCount(ft);
+          if (!isSelf && rcKindOf(ft) != RtkNone) {
+            if (isStackAggTy(ft)) {
+              let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
+              emitRcDupOrDropVal(fAddr, ft, true)
+            } else {
+              let fv = freshVReg(RcGp);
+              emit(LiLoad(fv, p, off, Lw64));
+              emitRcDupOrDropVal(fv, ft, true)
+            }
+          };
+          curOff <- off + w * 8
+        })
+      },
+      (p, cb, ctx) -> {
+        let curOff = cell 8;
+        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+          let off = @curOff;
+          let w = aggWordCount(ft);
+          if (!isSelf && rcKindOf(ft) != RtkNone) {
+            if (isStackAggTy(ft)) {
+              let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
+              emitVisitChildVal(fAddr, ft, cb, ctx)
+            } else {
+              let fv = freshVReg(RcGp);
+              emit(LiLoad(fv, p, off, Lw64));
+              emitVisitChildVal(fv, ft, cb, ctx)
+            }
+          };
+          curOff <- off + w * 8
+        })
+      }
+    )
+  }
+}
+
+pub def ensureArrayDesc(elemTy: Type): Int / LirMod =
+  match rcKindOf(elemTy) {
+    RtkNone -> rcDescNoscan(),
+    RtkHeapPtr(_, _) -> rcDescPtrArray(),
+    RtkAggregate -> {
+      let elemBytes = aggWordCount(elemTy) * 8;
+      let isAgg = isStackAggTy(elemTy);
+      let key = "arr_agg:" + adtInstKey(elemTy);
+      registerCustomRcDesc(
+        key, 0,
+        (p, _tls) -> {
+          let lenReg = freshVReg(RcGp);
+          emit(LiLoad(lenReg, p, 0, Lw64));
+          let iReg = emitConstI64(0);
+          let condBlk = newBlock();
+          let bodyBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtJump(condBlk));
+          setBlock(condBlk);
+          let more = emitIntCmp(IcSLt, iReg, lenReg, false);
+          emitTerm(LtBranch(more, bodyBlk, doneBlk));
+          setBlock(bodyBlk);
+          let c8 = emitConstI64(8);
+          let stride = emitConstI64(elemBytes);
+          let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
+          let slotPtr = emitIntBin(IbAdd, p, off, false);
+          if (isAgg) {
+            emitRcDupOrDropVal(slotPtr, elemTy, true)
+          } else {
+            let elemVal = freshVReg(RcGp);
+            emit(LiLoad(elemVal, slotPtr, 0, Lw64));
+            emitRcDupOrDropVal(elemVal, elemTy, true)
+          };
+          let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
+          emit(LiMov(iReg, nextI, RcGp));
+          emitTerm(LtJump(condBlk));
+          setBlock(doneBlk)
+        },
+        (p, cb, ctx) -> {
+          let lenReg = freshVReg(RcGp);
+          emit(LiLoad(lenReg, p, 0, Lw64));
+          let iReg = emitConstI64(0);
+          let condBlk = newBlock();
+          let bodyBlk = newBlock();
+          let doneBlk = newBlock();
+          emitTerm(LtJump(condBlk));
+          setBlock(condBlk);
+          let more = emitIntCmp(IcSLt, iReg, lenReg, false);
+          emitTerm(LtBranch(more, bodyBlk, doneBlk));
+          setBlock(bodyBlk);
+          let c8 = emitConstI64(8);
+          let stride = emitConstI64(elemBytes);
+          let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
+          let slotPtr = emitIntBin(IbAdd, p, off, false);
+          if (isAgg) {
+            emitVisitChildVal(slotPtr, elemTy, cb, ctx)
+          } else {
+            let elemVal = freshVReg(RcGp);
+            emit(LiLoad(elemVal, slotPtr, 0, Lw64));
+            emitVisitChildVal(elemVal, elemTy, cb, ctx)
+          };
+          let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
+          emit(LiMov(iReg, nextI, RcGp));
+          emitTerm(LtJump(condBlk));
+          setBlock(doneBlk)
+        }
+      )
+    },
+  }
+
+pub def ensureCellDesc(elemTy: Type): Int / LirMod =
+  match rcKindOf(elemTy) {
+    RtkNone -> rcDescNoscan(),
+    RtkHeapPtr(_, _) -> rcDescPtrCell(),
+    RtkAggregate -> {
+      let elemBytes = aggWordCount(elemTy) * 8;
+      let isAgg = isStackAggTy(elemTy);
+      let key = "cell_agg:" + adtInstKey(elemTy);
+      registerCustomRcDesc(
+        key, elemBytes,
+        (p, _tls) ->
+          if (isAgg) emitRcDupOrDropVal(p, elemTy, true)
+          else {
+            let v = freshVReg(RcGp);
+            emit(LiLoad(v, p, 0, Lw64));
+            emitRcDupOrDropVal(v, elemTy, true)
+          },
+        (p, cb, ctx) ->
+          if (isAgg) emitVisitChildVal(p, elemTy, cb, ctx)
+          else {
+            let v = freshVReg(RcGp);
+            emit(LiLoad(v, p, 0, Lw64));
+            emitVisitChildVal(v, elemTy, cb, ctx)
+          }
+      )
+    },
+  }
+
+// ============================================================================
+// 3. Heap / Stack Allocation, ADT Construction & Join Cleanups
+// ============================================================================
+
+pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / LirFnBuild = {
+  let effBytes = if (byteSz < 8) 8 else byteSz;
+  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
+  let szReg = emitConstI64(effBytes);
+  let hdrReg = emitConstI64(hdr);
+  let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
+  emitCall(fnSym, [(szReg, RcGp), (hdrReg, RcGp)], RcGp)
+}
+
+pub def emitRcAllocDyn(byteSzReg: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / LirFnBuild = {
+  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
+  let hdrReg = emitConstI64(hdr);
+  let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
+  emitCall(fnSym, [(byteSzReg, RcGp), (hdrReg, RcGp)], RcGp)
+}
+
+pub def emitMakeDataLir(
+  resTy: Type,
+  adtName: String,
+  tag: Int,
+  fieldVals: List Int,
+  fieldTys: List Type
+): Int / { LirMod, LirFnBuild } =
+  match resolveAdtRepr(resTy) {
+    Some(NarZst) -> emitConstI64(0),
+    Some(NarTransparent(_)) ->
+      match fieldVals { Cons(v, _) -> v, Nil -> emitConstI64(0) },
+    Some(NarEnum) -> emitConstI64(tag),
+    Some(NarNullNiche(spec, _)) ->
+      if (tag == spec.uaSomeTag) {
+        match fieldVals { Cons(v, _) -> v, Nil -> emitConstI64(0) }
+      } else {
+        let sent = match findNullNicheSentinel(spec, tag) { Some(s) -> s, None -> 0 };
+        emitConstI64(sent)
+      },
+    Some(NarNullableBoxed(nb)) ->
+      if (tag == nb.nbNullTag) emitConstI64(0)
+      else {
+        let totalWords = fieldListTotalWords(fieldTys);
+        let byteSz = if (totalWords == 0) 8 else totalWords * 8;
+        let descId = ensureBoxedAdtDesc(resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(byteSz, descId, mayCyc, false);
+        emitStoreFieldList(ptr, 0, fieldVals, fieldTys);
+        ptr
+      },
+    Some(NarSingleStruct(_, false)) -> {
+      let words = aggWordCount(resTy);
+      let ptr = emitStackSlotAddr(words * 8);
+      emitStoreFieldList(ptr, 0, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarSingleStruct(_, true)) -> {
+      let totalWords = fieldListTotalWords(fieldTys);
+      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      else {
+        let byteSz = totalWords * 8;
+        let descId = ensureBoxedAdtDesc(resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(byteSz, descId, mayCyc, false);
+        emitStoreFieldList(ptr, 0, fieldVals, fieldTys);
+        ptr
+      }
+    },
+    Some(NarTagged(_, _, false)) -> {
+      let words = aggWordCount(resTy);
+      let ptr = emitStackSlotAddr(words * 8);
+      emitZeroWords(ptr, words);
+      emit(LiStore(emitConstI64(tag), ptr, 0, Lw64));
+      emitStoreFieldList(ptr, 8, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarTagged(_, _, true)) -> {
+      let totalWords = fieldListTotalWords(fieldTys);
+      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      else {
+        let byteSz = 8 + totalWords * 8;
+        let descId = ensureBoxedAdtDesc(resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(resTy)) CdStLocal else CdNone);
+        let ptr = emitRcAllocFixed(byteSz, descId, mayCyc, false);
+        emit(LiStore(emitConstI64(tag), ptr, 0, Lw64));
+        emitStoreFieldList(ptr, 8, fieldVals, fieldTys);
+        ptr
+      }
+    },
+    None -> {
+      setLowerErr("cannot resolve ADT layout for '" + adtName + "'");
+      emitConstI64(0)
+    },
+  }
+
+/// Allocate a stack-resident shell preceded by an 8-byte immortal RC header (`[slot + 0]`),
+/// returning the payload pointer (`slot + 8`).
+pub def emitStackShellWithImmortalHeader(payloadBytes: Int): Int / LirFnBuild = {
+  let effBytes = if (payloadBytes < 8) 8 else payloadBytes;
+  let rawSlot = emitStackSlotAddr(8 + effBytes);
+  emit(LiStore(emitConstI64(rcImmortalHeaderWord()), rawSlot, 0, Lw64));
+  emitIntBin(IbAdd, rawSlot, emitConstI64(8), false)
+}
+
+pub def emitDropStackAdtFields(adtPtr: Int, adtTy: Type): Void / { LirMod, LirFnBuild } =
+  match resolveAdtRepr(unwrapTy(adtTy)) {
+    Some(NarSingleStruct(ftys, true)) -> emitRcFieldsDupOrDrop(adtPtr, 0, ftys, true),
+    Some(NarNullableBoxed(nb)) -> emitRcFieldsDupOrDrop(adtPtr, 0, nb.nbPayloadFields, true),
+    Some(NarTagged(ai, targs, true)) -> {
+      let tagReg = freshVReg(RcGp);
+      emit(LiLoad(tagReg, adtPtr, 0, Lw64));
+      let doneBlk = newBlock();
+      let sub = buildPairMap(ai.typeParams, targs);
+      ai.variants.forEach((vi: VariantInfo) -> {
+        let ftys = substTypeList(vi.fieldTypes, sub);
+        if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+          let eq = emitIntCmp(IcEq, tagReg, emitConstI64(vi.tag), false);
+          let hitBlk = newBlock();
+          let nextBlk = newBlock();
+          emitTerm(LtBranch(eq, hitBlk, nextBlk));
+          setBlock(hitBlk);
+          emitRcFieldsDupOrDrop(adtPtr, 8, ftys, true);
+          emitTerm(LtJump(doneBlk));
+          setBlock(nextBlk)
+        }
+      });
+      emitTerm(LtJump(doneBlk));
+      setBlock(doneBlk)
+    },
+    _ -> emitRcDupOrDropVal(adtPtr, adtTy, true),
+  }
+
+pub def emitSingleNativeCleanup(cleanup: NativeJoinCleanup): Void / { LirMod, LirFnBuild } = match cleanup {
+  NjcDropCell(cellPtr, elemTy) -> {
+    let curV = emitLoadFieldInline(elemTy, cellPtr, 0);
+    emitRcDupOrDropVal(curV, elemTy, true)
+  },
+  NjcDropStackAdt(adtPtr, adtTy) -> emitDropStackAdtFields(adtPtr, adtTy),
+}
+
+pub def emitNativeCleanupsTo(targetDepth: Int): Void / { LirMod, LirFnBuild } = {
+  let rec = (xs: List NativeJoinCleanup, remLen: Int) ->
+    if (remLen <= targetDepth) ()
+    else match xs {
+      Nil -> (),
+      Cons(c, rest) -> {
+        emitSingleNativeCleanup(c);
+        rec(rest, remLen - 1)
+      },
+    };
+  let cur = @(curFn().lfcJoinCleanups);
+  rec(cur, cur.len())
+}
+
+pub def isNativeLocalDataStackAllocable(innerVal: TaggedTerm): Bool / LirMod = {
+  let mc = curMod();
+  match innerVal.tnode {
+    TmMakeData(adtNm, _, fs, _, _) -> {
+      let isNonNullary = match fs { Cons(_, _) -> true, Nil -> false };
+      let isRec = mc.lmProg.coreEscape.escRecAdts.has(adtNm);
+      let isUnboxed = match unboxedAdtSpecIn(mc.lmLayout, schemeBody(innerVal.tscm)) {
+        Some(_) -> true,
+        None -> false,
+      };
+      rcLocalDataUsesStack(isNonNullary, isRec, isUnboxed)
+    },
+    _ -> false,
+  }
+}
+
+pub def emitStackMakeDataLir(
+  resTy: Type,
+  adtName: String,
+  tag: Int,
+  fieldVals: List Int,
+  fieldTys: List Type
+): Int / { LirMod, LirFnBuild } =
+  match resolveAdtRepr(resTy) {
+    Some(NarSingleStruct(_, true)) -> {
+      let byteSz = fieldListTotalWords(fieldTys) * 8;
+      let ptr = emitStackShellWithImmortalHeader(byteSz);
+      emitStoreFieldList(ptr, 0, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarNullableBoxed(nb)) ->
+      if (tag == nb.nbNullTag) emitConstI64(0)
+      else {
+        let byteSz = fieldListTotalWords(fieldTys) * 8;
+        let ptr = emitStackShellWithImmortalHeader(byteSz);
+        emitStoreFieldList(ptr, 0, fieldVals, fieldTys);
+        ptr
+      },
+    Some(NarTagged(_, _, true)) -> {
+      let totalWords = fieldListTotalWords(fieldTys);
+      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      else {
+        let ptr = emitStackShellWithImmortalHeader(8 + totalWords * 8);
+        emit(LiStore(emitConstI64(tag), ptr, 0, Lw64));
+        emitStoreFieldList(ptr, 8, fieldVals, fieldTys);
+        ptr
+      }
+    },
+    _ -> emitMakeDataLir(resTy, adtName, tag, fieldVals, fieldTys),
+  }
