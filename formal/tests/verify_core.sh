@@ -397,8 +397,16 @@ root = Path(sys.argv[1])
 core = (root / "containers.sdrcore").read_text()
 assert '(group "p" (owned "contents") (cell "size"))' in core
 assert '(container "$gs$owned$0$0$addPocket" (params 0 0)' in core
-assert '(container "$gs$borrow$0$std.map.mapInsert_Int_String" (params 0)' in core
-assert '(container "$gs$borrow$0$std.map.mapInsert_String_String" (params 0)' in core
+for fn_name in (
+    "$gs$borrow$0$std.map.mapInsertFast_Int_String",
+    "$gs$borrow$0$std.map.mapInsertGrow_Int_String",
+    "$gs$borrow$0$std.map.mapInsertFast_String_String",
+    "$gs$borrow$0$std.map.mapInsertGrow_String_String",
+):
+    assert re.search(
+        rf'\(container "{re.escape(fn_name)}" \(params 0\)[^\n]*\(slots "counts" "table"\)',
+        core,
+    ), f"missing borrow certificate for {fn_name}"
 bad_mode, count = re.subn(r'(\(group "map" )\(cell ', r'\1(owned ', core, count=1)
 assert count == 1
 (root / "bad_container_scanned.sdrcore").write_text(bad_mode)

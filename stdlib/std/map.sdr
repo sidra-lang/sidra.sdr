@@ -325,37 +325,93 @@ pub def (Hash k) => mapContains(m: Map k v, key: k): Bool = match m {
         },
 }
 
+/// Fast-path insert routing outcome consumed by `mapInsertFast` / `mapInsertGrow`.
+pub data MapInsertAction {
+    MiaUpdateExisting,
+    MiaWriteSlot,
+    MiaNeedGrow,
+} : Eq
+
+/// Verified fast-path insert routing and `(len, used)` count transition:
+///   - Unallocated table (`!hasTable`): `MiaNeedGrow`, counts unchanged (no writes committed).
+///   - Existing key (`hasTable && slotFound`): `MiaUpdateExisting`, counts unchanged.
+///   - New key into tombstone (`!isFreshEmpty`) or below load limit (`used < limit`):
+///     `MiaWriteSlot`, `nextLen == len + 1`, `nextUsed == used + (1 if isFreshEmpty else 0)`.
+///   - New key into fresh empty slot at/above load limit (`isFreshEmpty && used >= limit`):
+///     `MiaNeedGrow`, counts unchanged before returning `false` to `mapInsertGrow`.
+pub verified def mapInsertFastPlan(
+    hasTable: Bool,
+    slotFound: Bool,
+    isFreshEmpty: Bool,
+    len: Int,
+    used: Int,
+    limit: Int
+): (MapInsertAction, Int, Int)
+    requires len >= 0 && used >= len && limit >= 0
+    requires len < 4611686018427387903 && used < 4611686018427387903
+    requires (hasTable && !slotFound && !isFreshEmpty) ==> used > len
+    ensures res -> match res {
+        (act, nLen, nUsed) ->
+            nLen >= 0 && nUsed >= nLen
+            && ((!hasTable) ==> (act == MiaNeedGrow && nLen == len && nUsed == used))
+            && ((hasTable && slotFound) ==> (act == MiaUpdateExisting && nLen == len && nUsed == used))
+            && ((hasTable && !slotFound && (!isFreshEmpty || used < limit)) ==> (
+                act == MiaWriteSlot
+                && nLen == len + 1
+                && (isFreshEmpty ==> nUsed == used + 1)
+                && (!isFreshEmpty ==> nUsed == used)
+            ))
+            && ((hasTable && !slotFound && isFreshEmpty && used >= limit) ==> (
+                act == MiaNeedGrow && nLen == len && nUsed == used
+            ))
+            && ((act == MiaNeedGrow) ==> (nLen == len && nUsed == used))
+    }
+= if (!hasTable) (MiaNeedGrow, len, used)
+    else if (slotFound) (MiaUpdateExisting, len, used)
+    else if (!isFreshEmpty || used < limit) (MiaWriteSlot, len + 1, if (isFreshEmpty) used + 1 else used)
+    else (MiaNeedGrow, len, used)
+
 // Read-only on `table` cell so Perceus borrows `@table` with zero RC dup/drop on the hot path.
 def (Hash k) => mapInsertFast(m: Map k v, key: k, val: v, h: Int, tag: Int): Bool = match m {
     Map { table: table, counts: counts } -> match @table {
         None -> false,
         Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
             let slot = findSlot(ctrl, keys, key, h);
+            let oldCounts = @counts;
+            let len = liveCount(oldCounts);
+            let used = usedCount(oldCounts);
             if (slot >= 0) {
-                if (slot < arrayLen(vals)) arraySet(vals, slot, val) else ();
-                true
+                let (act, _, _) = mapInsertFastPlan(true, true, false, len, used, used);
+                match act {
+                    MiaUpdateExisting -> {
+                        if (slot < arrayLen(vals)) arraySet(vals, slot, val) else ();
+                        true
+                    },
+                    _ -> false,
+                }
             } else {
                 let target = ~slot;
                 let cap = arrayLen(keys);
                 let groups = arrayLen(ctrl);
                 let vcap = arrayLen(vals);
-                let oldCounts = @counts;
-                let len = liveCount(oldCounts);
-                let used = usedCount(oldCounts);
                 let limit = loadLimit(cap);
                 let gi = if (groups > 0) (target >>> 3) & (groups - 1) else -1;
                 let lane = target & 7;
                 let w = if (gi >= 0 && gi < groups) arrayGet(ctrl, gi) else 0;
                 let fresh = ((w >>> (lane << 3)) & 255) == ctrlEmpty();
-                if (!fresh || used < limit) {
-                    if (cap > 0 && vcap > 0 && gi >= 0 && gi < groups) {
-                        arraySet(keys, target & (cap - 1), key);
-                        arraySet(vals, target & (vcap - 1), val);
-                        arraySet(ctrl, gi, setCtrlByte(w, lane, tag))
-                    } else ();
-                    counts <- packCounts(len + 1, if (fresh) used + 1 else used);
-                    true
-                } else false
+                let (act, nextLen, nextUsed) = mapInsertFastPlan(true, false, fresh, len, used, limit);
+                match act {
+                    MiaWriteSlot -> {
+                        if (cap > 0 && vcap > 0 && gi >= 0 && gi < groups) {
+                            arraySet(keys, target & (cap - 1), key);
+                            arraySet(vals, target & (vcap - 1), val);
+                            arraySet(ctrl, gi, setCtrlByte(w, lane, tag))
+                        } else ();
+                        counts <- packCounts(nextLen, nextUsed);
+                        true
+                    },
+                    _ -> false,
+                }
             }
         },
     },

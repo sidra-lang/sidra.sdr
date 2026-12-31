@@ -38033,7 +38033,8 @@ assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in testFillAndZeroPri
 assert "__inst_sys$ffi$RawPtr_" not in ir, "expected no RawPtr dictionary overhead in IR"
 
 f = get_fn("std.bytes.bytesZeroed")
-assert "@llvm.memset.p0.i64(" in f, f"expected llvm.memset in std.bytes.bytesZeroed:\n{f}"
+assert "@rc_foreign_ptr_alloc(" in f, f"expected zero-initialized rc_foreign_ptr_alloc in std.bytes.bytesZeroed:\n{f}"
+assert "@llvm.memset" not in f, f"unexpected redundant llvm.memset in std.bytes.bytesZeroed:\n{f}"
 PYEOF
 # 124c. Multi-module cross-CGU inlining + Result/withForeign SROA verification
 T124_PROJ="$T124_DIR/cross_mod"

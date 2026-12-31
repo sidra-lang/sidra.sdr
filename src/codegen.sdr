@@ -71,14 +71,14 @@ use core.escape.{EscapeTable, ParamEscapeSeed, finalParamEscapeTables, lookupPar
 use core.facts.{
     BceWriteSummary, BceWritesList, BceDirtyNone, bceMakeDirtyCells, factMergeDirtyCells,
     FactFnState, FactBranchSnap, RefWidth, VerifiedRetSummary, analyzeSafeCells,
-    factInitFnState, factInitFnStateWithEffects, factSnapshotEnv, factRestoreEnv, factSnapshotCells, factRestoreCells,
+    factInitFnState, factInitFnStateWithEffects, factSnapshotEnv, factRestoreEnv, factEnterNestedScope, factSnapshotCells, factRestoreCells,
     factSnapshotContainers, factRestoreContainers, factMergeContainersAfterBranch, factFinishContainersAfterLoop,
     factOnContainerMutationOpt, interprocEffectIsNonMutating,
     factMarkWrites, factMarkWritesOpt, factWritesSince, factWritesSinceOpt, factClearWrittenFromCells,
     factGetDiverged, factSetDiverged,
     factSnapshotBranchOpt, factRestoreBranchArm, factFinishBranchOpt,
     factSetWhileCondDirty, factClearWhileCondDirty, factExtractLeadingWhileInvariants, factApplyAssumeTerm,
-    factBindFresh, factBindPatVars, factBindLet, factVecFieldReadInfo, factContainerMutCountOpt,
+    factBindFresh, factBindPatVars, factBindLet, factBindLetWithVecAssume,
     factApplyCondGuard, factJoinCellsAfterIf,
     factEnterWhile, factEnterJoin, factExitWhile,
     isProvablyFiniteWhileLoop, isProvablyFiniteJoinLoop,
@@ -1189,60 +1189,17 @@ data BranchFactsScope {
     BranchFactsScope {
         bfsSnap: Option FactBranchSnap,
         bfsAllDiv: Cell Bool,
-        bfsVecFieldLlvm: List (Int, Int, Bool, String),
     },
 }
-
-def lookupVecFieldLlvm(xs: List (Int, Int, Bool, String), vecId: Int, mutCount: Int, isLen: Bool): Option String = match xs {
-    Nil -> None,
-    Cons((v, mc, l, reg), rest) ->
-        if (v == vecId && mc == mutCount && l == isLen) Some(reg)
-        else lookupVecFieldLlvm(rest, vecId, mutCount, isLen),
-}
-
-def maybeEmitVecLenAssume(
-    mctx: ModEmitCtx,
-    fctx: FnEmitCtx,
-    st: FactFnState,
-    val: TaggedTerm,
-    slot: VarSlot
-): Void =
-    if (!mctx.mcIsLayoutOnly && !isFreestandingMode() && !curBlockHasTerm(fctx) && slot.vsIsSsa) {
-        match factVecFieldReadInfo(st, val) {
-            Some((vecId, isLen)) if (slot.vsLlvmTy == (if (isLen) "i64" else "ptr")) -> {
-                let mc = factContainerMutCountOpt(Some(st));
-                let cur = @fctx.fcVecFieldLlvm;
-                let alreadySame = match lookupVecFieldLlvm(cur, vecId, mc, isLen) {
-                    Some(_) -> true,
-                    None -> false,
-                };
-                if (!alreadySame) {
-                    match lookupVecFieldLlvm(cur, vecId, mc, !isLen) {
-                        Some(otherVal) -> {
-                            let arrVal = if (isLen) otherVal else slot.vsPtr;
-                            let lenVal = if (isLen) slot.vsPtr else otherVal;
-                            let cap64 = emitInvariantLoadMeta(fctx, "i64", arrVal, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
-                            let ok = emitAssign4(fctx, "icmp ule i64 ", lenVal, ", ", cap64);
-                            emitLine3(fctx, "call void @llvm.assume(i1 ", ok, ")")
-                        },
-                        None -> (),
-                    };
-                    fctx.fcVecFieldLlvm <- Cons((vecId, mc, isLen, slot.vsPtr), cur)
-                }
-            },
-            _ -> (),
-        }
-    }
 
 def withFactEnvScope(fctx: FnEmitCtx, bind: FactFnState -> Void, body: () -> a): a =
     match @fctx.fcRefState {
         Some(st) -> {
             let sEnv = factSnapshotEnv(st);
-            let sVec = @fctx.fcVecFieldLlvm;
+            factEnterNestedScope(st);
             bind(st);
             let res = body();
             factRestoreEnv(st, sEnv);
-            fctx.fcVecFieldLlvm <- sVec;
             res
         },
         None -> body(),
@@ -1252,21 +1209,16 @@ def beginBranchFactsScope(fctx: FnEmitCtx): BranchFactsScope =
     BranchFactsScope {
         bfsSnap: factSnapshotBranchOpt(@fctx.fcRefState),
         bfsAllDiv: cell true,
-        bfsVecFieldLlvm: @fctx.fcVecFieldLlvm,
     }
 
-def enterBranchFactsArm(fctx: FnEmitCtx, scope: BranchFactsScope, bind: FactFnState -> Void): Void = {
-    fctx.fcVecFieldLlvm <- scope.bfsVecFieldLlvm;
+def enterBranchFactsArm(scope: BranchFactsScope, bind: FactFnState -> Void): Void =
     forEach(factRestoreBranchArm(scope.bfsSnap), bind)
-}
 
 def recordBranchFactsArmEnd(fctx: FnEmitCtx, scope: BranchFactsScope, isTerm: Bool): Void =
     forEach(@fctx.fcRefState, st -> if (!(isTerm || factGetDiverged(st))) scope.bfsAllDiv <- false)
 
-def finishBranchFactsScope(fctx: FnEmitCtx, scope: BranchFactsScope): Void = {
-    fctx.fcVecFieldLlvm <- scope.bfsVecFieldLlvm;
+def finishBranchFactsScope(scope: BranchFactsScope): Void =
     factFinishBranchOpt(scope.bfsSnap, @scope.bfsAllDiv)
-}
 
 def emitSelectOrPhi2(
     mctx: ModEmitCtx,
@@ -1346,7 +1298,7 @@ def emitSwitchArmsAndMerge(
     let factScope = beginBranchFactsScope(fctx);
     let armEndsRev: Cell (List (Int, Int, String, Bool, Bool)) = cell Nil;
     eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
-        enterBranchFactsArm(fctx, factScope, st -> bindArmFacts(st, arm));
+        enterBranchFactsArm(factScope, st -> bindArmFacts(st, arm));
         let ablk = vecGetOr(armBlks, i, switchDefaultBlk);
         setInsertBlock(fctx, ablk);
         let armLocals = cell locals;
@@ -1358,7 +1310,7 @@ def emitSwitchArmsAndMerge(
         let isEmpty = isBlockEmptyOpen(fctx, ablk);
         armEndsRev <- Cons((ablk, bodyEnd, bodyVal, isTerm, isEmpty), @armEndsRev)
     });
-    finishBranchFactsScope(fctx, factScope);
+    finishBranchFactsScope(factScope);
 
     let armEnds = listRev(@armEndsRev);
     let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
@@ -2298,7 +2250,7 @@ def emitAdtSwitchMatch(
                                 llvmZeroValue(getValLlvmType(mctx.mcLayout, resTy))
                             },
                             Some(arm) -> {
-                                enterBranchFactsArm(fctx, factScope, st -> factBindPatVars(st, arm.caPat));
+                                enterBranchFactsArm(factScope, st -> factBindPatVars(st, arm.caPat));
                                 let armLocals = cell locals;
                                 bindAdtArmPat(arm, armLocals, entryEndBlk, false, "", 0, isTagless);
                                 genExprCore(mctx, fctx, arm.caBody, @armLocals, inTail, None, trmcOpt)
@@ -2311,7 +2263,7 @@ def emitAdtSwitchMatch(
                     };
                     let (nBlk, nVal, nEnd, nTerm, nEmpty) = emitNullableArm(nullArmEff, "br.null");
                     let (pBlk, pVal, pEnd, pTerm, pEmpty) = emitNullableArm(payloadArmEff, "br.some");
-                    finishBranchFactsScope(fctx, factScope);
+                    finishBranchFactsScope(factScope);
                     emitSelectOrPhi2(
                         mctx, fctx, entryEndBlk, isNull, getValLlvmType(mctx.mcLayout, resTy), "br.cont",
                         nBlk, nVal, nEnd, nTerm, nEmpty,
@@ -2472,10 +2424,8 @@ def emitShortCircuitBool(
     setInsertBlock(fctx, rhsBlk);
     let dirtyLhs = factWritesSinceOpt(@fctx.fcRefState, factLogLhs);
     let factShortSnap = factSnapshotBranchOpt(@fctx.fcRefState);
-    let savedShortVec = @fctx.fcVecFieldLlvm;
     forEach(@fctx.fcRefState, st -> factApplyCondGuard(st, lhs, isAnd, dirtyLhs));
     let rval = genExpr(mctx, fctx, rhs, locals, inTail);
-    fctx.fcVecFieldLlvm <- savedShortVec;
     factFinishBranchOpt(factShortSnap, false);
     let rhsEndBlk = getInsertBlock(fctx);
     emitBr(fctx, mergeBlk);
@@ -3078,11 +3028,21 @@ def genExprCore(
                     let result = withFactEnvScope(
                         fctx,
                         st -> {
-                            match innerLocals {
-                                Cons((_, boundSlot), _) -> maybeEmitVecLenAssume(mctx, fctx, st, val, boundSlot),
-                                Nil -> (),
-                            };
-                            factBindLet(st, vd.vname, vSidraTy, val, factWritesSince(st, factLogBeforeVal))
+                            let ssaOpt =
+                                if (!mctx.mcIsLayoutOnly && !isFreestandingMode() && !curBlockHasTerm(fctx)) {
+                                    match innerLocals {
+                                        Cons((_, boundSlot), _) if (boundSlot.vsIsSsa) -> Some((boundSlot.vsPtr, boundSlot.vsLlvmTy)),
+                                        _ -> None,
+                                    }
+                                } else None;
+                            match factBindLetWithVecAssume(st, vd.vname, vSidraTy, val, factWritesSince(st, factLogBeforeVal), ssaOpt) {
+                                Some((lenVal, arrVal)) -> {
+                                    let cap64 = emitInvariantLoadMeta(fctx, "i64", arrVal, tbaaArrLen(mctx), rangeMetaNonNegI64(mctx));
+                                    let ok = emitAssign4(fctx, "icmp ule i64 ", lenVal, ", ", cap64);
+                                    emitLine3(fctx, "call void @llvm.assume(i1 ", ok, ")")
+                                },
+                                None -> (),
+                            }
                         },
                         () -> {
                             let cleanupsBeforeBody = @fctx.fcJoinCleanups;
@@ -3773,7 +3733,6 @@ def genExprCore(
                 },
                 None -> None,
             };
-            let savedIfVec = @fctx.fcVecFieldLlvm;
             let entryEndBlk = getInsertBlock(fctx);
             let thenBlk = appendBlock(fctx, "if.then");
             setInsertBlock(fctx, thenBlk);
@@ -3797,7 +3756,6 @@ def genExprCore(
 
             let elseBlk = appendBlock(fctx, "if.else");
             setInsertBlock(fctx, elseBlk);
-            fctx.fcVecFieldLlvm <- savedIfVec;
             let logBeforeE = match factIfSnapOpt {
                 Some((st, envC, cellsC, contC, dirtyC, _)) -> {
                     factRestoreEnv(st, envC);
@@ -3839,7 +3797,6 @@ def genExprCore(
                 _ -> (),
             };
 
-            fctx.fcVecFieldLlvm <- savedIfVec;
             let resLlvm = getValLlvmType(mctx.mcLayout, schemeBody(tm.tscm));
             emitSelectOrPhi2(
                 mctx, fctx, entryEndBlk, condVal, resLlvm, "if.cont",
@@ -3850,7 +3807,6 @@ def genExprCore(
             },
 
         TmWhile(cond, body) -> {
-            let savedWhileVec = @fctx.fcVecFieldLlvm;
             let factWhileOpt = match @fctx.fcRefState {
                 Some(st) -> {
                     let savedDiv = factGetDiverged(st);
@@ -3907,13 +3863,11 @@ def genExprCore(
                 None -> (),
             };
 
-            fctx.fcVecFieldLlvm <- savedWhileVec;
             setInsertBlock(fctx, endBlk);
             "0"
         },
 
         TmJoin(js, entryBody) -> {
-            let savedJoinVec = @fctx.fcVecFieldLlvm;
             let resTy = schemeBody(tm.tscm);
             let resLlvm = getValLlvmType(mctx.mcLayout, resTy);
             let isVoidRes = isVoidSidraType(resTy);
@@ -3956,7 +3910,6 @@ def genExprCore(
             };
 
             // 2. Emit join block header (deferred phis) and jsBody.
-            fctx.fcVecFieldLlvm <- savedJoinVec;
             setInsertBlock(fctx, joinBlk);
             let phiRegsRev: Cell (List (Option String, String, Type)) = cell Nil;
             let rhsLocals = cell locals;
@@ -4027,7 +3980,6 @@ def genExprCore(
             fctx.fcJoins <- savedJoins;
 
             // 3. Switch to afterBlk and merge normal exits.
-            fctx.fcVecFieldLlvm <- savedJoinVec;
             setInsertBlock(fctx, afterBlk);
             match factJoinOpt {
                 Some((st, savedEnv, savedCells, savedCont, logBeforeJoin, savedDiv)) -> {
@@ -4388,7 +4340,6 @@ def genExprCore(
                 } else if (canEmitIntLitSwitch(scrutTy, arms)) {
                     emitIntLitSwitchMatch(mctx, fctx, scrut, dirtyScrut, scrutVal, scrutTy, schemeBody(tm.tscm), arms, locals, effInTail, trmcOpt)
                 } else {
-            let savedMatchVec = @fctx.fcVecFieldLlvm;
             let factMatchSnapOpt = match @fctx.fcRefState {
                 Some(st) -> {
                     let sCells = factSnapshotCells(st);
@@ -4420,7 +4371,6 @@ def genExprCore(
 
             let incomingRev: Cell (List (String, String)) = cell Nil;
             eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
-                fctx.fcVecFieldLlvm <- savedMatchVec;
                 match factMatchSnapOpt {
                     Some((st, sEnv, _, guardCells, _, _, scrutAndGuardDirty)) -> {
                         factRestoreEnv(st, sEnv);
@@ -4479,7 +4429,6 @@ def genExprCore(
                 None -> (),
             };
 
-            fctx.fcVecFieldLlvm <- savedMatchVec;
             let resLlvm = getValLlvmType(mctx.mcLayout, schemeBody(tm.tscm));
             if (@contBlkCell >= 0) {
                 setInsertBlock(fctx, @contBlkCell);
