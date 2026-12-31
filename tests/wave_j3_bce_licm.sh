@@ -412,11 +412,33 @@ def loop_section(body):
     assert m, f"expected joinrec loop header in:\n{body}"
     return m.group(1)
 
+def verified_cold_vec_oob_leaves():
+    leaves = set()
+    for m in re.finditer(
+        r'^define [^\n]*@("?__sdr_fn_std\.vec\.vecOobFail[^("\s]*"?)\([^\n]*cold noinline noreturn[^\n]*\n(.*?^\})',
+        ir,
+        re.M | re.S,
+    ):
+        sym, body = m.group(1), m.group(2)
+        if re.search(r'call void @sdr_panic_len\([^\n]*\n\s*unreachable\b', body):
+            leaves.add(sym)
+    return leaves
+
+cold_vec_leaves = verified_cold_vec_oob_leaves()
+
+def has_any_vec_oob_call(body):
+    return bool(re.search(r'@"?__sdr_fn_std\.vec\.vecOobFail', body))
+
+def has_verified_vec_oob_panic(body):
+    if "@sdr_panic_len" in body:
+        return True
+    return any(f"@{sym}(" in body for sym in cold_vec_leaves)
+
 # 1. Positive BCE + LICM + Cold-Branch Safepoint Assertions
 for nm in ("sumVecFor", "sumVecWhile", "sumVecWhileHoisted", "vecScaleInPlace"):
     b = fn_body(nm)
     assert "@sdr_bounds_fail64" not in b, f"{nm} should have 0 array bounds traps:\n{b}"
-    assert "@sdr_panic_len" not in b, f"{nm} should have 0 Vec bounds panics:\n{b}"
+    assert "@sdr_panic_len" not in b and not has_any_vec_oob_call(b), f"{nm} should have 0 Vec bounds panics (direct or outlined):\n{b}"
     assert "@.poll()" not in b, f"{nm} should have 0 safepoint polls:\n{b}"
     lp = loop_section(b)
     # No Vec.len / Vec.arr reload from %arg0 inside the loop
@@ -456,7 +478,7 @@ assert "@sdr_bounds_fail64" not in b_cse, f"sumJoinCseAndLicm should have 0 boun
 # 2. Negative Soundness Assertions
 for nm in ("vecMutatePopInLoop", "vecMutateAliasInLoop", "vecMutateClosureInLoop"):
     b = fn_body(nm)
-    assert "@sdr_panic_len" in b, f"{nm} MUST retain bounds check panic:\n{b}"
+    assert has_verified_vec_oob_panic(b), f"{nm} MUST retain bounds check panic (direct @sdr_panic_len or verified cold vecOobFail leaf):\n{b}"
     assert "@.poll()" not in b, f"{nm} must have 0 legacy GC safepoint polls under Perceus RC:\n{b}"
 
 b_bmc = fn_body("bytesMutateClearInLoop")
