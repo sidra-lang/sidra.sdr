@@ -4,11 +4,13 @@
 # `--backend=native`, asserting 100% byte-for-byte parity on exit code AND stdout.
 set -eu
 
-SIDRA="${1:-./build/sidra}"
-RUNTIME="${2:-build/libsidra_runtime.a}"
-if [ ! -f "$RUNTIME" ] && [ -f "$HOME/.sidra/lib/libsidra_runtime.a" ]; then
-    RUNTIME="$HOME/.sidra/lib/libsidra_runtime.a"
+SIDRA_IN="${1:-./build/sidra}"
+RUNTIME_IN="${2:-build/libsidra_runtime.a}"
+if [ ! -f "$RUNTIME_IN" ] && [ -f "$HOME/.sidra/lib/libsidra_runtime.a" ]; then
+    RUNTIME_IN="$HOME/.sidra/lib/libsidra_runtime.a"
 fi
+SIDRA="$(cd "$(dirname "$SIDRA_IN")" && pwd)/$(basename "$SIDRA_IN")"
+RUNTIME="$(cd "$(dirname "$RUNTIME_IN")" && pwd)/$(basename "$RUNTIME_IN")"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
     echo "SKIP: native backend Phase 1 targets macOS arm64 only"
@@ -396,6 +398,324 @@ if "$SIDRA" build --no-project --no-cache --backend=native -c -o "$OBJ_TEST" "$T
     fi
 else
     echo "[FAIL] 09_macho_object_format: -c build failed"
+    FAIL=$((FAIL + 1))
+fi
+
+# 10. Project cache isolation (`--backend=native` must never contaminate default LLVM `project_hit=1`)
+CACHE_PROJ="$TMPDIR_P1/cache_proj"
+mkdir -p "$CACHE_PROJ/src"
+printf '[package]\nname = "cache_iso"\nversion = "0.1.0"\n' > "$CACHE_PROJ/sidra.toml"
+printf 'def main(): Int = 7\n' > "$CACHE_PROJ/src/main.sdr"
+(
+    cd "$CACHE_PROJ"
+    "$SIDRA" build -g --runtime "$RUNTIME" --backend=native -o "$CACHE_PROJ/app" >/dev/null 2>&1
+    n1=$(nm "$CACHE_PROJ/app" | grep -c ___sdr_nfn_main || true)
+    "$SIDRA" build -g --runtime "$RUNTIME" -o "$CACHE_PROJ/app" >/dev/null 2>&1
+    n2=$(nm "$CACHE_PROJ/app" | grep -c ___sdr_nfn_main || true)
+    "$SIDRA" build -g --runtime "$RUNTIME" --backend=native -o "$CACHE_PROJ/app" >/dev/null 2>&1
+    n3=$(nm "$CACHE_PROJ/app" | grep -c ___sdr_nfn_main || true)
+    "$SIDRA" build -g --runtime "$RUNTIME" --backend=llvm -o "$CACHE_PROJ/app" >/dev/null 2>&1
+    n4=$(nm "$CACHE_PROJ/app" | grep -c ___sdr_nfn_main || true)
+    if [ "$n1" -ge 1 ] && [ "$n2" -eq 0 ] && [ "$n3" -ge 1 ] && [ "$n4" -eq 0 ]; then
+        exit 0
+    else
+        echo "cache_iso mismatch: n1=$n1 n2=$n2 n3=$n3 n4=$n4" >&2
+        exit 1
+    fi
+)
+if [ $? -eq 0 ]; then
+    echo "[PASS] 10_cache_isolation (native <-> llvm project cache isolated)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 10_cache_isolation"
+    FAIL=$((FAIL + 1))
+fi
+
+# 11. CLI unsupported flag combinations fail-fast
+FLAG_FAIL=0
+for spec in \
+    "bc_out|build --no-project -c --backend=native -o $TMPDIR_P1/bad.bc $TMPDIR_P1/01_int_bitwise.sdr" \
+    "emit_bc|build --no-project --emit-bc --backend=native -o $TMPDIR_P1/bad2.bc $TMPDIR_P1/01_int_bitwise.sdr" \
+    "emit_llvm|build --no-project --emit-llvm --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
+    "freestanding|build --no-project --freestanding --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
+    "target_js|build --no-project --target js --backend=native $TMPDIR_P1/01_int_bitwise.sdr" \
+    "no_main|build --no-project -c --no-main --backend=native -o $TMPDIR_P1/bad3.o $TMPDIR_P1/01_int_bitwise.sdr" \
+    "boot_sym|build --no-project -c --boot-sym customBoot --backend=native -o $TMPDIR_P1/bad4.o $TMPDIR_P1/01_int_bitwise.sdr" \
+    "export_cli|build --no-project -c --export main --backend=native -o $TMPDIR_P1/bad5.o $TMPDIR_P1/01_int_bitwise.sdr" \
+    "run_script|run --backend=native $TMPDIR_P1/01_int_bitwise.sdr"
+do
+    fname=${spec%%|*}
+    fargs=${spec#*|}
+    set +e
+    "$SIDRA" $fargs >/dev/null 2>&1
+    frc=$?
+    set -e
+    if [ "$frc" -eq 0 ]; then
+        echo "[FAIL] 11_cli_flag_rejection: '$fname' unexpectedly succeeded"
+        FLAG_FAIL=1
+    fi
+done
+if [ "$FLAG_FAIL" -eq 0 ]; then
+    echo "[PASS] 11_cli_flag_rejection (9 unsupported flag combinations fail-fast)"
+    PASS=$((PASS + 1))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+# 12. Darwin ARM64 C ABI FFI: 10-arg Int32/Float32 stack packing, uppercase symbol prefix,
+#     `pub extern` export (`T _answer`), and fail-fast on unsupported struct-by-value FFI
+cat > "$TMPDIR_P1/aux_abi.c" <<'EOF'
+#include <stdint.h>
+typedef struct { double x; double y; } Pair;
+int32_t tenth_i32(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e,
+                  int32_t f, int32_t g, int32_t h, int32_t i, int32_t j) { return j; }
+float tenth_f32(float a, float b, float c, float d, float e,
+                float f, float g, float h, float i, float j) { return j; }
+int32_t LargeName(int32_t x) { return x + 2; }
+double sum_pair(Pair p) { return p.x + p.y; }
+extern int64_t answer_from_sidra(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e,
+                                 int32_t f, int32_t g, int32_t h, int32_t i, int32_t j);
+int64_t call_sidra_export(void) { return answer_from_sidra(1,2,3,4,5,6,7,8,9,33); }
+EOF
+clang -c "$TMPDIR_P1/aux_abi.c" -o "$TMPDIR_P1/aux_abi.o"
+
+cat > "$TMPDIR_P1/12_darwin_abi.sdr" <<'EOF'
+use std.str.intToStr
+extern "tenth_i32" def tenthI32(a: Int32, b: Int32, c: Int32, d: Int32, e: Int32, f: Int32, g: Int32, h: Int32, i: Int32, j: Int32): Int32
+extern "tenth_f32" def tenthF32(a: Float32, b: Float32, c: Float32, d: Float32, e: Float32, f: Float32, g: Float32, h: Float32, i: Float32, j: Float32): Float32
+extern "LargeName" def largeName(x: Int32): Int32
+extern "call_sidra_export" def callSidraExport(): Int
+pub extern "answer_from_sidra" def answerFromSidra(a: Int32, b: Int32, c: Int32, d: Int32, e: Int32, f: Int32, g: Int32, h: Int32, i: Int32, j: Int32): Int =
+    i32ToInt(i) + i32ToInt(j)
+def main(): Void = {
+    let r1 = i32ToInt(tenthI32(1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32));
+    let r2 = f32ToInt(tenthF32(1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32));
+    let r3 = i32ToInt(largeName(3i32));
+    let r4 = callSidraExport();
+    printLn(intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4))
+}
+EOF
+"$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P1/12_llvm.o" "$TMPDIR_P1/12_darwin_abi.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/12_nat.o" "$TMPDIR_P1/12_darwin_abi.sdr"
+clang "$TMPDIR_P1/12_llvm.o" "$TMPDIR_P1/aux_abi.o" "$RUNTIME" -lm -o "$TMPDIR_P1/12_llvm"
+clang "$TMPDIR_P1/12_nat.o" "$TMPDIR_P1/aux_abi.o" "$RUNTIME" -lm -o "$TMPDIR_P1/12_nat"
+"$TMPDIR_P1/12_llvm" > "$TMPDIR_P1/12_llvm.out"
+"$TMPDIR_P1/12_nat" > "$TMPDIR_P1/12_nat.out"
+
+cat > "$TMPDIR_P1/12_struct_fail.sdr" <<'EOF'
+extern data Pair { x: Float, y: Float }
+extern "sum_pair" def sumPair(p: Pair): Float
+def main(): Int = floatToInt(sumPair(Pair { x: 3.0, y: 4.0 }))
+EOF
+set +e
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/12_struct.o" "$TMPDIR_P1/12_struct_fail.sdr" >/dev/null 2>&1
+STRUCT_RC=$?
+set -e
+
+if cmp -s "$TMPDIR_P1/12_llvm.out" "$TMPDIR_P1/12_nat.out" \
+   && nm "$TMPDIR_P1/12_nat.o" | grep -q " T _answer_from_sidra" \
+   && [ "$STRUCT_RC" -ne 0 ]; then
+    echo "[PASS] 12_darwin_c_abi_ffi ($(cat "$TMPDIR_P1/12_nat.out"), T _answer_from_sidra, struct fail-fast)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 12_darwin_c_abi_ffi (llvm='$(cat "$TMPDIR_P1/12_llvm.out")' nat='$(cat "$TMPDIR_P1/12_nat.out")' struct_rc=$STRUCT_RC)"
+    FAIL=$((FAIL + 1))
+fi
+
+# 13. Bytes C FFI marshaling + `extern init` constructor ordering
+run_oracle "13_bytes_ffi_and_ctor" <<'EOF'
+use std.bytes.{Bytes, bytesNew, bytesPushStr}
+extern "memcmp" def c_memcmp(a: Bytes, b: String, n: Int): Int32
+extern init def initSetup(): Void = printLn("ctor_setup")
+def main(): Void = {
+    let b = bytesNew();
+    bytesPushStr(b, "sidra!");
+    printLn(if (c_memcmp(b, "sidra!", 6) == 0i32) "same" else "diff")
+}
+EOF
+
+# 14. `main()` returning `Result Void String` (`Err`) and `Option Int` (`None`)
+run_oracle "14a_main_result_err" <<'EOF'
+use std.result.{Result, Ok, Err}
+def main(): Result Void String = Err("reason")
+EOF
+
+run_oracle "14b_main_option_none" <<'EOF'
+use std.option.{Option, Some, None}
+def main(): Option Int = None
+EOF
+
+# 15. Nested null-niche pattern matching (`Option (List Int)` and `Option (Option String)`)
+run_oracle "15_nested_null_niche" <<'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+def showListOpt(o: Option (List Int)): String = match o {
+    None -> "none",
+    Some(Nil) -> "empty",
+    Some(Cons(h, _)) -> intToStr(h),
+}
+def showOptOpt(x: Option (Option String)): String = match x {
+    None -> "outer",
+    Some(None) -> "inner",
+    Some(Some(s)) -> s,
+}
+def main(): Void = {
+    printLn(showListOpt(None));
+    printLn(showListOpt(Some([42])));
+    printLn(showListOpt(Some(Nil)));
+    printLn(showOptOpt(None));
+    printLn(showOptOpt(Some(Some("value"))));
+    printLn(showOptOpt(Some(None)))
+}
+EOF
+
+# 16. Zero RC leak for unboxed tuples, global ForeignPtr drop, and cycle-collected closures
+run_oracle "16_rc_zero_leak" <<'EOF'
+use sys.gc.{heapLiveBytes, externalLiveBytes, trim}
+use sys.ffi.{foreignAlloc, withForeign}
+use std.str.intToStr
+
+def tupStep(n: Int): Int = {
+    let (a, b) = (n, n + 1);
+    a + b
+}
+
+data Wrap { Wrap(ForeignPtr) }
+def gWrap: Cell Wrap = cell Wrap(foreignAlloc(65536))
+
+data Choice { End(Int), Keep(() -> Int) }
+def cycleStep(): Int = {
+    let c = cell End(1);
+    let fp = foreignAlloc(65536);
+    let f = () -> { withForeign(fp, _p -> ()); match @c { End(x) -> x, Keep(_) -> 5 } };
+    c <- Keep(f);
+    f()
+}
+
+def main(): Void = {
+    trim();
+    let h0 = heapLiveBytes();
+    let acc = for (i = 0, s = 0) {
+        if (i < 10000) continue(i + 1, s + tupStep(i))
+        else s
+    };
+    trim();
+    let h1 = heapLiveBytes();
+    printLn(intToStr(acc));
+    printLn(intToStr(h1 - h0));
+
+    let e0 = externalLiveBytes();
+    gWrap <- Wrap(foreignAlloc(16));
+    trim();
+    let e1 = externalLiveBytes();
+    printLn(if (e1 < e0) "global_freed" else "global_leaked");
+
+    trim();
+    let c0 = externalLiveBytes();
+    let cv = cycleStep();
+    trim(); trim();
+    let c1 = externalLiveBytes();
+    printLn(intToStr(cv) + ":" + intToStr(c1 - c0))
+}
+EOF
+
+# 17. Builtin parity: `ptrReadF32Le`/`ptrWriteF32Le`, `pin(0)`, `ptrSliceFromStr`, `INT64_MIN / -1`, `argAt` OOB
+run_oracle "17a_builtins_ptr_pin_slice" <<'EOF'
+use std.str.intToStr
+use sys.gc.{pin, isValid, deref, unpin}
+def main(): Void = {
+    let p = ptrAllocBytes(8);
+    ptrWriteF32Le(p, 0, 1.5);
+    printLn(intToStr(ptrReadU32Le(p, 0)));
+    ptrWriteU32Le(p, 0, 1069547520);
+    printLn(intToStr(floatToBits64(ptrReadF32Le(p, 0))));
+    let h = pin(0);
+    printLn(if (isValid(h)) "valid" else "invalid");
+    if (isValid(h)) { let _ = deref(h); unpin(h) };
+    printLn(ptrSliceFromStr("abcd", 1, 2));
+    let mn = -9223372036854775807 - 1;
+    printLn(intToStr(mn / -1));
+    printLn(intToStr(mn % -1))
+}
+EOF
+
+run_oracle "17b_arg_oob_abort" <<'EOF'
+use sys.env.{argAt, argCount}
+def main(): Void = printLn(argAt(argCount()))
+EOF
+
+# 18. Z3 negative mutation checks on ARM64 encoding kernels (4 `enc_blind` bitfield mutants)
+#     plus Darwin stack-step and null-niche selector kernels
+MUT_FAIL=0
+check_mutant_rejected() {
+    mname="$1"
+    mfile="$2"
+    set +e
+    "$SIDRA" verify --no-cache "$mfile" >/dev/null 2>&1
+    mrc=$?
+    set -e
+    if [ "$mrc" -eq 0 ]; then
+        echo "[FAIL] 18_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
+        MUT_FAIL=1
+    fi
+}
+
+python3 - "$TMPDIR_P1" <<'PY'
+import sys, pathlib
+tmp = pathlib.Path(sys.argv[1])
+enc_src = pathlib.Path("src/backend/arm64_enc.sdr").read_text()
+
+muts = [
+    ("enc_addsub_imm6", "| (11 << 24)", "| (11 << 24 | (1 << 10))"),
+    ("enc_logical_imm6", "| (10 << 24)", "| (10 << 24 | (1 << 10))"),
+    ("enc_ldur_mode", "| ((simm9 & 511) << 12)", "| ((simm9 & 511) << 12 | (1 << 10))"),
+    ("enc_csel_op", "| (212 << 21)", "| (212 << 21 | (1 << 30))"),
+]
+for name, old, new in muts:
+    assert old in enc_src, f"missing anchor {old!r}"
+    (tmp / f"{name}.sdr").write_text(enc_src.replace(old, new, 1))
+
+# Standalone mutant for darwinCStackArgStep (wrong 8B stride instead of natural align)
+(tmp / "mut_darwin_step.sdr").write_text("""
+pub data StackArgStep { sasOff: Int, sasNext: Int }
+pub verified def darwinCStackArgStep(curOff: Int, argSize: Int, argAlign: Int): StackArgStep
+  requires 0 <= curOff && curOff <= 65536
+  requires argAlign == 1 || argAlign == 2 || argAlign == 4 || argAlign == 8
+  requires argSize == 1 || argSize == 2 || argSize == 4 || argSize == 8
+  requires argAlign <= argSize
+  ensures s ->
+    s.sasOff >= curOff
+    && s.sasOff - curOff < argAlign
+    && (s.sasOff & (argAlign - 1)) == 0
+    && s.sasNext == s.sasOff + argSize
+  = {
+    let off = (curOff + 7) & (0 - 8);
+    StackArgStep { sasOff: off, sasNext: off + 8 }
+  }
+""")
+
+# Standalone mutant for selectNicheCheckKind (missing single-sentinel branch)
+(tmp / "mut_niche_kind.sdr").write_text("""
+pub data NicheCheckKind { NckSingleSentinel, NckZeroBasedRange, NckShiftedRange } : Eq
+pub verified def selectNicheCheckKind(sentCount: Int, nicheBase: Int): NicheCheckKind
+  requires 1 <= sentCount && sentCount <= 16
+  requires 0 <= nicheBase && nicheBase <= 16
+  ensures k ->
+    ((sentCount == 1) <==> (k == NckSingleSentinel))
+    && ((sentCount > 1 && nicheBase == 0) <==> (k == NckZeroBasedRange))
+    && ((sentCount > 1 && nicheBase > 0) <==> (k == NckShiftedRange))
+  = if (nicheBase == 0) NckZeroBasedRange else NckShiftedRange
+""")
+PY
+
+for m in enc_addsub_imm6 enc_logical_imm6 enc_ldur_mode enc_csel_op mut_darwin_step mut_niche_kind; do
+    check_mutant_rejected "$m" "$TMPDIR_P1/${m}.sdr"
+done
+
+if [ "$MUT_FAIL" -eq 0 ]; then
+    echo "[PASS] 18_verified_mutants (6/6 encoding & ABI mutants refuted by Z3)"
+    PASS=$((PASS + 1))
+else
     FAIL=$((FAIL + 1))
 fi
 

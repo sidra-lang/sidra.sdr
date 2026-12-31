@@ -13,6 +13,8 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use backend.arm64_enc.arm64Align16
 use backend.lir.{
   RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
+  callArgRegClass,
   LirInst, LiMov, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
   LiLoad, LiStore, LiIntBin, LiIntUn, LiIntCmp, LiFpBin, LiFpUn, LiFpCmp,
   LiConv, LiCallDir, LiCallInd, LiSelect,
@@ -55,21 +57,58 @@ pub data FrameLayout {
   flTotalBytes: Int,
 }
 
+/// Result of one Darwin ARM64 C ABI stack-argument packing step.
+pub data StackArgStep {
+  sasOff: Int,
+  sasNext: Int,
+}
+
+/// Exact Darwin ARM64 C ABI stack-argument packing step:
+/// aligns `curOff` up to `argAlign` (`1 | 2 | 4 | 8`) and advances by `argSize` (`1 | 2 | 4 | 8`).
+pub verified def darwinCStackArgStep(curOff: Int, argSize: Int, argAlign: Int): StackArgStep
+  requires 0 <= curOff && curOff <= 65536
+  requires argAlign == 1 || argAlign == 2 || argAlign == 4 || argAlign == 8
+  requires argSize == 1 || argSize == 2 || argSize == 4 || argSize == 8
+  requires argAlign <= argSize
+  ensures s ->
+  s.sasOff >= curOff
+  && s.sasOff - curOff < argAlign
+  && (s.sasOff & (argAlign - 1)) == 0
+  && s.sasNext == s.sasOff + argSize
+  = {
+    let off = (curOff + argAlign - 1) & (0 - argAlign);
+    StackArgStep { sasOff: off, sasNext: off + argSize }
+  }
+
+pub def callArgDarwinSize(k: CallArgKind): Int = match k {
+  CakArgGp8 -> 1,
+  CakArgGp32 -> 4,
+  CakArgFp32 -> 4,
+  _ -> 8,
+}
+
+pub def callArgDarwinAlign(k: CallArgKind): Int = match k {
+  CakArgGp8 -> 1,
+  CakArgGp32 -> 4,
+  CakArgFp32 -> 4,
+  _ -> 8,
+}
+
 pub verified def raPlanFrameLayout(
   localBytes: Int,
   spillSlots: Int,
   savedGpCount: Int,
   savedFpCount: Int,
-  maxOutStackArgs: Int
+  maxOutStackBytes: Int
 ): FrameLayout
   requires 0 <= localBytes && localBytes <= 1048576
   requires 0 <= spillSlots && spillSlots <= 65536
   requires 0 <= savedGpCount && savedGpCount <= 10
   requires 0 <= savedFpCount && savedFpCount <= 8
-  requires 0 <= maxOutStackArgs && maxOutStackArgs <= 1024
+  requires 0 <= maxOutStackBytes && maxOutStackBytes <= 8192
   ensures fl ->
   fl.flOutArgsOff == 0
-  && fl.flLocalsOff >= maxOutStackArgs * 8
+  && fl.flLocalsOff >= maxOutStackBytes
   && (fl.flLocalsOff & 7) == 0
   && fl.flSpillsOff >= fl.flLocalsOff + localBytes
   && (fl.flSpillsOff & 7) == 0
@@ -80,8 +119,7 @@ pub verified def raPlanFrameLayout(
   && fl.flTotalBytes >= fl.flSavedFpOff + raPairCount(savedFpCount) * 16
   && (fl.flTotalBytes & 15) == 0
   = {
-    let outBytes = maxOutStackArgs * 8;
-    let localsOff = (outBytes + 7) & (0 - 8);
+    let localsOff = (maxOutStackBytes + 7) & (0 - 8);
     let spillsOff = (localsOff + localBytes + 7) & (0 - 8);
     let savedGpOff = arm64Align16(spillsOff + spillSlots * 8);
     let gpBytes = raPairCount(savedGpCount) * 16;
@@ -160,7 +198,7 @@ def instForEachUse(inst: LirInst, f: Int -> Void): Void = match inst {
   LiFpUn(_, _, s, _) -> f(s),
   LiFpCmp(_, _, l, r, _) -> { f(l); f(r) },
   LiConv(_, _, s) -> f(s),
-  LiCallDir(_, _, args, _) -> forEach(args, ((v, _)) -> f(v)),
+  LiCallDir(_, _, args, _, _) -> forEach(args, ((v, _)) -> f(v)),
   LiCallInd(_, fp, args, _) -> { f(fp); forEach(args, ((v, _)) -> f(v)) },
   LiSelect(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
 }
@@ -181,13 +219,13 @@ def instDefOpt(inst: LirInst): Option Int = match inst {
   LiFpUn(d, _, _, _) -> Some(d),
   LiFpCmp(d, _, _, _, _) -> Some(d),
   LiConv(d, _, _) -> Some(d),
-  LiCallDir(dOpt, _, _, _) -> dOpt,
+  LiCallDir(dOpt, _, _, _, _) -> dOpt,
   LiCallInd(dOpt, _, _, _) -> dOpt,
   LiSelect(d, _, _, _, _) -> Some(d),
 }
 
 def instIsCall(inst: LirInst): Bool = match inst {
-  LiCallDir(_, _, _, _) -> true,
+  LiCallDir(_, _, _, _, _) -> true,
   LiCallInd(_, _, _, _) -> true,
   _ -> false,
 }
@@ -200,21 +238,48 @@ def termForEachUse(term: LirTerm, f: Int -> Void): Void = match term {
   LtUnreachable -> (),
 }
 
-def countOutStackArgs(args: List (Int, RegClass)): Int = {
+def countOutStackBytesDir(args: List (Int, CallArgKind), isDarwinCAbi: Bool): Int = {
   let nGp = cell 0;
   let nFp = cell 0;
-  let stackCnt = cell 0;
-  forEach(args, ((_, rc)) -> match rc {
+  let curOff = cell 0;
+  forEach(args, ((_, cak)) -> match callArgRegClass(cak) {
     RcGp -> {
       if (@nGp < 8) nGp <- @nGp + 1
-      else stackCnt <- @stackCnt + 1
+      else if (isDarwinCAbi) {
+        let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+        curOff <- st.sasNext
+      } else {
+        curOff <- @curOff + 8
+      }
     },
     _ -> {
       if (@nFp < 8) nFp <- @nFp + 1
-      else stackCnt <- @stackCnt + 1
+      else if (isDarwinCAbi) {
+        let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+        curOff <- st.sasNext
+      } else {
+        curOff <- @curOff + 8
+      }
     },
   });
-  @stackCnt
+  @curOff
+}
+
+def countOutStackBytesInd(args: List (Int, RegClass)): Int = {
+  let nGp = cell 0;
+  let nFp = cell 0;
+  let stackBytes = cell 0;
+  forEach(args, ((_, rc)) -> match rc {
+    RcGp -> {
+      if (@nGp < 8) nGp <- @nGp + 1
+      else stackBytes <- @stackBytes + 8
+    },
+    _ -> {
+      if (@nFp < 8) nFp <- @nFp + 1
+      else stackBytes <- @stackBytes + 8
+    },
+  });
+  @stackBytes
 }
 
 // ============================================================================
@@ -316,7 +381,7 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
   let rpoStartPos: Vec Int = vecNew();
   let rpoEndPos: Vec Int = vecNew();
   let callPositions: Vec Int = vecNew();
-  let maxOutArgs = cell 0;
+  let maxOutBytes = cell 0;
 
   // Linearize instruction positions in RPO order (position 0 = function entry params)
   let pos = cell 1;
@@ -332,12 +397,12 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
         let inst = vecGetOr(blk.lbInsts, k, LiConstI64(0, 0));
         if (instIsCall(inst)) {
           vecPush(callPositions, @pos);
-          let oa = match inst {
-            LiCallDir(_, _, args, _) -> countOutStackArgs(args),
-            LiCallInd(_, _, args, _) -> countOutStackArgs(args),
+          let ob = match inst {
+            LiCallDir(_, _, args, _, isDarwin) -> countOutStackBytesDir(args, isDarwin),
+            LiCallInd(_, _, args, _) -> countOutStackBytesInd(args),
             _ -> 0,
           };
-          if (oa > @maxOutArgs) maxOutArgs <- oa
+          if (ob > @maxOutBytes) maxOutBytes <- ob
         };
         pos <- @pos + 1;
         continue(k + 1)
@@ -635,7 +700,7 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
   let usedGp = listRev(@usedGpRev);
   let usedFp = listRev(@usedFpRev);
 
-  let frame = raPlanFrameLayout(fn.lfLocalBytes, @nextSpill, len(usedGp), len(usedFp), @maxOutArgs);
+  let frame = raPlanFrameLayout(fn.lfLocalBytes, @nextSpill, len(usedGp), len(usedFp), @maxOutBytes);
   RegAllocResult {
     raRpoBlocks: rpo,
     raLocs: locs,

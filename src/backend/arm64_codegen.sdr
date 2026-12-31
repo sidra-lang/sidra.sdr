@@ -4,7 +4,7 @@
 // verified ARM64 encoders (`backend.arm64_enc`) directly into `MachOObjectInput`
 // sections, symbols, and relocations (`backend.macho`).
 
-use std.control.{forEach, len}
+use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
 use std.list.listRev
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
@@ -32,6 +32,8 @@ use backend.arm64_enc.{
 }
 use backend.lir.{
   RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
+  callArgRegClass, callArgFromRegClass,
   LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
@@ -47,7 +49,11 @@ use backend.lir.{
   LirTerm, LtJump, LtBranch, LtRet, LtUnreachable,
   LirBlock, LirFn, LirConstBlob, LirDataItem, LdiZero, LdiStaticClosure, LdiRcDescTable, LirModule
 }
-use backend.regalloc.{VRegLoc, LocGpReg, LocFpReg, LocSpill, RegAllocResult, allocateRegisters}
+use backend.regalloc.{
+  VRegLoc, LocGpReg, LocFpReg, LocSpill, RegAllocResult,
+  StackArgStep, darwinCStackArgStep, callArgDarwinSize, callArgDarwinAlign,
+  allocateRegisters
+}
 use backend.macho.{
   machoRelocUnsigned, machoRelocBranch26, machoRelocPage21, machoRelocPageOff12,
   machoSectText, machoSectConst, machoSectData,
@@ -223,20 +229,28 @@ def emitFunctionArm64(
   emitSaveCalleeRegs(code, ra.raUsedCalleeGp, fl.flSavedGpOff, false);
   emitSaveCalleeRegs(code, ra.raUsedCalleeFp, fl.flSavedFpOff, true);
 
-  // 2. Move incoming AAPCS64 parameters into their allocated VReg locations
+  // 2. Move incoming AAPCS64 / Darwin C ABI parameters into their allocated VReg locations
   let gpArgIdx = cell 0;
   let fpArgIdx = cell 0;
-  let inStackIdx = cell 0;
-  forEach(fn.lfParams, ((pv, rc)) -> match rc {
+  let inStackOff = cell 0;
+  forEach(fn.lfParams, ((pv, cak)) -> match callArgRegClass(cak) {
     RcGp -> {
       let idx = @gpArgIdx;
       if (idx < 8) {
         gpArgIdx <- idx + 1;
         commitGp(pv, idx, regScratch0())
       } else {
-        let sOff = 16 + @inStackIdx * 8;
-        inStackIdx <- @inStackIdx + 1;
-        emitMemLoad(code, 3, false, false, regScratch0(), regFp(), sOff, regScratch1());
+        let (off, szLog2) = if (fn.lfIsDarwinCAbi) {
+          let st = darwinCStackArgStep(@inStackOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          inStackOff <- st.sasNext;
+          let sl = match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 };
+          (st.sasOff, sl)
+        } else {
+          let o = @inStackOff;
+          inStackOff <- o + 8;
+          (o, 3)
+        };
+        emitMemLoad(code, szLog2, false, false, regScratch0(), regFp(), 16 + off, regScratch1());
         commitGp(pv, regScratch0(), regScratch1())
       }
     },
@@ -246,20 +260,28 @@ def emitFunctionArm64(
         fpArgIdx <- idx + 1;
         commitFp(pv, idx)
       } else {
-        let sOff = 16 + @inStackIdx * 8;
-        inStackIdx <- @inStackIdx + 1;
-        emitMemLoad(code, 3, true, false, regFpScratch0(), regFp(), sOff, regScratch0());
+        let (off, szLog2) = if (fn.lfIsDarwinCAbi) {
+          let st = darwinCStackArgStep(@inStackOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          inStackOff <- st.sasNext;
+          let sl = match cak { CakArgFp32 -> 2, _ -> 3 };
+          (st.sasOff, sl)
+        } else {
+          let o = @inStackOff;
+          inStackOff <- o + 8;
+          (o, 3)
+        };
+        emitMemLoad(code, szLog2, true, false, regFpScratch0(), regFp(), 16 + off, regScratch0());
         commitFp(pv, regFpScratch0())
       }
     },
   });
 
-  // Helper for call argument marshaling (AAPCS64: x0..x7, d0..d7, stack [sp + k*8])
-  let marshalCallArgs = (args: List (Int, RegClass)) -> {
+  // Helper for call argument marshaling (AAPCS64 + Darwin C ABI natural-aligned stack packing)
+  let marshalCallArgs = (args: List (Int, CallArgKind), isDarwinCAbi: Bool) -> {
     let gIdx = cell 0;
     let fIdx = cell 0;
-    let sIdx = cell 0;
-    forEach(args, ((av, rc)) -> match rc {
+    let sOffCur = cell 0;
+    forEach(args, ((av, cak)) -> match callArgRegClass(cak) {
       RcGp -> {
         let gi = @gIdx;
         if (gi < 8) {
@@ -267,10 +289,18 @@ def emitFunctionArm64(
           let src = loadGp(av, gi);
           if (src != gi) emitMovReg(code, true, gi, src)
         } else {
-          let sOff = fl.flOutArgsOff + @sIdx * 8;
-          sIdx <- @sIdx + 1;
+          let (off, szLog2) = if (isDarwinCAbi) {
+            let st = darwinCStackArgStep(@sOffCur, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+            sOffCur <- st.sasNext;
+            let sl = match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 };
+            (st.sasOff, sl)
+          } else {
+            let o = @sOffCur;
+            sOffCur <- o + 8;
+            (o, 3)
+          };
           let src = loadGp(av, regScratch0());
-          emitMemStore(code, 3, false, src, regSp(), sOff, regScratch1())
+          emitMemStore(code, szLog2, false, src, regSp(), fl.flOutArgsOff + off, regScratch1())
         }
       },
       _ -> {
@@ -280,10 +310,18 @@ def emitFunctionArm64(
           let src = loadFp(av, fi);
           if (src != fi) emitFmovReg(code, true, fi, src)
         } else {
-          let sOff = fl.flOutArgsOff + @sIdx * 8;
-          sIdx <- @sIdx + 1;
+          let (off, szLog2) = if (isDarwinCAbi) {
+            let st = darwinCStackArgStep(@sOffCur, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+            sOffCur <- st.sasNext;
+            let sl = match cak { CakArgFp32 -> 2, _ -> 3 };
+            (st.sasOff, sl)
+          } else {
+            let o = @sOffCur;
+            sOffCur <- o + 8;
+            (o, 3)
+          };
           let src = loadFp(av, regFpScratch0());
-          emitMemStore(code, 3, true, src, regSp(), sOff, regScratch0())
+          emitMemStore(code, szLog2, true, src, regSp(), fl.flOutArgsOff + off, regScratch0())
         }
       },
     })
@@ -606,15 +644,15 @@ def emitFunctionArm64(
                 commitFp(d, dr)
               },
             },
-            LiCallDir(dstOpt, sym, args, retRcOpt) -> {
-              marshalCallArgs(args);
+            LiCallDir(dstOpt, sym, args, retRcOpt, isDarwinCAbi) -> {
+              marshalCallArgs(args, isDarwinCAbi);
               let blIdx = vecLen(code);
               emitBl(code, 0);
               addTextReloc(blIdx, sym, machoRelocBranch26());
               receiveCallRet(dstOpt, retRcOpt)
             },
             LiCallInd(dstOpt, fnPtrV, args, retRcOpt) -> {
-              marshalCallArgs(args);
+              marshalCallArgs(map(args, ((v, rc)) -> (v, callArgFromRegClass(rc))), false);
               let fpr = loadGp(fnPtrV, regScratch0());
               emitBlr(code, fpr);
               receiveCallRet(dstOpt, retRcOpt)

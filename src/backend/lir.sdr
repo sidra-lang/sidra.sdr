@@ -4,6 +4,10 @@
 // and Perceus RC (`core.rc`). Lowers `CoreProgram` into a minimal ~30-op typed
 // instruction-level IR (`LirModule`) with explicit basic blocks and virtual
 // registers, completely independent of LLVM text IR.
+//
+// Unboxed aggregates (`TyTuple`, `UaStruct`, `UaTaggedFlat`, `UaTaggedOverlap`,
+// `UaScalarNiche`, `UaFieldNiche`) live in static frame slots and are returned
+// via hidden `sret` pointer (zero heap allocation, zero RC leaks).
 
 use std.control.{forEach, any, all, len, map, lookup}
 use std.option.{Option, Some, None}
@@ -11,7 +15,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesLen}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesLen, bytesToString}
 use std.str.{intToStr, strStartsWith, strJoin}
 use ast.{
   Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp,
@@ -22,7 +26,7 @@ use ast.{
   OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
   UnOp, UnNot, UnNeg, UnBitNot,
   VarDecl,
-  Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+  Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, emptySpan
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, findVariantByName}
 use core.ir.{
@@ -62,7 +66,67 @@ use builtins.{
 }
 
 // ============================================================================
-// 1. Thin Sidra LIR Types (~30 Basic Operations)
+// 1. Verified C ABI & Null-Niche Decision Kernels
+// ============================================================================
+
+/// Phase 1 native C FFI ABI type classification.
+pub data NativeCAbiKind {
+  CakVoid,
+  CakInt64,
+  CakInt32,
+  CakBool,
+  CakChar,
+  CakFloat64,
+  CakFloat32,
+  CakPtr,
+  CakOptionPtr,
+  CakString,
+  CakForeignPtr,
+  CakBytes,
+  CakUnsupported,
+} : Eq
+
+/// Pure C FFI ABI eligibility matrix for Phase 1 native backend:
+/// allows all register-passable scalar/pointer/string/ForeignPtr types and `Bytes`
+/// (as parameter only, matching LLVM C ABI), and rejects `extern data` structs,
+/// HFAs, `CArray`, `Simd`, `CFnPtr`, and `Cell` out-params fail-closed.
+pub verified def nativeCAbiKindAllowed(kind: NativeCAbiKind, isParam: Bool): Bool
+  ensures ok ->
+  (kind == CakUnsupported ==> !ok)
+  && (kind == CakVoid ==> (ok <==> !isParam))
+  && (kind == CakBytes ==> (ok <==> isParam))
+  && ((kind != CakUnsupported && kind != CakVoid && kind != CakBytes) ==> ok)
+  = match kind {
+    CakUnsupported -> false,
+    CakVoid -> !isParam,
+    CakBytes -> isParam,
+    _ -> true,
+  }
+
+/// Pure null-niche runtime check strategy selector, matching `codegen.emitNichePtrIsPayload`.
+/// - `NckSingleSentinel`: exact single-sentinel inequality (`v != s0`), critical for nested
+///   `Option (Option T)` / `Option (List T)` where inner `None`/`Nil` is `0` and outer `None` is `1`.
+/// - `NckZeroBasedRange`: unsigned range check `v >=u sentCount` when `nicheBase == 0`.
+/// - `NckShiftedRange`: shifted unsigned range check `(v - nicheBase) >=u sentCount`.
+pub data NicheCheckKind {
+  NckSingleSentinel,
+  NckZeroBasedRange,
+  NckShiftedRange,
+} : Eq
+
+pub verified def selectNicheCheckKind(sentCount: Int, nicheBase: Int): NicheCheckKind
+  requires 1 <= sentCount && sentCount <= 16
+  requires 0 <= nicheBase && nicheBase <= 16
+  ensures k ->
+  ((sentCount == 1) <==> (k == NckSingleSentinel))
+  && ((sentCount > 1 && nicheBase == 0) <==> (k == NckZeroBasedRange))
+  && ((sentCount > 1 && nicheBase > 0) <==> (k == NckShiftedRange))
+  = if (sentCount == 1) NckSingleSentinel
+  else if (nicheBase == 0) NckZeroBasedRange
+  else NckShiftedRange
+
+// ============================================================================
+// 2. Thin Sidra LIR Types (~30 Basic Operations)
 // ============================================================================
 
 pub data RegClass {
@@ -70,6 +134,27 @@ pub data RegClass {
   RcFp64,
   RcFp32,
 } : Eq
+
+/// Per-argument register class + Darwin C ABI natural stack-packing width.
+pub data CallArgKind {
+  CakArgGp64,
+  CakArgGp32,
+  CakArgGp8,
+  CakArgFp64,
+  CakArgFp32,
+} : Eq
+
+pub def callArgRegClass(k: CallArgKind): RegClass = match k {
+  CakArgFp64 -> RcFp64,
+  CakArgFp32 -> RcFp32,
+  _ -> RcGp,
+}
+
+pub def callArgFromRegClass(rc: RegClass): CallArgKind = match rc {
+  RcGp -> CakArgGp64,
+  RcFp64 -> CakArgFp64,
+  RcFp32 -> CakArgFp32,
+}
 
 pub data LoadWidth {
   Lw8S,
@@ -179,7 +264,8 @@ pub data LirInst {
   LiFpUn(Int, FpUnOp, Int, Bool),
   LiFpCmp(Int, FpCmpCond, Int, Int, Bool),
   LiConv(Int, ConvOp, Int),
-  LiCallDir(Option Int, String, List (Int, RegClass), Option RegClass),
+  // `(dstOpt, symName, args, retClassOpt, isDarwinCAbi)`
+  LiCallDir(Option Int, String, List (Int, CallArgKind), Option RegClass, Bool),
   LiCallInd(Option Int, Int, List (Int, RegClass), Option RegClass),
   LiSelect(Int, Int, Int, Int, RegClass),
 }
@@ -201,7 +287,8 @@ pub data LirBlock {
 pub data LirFn {
   lfName: String,
   lfGlobal: Bool,
-  lfParams: List (Int, RegClass),
+  lfParams: List (Int, CallArgKind),
+  lfIsDarwinCAbi: Bool,
   lfRetClass: Option RegClass,
   lfBlocks: Vec LirBlock,
   lfNextVReg: Int,
@@ -228,7 +315,7 @@ pub data LirModule {
 }
 
 // ============================================================================
-// 2. Module & Function Lowering Context
+// 3. Module & Function Lowering Context
 // ============================================================================
 
 data NativeDescEntry {
@@ -262,7 +349,8 @@ data LowerModCtx {
 
 data JoinTarget {
   jtBlock: Int,
-  jtParamVRegs: List (Int, RegClass),
+  // `(vreg, regClass, aggWordsOpt)` — when `aggWordsOpt == Some(w)`, `vreg` holds the address of a `w*8` stack slot.
+  jtParamVRegs: List (Int, RegClass, Option Int),
 }
 
 data LowerFnCtx {
@@ -304,7 +392,7 @@ def sanitizeIdent(raw: String): String = {
       continue(i + 1)
     }
   };
-  std.bytes.bytesToString(b)
+  bytesToString(b)
 }
 
 def allocUniqueFnSym(mc: LowerModCtx, sidraName: String): String =
@@ -319,20 +407,19 @@ def allocUniqueFnSym(mc: LowerModCtx, sidraName: String): String =
     },
   }
 
-def pushU64LeBytes(b: Bytes, v: Int): Void = {
+def pushU64LeBytes(b: Bytes, v: Int): Void =
   for (i = 0) {
     if (i < 8) {
       bytesPushByte(b, (v >>> (i * 8)) & 255);
       continue(i + 1)
     }
   }
-}
 
 def internStringLit(mc: LowerModCtx, s: String): String =
   match mapGet(mc.lmStrPool, s) {
     Some(sym) -> sym,
     None -> {
-      let sym = "L_str_" + intToStr(nextSymId(mc));
+      let sym = "L$str_" + intToStr(nextSymId(mc));
       let slen = strLen(s);
       let b = bytesWithCap(16 + slen + 1);
       pushU64LeBytes(b, rcImmortalHeaderWord());
@@ -349,7 +436,7 @@ def internNullaryTagConst(mc: LowerModCtx, tag: Int): String =
   match mapGet(mc.lmNullaryPool, tag) {
     Some(sym) -> sym,
     None -> {
-      let sym = "L_nullary_" + intToStr(tag);
+      let sym = "L$nullary_" + intToStr(tag);
       let b = bytesWithCap(16);
       pushU64LeBytes(b, rcImmortalHeaderWord());
       pushU64LeBytes(b, tag);
@@ -363,26 +450,27 @@ def internStaticClosure(mc: LowerModCtx, fnSym: String): String =
   match mapGet(mc.lmStaticClsPool, fnSym) {
     Some(sym) -> sym,
     None -> {
-      let sym = "L_scls_" + intToStr(nextSymId(mc));
+      let sym = "L$scls_" + intToStr(nextSymId(mc));
       mc.lmDataRev <- Cons(LdiStaticClosure(sym, fnSym), @mc.lmDataRev);
       mapInsert(mc.lmStaticClsPool, fnSym, sym);
       sym
     },
   }
 
-def allocGlobalSlot(mc: LowerModCtx, gname: String): String =
+def allocGlobalSlot(mc: LowerModCtx, gname: String, byteSz: Int): String =
   match mapGet(mc.lmGlobalSymMap, gname) {
     Some(sym) -> sym,
     None -> {
-      let sym = "L_glob_" + intToStr(nextSymId(mc));
-      mc.lmDataRev <- Cons(LdiZero(sym, 8), @mc.lmDataRev);
+      let sym = "L$glob_" + intToStr(nextSymId(mc));
+      let effSz = if (byteSz < 8) 8 else byteSz;
+      mc.lmDataRev <- Cons(LdiZero(sym, effSz), @mc.lmDataRev);
       mapInsert(mc.lmGlobalSymMap, gname, sym);
       sym
     },
   }
 
 // ============================================================================
-// 3. Function Builder Primitives
+// 4. Function Builder Primitives
 // ============================================================================
 
 def newLowerFnCtx(mc: LowerModCtx, name: String): LowerFnCtx = {
@@ -405,9 +493,6 @@ def freshVReg(fc: LowerFnCtx, rc: RegClass): Int = {
   vecPush(fc.lfcVRegClasses, rc);
   id
 }
-
-def vregClass(fc: LowerFnCtx, v: Int): RegClass =
-  vecGetOr(fc.lfcVRegClasses, v, RcGp)
 
 def newBlock(fc: LowerFnCtx): Int = {
   let id = vecLen(fc.lfcBlocks);
@@ -440,6 +525,13 @@ def allocStackSlot(fc: LowerFnCtx, sizeBytes: Int): Int = {
   let aligned = (sizeBytes + 7) & (0 - 8);
   fc.lfcLocalBytes <- cur + aligned;
   cur
+}
+
+def emitStackSlotAddr(fc: LowerFnCtx, sizeBytes: Int): Int = {
+  let off = allocStackSlot(fc, sizeBytes);
+  let r = freshVReg(fc, RcGp);
+  emit(fc, LiStackAddr(r, off));
+  r
 }
 
 def emitConstI64(fc: LowerFnCtx, imm: Int): Int = {
@@ -478,16 +570,46 @@ def emitIntCmp(fc: LowerFnCtx, cond: IntCmpCond, lhs: Int, rhs: Int, is32: Bool)
   r
 }
 
+def mapSidraCallArgs(args: List (Int, RegClass)): List (Int, CallArgKind) =
+  map(args, ((v, rc)) -> (v, callArgFromRegClass(rc)))
+
 def emitVoidCall(fc: LowerFnCtx, sym: String, args: List (Int, RegClass)): Void =
-  emit(fc, LiCallDir(None, sym, args, None))
+  emit(fc, LiCallDir(None, sym, mapSidraCallArgs(args), None, false))
 
 def emitCall(fc: LowerFnCtx, sym: String, args: List (Int, RegClass), retRc: RegClass): Int = {
   let r = freshVReg(fc, retRc);
-  emit(fc, LiCallDir(Some(r), sym, args, Some(retRc)));
+  emit(fc, LiCallDir(Some(r), sym, mapSidraCallArgs(args), Some(retRc), false));
   r
 }
 
-def finishFn(fc: LowerFnCtx, isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): LirFn = {
+def emitCopyWords(fc: LowerFnCtx, dstPtr: Int, srcPtr: Int, nWords: Int): Void =
+  for (i = 0) {
+    if (i < nWords) {
+      let tmp = freshVReg(fc, RcGp);
+      emit(fc, LiLoad(tmp, srcPtr, i * 8, Lw64));
+      emit(fc, LiStore(tmp, dstPtr, i * 8, Lw64));
+      continue(i + 1)
+    }
+  }
+
+def emitZeroWords(fc: LowerFnCtx, dstPtr: Int, nWords: Int): Void =
+  if (nWords > 0) {
+    let z = emitConstI64(fc, 0);
+    for (i = 0) {
+      if (i < nWords) {
+        emit(fc, LiStore(z, dstPtr, i * 8, Lw64));
+        continue(i + 1)
+      }
+    }
+  }
+
+def finishFnEx(
+  fc: LowerFnCtx,
+  isGlobal: Bool,
+  params: List (Int, CallArgKind),
+  isDarwinCAbi: Bool,
+  retRcOpt: Option RegClass
+): LirFn = {
   if (!curTerminated(fc)) {
     match retRcOpt {
       None -> emitTerm(fc, LtRet(None)),
@@ -509,6 +631,7 @@ def finishFn(fc: LowerFnCtx, isGlobal: Bool, params: List (Int, RegClass), retRc
     lfName: fc.lfcName,
     lfGlobal: isGlobal,
     lfParams: params,
+    lfIsDarwinCAbi: isDarwinCAbi,
     lfRetClass: retRcOpt,
     lfBlocks: fc.lfcBlocks,
     lfNextVReg: vecLen(fc.lfcVRegClasses),
@@ -517,8 +640,11 @@ def finishFn(fc: LowerFnCtx, isGlobal: Bool, params: List (Int, RegClass), retRc
   }
 }
 
+def finishFn(fc: LowerFnCtx, isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): LirFn =
+  finishFnEx(fc, isGlobal, mapSidraCallArgs(params), false, retRcOpt)
+
 // ============================================================================
-// 4. Type Classification & Uniform Native Representation Queries
+// 5. Type Classification, Stack-Aggregate Layout & Uniform Representation
 // ============================================================================
 
 def unwrapTy(mc: LowerModCtx, ty: Type): Type =
@@ -529,13 +655,6 @@ def regClassOfTy(mc: LowerModCtx, ty: Type): RegClass =
     TyCon("Float") -> RcFp64,
     TyCon("Float32") -> RcFp32,
     _ -> RcGp,
-  }
-
-def retClassOfTy(mc: LowerModCtx, ty: Type): Option RegClass =
-  if (isVoidTy(ty)) None
-  else match unboxedAdtSpecIn(mc.lmLayout, ty) {
-    Some(spec) if (spec.uaKind == UaZst) -> None,
-    _ -> Some(regClassOfTy(mc, ty)),
   }
 
 def slotLoadWidthOfTy(mc: LowerModCtx, ty: Type): LoadWidth =
@@ -636,8 +755,106 @@ def resolveAdtRepr(mc: LowerModCtx, ty: Type): Option NativeAdtRepr =
     },
   }
 
+/// True iff `ty` is an unboxed multi-word aggregate (`TyTuple`, `UaStruct`, `UaTaggedFlat`,
+/// `UaTaggedOverlap`, `UaScalarNiche`, `UaFieldNiche`) stored in a static stack slot
+/// (or inline inside a parent container) and returned via hidden `sret` pointer.
+def isStackAggTy(mc: LowerModCtx, ty: Type): Bool =
+  match unwrapTy(mc, ty) {
+    TyTuple(es) -> match es { Nil -> false, Cons(_, _) -> true },
+    u -> match resolveAdtRepr(mc, u) {
+      Some(NarSingleStruct(ftys, false)) -> match ftys { Nil -> false, Cons(_, _) -> true },
+      Some(NarTagged(_, _, false)) -> true,
+      _ -> false,
+    },
+  }
+
+/// Number of 8-byte words required to store `ty` inline (`1` for scalars/pointers/enums).
+def aggWordCount(mc: LowerModCtx, ty: Type): Int =
+  match unwrapTy(mc, ty) {
+    TyTuple(es) -> {
+      let tot = cell 0;
+      forEach(es, e -> tot <- @tot + aggWordCount(mc, e));
+      if (@tot < 1) 1 else @tot
+    },
+    u -> match resolveAdtRepr(mc, u) {
+      Some(NarSingleStruct(ftys, false)) -> {
+        let tot = cell 0;
+        forEach(ftys, ft -> tot <- @tot + aggWordCount(mc, ft));
+        if (@tot < 1) 1 else @tot
+      },
+      Some(NarTagged(ai, targs, false)) -> {
+        let sub = buildPairMap(ai.typeParams, targs);
+        let maxPay = cell 0;
+        forEach(ai.variants, (vi: VariantInfo) -> {
+          let ftys = substTypeList(vi.fieldTypes, sub);
+          let w = cell 0;
+          forEach(ftys, ft -> w <- @w + aggWordCount(mc, ft));
+          if (@w > @maxPay) maxPay <- @w
+        });
+        1 + @maxPay
+      },
+      _ -> 1,
+    },
+  }
+
+def fieldListTotalWords(mc: LowerModCtx, ftys: List Type): Int = {
+  let tot = cell 0;
+  forEach(ftys, ft -> tot <- @tot + aggWordCount(mc, ft));
+  @tot
+}
+
+def retClassOfTy(mc: LowerModCtx, ty: Type): Option RegClass =
+  if (isVoidTy(ty) || isStackAggTy(mc, ty)) None
+  else match unboxedAdtSpecIn(mc.lmLayout, ty) {
+    Some(spec) if (spec.uaKind == UaZst) -> None,
+    _ -> Some(regClassOfTy(mc, ty)),
+  }
+
+def emitStoreFieldInline(fc: LowerFnCtx, valReg: Int, fieldTy: Type, basePtr: Int, byteOff: Int): Void = {
+  let mc = fc.lfcMod;
+  if (isStackAggTy(mc, fieldTy)) {
+    let dst = if (byteOff == 0) basePtr else emitIntBin(fc, IbAdd, basePtr, emitConstI64(fc, byteOff), false);
+    emitCopyWords(fc, dst, valReg, aggWordCount(mc, fieldTy))
+  } else {
+    emit(fc, LiStore(valReg, basePtr, byteOff, slotLoadWidthOfTy(mc, fieldTy)))
+  }
+}
+
+def emitLoadFieldInline(fc: LowerFnCtx, fieldTy: Type, basePtr: Int, byteOff: Int): Int = {
+  let mc = fc.lfcMod;
+  if (isStackAggTy(mc, fieldTy)) {
+    let words = aggWordCount(mc, fieldTy);
+    let dst = emitStackSlotAddr(fc, words * 8);
+    let src = if (byteOff == 0) basePtr else emitIntBin(fc, IbAdd, basePtr, emitConstI64(fc, byteOff), false);
+    emitCopyWords(fc, dst, src, words);
+    dst
+  } else {
+    let r = freshVReg(fc, regClassOfTy(mc, fieldTy));
+    emit(fc, LiLoad(r, basePtr, byteOff, slotLoadWidthOfTy(mc, fieldTy)));
+    r
+  }
+}
+
+def emitNichePayloadCheck(fc: LowerFnCtx, spec: UnboxedAdtSpec, ptrReg: Int): Int = {
+  let nSents = len(spec.uaNullSentinels);
+  let effSents = if (nSents > 0) nSents else 1;
+  let base = spec.uaNicheBase;
+  match selectNicheCheckKind(effSents, base) {
+    NckSingleSentinel -> {
+      let s0 = match spec.uaNullSentinels { Cons((_, s), _) -> s, Nil -> base };
+      emitIntCmp(fc, IcNe, ptrReg, emitConstI64(fc, s0), false)
+    },
+    NckZeroBasedRange ->
+      emitIntCmp(fc, IcUGe, ptrReg, emitConstI64(fc, effSents), false),
+    NckShiftedRange -> {
+      let shifted = emitIntBin(fc, IbSub, ptrReg, emitConstI64(fc, base), false);
+      emitIntCmp(fc, IcUGe, shifted, emitConstI64(fc, effSents), false)
+    },
+  }
+}
+
 // ============================================================================
-// 5. Perceus RC Value Dup / Drop & Descriptor Generation
+// 6. Perceus RC Value Dup / Drop / Visit & Descriptor Generation
 // ============================================================================
 
 def emitRcDupOrDropVal(fc: LowerFnCtx, valReg: Int, ty: Type, isDrop: Bool): Void = {
@@ -648,18 +865,34 @@ def emitRcDupOrDropVal(fc: LowerFnCtx, valReg: Int, ty: Type, isDrop: Bool): Voi
       let sym = if (isDrop) "rc_drop" else "rc_dup";
       emitVoidCall(fc, sym, [(valReg, RcGp)])
     },
-    RtkAggregate -> match ty {
+    RtkAggregate -> match unwrapTy(mc, ty) {
       TyTuple(es) -> emitRcFieldsDupOrDrop(fc, valReg, 0, es, isDrop),
-      _ -> match resolveAdtRepr(mc, ty) {
+      u -> match resolveAdtRepr(mc, u) {
         Some(NarZst) -> (),
         Some(NarEnum) -> (),
         Some(NarTransparent(inner)) -> emitRcDupOrDropVal(fc, valReg, inner, isDrop),
-        Some(NarNullNiche(_, payTy)) -> emitRcDupOrDropVal(fc, valReg, payTy, isDrop),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(fc, spec, valReg);
+          let payBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(isPay, payBlk, doneBlk));
+          setBlock(fc, payBlk);
+          emitRcDupOrDropVal(fc, valReg, payTy, isDrop);
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(fc, sym, [(valReg, RcGp)])
+        },
         Some(NarSingleStruct(ftys, false)) -> emitRcFieldsDupOrDrop(fc, valReg, 0, ftys, isDrop),
+        Some(NarSingleStruct(_, true)) -> {
+          let sym = if (isDrop) "rc_drop" else "rc_dup";
+          emitVoidCall(fc, sym, [(valReg, RcGp)])
+        },
         Some(NarTagged(ai, targs, false)) -> {
-          // Guard against nullary or invalid pointer (<= 15)
-          let lim = emitConstI64(fc, 15);
-          let valid = emitIntCmp(fc, IcUGt, valReg, lim, false);
+          let zero = emitConstI64(fc, 0);
+          let valid = emitIntCmp(fc, IcNe, valReg, zero, false);
           let bodyBlk = newBlock(fc);
           let doneBlk = newBlock(fc);
           emitTerm(fc, LtBranch(valid, bodyBlk, doneBlk));
@@ -684,10 +917,11 @@ def emitRcDupOrDropVal(fc: LowerFnCtx, valReg: Int, ty: Type, isDrop: Bool): Voi
           emitTerm(fc, LtJump(doneBlk));
           setBlock(fc, doneBlk)
         },
-        _ -> {
+        Some(NarTagged(_, _, true)) -> {
           let sym = if (isDrop) "rc_drop" else "rc_dup";
           emitVoidCall(fc, sym, [(valReg, RcGp)])
         },
+        None -> (),
       },
     },
   }
@@ -695,7 +929,6 @@ def emitRcDupOrDropVal(fc: LowerFnCtx, valReg: Int, ty: Type, isDrop: Bool): Voi
 
 def emitRcFieldsDupOrDrop(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List Type, isDrop: Bool): Void = {
   let mc = fc.lfcMod;
-  // Guard against null aggregate pointer (e.g. zero-initialized array slot)
   let hasRc = any(ftys, ft -> rcKindOf(mc, ft) != RtkNone);
   if (!hasRc) ()
   else {
@@ -705,13 +938,22 @@ def emitRcFieldsDupOrDrop(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List
     let doneBlk = newBlock(fc);
     emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
     setBlock(fc, doBlk);
-    eachListIndexed(ftys, (i: Int, ft: Type) ->
+    let curOff = cell baseOff;
+    forEach(ftys, (ft: Type) -> {
+      let off = @curOff;
+      let w = aggWordCount(mc, ft);
       if (rcKindOf(mc, ft) != RtkNone) {
-        let fv = freshVReg(fc, RcGp);
-        emit(fc, LiLoad(fv, baseReg, baseOff + i * 8, Lw64));
-        emitRcDupOrDropVal(fc, fv, ft, isDrop)
-      }
-    );
+        if (isStackAggTy(mc, ft)) {
+          let fAddr = if (off == 0) baseReg else emitIntBin(fc, IbAdd, baseReg, emitConstI64(fc, off), false);
+          emitRcDupOrDropVal(fc, fAddr, ft, isDrop)
+        } else {
+          let fv = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(fv, baseReg, off, Lw64));
+          emitRcDupOrDropVal(fc, fv, ft, isDrop)
+        }
+      };
+      curOff <- off + w * 8
+    });
     emitTerm(fc, LtJump(doneBlk));
     setBlock(fc, doneBlk)
   }
@@ -763,13 +1005,54 @@ def emitVisitChildVal(fc: LowerFnCtx, valReg: Int, ty: Type, cbReg: Int, ctxReg:
   match rcKindOf(mc, ty) {
     RtkNone -> (),
     RtkHeapPtr(_, _) -> emit(fc, LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
-    RtkAggregate -> match ty {
+    RtkAggregate -> match unwrapTy(mc, ty) {
       TyTuple(es) -> emitVisitFields(fc, valReg, 0, es, cbReg, ctxReg),
-      _ -> match resolveAdtRepr(mc, ty) {
+      u -> match resolveAdtRepr(mc, u) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
         Some(NarTransparent(inner)) -> emitVisitChildVal(fc, valReg, inner, cbReg, ctxReg),
-        Some(NarNullNiche(_, payTy)) -> emitVisitChildVal(fc, valReg, payTy, cbReg, ctxReg),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(fc, spec, valReg);
+          let payBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(isPay, payBlk, doneBlk));
+          setBlock(fc, payBlk);
+          emitVisitChildVal(fc, valReg, payTy, cbReg, ctxReg);
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> emit(fc, LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
         Some(NarSingleStruct(ftys, false)) -> emitVisitFields(fc, valReg, 0, ftys, cbReg, ctxReg),
-        _ -> (),
+        Some(NarSingleStruct(_, true)) -> emit(fc, LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarTagged(ai, targs, false)) -> {
+          let zero = emitConstI64(fc, 0);
+          let valid = emitIntCmp(fc, IcNe, valReg, zero, false);
+          let bodyBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(valid, bodyBlk, doneBlk));
+          setBlock(fc, bodyBlk);
+          let tagReg = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(tagReg, valReg, 0, Lw64));
+          let sub = buildPairMap(ai.typeParams, targs);
+          forEach(ai.variants, (vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+              let tv = emitConstI64(fc, vi.tag);
+              let eq = emitIntCmp(fc, IcEq, tagReg, tv, false);
+              let hitBlk = newBlock(fc);
+              let nextBlk = newBlock(fc);
+              emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+              setBlock(fc, hitBlk);
+              emitVisitFields(fc, valReg, 8, ftys, cbReg, ctxReg);
+              emitTerm(fc, LtJump(doneBlk));
+              setBlock(fc, nextBlk)
+            }
+          });
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        Some(NarTagged(_, _, true)) -> emit(fc, LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        None -> (),
       },
     },
   }
@@ -785,13 +1068,22 @@ def emitVisitFields(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List Type,
     let doneBlk = newBlock(fc);
     emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
     setBlock(fc, doBlk);
-    eachListIndexed(ftys, (i: Int, ft: Type) ->
+    let curOff = cell baseOff;
+    forEach(ftys, (ft: Type) -> {
+      let off = @curOff;
+      let w = aggWordCount(mc, ft);
       if (rcKindOf(mc, ft) != RtkNone) {
-        let fv = freshVReg(fc, RcGp);
-        emit(fc, LiLoad(fv, baseReg, baseOff + i * 8, Lw64));
-        emitVisitChildVal(fc, fv, ft, cbReg, ctxReg)
-      }
-    );
+        if (isStackAggTy(mc, ft)) {
+          let fAddr = if (off == 0) baseReg else emitIntBin(fc, IbAdd, baseReg, emitConstI64(fc, off), false);
+          emitVisitChildVal(fc, fAddr, ft, cbReg, ctxReg)
+        } else {
+          let fv = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(fv, baseReg, off, Lw64));
+          emitVisitChildVal(fc, fv, ft, cbReg, ctxReg)
+        }
+      };
+      curOff <- off + w * 8
+    });
     emitTerm(fc, LtJump(doneBlk));
     setBlock(fc, doneBlk)
   }
@@ -887,22 +1179,42 @@ def ensureClosureDesc(mc: LowerModCtx, entryName: String, fvTys: List Type, self
     let key = "cls:" + entryName;
     registerCustomRcDesc(
       mc, key, byteSz,
-      (fc, p, _tls) ->
-        eachZippedIndexed(fvTys, selfFlags, (i: Int, ft: Type, isSelf: Bool) ->
+      (fc, p, _tls) -> {
+        let curOff = cell 8;
+        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+          let off = @curOff;
+          let w = aggWordCount(mc, ft);
           if (!isSelf && rcKindOf(mc, ft) != RtkNone) {
-            let fv = freshVReg(fc, RcGp);
-            emit(fc, LiLoad(fv, p, 8 + i * 8, Lw64));
-            emitRcDupOrDropVal(fc, fv, ft, true)
-          }
-        ),
-      (fc, p, cb, ctx) ->
-        eachZippedIndexed(fvTys, selfFlags, (i: Int, ft: Type, isSelf: Bool) ->
+            if (isStackAggTy(mc, ft)) {
+              let fAddr = emitIntBin(fc, IbAdd, p, emitConstI64(fc, off), false);
+              emitRcDupOrDropVal(fc, fAddr, ft, true)
+            } else {
+              let fv = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(fv, p, off, Lw64));
+              emitRcDupOrDropVal(fc, fv, ft, true)
+            }
+          };
+          curOff <- off + w * 8
+        })
+      },
+      (fc, p, cb, ctx) -> {
+        let curOff = cell 8;
+        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+          let off = @curOff;
+          let w = aggWordCount(mc, ft);
           if (!isSelf && rcKindOf(mc, ft) != RtkNone) {
-            let fv = freshVReg(fc, RcGp);
-            emit(fc, LiLoad(fv, p, 8 + i * 8, Lw64));
-            emitVisitChildVal(fc, fv, ft, cb, ctx)
-          }
-        )
+            if (isStackAggTy(mc, ft)) {
+              let fAddr = emitIntBin(fc, IbAdd, p, emitConstI64(fc, off), false);
+              emitVisitChildVal(fc, fAddr, ft, cb, ctx)
+            } else {
+              let fv = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(fv, p, off, Lw64));
+              emitVisitChildVal(fc, fv, ft, cb, ctx)
+            }
+          };
+          curOff <- off + w * 8
+        })
+      }
     )
   }
 }
@@ -912,6 +1224,8 @@ def ensureArrayDesc(mc: LowerModCtx, elemTy: Type): Int =
     RtkNone -> rcDescNoscan(),
     RtkHeapPtr(_, _) -> rcDescPtrArray(),
     RtkAggregate -> {
+      let elemBytes = aggWordCount(mc, elemTy) * 8;
+      let isAgg = isStackAggTy(mc, elemTy);
       let key = "arr_agg:" + core.layout.adtInstKey(elemTy);
       registerCustomRcDesc(
         mc, key, 0,
@@ -928,13 +1242,17 @@ def ensureArrayDesc(mc: LowerModCtx, elemTy: Type): Int =
           emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
           setBlock(fc, bodyBlk);
           let c8 = emitConstI64(fc, 8);
-          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+          let stride = emitConstI64(fc, elemBytes);
+          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, stride, false), false);
           let slotPtr = emitIntBin(fc, IbAdd, p, off, false);
-          let elemVal = freshVReg(fc, RcGp);
-          emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
-          emitRcDupOrDropVal(fc, elemVal, elemTy, true);
-          let one = emitConstI64(fc, 1);
-          let nextI = emitIntBin(fc, IbAdd, iReg, one, false);
+          if (isAgg) {
+            emitRcDupOrDropVal(fc, slotPtr, elemTy, true)
+          } else {
+            let elemVal = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
+            emitRcDupOrDropVal(fc, elemVal, elemTy, true)
+          };
+          let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
           emit(fc, LiMov(iReg, nextI, RcGp));
           emitTerm(fc, LtJump(condBlk));
           setBlock(fc, doneBlk)
@@ -952,13 +1270,17 @@ def ensureArrayDesc(mc: LowerModCtx, elemTy: Type): Int =
           emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
           setBlock(fc, bodyBlk);
           let c8 = emitConstI64(fc, 8);
-          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+          let stride = emitConstI64(fc, elemBytes);
+          let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, stride, false), false);
           let slotPtr = emitIntBin(fc, IbAdd, p, off, false);
-          let elemVal = freshVReg(fc, RcGp);
-          emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
-          emitVisitChildVal(fc, elemVal, elemTy, cb, ctx);
-          let one = emitConstI64(fc, 1);
-          let nextI = emitIntBin(fc, IbAdd, iReg, one, false);
+          if (isAgg) {
+            emitVisitChildVal(fc, slotPtr, elemTy, cb, ctx)
+          } else {
+            let elemVal = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(elemVal, slotPtr, 0, Lw64));
+            emitVisitChildVal(fc, elemVal, elemTy, cb, ctx)
+          };
+          let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
           emit(fc, LiMov(iReg, nextI, RcGp));
           emitTerm(fc, LtJump(condBlk));
           setBlock(fc, doneBlk)
@@ -972,19 +1294,25 @@ def ensureCellDesc(mc: LowerModCtx, elemTy: Type): Int =
     RtkNone -> rcDescNoscan(),
     RtkHeapPtr(_, _) -> rcDescPtrCell(),
     RtkAggregate -> {
+      let elemBytes = aggWordCount(mc, elemTy) * 8;
+      let isAgg = isStackAggTy(mc, elemTy);
       let key = "cell_agg:" + core.layout.adtInstKey(elemTy);
       registerCustomRcDesc(
-        mc, key, 8,
-        (fc, p, _tls) -> {
-          let v = freshVReg(fc, RcGp);
-          emit(fc, LiLoad(v, p, 0, Lw64));
-          emitRcDupOrDropVal(fc, v, elemTy, true)
-        },
-        (fc, p, cb, ctx) -> {
-          let v = freshVReg(fc, RcGp);
-          emit(fc, LiLoad(v, p, 0, Lw64));
-          emitVisitChildVal(fc, v, elemTy, cb, ctx)
-        }
+        mc, key, elemBytes,
+        (fc, p, _tls) ->
+          if (isAgg) emitRcDupOrDropVal(fc, p, elemTy, true)
+          else {
+            let v = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(v, p, 0, Lw64));
+            emitRcDupOrDropVal(fc, v, elemTy, true)
+          },
+        (fc, p, cb, ctx) ->
+          if (isAgg) emitVisitChildVal(fc, p, elemTy, cb, ctx)
+          else {
+            let v = freshVReg(fc, RcGp);
+            emit(fc, LiLoad(v, p, 0, Lw64));
+            emitVisitChildVal(fc, v, elemTy, cb, ctx)
+          }
       )
     },
   }
@@ -1006,14 +1334,13 @@ def emitRcAllocDyn(fc: LowerFnCtx, byteSzReg: Int, descId: Int, mayCycle: Bool, 
 }
 
 // ============================================================================
-// 6. Pattern Matching Lowering (`TmMatch`)
+// 7. Pattern Matching Lowering (`TmMatch`)
 // ============================================================================
 
 def lookupLocal(locals: List (String, (Int, Type)), name: String): Option (Int, Type) =
   assocLookup(locals, name)
 
 def emitBoundsCheck(fc: LowerFnCtx, idxReg: Int, lenReg: Int): Void = {
-  // Unsigned compare: `idx >=u len` catches both `idx < 0` and `idx >= len` in 1 compare!
   let oob = emitIntCmp(fc, IcUGe, idxReg, lenReg, false);
   let failBlk = newBlock(fc);
   let okBlk = newBlock(fc);
@@ -1022,6 +1349,28 @@ def emitBoundsCheck(fc: LowerFnCtx, idxReg: Int, lenReg: Int): Void = {
   emitVoidCall(fc, "sdr_bounds_fail64", [(idxReg, RcGp), (lenReg, RcGp)]);
   emitTerm(fc, LtUnreachable);
   setBlock(fc, okBlk)
+}
+
+def emitBindFieldPats(
+  fc: LowerFnCtx,
+  baseReg: Int,
+  baseOff: Int,
+  subPats: List Pattern,
+  ftys: List Type,
+  locals: List (String, (Int, Type)),
+  failBlk: Int
+): List (String, (Int, Type)) = {
+  let mc = fc.lfcMod;
+  let curLocs = cell locals;
+  let curOff = cell baseOff;
+  eachZippedIndexed(subPats, ftys, (_i: Int, sp: Pattern, ft: Type) -> {
+    let off = @curOff;
+    let w = aggWordCount(mc, ft);
+    let fv = emitLoadFieldInline(fc, ft, baseReg, off);
+    curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk);
+    curOff <- off + w * 8
+  });
+  @curLocs
 }
 
 def emitPatCheckAndBind(
@@ -1070,14 +1419,7 @@ def emitPatCheckAndBind(
         TyTuple(es) -> es,
         _ -> Nil,
       };
-      let curLocs = cell locals;
-      eachZippedIndexed(subPats, elemTys, (i: Int, sp: Pattern, et: Type) -> {
-        let lw = slotLoadWidthOfTy(mc, et);
-        let fv = freshVReg(fc, regClassOfTy(mc, et));
-        emit(fc, LiLoad(fv, valReg, i * 8, lw));
-        curLocs <- emitPatCheckAndBind(fc, fv, et, sp, @curLocs, failBlk)
-      });
-      @curLocs
+      emitBindFieldPats(fc, valReg, 0, subPats, elemTys, locals, failBlk)
     },
     PatCtor(ctorName, subPats) -> {
       let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, valTy, ctorName);
@@ -1110,7 +1452,7 @@ def emitPatCheckAndBind(
               },
               Some(NarNullNiche(spec, payTy)) ->
                 if (vi.tag == spec.uaSomeTag) {
-                  let isPay = emitIntCmp(fc, IcUGt, valReg, emitConstI64(fc, 15), false);
+                  let isPay = emitNichePayloadCheck(fc, spec, valReg);
                   let okBlk = newBlock(fc);
                   emitTerm(fc, LtBranch(isPay, okBlk, failBlk));
                   setBlock(fc, okBlk);
@@ -1141,23 +1483,10 @@ def emitPatCheckAndBind(
                   let okBlk = newBlock(fc);
                   emitTerm(fc, LtBranch(isNonNull, okBlk, failBlk));
                   setBlock(fc, okBlk);
-                  let curLocs = cell locals;
-                  eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
-                    let fv = freshVReg(fc, regClassOfTy(mc, ft));
-                    emit(fc, LiLoad(fv, valReg, i * 8, slotLoadWidthOfTy(mc, ft)));
-                    curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
-                  });
-                  @curLocs
+                  emitBindFieldPats(fc, valReg, 0, subPats, ftys, locals, failBlk)
                 },
-              Some(NarSingleStruct(_, _)) -> {
-                let curLocs = cell locals;
-                eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
-                  let fv = freshVReg(fc, regClassOfTy(mc, ft));
-                  emit(fc, LiLoad(fv, valReg, i * 8, slotLoadWidthOfTy(mc, ft)));
-                  curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
-                });
-                @curLocs
-              },
+              Some(NarSingleStruct(_, _)) ->
+                emitBindFieldPats(fc, valReg, 0, subPats, ftys, locals, failBlk),
               Some(NarTagged(_, _, _)) -> {
                 let tagReg = freshVReg(fc, RcGp);
                 emit(fc, LiLoad(tagReg, valReg, 0, Lw64));
@@ -1165,13 +1494,7 @@ def emitPatCheckAndBind(
                 let okBlk = newBlock(fc);
                 emitTerm(fc, LtBranch(eq, okBlk, failBlk));
                 setBlock(fc, okBlk);
-                let curLocs = cell locals;
-                eachZippedIndexed(subPats, ftys, (i: Int, sp: Pattern, ft: Type) -> {
-                  let fv = freshVReg(fc, regClassOfTy(mc, ft));
-                  emit(fc, LiLoad(fv, valReg, 8 + i * 8, slotLoadWidthOfTy(mc, ft)));
-                  curLocs <- emitPatCheckAndBind(fc, fv, ft, sp, @curLocs, failBlk)
-                });
-                @curLocs
+                emitBindFieldPats(fc, valReg, 8, subPats, ftys, locals, failBlk)
               },
               None -> locals,
             }
@@ -1203,7 +1526,7 @@ def emitPatCheckAndBind(
 }
 
 // ============================================================================
-// 7. String Concatenation, Builtins & C FFI Lowering
+// 8. String, ADT Construction, Builtins & Darwin C FFI Lowering
 // ============================================================================
 
 def emitStrConcat2(fc: LowerFnCtx, s1: Int, s2: Int): Int = {
@@ -1277,6 +1600,16 @@ def emitDivZeroGuard(fc: LowerFnCtx, rhsReg: Int, is32: Bool): Void = {
   setBlock(fc, okBlk)
 }
 
+def emitStoreFieldList(fc: LowerFnCtx, ptr: Int, baseOff: Int, fvals: List Int, ftys: List Type): Void = {
+  let mc = fc.lfcMod;
+  let curOff = cell baseOff;
+  eachZippedIndexed(fvals, ftys, (_i: Int, fv: Int, ft: Type) -> {
+    let off = @curOff;
+    emitStoreFieldInline(fc, fv, ft, ptr, off);
+    curOff <- off + aggWordCount(mc, ft) * 8
+  })
+}
+
 def emitMakeDataLir(
   fc: LowerFnCtx,
   resTy: Type,
@@ -1301,43 +1634,50 @@ def emitMakeDataLir(
     Some(NarNullableBoxed(nb)) ->
       if (tag == nb.nbNullTag) emitConstI64(fc, 0)
       else {
-        let n = len(fieldVals);
-        let byteSz = if (n == 0) 8 else n * 8;
+        let totalWords = fieldListTotalWords(mc, fieldTys);
+        let byteSz = if (totalWords == 0) 8 else totalWords * 8;
         let descId = ensureBoxedAdtDesc(mc, resTy, byteSz);
         let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
         let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
-        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
-          emit(fc, LiStore(fv, ptr, i * 8, slotLoadWidthOfTy(mc, ft)))
-        );
+        emitStoreFieldList(fc, ptr, 0, fieldVals, fieldTys);
         ptr
       },
-    Some(NarSingleStruct(_, isBoxed)) -> {
-      let n = len(fieldVals);
-      if (n == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
+    Some(NarSingleStruct(_, false)) -> {
+      let words = aggWordCount(mc, resTy);
+      let ptr = emitStackSlotAddr(fc, words * 8);
+      emitStoreFieldList(fc, ptr, 0, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarSingleStruct(_, true)) -> {
+      let totalWords = fieldListTotalWords(mc, fieldTys);
+      if (totalWords == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
       else {
-        let byteSz = n * 8;
-        let descId = if (isBoxed) ensureBoxedAdtDesc(mc, resTy, byteSz) else rcDescNoscan();
-        let mayCyc = isBoxed && rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
+        let byteSz = totalWords * 8;
+        let descId = ensureBoxedAdtDesc(mc, resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
         let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
-        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
-          emit(fc, LiStore(fv, ptr, i * 8, slotLoadWidthOfTy(mc, ft)))
-        );
+        emitStoreFieldList(fc, ptr, 0, fieldVals, fieldTys);
         ptr
       }
     },
-    Some(NarTagged(_, _, isBoxed)) -> {
-      let n = len(fieldVals);
-      if (n == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
+    Some(NarTagged(_, _, false)) -> {
+      let words = aggWordCount(mc, resTy);
+      let ptr = emitStackSlotAddr(fc, words * 8);
+      emitZeroWords(fc, ptr, words);
+      emit(fc, LiStore(emitConstI64(fc, tag), ptr, 0, Lw64));
+      emitStoreFieldList(fc, ptr, 8, fieldVals, fieldTys);
+      ptr
+    },
+    Some(NarTagged(_, _, true)) -> {
+      let totalWords = fieldListTotalWords(mc, fieldTys);
+      if (totalWords == 0) emitSymAddr(fc, internNullaryTagConst(mc, tag))
       else {
-        let byteSz = 8 + n * 8;
-        let descId = if (isBoxed) ensureBoxedAdtDesc(mc, resTy, byteSz) else rcDescNoscan();
-        let mayCyc = isBoxed && rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
+        let byteSz = 8 + totalWords * 8;
+        let descId = ensureBoxedAdtDesc(mc, resTy, byteSz);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, resTy)) CdStLocal else CdNone);
         let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
-        let tagReg = emitConstI64(fc, tag);
-        emit(fc, LiStore(tagReg, ptr, 0, Lw64));
-        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: Int, ft: Type) ->
-          emit(fc, LiStore(fv, ptr, 8 + i * 8, slotLoadWidthOfTy(mc, ft)))
-        );
+        emit(fc, LiStore(emitConstI64(fc, tag), ptr, 0, Lw64));
+        emitStoreFieldList(fc, ptr, 8, fieldVals, fieldTys);
         ptr
       }
     },
@@ -1386,7 +1726,6 @@ def tryLowerBuiltinCall(
     None -> TyVoid,
   };
 
-  // Special internal names handled directly
   if (baseName == "$rc_free_tok") {
     let tok = ea(0);
     let zero = emitConstI64(fc, 0);
@@ -1401,21 +1740,17 @@ def tryLowerBuiltinCall(
     Some(emitConstI64(fc, 0))
   } else if (baseName == "$rc_borrow_cell_get") {
     let c = ea(0);
-    let dst = freshVReg(fc, regClassOfTy(mc, retTy));
-    emit(fc, LiLoad(dst, c, 0, slotLoadWidthOfTy(mc, retTy)));
-    Some(dst)
+    Some(emitLoadFieldInline(fc, retTy, c, 0))
   } else if (baseName == "$rc_borrow_array_get" || baseName == "$rc_borrow_imm_array_get") {
     let arr = ea(0);
     let idx = ea(1);
     let lenReg = freshVReg(fc, RcGp);
     emit(fc, LiLoad(lenReg, arr, 0, Lw64));
     emitBoundsCheck(fc, idx, lenReg);
-    let c8 = emitConstI64(fc, 8);
-    let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+    let elemBytes = aggWordCount(mc, retTy) * 8;
+    let off = emitIntBin(fc, IbAdd, emitConstI64(fc, 8), emitIntBin(fc, IbMul, idx, emitConstI64(fc, elemBytes), false), false);
     let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
-    let dst = freshVReg(fc, regClassOfTy(mc, retTy));
-    emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
-    Some(dst)
+    Some(emitLoadFieldInline(fc, retTy, slotPtr, 0))
   } else if (baseName == "printLn") {
     let s = ea(0);
     let nul = emitConstI64(fc, 0);
@@ -1475,11 +1810,25 @@ def tryLowerBuiltinCall(
           else Lw64;
         if (isWrite) {
           let v = ea(2);
-          emit(fc, LiStore(v, addr, 0, lw));
+          if (wk == 7) {
+            // `ptrWriteF32Le(p, off, Float)` narrows Float (f64) -> Float32 before 32-bit store.
+            let f32v = freshVReg(fc, RcFp32);
+            emit(fc, LiConv(f32v, CvF64ToF32, v));
+            emit(fc, LiStore(f32v, addr, 0, LwF32))
+          } else {
+            emit(fc, LiStore(v, addr, 0, lw))
+          };
           Some(emitConstI64(fc, 0))
+        } else if (wk == 7) {
+          // `ptrReadF32Le(p, off)` loads 32-bit float and widens to Float (f64).
+          let f32v = freshVReg(fc, RcFp32);
+          emit(fc, LiLoad(f32v, addr, 0, LwF32));
+          let f64v = freshVReg(fc, RcFp64);
+          emit(fc, LiConv(f64v, CvF32ToF64, f32v));
+          Some(f64v)
         } else {
           let rc =
-            if (wk == 7 || wk == 8) RcFp32
+            if (wk == 8) RcFp32
             else if (wk == 9) RcFp64
             else RcGp;
           let dst = freshVReg(fc, rc);
@@ -1493,26 +1842,27 @@ def tryLowerBuiltinCall(
           BiCellNew -> {
             let v = ea(0);
             let elemTy = argTy(0);
+            let byteSz = aggWordCount(mc, elemTy) * 8;
             let descId = ensureCellDesc(mc, elemTy);
             let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
-            let ptr = emitRcAllocFixed(fc, 8, descId, mayCyc, false);
-            emit(fc, LiStore(v, ptr, 0, slotLoadWidthOfTy(mc, elemTy)));
+            let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+            emitStoreFieldInline(fc, v, elemTy, ptr, 0);
             Some(ptr)
           },
           BiGsLocalCellNew -> {
             let v = ea(0);
             let elemTy = argTy(0);
+            let byteSz = aggWordCount(mc, elemTy) * 8;
             let descId = ensureCellDesc(mc, elemTy);
             let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
-            let ptr = emitRcAllocFixed(fc, 8, descId, mayCyc, false);
-            emit(fc, LiStore(v, ptr, 0, slotLoadWidthOfTy(mc, elemTy)));
+            let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
+            emitStoreFieldInline(fc, v, elemTy, ptr, 0);
             Some(ptr)
           },
           BiGsLocalData -> Some(ea(0)),
           BiCellGet -> {
             let c = ea(0);
-            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
-            emit(fc, LiLoad(dst, c, 0, slotLoadWidthOfTy(mc, retTy)));
+            let dst = emitLoadFieldInline(fc, retTy, c, 0);
             emitRcDupOrDropVal(fc, dst, retTy, false);
             Some(dst)
           },
@@ -1520,14 +1870,12 @@ def tryLowerBuiltinCall(
             let c = ea(0);
             let nv = ea(1);
             let elemTy = argTy(1);
-            let lw = slotLoadWidthOfTy(mc, elemTy);
             if (rcKindOf(mc, elemTy) != RtkNone) {
-              let oldV = freshVReg(fc, regClassOfTy(mc, elemTy));
-              emit(fc, LiLoad(oldV, c, 0, lw));
-              emit(fc, LiStore(nv, c, 0, lw));
+              let oldV = emitLoadFieldInline(fc, elemTy, c, 0);
+              emitStoreFieldInline(fc, nv, elemTy, c, 0);
               emitRcDupOrDropVal(fc, oldV, elemTy, true)
             } else {
-              emit(fc, LiStore(nv, c, 0, lw))
+              emitStoreFieldInline(fc, nv, elemTy, c, 0)
             };
             Some(emitConstI64(fc, 0))
           },
@@ -1535,7 +1883,7 @@ def tryLowerBuiltinCall(
             let lenReg = ea(0);
             let initVal = ea(1);
             let elemTy = argTy(1);
-            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let elemBytes = aggWordCount(mc, elemTy) * 8;
             let zero = emitConstI64(fc, 0);
             let badLen = emitIntCmp(fc, IcSLt, lenReg, zero, false);
             let failBlk = newBlock(fc);
@@ -1547,7 +1895,8 @@ def tryLowerBuiltinCall(
             setBlock(fc, okBlk);
 
             let c8 = emitConstI64(fc, 8);
-            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let stride = emitConstI64(fc, elemBytes);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, stride, false), false);
             let descId = ensureArrayDesc(mc, elemTy);
             let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
             let arr = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, false);
@@ -1563,9 +1912,9 @@ def tryLowerBuiltinCall(
             emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
             setBlock(fc, bodyBlk);
             emitRcDupOrDropVal(fc, initVal, elemTy, false);
-            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, stride, false), false);
             let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
-            emit(fc, LiStore(initVal, slotPtr, 0, lw));
+            emitStoreFieldInline(fc, initVal, elemTy, slotPtr, 0);
             let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
             emit(fc, LiMov(iReg, nextI, RcGp));
             emitTerm(fc, LtJump(condBlk));
@@ -1575,6 +1924,7 @@ def tryLowerBuiltinCall(
           BiArrayNewZeroed -> {
             let lenReg = ea(0);
             let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+            let elemBytes = aggWordCount(mc, elemTy) * 8;
             let zero = emitConstI64(fc, 0);
             let badLen = emitIntCmp(fc, IcSLt, lenReg, zero, false);
             let failBlk = newBlock(fc);
@@ -1586,7 +1936,7 @@ def tryLowerBuiltinCall(
             setBlock(fc, okBlk);
 
             let c8 = emitConstI64(fc, 8);
-            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, emitConstI64(fc, elemBytes), false), false);
             let descId = ensureArrayDesc(mc, elemTy);
             let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
             let arr = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, true);
@@ -1611,11 +1961,10 @@ def tryLowerBuiltinCall(
             let lenReg = freshVReg(fc, RcGp);
             emit(fc, LiLoad(lenReg, arr, 0, Lw64));
             emitBoundsCheck(fc, idx, lenReg);
-            let c8 = emitConstI64(fc, 8);
-            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let elemBytes = aggWordCount(mc, retTy) * 8;
+            let off = emitIntBin(fc, IbAdd, emitConstI64(fc, 8), emitIntBin(fc, IbMul, idx, emitConstI64(fc, elemBytes), false), false);
             let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
-            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
-            emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
+            let dst = emitLoadFieldInline(fc, retTy, slotPtr, 0);
             emitRcDupOrDropVal(fc, dst, retTy, false);
             Some(dst)
           },
@@ -1625,11 +1974,10 @@ def tryLowerBuiltinCall(
             let lenReg = freshVReg(fc, RcGp);
             emit(fc, LiLoad(lenReg, arr, 0, Lw64));
             emitBoundsCheck(fc, idx, lenReg);
-            let c8 = emitConstI64(fc, 8);
-            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let elemBytes = aggWordCount(mc, retTy) * 8;
+            let off = emitIntBin(fc, IbAdd, emitConstI64(fc, 8), emitIntBin(fc, IbMul, idx, emitConstI64(fc, elemBytes), false), false);
             let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
-            let dst = freshVReg(fc, regClassOfTy(mc, retTy));
-            emit(fc, LiLoad(dst, slotPtr, 0, slotLoadWidthOfTy(mc, retTy)));
+            let dst = emitLoadFieldInline(fc, retTy, slotPtr, 0);
             emitRcDupOrDropVal(fc, dst, retTy, false);
             Some(dst)
           },
@@ -1638,20 +1986,18 @@ def tryLowerBuiltinCall(
             let idx = ea(1);
             let nv = ea(2);
             let elemTy = argTy(2);
-            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let elemBytes = aggWordCount(mc, elemTy) * 8;
             let lenReg = freshVReg(fc, RcGp);
             emit(fc, LiLoad(lenReg, arr, 0, Lw64));
             emitBoundsCheck(fc, idx, lenReg);
-            let c8 = emitConstI64(fc, 8);
-            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let off = emitIntBin(fc, IbAdd, emitConstI64(fc, 8), emitIntBin(fc, IbMul, idx, emitConstI64(fc, elemBytes), false), false);
             let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
             if (rcKindOf(mc, elemTy) != RtkNone) {
-              let oldV = freshVReg(fc, regClassOfTy(mc, elemTy));
-              emit(fc, LiLoad(oldV, slotPtr, 0, lw));
-              emit(fc, LiStore(nv, slotPtr, 0, lw));
+              let oldV = emitLoadFieldInline(fc, elemTy, slotPtr, 0);
+              emitStoreFieldInline(fc, nv, elemTy, slotPtr, 0);
               emitRcDupOrDropVal(fc, oldV, elemTy, true)
             } else {
-              emit(fc, LiStore(nv, slotPtr, 0, lw))
+              emitStoreFieldInline(fc, nv, elemTy, slotPtr, 0)
             };
             Some(emitConstI64(fc, 0))
           },
@@ -1659,31 +2005,32 @@ def tryLowerBuiltinCall(
             let arr = ea(0);
             let idx = ea(1);
             let elemTy = match argTy(0) { TyComp(_, et) -> et, _ -> TyVoid };
-            let lw = slotLoadWidthOfTy(mc, elemTy);
+            let words = aggWordCount(mc, elemTy);
+            let elemBytes = words * 8;
             let lenReg = freshVReg(fc, RcGp);
             emit(fc, LiLoad(lenReg, arr, 0, Lw64));
             emitBoundsCheck(fc, idx, lenReg);
-            let c8 = emitConstI64(fc, 8);
-            let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, idx, c8, false), false);
+            let off = emitIntBin(fc, IbAdd, emitConstI64(fc, 8), emitIntBin(fc, IbMul, idx, emitConstI64(fc, elemBytes), false), false);
             let slotPtr = emitIntBin(fc, IbAdd, arr, off, false);
-            let zero = emitConstI64(fc, 0);
             if (rcKindOf(mc, elemTy) != RtkNone) {
-              let oldV = freshVReg(fc, RcGp);
-              emit(fc, LiLoad(oldV, slotPtr, 0, Lw64));
-              emit(fc, LiStore(zero, slotPtr, 0, Lw64));
+              let oldV = emitLoadFieldInline(fc, elemTy, slotPtr, 0);
+              emitZeroWords(fc, slotPtr, words);
               emitRcDupOrDropVal(fc, oldV, elemTy, true)
             } else {
-              emit(fc, LiStore(zero, slotPtr, 0, lw))
+              emitZeroWords(fc, slotPtr, words)
             };
-            Some(zero)
+            Some(emitConstI64(fc, 0))
           },
           BiArrayFreeze -> {
             let src = ea(0);
             let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+            let elemBytes = aggWordCount(mc, elemTy) * 8;
+            let isAgg = isStackAggTy(mc, elemTy);
             let lenReg = freshVReg(fc, RcGp);
             emit(fc, LiLoad(lenReg, src, 0, Lw64));
             let c8 = emitConstI64(fc, 8);
-            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, c8, false), false);
+            let stride = emitConstI64(fc, elemBytes);
+            let totalBytes = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, lenReg, stride, false), false);
             let descId = ensureArrayDesc(mc, elemTy);
             let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(mc, retTy)) CdStLocal else CdNone);
             let dst = emitRcAllocDyn(fc, totalBytes, descId, mayCyc, false);
@@ -1698,11 +2045,15 @@ def tryLowerBuiltinCall(
               let more = emitIntCmp(fc, IcSLt, iReg, lenReg, false);
               emitTerm(fc, LtBranch(more, bodyBlk, doneBlk));
               setBlock(fc, bodyBlk);
-              let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, c8, false), false);
+              let off = emitIntBin(fc, IbAdd, c8, emitIntBin(fc, IbMul, iReg, stride, false), false);
               let slotPtr = emitIntBin(fc, IbAdd, dst, off, false);
-              let ev = freshVReg(fc, RcGp);
-              emit(fc, LiLoad(ev, slotPtr, 0, Lw64));
-              emitRcDupOrDropVal(fc, ev, elemTy, false);
+              if (isAgg) {
+                emitRcDupOrDropVal(fc, slotPtr, elemTy, false)
+              } else {
+                let ev = freshVReg(fc, RcGp);
+                emit(fc, LiLoad(ev, slotPtr, 0, Lw64));
+                emitRcDupOrDropVal(fc, ev, elemTy, false)
+              };
               let nextI = emitIntBin(fc, IbAdd, iReg, emitConstI64(fc, 1), false);
               emit(fc, LiMov(iReg, nextI, RcGp));
               emitTerm(fc, LtJump(condBlk));
@@ -1865,9 +2216,7 @@ def tryLowerBuiltinCall(
           },
           BiFloatToStr -> {
             let d = ea(0);
-            let slotOff = allocStackSlot(fc, 64);
-            let buf = freshVReg(fc, RcGp);
-            emit(fc, LiStackAddr(buf, slotOff));
+            let buf = emitStackSlotAddr(fc, 64);
             let cap = emitConstI64(fc, 64);
             let n32 = emitCall(fc, "sdr_fmt_f64", [(d, RcFp64), (buf, RcGp), (cap, RcGp)], RcGp);
             let n = freshVReg(fc, RcGp);
@@ -1926,13 +2275,19 @@ def tryLowerBuiltinCall(
             Some(emitConstI64(fc, 0))
           },
           BiPtrSliceFromStr -> {
-            let dst = emitIntBin(fc, IbAdd, ea(0), ea(1), false);
-            let s = ea(2);
-            let soff = ea(3);
-            let n = ea(4);
-            let src = emitIntBin(fc, IbAdd, emitIntBin(fc, IbAdd, s, emitConstI64(fc, 8), false), soff, false);
-            let _ = emitCall(fc, "memcpy", [(dst, RcGp), (src, RcGp), (n, RcGp)], RcGp);
-            Some(emitConstI64(fc, 0))
+            // `ptrSliceFromStr(s: String, start: Int, len: Int): String`
+            let s = ea(0);
+            let start64 = ea(1);
+            let n = ea(2);
+            let dst = emitRcAllocDyn(fc, emitIntBin(fc, IbAdd, n, emitConstI64(fc, 9), false), rcDescNoscan(), false, false);
+            emit(fc, LiStore(n, dst, 0, Lw64));
+            let c8 = emitConstI64(fc, 8);
+            let dstData = emitIntBin(fc, IbAdd, dst, c8, false);
+            let srcData = emitIntBin(fc, IbAdd, emitIntBin(fc, IbAdd, s, c8, false), start64, false);
+            let _ = emitCall(fc, "memcpy", [(dstData, RcGp), (srcData, RcGp), (n, RcGp)], RcGp);
+            let nulAddr = emitIntBin(fc, IbAdd, dstData, n, false);
+            emit(fc, LiStore(emitConstI64(fc, 0), nulAddr, 0, Lw8U));
+            Some(dst)
           },
           BiPtrSliceToString -> {
             let src = ea(0);
@@ -1957,19 +2312,25 @@ def tryLowerBuiltinCall(
             let raw = emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp);
             let fnPtr = freshVReg(fc, RcGp);
             emit(fc, LiLoad(fnPtr, cls, 0, Lw64));
-            let retRcOpt = retClassOfTy(mc, retTy);
-            let res = match retRcOpt {
-              None -> {
-                emit(fc, LiCallInd(None, fnPtr, [(raw, RcGp), (cls, RcGp)], None));
-                emitConstI64(fc, 0)
-              },
-              Some(rc) -> {
-                let r = freshVReg(fc, rc);
-                emit(fc, LiCallInd(Some(r), fnPtr, [(raw, RcGp), (cls, RcGp)], Some(rc)));
-                r
-              },
-            };
-            Some(res)
+            if (isStackAggTy(mc, retTy)) {
+              let sret = emitStackSlotAddr(fc, aggWordCount(mc, retTy) * 8);
+              emit(fc, LiCallInd(None, fnPtr, [(sret, RcGp), (raw, RcGp), (cls, RcGp)], None));
+              Some(sret)
+            } else {
+              let retRcOpt = retClassOfTy(mc, retTy);
+              let res = match retRcOpt {
+                None -> {
+                  emit(fc, LiCallInd(None, fnPtr, [(raw, RcGp), (cls, RcGp)], None));
+                  emitConstI64(fc, 0)
+                },
+                Some(rc) -> {
+                  let r = freshVReg(fc, rc);
+                  emit(fc, LiCallInd(Some(r), fnPtr, [(raw, RcGp), (cls, RcGp)], Some(rc)));
+                  r
+                },
+              };
+              Some(res)
+            }
           },
           BiGsPtrIsNull -> Some(emitIntCmp(fc, IcEq, ea(0), emitConstI64(fc, 0), false)),
           BiGsContractFail -> {
@@ -2012,8 +2373,35 @@ def tryLowerBuiltinCall(
           BiGcSetThresholds -> { let _ = ea(0); let _ = ea(1); Some(emitConstI64(fc, 0)) },
           BiGcHeapLiveBytes -> Some(emitCall(fc, "rc_live_bytes", Nil, RcGp)),
           BiGcExternalLiveBytes -> Some(emitCall(fc, "rc_external_live_bytes", Nil, RcGp)),
-          BiGcPin -> Some(emitCall(fc, "rc_pin", [(ea(0), RcGp)], RcGp)),
-          BiGcDeref -> Some(emitCall(fc, "rc_deref", [(ea(0), RcGp)], RcGp)),
+          BiGcPin -> {
+            let aTy = argTy(0);
+            let v = ea(0);
+            match rcKindOf(mc, aTy) {
+              RtkHeapPtr(false, _) -> Some(emitCall(fc, "rc_pin", [(v, RcGp)], RcGp)),
+              _ -> {
+                // Non-heap or nullable value: wrap in an RC box and pin ownership (`rc_pin_owned`).
+                let byteSz = aggWordCount(mc, aTy) * 8;
+                let descId = ensureCellDesc(mc, aTy);
+                emitRcDupOrDropVal(fc, v, aTy, false);
+                let boxPtr = emitRcAllocFixed(fc, byteSz, descId, false, false);
+                emitStoreFieldInline(fc, v, aTy, boxPtr, 0);
+                Some(emitCall(fc, "rc_pin_owned", [(boxPtr, RcGp)], RcGp))
+              },
+            }
+          },
+          BiGcDeref -> {
+            let h = ea(0);
+            let rawPtr = emitCall(fc, "rc_deref_checked", [(h, RcGp)], RcGp);
+            match rcKindOf(mc, retTy) {
+              RtkHeapPtr(false, _) -> Some(rawPtr),
+              _ -> {
+                let v = emitLoadFieldInline(fc, retTy, rawPtr, 0);
+                emitRcDupOrDropVal(fc, v, retTy, false);
+                emitVoidCall(fc, "rc_drop", [(rawPtr, RcGp)]);
+                Some(v)
+              },
+            }
+          },
           BiGcUnpin -> { emitVoidCall(fc, "rc_unpin", [(ea(0), RcGp)]); Some(emitConstI64(fc, 0)) },
           BiGcHandleIsValid -> {
             let v = emitCall(fc, "rc_handle_is_valid", [(ea(0), RcGp)], RcGp);
@@ -2029,6 +2417,10 @@ def tryLowerBuiltinCall(
           },
           BiSysArgv -> {
             let idx = ea(0);
+            let argc32 = emitCall(fc, "sdr_get_argc", Nil, RcGp);
+            let argc = freshVReg(fc, RcGp);
+            emit(fc, LiIntUn(argc, IuSext32, argc32, false));
+            emitBoundsCheck(fc, idx, argc);
             let argv = emitCall(fc, "sdr_get_argv", Nil, RcGp);
             let off = emitIntBin(fc, IbMul, idx, emitConstI64(fc, 8), false);
             let slot = emitIntBin(fc, IbAdd, argv, off, false);
@@ -2043,6 +2435,41 @@ def tryLowerBuiltinCall(
   }
 }
 
+def classifyCAbiType(mc: LowerModCtx, ty: Type): NativeCAbiKind =
+  if (isVoidTy(ty)) CakVoid
+  else match unwrapTy(mc, ty) {
+    TyVoid -> CakVoid,
+    TyCon("Int") -> CakInt64,
+    TyCon("Int64") -> CakInt64,
+    TyCon("Int32") -> CakInt32,
+    TyCon("Bool") -> CakBool,
+    TyCon("Char") -> CakChar,
+    TyCon("Float") -> CakFloat64,
+    TyCon("Float32") -> CakFloat32,
+    TyCon("Ptr") -> CakPtr,
+    TyCon("ScopedPtr") -> CakPtr,
+    TyCon("GCHandle") -> CakInt64,
+    TyCon("String") -> CakString,
+    TyCon("ForeignPtr") -> CakForeignPtr,
+    TyCon(n) if (n == "std.bytes.Bytes" || n == "Bytes") -> CakBytes,
+    TyComp(TyCon(optNm), inner) if (optNm == "std.option.Option" || optNm == "Option") ->
+      match unwrapTy(mc, inner) {
+        TyCon("Ptr") -> CakOptionPtr,
+        TyCon("ScopedPtr") -> CakOptionPtr,
+        _ -> CakUnsupported,
+      },
+    _ -> CakUnsupported,
+  }
+
+def callArgKindForCAbi(k: NativeCAbiKind): CallArgKind = match k {
+  CakInt32 -> CakArgGp32,
+  CakBool -> CakArgGp8,
+  CakChar -> CakArgGp8,
+  CakFloat64 -> CakArgFp64,
+  CakFloat32 -> CakArgFp32,
+  _ -> CakArgGp64,
+}
+
 def lowerExternCall(
   fc: LowerFnCtx,
   ext: ExternDef,
@@ -2051,46 +2478,83 @@ def lowerExternCall(
   locals: List (String, (Int, Type))
 ): Int = {
   let mc = fc.lfcMod;
-  let (paramTys, extRetTy) = match ext.extTy {
-    TyArr(_, _, ps, r) -> (ps, r),
-    _ -> (Nil, retTy),
-  };
-  let cArgsRev: Cell (List (Int, RegClass)) = cell Nil;
-  eachZippedIndexed(args, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
-    let v = lowerTerm(fc, a, locals);
-    let up = unwrapTy(mc, pty);
-    let cVal = match up {
-      TyCon("String") -> emitSidraStrToCStr(fc, v),
-      TyCon("ForeignPtr") ->
-        if (strStartsWith(ext.extLink, "rc_foreign_ptr_")) v
-        else emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
-      _ -> v,
+  if (ext.extIsFnPtr) {
+    setLowerErr(mc, "native backend Phase 1: unsupported extern function-pointer call '" + ext.extLink + "'");
+    emitConstI64(fc, 0)
+  } else {
+    let (paramTys, extRetTy) = match ext.extTy {
+      TyArr(_, _, ps, r) -> (ps, r),
+      _ -> (Nil, retTy),
     };
-    cArgsRev <- Cons((cVal, regClassOfTy(mc, up)), @cArgsRev)
-  });
-  let cArgs = listRev(@cArgsRev);
-  let retRcOpt = retClassOfTy(mc, extRetTy);
-  let rawRes = match retRcOpt {
-    None -> {
-      emitVoidCall(fc, ext.extLink, cArgs);
+    let retKind = classifyCAbiType(mc, extRetTy);
+    if (!nativeCAbiKindAllowed(retKind, false)) {
+      setLowerErr(mc, "native backend Phase 1: unsupported C FFI return ABI type in extern '" + ext.extLink + "'");
       emitConstI64(fc, 0)
-    },
-    Some(rc) -> emitCall(fc, ext.extLink, cArgs, rc),
-  };
-  match unwrapTy(mc, extRetTy) {
-    TyCon("String") -> emitCStrToSidraStr(fc, rawRes),
-    TyCon("Int32") -> {
-      let r = freshVReg(fc, RcGp);
-      emit(fc, LiIntUn(r, IuSext32, rawRes, false));
-      r
-    },
-    TyCon("Bool") -> emitIntCmp(fc, IcNe, emitIntBin(fc, IbAnd, rawRes, emitConstI64(fc, 255), false), emitConstI64(fc, 0), false),
-    _ -> rawRes,
+    } else {
+      let cArgsRev: Cell (List (Int, CallArgKind)) = cell Nil;
+      eachZippedIndexed(args, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
+        let pKind = classifyCAbiType(mc, pty);
+        if (!nativeCAbiKindAllowed(pKind, true)) {
+          setLowerErr(mc, "native backend Phase 1: unsupported C FFI parameter ABI type in extern '" + ext.extLink + "'")
+        } else {
+          let v = lowerTerm(fc, a, locals);
+          let cVal = match pKind {
+            CakString -> emitSidraStrToCStr(fc, v),
+            CakForeignPtr ->
+              if (strStartsWith(ext.extLink, "rc_foreign_ptr_")) v
+              else emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
+            CakBytes -> {
+              // `std.bytes.Bytes` field 0 is `dataCell: Cell ForeignPtr`
+              let dataCell = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(dataCell, v, 0, Lw64));
+              let fp = freshVReg(fc, RcGp);
+              emit(fc, LiLoad(fp, dataCell, 0, Lw64));
+              emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp)
+            },
+            _ -> v,
+          };
+          cArgsRev <- Cons((cVal, callArgKindForCAbi(pKind)), @cArgsRev)
+        }
+      });
+      let cArgs = listRev(@cArgsRev);
+      let retRcOpt = match retKind {
+        CakVoid -> None,
+        CakFloat64 -> Some(RcFp64),
+        CakFloat32 -> Some(RcFp32),
+        _ -> Some(RcGp),
+      };
+      let rawRes = match retRcOpt {
+        None -> {
+          emit(fc, LiCallDir(None, ext.extLink, cArgs, None, true));
+          emitConstI64(fc, 0)
+        },
+        Some(rc) -> {
+          let r = freshVReg(fc, rc);
+          emit(fc, LiCallDir(Some(r), ext.extLink, cArgs, Some(rc), true));
+          r
+        },
+      };
+      match retKind {
+        CakString -> emitCStrToSidraStr(fc, rawRes),
+        CakInt32 -> {
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiIntUn(r, IuSext32, rawRes, false));
+          r
+        },
+        CakChar -> {
+          let r = freshVReg(fc, RcGp);
+          emit(fc, LiIntUn(r, IuZext8, rawRes, false));
+          r
+        },
+        CakBool -> emitIntCmp(fc, IcNe, emitIntBin(fc, IbAnd, rawRes, emitConstI64(fc, 255), false), emitConstI64(fc, 0), false),
+        _ -> rawRes,
+      }
+    }
   }
 }
 
 // ============================================================================
-// 8. Core Term -> LIR Expression Lowering
+// 9. Core Term -> LIR Expression Lowering
 // ============================================================================
 
 def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))): Int = {
@@ -2115,9 +2579,7 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
         Some(gsym) -> {
           let gty = match mapGet(mc.lmGlobalTyMap, nm) { Some(t) -> t, None -> resTy };
           let addr = emitSymAddr(fc, gsym);
-          let r = freshVReg(fc, regClassOfTy(mc, gty));
-          emit(fc, LiLoad(r, addr, 0, slotLoadWidthOfTy(mc, gty)));
-          r
+          emitLoadFieldInline(fc, gty, addr, 0)
         },
         None -> match mapGet(mc.lmProg.coreFns, nm) {
           Some(_) -> {
@@ -2133,12 +2595,10 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
     },
 
     TmGlobalVar(nm) -> {
-      let gsym = allocGlobalSlot(mc, nm);
       let gty = match mapGet(mc.lmGlobalTyMap, nm) { Some(t) -> t, None -> resTy };
+      let gsym = allocGlobalSlot(mc, nm, aggWordCount(mc, gty) * 8);
       let addr = emitSymAddr(fc, gsym);
-      let r = freshVReg(fc, regClassOfTy(mc, gty));
-      emit(fc, LiLoad(r, addr, 0, slotLoadWidthOfTy(mc, gty)));
-      r
+      emitLoadFieldInline(fc, gty, addr, 0)
     },
 
     TmTuple(es) -> {
@@ -2147,10 +2607,9 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       else {
         let vals = map(es, e -> lowerTerm(fc, e, locals));
         let tys = map(es, e -> schemeBody(e.tscm));
-        let ptr = emitRcAllocFixed(fc, n * 8, rcDescNoscan(), false, false);
-        eachZippedIndexed(vals, tys, (i: Int, v: Int, t: Type) ->
-          emit(fc, LiStore(v, ptr, i * 8, slotLoadWidthOfTy(mc, t)))
-        );
+        let words = aggWordCount(mc, resTy);
+        let ptr = emitStackSlotAddr(fc, words * 8);
+        emitStoreFieldList(fc, ptr, 0, vals, tys);
         ptr
       }
     },
@@ -2293,21 +2752,23 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       let thenBlk = newBlock(fc);
       let elseBlk = newBlock(fc);
       let mergeBlk = newBlock(fc);
+      let isAgg = isStackAggTy(mc, resTy);
+      let resWords = if (isAgg) aggWordCount(mc, resTy) else 0;
       let resRc = regClassOfTy(mc, resTy);
-      let res = freshVReg(fc, resRc);
+      let res = if (isAgg) emitStackSlotAddr(fc, resWords * 8) else freshVReg(fc, resRc);
       emitTerm(fc, LtBranch(condV, thenBlk, elseBlk));
 
       setBlock(fc, thenBlk);
       let tv = lowerTerm(fc, thenTm, locals);
       if (!curTerminated(fc)) {
-        emit(fc, LiMov(res, tv, resRc));
+        if (isAgg) emitCopyWords(fc, res, tv, resWords) else emit(fc, LiMov(res, tv, resRc));
         emitTerm(fc, LtJump(mergeBlk))
       };
 
       setBlock(fc, elseBlk);
       let ev = lowerTerm(fc, elseTm, locals);
       if (!curTerminated(fc)) {
-        emit(fc, LiMov(res, ev, resRc));
+        if (isAgg) emitCopyWords(fc, res, ev, resWords) else emit(fc, LiMov(res, ev, resRc));
         emitTerm(fc, LtJump(mergeBlk))
       };
 
@@ -2333,16 +2794,25 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
     TmJoin(js, bodyTm) -> {
       let joinBlk = newBlock(fc);
       let mergeBlk = newBlock(fc);
+      let isAgg = isStackAggTy(mc, resTy);
+      let resWords = if (isAgg) aggWordCount(mc, resTy) else 0;
       let resRc = regClassOfTy(mc, resTy);
-      let res = freshVReg(fc, resRc);
-      let jParamsRev: Cell (List (Int, RegClass)) = cell Nil;
+      let res = if (isAgg) emitStackSlotAddr(fc, resWords * 8) else freshVReg(fc, resRc);
+      let jParamsRev: Cell (List (Int, RegClass, Option Int)) = cell Nil;
       let jLocals = cell locals;
       forEach(js.jsParams, (vd: VarDecl) -> {
         let pty = schemeBody(vd.vscm);
-        let prc = regClassOfTy(mc, pty);
-        let pv = freshVReg(fc, prc);
-        jParamsRev <- Cons((pv, prc), @jParamsRev);
-        jLocals <- Cons((vd.vname, (pv, pty)), @jLocals)
+        if (isStackAggTy(mc, pty)) {
+          let w = aggWordCount(mc, pty);
+          let slotPtr = emitStackSlotAddr(fc, w * 8);
+          jParamsRev <- Cons((slotPtr, RcGp, Some(w)), @jParamsRev);
+          jLocals <- Cons((vd.vname, (slotPtr, pty)), @jLocals)
+        } else {
+          let prc = regClassOfTy(mc, pty);
+          let pv = freshVReg(fc, prc);
+          jParamsRev <- Cons((pv, prc, None), @jParamsRev);
+          jLocals <- Cons((vd.vname, (pv, pty)), @jLocals)
+        }
       });
       let jParams = listRev(@jParamsRev);
       let prevJoin = mapGet(fc.lfcJoins, js.jsName);
@@ -2350,14 +2820,14 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
 
       let bv = lowerTerm(fc, bodyTm, locals);
       if (!curTerminated(fc)) {
-        emit(fc, LiMov(res, bv, resRc));
+        if (isAgg) emitCopyWords(fc, res, bv, resWords) else emit(fc, LiMov(res, bv, resRc));
         emitTerm(fc, LtJump(mergeBlk))
       };
 
       setBlock(fc, joinBlk);
       let jv = lowerTerm(fc, js.jsBody, @jLocals);
       if (!curTerminated(fc)) {
-        emit(fc, LiMov(res, jv, resRc));
+        if (isAgg) emitCopyWords(fc, res, jv, resWords) else emit(fc, LiMov(res, jv, resRc));
         emitTerm(fc, LtJump(mergeBlk))
       };
 
@@ -2369,39 +2839,51 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       res
     },
 
-    TmJump(jname, args) -> {
+    TmJump(jname, args) ->
       match mapGet(fc.lfcJoins, jname) {
         None -> {
           setLowerErr(mc, "unknown join target '" + jname + "'");
           emitConstI64(fc, 0)
         },
         Some(jt) -> {
-          // Evaluate all jump arguments into temporaries BEFORE writing join param VRegs
-          // so self-recursive `continue(b, a)` parallel swaps never clobber!
+          // Stage all jump arguments into temporaries BEFORE updating join params
+          // so self-recursive `continue(b, a)` parallel swaps never clobber.
           let argVals = map(args, a -> lowerTerm(fc, a, locals));
-          let tmps = cell Nil;
-          eachZippedIndexed(argVals, jt.jtParamVRegs, (_i: Int, av: Int, pr: (Int, RegClass)) -> {
-            let (_, rc) = pr;
-            let tmp = freshVReg(fc, rc);
-            emit(fc, LiMov(tmp, av, rc));
-            tmps <- Cons((tmp, pr), @tmps)
+          let tmps: Cell (List (Int, Int, RegClass, Option Int)) = cell Nil;
+          eachZippedIndexed(argVals, jt.jtParamVRegs, (_i: Int, av: Int, pr: (Int, RegClass, Option Int)) -> {
+            let (pv, rc, aggWOpt) = pr;
+            match aggWOpt {
+              Some(w) -> {
+                let tmpSlot = emitStackSlotAddr(fc, w * 8);
+                emitCopyWords(fc, tmpSlot, av, w);
+                tmps <- Cons((tmpSlot, pv, RcGp, Some(w)), @tmps)
+              },
+              None -> {
+                let tmp = freshVReg(fc, rc);
+                emit(fc, LiMov(tmp, av, rc));
+                tmps <- Cons((tmp, pv, rc, None), @tmps)
+              },
+            }
           });
-          forEach(listRev(@tmps), ((tmp, (pv, rc))) ->
-            emit(fc, LiMov(pv, tmp, rc))
+          forEach(listRev(@tmps), ((tmp, pv, rc, aggWOpt)) ->
+            match aggWOpt {
+              Some(w) -> emitCopyWords(fc, pv, tmp, w),
+              None -> emit(fc, LiMov(pv, tmp, rc)),
+            }
           );
           emitTerm(fc, LtJump(jt.jtBlock));
           emitConstI64(fc, 0)
         },
-      }
-    },
+      },
 
     TmMatch(scrutTm, arms) -> {
       let scrutTy = schemeBody(scrutTm.tscm);
       let scrutV = lowerTerm(fc, scrutTm, locals);
+      let isAgg = isStackAggTy(mc, resTy);
+      let resWords = if (isAgg) aggWordCount(mc, resTy) else 0;
       let resRc = regClassOfTy(mc, resTy);
-      let res = freshVReg(fc, resRc);
+      let res = if (isAgg) emitStackSlotAddr(fc, resWords * 8) else freshVReg(fc, resRc);
       let mergeBlk = newBlock(fc);
-      let anyReachableMerge = cell false;
 
       forEach(arms, (arm: CoreArm) -> {
         if (!curTerminated(fc)) {
@@ -2418,9 +2900,8 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
           };
           let av = lowerTerm(fc, arm.caBody, armLocals);
           if (!curTerminated(fc)) {
-            emit(fc, LiMov(res, av, resRc));
-            emitTerm(fc, LtJump(mergeBlk));
-            anyReachableMerge <- true
+            if (isAgg) emitCopyWords(fc, res, av, resWords) else emit(fc, LiMov(res, av, resRc));
+            emitTerm(fc, LtJump(mergeBlk))
           };
           setBlock(fc, nextArmBlk)
         }
@@ -2453,7 +2934,7 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
           r
         },
         Some(NarNullNiche(spec, _)) -> {
-          let isPay = emitIntCmp(fc, IcUGt, iv, emitConstI64(fc, 15), false);
+          let isPay = emitNichePayloadCheck(fc, spec, iv);
           let payTag = emitConstI64(fc, spec.uaSomeTag);
           let nullTag = emitConstI64(fc, spec.uaNullTag);
           let r = freshVReg(fc, RcGp);
@@ -2474,8 +2955,6 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       let clsPtr = match cls.clsFvs {
         Nil -> emitSymAddr(fc, internStaticClosure(mc, fnSym)),
         fvs -> {
-          let nFvs = len(fvs);
-          let byteSz = 8 + nFvs * 8;
           let fvTysRev: Cell (List Type) = cell Nil;
           let selfFlagsRev: Cell (List Bool) = cell Nil;
           let fvRegsRev: Cell (List (Int, Type, Bool)) = cell Nil;
@@ -2500,15 +2979,19 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
           let fvTys = listRev(@fvTysRev);
           let selfFlags = listRev(@selfFlagsRev);
           let fvRegs = listRev(@fvRegsRev);
+          let byteSz = 8 + fieldListTotalWords(mc, fvTys) * 8;
           let descId = ensureClosureDesc(mc, cls.clsEntry, fvTys, selfFlags, byteSz);
           let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, CdStLocal);
           let ptr = emitRcAllocFixed(fc, byteSz, descId, mayCyc, false);
           let fnAddr = emitSymAddr(fc, fnSym);
           emit(fc, LiStore(fnAddr, ptr, 0, Lw64));
-          eachListIndexed(fvRegs, (i: Int, entry: (Int, Type, Bool)) -> {
+          let curOff = cell 8;
+          forEach(fvRegs, (entry: (Int, Type, Bool)) -> {
             let (r, ft, isSelf) = entry;
-            let storeVal = if (isSelf) ptr else r;
-            emit(fc, LiStore(storeVal, ptr, 8 + i * 8, slotLoadWidthOfTy(mc, ft)))
+            let off = @curOff;
+            if (isSelf) emit(fc, LiStore(ptr, ptr, off, Lw64))
+            else emitStoreFieldInline(fc, r, ft, ptr, off);
+            curOff <- off + aggWordCount(mc, ft) * 8
           });
           ptr
         },
@@ -2522,19 +3005,26 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
         let v = lowerTerm(fc, a, locals);
         (v, regClassOfTy(mc, schemeBody(a.tscm)))
       });
-      let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]);
       let fnPtr = freshVReg(fc, RcGp);
       emit(fc, LiLoad(fnPtr, clsPtr, 0, Lw64));
-      match retClassOfTy(mc, resTy) {
-        None -> {
-          emit(fc, LiCallInd(None, fnPtr, fullArgs, None));
-          emitConstI64(fc, 0)
-        },
-        Some(rc) -> {
-          let r = freshVReg(fc, rc);
-          emit(fc, LiCallInd(Some(r), fnPtr, fullArgs, Some(rc)));
-          r
-        },
+      if (isStackAggTy(mc, resTy)) {
+        let sret = emitStackSlotAddr(fc, aggWordCount(mc, resTy) * 8);
+        let fullArgs = Cons((sret, RcGp), listAppend(argPairs, [(clsPtr, RcGp)]));
+        emit(fc, LiCallInd(None, fnPtr, fullArgs, None));
+        sret
+      } else {
+        let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]);
+        match retClassOfTy(mc, resTy) {
+          None -> {
+            emit(fc, LiCallInd(None, fnPtr, fullArgs, None));
+            emitConstI64(fc, 0)
+          },
+          Some(rc) -> {
+            let r = freshVReg(fc, rc);
+            emit(fc, LiCallInd(Some(r), fnPtr, fullArgs, Some(rc)));
+            r
+          },
+        }
       }
     },
 
@@ -2551,7 +3041,11 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
             TyArr(_, _, _, r) -> r,
             _ -> resTy,
           };
-          match retClassOfTy(mc, fnRetTy) {
+          if (isStackAggTy(mc, fnRetTy)) {
+            let sret = emitStackSlotAddr(fc, aggWordCount(mc, fnRetTy) * 8);
+            emitVoidCall(fc, fnSym, Cons((sret, RcGp), argPairs));
+            sret
+          } else match retClassOfTy(mc, fnRetTy) {
             None -> {
               emitVoidCall(fc, fnSym, argPairs);
               emitConstI64(fc, 0)
@@ -2594,9 +3088,25 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
       if (srcMode == RcNone) {
         emit(fc, LiConstI64(tokReg, 0))
       } else {
-        // Safe Perceus reset: dup kept fields, drop scrutinee, yield null token (always sound;
-        // Phase 1B can add in-place unique fast path with zero semantic difference).
         let isKept = (idx: Int) -> any(keptFields, k -> k == idx);
+        let dupKeptFields = (baseOff: Int, ftys: List Type) -> {
+          let curOff = cell baseOff;
+          eachListIndexed(ftys, (i: Int, ft: Type) -> {
+            let off = @curOff;
+            let w = aggWordCount(mc, ft);
+            if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
+              if (isStackAggTy(mc, ft)) {
+                let fAddr = if (off == 0) scrutV else emitIntBin(fc, IbAdd, scrutV, emitConstI64(fc, off), false);
+                emitRcDupOrDropVal(fc, fAddr, ft, false)
+              } else {
+                let fv = freshVReg(fc, RcGp);
+                emit(fc, LiLoad(fv, scrutV, off, Lw64));
+                emitRcDupOrDropVal(fc, fv, ft, false)
+              }
+            };
+            curOff <- off + w * 8
+          })
+        };
         match resolveAdtRepr(mc, scrutTy) {
           Some(NarNullableBoxed(nb)) ->
             if (srcTag == nb.nbPayloadTag) {
@@ -2605,37 +3115,15 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
               let doneBlk = newBlock(fc);
               emitTerm(fc, LtBranch(nonNull, doBlk, doneBlk));
               setBlock(fc, doBlk);
-              eachListIndexed(nb.nbPayloadFields, (i: Int, ft: Type) ->
-                if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
-                  let fv = freshVReg(fc, RcGp);
-                  emit(fc, LiLoad(fv, scrutV, i * 8, Lw64));
-                  emitRcDupOrDropVal(fc, fv, ft, false)
-                }
-              );
+              dupKeptFields(0, nb.nbPayloadFields);
               emitTerm(fc, LtJump(doneBlk));
               setBlock(fc, doneBlk)
             },
-          Some(NarSingleStruct(ftys, true)) ->
-            eachListIndexed(ftys, (i: Int, ft: Type) ->
-              if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
-                let fv = freshVReg(fc, RcGp);
-                emit(fc, LiLoad(fv, scrutV, i * 8, Lw64));
-                emitRcDupOrDropVal(fc, fv, ft, false)
-              }
-            ),
+          Some(NarSingleStruct(ftys, true)) -> dupKeptFields(0, ftys),
           Some(NarTagged(ai, targs, true)) -> {
             let sub = buildPairMap(ai.typeParams, targs);
             match findVariantByTag(ai.variants, srcTag) {
-              Some(vi) -> {
-                let ftys = substTypeList(vi.fieldTypes, sub);
-                eachListIndexed(ftys, (i: Int, ft: Type) ->
-                  if (isKept(i) && rcKindOf(mc, ft) != RtkNone) {
-                    let fv = freshVReg(fc, RcGp);
-                    emit(fc, LiLoad(fv, scrutV, 8 + i * 8, Lw64));
-                    emitRcDupOrDropVal(fc, fv, ft, false)
-                  }
-                )
-              },
+              Some(vi) -> dupKeptFields(8, substTypeList(vi.fieldTypes, sub)),
               None -> (),
             }
           },
@@ -2656,13 +3144,24 @@ def lowerTerm(fc: LowerFnCtx, tm: TaggedTerm, locals: List (String, (Int, Type))
 }
 
 // ============================================================================
-// 9. Program-Level Lowering (`lowerCoreToLir`)
+// 10. Program-Level Lowering (`lowerCoreToLir`)
 // ============================================================================
 
 def lowerFunDef(mc: LowerModCtx, fd: FunDef): LirFn = {
   let fnSym = allocUniqueFnSym(mc, fd.fnName);
   let fc = newLowerFnCtx(mc, fnSym);
+  let fnRetTy = match schemeBody(fd.fnScm) {
+    TyArr(_, _, _, r) -> r,
+    _ -> schemeBody(fd.fnBody.tscm),
+  };
+  let retIsAgg = isStackAggTy(mc, fnRetTy);
   let paramsRev: Cell (List (Int, RegClass)) = cell Nil;
+  let sretOpt: Cell (Option Int) = cell None;
+  if (retIsAgg) {
+    let sr = freshVReg(fc, RcGp);
+    paramsRev <- Cons((sr, RcGp), @paramsRev);
+    sretOpt <- Some(sr)
+  };
   let locals = cell Nil;
   forEach(fd.fnParams, (vd: VarDecl) -> {
     let pty = schemeBody(vd.vscm);
@@ -2676,31 +3175,233 @@ def lowerFunDef(mc: LowerModCtx, fd: FunDef): LirFn = {
     fvs -> {
       let envReg = freshVReg(fc, RcGp);
       paramsRev <- Cons((envReg, RcGp), @paramsRev);
-      eachListIndexed(fvs, (i: Int, fv: VarDecl) -> {
+      let curOff = cell 8;
+      forEach(fvs, (fv: VarDecl) -> {
         let fty = schemeBody(fv.vscm);
-        let frc = regClassOfTy(mc, fty);
-        let fr = freshVReg(fc, frc);
-        emit(fc, LiLoad(fr, envReg, 8 + i * 8, slotLoadWidthOfTy(mc, fty)));
-        locals <- Cons((fv.vname, (fr, fty)), @locals)
+        let off = @curOff;
+        let fr = emitLoadFieldInline(fc, fty, envReg, off);
+        locals <- Cons((fv.vname, (fr, fty)), @locals);
+        curOff <- off + aggWordCount(mc, fty) * 8
       })
     },
   };
-  let fnRetTy = match schemeBody(fd.fnScm) {
-    TyArr(_, _, _, r) -> r,
-    _ -> schemeBody(fd.fnBody.tscm),
-  };
-  let retRcOpt = retClassOfTy(mc, fnRetTy);
+  let retRcOpt = if (retIsAgg) None else retClassOfTy(mc, fnRetTy);
   let bodyV = lowerTerm(fc, fd.fnBody, @locals);
   if (!curTerminated(fc)) {
-    match retRcOpt {
-      None -> emitTerm(fc, LtRet(None)),
-      Some(rc) -> emitTerm(fc, LtRet(Some((bodyV, rc)))),
+    match @sretOpt {
+      Some(sr) -> {
+        emitCopyWords(fc, sr, bodyV, aggWordCount(mc, fnRetTy));
+        emitTerm(fc, LtRet(None))
+      },
+      None -> match retRcOpt {
+        None -> emitTerm(fc, LtRet(None)),
+        Some(rc) -> emitTerm(fc, LtRet(Some((bodyV, rc)))),
+      },
     }
   };
   finishFn(fc, false, listRev(@paramsRev), retRcOpt)
 }
 
-def emitCMainEntry(mc: LowerModCtx, mainFd: FunDef, descTableSymOpt: Option (String, Int)): LirFn = {
+def emitRcMarkShellImmortalVal(fc: LowerFnCtx, valReg: Int, ty: Type): Void = {
+  let mc = fc.lfcMod;
+  match rcKindOf(mc, ty) {
+    RtkNone -> (),
+    RtkHeapPtr(_, _) -> emitVoidCall(fc, "rc_mark_shell_immortal", [(valReg, RcGp)]),
+    RtkAggregate -> match unwrapTy(mc, ty) {
+      TyTuple(es) -> emitRcMarkShellImmortalFields(fc, valReg, 0, es),
+      u -> match resolveAdtRepr(mc, u) {
+        Some(NarZst) -> (),
+        Some(NarEnum) -> (),
+        Some(NarTransparent(inner)) -> emitRcMarkShellImmortalVal(fc, valReg, inner),
+        Some(NarNullNiche(spec, payTy)) -> {
+          let isPay = emitNichePayloadCheck(fc, spec, valReg);
+          let payBlk = newBlock(fc);
+          let doneBlk = newBlock(fc);
+          emitTerm(fc, LtBranch(isPay, payBlk, doneBlk));
+          setBlock(fc, payBlk);
+          emitRcMarkShellImmortalVal(fc, valReg, payTy);
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        Some(NarNullableBoxed(_)) -> emitVoidCall(fc, "rc_mark_shell_immortal", [(valReg, RcGp)]),
+        Some(NarSingleStruct(ftys, false)) -> emitRcMarkShellImmortalFields(fc, valReg, 0, ftys),
+        Some(NarSingleStruct(_, true)) -> emitVoidCall(fc, "rc_mark_shell_immortal", [(valReg, RcGp)]),
+        Some(NarTagged(ai, targs, false)) -> {
+          let tagReg = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(tagReg, valReg, 0, Lw64));
+          let doneBlk = newBlock(fc);
+          let sub = buildPairMap(ai.typeParams, targs);
+          forEach(ai.variants, (vi: VariantInfo) -> {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (any(ftys, ft -> rcKindOf(mc, ft) != RtkNone)) {
+              let eq = emitIntCmp(fc, IcEq, tagReg, emitConstI64(fc, vi.tag), false);
+              let hitBlk = newBlock(fc);
+              let nextBlk = newBlock(fc);
+              emitTerm(fc, LtBranch(eq, hitBlk, nextBlk));
+              setBlock(fc, hitBlk);
+              emitRcMarkShellImmortalFields(fc, valReg, 8, ftys);
+              emitTerm(fc, LtJump(doneBlk));
+              setBlock(fc, nextBlk)
+            }
+          });
+          emitTerm(fc, LtJump(doneBlk));
+          setBlock(fc, doneBlk)
+        },
+        Some(NarTagged(_, _, true)) -> emitVoidCall(fc, "rc_mark_shell_immortal", [(valReg, RcGp)]),
+        None -> (),
+      },
+    },
+  }
+}
+
+def emitRcMarkShellImmortalFields(fc: LowerFnCtx, baseReg: Int, baseOff: Int, ftys: List Type): Void = {
+  let mc = fc.lfcMod;
+  let curOff = cell baseOff;
+  forEach(ftys, (ft: Type) -> {
+    let off = @curOff;
+    let w = aggWordCount(mc, ft);
+    if (rcKindOf(mc, ft) != RtkNone) {
+      if (isStackAggTy(mc, ft)) {
+        let fAddr = if (off == 0) baseReg else emitIntBin(fc, IbAdd, baseReg, emitConstI64(fc, off), false);
+        emitRcMarkShellImmortalVal(fc, fAddr, ft)
+      } else {
+        let fv = freshVReg(fc, RcGp);
+        emit(fc, LiLoad(fv, baseReg, off, Lw64));
+        emitRcMarkShellImmortalVal(fc, fv, ft)
+      }
+    };
+    curOff <- off + w * 8
+  })
+}
+
+def lowerGlobalsInitFn(mc: LowerModCtx): Option LirFn =
+  match mc.lmProg.coreGlobals {
+    Nil -> None,
+    globs -> {
+      let fc = newLowerFnCtx(mc, "__sdr_ninit_globals");
+      forEach(globs, (gv: GlobalValDef) -> {
+        let gsym = allocGlobalSlot(mc, gv.gvName, aggWordCount(mc, gv.gvTy) * 8);
+        let initV = lowerTerm(fc, gv.gvInit, Nil);
+        let addr = emitSymAddr(fc, gsym);
+        emitStoreFieldInline(fc, initV, gv.gvTy, addr, 0);
+        emitRcMarkShellImmortalVal(fc, initV, gv.gvTy)
+      });
+      emitTerm(fc, LtRet(None));
+      Some(finishFn(fc, false, Nil, None))
+    },
+  }
+
+def lowerCExportWrapper(mc: LowerModCtx, sidraName: String, cExportSym: String): Option LirFn =
+  match mapGet(mc.lmProg.coreFns, sidraName) {
+    None -> {
+      setLowerErr(mc, "native backend Phase 1: exported function '" + sidraName + "' not found");
+      None
+    },
+    Some(fd) -> {
+      let (paramTys, retTy) = match schemeBody(fd.fnScm) {
+        TyArr(_, _, ps, r) -> (ps, r),
+        _ -> (map(fd.fnParams, (vd: VarDecl) -> schemeBody(vd.vscm)), schemeBody(fd.fnBody.tscm)),
+      };
+      let retKind = classifyCAbiType(mc, retTy);
+      if (!nativeCAbiKindAllowed(retKind, false)) {
+        setLowerErr(mc, "native backend Phase 1: unsupported C export return ABI type in '" + cExportSym + "'");
+        None
+      } else {
+        let fc = newLowerFnCtx(mc, cExportSym);
+        let cParamsRev: Cell (List (Int, CallArgKind)) = cell Nil;
+        let callArgsRev: Cell (List (Int, RegClass)) = cell Nil;
+        let ok = cell true;
+        forEach(paramTys, (pty: Type) -> {
+          let pk = classifyCAbiType(mc, pty);
+          if (!nativeCAbiKindAllowed(pk, true) || pk == CakBytes || pk == CakForeignPtr) {
+            setLowerErr(mc, "native backend Phase 1: unsupported C export parameter ABI type in '" + cExportSym + "'");
+            ok <- false
+          } else {
+            let cak = callArgKindForCAbi(pk);
+            let rc = callArgRegClass(cak);
+            let pv = freshVReg(fc, rc);
+            cParamsRev <- Cons((pv, cak), @cParamsRev);
+            let sidraArg = match pk {
+              CakString -> emitCStrToSidraStr(fc, pv),
+              CakInt32 -> {
+                let r = freshVReg(fc, RcGp);
+                emit(fc, LiIntUn(r, IuSext32, pv, false));
+                r
+              },
+              CakChar -> {
+                let r = freshVReg(fc, RcGp);
+                emit(fc, LiIntUn(r, IuZext8, pv, false));
+                r
+              },
+              CakBool -> emitIntCmp(fc, IcNe, emitIntBin(fc, IbAnd, pv, emitConstI64(fc, 255), false), emitConstI64(fc, 0), false),
+              _ -> pv,
+            };
+            callArgsRev <- Cons((sidraArg, rc), @callArgsRev)
+          }
+        });
+        if (!@ok) None
+        else {
+          let targetSym = allocUniqueFnSym(mc, sidraName);
+          let callArgs = listRev(@callArgsRev);
+          let retRcOpt = match retKind {
+            CakVoid -> None,
+            CakFloat64 -> Some(RcFp64),
+            CakFloat32 -> Some(RcFp32),
+            _ -> Some(RcGp),
+          };
+          match retRcOpt {
+            None -> {
+              emitVoidCall(fc, targetSym, callArgs);
+              emitTerm(fc, LtRet(None))
+            },
+            Some(rc) -> {
+              let rv = emitCall(fc, targetSym, callArgs, rc);
+              let cRet = match retKind {
+                CakString -> emitSidraStrToCStr(fc, rv),
+                _ -> rv,
+              };
+              emitTerm(fc, LtRet(Some((cRet, rc))))
+            },
+          };
+          Some(finishFnEx(fc, true, listRev(@cParamsRev), true, retRcOpt))
+        }
+      }
+    },
+  }
+
+def sortCtorsByPriority(ctors: List (String, Int)): List (String, Int) = {
+  let v: Vec (String, Int) = vecNew();
+  forEach(ctors, c -> vecPush(v, c));
+  let n = vecLen(v);
+  for (i = 1) {
+    if (i < n) {
+      let key = vecGetOr(v, i, ("", 0));
+      let (_, kp) = key;
+      let j = cell (i - 1);
+      for () {
+        if (@j >= 0) {
+          let cur = vecGetOr(v, @j, ("", 0));
+          let (_, cp) = cur;
+          if (cp > kp) {
+            vecSet(v, @j + 1, cur);
+            j <- @j - 1;
+            continue()
+          }
+        }
+      };
+      vecSet(v, @j + 1, key);
+      continue(i + 1)
+    }
+  };
+  vecToList(v)
+}
+
+def emitCMainEntry(
+  mc: LowerModCtx,
+  mainFd: FunDef,
+  descTableSymOpt: Option (String, Int),
+  hasGlobalsInit: Bool
+): LirFn = {
   let fc = newLowerFnCtx(mc, "main");
   let argcReg = freshVReg(fc, RcGp);
   let argvReg = freshVReg(fc, RcGp);
@@ -2708,7 +3409,7 @@ def emitCMainEntry(mc: LowerModCtx, mainFd: FunDef, descTableSymOpt: Option (Str
   // 1. Initialize CLI args in runtime
   emitVoidCall(fc, "sdr_set_args", [(argcReg, RcGp), (argvReg, RcGp)]);
 
-  // 2. Register static RC descriptor table if any custom descriptors exist
+  // 2. Register static RC descriptor table BEFORE running global initializers & ctors!
   match descTableSymOpt {
     Some((tblSym, nDescs)) -> {
       let tblPtr = emitSymAddr(fc, tblSym);
@@ -2718,56 +3419,90 @@ def emitCMainEntry(mc: LowerModCtx, mainFd: FunDef, descTableSymOpt: Option (Str
     None -> (),
   };
 
-  // 3. Initialize top-level globals in dependency order
-  forEach(mc.lmProg.coreGlobals, (gv: GlobalValDef) -> {
-    let gsym = allocGlobalSlot(mc, gv.gvName);
-    let initV = lowerTerm(fc, gv.gvInit, Nil);
-    let addr = emitSymAddr(fc, gsym);
-    emit(fc, LiStore(initV, addr, 0, slotLoadWidthOfTy(mc, gv.gvTy)));
-    match rcKindOf(mc, gv.gvTy) {
-      RtkHeapPtr(_, _) -> emitVoidCall(fc, "rc_mark_immortal", [(initV, RcGp)]),
-      _ -> (),
-    }
-  });
+  // 3. Run top-level global initializers
+  if (hasGlobalsInit) emitVoidCall(fc, "__sdr_ninit_globals", Nil);
 
-  // 4. Invoke Sidra `main` and compute exit code
+  // 4. Run `extern init` constructors sorted by priority
+  forEach(sortCtorsByPriority(mc.lmProg.coreCtors), ((fnName, _prio)) ->
+    match mapGet(mc.lmProg.coreFns, fnName) {
+      Some(_) -> emitVoidCall(fc, allocUniqueFnSym(mc, fnName), Nil),
+      None -> (),
+    }
+  );
+
+  // 5. Invoke Sidra `main` and map Void / Int / Result / Option to process exit code
   let mainSym = allocUniqueFnSym(mc, mainFd.fnName);
   let mainRetTy = match schemeBody(mainFd.fnScm) {
     TyArr(_, _, _, r) -> r,
     _ -> schemeBody(mainFd.fnBody.tscm),
   };
+  let callMainVal = () ->
+    if (isStackAggTy(mc, mainRetTy)) {
+      let sret = emitStackSlotAddr(fc, aggWordCount(mc, mainRetTy) * 8);
+      emitVoidCall(fc, mainSym, [(sret, RcGp)]);
+      sret
+    } else match retClassOfTy(mc, mainRetTy) {
+      None -> { emitVoidCall(fc, mainSym, Nil); emitConstI64(fc, 0) },
+      Some(rc) -> emitCall(fc, mainSym, Nil, rc),
+    };
+
+  let sp = emptySpan();
   let exitCodeReg = match mainRetTy {
-    TyCon("Int") -> emitCall(fc, mainSym, Nil, RcGp),
+    TyCon("Int") -> callMainVal(),
     TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
-      let rv = emitCall(fc, mainSym, Nil, RcGp);
-      let okBlk = newBlock(fc);
-      let errBlk = newBlock(fc);
-      let mergeBlk = newBlock(fc);
+      let rv = callMainVal();
       let rcOut = freshVReg(fc, RcGp);
-      let tagReg = freshVReg(fc, RcGp);
-      emit(fc, LiLoad(tagReg, rv, 0, Lw64));
-      let isOk = emitIntCmp(fc, IcEq, tagReg, emitConstI64(fc, 0), false);
-      emitTerm(fc, LtBranch(isOk, okBlk, errBlk));
-      setBlock(fc, okBlk);
+      let mergeBlk = newBlock(fc);
+      let errArmBlk = newBlock(fc);
+      // Arm 1: Ok(_) -> 0
+      let _ = emitPatCheckAndBind(fc, rv, mainRetTy, PatCtor("std.result.Ok", [PatWild]), Nil, errArmBlk);
       emit(fc, LiConstI64(rcOut, 0));
       emitTerm(fc, LtJump(mergeBlk));
-      setBlock(fc, errBlk);
+      // Arm 2: Err(e) -> report err & exit 1
+      setBlock(fc, errArmBlk);
+      let failBlk = newBlock(fc);
+      let errLocs = emitPatCheckAndBind(fc, rv, mainRetTy, PatCtor("std.result.Err", [PatVar(".main_err", sp)]), Nil, failBlk);
       let errMsg = match errTy {
-        TyCon("String") -> {
-          let s = freshVReg(fc, RcGp);
-          emit(fc, LiLoad(s, rv, 8, Lw64));
-          s
+        TyCon("String") -> match lookupLocal(errLocs, ".main_err") {
+          Some((er, _)) -> er,
+          None -> emitSymAddr(fc, internStringLit(mc, "main returned Err")),
         },
         _ -> emitSymAddr(fc, internStringLit(mc, "main returned Err")),
       };
       emitVoidCall(fc, "sdr_main_report_err_len", [(errMsg, RcGp)]);
       emit(fc, LiConstI64(rcOut, 1));
       emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, failBlk);
+      emitVoidCall(fc, "sdr_match_fail", Nil);
+      emitTerm(fc, LtUnreachable);
+      setBlock(fc, mergeBlk);
+      rcOut
+    },
+    TyComp(TyCon("std.option.Option"), _) -> {
+      let rv = callMainVal();
+      let rcOut = freshVReg(fc, RcGp);
+      let mergeBlk = newBlock(fc);
+      let noneArmBlk = newBlock(fc);
+      // Arm 1: Some(_) -> 0
+      let _ = emitPatCheckAndBind(fc, rv, mainRetTy, PatCtor("std.option.Some", [PatWild]), Nil, noneArmBlk);
+      emit(fc, LiConstI64(rcOut, 0));
+      emitTerm(fc, LtJump(mergeBlk));
+      // Arm 2: None -> report "main returned None" & exit 1
+      setBlock(fc, noneArmBlk);
+      let failBlk = newBlock(fc);
+      let _ = emitPatCheckAndBind(fc, rv, mainRetTy, PatCtor("std.option.None", Nil), Nil, failBlk);
+      let msg = emitSymAddr(fc, internStringLit(mc, "main returned None"));
+      emitVoidCall(fc, "sdr_main_report_err_len", [(msg, RcGp)]);
+      emit(fc, LiConstI64(rcOut, 1));
+      emitTerm(fc, LtJump(mergeBlk));
+      setBlock(fc, failBlk);
+      emitVoidCall(fc, "sdr_match_fail", Nil);
+      emitTerm(fc, LtUnreachable);
       setBlock(fc, mergeBlk);
       rcOut
     },
     _ -> {
-      emitVoidCall(fc, mainSym, Nil);
+      let _ = callMainVal();
       emitConstI64(fc, 0)
     },
   };
@@ -2800,16 +3535,16 @@ pub def lowerCoreToLir(prog: CoreProgram): Result LirModule String = {
     lmErr: cell None,
   };
 
-  // Pre-register global variable slots and types
+  // 1. Pre-register global variable slots (sized for inline stack aggregates!) and types
   forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
-    let _ = allocGlobalSlot(mc, gv.gvName);
+    let _ = allocGlobalSlot(mc, gv.gvName, aggWordCount(mc, gv.gvTy) * 8);
     mapInsert(mc.lmGlobalTyMap, gv.gvName, gv.gvTy)
   });
 
-  // Pre-allocate unique symbols for all functions
+  // 2. Pre-allocate unique symbols for all functions
   forEach(prog.coreFnNames, fnm -> { let _ = allocUniqueFnSym(mc, fnm); () });
 
-  // Lower every Core function to LIR
+  // 3. Lower every Core function to LIR
   let fnsRev: Cell (List LirFn) = cell Nil;
   forEach(prog.coreFnNames, fnm ->
     match mapGet(prog.coreFns, fnm) {
@@ -2818,25 +3553,39 @@ pub def lowerCoreToLir(prog: CoreProgram): Result LirModule String = {
     }
   );
 
-  // Build static RC descriptor table if any custom descriptors were generated
+  // 4. Lower top-level global initializers BEFORE snapshotting RC descriptors!
+  let hasGlobalsInit = match lowerGlobalsInitFn(mc) {
+    Some(gfn) -> { fnsRev <- Cons(gfn, @fnsRev); true },
+    None -> false,
+  };
+
+  // 5. Emit C-exported wrappers for `pub extern` symbols
+  forEach(prog.coreCExports, ((sidraFn, cSym)) ->
+    match lowerCExportWrapper(mc, sidraFn, cSym) {
+      Some(wfn) -> fnsRev <- Cons(wfn, @fnsRev),
+      None -> (),
+    }
+  );
+
+  // 6. Build static RC descriptor table (now includes all descriptors from functions + globals!)
   let descs = listRev(@mc.lmRcDescsRev);
   let descTableOpt = match descs {
     Nil -> None,
     _ -> {
-      let tblSym = "L_sdr_rc_desc_table";
+      let tblSym = "L$sdr_rc_desc_table";
       let entries = map(descs, (e: NativeDescEntry) -> (e.ndeDropSym, e.ndeVisitSym, e.ndeBytes));
       mc.lmDataRev <- Cons(LdiRcDescTable(tblSym, entries), @mc.lmDataRev);
       Some((tblSym, len(descs)))
     },
   };
 
-  // Emit C `main(argc, argv)` entry point
+  // 7. Emit C `main(argc, argv)` entry point
   let mainFdOpt = match mapGet(prog.coreFns, "main") {
     Some(fd) -> Some(fd),
     None -> mapGet(prog.coreFns, "$root.main"),
   };
   match mainFdOpt {
-    Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mc, mfd, descTableOpt), @fnsRev),
+    Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mc, mfd, descTableOpt, hasGlobalsInit), @fnsRev),
     None -> setLowerErr(mc, "native backend Phase 1 requires a 'main' entry function"),
   };
 
