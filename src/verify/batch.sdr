@@ -16,25 +16,27 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.control.{forEach, len, map}
+use std.control.{forEach, len, map, all}
 use std.list.{listRev, listAppend}
 use std.str.{strTrim, strStartsWith, strEndsWith, strJoin, intToStr}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.sha256.sha256Hex
 use std.codec.{Value, VBool, VStr, VInt as JsonVInt, VArr, VObj}
 use json.stringify as jsonStringify
 use sys.fs.readFile
 use sys.io.eprintLn
 use sys.time.monotonicMs
+use host_ffi.hostLstatMeta
 use core.CoreProgram
 use builtins.{isFreestandingMode, setFreestandingMode}
-use diag.{diagClearErrors, diagTakeDeniedErrors}
+use diag.{diagClearErrors, diagTakeDeniedErrors, diagResetToCliLints, diagGetFile}
 use fast_hash.fastHash128Hex
 use par_pool.setParLongLivedSession
 use loader.{
-    loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays,
-    loaderSetParsedModCache, loaderClearParsedModCache
+    loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays, loaderHasOverlayForPath,
+    overlayFileExists, loaderSetParsedModCache, loaderClearParsedModCache,
+    loaderLastLoadedFileIds, loaderLastSnapMeta, loaderNegativeProbes
 }
 use verify.verifyCoreProgramWithOptionsJsonSink
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
@@ -43,7 +45,9 @@ use verify.solver.session.{SolverSession, solverSession}
 use verify.batch_kernel.{
     VerifyBatchSource, VbsEmpty, VbsStdinManifest, VbsManifestFile, VbsFileList,
     VerifyBatchTally, classifyVerifyBatchSource, emptyVerifyBatchTally,
-    stepVerifyBatchTally, verifyBatchAllOk, verifyBatchExitCode, canReuseVerifyCoreCache
+    stepVerifyBatchTally, verifyBatchAllOk, verifyBatchExitCode,
+    WorkingSourceOrigin, WsoWorkingOverlay, WsoDiskFresh,
+    selectReplacementBaseOrigin, canReuseDiskBaseSource, canReuseVerifyCoreCache
 }
 use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr, jsonIsObj}
 
@@ -119,26 +123,39 @@ pub data VerifyBatchJob {
     vbjReplacements: List VerifyReplaceSpec,
 }
 
-pub data LoadedVerifyCore {
-    lvcCore: CoreProgram,
-    lvcTargetLabel: String,
-    lvcScopeDirs: List String,
-    lvcProjectRootOpt: Option String,
-    lvcDetachedFileIds: List Int,
-    lvcCanonTarget: String,
-    lvcLoaderMode: String,
-    lvcPkgSig: String,
-    lvcWiringDiscovery: Bool,
+pub data PreparedVerifyLoad {
+    pvlTargetLabel: String,
+    pvlScopeDirs: List String,
+    pvlProjectRootOpt: Option String,
+    pvlLoadKey: String,
+    pvlEffectiveGraphSig: String,
+    pvlLintPolicyFp: String,
+    pvlManifestPaths: List String,
+    pvlLoadThunk: () -> Result (CoreProgram, List Int) String,
+}
+
+data DepFileSnap {
+    dfsPath: String,
+    dfsKind: Int,
+    dfsSize: Int,
+    dfsMtime: Int,
+}
+
+data CachedDiskSource {
+    cdsSize: Int,
+    cdsMtime: Int,
+    cdsContent: String,
 }
 
 data CachedVerifyCore {
-    cvcCanonTarget: String,
-    cvcLoaderMode: String,
-    cvcFreestanding: Bool,
-    cvcPkgSig: String,
+    cvcLoadKey: String,
+    cvcEffectiveGraphSig: String,
+    cvcLintPolicyFp: String,
     cvcOverlaySig: String,
-    cvcWiringDiscovery: Bool,
-    cvcLoaded: LoadedVerifyCore,
+    cvcCore: CoreProgram,
+    cvcDetachedFileIds: List Int,
+    cvcDepSnaps: List DepFileSnap,
+    cvcNegProbes: List String,
 }
 
 // ============================================================================
@@ -593,101 +610,156 @@ def parseManifestText(rawText: String, defs: VerifyBatchDefaults): Result (List 
 }
 
 // ============================================================================
-// Overlay Materialization & Core Cache Fingerprinting
+// Overlay Materialization, Disk Freshness & Core Cache Fingerprinting
 // ============================================================================
+
+def insertSortedStr(xs: List String, s: String): List String = match xs {
+    Nil -> [s],
+    Cons(h, t) ->
+        if (s < h) Cons(s, xs)
+        else if (s == h) xs
+        else Cons(h, insertSortedStr(t, s)),
+}
+
+def readDiskBaseFresh(
+    cp: String,
+    rawPath: String,
+    baseSourceCache: Map String CachedDiskSource
+): Result String String = {
+    let (kind, sz, mtime) = hostLstatMeta(cp);
+    match mapGet(baseSourceCache, cp) {
+        Some(ent) if (canReuseDiskBaseSource(kind, sz, mtime, ent.cdsSize, ent.cdsMtime)) ->
+            Ok(ent.cdsContent),
+        _ -> match readFile(cp) {
+            Ok(s) -> {
+                if (kind == 1 && sz >= 0) {
+                    mapInsert(baseSourceCache, cp, CachedDiskSource {
+                        cdsSize: sz,
+                        cdsMtime: mtime,
+                        cdsContent: s,
+                    })
+                };
+                Ok(s)
+            },
+            Err(e) -> Err(f"failed to read replacement base file '{rawPath}': {e}"),
+        },
+    }
+}
 
 def applyJobOverlays(
     job: VerifyBatchJob,
-    baseSourceCache: Map String String
+    baseSourceCache: Map String CachedDiskSource
 ): Result String String = {
-    let sigBuf = bytesNew();
+    let workingSrc: Map String String = mapNew();
+    let touchedPaths: Cell (List String) = cell Nil;
     let errMsg = cell "";
 
-    // 1. Apply explicit full-content overlays
+    // 1. Seed per-canonical-path working source map with explicit overlays.
     forEach(job.vbjOverlays, (ov: VerifyOverlaySpec) ->
         if (@errMsg == "") {
             let cp = loaderCanonicalPath(ov.vosPath);
-            loaderSetOverlay(cp, ov.vosContent);
-            bytesPushStr(sigBuf, "O:");
-            bytesPushStr(sigBuf, cp);
-            bytesPushByte(sigBuf, 61);
-            bytesPushStr(sigBuf, fastHash128Hex(ov.vosContent));
-            bytesPushByte(sigBuf, 10)
+            touchedPaths <- insertSortedStr(@touchedPaths, cp);
+            mapInsert(workingSrc, cp, ov.vosContent)
         }
     );
 
-    // 2. Apply exact single-occurrence in-memory replacements (reusing cached disk base file)
-    let workingMut: Map String String = mapNew();
-    let mutOrderRev: Cell (List String) = cell Nil;
+    // 2. Apply exact single-occurrence replacements in order against the working source
+    //    (preserving any earlier overlay or replacement on the same path, and validating
+    //    `(size, mtime)` before reusing any cached disk base file).
     forEach(job.vbjReplacements, (rep: VerifyReplaceSpec) ->
         if (@errMsg == "") {
             let cp = loaderCanonicalPath(rep.vrsPath);
-            let curSrcRes = match mapGet(workingMut, cp) {
-                Some(s) -> Ok(s),
-                None -> match mapGet(baseSourceCache, cp) {
+            let existingOpt = mapGet(workingSrc, cp);
+            let hasWorking = match existingOpt { Some(_) -> true, None -> false };
+            let curSrcRes = match selectReplacementBaseOrigin(hasWorking) {
+                WsoWorkingOverlay -> match existingOpt {
                     Some(s) -> Ok(s),
-                    None -> match readFile(cp) {
-                        Ok(s) -> {
-                            mapInsert(baseSourceCache, cp, s);
-                            Ok(s)
-                        },
-                        Err(e) -> Err(f"failed to read replacement base file '{rep.vrsPath}': {e}"),
-                    },
+                    None -> Err(f"internal error: missing working overlay for '{rep.vrsPath}'"),
                 },
+                WsoDiskFresh -> readDiskBaseFresh(cp, rep.vrsPath, baseSourceCache),
             };
             match curSrcRes {
                 Err(e) -> errMsg <- e,
                 Ok(src) -> match replaceOnceExact(src, rep.vrsOld, rep.vrsNew) {
                     Err(e) -> errMsg <- f"replacement on '{rep.vrsPath}': {e}",
                     Ok(mutated) -> {
-                        if (match mapGet(workingMut, cp) { None -> true, Some(_) -> false }) {
-                            mutOrderRev <- Cons(cp, @mutOrderRev)
-                        };
-                        mapInsert(workingMut, cp, mutated)
+                        touchedPaths <- insertSortedStr(@touchedPaths, cp);
+                        mapInsert(workingSrc, cp, mutated)
                     },
                 },
             }
         }
     );
-    forEach(listRev(@mutOrderRev), cp ->
-        match mapGet(workingMut, cp) {
-            Some(mutated) -> {
-                loaderSetOverlay(cp, mutated);
-                bytesPushStr(sigBuf, "R:");
-                bytesPushStr(sigBuf, cp);
-                bytesPushByte(sigBuf, 61);
-                bytesPushStr(sigBuf, fastHash128Hex(mutated));
-                bytesPushByte(sigBuf, 10)
-            },
-            None -> (),
-        }
-    );
 
+    // 3. Publish overlays atomically only after all overlays & replacements succeed.
     if (@errMsg != "") Err(@errMsg)
     else {
+        let sigBuf = bytesNew();
+        forEach(@touchedPaths, cp ->
+            match mapGet(workingSrc, cp) {
+                Some(finalSrc) -> {
+                    loaderSetOverlay(cp, finalSrc);
+                    bytesPushStr(sigBuf, "M:");
+                    bytesPushStr(sigBuf, cp);
+                    bytesPushByte(sigBuf, 61);
+                    bytesPushStr(sigBuf, fastHash128Hex(finalSrc));
+                    bytesPushByte(sigBuf, 10)
+                },
+                None -> (),
+            }
+        );
         let rawSig = bytesToString(sigBuf);
         Ok(if (rawSig == "") "none" else sha256Hex(rawSig))
     }
 }
 
-def computeJobPkgSig(job: VerifyBatchJob): String = {
-    let b = bytesNew();
-    bytesPushStr(b, if (job.vbjNoProject) "np=1;" else "np=0;");
-    match job.vbjSrcRootOpt {
-        Some(sr) -> { bytesPushStr(b, "sr="); bytesPushStr(b, sr); bytesPushByte(b, 59) },
-        None -> bytesPushStr(b, "sr=none;"),
+def snapshotLoadedDiskFiles(manifestPaths: List String): List DepFileSnap = {
+    let seen: Map String Bool = mapNew();
+    let rev: Cell (List DepFileSnap) = cell Nil;
+    let recordPath = (rawPath: String) ->
+        if (strLen(rawPath) > 0 && !strStartsWith(rawPath, "<")) {
+            let cp = loaderCanonicalPath(rawPath);
+            if (!mapContains(seen, cp) && !loaderHasOverlayForPath(cp)) {
+                mapInsert(seen, cp, true);
+                let (kind, sz, mtime) = hostLstatMeta(cp);
+                rev <- Cons(DepFileSnap {
+                    dfsPath: cp,
+                    dfsKind: kind,
+                    dfsSize: sz,
+                    dfsMtime: mtime,
+                }, @rev)
+            }
+        };
+    forEach(loaderLastLoadedFileIds(), fid ->
+        match diagGetFile(fid) {
+            Some(sf) -> recordPath(sf.sfPath),
+            None -> (),
+        }
+    );
+    match loaderLastSnapMeta() {
+        Some(lsm) -> forEach(lsm.lsmMods, ms ->
+            match diagGetFile(ms.lmsFileId) {
+                Some(sf) -> recordPath(sf.sfPath),
+                None -> (),
+            }
+        ),
+        None -> (),
     };
-    forEach(job.vbjPkgFlags, ((pid, pdir)) -> {
-        bytesPushStr(b, "pkg="); bytesPushStr(b, pid); bytesPushByte(b, 61); bytesPushStr(b, pdir); bytesPushByte(b, 59)
-    });
-    forEach(job.vbjDepFlags, ((fid, al, tid)) -> {
-        bytesPushStr(b, "dep="); bytesPushStr(b, fid); bytesPushByte(b, 58); bytesPushStr(b, al); bytesPushByte(b, 61); bytesPushStr(b, tid); bytesPushByte(b, 59)
-    });
-    forEach(job.vbjLibPaths, lp -> {
-        bytesPushStr(b, "lib="); bytesPushStr(b, lp); bytesPushByte(b, 59)
-    });
-    bytesToString(b)
+    forEach(manifestPaths, mp -> recordPath(mp));
+    listRev(@rev)
 }
+
+def allDepFilesFresh(snaps: List DepFileSnap): Bool =
+    all(snaps, (snap: DepFileSnap) ->
+        !loaderHasOverlayForPath(snap.dfsPath)
+        && {
+            let (kind, sz, mtime) = hostLstatMeta(snap.dfsPath);
+            kind == snap.dfsKind && sz == snap.dfsSize && mtime == snap.dfsMtime
+        }
+    )
+
+def allNegProbesStillAbsent(probes: List String): Bool =
+    all(probes, p -> !overlayFileExists(p))
 
 def formatBatchItemErrorJson(file: String, msg: String): String =
     jsonStringify(VObj([
@@ -718,15 +790,14 @@ def formatBatchResultWrapper(idx: Int, jobId: String, file: String, exitCode: In
 // ============================================================================
 
 /// Execute `sidra verify --batch` over positional CLI targets (file list, `.jsonl` manifest,
-/// or `-` for stdin JSONL) using shared pre-warmed stdlib `.sdri`, shared parsed-module
-/// memory cache, shared `CoreProgram` cache, and shared `SolverSession`s.
+/// or `-` for stdin JSONL) using shared lazily decoded stdlib `.sdri`, shared parsed-module
+/// memory cache, freshness-validated `CoreProgram` cache, and shared `SolverSession`s.
 pub def runVerifyBatch(
     rawArgs: List String,
     defs: VerifyBatchDefaults,
     readStdinFn: () -> Result String String,
     resolveSolverFn: Option String -> (String, Option String),
-    describeJobLoadKeyFn: VerifyBatchJob -> (String, String, Bool),
-    loadCoreForJobFn: VerifyBatchJob -> Result LoadedVerifyCore String
+    prepareLoadFn: (VerifyBatchJob, String) -> Result PreparedVerifyLoad String
 ): Result Int String = {
     let nArgs = len(rawArgs);
     let firstArg = match rawArgs { Cons(h, _) -> h, Nil -> "" };
@@ -757,10 +828,11 @@ pub def runVerifyBatch(
         loaderClearAllOverlays();
         loaderClearParsedModCache();
         loaderSetParsedModCache(false);
+        diagResetToCliLints();
         setFreestandingMode(origFreestanding)
     };
 
-    let baseSourceCache: Map String String = mapNew();
+    let baseSourceCache: Map String CachedDiskSource = mapNew();
     let coreCache: Map String CachedVerifyCore = mapNew();
     let solverSessions: Map String SolverSession = mapNew();
 
@@ -795,11 +867,13 @@ pub def runVerifyBatch(
         let (itemCode, itemJsonRaw) = {
             diagClearErrors();
             let _ = diagTakeDeniedErrors();
+            diagResetToCliLints();
             loaderClearAllOverlays();
             setFreestandingMode(job.vbjFreestanding);
             defer {
                 loaderClearAllOverlays();
                 setFreestandingMode(origFreestanding);
+                diagResetToCliLints();
                 diagClearErrors();
                 let _ = diagTakeDeniedErrors();
                 ()
@@ -810,82 +884,87 @@ pub def runVerifyBatch(
                     if (!defs.vbdJson) eprintLn("error: " + ovErr);
                     (1, formatBatchItemErrorJson(job.vbjTarget, ovErr))
                 },
-                Ok(overlaySig) -> {
-                    let (canonTarget, loaderMode, wiringDiscovery) = describeJobLoadKeyFn(job);
-                    let pkgSig = computeJobPkgSig(job);
-                    let cacheKey = canonTarget + "\n" + loaderMode + "\n" + (if (job.vbjFreestanding) "1" else "0") + "\n" + pkgSig + "\n" + overlaySig + "\n" + (if (wiringDiscovery) "1" else "0");
-
-                    let loadedRes = match mapGet(coreCache, cacheKey) {
-                        Some(ent) if (canReuseVerifyCoreCache(
-                            ent.cvcCanonTarget == canonTarget,
-                            ent.cvcLoaderMode == loaderMode,
-                            ent.cvcFreestanding == job.vbjFreestanding,
-                            ent.cvcPkgSig == pkgSig,
-                            ent.cvcOverlaySig == overlaySig,
-                            ent.cvcWiringDiscovery == wiringDiscovery
-                        )) -> Ok(ent.cvcLoaded),
-                        _ -> match loadCoreForJobFn(job) {
-                            Err(e) -> Err(e),
-                            Ok(lvc) -> {
-                                mapInsert(coreCache, cacheKey, CachedVerifyCore {
-                                    cvcCanonTarget: canonTarget,
-                                    cvcLoaderMode: loaderMode,
-                                    cvcFreestanding: job.vbjFreestanding,
-                                    cvcPkgSig: pkgSig,
-                                    cvcOverlaySig: overlaySig,
-                                    cvcWiringDiscovery: wiringDiscovery,
-                                    cvcLoaded: lvc,
-                                });
-                                Ok(lvc)
+                Ok(overlaySig) -> match prepareLoadFn(job, overlaySig) {
+                    Err(prepErr) -> {
+                        if (!defs.vbdJson) eprintLn("error: " + prepErr);
+                        (1, formatBatchItemErrorJson(job.vbjTarget, prepErr))
+                    },
+                    Ok(plan) -> {
+                        let loadedRes = match mapGet(coreCache, plan.pvlLoadKey) {
+                            Some(ent) if (canReuseVerifyCoreCache(
+                                ent.cvcLoadKey == plan.pvlLoadKey,
+                                ent.cvcEffectiveGraphSig == plan.pvlEffectiveGraphSig,
+                                ent.cvcLintPolicyFp == plan.pvlLintPolicyFp,
+                                ent.cvcOverlaySig == overlaySig,
+                                allDepFilesFresh(ent.cvcDepSnaps),
+                                allNegProbesStillAbsent(ent.cvcNegProbes)
+                            )) -> Ok((ent.cvcCore, ent.cvcDetachedFileIds)),
+                            _ -> match (plan.pvlLoadThunk)() {
+                                Err(e) -> Err(e),
+                                Ok((coreProg, detachedFids)) -> {
+                                    let depSnaps = snapshotLoadedDiskFiles(plan.pvlManifestPaths);
+                                    let negProbes = loaderNegativeProbes();
+                                    mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
+                                        cvcLoadKey: plan.pvlLoadKey,
+                                        cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
+                                        cvcLintPolicyFp: plan.pvlLintPolicyFp,
+                                        cvcOverlaySig: overlaySig,
+                                        cvcCore: coreProg,
+                                        cvcDetachedFileIds: detachedFids,
+                                        cvcDepSnaps: depSnaps,
+                                        cvcNegProbes: negProbes,
+                                    });
+                                    Ok((coreProg, detachedFids))
+                                },
                             },
-                        },
-                    };
+                        };
 
-                    match loadedRes {
-                        Err(loadErr) -> {
-                            if (!defs.vbdJson) eprintLn("error: " + loadErr);
-                            (1, formatBatchItemErrorJson(job.vbjTarget, loadErr))
-                        },
-                        Ok(lvc) -> {
-                            let session = getOrCreateSession(job.vbjSolverOpt, job.vbjNoCache);
-                            session.cachedHits <- 0;
-                            session.solvedFresh <- 0;
-                            let effSteps =
-                                if (job.vbjInduction && !job.vbjStepsExplicit) 1
-                                else job.vbjSteps;
-                            let floatModel = if (job.vbjFloatModel == "real") FmReal else FmIeee;
-                            let wopts = VerifyWiringOpts {
-                                vwoCheckWired: job.vbjCheckWired,
-                                vwoAllowPubUnwired: job.vbjAllowPubUnwired,
-                                vwoAllowUnwiredFns: job.vbjAllowUnwired,
-                                vwoProjectRoot: lvc.lvcProjectRootOpt,
-                                vwoDetachedFileIds: lvc.lvcDetachedFileIds,
-                            };
-                            let jsonSink: Cell (List String) = cell Nil;
-                            let sinkOpt = if (defs.vbdJson) Some(jsonSink) else None;
-                            match verifyCoreProgramWithOptionsJsonSink(
-                                lvc.lvcCore, lvc.lvcTargetLabel, lvc.lvcScopeDirs,
-                                defs.vbdJson, sinkOpt, session, job.vbjTimeoutMs,
-                                !job.vbjNoImplicit, job.vbjFns, job.vbjAll,
-                                job.vbjProtocol, effSteps, job.vbjStepsExplicit,
-                                job.vbjInduction, !job.vbjNoVacuity,
-                                floatModel, job.vbjBoundAdt, job.vbjEquivs,
-                                wopts
-                            ) {
-                                Err(vErr) -> {
-                                    if (!defs.vbdJson) eprintLn("error: " + vErr);
-                                    (1, formatBatchItemErrorJson(job.vbjTarget, vErr))
-                                },
-                                Ok(rc) -> {
-                                    let captured = match listRev(@jsonSink) {
-                                        Cons(h, _) -> h,
-                                        Nil -> formatBatchItemErrorJson(job.vbjTarget, "verify produced no JSON output"),
-                                    };
-                                    (rc, captured)
-                                },
-                            }
-                        },
-                    }
+                        match loadedRes {
+                            Err(loadErr) -> {
+                                if (!defs.vbdJson) eprintLn("error: " + loadErr);
+                                (1, formatBatchItemErrorJson(plan.pvlTargetLabel, loadErr))
+                            },
+                            Ok((coreProg, detachedFids)) -> {
+                                let session = getOrCreateSession(job.vbjSolverOpt, job.vbjNoCache);
+                                session.cachedHits <- 0;
+                                session.solvedFresh <- 0;
+                                let effSteps =
+                                    if (job.vbjInduction && !job.vbjStepsExplicit) 1
+                                    else job.vbjSteps;
+                                let floatModel = if (job.vbjFloatModel == "real") FmReal else FmIeee;
+                                let wopts = VerifyWiringOpts {
+                                    vwoCheckWired: job.vbjCheckWired,
+                                    vwoAllowPubUnwired: job.vbjAllowPubUnwired,
+                                    vwoAllowUnwiredFns: job.vbjAllowUnwired,
+                                    vwoProjectRoot: plan.pvlProjectRootOpt,
+                                    vwoDetachedFileIds: detachedFids,
+                                };
+                                let jsonSink: Cell (List String) = cell Nil;
+                                let sinkOpt = if (defs.vbdJson) Some(jsonSink) else None;
+                                match verifyCoreProgramWithOptionsJsonSink(
+                                    coreProg, plan.pvlTargetLabel, plan.pvlScopeDirs,
+                                    defs.vbdJson, sinkOpt, session, job.vbjTimeoutMs,
+                                    !job.vbjNoImplicit, job.vbjFns, job.vbjAll,
+                                    job.vbjProtocol, effSteps, job.vbjStepsExplicit,
+                                    job.vbjInduction, !job.vbjNoVacuity,
+                                    floatModel, job.vbjBoundAdt, job.vbjEquivs,
+                                    wopts
+                                ) {
+                                    Err(vErr) -> {
+                                        if (!defs.vbdJson) eprintLn("error: " + vErr);
+                                        (1, formatBatchItemErrorJson(plan.pvlTargetLabel, vErr))
+                                    },
+                                    Ok(rc) -> {
+                                        let captured = match listRev(@jsonSink) {
+                                            Cons(h, _) -> h,
+                                            Nil -> formatBatchItemErrorJson(plan.pvlTargetLabel, "verify produced no JSON output"),
+                                        };
+                                        (rc, captured)
+                                    },
+                                }
+                            },
+                        }
+                    },
                 },
             }
         };

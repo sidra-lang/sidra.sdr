@@ -114,7 +114,7 @@ use verify.{verifyCoreProgramWithOptions, verifyCoreProgramWithOptionsJsonSink, 
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
 use verify.wiring.{VerifyWiringOpts, checkWiredConflictError}
 use verify.wiring.kernels.{verifyShouldSkipDiscoveryDir}
-use verify.batch.{VerifyBatchDefaults, VerifyBatchJob, LoadedVerifyCore, runVerifyBatch}
+use verify.batch.{VerifyBatchDefaults, VerifyBatchJob, PreparedVerifyLoad, runVerifyBatch}
 use compiletest.{cmdCompiletest, printCompiletestUsage}
 use diag.{
   isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings,
@@ -2396,35 +2396,121 @@ def runVerifyTarget(opts: CliOpts, noProjMsg: String): Result Int String = {
   }
 }
 
-def loadVerifyCoreFromDefs(
-  rawDefs: List ast.Def,
-  targetLabel: String,
-  scopeDirs: List String,
-  projectRootOpt: Option String,
-  detachedFileIds: List Int,
-  canonTarget: String,
-  loaderMode: String,
-  wiringDiscovery: Bool
-): Result LoadedVerifyCore String = {
+def inferAndLowerVerifyCore(rawDefs: List ast.Def): Result CoreProgram String = {
   let inf = inferProgram(rawDefs)?;
   let coreProg = lowerToCoreMode(inf, "keep")?;
   if (isFreestandingMode()) {
     validateFreestandingCoreLayouts(coreProg, 8)?
   };
-  Ok(LoadedVerifyCore {
-    lvcCore: coreProg,
-    lvcTargetLabel: targetLabel,
-    lvcScopeDirs: scopeDirs,
-    lvcProjectRootOpt: projectRootOpt,
-    lvcDetachedFileIds: detachedFileIds,
-    lvcCanonTarget: canonTarget,
-    lvcLoaderMode: loaderMode,
-    lvcPkgSig: "",
-    lvcWiringDiscovery: wiringDiscovery,
-  })
+  Ok(coreProg)
 }
 
-def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result LoadedVerifyCore String = {
+def appendPkgSpecSig(b: std.bytes.Bytes, p: PkgSpec): Void = {
+  bytesPushStr(b, "P(");
+  bytesPushStr(b, p.entryLibraryId);
+  bytesPushByte(b, 124);
+  bytesPushStr(b, p.pkgId);
+  bytesPushByte(b, 124);
+  bytesPushStr(b, p.pkgName);
+  bytesPushStr(b, "|roots=");
+  forEach(p.srcRoots, sr -> {
+    bytesPushStr(b, resolvePreservingSymlinkName(sr));
+    bytesPushByte(b, 61);
+    bytesPushStr(b, absPath(sr));
+    bytesPushByte(b, 44)
+  });
+  bytesPushStr(b, "|deps=");
+  forEach(p.deps, ((al, tid)) -> {
+    bytesPushStr(b, al);
+    bytesPushByte(b, 58);
+    bytesPushStr(b, tid);
+    bytesPushByte(b, 44)
+  });
+  bytesPushStr(b, ");")
+}
+
+def buildVerifyEffectiveGraphSig(
+  logicalEntry: String,
+  physicalEntry: String,
+  loaderMode: String,
+  rootSpec: PkgSpec,
+  extSpecs: List PkgSpec,
+  libPaths: List String,
+  discoveredMods: List (String, String),
+  scopeDirs: List String
+): String = {
+  let b = bytesNew();
+  bytesPushStr(b, "M:"); bytesPushStr(b, loaderMode); bytesPushByte(b, 10);
+  bytesPushStr(b, "LE:"); bytesPushStr(b, logicalEntry); bytesPushByte(b, 10);
+  bytesPushStr(b, "PE:"); bytesPushStr(b, physicalEntry); bytesPushByte(b, 10);
+  bytesPushStr(b, "RP:"); appendPkgSpecSig(b, rootSpec); bytesPushByte(b, 10);
+  forEach(extSpecs, ep -> { bytesPushStr(b, "EP:"); appendPkgSpecSig(b, ep); bytesPushByte(b, 10) });
+  forEach(libPaths, lp -> { bytesPushStr(b, "LP:"); bytesPushStr(b, resolvePreservingSymlinkName(lp)); bytesPushByte(b, 10) });
+  forEach(discoveredMods, ((mk, fp)) -> {
+    bytesPushStr(b, "DM:"); bytesPushStr(b, mk); bytesPushByte(b, 61);
+    bytesPushStr(b, resolvePreservingSymlinkName(fp)); bytesPushByte(b, 61);
+    bytesPushStr(b, absPath(fp)); bytesPushByte(b, 10)
+  });
+  forEach(scopeDirs, sd -> { bytesPushStr(b, "SC:"); bytesPushStr(b, resolvePreservingSymlinkName(sd)); bytesPushByte(b, 10) });
+  bytesToString(b)
+}
+
+def collectManifestPathsForRoots(projDirOpt: Option String, srcRootOpt: Option String, extSpecs: List PkgSpec): List String = {
+  let rev: Cell (List String) = cell Nil;
+  let addIfExists = (dir: String) -> {
+    let mf = pathJoin(dir, "sidra.toml");
+    if (fileExists(mf)) rev <- Cons(mf, @rev);
+    let lk = pathJoin(dir, "sidra.lock");
+    if (fileExists(lk)) rev <- Cons(lk, @rev)
+  };
+  match projDirOpt { Some(pd) -> addIfExists(pd), None -> () };
+  match srcRootOpt { Some(sr) -> addIfExists(if (strLen(sr) == 0) "." else sr), None -> () };
+  forEach(extSpecs, ep -> forEach(ep.srcRoots, sr -> {
+    let p = pathDirname(sr);
+    if (strLen(p) > 0) addIfExists(p)
+  }));
+  listRev(@rev)
+}
+
+def mkPreparedVerifyLoad(
+  targetLabel: String,
+  scopeDirs: List String,
+  projectRootOpt: Option String,
+  logicalEntry: String,
+  physicalEntry: String,
+  loaderMode: String,
+  rootSpec: PkgSpec,
+  extSpecs: List PkgSpec,
+  libPaths: List String,
+  discoveredMods: List (String, String),
+  manifestPaths: List String,
+  freestanding: Bool,
+  overlaySig: String,
+  loadThunk: () -> Result (CoreProgram, List Int) String
+): PreparedVerifyLoad = {
+  let effGraphSig = buildVerifyEffectiveGraphSig(
+    logicalEntry, physicalEntry, loaderMode,
+    rootSpec, extSpecs, libPaths, discoveredMods, scopeDirs
+  );
+  let lintFp = diagLintFingerprint();
+  let loadKey = effGraphSig + "\nL:" + lintFp + "\nF:" + (if (freestanding) "1" else "0") + "\nO:" + overlaySig;
+  PreparedVerifyLoad {
+    pvlTargetLabel: targetLabel,
+    pvlScopeDirs: scopeDirs,
+    pvlProjectRootOpt: projectRootOpt,
+    pvlLoadKey: loadKey,
+    pvlEffectiveGraphSig: effGraphSig,
+    pvlLintPolicyFp: lintFp,
+    pvlManifestPaths: manifestPaths,
+    pvlLoadThunk: loadThunk,
+  }
+}
+
+def prepareVerifyBatchLoad(
+  baseOpts: CliOpts,
+  job: VerifyBatchJob,
+  overlaySig: String
+): Result PreparedVerifyLoad String = {
   let jobOpts = CliOpts {
     ..baseOpts,
     optInput: Some(job.vbjTarget),
@@ -2454,11 +2540,20 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
     optNoImplicit: job.vbjNoImplicit,
   };
   let target = job.vbjTarget;
+  let emptyRoot = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
   match builtinModuleSource(target) {
     Some(_) -> {
       let virtLabel = "<builtin>/" + target;
-      let rawDefs = loadBuiltinStdlibProgram(target, jobOpts.optLibPaths)?;
-      loadVerifyCoreFromDefs(rawDefs, virtLabel, Nil, None, Nil, virtLabel, "builtin", false)
+      Ok(mkPreparedVerifyLoad(
+        virtLabel, Nil, None, virtLabel, virtLabel, "builtin",
+        emptyRoot, Nil, jobOpts.optLibPaths, Nil, Nil,
+        job.vbjFreestanding, overlaySig,
+        () -> {
+          let rawDefs = loadBuiltinStdlibProgram(target, jobOpts.optLibPaths)?;
+          let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+          Ok((coreProg, Nil))
+        }
+      ))
     },
     None -> {
       let noExplicitPkgFlags =
@@ -2467,6 +2562,7 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
         && (match jobOpts.optDepFlags { Nil -> true, _ -> false });
       if (isDir(target)) {
         let absIn = absPath(target);
+        let logIn = resolvePreservingSymlinkName(target);
         let autoProjOpt = if (!jobOpts.optNoProject && noExplicitPkgFlags) findProjectRoot(target) else None;
         match autoProjOpt {
           Some(projDir) -> {
@@ -2481,11 +2577,21 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
               let (rootSpec, extSpecs) = buildProjectPkgGraph(rootPkg, resolvedPkgs);
               let extraMods = discoverVerifyModFiles(rootSpec.srcRoots, Some(projDir));
               let scopeDirs = if (absIn == absProj) rootSpec.srcRoots else [target];
+              let mfPaths = collectManifestPathsForRoots(Some(projDir), None, extSpecs);
               match resolveDefaultEntryFile(projDir, rootMf) {
                 Ok(entryFile) -> {
-                  let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(entryFile, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
                   let effScopes = if (absIn == absProj) Cons(entryFile, scopeDirs) else scopeDirs;
-                  loadVerifyCoreFromDefs(rawDefs, target, effScopes, Some(projDir), detachedFids, absIn, "dir", true)
+                  Ok(mkPreparedVerifyLoad(
+                    target, effScopes, Some(projDir),
+                    resolvePreservingSymlinkName(entryFile), absPath(entryFile), "dir_proj_entry",
+                    rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                    job.vbjFreestanding, overlaySig,
+                    () -> {
+                      let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(entryFile, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      Ok((coreProg, detachedFids))
+                    }
+                  ))
                 },
                 Err(entryErr) -> match rootMf.mfEntry {
                   Some(_) -> Err(entryErr),
@@ -2493,8 +2599,17 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
                     Nil -> Err(entryErr),
                     _ -> {
                       let modKeys = sortUniqueStrings(map(extraMods, ((mk, _)) -> mk));
-                      let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                      loadVerifyCoreFromDefs(rawDefs, target, scopeDirs, Some(projDir), Nil, absIn, "dir", true)
+                      Ok(mkPreparedVerifyLoad(
+                        target, scopeDirs, Some(projDir),
+                        logIn, absIn, "dir_proj_multi",
+                        rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                        job.vbjFreestanding, overlaySig,
+                        () -> {
+                          let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                          let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                          Ok((coreProg, Nil))
+                        }
+                      ))
                     },
                   },
                 },
@@ -2502,17 +2617,36 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
             } else {
               let (rootSpec, extSpecs) = buildSelfPkgGraph(rootPkg, resolvedPkgs, Some(absIn));
               let extraMods = discoverVerifyModFiles([target], Some(projDir));
+              let mfPaths = collectManifestPathsForRoots(Some(projDir), None, extSpecs);
               match extraMods {
                 Nil -> Err("no .sdr files found in directory '" + target + "'"),
                 _ -> {
                   let candMain = pathJoin(target, "main.sdr");
                   if (fileExists(candMain)) {
-                    let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                    loadVerifyCoreFromDefs(rawDefs, target, [target], Some(projDir), detachedFids, absIn, "dir", true)
+                    Ok(mkPreparedVerifyLoad(
+                      target, [target], Some(projDir),
+                      resolvePreservingSymlinkName(candMain), absPath(candMain), "dir_self_entry",
+                      rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                      job.vbjFreestanding, overlaySig,
+                      () -> {
+                        let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                        let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                        Ok((coreProg, detachedFids))
+                      }
+                    ))
                   } else {
                     let modKeys = sortUniqueStrings(map(extraMods, ((mk, _)) -> mk));
-                    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                    loadVerifyCoreFromDefs(rawDefs, target, [target], Some(projDir), Nil, absIn, "dir", true)
+                    Ok(mkPreparedVerifyLoad(
+                      target, [target], Some(projDir),
+                      logIn, absIn, "dir_self_multi",
+                      rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                      job.vbjFreestanding, overlaySig,
+                      () -> {
+                        let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                        let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                        Ok((coreProg, Nil))
+                      }
+                    ))
                   }
                 },
               }
@@ -2522,17 +2656,36 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
             let (autoRootDeps, extSpecs) = buildCliDepMaps(jobOpts.optPkgFlags, jobOpts.optDepFlags, true);
             let rootSpec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: [target], deps: autoRootDeps };
             let extraMods = discoverVerifyModFiles([target], Some(target));
+            let mfPaths = collectManifestPathsForRoots(None, None, extSpecs);
             match extraMods {
               Nil -> Err("no .sdr files found in directory '" + target + "'"),
               _ -> {
                 let candMain = pathJoin(target, "main.sdr");
                 if (fileExists(candMain)) {
-                  let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                  loadVerifyCoreFromDefs(rawDefs, target, [target], Some(target), detachedFids, absIn, "dir", true)
+                  Ok(mkPreparedVerifyLoad(
+                    target, [target], Some(target),
+                    resolvePreservingSymlinkName(candMain), absPath(candMain), "dir_standalone_entry",
+                    rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                    job.vbjFreestanding, overlaySig,
+                    () -> {
+                      let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      Ok((coreProg, detachedFids))
+                    }
+                  ))
                 } else {
                   let modKeys = sortUniqueStrings(map(extraMods, ((mk, _)) -> mk));
-                  let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                  loadVerifyCoreFromDefs(rawDefs, target, [target], Some(target), Nil, absIn, "dir", true)
+                  Ok(mkPreparedVerifyLoad(
+                    target, [target], Some(target),
+                    logIn, absIn, "dir_standalone_multi",
+                    rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
+                    job.vbjFreestanding, overlaySig,
+                    () -> {
+                      let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      Ok((coreProg, Nil))
+                    }
+                  ))
                 }
               },
             }
@@ -2553,12 +2706,34 @@ def loadVerifyCoreForBatchJob(baseOpts: CliOpts, job: VerifyBatchJob): Result Lo
         match resolveSubcmdTarget(jobOpts, noProjMsg) {
           Err((_, msg)) -> Err(msg),
           Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
-            let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-            loadVerifyCoreFromDefs(rawDefs, entryFile, scopeDirs, projRootOpt, Nil, absPath(entryFile), if (useProjLoader) "entry_proj" else "entry_file", false)
+            let mfPaths = collectManifestPathsForRoots(autoProjOpt, jobOpts.optSrcRoot, extSpecs);
+            Ok(mkPreparedVerifyLoad(
+              entryFile, scopeDirs, projRootOpt,
+              resolvePreservingSymlinkName(entryFile), absPath(entryFile),
+              if (useProjLoader) "entry_proj" else "entry_file",
+              rootSpec, extSpecs, jobOpts.optLibPaths, Nil, mfPaths,
+              job.vbjFreestanding, overlaySig,
+              () -> {
+                let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                Ok((coreProg, Nil))
+              }
+            ))
           },
           Ok(TargetMultiModule(projDir, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
-            let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-            loadVerifyCoreFromDefs(rawDefs, scopeDir, scopeDirs, Some(projDir), Nil, absPath(scopeDir), "multi_mod", false)
+            let mfPaths = collectManifestPathsForRoots(Some(projDir), jobOpts.optSrcRoot, extSpecs);
+            let discPairs = map(sortedMods, mk -> (mk, mk));
+            Ok(mkPreparedVerifyLoad(
+              scopeDir, scopeDirs, Some(projDir),
+              resolvePreservingSymlinkName(scopeDir), absPath(scopeDir), "multi_mod",
+              rootSpec, extSpecs, jobOpts.optLibPaths, discPairs, mfPaths,
+              job.vbjFreestanding, overlaySig,
+              () -> {
+                let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, jobOpts.optLibPaths)?;
+                let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                Ok((coreProg, Nil))
+              }
+            ))
           },
         }
       }
@@ -2601,23 +2776,12 @@ def runVerifyBatchSubcmd(opts: CliOpts): Result Int String = {
     Some(bin) -> (resolveCompilerBin(bin), None),
     None -> (resolveExecOnPath("z3"), searchPathForExec("bitwuzla")),
   };
-  let describeLoadKey = (job: VerifyBatchJob) ->
-    match builtinModuleSource(job.vbjTarget) {
-      Some(_) -> ("<builtin>/" + job.vbjTarget, "builtin", false),
-      None ->
-        if (isDir(job.vbjTarget)) (absPath(job.vbjTarget), "dir", true)
-        else {
-          let useProj = match job.vbjSrcRootOpt { Some(_) -> true, None -> false };
-          (absPath(job.vbjTarget), if (useProj) "entry_proj" else "entry_file", false)
-        },
-    };
   runVerifyBatch(
     rawTargets,
     defs,
     readStdinAll,
     resolveSolver,
-    describeLoadKey,
-    job -> loadVerifyCoreForBatchJob(opts, job)
+    (job, overlaySig) -> prepareVerifyBatchLoad(opts, job, overlaySig)
   )
 }
 

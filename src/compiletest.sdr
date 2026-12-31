@@ -7,16 +7,17 @@
 ///   - Lazily decodes each used builtin stdlib `.sdri` module at most once into
 ///     read-only immortalized memory via `stdlib_sdri.loadPrebakedBuiltinMod`.
 ///   - Runs eligible `check` and `check-fail` cases (gated by verified
-///     `canRunInProcessCheck`, `classifyInProcCheckFlag`, `isSafeInProcEnvKey`,
-///     and `evalInProcCheckVerdict`) concurrently across OS worker threads using
+///     `canRunInProcessCheck`, `classifyInProcCheckFlag`, and
+///     `evalInProcCheckVerdict`) concurrently across OS worker threads using
 ///     per-thread isolated diagnostic slots (`diagWithThreadSlot`) and isolated
 ///     frontend loading (`loadSingleSourceProgramIsolated` /
 ///     `loadProjectProgramIsolated` + `inferProgramForCheckWithPrebaked` +
 ///     `lowerToCoreForCheck`).
 ///   - Automatically falls back to subprocess execution for `run`, `build-fail`,
 ///     `ir`, `verify-ok`, `verify-fail`, custom external `--compiler` wrappers,
-///     custom `@env` variables, or unrecognized/unsupported `@flags` (such as
-///     `--bad-option`), preserving 100% diagnostic parity.
+///     any `@env` variables, inherited compiler trace env (`SIDRA_TIME_PHASES` /
+///     `SIDRA_TRACE_PREBAKED_MODS`), or unrecognized/unsupported `@flags` (such
+///     as `--bad-option` or `=`-joined flag spellings), preserving 100% CLI parity.
 
 use std.str.{intToStr, strTrim, strStartsWith, strEndsWith, strContains, strJoin, parseInt, isSpaceByte}
 use std.control.{len, forEach, any, all, map, foldl}
@@ -70,7 +71,7 @@ use compiletest.kernel.{
     isValidShardSpec, shardOwnsIndex, normalizeJobs, timeoutSecsToMs,
     evalCompileStepVerdict, evalModeVerdict, isPassVerdict, failReasonLabel,
     InProcCheckFlagKind, IpfNoCache, IpfSrcRoot, IpfPkg, IpfDep, IpfLint, IpfUnsupported,
-    classifyInProcCheckFlag, isSafeInProcEnvKey, canRunInProcessCheck, evalInProcCheckVerdict
+    classifyInProcCheckFlag, canRunInProcessCheck, evalInProcCheckVerdict
 }
 use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr, jsonIsObj}
 use compiletest.diff.formatLineDiff
@@ -1782,87 +1783,67 @@ def parseDepTripleOpt(spec: String): Option (String, String, String) = {
 }
 
 /// Attempt to build a complete in-process check plan for `spec`.
-/// Returns `None` (falling back to subprocess) on any unrecognized flag,
-/// missing/malformed flag operand, project-manifest `--src-root`, or unsafe `@env`.
+/// Returns `None` (falling back to subprocess) on any explicit `@env` entry,
+/// unrecognized or `=`-joined flag spelling, missing/malformed flag operand,
+/// or project-manifest `--src-root`.
 def tryBuildInProcCheckPlan(spec: TestSpec): Option InProcCheckPlan = {
-    let envSafe = all(spec.tsEnv, ((k, _)) -> isSafeInProcEnvKey(k));
-    if (!envSafe) None
-    else {
-        let srcRoot: Cell (Option String) = cell None;
-        let pkgRev: Cell (List (String, String)) = cell Nil;
-        let depRev: Cell (List (String, String, String)) = cell Nil;
-        let lintRev: Cell (List (String, LintLevel)) = cell Nil;
-        let supported = cell true;
-        let cur = cell spec.tsFlags;
-        let done = cell false;
-        for () {
-            if (!@done && @supported) {
-                match @cur {
-                    Nil -> done <- true,
-                    Cons(tok, rest) -> {
-                        let eqIdx = findByte(tok, 61);
-                        let hasEq = eqIdx >= 0;
-                        let flagName = if (hasEq) strSlice(tok, 0, eqIdx) else tok;
-                        let eqVal = if (hasEq) strSlice(tok, eqIdx + 1, strLen(tok)) else "";
-                        let lintOpt = if (hasEq) None else parseLintFlagOpt(tok);
-                        let isLint = match lintOpt { Some(_) -> true, None -> false };
-                        match classifyInProcCheckFlag(flagName, isLint) {
-                            IpfNoCache ->
-                                if (hasEq) supported <- false
-                                else cur <- rest,
-                            IpfSrcRoot ->
-                                if (hasEq) {
-                                    if (fileExists(pathJoin(eqVal, "sidra.toml"))) supported <- false
-                                    else { srcRoot <- Some(eqVal); cur <- rest }
-                                } else match rest {
+    match spec.tsEnv {
+        Cons(_, _) -> None,
+        Nil -> {
+            let srcRoot: Cell (Option String) = cell None;
+            let pkgRev: Cell (List (String, String)) = cell Nil;
+            let depRev: Cell (List (String, String, String)) = cell Nil;
+            let lintRev: Cell (List (String, LintLevel)) = cell Nil;
+            let supported = cell true;
+            let cur = cell spec.tsFlags;
+            let done = cell false;
+            for () {
+                if (!@done && @supported) {
+                    match @cur {
+                        Nil -> done <- true,
+                        Cons(tok, rest) -> {
+                            let lintOpt = parseLintFlagOpt(tok);
+                            let isLint = match lintOpt { Some(_) -> true, None -> false };
+                            match classifyInProcCheckFlag(tok, isLint) {
+                                IpfNoCache -> cur <- rest,
+                                IpfSrcRoot -> match rest {
                                     Nil -> supported <- false,
                                     Cons(sr, rest2) ->
                                         if (fileExists(pathJoin(sr, "sidra.toml"))) supported <- false
                                         else { srcRoot <- Some(sr); cur <- rest2 },
                                 },
-                            IpfPkg ->
-                                if (hasEq) {
-                                    match parsePkgPairOpt(eqVal) {
-                                        Some(p) -> { pkgRev <- Cons(p, @pkgRev); cur <- rest },
-                                        None -> supported <- false,
-                                    }
-                                } else match rest {
+                                IpfPkg -> match rest {
                                     Nil -> supported <- false,
                                     Cons(pv, rest2) -> match parsePkgPairOpt(pv) {
                                         Some(p) -> { pkgRev <- Cons(p, @pkgRev); cur <- rest2 },
                                         None -> supported <- false,
                                     },
                                 },
-                            IpfDep ->
-                                if (hasEq) {
-                                    match parseDepTripleOpt(eqVal) {
-                                        Some(d) -> { depRev <- Cons(d, @depRev); cur <- rest },
-                                        None -> supported <- false,
-                                    }
-                                } else match rest {
+                                IpfDep -> match rest {
                                     Nil -> supported <- false,
                                     Cons(dv, rest2) -> match parseDepTripleOpt(dv) {
                                         Some(d) -> { depRev <- Cons(d, @depRev); cur <- rest2 },
                                         None -> supported <- false,
                                     },
                                 },
-                            IpfLint -> match lintOpt {
-                                Some(lv) -> { lintRev <- Cons(lv, @lintRev); cur <- rest },
-                                None -> supported <- false,
-                            },
-                            IpfUnsupported -> supported <- false,
-                        }
-                    },
-                };
-                continue()
-            }
-        };
-        if (@supported) Some(InProcCheckPlan {
-            ipcSrcRoot: @srcRoot,
-            ipcPkgFlags: listRev(@pkgRev),
-            ipcDepFlags: listRev(@depRev),
-            ipcLintFlags: listRev(@lintRev),
-        }) else None
+                                IpfLint -> match lintOpt {
+                                    Some(lv) -> { lintRev <- Cons(lv, @lintRev); cur <- rest },
+                                    None -> supported <- false,
+                                },
+                                IpfUnsupported -> supported <- false,
+                            }
+                        },
+                    };
+                    continue()
+                }
+            };
+            if (@supported) Some(InProcCheckPlan {
+                ipcSrcRoot: @srcRoot,
+                ipcPkgFlags: listRev(@pkgRev),
+                ipcDepFlags: listRev(@depRev),
+                ipcLintFlags: listRev(@lintRev),
+            }) else None
+        },
     }
 }
 
@@ -1966,13 +1947,16 @@ def runSingleTest(
     keepTmp: Bool
 ): TestResult = {
     let t0 = monotonicMs();
+    let envCount = len(spec.tsEnv);
+    let inheritsTraceEnv =
+        match getEnv("SIDRA_TIME_PHASES") { Some("1") -> true, _ -> false }
+        || match getEnv("SIDRA_TRACE_PREBAKED_MODS") { Some("1") -> true, _ -> false };
     let planOpt =
-        if (inProcEnabled && (spec.tsMode == ModeCheck || spec.tsMode == ModeCheckFail))
+        if (inProcEnabled && envCount == 0 && !inheritsTraceEnv && (spec.tsMode == ModeCheck || spec.tsMode == ModeCheckFail))
             tryBuildInProcCheckPlan(spec)
         else None;
     let allFlagsOk = match planOpt { Some(_) -> true, None -> false };
-    let allEnvSafe = all(spec.tsEnv, ((k, _)) -> isSafeInProcEnvKey(k));
-    if (canRunInProcessCheck(inProcEnabled, spec.tsMode, allFlagsOk, allEnvSafe)) {
+    if (canRunInProcessCheck(inProcEnabled, spec.tsMode, allFlagsOk, envCount, inheritsTraceEnv)) {
         match planOpt {
             Some(plan) -> runInProcessCheckTest(spec, plan, t0),
             None -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0),

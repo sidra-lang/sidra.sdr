@@ -919,25 +919,105 @@ def bad1(): Int = "not_int"
 def bad2(): Bool = 123
 def main(): Void = ()
 EOF
+cat > "$TMP_DIR/inproc_pos/lint_warn.sdr" <<'EOF'
+// @mode: check
+def mkVal(): Result Int String = Ok(1)
+def main(): Void = {
+    let unused = mkVal();
+    ()
+}
+EOF
 cat > "$TMP_DIR/inproc_pos/lint_deny.sdr" <<'EOF'
 // @mode: check-fail
 // @flags: -Dunused-result
-// @expect-stderr: unused 'Result' value
+// @expect-stderr: error[unused-result]: unused 'Result' binding 'unused'
 def mkVal(): Result Int String = Ok(1)
 def main(): Void = {
-    mkVal();
+    let unused = mkVal();
     ()
 }
 EOF
 "$ABS_SIDRA" compiletest -j 2 --runtime "$ABS_RT" \
     "$TMP_DIR/inproc_pos/multi_err.sdr" \
+    "$TMP_DIR/inproc_pos/lint_warn.sdr" \
     "$TMP_DIR/inproc_pos/lint_deny.sdr" > "$TMP_DIR/inproc_pos_files.out"
-grep -Fq "2 passed, 0 failed" "$TMP_DIR/inproc_pos_files.out"
+grep -Fq "3 passed, 0 failed" "$TMP_DIR/inproc_pos_files.out"
 "$ABS_SIDRA" compiletest -j 2 --runtime "$ABS_RT" "$TMP_DIR/inproc_pos" > "$TMP_DIR/inproc_pos_dir.out"
-grep -Fq "2 passed, 0 failed" "$TMP_DIR/inproc_pos_dir.out"
-echo "PASS [inproc_positional_multi_err_lint]: positional file/dir targets, multi-error lines, and -D lint checks work in-process"
+grep -Fq "3 passed, 0 failed" "$TMP_DIR/inproc_pos_dir.out"
+echo "PASS [inproc_positional_multi_err_lint]: positional file/dir targets, multi-error lines, and -D lint promotion work in-process"
 
-# --- 15. Single-process `sidra verify --batch` (multi-file, JSONL overlays, mutant isolation) ---
+# --- 15. R1 regressions: `=` option parity, `@env: SIDRA_JOBS=4`, and `-j 16` single stdlib decode ---
+mkdir -p "$TMP_DIR/r1_ct_eq"
+for pair in "src_root_eq:--src-root=." "pkg_eq:--pkg=p=." "dep_eq:--dep=foo=p"; do
+    cname="${pair%%:*}"
+    cflag="${pair#*:}"
+    cat > "$TMP_DIR/r1_ct_eq/${cname}.sdr" <<EOF
+// @mode: check
+// @flags: $cflag
+def main(): Void = ()
+EOF
+    if "$ABS_SIDRA" compiletest --runtime "$ABS_RT" "$TMP_DIR/r1_ct_eq/${cname}.sdr" > "$TMP_DIR/r1_${cname}_inproc.out" 2>&1; then
+        echo "FAIL [r1_eq_flag_${cname}]: in-process compiletest unexpectedly accepted '$cflag'" >&2
+        cat "$TMP_DIR/r1_${cname}_inproc.out" >&2
+        exit 1
+    fi
+    if "$ABS_SIDRA" compiletest --subprocess --runtime "$ABS_RT" "$TMP_DIR/r1_ct_eq/${cname}.sdr" > "$TMP_DIR/r1_${cname}_sub.out" 2>&1; then
+        echo "FAIL [r1_eq_flag_${cname}]: subprocess compiletest unexpectedly accepted '$cflag'" >&2
+        cat "$TMP_DIR/r1_${cname}_sub.out" >&2
+        exit 1
+    fi
+done
+echo "PASS [r1_eq_option_parity]: '='-joined --src-root=/--pkg=/--dep= rejected identically in-process and subprocess"
+
+mkdir -p "$TMP_DIR/r1_ct_env"
+python3 - "$TMP_DIR/r1_ct_env/jobs4.sdr" <<'PY'
+import sys
+lines = [
+    "// @mode: check",
+    "// @flags: --no-cache",
+    "// @env: SIDRA_JOBS=4",
+    "// @expect-stderr: jobs=4",
+]
+for i in range(80):
+    lines.append(f"def fn_{i}(x: Int): Int = x + {i}")
+lines.append("def main(): Void = ()")
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+SIDRA_TIME_PHASES=1 "$ABS_SIDRA" compiletest --runtime "$ABS_RT" "$TMP_DIR/r1_ct_env/jobs4.sdr" > "$TMP_DIR/r1_jobs4_inproc.out" 2>&1
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/r1_jobs4_inproc.out"
+SIDRA_TIME_PHASES=1 "$ABS_SIDRA" compiletest --subprocess --runtime "$ABS_RT" "$TMP_DIR/r1_ct_env/jobs4.sdr" > "$TMP_DIR/r1_jobs4_sub.out" 2>&1
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/r1_jobs4_sub.out"
+echo "PASS [r1_env_sidra_jobs]: @env SIDRA_JOBS=4 and inherited SIDRA_TIME_PHASES=1 honored identically"
+
+mkdir -p "$TMP_DIR/r1_j16_decode"
+python3 - "$TMP_DIR/r1_j16_decode" <<'PY'
+import os, sys
+d = sys.argv[1]
+for i in range(32):
+    p = os.path.join(d, f"c_{i:02d}.sdr")
+    open(p, "w").write(
+        "// @mode: check\n"
+        "use std.result.{Result, Ok, Err, mapResult}\n"
+        "use std.convert.{From, from}\n"
+        f"def f_{i}(x: Int): Result Int String = mapResult(Ok(from(x) + {i}), v -> v + 1)\n"
+        "def main(): Void = ()\n"
+    )
+PY
+SIDRA_TRACE_PREBAKED_DECODE=1 "$ABS_SIDRA" compiletest -j 16 --runtime "$ABS_RT" --dir "$TMP_DIR/r1_j16_decode" > "$TMP_DIR/r1_j16.out" 2> "$TMP_DIR/r1_j16.err"
+grep -Fq "32 passed, 0 failed" "$TMP_DIR/r1_j16.out"
+python3 - "$TMP_DIR/r1_j16.err" <<'PY'
+import collections, sys
+txt = open(sys.argv[1]).read()
+counts = collections.Counter(line.strip() for line in txt.splitlines() if line.strip().startswith("prebaked_decode:"))
+assert counts, f"expected prebaked_decode trace lines, got:\n{txt}"
+dups = {k: v for k, v in counts.items() if v != 1}
+assert not dups, f"duplicate concurrent prebaked stdlib decodes under -j 16: {dups}"
+assert counts.get("prebaked_decode:std.result") == 1, f"expected std.result decoded once: {counts}"
+assert counts.get("prebaked_decode:std.convert") == 1, f"expected std.convert decoded once: {counts}"
+PY
+echo "PASS [r1_j16_single_decode]: -j 16 cold start decoded & immortalized every builtin stdlib module strictly once"
+
+# --- 16. Single-process `sidra verify --batch` (multi-file, overlays, R1 cache/freshness/lint regressions) ---
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
     mkdir -p "$TMP_DIR/vbatch"
     cat > "$TMP_DIR/vbatch/k1.sdr" <<'EOF'
@@ -982,6 +1062,160 @@ assert d["results"][1]["id"] == "mut_1" and d["results"][1]["exit_code"] == 1 an
 assert d["results"][2]["id"] == "clean_2" and d["results"][2]["exit_code"] == 0 and d["results"][2]["result"]["ok"] is True
 PY
     echo "PASS [verify_batch]: multi-file CLI batch, JSONL replacement overlay refutation, and per-job isolation verified"
+
+    # R1 P1 #1: Symlinked entry aliases resolving different sibling leaves (`A->B` and `B->A` + result.file)
+    mkdir -p "$TMP_DIR/r1_alias/a" "$TMP_DIR/r1_alias/b"
+    cat > "$TMP_DIR/r1_alias/shared.sdr" <<'EOF'
+use leaf.leafValue
+pub verified def root(x: Int): Int
+    ensures r -> r == x
+= leafValue(x)
+EOF
+    cat > "$TMP_DIR/r1_alias/a/leaf.sdr" <<'EOF'
+pub def leafValue(x: Int): Int = x
+EOF
+    cat > "$TMP_DIR/r1_alias/b/leaf.sdr" <<'EOF'
+pub def leafValue(x: Int): Int = 42
+EOF
+    ln -s ../shared.sdr "$TMP_DIR/r1_alias/a/main.sdr"
+    ln -s ../shared.sdr "$TMP_DIR/r1_alias/b/main.sdr"
+    cat > "$TMP_DIR/r1_alias/ab.jsonl" <<EOF
+{"id": "a", "file": "$TMP_DIR/r1_alias/a/main.sdr", "src_root": "$TMP_DIR/r1_alias"}
+{"id": "b", "file": "$TMP_DIR/r1_alias/b/main.sdr", "src_root": "$TMP_DIR/r1_alias"}
+EOF
+    cat > "$TMP_DIR/r1_alias/ba.jsonl" <<EOF
+{"id": "b", "file": "$TMP_DIR/r1_alias/b/main.sdr", "src_root": "$TMP_DIR/r1_alias"}
+{"id": "a", "file": "$TMP_DIR/r1_alias/a/main.sdr", "src_root": "$TMP_DIR/r1_alias"}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r1_alias/ab.jsonl" > "$TMP_DIR/r1_alias_ab.json"; then
+        echo "FAIL [r1_alias_ab]: expected exit 1 for A->B" >&2; exit 1
+    fi
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r1_alias/ba.jsonl" > "$TMP_DIR/r1_alias_ba.json"; then
+        echo "FAIL [r1_alias_ba]: expected exit 1 for B->A" >&2; exit 1
+    fi
+    python3 - "$TMP_DIR/r1_alias_ab.json" "$TMP_DIR/r1_alias_ba.json" "$TMP_DIR/r1_alias" <<'PY'
+import json, sys
+ab, ba, root = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), sys.argv[3]
+assert [r["exit_code"] for r in ab["results"]] == [0, 1], ab
+assert [r["result"]["file"] for r in ab["results"]] == [f"{root}/a/main.sdr", f"{root}/b/main.sdr"], ab
+assert [r["exit_code"] for r in ba["results"]] == [1, 0], ba
+assert [r["result"]["file"] for r in ba["results"]] == [f"{root}/b/main.sdr", f"{root}/a/main.sdr"], ba
+PY
+    echo "PASS [r1_symlink_alias_core_key]: symlinked entries keep distinct dependency graphs and exact result.file"
+
+    # R1 P1 #2: Live transitive dependency modification invalidates CoreProgram cache and replacement base cache
+    mkdir -p "$TMP_DIR/r1_fresh"
+    cat > "$TMP_DIR/r1_fresh/main.sdr" <<'EOF'
+use leaf.leafValue
+pub verified def root(x: Int): Int
+    ensures r -> r == x
+= leafValue(x)
+EOF
+    cat > "$TMP_DIR/r1_fresh/leaf.sdr" <<'EOF'
+pub def leafValue(x: Int): Int = x
+EOF
+    cat > "$TMP_DIR/r1_fresh/mut_z3.sh" <<EOF
+#!/bin/sh
+printf '%s\n' 'pub def leafValue(x: Int): Int = 42' > "$TMP_DIR/r1_fresh/leaf.sdr"
+exec z3 "\$@"
+EOF
+    chmod +x "$TMP_DIR/r1_fresh/mut_z3.sh"
+    cat > "$TMP_DIR/r1_fresh/core_fresh.jsonl" <<EOF
+{"id": "j1", "file": "$TMP_DIR/r1_fresh/main.sdr", "src_root": "$TMP_DIR/r1_fresh", "solver": "$TMP_DIR/r1_fresh/mut_z3.sh"}
+{"id": "j2", "file": "$TMP_DIR/r1_fresh/main.sdr", "src_root": "$TMP_DIR/r1_fresh"}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r1_fresh/core_fresh.jsonl" > "$TMP_DIR/r1_core_fresh.json"; then
+        echo "FAIL [r1_core_fresh]: expected exit 1 after transitive leaf edit" >&2; exit 1
+    fi
+    cat > "$TMP_DIR/r1_fresh/leaf.sdr" <<'EOF'
+pub def leafValue(x: Int): Int = x
+EOF
+    cat > "$TMP_DIR/r1_fresh/base_fresh.jsonl" <<EOF
+{"id": "r1", "file": "$TMP_DIR/r1_fresh/main.sdr", "src_root": "$TMP_DIR/r1_fresh", "solver": "$TMP_DIR/r1_fresh/mut_z3.sh", "replacements": [{"path": "$TMP_DIR/r1_fresh/leaf.sdr", "old": "= x", "new": "= x + 0"}]}
+{"id": "r2", "file": "$TMP_DIR/r1_fresh/main.sdr", "src_root": "$TMP_DIR/r1_fresh", "replacements": [{"path": "$TMP_DIR/r1_fresh/leaf.sdr", "old": "= x", "new": "= x - 0"}]}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r1_fresh/base_fresh.jsonl" > "$TMP_DIR/r1_base_fresh.json"; then
+        echo "FAIL [r1_base_fresh]: expected exit 1 after replacement base file changed on disk" >&2; exit 1
+    fi
+    python3 - "$TMP_DIR/r1_core_fresh.json" "$TMP_DIR/r1_base_fresh.json" <<'PY'
+import json, sys
+cf, bf = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+assert [r["exit_code"] for r in cf["results"]] == [0, 1], cf
+assert [r["exit_code"] for r in bf["results"]] == [0, 1], bf
+assert "anchor not found" in bf["results"][1]["result"].get("error", ""), bf
+PY
+    echo "PASS [r1_dep_and_base_freshness]: transitive dep edits invalidate Core cache and replacement base cache"
+
+    # R1 P1 #3: Same-file overlay + replacement composes replacement on top of overlay
+    mkdir -p "$TMP_DIR/r1_ovrep"
+    cat > "$TMP_DIR/r1_ovrep/two.sdr" <<'EOF'
+pub verified def f(x: Int): Int
+    ensures r -> r == x
+= x + 1 + 0
+EOF
+    cat > "$TMP_DIR/r1_ovrep/both.jsonl" <<EOF
+{"id": "ov_plus_rep", "file": "$TMP_DIR/r1_ovrep/two.sdr", "overlays": [{"path": "$TMP_DIR/r1_ovrep/two.sdr", "content": "pub verified def f(x: Int): Int\n    ensures r -> r == x\n= x + 1 + 3\n"}], "replacements": [{"path": "$TMP_DIR/r1_ovrep/two.sdr", "old": "x + 1", "new": "x"}]}
+{"id": "ov_anchor_only", "file": "$TMP_DIR/r1_ovrep/two.sdr", "overlays": [{"path": "$TMP_DIR/r1_ovrep/two.sdr", "content": "pub verified def f(x: Int): Int\n    ensures r -> r == x\n= x + 99\n"}], "replacements": [{"path": "$TMP_DIR/r1_ovrep/two.sdr", "old": "x + 99", "new": "x"}]}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-project --no-cache "$TMP_DIR/r1_ovrep/both.jsonl" > "$TMP_DIR/r1_ovrep.json"; then
+        echo "FAIL [r1_ovrep]: expected exit 1 when overlay+replacement yields x + 3" >&2; exit 1
+    fi
+    python3 - "$TMP_DIR/r1_ovrep.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [r["exit_code"] for r in d["results"]] == [1, 0], d
+assert d["results"][0]["result"]["failed"] >= 1, d
+assert d["results"][1]["result"]["ok"] is True, d
+PY
+    echo "PASS [r1_overlay_plus_replacement]: same-file replacements compose on top of overlay text"
+
+    # R1 P1 #4: Project manifest [lints] unused-result = "deny" stays isolated per batch item
+    mkdir -p "$TMP_DIR/r1_lint/strict/src" "$TMP_DIR/r1_lint/free"
+    cat > "$TMP_DIR/r1_lint/strict/sidra.toml" <<'EOF'
+name = "strict_pkg"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[lints]
+unused-result = "deny"
+EOF
+    cat > "$TMP_DIR/r1_lint/strict/src/main.sdr" <<'EOF'
+pub verified def okId(x: Int): Int
+    ensures r -> r == x
+= x
+def main(): Void = ()
+EOF
+    cat > "$TMP_DIR/r1_lint/strict/src/bad_lint.sdr" <<'EOF'
+def mkVal(): Result Int String = Ok(1)
+pub verified def okId(x: Int): Int
+    ensures r -> r == x
+= x
+def useBad(): Void = { let unused = mkVal(); () }
+EOF
+    cat > "$TMP_DIR/r1_lint/free/a.sdr" <<'EOF'
+def mkVal(): Result Int String = Ok(1)
+pub verified def okId(x: Int): Int
+    ensures r -> r == x
+= x
+def useWarn(): Void = { let unused = mkVal(); () }
+EOF
+    cat > "$TMP_DIR/r1_lint/lint_order.jsonl" <<EOF
+{"id": "strict_ok", "file": "$TMP_DIR/r1_lint/strict/src/main.sdr"}
+{"id": "free_after_strict_ok", "file": "$TMP_DIR/r1_lint/free/a.sdr"}
+{"id": "strict_deny", "file": "$TMP_DIR/r1_lint/strict/src/bad_lint.sdr"}
+{"id": "free_after_strict_deny", "file": "$TMP_DIR/r1_lint/free/a.sdr"}
+{"id": "strict_noproj_ok", "file": "$TMP_DIR/r1_lint/strict/src/bad_lint.sdr", "no_project": true}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-cache "$TMP_DIR/r1_lint/lint_order.jsonl" > "$TMP_DIR/r1_lint.json"; then
+        echo "FAIL [r1_lint_iso]: expected exit 1 due to strict_deny" >&2; exit 1
+    fi
+    python3 - "$TMP_DIR/r1_lint.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [r["exit_code"] for r in d["results"]] == [0, 0, 1, 0, 0], d
+assert "unused-result" in d["results"][2]["result"].get("error", ""), d
+PY
+    echo "PASS [r1_manifest_lint_isolation]: project manifest [lints] never leak across batch items"
 else
     echo "PASS [skip_verify_batch]: skipped real-Z3 verify --batch regression under SIDRA_SKIP_VERIFY=1"
 fi
