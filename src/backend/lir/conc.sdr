@@ -12,7 +12,7 @@ use std.str.{strStartsWith}
 use ast.{Type, TyVoid, TyTuple, TyComp, schemeBody}
 use core.ir.{TaggedTerm}
 use core.rc.classify.{RtkNone, RtkHeapPtr}
-use core.rc.mt_kernel.{rcBoxAllocUsesMt, rcThunkResultCrossesThread}
+use core.rc.mt_kernel.{rcBoxAllocUsesMt, rcThunkResultCrossesThread, rcUnboxShouldFastMove}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{rcDescNoscan}
 use codegen.shared.{isVoidTy}
@@ -55,6 +55,60 @@ use backend.lir.rc.{
 // ============================================================================
 // 1. Verified Unbox Policy Kernel
 // ============================================================================
+
+/// Consumer concurrency operation category determining runtime ownership transfer.
+pub data NativeConcConsumerOp {
+  NccoMVarTake,
+  NccoMVarRead,
+  NccoMVarReadCancel,
+  NccoChanRecv,
+  NccoTaskAwait,
+  NccoTaskAwaitCancel,
+  NccoActorBorrow,
+  NccoOtherTake,
+} : Eq
+
+/// Verified mapping from concurrency consumer operation to unboxing ownership mode:
+///   - `0` (`Take`): `MVarTake`, `ChanRecv`, other take ops (runtime transfers owned container ref)
+///   - `1` (`ReadKeep`): `TaskAwait`, `TaskAwaitCancel` (runtime retains ownership, caller borrows)
+///   - `2` (`ReadDropBox`): `MVarRead`, `MVarReadCancel` (runtime `c_rc_dup`s under lock and hands caller a temporary owned ref)
+///   - `3` (`Borrow`): `ActorBorrow` (actor retains ownership, handler borrows)
+pub verified def concConsumerUnboxMode(op: NativeConcConsumerOp): Int
+  ensures m ->
+  0 <= m && m <= 3
+  && ((op == NccoMVarRead || op == NccoMVarReadCancel) <==> (m == 2))
+  && ((op == NccoTaskAwait || op == NccoTaskAwaitCancel) <==> (m == 1))
+  && ((op == NccoActorBorrow) <==> (m == 3))
+  && ((op == NccoMVarTake || op == NccoChanRecv || op == NccoOtherTake) <==> (m == 0))
+  = match op {
+    NccoMVarRead -> 2,
+    NccoMVarReadCancel -> 2,
+    NccoTaskAwait -> 1,
+    NccoTaskAwaitCancel -> 1,
+    NccoActorBorrow -> 3,
+    NccoMVarTake -> 0,
+    NccoChanRecv -> 0,
+    NccoOtherTake -> 0,
+  }
+
+/// Verified unique-owner reference-count sentinel constants for `NcupBoxTakeFastMove`.
+/// Proven directly against `rcUnboxShouldFastMove`: only ST unique (`1`) and MT unique (`-1`)
+/// allow zero-dup fast move + `rc_free_raw(box)`; immortal (`0`) and shared (`2`, `-2`) are rejected.
+pub data ConcFastMoveSentinels {
+  cfmsStUniqueRc: Int,
+  cfmsMtUniqueRc: Int,
+} : Eq
+
+pub verified def nativeConcFastMoveSentinels(): ConcFastMoveSentinels
+  ensures s ->
+  rcUnboxShouldFastMove(s.cfmsStUniqueRc)
+  && rcUnboxShouldFastMove(s.cfmsMtUniqueRc)
+  && s.cfmsStUniqueRc > 0
+  && s.cfmsMtUniqueRc < 0
+  && !rcUnboxShouldFastMove(0)
+  && !rcUnboxShouldFastMove(2)
+  && !rcUnboxShouldFastMove(-2)
+  = ConcFastMoveSentinels { cfmsStUniqueRc: 1, cfmsMtUniqueRc: -1 }
 
 /// Consumer unboxing strategy across concurrency (`MVar`/`Chan`/`Task`/`Actor`)
 /// and L3 algebraic effect boundaries.
@@ -184,8 +238,9 @@ def unboxWithModeNative(boxPtr: Int, ty: Type, mode: Int): Int / { LirMod, LirFn
       emit(LiLoadAcquire(rc32, hdrAddr, false));
       let rcSext = freshVReg(RcGp);
       emit(LiIntUn(rcSext, IuSext32, rc32, false));
-      let isSt1 = emitIntCmp(IcEq, rcSext, emitConstI64(1), false);
-      let isMt1 = emitIntCmp(IcEq, rcSext, emitConstI64(-1), false);
+      let fm = nativeConcFastMoveSentinels();
+      let isSt1 = emitIntCmp(IcEq, rcSext, emitConstI64(fm.cfmsStUniqueRc), false);
+      let isMt1 = emitIntCmp(IcEq, rcSext, emitConstI64(fm.cfmsMtUniqueRc), false);
       let isUniq = emitIntBin(IbOr, isSt1, isMt1, false);
       emitTerm(LtBranch(isUniq, fastBlk, sharedBlk));
 
@@ -501,10 +556,17 @@ def tyCompArg(ty: Type): Type = match ty {
   _ -> TyVoid,
 }
 
+def concConsumerOpOfName(name: String): NativeConcConsumerOp =
+  if (name == "__concMVarRead") NccoMVarRead
+  else if (name == "__concMVarReadCancel") NccoMVarReadCancel
+  else if (name == "__concTaskAwait") NccoTaskAwait
+  else if (name == "__concTaskAwaitCancel") NccoTaskAwaitCancel
+  else if (name == "__concMVarTake" || name == "__concMVarTryTake" || name == "__concMVarTakeCancel") NccoMVarTake
+  else if (name == "__concChanRecv" || name == "__concChanTryRecv" || name == "__concChanRecvCancel") NccoChanRecv
+  else NccoOtherTake
+
 def concUnboxModeCode(name: String): Int =
-  if (name == "__concMVarRead" || name == "__concMVarReadCancel") 2
-  else if (name == "__concTaskAwait" || name == "__concTaskAwaitCancel") 1
-  else 0
+  concConsumerUnboxMode(concConsumerOpOfName(name))
 
 pub def tryLowerConcOrEffBuiltin(
   baseName: String,

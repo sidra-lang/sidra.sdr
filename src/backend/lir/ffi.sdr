@@ -7,11 +7,12 @@
 use std.control.{forEach, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
-use std.map.{mapGet as get, mapInsert as insert}
-use std.str.{intToStr, strStartsWith}
+use std.map.{mapGet as get}
+use std.str.{strStartsWith}
 use ast.{Type, TyCon, TyArr, TyComp, VarDecl, schemeBody}
 use infer.{buildPairMap}
 use core.ir.{TaggedTerm, ExternDef}
+use core.rc.classify.{RtkNone}
 use core.rc.kernel.{
   rcExternIsForeignBoxLink,
   BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell,
@@ -28,13 +29,13 @@ use backend.lir.types.{
   IbAdd, IbSub, IbAnd, IbOr,
   IuSext32, IuZext8,
   IcEq, IcNe, IcULt, IcUGt,
-  LiMov, LiConstI64, LiLoad, LiStore, LiIntUn, LiCallDir, LiCallInd, LiSelect,
+  LiMov, LiLoad, LiStore, LiIntUn, LiCallDir, LiCallInd, LiSelect,
   LtJump, LtBranch, LtRet, LtUnreachable,
   LirFn
 }
 use backend.lir.emit.{
   LirMod, LirFnBuild, withLirFn, curMod,
-  setLowerErr, nextSymId, allocUniqueFnSym, internStringLit, newLowerFnCtx,
+  setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, internStringLit, newLowerFnCtx,
   freshVReg, newBlock, setBlock, allocStackSlot, emit, emitTerm,
   emitStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitZeroWords, finishFnCAbi
@@ -44,10 +45,12 @@ use backend.lir.abi.{
   CakString, CakForeignPtr, CakBytes, CakCStruct, CakCellOut,
   nativeCAbiKindAllowed,
   AacIntRegs, AacHfaF64, AacHfaF32, AacIndirect, classifyAapcs64CStructTy,
-  cStructFieldStep, planCellOutAliasing, cellInnerUsesDirect64Layout,
+  cStructFieldStep,
+  CellStoragePlan, CsmScalar64, CsmScalarI32, CsmScalarF32, CsmScalarBool, CsmScalarChar, CsmPackedCStruct, CsmSidraInline,
+  planCellStorageLayout,
   FfmDirect, FfmStrToCStr, FfmForeignPtrRaw, FfmBytesRawBuf, FfmCStructByVal, FfmCellOutPtr, FfmReject,
   classifyNativeFfiArgMarshal,
-  unwrapTy, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
+  unwrapTy, rcKindOf, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
   emitStoreFieldInline, emitLoadFieldInline,
   stdBytesHasMetaField, classifyCAbiType, callArgKindForCAbi
 }
@@ -140,6 +143,14 @@ def allocZeroedCBuf(byteSz: Int): Int / LirFnBuild = {
   buf
 }
 
+def checkedCStructFieldStep(curOff: Int, fsz: Int, fal: Int): (Int, Int) = {
+  let c = if (curOff < 0) 0 else if (curOff > 65536) 65536 else curOff;
+  let s = if (fsz < 0) 0 else if (fsz > 65536) 65536 else fsz;
+  let a = if (fal == 1 || fal == 2 || fal == 4 || fal == 8) fal else 8;
+  let fl = cStructFieldStep(c, s, a);
+  (fl.csflOff, fl.csflNext)
+}
+
 /// Pack a Sidra value `valReg` of C-ABI type `ty` into C memory `[cBufPtr + cBaseOff]`.
 def emitPackSidraToCBuf(valReg: Int, ty: Type, cBufPtr: Int, cBaseOff: Int): Void / { LirMod, LirFnBuild } = {
   let mc = curMod();
@@ -163,11 +174,11 @@ def emitPackSidraToCBuf(valReg: Int, ty: Type, cBufPtr: Int, cBaseOff: Int): Voi
               let cOff = cell cBaseOff;
               ftys.forEach((ft: Type) -> {
                 let (fsz, fal) = cStructSizeAlign(ft);
-                let fl = cStructFieldStep(@cOff, fsz, fal);
+                let (off, nxt) = checkedCStructFieldStep(@cOff, fsz, fal);
                 let fv = emitLoadFieldInline(ft, valReg, @sOff);
-                emitPackSidraToCBuf(fv, ft, cBufPtr, fl.csflOff);
+                emitPackSidraToCBuf(fv, ft, cBufPtr, off);
                 sOff <- @sOff + aggWordCount(ft) * 8;
-                cOff <- fl.csflNext
+                cOff <- nxt
               })
             },
             _ -> emit(LiStore(valReg, cBufPtr, cBaseOff, Lw64)),
@@ -229,11 +240,11 @@ def emitUnpackCBufToSidra(cBufPtr: Int, cBaseOff: Int, ty: Type): Int / { LirMod
               let cOff = cell cBaseOff;
               ftys.forEach((ft: Type) -> {
                 let (fsz, fal) = cStructSizeAlign(ft);
-                let fl = cStructFieldStep(@cOff, fsz, fal);
-                let fv = emitUnpackCBufToSidra(cBufPtr, fl.csflOff, ft);
+                let (off, nxt) = checkedCStructFieldStep(@cOff, fsz, fal);
+                let fv = emitUnpackCBufToSidra(cBufPtr, off, ft);
                 emitStoreFieldInline(fv, ft, dst, @sOff);
                 sOff <- @sOff + aggWordCount(ft) * 8;
-                cOff <- fl.csflNext
+                cOff <- nxt
               });
               dst
             },
@@ -256,6 +267,59 @@ def emitUnpackCBufToSidra(cBufPtr: Int, cBaseOff: Int, ty: Type): Int / { LirMod
       },
   }
 }
+
+/// Compute the verified `Cell T` storage plan shared by `cell`, `@c`, `c <- v`, and C FFI out-params.
+pub def cellStoragePlanOf(elemTy: Type): CellStoragePlan / LirMod = {
+  let innerKind = classifyCAbiType(elemTy);
+  let innerHasRc = rcKindOf(elemTy) != RtkNone;
+  let rawCSz = if (innerKind == CakCStruct) {
+    let (sz, _) = cStructSizeAlign(elemTy);
+    if (sz < 1) 1 else if (sz > 65536) 65536 else sz
+  } else 0;
+  let rawWords = aggWordCount(elemTy);
+  let words = if (rawWords < 1) 1 else if (rawWords > 8192) 8192 else rawWords;
+  planCellStorageLayout(innerKind, innerHasRc, rawCSz, words)
+}
+
+/// Write a Sidra value into a `Cell T` payload using its verified C-compatible or Sidra layout.
+pub def emitStoreCellPayload(valReg: Int, elemTy: Type, cellPtr: Int): Void / { LirMod, LirFnBuild } =
+  match cellStoragePlanOf(elemTy).cspMode {
+    CsmScalarI32 -> emit(LiStore(valReg, cellPtr, 0, Lw32U)),
+    CsmScalarF32 -> emit(LiStore(valReg, cellPtr, 0, LwF32)),
+    CsmScalarBool -> emit(LiStore(valReg, cellPtr, 0, Lw8U)),
+    CsmScalarChar -> emit(LiStore(valReg, cellPtr, 0, Lw8U)),
+    CsmPackedCStruct -> emitPackSidraToCBuf(valReg, elemTy, cellPtr, 0),
+    CsmScalar64 -> emitStoreFieldInline(valReg, elemTy, cellPtr, 0),
+    CsmSidraInline -> emitStoreFieldInline(valReg, elemTy, cellPtr, 0),
+  }
+
+/// Read a Sidra value from a `Cell T` payload using its verified C-compatible or Sidra layout.
+pub def emitLoadCellPayload(elemTy: Type, cellPtr: Int): Int / { LirMod, LirFnBuild } =
+  match cellStoragePlanOf(elemTy).cspMode {
+    CsmScalarI32 -> {
+      let r = freshVReg(RcGp);
+      emit(LiLoad(r, cellPtr, 0, Lw32S));
+      r
+    },
+    CsmScalarF32 -> {
+      let r = freshVReg(RcFp32);
+      emit(LiLoad(r, cellPtr, 0, LwF32));
+      r
+    },
+    CsmScalarBool -> {
+      let r = freshVReg(RcGp);
+      emit(LiLoad(r, cellPtr, 0, Lw8U));
+      emitIntCmp(IcNe, r, emitConstI64(0), false)
+    },
+    CsmScalarChar -> {
+      let r = freshVReg(RcGp);
+      emit(LiLoad(r, cellPtr, 0, Lw8U));
+      r
+    },
+    CsmPackedCStruct -> emitUnpackCBufToSidra(cellPtr, 0, elemTy),
+    CsmScalar64 -> emitLoadFieldInline(elemTy, cellPtr, 0),
+    CsmSidraInline -> emitLoadFieldInline(elemTy, cellPtr, 0),
+  }
 
 def callArgKindForCStructTy(ty: Type): CallArgKind / LirMod =
   match classifyAapcs64CStructTy(ty) {
@@ -329,9 +393,7 @@ def emitMarshalExternArg(
   isForeignBoxLink: Bool,
   extLink: String,
   pinnedOwnersRev: Cell (List Int),
-  borrowedMetaRev: Cell (List Int),
-  // `(cellPtr, cBuf, doWritebackFlagReg, innerTy)` for staged `Cell T` out-params
-  cellWritebacksRev: Cell (List (Int, Int, Int, Type))
+  borrowedMetaRev: Cell (List Int)
 ): (Int, CallArgKind) / { LirMod, LirFnBuild } =
   match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
     FfmDirect -> (v, callArgKindForCAbi(expKind)),
@@ -348,57 +410,12 @@ def emitMarshalExternArg(
         TyComp(TyCon("Cell"), it) -> it,
         _ -> expTy,
       };
-      let innerKind = classifyCAbiType(innerTy);
-      let directLayout = cellInnerUsesDirect64Layout(innerKind);
-      let directPlan = planCellOutAliasing(directLayout, -1);
-      if (directPlan.coaPassDirect) {
+      if (cellStoragePlanOf(innerTy).cspDirectCOutPtr) {
+        // Direct C-compatible payload address: zero staging, zero writeback, real-time aliasing & reentrancy.
         (v, CakArgGp64)
       } else {
-        // Staged out-param (`Int32`/`Float32`/`Bool`/`Char`/`extern data` struct):
-        // check runtime pointer identity against earlier staged `Cell` out-params in this call.
-        // If aliased, reuse the first staging buffer and suppress duplicate writeback.
-        let prevList = (@cellWritebacksRev).listRev();
-        let (sz, _) = cStructSizeAlign(innerTy);
-        match prevList {
-          Nil -> {
-            let freshPlan = planCellOutAliasing(false, -1);
-            let cBuf = allocZeroedCBuf(sz);
-            let curVal = emitLoadFieldInline(innerTy, v, 0);
-            emitPackSidraToCBuf(curVal, innerTy, cBuf, 0);
-            let wbFlag = emitConstI64(if (freshPlan.coaDoWriteback) 1 else 0);
-            cellWritebacksRev <- Cons((v, cBuf, wbFlag, innerTy), @cellWritebacksRev);
-            (cBuf, CakArgGp64)
-          },
-          _ -> {
-            let outPtr = freshVReg(RcGp);
-            let wbFlag = freshVReg(RcGp);
-            let doneBlk = newBlock();
-            let idx = cell 0;
-            prevList.forEach(((prevCellPtr, prevBuf, _prevWb, _prevTy)) -> {
-              let aliasPlan = planCellOutAliasing(false, @idx);
-              idx <- @idx + 1;
-              let isAlias = emitIntCmp(IcEq, v, prevCellPtr, false);
-              let hitBlk = newBlock();
-              let nextBlk = newBlock();
-              emitTerm(LtBranch(isAlias, hitBlk, nextBlk));
-              setBlock(hitBlk);
-              emit(LiMov(outPtr, prevBuf, RcGp));
-              emit(LiConstI64(wbFlag, if (aliasPlan.coaDoWriteback) 1 else 0));
-              emitTerm(LtJump(doneBlk));
-              setBlock(nextBlk)
-            });
-            let uniquePlan = planCellOutAliasing(false, -1);
-            let cBuf = allocZeroedCBuf(sz);
-            let curVal = emitLoadFieldInline(innerTy, v, 0);
-            emitPackSidraToCBuf(curVal, innerTy, cBuf, 0);
-            emit(LiMov(outPtr, cBuf, RcGp));
-            emit(LiConstI64(wbFlag, if (uniquePlan.coaDoWriteback) 1 else 0));
-            emitTerm(LtJump(doneBlk));
-            setBlock(doneBlk);
-            cellWritebacksRev <- Cons((v, outPtr, wbFlag, innerTy), @cellWritebacksRev);
-            (outPtr, CakArgGp64)
-          },
-        }
+        setLowerErr("native backend: unsupported Cell out-param payload type in extern '" + extLink + "'");
+        (emitConstI64(0), CakArgGp64)
       }
     },
     FfmBytesRawBuf -> {
@@ -484,17 +501,18 @@ pub def lowerExternCall(
     let cArgsRev: Cell (List (Int, CallArgKind)) = cell Nil;
     let pinnedOwnersRev: Cell (List Int) = cell Nil;
     let borrowedMetaRev: Cell (List Int) = cell Nil;
-    let cellWritebacksRev: Cell (List (Int, Int, Int, Type)) = cell Nil;
-    eachZippedIndexed(callTermArgs, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
-      let actTy = schemeBody(a.tscm);
+    // Phase 1: evaluate all call arguments strictly left-to-right before entering C FFI marshaling.
+    let evaledArgs = callTermArgs.map((a: TaggedTerm) -> (lowerTermFn(a, locals), schemeBody(a.tscm)));
+    // Phase 2: validate and marshal each evaluated argument into its C ABI representation.
+    eachZippedIndexed(evaledArgs, paramTys, (_i: Int, ev: (Int, Type), pty: Type) -> {
+      let (v, actTy) = ev;
       let expKind = classifyCAbiType(pty);
       let actKind = classifyCAbiType(actTy);
       match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
         FfmReject ->
           setLowerErr("native backend: unsupported C FFI parameter ABI type in extern '" + ext.extLink + "'"),
         _ -> {
-          let v = lowerTermFn(a, locals);
-          let (cVal, cak) = emitMarshalExternArg(v, pty, actTy, expKind, actKind, isForeignBoxLink, ext.extLink, pinnedOwnersRev, borrowedMetaRev, cellWritebacksRev);
+          let (cVal, cak) = emitMarshalExternArg(v, pty, actTy, expKind, actKind, isForeignBoxLink, ext.extLink, pinnedOwnersRev, borrowedMetaRev);
           cArgsRev <- Cons((cVal, cak), @cArgsRev)
         },
       }
@@ -528,18 +546,6 @@ pub def lowerExternCall(
         match retBufOpt { Some(b) -> b, None -> emitConstI64(0) }
       },
     };
-    // Write back each unique staged `Cell T` out-param exactly once (aliased duplicates have wbFlag == 0).
-    (@cellWritebacksRev).listRev().forEach(((cellPtr, cBuf, wbFlag, innerTy)) -> {
-      let doWb = emitIntCmp(IcNe, wbFlag, emitConstI64(0), false);
-      let wbBlk = newBlock();
-      let skipBlk = newBlock();
-      emitTerm(LtBranch(doWb, wbBlk, skipBlk));
-      setBlock(wbBlk);
-      let unpacked = emitUnpackCBufToSidra(cBuf, 0, innerTy);
-      emitStoreFieldInline(unpacked, innerTy, cellPtr, 0);
-      emitTerm(LtJump(skipBlk));
-      setBlock(skipBlk)
-    });
     (@borrowedMetaRev).forEach(metaCell -> emitBytesFfiBorrowExitNative(metaCell));
     (@pinnedOwnersRev).forEach(ownerPtr -> emitVoidCall("rc_drop", [(ownerPtr, RcGp)]));
     match retKind {
@@ -695,22 +701,17 @@ pub def lowerCAbiWrapperEx(
 pub def lowerCExportWrapper(sidraName: String, cExportSym: String): Option LirFn / LirMod =
   lowerCAbiWrapperEx(sidraName, cExportSym, true, true)
 
-/// Resolve `cFnPtr(targetName)`: extern symbol address directly, or a synthesized
-/// C ABI callback trampoline for a Sidra function.
+/// Resolve `cFnPtr(targetName)`: extern symbol address directly, or the single canonical
+/// callback trampoline defined in `targetName`'s owning CGU.
 pub def ensureCCallbackTrampolineNative(targetName: String): Int / { LirMod, LirFnBuild } = {
   let mc = curMod();
   match mc.lmProg.coreExterns.get(targetName) {
     Some(ed) -> emitSymAddr(ed.extLink),
-    None -> match mc.lmCbTrampPool.get(targetName) {
-      Some(sym) -> emitSymAddr(sym),
+    None -> match mc.lmProg.coreFns.get(targetName) {
+      Some(_) -> emitSymAddr(canonicalCbTrampSym(targetName)),
       None -> {
-        let trampSym = "__sdr_ncb_" + intToStr(nextSymId());
-        mc.lmCbTrampPool.insert(targetName, trampSym);
-        match lowerCAbiWrapperEx(targetName, trampSym, false, mc.lmModInitPlan.nmipWorkerCanRefInitOnce) {
-          Some(fn) -> mc.lmSynthFnsRev <- Cons(fn, @mc.lmSynthFnsRev),
-          None -> (),
-        };
-        emitSymAddr(trampSym)
+        setLowerErr("native backend: callback target function '" + targetName + "' not found");
+        emitConstI64(0)
       },
     },
   }

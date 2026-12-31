@@ -275,68 +275,100 @@ pub verified def planSimdElemCast(
     ScpIntWidthCast(srcUnsigned, srcBytes, dstBytes)
   }
 
-/// Verified masked-load behavior & container range requirement plan.
-/// `containerKind`: `0 = raw Ptr`, `1 = String (byte units)`, `2 = MutArray/ImmArray (lane units)`.
-/// `highestActiveLane`: `-1` when no lane is active, otherwise `0 .. lanes - 1`.
-pub data SimdMaskedLoadPlan {
-  smlpZeroInitDst: Bool,
-  smlpPreservePassthru: Bool,
-  smlpNeedsRangeCheck: Bool,
-  smlpNeedUnits: Int,
+/// Verified mapping from SIMD unary op (`0..6`) + `(isFloat, elemBytes)` to 128-bit NEON
+/// two-register miscellaneous instruction encoding (`uBit, size2, op5`) or 64-bit integer scalar fallback.
+/// Floating-point rounding ops (`4=floor/FRINTM`, `5=ceil/FRINTP`, `6=round/FRINTN`) emit fixed-mode
+/// ARM64 NEON instructions matching LLVM (`llvm.floor`, `llvm.ceil`, `llvm.roundeven`) independent
+/// of the host FPU rounding mode (`FE_DOWNWARD`/`FE_UPWARD`).
+pub data NeonUnaryPlan {
+  NupHardware(Bool, Int, Int), // (uBit, size2, op5)
+  NupScalarInt64,
 } : Eq
 
-pub verified def planSimdMaskedLoad(
-  isTailCount: Bool,
+pub verified def selectNeonUnaryPlan(op: Int, isFloat: Bool, elemBytes: Int): NeonUnaryPlan
+  requires 0 <= op && op <= 6
+  requires elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8
+  requires isFloat ==> (elemBytes == 4 || elemBytes == 8)
+  requires(!isFloat) ==> (op == 0 || op == 1 || op == 2)
+  ensures p ->
+  ((op == 1) ==> (p == NupHardware(true, 0, 5)))
+  && ((isFloat && op == 0) ==> (p == NupHardware(true, if (elemBytes == 8) 3 else 2, 15)))
+  && ((isFloat && op == 2) ==> (p == NupHardware(false, if (elemBytes == 8) 3 else 2, 15)))
+  && ((isFloat && op == 3) ==> (p == NupHardware(true, if (elemBytes == 8) 3 else 2, 31)))
+  && ((isFloat && op == 4) ==> (p == NupHardware(false, if (elemBytes == 8) 1 else 0, 25)))
+  && ((isFloat && op == 5) ==> (p == NupHardware(false, if (elemBytes == 8) 3 else 2, 24)))
+  && ((isFloat && op == 6) ==> (p == NupHardware(false, if (elemBytes == 8) 1 else 0, 24)))
+  && ((!isFloat && op == 0 && elemBytes <= 4) ==> (p == NupHardware(true, neonElemSizeCode(elemBytes), 11)))
+  && ((!isFloat && op == 2 && elemBytes <= 4) ==> (p == NupHardware(false, neonElemSizeCode(elemBytes), 11)))
+  && ((!isFloat && (op == 0 || op == 2) && elemBytes == 8) ==> (p == NupScalarInt64))
+  = if (op == 1) {
+    NupHardware(true, 0, 5) // MVN.16B
+  } else if (isFloat) {
+    let fBit = if (elemBytes == 8) 1 else 0;
+    if (op == 0) NupHardware(true, 2 + fBit, 15) // FNEG
+    else if (op == 2) NupHardware(false, 2 + fBit, 15) // FABS
+    else if (op == 3) NupHardware(true, 2 + fBit, 31) // FSQRT
+    else if (op == 4) NupHardware(false, fBit, 25) // FRINTM (floor)
+    else if (op == 5) NupHardware(false, 2 + fBit, 24) // FRINTP (ceil)
+    else NupHardware(false, fBit, 24) // FRINTN (roundeven, ties-to-even)
+  } else if (elemBytes <= 4) {
+    NupHardware(op == 0, neonElemSizeCode(elemBytes), 11) // NEG / ABS
+  } else {
+    NupScalarInt64
+  }
+
+/// Mutually exclusive destination-initialization action for masked SIMD loads.
+pub data SimdMaskInitAction {
+  SmiaZeroDst,
+  SmiaCopyPassthru,
+} : Eq
+
+/// Verified masked-load initialization strategy:
+///   - Tail-count loads zero-initialize destination lanes beyond `count` (`SmiaZeroDst`).
+///   - Normal mask-vector loads copy `passthru` first so inactive lanes preserve `passthru` (`SmiaCopyPassthru`).
+pub verified def planSimdMaskedLoad(isTailCount: Bool): SimdMaskInitAction
+  ensures act ->
+  (isTailCount <==> (act == SmiaZeroDst))
+  && (!isTailCount <==> (act == SmiaCopyPassthru))
+  = if (isTailCount) SmiaZeroDst else SmiaCopyPassthru
+
+/// Verified dynamic active-lane range-check plan shared by masked SIMD loads and stores.
+/// For any non-zero `maskBits` of `lanes` bits:
+///   - highest active lane index is `63 - clz64(maskBits)`, so required span is `sarpClzSubBase - clz64(maskBits)`
+///     with `sarpClzSubBase == 64` (bit 0 -> span 1, bit `lanes - 1` -> span `lanes`).
+///   - unit scale is `elemBytes` for `String` (`containerKind == 1`, byte units),
+///     `1` for `MutArray`/`ImmArray` (`containerKind == 2`, element units),
+///     and disabled (`sarpCheckBounds == false`) for raw `Ptr` (`containerKind == 0`).
+pub data SimdActiveRangePlan {
+  sarpCheckBounds: Bool,
+  sarpClzSubBase: Int,
+  sarpUnitScale: Int,
+} : Eq
+
+pub verified def planSimdActiveRangeCheck(
   containerKind: Int,
-  highestActiveLane: Int,
   lanes: Int,
   elemBytes: Int
-): SimdMaskedLoadPlan
+): SimdActiveRangePlan
   requires 0 <= containerKind && containerKind <= 2
   requires elemBytes == 1 || elemBytes == 2 || elemBytes == 4 || elemBytes == 8
   requires lanes == 2 || lanes == 4 || lanes == 8 || lanes == 16 || lanes == 32
   requires lanes * elemBytes == 16 || lanes * elemBytes == 32
-  requires -1 <= highestActiveLane && highestActiveLane < lanes
   ensures p ->
-  (p.smlpZeroInitDst == isTailCount)
-  && (p.smlpPreservePassthru == !isTailCount)
-  && (isTailCount ==> (!p.smlpNeedsRangeCheck && p.smlpNeedUnits == 0))
-  && ((!isTailCount && highestActiveLane < 0) ==> (!p.smlpNeedsRangeCheck && p.smlpNeedUnits == 0))
-  && ((!isTailCount && containerKind == 0) ==> (!p.smlpNeedsRangeCheck && p.smlpNeedUnits == 0))
-  && ((!isTailCount && containerKind == 1 && highestActiveLane >= 0) ==> (
-    p.smlpNeedsRangeCheck
-    && p.smlpNeedUnits == (highestActiveLane + 1) * elemBytes
-    && p.smlpNeedUnits >= elemBytes
-    && p.smlpNeedUnits <= lanes * elemBytes
+  (p.sarpCheckBounds <==> (containerKind == 1 || containerKind == 2))
+  && ((containerKind == 0) ==> (!p.sarpCheckBounds && p.sarpClzSubBase == 0 && p.sarpUnitScale == 0))
+  && ((containerKind == 1) ==> (p.sarpCheckBounds && p.sarpClzSubBase == 64 && p.sarpUnitScale == elemBytes))
+  && ((containerKind == 2) ==> (p.sarpCheckBounds && p.sarpClzSubBase == 64 && p.sarpUnitScale == 1))
+  && (p.sarpCheckBounds ==> (
+    (p.sarpClzSubBase - 63) * p.sarpUnitScale == p.sarpUnitScale
+    && (p.sarpClzSubBase - (64 - lanes)) * p.sarpUnitScale == lanes * p.sarpUnitScale
   ))
-  && ((!isTailCount && containerKind == 2 && highestActiveLane >= 0) ==> (
-    p.smlpNeedsRangeCheck
-    && p.smlpNeedUnits == highestActiveLane + 1
-    && p.smlpNeedUnits >= 1
-    && p.smlpNeedUnits <= lanes
-  ))
-  = if (isTailCount) {
-    SimdMaskedLoadPlan {
-      smlpZeroInitDst: true,
-      smlpPreservePassthru: false,
-      smlpNeedsRangeCheck: false,
-      smlpNeedUnits: 0,
-    }
-  } else if (containerKind == 0 || highestActiveLane < 0) {
-    SimdMaskedLoadPlan {
-      smlpZeroInitDst: false,
-      smlpPreservePassthru: true,
-      smlpNeedsRangeCheck: false,
-      smlpNeedUnits: 0,
-    }
+  = if (containerKind == 1) {
+    SimdActiveRangePlan { sarpCheckBounds: true, sarpClzSubBase: 64, sarpUnitScale: elemBytes }
+  } else if (containerKind == 2) {
+    SimdActiveRangePlan { sarpCheckBounds: true, sarpClzSubBase: 64, sarpUnitScale: 1 }
   } else {
-    let units = if (containerKind == 1) (highestActiveLane + 1) * elemBytes else highestActiveLane + 1;
-    SimdMaskedLoadPlan {
-      smlpZeroInitDst: false,
-      smlpPreservePassthru: true,
-      smlpNeedsRangeCheck: true,
-      smlpNeedUnits: units,
-    }
+    SimdActiveRangePlan { sarpCheckBounds: false, sarpClzSubBase: 0, sarpUnitScale: 0 }
   }
 
 // ============================================================================
@@ -362,6 +394,19 @@ def emitSimdContainerRangeTrapNative(base: Int, idx: Int, needUnits: Int): Void 
   emitVoidCall("sdr_bounds_fail64", [(idx, RcGp), (cLen, RcGp)]);
   emitTerm(LtUnreachable);
   setBlock(okBlk)
+}
+
+def emitSimdActiveRangeCheckNative(base: Int, idx: Int, maskBits: Int, containerKind: Int, sh: SimdShape): Void / LirFnBuild = {
+  let rp = planSimdActiveRangeCheck(containerKind, sh.ssLanes, sh.ssElemBytes);
+  if (rp.sarpCheckBounds) {
+    let lz = freshVReg(RcGp);
+    emit(LiIntUn(lz, IuClz, maskBits, false));
+    let needLanes = emitIntBin(IbSub, emitConstI64(rp.sarpClzSubBase), lz, false);
+    let needUnits =
+      if (rp.sarpUnitScale > 1) emitIntBin(IbMul, needLanes, emitConstI64(rp.sarpUnitScale), false)
+      else needLanes;
+    emitSimdContainerRangeTrapNative(base, idx, needUnits)
+  }
 }
 
 def simdLaneLoadWidth(sh: SimdShape): LoadWidth =
@@ -497,71 +542,31 @@ def emitSimdBinNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / LirFnBuil
 
 def emitSimdUnaryNative(op: Int, sh: SimdShape, va: Int): Int / LirFnBuild = {
   let dst = emitStackSlotAddr(sh.ssTotalBytes);
-  if (op == 1) {
-    // Bitwise NOT: MVN.16B
-    forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, true, 0, 5)));
-    dst
-  } else if (sh.ssFloat) {
-    let sz2 = if (sh.ssElemBytes == 8) 3 else 2;
-    if (op == 0) {
-      // FNEG
-      forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, true, sz2, 15)));
+  match selectNeonUnaryPlan(op, sh.ssFloat, sh.ssElemBytes) {
+    NupHardware(uBit, sz2, op5) -> {
+      forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, uBit, sz2, op5)));
       dst
-    } else if (op == 2) {
-      // FABS
-      forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, false, sz2, 15)));
-      dst
-    } else if (op == 3) {
-      // FSQRT
-      forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, true, sz2, 31)));
-      dst
-    } else {
-      let isF64 = sh.ssElemBytes == 8;
-      let rc = if (isF64) RcFp64 else RcFp32;
-      let fnSym =
-        if (op == 4) (if (isF64) "floor" else "floorf")
-        else if (op == 5) (if (isF64) "ceil" else "ceilf")
-        else (if (isF64) "rint" else "rintf");
+    },
+    NupScalarInt64 -> {
+      // 64-bit integer NEG / ABS
       for (i = 0) {
         if (i < sh.ssLanes) {
           let off = i * sh.ssElemBytes;
           let x = loadLaneConstOff(va, off, sh);
-          let y = emitCall(fnSym, [(x, rc)], rc);
-          storeLaneConstOff(y, dst, off, sh);
+          let neg = freshVReg(RcGp);
+          emit(LiIntUn(neg, IuNeg, x, false));
+          let res = if (op == 0) neg else {
+            let isNeg = emitIntCmp(IcSLt, x, emitConstI64(0), false);
+            let r = freshVReg(RcGp);
+            emit(LiSelect(r, isNeg, neg, x, RcGp));
+            r
+          };
+          storeLaneConstOff(res, dst, off, sh);
           continue(i + 1)
         }
       };
       dst
-    }
-  } else if (op == 0 && sh.ssElemBytes <= 4) {
-    // NEG
-    let sz2 = neonElemSizeCode(sh.ssElemBytes);
-    forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, true, sz2, 11)));
-    dst
-  } else if (op == 2 && sh.ssElemBytes <= 4) {
-    // ABS
-    let sz2 = neonElemSizeCode(sh.ssElemBytes);
-    forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiNeonUn128(dst, va, off, false, sz2, 11)));
-    dst
-  } else {
-    // 64-bit integer NEG / ABS
-    for (i = 0) {
-      if (i < sh.ssLanes) {
-        let off = i * sh.ssElemBytes;
-        let x = loadLaneConstOff(va, off, sh);
-        let neg = freshVReg(RcGp);
-        emit(LiIntUn(neg, IuNeg, x, false));
-        let res = if (op == 0) neg else {
-          let isNeg = emitIntCmp(IcSLt, x, emitConstI64(0), false);
-          let r = freshVReg(RcGp);
-          emit(LiSelect(r, isNeg, neg, x, RcGp));
-          r
-        };
-        storeLaneConstOff(res, dst, off, sh);
-        continue(i + 1)
-      }
-    };
-    dst
+    },
   }
 }
 
@@ -1155,95 +1160,86 @@ pub def tryLowerSimdBuiltin(
           TyComp(TyCon(cn), _) if (cn == "MutArray" || cn == "ImmArray") -> 2,
           _ -> 0,
         };
-        let staticPlan = planSimdMaskedLoad(isTailCount, containerKind, 0, sh.ssLanes, sh.ssElemBytes);
-        if (staticPlan.smlpZeroInitDst) {
-          emitZeroWords(dst, sh.ssTotalBytes >>> 3);
-          let count = ea(2);
-          let badCount = emitIntBin(IbOr, emitIntCmp(IcSLt, count, emitConstI64(0), false), emitIntCmp(IcSGt, count, emitConstI64(sh.ssTotalBytes), false), false);
-          let cFailBlk = newBlock();
-          let cOkBlk = newBlock();
-          emitTerm(LtBranch(badCount, cFailBlk, cOkBlk));
-          setBlock(cFailBlk);
-          emitVoidCall("sdr_bounds_fail64", [(count, RcGp), (emitConstI64(sh.ssTotalBytes), RcGp)]);
-          emitTerm(LtUnreachable);
-          setBlock(cOkBlk);
-          let srcBase = if (containerKind == 1) {
-            emitSimdContainerRangeTrapNative(base, idx, count);
-            emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
-          } else {
-            emitIntBin(IbAdd, base, idx, false)
-          };
-          let _ = emitCall("memcpy", [(dst, RcGp), (srcBase, RcGp), (count, RcGp)], RcGp);
-          Some(dst)
-        } else {
-          // Normal masked load: preserve `passthru` (arg 3) for inactive lanes first!
-          let maskPtr = ea(2);
-          let passthruPtr = ea(3);
-          emitCopyWords(dst, passthruPtr, sh.ssTotalBytes >>> 3);
+        match planSimdMaskedLoad(isTailCount) {
+          SmiaZeroDst -> {
+            emitZeroWords(dst, sh.ssTotalBytes >>> 3);
+            let count = ea(2);
+            let badCount = emitIntBin(IbOr, emitIntCmp(IcSLt, count, emitConstI64(0), false), emitIntCmp(IcSGt, count, emitConstI64(sh.ssTotalBytes), false), false);
+            let cFailBlk = newBlock();
+            let cOkBlk = newBlock();
+            emitTerm(LtBranch(badCount, cFailBlk, cOkBlk));
+            setBlock(cFailBlk);
+            emitVoidCall("sdr_bounds_fail64", [(count, RcGp), (emitConstI64(sh.ssTotalBytes), RcGp)]);
+            emitTerm(LtUnreachable);
+            setBlock(cOkBlk);
+            let srcBase = if (containerKind == 1) {
+              emitSimdContainerRangeTrapNative(base, idx, count);
+              emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
+            } else {
+              emitIntBin(IbAdd, base, idx, false)
+            };
+            let _ = emitCall("memcpy", [(dst, RcGp), (srcBase, RcGp), (count, RcGp)], RcGp);
+            Some(dst)
+          },
+          SmiaCopyPassthru -> {
+            // Normal masked load: copy `passthru` (arg 3) first so inactive lanes preserve `passthru`.
+            let maskPtr = ea(2);
+            let passthruPtr = ea(3);
+            emitCopyWords(dst, passthruPtr, sh.ssTotalBytes >>> 3);
 
-          let msbShift = sh.ssElemBytes * 8 - 1;
-          let mlw = if (sh.ssElemBytes == 1) Lw8U else if (sh.ssElemBytes == 2) Lw16U else if (sh.ssElemBytes == 4) Lw32U else Lw64;
-          // Build bitmask of active lanes (matches LLVM `emitSimdActiveNeedLanes`).
-          let mbits = cell emitConstI64(0);
-          for (i = 0) {
-            if (i < sh.ssLanes) {
-              let mv = freshVReg(RcGp);
-              emit(LiLoad(mv, maskPtr, i * sh.ssElemBytes, mlw));
-              let bit = emitIntBin(IbAnd, emitIntBin(IbLShr, mv, emitConstI64(msbShift), false), emitConstI64(1), false);
-              let shifted = emitIntBin(IbShl, bit, emitConstI64(i), false);
-              mbits <- emitIntBin(IbOr, @mbits, shifted, false);
-              continue(i + 1)
-            }
-          };
-          let maskBits = @mbits;
-          let anyActive = emitIntCmp(IcNe, maskBits, emitConstI64(0), false);
-          let actBlk = newBlock();
-          let doneBlk = newBlock();
-          emitTerm(LtBranch(anyActive, actBlk, doneBlk));
-          setBlock(actBlk);
+            let msbShift = sh.ssElemBytes * 8 - 1;
+            let mlw = if (sh.ssElemBytes == 1) Lw8U else if (sh.ssElemBytes == 2) Lw16U else if (sh.ssElemBytes == 4) Lw32U else Lw64;
+            let mbits = cell emitConstI64(0);
+            for (i = 0) {
+              if (i < sh.ssLanes) {
+                let mv = freshVReg(RcGp);
+                emit(LiLoad(mv, maskPtr, i * sh.ssElemBytes, mlw));
+                let bit = emitIntBin(IbAnd, emitIntBin(IbLShr, mv, emitConstI64(msbShift), false), emitConstI64(1), false);
+                let shifted = emitIntBin(IbShl, bit, emitConstI64(i), false);
+                mbits <- emitIntBin(IbOr, @mbits, shifted, false);
+                continue(i + 1)
+              }
+            };
+            let maskBits = @mbits;
+            let anyActive = emitIntCmp(IcNe, maskBits, emitConstI64(0), false);
+            let actBlk = newBlock();
+            let doneBlk = newBlock();
+            emitTerm(LtBranch(anyActive, actBlk, doneBlk));
+            setBlock(actBlk);
 
-          if (staticPlan.smlpNeedsRangeCheck) {
-            // Checked container (`String` byte units or `MutArray`/`ImmArray` lane units):
-            // highest active lane index = 63 - clz(maskBits), needLanes = 64 - clz(maskBits).
-            let lz = freshVReg(RcGp);
-            emit(LiIntUn(lz, IuClz, maskBits, false));
-            let needLanes = emitIntBin(IbSub, emitConstI64(64), lz, false);
-            let needUnits =
-              if (containerKind == 1 && sh.ssElemBytes > 1) emitIntBin(IbMul, needLanes, emitConstI64(sh.ssElemBytes), false)
-              else needLanes;
-            emitSimdContainerRangeTrapNative(base, idx, needUnits)
-          };
+            emitSimdActiveRangeCheckNative(base, idx, maskBits, containerKind, sh);
 
-          let isArr = containerKind == 2;
-          let srcBase =
-            if (containerKind == 1) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
-            else if (containerKind == 2) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
-            else emitIntBin(IbAdd, base, idx, false);
+            let isArr = containerKind == 2;
+            let srcBase =
+              if (containerKind == 1) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
+              else if (containerKind == 2) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
+              else emitIntBin(IbAdd, base, idx, false);
 
-          for (i = 0) {
-            if (i < sh.ssLanes) {
-              let laneBit = emitIntBin(IbAnd, emitIntBin(IbLShr, maskBits, emitConstI64(i), false), emitConstI64(1), false);
-              let loadBlk = newBlock();
-              let skipBlk = newBlock();
-              emitTerm(LtBranch(laneBit, loadBlk, skipBlk));
-              setBlock(loadBlk);
-              if (isArr) {
-                let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-                let v = freshVReg(simdLaneRegClass(sh));
-                emit(LiLoad(v, srcBase, i * 8, lw));
-                storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
-              } else {
-                let v = loadLaneConstOff(srcBase, i * sh.ssElemBytes, sh);
-                storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
-              };
-              emitTerm(LtJump(skipBlk));
-              setBlock(skipBlk);
-              continue(i + 1)
-            }
-          };
-          emitTerm(LtJump(doneBlk));
-          setBlock(doneBlk);
-          Some(dst)
+            for (i = 0) {
+              if (i < sh.ssLanes) {
+                let laneBit = emitIntBin(IbAnd, emitIntBin(IbLShr, maskBits, emitConstI64(i), false), emitConstI64(1), false);
+                let loadBlk = newBlock();
+                let skipBlk = newBlock();
+                emitTerm(LtBranch(laneBit, loadBlk, skipBlk));
+                setBlock(loadBlk);
+                if (isArr) {
+                  let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
+                  let v = freshVReg(simdLaneRegClass(sh));
+                  emit(LiLoad(v, srcBase, i * 8, lw));
+                  storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
+                } else {
+                  let v = loadLaneConstOff(srcBase, i * sh.ssElemBytes, sh);
+                  storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
+                };
+                emitTerm(LtJump(skipBlk));
+                setBlock(skipBlk);
+                continue(i + 1)
+              }
+            };
+            emitTerm(LtJump(doneBlk));
+            setBlock(doneBlk);
+            Some(dst)
+          },
         }
       },
     },
@@ -1275,13 +1271,7 @@ pub def tryLowerSimdBuiltin(
         let doneBlk = newBlock();
         emitTerm(LtBranch(anyActive, actBlk, doneBlk));
         setBlock(actBlk);
-        let storePlan = planSimdMaskedLoad(false, if (isArr) 2 else 0, 0, sh.ssLanes, sh.ssElemBytes);
-        if (storePlan.smlpNeedsRangeCheck) {
-          let lz = freshVReg(RcGp);
-          emit(LiIntUn(lz, IuClz, maskBits, false));
-          let needLanes = emitIntBin(IbSub, emitConstI64(64), lz, false);
-          emitSimdContainerRangeTrapNative(base, idx, needLanes)
-        };
+        emitSimdActiveRangeCheckNative(base, idx, maskBits, if (isArr) 2 else 0, sh);
         let dstBase = if (isArr) {
           emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
         } else {

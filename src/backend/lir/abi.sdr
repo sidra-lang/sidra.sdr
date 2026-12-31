@@ -13,7 +13,7 @@ use core.layout.{
   UnboxedAdtSpec, UaZst, UaTransparent, UaNullNiche, UaEnum, UaStruct,
   unboxedAdtSpecIn, nullableBoxedAdtSpecIn, unwrapTransparentTypeIn, typeSizeAndAlignIn
 }
-use core.rc.classify.{RcTypeKind, classifyRcTypeKindIn, typeMayFormCycleIn}
+use core.rc.classify.{RcTypeKind, RtkNone, classifyRcTypeKindIn, typeMayFormCycleIn}
 use codegen.shared.{eachZippedIndexed, isVoidTy, tyConName, substTypeList, extractAdtNameAndArgs, findVariantByTag, parseSimdShape}
 use backend.lir.types.{
   RegClass, RcGp, RcFp64, RcFp32,
@@ -167,62 +167,76 @@ pub verified def classifyAapcs64Struct(
   else if (byteSz <= 16) AacIntRegs(2, byteSz)
   else AacIndirect(byteSz, align)
 
-/// Verified `Cell T` C FFI out-parameter aliasing & writeback decision kernel.
-/// Preserves C pointer aliasing identity across multiple `Cell` out-params in a single FFI call:
-///   - `isDirect64Layout`: 64-bit bit-identical payloads (`Int`/`Int64`/`Float`/`Ptr`/`Option Ptr`/`CFnPtr`)
-///     pass the runtime `Cell` payload address directly (zero staging, zero writeback, exact aliasing).
-///   - Staged payloads (`Int32`/`Float32`/`Bool`/`Char`/`extern data` struct):
-///     * `matchedPrevIdx >= 0` (runtime identity matches an earlier staged `Cell`): reuses that
-///       earlier staging buffer pointer and suppresses duplicate writeback (`coaDoWriteback == false`).
-///     * `matchedPrevIdx < 0` (first occurrence of this runtime `Cell`): allocates one staging
-///       buffer and performs exactly one writeback after the call (`coaDoWriteback == true`).
-pub data CellOutAction {
-  coaPassDirect: Bool,
-  coaReusePrevBuf: Bool,
-  coaAllocStageBuf: Bool,
-  coaDoWriteback: Bool,
-  coaPrevIdx: Int,
+/// Unified `Cell T` payload storage mode shared identically by Sidra (`cell`, `@c`, `c <- v`)
+/// and C FFI out-parameters (`Cell T` -> `T *`).
+/// Every C-compatible non-RC payload (`Int64`, `Float64`, `Ptr`, `Option Ptr`, `CFnPtr`, `Int32`,
+/// `Float32`, `Bool`, `Char`, and non-RC `extern data` structs) is stored directly in its native
+/// C ABI memory layout inside the `Cell` payload, eliminating out-param staging/writeback and
+/// guaranteeing real-time shared state across C, Sidra, aliased parameters, and reentrant callbacks.
+pub data CellStorageMode {
+  CsmScalar64,
+  CsmScalarI32,
+  CsmScalarF32,
+  CsmScalarBool,
+  CsmScalarChar,
+  CsmPackedCStruct,
+  CsmSidraInline,
 } : Eq
 
-pub verified def planCellOutAliasing(
-  isDirect64Layout: Bool,
-  matchedPrevIdx: Int
-): CellOutAction
-  requires -1 <= matchedPrevIdx && matchedPrevIdx <= 64
-  ensures a ->
-  (isDirect64Layout ==> (a.coaPassDirect && !a.coaReusePrevBuf && !a.coaAllocStageBuf && !a.coaDoWriteback && a.coaPrevIdx == -1))
-  && ((!isDirect64Layout && matchedPrevIdx >= 0) ==> (!a.coaPassDirect && a.coaReusePrevBuf && !a.coaAllocStageBuf && !a.coaDoWriteback && a.coaPrevIdx == matchedPrevIdx))
-  && ((!isDirect64Layout && matchedPrevIdx < 0) ==> (!a.coaPassDirect && !a.coaReusePrevBuf && a.coaAllocStageBuf && a.coaDoWriteback && a.coaPrevIdx == -1))
-  && (a.coaPassDirect != a.coaReusePrevBuf || a.coaAllocStageBuf)
-  && !(a.coaPassDirect && a.coaReusePrevBuf)
-  && !(a.coaPassDirect && a.coaAllocStageBuf)
-  && !(a.coaReusePrevBuf && a.coaAllocStageBuf)
-  = if (isDirect64Layout) {
-    CellOutAction { coaPassDirect: true, coaReusePrevBuf: false, coaAllocStageBuf: false, coaDoWriteback: false, coaPrevIdx: -1 }
-  } else if (matchedPrevIdx >= 0) {
-    CellOutAction { coaPassDirect: false, coaReusePrevBuf: true, coaAllocStageBuf: false, coaDoWriteback: false, coaPrevIdx: matchedPrevIdx }
-  } else {
-    CellOutAction { coaPassDirect: false, coaReusePrevBuf: false, coaAllocStageBuf: true, coaDoWriteback: true, coaPrevIdx: -1 }
-  }
+pub data CellStoragePlan {
+  cspMode: CellStorageMode,
+  cspAllocBytes: Int,
+  cspZeroInit: Bool,
+  cspDirectCOutPtr: Bool,
+} : Eq
 
-/// Check whether a `Cell T` inner C-ABI kind has identical 64-bit in-memory representation
-/// in Sidra `Cell` storage and C pointer targets (eligible for direct zero-copy passing).
-pub verified def cellInnerUsesDirect64Layout(innerKind: NativeCAbiKind): Bool
-  ensures direct ->
-  (direct <==> (
-    innerKind == CakInt64
-    || innerKind == CakFloat64
-    || innerKind == CakPtr
-    || innerKind == CakOptionPtr
-    || innerKind == CakCFnPtr
+/// Verified `Cell T` storage & C out-parameter eligibility kernel.
+pub verified def planCellStorageLayout(
+  innerKind: NativeCAbiKind,
+  innerHasRc: Bool,
+  cStructBytes: Int,
+  sidraWords: Int
+): CellStoragePlan
+  requires cStructBytes >= 0 && cStructBytes <= 65536
+  requires sidraWords >= 1 && sidraWords <= 8192
+  requires innerKind == CakCStruct ==> cStructBytes >= 1
+  ensures p ->
+  p.cspAllocBytes >= 8
+  && (p.cspAllocBytes & 7) == 0
+  && ((innerKind == CakInt32 && !innerHasRc) <==> (p.cspMode == CsmScalarI32 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakFloat32 && !innerHasRc) <==> (p.cspMode == CsmScalarF32 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakBool && !innerHasRc) <==> (p.cspMode == CsmScalarBool && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakChar && !innerHasRc) <==> (p.cspMode == CsmScalarChar && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr))
+  && ((innerKind == CakCStruct && !innerHasRc) <==> (
+    p.cspMode == CsmPackedCStruct
+    && p.cspAllocBytes >= cStructBytes
+    && p.cspAllocBytes - cStructBytes < 8
+    && p.cspZeroInit
+    && p.cspDirectCOutPtr
   ))
-  = match innerKind {
-    CakInt64 -> true,
-    CakFloat64 -> true,
-    CakPtr -> true,
-    CakOptionPtr -> true,
-    CakCFnPtr -> true,
-    _ -> false,
+  && (((innerKind == CakInt64 || innerKind == CakFloat64 || innerKind == CakPtr || innerKind == CakOptionPtr || innerKind == CakCFnPtr) && !innerHasRc) <==> (
+    p.cspMode == CsmScalar64 && p.cspAllocBytes == 8 && !p.cspZeroInit && p.cspDirectCOutPtr
+  ))
+  && (p.cspDirectCOutPtr <==> (p.cspMode != CsmSidraInline))
+  && ((p.cspMode == CsmSidraInline) ==> (p.cspAllocBytes == sidraWords * 8 && !p.cspZeroInit && !p.cspDirectCOutPtr))
+  = if (innerHasRc) {
+    CellStoragePlan { cspMode: CsmSidraInline, cspAllocBytes: sidraWords * 8, cspZeroInit: false, cspDirectCOutPtr: false }
+  } else match innerKind {
+    CakInt64 -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakFloat64 -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakOptionPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakCFnPtr -> CellStoragePlan { cspMode: CsmScalar64, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakInt32 -> CellStoragePlan { cspMode: CsmScalarI32, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakFloat32 -> CellStoragePlan { cspMode: CsmScalarF32, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakBool -> CellStoragePlan { cspMode: CsmScalarBool, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakChar -> CellStoragePlan { cspMode: CsmScalarChar, cspAllocBytes: 8, cspZeroInit: false, cspDirectCOutPtr: true },
+    CakCStruct -> {
+      let aligned = (cStructBytes + 7) & (0 - 8);
+      let allocSz = if (aligned < 8) 8 else aligned;
+      CellStoragePlan { cspMode: CsmPackedCStruct, cspAllocBytes: allocSz, cspZeroInit: true, cspDirectCOutPtr: true }
+    },
+    _ -> CellStoragePlan { cspMode: CsmSidraInline, cspAllocBytes: sidraWords * 8, cspZeroInit: false, cspDirectCOutPtr: false },
   }
 
 /// Pure null-niche runtime check strategy selector, matching `codegen.emitNichePtrIsPayload`.
@@ -630,12 +644,19 @@ pub def classifyCAbiType(ty: Type): NativeCAbiKind / LirMod =
     TyCon("ForeignPtr") -> CakForeignPtr,
     TyCon(n) if (isStdBytesAdt(n)) -> CakBytes,
     TyComp(TyCon("Cell"), inner) ->
-      match classifyCAbiType(inner) {
-        CakVoid -> CakUnsupported,
-        CakBytes -> CakUnsupported,
-        CakCellOut -> CakUnsupported,
-        CakUnsupported -> CakUnsupported,
-        _ -> CakCellOut,
+      if (rcKindOf(inner) != RtkNone) CakUnsupported
+      else match classifyCAbiType(inner) {
+        CakInt64 -> CakCellOut,
+        CakInt32 -> CakCellOut,
+        CakBool -> CakCellOut,
+        CakChar -> CakCellOut,
+        CakFloat64 -> CakCellOut,
+        CakFloat32 -> CakCellOut,
+        CakPtr -> CakCellOut,
+        CakOptionPtr -> CakCellOut,
+        CakCFnPtr -> CakCellOut,
+        CakCStruct -> CakCellOut,
+        _ -> CakUnsupported,
       },
     TyComp(TyCon(optNm), inner) if (optNm == "std.option.Option" || optNm == "Option") ->
       match unwrapTy(inner) {

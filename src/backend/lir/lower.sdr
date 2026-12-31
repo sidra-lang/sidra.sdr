@@ -11,7 +11,7 @@ use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vec
 use std.map.{mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.str.{strStartsWith, intToStr}
 use ast.{
-  Type, TyVoid, TyCon, TyArr, TyComp, schemeBody,
+  Type, TyVoid, TyCon, TyArr, TyComp, schemeBody, sortUniqueStrings,
   LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
   OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
   OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -37,7 +37,8 @@ use builtins.{lookupBuiltinId, BiCFnPtrTyped}
 use backend.lir.types.{
   RegClass, RcGp, RcFp64, RcFp32, Lw64,
   callArgFromRegClass, LrkVoid, LrkScalar,
-  NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts, NativeModInitPlan,
+  NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts,
+  NativeBootDepSummary, NativeModInitPlan, CallbackTrampPlan,
   IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNeg, IuNot,
   IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe,
@@ -52,10 +53,10 @@ use backend.lir.types.{
 }
 use backend.lir.emit.{
   LirMod, LirFnBuild, withLirMod, withLirFn, curMod, curFn,
-  setLowerErr, allocUniqueFnSym, internStringLit, internStaticClosure, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx,
+  setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, internStringLit, internStaticClosure, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx,
   freshVReg, newBlock, setBlock, curTerminated, emit, emitTerm,
   emitStackSlotAddr, emitConstI64, emitConstF64, emitConstF32, emitSymAddr,
-  emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitCopyWords, finishFn
+  emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitZeroWords, emitCopyWords, finishFn
 }
 use backend.lir.abi.{
   regClassOfTy, isInt32Ty, isFloat64Ty, isFloat32Ty, isStringTy,
@@ -68,7 +69,10 @@ use backend.lir.rc.{
   emitSingleNativeCleanup, emitNativeCleanupsTo, isNativeLocalDataStackAllocable, emitStackMakeDataLir
 }
 use backend.lir.pat.{emitPatCheckAndBind}
-use backend.lir.ffi.{emitStrConcat2, emitDivZeroGuard, lowerExternCall, lowerCExportWrapper}
+use backend.lir.ffi.{
+  emitStrConcat2, emitDivZeroGuard, lowerExternCall, lowerCExportWrapper, lowerCAbiWrapperEx,
+  cellStoragePlanOf, emitStoreCellPayload
+}
 use backend.lir.builtins.{tryLowerBuiltinCall}
 
 // ============================================================================
@@ -145,8 +149,12 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { LirMo
         TmApplyDir(avd, Cons(initTm, Nil)) if (avd.vname == "$gs$localCellNew") -> {
           let initV = lowerTerm(initTm, locals);
           let elemTy = schemeBody(initTm.tscm);
-          let cellPtr = emitStackShellWithImmortalHeader(aggWordCount(elemTy) * 8);
-          emitStoreFieldInline(initV, elemTy, cellPtr, 0);
+          let cellPlan = cellStoragePlanOf(elemTy);
+          let cellPtr = emitStackShellWithImmortalHeader(cellPlan.cspAllocBytes);
+          if (cellPlan.cspZeroInit) {
+            emitZeroWords(cellPtr, cellPlan.cspAllocBytes >>> 3)
+          };
+          emitStoreCellPayload(initV, elemTy, cellPtr);
           let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(elemTy) != RtkNone);
           (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None)
         },
@@ -1047,68 +1055,135 @@ def emitCguDynRcInitFns(tblSym: String, nDescs: Int): (LirFn, LirFn) / LirMod = 
   (bodyFn, onceFn)
 }
 
-/// Verified program-level Mach-O `__mod_init_func` and `__sdr_ninit_once` visibility planner.
-/// Unifies boot definition, cross-CGU global export visibility, MT-active activation, and
-/// worker callback referenceability so every synthesized C callback trampoline resolves to a
-/// unique visible `__sdr_ninit_once` entry in both single-CGU and multi-CGU builds.
+/// Verified 7-bit bijective digest word over `NativeBootDepSummary`.
+/// Shared by both `__boot` code emission (`planNativeModInitVisibility`) and `__boot` CGU
+/// cache keying (`computeNativeCguBucketKey`), guaranteeing that flipping any boot dependency
+/// flag (including `nbdsHasAnyCallback`) deterministically changes the boot cache key input.
+pub verified def nativeBootKeyDepsWord(dep: NativeBootDepSummary): Int
+  ensures w ->
+  0 <= w && w <= 127
+  && ((w & 1) == (if (dep.nbdsIsMultiCgu) 1 else 0))
+  && (((w >>> 1) & 1) == (if (dep.nbdsHasGlobalsInit) 1 else 0))
+  && (((w >>> 2) & 1) == (if (dep.nbdsHasCtors) 1 else 0))
+  && (((w >>> 3) & 1) == (if (dep.nbdsHasCExports) 1 else 0))
+  && (((w >>> 4) & 1) == (if (dep.nbdsHasCliExports) 1 else 0))
+  && (((w >>> 5) & 1) == (if (dep.nbdsNoMain) 1 else 0))
+  && (((w >>> 6) & 1) == (if (dep.nbdsHasAnyCallback) 1 else 0))
+  = (if (dep.nbdsIsMultiCgu) 1 else 0)
+  | (if (dep.nbdsHasGlobalsInit) 2 else 0)
+  | (if (dep.nbdsHasCtors) 4 else 0)
+  | (if (dep.nbdsHasCExports) 8 else 0)
+  | (if (dep.nbdsHasCliExports) 16 else 0)
+  | (if (dep.nbdsNoMain) 32 else 0)
+  | (if (dep.nbdsHasAnyCallback) 64 else 0)
+
+/// Verified program-level Mach-O `__mod_init_func` and `__sdr_ninit_once` startup-phase
+/// and visibility planner.
+/// Separates:
+///   - `nmipEmitInitOnce`: whether `__sdr_ninit_once` exists;
+///   - `nmipRegisterModInit`: whether `__sdr_ninit_once` is registered in Mach-O `__mod_init_func`
+///     (ONLY when early pre-`main` entry is required: `extern init` ctors, C exports, or `--no-main`);
+///   - `nmipCallInitInMainAfterArgs`: whether C `main` invokes `__sdr_ninit_once` AFTER `sdr_set_args`
+///     (so ordinary executables without early entry ALWAYS observe process `argc`/`argv` in top-level defs);
+///   - `nmipExportInitOnce` / `nmipWorkerCanRefInitOnce` / `nmipEnableMtActive`.
 pub verified def planNativeModInitVisibility(
-  isMultiCgu: Bool,
-  hasStaticDescs: Bool,
-  hasGlobalsInit: Bool,
-  hasCtors: Bool,
-  hasCExports: Bool,
-  hasCliExports: Bool,
-  noMain: Bool,
-  hasAnyCallback: Bool
+  dep: NativeBootDepSummary,
+  hasStaticDescs: Bool
 ): NativeModInitPlan
   ensures p ->
-  (p.nmipEnableMtActive <==> (hasCExports || hasCliExports || noMain || hasAnyCallback))
-  && (p.nmipEmitInitOnce <==> (hasStaticDescs || hasGlobalsInit || hasCtors || hasCExports || hasCliExports || noMain || hasAnyCallback))
-  && (p.nmipExportInitOnce <==> (p.nmipEmitInitOnce && isMultiCgu))
-  && (p.nmipWorkerCanRefInitOnce <==> (p.nmipEmitInitOnce && (!isMultiCgu || p.nmipExportInitOnce)))
-  && ((hasAnyCallback || hasCExports || hasCliExports || noMain) ==> (p.nmipEmitInitOnce && p.nmipWorkerCanRefInitOnce && p.nmipEnableMtActive))
-  && ((isMultiCgu && hasAnyCallback) ==> (p.nmipEmitInitOnce && p.nmipExportInitOnce))
+  (p.nmipEnableMtActive <==> (dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback))
+  && (p.nmipRegisterModInit <==> (dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain))
+  && (p.nmipEmitInitOnce <==> (hasStaticDescs || dep.nbdsHasGlobalsInit || dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback))
+  && (p.nmipCallInitInMainAfterArgs <==> (p.nmipEmitInitOnce && !dep.nbdsNoMain))
+  && (p.nmipExportInitOnce <==> (p.nmipEmitInitOnce && dep.nbdsIsMultiCgu))
+  && (p.nmipWorkerCanRefInitOnce <==> (p.nmipEmitInitOnce && (!dep.nbdsIsMultiCgu || p.nmipExportInitOnce)))
+  && ((!dep.nbdsHasCtors && !dep.nbdsHasCExports && !dep.nbdsHasCliExports && !dep.nbdsNoMain) ==> !p.nmipRegisterModInit)
+  && ((dep.nbdsHasGlobalsInit && !dep.nbdsHasCtors && !dep.nbdsHasCExports && !dep.nbdsHasCliExports && !dep.nbdsNoMain) ==> (
+    p.nmipEmitInitOnce && !p.nmipRegisterModInit && p.nmipCallInitInMainAfterArgs
+  ))
+  && ((dep.nbdsHasAnyCallback || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain) ==> (
+    p.nmipEmitInitOnce && p.nmipWorkerCanRefInitOnce && p.nmipEnableMtActive
+  ))
+  && ((dep.nbdsIsMultiCgu && dep.nbdsHasAnyCallback) ==> (p.nmipEmitInitOnce && p.nmipExportInitOnce))
   = {
-    let needMt = hasCExports || hasCliExports || noMain || hasAnyCallback;
-    let needInit = hasStaticDescs || hasGlobalsInit || hasCtors || needMt;
-    let exportOnce = needInit && isMultiCgu;
+    let hasEarly = dep.nbdsHasCtors || dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain;
+    let needMt = dep.nbdsHasCExports || dep.nbdsHasCliExports || dep.nbdsNoMain || dep.nbdsHasAnyCallback;
+    let needInit = hasStaticDescs || dep.nbdsHasGlobalsInit || hasEarly || needMt;
+    let exportOnce = needInit && dep.nbdsIsMultiCgu;
     NativeModInitPlan {
       nmipEmitInitOnce: needInit,
+      nmipRegisterModInit: hasEarly,
+      nmipCallInitInMainAfterArgs: needInit && !dep.nbdsNoMain,
       nmipExportInitOnce: exportOnce,
-      nmipWorkerCanRefInitOnce: needInit && (!isMultiCgu || exportOnce),
+      nmipWorkerCanRefInitOnce: needInit && (!dep.nbdsIsMultiCgu || exportOnce),
       nmipEnableMtActive: needMt,
     }
   }
 
-def termContainsNativeCallback(tm: TaggedTerm, found: Cell Bool): Void =
-  if (!@found) {
-    match tm.tnode {
-      TmApplyDir(vd, _) ->
-        if (vd.vname == "cFnPtrTyped" || match lookupBuiltinId(vd.vname) { Some(BiCFnPtrTyped) -> true, _ -> false }) {
-          found <- true
-        },
-      _ -> (),
-    };
-    if (!@found) eachChild(tm, c -> termContainsNativeCallback(c, found))
+/// Verified single-owner callback trampoline placement kernel:
+///   - A callback trampoline for target Sidra function `F` is emitted in a CGU iff `F` is
+///     referenced by `fnPtrTyped(F)` anywhere in the program AND this CGU owns `F`'s definition
+///     (or single-CGU mode).
+///   - Non-owning CGUs never emit a private duplicate (`isMultiCgu && !targetIsLocalDef ==> !ctpEmitDef`),
+///     ensuring one unique runtime function pointer address across all CGUs.
+pub verified def planCallbackTrampolineEmission(
+  isMultiCgu: Bool,
+  targetIsLocalDef: Bool,
+  targetIsCallbackUsed: Bool
+): CallbackTrampPlan
+  ensures p ->
+  (p.ctpEmitDef <==> (targetIsCallbackUsed && (!isMultiCgu || targetIsLocalDef)))
+  && (p.ctpGlobalLinkage <==> (p.ctpEmitDef && isMultiCgu))
+  && (!targetIsCallbackUsed ==> (!p.ctpEmitDef && !p.ctpGlobalLinkage))
+  && ((isMultiCgu && !targetIsLocalDef) ==> (!p.ctpEmitDef && !p.ctpGlobalLinkage))
+  && ((isMultiCgu && targetIsLocalDef && targetIsCallbackUsed) ==> (p.ctpEmitDef && p.ctpGlobalLinkage))
+  = {
+    let emitDef = targetIsCallbackUsed && (!isMultiCgu || targetIsLocalDef);
+    CallbackTrampPlan {
+      ctpEmitDef: emitDef,
+      ctpGlobalLinkage: emitDef && isMultiCgu,
+    }
   }
 
-/// Scan the whole `CoreProgram` once to determine whether any function or global initializer
-/// synthesizes a C callback trampoline via `fnPtrTyped`.
-pub def programHasNativeCallbacks(prog: CoreProgram): Bool = {
-  let found = cell false;
+def collectTermCallbackTargets(prog: CoreProgram, tm: TaggedTerm, outRev: Cell (List String)): Void = {
+  match tm.tnode {
+    TmApplyDir(vd, Cons(a0, _)) ->
+      if (vd.vname == "cFnPtrTyped" || match lookupBuiltinId(vd.vname) { Some(BiCFnPtrTyped) -> true, _ -> false }) {
+        match a0.tnode {
+          TmLit(LitStr(targetName)) ->
+            if (!prog.coreExterns.has(targetName) && prog.coreFns.has(targetName)) {
+              outRev <- Cons(targetName, @outRev)
+            },
+          _ -> (),
+        }
+      },
+    _ -> (),
+  };
+  eachChild(tm, c -> collectTermCallbackTargets(prog, c, outRev))
+}
+
+/// Scan the whole `CoreProgram` once and return the sorted unique list of Sidra function names
+/// whose address is taken via `fnPtrTyped` (excluding `extern` C symbols).
+pub def collectNativeCallbackTargets(prog: CoreProgram): List String = {
+  let outRev: Cell (List String) = cell Nil;
   prog.coreFnNames.forEach((fnm: String) ->
-    if (!@found) {
-      match prog.coreFns.get(fnm) {
-        Some(fd) -> termContainsNativeCallback(fd.fnBody, found),
-        None -> (),
-      }
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> collectTermCallbackTargets(prog, fd.fnBody, outRev),
+      None -> (),
     }
   );
   prog.coreGlobals.forEach((gv: GlobalValDef) ->
-    if (!@found) termContainsNativeCallback(gv.gvInit, found)
+    collectTermCallbackTargets(prog, gv.gvInit, outRev)
   );
-  @found
+  sortUniqueStrings((@outRev).listRev())
 }
+
+/// True iff any function or global initializer synthesizes a Sidra C callback trampoline.
+pub def programHasNativeCallbacks(prog: CoreProgram): Bool =
+  match collectNativeCallbackTargets(prog) {
+    Nil -> false,
+    _ -> true,
+  }
 
 def programHasCliExports(prog: CoreProgram, cliExports: List String): Bool =
   match cliExports {
@@ -1129,21 +1204,35 @@ def programHasCliExports(prog: CoreProgram, cliExports: List String): Bool =
     },
   }
 
+/// Build the shared program-level boot dependency summary consumed identically by
+/// `lowerCoreToLirEx` and `computeNativeCguBucketKey`.
+pub def buildNativeBootDepSummary(
+  prog: CoreProgram,
+  opts: NativeEmitOpts,
+  isMultiCgu: Bool,
+  hasAnyCallback: Bool
+): NativeBootDepSummary = NativeBootDepSummary {
+  nbdsIsMultiCgu: isMultiCgu,
+  nbdsHasGlobalsInit: match prog.coreGlobals { Nil -> false, _ -> true },
+  nbdsHasCtors: match prog.coreCtors { Nil -> false, _ -> true },
+  nbdsHasCExports: match prog.coreCExports { Nil -> false, _ -> true },
+  nbdsHasCliExports: programHasCliExports(prog, opts.neoExports),
+  nbdsNoMain: opts.neoNoMain,
+  nbdsHasAnyCallback: hasAnyCallback,
+}
+
 pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirModule String = {
   let layout = newLayoutEnvFromCoreProgram(prog, false);
   let (isMultiCgu, isBootUnit, targetFnNames) = match opts.neoCguUnitOpt {
     None -> (false, true, prog.coreFnNames),
     Some(unit) -> (true, unit.ncuIsBoot, unit.ncuFns),
   };
-  let hasGlobalsInitProg = match prog.coreGlobals { Nil -> false, _ -> true };
-  let hasCtorsProg = match prog.coreCtors { Nil -> false, _ -> true };
-  let hasCExportsProg = match prog.coreCExports { Nil -> false, _ -> true };
-  let hasCliExportsProg = programHasCliExports(prog, opts.neoExports);
-  let hasAnyCallbackProg = programHasNativeCallbacks(prog);
-  let preModInitPlan = planNativeModInitVisibility(
-    isMultiCgu, false, hasGlobalsInitProg, hasCtorsProg,
-    hasCExportsProg, hasCliExportsProg, opts.neoNoMain, hasAnyCallbackProg
-  );
+  let cbTargets = collectNativeCallbackTargets(prog);
+  let cbTargetSet = mapNew();
+  cbTargets.forEach(t -> cbTargetSet.insert(t, true));
+  let hasAnyCallbackProg = match cbTargets { Nil -> false, _ -> true };
+  let bootDep = buildNativeBootDepSummary(prog, opts, isMultiCgu, hasAnyCallbackProg);
+  let preModInitPlan = planNativeModInitVisibility(bootDep, false);
   let mc = LowerModCtx {
     lmProg: prog,
     lmLayout: layout,
@@ -1157,7 +1246,6 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
     lmStrPool: mapNew(),
     lmNullaryPool: mapNew(),
     lmStaticClsPool: mapNew(),
-    lmCbTrampPool: mapNew(),
     lmSynthRunnerPool: mapNew(),
     lmGlobalSymMap: mapNew(),
     lmGlobalTyMap: mapNew(),
@@ -1183,7 +1271,16 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
     let fnsRev: Cell (List LirFn) = cell Nil;
     targetFnNames.forEach(fnm ->
       match prog.coreFns.get(fnm) {
-        Some(fd) -> fnsRev <- Cons(lowerFunDef(fd), @fnsRev),
+        Some(fd) -> {
+          fnsRev <- Cons(lowerFunDef(fd), @fnsRev);
+          let cbPlan = planCallbackTrampolineEmission(isMultiCgu, true, cbTargetSet.has(fnm));
+          if (cbPlan.ctpEmitDef) {
+            match lowerCAbiWrapperEx(fnm, canonicalCbTrampSym(fnm), cbPlan.ctpGlobalLinkage, mc.lmModInitPlan.nmipWorkerCanRefInitOnce) {
+              Some(cbFn) -> fnsRev <- Cons(cbFn, @fnsRev),
+              None -> (),
+            }
+          }
+        },
         None -> (),
       }
     );
@@ -1246,17 +1343,16 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
     if (isBootUnit) {
       let staticDescOpt = if (isMultiCgu) None else descTableOpt;
       let hasStaticDescs = match staticDescOpt { Some(_) -> true, None -> false };
-      let bootPlan = planNativeModInitVisibility(
-        isMultiCgu, hasStaticDescs, hasGlobalsInit, hasCtorsProg,
-        hasCExportsProg, hasCliExportsProg, opts.neoNoMain, hasAnyCallbackProg
-      );
+      let bootPlan = planNativeModInitVisibility(bootDep, hasStaticDescs);
       if (bootPlan.nmipEmitInitOnce) {
         let (bodyFn, onceFn) = emitModInitOnceFns(
           staticDescOpt, bootPlan.nmipEnableMtActive, hasGlobalsInit, bootPlan.nmipExportInitOnce
         );
         fnsRev <- Cons(bodyFn, @fnsRev);
         fnsRev <- Cons(onceFn, @fnsRev);
-        initFuncsRev <- Cons("__sdr_ninit_once", @initFuncsRev)
+        if (bootPlan.nmipRegisterModInit) {
+          initFuncsRev <- Cons("__sdr_ninit_once", @initFuncsRev)
+        }
       };
 
       let mainFdOpt = match prog.coreFns.get("main") {
@@ -1266,7 +1362,7 @@ pub def lowerCoreToLirEx(prog: CoreProgram, opts: NativeEmitOpts): Result LirMod
       if (opts.neoNoMain) {
         emitNativeCustomBootFns(mainFdOpt, opts.neoBootSymOpt, bootPlan.nmipEmitInitOnce).forEach(bf -> fnsRev <- Cons(bf, @fnsRev))
       } else match mainFdOpt {
-        Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mfd, bootPlan.nmipEmitInitOnce), @fnsRev),
+        Some(mfd) -> fnsRev <- Cons(emitCMainEntry(mfd, bootPlan.nmipCallInitInMainAfterArgs), @fnsRev),
         None -> setLowerErr("native backend requires a 'main' entry function (or pass '--no-main')"),
       }
     };
