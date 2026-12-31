@@ -7,14 +7,19 @@
 #   5. Negative cases covering P1/P2, strict RFC 8259 JSON, request-response binding, symlink escape, and @flags escapes
 set -eu
 
-COMPILETEST_BIN="${COMPILETEST_BIN:-./build/compiletest}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 CASES_DIR="${CASES_DIR:-tests/cases}"
 
-ABS_CT="$(realpath "$COMPILETEST_BIN")"
 ABS_SIDRA="$(realpath "$SIDRA_BIN")"
 ABS_RT="$(realpath "$SIDRA_RUNTIME")"
+
+if [ -n "${COMPILETEST_BIN:-}" ]; then
+    ABS_CT="$(realpath "$COMPILETEST_BIN")"
+    run_ct() { "$ABS_CT" "$@"; }
+else
+    run_ct() { "$ABS_SIDRA" compiletest "$@"; }
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_ct_neg.XXXXXX")"
 TMP_DIR="$(realpath "$TMP_DIR")"
@@ -24,9 +29,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 ALL_LIST="$TMP_DIR/all.list"
 S0_LIST="$TMP_DIR/s0.list"
 S1_LIST="$TMP_DIR/s1.list"
-"$ABS_CT" --dir "$CASES_DIR" --list > "$ALL_LIST"
-"$ABS_CT" --dir "$CASES_DIR" --list --shard 0/2 > "$S0_LIST"
-"$ABS_CT" --dir "$CASES_DIR" --list --shard 1/2 > "$S1_LIST"
+run_ct --dir "$CASES_DIR" --list > "$ALL_LIST"
+run_ct --dir "$CASES_DIR" --list --shard 0/2 > "$S0_LIST"
+run_ct --dir "$CASES_DIR" --list --shard 1/2 > "$S1_LIST"
 
 cat "$S0_LIST" "$S1_LIST" | sort > "$TMP_DIR/merged.list"
 sort "$ALL_LIST" > "$TMP_DIR/all.sorted"
@@ -41,21 +46,21 @@ if [ -n "$DUPES" ]; then
 fi
 
 grep -F "verify/" "$ALL_LIST" | sort > "$TMP_DIR/filter.expected"
-"$ABS_CT" --dir "$CASES_DIR" --list --filter "verify/" | sort > "$TMP_DIR/filter.actual"
+run_ct --dir "$CASES_DIR" --list --filter "verify/" | sort > "$TMP_DIR/filter.actual"
 if ! diff -u "$TMP_DIR/filter.expected" "$TMP_DIR/filter.actual"; then
     echo "FAIL [compiletest_filter_exact]: --filter verify/ did not match exact subset" >&2
     exit 1
 fi
 
-if "$ABS_CT" --dir "$CASES_DIR" --list --shard 2/2 >/dev/null 2>&1; then
+if run_ct --dir "$CASES_DIR" --list --shard 2/2 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_oob]: expected --shard 2/2 to fail" >&2
     exit 1
 fi
-if "$ABS_CT" --dir "$CASES_DIR" --list --shard -1/2 >/dev/null 2>&1; then
+if run_ct --dir "$CASES_DIR" --list --shard -1/2 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_neg]: expected --shard -1/2 to fail" >&2
     exit 1
 fi
-if "$ABS_CT" --dir "$CASES_DIR" --list --shard 0/0 >/dev/null 2>&1; then
+if run_ct --dir "$CASES_DIR" --list --shard 0/0 >/dev/null 2>&1; then
     echo "FAIL [compiletest_shard_zero]: expected --shard 0/0 to fail" >&2
     exit 1
 fi
@@ -64,8 +69,8 @@ echo "PASS [compiletest_cli_partition]: --list, exact --filter subset, --shard 0
 # --- 2. -j 1 vs -j 4 deterministic verbose output ---
 OUT_J1="$TMP_DIR/j1.out"
 OUT_J4="$TMP_DIR/j4.out"
-"$ABS_CT" --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
-"$ABS_CT" --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
+run_ct --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+run_ct --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -101,7 +106,7 @@ def main(): Void = {
     }
 }
 EOF
-(cd "$TMP_DIR/cwd_caller" && "$ABS_CT" --dir "$TMP_DIR/cwd_iso" -j 2 --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/cwd_iso.out")
+(cd "$TMP_DIR/cwd_caller" && run_ct --dir "$TMP_DIR/cwd_iso" -j 2 --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/cwd_iso.out")
 if [ "$(cat "$TMP_DIR/cwd_caller/rel_iso.txt")" != "preexisting-sentinel" ]; then
     echo "FAIL [cwd_isolation_sentinel]: preexisting rel_iso.txt in caller cwd was modified or removed" >&2
     exit 1
@@ -118,7 +123,7 @@ cat > "$TMP_DIR/pwd_b/cases/wrong_suite.sdr" <<'EOF'
 // @mode: check
 def main(): Void = printLn("ok")
 EOF
-if (cd "$TMP_DIR/pwd_a" && PWD="$TMP_DIR/pwd_b" "$ABS_CT" --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/pwd_stale.out" 2>&1); then
+if (cd "$TMP_DIR/pwd_a" && PWD="$TMP_DIR/pwd_b" run_ct --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/pwd_stale.out" 2>&1); then
     echo "FAIL [stale_pwd]: compiletest followed stale PWD instead of real OS cwd" >&2
     cat "$TMP_DIR/pwd_stale.out" >&2
     exit 1
@@ -132,7 +137,7 @@ cat > "$TMP_DIR/reltmp_cases/ok.sdr" <<'EOF'
 // @expect-stdout: reltmp-ok
 def main(): Void = printLn("reltmp-ok")
 EOF
-(cd "$TMP_DIR/reltmp_caller" && TMPDIR="localtmp" "$ABS_CT" --dir "$TMP_DIR/reltmp_cases" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/reltmp.out")
+(cd "$TMP_DIR/reltmp_caller" && TMPDIR="localtmp" run_ct --dir "$TMP_DIR/reltmp_cases" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/reltmp.out")
 echo "PASS [relative_tmpdir]: relative TMPDIR=localtmp resolved cleanly"
 
 mkdir -p "$TMP_DIR/srcroot_ok/lib"
@@ -145,7 +150,7 @@ cat > "$TMP_DIR/srcroot_ok/main.sdr" <<'EOF'
 use helper.helperVal
 def main(): Void = printLn(f"{helperVal()}")
 EOF
-"$ABS_CT" --dir "$TMP_DIR/srcroot_ok" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_ok.out"
+run_ct --dir "$TMP_DIR/srcroot_ok" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_ok.out"
 
 mkdir -p "$TMP_DIR/srcroot_cfail/lib"
 cat > "$TMP_DIR/srcroot_cfail/lib/helper.sdr" <<'EOF'
@@ -157,7 +162,7 @@ cat > "$TMP_DIR/srcroot_cfail/main.sdr" <<'EOF'
 use helper.helperVal
 def main(): Void = printLn(f"{helperVal()}")
 EOF
-if "$ABS_CT" --dir "$TMP_DIR/srcroot_cfail" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_cfail.out" 2>&1; then
+if run_ct --dir "$TMP_DIR/srcroot_cfail" --filter "main.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/srcroot_cfail.out" 2>&1; then
     echo "FAIL [srcroot_cfail]: valid program with --src-root lib falsely passed check-fail" >&2
     cat "$TMP_DIR/srcroot_cfail.out" >&2
     exit 1
@@ -171,7 +176,7 @@ expect_fail_case() {
     _expected_substr="$2"
     _compiler="${3:-$ABS_SIDRA}"
     _out="$TMP_DIR/${_name}.out"
-    if "$ABS_CT" --dir "$TMP_DIR/$_name" --compiler "$_compiler" --runtime "$ABS_RT" > "$_out" 2>&1; then
+    if run_ct --dir "$TMP_DIR/$_name" --compiler "$_compiler" --runtime "$ABS_RT" > "$_out" 2>&1; then
         echo "FAIL [neg_$_name]: expected compiletest to fail, but it passed" >&2
         cat "$_out" >&2
         exit 1
@@ -503,7 +508,7 @@ cat > "$TMP_DIR/dump_core_iso/ok.sdr" <<'EOF'
 // @expect-ir: define
 pub def idVal(x: Int): Int = x
 EOF
-"$ABS_CT" --dir "$TMP_DIR/dump_core_iso" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/dump_core_iso.out"
+run_ct --dir "$TMP_DIR/dump_core_iso" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/dump_core_iso.out"
 if [ "$(cat "$TMP_DIR/dump_core_iso/out.sdrcore")" != "MARKER" ]; then
     echo "FAIL [dump_core_isolation]: --dump-core overwrote file in test source directory" >&2
     exit 1
@@ -535,7 +540,7 @@ cat > "$TMP_DIR/space /cases/bad.sdr" <<'EOF'
 // @mode: check
 def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
 EOF
-if (cd "$TMP_DIR/space " && "$ABS_CT" --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_space.out" 2>&1); then
+if (cd "$TMP_DIR/space " && run_ct --dir cases --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_space.out" 2>&1); then
     echo "FAIL [trailing_space_cwd]: stripped trailing space from cwd and ran sibling suite" >&2
     cat "$TMP_DIR/trailing_space.out" >&2
     exit 1
@@ -553,17 +558,17 @@ cat > "$SUITE_CR/bad.sdr" <<'EOF'
 // @mode: check
 def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
 EOF
-(cd "$SUITE_CR" && "$ABS_CT" --dir . --list) > "$TMP_DIR/cr_list_dot.out"
+(cd "$SUITE_CR" && run_ct --dir . --list) > "$TMP_DIR/cr_list_dot.out"
 if [ "$(cat "$TMP_DIR/cr_list_dot.out")" != "bad.sdr" ]; then
     echo "FAIL [trailing_cr_list_dot]: expected 'bad.sdr', got '$(cat "$TMP_DIR/cr_list_dot.out")'" >&2
     exit 1
 fi
-"$ABS_CT" --dir "$SUITE_CR" --list > "$TMP_DIR/cr_list_abs.out"
+run_ct --dir "$SUITE_CR" --list > "$TMP_DIR/cr_list_abs.out"
 if [ "$(cat "$TMP_DIR/cr_list_abs.out")" != "bad.sdr" ]; then
     echo "FAIL [trailing_cr_list_abs]: expected 'bad.sdr', got '$(cat "$TMP_DIR/cr_list_abs.out")'" >&2
     exit 1
 fi
-if (cd "$SUITE_CR" && "$ABS_CT" --dir . --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_cr.out" 2>&1); then
+if (cd "$SUITE_CR" && run_ct --dir . --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/trailing_cr.out" 2>&1); then
     echo "FAIL [trailing_cr_cwd]: stripped trailing CR from cwd and ran sibling suite" >&2
     cat "$TMP_DIR/trailing_cr.out" >&2
     exit 1
@@ -581,7 +586,7 @@ pub verified def protocolInit(): CState = CState { val: 0 }
 pub verified def protocolStep_inc(s: CState): CState = CState { val: s.val + 1 }
 pub verified def protocolInvariant(s: CState): Bool = s.val <= 1
 EOF
-    "$ABS_CT" --dir "$TMP_DIR/proto_zero_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/proto_zero_ok.out"
+    run_ct --dir "$TMP_DIR/proto_zero_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/proto_zero_ok.out"
     echo "PASS [proto_zero_ok]: non-inductive --protocol --steps 0 accepted"
 else
     echo "PASS [skip_verify_proto_zero_ok]: skipped real-Z3 proto_zero_ok under SIDRA_SKIP_VERIFY=1"
@@ -634,7 +639,7 @@ pub verified def badDec(x: Int): Int
     ensures r -> r >= 0
 = x - 1
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_pos" --skip-verify --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_pos.out"
+run_ct --dir "$TMP_DIR/p2_pos" --skip-verify --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_pos.out"
 grep -Fq "1 skipped(verify)" "$TMP_DIR/p2_pos.out"
 echo "PASS [p2_directives_and_skip_verify]: build-fail, @env, @expect-stderr-any(-ci), @forbid-stderr, --skip-verify"
 
@@ -701,7 +706,7 @@ cat > "$TMP_DIR/p2_at_byte_clean/ok.sdr" <<'EOF'
 // @forbid-stderr: "at byte "
 def main(): Void = ()
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_at_byte_clean" --compiler "$TMP_DIR/fake_at_byte_clean.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_at_byte_clean.out"
+run_ct --dir "$TMP_DIR/p2_at_byte_clean" --compiler "$TMP_DIR/fake_at_byte_clean.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_at_byte_clean.out"
 echo "PASS [p2_forbid_trailing_space]: quoted \"at byte \" preserves trailing space"
 
 cat > "$TMP_DIR/fake_path_only.sh" <<'EOF'
@@ -762,7 +767,7 @@ cat > "$TMP_DIR/p2_line_ok/ok.sdr" <<'EOF'
 // @expect-stderr-line: first ;; second
 def main(): Void = ()
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_line_ok" --compiler "$TMP_DIR/fake_line_ok.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_line_ok.out"
+run_ct --dir "$TMP_DIR/p2_line_ok" --compiler "$TMP_DIR/fake_line_ok.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_line_ok.out"
 echo "PASS [p2_line_seq]: ordered same-line matching accepts in-order and rejects split/reversed"
 
 mkdir -p "$TMP_DIR/p2_env_val"
@@ -778,7 +783,7 @@ def main(): Void = {
     printLn(f"[{v1}]|[{v2}]")
 }
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_env_val" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_env_val.out"
+run_ct --dir "$TMP_DIR/p2_env_val" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/p2_env_val.out"
 echo "PASS [p2_env_val]: @env preserves spaces, second '=', and empty value"
 
 cat > "$TMP_DIR/fake_bfail_stdout.sh" <<'EOF'
@@ -793,7 +798,7 @@ cat > "$TMP_DIR/p2_bfail_stdout/ok.sdr" <<'EOF'
 // @expect-stderr: onlystdout
 def main(): Void = ()
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_bfail_stdout" --compiler "$TMP_DIR/fake_bfail_stdout.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_bfail_stdout.out"
+run_ct --dir "$TMP_DIR/p2_bfail_stdout" --compiler "$TMP_DIR/fake_bfail_stdout.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_bfail_stdout.out"
 echo "PASS [p2_bfail_combined]: build-fail matches combined stdout+stderr"
 
 # Confirm --skip-verify makes zero real verify invocations on verify-ok / verify-fail
@@ -824,7 +829,7 @@ cat > "$TMP_DIR/p2_skip_spy/c1.sdr" <<'EOF'
 // @mode: check
 def main(): Void = printLn("ok")
 EOF
-"$ABS_CT" --dir "$TMP_DIR/p2_skip_spy" --skip-verify --compiler "$TMP_DIR/fake_verify_spy.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_skip_spy.out"
+run_ct --dir "$TMP_DIR/p2_skip_spy" --skip-verify --compiler "$TMP_DIR/fake_verify_spy.sh" --runtime "$ABS_RT" > "$TMP_DIR/p2_skip_spy.out"
 if [ -s "$VERIFY_LOG" ]; then
     echo "FAIL [p2_skip_verify_spy]: --skip-verify still invoked verify:" >&2
     cat "$VERIFY_LOG" >&2
@@ -864,7 +869,7 @@ cat > "$TMP_DIR/r2_demo_body_same/demo.sdr" <<'EOF'
 // @expect-stderr: demo.sdr
 def main(): Void = { let x: Int = "demo.sdr"; printLn(f"{x}") }
 EOF
-"$ABS_CT" --dir "$TMP_DIR/r2_demo_body_same" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/r2_demo_body_same.out"
+run_ct --dir "$TMP_DIR/r2_demo_body_same" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/r2_demo_body_same.out"
 echo "PASS [r2_demo_body_same]: filename literal inside diagnostic body preserved verbatim"
 
 cat > "$TMP_DIR/fake_note_path_only.sh" <<'EOF'
@@ -881,3 +886,102 @@ cat > "$TMP_DIR/r2_note_path_only/rawptr_note.sdr" <<'EOF'
 def main(): Void = ()
 EOF
 expect_fail_case r2_note_path_only "missing-expected-stderr" "$TMP_DIR/fake_note_path_only.sh"
+
+# --- 14. Built-in in-process `sidra compiletest` parity, positional targets, multi-error & lints ---
+INPROC_J1="$TMP_DIR/inproc_j1.out"
+INPROC_J4="$TMP_DIR/inproc_j4.out"
+SUBPROC_OUT="$TMP_DIR/subproc_parity.out"
+"$ABS_SIDRA" compiletest --dir "$CASES_DIR/check_fail" -j 1 -v --runtime "$ABS_RT" > "$INPROC_J1"
+"$ABS_SIDRA" compiletest --dir "$CASES_DIR/check_fail" -j 4 -v --runtime "$ABS_RT" > "$INPROC_J4"
+"$ABS_SIDRA" compiletest --dir "$CASES_DIR/check_fail" -j 4 -v --subprocess --runtime "$ABS_RT" > "$SUBPROC_OUT"
+sed 's/ ([0-9]*ms.*//g' "$INPROC_J1" > "$TMP_DIR/inproc_j1.norm"
+sed 's/ ([0-9]*ms.*//g' "$INPROC_J4" > "$TMP_DIR/inproc_j4.norm"
+sed 's/ ([0-9]*ms.*//g' "$SUBPROC_OUT" > "$TMP_DIR/subproc_parity.norm"
+if ! diff -u "$TMP_DIR/inproc_j1.norm" "$TMP_DIR/inproc_j4.norm"; then
+    echo "FAIL [inproc_parallel_determinism]: in-process -j 1 and -j 4 outputs diverged" >&2
+    exit 1
+fi
+if ! diff -u "$TMP_DIR/inproc_j4.norm" "$TMP_DIR/subproc_parity.norm"; then
+    echo "FAIL [inproc_subproc_parity]: in-process and --subprocess outputs diverged on check_fail" >&2
+    exit 1
+fi
+echo "PASS [inproc_compiletest_parity]: in-process -j 1/-j 4 and --subprocess outputs match identically"
+
+# Positional <dir|files...> targets + multi-error + line-number + lint deny in-process
+mkdir -p "$TMP_DIR/inproc_pos"
+cat > "$TMP_DIR/inproc_pos/multi_err.sdr" <<'EOF'
+// @mode: check-fail
+// @expect-stderr-line: error[type] ;; expected `Int`
+// @expect-stderr-line: error[type] ;; expected `Bool`
+// @expect-stderr: line 6:
+// @expect-stderr: line 7:
+def bad1(): Int = "not_int"
+def bad2(): Bool = 123
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/inproc_pos/lint_deny.sdr" <<'EOF'
+// @mode: check-fail
+// @flags: -Dunused-result
+// @expect-stderr: unused 'Result' value
+def mkVal(): Result Int String = Ok(1)
+def main(): Void = {
+    mkVal();
+    ()
+}
+EOF
+"$ABS_SIDRA" compiletest -j 2 --runtime "$ABS_RT" \
+    "$TMP_DIR/inproc_pos/multi_err.sdr" \
+    "$TMP_DIR/inproc_pos/lint_deny.sdr" > "$TMP_DIR/inproc_pos_files.out"
+grep -Fq "2 passed, 0 failed" "$TMP_DIR/inproc_pos_files.out"
+"$ABS_SIDRA" compiletest -j 2 --runtime "$ABS_RT" "$TMP_DIR/inproc_pos" > "$TMP_DIR/inproc_pos_dir.out"
+grep -Fq "2 passed, 0 failed" "$TMP_DIR/inproc_pos_dir.out"
+echo "PASS [inproc_positional_multi_err_lint]: positional file/dir targets, multi-error lines, and -D lint checks work in-process"
+
+# --- 15. Single-process `sidra verify --batch` (multi-file, JSONL overlays, mutant isolation) ---
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    mkdir -p "$TMP_DIR/vbatch"
+    cat > "$TMP_DIR/vbatch/k1.sdr" <<'EOF'
+pub verified def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0 && (x >= 0 ==> r == x) && (x < 0 ==> r == 0)
+= if (x < 0) 0 else x
+EOF
+    cat > "$TMP_DIR/vbatch/k2.sdr" <<'EOF'
+pub verified def absDiff(a: Int, b: Int): Int
+    requires a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000
+    ensures r -> r >= 0
+= if (a >= b) a - b else b - a
+EOF
+    "$ABS_SIDRA" verify --batch --json --no-project --no-cache \
+        "$TMP_DIR/vbatch/k1.sdr" "$TMP_DIR/vbatch/k2.sdr" > "$TMP_DIR/vbatch_files.json"
+    python3 - "$TMP_DIR/vbatch_files.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema_version"] == 2 and d["batch"] is True and d["ok"] is True
+assert d["total"] == 2 and d["passed"] == 2 and d["failed"] == 0
+assert len(d["results"]) == 2
+assert d["results"][0]["exit_code"] == 0 and d["results"][0]["result"]["ok"] is True
+assert d["results"][1]["exit_code"] == 0 and d["results"][1]["result"]["ok"] is True
+PY
+    cat > "$TMP_DIR/vbatch/jobs.jsonl" <<EOF
+{"id": "clean_1", "file": "$TMP_DIR/vbatch/k1.sdr"}
+{"id": "mut_1", "file": "$TMP_DIR/vbatch/k1.sdr", "replacements": [{"path": "$TMP_DIR/vbatch/k1.sdr", "old": "if (x < 0) 0 else x", "new": "x"}]}
+{"id": "clean_2", "file": "$TMP_DIR/vbatch/k1.sdr"}
+EOF
+    if "$ABS_SIDRA" verify --batch --json --no-project --no-cache "$TMP_DIR/vbatch/jobs.jsonl" > "$TMP_DIR/vbatch_mut.json"; then
+        echo "FAIL [verify_batch_mutant]: expected exit code 1 when a batch job fails" >&2
+        cat "$TMP_DIR/vbatch_mut.json" >&2
+        exit 1
+    fi
+    python3 - "$TMP_DIR/vbatch_mut.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema_version"] == 2 and d["batch"] is True and d["ok"] is False
+assert d["total"] == 3 and d["passed"] == 2 and d["failed"] == 1
+assert d["results"][0]["id"] == "clean_1" and d["results"][0]["exit_code"] == 0 and d["results"][0]["result"]["ok"] is True
+assert d["results"][1]["id"] == "mut_1" and d["results"][1]["exit_code"] == 1 and d["results"][1]["result"]["ok"] is False and d["results"][1]["result"]["failed"] >= 1
+assert d["results"][2]["id"] == "clean_2" and d["results"][2]["exit_code"] == 0 and d["results"][2]["result"]["ok"] is True
+PY
+    echo "PASS [verify_batch]: multi-file CLI batch, JSONL replacement overlay refutation, and per-job isolation verified"
+else
+    echo "PASS [skip_verify_batch]: skipped real-Z3 verify --batch regression under SIDRA_SKIP_VERIFY=1"
+fi
