@@ -25,7 +25,7 @@ use ast.{
   LitInt, LitInt32, LitPendingInt, LitBool,
   BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpBitAnd, OpBitOr, OpShl, OpShr, OpUshr,
   OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr,
-  UnNot, UnNeg,
+  UnNot, UnNeg, UnBitNot,
   VarDecl, Pattern, PatLit, PatVar, PatWild, PatCtor
 }
 use infer.{AdtInfo, VariantInfo}
@@ -157,7 +157,9 @@ def findOptionCtorTag(adtReg: Map String AdtInfo, ctorName: String): Option (Str
 // ============================================================================
 
 pub def termHasAnyRequires(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
-  TmApplyDir(vd, _) -> vd.vname == "__sdr_requires" && !isShadowedBuiltin(vd.vname, fns, externs),
+  TmApplyDir(vd, args) ->
+    (vd.vname == "__sdr_requires" && !isShadowedBuiltin(vd.vname, fns, externs))
+    || any(args, a -> termHasAnyRequires(a, fns, externs)),
   _ -> {
     let hit = cell false;
     eachChild(tm, c -> if (!@hit && termHasAnyRequires(c, fns, externs)) hit <- true);
@@ -420,6 +422,7 @@ data PcoAbsCtx {
   pacParamCount: Int,
   pacBudget: Cell Int,
   pacBudgetExhausted: Cell Bool,
+  pacHasUnmodeledTerm: Cell Bool,
   pacHasUnsafeDiv: Cell Bool,
   pacHasUnprovenCondCallee: Cell Bool,
   pacFns: Map String FunDef,
@@ -1006,7 +1009,42 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         }
       },
     },
+    TmGlobalVar(_) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      topAbsVal()
+    },
+    TmTuple(elems) -> {
+      let anyDiv = cell false;
+      forEach(elems, e -> if (!@anyDiv && evalPcoAbs(ctx, env, e).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
+    TmGetTag(inner) -> {
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal() else topAbsVal()
+    },
     TmRcDup(inner, _) -> evalPcoAbs(ctx, env, inner),
+    TmRcDrop(inner, _) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal() else topAbsVal()
+    },
+    TmRcReset(tok, scrut, _, _, _, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let sv = evalPcoAbs(ctx, env, scrut);
+      if (sv.pavDiverged) divergedAbsVal()
+      else {
+        let tid = allocPcoId(ctx);
+        let e1 = PcoAbsEnv { ..env, paeVarIds: bceStrMapSet(env.paeVarIds, tok, tid) };
+        let bv = evalPcoAbs(ctx, e1, body);
+        if (bv.pavDiverged) divergedAbsVal() else topAbsVal()
+      }
+    },
+    TmRcReuse(_, _, _, fields, _, _, _) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let anyDiv = cell false;
+      forEach(fields, f -> if (!@anyDiv && evalPcoAbs(ctx, env, f).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
     TmMakeData(adtName, tag, fields, _, _) -> {
       let anyDiv = cell false;
       forEach(fields, f -> if (!@anyDiv && evalPcoAbs(ctx, env, f).pavDiverged) anyDiv <- true);
@@ -1019,35 +1057,39 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         PcoAbsVal { ..topAbsVal(), pavCtorTag: if (isNullNiche) None else Some((adtName, tag)) }
       }
     },
-    TmUn(UnNeg, inner) -> {
-      let tk = classifyPcoType(schemeBody(tm.tscm));
-      if (!pcoTypeAllowsOrderFacts(tk)) topAbsVal()
-      else match refWidthOfType(schemeBody(tm.tscm)) {
-        None -> topAbsVal(),
-        Some(w) -> {
-          let iv = evalPcoAbs(ctx, env, inner);
-          if (iv.pavDiverged) divergedAbsVal()
-          else {
-            let wMin = refMinBound(w);
-            let sfOpt = match iv.pavScalar {
-              Some(f) -> match f.rfMin {
-                Some(mn) if (mn > wMin) -> {
-                  let newMin = match f.rfMax { Some(mx) -> Some(0 - mx), None -> Some(wMin + 1) };
-                  let neNeg1 = (mn > 1) || (match f.rfMax { Some(mx) -> mx < 1, None -> false });
-                  Some(refNormalizeFact(RefFact {
-                    rfWidth: w, rfMin: newMin, rfMax: Some(0 - mn),
-                    rfNeZero: f.rfNeZero, rfNeNeg1: neNeg1, rfNeMin: true,
-                  }))
+    TmUn(op, inner) -> {
+      let iv = evalPcoAbs(ctx, env, inner);
+      if (iv.pavDiverged) divergedAbsVal()
+      else match op {
+        UnNot -> topAbsVal(),
+        UnBitNot -> topAbsVal(),
+        UnNeg -> {
+          let tk = classifyPcoType(schemeBody(tm.tscm));
+          if (!pcoTypeAllowsOrderFacts(tk)) topAbsVal()
+          else match refWidthOfType(schemeBody(tm.tscm)) {
+            None -> topAbsVal(),
+            Some(w) -> {
+              let wMin = refMinBound(w);
+              let sfOpt = match iv.pavScalar {
+                Some(f) -> match f.rfMin {
+                  Some(mn) if (mn > wMin) -> {
+                    let newMin = match f.rfMax { Some(mx) -> Some(0 - mx), None -> Some(wMin + 1) };
+                    let neNeg1 = (mn > 1) || (match f.rfMax { Some(mx) -> mx < 1, None -> false });
+                    Some(refNormalizeFact(RefFact {
+                      rfWidth: w, rfMin: newMin, rfMax: Some(0 - mn),
+                      rfNeZero: f.rfNeZero, rfNeNeg1: neNeg1, rfNeMin: true,
+                    }))
+                  },
+                  _ -> None,
                 },
-                _ -> None,
-              },
-              None -> None,
-            };
-            PcoAbsVal {
-              ..topAbsVal(),
-              pavScalar: sfOpt,
-              pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, Nil),
-            }
+                None -> None,
+              };
+              PcoAbsVal {
+                ..topAbsVal(),
+                pavScalar: sfOpt,
+                pavParamRels: augmentParamRelsFromScalar(env, ctx.pacParamCount, sfOpt, Nil),
+              }
+            },
           }
         },
       }
@@ -1235,11 +1277,11 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
               },
               _ -> armEnv0,
             };
-            forEach(arm.caGuard, g -> {
-              let _ = evalPcoAbs(ctx, armEnv, g);
-              ()
-            });
-            let av = evalPcoAbs(ctx, armEnv, arm.caBody);
+            let guardDiv = match arm.caGuard {
+              Some(g) -> evalPcoAbs(ctx, armEnv, g).pavDiverged,
+              None -> false,
+            };
+            let av = if (guardDiv) divergedAbsVal() else evalPcoAbs(ctx, armEnv, arm.caBody);
             joinedOpt <- match @joinedOpt {
               None -> Some(av),
               Some(prev) -> Some(joinPcoAbsVal(prev, av)),
@@ -1249,10 +1291,44 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         },
       }
     },
+    TmWhile(cond, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let _ = evalPcoAbs(ctx, env, cond);
+      let _ = evalPcoAbs(ctx, env, body);
+      topAbsVal()
+    },
+    TmJoin(js, entry) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let _ = evalPcoAbs(ctx, env, entry);
+      let jVarIds = cell env.paeVarIds;
+      forEach(js.jsParams, (pvd: VarDecl) ->
+        jVarIds <- bceStrMapSet(@jVarIds, pvd.vname, allocPcoId(ctx))
+      );
+      let jEnv = PcoAbsEnv { ..env, paeVarIds: @jVarIds };
+      let _ = evalPcoAbs(ctx, jEnv, js.jsBody);
+      topAbsVal()
+    },
+    TmJump(_, args) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let anyDiv = cell false;
+      forEach(args, a -> if (!@anyDiv && evalPcoAbs(ctx, env, a).pavDiverged) anyDiv <- true);
+      if (@anyDiv) divergedAbsVal() else topAbsVal()
+    },
     TmMakeCls(vd, _, body) -> {
+      ctx.pacHasUnmodeledTerm <- true;
       let cid = allocPcoId(ctx);
       let e1 = PcoAbsEnv { ..env, paeVarIds: bceStrMapSet(env.paeVarIds, vd.vname, cid) };
       evalPcoAbs(ctx, e1, body)
+    },
+    TmApplyCls(cls, args) -> {
+      ctx.pacHasUnmodeledTerm <- true;
+      let cv = evalPcoAbs(ctx, env, cls);
+      if (cv.pavDiverged) divergedAbsVal()
+      else {
+        let anyDiv = cell false;
+        forEach(args, a -> if (!@anyDiv && evalPcoAbs(ctx, env, a).pavDiverged) anyDiv <- true);
+        if (@anyDiv) divergedAbsVal() else topAbsVal()
+      }
     },
     TmApplyDir(vd, args) -> {
       let nm = vd.vname;
@@ -1310,7 +1386,6 @@ def evalPcoAbs(ctx: PcoAbsCtx, env: PcoAbsEnv, tm: TaggedTerm): PcoAbsVal =
         }
       }
     },
-    _ -> topAbsVal(),
   }
 
 // ============================================================================
@@ -1440,6 +1515,7 @@ pub def analyzePcoProgram(
                   pacParamCount: paramCount,
                   pacBudget: cell 2048,
                   pacBudgetExhausted: cell false,
+                  pacHasUnmodeledTerm: cell false,
                   pacHasUnsafeDiv: cell false,
                   pacHasUnprovenCondCallee: cell false,
                   pacFns: fns,
@@ -1495,17 +1571,17 @@ pub def analyzePcoProgram(
                   }
                 );
                 let condDivSafe = !@absCtx.pacHasUnsafeDiv && !@absCtx.pacHasUnprovenCondCallee;
-                let (uncondDivSafe, uncondBudgetExhausted) =
+                let condAllChecked = !@absCtx.pacBudgetExhausted && !@absCtx.pacHasUnmodeledTerm;
+                let (uncondDivSafe, uncondAllChecked) =
                   if (!hasReqs) {
-                    (condDivSafe, @absCtx.pacBudgetExhausted)
-                  } else if (!@tpHasDivOrRem && allCalleesUncondTotal) {
-                    (true, @absCtx.pacBudgetExhausted)
+                    (condDivSafe, condAllChecked)
                   } else {
                     let uncondCtx = PcoAbsCtx {
                       pacNextId: cell (paramCount + 1),
                       pacParamCount: paramCount,
                       pacBudget: cell 2048,
                       pacBudgetExhausted: cell false,
+                      pacHasUnmodeledTerm: cell false,
                       pacHasUnsafeDiv: cell false,
                       pacHasUnprovenCondCallee: cell false,
                       pacFns: fns,
@@ -1515,7 +1591,10 @@ pub def analyzePcoProgram(
                       pacSummaries: out,
                     };
                     let _ = evalPcoAbs(uncondCtx, emptyInitEnv, analysisBody);
-                    (!@uncondCtx.pacHasUnsafeDiv && !@uncondCtx.pacHasUnprovenCondCallee, @uncondCtx.pacBudgetExhausted)
+                    (
+                      !@uncondCtx.pacHasUnsafeDiv && !@uncondCtx.pacHasUnprovenCondCallee,
+                      !@uncondCtx.pacBudgetExhausted && !@uncondCtx.pacHasUnmodeledTerm
+                    )
                   };
                 let tpPlan = pcoTotalPureDecision(
                   true,
@@ -1526,7 +1605,7 @@ pub def analyzePcoProgram(
                   hasActiveCheckContracts,
                   uncondDivSafe,
                   condDivSafe,
-                  @absCtx.pacBudgetExhausted || uncondBudgetExhausted,
+                  condAllChecked && uncondAllChecked,
                   allCalleesUncondTotal,
                   allCalleesCondTotal,
                   @allReqsOk

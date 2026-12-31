@@ -190,6 +190,19 @@ pub verified def externDivFn(x: Int): Int = {
     a / d
 }
 
+// Negative control 10: unary bitwise-not wrapping unproven division/remainder
+pub verified def bitNotDivFn(x: Int, d: Int): Int = ~(x / d)
+pub verified def bitNotRemFn(x: Int, d: Int): Int = ~(x % d)
+
+// Negative control 11: unary logical-not wrapping unproven division
+pub verified def boolNotDivFn(x: Int, d: Int): Bool = !(x / d == 0)
+
+// Negative control 12: tuple wrapping unproven division
+pub verified def tupleDivFn(x: Int, d: Int): (Int, Int) = (x / d, 1)
+
+// Negative control 13: unary bitwise-not wrapping conditional callee with unproven requires
+pub verified def bitNotCondCalleeFn(x: Int, d: Int): Int = ~(condSafeDiv(x, d))
+
 // Hot loop exercising LICM of `normDivTotal` + call-site attributes on `condSafeDiv`
 def hotLoopCaller(n: Int, a: Int, b: Int): Int =
     for (i = 0, acc = 0) {
@@ -230,10 +243,17 @@ def main(): Void = {
     let r10 = vecWriteFn(v, 99);
     let r11 = assumeDivFn(a, b);
     let r12 = externDivFn(a);
+    let r13 = bitNotDivFn(a, b);
+    let r14 = bitNotRemFn(a, b);
+    let r15 = if (boolNotDivFn(a, b)) 1 else 0;
+    let (r16, _) = tupleDivFn(a, b);
+    let r17 = bitNotCondCalleeFn(a, b);
     printLn(
         intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4)
         + "," + intToStr(r5) + "," + intToStr(r6) + "," + intToStr(r7) + "," + intToStr(r8)
         + "," + intToStr(r9) + "," + intToStr(r10) + "," + intToStr(r11) + "," + intToStr(r12)
+        + "," + intToStr(r13) + "," + intToStr(r14) + "," + intToStr(r15) + "," + intToStr(r16)
+        + "," + intToStr(r17)
     )
 }
 EOF
@@ -293,8 +313,12 @@ for no_wr in ["recCountdown", "mutRecA", "mutRecB", "loopAccum"]:
     hdr = get_define_header(no_wr)
     assert "willreturn" not in hdr, f"Fail-closed violation: @{no_wr} must NOT have willreturn: {hdr}"
 
-# Negative controls: panic, unproven div, Cell write, Vec write, assume, extern MUST NOT have willreturn or memory(none)
-for impure_fn in ["mayPanicFn", "unprovenDivFn", "cellWriteFn", "vecWriteFn", "assumeDivFn", "externDivFn"]:
+# Negative controls: panic, unproven div (including nested inside unary/tuple/cond-call),
+# Cell write, Vec write, assume, extern MUST NOT have willreturn or memory(none)
+for impure_fn in [
+    "mayPanicFn", "unprovenDivFn", "cellWriteFn", "vecWriteFn", "assumeDivFn", "externDivFn",
+    "bitNotDivFn", "bitNotRemFn", "boolNotDivFn", "tupleDivFn", "bitNotCondCalleeFn",
+]:
     hdr = get_define_header(impure_fn)
     assert "willreturn" not in hdr and "memory(none)" not in hdr, (
         f"Fail-closed violation: @{impure_fn} must NOT have willreturn/memory(none): {hdr}"
@@ -375,6 +399,55 @@ def main(): Void = {
 }
 EOF
 expect_nonzero_stderr "l3_dead_panic" "$TMP_DIR/l3_dead_panic.sdr" "erase" "must-trigger-panic"
+
+# Verify dead calls to unary/tuple/cond-wrapped unproven div/rem are NEVER DCE'd or marked willreturn
+for case_spec in \
+    "bitnot_div:Int:~(x / d)" \
+    "bitnot_rem:Int:~(x % d)" \
+    "boolnot_div:Bool:!(x / d == 0)" \
+    "tuple_div:(Int, Int):(x / d, 1)"; do
+    cname="$(printf '%s' "$case_spec" | cut -d: -f1)"
+    cretty="$(printf '%s' "$case_spec" | cut -d: -f2)"
+    cexpr="$(printf '%s' "$case_spec" | cut -d: -f3-)"
+    cfile="$TMP_DIR/l3_dead_${cname}.sdr"
+    cll="$TMP_DIR/l3_dead_${cname}.ll"
+    ccore="$TMP_DIR/l3_dead_${cname}.core"
+    cat > "$cfile" << EOF
+pub verified def wrappedDiv(x: Int, d: Int): $cretty = $cexpr
+
+def opaque(x: Int): Int = {
+    let c = cell x;
+    @c
+}
+
+def main(): Void = {
+    let _unused = wrappedDiv(opaque(10), opaque(0));
+    printLn("should-not-reach")
+}
+EOF
+    "$SIDRA_BIN" -O2 -e --dump-core "$ccore" -o "$cll" "$cfile"
+    "$PYTHON" - "$cll" "$ccore" "$cname" << 'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+core = open(sys.argv[2]).read()
+cname = sys.argv[3]
+m = re.search(r'^define [^\n]*@(?:__sdr_fn_)?wrappedDiv\([^\n]*\{', ir, re.M)
+assert m, f"[{cname}] Missing define @wrappedDiv"
+assert "willreturn" not in m.group(0) and "memory(none)" not in m.group(0), (
+    f"[{cname}] wrappedDiv must NOT carry willreturn/memory(none): {m.group(0)}"
+)
+m_main = re.search(r'\(fun "main" .*?(?=\n\s*\(fun |\Z)', core, re.S)
+assert m_main and (
+    '(apply-dir "wrappedDiv"' in m_main.group(0)
+    or '(bin div ' in m_main.group(0)
+    or '(bin rem ' in m_main.group(0)
+), (
+    f"[{cname}] Core IR must retain dead wrappedDiv call or inlined div/rem:\n{core}"
+)
+PY
+    expect_nonzero_stderr "l3_dead_${cname}_erase" "$cfile" "erase" "by zero"
+    expect_nonzero_stderr "l3_dead_${cname}_check" "$cfile" "check" "by zero"
+done
 echo "PASS [l3_fail_closed_dce_and_check]"
 
 # ---------------------------------------------------------------------------
@@ -652,7 +725,10 @@ fi
 
 "$SIDRA_BIN" verify --no-cache --json "$REPO_ROOT/src/core/pco/kernel.sdr" > "$TMP_DIR/kernel_verify.json"
 "$SIDRA_BIN" verify --no-cache --json --src-root "$REPO_ROOT/src" "$REPO_ROOT/verify/pco_soundness_theorems.sdr" > "$TMP_DIR/theorems_verify.json"
-"$SIDRA_BIN" verify --no-cache --json \
+"$SIDRA_BIN" verify --no-cache --json --src-root "$REPO_ROOT/src" \
+    --equiv peEvalDivSafeImpl=peEvalDivSafeSpec \
+    --equiv peEvalRemSafeImpl=peEvalRemSafeSpec \
+    --equiv peEvalShiftMaskImpl=peEvalShiftMaskSpec \
     --equiv clampRangeFast0_100=clampRangeSpec0_100 \
     --equiv safeDivPairConstFoldFast=safeDivPairConstFoldSpec \
     --equiv optScoreConstFast=optScoreConstSpec \
@@ -662,94 +738,119 @@ fi
 import json, sys
 
 kj = json.load(open(sys.argv[1]))
-assert kj["ok"] is True and kj["failed"] == 0 and kj["unknown"] == 0 and kj["proved"] >= 31, kj
+assert kj["ok"] is True and kj["failed"] == 0 and kj["unknown"] == 0 and kj["proved"] >= 33, kj
 
 tj = json.load(open(sys.argv[2]))
-assert tj["ok"] is True and tj["failed"] == 0 and tj["unknown"] == 0 and tj["proved"] >= 20, tj
+assert tj["ok"] is True and tj["failed"] == 0 and tj["unknown"] == 0 and tj["proved"] >= 22, tj
 
 ej = json.load(open(sys.argv[3]))
-assert ej["ok"] is True and ej["failed"] == 0 and ej["unknown"] == 0 and ej["proved"] >= 3, ej
+assert ej["ok"] is True and ej["failed"] == 0 and ej["unknown"] == 0 and ej["proved"] >= 6, ej
 
 print(f"PASS [l34_cold_z3_and_equiv]: kernel={kj['proved']}, theorems={tj['proved']}, equiv={ej['proved']}")
 PY
 
 # Body-only negative mutants for EVERY new Layer 3-4 kernel (keep requires/ensures unchanged!)
 "$PYTHON" - "$SIDRA_BIN" "$REPO_ROOT/src/core/pco/kernel.sdr" "$TMP_DIR" << 'PY'
-import json, pathlib, subprocess, sys
+import json, pathlib, re, subprocess, sys
 
 sidra = sys.argv[1]
 src_path = pathlib.Path(sys.argv[2])
 tmp_dir = pathlib.Path(sys.argv[3])
 orig = src_path.read_text()
 
+# Extract each function's body block (from its `= ` body separator to the next top-level decl)
+# so mutations are scoped strictly to the target function body and tolerate formatting indentation.
+def mutate_fn_body(src: str, fn_name: str, pattern: str, replacement: str) -> str:
+    m_fn = re.search(rf'^pub verified def {re.escape(fn_name)}\b', src, re.M)
+    assert m_fn, f"Function {fn_name} not found in {src_path}"
+    start = m_fn.start()
+    m_next = re.search(r'^\s*(?:pub (?:verified )?def |pub data |// ====)', src[m_fn.end():], re.M)
+    end = m_fn.end() + m_next.start() if m_next else len(src)
+    fn_text = src[start:end]
+    # Find the body `=` (last top-level `=` at line start or `) =\n` after `ensures`)
+    m_body = re.search(r'\n=\s|\n\s+=\s', fn_text)
+    assert m_body, f"Body separator not found in {fn_name}:\n{fn_text}"
+    body_start = start + m_body.start()
+    body_text = src[body_start:end]
+    new_body, count = re.subn(pattern, replacement, body_text, count=1, flags=re.M)
+    assert count == 1, f"Body pattern not matched in {fn_name}: {pattern!r}\n--- body ---\n{body_text}"
+    return src[:body_start] + new_body + src[end:]
+
 mutants = [
     (
         "pcoTotalPureDecision",
-        "let baseOk = isSound && !hasLoopOrCycle && !hasAbortOrPanic",
-        "let baseOk = isSound && !hasAbortOrPanic",
+        r'allReachableChecked;',
+        'true;',
     ),
     (
         "pcoCorePurityUpgrade",
-        "= if (basePurityRank == 1 && vrsSound && vrsTotalPure && !hasActiveCheckContracts && !hasMutOrUnsafeSig) 0",
-        "= if (basePurityRank >= 1 && vrsSound && vrsTotalPure && !hasActiveCheckContracts && !hasMutOrUnsafeSig) 0",
+        r'basePurityRank == 1 && vrsSound',
+        'basePurityRank >= 1 && vrsSound',
     ),
     (
         "pcoDceAllowsElim",
-        "= isTotalPure && (!isUsed || isVoidDiscard)",
-        "= !isUsed || isVoidDiscard",
+        r'isTotalPure && \(!isUsed \|\| isVoidDiscard\)',
+        '(!isUsed || isVoidDiscard)',
     ),
     (
         "pcoLlvmBodyAttrPlan",
-        "let okBase = vrsSound && !hasActiveCheckContracts && fnCanHaveAttrs;",
-        "let okBase = vrsSound && fnCanHaveAttrs;",
+        r'vrsSound && !hasActiveCheckContracts && fnCanHaveAttrs;',
+        'vrsSound && fnCanHaveAttrs;',
     ),
     (
         "pcoLlvmCallSiteAttrPlan",
-        "&& (condPostRcRank == 0 || condPostRcRank == 1)) {",
-        "&& (condPostRcRank >= 0 && condPostRcRank <= 4)) {",
+        r'\(condPostRcRank == 0 \|\| condPostRcRank == 1\)',
+        '(condPostRcRank >= 0 && condPostRcRank <= 4)',
     ),
     (
         "pcoPeTypeAllowed",
-        "  PtkFloat64 -> false,\n  PtkFloat32 -> false,\n  PtkAdt -> true,",
-        "  PtkFloat64 -> true,\n  PtkFloat32 -> false,\n  PtkAdt -> true,",
+        r'PtkFloat64 -> false,',
+        'PtkFloat64 -> true,',
     ),
     (
         "pcoPeDivRemSafe",
-        "wMin <= lhs && lhs <= wMax && wMin <= rhs && rhs <= wMax && rhs != 0 && !(lhs == wMin && rhs == -1)",
-        "wMin <= lhs && lhs <= wMax && wMin <= rhs && rhs <= wMax && rhs != 0",
+        r'rhs != 0 && !\(lhs == wMin && rhs == -1\)',
+        'rhs != 0',
     ),
     (
         "pcoPeShiftAmount",
-        "= if (is32) rawAmt & 31 else rawAmt & 63",
-        "= if (is32) rawAmt & 63 else rawAmt & 63",
+        r'if \(is32\) rawAmt & 31 else rawAmt & 63',
+        'if (is32) rawAmt & 63 else rawAmt & 63',
     ),
     (
         "pcoPeCallBudgetOk",
-        "&& !hasActiveCheckContracts\n  && (vrsTotalPure || (vrsCondTotalPure && reqsSatisfied))",
-        "&& (vrsTotalPure || (vrsCondTotalPure && reqsSatisfied))",
+        r'!hasActiveCheckContracts\s+&& \(vrsTotalPure',
+        '(vrsTotalPure',
     ),
     (
         "pcoPeStepTransition",
-        "= if (stepsLeft > 0) (true, stepsLeft - 1) else (false, 0)",
-        "= if (stepsLeft > 0) (true, stepsLeft) else (false, 0)",
+        r'\(true, stepsLeft - 1\)',
+        '(true, stepsLeft)',
     ),
     (
         "pcoPeOutNodeBudget",
-        "= if (needed >= 1 && needed <= outNodesLeft) (true, outNodesLeft - needed)",
-        "= if (needed >= 0 && needed <= outNodesLeft) (true, outNodesLeft - needed)",
+        r'needed >= 1 && needed <= outNodesLeft',
+        'needed >= 0 && needed <= outNodesLeft',
     ),
     (
-        "pcoEquivSpecializationAllowed",
-        "= isTotalPureOrCondSafe && isEquivProved && !hasActiveCheckContracts",
-        "= isTotalPureOrCondSafe && !hasActiveCheckContracts",
+        "pcoPeSpecializationAllowed",
+        r'argsConstAllowed && retTypeAllowed',
+        'argsConstAllowed',
+    ),
+    (
+        "pcoPeEvalInt64DivRem",
+        r'if \(pcoPeDivRemSafe\(false, a, b\)\)',
+        'if (b != 0)',
+    ),
+    (
+        "pcoPeEvalInt64Shift",
+        r'PskUshr -> a >>> cnt,',
+        'PskUshr -> a >> cnt,',
     ),
 ]
 
-for fn_name, old_s, new_s in mutants:
-    assert orig.count(old_s) >= 1, f"Pattern not found for {fn_name}: {old_s!r}"
-    # Replace only the LAST occurrence (body, not ensures)
-    idx = orig.rfind(old_s)
-    mutated = orig[:idx] + new_s + orig[idx + len(old_s):]
+for fn_name, pattern, repl in mutants:
+    mutated = mutate_fn_body(orig, fn_name, pattern, repl)
     mfile = tmp_dir / f"mut_{fn_name}.sdr"
     mfile.write_text(mutated)
     r = subprocess.run(
