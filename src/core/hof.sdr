@@ -5,7 +5,7 @@ use std.control.{Foldable, forEach, foldl, any, all, len, map, filter}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Ok, Err}
 use std.list.{listRev, listAppend}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapClear}
 use std.str.{intToStr, strStartsWith, strContains, strJoin, strIndexOfByte}
 use std.vec.{Vec, vecNew, vecLen, vecGetOr, vecSet, vecPush, vecPop, vecClear}
 use sym.{SymTable, symTableNew, symIntern, symLookup, symResolve, symIdRaw, symIdOf}
@@ -24,7 +24,7 @@ use ast.{
     Span,
     Plate, anyChild, eachChild, mapChildren
 }
-use infer.{VariantInfo}
+use infer.{VariantInfo, mangleType}
 use core.{
     ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmJoin, TmJump, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmRcDrop, TmRcDup, TmRcReset, TmRcReuse, TmTuple, TmUn, TmVar, TmWhile, withFunBody, allocFreshCoreBinder, alphaRenamePattern, coAnfInFloatPrefix, coComputeDirectCallees, coDirInlineBudgetAllows, coFlatTotalArity, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreBuildReservedSyms, isConcSpawnIntrinsic, isShadowedBuiltin, isSimpleTerm, isTermAlreadyConstTree, isTypeConcrete, isVarTermNamed, leafPatOk, listNthTerm, typeContainsBlocked, typeBlocksOpt, varDeclsBlockOpt, termCallsFn, termMentionsFreeVar
 }
@@ -35,6 +35,7 @@ use core.walk.{
     mkCoreVar, mkCoreIntLit, mkCoreLet, mkCoreDirCall,
     termHasWhile, litsEqual, typesEqMod,
     termAndPatNodesBounded, termAndPatNodesWithin, termPatNodesWithin,
+    termSigAndPatNodesWithin, termSigPatNodesWithin,
     bindCallArgsForInline,
     CloneClosureEnv, cloneClosureEntryForEnv, cloneTermWithClosures, tryCloneTermWithClosures,
     TermCostConfig, termCostBounded
@@ -51,6 +52,18 @@ use core.hof.prod_flatten.{
     ProdFlattenState, ProdFlattenOps,
     isStdGenericProdAdt, termDirectlyProducesGenericOrTuple,
     tryFlattenProductCall, flattenSingleUseProducts
+}
+use core.hof.eff_spec_kernel.{
+    EffSpecPreAction, EspDeny, EspTryRegularOnly, EspTryRegularOrLarge, EspTryLargeOnly,
+    EffSpecQuota, EsqDeny, EsqRegular, EsqLargePureL1,
+    EffPureL1Res, EplClean, EplCyclic, EplFail,
+    EffVisitState, EvsUnseen, EvsActive, EvsDoneTrueClean, EvsDoneTrueCyclic, EvsDoneFalse,
+    EffVisitStep, EvstExplore, EvstReturn,
+    EffCallTargetKind, EctProvenDirect, EctDeferred, EctRejectUnknown,
+    EffClosedStoreAction, EcsNoStore, EcsStoreTrue, EcsStoreFalse,
+    effSpecQuotaStep, effSpecQuotaDecision,
+    effPureL1ResCombine, effPureL1VisitStep, effPureL1VisitCommit,
+    effPureL1CallTargetDecision, effPureL1IsClosedCall, effPureL1ClosedCacheStoreDecision
 }
 
 // ============================================================================
@@ -99,6 +112,7 @@ data CoChainFrame {
 data CoEffOpSpec {
     CoEffOpSpec {
         ceoCanonEntry: String,
+        ceoCanonKey: String,
         ceoClsFd: FunDef,
         ceoSlotIdxs: List Int,
     },
@@ -165,6 +179,7 @@ data CombOptCtx {
     coEffSpecDepth: Cell Int,
     coEffOpOrigin: Map String String,
     coEffOpKinds: Map String Bool,
+    coPureL1ClosedCache: Map String Bool,
     coAllowEffSpec: Bool,
     coInDispatchSpec: Cell Bool,
     coInMatchScrut: Cell Bool,
@@ -212,7 +227,9 @@ def coResetSccCache(cctx: CombOptCtx): Void = {
 }
 
 def coStoreFn(cctx: CombOptCtx, fd: FunDef): Void = {
+    let existed = mapContains(cctx.coFns, fd.fnName);
     mapInsert(cctx.coFns, fd.fnName, fd);
+    if (existed) mapClear(cctx.coPureL1ClosedCache);
     // An external leaf or a specialization placeholder may now have a body.
     // Incoming edges keep their IDs. Only this body's direct edges go stale.
     forEach(symLookup(cctx.coNames, fd.fnName), sid -> {
@@ -2342,27 +2359,102 @@ def coDirectEffRecCtor(cctx: CombOptCtx, ctorNm: String): Bool =
         None -> false,
     }
 
+def coStripBuiltinName(name: String): String = {
+    let s1 =
+        if (strStartsWith(name, "$gs$scope$")) strSlice(name, 10, strLen(name))
+        else if (strStartsWith(name, "$gs$")) strSlice(name, 4, strLen(name))
+        else name;
+    match strIndexOfByte(s1, 36, 0) {
+        None -> s1,
+        Some(pos) -> {
+            let n = strLen(s1);
+            let allDigits = for (ok = (pos + 1 < n), i = (pos + 1)) {
+                if (i < n && ok) {
+                    let b = strByteAt(s1, i);
+                    continue(b >= 48 && b <= 57, i + 1)
+                } else ok
+            };
+            if (allDigits) strSlice(s1, 0, pos) else s1
+        },
+    }
+}
+
+def coIsScopedPtrCallbackBuiltin(name: String): Bool = {
+    let base = coStripBuiltinName(name);
+    base == "withForeignPtr" || base == "withAlloca"
+}
+
 def coIsSafeLeafBuiltin(name: String): Bool =
     !isConcSpawnIntrinsic(name)
     && !coIsNonL1EffIntrinsic(name)
-    && (
-        isPureBuiltinName(name)
-        || name == "cellNew"
-        || name == "cellGet"
-        || name == "cellSet"
-        || name == "$gs$cellNew"
-        || name == "$gs$localCellNew"
-        || name == "$gs$localData"
-        || name == "$gs$cellGet"
-        || name == "$gs$cellSet"
-        || name == "panic"
-        || name == "ptrAllocBytes"
-        || name == "ptrByteAt"
-        || name == "ptrSetByte"
-        || name == "ptrCopyBytes"
-        || name == "ptrCopyFromStr"
-        || name == "ptrSliceToString"
-    )
+    && {
+        let base = coStripBuiltinName(name);
+        isPureBuiltinName(base)
+        || base == "cellNew"
+        || base == "cellGet"
+        || base == "cellSet"
+        || base == "localCellNew"
+        || base == "localData"
+        || base == "arrayNew"
+        || base == "arrayNewZeroed"
+        || base == "arrayGet"
+        || base == "arraySet"
+        || base == "arrayLen"
+        || base == "arrayFreeze"
+        || base == "immArrayGet"
+        || base == "immArrayLen"
+        || base == "immArrayCopy"
+        || base == "foreignPtrAlloc"
+        || base == "foreignPtrRaw"
+        || base == "foreignPtrTouch"
+        || base == "panic"
+        || base == "ptrAllocBytes"
+        || base == "ptrByteAt"
+        || base == "ptrSetByte"
+        || base == "ptrCopyBytes"
+        || base == "ptrCopyFromStr"
+        || base == "ptrSliceToString"
+        || base == "__concAtomicLoad"
+        || base == "__concAtomicStore"
+        || base == "__concAtomicAdd"
+        || base == "__concAtomicSub"
+        || base == "__concAtomicCas"
+        || base == "atomicNew"
+        || base == "atomicLoad"
+        || base == "atomicStore"
+        || base == "atomicAdd"
+        || base == "atomicSub"
+        || base == "atomicCas"
+        || base == "bitCtz"
+        || base == "bitClz"
+        || base == "bitPopcnt"
+        || base == "bitBswap"
+        || base == "bitRotl"
+        || base == "bitRotr"
+    }
+
+// Structural canonical key for common alpha-equivalent pure-L1 handler op closures
+// (Reader / Ask, State.get, State.put, unit-returning no-op). Deduplicates `$effspec$`
+// specializations across monomorphizations of polymorphic handlers (`withEmitMod`,
+// `withEmitFn`, `runAsk`, `runState`) with 100% declaration-order determinism.
+def coEffOpCanonKey(canonEntry: String, canonFd: FunDef): String =
+    match (canonFd.fnParams, canonFd.fnFvs, canonFd.fnBody.tnode) {
+        (Nil, Cons(fv0, Nil), TmVar(v))
+            if (v == fv0.vname && typesEqMod(schemeBody(fv0.vscm), schemeBody(canonFd.fnBody.tscm))) ->
+            "$canon$reader$" + mangleType(schemeBody(fv0.vscm)),
+        (Nil, Cons(fv0, Nil), TmApplyDir(vd, Cons(a0, Nil)))
+            if ((vd.vname == "cellGet" || vd.vname == "$gs$cellGet")
+                && match a0.tnode { TmVar(v) -> v == fv0.vname, _ -> false }) ->
+            "$canon$cget$" + vd.vname + "$" + mangleType(schemeBody(fv0.vscm)) + ":" + mangleType(schemeBody(canonFd.fnBody.tscm)),
+        (Cons(p0, Nil), Cons(fv0, Nil), TmApplyDir(vd, Cons(a0, Cons(a1, Nil))))
+            if ((vd.vname == "cellSet" || vd.vname == "$gs$cellSet")
+                && (match a0.tnode { TmVar(v) -> v == fv0.vname, _ -> false })
+                && (match a1.tnode { TmVar(v) -> v == p0.vname, _ -> false })) ->
+            "$canon$cset$" + vd.vname + "$" + mangleType(schemeBody(fv0.vscm)) + ":" + mangleType(schemeBody(p0.vscm)),
+        (ps, Nil, TmLit(LitUnit)) ->
+            "$canon$unit$" + strJoin(map(ps, (p: VarDecl) -> mangleType(schemeBody(p.vscm))), ","),
+        _ -> canonEntry,
+    }
 
 def coDirectEffRecAdtOfType(cctx: CombOptCtx, ty: Type): Option String = match ty {
     TyCon(adtName) -> match coIsDirectEffRecAdt(cctx.coCtorMap, adtName) {
@@ -2372,39 +2464,209 @@ def coDirectEffRecAdtOfType(cctx: CombOptCtx, ty: Type): Option String = match t
     _ -> None,
 }
 
+data CoPureL1DeferredCls {
+    CoPureL1DeferredCls {
+        cpldcVar: String,
+        cpldcFd: FunDef,
+        cpldcCapEvs: List String,
+        cpldcCapClss: List String,
+        cpldcCapDef: List CoPureL1DeferredCls,
+        cpldcCapKey: String,
+        cpldcKeyExact: Bool,
+        cpldcDepth: Int,
+    },
+}
+
+def coRebindDeferredCls(d: CoPureL1DeferredCls, newVar: String): CoPureL1DeferredCls =
+    CoPureL1DeferredCls {
+        cpldcVar: newVar,
+        cpldcFd: d.cpldcFd,
+        cpldcCapEvs: d.cpldcCapEvs,
+        cpldcCapClss: d.cpldcCapClss,
+        cpldcCapDef: d.cpldcCapDef,
+        cpldcCapKey: d.cpldcCapKey,
+        cpldcKeyExact: d.cpldcKeyExact,
+        cpldcDepth: d.cpldcDepth,
+    }
+
+def coLenPrefixKey(name: String): String =
+    intToStr(strLen(name)) + ":" + name
+
+def coDefClsKeyPart(d: CoPureL1DeferredCls): String =
+    "D" + coLenPrefixKey(d.cpldcFd.fnName) + "(" + d.cpldcCapKey + ")"
+
+def coPureL1And(a: EffPureL1Res, next: () -> EffPureL1Res): EffPureL1Res =
+    if (a == EplFail) EplFail
+    else effPureL1ResCombine(a, next())
+
+def coPureL1All(xs: List a, f: a -> EffPureL1Res): EffPureL1Res = {
+    let acc = cell EplClean;
+    for (cur = xs) {
+        if (@acc != EplFail) match cur {
+            Nil -> (),
+            Cons(h, t) -> {
+                acc <- effPureL1ResCombine(@acc, f(h));
+                continue(t)
+            },
+        }
+    };
+    @acc
+}
+
+def coPureL1Children(tm: TaggedTerm, f: TaggedTerm -> EffPureL1Res): EffPureL1Res = {
+    let acc = cell EplClean;
+    eachChild(tm, c -> if (@acc != EplFail) {
+        acc <- effPureL1ResCombine(@acc, f(c))
+    });
+    @acc
+}
+
+def coPureL1Visit(
+    visited: Map String EffVisitState,
+    key: String,
+    capEnvExact: Bool,
+    argEnvExact: Bool,
+    rem: Cell Int,
+    runBody: () -> EffPureL1Res
+): EffPureL1Res = {
+    let st = match mapGet(visited, key) {
+        Some(v) -> v,
+        None -> EvsUnseen,
+    };
+    match effPureL1VisitStep(st, capEnvExact, argEnvExact, @rem) {
+        EvstReturn(res) -> res,
+        EvstExplore -> {
+            mapInsert(visited, key, EvsActive);
+            let bodyRes = runBody();
+            mapInsert(visited, key, effPureL1VisitCommit(bodyRes));
+            bodyRes
+        },
+    }
+}
+
+def coDropDeferredName(xs: List CoPureL1DeferredCls, nm: String): List CoPureL1DeferredCls =
+    filter(xs, (d: CoPureL1DeferredCls) -> d.cpldcVar != nm)
+
+def coDropDeferredNames(xs: List CoPureL1DeferredCls, nms: List String): List CoPureL1DeferredCls =
+    filter(xs, (d: CoPureL1DeferredCls) -> !listContainsStr(nms, d.cpldcVar))
+
+def coFindDeferredCls(xs: List CoPureL1DeferredCls, nm: String): Option CoPureL1DeferredCls = match xs {
+    Nil -> None,
+    Cons(d, rest) -> if (d.cpldcVar == nm) Some(d) else coFindDeferredCls(rest, nm),
+}
+
+def coClsNeedsDeferredEvCheck(cctx: CombOptCtx, cfd: FunDef, provenEvAdts: List String): Bool =
+    any(cfd.fnParams, (p: VarDecl) -> match coDirectEffRecAdtOfType(cctx, schemeBody(p.vscm)) {
+        Some(adtNm) -> !listContainsStr(provenEvAdts, adtNm),
+        None -> false,
+    })
+
+def coBuildDeferredClsEntry(
+    cctx: CombOptCtx,
+    bindName: String,
+    vd: VarDecl,
+    cls: ClosureSpec,
+    directEvVars: List String,
+    directClsVars: List String,
+    deferredCls: List CoPureL1DeferredCls
+): Option CoPureL1DeferredCls =
+    if (
+        strStartsWith(vd.vname, "$ev$heap$")
+        || coIsNonDirectEffOpEntry(cctx, cls.clsEntry)
+        || coTypeHasEffRuntime(schemeBody(vd.vscm), false)
+    ) None
+    else match mapGet(cctx.coFns, cls.clsEntry) {
+        None -> None,
+        Some(cfd) ->
+            if (
+                coTypeHasEffRuntime(schemeBody(cfd.fnScm), false)
+                || len(cfd.fnFvs) != len(cls.clsFvs)
+            ) None
+            else {
+                let fvEvRev: Cell (List String) = cell Nil;
+                let fvClsRev: Cell (List String) = cell Nil;
+                let fvDefRev: Cell (List CoPureL1DeferredCls) = cell Nil;
+                let capMaskRev: Cell (List String) = cell Nil;
+                let keyExact = cell true;
+                let maxDepth = cell 0;
+                forEachZip(cfd.fnFvs, cls.clsFvs, (fvd: VarDecl, cfv: String) ->
+                    if (cfv == vd.vname) {
+                        keyExact <- false
+                    } else if (listContainsStr(directEvVars, cfv)) {
+                        fvEvRev <- Cons(fvd.vname, @fvEvRev);
+                        if (@keyExact) capMaskRev <- Cons("E", @capMaskRev)
+                    } else if (listContainsStr(directClsVars, cfv)) {
+                        fvClsRev <- Cons(fvd.vname, @fvClsRev);
+                        if (@keyExact) capMaskRev <- Cons("C", @capMaskRev)
+                    } else match coFindDeferredCls(deferredCls, cfv) {
+                        Some(d) -> {
+                            if (!d.cpldcKeyExact || d.cpldcDepth >= 8) {
+                                keyExact <- false
+                            } else if (d.cpldcDepth + 1 > @maxDepth) {
+                                maxDepth <- d.cpldcDepth + 1
+                            };
+                            fvDefRev <- Cons(coRebindDeferredCls(d, fvd.vname), @fvDefRev);
+                            if (@keyExact) capMaskRev <- Cons(coDefClsKeyPart(d), @capMaskRev)
+                        },
+                        None -> if (@keyExact) capMaskRev <- Cons("-", @capMaskRev),
+                    }
+                );
+                Some(CoPureL1DeferredCls {
+                    cpldcVar: bindName,
+                    cpldcFd: cfd,
+                    cpldcCapEvs: listRev(@fvEvRev),
+                    cpldcCapClss: listRev(@fvClsRev),
+                    cpldcCapDef: listRev(@fvDefRev),
+                    cpldcCapKey: if (@keyExact) strJoin(listRev(@capMaskRev), ",") else "",
+                    cpldcKeyExact: @keyExact,
+                    cpldcDepth: @maxDepth,
+                })
+            },
+    }
+
 def coCheckMakeClsPureL1(
     cctx: CombOptCtx,
     vd: VarDecl,
     cls: ClosureSpec,
     rem: Cell Int,
-    visited: Map String Bool,
+    visited: Map String EffVisitState,
     directEvVars: List String,
     directClsVars: List String,
+    deferredCls: List CoPureL1DeferredCls,
     provenEvAdts: List String
-): Bool =
-    !strStartsWith(vd.vname, "$ev$heap$")
-    && !coIsNonDirectEffOpEntry(cctx, cls.clsEntry)
-    && !coTypeHasEffRuntime(schemeBody(vd.vscm), false)
-    && (match mapGet(cctx.coFns, cls.clsEntry) {
-        None -> false,
+): EffPureL1Res =
+    if (
+        strStartsWith(vd.vname, "$ev$heap$")
+        || coIsNonDirectEffOpEntry(cctx, cls.clsEntry)
+        || coTypeHasEffRuntime(schemeBody(vd.vscm), false)
+    ) EplFail
+    else match mapGet(cctx.coFns, cls.clsEntry) {
+        None -> EplFail,
         Some(cfd) ->
             if (
                 coTypeHasEffRuntime(schemeBody(cfd.fnScm), false)
                 || len(cfd.fnFvs) != len(cls.clsFvs)
-            ) false
+            ) EplFail
             else {
                 let fvEvRev: Cell (List String) = cell Nil;
                 let fvClsRev: Cell (List String) = cell Nil;
+                let fvDefRev: Cell (List CoPureL1DeferredCls) = cell Nil;
                 let maskRev: Cell (List String) = cell Nil;
+                let capExact = cell true;
                 forEachZip(cfd.fnFvs, cls.clsFvs, (fvd: VarDecl, cfv: String) ->
                     if (listContainsStr(directEvVars, cfv)) {
                         fvEvRev <- Cons(fvd.vname, @fvEvRev);
-                        maskRev <- Cons("E", @maskRev)
-                    } else if (listContainsStr(directClsVars, cfv)) {
+                        if (@capExact) maskRev <- Cons("E", @maskRev)
+                    } else if (cfv == vd.vname || listContainsStr(directClsVars, cfv)) {
                         fvClsRev <- Cons(fvd.vname, @fvClsRev);
-                        maskRev <- Cons("C", @maskRev)
-                    } else {
-                        maskRev <- Cons("-", @maskRev)
+                        if (@capExact) maskRev <- Cons("C", @maskRev)
+                    } else match coFindDeferredCls(deferredCls, cfv) {
+                        Some(d) -> {
+                            if (!d.cpldcKeyExact) capExact <- false;
+                            fvDefRev <- Cons(coRebindDeferredCls(d, fvd.vname), @fvDefRev);
+                            if (@capExact) maskRev <- Cons(coDefClsKeyPart(d), @maskRev)
+                        },
+                        None -> if (@capExact) maskRev <- Cons("-", @maskRev),
                     }
                 );
                 let effEvRev: Cell (List String) = cell listRev(@fvEvRev);
@@ -2414,127 +2676,313 @@ def coCheckMakeClsPureL1(
                     _ -> forEach(cfd.fnParams, (p: VarDecl) -> match coDirectEffRecAdtOfType(cctx, schemeBody(p.vscm)) {
                         Some(adtNm) if (listContainsStr(provenEvAdts, adtNm)) -> {
                             effEvRev <- Cons(p.vname, @effEvRev);
-                            pMaskRev <- Cons("E", @pMaskRev)
+                            if (@capExact) pMaskRev <- Cons("E", @pMaskRev)
                         },
-                        _ -> pMaskRev <- Cons("-", @pMaskRev),
+                        _ -> if (@capExact) pMaskRev <- Cons("-", @pMaskRev),
                     }),
                 };
-                let clsKey = cls.clsEntry + "|cls|" + strJoin(listRev(@maskRev), "") + "|p|" + strJoin(listRev(@pMaskRev), "");
-                if (mapContains(visited, clsKey)) true else {
-                    mapInsert(visited, clsKey, true);
-                    coTermIsPureL1(cctx, cfd.fnBody, rem, visited, @effEvRev, listRev(@fvClsRev))
-                }
+                let clsKey =
+                    if (@capExact) "cls|" + coLenPrefixKey(cls.clsEntry) + "|" + strJoin(listRev(@maskRev), ",") + "|p|" + strJoin(listRev(@pMaskRev), ",")
+                    else "";
+                let evList = @effEvRev;
+                let clsList = listRev(@fvClsRev);
+                let defList = listRev(@fvDefRev);
+                coPureL1Visit(visited, clsKey, @capExact, true, rem, () ->
+                    coTermIsPureL1(cctx, cfd.fnBody, rem, visited, evList, clsList, defList)
+                )
             },
-    })
+    }
+
+data CoPureL1ValKind {
+    CplvkPlain,
+    CplvkDirectEv,
+    CplvkDirectCls,
+    CplvkDeferred(CoPureL1DeferredCls),
+}
+
+def coPeelPureL1Rhs(
+    cctx: CombOptCtx,
+    bindName: String,
+    tm: TaggedTerm,
+    rem: Cell Int,
+    visited: Map String EffVisitState,
+    directEvVars: List String,
+    directClsVars: List String,
+    deferredCls: List CoPureL1DeferredCls,
+    provenEvAdts: List String
+): (EffPureL1Res, CoPureL1ValKind) = match tm.tnode {
+    TmMakeCls(cvd, cls, cb) -> {
+        let evBase = coDropName(directEvVars, cvd.vname);
+        let clsBase = coDropName(directClsVars, cvd.vname);
+        let defBase = coDropDeferredName(deferredCls, cvd.vname);
+        let isRetCls = match cb.tnode { TmVar(bv) -> bv == cvd.vname, _ -> false };
+        let useProven = if (isRetCls) provenEvAdts else Nil;
+        let needsDef = match mapGet(cctx.coFns, cls.clsEntry) {
+            Some(cfd) -> coClsNeedsDeferredEvCheck(cctx, cfd, useProven),
+            None -> false,
+        };
+        if (needsDef) match coBuildDeferredClsEntry(cctx, cvd.vname, cvd, cls, directEvVars, directClsVars, deferredCls) {
+            Some(entry) -> coPeelPureL1Rhs(cctx, bindName, cb, rem, visited, evBase, clsBase, Cons(entry, defBase), provenEvAdts),
+            None -> (EplFail, CplvkPlain),
+        } else {
+            let mkRes = coCheckMakeClsPureL1(cctx, cvd, cls, rem, visited, directEvVars, directClsVars, deferredCls, useProven);
+            if (mkRes == EplFail) (EplFail, CplvkPlain)
+            else {
+                let (cbRes, cbKind) = coPeelPureL1Rhs(cctx, bindName, cb, rem, visited, evBase, Cons(cvd.vname, clsBase), defBase, provenEvAdts);
+                (effPureL1ResCombine(mkRes, cbRes), cbKind)
+            }
+        }
+    },
+    TmLet(lvd, lv, lb) ->
+        if (strStartsWith(lvd.vname, "$ev$heap$") || coTypeHasEffRuntime(schemeBody(lvd.vscm), false)) (EplFail, CplvkPlain)
+        else {
+            let evBase = coDropName(directEvVars, lvd.vname);
+            let clsBase = coDropName(directClsVars, lvd.vname);
+            let defBase = coDropDeferredName(deferredCls, lvd.vname);
+            let (lvRes, lvKind) = coPeelPureL1Rhs(cctx, lvd.vname, lv, rem, visited, directEvVars, directClsVars, deferredCls, Nil);
+            if (lvRes == EplFail) (EplFail, CplvkPlain)
+            else {
+                let (lbRes, lbKind) = match lvKind {
+                    CplvkDirectEv -> coPeelPureL1Rhs(cctx, bindName, lb, rem, visited, Cons(lvd.vname, evBase), clsBase, defBase, provenEvAdts),
+                    CplvkDirectCls -> coPeelPureL1Rhs(cctx, bindName, lb, rem, visited, evBase, Cons(lvd.vname, clsBase), defBase, provenEvAdts),
+                    CplvkDeferred(d) -> coPeelPureL1Rhs(cctx, bindName, lb, rem, visited, evBase, clsBase, Cons(d, defBase), provenEvAdts),
+                    CplvkPlain -> {
+                        let bEv = match lv.tnode {
+                            TmMakeData(adt, 0, fs, _, _)
+                                if (match coIsDirectEffRecAdt(cctx.coCtorMap, adt) { Some(_) -> true, None -> false }
+                                    && all(fs, (f: TaggedTerm) -> match f.tnode { TmVar(fv) -> listContainsStr(directClsVars, fv), _ -> false })) ->
+                                Cons(lvd.vname, evBase),
+                            _ -> evBase,
+                        };
+                        coPeelPureL1Rhs(cctx, bindName, lb, rem, visited, bEv, clsBase, defBase, provenEvAdts)
+                    },
+                };
+                (effPureL1ResCombine(lvRes, lbRes), lbKind)
+            }
+        },
+    TmVar(src) -> match coFindDeferredCls(deferredCls, src) {
+        Some(d) -> (EplClean, CplvkDeferred(coRebindDeferredCls(d, bindName))),
+        None ->
+            if (listContainsStr(directEvVars, src)) (EplClean, CplvkDirectEv)
+            else if (listContainsStr(directClsVars, src)) (EplClean, CplvkDirectCls)
+            else (EplClean, CplvkPlain),
+    },
+    _ -> (coTermIsPureL1(cctx, tm, rem, visited, directEvVars, directClsVars, deferredCls), CplvkPlain),
+}
 
 def coTermIsPureL1(
     cctx: CombOptCtx,
     tm: TaggedTerm,
     rem: Cell Int,
-    visited: Map String Bool,
+    visited: Map String EffVisitState,
     directEvVars: List String,
-    directClsVars: List String
-): Bool =
-    if (@rem <= 0) false
+    directClsVars: List String,
+    deferredCls: List CoPureL1DeferredCls
+): EffPureL1Res =
+    if (@rem <= 0) EplFail
     else {
         rem <- @rem - 1;
-        if (coTypeHasEffRuntime(schemeBody(tm.tscm), false)) false
+        if (coTypeHasEffRuntime(schemeBody(tm.tscm), false)) EplFail
         else match tm.tnode {
+            TmVar(v) -> match coFindDeferredCls(deferredCls, v) {
+                Some(_) -> EplFail,
+                None -> EplClean,
+            },
             TmLet(vd, v, b) -> {
                 if (
                     strStartsWith(vd.vname, "$ev$heap$")
                     || coTypeHasEffRuntime(schemeBody(vd.vscm), false)
-                    || !coTermIsPureL1(cctx, v, rem, visited, directEvVars, directClsVars)
-                ) false
+                ) EplFail
                 else {
                     let evBase = coDropName(directEvVars, vd.vname);
                     let clsBase = coDropName(directClsVars, vd.vname);
-                    let (bEv, bCls) = match v.tnode {
-                        TmVar(src) -> (
-                            if (listContainsStr(directEvVars, src)) Cons(vd.vname, evBase) else evBase,
-                            if (listContainsStr(directClsVars, src)) Cons(vd.vname, clsBase) else clsBase
-                        ),
-                        _ -> (evBase, clsBase),
-                    };
-                    coTermIsPureL1(cctx, b, rem, visited, bEv, bCls)
+                    let defBase = coDropDeferredName(deferredCls, vd.vname);
+                    let (vRes, vKind) = coPeelPureL1Rhs(cctx, vd.vname, v, rem, visited, directEvVars, directClsVars, deferredCls, Nil);
+                    coPureL1And(vRes, () -> match vKind {
+                        CplvkDirectEv -> coTermIsPureL1(cctx, b, rem, visited, Cons(vd.vname, evBase), clsBase, defBase),
+                        CplvkDirectCls -> coTermIsPureL1(cctx, b, rem, visited, evBase, Cons(vd.vname, clsBase), defBase),
+                        CplvkDeferred(d) -> coTermIsPureL1(cctx, b, rem, visited, evBase, clsBase, Cons(d, defBase)),
+                        CplvkPlain -> {
+                            let bEv = match v.tnode {
+                                TmMakeData(adt, 0, fs, _, _)
+                                    if (match coIsDirectEffRecAdt(cctx.coCtorMap, adt) { Some(_) -> true, None -> false }
+                                        && all(fs, (f: TaggedTerm) -> match f.tnode { TmVar(fv) -> listContainsStr(directClsVars, fv), _ -> false })) ->
+                                    Cons(vd.vname, evBase),
+                                _ -> evBase,
+                            };
+                            coTermIsPureL1(cctx, b, rem, visited, bEv, clsBase, defBase)
+                        },
+                    })
                 }
             },
-            TmMakeCls(vd, cls, b) ->
-                coCheckMakeClsPureL1(cctx, vd, cls, rem, visited, directEvVars, directClsVars, Nil)
-                && coTermIsPureL1(
-                    cctx, b, rem, visited,
-                    coDropName(directEvVars, vd.vname),
-                    Cons(vd.vname, coDropName(directClsVars, vd.vname))
-                ),
+            TmMakeCls(vd, cls, b) -> {
+                let evBase = coDropName(directEvVars, vd.vname);
+                let clsBase = coDropName(directClsVars, vd.vname);
+                let defBase = coDropDeferredName(deferredCls, vd.vname);
+                let needsDef = match mapGet(cctx.coFns, cls.clsEntry) {
+                    Some(cfd) -> coClsNeedsDeferredEvCheck(cctx, cfd, Nil),
+                    None -> false,
+                };
+                if (needsDef) match coBuildDeferredClsEntry(cctx, vd.vname, vd, cls, directEvVars, directClsVars, deferredCls) {
+                    Some(entry) -> coTermIsPureL1(cctx, b, rem, visited, evBase, clsBase, Cons(entry, defBase)),
+                    None -> EplFail,
+                } else
+                    coPureL1And(
+                        coCheckMakeClsPureL1(cctx, vd, cls, rem, visited, directEvVars, directClsVars, deferredCls, Nil),
+                        () -> coTermIsPureL1(cctx, b, rem, visited, evBase, Cons(vd.vname, clsBase), defBase)
+                    )
+            },
             TmJoin(js, eb) -> {
                 let shadowed = map(js.jsParams, (p: VarDecl) -> p.vname);
                 let bodyEv = coDropNames(directEvVars, shadowed);
                 let bodyCls = coDropNames(directClsVars, shadowed);
-                let cOk = cell true;
-                eachJoinContract(js.jsContract, (ctm: TaggedTerm) ->
-                    if (@cOk && !coTermIsPureL1(cctx, ctm, rem, visited, bodyEv, bodyCls)) cOk <- false);
-                @cOk
-                && coTermIsPureL1(cctx, js.jsBody, rem, visited, bodyEv, bodyCls)
-                && coTermIsPureL1(cctx, eb, rem, visited, directEvVars, directClsVars)
+                let bodyDef = coDropDeferredNames(deferredCls, shadowed);
+                let cRes = cell EplClean;
+                eachJoinContract(js.jsContract, (ctm: TaggedTerm) -> if (@cRes != EplFail) {
+                    cRes <- effPureL1ResCombine(@cRes, coTermIsPureL1(cctx, ctm, rem, visited, bodyEv, bodyCls, bodyDef))
+                });
+                coPureL1And(@cRes, () ->
+                    coPureL1And(
+                        coTermIsPureL1(cctx, js.jsBody, rem, visited, bodyEv, bodyCls, bodyDef),
+                        () -> coTermIsPureL1(cctx, eb, rem, visited, directEvVars, directClsVars, deferredCls)
+                    )
+                )
             },
             TmMakeData(adt, _, fs, ftys, targs) ->
-                !coIsEffRuntimeAdtName(adt)
-                && (!strStartsWith(adt, "$EffRec$") || (match coIsDirectEffRecAdt(cctx.coCtorMap, adt) { Some(_) -> true, None -> false }))
-                && !any(ftys, t -> coTypeHasEffRuntime(t, false))
-                && !any(targs, t -> coTypeHasEffRuntime(t, false))
-                && all(fs, f -> coTermIsPureL1(cctx, f, rem, visited, directEvVars, directClsVars)),
+                if (
+                    coIsEffRuntimeAdtName(adt)
+                    || (strStartsWith(adt, "$EffRec$") && (match coIsDirectEffRecAdt(cctx.coCtorMap, adt) { Some(_) -> false, None -> true }))
+                    || any(ftys, t -> coTypeHasEffRuntime(t, false))
+                    || any(targs, t -> coTypeHasEffRuntime(t, false))
+                ) EplFail
+                else coPureL1All(fs, f -> coTermIsPureL1(cctx, f, rem, visited, directEvVars, directClsVars, deferredCls)),
             TmMatch(s, arms) -> {
                 let scrutIsDirectEv = match s.tnode {
                     TmVar(sn) -> listContainsStr(directEvVars, sn),
                     _ -> false,
                 };
-                coTermIsPureL1(cctx, s, rem, visited, directEvVars, directClsVars)
-                && all(arms, (a: CoreArm) -> {
-                    if (coPatHasEffRuntime(a.caPat)) false
-                    else {
-                        let bound = patBoundNames(a.caPat, Nil);
-                        let armEv = coDropNames(directEvVars, bound);
-                        let armCls0 = coDropNames(directClsVars, bound);
-                        let armCls = if (scrutIsDirectEv) match a.caPat {
-                            PatCtor(ctorNm, fieldPats) if (coDirectEffRecCtor(cctx, ctorNm)) -> {
-                                let acc = cell armCls0;
-                                forEach(fieldPats, (fp: Pattern) -> match fp {
-                                    PatVar(fnm, _) -> acc <- Cons(fnm, @acc),
-                                    _ -> (),
-                                });
-                                @acc
-                            },
-                            _ -> armCls0,
-                        } else armCls0;
-                        (match a.caGuard { Some(g) -> coTermIsPureL1(cctx, g, rem, visited, armEv, armCls), None -> true })
-                        && coTermIsPureL1(cctx, a.caBody, rem, visited, armEv, armCls)
-                    }
-                })
+                coPureL1And(
+                    coTermIsPureL1(cctx, s, rem, visited, directEvVars, directClsVars, deferredCls),
+                    () -> coPureL1All(arms, (a: CoreArm) -> {
+                        if (coPatHasEffRuntime(a.caPat)) EplFail
+                        else {
+                            let bound = patBoundNames(a.caPat, Nil);
+                            let armEv = coDropNames(directEvVars, bound);
+                            let armCls0 = coDropNames(directClsVars, bound);
+                            let armDef = coDropDeferredNames(deferredCls, bound);
+                            let armCls = if (scrutIsDirectEv) match a.caPat {
+                                PatCtor(ctorNm, fieldPats) if (coDirectEffRecCtor(cctx, ctorNm)) -> {
+                                    let acc = cell armCls0;
+                                    forEach(fieldPats, (fp: Pattern) -> match fp {
+                                        PatVar(fnm, _) -> acc <- Cons(fnm, @acc),
+                                        _ -> (),
+                                    });
+                                    @acc
+                                },
+                                _ -> armCls0,
+                            } else armCls0;
+                            let gRes = match a.caGuard {
+                                Some(g) -> coTermIsPureL1(cctx, g, rem, visited, armEv, armCls, armDef),
+                                None -> EplClean,
+                            };
+                            coPureL1And(gRes, () -> coTermIsPureL1(cctx, a.caBody, rem, visited, armEv, armCls, armDef))
+                        }
+                    })
+                )
             },
-            TmApplyCls(callee, args) ->
-                (match callee.tnode {
-                    TmVar(cv) -> listContainsStr(directClsVars, cv),
-                    _ -> false,
-                })
-                && all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars)),
+            TmApplyCls(callee, args) -> match callee.tnode {
+                TmVar(cv) -> {
+                    let isDirect = listContainsStr(directClsVars, cv);
+                    let defOpt = if (isDirect) None else coFindDeferredCls(deferredCls, cv);
+                    let isDef = match defOpt { Some(_) -> true, None -> false };
+                    match effPureL1CallTargetDecision(isDirect, isDef) {
+                        EctProvenDirect ->
+                            coPureL1All(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars, deferredCls)),
+                        EctRejectUnknown -> EplFail,
+                        EctDeferred -> match defOpt {
+                            None -> EplFail,
+                            Some(d) ->
+                                if (len(d.cpldcFd.fnParams) != len(args)) EplFail
+                                else {
+                                    let callEvRev: Cell (List String) = cell d.cpldcCapEvs;
+                                    let callClsRev: Cell (List String) = cell d.cpldcCapClss;
+                                    let callDefRev: Cell (List CoPureL1DeferredCls) = cell d.cpldcCapDef;
+                                    let maskRev: Cell (List String) = cell Nil;
+                                    let argExact = cell true;
+                                    let argsRes = cell EplClean;
+                                    forEachZip(d.cpldcFd.fnParams, args, (pvd: VarDecl, arg: TaggedTerm) -> if (@argsRes != EplFail) {
+                                        let (aRes, aKind) = coPeelPureL1Rhs(
+                                            cctx, pvd.vname, arg, rem, visited,
+                                            directEvVars, directClsVars, deferredCls, Nil
+                                        );
+                                        argsRes <- effPureL1ResCombine(@argsRes, aRes);
+                                        if (@argsRes != EplFail) match aKind {
+                                            CplvkDirectEv -> {
+                                                callEvRev <- Cons(pvd.vname, @callEvRev);
+                                                if (@argExact) maskRev <- Cons("E", @maskRev)
+                                            },
+                                            CplvkDirectCls -> {
+                                                callClsRev <- Cons(pvd.vname, @callClsRev);
+                                                if (@argExact) maskRev <- Cons("C", @maskRev)
+                                            },
+                                            CplvkDeferred(ad) -> {
+                                                if (!ad.cpldcKeyExact) argExact <- false;
+                                                callDefRev <- Cons(ad, @callDefRev);
+                                                if (@argExact) maskRev <- Cons(coDefClsKeyPart(ad), @maskRev)
+                                            },
+                                            CplvkPlain -> if (@argExact) maskRev <- Cons("-", @maskRev),
+                                        }
+                                    });
+                                    coPureL1And(@argsRes, () -> {
+                                        let defKey =
+                                            if (d.cpldcKeyExact && @argExact) "def|" + coLenPrefixKey(d.cpldcFd.fnName) + "|" + d.cpldcCapKey + "|a|" + strJoin(listRev(@maskRev), ",")
+                                            else "";
+                                        let evList = @callEvRev;
+                                        let clsList = @callClsRev;
+                                        let defList = @callDefRev;
+                                        coPureL1Visit(visited, defKey, d.cpldcKeyExact, @argExact, rem, () ->
+                                            coTermIsPureL1(cctx, d.cpldcFd.fnBody, rem, visited, evList, clsList, defList)
+                                        )
+                                    })
+                                },
+                        },
+                    }
+                },
+                _ -> EplFail,
+            },
             TmApplyDir(vd, args) ->
-                !coIsNonL1EffIntrinsic(vd.vname)
-                && !coTypeHasEffRuntime(schemeBody(vd.vscm), false)
-                && (if (
-                        (vd.vname == "std.str.intToStr" || vd.vname == "std.str.i64ToStr"
-                            || vd.vname == "std.str.i32ToStr" || vd.vname == "std.str.boolToStr")
-                        && !mapContains(cctx.coExterns, vd.vname)
-                    ) all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars))
-                    else match mapGet(cctx.coFns, vd.vname) {
+                if (coIsNonL1EffIntrinsic(vd.vname) || coTypeHasEffRuntime(schemeBody(vd.vscm), false)) EplFail
+                else if (
+                    (vd.vname == "std.str.intToStr" || vd.vname == "std.str.i64ToStr"
+                        || vd.vname == "std.str.i32ToStr" || vd.vname == "std.str.boolToStr")
+                    && !mapContains(cctx.coExterns, vd.vname)
+                ) coPureL1All(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars, deferredCls))
+                else match mapGet(cctx.coFns, vd.vname) {
                     None ->
-                        !mapContains(cctx.coExterns, vd.vname)
-                        && coIsSafeLeafBuiltin(vd.vname)
-                        && all(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars)),
+                        if (!mapContains(cctx.coExterns, vd.vname) && coIsScopedPtrCallbackBuiltin(vd.vname)) {
+                            match args {
+                                Cons(resArg, Cons(cbArg, Nil)) ->
+                                    coPureL1And(
+                                        coTermIsPureL1(cctx, resArg, rem, visited, directEvVars, directClsVars, deferredCls),
+                                        () -> match cbArg.tnode {
+                                            TmVar(cv) ->
+                                                if (effPureL1CallTargetDecision(listContainsStr(directClsVars, cv), false) == EctProvenDirect) EplClean
+                                                else EplFail,
+                                            TmMakeCls(cvd, cls, cb) if (match cb.tnode { TmVar(bv) -> bv == cvd.vname, _ -> false }) ->
+                                                coCheckMakeClsPureL1(cctx, cvd, cls, rem, visited, directEvVars, directClsVars, deferredCls, Nil),
+                                            _ -> EplFail,
+                                        }
+                                    ),
+                                _ -> EplFail,
+                            }
+                        } else if (!mapContains(cctx.coExterns, vd.vname) && coIsSafeLeafBuiltin(vd.vname)) {
+                            coPureL1All(args, a -> coTermIsPureL1(cctx, a, rem, visited, directEvVars, directClsVars, deferredCls))
+                        } else EplFail,
                     Some(cfd) ->
                         if (
                             coTypeHasEffRuntime(schemeBody(cfd.fnScm), false)
                             || len(cfd.fnParams) != len(args)
-                        ) false
+                        ) EplFail
                         else {
                             let provenEvAdtsRev: Cell (List String) = cell Nil;
                             let badEvAdtsRev: Cell (List String) = cell Nil;
@@ -2552,40 +3000,66 @@ def coTermIsPureL1(
                             let provenEvAdts = filter(@provenEvAdtsRev, nm -> !listContainsStr(@badEvAdtsRev, nm));
                             let calleeEvRev: Cell (List String) = cell Nil;
                             let calleeClsRev: Cell (List String) = cell Nil;
+                            let calleeDefRev: Cell (List CoPureL1DeferredCls) = cell Nil;
                             let maskRev: Cell (List String) = cell Nil;
-                            let argsOk = cell true;
-                            forEachZip(cfd.fnParams, args, (pvd: VarDecl, arg: TaggedTerm) -> if (@argsOk) match arg.tnode {
-                                TmMakeCls(cvd, cls, cb) if (match cb.tnode { TmVar(bv) -> bv == cvd.vname, _ -> false }) -> {
-                                    if (!coCheckMakeClsPureL1(cctx, cvd, cls, rem, visited, directEvVars, directClsVars, provenEvAdts)) argsOk <- false
-                                    else {
-                                        calleeClsRev <- Cons(pvd.vname, @calleeClsRev);
-                                        maskRev <- Cons("C", @maskRev)
-                                    }
-                                },
-                                _ ->
-                                    if (!coTermIsPureL1(cctx, arg, rem, visited, directEvVars, directClsVars)) argsOk <- false
-                                    else match arg.tnode {
-                                        TmVar(av) if (listContainsStr(directEvVars, av)) -> {
-                                            calleeEvRev <- Cons(pvd.vname, @calleeEvRev);
-                                            maskRev <- Cons("E", @maskRev)
-                                        },
-                                        TmVar(av) if (listContainsStr(directClsVars, av)) -> {
-                                            calleeClsRev <- Cons(pvd.vname, @calleeClsRev);
-                                            maskRev <- Cons("C", @maskRev)
-                                        },
-                                        _ -> maskRev <- Cons("-", @maskRev),
+                            let argExact = cell true;
+                            let argsRes = cell EplClean;
+                            forEachZip(cfd.fnParams, args, (pvd: VarDecl, arg: TaggedTerm) -> if (@argsRes != EplFail) {
+                                let (aRes, aKind) = coPeelPureL1Rhs(
+                                    cctx, pvd.vname, arg, rem, visited,
+                                    directEvVars, directClsVars, deferredCls, provenEvAdts
+                                );
+                                argsRes <- effPureL1ResCombine(@argsRes, aRes);
+                                if (@argsRes != EplFail) match aKind {
+                                    CplvkDirectEv -> {
+                                        calleeEvRev <- Cons(pvd.vname, @calleeEvRev);
+                                        if (@argExact) maskRev <- Cons("E", @maskRev)
                                     },
-                            });
-                            @argsOk && {
-                                let visitKey = vd.vname + "|" + strJoin(listRev(@maskRev), "");
-                                if (mapContains(visited, visitKey)) true else {
-                                    mapInsert(visited, visitKey, true);
-                                    coTermIsPureL1(cctx, cfd.fnBody, rem, visited, listRev(@calleeEvRev), listRev(@calleeClsRev))
+                                    CplvkDirectCls -> {
+                                        calleeClsRev <- Cons(pvd.vname, @calleeClsRev);
+                                        if (@argExact) maskRev <- Cons("C", @maskRev)
+                                    },
+                                    CplvkDeferred(d) -> {
+                                        if (!d.cpldcKeyExact) argExact <- false;
+                                        calleeDefRev <- Cons(d, @calleeDefRev);
+                                        if (@argExact) maskRev <- Cons(coDefClsKeyPart(d), @maskRev)
+                                    },
+                                    CplvkPlain -> if (@argExact) maskRev <- Cons("-", @maskRev),
                                 }
-                            }
+                            });
+                            coPureL1And(@argsRes, () -> {
+                                let cEv = listRev(@calleeEvRev);
+                                let cCls = listRev(@calleeClsRev);
+                                let cDef = listRev(@calleeDefRev);
+                                let hasEv = match cEv { Nil -> false, _ -> true };
+                                let hasCls = match cCls { Nil -> false, _ -> true };
+                                let hasDef = match cDef { Nil -> false, _ -> true };
+                                let isClosed = effPureL1IsClosedCall(hasEv, hasCls, hasDef);
+                                let visitKey =
+                                    if (@argExact) "dir|" + coLenPrefixKey(vd.vname) + "|" + strJoin(listRev(@maskRev), ",")
+                                    else "";
+                                if (isClosed) match mapGet(cctx.coPureL1ClosedCache, vd.vname) {
+                                    Some(cached) -> if (cached) EplClean else EplFail,
+                                    None -> {
+                                        let bodyRes = coPureL1Visit(visited, visitKey, true, @argExact, rem, () ->
+                                            coTermIsPureL1(cctx, cfd.fnBody, rem, visited, Nil, Nil, Nil)
+                                        );
+                                        match effPureL1ClosedCacheStoreDecision(isClosed, bodyRes, @rem) {
+                                            EcsNoStore -> (),
+                                            EcsStoreTrue -> mapInsert(cctx.coPureL1ClosedCache, vd.vname, true),
+                                            EcsStoreFalse -> mapInsert(cctx.coPureL1ClosedCache, vd.vname, false),
+                                        };
+                                        bodyRes
+                                    },
+                                } else {
+                                    coPureL1Visit(visited, visitKey, true, @argExact, rem, () ->
+                                        coTermIsPureL1(cctx, cfd.fnBody, rem, visited, cEv, cCls, cDef)
+                                    )
+                                }
+                            })
                         },
-                }),
-            _ -> !anyChild(tm, c -> !coTermIsPureL1(cctx, c, rem, visited, directEvVars, directClsVars)),
+                },
+            _ -> coPureL1Children(tm, c -> coTermIsPureL1(cctx, c, rem, visited, directEvVars, directClsVars, deferredCls)),
         }
     }
 
@@ -2594,33 +3068,35 @@ def coChoicesProvePureL1Params(
     ps: List VarDecl,
     chs: List (Option CoEffRecSpec),
     rem: Cell Int,
-    visited: Map String Bool
-): Bool = match (ps, chs) {
-    (Nil, Nil) -> true,
+    visited: Map String EffVisitState
+): EffPureL1Res = match (ps, chs) {
+    (Nil, Nil) -> EplClean,
     (Cons(p, rp), Cons(Some(spec), rc)) ->
-        !spec.cerIsHeap
-        && !coTypeHasEffRuntime(schemeBody(p.vscm), false)
-        && all(spec.cerOps, (op: CoEffOpSpec) ->
-            !coIsNonDirectEffOpEntry(cctx, op.ceoCanonEntry)
-            && !coTypeHasEffRuntime(schemeBody(op.ceoClsFd.fnScm), false)
-            && !any(op.ceoClsFd.fnFvs, (fv: VarDecl) -> coTypeHasEffRuntime(schemeBody(fv.vscm), false))
-            && !any(op.ceoClsFd.fnParams, (fp: VarDecl) -> coTypeHasEffRuntime(schemeBody(fp.vscm), false))
-            && (match mapGet(cctx.coFns, op.ceoCanonEntry) {
-                None -> false,
-                Some(opFd) -> {
-                    let opKey = op.ceoCanonEntry + "|op";
-                    if (mapContains(visited, opKey)) true else {
-                        mapInsert(visited, opKey, true);
-                        coTermIsPureL1(cctx, opFd.fnBody, rem, visited, Nil, Nil)
-                    }
-                },
-            })
-        )
-        && coChoicesProvePureL1Params(cctx, rp, rc, rem, visited),
+        if (spec.cerIsHeap || coTypeHasEffRuntime(schemeBody(p.vscm), false)) EplFail
+        else coPureL1And(
+            coPureL1All(spec.cerOps, (op: CoEffOpSpec) ->
+                if (
+                    coIsNonDirectEffOpEntry(cctx, op.ceoCanonEntry)
+                    || coTypeHasEffRuntime(schemeBody(op.ceoClsFd.fnScm), false)
+                    || any(op.ceoClsFd.fnFvs, (fv: VarDecl) -> coTypeHasEffRuntime(schemeBody(fv.vscm), false))
+                    || any(op.ceoClsFd.fnParams, (fp: VarDecl) -> coTypeHasEffRuntime(schemeBody(fp.vscm), false))
+                ) EplFail
+                else match mapGet(cctx.coFns, op.ceoCanonEntry) {
+                    None -> EplFail,
+                    Some(opFd) -> {
+                        let opKey = "op|" + coLenPrefixKey(op.ceoCanonEntry);
+                        coPureL1Visit(visited, opKey, true, true, rem, () ->
+                            coTermIsPureL1(cctx, opFd.fnBody, rem, visited, Nil, Nil, Nil)
+                        )
+                    },
+                }
+            ),
+            () -> coChoicesProvePureL1Params(cctx, rp, rc, rem, visited)
+        ),
     (Cons(p, rp), Cons(None, rc)) ->
-        !coTypeHasEffRuntime(schemeBody(p.vscm), true)
-        && coChoicesProvePureL1Params(cctx, rp, rc, rem, visited),
-    _ -> false,
+        if (coTypeHasEffRuntime(schemeBody(p.vscm), true)) EplFail
+        else coChoicesProvePureL1Params(cctx, rp, rc, rem, visited),
+    _ -> EplFail,
 }
 
 def coIsPureL1Target(
@@ -2629,8 +3105,8 @@ def coIsPureL1Target(
     choices: List (Option CoEffRecSpec),
     resScm: Scheme
 ): Bool = {
-    let rem = cell 4096;
-    let visited: Map String Bool = mapNew();
+    let rem = cell 65536;
+    let visited: Map String EffVisitState = mapNew();
     let initEvRev: Cell (List String) = cell Nil;
     let maskRev: Cell (List String) = cell Nil;
     forEachZip(targetFd.fnParams, choices, (pvd: VarDecl, chOpt: Option CoEffRecSpec) -> match chOpt {
@@ -2640,11 +3116,15 @@ def coIsPureL1Target(
         },
         None -> maskRev <- Cons("-", @maskRev),
     });
-    mapInsert(visited, targetFd.fnName + "|" + strJoin(listRev(@maskRev), ""), true);
-    !coTypeHasEffRuntime(schemeBody(targetFd.fnScm), false)
-    && !coTypeHasEffRuntime(schemeBody(resScm), false)
-    && coChoicesProvePureL1Params(cctx, targetFd.fnParams, choices, rem, visited)
-    && coTermIsPureL1(cctx, targetFd.fnBody, rem, visited, listRev(@initEvRev), Nil)
+    mapInsert(visited, "dir|" + coLenPrefixKey(targetFd.fnName) + "|" + strJoin(listRev(@maskRev), ","), EvsActive);
+    if (coTypeHasEffRuntime(schemeBody(targetFd.fnScm), false) || coTypeHasEffRuntime(schemeBody(resScm), false)) false
+    else {
+        let res = coPureL1And(
+            coChoicesProvePureL1Params(cctx, targetFd.fnParams, choices, rem, visited),
+            () -> coTermIsPureL1(cctx, targetFd.fnBody, rem, visited, listRev(@initEvRev), Nil, Nil)
+        );
+        res != EplFail
+    }
 }
 
 def coTermConstructsDirectEffRec(tm: TaggedTerm, ctorMap: Map String (String, VariantInfo)): Bool = match tm.tnode {
@@ -2739,6 +3219,7 @@ def coResolveKnownDirectEffRec(
                         if (@ok) {
                             opsRev <- Cons(CoEffOpSpec {
                                 ceoCanonEntry: canonEntry,
+                                ceoCanonKey: coEffOpCanonKey(canonEntry, canonFd),
                                 ceoClsFd: canonFd,
                                 ceoSlotIdxs: listRev(@opSlotIdxsRev),
                             }, @opsRev)
@@ -2785,7 +3266,7 @@ def coHasKnownDirectEffRecArg(
 def coEffRecSpecKeyPart(paramIdx: Int, spec: CoEffRecSpec): String = {
     let opKeys = map(spec.cerOps, (op: CoEffOpSpec) -> {
         let idxStrs = map(op.ceoSlotIdxs, (si: Int) -> intToStr(si));
-        op.ceoCanonEntry + "[" + strJoin(idxStrs, ",") + "]"
+        op.ceoCanonKey + "[" + strJoin(idxStrs, ",") + "]"
     });
     intToStr(paramIdx) + ":E(" + (if (spec.cerIsHeap) "H:" else "") + spec.cerAdtName + ":" + strJoin(opKeys, ";") + ")"
 }
@@ -2955,31 +3436,47 @@ def coTrySpecializeEffRecCall(
                 },
                 None -> {
                     let perFnCnt = match mapGet(cctx.coEffSpecPerFn, targetFd.fnName) { Some(n) -> n, None -> 0 };
-                    let maxPerFn = if (cctx.coCompact) 2 else 8;
-                    let maxTotal = if (cctx.coCompact) 16 else 384;
                     let inProdFlatten = match @cctx.coProdState { Some(_) -> true, None -> false };
-                    let baseBudgetOk =
-                        !inProdFlatten
-                        && !mapContains(cctx.coActiveEffSpecs, targetFd.fnName)
-                        && @cctx.coEffSpecDepth < 16
-                        && perFnCnt < maxPerFn;
-                    let baseMaxNodes = if (cctx.coCompact) 96 else 400;
-                    let useRegularQuota =
-                        baseBudgetOk
-                        && @cctx.coEffSpecCount < maxTotal
-                        && termAndPatNodesWithin(targetFd.fnBody, baseMaxNodes)
-                        && termPatNodesWithin(targetFd.fnBody, 128);
-                    let useLargePureL1Quota =
-                        !useRegularQuota
-                        && baseBudgetOk
-                        && !cctx.coCompact
-                        && perFnCnt < 4
-                        && @cctx.coEffLargeSpecCount < 64
-                        && termAndPatNodesWithin(targetFd.fnBody, 1024)
-                        && termPatNodesWithin(targetFd.fnBody, 256)
-                        && coIsPureL1Target(cctx, targetFd, choices, resScm);
-                    if (!useRegularQuota && !useLargePureL1Quota) None
+                    let isActive = mapContains(cctx.coActiveEffSpecs, targetFd.fnName);
+                    let specDepth = @cctx.coEffSpecDepth;
+                    let effSpecCount = @cctx.coEffSpecCount;
+                    let effLargeSpecCount = @cctx.coEffLargeSpecCount;
+                    let preQuota = effSpecQuotaStep(
+                        cctx.coCompact,
+                        inProdFlatten,
+                        isActive,
+                        specDepth,
+                        effSpecCount,
+                        effLargeSpecCount,
+                        perFnCnt
+                    );
+                    if (preQuota == EspDeny) None
                     else {
+                        let tryReg = preQuota == EspTryRegularOrLarge || preQuota == EspTryRegularOnly;
+                        let tryLarge = preQuota == EspTryRegularOrLarge || preQuota == EspTryLargeOnly;
+                        let baseMaxNodes = if (cctx.coCompact) 96 else 400;
+                        let withinBaseNodes = tryReg && termSigAndPatNodesWithin(targetFd.fnBody, baseMaxNodes);
+                        let withinBasePats = withinBaseNodes && termSigPatNodesWithin(targetFd.fnBody, 128);
+                        let withinLargeNodes = !withinBasePats && tryLarge && termSigAndPatNodesWithin(targetFd.fnBody, 2048);
+                        let withinLargePats = withinLargeNodes && termSigPatNodesWithin(targetFd.fnBody, 512);
+                        let isPureL1 = withinLargePats && coIsPureL1Target(cctx, targetFd, choices, resScm);
+                        let quota = effSpecQuotaDecision(
+                            cctx.coCompact,
+                            inProdFlatten,
+                            isActive,
+                            specDepth,
+                            effSpecCount,
+                            effLargeSpecCount,
+                            perFnCnt,
+                            withinBaseNodes,
+                            withinBasePats,
+                            withinLargeNodes,
+                            withinLargePats,
+                            isPureL1
+                        );
+                        let useLargePureL1Quota = quota == EsqLargePureL1;
+                        if (quota == EsqDeny) None
+                        else {
                         let specParamsRev: Cell (List VarDecl) = cell Nil;
                         let cloneEnvRev: Cell (List (String, String)) = cell Nil;
                         let selfExpansionsRev: Cell (List (Option (String, List TaggedTerm))) = cell Nil;
@@ -3134,6 +3631,7 @@ def coTrySpecializeEffRecCall(
                                     })
                                 }
                             },
+                        }
                         }
                     }
                 },
@@ -4314,6 +4812,10 @@ def coMakeProdOps(
                 let _ = mapRemove(cctx.coEffOpKinds, ufn);
                 ()
             });
+            match @pf.pfUndoFns {
+                Nil -> (),
+                Cons(_, _) -> mapClear(cctx.coPureL1ClosedCache),
+            };
             forEach(@pf.pfUndoReserved, urn -> { let _ = mapRemove(cctx.coReservedSyms, urn); () });
             forEach(@pf.pfUndoFlatCls, ufk -> { let _ = mapRemove(cctx.coFlatClsMap, ufk); () });
             forEach(@pf.pfUndoSpec, usk -> { let _ = mapRemove(cctx.coSpecMap, usk); () });
@@ -5270,6 +5772,7 @@ def optimizeCoreCombinatorsInternal(
         coEffSpecDepth: cell 0,
         coEffOpOrigin: mapNew(),
         coEffOpKinds: effOpKinds,
+        coPureL1ClosedCache: mapNew(),
         coAllowEffSpec: allowEffSpec,
         coInDispatchSpec: cell false,
         coInMatchScrut: cell false,
