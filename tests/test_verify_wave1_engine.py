@@ -77,14 +77,18 @@ def _unpack_batch_json(
     for item in results:
         jid = item["id"]
         assert jid not in rows, f"duplicate batch id: {jid}"
-        ec = int(item["exit_code"])
-        assert ec in (0, 1), item
+        raw_ec = item.get("exit_code")
+        assert isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec in (0, 1), item
+        ec = raw_ec
         res = item.get("result")
         assert isinstance(res, dict), item
-        assert bool(res.get("ok")) == (ec == 0), (jid, ec, res)
-        err = res.get("error")
-        if err is not None and err != "":
-            assert jid in allowed_errors, f"unexpected batch item error for {jid!r}: {err!r}\n{res}"
+        raw_ok = res.get("ok")
+        assert isinstance(raw_ok, bool) and raw_ok is (ec == 0), (jid, ec, res)
+        if "error" in res:
+            err = res["error"]
+            assert jid in allowed_errors and isinstance(err, str) and err != "", (
+                f"unexpected batch item error for {jid!r}: {err!r}\n{res}"
+            )
         else:
             assert isinstance(res.get("obligations"), list), (jid, res)
         if ec == 0:
@@ -93,6 +97,7 @@ def _unpack_batch_json(
             failed += 1
         rows[jid] = (ec, res)
     assert payload.get("passed") == passed and payload.get("failed") == failed, payload
+    assert isinstance(payload.get("ok"), bool) and payload["ok"] is (failed == 0), payload
     expected_rc = 0 if failed == 0 else 1
     assert proc.returncode == expected_rc, (proc.returncode, expected_rc, payload)
     return rows
@@ -1251,16 +1256,16 @@ def _check_r2_verified_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) 
             bk_path,
             bk_src,
             "selectBatchSessionTransition",
-            "else if (sameKey) (BsaReuse, 1, 1)\n  else (BsaEvictAndCreate, 1, 1)",
-            "else if (sameKey) (BsaReuse, 1, 1)\n  else (BsaReuse, 1, 1)",
+            "else if (sameKey) (BsaReuse, 1)\n  else (BsaEvictAndCreate, 1)",
+            "else if (sameKey) (BsaReuse, 1)\n  else (BsaReuse, 1)",
         ),
         (
-            "bk_peak_two_sessions",
+            "bk_next_active_two",
             bk_path,
             bk_src,
             "selectBatchSessionTransition",
-            "else (BsaEvictAndCreate, 1, 1)",
-            "else (BsaEvictAndCreate, 2, 1)",
+            "else (BsaEvictAndCreate, 1)",
+            "else (BsaEvictAndCreate, 2)",
         ),
         (
             "bk_release_leaks_active",
@@ -1270,7 +1275,7 @@ def _check_r2_verified_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) 
             "= if (activeSessions == 1) (true, 0) else (false, 0)",
             "= if (activeSessions == 1) (false, 1) else (false, 0)",
         ),
-        # protocol.sdr: two-phase inductive action scheduler completeness mutants
+        # protocol.sdr: two-phase inductive action scheduler completeness & liveness mutants
         (
             "pr_step_skip_index_check",
             pr_path,
@@ -1292,8 +1297,24 @@ def _check_r2_verified_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) 
             pr_path,
             pr_src,
             "indSchedAdvancePhase",
-            "st.issPhase == 1 && st.issCursor == st.issTotal && st.issRestRun == st.issDeferred && st.issSkippedP1 == st.issPrioRun",
-            "st.issPhase == 1 && st.issCursor <= st.issTotal",
+            "else if (st.issPhase == 1 && st.issCursor == st.issTotal && st.issRestRun == st.issDeferred && st.issSkippedP1 == st.issPrioRun)",
+            "else if (st.issPhase == 1 && st.issCursor <= st.issTotal)",
+        ),
+        (
+            "pr_adv_refuse_with_prio",
+            pr_path,
+            pr_src,
+            "indSchedAdvancePhase",
+            "= if (st.issPhase == 0 && st.issCursor == st.issTotal) {",
+            "= if (st.issPhase == 0 && st.issCursor == st.issTotal && st.issPrioRun == 0) {",
+        ),
+        (
+            "pr_adv_swap_prio_deferred",
+            pr_path,
+            pr_src,
+            "indSchedAdvancePhase",
+            "    issPhase: 1,\n    issCursor: 0,\n    issTotal: st.issTotal,\n    issPrioRun: st.issPrioRun,\n    issDeferred: st.issDeferred,",
+            "    issPhase: 1,\n    issCursor: 0,\n    issTotal: st.issTotal,\n    issPrioRun: st.issDeferred,\n    issDeferred: st.issPrioRun,",
         ),
         (
             "pr_prove_before_phase2",

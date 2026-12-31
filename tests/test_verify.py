@@ -255,17 +255,21 @@ def _run_verify_batch(
     for item in results:
         jid = item["id"]
         assert jid not in out, f"duplicate verify --batch job id: {jid}"
-        ec = int(item["exit_code"])
-        assert ec in (0, 1), f"unexpected verify --batch item exit_code={ec} for {jid!r}: {item}"
+        raw_ec = item.get("exit_code")
+        assert isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec in (0, 1), (
+            f"unexpected verify --batch item exit_code={raw_ec!r} for {jid!r}: {item}"
+        )
+        ec = raw_ec
         res_obj = item.get("result")
         assert isinstance(res_obj, dict), f"missing verify --batch result object for {jid!r}: {item}"
-        assert bool(res_obj.get("ok")) == (ec == 0), (
+        raw_ok = res_obj.get("ok")
+        assert isinstance(raw_ok, bool) and raw_ok is (ec == 0), (
             f"verify --batch ok/exit_code mismatch for {jid!r}: ec={ec}, result={res_obj}"
         )
-        err_msg = res_obj.get("error")
-        if err_msg is not None and err_msg != "":
-            assert jid in allowed_errors, (
-                f"unexpected verify --batch item error for {jid!r} (not in allow_error_ids): {err_msg!r}\nresult={res_obj}"
+        if "error" in res_obj:
+            err_msg = res_obj["error"]
+            assert jid in allowed_errors and isinstance(err_msg, str) and err_msg != "", (
+                f"unexpected verify --batch item error for {jid!r} (not in allow_error_ids or empty): {err_msg!r}\nresult={res_obj}"
             )
         else:
             assert isinstance(res_obj.get("obligations"), list), (
@@ -278,6 +282,9 @@ def _run_verify_batch(
         out[jid] = (ec, res_obj)
     assert payload.get("passed") == passed_cnt and payload.get("failed") == failed_cnt, (
         f"verify --batch tally mismatch: summary=({payload.get('passed')},{payload.get('failed')}) vs actual=({passed_cnt},{failed_cnt})"
+    )
+    assert isinstance(payload.get("ok"), bool) and payload["ok"] is (failed_cnt == 0), (
+        f"verify --batch top-level ok mismatch: ok={payload.get('ok')!r}, failed={failed_cnt}"
     )
     expected_rc = 0 if failed_cnt == 0 else 1
     assert r.returncode == expected_rc, (
@@ -15386,8 +15393,9 @@ def protocolInvariant(s: PrioSt): Bool = s.x >= 0
 def main(): Void = ()
 """
         # 4) Only the LAST non-prioritized action fails (with distinct parameter signature):
-        #    prioritizing `good` must still scan through healthy middle action `okMid(s, delta)`
-        #    and catch `badLast(s, magic)` with exact counterexample argument `17`!
+        #    actions are sorted alphabetically (`good < okMid < zBadLast`), so prioritizing `good`
+        #    runs phase 0 `good`, then phase 1 `okMid(s, delta)` (healthy) before reaching the
+        #    final action `zBadLast(s, magic)` with exact counterexample argument `17`!
         prio_only_last_src = """
 data PrioLastSt { x: Int }
 def protocolInit(): PrioLastSt = PrioLastSt { x: 0 }
@@ -15395,7 +15403,7 @@ def protocolStep_good(s: PrioLastSt): PrioLastSt = PrioLastSt { x: s.x }
 def protocolStep_okMid(s: PrioLastSt, delta: Int): PrioLastSt
     requires delta >= 0 && delta <= 10 && s.x <= 1000
 = PrioLastSt { x: s.x + delta }
-def protocolStep_badLast(s: PrioLastSt, magic: Int): PrioLastSt
+def protocolStep_zBadLast(s: PrioLastSt, magic: Int): PrioLastSt
     requires s.x > 0 && magic == 17
 = PrioLastSt { x: -1 }
 def protocolInvariant(s: PrioLastSt): Bool = s.x >= 0
@@ -15640,13 +15648,13 @@ exit $rc
             ("proto_fn_prio_badB", "badB"),
             ("proto_fn_prio_badA", "badA"),
             ("proto_fn_prio_sound_fallback", "badA"),
-            ("proto_fn_prio_only_last_fails", "badLast"),
+            ("proto_fn_prio_only_last_fails", "zBadLast"),
         ):
             ec, dp = v4b_res[pname]
             assert ec == 1 and dp["ok"] is False and dp["obligations"][0]["reason"] == "inductive_step_failed" and dp.get("failed_action") == want_act, (pname, want_act, dp)
         _, dp_last = v4b_res["proto_fn_prio_only_last_fails"]
         ce_last = dp_last.get("protocol_counterexample") or []
-        assert len(ce_last) == 2 and ce_last[1].get("op") == "badLast", dp_last
+        assert len(ce_last) == 2 and ce_last[1].get("op") == "zBadLast", dp_last
         assert any(str(a) == "17" for a in (ce_last[1].get("args") or [])), dp_last
 
     print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
