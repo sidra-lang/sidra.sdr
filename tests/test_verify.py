@@ -1196,6 +1196,22 @@ def _submit_d1_tasks(
         thms_json = json.loads(r_thms.stdout)
         assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 14, thms_json
 
+    def _d1_pco_theorems() -> None:
+        pco_thms = repo_root / "verify" / "pco_soundness_theorems.sdr"
+        assert pco_thms.exists(), f"Missing {pco_thms}"
+        r_pco = run([
+            sidra, "verify", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root),
+            "--fn", "pcoSubConstStrictlyLtSound64", "--fn", "pcoSubConstStrictlyLtSound32",
+            "--fn", "pcoDivLoweringUnsignedSound64", "--fn", "pcoIntervalRangeMetaSound64",
+            "--fn", "pcoShadowedLocalNeverMapsToParam", "--fn", "pcoFloatNanIsolation",
+            "--fn", "pcoMatchArmNestedAndGuardSound",
+            str(pco_thms),
+        ])
+        assert r_pco.returncode == 0, f"D1 pco_soundness_theorems failed:\n{r_pco.stdout}\n{r_pco.stderr}"
+        pco_json = json.loads(r_pco.stdout)
+        assert pco_json["ok"] is True and pco_json["failed"] == 0 and pco_json["unknown"] == 0 and pco_json["proved"] >= 11, pco_json
+
     def _d1_pat_binds_target() -> None:
         r_pat = run([
             sidra, "verify", "--json", "--solver", z3_bin,
@@ -1350,6 +1366,7 @@ def _submit_d1_tasks(
     # Submit heaviest positive D1 jobs first (LPT order)
     futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=70))
     futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=20))
+    futs.append(pool.submit(_d1_pco_theorems, name="d1_pco_theorems", weight=20))
     futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=30))
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
@@ -1427,6 +1444,7 @@ def _submit_d1_tasks(
     sf_proto_path = repo_root / "verify" / "single_flight_protocol.sdr"
     fcas_proto_path = repo_root / "verify" / "frontend_cas_protocol.sdr"
     purity_scc_proto_path = repo_root / "verify" / "purity_scc_protocol.sdr"
+    pco_arg_eval_proto_path = repo_root / "verify" / "pco_arg_eval_protocol.sdr"
 
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
@@ -1438,6 +1456,7 @@ def _submit_d1_tasks(
         ("single_flight_protocol", sf_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("frontend_cas_protocol", fcas_proto_path, ["--src-root", str(repo_root / "src")], False),
         ("purity_scc_protocol", purity_scc_proto_path, ["--src-root", str(repo_root / "src")], True),
+        ("pco_arg_eval_protocol", pco_arg_eval_proto_path, ["--src-root", str(repo_root / "src"), "--steps", "3"], True),
     ]:
         futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
 
@@ -2431,8 +2450,8 @@ def _submit_d1_tasks(
         (
             "arrayLenMaxForElemBytes_drop_div",
             repo_root / "src" / "core" / "facts" / "env.sdr",
-            "    if (elemBytes <= 0) cap else cap / elemBytes",
-            "    cap",
+            "  if (elemBytes <= 0) cap else cap / elemBytes",
+            "  cap",
             ["--fn", "arrayLenMaxForElemBytes"],
         ),
         (
@@ -2445,8 +2464,8 @@ def _submit_d1_tasks(
         (
             "strSliceCheckDecision_drop_a2Clean_on_endLeLen",
             repo_root / "src" / "core" / "facts" / "rel.sdr",
-            "    let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;",
-            "    let elideEndLeLen = sLenKnown && endLeLenPostA1;",
+            "  let elideEndLeLen = sLenKnown && a2Clean && endLeLenPostA1;",
+            "  let elideEndLeLen = sLenKnown && endLeLenPostA1;",
             ["--fn", "strSliceCheckDecision"],
         ),
         (
