@@ -324,7 +324,7 @@ EOF
 "$SIDRA_ABS" fmt --write "$TMP_DIR/p1_stmt_block.sdr"
 "$SIDRA_ABS" fmt --check "$TMP_DIR/p1_stmt_block.sdr"
 "$SIDRA_ABS" check --no-project "$TMP_DIR/p1_stmt_block.sdr" >/dev/null
-P1_STMT_OUT="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project p1_stmt_block.sdr)"
+P1_STMT_OUT="$(cd "$TMP_DIR" && "$SIDRA_ABS" run --no-project p1_stmt_block.sdr | tr -d '\r')"
 P1_STMT_EXP="$(printf 'first\nsecond')"
 if [ "$P1_STMT_OUT" != "$P1_STMT_EXP" ]; then
     echo "FAIL [p1_1_stmt_block_output]: expected 'first\\nsecond', got '$P1_STMT_OUT'" >&2
